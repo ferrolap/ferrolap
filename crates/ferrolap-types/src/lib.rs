@@ -1,0 +1,171 @@
+//! Logical types, `VARCHAR(n)` character length, and the versioned bucket hash.
+//!
+//! Design: `docs/design/phase1-standalone-mvp.md` §3.2 and §7.1 (A3).
+//! This crate depends on workspace `arrow` directly and does not depend on DataFusion.
+//! Wire protocol type codes live in `ferrolap-protocol-mysql`, not here.
+
+use arrow::datatypes::{DataType, TimeUnit};
+
+use ferrolap_common::{Error, Result};
+
+/// Phase-0 bucket hash. NULL values share one bucket. Strings are UTF-8 bytes.
+pub const BUCKET_SCHEME_V1: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogicalType {
+    Boolean,
+    TinyInt,
+    SmallInt,
+    Int,
+    BigInt,
+    Float32,
+    Float64,
+    Decimal { precision: u8, scale: i8 },
+    Date,
+    Datetime,
+    Char { chars: u32 },
+    Varchar { chars: u32 },
+    String,
+    Varbinary,
+    Json,
+}
+
+impl LogicalType {
+    pub fn to_arrow(&self) -> DataType {
+        match self {
+            Self::Boolean => DataType::Boolean,
+            Self::TinyInt => DataType::Int8,
+            Self::SmallInt => DataType::Int16,
+            Self::Int => DataType::Int32,
+            Self::BigInt => DataType::Int64,
+            Self::Float32 => DataType::Float32,
+            Self::Float64 => DataType::Float64,
+            Self::Decimal { precision, scale } => DataType::Decimal128(*precision, *scale),
+            Self::Date => DataType::Date32,
+            Self::Datetime => DataType::Timestamp(TimeUnit::Microsecond, None),
+            Self::Char { .. } | Self::Varchar { .. } | Self::String | Self::Json => DataType::Utf8,
+            Self::Varbinary => DataType::Binary,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VarcharCheck {
+    Ok { chars: usize, bytes: usize },
+    TooManyChars { chars: usize, limit: usize },
+}
+
+/// `VARCHAR(n)` counts Unicode scalar values. UTF-8 then occupies at most `4n` bytes.
+pub fn check_varchar_chars(value: &str, limit: usize) -> VarcharCheck {
+    let chars = value.chars().count();
+    if chars > limit {
+        VarcharCheck::TooManyChars { chars, limit }
+    } else {
+        debug_assert!(value.len() <= limit.saturating_mul(4));
+        VarcharCheck::Ok {
+            chars,
+            bytes: value.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashInput<'a> {
+    Null,
+    Bytes(&'a [u8]),
+}
+
+/// FNV-1a over a version prefix and tagged parts. Empty bytes and NULL do not collide.
+pub fn bucket_hash(scheme_version: u32, parts: &[HashInput<'_>], buckets: u32) -> Result<u32> {
+    if buckets == 0 {
+        return Err(Error::internal("bucket count must be non-zero"));
+    }
+    if scheme_version != BUCKET_SCHEME_V1 {
+        return Err(Error::unsupported(format!(
+            "bucket scheme {scheme_version} is not implemented"
+        )));
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&scheme_version.to_le_bytes());
+    for part in parts {
+        match part {
+            HashInput::Null => bytes.push(0),
+            HashInput::Bytes(value) => {
+                bytes.push(1);
+                bytes.extend_from_slice(
+                    &(u32::try_from(value.len()).unwrap_or(u32::MAX)).to_le_bytes(),
+                );
+                bytes.extend_from_slice(value);
+            }
+        }
+    }
+    let hash = fnv1a64(&bytes);
+    Ok(u32::try_from(hash % u64::from(buckets)).unwrap_or(0))
+}
+
+fn fnv1a64(data: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varchar_counts_characters_not_bytes() {
+        let emoji = "😀";
+        assert_eq!(emoji.len(), 4);
+        assert_eq!(
+            check_varchar_chars(emoji, 1),
+            VarcharCheck::Ok { chars: 1, bytes: 4 }
+        );
+        assert_eq!(
+            check_varchar_chars("ab", 1),
+            VarcharCheck::TooManyChars { chars: 2, limit: 1 }
+        );
+        assert!(matches!(
+            check_varchar_chars("é", 1),
+            VarcharCheck::Ok { chars: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn nulls_share_a_bucket_and_strings_use_utf8_bytes() {
+        let nulls = bucket_hash(BUCKET_SCHEME_V1, &[HashInput::Null, HashInput::Null], 8).unwrap();
+        let again = bucket_hash(BUCKET_SCHEME_V1, &[HashInput::Null], 8).unwrap();
+        assert_eq!(nulls, again);
+        let empty = bucket_hash(BUCKET_SCHEME_V1, &[HashInput::Bytes(b"")], 8).unwrap();
+        assert_ne!(nulls, empty);
+        let text = "café";
+        let from_str =
+            bucket_hash(BUCKET_SCHEME_V1, &[HashInput::Bytes(text.as_bytes())], 16).unwrap();
+        let from_bytes = bucket_hash(
+            BUCKET_SCHEME_V1,
+            &[HashInput::Bytes(&[b'c', b'a', b'f', 0xc3, 0xa9])],
+            16,
+        )
+        .unwrap();
+        assert_eq!(from_str, from_bytes);
+    }
+
+    #[test]
+    fn logical_types_map_to_arrow() {
+        assert_eq!(LogicalType::BigInt.to_arrow(), DataType::Int64);
+        assert_eq!(LogicalType::Boolean.to_arrow(), DataType::Boolean);
+        assert_eq!(
+            LogicalType::Varchar { chars: 16 }.to_arrow(),
+            DataType::Utf8
+        );
+        assert_eq!(
+            LogicalType::Datetime.to_arrow(),
+            DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+    }
+}

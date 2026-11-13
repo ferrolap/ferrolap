@@ -1,0 +1,96 @@
+//! Shared load path for Stream Load and INSERT.
+//!
+//! Design: `docs/design/data-ingestion.md` (r6.1) and
+//! `docs/design/phase1-standalone-mvp.md` §3.2 and §7.2.
+//! This crate does not depend on `ferrolap-query`, any protocol crate, redb,
+//! or the columnar format. `rdkafka` is not linked; feature `kafka` is reserved.
+
+use arrow::datatypes::SchemaRef;
+use ferrolap_catalog::TableMeta;
+use ferrolap_common::{Error, Result};
+use ferrolap_sql::{IdentifierPolicy, MySqlPolicy};
+use ferrolap_storage_api::ensure_phase0_write;
+use ferrolap_types::{VarcharCheck, check_varchar_chars};
+
+pub fn projected_field_count(schema: &SchemaRef) -> usize {
+    schema.fields().len()
+}
+
+pub fn column_name_matches(reference: &str, defined: &str) -> bool {
+    MySqlPolicy.column_matches(reference, defined)
+}
+
+pub fn check_loaded_varchar(value: &str, limit: usize) -> VarcharCheck {
+    check_varchar_chars(value, limit)
+}
+
+pub fn ensure_stream_load_allowed(table: &TableMeta) -> Result<()> {
+    ensure_phase0_write(table.keys_type, table.orientation)
+}
+
+/// Does not commit rows. Primary-key and unique-key tables fail first.
+pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
+    ensure_stream_load_allowed(table)?;
+    Err(Error::unsupported(
+        "Stream Load execution is not implemented in the phase-0 scaffold",
+    ))
+}
+
+pub fn prepare_two_phase() -> Result<()> {
+    Err(Error::unsupported(
+        "two_phase_commit is not implemented in phase 0",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrolap_catalog::{ColumnMeta, KeysType, Orientation, TableMeta};
+    use ferrolap_common::{ColumnId, ErrorKind, TableId};
+    use ferrolap_types::LogicalType;
+
+    fn table(keys: KeysType, orientation: Orientation) -> TableMeta {
+        let mut table = TableMeta::duplicate_column(
+            TableId(1),
+            "t",
+            vec![ColumnMeta {
+                id: ColumnId(1),
+                name: "id".to_owned(),
+                logical_type: LogicalType::BigInt,
+                nullable: true,
+            }],
+        );
+        table.keys_type = keys;
+        table.orientation = orientation;
+        table
+    }
+
+    #[test]
+    fn pk_load_is_unsupported_and_not_success() {
+        let err = execute_stream_load(&table(KeysType::PrimaryKeys, Orientation::Row)).unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        assert!(err.message().contains("phase 0"));
+        assert!(!matches!(err.kind(), ErrorKind::AlreadyExists(_)));
+        let err =
+            execute_stream_load(&table(KeysType::UniqueKeys, Orientation::Column)).unwrap_err();
+        assert!(err.message().contains("phase 0"));
+        let duplicate =
+            execute_stream_load(&table(KeysType::DupKeys, Orientation::Column)).unwrap_err();
+        assert!(
+            !duplicate
+                .message()
+                .contains("phase 0 has not implemented primary key")
+        );
+        assert!(
+            prepare_two_phase()
+                .unwrap_err()
+                .message()
+                .contains("two_phase_commit")
+        );
+        assert!(column_name_matches("A", "a"));
+        assert!(matches!(
+            check_loaded_varchar("é", 1),
+            VarcharCheck::Ok { chars: 1, .. }
+        ));
+    }
+}

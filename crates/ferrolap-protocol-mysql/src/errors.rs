@@ -1,0 +1,96 @@
+use ferrolap_common::{AlreadyExistsTarget, ErrorKind};
+
+/// MySQL errno and SQLSTATE for one [`ErrorKind`].
+///
+/// Phase-0 unimplemented primary-key and unique-key writes are
+/// [`ErrorKind::Unsupported`] (1235 / 42000). [`AlreadyExistsTarget::UniqueKey`]
+/// is reserved for phase-1 conflicts (1062 / 23000) and is not that condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MysqlMappedError {
+    pub errno: u16,
+    pub sqlstate: &'static str,
+}
+
+pub fn map_error_kind(kind: &ErrorKind) -> MysqlMappedError {
+    match kind {
+        ErrorKind::Parse => MysqlMappedError {
+            errno: 1064,
+            sqlstate: "42000",
+        },
+        ErrorKind::DatabaseNotFound => MysqlMappedError {
+            errno: 1049,
+            sqlstate: "42000",
+        },
+        ErrorKind::TableNotFound => MysqlMappedError {
+            errno: 1146,
+            sqlstate: "42S02",
+        },
+        ErrorKind::ColumnNotFound => MysqlMappedError {
+            errno: 1054,
+            sqlstate: "42S22",
+        },
+        ErrorKind::AlreadyExists(AlreadyExistsTarget::Table) => MysqlMappedError {
+            errno: 1050,
+            sqlstate: "42S01",
+        },
+        ErrorKind::AlreadyExists(AlreadyExistsTarget::Database) => MysqlMappedError {
+            errno: 1007,
+            sqlstate: "HY000",
+        },
+        ErrorKind::AlreadyExists(AlreadyExistsTarget::UniqueKey) => MysqlMappedError {
+            errno: 1062,
+            sqlstate: "23000",
+        },
+        ErrorKind::AccessDenied => MysqlMappedError {
+            errno: 1045,
+            sqlstate: "28000",
+        },
+        ErrorKind::Unsupported => MysqlMappedError {
+            errno: 1235,
+            sqlstate: "42000",
+        },
+        ErrorKind::Conflict | ErrorKind::ResourceExhausted | ErrorKind::Internal => {
+            MysqlMappedError {
+                errno: 1105,
+                sqlstate: "HY000",
+            }
+        }
+        ErrorKind::Timeout => MysqlMappedError {
+            errno: 3024,
+            sqlstate: "HY000",
+        },
+        ErrorKind::Cancelled => MysqlMappedError {
+            errno: 1317,
+            sqlstate: "70100",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_separates_exists_conflict_and_unsupported() {
+        assert_eq!(map_error_kind(&ErrorKind::Unsupported).errno, 1235);
+        assert_ne!(map_error_kind(&ErrorKind::Unsupported).errno, 1062);
+        assert_eq!(
+            map_error_kind(&ErrorKind::AlreadyExists(AlreadyExistsTarget::UniqueKey)),
+            MysqlMappedError {
+                errno: 1062,
+                sqlstate: "23000"
+            }
+        );
+        assert_eq!(
+            map_error_kind(&ErrorKind::AlreadyExists(AlreadyExistsTarget::Table)).errno,
+            1050
+        );
+        assert_eq!(
+            map_error_kind(&ErrorKind::AlreadyExists(AlreadyExistsTarget::Database)).errno,
+            1007
+        );
+        assert_eq!(map_error_kind(&ErrorKind::Conflict).errno, 1105);
+        assert_eq!(map_error_kind(&ErrorKind::Timeout).errno, 3024);
+        assert_eq!(map_error_kind(&ErrorKind::Cancelled).errno, 1317);
+    }
+}

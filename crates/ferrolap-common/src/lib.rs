@@ -1,0 +1,15 @@
+//! Shared errors, identifiers, and startup configuration.
+//!
+//! Design: `docs/design/phase1-standalone-mvp.md` §3.2 and §3.4 (error kinds),
+//! §6.6 (how protocols map those kinds), and §7.3 (configuration and Q-T12).
+
+mod config;
+mod error;
+mod id;
+
+pub use config::{
+    AuthConfig, AuthUser, Config, HttpConfig, MysqlConfig, PostgresConfig, ServerConfig,
+    StorageConfig, is_loopback_host, parse_duration,
+};
+pub use error::{AlreadyExistsTarget, Error, ErrorKind, Result};
+pub use id::{ColumnId, DbId, JobKind, QueryId, SchedulingGroupId, TableId, TxnId};

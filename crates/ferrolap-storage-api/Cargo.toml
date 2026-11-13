@@ -1,0 +1,27 @@
+[package]
+name = "ferrolap-storage-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Table format traits, snapshots, and the in-memory row-store test double."
+
+[dependencies]
+arrow = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+ferrolap-catalog = { workspace = true }
+ferrolap-common = { workspace = true }
+futures = { workspace = true }
+object_store = { workspace = true }
+serde = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+ferrolap-types = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

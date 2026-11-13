@@ -1,0 +1,376 @@
+use std::sync::Arc;
+
+use arrow::array::{BooleanArray, RecordBatch, new_null_array};
+use arrow::datatypes::{Field, Schema, SchemaRef};
+use async_trait::async_trait;
+use object_store::ObjectStore;
+
+use ferrolap_catalog::TableMeta;
+use ferrolap_common::{Error, Result, TableId, TxnId};
+
+use crate::{
+    EngineKind, FormatCaps, ManifestKind, PendingCommit, PointLookup, PredicateOps,
+    ResolvedSnapshot, RowStore, SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest, SegmentFormatId,
+    SendableBatchStream, Snapshot, SnapshotOp, TableFormat, TableHandle, TableHead, TableReader,
+    TableSummary, TableWriter, WriteOptions, ensure_phase0_write,
+};
+
+const MEM_KEYS: &[ferrolap_catalog::KeysType] = &[
+    ferrolap_catalog::KeysType::DupKeys,
+    ferrolap_catalog::KeysType::PrimaryKeys,
+    ferrolap_catalog::KeysType::UniqueKeys,
+];
+
+/// In-memory test double for the row and hybrid point-lookup contract.
+///
+/// Writes of primary-key, unique-key, row, and hybrid tables return
+/// [`crate::PHASE0_PK_UNIQUE_WRITE`]. The double does not publish those rows.
+pub struct MemEngine {
+    store: Arc<dyn ObjectStore>,
+    kind: EngineKind,
+}
+
+impl MemEngine {
+    pub fn row(store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            store,
+            kind: EngineKind::Row,
+        }
+    }
+
+    pub fn hybrid(store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            store,
+            kind: EngineKind::Hybrid,
+        }
+    }
+
+    pub fn store_label(&self) -> String {
+        self.store.to_string()
+    }
+}
+
+impl TableFormat for MemEngine {
+    fn kind(&self) -> EngineKind {
+        self.kind
+    }
+
+    fn capabilities(&self) -> FormatCaps {
+        FormatCaps {
+            key_models: MEM_KEYS,
+            predicate_ops: PredicateOps::mvp(),
+            point_lookup: true,
+            deletion_vector: false,
+        }
+    }
+
+    fn open(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<Arc<dyn TableHandle>> {
+        let _ = store;
+        Ok(Arc::new(MemHandle {
+            table: table.clone(),
+            schema: schema_of(table),
+        }))
+    }
+}
+
+struct MemHandle {
+    table: TableMeta,
+    schema: SchemaRef,
+}
+
+#[async_trait]
+impl TableHandle for MemHandle {
+    async fn load_snapshot(&self, head: &TableHead) -> Result<Arc<ResolvedSnapshot>> {
+        Ok(Arc::new(empty_snapshot(self.table.id, head)))
+    }
+
+    fn reader(&self, snapshot: Arc<ResolvedSnapshot>) -> Result<Box<dyn TableReader>> {
+        Ok(Box::new(MemReader {
+            table_id: self.table.id,
+            schema: Arc::clone(&self.schema),
+            bound: snapshot,
+        }))
+    }
+
+    async fn writer(&self, txn: TxnId, opts: WriteOptions) -> Result<Box<dyn TableWriter>> {
+        ensure_phase0_write(self.table.keys_type, self.table.orientation)?;
+        Ok(Box::new(MemWriter { txn, opts }))
+    }
+
+    fn point_lookup(&self) -> Option<&dyn PointLookup> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl PointLookup for MemHandle {
+    async fn lookup(
+        &self,
+        keys: &RecordBatch,
+        snapshot: &ResolvedSnapshot,
+        projection: &[usize],
+    ) -> Result<(RecordBatch, BooleanArray)> {
+        // The handle is not bound to one snapshot; readers are. This entry
+        // still refuses to invent hits.
+        let _ = snapshot.data_epoch;
+        not_found(&self.schema, keys, projection)
+    }
+}
+
+#[async_trait]
+impl RowStore for MemHandle {
+    async fn apply(
+        &self,
+        _txn: TxnId,
+        _upserts: &RecordBatch,
+        _deletes: &RecordBatch,
+    ) -> Result<PendingCommit> {
+        Err(Error::unsupported(crate::PHASE0_PK_UNIQUE_WRITE))
+    }
+
+    fn point_lookup(&self) -> &dyn PointLookup {
+        self
+    }
+}
+
+struct MemReader {
+    table_id: TableId,
+    schema: SchemaRef,
+    bound: Arc<ResolvedSnapshot>,
+}
+
+impl TableReader for MemReader {
+    fn plan(&self, req: &ScanRequest) -> Result<ScanPlan> {
+        Ok(ScanPlan {
+            files: Vec::new(),
+            pushdown: vec![crate::PushdownKind::Inexact; req.filters.len()],
+            pruning: crate::PruningMetrics::default(),
+            est_rows: crate::Estimate { rows: 0.0 },
+            output_order: None,
+            agg_result: None,
+        })
+    }
+
+    fn scan(&self, _req: ScanRequest) -> Result<SendableBatchStream> {
+        let _ = self.table_id;
+        Err(Error::unsupported(
+            "MemEngine scan is not implemented in the phase-0 scaffold",
+        ))
+    }
+
+    fn point_lookup(&self) -> Option<&dyn PointLookup> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl PointLookup for MemReader {
+    async fn lookup(
+        &self,
+        keys: &RecordBatch,
+        snapshot: &ResolvedSnapshot,
+        projection: &[usize],
+    ) -> Result<(RecordBatch, BooleanArray)> {
+        if !same_snapshot(&self.bound, snapshot) {
+            return Err(Error::unsupported(
+                "point_lookup cannot rebind snapshot; the reader is bound to the statement snapshot",
+            ));
+        }
+        not_found(&self.schema, keys, projection)
+    }
+}
+
+struct MemWriter {
+    txn: TxnId,
+    opts: WriteOptions,
+}
+
+#[async_trait]
+impl TableWriter for MemWriter {
+    async fn write(&mut self, _batch: RecordBatch) -> Result<()> {
+        let _ = (self.txn, &self.opts);
+        Err(Error::unsupported(
+            "MemEngine duplicate persistence is not implemented in the phase-0 scaffold",
+        ))
+    }
+
+    async fn finish(self: Box<Self>) -> Result<PendingCommit> {
+        Err(Error::unsupported(
+            "MemEngine duplicate persistence is not implemented in the phase-0 scaffold",
+        ))
+    }
+
+    async fn abort(self: Box<Self>) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn schema_of(table: &TableMeta) -> SchemaRef {
+    let fields = table
+        .columns
+        .iter()
+        .map(|column| Field::new(column.name.clone(), column.arrow_type(), column.nullable))
+        .collect::<Vec<_>>();
+    Arc::new(Schema::new(fields))
+}
+
+fn empty_snapshot(table: TableId, head: &TableHead) -> ResolvedSnapshot {
+    ResolvedSnapshot {
+        data_epoch: head.data_epoch,
+        manifests: Vec::new(),
+        snapshot: Snapshot {
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            snapshot_id: crate::new_file_id(),
+            table_id: table,
+            version: head.version,
+            parent_version: None,
+            parent_path: None,
+            schema_version: 0,
+            timestamp_ms: 0,
+            operation: SnapshotOp::Create,
+            manifests: Vec::new(),
+            summary: TableSummary {
+                num_rows: 0,
+                bytes: 0,
+                num_files: 0,
+                num_manifests: 0,
+                columns: Vec::new(),
+            },
+            properties: std::collections::BTreeMap::from([(
+                "snapshot_path".to_owned(),
+                head.snapshot_path.clone(),
+            )]),
+        },
+    }
+}
+
+fn same_snapshot(bound: &ResolvedSnapshot, other: &ResolvedSnapshot) -> bool {
+    bound.data_epoch == other.data_epoch
+        && bound.snapshot.version == other.snapshot.version
+        && bound.snapshot.snapshot_id == other.snapshot.snapshot_id
+}
+
+fn not_found(
+    schema: &SchemaRef,
+    keys: &RecordBatch,
+    projection: &[usize],
+) -> Result<(RecordBatch, BooleanArray)> {
+    if projection.iter().any(|idx| *idx >= schema.fields().len()) {
+        return Err(Error::internal("point_lookup projection is out of range"));
+    }
+    let fields = projection
+        .iter()
+        .map(|idx| schema.field(*idx).clone().with_nullable(true))
+        .collect::<Vec<_>>();
+    let projected = Arc::new(Schema::new(fields));
+    let rows = keys.num_rows();
+    let columns = projected
+        .fields()
+        .iter()
+        .map(|field| new_null_array(field.data_type(), rows))
+        .collect();
+    let batch = RecordBatch::try_new(projected, columns)
+        .map_err(|err| Error::internal(format!("point_lookup batch: {err}")))?;
+    let found = BooleanArray::from(vec![false; rows]);
+    let _ = (SegmentFormatId::ParquetV0, ManifestKind::ColumnSegment);
+    Ok((batch, found))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Version;
+    use arrow::array::Int64Array;
+    use arrow::datatypes::DataType;
+    use ferrolap_catalog::{ColumnMeta, KeysType, Orientation};
+    use ferrolap_common::{ColumnId, ErrorKind, TableId};
+    use ferrolap_types::LogicalType;
+
+    fn column_table(keys: KeysType, orientation: Orientation) -> TableMeta {
+        let mut table = TableMeta::duplicate_column(
+            TableId(1),
+            "t",
+            vec![ColumnMeta {
+                id: ColumnId(1),
+                name: "id".to_owned(),
+                logical_type: LogicalType::BigInt,
+                nullable: false,
+            }],
+        );
+        table.keys_type = keys;
+        table.orientation = orientation;
+        if matches!(keys, KeysType::PrimaryKeys | KeysType::UniqueKeys) {
+            table.primary_key = vec![ColumnId(1)];
+        }
+        table
+    }
+
+    fn key_batch() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mem_engine_point_lookup_is_bound_and_finds_nothing() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let engine = MemEngine::row(Arc::clone(&store));
+        assert_eq!(engine.kind(), EngineKind::Row);
+        assert!(engine.capabilities().point_lookup);
+        assert!(!engine.store_label().is_empty());
+        assert_eq!(MemEngine::hybrid(store).kind(), EngineKind::Hybrid);
+
+        let table = column_table(KeysType::PrimaryKeys, Orientation::Row);
+        let handle = engine
+            .open(&table, Arc::new(object_store::memory::InMemory::new()))
+            .unwrap();
+        let head = TableHead {
+            version: Version(0),
+            snapshot_path: "snapshot/0.json".to_owned(),
+            data_epoch: 0,
+        };
+        let snapshot = handle.load_snapshot(&head).await.unwrap();
+        let reader = handle.reader(Arc::clone(&snapshot)).unwrap();
+        let lookup = reader
+            .point_lookup()
+            .expect("row double exposes point_lookup");
+        let (batch, found) = lookup.lookup(&key_batch(), &snapshot, &[0]).await.unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        assert!(!(0..found.len()).any(|i| found.value(i)));
+
+        let mut other = (*snapshot).clone();
+        other.snapshot.version = Version(1);
+        let err = lookup.lookup(&key_batch(), &other, &[0]).await.unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        assert!(err.message().contains("cannot rebind"));
+    }
+
+    #[tokio::test]
+    async fn pk_apply_and_writer_do_not_succeed() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let engine = MemEngine::row(Arc::clone(&store));
+        let table = column_table(KeysType::UniqueKeys, Orientation::Row);
+        let concrete = MemHandle {
+            schema: schema_of(&table),
+            table: table.clone(),
+        };
+        let keys = key_batch();
+        let err = concrete.apply(TxnId(1), &keys, &keys).await.unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        assert!(err.message().contains("phase 0"));
+        assert!(!matches!(err.kind(), ErrorKind::AlreadyExists(_)));
+
+        let handle = engine.open(&table, store).unwrap();
+        let opts = WriteOptions {
+            expected_schema_version: 0,
+            source: crate::WriteSource::Insert,
+            memory_quota: None,
+            deadline: None,
+        };
+        let err = match handle.writer(TxnId(1), opts).await {
+            Err(err) => err,
+            Ok(_) => panic!("unique-key writer returned success"),
+        };
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        assert!(err.message().contains("phase 0"));
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "ferrolap-query"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "QueryExecutor seam. The phase-0 executor is DataFusion."
+
+[dependencies]
+async-trait = { workspace = true }
+datafusion = { workspace = true }
+ferrolap-catalog = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-sql = { workspace = true }
+ferrolap-storage-api = { workspace = true }
+tokio-util = { workspace = true }
+
+[lints]
+workspace = true

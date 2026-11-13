@@ -1,0 +1,18 @@
+[package]
+name = "ferrolap-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Protocol-neutral query backend and frontend traits."
+
+[dependencies]
+arrow = { workspace = true }
+async-trait = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-types = { workspace = true }
+futures = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,75 @@
+# License policy from docs/design/phase1-standalone-mvp.md §4.4.
+# Anything not on the allow list is denied, including GPL, LGPL, AGPL,
+# BUSL-1.1, SSPL-1.0, and Elastic-2.0 (with -only / -or-later forms).
+
+[advisories]
+version = 2
+yanked = "warn"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# cargo-deny 0.20 removed the license `deny` key. These identifiers are rejected
+# because they are absent from `allow`: GPL-2.0-only, GPL-2.0-or-later,
+# GPL-3.0-only, GPL-3.0-or-later, LGPL-2.0-only, LGPL-2.0-or-later,
+# LGPL-2.1-only, LGPL-2.1-or-later, LGPL-3.0-only, LGPL-3.0-or-later,
+# AGPL-3.0-only, AGPL-3.0-or-later, BUSL-1.1, SSPL-1.0, Elastic-2.0.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # webpki-roots / webpki-root-certs 1.x, reached through rustls when TLS is enabled.
+    "CDLA-Permissive-2.0",
+    # Earlier webpki-roots. Unmodified dependency only; do not copy MPL code into the repo.
+    "MPL-2.0",
+]
+
+[licenses.private]
+ignore = false
+
+# arrow 59 -> ahash -> const-random -> tiny-keccak. CC0-1.0 is a public-domain
+# dedication, not a copyleft license. The exception is this crate only.
+[[licenses.exceptions]]
+name = "tiny-keccak"
+version = "2.0.2"
+allow = ["CC0-1.0"]
+
+[bans]
+multiple-versions = "warn"
+# `{ workspace = true }` is reported as a wildcard. Versions are pinned in the
+# workspace manifest, so that form is the one the design requires.
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# Official NDV dependency is datasketches 0.6.0 (feature hll). See §4.2 and §4.4.
+[[bans.deny]]
+name = "apache-datasketches"
+reason = "Do not bind the Apache DataSketches C++ library; use the datasketches crate."
+
+[[bans.deny]]
+name = "apache-datasketches-sys"
+reason = "Do not bind the Apache DataSketches C++ library; use the datasketches crate."
+
+[[bans.deny]]
+name = "hyperloglog"
+reason = "hyperloglog is not on the NDV allow-list; use datasketches 0.6.0."
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Phase 0 may depend on opensrv-mysql at this commit (MVP §4.2 / decision 4,
+# 2026-10-19, mysql_common 0.37). No other git source is accepted.
+# The crate is pinned in [workspace.dependencies] and is not referenced by a
+# member yet, so it stays out of Cargo.lock until protocol-mysql uses it.
+allow-git = ["https://github.com/databendlabs/opensrv.git"]
+# The git allow-list entry is unused until a crate depends on opensrv-mysql.
+unused-allowed-source = "allow"
