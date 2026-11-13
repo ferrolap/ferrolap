@@ -72,7 +72,9 @@ pub trait TableReader: Send {
 /// Point lookup against one already-bound snapshot.
 ///
 /// `found[i] == false` means the key is missing or hidden by a tombstone.
-/// A snapshot other than the bound one is an error, not a rebind.
+/// Passing a snapshot other than the bound one is an internal error: the
+/// caller handed the reader the wrong snapshot. That is not `Unsupported`,
+/// which means the format has no point-lookup capability.
 #[async_trait]
 pub trait PointLookup: Send + Sync {
     async fn lookup(
@@ -90,8 +92,15 @@ pub trait TableWriter: Send {
     async fn abort(self: Box<Self>) -> Result<()>;
 }
 
-/// Row-store apply. Phase 0's test double returns [`crate::PHASE0_PK_UNIQUE_WRITE`]
-/// instead of publishing a commit.
+/// Row-store write.
+///
+/// `apply` writes an invisible row segment and primary-key index, then returns
+/// a [`PendingCommit`](crate::PendingCommit). The caller submits that commit
+/// through [`Committer`](crate::Committer).
+/// The implementation must not open its own transaction or make the rows
+/// visible. Tombstones, latest-row-wins, and `data_epoch` belong on this path.
+/// The phase-0 scaffold may return a neutral not-implemented error; that error
+/// is not the user-facing primary-key write gate.
 #[async_trait]
 pub trait RowStore: Send + Sync {
     async fn apply(

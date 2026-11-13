@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use ferrolap_common::{DbId, Error, Result, TableId, TxnId};
+use ferrolap_common::{DbId, Error, Result, TableId, TxnId, Version};
 
 use crate::{MetaExpect, MetaWrite};
 
@@ -17,9 +17,12 @@ pub struct CommitExtras {
 
 /// Version published by a successful commit. Owned by the catalog so
 /// `TxnManager` does not depend on the storage crate.
+///
+/// `ferrolap-storage-api` implements `From<&CommitResult>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedVersion {
-    pub version: u64,
+    pub table: TableId,
+    pub version: Version,
     pub snapshot_path: String,
 }
 

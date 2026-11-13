@@ -23,8 +23,9 @@ const MEM_KEYS: &[ferrolap_catalog::KeysType] = &[
 
 /// In-memory test double for the row and hybrid point-lookup contract.
 ///
-/// Writes of primary-key, unique-key, row, and hybrid tables return
-/// [`crate::PHASE0_PK_UNIQUE_WRITE`]. The double does not publish those rows.
+/// `TableWriter` still applies the phase-0 write gate. `RowStore::apply` does
+/// not: that path will grow tombstones, latest-row-wins, and `data_epoch`
+/// handling. The scaffold returns a neutral not-implemented error instead.
 pub struct MemEngine {
     store: Arc<dyn ObjectStore>,
     kind: EngineKind,
@@ -93,7 +94,7 @@ impl TableHandle for MemHandle {
     }
 
     async fn writer(&self, txn: TxnId, opts: WriteOptions) -> Result<Box<dyn TableWriter>> {
-        ensure_phase0_write(self.table.keys_type, self.table.orientation)?;
+        ensure_phase0_write(&self.table)?;
         Ok(Box::new(MemWriter { txn, opts }))
     }
 
@@ -125,7 +126,9 @@ impl RowStore for MemHandle {
         _upserts: &RecordBatch,
         _deletes: &RecordBatch,
     ) -> Result<PendingCommit> {
-        Err(Error::unsupported(crate::PHASE0_PK_UNIQUE_WRITE))
+        Err(Error::unsupported(
+            "MemEngine row apply is not implemented in the phase-0 scaffold",
+        ))
     }
 
     fn point_lookup(&self) -> &dyn PointLookup {
@@ -172,7 +175,7 @@ impl PointLookup for MemReader {
         projection: &[usize],
     ) -> Result<(RecordBatch, BooleanArray)> {
         if !same_snapshot(&self.bound, snapshot) {
-            return Err(Error::unsupported(
+            return Err(Error::internal(
                 "point_lookup cannot rebind snapshot; the reader is bound to the statement snapshot",
             ));
         }
@@ -216,6 +219,7 @@ fn schema_of(table: &TableMeta) -> SchemaRef {
 
 fn empty_snapshot(table: TableId, head: &TableHead) -> ResolvedSnapshot {
     ResolvedSnapshot {
+        snapshot_path: head.snapshot_path.clone(),
         data_epoch: head.data_epoch,
         manifests: Vec::new(),
         snapshot: Snapshot {
@@ -236,18 +240,13 @@ fn empty_snapshot(table: TableId, head: &TableHead) -> ResolvedSnapshot {
                 num_manifests: 0,
                 columns: Vec::new(),
             },
-            properties: std::collections::BTreeMap::from([(
-                "snapshot_path".to_owned(),
-                head.snapshot_path.clone(),
-            )]),
+            properties: std::collections::BTreeMap::new(),
         },
     }
 }
 
 fn same_snapshot(bound: &ResolvedSnapshot, other: &ResolvedSnapshot) -> bool {
-    bound.data_epoch == other.data_epoch
-        && bound.snapshot.version == other.snapshot.version
-        && bound.snapshot.snapshot_id == other.snapshot.snapshot_id
+    bound.snapshot_path == other.snapshot_path
 }
 
 fn not_found(
@@ -329,18 +328,21 @@ mod tests {
             data_epoch: 0,
         };
         let snapshot = handle.load_snapshot(&head).await.unwrap();
+        let again = handle.load_snapshot(&head).await.unwrap();
+        assert_ne!(snapshot.snapshot.snapshot_id, again.snapshot.snapshot_id);
+        assert_eq!(snapshot.snapshot_path, again.snapshot_path);
         let reader = handle.reader(Arc::clone(&snapshot)).unwrap();
         let lookup = reader
             .point_lookup()
             .expect("row double exposes point_lookup");
-        let (batch, found) = lookup.lookup(&key_batch(), &snapshot, &[0]).await.unwrap();
+        let (batch, found) = lookup.lookup(&key_batch(), &again, &[0]).await.unwrap();
         assert_eq!(batch.num_rows(), 2);
         assert!(!(0..found.len()).any(|i| found.value(i)));
 
         let mut other = (*snapshot).clone();
-        other.snapshot.version = Version(1);
+        other.snapshot_path = "snapshot/other.json".to_owned();
         let err = lookup.lookup(&key_batch(), &other, &[0]).await.unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        assert_eq!(err.kind(), &ErrorKind::Internal);
         assert!(err.message().contains("cannot rebind"));
     }
 
@@ -356,8 +358,11 @@ mod tests {
         let keys = key_batch();
         let err = concrete.apply(TxnId(1), &keys, &keys).await.unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(err.message().contains("phase 0"));
-        assert!(!matches!(err.kind(), ErrorKind::AlreadyExists(_)));
+        assert!(
+            err.message()
+                .contains("not implemented in the phase-0 scaffold")
+        );
+        assert!(!err.message().contains("primary key"));
 
         let handle = engine.open(&table, store).unwrap();
         let opts = WriteOptions {

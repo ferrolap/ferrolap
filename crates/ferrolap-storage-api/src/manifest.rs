@@ -159,10 +159,13 @@ pub struct TableSummary {
     pub columns: Vec<ColumnStats>,
 }
 
-/// Snapshot parsed at statement bind time, plus the `data_epoch` copied from
-/// [`TableHead`]. A reader keeps this value and does not accept another one.
+/// Snapshot parsed at statement bind time.
+///
+/// `snapshot_path` and `data_epoch` are copied from [`TableHead`]. Identity for
+/// point lookup is `snapshot_path`, not the snapshot file's generated id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedSnapshot {
+    pub snapshot_path: String,
     pub data_epoch: u64,
     pub snapshot: Snapshot,
     pub manifests: Vec<Manifest>,

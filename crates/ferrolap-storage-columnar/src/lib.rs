@@ -74,7 +74,7 @@ impl TableHandle for ColumnarHandle {
     }
 
     async fn writer(&self, txn: TxnId, opts: WriteOptions) -> Result<Box<dyn TableWriter>> {
-        ensure_phase0_write(self.table.keys_type, self.table.orientation)?;
+        ensure_phase0_write(&self.table)?;
         Ok(Box::new(ColumnarWriter { txn, opts }))
     }
 }

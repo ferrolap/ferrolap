@@ -9,6 +9,10 @@ macro_rules! id_newtype {
 }
 
 id_newtype!(
+    /// Monotonic table version. Zero is the empty snapshot created with the table.
+    Version
+);
+id_newtype!(
     /// Internal database id. `MetaStore::next_id` allocates it.
     DbId
 );

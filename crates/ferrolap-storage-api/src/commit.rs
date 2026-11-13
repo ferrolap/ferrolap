@@ -47,6 +47,7 @@ pub enum CommitOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitResult {
+    pub table: TableId,
     pub version: Version,
     pub snapshot_path: String,
     pub base_version: Version,
@@ -54,6 +55,16 @@ pub struct CommitResult {
     pub lock_wait: Duration,
     pub commit_time: Duration,
     pub stats: WriteStats,
+}
+
+impl From<&CommitResult> for ferrolap_catalog::CommittedVersion {
+    fn from(result: &CommitResult) -> Self {
+        Self {
+            table: result.table,
+            version: result.version,
+            snapshot_path: result.snapshot_path.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -121,4 +132,32 @@ pub trait SnapshotDiff: Send + Sync {
         from: Version,
         to: Version,
     ) -> Result<FileChanges>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ferrolap_catalog::CommittedVersion;
+    use ferrolap_common::TableId;
+
+    use super::*;
+
+    #[test]
+    fn commit_result_converts_to_committed_version() {
+        let result = CommitResult {
+            table: TableId(4),
+            version: Version(9),
+            snapshot_path: "snapshot/9.json".to_owned(),
+            base_version: Version(8),
+            retries: 1,
+            lock_wait: Duration::from_millis(1),
+            commit_time: Duration::from_millis(2),
+            stats: WriteStats::default(),
+        };
+        let committed = CommittedVersion::from(&result);
+        assert_eq!(committed.table, TableId(4));
+        assert_eq!(committed.version, Version(9));
+        assert_eq!(committed.snapshot_path, "snapshot/9.json");
+    }
 }

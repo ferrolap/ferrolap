@@ -1328,7 +1328,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "datafusion",
- "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-sql",
  "ferrolap-storage-api",

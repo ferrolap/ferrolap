@@ -51,14 +51,24 @@ pub fn assemble_frontends(
 
 #[cfg(test)]
 mod tests {
-    use ferrolap_catalog::{KeysType, Orientation};
-    use ferrolap_common::ErrorKind;
+    use ferrolap_catalog::{KeysType, Orientation, TableMeta};
+    use ferrolap_common::{ColumnId, ErrorKind, TableId};
     use ferrolap_protocol_mysql::map_error_kind;
     use ferrolap_storage_api::ensure_phase0_write;
 
     #[test]
     fn unimplemented_pk_write_maps_to_mysql_1235() {
-        let err = ensure_phase0_write(KeysType::PrimaryKeys, Orientation::Column).unwrap_err();
+        let table = TableMeta {
+            id: TableId(1),
+            name: "t".to_owned(),
+            schema_version: 0,
+            keys_type: KeysType::DupKeys,
+            primary_key: vec![ColumnId(1)],
+            orientation: Orientation::Column,
+            clustering_key: Vec::new(),
+            columns: Vec::new(),
+        };
+        let err = ensure_phase0_write(&table).unwrap_err();
         let mapped = map_error_kind(err.kind());
         assert_eq!(mapped.errno, 1235);
         assert_eq!(mapped.sqlstate, "42000");

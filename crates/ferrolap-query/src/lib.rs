@@ -9,11 +9,10 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result, SchedulingGroupId};
 use ferrolap_sql::IdentifierPolicy;
 use ferrolap_sql::MySqlPolicy;
-use ferrolap_storage_api::{SnapshotSet, ensure_phase0_write};
+use ferrolap_storage_api::SnapshotSet;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
@@ -65,7 +64,6 @@ impl QueryExecutor for DataFusionExecutor {
             ctx.cancel.is_cancelled(),
             MySqlPolicy.column_matches("A", "a"),
         );
-        ensure_phase0_write(KeysType::DupKeys, Orientation::Column)?;
         Err(Error::unsupported(
             "DataFusionExecutor is not wired in the phase-0 scaffold",
         ))

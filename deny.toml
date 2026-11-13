@@ -62,6 +62,20 @@ reason = "Do not bind the Apache DataSketches C++ library; use the datasketches 
 name = "hyperloglog"
 reason = "hyperloglog is not on the NDV allow-list; use datasketches 0.6.0."
 
+# MVP §4.4: more than one version of arrow, parquet, or object_store is an error.
+# `deny-multiple-versions` does not ban a single resolved version.
+[[bans.deny]]
+name = "arrow"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "parquet"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "object_store"
+deny-multiple-versions = true
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

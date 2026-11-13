@@ -20,11 +20,12 @@ pub use commit::{
     CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, PendingCommit,
     RejectingCommitter, SnapshotDiff, WriteOptions, WriteSource, WriteStats,
 };
+pub use ferrolap_common::Version;
 pub use format::{
     FormatCaps, PointLookup, PredicateOps, RowStore, SegmentFormat, SegmentWriteContext,
     SegmentWriter, TableFormat, TableHandle, TableReader, TableWriter,
 };
-pub use head::{EngineKind, Version};
+pub use head::EngineKind;
 pub use manifest::{
     ColumnRange, ColumnStats, DataFileEntry, DeletionVectorRef, FileId, Manifest, ManifestKind,
     ManifestOrigin, ManifestRef, ResolvedSnapshot, SNAPSHOT_FORMAT_VERSION, SegmentFormatId,

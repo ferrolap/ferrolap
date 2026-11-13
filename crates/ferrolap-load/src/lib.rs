@@ -25,7 +25,7 @@ pub fn check_loaded_varchar(value: &str, limit: usize) -> VarcharCheck {
 }
 
 pub fn ensure_stream_load_allowed(table: &TableMeta) -> Result<()> {
-    ensure_phase0_write(table.keys_type, table.orientation)
+    ensure_phase0_write(table)
 }
 
 /// Does not commit rows. Primary-key and unique-key tables fail first.
