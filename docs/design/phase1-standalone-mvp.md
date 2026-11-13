@@ -4,7 +4,7 @@
 > **日期**：2026-11-13
 > **许可证**：Apache-2.0
 > **上游文档**：[Ferrolap 架构选型：主流 OLAP 系统逐模块对比](../architecture/olap-architecture-comparison.md)（主参考，对比 Doris、StarRocks、Hologres、ClickHouse、Databend、DuckDB、DataFusion、Snowflake）；较早的两方版本见 [doris-vs-starrocks.md](../architecture/doris-vs-starrocks.md)。本文的“单机 MVP”即对比文档路线图中的“阶段 0”。
-> **仓库现状**（2026-11-13）：`main` 只有一个 `README.md`；PR #1 加入了 `LICENSE`（Apache-2.0）、`docs/README.md` 和 `docs/architecture/`、`docs/design/` 下的文档，没有代码。所以第 3 节的 workspace 布局按“在现有 docs 结构旁新增 `crates/` 等目录”设计。
+> **仓库现状**（2026-11-13）：仓库里已有 `README.md`、`LICENSE`（Apache-2.0）、`NOTICE`，以及 `docs/` 下的文档，没有代码。第 3 节的 workspace 布局按“在这些已有文件旁新增 `crates/` 等目录”设计。
 >
 > 文中依赖版本均于 2026-11-13 在 crates.io 核实。标“建议”的内容为判断，已决策事项见 [§10.1](#101-已决策)。
 
@@ -30,7 +30,7 @@
 
 Ferrolap 用 Rust 写一个 MPP OLAP 数据库，每个模块采用参考系统中更好的设计（结论见上游对比文档）。第一阶段遵循以下原则：
 
-1. **协议可插拔**：查询引擎、catalog、存储都不依赖具体线协议。协议层是独立 crate（`ferrolap-protocol`）。MySQL 是第一个实现；PostgreSQL 放在阶段 3，按用户需求决定是否做（已决策，见 §10.1）。
+1. **协议可插拔**：查询引擎、catalog、存储都不依赖具体线协议。协议层是独立 crate（`ferrolap-protocol`）。MySQL 是第一个实现；阶段 3 前后加入 PostgreSQL 协议，具体时间视需求（已决策，见 §10.1）。
 2. **存储对象存储优先**：存储接口从第一天按“对象存储 + 不可变文件 + 元数据快照”设计（Snowflake / Databend 思路）。本地磁盘只是其中一种后端实现。表格式通过 trait 接入：列存是第一个实现；HSAP 行存点查是可选能力，MVP 不做，只预留接口（已决策）。
 3. **复用优先**：解析、优化、执行尽量复用 DataFusion / arrow-rs / sqlparser-rs。自研精力留给表格式、元数据和后续的调度与分布式层。
 4. **为阶段 1 预留接口**：仍是单二进制部署，但元数据走 `MetaStore` trait，执行走 `QueryExecutor` trait。阶段 1 换成 openraft 元数据服务和自研 Processor 调度器时，上层代码不用改。
@@ -58,7 +58,7 @@ Ferrolap 用 Rust 写一个 MPP OLAP 数据库，每个模块采用参考系统�
 - Aggregate / Primary Key 模型、`UPDATE` / `DELETE`、Compaction、服务端攒批写入（阶段 1~2）。
 - 自研 Segment v1 格式、granule 稀疏索引、ZoneMap、Bloom、倒排索引、删除向量（阶段 2）。
 - HSAP 行存 / 行列混存与点查服务：可选能力，MVP 不做，只预留接口。
-- PostgreSQL 协议的实现（阶段 3，视需求而定）；Arrow Flight SQL。
+- 阶段 3 前后加入 PostgreSQL 协议，具体时间视需求（已决策，见 §10.1）；Arrow Flight SQL 在阶段 4，MVP 不做（已决策，见 §10.1）。
 - 自研 Cascades CBO + DPhyp、写入期统计驱动的代价模型（阶段 2）。MVP 用 DataFusion 规则优化器。
 - 远端对象存储后端（S3 等）的生产化、缓存、计算组、资源隔离（阶段 3）。MVP 的接口已按对象存储设计，S3 后端只在每日 CI 中做兼容性验证。
 - 物化视图：Dynamic Table 增量刷新和 SPJG 改写都在阶段 4。MVP 只提供快照差异接口（§5.5）。
@@ -74,8 +74,8 @@ Ferrolap 用 Rust 写一个 MPP OLAP 数据库，每个模块采用参考系统�
 ```text
 ferrolap/
 ├── README.md                     # 已有
-├── LICENSE                       # 已有（PR #1）
-├── NOTICE                        # M0 新增
+├── LICENSE                       # 已有
+├── NOTICE                        # 已有
 ├── Cargo.toml                    # [workspace]，统一 [workspace.dependencies]
 ├── Cargo.lock
 ├── rust-toolchain.toml
@@ -246,14 +246,12 @@ pub trait ProtocolFrontend: Send + Sync {
 
 **存储后端抽象：MVP 用 `object_store`，OpenDAL 作为阶段 3 的补充后端**
 
-| 方面 | object_store 0.13 | OpenDAL 0.59 |
+| 方面 | object_store 0.13 | OpenDAL 0.58.x |
 | --- | --- | --- |
 | 与 DataFusion 的关系 | DataFusion 的 Parquet 读取、`FILES()`、ListingTable 本身就基于 `ObjectStore` trait，零适配 | 需要 `object_store_opendal` 桥接，且版本要和 object_store 对齐（见 §4.2） |
 | 后端覆盖 | 本地、内存、S3、GCS、Azure、HTTP | 更广（另含 HDFS、OSS、COS、OBS 等） |
 | 对象存储语义 | `put` 整对象写、按范围读、`PutMode::Create` 条件写 | 类似 |
 | 结论 | **MVP 选用**：存储 IO 只认 `Arc<dyn ObjectStore>`，读写同一套接口 | 阶段 3 需要 object_store 不支持的后端时，经桥接接入，对上层透明 |
-
-这和对比文档中“opendal 本地文件系统后端”的建议有出入，原因是 DataFusion 55.2 与 OpenDAL 最新桥接版本不兼容，而且 MVP 不需要额外后端。已列为待确认项 P1。
 
 **opensrv-mysql**：databendlabs 维护，Apache-2.0，Databend 生产环境在用，提供握手、`mysql_native_password`、`COM_QUERY`/`COM_STMT_*` 回调和行编码。短期用 git 依赖固定提交（已决策），确实需要改动时再 fork。它被封装在 `protocol-mysql` 内部，将来换成基于 `mysql_common` 自写也不影响核心。
 
@@ -350,17 +348,18 @@ pub trait SnapshotDiff {
 1. TableWriter 写数据文件：每个文件用 UUIDv7 命名、整对象 put，完成后才进入下一步
 2. 写 Manifest（同样是唯一命名的不可变对象）
 3. 读取当前表头 → 生成新 Snapshot（parent = 当前 version，manifest = 旧列表 + 新 Manifest）→ put
-4. MetaStore CAS(table_head: 旧 → 新)，redb 以 Durability::Immediate 落盘   ← 提交点
+4. 先确认本次 Snapshot 引用的数据文件和 Manifest 都还在，再 MetaStore CAS(table_head: 旧 → 新)，redb 以 Durability::Immediate 落盘   ← 提交点
 5. CAS 失败（并发提交）：Duplicate 只追加、无冲突，基于新表头重新生成 Snapshot 后重试（不重写数据和 Manifest），超过重试上限则报错
 ```
 
 - **第 4 步之前崩溃**：已写的文件没有被任何 Snapshot 引用，对读者不可见，由 GC 回收。启动时不需要恢复扫描。
 - **第 4 步之后崩溃**：数据和元数据都已持久化。
-- **GC / 快照过期**：后台任务按保留策略（默认保留 24 小时内的 Snapshot，且至少保留最新一个）删除过期 Snapshot，再删除不再被任何保留快照引用、且创建时间早于宽限期（默认 1 小时，避免误删进行中事务的文件）的 Manifest 和数据文件。对比文档风险 6（旧文件累积）由此覆盖。
+- **提交前核对**：CAS 之前，提交器确认 Snapshot 引用的数据文件和 Manifest 都还在。缺了就放弃本次提交并报错，不把已经不在的文件写成已提交。
+- **GC / 快照过期**：后台任务按保留策略（默认保留 24 小时内的 Snapshot，且至少保留最新一个）删除过期 Snapshot，再删除不再被任何保留快照引用的 Manifest 和数据文件。进行中事务的文件登记在 MetaStore 里，GC 跳过这些文件，不删除。宽限期（默认 1 小时）是第二道保护。启动时检查宽限期大于导入超时和事务超时的上限，否则拒绝启动。对比文档风险 6（旧文件累积）由此覆盖。
 - **TRUNCATE**：提交一个空 Snapshot。**DROP TABLE**：删除 catalog 项和表头指针，文件交给 GC 延迟清理。
 - **小文件保护**（MVP 没有 Compaction）：单表可见数据文件数超过 `max_files_per_table`（默认 10,000）时拒绝写入并给出提示。服务端攒批写入在阶段 1 做。
 
-**本地文件系统后端的持久性要求**：object_store 自带的 `LocalFileSystem` 在 put 时先写临时文件再 rename，但不做 fsync。所以 Ferrolap 的本地后端用一个包装实现：写到同目录下的临时文件 → fsync 文件 → rename 到最终名 → **fsync 父目录**，全部完成后 put 才返回。rename 只是为了让读者和 GC 看不到写了一半的文件；即使 rename 不是原子的，文件未被引用之前也不会影响正确性。临时文件统一用 `.tmp-` 前缀，读者忽略，由 GC 清理。
+**本地文件系统后端的持久性要求**：object_store 自带的 `LocalFileSystem` 在 put 时先写临时文件再改名，但不做 fsync。Ferrolap 的本地后端自己包装：写到同目录下的临时文件 → fsync 文件 → 换成最终名 → **fsync 父目录**，全部完成后 put 才返回。`PutMode::Create` 用 `hard_link` 或 `renameat2(RENAME_NOREPLACE)` 换成最终名，已有文件绝不覆盖；普通 `rename` 只用于覆盖模式。临时文件统一用 `.tmp-` 前缀，读者忽略，由 GC 清理。
 
 ### 5.5 Catalog 与 MetaStore
 
@@ -515,7 +514,7 @@ SHOW VARIABLES [LIKE ...]; SHOW PROCESSLIST;
 | `GET /metrics` | Prometheus 指标：连接数、QPS、查询耗时、导入量、文件数、GC 统计 |
 | `PUT /api/{db}/{table}/_stream_load` | Stream Load |
 
-Stream Load 兼容范围：HTTP Basic 认证；header 支持 `label`（幂等，保存 3 天）、`format`（csv/json）、`column_separator`、`row_delimiter`、`columns`（只做列名映射）、`skip_header`、`strip_outer_array`、`max_filter_ratio`、`timeout`；正确处理 `Expect: 100-continue`；响应字段沿用 Doris/StarRocks（`TxnId`、`Label`、`Status`、`Message`、`NumberTotalRows`、`NumberLoadedRows`、`NumberFilteredRows`、`LoadBytes`、`LoadTimeMs`）；请求体按流解码，默认上限 10GB。一次 Stream Load 对应一次快照提交（§5.4）。
+Stream Load 兼容范围：HTTP Basic 认证；header 支持 `label`（幂等，保存 3 天）、`format`（csv/json）、`column_separator`、`row_delimiter`、`columns`（只做列名映射）、`skip_header`、`strip_outer_array`、`max_filter_ratio`、`timeout`；正确处理 `Expect: 100-continue`；响应字段沿用 Doris/StarRocks（`TxnId`、`Label`、`Status`、`Message`、`NumberTotalRows`、`NumberLoadedRows`、`NumberFilteredRows`、`LoadBytes`、`LoadTimeMs`）；请求体按流解码，默认上限 10GB。一次 Stream Load 对应一次快照提交（§5.4）：进行中的导入在 MetaStore 里记为活动事务，孤儿 GC 不删它的文件，CAS 前再核对文件仍在。导入超时必须小于 `storage.orphan_grace_period`，启动时检查这一点。
 
 ### 7.3 配置（`conf/ferrolap.toml`）
 
@@ -549,7 +548,7 @@ format = "columnar"            # 预留 row / hybrid（HSAP 可选能力）
 write_buffer_size = "256MB"
 max_files_per_table = 10000
 snapshot_retention = "24h"
-orphan_grace_period = "1h"
+orphan_grace_period = "1h"     # 须大于导入超时和事务超时的上限，启动时检查
 files_allowed_dirs = []
 
 [query]
@@ -591,7 +590,8 @@ dir = "./log"
 ### 8.2 基准数据与许可证
 
 - **ClickBench**：仓库许可证为 **CC BY-NC-SA 4.0**（已核实），与 Apache-2.0 不兼容。它的 DDL、查询和数据**都不拷进本仓库**。`benchmarks/clickbench/fetch.sh` 在运行时从 ClickBench 仓库的固定提交下载 DDL/查询、从官方地址下载数据集，放到 `.gitignore` 中的目录；本仓库只保存适配脚本（例如把 DDL 转成 Ferrolap 方言的转换逻辑）。
-- **TPC-H / SSB**：数据由 `tpchgen`（Apache-2.0 独立实现）生成。对外一律称为“基于 TPC-H 的派生测试”，结果注明“非官方、未经审计、不可与 TPC 公布的结果比较”，遵守 TPC EULA 对使用 TPC 名称和发布结果的限制。查询文本是否入库待确认（P4）；倾向于运行时生成或下载，与 ClickBench 同样处理。SSB 由 TPC-H 派生，按同样方式处理。
+- **TPC-H**：数据由 `tpchgen`（Apache-2.0 独立实现）生成。对外一律称为“基于 TPC-H 的派生测试”，结果注明“非官方、未经审计、不可与 TPC 公布的结果比较”，遵守 TPC EULA 对使用 TPC 名称和发布结果的限制。查询文本不入库，基准在运行时获取（已决策，见 §10.1）。
+- **SSB**：数据用 `ssb-dbgen` 生成，或由 TPC-H 数据转换而来，不用 `tpchgen`。许可证待基准工程师确认。查询文本同样不入库，运行时获取。
 
 ### 8.3 CI（GitHub Actions）
 
@@ -609,7 +609,7 @@ dir = "./log"
 
 | 里程碑 | 交付物 | 验收标准 |
 | --- | --- | --- |
-| **M0 工程骨架** | workspace、`rust-toolchain.toml`（1.100.0）、`deny.toml`（§4.4）、`NOTICE`、各 crate 空壳和依赖方向；`ferrolap-common`；CI 第 1~4 步 | build / test / clippy / deny 全绿；依赖方向检查脚本可用；`ferrolapd --config` 能启动并正常退出 |
+| **M0 工程骨架** | workspace、`rust-toolchain.toml`（1.100.0）、`deny.toml`（§4.4）、各 crate 空壳和依赖方向；`ferrolap-common`；CI 第 1~4 步。`LICENSE` 与 `NOTICE` 已在仓库中 | build / test / clippy / deny 全绿；依赖方向检查脚本可用；`ferrolapd --config` 能启动并正常退出 |
 | **M1 核心抽象** | `ferrolap-types`；`ferrolap-catalog`（含 `MetaStore` trait 和内存实现）；`ferrolap-storage-api`（`TableFormat` 等 trait、Snapshot/Manifest 模型、`Committer`、`SnapshotDiff`、存储后端工厂、`MemEngine`）；`ferrolap-protocol`；`IdentifierPolicy` trait | trait 都有 rustdoc；`MemEngine` 通过存储一致性套件；不依赖任何具体格式、协议或 DataFusion |
 | **M2 SQL 与查询（内存）** | `ferrolap-sql`（方言、DDL、`MySqlPolicy`）；`ferrolap-query`（DataFusion 适配、`QueryExecutor` + `DataFusionExecutor`、INSERT Sink、系统变量、函数）；`ferrolap-session`（会话、`Engine`、调度组字段、准入控制）；`ferrolap-testkit` 和进程内 sqllogictest | 基于 `MemEngine` 的 `.slt` 覆盖 DDL、INSERT 和 TPC-H 派生的 22 条查询（SF0.01）；大小写规则用例通过；不支持的 DDL 返回清晰的 `Unsupported` |
 | **M3 MetaStore 持久化** | `ferrolap-meta-local`（redb）：catalog、`table_head` CAS、ID 分配、label、事务记录；`LOCK` 文件 | 重启后元数据完整；`MetaStore` 一致性套件在内存和 redb 两种实现上都通过；并发 CAS 测试通过 |
@@ -628,9 +628,9 @@ dir = "./log"
 
 | # | 事项 | 结论 |
 | --- | --- | --- |
-| Q1 | 协议路线 | 先做 MySQL 协议，后加 PostgreSQL。协议层从第一天可插拔（`ferrolap-protocol`）。PostgreSQL（pgwire）在阶段 3 前后视用户需求落地，与对比文档路线图一致 |
+| Q1 | 协议路线 | 先做 MySQL 协议。阶段 3 前后加入 PostgreSQL 协议，具体时间视需求。协议层从第一天可插拔（`ferrolap-protocol`） |
 | Q2 | HSAP 行存点查 | 只作为可选能力，排在 Primary Key 表之后。MVP 不做，只预留 `FormatKind::Row/Hybrid`、`point_lookup` 和 `orientation` 属性 |
-| — | 存储接口取向 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端（§5）。MVP 后端抽象用 object_store（理由见 §4.3，待项目经理确认 P1） |
+| — | 存储接口取向 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端（§5）。阶段 0 的访问库见 P1 |
 | — | Databend 组件 | databend-meta 和 Databend 维护的 iceberg-rust 分支只参考，不直接依赖 |
 | Q3 | 数据文件格式 | v0 用 Parquet，阶段 2 推出自研 v1；格式版本写入文件和 Manifest |
 | Q4 | 单机元数据存储 | 用 redb 实现 `MetaStore`，只保存 catalog、表头指针、ID、label 等少量可变状态；阶段 1 换成 openraft 元数据服务 |
@@ -645,19 +645,19 @@ dir = "./log"
 | — | 执行调度 | Databend 式 Processor 图 + Doris 时间片 + Hologres 调度组，阶段 1 实现；MVP 用 DataFusion 执行，预留 `QueryExecutor` 和调度组接口（§3.5） |
 | — | 物化视图 | 刷新采用 Dynamic Table 增量模型，改写以 Doris SPJG 为规格，阶段 4 实现；MVP 不纳入，只预留快照差异接口和后台任务框架 |
 | — | 位图库 | roaring 0.12.0，阶段 2 用于删除向量 |
+| P1 | 阶段 0 存储访问库 | object_store 0.13；opendal 留到阶段 3，经 `object_store_opendal` 放在存储 trait 之后。见对比文档「项目经理补充决定」第 1 条 |
+| P4 | 基准查询文本 | TPC-H 与 ClickBench 的查询文本不入库，基准在运行时获取。见对比文档「项目经理补充决定」第 5 条 |
+| P8 | Arrow Flight SQL | 阶段 4 交付，MVP 不做。见对比文档「项目经理补充决定」第 2 条 |
 
 ### 10.2 待决策 / 待实测
 
 | # | 问题 | 选项 | 倾向建议 | 负责人 |
 | --- | --- | --- | --- | --- |
-| P1 | 存储后端抽象用 object_store 还是 OpenDAL（对比文档写的是 opendal） | object_store 原生 / OpenDAL 原生 + 桥接给 DataFusion | MVP 用 object_store 0.13，阶段 3 用 `object_store_opendal` 补充后端 | 项目经理确认 |
 | P2 | 表头指针和 catalog 放在哪里 | MetaStore CAS / 对象存储条件写（Iceberg/Delta 方式） | MVP 用 MetaStore CAS；条件写作为远期“完全无状态”选项 | 存储层详细设计 |
 | P3 | Manifest / Snapshot 编码与文件参数 | JSON / 二进制（prost 等） | MVP 用 JSON（带 `format_version`），视规模再改 | 存储层详细设计 |
-| P4 | TPC-H / SSB 查询文本是否入库（TPC EULA） | 入库 / 运行时生成或下载 | 运行时获取；如需入库先做法务确认 | 项目经理 |
 | P5 | MySQL 9.x 客户端对 `mysql_native_password` 的支持 | — | M5 实测；不通过则提前实现 `caching_sha2_password`（RSA 交换，不依赖 TLS） | 协议负责人 |
 | P6 | opensrv 对 `CLIENT_DEPRECATE_EOF`、AuthSwitch 细节的支持 | 用上游 / fork 补丁 | M5 实测后决定是否 fork | 协议负责人 |
 | P7 | MSRV | 保持 1.94 / 提高到 1.95 | 保持 1.94；M9 落地时提高到 1.95 | 项目经理 |
-| P8 | Arrow Flight SQL 的时间点（对比文档第 14 节说“同时提供”，路线图放在阶段 4） | MVP / 阶段 4 | 阶段 4，MVP 不做 | 项目经理确认 |
 | P9 | 高频小写入：MVP 只靠文件数上限是否够 | 文件数上限 / 提前做服务端攒批 | MVP 用上限，阶段 1 做攒批 | 项目经理 |
 
 ## 11. 参考资料

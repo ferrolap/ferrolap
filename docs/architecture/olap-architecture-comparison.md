@@ -1,6 +1,6 @@
 # Ferrolap 架构选型：主流 OLAP 系统逐模块对比
 
-> **文档性质**：本文是 Ferrolap 项目的架构选型建议文档（recommendation doc），供团队讨论参考，不是最终决定。
+> **文档性质**：本文是 Ferrolap 项目的架构选型建议文档（recommendation doc），供团队讨论参考。文中的决策记录截至 2026-11-13。
 > **许可证**：Apache-2.0
 > **整理日期**：2026-11-13
 > **前一版**：[doris-vs-starrocks.md](./doris-vs-starrocks.md)（Doris 与 StarRocks 两方对比，已被本文取代，仅作历史保留）
@@ -10,7 +10,7 @@
 ## 目录
 
 - [结论速览](#结论速览)
-- [需要 Wei 决策的事项](#需要-wei-决策的事项)
+- [已定决策](#已定决策)
 - [八个系统概览](#八个系统概览)
 - [Databend：Rust 参考实现与可复用 crate](#databendrust-参考实现与可复用-crate)
 - [逐模块对比](#逐模块对比)
@@ -62,7 +62,7 @@
 > - Databend 是最重要的 Rust 参考：openraft、opendal、opensrv 都出自或被它在生产中使用，roaring、tantivy、iceberg-rust 的用法也可直接参考。
 > - 协议与 HSAP 已于 2026-11-13 由 Wei 决定：先 MySQL、后加 PostgreSQL，协议层可插拔；行存点查只作可选能力，不进 MVP，接口预留。见下节。
 
-## 需要 Wei 决策的事项
+## 已定决策
 
 以下四项已于 **2026-11-13** 由 Wei 决定。
 
@@ -114,7 +114,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | openraft | databend-meta 的 Raft 共识（databendlabs 维护） | 直接用于 FE 元数据复制 |
 | opendal 0.55 | 访问 S3/GCS/Azure 等存储 | 后续可选后端，放在存储 trait 之后。阶段 0 用 object_store 0.13.x（DataFusion 55.2 的 Parquet 读取所用）。当前 OpenDAL 桥接要求 object_store 0.14，与之不相容 |
 | opensrv-mysql（git，databendlabs/opensrv） | MySQL 协议服务端 | 阶段 0 直接用（决策 1：先 MySQL） |
-| arrow / arrow-flight 58.x（含 `flight-sql-experimental`） | 内存格式、Flight SQL 服务 | 内存格式跟随 DataFusion。跨节点 Exchange 在阶段 1。Arrow Flight SQL 在阶段 4 交付，不与阶段 0 同时提供 |
+| arrow / arrow-flight 59.x（feature `flight-sql`） | 内存格式、Flight SQL 服务 | 内存格式跟随 DataFusion，Flight SQL 用 arrow-flight 59.x 的 `flight-sql` feature。跨节点 Exchange 在阶段 1。Arrow Flight SQL 在阶段 4 交付，不与阶段 0 同时提供 |
 | parquet 58.x（`async`） | Fuse 表的 Block 文件格式 | 数据文件（Segment）v0 用 Parquet，对应 Fuse 的 Block |
 | iceberg（Databend 维护的 iceberg-rust `dev` 分支）及 glue/hms/rest/s3tables catalog | Iceberg 表读写 | 该分支只作参考，不直接依赖（决策 4）。上游只读能力推迟，见路线图 |
 | tantivy 0.26、tantivy-jieba | 全文 / 倒排索引，含中文分词 | 作为倒排索引底座的首选候选 |
@@ -303,7 +303,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | Snowflake | `COPY INTO` / Stage：文件先进入内部或外部 Stage，再用 `COPY INTO` 批量装载；也支持涓流插入。论文另提到 Web UI、ODBC/JDBC 等入口 |
 
 - **建议借鉴**：融合
-- **取舍理由**：建议：阶段 0 做 INSERT、HTTP Stream Load，以及 `FILES()` 表函数读取外部文件。`COPY INTO` / Stage 是先把文件放进 Stage、再装载进表的批量路径（Databend、Snowflake），放在阶段 0 之后。高频小写入用服务端攒批（Doris Group Commit 与 ClickHouse 异步插入是同一思路），避免产生大量小文件——在对象存储上尤其重要。
+- **取舍理由**：建议：阶段 0 做 INSERT、HTTP Stream Load，以及 `FILES()` 表函数读取外部文件。`COPY INTO` / Stage 是先把文件放进 Stage、再装载进表的批量路径（Databend、Snowflake），放在阶段 2。高频小写入用服务端攒批（Doris Group Commit 与 ClickHouse 异步插入是同一思路），避免产生大量小文件——在对象存储上尤其重要。
 - **Rust 方案**：HTTP 用 axum；poem / hyper 仍作参考。解析复用 arrow-rs CSV/JSON/Parquet；阶段 0 的外部文件经 object_store。Kafka 客户端待评估。
 - **相关 crate**：arrow-rs、object_store、axum、tokio
 - **来源**：
@@ -506,8 +506,8 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 
 1. **阶段 0：单机 MVP**：协议层可插拔，先实现 MySQL（opensrv-mysql；决策 1，2026-11-13）；sqlparser-rs + DataFusion 规划与执行；**存储接口按对象存储语义设计**（决策 3），访问库用 **object_store 0.13.x**（DataFusion 55.2 的 Parquet 读取所用；当前 OpenDAL 桥接要求 object_store 0.14，不相容，opendal 留到之后并放在存储 trait 后面）；Parquet 数据文件（Segment）+ Snapshot → Manifest；INSERT、HTTP Stream Load（axum）、**`FILES()` 表函数（外部文件读取）**；行存点查只预留接口、不实现（决策 2）。目标：单机跑通 TPC-H 与 ClickBench。这两套查询文本不入库，基准在运行时获取。Arrow Flight SQL 不在本阶段。
 2. **阶段 1：分布式 MPP**：openraft 元数据服务（**参考 databend-meta，不直接依赖**）；分区分桶与多副本；Arrow Flight 跨节点 Exchange；**自研 Processor 图调度器（Databend 式 Sync/Async 分离 + Doris 时间片 + Hologres 调度组）**；Aggregate 模型；Routine Load；**服务端攒批写入**。
-3. **阶段 2：实时更新与自研存储**：Segment v1（数据文件：**granule 稀疏主键索引**、ZoneMap、Bloom，**tantivy 倒排**）；Primary Key 表（主键索引 + **roaring 0.12.x** DelVector）、**每 Shard 单写者 + WAL + MemTable**、**`INSERT ON CONFLICT`、Fixed Plan 点查点写**；自研 Cascades + **DPhyp**、**写入期统计**。行存点查不进入 MVP（决策 2）。
-4. **阶段 3：存算分离与弹性**：S3 等对象存储成为默认后端；无状态计算节点；**一致性哈希文件分配 + file stealing**；foyer 块缓存、**结果缓存**；Resource Group；**共享数据的多计算组 + 自动扩缩**；**PostgreSQL 协议（pgwire）**。opendal 在存储 trait 之后作为可选后端，需先与 object_store 版本对齐。
+3. **阶段 2：实时更新与自研存储**：Segment v1（数据文件：**granule 稀疏主键索引**、ZoneMap、Bloom，**tantivy 倒排**）；Primary Key 表（主键索引 + **roaring 0.12.x** DelVector）、**每 Shard 单写者 + WAL + MemTable**、**`INSERT ON CONFLICT`、Fixed Plan 点查点写**；自研 Cascades + **DPhyp**、**写入期统计**；**`COPY INTO` / Stage**。
+4. **阶段 3：存算分离与弹性**：S3 等对象存储成为默认后端；无状态计算节点；**一致性哈希文件分配 + file stealing**；foyer 块缓存、**结果缓存**；Resource Group；**共享数据的多计算组 + 自动扩缩**；**PostgreSQL 协议（pgwire）**。opendal 在存储 trait 之后作为可选后端，需先与 object_store 版本对齐。**（可选，本阶段或更晚）HSAP 行存**（决策 2：不进入 MVP，阶段 0 只预留接口）。
 5. **阶段 4：物化视图与湖仓增强**：SPJG 透明改写；**Dynamic Table 式增量刷新（freshness、状态表、级联）**；Paimon/Hudi/Delta 与 Unified Catalog；Iceberg 回写；**Arrow Flight SQL（本阶段交付，不与阶段 0 同时提供）**；**Time Travel / Clone**；HBO；**沙箱 UDF（参考 arrow-udf-runtime）**。
 6. **可选 / 推迟（对齐单机 MVP 里程碑 M9）**：Iceberg 只读。`iceberg` 0.11.0 将 arrow/parquet 钉在 `^58.4`，与 DataFusion 55.2 的 arrow `^59.2` 冲突，且 MSRV 为 1.95。依赖对齐之前不进入阶段 0；不直接依赖 Databend 自维护的 iceberg-rust 分支。
 
