@@ -8,7 +8,7 @@ const config: Config = {
   // 尚未部署，占位 URL；公开可见性由 Wei 待定。
   url: 'https://example.invalid',
   baseUrl: '/',
-  organizationName: 'zhangweiwhim',
+  organizationName: 'ferrolap',
   projectName: 'ferrolap',
 
   onBrokenLinks: 'throw',

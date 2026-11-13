@@ -1207,7 +1207,7 @@ M1–M7 已全部退结，见 §4.6。实现期若文档个别用名或 `max_bat
 
 **总体方案（权威：草案 v5）**
 - `docs/design/phase1-standalone-mvp.md`（草案 v5）。文中「MVP §x」指该文件对应章节。
-- 对比文档：`docs/architecture/olap-architecture-comparison.md`。PR #1：https://github.com/zhangweiwhim/ferrolap/pull/1 。总体方案依据是草案 v5，不是 `4a2d2bb` 上的 MVP v2。
+- 对比文档：`docs/architecture/olap-architecture-comparison.md`。PR #1：https://github.com/ferrolap/ferrolap/pull/1 。总体方案依据是草案 v5，不是 `4a2d2bb` 上的 MVP v2。
 - **存储设计 r3.12**：`docs/design/storage-layer.md`。存储接口、S1–S12、内存配置名、Routine Load 阶段与 HSAP 排期以该文件为准。本文不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 当作现行版本
 - **分布式与元数据设计**：`docs/design/metadata.md` §1.3–1.9、§2.9、§3.6–3.8、§7.3、§11.3（M1–M7）
 - 术语表：`docs/glossary.md`
