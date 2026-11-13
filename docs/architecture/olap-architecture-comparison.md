@@ -71,7 +71,7 @@
 | 1 | 协议兼容路线 | A. 只做 MySQL；B. 只做 PostgreSQL；C. 先 MySQL，后加 PostgreSQL | **已决定：先做 MySQL，之后再加 PostgreSQL；协议层从一开始做成可插拔。** 详见第 14 节 |
 | 2 | 是否做 HSAP（行存 / 行列混存 + 高 QPS 点查服务） | A. 不做，纯分析；B. 阶段 2 以后做可选行存表 | **已决定：行存点查只作为可选能力，不进入 MVP，接口预留。** |
 | 3 | 存储接口以存算分离为先还是存算一体为先 | A. 本地盘为主，后加对象存储；B. 接口按对象存储设计，本地盘只是一种后端 | **已决定：存储接口以对象存储为先**（本地盘只是一种后端）。MVP 用本地文件系统后端跑通 |
-| 4 | 是否直接依赖 Databend 的组件 | A. 只参考设计；B. 直接依赖 databend-meta、Databend 的 iceberg-rust 分支等 | **已决定：databend-meta 与 Databend 自维护的 iceberg-rust 分支只作参考，不直接依赖。** opendal 是 ASF 项目（2024-01 毕业，起源于 Databend），不计入 Databend 组件，因此可以依赖，但是后续选项，放在存储 trait 之后（阶段 0 用 object_store，见下方项目经理决定）。openraft、opensrv 仍可直接使用 |
+| 4 | 是否直接依赖 Databend 的组件 | A. 只参考设计；B. 直接依赖 databend-meta、Databend 的 iceberg-rust 分支等 | **已决定（Wei，2026-11-13）：opensrv 与 openraft 可以直接依赖，阶段 0 允许 opensrv 的 git 依赖。只有 databend-meta 与 Databend 自维护的 iceberg-rust 分支只作参考，不直接依赖。** opendal 是 ASF 项目（2024-01 毕业，起源于 Databend），不计入 Databend 组件，因此可以依赖，但是后续选项，放在存储 trait 之后（阶段 0 用 object_store，见下方项目经理决定） |
 
 ### 项目经理补充决定（2026-11-13）
 

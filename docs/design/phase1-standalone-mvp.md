@@ -236,7 +236,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | 预留 `openraft` | 0.10.0 | 阶段 1 元数据服务 | |
 | 可选 `iceberg` / `iceberg-datafusion` | 0.11.0 | M9 Iceberg 只读 | **与当前选型冲突**：`iceberg` 0.11.0 要求 arrow/parquet `^58.4`，DataFusion 55.2 要求 `^59.2`；`iceberg-datafusion` 0.11.0 要求 datafusion `^54`；`iceberg` 0.11.0 的 MSRV 为 1.95，高于本项目的 1.94 |
 
-**只参考、不依赖**（已决策）：`databend-meta`（GitHub 显示许可证为 Apache-2.0）和 Databend 维护的 iceberg-rust 分支，只借鉴设计和补丁思路。Databend `ee` 目录下 Elastic-2.0 许可的代码一律不参考、不复制。
+**只参考、不依赖**（已决策，对比文档决策 4，Wei，2026-11-13）：只有 `databend-meta`（GitHub 显示许可证为 Apache-2.0）和 Databend 维护的 iceberg-rust 分支只借鉴设计、不直接依赖。`opensrv` 与 `openraft` 可以直接依赖；阶段 0 允许 `opensrv-mysql` 的 git 依赖。Databend `ee` 目录下 Elastic-2.0 许可的代码一律不参考、不复制。
 
 ### 4.3 主要选型理由
 
@@ -253,7 +253,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | 对象存储语义 | `put` 整对象写、按范围读、`PutMode::Create` 条件写 | 类似 |
 | 结论 | **MVP 选用**：存储 IO 只认 `Arc<dyn ObjectStore>`，读写同一套接口 | 阶段 3 需要 object_store 不支持的后端时，经桥接接入，对上层透明 |
 
-**opensrv-mysql**：databendlabs 维护，Apache-2.0，Databend 生产环境在用，提供握手、`mysql_native_password`、`COM_QUERY`/`COM_STMT_*` 回调和行编码。短期用 git 依赖固定提交（已决策），确实需要改动时再 fork。它被封装在 `protocol-mysql` 内部，将来换成基于 `mysql_common` 自写也不影响核心。
+**opensrv-mysql**：databendlabs 维护，Apache-2.0，Databend 生产环境在用，提供握手、`mysql_native_password`、`COM_QUERY`/`COM_STMT_*` 回调和行编码。决策 4 允许阶段 0 直接依赖：用 git 依赖固定提交（已决策），确实需要改动时再 fork。它被封装在 `protocol-mysql` 内部，将来换成基于 `mysql_common` 自写也不影响核心。
 
 **redb**：纯 Rust、ACID、单文件，不需要 C++ 工具链。在对象存储优先的设计里，它只保存少量可变状态（catalog、表头指针、ID、导入 label），见 §5.4。阶段 1 由 openraft 元数据服务取代（结构参考 databend-meta，但不依赖）。
 
@@ -631,10 +631,10 @@ dir = "./log"
 | Q1 | 协议路线 | 先做 MySQL 协议。阶段 3 前后加入 PostgreSQL 协议，具体时间视需求。协议层从第一天可插拔（`ferrolap-protocol`） |
 | Q2 | HSAP 行存点查 | 只作为可选能力，排在 Primary Key 表之后。MVP 不做，只预留 `FormatKind::Row/Hybrid`、`point_lookup` 和 `orientation` 属性 |
 | — | 存储接口取向 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端（§5）。阶段 0 的访问库见 P1 |
-| — | Databend 组件 | databend-meta 和 Databend 维护的 iceberg-rust 分支只参考，不直接依赖 |
+| — | Databend 组件 | 只有 databend-meta 和 Databend 维护的 iceberg-rust 分支只参考、不直接依赖。opensrv 与 openraft 可以直接依赖；阶段 0 允许 opensrv 的 git 依赖（对比文档决策 4） |
 | Q3 | 数据文件格式 | v0 用 Parquet，阶段 2 推出自研 v1；格式版本写入文件和 Manifest |
 | Q4 | 单机元数据存储 | 用 redb 实现 `MetaStore`，只保存 catalog、表头指针、ID、label 等少量可变状态；阶段 1 换成 openraft 元数据服务 |
-| Q5 | opensrv-mysql 引入方式 | 短期用 git 依赖固定到提交 `de6178b2`，确实需要改动时再 fork 到项目组织 |
+| Q5 | opensrv-mysql 引入方式 | 阶段 0 允许直接 git 依赖，固定到提交 `de6178b2`（决策 4）；确实需要改动时再 fork 到项目组织 |
 | Q6 | 握手版本号 | 可配置，默认 `8.0.33-ferrolap` |
 | Q7 | DataFusion 版本策略 | 跟随最新大版本，新版发布后 4 周内升级；只有 `ferrolap-query` 和 `storage-columnar` 直接接触 DataFusion |
 | Q8 | Iceberg | 作为可选里程碑 M9，前提见 §9 |
