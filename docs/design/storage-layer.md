@@ -12,7 +12,7 @@
 > - **导入设计草案**：`docs/design/data-ingestion.md`（初稿 r0，修改时间 2026-11-13 21:01:20 UTC+8，SHA-256 `63dbbc5b…0aa2`），§4 的 S1–S12 在本文 §5.9 答复。
 > - 对比文档：`docs/architecture/olap-architecture-comparison.md` @ PR #1 `0aab9c19b7727b7ef1cd49420be85f104faa0aae`。
 >
-> 依赖与 API 均于 2026-11-13 在 crates.io 下载的源码中核实：object_store 0.13.2、datafusion 55.2.0（含 `datafusion-datasource-parquet`、`datafusion-execution`、`datafusion-common` 55.2.0）、parquet 59.2.0（v3 把 workspace 钉在 59.3.2，同一 59.x 系列，本文用到的 API 未变，落地时再核一次）、roaring 0.12.0。标“建议”的是判断。本文没有任何自测的性能数字，需要实测的参数一律标为“初始值，待基准验证”。
+> 依赖与 API 均于 2026-11-13 在 crates.io 下载的源码中核实：object_store 0.13.2、datafusion 55.2.0（含 `datafusion-datasource-parquet`、`datafusion-execution`、`datafusion-common` 55.2.0）、parquet ≥59.2.0（API 于 59.2.0 核实；workspace 钉 59.3.2，与 MVP §4.2 一致，同一 59.x 系列，本文用到的 API 未变）、roaring 0.12.0。标“建议”的是判断。本文没有任何自测的性能数字，需要实测的参数一律标为“初始值，待基准验证”。
 
 ---
 
@@ -1410,7 +1410,7 @@ pub fn build_parquet_exec(
 **源码核实（2026-11-13，crates.io 下载）**
 - object_store 0.13.2 `src/local.rs`（`put_opts`、`new_staged_upload`、`LocalUpload::complete`、`is_valid_file_path`、测试 `list_hides_incomplete_uploads`）；`src/aws/precondition.rs`（`S3ConditionalPut` 默认 `ETagMatch`）；`src/client/retry.rs`（`RetryConfig` 默认值）：https://github.com/apache/arrow-rs-object-store
 - datafusion-datasource-parquet 55.2.0 `src/reader.rs`（`CachedParquetFileReaderFactory`）、`src/source.rs`（默认 `DefaultParquetFileReaderFactory`）、`src/file_format.rs`；datafusion-execution 55.2.0 `src/cache/cache_manager.rs`（`DEFAULT_METADATA_CACHE_LIMIT`）；datafusion-common 55.2.0 `src/config.rs`（`enable_page_index`、`pushdown_filters`、`bloom_filter_on_read`、`metadata_size_hint`）：https://github.com/apache/datafusion
-- parquet 59.2.0（`WriterProperties` 各 setter、`ParquetObjectWriter`、`ParquetObjectReader`、`RowSelection`）：https://github.com/apache/arrow-rs
+- parquet ≥59.2.0，workspace 钉 59.3.2（API 于 59.2.0 核实：`WriterProperties` 各 setter、`ParquetObjectWriter`、`ParquetObjectReader`、`RowSelection`）：https://github.com/apache/arrow-rs
 - roaring 0.12.0：https://github.com/RoaringBitmap/roaring-rs
 
 **设计参考**

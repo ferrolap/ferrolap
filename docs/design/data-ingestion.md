@@ -1084,7 +1084,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 
 ## 13. 外部表与 Iceberg（可选 M9）
 
-- 【已定】Iceberg 只读为可选 M9；前提：iceberg-rust 发布支持 arrow/parquet 59.x、`iceberg-datafusion` 支持 DataFusion 55.x 的版本（0.11.0 仍为 arrow `^58.4`、datafusion `^54`），MSRV 提高到至少 1.95；否则顺延到阶段 1。只依赖上游 apache/iceberg-rust（MVP §9 M9、Q8、P7）。
+- 【已定】Iceberg 只读为可选 M9；前提：iceberg-rust 发布支持 arrow/parquet 59.x、`iceberg-datafusion` 支持 DataFusion 55.x 的版本（0.11.0 仍为 arrow `^58.4`、datafusion `^54`），MSRV 提高到至少 1.95。依赖未对齐则继续可选推迟，不自动纳入阶段 1（阶段 1 已含 HSAP v1）。只依赖上游 apache/iceberg-rust（MVP §9 M9、Q8、P7）。
 - `CREATE EXTERNAL CATALOG` 在 MVP 报 `Unsupported`。
 - M9 落地后：`INSERT INTO internal_t SELECT ... FROM iceberg_catalog.db.tbl` 复用 §6.1 的 INSERT 路径，不另设导入里程碑。**【已定·项目经理 2026-11-13 决定】（P-12）**：Iceberg **增量导入不进阶段 0/1/2 必达范围**，随可选 M9 之后再评估；若届时做增量，需记录已导入的 Iceberg `snapshot_id`，经 `CommitExtras` 写入提交批次。外部 Catalog 凭证按 AR-3 的 Secret。
 - Iceberg 回写在阶段 4；Hive 分区目录、Paimon/Hudi/Delta（阶段 4）不在 MVP。

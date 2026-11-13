@@ -44,7 +44,7 @@
 | 执行调度 | DataFusion pull 式分区流，跑在独立的 CPU tokio 运行时 | Databend 式 Processor 图（Sync / Async 分离）+ Doris 式时间片 + Hologres 式调度组 | 1 |
 | 资源治理 | 准入信号量、`FairSpillPool`、超时、`KILL` | 调度组（share + vruntime）→ Resource Group（CPU 权重 / 独占核 / 内存上限 / 并发排队） | 1 / 3 |
 | 存储接口 | `TableProvider` 适配 `ferrolap-storage-api`；列存走 DataFusion `DataSourceExec` + `ParquetSource`；文件级 min/max 裁剪 | 增加 runtime filter、聚合下推、granule 索引、预取预算 | 0 起 |
-| HSAP / 点查 | 只预留并**锁住**与存储的 `PointLookup` / `RowStore` / `TableHandle::point_lookup` 接口，**不交付生产点查路径**；协议仍走现有 MySQL `COM_QUERY`，不另开点查协议 | 阶段 1 必达 PointLookup 计划与执行（主键等值 / IN，禁止走全表扫描）及按主键的 UPSERT / DELETE；阶段 2 再做行列混存下的计划选择 | 0（锁接口）/ 1 / 2 |
+| HSAP / 点查 | 将与存储的 `PointLookup` / `RowStore` / `TableHandle::point_lookup` **升为正式接口**并用替身锁住契约，**不交付生产点查路径**；协议仍走现有 MySQL `COM_QUERY`，不另开点查协议 | 阶段 1 必达 PointLookup 计划与执行（主键等值 / IN，禁止走全表扫描）及按主键的 UPSERT / DELETE；阶段 2 再做行列混存下的计划选择 | 0（正式接口，无生产路径）/ 1 / 2 |
 | MV | 不做；只依赖存储的 `SnapshotDiff` | SPJG 改写挂在 Cascades；刷新用 Dynamic Table 增量模型 | 4 |
 
 三条主线的关键判断：
@@ -110,7 +110,7 @@ phase1 草案 v5 已定：MVP 用 DataFusion 规则优化器和 DataFusion 执�
 - Cascades 框架在阶段 1 后半以**影子模式**起步（已定见 D4）。
 - 统计信息的数据模型（`ferrolap-stats`）在 MVP 就定下来，因为存储层 M4 要把它写进 Manifest（phase1 §3.5 已预留 NDV 草图字段）。
 
-另按项目经理 2026-11-13 决定（已定见 D16）：阶段 0 只锁住与存储的点查接口、不交付生产点查路径；阶段 1 必达 PointLookup（主键等值 / IN，禁止全表扫描）及按主键的 UPSERT / DELETE；阶段 2 再做行列混存下的计划选择。协议仍走 MySQL `COM_QUERY`。细节见 §9.8。
+另按项目经理 2026-11-13 决定（已定见 D16）：阶段 0 将与存储的点查接口升为正式接口并用替身锁住契约，不交付生产点查路径；阶段 1 必达 PointLookup（主键等值 / IN，禁止全表扫描）及按主键的 UPSERT / DELETE；阶段 2 再做行列混存下的计划选择。协议仍走 MySQL `COM_QUERY`。细节见 §9.8。
 
 ## 2. DataFusion 复用边界
 
@@ -875,7 +875,7 @@ impl TableProvider for FerrolapTable {
 
 ### 9.8 点查与 HSAP（必做，已定见 D16）
 
-HSAP（含行存点查）是必做能力，不再可选。排期以项目经理 2026-11-13 的决定为准：阶段 0 只预留并锁住与存储的点查接口，**不交付生产点查路径**；阶段 1 必达 PointLookup 计划与执行，并同时支持按主键的 UPSERT / DELETE；阶段 2 再做行列混存下的计划选择。
+HSAP（含行存点查）是必做能力，不再可选。排期以项目经理 2026-11-13 的决定为准：阶段 0 将与存储的点查接口升为正式接口并用替身锁住契约，**不交付生产点查路径**；阶段 1 必达 PointLookup 计划与执行，并同时支持按主键的 UPSERT / DELETE；阶段 2 再做行列混存下的计划选择。
 
 #### 接口（与存储 r3.12 已锁，不另造 trait）
 
@@ -1001,7 +1001,7 @@ pub trait RowStore: Send + Sync {
 | D13 | 新增 crate，以及 phase1 Q7 的范围 | 新增 `ferrolap-stats`（阶段 0，不依赖 DataFusion）和 `ferrolap-optimizer`（阶段 1/2）。phase1 Q7 允许直接依赖 DataFusion 的集合为：`ferrolap-query`、`ferrolap-storage-columnar`、`ferrolap-optimizer`、`ferrolap-exec`、`ferrolap-load`。**依赖方向**（数据接入 A2）：`ferrolap-load` 可以依赖 DataFusion，**不得**依赖 `ferrolap-query`；`ferrolap-query` 可以依赖 `ferrolap-load`。禁止依赖 DataFusion 的集合：`ferrolap-types`、`ferrolap-catalog`、`ferrolap-storage-api`、`ferrolap-protocol`、`ferrolap-stats`、`ferrolap-sql` | `ferrolap-stats` 必须独立，否则存储层为写统计要依赖 DataFusion，违反 phase1 §3.3。CI 依赖方向检查须覆盖允许集、禁止集，以及 load 不得依赖 query |
 | D14 | MVP 是否开启 `Utf8View` 与 Parquet `pushdown_filters` | **QE-1 用 TPC-H / ClickBench 对比后再定**，倾向开启 | 与存储 O4 一致；存储侧无依赖 |
 | D15 | 基数估计用什么数据集评测 | 先用 TPC-H / TPC-DS 派生；JOB（IMDB 数据）等许可确认后再加 | 与 phase1 P4 一样运行时获取、不入库 |
-| D16 | HSAP（含行存点查）排期 | **必做，不再可选**。阶段 0 只预留并锁住与存储的 `PointLookup` / `RowStore` / `TableHandle::point_lookup` 接口（r3.10 起锁定，沿用至 r3.12），**不交付生产点查路径**（列存 `point_lookup()` 返回 `None` 时点查 SQL 报 `Unsupported`）；阶段 1 必达 PointLookup 计划与执行（主键等值 / IN，禁止走全表扫描），语句快照与分析查询一致（O1 / QE-12），并同时支持按主键的 UPSERT / DELETE（走 `RowStore::apply` 或等价路径，提交权仍按 O10）；阶段 2 再做行列混存下的计划选择。协议仍走现有 MySQL `COM_QUERY`，不另开点查协议。UPSERT 为 MySQL 兼容语法，具体句型以产品 / 兼容清单为准 | 项目经理 2026-11-13 已定。不改变 D1–D15、O1–O10、元数据 QE-1～QE-12 的已冻结结论。细节见 §9.8，里程碑见 QE-0b / QE-6b / QE-9b |
+| D16 | HSAP（含行存点查）排期 | **必做，不再可选**。阶段 0 将与存储的 `PointLookup` / `RowStore` / `TableHandle::point_lookup` 升为正式接口并用替身锁住契约（r3.10 起锁定，沿用至 r3.12），**不交付生产点查路径**（列存 `point_lookup()` 返回 `None` 时点查 SQL 报 `Unsupported`）；阶段 1 必达 PointLookup 计划与执行（主键等值 / IN，禁止走全表扫描），语句快照与分析查询一致（O1 / QE-12），并同时支持按主键的 UPSERT / DELETE（走 `RowStore::apply` 或等价路径，提交权仍按 O10）；阶段 2 再做行列混存下的计划选择。协议仍走现有 MySQL `COM_QUERY`，不另开点查协议。UPSERT 为 MySQL 兼容语法，具体句型以产品 / 兼容清单为准 | 项目经理 2026-11-13 已定。不改变 D1–D15、O1–O10、元数据 QE-1～QE-12 的已冻结结论。细节见 §9.8，里程碑见 QE-0b / QE-6b / QE-9b |
 | D17 | `UNIQUE KEY` 映射（总体方案 Q13） | 阶段 1 映射到同一套主键实现，**不另做独立 Unique 路径**，也不提供 Merge-on-Read Unique。两种建表语法都接受；catalog 保留用户写下的 `keys_type`，点查与按键 UPSERT / DELETE 共用 `PointLookup` / `RowStore::apply`。`UNIQUE KEY (cols)` 的列即表的键。带键表默认 `orientation = row`。二级 UNIQUE、一张表多个 UNIQUE 索引阶段 1 报 `Unsupported`。只做全行 UPSERT，不做 `REPLACE` / `REPLACE_IF_NOT_NULL` | 项目经理 2026-11-13 转达：架构师已拍板，并已写入存储 r3.10（沿用至 r3.12）。细节见 §9.8 |
 
 ### 11.2 与存储层对齐（O1–O10 与 S1–S12 合并）
