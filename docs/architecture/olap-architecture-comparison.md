@@ -115,7 +115,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | opendal 0.55 | 访问 S3/GCS/Azure 等存储 | 后续可选后端，放在存储 trait 之后。阶段 0 用 object_store 0.13.x（DataFusion 55.2 的 Parquet 读取所用）。当前 OpenDAL 桥接要求 object_store 0.14，与之不相容 |
 | opensrv-mysql（git，databendlabs/opensrv） | MySQL 协议服务端 | 阶段 0 直接用（决策 1：先 MySQL） |
 | arrow / arrow-flight 59.x（feature `flight-sql`） | 内存格式、Flight SQL 服务 | 内存格式跟随 DataFusion，Flight SQL 用 arrow-flight 59.x 的 `flight-sql` feature。跨节点 Exchange 在阶段 1。Arrow Flight SQL 在阶段 4 交付，不与阶段 0 同时提供 |
-| parquet 58.x（`async`） | Fuse 表的 Block 文件格式 | 数据文件（Segment）v0 用 Parquet，对应 Fuse 的 Block |
+| parquet | Databend 用 58.x（`async`）写 Fuse 的 Block | Ferrolap 用 parquet 59.x，与 DataFusion 55.2 的 arrow/parquet `^59.2` 一致（MVP 钉 59.3.2），对应 Fuse 的 Block |
 | iceberg（Databend 维护的 iceberg-rust `dev` 分支）及 glue/hms/rest/s3tables catalog | Iceberg 表读写 | 该分支只作参考，不直接依赖（决策 4）。上游只读能力推迟，见路线图 |
 | tantivy 0.26、tantivy-jieba | 全文 / 倒排索引，含中文分词 | 作为倒排索引底座的首选候选 |
 | roaring ^0.10 | 位图 | Ferrolap 用 roaring 0.12.x 做 DelVector（2026-11-13）。表中 ^0.10 只是 Databend 当前版本 |
@@ -125,7 +125,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | poem、tonic、hyper | HTTP 服务、gRPC | HTTP 用 axum；poem / hyper 仍作参考。gRPC 参考 tonic |
 | sled、raft-log、rotbl | meta 的本地存储与日志 | 元数据本地存储选型参考 |
 
-表中的 **opendal 0.55、tantivy 0.26、roaring ^0.10** 是 Databend 当前使用的版本（2026-11-13 读其仓库根 `Cargo.toml`），不是这些 crate 在 crates.io 上的最新版本。Ferrolap 的删除向量用 roaring 0.12.x，不沿用 ^0.10。
+表中的 **opendal 0.55、tantivy 0.26、roaring ^0.10、parquet 58.x** 是 Databend 当前使用的版本（2026-11-13 读其仓库根 `Cargo.toml`），不是这些 crate 在 crates.io 上的最新版本。Ferrolap 的删除向量用 roaring 0.12.x，不沿用 ^0.10。Ferrolap 的 parquet 用 **59.x**，与 arrow-flight 59.x 以及 DataFusion 55.2 要求的 arrow/parquet `^59.2` 一致（MVP 文档钉在 59.3.2），不沿用 Databend 的 58.x。
 
 ### 值得照搬的设计模式
 

@@ -539,6 +539,7 @@ enabled = false
 enabled = true
 port = 8030
 stream_load_max_bytes = "10GB"
+stream_load_max_timeout = "30m"  # 导入超时上限，须小于 storage.orphan_grace_period
 
 [storage]
 data_dir = "./data"
@@ -548,7 +549,8 @@ format = "columnar"            # 预留 row / hybrid（HSAP 可选能力）
 write_buffer_size = "256MB"
 max_files_per_table = 10000
 snapshot_retention = "24h"
-orphan_grace_period = "1h"     # 须大于导入超时和事务超时的上限，启动时检查
+orphan_grace_period = "1h"     # 须大于 stream_load_max_timeout 与 txn_timeout，启动时检查
+txn_timeout = "30m"             # 事务超时上限，须小于 orphan_grace_period
 files_allowed_dirs = []
 
 [query]
@@ -581,7 +583,7 @@ dir = "./log"
 | 存储一致性套件 | 自研 + proptest | 同一套用例分别在 `MemEngine`、列存 + 内存后端、列存 + 本地后端上运行：写入后读出一致、快照隔离、`changes_between` 正确；在提交序列各步插入故障（kill）后重启，可见数据等于最后一次成功提交，孤儿文件能被 GC 清掉 | 每个 PR（小规模），每日（大规模） |
 | 对象存储兼容 | MinIO 容器 + object_store S3 后端 | 存储一致性套件跑在 S3 语义上，验证“对象存储优先”没有被本地后端的特性破坏 | 每日 |
 | SQL 回归 | sqllogictest 0.29.1 | 同一份 `.slt` 两种跑法：进程内直连，以及经 MySQL 协议（`mysql_async`） | 每个 PR |
-| 复用上游用例 | DataFusion `.slt`（Apache-2.0） | 挑选与 SQL 语义相关的子集，保留来源和许可证声明 | 每个 PR |
+| 复用上游用例 | DataFusion `.slt`（Apache-2.0） | 挑选与 SQL 语义相关的子集（排除 TPC-H/ClickBench 相关用例），保留来源和许可证声明 | 每个 PR |
 | 客户端集成 | Docker 客户端矩阵 | mysql CLI 8.x / **9.x**、Connector/J 8.x / 9.x、PyMySQL、Go 驱动、DBeaver 探测语句回放 | 每个 PR（CLI + JDBC），每日（全矩阵） |
 | Stream Load | curl + 集成测试 | CSV/JSON、label 去重、过滤率、大文件流式 | 每个 PR |
 | 基准 | 见 §8.2 | 结果正确性 + 耗时 | 每日 SF1；每周和发版前 SF10、ClickBench |
@@ -590,7 +592,7 @@ dir = "./log"
 ### 8.2 基准数据与许可证
 
 - **ClickBench**：仓库许可证为 **CC BY-NC-SA 4.0**（已核实），与 Apache-2.0 不兼容。它的 DDL、查询和数据**都不拷进本仓库**。`benchmarks/clickbench/fetch.sh` 在运行时从 ClickBench 仓库的固定提交下载 DDL/查询、从官方地址下载数据集，放到 `.gitignore` 中的目录；本仓库只保存适配脚本（例如把 DDL 转成 Ferrolap 方言的转换逻辑）。
-- **TPC-H**：数据由 `tpchgen`（Apache-2.0 独立实现）生成。对外一律称为“基于 TPC-H 的派生测试”，结果注明“非官方、未经审计、不可与 TPC 公布的结果比较”，遵守 TPC EULA 对使用 TPC 名称和发布结果的限制。查询文本不入库，基准在运行时获取（已决策，见 §10.1）。
+- **TPC-H**：数据由 `tpchgen`（Apache-2.0 独立实现）生成。对外一律称为“基于 TPC-H 的派生测试”，结果注明“非官方、未经审计、不可与 TPC 公布的结果比较”，遵守 TPC EULA 对使用 TPC 名称和发布结果的限制。查询文本不入库，基准在运行时获取或生成 `.slt`，放到 `.gitignore` 中的目录（与 ClickBench 相同）；仓库内的 `.slt` 只放自写用例（已决策，见 §10.1）。
 - **SSB**：数据用 `ssb-dbgen` 生成，或由 TPC-H 数据转换而来，不用 `tpchgen`。许可证待基准工程师确认。查询文本同样不入库，运行时获取。
 
 ### 8.3 CI（GitHub Actions）
@@ -611,7 +613,7 @@ dir = "./log"
 | --- | --- | --- |
 | **M0 工程骨架** | workspace、`rust-toolchain.toml`（1.100.0）、`deny.toml`（§4.4）、各 crate 空壳和依赖方向；`ferrolap-common`；CI 第 1~4 步。`LICENSE` 与 `NOTICE` 已在仓库中 | build / test / clippy / deny 全绿；依赖方向检查脚本可用；`ferrolapd --config` 能启动并正常退出 |
 | **M1 核心抽象** | `ferrolap-types`；`ferrolap-catalog`（含 `MetaStore` trait 和内存实现）；`ferrolap-storage-api`（`TableFormat` 等 trait、Snapshot/Manifest 模型、`Committer`、`SnapshotDiff`、存储后端工厂、`MemEngine`）；`ferrolap-protocol`；`IdentifierPolicy` trait | trait 都有 rustdoc；`MemEngine` 通过存储一致性套件；不依赖任何具体格式、协议或 DataFusion |
-| **M2 SQL 与查询（内存）** | `ferrolap-sql`（方言、DDL、`MySqlPolicy`）；`ferrolap-query`（DataFusion 适配、`QueryExecutor` + `DataFusionExecutor`、INSERT Sink、系统变量、函数）；`ferrolap-session`（会话、`Engine`、调度组字段、准入控制）；`ferrolap-testkit` 和进程内 sqllogictest | 基于 `MemEngine` 的 `.slt` 覆盖 DDL、INSERT 和 TPC-H 派生的 22 条查询（SF0.01）；大小写规则用例通过；不支持的 DDL 返回清晰的 `Unsupported` |
+| **M2 SQL 与查询（内存）** | `ferrolap-sql`（方言、DDL、`MySqlPolicy`）；`ferrolap-query`（DataFusion 适配、`QueryExecutor` + `DataFusionExecutor`、INSERT Sink、系统变量、函数）；`ferrolap-session`（会话、`Engine`、调度组字段、准入控制）；`ferrolap-testkit` 和进程内 sqllogictest | 基于 `MemEngine` 的 `.slt` 覆盖 DDL、INSERT。TPC-H 22 条查询由测试工具在运行时获取或生成 `.slt`，放在 `.gitignore` 目录、不入库；仓库内的 `.slt` 只放自写用例。大小写规则用例通过；不支持的 DDL 返回清晰的 `Unsupported` |
 | **M3 MetaStore 持久化** | `ferrolap-meta-local`（redb）：catalog、`table_head` CAS、ID 分配、label、事务记录；`LOCK` 文件 | 重启后元数据完整；`MetaStore` 一致性套件在内存和 redb 两种实现上都通过；并发 CAS 测试通过 |
 | **M4 列存表格式 v0 + 存储后端** | `ferrolap-storage-columnar`（Parquet 数据文件、Manifest、Snapshot、提交与冲突重试、文件级统计裁剪、原生 Parquet 扫描计划）；本地持久后端（fsync 文件和父目录）与内存后端；`changes_between`；快照过期与孤儿 GC 后台任务；`TRUNCATE` / `DROP` | 存储一致性套件（含故障注入）通过；M2 的全部 `.slt` 在列存格式上通过；TPC-H 派生 SF1 结果正确；MinIO 兼容测试通过；`EXPLAIN` 能看到文件级裁剪 |
 | **M5 MySQL 协议 v1** | `ferrolap-protocol-mysql`（握手、`mysql_native_password` + AuthSwitch、`COM_QUERY` 等、文本结果集流式编码、类型和错误码映射、compat 模块）；`ferrolapd` 装配完成 | CLI 8.x、Connector/J 8.x/9.x、PyMySQL 的探测语句全部成功；经协议跑的 `.slt` 全部通过；MySQL 9.x CLI 实测结论记入 P5；1000 个空闲连接时内存低于 200MB |
