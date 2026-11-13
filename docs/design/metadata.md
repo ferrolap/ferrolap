@@ -5,7 +5,7 @@
 > **许可证**：Apache-2.0
 > **作者角色**：分布式与元数据（元数据 owner）
 > **本版依据**：
-> - 仓库 `main` @ **`4a2d2bb`**（PR [#1](https://github.com/zhangweiwhim/ferrolap/pull/1) 已合并）上的当时文本：`docs/architecture/olap-architecture-comparison.md`（下称“对比文档”）、`docs/design/phase1-standalone-mvp.md` v2
+> - 仓库 `main` @ **`4a2d2bb`**（PR [#1](https://github.com/ferrolap/ferrolap/pull/1) 已合并）上的当时文本：`docs/architecture/olap-architecture-comparison.md`（下称“对比文档”）、`docs/design/phase1-standalone-mvp.md` v2
 > - MVP 总体设计（草案 **v5**，下称“MVP v5”）：`docs/design/phase1-standalone-mvp.md`。正文部分章节号仍沿用 v3 起已稳定的编号
 > - 《存储层详细设计》草案 **r3.12**：`docs/design/storage-layer.md`。正文引用写作「存储 r3.12 §x」
 > - 架构师对 r2.1 的评审（`docs/design/reviews/distributed-metadata-design-review.md`）及对 r2.3 的书面复审（`docs/design/reviews/distributed-metadata-design-review-r2.3.md`）：第 1 项（基线与 HSAP）已在 r2.3 写入；第 2、3 项（`data_epoch` 冲突、MD12 宽限期公式）已在 r2.4 改正，本版按复审用语写清并改引存储 r3.12
@@ -1333,7 +1333,7 @@ M1~M7 的完整答复已于 2026-11-13 发出。本文 r2.1 相对该答复有�
 ## 12. 参考资料
 
 **项目内**
-- 仓库 `main` @ `4a2d2bb`（PR [#1](https://github.com/zhangweiwhim/ferrolap/pull/1) 已合并）：`docs/architecture/olap-architecture-comparison.md`；`docs/design/phase1-standalone-mvp.md` v2
+- 仓库 `main` @ `4a2d2bb`（PR [#1](https://github.com/ferrolap/ferrolap/pull/1) 已合并）：`docs/architecture/olap-architecture-comparison.md`；`docs/design/phase1-standalone-mvp.md` v2
 - MVP 总体设计（草案 v5）：`docs/design/phase1-standalone-mvp.md`
 - 《存储层详细设计》草案 r3.12：`docs/design/storage-layer.md`
 - 术语表：`docs/glossary.md`

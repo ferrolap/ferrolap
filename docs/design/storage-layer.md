@@ -84,7 +84,7 @@
 ### r3.5 → r3.6（HSAP 改为必做）
 
 
-- 项目经理转达 Wei 决定：HSAP（含行存点查）必须做，不再是可选能力。本文不再按「接口预留、阶段 3 以后再说」来写。行存 / 主键点查的详细设计等架构师给出落地阶段后再写入；预备草案见同目录 `storage-hsap-draft.md`，排期以架构师修订为准。
+- 项目经理转达 Wei 决定：HSAP（含行存点查）必须做，不再是可选能力。本文不再按「接口预留、阶段 3 以后再说」来写。行存 / 主键点查的详细设计等架构师给出落地阶段后再写入；预备草案见同目录 `storage-hsap-draft.md`，排期以架构师修订为准。该草案已被取代，不在仓库中。
 
 ### r3.4 → r3.5（Routine Load 内存归属 + NDV 已决策）
 
@@ -1402,10 +1402,10 @@ pub fn build_parquet_exec(
 
 **项目内**
 - 总体方案草案 v5：`docs/design/phase1-standalone-mvp.md`（修订时读取的工作副本 SHA-256 `04022876…e37d`）；较早引用的 v3 为 SHA-256 `a8fbd2ec…8de31`，r2 依据的 v2 为 SHA-256 `ff109537…f1fb461`
-- 远端 PR 分支该文件最新提交：https://github.com/zhangweiwhim/ferrolap/commit/686a6c9f00ff58d4143d4116f2abf9a9acafacb2
+- 远端 PR 分支该文件最新提交：https://github.com/ferrolap/ferrolap/commit/686a6c9f00ff58d4143d4116f2abf9a9acafacb2
 - 导入设计草案 r0：`docs/design/data-ingestion.md`（SHA-256 `63dbbc5b…0aa2`）
 - 对比文档：`docs/architecture/olap-architecture-comparison.md` @ `0aab9c19b7727b7ef1cd49420be85f104faa0aae`
-- PR #1：https://github.com/zhangweiwhim/ferrolap/pull/1
+- PR #1：https://github.com/ferrolap/ferrolap/pull/1
 
 **源码核实（2026-11-13，crates.io 下载）**
 - object_store 0.13.2 `src/local.rs`（`put_opts`、`new_staged_upload`、`LocalUpload::complete`、`is_valid_file_path`、测试 `list_hides_incomplete_uploads`）；`src/aws/precondition.rs`（`S3ConditionalPut` 默认 `ETagMatch`）；`src/client/retry.rs`（`RetryConfig` 默认值）：https://github.com/apache/arrow-rs-object-store

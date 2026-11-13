@@ -718,7 +718,7 @@ MVP 文档 §8.1 的节奏是“每日 SF1；每周和发版前 SF10、ClickBenc
 
 ## 12. 参考资料
 
-- Ferrolap main（`4a2d2bb`）：https://github.com/zhangweiwhim/ferrolap/tree/4a2d2bba05622fd289feca564c73d23b7825a0ee （MVP 文档 `docs/design/phase1-standalone-mvp.md`、对比文档 `docs/architecture/olap-architecture-comparison.md`；来源 PR #1）
+- Ferrolap main（`4a2d2bb`）：https://github.com/ferrolap/ferrolap/tree/4a2d2bba05622fd289feca564c73d23b7825a0ee （MVP 文档 `docs/design/phase1-standalone-mvp.md`、对比文档 `docs/architecture/olap-architecture-comparison.md`；来源 PR #1）
 - ClickBench：https://github.com/ClickHouse/ClickBench （方法论见 README；`LICENSE` 为 CC BY-NC-SA 4.0）；数据集：https://datasets.clickhouse.com/hits_compatible/
 - tpcgen-rs / tpchgen（Apache-2.0）：https://github.com/datafusion-contrib/tpcgen-rs ；crate：https://crates.io/crates/tpchgen
 - DataFusion TPC-H 查询：https://github.com/apache/datafusion/tree/main/benchmarks/queries
