@@ -1,9 +1,9 @@
 # Ferrolap 架构选型：主流 OLAP 系统逐模块对比
 
-> **文档性质**：本文是 Ferrolap 项目的架构选型建议文档（recommendation doc），供团队讨论参考。文中的决策记录截至 2026-11-13。
+> **文档性质**：本文是 Ferrolap 项目的架构选型建议文档（recommendation doc），供团队讨论参考。文中的决策记录截至 2026-11-13。本轮修订：阶段 1 路线改为共享数据（shared-data，存算分离）；HSAP（含行存点查）改为正式交付（阶段 0 锁接口、阶段 1 交付 v1、阶段 2 交付行列混存）；Routine Load、FILES() 读 S3、Stream Load 2PC 在阶段 1，COPY INTO / Stage 与多表原子导入（可选）在阶段 2。
 > **许可证**：Apache-2.0
 > **整理日期**：2026-11-13
-> **前一版**：[doris-vs-starrocks.md](./doris-vs-starrocks.md)（Doris 与 StarRocks 两方对比，已被本文取代，仅作历史保留）
+> **前一版**：[doris-vs-starrocks.md](../archive/doris-vs-starrocks.md)（Doris 与 StarRocks 两方对比，已被本文取代，仅作历史保留）
 >
 > 按“谁的设计好就用谁的”原则，本文逐个模块对比 **Apache Doris、StarRocks、阿里云 Hologres、ClickHouse、Databend、DuckDB、Apache DataFusion、Snowflake** 八个系统，重新决定 Ferrolap 每个模块的采纳方案，并更新 Rust 实现路线、分阶段路线图和主要风险。文中标“建议”的是判断；其余事实都来自文末列出的官方文档、论文和源码。Hologres 和 Snowflake 闭源，相关事实只能来自官方文档和论文，无法用源码核实，不确定处已标“待确认”。
 
@@ -60,7 +60,7 @@
 > - 存算分离与整体形态转向 Snowflake / Databend 的“对象存储 + 不可变文件 + 元数据快照 + 无状态计算”，并从第一天起按这一接口设计存储层。
 > - 执行调度改为 Databend 式 Processor 图（Rust 原生，同步/异步任务分开），再叠加 Doris 的时间片和 Hologres 的调度组公平性。
 > - Databend 是最重要的 Rust 参考：openraft、opendal、opensrv 都出自或被它在生产中使用，roaring、tantivy、iceberg-rust 的用法也可直接参考。
-> - 协议与 HSAP 已于 2026-11-13 由 Wei 决定：先 MySQL、后加 PostgreSQL，协议层可插拔；行存点查只作可选能力，不进 MVP，接口预留。见下节。
+> - 协议已于 2026-11-13 由 Wei 决定：先 MySQL、后加 PostgreSQL，协议层可插拔。同日决定：HSAP（含行存点查）改为正式交付，不再是可选能力；不缩小“对象存储优先”和“先做 MySQL 协议”。排期已由项目经理拍板，见决策 2 与路线图：阶段 1 的 HSAP v1 含按 PK 的 UPSERT / DELETE；`UNIQUE KEY` 映射到同一套主键实现。
 
 ## 已定决策
 
@@ -69,7 +69,7 @@
 | # | 决策 | 选项 | 结论（Wei，2026-11-13） |
 | --- | --- | --- | --- |
 | 1 | 协议兼容路线 | A. 只做 MySQL；B. 只做 PostgreSQL；C. 先 MySQL，后加 PostgreSQL | **已决定：先做 MySQL，之后再加 PostgreSQL；协议层从一开始做成可插拔。** 详见第 14 节 |
-| 2 | 是否做 HSAP（行存 / 行列混存 + 高 QPS 点查服务） | A. 不做，纯分析；B. 阶段 2 以后做可选行存表 | **已决定：行存点查只作为可选能力，不进入 MVP，接口预留。** |
+| 2 | 是否做 HSAP（行存 / 行列混存 + 高 QPS 点查服务） | A. 不做，纯分析；B. 可选行存；C. 正式交付 | **已决定（2026-11-13）：正式交付，不再是可选能力；排期已拍板。** 阶段 0 把 `point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 升为正式接口并用替身锁住契约，catalog 持久化 PRIMARY KEY 等属性，不交付生产行存；阶段 1（存算分离，多节点必须配对象存储）交付 HSAP v1——主键表、主键索引、行存点查同一阶段，**按 PK 的 UPSERT / DELETE 同时必达**，行存共用 Committer + TxnManager，事实来源仍是对象存储 + 快照，本地只有 serving 缓存；查询走 PointLookup 计划算子，禁止协议层绕过规划器。默认 `orientation=column`，阶段 1 的 PK / UNIQUE KEY 表默认 `row`，`hybrid` 为阶段 2 且须显式声明。`UNIQUE KEY` 映射到同一套主键实现，不另做 Merge-on-Read Unique。列存 DelVector 仍在阶段 2；阶段 1 的 PK DELETE / UPSERT 用行存墓碑或同一 Snapshot 内主键最新一行。不为 HSAP 提前做 PostgreSQL。 |
 | 3 | 存储接口以存算分离为先还是存算一体为先 | A. 本地盘为主，后加对象存储；B. 接口按对象存储设计，本地盘只是一种后端 | **已决定：存储接口以对象存储为先**（本地盘只是一种后端）。MVP 用本地文件系统后端跑通 |
 | 4 | 是否直接依赖 Databend 的组件 | A. 只参考设计；B. 直接依赖 databend-meta、Databend 的 iceberg-rust 分支等 | **已决定（Wei，2026-11-13）：opensrv 与 openraft 可以直接依赖，阶段 0 允许 opensrv 的 git 依赖。只有 databend-meta 与 Databend 自维护的 iceberg-rust 分支只作参考，不直接依赖。** opendal 是 ASF 项目（2024-01 毕业，起源于 Databend），不计入 Databend 组件，因此可以依赖，但是后续选项，放在存储 trait 之后（阶段 0 用 object_store，见下方项目经理决定） |
 
@@ -77,7 +77,7 @@
 
 1. **阶段 0 存储访问库用 object_store 0.13.x**，即 DataFusion 55.2 的 Parquet 读取所用版本。当前 OpenDAL 桥接要求 object_store 0.14，与之不相容。opendal 仍可作为后续选项，放在存储 trait 之后。
 2. **Arrow Flight SQL 在阶段 4 交付**，不与阶段 0 的 MySQL 协议同时提供。
-3. **术语**：在 Ferrolap 文档中，Databend Fuse 的 “Segment” 称为 Manifest；“Segment” 指数据文件。层次是 Snapshot → Manifest → 数据文件（Segment）。
+3. **术语**：Ferrolap 的 **Segment（数据文件）** 只表示数据文件。层次是 Snapshot → Manifest → Segment。每篇文档首次出现写「Segment（数据文件）」，后文只写 Segment（以术语表为准）。
 4. 删除向量用 **roaring 0.12.x**。HTTP 框架用 **axum**；poem / hyper 仍作参考。
 5. **TPC-H 与 ClickBench 的查询文本不入库**；基准在运行时获取。
 
@@ -111,7 +111,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 
 | crate | Databend 中的用途 | Ferrolap 建议用法 |
 | --- | --- | --- |
-| openraft | databend-meta 的 Raft 共识（databendlabs 维护） | 直接用于 FE 元数据复制 |
+| openraft | databend-meta 的 Raft 共识（databendlabs 维护） | 直接用于**元数据节点**（Metadata Node）的元数据复制 |
 | opendal 0.55 | 访问 S3/GCS/Azure 等存储 | 后续可选后端，放在存储 trait 之后。阶段 0 用 object_store 0.13.x（DataFusion 55.2 的 Parquet 读取所用）。当前 OpenDAL 桥接要求 object_store 0.14，与之不相容 |
 | opensrv-mysql（git，databendlabs/opensrv） | MySQL 协议服务端 | 阶段 0 直接用（决策 1：先 MySQL） |
 | arrow / arrow-flight 59.x（feature `flight-sql`） | 内存格式、Flight SQL 服务 | 内存格式跟随 DataFusion，Flight SQL 用 arrow-flight 59.x 的 `flight-sql` feature。跨节点 Exchange 在阶段 1。Arrow Flight SQL 在阶段 4 交付，不与阶段 0 同时提供 |
@@ -131,7 +131,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 
 1. **Fuse 表格式（类 Git）**：Snapshot（类似 commit，不可变，指向一组 Segment）→ Segment（类似 tree，Block 集合 + 汇总统计，可被多个 Snapshot 共享）→ Block（类似 blob，不可变 Parquet 文件 + 列级统计）。天然支持 Time Travel 与快照回滚。
 
-> **术语（2026-11-13）**：在 Ferrolap 文档中，Databend Fuse 的 “Segment” 称为 **Manifest**；**Segment** 指数据文件。层次是 Snapshot → Manifest → 数据文件（Segment）。上文保留 Databend 自己的叫法；下文写 Ferrolap 时按这个对应关系换算。
+> **术语（2026-11-13）**：在 Ferrolap 文档中，Databend Fuse 的 “Segment” 称为 **Manifest**。层次是 Snapshot → Manifest → Segment。上文保留 Databend 自己的叫法（Fuse 的 Segment ≠ Ferrolap 的 Segment）；下文写 Ferrolap 时按这个对应关系换算，后文只写 Segment。
 2. **Processor 图执行**：物理计划由 `PipelineBuilder` 转成 Processor 管道（Source / Transform / Sink）；每个 Processor 通过 `event()` 返回 `Sync`（放入同步队列，调用 `process`）或 `Async`（放入异步队列，调用 `async_process`）；执行线程从全局任务队列 steal 任务。官方称为 push-pull 结合的 pipeline 引擎。
 3. **优化器**：先做去相关、谓词/Limit 下推、聚合拆分，再用 DPhyp 定 Join 顺序，Cascades memo 选物理算子；写入时自动维护行数、取值范围、NDV；规划阶段决定本地或分布式，把广播改写为按 key shuffle。
 4. **结果缓存**：结果元数据存 meta 服务，结果数据存对象存储；键为租户 + 格式化 AST 的 SHA-256，默认 TTL 300 秒，单个结果默认上限 1 MiB；写缓存时复制一条 pipeline 分支接 `WriteResultCache` sink。
@@ -156,7 +156,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | DuckDB | 嵌入式进程内库，无服务端、零外部依赖 |
 
 - **建议借鉴**：StarRocks + Databend
-- **取舍理由**：建议：保持 StarRocks 的“两类角色、零外部依赖”（不引入 FoundationDB、ZooKeeper），但把元数据做成 Databend / Snowflake 式的独立逻辑服务层：FE = 元数据（openraft）+ 解析优化，计算节点尽量无状态。部署上仍可做成同一个二进制按角色启动。
+- **取舍理由**：建议：保持 StarRocks 的“两类角色、零外部依赖”（不引入 FoundationDB、ZooKeeper），但把元数据做成 Databend / Snowflake 式的独立逻辑服务层：**元数据节点**（Metadata Node）负责元数据（openraft）与解析优化，**计算节点**（Compute Node）尽量无状态。部署上仍可做成同一个二进制按角色启动。
 - **Rust 方案**：元数据服务用 openraft，结构参考 databend-meta（Raft 日志 + 本地 KV 快照 + gRPC API）；节点 RPC 用 tonic / tokio，数据面用 Arrow。
 - **相关 crate**：openraft、tokio、tonic、arrow-rs
 - **来源**：
@@ -259,8 +259,8 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | Snowflake | micro-partition：压缩前 50–500 MB，列式，自动按写入顺序切分；元数据记录每列取值范围、NDV 等用于裁剪；可选聚簇键 |
 
 - **建议借鉴**：融合（StarRocks + ClickHouse + Databend）
-- **取舍理由**：建议：数据文件（Segment）沿用 StarRocks 的不可变列式文件，文件内部采用 ClickHouse 的 granule + 稀疏主键索引 + 跳数索引（内存小、无需随机写，适合对象存储）；表级元数据采用 Databend Fuse / Snowflake 式快照（每次写入生成新 Snapshot；Fuse 的 Segment 在这里称为 Manifest，承载文件清单和汇总统计，用于裁剪），同时得到 Time Travel。层次是 Snapshot → Manifest → 数据文件（Segment）。Hologres 的行存 / 行列混存只作为 HSAP 可选项（见决策 2）。
-- **Rust 方案**：数据文件（Segment）v0 直接用 Parquet（对应 Databend Fuse 的 Block）；Segment v1 自研，加入 granule 稀疏索引、ZoneMap、Bloom、删除向量；倒排索引评估 tantivy（Databend 已用，含 jieba 中文分词）。
+- **取舍理由**：建议：**Segment** 沿用 StarRocks 的不可变列式文件，文件内部采用 ClickHouse 的 granule + 稀疏主键索引 + 跳数索引（内存小、无需随机写，适合对象存储）；表级元数据采用 Databend Fuse / Snowflake 式快照（每次写入生成新 Snapshot；Fuse 的 Segment 在这里称为 Manifest，承载文件清单和汇总统计，用于裁剪），同时得到 Time Travel。层次是 Snapshot → Manifest → Segment。Hologres 的行存 / 行列混存是 HSAP 正式交付的参考（见决策 2）：阶段 1 行存点查，阶段 2 行列混存。
+- **Rust 方案**：Segment v0 直接用 Parquet（对应 Databend Fuse 的 Block）；Segment v1 自研，加入 granule 稀疏索引、ZoneMap、Bloom、删除向量；倒排索引评估 tantivy（Databend 已用，含 jieba 中文分词）。
 - **相关 crate**：arrow-rs（含 parquet）、tantivy
 - **来源**：
   - https://docs.starrocks.io/docs/table_design/indexes/
@@ -303,7 +303,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | Snowflake | `COPY INTO` / Stage：文件先进入内部或外部 Stage，再用 `COPY INTO` 批量装载；也支持涓流插入。论文另提到 Web UI、ODBC/JDBC 等入口 |
 
 - **建议借鉴**：融合
-- **取舍理由**：建议：阶段 0 做 INSERT、HTTP Stream Load，以及 `FILES()` 表函数读取外部文件。`COPY INTO` / Stage 是先把文件放进 Stage、再装载进表的批量路径（Databend、Snowflake），放在阶段 2。高频小写入用服务端攒批（Doris Group Commit 与 ClickHouse 异步插入是同一思路），避免产生大量小文件——在对象存储上尤其重要。
+- **取舍理由**：建议：阶段 0 做 INSERT、HTTP Stream Load，以及 `FILES()` 表函数读取本地文件；`FILES()` 读 S3、Stream Load 两阶段提交与 **Routine Load** 在阶段 1（MVP 只预留 2PC 接口；Routine Load 的内存与调度规则在阶段 0 先留下）。`COPY INTO` / Stage 与多表原子导入（可选）放在阶段 2。高频小写入用服务端攒批（Doris Group Commit 与 ClickHouse 异步插入是同一思路），避免产生大量小文件——在对象存储上尤其重要。
 - **Rust 方案**：HTTP 用 axum；poem / hyper 仍作参考。解析复用 arrow-rs CSV/JSON/Parquet；阶段 0 的外部文件经 object_store。Kafka 客户端待评估。
 - **相关 crate**：arrow-rs、object_store、axum、tokio
 - **来源**：
@@ -325,8 +325,8 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | Snowflake | 文件不可变，DML 通过增删整个文件生成新表版本；元数据 KV 记录版本，用于 SI 和 Time Travel |
 
 - **建议借鉴**：StarRocks + Hologres
-- **取舍理由**：建议：主体仍是 StarRocks 的 Delete + Insert + DelVector（Hologres 列存的 delete map 是同一思路，两个独立系统都选它说明方向正确）；加入 Hologres 的三点：每 Shard 单写者 + WAL + MemTable 即写即见；`INSERT ON CONFLICT` 式 upsert 语义；点查点写的 Fixed Plan 快速路径（跳过优化器）。不采用 ClickHouse 的 mutation 模型（非原子）。
-- **Rust 方案**：主键索引为内存哈希 + 持久化版本；DelVector 用 roaring 0.12.x（Databend 当前用 ^0.10，Ferrolap 不沿用该版本）；每 Shard 一个写入任务串行提交，读路径无锁快照。
+- **取舍理由**：建议：主体仍是 StarRocks 的 Delete + Insert + DelVector（Hologres 列存的 delete map 是同一思路，两个独立系统都选它说明方向正确）；加入 Hologres 的三点：每 bucket 单写者 + WAL + MemTable 即写即见；`INSERT ON CONFLICT` 式 upsert 语义；点查点写的 Fixed Plan 快速路径（跳过优化器）。不采用 ClickHouse 的 mutation 模型（非原子）。
+- **Rust 方案**：主键索引为内存哈希 + 持久化版本；DelVector 用 roaring 0.12.x（Databend 当前用 ^0.10，Ferrolap 不沿用该版本）；每 bucket 一个写入任务串行提交，读路径无锁快照。
 - **相关 crate**：roaring 0.12.x
 - **来源**：
   - https://docs.starrocks.io/docs/table_design/table_types/primary_key_table/
@@ -397,7 +397,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 
 - **建议借鉴**：Snowflake + Databend（上一版为 StarRocks 为主）
 - **取舍理由**：建议：存储接口从第一天按对象存储语义设计：不可变文件、整文件写、按范围读、所有可变状态放元数据服务。这是 Snowflake 论文、Databend 和 ClickHouse SharedMergeTree 三者共同的结论。元数据仍由自带的 openraft 服务管理（保留 StarRocks 的零外部依赖）；本地盘只是一种存储后端。
-- **Rust 方案**：阶段 0 的存储访问库用 object_store 0.13.x（DataFusion 55.2 的 Parquet 读取所用），本地与对象存储走同一存储 trait。opendal 留作后续可选后端，放在该 trait 之后；当前 OpenDAL 桥接要求 object_store 0.14，与 0.13.x 不相容。元数据快照（Snapshot → Manifest → 数据文件）提交走 openraft 事务。
+- **Rust 方案**：阶段 0 的存储访问库用 object_store 0.13.x（DataFusion 55.2 的 Parquet 读取所用），本地与对象存储走同一存储 trait。opendal 留作后续可选后端，放在该 trait 之后；当前 OpenDAL 桥接要求 object_store 0.14，与 0.13.x 不相容。元数据快照（Snapshot → Manifest → 数据文件）提交走 openraft 事务。**阶段 1 起多节点必须配置对象存储**，计算节点无持久数据，不做数据多副本。
 - **相关 crate**：object_store（阶段 0）、opendal（后续）、openraft
 - **来源**：
   - https://www.cs.cmu.edu/~15721-f24/papers/Snowflake.pdf
@@ -418,7 +418,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | Snowflake | 每个 worker 本地盘缓存文件头与所需列，LRU；优化器用文件名一致性哈希把文件分配给节点，节点变化时惰性迁移；扫描端 file stealing 应对慢节点 |
 
 - **建议借鉴**：融合
-- **取舍理由**：建议：结构用 StarRocks 的内存页缓存 + 磁盘块缓存；分配用 Snowflake 的一致性哈希（同一文件总落在同一节点，扩缩容时不预热、惰性替换）+ file stealing；淘汰策略吸收 Doris 多队列；加 Hologres 的行缓存（仅 HSAP 场景）和 Databend 的结果缓存。
+- **取舍理由**：建议：结构用 StarRocks 的内存页缓存 + 磁盘块缓存；分配用 Snowflake 的一致性哈希（同一文件总落在同一节点，扩缩容时不预热、惰性替换）+ file stealing；淘汰策略吸收 Doris 多队列；加 Hologres 的行缓存（随阶段 1 行存引擎交付的 serving 缓存，不把阶段 3 通用块缓存整体提前）和 Databend 的结果缓存。
 - **Rust 方案**：Block Cache 用 foyer（混合内存 / 磁盘）；一致性哈希分配在调度器里做；结果缓存按 Databend 的方式存对象存储。
 - **相关 crate**：foyer
 - **来源**：
@@ -438,7 +438,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | Snowflake | S3 跨可用区；元数据存储跨可用区复制；云服务无状态 + 负载均衡；worker 故障时查询透明重试；备用节点池；在线升级时新旧版本并行 |
 
 - **建议借鉴**：融合
-- **取舍理由**：建议：元数据走 openraft 多数派（Learner 对应 Observer）；存算分离下数据可靠性交给对象存储；读扩展用 Hologres 式内存副本（不复制数据，只多加载一份）；执行层学 Snowflake 的“失败即整查询重试”，避免复杂的中间状态恢复。
+- **取舍理由**：建议：元数据走 openraft 多数派（Learner 对应 Observer）；**阶段 1 即走共享数据路线**，数据可靠性交给对象存储，不做数据多副本；读扩展用 Hologres 式内存副本（不复制数据，只多加载一份）；执行层学 Snowflake 的“失败即整查询重试”，避免复杂的中间状态恢复。
 - **Rust 方案**：openraft；计算节点无状态 + 查询级重试；副本加载复用缓存层。
 - **相关 crate**：openraft
 - **来源**：
@@ -489,8 +489,8 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 | Databend | Databend Cloud 计算集群按负载动态增减节点 |
 
 - **建议借鉴**：StarRocks + Snowflake + Hologres
-- **取舍理由**：建议：两级隔离。进程内用 StarRocks 的 Resource Group（独占核 + 加权，不依赖 CGroup）+ Hologres 的调度组；进程间用 Snowflake / Hologres 的“共享数据的多计算组”，加 Snowflake 的排队触发自动扩缩。存算分离是计算组的前提，所以计算组放在阶段 3。
-- **Rust 方案**：每个独占组一套绑核线程池；调度器内按 share / vruntime 选任务；计算组 = 元数据中的一组无状态节点 + 网关路由。
+- **取舍理由**：建议：隔离分**三层**。进程内公平调度用 **Scheduling Group（调度组，阶段 1）**；进程内配额用 **Resource Group（资源组，阶段 3）**，吸收 StarRocks Resource Group（独占核 + 加权，不依赖 CGroup）以及 Doris 的 IO 限速与排队；进程间用 **Compute Group（计算组，阶段 3）**，即共享数据的多计算组，并加自动扩缩。存算分离是计算组的前提。
+- **Rust 方案**：调度组按 share / vruntime 选任务；资源组为独占组配备绑核线程池；计算组 = 元数据中的一组无状态计算节点 + 网关路由。
 - **相关 crate**：自研
 - **来源**：
   - https://docs.starrocks.io/docs/administration/management/resource_management/resource_group/
@@ -504,10 +504,10 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 
 > 建议，阶段划分和顺序可随团队规模调整。加粗处为相对两方版本的变化。
 
-1. **阶段 0：单机 MVP**：协议层可插拔，先实现 MySQL（opensrv-mysql；决策 1，2026-11-13）；sqlparser-rs + DataFusion 规划与执行；**存储接口按对象存储语义设计**（决策 3），访问库用 **object_store 0.13.x**（DataFusion 55.2 的 Parquet 读取所用；当前 OpenDAL 桥接要求 object_store 0.14，不相容，opendal 留到之后并放在存储 trait 后面）；Parquet 数据文件（Segment）+ Snapshot → Manifest；INSERT、HTTP Stream Load（axum）、**`FILES()` 表函数（外部文件读取）**；行存点查只预留接口、不实现（决策 2）。目标：单机跑通 TPC-H 与 ClickBench。这两套查询文本不入库，基准在运行时获取。Arrow Flight SQL 不在本阶段。
-2. **阶段 1：分布式 MPP**：openraft 元数据服务（**参考 databend-meta，不直接依赖**）；分区分桶与多副本；Arrow Flight 跨节点 Exchange；**自研 Processor 图调度器（Databend 式 Sync/Async 分离 + Doris 时间片 + Hologres 调度组）**；Aggregate 模型；Routine Load；**服务端攒批写入**。
-3. **阶段 2：实时更新与自研存储**：Segment v1（数据文件：**granule 稀疏主键索引**、ZoneMap、Bloom，**tantivy 倒排**）；Primary Key 表（主键索引 + **roaring 0.12.x** DelVector）、**每 Shard 单写者 + WAL + MemTable**、**`INSERT ON CONFLICT`、Fixed Plan 点查点写**；自研 Cascades + **DPhyp**、**写入期统计**；**`COPY INTO` / Stage**。
-4. **阶段 3：存算分离与弹性**：S3 等对象存储成为默认后端；无状态计算节点；**一致性哈希文件分配 + file stealing**；foyer 块缓存、**结果缓存**；Resource Group；**共享数据的多计算组 + 自动扩缩**；**PostgreSQL 协议（pgwire）**。opendal 在存储 trait 之后作为可选后端，需先与 object_store 版本对齐。**（可选，本阶段或更晚）HSAP 行存**（决策 2：不进入 MVP，阶段 0 只预留接口）。
+1. **阶段 0：单机 MVP**：协议层可插拔，先实现 MySQL（opensrv-mysql；决策 1，2026-11-13）；sqlparser-rs + DataFusion 规划与执行；**存储接口按对象存储语义设计**（决策 3），访问库用 **object_store 0.13.x**（DataFusion 55.2 的 Parquet 读取所用；当前 OpenDAL 桥接要求 object_store 0.14，不相容，opendal 留到之后并放在存储 trait 后面）；Parquet **Segment** + Snapshot → Manifest；INSERT、HTTP Stream Load（axum）、**`FILES()` 表函数（MVP 只读本地文件；读 S3 在阶段 1）**。HSAP 接口与主键元数据在本阶段定死并可测试（`point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 升为正式接口，catalog 持久化 PRIMARY KEY 等属性；对未实现的 PK 表写入明确报错），**不交付生产行存引擎**。目标：单机跑通 TPC-H、SSB 与 ClickBench。这三套查询文本不入库，基准在运行时获取；自写的 TPC-H/SSB 建表语句与 SSB 转换脚本可以入库。Arrow Flight SQL 不在本阶段。
+2. **阶段 1：分布式 MPP（共享数据 / 存算分离）**：**多节点部署必须配置对象存储**（本地盘只用于单机）。节点角色为**元数据节点**（openraft 元数据服务，**参考 databend-meta，不直接依赖**；元数据可多副本）和**计算节点**（尽量无状态的执行与缓存）。数据按 **bucket**（分桶）分布，数据可靠性交给对象存储，**不做数据多副本**。Arrow Flight 跨节点 Exchange；**自研 Processor 图调度器（Databend 式 Sync/Async 分离 + Doris 时间片 + Hologres 调度组）**；Aggregate 模型；**服务端攒批写入**；`FILES()` 读 S3；Stream Load 两阶段提交；**Routine Load**；**HSAP v1 必达**（`ferrolap-storage-row`：主键表、主键索引、行存点查同一阶段；PointLookup 计划算子；行存 serving 缓存；事实来源仍是对象存储 + 快照，共用 Committer + TxnManager）。**按 PK 的 UPSERT / DELETE 同时必达**（行存墓碑或同一 Snapshot 内最新一行，不复用列存 DelVector）；`UNIQUE KEY` 映射到同一套主键实现。
+3. **阶段 2：实时更新与自研存储**：Segment v1（**granule 稀疏主键索引**、ZoneMap、Bloom，**tantivy 倒排**）；**列存删除向量（DelVector，roaring 0.12.x）**；**HSAP v2 必达**（显式 `orientation = hybrid`：同一 Snapshot 下，行存服务点查、列存服务分析）；自研 Cascades 切默认 + **DPhyp**、ANALYZE；**`COPY INTO` / Stage**；**多表原子导入（可选）**。
+4. **阶段 3：弹性与隔离**（不是「引入存算分离」——存算分离在阶段 1 已经成立：多节点必须配对象存储、计算节点无状态、可多计算节点）：本阶段只补齐 **一致性哈希文件分配 + file stealing**、foyer 通用块缓存、**结果缓存**、资源组（Resource Group）、**共享数据的多计算组 + 自动扩缩**、**PostgreSQL 协议（pgwire）**。这些弹性能力不前移到阶段 1。opendal 在存储 trait 之后作为可选后端，需先与 object_store 版本对齐。HSAP 行存已在阶段 1 / 2 正式交付，本阶段不再作为可选项挂靠。
 5. **阶段 4：物化视图与湖仓增强**：SPJG 透明改写；**Dynamic Table 式增量刷新（freshness、状态表、级联）**；Paimon/Hudi/Delta 与 Unified Catalog；Iceberg 回写；**Arrow Flight SQL（本阶段交付，不与阶段 0 同时提供）**；**Time Travel / Clone**；HBO；**沙箱 UDF（参考 arrow-udf-runtime）**。
 6. **可选 / 推迟（对齐单机 MVP 里程碑 M9）**：Iceberg 只读。`iceberg` 0.11.0 将 arrow/parquet 钉在 `^58.4`，与 DataFusion 55.2 的 arrow `^59.2` 冲突，且 MSRV 为 1.95。依赖对齐之前不进入阶段 0；不直接依赖 Databend 自维护的 iceberg-rust 分支。
 
@@ -517,9 +517,9 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 2. **对 DataFusion 的耦合**：其 API 演进带来升级成本。建议在 Ferrolap 自己的逻辑计划和物理算子接口后封装一层；阶段 1 换成自研调度器时这层尤为关键。
 3. **协议选择**：已决定先 MySQL、后加 PostgreSQL，协议层可插拔（Wei，2026-11-13）。后加 PostgreSQL 时仍有两套函数语义、类型映射和测试矩阵的成本，需要单独的兼容清单。
 4. **兼容面巨大**：建议明确“首批兼容的函数与语法清单”。
-5. **主键索引内存**：按 StarRocks 公式，12 字节主键、1000 万行、3 副本约 945 MB（`(12 + 9) x 10,000,000 x 3 x 1.5 = 945 (MB)`），持久化索引必须在阶段 2 一起做。
+5. **主键索引内存**：按 StarRocks 公式，12 字节主键、1000 万行、3 副本约 945 MB（`(12 + 9) x 10,000,000 x 3 x 1.5 = 945 (MB)`）。Ferrolap 阶段 1 起不做数据多副本，内存估算不再乘副本系数。主键索引随 HSAP v1 在阶段 1 与主键表、行存点查一起交付；计算节点上主要是 serving 缓存，持久化仍在对象存储。
 6. **存储格式与元数据增长（扩展）**：Segment 格式一旦发布要长期兼容；Fuse / Snowflake 式快照会持续累积旧文件（Snowflake 论文中保留期最长 90 天），必须设计快照过期与垃圾回收。
-7. **HSAP 范围膨胀（新增）**：Hologres 的行存、行列混存、点查服务、Binlog 是一整套能力，Hologres 论文自己的单机 TPC-H 也落后于 Vectorwise（84 秒 vs 27 秒）。已决定：行存点查只作为可选能力，不进入 MVP，接口预留（决策 2）。
+7. **HSAP 范围与分析性能**：Hologres 的行存、行列混存、点查服务、Binlog 是一整套能力，Hologres 论文自己的单机 TPC-H 也落后于 Vectorwise（84 秒 vs 27 秒）。已决定（决策 2）：HSAP 改为正式交付，但不把生产行存推进阶段 0，以免拖慢对象存储 + 列存 MVP。阶段 1 交付点查、主键表以及按 PK 的 UPSERT / DELETE，阶段 2 再做行列混存；Binlog 等增强不挡 v1 / v2。分析查询仍走列存路径，点查不得把分析扫描拖成全表 filter。
 8. **tokio 与 CPU 密集计算（扩展）**：DataFusion 在 tokio 上跑 CPU 任务、靠协作式让出；Databend 把同步与异步任务分开；Doris 用时间片。Ferrolap 自研调度器需要明确的让出与公平策略，否则大查询会饿死点查和 IO。
 9. **闭源系统事实无法核实（新增）**：Hologres 与 Snowflake 只能依据文档和论文；Snowflake 论文是 2016 年的，部分细节可能已变化；Hologres 优化器框架未公开。
 10. **许可证（扩展）**：Doris、StarRocks、ClickHouse、DataFusion、databend-meta 为 Apache-2.0；DuckDB 为 MIT；opendal 自 2024-01 起为 ASF 顶级项目。Databend 主体 Apache-2.0，但少量企业特性为 Elastic 2.0，不能复制其 `ee` 目录代码；移植任何代码需保留 NOTICE 与版权声明。
@@ -536,7 +536,7 @@ Databend 是八个系统中唯一用 Rust 从零写成的完整分布式数仓�
 
 | 事项 | 现状 | 下一步 |
 | --- | --- | --- |
-| Kafka 客户端选型（Routine Load） | 仍未评估 | 评估 Rust Kafka 客户端成熟度 |
+| Kafka 客户端选型（Routine Load） | 已选 `rdkafka` 0.39.0（MIT），放在 `ferrolap-load` 的可选 feature `kafka` 后；Routine Load 阶段 1 落地，阶段 0 预留规则与接口 | 启用 SASL/SSL 等 feature 前按许可证清单复核系统库 |
 | DelVector 位图库 | 已决定用 roaring 0.12.x（2026-11-13）。Databend 当前是 roaring ^0.10 | 已关闭 |
 | Doris 仓库许可证 | 已确认 Apache-2.0 | 已关闭 |
 | databend-meta 许可证 | 已确认 Apache-2.0。仍只作参考，不直接依赖（决策 4） | 已关闭 |

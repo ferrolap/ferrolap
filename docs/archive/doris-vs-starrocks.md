@@ -1,6 +1,6 @@
 # Ferrolap 架构选型：Doris vs StarRocks 逐模块对比
 
-> **本文已被 [olap-architecture-comparison.md](./olap-architecture-comparison.md) 取代，仅作历史保留。**
+> **本文已被 [olap-architecture-comparison.md](../architecture/olap-architecture-comparison.md) 取代，仅作历史保留。**
 
 > **文档性质**：本文是 Ferrolap 项目的架构选型建议文档（recommendation doc），供团队讨论参考，不是最终决定。
 > **许可证**：Apache-2.0
