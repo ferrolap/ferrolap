@@ -9,17 +9,17 @@ use ferrolap_common::{DbId, Error, Result, TableId, TxnId, Version};
 
 use crate::TxnKind;
 
-pub const TXN_RECORD_FORMAT_VERSION: u32 = 1;
+const TXN_RECORD_FORMAT_VERSION: u32 = 1;
 pub const LABEL_RECORD_FORMAT_VERSION: u32 = 1;
 
-/// Transaction lifecycle state in the v1 encoding.
+/// Transaction lifecycle state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnState {
     /// In-flight transaction.
     Prepare,
     /// First phase complete, reserved for two-phase commit.
     Prepared,
-    /// Commit is durable and visible.
+    /// Transaction committed and its results are visible.
     Visible,
     /// Transaction ended without committing.
     Aborted,
@@ -40,7 +40,7 @@ pub struct TxnOwner {
 /// An unset finish time is zero, an unset label or reason is an empty string,
 /// and the extension is standard padded base64 (an empty string when unset).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TxnRecord {
+pub(crate) struct TxnRecord {
     pub format_version: u32,
     pub txn_id: TxnId,
     pub db_id: DbId,
@@ -58,7 +58,14 @@ pub struct TxnRecord {
 }
 
 impl TxnRecord {
-    pub fn new(
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the future MetaStore-backed transaction manager"
+        )
+    )]
+    pub(crate) fn new(
         txn_id: TxnId,
         db_id: DbId,
         tables: Vec<TableId>,
@@ -220,7 +227,14 @@ fn format_version_of(bytes: &[u8], what: &str) -> Result<u64> {
     Ok(probe.format_version)
 }
 
-pub fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by the future MetaStore-backed transaction manager"
+    )
+)]
+pub(crate) fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
     if record.format_version != TXN_RECORD_FORMAT_VERSION {
         return Err(Error::internal(format!(
             "unknown TxnRecord format_version {}; refusing to write it",
@@ -250,7 +264,14 @@ pub fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
     serde_json::to_vec(&wire).map_err(|err| Error::internal(format!("encode TxnRecord: {err}")))
 }
 
-pub fn decode_txn_record(bytes: &[u8]) -> Result<TxnRecord> {
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by the future MetaStore-backed transaction manager"
+    )
+)]
+pub(crate) fn decode_txn_record(bytes: &[u8]) -> Result<TxnRecord> {
     let version = format_version_of(bytes, "TxnRecord")?;
     if version != u64::from(TXN_RECORD_FORMAT_VERSION) {
         return Err(Error::internal(format!(
@@ -311,6 +332,9 @@ pub fn decode_label_record(bytes: &[u8]) -> Result<LabelRecord> {
         txn_id: wire.txn_id,
     })
 }
+
+#[cfg(test)]
+mod properties;
 
 #[cfg(test)]
 mod tests {
