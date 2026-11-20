@@ -832,7 +832,7 @@ pub struct TableSummary {
 TxnManager.begin(...) → TxnHandle                          # 导入层或维护任务调用；label 在此预占（§5.8）
 TableHandle.writer(txn, opts)（可多个，S11）                 # 预检 max_files_per_table（S7）
 TableWriter.finish()
- 1. 写数据文件：列存为 data/<uuidv7>.parquet；阶段 1 行存为 data/<uuidv7>.row 与 data/<uuidv7>.pkidx（同样流式 put / multipart，put 返回即已持久）
+ 1. 写数据文件：列存为 data/<uuidv7>.parquet；阶段 1 行存为 data/<uuidv7>.row 与 data/<uuidv7>.pkidx（同样使用流式 put / multipart，等待对象写入成功后再继续）
  2. 写 Manifest：manifest/<uuidv7>.json（put，PutMode::Create；行存按 kind 分别写 RowSegment / PkIndex Manifest）
  → 返回 PendingCommit{ txn, base_version, expected_schema_version, expected_data_epoch, op = Append{manifests}, stats }
 
@@ -856,7 +856,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
         Put(table_head[t] = TableHead{format_version=1, v+1, path', data_epoch'}),   # 编码后的紧凑 JSON
         extras.expects...,                                   # 例：Expect(txns[txn] == PREPARE 字节)、Expect(labels[db,label] == txn)
         extras.writes...                                     # 例：Put(txns[txn] = VISIBLE)、Put(rl_progress[...])
-    ])，redb Durability::Immediate                          ← 提交点
+    ])                                                    ← 批次生效即为提交点
  5. Conflict{key}：
       key == table_head[t] → 回到第 3 步（不重写数据文件和 Manifest；上一轮写出的 Snapshot 成为孤儿，交给 GC），
                               超过 commit_max_retries（初始值 10）返回 Conflict
@@ -867,7 +867,8 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **与 v3 §5.4 的差别**：v3 第 4 步写的是 `Expect(label 不存在), Put(label → txn), Put(txn = Visible)`。r3 中 label 在 `TxnManager::begin` 时已经写入（导入设计 §3.3：同 label 并发请求要立刻拒绝，所以不能等到提交才占用），因此提交时检查的是 `Expect(labels[db,label] == txn)` + `Expect(txns[txn] == PREPARE)`，并把 txn 改为 `VISIBLE`。“label 对应的事务为 VISIBLE ⇔ 数据可见”仍然成立，因为二者在同一个批次中写入。这三项由 `TxnManager` 生成，Committer 不解析它们。v3 需同步修改（§12）。
 - **Label Already Exists 的两条路径**：begin 时被占用 → 导入层直接返回（大多数情况）；提交时 `PreconditionFailed{key = labels[...]}` 只会在 label 记录被外部改写时出现（例如被 `reap_expired` 置为 ABORTED 后又被新请求复用），导入层同样映射为 `Label Already Exists` / `Fail`。
 - **单机冲突**：阶段 0 有表级提交锁，第 5 步的表头冲突实际不会发生；重试循环为阶段 1 多元数据节点保留，并由一致性测试用注入冲突覆盖。
-- **崩溃语义**（与 v3 一致）：第 4 步之前崩溃，已写文件未被任何 Snapshot 引用，对读者不可见，由 GC 回收；遗留的 PREPARE 事务在启动时置为 ABORTED（§5.8）。第 4 步之后崩溃，数据、元数据、txn 状态、附加写入（Kafka offset 等）都已持久化。
+- **M1 提交语义**：内存 MetaStore 搭配 memory 对象存储，仅保证进程内批次原子可见。表头、事务状态与附加写入在第 4 步一并生效。进程崩溃后，内存中的对象和元数据随进程丢失。
+- **崩溃耐久（M3+）**：仅在持久对象后端与 redb（使用 `Durability::Immediate`）合用时，或在后续提供同等保证的生产路径上适用。数据文件、Manifest 和 Snapshot 须在提交点前完成耐久写入。提交点前崩溃，本次写入的对象从已提交表头不可达，由 GC 回收；遗留的 PREPARE 事务在启动时置为 ABORTED（§5.8）。提交点后崩溃，重启后可读取本次提交的数据、元数据、事务状态和附加写入（如 Kafka offset）。
 - **可见性**：一次 INSERT / Stream Load 的所有 bucket、所有 writer 的 Manifest 在同一次提交中，要么整体可见要么整体不可见；INSERT 在第 6 步完成后才返回 OK，因此同会话的下一条语句一定能读到。
 - **快照隔离**：查询开始时取一次表头并固定使用该 `ResolvedSnapshot`（§9.2）。
 

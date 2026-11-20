@@ -628,9 +628,9 @@ write_batch([
 | `AlreadyVisible` | 返回重放成功，跳过 abort 和 `on_committed` |
 | `Aborted` | 调用 `abort`，返回 `Fail` |
 | `LabelTaken` | 调用 `abort`，返回 `Label Already Exists`，`ExistingJobStatus` 待定（§5.3、§16.5） |
+| `Unclassified` | 调用 `abort`，返回 `Fail` |
 
 begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`。提交期的 `TxnConflict::LabelTaken` 不携带状态。是否重读 label 指向的事务来填 `ExistingJobStatus`，或将该字段设为非必填，由架构师和接入共同决定（§16.5 的 issue 待办）。
-| `Unclassified` | 调用 `abort`，返回 `Fail` |
 
 其他附加条件失败和提交错误也调用 `abort` 并返回 `Fail`。按 S8，服务端不重试提交；客户端可用同一 label 重新 begin，仍受 §3.3 的预占规则约束。coordinator 仅在新提交成功后调用 `on_committed`。
 
