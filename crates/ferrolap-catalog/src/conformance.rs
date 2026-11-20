@@ -525,7 +525,7 @@ pub async fn list_prefix_is_sorted_and_paginates<S: MetaStore>(store: &S) {
     );
 }
 
-/// Checks that single-node reads reject a minimum revision ahead of the store.
+/// Checks that single-node reads accept the current revision and reject a future one.
 pub async fn reads_reject_future_minimum_revision<S: MetaStore>(store: &S) {
     let key = "conf/min-revision/key";
     let revision = apply(store, vec![put(key, "value")]).await;
@@ -535,6 +535,14 @@ pub async fn reads_reject_future_minimum_revision<S: MetaStore>(store: &S) {
         ReadConsistency::LeaseRead,
         ReadConsistency::Local,
     ] {
+        let current = ReadOptions {
+            consistency,
+            min_revision: Some(revision),
+        };
+        assert!(store.get(key.as_bytes(), current).await.is_ok());
+        assert!(store.get_many(&keys, current).await.is_ok());
+        assert!(store.list(KeyRange::all(), 1, None, current).await.is_ok());
+
         let opt = ReadOptions {
             consistency,
             min_revision: Some(Revision(revision.0 + 1)),
@@ -555,33 +563,41 @@ pub async fn reads_reject_future_minimum_revision<S: MetaStore>(store: &S) {
 }
 
 /// Checks that full and all-`0xFF` prefix scans include the largest accepted key.
-///
-/// This case applies to stores whose key limit is below [`KEY_SPACE_END_LEN`].
 pub async fn list_ranges_include_maximum_key<S: MetaStore>(store: &S) {
     let max_key_bytes = store.limits().max_key_bytes;
-    if max_key_bytes >= KEY_SPACE_END_LEN {
-        eprintln!("Skipping finite key range check: max_key_bytes exceeds 1024");
-        return;
-    }
+    assert!(
+        max_key_bytes < KEY_SPACE_END_LEN,
+        "Metadata r2.7 §1.10 requires every implementation's max_key_bytes to be at most 1024; got {max_key_bytes}"
+    );
 
     let key = MetaKey::new(vec![u8::MAX; max_key_bytes]);
-    let value = Bytes::new();
-    apply(
-        store,
-        vec![MetaOp::Put {
+    let mut expected = Vec::new();
+    if let Some(shorter_len) = max_key_bytes.checked_sub(1) {
+        expected.push((MetaKey::new(vec![u8::MAX; shorter_len]), Bytes::new()));
+    }
+    expected.push((key.clone(), Bytes::new()));
+    let ops = expected
+        .iter()
+        .map(|(key, value)| MetaOp::Put {
             key: key.clone(),
             value: value.clone(),
-        }],
-    )
-    .await;
-    for range in [KeyRange::all(), KeyRange::prefix(key.as_slice())] {
-        let page = store
-            .list(range, 1, None, READ)
-            .await
-            .expect("boundary scan");
-        assert_eq!(page.pairs, [(key.clone(), value.clone())]);
-        assert_eq!(page.next, None);
-    }
+        })
+        .collect();
+    apply(store, ops).await;
+
+    let page = store
+        .list(KeyRange::prefix(key.as_slice()), 2, None, READ)
+        .await
+        .expect("all-0xFF prefix scan");
+    assert_eq!(page.pairs, [(key, Bytes::new())]);
+    assert_eq!(page.next, None);
+
+    let page = store
+        .list(KeyRange::all(), 2, None, READ)
+        .await
+        .expect("full boundary scan");
+    assert_eq!(page.pairs, expected);
+    assert_eq!(page.next, None);
 }
 
 async fn rejected(store: &impl MetaStore, ops: Vec<MetaOp>, limit: LimitKind, actual: usize) {
