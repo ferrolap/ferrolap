@@ -18,7 +18,7 @@
 | **r6** | **2026-11-13 23:26** | 写入项目经理 2026-11-13 23:20 直接拍板的条目，并与存储现行 **r3.10** 对齐（r5 当时以 r3.7 为准；r3.8 写入 HSAP 排期，r3.9 关闭唯一索引根与 `PkIndexV0`，r3.10 将阶段 1 `UNIQUE KEY` 映射到同一套主键实现。导入提交接口与内存规则相对 r3.7 无变化，只改现行引用）。① P-13：`TxnManager` 归 `ferrolap-catalog`、由元数据工程师负责，项目经理直接确认，删除「架构师转达、待复核」。② P-2：阶段 1 不另做异步批量作业 / Broker Load 式队列，对象存储批量导入即同步 `INSERT ... SELECT FROM FILES()`；服务端攒批仍在阶段 1，但不是异步作业 API。③ P-5：`FILES()` 从 MVP 起支持 JSON/NDJSON；Stream Load 不做 Parquet。④ P-9：M6 性能门槛先不采纳为已定指标，继续标「提议、待确认」。⑤ P-10 / A-10：阶段 1 以 StarRocks 事务接口为准；Doris `two_phase_commit` 能做成同一套 TxnManager 薄封装则同期做，否则先做完 StarRocks 再报告；`prepared_deadline` 为 prepare 时刻加剩余 `txn_timeout`，且不超过从 begin 起算的 30m；超时 PREPARED 由 `reap_expired` 回滚。⑥ P-11：MVP 只做列名映射，表达式与 `where` 放阶段 1。⑦ P-12：Iceberg 增量导入不进阶段 0/1/2 必达范围。⑧ U1/U2/U3/U7/U9 已定。⑨ A-11：架构师 2026-11-13 拍板、项目经理转达（`max_concurrent_loads` 在 `[server]`，默认 16 等，见 §1.9）。⑩ 拟提交路径 `docs/design/data-ingestion.md`（本文不自行提交或开 PR）。存储 HSAP 为必做，导入侧不预先发明 UPSERT/DELETE API |
 | **r6.1** | **2026-11-13 23:31** | 依据改为总体方案**草案 v5**（`docs/design/phase1-standalone-mvp.md`，已核对状态行为 v5）；不再把仓库 main 上的 MVP v2 当权威，去掉【v3 草稿】及「正在合并 v3 / 工作稿可能落后」。文中「MVP §x」改指 v5 对应章节（章节号相对 v2/v3 未变）。存储现行引用改为 **r3.11**（r6 当时为 r3.10；r3.11 补充 TableSummary / ADMIN COMPACT / `prepared_deadline`、Unique 冲突 1062 / 23000 与点查可见性，导入提交接口与内存规则无变化）。Unique/PK 导入通道已定：不必另发明 HTTP API；阶段 0 对 Unique/PK 表的 Stream Load / INSERT / FILES 写入报 `Unsupported`；阶段 1 走与 SQL 相同的全行按键 UPSERT（冲突 1062 / 23000） |
 | **r6.2** | **2026-11-20 16:57**（随 PR #7 合入 main） | 按架构师决策 A（元数据 r2.6、存储 r3.13）：§4.6.2 值的外层约定由「1 字节格式版本 + protobuf（prost）」改为紧凑 JSON + `format_version` 首字段；`LabelRecord` 为 `{ format_version, txn_id }`；§4.6.3 的 `LoadTxnExt` 与接入自有 `l/*`、`c/stage/` 值同样改用该约定；正文存储引用统一为 r3.13。r6.1 及以前的修订记录保持原样 |
-| **r6.3** | **2026-11-20 17:35** | 按数据接入、代码评审对 PR #7 的复核意见和架构师 M1 待决项结论做文字对齐：`CopyRecord` 的注释移出代码格式；`LoadTxnExt` 的适用类型补上 INSERT；`max_filter_ratio` 由整数千分比改为整数 ppm 并写明取整与比较规则（§4.6.2、§4.6.3、§8.3）；元数据引用改为 r2.7、存储引用改为 r3.14（建表顺序、`DataFileEntry.bucket_scheme_version`、`ScanRequest` 去掉 `snapshot`）。无线格式变更 |
+| **r6.3** | **2026-11-20 17:35** | 按数据接入、代码评审对 PR #7 的复核意见和架构师 M1 待决项结论做文字对齐：`CopyRecord` 的注释移出代码格式；`LoadTxnExt` 的适用类型补上 INSERT；`max_filter_ratio` 由整数千分比改为整数 ppm 并写明取整与比较规则（§4.6.2、§4.6.3、§8.3）；元数据引用改为 r2.7、存储引用改为 r3.14（建表顺序、`DataFileEntry.bucket_scheme_version`、`ScanRequest` 去掉 `snapshot`）。无线格式变更：接入自有 `l/*`、`c/stage/` 值尚未实现，`max_filter_ratio` 由千分比改为 ppm 只是对草案字段的修正，不涉及已冻结的 v1 值（`TableHead` / `TxnRecord` / `LabelRecord`） |
 
 ---
 
@@ -1179,7 +1179,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 
 ### 16.2 与存储引擎工程师（已对齐项不再列出）
 
-存储接口以 `docs/design/storage-layer.md` **草案 r3.13** 为准，不再标「待 r3」，也不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 / r3.13 当作现行版本。r3.11 相对此前版本补充了 TableSummary / ADMIN COMPACT / `prepared_deadline` 与 Unique 冲突 1062 / 23000，**导入提交接口与内存规则无变化**。仍开放：
+存储接口以 `docs/design/storage-layer.md` **草案 r3.14** 为准，不再标「待 r3」，也不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 / r3.13 当作现行版本。r3.11 相对此前版本补充了 TableSummary / ADMIN COMPACT / `prepared_deadline` 与 Unique 冲突 1062 / 23000，**导入提交接口与内存规则无变化**。仍开放：
 
 | # | 问题 | 说明 |
 | --- | --- | --- |

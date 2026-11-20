@@ -5,7 +5,7 @@
 > **来源**：
 > - 对比文档：`docs/architecture/olap-architecture-comparison.md`（下称「对比」；PR #1 合入 main 后由本批更新）。
 > - 单机 MVP：`docs/design/phase1-standalone-mvp.md`（草案 v5，下称「MVP v5」）。术语以本表冻结表述为准。
-> - 存储层：`docs/design/storage-layer.md`（r3.14）。PRD：`docs/prd/prd.md`。接入：`docs/design/data-ingestion.md`（r6.2）。测试计划：`docs/test/test-plan.md`。
+> - 存储层：`docs/design/storage-layer.md`（r3.14）。PRD：`docs/prd/prd.md`。接入：`docs/design/data-ingestion.md`（r6.3）。测试计划：`docs/test/test-plan.md`。
 > - 已取代的两方对比仅作历史用法对照，见 `docs/archive/doris-vs-starrocks.md`。
 > **用法**：新文档与用户文档一律使用「推荐规范名」。引用外部系统时，先写对方原词，再在括号里给出 Ferrolap 对应词。
 

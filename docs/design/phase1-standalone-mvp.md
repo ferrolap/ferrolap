@@ -703,7 +703,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 | Cancelled（`KILL QUERY` 等） | 1317 | 70100 |
 | 其他（Internal） | 1105 | HY000 |
 
-`InvalidArgument` 对应 MySQL 的 `ER_WRONG_ARGUMENTS`（1210），只用于参数 / 配置值非法；`Parse` 只用于 SQL 语法错误，不借来表示配置错误。不属于它的情形保持原类别：`[postgres] enabled=true` 为 `Unsupported`，root 空密码且监听非回环为 `AccessDenied`，读配置文件的 I/O 错误、数值溢出以及 Snapshot / Manifest / TableHead 的格式解码错误为 `Internal`（M1 P1，架构师 2026-11-20 结论第 4、5 项）。
+`InvalidArgument` 对应 MySQL 的 `ER_WRONG_ARGUMENTS`（1210），只用于参数 / 配置值非法；`Parse` 只用于 SQL 语法错误，不借来表示配置错误。不属于它的情形保持原类别：`[postgres] enabled=true` 为 `Unsupported`，root 空密码且监听非回环为 `AccessDenied`，读配置文件的 I/O 错误、数值溢出（合法时长单位下的数值或乘法溢出、超时上限求和溢出；非法单位优先归 `InvalidArgument`）以及 Snapshot / Manifest / TableHead 的格式解码错误为 `Internal`（M1 P1，架构师 2026-11-20 结论第 4、5 项）。
 
 `Conflict` 和 `ResourceExhausted` 虽然都映射到 1105，但错误信息中写明原因；Stream Load 响应的 `Status` 为 `Fail`，`Message` 给出具体原因。`Timeout` → 3024 / HY000、`Cancelled` → 1317 / 70100 已决策（存储架构 A4）。阶段 1 主键 / Unique 冲突使用独立的 `AlreadyExists`（与表/库已存在区分），映射为 1062 / 23000（`ER_DUP_ENTRY`），不得当成表头 `Conflict` 的成功重试。
 

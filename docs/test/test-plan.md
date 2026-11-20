@@ -304,7 +304,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | ErrorKind | errno / SQLSTATE | 触发用例（至少） | 里程碑 |
 | --- | --- | --- | --- |
 | Parse | 1064 / 42000 | 语法错误（只用于 SQL 语法，不用于配置错误） | M5 |
-| InvalidArgument | **1210 / HY000**（已决；`ER_WRONG_ARGUMENTS`） | ① 配置：TOML 解析失败、`auth.users` 重名、`listen_host = "localhost"`（只接受 IP 字面量）、时长格式非法（`"10x"`、`"30"`、`"1.5h"`、`"-5m"`；非法单位优先于数值溢出，`"18446744073709551616x"` 也是 1210）、宽限期不满足 `orphan_grace_period > max(txn_timeout, stream_load_max_timeout) + gc_clock_skew_margin`；② 参数：`BeginTxn` 的 label 为空串 | M1（common / protocol-mysql 映射单测、`BeginTxn::validate`）/ M5（启动拒绝的进程级验收，经协议映射） |
+| InvalidArgument | **1210 / HY000**（已决；`ER_WRONG_ARGUMENTS`） | ① 配置：TOML 解析失败、`auth.users` 重名、`listen_host = "localhost"`（只接受 IP 字面量）、时长格式非法（`"10x"`、`"30"`、`"1.5h"`、`"-5m"`；非法单位优先于数值溢出，`"18446744073709551616x"` 也是 1210）、宽限期不满足 `orphan_grace_period > max(txn_timeout, stream_load_max_timeout) + gc_clock_skew_margin`；② 参数：`BeginTxn` 的 label 为空串 | M1（common / protocol-mysql：`ErrorKind::InvalidArgument` → 1210 / HY000 映射单测、配置校验与 `BeginTxn::validate` 单测）/ M5（配置错误发生在监听之前，进程级验收只看启动失败的退出码和诊断信息，不经协议；经协议的 1210 / HY000 由 label 为空等运行期用例验收） |
 | 不属于 InvalidArgument 的边界 | `[postgres] enabled=true` → `Unsupported`（1235 / 42000）；root 空密码且监听非回环 → `AccessDenied`（1045 / 28000）；读配置文件失败、合法单位下的时长数值溢出 → `Internal`（1105 / HY000） | 断言这些情形**没有**被归为 1210；Snapshot / Manifest / TableHead 的格式解码错误同样保持 `Internal` | M1 单测 / M5 |
 | DatabaseNotFound | 1049 / 42000 | `USE` 不存在的库 | M5 |
 | TableNotFound | 1146 / 42S02 | 查询不存在的表 | M5 |
