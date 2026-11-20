@@ -33,6 +33,6 @@ pub use record::{
 };
 pub use table::{ColumnMeta, KeysType, Orientation, TableMeta};
 pub use txn::{
-    AbortReason, BeginTxn, CommitExtras, CommittedVersion, StubTxnManager, TxnHandle, TxnKind,
-    TxnManager,
+    AbortReason, BeginTxn, CommitExtras, CommittedVersion, StubTxnManager, TxnConflict, TxnHandle,
+    TxnKind, TxnManager,
 };

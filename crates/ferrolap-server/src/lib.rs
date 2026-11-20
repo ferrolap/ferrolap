@@ -104,6 +104,7 @@ mod tests {
             kind: TxnKind::Insert,
             label: Some(String::new()),
             timeout: Duration::from_secs(1),
+            ext: Default::default(),
         };
         let err = req.validate().unwrap_err();
         let mapped = map_error_kind(err.kind());
