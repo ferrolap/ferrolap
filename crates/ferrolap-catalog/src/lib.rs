@@ -44,3 +44,8 @@ pub use txn::{
     AbortReason, BeginTxn, CommitExtras, CommittedVersion, StubTxnManager, TxnConflict, TxnHandle,
     TxnInfo, TxnKind, TxnManager,
 };
+
+mod txn_keys;
+mod txn_manager;
+
+pub use txn_manager::MetaTxnManager;

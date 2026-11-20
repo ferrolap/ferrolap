@@ -79,10 +79,6 @@ pub struct TxnHandle {
 
 impl TxnHandle {
     /// Builds a handle for a transaction registered by `begin`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "phase-0 scaffold cannot begin a transaction")
-    )]
     pub(crate) fn new(
         txn: TxnId,
         db: DbId,
