@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use ferrolap_common::{ColumnId, ErrorKind, TableId, TxnId, Version};
 use ferrolap_storage_api::{
     ColumnRange, ColumnStats, DataFileEntry, DeletionVectorRef, MANIFEST_FORMAT_VERSION, Manifest,
@@ -56,7 +57,7 @@ fn column_stats() -> impl Strategy<Value = ColumnStats> {
         option::of(stat_value()),
         any::<u64>(),
         any::<u64>(),
-        option::of(vec(any::<u8>(), 0..=32)),
+        option::of(vec(any::<u8>(), 1..=32)),
     )
         .prop_map(
             |(column_id, min, max, null_count, uncompressed_bytes, ndv_sketch)| ColumnStats {
@@ -351,4 +352,43 @@ fn storage_codecs_reject_unknown_format_versions() {
         }
         Ok(())
     });
+}
+
+#[test]
+fn binary_stats_reject_generated_noncanonical_base64() {
+    check(
+        (vec(any::<[u8; 3]>(), 0..=16), any::<u8>()),
+        |(blocks, last_byte)| {
+            // One leftover byte gives two padding characters and four unused bits.
+            let bytes: Vec<_> = blocks.into_iter().flatten().chain([last_byte]).collect();
+            let canonical = STANDARD.encode(bytes);
+            let mut nonzero_tail = canonical.as_bytes().to_vec();
+            let tail_index = nonzero_tail.len() - 3;
+            let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let sextet = alphabet
+                .iter()
+                .position(|&ch| ch == nonzero_tail[tail_index])
+                .unwrap();
+            nonzero_tail[tail_index] = alphabet[sextet | 1];
+
+            for invalid in [
+                canonical.trim_end_matches('=').to_owned(),
+                format!("{canonical}="),
+                String::from_utf8(nonzero_tail).unwrap(),
+            ] {
+                let binary_value = json!({"Bytes": invalid});
+                prop_assert!(serde_json::from_value::<StatValue>(binary_value).is_err());
+                let stats = json!({
+                    "column_id": 1,
+                    "min": null,
+                    "max": null,
+                    "null_count": 0,
+                    "uncompressed_bytes": 0,
+                    "ndv_sketch": invalid,
+                });
+                prop_assert!(serde_json::from_value::<ColumnStats>(stats).is_err());
+            }
+            Ok(())
+        },
+    );
 }
