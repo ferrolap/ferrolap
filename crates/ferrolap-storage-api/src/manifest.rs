@@ -42,7 +42,11 @@ impl TableHead {
     }
 }
 
+/// Encoding version of a Snapshot file.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+
+/// Encoding version of a Manifest file, independent of [`SNAPSHOT_FORMAT_VERSION`].
+pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -100,6 +104,7 @@ pub struct ColumnRange {
     pub max: Option<StatValue>,
 }
 
+/// A manifest file with its own encoding version, [`MANIFEST_FORMAT_VERSION`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub format_version: u32,
@@ -133,6 +138,13 @@ pub struct DataFileEntry {
     pub path: String,
     pub format: SegmentFormatId,
     pub bucket_id: u32,
+    /// Version of the bucket hash function (`ferrolap_types::BUCKET_SCHEME_V1`)
+    /// that produced `bucket_id`. Recorded per file because re-bucketing lets
+    /// old and new files coexist in one partition.
+    ///
+    /// Required field: no `Option`, no `serde(default)`. Phase 0 writes
+    /// `BUCKET_SCHEME_V1`. (Architect decision 2026-11-20, M1 plan item 2.)
+    pub bucket_scheme_version: u32,
     pub partition_id: Option<u64>,
     pub num_rows: u64,
     pub file_size: u64,

@@ -11,6 +11,7 @@
 
 mod codec;
 mod commit;
+mod file_codec;
 mod format;
 mod head;
 mod manifest;
@@ -24,16 +25,17 @@ pub use commit::{
     RejectingCommitter, SnapshotDiff, WriteOptions, WriteSource, WriteStats,
 };
 pub use ferrolap_common::Version;
+pub use file_codec::{decode_manifest, decode_snapshot, encode_manifest, encode_snapshot};
 pub use format::{
     FormatCaps, PointLookup, PredicateOps, RowStore, SegmentFormat, SegmentWriteContext,
     SegmentWriter, TableFormat, TableHandle, TableReader, TableWriter,
 };
 pub use head::EngineKind;
 pub use manifest::{
-    ColumnRange, ColumnStats, DataFileEntry, DeletionVectorRef, FileId, Manifest, ManifestKind,
-    ManifestOrigin, ManifestRef, ResolvedSnapshot, SNAPSHOT_FORMAT_VERSION, SegmentFormatId,
-    Snapshot, SnapshotOp, SnapshotSet, StatValue, TABLE_HEAD_FORMAT_VERSION, TableHead,
-    TableSummary, new_file_id,
+    ColumnRange, ColumnStats, DataFileEntry, DeletionVectorRef, FileId, MANIFEST_FORMAT_VERSION,
+    Manifest, ManifestKind, ManifestOrigin, ManifestRef, ResolvedSnapshot, SNAPSHOT_FORMAT_VERSION,
+    SegmentFormatId, Snapshot, SnapshotOp, SnapshotSet, StatValue, TABLE_HEAD_FORMAT_VERSION,
+    TableHead, TableSummary, new_file_id,
 };
 pub use mem::MemEngine;
 pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write};
