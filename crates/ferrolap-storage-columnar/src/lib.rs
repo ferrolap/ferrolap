@@ -77,10 +77,10 @@ struct ColumnarReader;
 impl TableReader for ColumnarReader {
     fn plan(&self, req: &ScanRequest) -> Result<ScanPlan> {
         Ok(ScanPlan {
-            files: Vec::new(),
-            pushdown: vec![ferrolap_storage_api::PushdownKind::Inexact; req.filters.len()],
+            file_groups: Vec::new(),
+            pushdown: vec![ferrolap_storage_api::PushdownKind::Unsupported; req.predicates.len()],
             pruning: ferrolap_storage_api::PruningMetrics::default(),
-            est_rows: ferrolap_storage_api::Estimate { rows: 0.0 },
+            statistics: ferrolap_storage_api::TableScanStats::default(),
             output_order: None,
             agg_result: None,
         })
