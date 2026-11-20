@@ -171,8 +171,9 @@ pub struct ColumnStats {
     /// Opaque NDV sketch. `ferrolap-stats` is the only crate that interprets it.
     ///
     /// JSON uses canonical RFC 4648 §4 base64 with the standard alphabet and
-    /// required padding. An empty string or a missing field decodes to `None`.
-    /// Both `None` and an empty byte vector encode as an empty string.
+    /// required padding. The codec treats `None` and `Some(Vec::new())` as
+    /// equivalent: both encode as `""`, and either `""` or a missing field
+    /// decodes to `None`. A valid sketch always includes a header.
     #[serde(
         default,
         serialize_with = "binary_stat::serialize_sketch",

@@ -57,7 +57,7 @@ fn column_stats() -> impl Strategy<Value = ColumnStats> {
         option::of(stat_value()),
         any::<u64>(),
         any::<u64>(),
-        option::of(vec(any::<u8>(), 1..=32)),
+        option::of(vec(any::<u8>(), 0..=32)),
     )
         .prop_map(
             |(column_id, min, max, null_count, uncompressed_bytes, ndv_sketch)| ColumnStats {
@@ -277,6 +277,14 @@ fn manifest() -> impl Strategy<Value = Manifest> {
         )
 }
 
+fn normalize_empty_sketches(columns: &mut [ColumnStats]) {
+    for column in columns {
+        if column.ndv_sketch.as_ref().is_some_and(Vec::is_empty) {
+            column.ndv_sketch = None;
+        }
+    }
+}
+
 #[test]
 fn table_head_round_trips_with_stable_bytes() {
     check(table_head(), |head| {
@@ -290,9 +298,13 @@ fn table_head_round_trips_with_stable_bytes() {
 
 #[test]
 fn snapshot_round_trips_with_stable_bytes() {
-    check(snapshot(), |snapshot| {
+    check(snapshot(), |mut snapshot| {
         let bytes = encode_snapshot(&snapshot).unwrap();
         let decoded = decode_snapshot(SNAPSHOT_PATH, &bytes).unwrap();
+        normalize_empty_sketches(&mut snapshot.summary.columns);
+        for manifest in &mut snapshot.manifests {
+            normalize_empty_sketches(&mut manifest.columns);
+        }
         prop_assert_eq!(&decoded, &snapshot);
         prop_assert_eq!(encode_snapshot(&decoded).unwrap(), bytes);
         Ok(())
@@ -301,9 +313,12 @@ fn snapshot_round_trips_with_stable_bytes() {
 
 #[test]
 fn manifest_round_trips_with_stable_bytes() {
-    check(manifest(), |manifest| {
+    check(manifest(), |mut manifest| {
         let bytes = encode_manifest(&manifest).unwrap();
         let decoded = decode_manifest(MANIFEST_PATH, &bytes).unwrap();
+        for file in &mut manifest.files {
+            normalize_empty_sketches(&mut file.columns);
+        }
         prop_assert_eq!(&decoded, &manifest);
         prop_assert_eq!(encode_manifest(&decoded).unwrap(), bytes);
         Ok(())

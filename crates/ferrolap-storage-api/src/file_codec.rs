@@ -235,16 +235,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_ndv_sketch_uses_empty_string() {
-        let mut manifest = manifest();
+    fn empty_ndv_sketch_normalizes_to_none_with_stable_bytes() {
+        let expected = manifest();
+        let mut manifest = expected.clone();
+        manifest.files[0].columns[0].ndv_sketch = Some(vec![]);
+
         let bytes = encode_manifest(&manifest).unwrap();
         let wire: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(wire["files"][0]["columns"][0]["ndv_sketch"], json!(""));
+        assert_eq!(encode_manifest(&expected).unwrap(), bytes);
 
-        manifest.files[0].columns[0].ndv_sketch = Some(vec![]);
-        assert_eq!(encode_manifest(&manifest).unwrap(), bytes);
         let decoded = decode_manifest(MANIFEST_PATH, &bytes).unwrap();
-        assert_eq!(decoded.files[0].columns[0].ndv_sketch, None);
+        assert_eq!(decoded, expected);
         assert_eq!(encode_manifest(&decoded).unwrap(), bytes);
     }
 
