@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ferrolap_common::{AlreadyExistsTarget, ErrorKind, Version};
 
-use crate::{MemMetaStore, MetaLimits, table_head_key};
+use crate::{MemMetaStore, MetaLimits};
 
 use super::*;
 
@@ -540,10 +540,10 @@ async fn lookups_convert_records_to_txn_info() {
 }
 
 #[tokio::test]
-async fn lifecycle_batches_fit_five_operations_across_pages() {
+async fn lifecycle_batches_fit_seven_operations_across_pages() {
     let store = MemMetaStore::new()
         .with_limits(MetaLimits {
-            max_batch_ops: 5,
+            max_batch_ops: 7,
             ..MetaLimits::phase0()
         })
         .unwrap();
@@ -566,6 +566,130 @@ async fn lifecycle_batches_fit_five_operations_across_pages() {
         PAGE_SIZE as u64 + 3
     );
     assert_eq!(manager.by_label(DB, "reuse").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn begin_reserves_two_ops_for_full_table_head_commit() {
+    for max_batch_ops in [6, 7] {
+        let (manager, _) = setup(
+            MemMetaStore::new()
+                .with_limits(MetaLimits {
+                    max_batch_ops,
+                    ..MetaLimits::phase0()
+                })
+                .unwrap(),
+        );
+        let result = manager.begin(request(Some("load"))).await;
+        if max_batch_ops == 6 {
+            assert_eq!(result.unwrap_err().kind(), &ErrorKind::InvalidArgument);
+            assert!(manager.by_label(DB, "load").await.unwrap().is_none());
+            assert!(manager.get(TxnId(1)).await.unwrap().is_none());
+            assert!(manager.oldest_active_start().await.unwrap().is_none());
+            continue;
+        }
+
+        let handle = result.unwrap();
+        let key = table_head_key(TABLE);
+        let old = Bytes::from_static(
+            br#"{"format_version":1,"version":0,"snapshot_path":"snapshot/0.json","data_epoch":0}"#,
+        );
+        let new = Bytes::from_static(
+            br#"{"format_version":1,"version":1,"snapshot_path":"snapshot/1.json","data_epoch":0}"#,
+        );
+        manager
+            .store
+            .write_batch(vec![MetaOp::Put {
+                key: key.clone(),
+                value: old.clone(),
+            }])
+            .await
+            .unwrap();
+        let mut batch = vec![
+            MetaOp::Expect {
+                key: key.clone(),
+                expected: Some(old),
+            },
+            MetaOp::Put {
+                key: key.clone(),
+                value: new.clone(),
+            },
+        ];
+        batch.extend(ops(manager.commit_extras(&handle)));
+        assert_eq!(batch.len(), max_batch_ops);
+        assert!(applied(manager.store.write_batch(batch).await.unwrap()));
+        assert_eq!(manager.read(&key).await.unwrap(), Some(new));
+        assert_eq!(
+            manager.get(handle.txn()).await.unwrap().unwrap().state,
+            TxnState::Visible
+        );
+    }
+}
+
+#[tokio::test]
+async fn begin_checks_aborted_label_reuse_at_exact_byte_limit() {
+    let req = request(Some("reuse"));
+    let key = label_key(DB, "reuse");
+    let (reference, _) = setup(MemMetaStore::new());
+    let first = reference.begin(req.clone()).await.unwrap();
+    cancel(&reference, &first).await.unwrap();
+    let (_, aborted) = reference.read_txn(first.txn()).await.unwrap().unwrap();
+    let second = reference.begin(req.clone()).await.unwrap();
+    let new_label = reference.read(&key).await.unwrap().unwrap();
+    // JSON whitespace makes the old label's raw bytes larger than its encoding.
+    let mut old_label = encode_label_record(&LabelRecord::new(first.txn())).unwrap();
+    old_label.extend([b' '; 1024]);
+    let reuse_bytes = 2 * key.as_slice().len()
+        + txn_key(first.txn()).as_slice().len()
+        + txn_key(second.txn()).as_slice().len()
+        + run_key(START, second.txn()).as_slice().len()
+        + old_label.len()
+        + aborted.len()
+        + new_label.len()
+        + second.prepare_bytes().len();
+
+    for max_batch_bytes in [reuse_bytes - 1, reuse_bytes] {
+        let (manager, _) = setup(
+            MemMetaStore::new()
+                .with_limits(MetaLimits {
+                    max_batch_bytes,
+                    ..MetaLimits::phase0()
+                })
+                .unwrap(),
+        );
+        let first = manager.begin(req.clone()).await.unwrap();
+        cancel(&manager, &first).await.unwrap();
+        let old_label = Bytes::copy_from_slice(&old_label);
+        manager
+            .store
+            .write_batch(vec![MetaOp::Put {
+                key: key.clone(),
+                value: old_label.clone(),
+            }])
+            .await
+            .unwrap();
+        let result = manager.begin(req.clone()).await;
+        if max_batch_bytes < reuse_bytes {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
+            assert!(
+                error
+                    .message()
+                    .starts_with("begin batch exceeds store limits:")
+            );
+            assert_eq!(manager.read(&key).await.unwrap(), Some(old_label));
+            assert_eq!(
+                manager.read(&txn_key(first.txn())).await.unwrap(),
+                Some(aborted.clone())
+            );
+            assert!(manager.get(second.txn()).await.unwrap().is_none());
+            assert!(manager.oldest_active_start().await.unwrap().is_none());
+        } else {
+            let handle = result.unwrap();
+            assert_eq!(handle.txn(), second.txn());
+            assert_eq!(manager.read(&key).await.unwrap(), Some(new_label.clone()));
+            assert!(applied(commit(&manager, &handle).await));
+        }
+    }
 }
 
 // Use a fresh store for each boundary case so the transaction ID has the same
@@ -635,7 +759,33 @@ async fn terminal_paths_fit_reserved_value_and_batch_boundaries() {
     labeled.ext = vec![0xff; 256].into();
     let unlabeled = request(None);
     let (_, value, _) = boundary_sizes(labeled.clone()).await;
-    let (_, _, batch) = boundary_sizes(unlabeled.clone()).await;
+    let (reference, clock) = setup(MemMetaStore::new());
+    let handle = reference.begin(unlabeled.clone()).await.unwrap();
+    clock.store(u64::MAX, Ordering::Relaxed);
+    let extras = reference.commit_extras(&handle);
+    let commit_bytes = handle.prepare_bytes().len()
+        + extras
+            .writes
+            .iter()
+            .map(|write| match write {
+                MetaWrite::Put { key, value } => key.as_slice().len() + value.len(),
+                MetaWrite::Delete { key } => key.as_slice().len(),
+            })
+            .sum::<usize>()
+        + txn_key(handle.txn()).as_slice().len()
+        + 2 * (table_head_key(TABLE).as_slice().len() + TABLE_HEAD_VALUE_BUDGET);
+    let (manager, _) = setup(
+        MemMetaStore::new()
+            .with_limits(MetaLimits {
+                max_batch_bytes: commit_bytes - 1,
+                ..MetaLimits::phase0()
+            })
+            .unwrap(),
+    );
+    assert_eq!(
+        manager.begin(unlabeled.clone()).await.unwrap_err().kind(),
+        &ErrorKind::InvalidArgument
+    );
     for (req, limits) in [
         (
             labeled,
@@ -647,7 +797,7 @@ async fn terminal_paths_fit_reserved_value_and_batch_boundaries() {
         (
             unlabeled,
             MetaLimits {
-                max_batch_bytes: batch,
+                max_batch_bytes: commit_bytes,
                 ..MetaLimits::phase0()
             },
         ),

@@ -11,12 +11,16 @@ use crate::{
     TxnConflict, TxnHandle, TxnInfo, TxnKind, TxnManager, TxnOwner, TxnState, decode_label_record,
     encode_label_record,
     record::{TxnRecord, decode_txn_record, encode_txn_record},
+    table_head_key,
     txn_keys::{
         EXP_PREFIX, RUN_PREFIX, TXN_PREFIX, exp_key, indexed_txn, label_key, run_key, txn_key,
     },
 };
 
 const MAX_ATTEMPTS: usize = 3;
+// Covers compact v1 JSON with full-width u64 fields and the canonical
+// db_<id>/tbl_<id>/snapshot/<version>_<uuid>.json path.
+const TABLE_HEAD_VALUE_BUDGET: usize = 256;
 const MAX_ENCODED_REASON_BYTES: usize = 16;
 const LONG_ABORT_REASON: &str = "reason too long";
 const PAGE_SIZE: usize = 128;
@@ -235,9 +239,20 @@ impl<S: MetaStore + ?Sized> TxnManager for MetaTxnManager<S> {
         let limits = self.store.limits();
         record.finish_ms = u64::MAX;
         record.state = TxnState::Visible;
-        limits
-            .check_batch(&terminal_ops(&record, prepare.clone(), label.clone())?)
-            .map_err(begin_error)?;
+        let mut commit = terminal_ops(&record, prepare.clone(), label.clone())?;
+        let head_key = table_head_key(TableId(0));
+        let head_value = Bytes::from_static(&[0; TABLE_HEAD_VALUE_BUDGET]);
+        commit.extend([
+            MetaOp::Expect {
+                key: head_key.clone(),
+                expected: Some(head_value.clone()),
+            },
+            MetaOp::Put {
+                key: head_key,
+                value: head_value,
+            },
+        ]);
+        limits.check_batch(&commit).map_err(begin_error)?;
         record.state = TxnState::Aborted;
         record.reason = "x".repeat(MAX_ENCODED_REASON_BYTES);
         limits
@@ -287,6 +302,11 @@ impl<S: MetaStore + ?Sized> TxnManager for MetaTxnManager<S> {
                 key: run_key(record.start_ms, txn),
                 value: Bytes::new(),
             });
+            // Reuse adds the previous ABORTED record and the label's original
+            // bytes to the batch. Recheck the exact bytes on every CAS attempt.
+            limits.check_batch(&ops).map_err(|error| {
+                Error::invalid_argument(format!("begin batch exceeds store limits: {error}"))
+            })?;
             if applied(self.store.write_batch(ops).await.map_err(begin_error)?) {
                 return Ok(handle);
             }

@@ -260,8 +260,11 @@ pub trait TxnManager: Send + Sync {
     /// transaction. Reuse checks the original bytes of both records.
     /// An occupied label returns `AlreadyExists(Label { db, label, existing_txn, existing_state })`.
     /// An empty label returns `InvalidArgument`. [`crate::MetaTxnManager`] also
-    /// returns it when the request cannot fit the store limits for terminal
-    /// transaction writes.
+    /// returns it when the begin, commit, or abort batch exceeds the store
+    /// limits. As a review precaution, the commit preflight reserves two
+    /// operations for a single table-head Expect and Put, including both keys
+    /// and 256 bytes per value for compact v1 JSON. When reusing an ABORTED
+    /// label, the begin preflight counts both previous records' original bytes.
     async fn begin(&self, req: BeginTxn) -> Result<TxnHandle>;
 
     /// Returns conditions and writes for the Committer's table-head batch.
