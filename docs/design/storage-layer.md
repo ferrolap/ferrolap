@@ -49,7 +49,7 @@
 ### r3.12 → r3.13（架构师决策 A：MetaStore 值编码与提交结果）
 
 - §3.3：`TableHead` 增加首字段 `format_version: u32`（阶段 0 = 1）。表状态仍是 `{version, snapshot_path, data_epoch}` 三项，`format_version` 只表示编码版本。
-- §3.6.2：MetaStore 中会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）不使用可选字段，无值写 0 或空串；紧凑 JSON，`format_version: u32 = 1` 为首字段，字段顺序固定，遇到未知版本报错（与元数据 r2.7 一致）。Snapshot / Manifest 不受此约束，仍保留 `#[serde(default)]` 前向兼容（§5.4）；M1 前补 `MANIFEST_FORMAT_VERSION` 常量与 v2 拒绝测试。
+- §3.6.2：MetaStore 中会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）不使用可选字段，无值写 0 或空串；紧凑 JSON，`format_version: u32 = 1` 为首字段，字段顺序固定，遇到未知版本报错（与元数据 r2.6 一致）。Snapshot / Manifest 不受此约束，仍保留 `#[serde(default)]` 前向兼容（§5.4）；M1 前补 `MANIFEST_FORMAT_VERSION` 常量与 v2 拒绝测试。
 - §3.3 / §3.4：`Version` 定义位置改为 `ferrolap-common`；`CommitResult` 增加 `table: TableId`。
 - §3.6.3：`TxnManager::on_committed` 改为接收 `&CommittedVersion { table, version, snapshot_path }`（定义在 `ferrolap-catalog`，`ferrolap-storage-api` 提供 `From<&CommitResult>`），`ferrolap-catalog` 因此不依赖 `storage-api`。
 - PR #7 评审后补充：§5.4 正文写明 `MANIFEST_FORMAT_VERSION` 单独定义、M1 的 `decode_snapshot` / `decode_manifest` 只接受 1 并各有 v2 被拒绝测试；表头指针各处写全四个字段（`format_version` + 三个状态字段）；`TableHead` 不直接 derive serde，只经专用 codec；`point_lookup` 的快照不一致返回 Internal 写入 §3.4；测试要求改为黄金字节 + 往返单测（阶段 0；M1 前补 proptest 是代码评审的建议，不属于决策 A）；决策记录见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。

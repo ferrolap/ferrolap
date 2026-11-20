@@ -39,7 +39,7 @@
 0. [方向与术语](#0-方向与术语)
 1. [MetaStore：统一的元数据 KV 抽象](#1-metastore统一的元数据-kv-抽象)
 2. [基于 openraft 的元数据服务](#2-基于-openraft-的元数据服务)
-3. [目录、事务与 TxnManager](#3-目录事务与-txnmanager)（含 [§3.10 HSAP 与 Unique/PK 表](#310-hsap-与-uniquepk-表)）
+3. [目录、事务与 TxnManager](#3-目录事务与-txnmanager)（含 [§3.10 HSAP 与 Unique/PK 表（已决 MD18 / MD19）](#310-hsap-与-uniquepk-表已决-md18--md19)）
 4. [节点角色与计算节点管理](#4-节点角色与计算节点管理)
 5. [数据分布与分桶](#5-数据分布与分桶)
 6. [分布式查询调度与 Shuffle 接口](#6-分布式查询调度与-shuffle-接口)
@@ -466,7 +466,7 @@ internal catalog
      - `g/orphan/{id}` 的 Expect 失败，或 max_age 检查不通过 → `Conflict { retryable: true }`（原因记为 `OrphanTombstoned` / `CreateTooSlow`）。DDL 层自动从 `allocate_table_id` 重新开始，最多重试 3 次（初始值，待验证）；仍失败才返回给用户，映射为 `1105` / `HY000`，不是 `1062`。旧 id 作废，旧前缀交给 GC。
      - head 的 Expect 失败或出现其他键 → `Internal`。
      - 超出批次限制（§1.7）→ `ResourceExhausted`。
-  5. **TableId 的保证**：与 TxnId 相同（§3.6.5），单调递增、永不复用，失败的 id 作废。存储「无主表前缀」GC 依赖这一点：如果某个前缀存在，但既没有 `t/head` 也没有 `c/tb`（也不在 `g/drop/`），并且其中最新的对象已超过 `orphan_grace_period`，就按前缀删除。这样回收建表失败留下的空 Snapshot，不增加元数据写入（架构师已定，存储已同意）。只要 id 不复用，这个前缀就不会再被新表认领。建表从 `TableFormat::create` 到 `create_table` 返回只需要很短的时间，远小于宽限期（单机 1h / 集群 6h），所以 GC 不会删掉正在建的表。即使建表进程在 `TableFormat::create` 与 `write_batch` 之间停顿过久，也由 MetaStore 串行化兜底（架构师已定）：GC 删前缀前，先提交 `[Expect(c/tb/{id} = None), Expect(t/head/{id} = None), Expect(g/drop/{id} = None), Put g/orphan/{id}]`，成功后才删对象；`create_table` 批次带 `Expect(g/orphan/{id} = None)`。两个批次谁先落盘，另一个就失败，不会出现“表已建成、前缀已被删”。
+  5. **TableId 的保证**：与 TxnId 相同（§3.6.5），单调递增、永不复用，失败的 id 作废。存储「无主表前缀」GC 依赖这一点：如果某个前缀存在，但既没有 `t/head` 也没有 `c/tb`（也不在 `g/drop/`），并且其中最新的对象已超过 `orphan_grace_period`，就按前缀删除。这样回收建表失败留下的空 Snapshot，不需要为每次建表额外写元数据；只有 GC 真正回收某个前缀时才写 `g/orphan/{id}` 墓碑（架构师已定，存储已同意）。只要 id 不复用，这个前缀就不会再被新表认领。建表从 `TableFormat::create` 到 `create_table` 返回只需要很短的时间，远小于宽限期（单机 1h / 集群 6h），所以 GC 不会删掉正在建的表。即使建表进程在 `TableFormat::create` 与 `write_batch` 之间停顿过久，也由 MetaStore 串行化兜底（架构师已定）：GC 删前缀前，先提交 `[Expect(c/tb/{id} = None), Expect(t/head/{id} = None), Expect(g/drop/{id} = None), Put g/orphan/{id}]`，成功后才删对象；`create_table` 批次带 `Expect(g/orphan/{id} = None)`。两个批次谁先落盘，另一个就失败，不会出现“表已建成、前缀已被删”。
   6. **DROP TABLE**：在 catalog 批次里按键 `Delete t/head/{id}`，不解码表头（§3.8）。
 - **catalog 缓存**：每个元数据节点用 `watch(prefix("c/"), InitialSnapshot)` 维护内存缓存（阶段 1；单机直接读 redb）；收到 `Compacted` 时全量重建。
 
@@ -761,7 +761,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 
 **DROP DATABASE**（多个写批次，可中断、可续做）：
 
-1. 第一批：`Expect(c/db/{db} == 读到的 state 为 Normal 的原始字节)`（与 `CREATE TABLE` 第 0 项对称：先落盘的一方让另一方失败）、`Expect(c/dbn/{name} == db_id)`、`Delete c/dbn/{name}`（名字立即可复用，新库得到新的 `db_id`）、`Put c/db/{db}.state = Dropping`、`Put g/dropdb/{db}`。
+1. 第一批：`Expect(c/db/{db} == 读到的 state 为 Normal 的原始字节)`（与 `CREATE TABLE` 第 0 项配合：删库第一批先落盘，之后的建表会因 `c/db` 的 `Expect` 失败；建表先落盘则不影响本批，由第 2 步的后台级联清理这张表）、`Expect(c/dbn/{name} == db_id)`、`Delete c/dbn/{name}`（名字立即可复用，新库得到新的 `db_id`）、`Put c/db/{db}.state = Dropping`、`Put g/dropdb/{db}`。
 2. 后台任务逐表执行上面的 DROP TABLE 批次；把库内剩余的 Routine Load 作业置为 CANCELLED；删除库内 Stage（`c/stage/`、`c/stagen/{db}/..`；内部 Stage 的对象前缀交给 GC，接入草案 §10.1）。
 3. 最后一批：`Delete c/db/{db}`、`Delete g/dropdb/{db}`。
 4. 进程中途崩溃：后台任务启动时扫描 `g/dropdb/` 续做。`Dropping` 状态的库对用户不可见。
@@ -956,7 +956,7 @@ Table
 ### 5.3 桶数与重分桶
 
 - 桶数可以按分区不同；分桶方案记在分区元数据中，带 `bucket_scheme_version`。
-- **重分桶 = 新写入用新方案 + 后台重写**：`ALTER TABLE … DISTRIBUTED BY … BUCKETS m` 只修改 `TableMeta`（新 `bucket_scheme_version`）；同一分区内新旧方案的文件可以共存，读路径对“混合方案”的分区放弃 bucket-aware 优化。后台 Compaction 把旧方案文件重写为新方案后恢复。Manifest 文件条目需要记录 `bucket_scheme_version`（【S13】，存储 r3.14 尚未包含该字段）。
+- **重分桶 = 新写入用新方案 + 后台重写**：`ALTER TABLE … DISTRIBUTED BY … BUCKETS m` 只修改 `TableMeta`（新 `bucket_scheme_version`）；同一分区内新旧方案的文件可以共存，读路径对“混合方案”的分区放弃 bucket-aware 优化。后台 Compaction 把旧方案文件重写为新方案后恢复。Manifest 文件条目需要记录 `bucket_scheme_version`（【S13】，已由存储 r3.14 §5.3 的必填 `bucket_scheme_version: u32` 承担）。
 - 自动桶数放到阶段 1 后段。
 
 ### 5.4 Colocate
@@ -1377,7 +1377,7 @@ pub enum CommitOutcome {
 | S9 | GC 扫描 `g/drop/` 作为待清理清单 | §3.8、§7.6 |
 | S11 | 分布式下表头 / Snapshot 完整性校验的调用方与接口 | §7.6 |
 | S12 | 节点进入 Active 前的对象存储语义自检 | §7.6、§8.4 |
-| S13 | `bucket_scheme_version` 写入文件条目（阶段 1） | §5.3、§6.4、§7.6 |
+| S13 | `bucket_scheme_version` 写入文件条目（M1 已定：必填 `u32`，存储 r3.14 §5.3） | §5.3、§6.4、§7.6 |
 | S14 | 提交提示对象（阶段 3 预留） | §8.6 |
 | S16 | MD12 现以启动检查为唯一宽限期公式（已与存储启动检查对齐）；请存储按配置值本身做 GC，采用集群默认 6h | §3.9 |
 | **S20 / H1–H4** | HSAP 交界面（索引根、可达集合、Unique 错误码） | **已对齐**（存储 r3.14 HSAP-5/6/7）：索引根在 Snapshot，表头不加指针；PkIndex 进入可达集合。Unique 冲突错误码见 §3.10.2（`1062` / `23000`），请协议侧按此映射 | §3.10、§7.7 |
