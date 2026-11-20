@@ -25,8 +25,10 @@ def is_datafusion(name):
 def is_forbidden_impl(name):
     return name.startswith("ferrolap-protocol-") or name in {
         "ferrolap-storage-columnar",
+        "ferrolap-storage-row",
         "ferrolap-meta-local",
         "opensrv-mysql",
+        "redb",
     }
 
 def family(name):
@@ -87,6 +89,14 @@ def check_metadata(meta, label):
         hit = sorted(n for n in names(closure(workspace_ids(name))) if is_datafusion(n))
         if hit:
             errors.append(f"{label}: {name} depends on DataFusion: {', '.join(hit)}")
+
+    for name in ("ferrolap-storage-api", "ferrolap-types", "ferrolap-catalog", "ferrolap-protocol"):
+        hit = sorted(
+            n for n in names(closure(workspace_ids(name)))
+            if family(n) == "parquet" or is_forbidden_impl(n)
+        )
+        if hit:
+            errors.append(f"{label}: {name} reaches a concrete implementation: {', '.join(hit)}")
 
     allowed_direct = {
         "ferrolap-query",

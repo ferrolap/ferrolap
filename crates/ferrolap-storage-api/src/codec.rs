@@ -20,6 +20,7 @@ struct TableHeadWire {
     data_epoch: u64,
 }
 
+/// Encode a table head as compact, versioned JSON.
 pub fn encode_table_head(head: &TableHead) -> Result<Vec<u8>> {
     if head.format_version != TABLE_HEAD_FORMAT_VERSION {
         return Err(Error::internal(format!(
@@ -36,6 +37,7 @@ pub fn encode_table_head(head: &TableHead) -> Result<Vec<u8>> {
     serde_json::to_vec(&wire).map_err(|err| Error::internal(format!("encode TableHead: {err}")))
 }
 
+/// Decode a versioned JSON table head. Invalid encodings return an internal error.
 pub fn decode_table_head(bytes: &[u8]) -> Result<TableHead> {
     if bytes
         .iter()

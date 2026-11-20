@@ -11,40 +11,54 @@ use crate::{Error, Result};
 /// the full sample in `conf/ferrolap.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Config {
+    /// Listener configuration.
     #[serde(default)]
     pub server: ServerConfig,
+    /// MySQL frontend configuration.
     #[serde(default)]
     pub mysql: MysqlConfig,
+    /// PostgreSQL frontend configuration.
     #[serde(default)]
     pub postgres: PostgresConfig,
+    /// HTTP ingestion configuration.
     #[serde(default)]
     pub http: HttpConfig,
+    /// Object storage and transaction configuration.
     #[serde(default)]
     pub storage: StorageConfig,
+    /// Authentication configuration.
     #[serde(default)]
     pub auth: AuthConfig,
 }
 
+/// Process listener settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ServerConfig {
+    /// IP literal to bind, defaulting to IPv4 loopback.
     #[serde(default = "default_listen_host")]
     pub listen_host: String,
 }
 
+/// MySQL frontend settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct MysqlConfig {
+    /// Whether to enable the MySQL frontend. Defaults to true.
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
+/// PostgreSQL frontend settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct PostgresConfig {
+    /// Whether to enable PostgreSQL. Startup validation currently rejects true.
     #[serde(default)]
     pub enabled: bool,
 }
 
+/// HTTP ingestion settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HttpConfig {
+    /// Maximum Stream Load timeout as a duration string.
     #[serde(default = "default_stream_load_max_timeout")]
     pub stream_load_max_timeout: String,
 }
@@ -58,10 +72,13 @@ pub struct StorageConfig {
     /// Object-store backend. Defaults to memory when omitted.
     #[serde(default)]
     pub backend: StorageBackend,
+    /// Minimum age for orphan collection as a duration string.
     #[serde(default = "default_orphan_grace_period")]
     pub orphan_grace_period: String,
+    /// Transaction timeout as a duration string.
     #[serde(default = "default_txn_timeout")]
     pub txn_timeout: String,
+    /// Clock skew allowance for orphan collection as a duration string.
     #[serde(default = "default_skew")]
     pub gc_clock_skew_margin: String,
 }
@@ -79,15 +96,20 @@ pub enum StorageBackend {
     S3,
 }
 
+/// Configured authentication accounts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct AuthConfig {
+    /// User accounts. Startup validation requires unique names.
     #[serde(default)]
     pub users: Vec<AuthUser>,
 }
 
+/// A single configured user account.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct AuthUser {
+    /// Account name used at login.
     pub name: String,
+    /// Configured SHA-1 password hash. An empty string represents an empty password.
     #[serde(default)]
     pub password_sha1: String,
 }
@@ -152,10 +174,12 @@ impl Default for StorageConfig {
 }
 
 impl Config {
+    /// Parse TOML and apply field defaults. Call [`Self::validate`] for startup checks.
     pub fn load_str(text: &str) -> Result<Self> {
         toml::from_str(text).map_err(|err| Error::invalid_argument(format!("parse config: {err}")))
     }
 
+    /// Read and parse a TOML configuration file.
     pub fn load_path(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|err| Error::internal(format!("read {}: {err}", path.display())))?;
@@ -225,10 +249,12 @@ pub fn listen_ip(host: &str) -> Result<IpAddr> {
     })
 }
 
+/// Return whether the host parses as a loopback IP address.
 pub fn is_loopback_host(host: &str) -> bool {
     listen_ip(host).is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Parse an unsigned integer duration with an `s`, `m`, `h`, or `d` suffix.
 pub fn parse_duration(raw: &str) -> Result<Duration> {
     let invalid_format = || {
         Error::invalid_argument(format!(

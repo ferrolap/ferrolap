@@ -7,6 +7,8 @@
 //! `ferrolap-storage-api`. The storage crate re-exports it. `Committer` accepts
 //! only `CommitExtras` and does not take a `TxnManager`.
 
+#![deny(missing_docs)]
+
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 

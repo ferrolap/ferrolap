@@ -337,7 +337,6 @@ fn index(seq: IdSequence) -> usize {
 /// heads in this store point at snapshots in the object store, and the two
 /// must share a lifetime. The factory/startup check that rejects other
 /// pairings belongs to the storage backend factory (P9), not to this type.
-/// The durable single-node implementation is `ferrolap-meta-local` (M3).
 ///
 /// Watches enqueue replay or a key-ordered snapshot under the same lock that
 /// publishes live events. Snapshot puts and the sync marker share the snapshot

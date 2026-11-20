@@ -4,6 +4,8 @@
 //! The backend calls into `ferrolap-query`. It does not depend on a protocol
 //! implementation or on a concrete table format.
 
+#![deny(missing_docs)]
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,17 +17,20 @@ use ferrolap_protocol::{
 };
 use ferrolap_query::{DataFusionExecutor, QueryExecutor};
 
+/// Session and query-backend facade for the embedded engine scaffold.
 pub struct Engine {
     executor: Arc<dyn QueryExecutor>,
 }
 
 impl Engine {
+    /// Construct the engine with the DataFusion executor scaffold.
     pub fn open() -> Self {
         Self {
             executor: Arc::new(DataFusionExecutor::new()),
         }
     }
 
+    /// Return the configured query executor's name.
     pub fn executor_name(&self) -> &'static str {
         self.executor.name()
     }
@@ -35,6 +40,7 @@ impl Engine {
         TableMeta::duplicate_column(id, db_id, name, Vec::new())
     }
 
+    /// Execute SQL through the embedded facade. Currently returns an unsupported error.
     pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
         let _ = sql;
         Err(Error::unsupported(

@@ -4,18 +4,23 @@
 //! TPC-H, SSB, and ClickBench query text is not stored in this repository.
 //! Generate it at runtime into the gitignored `tests/generated` directory.
 
+#![deny(missing_docs)]
+
 use std::path::{Path, PathBuf};
 
 use ferrolap_session::Engine;
 
+/// Construct an embedded engine for tests.
 pub fn open_engine() -> Engine {
     Engine::open()
 }
 
+/// Return the path for test inputs generated at runtime.
 pub fn runtime_generated_dir(workspace_root: impl AsRef<Path>) -> PathBuf {
     workspace_root.as_ref().join("tests").join("generated")
 }
 
+/// Create the runtime-generated test input directory and return its path.
 pub fn prepare_runtime_generated_dir(workspace_root: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     let dir = runtime_generated_dir(workspace_root);
     std::fs::create_dir_all(&dir)?;

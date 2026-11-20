@@ -6,16 +6,22 @@ use object_store::path::Path;
 
 use crate::{ColumnStats, StatValue};
 
+/// Asynchronous stream of Arrow record batches or scan errors.
 pub type SendableBatchStream =
     futures::stream::BoxStream<'static, ferrolap_common::Result<RecordBatch>>;
 
 /// Legacy scalar representation. Convert to [`StatValue`] for scan predicates.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scalar {
+    /// SQL NULL.
     Null,
+    /// Boolean value.
     Boolean(bool),
+    /// Signed 64-bit integer.
     Int64(i64),
+    /// UTF-8 string.
     Utf8(String),
+    /// Binary value.
     Binary(Vec<u8>),
 }
 
@@ -31,61 +37,105 @@ impl From<Scalar> for StatValue {
     }
 }
 
+/// Comparison operator for a scan predicate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {
+    /// Equal to.
     Eq,
+    /// Not equal to.
     NotEq,
+    /// Less than.
     Lt,
+    /// Less than or equal to.
     LtEq,
+    /// Greater than.
     Gt,
+    /// Greater than or equal to.
     GtEq,
 }
 
+/// Storage-independent predicate passed to a scan.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScanPredicate {
+    /// Compare one column with a scalar value.
     Compare {
+        /// Column to compare.
         col: ColumnId,
+        /// Comparison operator.
         op: CmpOp,
+        /// Scalar operand.
         value: StatValue,
     },
+    /// Test whether a column is within an inclusive range.
     Between {
+        /// Column to test.
         col: ColumnId,
+        /// Inclusive lower bound.
         low: StatValue,
+        /// Inclusive upper bound.
         high: StatValue,
     },
+    /// Test membership in a list of scalar values.
     InList {
+        /// Column to test.
         col: ColumnId,
+        /// Candidate values.
         values: Vec<StatValue>,
+        /// Whether to apply NOT IN.
         negated: bool,
     },
+    /// Test whether a column value is NULL.
     IsNull {
+        /// Column to test.
         col: ColumnId,
+        /// Whether to apply IS NOT NULL.
         negated: bool,
     },
+    /// Test a string column for a prefix.
     StartsWith {
+        /// Column to test.
         col: ColumnId,
+        /// Required prefix.
         prefix: String,
     },
+    /// Conjunction of predicates.
     And(Vec<ScanPredicate>),
+    /// Disjunction of predicates.
     Or(Vec<ScanPredicate>),
+    /// Negation of a predicate.
     Not(Box<ScanPredicate>),
+    /// Reference to a runtime filter by ID.
     Runtime(u64),
 }
 
+/// Buckets selected for a scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BucketSet {
+    /// Selected bucket IDs.
     pub buckets: Vec<u32>,
 }
 
+/// Aggregate operation requested from a scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggPushdown {
+    /// Count all rows.
     CountStar,
-    Min { col: ColumnId },
-    Max { col: ColumnId },
+    /// Find the minimum value.
+    Min {
+        /// Column to aggregate.
+        col: ColumnId,
+    },
+    /// Find the maximum value.
+    Max {
+        /// Column to aggregate.
+        col: ColumnId,
+    },
 }
 
+/// Reference to a runtime filter supplied to the scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeFilterHandle {
+    /// Identifier of the runtime filter.
     pub id: u64,
 }
 
@@ -104,6 +154,7 @@ pub struct ScanRequest {
     pub target_partitions: usize,
 }
 
+/// Classification of predicate pushdown for a scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushdownKind {
     /// The reader fully evaluates the predicate. No residual filter is needed.

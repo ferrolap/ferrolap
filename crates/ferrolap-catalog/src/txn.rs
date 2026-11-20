@@ -11,7 +11,9 @@ use crate::{MetaExpect, MetaKey, MetaWrite, TxnOwner, TxnState, record::TxnRecor
 /// table head. `Committer` does not interpret labels or transaction state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommitExtras {
+    /// Preconditions checked before the commit writes.
     pub expects: Vec<MetaExpect>,
+    /// Writes applied atomically with the table head.
     pub writes: Vec<MetaWrite>,
 }
 
@@ -21,8 +23,11 @@ pub struct CommitExtras {
 /// `ferrolap-storage-api` implements `From<&CommitResult>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedVersion {
+    /// Table whose head was updated.
     pub table: TableId,
+    /// Published snapshot version.
     pub version: Version,
+    /// Object path of the published snapshot.
     pub snapshot_path: String,
 }
 
@@ -122,18 +127,30 @@ impl TxnHandle {
     }
 }
 
+/// Operation that starts a transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnKind {
+    /// SQL INSERT.
     Insert,
+    /// HTTP Stream Load.
     StreamLoad,
+    /// Ingestion through the FILES table function.
     Files,
+    /// File ingestion through COPY.
     Copy,
+    /// Continuous ingestion through Routine Load.
     RoutineLoad,
+    /// Data compaction.
     Compaction,
+    /// Manifest consolidation.
     ManifestMerge,
+    /// Write that inserts or updates rows by key.
     Upsert,
+    /// Row deletion.
     Delete,
+    /// Row-store compaction.
     RowCompaction,
+    /// Other internal operation.
     Internal,
 }
 
@@ -170,8 +187,10 @@ fn validate_label(label: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Diagnostic supplied when aborting a transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AbortReason {
+    /// Human-readable explanation of the abort.
     pub message: String,
 }
 

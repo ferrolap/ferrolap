@@ -7,53 +7,85 @@ use ferrolap_common::{Error, Result, TableId, TxnId};
 
 use crate::{DataFileEntry, ManifestRef, Version};
 
+/// Statistics for a write operation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WriteStats {
+    /// Number of rows written.
     pub rows: u64,
+    /// Number of bytes written.
     pub bytes: u64,
+    /// Number of files written.
     pub files: u32,
 }
 
+/// Prepared data change awaiting publication by the committer.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingCommit {
+    /// Transaction that prepared the change.
     pub txn: TxnId,
+    /// Snapshot version on which the change was prepared.
     pub base_version: Version,
+    /// Schema version expected by the writer.
     pub expected_schema_version: u32,
+    /// Data epoch expected by the writer.
     pub expected_data_epoch: u64,
+    /// Change to the table's manifest set.
     pub op: CommitOp,
+    /// Statistics reported by the writer.
     pub stats: WriteStats,
 }
 
+/// Operation to publish in a new snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CommitOp {
+    /// Add manifests to the current snapshot.
     Append {
+        /// Manifest references to append.
         manifests: Vec<ManifestRef>,
     },
+    /// Remove and add manifests in one change.
     Replace {
+        /// Object paths of manifests to remove.
         remove: Vec<String>,
+        /// Manifest references to add.
         add: Vec<ManifestRef>,
     },
+    /// Clear the table and advance its data epoch.
     Truncate,
 }
 
+/// Result of attempting to publish a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitOutcome {
+    /// The new snapshot was published.
     Committed(CommitResult),
+    /// A required metadata precondition failed.
     PreconditionFailed {
+        /// Key for the failed precondition.
         key: ferrolap_catalog::MetaKey,
+        /// Observed bytes, or absence when `None`.
         actual: Option<bytes::Bytes>,
     },
 }
 
+/// Details of a published commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitResult {
+    /// Table updated by the commit.
     pub table: TableId,
+    /// Version of the published snapshot.
     pub version: Version,
+    /// Object path of the published snapshot.
     pub snapshot_path: String,
+    /// Base snapshot version reported by the commit.
     pub base_version: Version,
+    /// Number of retries before success.
     pub retries: u32,
+    /// Time spent waiting for commit locks.
     pub lock_wait: Duration,
+    /// Time reported for the commit.
     pub commit_time: Duration,
+    /// Statistics for the committed write.
     pub stats: WriteStats,
 }
 
@@ -67,25 +99,41 @@ impl From<&CommitResult> for ferrolap_catalog::CommittedVersion {
     }
 }
 
+/// Execution constraints and source information for a table writer.
 #[derive(Clone, Debug)]
 pub struct WriteOptions {
+    /// Schema version the writer expects.
     pub expected_schema_version: u32,
+    /// Operation initiating the write.
     pub source: WriteSource,
+    /// Optional memory budget in bytes.
     pub memory_quota: Option<u64>,
+    /// Optional deadline for the write.
     pub deadline: Option<Instant>,
 }
 
+/// Operation that supplies data to a table writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteSource {
+    /// SQL INSERT.
     Insert,
+    /// HTTP Stream Load.
     StreamLoad,
+    /// Ingestion through the FILES table function.
     Files,
+    /// File ingestion through COPY.
     Copy,
+    /// Continuous ingestion through Routine Load.
     RoutineLoad,
+    /// Data compaction.
     Compaction,
+    /// Manifest consolidation.
     ManifestMerge,
+    /// Write that inserts or updates rows by key.
     Upsert,
+    /// Row deletion.
     Delete,
+    /// Row-store compaction.
     RowCompaction,
 }
 
@@ -97,6 +145,7 @@ pub enum WriteSource {
 /// can change the bytes used for comparison.
 #[async_trait]
 pub trait Committer: Send + Sync {
+    /// Publish the prepared change for the table together with its metadata extras.
     async fn commit(
         &self,
         table: TableId,
@@ -123,15 +172,21 @@ impl Committer for RejectingCommitter {
     }
 }
 
+/// File changes between two snapshot versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileChanges {
+    /// Data files added across the range.
     pub added: Vec<DataFileEntry>,
+    /// Data files removed across the range.
     pub removed: Vec<DataFileEntry>,
+    /// Whether the range includes a truncate.
     pub truncated: bool,
 }
 
+/// Computes file changes across snapshot versions.
 #[async_trait]
 pub trait SnapshotDiff: Send + Sync {
+    /// Return changes after `from` through `to` for the specified table.
     async fn changes_between(
         &self,
         table: TableId,

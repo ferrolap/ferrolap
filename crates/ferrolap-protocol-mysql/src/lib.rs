@@ -5,6 +5,8 @@
 //! does not import the storage crate. opensrv-mysql is pinned in the workspace
 //! and will be wrapped here when the server actually speaks the protocol.
 
+#![deny(missing_docs)]
+
 mod errors;
 
 use std::sync::Arc;
@@ -16,9 +18,11 @@ use ferrolap_types::LogicalType;
 
 pub use errors::{MysqlMappedError, map_error_kind};
 
+/// MySQL frontend scaffold. Serving connections currently returns an unsupported error.
 pub struct MysqlFrontend;
 
 impl MysqlFrontend {
+    /// Construct a MySQL frontend.
     pub fn new() -> Self {
         Self
     }
@@ -50,13 +54,18 @@ impl ProtocolFrontend for MysqlFrontend {
     }
 }
 
+/// MySQL column metadata derived from a logical type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MysqlColumnType {
+    /// MySQL wire type code.
     pub type_code: u8,
+    /// MySQL character set or binary collation identifier.
     pub charset: u16,
+    /// Column length reported in MySQL metadata.
     pub length: u32,
 }
 
+/// Map a Ferrolap logical column to MySQL wire metadata.
 pub fn map_logical_column(logical: &LogicalType) -> MysqlColumnType {
     match logical {
         LogicalType::Boolean => MysqlColumnType {

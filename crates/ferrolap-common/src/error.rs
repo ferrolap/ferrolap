@@ -44,21 +44,33 @@ impl fmt::Display for AlreadyExistsTarget {
 /// never [`ErrorKind::AlreadyExists`] and never [`ErrorKind::Conflict`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
+    /// Invalid SQL syntax.
     Parse,
     /// A caller-supplied value or configuration is malformed or out of range
     /// (config parse, listen_ip, duration format, grace-period check, empty label).
     /// Not SQL syntax: that is `Parse`. Format-decode errors of stored data stay `Internal`.
     InvalidArgument,
+    /// The requested database does not exist.
     DatabaseNotFound,
+    /// The requested table does not exist.
     TableNotFound,
+    /// The requested column does not exist.
     ColumnNotFound,
+    /// The indicated target already exists.
     AlreadyExists(AlreadyExistsTarget),
+    /// Authentication or authorization failed.
     AccessDenied,
+    /// The operation or feature is unavailable.
     Unsupported,
+    /// A concurrent change or incompatible state prevented the operation.
     Conflict,
+    /// A resource limit prevented the operation.
     ResourceExhausted,
+    /// The operation exceeded its time limit.
     Timeout,
+    /// The operation was cancelled.
     Cancelled,
+    /// An internal failure, including invalid storage encoding.
     Internal,
 }
 
@@ -82,6 +94,7 @@ impl fmt::Display for ErrorKind {
     }
 }
 
+/// A categorized Ferrolap error with a diagnostic message and retry guidance.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{kind}: {message}")]
 pub struct Error {
@@ -91,6 +104,7 @@ pub struct Error {
 }
 
 impl Error {
+    /// Construct an error with retries disabled by default.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -99,6 +113,7 @@ impl Error {
         }
     }
 
+    /// Construct a SQL syntax error.
     pub fn parse(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Parse, message)
     }
@@ -108,14 +123,17 @@ impl Error {
         Self::new(ErrorKind::InvalidArgument, message)
     }
 
+    /// Construct an error for an unavailable operation or feature.
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Unsupported, message)
     }
 
+    /// Construct a conflict error with retries disabled by default.
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Conflict, message)
     }
 
+    /// Construct an error for an existing target.
     pub fn already_exists(target: AlreadyExistsTarget, message: impl Into<String>) -> Self {
         Self::new(ErrorKind::AlreadyExists(target), message)
     }
@@ -146,6 +164,7 @@ impl Error {
         )
     }
 
+    /// Construct an internal error.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Internal, message)
     }
@@ -167,15 +186,18 @@ impl Error {
         self.retryable
     }
 
+    /// Return the error category.
     pub fn kind(&self) -> &ErrorKind {
         &self.kind
     }
 
+    /// Return the diagnostic message.
     pub fn message(&self) -> &str {
         &self.message
     }
 }
 
+/// Result type that defaults to the Ferrolap error.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[cfg(test)]

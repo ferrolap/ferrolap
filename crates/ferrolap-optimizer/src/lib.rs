@@ -5,12 +5,17 @@
 //! when the rule is written. This scaffold does not depend on DataFusion yet,
 //! because nothing here calls it.
 
+#![deny(missing_docs)]
+
 /// Limits from the query-engine design. They are not a scheduler.
 pub struct DphypJoinReorder;
 
 impl DphypJoinReorder {
+    /// Name of the join reorder rule.
     pub const NAME: &'static str = "dphyp_join_reorder";
+    /// Maximum number of nodes considered for join reordering.
     pub const MAX_NODES: usize = 16;
+    /// Number of candidate join trees returned by the reorder rule.
     pub const TOP_K: usize = 3;
 }
 

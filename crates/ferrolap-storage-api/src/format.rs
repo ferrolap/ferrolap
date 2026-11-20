@@ -12,16 +12,23 @@ use crate::{
     SendableBatchStream, TableHead, WriteOptions,
 };
 
+/// Predicate operations supported by a table format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PredicateOps {
+    /// Scalar comparisons.
     pub compare: bool,
+    /// Range predicates using BETWEEN.
     pub between: bool,
+    /// Set membership predicates using IN.
     pub in_list: bool,
+    /// NULL tests.
     pub is_null: bool,
+    /// Boolean combinations of predicates.
     pub boolean: bool,
 }
 
 impl PredicateOps {
+    /// Return the predicate capabilities defined for the MVP.
     pub const fn mvp() -> Self {
         Self {
             compare: true,
@@ -33,19 +40,27 @@ impl PredicateOps {
     }
 }
 
+/// Capabilities advertised by a table format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormatCaps {
+    /// Supported table key models.
     pub key_models: &'static [KeysType],
+    /// Supported predicate operations.
     pub predicate_ops: PredicateOps,
+    /// Whether readers can perform point lookups.
     pub point_lookup: bool,
+    /// Whether the format supports deletion vectors.
     pub deletion_vector: bool,
 }
 
 /// Opens table handles and creates the initial snapshot for a storage format.
 #[async_trait]
 pub trait TableFormat: Send + Sync {
+    /// Return the table engine kind.
     fn kind(&self) -> EngineKind;
+    /// Return the capabilities advertised by the format.
     fn capabilities(&self) -> FormatCaps;
+    /// Open an existing table with the supplied metadata and object store.
     fn open(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<Arc<dyn TableHandle>>;
 
     /// Writes an empty version-zero Snapshot with `PutMode::Create` and returns
@@ -88,10 +103,14 @@ impl MergePolicy for Duplicate {
     }
 }
 
+/// Reads snapshots and creates readers and writers for a table.
 #[async_trait]
 pub trait TableHandle: Send + Sync {
+    /// Resolve a table head to its snapshot and manifests.
     async fn load_snapshot(&self, head: &TableHead) -> Result<Arc<ResolvedSnapshot>>;
+    /// Create a reader bound to the supplied snapshot.
     fn reader(&self, snapshot: Arc<ResolvedSnapshot>) -> Result<Box<dyn TableReader>>;
+    /// Start a writer for the transaction with the supplied write options.
     async fn writer(&self, txn: TxnId, opts: WriteOptions) -> Result<Box<dyn TableWriter>>;
     /// `None` when [`FormatCaps::point_lookup`] is false. Callers must not swap
     /// the snapshot bound by [`TableHandle::reader`].
@@ -100,8 +119,11 @@ pub trait TableHandle: Send + Sync {
     }
 }
 
+/// Plans and executes reads against a bound snapshot.
 pub trait TableReader: Send {
+    /// Plan a scan for the request without streaming its batches.
     fn plan(&self, req: &ScanRequest) -> Result<ScanPlan>;
+    /// Execute a scan and return its record-batch stream.
     fn scan(&self, req: ScanRequest) -> Result<SendableBatchStream>;
     /// Uses the snapshot passed to [`TableHandle::reader`]. Implementations
     /// return `None` when the format cannot point-lookup.
@@ -118,6 +140,7 @@ pub trait TableReader: Send {
 /// which means the format has no point-lookup capability.
 #[async_trait]
 pub trait PointLookup: Send + Sync {
+    /// Look up keys with the requested projection and return a parallel found mask.
     async fn lookup(
         &self,
         keys: &RecordBatch,
@@ -126,10 +149,14 @@ pub trait PointLookup: Send + Sync {
     ) -> Result<(RecordBatch, BooleanArray)>;
 }
 
+/// Prepares batches for publication in a table commit.
 #[async_trait]
 pub trait TableWriter: Send {
+    /// Add a record batch to the pending write.
     async fn write(&mut self, batch: RecordBatch) -> Result<()>;
+    /// Finish preparing the write and return a change for the committer.
     async fn finish(self: Box<Self>) -> Result<PendingCommit>;
+    /// Abandon the write before publication.
     async fn abort(self: Box<Self>) -> Result<()>;
 }
 
@@ -144,6 +171,7 @@ pub trait TableWriter: Send {
 /// is not the user-facing primary-key write gate.
 #[async_trait]
 pub trait RowStore: Send + Sync {
+    /// Apply keyed row mutations and return the prepared change.
     async fn apply(
         &self,
         txn: TxnId,
@@ -151,12 +179,17 @@ pub trait RowStore: Send + Sync {
         deletes: &RecordBatch,
     ) -> Result<PendingCommit>;
 
+    /// Return the lookup interface for the row-store handle.
     fn point_lookup(&self) -> &dyn PointLookup;
 }
 
+/// Creates writers for data segments of a specific format.
 pub trait SegmentFormat: Send + Sync {
+    /// Return the format identifier recorded in manifests.
     fn format_id(&self) -> crate::SegmentFormatId;
+    /// Return the filename extension for this format.
     fn extension(&self) -> &'static str;
+    /// Create a segment writer for the supplied destination and transaction.
     fn writer(
         &self,
         store: Arc<dyn ObjectStore>,
@@ -165,16 +198,23 @@ pub trait SegmentFormat: Send + Sync {
     ) -> Result<Box<dyn SegmentWriter>>;
 }
 
+/// Transaction context supplied to a segment writer.
 #[derive(Clone, Debug)]
 pub struct SegmentWriteContext {
+    /// Transaction that owns this write.
     pub txn: TxnId,
 }
 
+/// Writes a single data segment and returns its manifest entry.
 #[async_trait]
 pub trait SegmentWriter: Send {
+    /// Append a batch to the segment.
     async fn write(&mut self, batch: &RecordBatch) -> Result<()>;
+    /// Report the number of bytes written so far.
     fn bytes_written(&self) -> u64;
+    /// Finish the segment and return its file metadata.
     async fn finish(self: Box<Self>) -> Result<DataFileEntry>;
+    /// Abandon the unfinished segment.
     async fn abort(self: Box<Self>) -> Result<()>;
 }
 
