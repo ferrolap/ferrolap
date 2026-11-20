@@ -222,6 +222,15 @@ pub fn parse_duration(raw: &str) -> Result<Duration> {
     if num.is_empty() || !unit.chars().all(|c| c.is_ascii_alphabetic()) {
         return Err(invalid_format());
     }
+    // Validate the unit before the number: an unknown unit is a format error
+    // (InvalidArgument) even when the number would also overflow.
+    let multiplier: u64 = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return Err(invalid_format()),
+    };
     let value: u64 = num.parse().map_err(|err: std::num::ParseIntError| {
         if matches!(err.kind(), std::num::IntErrorKind::PosOverflow) {
             Error::internal(format!("duration {raw:?} overflows"))
@@ -229,14 +238,9 @@ pub fn parse_duration(raw: &str) -> Result<Duration> {
             invalid_format()
         }
     })?;
-    let seconds = match unit {
-        "s" => Some(value),
-        "m" => value.checked_mul(60),
-        "h" => value.checked_mul(3_600),
-        "d" => value.checked_mul(86_400),
-        _ => return Err(invalid_format()),
-    }
-    .ok_or_else(|| Error::internal(format!("duration {raw:?} overflows")))?;
+    let seconds = value
+        .checked_mul(multiplier)
+        .ok_or_else(|| Error::internal(format!("duration {raw:?} overflows")))?;
     Ok(Duration::from_secs(seconds))
 }
 
@@ -381,6 +385,23 @@ mod tests {
         }
         assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1800));
         assert_eq!(parse_duration("2d").unwrap(), Duration::from_secs(172_800));
+    }
+
+    #[test]
+    fn invalid_unit_wins_over_numeric_overflow() {
+        for raw in [
+            "18446744073709551616x",
+            "99999999999999999999999w",
+            "18446744073709551616",
+        ] {
+            let err = parse_duration(raw).unwrap_err();
+            assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument, "{raw:?}");
+        }
+        // A valid unit keeps overflow as Internal.
+        for raw in ["18446744073709551616s", "18446744073709551615d"] {
+            let err = parse_duration(raw).unwrap_err();
+            assert_eq!(err.kind(), &crate::ErrorKind::Internal, "{raw:?}");
+        }
     }
 
     #[test]
