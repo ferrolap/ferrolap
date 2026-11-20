@@ -123,14 +123,25 @@ mod tests {
 
     use super::*;
 
+    struct ScratchDir(std::path::PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[tokio::test]
     async fn open_touches_redb_and_get_is_not_implemented() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("ferrolap-redb-{nanos}.redb"));
-        let store = RedbMetaStore::open(&path).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("ferrolap-redb-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let dir = ScratchDir(path);
+        let store = RedbMetaStore::open(dir.0.join("meta.redb")).unwrap();
         assert_eq!(store.limits(), MetaLimits::phase0());
         assert!(matches!(COMMIT_DURABILITY, redb::Durability::Immediate));
         let err = store
@@ -140,7 +151,5 @@ mod tests {
         assert!(
             matches!(err, MetaError::Unsupported(message) if message.contains("not implemented"))
         );
-        drop(store);
-        let _ = std::fs::remove_file(path);
     }
 }

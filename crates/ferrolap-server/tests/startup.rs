@@ -10,15 +10,23 @@ fn sample_config() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../conf/ferrolap.toml")
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
+struct ScratchDir(std::path::PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> ScratchDir {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "ferrolapd-{name}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    fs::create_dir(&dir).unwrap();
+    ScratchDir(dir)
 }
 
 #[test]
@@ -50,7 +58,7 @@ fn sample_config_starts_and_exits() {
 #[test]
 fn postgres_enabled_refuses_startup() {
     let dir = scratch("postgres");
-    let path = dir.join("bad.toml");
+    let path = dir.0.join("bad.toml");
     fs::write(
         &path,
         "[server]\nlisten_host = \"127.0.0.1\"\n[postgres]\nenabled = true\n",
@@ -69,7 +77,7 @@ fn postgres_enabled_refuses_startup() {
 #[test]
 fn empty_root_password_off_loopback_refuses_startup() {
     let dir = scratch("root");
-    let path = dir.join("wide.toml");
+    let path = dir.0.join("wide.toml");
     fs::write(
         &path,
         "[server]\nlisten_host = \"0.0.0.0\"\n[[auth.users]]\nname = \"root\"\npassword_sha1 = \"\"\n",
@@ -88,7 +96,7 @@ fn empty_root_password_off_loopback_refuses_startup() {
 #[test]
 fn missing_root_off_loopback_refuses_startup() {
     let dir = scratch("missing-root");
-    let path = dir.join("wide.toml");
+    let path = dir.0.join("wide.toml");
     fs::write(&path, "[server]\nlisten_host = \"0.0.0.0\"\n").unwrap();
     let output = Command::new(bin())
         .arg("--config")

@@ -1,8 +1,6 @@
-//! Compact JSON for the table-head value.
-//!
-//! `format_version` is the first field. Phase 0 writes 1. An unknown version is
-//! an error; this module does not parse it as an older shape. Missing
-//! `format_version` is also an error. No field is optional.
+//! Per design decision A, table heads use compact JSON with `format_version = 1`.
+//! Fields are written in deterministic order, starting with `format_version`.
+//! The wire format uses no `Option` fields or `serde(default)`.
 
 use bytes::Bytes;
 use serde::Deserialize;
@@ -39,29 +37,32 @@ pub fn encode_table_head(head: &TableHead) -> Result<Vec<u8>> {
 }
 
 pub fn decode_table_head(bytes: &[u8]) -> Result<TableHead> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|err| Error::internal(format!("decode TableHead: {err}")))?;
-    let Some(version_value) = value.get("format_version") else {
-        return Err(Error::internal(
-            "decode TableHead: missing format_version; refusing to parse it as an older format",
-        ));
-    };
-    let Some(version) = version_value.as_u64() else {
-        return Err(Error::internal(
-            "decode TableHead: format_version is not an integer",
-        ));
-    };
-    let Ok(version) = u32::try_from(version) else {
-        return Err(Error::internal(format!(
-            "unknown TableHead format_version {version}; refusing to parse it as an older format"
-        )));
-    };
-    if version != TABLE_HEAD_FORMAT_VERSION {
+    if bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        != Some(b'{')
+    {
+        return Err(Error::internal("decode TableHead: expected a JSON object"));
+    }
+
+    #[derive(Deserialize)]
+    struct VersionProbe {
+        format_version: u64,
+    }
+
+    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
+        let message = err.to_string();
+        let message = message.replace("missing field `format_version`", "missing format_version");
+        Error::internal(format!("decode TableHead: {message}"))
+    })?;
+    let version = probe.format_version;
+    if version != u64::from(TABLE_HEAD_FORMAT_VERSION) {
         return Err(Error::internal(format!(
             "unknown TableHead format_version {version}; refusing to parse it as an older format"
         )));
     }
-    let wire: TableHeadWire = serde_json::from_value(value)
+    let wire: TableHeadWire = serde_json::from_slice(bytes)
         .map_err(|err| Error::internal(format!("decode TableHead: {err}")))?;
     Ok(TableHead {
         format_version: wire.format_version,
@@ -88,6 +89,17 @@ mod tests {
 
     fn sample(path: &str) -> TableHead {
         TableHead::new(Version(3), path, 9)
+    }
+
+    #[test]
+    fn table_head_rejects_duplicate_keys() {
+        for bytes in [
+            br#"{"format_version":2,"format_version":1,"version":1,"snapshot_path":"s","data_epoch":0}"#.as_slice(),
+            br#"{"format_version":1,"version":1,"version":2,"snapshot_path":"s","data_epoch":0}"#.as_slice(),
+        ] {
+            let err = decode_table_head(bytes).unwrap_err();
+            assert!(err.message().contains("duplicate field"));
+        }
     }
 
     #[test]

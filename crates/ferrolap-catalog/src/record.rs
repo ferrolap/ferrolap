@@ -1,37 +1,42 @@
-//! Compact JSON for a transaction record and a label value.
-//!
-//! Both values start with `format_version`. Phase 0 writes 1. An unknown
-//! version is an error and is not parsed as an older shape. No field is
-//! optional and nothing uses `serde(default)`.
+//! Per design decision A, transaction and label records use compact JSON with `format_version = 1`.
+//! Fields are written in deterministic order, starting with `format_version`.
+//! The wire format uses no `Option` fields or `serde(default)`.
 
 use serde::{Deserialize, Serialize};
 
-use ferrolap_common::{DbId, Error, Result, TableId, TxnId};
+use ferrolap_common::{DbId, Error, Result, TableId, TxnId, Version};
 
 use crate::TxnKind;
 
 pub const TXN_RECORD_FORMAT_VERSION: u32 = 1;
 pub const LABEL_RECORD_FORMAT_VERSION: u32 = 1;
 
+/// Transaction lifecycle state in the v1 encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnState {
+    /// In-flight transaction.
+    Prepare,
+    /// First phase complete, reserved for two-phase commit.
     Prepared,
-    Committed,
+    /// Commit is durable and visible.
+    Visible,
+    /// Transaction ended without committing.
     Aborted,
-    Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommittedTableVersion {
-    pub table: TableId,
-    pub version: u64,
+/// Node and process incarnation that own the transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TxnOwner {
+    pub node_id: u64,
+    pub incarnation: u64,
 }
 
 /// Transaction record stored under the txn key.
 ///
-/// `format_version` is the encoding version. Every other field is always
-/// present: an unused label, reason, or extension is an empty string, `0`, or
-/// an empty array, not an absent key.
+/// The v1 encoding writes every field in order, starting with `format_version`.
+/// An unset finish time is zero, an unset label or reason is an empty string,
+/// and an unset extension is an empty array.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxnRecord {
     pub format_version: u32,
@@ -41,10 +46,11 @@ pub struct TxnRecord {
     pub label: String,
     pub kind: TxnKind,
     pub state: TxnState,
+    pub owner: TxnOwner,
     pub created_at_ms: u64,
     pub deadline_ms: u64,
     pub finish_ms: u64,
-    pub committed: Vec<CommittedTableVersion>,
+    pub committed: Vec<(TableId, Version)>,
     pub reason: String,
     pub ext: Vec<u8>,
 }
@@ -57,6 +63,7 @@ impl TxnRecord {
         label: impl Into<String>,
         kind: TxnKind,
         state: TxnState,
+        owner: TxnOwner,
     ) -> Self {
         Self {
             format_version: TXN_RECORD_FORMAT_VERSION,
@@ -66,6 +73,7 @@ impl TxnRecord {
             label: label.into(),
             kind,
             state,
+            owner,
             created_at_ms: 0,
             deadline_ms: 0,
             finish_ms: 0,
@@ -96,7 +104,7 @@ impl LabelRecord {
 #[serde(deny_unknown_fields)]
 struct CommittedWire {
     table: TableId,
-    version: u64,
+    version: Version,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +117,7 @@ struct TxnWire {
     label: String,
     kind: String,
     state: String,
+    owner: TxnOwner,
     created_at_ms: u64,
     deadline_ms: u64,
     finish_ms: u64,
@@ -136,6 +145,7 @@ fn kind_name(kind: TxnKind) -> &'static str {
         TxnKind::Upsert => "upsert",
         TxnKind::Delete => "delete",
         TxnKind::RowCompaction => "row_compaction",
+        TxnKind::Internal => "internal",
     }
 }
 
@@ -151,6 +161,7 @@ fn parse_kind(name: &str) -> Result<TxnKind> {
         "upsert" => TxnKind::Upsert,
         "delete" => TxnKind::Delete,
         "row_compaction" => TxnKind::RowCompaction,
+        "internal" => TxnKind::Internal,
         other => {
             return Err(Error::internal(format!(
                 "decode TxnRecord: unknown kind {other}"
@@ -161,19 +172,19 @@ fn parse_kind(name: &str) -> Result<TxnKind> {
 
 fn state_name(state: TxnState) -> &'static str {
     match state {
-        TxnState::Prepared => "prepared",
-        TxnState::Committed => "committed",
-        TxnState::Aborted => "aborted",
-        TxnState::Unknown => "unknown",
+        TxnState::Prepare => "PREPARE",
+        TxnState::Prepared => "PREPARED",
+        TxnState::Visible => "VISIBLE",
+        TxnState::Aborted => "ABORTED",
     }
 }
 
 fn parse_state(name: &str) -> Result<TxnState> {
     Ok(match name {
-        "prepared" => TxnState::Prepared,
-        "committed" => TxnState::Committed,
-        "aborted" => TxnState::Aborted,
-        "unknown" => TxnState::Unknown,
+        "PREPARE" => TxnState::Prepare,
+        "PREPARED" => TxnState::Prepared,
+        "VISIBLE" => TxnState::Visible,
+        "ABORTED" => TxnState::Aborted,
         other => {
             return Err(Error::internal(format!(
                 "decode TxnRecord: unknown state {other}"
@@ -182,24 +193,29 @@ fn parse_state(name: &str) -> Result<TxnState> {
     })
 }
 
-fn format_version_of(bytes: &[u8], what: &str) -> Result<u32> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|err| Error::internal(format!("decode {what}: {err}")))?;
-    let Some(version_value) = value.get("format_version") else {
+fn format_version_of(bytes: &[u8], what: &str) -> Result<u64> {
+    if bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        != Some(b'{')
+    {
         return Err(Error::internal(format!(
-            "decode {what}: missing format_version; refusing to parse it as an older format"
+            "decode {what}: expected a JSON object"
         )));
-    };
-    let Some(version) = version_value.as_u64() else {
-        return Err(Error::internal(format!(
-            "decode {what}: format_version is not an integer"
-        )));
-    };
-    u32::try_from(version).map_err(|_| {
-        Error::internal(format!(
-            "unknown {what} format_version {version}; refusing to parse it as an older format"
-        ))
-    })
+    }
+
+    #[derive(Deserialize)]
+    struct VersionProbe {
+        format_version: u64,
+    }
+
+    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
+        let message = err.to_string();
+        let message = message.replace("missing field `format_version`", "missing format_version");
+        Error::internal(format!("decode {what}: {message}"))
+    })?;
+    Ok(probe.format_version)
 }
 
 pub fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
@@ -217,16 +233,14 @@ pub fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
         label: record.label.clone(),
         kind: kind_name(record.kind).to_owned(),
         state: state_name(record.state).to_owned(),
+        owner: record.owner,
         created_at_ms: record.created_at_ms,
         deadline_ms: record.deadline_ms,
         finish_ms: record.finish_ms,
         committed: record
             .committed
             .iter()
-            .map(|row| CommittedWire {
-                table: row.table,
-                version: row.version,
-            })
+            .map(|&(table, version)| CommittedWire { table, version })
             .collect(),
         reason: record.reason.clone(),
         ext: record.ext.clone(),
@@ -236,7 +250,7 @@ pub fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
 
 pub fn decode_txn_record(bytes: &[u8]) -> Result<TxnRecord> {
     let version = format_version_of(bytes, "TxnRecord")?;
-    if version != TXN_RECORD_FORMAT_VERSION {
+    if version != u64::from(TXN_RECORD_FORMAT_VERSION) {
         return Err(Error::internal(format!(
             "unknown TxnRecord format_version {version}; refusing to parse it as an older format"
         )));
@@ -251,16 +265,14 @@ pub fn decode_txn_record(bytes: &[u8]) -> Result<TxnRecord> {
         label: wire.label,
         kind: parse_kind(&wire.kind)?,
         state: parse_state(&wire.state)?,
+        owner: wire.owner,
         created_at_ms: wire.created_at_ms,
         deadline_ms: wire.deadline_ms,
         finish_ms: wire.finish_ms,
         committed: wire
             .committed
             .into_iter()
-            .map(|row| CommittedTableVersion {
-                table: row.table,
-                version: row.version,
-            })
+            .map(|row| (row.table, row.version))
             .collect(),
         reason: wire.reason,
         ext: wire.ext,
@@ -283,7 +295,7 @@ pub fn encode_label_record(record: &LabelRecord) -> Result<Vec<u8>> {
 
 pub fn decode_label_record(bytes: &[u8]) -> Result<LabelRecord> {
     let version = format_version_of(bytes, "LabelRecord")?;
-    if version != LABEL_RECORD_FORMAT_VERSION {
+    if version != u64::from(LABEL_RECORD_FORMAT_VERSION) {
         return Err(Error::internal(format!(
             "unknown LabelRecord format_version {version}; refusing to parse it as an older format"
         )));
@@ -300,6 +312,35 @@ pub fn decode_label_record(bytes: &[u8]) -> Result<LabelRecord> {
 mod tests {
     use super::*;
 
+    const OWNER: TxnOwner = TxnOwner {
+        node_id: 5,
+        incarnation: 8,
+    };
+    const GOLDEN_TXN: &str = concat!(
+        r#"{"format_version":1,"txn_id":1,"db_id":7,"tables":[2],"label":"load-1","kind":"insert","#,
+        r#""state":"VISIBLE","owner":{"node_id":5,"incarnation":8},"created_at_ms":10,"deadline_ms":20,"#,
+        r#""finish_ms":15,"committed":[{"table":2,"version":4}],"reason":"","ext":[255]}"#,
+    );
+
+    #[test]
+    fn records_reject_duplicate_keys() {
+        let txn = GOLDEN_TXN.replace(
+            r#""format_version":1"#,
+            r#""format_version":2,"format_version":1"#,
+        );
+        let label = br#"{"format_version":1,"txn_id":1,"txn_id":2}"#;
+        let duplicate_label_version = br#"{"format_version":2,"format_version":1,"txn_id":1}"#;
+        let txn_payload = GOLDEN_TXN.replace(r#""txn_id":1"#, r#""txn_id":1,"txn_id":2"#);
+        for err in [
+            decode_txn_record(txn.as_bytes()).unwrap_err(),
+            decode_txn_record(txn_payload.as_bytes()).unwrap_err(),
+            decode_label_record(label).unwrap_err(),
+            decode_label_record(duplicate_label_version).unwrap_err(),
+        ] {
+            assert!(err.message().contains("duplicate field"));
+        }
+    }
+
     #[test]
     fn txn_and_label_round_trip_is_byte_stable() {
         let labels = ["", "load-1", "say \"hi\"\n", "雪"];
@@ -308,12 +349,13 @@ mod tests {
             TxnKind::StreamLoad,
             TxnKind::Delete,
             TxnKind::RowCompaction,
+            TxnKind::Internal,
         ];
         let states = [
+            TxnState::Prepare,
             TxnState::Prepared,
-            TxnState::Committed,
+            TxnState::Visible,
             TxnState::Aborted,
-            TxnState::Unknown,
         ];
         for (i, ((label, kind), state)) in labels.into_iter().zip(kinds).zip(states).enumerate() {
             let mut record = TxnRecord::new(
@@ -323,45 +365,19 @@ mod tests {
                 label,
                 kind,
                 state,
+                OWNER,
             );
             record.created_at_ms = 10;
             record.deadline_ms = 20;
             record.finish_ms = 30;
             record.reason = "done \"ok\"".to_owned();
             record.ext = vec![0, 255, 10];
-            record.committed = vec![CommittedTableVersion {
-                table: TableId(1),
-                version: 4,
-            }];
+            record.committed = vec![(TableId(1), Version(4)), (TableId(2), Version(3))];
             let once = encode_txn_record(&record).unwrap();
             let decoded = decode_txn_record(&once).unwrap();
             let twice = encode_txn_record(&decoded).unwrap();
             assert_eq!(once, twice);
             assert_eq!(decoded, record);
-            let text = std::str::from_utf8(&once).unwrap();
-            let mut last = 0;
-            for key in [
-                "format_version",
-                "txn_id",
-                "db_id",
-                "tables",
-                "label",
-                "kind",
-                "state",
-                "created_at_ms",
-                "deadline_ms",
-                "finish_ms",
-                "committed",
-                "reason",
-                "ext",
-            ] {
-                let at = text.find(&format!("\"{key}\":")).unwrap();
-                assert!(at >= last, "{key}");
-                last = at;
-            }
-            assert!(!text.contains(": "));
-            let value: serde_json::Value = serde_json::from_slice(&once).unwrap();
-            assert_eq!(value["format_version"], serde_json::json!(1));
 
             let label_record = LabelRecord::new(TxnId(i as u64));
             let label_once = encode_label_record(&label_record).unwrap();
@@ -369,6 +385,55 @@ mod tests {
             assert_eq!(encode_label_record(&label_decoded).unwrap(), label_once);
             assert_eq!(label_decoded, label_record);
         }
+    }
+
+    #[test]
+    fn txn_record_matches_golden_bytes() {
+        let mut record = TxnRecord::new(
+            TxnId(1),
+            DbId(7),
+            vec![TableId(2)],
+            "load-1",
+            TxnKind::Insert,
+            TxnState::Visible,
+            OWNER,
+        );
+        record.created_at_ms = 10;
+        record.deadline_ms = 20;
+        record.finish_ms = 15;
+        record.committed = vec![(TableId(2), Version(4))];
+        record.ext = vec![255];
+        assert_eq!(encode_txn_record(&record).unwrap(), GOLDEN_TXN.as_bytes());
+    }
+
+    #[test]
+    fn txn_record_rejects_missing_format_version() {
+        let missing = GOLDEN_TXN.replace(r#""format_version":1,"#, "");
+        let err = decode_txn_record(missing.as_bytes()).unwrap_err();
+        assert!(err.message().contains("missing format_version"));
+    }
+
+    #[test]
+    fn txn_record_rejects_old_state_names() {
+        for state in ["prepared", "committed", "aborted", "unknown"] {
+            let legacy = GOLDEN_TXN.replace("VISIBLE", state);
+            let err = decode_txn_record(legacy.as_bytes()).unwrap_err();
+            assert!(err.message().contains(&format!("unknown state {state}")));
+        }
+    }
+
+    #[test]
+    fn txn_record_rejects_missing_owner() {
+        let missing = GOLDEN_TXN.replace(r#""owner":{"node_id":5,"incarnation":8},"#, "");
+        let err = decode_txn_record(missing.as_bytes()).unwrap_err();
+        assert!(err.message().contains("missing field `owner`"));
+    }
+
+    #[test]
+    fn txn_record_rejects_unknown_owner_fields() {
+        let extra = GOLDEN_TXN.replace(r#""incarnation":8"#, r#""incarnation":8,"extra":0"#);
+        let err = decode_txn_record(extra.as_bytes()).unwrap_err();
+        assert!(err.message().contains("unknown field `extra`"));
     }
 
     #[test]

@@ -29,6 +29,15 @@ def is_forbidden_impl(name):
         "opensrv-mysql",
     }
 
+def family(name):
+    if name == "arrow" or name.startswith("arrow-"):
+        return "arrow"
+    if name == "parquet" or name.startswith("parquet-"):
+        return "parquet"
+    if name == "object_store" or name.startswith("object_store-"):
+        return "object_store"
+    return None
+
 def check_metadata(meta, label):
     print(f"feature set: {label}")
     packages = {pkg["id"]: pkg for pkg in meta["packages"]}
@@ -138,15 +147,6 @@ def check_metadata(meta, label):
         elif not any("59.3" in req for req in direct):
             errors.append(f"{label}: {name} arrow requirement is {direct}, expected 59.3")
 
-    def family(name):
-        if name == "arrow" or name.startswith("arrow-"):
-            return "arrow"
-        if name == "parquet" or name.startswith("parquet-"):
-            return "parquet"
-        if name == "object_store" or name.startswith("object_store-"):
-            return "object_store"
-        return None
-
     resolved_versions = defaultdict(set)
     for node_id in nodes:
         pkg = packages.get(node_id)
@@ -160,13 +160,12 @@ def check_metadata(meta, label):
 
     for crate in ("arrow", "parquet", "object_store"):
         versions = sorted(resolved_versions[crate])
-        majors = {version.split(".", 1)[0] for version in versions}
-        if not versions or len(majors) != 1:
+        if len(versions) != 1:
             errors.append(
-                f"{label}: {crate} family resolved to {versions or ['<missing>']}, expected one major"
+                f"{label}: {crate} family resolved to {versions or ['<missing>']}, expected exactly one full version"
             )
         else:
-            print(f"{label}: {crate} {', '.join(versions)} (major {next(iter(majors))})")
+            print(f"{label}: {crate} {versions[0]}")
 
     if resolved_versions["datasketches"] != {"0.6.0"}:
         errors.append(
@@ -209,37 +208,31 @@ def check_metadata(meta, label):
     return errors
 
 def check_tree(all_features, label):
-    cmd = ["cargo", "tree", "--workspace", "--locked", "-d", "--prefix", "none"]
+    cmd = ["cargo", "tree", "--workspace", "--locked", "--prefix", "none"]
     if all_features:
         cmd.append("--all-features")
-    tree = subprocess.check_output(cmd, text=True)
-    def family(name):
-        if name == "arrow" or name.startswith("arrow-"):
-            return "arrow"
-        if name == "parquet" or name.startswith("parquet-"):
-            return "parquet"
-        if name == "object_store" or name.startswith("object_store-"):
-            return "object_store"
-        return None
 
+    # -d only lists duplicates of the same crate name. Include the full tree
+    # to catch version mismatches between differently named family members.
     versions = defaultdict(set)
-    for line in tree.splitlines():
-        match = re.match(r"^(\S+) v(\S+)", line)
-        if not match:
-            continue
-        group = family(match.group(1))
-        if group:
-            versions[group].add(match.group(2))
-    bad = {
-        name: sorted(vers)
-        for name, vers in versions.items()
-        if len({version.split(".", 1)[0] for version in vers}) != 1
-    }
-    if bad:
-        return [f"{label}: cargo tree -d shows multiple versions: {bad}"]
-    shown = ", ".join(f"{name} {next(iter(vers))}" for name, vers in sorted(versions.items()))
-    print(f"{label}: cargo tree -d single version ({shown or 'none listed'})")
-    return []
+    for args in (cmd + ["-d"], cmd):
+        tree = subprocess.check_output(args, text=True)
+        for line in tree.splitlines():
+            match = re.match(r"^(\S+) v(\S+)", line)
+            if match and (group := family(match.group(1))):
+                versions[group].add(match.group(2))
+
+    errors = []
+    for group in ("arrow", "parquet", "object_store"):
+        found = sorted(versions[group])
+        if len(found) != 1:
+            errors.append(
+                f"{label}: cargo tree -d / full tree: {group} family resolved to "
+                f"{found or ['<missing>']}, expected exactly one full version"
+            )
+        else:
+            print(f"{label}: cargo tree: {group} {found[0]}")
+    return errors
 
 errors = []
 for label, all_features in (("default", False), ("all-features", True)):

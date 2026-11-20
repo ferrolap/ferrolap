@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -150,6 +151,15 @@ impl Config {
             ));
         }
         let listen = listen_ip(&self.server.listen_host)?;
+        let mut usernames = HashSet::new();
+        for user in &self.auth.users {
+            if !usernames.insert(user.name.as_str()) {
+                return Err(Error::internal(format!(
+                    "invalid auth.users configuration: duplicate username {:?}",
+                    user.name
+                )));
+            }
+        }
         if root_has_empty_password(&self.auth.users) && !listen.is_loopback() {
             return Err(Error::new(
                 crate::ErrorKind::AccessDenied,
@@ -248,6 +258,18 @@ mod tests {
 
     fn config() -> Config {
         Config::default()
+    }
+
+    #[test]
+    fn duplicate_usernames_are_rejected() {
+        let mut cfg = config();
+        let root = AuthUser {
+            name: "root".into(),
+            password_sha1: String::new(),
+        };
+        cfg.auth.users = vec![root.clone(), root];
+        let err = cfg.validate().unwrap_err();
+        assert!(err.message().contains("duplicate username \"root\""));
     }
 
     #[test]

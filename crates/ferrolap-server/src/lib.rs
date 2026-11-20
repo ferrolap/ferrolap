@@ -24,7 +24,7 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Engine>> {
         Some(path) => {
             let loaded = Config::load_path(path)?;
             let listen = loaded.validate()?;
-            let frontends = assemble_frontends(&loaded, Arc::clone(&engine))?;
+            let frontends = build_frontends(&loaded, Arc::clone(&engine));
             let names = frontends
                 .iter()
                 .map(|frontend| frontend.name())
@@ -42,12 +42,16 @@ pub fn assemble_frontends(
     engine: Arc<Engine>,
 ) -> Result<Vec<Box<dyn ProtocolFrontend>>> {
     config.validate()?;
+    Ok(build_frontends(config, engine))
+}
+
+fn build_frontends(config: &Config, engine: Arc<Engine>) -> Vec<Box<dyn ProtocolFrontend>> {
     let _ = engine.executor_name();
     let mut frontends: Vec<Box<dyn ProtocolFrontend>> = Vec::new();
     if config.mysql.enabled {
         frontends.push(Box::new(MysqlFrontend::new()));
     }
-    Ok(frontends)
+    frontends
 }
 
 #[cfg(test)]

@@ -9,10 +9,10 @@ use ferrolap_catalog::TableMeta;
 use ferrolap_common::{Error, Result, TableId, TxnId};
 
 use crate::{
-    EngineKind, FormatCaps, ManifestKind, PendingCommit, PointLookup, PredicateOps,
-    ResolvedSnapshot, RowStore, SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest, SegmentFormatId,
-    SendableBatchStream, Snapshot, SnapshotOp, TableFormat, TableHandle, TableHead, TableReader,
-    TableSummary, TableWriter, WriteOptions, ensure_phase0_write,
+    EngineKind, FormatCaps, PendingCommit, PointLookup, PredicateOps, ResolvedSnapshot, RowStore,
+    SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest, SendableBatchStream, Snapshot, SnapshotOp,
+    TableFormat, TableHandle, TableHead, TableReader, TableSummary, TableWriter, WriteOptions,
+    ensure_phase0_write,
 };
 
 const MEM_KEYS: &[ferrolap_catalog::KeysType] = &[
@@ -69,7 +69,7 @@ impl TableFormat for MemEngine {
         Ok(Arc::new(MemHandle {
             table: table.clone(),
             schema: schema_of(table),
-            store,
+            _store: store,
         }))
     }
 }
@@ -77,16 +77,12 @@ impl TableFormat for MemEngine {
 struct MemHandle {
     table: TableMeta,
     schema: SchemaRef,
-    store: Arc<dyn ObjectStore>,
+    _store: Arc<dyn ObjectStore>,
 }
 
 #[async_trait]
 impl TableHandle for MemHandle {
     async fn load_snapshot(&self, head: &TableHead) -> Result<Arc<ResolvedSnapshot>> {
-        let label = self.store.to_string();
-        if label.is_empty() {
-            return Err(Error::internal("object store has an empty label"));
-        }
         Ok(Arc::new(empty_snapshot(self.table.id, head)))
     }
 
@@ -276,7 +272,6 @@ fn not_found(
     let batch = RecordBatch::try_new(projected, columns)
         .map_err(|err| Error::internal(format!("point_lookup batch: {err}")))?;
     let found = BooleanArray::from(vec![false; rows]);
-    let _ = (SegmentFormatId::ParquetV0, ManifestKind::ColumnSegment);
     Ok((batch, found))
 }
 
@@ -355,7 +350,7 @@ mod tests {
         let concrete = MemHandle {
             schema: schema_of(&table),
             table: table.clone(),
-            store: Arc::clone(&store),
+            _store: Arc::clone(&store),
         };
         let keys = key_batch();
         let err = concrete.apply(TxnId(1), &keys, &keys).await.unwrap_err();

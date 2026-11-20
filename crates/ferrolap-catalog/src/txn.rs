@@ -44,6 +44,7 @@ pub enum TxnKind {
     Upsert,
     Delete,
     RowCompaction,
+    Internal,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

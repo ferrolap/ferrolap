@@ -20,9 +20,8 @@ pub use meta::{
     ReadConsistency, ReadOptions, Revision, WatchEvent, WatchStart, WatchStream,
 };
 pub use record::{
-    CommittedTableVersion, LABEL_RECORD_FORMAT_VERSION, LabelRecord, TXN_RECORD_FORMAT_VERSION,
-    TxnRecord, TxnState, decode_label_record, decode_txn_record, encode_label_record,
-    encode_txn_record,
+    LABEL_RECORD_FORMAT_VERSION, LabelRecord, TXN_RECORD_FORMAT_VERSION, TxnOwner, TxnRecord,
+    TxnState, decode_label_record, decode_txn_record, encode_label_record, encode_txn_record,
 };
 pub use table::{ColumnMeta, KeysType, Orientation, TableMeta};
 pub use txn::{
