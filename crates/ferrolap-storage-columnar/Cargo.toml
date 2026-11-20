@@ -1,0 +1,25 @@
+[package]
+name = "ferrolap-storage-columnar"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Columnar table format. Phase 0 does not persist Parquet files yet."
+
+[dependencies]
+arrow = { workspace = true }
+async-trait = { workspace = true }
+ferrolap-catalog = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-storage-api = { workspace = true }
+object_store = { workspace = true }
+parquet = { workspace = true }
+
+[dev-dependencies]
+ferrolap-types = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

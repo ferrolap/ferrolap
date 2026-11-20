@@ -1,0 +1,18 @@
+[package]
+name = "ferrolap-sql"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ferrolap SQL dialect and identifier policy. No DataFusion dependency."
+
+[dependencies]
+ferrolap-catalog = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-types = { workspace = true }
+sqlparser = { workspace = true }
+
+[lints]
+workspace = true

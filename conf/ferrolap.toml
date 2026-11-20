@@ -1,0 +1,79 @@
+# Sample phase-0 configuration. Defaults follow
+# docs/design/phase1-standalone-mvp.md §7.3.
+# `ferrolapd --config conf/ferrolap.toml` loads this file, checks Q-T12, and exits.
+
+[server]
+listen_host = "127.0.0.1"
+io_threads = 0                 # 0 = automatic
+cpu_threads = 0                # 0 = CPU count (query runtime)
+max_concurrent_queries = 64
+queue_timeout = "30s"
+max_concurrent_loads = 16
+max_concurrent_background_loads = 4
+
+[mysql]
+enabled = true
+port = 9030
+server_version = "8.0.33-ferrolap"
+max_connections = 1024
+
+[postgres]                     # reserved, phase 3; enabled=true refuses startup
+enabled = false
+
+[http]
+enabled = true
+port = 8030
+stream_load_max_bytes = "10GB"
+stream_load_default_timeout = "10m"
+stream_load_max_timeout = "30m"
+load_error_log_max_size = "64MB"
+load_error_log_retention = "3d"
+
+[storage]
+data_dir = "./data"
+backend = "local"              # local | memory
+format = "columnar"
+write_buffer_size = "256MB"
+max_files_per_table = 10000
+commit_max_retries = 10
+snapshot_retention = "24h"
+orphan_grace_period = "1h"
+txn_timeout = "30m"
+gc_clock_skew_margin = "5m"
+load_memory_quota = "512MB"
+load_memory_limit = "10%"
+load_memory_global_limit = "30%"
+maintenance_memory_limit = "15%"
+non_query_memory_limit = "40%"
+meta_batch_max_ops = 1024
+files_allowed_dirs = []
+
+[storage.compaction]
+enabled = false
+manifest_merge = true
+max_manifests = 64
+target_file_size = "256MB"
+tier_base_size = "16MB"
+tier_fanout = 4
+min_merge_count = 4
+max_merge_count = 16
+
+[storage.cache]
+snapshot_cache_entries = 1024
+metadata_cache_size = "512MB"
+
+[query]
+target_partitions = 0
+memory_limit = "70%"
+query_timeout = "300s"
+
+[security]
+# master_key_file = "./conf/master.key"
+
+[[auth.users]]
+name = "root"
+password_sha1 = ""
+
+[log]
+level = "info"
+dir = "./log"

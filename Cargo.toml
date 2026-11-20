@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ferrolap-common",
+    "crates/ferrolap-types",
+    "crates/ferrolap-catalog",
+    "crates/ferrolap-meta-local",
+    "crates/ferrolap-storage-api",
+    "crates/ferrolap-storage-columnar",
+    "crates/ferrolap-sql",
+    "crates/ferrolap-stats",
+    "crates/ferrolap-optimizer",
+    "crates/ferrolap-query",
+    "crates/ferrolap-session",
+    "crates/ferrolap-protocol",
+    "crates/ferrolap-protocol-mysql",
+    "crates/ferrolap-load",
+    "crates/ferrolap-http",
+    "crates/ferrolap-server",
+    "crates/ferrolap-testkit",
+]
+
+# Phase 0 does not create these crates (comments only; no empty packages):
+#   ferrolap-exec              phase 1 Processor scheduler
+#   ferrolap-protocol-pg       phase 3 PostgreSQL wire; [postgres] enabled=true refuses startup
+#   ferrolap-storage-row       phase 1 row store; MemEngine in ferrolap-storage-api is the test double
+#   ferrolap-storage-opendal   later OpenDAL bridge (not an MVP dependency)
+#   ferrolap-meta-raft         phase 1 openraft MetaStore
+
+# Reserved §4.2 crates stay listed here and are intentionally unreferenced so
+# they do not enter Cargo.lock. The cargo unused-workspace-dependency lint is
+# not set: Cargo 1.94 warns on that workspace lint key.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/ferrolap/ferrolap"
+
+[workspace.dependencies]
+ferrolap-common = { path = "crates/ferrolap-common" }
+ferrolap-types = { path = "crates/ferrolap-types" }
+ferrolap-catalog = { path = "crates/ferrolap-catalog" }
+ferrolap-meta-local = { path = "crates/ferrolap-meta-local" }
+ferrolap-storage-api = { path = "crates/ferrolap-storage-api" }
+ferrolap-storage-columnar = { path = "crates/ferrolap-storage-columnar" }
+ferrolap-sql = { path = "crates/ferrolap-sql" }
+ferrolap-stats = { path = "crates/ferrolap-stats" }
+ferrolap-optimizer = { path = "crates/ferrolap-optimizer" }
+ferrolap-query = { path = "crates/ferrolap-query" }
+ferrolap-session = { path = "crates/ferrolap-session" }
+ferrolap-protocol = { path = "crates/ferrolap-protocol" }
+ferrolap-protocol-mysql = { path = "crates/ferrolap-protocol-mysql" }
+ferrolap-load = { path = "crates/ferrolap-load" }
+ferrolap-http = { path = "crates/ferrolap-http" }
+ferrolap-server = { path = "crates/ferrolap-server" }
+ferrolap-testkit = { path = "crates/ferrolap-testkit" }
+
+# Versions locked by docs/design/phase1-standalone-mvp.md §4.2 (verified 2026-11-13).
+# Crates reference a dependency only when a stub uses it. Reserved entries below are
+# not referenced, so they do not enter Cargo.lock.
+datafusion = { version = "=55.2.0", default-features = false }
+arrow = { version = "=59.3.2" }
+parquet = { version = "=59.3.2" }
+sqlparser = { version = "=0.62.0", default-features = false, features = ["std", "visitor"] }
+object_store = { version = "=0.13.2", default-features = false }
+# Decision 4: git pin, not the 2024 crates.io 0.7.0 release. Unused until protocol-mysql
+# grows a real server, so this git source is absent from Cargo.lock in phase 0.
+opensrv-mysql = { git = "https://github.com/databendlabs/opensrv.git", rev = "de6178b204b3b74ea471426a6fa811835d61b4cd" }
+tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
+axum = { version = "=0.8.9" }
+redb = { version = "=4.5.0" }
+serde = { version = "=1.0.229", features = ["derive"] }
+toml = { version = "=1.2.1" }
+clap = { version = "=4.6.7", features = ["derive"] }
+tracing = { version = "=0.1.44" }
+thiserror = { version = "=2.0.21" }
+uuid = { version = "=1.29.2", features = ["v7", "serde"] }
+sqllogictest = { version = "=0.29.1" }
+mysql_async = { version = "=0.37.1" }
+tpchgen = { version = "=4.0.0" }
+tpchgen-arrow = { version = "=4.0.0" }
+datasketches = { version = "=0.6.0", default-features = false, features = ["hll"] }
+object_store_opendal = { version = "=0.58.0" }
+opendal = { version = "=0.58.0" }
+roaring = { version = "=0.12.0" }
+pgwire = { version = "=0.42.2" }
+openraft = { version = "=0.10.0" }
+aes-gcm = { version = "=0.11.1" }
+rdkafka = { version = "=0.39.0" }
+iceberg = { version = "=0.11.0" }
+iceberg-datafusion = { version = "=0.11.0" }
+
+# Not named in §4.2. Used because the frozen traits need them. Versions are the
+# newest crates.io releases on 2026-11-13.
+async-trait = { version = "=0.1.92" }
+base64 = { version = "=0.23.1" }
+bytes = { version = "=1.12.1" }
+futures = { version = "=0.3.34" }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
+serde_json = { version = "=1.0.154" }

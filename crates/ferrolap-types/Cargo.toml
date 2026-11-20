@@ -1,0 +1,16 @@
+[package]
+name = "ferrolap-types"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Logical SQL types, VARCHAR character length, and the shared bucket hash."
+
+[dependencies]
+arrow = { workspace = true }
+ferrolap-common = { workspace = true }
+
+[lints]
+workspace = true

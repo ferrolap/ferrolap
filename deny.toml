@@ -1,0 +1,154 @@
+# License policy from docs/design/phase1-standalone-mvp.md §4.4.
+# Anything not on the allow list is denied, including GPL, LGPL, AGPL,
+# BUSL-1.1, SSPL-1.0, and Elastic-2.0 (with -only / -or-later forms).
+
+[advisories]
+version = 2
+yanked = "warn"
+# Transitive through pinned arrow 59.3.2 / datafusion 55.2.0. Each advisory is
+# "unmaintained", and the advisory says there is no safe upgrade.
+# Remove these ignores once DataFusion/Arrow drop chrono, and recheck object_store for humantime.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is pulled in by Arrow, Parquet, object_store, and DataFusion; no safe upgrade" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is pulled in by arrow-array 59.3.2 and datafusion-functions 55.2.0; no safe upgrade" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime is pulled in by object_store 0.13.2; no safe upgrade" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+# cargo-deny 0.20 removed the license `deny` key. These identifiers are rejected
+# because they are absent from `allow`: GPL-2.0-only, GPL-2.0-or-later,
+# GPL-3.0-only, GPL-3.0-or-later, LGPL-2.0-only, LGPL-2.0-or-later,
+# LGPL-2.1-only, LGPL-2.1-or-later, LGPL-3.0-only, LGPL-3.0-or-later,
+# AGPL-3.0-only, AGPL-3.0-or-later, BUSL-1.1, SSPL-1.0, Elastic-2.0.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "ISC",
+    "CDLA-Permissive-2.0",
+    # Per docs/design/phase1-standalone-mvp.md §4.4, MPL-2.0 is allowed only for
+    # unmodified dependencies. We do not modify or vendor MPL-2.0 sources.
+    "MPL-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+]
+
+[licenses.private]
+ignore = false
+
+# arrow 59 -> ahash -> const-random -> tiny-keccak. CC0-1.0 is a public-domain
+# dedication, not a copyleft license. The exception is this crate only.
+[[licenses.exceptions]]
+name = "tiny-keccak"
+version = "2.0.2"
+allow = ["CC0-1.0"]
+
+[bans]
+multiple-versions = "warn"
+# `{ workspace = true }` is reported as a wildcard. Versions are pinned in the
+# workspace manifest, so that form is the one the design requires.
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# Official NDV dependency is datasketches 0.6.0 (feature hll). See §4.2 and §4.4.
+[[bans.deny]]
+name = "apache-datasketches"
+reason = "Do not bind the Apache DataSketches C++ library; use the datasketches crate."
+
+[[bans.deny]]
+name = "apache-datasketches-sys"
+reason = "Do not bind the Apache DataSketches C++ library; use the datasketches crate."
+
+[[bans.deny]]
+name = "hyperloglog"
+reason = "hyperloglog is not on the NDV allow-list; use datasketches 0.6.0."
+
+[[bans.deny]]
+name = "databend-meta"
+reason = "databend-meta is a design reference only and must not be a dependency."
+
+# MVP §4.4: more than one version of arrow, parquet, or object_store is an error.
+# `deny-multiple-versions` does not ban a single resolved version.
+# `arrow` alone does not cover arrow-array and the other arrow-* crates in Cargo.lock.
+[[bans.deny]]
+name = "arrow"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-arith"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-array"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-buffer"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-cast"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-csv"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-data"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-ipc"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-json"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-ord"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-row"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-schema"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-select"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "arrow-string"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "parquet"
+deny-multiple-versions = true
+
+[[bans.deny]]
+name = "object_store"
+deny-multiple-versions = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Phase 0 may depend on opensrv-mysql at this commit (MVP §4.2 / decision 4,
+# 2026-10-19, mysql_common 0.37). No other git source is accepted.
+# The crate is pinned in [workspace.dependencies] and is not referenced by a
+# member yet, so it stays out of Cargo.lock until protocol-mysql uses it.
+allow-git = ["https://github.com/databendlabs/opensrv.git"]
+# The git allow-list entry is unused until a crate depends on opensrv-mysql.
+unused-allowed-source = "allow"

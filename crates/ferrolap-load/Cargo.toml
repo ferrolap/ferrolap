@@ -1,0 +1,26 @@
+[package]
+name = "ferrolap-load"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stream Load and INSERT decode path. Does not depend on ferrolap-query."
+
+[features]
+default = []
+# Phase 1 Routine Load. rdkafka 0.39.0 stays out of Cargo.lock until this
+# feature gains that optional dependency. It is empty on purpose.
+kafka = []
+
+[dependencies]
+arrow = { workspace = true }
+ferrolap-catalog = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-sql = { workspace = true }
+ferrolap-storage-api = { workspace = true }
+ferrolap-types = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "ferrolap-session"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Session facade. Implements QueryBackend and owns the executor handle."
+
+[dependencies]
+async-trait = { workspace = true }
+ferrolap-catalog = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-protocol = { workspace = true }
+ferrolap-query = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

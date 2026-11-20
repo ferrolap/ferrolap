@@ -1,0 +1,17 @@
+[package]
+name = "ferrolap-stats"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "NDV sketch encode, decode, and merge. No DataFusion dependency."
+
+[dependencies]
+datasketches = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-types = { workspace = true }
+
+[lints]
+workspace = true

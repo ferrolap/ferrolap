@@ -1,0 +1,109 @@
+use std::fs;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ferrolapd")
+}
+
+fn sample_config() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../conf/ferrolap.toml")
+}
+
+struct ScratchDir(std::path::PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> ScratchDir {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ferrolapd-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&dir).unwrap();
+    ScratchDir(dir)
+}
+
+#[test]
+fn version_without_args() {
+    let output = Command::new(bin()).output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("ferrolapd 0.1.0"));
+}
+
+#[test]
+fn sample_config_starts_and_exits() {
+    let output = Command::new(bin())
+        .arg("--config")
+        .arg(sample_config())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("ferrolapd 0.1.0"));
+    assert!(stdout.contains("config ok (mysql)"));
+    assert!(stdout.contains("listen 127.0.0.1"));
+}
+
+#[test]
+fn postgres_enabled_refuses_startup() {
+    let dir = scratch("postgres");
+    let path = dir.0.join("bad.toml");
+    fs::write(
+        &path,
+        "[server]\nlisten_host = \"127.0.0.1\"\n[postgres]\nenabled = true\n",
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("[postgres] enabled=true"));
+}
+
+#[test]
+fn empty_root_password_off_loopback_refuses_startup() {
+    let dir = scratch("root");
+    let path = dir.0.join("wide.toml");
+    fs::write(
+        &path,
+        "[server]\nlisten_host = \"0.0.0.0\"\n[[auth.users]]\nname = \"root\"\npassword_sha1 = \"\"\n",
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("empty password"));
+}
+
+#[test]
+fn missing_root_off_loopback_refuses_startup() {
+    let dir = scratch("missing-root");
+    let path = dir.0.join("wide.toml");
+    fs::write(&path, "[server]\nlisten_host = \"0.0.0.0\"\n").unwrap();
+    let output = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("empty password"));
+}
