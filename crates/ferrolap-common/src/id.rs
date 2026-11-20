@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 macro_rules! id_newtype {
@@ -32,6 +34,30 @@ id_newtype!(
     /// Statement id inside one process.
     QueryId
 );
+
+/// Transaction lifecycle state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnState {
+    /// In-flight transaction.
+    Prepare,
+    /// First phase complete, reserved for two-phase commit.
+    Prepared,
+    /// Transaction committed and its results are visible.
+    Visible,
+    /// Transaction ended without committing.
+    Aborted,
+}
+
+impl fmt::Display for TxnState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Prepare => "PREPARE",
+            Self::Prepared => "PREPARED",
+            Self::Visible => "VISIBLE",
+            Self::Aborted => "ABORTED",
+        })
+    }
+}
 
 /// Process-local scheduling group. Phase 0 only distinguishes these two.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -262,7 +262,7 @@ pub trait TxnManager: Send + Sync {
     /// `x/run/` index entry in one batch. The batch also reserves a supplied
     /// label under `x/lbl/{db}/{label}` if it is absent or points to an ABORTED
     /// transaction. Reuse checks the original bytes of both records.
-    /// An occupied label returns `LabelAlreadyExists` with the existing transaction.
+    /// An occupied label returns `AlreadyExists(Label { db, label, existing_txn, existing_state })`.
     /// An empty label returns `InvalidArgument`.
     async fn begin(&self, req: BeginTxn) -> Result<TxnHandle>;
 

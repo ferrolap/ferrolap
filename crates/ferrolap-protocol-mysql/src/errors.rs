@@ -55,12 +55,13 @@ pub fn map_error_kind(kind: &ErrorKind) -> MysqlMappedError {
             errno: 1235,
             sqlstate: "42000",
         },
-        ErrorKind::Conflict | ErrorKind::ResourceExhausted | ErrorKind::Internal => {
-            MysqlMappedError {
-                errno: 1105,
-                sqlstate: "HY000",
-            }
-        }
+        ErrorKind::AlreadyExists(AlreadyExistsTarget::Label { .. })
+        | ErrorKind::Conflict
+        | ErrorKind::ResourceExhausted
+        | ErrorKind::Internal => MysqlMappedError {
+            errno: 1105,
+            sqlstate: "HY000",
+        },
         ErrorKind::Timeout => MysqlMappedError {
             errno: 3024,
             sqlstate: "HY000",
@@ -75,6 +76,7 @@ pub fn map_error_kind(kind: &ErrorKind) -> MysqlMappedError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrolap_common::{DbId, Error, TxnId, TxnState};
 
     #[test]
     fn mapping_separates_exists_conflict_and_unsupported() {
@@ -88,16 +90,36 @@ mod tests {
             }
         );
         assert_eq!(
-            map_error_kind(&ErrorKind::AlreadyExists(AlreadyExistsTarget::Table)).errno,
-            1050
+            map_error_kind(&ErrorKind::AlreadyExists(AlreadyExistsTarget::Table)),
+            MysqlMappedError {
+                errno: 1050,
+                sqlstate: "42S01",
+            }
         );
         assert_eq!(
-            map_error_kind(&ErrorKind::AlreadyExists(AlreadyExistsTarget::Database)).errno,
-            1007
+            map_error_kind(&ErrorKind::AlreadyExists(AlreadyExistsTarget::Database)),
+            MysqlMappedError {
+                errno: 1007,
+                sqlstate: "HY000",
+            }
         );
         assert_eq!(map_error_kind(&ErrorKind::Conflict).errno, 1105);
         assert_eq!(map_error_kind(&ErrorKind::Timeout).errno, 3024);
         assert_eq!(map_error_kind(&ErrorKind::Cancelled).errno, 1317);
+    }
+
+    #[test]
+    fn label_already_exists_maps_to_1105_hy000() {
+        let error = Error::label_already_exists(DbId(7), "load-1", TxnId(42), TxnState::Visible);
+        let mapped = map_error_kind(error.kind());
+        assert_eq!(
+            mapped,
+            MysqlMappedError {
+                errno: 1105,
+                sqlstate: "HY000",
+            }
+        );
+        assert_ne!(mapped.errno, 1062);
     }
 
     #[test]

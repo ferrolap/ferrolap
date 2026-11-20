@@ -7,23 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use ferrolap_common::{DbId, Error, Result, TableId, TxnId, Version};
 
-use crate::TxnKind;
+use crate::{TxnKind, TxnState};
 
 const TXN_RECORD_FORMAT_VERSION: u32 = 1;
 pub const LABEL_RECORD_FORMAT_VERSION: u32 = 1;
-
-/// Transaction lifecycle state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TxnState {
-    /// In-flight transaction.
-    Prepare,
-    /// First phase complete, reserved for two-phase commit.
-    Prepared,
-    /// Transaction committed and its results are visible.
-    Visible,
-    /// Transaction ended without committing.
-    Aborted,
-}
 
 /// Node and process incarnation that own the transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
