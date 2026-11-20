@@ -450,7 +450,7 @@ internal catalog
   }
   ```
 
-  1. **整体顺序**：`allocate_table_id` → `TableFormat::create`（存储先写 Version 0 的空 Snapshot）→ `initial_head_extras` → `create_table`。`create_table` 发批次前先做 **max_age 快速失败检查**：`now - UUIDv7(snapshot_path) 的时间戳 ≤ orphan_grace_period / 2`（`create_table_max_age`），超过则不发批次，返回下面的可重试错误。
+  1. **整体顺序**：`allocate_table_id` → `TableFormat::create`（存储先写 Version 0 的空 Snapshot）→ `initial_head_extras` → `create_table`。`create_table` 发批次前先做 **max_age 快速失败检查**：`now - UUIDv7(snapshot_path) 的时间戳 ≤ create_table_max_age`（初始值 `orphan_grace_period / 2`，启动检查要求严格小于 `orphan_grace_period`），超过则不发批次，返回下面的可重试错误。
   2. **入口校验**：`meta.db_id == db`；表名先按 MVP v5 §6.8 规范化，再构造 `c/tbn` 键。`head.expects` 与 `head.writes` 的每个键都必须等于 `table_head_key(meta.id)`，且 `writes` 恰好一项、必须是 `Put`；否则返回 `Internal`，不发批次。
   3. **批次顺序**：
      - 第 0 项：`Expect(c/db/{db} == 读到的原始字节)`，前提是读到的 `state == Normal`，以防与 DROP DATABASE 并发（§3.8）；
@@ -1366,7 +1366,7 @@ pub enum CommitOutcome {
 
 ### 11.2 与存储引擎工程师
 
-已对齐（无需再确认，除非存储有异议）：**S1、S2（含 `data_epoch`）、S3、S5、S7（存储侧）、S8、S10、S15、S17、S18、S19（值编码，r2.6 已决：紧凑 JSON，见 §1.9）**；规划期 `statistics()` O(1)（存储 r3.14，自 r3.1 起）。
+已对齐（无需再确认，除非存储有异议）：**S1、S2（含 `data_epoch`）、S3、S5、S7（存储侧）、S8、S10、S15、S17、S13（M1 已定：`bucket_scheme_version` 必填 `u32`）、S18、S19（值编码，r2.6 已决：紧凑 JSON，见 §1.9）**；规划期 `statistics()` O(1)（存储 r3.14，自 r3.1 起）。
 
 仍开放、需要确认（详见 §7.6；分区级冲突检测方案见 §3.4）：
 
@@ -1377,7 +1377,6 @@ pub enum CommitOutcome {
 | S9 | GC 扫描 `g/drop/` 作为待清理清单 | §3.8、§7.6 |
 | S11 | 分布式下表头 / Snapshot 完整性校验的调用方与接口 | §7.6 |
 | S12 | 节点进入 Active 前的对象存储语义自检 | §7.6、§8.4 |
-| S13 | `bucket_scheme_version` 写入文件条目（M1 已定：必填 `u32`，存储 r3.14 §5.3） | §5.3、§6.4、§7.6 |
 | S14 | 提交提示对象（阶段 3 预留） | §8.6 |
 | S16 | MD12 现以启动检查为唯一宽限期公式（已与存储启动检查对齐）；请存储按配置值本身做 GC，采用集群默认 6h | §3.9 |
 | **S20 / H1–H4** | HSAP 交界面（索引根、可达集合、Unique 错误码） | **已对齐**（存储 r3.14 HSAP-5/6/7）：索引根在 Snapshot，表头不加指针；PkIndex 进入可达集合。Unique 冲突错误码见 §3.10.2（`1062` / `23000`），请协议侧按此映射 | §3.10、§7.7 |

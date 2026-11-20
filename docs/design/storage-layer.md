@@ -307,7 +307,7 @@ pub trait TableFormat: Send + Sync {
 /// expects = [Expect(t/head/{table} = None)]
 /// writes  = [Put(t/head/{table} = encode_table_head(head))]（决策 A 紧凑 JSON，§3.6.2）
 /// 要求 version == 0、data_epoch == 0、format_version == 1，否则 Internal。
-/// catalog 把它与 Expect(c/tbn = None)、Put c/tb、Put c/tbn 合成一次 write_batch，不解码表头。
+/// catalog 按元数据 r2.7 §3.1 的顺序合成一次 write_batch（Expect c/db、Expect g/orphan/{table_id} = None、Expect c/tbn = None、head.expects、Put c/tb、Put c/tbn、head.writes），不解码表头。
 pub fn initial_head_extras(table: TableId, head: &TableHead) -> Result<CommitExtras>;
 
 pub struct FormatCaps {
@@ -868,7 +868,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **孤儿文件**：`list(db_<db>/tbl_<t>/)`（`LocalFileSystem` 会自动隐藏 `#<n>` 临时文件，因此另外用本地目录遍历清理早于宽限期的 `#<n>` 残留），不在 `Live(R)` 中、且**年龄**超过 `orphan_grace_period`（默认 1h）的对象删除。**附加保护**：GC 开始时调用 `TxnManager::oldest_active_start()`（即 `txns` 中状态为 `PREPARE` 的事务的最小 `created_at`），创建时间晚于该时刻的文件一律不删；`PREPARED` 事务（2PC，阶段 0 没有）引用的 Manifest 及其文件经 `prepared_manifests()` 显式并入 `Live(R)`（§5.8）。Compaction / Manifest 合并也登记为事务（P11），同样受此保护。
 - **无主表前缀（r3.14，元数据提议、架构师采纳）**：上面的按表 GC 从已知表和 `g/drop/` 出发，覆盖不到「建表批次未生效」留下的 `db_<db>/tbl_<t>/`（只有 Version 0 Snapshot，该 table_id 从未进入 catalog）。规则：表前缀对应的 id 不在 `c/tb`、不在 `g/drop/`（正在 DROP 的表已没有 `c/tb` 和 `t/head`，只走 DROP 的前缀删除路径，不由本规则重复处理），且前缀下最新对象的 UUIDv7 年龄超过 `orphan_grace_period`，删除整个前缀，与 DROP 后的前缀删除共用实现。不采用「create 前先登记建表意图」（多一次元数据写）。`orphan_grace_period` 必须远大于建表批次的最长耗时（即 id 已分配、批次尚未生效的窗口）。约束：
   - **与并发建表的竞态（由 MetaStore 串行化保证）**：GC 删无主前缀前，先提交一次 `write_batch`：`Expect(c/tb/{id} = None)`、`Expect(t/head/{id} = None)`、`Expect(g/drop/{id} = None)`，并 `Put g/orphan/{table_id}`（墓碑，决策 A 编码，值为 `{format_version, tombstoned_ms, storage_prefix}`；键名见元数据 r2.7 §1.8）。批次成功才删前缀；批次失败则放弃本轮。**墓碑永久保留、不删除**：停顿的建表进程即使已通过 `create_table_max_age` 检查，也可能在墓碑删除之后才发出批次，从而重新打开竞态；墓碑条数等于建表失败次数，量很小。建表批次带 `Expect(g/orphan/{table_id} = None)`（§5.5）。两个批次先生效的一方赢，另一方必然失败，与时钟和进程停顿无关（阶段 1 存算分离下 GC 和建表可能不在同一节点）。墓碑只在发现孤儿时写，正常建表不多写元数据；删前缀中途失败或崩溃时，下一轮看到墓碑（按 `storage_prefix`）直接续删。
-  - **建表时限（只是快速失败，不保证正确性）**：`CatalogStore::create_table` 合批前检查 `now − UUIDv7(head.snapshot_path)`，超过 `create_table_max_age`（取 `orphan_grace_period / 2`，不单独配置；宽限期大于 0 时它严格小于宽限期）就放弃该 id，返回可重试错误。它和批次提交不是原子的，跨节点的时钟也不同，所以正确性由上一条保证。
+  - **建表时限（只是快速失败，不保证正确性）**：`CatalogStore::create_table` 合批前检查 `now − UUIDv7(head.snapshot_path)`，超过 `create_table_max_age`（初始值 `orphan_grace_period / 2`，启动检查要求它严格小于 `orphan_grace_period`）就放弃该 id，返回可重试错误。它和批次提交不是原子的，跨节点的时钟也不同，所以正确性由上一条保证。
   - **检查顺序**：先列举前缀并按年龄筛选候选，再读 MetaStore 确认 `c/tb`、`t/head` 与 `g/drop/` 都没有该 id，再提交墓碑批次，最后删除；读 MetaStore 失败则本轮跳过（宁可漏删）。DROP 的清理须先删前缀、再删 `g/drop/` 项；之后该 id 落入本规则，再删一次也是空操作。
   - **id 不重用**：依赖 `allocate_table_id` 不重用（元数据 r2.7 §3.1，依据 §3.6.5，前提是 `id/*` 事务用 `Durability::Immediate`），失败的 id 作废。id 跨节点不保证按时间递增，GC 不得用 id 大小判断先后，只看对象的 UUIDv7 年龄和 MetaStore 状态。
   - **列举成本**：只在库前缀下用 `list_with_delimiter` 取表级公共前缀（每库一次分页 LIST），与 catalog 中的 id 集合求差；只有候选前缀才列 `snapshot/` 取最新 UUIDv7。低频运行（初始值每 24 小时一轮，与按表 GC 分开限速），不进查询路径。**库无独立对象**：CREATE DATABASE 不写任何对象，`db_<db>/` 只是表前缀的父路径（对象存储上是虚拟前缀；本地后端删完表前缀后顺手清理空目录），本规则只作用于表级前缀。`g/orphandb/{db_id}` 预留，暂不启用；若以后库级写对象再启用。

@@ -1,7 +1,7 @@
 # Ferrolap 查询引擎详细设计
 
 > **状态**：草案 v1.4.3。v1.4 已获架构师复审通过，v1.4.1 已补入复审中不阻断的建议。v1.4.2 将存储主引用改为 r3.12，并在 §9.8 写明：点查执行时绑定该语句的已提交 Snapshot（含本语句开始前本会话已成功提交的行），`TableReader::point_lookup` 使用已绑定快照、不得改绑，也不得使用早于本会话最近一次成功提交的过期快照。D1–D17 已定；基线为总体方案 **草案 v5** 与存储层详细设计 **r3.14**；与已冻结的 O1–O10 / S2–S12、元数据 QE-1～QE-12 对齐。接口形状不另造，查询引擎无独立 Unique 路径。
-> **版本记录**：v1.4.3（2026-11-20）把正文和上游引用中的存储版本更新为 **r3.14**（先随决策 A 回写到 r3.13，再随架构师 M1 待决项结论同步到 r3.14，见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），点查 / 行存接口无变化，扫描接口只在 §9.3 的 `ScanRequest` 示意中补 `target_partitions`；上面 v1.4.2 的状态说明保持原样。存储 r3.14 的 `ScanRequest` 保留 `target_partitions`、去掉 `snapshot`，本文 §9.3 的 `ScanRequest` 示意已补 `target_partitions: usize`（快照由 `reader` 绑定，请求里不带 `snapshot`）。`projection` / `filters` / `bucket_filter` 的类型以及 `ScanPlan.files` 与存储 `file_groups` 的对应关系仍是查询侧的示意写法，尚未与存储 r3.14 §9.4 的公共类型逐项统一，留给查询引擎负责人在下一版处理。
+> **版本记录**：v1.4.3（2026-11-20）把正文和上游引用中的存储版本更新为 **r3.14**（先随决策 A 回写到 r3.13，再随架构师 M1 待决项结论同步到 r3.14，见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），点查 / 行存接口无变化，扫描接口只在 §9.3 的 `ScanRequest` 示意中补 `target_partitions`；上面 v1.4.2 的状态说明保持原样。存储 r3.14 的 `ScanRequest` 保留 `target_partitions`、去掉 `snapshot`，本文 §9.3 的 `ScanRequest` 示意已补 `target_partitions: usize`（快照由 `reader` 绑定，请求里不带 `snapshot`）。`projection` / `filters` / `bucket_filter` 的类型以及 `ScanPlan.files` 与存储 `file_groups` 的对应关系仍是查询侧的示意写法，尚未与存储 r3.14 §9.4 的公共类型逐项统一，留给查询引擎负责人在下一版处理。M1 的适配器以存储返回的 `file_groups`（每组对应一个 DataFusion 分区）为输入，`ScanPlan.files` 只是查询侧的示意。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
