@@ -63,6 +63,8 @@ pub trait IdentifierPolicy: Send + Sync {
     fn column_matches(&self, reference: &Ident, defined: &str) -> bool;
 }
 
+/// Approximates Unicode case folding without locale-specific rules (such as
+/// Turkish casing) or Unicode normalization.
 fn fold(value: &str) -> String {
     value.to_uppercase().to_lowercase()
 }
@@ -88,9 +90,9 @@ impl IdentifierPolicy for MySqlPolicy {
 
 /// PostgreSQL policy reserved for the future frontend.
 ///
-/// Database and table names are lowercased when unquoted. Quoted names retain
-/// their spelling. Quoted column references match exactly, and unquoted column
-/// references are compared to catalog names using case folding.
+/// Unquoted identifiers are lowercased and quoted identifiers retain their
+/// spelling. Column references are compared exactly with the stored catalog name
+/// after applying these rules to the reference.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PgPolicy;
 
@@ -111,7 +113,7 @@ impl IdentifierPolicy for PgPolicy {
         if reference.quoted {
             reference.value == defined
         } else {
-            fold(&reference.value) == fold(defined)
+            reference.value.to_lowercase() == defined
         }
     }
 }
@@ -219,32 +221,44 @@ mod tests {
     }
 
     #[test]
-    fn section_6_8_pg_quoted_columns_require_exact_matches() {
+    fn section_6_8_pg_columns_match_catalog_names_after_reference_normalization() {
         assert!(PgPolicy.column_matches(&Ident::unquoted("Foo"), "foo"));
-        assert!(PgPolicy.column_matches(&Ident::unquoted("foo"), "Foo"));
+        assert!(!PgPolicy.column_matches(&Ident::unquoted("foo"), "Foo"));
         assert!(PgPolicy.column_matches(&Ident::quoted("Foo"), "Foo"));
         assert!(!PgPolicy.column_matches(&Ident::quoted("Foo"), "foo"));
     }
 
     #[test]
     fn section_6_8_unicode_column_folding_through_trait_objects() {
+        let mysql: &dyn IdentifierPolicy = &MySqlPolicy;
+        for (reference, defined) in [
+            ("É", "é"),
+            ("ß", "SS"),
+            ("Σ", "σ"),
+            ("Σ", "ς"),
+            ("σ", "ς"),
+            ("ΟΣ", "Οσ"),
+        ] {
+            assert!(mysql.column_matches(&Ident::unquoted(reference), defined));
+        }
+        assert!(mysql.column_matches(&Ident::quoted("ß"), "SS"));
         for policy in [&MySqlPolicy as &dyn IdentifierPolicy, &PgPolicy] {
-            for (reference, defined) in [
-                ("É", "é"),
-                ("ß", "SS"),
-                ("Σ", "σ"),
-                ("Σ", "ς"),
-                ("σ", "ς"),
-                ("ΟΣ", "Οσ"),
-            ] {
-                assert!(policy.column_matches(&Ident::unquoted(reference), defined));
-            }
             assert!(!policy.column_matches(&Ident::unquoted("é"), "e"));
             assert_eq!(policy.normalize_database(&Ident::quoted("Db")), "Db");
             assert_eq!(policy.normalize_table(&Ident::quoted("Tbl")), "Tbl");
         }
-        assert!(MySqlPolicy.column_matches(&Ident::quoted("ß"), "SS"));
         assert!(!PgPolicy.column_matches(&Ident::quoted("ß"), "SS"));
+    }
+
+    #[test]
+    fn mysql_unicode_folding_approximation_boundaries() {
+        // These results describe the current approximation and may change with it.
+        assert!(!MySqlPolicy.column_matches(&Ident::unquoted("ẞ"), "ß"));
+        assert!(MySqlPolicy.column_matches(&Ident::unquoted("I"), "ı"));
+        assert!(MySqlPolicy.column_matches(&Ident::unquoted("i"), "ı"));
+        assert!(!MySqlPolicy.column_matches(&Ident::unquoted("İ"), "i"));
+        assert!(MySqlPolicy.column_matches(&Ident::unquoted("İ"), "i\u{307}"));
+        assert!(!MySqlPolicy.column_matches(&Ident::unquoted("é"), "e\u{301}"));
     }
 
     #[test]
