@@ -671,25 +671,33 @@ async fn drop_table_from_head_rejects_missing_or_invalid_head() {
         .unwrap();
     let head_key = table_head_key(id);
     let invalid_path = TableHead::new(Version(0), "", 0);
+    let invalid_filename = TableHead::new(Version(0), "original/table/snapshot/current", 0);
+    let keys = [table_key(id), table_name_key(db, "t"), drop_table_key(id)];
+    let mut before = Vec::new();
+    for key in &keys {
+        before.push(raw(&store, key).await);
+    }
     for change in [
         MetaOp::Delete {
             key: head_key.clone(),
         },
         put(head_key.clone(), "malformed head"),
         put(head_key.clone(), encode_table_head(&invalid_path).unwrap()),
+        put(
+            head_key.clone(),
+            encode_table_head(&invalid_filename).unwrap(),
+        ),
     ] {
         apply(&store, vec![change]).await;
-        let before = raw(&store, &head_key).await;
+        let head_before = raw(&store, &head_key).await;
         let err = drop_table_from_head(store.as_ref(), &catalog, db, id)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Internal);
-        assert_eq!(raw(&store, &head_key).await, before);
-        assert_eq!(
-            catalog.table_by_name(db, "t").await.unwrap(),
-            Some(table(id, db, "t"))
-        );
-        assert!(raw(&store, &drop_table_key(id)).await.is_none());
+        assert_eq!(raw(&store, &head_key).await, head_before);
+        for (key, value) in keys.iter().zip(&before) {
+            assert_eq!(&raw(&store, key).await, value);
+        }
     }
 }
 
@@ -772,7 +780,11 @@ async fn drop_table_cas_conflicts_leave_all_keys_unchanged_by_drop() {
     for changed in 0..3 {
         let (store, catalog, db) = setup().await;
         let id = catalog.allocate_table_id().await.unwrap();
-        let head = TableHead::new(Version(0), "original/table/snapshot/0.json", 0);
+        let head = TableHead::new(
+            Version(0),
+            "original/table/snapshot/00000000000000000000_00000000-04d2-7000-8000-000000000001.json",
+            0,
+        );
         catalog
             .create_table(
                 db,
@@ -786,7 +798,12 @@ async fn drop_table_cas_conflicts_leave_all_keys_unchanged_by_drop() {
         for key in &keys {
             expected.push(raw(&store, key).await.unwrap());
         }
-        let replacement = Bytes::from_static(b"concurrent change");
+        let replacement = if changed == 0 {
+            let new_id = catalog.allocate_table_id().await.unwrap();
+            Bytes::from(format!(r#"{{"format_version":1,"table_id":{}}}"#, new_id.0))
+        } else {
+            Bytes::from_static(b"concurrent change")
+        };
         let observer = Arc::new(ObservedStore::new(
             store.clone(),
             [put(keys[changed].clone(), replacement.clone())],
