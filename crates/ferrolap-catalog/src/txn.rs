@@ -46,6 +46,15 @@ pub struct CommittedVersion {
 /// };
 /// ```
 ///
+/// The constructor is crate-private.
+///
+/// ```rust,compile_fail,E0624
+/// use ferrolap_catalog::TxnHandle;
+/// use ferrolap_common::{DbId, TxnId};
+///
+/// let _handle = TxnHandle::new(TxnId(1), DbId(1), None, 1_000, Default::default());
+/// ```
+///
 /// ```rust
 /// use ferrolap_catalog::{BeginTxn, TxnHandle, TxnManager};
 /// use ferrolap_common::{DbId, Result, TxnId};
@@ -241,6 +250,12 @@ pub enum TxnConflict {
 }
 
 /// Manages transaction state, label reservations, and transaction inputs to GC.
+///
+/// P2 freezes the signatures of [`Self::begin`], [`Self::commit_extras`],
+/// [`Self::on_committed`], [`Self::abort`], [`Self::oldest_active_start`],
+/// [`Self::prepared_manifests`], [`Self::recover_on_startup`],
+/// [`Self::reap_expired`], [`Self::get`], [`Self::by_label`], and
+/// [`Self::classify_conflict`], with [`Self::prepare`] excluded from the freeze.
 #[async_trait]
 pub trait TxnManager: Send + Sync {
     /// Allocates a transaction ID and registers its PREPARE record and
@@ -314,7 +329,14 @@ pub trait TxnManager: Send + Sync {
         TxnConflict::Unclassified
     }
 
-    /// Two-phase commit is phase 1. The default is an explicit error.
+    /// Placeholder for phase-1 two-phase commit, outside the P2 signature freeze.
+    ///
+    /// Phase 1 will change the signature to accept pending commit contents,
+    /// including Manifest references, and a `prepared_deadline` parameter as
+    /// described in Storage r3.14 §5.8 and Metadata §3.6.3. Callers must not
+    /// rely on the current signature.
+    ///
+    /// The default implementation returns `Unsupported`.
     async fn prepare(&self, handle: &TxnHandle) -> Result<()> {
         let _ = handle;
         Err(Error::unsupported(
