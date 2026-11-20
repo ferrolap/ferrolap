@@ -331,10 +331,11 @@ pub trait TxnManager: Send + Sync {
 
     /// Placeholder for phase-1 two-phase commit, outside the P2 signature freeze.
     ///
-    /// Phase 1 will change the signature to accept pending commit contents,
-    /// including Manifest references, and a `prepared_deadline` parameter as
-    /// described in Storage r3.14 §5.8 and Metadata §3.6.3. Callers must not
-    /// rely on the current signature.
+    /// In phase 1, the signature will change to accept pending commit contents
+    /// (including Manifest references) as specified in Storage r3.14 §5.8.
+    /// Following that section, `prepare` will compute `prepared_deadline` and
+    /// write it to the PREPARED record. Callers must not rely on the current
+    /// signature.
     ///
     /// The default implementation returns `Unsupported`.
     async fn prepare(&self, handle: &TxnHandle) -> Result<()> {
