@@ -29,8 +29,10 @@
 
 ## 理由
 
+本决策比较了两个方案：**方案 A** 是紧凑 JSON，`format_version` 作为 JSON 对象的首字段（存储 §3.6.2 的原方向，本决策采用）；**方案 B** 是元数据 r2.5 MD5 原有的「1 字节格式版本 + protobuf（prost）」。
+
 - redb 中的值没有对象头，不能像对象存储文件那样按扩展名分派，所以版本必须写在值里面。
-- 如果改用方案 B（protobuf），同样需要一层带版本的信封；既然信封省不掉，就直接用 JSON 首字段 `format_version`，与存储 §3.6.2 原有方向一致。
+- 如果采用方案 B（protobuf），同样需要一层带版本的信封（那 1 字节前缀）；既然信封省不掉，就直接用 JSON 首字段 `format_version`，与存储 §3.6.2 原有方向一致。
 - 选 JSON 而不是 protobuf 的原因：可读、便于排查和测试比对；与对象存储上 Snapshot / Manifest 的 JSON 是同一种编码，不引入第二套；`Expect` 按 `get` 读到的原始字节比较，所以需要规范、字段顺序固定的编码，serde 结构体按声明顺序输出即可满足；不需要 protobuf 的代码生成依赖。
 - Snapshot / Manifest 文件本身已经带 `format_version`，不需要另加外层。
 - `format_version` 只是编码版本，加上它不改变表头的三个状态字段，也不改变冲突检测语义。
@@ -50,6 +52,6 @@
 
 ## 相关文档
 
-- 元数据 r2.6：`docs/design/metadata.md` §1.9、§3.6.2、§7.6（S19）
-- 存储 r3.13：`docs/design/storage-layer.md` §3.6.2
+- 元数据（r2.6 起，现行 r2.7）：`docs/design/metadata.md` §1.9、§3.6.2、§7.6（S19）
+- 存储（r3.13 起，现行 r3.14）：`docs/design/storage-layer.md` §3.6.2
 - 数据接入：`docs/design/data-ingestion.md` §4.6

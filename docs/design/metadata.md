@@ -1,7 +1,7 @@
 # Ferrolap 分布式与元数据详细设计
 
-> **状态**：草案 **r2.6**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
-> **日期**：2026-11-20（r2.6）；r2.5 及以前为 2026-11-13
+> **状态**：草案 **r2.7**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
+> **日期**：2026-11-20（r2.6、r2.7）；r2.5 及以前为 2026-11-13
 > **许可证**：Apache-2.0
 > **作者角色**：分布式与元数据（元数据 owner）
 > **本版依据**：
@@ -30,6 +30,7 @@
 | **r2.4** | 2026-11-13 23:30 | 1. 按架构师对 r2.1 的必须修改（项目经理要求改完再送复审）：§3.3 冲突矩阵 APPEND×OVERWRITE 改为进行中事务在 `data_epoch` 变化时返回 Conflict、不得 rebase；MD12 / §3.9 废弃「有效宽限期 = max(配置, 2×最长超时)」，只保留启动检查 `orphan_grace_period > 超时上限 + 5 分钟`，否则拒绝启动<br>2. 基线说明与第 1 项必须修改对齐：总体方案草案 v5、存储 r3.10（现行文件为 r3.11）<br>3. 按存储 r3.11 A-10 / P-d：`prepared_deadline` = prepare 时刻 + 剩余 `txn_timeout`，且不超过从 begin 起算的 `stream_load_max_timeout`（30 分钟）；`reap_expired` 同时回滚过期的 PREPARED |
 | **r2.5** | 2026-11-13 23:31 | 1. 对照架构师对 r2.3 的书面复审（`docs/design/reviews/distributed-metadata-design-review-r2.3.md`）：第 2、第 3 项必须修改已在 r2.4 写入（APPEND×OVERWRITE 在 `data_epoch` 变化时 Conflict、不得 rebase；MD12 以启动检查为唯一公式）。本版按评审用语把注 1 中「TRUNCATE 之前就开始的事务」与「已提交之后的新追加」再分开写清<br>2. 按项目经理要求，正文存储引用由 r3.10 改为当时的现行 **r3.11**；正文中仍写「MVP v3」的章节引用改为 **MVP v5**（章节号自 v3 起稳定）。修订记录中的历史表述不改 |
 | **r2.6** | 2026-11-20 | 1. 按 PR #6 骨架：`TxnManager::on_committed` 的参数改为 `CommittedVersion { table, version, snapshot_path }`；`Version` 放在 `ferrolap-common`；`CommittedVersion` 定义在 `ferrolap-catalog`（`txn.rs`），`impl From<&CommitResult> for CommittedVersion` 在 `ferrolap-storage-api`（`commit.rs`）（架构师已定）；`CommitExtras` 定义在 `ferrolap-catalog`，由 `ferrolap-storage-api` 再导出（§3.6.3）<br>2. 按架构师决策 A：MetaStore 值（`TableHead`、`x/txn/`、`x/lbl/`）改为 `format_version: u32 = 1` 首字段、固定字段顺序、无可选字段的 serde_json 紧凑编码，未知版本明确报错；取代原 MD5 的「1 字节版本 + prost」（§1.9、MD5）；S19 改为已决（§7.6、§11.2）；时间戳键名为 `start_ms`；`TxnRecord.ext` 编码为标准带填充 base64 字符串，非规范填充或非零尾位一律拒绝<br>3. §3.6.2 `TxnRecord` 去掉 `Option`：`label` / `reason` 无值为空串，`finish_ms` 无值为 0；确认状态 PREPARE / PREPARED / VISIBLE / ABORTED、`owner {node_id, incarnation}`、`kind` 含 `Internal`、`committed: Vec<(TableId, Version)>`；按架构师已定与代码对齐：`TxnKind` 补 `Upsert` / `Delete` / `RowCompaction`，`owner` 的 `node_id` / `incarnation` 为 `u64`<br>4. 本版正文中的存储引用统一改为现行 **r3.13**（r2.5 及以前的修订记录保持原样；MD19 等历史归因仍写 r3.12）；随 PR #7（`docs/decision-a-metadata-r2.6-storage-r3.13`）引入，决策记录见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md` |
+| **r2.7** | 2026-11-20 | 以 main 上合入的 r2.6 为底稿，回写架构师 M1 待决项 1 的结论（架构师《M1 核心抽象实施拆分》（2026-11-20）的「待决项结论」及「待决项 1 补充」）：<br>1. §3.1 `CREATE TABLE`：新增 `CatalogStore::allocate_table_id` / `create_table` 签名、整体顺序（分配 id → 存储写 Version 0 空 Snapshot → `initial_head_extras` → `create_table`）、批次顺序（第 0 项 `Expect(c/db/{db})`）、head 校验与错误映射<br>2. §3.1 / §3.6.5：`TableId` 与 `TxnId` 同样单调递增、永不复用，失败的 id 作废；它是存储「无主表前缀」GC 的前提。写明 redb 必须用 `Durability::Immediate` 提交 `id/*`<br>3. §3.1 建表与「无主表前缀」GC 的竞态：GC 先写 `g/orphan/{id}` 墓碑再删前缀，`create_table` 批次加 `Expect(g/orphan/{id} = None)`，并做 `create_table_max_age` 检查（`≤ orphan_grace_period / 2`）；失败返回 `Conflict { retryable: true }`，DDL 层换新 id 重试；§1.8 新增 `g/orphan/`、预留 `g/orphandb/`；`MemMetaStore` 只能配 memory 对象存储<br>4. §3.8 DROP DATABASE 第一批加对称的 `Expect(c/db/{db} == Normal 原始字节)`<br>5. §3.6.3 删除 `min_running_start_ms` 别名，只保留 `oldest_active_start`<br>6. `TableMeta` 的分区 / 分桶方案随 M2 的 DDL 加入（M3 持久化之前） |
 
 ---
 
@@ -280,6 +281,8 @@ pub enum MetaError {
 | `n/rg/` | `n/rg/{compute_group}/{group}` | `ResourceGroupSpec` + 分类器 | 阶段 3 | DDL |
 | `g/drop/` | `g/drop/{table_id}` | `{db_id, dropped_ms, storage_prefix}` | DROP TABLE 同批 | 存储 GC 删完对象前缀后删除 |
 | `g/dropdb/` | `g/dropdb/{db_id}` | `{dropped_ms}` | DROP DATABASE 第一批 | 级联完成后删除（§3.8） |
+| `g/orphan/` | `g/orphan/{table_id}` | `{format_version, tombstoned_ms, storage_prefix}` | 存储「无主表前缀」GC 删前缀前的墓碑批次（§3.1） | 阶段 0 / 1 永久保留（条数 = 建表失败次数，很少）；删前缀中途崩溃时，GC 见到墓碑就续删 |
+| `g/orphandb/` | `g/orphandb/{db_id}` | 同上（预留） | 只在存储于 CREATE DATABASE 时就写对象前缀的情况下启用；目前库没有自己的前缀，不使用 | 同上 |
 | `sys/` | `sys/cluster`、`sys/owner/{task}` | 集群 ID、格式版本；后台任务选主（绑定租约） | 初始化 / 阶段 1 | — |
 
 `IdSequence`：`db`、`table`、`partition`、`txn`、`stage`、`rl_job`、`node`、`pin`。
@@ -432,7 +435,39 @@ internal catalog
 | `schema_version` | 表 | 改列定义的 DDL（MVP M7 可选） | 冲突检测；读旧 Segment 时选 schema（存储 r3.13 §5.3 `Manifest.schema_version`） |
 | `version` | **表（已决 MD7，与存储 r3.13 §6.4 / §11.1 Q8 一致）** | 每次成功提交 +1 | 快照隔离、Time Travel、`SnapshotDiff` |
 
-- **DDL 是一个写批次**：`CREATE TABLE` = `[Expect(c/tbn/{db}/{name} = None), Put c/tb/..(含 `primary_key` / `orientation` / `clustering_key`，§3.10), Put c/tbn/.., Put t/head/..(version 0, snapshot_path, data_epoch=0)]`；空 Snapshot 由存储层先写好。阶段 0 即使语句带了 UNIQUE / PRIMARY KEY 或 orientation=row/hybrid，字段也照常落盘，写入与查询返回 Unsupported（§3.10.1；`hybrid` 的计划阶段为阶段 2，其余为阶段 1）。
+- **DDL 是一个写批次。`CREATE TABLE` 的流程（架构师已定，m1-plan 待决项 1）**：
+
+  ```rust
+  // ferrolap-catalog
+  #[async_trait]
+  pub trait CatalogStore: Send + Sync {
+      /// next_id(IdSequence::Table, 1)；只分配、不占名，未用的 id 作废（不回收、不复用）。
+      async fn allocate_table_id(&self) -> Result<TableId>;
+      /// 一次 write_batch，原子生效。head 来自存储的 initial_head_extras，catalog 不解码。
+      async fn create_table(&self, db: DbId, meta: TableMeta, head: CommitExtras) -> Result<()>;
+      async fn get_table(&self, table: TableId) -> Result<Option<TableMeta>>;
+      async fn table_by_name(&self, db: DbId, name: &str) -> Result<Option<TableMeta>>;
+  }
+  ```
+
+  1. **整体顺序**：`allocate_table_id` → `TableFormat::create`（存储先写 Version 0 的空 Snapshot）→ `initial_head_extras` → `create_table`。`create_table` 发批次前先做 **max_age 快速失败检查**：`now - UUIDv7(snapshot_path) 的时间戳 ≤ orphan_grace_period / 2`（`create_table_max_age`），超过则不发批次，返回下面的可重试错误。
+  2. **入口校验**：`meta.db_id == db`；表名先按 MVP v5 §6.8 规范化，再构造 `c/tbn` 键。`head.expects` 与 `head.writes` 的每个键都必须等于 `table_head_key(meta.id)`，且 `writes` 恰好一项、必须是 `Put`；否则返回 `Internal`，不发批次。
+  3. **批次顺序**：
+     - 第 0 项：`Expect(c/db/{db} == 读到的原始字节)`，前提是读到的 `state == Normal`，以防与 DROP DATABASE 并发（§3.8）；
+     - 第 0b 项：`Expect(g/orphan/{id} = None)`，确认该前缀没有被「无主表前缀」GC 打上墓碑；
+     - 第 1 项：`Expect(c/tbn/{db}/{name} = None)`；
+     - 第 2 项：`head.expects`，原样放入；
+     - 第 3 项：`Put c/tb/{id}`，含 `keys_type` / `primary_key` / `orientation` / `clustering_key`。阶段 0 即使语句带了 UNIQUE / PRIMARY KEY 或 `orientation=row/hybrid`，这些字段也照常落盘，写入与查询返回 Unsupported（§3.10.1；`hybrid` 计划在阶段 2，其余在阶段 1）。值按 §1.9 编码：紧凑 JSON，首字段 `format_version = 1`。分区 / 分桶方案随 M2 的 DDL 加入（M3 持久化之前）；
+     - 第 4 项：`Put c/tbn/{db}/{name} = id`；
+     - 第 5 项：`head.writes`，原样放入。
+  4. **错误映射**：
+     - `c/db` 的 Expect 失败：重读 `c/db`。已不存在或为 `Dropping` → `NotFound(Database)`（MySQL 1049）；只是库属性被并发修改 → 重新读取后重试一次。
+     - 名字的 Expect 失败 → `AlreadyExists(Table)`。
+     - `g/orphan/{id}` 的 Expect 失败，或 max_age 检查不通过 → `Conflict { retryable: true }`（原因记为 `OrphanTombstoned` / `CreateTooSlow`）。DDL 层自动从 `allocate_table_id` 重新开始，最多重试 3 次（初始值，待验证）；仍失败才返回给用户，映射为 `1105` / `HY000`，不是 `1062`。旧 id 作废，旧前缀交给 GC。
+     - head 的 Expect 失败或出现其他键 → `Internal`。
+     - 超出批次限制（§1.7）→ `ResourceExhausted`。
+  5. **TableId 的保证**：与 TxnId 相同（§3.6.5），单调递增、永不复用，失败的 id 作废。存储「无主表前缀」GC 依赖这一点：如果某个前缀存在，但既没有 `t/head` 也没有 `c/tb`（也不在 `g/drop/`），并且其中最新的对象已超过 `orphan_grace_period`，就按前缀删除。这样回收建表失败留下的空 Snapshot，不增加元数据写入（架构师已定，存储已同意）。只要 id 不复用，这个前缀就不会再被新表认领。建表从 `TableFormat::create` 到 `create_table` 返回只需要很短的时间，远小于宽限期（单机 1h / 集群 6h），所以 GC 不会删掉正在建的表。即使建表进程在 `TableFormat::create` 与 `write_batch` 之间停顿过久，也由 MetaStore 串行化兜底（架构师已定）：GC 删前缀前，先提交 `[Expect(c/tb/{id} = None), Expect(t/head/{id} = None), Expect(g/drop/{id} = None), Put g/orphan/{id}]`，成功后才删对象；`create_table` 批次带 `Expect(g/orphan/{id} = None)`。两个批次谁先落盘，另一个就失败，不会出现“表已建成、前缀已被删”。
+  6. **DROP TABLE**：在 catalog 批次里按键 `Delete t/head/{id}`，不解码表头（§3.8）。
 - **catalog 缓存**：每个元数据节点用 `watch(prefix("c/"), InitialSnapshot)` 维护内存缓存（阶段 1；单机直接读 redb）；收到 `Compacted` 时全量重建。
 
 ### 3.2 快照隔离（已决 MD10）
@@ -620,8 +655,6 @@ pub trait TxnManager: Send + Sync {
     /// 状态为 PREPARE 的事务中最早的 start_ms；无则 None（GC 用，存储 r3.13 §5.7）。
     /// 只统计 PREPARE，不含 PREPARED。
     async fn oldest_active_start(&self) -> Result<Option<SystemTime>>;
-    /// `oldest_active_start` 的别名，返回 Unix 毫秒。对外与存储交互以 `oldest_active_start` 为准。
-    async fn min_running_start_ms(&self) -> Result<Option<u64>>;
 
     /// PREPARED（2PC）事务引用的 Manifest，GC 把它们加入可达集合（存储 r3.13 §5.8）。
     /// 阶段 0 恒为空。
@@ -688,6 +721,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 #### 3.6.5 TxnId 的保证（回答接入 M4）
 
 - 由 `next_id(IdSequence::Txn, n)` 从计数器 `id/txn` 分配。**唯一、永不复用；在分配顺序上严格递增**：计数器推进与普通写一样持久化（单机 redb `Immediate`；集群为已提交日志项），先持久化再返回，所以进程重启、leader 切换都不会回退。
+- **以上保证适用于所有 `id/*` 序列**，包括 `IdSequence::Table`（§3.1，存储「无主表前缀」GC 依赖它）。单机 redb 推进 `id/*` 的事务**必须用 `Durability::Immediate`**（redb 默认值），不得为性能改为 `Eventual` / `None`，否则崩溃后计数器可能回退，导致 id 被复用。集群中各节点预取的 ID 段在计数器推进的日志项提交后才可使用；节点崩溃只丢弃未用完的段，形成空洞，不会复用。`MemMetaStore`（`mem-store` feature）重启后计数器从头开始，只能用于单进程测试，**只能与 memory 对象存储搭配**：工厂或启动检查必须拒绝「`MemMetaStore` + 持久对象存储（本地盘 / S3 / MinIO 等）」的组合，并在 rustdoc 中写明（架构师已定）。**DROP 不回收 id**：DROP TABLE / DROP DATABASE 之后，`table_id` / `db_id` 永不再分配给新对象；同名重建得到新 id。将来若提供 `RECOVER TABLE`，恢复的是同一张表（同一 id、同一前缀，取自 `g/drop/` 回收期内的记录），不算复用；回收期内前缀因在 `g/drop/` 中而不会被「无主表前缀」GC 删除。
 - **允许空洞**：分配后未使用、批量预取未用完、`next_id` 结果未知后重试，都会跳号。
 - **不保证时间序或提交序**：集群中各元数据节点可批量预取 ID 段，不同节点上 TxnId 的使用顺序与时间不一致。**任何逻辑都不得用 TxnId 大小推断先后**，先后以表 `version` 与事务记录的时间字段为准。
 - 灾备恢复（阶段 3，§8.6）从备份恢复元数据时，所有 `id/*` 计数器统一前移一个安全量（数值待定），以维持“永不复用”。
@@ -727,7 +761,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 
 **DROP DATABASE**（多个写批次，可中断、可续做）：
 
-1. 第一批：`Expect(c/dbn/{name} == db_id)`、`Delete c/dbn/{name}`（名字立即可复用，新库得到新的 `db_id`）、`Put c/db/{db}.state = Dropping`、`Put g/dropdb/{db}`。
+1. 第一批：`Expect(c/db/{db} == 读到的 state 为 Normal 的原始字节)`（与 `CREATE TABLE` 第 0 项对称：先落盘的一方让另一方失败）、`Expect(c/dbn/{name} == db_id)`、`Delete c/dbn/{name}`（名字立即可复用，新库得到新的 `db_id`）、`Put c/db/{db}.state = Dropping`、`Put g/dropdb/{db}`。
 2. 后台任务逐表执行上面的 DROP TABLE 批次；把库内剩余的 Routine Load 作业置为 CANCELLED；删除库内 Stage（`c/stage/`、`c/stagen/{db}/..`；内部 Stage 的对象前缀交给 GC，接入草案 §10.1）。
 3. 最后一批：`Delete c/db/{db}`、`Delete g/dropdb/{db}`。
 4. 进程中途崩溃：后台任务启动时扫描 `g/dropdb/` 续做。`Dropping` 状态的库对用户不可见。
