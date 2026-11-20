@@ -29,6 +29,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 # Self dev-dependency: turns on the optional features for this crate's own tests.
 ferrolap-catalog = { workspace = true, features = ["conformance", "mem-store"] }
+proptest = { workspace = true }
 tokio = { workspace = true }
 
 [lints]
