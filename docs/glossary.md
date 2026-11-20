@@ -5,7 +5,7 @@
 > **来源**：
 > - 对比文档：`docs/architecture/olap-architecture-comparison.md`（下称「对比」；PR #1 合入 main 后由本批更新）。
 > - 单机 MVP：`docs/design/phase1-standalone-mvp.md`（草案 v5，下称「MVP v5」）。术语以本表冻结表述为准。
-> - 存储层：`docs/design/storage-layer.md`（r3.13）。PRD：`docs/prd/prd.md`。接入：`docs/design/data-ingestion.md`（r6.2）。测试计划：`docs/test/test-plan.md`。
+> - 存储层：`docs/design/storage-layer.md`（r3.14）。PRD：`docs/prd/prd.md`。接入：`docs/design/data-ingestion.md`（r6.3）。测试计划：`docs/test/test-plan.md`。
 > - 已取代的两方对比仅作历史用法对照，见 `docs/archive/doris-vs-starrocks.md`。
 > **用法**：新文档与用户文档一律使用「推荐规范名」。引用外部系统时，先写对方原词，再在括号里给出 Ferrolap 对应词。
 
@@ -92,7 +92,7 @@ Doris **Workload Group** 只在对照时使用，不是 Ferrolap 产品名。
 | --- | --- | --- | --- |
 | 明细模型 / **Duplicate** | `DUP_KEYS`、`DUPLICATE KEY` | 阶段 0 唯一表模型 | |
 | 聚合模型 / **Aggregate** | `AGGREGATE KEY` | 阶段 1 | MVP 中为 Unsupported |
-| 主键模型 / **Primary Key** | `PRIMARY KEY` | 阶段 1 作为 HSAP v1 交付主键表、点查与按 PK 的 UPSERT / DELETE。阶段 0 必须明确报错，不能静默当 Duplicate。列存 DelVector 在阶段 2 | 不提供 Merge-on-Read Unique。阶段 1 用行存墓碑，或同一 Snapshot 内主键最新一行（存储 r3.13） |
+| 主键模型 / **Primary Key** | `PRIMARY KEY` | 阶段 1 作为 HSAP v1 交付主键表、点查与按 PK 的 UPSERT / DELETE。阶段 0 必须明确报错，不能静默当 Duplicate。列存 DelVector 在阶段 2 | 不提供 Merge-on-Read Unique。阶段 1 用行存墓碑，或同一 Snapshot 内主键最新一行（存储 r3.14） |
 | Stream Load | `PUT /api/{db}/{table}/_stream_load` | HTTP 导入，默认端口 8030 | 一次 Load = 一次快照提交 |
 | `FILES()` 表函数 | `FILES()` | 阶段 0 只读本地白名单路径 | |
 | `COPY INTO` / **Stage** | — | 先入 Stage 再装载 | **阶段 2**，不要写进阶段 0 快速开始 |
@@ -103,7 +103,7 @@ Doris **Workload Group** 只在对照时使用，不是 Ferrolap 产品名。
 | Dynamic Table / SPJG | 阶段 4 | 刷新用 Dynamic Table，改写以 Doris SPJG 为规格 | 二者不要互相替代 |
 | `ferrolapd` | 二进制名 | 单机及之后按角色启动的服务进程 | |
 | 对象存储优先 | `object_store` 0.13.x（阶段 0） | 整对象写、按范围读；本地盘只是一种后端 | **P1 已关闭**。opendal 为后续选项 |
-| HSAP | `EngineKind::Row` / `Hybrid`、`point_lookup` | **必做。** 阶段 0 把 `point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 定为可测试的正式接口；未实现的 PK/UNIQUE 写入必须报错，不交付生产行存。阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE）。阶段 2 交付行列混存 | 已冻结。对照对比决策 2、MVP v5 Q2、PRD D2 / §4.8、存储 r3.13 D2、接入 D5、测试计划 §1.5。此前草案的 `FormatKind` 已更名为 `EngineKind`（存储 r3.13 §3.7），不保留两套枚举 |
+| HSAP | `EngineKind::Row` / `Hybrid`、`point_lookup` | **必做。** 阶段 0 把 `point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 定为可测试的正式接口；未实现的 PK/UNIQUE 写入必须报错，不交付生产行存。阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE）。阶段 2 交付行列混存 | 已冻结。对照对比决策 2、MVP v5 Q2、PRD D2 / §4.8、存储 r3.14 D2、接入 D5、测试计划 §1.5。此前草案的 `FormatKind` 已更名为 `EngineKind`（存储 r3.14 §3.7），不保留两套枚举 |
 
 ---
 

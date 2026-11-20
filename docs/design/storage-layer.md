@@ -1,6 +1,6 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.13，回写架构师决策 A：`TableHead` 加 `format_version` 首字段，MetaStore 值不用可选字段；`Version` 归 `ferrolap-common`，`CommitResult` 加 `table`，`on_committed` 改收 `CommittedVersion`。r3.12 起的 DEP-06 里程碑映射不变。
+> **状态**：草案 r3.14（架构师已确认），回写 M1 待决项结论（2026-11-20）：`TableFormat::create` + `initial_head_extras` 建表、`DataFileEntry.bucket_scheme_version`、`ScanRequest` 去掉 `snapshot`、无主表前缀 GC；r3.13 的决策 A 不变。
 > **日期**：2026-11-13
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
@@ -36,6 +36,15 @@
 ---
 
 ## 0. 修订说明
+
+### r3.13 → r3.14（M1 待决项结论：建表写表头、分桶方案版本、ScanRequest）
+
+- §3.4：`TableFormat` 改为 `#[async_trait]`，新增 `create(&self, table, store) -> Result<TableHead>`：用 `PutMode::Create` 写 Version 0 空 Snapshot，返回尚未发布的表头，只写对象存储、不碰 MetaStore。新增自由函数 `initial_head_extras(table, head) -> Result<CommitExtras>` 和纯函数 `check_create_age`（P7）。`TableHead` 和编解码仍留在 `storage-api`（架构师 M1 待决项 1，不下沉）。
+- §5.5：补建表顺序 `allocate_table_id` → 填 `TableMeta` → `TableFormat::create` → `initial_head_extras` → `check_create_age` → `CatalogStore::create_table`（catalog 合成一次 `write_batch`，不解码表头）；DROP 由 catalog 按键删表头；TRUNCATE 仍走 `CommitOp::Truncate`。
+- §5.3：`DataFileEntry` 新增必填 `bucket_scheme_version: u32`（阶段 0 写 `BUCKET_SCHEME_V1`），不加 `serde(default)`、不用 `Option`。
+- §5.7：新增「无主表前缀」GC，回收建表批次未生效时留下的 Version 0 Snapshot。它与并发建表的竞态由 `g/orphan/{table_id}` 墓碑批次与建表批次的 `Expect` 串行化解决（键名见元数据 r2.7 §1.8，墓碑永久保留）；建表可重试错误为 `Conflict { retryable: true }`；DDL 层用 `check_create_age` 做 `create_table_max_age` 快速失败检查。
+- §9.4：`ScanRequest` 去掉 `snapshot`（由 `reader(ResolvedSnapshot)` 绑定），保留 `target_partitions`。
+- M1 工厂只实现 memory 后端；`DurableLocalFileSystem` 与 S3 在 S1。`MemEngine` 在 M1 经 `dyn MetaStore` 提交，用 `table_head_expect_from_get`（§3.6.2 规则 (1)）。
 
 ### r3.12 → r3.13（架构师决策 A：MetaStore 值编码与提交结果）
 
@@ -156,7 +165,7 @@
 | # | 决策 | 在本文中的落点 |
 | --- | --- | --- |
 | D1 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端 | 所有 IO 只经 `Arc<dyn object_store::ObjectStore>`，只用整对象写、范围读、列举、删除和 `PutMode::Create`（§4）；唯一可变状态是 `MetaStore` 里的表头指针（§5） |
-| D2 | HSAP（含行存点查）必须做，不再是可选能力（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.13，排期自 r3.8 起）：阶段 0 只定正式接口与测试替身，阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE + serving 缓存），阶段 2 做行列混存与列存 DelVector | 接口见 §3.7（`EngineKind`、`orientation`、`TableHandle::point_lookup`、`RowStore`）；格式、可见性与 GC 见 §6.7；排期见 §10、§11.1 |
+| D2 | HSAP（含行存点查）必须做，不再是可选能力（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.14，排期自 r3.8 起）：阶段 0 只定正式接口与测试替身，阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE + serving 缓存），阶段 2 做行列混存与列存 DelVector | 接口见 §3.7（`EngineKind`、`orientation`、`TableHandle::point_lookup`、`RowStore`）；格式、可见性与 GC 见 §6.7；排期见 §10、§11.1 |
 | D3 | databend-meta 只参考不依赖 | 快照模型参考 Databend Fuse 的文档，不引入任何 Databend crate |
 | D4 | StarRocks Tablet→Rowset→Segment 分层；列存数据文件 v0 = Parquet；阶段 0 只支持 Duplicate。主键 / Unique 表在阶段 1 以行存实现（§6.7），不走列存 Delete+Insert+DelVector。列存删除向量仍在阶段 2 预留，供阶段 2 混存表对齐两边删除可见性 | 分层按 §2 重新映射；行存见 §6.7；Manifest 中列存文件仍预留 `deletion_vector` 字段（§5.3、§6.6）；roaring 0.12 |
 | D5 | 项目经理对 Q1–Q12 的决定（2026-11-13） | 见 §11.1 |
@@ -172,7 +181,7 @@
 
 ### 1.2.1 HSAP（必做，排期已定）
 
-HSAP（含行存点查）是必做能力，不是可选项，也不再写成「先留接口、阶段 3 以后再说」。排期与格式已决策（现行稿 r3.13，项目经理确认、架构师详细结论已生效），正文见 §3.7、§6.7、§10。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
+HSAP（含行存点查）是必做能力，不是可选项，也不再写成「先留接口、阶段 3 以后再说」。排期与格式已决策（现行稿 r3.14，项目经理确认、架构师详细结论已生效），正文见 §3.7、§6.7、§10。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
 
 - **阶段 0**（单机 MVP）：只定正式可测试接口和元数据，不交付生产行存。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 升为正式接口，用内存或测试替身锁契约。catalog 持久化 `primary_key` / `orientation` / `clustering_key`。阶段 0 写入仍是 Duplicate；对尚未实现的 PK / Unique 表写入必须明确报错，不能静默当 Duplicate。`ferrolap-storage-row` 阶段 1 再创建。
 - **阶段 1**（存算分离，多节点必须配对象存储）：HSAP v1 必达。生产行存 + Unique/PK 表 + 点查（等值与批量 IN）+ 按 PK 的 UPSERT / DELETE（必达，不是次优先）+ 行存 serving 缓存。正确性来源是对象存储上的不可变文件 + 同一套 Manifest / 快照 / GC / TRUNCATE（`data_epoch` 变了返回 `Conflict`，不重试、不 rebase）。本地只有缓存，禁止把节点本地 RocksDB 或任何本地 LSM 当作系统事实来源。
@@ -188,7 +197,7 @@ HSAP（含行存点查）是必做能力，不是可选项，也不再写成「�
 
 ### 1.4 与总体方案的关系
 
-当前依据是总体方案草案 v5。总体方案 §5 只给接口与原则，并写明“文件格式、Manifest 编码、GC 细节、并发冲突处理等详见《存储层详细设计》”。本文就是该文档（现行稿 r3.13）。与总体方案一致的部分直接沿用：原则（§5.1）、快照模型与术语（§5.2）、提交顺序与崩溃语义（§5.4）、redb 只存少量可变状态（§5.5）、存储布局（§5.6）、配置项（§7.3 `[storage]`）、依赖版本（§4.2）。较早的 v3 已吸收 r2 的全部对齐意见（§12.1）；本文相对总体方案仍需回写的地方集中在 §12.2。文中部分历史互引仍写“v3 §X”，在章节号与 v5 相同处即指总体方案对应节。
+当前依据是总体方案草案 v5。总体方案 §5 只给接口与原则，并写明“文件格式、Manifest 编码、GC 细节、并发冲突处理等详见《存储层详细设计》”。本文就是该文档（现行稿 r3.14）。与总体方案一致的部分直接沿用：原则（§5.1）、快照模型与术语（§5.2）、提交顺序与崩溃语义（§5.4）、redb 只存少量可变状态（§5.5）、存储布局（§5.6）、配置项（§7.3 `[storage]`）、依赖版本（§4.2）。较早的 v3 已吸收 r2 的全部对齐意见（§12.1）；本文相对总体方案仍需回写的地方集中在 §12.2。文中部分历史互引仍写“v3 §X”，在章节号与 v5 相同处即指总体方案对应节。
 
 ## 2. 术语与分层映射
 
@@ -279,11 +288,32 @@ pub struct TableHead {
 ### 3.4 表格式接口（细化 v3 §5.3）
 
 ```rust
+#[async_trait]                                       // r3.14：因 create 改为 async
 pub trait TableFormat: Send + Sync {
     fn kind(&self) -> EngineKind;                    // Column | Row | Hybrid；取代此前草案的 FormatKind，见 §3.7
     fn capabilities(&self) -> FormatCaps;
     fn open(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<Arc<dyn TableHandle>>;
+    /// r3.14（M1 待决项 1）：用 PutMode::Create 写 Version 0 空 Snapshot（路径由 PathLayout 生成，
+    /// snapshot/00000000000000000000_<uuidv7>.json，summary 全 0），返回尚未发布的
+    /// TableHead::new(Version(0), snapshot_path, 0)。只写对象存储、不碰 MetaStore；
+    /// 批次没生效时该文件是孤儿，由 §5.7「无主表前缀」GC 回收，这里不回滚。
+    /// 每个 table.id 只调用一次（重复调用生成不同 key，只多一个孤儿，不影响正确性）。
+    /// 对象已存在 → 先读回比对字节：相同视为成功（只限 S3 条件 PUT 超时后客户端重试得到 412 / `AlreadyExists` 的情形），
+    /// 不同 → Internal（§4.4：撞名即 bug）。不映射 1062。
+    async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead>;
 }
+
+/// r3.14：纯编码函数，不做 IO。
+/// expects = [Expect(t/head/{table} = None)]
+/// writes  = [Put(t/head/{table} = encode_table_head(head))]（决策 A 紧凑 JSON，§3.6.2）
+/// 要求 version == 0、data_epoch == 0、format_version == 1，否则 Internal。
+/// catalog 按元数据 r2.7 §3.1 的顺序合成一次 write_batch（Expect c/db、Expect g/orphan/{table_id} = None、Expect c/tbn = None、head.expects、Put c/tb、Put c/tbn、head.writes），不解码表头。
+pub fn initial_head_extras(table: TableId, head: &TableHead) -> Result<CommitExtras>;
+
+/// 建表超龄检查。纯函数，从 head.snapshot_path 中的 UUIDv7 取时间戳，
+/// 以 now_ms 计算年龄，超过 max_age 返回 Conflict { retryable: true }，原因 CreateTooSlow。
+/// 由 DDL 层在 initial_head_extras 之后、CatalogStore::create_table 之前调用，随 P7 实现。
+pub fn check_create_age(head: &TableHead, now_ms: u64, max_age: Duration) -> Result<()>;
 
 pub struct FormatCaps {
     pub key_models: &'static [KeysType],             // 阶段 0：[DupKeys]；阶段 1 行存实现 PrimaryKey（UNIQUE KEY 映射到同一套，catalog 仍区分 keys_type，Q13）
@@ -439,6 +469,8 @@ Segment 的**读取**在 MVP 不单独抽象：列存直接交给 DataFusion `Pa
 
 ### 3.6 MetaStore 需要的能力与 TxnManager
 
+各 MetaStore 实现必须满足的语义见[元数据 §1.10](metadata.md#110-各实现必须一致的语义)。
+
 #### 3.6.1 条件批量写（v3 §5.5 已采纳）
 
 ```rust
@@ -451,12 +483,12 @@ pub enum MetaOp {
 async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applied | Conflict { key, actual }
 ```
 
-v3 §5.5 已按此形式定义，原来单独的 `compare_and_swap` 变成批次中的 `Expect` 项。`BatchOutcome::Conflict` 返回**第一个**不满足的 key；Committer 依靠这个 key 区分“表头冲突”（重试）与“附加条件失败”（`PreconditionFailed`，不重试），所以 redb 实现必须**按批次顺序**检查 `Expect`，Committer 把表头的 `Expect` 放在第一项（§5.5）。
+v3 §5.5 已按此形式定义，原来单独的 `compare_and_swap` 变成批次中的 `Expect` 项。`BatchOutcome::Conflict` 返回**第一个**不满足的 key；Committer 依靠这个 key 区分“表头冲突”（重试）与“附加条件失败”（`PreconditionFailed`，不重试），所以 redb 实现必须**按批次顺序**检查 `Expect`，Committer 提交批次把表头的 `Expect` 放在第一项（§5.5）。CREATE TABLE 批次按元数据 §3.1，以 `c/db` 的 `Expect` 开头。
 
 #### 3.6.2 redb 实现约束（架构师意见 5）
 
 - **同步 API**：redb 是同步库，`ferrolap-meta-local` 的每次调用在 `tokio::task::spawn_blocking` 中执行；一次 `write_batch` = 一个 `WriteTransaction`：逐项读取并比较 `Expect` → 任一不满足就 `abort` 返回 `Conflict` → 全部满足再执行写入，`Durability::Immediate` 提交。
-- **确定性编码**：`Expect` 按字节比较。规则：(1) Committer 做表头 `Expect` 时使用**第 3 步 `get` 读到的原始字节**，不把解码后的结构重新编码再比较，这是主要保证；(2) 所有会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）用固定字段顺序的 struct 编码（`serde_json::to_vec` 紧凑格式，不含 `HashMap`、浮点数；**不使用可选字段**，无值写 0 或空串；`format_version: u32 = 1` 为首字段，字段顺序固定；读到未知 `format_version` 报错，不按旧格式猜测解析，r3.13 / 架构师决策 A，与元数据 r2.6 一致）。`TxnRecord` 的 `ext` 为标准 base64 字符串、`committed` 为 `[{table, version}]`，详见元数据 r2.6 §3.6.2。v1 格式在合入 main 时冻结，之后任何线格式变更必须升 `format_version`。Snapshot / Manifest 不在此列，仍按 §5.4 保留 `#[serde(default)]`；(3) 阶段 0 用黄金字节单测加“编码 → 解码 → 编码字节不变”的往返单测（M1 前补 proptest 属性测试是代码评审的建议，不属于决策 A）。决策记录：`docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
+- **确定性编码**：`Expect` 按字节比较。规则：(1) Committer 做表头 `Expect` 时使用**第 3 步 `get` 读到的原始字节**，不把解码后的结构重新编码再比较，这是主要保证；(2) 所有会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）用固定字段顺序的 struct 编码（`serde_json::to_vec` 紧凑格式，不含 `HashMap`、浮点数；**不使用可选字段**，无值写 0 或空串；`format_version: u32 = 1` 为首字段，字段顺序固定；读到未知 `format_version` 报错，不按旧格式猜测解析，r3.13 / 架构师决策 A，与元数据 r2.7 一致）。`TxnRecord` 的 `ext` 为标准 base64 字符串、`committed` 为 `[{table, version}]`，详见元数据 r2.7 §3.6.2。v1 格式在合入 main 时冻结，之后任何线格式变更必须升 `format_version`。Snapshot / Manifest 不在此列，仍按 §5.4 保留 `#[serde(default)]`；(3) 阶段 0 用黄金字节单测加“编码 → 解码 → 编码字节不变”的往返单测（M1 前补 proptest 属性测试是代码评审的建议，不属于决策 A）。决策记录：`docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
 - **串行化**：redb 同一时刻只允许一个写事务，所有表的提交、label 预占、txn 状态更新都在 redb 内串行。每个写事务都带 fsync（`Immediate`），所以提交吞吐的上限约等于“每秒可完成的 fsync 次数”。这不影响正确性；阶段 0 的高频小写入已由 `max_files_per_table` 保护（v3 P9），提交延迟与吞吐在 M8 基准中实测，不在此给数字。为了不让长批次拖慢别人：`CommitExtras` 项数上限 `meta_batch_max_ops`（初始值 1,024），label 过期清理分批删除（每批 ≤ 1,024 键）。
 - 阶段 1 的 openraft 状态机把整个批次作为一条带前置条件的日志项确定性地应用（v3 §5.5）。
 
@@ -502,7 +534,7 @@ pub struct BeginTxn {
 
 存储侧只调用 `begin`（维护任务）、`commit_extras`、`abort`、`oldest_active_start`、`prepared_manifests`。`Committer` 本身**不依赖** `TxnManager`，只接收 `CommitExtras`，因此 `MemEngine` 与单元测试可以不带事务记录提交。
 
-### 3.7 行存与点查接口（正式接口，现行稿 r3.13）
+### 3.7 行存与点查接口（正式接口，现行稿 r3.14）
 
 此前草案中的 `FormatKind` 更名为 **`EngineKind`**，避免与列存 `SegmentFormatId`（ParquetV0 / NativeV1）混淆。二者不要并存为两套互相冲突的枚举。映射为：`FormatKind::Columnar` → `EngineKind::Column`，`FormatKind::Row` → `EngineKind::Row`，`FormatKind::Hybrid` → `EngineKind::Hybrid`。`TableFormat::kind()` 返回 `EngineKind`。表属性 `orientation` 与 `EngineKind` 一一对应，取值 `column` / `row` / `hybrid`，由 catalog 持久化。
 
@@ -566,7 +598,7 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 ### 4.1 选型（Q2 已定）
 
 - 阶段 0 后端层就是 `object_store` 0.13.x 的 `ObjectStore` trait（DataFusion 55.2 要求 `object_store ^0.13.2`），不再自定义 `ObjectStorage` trait，**不引入 opendal**。
-- 存储后端工厂（v3 §3.2）按配置 `storage.backend = local | memory | s3` 生成 `Arc<dyn ObjectStore>`，同一个实例同时交给表格式（写）和 DataFusion `RuntimeEnv`（读），两边看到的是同一套语义。
+- 存储后端工厂（v3 §3.2）按配置 `storage.backend = local | memory | s3` 生成 `Arc<dyn ObjectStore>`（**M1 只实现 `memory`**：`local` / `s3` 能解析配置，但构造时返回 `Unsupported`，消息注明「存储 S1」；M1 不启用 `object_store` 的 `fs` / `aws` feature），同一个实例同时交给表格式（写）和 DataFusion `RuntimeEnv`（读），两边看到的是同一套语义。
 - opendal 留作后续实现：需要 HDFS / OSS / COS 等 object_store 不支持的后端时，用 `object_store_opendal` 把 opendal 包成 `ObjectStore` 接入，对上层透明；适配代码届时单独建 crate（Q2 已定）。版本约束见 v3 §4.2（0.58.0 是最后一个支持 object_store 0.13 的版本）。
 
 ### 4.2 后端
@@ -627,7 +659,7 @@ put_multipart_opts → complete:
 ### 4.5 重试、超时与大文件上传
 
 - **重试**：远端后端使用 object_store 自带的 `RetryConfig`（0.13.2 默认最多重试 10 次、总时长 3 分钟，带退避；对响应体中含 `InternalError` / `SlowDown` 的错误也会重试）和 `ClientOptions` 超时。本地后端不重试 IO 错误。
-- **`Create` 的重试陷阱**：第一次请求实际已成功但响应丢失时，重试会得到 `AlreadyExists`。Snapshot 文件名本身含 UUIDv7，所以遇到 `AlreadyExists` 时读回文件、比较内容中的 `snapshot_id`，相同即视为成功。
+- **`Create` 的重试陷阱**：第一次请求实际已成功但响应丢失时，重试会得到 `AlreadyExists`。Snapshot 文件名本身含 UUIDv7，所以遇到 `AlreadyExists` 时读回文件，与本次要写的字节整体比较，完全相同才视为成功（重试发送的是同一份字节，整体比较最严），不同即 `Internal`。同一规则也适用于 §3.4 `TableFormat::create`。
 - **大文件**：数据文件用 parquet 59 的 `AsyncArrowWriter` 直接包一个 `object_store::buffered::BufWriter`（小于缓冲阈值时单次 `put`，超过则自动走 `put_multipart`）。parquet 59.2 中的 `ParquetObjectWriter` 已标记为 deprecated，其说明要求改为直接传 `BufWriter`（arrow-rs issue #10308），所以不用它。流式写出，不在内存中拼完整文件。S3 分片下限为 5 MiB、单对象最多 10,000 片；`BufWriter` 默认容量与分片大小的取值在 S3 冒烟测试中确认，本文不预设。
 - **未完成的 multipart**：进程崩溃会在 S3 上留下未完成的分片（不可见但计费），阶段 3 部署文档要求配置 `AbortIncompleteMultipartUpload` 生命周期规则；本地后端的残留 `#<n>` 文件由 GC 清理。
 
@@ -727,6 +759,7 @@ pub struct DataFileEntry {
     pub path: String,
     pub format: SegmentFormatId,               // 列存：ParquetV0，v1 推出后按此分派（v3 §5.6）；行存：RowSegmentV0 / PkIndexV0，见 §6.7
     pub bucket_id: BucketId,
+    pub bucket_scheme_version: u32,            // r3.14：必填，不加 serde(default)；阶段 0 = BUCKET_SCHEME_V1。缺失即报错
     pub partition_id: Option<PartitionId>,     // MVP 恒为 None（默认分区）
     pub num_rows: u64,
     pub file_size: u64,
@@ -772,13 +805,15 @@ pub struct TableSummary {
 
 ### 5.4 P3 结论：Manifest / Snapshot 编码用 JSON
 
-**结论**：阶段 0 用 `serde_json`，文件扩展名 `.json`，每个文件带 `format_version`；读取时按扩展名和 `format_version` 分派，新字段一律 `#[serde(default)]`，读者忽略未知字段，保证前向兼容。暂不压缩。
+**结论**：阶段 0 用 `serde_json`，文件扩展名 `.json`，每个文件带 `format_version`；读取时按扩展名和 `format_version` 分派，与版本无关的新字段（`properties`、`kind`、`deletion_vector`、`ndv_sketch` 等）一律 `#[serde(default)]`，读者忽略未知字段，保证前向兼容；`DataFileEntry.bucket_scheme_version`（r3.14）是例外：必填，缺失即报错，阶段 0 写 `BUCKET_SCHEME_V1`。暂不压缩。
 
 **格式版本（r3.13，决策 A 的边界）**：`format_version` 对 Snapshot 和 Manifest 都是必填字段，不用 `serde(default)` 补默认值；只有与版本无关的字段（`properties`、`kind`、`deletion_vector`、`ndv_sketch`）可以 `serde(default)`。Snapshot 与 Manifest 各自定义版本常量，Manifest 单独用 `MANIFEST_FORMAT_VERSION`，不复用 `SNAPSHOT_FORMAT_VERSION`。M1 的 `decode_snapshot` / `decode_manifest` 按扩展名和 `format_version` 分派，只接受 `format_version = 1`，两者各有一条“v2 被拒绝”的测试。这两类文件不做字节比较，所以不受 MetaStore 值“无可选字段”规则约束（§3.6.2）。
 
 **理由**：MVP 的规模下（单表文件数上限 `max_files_per_table = 10,000`，v3 §5.4）Manifest 和 Snapshot 都很小，JSON 的解析开销不是瓶颈，且已有快照缓存（§7），常规查询根本不读这些文件；JSON 便于人工检查、测试比对和故障排查；serde 让以后切到二进制编码（protobuf/prost 等）只需新增一种扩展名，不改数据模型。何时切换由 S3 冒烟测试和 M8 基准中的快照加载耗时决定（Q5 已定 JSON）。
 
 ### 5.5 提交流程（v3 §5.4 的细化）
+
+**建表（r3.14，M1 待决项 1）**：`allocate_table_id` → 填 `TableMeta` → `TableFormat::create`（写 Version 0 空 Snapshot，返回未发布表头）→ `initial_head_extras`（`Expect(t/head/{table} = None)` + `Put` 表头）→ `check_create_age`（由 DDL 层调用，超龄返回 `Conflict { retryable: true }`，原因 `CreateTooSlow`）→ `CatalogStore::create_table`（入口先校验 `meta.db_id == db` 以及 head 的键和唯一一项 `Put`，再把 `Expect(c/db/{db} == Normal 原始字节)`、`Expect(g/orphan/{table_id} = None)`、`Expect(c/tbn = None)`、`head.expects`、`Put c/tb`、`Put c/tbn`、`head.writes` 按序合成一次 `write_batch`，完整顺序与错误映射见元数据 r2.7 §3.1；`g/orphan` 的 `Expect` 失败时返回 `Conflict { retryable: true }`，原因 `OrphanTombstoned`）。DDL 层处理这两种可重试冲突，从 `allocate_table_id` 重来，最多重试 3 次，仍失败返回 1105/HY000。批次生效即建表完成；不生效则 Version 0 Snapshot 成为孤儿，由 §5.7 回收。table id 不重用（元数据 r2.7 §3.1，依据 §3.6.5，前提是 `id/*` 事务用 `Durability::Immediate`），失败的 id 作废；id 跨节点不保证按时间递增。DROP 由 catalog 按键删除 `t/head/{table}`；TRUNCATE 走下文的 `CommitOp::Truncate`。
 
 ```text
 TxnManager.begin(...) → TxnHandle                          # 导入层或维护任务调用；label 在此预占（§5.8）
@@ -838,6 +873,12 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **可达集合**：`Live(R)` = R 中所有 Snapshot 引用的 Manifest，以及这些 Manifest 列出的数据文件（含列存 Segment、阶段 1 的 RowSegment 与 PkIndex）与删除向量。
 - **删除顺序**（反向引用顺序，任何时刻都不会出现“被引用的文件已删除”）：先删过期的 Snapshot 文件 → 再删不在 `Live(R)` 中的 Manifest → 最后删不在 `Live(R)` 中的数据文件（含 RowSegment、PkIndex）与删除向量。GC 只能删除“所有保留快照都不可达”的文件，并继续遵守进行中事务和 UUIDv7 宽限期。行存 Compaction 的新文件必须先进入新 Snapshot，旧文件才能回收（§6.7）。
 - **孤儿文件**：`list(db_<db>/tbl_<t>/)`（`LocalFileSystem` 会自动隐藏 `#<n>` 临时文件，因此另外用本地目录遍历清理早于宽限期的 `#<n>` 残留），不在 `Live(R)` 中、且**年龄**超过 `orphan_grace_period`（默认 1h）的对象删除。**附加保护**：GC 开始时调用 `TxnManager::oldest_active_start()`（即 `txns` 中状态为 `PREPARE` 的事务的最小 `created_at`），创建时间晚于该时刻的文件一律不删；`PREPARED` 事务（2PC，阶段 0 没有）引用的 Manifest 及其文件经 `prepared_manifests()` 显式并入 `Live(R)`（§5.8）。Compaction / Manifest 合并也登记为事务（P11），同样受此保护。
+- **无主表前缀（r3.14，元数据提议、架构师采纳）**：上面的按表 GC 从已知表和 `g/drop/` 出发，覆盖不到「建表批次未生效」留下的 `db_<db>/tbl_<t>/`（只有 Version 0 Snapshot，该 table_id 从未进入 catalog）。规则：表前缀对应的 id 不在 `c/tb`、不在 `g/drop/`（正在 DROP 的表已没有 `c/tb` 和 `t/head`，只走 DROP 的前缀删除路径，不由本规则重复处理），且前缀下最新对象的 UUIDv7 年龄超过 `orphan_grace_period`，删除整个前缀，与 DROP 后的前缀删除共用实现。不采用「create 前先登记建表意图」（多一次元数据写）。`orphan_grace_period` 必须远大于建表批次的最长耗时（即 id 已分配、批次尚未生效的窗口）。约束：
+  - **与并发建表的竞态（由 MetaStore 串行化保证）**：GC 删无主前缀前，先提交一次 `write_batch`：`Expect(c/tb/{id} = None)`、`Expect(t/head/{id} = None)`、`Expect(g/drop/{id} = None)`，并 `Put g/orphan/{table_id}`（墓碑，决策 A 编码，值为 `{format_version, tombstoned_ms, storage_prefix}`；键名见元数据 r2.7 §1.8）。批次成功才删前缀；批次失败则放弃本轮。**墓碑永久保留、不删除**：停顿的建表进程即使已通过 `create_table_max_age` 检查，也可能在墓碑删除之后才发出批次，从而重新打开竞态；墓碑条数等于建表失败次数，量很小。建表批次带 `Expect(g/orphan/{table_id} = None)`（§5.5）。两个批次先生效的一方赢，另一方必然失败，与时钟和进程停顿无关（阶段 1 存算分离下 GC 和建表可能不在同一节点）。墓碑只在发现孤儿时写，正常建表不多写元数据；删前缀中途失败或崩溃时，下一轮看到墓碑（按 `storage_prefix`）直接续删。
+  - **建表时限（快速失败）**：DDL 层在 `initial_head_extras` 之后、`CatalogStore::create_table` 之前调用 `check_create_age`（§3.4）。年龄超过 `create_table_max_age` 就返回 `Conflict { retryable: true }`（`CreateTooSlow`），按 §5.5 换新 id 重试。初始值为 `orphan_grace_period / 2`，启动检查要求它严格小于 `orphan_grace_period`。检查与提交批次之间仍可能停顿，竞态由上一条的批次串行化保证。
+  - **检查顺序**：先列举前缀并按年龄筛选候选，再读 MetaStore 确认 `c/tb`、`t/head` 与 `g/drop/` 都没有该 id，再提交墓碑批次，最后删除；读 MetaStore 失败则本轮跳过（宁可漏删）。DROP 的清理须先删前缀、再删 `g/drop/` 项；之后该 id 落入本规则，再删一次也是空操作。
+  - **id 不重用**：依赖 `allocate_table_id` 不重用（元数据 r2.7 §3.1，依据 §3.6.5，前提是 `id/*` 事务用 `Durability::Immediate`），失败的 id 作废。id 跨节点不保证按时间递增，GC 不得用 id 大小判断先后，只看对象的 UUIDv7 年龄和 MetaStore 状态。
+  - **列举成本**：只在库前缀下用 `list_with_delimiter` 取表级公共前缀（每库一次分页 LIST），与 catalog 中的 id 集合求差；只有候选前缀才列 `snapshot/` 取最新 UUIDv7。低频运行（初始值每 24 小时一轮，与按表 GC 分开限速），不进查询路径。**库无独立对象**：CREATE DATABASE 不写任何对象，`db_<db>/` 只是表前缀的父路径（对象存储上是虚拟前缀；本地后端删完表前缀后顺手清理空目录），本规则只作用于表级前缀。`g/orphandb/{db_id}` 预留，暂不启用；若以后库级写对象再启用。
 - **文件年龄用哪个时钟**（架构师意见 6）：数据文件、Manifest、Snapshot 都用 UUIDv7 命名，UUIDv7 的前 48 位是写入方生成时的本地 Unix 毫秒。GC 以**文件名中的 UUIDv7 时间戳**作为创建时间，和 `created_at`、`now` 来自同一个本地时钟（阶段 0 单进程），不受 S3/MinIO 服务端 `last_modified` 与本地时钟偏差的影响。比较时再留 `gc_clock_skew_margin`（初始值 5min）的余量：年龄 = `now − uuid_ts − margin`；保护判断为 `uuid_ts + margin ≥ oldest_active_start` 即保留。文件名解析不出 UUIDv7 的对象（如 `#<n>` 残留、人工放入的文件）退回用 `last_modified`（本地后端即本机 mtime），同样减去余量。阶段 1 多节点时各节点时钟可能不同，届时改为由元数据服务分配 `created_at`，并把余量与 NTP 偏差告警一起评估。
 - **安全规则**：读不到 `MetaStore` 或当前 Snapshot 时，本轮跳过（宁可漏删不可错删）；删除限速；S3 上批量删除走 object_store 的 `delete_stream`。
 - **TRUNCATE**：提交空 Snapshot，同时 `TableHead.data_epoch + 1`（P-c）；旧文件在快照过期后被回收。进行中的导入 / Compaction / 行存提交因 epoch 不匹配一律返回 `Conflict`，不重试、不 rebase，不会把行写回空表。**DROP TABLE**：删除 catalog 项与表头，GC 在 `snapshot_retention` 之后按前缀删除 `db_<db>/tbl_<t>/`。
@@ -990,7 +1031,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 
 ### 6.7 行存与 HSAP
 
-本节是现行稿 r3.13 的正式设计（排期与格式自 r3.8 写入），接口见 §3.7，快照 / GC / `data_epoch` 规则见 §5，排期见 §10，决策记录见 §11.1。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
+本节是现行稿 r3.14 的正式设计（排期与格式自 r3.8 写入），接口见 §3.7，快照 / GC / `data_epoch` 规则见 §5，排期见 §10，决策记录见 §11.1。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
 
 #### 6.7.1 格式选择与理由（已决策）
 
@@ -1195,8 +1236,7 @@ pub enum ScanPredicate {
 ### 9.4 扫描请求与计划
 
 ```rust
-pub struct ScanRequest {
-    pub snapshot: Arc<ResolvedSnapshot>,
+pub struct ScanRequest {                  // r3.14：去掉 snapshot，快照由 reader(ResolvedSnapshot) 绑定（§3.4、§9.2）
     pub projection: Option<Vec<ColumnId>>,
     pub predicates: Vec<ScanPredicate>,
     pub limit: Option<usize>,             // 只有在没有残余过滤时才能用于提前截断文件列表
@@ -1361,7 +1401,7 @@ pub fn build_parquet_exec(
 | P-a | Stream Load 超时 | 上限 30m，默认 10m；请求头超过上限则截到 30m 并返回警告。更长必须同时调大 `orphan_grace_period`；阶段 1 长导入 / Routine Load 再评估 |
 | P-b | 导入与维护内存初始值 | 导入三层 + 维护单独预算（r3.4，项目经理已同意），r3.5 补上 Routine Load 归属：单次默认 `load_memory_quota=512MB`（请求头可覆盖），单次上限 `load_memory_limit=10%`，用户导入合计 `load_memory_global_limit=30%`（含阶段 1 的 Routine Load，不含维护），维护 `maintenance_memory_limit=15%`，导入+维护硬顶 `non_query_memory_limit=40%`。30% 内部同步导入优先，Routine Load 只用余量。让路顺序：维护 → Routine Load → 同步导入。M6 实测后调整 |
 | NDV | 基数估计草图 | 已决策（架构师转达项目经理拍板，r3.5）：`ferrolap-stats` 用官方 `datasketches` 0.6.0（Apache-2.0，可合并 HLL，`lg_k=12`），`storage-api` 只存不透明字节，禁止 cxx 绑定和未白名单的 HLL crate。文件级草图体积策略仍可在基准中降级，不改算法 |
-| D2 / HSAP | 行存点查是否可选、排期与格式 | 已改为必做（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.13；项目经理确认，含阶段 1 UPSERT/DELETE 必达；架构师详细结论已生效）：阶段 0 只定正式接口与测试替身，不交付生产行存；阶段 1 交付 HSAP v1（`ferrolap-storage-row`、Unique/PK、`point_lookup` 等值/IN、按 PK 的 UPSERT/DELETE、serving 缓存，对象存储为事实来源）；阶段 2 交付 HSAP v2 混存与列存 DelVector。格式为自研不可变 RowSegment + PkIndex，禁止本地 RocksDB/LSM 当系统事实来源。未实现 PK/UNIQUE 表写入必须报错，按 DEP-06 在 **M2** 做用户可见验收、**M4** 在列存路径回归，**不挂在 D2 上**（D2 不是里程碑）。详见 §3.7、§6.7、§10 |
+| D2 / HSAP | 行存点查是否可选、排期与格式 | 已改为必做（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.14；项目经理确认，含阶段 1 UPSERT/DELETE 必达；架构师详细结论已生效）：阶段 0 只定正式接口与测试替身，不交付生产行存；阶段 1 交付 HSAP v1（`ferrolap-storage-row`、Unique/PK、`point_lookup` 等值/IN、按 PK 的 UPSERT/DELETE、serving 缓存，对象存储为事实来源）；阶段 2 交付 HSAP v2 混存与列存 DelVector。格式为自研不可变 RowSegment + PkIndex，禁止本地 RocksDB/LSM 当系统事实来源。未实现 PK/UNIQUE 表写入必须报错，按 DEP-06 在 **M2** 做用户可见验收、**M4** 在列存路径回归，**不挂在 D2 上**（D2 不是里程碑）。详见 §3.7、§6.7、§10 |
 | HSAP-1 | 主键表 / 主键索引 / 点查同阶段 | 三者同在阶段 1。没有主键就没有点查。列存 DelVector 仍在阶段 2，阶段 1 不提前、不复用其格式 |
 | HSAP-2 | Hybrid 不是默认形态 | 系统默认仍是 `orientation=column` 的 Duplicate 列存。阶段 1 带 `PRIMARY KEY` 或 `UNIQUE KEY` 的表默认 `orientation=row`（也可显式指定）。`hybrid` 只在阶段 2 提供，必须显式声明，不得成为建表默认值 |
 | HSAP-8 | UNIQUE KEY 映射（总体方案 Q13 / 产品经理 Q6） | 阶段 1 映射到同一套主键实现，不另做独立 Unique 模型，也不提供 Merge-on-Read Unique。两种建表语法都接受；catalog 保留用户写下的 `keys_type`，存储共用 `ferrolap-storage-row`、主键索引、`point_lookup` 与按键 UPSERT / DELETE。`UNIQUE KEY (cols)` 的列即表的键。仅有 UNIQUE KEY、无 PRIMARY KEY 的表同样默认 `orientation=row`。二级 UNIQUE、一张表多个 UNIQUE 索引阶段 1 明确报错。不做 `REPLACE` / `REPLACE_IF_NOT_NULL`，只做全行 UPSERT |
@@ -1403,7 +1443,7 @@ pub fn build_parquet_exec(
 
 ### 12.2 仍需总体方案修改的条目
 
-当前总体方案已是草案 v5，并已改引存储设计 r3.13（PR #7 起；此前为 r3.12）。下表早期按 v3 列出；第 9 条已关闭。其余条目若 v5 已吸收，以 v5 正文为准，不必倒退。
+当前总体方案已是草案 v5，并已改引存储设计 r3.14（此前为 r3.13、r3.12）。下表早期按 v3 列出；第 9 条已关闭。其余条目若 v5 已吸收，以 v5 正文为准，不必倒退。
 
 | # | v3 现状 | 本设计（r3） | 建议 v3 怎么改 |
 | --- | --- | --- | --- |
