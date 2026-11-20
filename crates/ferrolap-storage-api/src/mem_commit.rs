@@ -17,10 +17,18 @@ use crate::{
     table_head_expect_from_get,
 };
 
-const MAX_RETRIES: u32 = 10;
+pub(super) const MAX_RETRIES: u32 = 10;
 pub(super) const MAX_FILES: u32 = 10_000;
 
 /// Publishes MemEngine snapshots through conditional metadata batches.
+///
+/// Share the metadata and object stores with the table handles. With in-memory
+/// stores, the new snapshot and metadata extras become visible together within
+/// the process when the batch applies.
+///
+/// Head CAS conflicts in the same data epoch can retry against the latest
+/// snapshot, up to ten retries. An epoch change ends the commit with a
+/// nonretryable conflict. A failed extra precondition is returned to the caller.
 pub struct MemCommitter {
     meta: Arc<dyn MetaStore>,
     store: Arc<dyn ObjectStore>,
@@ -41,7 +49,9 @@ fn meta_error(error: MetaError) -> Error {
         MetaError::Unavailable => Error::backend_transient(message),
         MetaError::TooLarge { .. } => Error::new(ErrorKind::ResourceExhausted, message),
         MetaError::Unsupported(_) => Error::unsupported(message),
-        _ => Error::internal(message),
+        MetaError::LeaseNotFound(_) | MetaError::OutcomeUnknown | MetaError::Internal(_) => {
+            Error::internal(message)
+        }
     }
 }
 
@@ -50,14 +60,16 @@ pub(super) async fn read_head(meta: &dyn MetaStore, table: TableId) -> Result<(B
         .get(table_head_key(table).as_slice(), ReadOptions::default())
         .await
         .map_err(meta_error)?
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::TableNotFound,
-                format!("table {} has no head", table.0),
-            )
-        })?;
+        .ok_or_else(|| missing_head(table))?;
     let head = decode_table_head(&raw)?;
     Ok((raw, head))
+}
+
+fn missing_head(table: TableId) -> Error {
+    Error::new(
+        ErrorKind::TableNotFound,
+        format!("table {} has no head", table.0),
+    )
 }
 
 pub(super) async fn get_object(store: &dyn ObjectStore, path: &str) -> Result<Bytes> {
@@ -163,10 +175,7 @@ impl Committer for MemCommitter {
             if head.data_epoch != pending.expected_data_epoch {
                 return Err(Error::conflict("data_epoch changed since writer bind"));
             }
-            if pending.base_version > head.version
-                || (matches!(pending.op, CommitOp::Truncate)
-                    && pending.base_version != head.version)
-            {
+            if pending.base_version > head.version {
                 return Err(Error::conflict(
                     "commit base version is incompatible with the current head",
                 ));
@@ -316,6 +325,12 @@ impl Committer for MemCommitter {
                         key: failed,
                         actual,
                     });
+                }
+                BatchOutcome::Conflict { actual, .. } if retries == MAX_RETRIES => {
+                    let raw = actual.ok_or_else(|| missing_head(table))?;
+                    if decode_table_head(&raw)?.data_epoch != pending.expected_data_epoch {
+                        return Err(Error::conflict("data_epoch changed since writer bind"));
+                    }
                 }
                 BatchOutcome::Conflict { .. } => {}
             }

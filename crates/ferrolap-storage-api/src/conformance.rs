@@ -398,4 +398,4 @@ fn committed(outcome: CommitOutcome) -> CommitResult {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

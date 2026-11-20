@@ -139,19 +139,21 @@ mod tests {
     use arrow::array::{Array, Int64Array};
     use arrow::datatypes::DataType;
     use ferrolap_catalog::{
-        CatalogStore, ColumnMeta, KeysType, MemMetaStore, MetaCatalogStore, Orientation, TableMeta,
+        BatchOutcome, CatalogStore, ColumnMeta, KeysType, MemMetaStore, MetaCatalogStore, MetaOp,
+        MetaStore, Orientation, TableMeta, table_head_key,
     };
     use ferrolap_common::{ColumnId, ErrorKind, TxnId};
     use ferrolap_types::LogicalType;
     use object_store::memory::InMemory;
 
     use super::*;
+    use crate::conformance::tests::CommitGate;
     use crate::mem::encode_batches;
-    use crate::mem_commit::{put_object, read_head};
+    use crate::mem_commit::{MAX_RETRIES, put_object, read_head};
     use crate::{
         CommitExtras, CommitOp, CommitOutcome, Committer, DataFileEntry, MANIFEST_FORMAT_VERSION,
         Manifest, ManifestOrigin, ManifestRef, MemCommitter, MemEngine, PendingCommit, TableFormat,
-        TableHead, WriteStats, encode_manifest, initial_head_extras, new_file_id,
+        TableHandle, TableHead, WriteStats, encode_manifest, initial_head_extras, new_file_id,
         prefix_from_snapshot_path,
     };
 
@@ -270,47 +272,58 @@ mod tests {
         }
     }
 
+    async fn create_hsap_table(
+        store: &Arc<dyn ObjectStore>,
+        meta: Arc<MemMetaStore>,
+        orientation: Orientation,
+    ) -> (TableMeta, TableHead, Arc<dyn TableHandle>) {
+        let catalog = MetaCatalogStore::new(meta);
+        let db = catalog.create_database("db").await.unwrap();
+        let table_id = catalog.allocate_table_id().await.unwrap();
+        let mut table = TableMeta::duplicate_column(
+            table_id,
+            db,
+            "t",
+            ["id", "value"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| ColumnMeta {
+                    id: ColumnId(i as u64 + 1),
+                    name: name.to_owned(),
+                    logical_type: LogicalType::BigInt,
+                    nullable: false,
+                })
+                .collect(),
+        );
+        table.keys_type = KeysType::PrimaryKeys;
+        table.orientation = orientation;
+        table.primary_key = vec![ColumnId(1)];
+        let engine = match orientation {
+            Orientation::Row => MemEngine::row(store.clone()),
+            Orientation::Hybrid => MemEngine::hybrid(store.clone()),
+            Orientation::Column => unreachable!(),
+        };
+        let head = engine.create(&table, store.clone()).await.unwrap();
+        catalog
+            .create_table(
+                db,
+                table.clone(),
+                initial_head_extras(table_id, &head).unwrap(),
+            )
+            .await
+            .unwrap();
+        let handle = engine.open(&table, store.clone()).unwrap();
+        (table, head, handle)
+    }
+
     #[tokio::test]
     async fn hsap_tombstone_is_visible_only_in_new_snapshot() {
         for orientation in [Orientation::Row, Orientation::Hybrid] {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let meta = Arc::new(MemMetaStore::new());
-            let catalog = MetaCatalogStore::new(meta.clone());
-            let db = catalog.create_database("db").await.unwrap();
-            let table_id = catalog.allocate_table_id().await.unwrap();
-            let mut table = TableMeta::duplicate_column(
-                table_id,
-                db,
-                "t",
-                ["id", "value"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, name)| ColumnMeta {
-                        id: ColumnId(i as u64 + 1),
-                        name: name.to_owned(),
-                        logical_type: LogicalType::BigInt,
-                        nullable: false,
-                    })
-                    .collect(),
-            );
-            table.keys_type = KeysType::PrimaryKeys;
-            table.orientation = orientation;
-            table.primary_key = vec![ColumnId(1)];
-            let engine = match orientation {
-                Orientation::Row => MemEngine::row(store.clone()),
-                Orientation::Hybrid => MemEngine::hybrid(store.clone()),
-                Orientation::Column => unreachable!(),
-            };
-            let mut head = engine.create(&table, store.clone()).await.unwrap();
-            catalog
-                .create_table(
-                    db,
-                    table.clone(),
-                    initial_head_extras(table_id, &head).unwrap(),
-                )
-                .await
-                .unwrap();
-            let handle = engine.open(&table, store.clone()).unwrap();
+            let (table, mut head, handle) =
+                create_hsap_table(&store, meta.clone(), orientation).await;
+            let table_id = table.id;
             let committer = MemCommitter::new(meta.clone(), store.clone());
             let mut snapshots = vec![handle.load_snapshot(&head).await.unwrap()];
             for (txn, value) in [(1, Some(10)), (2, Some(20)), (3, None)] {
@@ -361,5 +374,93 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), &ErrorKind::Internal);
         }
+    }
+
+    #[tokio::test]
+    async fn hsap_truncate_at_final_cas_is_not_retryable() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (gate, mut attempts) = CommitGate::controlled();
+        let gate = Arc::new(gate);
+        let meta = &gate.store;
+        let (table, head, handle) = create_hsap_table(&store, meta.clone(), Orientation::Row).await;
+        let committer = MemCommitter::new(meta.clone(), store.clone());
+        let initial = stage_delta(store.as_ref(), &table, &head, TxnId(1), Some(10)).await;
+        assert!(matches!(
+            committer
+                .commit(table.id, initial, CommitExtras::default())
+                .await
+                .unwrap(),
+            CommitOutcome::Committed(_)
+        ));
+        let (raw, head) = read_head(meta.as_ref(), table.id).await.unwrap();
+        let before = handle.load_snapshot(&head).await.unwrap();
+        let reader = handle.reader(before.clone()).unwrap();
+        let keys = batch(&[7]);
+        let (_, found) = reader
+            .point_lookup()
+            .unwrap()
+            .lookup(&keys, &before, &[1])
+            .await
+            .unwrap();
+        assert!(found.value(0));
+
+        let pending = stage_delta(store.as_ref(), &table, &head, TxnId(2), Some(20)).await;
+        let truncate = PendingCommit {
+            txn: TxnId(3),
+            op: CommitOp::Truncate,
+            stats: WriteStats::default(),
+            ..pending.clone()
+        };
+        let gated_committer = MemCommitter::new(gate.clone(), store.clone());
+        let (result, truncated) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                gated_committer.commit(table.id, pending, CommitExtras::default()),
+                async {
+                    let mut raw = raw.to_vec();
+                    for _ in 0..MAX_RETRIES {
+                        let resume = attempts.recv().await.unwrap();
+                        // Change the expected bytes while keeping the same head and epoch.
+                        raw.push(b' ');
+                        assert!(matches!(
+                            meta.write_batch(vec![MetaOp::Put {
+                                key: table_head_key(table.id),
+                                value: raw.clone().into(),
+                            }])
+                            .await
+                            .unwrap(),
+                            BatchOutcome::Applied { .. }
+                        ));
+                        resume.send(()).unwrap();
+                    }
+                    let resume = attempts.recv().await.unwrap();
+                    let truncated = committer
+                        .commit(table.id, truncate, CommitExtras::default())
+                        .await
+                        .unwrap();
+                    resume.send(()).unwrap();
+                    truncated
+                }
+            )
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Conflict);
+        assert!(!error.retryable());
+        let CommitOutcome::Committed(truncated) = truncated else {
+            panic!("TRUNCATE did not commit");
+        };
+        let (_, current) = read_head(meta.as_ref(), table.id).await.unwrap();
+        assert_eq!(current.data_epoch, head.data_epoch + 1);
+        assert_eq!(current.snapshot_path, truncated.snapshot_path);
+        let snapshot = handle.load_snapshot(&current).await.unwrap();
+        let reader = handle.reader(snapshot.clone()).unwrap();
+        let (_, found) = reader
+            .point_lookup()
+            .unwrap()
+            .lookup(&keys, &snapshot, &[1])
+            .await
+            .unwrap();
+        assert!(!found.value(0));
     }
 }
