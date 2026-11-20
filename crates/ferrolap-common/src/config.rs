@@ -51,12 +51,28 @@ pub struct HttpConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct StorageConfig {
+    /// Object-store backend. Defaults to memory when omitted.
+    #[serde(default)]
+    pub backend: StorageBackend,
     #[serde(default = "default_orphan_grace_period")]
     pub orphan_grace_period: String,
     #[serde(default = "default_txn_timeout")]
     pub txn_timeout: String,
     #[serde(default = "default_skew")]
     pub gc_clock_skew_margin: String,
+}
+
+/// Backend selected by `storage.backend`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageBackend {
+    /// Local filesystem backend scheduled for storage S1.
+    Local,
+    /// In-process backend used in M1. All objects are lost when the process exits.
+    #[default]
+    Memory,
+    /// S3 backend scheduled for storage S1.
+    S3,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -123,6 +139,7 @@ impl Default for HttpConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
+            backend: StorageBackend::default(),
             orphan_grace_period: default_orphan_grace_period(),
             txn_timeout: default_txn_timeout(),
             gc_clock_skew_margin: default_skew(),
@@ -368,6 +385,24 @@ mod tests {
     fn invalid_toml_is_invalid_argument() {
         let err = Config::load_str("server = [").unwrap_err();
         assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn omitted_storage_backend_defaults_to_memory() {
+        for input in ["", "[storage]\ntxn_timeout = \"25m\""] {
+            assert_eq!(
+                Config::load_str(input).unwrap().storage.backend,
+                StorageBackend::Memory
+            );
+        }
+        assert_eq!(Config::default().storage.backend, StorageBackend::Memory);
+    }
+
+    #[test]
+    fn unknown_storage_backend_is_invalid_argument() {
+        let err = Config::load_str("[storage]\nbackend = \"unknown\"").unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("unknown"));
     }
 
     #[test]
