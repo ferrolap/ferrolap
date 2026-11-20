@@ -43,7 +43,7 @@
 - §3.6.2：MetaStore 中会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）不使用可选字段，无值写 0 或空串；紧凑 JSON，`format_version: u32 = 1` 为首字段，字段顺序固定，遇到未知版本报错（与元数据 r2.6 一致）。Snapshot / Manifest 不受此约束，仍保留 `#[serde(default)]` 前向兼容（§5.4）；M1 前补 `MANIFEST_FORMAT_VERSION` 常量与 v2 拒绝测试。
 - §3.3 / §3.4：`Version` 定义位置改为 `ferrolap-common`；`CommitResult` 增加 `table: TableId`。
 - §3.6.3：`TxnManager::on_committed` 改为接收 `&CommittedVersion { table, version, snapshot_path }`（定义在 `ferrolap-catalog`，`ferrolap-storage-api` 提供 `From<&CommitResult>`），`ferrolap-catalog` 因此不依赖 `storage-api`。
-- PR #7 评审后补充：§5.4 正文写明 `MANIFEST_FORMAT_VERSION` 单独定义、M1 的 `decode_snapshot` / `decode_manifest` 只接受 1 并各有 v2 被拒绝测试；表头指针各处写全四个字段（`format_version` + 三个状态字段）；`TableHead` 不直接 derive serde，只经专用 codec；`point_lookup` 的快照不一致返回 Internal 写入 §3.4；测试要求改为黄金字节 + 往返单测（阶段 0）、M1 前补 proptest；决策记录见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
+- PR #7 评审后补充：§5.4 正文写明 `MANIFEST_FORMAT_VERSION` 单独定义、M1 的 `decode_snapshot` / `decode_manifest` 只接受 1 并各有 v2 被拒绝测试；表头指针各处写全四个字段（`format_version` + 三个状态字段）；`TableHead` 不直接 derive serde，只经专用 codec；`point_lookup` 的快照不一致返回 Internal 写入 §3.4；测试要求改为黄金字节 + 往返单测（阶段 0；M1 前补 proptest 是代码评审的建议，不属于决策 A）；决策记录见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
 - §1.2.1、§6.7 开头、§11.2：`storage-hsap-draft.md` 已被本文取代，不在仓库中；仍开放的行存实现细节改指本文 §6.7。
 
 ### r3.11 → r3.12（DEP-06 里程碑映射：S0 / 未实现写入报错）
@@ -69,7 +69,7 @@
 ### r3.8 → r3.9（关闭元数据 §3.10.4 的两点）
 
 
-- **唯一索引根挂在 Snapshot 上，不挂在表头。** `TableHead` 保持 `{version, snapshot_path, data_epoch}`，不加 `unique_index_root`。索引根就是该 Snapshot 中 `ManifestKind::PkIndex` 的 Manifest 列表（一份 base，外加若干 delta）。新根随新 Snapshot 一起发布，线性化点仍是表头 CAS 所在的同一个 `write_batch`。
+- **唯一索引根挂在 Snapshot 上，不挂在表头。** `TableHead` 的表状态保持 `{version, snapshot_path, data_epoch}`，不加 `unique_index_root`。索引根就是该 Snapshot 中 `ManifestKind::PkIndex` 的 Manifest 列表（一份 base，外加若干 delta）。新根随新 Snapshot 一起发布，线性化点仍是表头 CAS 所在的同一个 `write_batch`。
 - **索引文件格式已决策**：自研不可变 `PkIndexV0`（`data/<uuidv7>.pkidx`），在树内实现，许可证 Apache-2.0。禁止 RocksDB / 任何本地 LSM 作为格式或事实来源，禁止 cxx，不得引入 BUSL / Elastic / SSPL / AGPL / GPL / LGPL。细节见 §6.7.3。
 - 元数据设计 §3.10.4 其余已在 r3.8 关闭的项一并重申：Hybrid 不是 Unique/PK 默认形态；点查进计划后短路；阶段 1 必达按 PK 的 UPSERT / DELETE。
 
@@ -456,7 +456,7 @@ v3 §5.5 已按此形式定义，原来单独的 `compare_and_swap` 变成批次
 #### 3.6.2 redb 实现约束（架构师意见 5）
 
 - **同步 API**：redb 是同步库，`ferrolap-meta-local` 的每次调用在 `tokio::task::spawn_blocking` 中执行；一次 `write_batch` = 一个 `WriteTransaction`：逐项读取并比较 `Expect` → 任一不满足就 `abort` 返回 `Conflict` → 全部满足再执行写入，`Durability::Immediate` 提交。
-- **确定性编码**：`Expect` 按字节比较。规则：(1) Committer 做表头 `Expect` 时使用**第 3 步 `get` 读到的原始字节**，不把解码后的结构重新编码再比较，这是主要保证；(2) 所有会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）用固定字段顺序的 struct 编码（`serde_json::to_vec` 紧凑格式，不含 `HashMap`、浮点数；**不使用可选字段**，无值写 0 或空串；`format_version: u32 = 1` 为首字段，字段顺序固定；读到未知 `format_version` 报错，不按旧格式猜测解析，r3.13 / 架构师决策 A，与元数据 r2.6 一致）。`TxnRecord` 的 `ext` 为标准 base64 字符串、`committed` 为 `[{table, version}]`，详见元数据 r2.6 §3.6.2。v1 格式在合入 main 时冻结，之后任何线格式变更必须升 `format_version`。Snapshot / Manifest 不在此列，仍按 §5.4 保留 `#[serde(default)]`；(3) 阶段 0 用黄金字节单测加“编码 → 解码 → 编码字节不变”的往返单测；M1 前补 proptest 属性测试。决策记录：`docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
+- **确定性编码**：`Expect` 按字节比较。规则：(1) Committer 做表头 `Expect` 时使用**第 3 步 `get` 读到的原始字节**，不把解码后的结构重新编码再比较，这是主要保证；(2) 所有会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）用固定字段顺序的 struct 编码（`serde_json::to_vec` 紧凑格式，不含 `HashMap`、浮点数；**不使用可选字段**，无值写 0 或空串；`format_version: u32 = 1` 为首字段，字段顺序固定；读到未知 `format_version` 报错，不按旧格式猜测解析，r3.13 / 架构师决策 A，与元数据 r2.6 一致）。`TxnRecord` 的 `ext` 为标准 base64 字符串、`committed` 为 `[{table, version}]`，详见元数据 r2.6 §3.6.2。v1 格式在合入 main 时冻结，之后任何线格式变更必须升 `format_version`。Snapshot / Manifest 不在此列，仍按 §5.4 保留 `#[serde(default)]`；(3) 阶段 0 用黄金字节单测加“编码 → 解码 → 编码字节不变”的往返单测（M1 前补 proptest 属性测试是代码评审的建议，不属于决策 A）。决策记录：`docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
 - **串行化**：redb 同一时刻只允许一个写事务，所有表的提交、label 预占、txn 状态更新都在 redb 内串行。每个写事务都带 fsync（`Immediate`），所以提交吞吐的上限约等于“每秒可完成的 fsync 次数”。这不影响正确性；阶段 0 的高频小写入已由 `max_files_per_table` 保护（v3 P9），提交延迟与吞吐在 M8 基准中实测，不在此给数字。为了不让长批次拖慢别人：`CommitExtras` 项数上限 `meta_batch_max_ops`（初始值 1,024），label 过期清理分批删除（每批 ≤ 1,024 键）。
 - 阶段 1 的 openraft 状态机把整个批次作为一条带前置条件的日志项确定性地应用（v3 §5.5）。
 
@@ -1023,7 +1023,7 @@ RowSegment 是按主键排序的行式不可变文件，路径为 `data/<uuidv7>
 **索引根挂在 Snapshot 上，不挂在 `TableHead` 上。**
 
 - 索引根的具体形状：当前 Snapshot 里 `kind = PkIndex` 的 Manifest 列表。列表中有一份 base，以及按 `added_in_version` 递增的若干 delta。不另做内容摘要字段；文件完整性由 `PkIndexV0` 的校验和保证。
-- `TableHead` 保持 `{version, snapshot_path, data_epoch}`，**不**增加 `unique_index_root`。发布新索引根的方式就是 CAS 表头，使 `snapshot_path` 指向包含新 PkIndex Manifest 的 Snapshot。这满足元数据“索引根与表头在同一 `write_batch` 里 `Expect` + `Put`”的要求，线性化点仍是这一个批次。
+- `TableHead` 的表状态保持 `{version, snapshot_path, data_epoch}`，**不**增加 `unique_index_root`。发布新索引根的方式就是 CAS 表头，使 `snapshot_path` 指向包含新 PkIndex Manifest 的 Snapshot。这满足元数据“索引根与表头在同一 `write_batch` 里 `Expect` + `Put`”的要求，线性化点仍是这一个批次。
 - 理由：查询按语句快照读，旧 Snapshot 必须看到旧索引，不能被表头上一个会漂移的根带走；GC 的可达集合以 Snapshot 为准，根若只挂在表头，保留快照可能丢索引文件，或反过来让已过期索引删不掉；`TRUNCATE` 提交空 Snapshot 并 `data_epoch + 1` 即可丢掉旧索引，不必再清表头字段；也避免 `snapshot_path` 与 `unique_index_root` 两个指针不一致。
 
 **索引文件不进 MetaStore**，由存储层维护，放在对象存储，并必须进入该 Snapshot 的可达集合（`ManifestKind::PkIndex`）。不得为每个 unique key 写一条 MetaStore 记录或 `Expect`。
@@ -1369,7 +1369,7 @@ pub fn build_parquet_exec(
 | HSAP-3 | 点查路径 | 必须进入执行计划，做成 PointLookup 算子（EXPLAIN、权限、语句快照、投影/残余谓词、以及以后的 Processor 迁移都需要它）。该算子执行时短路调用存储 `point_lookup`（`TableHandle` / `TableReader` 同一方法），不得再走 scan + filter，也不得从协议层绕过规划器直接调存储。带 join 或其他算子时，PointLookup 只是计划里的一个源算子。点查仍走现有 COM_QUERY，不新增协议路径。点查必须读到本会话已提交行（语句级已提交 Snapshot） |
 | HSAP-4 | 行存事务与提交 | 行存必须共用现有 `Committer` + `TxnManager`，不另起事务栈。label、Expect、data_epoch、CommitExtras、冲突重试（epoch 未变才重试并重新绑定快照）规则完全相同。TRUNCATE 使 data_epoch +1，进行中的行存提交返回 Conflict，不得 rebase |
 | HSAP-5 | 行存文件、Manifest 与 GC | 行存数据文件和主键索引文件必须进入同一 Snapshot 的可达集合。同一 Snapshot 下按 kind 分 Manifest（ColumnSegment / RowSegment / PkIndex），或 Snapshot 引用的兄弟 Manifest；TableHead 只能有一个当前 Snapshot 指针。GC 只能删除“所有保留快照都不可达”的文件，并继续遵守进行中事务和 UUIDv7 宽限期。行存 compaction 的新文件必须先进入新 Snapshot，旧文件才能回收 |
-| HSAP-6 | 唯一索引根位置（元数据 §3.10.4） | **挂在 Snapshot 上，不挂在表头。** 索引根 = Snapshot 中 `ManifestKind::PkIndex` 的 Manifest 列表（base + delta）。`TableHead` 不加 `unique_index_root`，保持 `{version, snapshot_path, data_epoch}`。新根随新 Snapshot 经表头 CAS 在同一 `write_batch` 发布 |
+| HSAP-6 | 唯一索引根位置（元数据 §3.10.4） | **挂在 Snapshot 上，不挂在表头。** 索引根 = Snapshot 中 `ManifestKind::PkIndex` 的 Manifest 列表（base + delta）。`TableHead` 不加 `unique_index_root`，表状态保持 `{version, snapshot_path, data_epoch}`。新根随新 Snapshot 经表头 CAS 在同一 `write_batch` 发布 |
 | HSAP-7 | 唯一索引文件格式（元数据 §3.10.4） | 自研不可变 `PkIndexV0`（`data/<uuidv7>.pkidx`），在树内 Apache-2.0 实现，见 §6.7.3。文件在对象存储、由存储层维护，不进 MetaStore，必须进入该 Snapshot 可达集合。禁止 RocksDB / 本地 LSM 当格式或事实来源，禁止 cxx 与非白名单许可证 |
 | P-c | 导入中途 TRUNCATE | **提交失败**，返回 `Conflict`，不把行写回空表。用 `TableHead.data_epoch` 检测（§5.5）。需要数据时在 TRUNCATE 之后重新发起导入 |
 | P-d | 2PC / `prepared_deadline`（A-10） | 放阶段 1（与 Stream Load 两阶段提交一致）。`prepared_deadline` = prepare 时刻 + 剩余 `txn_timeout`，且不超过从 begin 起算的 `stream_load_max_timeout`（30 分钟）；过期 PREPARED 由 `reap_expired` 回滚；启动宽限期仍须大于该上限 + 5 分钟。阶段 0 只保留可序列化的 `PendingCommit`，启动只清 PREPARE、保留尚未过期的 PREPARED 的接口语义 |

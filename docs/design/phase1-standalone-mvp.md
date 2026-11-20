@@ -1,8 +1,8 @@
 # Ferrolap 第一阶段技术方案：单机 MVP
 
-> **状态**：草案 v5（Draft）。以已合入的 main（`4a2d2bb`）为基准，合入 v3 及此后已确认的全部改动（存储设计 r3.13、数据接入 r6.1、查询引擎决策 D1–D15、性能基准 4 处修订、阶段 1 共享数据路线）。HSAP 已改为正式交付（项目经理 2026-11-13 拍板排期，含阶段 1 按 PK 的 UPSERT / DELETE）；Routine Load 保持阶段 1。保留 `txn_timeout` / `stream_load_max_timeout`（均 30m）和启动检查。
+> **状态**：草案 v5（Draft）。以已合入的 main（`4a2d2bb`）为基准，合入 v3 及此后已确认的全部改动（存储设计 r3.13、数据接入 r6.2、查询引擎决策 D1–D15、性能基准 4 处修订、阶段 1 共享数据路线）。HSAP 已改为正式交付（项目经理 2026-11-13 拍板排期，含阶段 1 按 PK 的 UPSERT / DELETE）；Routine Load 保持阶段 1。保留 `txn_timeout` / `stream_load_max_timeout`（均 30m）和启动检查。
 > **日期**：2026-11-13（2026-11-20 修订：决策 A，见下）
-> **修订（2026-11-20）**：按架构师决策 A（MetaStore 值用 `format_version = 1` 首字段的紧凑 JSON，决策记录 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），§5.3 的 `TableHead` 加 `format_version`（表状态仍是 `{version, snapshot_path, data_epoch}`），`TableReader::point_lookup` 改为 `Option<&dyn PointLookup>`，`CommitResult` 加 `table`；配套文档引用统一为存储 r3.13、元数据 r2.6。
+> **修订（2026-11-20）**：按架构师决策 A（MetaStore 值用 `format_version = 1` 首字段的紧凑 JSON，决策记录 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），§5.3 的 `TableHead` 加 `format_version`（表状态仍是 `{version, snapshot_path, data_epoch}`），`TableReader::point_lookup` 改为 `Option<&dyn PointLookup>`，`CommitResult` 加 `table`；配套文档引用统一为存储 r3.13、元数据 r2.6、数据接入 r6.2。
 > **许可证**：Apache-2.0
 > **上游文档**：[Ferrolap 架构选型：主流 OLAP 系统逐模块对比](../architecture/olap-architecture-comparison.md)（主参考，对比 Doris、StarRocks、Hologres、ClickHouse、Databend、DuckDB、DataFusion、Snowflake）；较早的两方版本见 [doris-vs-starrocks.md](../archive/doris-vs-starrocks.md)。本文的“单机 MVP”即对比文档路线图中的“阶段 0”。
 > **仓库现状**（2026-11-13）：仓库里已有 `README.md`、`LICENSE`（Apache-2.0）、`NOTICE`，以及 `docs/` 下的文档，没有代码。第 3 节的 workspace 布局按“在这些已有文件旁新增 `crates/` 等目录”设计。
@@ -444,7 +444,7 @@ pub enum CommitOutcome {
 }
 
 pub struct CommitResult {
-    pub table: TableId,               // r3.13：提交的表；Committer 据此生成 CommittedVersion
+    pub table: TableId,               // r3.13：提交的表；调用方经 storage-api 的 `From<&CommitResult>` 转换为 catalog 的 CommittedVersion
     pub version: Version,
     pub snapshot_path: String,
     pub base_version: Version,

@@ -1,7 +1,7 @@
 # Ferrolap 数据导入模块详细设计
 
 > **状态**：草案 r6.2（Draft），供项目经理、架构师、存储引擎工程师、元数据工程师评审
-> **日期**：2026-11-13（Asia/Shanghai，UTC+8）
+> **日期**：2026-11-13（Asia/Shanghai，UTC+8）；r6.2 于 2026-11-20 修订
 > **作者角色**：数据接入工程师
 > **许可证**：Apache-2.0
 
@@ -27,7 +27,7 @@
 
 - **总体方案（权威）**：草案 **v5**：`docs/design/phase1-standalone-mvp.md`。文中「MVP §x」均指该 v5 的对应章节（章节编号相对 v2/v3 未变）。v5 以已合入的 main（`4a2d2bb`）为基准，合入 v3 及此后已确认的全部改动。
 - **对比文档**：`docs/architecture/olap-architecture-comparison.md`（下称对比文档）。总体方案依据是草案 v5，不是 `4a2d2bb` 上的 MVP v2。
-- **存储设计 r3.13**【存储接口以它为准；现行版本】：`docs/design/storage-layer.md`（草案 **r3.13**）。S1–S12、提交流程、`data_epoch`、内存配置名、Routine Load 阶段与内存归属以 r3.13 对应章节为准（口径自 r3.7 起稳定）。r3.8 写入 HSAP 排期；r3.9 规定唯一索引根挂在 Snapshot 上、格式为自研 `PkIndexV0`；r3.10 将阶段 1 的 `UNIQUE KEY` 映射到同一套主键实现；r3.11 补充 TableSummary / `max_files_per_table` / `ADMIN COMPACT` 规则、`prepared_deadline`（A-10）、Unique 冲突 `ErrorKind::AlreadyExists` → MySQL 1062 / 23000，以及点查须读到本会话已提交行。**导入提交接口与内存规则无变化。** 本文不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 当作现行版本。
+- **存储设计 r3.13**【存储接口以它为准；现行版本】：`docs/design/storage-layer.md`（草案 **r3.13**）。S1–S12、提交流程、`data_epoch`、内存配置名、Routine Load 阶段与内存归属以 r3.13 对应章节为准（口径自 r3.7 起稳定）。r3.8 写入 HSAP 排期；r3.9 规定唯一索引根挂在 Snapshot 上、格式为自研 `PkIndexV0`；r3.10 将阶段 1 的 `UNIQUE KEY` 映射到同一套主键实现；r3.11 补充 TableSummary / `max_files_per_table` / `ADMIN COMPACT` 规则、`prepared_deadline`（A-10）、Unique 冲突 `ErrorKind::AlreadyExists` → MySQL 1062 / 23000，以及点查须读到本会话已提交行；r3.12 为 DEP-06 里程碑映射；r3.13 给 `TableHead` 加首字段 `format_version`、MetaStore 值不用可选字段（决策 A）。**导入提交接口与内存规则无变化。** 本文不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 当作现行版本。
 - **分布式与元数据设计**（M1–M7 的依据）：`docs/design/metadata.md` §1.3–1.9、§2.9、§3.6–3.8、§7.3、§11.3。
 - **参考**：`docs/glossary.md`（术语表，已确认、冻结）；`docs/test/benchmarks.md`；`dm-meta.proto`（只参考，不入库）。
 
@@ -52,7 +52,7 @@
 
 ### 0.3 约定
 
-- **【已定·项目经理 2026-11-13 决定】**：项目经理直接答复。**【已定·架构师 2026-11-13 意见 / 确认】**：架构师的意见或确认。**【已定·架构师 2026-11-13 拍板 / 项目经理转达】**：架构师已拍板，由项目经理转达（A-11）。**【已定·存储 r3.12 / 2026-11-13】**：存储设计现行版本为 r3.13，存储接口以该文件为准，**不再标「待 r3」**，也不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 当现行版。**【已定·元数据 2026-11-13】**：分布式元数据设计中对 M1–M7 的书面答复。**【已定】**：来自总体方案草案 v5 / 对比文档。**【建议】**：本文判断。**【待与 X 对齐】**：资料未定。
+- **【已定·项目经理 2026-11-13 决定】**：项目经理直接答复。**【已定·架构师 2026-11-13 意见 / 确认】**：架构师的意见或确认。**【已定·架构师 2026-11-13 拍板 / 项目经理转达】**：架构师已拍板，由项目经理转达（A-11）。**【已定·存储 r3.13】**：存储设计现行版本为 r3.13，存储接口以该文件为准，**不再标「待 r3」**，也不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 当现行版。**【已定·元数据 2026-11-13】**：分布式元数据设计中对 M1–M7 的书面答复。**【已定】**：来自总体方案草案 v5 / 对比文档。**【建议】**：本文判断。**【待与 X 对齐】**：资料未定。
 - **超时与保留期不要混淆**：导入 / 事务超时上限是 **30 分钟**（`stream_load_max_timeout` / `txn_timeout`）；**3 天**只指 label 与带 label 的事务记录的保留期。
 - 本文不改仓库、不写代码；接口只用于对齐。外部系统行为于 2026-11-13 查阅官方文档或源码，来源见第 17 节。
 
@@ -189,9 +189,9 @@
 | AC-6 | `VARCHAR(n)` **按字符计长**，utf8mb4 下最多占用 4n 字节。检查函数放在 `ferrolap-types`，sql / storage / load 共用 | 架构师 2026-11-13 确认 | §7.4、§4.4 S3、U5 |
 | AC-7 | 内存配置名与语义见 §4.5。用户导入合计 30%（含 Routine Load）、维护 15%、非查询硬顶 40%；已与存储 **r3.13** 对齐 | 架构师 2026-11-13 确认 | §4.5 |
 | AC-8 | 允许 `ferrolap-load` 依赖 datafusion，**禁止** `ferrolap-load` 依赖 `ferrolap-query`（CI 加一条检查），避免环。允许 `ferrolap-query` 依赖 `ferrolap-load`。表达式求值不经 query 转一圈：由调用方注入和查询同一份 `FunctionRegistry` / `SessionState`，load 自己把 `c=expr` 和 `where` 编成 `PhysicalExpr` | 架构师 2026-11-13 确认 | §2.2、§5.7 |
-| AC-9 | **TRUNCATE 与进行中导入冲突时，导入提交必须失败**，不能 rebase 写回空表。检测靠 `TableHead.data_epoch`。存储 r3.2 起（含 r3.12）已按此更正（P-c），**两边已对齐** | 架构师 2026-11-13 确认；存储 r3.12 | §4.3、§4.4 S10 |
+| AC-9 | **TRUNCATE 与进行中导入冲突时，导入提交必须失败**，不能 rebase 写回空表。检测靠 `TableHead.data_epoch`。存储 r3.2 起（含 r3.13）已按此更正（P-c），**两边已对齐** | 架构师 2026-11-13 确认；存储 r3.13 | §4.3、§4.4 S10 |
 | AC-10 | 2PC / PREPARED 放在阶段 1，MVP 只预留接口 | 架构师 2026-11-13 确认（与项目经理原决定 PM-2 一致） | §5.6 |
-| AC-11 | 维护任务单独预算：`maintenance_memory_limit=15%`、`non_query_memory_limit=40%`；紧张时维护先让路，不把前台导入打成 `ResourceExhausted` | 架构师 2026-11-13 确认；存储 r3.12 | §4.5 |
+| AC-11 | 维护任务单独预算：`maintenance_memory_limit=15%`、`non_query_memory_limit=40%`；紧张时维护先让路，不把前台导入打成 `ResourceExhausted` | 架构师 2026-11-13 确认；存储 r3.13 | §4.5 |
 | AC-12 | Routine Load 算进用户导入 30%，不算维护 15%，不另开档；30% 内同步导入优先，紧张时 Routine Load 先让路 | 架构师 2026-11-13 确认 | §4.5、§11.3 |
 
 ### 1.8 元数据工程师 2026-11-13（M1–M7 已定）
@@ -352,9 +352,9 @@ label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用�
 - **【已定·架构师 2026-11-13 意见】多表原子导入进路线图，阶段 2，可选**。`BeginTxn.tables` 已是 `Vec<TableId>`；r3 的 `Committer::commit` 仍是单表签名（§4.1）。MVP 只做单表提交。
 
 
-## 4. 与存储引擎的写入 / 提交接口（已对齐，存储 r3.12 / 2026-11-13）
+## 4. 与存储引擎的写入 / 提交接口（已对齐，存储 r3.13）
 
-> 基线：存储层详细设计 **r3.13**（`docs/design/storage-layer.md`）§3.4、§3.6、§5.5–§5.9、§6.1–§6.3。本节是已对齐结论（导入提交接口与内存规则自 r3.7 起稳定；r3.8～r3.12 的 HSAP / 索引根 / UNIQUE KEY 映射与 Unique 冲突码不改变本节调用约定）。内存与 Routine Load 口径见 §4.5；与元数据的键和组装见 §4.6。行存共用现有 `Committer` + `TxnManager`，不另起事务栈。Unique/PK 导入通道口径见 D5 / D13：不必另发明 HTTP API；阶段 0 报 `Unsupported`，阶段 1 走全行按键 UPSERT（冲突 1062 / 23000）。
+> 基线：存储层详细设计 **r3.13**（`docs/design/storage-layer.md`）§3.4、§3.6、§5.5–§5.9、§6.1–§6.3。本节是已对齐结论（导入提交接口与内存规则自 r3.7 起稳定；r3.8～r3.13 的 HSAP / 索引根 / UNIQUE KEY 映射与 Unique 冲突码不改变本节调用约定）。内存与 Routine Load 口径见 §4.5；与元数据的键和组装见 §4.6。行存共用现有 `Committer` + `TxnManager`，不另起事务栈。Unique/PK 导入通道口径见 D5 / D13：不必另发明 HTTP API；阶段 0 报 `Unsupported`，阶段 1 走全行按键 UPSERT（冲突 1062 / 23000）。
 
 ### 4.1 对齐后的接口（存储 r3.13 §3.4）
 
@@ -535,7 +535,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)
 
 与较早草稿曾写的「`Expect(label 不存在)`」的差别：label 在 `begin` 预占，提交时检查 `Expect(x/lbl/{db}/{label} == txn)` 与 `Expect(x/txn/{id} == PREPARE 原始字节)`。该改动已写入总体方案草案 v5。键名见 §4.6。
 
-### 4.4 S1–S12 已定结论（存储 r3.12 / 2026-11-13，详见 r3.13 §5.9）
+### 4.4 S1–S12 已定结论（存储 r3.13，详见 r3.13 §5.9）
 
 | # | 结论（存储 r3 / 2026-11-13） | 仍待确认 |
 | --- | --- | --- |
@@ -548,7 +548,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)
 | **S7** | 接受。writer 打开时预检、写入中提前失败、提交时终检；不预留配额（并发导入仍可能在提交时失败） | 无 |
 | **S8** | 导入层不重试。`commit` 会消费 `PendingCommit`；返回 `Conflict` 后应 abort，回 `Fail`，让客户端用同一个 label 重试（label 已是 ABORTED，可复用） | 无 |
 | **S9** | 接受。`CommitResult` 带 `version`、`snapshot_path`、`retries`、`lock_wait`、`commit_time`、`stats` | 无 |
-| **S10** | DROP 返回 `TableNotFound`，不重试；重建同名表 `table_id` 不同。导入中途若表被 **TRUNCATE**：`data_epoch` 已变，Committer 返回 `Conflict`（不进表头重试），导入层 abort，**不要 rebase**；需要数据时在 TRUNCATE 之后重新发起。建表 `data_epoch=0`，每次 TRUNCATE +1，writer 打开时记入 `PendingCommit.expected_data_epoch` | **已定**。架构师确认与存储 r3.2 起（含 r3.12）已对齐 |
+| **S10** | DROP 返回 `TableNotFound`，不重试；重建同名表 `table_id` 不同。导入中途若表被 **TRUNCATE**：`data_epoch` 已变，Committer 返回 `Conflict`（不进表头重试），导入层 abort，**不要 rebase**；需要数据时在 TRUNCATE 之后重新发起。建表 `data_epoch=0`，每次 TRUNCATE +1，writer 打开时记入 `PendingCommit.expected_data_epoch` | **已定**。架构师确认与存储 r3.2 起（含 r3.13）已对齐 |
 | **S11** | 接受。`CommitOp::Append { manifests: Vec<_> }`，一个 txn 可以开多个 writer，建议不超过 CPU 核数 | 无 |
 | **S12** | 接受 `expected_schema_version`、`source`、`memory_quota`，另加 `deadline`。schema 变了返回 `SchemaChanged`（归 Conflict 类） | 无。架构师 AR-1 的 `job_kind` 与 r3 的 `WriteSource` / `TxnKind` 对应关系见 §4.5 |
 | **超时上限** | 存储工程师建议 Stream Load timeout 上限先取 30m（宽限期必须比它长） | 已与项目经理决定 4（默认 10m、上限 `stream_load_max_timeout` 30m）一致，不另开待决项 |
@@ -616,40 +616,44 @@ write_batch([
 | `c/stage/`、`c/stagen/` | 见元数据 §1.8 | **接入**（`StageMeta`，凭证只存引用） | `CREATE STAGE` |
 | `g/drop/` | `g/drop/{table_id}` | 元数据 | DROP TABLE 同批 |
 
-值的外层约定（【已定·元数据 r2.6，架构师决策 A】，取代原先的「1 字节格式版本 + protobuf（prost）载荷」）：MetaStore 值一律用 serde_json 紧凑编码，`format_version: u32`（阶段 0 = 1）为首字段，字段顺序固定，没有可选字段（无值写 `0` / 空串 / 空数组，不用 `Option` / `null`），遇到未知 `format_version`（以及缺少该字段、未知键、重复键）明确报错，不按旧格式猜测。`TxnRecord` 的 `ext` 在 JSON 中是标准带填充的 base64 字符串。接入层自己定义的 `l/*`、`c/stage/` 值遵守同一套决策 A 约定。v1 格式合入 main 时冻结，之后任何线格式变更必须升 `format_version`。`Expect` 读改写时一律用读到的原始字节。详见元数据 §1.9 与 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
+值的外层约定（MetaStore 值部分为【已定·元数据 r2.6，架构师决策 A】，取代原先的「1 字节格式版本 + protobuf（prost）载荷」）：MetaStore 值一律用 serde_json 紧凑编码，`format_version: u32`（阶段 0 = 1）为首字段，字段顺序固定，没有可选字段（无值写 `0` / 空串 / 空数组，不用 `Option` / `null`），遇到未知 `format_version`（以及缺少该字段、未知键、重复键）明确报错，不按旧格式猜测。`TxnRecord` 的 `ext` 在 JSON 中是标准带填充的 base64 字符串。接入层自己定义的 `l/*`、`c/stage/` 值，决策 A 只建议沿用（由接入层决定）；**接入层 r6.2 决定遵守**，这是接入层自己的决定，不属于架构师决策 A。v1 格式合入 main 时冻结，之后任何线格式变更必须升 `format_version`。`Expect` 读改写时一律用读到的原始字节。详见元数据 §1.9 与 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
 
 #### 4.6.3 接入侧值格式与 `TxnRecord.ext` 草案（M2）
 
-`l/*` 与 `c/stage/` 的值由接入层定义（草案如下，字段可在实现前微调；编码遵守上一节的外层约定，即决策 A 的紧凑 JSON + `format_version`，不再用 protobuf）。
+`l/*` 与 `c/stage/` 的值由接入层定义（草案如下，字段可在实现前微调；编码遵守上一节的外层约定，即决策 A 的紧凑 JSON + `format_version`，不再用 protobuf）。接入自有值不用浮点数和无序 map；`max_filter_ratio` 存为整数千分比，列映射用有序数组。
 
 ```text
 RoutineLoadJob（l/rl/job）：
   job_id, db_id, name, table_id, state, epoch,
-  topic, brokers, partitions, format + 列映射,
-  strict_mode, max_filter_ratio, max_error_number,
+  topic, brokers, partitions, format + 列映射（有序数组）,
+  strict_mode, max_filter_ratio（存为整数千分比）, max_error_number,
   max_batch_interval / max_batch_rows / max_batch_size,
   secret_ref（SASL/TLS），created_at, paused_at, reason
 
 rl_progress（l/rl/prog）：next_offset, last_end_offset, updated_at
 
-CopyRecord（l/copy）：path, etag 或 (size, mtime), txn_id, loaded_at
+CopyRecord（l/copy）：path, etag, size, mtime_ms, txn_id, loaded_at   // 无 ETag 写空串，无 size / mtime 写 0
 
-StageMeta（c/stage）：stage_id, db_id?, name, kind, url, file_format, secret_ref, created_at
+StageMeta（c/stage）：stage_id, db_id（全局 Stage 写 0）, name, kind, url, file_format, secret_ref, created_at
 ```
 
 `TxnRecord` 由元数据定义；接入需要的来源信息放进 **`TxnRecord.ext`**（不透明字节，元数据不解析）。草案：
 
 ```text
-LoadTxnExt（紧凑 JSON，`format_version = 1` 为首字段，字段按下列顺序；序号只表示顺序，不是 protobuf 字段号；无值写 0 / 空串 / 空数组）
-  1  user, client_addr
-  2  http_path / statement_fingerprint
-  3  job_id, job_epoch          // Routine Load
-  4  partition_ids[] / file_count
-  5  number_total_rows, number_loaded_rows, number_filtered_rows,
-     number_unselected_rows, load_bytes
-  6  error_summary              // 前 N 条错误样本的截断文本
-  7  error_log_ref              // ErrorURL 对应的本地文件 id
-  8  warnings[]                 // 如 timeout 被截断
+LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `TxnRecord.ext` 以 RFC 4648 标准字母表、带填充的 base64 写入）
+  所有导入类型（Stream Load / COPY INTO / FILES() / Routine Load）共用同一组字段，全部必有，
+  JSON 键按下列顺序固定输出；不适用的字段写空串 / 0 / 空数组，不省略键：
+   1  format_version               // 首字段，阶段 0 = 1
+   2  user, client_addr
+   3  http_path, statement_fingerprint   // 不适用写空串
+   4  job_id, job_epoch            // Routine Load；其他类型写 0
+   5  partition_ids[]              // 可为空数组
+   6  file_count                   // 可为 0
+   7  number_total_rows, number_loaded_rows, number_filtered_rows,
+      number_unselected_rows, load_bytes
+   8  error_summary                // 前 N 条错误样本的截断文本（合计 ≤ 4 KiB）
+   9  error_log_ref                // ErrorURL 对应的本地文件 id；无写空串
+  10  warnings[]                   // 如 timeout 被截断；可为空数组
 ```
 
 `begin` 时写入当时已有的字段；提交或 abort 时可通过后续批次更新 `ext` 中的统计与错误摘要（具体是否允许终态前更新 `ext`，实现时与元数据工程师按「终态记录不可再变」对齐：建议在进入 VISIBLE/ABORTED 的那一次提交/abort 批次里一次写完）。
@@ -664,7 +668,7 @@ LoadTxnExt（紧凑 JSON，`format_version = 1` 为首字段，字段按下列�
 
 一条日志项 = 一个 `write_batch`。上限：编码后 **1 MiB**、**1024** 个操作（与存储 `meta_batch_max_ops` 及元数据 §11.3 更正一致；元数据 §1.7 表里曾写初值 1,000）。超限在进入 Raft 之前返回 `TooLarge`，整批不生效。**接入层用 `MetaStore::limits()` 动态切分，不要写死常量。**
 
-一次表提交基础开销约 7 个操作、2 KiB 以内。据此：Routine Load 一次提交大约最多 **490** 个 Kafka 分区；COPY INTO 单事务建议 **≤ 400** 个文件（见 §11.3、§10.3、I6/I7）。
+一次表提交基础开销约 7 个操作、约 2–4 KiB（JSON 编码，TxnRecord 含 base64 ext，Expect 与 Put 各一份；ext 中 error_summary 截断至 ≤ 4 KiB）。Routine Load 约 490 个分区、COPY INTO ≤ 400 个文件均受操作数约束，按 JSON 估算字节分别约 130 KiB / 600 KiB，低于 1 MiB，数值不变。据此：Routine Load 一次提交大约最多 **490** 个 Kafka 分区；COPY INTO 单事务建议 **≤ 400** 个文件（见 §11.3、§10.3、I6/I7）。
 
 #### 4.6.6 DROP 级联（M7）
 
@@ -944,7 +948,7 @@ MinIO 上的 Parquet/CSV 批量导入行数一致；凭证经 Secret 与 IAM/默
 | 外部 Stage | 用户的 S3/GCS/Azure/本地路径 + 凭证 + 默认文件格式 | catalog 中只存 URL、格式选项和 **Secret 引用**（AR-3） |
 | 用户 Stage（`@~`） | 每个用户一个内部 Stage | 更后 |
 
-catalog 新对象：键与类型由元数据 `CatalogStore` / `MetaKeys` 提供（`c/stage/`、`c/stagen/`，§4.6.2）；值格式由接入定义。草案：`StageMeta { stage_id, db_id?, name, kind, url, file_format, secret_ref, created_at }`（M2 / M6 已定）。
+catalog 新对象：键与类型由元数据 `CatalogStore` / `MetaKeys` 提供（`c/stage/`、`c/stagen/`，§4.6.2）；值格式由接入定义。草案：`StageMeta { stage_id, db_id（全局 Stage 写 0）, name, kind, url, file_format, secret_ref, created_at }`（M2 / M6 已定）。
 
 ### 10.2 语法（草案，参考 Databend / Snowflake）
 
@@ -964,7 +968,7 @@ COPY INTO t FROM @my_stage[/path]
 
 ### 10.3 去重（COPY INTO 的幂等）
 
-- 每张表维护已加载文件记录：键为 `l/copy/{table_id}/{stage_id}/{path_hash}`，值为接入定义的 `CopyRecord { path, etag 或 (size, mtime), txn_id, loaded_at }`（§4.6.3），放在 `MetaStore`，保留期可配置，经 `l/copyexp/` 清理。
+- 每张表维护已加载文件记录：键为 `l/copy/{table_id}/{stage_id}/{path_hash}`，值为接入定义的 `CopyRecord { path, etag, size, mtime_ms, txn_id, loaded_at }（无 ETag 写空串，无 size / mtime 写 0）`（§4.6.3），放在 `MetaStore`，保留期可配置，经 `l/copyexp/` 清理。
 - **与数据在同一个提交批次写入**（接入 extras 并入 `CommitExtras`，§4.6.1），否则崩溃后会重复加载或漏记。
 - 一条 `COPY INTO` = 一个事务 = 一次快照提交。按 M6 批次上限，单事务建议 **≤ 400 个文件**，超出则切成多个事务。同名不同 ETag 视为新文件。
 
@@ -1161,19 +1165,19 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | S1–S12（除下述已改定者） | 见 §4.4；存储接口以 **r3.13** 为准 | 存储 r3 起逐次修订，现行 r3.13 |
 | S3 VARCHAR 计长 | 按 utf8mb4 **字符**计长（最多 4n 字节）；检查函数放 `ferrolap-types` | 架构师确认；存储 r3.2 起一致 |
 | S4 / 内存口径 | 见 §4.5 | 架构师确认；已与存储 **r3.13** 对齐（口径自 r3.7 起稳定） |
-| S10 TRUNCATE | 导入中途 TRUNCATE 返回 `Conflict`，不进表头重试、不 rebase；靠 `data_epoch` 检测。DROP 仍为 `TableNotFound` | 架构师确认与存储 r3.2 起（含 r3.12）已对齐（P-c） |
-| 维护内存与 Routine Load 内存 | 维护不计入 30%；Routine Load 算进 30%，不算 15%；让路顺序见 §4.5 | 架构师确认；存储 r3.5 / r3.7 写入，r3.12 保持 |
+| S10 TRUNCATE | 导入中途 TRUNCATE 返回 `Conflict`，不进表头重试、不 rebase；靠 `data_epoch` 检测。DROP 仍为 `TableNotFound` | 架构师确认与存储 r3.2 起（含 r3.13）已对齐（P-c） |
+| 维护内存与 Routine Load 内存 | 维护不计入 30%；Routine Load 算进 30%，不算 15%；让路顺序见 §4.5 | 架构师确认；存储 r3.5 / r3.7 写入，r3.13 保持 |
 | Routine Load 里程碑 | **阶段 1**（与 FILES 读 S3、Stream Load 2PC 一起）；COPY INTO / Stage 在阶段 2。架构师曾建议改到阶段 2，现已收回 | 对比文档与项目经理原范围；架构师收回；存储 r3.7 起 |
 | A-9 | 两项 30m 超时、宽限期检查、提交前核对已写入总体方案草案 v5 | 架构师确认；现以 v5 为准 |
 | A-8 依赖方向 | `ferrolap-load` 可依赖 datafusion，禁止依赖 `ferrolap-query`（CI 检查）；query 可依赖 load | 架构师确认 |
 | AC-4 label 预占 | begin 预占；提交时 `Expect(x/lbl==txn)` + `Expect(x/txn==PREPARE)`；已写入总体方案草案 v5 | 架构师确认；现以 v5 为准 |
 | 2PC 阶段 | 阶段 1 落地，MVP 只预留接口 | 项目经理 PM-2；P-10 补接口形态与 deadline |
 | M1–M7 | 见 §4.6 | **元数据 2026-11-13** |
-| HSAP 排期与 Unique/PK 导入通道 | 必做，不是可选、也不是阶段 3 以后。阶段 0 只定接口与测试替身，对 Unique/PK 表的 Stream Load / INSERT / FILES 报 `Unsupported`；阶段 1 这些通道走全行按键 UPSERT（冲突 1062 / 23000），不必另发明 HTTP API；阶段 2 混存。r3.9 起唯一索引根挂在 Snapshot 上、格式为 `PkIndexV0`；r3.10 起 `UNIQUE KEY` 映射到同一套主键实现；r3.12 对齐 Unique 冲突码 | 总体方案 v5；查询引擎定稿；存储 r3.13；D5 / D13 |
+| HSAP 排期与 Unique/PK 导入通道 | 必做，不是可选、也不是阶段 3 以后。阶段 0 只定接口与测试替身，对 Unique/PK 表的 Stream Load / INSERT / FILES 报 `Unsupported`；阶段 1 这些通道走全行按键 UPSERT（冲突 1062 / 23000），不必另发明 HTTP API；阶段 2 混存。r3.9 起唯一索引根挂在 Snapshot 上、格式为 `PkIndexV0`；r3.10 起 `UNIQUE KEY` 映射到同一套主键实现；r3.11 对齐 Unique 冲突码 | 总体方案 v5；查询引擎定稿；存储 r3.13；D5 / D13 |
 
 ### 16.2 与存储引擎工程师（已对齐项不再列出）
 
-存储接口以 `docs/design/storage-layer.md` **草案 r3.13** 为准，不再标「待 r3」，也不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 当作现行版本。r3.11 相对此前版本补充了 TableSummary / ADMIN COMPACT / `prepared_deadline` 与 Unique 冲突 1062 / 23000，**导入提交接口与内存规则无变化**。仍开放：
+存储接口以 `docs/design/storage-layer.md` **草案 r3.13** 为准，不再标「待 r3」，也不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 当作现行版本。r3.11 相对此前版本补充了 TableSummary / ADMIN COMPACT / `prepared_deadline` 与 Unique 冲突 1062 / 23000，**导入提交接口与内存规则无变化**。仍开放：
 
 | # | 问题 | 说明 |
 | --- | --- | --- |
@@ -1209,7 +1213,7 @@ M1–M7 已全部退结，见 §4.6。实现期若文档个别用名或 `max_bat
 **总体方案（权威：草案 v5）**
 - `docs/design/phase1-standalone-mvp.md`（草案 v5）。文中「MVP §x」指该文件对应章节。
 - 对比文档：`docs/architecture/olap-architecture-comparison.md`。PR #1：https://github.com/ferrolap/ferrolap/pull/1 。总体方案依据是草案 v5，不是 `4a2d2bb` 上的 MVP v2。
-- **存储设计 r3.13**：`docs/design/storage-layer.md`。存储接口、S1–S12、内存配置名、Routine Load 阶段与 HSAP 排期以该文件为准。本文不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 当作现行版本
+- **存储设计 r3.13**：`docs/design/storage-layer.md`。存储接口、S1–S12、内存配置名、Routine Load 阶段与 HSAP 排期以该文件为准。本文不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 当作现行版本
 - **分布式与元数据设计**：`docs/design/metadata.md` §1.3–1.9、§2.9、§3.6–3.8、§7.3、§11.3（M1–M7）
 - 术语表：`docs/glossary.md`
 - `docs/test/benchmarks.md`（其中 M6 导入性能门槛为提议值，待确认，P-9）；`dm-meta.proto`（只参考，不入库）
