@@ -534,6 +534,9 @@ impl MetaStore for MemMetaStore {
         cursor: Option<ListCursor>,
         opt: ReadOptions,
     ) -> MetaResult<ListPage> {
+        // Caller-owned bytes are re-homed before locking (see `write_batch`).
+        let range = own_range(range);
+        let cursor = cursor.map(|cursor| ListCursor(own_bytes(&cursor.0)));
         let (state, now) = self.state_at_now()?;
         if limit == 0 {
             return Err(MetaError::Internal("list limit must be > 0".into()));
@@ -1253,17 +1256,17 @@ mod tests {
         }
 
         let store = Arc::new(MemMetaStore::new());
-        let owned = |data: &'static [u8]| {
+        fn owned(store: &Arc<MemMetaStore>, data: &'static [u8]) -> Bytes {
             Bytes::from_owner(Reenter {
                 data,
-                store: Arc::clone(&store),
+                store: Arc::clone(store),
             })
-        };
+        }
 
         let worker = {
             let store = Arc::clone(&store);
-            let (start, end) = (owned(b"a"), owned(b"z"));
-            let (key, value) = (owned(b"k"), owned(b"v"));
+            let (start, end) = (owned(&store, b"a"), owned(&store, b"z"));
+            let (key, value) = (owned(&store, b"k"), owned(&store, b"v"));
             std::thread::spawn(move || {
                 let mut watch = store
                     .watch(KeyRange::new(start, end), WatchStart::Now)
@@ -1285,6 +1288,23 @@ mod tests {
                     .now_or_never()
                     .unwrap()
                     .unwrap();
+                store
+                    .write_batch(vec![put("b", "1"), put("c", "2")])
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+                for cursor in [None, Some(ListCursor(owned(&store, b"b")))] {
+                    store
+                        .list(
+                            KeyRange::new(owned(&store, b"a"), owned(&store, b"z")),
+                            10,
+                            cursor,
+                            ReadOptions::default(),
+                        )
+                        .now_or_never()
+                        .unwrap()
+                        .unwrap();
+                }
                 drop(watch.next().now_or_never());
                 drop(watch);
                 store
