@@ -31,7 +31,7 @@
 | **r2.5** | 2026-11-13 23:31 | 1. 对照架构师对 r2.3 的书面复审（`docs/design/reviews/distributed-metadata-design-review-r2.3.md`）：第 2、第 3 项必须修改已在 r2.4 写入（APPEND×OVERWRITE 在 `data_epoch` 变化时 Conflict、不得 rebase；MD12 以启动检查为唯一公式）。本版按评审用语把注 1 中「TRUNCATE 之前就开始的事务」与「已提交之后的新追加」再分开写清<br>2. 按项目经理要求，正文存储引用由 r3.10 改为当时的现行 **r3.11**；正文中仍写「MVP v3」的章节引用改为 **MVP v5**（章节号自 v3 起稳定）。修订记录中的历史表述不改 |
 | **r2.6** | 2026-11-20 | 1. 按 PR #6 骨架：`TxnManager::on_committed` 的参数改为 `CommittedVersion { table, version, snapshot_path }`；`Version` 放在 `ferrolap-common`；`CommittedVersion` 定义在 `ferrolap-catalog`（`txn.rs`），`impl From<&CommitResult> for CommittedVersion` 在 `ferrolap-storage-api`（`commit.rs`）（架构师已定）；`CommitExtras` 定义在 `ferrolap-catalog`，由 `ferrolap-storage-api` 再导出（§3.6.3）<br>2. 按架构师决策 A：MetaStore 值（`TableHead`、`x/txn/`、`x/lbl/`）改为 `format_version: u32 = 1` 首字段、固定字段顺序、无可选字段的 serde_json 紧凑编码，未知版本明确报错；取代原 MD5 的「1 字节版本 + prost」（§1.9、MD5）；S19 改为已决（§7.6、§11.2）；时间戳键名为 `start_ms`；`TxnRecord.ext` 编码为标准带填充 base64 字符串，非规范填充或非零尾位一律拒绝<br>3. §3.6.2 `TxnRecord` 去掉 `Option`：`label` / `reason` 无值为空串，`finish_ms` 无值为 0；确认状态 PREPARE / PREPARED / VISIBLE / ABORTED、`owner {node_id, incarnation}`、`kind` 含 `Internal`、`committed: Vec<(TableId, Version)>`；按架构师已定与代码对齐：`TxnKind` 补 `Upsert` / `Delete` / `RowCompaction`，`owner` 的 `node_id` / `incarnation` 为 `u64`<br>4. 本版正文中的存储引用统一改为现行 **r3.13**（r2.5 及以前的修订记录保持原样；MD19 等历史归因仍写 r3.12）；随 PR #7（`docs/decision-a-metadata-r2.6-storage-r3.13`）引入，决策记录见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md` |
 | **r2.7** | 2026-11-20 | 以 main 上合入的 r2.6 为底稿，回写架构师 M1 待决项 1 的结论（架构师《M1 核心抽象实施拆分》（2026-11-20）的「待决项结论」及「待决项 1 补充」）：<br>1. §3.1 `CREATE TABLE`：新增 `CatalogStore::allocate_table_id` / `create_table` 签名、整体顺序（`allocate_table_id` → 填 `TableMeta` → `TableFormat::create` → `initial_head_extras` → `check_create_age` → `CatalogStore::create_table`）、批次顺序（第 0 项 `Expect(c/db/{db})`）、head 校验与错误映射<br>2. §3.1 / §3.6.5：`TableId` 与 `TxnId` 同样单调递增、永不复用，失败的 id 作废；它是存储「无主表前缀」GC 的前提。写明 redb 必须用 `Durability::Immediate` 提交 `id/*`<br>3. §3.1 建表与「无主表前缀」GC 的竞态：GC 先写 `g/orphan/{id}` 墓碑再删前缀，`create_table` 批次加 `Expect(g/orphan/{id} = None)`，DDL 层调用 storage-api 的 `check_create_age` 做超龄快速失败检查；失败返回 `Conflict { retryable: true }`，DDL 层换新 id 重试；§1.8 新增 `g/orphan/`、预留 `g/orphandb/`；`MemMetaStore` 只能配 memory 对象存储<br>4. §3.8 DROP DATABASE 第一批加对称的 `Expect(c/db/{db} == Normal 原始字节)`<br>5. §3.6.3 删除 `min_running_start_ms` 别名，只保留 `oldest_active_start`<br>6. `TableMeta` 的分区 / 分桶方案随 M2 的 DDL 加入（M3 持久化之前）<br>7. §1.10 明确包括 M3 redb 在内的各 MetaStore 实现都必须满足的五项语义 |
-| **r2.8** | 2026-11-20 | 按架构师决定：补充 `TableMeta.db_id` 与建表路径规则（§1.8、§3.1、§3.8）；事务查询改用 `TxnInfo`，明确 label 重复错误映射，`prepare` 签名冻结推迟到阶段 1（§3.6.3）。 |
+| **r2.8** | 2026-11-20 | 按架构师决定：补充 `TableMeta.db_id` 与建表路径规则（§1.8、§3.1；路径规则见存储 §3.4）；事务查询改用 `TxnInfo`，明确 label 重复错误映射，`prepare` 签名冻结推迟到阶段 1（§3.6.3）。 |
 
 ---
 
@@ -602,7 +602,7 @@ target(C)   = OVERWRITE 时为其 partitions（None = 全部分区），其余�
 状态名与存储 r3.15 §5.8、接入草案 §3.2 统一为 **PREPARE / PREPARED / VISIBLE / ABORTED**。
 
 ```rust
-pub struct TxnRecord {                  // x/txn/{txn_id} 的值（元数据定义）；紧凑 JSON，字段按此顺序编码（§1.9）
+pub(crate) struct TxnRecord {                  // x/txn/{txn_id} 的值（元数据定义）；紧凑 JSON，字段按此顺序编码（§1.9）
     pub format_version: u32,            // 首字段；阶段 0 = 1；未知版本解码报错
     pub txn_id: TxnId,
     pub db_id: DbId,
@@ -757,7 +757,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 
 基本原则：**ID 永不复用**（§3.6.5），所以以 `db_id` / `table_id` 为前缀的残留记录不会被新对象误认，可以安全地延迟清理；必须同步完成的只有“让名字可复用”和“阻止进行中的工作继续生效”。
 
-**DROP TABLE**（一个写批次，受 §1.7 上限）：墓碑的 `storage_prefix` 取自当前表头的 `snapshot_path` 所在表前缀。GC 以该 `storage_prefix` 为准，无需按 `db_id` 重算。
+**DROP TABLE**（一个写批次，受 §1.7 上限）：
 
 ```text
 [ Expect(c/tbn/{db}/{name} == table_id),  Delete c/tbn/..,  Delete c/tb/{t},

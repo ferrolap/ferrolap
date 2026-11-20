@@ -49,7 +49,7 @@
 - §3.4：`TableFormat` 改为 `#[async_trait]`，新增 `create(&self, table, store) -> Result<TableHead>`：用 `PutMode::Create` 写 Version 0 空 Snapshot，返回尚未发布的表头，只写对象存储、不碰 MetaStore。新增自由函数 `initial_head_extras(table, head) -> Result<CommitExtras>` 和纯函数 `check_create_age`（P7）。`TableHead` 和编解码仍留在 `storage-api`（架构师 M1 待决项 1，不下沉）。
 - §5.5：补建表顺序 `allocate_table_id` → 填 `TableMeta` → `TableFormat::create` → `initial_head_extras` → `check_create_age` → `CatalogStore::create_table`（catalog 合成一次 `write_batch`，不解码表头）；DROP 由 catalog 按键删表头；TRUNCATE 仍走 `CommitOp::Truncate`。
 - §5.3：`DataFileEntry` 新增必填 `bucket_scheme_version: u32`（阶段 0 写 `BUCKET_SCHEME_V1`），不加 `serde(default)`、不用 `Option`。
-- §5.7：新增「无主表前缀」GC，回收建表批次未生效时留下的 Version 0 Snapshot。它与并发建表的竞态由 `g/orphan/{table_id}` 墓碑批次与建表批次的 `Expect` 串行化解决（键名见元数据 r2.8 §1.8，墓碑永久保留）；建表可重试错误为 `Conflict { retryable: true }`；DDL 层用 `check_create_age` 做 `create_table_max_age` 快速失败检查。
+- §5.7：新增「无主表前缀」GC，回收建表批次未生效时留下的 Version 0 Snapshot。它与并发建表的竞态由 `g/orphan/{table_id}` 墓碑批次与建表批次的 `Expect` 串行化解决（键名见元数据 r2.7 §1.8，墓碑永久保留）；建表可重试错误为 `Conflict { retryable: true }`；DDL 层用 `check_create_age` 做 `create_table_max_age` 快速失败检查。
 - §9.4：`ScanRequest` 去掉 `snapshot`（由 `reader(ResolvedSnapshot)` 绑定），保留 `target_partitions`。
 - M1 工厂只实现 memory 后端；`DurableLocalFileSystem` 与 S3 在 S1。`MemEngine` 在 M1 经 `dyn MetaStore` 提交，用 `table_head_expect_from_get`（§3.6.2 规则 (1)）。
 
@@ -519,7 +519,7 @@ pub trait TxnManager: Send + Sync {
     /// 给 Committer 用的附加条件与写入：Expect(txns[txn] == 本 handle 持有的 PREPARE 字节)、
     /// Expect(labels[db,label] == txn)（若有）、Put(txns[txn] = VISIBLE{committed, finish_ms})
     fn commit_extras(&self, h: &TxnHandle) -> CommitExtras;
-    /// 提交成功后的内存状态更新（持久状态已在提交批次中写入）。
+    /// 提交成功后的内存状态更新（事务状态已随批次更新）。
     /// r3.13：参数为 ferrolap-catalog 的 CommittedVersion { table, version, snapshot_path }，
     /// 由 storage-api 的 `impl From<&CommitResult> for CommittedVersion` 转换，catalog 不依赖 storage-api
     fn on_committed(&self, h: TxnHandle, c: &CommittedVersion);

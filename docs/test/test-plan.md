@@ -150,7 +150,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - 由模块开发者随代码交付；测试经理对**高风险单元**给出必测清单并在 PR 评审中检查：
   - `ferrolap-types`：§6.5 类型映射全部行（含 `Dictionary` / `Utf8View` / `LargeUtf8` 编码前 cast）；不支持类型（LARGEINT、无符号整数、Decimal256、ARRAY/MAP/STRUCT）被拒。
   - `ferrolap-sql`：OLAP DDL 扩展（`DUPLICATE KEY`、`DISTRIBUTED BY HASH ... BUCKETS`、`PROPERTIES`、`COMMENT`）；§7.1 的 `Unsupported` 语法清单逐条；`MySqlPolicy` 大小写规则。
-  - `ferrolap-storage-api`：Snapshot/Manifest JSON 往返（含未知字段保留、`#[serde(default)]` 前向兼容、`format_version` 分派）；`StatValue` 序列化（Decimal 字符串、二进制统计的规范 base64（`StatValue::Bytes`、`ndv_sketch`，空草图写 `""`，非规范形式报 `Internal`））；字符串 min/max 截断 64 字节后 max 向上取整；版本号补零 20 位后字典序 = 数值序；谓词 IR 的保守语义。
+  - `ferrolap-storage-api`：Snapshot/Manifest JSON 往返（含未知字段保留、`#[serde(default)]` 前向兼容、`format_version` 分派）；`StatValue` 序列化（Decimal 字符串、二进制统计的规范 base64（`StatValue::Bytes`、`ndv_sketch`，空草图写 `""`，非规范形式报 `Internal`）））；字符串 min/max 截断 64 字节后 max 向上取整；版本号补零 20 位后字典序 = 数值序；谓词 IR 的保守语义。
   - `ferrolap-protocol-mysql`：包编解码、长度编码整数边界（250/251/2^16/2^24）、NULL = `0xFB`、值格式（§6.4）。
 - 覆盖率（**已决策** G-14 / Q-T10）：用 `cargo llvm-cov` 统计行覆盖率，`storage-api`、`storage-columnar`、`meta-local`、`protocol-mysql` 四个高风险 crate ≥ 80%，其余 ≥ 60%；M4 前只报告不阻塞，M4 起作为准出条件之一。
 
