@@ -1,13 +1,14 @@
 # Ferrolap 第一阶段技术方案：单机 MVP
 
-> **状态**：草案 v5（Draft）。以已合入的 main（`4a2d2bb`）为基准，合入 v3 及此后已确认的全部改动（存储设计 r3.14、数据接入 r6.3、查询引擎决策 D1–D15、性能基准 4 处修订、阶段 1 共享数据路线）。HSAP 已改为正式交付（项目经理 2026-11-13 拍板排期，含阶段 1 按 PK 的 UPSERT / DELETE）；Routine Load 保持阶段 1。保留 `txn_timeout` / `stream_load_max_timeout`（均 30m）和启动检查。
+> **状态**：草案 v5（Draft）。以已合入的 main（`4a2d2bb`）为基准，合入 v3 及此后已确认的全部改动（存储设计 r3.15、数据接入 r6.4、查询引擎决策 D1–D15、性能基准 4 处修订、阶段 1 共享数据路线）。HSAP 已改为正式交付（项目经理 2026-11-13 拍板排期，含阶段 1 按 PK 的 UPSERT / DELETE）；Routine Load 保持阶段 1。保留 `txn_timeout` / `stream_load_max_timeout`（均 30m）和启动检查。
 > **日期**：2026-11-13（2026-11-20 修订：决策 A，见下）
 > **修订（2026-11-20）**：按架构师决策 A（MetaStore 值用 `format_version = 1` 首字段的紧凑 JSON，决策记录 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），§5.3 的 `TableHead` 加 `format_version`（表状态仍是 `{version, snapshot_path, data_epoch}`），`TableReader::point_lookup` 改为 `Option<&dyn PointLookup>`，`CommitResult` 加 `table`；配套文档引用统一为存储 r3.13、元数据 r2.6、数据接入 r6.2。随后配套文档同步到存储 r3.14、元数据 r2.7、数据接入 r6.3（M1 待决项结论：建表顺序、`bucket_scheme_version`、`ScanRequest`；§6.6 错误映射表新增 `InvalidArgument`），本文接口代码无其他变化。
+> **修订（2026-11-20）**：按架构师决定，§5.6 同步表前缀规则，§6.6 补充 label 重复的 MySQL 错误映射。
 > **许可证**：Apache-2.0
 > **上游文档**：[Ferrolap 架构选型：主流 OLAP 系统逐模块对比](../architecture/olap-architecture-comparison.md)（主参考，对比 Doris、StarRocks、Hologres、ClickHouse、Databend、DuckDB、DataFusion、Snowflake）；较早的两方版本见 [doris-vs-starrocks.md](../archive/doris-vs-starrocks.md)。本文的“单机 MVP”即对比文档路线图中的“阶段 0”。
 > **仓库现状**（2026-11-13）：仓库里已有 `README.md`、`LICENSE`（Apache-2.0）、`NOTICE`，以及 `docs/` 下的文档，没有代码。第 3 节的 workspace 布局按“在这些已有文件旁新增 `crates/` 等目录”设计。
 >
-> **配套文档**：《存储层详细设计》r3.14（`docs/design/storage-layer.md`；O1–O10 已冻结，见其 §9.6）；《数据接入详细设计》（`docs/design/data-ingestion.md`；CommitExtras、导入内存三层配置与 crate 依赖方向以本文已决策为准）；《查询引擎详细设计》（`docs/design/query-engine.md`）；《基准测试方案》（`docs/test/benchmarks.md`）；《分布式元数据设计》（`docs/design/metadata.md`，阶段 1）；《Ferrolap 术语表》（`docs/glossary.md`）。本文 §5 的接口代码以存储设计 r3.14 §3.4 为准；与查询的扫描接口以 r3.14 §9.6 为准。两文不一致时，存储细节以存储设计为准，范围、里程碑和已决策项以本文为准。
+> **配套文档**：《存储层详细设计》r3.15（`docs/design/storage-layer.md`；O1–O10 已冻结，见其 §9.6）；《数据接入详细设计》（`docs/design/data-ingestion.md`；CommitExtras、导入内存三层配置与 crate 依赖方向以本文已决策为准）；《查询引擎详细设计》（`docs/design/query-engine.md`）；《基准测试方案》（`docs/test/benchmarks.md`）；《分布式元数据设计》（`docs/design/metadata.md`，阶段 1）；《Ferrolap 术语表》（`docs/glossary.md`）。本文 §5 的接口代码以存储设计 r3.15 §3.4 为准；与查询的扫描接口以 r3.15 §9.6 为准。两文不一致时，存储细节以存储设计为准，范围、里程碑和已决策项以本文为准。
 >
 > 文中依赖版本均于 2026-11-13 在 crates.io 核实。标“建议”的内容为判断，已决策事项见 [§10.1](#101-已决策)。
 
@@ -306,7 +307,7 @@ pub trait ProtocolFrontend: Send + Sync {
 
 ## 5. 存储层：接口与原则
 
-> 本节只给总体接口和原则。文件格式、Manifest 编码、GC 细节、并发冲突处理、缓存与 Compaction 规则等**详见《存储层详细设计》r3.14**（`docs/design/storage-layer.md`）。
+> 本节只给总体接口和原则。文件格式、Manifest 编码、GC 细节、并发冲突处理、缓存与 Compaction 规则等**详见《存储层详细设计》r3.15**（`docs/design/storage-layer.md`）。
 
 ### 5.1 原则（对比文档第 5、11 节结论）
 
@@ -341,7 +342,7 @@ Manifest（不可变）: 一次提交新增的数据文件清单 + 文件级统�
 
 ### 5.3 表格式接口（`ferrolap-storage-api`）
 
-以下代码与《存储层详细设计》r3.14 §3.4 一致（FormatCaps、`PointLookup` / `RowStore` / `MergePolicy` 等细节以存储设计为准）。`point_lookup` 在阶段 0 已是正式接口，列存实现返回 `None`（`FormatCaps.point_lookup = false`）；内存或测试替身必须实现，以锁定契约。
+以下代码与《存储层详细设计》r3.15 §3.4 一致（FormatCaps、`PointLookup` / `RowStore` / `MergePolicy` 等细节以存储设计为准）。`point_lookup` 在阶段 0 已是正式接口，列存实现返回 `None`（`FormatCaps.point_lookup = false`）；内存或测试替身必须实现，以锁定契约。
 
 ```rust
 pub trait TableFormat: Send + Sync {
@@ -376,11 +377,11 @@ pub trait TableReader: Send {
     /// 正式方法：点查能力。返回 None 等于 `FormatCaps.point_lookup = false`（阶段 0 列存）。
     /// 调用方用 `reader()` 已绑定的 snapshot 调 `PointLookup::lookup`，不得改绑；
     /// 实现发现 snapshot 与绑定的不一致（按 `snapshot_path` 比较）时返回 Internal。
-    /// 查询侧必须经由 PointLookup 计划算子在执行期调用，禁止协议层绕过规划器。（与存储 r3.14 §3.4 一致）
+    /// 查询侧必须经由 PointLookup 计划算子在执行期调用，禁止协议层绕过规划器。（与存储 r3.15 §3.4 一致）
     fn point_lookup(&self) -> Option<&dyn PointLookup> { None }
 }
 
-/// 与存储 r3.14 §3.7 对齐的点查契约。阶段 0 由替身实现并纳入接口测试。
+/// 与存储 r3.15 §3.7 对齐的点查契约。阶段 0 由替身实现并纳入接口测试。
 #[async_trait]
 pub trait PointLookup: Send + Sync {
     async fn lookup(&self, keys: &RecordBatch, snapshot: &ResolvedSnapshot, projection: &[usize])
@@ -486,15 +487,15 @@ pub struct FileChanges {
 }
 ```
 
-要点：加载 Manifest 需要 IO，所以拆成 `load_snapshot`（async）和 `reader`（同步，接收已解析的 `ResolvedSnapshot`）。一条语句中同一张表的所有扫描固定使用同一个 `ResolvedSnapshot`，这就是快照隔离读。`TableReader::plan` 负责 bucket / Manifest / 文件三级裁剪，row group、页和 Bloom 的裁剪交给 DataFusion。与查询引擎的分工及开放问题见存储设计 r3.14 §9。
+要点：加载 Manifest 需要 IO，所以拆成 `load_snapshot`（async）和 `reader`（同步，接收已解析的 `ResolvedSnapshot`）。一条语句中同一张表的所有扫描固定使用同一个 `ResolvedSnapshot`，这就是快照隔离读。`TableReader::plan` 负责 bucket / Manifest / 文件三级裁剪，row group、页和 Bloom 的裁剪交给 DataFusion。与查询引擎的分工及开放问题见存储设计 r3.15 §9。
 
 
-**与查询引擎的扫描接口（O1–O10 已冻结，存储设计 r3.14 §9.6）**：
+**与查询引擎的扫描接口（O1–O10 已冻结，存储设计 r3.15 §9.6）**：
 
 - **快照共享（O1）**：在 `ferrolap-session` 的语句上下文中按 `TableId` 缓存 `Arc<ResolvedSnapshot>`。绑定阶段每张表只 `load_snapshot` 一次，自连接和子查询复用；`StorageTableProvider` 从该上下文取快照，查询结束时释放，GC 据此解除保护。
 - **谓词 IR（O2）**：MVP 支持列与常量的比较、`IN`、`IS NULL`、`BETWEEN`，以及 `AND` / `OR`；列用 `ColumnId`。裁剪求值器放在 `ferrolap-storage-api`（三值逻辑，只排除“一定不匹配”的文件），**不依赖 DataFusion 的 `PruningPredicate`**，这强化了“`storage-api` 不得依赖 datafusion”。`ferrolap-query` 把 `Expr` 转成该 IR；完整 `Expr` 另走 `ParquetSource::with_predicate`，由 DataFusion 做 row group / 页 / Bloom 裁剪。
 - **声明与下推精度（O3 / O9 / S2 / S10）**：MVP 不声明 hash 分区，也不声明 `output_order`。文件级裁剪一律 `Inexact`，扫描之上保留 `FilterExec`。`limit` 下推以及 `COUNT(*)` / `MIN` / `MAX` 走 Snapshot/Manifest 汇总，都要求**没有残余谓词**；有 `WHERE` 时必须回退真实扫描。字符串 min/max 因截断而不精确时，该列的 min/max 下推也不可用。
-- **写入期统计（S4 / S5）**：每个 Segment（数据文件）记录 `row_count`、`size_bytes`；每列记录 `min`、`max`、`null_count`、`uncompressed_bytes`，外加可合并的 NDV 草图（**M4 写入**）。覆盖列按存储设计 r3.14 §9.6 与双方约定的**存储 Q10**（排序键 + 定长数值/日期列 + 前 32 个字符串列，表属性 `stats_columns` 可覆盖）；不要与本文已关闭的标识符 **Q10**（大小写规则）混淆。字符串 min/max 截断 64 字节，截断后 max 上取整。Snapshot 汇总在提交时增量维护；`statistics()` 从已缓存的 `ResolvedSnapshot.summary` 以 O(1) 取出。编解码与合并只放在 `ferrolap-stats`（不依赖 DataFusion）；`storage-api` 与文件元数据只存不透明字节。NDV **已决策**：采用官方 `datasketches` 0.6.0（Apache-2.0）的可合并 HLL，`lg_k` = 12（约合原方案 p = 12）。禁止 cxx 绑定与非白名单 HLL crate（§4.2、§4.4）。若 M4 基准显示 Manifest 体积不可接受，则降级为只在 Manifest / Snapshot 级保存草图。
+- **写入期统计（S4 / S5）**：每个 Segment（数据文件）记录 `row_count`、`size_bytes`；每列记录 `min`、`max`、`null_count`、`uncompressed_bytes`，外加可合并的 NDV 草图（**M4 写入**）。覆盖列按存储设计 r3.15 §9.6 与双方约定的**存储 Q10**（排序键 + 定长数值/日期列 + 前 32 个字符串列，表属性 `stats_columns` 可覆盖）；不要与本文已关闭的标识符 **Q10**（大小写规则）混淆。字符串 min/max 截断 64 字节，截断后 max 上取整。Snapshot 汇总在提交时增量维护；`statistics()` 从已缓存的 `ResolvedSnapshot.summary` 以 O(1) 取出。编解码与合并只放在 `ferrolap-stats`（不依赖 DataFusion）；`storage-api` 与文件元数据只存不透明字节。NDV **已决策**：采用官方 `datasketches` 0.6.0（Apache-2.0）的可合并 HLL，`lg_k` = 12（约合原方案 p = 12）。禁止 cxx 绑定与非白名单 HLL crate（§4.2、§4.4）。若 M4 基准显示 Manifest 体积不可接受，则降级为只在 Manifest / Snapshot 级保存草图。
 - **分桶 hash（S8）**：函数放在 `ferrolap-types`，写入与查询（含 shuffle）共用，版本化（`bucket_scheme_version`）。NULL 进入同一 bucket；字符串按 UTF-8 原始字节计算 hash，不用 locale collation。
 - **Parquet field id（O8，已定）**：从 MVP 第一批 Parquet 写入起，每个 Arrow / Parquet 字段必须带 `PARQUET_FIELD_ID_META_KEY`，值等于 `ColumnId`。DataFusion 55.2 默认按列名匹配，不打 id 的文件在 `RENAME COLUMN` 后无法按 ID 对齐。查询侧在 M7 为 `FileScanConfig` / `ParquetSource` 安装按 field id 匹配的 `PhysicalExprAdapterFactory`，缺列补 NULL。写入侧从 M4 起验收必须检查该元数据。
 - **后续阶段**：阶段 1 增加按 `FileStats` 应用 runtime filter 以跳过整个文件、`open_split` / `IoContext`，以及在按 bucket 分组且方案版本一致时声明 `Hash(分桶列)`。阶段 2 用删除向量（DelVector）做行选择。`Utf8View` 与 Parquet `pushdown_filters` 是否开启由查询侧在 QE-1 对比后决定（D14，待实测）。
@@ -566,7 +567,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 
   因为有启动清理和事务超时（P10），崩溃残留或卡住的 `PREPARE` 事务不会让“最早开始时间”一直停在过去。对比文档风险 6（旧文件累积）由此覆盖。
 - **TRUNCATE**：提交一个空 Snapshot，同时 `TableHead.data_epoch + 1`（与进行中导入的冲突见上）。**DROP TABLE**：删除 catalog 项和表头指针，文件交给 GC 延迟清理。
-- **Compaction 与 Manifest 合并**：都以 `CommitOp::Replace` 提交，走同一套第 3~6 步，并登记为进行中事务（P11）。要替换的 Manifest 如果已不在最新 Snapshot 中（例如被 TRUNCATE），本次结果放弃，产物交给 GC。**Manifest 合并默认开启**：当前 Snapshot 的 Manifest 数超过 `max_manifests` 时，把较小的若干个合并成一个，只改写元数据，不读写数据文件。**数据 Compaction（size-tiered）默认关闭**：可配置开启，也可用 `ADMIN COMPACT TABLE` 或 HTTP 接口手动触发。单次合并最多 `max_merge_count`（默认 16）个文件，已达 `target_file_size` 的文件跳过，因此单次输入不超过约 4GB。规则和参数见存储设计 r3.14 §6.5。
+- **Compaction 与 Manifest 合并**：都以 `CommitOp::Replace` 提交，走同一套第 3~6 步，并登记为进行中事务（P11）。要替换的 Manifest 如果已不在最新 Snapshot 中（例如被 TRUNCATE），本次结果放弃，产物交给 GC。**Manifest 合并默认开启**：当前 Snapshot 的 Manifest 数超过 `max_manifests` 时，把较小的若干个合并成一个，只改写元数据，不读写数据文件。**数据 Compaction（size-tiered）默认关闭**：可配置开启，也可用 `ADMIN COMPACT TABLE` 或 HTTP 接口手动触发。单次合并最多 `max_merge_count`（默认 16）个文件，已达 `target_file_size` 的文件跳过，因此单次输入不超过约 4GB。规则和参数见存储设计 r3.15 §6.5。
 - **小文件保护**：单表可见数据文件数超过 `max_files_per_table`（默认 10,000）时拒绝写入，返回 `ResourceExhausted`，并提示开启 Compaction 或改用批量导入。`writer()` 打开时预检，写入中与提交前再检查。服务端攒批写入在阶段 1 做。
 
 **本地文件系统后端的持久性要求**（已按 object_store 0.13.2 源码核实）：`LocalFileSystem` 的 `put` 先在目标目录写临时文件 `<目标名>#<n>`，再 rename 到目标名，**全程不做 fsync**。`PutMode::Create` 用 `hard_link`，是原子的 put-if-absent；`PutMode::Update` 直接返回 `NotImplemented`，所以提交点不能放在对象存储上。Ferrolap 的本地后端因此包一层 `DurableLocalFileSystem`：读、列举、删除都委托给 `LocalFileSystem`，只重写写入：
@@ -615,9 +616,10 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 └── log/
 ```
 
+- 表前缀只在建表时用 `TableMeta.db_id` 和 `id` 计算。后续沿用表头的 `snapshot_path` 和墓碑的 `storage_prefix`（存储 §3.4、§5.7）。
 - **数据文件 v0 = Parquet**（已决策）：按排序键排序后写出；开启列统计和页索引，可按表属性 `bloom_filter_columns` 开启 Bloom filter；格式版本同时写入 Parquet footer 的 key-value 和 Manifest，供 v1 推出后按版本分派读取。具体参数见存储层详细设计。
 - **删除向量（DelVector）**：Manifest 中的每个文件预留 `deletion_vector: Option<path>` 字段，阶段 2 用 roaring 0.12 实现。
-- **缓存**：阶段 0 只做元数据缓存。快照缓存是 `ResolvedSnapshot` 的 LRU，新提交直接放入；Parquet footer 和页索引用 DataFusion 自带的 `FileMetadataCache`。注意：由于 Ferrolap 自己构造 `ParquetSource`，必须显式装上 `CachedParquetFileReaderFactory`，DataFusion 默认的读取工厂不带缓存（存储设计 r3.14 §7）。文件不可变、路径唯一，缓存不需要失效机制。通用数据块缓存（foyer）在阶段 3。行存的本地 serving 缓存是阶段 1 行存引擎的一部分，不要等阶段 3 的通用块缓存。
+- **缓存**：阶段 0 只做元数据缓存。快照缓存是 `ResolvedSnapshot` 的 LRU，新提交直接放入；Parquet footer 和页索引用 DataFusion 自带的 `FileMetadataCache`。注意：由于 Ferrolap 自己构造 `ParquetSource`，必须显式装上 `CachedParquetFileReaderFactory`，DataFusion 默认的读取工厂不带缓存（存储设计 r3.15 §7）。文件不可变、路径唯一，缓存不需要失效机制。通用数据块缓存（foyer）在阶段 3。行存的本地 serving 缓存是阶段 1 行存引擎的一部分，不要等阶段 3 的通用块缓存。
 - **HSAP（正式交付，排期已拍板，见 §2.3 / §10.1 Q2）**：
   - **阶段 0（单机 MVP）**：不交付生产行存引擎。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 是正式可测试接口，由内存或测试替身锁定契约（M1 验收接口；用户可见报错见 M2）。catalog 持久化 `PRIMARY KEY` / `orientation` / `clustering_key`。阶段 0 写入仍是 Duplicate；对尚未实现的 PRIMARY KEY / UNIQUE KEY 表或 `orientation=row|hybrid` 的写入必须明确报错，不能静默当 Duplicate。`ferrolap-storage-row` 在阶段 1 创建，阶段 0 只预留目录。
   - **阶段 1（存算分离，多节点必须配对象存储）：HSAP v1 必达**。实现 `ferrolap-storage-row`。行存事实来源仍是对象存储上的不可变文件 + 元数据快照（同一套 `TableHead` / `data_epoch` / `TxnManager` / `CommitExtras` / `Committer`，不另起事务栈）；计算节点本地只做 serving 缓存，禁止把节点本地 LSM（包括 RocksDB）当作系统事实来源。**主键表、主键索引、行存点查同一阶段交付。** `TableReader::point_lookup` 支持单点等值和批量 IN。查询侧走 PointLookup 计划算子（见下）。列存 DelVector 仍在阶段 2；阶段 1 的按 PK 的 DELETE / UPSERT 用行存墓碑或“同一 Snapshot 内主键最新一行”，不复用列存 DelVector。**按 PK 的 UPSERT / DELETE 同时作为阶段 1 必达**，不降级、不推到阶段 2；只读点查不算完整 HSAP v1。`UNIQUE KEY` 映射到同一套主键实现（Q13），冲突检测在提交批次里做。热缓存下单点 PK get 应达到在线服务可用的毫秒级，具体 SLO 由性能基准工程师确定。行存自带 serving 缓存，不把阶段 3 的通用数据块缓存整体提前。格式已定为自研不可变 `RowSegment` + `PkIndexV0`（索引根挂在 Snapshot 的 `ManifestKind::PkIndex` 列表，表头不加 `unique_index_root`）；禁止本地 RocksDB / LSM 当事实来源。
@@ -694,6 +696,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 | TableNotFound | 1146 | 42S02 |
 | ColumnNotFound | 1054 | 42S22 |
 | AlreadyExists（表 / 库） | 1050 / 1007 | 42S01 / HY000 |
+| AlreadyExists（Label） | 1105 | HY000 |
 | AlreadyExists（主键 / Unique 键冲突） | 1062 | 23000 |
 | AccessDenied | 1045 | 28000 |
 | Unsupported | 1235 | 42000 |
@@ -704,6 +707,8 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 | 其他（Internal） | 1105 | HY000 |
 
 `InvalidArgument` 对应 MySQL 的 `ER_WRONG_ARGUMENTS`（1210），只用于参数 / 配置值非法；`Parse` 只用于 SQL 语法错误，不借来表示配置错误。不属于它的情形保持原类别：`[postgres] enabled=true` 为 `Unsupported`，root 空密码且监听非回环为 `AccessDenied`，读配置文件的 I/O 错误、数值溢出（合法时长单位下的数值或乘法溢出、超时上限求和溢出；非法单位优先归 `InvalidArgument`）以及 Snapshot / Manifest / TableHead 的格式解码错误为 `Internal`（M1 P1，架构师 2026-11-20 结论第 4、5 项）。
+
+重复 label 的错误消息为 `label '<label>' already used by txn <id> (<state>)`（元数据 §3.6.3，`retryable=false`）；Stream Load HTTP 按数据接入 §3.3 返回 `Label Already Exists` 及 `ExistingJobStatus`。
 
 `Conflict` 和 `ResourceExhausted` 虽然都映射到 1105，但错误信息中写明原因；Stream Load 响应的 `Status` 为 `Fail`，`Message` 给出具体原因。`Timeout` → 3024 / HY000、`Cancelled` → 1317 / 70100 已决策（存储架构 A4）。阶段 1 主键 / Unique 冲突使用独立的 `AlreadyExists`（与表/库已存在区分），映射为 1062 / 23000（`ER_DUP_ENTRY`），不得当成表头 `Conflict` 的成功重试。
 
@@ -772,7 +777,7 @@ ADMIN COMPACT TABLE t;                         -- 手动触发数据 Compaction�
 | `GET /api/health` | 存活 / 就绪检查 |
 | `GET /metrics` | Prometheus 指标：连接数、QPS、查询耗时、导入量、各表文件数和 Manifest 数、GC 与 Compaction 统计、快照缓存和 Parquet 元数据缓存命中率 |
 | `PUT /api/{db}/{table}/_stream_load` | Stream Load |
-| `POST /api/{db}/{table}/_compact` | 手动触发数据 Compaction，与 `ADMIN COMPACT TABLE` 等价；鉴权同 Stream Load；同一表已有 Compaction 在运行时不重复启动；立即返回 JSON（`Status`、`TxnId`、`Message`），不等待完成（存储 r3.14 §6.5） |
+| `POST /api/{db}/{table}/_compact` | 手动触发数据 Compaction，与 `ADMIN COMPACT TABLE` 等价；鉴权同 Stream Load；同一表已有 Compaction 在运行时不重复启动；立即返回 JSON（`Status`、`TxnId`、`Message`），不等待完成（存储 r3.15 §6.5） |
 
 Stream Load 兼容范围（导入逻辑在 `ferrolap-load`，`ferrolap-http` 只做 HTTP 适配）：
 
@@ -839,7 +844,7 @@ files_allowed_dirs = []
 enabled = false                # 后台自动数据 Compaction（size-tiered），默认关闭；可手动触发
 manifest_merge = true          # Manifest 合并（只改写元数据），默认开启
 max_manifests = 64             # 当前 Snapshot 的 Manifest 数超过该值时触发合并
-target_file_size = "256MB"     # 以下为初始值，待基准验证（存储设计 r3.14 §6.5）
+target_file_size = "256MB"     # 以下为初始值，待基准验证（存储设计 r3.15 §6.5）
 tier_base_size = "16MB"
 tier_fanout = 4
 min_merge_count = 4
@@ -949,7 +954,7 @@ dir = "./log"
 | Q2 | HSAP（含行存点查） | **正式交付（已拍板）。** 对象存储优先与先做 MySQL 协议不变。阶段 0（M0–M9）不定生产级行存，只把 `point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 升为正式接口，用替身锁住契约；catalog 持久化 `PRIMARY KEY` / `orientation` / `clustering_key`，未实现的 PK 写入必须明确报错。阶段 1（存算分离）交付 HSAP v1：`ferrolap-storage-row`；主键表、主键索引、行存点查同一阶段；`TableReader::point_lookup` 支持等值与批量 IN；查询走 PointLookup 计划算子，执行期短路调用存储，禁止协议层绕过规划器；行存共用 `Committer` + `TxnManager`；行存数据文件与 PK 索引进入同一 Snapshot 可达集合；本地 serving 缓存随行存引擎交付；**按 PK 的 UPSERT / DELETE 同时必达**，不降级。默认 `orientation = column`；阶段 1 的 PK / UNIQUE KEY 表默认 `row`；`hybrid` 阶段 2 且须显式声明。列存 DelVector 仍在阶段 2；阶段 1 的 PK DELETE / UPSERT 用行存墓碑或同一 Snapshot 内主键最新一行，不复用列存 DelVector。`UNIQUE KEY` 映射到同一套主键实现（Q13）。格式为自研不可变 `RowSegment` + `PkIndexV0`；索引根挂在 Snapshot，表头不加 `unique_index_root`。禁止以本地 RocksDB 等 LSM 为事实来源。点查走现有 MySQL `COM_QUERY`，不为 HSAP 提前做 PostgreSQL。见 §2.3、§5.3、§5.6 |
 | — | 存储接口取向 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端（§5）。阶段 0 的访问库见 P1 |
 | P1 | 存储后端抽象 | MVP 用 object_store 0.13。OpenDAL 留到阶段 3，作为 `ObjectStore` trait 后面的后续选项，做成单独的 crate（`ferrolap-storage-opendal`，经 `object_store_opendal` 桥接）。见对比文档「项目经理补充决定」第 1 条 |
-| P2 | 表头指针位置 | 放在 MetaStore（redb），提交时用带前置条件的批量写做 CAS。对象存储条件写的“完全无状态”模式为阶段 3 可选项（理由见存储设计 r3.14 §5.2：本地后端不支持 `PutMode::Update`；label、txn 与表头需要原子提交） |
+| P2 | 表头指针位置 | 放在 MetaStore（redb），提交时用带前置条件的批量写做 CAS。对象存储条件写的“完全无状态”模式为阶段 3 可选项（理由见存储设计 r3.15 §5.2：本地后端不支持 `PutMode::Update`；label、txn 与表头需要原子提交） |
 | P3 | Manifest / Snapshot 编码 | JSON（`serde_json`），每个文件带 `format_version`，按扩展名和版本分派读取，新字段 `#[serde(default)]` |
 | — | 术语 | Snapshot → Manifest → 数据文件；“Segment”只指数据文件（v0 = Parquet）。Databend Fuse 的 Segment 对应 Ferrolap 的 Manifest |
 | — | 术语（资源隔离、节点、分布） | 调度组（Scheduling Group）是进程内公平调度，阶段 1，MVP 只有 `default` / `background`；资源组（Resource Group）是进程内配额，阶段 3，不用 Workload Group 叫法；计算组（Compute Group）是集群级计算节点组，阶段 3。节点角色为元数据节点和计算节点。分布单位统一叫 bucket（分桶），Shard 不作为产品术语，Tablet 只表示某个 bucket 的逻辑视图。依据《术语表》§2.4 |
@@ -966,7 +971,7 @@ dir = "./log"
 | Q12 | Compaction | 阶段 0 做最简版本：Manifest 合并**默认开启**（M4）；size-tiered 数据 Compaction **默认关闭**，可配置开启或手动触发（M6）。另有文件数上限保护。默认开启的自动 Compaction 和主键表 Compaction 在阶段 1~2 |
 | Q13（产品经理 Q6） | 阶段 1 的 `UNIQUE KEY` 实现方式 | **映射到 Primary Key，不另做独立 Unique 模型。** 接受 `UNIQUE KEY` / `PRIMARY KEY` 两种建表语法；catalog 保留用户写下的 `keys_type`，以便 `SHOW CREATE TABLE` 还原。两者共用 `ferrolap-storage-row`、同一套主键索引、点查与按键 UPSERT / DELETE，阶段 1 均默认 `orientation = row`。不提供 Merge-on-Read Unique（对比文档 §6）。`UNIQUE KEY (cols)` 的列即表的键。MySQL 式二级 UNIQUE 约束、一张表多个 UNIQUE 索引，阶段 1 不支持，明确报错。`REPLACE` / `REPLACE_IF_NOT_NULL` 等聚合列语义阶段 1 不做，只做全行 UPSERT。见 §5.6 |
 
-| — | 行存格式与索引根（存储 r3.9 / r3.12） | 已对齐存储 r3.14：自研不可变 `RowSegment` + `PkIndexV0`（`data/<uuidv7>.pkidx`，Apache-2.0）。索引根挂在 Snapshot 的 `ManifestKind::PkIndex` 列表（base + delta），`TableHead` 的表状态保持 `{version, snapshot_path, data_epoch}`，外加编码版本 `format_version`（阶段 0 = 1，存储 §3.6.2），不加 `unique_index_root` 或其他状态字段。索引文件在对象存储由存储层维护，不进 MetaStore，必须进入该 Snapshot 可达集合 |
+| — | 行存格式与索引根（存储 r3.9 / r3.12） | 已对齐存储 r3.15：自研不可变 `RowSegment` + `PkIndexV0`（`data/<uuidv7>.pkidx`，Apache-2.0）。索引根挂在 Snapshot 的 `ManifestKind::PkIndex` 列表（base + delta），`TableHead` 的表状态保持 `{version, snapshot_path, data_epoch}`，外加编码版本 `format_version`（阶段 0 = 1，存储 §3.6.2），不加 `unique_index_root` 或其他状态字段。索引文件在对象存储由存储层维护，不进 MetaStore，必须进入该 Snapshot 可达集合 |
 | — | `TableSummary` 与 `max_files_per_table` | `num_rows` 计该 Snapshot 下的可见行（同一主键最新一行，不含墓碑）；PkIndex 条目不加进行数。`bytes` 与 `num_files` 计入当前 Snapshot 可达的全部数据与索引文件（`ColumnSegment` + `RowSegment` + `PkIndex`）。`max_files_per_table`（默认 10,000）按这个 `num_files` 计算，S7 三次预检同样适用。Manifest 个数仍由 `max_manifests` 单独限制，且不得跨 kind 合并 |
 | — | `ADMIN COMPACT` 覆盖行存 | 阶段 1 起，`ADMIN COMPACT TABLE` 与 `POST /api/{db}/{table}/_compact` 覆盖行存：归并 RowSegment 并重写 PkIndex（通常写出新的 base）。列存 Duplicate 表仍走原有 size-tiered。阶段 2 的 hybrid 表分别维护两边。同一表已有 Compaction 在运行时不重复启动；不受 `storage.compaction.enabled` 限制 |
 | — | 点查读到本会话已提交行 | 每条语句在开始时绑定当时最新的已提交 Snapshot（与分析查询相同）。本会话已经提交的写入，在后续语句的点查与扫描中必须可见。不读未提交行 |
@@ -1004,7 +1009,7 @@ dir = "./log"
 | — | TRUNCATE 与进行中导入（P-c） | 进行中导入提交必须返回 `Conflict`。机制是 `TableHead.data_epoch`，TRUNCATE 时 +1；提交时 epoch 变了则失败、不重试、不允许追加到空表。表头 CAS 冲突且 epoch 未变时，重新绑定快照后再写（§5.4） |
 | — | 2PC / `PREPARED` | 放在阶段 1；阶段 0 的 Stream Load 只预留接口。启动清理只把 `PREPARE` 标为 `ABORTED`，未超时的 `PREPARED` 保留。阶段 1 以 StarRocks `/api/transaction/*` 为主；Doris `two_phase_commit` 能做成薄封装则同期做。`prepared_deadline` 见 A-10 |
 | — | 阶段 0 超时上限 | 维持 30m（`txn_timeout` / `stream_load_max_timeout`） |
-| — | 查询–存储接口（O1–O10） | 已冻结，见 §5.3 与存储设计 r3.14 §9.6：快照按 TableId 共享；谓词 IR 与裁剪求值器在 `storage-api`；MVP 不声明 hash 分区和 `output_order`；文件级裁剪一律 Inexact；limit 与 count/min/max 汇总下推要求没有残余谓词；写入期统计与 NDV 草图在 M4 写入；分桶 hash 在 `ferrolap-types`；INSERT 由会话 / TxnManager begin，DataSink 不自己提交 |
+| — | 查询–存储接口（O1–O10） | 已冻结，见 §5.3 与存储设计 r3.15 §9.6：快照按 TableId 共享；谓词 IR 与裁剪求值器在 `storage-api`；MVP 不声明 hash 分区和 `output_order`；文件级裁剪一律 Inexact；limit 与 count/min/max 汇总下推要求没有残余谓词；写入期统计与 NDV 草图在 M4 写入；分桶 hash 在 `ferrolap-types`；INSERT 由会话 / TxnManager begin，DataSink 不自己提交 |
 | D7 / P12 | NDV 草图算法与编码 | 已决策：`ferrolap-stats` 采用官方 `datasketches` 0.6.0（Apache-2.0，2026-11-13 在 crates.io 核实，仓库 `apache/datasketches-rust`，MSRV 1.86），使用可合并 HLL，`lg_k` = 12（启用 feature `hll`）。`storage-api` / 文件元数据只存不透明字节，编解码只在 `ferrolap-stats`。禁止用 cxx 绑定 `apache-datasketches`，也禁止未进入许可证白名单的 HLL crate。若 M4 体积不可接受，降级为只在 Manifest / Snapshot 级存草图 |
 | D1 | 逻辑 IR | 以 DataFusion `LogicalPlan` / `Expr` 作为唯一逻辑 IR；Cascades memo 内部用自有算子枚举包住 `Expr` |
 | D2 | MySQL 列名大小写不敏感 | MVP 在绑定前做作用域感知的 AST 改写，同时向上游贡献选项，合入后去掉改写。不自研 Binder |
@@ -1033,7 +1038,7 @@ dir = "./log"
 ## 11. 参考资料
 
 - 上游对比文档：[olap-architecture-comparison.md](../architecture/olap-architecture-comparison.md)；早期版本 [doris-vs-starrocks.md](../archive/doris-vs-starrocks.md)
-- 《存储层详细设计》r3.14：`docs/design/storage-layer.md`；O1–O10 见其 §9.6
+- 《存储层详细设计》r3.15：`docs/design/storage-layer.md`；O1–O10 见其 §9.6
 - 《数据接入详细设计》：`docs/design/data-ingestion.md`
 - 《查询引擎详细设计》：`docs/design/query-engine.md`
 - 《Ferrolap 术语表》：`docs/glossary.md`

@@ -8,6 +8,8 @@
 > **落地**：代码骨架 PR #6（`ferrolap-catalog` 的 `record.rs`、`ferrolap-storage-api` 的 `codec.rs`）；文档 PR #7（元数据 r2.6、存储 r3.13、MVP v5）
 > **来源**：PR #6 评审中，元数据 r2.5 与存储 r3.12 在值编码上的分歧（元数据 MD5 / S19），由架构师定案
 
+> **修订（2026-11-20）**：按架构师决定同步配套设计的现行版本。
+
 ## 背景
 
 元数据 r2.5 的 MD5 把 MetaStore 值定为「1 字节格式版本 + protobuf（prost）」，存储 r3.12 §3.6.2 写的是 `serde_json::to_vec` 紧凑格式，两份文档矛盾（S19 一直开放）。`Expect` 按字节比较，所以值的编码必须确定。
@@ -52,6 +54,6 @@
 
 ## 相关文档
 
-- 元数据（r2.6 起，现行 r2.7）：`docs/design/metadata.md` §1.9、§3.6.2、§7.6（S19）
-- 存储（r3.13 起，现行 r3.14）：`docs/design/storage-layer.md` §3.6.2
+- 元数据（r2.6 起，现行 r2.8）：`docs/design/metadata.md` §1.9、§3.6.2、§7.6（S19）
+- 存储（r3.13 起，现行 r3.15）：`docs/design/storage-layer.md` §3.6.2
 - 数据接入：`docs/design/data-ingestion.md` §4.6

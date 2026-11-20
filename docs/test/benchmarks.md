@@ -5,9 +5,10 @@
 > **作者**：性能基准工程师（Grok Bot）
 > **适用范围**：阶段 0（单机 MVP，M0~M9）为主，兼顾阶段 1~4 的演进（含阶段 1 HSAP v1 点查）
 > **修订说明**：v4 给出点查 SLO 的初始建议；v4.1 将其改为**已确认的初始门槛**，并明确硬门槛按「单计算节点 + 对象存储」测量，三节点数字只作成长期探索、不挡阶段 1 验收。
+> **修订说明**：2026-11-20，按架构师决定同步存储设计引用。
 > **上游文档**：
 > - MVP 草案 v5：`docs/design/phase1-standalone-mvp.md`。HSAP 为正式交付，阶段 1 交付 HSAP v1，并写明“热缓存下单点 get 按在线服务的毫秒级要求，具体 SLO 由性能基准工程师确定”。
-> - 存储设计 r3.14：`docs/design/storage-layer.md`（点查接口形状自 r3.8 起）。
+> - 存储设计 r3.15：`docs/design/storage-layer.md`（点查接口形状自 r3.8 起）。
 > - 对比文档：`docs/architecture/olap-architecture-comparison.md`。查询引擎与 PRD 见 §6.3.1。
 >
 > 下文“MVP 文档”指 `docs/design/phase1-standalone-mvp.md`；“对比文档”指 `docs/architecture/olap-architecture-comparison.md`。HSAP v1 排期与接口以草案 v5 与存储设计为准。`4a2d2bb` 上的对比文档和 MVP v2 曾把 HSAP 写成可选，该表述已过时。
@@ -179,7 +180,7 @@ fetch（运行时获取，固定版本 / commit / sha256） → generate / decom
 
 | 术语 | 本方案中的含义 |
 | --- | --- |
-| **单点 get** | 对 Unique / PRIMARY KEY 表，覆盖**全部主键列**的等值查找，返回至多一行。对外 SQL 形态为 `SELECT <投影> FROM t WHERE pk = ?`（复合主键则为全部主键列的 `AND` 等值）。查询必须走出 PointLookup 计划（草案 v5 §5.6：算子执行时短路调用 `TableHandle::point_lookup`，不得走 scan + filter，也不得从协议层绕过规划器）。验收时 `EXPLAIN` 必须能看出 PointLookup（或等价短路算子），不能是 TableScan。存储接口是 `PointLookup::lookup(keys, snapshot, projection)`（存储设计，形状自 r3.8 起，现行稿 r3.14：`docs/design/storage-layer.md`），单点即 `keys` 中只有一行。 |
+| **单点 get** | 对 Unique / PRIMARY KEY 表，覆盖**全部主键列**的等值查找，返回至多一行。对外 SQL 形态为 `SELECT <投影> FROM t WHERE pk = ?`（复合主键则为全部主键列的 `AND` 等值）。查询必须走出 PointLookup 计划（草案 v5 §5.6：算子执行时短路调用 `TableHandle::point_lookup`，不得走 scan + filter，也不得从协议层绕过规划器）。验收时 `EXPLAIN` 必须能看出 PointLookup（或等价短路算子），不能是 TableScan。存储接口是 `PointLookup::lookup(keys, snapshot, projection)`（存储设计，形状自 r3.8 起，现行稿 r3.15：`docs/design/storage-layer.md`），单点即 `keys` 中只有一行。 |
 | **批量 IN** | 同一接口一次传入多个主键：SQL 为 `SELECT <投影> FROM t WHERE pk IN (?, …)`。草案 v5 明确把“单点等值和批量 IN”都放在 HSAP v1。本方案的门槛测 **IN 100** 与 **IN 1000**（键数固定，无重复键）。 |
 | **热缓存** | **服务不重启**；行存自带的 serving 缓存（行缓存和/或块缓存，草案 v5：不把阶段 3 的通用 foyer 块缓存整体提前）已对工作集完成暖机；测量窗口内本地缓存命中率 ≥ 99%，**不走远端对象存储 GET**。对象存储仍是事实来源，但热路径只读本地缓存。 |
 | **不是热缓存的情况** | ① 结果缓存 / SQL cache / query cache 命中（必须关闭，测的是引擎内 PointLookup 路径，不是结果缓存）；② 冷启动或刚 `drop_caches` 后、serving 缓存未暖机；③ 工作集未命中、需要远端 GET。后两种可另跑，只作探索性参考（§6.3.4），**不是 v1 硬门槛**。 |
@@ -459,9 +460,9 @@ load → 关闭结果缓存 / query cache
 | --- | --- | --- |
 | `main` `4a2d2bb`（设计文档；HEAD `ef07012` 未改这些文件）的对比文档与 MVP v2 | 已入库 | 决策 2：行存点查只作**可选**能力，不进 MVP，接口预留；路线图把可选 HSAP 行存放在阶段 3 或更晚。`TableHandle::point_lookup` 预留，MVP 恒为 `None`。阶段 0 不测高并发点查。 |
 | 草案 v5 `docs/design/phase1-standalone-mvp.md` | 现行总体方案 | 项目经理 2026-11-13 拍板：HSAP 改为正式交付。阶段 0 只做可测试接口与主键元数据，不交付生产行存。**阶段 1 交付 HSAP v1**：`ferrolap-storage-row`；Unique / PRIMARY KEY；单点等值与**批量 IN** 的 `point_lookup`；查询侧 PointLookup 计划；按 PK 的 UPSERT / DELETE（只读点查不算完整 v1）；行存事实来源是对象存储上的不可变文件 + 同一套 Snapshot / TableHead / `Committer`，计算节点本地只有 serving 缓存，禁止把本地 LSM / RocksDB 当事实来源；“热缓存下单点 get 按在线服务的毫秒级要求，**具体 SLO 由性能基准工程师确定**”。阶段 2 才是行列混存（HSAP v2）。 |
-| 存储设计 r3.14（`docs/design/storage-layer.md`；点查形状自 r3.8 起） | 与草案 v5 一并作为现阶段依据 | `PointLookup::lookup(keys, snapshot, projection) -> (RecordBatch, found mask)` 已给出形状，天然覆盖批量键。 |
+| 存储设计 r3.15（`docs/design/storage-layer.md`；点查形状自 r3.8 起） | 与草案 v5 一并作为现阶段依据 | `PointLookup::lookup(keys, snapshot, projection) -> (RecordBatch, found mask)` 已给出形状，天然覆盖批量键。 |
 | 查询引擎设计（`docs/design/query-engine.md`） | 配套 | 阶段 1 把 PointLookup 语句分到 `point_query` 调度组；QE-6 混合负载要求后台大查询时点查 p99 增幅 < 2 倍（对照为无调度组）。这是引擎公平性目标，不是本 SLO。 |
-| PRD（`docs/prd/prd.md`） | 产品需求 | HSAP 排期以草案 v5 / 存储设计 r3.14 为准。 |
+| PRD（`docs/prd/prd.md`） | 产品需求 | HSAP 排期以草案 v5 / 存储设计 r3.15 为准。 |
 
 **仍待设计补全、但不影响本条已确认门槛本身的内容**：serving 缓存的具体层次（只行缓存、只块缓存，还是二者都有）与失效规则；暖机 API / 命中率指标是否在阶段 1 提供；Prepared Statement 在阶段 1 是否为点查必达（本门槛的测量路径按启用 Prepared Statement 计）；IN 批量按一次 `lookup(keys)` 计时（接口形状支持前者）。部署形态已确认，见 §6.3.2。
 
@@ -683,7 +684,7 @@ MVP 文档 §8.1 的节奏是“每日 SF1；每周和发版前 SF10、ClickBenc
 1. MVP 文档中仍存在的 C2、C5、C6 和新发现的 N1（§9.1、§9.2）由架构师修订，修订时间待定。
 2. 运维与发布工程师的环境方案（机型、托管、对象存储、Secrets）与费用审批：M4 前由运维报项目经理、花钱项报 Wei（跟进项，非待决策）。
 3. M4 门槛复评（D1）与看板形式（D11）在 M4 时处理。阶段 1 点查初始门槛（D16 / D17）同样在真实数据到手后复评。
-4. HSAP 排期与接口以 MVP 草案 v5（`docs/design/phase1-standalone-mvp.md`）和存储设计 r3.14（`docs/design/storage-layer.md`）为准。`4a2d2bb` 上「HSAP 可选、不进 MVP」的表述已过时。
+4. HSAP 排期与接口以 MVP 草案 v5（`docs/design/phase1-standalone-mvp.md`）和存储设计 r3.15（`docs/design/storage-layer.md`）为准。`4a2d2bb` 上「HSAP 可选、不进 MVP」的表述已过时。
 
 ## 11. 资源清单与运维环境需求
 

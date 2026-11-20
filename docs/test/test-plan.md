@@ -7,16 +7,18 @@ module: testing
 doc_version: "4"
 product_version: unreleased
 milestone: phase-0
-last_updated: 2026-11-13
+last_updated: 2026-11-20
 ---
 
 # 阶段 0 测试策略与测试计划
 
 > **面向阶段 0（单机 MVP），软件尚未发布。** 覆盖里程碑 M0–M9（M9 可选）。
 >
+> **修订（2026-11-20）**：按架构师决定同步存储设计引用、二进制统计编码及 label 重复错误验收。
+>
 > **上游依据**（2026-11-13 读取，Asia/Shanghai）：
 > - 《Ferrolap 第一阶段技术方案：单机 MVP》草案 **v5**：`docs/design/phase1-standalone-mvp.md`。现行配置与接口以该 v5 为准。
-> - 《存储层详细设计》**r3.14**：`docs/design/storage-layer.md`。**存储细节以它为准。**
+> - 《存储层详细设计》**r3.15**：`docs/design/storage-layer.md`。**存储细节以它为准。**
 > - 《Ferrolap 基准测试方案》（`docs/test/benchmarks.md`，现行稿 v4.1，下称「基准方案」）。**性能门槛与基准跑法以它为准，本文只引用、不重复定义。**
 > - 文档约定：`docs/contributing/doc-conventions.md` §6.4 测试计划模板；术语：`docs/glossary.md`（已冻结）。
 > - **项目经理 2026-11-13 决策**已关闭原文 G-01–G-17、Q-T01–Q-T04、Q-T06–Q-T12 对应缺口，相关条文按已决定的规范执行，不再写「若采纳」「取决于决策」。
@@ -27,7 +29,7 @@ last_updated: 2026-11-13
 > - 仍开放的验收细节待决项： **Q-T05**（Iceberg，靠近 M9 再补）、**Q-T18**（HSAP 更细的接口形态 / 错误码 / 用例设计，**不是**里程碑分配；阶段 1 Unique/PK 冲突码 `1062` / `23000` 已决，不得当作阶段 0「未实现写入报错」的错误码）；Q-T13–Q-T17 为设计未写清的细节，不在此前批次决策范围内，仍列于 §6.3。
 > - **v3 入库阻塞项**（已决策的依赖跟踪，不是未决问题）：G-15 许可证相关措辞必须在 v3 入库前恢复；G-07 中 v3 删掉超时配置是回退，架构师须在入库前恢复 `txn_timeout`、`stream_load_max_timeout`（均 30m）及启动检查。均已请架构师处理，见 §6.4。
 >
-> **注意**：`docs/design/phase1-standalone-mvp.md` 现为草案 v5，与 `4a2d2bb` 的 v2 有差异。凡本次已决策的事项，本文以项目经理结论与 glossary / 存储设计 / 基准方案 D8 为准。存储设计现行稿为 r3.14（`docs/design/storage-layer.md`）。HSAP 相关章节见其 §1.2.1、§3.7、§6.7、§10、§11。
+> **注意**：`docs/design/phase1-standalone-mvp.md` 现为草案 v5，与 `4a2d2bb` 的 v2 有差异。凡本次已决策的事项，本文以项目经理结论与 glossary / 存储设计 / 基准方案 D8 为准。存储设计现行稿为 r3.15（`docs/design/storage-layer.md`）。HSAP 相关章节见其 §1.2.1、§3.7、§6.7、§10、§11。
 >
 > **术语**：以 `docs/glossary.md` 为准，本文不擅自生造定义。HSAP 为必做能力，分阶段验收见 §1.5，与术语表 HSAP 行、对比决策 2、MVP v5 Q2 一致。
 >
@@ -71,7 +73,7 @@ last_updated: 2026-11-13
 - S3 等远端后端的生产化、更完整的数据缓存、资源组（Resource Group）、计算组（Compute Group）（阶段 3）。v2 里「缓存放阶段 3」指更完整的数据缓存；阶段 0 的元数据缓存（快照缓存 + `CachedParquetFileReaderFactory`）在范围内，M4 验收。
 - 物化视图 / Dynamic Table（阶段 4）：只测 `CREATE MATERIALIZED VIEW` / `CREATE DYNAMIC TABLE` 返回 `Unsupported`，以及 `SnapshotDiff::changes_between` 本身（M4）。
 - RBAC、TLS、审计日志、`ALTER TABLE ADD PARTITION`、动态分区、Routine Load、Broker Load、Time Travel SQL、`LOAD DATA LOCAL INFILE`、`COM_STMT_SEND_LONG_DATA` / `COM_CHANGE_USER` / `COM_RESET_CONNECTION`（只测返回 1047 或 `Unsupported`）。
-- Windows 掉电持久性（存储 r3.14 N3：只承诺 Linux / macOS）。
+- Windows 掉电持久性（存储 r3.15 N3：只承诺 Linux / macOS）。
 - 对外发布任何基准结果（须经 Wei 审批，基准方案 §8.3）；不向 ClickBench 榜单提交。
 
 ### 1.4 关于基准查询文本（已决策 P4，强制）
@@ -97,7 +99,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 **阶段 0（纳入本计划正式准出，不再待定）**
 
-1. **验收接口。** 接口形状以存储 r3.14 §3.7 为准：`EngineKind::Row` / `EngineKind::Hybrid`（此前草案的 `FormatKind` 已更名为 `EngineKind`，不保留两套枚举）；`PointLookup::lookup(keys, snapshot, projection) -> (RecordBatch, found mask)`；`RowStore::apply(txn, upserts, deletes)` 并提供 `point_lookup()`；`TableHandle::point_lookup`。阶段 0 把这些升为正式可测试接口，用替身锁契约，不验收生产点查实现，不验收行列混存实现，不交付生产行存。
+1. **验收接口。** 接口形状以存储 r3.15 §3.7 为准：`EngineKind::Row` / `EngineKind::Hybrid`（此前草案的 `FormatKind` 已更名为 `EngineKind`，不保留两套枚举）；`PointLookup::lookup(keys, snapshot, projection) -> (RecordBatch, found mask)`；`RowStore::apply(txn, upserts, deletes)` 并提供 `point_lookup()`；`TableHandle::point_lookup`。阶段 0 把这些升为正式可测试接口，用替身锁契约，不验收生产点查实现，不验收行列混存实现，不交付生产行存。
 2. **未实现 PK/UNIQUE 表写入必须报错。** 阶段 0 尚未交付 Unique / Primary Key 写入实现时，对未实现的 PK/UNIQUE 表写入必须报错，不得静默丢弃或写成可见数据。错误码与具体语句覆盖以 Q-T18 补齐，本文不编造错误码。已决的 `1062` / `23000` 是实现 Unique/PK 之后（阶段 1）的冲突码，不得当作本条错误码。
 
 以上验收写入阶段 0 总体准出（§4.3）。**架构师已给出 DEP-06 正式里程碑映射**（项目经理 2026-11-13 转达）。只写下列条文，不编造额外指标：
@@ -148,13 +150,13 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - 由模块开发者随代码交付；测试经理对**高风险单元**给出必测清单并在 PR 评审中检查：
   - `ferrolap-types`：§6.5 类型映射全部行（含 `Dictionary` / `Utf8View` / `LargeUtf8` 编码前 cast）；不支持类型（LARGEINT、无符号整数、Decimal256、ARRAY/MAP/STRUCT）被拒。
   - `ferrolap-sql`：OLAP DDL 扩展（`DUPLICATE KEY`、`DISTRIBUTED BY HASH ... BUCKETS`、`PROPERTIES`、`COMMENT`）；§7.1 的 `Unsupported` 语法清单逐条；`MySqlPolicy` 大小写规则。
-  - `ferrolap-storage-api`：Snapshot/Manifest JSON 往返（含未知字段保留、`#[serde(default)]` 前向兼容、`format_version` 分派）；`StatValue` 序列化（Decimal 字符串、二进制 base64）；字符串 min/max 截断 64 字节后 max 向上取整；版本号补零 20 位后字典序 = 数值序；谓词 IR 的保守语义。
+  - `ferrolap-storage-api`：Snapshot/Manifest JSON 往返（含未知字段保留、`#[serde(default)]` 前向兼容、`format_version` 分派）；`StatValue` 序列化（Decimal 字符串、二进制统计的规范 base64（`StatValue::Bytes`、`ndv_sketch`，空草图写 `""`，非规范形式报 `Internal`））；字符串 min/max 截断 64 字节后 max 向上取整；版本号补零 20 位后字典序 = 数值序；谓词 IR 的保守语义。
   - `ferrolap-protocol-mysql`：包编解码、长度编码整数边界（250/251/2^16/2^24）、NULL = `0xFB`、值格式（§6.4）。
 - 覆盖率（**已决策** G-14 / Q-T10）：用 `cargo llvm-cov` 统计行覆盖率，`storage-api`、`storage-columnar`、`meta-local`、`protocol-mysql` 四个高风险 crate ≥ 80%，其余 ≥ 60%；M4 前只报告不阻塞，M4 起作为准出条件之一。
 
 ### 2.3 集成测试（L2）
 
-- 基于 `ferrolap-testkit` 的进程内实例与临时目录。重点：配置加载与校验（非法值、环境变量覆盖、启动期约束检查）、`QueryExecutor` / `DataFusionExecutor` 装配、准入控制（`max_concurrent_queries`、`queue_timeout`）、`query_timeout`、`KILL QUERY`、INSERT `DataSink` 与 `TxnManager` 的事务边界（存储 r3.14 O10）、后台任务进入 `background` 调度组。
+- 基于 `ferrolap-testkit` 的进程内实例与临时目录。重点：配置加载与校验（非法值、环境变量覆盖、启动期约束检查）、`QueryExecutor` / `DataFusionExecutor` 装配、准入控制（`max_concurrent_queries`、`queue_timeout`）、`query_timeout`、`KILL QUERY`、INSERT `DataSink` 与 `TxnManager` 的事务边界（存储 r3.15 O10）、后台任务进入 `background` 调度组。
 - 两种 MetaStore（内存 / redb）、三种后端（memory / local / s3）以参数化方式组合。
 
 ### 2.4 SQL 正确性：sqllogictest（L3）
@@ -189,22 +191,22 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 ### 2.7 存储一致性与故障注入（L6、L7）
 
-- **一致性模型断言**（来自 MVP v5 §5、存储 r3.14 §5）：
+- **一致性模型断言**（来自 MVP v5 §5、存储 r3.15 §5）：
   1. 写后读一致：INSERT 返回 OK 后同会话下一条语句一定可见。
-  2. 快照隔离：查询开始时固定 `ResolvedSnapshot`，期间的提交、TRUNCATE、GC 不影响其结果；同一语句多次引用同一表使用同一快照（存储 r3.14 O1）。
+  2. 快照隔离：查询开始时固定 `ResolvedSnapshot`，期间的提交、TRUNCATE、GC 不影响其结果；同一语句多次引用同一表使用同一快照（存储 r3.15 O1）。
   3. 提交原子：一次 INSERT / Stream Load 的所有 bucket 要么全部可见，要么全部不可见。
   4. abort 不可见；版本只增不减、不复用。
   5. 崩溃语义：任意时刻 kill，重启后可见数据 = 最后一次成功提交；label 存在 ⇔ 数据可见。
   6. GC 安全：任何时刻当前 Snapshot（以及保留期内、被运行中查询固定的 Snapshot）引用的文件都存在；GC 后不存在早于宽限期的未引用文件；进行中事务的文件不被删。
 - **故障注入点**（与测试开发工程师对齐命名，见 §5.3）：提交流程第 1 步数据文件 put 中/后、第 2 步 Manifest put 后、第 3 步 Snapshot put 后、第 4 步条件批量写前/后、第 5 步冲突重试中、第 6 步发布前；`DurableLocalFileSystem` 的 fsync 前、rename/hard_link 前后、父目录 fsync 前；GC 的三个删除阶段之间；redb 事务提交中。
-- **方法**：确定性 fail point（编译期 feature 开启）+ 进程级 `SIGKILL`；proptest 随机生成“写入 / TRUNCATE / DROP / kill / GC / 查询”交替序列（存储 r3.14 S4），失败时输出可重放的种子。
+- **方法**：确定性 fail point（编译期 feature 开启）+ 进程级 `SIGKILL`；proptest 随机生成“写入 / TRUNCATE / DROP / kill / GC / 查询”交替序列（存储 r3.15 S4），失败时输出可重放的种子。
 - **持久性验证**：`strace`（或等价手段）确认 rename 之前有文件 fsync、之后有父目录 fsync。平台矩阵已定（G-17 / Q-T06）：Linux 全量、macOS 持久性、Windows 只编译 + 单元。**当前默认在零费用路径上执行**（本地跑，或将来 Wei 提供的自托管 runner）。在 Wei 另行提供机器或明确批准之前，不要开启任何可能产生费用的 GitHub Actions（包括每个 PR 的 Linux 托管 runner）；macOS 持久性、每日大规模任务同样批准前禁用。
 
 ### 2.8 对象存储 / MinIO（L8）
 
 - MinIO 容器 + object_store `AmazonS3` 后端，跑完整存储一致性套件与后端语义测试（put / range get / list / delete / `PutMode::Create` / multipart）。
-- 额外用例：`PutMode::Create` 重试陷阱（首次成功但响应丢失 → 重试得 `AlreadyExists` → 读回比较 `snapshot_id` 视为成功，存储 r3.14 §4.5）；`S3ConditionalPut::Disabled` 退化路径；暂时性错误重试（注入 503 / SlowDown）；未完成 multipart 残留不影响正确性。
-- 阶段 0 对 S3 的承诺仅为“CI 冒烟”（存储 r3.14 Q3）。**MinIO 功能正确性计入 M4 准出，性能不计**（G-16；基准方案 §6.1 M4 的“只记录”仅指性能）。
+- 额外用例：`PutMode::Create` 重试陷阱（首次成功但响应丢失 → 重试得 `AlreadyExists` → 读回比较 `snapshot_id` 视为成功，存储 r3.15 §4.5）；`S3ConditionalPut::Disabled` 退化路径；暂时性错误重试（注入 503 / SlowDown）；未完成 multipart 残留不影响正确性。
+- 阶段 0 对 S3 的承诺仅为“CI 冒烟”（存储 r3.15 Q3）。**MinIO 功能正确性计入 M4 准出，性能不计**（G-16；基准方案 §6.1 M4 的“只记录”仅指性能）。
 
 ### 2.9 性能基准与回归（L10、L11）
 
@@ -260,7 +262,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | --- | --- | --- | --- |
 | `CREATE DATABASE [IF NOT EXISTS]`、`DROP DATABASE [IF EXISTS] [FORCE]`、`USE` | ✅ | M2 | Doris/StarRocks |
 | `CREATE TABLE [IF NOT EXISTS]` + `DUPLICATE KEY`（可省略，默认前 1~3 列）+ `DISTRIBUTED BY HASH(...) BUCKETS n`（可省略：RANDOM、BUCKETS = CPU 核数）+ `PROPERTIES("orientation"="column")` + 列 `COMMENT` | ✅ | M2 | Doris/StarRocks（`SHOW CREATE TABLE` 输出对照） |
-| HSAP 接口（`EngineKind::Row` / `Hybrid`、`PointLookup`、`RowStore`、`TableHandle::point_lookup`） | ✅ 接口可测（storage-api + MemEngine 替身契约测试；形态见存储 r3.14 §3.7；更细形态见 Q-T18） | M1；M4 在列存生产路径回归相关契约 | 存储 r3.14 §3.7；§1.5 |
+| HSAP 接口（`EngineKind::Row` / `Hybrid`、`PointLookup`、`RowStore`、`TableHandle::point_lookup`） | ✅ 接口可测（storage-api + MemEngine 替身契约测试；形态见存储 r3.15 §3.7；更细形态见 Q-T18） | M1；M4 在列存生产路径回归相关契约 | 存储 r3.15 §3.7；§1.5 |
 | catalog 字段（HSAP 相关） | ✅ 内存 catalog 字段在 M1 可读写；耐久持久化在 M3（redb，重启后仍在）；M4 在列存生产路径回归 | M1（内存）/ M3（耐久）/ M4（回归） | §1.5 |
 | 未实现 PK/UNIQUE 表写入 | ✅ 必须报错（SQL / 写入开始处；不得静默成功或写成可见数据）。具体错误码与语句清单见 Q-T18；**不要**使用阶段 1 冲突码 `1062` / `23000` | M2；M4 在列存生产路径回归 | §1.5 |
 | Unique/PK 实现、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE | 阶段 1 既定范围，不纳入阶段 0 准出。实现之后的 Unique/PK 冲突码已定为 `1062` / `23000` | 阶段 1 | 见 §1.5 |
@@ -310,6 +312,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | TableNotFound | 1146 / 42S02 | 查询不存在的表 | M5 |
 | ColumnNotFound | 1054 / 42S22 | 引用不存在的列 | M5 |
 | AlreadyExists（表 / 库） | 1050 / 42S01；1007 / HY000 | 重复建表 / 建库 | M5 |
+| AlreadyExists（Label） | 1105 / HY000 | `label '<label>' already used by txn <id> (<state>)`，`retryable=false` | M5（协议映射） |
 | AccessDenied | 1045 / 28000 | 错误密码 | M5 |
 | Unsupported | 1235 / 42000 | §2.10.3 ⛔ 清单 | M5 |
 | 其他 | 1105 / HY000 | 内部错误 | M5 |
@@ -455,7 +458,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 ### 4.2 用例标识与追溯
 
 - 用例 ID：`TC-<里程碑>-<区域>-<三位序号>`，区域取 `ENG`（工程）、`TYP`、`CAT`、`STO`、`MET`、`SQL`、`FUN`、`PRO`（协议）、`CLI`（客户端）、`LOD`（导入）、`GC`、`FLT`（故障注入）、`OBJ`（MinIO）、`PRF`（性能，引用基准方案）。例：`TC-M4-FLT-007`。
-- 每条用例标注：设计出处（如 `MVP v5 §5.4`、`存储 r3.14 §5.5`）、测试类型、自动化归属、是否计入验收。
+- 每条用例标注：设计出处（如 `MVP v5 §5.4`、`存储 r3.15 §5.5`）、测试类型、自动化归属、是否计入验收。
 - 追溯矩阵 = §2.11 功能覆盖矩阵 + 用例 ID 列（随用例落地补全，存放于 `docs/test/` 下的配套表，待定）。
 
 ### 4.3 通用准入与准出
@@ -485,7 +488,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 #### M0 工程骨架
 
-- **范围**：workspace、`rust-toolchain.toml`（1.100.0）、`deny.toml`、各 crate 空壳与依赖方向、`ferrolap-common`、CI 第 1~4 步；**单元级配置校验**（Q-T12）：`[postgres] enabled=true`、root 空密码且监听非回环、宽限期必须大于最长超时（存储 r3.14 公式另含 `gc_clock_skew_margin`）。拒绝启动的进程级行为在 ferrolapd 装配完成后的 M5 验收。
+- **范围**：workspace、`rust-toolchain.toml`（1.100.0）、`deny.toml`、各 crate 空壳与依赖方向、`ferrolap-common`、CI 第 1~4 步；**单元级配置校验**（Q-T12）：`[postgres] enabled=true`、root 空密码且监听非回环、宽限期必须大于最长超时（存储 r3.15 公式另含 `gc_clock_skew_margin`）。拒绝启动的进程级行为在 ferrolapd 装配完成后的 M5 验收。
 - **专项验收标准**：
   1. build / test / clippy（`-D warnings`）/ deny 在 `main` 上全绿。
   2. 依赖方向检查脚本可用，且**负向用例 100% 被拦截**：至少 4 个故意违规的 fixture（核心 crate 依赖 `ferrolap-protocol-*`；`storage-api` 依赖 `datafusion`；出现第二个 arrow 主版本；引入禁用许可证依赖）各自让 CI 失败。
@@ -503,8 +506,8 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **范围**：`ferrolap-types`、`ferrolap-catalog`（`MetaStore` trait + 内存实现）、`ferrolap-storage-api`（trait、Snapshot/Manifest 模型、`Committer`、`SnapshotDiff`、存储后端工厂、`MemEngine`）、`ferrolap-protocol`、`IdentifierPolicy` trait。按 §1.5：**HSAP 接口可测**（storage-api + MemEngine 替身契约测试）；**内存 catalog 字段可读写**。用户可见的未实现写入报错在 M2，catalog 耐久持久化在 M3，本里程碑不提前按那两条做用户可见 / 耐久验收。
 - **专项验收标准**：
   1. 所有公开 trait 有 rustdoc（建议以 `missing_docs` lint 强制，0 告警）。
-  2. `MemEngine` **100% 通过存储一致性套件**（存储 r3.14 S0 清单：写后读一致、快照隔离、提交原子、abort 不可见、并发提交、版本单调、`changes_between`）；PR 规模 proptest 每属性 ≥ 256 例，每日 ≥ 10,000 例（G-14 已采纳的规模）。每日大规模任务**批准前禁用**，启用前该每日规模不强制执行。
-  3. 依赖图检查：`storage-api`、`types`、`catalog`、`protocol` 中无 `datafusion`、`parquet`（存储 r3.14 S0）、无任何具体格式 / 协议 / MetaStore 实现。
+  2. `MemEngine` **100% 通过存储一致性套件**（存储 r3.15 S0 清单：写后读一致、快照隔离、提交原子、abort 不可见、并发提交、版本单调、`changes_between`）；PR 规模 proptest 每属性 ≥ 256 例，每日 ≥ 10,000 例（G-14 已采纳的规模）。每日大规模任务**批准前禁用**，启用前该每日规模不强制执行。
+  3. 依赖图检查：`storage-api`、`types`、`catalog`、`protocol` 中无 `datafusion`、`parquet`（存储 r3.15 S0）、无任何具体格式 / 协议 / MetaStore 实现。
   4. `MetaStore` 内存实现通过 `MetaStore` 一致性套件（为 M3 双实现对比打底）。
   5. Snapshot/Manifest JSON 往返与前向兼容单元测试 100% 通过。
   6. **HSAP 接口可测**（§1.5）：`storage-api` + `MemEngine` 替身契约测试通过。不在此编造额外指标；更细的符号与可见性见 Q-T18。
@@ -515,7 +518,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   - 并发：N 个写者同时 `commit`，Duplicate 无冲突、最终行数 = 所有成功写入之和、无重复无丢失。
   - 错误路径：`abort` 后不可见；`finish` 后不 `commit` 不可见。现行列存 Duplicate 路径在阶段 1 / 阶段 2 实现到位前，对非 `column` 的 `orientation` 或尚未实现的点查调用仍可能拒绝 / 报错；这只是当前列存实现的过渡行为，**不是** HSAP 正式出口标准。
   - HSAP（§1.5）：针对 storage-api 与 MemEngine 替身编写契约测试，覆盖接口可测；对内存 catalog 字段做读写检查。用户可见「未实现 PK/UNIQUE 表写入必须报错」放到 M2（SQL / 写入开始处），不要在本里程碑按 SQL 入口验收，也不要把 D2 当作本条的挂载点。
-  - 接口一致性（G-04，已决策）：以 glossary / 存储 r3.14 为准，套件按 `write_batch` + `Expect` **一次原子批次**编写；不再使用 v2 独立 `compare_and_swap` 形态。
+  - 接口一致性（G-04，已决策）：以 glossary / 存储 r3.15 为准，套件按 `write_batch` + `Expect` **一次原子批次**编写；不再使用 v2 独立 `compare_and_swap` 形态。
 
 #### M2 SQL 与查询（内存）
 
@@ -548,12 +551,12 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   5. 并发 CAS 提交吞吐**仅记录**（基准方案 §6.1 M3）。
   6. **catalog 字段耐久持久化**（§1.5）：写入 redb 后重启，相应 catalog 字段仍在。不在此编造额外指标或字段清单。内存 catalog 字段的可读写已在 M1 验收，不推迟到本里程碑才开始读写。
 - **用例设计思路**：
-  - 原子批次（G-04，已决策）：以 glossary / 存储 r3.14 为准，`write_batch` + `Expect` 为一次原子批次；前置条件不满足时整批不生效（不允许“表头没变但 label 已写入”）；同一批次中可含多个 `Expect`。
+  - 原子批次（G-04，已决策）：以 glossary / 存储 r3.15 为准，`write_batch` + `Expect` 为一次原子批次；前置条件不满足时整批不生效（不允许“表头没变但 label 已写入”）；同一批次中可含多个 `Expect`。
   - 持久性：`Durability::Immediate` 返回后立刻 kill，重启必须可见；返回前 kill，必须不可见或完整可见。
   - 边界：ID 分配器接近上界；超长 label；同名 label 并发；大量表（10,000 张）的 catalog 加载时间（记录）。
   - HSAP（§1.5）：重启后检查已写入的 catalog 字段仍然存在（redb 耐久持久化）。列存生产路径上的回归在 M4。
   - 错误路径：redb 文件损坏 / 截断 → 拒绝启动并报错（不静默重建）；磁盘满；只读文件系统。
-  - 事务记录生命周期（G-07 / Q-T02，已决策，两道保护并存）：保留 `txn_timeout`、`stream_load_max_timeout`（均 30m）及启动检查（宽限期必须大于最长超时，否则拒绝启动；存储 r3.14 公式另含 `gc_clock_skew_margin`）。GC 同时不删除晚于进行中事务最早开始时间的文件。P10：启动时把残留进行中事务标为 Aborted（存储 r3.14 精细语义：仅将 `PREPARE` 置为 `ABORTED`，`PREPARED` 保留；阶段 0 无 2PC）。事务加超时。P11：合并任务（Manifest 合并与数据 Compaction）必须登记为进行中事务。v3 删掉超时配置是回退，须在 v3 入库前由架构师恢复（§6.4 DEP-02）。
+  - 事务记录生命周期（G-07 / Q-T02，已决策，两道保护并存）：保留 `txn_timeout`、`stream_load_max_timeout`（均 30m）及启动检查（宽限期必须大于最长超时，否则拒绝启动；存储 r3.15 公式另含 `gc_clock_skew_margin`）。GC 同时不删除晚于进行中事务最早开始时间的文件。P10：启动时把残留进行中事务标为 Aborted（存储 r3.15 精细语义：仅将 `PREPARE` 置为 `ABORTED`，`PREPARED` 保留；阶段 0 无 2PC）。事务加超时。P11：合并任务（Manifest 合并与数据 Compaction）必须登记为进行中事务。v3 删掉超时配置是回退，须在 v3 入库前由架构师恢复（§6.4 DEP-02）。
 
 #### M4 列存表格式 v0 + 存储后端
 
@@ -568,17 +571,17 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   7. GC 属性测试：随机交替写入 / TRUNCATE / kill / GC 后，当前与保留 Snapshot 引用的文件 100% 存在；宽限期外未引用文件数 = 0；长查询固定的 Snapshot 不被删；晚于进行中事务最早开始时间的文件不被删（与超时 / 启动检查两道保护并存）。
   8. 性能（基准方案 §6.1 M4）：① SF1 热几何平均 ≤ 1.3 × DataFusion CLI；② 首个 nightly 基线建立；③ PR 冒烟开始阻塞合入（阈值按 D8：10% 告警 / 15% 失败 / 几何平均 5%）；④ 复评全部门槛。
   9. 覆盖率计入准出（G-14）：高风险 crate 行覆盖 ≥ 80%，其余 ≥ 60%。
-  10. Manifest 合并（默认开启）：连续 1 万次单行 INSERT 后 Manifest 数 ≤ `max_manifests`（存储 r3.14 初始值 64，以当时配置为准）；与 INSERT / TRUNCATE / 查询 / GC 并发时结果正确；合并任务登记为进行中事务（P11）。
+  10. Manifest 合并（默认开启）：连续 1 万次单行 INSERT 后 Manifest 数 ≤ `max_manifests`（存储 r3.15 初始值 64，以当时配置为准）；与 INSERT / TRUNCATE / 查询 / GC 并发时结果正确；合并任务登记为进行中事务（P11）。
   11. 元数据缓存：`[storage.cache]` 可配置；必须显式装上 `CachedParquetFileReaderFactory`；连续 1,000 次提交后查询不再读取快照文件；缓存命中（或未命中）有指标，验收命中与配置。
   12. **HSAP 回归**（§1.5）：在列存生产路径上回归 M2「未实现 PK/UNIQUE 表写入必须报错」，以及 M3 catalog 字段耐久持久化（重启后仍在）。不编造额外指标。
 - **用例设计思路**：
   - 提交序列故障注入：对第 1~6 步逐点 kill（§2.7），每点断言“重启后可见数据 = 提交前或提交后之一，label 状态一致，孤儿文件随后被 GC”。
   - 并发：多会话并发 INSERT 同一表（Duplicate 无冲突，验证重试不重写数据与 Manifest）；`commit_max_retries` 用尽返回 `Conflict`（映射 1105 / HY000，G-03）；INSERT 与 TRUNCATE 竞争；查询与 GC 竞争（长查询期间 GC 运行）。
-  - 统计与裁剪边界：全 NULL 列、单值列、NaN、字符串 > 64 字节且前缀相同（截断后 max 向上取整，不能误裁）、DECIMAL 极值、DATE 边界；`OR` 只用于文件级裁剪；cast 谓词不得误裁（存储 r3.14 O2）；`LIMIT` 在有残余谓词时不得截断文件列表（O9）。
+  - 统计与裁剪边界：全 NULL 列、单值列、NaN、字符串 > 64 字节且前缀相同（截断后 max 向上取整，不能误裁）、DECIMAL 极值、DATE 边界；`OR` 只用于文件级裁剪；cast 谓词不得误裁（存储 r3.15 O2）；`LIMIT` 在有残余谓词时不得截断文件列表（O9）。
   - 分桶：`BUCKETS 1`、bucket 数 > 文件数、HASH 列含 NULL、RANDOM 轮询均匀性。
   - 小文件保护：文件数达 `max_files_per_table` 时拒绝写入（`ResourceExhausted`，映射 1105 / HY000，G-03）；测试中把上限调小加速。
   - 本地后端：写到一半 kill 后目标 key 不存在；`list` 看不到临时文件；临时文件使用 object_store 的 `<名>#<n>` 后缀（G-06，已决策，不以 v2 的 `.tmp-` 前缀为准）；`PutMode::Create` 对已存在文件不覆盖。
-  - 启动恢复：表头指向的 Snapshot / Manifest 缺失或损坏 → 该表标记不可用并报警，**不自动回退**（存储 r3.14 §5.6）。
+  - 启动恢复：表头指向的 Snapshot / Manifest 缺失或损坏 → 该表标记不可用并报警，**不自动回退**（存储 r3.15 §5.6）。
   - `changes_between`：追加、TRUNCATE（`truncated = true`）、跨多个版本、版本不存在、已被 GC 的版本（行为待定，Q-T15）。
   - `DROP TABLE` 后同名重建：新表 ID 不同、旧文件延迟回收不影响新表。
   - Manifest 合并与元数据缓存的用例按上面第 10、11 条计入本里程碑准出。数据 Compaction 默认关闭，本里程碑只验证关闭时行为正确，交付与开启后的准出在 M6。
@@ -610,7 +613,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **范围**：`ferrolap-http`（health、metrics、Stream Load）；`FILES()` 表函数；**数据 Compaction**（默认关闭，本里程碑交付；可用 `ADMIN COMPACT TABLE` 与 `POST /api/{db}/{table}/_compact` 手动触发，不受 `enabled` 限制）。
 - **专项验收标准**：
   1. 用户文档中的 curl 示例全部可执行并得到文档所述结果。
-  2. label 重复时返回 `Label Already Exists`；同一 label 并发提交时**恰好一个成功**、数据只出现一次。
+  2. label 重复时返回 `Label Already Exists`，`ExistingJobStatus` 对 PREPARE 为 `RUNNING`、对 VISIBLE 为 `FINISHED`；同一 label 并发提交时**恰好一个成功**、数据只出现一次。
   3. 导入 10GB CSV 时 RSS 不随文件大小线性增长（1GB / 5GB / 10GB 三档峰值 RSS 斜率接近 0），峰值 ≤ 4 GiB（基准方案 §6.1 M6②）。
   4. 可导入 TPC-H 派生 SF10，**行数 100% 一致**。
   5. Stream Load header 子集（`label`、`format`、`column_separator`、`row_delimiter`、`columns`、`skip_header`、`strip_outer_array`、`max_filter_ratio`、`timeout`）**每个 header 至少 3 条用例**（正常 / 边界 / 非法），响应字段与 Doris/StarRocks 对照差异全部归类。
@@ -642,7 +645,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   - 参数类型边界：每种类型的最小 / 最大值、DECIMAL 文本形式、DATETIME 微秒、长字符串（`COM_STMT_SEND_LONG_DATA` 不支持 → 1047）。
   - `information_schema`：DDL 后立即可见；大小写；`TABLE_SCHEMA` 过滤；与 `SHOW` 结果一致。
   - BI 探测：`SHOW FULL COLUMNS`、`SHOW VARIABLES LIKE '%'` 通配、`SELECT CONNECTION_ID()`。
-  - ALTER（可选）：添加已存在列（大小写不敏感冲突）；删除排序键 / 分布列（应拒绝，待定）；ALTER 与并发 INSERT / 查询（`schema_version` 与快照隔离，存储 r3.14 O8）。
+  - ALTER（可选）：添加已存在列（大小写不敏感冲突）；删除排序键 / 分布列（应拒绝，待定）；ALTER 与并发 INSERT / 查询（`schema_version` 与快照隔离，存储 r3.15 O8）。
 
 #### M8 基准与发布
 
@@ -740,8 +743,8 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | I-12 | 许可证守卫与门禁负向 fixture | 需要拦截的内容清单（三套基准查询与数据均不得入库） | 扫描脚本、fixture 分支 / `xtask` | 与基准工程师共用守卫，避免两套；关注 v3 入库前 G-15 措辞是否已恢复 |
 | I-13 | `cargo fuzz`（MySQL 包解析、SQL 解析、Stream Load 解码） | 目标范围、语料约束（不得引入基准查询文本）、每日短时预算建议 | fuzz 目标、语料、CI job 草稿 | **批准前禁用**；单次时长用本地试跑校准后再纳入费用重估 |
 | I-14 | CI 平台矩阵与费用门禁 | 平台矩阵（Linux 全量 / macOS 持久性 / Windows 只编译+单元）；**当前默认 E0 零费用路径**；全部托管任务（含每个 PR 的 Linux）待 Wei 批准；`ci-cost-estimate.md` | workflow 拆分且默认关闭所有托管 job；本地 / 自托管脚本与 job 定义可先对齐 | 自托管 runner 只能用 Wei 提供的机器，不得自行开通云资源；不得打开会超额计费的预算；任何可能产生费用的 job 先报项目经理（R-09） |
-| I-15 | 配置拒绝启动 | 三类用例：`[postgres] enabled=true`；root 空密码且监听非回环；宽限期检查不通过。均须明确错误。M0 单元校验，M5 进程级验收 | 配置夹具、启动失败断言（退出码与错误信息） | 宽限期公式与存储 r3.14 的 `gc_clock_skew_margin` 对齐；依赖 DEP-02 恢复超时配置 |
-| I-16 | Manifest 合并、元数据缓存、数据 Compaction 验收套件 | M4：连续 1 万次单行 INSERT 后 Manifest 数 ≤ `max_manifests`；1,000 次提交后查询不再读快照文件；缓存命中与 `[storage.cache]` 配置；须显式装上 `CachedParquetFileReaderFactory`。M6：默认关闭行为与 M4 相同；开启后 1 万次单行 Stream Load 不触发 `max_files_per_table`；`ADMIN COMPACT` / HTTP 与导入、查询并发正确；合并 / Compaction 登记为进行中事务 | 可重复的长序列夹具、指标读取、手动触发客户端 | `max_manifests` 等初始值以存储 r3.14 / 当时配置为准，不要在用例里写死过时默认值 |
+| I-15 | 配置拒绝启动 | 三类用例：`[postgres] enabled=true`；root 空密码且监听非回环；宽限期检查不通过。均须明确错误。M0 单元校验，M5 进程级验收 | 配置夹具、启动失败断言（退出码与错误信息） | 宽限期公式与存储 r3.15 的 `gc_clock_skew_margin` 对齐；依赖 DEP-02 恢复超时配置 |
+| I-16 | Manifest 合并、元数据缓存、数据 Compaction 验收套件 | M4：连续 1 万次单行 INSERT 后 Manifest 数 ≤ `max_manifests`；1,000 次提交后查询不再读快照文件；缓存命中与 `[storage.cache]` 配置；须显式装上 `CachedParquetFileReaderFactory`。M6：默认关闭行为与 M4 相同；开启后 1 万次单行 Stream Load 不触发 `max_files_per_table`；`ADMIN COMPACT` / HTTP 与导入、查询并发正确；合并 / Compaction 登记为进行中事务 | 可重复的长序列夹具、指标读取、手动触发客户端 | `max_manifests` 等初始值以存储 r3.15 / 当时配置为准，不要在用例里写死过时默认值 |
 | I-17 | HSAP 阶段 0 验收夹具（按 §1.5 正式映射，不挂 D2） | M1：storage-api + MemEngine 替身契约测试，以及内存 catalog 字段读写。M2：SQL / 写入开始处「未实现 PK/UNIQUE 表写入必须报错」（不得静默成功）。M3：catalog 字段 redb 耐久持久化，重启后仍在。M4：在列存生产路径上回归 M2 报错与 M3 持久化。不编造额外指标；阶段 0 未实现写入的错误码与语句清单见 Q-T18；`1062` / `23000` 只用于阶段 1 Unique/PK 冲突 | 契约测试、SQL / 写入入口报错夹具、redb 重启后读回、列存路径回归 | 当前在 E0 零费用路径执行；不要把阶段 1 冲突码用到阶段 0 未实现写入 |
 
 ### 5.4 与缺陷管理工程师的衔接
@@ -768,16 +771,16 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 | # | 原分歧摘要 | 决定（已写入本计划） |
 | --- | --- | --- |
-| G-01 / Q-T01 | Compaction / Manifest 合并是否进入阶段 0 | 按存储 r3.14 与 MVP v5。Manifest 合并默认开启，**M4 验收**；数据 Compaction 默认关闭、**M6 交付**（可用 `ADMIN COMPACT` / HTTP 手动触发），M6 准出按原预备追加项计入 |
+| G-01 / Q-T01 | Compaction / Manifest 合并是否进入阶段 0 | 按存储 r3.15 与 MVP v5。Manifest 合并默认开启，**M4 验收**；数据 Compaction 默认关闭、**M6 交付**（可用 `ADMIN COMPACT` / HTTP 手动触发），M6 准出按原预备追加项计入 |
 | G-02 | 缓存是否做、何时验收 | 阶段 0 做**元数据缓存**（快照缓存 + 显式装上 `CachedParquetFileReaderFactory`），M4 验收命中与配置。v2 里「缓存放阶段 3」指更完整的数据缓存 |
 | G-03 | `ErrorKind` 缺 `Conflict`、`ResourceExhausted` | 补这两类，映射 **1105 / HY000** |
-| G-04 | MetaStore 提交接口形态 | 以 glossary / 存储 r3.14 为准：`write_batch` + `Expect` **一次原子批次** |
+| G-04 | MetaStore 提交接口形态 | 以 glossary / 存储 r3.15 为准：`write_batch` + `Expect` **一次原子批次** |
 | G-05 / Q-T04 | 性能回归阈值口径不一致 | 以基准方案 **D8** 为准（10% 告警 / 15% 失败 / 几何平均 5%，M4 起阻塞） |
 | G-06 | 临时文件命名 | 使用 object_store 的 `<名>#<n>` 后缀 |
-| G-07 / Q-T02 | GC 保护与超时配置 | **两道保护并存**。保留 `txn_timeout`、`stream_load_max_timeout`（均 30m）及启动检查（宽限期必须大于最长超时，否则拒绝启动）；GC 同时不删除晚于进行中事务最早开始时间的文件。P10：启动时把残留进行中事务标为 Aborted（存储 r3.14：`PREPARE` → `ABORTED`，`PREPARED` 保留），事务加超时。P11：合并任务必须登记为进行中事务。v3 删掉超时配置是回退，须在入库前恢复（§6.4 DEP-02，已请架构师处理） |
+| G-07 / Q-T02 | GC 保护与超时配置 | **两道保护并存**。保留 `txn_timeout`、`stream_load_max_timeout`（均 30m）及启动检查（宽限期必须大于最长超时，否则拒绝启动）；GC 同时不删除晚于进行中事务最早开始时间的文件。P10：启动时把残留进行中事务标为 Aborted（存储 r3.15：`PREPARE` → `ABORTED`，`PREPARED` 保留），事务加超时。P11：合并任务必须登记为进行中事务。v3 删掉超时配置是回退，须在入库前恢复（§6.4 DEP-02，已请架构师处理） |
 | G-08 / Q-T03 | SSB 数据与查询来源 | 确认 SSB = tpchgen 数据转换 + Doris 固定 commit 查询；报告注明不可与外部 SSB 数字直接比 |
 | G-09 | 是否只有 ClickBench 运行时获取 | 三套基准（TPC-H、SSB、ClickBench）的查询和数据都运行时获取，不入库 |
-| G-10 | 基准方案与存储设计的上游引用 | 已关闭。当时的现行稿为存储 r3.13 与基准 v4.1，已随本批入库（当前引用已是存储 r3.14）。不再作为开放缺口 |
+| G-10 | 基准方案与存储设计的上游引用 | 已关闭。当时的现行稿为存储 r3.13 与基准 v4.1，已随本批入库（当前引用已是存储 r3.15）。不再作为开放缺口 |
 | G-11 / Q-T08 | 探测清单与函数清单缺失 | 探测清单由测试经理 **M5 前起草**，协议与工程基础工程师评审；函数清单路径由技术文档工程师定 |
 | G-12 | `information_schema` 的里程碑 | 按 **M7 验收**，M2 起可先做部分 |
 | G-13 / Q-T11 | `KILL QUERY`、`SHOW PROCESSLIST` 无里程碑 | **M2 会话层 + M5 协议层**（已请架构师写入 v3） |
@@ -831,7 +834,7 @@ HSAP 的**阶段 0 验收与正式里程碑映射已经定下**（§1.5，DEP-06
 | --- | --- | --- | --- |
 | DEP-01（G-15） | v3 工作副本相对 v2 的两处许可证相关措辞回退必须恢复：M2 验收不得把 TPC-H 派生 22 条查询文本写成可入库覆盖；§8.1 上游 `.slt` 复用须恢复「排除 TPC-H / ClickBench 相关用例」 | **v3 入库阻塞项** | 已请架构师处理；未恢复不得把该 v3 草稿入库 |
 | DEP-02（G-07） | v3 删掉 `txn_timeout`、`stream_load_max_timeout` 与启动检查是回退，须在 v3 入库前恢复（均为 30m；宽限期必须大于最长超时，否则拒绝启动） | **v3 入库阻塞项**（与 G-15 同类，但是超时恢复） | 已请架构师处理；本计划已按“两道保护并存”写验收，等待设计文档恢复 |
-| DEP-03（G-10） | 基准方案与存储设计的引用复核 | 已关闭：当时的现行稿为存储 r3.13 与基准 v4.1（当前引用已是 r3.14） | 本批文档已入库 |
+| DEP-03（G-10） | 基准方案与存储设计的引用复核 | 已关闭：当时的现行稿为存储 r3.13 与基准 v4.1（当前引用已是 r3.15） | 本批文档已入库 |
 | DEP-04（G-11） | 函数清单路径尚未给出 | 已分工，路径待技术文档工程师指定 | 不影响探测清单由测试经理起草 |
 | DEP-05 | 全部可能产生费用的 GitHub Actions（**包括每个 PR 的 Linux 托管 runner**）、macOS / Windows 托管 runner、每日大规模任务、Doris/StarRocks 容器、10GB 导入、`cargo fuzz`，以及云资源采购或开通 | 先走完全不花钱的方案（E0）。估算已报；在 Wei 另行提供机器或明确批准之前一项都不开；不得打开会超额计费的预算 | 估算见 `ci-cost-estimate.md`；启用口径已改为全部待批 |
 | DEP-06 | 阶段 0 HSAP 验收的正式里程碑映射 | **已关闭：已落地的映射记录。** 架构师已给出正式映射（项目经理 2026-11-13 转达），见 §1.5：接口可测 **M1**（storage-api + MemEngine 替身契约测试）；用户可见「未实现 PK/UNIQUE 表写入必须报错」**M2**（SQL / 写入开始处）；catalog 字段耐久持久化 **M3**（redb，重启后仍在；内存字段 M1 可读写）；**M4** 在列存生产路径回归 M2 报错与 M3 持久化。阶段 0 最迟在收口前必须同时满足这几条。**D2 是 HSAP 产品决策编号，不是里程碑**；本条不挂在 D2 上，也不再把 D2 当作里程碑编号 | 映射已写入 §1.5、§2.10、§2.11、§4.3、§4.4 M1–M4 与 I-17；不再作为开放依赖 |
