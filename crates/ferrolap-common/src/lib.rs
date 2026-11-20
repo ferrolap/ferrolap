@@ -9,7 +9,7 @@ mod id;
 
 pub use config::{
     AuthConfig, AuthUser, Config, HttpConfig, MysqlConfig, PostgresConfig, ServerConfig,
-    StorageConfig, is_loopback_host, listen_ip, parse_duration,
+    StorageBackend, StorageConfig, is_loopback_host, listen_ip, parse_duration,
 };
 pub use error::{AlreadyExistsTarget, Error, ErrorKind, Result};
 pub use id::{ColumnId, DbId, JobKind, QueryId, SchedulingGroupId, TableId, TxnId, Version};
