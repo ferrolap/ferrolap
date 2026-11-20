@@ -140,6 +140,43 @@ impl MetaLimits {
             max_value_bytes: 256 * 1024,
         }
     }
+
+    /// Validates batch sizes for both writes and transaction admission.
+    pub(crate) fn check_batch(self, ops: &[MetaOp]) -> MetaResult<()> {
+        check_limit(LimitKind::BatchOps, ops.len(), self.max_batch_ops)?;
+        for op in ops {
+            check_limit(LimitKind::KeyBytes, sizes(op).0, self.max_key_bytes)?;
+        }
+        let mut total = 0usize;
+        for op in ops {
+            let (key, value) = sizes(op);
+            if matches!(op, MetaOp::Put { .. } | MetaOp::PutLeased { .. }) {
+                check_limit(LimitKind::ValueBytes, value, self.max_value_bytes)?;
+            }
+            total = total.saturating_add(key).saturating_add(value);
+        }
+        check_limit(LimitKind::BatchBytes, total, self.max_batch_bytes)
+    }
+}
+
+fn sizes(op: &MetaOp) -> (usize, usize) {
+    match op {
+        MetaOp::Put { key, value } | MetaOp::PutLeased { key, value, .. } => {
+            (key.0.len(), value.len())
+        }
+        MetaOp::Delete { key } => (key.0.len(), 0),
+        MetaOp::Expect { key, expected } => (key.0.len(), expected.as_ref().map_or(0, Bytes::len)),
+    }
+}
+
+fn check_limit(limit: LimitKind, actual: usize, max: usize) -> MetaResult<()> {
+    if actual > max {
+        return Err(MetaError::TooLarge {
+            limit,
+            actual: actual as u64,
+        });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

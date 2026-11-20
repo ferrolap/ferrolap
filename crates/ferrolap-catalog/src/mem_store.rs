@@ -18,9 +18,9 @@ use ferrolap_common::{Error, Result};
 use futures::Stream;
 
 use crate::{
-    BatchOutcome, IdSequence, KEY_SPACE_END_LEN, KeyRange, LeaseId, LeaseInfo, LimitKind,
-    ListCursor, ListPage, MetaError, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore,
-    ReadOptions, Revision, WatchEvent, WatchStart, WatchStream,
+    BatchOutcome, IdSequence, KEY_SPACE_END_LEN, KeyRange, LeaseId, LeaseInfo, ListCursor,
+    ListPage, MetaError, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, ReadOptions, Revision,
+    WatchEvent, WatchStart, WatchStream,
 };
 
 fn millis(duration: Duration) -> u64 {
@@ -309,26 +309,6 @@ fn index(seq: IdSequence) -> usize {
     }
 }
 
-fn sizes(op: &MetaOp) -> (usize, usize) {
-    match op {
-        MetaOp::Put { key, value } | MetaOp::PutLeased { key, value, .. } => {
-            (key.0.len(), value.len())
-        }
-        MetaOp::Delete { key } => (key.0.len(), 0),
-        MetaOp::Expect { key, expected } => (key.0.len(), expected.as_ref().map_or(0, Bytes::len)),
-    }
-}
-
-fn check_limit(limit: LimitKind, actual: usize, max: usize) -> MetaResult<()> {
-    if actual > max {
-        return Err(MetaError::TooLarge {
-            limit,
-            actual: actual as u64,
-        });
-    }
-    Ok(())
-}
-
 /// A single-node, volatile metadata store with one lock for reads and writes.
 ///
 /// Reads and initial snapshots hide keys whose leases have expired or are
@@ -469,22 +449,6 @@ impl MemMetaStore {
         state.reap_expired(now, self.watch_capacity)?;
         Ok((state, now))
     }
-
-    fn check_sizes(&self, ops: &[MetaOp]) -> MetaResult<()> {
-        check_limit(LimitKind::BatchOps, ops.len(), self.limits.max_batch_ops)?;
-        for op in ops {
-            check_limit(LimitKind::KeyBytes, sizes(op).0, self.limits.max_key_bytes)?;
-        }
-        let mut total = 0usize;
-        for op in ops {
-            let (key, value) = sizes(op);
-            if matches!(op, MetaOp::Put { .. } | MetaOp::PutLeased { .. }) {
-                check_limit(LimitKind::ValueBytes, value, self.limits.max_value_bytes)?;
-            }
-            total = total.saturating_add(key).saturating_add(value);
-        }
-        check_limit(LimitKind::BatchBytes, total, self.limits.max_batch_bytes)
-    }
 }
 
 impl Drop for MemMetaStore {
@@ -585,7 +549,7 @@ impl MetaStore for MemMetaStore {
         // may call back into the store, so nothing caller-owned may be freed under it.
         let ops = own_ops(ops);
         let (mut state, now) = self.state_for_write()?;
-        self.check_sizes(&ops)?;
+        self.limits.check_batch(&ops)?;
         for op in &ops {
             if let MetaOp::PutLeased { lease, .. } = op
                 && !state.leases.contains_key(&lease.0)
@@ -792,6 +756,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::LimitKind;
     use crate::ReadConsistency;
 
     fn put(key: &'static str, value: impl Into<Bytes>) -> MetaOp {

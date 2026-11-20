@@ -45,13 +45,6 @@ pub(crate) struct TxnRecord {
 }
 
 impl TxnRecord {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by the future MetaStore-backed transaction manager"
-        )
-    )]
     pub(crate) fn new(
         txn_id: TxnId,
         db_id: DbId,
@@ -214,13 +207,6 @@ fn format_version_of(bytes: &[u8], what: &str) -> Result<u64> {
     Ok(probe.format_version)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the future MetaStore-backed transaction manager"
-    )
-)]
 pub(crate) fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
     if record.format_version != TXN_RECORD_FORMAT_VERSION {
         return Err(Error::internal(format!(
@@ -251,13 +237,6 @@ pub(crate) fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
     serde_json::to_vec(&wire).map_err(|err| Error::internal(format!("encode TxnRecord: {err}")))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the future MetaStore-backed transaction manager"
-    )
-)]
 pub(crate) fn decode_txn_record(bytes: &[u8]) -> Result<TxnRecord> {
     let version = format_version_of(bytes, "TxnRecord")?;
     if version != u64::from(TXN_RECORD_FORMAT_VERSION) {
