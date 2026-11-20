@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use ferrolap_common::{DbId, Error, Result, TableId, TxnId, Version};
 
-use crate::{MetaExpect, MetaKey, MetaWrite, TxnRecord};
+use crate::{MetaExpect, MetaKey, MetaWrite, TxnOwner, TxnState, record::TxnRecord};
 
 /// Extra metadata writes committed in the same `MetaStore::write_batch` as the
 /// table head. `Committer` does not interpret labels or transaction state.
@@ -145,7 +145,7 @@ pub struct BeginTxn {
     pub label: Option<String>,
     /// Requested timeout, subject to the limits for the transaction kind.
     pub timeout: Duration,
-    /// Ingestion-defined bytes carried in [`TxnRecord::ext`] without catalog interpretation.
+    /// Ingestion-defined bytes exposed in [`TxnInfo::ext`] without catalog interpretation.
     pub ext: Bytes,
 }
 
@@ -168,6 +168,63 @@ fn validate_label(label: Option<&str>) -> Result<()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AbortReason {
     pub message: String,
+}
+
+/// Transaction information returned by a [`TxnManager`] lookup.
+///
+/// The transaction wire record is internal to the catalog.
+///
+/// ```compile_fail
+/// use ferrolap_catalog::TxnRecord;
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxnInfo {
+    /// Transaction ID.
+    pub txn_id: TxnId,
+    /// Database that owns the transaction.
+    pub db_id: DbId,
+    /// Tables involved in the transaction.
+    pub tables: Vec<TableId>,
+    /// Reserved label, if any.
+    pub label: Option<String>,
+    /// Kind of operation that opened the transaction.
+    pub kind: TxnKind,
+    /// Current transaction state.
+    pub state: TxnState,
+    /// Node and process incarnation that own the transaction.
+    pub owner: TxnOwner,
+    /// Start time in Unix milliseconds.
+    pub start_ms: u64,
+    /// Deadline in Unix milliseconds.
+    pub deadline_ms: u64,
+    /// Finish time in Unix milliseconds, if the transaction has finished.
+    pub finish_ms: Option<u64>,
+    /// Table versions published by the transaction.
+    pub committed: Vec<(TableId, Version)>,
+    /// Abort reason, if supplied.
+    pub reason: Option<String>,
+    /// Opaque ingestion-defined bytes.
+    pub ext: Vec<u8>,
+}
+
+impl From<TxnRecord> for TxnInfo {
+    fn from(record: TxnRecord) -> Self {
+        Self {
+            txn_id: record.txn_id,
+            db_id: record.db_id,
+            tables: record.tables,
+            label: (!record.label.is_empty()).then_some(record.label),
+            kind: record.kind,
+            state: record.state,
+            owner: record.owner,
+            start_ms: record.start_ms,
+            deadline_ms: record.deadline_ms,
+            finish_ms: (record.finish_ms != 0).then_some(record.finish_ms),
+            committed: record.committed,
+            reason: (!record.reason.is_empty()).then_some(record.reason),
+            ext: record.ext,
+        }
+    }
 }
 
 /// Interpretation of a failed transaction or label precondition at commit.
@@ -229,24 +286,18 @@ pub trait TxnManager: Send + Sync {
     /// deadlines with reason `timeout`, and removes expired terminal records.
     async fn reap_expired(&self, now: SystemTime) -> Result<u64>;
 
-    /// Looks up a transaction record by ID. The scaffold returns Unsupported.
-    ///
-    /// The returned [`TxnRecord::label`] uses the wire format, where an empty
-    /// string means no label. [`TxnHandle`] and [`BeginTxn`] use
-    /// `Option<String>` to represent an optional label.
-    async fn get(&self, _txn: TxnId) -> Result<Option<TxnRecord>> {
+    /// Returns the [`TxnInfo`] view for a transaction ID, or `None` if absent.
+    /// The default implementation returns `Unsupported`.
+    async fn get(&self, _txn: TxnId) -> Result<Option<TxnInfo>> {
         Err(Error::unsupported(
             "TxnManager::get is not implemented in the phase-0 scaffold",
         ))
     }
 
-    /// Looks up the transaction currently referenced by a database label for
-    /// SHOW LOAD and retry decisions. The scaffold returns Unsupported.
-    ///
-    /// The returned [`TxnRecord::label`] uses the wire format, where an empty
-    /// string means no label. [`TxnHandle`] and [`BeginTxn`] use
-    /// `Option<String>` to represent an optional label.
-    async fn by_label(&self, _db: DbId, _label: &str) -> Result<Option<TxnRecord>> {
+    /// Returns the [`TxnInfo`] view for the transaction currently referenced by a
+    /// database label, or `None` if absent. Used by SHOW LOAD and retry decisions.
+    /// The default implementation returns `Unsupported`.
+    async fn by_label(&self, _db: DbId, _label: &str) -> Result<Option<TxnInfo>> {
         Err(Error::unsupported(
             "TxnManager::by_label is not implemented in the phase-0 scaffold",
         ))
@@ -325,6 +376,126 @@ mod tests {
     use ferrolap_common::ErrorKind;
 
     use super::*;
+
+    #[test]
+    fn txn_info_from_record_maps_wire_sentinels() {
+        let cases = [
+            (
+                TxnKind::Insert,
+                TxnState::Prepare,
+                None,
+                None,
+                None,
+                &[][..],
+            ),
+            (
+                TxnKind::StreamLoad,
+                TxnState::Prepared,
+                Some("load"),
+                None,
+                None,
+                &[],
+            ),
+            (
+                TxnKind::Files,
+                TxnState::Aborted,
+                None,
+                Some("timeout"),
+                None,
+                &[],
+            ),
+            (TxnKind::Copy, TxnState::Visible, None, None, Some(30), &[]),
+            (
+                TxnKind::RoutineLoad,
+                TxnState::Prepare,
+                None,
+                None,
+                None,
+                &[0, 255],
+            ),
+            (
+                TxnKind::Compaction,
+                TxnState::Visible,
+                Some("雪"),
+                None,
+                Some(30),
+                &[42],
+            ),
+            (
+                TxnKind::ManifestMerge,
+                TxnState::Visible,
+                None,
+                None,
+                Some(30),
+                &[],
+            ),
+            (
+                TxnKind::Upsert,
+                TxnState::Visible,
+                None,
+                None,
+                Some(30),
+                &[],
+            ),
+            (
+                TxnKind::Delete,
+                TxnState::Aborted,
+                Some("delete"),
+                Some("cancelled"),
+                Some(30),
+                &[1],
+            ),
+            (
+                TxnKind::RowCompaction,
+                TxnState::Visible,
+                None,
+                None,
+                Some(30),
+                &[],
+            ),
+            (TxnKind::Internal, TxnState::Prepare, None, None, None, &[]),
+        ];
+        let owner = TxnOwner {
+            node_id: 4,
+            incarnation: 8,
+        };
+        for (kind, state, label, reason, finish_ms, ext) in cases {
+            let mut record = TxnRecord::new(
+                TxnId(1),
+                DbId(2),
+                vec![TableId(3), TableId(4)],
+                label.unwrap_or_default(),
+                kind,
+                state,
+                owner,
+            );
+            record.start_ms = 10;
+            record.deadline_ms = 40;
+            record.finish_ms = finish_ms.unwrap_or_default();
+            record.reason = reason.unwrap_or_default().to_owned();
+            record.ext = ext.to_vec();
+            if state == TxnState::Visible {
+                record.committed = vec![(TableId(3), Version(5)), (TableId(4), Version(6))];
+            }
+
+            let expected = TxnInfo {
+                txn_id: TxnId(1),
+                db_id: DbId(2),
+                tables: vec![TableId(3), TableId(4)],
+                label: label.map(str::to_owned),
+                kind,
+                state,
+                owner,
+                start_ms: 10,
+                deadline_ms: 40,
+                finish_ms,
+                committed: record.committed.clone(),
+                reason: reason.map(str::to_owned),
+                ext: ext.to_vec(),
+            };
+            assert_eq!(TxnInfo::from(record), expected);
+        }
+    }
 
     #[tokio::test]
     async fn begin_validates_label_before_returning_unsupported() {

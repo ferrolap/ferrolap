@@ -28,11 +28,11 @@ pub use meta::{
     WatchStream,
 };
 pub use record::{
-    LABEL_RECORD_FORMAT_VERSION, LabelRecord, TXN_RECORD_FORMAT_VERSION, TxnOwner, TxnRecord,
-    TxnState, decode_label_record, decode_txn_record, encode_label_record, encode_txn_record,
+    LABEL_RECORD_FORMAT_VERSION, LabelRecord, TxnOwner, TxnState, decode_label_record,
+    encode_label_record,
 };
 pub use table::{ColumnMeta, KeysType, Orientation, TableMeta};
 pub use txn::{
     AbortReason, BeginTxn, CommitExtras, CommittedVersion, StubTxnManager, TxnConflict, TxnHandle,
-    TxnKind, TxnManager,
+    TxnInfo, TxnKind, TxnManager,
 };
