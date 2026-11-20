@@ -263,9 +263,8 @@ impl KeyRange {
     ///
     /// An empty or all-`0xFF` prefix uses a finite exclusive end of
     /// [`KEY_SPACE_END_LEN`] bytes of `0xFF`. This bound is exact for accepted
-    /// keys while `max_key_bytes <= 1024`; `MemMetaStore::with_limits` enforces that.
+    /// keys when the store's `max_key_bytes` is at most 1024.
     pub fn prefix(prefix: &[u8]) -> Self {
-        // NOTE: A store configured with larger keys must avoid prefix(b"").
         let end = prefix
             .iter()
             .rposition(|&byte| byte != u8::MAX)
@@ -280,7 +279,11 @@ impl KeyRange {
         Self::new(Bytes::copy_from_slice(prefix), end)
     }
 
-    /// Builds a range covering all keys when `max_key_bytes <= 1024`.
+    /// Builds a range covering all accepted keys when the store's
+    /// `max_key_bytes` is at most 1024.
+    ///
+    /// The exclusive end is [`KEY_SPACE_END_LEN`] bytes of `0xFF`, as in
+    /// [`Self::prefix`] with an empty prefix.
     pub fn all() -> Self {
         Self::prefix(b"")
     }

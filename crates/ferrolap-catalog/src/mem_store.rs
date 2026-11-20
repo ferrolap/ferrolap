@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use ferrolap_common::{Error, Result};
 use futures::Stream;
 
 use crate::{
@@ -389,17 +390,21 @@ impl MemMetaStore {
 
     /// Sets the limits used to validate write batches.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `limits.max_key_bytes >= KEY_SPACE_END_LEN` (1025). The finite upper
-    /// bound used by `KeyRange::all()` and `KeyRange::prefix` is exact only below that.
-    pub fn with_limits(mut self, limits: MetaLimits) -> Self {
-        assert!(
-            limits.max_key_bytes < KEY_SPACE_END_LEN,
-            "max_key_bytes must be below KEY_SPACE_END_LEN ({KEY_SPACE_END_LEN})"
-        );
+    /// Returns `InvalidArgument` if `limits.max_key_bytes` exceeds 1024.
+    /// The finite upper bound used by [`KeyRange::all`] and all-`0xFF` prefixes
+    /// requires keys shorter than [`KEY_SPACE_END_LEN`].
+    pub fn with_limits(mut self, limits: MetaLimits) -> Result<Self> {
+        if limits.max_key_bytes >= KEY_SPACE_END_LEN {
+            return Err(Error::invalid_argument(format!(
+                "max_key_bytes must be at most {} (got {})",
+                KEY_SPACE_END_LEN - 1,
+                limits.max_key_bytes
+            )));
+        }
         self.limits = limits;
-        self
+        Ok(self)
     }
 
     /// Sets the replay history capacity in events and trims existing history.
@@ -1227,13 +1232,17 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "KEY_SPACE_END_LEN")]
     fn with_limits_rejects_keys_beyond_the_finite_key_space_bound() {
-        let limits = MetaLimits {
-            max_key_bytes: KEY_SPACE_END_LEN,
+        let mut limits = MetaLimits {
+            max_key_bytes: 1024,
             ..MetaLimits::phase0()
         };
-        let _ = MemMetaStore::new().with_limits(limits);
+        let store = MemMetaStore::new().with_limits(limits).unwrap();
+        assert_eq!(store.limits().max_key_bytes, 1024);
+
+        limits.max_key_bytes = 1025;
+        let err = MemMetaStore::new().with_limits(limits).err().unwrap();
+        assert_eq!(err.kind(), &ferrolap_common::ErrorKind::InvalidArgument);
     }
 
     #[test]
@@ -1444,7 +1453,7 @@ mod tests {
             max_key_bytes: 8,
             max_value_bytes: 16,
         };
-        let store = MemMetaStore::new().with_limits(limits);
+        let store = MemMetaStore::new().with_limits(limits).unwrap();
         assert_eq!(store.limits(), limits);
         let long_key = put("too-long!", vec![0; 65]);
         let long_value = put("long", vec![0; 65]);
