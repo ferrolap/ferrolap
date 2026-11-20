@@ -17,6 +17,8 @@ use crate::{
 };
 
 const MAX_ATTEMPTS: usize = 3;
+const MAX_ENCODED_REASON_BYTES: usize = 16;
+const LONG_ABORT_REASON: &str = "reason too long";
 const PAGE_SIZE: usize = 128;
 const UNLABELED_KEEP_MS: u64 = 60 * 60 * 1000;
 const LABELED_KEEP_MS: u64 = 3 * 24 * UNLABELED_KEEP_MS;
@@ -25,6 +27,10 @@ const LABELED_KEEP_MS: u64 = 3 * 24 * UNLABELED_KEEP_MS;
 ///
 /// Transaction state and indexes are shared through that store. With an
 /// in-memory store, this manager is intended for development and tests.
+///
+/// In phase 0, reaping temporarily scans all transaction records for
+/// PREPARED entries and uses `deadline_ms` as a proxy for `prepared_deadline`.
+/// The commit callback is a no-op because this manager has no local cache.
 pub struct MetaTxnManager<S: MetaStore + ?Sized> {
     store: Arc<S>,
     owner: TxnOwner,
@@ -74,14 +80,17 @@ impl<S: MetaStore + ?Sized> MetaTxnManager<S> {
         finish_ms: u64,
     ) -> Result<BatchOutcome> {
         record.state = TxnState::Aborted;
-        record.reason = reason.to_owned();
+        // Bound the encoded payload, including JSON escaping but excluding quotes.
+        record.reason = if reason.len() <= MAX_ENCODED_REASON_BYTES
+            && serde_json::to_vec(reason)
+                .is_ok_and(|json| json.len() <= MAX_ENCODED_REASON_BYTES + 2)
+        {
+            reason.to_owned()
+        } else {
+            LONG_ABORT_REASON.to_owned()
+        };
         record.finish_ms = finish_ms;
-        let mut ops = vec![MetaOp::Expect {
-            key: txn_key(record.txn_id),
-            expected: Some(raw),
-        }];
-        ops.extend(terminal_writes(&record)?.into_iter().map(write_op));
-        self.apply(ops).await
+        self.apply(terminal_ops(&record, raw, None)?).await
     }
 
     async fn abort_running(&self, reason: &str, now_ms: u64, timed_out_only: bool) -> Result<u64> {
@@ -210,13 +219,38 @@ impl<S: MetaStore + ?Sized> TxnManager for MetaTxnManager<S> {
         record.deadline_ms = record.start_ms.saturating_add(millis(timeout));
         record.ext = req.ext.to_vec();
         let prepare = Bytes::from(encode_txn_record(&record)?);
+        let label = req
+            .label
+            .as_ref()
+            .map(|label| {
+                Ok::<_, Error>(MetaExpect {
+                    key: label_key(req.db, label),
+                    expected: Some(encode_label_record(&LabelRecord::new(txn))?.into()),
+                })
+            })
+            .transpose()?;
+
+        // A u64 timestamp can use all 20 decimal digits. Check the actual
+        // encoded records and include the original PREPARE bytes in both batches.
+        let limits = self.store.limits();
+        record.finish_ms = u64::MAX;
+        record.state = TxnState::Visible;
+        limits
+            .check_batch(&terminal_ops(&record, prepare.clone(), label.clone())?)
+            .map_err(begin_error)?;
+        record.state = TxnState::Aborted;
+        record.reason = "x".repeat(MAX_ENCODED_REASON_BYTES);
+        limits
+            .check_batch(&terminal_ops(&record, prepare.clone(), None)?)
+            .map_err(begin_error)?;
+
         let handle = TxnHandle::new(txn, req.db, req.label, record.deadline_ms, prepare.clone())?;
 
         for _ in 0..MAX_ATTEMPTS {
             let mut ops = Vec::new();
-            if let Some(label) = handle.label() {
-                let key = label_key(req.db, label);
-                let raw = self.read(&key).await?;
+            if let Some(MetaExpect { key, expected }) = &label {
+                let name = handle.label().expect("labeled transaction");
+                let raw = self.read(key).await?;
                 ops.push(MetaOp::Expect {
                     key: key.clone(),
                     expected: raw.clone(),
@@ -230,7 +264,7 @@ impl<S: MetaStore + ?Sized> TxnManager for MetaTxnManager<S> {
                     if previous.state != TxnState::Aborted {
                         return Err(Error::label_already_exists(
                             req.db,
-                            label,
+                            name,
                             old,
                             previous.state,
                         ));
@@ -241,8 +275,8 @@ impl<S: MetaStore + ?Sized> TxnManager for MetaTxnManager<S> {
                     });
                 }
                 ops.push(MetaOp::Put {
-                    key,
-                    value: encode_label_record(&LabelRecord::new(txn))?.into(),
+                    key: key.clone(),
+                    value: expected.clone().expect("encoded label reservation"),
                 });
             }
             ops.push(MetaOp::Put {
@@ -253,7 +287,7 @@ impl<S: MetaStore + ?Sized> TxnManager for MetaTxnManager<S> {
                 key: run_key(record.start_ms, txn),
                 value: Bytes::new(),
             });
-            if applied(self.apply(ops).await?) {
+            if applied(self.store.write_batch(ops).await.map_err(begin_error)?) {
                 return Ok(handle);
             }
         }
@@ -448,6 +482,23 @@ fn terminal_writes(record: &TxnRecord) -> Result<[MetaWrite; 3]> {
     ])
 }
 
+fn terminal_ops(
+    record: &TxnRecord,
+    prepare: Bytes,
+    label: Option<MetaExpect>,
+) -> Result<Vec<MetaOp>> {
+    let mut ops = Vec::new();
+    if let Some(MetaExpect { key, expected }) = label {
+        ops.push(MetaOp::Expect { key, expected });
+    }
+    ops.push(MetaOp::Expect {
+        key: txn_key(record.txn_id),
+        expected: Some(prepare),
+    });
+    ops.extend(terminal_writes(record)?.into_iter().map(write_op));
+    Ok(ops)
+}
+
 fn write_op(write: MetaWrite) -> MetaOp {
     match write {
         MetaWrite::Put { key, value } => MetaOp::Put { key, value },
@@ -461,6 +512,13 @@ fn millis(duration: Duration) -> u64 {
 
 fn applied(outcome: BatchOutcome) -> bool {
     matches!(outcome, BatchOutcome::Applied { .. })
+}
+
+fn begin_error(error: MetaError) -> Error {
+    match error {
+        MetaError::TooLarge { .. } => Error::invalid_argument(error.to_string()),
+        _ => store_error(error),
+    }
 }
 
 fn store_error(error: MetaError) -> Error {

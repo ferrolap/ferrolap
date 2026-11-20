@@ -204,7 +204,7 @@ pub struct TxnInfo {
     pub deadline_ms: u64,
     /// Finish time in Unix milliseconds, if the transaction has finished.
     pub finish_ms: Option<u64>,
-    /// Table versions published by the transaction.
+    /// Table versions published by the transaction. Empty in M1.
     pub committed: Vec<(TableId, Version)>,
     /// Abort reason, if supplied.
     pub reason: Option<String>,
@@ -259,7 +259,9 @@ pub trait TxnManager: Send + Sync {
     /// label under `x/lbl/{db}/{label}` if it is absent or points to an ABORTED
     /// transaction. Reuse checks the original bytes of both records.
     /// An occupied label returns `AlreadyExists(Label { db, label, existing_txn, existing_state })`.
-    /// An empty label returns `InvalidArgument`.
+    /// An empty label returns `InvalidArgument`. [`crate::MetaTxnManager`] also
+    /// returns it when the request cannot fit the store limits for terminal
+    /// transaction writes.
     async fn begin(&self, req: BeginTxn) -> Result<TxnHandle>;
 
     /// Returns conditions and writes for the Committer's table-head batch.
@@ -272,12 +274,14 @@ pub trait TxnManager: Send + Sync {
     ///   entry, and a put of its `x/exp/` entry.
     fn commit_extras(&self, handle: &TxnHandle) -> CommitExtras;
 
-    /// Updates in-memory state after the commit batch succeeds. The caller
-    /// passes the final committed version as the catalog's [`CommittedVersion`].
+    /// Receives the final [`CommittedVersion`] after the commit batch succeeds.
+    /// [`crate::MetaTxnManager`] has no local cache to update in M1.
     fn on_committed(&self, handle: TxnHandle, committed: &CommittedVersion);
 
     /// Changes PREPARE to ABORTED with the given reason, conditional on the
     /// record still being PREPARE. VISIBLE transactions remain unchanged.
+    /// [`crate::MetaTxnManager`] substitutes a short fallback when the JSON-encoded
+    /// reason exceeds 16 bytes excluding the surrounding quotes.
     async fn abort(&self, handle: TxnHandle, reason: AbortReason) -> Result<()>;
 
     /// Returns the earliest `start_ms` among PREPARE transactions for GC, or

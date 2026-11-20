@@ -568,6 +568,154 @@ async fn lifecycle_batches_fit_five_operations_across_pages() {
     assert_eq!(manager.by_label(DB, "reuse").await.unwrap(), None);
 }
 
+// Use a fresh store for each boundary case so the transaction ID has the same
+// encoded width as the reference record.
+async fn boundary_sizes(req: BeginTxn) -> (usize, usize, usize) {
+    let (manager, _) = setup(MemMetaStore::new());
+    let handle = manager.begin(req).await.unwrap();
+    let mut record = decode_txn_record(handle.prepare_bytes()).unwrap();
+    record.state = TxnState::Aborted;
+    record.finish_ms = u64::MAX;
+    record.reason = "0123456789abcdef".into();
+    let prepare = handle.prepare_bytes().len();
+    let aborted = encode_txn_record(&record).unwrap().len();
+    let keys = 2 * txn_key(handle.txn()).as_slice().len()
+        + run_key(START, handle.txn()).as_slice().len()
+        + exp_key(u64::MAX, handle.txn()).as_slice().len();
+    (prepare, aborted, prepare + aborted + keys)
+}
+
+#[tokio::test]
+async fn begin_rejects_prepare_that_leaves_no_terminal_space() {
+    let mut req = request(Some("load"));
+    req.ext = vec![0xff; 256].into();
+    let (prepare, _, _) = boundary_sizes(req.clone()).await;
+    let store = MemMetaStore::new()
+        .with_limits(MetaLimits {
+            max_value_bytes: prepare,
+            ..MetaLimits::phase0()
+        })
+        .unwrap();
+    let (manager, _) = setup(store);
+    assert_eq!(
+        manager.begin(req).await.unwrap_err().kind(),
+        &ErrorKind::InvalidArgument
+    );
+    assert!(manager.by_label(DB, "load").await.unwrap().is_none());
+    assert!(manager.get(TxnId(1)).await.unwrap().is_none());
+    assert!(manager.oldest_active_start().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn begin_rejects_abort_batch_one_byte_over_limit() {
+    let req = request(None);
+    let (_, _, batch) = boundary_sizes(req.clone()).await;
+    for limits in [
+        MetaLimits {
+            max_batch_bytes: batch - 1,
+            ..MetaLimits::phase0()
+        },
+        MetaLimits {
+            max_batch_ops: 3,
+            ..MetaLimits::phase0()
+        },
+    ] {
+        let (manager, _) = setup(MemMetaStore::new().with_limits(limits).unwrap());
+        assert_eq!(
+            manager.begin(req.clone()).await.unwrap_err().kind(),
+            &ErrorKind::InvalidArgument
+        );
+        assert!(manager.get(TxnId(1)).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn terminal_paths_fit_reserved_value_and_batch_boundaries() {
+    let mut labeled = request(Some("load"));
+    labeled.ext = vec![0xff; 256].into();
+    let unlabeled = request(None);
+    let (_, value, _) = boundary_sizes(labeled.clone()).await;
+    let (_, _, batch) = boundary_sizes(unlabeled.clone()).await;
+    for (req, limits) in [
+        (
+            labeled,
+            MetaLimits {
+                max_value_bytes: value,
+                ..MetaLimits::phase0()
+            },
+        ),
+        (
+            unlabeled,
+            MetaLimits {
+                max_batch_bytes: batch,
+                ..MetaLimits::phase0()
+            },
+        ),
+    ] {
+        for (action, state, reason) in [
+            ("abort", TxnState::Aborted, Some("0123456789abcdef")),
+            ("commit", TxnState::Visible, None),
+            ("reap", TxnState::Aborted, Some("timeout")),
+            ("recover", TxnState::Aborted, Some("server restarted")),
+        ] {
+            let (manager, clock) = setup(MemMetaStore::new().with_limits(limits).unwrap());
+            let handle = manager.begin(req.clone()).await.unwrap();
+            clock.store(u64::MAX, Ordering::Relaxed);
+            match action {
+                "abort" => manager
+                    .abort(
+                        handle.clone(),
+                        AbortReason {
+                            message: reason.unwrap().into(),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                "commit" => assert!(applied(commit(&manager, &handle).await)),
+                "reap" => assert_eq!(manager.reap_expired(timestamp(u64::MAX)).await.unwrap(), 1),
+                "recover" => assert_eq!(manager.recover_on_startup().await.unwrap(), 1),
+                _ => unreachable!(),
+            }
+            let info = manager.get(handle.txn()).await.unwrap().unwrap();
+            assert_eq!(info.state, state);
+            assert_eq!(info.reason.as_deref(), reason);
+            assert_eq!(info.finish_ms, Some(u64::MAX));
+            assert!(manager.oldest_active_start().await.unwrap().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn abort_replaces_oversized_json_reason_and_releases_label() {
+    let req = request(Some("load"));
+    let (_, value, _) = boundary_sizes(req.clone()).await;
+    for message in ["雪".repeat(100), "\0".repeat(3)] {
+        let (manager, _) = setup(
+            MemMetaStore::new()
+                .with_limits(MetaLimits {
+                    max_value_bytes: value,
+                    ..MetaLimits::phase0()
+                })
+                .unwrap(),
+        );
+        let handle = manager.begin(req.clone()).await.unwrap();
+        manager
+            .abort(handle, AbortReason { message })
+            .await
+            .unwrap();
+        let info = manager.by_label(DB, "load").await.unwrap().unwrap();
+        assert_eq!(info.reason.as_deref(), Some("reason too long"));
+        assert_eq!(
+            manager
+                .reap_expired(timestamp(START + LABELED_KEEP_MS + 1))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(manager.begin(req.clone()).await.is_ok());
+    }
+}
+
 #[test]
 fn transaction_keys_use_ordered_fixed_width_segments() {
     assert_eq!(
