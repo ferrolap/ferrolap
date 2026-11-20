@@ -8,7 +8,7 @@
 use arrow::datatypes::SchemaRef;
 use ferrolap_catalog::TableMeta;
 use ferrolap_common::{Error, Result};
-use ferrolap_sql::{IdentifierPolicy, MySqlPolicy};
+use ferrolap_sql::{Ident, IdentifierPolicy, MySqlPolicy};
 use ferrolap_storage_api::ensure_phase0_write;
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
 
@@ -16,8 +16,9 @@ pub fn projected_field_count(schema: &SchemaRef) -> usize {
     schema.fields().len()
 }
 
+/// Matches a load field name against a catalog column using MySQL rules.
 pub fn column_name_matches(reference: &str, defined: &str) -> bool {
-    MySqlPolicy.column_matches(reference, defined)
+    MySqlPolicy.column_matches(&Ident::unquoted(reference), defined)
 }
 
 pub fn check_loaded_varchar(value: &str, limit: usize) -> VarcharCheck {
@@ -66,6 +67,13 @@ mod tests {
     }
 
     #[test]
+    fn section_6_8_load_field_names_use_mysql_case_folding() {
+        assert!(column_name_matches("A", "a"));
+        assert!(column_name_matches("Straße", "STRASSE"));
+        assert!(!column_name_matches("é", "e"));
+    }
+
+    #[test]
     fn pk_load_is_unsupported_and_not_success() {
         let err = execute_stream_load(&table(KeysType::PrimaryKeys, Orientation::Row)).unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
@@ -87,7 +95,6 @@ mod tests {
                 .message()
                 .contains("two_phase_commit")
         );
-        assert!(column_name_matches("A", "a"));
         assert!(matches!(
             check_loaded_varchar("é", 1),
             VarcharCheck::Ok { chars: 1, .. }
