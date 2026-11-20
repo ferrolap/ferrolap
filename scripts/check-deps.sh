@@ -14,7 +14,7 @@ from collections import defaultdict
 from pathlib import Path
 
 def load_metadata(all_features):
-    cmd = ["cargo", "metadata", "--format-version", "1", "--locked", "--offline"]
+    cmd = ["cargo", "metadata", "--format-version", "1", "--locked"]
     if all_features:
         cmd.append("--all-features")
     return json.loads(subprocess.check_output(cmd, text=True))
@@ -25,8 +25,10 @@ def is_datafusion(name):
 def is_forbidden_impl(name):
     return name.startswith("ferrolap-protocol-") or name in {
         "ferrolap-storage-columnar",
+        "ferrolap-storage-row",
         "ferrolap-meta-local",
         "opensrv-mysql",
+        "redb",
     }
 
 def family(name):
@@ -216,7 +218,7 @@ def check_metadata(meta, label):
     return errors
 
 def check_tree(all_features, label):
-    cmd = ["cargo", "tree", "--workspace", "--locked", "--offline", "--prefix", "none"]
+    cmd = ["cargo", "tree", "--workspace", "--locked", "--prefix", "none"]
     if all_features:
         cmd.append("--all-features")
 
