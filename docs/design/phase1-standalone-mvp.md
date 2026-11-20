@@ -566,7 +566,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
   4. **启动检查**：`orphan_grace_period` 必须大于 `max(txn_timeout, stream_load_max_timeout)` + `gc_clock_skew_margin`（默认 30m + 5min），否则拒绝启动。
 
   因为有启动清理和事务超时（P10），崩溃残留或卡住的 `PREPARE` 事务不会让“最早开始时间”一直停在过去。对比文档风险 6（旧文件累积）由此覆盖。
-- **TRUNCATE**：提交一个空 Snapshot，同时 `TableHead.data_epoch + 1`（与进行中导入的冲突见上）。**DROP TABLE**：删除 catalog 项和表头指针，文件交给 GC 延迟清理。
+- **TRUNCATE**：提交一个空 Snapshot，同时 `TableHead.data_epoch + 1`（与进行中导入的冲突见上）。**DROP TABLE**：DDL 层从当前表头的 `snapshot_path` 提取实际对象前缀并传给 catalog；catalog 同批记录到 `g/drop/{table_id}` 并删除 catalog 项和表头。GC 按记录的前缀延迟清理（元数据 §3.8、存储 §5.7）。
 - **Compaction 与 Manifest 合并**：都以 `CommitOp::Replace` 提交，走同一套第 3~6 步，并登记为进行中事务（P11）。要替换的 Manifest 如果已不在最新 Snapshot 中（例如被 TRUNCATE），本次结果放弃，产物交给 GC。**Manifest 合并默认开启**：当前 Snapshot 的 Manifest 数超过 `max_manifests` 时，把较小的若干个合并成一个，只改写元数据，不读写数据文件。**数据 Compaction（size-tiered）默认关闭**：可配置开启，也可用 `ADMIN COMPACT TABLE` 或 HTTP 接口手动触发。单次合并最多 `max_merge_count`（默认 16）个文件，已达 `target_file_size` 的文件跳过，因此单次输入不超过约 4GB。规则和参数见存储设计 r3.15 §6.5。
 - **小文件保护**：单表可见数据文件数超过 `max_files_per_table`（默认 10,000）时拒绝写入，返回 `ResourceExhausted`，并提示开启 Compaction 或改用批量导入。`writer()` 打开时预检，写入中与提交前再检查。服务端攒批写入在阶段 1 做。
 

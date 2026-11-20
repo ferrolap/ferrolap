@@ -707,7 +707,7 @@ LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `
 
 #### 4.6.6 DROP 级联（M7）
 
-- **DROP TABLE**（同一批次）：删名字和表头，写 `g/drop/{t}`；把目标为该表、尚未结束的 Routine Load 作业同批置为 CANCELLED 并 `epoch+1`。进行中的导入因表头 `Expect` 失败而中止（`TableNotFound`），事务置 ABORTED。label/txn **不立即删**，按自身 3 天过期，保留期内 `SHOW LOAD` 仍可查。ID 永不复用。
+- **DROP TABLE**（同一批次）：按键删除名字、表元数据和表头，写入带有实际对象前缀 `storage_prefix` 的 `g/drop/{t}`（元数据 §3.8）；把目标为该表、尚未结束的 Routine Load 作业同批置为 CANCELLED 并 `epoch+1`。进行中的导入因表头 `Expect` 失败而中止（`TableNotFound`），事务置 ABORTED。label/txn **不立即删**，按自身 3 天过期，保留期内 `SHOW LOAD` 仍可查。ID 永不复用。
 - **DROP DATABASE**：先释放库名并标为 `Dropping`（新库得到新 `db_id`），再逐表执行、取消剩余作业、删 Stage，最后删库记录；可中断、可续做。
 
 
@@ -1244,7 +1244,7 @@ M1–M7 已全部退结，见 §4.6。实现期若文档个别用名或 `max_bat
 
 原列于本节的 A-10 已随 P-10 退结；A-11 已由架构师 2026-11-13 拍板、经项目经理转达写入（§1.9、§5.5）。
 
-- **Issue #25 待办（架构师、接入）** 确定提交期 `TxnConflict::LabelTaken` 的 HTTP `ExistingJobStatus` 契约。两种待评估方案是重读 label 指向的事务以取得状态，或允许该响应省略字段。决定后同步 §4.6.1、§5.3 和测试计划的 M6 验收。
+- **Issue #25 剩余待办（架构师、接入）** 确定提交期 `TxnConflict::LabelTaken` 的 HTTP `ExistingJobStatus` 契约。两种待评估方案是重读 label 指向的事务以取得状态，或允许该响应省略字段。决定后同步 §4.6.1、§5.3 和测试计划的 M6 验收。
 
 ### 16.6 其他未定（本文内部；留到实现或与 SQL / 产品对齐时再定）
 

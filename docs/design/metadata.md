@@ -757,17 +757,17 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 
 基本原则：**ID 永不复用**（§3.6.5），所以以 `db_id` / `table_id` 为前缀的残留记录不会被新对象误认，可以安全地延迟清理；必须同步完成的只有“让名字可复用”和“阻止进行中的工作继续生效”。
 
-**DROP TABLE**（一个写批次，受 §1.7 上限）：
+**DROP TABLE**（Issue #25，选项 2 已定）：DDL 层先加载当前 `TableHead`，再用 storage-api 的前缀提取辅助函数（如 `prefix_from_snapshot_path`）从 `snapshot_path` 取得对象实际所在的表前缀，随后调用 `drop_table(db, table, storage_prefix: &str)`。表头缺失、读取或解码失败，或路径无法提取合法前缀，均返回 `Internal`，不使用 `PathLayout` 重算。
+
+catalog 不解码表头。它在写入前校验 `storage_prefix` 非空且符合存储 §5.1 的表前缀形态，校验失败返回 `Internal`。校验通过后同批写入 `g/drop/{t}`，并按键删除 `c/tbn`、`c/tb` 和 `t/head`（受 §1.7 上限）：
 
 ```text
 [ Expect(c/tbn/{db}/{name} == table_id),  Delete c/tbn/..,  Delete c/tb/{t},
-  Expect(t/head/{t} == 当前值),            Delete t/head/{t},
+  Expect(t/head/{t} == 当前原始字节),            Delete t/head/{t},
   Put g/drop/{t} = {db_id, dropped_ms, storage_prefix},
   对每个目标为 t、状态不是 STOPPED/CANCELLED 的 Routine Load 作业：
       Expect(l/rl/job/.. == 原始字节),  Put(state = CANCELLED, epoch + 1, reason = "table dropped") ]
 ```
-
-**待定**：DROP TABLE 的 `storage_prefix` 由哪一层提供。
 
 | 对象 | 处理 |
 | --- | --- |
@@ -782,7 +782,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 **DROP DATABASE**（多个写批次，可中断、可续做）：
 
 1. 第一批：`Expect(c/db/{db} == 读到的 state 为 Normal 的原始字节)`（与 `CREATE TABLE` 第 0 项配合：删库第一批先落盘，之后的建表会因 `c/db` 的 `Expect` 失败；建表先落盘则不影响本批，由第 2 步的后台级联清理这张表）、`Expect(c/dbn/{name} == db_id)`、`Delete c/dbn/{name}`（名字立即可复用，新库得到新的 `db_id`）、`Put c/db/{db}.state = Dropping`、`Put g/dropdb/{db}`。
-2. 后台任务逐表执行上面的 DROP TABLE 批次；把库内剩余的 Routine Load 作业置为 CANCELLED；删除库内 Stage（`c/stage/`、`c/stagen/{db}/..`；内部 Stage 的对象前缀交给 GC，接入草案 §10.1）。
+2. 后台任务逐表执行上面的 DROP TABLE 流程（先从当前表头取得实际表前缀，再执行写批次）；把库内剩余的 Routine Load 作业置为 CANCELLED；删除库内 Stage（`c/stage/`、`c/stagen/{db}/..`；内部 Stage 的对象前缀交给 GC，接入草案 §10.1）。
 3. 最后一批：`Delete c/db/{db}`、`Delete g/dropdb/{db}`。
 4. 进程中途崩溃：后台任务启动时扫描 `g/dropdb/` 续做。`Dropping` 状态的库对用户不可见。
 
@@ -1250,7 +1250,7 @@ pub enum CommitOutcome {
 | S6 | 扫描计划输出 `(partition_id, bucket_id)` 与估算字节 | **部分对齐，仍开放** | 存储 r3.15 §9.4 `PlannedFile.bucket_id`、`size` 已有；缺 `partition_id`（阶段 1 补，MVP 可暂缺） |
 | S7 | 旧 `schema_version` 文件的读取（补 NULL，按列 ID 匹配） | **已对齐（存储侧）** | 存储 r3.15 §9.6 O8：从 MVP 写入起 Arrow / Parquet 字段带 `PARQUET_FIELD_ID_META_KEY`（值 = `ColumnId`）。其余是查询侧事项 |
 | S8 | 版本粒度：表级 | **已对齐** | 存储 r3.15 §6.4、§11.1 Q8；本文 MD7。分区级冲突检测细节见 §3.4，待共同确认 |
-| S9 | `DROP TABLE` 回收与 `g/drop/` | **部分对齐，仍开放** | 存储 r3.15 §5.7：删除 catalog 与表头，GC 在 `snapshot_retention` 之后按前缀删除。本文 §3.8 增加同批写入 `g/drop/{t}`（含 `storage_prefix`），作为 GC 的待清理清单，避免“扫全库找已删表”。请存储确认 GC 扫描 `g/drop/` |
+| S9 | `DROP TABLE` 回收与 `g/drop/` | **已定（Issue #25，选项 2）** | DDL 层从当前表头取得实际表前缀，catalog 按 §3.8 同批写入 `g/drop/{t}` 并删除 catalog 项与表头。GC 扫描 `g/drop/`，用记录的 `storage_prefix` 回收对象（存储 §5.7） |
 | S10 | 路径一律相对存储根 | **已对齐** | 存储 r3.15 §5.3 `ManifestRef.path`、`DataFileEntry.path` 为相对路径 |
 | S11 | 启动恢复的调用方 | **单机已对齐，分布式仍开放** | 存储 r3.15 §5.6 已把 `TxnManager::recover_on_startup()` 列入启动流程（只把 PREPARE 置 ABORTED，PREPARED 保留）。分布式建议由持有 `sys/owner/gc` 租约的元数据节点做表头 / Snapshot 完整性的后台校验（例如 `StorageEngine::verify_heads`），不阻塞服务启动。请存储确认该接口 |
 | S12 | 对象存储语义自检 | **部分对齐，仍开放** | 存储 r3.15 §4.4 给出一致性假设。节点进入 Active 前的“新建对象后立即读、列举可见”自检尚未规定，请存储提供或同意由节点管理调用存储的探测接口 |
