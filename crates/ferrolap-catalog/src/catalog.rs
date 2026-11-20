@@ -46,7 +46,8 @@ pub trait CatalogStore: Send + Sync {
     /// and records the drop for GC. The caller supplies the actual object prefix
     /// from the current head's snapshot path. Its table ID must match `table`.
     /// Its database ID identifies the original object location.
-    /// An invalid prefix or a missing head for an existing table returns `Internal`.
+    /// An invalid prefix or a missing or unreadable head for an existing table
+    /// returns `Internal`.
     /// A missing table or a table in another database returns `TableNotFound`.
     async fn drop_table(&self, db: DbId, table: TableId, storage_prefix: &str) -> Result<()>;
 
@@ -275,8 +276,10 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
 
         let head_key = table_head_key(table);
         let head_raw = self
-            .read(&head_key)
-            .await?
+            .store
+            .get(head_key.as_slice(), ReadOptions::default())
+            .await
+            .map_err(|err| Error::internal(format!("could not read table head for DROP: {err}")))?
             .ok_or_else(|| Error::internal("missing table head for DROP"))?;
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)

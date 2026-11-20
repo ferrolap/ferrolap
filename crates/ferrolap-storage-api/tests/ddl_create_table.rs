@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,11 +12,11 @@ use uuid::Uuid;
 
 use ferrolap_catalog::{
     BatchOutcome, CatalogStore, CommitExtras, DatabaseMeta, DatabaseState, IdSequence, KeyRange,
-    KeysType, LeaseId, LeaseInfo, ListCursor, ListPage, MemMetaStore, MetaCatalogStore, MetaExpect,
-    MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, MetaWrite, Orientation, OrphanTombstone,
-    ReadOptions, Revision, TableMeta, WatchStart, WatchStream, database_key, database_name_key,
-    decode_table_drop, drop_table_key, encode_database_meta, encode_orphan_tombstone,
-    orphan_table_key, table_head_key, table_key, table_name_key,
+    KeysType, LeaseId, LeaseInfo, ListCursor, ListPage, MemMetaStore, MetaCatalogStore, MetaError,
+    MetaExpect, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, MetaWrite, Orientation,
+    OrphanTombstone, ReadOptions, Revision, TableMeta, WatchStart, WatchStream, database_key,
+    database_name_key, decode_table_drop, drop_table_key, encode_database_meta,
+    encode_orphan_tombstone, orphan_table_key, table_head_key, table_key, table_name_key,
 };
 use ferrolap_common::{
     AlreadyExistsTarget, ColumnId, DbId, Error, ErrorKind, Result, TableId, Version,
@@ -925,6 +926,46 @@ async fn drop_table_rejects_head_removed_between_reads_without_writing() {
 }
 
 #[tokio::test]
+async fn drop_table_second_head_read_errors_are_internal_without_submitting_batch() {
+    let (store, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let id = create_table_with_retry(&catalog, db, |id| table(id, db, "t"), &objects, created_ms)
+        .await
+        .unwrap();
+    let keys = [
+        table_head_key(id),
+        table_key(id),
+        table_name_key(db, "t"),
+        drop_table_key(id),
+    ];
+    let mut before = Vec::new();
+    for key in &keys {
+        before.push(raw(&store, key).await);
+    }
+
+    for error in [
+        MetaError::Timeout,
+        MetaError::Unavailable,
+        MetaError::Unsupported("injected read failure".into()),
+    ] {
+        let mut observer = ObservedStore::new(store.clone(), []);
+        observer.second_get_error = Some((table_head_key(id), error.clone()));
+        let observer = Arc::new(observer);
+        let catalog = MetaCatalogStore::new(observer.clone());
+
+        let err = drop_table_from_head(observer.as_ref(), &catalog, db, id)
+            .await
+            .unwrap_err();
+        assert_eq!(observer.observed_gets.load(Ordering::Relaxed), 2);
+        assert_eq!(err.kind(), &ErrorKind::Internal, "{error}");
+        assert!(observer.submitted.lock().unwrap().is_empty());
+        for (key, value) in keys.iter().zip(&before) {
+            assert_eq!(&raw(&store, key).await, value);
+        }
+    }
+}
+
+#[tokio::test]
 async fn stale_drop_cannot_remove_concurrently_recreated_table() {
     let (store, catalog, db) = setup().await;
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -986,6 +1027,8 @@ struct ObservedStore {
     changes: Mutex<VecDeque<MetaOp>>,
     submitted: Mutex<Vec<Vec<MetaOp>>>,
     delete_after_get: Option<MetaKey>,
+    second_get_error: Option<(MetaKey, MetaError)>,
+    observed_gets: AtomicUsize,
     batch_pause: Option<(Notify, Notify)>,
 }
 
@@ -996,6 +1039,8 @@ impl ObservedStore {
             changes: Mutex::new(changes.into_iter().collect()),
             submitted: Mutex::default(),
             delete_after_get: None,
+            second_get_error: None,
+            observed_gets: AtomicUsize::default(),
             batch_pause: None,
         }
     }
@@ -1004,6 +1049,12 @@ impl ObservedStore {
 #[async_trait]
 impl MetaStore for ObservedStore {
     async fn get(&self, key: &[u8], opt: ReadOptions) -> MetaResult<Option<Bytes>> {
+        if let Some((observed_key, error)) = &self.second_get_error
+            && observed_key.as_slice() == key
+            && self.observed_gets.fetch_add(1, Ordering::Relaxed) == 1
+        {
+            return Err(error.clone());
+        }
         let value = self.inner.get(key, opt).await?;
         if let Some(head_key) = &self.delete_after_get
             && head_key.as_slice() == key
