@@ -71,7 +71,7 @@ pub(crate) fn snapshot_path(db: DbId, table: TableId, version: Version, id: Uuid
 
 /// Extracts the table's actual object prefix from `<prefix>/snapshot/<file>`.
 ///
-/// Returns the storage-root-relative prefix with its trailing slash. The file
+/// Returns the table root `db_<u64>/tbl_<u64>/`. The file
 /// name must be a 20-digit version followed by an underscore, a UUIDv7, and
 /// `.json`. Malformed paths return `Internal`.
 pub fn prefix_from_snapshot_path(snapshot_path: &str) -> Result<String> {
@@ -178,13 +178,6 @@ mod tests {
             prefix_from_snapshot_path(INITIAL_PATH).unwrap(),
             "db_8/tbl_3/"
         );
-        assert_eq!(
-            prefix_from_snapshot_path(
-                &INITIAL_PATH.replace("db_8/tbl_3", "layout/snapshot/tables/a")
-            )
-            .unwrap(),
-            "layout/snapshot/tables/a/"
-        );
     }
 
     #[test]
@@ -192,6 +185,9 @@ mod tests {
         let (_, file) = INITIAL_PATH.rsplit_once('/').unwrap();
         for dir in [
             "snapshot",
+            "db_8/snapshot",
+            "layout/snapshot/tables/a/snapshot",
+            "db_8/tbl_3/subdir/snapshot",
             "/tbl_3/snapshot",
             "tbl_3//snapshot",
             "tbl_3/../snapshot",

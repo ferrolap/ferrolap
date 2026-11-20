@@ -112,22 +112,28 @@ impl TableDropMarker {
     }
 }
 
-/// Validates a nonempty, storage-root-relative object prefix with a trailing slash.
+/// Validates a table root of the form `db_<u64>/tbl_<u64>/`.
 ///
-/// Components must be nonempty and cannot be `.` or `..`. Backslashes and control
-/// characters are forbidden. An invalid prefix returns `Internal`.
+/// Both IDs must contain only ASCII decimal digits. An invalid prefix returns
+/// `Internal`.
 pub fn validate_storage_prefix(prefix: &str) -> Result<()> {
-    let valid = prefix.strip_suffix('/').is_some_and(|path| {
-        path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && !part.contains('\\')
-                && !part.chars().any(char::is_control)
-        })
-    });
-    if !valid {
-        return Err(Error::internal("invalid table storage prefix"));
+    storage_prefix_table_id(prefix).map(|_| ())
+}
+
+pub(crate) fn storage_prefix_table_id(prefix: &str) -> Result<TableId> {
+    fn parse_id(component: &str, label: &str) -> Option<u64> {
+        let digits = component.strip_prefix(label)?;
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
     }
-    Ok(())
+
+    let invalid = || Error::internal("invalid table storage prefix");
+    let path = prefix.strip_suffix('/').ok_or_else(invalid)?;
+    let (db, table) = path.split_once('/').ok_or_else(invalid)?;
+    parse_id(db, "db_").ok_or_else(invalid)?;
+    parse_id(table, "tbl_").map(TableId).ok_or_else(invalid)
 }
 
 /// Encodes the database name record as compact decision A JSON.

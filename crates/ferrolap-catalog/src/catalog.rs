@@ -11,12 +11,12 @@ use crate::{
     MetaOp, MetaStore, MetaWrite, ReadOptions, TableDropMarker, TableMeta, database_key,
     database_name_key, decode_database_meta, decode_table_meta, drop_table_key,
     encode_database_meta, encode_table_meta, orphan_table_key, table_head_key, table_key,
-    table_name_key, validate_storage_prefix,
+    table_name_key,
 };
 
 use crate::catalog_record::{
     decode_database_name, decode_table_name, encode_database_name, encode_table_drop,
-    encode_table_name,
+    encode_table_name, storage_prefix_table_id,
 };
 
 /// Database and table DDL and lookup through the metadata store.
@@ -44,7 +44,9 @@ pub trait CatalogStore: Send + Sync {
 
     /// Atomically releases the table name, removes metadata and the opaque head,
     /// and records the drop for GC. The caller supplies the actual object prefix
-    /// from the current head's snapshot path. An invalid prefix returns `Internal`.
+    /// from the current head's snapshot path. Its table ID must match `table`.
+    /// Its database ID identifies the original object location.
+    /// An invalid prefix or a missing head for an existing table returns `Internal`.
     /// A missing table or a table in another database returns `TableNotFound`.
     async fn drop_table(&self, db: DbId, table: TableId, storage_prefix: &str) -> Result<()>;
 
@@ -243,7 +245,11 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
     }
 
     async fn drop_table(&self, db: DbId, table: TableId, storage_prefix: &str) -> Result<()> {
-        validate_storage_prefix(storage_prefix)?;
+        if storage_prefix_table_id(storage_prefix)? != table {
+            return Err(Error::internal(
+                "table storage prefix ID does not match the table",
+            ));
+        }
         let table_key = table_key(table);
         let not_found = || {
             Error::new(
@@ -268,7 +274,10 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
         }
 
         let head_key = table_head_key(table);
-        let head_raw = self.read(&head_key).await?;
+        let head_raw = self
+            .read(&head_key)
+            .await?
+            .ok_or_else(|| Error::internal("missing table head for DROP"))?;
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|err| Error::internal(format!("invalid drop time: {err}")))?;
@@ -285,7 +294,7 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
             },
             MetaOp::Expect {
                 key: head_key.clone(),
-                expected: head_raw,
+                expected: Some(head_raw),
             },
             MetaOp::Delete { key: name_key },
             MetaOp::Delete { key: table_key },

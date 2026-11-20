@@ -6,6 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use ferrolap_catalog::{
@@ -26,7 +27,6 @@ use ferrolap_storage_api::{
 use ferrolap_types::LogicalType;
 
 const MAX_AGE: Duration = Duration::from_millis(10);
-const STORAGE_PREFIX: &str = "original/table/";
 
 async fn drop_table_from_head(
     store: &dyn MetaStore,
@@ -709,9 +709,21 @@ async fn drop_table_rejects_invalid_prefix_without_writing() {
         .create_table(db, table(id, db, "t"), opaque_head(id))
         .await
         .unwrap();
-    let observer = Arc::new(ObservedStore::new(store, []));
+    let observer = Arc::new(ObservedStore::new(store.clone(), []));
     let catalog = MetaCatalogStore::new(observer.clone());
+    let nested = format!("db_8/tbl_{}/snapshot/", id.0);
+    let wrong_table = format!("db_8/tbl_{}/", id.0 + 1);
     for prefix in [
+        "db_8/",
+        &nested,
+        &wrong_table,
+        "db_18446744073709551616/tbl_1/",
+        "db_8/tbl_18446744073709551616/",
+        "db_+8/tbl_1/",
+        "db_8/tbl_+1/",
+        "db_8/tbl_/",
+        "db_8/tbl_１/",
+        "db_8/tbl_1//",
         "",
         "/",
         "/root/",
@@ -726,6 +738,15 @@ async fn drop_table_rejects_invalid_prefix_without_writing() {
         assert_eq!(err.kind(), &ErrorKind::Internal, "{prefix:?}");
     }
     assert!(observer.submitted.lock().unwrap().is_empty());
+    assert_eq!(
+        catalog.table_by_name(db, "t").await.unwrap(),
+        Some(table(id, db, "t"))
+    );
+    assert_eq!(
+        raw(&store, &table_head_key(id)).await.unwrap(),
+        "opaque head"
+    );
+    assert!(raw(&store, &drop_table_key(id)).await.is_none());
 }
 
 #[tokio::test]
@@ -741,15 +762,10 @@ async fn drop_table_catalog_treats_heads_as_opaque_and_releases_name() {
             .await
             .unwrap();
         let head_key = table_head_key(id);
-        let head_change = if head.is_empty() {
-            MetaOp::Delete { key: head_key }
-        } else {
-            put(head_key, head)
-        };
         apply(
             &store,
             vec![
-                head_change,
+                put(head_key, head),
                 put(
                     table_name_key(db, "t"),
                     format!(r#" {{ "table_id": {}, "format_version": 1 }} "#, id.0),
@@ -758,15 +774,16 @@ async fn drop_table_catalog_treats_heads_as_opaque_and_releases_name() {
         )
         .await;
 
-        catalog.drop_table(db, id, STORAGE_PREFIX).await.unwrap();
+        let prefix = format!("db_8/tbl_{}/", id.0);
+        catalog.drop_table(db, id, &prefix).await.unwrap();
         assert_table_absent(&store, db, id, "t").await;
         let marker = decode_table_drop(&raw(&store, &drop_table_key(id)).await.unwrap()).unwrap();
         assert_eq!(marker.db_id, db);
-        assert_eq!(marker.storage_prefix, STORAGE_PREFIX);
+        assert_eq!(marker.storage_prefix, prefix);
         assert!(marker.dropped_ms > 0);
         assert_eq!(
             catalog
-                .drop_table(db, id, STORAGE_PREFIX)
+                .drop_table(db, id, &prefix)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -782,7 +799,10 @@ async fn drop_table_cas_conflicts_leave_all_keys_unchanged_by_drop() {
         let id = catalog.allocate_table_id().await.unwrap();
         let head = TableHead::new(
             Version(0),
-            "original/table/snapshot/00000000000000000000_00000000-04d2-7000-8000-000000000001.json",
+            format!(
+                "db_8/tbl_{}/snapshot/00000000000000000000_00000000-04d2-7000-8000-000000000001.json",
+                id.0
+            ),
             0,
         );
         catalog
@@ -829,9 +849,10 @@ async fn drop_table_cas_conflicts_leave_all_keys_unchanged_by_drop() {
 async fn drop_table_rejects_missing_table_wrong_database_and_wrong_name_owner() {
     let (store, catalog, db) = setup().await;
     let id = catalog.allocate_table_id().await.unwrap();
+    let prefix = format!("db_8/tbl_{}/", id.0);
     assert_eq!(
         catalog
-            .drop_table(db, id, STORAGE_PREFIX)
+            .drop_table(db, id, &prefix)
             .await
             .unwrap_err()
             .kind(),
@@ -844,7 +865,7 @@ async fn drop_table_rejects_missing_table_wrong_database_and_wrong_name_owner() 
     let other = catalog.create_database("other").await.unwrap();
     assert_eq!(
         catalog
-            .drop_table(other, id, STORAGE_PREFIX)
+            .drop_table(other, id, &prefix)
             .await
             .unwrap_err()
             .kind(),
@@ -856,7 +877,7 @@ async fn drop_table_rejects_missing_table_wrong_database_and_wrong_name_owner() 
     apply(&store, vec![put(name_key.clone(), replacement.clone())]).await;
     assert_eq!(
         catalog
-            .drop_table(db, id, STORAGE_PREFIX)
+            .drop_table(db, id, &prefix)
             .await
             .unwrap_err()
             .kind(),
@@ -874,11 +895,98 @@ async fn drop_table_rejects_missing_table_wrong_database_and_wrong_name_owner() 
     assert!(raw(&store, &drop_table_key(id)).await.is_none());
 }
 
+#[tokio::test]
+async fn drop_table_rejects_head_removed_between_reads_without_writing() {
+    let (store, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let id = create_table_with_retry(&catalog, db, |id| table(id, db, "t"), &objects, created_ms)
+        .await
+        .unwrap();
+    let head_key = table_head_key(id);
+    let mut observer = ObservedStore::new(store.clone(), []);
+    observer.delete_after_get = Some(head_key.clone());
+    let observer = Arc::new(observer);
+    let catalog = MetaCatalogStore::new(observer.clone());
+    let keys = [table_key(id), table_name_key(db, "t"), drop_table_key(id)];
+    let mut before = Vec::new();
+    for key in &keys {
+        before.push(raw(&store, key).await);
+    }
+
+    let err = drop_table_from_head(observer.as_ref(), &catalog, db, id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Internal);
+    assert!(observer.submitted.lock().unwrap().is_empty());
+    assert!(raw(&store, &head_key).await.is_none());
+    for (key, value) in keys.iter().zip(before) {
+        assert_eq!(raw(&store, key).await, value);
+    }
+}
+
+#[tokio::test]
+async fn stale_drop_cannot_remove_concurrently_recreated_table() {
+    let (store, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let create =
+        || create_table_with_retry(&catalog, db, |id| table(id, db, "t"), &objects, created_ms);
+    let old = create().await.unwrap();
+    let mut observer = ObservedStore::new(store.clone(), []);
+    observer.batch_pause = Some((Notify::new(), Notify::new()));
+    let observer = Arc::new(observer);
+    let stale_catalog = MetaCatalogStore::new(observer.clone());
+    let (ready, resume) = observer.batch_pause.as_ref().unwrap();
+    let name_key = table_name_key(db, "t");
+    let old_name = raw(&store, &name_key).await.unwrap();
+
+    let stale_drop = drop_table_from_head(observer.as_ref(), &stale_catalog, db, old);
+    let recreate = async {
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("stale DROP did not reach its batch");
+        assert_eq!(
+            observer.submitted.lock().unwrap()[0][0],
+            expect(name_key.clone(), Some(old_name))
+        );
+        drop_table_from_head(store.as_ref(), &catalog, db, old)
+            .await
+            .unwrap();
+        let new = create().await.unwrap();
+        assert_ne!(old, new);
+        assert_eq!(
+            catalog.table_by_name(db, "t").await.unwrap().unwrap().id,
+            new
+        );
+        let keys = [
+            name_key,
+            table_key(new),
+            table_head_key(new),
+            drop_table_key(old),
+            drop_table_key(new),
+        ];
+        let mut before = Vec::new();
+        for key in &keys {
+            before.push(raw(&store, key).await);
+        }
+        resume.notify_one();
+        (keys, before)
+    };
+    let (result, (keys, before)) = tokio::join!(stale_drop, recreate);
+    assert_eq!(result.unwrap_err().kind(), &ErrorKind::Conflict);
+    for (key, value) in keys.iter().zip(before) {
+        assert_eq!(raw(&store, key).await, value);
+    }
+    assert!(raw(&store, &table_key(old)).await.is_none());
+    assert!(raw(&store, &table_head_key(old)).await.is_none());
+}
+
 // Records catalog batches and applies a queued competing write immediately before each batch.
 struct ObservedStore {
     inner: Arc<MemMetaStore>,
     changes: Mutex<VecDeque<MetaOp>>,
     submitted: Mutex<Vec<Vec<MetaOp>>>,
+    delete_after_get: Option<MetaKey>,
+    batch_pause: Option<(Notify, Notify)>,
 }
 
 impl ObservedStore {
@@ -887,6 +995,8 @@ impl ObservedStore {
             inner,
             changes: Mutex::new(changes.into_iter().collect()),
             submitted: Mutex::default(),
+            delete_after_get: None,
+            batch_pause: None,
         }
     }
 }
@@ -894,11 +1004,28 @@ impl ObservedStore {
 #[async_trait]
 impl MetaStore for ObservedStore {
     async fn get(&self, key: &[u8], opt: ReadOptions) -> MetaResult<Option<Bytes>> {
-        self.inner.get(key, opt).await
+        let value = self.inner.get(key, opt).await?;
+        if let Some(head_key) = &self.delete_after_get
+            && head_key.as_slice() == key
+            && value.is_some()
+        {
+            apply(
+                &self.inner,
+                vec![MetaOp::Delete {
+                    key: head_key.clone(),
+                }],
+            )
+            .await;
+        }
+        Ok(value)
     }
 
     async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
         self.submitted.lock().unwrap().push(ops.clone());
+        if let Some((ready, resume)) = &self.batch_pause {
+            ready.notify_one();
+            resume.notified().await;
+        }
         let change = self.changes.lock().unwrap().pop_front();
         if let Some(change) = change {
             apply(&self.inner, vec![change]).await;
