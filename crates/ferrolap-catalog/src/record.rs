@@ -406,10 +406,22 @@ mod tests {
         record.deadline_ms = 20;
         record.finish_ms = 15;
         record.committed = vec![(TableId(2), Version(4))];
-        record.ext = vec![255];
-        let encoded = encode_txn_record(&record).unwrap();
-        assert_eq!(encoded, GOLDEN_TXN.as_bytes());
-        assert_eq!(decode_txn_record(&encoded).unwrap(), record);
+        for (ext, base64) in [(&[255][..], "/w=="), (&[1, 2, 3], "AQID"), (&[], "")] {
+            record.ext = ext.to_vec();
+            let expected = GOLDEN_TXN.replace("/w==", base64);
+            let encoded = encode_txn_record(&record).unwrap();
+            assert_eq!(encoded, expected.as_bytes());
+            assert_eq!(decode_txn_record(&encoded).unwrap(), record);
+        }
+    }
+
+    #[test]
+    fn txn_record_rejects_noncanonical_base64_ext() {
+        for ext in ["/w", "/x==", "/w==="] {
+            let invalid = GOLDEN_TXN.replace("/w==", ext);
+            let err = decode_txn_record(invalid.as_bytes()).unwrap_err();
+            assert!(err.message().starts_with("decode TxnRecord ext:"), "{err}");
+        }
     }
 
     #[test]

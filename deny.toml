@@ -29,6 +29,8 @@ allow = [
     "MIT-0",
     "ISC",
     "CDLA-Permissive-2.0",
+    # Per docs/design/phase1-standalone-mvp.md §4.4, MPL-2.0 is allowed only for
+    # unmodified dependencies. We do not modify or vendor MPL-2.0 sources.
     "MPL-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",

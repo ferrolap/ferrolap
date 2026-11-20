@@ -56,6 +56,15 @@ pub struct BeginTxn {
     pub timeout: Duration,
 }
 
+impl BeginTxn {
+    pub fn validate(&self) -> Result<()> {
+        if self.label.as_deref() == Some("") {
+            return Err(Error::parse("transaction label must not be empty"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AbortReason {
     pub message: String,
@@ -95,7 +104,8 @@ pub struct StubTxnManager;
 
 #[async_trait]
 impl TxnManager for StubTxnManager {
-    async fn begin(&self, _req: BeginTxn) -> Result<TxnHandle> {
+    async fn begin(&self, req: BeginTxn) -> Result<TxnHandle> {
+        req.validate()?;
         Err(Error::unsupported(
             "TxnManager::begin is not implemented in the phase-0 scaffold",
         ))
@@ -141,6 +151,28 @@ mod tests {
     use ferrolap_common::ErrorKind;
 
     use super::*;
+
+    #[tokio::test]
+    async fn begin_validates_label_before_returning_unsupported() {
+        let manager = StubTxnManager;
+        let mut req = BeginTxn {
+            db: DbId(1),
+            tables: vec![TableId(1)],
+            kind: TxnKind::Insert,
+            label: Some(String::new()),
+            timeout: Duration::from_secs(1),
+        };
+        let err = req.validate().unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Parse);
+        assert_eq!(manager.begin(req.clone()).await.unwrap_err(), err);
+
+        for label in [Some("x".to_owned()), None] {
+            req.label = label;
+            req.validate().unwrap();
+            let err = manager.begin(req.clone()).await.unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        }
+    }
 
     #[tokio::test]
     async fn prepare_is_unsupported_and_prepared_manifests_are_empty() {
