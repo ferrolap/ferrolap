@@ -30,7 +30,7 @@
 | **r2.4** | 2026-11-13 23:30 | 1. 按架构师对 r2.1 的必须修改（项目经理要求改完再送复审）：§3.3 冲突矩阵 APPEND×OVERWRITE 改为进行中事务在 `data_epoch` 变化时返回 Conflict、不得 rebase；MD12 / §3.9 废弃「有效宽限期 = max(配置, 2×最长超时)」，只保留启动检查 `orphan_grace_period > 超时上限 + 5 分钟`，否则拒绝启动<br>2. 基线说明与第 1 项必须修改对齐：总体方案草案 v5、存储 r3.10（现行文件为 r3.11）<br>3. 按存储 r3.11 A-10 / P-d：`prepared_deadline` = prepare 时刻 + 剩余 `txn_timeout`，且不超过从 begin 起算的 `stream_load_max_timeout`（30 分钟）；`reap_expired` 同时回滚过期的 PREPARED |
 | **r2.5** | 2026-11-13 23:31 | 1. 对照架构师对 r2.3 的书面复审（`docs/design/reviews/distributed-metadata-design-review-r2.3.md`）：第 2、第 3 项必须修改已在 r2.4 写入（APPEND×OVERWRITE 在 `data_epoch` 变化时 Conflict、不得 rebase；MD12 以启动检查为唯一公式）。本版按评审用语把注 1 中「TRUNCATE 之前就开始的事务」与「已提交之后的新追加」再分开写清<br>2. 按项目经理要求，正文存储引用由 r3.10 改为当时的现行 **r3.11**；正文中仍写「MVP v3」的章节引用改为 **MVP v5**（章节号自 v3 起稳定）。修订记录中的历史表述不改 |
 | **r2.6** | 2026-11-20 | 1. 按 PR #6 骨架：`TxnManager::on_committed` 的参数改为 `CommittedVersion { table, version, snapshot_path }`；`Version` 放在 `ferrolap-common`；`CommittedVersion` 定义在 `ferrolap-catalog`（`txn.rs`），`impl From<&CommitResult> for CommittedVersion` 在 `ferrolap-storage-api`（`commit.rs`）（架构师已定）；`CommitExtras` 定义在 `ferrolap-catalog`，由 `ferrolap-storage-api` 再导出（§3.6.3）<br>2. 按架构师决策 A：MetaStore 值（`TableHead`、`x/txn/`、`x/lbl/`）改为 `format_version: u32 = 1` 首字段、固定字段顺序、无可选字段的 serde_json 紧凑编码，未知版本明确报错；取代原 MD5 的「1 字节版本 + prost」（§1.9、MD5）；S19 改为已决（§7.6、§11.2）；时间戳键名为 `start_ms`；`TxnRecord.ext` 编码为标准带填充 base64 字符串，非规范填充或非零尾位一律拒绝<br>3. §3.6.2 `TxnRecord` 去掉 `Option`：`label` / `reason` 无值为空串，`finish_ms` 无值为 0；确认状态 PREPARE / PREPARED / VISIBLE / ABORTED、`owner {node_id, incarnation}`、`kind` 含 `Internal`、`committed: Vec<(TableId, Version)>`；按架构师已定与代码对齐：`TxnKind` 补 `Upsert` / `Delete` / `RowCompaction`，`owner` 的 `node_id` / `incarnation` 为 `u64`<br>4. 本版正文中的存储引用统一改为现行 **r3.13**（r2.5 及以前的修订记录保持原样；MD19 等历史归因仍写 r3.12）；随 PR #7（`docs/decision-a-metadata-r2.6-storage-r3.13`）引入，决策记录见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md` |
-| **r2.7** | 2026-11-20 | 以 main 上合入的 r2.6 为底稿，回写架构师 M1 待决项 1 的结论（架构师《M1 核心抽象实施拆分》（2026-11-20）的「待决项结论」及「待决项 1 补充」）：<br>1. §3.1 `CREATE TABLE`：新增 `CatalogStore::allocate_table_id` / `create_table` 签名、整体顺序（分配 id → 存储写 Version 0 空 Snapshot → `initial_head_extras` → `create_table`）、批次顺序（第 0 项 `Expect(c/db/{db})`）、head 校验与错误映射<br>2. §3.1 / §3.6.5：`TableId` 与 `TxnId` 同样单调递增、永不复用，失败的 id 作废；它是存储「无主表前缀」GC 的前提。写明 redb 必须用 `Durability::Immediate` 提交 `id/*`<br>3. §3.1 建表与「无主表前缀」GC 的竞态：GC 先写 `g/orphan/{id}` 墓碑再删前缀，`create_table` 批次加 `Expect(g/orphan/{id} = None)`，并做 `create_table_max_age` 检查（`≤ orphan_grace_period / 2`）；失败返回 `Conflict { retryable: true }`，DDL 层换新 id 重试；§1.8 新增 `g/orphan/`、预留 `g/orphandb/`；`MemMetaStore` 只能配 memory 对象存储<br>4. §3.8 DROP DATABASE 第一批加对称的 `Expect(c/db/{db} == Normal 原始字节)`<br>5. §3.6.3 删除 `min_running_start_ms` 别名，只保留 `oldest_active_start`<br>6. `TableMeta` 的分区 / 分桶方案随 M2 的 DDL 加入（M3 持久化之前） |
+| **r2.7** | 2026-11-20 | 以 main 上合入的 r2.6 为底稿，回写架构师 M1 待决项 1 的结论（架构师《M1 核心抽象实施拆分》（2026-11-20）的「待决项结论」及「待决项 1 补充」）：<br>1. §3.1 `CREATE TABLE`：新增 `CatalogStore::allocate_table_id` / `create_table` 签名、整体顺序（`allocate_table_id` → 填 `TableMeta` → `TableFormat::create` → `initial_head_extras` → `check_create_age` → `CatalogStore::create_table`）、批次顺序（第 0 项 `Expect(c/db/{db})`）、head 校验与错误映射<br>2. §3.1 / §3.6.5：`TableId` 与 `TxnId` 同样单调递增、永不复用，失败的 id 作废；它是存储「无主表前缀」GC 的前提。写明 redb 必须用 `Durability::Immediate` 提交 `id/*`<br>3. §3.1 建表与「无主表前缀」GC 的竞态：GC 先写 `g/orphan/{id}` 墓碑再删前缀，`create_table` 批次加 `Expect(g/orphan/{id} = None)`，DDL 层调用 storage-api 的 `check_create_age` 做超龄快速失败检查；失败返回 `Conflict { retryable: true }`，DDL 层换新 id 重试；§1.8 新增 `g/orphan/`、预留 `g/orphandb/`；`MemMetaStore` 只能配 memory 对象存储<br>4. §3.8 DROP DATABASE 第一批加对称的 `Expect(c/db/{db} == Normal 原始字节)`<br>5. §3.6.3 删除 `min_running_start_ms` 别名，只保留 `oldest_active_start`<br>6. `TableMeta` 的分区 / 分桶方案随 M2 的 DDL 加入（M3 持久化之前）<br>7. §1.10 明确包括 M3 redb 在内的各 MetaStore 实现都必须满足的五项语义 |
 
 ---
 
@@ -206,7 +206,9 @@ pub enum MetaError {
 - **`Conflict` 不是错误**：它是 `write_batch` 的正常结果，调用方据 `key` 判断是哪一个前置条件失败（表头、事务记录还是接入层附加条件，见 §7.3）。
 - **上层分层**：`ferrolap-catalog` 在 `MetaStore` 之上提供强类型组件：`CatalogStore`（库表 / Stage DDL）、`TxnManager`（事务、label，§3.6）、`ClusterRegistry`（节点、计算组、资源组）、`MetaKeys`（键编码，§1.8）。其他 crate 不手拼 key，只调用 `MetaKeys` 构造键。
 
-### 1.4 语义保证（两种实现都必须满足）
+<a id="14-语义保证两种实现都必须满足"></a>
+
+### 1.4 语义保证（各实现都必须满足）
 
 | # | 保证 | 说明 |
 | --- | --- | --- |
@@ -220,7 +222,7 @@ pub enum MetaError {
 | G8 | **租约确定性** | 租约过期判断在所有副本上结果相同（§2.7） |
 | G9 | **可判定重试** | `OutcomeUnknown` 后，调用方能通过重读判定是否已生效。手段是“**自证前置条件**”规则：每个非幂等的写批次必须包含一个 `Expect`，其本身成功会使该条件变为不成立（例如提交批次 `Expect(x/txn/{id} == Prepare 记录)`，成功后变为 Visible）。重放时得到 `Conflict`，`actual` 即可说明“已经由自己完成”。因此**不再需要 r1 的 `request_id` 去重表** |
 
-一致性测试套件 `ferrolap-catalog::conformance` 对内存实现、redb 实现、1 节点与 3 节点 raft（含故障注入）分别运行；MVP v5 M3 验收的“`MetaStore` 一致性套件”即指此套件。
+一致性测试套件 `ferrolap-catalog::conformance` 对内存实现、redb 实现、1 节点与 3 节点 raft（含故障注入）分别运行，覆盖 G1–G9 和 §1.10；MVP v5 M3 验收的“`MetaStore` 一致性套件”即指此套件。
 
 ### 1.5 单机实现：`ferrolap-meta-local`（redb 4.5.0）
 
@@ -243,10 +245,10 @@ pub enum MetaError {
 | --- | --- | --- |
 | `max_batch_ops` | **1024** 个 `MetaOp`（含 `Expect`） | 与存储 r3.14 §3.6.2 的 `meta_batch_max_ops`（初始值 1,024）对齐；对应 r1 的 `max_txn_ops` |
 | `max_batch_bytes` | **1 MiB**（所有 key + value 字节之和，编码后） | 一条 Raft 日志项的主体 |
-| `max_key_bytes` | **1 KiB** | label、名字等字符串段放在 key 末尾，受此约束 |
+| `max_key_bytes` | **1 KiB** | label、名字等字符串段放在 key 末尾，受此约束；配置不得超过 1024 字节（§1.10） |
 | `max_value_bytes` | **256 KiB** | 单个值；Stage 外部配置、Routine Load 作业定义都远小于此 |
 
-- 都是**初始值，待 D1（redb）与 D3（raft）压测后定稿**；`limits()` 对外报告，接入层按它切分批次，而不是写死常量。
+- 都是**初始值，待 D1（redb）与 D3（raft）压测后定稿**，其中 `max_key_bytes` 受 §1.10 的硬上限约束；`limits()` 对外报告，接入层按它切分批次，而不是写死常量。
 - 一次表提交的“基础开销”（表头 `Expect` + `Put`、事务记录 `Expect` + `Put`、label、运行中索引删除、过期索引写入）约 8 个操作、2 KiB 以内（估算，待实测）。**留给接入层附加内容的预算约为 1016 个操作、约 1 MiB**。按此估算：
   - Routine Load：每个 Kafka 分区一个 `Expect` + 一个 `Put`，一次提交最多约 490 个分区；
   - COPY INTO：每个文件一条去重记录 + 一条过期索引，约 2 个操作，一次提交最多约 490 个文件。建议接入层把单条 `COPY INTO` 按 **≤ 400 个文件**切成多个事务（接入草案 §10.3 已列为待评审），并以 `limits()` 动态计算。
@@ -299,6 +301,16 @@ pub enum MetaError {
   5. 阶段 0 用黄金字节单测加 encode → decode → encode 往返单测保证字节不变；M1 前补 proptest 属性测试是代码评审的建议，不属于决策 A。
   **v1 格式在合入 main 时冻结，之后任何线格式变更（含重命名键、改状态名或字符串值）必须升 `format_version` 并写明迁移。** 决策记录：`docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。只增加字段时提升 `format_version` 并写明迁移；接入层自有的 `l/*`、`c/stage/` 值建议沿用同一约定（由接入层决定；接入 r6.2 已采纳）。原 MD5 的「1 字节格式版本 + protobuf（prost）」已废弃（S19 已决）。对象存储上的 Snapshot / Manifest 用 JSON（存储 r3.14 §5.4，Q5 / P3）是另一件事，不受本条影响。
 - **`Expect` 的用法约定**：读改写时，`expected` 一律使用**读到的原始字节**，不要“解码后再编码”回填，这样即使将来编码库升级导致字节变化也不会误报冲突。`TableHead` 也一样：Committer 做表头 `Expect` 时使用 `get` 读到的原始字节（存储 r3.14 §3.6.2 规则 (1)；代码侧为 `ferrolap-storage-api` 的 `table_head_expect_from_get`），不由调用方自己构造期望字节。确定性编码只是兜底保证（MVP v5 §5.5）。
+
+### 1.10 各实现必须一致的语义
+
+每个 `MetaStore` 实现都必须满足以下契约，包括 M1 内存实现、M3 单机 redb 和阶段 1 raft。与 §1.4 的保证和 §1.7 的大小上限一并验收。
+
+1. **`next_id`**：每个序列从 **1** 开始，0 保留给全局对象。`n = 0` 返回空区间，不改变状态。
+2. **`list`**：`limit = 0` 返回 `Internal`。成功返回的一页仍满足 G4。
+3. **`ReadOptions.min_revision`**：大于当前 revision 时，单机实现返回 `Unavailable`；集群实现可以有界等待，到达上限仍未达到要求则返回 `Unavailable`。成功读取仍满足 G4、G6。
+4. **`WatchStart::FromRevision(r)`**：从 revision `r` 开始，**包含 `r`**。历史不足时按 G7 返回 `Compacted`。
+5. **`KeyRange`**：严格按半开区间 `[start, end)` 解释，空 `end` 表示空区间。`KeyRange::all()`、空前缀和全 `0xFF` 前缀都以 1025 个 `0xFF` 字节（`KEY_SPACE_END_LEN`）为有限上界。该上界只在 `max_key_bytes <= 1024` 时精确，因此每个实现接受的键长必须 ≤ 1024。配置超过 1024 时，构造阶段返回 `InvalidArgument`；参考实现 `MemMetaStore::with_limits` 应返回 `Result`，不 panic。
 
 ---
 ## 2. 基于 openraft 的元数据服务
@@ -378,7 +390,7 @@ pub enum MetaCommandBody {
 | --- | --- | --- |
 | `Linearizable` | 转到 leader，`ensure_linearizable(ReadPolicy::ReadIndex)` 后读 | DDL 校验、label 查重、事务状态查询、提交前读表头 |
 | `LeaseRead` | leader 上 `get_local_read_linearizer(ReadPolicy::LeaseRead)`；租约失效时回退 ReadIndex | 查询开始读表头、名字解析 |
-| `Local` | 任意副本读本地状态机；带 `min_revision` 时先等本地 apply 到该 revision | catalog 缓存（watch）、`SHOW` 类语句 |
+| `Local` | 任意副本读本地状态机；带 `min_revision` 时按 §1.10 有界等待本地 apply 到该 revision | catalog 缓存（watch）、`SHOW` 类语句 |
 
 - 正确性不依赖读的新鲜度：提交以 `Expect` 前置条件为准，读到旧表头最坏只是 `Conflict` 后重试。
 - 读己之写：会话记住自己写批次返回的 revision（`BatchOutcome::Applied { revision }`），之后的读带 `min_revision`。
@@ -450,9 +462,9 @@ internal catalog
   }
   ```
 
-  1. **整体顺序**：`allocate_table_id` → `TableFormat::create`（存储先写 Version 0 的空 Snapshot）→ `initial_head_extras` → `create_table`。`create_table` 发批次前先做 **max_age 快速失败检查**：`now - UUIDv7(snapshot_path) 的时间戳 ≤ create_table_max_age`（初始值 `orphan_grace_period / 2`，启动检查要求严格小于 `orphan_grace_period`），超过则不发批次，返回下面的可重试错误。**【待决】** 这项检查需要 `head.snapshot_path` 里的 UUIDv7 时间戳，但 catalog 不解码表头，`CommitExtras` 也只有 `expects` / `writes`：由 DDL 层在调用前检查，还是给 `create_table` 增加一个时间戳 / 路径参数，需要架构师与存储确认；在确认前，M1 实现不得让 catalog 依赖存储 codec。
+  1. **整体顺序**：`allocate_table_id` → 填 `TableMeta` → `TableFormat::create` → `initial_head_extras` → `check_create_age` → `CatalogStore::create_table`。`TableFormat::create` 先写 Version 0 的空 Snapshot。DDL 层在组装表头附加操作后调用 storage-api 的纯函数 `check_create_age`（存储 §3.4，随 P7 实现），从 `head.snapshot_path` 里的 UUIDv7 取时间戳，年龄超过 `create_table_max_age` 则快速失败。`create_table_max_age` 初始值为 `orphan_grace_period / 2`，启动检查要求它严格小于 `orphan_grace_period`。超龄检查只在此处执行。
   2. **入口校验**：`meta.db_id == db`；表名先按 MVP v5 §6.8 规范化，再构造 `c/tbn` 键。`head.expects` 与 `head.writes` 的每个键都必须等于 `table_head_key(meta.id)`，且 `writes` 恰好一项、必须是 `Put`；否则返回 `Internal`，不发批次。
-  3. **批次顺序**：
+  3. **批次顺序**：`CatalogStore::create_table` 沿用上述签名，catalog 不解码表头、不接触 UUIDv7。建表与 GC 的竞态由批次中的 `Expect` 处理。
      - 第 0 项：`Expect(c/db/{db} == 读到的原始字节)`，前提是读到的 `state == Normal`，以防与 DROP DATABASE 并发（§3.8）；
      - 第 0b 项：`Expect(g/orphan/{id} = None)`，确认该前缀没有被「无主表前缀」GC 打上墓碑；
      - 第 1 项：`Expect(c/tbn/{db}/{name} = None)`；
@@ -463,10 +475,10 @@ internal catalog
   4. **错误映射**：
      - `c/db` 的 Expect 失败：重读 `c/db`。已不存在或为 `Dropping` → `NotFound(Database)`（MySQL 1049）；只是库属性被并发修改 → 重新读取后重试一次。
      - 名字的 Expect 失败 → `AlreadyExists(Table)`。
-     - `g/orphan/{id}` 的 Expect 失败，或 max_age 检查不通过 → `Conflict { retryable: true }`（原因记为 `OrphanTombstoned` / `CreateTooSlow`）。DDL 层自动从 `allocate_table_id` 重新开始，最多重试 3 次（初始值，待验证）；仍失败才返回给用户，映射为 `1105` / `HY000`，不是 `1062`。旧 id 作废，旧前缀交给 GC。
+     - `g/orphan/{id}` 的 Expect 失败时，`CatalogStore::create_table` 返回 `Conflict { retryable: true }`，原因记为 `OrphanTombstoned`。建表超龄时，`check_create_age` 返回同类冲突，原因记为 `CreateTooSlow`。DDL 层对两种冲突都从 `allocate_table_id` 重新开始，最多重试 3 次；仍失败则映射为 `1105` / `HY000`。旧 id 作废，旧前缀交给 GC。
      - head 的 Expect 失败或出现其他键 → `Internal`。
      - 超出批次限制（§1.7）→ `ResourceExhausted`。
-  5. **TableId 的保证**：与 TxnId 相同（§3.6.5），单调递增、永不复用，失败的 id 作废。存储「无主表前缀」GC 依赖这一点：如果某个前缀存在，但既没有 `t/head` 也没有 `c/tb`（也不在 `g/drop/`），并且其中最新的对象已超过 `orphan_grace_period`，就按前缀删除。这样回收建表失败留下的空 Snapshot，不需要为每次建表额外写元数据；只有 GC 真正回收某个前缀时才写 `g/orphan/{id}` 墓碑（架构师已定，存储已同意）。只要 id 不复用，这个前缀就不会再被新表认领。建表从 `TableFormat::create` 到 `create_table` 返回只需要很短的时间，远小于宽限期（单机 1h / 集群 6h），所以 GC 不会删掉正在建的表。即使建表进程在 `TableFormat::create` 与 `write_batch` 之间停顿过久，也由 MetaStore 串行化兜底（架构师已定）：GC 删前缀前，先提交 `[Expect(c/tb/{id} = None), Expect(t/head/{id} = None), Expect(g/drop/{id} = None), Put g/orphan/{id}]`，成功后才删对象；`create_table` 批次带 `Expect(g/orphan/{id} = None)`。两个批次谁先落盘，另一个就失败，不会出现“表已建成、前缀已被删”。
+  5. **TableId 的保证**：与 TxnId 相同（§3.6.5），单调递增、永不复用，失败的 id 作废。存储「无主表前缀」GC 依赖这一点：如果某个前缀存在，但既没有 `t/head` 也没有 `c/tb`（也不在 `g/drop/`），并且其中最新的对象已超过 `orphan_grace_period`，就按前缀删除。这样回收建表失败留下的空 Snapshot，不需要为每次建表额外写元数据；只有 GC 真正回收某个前缀时才写 `g/orphan/{id}` 墓碑（架构师已定，存储已同意）。只要 id 不复用，这个前缀就不会再被新表认领。建表进程在 `TableFormat::create` 与 `write_batch` 之间停顿过久时，由 MetaStore 串行化保证正确性（架构师已定）：GC 删前缀前，先提交 `[Expect(c/tb/{id} = None), Expect(t/head/{id} = None), Expect(g/drop/{id} = None), Put g/orphan/{id}]`，成功后才删对象；`create_table` 批次带 `Expect(g/orphan/{id} = None)`。两个批次谁先落盘，另一个就失败，不会出现“表已建成、前缀已被删”。
   6. **DROP TABLE**：在 catalog 批次里按键 `Delete t/head/{id}`，不解码表头（§3.8）。
 - **catalog 缓存**：每个元数据节点用 `watch(prefix("c/"), InitialSnapshot)` 维护内存缓存（阶段 1；单机直接读 redb）；收到 `Compacted` 时全量重建。
 

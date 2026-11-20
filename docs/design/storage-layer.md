@@ -39,10 +39,10 @@
 
 ### r3.13 → r3.14（M1 待决项结论：建表写表头、分桶方案版本、ScanRequest）
 
-- §3.4：`TableFormat` 改为 `#[async_trait]`，新增 `create(&self, table, store) -> Result<TableHead>`：用 `PutMode::Create` 写 Version 0 空 Snapshot，返回尚未发布的表头，只写对象存储、不碰 MetaStore。新增自由函数 `initial_head_extras(table, head) -> Result<CommitExtras>`。`TableHead` 和编解码仍留在 `storage-api`（架构师 M1 待决项 1，不下沉）。
-- §5.5：补建表顺序 `allocate_table_id → create → initial_head_extras → CatalogStore::create_table`（catalog 合成一次 `write_batch`，不解码表头）；DROP 由 catalog 按键删表头；TRUNCATE 仍走 `CommitOp::Truncate`。
+- §3.4：`TableFormat` 改为 `#[async_trait]`，新增 `create(&self, table, store) -> Result<TableHead>`：用 `PutMode::Create` 写 Version 0 空 Snapshot，返回尚未发布的表头，只写对象存储、不碰 MetaStore。新增自由函数 `initial_head_extras(table, head) -> Result<CommitExtras>` 和纯函数 `check_create_age`（P7）。`TableHead` 和编解码仍留在 `storage-api`（架构师 M1 待决项 1，不下沉）。
+- §5.5：补建表顺序 `allocate_table_id` → 填 `TableMeta` → `TableFormat::create` → `initial_head_extras` → `check_create_age` → `CatalogStore::create_table`（catalog 合成一次 `write_batch`，不解码表头）；DROP 由 catalog 按键删表头；TRUNCATE 仍走 `CommitOp::Truncate`。
 - §5.3：`DataFileEntry` 新增必填 `bucket_scheme_version: u32`（阶段 0 写 `BUCKET_SCHEME_V1`），不加 `serde(default)`、不用 `Option`。
-- §5.7：新增「无主表前缀」GC，回收建表批次未生效时留下的 Version 0 Snapshot。它与并发建表的竞态由 `g/orphan/{table_id}` 墓碑批次与建表批次的 `Expect` 串行化解决（键名见元数据 r2.7 §1.8，墓碑永久保留）；建表可重试错误为 `Conflict { retryable: true }`；`create_table_max_age` 只是快速失败。
+- §5.7：新增「无主表前缀」GC，回收建表批次未生效时留下的 Version 0 Snapshot。它与并发建表的竞态由 `g/orphan/{table_id}` 墓碑批次与建表批次的 `Expect` 串行化解决（键名见元数据 r2.7 §1.8，墓碑永久保留）；建表可重试错误为 `Conflict { retryable: true }`；DDL 层用 `check_create_age` 做 `create_table_max_age` 快速失败检查。
 - §9.4：`ScanRequest` 去掉 `snapshot`（由 `reader(ResolvedSnapshot)` 绑定），保留 `target_partitions`。
 - M1 工厂只实现 memory 后端；`DurableLocalFileSystem` 与 S3 在 S1。`MemEngine` 在 M1 经 `dyn MetaStore` 提交，用 `table_head_expect_from_get`（§3.6.2 规则 (1)）。
 
@@ -310,6 +310,11 @@ pub trait TableFormat: Send + Sync {
 /// catalog 按元数据 r2.7 §3.1 的顺序合成一次 write_batch（Expect c/db、Expect g/orphan/{table_id} = None、Expect c/tbn = None、head.expects、Put c/tb、Put c/tbn、head.writes），不解码表头。
 pub fn initial_head_extras(table: TableId, head: &TableHead) -> Result<CommitExtras>;
 
+/// 建表超龄检查。纯函数，从 head.snapshot_path 中的 UUIDv7 取时间戳，
+/// 以 now_ms 计算年龄，超过 max_age 返回 Conflict { retryable: true }，原因 CreateTooSlow。
+/// 由 DDL 层在 initial_head_extras 之后、CatalogStore::create_table 之前调用，随 P7 实现。
+pub fn check_create_age(head: &TableHead, now_ms: u64, max_age: Duration) -> Result<()>;
+
 pub struct FormatCaps {
     pub key_models: &'static [KeysType],             // 阶段 0：[DupKeys]；阶段 1 行存实现 PrimaryKey（UNIQUE KEY 映射到同一套，catalog 仍区分 keys_type，Q13）
     pub predicate_ops: PredicateOps,                 // 支持下推的谓词种类（§9.3）
@@ -463,6 +468,8 @@ pub trait SegmentWriter: Send {
 Segment 的**读取**在 MVP 不单独抽象：列存直接交给 DataFusion `ParquetSource`（§9）；通用 `scan` 用 parquet-rs 的 `ParquetRecordBatchStreamBuilder` + `ParquetObjectReader`（parquet 59 自带，基于 object_store）。阶段 2 引入 v1 时再抽 `SegmentReader`，读取时按文件条目的 `format` 字段分派。
 
 ### 3.6 MetaStore 需要的能力与 TxnManager
+
+各 MetaStore 实现必须满足的语义见[元数据 §1.10](metadata.md#110-各实现必须一致的语义)。
 
 #### 3.6.1 条件批量写（v3 §5.5 已采纳）
 
@@ -806,7 +813,7 @@ pub struct TableSummary {
 
 ### 5.5 提交流程（v3 §5.4 的细化）
 
-**建表（r3.14，M1 待决项 1）**：`allocate_table_id` → `TableFormat::create`（写 Version 0 空 Snapshot，返回未发布表头）→ `initial_head_extras`（`Expect(t/head/{table} = None)` + `Put` 表头）→ `CatalogStore::create_table`（入口先校验 `meta.db_id == db` 以及 head 的键和唯一一项 `Put`，再把 `Expect(c/db/{db} == Normal 原始字节)`、`Expect(g/orphan/{table_id} = None)`、`Expect(c/tbn = None)`、`head.expects`、`Put c/tb`、`Put c/tbn`、`head.writes` 按序合成一次 `write_batch`，完整顺序与错误映射见元数据 r2.7 §3.1；`g/orphan` 期望失败或 `create_table_max_age` 检查不通过时返回 `Conflict { retryable: true }`（元数据 r2.7 §3.1），DDL 层自动重新分配 id 并重试，最多 3 次，仍失败返回 1105/HY000）。批次生效即建表完成；不生效则 Version 0 Snapshot 成为孤儿，由 §5.7 回收。table id 不重用（元数据 r2.7 §3.1，依据 §3.6.5，前提是 `id/*` 事务用 `Durability::Immediate`），失败的 id 作废；id 跨节点不保证按时间递增。DROP 由 catalog 按键删除 `t/head/{table}`；TRUNCATE 走下文的 `CommitOp::Truncate`。
+**建表（r3.14，M1 待决项 1）**：`allocate_table_id` → 填 `TableMeta` → `TableFormat::create`（写 Version 0 空 Snapshot，返回未发布表头）→ `initial_head_extras`（`Expect(t/head/{table} = None)` + `Put` 表头）→ `check_create_age`（由 DDL 层调用，超龄返回 `Conflict { retryable: true }`，原因 `CreateTooSlow`）→ `CatalogStore::create_table`（入口先校验 `meta.db_id == db` 以及 head 的键和唯一一项 `Put`，再把 `Expect(c/db/{db} == Normal 原始字节)`、`Expect(g/orphan/{table_id} = None)`、`Expect(c/tbn = None)`、`head.expects`、`Put c/tb`、`Put c/tbn`、`head.writes` 按序合成一次 `write_batch`，完整顺序与错误映射见元数据 r2.7 §3.1；`g/orphan` 的 `Expect` 失败时返回 `Conflict { retryable: true }`，原因 `OrphanTombstoned`）。DDL 层处理这两种可重试冲突，从 `allocate_table_id` 重来，最多重试 3 次，仍失败返回 1105/HY000。批次生效即建表完成；不生效则 Version 0 Snapshot 成为孤儿，由 §5.7 回收。table id 不重用（元数据 r2.7 §3.1，依据 §3.6.5，前提是 `id/*` 事务用 `Durability::Immediate`），失败的 id 作废；id 跨节点不保证按时间递增。DROP 由 catalog 按键删除 `t/head/{table}`；TRUNCATE 走下文的 `CommitOp::Truncate`。
 
 ```text
 TxnManager.begin(...) → TxnHandle                          # 导入层或维护任务调用；label 在此预占（§5.8）
@@ -868,7 +875,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **孤儿文件**：`list(db_<db>/tbl_<t>/)`（`LocalFileSystem` 会自动隐藏 `#<n>` 临时文件，因此另外用本地目录遍历清理早于宽限期的 `#<n>` 残留），不在 `Live(R)` 中、且**年龄**超过 `orphan_grace_period`（默认 1h）的对象删除。**附加保护**：GC 开始时调用 `TxnManager::oldest_active_start()`（即 `txns` 中状态为 `PREPARE` 的事务的最小 `created_at`），创建时间晚于该时刻的文件一律不删；`PREPARED` 事务（2PC，阶段 0 没有）引用的 Manifest 及其文件经 `prepared_manifests()` 显式并入 `Live(R)`（§5.8）。Compaction / Manifest 合并也登记为事务（P11），同样受此保护。
 - **无主表前缀（r3.14，元数据提议、架构师采纳）**：上面的按表 GC 从已知表和 `g/drop/` 出发，覆盖不到「建表批次未生效」留下的 `db_<db>/tbl_<t>/`（只有 Version 0 Snapshot，该 table_id 从未进入 catalog）。规则：表前缀对应的 id 不在 `c/tb`、不在 `g/drop/`（正在 DROP 的表已没有 `c/tb` 和 `t/head`，只走 DROP 的前缀删除路径，不由本规则重复处理），且前缀下最新对象的 UUIDv7 年龄超过 `orphan_grace_period`，删除整个前缀，与 DROP 后的前缀删除共用实现。不采用「create 前先登记建表意图」（多一次元数据写）。`orphan_grace_period` 必须远大于建表批次的最长耗时（即 id 已分配、批次尚未生效的窗口）。约束：
   - **与并发建表的竞态（由 MetaStore 串行化保证）**：GC 删无主前缀前，先提交一次 `write_batch`：`Expect(c/tb/{id} = None)`、`Expect(t/head/{id} = None)`、`Expect(g/drop/{id} = None)`，并 `Put g/orphan/{table_id}`（墓碑，决策 A 编码，值为 `{format_version, tombstoned_ms, storage_prefix}`；键名见元数据 r2.7 §1.8）。批次成功才删前缀；批次失败则放弃本轮。**墓碑永久保留、不删除**：停顿的建表进程即使已通过 `create_table_max_age` 检查，也可能在墓碑删除之后才发出批次，从而重新打开竞态；墓碑条数等于建表失败次数，量很小。建表批次带 `Expect(g/orphan/{table_id} = None)`（§5.5）。两个批次先生效的一方赢，另一方必然失败，与时钟和进程停顿无关（阶段 1 存算分离下 GC 和建表可能不在同一节点）。墓碑只在发现孤儿时写，正常建表不多写元数据；删前缀中途失败或崩溃时，下一轮看到墓碑（按 `storage_prefix`）直接续删。
-  - **建表时限（只是快速失败，不保证正确性）**：`CatalogStore::create_table` 合批前检查 `now − UUIDv7(head.snapshot_path)`，超过 `create_table_max_age`（初始值 `orphan_grace_period / 2`，启动检查要求它严格小于 `orphan_grace_period`）就放弃该 id，返回可重试错误。它和批次提交不是原子的，跨节点的时钟也不同，所以正确性由上一条保证。
+  - **建表时限（快速失败）**：DDL 层在 `initial_head_extras` 之后、`CatalogStore::create_table` 之前调用 `check_create_age`（§3.4）。年龄超过 `create_table_max_age` 就返回 `Conflict { retryable: true }`（`CreateTooSlow`），按 §5.5 换新 id 重试。初始值为 `orphan_grace_period / 2`，启动检查要求它严格小于 `orphan_grace_period`。检查与提交批次之间仍可能停顿，竞态由上一条的批次串行化保证。
   - **检查顺序**：先列举前缀并按年龄筛选候选，再读 MetaStore 确认 `c/tb`、`t/head` 与 `g/drop/` 都没有该 id，再提交墓碑批次，最后删除；读 MetaStore 失败则本轮跳过（宁可漏删）。DROP 的清理须先删前缀、再删 `g/drop/` 项；之后该 id 落入本规则，再删一次也是空操作。
   - **id 不重用**：依赖 `allocate_table_id` 不重用（元数据 r2.7 §3.1，依据 §3.6.5，前提是 `id/*` 事务用 `Durability::Immediate`），失败的 id 作废。id 跨节点不保证按时间递增，GC 不得用 id 大小判断先后，只看对象的 UUIDv7 年龄和 MetaStore 状态。
   - **列举成本**：只在库前缀下用 `list_with_delimiter` 取表级公共前缀（每库一次分页 LIST），与 catalog 中的 id 集合求差；只有候选前缀才列 `snapshot/` 取最新 UUIDv7。低频运行（初始值每 24 小时一轮，与按表 GC 分开限速），不进查询路径。**库无独立对象**：CREATE DATABASE 不写任何对象，`db_<db>/` 只是表前缀的父路径（对象存储上是虚拟前缀；本地后端删完表前缀后顺手清理空目录），本规则只作用于表级前缀。`g/orphandb/{db_id}` 预留，暂不启用；若以后库级写对象再启用。
