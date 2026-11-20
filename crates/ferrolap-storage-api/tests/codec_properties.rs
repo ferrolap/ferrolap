@@ -207,6 +207,8 @@ fn data_file_entry() -> impl Strategy<Value = DataFileEntry> {
         Just(SegmentFormatId::NativeV1),
         Just(SegmentFormatId::RowSegmentV0),
         Just(SegmentFormatId::PkIndexV0),
+        Just(SegmentFormatId::MemIpc),
+        Just(SegmentFormatId::MemPkIndex),
     ];
     (
         path(),

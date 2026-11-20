@@ -1,0 +1,452 @@
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
+
+use ferrolap_catalog::{BatchOutcome, MetaError, MetaStore, ReadOptions, table_head_key};
+use ferrolap_common::{Error, ErrorKind, Result, TableId};
+
+use crate::{
+    CommitExtras, CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, Manifest,
+    ManifestKind, ManifestRef, MetaOp, MetaWrite, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotDiff,
+    SnapshotOp, TableHead, TableSummary, Version, decode_manifest, decode_snapshot,
+    decode_table_head, encode_snapshot, encode_table_head, new_file_id, prefix_from_snapshot_path,
+    table_head_expect_from_get,
+};
+
+pub(super) const MAX_RETRIES: u32 = 10;
+pub(super) const MAX_FILES: u32 = 10_000;
+
+/// Publishes MemEngine snapshots through conditional metadata batches.
+///
+/// Share the metadata and object stores with the table handles. With in-memory
+/// stores, the new snapshot and metadata extras become visible together within
+/// the process when the batch applies.
+///
+/// Head CAS conflicts in the same data epoch can retry against the latest
+/// snapshot, up to ten retries. An epoch change ends the commit with a
+/// nonretryable conflict. A failed extra precondition is returned to the caller.
+pub struct MemCommitter {
+    meta: Arc<dyn MetaStore>,
+    store: Arc<dyn ObjectStore>,
+}
+
+impl MemCommitter {
+    /// Uses the same stores as the table handles. Pair MemMetaStore only with
+    /// an in-memory object store.
+    pub fn new(meta: Arc<dyn MetaStore>, store: Arc<dyn ObjectStore>) -> Self {
+        Self { meta, store }
+    }
+}
+
+fn meta_error(error: MetaError) -> Error {
+    let message = error.to_string();
+    match error {
+        MetaError::Timeout => Error::new(ErrorKind::Timeout, message).with_retryable(true),
+        MetaError::Unavailable => Error::backend_transient(message),
+        MetaError::TooLarge { .. } => Error::new(ErrorKind::ResourceExhausted, message),
+        MetaError::Unsupported(_) => Error::unsupported(message),
+        MetaError::LeaseNotFound(_) | MetaError::OutcomeUnknown | MetaError::Internal(_) => {
+            Error::internal(message)
+        }
+    }
+}
+
+pub(super) async fn read_head(meta: &dyn MetaStore, table: TableId) -> Result<(Bytes, TableHead)> {
+    let raw = meta
+        .get(table_head_key(table).as_slice(), ReadOptions::default())
+        .await
+        .map_err(meta_error)?
+        .ok_or_else(|| missing_head(table))?;
+    let head = decode_table_head(&raw)?;
+    Ok((raw, head))
+}
+
+fn missing_head(table: TableId) -> Error {
+    Error::new(
+        ErrorKind::TableNotFound,
+        format!("table {} has no head", table.0),
+    )
+}
+
+pub(super) async fn get_object(store: &dyn ObjectStore, path: &str) -> Result<Bytes> {
+    let object = store
+        .get(
+            &Path::parse(path)
+                .map_err(|err| Error::internal(format!("invalid object path {path}: {err}")))?,
+        )
+        .await
+        .map_err(|err| Error::internal(format!("get object {path}: {err}")))?;
+    object
+        .bytes()
+        .await
+        .map_err(|err| Error::internal(format!("read object {path}: {err}")))
+}
+
+pub(super) async fn put_object(store: &dyn ObjectStore, path: &str, bytes: Vec<u8>) -> Result<()> {
+    store
+        .put_opts(&Path::from(path), bytes.into(), PutMode::Create.into())
+        .await
+        .map_err(|err| Error::internal(format!("create object {path}: {err}")))?;
+    Ok(())
+}
+
+pub(super) async fn read_snapshot(
+    store: &dyn ObjectStore,
+    table: TableId,
+    version: Version,
+    path: &str,
+) -> Result<Snapshot> {
+    let snapshot = decode_snapshot(path, &get_object(store, path).await?)?;
+    if snapshot.table_id != table || snapshot.version != version {
+        return Err(Error::internal(format!(
+            "Snapshot identity mismatch at {path}"
+        )));
+    }
+    Ok(snapshot)
+}
+
+pub(super) async fn read_manifest(
+    store: &dyn ObjectStore,
+    table: TableId,
+    reference: &ManifestRef,
+) -> Result<Manifest> {
+    let path = &reference.path;
+    let manifest = decode_manifest(path, &get_object(store, path).await?)?;
+    if manifest.table_id != table || manifest.kind != reference.kind {
+        return Err(Error::internal(format!(
+            "Manifest identity mismatch at {path}"
+        )));
+    }
+    Ok(manifest)
+}
+
+fn extra_ops(extras: CommitExtras, limit: usize) -> Result<Vec<MetaOp>> {
+    let mut ops = Vec::new();
+    for expect in extras.expects {
+        ops.push(MetaOp::Expect {
+            key: expect.key,
+            expected: expect.expected,
+        });
+    }
+    for write in extras.writes {
+        ops.push(match write {
+            MetaWrite::Put { key, value } => MetaOp::Put { key, value },
+            MetaWrite::Delete { key } => MetaOp::Delete { key },
+        });
+    }
+    if ops.len().saturating_add(2) > limit
+        || ops.iter().any(|op| {
+            let key = match op {
+                MetaOp::Expect { key, .. } | MetaOp::Put { key, .. } | MetaOp::Delete { key } => {
+                    key
+                }
+                MetaOp::PutLeased { .. } => unreachable!(),
+            };
+            [b"t/head/".as_slice(), b"c/", b"g/", b"id/"]
+                .iter()
+                .any(|prefix| key.as_slice().starts_with(prefix))
+        })
+    {
+        return Err(Error::internal(
+            "commit extras exceed the batch limit or touch reserved keys",
+        ));
+    }
+    Ok(ops)
+}
+
+#[async_trait]
+impl Committer for MemCommitter {
+    async fn commit(
+        &self,
+        table: TableId,
+        pending: crate::PendingCommit,
+        extras: CommitExtras,
+    ) -> Result<CommitOutcome> {
+        let extras = extra_ops(extras, self.meta.limits().max_batch_ops)?;
+        let start = Instant::now();
+        let key = table_head_key(table);
+        for retries in 0..=MAX_RETRIES {
+            let (raw, head) = read_head(self.meta.as_ref(), table).await?;
+            let expect = table_head_expect_from_get(key.clone(), Some(raw));
+            if head.data_epoch != pending.expected_data_epoch {
+                return Err(Error::conflict("data_epoch changed since writer bind"));
+            }
+            if pending.base_version > head.version {
+                return Err(Error::conflict(
+                    "commit base version is incompatible with the current head",
+                ));
+            }
+            let parent = read_snapshot(
+                self.store.as_ref(),
+                table,
+                head.version,
+                &head.snapshot_path,
+            )
+            .await?;
+            if parent.schema_version != pending.expected_schema_version {
+                return Err(Error::conflict(
+                    "SchemaChanged: commit schema version differs from the current Snapshot",
+                ));
+            }
+            let version = Version(
+                head.version
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| Error::internal("table version overflow"))?,
+            );
+            let mut manifests = parent.manifests;
+            let (operation, additions, epoch) = match &pending.op {
+                CommitOp::Append { manifests } => (
+                    SnapshotOp::Append { txn: pending.txn },
+                    manifests.as_slice(),
+                    head.data_epoch,
+                ),
+                CommitOp::Replace { remove, add } => {
+                    let paths: HashSet<_> = remove.iter().collect();
+                    let old_len = manifests.len();
+                    manifests.retain(|reference| !paths.contains(&reference.path));
+                    if old_len - manifests.len() != paths.len() {
+                        return Err(Error::conflict("replace inputs changed since writer bind"));
+                    }
+                    (
+                        SnapshotOp::Replace {
+                            reason: "replace".to_owned(),
+                            txn: pending.txn,
+                        },
+                        add.as_slice(),
+                        head.data_epoch,
+                    )
+                }
+                CommitOp::Truncate => {
+                    manifests.clear();
+                    let epoch = head
+                        .data_epoch
+                        .checked_add(1)
+                        .ok_or_else(|| Error::internal("data_epoch overflow"))?;
+                    (SnapshotOp::Truncate, &[][..], epoch)
+                }
+            };
+            if retries == 0 {
+                for reference in additions {
+                    read_manifest(self.store.as_ref(), table, reference).await?;
+                }
+            }
+            let mut paths: HashSet<_> = manifests
+                .iter()
+                .map(|reference| reference.path.as_str())
+                .collect();
+            if additions
+                .iter()
+                .any(|reference| !paths.insert(&reference.path))
+            {
+                return Err(Error::conflict("commit would reuse a visible Manifest"));
+            }
+            manifests.extend(additions.iter().cloned().map(|mut reference| {
+                reference.added_in_version = version;
+                reference
+            }));
+            let mut summary = summarize(&manifests)?;
+            if summary.num_manifests > 0
+                && !manifests
+                    .iter()
+                    .any(|reference| reference.kind == ManifestKind::ColumnSegment)
+            {
+                let mut indexes = Vec::new();
+                for reference in manifests
+                    .iter()
+                    .filter(|reference| reference.kind == ManifestKind::PkIndex)
+                {
+                    indexes.push(read_manifest(self.store.as_ref(), table, reference).await?);
+                }
+                if !indexes.is_empty() {
+                    let index =
+                        crate::mem_lookup::load_index(self.store.as_ref(), indexes.iter()).await?;
+                    summary.num_rows =
+                        index.values().filter(|value| value.is_some()).count() as u64;
+                }
+            }
+            let snapshot_id = new_file_id();
+            let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
+            let snapshot_path = format!("{prefix}snapshot/{:020}_{snapshot_id}.json", version.0);
+            let snapshot = Snapshot {
+                format_version: SNAPSHOT_FORMAT_VERSION,
+                snapshot_id,
+                table_id: table,
+                version,
+                parent_version: Some(head.version),
+                parent_path: Some(head.snapshot_path),
+                schema_version: parent.schema_version,
+                timestamp_ms: crate::create::uuid_v7_millis(snapshot_id).unwrap_or_default() as i64,
+                operation,
+                manifests,
+                summary,
+                properties: parent.properties,
+            };
+            put_object(
+                self.store.as_ref(),
+                &snapshot_path,
+                encode_snapshot(&snapshot)?,
+            )
+            .await?;
+            let new_head = TableHead::new(version, &snapshot_path, epoch);
+            let mut ops = vec![
+                MetaOp::Expect {
+                    key: expect.key,
+                    expected: expect.expected,
+                },
+                MetaOp::Put {
+                    key: key.clone(),
+                    value: encode_table_head(&new_head)?.into(),
+                },
+            ];
+            ops.extend(extras.iter().cloned());
+            match self.meta.write_batch(ops).await.map_err(meta_error)? {
+                BatchOutcome::Applied { .. } => {
+                    return Ok(CommitOutcome::Committed(CommitResult {
+                        table,
+                        version,
+                        snapshot_path,
+                        base_version: pending.base_version,
+                        retries,
+                        lock_wait: Duration::ZERO,
+                        commit_time: start.elapsed(),
+                        stats: pending.stats,
+                    }));
+                }
+                BatchOutcome::Conflict {
+                    key: failed,
+                    actual,
+                } if failed != key => {
+                    return Ok(CommitOutcome::PreconditionFailed {
+                        key: failed,
+                        actual,
+                    });
+                }
+                BatchOutcome::Conflict { actual, .. } if retries == MAX_RETRIES => {
+                    let raw = actual.ok_or_else(|| missing_head(table))?;
+                    if decode_table_head(&raw)?.data_epoch != pending.expected_data_epoch {
+                        return Err(Error::conflict("data_epoch changed since writer bind"));
+                    }
+                }
+                BatchOutcome::Conflict { .. } => {}
+            }
+        }
+        Err(Error::conflict("table head commit retry limit exceeded").with_retryable(true))
+    }
+}
+
+fn summarize(manifests: &[ManifestRef]) -> Result<TableSummary> {
+    let num_files: u64 = manifests
+        .iter()
+        .map(|reference| u64::from(reference.num_files))
+        .sum();
+    if num_files > u64::from(MAX_FILES) {
+        return Err(Error::new(
+            ErrorKind::ResourceExhausted,
+            "table file limit exceeded",
+        ));
+    }
+    Ok(TableSummary {
+        num_rows: manifests
+            .iter()
+            .filter(|reference| reference.kind != ManifestKind::PkIndex)
+            .try_fold(0u64, |rows, reference| rows.checked_add(reference.num_rows))
+            .ok_or_else(|| Error::internal("Snapshot row count overflow"))?,
+        bytes: manifests
+            .iter()
+            .try_fold(0u64, |bytes, reference| bytes.checked_add(reference.bytes))
+            .ok_or_else(|| Error::internal("Snapshot byte count overflow"))?,
+        num_files: num_files as u32,
+        num_manifests: manifests
+            .len()
+            .try_into()
+            .map_err(|_| Error::internal("Manifest count overflow"))?,
+        columns: Vec::new(),
+    })
+}
+
+#[async_trait]
+impl SnapshotDiff for MemCommitter {
+    async fn changes_between(
+        &self,
+        table: TableId,
+        from: Version,
+        to: Version,
+    ) -> Result<FileChanges> {
+        if from > to {
+            return Err(Error::invalid_argument(
+                "changes_between requires from <= to",
+            ));
+        }
+        let mut changes = FileChanges {
+            added: Vec::new(),
+            removed: Vec::new(),
+            truncated: false,
+        };
+        if from == to {
+            return Ok(changes);
+        }
+        let (_, head) = read_head(self.meta.as_ref(), table).await?;
+        if to > head.version {
+            return Err(Error::invalid_argument(
+                "changes_between end version is ahead of the table head",
+            ));
+        }
+        let mut snapshot = read_snapshot(
+            self.store.as_ref(),
+            table,
+            head.version,
+            &head.snapshot_path,
+        )
+        .await?;
+        let mut end = None;
+        while snapshot.version > from {
+            if snapshot.version == to {
+                end = Some(self.files(&snapshot).await?);
+            }
+            if snapshot.version <= to && snapshot.operation == SnapshotOp::Truncate {
+                changes.truncated = true;
+            }
+            let parent_version = Version(snapshot.version.0 - 1);
+            let parent_path = snapshot
+                .parent_path
+                .as_deref()
+                .filter(|_| snapshot.parent_version == Some(parent_version))
+                .ok_or_else(|| Error::internal("invalid Snapshot parent link"))?;
+            snapshot =
+                read_snapshot(self.store.as_ref(), table, parent_version, parent_path).await?;
+        }
+        let start = self.files(&snapshot).await?;
+        let end = end.ok_or_else(|| Error::internal("missing end Snapshot"))?;
+        changes.added = end
+            .values()
+            .filter(|file| !start.contains_key(&file.path))
+            .cloned()
+            .collect();
+        changes.removed = start
+            .values()
+            .filter(|file| !end.contains_key(&file.path))
+            .cloned()
+            .collect();
+        Ok(changes)
+    }
+}
+
+impl MemCommitter {
+    async fn files(&self, snapshot: &Snapshot) -> Result<BTreeMap<String, crate::DataFileEntry>> {
+        let mut files = BTreeMap::new();
+        for reference in &snapshot.manifests {
+            for file in read_manifest(self.store.as_ref(), snapshot.table_id, reference)
+                .await?
+                .files
+            {
+                files.insert(file.path.clone(), file);
+            }
+        }
+        Ok(files)
+    }
+}

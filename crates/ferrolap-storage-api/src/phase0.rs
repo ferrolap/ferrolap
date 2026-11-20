@@ -4,7 +4,7 @@ use ferrolap_common::{Error, Result};
 /// Returned for primary-key, unique-key, and `orientation=row` writes in phase 0.
 pub const PHASE0_PK_UNIQUE_WRITE: &str = "phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1";
 
-/// Phase 0 persists a write only for a Duplicate table with no primary key and
+/// Phase 0 accepts a write only for a Duplicate table with no primary key and
 /// `orientation=column`.
 ///
 /// A non-empty `primary_key`, a non-duplicate key model, `orientation=row`, or
