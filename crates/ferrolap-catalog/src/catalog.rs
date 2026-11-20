@@ -11,7 +11,7 @@ use crate::{
     MetaOp, MetaStore, MetaWrite, ReadOptions, TableDropMarker, TableMeta, database_key,
     database_name_key, decode_database_meta, decode_table_meta, drop_table_key,
     encode_database_meta, encode_table_meta, orphan_table_key, table_head_key, table_key,
-    table_name_key,
+    table_name_key, validate_storage_prefix,
 };
 
 use crate::catalog_record::{
@@ -43,9 +43,10 @@ pub trait CatalogStore: Send + Sync {
     async fn create_table(&self, db: DbId, meta: TableMeta, head: CommitExtras) -> Result<()>;
 
     /// Atomically releases the table name, removes metadata and the opaque head,
-    /// and records the drop for GC. A missing table or a table belonging to
-    /// another database returns `TableNotFound`.
-    async fn drop_table(&self, db: DbId, table: TableId) -> Result<()>;
+    /// and records the drop for GC. The caller supplies the actual object prefix
+    /// from the current head's snapshot path. An invalid prefix returns `Internal`.
+    /// A missing table or a table in another database returns `TableNotFound`.
+    async fn drop_table(&self, db: DbId, table: TableId, storage_prefix: &str) -> Result<()>;
 
     /// Reads table metadata by ID.
     async fn get_table(&self, table: TableId) -> Result<Option<TableMeta>>;
@@ -241,7 +242,8 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
         }
     }
 
-    async fn drop_table(&self, db: DbId, table: TableId) -> Result<()> {
+    async fn drop_table(&self, db: DbId, table: TableId, storage_prefix: &str) -> Result<()> {
+        validate_storage_prefix(storage_prefix)?;
         let table_key = table_key(table);
         let not_found = || {
             Error::new(
@@ -290,7 +292,11 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
             MetaOp::Delete { key: head_key },
             MetaOp::Put {
                 key: drop_table_key(table),
-                value: Bytes::from(encode_table_drop(&TableDropMarker::new(db, dropped_ms))?),
+                value: Bytes::from(encode_table_drop(&TableDropMarker::new(
+                    db,
+                    dropped_ms,
+                    storage_prefix,
+                ))?),
             },
         ];
         match self.store.write_batch(ops).await.map_err(map_meta_error)? {

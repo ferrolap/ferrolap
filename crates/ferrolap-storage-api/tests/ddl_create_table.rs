@@ -16,14 +16,33 @@ use ferrolap_catalog::{
     decode_table_drop, drop_table_key, encode_database_meta, encode_orphan_tombstone,
     orphan_table_key, table_head_key, table_key, table_name_key,
 };
-use ferrolap_common::{AlreadyExistsTarget, ColumnId, DbId, ErrorKind, Result, TableId, Version};
+use ferrolap_common::{
+    AlreadyExistsTarget, ColumnId, DbId, Error, ErrorKind, Result, TableId, Version,
+};
 use ferrolap_storage_api::{
     MemEngine, TableFormat, TableHead, check_create_age, decode_snapshot, decode_table_head,
-    initial_head_extras,
+    encode_table_head, initial_head_extras, prefix_from_snapshot_path,
 };
 use ferrolap_types::LogicalType;
 
 const MAX_AGE: Duration = Duration::from_millis(10);
+const STORAGE_PREFIX: &str = "original/table/";
+
+async fn drop_table_from_head(
+    store: &dyn MetaStore,
+    catalog: &dyn CatalogStore,
+    db: DbId,
+    table: TableId,
+) -> Result<()> {
+    let head_raw = store
+        .get(table_head_key(table).as_slice(), ReadOptions::default())
+        .await
+        .map_err(|err| Error::internal(format!("could not read table head for DROP: {err}")))?
+        .ok_or_else(|| Error::internal("missing table head for DROP"))?;
+    let head = decode_table_head(&head_raw)?;
+    let storage_prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
+    catalog.drop_table(db, table, &storage_prefix).await
+}
 
 async fn create_table_with_retry(
     catalog: &dyn CatalogStore,
@@ -591,7 +610,118 @@ async fn malformed_name_index_ids_are_internal() {
 }
 
 #[tokio::test]
-async fn drop_table_accepts_opaque_and_noncompact_heads_and_releases_name() {
+async fn drop_table_from_head_preserves_snapshot_prefix_and_allows_same_name() {
+    let (store, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let id = catalog.allocate_table_id().await.unwrap();
+    // Model a table whose objects remained in their original database after a rename.
+    let original_db = DbId(123);
+    let head = MemEngine::row(objects.clone())
+        .create(&table(id, original_db, "t"), objects.clone())
+        .await
+        .unwrap();
+    let actual_prefix = format!("db_{}/tbl_{}/", original_db.0, id.0);
+    assert!(head.snapshot_path.starts_with(&actual_prefix));
+    catalog
+        .create_table(
+            db,
+            table(id, db, "t"),
+            initial_head_extras(id, &head).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    drop_table_from_head(store.as_ref(), &catalog, db, id)
+        .await
+        .unwrap();
+    assert_table_absent(&store, db, id, "t").await;
+    let marker = decode_table_drop(&raw(&store, &drop_table_key(id)).await.unwrap()).unwrap();
+    assert_eq!(marker.db_id, db);
+    assert_eq!(marker.storage_prefix, actual_prefix);
+    assert!(
+        objects
+            .get(&Path::from(head.snapshot_path.as_str()))
+            .await
+            .is_ok()
+    );
+
+    let replacement = create_table_with_retry(
+        &catalog,
+        db,
+        |new_id| table(new_id, db, "t"),
+        &objects,
+        created_ms,
+    )
+    .await
+    .unwrap();
+    assert!(replacement.0 > id.0);
+    assert_eq!(
+        catalog.table_by_name(db, "t").await.unwrap().unwrap().id,
+        replacement
+    );
+}
+
+#[tokio::test]
+async fn drop_table_from_head_rejects_missing_or_invalid_head() {
+    let (store, catalog, db) = setup().await;
+    let id = catalog.allocate_table_id().await.unwrap();
+    catalog
+        .create_table(db, table(id, db, "t"), opaque_head(id))
+        .await
+        .unwrap();
+    let head_key = table_head_key(id);
+    let invalid_path = TableHead::new(Version(0), "", 0);
+    for change in [
+        MetaOp::Delete {
+            key: head_key.clone(),
+        },
+        put(head_key.clone(), "malformed head"),
+        put(head_key.clone(), encode_table_head(&invalid_path).unwrap()),
+    ] {
+        apply(&store, vec![change]).await;
+        let before = raw(&store, &head_key).await;
+        let err = drop_table_from_head(store.as_ref(), &catalog, db, id)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Internal);
+        assert_eq!(raw(&store, &head_key).await, before);
+        assert_eq!(
+            catalog.table_by_name(db, "t").await.unwrap(),
+            Some(table(id, db, "t"))
+        );
+        assert!(raw(&store, &drop_table_key(id)).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn drop_table_rejects_invalid_prefix_without_writing() {
+    let (store, catalog, db) = setup().await;
+    let id = catalog.allocate_table_id().await.unwrap();
+    catalog
+        .create_table(db, table(id, db, "t"), opaque_head(id))
+        .await
+        .unwrap();
+    let observer = Arc::new(ObservedStore::new(store, []));
+    let catalog = MetaCatalogStore::new(observer.clone());
+    for prefix in [
+        "",
+        "/",
+        "/root/",
+        "root",
+        "root//",
+        "root/./",
+        "root/../",
+        "root\\table/",
+        "root\ntable/",
+    ] {
+        let err = catalog.drop_table(db, id, prefix).await.unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Internal, "{prefix:?}");
+    }
+    assert!(observer.submitted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn drop_table_catalog_treats_heads_as_opaque_and_releases_name() {
     let (store, catalog, db) = setup().await;
     let mut previous = TableId(0);
     for head in [b"opaque head".as_slice(), br#"{ "version": 0 }"#, b""] {
@@ -620,13 +750,18 @@ async fn drop_table_accepts_opaque_and_noncompact_heads_and_releases_name() {
         )
         .await;
 
-        catalog.drop_table(db, id).await.unwrap();
+        catalog.drop_table(db, id, STORAGE_PREFIX).await.unwrap();
         assert_table_absent(&store, db, id, "t").await;
         let marker = decode_table_drop(&raw(&store, &drop_table_key(id)).await.unwrap()).unwrap();
         assert_eq!(marker.db_id, db);
+        assert_eq!(marker.storage_prefix, STORAGE_PREFIX);
         assert!(marker.dropped_ms > 0);
         assert_eq!(
-            catalog.drop_table(db, id).await.unwrap_err().kind(),
+            catalog
+                .drop_table(db, id, STORAGE_PREFIX)
+                .await
+                .unwrap_err()
+                .kind(),
             &ErrorKind::TableNotFound
         );
     }
@@ -637,8 +772,13 @@ async fn drop_table_cas_conflicts_leave_all_keys_unchanged_by_drop() {
     for changed in 0..3 {
         let (store, catalog, db) = setup().await;
         let id = catalog.allocate_table_id().await.unwrap();
+        let head = TableHead::new(Version(0), "original/table/snapshot/0.json", 0);
         catalog
-            .create_table(db, table(id, db, "t"), opaque_head(id))
+            .create_table(
+                db,
+                table(id, db, "t"),
+                initial_head_extras(id, &head).unwrap(),
+            )
             .await
             .unwrap();
         let keys = [table_name_key(db, "t"), table_key(id), table_head_key(id)];
@@ -653,7 +793,10 @@ async fn drop_table_cas_conflicts_leave_all_keys_unchanged_by_drop() {
         ));
         let catalog = MetaCatalogStore::new(observer.clone());
         assert_eq!(
-            catalog.drop_table(db, id).await.unwrap_err().kind(),
+            drop_table_from_head(observer.as_ref(), &catalog, db, id)
+                .await
+                .unwrap_err()
+                .kind(),
             &ErrorKind::Conflict
         );
         assert_eq!(observer.submitted.lock().unwrap().len(), 1);
@@ -670,7 +813,11 @@ async fn drop_table_rejects_missing_table_wrong_database_and_wrong_name_owner() 
     let (store, catalog, db) = setup().await;
     let id = catalog.allocate_table_id().await.unwrap();
     assert_eq!(
-        catalog.drop_table(db, id).await.unwrap_err().kind(),
+        catalog
+            .drop_table(db, id, STORAGE_PREFIX)
+            .await
+            .unwrap_err()
+            .kind(),
         &ErrorKind::TableNotFound
     );
     catalog
@@ -679,7 +826,11 @@ async fn drop_table_rejects_missing_table_wrong_database_and_wrong_name_owner() 
         .unwrap();
     let other = catalog.create_database("other").await.unwrap();
     assert_eq!(
-        catalog.drop_table(other, id).await.unwrap_err().kind(),
+        catalog
+            .drop_table(other, id, STORAGE_PREFIX)
+            .await
+            .unwrap_err()
+            .kind(),
         &ErrorKind::TableNotFound
     );
 
@@ -687,7 +838,11 @@ async fn drop_table_rejects_missing_table_wrong_database_and_wrong_name_owner() 
     let replacement = Bytes::from_static(br#"{"format_version":1,"table_id":99}"#);
     apply(&store, vec![put(name_key.clone(), replacement.clone())]).await;
     assert_eq!(
-        catalog.drop_table(db, id).await.unwrap_err().kind(),
+        catalog
+            .drop_table(db, id, STORAGE_PREFIX)
+            .await
+            .unwrap_err()
+            .kind(),
         &ErrorKind::Conflict
     );
     assert_eq!(raw(&store, &name_key).await, Some(replacement));

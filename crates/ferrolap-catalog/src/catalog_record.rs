@@ -96,17 +96,38 @@ pub struct TableDropMarker {
     pub db_id: DbId,
     /// Drop time in Unix milliseconds.
     pub dropped_ms: u64,
+    /// Actual object prefix relative to the storage root, including its trailing slash.
+    pub storage_prefix: String,
 }
 
 impl TableDropMarker {
-    /// Constructs a marker for a table dropped at the given Unix time in milliseconds.
-    pub fn new(db_id: DbId, dropped_ms: u64) -> Self {
+    /// Constructs a marker for the given object prefix and Unix timestamp in milliseconds.
+    pub fn new(db_id: DbId, dropped_ms: u64, storage_prefix: impl Into<String>) -> Self {
         Self {
             format_version: FORMAT_VERSION,
             db_id,
             dropped_ms,
+            storage_prefix: storage_prefix.into(),
         }
     }
+}
+
+/// Validates a nonempty, storage-root-relative object prefix with a trailing slash.
+///
+/// Components must be nonempty and cannot be `.` or `..`. Backslashes and control
+/// characters are forbidden. An invalid prefix returns `Internal`.
+pub fn validate_storage_prefix(prefix: &str) -> Result<()> {
+    let valid = prefix.strip_suffix('/').is_some_and(|path| {
+        path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.contains('\\')
+                && !part.chars().any(char::is_control)
+        })
+    });
+    if !valid {
+        return Err(Error::internal("invalid table storage prefix"));
+    }
+    Ok(())
 }
 
 /// Encodes the database name record as compact decision A JSON.
@@ -142,6 +163,7 @@ pub(crate) fn decode_table_name(bytes: &[u8]) -> Result<TableId> {
 /// Encodes the table drop record as compact decision A JSON.
 pub fn encode_table_drop(marker: &TableDropMarker) -> Result<Vec<u8>> {
     check_version(marker.format_version)?;
+    validate_storage_prefix(&marker.storage_prefix)?;
     encode(marker)
 }
 
@@ -149,6 +171,7 @@ pub fn encode_table_drop(marker: &TableDropMarker) -> Result<Vec<u8>> {
 pub fn decode_table_drop(bytes: &[u8]) -> Result<TableDropMarker> {
     let record: TableDropMarker = decode(bytes)?;
     check_version(record.format_version)?;
+    validate_storage_prefix(&record.storage_prefix)?;
     Ok(record)
 }
 
@@ -382,10 +405,29 @@ mod tests {
     #[test]
     fn table_drop_marker_decision_a() {
         assert_record(
-            TableDropMarker::new(DbId(2), 123),
-            r#"{"format_version":1,"db_id":2,"dropped_ms":123}"#,
+            TableDropMarker::new(DbId(2), 123, "db_2/tbl_7/"),
+            r#"{"format_version":1,"db_id":2,"dropped_ms":123,"storage_prefix":"db_2/tbl_7/"}"#,
             encode_table_drop,
             decode_table_drop,
+        );
+    }
+
+    #[test]
+    fn table_drop_marker_rejects_missing_or_invalid_prefix() {
+        for json in [
+            r#"{"format_version":1,"db_id":2,"dropped_ms":123}"#,
+            r#"{"format_version":1,"db_id":2,"dropped_ms":123,"storage_prefix":"../"}"#,
+        ] {
+            assert_eq!(
+                decode_table_drop(json.as_bytes()).unwrap_err().kind(),
+                &ErrorKind::Internal
+            );
+        }
+        assert_eq!(
+            encode_table_drop(&TableDropMarker::new(DbId(2), 123, ""))
+                .unwrap_err()
+                .kind(),
+            &ErrorKind::Internal
         );
     }
 
