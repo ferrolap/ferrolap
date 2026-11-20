@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -7,12 +8,18 @@ use ferrolap_common::{AlreadyExistsTarget, DbId, Error, ErrorKind, Result, Table
 
 use crate::{
     BatchOutcome, CommitExtras, DatabaseMeta, DatabaseState, IdSequence, MetaError, MetaKey,
-    MetaOp, MetaStore, MetaWrite, ReadOptions, TableMeta, database_key, database_name_key,
-    decode_database_meta, decode_table_meta, encode_database_meta, encode_table_meta,
-    orphan_table_key, table_head_key, table_key, table_name_key,
+    MetaOp, MetaStore, MetaWrite, ReadOptions, TableDropMarker, TableMeta, database_key,
+    database_name_key, decode_database_meta, decode_table_meta, drop_table_key,
+    encode_database_meta, encode_table_meta, orphan_table_key, table_head_key, table_key,
+    table_name_key,
 };
 
-/// Database and table creation and lookup through the metadata store.
+use crate::catalog_record::{
+    decode_database_name, decode_table_name, encode_database_name, encode_table_drop,
+    encode_table_name,
+};
+
+/// Database and table DDL and lookup through the metadata store.
 #[async_trait]
 pub trait CatalogStore: Send + Sync {
     /// Creates a Normal database and atomically reserves its name.
@@ -34,6 +41,11 @@ pub trait CatalogStore: Send + Sync {
     /// exactly one Put, and every head operation must address this table's head.
     /// A tombstoned ID produces a retryable conflict and must be discarded.
     async fn create_table(&self, db: DbId, meta: TableMeta, head: CommitExtras) -> Result<()>;
+
+    /// Atomically releases the table name, removes metadata and the opaque head,
+    /// and records the drop for GC. A missing table or a table belonging to
+    /// another database returns `TableNotFound`.
+    async fn drop_table(&self, db: DbId, table: TableId) -> Result<()>;
 
     /// Reads table metadata by ID.
     async fn get_table(&self, table: TableId) -> Result<Option<TableMeta>>;
@@ -99,7 +111,7 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
             },
             MetaOp::Put {
                 key: name_key.clone(),
-                value: encode_id(id.0),
+                value: Bytes::from(encode_database_name(id)?),
             },
         ];
         match self.store.write_batch(ops).await.map_err(map_meta_error)? {
@@ -116,7 +128,7 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
 
     async fn database_by_name(&self, name: &str) -> Result<Option<DatabaseMeta>> {
         match self.read(&database_name_key(name)).await? {
-            Some(raw) => self.get_database(DbId(decode_id(&raw)?)).await,
+            Some(raw) => self.get_database(decode_database_name(&raw)?).await,
             None => Ok(None),
         }
     }
@@ -175,7 +187,7 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
             },
             MetaOp::Put {
                 key: name_key.clone(),
-                value: encode_id(meta.id.0),
+                value: Bytes::from(encode_table_name(meta.id)?),
             },
             MetaOp::Put {
                 key: key.clone(),
@@ -229,6 +241,64 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
         }
     }
 
+    async fn drop_table(&self, db: DbId, table: TableId) -> Result<()> {
+        let table_key = table_key(table);
+        let not_found = || {
+            Error::new(
+                ErrorKind::TableNotFound,
+                format!("table {} not found in database {}", table.0, db.0),
+            )
+        };
+        let table_raw = self.read(&table_key).await?.ok_or_else(not_found)?;
+        let meta = decode_table_meta(&table_raw)?;
+        if meta.db_id != db {
+            return Err(not_found());
+        }
+        if meta.id != table {
+            return Err(Error::internal("table metadata ID does not match its key"));
+        }
+
+        let conflict = || Error::conflict(format!("table {} changed during drop", table.0));
+        let name_key = table_name_key(db, normalize_table_name(&meta.name));
+        let name_raw = self.read(&name_key).await?.ok_or_else(conflict)?;
+        if decode_table_name(&name_raw)? != table {
+            return Err(conflict());
+        }
+
+        let head_key = table_head_key(table);
+        let head_raw = self.read(&head_key).await?;
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|err| Error::internal(format!("invalid drop time: {err}")))?;
+        let dropped_ms = u64::try_from(elapsed.as_millis())
+            .map_err(|_| Error::internal("drop time exceeds u64 milliseconds"))?;
+        let ops = vec![
+            MetaOp::Expect {
+                key: name_key.clone(),
+                expected: Some(name_raw),
+            },
+            MetaOp::Expect {
+                key: table_key.clone(),
+                expected: Some(table_raw),
+            },
+            MetaOp::Expect {
+                key: head_key.clone(),
+                expected: head_raw,
+            },
+            MetaOp::Delete { key: name_key },
+            MetaOp::Delete { key: table_key },
+            MetaOp::Delete { key: head_key },
+            MetaOp::Put {
+                key: drop_table_key(table),
+                value: Bytes::from(encode_table_drop(&TableDropMarker::new(db, dropped_ms))?),
+            },
+        ];
+        match self.store.write_batch(ops).await.map_err(map_meta_error)? {
+            BatchOutcome::Applied { .. } => Ok(()),
+            BatchOutcome::Conflict { .. } => Err(conflict()),
+        }
+    }
+
     async fn get_table(&self, table: TableId) -> Result<Option<TableMeta>> {
         self.read(&table_key(table))
             .await?
@@ -241,7 +311,7 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
             .read(&table_name_key(db, normalize_table_name(name)))
             .await?
         {
-            Some(raw) => self.get_table(TableId(decode_id(&raw)?)).await,
+            Some(raw) => self.get_table(decode_table_name(&raw)?).await,
             None => Ok(None),
         }
     }
@@ -251,17 +321,6 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
 /// (`lower_case_table_names=0`).
 pub fn normalize_table_name(name: &str) -> &str {
     name
-}
-
-fn encode_id(id: u64) -> Bytes {
-    Bytes::copy_from_slice(&id.to_be_bytes())
-}
-
-fn decode_id(bytes: &[u8]) -> Result<u64> {
-    bytes
-        .try_into()
-        .map(u64::from_be_bytes)
-        .map_err(|_| Error::internal("catalog name index ID must be 8 bytes"))
 }
 
 fn map_meta_error(error: MetaError) -> Error {

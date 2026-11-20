@@ -66,6 +66,92 @@ impl OrphanTombstone {
     }
 }
 
+/// Decision A value for the database name index.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatabaseNameIndex {
+    /// Catalog record encoding version.
+    format_version: u32,
+    /// ID resolved by this name.
+    db_id: DbId,
+}
+
+/// Decision A value for the table name index.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableNameIndex {
+    /// Catalog record encoding version.
+    format_version: u32,
+    /// ID resolved by this name.
+    table_id: TableId,
+}
+
+/// Decision A value for the table drop marker.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableDropMarker {
+    /// Catalog record encoding version.
+    pub format_version: u32,
+    /// Database that owned the table.
+    pub db_id: DbId,
+    /// Drop time in Unix milliseconds.
+    pub dropped_ms: u64,
+}
+
+impl TableDropMarker {
+    /// Constructs a marker for a table dropped at the given Unix time in milliseconds.
+    pub fn new(db_id: DbId, dropped_ms: u64) -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            db_id,
+            dropped_ms,
+        }
+    }
+}
+
+/// Encodes the database name record as compact decision A JSON.
+pub(crate) fn encode_database_name(db_id: DbId) -> Result<Vec<u8>> {
+    encode(&DatabaseNameIndex {
+        format_version: FORMAT_VERSION,
+        db_id,
+    })
+}
+
+/// Decodes the database name record and returns its ID.
+pub(crate) fn decode_database_name(bytes: &[u8]) -> Result<DbId> {
+    let record: DatabaseNameIndex = decode(bytes)?;
+    check_version(record.format_version)?;
+    Ok(record.db_id)
+}
+
+/// Encodes the table name record as compact decision A JSON.
+pub(crate) fn encode_table_name(table_id: TableId) -> Result<Vec<u8>> {
+    encode(&TableNameIndex {
+        format_version: FORMAT_VERSION,
+        table_id,
+    })
+}
+
+/// Decodes the table name record and returns its ID.
+pub(crate) fn decode_table_name(bytes: &[u8]) -> Result<TableId> {
+    let record: TableNameIndex = decode(bytes)?;
+    check_version(record.format_version)?;
+    Ok(record.table_id)
+}
+
+/// Encodes the table drop record as compact decision A JSON.
+pub fn encode_table_drop(marker: &TableDropMarker) -> Result<Vec<u8>> {
+    check_version(marker.format_version)?;
+    encode(marker)
+}
+
+/// Decodes a table drop marker, rejecting malformed records and unsupported versions.
+pub fn decode_table_drop(bytes: &[u8]) -> Result<TableDropMarker> {
+    let record: TableDropMarker = decode(bytes)?;
+    check_version(record.format_version)?;
+    Ok(record)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "KeysType", rename_all = "SCREAMING_SNAKE_CASE")]
 #[expect(
@@ -266,6 +352,41 @@ mod tests {
                 &ErrorKind::Internal
             );
         }
+    }
+
+    #[test]
+    fn name_indexes_decision_a() {
+        assert_record(
+            DbId(2),
+            r#"{"format_version":1,"db_id":2}"#,
+            |id| encode_database_name(*id),
+            decode_database_name,
+        );
+        assert_record(
+            TableId(7),
+            r#"{"format_version":1,"table_id":7}"#,
+            |id| encode_table_name(*id),
+            decode_table_name,
+        );
+        let bare_id = 7_u64.to_be_bytes();
+        assert_eq!(
+            decode_database_name(&bare_id).unwrap_err().kind(),
+            &ErrorKind::Internal
+        );
+        assert_eq!(
+            decode_table_name(&bare_id).unwrap_err().kind(),
+            &ErrorKind::Internal
+        );
+    }
+
+    #[test]
+    fn table_drop_marker_decision_a() {
+        assert_record(
+            TableDropMarker::new(DbId(2), 123),
+            r#"{"format_version":1,"db_id":2,"dropped_ms":123}"#,
+            encode_table_drop,
+            decode_table_drop,
+        );
     }
 
     #[test]

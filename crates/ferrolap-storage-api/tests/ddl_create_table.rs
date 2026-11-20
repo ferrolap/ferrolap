@@ -13,8 +13,8 @@ use ferrolap_catalog::{
     KeysType, LeaseId, LeaseInfo, ListCursor, ListPage, MemMetaStore, MetaCatalogStore, MetaExpect,
     MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, MetaWrite, Orientation, OrphanTombstone,
     ReadOptions, Revision, TableMeta, WatchStart, WatchStream, database_key, database_name_key,
-    encode_database_meta, encode_orphan_tombstone, orphan_table_key, table_head_key, table_key,
-    table_name_key,
+    decode_table_drop, drop_table_key, encode_database_meta, encode_orphan_tombstone,
+    orphan_table_key, table_head_key, table_key, table_name_key,
 };
 use ferrolap_common::{AlreadyExistsTarget, ColumnId, DbId, ErrorKind, Result, TableId, Version};
 use ferrolap_storage_api::{
@@ -148,7 +148,7 @@ async fn database_creation_lookup_and_duplicate_are_atomic() {
             .await
             .unwrap()
             .as_ref(),
-        db.0.to_be_bytes()
+        br#"{"format_version":1,"db_id":1}"#
     );
     assert!(catalog.database_by_name("db").await.unwrap().is_none());
     let err = catalog.create_database("Db").await.unwrap_err();
@@ -192,7 +192,7 @@ async fn ddl_round_trips_pk_row_and_unique_hybrid() {
                 .await
                 .unwrap()
                 .as_ref(),
-            id.0.to_be_bytes()
+            format!(r#"{{"format_version":1,"table_id":{}}}"#, id.0).as_bytes()
         );
 
         let head = decode_table_head(&raw(&store, &table_head_key(id)).await.unwrap()).unwrap();
@@ -527,7 +527,7 @@ async fn ddl_batch_order_and_single_db_cas_retry_preserve_raw_bytes() {
         expect(head_key.clone(), None),
         expect(head_key.clone(), None),
         put(table_key(id), encode_table_meta(&meta).unwrap()),
-        put(name_key, id.0.to_be_bytes().to_vec()),
+        put(name_key, br#"{"format_version":1,"table_id":1}"#.as_slice()),
         put(head_key.clone(), "opaque head"),
     ];
     {
@@ -588,6 +588,118 @@ async fn malformed_name_index_ids_are_internal() {
         catalog.table_by_name(db, "bad").await.unwrap_err().kind(),
         &ErrorKind::Internal
     );
+}
+
+#[tokio::test]
+async fn drop_table_accepts_opaque_and_noncompact_heads_and_releases_name() {
+    let (store, catalog, db) = setup().await;
+    let mut previous = TableId(0);
+    for head in [b"opaque head".as_slice(), br#"{ "version": 0 }"#, b""] {
+        let id = catalog.allocate_table_id().await.unwrap();
+        assert!(id.0 > previous.0);
+        previous = id;
+        catalog
+            .create_table(db, table(id, db, "t"), opaque_head(id))
+            .await
+            .unwrap();
+        let head_key = table_head_key(id);
+        let head_change = if head.is_empty() {
+            MetaOp::Delete { key: head_key }
+        } else {
+            put(head_key, head)
+        };
+        apply(
+            &store,
+            vec![
+                head_change,
+                put(
+                    table_name_key(db, "t"),
+                    format!(r#" {{ "table_id": {}, "format_version": 1 }} "#, id.0),
+                ),
+            ],
+        )
+        .await;
+
+        catalog.drop_table(db, id).await.unwrap();
+        assert_table_absent(&store, db, id, "t").await;
+        let marker = decode_table_drop(&raw(&store, &drop_table_key(id)).await.unwrap()).unwrap();
+        assert_eq!(marker.db_id, db);
+        assert!(marker.dropped_ms > 0);
+        assert_eq!(
+            catalog.drop_table(db, id).await.unwrap_err().kind(),
+            &ErrorKind::TableNotFound
+        );
+    }
+}
+
+#[tokio::test]
+async fn drop_table_cas_conflicts_leave_all_keys_unchanged_by_drop() {
+    for changed in 0..3 {
+        let (store, catalog, db) = setup().await;
+        let id = catalog.allocate_table_id().await.unwrap();
+        catalog
+            .create_table(db, table(id, db, "t"), opaque_head(id))
+            .await
+            .unwrap();
+        let keys = [table_name_key(db, "t"), table_key(id), table_head_key(id)];
+        let mut expected = Vec::new();
+        for key in &keys {
+            expected.push(raw(&store, key).await.unwrap());
+        }
+        let replacement = Bytes::from_static(b"concurrent change");
+        let observer = Arc::new(ObservedStore::new(
+            store.clone(),
+            [put(keys[changed].clone(), replacement.clone())],
+        ));
+        let catalog = MetaCatalogStore::new(observer.clone());
+        assert_eq!(
+            catalog.drop_table(db, id).await.unwrap_err().kind(),
+            &ErrorKind::Conflict
+        );
+        assert_eq!(observer.submitted.lock().unwrap().len(), 1);
+        expected[changed] = replacement;
+        for (key, value) in keys.iter().zip(expected) {
+            assert_eq!(raw(&store, key).await, Some(value));
+        }
+        assert!(raw(&store, &drop_table_key(id)).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn drop_table_rejects_missing_table_wrong_database_and_wrong_name_owner() {
+    let (store, catalog, db) = setup().await;
+    let id = catalog.allocate_table_id().await.unwrap();
+    assert_eq!(
+        catalog.drop_table(db, id).await.unwrap_err().kind(),
+        &ErrorKind::TableNotFound
+    );
+    catalog
+        .create_table(db, table(id, db, "t"), opaque_head(id))
+        .await
+        .unwrap();
+    let other = catalog.create_database("other").await.unwrap();
+    assert_eq!(
+        catalog.drop_table(other, id).await.unwrap_err().kind(),
+        &ErrorKind::TableNotFound
+    );
+
+    let name_key = table_name_key(db, "t");
+    let replacement = Bytes::from_static(br#"{"format_version":1,"table_id":99}"#);
+    apply(&store, vec![put(name_key.clone(), replacement.clone())]).await;
+    assert_eq!(
+        catalog.drop_table(db, id).await.unwrap_err().kind(),
+        &ErrorKind::Conflict
+    );
+    assert_eq!(raw(&store, &name_key).await, Some(replacement));
+    assert_eq!(
+        catalog.get_table(id).await.unwrap(),
+        Some(table(id, db, "t"))
+    );
+    assert_eq!(
+        raw(&store, &table_head_key(id)).await.unwrap(),
+        "opaque head"
+    );
+    assert!(raw(&store, &drop_table_key(id)).await.is_none());
 }
 
 // Records catalog batches and applies a queued competing write immediately before each batch.

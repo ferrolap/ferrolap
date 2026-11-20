@@ -47,6 +47,11 @@ pub fn table_name_key(db: ferrolap_common::DbId, name: &str) -> MetaKey {
     MetaKey::new(key)
 }
 
+/// Table drop marker key `g/drop/{table_id}`, using an 8-byte big-endian ID.
+pub fn drop_table_key(table: TableId) -> MetaKey {
+    catalog_key(b"g/drop/", &table.0.to_be_bytes())
+}
+
 /// Orphan table tombstone key `g/orphan/{table_id}`, using an 8-byte big-endian ID.
 pub fn orphan_table_key(table: TableId) -> MetaKey {
     catalog_key(b"g/orphan/", &table.0.to_be_bytes())
@@ -80,6 +85,10 @@ mod catalog_tests {
             (
                 table_name_key(db, "表/T"),
                 b"c/tbn/\x01\x02\x03/\x05\x06\x07\x08/\xe8\xa1\xa8/T",
+            ),
+            (
+                drop_table_key(table),
+                b"g/drop/\x08\x07\x06\x05\x04\x03\x02\x01",
             ),
             (
                 orphan_table_key(table),
