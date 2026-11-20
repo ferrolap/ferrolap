@@ -591,7 +591,7 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 ### 4.1 选型（Q2 已定）
 
 - 阶段 0 后端层就是 `object_store` 0.13.x 的 `ObjectStore` trait（DataFusion 55.2 要求 `object_store ^0.13.2`），不再自定义 `ObjectStorage` trait，**不引入 opendal**。
-- 存储后端工厂（v3 §3.2）按配置 `storage.backend = local | memory | s3` 生成 `Arc<dyn ObjectStore>`，同一个实例同时交给表格式（写）和 DataFusion `RuntimeEnv`（读），两边看到的是同一套语义。
+- 存储后端工厂（v3 §3.2）按配置 `storage.backend = local | memory | s3` 生成 `Arc<dyn ObjectStore>`（**M1 只实现 `memory`**：`local` / `s3` 能解析配置，但构造时返回 `Unsupported`，消息注明「存储 S1」；M1 不启用 `object_store` 的 `fs` / `aws` feature），同一个实例同时交给表格式（写）和 DataFusion `RuntimeEnv`（读），两边看到的是同一套语义。
 - opendal 留作后续实现：需要 HDFS / OSS / COS 等 object_store 不支持的后端时，用 `object_store_opendal` 把 opendal 包成 `ObjectStore` 接入，对上层透明；适配代码届时单独建 crate（Q2 已定）。版本约束见 v3 §4.2（0.58.0 是最后一个支持 object_store 0.13 的版本）。
 
 ### 4.2 后端
