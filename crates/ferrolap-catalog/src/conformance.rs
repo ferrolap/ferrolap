@@ -11,12 +11,12 @@ use bytes::Bytes;
 use futures::{FutureExt, StreamExt, future::join_all};
 
 use crate::{
-    BatchOutcome, IdSequence, KeyRange, LimitKind, MetaError, MetaKey, MetaOp, MetaStore,
-    ReadOptions, Revision, WatchEvent, WatchStart, WatchStream,
+    BatchOutcome, IdSequence, KEY_SPACE_END_LEN, KeyRange, LimitKind, MetaError, MetaKey, MetaOp,
+    MetaStore, ReadConsistency, ReadOptions, Revision, WatchEvent, WatchStart, WatchStream,
 };
 
 const READ: ReadOptions = ReadOptions {
-    consistency: crate::ReadConsistency::Linearizable,
+    consistency: ReadConsistency::Linearizable,
     min_revision: None,
 };
 
@@ -370,7 +370,8 @@ pub async fn self_proving_precondition_makes_replay_conflict<S: MetaStore>(store
     );
 }
 
-/// Checks independent monotonic sequences and unique concurrent allocations.
+/// Checks that independent sequences start at one, ignore zero allocations,
+/// and yield unique IDs under concurrency.
 pub async fn next_id_is_monotonic_and_unique<S: MetaStore>(store: &S) {
     let sequences = [
         IdSequence::Db,
@@ -382,26 +383,30 @@ pub async fn next_id_is_monotonic_and_unique<S: MetaStore>(store: &S) {
         IdSequence::Node,
         IdSequence::Pin,
     ];
-    let mut ends = Vec::new();
     for seq in sequences {
-        let first = store.next_id(seq, 3).await.expect("first allocation");
-        assert!(first.start >= 1, "ID zero is reserved");
         assert_eq!(
-            first.end - first.start,
-            3,
-            "allocation must contain three IDs"
+            store
+                .next_id(seq, 0)
+                .await
+                .expect("initial zero allocation"),
+            1..1,
+            "an unused sequence must start at one"
         );
-        ends.push(first.end);
+        assert_eq!(
+            store.next_id(seq, 3).await.expect("first allocation"),
+            1..4,
+            "first allocation must contain IDs one through three"
+        );
     }
-    for (seq, end) in sequences.into_iter().zip(ends) {
+    for seq in sequences {
         assert_eq!(
             store.next_id(seq, 0).await.expect("zero allocation"),
-            end..end,
+            4..4,
             "zero allocation must leave the sequence unchanged"
         );
         assert_eq!(
             store.next_id(seq, 2).await.expect("next allocation"),
-            end..end + 2,
+            4..6,
             "other sequences must leave this sequence unchanged"
         );
     }
@@ -451,7 +456,7 @@ pub async fn get_many_returns_one_consistent_revision<S: MetaStore>(store: &S) {
     assert!(empty_revision >= revision, "empty read revision regressed");
 }
 
-/// Checks byte-sorted prefix scans and opaque cursor pagination.
+/// Checks byte-sorted prefix scans, opaque cursor pagination, and zero-limit errors.
 pub async fn list_prefix_is_sorted_and_paginates<S: MetaStore>(store: &S) {
     let range = KeyRange::prefix(b"conf/list/p/");
     let expected: Vec<_> = (0..7)
@@ -512,9 +517,87 @@ pub async fn list_prefix_is_sorted_and_paginates<S: MetaStore>(store: &S) {
         );
     }
     assert!(
-        store.list(range, 0, None, READ).await.is_err(),
-        "zero page limit must be rejected"
+        matches!(
+            store.list(range, 0, None, READ).await,
+            Err(MetaError::Internal(_))
+        ),
+        "zero page limit must be rejected with an internal error"
     );
+}
+
+/// Checks that single-node reads accept the current revision and reject a future one.
+pub async fn reads_reject_future_minimum_revision<S: MetaStore>(store: &S) {
+    let key = "conf/min-revision/key";
+    let revision = apply(store, vec![put(key, "value")]).await;
+    let keys = [MetaKey::new(key)];
+    for consistency in [
+        ReadConsistency::Linearizable,
+        ReadConsistency::LeaseRead,
+        ReadConsistency::Local,
+    ] {
+        let current = ReadOptions {
+            consistency,
+            min_revision: Some(revision),
+        };
+        assert!(store.get(key.as_bytes(), current).await.is_ok());
+        assert!(store.get_many(&keys, current).await.is_ok());
+        assert!(store.list(KeyRange::all(), 1, None, current).await.is_ok());
+
+        let opt = ReadOptions {
+            consistency,
+            min_revision: Some(Revision(revision.0 + 1)),
+        };
+        assert_eq!(
+            store.get(key.as_bytes(), opt).await,
+            Err(MetaError::Unavailable)
+        );
+        assert_eq!(
+            store.get_many(&keys, opt).await,
+            Err(MetaError::Unavailable)
+        );
+        assert_eq!(
+            store.list(KeyRange::all(), 1, None, opt).await,
+            Err(MetaError::Unavailable)
+        );
+    }
+}
+
+/// Checks that full and all-`0xFF` prefix scans include the largest accepted key.
+pub async fn list_ranges_include_maximum_key<S: MetaStore>(store: &S) {
+    let max_key_bytes = store.limits().max_key_bytes;
+    assert!(
+        max_key_bytes < KEY_SPACE_END_LEN,
+        "Metadata r2.7 §1.10 requires every implementation's max_key_bytes to be at most 1024; got {max_key_bytes}"
+    );
+
+    let key = MetaKey::new(vec![u8::MAX; max_key_bytes]);
+    let mut expected = Vec::new();
+    if let Some(shorter_len) = max_key_bytes.checked_sub(1) {
+        expected.push((MetaKey::new(vec![u8::MAX; shorter_len]), Bytes::new()));
+    }
+    expected.push((key.clone(), Bytes::new()));
+    let ops = expected
+        .iter()
+        .map(|(key, value)| MetaOp::Put {
+            key: key.clone(),
+            value: value.clone(),
+        })
+        .collect();
+    apply(store, ops).await;
+
+    let page = store
+        .list(KeyRange::prefix(key.as_slice()), 2, None, READ)
+        .await
+        .expect("all-0xFF prefix scan");
+    assert_eq!(page.pairs, [(key, Bytes::new())]);
+    assert_eq!(page.next, None);
+
+    let page = store
+        .list(KeyRange::all(), 2, None, READ)
+        .await
+        .expect("full boundary scan");
+    assert_eq!(page.pairs, expected);
+    assert_eq!(page.next, None);
 }
 
 async fn rejected(store: &impl MetaStore, ops: Vec<MetaOp>, limit: LimitKind, actual: usize) {
@@ -828,6 +911,8 @@ where
     next_id_is_monotonic_and_unique(make().as_ref()).await;
     get_many_returns_one_consistent_revision(make().as_ref()).await;
     list_prefix_is_sorted_and_paginates(make().as_ref()).await;
+    reads_reject_future_minimum_revision(make().as_ref()).await;
+    list_ranges_include_maximum_key(make().as_ref()).await;
     limits_are_enforced_without_side_effects(make().as_ref()).await;
     lease_grant_keep_alive_revoke(make().as_ref()).await;
     watch_now_delivers_later_events_in_revision_order(make().as_ref()).await;
