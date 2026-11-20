@@ -586,6 +586,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   - `changes_between`：追加、TRUNCATE（`truncated = true`）、跨多个版本、版本不存在、已被 GC 的版本（行为待定，Q-T15）。
   - `DROP TABLE` 实际前缀与原子批次：构造当前表头中的表前缀与按当前 catalog 信息计算的前缀不同的场景，断言 `g/drop/{table_id}.storage_prefix` 等于表头中的实际表前缀，且 `c/tbn`、`c/tb`、`t/head` 同批删除。
   - `DROP TABLE` 前缀错误：表头缺失、读取或解码失败、`snapshot_path` 无法提取合法表前缀，以及直接传给 catalog 的前缀为空或形态非法，均返回 `Internal`，不写 DROP 墓碑、不删除元数据键。
+  - `DROP TABLE` 提取前缀与提交之间并发同名重建：会话 A 读取旧表的表头并提取前缀后暂停，会话 B 删除旧表并以新 `TableId` 创建同名表，再让会话 A 提交以旧 `TableId` 为参数的批次。断言名称映射的 `Expect` 失败，整批不生效，`c/tbn` 仍指向新表，新表的 `c/tb` 和 `t/head` 保持原样，DROP 墓碑相对会话 A 提交前无变化。
   - `DROP TABLE` 后同名重建与延迟回收：新表 ID 不同，GC 在 `snapshot_retention` 后仅按墓碑中的前缀删除旧表对象，确认新表和按当前 catalog 信息计算的其他前缀不受影响。对象删完才清除墓碑，删除失败时保留墓碑供重试。
   - Manifest 合并与元数据缓存的用例按上面第 10、11 条计入本里程碑准出。数据 Compaction 默认关闭，本里程碑只验证关闭时行为正确，交付与开启后的准出在 M6。
   - HSAP（§1.5）：在列存生产路径上回归 M2 的未实现写入报错，以及 M3 的 catalog 字段耐久持久化（重启后字段仍在）。

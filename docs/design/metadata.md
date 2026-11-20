@@ -757,17 +757,19 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 
 基本原则：**ID 永不复用**（§3.6.5），所以以 `db_id` / `table_id` 为前缀的残留记录不会被新对象误认，可以安全地延迟清理；必须同步完成的只有“让名字可复用”和“阻止进行中的工作继续生效”。
 
-**DROP TABLE**（Issue #25，选项 2 已定）：DDL 层先加载当前 `TableHead`，再用 storage-api 的前缀提取辅助函数（如 `prefix_from_snapshot_path`）从 `snapshot_path` 取得对象实际所在的表前缀，随后调用 `drop_table(db, table, storage_prefix: &str)`。表头缺失、读取或解码失败，或路径无法提取合法前缀，均返回 `Internal`，不使用 `PathLayout` 重算。
+**DROP TABLE**（Issue #25，选项 2 已定）：DDL 层先按表名解析出 `TableId`，用该 ID 加载 `TableHead`，再用 storage-api 的前缀提取辅助函数（如 `prefix_from_snapshot_path`）从 `snapshot_path` 取得对象实际所在的表前缀，随后调用 `drop_table(db, table: TableId, storage_prefix: &str)`。参数 `table` 必须是 DDL 层读取该表头时使用的同一个 `TableId`。表头缺失、读取或解码失败，或路径无法提取合法前缀，均返回 `Internal`，不使用 `PathLayout` 重算。
 
 catalog 不解码表头。它在写入前校验 `storage_prefix` 非空且符合存储 §5.1 的表前缀形态，校验失败返回 `Internal`。校验通过后同批写入 `g/drop/{t}`，并按键删除 `c/tbn`、`c/tb` 和 `t/head`（受 §1.7 上限）：
 
 ```text
-[ Expect(c/tbn/{db}/{name} == table_id),  Delete c/tbn/..,  Delete c/tb/{t},
+[ Expect(c/tbn/{db}/{name} == 参数 table 的 TableId 原始字节),  Delete c/tbn/{db}/{name},  Delete c/tb/{t},
   Expect(t/head/{t} == 当前原始字节),            Delete t/head/{t},
   Put g/drop/{t} = {db_id, dropped_ms, storage_prefix},
   对每个目标为 t、状态不是 STOPPED/CANCELLED 的 Routine Load 作业：
       Expect(l/rl/job/.. == 原始字节),  Put(state = CANCELLED, epoch + 1, reason = "table dropped") ]
 ```
+
+其中 `{t}` 为参数 `table`，`{name}` 为该 ID 对应的规范化表名。若提取前缀后、提交批次前旧表被删除且同名新表已创建，`c/tbn/{db}/{name}` 将指向新 ID，名称映射的 `Expect` 不满足，整批失败。新表元数据保持原样，本批次不会写入携带旧前缀的 DROP 墓碑。
 
 | 对象 | 处理 |
 | --- | --- |
