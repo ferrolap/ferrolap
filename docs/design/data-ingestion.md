@@ -167,7 +167,7 @@
 
 | 里程碑 | 交付物 | 验收 | 对应 |
 | --- | --- | --- | --- |
-| **I0 事务骨架** | 调用 `TxnManager`（trait 在 `ferrolap-catalog::txn`，由元数据工程师负责，P-13 已由项目经理直接确认）：`begin` 预占 label、`commit_extras`、`abort`、`recover_on_startup`（只清 PREPARE）、`reap_expired`；2PC 的 PREPARED 与 `prepare / commit_prepared / rollback` 签名预留（返回 `Unsupported`，PM-2 / S5） | 内存 `MetaStore` 上：“VISIBLE ⇔ 数据可见”；同 label 并发在 begin 即只成功一次；ABORTED 的 label 可复用；启动后 PREPARE 被清理、PREPARED 保留 | M1~M3 |
+| **I0 事务骨架** | 调用 `TxnManager`（trait 在 `ferrolap-catalog::txn`，由元数据工程师负责，P-13 已由项目经理直接确认）：`begin` 预占 label、`commit_extras`、`abort`、`recover_on_startup`（只清 PREPARE）、`reap_expired`；2PC 预留 PREPARED 状态和 `prepare(&TxnHandle)` 占位方法（默认返回 `Unsupported`，PM-2 / S5） | 内存 `MetaStore` 上：“VISIBLE ⇔ 数据可见”；同 label 并发在 begin 即只成功一次；ABORTED 的 label 可复用；启动后 PREPARE 被清理、PREPARED 保留 | M1~M3 |
 | **I1 INSERT 事务化** | INSERT `DataSink` 走 `TxnManager`（O10） | INSERT 原子可见；失败语句不留可见数据 | M2 / M4 |
 | **I2 解码与转换层** | CSV（含 `enclose`/`escape`）/ JSON（含 `strip_outer_array`、`read_json_by_line`）流式解码；**MVP 只做列名映射**（P-11）；与查询共用的类型转换（AR-2）；`strict_mode`（默认 false）与 `max_filter_ratio`（中途超限提前失败，U3）；错误行收集（前 N 条） | 解码器单元 / 模糊测试；strict_mode 两种取值的转换矩阵测试（§8.2） | M4 前后，可与 M5 并行 |
 | **I3 Stream Load** | `PUT /api/{db}/{table}/_stream_load`、Basic 认证、header 子集（CSV/JSON，**不做 Parquet**，P-5）、`Expect: 100-continue`、流式请求体、兼容响应；超时默认 10m、上限 30m 截断 + 警告（PM-4；警告用 `Message` 追加并加 `Warnings`，U9）；未知 header 忽略并警告（U2）；`max_concurrent_loads`（A-11，§5.5）；内存配额见 §4.5；**最小版 ErrorURL**（PM-3）；`/api/transaction/*` 与 `two_phase_commit` 路由预留（返回 `Unsupported`） | MVP M6 Stream Load 全部条目；超时截断与警告；并发超限返回 `ResourceExhausted` | **M6** |
@@ -248,7 +248,7 @@ U4、U5（DECIMAL 余项）、U6、U10 仍待实现或与 SQL / 产品对齐，�
    TableHandle::writer(txn, opts) → TableWriter.write()* → finish() → PendingCommit   ← 存储引擎
                    │
                    ▼
-   Committer::commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度) → Snapshot v+1 + 提交批次：
+   Committer::commit(table, pending, TxnManager.commit_extras(&h) ⊕ 来源进度) → Snapshot v+1 + 提交批次：
      Expect(表头) + Put(表头 v+1) + Expect(txns[txn]==PREPARE) + Expect(labels[db,label]==txn) + Put(txn=VISIBLE) [+ 来源进度]
                    │
                    ▼
@@ -298,7 +298,7 @@ label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用�
 - `PREPARE`：已分配 TxnId，事务记录已写入 `txns`；导入类已预占 label，正在接收/写入数据。
 - `VISIBLE`：提交批次成功，数据可见（单机没有 Doris 的 COMMITTED→VISIBLE 两步，`Publish Timeout` 不会出现）。
 - `ABORTED`：失败、超时、取消、重启清理；label 可再次使用（Doris 文档：CANCELLED 作业的 label 可复用）。
-- `PREPARED`：**阶段 1 的 Stream Load 两阶段提交**（PM-2）。存储 r3：`PendingCommit` 已序列化进事务记录；**启动时不清理**，重启后仍可提交或回滚；GC 按引用保护，不计入 `oldest_active_start()`（S5、S6）。**MVP 预留**：状态枚举、`TxnManager::prepare / commit_prepared / rollback` 签名（MVP 返回 `Unsupported`）。其中 `prepare` 是占位，排除在 M1 接口冻结范围之外，阶段 1 改为 `prepare(h, pending)`。
+- `PREPARED`：**阶段 1 的 Stream Load 两阶段提交**（PM-2）。存储 r3：`PendingCommit` 已序列化进事务记录；**启动时不清理**，重启后仍可提交或回滚；GC 按引用保护，不计入 `oldest_active_start()`（S5、S6）。**MVP 预留**：状态枚举和 `prepare(&TxnHandle)` 占位方法。该方法默认返回 `Unsupported`，排除在 M1 接口冻结范围之外。阶段 1 改为 `prepare(h, pending)`，并计划加入 `commit_prepared` 和 `rollback`。
 
 ### 3.3 label 幂等语义（r3：begin 时预占）
 
@@ -325,7 +325,7 @@ label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用�
 
 1. `begin` 预占 label、写入 PREPARE；
 2. `writer` 为 async，打开时预检文件数；同一 txn 可开多个 writer，`finish` 后合并为 `Append{manifests}`；
-3. 提交用 `Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)`；
+3. 提交用 `Committer.commit(table, pending, TxnManager.commit_extras(&h) ⊕ 来源进度)`；
 4. 成功则 `on_committed`；失败（含 `Conflict`、`PreconditionFailed`、`TableNotFound`、`SchemaChanged`、提交前文件缺失）则 `abort`，不重试提交。
 
 ### 3.5 超时、取消与 GC
@@ -455,48 +455,60 @@ pub enum WriteSource { Insert, StreamLoad, Files, Copy, RoutineLoad, Compaction,
 - `ferrolap-load` 仍然是导入执行 crate（PM-6），调用 `TxnManager`，不拥有其定义。接口在存储 r3.15 `begin` / `commit_extras` / `on_committed` / `abort` / `oldest_active_start` / `prepared_manifests` / `recover_on_startup` / `reap_expired` 之外，元数据还保留 `get` / `by_label` / `classify_conflict`（M5）。
 
 ```rust
-// ferrolap-catalog::txn
+// ferrolap-catalog::txn（签名摘录，省略默认方法体）
 #[async_trait]
 pub trait TxnManager: Send + Sync {
-    /// 分配 TxnId，写 txns[txn] = PREPARE{created_at, deadline, kind, tables}；
-    /// 带 label 时同批预占 labels[db,label]（Expect 不存在或指向 ABORTED 事务）。
-    /// label 已被占用 → AlreadyExists(Label { db, label, existing_txn, existing_state })，retryable=false。
+    /// 分配 TxnId，同批登记 PREPARE 记录和 x/run/ 索引。
+    /// 随请求提供的 label 在同批预占。空 label 返回 InvalidArgument，已占用返回 AlreadyExists。
     async fn begin(&self, req: BeginTxn) -> Result<TxnHandle>;
     /// 给 Committer 的附加条件与写入：
     ///   Expect(txns[txn] == 本 handle 持有的 PREPARE 字节)、
     ///   Expect(labels[db,label] == txn)（若有）、
-    ///   Put(txns[txn] = VISIBLE{version, committed_at})
-    fn commit_extras(&self, h: &TxnHandle) -> CommitExtras;
-    fn on_committed(&self, h: TxnHandle, r: &CommitResult);
+    ///   Put VISIBLE 事务记录、Delete x/run/ 索引、Put x/exp/ 索引
+    fn commit_extras(&self, handle: &TxnHandle) -> CommitExtras;
+    /// 用最终提交的版本更新内存状态。
+    fn on_committed(&self, handle: TxnHandle, committed: &CommittedVersion);
     /// 置 ABORTED{reason}；Expect 仍为 PREPARE，已 VISIBLE 的不改
-    async fn abort(&self, h: TxnHandle, reason: AbortReason) -> Result<()>;
-    /// 状态为 PREPARE 的事务中最早的 created_at；无则 None（GC 用）
+    async fn abort(&self, handle: TxnHandle, reason: AbortReason) -> Result<()>;
+    /// 状态为 PREPARE 的事务中最早的 start_ms；无则 None（GC 用）
     async fn oldest_active_start(&self) -> Result<Option<SystemTime>>;
     /// PREPARED（2PC）事务引用的 Manifest，GC 把它们加入可达集合；阶段 0 恒为空
     async fn prepared_manifests(&self, table: TableId) -> Result<Vec<String>>;
-    /// 启动恢复：PREPARE → ABORTED("server restarted")；PREPARED 保留
+    /// 启动恢复：中止 PREPARE，保留未过期的 PREPARED。
     async fn recover_on_startup(&self) -> Result<u64>;
-    /// 后台：PREPARE 且超过 deadline → ABORTED("timeout")
+    /// 回收超时的 PREPARE、PREPARED 和过期的终态记录。
     async fn reap_expired(&self, now: SystemTime) -> Result<u64>;
+    async fn get(&self, _txn: TxnId) -> Result<Option<TxnInfo>>;
+    async fn by_label(&self, _db: DbId, _label: &str) -> Result<Option<TxnInfo>>;
+    fn classify_conflict(
+        &self,
+        _h: &TxnHandle,
+        _key: &MetaKey,
+        _actual: Option<&Bytes>,
+    ) -> TxnConflict;
+    /// 阶段 1 的 2PC 占位方法，默认返回 Unsupported。
+    async fn prepare(&self, handle: &TxnHandle) -> Result<()>;
 }
 
 pub struct BeginTxn {
-    pub db: DbId, pub tables: Vec<TableId>,
-    pub kind: TxnKind,           // Insert | StreamLoad | Files | Copy | RoutineLoad | Compaction | ManifestMerge
-    pub label: Option<String>,   // 只有导入类有
-    pub timeout: Duration,       // 按 kind 取默认值并受上限约束（r3 §5.8）
+    pub db: DbId,
+    pub tables: Vec<TableId>,
+    pub kind: TxnKind,
+    pub label: Option<String>,
+    pub timeout: Duration,
+    pub ext: Bytes,              // 接入层自定义字节
 }
 ```
 
 `Committer` **不依赖** `TxnManager`，只接收 `CommitExtras`。导入层的调用顺序：
 
 ```text
-h = TxnManager.begin(...)
+h = TxnManager.begin(req).await?
 ... writers ...
-extras = TxnManager.commit_extras(h)  ⊕  调用方追加的来源进度（Kafka offset、COPY 文件清单等）
-outcome = Committer.commit(table, pending, extras)
-  Committed → TxnManager.on_committed(h, result)
-  PreconditionFailed / Err → TxnManager.abort(h, reason)   # 文件交给 GC
+extras = TxnManager.commit_extras(&h)  ⊕  调用方追加的来源进度（Kafka offset、COPY 文件清单等）
+outcome = Committer.commit(table, pending, extras).await
+  Ok(Committed(result)) → TxnManager.on_committed(h, &CommittedVersion::from(&result))
+  Ok(PreconditionFailed { .. }) / Err → TxnManager.abort(h, reason).await   # 文件交给 GC
 ```
 
 `extras` 不得写存储保留前缀（`table_head/`、catalog 对象），项数 ≤ `meta_batch_max_ops`（初始值 1024），否则 `Internal`（r3 §5.5 第 0 步、§3.6.2）。
@@ -504,7 +516,7 @@ outcome = Committer.commit(table, pending, extras)
 ### 4.3 提交批次（存储 r3.15 §5.5，导入层视角）
 
 ```text
-TxnManager.begin(BeginTxn{ kind, label, timeout, tables })
+TxnManager.begin(BeginTxn{ db, tables, kind, label, timeout, ext }).await
   ├─ 准入：max_concurrent_loads 超限 → ResourceExhausted（不排队，AR-1）
   └─ 同批：Put(txns[txn] = PREPARE)，带 label 时 Expect(label 不存在或指向 ABORTED) + Put(labels[db,label] = txn)
 TableHandle.writer(txn, WriteOptions{ expected_schema_version, source, memory_quota, deadline }).await
@@ -515,7 +527,7 @@ loop 解码 → 列映射/表达式 → 类型转换（strict_mode）→ 过滤�
               写入中「可见文件数 + 本 txn 已写文件数」超限则提前失败（S7）
 TableWriter.finish()* → 合并为 PendingCommit{ op = Append{manifests}, stats, ... }
 检查最终 max_filter_ratio；不满足 → abort
-Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)
+Committer.commit(table, pending, TxnManager.commit_extras(&h) ⊕ 来源进度)
   0. 校验 extras（保留键、项数）
   3. 读表头：不存在 → TableNotFound（DROP，不重试）；
      schema 版本不等 → SchemaChanged（Conflict 类，不重试）；
@@ -532,7 +544,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)
      超过 commit_max_retries → Err(Conflict)
      其他 key → Ok(PreconditionFailed{key, actual})，不重试
   6. 发布新版本；返回 Ok(Committed(CommitResult))
-导入层：Committed → 用 CommitResult 填响应（含 CommitAndPublishTimeMs）；
+导入层：Committed(result) → TxnManager.on_committed(h, &CommittedVersion::from(&result))，再用 result 填响应（含 CommitAndPublishTimeMs）；
         Conflict / PreconditionFailed / Err → abort，映射为 Fail 或 Label Already Exists
 ```
 
@@ -765,9 +777,9 @@ axum handler
  6. TableHandle.writer(txn, WriteOptions{ source=StreamLoad, memory_quota, deadline, ... }).await
       → TableWriter.write(batch)*（内存不够则 flush 后 await，S4）；累计 LoadBytes / 行数；超过 stream_load_max_bytes → Fail
  7. 请求体结束 → finish()（可合并多个 writer，S11）→ 检查 max_filter_ratio
-      → Committer.commit(table, pending, TxnManager.commit_extras(h))（§4.3）
+      → Committer.commit(table, pending, TxnManager.commit_extras(&h))（§4.3）
  8. 构造响应 JSON（用 CommitResult.commit_time 等；含警告）；更新指标；写导入历史（§14.2）；保存前 N 条错误行（§8.5）
-任何一步失败（含 commit 返回 Conflict / PreconditionFailed）→ TxnManager.abort(h)，返回 Fail（S8）
+任何一步失败（含 commit 返回 Conflict / PreconditionFailed）→ TxnManager.abort(h, reason).await，返回 Fail（S8）
 ```
 
 ### 5.5 资源、准入与安全【已定·架构师 2026-11-13 意见】
@@ -783,7 +795,8 @@ axum handler
 - **【已定·项目经理 2026-11-13 决定】** 放阶段 1，面向 Flink / Spark connector；MVP 不实现，但预留接口。
 - 外部接口事实：Doris 用 `two_phase_commit: true` header + 后续提交/中止请求；StarRocks 提供 `/api/transaction/{begin,load,prepare,commit,rollback}`（官方称可配合 Flink 实现 exactly-once）。两者不同。
 - **接口形态【已定·项目经理 2026-11-13 决定】（P-10）**：阶段 1 以 **StarRocks 事务接口**为准（`/api/transaction/{begin,load,prepare,commit,rollback}`）。Doris 的 `two_phase_commit` header 及随后的提交/中止，若能做成同一套 `TxnManager` 上的薄封装，也在阶段 1 一起做；若工作量明显变大，先把 StarRocks 接口做完并报告项目经理再排 Doris 侧。
-- **MVP 预留清单**（I0、I3）：`TxnState::Prepared`；`TxnManager::prepare / commit_prepared / rollback` 签名（返回 `Unsupported`，其中 `prepare` 是占位，排除在 M1 接口冻结范围之外，阶段 1 改为 `prepare(h, pending)`）；`PendingCommit` 可序列化但阶段 0 不持久化（S5）；HTTP 路由占位（`/api/transaction/*` 与 `two_phase_commit: true` 返回 `Unsupported`）。label 从 begin 起一直由本 txn 占用，不必另设 Reserved 状态（§3.3）。
+- **MVP 预留清单**（I0、I3）：`TxnState::Prepared`；`TxnManager::prepare(&TxnHandle)` 占位方法（默认返回 `Unsupported`，排除在 M1 接口冻结范围之外，阶段 1 改为 `prepare(h, pending)`）；`PendingCommit` 可序列化但阶段 0 不持久化（S5）；HTTP 路由占位（`/api/transaction/*` 与 `two_phase_commit: true` 返回 `Unsupported`）。label 从 begin 起一直由本 txn 占用，不必另设 Reserved 状态（§3.3）。
+- `commit_prepared` 和 `rollback` 是阶段 1 规划，M1 trait 中没有这两个方法。
 - 阶段 1 实现要点（存储 r3.15 §5.8）：`prepare(h, pending)` 在全部 `TableWriter.finish()` 完成后执行，用一个批次 `Expect(txns[txn] == PREPARE)` + `Put(txns[txn] = PREPARED{pending, prepared_at, prepared_deadline})`；`commit_prepared` 的 `commit_extras` 改为 `Expect(txns[txn] == PREPARED 字节)`，再走 `Committer.commit`。启动不清理 PREPARED。**`prepared_deadline`**：默认为 `prepare` 时刻加上该事务剩余的 `txn_timeout`，且不超过从 `begin` 起算的 `stream_load_max_timeout`（30m）；超时的 PREPARED 由 `reap_expired` 回滚（P-10 / A-10）。GC 按 `prepared_manifests()` 引用保护，不拖住 `oldest_active_start()`。
 
 ### 5.7 列映射表达式与 `where`（实现路径已定；排期为阶段 1）
@@ -801,7 +814,7 @@ axum handler
 ### 6.1 INSERT
 
 - `INSERT INTO t [(cols)] VALUES ... / SELECT ...`【已定，MVP §7.1】，由 `ferrolap-query` 的 INSERT `DataSink` 实现；存储 r2 §9.6 O10 建议 `DataSink` 内部持有 `TableWriter`。
-- 【建议】`DataSink` 调用 `TxnManager`：`begin(BeginTxn{ kind=Insert, label=None, timeout=query_timeout })` → `writer(...).await` → `finish` → `Committer.commit(..., TxnManager.commit_extras(h))`，使 INSERT 也有 TxnId、出现在导入历史和指标中、受 GC 的 PREPARE 保护、计入 `max_concurrent_loads`（A-11：`INSERT ... SELECT` / `INSERT ... FILES()` 同时占用一个查询名额和一个导入名额；`INSERT ... VALUES` 只占导入名额）。类型转换与 NOT NULL / VARCHAR / DECIMAL 检查由 `DataSink` 负责，建议函数放 `ferrolap-types`（S3）。
+- 【建议】`DataSink` 调用 `TxnManager`：`begin(BeginTxn{ db, tables, kind=Insert, label=None, timeout=query_timeout, ext })` → `writer(...).await` → `finish` → `Committer.commit(..., TxnManager.commit_extras(&h))`，使 INSERT 也有 TxnId、出现在导入历史和指标中、受 GC 的 PREPARE 保护、计入 `max_concurrent_loads`（A-11：`INSERT ... SELECT` / `INSERT ... FILES()` 同时占用一个查询名额和一个导入名额；`INSERT ... VALUES` 只占导入名额）。类型转换与 NOT NULL / VARCHAR / DECIMAL 检查由 `DataSink` 负责，建议函数放 `ferrolap-types`（S3）。
 - INSERT 的严格性：【建议】`INSERT ... VALUES / SELECT` 遇类型转换失败整句失败（MySQL 语义），不受 Stream Load `strict_mode` 影响。Doris 的对应开关是会话变量 `enable_insert_strict`，`insert_max_filter_ratio` 只对 `INSERT INTO ... FROM S3/HDFS/LOCAL()` 生效（Doris 文档）。`INSERT ... FROM FILES()` 是否提供类似的会话变量【待与项目经理 / SQL 侧对齐，U10】。
 - MySQL 的 `BEGIN/COMMIT/ROLLBACK` 被接受但每条语句独立提交【已定，MVP §6.7】。
 - **`INSERT ... WITH LABEL`**【已定·项目经理 2026-11-13 决定，U7】**不进 MVP，阶段 1 再加**。
@@ -1011,7 +1024,7 @@ task 开始：读取 MetaStore 中 rl_progress[job, p]（每个分配给本任�
   → Kafka fetch：从 next_offset 开始（assign 方式，不依赖消费组 rebalance）
   → 解码、转换、过滤、TableWriter.write（直到批阈值或超时）
   → TableWriter.finish() → PendingCommit
-  → extras = TxnManager.commit_extras(h)
+  → extras = TxnManager.commit_extras(&h)
   → extras.expects += [ Expect(rl_job[job].epoch == my_epoch),
                         Expect(rl_progress[job,p] == start_offset)  for p in parts ]
   → extras.writes  += [ Put(rl_progress[job,p] = end_offset + 1)     for p in parts ]

@@ -791,7 +791,7 @@ pub struct ColumnStats {
     pub null_count: u64,
     pub uncompressed_bytes: u64,               // 该列未压缩字节，可加总
     #[serde(default)]
-    pub ndv_sketch: Option<Vec<u8>>,           // M4 起写入；算法与编码见 §8.6，JSON 为规范 base64，空值写 ""
+    pub ndv_sketch: Option<Vec<u8>>,           // M4 起写入；算法与编码见 §8.6，JSON 待落地契约见下文
 }
 
 pub struct TableSummary {
@@ -803,8 +803,8 @@ pub struct TableSummary {
 }
 ```
 
-- `StatValue` 是存储层自己的可序列化标量（类型标签 + 值，Decimal 用字符串，二进制用 base64），不使用 DataFusion 的 `ScalarValue`，保持 `storage-api` 不依赖 DataFusion。
-- **二进制统计的 JSON 编码**：`StatValue::Bytes` 和 `ndv_sketch` 与决策 A 的 `TxnRecord.ext` 一致，使用 RFC 4648 §4 标准字母表、带填充的 base64 字符串。例如 `{"Bytes":"AP8="}`；`ndv_sketch` 空值写 `""`。解码只接受规范形式，拒绝缺填充、多余填充、URL-safe 字母表、空白、非零尾位及数组形式；解码错误归为 `Internal`。省略 `ndv_sketch` 仍按缺省字段处理。`Manifest.format_version` 仍为 1，M4 前没有非内存 Manifest 实例，无需迁移。
+- `StatValue` 是存储层自己的可序列化标量（类型标签 + 值，Decimal 用字符串），不使用 DataFusion 的 `ScalarValue`，保持 `storage-api` 不依赖 DataFusion。
+- **二进制统计的 JSON 编码（M1 待落地契约，对应实现 PR 合入后生效）**。当前 main 将二进制字节写为 JSON 数组，缺失的 sketch 写为 `null`。按待落地契约，`StatValue::Bytes` 和 `ndv_sketch` 与决策 A 的 `TxnRecord.ext` 一致，使用 RFC 4648 §4 标准字母表、带填充的 base64 字符串。例如 `{"Bytes":"AP8="}`；`ndv_sketch` 空值写 `""`。解码只接受规范形式，拒绝缺填充、多余填充、URL-safe 字母表、空白、非零尾位及数组形式；解码错误归为 `Internal`。省略 `ndv_sketch` 仍按缺省字段处理。`Manifest.format_version` 仍为 1，M4 前没有非内存 Manifest 实例，无需迁移。
 - 统计列范围按 Q10（已定，按推荐）：排序键列 + 所有定长数值/日期列 + 前 32 个字符串列（截断 64 字节）；表属性 `stats_columns` 可覆盖。NDV 草图覆盖同一列集合。
 - Snapshot 持有完整的 Manifest 列表（不是增量），读一个 Snapshot 就能知道全部可见 Manifest；列表随提交次数增长，由 §6.5 的 Manifest 合并控制。
 - **按 kind 分 Manifest（已决策，r3.8）**：行存数据文件和主键索引文件必须进入**同一个 Snapshot** 的可达集合。推荐在同一 Snapshot 下按 `ManifestKind` 分 Manifest（`ColumnSegment` / `RowSegment` / `PkIndex`）；也可以是 Snapshot 引用的兄弟 Manifest 列表。无论哪种，`TableHead` 仍然只能有一个当前 Snapshot 指针。阶段 0 的 `kind` 缺省为 `ColumnSegment`，`#[serde(default)]` 保证旧 JSON 可读。GC 与 `statistics()` 都必须按 kind 解释条目，不能把 PkIndex 文件当成列存 Segment 扫描。

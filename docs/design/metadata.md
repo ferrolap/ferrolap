@@ -437,7 +437,7 @@ pub enum MetaCommandBody {
 internal catalog
 └── Database(db_id)
     ├── Table(table_id)
-    │   ├── TableMeta   : id、db_id（必填，紧跟 id）、列、keys_type（按用户语法原样保留）、primary_key、orientation、clustering_key、分区方案、分桶方案、properties、schema_version（§3.10；阶段 0 即持久化 keys_type 与后三项）
+    │   ├── TableMeta   : id、db_id（必填，紧跟 id）、列、keys_type（按用户语法原样保留）、primary_key、orientation、clustering_key、分区方案、分桶方案、properties、schema_version（§3.10；M1 在内存中可读写 keys_type、primary_key、orientation、clustering_key，M3 才验收重启后可读回）
     │   ├── schema 历史  : c/sch/{table_id}/{schema_version}
     │   └── TableHead   : {format_version, version, snapshot_path, data_epoch}（三个状态字段 `{version, snapshot_path, data_epoch}` 加编码版本 `format_version`；存储 r3.15 §3.3；行存与列存共用）
     ├── Stage(stage_id)            （接入草案 §10；阶段由项目经理定）
@@ -767,6 +767,8 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
       Expect(l/rl/job/.. == 原始字节),  Put(state = CANCELLED, epoch + 1, reason = "table dropped") ]
 ```
 
+**待定**：DROP TABLE 的 `storage_prefix` 由哪一层提供。
+
 | 对象 | 处理 |
 | --- | --- |
 | 进行中的导入 / INSERT | 提交批次中的 `Expect(t/head)` 因 key 不存在而失败，返回“表已删除”；事务由提交方或后台任务置 ABORTED（接入草案 §4.3 S10） |
@@ -816,9 +818,9 @@ GC 由存储层执行（存储 r3.15 §5.7、§5.8），元数据提供“哪些
 
 项目经理于 2026-11-13 通知 HSAP 排期，并于同日就原 §3.10.4 开放点拍板（MD18）。存储 r3.12 已写入索引根位置、索引格式，以及 UNIQUE KEY 映射（总体方案 Q13 / HSAP-8，本文 MD19）。本节只写元数据与 catalog 必须遵守的约定；行存文件格式、PkIndex 布局和点查实现以存储 r3.12 §3.7 / §6.7 为准，元数据不另造一份。
 
-#### 3.10.1 阶段 0：表级字段持久化
+#### 3.10.1 阶段 0：表级字段读写
 
-`TableMeta`（`c/tb/{table_id}`）从阶段 0（D0 / D1，对应 MVP M1 / M3 的 catalog 对象）就包含并持久化以下字段，避免阶段 1 再做 catalog 格式升级：
+`TableMeta`（`c/tb/{table_id}`）从阶段 0 就包含以下字段，避免阶段 1 再做 catalog 格式升级。M1（D0）在内存中可读写，M3（D1）才验收重启后可读回。
 
 | 字段 | 含义 | 阶段 0 的写入与行为 |
 | --- | --- | --- |
@@ -827,14 +829,14 @@ GC 由存储层执行（存储 r3.15 §5.7、§5.8），元数据提供“哪些
 | `orientation` | `column` / `row` / `hybrid` | 系统默认 `column`（Duplicate 列存）。语句带 `PRIMARY KEY` 或 `UNIQUE KEY` 且未声明 orientation 时，写入 `row`。合法值都落盘 |
 | `clustering_key` | 聚簇 / 排序列的有序列表；**TableMeta 的正式字段** | 列存下与排序键同一来源、只存一份：建表语法中的 `ORDER BY` / 排序键写入同一个 `clustering_key`，读路径与写入切分都读它，禁止再单独维护一套会互相漂移的 `sort_key`。若语法上同时出现两者，必须一致，否则 DDL 报错。建表未指定时，按现有 MVP 规则推导后写入同一字段 |
 
-- **对外能力**：阶段 0 只提供 Duplicate + `orientation = column` 的可写可查表（与 MVP 一致）。若语句带了 `UNIQUE KEY` / `PRIMARY KEY`，或 `orientation` 为 `row`，**字段照常写入 catalog**，写入与查询返回 `Unsupported`（计划阶段为阶段 1）。若 `orientation` 为 `hybrid`，字段同样落盘，写入与查询返回 `Unsupported`（计划阶段为阶段 2）。不得把尚未实现的 PK / Unique 表静默当成 Duplicate 追加。
+- **对外能力**：阶段 0 只提供 Duplicate + `orientation = column` 的可写可查表（与 MVP 一致）。若语句带了 `UNIQUE KEY` / `PRIMARY KEY`，或 `orientation` 为 `row`，**字段照常写入 catalog**，写入与查询返回 `Unsupported`（计划阶段为阶段 1）。若 `orientation` 为 `hybrid`，字段同样写入 catalog，写入与查询返回 `Unsupported`（计划阶段为阶段 2）。不得把尚未实现的 PK / Unique 表静默当成 Duplicate 追加。
 - 阶段 1 不支持 MySQL 式二级 UNIQUE、一张表多个 UNIQUE 索引：DDL 明确返回 `Unsupported`。不做 `REPLACE` / `REPLACE_IF_NOT_NULL` 等聚合列语义，只做全行 UPSERT。
 - `CREATE TABLE` 仍是一个写批次：名字占用、`TableMeta`（含上述字段）、表头（`version = 0`，空 Snapshot，`data_epoch = 0`）。
 - `ALTER` 改这些字段的规则阶段 1 再定；阶段 0 不提供把 Duplicate 表改成 Unique/PK，或改 `orientation` 的语法。
 
 #### 3.10.2 阶段 1：生产 Unique/PK、按 PK 的 DML，以及批次内冲突检测
 
-阶段 1 交付生产可用的 Unique / Primary Key 表，形态为**行存点查**（默认 `orientation = row`）。`UNIQUE KEY` 与 `PRIMARY KEY` 两种语法都接受，并映射到同一套主键实现（MD19）：不另做独立 Unique 模型，也不提供 Merge-on-Read Unique。`UNIQUE KEY (cols)` 的列就是表的键。PRIMARY KEY 另加非空约束（由写入路径与存储执行）。存储共用 `ferrolap-storage-row`、同一套主键索引、`point_lookup` 和按键 UPSERT / UPDATE / DELETE。阶段 0 已落盘的 `keys_type` / `primary_key` / `orientation` 在阶段 1 启用，无需迁库。
+阶段 1 交付生产可用的 Unique / Primary Key 表，形态为**行存点查**（默认 `orientation = row`）。`UNIQUE KEY` 与 `PRIMARY KEY` 两种语法都接受，并映射到同一套主键实现（MD19）：不另做独立 Unique 模型，也不提供 Merge-on-Read Unique。`UNIQUE KEY (cols)` 的列就是表的键。PRIMARY KEY 另加非空约束（由写入路径与存储执行）。存储共用 `ferrolap-storage-row`、同一套主键索引、`point_lookup` 和按键 UPSERT / UPDATE / DELETE。阶段 0 已纳入 catalog 格式的 `keys_type` / `primary_key` / `orientation` 在阶段 1 启用，无需迁库。
 
 阶段 1 **同时交付按 PK 的 UPSERT / UPDATE / DELETE**（已决，必达）。这三项走行存可见性（同一 Snapshot 内同一主键的最新记录胜出，墓碑隐藏更早的行，见存储 r3.15 §6.7.4），经同一套 `Committer` 提交，不复用阶段 2 的列存 DelVector。列存 DelVector 与 `orientation = hybrid` 仍在阶段 2。
 
@@ -1330,7 +1332,7 @@ pub enum CommitOutcome {
 ## 9. 里程碑拆分
 
 > **已决 MD16**：分布式在**阶段 1 交付**；D3（openraft 元数据服务）**可以在 MVP 后期提前开工**；**不追加人力**。D0~D2 嵌入 MVP 的 M1 / M3 / M4，不单独成对外里程碑。
-> **已决 MD18**：阶段 0 持久化 `keys_type` / `primary_key` / `orientation` / `clustering_key`；阶段 1 按行存点查交付生产 Unique / PK 表，并交付按 PK 的 UPSERT / UPDATE / DELETE；Unique 冲突在 catalog 提交批次内检测。不改此排期。
+> **已决 MD18**：阶段 0 的 `keys_type` / `primary_key` / `orientation` / `clustering_key` 在 M1 内存中可读写，M3 才验收重启后可读回。阶段 1 按行存点查交付生产 Unique / PK 表，并交付按 PK 的 UPSERT / UPDATE / DELETE；Unique 冲突在 catalog 提交批次内检测。不改此排期。
 > **已决 MD19**：阶段 1 的 `UNIQUE KEY` 映射到同一套主键实现；catalog 保留用户写下的 `keys_type`。
 
 | 里程碑 | 对应 | 交付 | 验收标准 |
@@ -1372,7 +1374,7 @@ pub enum CommitOutcome {
 | **MD15** | 自动扩缩 | **阶段 3 先只提供指标与外部编排接口** | §4.4 |
 | **MD16** | 分布式节奏与人力 | **分布式在阶段 1 交付；D3 可在 MVP 后期提前开工；不追加人力** | §9 |
 | **MD17** | `LeaderId` 类型 | **`leader_id_std`（每 term 单 leader）** | §2.2 |
-| **MD18** | HSAP 排期与 Unique/PK | **HSAP 必须做，排期不改。** 阶段 0 即持久化 `keys_type`、`primary_key`、`orientation`、`clustering_key`；对外仍只开放 Duplicate + `orientation=column` 的可写可查表，其余组合字段照常落盘，写入 / 查询返回 Unsupported（`row` / Unique/PK 计划阶段 1，`hybrid` 计划阶段 2），不必再做 catalog 格式升级。<br>**阶段 1 按行存点查交付生产 Unique/PK 表**（默认 `orientation=row`），并**同时交付按 PK 的 UPSERT / UPDATE / DELETE**（必达）。Unique 冲突在与表头同一 catalog `write_batch` 里检测；错误码为 `1062` / `23000`，TRUNCATE 等通用 Conflict 仍为 `1105` / `HY000`，不得混用。<br>**索引根挂在 Snapshot 上，不挂在表头**：`TableHead` 的表状态保持 `{version, snapshot_path, data_epoch}`，不加 `unique_index_root`；PkIndex 作为 `ManifestKind::PkIndex` 进入该 Snapshot 可达集合，文件在对象存储、不进 MetaStore，不为每个 unique key 做 Expect。格式以存储 r3.15 的自研 `PkIndexV0` 为准，元数据不另造一份。<br>点查必须读到本会话已提交的行（read-your-writes）；默认仍是快照隔离。<br>**Hybrid 不是 Unique/PK 的默认形态**；行列混存是阶段 2 必达，且必须显式声明。<br>行存与列存共用同一套 `TableHead` / `data_epoch` / 快照事务；阶段 2 Hybrid 双写经同一次 `Committer` 提交。TxnManager 仍在 `ferrolap-catalog`，行存维护事务同样走它。 | §0.1 F10、§3.10、§7.7、§9 D2 / D8 |
+| **MD18** | HSAP 排期与 Unique/PK | **HSAP 必须做，排期不改。** 阶段 0 的 `keys_type`、`primary_key`、`orientation`、`clustering_key` 在 M1 内存中可读写，M3 才验收重启后可读回。对外仍只开放 Duplicate + `orientation=column` 的可写可查表，其余组合的字段照常写入 catalog，写入 / 查询返回 Unsupported（`row` / Unique/PK 计划阶段 1，`hybrid` 计划阶段 2），不必再做 catalog 格式升级。<br>**阶段 1 按行存点查交付生产 Unique/PK 表**（默认 `orientation=row`），并**同时交付按 PK 的 UPSERT / UPDATE / DELETE**（必达）。Unique 冲突在与表头同一 catalog `write_batch` 里检测；错误码为 `1062` / `23000`，TRUNCATE 等通用 Conflict 仍为 `1105` / `HY000`，不得混用。<br>**索引根挂在 Snapshot 上，不挂在表头**：`TableHead` 的表状态保持 `{version, snapshot_path, data_epoch}`，不加 `unique_index_root`；PkIndex 作为 `ManifestKind::PkIndex` 进入该 Snapshot 可达集合，文件在对象存储、不进 MetaStore，不为每个 unique key 做 Expect。格式以存储 r3.15 的自研 `PkIndexV0` 为准，元数据不另造一份。<br>点查必须读到本会话已提交的行（read-your-writes）；默认仍是快照隔离。<br>**Hybrid 不是 Unique/PK 的默认形态**；行列混存是阶段 2 必达，且必须显式声明。<br>行存与列存共用同一套 `TableHead` / `data_epoch` / 快照事务；阶段 2 Hybrid 双写经同一次 `Committer` 提交。TxnManager 仍在 `ferrolap-catalog`，行存维护事务同样走它。 | §0.1 F10、§3.10、§7.7、§9 D2 / D8 |
 | **MD19** | UNIQUE KEY 映射 | 按存储 r3.12 写入的总体方案 Q13（HSAP-8）：阶段 1 的 `UNIQUE KEY` 映射到同一套主键实现，不另做独立 Unique 模型，也不提供 Merge-on-Read Unique。两种建表语法都接受；**catalog 原样保留用户写下的 `keys_type`**（`UNIQUE_KEYS` 或 `PRIMARY_KEYS`），以便 `SHOW CREATE TABLE` 还原。存储共用同一套主键索引与冲突检测。`UNIQUE KEY (cols)` 的列就是表的键。阶段 1 带 `PRIMARY KEY` 或 `UNIQUE KEY` 的表都默认 `orientation=row`。MySQL 式二级 UNIQUE、一张表多个 UNIQUE 索引，阶段 1 DDL 明确报错。 | §3.10、§9 D8 |
 
 ---
