@@ -483,7 +483,7 @@ pub enum MetaOp {
 async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applied | Conflict { key, actual }
 ```
 
-v3 §5.5 已按此形式定义，原来单独的 `compare_and_swap` 变成批次中的 `Expect` 项。`BatchOutcome::Conflict` 返回**第一个**不满足的 key；Committer 依靠这个 key 区分“表头冲突”（重试）与“附加条件失败”（`PreconditionFailed`，不重试），所以 redb 实现必须**按批次顺序**检查 `Expect`，Committer 把表头的 `Expect` 放在第一项（§5.5）。
+v3 §5.5 已按此形式定义，原来单独的 `compare_and_swap` 变成批次中的 `Expect` 项。`BatchOutcome::Conflict` 返回**第一个**不满足的 key；Committer 依靠这个 key 区分“表头冲突”（重试）与“附加条件失败”（`PreconditionFailed`，不重试），所以 redb 实现必须**按批次顺序**检查 `Expect`，Committer 提交批次把表头的 `Expect` 放在第一项（§5.5）。CREATE TABLE 批次按元数据 §3.1，以 `c/db` 的 `Expect` 开头。
 
 #### 3.6.2 redb 实现约束（架构师意见 5）
 

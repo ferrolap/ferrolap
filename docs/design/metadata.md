@@ -208,7 +208,7 @@ pub enum MetaError {
 
 <a id="14-语义保证两种实现都必须满足"></a>
 
-### 1.4 语义保证（各实现都必须满足）
+### 1.4 语义保证（各实现都必须满足 G1–G4、G6–G9；G5 只适用于持久实现）
 
 | # | 保证 | 说明 |
 | --- | --- | --- |
@@ -216,13 +216,13 @@ pub enum MetaError {
 | G2 | **可串行化写** | 所有写批次存在全序，与 revision 顺序一致 |
 | G3 | **线性一致读**（`Linearizable`） | 读到的状态包含所有在读开始前已返回 `Applied` 的写 |
 | G4 | **快照读** | `get_many` 与 `list` 的一页结果来自同一 revision |
-| G5 | **持久性** | 返回 `Applied` 时，单机已 fsync（redb `Durability::Immediate`）；集群已被多数派持久化并提交 |
+| G5 | **持久性** | 仅适用于 redb、raft，内存实现不适用。返回 `Applied` 时，单机已 fsync（redb `Durability::Immediate`）；集群已被多数派持久化并提交 |
 | G6 | **revision 单调** | 同一客户端观察到的 revision 不回退 |
 | G7 | **watch 有序、不丢** | 事件按 revision 递增送达；做不到时返回 `Compacted`，不静默跳过 |
 | G8 | **租约确定性** | 租约过期判断在所有副本上结果相同（§2.7） |
 | G9 | **可判定重试** | `OutcomeUnknown` 后，调用方能通过重读判定是否已生效。手段是“**自证前置条件**”规则：每个非幂等的写批次必须包含一个 `Expect`，其本身成功会使该条件变为不成立（例如提交批次 `Expect(x/txn/{id} == Prepare 记录)`，成功后变为 Visible）。重放时得到 `Conflict`，`actual` 即可说明“已经由自己完成”。因此**不再需要 r1 的 `request_id` 去重表** |
 
-一致性测试套件 `ferrolap-catalog::conformance` 对内存实现、redb 实现、1 节点与 3 节点 raft（含故障注入）分别运行，覆盖 G1–G9 和 §1.10；MVP v5 M3 验收的“`MetaStore` 一致性套件”即指此套件。
+一致性测试套件 `ferrolap-catalog::conformance` 对内存实现、redb 实现、1 节点与 3 节点 raft（含故障注入）分别运行，覆盖 G1–G4、G6–G9 和 §1.10 的适用条款，不测 G5；MVP v5 M3 验收的“`MetaStore` 一致性套件”即指此套件。
 
 ### 1.5 单机实现：`ferrolap-meta-local`（redb 4.5.0）
 
@@ -304,13 +304,13 @@ pub enum MetaError {
 
 ### 1.10 各实现必须一致的语义
 
-每个 `MetaStore` 实现都必须满足以下契约，包括 M1 内存实现、M3 单机 redb 和阶段 1 raft。与 §1.4 的保证和 §1.7 的大小上限一并验收。
+每个 `MetaStore` 实现都必须满足以下契约，包括 M1 内存实现、M3 单机 redb 和阶段 1 raft。与 §1.4 的 G1–G4、G6–G9 和 §1.7 的大小上限一并验收。G5 只适用于持久实现（redb、raft），一致性套件不测 G5。
 
 1. **`next_id`**：每个序列从 **1** 开始，0 保留给全局对象。`n = 0` 返回空区间，不改变状态。
 2. **`list`**：`limit = 0` 返回 `Internal`。成功返回的一页仍满足 G4。
-3. **`ReadOptions.min_revision`**：大于当前 revision 时，单机实现返回 `Unavailable`；集群实现可以有界等待，到达上限仍未达到要求则返回 `Unavailable`。成功读取仍满足 G4、G6。
-4. **`WatchStart::FromRevision(r)`**：从 revision `r` 开始，**包含 `r`**。历史不足时按 G7 返回 `Compacted`。
-5. **`KeyRange`**：严格按半开区间 `[start, end)` 解释，空 `end` 表示空区间。`KeyRange::all()`、空前缀和全 `0xFF` 前缀都以 1025 个 `0xFF` 字节（`KEY_SPACE_END_LEN`）为有限上界。该上界只在 `max_key_bytes <= 1024` 时精确，因此每个实现接受的键长必须 ≤ 1024。配置超过 1024 时，构造阶段返回 `InvalidArgument`；参考实现 `MemMetaStore::with_limits` 应返回 `Result`，不 panic。
+3. **`ReadOptions.min_revision`**：三种读模式（`Linearizable`、`LeaseRead`、`Local`）都必须满足此 revision 下限。当前 revision 未达下限时，单机实现立即返回 `Unavailable`；集群实现可立即返回 `Unavailable`，也可有界等待，到期仍未达标则返回 `Unavailable`。成功读取仍满足 G4、G6。
+4. **`WatchStart::FromRevision(r)`**：每个提供 watch 的实现都从 revision `r` 开始，**包含 `r`**。历史不足时按 G7 返回 `Compacted`。M3 redb 是否交付 watch 以 §1.5 的交付范围为准。
+5. **`KeyRange`**：严格按半开区间 `[start, end)` 解释，空 `end` 表示空区间。`KeyRange::all()`、空前缀和全 `0xFF` 前缀都以 1025 个 `0xFF` 字节（`KEY_SPACE_END_LEN`）为有限上界。该上界只在 `max_key_bytes <= 1024` 时精确，因此每个实现接受的键长必须 ≤ 1024。配置超过 1024 时，构造器（含参考实现 `MemMetaStore::with_limits`）通过 `ferrolap_common::Result` 返回 `Error`（`ErrorKind::InvalidArgument`），不 panic。运行期超限返回 `MetaError::TooLarge`。
 
 ---
 ## 2. 基于 openraft 的元数据服务
@@ -386,11 +386,13 @@ pub enum MetaCommandBody {
 
 ### 2.6 读一致性（已决 MD6）
 
+三种读模式都必须满足 `min_revision` 下限。未达下限时，单机实现立即返回 `Unavailable`；集群实现可立即返回 `Unavailable`，也可有界等待，到期仍未达标则返回 `Unavailable`（§1.10）。
+
 | `ReadConsistency` | 集群实现 | 用途 |
 | --- | --- | --- |
 | `Linearizable` | 转到 leader，`ensure_linearizable(ReadPolicy::ReadIndex)` 后读 | DDL 校验、label 查重、事务状态查询、提交前读表头 |
 | `LeaseRead` | leader 上 `get_local_read_linearizer(ReadPolicy::LeaseRead)`；租约失效时回退 ReadIndex | 查询开始读表头、名字解析 |
-| `Local` | 任意副本读本地状态机；带 `min_revision` 时按 §1.10 有界等待本地 apply 到该 revision | catalog 缓存（watch）、`SHOW` 类语句 |
+| `Local` | 任意副本读本地状态机；本地 apply 未达 `min_revision` 时可立即返回 `Unavailable`，也可有界等待，到期仍未达标则返回 `Unavailable` | catalog 缓存（watch）、`SHOW` 类语句 |
 
 - 正确性不依赖读的新鲜度：提交以 `Expect` 前置条件为准，读到旧表头最坏只是 `Conflict` 后重试。
 - 读己之写：会话记住自己写批次返回的 revision（`BatchOutcome::Applied { revision }`），之后的读带 `min_revision`。
@@ -464,7 +466,7 @@ internal catalog
 
   1. **整体顺序**：`allocate_table_id` → 填 `TableMeta` → `TableFormat::create` → `initial_head_extras` → `check_create_age` → `CatalogStore::create_table`。`TableFormat::create` 先写 Version 0 的空 Snapshot。DDL 层在组装表头附加操作后调用 storage-api 的纯函数 `check_create_age`（存储 §3.4，随 P7 实现），从 `head.snapshot_path` 里的 UUIDv7 取时间戳，年龄超过 `create_table_max_age` 则快速失败。`create_table_max_age` 初始值为 `orphan_grace_period / 2`，启动检查要求它严格小于 `orphan_grace_period`。超龄检查只在此处执行。
   2. **入口校验**：`meta.db_id == db`；表名先按 MVP v5 §6.8 规范化，再构造 `c/tbn` 键。`head.expects` 与 `head.writes` 的每个键都必须等于 `table_head_key(meta.id)`，且 `writes` 恰好一项、必须是 `Put`；否则返回 `Internal`，不发批次。
-  3. **批次顺序**：`CatalogStore::create_table` 沿用上述签名，catalog 不解码表头、不接触 UUIDv7。建表与 GC 的竞态由批次中的 `Expect` 处理。
+  3. **批次顺序**：`CatalogStore::create_table` 沿用上述签名，catalog 不解码表头、不接触 UUIDv7。建表与 GC 的竞态由批次中的 `Expect` 处理。 CREATE TABLE 以 `c/db` 的 `Expect` 开头，表头 `Expect` 放第一项的规则只适用于 Committer 提交批次。
      - 第 0 项：`Expect(c/db/{db} == 读到的原始字节)`，前提是读到的 `state == Normal`，以防与 DROP DATABASE 并发（§3.8）；
      - 第 0b 项：`Expect(g/orphan/{id} = None)`，确认该前缀没有被「无主表前缀」GC 打上墓碑；
      - 第 1 项：`Expect(c/tbn/{db}/{name} = None)`；
@@ -1156,7 +1158,7 @@ pub trait ScanWorkSource: Send + Sync {
 | 元数据层次 | Snapshot → Manifest → Segment（存储 r3.14 §0、§2.1；术语表） |
 | 存储访问库 | object_store 0.13（存储 r3.14 §4）；本文不直接依赖 |
 | 提交器 | `ferrolap-storage-api::Committer`（存储 r3.14 §3.4） |
-| MetaStore | `get` / `list` / `next_id` + `write_batch(Vec<MetaOp>)`，`MetaOp::{Put, Delete, Expect}`（存储 r3.14 §3.6.1，MVP v5 §5.5）；本文 §1.3 完全兼容，阶段 1 只追加 `PutLeased`、`get_many`、租约、watch。`Expect` 按批次顺序检查，表头的 `Expect` 放第一项（存储 r3.14 §3.6.1） |
+| MetaStore | `get` / `list` / `next_id` + `write_batch(Vec<MetaOp>)`，`MetaOp::{Put, Delete, Expect}`（存储 r3.14 §3.6.1，MVP v5 §5.5）；本文 §1.3 完全兼容，阶段 1 只追加 `PutLeased`、`get_many`、租约、watch。`Expect` 按批次顺序检查。Committer 提交批次的表头 `Expect` 放第一项（存储 r3.14 §3.6.1）；CREATE TABLE 批次按 §3.1，以 `c/db` 的 `Expect` 开头 |
 
 **分工原则**：存储层拥有 Snapshot / Manifest / Segment 的格式、读写、冲突检测的执行、GC 执行；元数据层拥有表头指针、TxnManager、键空间、冲突规则（§3.3、§3.4）、GC 安全点。`Committer` 位于 `ferrolap-storage-api`，通过 `MetaStore::write_batch` 提交，**不直接拼 key**：表头键由 `MetaKeys::table_head` 提供，事务 / label 操作由 `TxnManager::commit_extras` 提供，接入附加操作并入同一份 `CommitExtras`（§7.3）。Committer **不依赖** `TxnManager`，只接收 `CommitExtras`（存储 r3.14 §3.6.3）。
 
@@ -1329,7 +1331,7 @@ pub enum CommitOutcome {
 
 | 里程碑 | 对应 | 交付 | 验收标准 |
 | --- | --- | --- | --- |
-| **D0 MetaStore 抽象** | MVP **M1** / **M2** 起 | `MetaStore` trait（§1.3）、内存实现、`CatalogStore` / `TxnManager` / `MetaKeys` 骨架、一致性测试套件（G1~G9 中单机可测部分）、键空间编码；**`TableMeta` 类型即包含 `primary_key`、`orientation`、`clustering_key`**（§3.10.1） | 套件在内存实现上全绿；trait 全部有 rustdoc；`TableHead` / `TxnRecord` / `LabelRecord` 编码往返字节不变、未知 `format_version` 解码报错的单测通过；`ferrolap-catalog` 不依赖 redb / openraft；建表 API 能写入上述三字段 |
+| **D0 MetaStore 抽象** | MVP **M1** / **M2** 起 | `MetaStore` trait（§1.3）、内存实现、`CatalogStore` / `TxnManager` / `MetaKeys` 骨架、一致性测试套件（G1–G4、G6–G9 中单机可测部分）、键空间编码；**`TableMeta` 类型即包含 `primary_key`、`orientation`、`clustering_key`**（§3.10.1） | 套件在内存实现上全绿；trait 全部有 rustdoc；`TableHead` / `TxnRecord` / `LabelRecord` 编码往返字节不变、未知 `format_version` 解码报错的单测通过；`ferrolap-catalog` 不依赖 redb / openraft；建表 API 能写入上述三字段 |
 | **D1 单机 redb 实现** | MVP **M3** | `ferrolap-meta-local`：`KvEngine`、带 `Expect` 的 `write_batch`、ID 分配（含 TxnId 保证）、租约 / watch（进程内）、label 过期清理、`LOCK`；`TxnManager`（begin / commit_extras / abort / recover_on_startup / oldest_active_start / reap_expired）；**上述三字段随 `c/tb/` 持久化** | 套件在 redb 上全绿；kill -9 后已确认写全部可见、未确认写要么全有要么全无；并发 CAS 无丢失更新；重启后元数据完整，未完成的 PREPARE 全部为 ABORTED（PREPARED 保留）；TxnId 重启后不回退；重启后三字段仍在 |
 | **D2 提交协议落地** | MVP **M4**（与存储、接入一起） | `Committer` 经 `write_batch` 提交，批次含表头 + `commit_extras` + `CommitExtras`；APPEND / OVERWRITE(TRUNCATE) 冲突规则（若启用 Compaction 则加 COMPACTION 规则）；GC 安全点接口；`TableMeta` 持久化 `primary_key` / `orientation` / `clustering_key`，非 Duplicate 或非 column 的表写入与查询返回 `Unsupported` | 存储一致性套件中的并发提交、故障注入用例通过；label 与数据同批提交；8 个并发写入者对同一表持续 APPEND，最终行数等于成功提交之和；重建进程后 `TableMeta` 仍能读出这三项；Unique/PK 或 `orientation=row/hybrid` 的建表语句字段落盘且写/读为 `Unsupported` |
 | **D3 openraft 元数据服务** | 阶段 1 前段；**可在 MVP 后期（M5~M8）开工** | `ferrolap-meta-raft`：TypeConfig、redb 日志存储与状态机、快照、`RaftNetworkV2` over tonic（含按字节切分，§2.9）、`KvApi` gRPC、`MetaClient`、成员管理、`ReadIndex` / `LeaseRead` | openraft `testing::log::Suite` 通过；`MetaStore` 套件在 1 节点与 3 节点 raft 上全绿；故障注入下线性一致性检查器无违例、已确认写零丢失；1 MiB 批次与切分复制通过；leader 切换后写可用时间达到初始目标（≤ 2 × `election_timeout_max`，待压测） |
