@@ -13,12 +13,33 @@ pub fn new_file_id() -> FileId {
     Uuid::now_v7()
 }
 
-/// The only mutable table pointer. Fields are exactly these three.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Encoding version of a table-head value. Phase 0 writes 1.
+///
+/// This is not a fourth piece of mutable table state. The state is still
+/// `version`, `snapshot_path`, and `data_epoch`.
+pub const TABLE_HEAD_FORMAT_VERSION: u32 = 1;
+
+/// Mutable table pointer.
+///
+/// `format_version` is the encoding version. The table state is `version`,
+/// `snapshot_path`, and `data_epoch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableHead {
+    pub format_version: u32,
     pub version: Version,
     pub snapshot_path: String,
     pub data_epoch: u64,
+}
+
+impl TableHead {
+    pub fn new(version: Version, snapshot_path: impl Into<String>, data_epoch: u64) -> Self {
+        Self {
+            format_version: TABLE_HEAD_FORMAT_VERSION,
+            version,
+            snapshot_path: snapshot_path.into(),
+            data_epoch,
+        }
+    }
 }
 
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
@@ -183,17 +204,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_head_json_has_exactly_three_fields() {
-        let head = TableHead {
-            version: Version(3),
-            snapshot_path: "snapshot/x.json".to_owned(),
-            data_epoch: 1,
-        };
-        let value = serde_json::to_value(&head).unwrap();
-        let object = value.as_object().unwrap();
-        let mut keys: Vec<_> = object.keys().cloned().collect();
-        keys.sort();
-        assert_eq!(keys, ["data_epoch", "snapshot_path", "version"]);
+    fn table_head_state_is_version_path_and_epoch() {
+        let head = TableHead::new(Version(3), "snapshot/x.json", 1);
+        assert_eq!(head.format_version, TABLE_HEAD_FORMAT_VERSION);
+        assert_eq!(
+            (head.version, head.snapshot_path.as_str(), head.data_epoch),
+            (Version(3), "snapshot/x.json", 1)
+        );
     }
 
     #[test]

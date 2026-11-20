@@ -23,6 +23,7 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Engine>> {
         }
         Some(path) => {
             let loaded = Config::load_path(path)?;
+            let listen = loaded.validate()?;
             let frontends = assemble_frontends(&loaded, Arc::clone(&engine))?;
             let names = frontends
                 .iter()
@@ -30,7 +31,7 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Engine>> {
                 .collect::<Vec<_>>()
                 .join(", ");
             println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
-            println!("config ok ({names})");
+            println!("config ok ({names}); listen {listen}");
             Ok(engine)
         }
     }

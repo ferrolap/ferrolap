@@ -28,16 +28,17 @@ members = [
 #   ferrolap-meta-raft         phase 1 openraft MetaStore
 
 # Reserved §4.2 crates stay listed here and are intentionally unreferenced so
-# they do not enter Cargo.lock. Cargo's unused-workspace-dependency lint is
-# allowed for that reason.
-[workspace.lints.cargo]
-unused_workspace_dependencies = "allow"
+# they do not enter Cargo.lock. The cargo unused-workspace-dependency lint is
+# not set: Cargo 1.94 warns on that workspace lint key.
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
+publish = false
 repository = "https://github.com/ferrolap/ferrolap"
 
 [workspace.dependencies]
@@ -69,7 +70,7 @@ sqlparser = { version = "=0.62.0", default-features = false, features = ["std", 
 object_store = { version = "=0.13.2", default-features = false }
 # Decision 4: git pin, not the 2024 crates.io 0.7.0 release. Unused until protocol-mysql
 # grows a real server, so this git source is absent from Cargo.lock in phase 0.
-opensrv-mysql = { git = "https://github.com/databendlabs/opensrv.git", rev = "de6178b2" }
+opensrv-mysql = { git = "https://github.com/databendlabs/opensrv.git", rev = "de6178b204b3b74ea471426a6fa811835d61b4cd" }
 tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
 axum = { version = "=0.8.9" }
 redb = { version = "=4.5.0" }

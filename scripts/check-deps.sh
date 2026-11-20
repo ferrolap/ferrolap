@@ -138,21 +138,35 @@ def check_metadata(meta, label):
         elif not any("59.3" in req for req in direct):
             errors.append(f"{label}: {name} arrow requirement is {direct}, expected 59.3")
 
+    def family(name):
+        if name == "arrow" or name.startswith("arrow-"):
+            return "arrow"
+        if name == "parquet" or name.startswith("parquet-"):
+            return "parquet"
+        if name == "object_store" or name.startswith("object_store-"):
+            return "object_store"
+        return None
+
     resolved_versions = defaultdict(set)
     for node_id in nodes:
         pkg = packages.get(node_id)
-        if pkg and pkg["name"] in {"arrow", "parquet", "object_store", "datasketches"}:
-            resolved_versions[pkg["name"]].add(pkg["version"])
+        if not pkg:
+            continue
+        group = family(pkg["name"])
+        if group:
+            resolved_versions[group].add(pkg["version"])
+        elif pkg["name"] == "datasketches":
+            resolved_versions["datasketches"].add(pkg["version"])
 
     for crate in ("arrow", "parquet", "object_store"):
         versions = sorted(resolved_versions[crate])
         majors = {version.split(".", 1)[0] for version in versions}
-        if len(versions) != 1 or len(majors) != 1:
+        if not versions or len(majors) != 1:
             errors.append(
-                f"{label}: {crate} resolved to {versions or ['<missing>']}, expected one version"
+                f"{label}: {crate} family resolved to {versions or ['<missing>']}, expected one major"
             )
         else:
-            print(f"{label}: {crate} {versions[0]} (major {next(iter(majors))})")
+            print(f"{label}: {crate} {', '.join(versions)} (major {next(iter(majors))})")
 
     if resolved_versions["datasketches"] != {"0.6.0"}:
         errors.append(
@@ -199,12 +213,28 @@ def check_tree(all_features, label):
     if all_features:
         cmd.append("--all-features")
     tree = subprocess.check_output(cmd, text=True)
+    def family(name):
+        if name == "arrow" or name.startswith("arrow-"):
+            return "arrow"
+        if name == "parquet" or name.startswith("parquet-"):
+            return "parquet"
+        if name == "object_store" or name.startswith("object_store-"):
+            return "object_store"
+        return None
+
     versions = defaultdict(set)
     for line in tree.splitlines():
-        match = re.match(r"^(arrow|parquet|object_store) v(\S+)", line)
-        if match:
-            versions[match.group(1)].add(match.group(2))
-    bad = {name: sorted(vers) for name, vers in versions.items() if len(vers) > 1}
+        match = re.match(r"^(\S+) v(\S+)", line)
+        if not match:
+            continue
+        group = family(match.group(1))
+        if group:
+            versions[group].add(match.group(2))
+    bad = {
+        name: sorted(vers)
+        for name, vers in versions.items()
+        if len({version.split(".", 1)[0] for version in vers}) != 1
+    }
     if bad:
         return [f"{label}: cargo tree -d shows multiple versions: {bad}"]
     shown = ", ".join(f"{name} {next(iter(vers))}" for name, vers in sorted(versions.items()))

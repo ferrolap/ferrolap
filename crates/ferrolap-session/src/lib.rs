@@ -7,14 +7,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ferrolap_catalog::{KeysType, Orientation, TableMeta};
-use ferrolap_common::{Error, Result};
+use ferrolap_catalog::TableMeta;
+use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_protocol::{
     Credential, PreparedInfo, Principal, QueryBackend, QueryOutput, ScalarParam, SessionHandle,
     SessionOptions, StmtId,
 };
 use ferrolap_query::{DataFusionExecutor, QueryExecutor};
-use ferrolap_sql::{IdentifierPolicy, MySqlPolicy};
 
 pub struct Engine {
     executor: Arc<dyn QueryExecutor>,
@@ -32,11 +31,6 @@ impl Engine {
     }
 
     pub fn duplicate_column_table(id: ferrolap_common::TableId, name: &str) -> TableMeta {
-        let _ = (
-            KeysType::DupKeys,
-            Orientation::Column,
-            MySqlPolicy.normalize_table(name),
-        );
         TableMeta::duplicate_column(id, name, Vec::new())
     }
 
@@ -51,15 +45,18 @@ impl Engine {
 #[async_trait]
 impl QueryBackend for Engine {
     async fn authenticate(&self, cred: &Credential) -> Result<Principal> {
-        let _ = self.executor_name();
-        Ok(Principal {
-            user: cred.user.clone(),
-        })
+        let _ = cred;
+        Err(Error::new(
+            ErrorKind::AccessDenied,
+            "authentication is not implemented in the phase-0 scaffold",
+        ))
     }
 
-    async fn open_session(&self, who: Principal, _opts: SessionOptions) -> Result<SessionHandle> {
-        let _ = who;
-        Ok(SessionHandle { id: 1 })
+    async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle> {
+        let _ = (who, opts);
+        Err(Error::unsupported(
+            "opening a session is not implemented in the phase-0 scaffold",
+        ))
     }
 
     async fn execute(&self, session: &SessionHandle, sql: &str) -> Result<QueryOutput> {
@@ -89,6 +86,9 @@ impl QueryBackend for Engine {
 
 #[cfg(test)]
 mod tests {
+    use ferrolap_catalog::KeysType;
+    use ferrolap_protocol::{ClientInfo, IdentifierPolicyKind, SqlDialectKind};
+
     use super::*;
 
     #[test]
@@ -98,5 +98,36 @@ mod tests {
         let table = Engine::duplicate_column_table(ferrolap_common::TableId(1), "T");
         assert_eq!(table.name, "T");
         assert_eq!(table.keys_type, KeysType::DupKeys);
+    }
+
+    #[tokio::test]
+    async fn authenticate_and_open_session_never_succeed() {
+        let engine = Engine::open();
+        let cred = Credential {
+            user: "root".to_owned(),
+            password: String::new(),
+            database: None,
+        };
+        let auth = engine.authenticate(&cred).await;
+        assert!(auth.is_err());
+        assert_eq!(auth.unwrap_err().kind(), &ErrorKind::AccessDenied);
+        let opened = engine
+            .open_session(
+                Principal {
+                    user: "root".to_owned(),
+                },
+                SessionOptions {
+                    dialect: SqlDialectKind::MySql,
+                    ident_policy: IdentifierPolicyKind::MySql,
+                    client: ClientInfo {
+                        user: "root".to_owned(),
+                        host: "127.0.0.1".to_owned(),
+                    },
+                    initial_db: None,
+                },
+            )
+            .await;
+        assert!(opened.is_err());
+        assert_eq!(opened.unwrap_err().kind(), &ErrorKind::Unsupported);
     }
 }

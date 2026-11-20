@@ -9,6 +9,7 @@
 
 mod keys;
 mod meta;
+mod record;
 mod table;
 mod txn;
 
@@ -17,6 +18,11 @@ pub use meta::{
     BatchOutcome, IdSequence, KeyRange, LeaseId, LeaseInfo, LimitKind, ListCursor, ListPage,
     MetaError, MetaExpect, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, MetaWrite,
     ReadConsistency, ReadOptions, Revision, WatchEvent, WatchStart, WatchStream,
+};
+pub use record::{
+    CommittedTableVersion, LABEL_RECORD_FORMAT_VERSION, LabelRecord, TXN_RECORD_FORMAT_VERSION,
+    TxnRecord, TxnState, decode_label_record, decode_txn_record, encode_label_record,
+    encode_txn_record,
 };
 pub use table::{ColumnMeta, KeysType, Orientation, TableMeta};
 pub use txn::{

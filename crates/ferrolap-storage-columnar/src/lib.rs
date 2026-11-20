@@ -43,27 +43,20 @@ impl TableFormat for ColumnarFormat {
     }
 
     fn open(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<Arc<dyn TableHandle>> {
+        drop(store);
         Ok(Arc::new(ColumnarHandle {
             table: table.clone(),
-            store,
         }))
     }
 }
 
 struct ColumnarHandle {
     table: TableMeta,
-    store: Arc<dyn ObjectStore>,
 }
 
 #[async_trait]
 impl TableHandle for ColumnarHandle {
-    async fn load_snapshot(&self, head: &TableHead) -> Result<Arc<ResolvedSnapshot>> {
-        let _ = (
-            head.version,
-            head.data_epoch,
-            &head.snapshot_path,
-            &self.store,
-        );
+    async fn load_snapshot(&self, _head: &TableHead) -> Result<Arc<ResolvedSnapshot>> {
         Err(Error::unsupported(
             "columnar snapshot loading is not implemented in the phase-0 scaffold",
         ))

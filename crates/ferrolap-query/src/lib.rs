@@ -10,8 +10,6 @@ use std::time::Instant;
 use async_trait::async_trait;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use ferrolap_common::{Error, Result, SchedulingGroupId};
-use ferrolap_sql::IdentifierPolicy;
-use ferrolap_sql::MySqlPolicy;
 use ferrolap_storage_api::SnapshotSet;
 use tokio_util::sync::CancellationToken;
 
@@ -55,15 +53,9 @@ impl QueryExecutor for DataFusionExecutor {
 
     async fn execute(
         &self,
-        plan: Arc<dyn ExecutionPlan>,
-        ctx: QueryContext,
+        _plan: Arc<dyn ExecutionPlan>,
+        _ctx: QueryContext,
     ) -> Result<SendableRecordBatchStream> {
-        let _ = plan.schema();
-        let _ = (
-            ctx.group,
-            ctx.cancel.is_cancelled(),
-            MySqlPolicy.column_matches("A", "a"),
-        );
         Err(Error::unsupported(
             "DataFusionExecutor is not wired in the phase-0 scaffold",
         ))

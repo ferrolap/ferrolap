@@ -1,5 +1,6 @@
 use std::fs;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_ferrolapd")
@@ -7,6 +8,17 @@ fn bin() -> &'static str {
 
 fn sample_config() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../conf/ferrolap.toml")
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ferrolapd-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 #[test]
@@ -32,12 +44,12 @@ fn sample_config_starts_and_exits() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("ferrolapd 0.1.0"));
     assert!(stdout.contains("config ok (mysql)"));
+    assert!(stdout.contains("listen 127.0.0.1"));
 }
 
 #[test]
 fn postgres_enabled_refuses_startup() {
-    let dir = std::env::temp_dir().join("ferrolapd-postgres-test");
-    let _ = fs::create_dir_all(&dir);
+    let dir = scratch("postgres");
     let path = dir.join("bad.toml");
     fs::write(
         &path,
@@ -52,13 +64,11 @@ fn postgres_enabled_refuses_startup() {
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("[postgres] enabled=true"));
-    let _ = fs::remove_file(path);
 }
 
 #[test]
 fn empty_root_password_off_loopback_refuses_startup() {
-    let dir = std::env::temp_dir().join("ferrolapd-root-test");
-    let _ = fs::create_dir_all(&dir);
+    let dir = scratch("root");
     let path = dir.join("wide.toml");
     fs::write(
         &path,
@@ -73,5 +83,19 @@ fn empty_root_password_off_loopback_refuses_startup() {
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("empty password"));
-    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn missing_root_off_loopback_refuses_startup() {
+    let dir = scratch("missing-root");
+    let path = dir.join("wide.toml");
+    fs::write(&path, "[server]\nlisten_host = \"0.0.0.0\"\n").unwrap();
+    let output = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("empty password"));
 }

@@ -1250,6 +1250,7 @@ dependencies = [
  "ferrolap-types",
  "futures",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -1329,7 +1330,6 @@ dependencies = [
  "async-trait",
  "datafusion",
  "ferrolap-common",
- "ferrolap-sql",
  "ferrolap-storage-api",
  "tokio-util",
 ]
@@ -1356,7 +1356,7 @@ dependencies = [
  "ferrolap-common",
  "ferrolap-protocol",
  "ferrolap-query",
- "ferrolap-sql",
+ "tokio",
 ]
 
 [[package]]

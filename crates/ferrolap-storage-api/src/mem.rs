@@ -66,10 +66,10 @@ impl TableFormat for MemEngine {
     }
 
     fn open(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<Arc<dyn TableHandle>> {
-        let _ = store;
         Ok(Arc::new(MemHandle {
             table: table.clone(),
             schema: schema_of(table),
+            store,
         }))
     }
 }
@@ -77,11 +77,16 @@ impl TableFormat for MemEngine {
 struct MemHandle {
     table: TableMeta,
     schema: SchemaRef,
+    store: Arc<dyn ObjectStore>,
 }
 
 #[async_trait]
 impl TableHandle for MemHandle {
     async fn load_snapshot(&self, head: &TableHead) -> Result<Arc<ResolvedSnapshot>> {
+        let label = self.store.to_string();
+        if label.is_empty() {
+            return Err(Error::internal("object store has an empty label"));
+        }
         Ok(Arc::new(empty_snapshot(self.table.id, head)))
     }
 
@@ -322,11 +327,7 @@ mod tests {
         let handle = engine
             .open(&table, Arc::new(object_store::memory::InMemory::new()))
             .unwrap();
-        let head = TableHead {
-            version: Version(0),
-            snapshot_path: "snapshot/0.json".to_owned(),
-            data_epoch: 0,
-        };
+        let head = TableHead::new(Version(0), "snapshot/0.json", 0);
         let snapshot = handle.load_snapshot(&head).await.unwrap();
         let again = handle.load_snapshot(&head).await.unwrap();
         assert_ne!(snapshot.snapshot.snapshot_id, again.snapshot.snapshot_id);
@@ -354,6 +355,7 @@ mod tests {
         let concrete = MemHandle {
             schema: schema_of(&table),
             table: table.clone(),
+            store: Arc::clone(&store),
         };
         let keys = key_batch();
         let err = concrete.apply(TxnId(1), &keys, &keys).await.unwrap_err();

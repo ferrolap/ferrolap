@@ -49,7 +49,7 @@ impl RedbMetaStore {
     }
 
     fn not_implemented(&self, op: &str) -> MetaError {
-        MetaError::Internal(format!(
+        MetaError::Unsupported(format!(
             "phase-0 scaffold: redb MetaStore::{op} is not implemented"
         ))
     }
@@ -137,7 +137,9 @@ mod tests {
             .get(b"t/head/", ReadOptions::default())
             .await
             .unwrap_err();
-        assert!(matches!(err, MetaError::Internal(message) if message.contains("not implemented")));
+        assert!(
+            matches!(err, MetaError::Unsupported(message) if message.contains("not implemented"))
+        );
         drop(store);
         let _ = std::fs::remove_file(path);
     }

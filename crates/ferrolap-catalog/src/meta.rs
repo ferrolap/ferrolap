@@ -175,6 +175,8 @@ pub enum MetaError {
     LeaseNotFound(LeaseId),
     #[error("metadata write outcome is unknown")]
     OutcomeUnknown,
+    #[error("metadata operation is not implemented: {0}")]
+    Unsupported(String),
     #[error("metadata internal: {0}")]
     Internal(String),
 }

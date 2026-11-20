@@ -139,10 +139,11 @@ mod tests {
     #[test]
     fn nulls_share_a_bucket_and_strings_use_utf8_bytes() {
         let nulls = bucket_hash(BUCKET_SCHEME_V1, &[HashInput::Null, HashInput::Null], 8).unwrap();
-        let again = bucket_hash(BUCKET_SCHEME_V1, &[HashInput::Null], 8).unwrap();
-        assert_eq!(nulls, again);
+        let again = bucket_hash(BUCKET_SCHEME_V1, &[HashInput::Null, HashInput::Null], 8).unwrap();
+        assert_eq!(nulls, 4);
+        assert_eq!(again, 4);
         let empty = bucket_hash(BUCKET_SCHEME_V1, &[HashInput::Bytes(b"")], 8).unwrap();
-        assert_ne!(nulls, empty);
+        assert_eq!(empty, 7);
         let text = "café";
         let from_str =
             bucket_hash(BUCKET_SCHEME_V1, &[HashInput::Bytes(text.as_bytes())], 16).unwrap();

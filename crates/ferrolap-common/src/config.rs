@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -140,19 +141,21 @@ impl Config {
     }
 
     /// Q-T12 startup checks from MVP §7.3.
-    pub fn validate(&self) -> Result<()> {
+    ///
+    /// Returns the address a socket bind must use. It is parsed once here.
+    pub fn validate(&self) -> Result<IpAddr> {
         if self.postgres.enabled {
             return Err(Error::unsupported(
                 "refusing to start: [postgres] enabled=true is not implemented in phase 0",
             ));
         }
-        if root_has_empty_password(&self.auth.users) && !is_loopback_host(&self.server.listen_host)
-        {
+        let listen = listen_ip(&self.server.listen_host)?;
+        if root_has_empty_password(&self.auth.users) && !listen.is_loopback() {
             return Err(Error::new(
                 crate::ErrorKind::AccessDenied,
                 format!(
                     "refusing to start: root has an empty password and listen_host {} is not loopback",
-                    self.server.listen_host
+                    listen
                 ),
             ));
         }
@@ -168,12 +171,31 @@ impl Config {
                 "refusing to start: storage.orphan_grace_period ({orphan:?}) must be greater than max(txn_timeout, stream_load_max_timeout) + gc_clock_skew_margin ({limit:?})"
             )));
         }
-        Ok(())
+        Ok(listen)
     }
 }
 
+/// IP address a socket bind must use for `[server] listen_host`.
+///
+/// `"localhost"` is not accepted. This function does not resolve names; a
+/// caller that wants that name must resolve it first and pass `127.0.0.1` or
+/// `::1`. Bracketed IPv6 literals such as `[::1]` are accepted. Loopback is
+/// [`IpAddr::is_loopback`].
+pub fn listen_ip(host: &str) -> Result<IpAddr> {
+    let trimmed = host.trim();
+    let literal = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    literal.parse::<IpAddr>().map_err(|_| {
+        Error::internal(format!(
+            "listen_host {host:?} is not an IP address; names such as \"localhost\" are not resolved"
+        ))
+    })
+}
+
 pub fn is_loopback_host(host: &str) -> bool {
-    matches!(host.trim(), "127.0.0.1" | "::1" | "[::1]")
+    listen_ip(host).is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn parse_duration(raw: &str) -> Result<Duration> {
@@ -212,9 +234,12 @@ pub fn parse_duration(raw: &str) -> Result<Duration> {
 }
 
 fn root_has_empty_password(users: &[AuthUser]) -> bool {
-    users
-        .iter()
-        .any(|user| user.name == "root" && user.password_sha1.is_empty())
+    // §6.2's default is root with an empty password. A missing root entry is
+    // that default, not an absent empty-password user.
+    match users.iter().find(|user| user.name == "root") {
+        Some(user) => user.password_sha1.is_empty(),
+        None => true,
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +288,27 @@ mod tests {
         let err = cfg.validate().unwrap_err();
         assert_eq!(err.kind(), &crate::ErrorKind::AccessDenied);
         assert!(err.message().contains("empty password"));
+    }
+
+    #[test]
+    fn missing_root_on_non_loopback_is_rejected() {
+        let mut cfg = config();
+        cfg.server.listen_host = "0.0.0.0".to_owned();
+        cfg.auth.users.clear();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::AccessDenied);
+        assert!(err.message().contains("empty password"));
+    }
+
+    #[test]
+    fn localhost_name_is_not_resolved() {
+        let mut cfg = config();
+        cfg.server.listen_host = "localhost".to_owned();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.message().contains("not resolved"));
+        assert!(!is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.2"));
+        assert_eq!(listen_ip("[::1]").unwrap().to_string(), "::1");
     }
 
     #[test]
