@@ -49,6 +49,10 @@ pub struct HttpConfig {
     pub stream_load_max_timeout: String,
 }
 
+/// Object storage and transaction settings.
+///
+/// With the addition of the public `backend` field, downstream struct literals
+/// must specify it or use `..Default::default()` to select the default backend.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct StorageConfig {
     /// Object-store backend. Defaults to memory when omitted.

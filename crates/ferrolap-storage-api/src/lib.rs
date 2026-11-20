@@ -20,7 +20,9 @@ mod mem;
 mod phase0;
 mod predicate;
 
-pub use backend::{MetaStoreKind, build_object_store, check_meta_object_store_pairing};
+pub use backend::{
+    MetaStoreKind, build_object_store, build_object_store_for, check_meta_object_store_pairing,
+};
 pub use codec::{decode_table_head, encode_table_head, table_head_expect_from_get};
 pub use commit::{
     CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, PendingCommit,
