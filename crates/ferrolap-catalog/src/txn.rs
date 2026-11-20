@@ -26,7 +26,9 @@ pub struct CommittedVersion {
     pub snapshot_path: String,
 }
 
-/// Read-only handle created only by [`TxnManager::begin`].
+/// Handle constructed only by [`TxnManager::begin`] and read-only once created.
+///
+/// `#[non_exhaustive]` lets future versions add fields without a breaking change.
 ///
 /// A label is reserved at begin. Commit must use
 /// `Expect(x/lbl/{db}/{label} == txn)` and must never expect an absent label.
@@ -57,6 +59,7 @@ pub struct CommittedVersion {
 /// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TxnHandle {
     txn: TxnId,
     db: DbId,
