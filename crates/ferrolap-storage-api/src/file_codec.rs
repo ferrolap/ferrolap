@@ -32,9 +32,9 @@ pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>> {
 /// Decodes a Snapshot from a `.json` path, checking the format version before its fields.
 pub fn decode_snapshot(path: &str, bytes: &[u8]) -> Result<Snapshot> {
     match json_version("Snapshot", path, bytes)? {
-        1 => decode_snapshot_v1(bytes),
+        1 => decode_snapshot_v1(path, bytes),
         other => Err(Error::internal(format!(
-            "unknown Snapshot format_version {other}; refusing to parse it as an older format"
+            "unknown Snapshot format_version {other}; refusing to parse it as an older format (path {path:?})"
         ))),
     }
 }
@@ -42,9 +42,9 @@ pub fn decode_snapshot(path: &str, bytes: &[u8]) -> Result<Snapshot> {
 /// Decodes a Manifest from a `.json` path, checking the format version before its fields.
 pub fn decode_manifest(path: &str, bytes: &[u8]) -> Result<Manifest> {
     match json_version("Manifest", path, bytes)? {
-        1 => decode_manifest_v1(bytes),
+        1 => decode_manifest_v1(path, bytes),
         other => Err(Error::internal(format!(
-            "unknown Manifest format_version {other}; refusing to parse it as an older format"
+            "unknown Manifest format_version {other}; refusing to parse it as an older format (path {path:?})"
         ))),
     }
 }
@@ -63,13 +63,13 @@ fn json_version(kind: &str, path: &str, bytes: &[u8]) -> Result<u64> {
     }
 
     let json = std::str::from_utf8(bytes)
-        .map_err(|err| Error::internal(format!("decode {kind}: {err}")))?;
+        .map_err(|err| Error::internal(format!("decode {kind} (path {path:?}): {err}")))?;
     if !json
         .trim_start_matches([' ', '\t', '\r', '\n'])
         .starts_with('{')
     {
         return Err(Error::internal(format!(
-            "decode {kind}: expected a JSON object"
+            "decode {kind} (path {path:?}): expected a JSON object"
         )));
     }
 
@@ -84,19 +84,27 @@ fn json_version(kind: &str, path: &str, bytes: &[u8]) -> Result<u64> {
         let message = err
             .to_string()
             .replace("missing field `format_version`", "missing format_version");
-        Error::internal(format!("decode {kind}: {message}"))
+        Error::internal(format!("decode {kind} (path {path:?}): {message}"))
     })?;
     Ok(probe.format_version)
 }
 
 /// Deserializes the Snapshot v1 schema.
-fn decode_snapshot_v1(bytes: &[u8]) -> Result<Snapshot> {
-    serde_json::from_slice(bytes).map_err(|err| Error::internal(format!("decode Snapshot: {err}")))
+fn decode_snapshot_v1(path: &str, bytes: &[u8]) -> Result<Snapshot> {
+    serde_json::from_slice(bytes).map_err(|err| {
+        Error::internal(format!(
+            "decode Snapshot (path {path:?}, format_version 1): {err}"
+        ))
+    })
 }
 
 /// Deserializes the Manifest v1 schema.
-fn decode_manifest_v1(bytes: &[u8]) -> Result<Manifest> {
-    serde_json::from_slice(bytes).map_err(|err| Error::internal(format!("decode Manifest: {err}")))
+fn decode_manifest_v1(path: &str, bytes: &[u8]) -> Result<Manifest> {
+    serde_json::from_slice(bytes).map_err(|err| {
+        Error::internal(format!(
+            "decode Manifest (path {path:?}, format_version 1): {err}"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -273,9 +281,12 @@ mod tests {
             br#"{"snapshot_id":false,"operation":27,"format_version":2}"#.to_vec(),
         ] {
             let err = decode_snapshot(SNAPSHOT_PATH, &bytes).unwrap_err();
+            assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Internal);
             assert_eq!(
                 err.message(),
-                "unknown Snapshot format_version 2; refusing to parse it as an older format"
+                format!(
+                    "unknown Snapshot format_version 2; refusing to parse it as an older format (path {SNAPSHOT_PATH:?})"
+                )
             );
         }
     }
@@ -289,9 +300,12 @@ mod tests {
             br#"{"manifest_id":false,"files":"garbage","format_version":2}"#.to_vec(),
         ] {
             let err = decode_manifest(MANIFEST_PATH, &bytes).unwrap_err();
+            assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Internal);
             assert_eq!(
                 err.message(),
-                "unknown Manifest format_version 2; refusing to parse it as an older format"
+                format!(
+                    "unknown Manifest format_version 2; refusing to parse it as an older format (path {MANIFEST_PATH:?})"
+                )
             );
         }
     }
@@ -307,6 +321,30 @@ mod tests {
             err.message()
                 .contains("missing field `bucket_scheme_version`")
         );
+    }
+
+    #[test]
+    fn decode_errors_carry_path_and_version() {
+        // v1 field error: path and the known version are reported.
+        let err =
+            decode_manifest(MANIFEST_PATH, br#"{"format_version":1,"files":"x"}"#).unwrap_err();
+        assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Internal);
+        assert!(err.message().contains(MANIFEST_PATH), "{}", err.message());
+        assert!(
+            err.message().contains("format_version 1"),
+            "{}",
+            err.message()
+        );
+        let err = decode_snapshot(SNAPSHOT_PATH, br#"{"format_version":1}"#).unwrap_err();
+        assert!(err.message().contains(SNAPSHOT_PATH), "{}", err.message());
+        // Version unreadable: the path is still reported.
+        for err in [
+            decode_snapshot(SNAPSHOT_PATH, b"{}").unwrap_err(),
+            decode_snapshot(SNAPSHOT_PATH, b"[]").unwrap_err(),
+            decode_snapshot(SNAPSHOT_PATH, &[0xff]).unwrap_err(),
+        ] {
+            assert!(err.message().contains(SNAPSHOT_PATH), "{}", err.message());
+        }
     }
 
     #[test]
