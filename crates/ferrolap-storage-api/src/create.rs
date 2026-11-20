@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use ferrolap_catalog::{CommitExtras, MetaExpect, MetaWrite, table_head_key};
+use ferrolap_catalog::{
+    CommitExtras, MetaExpect, MetaWrite, table_head_key, validate_storage_prefix,
+};
 use ferrolap_common::{DbId, Error, Result, TableId, Version};
 use uuid::Uuid;
 
@@ -67,15 +69,37 @@ pub(crate) fn snapshot_path(db: DbId, table: TableId, version: Version, id: Uuid
     )
 }
 
+/// Extracts the table's actual object prefix from `<prefix>/snapshot/<file>`.
+///
+/// Returns the table root `db_<u64>/tbl_<u64>/`. The file
+/// name must be a 20-digit version followed by an underscore, a UUIDv7, and
+/// `.json`. Malformed paths return `Internal`.
+pub fn prefix_from_snapshot_path(snapshot_path: &str) -> Result<String> {
+    let invalid = || Error::internal("invalid Snapshot path for table storage prefix");
+    let (dir, file) = snapshot_path.rsplit_once('/').ok_or_else(invalid)?;
+    let (prefix, component) = dir.rsplit_once('/').ok_or_else(invalid)?;
+    if component != "snapshot" || snapshot_file_millis(file).is_none() {
+        return Err(invalid());
+    }
+    let prefix = format!("{prefix}/");
+    validate_storage_prefix(&prefix)?;
+    Ok(prefix)
+}
+
 fn snapshot_path_millis(path: &str) -> Option<u64> {
     let (dir, file) = path.rsplit_once('/')?;
     if dir.rsplit('/').next()? != "snapshot" {
         return None;
     }
+    snapshot_file_millis(file)
+}
+
+fn snapshot_file_millis(file: &str) -> Option<u64> {
     let (version, id) = file.strip_suffix(".json")?.split_once('_')?;
     if version.len() != 20 || !version.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
+    version.parse::<u64>().ok()?;
     uuid_v7_millis(id.parse().ok()?)
 }
 
@@ -149,6 +173,59 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_prefix_preserves_the_object_location() {
+        assert_eq!(
+            prefix_from_snapshot_path(INITIAL_PATH).unwrap(),
+            "db_8/tbl_3/"
+        );
+    }
+
+    #[test]
+    fn snapshot_prefix_rejects_invalid_paths() {
+        let (_, file) = INITIAL_PATH.rsplit_once('/').unwrap();
+        for dir in [
+            "snapshot",
+            "db_8/snapshot",
+            "layout/snapshot/tables/a/snapshot",
+            "db_8/tbl_3/subdir/snapshot",
+            "/tbl_3/snapshot",
+            "tbl_3//snapshot",
+            "tbl_3/../snapshot",
+            "tbl_3/./snapshot",
+            "tbl_3/manifest",
+            "tbl_3/snapshot/subdir",
+        ] {
+            let path = format!("{dir}/{file}");
+            assert_eq!(
+                prefix_from_snapshot_path(&path).unwrap_err().kind(),
+                &ErrorKind::Internal,
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_prefix_and_create_age_reject_invalid_filenames() {
+        for path in [
+            "db_8/tbl_3/snapshot/current".to_owned(),
+            "db_8/tbl_3/snapshot/".to_owned(),
+            INITIAL_PATH.replace("-7000-", "-4000-"),
+            INITIAL_PATH.replace("00000000000000000000_", "0_"),
+            INITIAL_PATH.replace("00000000000000000000_", "18446744073709551616_"),
+            INITIAL_PATH.replace(".json", ".bin"),
+        ] {
+            assert_eq!(
+                prefix_from_snapshot_path(&path).unwrap_err().kind(),
+                &ErrorKind::Internal,
+                "{path:?}"
+            );
+            let head = TableHead::new(Version(0), path, 0);
+            let error = check_create_age(&head, CREATED_MS, Duration::ZERO).unwrap_err();
+            assert_eq!(error.kind(), &ErrorKind::Internal);
+        }
+    }
+
+    #[test]
     fn drop_table_head_delete_uses_only_the_key() {
         let table = TableId(3);
         let unreadable = MetaOp::Put {
@@ -187,17 +264,10 @@ mod tests {
     }
 
     #[test]
-    fn check_create_age_rejects_malformed_paths_and_non_v7_ids() {
-        for path in [
-            "snapshot/no-uuid.json".to_owned(),
-            INITIAL_PATH.replace("-7000-", "-4000-"),
-            INITIAL_PATH.replace("/snapshot/", "/manifest/"),
-            INITIAL_PATH.replace("00000000000000000000_", "0_"),
-            INITIAL_PATH.replace(".json", ".bin"),
-        ] {
-            let head = TableHead::new(Version(0), path, 0);
-            let error = check_create_age(&head, CREATED_MS, Duration::ZERO).unwrap_err();
-            assert_eq!(error.kind(), &ErrorKind::Internal);
-        }
+    fn check_create_age_rejects_non_snapshot_directory() {
+        let path = INITIAL_PATH.replace("/snapshot/", "/manifest/");
+        let head = TableHead::new(Version(0), path, 0);
+        let error = check_create_age(&head, CREATED_MS, Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Internal);
     }
 }

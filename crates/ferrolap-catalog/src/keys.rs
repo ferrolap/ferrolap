@@ -22,3 +22,84 @@ mod tests {
         assert_eq!(&key.0[b"t/head/".len()..], &0x0102u64.to_be_bytes());
     }
 }
+
+/// Database metadata key `c/db/{db_id}`, using an 8-byte big-endian ID.
+pub fn database_key(db: ferrolap_common::DbId) -> MetaKey {
+    catalog_key(b"c/db/", &db.0.to_be_bytes())
+}
+
+/// Database name index key `c/dbn/{name}`, using the original UTF-8 name.
+pub fn database_name_key(name: &str) -> MetaKey {
+    catalog_key(b"c/dbn/", name.as_bytes())
+}
+
+/// Table metadata key `c/tb/{table_id}`, using an 8-byte big-endian ID.
+pub fn table_key(table: TableId) -> MetaKey {
+    catalog_key(b"c/tb/", &table.0.to_be_bytes())
+}
+
+/// Table name index key `c/tbn/{db_id}/{name}`, using a big-endian database ID and UTF-8 name.
+pub fn table_name_key(db: ferrolap_common::DbId, name: &str) -> MetaKey {
+    let mut key = b"c/tbn/".to_vec();
+    key.extend_from_slice(&db.0.to_be_bytes());
+    key.push(b'/');
+    key.extend_from_slice(name.as_bytes());
+    MetaKey::new(key)
+}
+
+/// Table drop marker key `g/drop/{table_id}`, using an 8-byte big-endian ID.
+pub fn drop_table_key(table: TableId) -> MetaKey {
+    catalog_key(b"g/drop/", &table.0.to_be_bytes())
+}
+
+/// Orphan table tombstone key `g/orphan/{table_id}`, using an 8-byte big-endian ID.
+pub fn orphan_table_key(table: TableId) -> MetaKey {
+    catalog_key(b"g/orphan/", &table.0.to_be_bytes())
+}
+
+/// Reserved orphan database tombstone key `g/orphandb/{db_id}`, using an 8-byte big-endian ID.
+pub fn orphan_database_key(db: ferrolap_common::DbId) -> MetaKey {
+    catalog_key(b"g/orphandb/", &db.0.to_be_bytes())
+}
+
+fn catalog_key(prefix: &[u8], suffix: &[u8]) -> MetaKey {
+    MetaKey::new([prefix, suffix].concat())
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use ferrolap_common::DbId;
+
+    #[test]
+    fn catalog_keys_use_big_endian_ids_and_raw_utf8_names() {
+        let db = DbId(0x0102_032f_0506_0708);
+        let table = TableId(0x0807_0605_0403_0201);
+        for (key, expected) in [
+            (
+                database_key(db),
+                b"c/db/\x01\x02\x03/\x05\x06\x07\x08".as_slice(),
+            ),
+            (database_name_key("库/Db"), "c/dbn/库/Db".as_bytes()),
+            (table_key(table), b"c/tb/\x08\x07\x06\x05\x04\x03\x02\x01"),
+            (
+                table_name_key(db, "表/T"),
+                b"c/tbn/\x01\x02\x03/\x05\x06\x07\x08/\xe8\xa1\xa8/T",
+            ),
+            (
+                drop_table_key(table),
+                b"g/drop/\x08\x07\x06\x05\x04\x03\x02\x01",
+            ),
+            (
+                orphan_table_key(table),
+                b"g/orphan/\x08\x07\x06\x05\x04\x03\x02\x01",
+            ),
+            (
+                orphan_database_key(db),
+                b"g/orphandb/\x01\x02\x03/\x05\x06\x07\x08",
+            ),
+        ] {
+            assert_eq!(key.as_slice(), expected);
+        }
+    }
+}

@@ -49,3 +49,16 @@ mod txn_keys;
 mod txn_manager;
 
 pub use txn_manager::MetaTxnManager;
+mod catalog;
+mod catalog_record;
+
+pub use catalog::{CatalogStore, MetaCatalogStore, normalize_table_name};
+pub use catalog_record::{
+    DatabaseMeta, DatabaseState, OrphanTombstone, TableDropMarker, decode_database_meta,
+    decode_orphan_tombstone, decode_table_drop, decode_table_meta, encode_database_meta,
+    encode_orphan_tombstone, encode_table_drop, encode_table_meta, validate_storage_prefix,
+};
+pub use keys::{
+    database_key, database_name_key, drop_table_key, orphan_database_key, orphan_table_key,
+    table_key, table_name_key,
+};
