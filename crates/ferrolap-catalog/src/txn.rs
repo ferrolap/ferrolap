@@ -26,12 +26,12 @@ pub struct CommittedVersion {
     pub snapshot_path: String,
 }
 
-/// Handle created by an implementation of [`TxnManager::begin`].
+/// Read-only handle created only by [`TxnManager::begin`].
 ///
 /// A label is reserved at begin. Commit must use
 /// `Expect(x/lbl/{db}/{label} == txn)` and must never expect an absent label.
 ///
-/// ```compile_fail,E0639
+/// ```rust,compile_fail
 /// use ferrolap_catalog::TxnHandle;
 /// use ferrolap_common::{DbId, TxnId};
 ///
@@ -43,20 +43,26 @@ pub struct CommittedVersion {
 ///     prepare_bytes: Default::default(),
 /// };
 /// ```
+///
+/// ```rust
+/// use ferrolap_catalog::{BeginTxn, TxnHandle, TxnManager};
+/// use ferrolap_common::{DbId, Result, TxnId};
+///
+/// async fn begin_and_read_ids(
+///     manager: &dyn TxnManager,
+///     request: BeginTxn,
+/// ) -> Result<(DbId, TxnId)> {
+///     let handle: TxnHandle = manager.begin(request).await?;
+///     Ok((handle.db(), handle.txn()))
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct TxnHandle {
-    /// Identifier allocated at begin.
-    pub txn: TxnId,
-    /// Database that owns the transaction and its label namespace.
-    pub db: DbId,
-    /// Reserved label, or `None` for an unlabeled transaction. The empty
-    /// string represents absence only in the transaction record's wire format.
-    pub label: Option<String>,
-    /// Transaction deadline in Unix milliseconds.
-    pub deadline_ms: u64,
-    /// Original encoded PREPARE record used by the commit precondition.
-    pub prepare_bytes: Bytes,
+    txn: TxnId,
+    db: DbId,
+    label: Option<String>,
+    deadline_ms: u64,
+    prepare_bytes: Bytes,
 }
 
 impl TxnHandle {
@@ -71,14 +77,40 @@ impl TxnHandle {
         label: Option<String>,
         deadline_ms: u64,
         prepare_bytes: Bytes,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        validate_label(label.as_deref())?;
+        Ok(Self {
             txn,
             db,
             label,
             deadline_ms,
             prepare_bytes,
-        }
+        })
+    }
+
+    /// Identifier allocated at begin.
+    pub fn txn(&self) -> TxnId {
+        self.txn
+    }
+
+    /// Database that owns the transaction and its label namespace.
+    pub fn db(&self) -> DbId {
+        self.db
+    }
+
+    /// Reserved label, or `None` for an unlabeled transaction.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    /// Transaction deadline in Unix milliseconds.
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+
+    /// Original encoded PREPARE record used by the commit precondition.
+    pub fn prepare_bytes(&self) -> &Bytes {
+        &self.prepare_bytes
     }
 }
 
@@ -117,13 +149,17 @@ pub struct BeginTxn {
 impl BeginTxn {
     /// Rejects an empty label with an invalid-argument error.
     pub fn validate(&self) -> Result<()> {
-        if self.label.as_deref() == Some("") {
-            return Err(Error::invalid_argument(
-                "transaction label must not be empty",
-            ));
-        }
-        Ok(())
+        validate_label(self.label.as_deref())
     }
+}
+
+fn validate_label(label: Option<&str>) -> Result<()> {
+    if label == Some("") {
+        return Err(Error::invalid_argument(
+            "transaction label must not be empty",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +188,7 @@ pub trait TxnManager: Send + Sync {
     /// label under `x/lbl/{db}/{label}` if it is absent or points to an ABORTED
     /// transaction. Reuse checks the original bytes of both records.
     /// An occupied label returns `LabelAlreadyExists` with the existing transaction.
+    /// An empty label returns `InvalidArgument`.
     async fn begin(&self, req: BeginTxn) -> Result<TxnHandle>;
 
     /// Returns conditions and writes for the Committer's table-head batch.
@@ -190,6 +227,10 @@ pub trait TxnManager: Send + Sync {
     async fn reap_expired(&self, now: SystemTime) -> Result<u64>;
 
     /// Looks up a transaction record by ID. The scaffold returns Unsupported.
+    ///
+    /// The returned [`TxnRecord::label`] uses the wire format, where an empty
+    /// string means no label. [`TxnHandle`] and [`BeginTxn`] use
+    /// `Option<String>` to represent an optional label.
     async fn get(&self, _txn: TxnId) -> Result<Option<TxnRecord>> {
         Err(Error::unsupported(
             "TxnManager::get is not implemented in the phase-0 scaffold",
@@ -198,6 +239,10 @@ pub trait TxnManager: Send + Sync {
 
     /// Looks up the transaction currently referenced by a database label for
     /// SHOW LOAD and retry decisions. The scaffold returns Unsupported.
+    ///
+    /// The returned [`TxnRecord::label`] uses the wire format, where an empty
+    /// string means no label. [`TxnHandle`] and [`BeginTxn`] use
+    /// `Option<String>` to represent an optional label.
     async fn by_label(&self, _db: DbId, _label: &str) -> Result<Option<TxnRecord>> {
         Err(Error::unsupported(
             "TxnManager::by_label is not implemented in the phase-0 scaffold",
@@ -304,7 +349,7 @@ mod tests {
     #[tokio::test]
     async fn prepare_is_unsupported_and_prepared_manifests_are_empty() {
         let manager = StubTxnManager;
-        let handle = TxnHandle::new(TxnId(1), DbId(1), None, 1_000, Bytes::new());
+        let handle = TxnHandle::new(TxnId(1), DbId(1), None, 1_000, Bytes::new()).unwrap();
         let err = manager.prepare(&handle).await.unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
         assert!(err.message().contains("two_phase_commit"));
@@ -318,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn txn_handle_constructor_exposes_fields() {
+    fn txn_handle_accessors_return_constructor_values() {
         let prepare_bytes = Bytes::from_static(b"prepare record");
         let handle = TxnHandle::new(
             TxnId(1),
@@ -326,23 +371,32 @@ mod tests {
             Some("load".to_owned()),
             1_000,
             prepare_bytes.clone(),
-        );
+        )
+        .unwrap();
 
-        assert_eq!(handle.txn, TxnId(1));
-        assert_eq!(handle.db, DbId(2));
-        assert_eq!(handle.label.as_deref(), Some("load"));
-        assert_eq!(handle.deadline_ms, 1_000);
-        assert_eq!(handle.prepare_bytes, prepare_bytes);
+        assert_eq!(handle.txn(), TxnId(1));
+        assert_eq!(handle.db(), DbId(2));
+        assert_eq!(handle.label(), Some("load"));
+        assert_eq!(handle.deadline_ms(), 1_000);
+        assert_eq!(handle.prepare_bytes(), &prepare_bytes);
+    }
+
+    #[test]
+    fn txn_handle_constructor_rejects_empty_label() {
+        let error = TxnHandle::new(TxnId(1), DbId(2), Some(String::new()), 1_000, Bytes::new())
+            .unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
     }
 
     #[tokio::test]
     async fn stub_transaction_lookup_and_conflict_defaults() {
         let manager = StubTxnManager;
-        let handle = TxnHandle::new(TxnId(1), DbId(2), None, 1_000, Bytes::new());
-        let get_error = manager.get(handle.txn).await.unwrap_err();
+        let handle = TxnHandle::new(TxnId(1), DbId(2), None, 1_000, Bytes::new()).unwrap();
+        assert_eq!(handle.label(), None);
+        let get_error = manager.get(handle.txn()).await.unwrap_err();
         assert_eq!(get_error.kind(), &ErrorKind::Unsupported);
         assert!(get_error.message().contains("phase-0 scaffold"));
-        let label_error = manager.by_label(handle.db, "load").await.unwrap_err();
+        let label_error = manager.by_label(handle.db(), "load").await.unwrap_err();
         assert_eq!(label_error.kind(), &ErrorKind::Unsupported);
         assert!(label_error.message().contains("phase-0 scaffold"));
         assert_eq!(
