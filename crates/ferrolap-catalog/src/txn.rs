@@ -59,7 +59,9 @@ pub struct BeginTxn {
 impl BeginTxn {
     pub fn validate(&self) -> Result<()> {
         if self.label.as_deref() == Some("") {
-            return Err(Error::parse("transaction label must not be empty"));
+            return Err(Error::invalid_argument(
+                "transaction label must not be empty",
+            ));
         }
         Ok(())
     }
@@ -163,7 +165,7 @@ mod tests {
             timeout: Duration::from_secs(1),
         };
         let err = req.validate().unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::Parse);
+        assert_eq!(err.kind(), &ErrorKind::InvalidArgument);
         assert_eq!(manager.begin(req.clone()).await.unwrap_err(), err);
 
         for label in [Some("x".to_owned()), None] {
