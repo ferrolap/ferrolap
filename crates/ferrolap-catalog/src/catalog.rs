@@ -324,11 +324,60 @@ pub fn normalize_table_name(name: &str) -> &str {
 }
 
 fn map_meta_error(error: MetaError) -> Error {
-    let kind = match error {
-        MetaError::TooLarge { .. } => ErrorKind::ResourceExhausted,
-        MetaError::Timeout => ErrorKind::Timeout,
-        MetaError::Unsupported(_) => ErrorKind::Unsupported,
-        _ => ErrorKind::Internal,
-    };
-    Error::new(kind, error.to_string())
+    let message = error.to_string();
+    match error {
+        MetaError::Timeout => Error::new(ErrorKind::Timeout, message).with_retryable(true),
+        MetaError::Unavailable => Error::backend_transient(message),
+        MetaError::TooLarge { .. } => Error::new(ErrorKind::ResourceExhausted, message),
+        MetaError::LeaseNotFound(_) | MetaError::Internal(_) => Error::internal(message),
+        // The caller must reread metadata to determine the outcome before replaying.
+        MetaError::OutcomeUnknown => Error::internal(message),
+        MetaError::Unsupported(_) => Error::unsupported(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_meta_error;
+    use crate::{LeaseId, LimitKind, MetaError};
+    use ferrolap_common::ErrorKind;
+
+    #[test]
+    fn map_meta_error_preserves_kind_retryability_and_message() {
+        let cases = [
+            (MetaError::Timeout, ErrorKind::Timeout, true),
+            (MetaError::Unavailable, ErrorKind::Internal, true),
+            (MetaError::OutcomeUnknown, ErrorKind::Internal, false),
+            (
+                MetaError::TooLarge {
+                    limit: LimitKind::BatchOps,
+                    actual: 2,
+                },
+                ErrorKind::ResourceExhausted,
+                false,
+            ),
+            (
+                MetaError::LeaseNotFound(LeaseId(1)),
+                ErrorKind::Internal,
+                false,
+            ),
+            (
+                MetaError::Unsupported("watch".into()),
+                ErrorKind::Unsupported,
+                false,
+            ),
+            (
+                MetaError::Internal("invalid metadata".into()),
+                ErrorKind::Internal,
+                false,
+            ),
+        ];
+        for (error, kind, retryable) in cases {
+            let message = error.to_string();
+            let mapped = map_meta_error(error);
+            assert_eq!(mapped.kind(), &kind, "{message}");
+            assert_eq!(mapped.retryable(), retryable, "{message}");
+            assert_eq!(mapped.message(), message);
+        }
+    }
 }
