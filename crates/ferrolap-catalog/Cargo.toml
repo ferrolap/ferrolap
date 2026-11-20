@@ -11,6 +11,7 @@ description = "Catalog model, MetaStore, TxnManager, and commit extras."
 [dependencies]
 arrow = { workspace = true }
 async-trait = { workspace = true }
+base64 = { workspace = true }
 bytes = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-types = { workspace = true }

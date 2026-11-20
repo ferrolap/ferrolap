@@ -92,6 +92,17 @@ mod tests {
     }
 
     #[test]
+    fn table_head_matches_golden_bytes() {
+        let head = sample("snapshots/3");
+        let encoded = encode_table_head(&head).unwrap();
+        assert_eq!(
+            encoded,
+            br#"{"format_version":1,"version":3,"snapshot_path":"snapshots/3","data_epoch":9}"#,
+        );
+        assert_eq!(decode_table_head(&encoded).unwrap(), head);
+    }
+
+    #[test]
     fn table_head_rejects_duplicate_keys() {
         for bytes in [
             br#"{"format_version":2,"format_version":1,"version":1,"snapshot_path":"s","data_epoch":0}"#.as_slice(),

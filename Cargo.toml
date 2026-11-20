@@ -98,6 +98,7 @@ iceberg-datafusion = { version = "=0.11.0" }
 # Not named in §4.2. Used because the frozen traits need them. Versions are the
 # newest crates.io releases on 2026-11-13.
 async-trait = { version = "=0.1.92" }
+base64 = { version = "=0.23.1" }
 bytes = { version = "=1.12.1" }
 futures = { version = "=0.3.34" }
 tokio-util = { version = "=0.7.20", features = ["rt"] }

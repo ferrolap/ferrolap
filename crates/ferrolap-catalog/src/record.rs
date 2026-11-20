@@ -2,6 +2,7 @@
 //! Fields are written in deterministic order, starting with `format_version`.
 //! The wire format uses no `Option` fields or `serde(default)`.
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 use ferrolap_common::{DbId, Error, Result, TableId, TxnId, Version};
@@ -35,8 +36,9 @@ pub struct TxnOwner {
 /// Transaction record stored under the txn key.
 ///
 /// The v1 encoding writes every field in order, starting with `format_version`.
+/// The `start_ms` timestamp follows `owner`.
 /// An unset finish time is zero, an unset label or reason is an empty string,
-/// and an unset extension is an empty array.
+/// and the extension is standard padded base64 (an empty string when unset).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxnRecord {
     pub format_version: u32,
@@ -47,7 +49,7 @@ pub struct TxnRecord {
     pub kind: TxnKind,
     pub state: TxnState,
     pub owner: TxnOwner,
-    pub created_at_ms: u64,
+    pub start_ms: u64,
     pub deadline_ms: u64,
     pub finish_ms: u64,
     pub committed: Vec<(TableId, Version)>,
@@ -74,7 +76,7 @@ impl TxnRecord {
             kind,
             state,
             owner,
-            created_at_ms: 0,
+            start_ms: 0,
             deadline_ms: 0,
             finish_ms: 0,
             committed: Vec::new(),
@@ -118,12 +120,12 @@ struct TxnWire {
     kind: String,
     state: String,
     owner: TxnOwner,
-    created_at_ms: u64,
+    start_ms: u64,
     deadline_ms: u64,
     finish_ms: u64,
     committed: Vec<CommittedWire>,
     reason: String,
-    ext: Vec<u8>,
+    ext: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -234,7 +236,7 @@ pub fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
         kind: kind_name(record.kind).to_owned(),
         state: state_name(record.state).to_owned(),
         owner: record.owner,
-        created_at_ms: record.created_at_ms,
+        start_ms: record.start_ms,
         deadline_ms: record.deadline_ms,
         finish_ms: record.finish_ms,
         committed: record
@@ -243,7 +245,7 @@ pub fn encode_txn_record(record: &TxnRecord) -> Result<Vec<u8>> {
             .map(|&(table, version)| CommittedWire { table, version })
             .collect(),
         reason: record.reason.clone(),
-        ext: record.ext.clone(),
+        ext: STANDARD.encode(&record.ext),
     };
     serde_json::to_vec(&wire).map_err(|err| Error::internal(format!("encode TxnRecord: {err}")))
 }
@@ -266,7 +268,7 @@ pub fn decode_txn_record(bytes: &[u8]) -> Result<TxnRecord> {
         kind: parse_kind(&wire.kind)?,
         state: parse_state(&wire.state)?,
         owner: wire.owner,
-        created_at_ms: wire.created_at_ms,
+        start_ms: wire.start_ms,
         deadline_ms: wire.deadline_ms,
         finish_ms: wire.finish_ms,
         committed: wire
@@ -275,7 +277,9 @@ pub fn decode_txn_record(bytes: &[u8]) -> Result<TxnRecord> {
             .map(|row| (row.table, row.version))
             .collect(),
         reason: wire.reason,
-        ext: wire.ext,
+        ext: STANDARD
+            .decode(wire.ext)
+            .map_err(|err| Error::internal(format!("decode TxnRecord ext: {err}")))?,
     })
 }
 
@@ -318,8 +322,8 @@ mod tests {
     };
     const GOLDEN_TXN: &str = concat!(
         r#"{"format_version":1,"txn_id":1,"db_id":7,"tables":[2],"label":"load-1","kind":"insert","#,
-        r#""state":"VISIBLE","owner":{"node_id":5,"incarnation":8},"created_at_ms":10,"deadline_ms":20,"#,
-        r#""finish_ms":15,"committed":[{"table":2,"version":4}],"reason":"","ext":[255]}"#,
+        r#""state":"VISIBLE","owner":{"node_id":5,"incarnation":8},"start_ms":10,"deadline_ms":20,"#,
+        r#""finish_ms":15,"committed":[{"table":2,"version":4}],"reason":"","ext":"/w=="}"#,
     );
 
     #[test]
@@ -367,7 +371,7 @@ mod tests {
                 state,
                 OWNER,
             );
-            record.created_at_ms = 10;
+            record.start_ms = 10;
             record.deadline_ms = 20;
             record.finish_ms = 30;
             record.reason = "done \"ok\"".to_owned();
@@ -398,12 +402,22 @@ mod tests {
             TxnState::Visible,
             OWNER,
         );
-        record.created_at_ms = 10;
+        record.start_ms = 10;
         record.deadline_ms = 20;
         record.finish_ms = 15;
         record.committed = vec![(TableId(2), Version(4))];
         record.ext = vec![255];
-        assert_eq!(encode_txn_record(&record).unwrap(), GOLDEN_TXN.as_bytes());
+        let encoded = encode_txn_record(&record).unwrap();
+        assert_eq!(encoded, GOLDEN_TXN.as_bytes());
+        assert_eq!(decode_txn_record(&encoded).unwrap(), record);
+    }
+
+    #[test]
+    fn label_record_matches_golden_bytes() {
+        let record = LabelRecord::new(TxnId(7));
+        let encoded = encode_label_record(&record).unwrap();
+        assert_eq!(encoded, br#"{"format_version":1,"txn_id":7}"#);
+        assert_eq!(decode_label_record(&encoded).unwrap(), record);
     }
 
     #[test]
