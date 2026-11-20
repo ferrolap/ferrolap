@@ -1,0 +1,666 @@
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
+use uuid::Uuid;
+
+use ferrolap_catalog::{
+    BatchOutcome, CatalogStore, CommitExtras, DatabaseMeta, DatabaseState, IdSequence, KeyRange,
+    KeysType, LeaseId, LeaseInfo, ListCursor, ListPage, MemMetaStore, MetaCatalogStore, MetaExpect,
+    MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, MetaWrite, Orientation, OrphanTombstone,
+    ReadOptions, Revision, TableMeta, WatchStart, WatchStream, database_key, database_name_key,
+    encode_database_meta, encode_orphan_tombstone, orphan_table_key, table_head_key, table_key,
+    table_name_key,
+};
+use ferrolap_common::{AlreadyExistsTarget, ColumnId, DbId, ErrorKind, Result, TableId, Version};
+use ferrolap_storage_api::{
+    MemEngine, TableFormat, TableHead, check_create_age, decode_snapshot, decode_table_head,
+    initial_head_extras,
+};
+use ferrolap_types::LogicalType;
+
+const MAX_AGE: Duration = Duration::from_millis(10);
+
+async fn create_table_with_retry(
+    catalog: &dyn CatalogStore,
+    db: DbId,
+    mut table_meta: impl FnMut(TableId) -> TableMeta,
+    objects: &Arc<dyn ObjectStore>,
+    mut now_ms: impl FnMut(&TableHead) -> u64,
+) -> Result<TableId> {
+    // One initial attempt plus at most three retries.
+    const MAX_RETRIES: usize = 3;
+    let mut retries = 0;
+    loop {
+        let id = catalog.allocate_table_id().await?;
+        let meta = table_meta(id);
+        let format = match meta.orientation {
+            Orientation::Hybrid => MemEngine::hybrid(objects.clone()),
+            _ => MemEngine::row(objects.clone()),
+        };
+        let head = format.create(&meta, objects.clone()).await?;
+        let extras = initial_head_extras(id, &head)?;
+        let result = match check_create_age(&head, now_ms(&head), MAX_AGE) {
+            Ok(()) => catalog.create_table(db, meta, extras).await,
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(()) => return Ok(id),
+            Err(err)
+                if err.kind() == &ErrorKind::Conflict
+                    && err.retryable()
+                    && retries < MAX_RETRIES =>
+            {
+                retries += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+// Derive a deterministic test clock from each generated snapshot's UUIDv7.
+fn created_ms(head: &TableHead) -> u64 {
+    let (_, file) = head.snapshot_path.rsplit_once('/').unwrap();
+    let (_, id) = file.strip_suffix(".json").unwrap().split_once('_').unwrap();
+    (id.parse::<Uuid>().unwrap().as_u128() >> 80) as u64
+}
+
+fn table(id: TableId, db: DbId, name: &str) -> TableMeta {
+    let mut meta = TableMeta::primary_key_row(
+        id,
+        db,
+        name,
+        vec![ColumnId(1)],
+        vec![ferrolap_catalog::ColumnMeta {
+            id: ColumnId(1),
+            name: "id".into(),
+            logical_type: LogicalType::BigInt,
+            nullable: false,
+        }],
+    );
+    meta.clustering_key = vec![ColumnId(1)];
+    meta
+}
+
+async fn raw(store: &MemMetaStore, key: &MetaKey) -> Option<Bytes> {
+    store
+        .get(key.as_slice(), ReadOptions::default())
+        .await
+        .unwrap()
+}
+
+async fn assert_table_absent(store: &MemMetaStore, db: DbId, id: TableId, name: &str) {
+    assert!(raw(store, &table_key(id)).await.is_none());
+    assert!(raw(store, &table_head_key(id)).await.is_none());
+    assert!(raw(store, &table_name_key(db, name)).await.is_none());
+}
+
+async fn setup() -> (Arc<MemMetaStore>, MetaCatalogStore<MemMetaStore>, DbId) {
+    let store = Arc::new(MemMetaStore::new());
+    let catalog = MetaCatalogStore::new(store.clone());
+    let db = catalog.create_database("Db").await.unwrap();
+    (store, catalog, db)
+}
+
+async fn apply(store: &MemMetaStore, ops: Vec<MetaOp>) {
+    assert!(matches!(
+        store.write_batch(ops).await.unwrap(),
+        BatchOutcome::Applied { .. }
+    ));
+}
+
+fn put(key: MetaKey, bytes: impl Into<Bytes>) -> MetaOp {
+    MetaOp::Put {
+        key,
+        value: bytes.into(),
+    }
+}
+
+fn expect(key: MetaKey, expected: Option<Bytes>) -> MetaOp {
+    MetaOp::Expect { key, expected }
+}
+
+fn opaque_head(id: TableId) -> CommitExtras {
+    CommitExtras {
+        expects: vec![MetaExpect {
+            key: table_head_key(id),
+            expected: None,
+        }],
+        writes: vec![MetaWrite::Put {
+            key: table_head_key(id),
+            value: Bytes::from_static(b"opaque head"),
+        }],
+    }
+}
+
+#[tokio::test]
+async fn database_creation_lookup_and_duplicate_are_atomic() {
+    let (store, catalog, db) = setup().await;
+    let meta = DatabaseMeta::new(db, "Db");
+    assert_eq!(catalog.get_database(db).await.unwrap(), Some(meta.clone()));
+    assert_eq!(catalog.database_by_name("Db").await.unwrap(), Some(meta));
+    assert_eq!(
+        raw(&store, &database_name_key("Db"))
+            .await
+            .unwrap()
+            .as_ref(),
+        db.0.to_be_bytes()
+    );
+    assert!(catalog.database_by_name("db").await.unwrap().is_none());
+    let err = catalog.create_database("Db").await.unwrap_err();
+    assert_eq!(
+        err.kind(),
+        &ErrorKind::AlreadyExists(AlreadyExistsTarget::Database)
+    );
+    assert!(
+        catalog
+            .get_database(DbId(db.0 + 1))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(catalog.create_database("db").await.unwrap(), DbId(db.0 + 2));
+}
+
+#[tokio::test]
+async fn ddl_round_trips_pk_row_and_unique_hybrid() {
+    let (store, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for (name, keys_type, orientation) in [
+        ("表/T", KeysType::PrimaryKeys, Orientation::Row),
+        ("表/t", KeysType::UniqueKeys, Orientation::Hybrid),
+    ] {
+        let build = |id| TableMeta {
+            keys_type,
+            orientation,
+            ..table(id, db, name)
+        };
+        let id = create_table_with_retry(&catalog, db, build, &objects, created_ms)
+            .await
+            .unwrap();
+        assert_eq!(catalog.get_table(id).await.unwrap(), Some(build(id)));
+        assert_eq!(
+            catalog.table_by_name(db, name).await.unwrap(),
+            Some(build(id))
+        );
+        assert_eq!(
+            raw(&store, &table_name_key(db, name))
+                .await
+                .unwrap()
+                .as_ref(),
+            id.0.to_be_bytes()
+        );
+
+        let head = decode_table_head(&raw(&store, &table_head_key(id)).await.unwrap()).unwrap();
+        assert_eq!(head.version, Version(0));
+        assert_eq!(head.data_epoch, 0);
+        let payload = objects
+            .get(&Path::from(head.snapshot_path.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let snapshot = decode_snapshot(&head.snapshot_path, &payload).unwrap();
+        assert_eq!(snapshot.version, Version(0));
+        assert_eq!(snapshot.summary.num_rows, 0);
+    }
+    assert!(catalog.table_by_name(db, "表/Ｔ").await.unwrap().is_none());
+    assert!(
+        catalog
+            .table_by_name(DbId(db.0 + 1), "表/T")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn duplicate_table_preserves_only_the_original_batch() {
+    let (store, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let original =
+        create_table_with_retry(&catalog, db, |id| table(id, db, "t"), &objects, created_ms)
+            .await
+            .unwrap();
+    let head = raw(&store, &table_head_key(original)).await.unwrap();
+    let mut attempts = Vec::new();
+    let err = create_table_with_retry(
+        &catalog,
+        db,
+        |id| {
+            attempts.push(id);
+            table(id, db, "t")
+        },
+        &objects,
+        created_ms,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.kind(),
+        &ErrorKind::AlreadyExists(AlreadyExistsTarget::Table)
+    );
+    let [duplicate] = attempts.as_slice() else {
+        panic!("expected one attempt")
+    };
+    assert!(raw(&store, &table_key(*duplicate)).await.is_none());
+    assert!(raw(&store, &table_head_key(*duplicate)).await.is_none());
+    assert_eq!(
+        catalog.table_by_name(db, "t").await.unwrap(),
+        Some(table(original, db, "t"))
+    );
+    assert_eq!(raw(&store, &table_head_key(original)).await, Some(head));
+}
+
+#[tokio::test]
+async fn orphan_and_age_conflicts_retry_with_new_ids() {
+    let (store, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let tombstone = encode_orphan_tombstone(&OrphanTombstone::new(0, "db_1/tbl_1")).unwrap();
+    apply(
+        &store,
+        vec![put(orphan_table_key(TableId(1)), tombstone.clone())],
+    )
+    .await;
+    let mut attempts = Vec::new();
+    let mut clocks = 0;
+    let id = create_table_with_retry(
+        &catalog,
+        db,
+        |id| {
+            attempts.push(id);
+            table(id, db, "t")
+        },
+        &objects,
+        |head| {
+            clocks += 1;
+            created_ms(head) + if clocks == 2 { 11 } else { 0 }
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(attempts, [TableId(1), TableId(2), TableId(3)]);
+    assert_eq!(id, TableId(3));
+    assert_eq!(
+        raw(&store, &orphan_table_key(TableId(1))).await.unwrap(),
+        tombstone
+    );
+    for old_id in &attempts[..2] {
+        assert!(raw(&store, &table_key(*old_id)).await.is_none());
+        assert!(raw(&store, &table_head_key(*old_id)).await.is_none());
+    }
+    assert_eq!(
+        catalog.table_by_name(db, "t").await.unwrap(),
+        Some(table(id, db, "t"))
+    );
+}
+
+#[tokio::test]
+async fn retry_exhaustion_returns_the_last_orphan_or_age_conflict() {
+    for (tombstoned, reason) in [(true, "OrphanTombstoned"), (false, "CreateTooSlow")] {
+        let (store, catalog, db) = setup().await;
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        if tombstoned {
+            let ops = (1..=4)
+                .map(|id| {
+                    put(
+                        orphan_table_key(TableId(id)),
+                        encode_orphan_tombstone(&OrphanTombstone::new(0, format!("db_1/tbl_{id}")))
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            apply(&store, ops).await;
+        }
+        let mut attempts = Vec::new();
+        let err = create_table_with_retry(
+            &catalog,
+            db,
+            |id| {
+                attempts.push(id);
+                table(id, db, "t")
+            },
+            &objects,
+            |head| created_ms(head) + if tombstoned { 0 } else { 11 },
+        )
+        .await
+        .unwrap_err();
+
+        // Dependency checks forbid reaching the MySQL protocol implementation from storage-api.
+        assert_eq!(err.kind(), &ErrorKind::Conflict);
+        assert!(err.retryable());
+        assert!(err.to_string().contains(reason));
+        assert_eq!(attempts, [TableId(1), TableId(2), TableId(3), TableId(4)]);
+        for id in attempts {
+            assert_table_absent(&store, db, id, "t").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ddl_rejects_missing_or_dropping_database() {
+    let (store, catalog, db) = setup().await;
+    let mut dropping = DatabaseMeta::new(db, "Db");
+    dropping.state = DatabaseState::Dropping;
+    apply(
+        &store,
+        vec![put(
+            database_key(db),
+            encode_database_meta(&dropping).unwrap(),
+        )],
+    )
+    .await;
+    assert_eq!(catalog.get_database(db).await.unwrap(), Some(dropping));
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    for db in [db, DbId(db.0 + 1)] {
+        let mut attempts = Vec::new();
+        let err = create_table_with_retry(
+            &catalog,
+            db,
+            |id| {
+                attempts.push(id);
+                table(id, db, "t")
+            },
+            &objects,
+            created_ms,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::DatabaseNotFound);
+        assert_eq!(attempts.len(), 1);
+        assert_table_absent(&store, db, attempts[0], "t").await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_db_id_and_head_shapes_send_no_batch() {
+    let (store, _, db) = setup().await;
+    let observer = Arc::new(ObservedStore::new(store.clone(), []));
+    let catalog = MetaCatalogStore::new(observer.clone());
+    let id = catalog.allocate_table_id().await.unwrap();
+    let good = opaque_head(id);
+    let invalid = [
+        CommitExtras {
+            expects: vec![MetaExpect {
+                key: table_key(id),
+                expected: None,
+            }],
+            ..good.clone()
+        },
+        CommitExtras {
+            writes: vec![MetaWrite::Put {
+                key: table_key(id),
+                value: Bytes::new(),
+            }],
+            ..good.clone()
+        },
+        CommitExtras {
+            writes: vec![good.writes[0].clone(); 2],
+            ..good.clone()
+        },
+        CommitExtras {
+            writes: vec![MetaWrite::Delete {
+                key: table_head_key(id),
+            }],
+            ..good.clone()
+        },
+        CommitExtras {
+            writes: vec![],
+            ..good.clone()
+        },
+    ];
+    for head in invalid {
+        let err = catalog
+            .create_table(db, table(id, db, "t"), head)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Internal);
+    }
+    let err = catalog
+        .create_table(db, table(id, DbId(db.0 + 1), "t"), good)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Internal);
+    assert!(observer.submitted.lock().unwrap().is_empty());
+    assert_table_absent(&store, db, id, "t").await;
+}
+
+#[tokio::test]
+async fn head_precondition_failure_preserves_existing_head() {
+    let (store, catalog, db) = setup().await;
+    let id = catalog.allocate_table_id().await.unwrap();
+    let old_head = Bytes::from_static(b"existing head");
+    apply(&store, vec![put(table_head_key(id), old_head.clone())]).await;
+    let err = catalog
+        .create_table(db, table(id, db, "t"), opaque_head(id))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Internal);
+    assert!(raw(&store, &table_key(id)).await.is_none());
+    assert!(raw(&store, &table_name_key(db, "t")).await.is_none());
+    assert_eq!(raw(&store, &table_head_key(id)).await, Some(old_head));
+}
+
+#[tokio::test]
+async fn oversized_batch_is_resource_exhausted_and_atomic() {
+    let store = Arc::new(
+        MemMetaStore::new()
+            .with_limits(MetaLimits {
+                max_batch_ops: 6,
+                ..MetaLimits::phase0()
+            })
+            .unwrap(),
+    );
+    let catalog = MetaCatalogStore::new(store.clone());
+    let db = catalog.create_database("Db").await.unwrap();
+    let id = catalog.allocate_table_id().await.unwrap();
+    let err = catalog
+        .create_table(db, table(id, db, "t"), opaque_head(id))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::ResourceExhausted);
+    assert_table_absent(&store, db, id, "t").await;
+}
+
+#[tokio::test]
+async fn db_removed_or_changed_to_dropping_before_batch() {
+    for remove in [false, true] {
+        let (store, _, db) = setup().await;
+        let key = database_key(db);
+        let mut dropping = DatabaseMeta::new(db, "Db");
+        dropping.state = DatabaseState::Dropping;
+        let change = if remove {
+            MetaOp::Delete { key }
+        } else {
+            put(key, encode_database_meta(&dropping).unwrap())
+        };
+        let observer = Arc::new(ObservedStore::new(store.clone(), [change]));
+        let catalog = MetaCatalogStore::new(observer.clone());
+        let id = catalog.allocate_table_id().await.unwrap();
+        let err = catalog
+            .create_table(db, table(id, db, "t"), opaque_head(id))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::DatabaseNotFound);
+        assert_eq!(observer.submitted.lock().unwrap().len(), 1);
+        assert_table_absent(&store, db, id, "t").await;
+    }
+}
+
+#[tokio::test]
+async fn ddl_batch_order_and_single_db_cas_retry_preserve_raw_bytes() {
+    use ferrolap_catalog::encode_table_meta;
+
+    let (store, _, db) = setup().await;
+    let db_key = database_key(db);
+    let original = raw(&store, &db_key).await.unwrap();
+    let changed = Bytes::from(format!(
+        " {} ",
+        String::from_utf8(original.to_vec()).unwrap()
+    ));
+    let observer = Arc::new(ObservedStore::new(
+        store.clone(),
+        [put(db_key.clone(), changed.clone())],
+    ));
+    let catalog = MetaCatalogStore::new(observer.clone());
+    let id = catalog.allocate_table_id().await.unwrap();
+    let meta = table(id, db, "t");
+    let head_key = table_head_key(id);
+    let name_key = table_name_key(db, "t");
+    let mut extras = opaque_head(id);
+    extras.expects.push(extras.expects[0].clone());
+    catalog
+        .create_table(db, meta.clone(), extras)
+        .await
+        .unwrap();
+    let ops = [
+        expect(db_key.clone(), Some(original)),
+        expect(orphan_table_key(id), None),
+        expect(name_key.clone(), None),
+        expect(head_key.clone(), None),
+        expect(head_key.clone(), None),
+        put(table_key(id), encode_table_meta(&meta).unwrap()),
+        put(name_key, id.0.to_be_bytes().to_vec()),
+        put(head_key.clone(), "opaque head"),
+    ];
+    {
+        let batches = observer.submitted.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0], ops);
+        assert_eq!(batches[1][0], expect(db_key, Some(changed)));
+        assert_eq!(batches[1][1..], ops[1..]);
+    }
+    assert_eq!(raw(&store, &head_key).await.unwrap(), "opaque head");
+}
+
+#[tokio::test]
+async fn second_db_cas_failure_stops_retrying() {
+    let (store, _, db) = setup().await;
+    let key = database_key(db);
+    let observer = Arc::new(ObservedStore::new(
+        store.clone(),
+        [
+            put(
+                key.clone(),
+                encode_database_meta(&DatabaseMeta::new(db, "changed once")).unwrap(),
+            ),
+            put(
+                key,
+                encode_database_meta(&DatabaseMeta::new(db, "changed twice")).unwrap(),
+            ),
+        ],
+    ));
+    let catalog = MetaCatalogStore::new(observer.clone());
+    let id = catalog.allocate_table_id().await.unwrap();
+    let err = catalog
+        .create_table(db, table(id, db, "t"), opaque_head(id))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Conflict);
+    assert!(!err.retryable());
+    assert_eq!(observer.submitted.lock().unwrap().len(), 2);
+    assert_table_absent(&store, db, id, "t").await;
+}
+
+#[tokio::test]
+async fn malformed_name_index_ids_are_internal() {
+    let (store, catalog, db) = setup().await;
+    apply(
+        &store,
+        vec![
+            put(database_name_key("bad"), "short"),
+            put(table_name_key(db, "bad"), "too long!"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        catalog.database_by_name("bad").await.unwrap_err().kind(),
+        &ErrorKind::Internal
+    );
+    assert_eq!(
+        catalog.table_by_name(db, "bad").await.unwrap_err().kind(),
+        &ErrorKind::Internal
+    );
+}
+
+// Records catalog batches and applies a queued competing write immediately before each batch.
+struct ObservedStore {
+    inner: Arc<MemMetaStore>,
+    changes: Mutex<VecDeque<MetaOp>>,
+    submitted: Mutex<Vec<Vec<MetaOp>>>,
+}
+
+impl ObservedStore {
+    fn new(inner: Arc<MemMetaStore>, changes: impl IntoIterator<Item = MetaOp>) -> Self {
+        Self {
+            inner,
+            changes: Mutex::new(changes.into_iter().collect()),
+            submitted: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl MetaStore for ObservedStore {
+    async fn get(&self, key: &[u8], opt: ReadOptions) -> MetaResult<Option<Bytes>> {
+        self.inner.get(key, opt).await
+    }
+
+    async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
+        self.submitted.lock().unwrap().push(ops.clone());
+        let change = self.changes.lock().unwrap().pop_front();
+        if let Some(change) = change {
+            apply(&self.inner, vec![change]).await;
+        }
+        self.inner.write_batch(ops).await
+    }
+
+    async fn list(
+        &self,
+        range: KeyRange,
+        limit: usize,
+        cursor: Option<ListCursor>,
+        opt: ReadOptions,
+    ) -> MetaResult<ListPage> {
+        self.inner.list(range, limit, cursor, opt).await
+    }
+
+    async fn next_id(&self, seq: IdSequence, n: u64) -> MetaResult<Range<u64>> {
+        self.inner.next_id(seq, n).await
+    }
+
+    fn limits(&self) -> MetaLimits {
+        self.inner.limits()
+    }
+
+    async fn get_many(
+        &self,
+        keys: &[MetaKey],
+        opt: ReadOptions,
+    ) -> MetaResult<(Revision, Vec<Option<Bytes>>)> {
+        self.inner.get_many(keys, opt).await
+    }
+
+    async fn lease_grant(&self, ttl: Duration) -> MetaResult<LeaseInfo> {
+        self.inner.lease_grant(ttl).await
+    }
+
+    async fn lease_keep_alive(&self, id: LeaseId) -> MetaResult<LeaseInfo> {
+        self.inner.lease_keep_alive(id).await
+    }
+
+    async fn lease_revoke(&self, id: LeaseId) -> MetaResult<()> {
+        self.inner.lease_revoke(id).await
+    }
+
+    async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream> {
+        self.inner.watch(range, start).await
+    }
+}
