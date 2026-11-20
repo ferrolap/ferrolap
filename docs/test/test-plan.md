@@ -151,7 +151,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   - `ferrolap-types`：§6.5 类型映射全部行（含 `Dictionary` / `Utf8View` / `LargeUtf8` 编码前 cast）；不支持类型（LARGEINT、无符号整数、Decimal256、ARRAY/MAP/STRUCT）被拒。
   - `ferrolap-sql`：OLAP DDL 扩展（`DUPLICATE KEY`、`DISTRIBUTED BY HASH ... BUCKETS`、`PROPERTIES`、`COMMENT`）；§7.1 的 `Unsupported` 语法清单逐条；`MySqlPolicy` 大小写规则。
   - `ferrolap-storage-api`：Snapshot/Manifest JSON 往返（含读取时忽略未知字段、`#[serde(default)]` 前向兼容、`format_version` 分派）；`StatValue` 序列化（Decimal 字符串））；字符串 min/max 截断 64 字节后 max 向上取整；版本号补零 20 位后字典序 = 数值序；谓词 IR 的保守语义。
-  - `ferrolap-storage-api` 二进制统计的 **M1 待落地契约（对应实现 PR 合入后生效）**。当前 main 使用 JSON 数组和 `null`。验收时，对 `StatValue::Bytes` 和非空 `ndv_sketch` 验证使用标准字母表、带填充的规范 base64 可往返，且重新编码与原编码一致。按 #22，对 `ndv_sketch` 验证 `None` 与 `Some(vec![])` 同义，编解码均归一化为 `None`。两个输入编码时均允许写为 `""` 或省略字段，分别验证字段缺失和 `""` 解码后均为 `None`。对两个字段分别验证数组、缺填充、多余填充、URL-safe 字母表、含空白和非零尾位均被拒绝，错误为 `Internal`。
+  - `ferrolap-storage-api` 二进制统计的 JSON 编码（#22）。验证 `StatValue::Bytes` 和非空 `ndv_sketch` 使用标准字母表、带填充的规范 base64 往返，重新编码的字节保持一致。验证 `ndv_sketch` 的 `None` 和 `Some(vec![])` 均编码为 `""`，解码 `""` 或缺失字段均得到 `None`。验证数组、缺填充、多余填充、URL-safe 字母表、空白和非零尾位均以 `Internal` 拒绝，`ndv_sketch` 为 `null` 时同样返回 `Internal`。
   - `ferrolap-protocol-mysql`：包编解码、长度编码整数边界（250/251/2^16/2^24）、NULL = `0xFB`、值格式（§6.4）。
 - 覆盖率（**已决策** G-14 / Q-T10）：用 `cargo llvm-cov` 统计行覆盖率，`storage-api`、`storage-columnar`、`meta-local`、`protocol-mysql` 四个高风险 crate ≥ 80%，其余 ≥ 60%；M4 前只报告不阻塞，M4 起作为准出条件之一。
 
@@ -614,7 +614,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **范围**：`ferrolap-http`（health、metrics、Stream Load）；`FILES()` 表函数；**数据 Compaction**（默认关闭，本里程碑交付；可用 `ADMIN COMPACT TABLE` 与 `POST /api/{db}/{table}/_compact` 手动触发，不受 `enabled` 限制）。
 - **专项验收标准**：
   1. 用户文档中的 curl 示例全部可执行并得到文档所述结果。
-  2. label 重复时返回 `Label Already Exists`，`ExistingJobStatus` 对 PREPARE 为 `RUNNING`、对 VISIBLE 为 `FINISHED`；同一 label 并发提交时**恰好一个成功**、数据只出现一次。
+  2. begin 阶段发现 label 重复时返回 `Label Already Exists`，`ExistingJobStatus` 对 PREPARE 为 `RUNNING`、对 VISIBLE 为 `FINISHED`。同一 label 并发提交时**恰好一个成功**，数据只出现一次。提交期 `LabelTaken` 的 `ExistingJobStatus` 验收待架构师和接入确定（接入设计 §5.3、§16.5）。
   3. 导入 10GB CSV 时 RSS 不随文件大小线性增长（1GB / 5GB / 10GB 三档峰值 RSS 斜率接近 0），峰值 ≤ 4 GiB（基准方案 §6.1 M6②）。
   4. 可导入 TPC-H 派生 SF10，**行数 100% 一致**。
   5. Stream Load header 子集（`label`、`format`、`column_separator`、`row_delimiter`、`columns`、`skip_header`、`strip_outer_array`、`max_filter_ratio`、`timeout`）**每个 header 至少 3 条用例**（正常 / 边界 / 非法），响应字段与 Doris/StarRocks 对照差异全部归类。

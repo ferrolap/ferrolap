@@ -416,6 +416,7 @@ pub enum CommitOutcome {
 }
 
 pub struct CommitResult {
+    pub table: TableId,
     pub version: Version,
     pub snapshot_path: String,
     pub base_version: Version,
@@ -515,7 +516,7 @@ outcome = Committer.commit(table, pending, extras).await
   其他 Ok(PreconditionFailed { .. }) / Err → TxnManager.abort(h, reason).await   # 文件交给 GC
 ```
 
-`extras` 不得写存储保留前缀（`table_head/`、catalog 对象），项数 ≤ `meta_batch_max_ops`（初始值 1024），否则 `Internal`（r3 §5.5 第 0 步、§3.6.2）。
+`extras` 不得写存储保留前缀（`t/head/`、catalog 对象），项数 ≤ `meta_batch_max_ops`（初始值 1024），否则 `Internal`（r3 §5.5 第 0 步、§3.6.2）。
 
 ### 4.3 提交批次（存储 r3.15 §5.5，导入层视角）
 
@@ -626,7 +627,9 @@ write_batch([
 | --- | --- |
 | `AlreadyVisible` | 返回重放成功，跳过 abort 和 `on_committed` |
 | `Aborted` | 调用 `abort`，返回 `Fail` |
-| `LabelTaken` | 调用 `abort`，返回 `Label Already Exists` |
+| `LabelTaken` | 调用 `abort`，返回 `Label Already Exists`，`ExistingJobStatus` 待定（§5.3、§16.5） |
+
+begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`。提交期的 `TxnConflict::LabelTaken` 不携带状态。是否重读 label 指向的事务来填 `ExistingJobStatus`，或将该字段设为非必填，由架构师和接入共同决定（§16.5 的 issue 待办）。
 | `Unclassified` | 调用 `abort`，返回 `Fail` |
 
 其他附加条件失败和提交错误也调用 `abort` 并返回 `Fail`。按 S8，服务端不重试提交；客户端可用同一 label 重新 begin，仍受 §3.3 的预占规则约束。coordinator 仅在新提交成功后调用 `on_committed`。
@@ -749,7 +752,9 @@ LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `
 
 MVP §7.2 已定字段：`TxnId`、`Label`、`Status`、`Message`、`NumberTotalRows`、`NumberLoadedRows`、`NumberFilteredRows`、`LoadBytes`、`LoadTimeMs`【已定】。
 
-重复 label 的 `Label Already Exists` 响应必须包含 `ExistingJobStatus`。PREPARE 对应 `"RUNNING"`，VISIBLE 对应 `"FINISHED"`。阶段 1 的 PREPARED 文案【建议】为 `"PREPARED"`（§3.3）。
+begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`，HTTP `Label Already Exists` 响应据此填写 `ExistingJobStatus`。PREPARE 对应 `"RUNNING"`，VISIBLE 对应 `"FINISHED"`。阶段 1 的 PREPARED 文案【建议】为 `"PREPARED"`（§3.3）。
+
+提交期的 `TxnConflict::LabelTaken` 不携带状态。是否重读 label 指向的事务来填 `ExistingJobStatus`，或将该字段设为非必填，由架构师和接入共同决定（§4.6.1、§16.5 的 issue 待办）。
 
 【建议】补充 Doris / StarRocks 都有的字段：`NumberUnselectedRows`（MVP 恒为 0）、`BeginTxnTimeMs`、`ReadDataTimeMs`、`WriteDataTimeMs`、`CommitAndPublishTimeMs`、`ErrorURL`（有错误行时，§8.5）、`TwoPhaseCommit`（MVP 恒为 `"false"`）。
 
@@ -1237,7 +1242,9 @@ M1–M7 已全部退结，见 §4.6。实现期若文档个别用名或 `max_bat
 
 ### 16.5 与架构师
 
-原列于本节的 A-10 已随 P-10 退结；A-11 已由架构师 2026-11-13 拍板、经项目经理转达写入（§1.9、§5.5）。**目前没有仍待架构师确认的导入设计项。**
+原列于本节的 A-10 已随 P-10 退结；A-11 已由架构师 2026-11-13 拍板、经项目经理转达写入（§1.9、§5.5）。
+
+- **Issue #25 待办（架构师、接入）** 确定提交期 `TxnConflict::LabelTaken` 的 HTTP `ExistingJobStatus` 契约。两种待评估方案是重读 label 指向的事务以取得状态，或允许该响应省略字段。决定后同步 §4.6.1、§5.3 和测试计划的 M6 验收。
 
 ### 16.6 其他未定（本文内部；留到实现或与 SQL / 产品对齐时再定）
 

@@ -93,7 +93,7 @@
 
 
 - 项目经理转达 Wei 已确认的排期，架构师给出详细结论，二者重叠处一致。架构师原先把阶段 1 的按 PK `UPSERT` / `DELETE` 写成「建议同期交付 / 待排期确认」，项目经理现已拍板为阶段 1 **必达**，不再降为次优先。本文按已决策写入，不再待确认。
-- **阶段 0**（单机 MVP）：只定正式可测试接口与元数据，不交付生产行存。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 升为正式接口，用内存或测试替身锁契约。catalog 持久化 `primary_key` / `orientation` / `clustering_key`。阶段 0 写入仍是 Duplicate；对尚未实现的 PK / Unique 表写入必须明确报错，不能静默当 Duplicate。`ferrolap-storage-row` 阶段 1 再创建。
+- **阶段 0**（单机 MVP）：只定正式可测试接口与元数据，不交付生产行存。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 升为正式接口，用内存或测试替身锁契约。`primary_key` / `orientation` / `clustering_key` 在 M1 的内存 catalog 中可读写，M3 使用 redb 验收重启后可读回。阶段 0 写入仍是 Duplicate；对尚未实现的 PK / Unique 表写入必须明确报错，不能静默当 Duplicate。`ferrolap-storage-row` 阶段 1 再创建。
 - **阶段 1**（存算分离，多节点必须配对象存储）：HSAP v1 必达——生产行存、Unique/PK 表、等值与批量 IN 的 `point_lookup`、按 PK 的 `UPSERT` / `DELETE`、行存 serving 缓存。事实来源是对象存储上的不可变文件 + 同一套 Manifest / Snapshot / GC / TRUNCATE（`data_epoch` 变了返回 `Conflict`，不重试、不 rebase）。本地只有缓存，禁止把节点本地 RocksDB 或任何本地 LSM 当作系统事实来源。
 - **阶段 2**：HSAP v2 行列混存。对象存储优先和 MySQL 协议范围都不缩小，点查仍走现有 `COM_QUERY`。列存删除向量（DelVector）仍在阶段 2，不提前到阶段 1。
 - **格式已决策**：自研不可变 RowSegment + PK 索引文件上传到对象存储，而不是把本地 SST / WAL 当事实来源的 LSM。理由与文件草图见 §6.7。
@@ -190,7 +190,7 @@
 
 HSAP（含行存点查）是必做能力，不是可选项，也不再写成「先留接口、阶段 3 以后再说」。排期与格式已决策（现行稿 r3.15，项目经理确认、架构师详细结论已生效），正文见 §3.7、§6.7、§10。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
 
-- **阶段 0**（单机 MVP）：只定正式可测试接口和元数据，不交付生产行存。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 升为正式接口，用内存或测试替身锁契约。catalog 持久化 `primary_key` / `orientation` / `clustering_key`。阶段 0 写入仍是 Duplicate；对尚未实现的 PK / Unique 表写入必须明确报错，不能静默当 Duplicate。`ferrolap-storage-row` 阶段 1 再创建。
+- **阶段 0**（单机 MVP）：只定正式可测试接口和元数据，不交付生产行存。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 升为正式接口，用内存或测试替身锁契约。`primary_key` / `orientation` / `clustering_key` 在 M1 的内存 catalog 中可读写，M3 使用 redb 验收重启后可读回。阶段 0 写入仍是 Duplicate；对尚未实现的 PK / Unique 表写入必须明确报错，不能静默当 Duplicate。`ferrolap-storage-row` 阶段 1 再创建。
 - **阶段 1**（存算分离，多节点必须配对象存储）：HSAP v1 必达。生产行存 + Unique/PK 表 + 点查（等值与批量 IN）+ 按 PK 的 UPSERT / DELETE（必达，不是次优先）+ 行存 serving 缓存。正确性来源是对象存储上的不可变文件 + 同一套 Manifest / 快照 / GC / TRUNCATE（`data_epoch` 变了返回 `Conflict`，不重试、不 rebase）。本地只有缓存，禁止把节点本地 RocksDB 或任何本地 LSM 当作系统事实来源。
 - **阶段 2**：HSAP v2 必达，做行列混存。对象存储优先和 MySQL 协议范围都不缩小，点查仍走现有 `COM_QUERY`。列存删除向量（DelVector）仍在阶段 2，不提前到阶段 1；阶段 1 的 PK DELETE / UPSERT 用行存自己的墓碑或“同一 Snapshot 中同一主键只保留最新一行”，不复用列存 DelVector 格式。混存表在阶段 2 再解决两边删除的可见性对齐。
 
@@ -550,7 +550,7 @@ pub struct BeginTxn {
 
 此前草案中的 `FormatKind` 更名为 **`EngineKind`**，避免与列存 `SegmentFormatId`（ParquetV0 / NativeV1）混淆。二者不要并存为两套互相冲突的枚举。映射为：`FormatKind::Columnar` → `EngineKind::Column`，`FormatKind::Row` → `EngineKind::Row`，`FormatKind::Hybrid` → `EngineKind::Hybrid`。`TableFormat::kind()` 返回 `EngineKind`。表属性 `orientation` 与 `EngineKind` 一一对应，取值 `column` / `row` / `hybrid`，由 catalog 持久化。
 
-catalog 在阶段 0 即持久化 `primary_key` / `orientation` / `clustering_key`，即使阶段 0 还不能生产写入主键表。规则（已决策）：
+`primary_key` / `orientation` / `clustering_key` 在 M1 的内存 catalog 中可读写，M3 使用 redb 验收重启后可读回。规则（已决策）：
 
 - 系统默认仍是 `orientation=column` 的 Duplicate 列存表。
 - 阶段 1 带 `PRIMARY KEY` 或 `UNIQUE KEY` 的表默认 `orientation=row`（建表也可显式指定 `row`）。
@@ -791,7 +791,7 @@ pub struct ColumnStats {
     pub null_count: u64,
     pub uncompressed_bytes: u64,               // 该列未压缩字节，可加总
     #[serde(default)]
-    pub ndv_sketch: Option<Vec<u8>>,           // M4 起写入；算法与编码见 §8.6，JSON 待落地契约见下文
+    pub ndv_sketch: Option<Vec<u8>>,           // M4 起写入；算法与编码见 §8.6，JSON 编码见下文
 }
 
 pub struct TableSummary {
@@ -804,7 +804,7 @@ pub struct TableSummary {
 ```
 
 - `StatValue` 是存储层自己的可序列化标量（类型标签 + 值，Decimal 用字符串），不使用 DataFusion 的 `ScalarValue`，保持 `storage-api` 不依赖 DataFusion。
-- **二进制统计的 JSON 编码（M1 待落地契约，对应实现 PR 合入后生效）**。当前 main 将二进制字节写为 JSON 数组，缺失的 sketch 写为 `null`。按待落地契约，`StatValue::Bytes` 和 `ndv_sketch` 与决策 A 的 `TxnRecord.ext` 一致，使用 RFC 4648 §4 标准字母表、带填充的 base64 字符串。例如 `{"Bytes":"AP8="}`。解码只接受规范形式，拒绝缺填充、多余填充、URL-safe 字母表、空白、非零尾位及数组形式；解码错误归为 `Internal`。按 #22，`ndv_sketch` 的 `None` 与 `Some(vec![])` 同义，编解码统一归一化为 `None`。编码时两者均可写为 `""` 或省略字段，解码时字段缺失或值为 `""` 均得到 `None`。`Manifest.format_version` 仍为 1，M4 前没有非内存 Manifest 实例，无需迁移。
+- **二进制统计的 JSON 编码（M1，#22）**。`StatValue::Bytes` 和 `ndv_sketch` 与决策 A 的 `TxnRecord.ext` 一致，使用 RFC 4648 §4 标准字母表、带填充的 base64 字符串。例如 `{"Bytes":"AP8="}`。解码只接受规范形式，拒绝缺填充、多余填充、URL-safe 字母表、空白、非零尾位及数组形式；解码错误归为 `Internal`。`ndv_sketch` 的 `None` 与 `Some(vec![])` 同义，编码器对两者都写 `""`。字段缺失或值为 `""` 时解码为 `None`，`null` 和数组均以 `Internal` 拒绝。`Manifest.format_version` 仍为 1，M4 前没有非内存 Manifest 实例，无需迁移。
 - 统计列范围按 Q10（已定，按推荐）：排序键列 + 所有定长数值/日期列 + 前 32 个字符串列（截断 64 字节）；表属性 `stats_columns` 可覆盖。NDV 草图覆盖同一列集合。
 - Snapshot 持有完整的 Manifest 列表（不是增量），读一个 Snapshot 就能知道全部可见 Manifest；列表随提交次数增长，由 §6.5 的 Manifest 合并控制。
 - **按 kind 分 Manifest（已决策，r3.8）**：行存数据文件和主键索引文件必须进入**同一个 Snapshot** 的可达集合。推荐在同一 Snapshot 下按 `ManifestKind` 分 Manifest（`ColumnSegment` / `RowSegment` / `PkIndex`）；也可以是 Snapshot 引用的兄弟 Manifest 列表。无论哪种，`TableHead` 仍然只能有一个当前 Snapshot 指针。阶段 0 的 `kind` 缺省为 `ColumnSegment`，`#[serde(default)]` 保证旧 JSON 可读。GC 与 `statistics()` 都必须按 kind 解释条目，不能把 PkIndex 文件当成列存 Segment 扫描。
@@ -838,7 +838,7 @@ TableWriter.finish()
 
 Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用方自己的 extras)
                                                   # 单机：按表持有提交锁，锁内只做 3~5
- 0. 校验 extras：键不得落在存储保留前缀（table_head/、catalog 对象），项数 ≤ meta_batch_max_ops，否则 Internal
+ 0. 校验 extras：键不得落在存储保留前缀（`t/head/`、catalog 对象），项数 ≤ meta_batch_max_ops，否则 Internal
  3. get(table_head[t]) → 原始字节 B 与解码值 head（version v、snapshot_path、data_epoch；经 codec 解码，未知 format_version 报错）；不存在 → TableNotFound（表已 DROP，S10），不重试
     从快照缓存取 ResolvedSnapshot（未命中则从对象存储读）
     检查：schema_version ≠ pending.expected_schema_version → SchemaChanged，不重试（S12）
@@ -1369,7 +1369,7 @@ pub fn build_parquet_exec(
 - **M3**（与 `meta-local` / S2 协作）：catalog 字段耐久持久化（redb，重启后仍在）。
 - **M4**（对应 S3）：在列存生产路径上回归 M2 报错与 M3 持久化。
 
-阶段 0 仍按列存 Duplicate 交付生产写入，并在 S0 / M1 把 `EngineKind` / `orientation` / `point_lookup` / `RowStore` 升为正式接口，用内存或测试替身锁契约；内存 catalog 字段在 M1 即可读写，耐久持久化在 M3。**不**创建 `ferrolap-storage-row`，**不**交付生产行存。对尚未实现的 PK / Unique 表写入必须报错，用户可见验收在 M2，列存生产路径回归在 M4。
+阶段 0 仍按列存 Duplicate 交付生产写入，并在 S0 / M1 把 `EngineKind` / `orientation` / `point_lookup` / `RowStore` 升为正式接口，用内存或测试替身锁契约；内存 catalog 字段在 M1 即可读写，M3 使用 redb 验收重启后可读回。**不**创建 `ferrolap-storage-row`，**不**交付生产行存。对尚未实现的 PK / Unique 表写入必须报错，用户可见验收在 M2，列存生产路径回归在 M4。
 
 **阶段 1**（存算分离；多节点必须配对象存储）HSAP v1 必达，建议记为后续里程碑 **S6**（具体编号随总体方案）：创建 `ferrolap-storage-row`；`PRIMARY KEY` / `UNIQUE KEY` 表（二者映射到同一套主键实现，默认 `orientation=row`，Q13）；`point_lookup`（等值与批量 IN）；按 PK 的 UPSERT / DELETE（必达，不是次优先）；行存 serving 缓存；事实来源 = 对象存储上的不可变 RowSegment + PkIndex + 同一套 Manifest / Snapshot / GC / TRUNCATE。本地只有缓存，禁止本地 RocksDB / LSM 当作系统事实来源。
 
