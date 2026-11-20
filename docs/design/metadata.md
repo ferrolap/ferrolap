@@ -68,7 +68,7 @@
 | F7 | 存储访问库 object_store 0.13 | 存储 r3.15 §4 | 本文不直接依赖对象存储库，只经存储层接口 |
 | F8 | 跨节点 Exchange 用 Arrow Flight（阶段 1） | 对比文档路线图 | §6 只定义调度与 Shuffle 的边界接口 |
 | F9 | **分布式在阶段 1 交付；D3（openraft 元数据服务）可在 MVP 后期提前开工；不追加人力** | 项目经理答复 MD16 | §9 |
-| F10 | **HSAP（含行存点查）必须做。** 阶段 0 持久化 `keys_type` / `primary_key` / `orientation` / `clustering_key`。阶段 1 按行存点查交付生产 Unique/PK 表（默认 `orientation=row`），并交付按 PK 的 UPSERT / UPDATE / DELETE；Unique 冲突在同一 `write_batch` 检测，错误码 `1062` / `23000`。索引根挂在 Snapshot 上，`TableHead` 不加索引指针。点查提交后 read-your-writes，默认仍为 SI。`hybrid` 为阶段 2 必达且须显式声明。`UNIQUE KEY` 与 `PRIMARY KEY` 共用同一套主键实现，catalog 保留 `keys_type`。TxnManager 仍在 `ferrolap-catalog` | 项目经理 2026-11-13 排期与拍板（MD18）；存储 r3.15 / Q13（MD19） | §3.1、§3.10、§7.7、§9 D8 |
+| F10 | **HSAP（含行存点查）必须做。** `keys_type` / `primary_key` / `orientation` / `clustering_key` 在 M1 内存可读写，M3 使用 redb 验收重启后可读回。阶段 1 按行存点查交付生产 Unique/PK 表（默认 `orientation=row`），并交付按 PK 的 UPSERT / UPDATE / DELETE；Unique 冲突在同一 `write_batch` 检测，错误码 `1062` / `23000`。索引根挂在 Snapshot 上，`TableHead` 不加索引指针。点查提交后 read-your-writes，默认仍为 SI。`hybrid` 为阶段 2 必达且须显式声明。`UNIQUE KEY` 与 `PRIMARY KEY` 共用同一套主键实现，catalog 保留 `keys_type`。TxnManager 仍在 `ferrolap-catalog` | 项目经理 2026-11-13 排期与拍板（MD18）；存储 r3.15 / Q13（MD19） | §3.1、§3.10、§7.7、§9 D8 |
 
 ### 0.2 术语（以术语表为准）
 

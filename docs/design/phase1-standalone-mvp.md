@@ -134,7 +134,7 @@ ferrolap/
 | --- | --- | --- | --- |
 | `ferrolap-common` | `Error { kind: ErrorKind, .. }`（供各协议映射错误码）、各类 ID、配置结构、tracing 初始化 | serde、thiserror、tracing | Doris `fe-common` |
 | `ferrolap-types` | 列类型与 Arrow 类型双向映射；`VARCHAR(n)` 按字符计长（utf8mb4 下最多占用 4n 字节）的检查函数；版本化分桶 hash（写入与查询共用，NULL 进同一 bucket，字符串按 UTF-8 字节计算）。不含任何线协议类型码，不依赖 DataFusion | common、**arrow 59.x（workspace 直依赖）** | `PrimitiveType` |
-| `ferrolap-catalog` | Database / Table / Column / Distribution / Properties 等元数据对象（含表级 `primary_key`、`orientation`、`clustering_key`，阶段 0 即接受并持久化）；`MetaStore` trait（带 `Expect` 前置条件的原子批量写、ID 分配）；**`TxnManager`**（begin / commit_extras / abort / 超时回收 / 启动清理，已决策，行存与列存共用）。内存实现。不依赖 DataFusion | common、types | FE catalog |
+| `ferrolap-catalog` | Database / Table / Column / Distribution / Properties 等元数据对象（含表级 `primary_key`、`orientation`、`clustering_key`，M1 内存可读写，M3 使用 redb 验收重启后可读回）；`MetaStore` trait（带 `Expect` 前置条件的原子批量写、ID 分配）；**`TxnManager`**（begin / commit_extras / abort / 超时回收 / 启动清理，已决策，行存与列存共用）。内存实现。不依赖 DataFusion | common、types | FE catalog |
 | `ferrolap-meta-local` | `MetaStore` 的 redb 实现 | catalog、redb | 单机版 BDB JE / databend-meta（只参考） |
 | `ferrolap-storage-api` | `TableFormat` / `TableHandle` / `TableReader` / `TableWriter` trait（含正式的 `point_lookup`、`EngineKind::Row \| Hybrid`、`orientation`）、快照/Manifest 模型、提交器（条件批量写提交，行存与列存共用）、快照差异、存储后端工厂（`Arc<dyn ObjectStore>`，含 `DurableLocalFileSystem`）、`MemEngine`（含行存 / 点查契约的测试替身） | common、types、catalog、**arrow 59.x**、object_store 0.13 | BE storage 接口；Databend Fuse |
 | `ferrolap-storage-columnar` | 写入缓冲、排序、写 Parquet 数据文件、生成 Manifest 与文件级统计、快照缓存、多级裁剪后交给 DataFusion `ParquetSource` 扫描（装上带缓存的读取工厂）、Compaction 与 Manifest 合并。阶段 0 列存实现的 `point_lookup` 能力为 false | storage-api、parquet 59.x、datafusion | Segment 读写 / Fuse Block |
@@ -582,7 +582,7 @@ rename 只是为了让读者和 GC 看不到写了一半的文件；文件在被
 ### 5.5 Catalog 与 MetaStore
 
 - 对象层级：`internal catalog → Database → Table`，全部用单调递增的数字 ID 标识。
-- `TableMeta`：列定义、`keys_type`（阶段 0 写入路径只实现 `DUP_KEYS`，但 catalog 接受并持久化 `UNIQUE_KEYS` / `PRIMARY_KEYS`）、排序键、分区（MVP 只有默认分区；`PARTITION BY` 解析后报 `Unsupported`）、分布（`HASH(cols) BUCKETS n`，写入时按 bucket 切分文件，缺省为 CPU 核数）、表级 `primary_key`、`orientation`、`clustering_key`（阶段 0 即持久化；默认 `orientation = column`；阶段 1 的 `PRIMARY KEY` / `UNIQUE KEY` 表默认 `orientation = row`；`hybrid` 为阶段 2 且必须显式声明；生产写入在阶段 0 只接受 `orientation=column` 且无 PRIMARY KEY 的 Duplicate 表，其余写入明确报错）、`schema_version`。
+- `TableMeta`：列定义、`keys_type`（阶段 0 写入路径只实现 `DUP_KEYS`，但 catalog 接受并持久化 `UNIQUE_KEYS` / `PRIMARY_KEYS`）、排序键、分区（MVP 只有默认分区；`PARTITION BY` 解析后报 `Unsupported`）、分布（`HASH(cols) BUCKETS n`，写入时按 bucket 切分文件，缺省为 CPU 核数）、表级 `primary_key`、`orientation`、`clustering_key`（M1 内存可读写，M3 使用 redb 验收重启后可读回；默认 `orientation = column`；阶段 1 的 `PRIMARY KEY` / `UNIQUE KEY` 表默认 `orientation = row`；`hybrid` 为阶段 2 且必须显式声明；生产写入在阶段 0 只接受 `orientation=column` 且无 PRIMARY KEY 的 Duplicate 表，其余写入明确报错）、`schema_version`。
 - `MetaStore` trait：`get/list`、`next_id`，以及**带前置条件的原子批量写**（形式以存储设计 §3.6 为准）：
 
 ```rust

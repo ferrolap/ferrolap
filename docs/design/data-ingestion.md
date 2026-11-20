@@ -14,7 +14,7 @@
 | **r2** | **2026-11-13 21:10** | ① 权威依据改为 `main`（`4a2d2bb`）。② 术语按术语表统一。③ 写入项目经理 6 项决定与架构师 A1–A5 意见。④ 当时按 v3 草稿把 label 改成“提交时才写入”。⑤ 里程碑 I0~I7 重排。S1~S12 当时仍待存储 r3 |
 | **r3** | **2026-11-13 21:20** | 按存储设计 **r3**（`docs/design/storage-layer.md`，2026-11-13 21:10 UTC+8）对齐。第 4 节改为已对齐结论；S1–S12 移入已定。label 改回 begin 时预占；`PendingCommit` 去掉 `label` 字段。当时部分条目（TxnManager 归属、内存名、VARCHAR 计长、TRUNCATE）仍待确认 |
 | **r4** | **2026-11-13 21:20** | 写入架构师 2026-11-13 对 v3 合入、编号、CommitExtras、label 预占、TxnManager 归属（转达项目经理已拍板）、VARCHAR、内存三层、依赖方向、TRUNCATE 必须失败、2PC 阶段 1 的确认 |
-| **r5** | **2026-11-13 23:18** | 收口积压对齐并叠加已定结论。① 存储接口以 **r3.7** 为准（不再把 r3.3 / r3.4 当现行版）：S10 用 `TableHead.data_epoch`，导入中途 TRUNCATE 返回 Conflict、不进表头重试、不 rebase；DROP 仍为 TableNotFound。② 内存口径已与 r3.7 对齐：`storage.load_memory_quota=512MB`（请求头 `load_mem_limit` 可覆盖）、单次 `load_memory_limit=10%`、用户导入合计 `load_memory_global_limit=30%`（Stream Load / INSERT / 以后的 COPY / Routine Load，不含 Compaction）、维护 `maintenance_memory_limit=15%`、非查询硬顶 `non_query_memory_limit=40%`。30% 内同步导入优先，让路顺序为维护 → Routine Load → 同步导入。③ Routine Load **保持阶段 1**（与 FILES 读 S3、Stream Load 2PC 一起）；COPY INTO / Stage 在阶段 2。架构师曾建议改到阶段 2，现已收回，删除「待项目经理确认是否改阶段」的分歧表述。④ 写入元数据工程师对 M1–M7 的答复与接入侧值格式 / `TxnRecord.ext` 草案（§4.6）。⑤ 超时上限 30 分钟与 label 保留期 3 天分开写清。⑥ `PendingCommit` 无 `label`、增 `expected_data_epoch`。⑦ VARCHAR 按 utf8mb4 字符计长；TxnManager 归 `ferrolap-catalog::txn`；`ferrolap-load` 可依赖 datafusion、禁止依赖 `ferrolap-query` |
+| **r5** | **2026-11-13 23:18** | 收口积压对齐并叠加已定结论。① 存储接口以 **r3.7** 为准（不再把 r3.3 / r3.4 当现行版）：S10 用 `TableHead.data_epoch`，导入中途 TRUNCATE 返回 Conflict、不进表头重试、不 rebase；DROP 仍为 TableNotFound。② 内存口径已与 r3.7 对齐：`storage.load_memory_quota=512MB`（请求头 `load_mem_limit` 可覆盖）、单次 `load_memory_limit=10%`、用户导入合计 `load_memory_global_limit=30%`（Stream Load / INSERT / 以后的 COPY / Routine Load，不含 Compaction）、维护 `maintenance_memory_limit=15%`、非查询硬顶 `non_query_memory_limit=40%`。30% 内同步导入优先，让路顺序为维护 → Routine Load → 同步导入。③ Routine Load **保持阶段 1**（与 FILES 读 S3、Stream Load 2PC 一起）；COPY INTO / Stage 在阶段 2。架构师曾建议改到阶段 2，现已收回，删除「待项目经理确认是否改阶段」的分歧表述。④ 写入元数据工程师对 M1–M7 的答复与接入侧值格式 / `TxnRecord.ext` 草案（§4.6）。⑤ 超时上限 30 分钟与 label 保留期 3 天分开写清。⑥ `PendingCommit` 无 `label`、增 `expected_data_epoch`。⑦ VARCHAR 按 utf8mb4 字符计长；TxnManager 归 `ferrolap-catalog`；`ferrolap-load` 可依赖 datafusion、禁止依赖 `ferrolap-query` |
 | **r6** | **2026-11-13 23:26** | 写入项目经理 2026-11-13 23:20 直接拍板的条目，并与存储现行 **r3.10** 对齐（r5 当时以 r3.7 为准；r3.8 写入 HSAP 排期，r3.9 关闭唯一索引根与 `PkIndexV0`，r3.10 将阶段 1 `UNIQUE KEY` 映射到同一套主键实现。导入提交接口与内存规则相对 r3.7 无变化，只改现行引用）。① P-13：`TxnManager` 归 `ferrolap-catalog`、由元数据工程师负责，项目经理直接确认，删除「架构师转达、待复核」。② P-2：阶段 1 不另做异步批量作业 / Broker Load 式队列，对象存储批量导入即同步 `INSERT ... SELECT FROM FILES()`；服务端攒批仍在阶段 1，但不是异步作业 API。③ P-5：`FILES()` 从 MVP 起支持 JSON/NDJSON；Stream Load 不做 Parquet。④ P-9：M6 性能门槛先不采纳为已定指标，继续标「提议、待确认」。⑤ P-10 / A-10：阶段 1 以 StarRocks 事务接口为准；Doris `two_phase_commit` 能做成同一套 TxnManager 薄封装则同期做，否则先做完 StarRocks 再报告；`prepared_deadline` 为 prepare 时刻加剩余 `txn_timeout`，且不超过从 begin 起算的 30m；超时 PREPARED 由 `reap_expired` 回滚。⑥ P-11：MVP 只做列名映射，表达式与 `where` 放阶段 1。⑦ P-12：Iceberg 增量导入不进阶段 0/1/2 必达范围。⑧ U1/U2/U3/U7/U9 已定。⑨ A-11：架构师 2026-11-13 拍板、项目经理转达（`max_concurrent_loads` 在 `[server]`，默认 16 等，见 §1.9）。⑩ 拟提交路径 `docs/design/data-ingestion.md`（本文不自行提交或开 PR）。存储 HSAP 为必做，导入侧不预先发明 UPSERT/DELETE API |
 | **r6.1** | **2026-11-13 23:31** | 依据改为总体方案**草案 v5**（`docs/design/phase1-standalone-mvp.md`，已核对状态行为 v5）；不再把仓库 main 上的 MVP v2 当权威，去掉【v3 草稿】及「正在合并 v3 / 工作稿可能落后」。文中「MVP §x」改指 v5 对应章节（章节号相对 v2/v3 未变）。存储现行引用改为 **r3.11**（r6 当时为 r3.10；r3.11 补充 TableSummary / ADMIN COMPACT / `prepared_deadline`、Unique 冲突 1062 / 23000 与点查可见性，导入提交接口与内存规则无变化）。Unique/PK 导入通道已定：不必另发明 HTTP API；阶段 0 对 Unique/PK 表的 Stream Load / INSERT / FILES 写入报 `Unsupported`；阶段 1 走与 SQL 相同的全行按键 UPSERT（冲突 1062 / 23000） |
 | **r6.2** | **2026-11-20 16:57**（随 PR #7 合入 main） | 按架构师决策 A（元数据 r2.6、存储 r3.13）：§4.6.2 值的外层约定由「1 字节格式版本 + protobuf（prost）」改为紧凑 JSON + `format_version` 首字段；`LabelRecord` 为 `{ format_version, txn_id }`；§4.6.3 的 `LoadTxnExt` 与接入自有 `l/*`、`c/stage/` 值同样改用该约定；正文存储引用统一为 r3.13。r6.1 及以前的修订记录保持原样 |
@@ -137,7 +137,7 @@
 | AR-2 表达式求值 | 复用 DataFusion：`columns` 的 `c=expr` 和 `where` 用 `ferrolap-sql`（MySQL 方言）解析，转成 DataFusion `Expr`，再编译为 `PhysicalExpr`，在 `RecordBatch` 上做投影和过滤；**必须与查询共用同一个函数注册表和类型转换规则，不自写求值器**。`ferrolap-load` 可以依赖 datafusion。strict_mode=false 时类型转换失败按 Doris 口径处理 | §2.2、§5.2、§7.4、§8.2 |
 | AR-3 凭证 | 凭证作为 catalog 中的 **Secret** 对象存入 `MetaStore`，信封加密：每个 Secret 用 AES-256-GCM 加密，主密钥经 `[security] master_key_file` 或环境变量提供，后续可接 KMS；`SHOW` 和日志一律脱敏；证书存成 Secret 或只引用本地路径；优先支持不落盘方式（AWS 默认凭证链、IAM role）。**MVP 只写设计、预留接口，阶段 1 做 `FILES()` 读 S3 时落地** | §9.3、§10.1、§11.6 |
 | AR-4 多表原子导入 | 进路线图，**阶段 2，可选**。单机上用一个带 `Expect` 的提交批次同时更新多个表头；集群上取决于 openraft 状态机是否支持多 key 条件写。**MVP 只支持单表提交，但 `PendingCommit` 不要假设单表** | §3.7、§4.2、S13 |
-| AR-5 提交批次形式 | 沿用带 `Expect` 的批量写，**附带写入放进同一原子批次，不另开提交接口**。存储 r3 以类型化的 `CommitExtras{expects, writes}` 作为调用方入口，由 Committer 并入同一个 `write_batch`（同一 redb 写事务），与本意见一致（S1 已退结）。键空间见 §4.6（M2 已定） | §4.1、§4.2、§4.6 |
+| AR-5 提交批次形式 | 沿用带 `Expect` 的批量写，**附带写入放进同一原子批次，不另开提交接口**。存储 r3 以类型化的 `CommitExtras{expects, writes}` 作为调用方入口，由 Committer 并入同一个 `write_batch`（M3 的 redb 实现使用同一写事务），与本意见一致（S1 已退结）。键空间见 §4.6（M2 已定） | §4.1、§4.2、§4.6 |
 
 ### 1.4 导入能力的阶段划分（r2）
 
@@ -167,7 +167,7 @@
 
 | 里程碑 | 交付物 | 验收 | 对应 |
 | --- | --- | --- | --- |
-| **I0 事务骨架** | 调用 `TxnManager`（trait 在 `ferrolap-catalog::txn`，由元数据工程师负责，P-13 已由项目经理直接确认）：`begin` 预占 label、`commit_extras`、`abort`、`recover_on_startup`（只清 PREPARE）、`reap_expired`；2PC 预留 PREPARED 状态和 `prepare(&TxnHandle)` 占位方法（默认返回 `Unsupported`，PM-2 / S5） | 内存 `MetaStore` 上：“VISIBLE ⇔ 数据可见”；同 label 并发在 begin 即只成功一次；ABORTED 的 label 可复用；启动后 PREPARE 被清理、PREPARED 保留 | M1~M3 |
+| **I0 事务骨架** | 调用 `TxnManager`（trait 在 `ferrolap-catalog`，由元数据工程师负责，P-13 已由项目经理直接确认）：`begin` 预占 label、`commit_extras`、`abort`、`recover_on_startup`（只清 PREPARE）、`reap_expired`；2PC 预留 PREPARED 状态和 `prepare(&TxnHandle)` 占位方法（默认返回 `Unsupported`，PM-2 / S5） | 内存 `MetaStore` 上：“VISIBLE ⇔ 数据可见”；同 label 并发在 begin 即只成功一次；ABORTED 的 label 可复用；启动后 PREPARE 被清理、PREPARED 保留 | M1~M3 |
 | **I1 INSERT 事务化** | INSERT `DataSink` 走 `TxnManager`（O10） | INSERT 原子可见；失败语句不留可见数据 | M2 / M4 |
 | **I2 解码与转换层** | CSV（含 `enclose`/`escape`）/ JSON（含 `strip_outer_array`、`read_json_by_line`）流式解码；**MVP 只做列名映射**（P-11）；与查询共用的类型转换（AR-2）；`strict_mode`（默认 false）与 `max_filter_ratio`（中途超限提前失败，U3）；错误行收集（前 N 条） | 解码器单元 / 模糊测试；strict_mode 两种取值的转换矩阵测试（§8.2） | M4 前后，可与 M5 并行 |
 | **I3 Stream Load** | `PUT /api/{db}/{table}/_stream_load`、Basic 认证、header 子集（CSV/JSON，**不做 Parquet**，P-5）、`Expect: 100-continue`、流式请求体、兼容响应；超时默认 10m、上限 30m 截断 + 警告（PM-4；警告用 `Message` 追加并加 `Warnings`，U9）；未知 header 忽略并警告（U2）；`max_concurrent_loads`（A-11，§5.5）；内存配额见 §4.5；**最小版 ErrorURL**（PM-3）；`/api/transaction/*` 与 `two_phase_commit` 路由预留（返回 `Unsupported`） | MVP M6 Stream Load 全部条目；超时截断与警告；并发超限返回 `ResourceExhausted` | **M6** |
@@ -198,7 +198,7 @@
 
 ### 1.8 元数据工程师 2026-11-13（M1–M7 已定）
 
-M1–M7 的结论与接入侧值格式、`TxnRecord.ext` 草案见 **§4.6**。归属与接口：`TxnManager` 在 `ferrolap-catalog::txn`（P-13 已由项目经理直接确认，与 AC-5 一致）。
+M1–M7 的结论与接入侧值格式、`TxnRecord.ext` 草案见 **§4.6**。归属与接口：`TxnManager` 在 `ferrolap-catalog`（P-13 已由项目经理直接确认，与 AC-5 一致）。
 
 ### 1.9 项目经理 2026-11-13 23:20 确认（由 §16.4 待决移入）及 A-11
 
@@ -260,7 +260,7 @@ U4、U5（DECIMAL 余项）、U6、U10 仍待实现或与 SQL / 产品对齐，�
 MVP §3.2 已有：`ferrolap-http`（health、metrics、Stream Load）；`ferrolap-query`（INSERT `DataSink`、`FILES()`）；`ferrolap-session`（会话、`QueryEngine`、后台任务框架）。
 
 - **【已定·项目经理 2026-11-13 决定】`ferrolap-load` 独立成 crate**：导入执行（解码、列映射与类型转换、错误行收集、统计、Stream Load / FILES / Routine Load 调度、COPY INTO 执行器）。
-- **【已定·项目经理 2026-11-13 确认】+【已定·元数据 2026-11-13】**：`TxnManager` trait、`TxnRecord` 与 txn/label 键编码放在 **`ferrolap-catalog::txn`**，由分布式元数据工程师负责（P-13，项目经理直接确认）。`ferrolap-load` **调用**它，不拥有其定义。
+- **【已定·项目经理 2026-11-13 确认】+【已定·元数据 2026-11-13】**：`TxnManager` trait、`TxnRecord` 与 txn/label 键编码放在 **`ferrolap-catalog`**，由分布式元数据工程师负责（P-13，项目经理直接确认）。`ferrolap-load` **调用**它，不拥有其定义。外部 crate 使用根级重导出，例如 `use ferrolap_catalog::{BeginTxn, TxnConflict, TxnManager};`。
 - **【已定·架构师 2026-11-13 确认】依赖方向**：允许 `ferrolap-load` 依赖 datafusion；**禁止** `ferrolap-load` 依赖 `ferrolap-query`（CI 加一条检查），避免环。允许 `ferrolap-query` 依赖 `ferrolap-load`（例如 INSERT）。表达式求值不经 query 转一圈：由调用方注入和查询同一份 `FunctionRegistry` / `SessionState`，load 自己把 `c=expr` 和 `where` 编成 `PhysicalExpr`。总体方案 v5 已按此改写依赖方向（不再要求只有 query 与 storage-columnar 直接接触 DataFusion）。依赖方向图与 CI 第 3 步加入 `ferrolap-load`、`ferrolap-load-kafka`。
 - `ferrolap-http` 只做 HTTP 适配，调用 `ferrolap-load`。
 - `ferrolap-query` 的 INSERT `DataSink` / `FILES()` 调用 `ferrolap-load` 的事务路径（`TxnManager` 在 catalog），不直接调用 `Committer`。
@@ -276,7 +276,7 @@ MVP §3.2 已有：`ferrolap-http`（health、metrics、Stream Load）；`ferrol
 | --- | --- | --- |
 | **TxnId** | 单调递增，由 `MetaStore::next_id` 分配 | redb `id_alloc` |
 | **Label** | 用户指定或自动生成的导入名，**数据库内**唯一；同一 label 只能成功提交一次。**begin 时预占**（存储 r3 / S2） | redb `labels` |
-| **事务记录** | `TxnRecord` 是 catalog 内部线格式（元数据 §3.6.2）；`TxnManager::get` / `by_label` 返回 `Option<TxnInfo>`。GC 用 `oldest_active_start()` 读取开始时间下界（存储 §3.6.3、§5.8） | redb `txns` |
+| **事务记录** | `TxnRecord` 是 catalog 内部线格式（元数据 §3.6.2）；`TxnManager::get` / `by_label` 返回 `Result<Option<TxnInfo>>`。GC 用 `oldest_active_start()` 读取开始时间下界（存储 §3.6.3、§5.8） | redb `txns` |
 | **来源进度**（阶段 1+） | Routine Load：`(job_id, Kafka 分区) → next_offset`；COPY INTO（阶段 2）：已加载文件清单 | redb，与表头同一提交批次 |
 
 label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用。保留期“3 天”【已定，MVP §7.2】。
@@ -312,7 +312,7 @@ label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用�
 | label 存在且对应事务为 PREPARE | begin 拒绝 | `Label Already Exists`，`ExistingJobStatus = "RUNNING"` |
 | label 存在且对应事务为 PREPARED（阶段 1） | begin 拒绝 | `Label Already Exists`，`ExistingJobStatus` 的文案【建议】为 `"PREPARED"` |
 | label 存在且对应事务为 VISIBLE | begin 拒绝 | `Label Already Exists`，`ExistingJobStatus = "FINISHED"` |
-| 提交时 `PreconditionFailed{key = labels[...]}` | 仅当 label 记录被外部改写时出现（例如被 `reap_expired` 置为 ABORTED 后又被新请求复用）；本事务 abort | 映射为 `Label Already Exists` 或 `Fail`（r3 §5.5） |
+| 提交时 label 条件失败 | 先调用 `classify_conflict(&h, &key, actual.as_ref())`，按 §4.6.1 处理 | 重放成功、`Label Already Exists` 或 `Fail` |
 | 未指定 label | 自动生成，格式为 **`ferrolap_` + UUIDv7**（U1，**【已定·项目经理 2026-11-13 决定】**）；同样预占并写入 `labels`，便于 `SHOW LOAD` | `Label` 返回生成值 |
 
 - **响应丢失后重试**：提交批次已生效但响应没送达时，客户端用同一 label 重试，begin 发现该 label 已指向 VISIBLE 事务，得到 `Label Already Exists` + `FINISHED`，从而知道已导入。前提是 label 与表头在同一个提交批次中把 txn 改为 VISIBLE。
@@ -326,7 +326,7 @@ label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用�
 1. `begin` 预占 label、写入 PREPARE；
 2. `writer` 为 async，打开时预检文件数；同一 txn 可开多个 writer，`finish` 后合并为 `Append{manifests}`；
 3. 提交用 `Committer.commit(table, pending, TxnManager.commit_extras(&h) ⊕ 来源进度)`；
-4. 成功则 `on_committed`；失败（含 `Conflict`、`PreconditionFailed`、`TableNotFound`、`SchemaChanged`、提交前文件缺失）则 `abort`，不重试提交。
+4. coordinator 在新提交成功后调用 `on_committed`；txn/label 条件失败时先按 §4.6.1 分类，`AlreadyVisible` 视为重放成功，其余失败执行 `abort`。
 
 ### 3.5 超时、取消与 GC
 
@@ -347,7 +347,7 @@ label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用�
 3. 被中止事务写出的文件未被 Snapshot 引用，由 GC 回收。
 4. 启动时同时检查 `orphan_grace_period` 与各超时上限的关系，不满足拒绝启动。
 
-归属：方法在 `TxnManager` 上；trait 放在 `ferrolap-catalog::txn`，由元数据工程师负责（**【已定·项目经理 2026-11-13 确认】**，P-13；**【已定·元数据 2026-11-13】**）。
+归属：方法在 `TxnManager` 上；trait 放在 `ferrolap-catalog`，由元数据工程师负责（**【已定·项目经理 2026-11-13 确认】**，P-13；**【已定·元数据 2026-11-13】**）。
 
 ### 3.7 并发与多表
 
@@ -387,7 +387,7 @@ pub struct PendingCommit {
     pub stats: WriteStats,              // rows / bytes / files（S9）
 }
 // r3 起删去 `label` 字段——label 由 TxnManager 经 CommitExtras 写入（S2）。
-// 实现 Serialize/Deserialize（只含 ID、版本号、epoch 和已持久化的 Manifest 引用），
+// 实现 Serialize/Deserialize（只含 ID、版本号、epoch 和已写入的 Manifest 引用），
 // 为 2PC（PREPARED）预留；阶段 0 不持久化（S5）。
 
 pub struct WriteStats { pub rows: u64, pub bytes: u64, pub files: u32 }
@@ -399,7 +399,7 @@ pub enum CommitOp {
 }
 
 /// 调用方随提交一起原子写入的附加元数据（S1）。
-/// Committer 把它与表头的 Expect/Put 合成一个 MetaStore::write_batch，即同一个 redb 写事务。
+/// Committer 把它与表头的 Expect/Put 合成一个 MetaStore::write_batch。M3 的 redb 实现使用同一写事务。
 /// 这不是另一条提交路径，与架构师 AR-5「附带写入放进同一原子批次、不另开提交接口」一致。
 #[derive(Default)]
 pub struct CommitExtras {
@@ -443,7 +443,7 @@ pub struct WriteOptions {
 pub enum WriteSource { Insert, StreamLoad, Files, Copy, RoutineLoad, Compaction, ManifestMerge }
 ```
 
-合并多个 `PendingCommit`（S11）：要求 `txn`、`expected_schema_version`、`expected_data_epoch` 相同，`base_version` 取最小值（Append 不靠它做冲突判断，只用于诊断）。`commit` 按值消费 `PendingCommit`，返回 `Conflict` / `PreconditionFailed` / `Err` 后不得再次提交同一份 pending，应 `TxnManager.abort`。
+合并多个 `PendingCommit`（S11）：要求 `txn`、`expected_schema_version`、`expected_data_epoch` 相同，`base_version` 取最小值（Append 不靠它做冲突判断，只用于诊断）。`commit` 按值消费 `PendingCommit`，返回 `Conflict` / `PreconditionFailed` / `Err` 后不得再次提交同一份 pending；按 §4.6.1 处理重放和 abort。
 
 **与架构师 AR-4 的关系**：r3 的 `commit(table, pending, extras)` 仍以单表为参数；`PendingCommit` 也不含 `table`。`TxnManager::BeginTxn` 已有 `tables: Vec<TableId>`，为阶段 2 可选的多表原子导入留了事务侧入口。多表一次提交的 `commit_many` 与 `PendingCommit` 是否带表列表，仍按 AR-4 在阶段 2 评估（§16.4）。
 
@@ -451,11 +451,11 @@ pub enum WriteSource { Insert, StreamLoad, Files, Copy, RoutineLoad, Compaction,
 
 较早的总体方案草稿与存储 r2 都引用了 `TxnManager` 但未定义。存储 r3 起给出了 trait 草案：
 
-- **【已定·项目经理 2026-11-13 确认】+【已定·元数据 2026-11-13】**：trait、`TxnRecord`、txn/label 键编码放在 **`ferrolap-catalog::txn`**，由分布式元数据工程师负责（P-13，项目经理直接确认）；默认实现只依赖 `MetaStore`，阶段 1 换 openraft 时不必改调用方。导入层是 label 语义的需求方；存储是 GC 保护与维护任务事务的需求方。
+- **【已定·项目经理 2026-11-13 确认】+【已定·元数据 2026-11-13】**：trait、`TxnRecord`、txn/label 键编码放在 **`ferrolap-catalog`**，由分布式元数据工程师负责（P-13，项目经理直接确认）；默认实现只依赖 `MetaStore`，阶段 1 换 openraft 时不必改调用方。导入层是 label 语义的需求方；存储是 GC 保护与维护任务事务的需求方。
 - `ferrolap-load` 仍然是导入执行 crate（PM-6），调用 `TxnManager`，不拥有其定义。接口在存储 r3.15 `begin` / `commit_extras` / `on_committed` / `abort` / `oldest_active_start` / `prepared_manifests` / `recover_on_startup` / `reap_expired` 之外，元数据还保留 `get` / `by_label` / `classify_conflict`（M5）。
 
 ```rust
-// ferrolap-catalog::txn（签名摘录，省略默认方法体）
+// ferrolap-catalog（签名摘录，省略默认方法体）
 #[async_trait]
 pub trait TxnManager: Send + Sync {
     /// 分配 TxnId，同批登记 PREPARE 记录和 x/run/ 索引。
@@ -500,7 +500,7 @@ pub struct BeginTxn {
 }
 ```
 
-`Committer` **不依赖** `TxnManager`，只接收 `CommitExtras`。导入层的调用顺序：
+`Committer` **不依赖** `TxnManager`，只接收 `CommitExtras`。coordinator 的调用顺序：
 
 ```text
 h = TxnManager.begin(req).await?
@@ -508,7 +508,11 @@ h = TxnManager.begin(req).await?
 extras = TxnManager.commit_extras(&h)  ⊕  调用方追加的来源进度（Kafka offset、COPY 文件清单等）
 outcome = Committer.commit(table, pending, extras).await
   Ok(Committed(result)) → TxnManager.on_committed(h, &CommittedVersion::from(&result))
-  Ok(PreconditionFailed { .. }) / Err → TxnManager.abort(h, reason).await   # 文件交给 GC
+  Ok(PreconditionFailed { key, actual })（txn/label 键）
+    → TxnManager.classify_conflict(&h, &key, actual.as_ref())
+        AlreadyVisible → 重放成功
+        Aborted / LabelTaken / Unclassified → TxnManager.abort(h, reason).await（响应见 §4.6.1）
+  其他 Ok(PreconditionFailed { .. }) / Err → TxnManager.abort(h, reason).await   # 文件交给 GC
 ```
 
 `extras` 不得写存储保留前缀（`table_head/`、catalog 对象），项数 ≤ `meta_batch_max_ops`（初始值 1024），否则 `Internal`（r3 §5.5 第 0 步、§3.6.2）。
@@ -516,7 +520,7 @@ outcome = Committer.commit(table, pending, extras).await
 ### 4.3 提交批次（存储 r3.15 §5.5，导入层视角）
 
 ```text
-TxnManager.begin(BeginTxn{ db, tables, kind, label, timeout, ext }).await
+h = TxnManager.begin(BeginTxn{ db, tables, kind, label, timeout, ext }).await?
   ├─ 准入：max_concurrent_loads 超限 → ResourceExhausted（不排队，AR-1）
   └─ 同批：Put(txns[txn] = PREPARE)，带 label 时 Expect(label 不存在或指向 ABORTED) + Put(labels[db,label] = txn)
 TableHandle.writer(txn, WriteOptions{ expected_schema_version, source, memory_quota, deadline }).await
@@ -539,13 +543,17 @@ Committer.commit(table, pending, TxnManager.commit_extras(&h) ⊕ 来源进度)
         Put(table_head[t] = (v+1, path')),
         extras.expects...,    # Expect(txns[txn] == PREPARE 字节)、Expect(labels[db,label] == txn)、来源进度
         extras.writes...      # Put(txns[txn] = VISIBLE)、来源进度写入
-     ])                                              ← 提交点（同一 redb 写事务）
+     ])                                              ← 原子提交点（M1 内存批次；M3 redb 使用同一写事务）
   5. Conflict{key == table_head} → 存储内部重试（不重写数据文件和 Manifest）；
      超过 commit_max_retries → Err(Conflict)
      其他 key → Ok(PreconditionFailed{key, actual})，不重试
   6. 发布新版本；返回 Ok(Committed(CommitResult))
-导入层：Committed(result) → TxnManager.on_committed(h, &CommittedVersion::from(&result))，再用 result 填响应（含 CommitAndPublishTimeMs）；
-        Conflict / PreconditionFailed / Err → abort，映射为 Fail 或 Label Already Exists
+coordinator：
+  Committed(result) → TxnManager.on_committed(h, &CommittedVersion::from(&result))，再用 result 填响应（含 CommitAndPublishTimeMs）
+  PreconditionFailed{key, actual}（txn/label 键）→ TxnManager.classify_conflict(&h, &key, actual.as_ref())
+    AlreadyVisible → 重放成功
+    Aborted / LabelTaken / Unclassified → abort，按 §4.6.1 映射响应
+  其他 PreconditionFailed / Err（含 Conflict）→ abort，返回 Fail
 ```
 
 与较早草稿曾写的「`Expect(label 不存在)`」的差别：label 在 `begin` 预占，提交时检查 `Expect(x/lbl/{db}/{label} == txn)` 与 `Expect(x/txn/{id} == PREPARE 原始字节)`。该改动已写入总体方案草案 v5。键名见 §4.6。
@@ -554,8 +562,8 @@ Committer.commit(table, pending, TxnManager.commit_extras(&h) ⊕ 来源进度)
 
 | # | 结论（存储 r3 / 2026-11-13） | 仍待确认 |
 | --- | --- | --- |
-| **S1** | 接受。`commit(table, pending, extras: CommitExtras{expects, writes})`，与表头更新在同一个 redb 写事务。附加条件失败返回 `Ok(PreconditionFailed{key, actual})`，不进表头重试。extras 不能写存储保留键，项数 ≤ `meta_batch_max_ops` = 1024 | 无。与 AR-5「同一批次、不另开提交接口」一致；键空间见 §4.6（M2 已定） |
-| **S2** | Committer 只管表头。txn/label 的键由 `TxnManager` 统一定义（`ferrolap-catalog::txn`，已定）。导入层调用 `commit_extras(h)` 再追加 offset、COPY 文件等。label 在 begin 时预占，提交时 `Expect(x/lbl==txn)` + `Expect(x/txn==PREPARE)` | 归属已定（P-13，项目经理直接确认） |
+| **S1** | 接受。`commit(table, pending, extras: CommitExtras{expects, writes})`，与表头更新在同一原子批次，M3 的 redb 实现使用同一写事务。附加条件失败返回 `Ok(PreconditionFailed{key, actual})`，不进表头重试。extras 不能写存储保留键，项数 ≤ `meta_batch_max_ops` = 1024 | 无。与 AR-5「同一批次、不另开提交接口」一致；键空间见 §4.6（M2 已定） |
+| **S2** | Committer 只管表头。txn/label 的键由 `TxnManager` 统一定义（`ferrolap-catalog`，已定）。导入层调用 `commit_extras(&h)` 再追加 offset、COPY 文件等。label 在 begin 时预占，提交时 `Expect(x/lbl==txn)` + `Expect(x/txn==PREPARE)` | 归属已定（P-13，项目经理直接确认） |
 | **S3** | 同意。导入层（INSERT 由 `DataSink` 负责）转成严格符合 schema 的 batch 并统计过滤行。VARCHAR(n)、DECIMAL 范围、NOT NULL 都由导入层检查，检查函数放 `ferrolap-types`（sql / storage / load 共用）。存储只断言 schema 逐字段相等、非空列没有 null，不满足就整批报 `Internal` | **VARCHAR 按 utf8mb4 字符计长（最多 4n 字节）已定**（架构师确认，存储 r3.2 起一致） |
 | **S4** | 配置名与语义见 §4.5（已与存储 r3.15 对齐，含 Routine Load 计入 30%） | 无 |
 | **S5** | `PendingCommit` 可序列化，阶段 0 不持久化。2PC 用单独的 PREPARED 状态，重启不清理；启动时只把 PREPARE 置为 ABORTED | 无（与 PM-2「MVP 预留、阶段 1 实现」一致） |
@@ -603,7 +611,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(&h) ⊕ 来源进度)
 write_batch([
   // 1. 表头：Committer 只写这两项（键由 MetaKeys 提供；Expect 用读到的原始字节）
   Expect(t/head/{t} == 原始字节),  Put(t/head/{t} = 新 TableHead，含 data_epoch),
-  // 2. 事务 / label：TxnManager::commit_extras(h)
+  // 2. 事务 / label：TxnManager::commit_extras(&h)
   Expect(x/lbl/{db}/{label} == txn)（若有 label）,
   Expect(x/txn/{id} == PREPARE 原始字节),
   Put(x/txn/{id} = VISIBLE{...}),  Delete(x/run/..),  Put(x/exp/..),
@@ -612,7 +620,16 @@ write_batch([
 ])
 ```
 
-`Conflict` / 失败按 key 区分：表头冲突（其他 Append 的版本变化）由 Committer 内部 rebase 重试；`data_epoch` 已变（TRUNCATE）或表头不存在（DROP）不进该重试，分别返回 `Conflict` / `TableNotFound`。附加条件失败（txn/label 或 extras）→ `Ok(PreconditionFailed{key, actual})`，不进表头重试。**导入层按 S8 对上述失败都不在服务端重试**：abort 后让客户端用同一 label 重试。导入层用 `TxnManager::classify_conflict` 判定 txn/label 冲突是「已 VISIBLE（重放成功）」、「已 ABORTED」还是「label 已被他人复用」。
+`Conflict` / 失败按 key 区分：表头冲突（其他 Append 的版本变化）由 Committer 内部 rebase 重试；`data_epoch` 已变（TRUNCATE）或表头不存在（DROP）不进该重试，分别返回 `Conflict` / `TableNotFound`。附加条件失败（txn/label 或 extras）→ `Ok(PreconditionFailed{key, actual})`，不进表头重试。coordinator 对 txn/label 条件失败先调用 `classify_conflict(&h, &key, actual.as_ref())`：
+
+| 分类 | 处理 |
+| --- | --- |
+| `AlreadyVisible` | 返回重放成功，跳过 abort 和 `on_committed` |
+| `Aborted` | 调用 `abort`，返回 `Fail` |
+| `LabelTaken` | 调用 `abort`，返回 `Label Already Exists` |
+| `Unclassified` | 调用 `abort`，返回 `Fail` |
+
+其他附加条件失败和提交错误也调用 `abort` 并返回 `Fail`。按 S8，服务端不重试提交；客户端可用同一 label 重新 begin，仍受 §3.3 的预占规则约束。coordinator 仅在新提交成功后调用 `on_committed`。
 
 #### 4.6.2 键前缀（M2，摘自元数据 §1.8）
 
@@ -677,7 +694,7 @@ LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `
 
 - **保留期**：label 与带 label 的事务记录默认 **3 天**。3 天只指保留期，**不是**导入超时（超时上限是 30 分钟，见 §3.5）。由元数据后台按 `x/exp/` 扫描清理，不用 KV TTL，也不由接入层清理。ABORTED 的 label **立即可复用**，记录仍保留 3 天供 `SHOW LOAD`。清理时若 `x/lbl` 已指向新事务，则不动该 label。清理分批、限速。无 label 的事务（INSERT、维护任务）建议保留 1 小时。
 - **TxnId**：`next_id(IdSequence::Txn)` 分配；唯一、永不复用；分配顺序严格递增，允许空洞。**不得用 TxnId 大小推断先后**，先后以表 `version` 和事务记录的时间字段为准。
-- **TxnManager** 归 `ferrolap-catalog::txn`，由元数据负责。默认实现只依赖 `MetaStore`，阶段 1 换 openraft 不用改调用方。接口向存储 r3.15 §3.6.3 对齐（`begin` / `commit_extras` / `on_committed` / `abort` / `oldest_active_start` / `prepared_manifests` / `recover_on_startup` / `reap_expired`），并保留 `get` / `by_label` / `classify_conflict`，供 `SHOW LOAD` 和重试判定。`get` / `by_label` 返回 `Result<Option<TxnInfo>>`，接入层从 `TxnInfo.ext` 读取原始字节，线格式 `TxnRecord` 由 catalog 内部处理（元数据 §3.6.3）。label 规则按本文 §3.1 / §3.3；响应映射由接入层负责。
+- **TxnManager** 归 `ferrolap-catalog`，由元数据负责。默认实现只依赖 `MetaStore`，阶段 1 换 openraft 不用改调用方。接口向存储 r3.15 §3.6.3 对齐（`begin` / `commit_extras` / `on_committed` / `abort` / `oldest_active_start` / `prepared_manifests` / `recover_on_startup` / `reap_expired`），并保留 `get` / `by_label` / `classify_conflict`，供 `SHOW LOAD` 和重试判定。`get` / `by_label` 返回 `Result<Option<TxnInfo>>`，接入层从 `TxnInfo.ext` 读取原始字节，线格式 `TxnRecord` 由 catalog 内部处理（元数据 §3.6.3）。label 规则按本文 §3.1 / §3.3；响应映射由接入层负责。
 
 #### 4.6.5 批次大小上限（M6）
 
@@ -769,17 +786,22 @@ MVP §7.2 已定字段：`TxnId`、`Label`、`Status`、`Message`、`NumberTotal
 axum handler
  1. Basic 认证 → Principal；解析 db/table → catalog 查表（不存在 → Fail）
  2. 解析 header → LoadOptions（timeout 截断并记警告；未知/不支持的 header 见 §5.2）
- 3. TxnManager.begin(BeginTxn{ kind=StreamLoad, label, timeout, tables=[t] })
-      ← 并发超限（ResourceExhausted）、label 已被占用（Label Already Exists）在这里返回
+ 3. TxnManager.begin(BeginTxn{ db, tables: vec![t], kind: TxnKind::StreamLoad, label, timeout, ext }).await
+      → Ok(h)：继续处理请求体
+      → Err(e)：直接返回对应响应（如 ResourceExhausted、Label Already Exists）
  4. 若带 Expect: 100-continue，此时才发送 100 Continue
  5. 请求体 Stream<Bytes> → 解码器 → 类型转换（strict_mode）→ RecordBatch + 错误行
       在 CPU 运行时解码；IO 运行时只搬字节；有界通道形成背压；default 调度组（AR-1）
- 6. TableHandle.writer(txn, WriteOptions{ source=StreamLoad, memory_quota, deadline, ... }).await
+ 6. TableHandle.writer(h.txn(), WriteOptions{ source=StreamLoad, memory_quota, deadline, ... }).await
       → TableWriter.write(batch)*（内存不够则 flush 后 await，S4）；累计 LoadBytes / 行数；超过 stream_load_max_bytes → Fail
  7. 请求体结束 → finish()（可合并多个 writer，S11）→ 检查 max_filter_ratio
       → Committer.commit(table, pending, TxnManager.commit_extras(&h))（§4.3）
- 8. 构造响应 JSON（用 CommitResult.commit_time 等；含警告）；更新指标；写导入历史（§14.2）；保存前 N 条错误行（§8.5）
-任何一步失败（含 commit 返回 Conflict / PreconditionFailed）→ TxnManager.abort(h, reason).await，返回 Fail（S8）
+      → 新提交成功：coordinator 调用 TxnManager.on_committed(h, &CommittedVersion::from(&result))
+      → txn/label 条件失败：先调用 TxnManager.classify_conflict(&h, &key, actual.as_ref())
+           AlreadyVisible → 重放成功
+           Aborted / LabelTaken / Unclassified → TxnManager.abort(h, reason).await，按 §4.6.1 映射响应
+ 8. 构造响应 JSON（新提交使用 CommitResult.commit_time 等；含警告）；更新指标；写导入历史（§14.2）；保存前 N 条错误行（§8.5）
+取得 h 后，写入、校验或提交的其他失败 → TxnManager.abort(h, reason).await，返回 Fail（S8）
 ```
 
 ### 5.5 资源、准入与安全【已定·架构师 2026-11-13 意见】
@@ -813,8 +835,9 @@ axum handler
 
 ### 6.1 INSERT
 
-- `INSERT INTO t [(cols)] VALUES ... / SELECT ...`【已定，MVP §7.1】，由 `ferrolap-query` 的 INSERT `DataSink` 实现；存储 r2 §9.6 O10 建议 `DataSink` 内部持有 `TableWriter`。
-- 【建议】`DataSink` 调用 `TxnManager`：`begin(BeginTxn{ db, tables, kind=Insert, label=None, timeout=query_timeout, ext })` → `writer(...).await` → `finish` → `Committer.commit(..., TxnManager.commit_extras(&h))`，使 INSERT 也有 TxnId、出现在导入历史和指标中、受 GC 的 PREPARE 保护、计入 `max_concurrent_loads`（A-11：`INSERT ... SELECT` / `INSERT ... FILES()` 同时占用一个查询名额和一个导入名额；`INSERT ... VALUES` 只占导入名额）。类型转换与 NOT NULL / VARCHAR / DECIMAL 检查由 `DataSink` 负责，建议函数放 `ferrolap-types`（S3）。
+- `INSERT INTO t [(cols)] VALUES ... / SELECT ...`【已定，MVP §7.1】，由 `ferrolap-query` 的 INSERT `DataSink` 实现；按存储 §9.6 O10，`DataSink` 内部持有 `TableWriter`。
+- **事务边界（O10，已定）**：会话中的 coordinator 在语句开始时调用 `TxnManager::begin`，把 `TxnHandle` 和 `WriteOptions` 交给 `DataSink`。`DataSink` 持有 `TableWriter`，成功时用 `finish` 交回 `PendingCommit`，写入失败时调用 `TableWriter::abort`，由 coordinator 调用 `TxnManager::abort`。语句结束时由 coordinator 调用 `Committer::commit`，传入 `TxnManager::commit_extras(&h)`，并按 §4.6.1 处理结果。
+- INSERT 也有 TxnId、出现在导入历史和指标中、受 GC 的 PREPARE 保护、计入 `max_concurrent_loads`（A-11：`INSERT ... SELECT` / `INSERT ... FILES()` 同时占用一个查询名额和一个导入名额；`INSERT ... VALUES` 只占导入名额）。类型转换与 NOT NULL / VARCHAR / DECIMAL 检查由 `DataSink` 负责，建议函数放 `ferrolap-types`（S3）。
 - INSERT 的严格性：【建议】`INSERT ... VALUES / SELECT` 遇类型转换失败整句失败（MySQL 语义），不受 Stream Load `strict_mode` 影响。Doris 的对应开关是会话变量 `enable_insert_strict`，`insert_max_filter_ratio` 只对 `INSERT INTO ... FROM S3/HDFS/LOCAL()` 生效（Doris 文档）。`INSERT ... FROM FILES()` 是否提供类似的会话变量【待与项目经理 / SQL 侧对齐，U10】。
 - MySQL 的 `BEGIN/COMMIT/ROLLBACK` 被接受但每条语句独立提交【已定，MVP §6.7】。
 - **`INSERT ... WITH LABEL`**【已定·项目经理 2026-11-13 决定，U7】**不进 MVP，阶段 1 再加**。
