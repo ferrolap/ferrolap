@@ -1,19 +1,20 @@
 # Ferrolap 查询引擎详细设计
 
-> **状态**：草案 v1.4.3。v1.4 已获架构师复审通过，v1.4.1 已补入复审中不阻断的建议。v1.4.2 将存储主引用改为 r3.12，并在 §9.8 写明：点查执行时绑定该语句的已提交 Snapshot（含本语句开始前本会话已成功提交的行），`TableReader::point_lookup` 使用已绑定快照、不得改绑，也不得使用早于本会话最近一次成功提交的过期快照。D1–D17 已定；基线为总体方案 **草案 v5** 与存储层详细设计 **r3.14**；与已冻结的 O1–O10 / S2–S12、元数据 QE-1～QE-12 对齐。接口形状不另造，查询引擎无独立 Unique 路径。
+> **状态**：草案 v1.4.4。v1.4 已获架构师复审通过，v1.4.1 已补入复审中不阻断的建议。v1.4.2 将存储主引用改为 r3.12，并在 §9.8 写明：点查执行时绑定该语句的已提交 Snapshot（含本语句开始前本会话已成功提交的行），`TableReader::point_lookup` 使用已绑定快照、不得改绑，也不得使用早于本会话最近一次成功提交的过期快照。D1–D17 已定；基线为总体方案 **草案 v5** 与存储层详细设计 **r3.15**；与已冻结的 O1–O10 / S2–S12、元数据 QE-1～QE-12 对齐。接口形状不另造，查询引擎无独立 Unique 路径。
 > **版本记录**：v1.4.3（2026-11-20）把正文和上游引用中的存储版本更新为 **r3.14**（先随决策 A 回写到 r3.13，再随架构师 M1 待决项结论同步到 r3.14，见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），点查 / 行存接口无变化，扫描接口只在 §9.3 的 `ScanRequest` 示意中补 `target_partitions`；上面 v1.4.2 的状态说明保持原样。存储 r3.14 的 `ScanRequest` 保留 `target_partitions`、去掉 `snapshot`，本文 §9.3 的 `ScanRequest` 示意已补 `target_partitions: usize`（快照由 `reader` 绑定，请求里不带 `snapshot`）。`projection` / `filters` / `bucket_filter` 的类型以及 `ScanPlan.files` 与存储 `file_groups` 的对应关系仍是查询侧的示意写法，尚未与存储 r3.14 §9.4 的公共类型逐项统一，留给查询引擎负责人在下一版处理。M1 的适配器以存储返回的 `file_groups`（每组对应一个 DataFusion 分区）为输入，`ScanPlan.files` 只是查询侧的示意。
+> **版本记录**：v1.4.4（2026-11-20，架构师决定）在 §3.4 补充 label 重复的 MySQL 错误映射。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
 > - [olap-architecture-comparison.md](../architecture/olap-architecture-comparison.md)（主参考，第 2、3、4、9、15 节）
 > - [phase1-standalone-mvp.md](./phase1-standalone-mvp.md)（以 2026-11-13 的总体方案 **草案 v5** 为准：§3.5 执行与调度、§5.3 表格式接口、§6.8 标识符规则、§9 里程碑、§10 决策记录）
-> - 《存储层详细设计》**r3.14**：`docs/design/storage-layer.md`（点查 / 行存接口已锁定；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；统计见 r3.6+ §8.6；§6.2 field id、§9 扫描接口及已冻结的 O1–O10 / S2–S12）
+> - 《存储层详细设计》**r3.15**：`docs/design/storage-layer.md`（点查 / 行存接口已锁定；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；统计见 r3.6+ §8.6；§6.2 field id、§9 扫描接口及已冻结的 O1–O10 / S2–S12）
 > - 《术语表》（已冻结）：`docs/glossary.md`
 > - 《分布式与元数据详细设计》：`docs/design/metadata.md`（§6、§11.1 的 QE-1～QE-12；与本文 §10.2 里程碑编号不是同一套）
 >
 > **核实说明**：文中 DataFusion 的 trait / 类型名均于 2026-11-13 对照 crates.io 上 **`datafusion` 55.2.0 及其子 crate 的源码**核实（下载 `.crate` 包后检索）。Databend 的 `Processor` / `Event` / 端口 API 对照 `databendlabs/databend` 主干 `src/query/pipeline/src/core/{processor,port}.rs` 核实。StarRocks、Doris 的会话变量名与默认值来自官方文档和已合入的 PR。D7 于 2026-11-13 对照 crates.io API、官方 README / 源码与许可证核实（见 §11.1）。标“**待核实**”的是没有找到一手来源的内容；标“建议”的是本文的判断。
 >
-> **不在本文范围**：存储格式与 Manifest 编码的实现细节（见存储层详细设计 r3.14）、协议编解码（phase1 §6）、分布式元数据实现（见其设计文档；与查询引擎的接口对齐见 §11.3）。
+> **不在本文范围**：存储格式与 Manifest 编码的实现细节（见存储层详细设计 r3.15）、协议编解码（phase1 §6）、分布式元数据实现（见其设计文档；与查询引擎的接口对齐见 §11.3）。
 
 ## 目录
 
@@ -217,6 +218,12 @@ PG 会话（阶段 3）用 `PgPolicy`：直接打开 `enable_ident_normalization
 - 类型名映射在 `TypePlanner`：`DATETIME` → `Timestamp(Microsecond, None)`，`STRING` → `Utf8`；`TINYINT(1)` 仍为 `Int8`，不当作布尔（与 Doris / StarRocks 一致，**建议**）。
 - 字符串：`ParserOptions.map_string_types_to_utf8view` 打开后得到 `Utf8View`（性能更好），协议层编码前需要 cast（phase1 §6.4 已规定）。已定：QE-1 用 TPC-H / ClickBench 对比后再定，倾向开启（D14）。
 - 运算语义差异逐条进兼容清单，例如：整数 `/` 在 MySQL 返回 DECIMAL，DataFusion 返回整数；字符串与数字比较的隐式转换；NULL 默认排序（MySQL 升序时 NULL 在前，可通过 `ParserOptions.default_null_ordering` 设置，能否完全表达**待核实**）。MVP 只处理 TPC-H / SSB / ClickBench 和常见 BI 探测会触发的差异，通过 `MySqlCoercionRule` 和 UDF 实现。
+
+label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, label, existing_txn, existing_state })`（`retryable=false`），协议层按 MVP §6.6 映射：
+
+| 逻辑错误 | MySQL errno | SQLSTATE | 消息 |
+| --- | --- | --- | --- |
+| AlreadyExists（Label） | 1105 | HY000 | `label '<label>' already used by txn <id> (<state>)` |
 
 ### 3.5 预处理语句（phase1 M7）
 
@@ -705,7 +712,7 @@ DataFusion 55.2 的现状（已核实：检索 `SpillManager` 的使用方和 ha
 
 ## 9. 与 ferrolap-storage-api 的接口
 
-> **基线**：phase1 **草案 v5** §5.3 与《存储层详细设计》**r3.14** §3.4 / §9 及点查 / 行存接口已经给出 `TableFormat` / `TableHandle::load_snapshot` / `TableReader::plan` / `TableReader::scan` / `TableHandle::point_lookup` 以及 `ScanPlan`、`PointLookup` / `RowStore` 等接口。本节与已冻结的 O1–O10 / S2–S12（写入存储 r3.2 §9.6，沿用至 r3.12）对齐，并按 D16 写入点查路径（§9.8）。仓库 `main`（4a2d2bb，PR #1 已合入）中只有文档，尚无任何 crate 代码。
+> **基线**：phase1 **草案 v5** §5.3 与《存储层详细设计》**r3.15** §3.4 / §9 及点查 / 行存接口已经给出 `TableFormat` / `TableHandle::load_snapshot` / `TableReader::plan` / `TableReader::scan` / `TableHandle::point_lookup` 以及 `ScanPlan`、`PointLookup` / `RowStore` 等接口。本节与已冻结的 O1–O10 / S2–S12（写入存储 r3.2 §9.6，沿用至 r3.12）对齐，并按 D16 写入点查路径（§9.8）。仓库 `main`（4a2d2bb，PR #1 已合入）中只有文档，尚无任何 crate 代码。
 
 ### 9.1 原则
 
@@ -745,7 +752,7 @@ pub struct ScanRequest {
     pub limit: Option<usize>,                   // 仅当没有残余谓词时才可截断文件列表（O9 / S10）
     pub aggregate: Option<AggPushdown>,         // §9.5
     pub bucket_filter: Option<BucketSet>,       // 分桶裁剪结果（§9.4），也可由存储层自己从 filters 推导
-    pub target_partitions: usize,               // 期望的并行度（存储 r3.14 §9.4；快照由 reader 绑定，请求里不带 snapshot）
+    pub target_partitions: usize,               // 期望的并行度（存储 r3.15 §9.4；快照由 reader 绑定，请求里不带 snapshot）
     pub runtime_filters: Vec<RuntimeFilterHandle>,  // 阶段 1
 }
 
@@ -879,7 +886,7 @@ impl TableProvider for FerrolapTable {
 
 HSAP（含行存点查）是必做能力，不再可选。排期以项目经理 2026-11-13 的决定为准：阶段 0 将与存储的点查接口升为正式接口并用替身锁住契约，**不交付生产点查路径**；阶段 1 必达 PointLookup 计划与执行，并同时支持按主键的 UPSERT / DELETE；阶段 2 再做行列混存下的计划选择。
 
-#### 接口（与存储 r3.14 已锁，不另造 trait）
+#### 接口（与存储 r3.15 已锁，不另造 trait）
 
 存储已给出如下签名，查询侧原样使用，不改 trait 名、不自撰一套接口：
 
@@ -1008,7 +1015,7 @@ pub trait RowStore: Send + Sync {
 
 ### 11.2 与存储层对齐（O1–O10 与 S1–S12 合并）
 
-对照《存储层详细设计》当前稿 **r3.14**（扫描 / 统计对齐原文写入 r3.2 §9.6 并沿用至 r3.12；点查 / 行存接口见 r3.10 起，会话可见性见 r3.12 / HSAP-3，`UNIQUE KEY` 映射见 Q13；统计见 r3.6+ §8.6）。下列 O1–O10 / S2–S12 已于 2026-11-13 双方确认并冻结（r3.2 补充了 field id 写入、O1 重试规则，以及 INSERT 遇到 `data_epoch` Conflict 的处理），结论不变。合并编号避免与存储开放问题重复。点查路径按 D16 与 §9.8 对齐，不改本表已冻结项。
+对照《存储层详细设计》当前稿 **r3.15**（扫描 / 统计对齐原文写入 r3.2 §9.6 并沿用至 r3.12；点查 / 行存接口见 r3.10 起，会话可见性见 r3.12 / HSAP-3，`UNIQUE KEY` 映射见 Q13；统计见 r3.6+ §8.6）。下列 O1–O10 / S2–S12 已于 2026-11-13 双方确认并冻结（r3.2 补充了 field id 写入、O1 重试规则，以及 INSERT 遇到 `data_epoch` Conflict 的处理），结论不变。合并编号避免与存储开放问题重复。点查路径按 D16 与 §9.8 对齐，不改本表已冻结项。
 
 | # | 问题 | 双方提案与结论 | 状态 |
 | --- | --- | --- | --- |
@@ -1062,7 +1069,7 @@ pub trait RowStore: Send + Sync {
 **Ferrolap**
 - 架构对比：`docs/architecture/olap-architecture-comparison.md`（PR #1，已合入 main）
 - 单机 MVP 设计：`docs/design/phase1-standalone-mvp.md`（以草案 v5 为准）
-- 《存储层详细设计》r3.14：`docs/design/storage-layer.md`（点查 / 行存接口；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；r3.6+ §8.6 统计；§6.2、§9.6 已与本文 O1–O10 / S2–S12 冻结）
+- 《存储层详细设计》r3.15：`docs/design/storage-layer.md`（点查 / 行存接口；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；r3.6+ §8.6 统计；§6.2、§9.6 已与本文 O1–O10 / S2–S12 冻结）
 - 《术语表》（已冻结）：`docs/glossary.md`
 - 《分布式与元数据详细设计》：`docs/design/metadata.md`（§6、§11.1 QE-1～QE-12）
 

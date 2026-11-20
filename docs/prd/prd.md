@@ -268,7 +268,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | --- | --- | --- | --- | --- | --- | --- |
 | 明细模型（Duplicate） | 必须兼容 | ← | ← | ← | ← | 键为排序键而非唯一约束 |
 | 聚合模型（Aggregate） | 不支持 | 计划 | ← | ← | ← | 合并逻辑参考 ClickHouse Aggregating |
-| 主键模型（Primary Key） | 不支持：明确报错，不能静默当 Duplicate，不定生产行存 | 必须（HSAP v1）：行存墓碑，或同一 Snapshot 内主键最新一行 | ← | ← | ← | 已决策 D2；存储 r3.14。列存 DelVector 在阶段 2 |
+| 主键模型（Primary Key） | 不支持：明确报错，不能静默当 Duplicate，不定生产行存 | 必须（HSAP v1）：行存墓碑，或同一 Snapshot 内主键最新一行 | ← | ← | ← | 已决策 D2；存储 r3.15。列存 DelVector 在阶段 2 |
 | Merge-on-Read Unique 模型 | 不计划 | — | — | — | — | 已决策 D7（此前对比 §6 为建议，现已拍板） |
 | 快照隔离读 | 必须（每次查询钉在一个 Snapshot） | ← | ← | ← | ← | MVP §5.1 |
 | 数据文件（Segment）格式 | v0 = Parquet | ← | v1 自研（granule 稀疏索引、ZoneMap、Bloom、DelVector；倒排评估 tantivy） | ← | ← | 格式版本写入文件与 Manifest，供按版本分派读取 |
@@ -361,7 +361,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | R0-27 | `mysql` CLI 9.x 可连接 | 同 R0-26 | M5 | MVP §8.1 |
 | R0-28 | 内嵌 API `Engine::open(config).execute(sql)` 对外可用（作为 Rust 库的产品形态） | P1（建议：v0.1.0 先作为测试/工具接口，是否对外承诺 API 稳定性待确认） | M2 | MVP §7.4 |
 | R0-29 | `SnapshotDiff::changes_between`（为阶段 4 Dynamic Table 预留的增量变更源） | P1（对用户不可见，但 M4 验收需要） | M4 | MVP §5.6 |
-| R0-30 | HSAP 正式接口（`EngineKind::Row` / `Hybrid`、`point_lookup`、`orientation`；此前草案的 `FormatKind` 已更名为 `EngineKind`）与错误行为：阶段 0 把接口升为正式可测试接口，无用户可见 HSAP 功能、不交付生产行存；对尚未实现的 Unique/主键表定义与写入必须明确报错（`Unsupported` 或等价），不能静默当 Duplicate，不得写出生产数据。`postgres` 配置节预留 | P0（接口与报错；无用户可见 HSAP 功能） | M1（接口）/ M2（DDL 与写入报错） | 已决策 D2；MVP §5.3、§7.3；存储 r3.14 §3.7 |
+| R0-30 | HSAP 正式接口（`EngineKind::Row` / `Hybrid`、`point_lookup`、`orientation`；此前草案的 `FormatKind` 已更名为 `EngineKind`）与错误行为：阶段 0 把接口升为正式可测试接口，无用户可见 HSAP 功能、不交付生产行存；对尚未实现的 Unique/主键表定义与写入必须明确报错（`Unsupported` 或等价），不能静默当 Duplicate，不得写出生产数据。`postgres` 配置节预留 | P0（接口与报错；无用户可见 HSAP 功能） | M1（接口）/ M2（DDL 与写入报错） | 已决策 D2；MVP §5.3、§7.3；存储 r3.15 §3.7 |
 | R0-31 | Iceberg 只读外部 Catalog | P2（可选推迟，直到 iceberg-rust 与 arrow/parquet 59.x、DataFusion 55.x 对齐且 MSRV 满足。未对齐时不自动纳入阶段 1；阶段 1 已含 HSAP v1） | M9 | MVP §9；对比路线图「可选 / 推迟」 |
 
 **阶段 0 P0 摘要**：单二进制部署；协议可插拔 + MySQL 协议 v1（含服务端预处理、BI 探测）；Doris/SR 风格 DDL 子集与明细模型；INSERT / Stream Load / `FILES()`；完整 `SELECT`；持久化与快照隔离、GC、小文件保护；对象存储语义（MinIO 每日验证）；基准正确并出基线；许可证合规；文档与发布说明。
@@ -521,7 +521,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | iceberg-rust 发布与 arrow 59.x / DataFusion 55.x 对齐的版本；MSRV 提升到 1.95 | R0-31（M9） | 外部依赖，未满足（MVP 待决策 P7） |
 | 固定机型的性能回归 runner 与对比机 | R0-22、第 5 节性能指标 | 待性能基准工程师与运维确定；涉及费用，需项目经理批准 |
 | MinIO 容器（每日 CI） | R0-04 | 已规划 |
-| 存储层详细设计 r3.14（`docs/design/storage-layer.md`）。表头指针在 MetaStore（redb）（MVP v5 §10.1 P2）；Manifest/Snapshot 编码为 JSON（MVP v5 §10.1 P3） | R0-12、R0-13 | 已入库 |
+| 存储层详细设计 r3.15（`docs/design/storage-layer.md`）。表头指针在 MetaStore（redb）（MVP v5 §10.1 P2）；Manifest/Snapshot 编码为 JSON（MVP v5 §10.1 P3） | R0-12、R0-13 | 已入库 |
 | Kafka 客户端选型 | R1-08 | 未评估 |
 | pgwire、openraft、roaring、foyer、tantivy | 阶段 1–3 | 预留 |
 
