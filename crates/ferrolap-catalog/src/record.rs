@@ -334,6 +334,9 @@ pub fn decode_label_record(bytes: &[u8]) -> Result<LabelRecord> {
 }
 
 #[cfg(test)]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
