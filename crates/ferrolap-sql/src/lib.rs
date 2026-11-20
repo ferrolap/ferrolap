@@ -11,46 +11,108 @@ use sqlparser::ast::Statement;
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::parser::Parser;
 
-/// Session identifier rules. MySQL is the phase-0 policy. PostgreSQL is reserved.
-pub trait IdentifierPolicy: Send + Sync {
-    fn normalize_database(&self, ident: &str) -> String;
-    fn normalize_table(&self, ident: &str) -> String;
-    fn column_matches(&self, reference: &str, defined: &str) -> bool;
+/// A SQL identifier with its original spelling and quoting information.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ident {
+    /// Identifier text without its surrounding delimiters.
+    pub value: String,
+    /// Whether the identifier was delimited by quotes.
+    pub quoted: bool,
 }
 
+impl Ident {
+    /// Constructs an unquoted identifier.
+    pub fn unquoted(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            quoted: false,
+        }
+    }
+
+    /// Constructs a quoted identifier from the text inside its delimiters.
+    pub fn quoted(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            quoted: true,
+        }
+    }
+}
+
+impl From<&sqlparser::ast::Ident> for Ident {
+    fn from(ident: &sqlparser::ast::Ident) -> Self {
+        Self {
+            value: ident.value.clone(),
+            quoted: ident.quote_style.is_some(),
+        }
+    }
+}
+
+/// Session identifier rules. MySQL is the phase-0 policy. PostgreSQL is reserved.
+///
+/// Case-insensitive column matching approximates Unicode default case folding
+/// with standard-library uppercase followed by lowercase conversion. Adopting
+/// a complete folding table requires separate dependency and license review.
+pub trait IdentifierPolicy: Send + Sync {
+    /// Returns the catalog lookup name for a database identifier.
+    fn normalize_database(&self, ident: &Ident) -> String;
+
+    /// Returns the catalog lookup name for a table identifier.
+    fn normalize_table(&self, ident: &Ident) -> String;
+
+    /// Compares a column reference with the spelling stored in the catalog.
+    fn column_matches(&self, reference: &Ident, defined: &str) -> bool;
+}
+
+fn fold(value: &str) -> String {
+    value.to_uppercase().to_lowercase()
+}
+
+/// MySQL rules with case-sensitive database and table names and
+/// case-insensitive column matching, regardless of quoting.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MySqlPolicy;
 
 impl IdentifierPolicy for MySqlPolicy {
-    fn normalize_database(&self, ident: &str) -> String {
-        ident.to_owned()
+    fn normalize_database(&self, ident: &Ident) -> String {
+        ident.value.clone()
     }
 
-    fn normalize_table(&self, ident: &str) -> String {
-        ident.to_owned()
+    fn normalize_table(&self, ident: &Ident) -> String {
+        ident.value.clone()
     }
 
-    fn column_matches(&self, reference: &str, defined: &str) -> bool {
-        reference.eq_ignore_ascii_case(defined)
+    fn column_matches(&self, reference: &Ident, defined: &str) -> bool {
+        fold(&reference.value) == fold(defined)
     }
 }
 
-/// Unquoted identifiers are lowercased. Quote handling arrives with the
-/// PostgreSQL frontend, which is not a phase-0 crate.
+/// PostgreSQL policy reserved for the future frontend.
+///
+/// Database and table names are lowercased when unquoted. Quoted names retain
+/// their spelling. Quoted column references match exactly, and unquoted column
+/// references are compared to catalog names using case folding.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PgPolicy;
 
 impl IdentifierPolicy for PgPolicy {
-    fn normalize_database(&self, ident: &str) -> String {
-        ident.to_ascii_lowercase()
+    fn normalize_database(&self, ident: &Ident) -> String {
+        self.normalize_table(ident)
     }
 
-    fn normalize_table(&self, ident: &str) -> String {
-        ident.to_ascii_lowercase()
+    fn normalize_table(&self, ident: &Ident) -> String {
+        if ident.quoted {
+            ident.value.clone()
+        } else {
+            ident.value.to_lowercase()
+        }
     }
 
-    fn column_matches(&self, reference: &str, defined: &str) -> bool {
-        reference.eq_ignore_ascii_case(defined)
+    fn column_matches(&self, reference: &Ident, defined: &str) -> bool {
+        if reference.quoted {
+            reference.value == defined
+        } else {
+            fold(&reference.value) == fold(defined)
+        }
     }
 }
 
@@ -88,12 +150,101 @@ pub fn is_duplicate_column(keys: KeysType, orientation: Orientation) -> bool {
 mod tests {
     use super::*;
 
+    // MVP §6.8 is spelled section_6_8 in Rust test names.
     #[test]
-    fn mysql_tables_are_case_sensitive_and_columns_are_not() {
-        let policy = MySqlPolicy;
-        assert_ne!(policy.normalize_table("A"), policy.normalize_table("a"));
-        assert!(policy.column_matches("A", "a"));
-        assert_eq!(PgPolicy.normalize_table("Foo"), "foo");
+    fn section_6_8_mysql_database_names_are_case_sensitive() {
+        for ident in [Ident::unquoted("Db1"), Ident::quoted("Db1")] {
+            assert_eq!(MySqlPolicy.normalize_database(&ident), "Db1");
+        }
+        assert_eq!(
+            MySqlPolicy.normalize_database(&Ident::unquoted("db1")),
+            "db1"
+        );
+    }
+
+    #[test]
+    fn section_6_8_mysql_table_names_are_case_sensitive() {
+        for ident in [Ident::unquoted("Orders"), Ident::quoted("Orders")] {
+            assert_eq!(MySqlPolicy.normalize_table(&ident), "Orders");
+        }
+        assert_eq!(
+            MySqlPolicy.normalize_table(&Ident::unquoted("orders")),
+            "orders"
+        );
+    }
+
+    #[test]
+    fn section_6_8_mysql_columns_and_aliases_ignore_case_and_quotes() {
+        for reference in [Ident::unquoted("FOO"), Ident::quoted("FOO")] {
+            assert!(MySqlPolicy.column_matches(&reference, "Foo"));
+            assert!(!MySqlPolicy.column_matches(&reference, "Food"));
+        }
+    }
+
+    #[test]
+    fn section_6_8_sqlparser_conversion_preserves_quoting_and_spelling() {
+        for (sql, expected) in [
+            ("Foo", Ident::unquoted("Foo")),
+            ("`Order ID`", Ident::quoted("Order ID")),
+            ("`SELECT`", Ident::quoted("SELECT")),
+            ("`列名`", Ident::quoted("列名")),
+            ("`a``b`", Ident::quoted("a`b")),
+        ] {
+            let parsed = Parser::new(&FerrolapDialect)
+                .try_with_sql(sql)
+                .unwrap()
+                .parse_identifier()
+                .unwrap();
+            assert_eq!(Ident::from(&parsed), expected);
+        }
+
+        let dialect = sqlparser::dialect::PostgreSqlDialect {};
+        let parsed = Parser::new(&dialect)
+            .try_with_sql("\"Foo\"")
+            .unwrap()
+            .parse_identifier()
+            .unwrap();
+        assert_eq!(Ident::from(&parsed), Ident::quoted("Foo"));
+    }
+
+    #[test]
+    fn section_6_8_pg_quoted_database_and_table_names_keep_case() {
+        for (ident, expected) in [
+            (Ident::unquoted("FÓO"), "fóo"),
+            (Ident::quoted("FÓO"), "FÓO"),
+        ] {
+            assert_eq!(PgPolicy.normalize_database(&ident), expected);
+            assert_eq!(PgPolicy.normalize_table(&ident), expected);
+        }
+    }
+
+    #[test]
+    fn section_6_8_pg_quoted_columns_require_exact_matches() {
+        assert!(PgPolicy.column_matches(&Ident::unquoted("Foo"), "foo"));
+        assert!(PgPolicy.column_matches(&Ident::unquoted("foo"), "Foo"));
+        assert!(PgPolicy.column_matches(&Ident::quoted("Foo"), "Foo"));
+        assert!(!PgPolicy.column_matches(&Ident::quoted("Foo"), "foo"));
+    }
+
+    #[test]
+    fn section_6_8_unicode_column_folding_through_trait_objects() {
+        for policy in [&MySqlPolicy as &dyn IdentifierPolicy, &PgPolicy] {
+            for (reference, defined) in [
+                ("É", "é"),
+                ("ß", "SS"),
+                ("Σ", "σ"),
+                ("Σ", "ς"),
+                ("σ", "ς"),
+                ("ΟΣ", "Οσ"),
+            ] {
+                assert!(policy.column_matches(&Ident::unquoted(reference), defined));
+            }
+            assert!(!policy.column_matches(&Ident::unquoted("é"), "e"));
+            assert_eq!(policy.normalize_database(&Ident::quoted("Db")), "Db");
+            assert_eq!(policy.normalize_table(&Ident::quoted("Tbl")), "Tbl");
+        }
+        assert!(MySqlPolicy.column_matches(&Ident::quoted("ß"), "SS"));
+        assert!(!PgPolicy.column_matches(&Ident::quoted("ß"), "SS"));
     }
 
     #[test]
