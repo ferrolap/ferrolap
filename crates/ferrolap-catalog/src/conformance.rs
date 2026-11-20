@@ -485,6 +485,12 @@ pub async fn list_prefix_is_sorted_and_paginates<S: MetaStore>(store: &S) {
         "prefix scan must return only sorted matching keys"
     );
     assert_eq!(page.next, None, "full scan has no next cursor");
+    let empty = store
+        .list(KeyRange::new("", ""), 10, None, READ)
+        .await
+        .expect("empty range scan");
+    assert!(empty.pairs.is_empty());
+    assert_eq!(empty.next, None);
     let mut cursor = None;
     let mut previous = revision;
     for chunk in expected.chunks(3) {
@@ -730,7 +736,7 @@ pub async fn watch_now_delivers_later_events_in_revision_order<S: MetaStore>(sto
 /// Checks key-ordered initial snapshots, the sync marker and subsequent live events.
 pub async fn watch_initial_snapshot_then_live<S: MetaStore>(store: &S) {
     let (a, b) = ("conf/snapshot/a", "conf/snapshot/b");
-    let older = apply(store, vec![put(b, "older")]).await;
+    apply(store, vec![put(b, "older")]).await;
     let newer = apply(store, vec![put(a, "newer")]).await;
     let mut watch = store
         .watch(
@@ -745,7 +751,7 @@ pub async fn watch_initial_snapshot_then_live<S: MetaStore>(store: &S) {
         &mut watch,
         &[
             put_event(a, "newer", newer),
-            put_event(b, "older", older),
+            put_event(b, "older", newer),
             WatchEvent::Synced { revision: newer },
             put_event(a, "live", live),
         ],

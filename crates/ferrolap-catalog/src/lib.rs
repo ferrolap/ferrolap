@@ -22,9 +22,10 @@ pub use keys::table_head_key;
 #[cfg(feature = "mem-store")]
 pub use mem_store::{ManualClock, MemMetaStore};
 pub use meta::{
-    BatchOutcome, IdSequence, KeyRange, LeaseId, LeaseInfo, LimitKind, ListCursor, ListPage,
-    MetaError, MetaExpect, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, MetaWrite,
-    ReadConsistency, ReadOptions, Revision, WatchEvent, WatchStart, WatchStream,
+    BatchOutcome, IdSequence, KEY_SPACE_END_LEN, KeyRange, LeaseId, LeaseInfo, LimitKind,
+    ListCursor, ListPage, MetaError, MetaExpect, MetaKey, MetaLimits, MetaOp, MetaResult,
+    MetaStore, MetaWrite, ReadConsistency, ReadOptions, Revision, WatchEvent, WatchStart,
+    WatchStream,
 };
 pub use record::{
     LABEL_RECORD_FORMAT_VERSION, LabelRecord, TXN_RECORD_FORMAT_VERSION, TxnOwner, TxnRecord,

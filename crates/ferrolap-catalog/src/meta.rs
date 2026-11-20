@@ -90,8 +90,11 @@ impl Default for ReadOptions {
     }
 }
 
+/// Length of the all-`0xFF` exclusive upper bound for keys up to 1 KiB.
+pub const KEY_SPACE_END_LEN: usize = 1025;
+
 /// A half-open range `[start, end)` in lexicographic raw byte order.
-/// An empty `end` means the range is unbounded above.
+/// The empty byte string is the smallest bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyRange {
     pub start: MetaKey,
@@ -143,6 +146,7 @@ impl MetaLimits {
 pub enum WatchStart {
     Now,
     FromRevision(Revision),
+    /// Emit puts in key order and a sync marker, all at the snapshot revision.
     InitialSnapshot,
 }
 
@@ -255,27 +259,40 @@ impl KeyRange {
         }
     }
 
-    /// Builds a range containing exactly the keys starting with `prefix`.
+    /// Builds a range of keys starting with `prefix`.
+    ///
+    /// An empty or all-`0xFF` prefix uses a finite exclusive end of
+    /// [`KEY_SPACE_END_LEN`] bytes of `0xFF`. This bound is exact for accepted
+    /// keys while `max_key_bytes <= 1024`.
     pub fn prefix(prefix: &[u8]) -> Self {
+        // NOTE: A store configured with larger keys must avoid prefix(b"").
         let end = prefix
             .iter()
             .rposition(|&byte| byte != u8::MAX)
-            .map_or_else(Vec::new, |last| {
-                let mut end = prefix[..=last].to_vec();
-                end[last] += 1;
-                end
-            });
+            .map_or_else(
+                || vec![u8::MAX; KEY_SPACE_END_LEN],
+                |last| {
+                    let mut end = prefix[..=last].to_vec();
+                    end[last] += 1;
+                    end
+                },
+            );
         Self::new(Bytes::copy_from_slice(prefix), end)
+    }
+
+    /// Builds a range covering all keys when `max_key_bytes <= 1024`.
+    pub fn all() -> Self {
+        Self::prefix(b"")
     }
 
     /// Tests whether the raw byte key falls within the range.
     pub fn contains(&self, key: &[u8]) -> bool {
-        key >= self.start.as_slice() && (self.end.0.is_empty() || key < self.end.as_slice())
+        key >= self.start.as_slice() && key < self.end.as_slice()
     }
 
     /// Tests whether the bounds describe an empty range.
     pub fn is_empty_range(&self) -> bool {
-        !self.end.0.is_empty() && self.start.as_slice() >= self.end.as_slice()
+        self.start.as_slice() >= self.end.as_slice()
     }
 }
 
@@ -285,11 +302,13 @@ mod tests {
 
     #[test]
     fn prefix_bounds_and_membership() {
+        let end = [u8::MAX; KEY_SPACE_END_LEN];
+        let largest_key = &end[..KEY_SPACE_END_LEN - 1];
         for (prefix, end, inside, outside) in [
             (&b"ab"[..], &b"ac"[..], &b"abz"[..], Some(&b"ac"[..])),
             (b"ab\xff\xff", b"ac", b"ab\xff\xffz", Some(b"ac")),
-            (b"\xff\xff", b"", b"\xff\xffz", Some(b"\xff")),
-            (b"", b"", b"anything", None),
+            (b"\xff\xff", &end[..], largest_key, Some(b"\xff")),
+            (b"", &end[..], largest_key, Some(&end[..])),
         ] {
             let range = KeyRange::prefix(prefix);
             assert_eq!(range.start.as_slice(), prefix);
@@ -310,10 +329,16 @@ mod tests {
         assert!(range.contains(b"b"));
         assert!(range.contains(b"c"));
         assert!(!range.contains(b"d"));
-        for range in [KeyRange::new("b", "b"), KeyRange::new("c", "b")] {
+        for range in [
+            KeyRange::new("b", "b"),
+            KeyRange::new("c", "b"),
+            KeyRange::new("", ""),
+            KeyRange::new("b", ""),
+        ] {
             assert!(range.is_empty_range());
+            assert!(!range.contains(b""));
             assert!(!range.contains(b"b"));
+            assert!(!range.contains(b"\xff"));
         }
-        assert!(KeyRange::new("b", "").contains(b"\xff"));
     }
 }

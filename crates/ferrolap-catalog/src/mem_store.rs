@@ -5,14 +5,16 @@
 //! `mem-store` cargo feature.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::ops::{Bound, Range};
+use std::ops::{Deref, DerefMut, Range};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::channel::mpsc;
+use futures::Stream;
 
 use crate::{
     BatchOutcome, IdSequence, KeyRange, LeaseId, LeaseInfo, LimitKind, ListCursor, ListPage,
@@ -75,7 +77,6 @@ impl Clock {
 #[derive(Debug)]
 struct Entry {
     value: Bytes,
-    mod_rev: Revision,
     lease: Option<LeaseId>,
 }
 
@@ -86,10 +87,62 @@ struct Lease {
 }
 
 #[derive(Debug)]
+struct WatchShared {
+    inner: Mutex<WatchQueue>,
+}
+
+impl WatchShared {
+    fn lock(&self) -> MutexGuard<'_, WatchQueue> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug, Default)]
+struct WatchQueue {
+    queue: VecDeque<MetaResult<WatchEvent>>,
+    waker: Option<Waker>,
+    closed: bool,
+    ended: bool,
+}
+
+struct WatchReceiver(Arc<WatchShared>);
+
+impl Stream for WatchReceiver {
+    type Item = MetaResult<WatchEvent>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let waker = cx.waker().clone();
+        let mut queue = self.0.lock();
+        if let Some(item) = queue.queue.pop_front() {
+            Poll::Ready(Some(item))
+        } else if queue.ended {
+            Poll::Ready(None)
+        } else {
+            let previous = queue.waker.replace(waker);
+            drop(queue);
+            drop(previous);
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for WatchReceiver {
+    fn drop(&mut self) {
+        let mut queue = self.0.lock();
+        queue.closed = true;
+        let waker = queue.waker.take();
+        let items = std::mem::take(&mut queue.queue);
+        drop(queue);
+        drop(waker);
+        drop(items);
+    }
+}
+
+#[derive(Debug)]
 struct Subscriber {
     range: KeyRange,
     first_revision: Revision,
-    sender: mpsc::UnboundedSender<MetaResult<WatchEvent>>,
+    shared: Arc<WatchShared>,
 }
 
 #[derive(Debug, Default)]
@@ -102,6 +155,44 @@ struct State {
     history: VecDeque<(Revision, WatchEvent)>,
     compacted_through: u64,
     subscribers: Vec<Subscriber>,
+    pending_wakers: Vec<Waker>,
+}
+
+// Publishing enqueues under the state lock. Waking may reenter the store.
+struct Locked<'a> {
+    guard: Option<MutexGuard<'a, State>>,
+}
+
+impl Deref for Locked<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        match &self.guard {
+            Some(state) => state,
+            None => unreachable!("state guard is present until drop"),
+        }
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        match &mut self.guard {
+            Some(state) => state,
+            None => unreachable!("state guard is present until drop"),
+        }
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.guard.take() {
+            let wakers = std::mem::take(&mut state.pending_wakers);
+            drop(state);
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+    }
 }
 
 impl State {
@@ -121,18 +212,51 @@ impl State {
         Ok(current)
     }
 
-    fn value(&self, key: &[u8]) -> Option<Bytes> {
-        self.entries.get(key).map(|entry| entry.value.clone())
+    fn is_visible(&self, entry: &Entry, now: u64) -> bool {
+        entry.lease.is_none_or(|id| {
+            self.leases
+                .get(&id.0)
+                .is_some_and(|lease| lease.deadline > now)
+        })
+    }
+
+    fn value(&self, key: &[u8], now: u64) -> Option<Bytes> {
+        self.entries
+            .get(key)
+            .filter(|entry| self.is_visible(entry, now))
+            .map(|entry| entry.value.clone())
+    }
+
+    fn reap_expired(&mut self, now: u64, capacity: usize) -> MetaResult<usize> {
+        let expired: Vec<_> = self
+            .leases
+            .iter()
+            .filter(|(_, lease)| now >= lease.deadline)
+            .map(|(&id, _)| LeaseId(id))
+            .collect();
+        for &id in &expired {
+            self.remove_lease(id, capacity)?;
+        }
+        Ok(expired.len())
     }
 
     fn publish(&mut self, revision: Revision, events: Vec<(MetaKey, WatchEvent)>, capacity: usize) {
         self.subscribers
-            .retain(|subscriber| !subscriber.sender.is_closed());
+            .retain(|subscriber| !subscriber.shared.lock().closed);
         for (key, event) in events {
             self.subscribers.retain(|subscriber| {
-                revision < subscriber.first_revision
+                if revision < subscriber.first_revision
                     || !subscriber.range.contains(key.as_slice())
-                    || subscriber.sender.unbounded_send(Ok(event.clone())).is_ok()
+                {
+                    return true;
+                }
+                let mut queue = subscriber.shared.lock();
+                if queue.closed {
+                    return false;
+                }
+                queue.queue.push_back(Ok(event.clone()));
+                self.pending_wakers.extend(queue.waker.take());
+                true
             });
             self.history.push_back((revision, event));
         }
@@ -171,6 +295,19 @@ impl State {
     }
 }
 
+fn index(seq: IdSequence) -> usize {
+    match seq {
+        IdSequence::Db => 0,
+        IdSequence::Table => 1,
+        IdSequence::Partition => 2,
+        IdSequence::Txn => 3,
+        IdSequence::Stage => 4,
+        IdSequence::RlJob => 5,
+        IdSequence::Node => 6,
+        IdSequence::Pin => 7,
+    }
+}
+
 fn sizes(op: &MetaOp) -> (usize, usize) {
     match op {
         MetaOp::Put { key, value } | MetaOp::PutLeased { key, value, .. } => {
@@ -193,7 +330,9 @@ fn check_limit(limit: LimitKind, actual: usize, max: usize) -> MetaResult<()> {
 
 /// A single-node, volatile metadata store with one lock for reads and writes.
 ///
-/// Each stateful trait call reaps expired leases using one clock reading.
+/// Reads and initial snapshots hide keys whose leases have expired or are
+/// unknown, without allocating a revision. Batch and lease writes reap expired
+/// leases first. Call [`Self::reap_expired`] periodically for timely watch events.
 /// Expiration occurs at or after the deadline, in ascending lease-ID order.
 /// Deadlines use saturating millisecond arithmetic, so a zero TTL expires
 /// immediately. Renewal resets the deadline using the original TTL.
@@ -220,8 +359,8 @@ fn check_limit(limit: LimitKind, actual: usize, max: usize) -> MetaResult<()> {
 /// The durable single-node implementation is `ferrolap-meta-local` (M3).
 ///
 /// Watches enqueue replay or a key-ordered snapshot under the same lock that
-/// publishes live events. Snapshot puts carry each key's last modification
-/// revision and precede the sync marker. Live queues are unbounded. Replay
+/// publishes live events. Snapshot puts and the sync marker share the snapshot
+/// revision. Live queues are unbounded. Replay
 /// history discards whole revisions, so a revision larger than the configured
 /// capacity can leave the history empty. A watch from a revision includes that
 /// revision, or emits a single compaction marker and closes if the requested
@@ -278,28 +417,42 @@ impl MemMetaStore {
 
     /// Returns the last allocated revision (initially zero) without reaping leases.
     pub fn revision(&self) -> Revision {
-        let state = match self.state.lock() {
+        let state = match self.lock_state() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
         Revision(state.revision)
     }
 
-    fn state_at_now(&self) -> MetaResult<(MutexGuard<'_, State>, u64)> {
-        let mut state = self
-            .state
+    /// Removes expired leases and publishes deletes for their bound keys.
+    ///
+    /// Returns the number of leases removed. A deployment that needs timely
+    /// expiry events must call this periodically (a background task is out of
+    /// scope for this test store). The same transition runs before every batch
+    /// and lease write.
+    pub fn reap_expired(&self) -> MetaResult<usize> {
+        let (mut state, now) = self.state_at_now()?;
+        state.reap_expired(now, self.watch_capacity)
+    }
+
+    fn lock_state(&self) -> LockResult<Locked<'_>> {
+        let wrap = |guard| Locked { guard: Some(guard) };
+        self.state
             .lock()
+            .map(wrap)
+            .map_err(|poisoned| PoisonError::new(wrap(poisoned.into_inner())))
+    }
+
+    fn state_at_now(&self) -> MetaResult<(Locked<'_>, u64)> {
+        let state = self
+            .lock_state()
             .map_err(|_| MetaError::Internal("metadata lock poisoned".into()))?;
-        let now = self.clock.now_ms();
-        let expired: Vec<_> = state
-            .leases
-            .iter()
-            .filter(|(_, lease)| now >= lease.deadline)
-            .map(|(&id, _)| LeaseId(id))
-            .collect();
-        for id in expired {
-            state.remove_lease(id, self.watch_capacity)?;
-        }
+        Ok((state, self.clock.now_ms()))
+    }
+
+    fn state_for_write(&self) -> MetaResult<(Locked<'_>, u64)> {
+        let (mut state, now) = self.state_at_now()?;
+        state.reap_expired(now, self.watch_capacity)?;
         Ok((state, now))
     }
 
@@ -320,6 +473,22 @@ impl MemMetaStore {
     }
 }
 
+impl Drop for MemMetaStore {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for subscriber in &state.subscribers {
+            let waker = {
+                let mut queue = subscriber.shared.lock();
+                queue.ended = true;
+                queue.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+}
+
 impl Default for MemMetaStore {
     fn default() -> Self {
         Self::new()
@@ -329,9 +498,9 @@ impl Default for MemMetaStore {
 #[async_trait]
 impl MetaStore for MemMetaStore {
     async fn get(&self, key: &[u8], opt: ReadOptions) -> MetaResult<Option<Bytes>> {
-        let (state, _) = self.state_at_now()?;
+        let (state, now) = self.state_at_now()?;
         state.read_revision(opt)?;
-        Ok(state.value(key))
+        Ok(state.value(key, now))
     }
 
     async fn get_many(
@@ -339,11 +508,13 @@ impl MetaStore for MemMetaStore {
         keys: &[MetaKey],
         opt: ReadOptions,
     ) -> MetaResult<(Revision, Vec<Option<Bytes>>)> {
-        let (state, _) = self.state_at_now()?;
+        let (state, now) = self.state_at_now()?;
         let revision = state.read_revision(opt)?;
         Ok((
             revision,
-            keys.iter().map(|key| state.value(key.as_slice())).collect(),
+            keys.iter()
+                .map(|key| state.value(key.as_slice(), now))
+                .collect(),
         ))
     }
 
@@ -354,11 +525,18 @@ impl MetaStore for MemMetaStore {
         cursor: Option<ListCursor>,
         opt: ReadOptions,
     ) -> MetaResult<ListPage> {
-        let (state, _) = self.state_at_now()?;
+        let (state, now) = self.state_at_now()?;
         if limit == 0 {
             return Err(MetaError::Internal("list limit must be > 0".into()));
         }
         let revision = state.read_revision(opt)?;
+        if range.is_empty_range() {
+            return Ok(ListPage {
+                revision,
+                pairs: Vec::new(),
+                next: None,
+            });
+        }
         if cursor
             .as_ref()
             .is_some_and(|cursor| !range.contains(&cursor.0))
@@ -367,20 +545,11 @@ impl MetaStore for MemMetaStore {
                 "list cursor is outside the range".into(),
             ));
         }
-        if range.is_empty_range() {
-            return Ok(ListPage {
-                revision,
-                pairs: Vec::new(),
-                next: None,
-            });
-        }
         let start = cursor.map_or(range.start.0, |cursor| cursor.0);
-        let end = if range.end.0.is_empty() {
-            Bound::Unbounded
-        } else {
-            Bound::Excluded(range.end.0)
-        };
-        let mut entries = state.entries.range((Bound::Included(start), end));
+        let mut entries = state
+            .entries
+            .range(start..range.end.0)
+            .filter(|(_, entry)| state.is_visible(entry, now));
         let pairs = entries
             .by_ref()
             .take(limit)
@@ -395,7 +564,7 @@ impl MetaStore for MemMetaStore {
     }
 
     async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
-        let (mut state, _) = self.state_at_now()?;
+        let (mut state, now) = self.state_for_write()?;
         self.check_sizes(&ops)?;
         for op in &ops {
             if let MetaOp::PutLeased { lease, .. } = op
@@ -406,7 +575,7 @@ impl MetaStore for MemMetaStore {
         }
         for op in &ops {
             if let MetaOp::Expect { key, expected } = op {
-                let actual = state.value(key.as_slice());
+                let actual = state.value(key.as_slice(), now);
                 if actual != *expected {
                     return Ok(BatchOutcome::Conflict {
                         key: key.clone(),
@@ -434,7 +603,6 @@ impl MetaStore for MemMetaStore {
                 key.0.clone(),
                 Entry {
                     value: value.clone(),
-                    mod_rev: revision,
                     lease,
                 },
             );
@@ -453,7 +621,7 @@ impl MetaStore for MemMetaStore {
 
     async fn next_id(&self, seq: IdSequence, n: u64) -> MetaResult<Range<u64>> {
         let (mut state, _) = self.state_at_now()?;
-        let next = &mut state.next_ids[seq as usize];
+        let next = &mut state.next_ids[index(seq)];
         let start = *next;
         let end = start
             .checked_add(n)
@@ -467,7 +635,7 @@ impl MetaStore for MemMetaStore {
     }
 
     async fn lease_grant(&self, ttl: Duration) -> MetaResult<LeaseInfo> {
-        let (mut state, now) = self.state_at_now()?;
+        let (mut state, now) = self.state_for_write()?;
         let id = state
             .last_lease_id
             .checked_add(1)
@@ -487,7 +655,7 @@ impl MetaStore for MemMetaStore {
     }
 
     async fn lease_keep_alive(&self, id: LeaseId) -> MetaResult<LeaseInfo> {
-        let (mut state, now) = self.state_at_now()?;
+        let (mut state, now) = self.state_for_write()?;
         let lease = state
             .leases
             .get_mut(&id.0)
@@ -497,64 +665,68 @@ impl MetaStore for MemMetaStore {
     }
 
     async fn lease_revoke(&self, id: LeaseId) -> MetaResult<()> {
-        let (mut state, _) = self.state_at_now()?;
+        let (mut state, _) = self.state_for_write()?;
         if !state.leases.contains_key(&id.0) {
             return Err(MetaError::LeaseNotFound(id));
         }
         state.remove_lease(id, self.watch_capacity)
     }
 
+    /// Starts a watch over the half-open range. An initial snapshot ends with
+    /// a sync marker at the same revision as its key-ordered puts.
     async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream> {
-        let (mut state, _) = self.state_at_now()?;
-        let (sender, receiver) = mpsc::unbounded();
-        let send = |event| {
-            sender
-                .unbounded_send(Ok(event))
-                .map_err(|_| MetaError::Internal("watch initialization failed".into()))
-        };
+        let (mut state, now) = self.state_at_now()?;
+        let mut queue = WatchQueue::default();
+        let snapshot_revision = Revision(state.revision);
         let mut first_revision = Revision(state.revision.saturating_add(1));
         match start {
             WatchStart::Now => {}
             WatchStart::FromRevision(revision) => {
                 if revision.0 <= state.compacted_through {
-                    send(WatchEvent::Compacted {
+                    queue.queue.push_back(Ok(WatchEvent::Compacted {
                         oldest_available: Revision(state.compacted_through.saturating_add(1)),
-                    })?;
-                    return Ok(Box::pin(receiver));
-                }
-                first_revision = first_revision.max(revision);
-                for (rev, event) in &state.history {
-                    if *rev < revision {
-                        continue;
-                    }
-                    if let WatchEvent::Put { key, .. } | WatchEvent::Delete { key, .. } = event
-                        && range.contains(key.as_slice())
-                    {
-                        send(event.clone())?;
+                    }));
+                    queue.ended = true;
+                } else {
+                    first_revision = first_revision.max(revision);
+                    for (rev, event) in &state.history {
+                        if *rev >= revision
+                            && let WatchEvent::Put { key, .. } | WatchEvent::Delete { key, .. } =
+                                event
+                            && range.contains(key.as_slice())
+                        {
+                            queue.queue.push_back(Ok(event.clone()));
+                        }
                     }
                 }
             }
             WatchStart::InitialSnapshot => {
                 for (key, entry) in &state.entries {
-                    if range.contains(key) {
-                        send(WatchEvent::Put {
+                    if range.contains(key) && state.is_visible(entry, now) {
+                        queue.queue.push_back(Ok(WatchEvent::Put {
                             key: MetaKey(key.clone()),
                             value: entry.value.clone(),
-                            revision: entry.mod_rev,
-                        })?;
+                            revision: snapshot_revision,
+                        }));
                     }
                 }
-                send(WatchEvent::Synced {
-                    revision: Revision(state.revision),
-                })?;
+                queue.queue.push_back(Ok(WatchEvent::Synced {
+                    revision: snapshot_revision,
+                }));
             }
         }
-        state.subscribers.push(Subscriber {
-            range,
-            first_revision,
-            sender,
+        let ended = queue.ended;
+        let shared = Arc::new(WatchShared {
+            inner: Mutex::new(queue),
         });
-        Ok(Box::pin(receiver))
+        if !ended {
+            state.subscribers.push(Subscriber {
+                range,
+                first_revision,
+                shared: Arc::clone(&shared),
+            });
+        }
+        Ok(Box::pin(WatchReceiver(shared)))
     }
 }
 
@@ -699,10 +871,7 @@ mod tests {
         let store = MemMetaStore::new().with_manual_clock(clock.clone());
         let lease = store.lease_grant(Duration::from_secs(10)).await.unwrap();
         let written = apply(&store, vec![leased("leased", lease.id)]).await;
-        let mut watch = store
-            .watch(KeyRange::prefix(b""), WatchStart::Now)
-            .await
-            .unwrap();
+        let mut watch = store.watch(KeyRange::all(), WatchStart::Now).await.unwrap();
         clock.advance(Duration::from_millis(9_999));
         assert!(
             store
@@ -742,6 +911,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_keys_are_hidden_until_explicit_reap_notifies_watchers() {
+        let clock = ManualClock::new();
+        let store = MemMetaStore::new().with_manual_clock(clock.clone());
+        let lease = store.lease_grant(Duration::from_secs(10)).await.unwrap();
+        let written = apply(&store, vec![leased("leased", lease.id)]).await;
+        let range = KeyRange::prefix(b"leased");
+        let mut watch = store.watch(range.clone(), WatchStart::Now).await.unwrap();
+        clock.advance(Duration::from_secs(11));
+
+        let opt = ReadOptions::default();
+        assert_eq!(store.get(b"leased", opt).await, Ok(None));
+        assert_eq!(
+            store.get_many(&[MetaKey::new("leased")], opt).await,
+            Ok((written, vec![None]))
+        );
+        assert_eq!(
+            store.list(range.clone(), 1, None, opt).await,
+            Ok(ListPage {
+                revision: written,
+                pairs: vec![],
+                next: None,
+            })
+        );
+        let mut snapshot = store
+            .watch(range.clone(), WatchStart::InitialSnapshot)
+            .await
+            .unwrap();
+        assert_eq!(
+            event(&mut snapshot).await,
+            WatchEvent::Synced { revision: written }
+        );
+        let mut replay = store
+            .watch(range, WatchStart::FromRevision(written))
+            .await
+            .unwrap();
+        assert_eq!(
+            event(&mut replay).await,
+            WatchEvent::Put {
+                key: MetaKey::new("leased"),
+                value: Bytes::from_static(b"value"),
+                revision: written,
+            }
+        );
+        assert_eq!(store.revision(), written);
+        assert_eq!(store.next_id(IdSequence::Pin, 1).await, Ok(1..2));
+        assert_eq!(store.revision(), written);
+        assert!(watch.next().now_or_never().is_none());
+
+        assert_eq!(store.reap_expired(), Ok(1));
+        let revision = Revision(written.0 + 1);
+        assert_eq!(
+            event(&mut watch).await,
+            WatchEvent::Delete {
+                key: MetaKey::new("leased"),
+                revision,
+            }
+        );
+        assert_eq!(store.reap_expired(), Ok(0));
+        assert_eq!(store.revision(), revision);
+    }
+
+    #[tokio::test]
+    async fn write_reaps_expired_keys_before_checking_expectations() {
+        let clock = ManualClock::new();
+        let store = MemMetaStore::new().with_manual_clock(clock.clone());
+        let lease = store.lease_grant(Duration::from_secs(1)).await.unwrap();
+        let previous = apply(&store, vec![leased("key", lease.id)]).await;
+        let mut watch = store.watch(KeyRange::all(), WatchStart::Now).await.unwrap();
+        clock.advance(Duration::from_secs(1));
+
+        let key = MetaKey::new("key");
+        let revision = apply(
+            &store,
+            vec![
+                MetaOp::Expect {
+                    key: key.clone(),
+                    expected: None,
+                },
+                put("key", "replacement"),
+            ],
+        )
+        .await;
+        assert_eq!(revision, Revision(previous.0 + 2));
+        assert_eq!(store.revision(), revision);
+        assert_eq!(
+            event(&mut watch).await,
+            WatchEvent::Delete {
+                key: key.clone(),
+                revision: Revision(previous.0 + 1),
+            }
+        );
+        assert_eq!(
+            event(&mut watch).await,
+            WatchEvent::Put {
+                key,
+                value: Bytes::from_static(b"replacement"),
+                revision,
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn simultaneous_expiry_is_ordered_by_lease_id_and_zero_ttl_expires_immediately() {
         let clock = ManualClock::new();
         let store = MemMetaStore::new().with_manual_clock(clock.clone());
@@ -754,17 +1025,16 @@ mod tests {
             vec![leased("a", second), leased("z", first), leased("b", first)],
         )
         .await;
-        let mut watch = store
-            .watch(KeyRange::prefix(b""), WatchStart::Now)
-            .await
-            .unwrap();
+        let mut watch = store.watch(KeyRange::all(), WatchStart::Now).await.unwrap();
         clock.advance(Duration::from_secs(1));
         let (revision, values) = store
             .get_many(&["a", "b", "z"].map(MetaKey::new), ReadOptions::default())
             .await
             .unwrap();
         assert_eq!(values, [None, None, None]);
-        assert_eq!(revision, Revision(written.0 + 2));
+        assert_eq!(revision, written);
+        assert_eq!(store.reap_expired(), Ok(2));
+        let revision = Revision(written.0 + 2);
         for (key, offset) in [("b", 1), ("z", 1), ("a", 2)] {
             assert_eq!(
                 event(&mut watch).await,
@@ -786,7 +1056,7 @@ mod tests {
     #[tokio::test]
     async fn watch_compaction_trims_whole_revisions() {
         let store = MemMetaStore::new().with_watch_capacity(3);
-        let range = KeyRange::prefix(b"");
+        let range = KeyRange::all();
         for i in 1..=6 {
             assert_eq!(
                 apply(&store, vec![put("key", i.to_string())]).await,
@@ -834,7 +1104,7 @@ mod tests {
             }
         );
         assert_eq!(compacted.next().now_or_never(), Some(None));
-        assert!(store.state.lock().unwrap().history.is_empty());
+        assert!(store.lock_state().unwrap().history.is_empty());
 
         let mut watch = store
             .watch(range, WatchStart::FromRevision(next))
@@ -852,6 +1122,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn watch_waker_can_reenter_store() {
+        use futures::task::{ArcWake, waker_ref};
+
+        struct Reenter(Arc<MemMetaStore>, std::sync::atomic::AtomicBool);
+
+        impl ArcWake for Reenter {
+            fn wake_by_ref(this: &Arc<Self>) {
+                assert_eq!(
+                    this.0.get(b"key", ReadOptions::default()).now_or_never(),
+                    Some(Ok(Some(Bytes::from_static(b"value"))))
+                );
+                this.1.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let store = Arc::new(MemMetaStore::new());
+        let mut watch = store
+            .watch(KeyRange::all(), WatchStart::Now)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let reenter = Arc::new(Reenter(
+            Arc::clone(&store),
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        let waker = waker_ref(&reenter);
+        assert!(
+            watch
+                .as_mut()
+                .poll_next(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        let (done, result) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let outcome = store.write_batch(vec![put("key", "value")]).now_or_never();
+            assert!(matches!(
+                watch.next().now_or_never(),
+                Some(Some(Ok(WatchEvent::Put { .. })))
+            ));
+            done.send(outcome).unwrap();
+        });
+        assert_eq!(
+            result
+                .recv_timeout(Duration::from_secs(5))
+                .expect("write blocked while waking watcher"),
+            Some(Ok(BatchOutcome::Applied {
+                revision: Revision(1)
+            }))
+        );
+        writer.join().unwrap();
+        assert!(reenter.1.load(Ordering::Relaxed));
+    }
+
     #[tokio::test]
     async fn dropped_watch_is_pruned_on_write() {
         let store = MemMetaStore::new();
@@ -861,16 +1186,13 @@ mod tests {
             .unwrap();
         drop(watch);
         assert_eq!(apply(&store, vec![put("key", "value")]).await, Revision(1));
-        assert!(store.state.lock().unwrap().subscribers.is_empty());
+        assert!(store.lock_state().unwrap().subscribers.is_empty());
     }
 
     #[tokio::test]
     async fn no_op_batches_advance_revision_without_watch_events() {
         let store = MemMetaStore::new();
-        let mut watch = store
-            .watch(KeyRange::prefix(b""), WatchStart::Now)
-            .await
-            .unwrap();
+        let mut watch = store.watch(KeyRange::all(), WatchStart::Now).await.unwrap();
         assert_eq!(apply(&store, vec![]).await, Revision(1));
         let key = MetaKey::new("absent");
         assert_eq!(
@@ -921,6 +1243,37 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[tokio::test]
+    async fn list_all_covers_the_accepted_key_space() {
+        let store = MemMetaStore::new();
+        let largest = MetaKey::new(vec![u8::MAX; store.limits().max_key_bytes]);
+        let expected = [MetaKey::new(""), MetaKey::new("a"), largest];
+        apply(
+            &store,
+            expected
+                .iter()
+                .rev()
+                .map(|key| MetaOp::Put {
+                    key: key.clone(),
+                    value: Bytes::from_static(b"value"),
+                })
+                .collect(),
+        )
+        .await;
+        let page = store
+            .list(KeyRange::all(), 3, None, ReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            page.pairs
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(page.next, None);
     }
 
     #[tokio::test]
@@ -975,7 +1328,7 @@ mod tests {
         assert_eq!(store.revision(), Revision(0));
         assert!(
             store
-                .list(KeyRange::prefix(b""), 10, None, ReadOptions::default())
+                .list(KeyRange::all(), 10, None, ReadOptions::default())
                 .await
                 .unwrap()
                 .pairs
@@ -1003,7 +1356,7 @@ mod tests {
                 Err(MetaError::Unavailable)
             );
             assert_eq!(
-                store.list(KeyRange::prefix(b""), 1, None, opt).await,
+                store.list(KeyRange::all(), 1, None, opt).await,
                 Err(MetaError::Unavailable)
             );
             for minimum in [Revision(0), revision] {
@@ -1015,7 +1368,7 @@ mod tests {
                     Ok((revision, vec![Some(value.clone())]))
                 );
                 assert_eq!(
-                    store.list(KeyRange::prefix(b""), 1, None, opt).await,
+                    store.list(KeyRange::all(), 1, None, opt).await,
                     Ok(ListPage {
                         revision,
                         pairs: vec![(keys[0].clone(), value)],
