@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use ferrolap_catalog::{KeysType, TableMeta};
-use ferrolap_common::{Error, Result, TxnId};
+use ferrolap_common::{DbId, Error, Result, TxnId};
 use ferrolap_storage_api::{
     EngineKind, FormatCaps, PendingCommit, PredicateOps, ResolvedSnapshot, ScanPlan, ScanRequest,
     SendableBatchStream, TableFormat, TableHandle, TableHead, TableReader, TableWriter,
@@ -28,6 +28,7 @@ pub fn parquet_v0_writer_properties() -> WriterProperties {
 
 pub struct ColumnarFormat;
 
+#[async_trait]
 impl TableFormat for ColumnarFormat {
     fn kind(&self) -> EngineKind {
         EngineKind::Column
@@ -47,6 +48,17 @@ impl TableFormat for ColumnarFormat {
         Ok(Arc::new(ColumnarHandle {
             table: table.clone(),
         }))
+    }
+
+    async fn create(
+        &self,
+        _db: DbId,
+        _table: &TableMeta,
+        _store: Arc<dyn ObjectStore>,
+    ) -> Result<TableHead> {
+        Err(Error::unsupported(
+            "columnar table creation is not implemented in the phase-0 scaffold",
+        ))
     }
 }
 
@@ -147,6 +159,17 @@ mod tests {
         assert_eq!(format.kind(), EngineKind::Column);
         assert!(!format.capabilities().point_lookup);
         let _ = parquet_v0_writer_properties();
+    }
+
+    #[tokio::test]
+    async fn columnar_create_is_unsupported() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let table = table(KeysType::DupKeys, Orientation::Column);
+        let error = ColumnarFormat
+            .create(DbId(8), &table, store)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Unsupported);
     }
 
     #[tokio::test]

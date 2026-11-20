@@ -89,6 +89,12 @@ pub enum WriteSource {
     RowCompaction,
 }
 
+/// Publishes a prepared change and its metadata extras as one batch.
+///
+/// After the step 3 table-head `get` in storage design §5.5, use
+/// [`table_head_expect_from_get`](crate::table_head_expect_from_get) to build the
+/// `Expect` from the original bytes returned by the read. Re-encoding the head
+/// can change the bytes used for comparison.
 #[async_trait]
 pub trait Committer: Send + Sync {
     async fn commit(
