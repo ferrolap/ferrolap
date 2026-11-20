@@ -90,6 +90,8 @@ impl Default for ReadOptions {
     }
 }
 
+/// A half-open range `[start, end)` in lexicographic raw byte order.
+/// An empty `end` means the range is unbounded above.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyRange {
     pub start: MetaKey,
@@ -230,4 +232,88 @@ pub trait MetaStore: Send + Sync + 'static {
     async fn lease_revoke(&self, id: LeaseId) -> MetaResult<()>;
 
     async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream>;
+}
+
+impl MetaKey {
+    /// Wraps a raw byte key.
+    pub fn new(bytes: impl Into<Bytes>) -> Self {
+        Self(bytes.into())
+    }
+
+    /// Borrows the raw bytes of this key.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl KeyRange {
+    /// Builds a half-open range from raw byte bounds.
+    pub fn new(start: impl Into<Bytes>, end: impl Into<Bytes>) -> Self {
+        Self {
+            start: MetaKey::new(start),
+            end: MetaKey::new(end),
+        }
+    }
+
+    /// Builds a range containing exactly the keys starting with `prefix`.
+    pub fn prefix(prefix: &[u8]) -> Self {
+        let end = prefix
+            .iter()
+            .rposition(|&byte| byte != u8::MAX)
+            .map_or_else(Vec::new, |last| {
+                let mut end = prefix[..=last].to_vec();
+                end[last] += 1;
+                end
+            });
+        Self::new(Bytes::copy_from_slice(prefix), end)
+    }
+
+    /// Tests whether the raw byte key falls within the range.
+    pub fn contains(&self, key: &[u8]) -> bool {
+        key >= self.start.as_slice() && (self.end.0.is_empty() || key < self.end.as_slice())
+    }
+
+    /// Tests whether the bounds describe an empty range.
+    pub fn is_empty_range(&self) -> bool {
+        !self.end.0.is_empty() && self.start.as_slice() >= self.end.as_slice()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_bounds_and_membership() {
+        for (prefix, end, inside, outside) in [
+            (&b"ab"[..], &b"ac"[..], &b"abz"[..], Some(&b"ac"[..])),
+            (b"ab\xff\xff", b"ac", b"ab\xff\xffz", Some(b"ac")),
+            (b"\xff\xff", b"", b"\xff\xffz", Some(b"\xff")),
+            (b"", b"", b"anything", None),
+        ] {
+            let range = KeyRange::prefix(prefix);
+            assert_eq!(range.start.as_slice(), prefix);
+            assert_eq!(range.end.as_slice(), end);
+            assert!(!range.is_empty_range());
+            assert!(range.contains(prefix));
+            assert!(range.contains(inside));
+            if let Some(outside) = outside {
+                assert!(!range.contains(outside));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_ranges_are_half_open() {
+        let range = KeyRange::new("b", "d");
+        assert!(!range.contains(b"a"));
+        assert!(range.contains(b"b"));
+        assert!(range.contains(b"c"));
+        assert!(!range.contains(b"d"));
+        for range in [KeyRange::new("b", "b"), KeyRange::new("c", "b")] {
+            assert!(range.is_empty_range());
+            assert!(!range.contains(b"b"));
+        }
+        assert!(KeyRange::new("b", "").contains(b"\xff"));
+    }
 }

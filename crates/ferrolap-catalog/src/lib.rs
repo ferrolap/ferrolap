@@ -7,13 +7,20 @@
 //! `ferrolap-storage-api`. The storage crate re-exports it. `Committer` accepts
 //! only `CommitExtras` and does not take a `TxnManager`.
 
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
+
 mod keys;
+#[cfg(feature = "mem-store")]
+mod mem_store;
 mod meta;
 mod record;
 mod table;
 mod txn;
 
 pub use keys::table_head_key;
+#[cfg(feature = "mem-store")]
+pub use mem_store::{ManualClock, MemMetaStore};
 pub use meta::{
     BatchOutcome, IdSequence, KeyRange, LeaseId, LeaseInfo, LimitKind, ListCursor, ListPage,
     MetaError, MetaExpect, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, MetaWrite,

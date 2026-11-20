@@ -1247,6 +1247,7 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
+ "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-types",
  "futures",

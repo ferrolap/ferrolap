@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 description = "Catalog model, MetaStore, TxnManager, and commit extras."
 
+[features]
+# Reusable MetaStore conformance suite (`ferrolap_catalog::conformance`).
+conformance = []
+# In-memory `MemMetaStore`. Not for production use; not enabled by default.
+mem-store = []
+
 [dependencies]
 arrow = { workspace = true }
 async-trait = { workspace = true }
@@ -21,6 +27,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# Self dev-dependency: turns on the optional features for this crate's own tests.
+ferrolap-catalog = { workspace = true, features = ["conformance", "mem-store"] }
 tokio = { workspace = true }
 
 [lints]
