@@ -10,7 +10,7 @@
 > - 《存储层详细设计》草案 **r3.13**：`docs/design/storage-layer.md`。正文引用写作「存储 r3.13 §x」
 > - 架构师对 r2.1 的评审（`docs/design/reviews/distributed-metadata-design-review.md`）及对 r2.3 的书面复审（`docs/design/reviews/distributed-metadata-design-review-r2.3.md`）：第 1 项（基线与 HSAP）已在 r2.3 写入；第 2、3 项（`data_epoch` 冲突、MD12 宽限期公式）已在 r2.4 改正，本版按复审用语写清并改引存储 r3.13
 > - 术语表（`docs/glossary.md`，下称“术语表”）
-> - 项目经理转达的 PR #6 代码骨架定稿（2026-11-14）与架构师决策 A（2026-11-20）：`on_committed` 改收 `CommittedVersion`；MetaStore 值（`TableHead`、`x/txn/`、`x/lbl/`）编码为 `format_version = 1` 的紧凑 JSON（§1.9、§3.6、§7.2，r2.6）。仓库已迁至 [ferrolap/ferrolap](https://github.com/ferrolap/ferrolap)，旧地址由项目经理在文档 PR 中统一修改
+> - PR #6 代码骨架定稿（2026-11-14）与架构师决策 A（2026-11-20，决策记录 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`）：`on_committed` 改收 `CommittedVersion`；MetaStore 值（`TableHead`、`x/txn/`、`x/lbl/`）编码为 `format_version = 1` 的紧凑 JSON（§1.9、§3.6、§7.2，r2.6）。仓库已迁至 [ferrolap/ferrolap](https://github.com/ferrolap/ferrolap)，旧地址由项目经理在文档 PR 中统一修改
 > - 《数据接入详细设计》草案（`docs/design/data-ingestion.md`，下称“接入草案”）第 3、4、10、11、16 节
 > - 项目经理 2026-11-13 对本文 r1 决策项的答复（§10）
 > - 项目经理 2026-11-13 转达的 HSAP 排期及同日对 §3.10.4 的拍板（MD18 / §3.10）：阶段 0 持久化表级 `keys_type` / `primary_key` / `orientation` / `clustering_key`；阶段 1 交付生产 Unique/PK 表（默认行存点查）及按 PK 的 UPSERT / UPDATE / DELETE；Unique 冲突在同一 `write_batch` 线性化，错误码 `1062` / `23000`；索引根挂在 Snapshot 上，不进 MetaStore、不加表头指针；点查提交后 read-your-writes，默认仍为快照隔离；`hybrid` 为阶段 2 必达且须显式声明；TxnManager 仍在 `ferrolap-catalog`
@@ -29,7 +29,7 @@
 | **r2.3** | 2026-11-13 23:26 | 1. 按项目经理对原 §3.10.4 的拍板：Hybrid 不是 Unique/PK 默认形态，阶段 1 按行存点查交付，行列混存为阶段 2 必达且须显式声明；阶段 1 同时交付按 PK 的 UPSERT / UPDATE / DELETE（改 D8 验收与 D7 范围）；点查必须读到本会话已提交的行（提交后 read-your-writes），默认仍为 SI；Unique/PK 冲突用 `1062` / `23000`，TRUNCATE 等通用 Conflict 仍用 `1105` / `HY000`<br>2. 按存储 r3.10（HSAP-6 / HSAP-7）：索引根挂在 Snapshot（`ManifestKind::PkIndex`），`TableHead` 保持 `{version, snapshot_path, data_epoch}`，不加 `unique_index_root`；格式为自研不可变 `PkIndexV0`，元数据不另造一份<br>3. 按存储 r3.10 / 总体方案 Q13（MD19）：`UNIQUE KEY` 映射到同一套主键实现；catalog 保留用户写下的 `keys_type`；阶段 1 不支持二级 UNIQUE 或一张表多个 UNIQUE 索引，DDL 明确报错<br>4. 存储引用由 r3.3 改为 r3.10；预定入库路径记为 `docs/design/metadata.md`，不单独开 docs PR |
 | **r2.4** | 2026-11-13 23:30 | 1. 按架构师对 r2.1 的必须修改（项目经理要求改完再送复审）：§3.3 冲突矩阵 APPEND×OVERWRITE 改为进行中事务在 `data_epoch` 变化时返回 Conflict、不得 rebase；MD12 / §3.9 废弃「有效宽限期 = max(配置, 2×最长超时)」，只保留启动检查 `orphan_grace_period > 超时上限 + 5 分钟`，否则拒绝启动<br>2. 基线说明与第 1 项必须修改对齐：总体方案草案 v5、存储 r3.10（现行文件为 r3.11）<br>3. 按存储 r3.11 A-10 / P-d：`prepared_deadline` = prepare 时刻 + 剩余 `txn_timeout`，且不超过从 begin 起算的 `stream_load_max_timeout`（30 分钟）；`reap_expired` 同时回滚过期的 PREPARED |
 | **r2.5** | 2026-11-13 23:31 | 1. 对照架构师对 r2.3 的书面复审（`docs/design/reviews/distributed-metadata-design-review-r2.3.md`）：第 2、第 3 项必须修改已在 r2.4 写入（APPEND×OVERWRITE 在 `data_epoch` 变化时 Conflict、不得 rebase；MD12 以启动检查为唯一公式）。本版按评审用语把注 1 中「TRUNCATE 之前就开始的事务」与「已提交之后的新追加」再分开写清<br>2. 按项目经理要求，正文存储引用由 r3.10 改为当时的现行 **r3.11**；正文中仍写「MVP v3」的章节引用改为 **MVP v5**（章节号自 v3 起稳定）。修订记录中的历史表述不改 |
-| **r2.6** | 2026-11-20 | 1. 按 PR #6 骨架：`TxnManager::on_committed` 的参数改为 `CommittedVersion { table, version, snapshot_path }`；`Version` 放在 `ferrolap-common`；`CommittedVersion` 定义在 `ferrolap-catalog`（`txn.rs`），`impl From<&CommitResult> for CommittedVersion` 在 `ferrolap-storage-api`（`commit.rs`）（架构师已定）；`CommitExtras` 定义在 `ferrolap-catalog`，由 `ferrolap-storage-api` 再导出（§3.6.3）<br>2. 按架构师决策 A：MetaStore 值（`TableHead`、`x/txn/`、`x/lbl/`）改为 `format_version: u32 = 1` 首字段、固定字段顺序、无可选字段的 serde_json 紧凑编码，未知版本明确报错；取代原 MD5 的「1 字节版本 + prost」（§1.9、MD5）；S19 改为已决（§7.6、§11.2）；时间戳键名为 `start_ms`；`TxnRecord.ext` 编码为标准带填充 base64 字符串，非规范填充或非零尾位一律拒绝<br>3. §3.6.2 `TxnRecord` 去掉 `Option`：`label` / `reason` 无值为空串，`finish_ms` 无值为 0；确认状态 PREPARE / PREPARED / VISIBLE / ABORTED、`owner {node_id, incarnation}`、`kind` 含 `Internal`、`committed: Vec<(TableId, Version)>`；按架构师已定与代码对齐：`TxnKind` 补 `Upsert` / `Delete` / `RowCompaction`，`owner` 的 `node_id` / `incarnation` 为 `u64`<br>4. 未改仓库、未提 PR |
+| **r2.6** | 2026-11-20 | 1. 按 PR #6 骨架：`TxnManager::on_committed` 的参数改为 `CommittedVersion { table, version, snapshot_path }`；`Version` 放在 `ferrolap-common`；`CommittedVersion` 定义在 `ferrolap-catalog`（`txn.rs`），`impl From<&CommitResult> for CommittedVersion` 在 `ferrolap-storage-api`（`commit.rs`）（架构师已定）；`CommitExtras` 定义在 `ferrolap-catalog`，由 `ferrolap-storage-api` 再导出（§3.6.3）<br>2. 按架构师决策 A：MetaStore 值（`TableHead`、`x/txn/`、`x/lbl/`）改为 `format_version: u32 = 1` 首字段、固定字段顺序、无可选字段的 serde_json 紧凑编码，未知版本明确报错；取代原 MD5 的「1 字节版本 + prost」（§1.9、MD5）；S19 改为已决（§7.6、§11.2）；时间戳键名为 `start_ms`；`TxnRecord.ext` 编码为标准带填充 base64 字符串，非规范填充或非零尾位一律拒绝<br>3. §3.6.2 `TxnRecord` 去掉 `Option`：`label` / `reason` 无值为空串，`finish_ms` 无值为 0；确认状态 PREPARE / PREPARED / VISIBLE / ABORTED、`owner {node_id, incarnation}`、`kind` 含 `Internal`、`committed: Vec<(TableId, Version)>`；按架构师已定与代码对齐：`TxnKind` 补 `Upsert` / `Delete` / `RowCompaction`，`owner` 的 `node_id` / `incarnation` 为 `u64`<br>4. 本版正文中的存储引用统一改为现行 **r3.13**（r2.5 及以前的修订记录保持原样；MD19 等历史归因仍写 r3.12）；经 PR #7（`docs/decision-a-metadata-r2.6-storage-r3.13`）合入，决策记录见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md` |
 
 ---
 
@@ -75,7 +75,7 @@
 | **元数据节点（Metadata Node）** | 负责协议接入、解析、优化、调度、提交和元数据；阶段 1 起其中 3 或 5 个运行 openraft 元数据服务（voter），其余可作 learner。对照 Doris / StarRocks 的 FE 只出现在对比列 |
 | **计算节点（Compute Node）** | 执行查询片段、写数据文件、持有本地缓存的无状态节点（对照 BE / CN 只出现在对比列） |
 | **MetaStore** | 元数据 KV 抽象：`get` / `list` / `next_id` + 带 `Expect` 前置条件的 `write_batch`（术语表；MVP v5 §5.5）。CAS 就是批次中的 `Expect`。本文**不用** “MetaService” 指代自有组件 |
-| **表头（table head）** | 每张表在 MetaStore 中唯一的高频可变值 `TableHead { version, snapshot_path, data_epoch }`（存储 r3.13 §3.3；S2 已对齐） |
+| **表头（table head）** | 每张表在 MetaStore 中唯一的高频可变值 `TableHead`（三个状态字段 `{version, snapshot_path, data_epoch}` 加编码版本 `format_version`，共 4 个字段；存储 r3.13 §3.3；S2 已对齐） |
 | **Snapshot / Manifest / Segment** | 存储 r3.13 §2.1：Snapshot 是某版本的清单根（含全部 Manifest 引用）；Manifest 是一次提交新增的数据文件清单与统计；Segment 是数据文件。Databend Fuse 的 “Segment” 对应 Ferrolap 的 Manifest |
 | **bucket（分桶）** | 分布单元；每个 Segment 只属于一个 bucket（`DataFileEntry.bucket_id`）。“Tablet” 只作内部逻辑视图 =“某个 bucket 在当前 Snapshot 中的全部 Segment”，不对用户暴露；不使用 “Shard” 作产品术语 |
 | **调度组 / 资源组 / 计算组** | Scheduling Group / Resource Group / Compute Group（术语表）。不使用 “warehouse”“Workload Group” |
@@ -263,7 +263,7 @@ pub enum MetaError {
 | `c/sch/` | `c/sch/{table_id}/{schema_version}` | 历史 schema（元数据） | ALTER | 表的 GC 完成后 |
 | `c/stage/` | `c/stage/{stage_id}` | `StageMeta`（**接入定义**；凭证只存引用） | `CREATE STAGE`，经 `CatalogStore` | `DROP STAGE` / DROP DATABASE |
 | `c/stagen/` | `c/stagen/{db_id}/{name}` | `stage_id` | 同上；全局 Stage 的 `db_id = 0` | 同上 |
-| `t/head/` | `t/head/{table_id}` | `TableHead { version, snapshot_path, data_epoch }`（**存储定义**，存储 r3.13 §3.3） | 建表；每次提交（`Committer`） | DROP TABLE 同批 |
+| `t/head/` | `t/head/{table_id}` | `TableHead { format_version, version, snapshot_path, data_epoch }`（三个状态字段 `{version, snapshot_path, data_epoch}` 加编码版本 `format_version`；**存储定义**，存储 r3.13 §3.3） | 建表；每次提交（`Committer`） | DROP TABLE 同批 |
 | `t/pin/` | `t/pin/{table_id}/{pin_id}` | `{version, holder}`（元数据），绑定租约 | 超过保留窗口的长任务（阶段 1） | 租约到期自动删除 |
 | `x/txn/` | `x/txn/{txn_id}` | `TxnRecord`（**元数据定义**，含接入自定义的 `ext` 字节，§3.6.2） | `TxnManager` | 过期后由元数据后台任务删除（§3.7） |
 | `x/lbl/` | `x/lbl/{db_id}/{label}` | `LabelRecord { format_version, txn_id }`（元数据） | `TxnManager.begin` | 同上；仅当仍指向该事务时删除 |
@@ -288,14 +288,14 @@ pub enum MetaError {
 
 - **键编码、前缀、ID 分配归元数据**（上表），接入层在 `ferrolap-catalog::MetaKeys` 中按需申请新前缀，评审后加入本表。
 - **值格式按“谁拥有语义谁定义”**：`l/*` 与 `c/stage/` 的值由**接入层定义**（同意接入方的意见）；`x/txn/`、`x/lbl/`、`x/run/`、`x/exp/` 由元数据定义，因为 GC 安全点、过期清理、超时中止、DROP 级联都依赖这些字段；接入层需要的来源信息放进 `TxnRecord.ext`（不透明字节，接入定义）。`t/head/` 由存储定义。
-- **统一外层约定**（**已决 MD5，r2.6 按架构师决策 A 修订**）：元数据与存储定义的 MetaStore 值（`t/head/` 的 `TableHead`、`x/txn/` 的 `TxnRecord`、`x/lbl/` 的 `LabelRecord`，以及 `x/run/`、`x/exp/` 等元数据值）一律用 **serde_json 紧凑编码**（`serde_json::to_vec`，与存储 r3.13 §3.6.2 一致），规则：
+- **统一外层约定**（**已决 MD5，r2.6 按架构师决策 A 修订**）：元数据与存储定义的 MetaStore 值（`t/head/` 的 `TableHead`、`x/txn/` 的 `TxnRecord`、`x/lbl/` 的 `LabelRecord`；`x/run/`、`x/exp/` 的值为空，其余元数据值同理）一律用 **serde_json 紧凑编码**（`serde_json::to_vec`，与存储 r3.13 §3.6.2 一致），规则：
   1. **`format_version: u32` 为首字段**，阶段 0 取 **1**；
   2. **字段顺序固定**（按结构体声明顺序），不用 `HashMap` 等无序容器；
   3. **没有可选字段**：不用 `Option` / `null`，也不用 `skip_serializing_if`；“无值”用类型的零值表示（数字为 `0`，字符串为空串 `""`，列表为空数组），每个字段都总会被编码；
-  4. 解码时遇到未知的 `format_version` **明确报错**（不猜、不降级），由调用方返回错误而不是当作缺失；
-  5. 属性测试保证 encode → decode → encode 字节不变。
-  **v1 格式在合入 main 时冻结，之后任何线格式变更（含重命名键、改状态名或字符串值）必须升 `format_version` 并写明迁移。**只增加字段时提升 `format_version` 并写明迁移；接入层自有的 `l/*`、`c/stage/` 值建议沿用同一约定。原 MD5 的「1 字节格式版本 + protobuf（prost）」已废弃（S19 已决）。对象存储上的 Snapshot / Manifest 用 JSON（存储 r3.13 §5.4，Q5 / P3）是另一件事，不受本条影响。
-- **`Expect` 的用法约定**：读改写时，`expected` 一律使用**读到的原始字节**，不要“解码后再编码”回填，这样即使将来编码库升级导致字节变化也不会误报冲突。只有调用方自己构造期望值的场景（如 `TableHead`）才依赖确定性编码（MVP v5 §5.5）。
+  4. 解码时遇到未知的 `format_version` **明确报错**（不猜、不降级），由调用方返回错误而不是当作缺失；缺少 `format_version`、未知键、重复键同样报错；
+  5. 阶段 0 用黄金字节单测加 encode → decode → encode 往返单测保证字节不变；M1 前补 proptest 属性测试。
+  **v1 格式在合入 main 时冻结，之后任何线格式变更（含重命名键、改状态名或字符串值）必须升 `format_version` 并写明迁移。** 决策记录：`docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。只增加字段时提升 `format_version` 并写明迁移；接入层自有的 `l/*`、`c/stage/` 值建议沿用同一约定。原 MD5 的「1 字节格式版本 + protobuf（prost）」已废弃（S19 已决）。对象存储上的 Snapshot / Manifest 用 JSON（存储 r3.13 §5.4，Q5 / P3）是另一件事，不受本条影响。
+- **`Expect` 的用法约定**：读改写时，`expected` 一律使用**读到的原始字节**，不要“解码后再编码”回填，这样即使将来编码库升级导致字节变化也不会误报冲突。`TableHead` 也一样：Committer 做表头 `Expect` 时使用 `get` 读到的原始字节（存储 r3.13 §3.6.2 规则 (1)；代码侧为 `ferrolap-storage-api` 的 `table_head_expect_from_get`），不由调用方自己构造期望字节。确定性编码只是兜底保证（MVP v5 §5.5）。
 
 ---
 ## 2. 基于 openraft 的元数据服务
@@ -421,7 +421,7 @@ internal catalog
     ├── Table(table_id)
     │   ├── TableMeta   : 列、keys_type（按用户语法原样保留）、primary_key、orientation、clustering_key、分区方案、分桶方案、properties、schema_version（§3.10；阶段 0 即持久化 keys_type 与后三项）
     │   ├── schema 历史  : c/sch/{table_id}/{schema_version}
-    │   └── TableHead   : {version, snapshot_path, data_epoch}（存储 r3.13 §3.3；行存与列存共用）
+    │   └── TableHead   : {format_version, version, snapshot_path, data_epoch}（三个状态字段 `{version, snapshot_path, data_epoch}` 加编码版本 `format_version`；存储 r3.13 §3.3；行存与列存共用）
     ├── Stage(stage_id)            （接入草案 §10；阶段由项目经理定）
     └── RoutineLoadJob(job_id)     （阶段 1，接入草案 §11）
 ```
@@ -558,15 +558,15 @@ pub struct TxnRecord {                  // x/txn/{txn_id} 的值（元数据定�
     pub db_id: DbId,
     pub tables: Vec<TableId>,
     pub label: String,                  // 无 label 为空串 ""（不用 Option）
-    pub kind: TxnKind,                  // Insert | StreamLoad | Files | Copy | RoutineLoad | Compaction | ManifestMerge | Upsert | Delete | RowCompaction | Internal
+    pub kind: TxnKind,                  // Insert | StreamLoad | Files | Copy | RoutineLoad | Compaction | ManifestMerge | Internal；Upsert | Delete | RowCompaction 阶段 1 启用，阶段 0 不生成
     pub state: TxnState,                // PREPARE | PREPARED | VISIBLE | ABORTED（PREPARED 预留给 2PC，阶段 0 不实现）
     pub owner: TxnOwner,                // {node_id: u64, incarnation: u64}；单机为本进程
-    pub created_at: SystemTime,         // JSON 键名为 start_ms（u64 毫秒；不用 created_at_ms）
-    pub deadline: SystemTime,           // JSON 键名为 deadline_ms（u64 毫秒）
+    pub start_ms: u64,                  // 事务开始时间（Unix 毫秒）；JSON 键名同名，不用 created_at_ms
+    pub deadline_ms: u64,               // 超时截止时间（Unix 毫秒）；JSON 键名同名
     pub finish_ms: u64,                 // 未结束为 0（不用 Option）
     pub committed: Vec<(TableId, Version)>,   // VISIBLE 时填写，其余为空数组
     pub reason: String,                 // ABORTED 时填写，其余为空串 ""
-    pub ext: Bytes,                     // 接入层自定义（来源信息、统计等），元数据不解析；无则为空。JSON 中编码为标准字母表、带填充的 base64 字符串（RFC 4648 §4；空为 ""），解码拒绝非规范填充与非零尾位
+    pub ext: Vec<u8>,                   // 线上为 base64 字符串；接入层自定义（来源信息、统计等），元数据不解析；无则为空。JSON 中编码为标准字母表、带填充的 base64 字符串（RFC 4648 §4；空为 ""），解码拒绝非规范填充与非零尾位
 }
 
 pub struct TxnOwner {
@@ -583,9 +583,9 @@ pub struct LabelRecord {                // x/lbl/{db}/{label} 的值
 “无值”的判定一律看零值：`label == ""` 表示没有 label，`finish_ms == 0` 表示未结束，`reason == ""` 表示无中止原因；因此用户提交的 label 不得为空串（`begin` 校验）。
 
 **v1 线格式（与 PR #6 的 `ferrolap-catalog/src/record.rs` 一致）**：
-- `TxnRecord` 的 JSON 键按此顺序：`format_version`、`txn_id`、`db_id`、`tables`、`label`、`kind`、`state`、`owner`、`start_ms`、`deadline_ms`、`finish_ms`、`committed`、`reason`、`ext`。时间键名是 `start_ms`（对应结构体的 `created_at`），不是 `created_at_ms`。
+- `TxnRecord` 的 JSON 键按此顺序：`format_version`、`txn_id`、`db_id`、`tables`、`label`、`kind`、`state`、`owner`、`start_ms`、`deadline_ms`、`finish_ms`、`committed`、`reason`、`ext`。时间键名是 `start_ms` 与 `deadline_ms`（结构体字段同名，均为 `u64` Unix 毫秒），不是 `created_at_ms`。
 - `state` 的字符串值：`"PREPARE"`、`"PREPARED"`、`"VISIBLE"`、`"ABORTED"`（大写，不接受旧的小写名，也没有 `Unknown`）。
-- `kind` 的字符串值（snake_case）：`"insert"`、`"stream_load"`、`"files"`、`"copy"`、`"routine_load"`、`"compaction"`、`"manifest_merge"`、`"upsert"`、`"delete"`、`"row_compaction"`、`"internal"`。
+- `kind` 的字符串值（snake_case）：`"insert"`、`"stream_load"`、`"files"`、`"copy"`、`"routine_load"`、`"compaction"`、`"manifest_merge"`、`"upsert"`、`"delete"`、`"row_compaction"`、`"internal"`。其中 `upsert` / `delete` / `row_compaction` 阶段 1 启用，阶段 0 不生成，但编码保留。
 - `owner` 编码为对象 `{"node_id":..,"incarnation":..}`；`committed` 编码为对象数组 `[{"table":..,"version":..}]`，每项对应 `(TableId, Version)`，无提交时为 `[]`。
 - `ext` 编码为 RFC 4648 §4 标准字母表、带 `=` 填充的 base64 字符串，空为 `""`；解码要求规范形式（拒绝缺填充、多余填充和非零尾位），因此 encode → decode → encode 字节不变。
 - `LabelRecord` 为 `{"format_version":1,"txn_id":..}`。
@@ -599,7 +599,7 @@ pub struct LabelRecord {                // x/lbl/{db}/{label} 的值
 // ferrolap-catalog
 #[async_trait]
 pub trait TxnManager: Send + Sync {
-    /// 分配 TxnId，写 x/txn/{id} = PREPARE{created_at, deadline, kind, tables}，并写入 x/run/。
+    /// 分配 TxnId，写 x/txn/{id} = PREPARE{start_ms, deadline_ms, kind, tables}，并写入 x/run/。
     /// 带 label 时同批预占 x/lbl/{db,label}（Expect 不存在或指向 ABORTED 事务）。
     /// label 已被占用 → Err(LabelAlreadyExists{existing})
     async fn begin(&self, req: BeginTxn) -> Result<TxnHandle>;
@@ -617,7 +617,7 @@ pub trait TxnManager: Send + Sync {
     /// 置 ABORTED{reason}；Expect 仍为 PREPARE，已 VISIBLE 的不改
     async fn abort(&self, h: TxnHandle, reason: AbortReason) -> Result<()>;
 
-    /// 状态为 PREPARE 的事务中最早的 created_at；无则 None（GC 用，存储 r3.13 §5.7）。
+    /// 状态为 PREPARE 的事务中最早的 start_ms；无则 None（GC 用，存储 r3.13 §5.7）。
     /// 只统计 PREPARE，不含 PREPARED。
     async fn oldest_active_start(&self) -> Result<Option<SystemTime>>;
     /// `oldest_active_start` 的别名，返回 Unix 毫秒。对外与存储交互以 `oldest_active_start` 为准。
@@ -679,7 +679,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 
 #### 3.6.4 超时、中止与恢复
 
-- `deadline = created_at + min(timeout, 上限)`。按事务种类取值（存储 r3.13 §5.8，P-a）：INSERT / `FILES()` 默认 `query_timeout`（300s），上限 `txn_timeout = 30m`；Stream Load 默认 **10 分钟**，上限 `stream_load_max_timeout = 30m`（请求头超过上限则截到 30m 并警告）；Compaction / Manifest 合并用 `txn_timeout`。数据接入已确认：导入 / 事务超时默认 10 分钟、上限 30 分钟；**3 天只是 label 保留期，不是超时上限**。以这一理解为准。
+- `deadline_ms = start_ms + min(timeout, 上限)`。按事务种类取值（存储 r3.13 §5.8，P-a）：INSERT / `FILES()` 默认 `query_timeout`（300s），上限 `txn_timeout = 30m`；Stream Load 默认 **10 分钟**，上限 `stream_load_max_timeout = 30m`（请求头超过上限则截到 30m 并警告）；Compaction / Manifest 合并用 `txn_timeout`。数据接入已确认：导入 / 事务超时默认 10 分钟、上限 30 分钟；**3 天只是 label 保留期，不是超时上限**。以这一理解为准。
 - **`prepared_deadline`（存储 r3.13 A-10 / P-d）**：阶段 1 的 2PC 在 `prepare` 时写入。值为 prepare 时刻加上该事务剩余的 `txn_timeout`，且不超过从 `begin` 起算的 `stream_load_max_timeout`（30 分钟）。因此 2PC 不会把“最长事务超时”抬到超过 30 分钟，启动宽限期检查不必另加一项。
 - **`reap_expired`**（单机：本进程 `background` 调度组，间隔初始值 60 秒，与存储 r3.13 §5.8 一致；集群：持有 `sys/owner/meta-janitor` 租约的那个元数据节点）必须同时处理两类超时：已过 `deadline` 的 PREPARE，以及已过 `prepared_deadline` 的 PREPARED，均置为 `ABORTED("timeout")`。PREPARE 扫描 `x/run/`，批次为 `[Expect(x/txn == PREPARE 原始字节), Put(x/txn = ABORTED{reason}), Delete(x/run/..), Put(x/exp/..)]`；（集群）`owner` 节点已不存在 / incarnation 不同的 PREPARE 同样中止。PREPARED 不在 `x/run/`，扫描结构阶段 1 与存储对齐（例如 prepare 时写入到期索引），批次 `Expect` 为 PREPARED 原始字节。同一方法也扫描 `x/exp/` 做终态清理（§3.7）。
 - **防僵尸提交**：被中止事务的持有者稍后提交时，`Expect(x/txn == PREPARE)`（或 2PC 的 `Expect(PREPARED)`）不满足，整批不生效。
@@ -1189,7 +1189,7 @@ pub enum CommitOutcome {
 | # | 内容 | 状态 | 依据 / 仍需确认 |
 | --- | --- | --- | --- |
 | S1 | 术语 Snapshot → Manifest → Segment | **已对齐** | 存储 r3.13 §0、§2.1；术语表 |
-| S2 | `TableHead` 字段 | **已对齐** | 存储 r3.13 §3.3：`version` + `snapshot_path` + `data_epoch`（P-c）。本文采纳，不加 `summary`，也不加 `unique_index_root`（存储 r3.13 HSAP-6） |
+| S2 | `TableHead` 字段 | **已对齐** | 存储 r3.13 §3.3：三个状态字段 `version` + `snapshot_path` + `data_epoch`（P-c），外加编码版本 `format_version`（r2.6，决策 A）。本文采纳，不加 `summary`，也不加 `unique_index_root`（存储 r3.13 HSAP-6） |
 | S3 | 提交器命名 `Committer` | **已对齐** | 存储 r3.13 §3.4 |
 | S4 | 冲突检测所需的增量摘要（operation、增删 Manifest、**分区集合**、DelVector、`schema_version`） | **部分对齐，仍开放（MD7 细节）** | 存储 r3.13 §5.3：`Snapshot.operation`、完整 `manifests` 列表、`ManifestRef.added_in_version` / `buckets` / 列汇总，增删 Manifest 可推导；`statistics()` 增量汇总已具备。**仍没有分区集合**（`ManifestRef` 无 `partitions`；`SnapshotOp` 无 Overwrite 目标范围）。提案见 §3.4 P-1~P-4 |
 | S5 | `PendingCommit` 可序列化、可合并；谁写 Manifest | **已对齐** | 存储 r3.13 §3.4、§5.5：`Append { manifests: Vec }`，去掉 `label`，可序列化；阶段 0 不持久化，2PC 时再要求。调用方合并多个 writer 的 Manifest |
@@ -1206,7 +1206,7 @@ pub enum CommitOutcome {
 | S16 | GC 参数与安全点接口 | **公式已对齐**（其余见右） | 存储 r3.13 §5.7 / §5.8 已调用 `oldest_active_start()`（只计 PREPARE），`prepared_manifests` 按引用保护，启动检查 `orphan_grace_period > 超时上限 + 5min`。**MD12 现以该启动检查为唯一公式**，不再定义「有效宽限期 = max(配置, 2×超时)」。单机默认 1h、集群默认 6h，均满足 30m + 5m。请存储按配置值本身做 GC，不要再计算第二套宽限期；单机内存 pin 保留，集群普通查询不登记 pin（§3.9） |
 | S17 | 单机也写事务记录，启动时把未完成的 PREPARE 置为 ABORTED | **已对齐** | 存储 r3.13 §5.6、§5.8、§11.1 P10：启动调用 `recover_on_startup`，只清 PREPARE，保留 PREPARED |
 | S18 | 提交批次开放 `CommitExtras`；Committer 只写表头；txn / label 由 TxnManager 经 extras 传入；label 在 begin 预占 | **已对齐** | 存储 r3.13 §3.4、§3.6.3、§5.5、§11.1 A2 / R1 / 导入侧 S1–S2。提交批次含 `Expect(label == txn)`（若有）+ `Expect(txn == PREPARE)` + `Put(txn = VISIBLE)` |
-| **S19** | MetaStore 值编码 | **已决（r2.6，架构师决策 A）** | `TableHead`、`x/txn/`、`x/lbl/` 的值为 `format_version = 1` 首字段、固定顺序、无可选字段的 serde_json 紧凑编码，未知版本报错（§1.9）。与存储 r3.12 §3.6.2 的 serde_json 方向一致；差别是**不再有可选字段 / `null`**，无值用 `0` / 空串，存储 r3.13 §3.6.2 已同步。原 MD5 的 protobuf 方案废弃。代码侧由 PR #6 对齐 |
+| **S19** | MetaStore 值编码 | **已决（r2.6，架构师决策 A）** | `TableHead`、`x/txn/`、`x/lbl/` 的值为 `format_version = 1` 首字段、固定顺序、无可选字段的 serde_json 紧凑编码，未知版本报错（§1.9）。与存储 r3.13 §3.6.2 一致：serde_json 紧凑编码，**不再有可选字段 / `null`**，无值用 `0` / 空串；存储 r3.13 §3.6.2 已同步。原 MD5 的 protobuf 方案废弃。代码侧由 PR #6 对齐 |
 
 ---
 

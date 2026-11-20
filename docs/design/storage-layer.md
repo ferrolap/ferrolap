@@ -43,6 +43,7 @@
 - §3.6.2：MetaStore 中会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）不使用可选字段，无值写 0 或空串；紧凑 JSON，`format_version: u32 = 1` 为首字段，字段顺序固定，遇到未知版本报错（与元数据 r2.6 一致）。Snapshot / Manifest 不受此约束，仍保留 `#[serde(default)]` 前向兼容（§5.4）；M1 前补 `MANIFEST_FORMAT_VERSION` 常量与 v2 拒绝测试。
 - §3.3 / §3.4：`Version` 定义位置改为 `ferrolap-common`；`CommitResult` 增加 `table: TableId`。
 - §3.6.3：`TxnManager::on_committed` 改为接收 `&CommittedVersion { table, version, snapshot_path }`（定义在 `ferrolap-catalog`，`ferrolap-storage-api` 提供 `From<&CommitResult>`），`ferrolap-catalog` 因此不依赖 `storage-api`。
+- PR #7 评审后补充：§5.4 正文写明 `MANIFEST_FORMAT_VERSION` 单独定义、M1 的 `decode_snapshot` / `decode_manifest` 只接受 1 并各有 v2 被拒绝测试；表头指针各处写全四个字段（`format_version` + 三个状态字段）；`TableHead` 不直接 derive serde，只经专用 codec；`point_lookup` 的快照不一致返回 Internal 写入 §3.4；测试要求改为黄金字节 + 往返单测（阶段 0）、M1 前补 proptest；决策记录见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
 - §1.2.1、§6.7 开头、§11.2：`storage-hsap-draft.md` 已被本文取代，不在仓库中；仍开放的行存实现细节改指本文 §6.7。
 
 ### r3.11 → r3.12（DEP-06 里程碑映射：S0 / 未实现写入报错）
@@ -195,7 +196,7 @@ HSAP（含行存点查）是必做能力，不是可选项，也不再写成「�
 
 | Ferrolap 术语 | 含义 | 可变性 | 存放 |
 | --- | --- | --- | --- |
-| **表头指针**（table head） | `table_head[table_id] = { version, snapshot_path }` | **唯一可变状态**，CAS 更新 | `MetaStore`（redb） |
+| **表头指针**（table head） | `table_head[table_id] = TableHead { format_version, version, snapshot_path, data_epoch }`（三个状态字段加编码版本，§3.3） | **唯一可变状态**，CAS 更新 | `MetaStore`（redb） |
 | **Snapshot** | 表某一版本的清单根：版本号、父版本、schema 版本、Manifest 列表及每个 Manifest 的汇总统计、表级汇总统计 | 不可变 | 对象存储 |
 | **Manifest** | 一组数据文件的清单 + 文件级统计；正常写入时一次提交产生一个，Compaction / Manifest 合并会产生新的 Manifest；可被多个 Snapshot 共享 | 不可变 | 对象存储 |
 | **Segment**（数据文件） | 不可变数据文件。列存 v0 = Parquet，列存 v1 = 阶段 2 自研列式；行存 v0 = RowSegment（阶段 1，§6.7） | 不可变 | 对象存储 |
@@ -264,8 +265,9 @@ pub struct Version(pub u64);          // 表级；0 = 建表时的空 Snapshot�
 pub type BucketId = u32;
 pub type FileId = uuid::Uuid;         // UUIDv7（v3 §4.2），列存/行存数据文件、PkIndex、Manifest、Snapshot 都用它命名
 
-/// MetaStore 中的表头，唯一可变状态
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// MetaStore 中的表头，唯一可变状态。不直接 derive serde：只经 storage-api 的专用 codec 编解码（§3.6.2），
+/// 这样才能拒绝未知键、重复键和未知 format_version
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableHead {
     pub format_version: u32,          // 首字段；编码版本，阶段 0 = 1，不是表状态（r3.13）
     pub version: Version,
@@ -307,7 +309,8 @@ pub trait TableReader: Send {
     fn plan(&self, req: &ScanRequest) -> Result<ScanPlan>;
     /// 通用扫描（MemEngine 与兜底路径）；列存的主路径是 §9 的 DataFusion 原生计划
     fn scan(&self, req: ScanRequest) -> Result<SendableBatchStream>;
-    /// 与 TableHandle::point_lookup 同一方法。reader 已绑定快照，lookup 时传入该快照，不得改绑到别的 Snapshot。
+    /// 与 TableHandle::point_lookup 同一方法。reader 已绑定快照，lookup 时传入该快照，不得改绑到别的 Snapshot；
+    /// 实现发现传入的快照与绑定的不一致（按 `snapshot_path` 比较）时返回 Internal。
     fn point_lookup(&self) -> Option<&dyn PointLookup> { None }
 }
 
@@ -344,6 +347,7 @@ pub enum CommitOp {
 }
 
 /// [r3] 调用方随提交一起原子写入的附加元数据（S1）。用类型限制：expects 只能是条件，writes 只能是写。
+/// r3.13：`CommitExtras`、`MetaExpect`、`MetaWrite` 定义在 `ferrolap-catalog`，由 `ferrolap-storage-api` 再导出（`pub use`）。
 /// Committer 把它们与表头的 Expect/Put 合成一个 MetaStore::write_batch，即同一个 redb 写事务。
 #[derive(Default)]
 pub struct CommitExtras {
@@ -452,7 +456,7 @@ v3 §5.5 已按此形式定义，原来单独的 `compare_and_swap` 变成批次
 #### 3.6.2 redb 实现约束（架构师意见 5）
 
 - **同步 API**：redb 是同步库，`ferrolap-meta-local` 的每次调用在 `tokio::task::spawn_blocking` 中执行；一次 `write_batch` = 一个 `WriteTransaction`：逐项读取并比较 `Expect` → 任一不满足就 `abort` 返回 `Conflict` → 全部满足再执行写入，`Durability::Immediate` 提交。
-- **确定性编码**：`Expect` 按字节比较。规则：(1) Committer 做表头 `Expect` 时使用**第 3 步 `get` 读到的原始字节**，不把解码后的结构重新编码再比较，这是主要保证；(2) 所有会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）用固定字段顺序的 struct 编码（`serde_json::to_vec` 紧凑格式，不含 `HashMap`、浮点数；**不使用可选字段**，无值写 0 或空串；`format_version: u32 = 1` 为首字段，字段顺序固定；读到未知 `format_version` 报错，不按旧格式猜测解析，r3.13 / 架构师决策 A，与元数据 r2.6 一致）。`TxnRecord` 的 `ext` 为标准 base64 字符串、`committed` 为 `[{table, version}]`，详见元数据 r2.6 §3.6.2。v1 格式在合入 main 时冻结，之后任何线格式变更必须升 `format_version`。Snapshot / Manifest 不在此列，仍按 §5.4 保留 `#[serde(default)]`；(3) 一致性测试中加“编码 → 解码 → 编码字节不变”的属性测试。
+- **确定性编码**：`Expect` 按字节比较。规则：(1) Committer 做表头 `Expect` 时使用**第 3 步 `get` 读到的原始字节**，不把解码后的结构重新编码再比较，这是主要保证；(2) 所有会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）用固定字段顺序的 struct 编码（`serde_json::to_vec` 紧凑格式，不含 `HashMap`、浮点数；**不使用可选字段**，无值写 0 或空串；`format_version: u32 = 1` 为首字段，字段顺序固定；读到未知 `format_version` 报错，不按旧格式猜测解析，r3.13 / 架构师决策 A，与元数据 r2.6 一致）。`TxnRecord` 的 `ext` 为标准 base64 字符串、`committed` 为 `[{table, version}]`，详见元数据 r2.6 §3.6.2。v1 格式在合入 main 时冻结，之后任何线格式变更必须升 `format_version`。Snapshot / Manifest 不在此列，仍按 §5.4 保留 `#[serde(default)]`；(3) 阶段 0 用黄金字节单测加“编码 → 解码 → 编码字节不变”的往返单测；M1 前补 proptest 属性测试。决策记录：`docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`。
 - **串行化**：redb 同一时刻只允许一个写事务，所有表的提交、label 预占、txn 状态更新都在 redb 内串行。每个写事务都带 fsync（`Immediate`），所以提交吞吐的上限约等于“每秒可完成的 fsync 次数”。这不影响正确性；阶段 0 的高频小写入已由 `max_files_per_table` 保护（v3 P9），提交延迟与吞吐在 M8 基准中实测，不在此给数字。为了不让长批次拖慢别人：`CommitExtras` 项数上限 `meta_batch_max_ops`（初始值 1,024），label 过期清理分批删除（每批 ≤ 1,024 键）。
 - 阶段 1 的 openraft 状态机把整个批次作为一条带前置条件的日志项确定性地应用（v3 §5.5）。
 
@@ -467,11 +471,11 @@ v3 只在 §5.5 / §9 M3 写了“事务记录（含开始时间，供 GC 保护
 // ferrolap-catalog（建议）
 #[async_trait]
 pub trait TxnManager: Send + Sync {
-    /// 分配 TxnId，写 txns[txn] = PREPARE{created_at, deadline, kind, tables}；带 label 时同批预占
+    /// 分配 TxnId，写 txns[txn] = PREPARE{start_ms, deadline_ms, kind, tables}；带 label 时同批预占
     /// labels[db,label]（Expect 不存在或指向 ABORTED 事务）。label 已被占用 → Err(LabelAlreadyExists{existing})
     async fn begin(&self, req: BeginTxn) -> Result<TxnHandle>;
     /// 给 Committer 用的附加条件与写入：Expect(txns[txn] == 本 handle 持有的 PREPARE 字节)、
-    /// Expect(labels[db,label] == txn)（若有）、Put(txns[txn] = VISIBLE{version, committed_at})
+    /// Expect(labels[db,label] == txn)（若有）、Put(txns[txn] = VISIBLE{committed, finish_ms})
     fn commit_extras(&self, h: &TxnHandle) -> CommitExtras;
     /// 提交成功后的内存状态更新（持久状态已在提交批次中写入）。
     /// r3.13：参数为 ferrolap-catalog 的 CommittedVersion { table, version, snapshot_path }，
@@ -479,7 +483,7 @@ pub trait TxnManager: Send + Sync {
     fn on_committed(&self, h: TxnHandle, c: &CommittedVersion);
     /// 置 ABORTED{reason}；Expect 仍为 PREPARE，已 VISIBLE 的不改
     async fn abort(&self, h: TxnHandle, reason: AbortReason) -> Result<()>;
-    /// 状态为 PREPARE 的事务中最早的 created_at；无则 None（GC 用，§5.7）
+    /// 状态为 PREPARE 的事务中最早的 start_ms；无则 None（GC 用，§5.7）
     async fn oldest_active_start(&self) -> Result<Option<SystemTime>>;
     /// PREPARED（2PC）事务引用的 Manifest，GC 把它们加入可达集合（§5.8，阶段 0 恒为空）
     async fn prepared_manifests(&self, table: TableId) -> Result<Vec<String>>;
@@ -658,7 +662,7 @@ put_multipart_opts → complete:
 
 ### 5.2 P2 结论：表头指针放在 MetaStore（redb），用 CAS 更新
 
-**结论**：`table_head[table_id] = { version, snapshot_path }` 存在 `MetaStore` 中，提交点是 redb 事务中的 CAS（`Durability::Immediate`）。catalog 也在 `MetaStore`。对象存储条件写（Iceberg/Delta 式）作为阶段 3 的可选“无状态”模式（Q9 已定）。
+**结论**：`table_head[table_id] = TableHead { format_version, version, snapshot_path, data_epoch }`（三个状态字段加编码版本，§3.3）存在 `MetaStore` 中，提交点是 redb 事务中的 CAS（`Durability::Immediate`）。catalog 也在 `MetaStore`。对象存储条件写（Iceberg/Delta 式）作为阶段 3 的可选“无状态”模式（Q9 已定）。
 
 **理由**：
 1. **本地后端做不到对象存储 CAS**：object_store 0.13.2 的 `LocalFileSystem` 对 `PutMode::Update` 直接返回 `NotImplemented`（§4.3）；只靠 `PutMode::Create` 做“版本文件抢占”还需要额外的“最新版本发现”机制（列举或指针文件），复杂度更高。
@@ -770,6 +774,8 @@ pub struct TableSummary {
 
 **结论**：阶段 0 用 `serde_json`，文件扩展名 `.json`，每个文件带 `format_version`；读取时按扩展名和 `format_version` 分派，新字段一律 `#[serde(default)]`，读者忽略未知字段，保证前向兼容。暂不压缩。
 
+**格式版本（r3.13，决策 A 的边界）**：`format_version` 对 Snapshot 和 Manifest 都是必填字段，不用 `serde(default)` 补默认值；只有与版本无关的字段（`properties`、`kind`、`deletion_vector`、`ndv_sketch`）可以 `serde(default)`。Snapshot 与 Manifest 各自定义版本常量，Manifest 单独用 `MANIFEST_FORMAT_VERSION`，不复用 `SNAPSHOT_FORMAT_VERSION`。M1 的 `decode_snapshot` / `decode_manifest` 按扩展名和 `format_version` 分派，只接受 `format_version = 1`，两者各有一条“v2 被拒绝”的测试。这两类文件不做字节比较，所以不受 MetaStore 值“无可选字段”规则约束（§3.6.2）。
+
 **理由**：MVP 的规模下（单表文件数上限 `max_files_per_table = 10,000`，v3 §5.4）Manifest 和 Snapshot 都很小，JSON 的解析开销不是瓶颈，且已有快照缓存（§7），常规查询根本不读这些文件；JSON 便于人工检查、测试比对和故障排查；serde 让以后切到二进制编码（protobuf/prost 等）只需新增一种扩展名，不改数据模型。何时切换由 S3 冒烟测试和 M8 基准中的快照加载耗时决定（Q5 已定 JSON）。
 
 ### 5.5 提交流程（v3 §5.4 的细化）
@@ -785,7 +791,7 @@ TableWriter.finish()
 Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用方自己的 extras)
                                                   # 单机：按表持有提交锁，锁内只做 3~5
  0. 校验 extras：键不得落在存储保留前缀（table_head/、catalog 对象），项数 ≤ meta_batch_max_ops，否则 Internal
- 3. get(table_head[t]) → 原始字节 B 与解码值 (v, path)；不存在 → TableNotFound（表已 DROP，S10），不重试
+ 3. get(table_head[t]) → 原始字节 B 与解码值 head（version v、snapshot_path、data_epoch；经 codec 解码，未知 format_version 报错）；不存在 → TableNotFound（表已 DROP，S10），不重试
     从快照缓存取 ResolvedSnapshot（未命中则从对象存储读）
     检查：schema_version ≠ pending.expected_schema_version → SchemaChanged，不重试（S12）
           data_epoch ≠ pending.expected_data_epoch → Conflict（表已被 TRUNCATE，P-c），不重试，避免把行写回空表
@@ -796,10 +802,10 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
           首次进入第 3 步时 head 一次本次新增的每个 Manifest，确认仍存在（吸收远端 PR 的“CAS 前核对”）
     生成 Snapshot v+1：Append/Replace 为 旧列表（Replace 时去掉 remove）+ 新 Manifest；Truncate 为 空列表
     put snapshot/<v+1 补零 20 位>_<uuidv7>.json（PutMode::Create）
-    Put 表头时写入 (v+1, path', data_epoch')（Truncate 时 epoch +1，其余不变）
+    Put 表头时写入 TableHead{format_version=1, v+1, path', data_epoch'}（Truncate 时 epoch +1，其余不变）
  4. MetaStore.write_batch([
         Expect(table_head[t] == B),                         # 第一项（§3.6.1）
-        Put(table_head[t] = (v+1, path')),
+        Put(table_head[t] = TableHead{format_version=1, v+1, path', data_epoch'}),   # 编码后的紧凑 JSON
         extras.expects...,                                   # 例：Expect(txns[txn] == PREPARE 字节)、Expect(labels[db,label] == txn)
         extras.writes...                                     # 例：Put(txns[txn] = VISIBLE)、Put(rl_progress[...])
     ])，redb Durability::Immediate                          ← 提交点
@@ -1397,7 +1403,7 @@ pub fn build_parquet_exec(
 
 ### 12.2 仍需总体方案修改的条目
 
-当前总体方案已是草案 v5，并已改引存储设计 r3.12。下表早期按 v3 列出；第 9 条已关闭。其余条目若 v5 已吸收，以 v5 正文为准，不必倒退。
+当前总体方案已是草案 v5，并已改引存储设计 r3.13（PR #7 起；此前为 r3.12）。下表早期按 v3 列出；第 9 条已关闭。其余条目若 v5 已吸收，以 v5 正文为准，不必倒退。
 
 | # | v3 现状 | 本设计（r3） | 建议 v3 怎么改 |
 | --- | --- | --- | --- |
