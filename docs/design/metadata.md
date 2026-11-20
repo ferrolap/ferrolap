@@ -450,7 +450,7 @@ internal catalog
   }
   ```
 
-  1. **整体顺序**：`allocate_table_id` → `TableFormat::create`（存储先写 Version 0 的空 Snapshot）→ `initial_head_extras` → `create_table`。`create_table` 发批次前先做 **max_age 快速失败检查**：`now - UUIDv7(snapshot_path) 的时间戳 ≤ create_table_max_age`（初始值 `orphan_grace_period / 2`，启动检查要求严格小于 `orphan_grace_period`），超过则不发批次，返回下面的可重试错误。
+  1. **整体顺序**：`allocate_table_id` → `TableFormat::create`（存储先写 Version 0 的空 Snapshot）→ `initial_head_extras` → `create_table`。`create_table` 发批次前先做 **max_age 快速失败检查**：`now - UUIDv7(snapshot_path) 的时间戳 ≤ create_table_max_age`（初始值 `orphan_grace_period / 2`，启动检查要求严格小于 `orphan_grace_period`），超过则不发批次，返回下面的可重试错误。**【待决】** 这项检查需要 `head.snapshot_path` 里的 UUIDv7 时间戳，但 catalog 不解码表头，`CommitExtras` 也只有 `expects` / `writes`：由 DDL 层在调用前检查，还是给 `create_table` 增加一个时间戳 / 路径参数，需要架构师与存储确认；在确认前，M1 实现不得让 catalog 依赖存储 codec。
   2. **入口校验**：`meta.db_id == db`；表名先按 MVP v5 §6.8 规范化，再构造 `c/tbn` 键。`head.expects` 与 `head.writes` 的每个键都必须等于 `table_head_key(meta.id)`，且 `writes` 恰好一项、必须是 `Put`；否则返回 `Internal`，不发批次。
   3. **批次顺序**：
      - 第 0 项：`Expect(c/db/{db} == 读到的原始字节)`，前提是读到的 `state == Normal`，以防与 DROP DATABASE 并发（§3.8）；
