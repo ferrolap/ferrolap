@@ -10,74 +10,116 @@ use ferrolap_common::Error;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MetaKey(pub Bytes);
 
+/// Revision identifying a metadata view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Revision(pub u64);
 
+/// Identifier assigned to a lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LeaseId(pub u64);
 
+/// Identity and lifetime of a granted or renewed lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseInfo {
+    /// Lease identifier.
     pub id: LeaseId,
+    /// Granted time to live.
     pub ttl: Duration,
 }
 
+/// Operation in an atomic metadata batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetaOp {
+    /// Insert or replace a value.
     Put {
+        /// Key to write.
         key: MetaKey,
+        /// Bytes to write.
         value: Bytes,
     },
+    /// Remove a value.
     Delete {
+        /// Key to remove.
         key: MetaKey,
     },
     /// Current bytes must equal `expected`. `None` means the key is absent.
     Expect {
+        /// Key whose value is checked.
         key: MetaKey,
+        /// Required bytes, or absence when `None`.
         expected: Option<Bytes>,
     },
     /// Phase 1. The redb scaffold rejects it.
     PutLeased {
+        /// Key to attach to the lease.
         key: MetaKey,
+        /// Bytes to write.
         value: Bytes,
+        /// Lease that governs the key's lifetime.
         lease: LeaseId,
     },
 }
 
+/// An exact-byte precondition for a metadata batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetaExpect {
+    /// Key whose value is checked.
     pub key: MetaKey,
+    /// Required bytes, or absence when `None`.
     pub expected: Option<Bytes>,
 }
 
+/// Metadata mutation without a precondition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetaWrite {
-    Put { key: MetaKey, value: Bytes },
-    Delete { key: MetaKey },
+    /// Insert or replace a value.
+    Put {
+        /// Key to write.
+        key: MetaKey,
+        /// Bytes to write.
+        value: Bytes,
+    },
+    /// Remove a value.
+    Delete {
+        /// Key to remove.
+        key: MetaKey,
+    },
 }
 
+/// Result of evaluating the preconditions and applying a batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchOutcome {
+    /// All preconditions passed and the batch was applied.
     Applied {
+        /// Revision after applying the batch.
         revision: Revision,
     },
     /// First failing `Expect`, in batch order. This is not [`Error`].
     Conflict {
+        /// Key of the first failed precondition.
         key: MetaKey,
+        /// Actual bytes observed, or `None` if the key was absent.
         actual: Option<Bytes>,
     },
 }
 
+/// Consistency requested for a metadata read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadConsistency {
+    /// Read from a linearizable view.
     Linearizable,
+    /// Read under a valid backend read lease.
     LeaseRead,
+    /// Read from the local replica's view.
     Local,
 }
 
+/// Consistency and revision requirements for a metadata read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadOptions {
+    /// Requested read consistency.
     pub consistency: ReadConsistency,
+    /// Minimum acceptable revision, if specified.
     pub min_revision: Option<Revision>,
 }
 
@@ -97,41 +139,63 @@ pub const KEY_SPACE_END_LEN: usize = 1025;
 /// The empty byte string is the smallest bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyRange {
+    /// Inclusive lower bound.
     pub start: MetaKey,
+    /// Exclusive upper bound.
     pub end: MetaKey,
 }
 
+/// Continuation token returned by a metadata listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListCursor(pub Bytes);
 
+/// Page of metadata entries in raw key order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListPage {
+    /// Revision of the page's read view.
     pub revision: Revision,
+    /// Key and value pairs in ascending key order.
     pub pairs: Vec<(MetaKey, Bytes)>,
+    /// Continuation token if another page is available.
     pub next: Option<ListCursor>,
 }
 
+/// Independent namespaces for allocating IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdSequence {
+    /// Databases.
     Db,
+    /// Tables.
     Table,
+    /// Partitions.
     Partition,
+    /// Transactions.
     Txn,
+    /// Stages.
     Stage,
+    /// Routine Load jobs.
     RlJob,
+    /// Nodes.
     Node,
+    /// Snapshot pins.
     Pin,
 }
 
+/// Size limits enforced by the metadata store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetaLimits {
+    /// Maximum number of operations per batch.
     pub max_batch_ops: usize,
+    /// Maximum total key and value bytes per batch, including expected bytes.
     pub max_batch_bytes: usize,
+    /// Maximum size of a key in bytes.
     pub max_key_bytes: usize,
+    /// Maximum size of a written value in bytes.
     pub max_value_bytes: usize,
 }
 
 impl MetaLimits {
+    /// Return the stage 0 limits.
     pub const fn phase0() -> Self {
         Self {
             max_batch_ops: 1024,
@@ -179,56 +243,89 @@ fn check_limit(limit: LimitKind, actual: usize, max: usize) -> MetaResult<()> {
     Ok(())
 }
 
+/// Starting point for a metadata watch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchStart {
+    /// Observe changes made after registration.
     Now,
+    /// Replay available changes starting at the specified revision, inclusive.
     FromRevision(Revision),
     /// Emit puts in key order and a sync marker, all at the snapshot revision.
     InitialSnapshot,
 }
 
+/// Notification from a metadata watch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchEvent {
+    /// A value was written or included in the initial snapshot.
     Put {
+        /// Key of the entry.
         key: MetaKey,
+        /// Value bytes.
         value: Bytes,
+        /// Write or snapshot revision.
         revision: Revision,
     },
+    /// A key was deleted.
     Delete {
+        /// Deleted key.
         key: MetaKey,
+        /// Revision at which the deletion was applied.
         revision: Revision,
     },
+    /// The initial snapshot has been sent.
     Synced {
+        /// Revision of the initial snapshot.
         revision: Revision,
     },
+    /// Requested history was compacted.
     Compacted {
+        /// Oldest revision available for replay.
         oldest_available: Revision,
     },
 }
 
+/// Errors returned by metadata operations.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MetaError {
+    /// The operation timed out.
     #[error("metadata timeout")]
     Timeout,
+    /// The backend cannot currently serve the request.
     #[error("metadata unavailable")]
     Unavailable,
+    /// A metadata size limit was exceeded.
     #[error("metadata batch exceeds {limit:?}: actual {actual}")]
-    TooLarge { limit: LimitKind, actual: u64 },
+    TooLarge {
+        /// Limit that was exceeded.
+        limit: LimitKind,
+        /// Observed size in the units of that limit.
+        actual: u64,
+    },
+    /// The specified lease is unknown or expired.
     #[error("lease {0:?} was not found")]
     LeaseNotFound(LeaseId),
+    /// The caller cannot tell whether the write was applied.
     #[error("metadata write outcome is unknown")]
     OutcomeUnknown,
+    /// The backend does not support this operation.
     #[error("metadata operation is not implemented: {0}")]
     Unsupported(String),
+    /// An internal metadata failure.
     #[error("metadata internal: {0}")]
     Internal(String),
 }
 
+/// Metadata size limit identified in a size error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitKind {
+    /// Number of operations in a batch.
     BatchOps,
+    /// Total bytes in a batch.
     BatchBytes,
+    /// Bytes in a single key.
     KeyBytes,
+    /// Bytes in a single written value.
     ValueBytes,
 }
 
@@ -238,14 +335,19 @@ impl From<Error> for MetaError {
     }
 }
 
+/// Result of a metadata operation.
 pub type MetaResult<T> = std::result::Result<T, MetaError>;
 
+/// Asynchronous stream of metadata watch events or errors.
 pub type WatchStream = futures::stream::BoxStream<'static, MetaResult<WatchEvent>>;
 
+/// Byte-keyed metadata service with atomic conditional batches and ID allocation.
 #[async_trait]
 pub trait MetaStore: Send + Sync + 'static {
+    /// Read a key under the requested consistency and revision constraints.
     async fn get(&self, key: &[u8], opt: ReadOptions) -> MetaResult<Option<Bytes>>;
 
+    /// Read a page of entries in key order, optionally resuming from a prior cursor.
     async fn list(
         &self,
         range: KeyRange,
@@ -254,24 +356,32 @@ pub trait MetaStore: Send + Sync + 'static {
         opt: ReadOptions,
     ) -> MetaResult<ListPage>;
 
+    /// Check all preconditions against the pre-batch state and apply writes atomically.
     async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome>;
 
+    /// Reserve a contiguous half-open range of IDs in the requested sequence.
     async fn next_id(&self, seq: IdSequence, n: u64) -> MetaResult<Range<u64>>;
 
+    /// Return the size limits enforced by this backend.
     fn limits(&self) -> MetaLimits;
 
+    /// Read keys in input order from a single revision, including absent entries.
     async fn get_many(
         &self,
         keys: &[MetaKey],
         opt: ReadOptions,
     ) -> MetaResult<(Revision, Vec<Option<Bytes>>)>;
 
+    /// Grant a lease with the requested time to live.
     async fn lease_grant(&self, ttl: Duration) -> MetaResult<LeaseInfo>;
 
+    /// Renew a lease and return its current lease information.
     async fn lease_keep_alive(&self, id: LeaseId) -> MetaResult<LeaseInfo>;
 
+    /// Revoke a lease and remove its attached keys.
     async fn lease_revoke(&self, id: LeaseId) -> MetaResult<()>;
 
+    /// Watch changes in the given key range from the requested starting point.
     async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream>;
 }
 

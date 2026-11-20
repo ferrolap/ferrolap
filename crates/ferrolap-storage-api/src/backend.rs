@@ -17,7 +17,8 @@ pub enum MetaStoreKind {
 /// Clone the returned [`Arc`] to share the same instance between the table
 /// format (writes) and DataFusion's `RuntimeEnv` (reads).
 ///
-/// M1 implements only `memory`. All its data is lost when the process exits.
+/// M1 implements only `memory`. Its objects exist only in process memory and
+/// are lost when the process exits.
 /// The `local` and `s3` backends return `Unsupported` pending storage S1.
 /// The memory backend works independently of the `object_store` features
 /// `fs` and `aws`.

@@ -6,6 +6,8 @@
 //! listen. PostgreSQL is not a crate; `[postgres] enabled = true` is a startup
 //! error.
 
+#![deny(missing_docs)]
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,6 +16,7 @@ use ferrolap_protocol::ProtocolFrontend;
 use ferrolap_protocol_mysql::MysqlFrontend;
 use ferrolap_session::Engine;
 
+/// Assemble the process scaffold and validate a configuration file if supplied.
 pub fn run_with(config: Option<&Path>) -> Result<Arc<Engine>> {
     let engine = Arc::new(Engine::open());
     match config {
@@ -37,6 +40,7 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Engine>> {
     }
 }
 
+/// Validate the configuration and construct its enabled protocol frontends.
 pub fn assemble_frontends(
     config: &Config,
     engine: Arc<Engine>,

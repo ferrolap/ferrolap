@@ -1,9 +1,10 @@
 //! Single-node `MetaStore` on redb.
 //!
 //! Design: `docs/design/metadata.md` §1.5 and `docs/design/storage-layer.md` §3.6.2.
-//! Reads and writes run inside `tokio::task::spawn_blocking`. Commits use
-//! [`redb::Durability::Immediate`]. Phase 1 replaces this crate with an openraft
-//! service; that crate is not created in phase 0.
+//! This scaffold opens a redb database and checks read-transaction access with
+//! `tokio::task::spawn_blocking`. Metadata reads and writes are scheduled for M3.
+
+#![deny(missing_docs)]
 
 use std::ops::Range;
 use std::path::Path;
@@ -23,11 +24,13 @@ use redb::ReadableDatabase;
 /// though the batch writer is not implemented yet.
 pub const COMMIT_DURABILITY: redb::Durability = redb::Durability::Immediate;
 
+/// Redb-backed metadata scaffold. Metadata operations currently return unsupported errors.
 pub struct RedbMetaStore {
     db: Arc<redb::Database>,
 }
 
 impl RedbMetaStore {
+    /// Open or create the database used by the scaffold.
     pub fn open(path: impl AsRef<Path>) -> MetaResult<Self> {
         let db = redb::Database::create(path.as_ref()).map_err(|err| {
             MetaError::Internal(format!("open redb {}: {err}", path.as_ref().display()))

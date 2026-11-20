@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 /// The previous name of this enum is not part of the API.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EngineKind {
+    /// Column-oriented table engine.
     Column,
+    /// Row-oriented table engine.
     Row,
+    /// Hybrid row and column table engine.
     Hybrid,
 }
 

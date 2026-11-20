@@ -4,6 +4,8 @@
 //! This crate does not depend on DataFusion. Write-path rejection of
 //! primary-key and unique-key tables stays in `ferrolap-storage-api`.
 
+#![deny(missing_docs)]
+
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
@@ -118,6 +120,7 @@ impl IdentifierPolicy for PgPolicy {
     }
 }
 
+/// Ferrolap SQL dialect for the shared statement parser.
 #[derive(Debug, Default)]
 pub struct FerrolapDialect;
 
@@ -135,10 +138,12 @@ impl Dialect for FerrolapDialect {
     }
 }
 
+/// Parse SQL text into statements using the Ferrolap dialect.
 pub fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
     Parser::parse_sql(&FerrolapDialect, sql).map_err(|err| Error::parse(err.to_string()))
 }
 
+/// Check a string literal against its VARCHAR character limit.
 pub fn check_varchar_literal(value: &str, limit: usize) -> VarcharCheck {
     check_varchar_chars(value, limit)
 }

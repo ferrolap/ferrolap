@@ -5,6 +5,8 @@
 //! This crate does not depend on `ferrolap-query`, any protocol crate, redb,
 //! or the columnar format. `rdkafka` is not linked; feature `kafka` is reserved.
 
+#![deny(missing_docs)]
+
 use arrow::datatypes::SchemaRef;
 use ferrolap_catalog::TableMeta;
 use ferrolap_common::{Error, Result};
@@ -12,6 +14,7 @@ use ferrolap_sql::{Ident, IdentifierPolicy, MySqlPolicy};
 use ferrolap_storage_api::ensure_phase0_write;
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
 
+/// Return the number of fields in the projected input schema.
 pub fn projected_field_count(schema: &SchemaRef) -> usize {
     schema.fields().len()
 }
@@ -21,10 +24,12 @@ pub fn column_name_matches(reference: &str, defined: &str) -> bool {
     MySqlPolicy.column_matches(&Ident::unquoted(reference), defined)
 }
 
+/// Check an ingested string against its VARCHAR character limit.
 pub fn check_loaded_varchar(value: &str, limit: usize) -> VarcharCheck {
     check_varchar_chars(value, limit)
 }
 
+/// Check whether Stream Load supports the table's key model.
 pub fn ensure_stream_load_allowed(table: &TableMeta) -> Result<()> {
     ensure_phase0_write(table)
 }
@@ -37,6 +42,7 @@ pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
     ))
 }
 
+/// Return the unsupported error for two-phase preparation.
 pub fn prepare_two_phase() -> Result<()> {
     Err(Error::unsupported(
         "two_phase_commit is not implemented in phase 0",

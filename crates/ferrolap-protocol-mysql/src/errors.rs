@@ -7,7 +7,9 @@ use ferrolap_common::{AlreadyExistsTarget, ErrorKind};
 /// is reserved for phase-1 conflicts (1062 / 23000) and is not that condition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MysqlMappedError {
+    /// Numeric MySQL error code.
     pub errno: u16,
+    /// Five-character SQLSTATE.
     pub sqlstate: &'static str,
 }
 

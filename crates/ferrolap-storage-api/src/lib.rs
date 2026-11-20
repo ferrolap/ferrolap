@@ -13,6 +13,8 @@
 //! and [`check_create_age`]. [`MergePolicy`] defines sorted-batch merging,
 //! with [`Duplicate`] preserving all rows. Catalog orientation converts to [`EngineKind`].
 
+#![deny(missing_docs)]
+
 mod backend;
 mod codec;
 mod commit;

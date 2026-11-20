@@ -7,8 +7,10 @@ use ferrolap_common::{ColumnId, TableId, TxnId};
 
 use crate::Version;
 
+/// Unique identifier for a data file.
 pub type FileId = Uuid;
 
+/// Generate a new UUIDv7 file identifier.
 pub fn new_file_id() -> FileId {
     Uuid::now_v7()
 }
@@ -25,13 +27,18 @@ pub const TABLE_HEAD_FORMAT_VERSION: u32 = 1;
 /// `snapshot_path`, and `data_epoch`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableHead {
+    /// JSON format version for the table head.
     pub format_version: u32,
+    /// Current snapshot version.
     pub version: Version,
+    /// Object path of the current snapshot.
     pub snapshot_path: String,
+    /// Data epoch advanced by operations such as truncate.
     pub data_epoch: u64,
 }
 
 impl TableHead {
+    /// Construct a table head in the current format.
     pub fn new(version: Version, snapshot_path: impl Into<String>, data_epoch: u64) -> Self {
         Self {
             format_version: TABLE_HEAD_FORMAT_VERSION,
@@ -48,28 +55,54 @@ pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 /// Encoding version of a Manifest file, independent of [`SNAPSHOT_FORMAT_VERSION`].
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 
+/// Versioned description of a table's state at one point in history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// JSON format version for this snapshot.
     pub format_version: u32,
+    /// Unique identifier for the snapshot.
     pub snapshot_id: Uuid,
+    /// Table described by this snapshot.
     pub table_id: TableId,
+    /// Version of this snapshot within the table.
     pub version: Version,
+    /// Version of the parent snapshot, if any.
     pub parent_version: Option<Version>,
+    /// Object path of the parent snapshot, if any.
     pub parent_path: Option<String>,
+    /// Table schema version used by this snapshot.
     pub schema_version: u32,
+    /// Snapshot creation time in Unix milliseconds.
     pub timestamp_ms: i64,
+    /// Operation that produced the snapshot.
     pub operation: SnapshotOp,
+    /// Manifests referenced by this snapshot.
     pub manifests: Vec<ManifestRef>,
+    /// Aggregate statistics for the snapshot.
     pub summary: TableSummary,
+    /// Extensible snapshot properties.
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
 }
 
+/// Operation recorded in a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SnapshotOp {
+    /// Initial empty snapshot created for a new table.
     Create,
-    Append { txn: TxnId },
-    Replace { reason: String, txn: TxnId },
+    /// Append data to the table.
+    Append {
+        /// Transaction that appended the data.
+        txn: TxnId,
+    },
+    /// Replace existing data as part of a write or maintenance operation.
+    Replace {
+        /// Reason for replacing data.
+        reason: String,
+        /// Transaction that replaced the data.
+        txn: TxnId,
+    },
+    /// Clear all table data.
     Truncate,
 }
 
@@ -77,59 +110,96 @@ pub enum SnapshotOp {
 /// so older JSON without the field still reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ManifestKind {
+    /// Column-oriented data segments.
     #[default]
     ColumnSegment,
+    /// Row-oriented data segments.
     RowSegment,
+    /// Primary-key index segments.
     PkIndex,
 }
 
+/// Reference to a manifest and its aggregate statistics.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestRef {
+    /// Object path of the manifest.
     pub path: String,
+    /// Type of files described by the manifest.
     #[serde(default)]
     pub kind: ManifestKind,
+    /// First snapshot version to reference this manifest.
     pub added_in_version: Version,
+    /// Number of files described.
     pub num_files: u32,
+    /// Number of rows across the files.
     pub num_rows: u64,
+    /// Total size of the files in bytes.
     pub bytes: u64,
+    /// Buckets represented by the manifest.
     pub buckets: Vec<u32>,
+    /// Per-column ranges used for pruning.
     pub column_ranges: Vec<ColumnRange>,
+    /// Per-column statistics for this manifest.
     pub columns: Vec<ColumnStats>,
 }
 
+/// Minimum and maximum values for a column.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnRange {
+    /// Identifier of the column.
     pub column_id: ColumnId,
+    /// Minimum value, when available.
     pub min: Option<StatValue>,
+    /// Maximum value, when available.
     pub max: Option<StatValue>,
 }
 
 /// A manifest file with its own encoding version, [`MANIFEST_FORMAT_VERSION`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
+    /// JSON format version for this manifest.
     pub format_version: u32,
+    /// Unique identifier of the manifest.
     pub manifest_id: Uuid,
+    /// Table described by this manifest.
     pub table_id: TableId,
+    /// Table schema version used by the manifest.
     pub schema_version: u32,
+    /// Type of files described by this manifest.
     #[serde(default)]
     pub kind: ManifestKind,
+    /// Operation that created the manifest.
     pub created_by: ManifestOrigin,
+    /// File metadata entries in this manifest.
     pub files: Vec<DataFileEntry>,
 }
 
+/// Operation that produced a manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ManifestOrigin {
-    Commit { txn: TxnId },
+    /// Table commit.
+    Commit {
+        /// Transaction that created the manifest.
+        txn: TxnId,
+    },
+    /// Data compaction.
     Compaction,
+    /// Manifest consolidation.
     ManifestMerge,
+    /// Row-store compaction.
     RowCompaction,
 }
 
+/// Identifies the encoding of a segment referenced by a manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SegmentFormatId {
+    /// Parquet version-zero segment.
     ParquetV0,
+    /// Native version-one segment.
     NativeV1,
+    /// Row-store version-zero segment.
     RowSegmentV0,
+    /// Version-zero primary-key index.
     PkIndexV0,
     /// Arrow IPC stream used by the in-memory Duplicate engine.
     MemIpc,
@@ -137,10 +207,14 @@ pub enum SegmentFormatId {
     MemPkIndex,
 }
 
+/// Metadata for an immutable data file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataFileEntry {
+    /// Object path of the data file.
     pub path: String,
+    /// Format used to encode the file.
     pub format: SegmentFormatId,
+    /// Bucket containing the file.
     pub bucket_id: u32,
     /// Version of the bucket hash function (`ferrolap_types::BUCKET_SCHEME_V1`)
     /// that produced `bucket_id`. Recorded per file because re-bucketing lets
@@ -149,28 +223,44 @@ pub struct DataFileEntry {
     /// Required field: no `Option`, no `serde(default)`. Phase 0 writes
     /// `BUCKET_SCHEME_V1`. (Architect decision 2026-11-20, M1 plan item 2.)
     pub bucket_scheme_version: u32,
+    /// Partition identifier, if the file belongs to a partition.
     pub partition_id: Option<u64>,
+    /// Number of rows in the file.
     pub num_rows: u64,
+    /// Size of the file in bytes.
     pub file_size: u64,
+    /// Size of the file footer in bytes.
     pub footer_size: u32,
+    /// Creation time in Unix milliseconds.
     pub created_ms: i64,
+    /// File-level column statistics.
     pub columns: Vec<ColumnStats>,
+    /// Columns in the file's sort key, in order.
     pub sort_key: Vec<ColumnId>,
+    /// Reference to the file's deletion vector, if present.
     #[serde(default)]
     pub deletion_vector: Option<DeletionVectorRef>,
 }
 
+/// Reference to an external deletion vector.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletionVectorRef {
+    /// Object path of the deletion vector.
     pub path: String,
 }
 
+/// Statistics for a column of a file, manifest, or snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnStats {
+    /// Identifier of the column.
     pub column_id: ColumnId,
+    /// Minimum value, when available.
     pub min: Option<StatValue>,
+    /// Maximum value, when available.
     pub max: Option<StatValue>,
+    /// Number of NULL values.
     pub null_count: u64,
+    /// Uncompressed size in bytes.
     pub uncompressed_bytes: u64,
     /// Opaque NDV sketch. `ferrolap-stats` is the only crate that interprets it.
     ///
@@ -186,12 +276,18 @@ pub struct ColumnStats {
     pub ndv_sketch: Option<Vec<u8>>,
 }
 
+/// Scalar value used in column statistics and scan predicates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatValue {
+    /// SQL NULL.
     Null,
+    /// Boolean value.
     Bool(bool),
+    /// Signed 64-bit integer.
     Int64(i64),
+    /// Decimal value represented as text.
     Decimal(String),
+    /// UTF-8 string.
     Utf8(String),
     /// Binary value encoded in JSON as canonical RFC 4648 §4 base64 with the
     /// standard alphabet and required padding. Empty bytes encode as `""`.
@@ -229,12 +325,18 @@ mod binary_stat {
     }
 }
 
+/// Aggregate statistics for a table snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSummary {
+    /// Number of rows.
     pub num_rows: u64,
+    /// Total data size in bytes.
     pub bytes: u64,
+    /// Number of data files.
     pub num_files: u32,
+    /// Number of referenced manifests.
     pub num_manifests: u32,
+    /// Statistics aggregated by column.
     pub columns: Vec<ColumnStats>,
 }
 
@@ -244,9 +346,13 @@ pub struct TableSummary {
 /// point lookup is `snapshot_path`, not the snapshot file's generated id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedSnapshot {
+    /// Object path of the snapshot.
     pub snapshot_path: String,
+    /// Data epoch of the table head used to resolve the snapshot.
     pub data_epoch: u64,
+    /// Decoded snapshot.
     pub snapshot: Snapshot,
+    /// Decoded manifests referenced by the snapshot.
     pub manifests: Vec<Manifest>,
 }
 
@@ -254,6 +360,7 @@ pub struct ResolvedSnapshot {
 /// planning and does not rebind a reader to a different entry.
 #[derive(Clone, Debug, Default)]
 pub struct SnapshotSet {
+    /// Snapshots bound by table identifier for this read view.
     pub by_table: BTreeMap<TableId, std::sync::Arc<ResolvedSnapshot>>,
 }
 

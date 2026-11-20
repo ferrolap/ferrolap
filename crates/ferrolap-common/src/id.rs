@@ -62,18 +62,27 @@ impl fmt::Display for TxnState {
 /// Process-local scheduling group. Phase 0 only distinguishes these two.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SchedulingGroupId {
+    /// Foreground work.
     Default,
+    /// Background work.
     Background,
 }
 
 /// Admission and log classifier. Phase 0 records it; it does not schedule.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum JobKind {
+    /// Query execution.
     Query,
+    /// SQL INSERT.
     Insert,
+    /// HTTP Stream Load.
     StreamLoad,
+    /// Data compaction.
     Compaction,
+    /// Manifest consolidation.
     ManifestMerge,
+    /// Garbage collection.
     Gc,
+    /// Continuous ingestion via Routine Load.
     RoutineLoad,
 }

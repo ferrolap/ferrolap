@@ -6,6 +6,8 @@
 //! `point_lookup` is false. Primary-key, unique-key, row, and hybrid writes
 //! return `Unsupported` and are not stored as Duplicate rows.
 
+#![deny(missing_docs)]
+
 use std::sync::Arc;
 
 use arrow::record_batch::RecordBatch;
@@ -22,10 +24,12 @@ use parquet::file::properties::WriterProperties;
 
 const COLUMNAR_KEYS: &[KeysType] = &[KeysType::DupKeys];
 
+/// Return the writer properties for the Parquet V0 segment format.
 pub fn parquet_v0_writer_properties() -> WriterProperties {
     WriterProperties::builder().build()
 }
 
+/// Columnar table format scaffold.
 pub struct ColumnarFormat;
 
 #[async_trait]

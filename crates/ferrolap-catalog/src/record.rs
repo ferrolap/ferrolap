@@ -10,13 +10,16 @@ use ferrolap_common::{DbId, Error, Result, TableId, TxnId, Version};
 use crate::{TxnKind, TxnState};
 
 const TXN_RECORD_FORMAT_VERSION: u32 = 1;
+/// Current JSON format version for label records.
 pub const LABEL_RECORD_FORMAT_VERSION: u32 = 1;
 
 /// Node and process incarnation that own the transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TxnOwner {
+    /// ID of the node that owns the transaction.
     pub node_id: u64,
+    /// Incarnation of the owner node.
     pub incarnation: u64,
 }
 
@@ -76,11 +79,14 @@ impl TxnRecord {
 /// Label value. `format_version` is the encoding version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabelRecord {
+    /// JSON format version for this label record.
     pub format_version: u32,
+    /// Transaction that currently owns the label.
     pub txn_id: TxnId,
 }
 
 impl LabelRecord {
+    /// Construct a label record in the current format.
     pub fn new(txn_id: TxnId) -> Self {
         Self {
             format_version: LABEL_RECORD_FORMAT_VERSION,
@@ -270,6 +276,7 @@ pub(crate) fn decode_txn_record(bytes: &[u8]) -> Result<TxnRecord> {
     })
 }
 
+/// Encode a label record as compact, versioned JSON.
 pub fn encode_label_record(record: &LabelRecord) -> Result<Vec<u8>> {
     if record.format_version != LABEL_RECORD_FORMAT_VERSION {
         return Err(Error::internal(format!(
@@ -284,6 +291,7 @@ pub fn encode_label_record(record: &LabelRecord) -> Result<Vec<u8>> {
     serde_json::to_vec(&wire).map_err(|err| Error::internal(format!("encode LabelRecord: {err}")))
 }
 
+/// Decode and validate a versioned JSON label record.
 pub fn decode_label_record(bytes: &[u8]) -> Result<LabelRecord> {
     let version = format_version_of(bytes, "LabelRecord")?;
     if version != u64::from(LABEL_RECORD_FORMAT_VERSION) {

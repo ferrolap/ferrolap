@@ -3,6 +3,8 @@
 //! Design: `docs/design/phase1-standalone-mvp.md` §3.2 and §3.4 (error kinds),
 //! §6.6 (how protocols map those kinds), and §7.3 (configuration and Q-T12).
 
+#![deny(missing_docs)]
+
 mod config;
 mod error;
 mod id;

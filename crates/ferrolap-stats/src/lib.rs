@@ -5,12 +5,15 @@
 //!
 //! The implementation is `datasketches` 0.6.0 HyperLogLog with `lg_k` = 12.
 
+#![deny(missing_docs)]
+
 use std::hash::Hash;
 
 use datasketches::hll::{HllSketch, HllType, HllUnion};
 use ferrolap_common::{Error, Result};
 use ferrolap_types::LogicalType;
 
+/// Base-two logarithm of the configured HyperLogLog sketch size parameter.
 pub const NDV_HLL_LG_K: u8 = 12;
 
 /// Touches the logical-type crate so statistics stay aligned with SQL types
@@ -28,6 +31,7 @@ pub fn stat_type_is_numeric(logical: &LogicalType) -> bool {
     )
 }
 
+/// Build and serialize an NDV sketch from hashable values.
 pub fn encode_ndv<T: Hash>(values: impl IntoIterator<Item = T>) -> Result<Vec<u8>> {
     let mut sketch = HllSketch::new(NDV_HLL_LG_K, HllType::Hll8)
         .map_err(|err| Error::internal(err.to_string()))?;
@@ -40,11 +44,13 @@ pub fn encode_ndv<T: Hash>(values: impl IntoIterator<Item = T>) -> Result<Vec<u8
     Ok(sketch.serialize())
 }
 
+/// Decode a sketch and estimate the number of distinct values.
 pub fn decode_ndv_estimate(bytes: &[u8]) -> Result<f64> {
     let sketch = load(bytes)?;
     Ok(sketch.estimate())
 }
 
+/// Serialize the union of the supplied sketches.
 pub fn merge_ndv(parts: &[impl AsRef<[u8]>]) -> Result<Vec<u8>> {
     let mut union = HllUnion::new(NDV_HLL_LG_K).map_err(|err| Error::internal(err.to_string()))?;
     for part in parts {

@@ -4,6 +4,8 @@
 //! This crate depends on workspace `arrow` directly and does not depend on DataFusion.
 //! Wire protocol type codes live in `ferrolap-protocol-mysql`, not here.
 
+#![deny(missing_docs)]
+
 use arrow::datatypes::{DataType, TimeUnit};
 
 use ferrolap_common::{Error, Result};
@@ -11,26 +13,54 @@ use ferrolap_common::{Error, Result};
 /// Phase-0 bucket hash. NULL values share one bucket. Strings are UTF-8 bytes.
 pub const BUCKET_SCHEME_V1: u32 = 1;
 
+/// SQL logical column types supported by the shared type mapping.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogicalType {
+    /// Boolean value.
     Boolean,
+    /// Signed 8-bit integer.
     TinyInt,
+    /// Signed 16-bit integer.
     SmallInt,
+    /// Signed 32-bit integer.
     Int,
+    /// Signed 64-bit integer.
     BigInt,
+    /// Single-precision floating-point value.
     Float32,
+    /// Double-precision floating-point value.
     Float64,
-    Decimal { precision: u8, scale: i8 },
+    /// Fixed-point decimal.
+    Decimal {
+        /// Total decimal precision in digits.
+        precision: u8,
+        /// Base-ten scale.
+        scale: i8,
+    },
+    /// Calendar date.
     Date,
+    /// Timestamp with microsecond precision and no time zone.
     Datetime,
-    Char { chars: u32 },
-    Varchar { chars: u32 },
+    /// Fixed-length character string.
+    Char {
+        /// Declared length in Unicode scalar values.
+        chars: u32,
+    },
+    /// Variable-length character string with a declared limit.
+    Varchar {
+        /// Declared length in Unicode scalar values.
+        chars: u32,
+    },
+    /// Variable-length UTF-8 text.
     String,
+    /// Variable-length binary data.
     Varbinary,
+    /// JSON represented as UTF-8 text.
     Json,
 }
 
 impl LogicalType {
+    /// Return the Arrow in-memory data type for this logical type.
     pub fn to_arrow(&self) -> DataType {
         match self {
             Self::Boolean => DataType::Boolean,
@@ -49,10 +79,23 @@ impl LogicalType {
     }
 }
 
+/// Result of checking a string against a VARCHAR character limit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VarcharCheck {
-    Ok { chars: usize, bytes: usize },
-    TooManyChars { chars: usize, limit: usize },
+    /// The value fits within the limit.
+    Ok {
+        /// Number of Unicode scalar values.
+        chars: usize,
+        /// Number of UTF-8 bytes.
+        bytes: usize,
+    },
+    /// The value exceeds the character limit.
+    TooManyChars {
+        /// Actual number of Unicode scalar values.
+        chars: usize,
+        /// Maximum number allowed.
+        limit: usize,
+    },
 }
 
 /// `VARCHAR(n)` counts Unicode scalar values. UTF-8 then occupies at most `4n` bytes.
@@ -69,9 +112,12 @@ pub fn check_varchar_chars(value: &str, limit: usize) -> VarcharCheck {
     }
 }
 
+/// One input component of a bucket hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HashInput<'a> {
+    /// A SQL NULL component.
     Null,
+    /// An encoded non-NULL component.
     Bytes(&'a [u8]),
 }
 

@@ -1,3 +1,7 @@
+//! Command-line entry point for the Ferrolap server.
+
+#![deny(missing_docs)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
