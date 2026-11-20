@@ -17,9 +17,9 @@ use bytes::Bytes;
 use futures::Stream;
 
 use crate::{
-    BatchOutcome, IdSequence, KeyRange, LeaseId, LeaseInfo, LimitKind, ListCursor, ListPage,
-    MetaError, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, ReadOptions, Revision,
-    WatchEvent, WatchStart, WatchStream,
+    BatchOutcome, IdSequence, KEY_SPACE_END_LEN, KeyRange, LeaseId, LeaseInfo, LimitKind,
+    ListCursor, ListPage, MetaError, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore,
+    ReadOptions, Revision, WatchEvent, WatchStart, WatchStream,
 };
 
 fn millis(duration: Duration) -> u64 {
@@ -388,7 +388,16 @@ impl MemMetaStore {
     }
 
     /// Sets the limits used to validate write batches.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limits.max_key_bytes >= KEY_SPACE_END_LEN` (1025). The finite upper
+    /// bound used by `KeyRange::all()` and `KeyRange::prefix` is exact only below that.
     pub fn with_limits(mut self, limits: MetaLimits) -> Self {
+        assert!(
+            limits.max_key_bytes < KEY_SPACE_END_LEN,
+            "max_key_bytes must be below KEY_SPACE_END_LEN ({KEY_SPACE_END_LEN})"
+        );
         self.limits = limits;
         self
     }
@@ -564,6 +573,9 @@ impl MetaStore for MemMetaStore {
     }
 
     async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
+        // Re-home caller bytes before taking the lock: a custom `Bytes` owner's `Drop`
+        // may call back into the store, so nothing caller-owned may be freed under it.
+        let ops = own_ops(ops);
         let (mut state, now) = self.state_for_write()?;
         self.check_sizes(&ops)?;
         for op in &ops {
@@ -675,6 +687,7 @@ impl MetaStore for MemMetaStore {
     /// Starts a watch over the half-open range. An initial snapshot ends with
     /// a sync marker at the same revision as its key-ordered puts.
     async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream> {
+        let range = own_range(range);
         let (mut state, now) = self.state_at_now()?;
         let mut queue = WatchQueue::default();
         let snapshot_revision = Revision(state.revision);
@@ -728,6 +741,39 @@ impl MetaStore for MemMetaStore {
         }
         Ok(Box::pin(WatchReceiver(shared)))
     }
+}
+
+fn own_bytes(bytes: &Bytes) -> Bytes {
+    Bytes::copy_from_slice(bytes)
+}
+
+fn own_key(key: MetaKey) -> MetaKey {
+    MetaKey(own_bytes(&key.0))
+}
+
+fn own_range(range: KeyRange) -> KeyRange {
+    KeyRange::new(own_bytes(&range.start.0), own_bytes(&range.end.0))
+}
+
+fn own_ops(ops: Vec<MetaOp>) -> Vec<MetaOp> {
+    ops.into_iter()
+        .map(|op| match op {
+            MetaOp::Put { key, value } => MetaOp::Put {
+                key: own_key(key),
+                value: own_bytes(&value),
+            },
+            MetaOp::Delete { key } => MetaOp::Delete { key: own_key(key) },
+            MetaOp::Expect { key, expected } => MetaOp::Expect {
+                key: own_key(key),
+                expected: expected.as_ref().map(own_bytes),
+            },
+            MetaOp::PutLeased { key, value, lease } => MetaOp::PutLeased {
+                key: own_key(key),
+                value: own_bytes(&value),
+                lease,
+            },
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1175,6 +1221,85 @@ mod tests {
         );
         writer.join().unwrap();
         assert!(reenter.1.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    #[should_panic(expected = "KEY_SPACE_END_LEN")]
+    fn with_limits_rejects_keys_beyond_the_finite_key_space_bound() {
+        let limits = MetaLimits {
+            max_key_bytes: KEY_SPACE_END_LEN,
+            ..MetaLimits::phase0()
+        };
+        let _ = MemMetaStore::new().with_limits(limits);
+    }
+
+    #[test]
+    fn caller_owned_bytes_are_never_dropped_under_the_store_lock() {
+        struct Reenter {
+            data: &'static [u8],
+            store: Arc<MemMetaStore>,
+        }
+
+        impl AsRef<[u8]> for Reenter {
+            fn as_ref(&self) -> &[u8] {
+                self.data
+            }
+        }
+
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let _ = self.store.revision();
+            }
+        }
+
+        let store = Arc::new(MemMetaStore::new());
+        let owned = |data: &'static [u8]| {
+            Bytes::from_owner(Reenter {
+                data,
+                store: Arc::clone(&store),
+            })
+        };
+
+        let worker = {
+            let store = Arc::clone(&store);
+            let (start, end) = (owned(b"a"), owned(b"z"));
+            let (key, value) = (owned(b"k"), owned(b"v"));
+            std::thread::spawn(move || {
+                let mut watch = store
+                    .watch(KeyRange::new(start, end), WatchStart::Now)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+                store
+                    .write_batch(vec![MetaOp::Put {
+                        key: MetaKey::new(key.clone()),
+                        value,
+                    }])
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+                store
+                    .write_batch(vec![MetaOp::Delete {
+                        key: MetaKey::new(key),
+                    }])
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+                drop(watch.next().now_or_never());
+                drop(watch);
+                store
+                    .write_batch(vec![put("m", "1")])
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+            })
+        };
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(worker.join()).unwrap());
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("store lock held while dropping caller-owned bytes")
+            .unwrap();
     }
 
     #[tokio::test]

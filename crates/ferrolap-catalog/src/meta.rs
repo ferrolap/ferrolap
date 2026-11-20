@@ -263,7 +263,7 @@ impl KeyRange {
     ///
     /// An empty or all-`0xFF` prefix uses a finite exclusive end of
     /// [`KEY_SPACE_END_LEN`] bytes of `0xFF`. This bound is exact for accepted
-    /// keys while `max_key_bytes <= 1024`.
+    /// keys while `max_key_bytes <= 1024`; `MemMetaStore::with_limits` enforces that.
     pub fn prefix(prefix: &[u8]) -> Self {
         // NOTE: A store configured with larger keys must avoid prefix(b"").
         let end = prefix
