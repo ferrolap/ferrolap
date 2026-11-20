@@ -54,6 +54,12 @@ pub fn check_create_age(head: &TableHead, now_ms: u64, max_age: Duration) -> Res
     Ok(())
 }
 
+/// Builds a snapshot path using the database ID only when the table is created.
+///
+/// The head's `snapshot_path` and GC tombstones' `storage_prefix` are authoritative
+/// thereafter and must never be recomputed from the table's database ID.
+/// A future cross-database RENAME changes only `db_id` and leaves objects at
+/// their original paths. That operation is outside the scope of M1.
 pub(crate) fn snapshot_path(db: DbId, table: TableId, version: Version, id: Uuid) -> String {
     format!(
         "db_{}/tbl_{}/snapshot/{:020}_{id}.json",

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use object_store::ObjectStore;
 
 use ferrolap_catalog::{KeysType, TableMeta};
-use ferrolap_common::{DbId, Result, TxnId};
+use ferrolap_common::{Result, TxnId};
 
 use crate::{
     DataFileEntry, EngineKind, PendingCommit, ResolvedSnapshot, ScanPlan, ScanRequest,
@@ -49,8 +49,12 @@ pub trait TableFormat: Send + Sync {
     fn open(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<Arc<dyn TableHandle>>;
 
     /// Writes an empty version-zero Snapshot with `PutMode::Create` and returns
-    /// its unpublished table head. The caller supplies the database ID for the
-    /// object prefix and publishes the head separately through the catalog.
+    /// its unpublished table head. Creation fixes the object prefix using
+    /// `table.db_id`. The caller publishes the head separately through the catalog.
+    /// Thereafter the head's `snapshot_path` and GC tombstones' `storage_prefix`
+    /// are authoritative and must never be recomputed from `table.db_id`.
+    /// A future cross-database RENAME changes only `db_id` and leaves objects
+    /// at their original paths. That operation is outside the scope of M1.
     /// M1 uses an in-memory object store and its contents are lost on process exit.
     ///
     /// Call once per table ID. Each attempt generates a fresh snapshot path.
@@ -59,12 +63,7 @@ pub trait TableFormat: Send + Sync {
     /// a conditional PUT times out. The retry will read the object back and
     /// accept it if its bytes match. If publication fails, the snapshot is
     /// eligible for orphan GC (storage design §5.7).
-    async fn create(
-        &self,
-        db: DbId,
-        table: &TableMeta,
-        store: Arc<dyn ObjectStore>,
-    ) -> Result<TableHead>;
+    async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead>;
 }
 
 /// Merge strategy for sorted batches during writes and compaction (storage design §3.7).

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use ferrolap_catalog::{KeysType, TableMeta};
-use ferrolap_common::{DbId, Error, Result, TxnId};
+use ferrolap_common::{Error, Result, TxnId};
 use ferrolap_storage_api::{
     EngineKind, FormatCaps, PendingCommit, PredicateOps, ResolvedSnapshot, ScanPlan, ScanRequest,
     SendableBatchStream, TableFormat, TableHandle, TableHead, TableReader, TableWriter,
@@ -50,12 +50,7 @@ impl TableFormat for ColumnarFormat {
         }))
     }
 
-    async fn create(
-        &self,
-        _db: DbId,
-        _table: &TableMeta,
-        _store: Arc<dyn ObjectStore>,
-    ) -> Result<TableHead> {
+    async fn create(&self, _table: &TableMeta, _store: Arc<dyn ObjectStore>) -> Result<TableHead> {
         Err(Error::unsupported(
             "columnar table creation is not implemented in the phase-0 scaffold",
         ))
@@ -134,12 +129,13 @@ impl TableWriter for ColumnarWriter {
 mod tests {
     use super::*;
     use ferrolap_catalog::{ColumnMeta, Orientation};
-    use ferrolap_common::{ColumnId, ErrorKind, TableId};
+    use ferrolap_common::{ColumnId, DbId, ErrorKind, TableId};
     use ferrolap_types::LogicalType;
 
     fn table(keys: KeysType, orientation: Orientation) -> TableMeta {
         let mut table = TableMeta::duplicate_column(
             TableId(1),
+            DbId(8),
             "t",
             vec![ColumnMeta {
                 id: ColumnId(1),
@@ -165,10 +161,7 @@ mod tests {
     async fn columnar_create_is_unsupported() {
         let store = Arc::new(object_store::memory::InMemory::new());
         let table = table(KeysType::DupKeys, Orientation::Column);
-        let error = ColumnarFormat
-            .create(DbId(8), &table, store)
-            .await
-            .unwrap_err();
+        let error = ColumnarFormat.create(&table, store).await.unwrap_err();
         assert_eq!(error.kind(), &ErrorKind::Unsupported);
     }
 

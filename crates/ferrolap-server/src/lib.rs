@@ -67,6 +67,7 @@ mod tests {
     fn unimplemented_pk_write_maps_to_mysql_1235() {
         let table = TableMeta {
             id: TableId(1),
+            db_id: DbId(8),
             name: "t".to_owned(),
             schema_version: 0,
             keys_type: KeysType::DupKeys,

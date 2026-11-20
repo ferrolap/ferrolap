@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use object_store::{ObjectStore, PutMode, path::Path};
 
 use ferrolap_catalog::TableMeta;
-use ferrolap_common::{DbId, Error, Result, TableId, TxnId};
+use ferrolap_common::{Error, Result, TableId, TxnId};
 
 use crate::{
     EngineKind, FormatCaps, PendingCommit, PointLookup, PredicateOps, ResolvedSnapshot, RowStore,
@@ -74,24 +74,18 @@ impl TableFormat for MemEngine {
         }))
     }
 
-    async fn create(
-        &self,
-        db: DbId,
-        table: &TableMeta,
-        store: Arc<dyn ObjectStore>,
-    ) -> Result<TableHead> {
-        write_initial_snapshot(db, table, store.as_ref(), new_file_id()).await
+    async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead> {
+        write_initial_snapshot(table, store.as_ref(), new_file_id()).await
     }
 }
 
 async fn write_initial_snapshot(
-    db: DbId,
     table: &TableMeta,
     store: &dyn ObjectStore,
     snapshot_id: crate::FileId,
 ) -> Result<TableHead> {
     let version = Version(0);
-    let path = crate::create::snapshot_path(db, table.id, version, snapshot_id);
+    let path = crate::create::snapshot_path(table.db_id, table.id, version, snapshot_id);
     let snapshot = Snapshot {
         schema_version: table.schema_version,
         timestamp_ms: crate::create::uuid_v7_millis(snapshot_id)
@@ -327,12 +321,13 @@ mod tests {
     use arrow::array::Int64Array;
     use arrow::datatypes::DataType;
     use ferrolap_catalog::{ColumnMeta, KeysType, Orientation};
-    use ferrolap_common::{ColumnId, ErrorKind, TableId};
+    use ferrolap_common::{ColumnId, DbId, ErrorKind, TableId};
     use ferrolap_types::LogicalType;
 
     fn column_table(keys: KeysType, orientation: Orientation) -> TableMeta {
         let mut table = TableMeta::duplicate_column(
             TableId(1),
+            DbId(8),
             "t",
             vec![ColumnMeta {
                 id: ColumnId(1),
@@ -362,10 +357,7 @@ mod tests {
         let engine: Box<dyn TableFormat> = Box::new(MemEngine::row(Arc::clone(&store)));
         let mut table = column_table(KeysType::DupKeys, Orientation::Row);
         table.schema_version = 7;
-        let head = engine
-            .create(DbId(8), &table, Arc::clone(&store))
-            .await
-            .unwrap();
+        let head = engine.create(&table, Arc::clone(&store)).await.unwrap();
         assert_eq!(head.version, Version(0));
         assert_eq!(head.data_epoch, 0);
         assert_eq!(head.format_version, crate::TABLE_HEAD_FORMAT_VERSION);
@@ -411,6 +403,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mem_engine_create_uses_table_database_in_snapshot_path() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let engine = MemEngine::row(Arc::clone(&store));
+        for (id, db_id) in [(TableId(3), DbId(12)), (TableId(4), DbId(57))] {
+            let table = TableMeta::duplicate_column(id, db_id, "t", Vec::new());
+            let head = engine.create(&table, Arc::clone(&store)).await.unwrap();
+            let prefix = format!("db_{}/tbl_{}/snapshot", db_id.0, id.0);
+            let listed = store
+                .list_with_delimiter(Some(&Path::from(prefix.as_str())))
+                .await
+                .unwrap();
+            assert_eq!(listed.objects.len(), 1);
+            let path = listed.objects[0].location.as_ref();
+            assert!(path.starts_with(&format!("{prefix}/")));
+            assert_eq!(head.snapshot_path, path);
+        }
+    }
+
+    #[tokio::test]
     async fn mem_engine_create_rejects_existing_snapshot_without_overwriting() {
         use object_store::ObjectStoreExt;
 
@@ -422,7 +433,7 @@ mod tests {
         ));
         store.put(&path, "existing".into()).await.unwrap();
 
-        let error = write_initial_snapshot(DbId(8), &table, &store, id)
+        let error = write_initial_snapshot(&table, &store, id)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), &ErrorKind::Internal);

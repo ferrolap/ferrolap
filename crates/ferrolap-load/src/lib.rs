@@ -47,12 +47,13 @@ pub fn prepare_two_phase() -> Result<()> {
 mod tests {
     use super::*;
     use ferrolap_catalog::{ColumnMeta, KeysType, Orientation, TableMeta};
-    use ferrolap_common::{ColumnId, ErrorKind, TableId};
+    use ferrolap_common::{ColumnId, DbId, ErrorKind, TableId};
     use ferrolap_types::LogicalType;
 
     fn table(keys: KeysType, orientation: Orientation) -> TableMeta {
         let mut table = TableMeta::duplicate_column(
             TableId(1),
+            DbId(8),
             "t",
             vec![ColumnMeta {
                 id: ColumnId(1),
