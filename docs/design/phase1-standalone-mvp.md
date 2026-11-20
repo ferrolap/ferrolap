@@ -372,9 +372,11 @@ pub trait TableReader: Send {
     fn plan(&self, req: &ScanRequest) -> Result<ScanPlan>;
     /// 通用扫描（MemEngine 与兜底路径）；列存的主路径是 DataFusion 原生计划
     fn scan(&self, req: ScanRequest) -> Result<SendableBatchStream>;
-    /// 正式方法：按主键等值或批量 IN 点查。snapshot 已由 `reader()` 绑定。
-    /// 查询侧必须经由 PointLookup 计划算子在执行期调用本方法，禁止协议层绕过规划器。
-    fn point_lookup(&self, keys: &RecordBatch, projection: &[usize]) -> Result<(RecordBatch, BooleanArray)>;
+    /// 正式方法：点查能力。返回 None 等于 `FormatCaps.point_lookup = false`（阶段 0 列存）。
+    /// 调用方用 `reader()` 已绑定的 snapshot 调 `PointLookup::lookup`，不得改绑；
+    /// 实现发现 snapshot 与绑定的不一致（按 `snapshot_path` 比较）时返回 Internal。
+    /// 查询侧必须经由 PointLookup 计划算子在执行期调用，禁止协议层绕过规划器。（与存储 r3.12 §3.4 一致）
+    fn point_lookup(&self) -> Option<&dyn PointLookup> { None }
 }
 
 /// 与存储 r3.12 §3.7 对齐的点查契约。阶段 0 由替身实现并纳入接口测试。
@@ -398,6 +400,7 @@ pub trait TableWriter: Send {
 /// 多表预留（数据接入 A4，阶段 2 可选）：一个事务可对应多张表的 PendingCommit，
 /// 用 MultiTableCommit { txn, parts: Vec<PendingCommit> } 在同一个 Expect 批次中提交；MVP 只做单表。
 pub struct TableHead {
+    pub format_version: u32,          // 编码版本，阶段 0 = 1；只表示编码格式，不承载表状态
     pub version: Version,
     pub snapshot_path: String,
     pub data_epoch: u64,              // 建表为 0；每次 TRUNCATE +1（P-c）

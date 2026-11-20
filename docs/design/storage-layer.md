@@ -1,6 +1,6 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.12，按 DEP-06 正式里程碑映射对齐 S0：未实现 PK/UNIQUE 表写入报错不挂在 M1（也不挂在产品决策 D2 上）。
+> **状态**：草案 r3.13，回写架构师决策 A：`TableHead` 加 `format_version` 首字段，MetaStore 值不用可选字段；`Version` 归 `ferrolap-common`，`CommitResult` 加 `table`，`on_committed` 改收 `CommittedVersion`。r3.12 起的 DEP-06 里程碑映射不变。
 > **日期**：2026-11-13
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
@@ -36,6 +36,14 @@
 ---
 
 ## 0. 修订说明
+
+### r3.12 → r3.13（架构师决策 A：MetaStore 值编码与提交结果）
+
+- §3.3：`TableHead` 增加首字段 `format_version: u32`（阶段 0 = 1）。表状态仍是 `{version, snapshot_path, data_epoch}` 三项，`format_version` 只表示编码版本。
+- §3.6.2：MetaStore 中会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）不使用可选字段，无值写 0 或空串；紧凑 JSON，`format_version: u32 = 1` 为首字段，字段顺序固定，遇到未知版本报错（与元数据 r2.6 一致）。Snapshot / Manifest 不受此约束，仍保留 `#[serde(default)]` 前向兼容（§5.4）；M1 前补 `MANIFEST_FORMAT_VERSION` 常量与 v2 拒绝测试。
+- §3.3 / §3.4：`Version` 定义位置改为 `ferrolap-common`；`CommitResult` 增加 `table: TableId`。
+- §3.6.3：`TxnManager::on_committed` 改为接收 `&CommittedVersion { table, version, snapshot_path }`（定义在 `ferrolap-catalog`，`ferrolap-storage-api` 提供 `From<&CommitResult>`），`ferrolap-catalog` 因此不依赖 `storage-api`。
+- §1.2.1、§6.7 开头、§11.2：`storage-hsap-draft.md` 已被本文取代，不在仓库中；仍开放的行存实现细节改指本文 §6.7。
 
 ### r3.11 → r3.12（DEP-06 里程碑映射：S0 / 未实现写入报错）
 
@@ -147,7 +155,7 @@
 | # | 决策 | 在本文中的落点 |
 | --- | --- | --- |
 | D1 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端 | 所有 IO 只经 `Arc<dyn object_store::ObjectStore>`，只用整对象写、范围读、列举、删除和 `PutMode::Create`（§4）；唯一可变状态是 `MetaStore` 里的表头指针（§5） |
-| D2 | HSAP（含行存点查）必须做，不再是可选能力（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.12，排期自 r3.8 起）：阶段 0 只定正式接口与测试替身，阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE + serving 缓存），阶段 2 做行列混存与列存 DelVector | 接口见 §3.7（`EngineKind`、`orientation`、`TableHandle::point_lookup`、`RowStore`）；格式、可见性与 GC 见 §6.7；排期见 §10、§11.1 |
+| D2 | HSAP（含行存点查）必须做，不再是可选能力（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.13，排期自 r3.8 起）：阶段 0 只定正式接口与测试替身，阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE + serving 缓存），阶段 2 做行列混存与列存 DelVector | 接口见 §3.7（`EngineKind`、`orientation`、`TableHandle::point_lookup`、`RowStore`）；格式、可见性与 GC 见 §6.7；排期见 §10、§11.1 |
 | D3 | databend-meta 只参考不依赖 | 快照模型参考 Databend Fuse 的文档，不引入任何 Databend crate |
 | D4 | StarRocks Tablet→Rowset→Segment 分层；列存数据文件 v0 = Parquet；阶段 0 只支持 Duplicate。主键 / Unique 表在阶段 1 以行存实现（§6.7），不走列存 Delete+Insert+DelVector。列存删除向量仍在阶段 2 预留，供阶段 2 混存表对齐两边删除可见性 | 分层按 §2 重新映射；行存见 §6.7；Manifest 中列存文件仍预留 `deletion_vector` 字段（§5.3、§6.6）；roaring 0.12 |
 | D5 | 项目经理对 Q1–Q12 的决定（2026-11-13） | 见 §11.1 |
@@ -163,7 +171,7 @@
 
 ### 1.2.1 HSAP（必做，排期已定）
 
-HSAP（含行存点查）是必做能力，不是可选项，也不再写成「先留接口、阶段 3 以后再说」。排期与格式已决策（现行稿 r3.12，项目经理确认、架构师详细结论已生效），正文见 §3.7、§6.7、§10；同目录 `storage-hsap-draft.md` 改为指向本文的简要对照，不再列出已关闭的问题。
+HSAP（含行存点查）是必做能力，不是可选项，也不再写成「先留接口、阶段 3 以后再说」。排期与格式已决策（现行稿 r3.13，项目经理确认、架构师详细结论已生效），正文见 §3.7、§6.7、§10。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
 
 - **阶段 0**（单机 MVP）：只定正式可测试接口和元数据，不交付生产行存。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 升为正式接口，用内存或测试替身锁契约。catalog 持久化 `primary_key` / `orientation` / `clustering_key`。阶段 0 写入仍是 Duplicate；对尚未实现的 PK / Unique 表写入必须明确报错，不能静默当 Duplicate。`ferrolap-storage-row` 阶段 1 再创建。
 - **阶段 1**（存算分离，多节点必须配对象存储）：HSAP v1 必达。生产行存 + Unique/PK 表 + 点查（等值与批量 IN）+ 按 PK 的 UPSERT / DELETE（必达，不是次优先）+ 行存 serving 缓存。正确性来源是对象存储上的不可变文件 + 同一套 Manifest / 快照 / GC / TRUNCATE（`data_epoch` 变了返回 `Conflict`，不重试、不 rebase）。本地只有缓存，禁止把节点本地 RocksDB 或任何本地 LSM 当作系统事实来源。
@@ -179,7 +187,7 @@ HSAP（含行存点查）是必做能力，不是可选项，也不再写成「�
 
 ### 1.4 与总体方案的关系
 
-当前依据是总体方案草案 v5。总体方案 §5 只给接口与原则，并写明“文件格式、Manifest 编码、GC 细节、并发冲突处理等详见《存储层详细设计》”。本文就是该文档（现行稿 r3.12）。与总体方案一致的部分直接沿用：原则（§5.1）、快照模型与术语（§5.2）、提交顺序与崩溃语义（§5.4）、redb 只存少量可变状态（§5.5）、存储布局（§5.6）、配置项（§7.3 `[storage]`）、依赖版本（§4.2）。较早的 v3 已吸收 r2 的全部对齐意见（§12.1）；本文相对总体方案仍需回写的地方集中在 §12.2。文中部分历史互引仍写“v3 §X”，在章节号与 v5 相同处即指总体方案对应节。
+当前依据是总体方案草案 v5。总体方案 §5 只给接口与原则，并写明“文件格式、Manifest 编码、GC 细节、并发冲突处理等详见《存储层详细设计》”。本文就是该文档（现行稿 r3.13）。与总体方案一致的部分直接沿用：原则（§5.1）、快照模型与术语（§5.2）、提交顺序与崩溃语义（§5.4）、redb 只存少量可变状态（§5.5）、存储布局（§5.6）、配置项（§7.3 `[storage]`）、依赖版本（§4.2）。较早的 v3 已吸收 r2 的全部对齐意见（§12.1）；本文相对总体方案仍需回写的地方集中在 §12.2。文中部分历史互引仍写“v3 §X”，在章节号与 v5 相同处即指总体方案对应节。
 
 ## 2. 术语与分层映射
 
@@ -248,7 +256,8 @@ HSAP（含行存点查）是必做能力，不是可选项，也不再写成「�
 ### 3.3 ID、版本与路径类型
 
 ```rust
-// ferrolap-common 已定义：DbId, TableId, TxnId（v3 §3.2）
+// ferrolap-common 已定义：DbId, TableId, TxnId（v3 §3.2）；Version 也定义在 ferrolap-common（r3.13，
+// 供 ferrolap-catalog 的 CommittedVersion 使用而不依赖 storage-api），storage-api 直接引用
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Version(pub u64);          // 表级；0 = 建表时的空 Snapshot；每次提交 +1
 
@@ -258,6 +267,7 @@ pub type FileId = uuid::Uuid;         // UUIDv7（v3 §4.2），列存/行存数
 /// MetaStore 中的表头，唯一可变状态
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableHead {
+    pub format_version: u32,          // 首字段；编码版本，阶段 0 = 1，不是表状态（r3.13）
     pub version: Version,
     pub snapshot_path: String,        // 对象存储中的 key，见 §5.1
     pub data_epoch: u64,              // 建表为 0；每次 TRUNCATE +1（P-c）。DROP 直接删除表头
@@ -351,6 +361,7 @@ pub enum CommitOutcome {
 }
 
 pub struct CommitResult {
+    pub table: TableId,                              // r3.13：供 CommittedVersion 转换
     pub version: Version,
     pub snapshot_path: String,                       // 新 Snapshot 的对象 key（S9）
     pub base_version: Version,
@@ -441,7 +452,7 @@ v3 §5.5 已按此形式定义，原来单独的 `compare_and_swap` 变成批次
 #### 3.6.2 redb 实现约束（架构师意见 5）
 
 - **同步 API**：redb 是同步库，`ferrolap-meta-local` 的每次调用在 `tokio::task::spawn_blocking` 中执行；一次 `write_batch` = 一个 `WriteTransaction`：逐项读取并比较 `Expect` → 任一不满足就 `abort` 返回 `Conflict` → 全部满足再执行写入，`Durability::Immediate` 提交。
-- **确定性编码**：`Expect` 按字节比较。规则：(1) Committer 做表头 `Expect` 时使用**第 3 步 `get` 读到的原始字节**，不把解码后的结构重新编码再比较，这是主要保证；(2) 所有会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）用固定字段顺序的 struct 编码（`serde_json::to_vec` 紧凑格式，不含 `HashMap`、浮点数、可选字段统一序列化为 `null`），值内带 `format_version`；(3) 一致性测试中加“编码 → 解码 → 编码字节不变”的属性测试。
+- **确定性编码**：`Expect` 按字节比较。规则：(1) Committer 做表头 `Expect` 时使用**第 3 步 `get` 读到的原始字节**，不把解码后的结构重新编码再比较，这是主要保证；(2) 所有会被 `Expect` 的值（`TableHead`、`TxnRecord`、label 值）用固定字段顺序的 struct 编码（`serde_json::to_vec` 紧凑格式，不含 `HashMap`、浮点数；**不使用可选字段**，无值写 0 或空串；`format_version: u32 = 1` 为首字段，字段顺序固定；读到未知 `format_version` 报错，不按旧格式猜测解析，r3.13 / 架构师决策 A，与元数据 r2.6 一致）。`TxnRecord` 的 `ext` 为标准 base64 字符串、`committed` 为 `[{table, version}]`，详见元数据 r2.6 §3.6.2。v1 格式在合入 main 时冻结，之后任何线格式变更必须升 `format_version`。Snapshot / Manifest 不在此列，仍按 §5.4 保留 `#[serde(default)]`；(3) 一致性测试中加“编码 → 解码 → 编码字节不变”的属性测试。
 - **串行化**：redb 同一时刻只允许一个写事务，所有表的提交、label 预占、txn 状态更新都在 redb 内串行。每个写事务都带 fsync（`Immediate`），所以提交吞吐的上限约等于“每秒可完成的 fsync 次数”。这不影响正确性；阶段 0 的高频小写入已由 `max_files_per_table` 保护（v3 P9），提交延迟与吞吐在 M8 基准中实测，不在此给数字。为了不让长批次拖慢别人：`CommitExtras` 项数上限 `meta_batch_max_ops`（初始值 1,024），label 过期清理分批删除（每批 ≤ 1,024 键）。
 - 阶段 1 的 openraft 状态机把整个批次作为一条带前置条件的日志项确定性地应用（v3 §5.5）。
 
@@ -462,8 +473,10 @@ pub trait TxnManager: Send + Sync {
     /// 给 Committer 用的附加条件与写入：Expect(txns[txn] == 本 handle 持有的 PREPARE 字节)、
     /// Expect(labels[db,label] == txn)（若有）、Put(txns[txn] = VISIBLE{version, committed_at})
     fn commit_extras(&self, h: &TxnHandle) -> CommitExtras;
-    /// 提交成功后的内存状态更新（持久状态已在提交批次中写入）
-    fn on_committed(&self, h: TxnHandle, r: &CommitResult);
+    /// 提交成功后的内存状态更新（持久状态已在提交批次中写入）。
+    /// r3.13：参数为 ferrolap-catalog 的 CommittedVersion { table, version, snapshot_path }，
+    /// 由 storage-api 的 `impl From<&CommitResult> for CommittedVersion` 转换，catalog 不依赖 storage-api
+    fn on_committed(&self, h: TxnHandle, c: &CommittedVersion);
     /// 置 ABORTED{reason}；Expect 仍为 PREPARE，已 VISIBLE 的不改
     async fn abort(&self, h: TxnHandle, reason: AbortReason) -> Result<()>;
     /// 状态为 PREPARE 的事务中最早的 created_at；无则 None（GC 用，§5.7）
@@ -485,7 +498,7 @@ pub struct BeginTxn {
 
 存储侧只调用 `begin`（维护任务）、`commit_extras`、`abort`、`oldest_active_start`、`prepared_manifests`。`Committer` 本身**不依赖** `TxnManager`，只接收 `CommitExtras`，因此 `MemEngine` 与单元测试可以不带事务记录提交。
 
-### 3.7 行存与点查接口（正式接口，现行稿 r3.12）
+### 3.7 行存与点查接口（正式接口，现行稿 r3.13）
 
 此前草案中的 `FormatKind` 更名为 **`EngineKind`**，避免与列存 `SegmentFormatId`（ParquetV0 / NativeV1）混淆。二者不要并存为两套互相冲突的枚举。映射为：`FormatKind::Columnar` → `EngineKind::Column`，`FormatKind::Row` → `EngineKind::Row`，`FormatKind::Hybrid` → `EngineKind::Hybrid`。`TableFormat::kind()` 返回 `EngineKind`。表属性 `orientation` 与 `EngineKind` 一一对应，取值 `column` / `row` / `hybrid`，由 catalog 持久化。
 
@@ -971,7 +984,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 
 ### 6.7 行存与 HSAP
 
-本节是现行稿 r3.12 的正式设计（排期与格式自 r3.8 写入），接口见 §3.7，快照 / GC / `data_epoch` 规则见 §5，排期见 §10，决策记录见 §11.1。同目录 `storage-hsap-draft.md` 只作对照，不入库，也不再单独给出另一套结论。
+本节是现行稿 r3.13 的正式设计（排期与格式自 r3.8 写入），接口见 §3.7，快照 / GC / `data_epoch` 规则见 §5，排期见 §10，决策记录见 §11.1。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
 
 #### 6.7.1 格式选择与理由（已决策）
 
@@ -1342,7 +1355,7 @@ pub fn build_parquet_exec(
 | P-a | Stream Load 超时 | 上限 30m，默认 10m；请求头超过上限则截到 30m 并返回警告。更长必须同时调大 `orphan_grace_period`；阶段 1 长导入 / Routine Load 再评估 |
 | P-b | 导入与维护内存初始值 | 导入三层 + 维护单独预算（r3.4，项目经理已同意），r3.5 补上 Routine Load 归属：单次默认 `load_memory_quota=512MB`（请求头可覆盖），单次上限 `load_memory_limit=10%`，用户导入合计 `load_memory_global_limit=30%`（含阶段 1 的 Routine Load，不含维护），维护 `maintenance_memory_limit=15%`，导入+维护硬顶 `non_query_memory_limit=40%`。30% 内部同步导入优先，Routine Load 只用余量。让路顺序：维护 → Routine Load → 同步导入。M6 实测后调整 |
 | NDV | 基数估计草图 | 已决策（架构师转达项目经理拍板，r3.5）：`ferrolap-stats` 用官方 `datasketches` 0.6.0（Apache-2.0，可合并 HLL，`lg_k=12`），`storage-api` 只存不透明字节，禁止 cxx 绑定和未白名单的 HLL crate。文件级草图体积策略仍可在基准中降级，不改算法 |
-| D2 / HSAP | 行存点查是否可选、排期与格式 | 已改为必做（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.12；项目经理确认，含阶段 1 UPSERT/DELETE 必达；架构师详细结论已生效）：阶段 0 只定正式接口与测试替身，不交付生产行存；阶段 1 交付 HSAP v1（`ferrolap-storage-row`、Unique/PK、`point_lookup` 等值/IN、按 PK 的 UPSERT/DELETE、serving 缓存，对象存储为事实来源）；阶段 2 交付 HSAP v2 混存与列存 DelVector。格式为自研不可变 RowSegment + PkIndex，禁止本地 RocksDB/LSM 当系统事实来源。未实现 PK/UNIQUE 表写入必须报错，按 DEP-06 在 **M2** 做用户可见验收、**M4** 在列存路径回归，**不挂在 D2 上**（D2 不是里程碑）。详见 §3.7、§6.7、§10 |
+| D2 / HSAP | 行存点查是否可选、排期与格式 | 已改为必做（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.13；项目经理确认，含阶段 1 UPSERT/DELETE 必达；架构师详细结论已生效）：阶段 0 只定正式接口与测试替身，不交付生产行存；阶段 1 交付 HSAP v1（`ferrolap-storage-row`、Unique/PK、`point_lookup` 等值/IN、按 PK 的 UPSERT/DELETE、serving 缓存，对象存储为事实来源）；阶段 2 交付 HSAP v2 混存与列存 DelVector。格式为自研不可变 RowSegment + PkIndex，禁止本地 RocksDB/LSM 当系统事实来源。未实现 PK/UNIQUE 表写入必须报错，按 DEP-06 在 **M2** 做用户可见验收、**M4** 在列存路径回归，**不挂在 D2 上**（D2 不是里程碑）。详见 §3.7、§6.7、§10 |
 | HSAP-1 | 主键表 / 主键索引 / 点查同阶段 | 三者同在阶段 1。没有主键就没有点查。列存 DelVector 仍在阶段 2，阶段 1 不提前、不复用其格式 |
 | HSAP-2 | Hybrid 不是默认形态 | 系统默认仍是 `orientation=column` 的 Duplicate 列存。阶段 1 带 `PRIMARY KEY` 或 `UNIQUE KEY` 的表默认 `orientation=row`（也可显式指定）。`hybrid` 只在阶段 2 提供，必须显式声明，不得成为建表默认值 |
 | HSAP-8 | UNIQUE KEY 映射（总体方案 Q13 / 产品经理 Q6） | 阶段 1 映射到同一套主键实现，不另做独立 Unique 模型，也不提供 Merge-on-Read Unique。两种建表语法都接受；catalog 保留用户写下的 `keys_type`，存储共用 `ferrolap-storage-row`、主键索引、`point_lookup` 与按键 UPSERT / DELETE。`UNIQUE KEY (cols)` 的列即表的键。仅有 UNIQUE KEY、无 PRIMARY KEY 的表同样默认 `orientation=row`。二级 UNIQUE、一张表多个 UNIQUE 索引阶段 1 明确报错。不做 `REPLACE` / `REPLACE_IF_NOT_NULL`，只做全行 UPSERT |
@@ -1359,7 +1372,7 @@ pub fn build_parquet_exec(
 
 ### 11.2 仍待决策
 
-产品与排期决策已无待确认项。元数据 §3.10.4、`UNIQUE KEY` 映射（Q13）、TableSummary / `ADMIN COMPACT`、`prepared_deadline`（A-10）、Unique 冲突码（1062 / 23000）、点查的会话可见性，以及 DEP-06 里程碑映射（S0=M1 接口可测；未实现写入报错在 M2，不挂 D2）均已关闭。查询引擎相关接口见 §9.6，已冻结。行存实现级参数（RowSegment 页行数、PkIndex 初始块大小、serving 缓存容量）以 §6.7 的初始值为准，待基准验证，不阻塞格式与排期冻结。仍开放的实现细节见 `storage-hsap-draft.md`。
+产品与排期决策已无待确认项。元数据 §3.10.4、`UNIQUE KEY` 映射（Q13）、TableSummary / `ADMIN COMPACT`、`prepared_deadline`（A-10）、Unique 冲突码（1062 / 23000）、点查的会话可见性，以及 DEP-06 里程碑映射（S0=M1 接口可测；未实现写入报错在 M2，不挂 D2）均已关闭。查询引擎相关接口见 §9.6，已冻结。行存实现级参数（RowSegment 页行数、PkIndex 初始块大小、serving 缓存容量）以 §6.7 的初始值为准，待基准验证，不阻塞格式与排期冻结。仍开放的实现细节见本文 §6.7（`storage-hsap-draft.md` 已被本文取代，不在仓库中）。
 
 ## 12. 与总体方案的不一致点
 
