@@ -12,4 +12,6 @@ pub use config::{
     StorageBackend, StorageConfig, is_loopback_host, listen_ip, parse_duration,
 };
 pub use error::{AlreadyExistsTarget, Error, ErrorKind, Result};
-pub use id::{ColumnId, DbId, JobKind, QueryId, SchedulingGroupId, TableId, TxnId, Version};
+pub use id::{
+    ColumnId, DbId, JobKind, QueryId, SchedulingGroupId, TableId, TxnId, TxnState, Version,
+};

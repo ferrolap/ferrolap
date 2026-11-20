@@ -1,10 +1,12 @@
 use std::fmt;
 
+use crate::{DbId, TxnId, TxnState};
+
 /// What already exists. Protocols map each target to a different MySQL error.
 ///
 /// Unique-key conflicts are a phase-1 condition (errno 1062). Phase 0 does not
 /// use this target for unimplemented primary-key or unique-key writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AlreadyExistsTarget {
     /// Database already exists. MySQL 1007 / HY000.
     Database,
@@ -12,6 +14,17 @@ pub enum AlreadyExistsTarget {
     Table,
     /// Primary-key or unique-key conflict after those writes exist. MySQL 1062 / 23000.
     UniqueKey,
+    /// A transaction already owns the label. MySQL 1105 / HY000.
+    Label {
+        /// Database that scopes the label.
+        db: DbId,
+        /// Label already in use.
+        label: String,
+        /// Transaction that owns the label.
+        existing_txn: TxnId,
+        /// Current state of the owning transaction.
+        existing_state: TxnState,
+    },
 }
 
 impl fmt::Display for AlreadyExistsTarget {
@@ -20,6 +33,7 @@ impl fmt::Display for AlreadyExistsTarget {
             Self::Database => "database",
             Self::Table => "table",
             Self::UniqueKey => "unique key",
+            Self::Label { .. } => "label",
         })
     }
 }
@@ -106,6 +120,32 @@ impl Error {
         Self::new(ErrorKind::AlreadyExists(target), message)
     }
 
+    /// Creates a non-retryable error for a label owned by an existing transaction.
+    ///
+    /// M6 will implement the Stream Load HTTP mapping to `Label Already Exists`
+    /// with `ExistingJobStatus` set from the existing transaction state.
+    pub fn label_already_exists(
+        db: DbId,
+        label: impl Into<String>,
+        existing_txn: TxnId,
+        existing_state: TxnState,
+    ) -> Self {
+        let label = label.into();
+        let message = format!(
+            "label '{label}' already used by txn {} ({existing_state})",
+            existing_txn.0
+        );
+        Self::already_exists(
+            AlreadyExistsTarget::Label {
+                db,
+                label,
+                existing_txn,
+                existing_state,
+            },
+            message,
+        )
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Internal, message)
     }
@@ -153,6 +193,34 @@ mod tests {
             Error::conflict("cas").kind(),
             Error::unsupported("phase 0").kind()
         );
+    }
+
+    #[test]
+    fn label_already_exists_reports_owner_and_is_not_retryable() {
+        for (state, name) in [
+            (TxnState::Prepare, "PREPARE"),
+            (TxnState::Prepared, "PREPARED"),
+            (TxnState::Visible, "VISIBLE"),
+            (TxnState::Aborted, "ABORTED"),
+        ] {
+            let target = AlreadyExistsTarget::Label {
+                db: DbId(7),
+                label: "load-1".to_owned(),
+                existing_txn: TxnId(42),
+                existing_state: state,
+            };
+            let error = Error::label_already_exists(DbId(7), "load-1", TxnId(42), state);
+
+            assert_eq!(target.to_string(), "label");
+            let kind = ErrorKind::AlreadyExists(target);
+            assert_eq!(kind.to_string(), "already exists (label)");
+            assert_eq!(error.kind(), &kind);
+            assert_eq!(
+                error.message(),
+                format!("label 'load-1' already used by txn 42 ({name})")
+            );
+            assert!(!error.retryable());
+        }
     }
 
     #[test]

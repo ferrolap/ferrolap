@@ -18,6 +18,15 @@ mod record;
 mod table;
 mod txn;
 
+/// Transaction lifecycle state shared with the common error types.
+///
+/// ```
+/// use ferrolap_catalog::TxnState;
+///
+/// let state: ferrolap_common::TxnState = TxnState::Prepared;
+/// assert_eq!(state.to_string(), "PREPARED");
+/// ```
+pub use ferrolap_common::TxnState;
 pub use keys::table_head_key;
 #[cfg(feature = "mem-store")]
 pub use mem_store::{ManualClock, MemMetaStore};
@@ -28,8 +37,7 @@ pub use meta::{
     WatchStream,
 };
 pub use record::{
-    LABEL_RECORD_FORMAT_VERSION, LabelRecord, TxnOwner, TxnState, decode_label_record,
-    encode_label_record,
+    LABEL_RECORD_FORMAT_VERSION, LabelRecord, TxnOwner, decode_label_record, encode_label_record,
 };
 pub use table::{ColumnMeta, KeysType, Orientation, TableMeta};
 pub use txn::{
