@@ -31,13 +31,13 @@ pub fn stream_load(table: &TableMeta) -> Result<()> {
 mod tests {
     use super::*;
     use ferrolap_catalog::{KeysType, Orientation, TableMeta};
-    use ferrolap_common::{ErrorKind, TableId};
+    use ferrolap_common::{DbId, ErrorKind, TableId};
 
     #[test]
     fn health_router_builds_and_pk_load_fails() {
         let engine = Engine::open();
         let _router = health_router(&engine);
-        let mut table = TableMeta::duplicate_column(TableId(1), "t", Vec::new());
+        let mut table = TableMeta::duplicate_column(TableId(1), DbId(8), "t", Vec::new());
         table.keys_type = KeysType::PrimaryKeys;
         table.orientation = Orientation::Row;
         let err = stream_load(&table).unwrap_err();

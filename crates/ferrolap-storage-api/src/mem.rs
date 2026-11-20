@@ -3,7 +3,7 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, RecordBatch, new_null_array};
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use async_trait::async_trait;
-use object_store::ObjectStore;
+use object_store::{ObjectStore, PutMode, path::Path};
 
 use ferrolap_catalog::TableMeta;
 use ferrolap_common::{Error, Result, TableId, TxnId};
@@ -11,8 +11,8 @@ use ferrolap_common::{Error, Result, TableId, TxnId};
 use crate::{
     EngineKind, FormatCaps, PendingCommit, PointLookup, PredicateOps, ResolvedSnapshot, RowStore,
     SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest, SendableBatchStream, Snapshot, SnapshotOp,
-    TableFormat, TableHandle, TableHead, TableReader, TableSummary, TableWriter, WriteOptions,
-    ensure_phase0_write,
+    TableFormat, TableHandle, TableHead, TableReader, TableSummary, TableWriter, Version,
+    WriteOptions, encode_snapshot, ensure_phase0_write, new_file_id,
 };
 
 const MEM_KEYS: &[ferrolap_catalog::KeysType] = &[
@@ -51,6 +51,7 @@ impl MemEngine {
     }
 }
 
+#[async_trait]
 impl TableFormat for MemEngine {
     fn kind(&self) -> EngineKind {
         self.kind
@@ -72,6 +73,36 @@ impl TableFormat for MemEngine {
             _store: store,
         }))
     }
+
+    async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead> {
+        write_initial_snapshot(table, store.as_ref(), new_file_id()).await
+    }
+}
+
+async fn write_initial_snapshot(
+    table: &TableMeta,
+    store: &dyn ObjectStore,
+    snapshot_id: crate::FileId,
+) -> Result<TableHead> {
+    let version = Version(0);
+    let path = crate::create::snapshot_path(table.db_id, table.id, version, snapshot_id);
+    let snapshot = Snapshot {
+        schema_version: table.schema_version,
+        timestamp_ms: crate::create::uuid_v7_millis(snapshot_id)
+            .ok_or_else(|| Error::internal("initial Snapshot ID must be UUIDv7"))?
+            as i64,
+        ..empty_snapshot_file(table.id, version, snapshot_id)
+    };
+    let payload = encode_snapshot(&snapshot)?;
+    store
+        .put_opts(
+            &Path::from(path.as_str()),
+            payload.into(),
+            PutMode::Create.into(),
+        )
+        .await
+        .map_err(|err| Error::internal(format!("create initial Snapshot {path}: {err}")))?;
+    Ok(TableHead::new(version, path, 0))
 }
 
 struct MemHandle {
@@ -227,26 +258,30 @@ fn empty_snapshot(table: TableId, head: &TableHead) -> ResolvedSnapshot {
         snapshot_path: head.snapshot_path.clone(),
         data_epoch: head.data_epoch,
         manifests: Vec::new(),
-        snapshot: Snapshot {
-            format_version: SNAPSHOT_FORMAT_VERSION,
-            snapshot_id: crate::new_file_id(),
-            table_id: table,
-            version: head.version,
-            parent_version: None,
-            parent_path: None,
-            schema_version: 0,
-            timestamp_ms: 0,
-            operation: SnapshotOp::Create,
-            manifests: Vec::new(),
-            summary: TableSummary {
-                num_rows: 0,
-                bytes: 0,
-                num_files: 0,
-                num_manifests: 0,
-                columns: Vec::new(),
-            },
-            properties: std::collections::BTreeMap::new(),
+        snapshot: empty_snapshot_file(table, head.version, new_file_id()),
+    }
+}
+
+fn empty_snapshot_file(table: TableId, version: Version, snapshot_id: crate::FileId) -> Snapshot {
+    Snapshot {
+        format_version: SNAPSHOT_FORMAT_VERSION,
+        snapshot_id,
+        table_id: table,
+        version,
+        parent_version: None,
+        parent_path: None,
+        schema_version: 0,
+        timestamp_ms: 0,
+        operation: SnapshotOp::Create,
+        manifests: Vec::new(),
+        summary: TableSummary {
+            num_rows: 0,
+            bytes: 0,
+            num_files: 0,
+            num_manifests: 0,
+            columns: Vec::new(),
         },
+        properties: std::collections::BTreeMap::new(),
     }
 }
 
@@ -286,12 +321,13 @@ mod tests {
     use arrow::array::Int64Array;
     use arrow::datatypes::DataType;
     use ferrolap_catalog::{ColumnMeta, KeysType, Orientation};
-    use ferrolap_common::{ColumnId, ErrorKind, TableId};
+    use ferrolap_common::{ColumnId, DbId, ErrorKind, TableId};
     use ferrolap_types::LogicalType;
 
     fn column_table(keys: KeysType, orientation: Orientation) -> TableMeta {
         let mut table = TableMeta::duplicate_column(
             TableId(1),
+            DbId(8),
             "t",
             vec![ColumnMeta {
                 id: ColumnId(1),
@@ -311,6 +347,101 @@ mod tests {
     fn key_batch() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mem_engine_create_writes_empty_version_zero_snapshot() {
+        use object_store::ObjectStoreExt;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let engine: Box<dyn TableFormat> = Box::new(MemEngine::row(Arc::clone(&store)));
+        let mut table = column_table(KeysType::DupKeys, Orientation::Row);
+        table.schema_version = 7;
+        let head = engine.create(&table, Arc::clone(&store)).await.unwrap();
+        assert_eq!(head.version, Version(0));
+        assert_eq!(head.data_epoch, 0);
+        assert_eq!(head.format_version, crate::TABLE_HEAD_FORMAT_VERSION);
+
+        let bytes = store
+            .get(&Path::from(head.snapshot_path.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let snapshot = crate::decode_snapshot(&head.snapshot_path, &bytes).unwrap();
+        assert_eq!(
+            head.snapshot_path,
+            format!(
+                "db_8/tbl_1/snapshot/00000000000000000000_{}.json",
+                snapshot.snapshot_id
+            )
+        );
+        assert_eq!(snapshot.version, Version(0));
+        assert_eq!(snapshot.table_id, table.id);
+        assert_eq!(snapshot.schema_version, 7);
+        assert_eq!(snapshot.operation, SnapshotOp::Create);
+        assert_eq!(snapshot.parent_path, None);
+        assert_eq!(snapshot.parent_version, None);
+        assert!(snapshot.manifests.is_empty());
+        assert_eq!(
+            snapshot.summary,
+            TableSummary {
+                num_rows: 0,
+                bytes: 0,
+                num_files: 0,
+                num_manifests: 0,
+                columns: Vec::new(),
+            }
+        );
+        crate::check_create_age(
+            &head,
+            snapshot.timestamp_ms as u64,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mem_engine_create_uses_table_database_in_snapshot_path() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let engine = MemEngine::row(Arc::clone(&store));
+        for (id, db_id) in [(TableId(3), DbId(12)), (TableId(4), DbId(57))] {
+            let table = TableMeta::duplicate_column(id, db_id, "t", Vec::new());
+            let head = engine.create(&table, Arc::clone(&store)).await.unwrap();
+            let prefix = format!("db_{}/tbl_{}/snapshot", db_id.0, id.0);
+            let listed = store
+                .list_with_delimiter(Some(&Path::from(prefix.as_str())))
+                .await
+                .unwrap();
+            assert_eq!(listed.objects.len(), 1);
+            let path = listed.objects[0].location.as_ref();
+            assert!(path.starts_with(&format!("{prefix}/")));
+            assert_eq!(head.snapshot_path, path);
+        }
+    }
+
+    #[tokio::test]
+    async fn mem_engine_create_rejects_existing_snapshot_without_overwriting() {
+        use object_store::ObjectStoreExt;
+
+        let store = object_store::memory::InMemory::new();
+        let table = column_table(KeysType::DupKeys, Orientation::Row);
+        let id = uuid::Uuid::parse_str("00000000-04d2-7000-8000-000000000001").unwrap();
+        let path = Path::from(format!(
+            "db_8/tbl_1/snapshot/00000000000000000000_{id}.json"
+        ));
+        store.put(&path, "existing".into()).await.unwrap();
+
+        let error = write_initial_snapshot(&table, &store, id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Internal);
+        assert!(!error.retryable());
+        assert_eq!(
+            store.get(&path).await.unwrap().bytes().await.unwrap(),
+            "existing"
+        );
     }
 
     #[tokio::test]

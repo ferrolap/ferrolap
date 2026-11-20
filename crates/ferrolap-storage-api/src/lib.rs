@@ -8,10 +8,15 @@
 //! `format_version` is only the encoding version of that value.
 //! NDV sketch bytes on column statistics are opaque; only `ferrolap-stats`
 //! encodes or decodes them. This crate does not depend on DataFusion.
+//!
+//! Initial table creation uses [`TableFormat::create`], [`initial_head_extras`],
+//! and [`check_create_age`]. [`MergePolicy`] defines sorted-batch merging,
+//! with [`Duplicate`] preserving all rows. Catalog orientation converts to [`EngineKind`].
 
 mod backend;
 mod codec;
 mod commit;
+mod create;
 mod file_codec;
 mod format;
 mod head;
@@ -29,11 +34,12 @@ pub use commit::{
     CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, PendingCommit,
     RejectingCommitter, SnapshotDiff, WriteOptions, WriteSource, WriteStats,
 };
+pub use create::{check_create_age, initial_head_extras};
 pub use ferrolap_common::Version;
 pub use file_codec::{decode_manifest, decode_snapshot, encode_manifest, encode_snapshot};
 pub use format::{
-    FormatCaps, PointLookup, PredicateOps, RowStore, SegmentFormat, SegmentWriteContext,
-    SegmentWriter, TableFormat, TableHandle, TableReader, TableWriter,
+    Duplicate, FormatCaps, MergePolicy, PointLookup, PredicateOps, RowStore, SegmentFormat,
+    SegmentWriteContext, SegmentWriter, TableFormat, TableHandle, TableReader, TableWriter,
 };
 pub use head::EngineKind;
 pub use manifest::{

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrolap_catalog::TableMeta;
-use ferrolap_common::{Error, ErrorKind, Result};
+use ferrolap_common::{DbId, Error, ErrorKind, Result, TableId};
 use ferrolap_protocol::{
     Credential, PreparedInfo, Principal, QueryBackend, QueryOutput, ScalarParam, SessionHandle,
     SessionOptions, StmtId,
@@ -30,8 +30,9 @@ impl Engine {
         self.executor.name()
     }
 
-    pub fn duplicate_column_table(id: ferrolap_common::TableId, name: &str) -> TableMeta {
-        TableMeta::duplicate_column(id, name, Vec::new())
+    /// Builds metadata for an empty column-oriented Duplicate table in the given database.
+    pub fn duplicate_column_table(id: TableId, db_id: DbId, name: &str) -> TableMeta {
+        TableMeta::duplicate_column(id, db_id, name, Vec::new())
     }
 
     pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
@@ -95,7 +96,8 @@ mod tests {
     fn engine_names_the_datafusion_executor() {
         let engine = Engine::open();
         assert_eq!(engine.executor_name(), DataFusionExecutor::NAME);
-        let table = Engine::duplicate_column_table(ferrolap_common::TableId(1), "T");
+        let table = Engine::duplicate_column_table(TableId(1), DbId(8), "T");
+        assert_eq!(table.db_id, DbId(8));
         assert_eq!(table.name, "T");
         assert_eq!(table.keys_type, KeysType::DupKeys);
     }

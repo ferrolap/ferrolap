@@ -28,6 +28,7 @@ pub fn parquet_v0_writer_properties() -> WriterProperties {
 
 pub struct ColumnarFormat;
 
+#[async_trait]
 impl TableFormat for ColumnarFormat {
     fn kind(&self) -> EngineKind {
         EngineKind::Column
@@ -47,6 +48,12 @@ impl TableFormat for ColumnarFormat {
         Ok(Arc::new(ColumnarHandle {
             table: table.clone(),
         }))
+    }
+
+    async fn create(&self, _table: &TableMeta, _store: Arc<dyn ObjectStore>) -> Result<TableHead> {
+        Err(Error::unsupported(
+            "columnar table creation is not implemented in the phase-0 scaffold",
+        ))
     }
 }
 
@@ -122,12 +129,13 @@ impl TableWriter for ColumnarWriter {
 mod tests {
     use super::*;
     use ferrolap_catalog::{ColumnMeta, Orientation};
-    use ferrolap_common::{ColumnId, ErrorKind, TableId};
+    use ferrolap_common::{ColumnId, DbId, ErrorKind, TableId};
     use ferrolap_types::LogicalType;
 
     fn table(keys: KeysType, orientation: Orientation) -> TableMeta {
         let mut table = TableMeta::duplicate_column(
             TableId(1),
+            DbId(8),
             "t",
             vec![ColumnMeta {
                 id: ColumnId(1),
@@ -147,6 +155,14 @@ mod tests {
         assert_eq!(format.kind(), EngineKind::Column);
         assert!(!format.capabilities().point_lookup);
         let _ = parquet_v0_writer_properties();
+    }
+
+    #[tokio::test]
+    async fn columnar_create_is_unsupported() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let table = table(KeysType::DupKeys, Orientation::Column);
+        let error = ColumnarFormat.create(&table, store).await.unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Unsupported);
     }
 
     #[tokio::test]

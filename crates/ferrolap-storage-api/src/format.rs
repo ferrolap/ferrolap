@@ -41,10 +41,51 @@ pub struct FormatCaps {
     pub deletion_vector: bool,
 }
 
+/// Opens table handles and creates the initial snapshot for a storage format.
+#[async_trait]
 pub trait TableFormat: Send + Sync {
     fn kind(&self) -> EngineKind;
     fn capabilities(&self) -> FormatCaps;
     fn open(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<Arc<dyn TableHandle>>;
+
+    /// Writes an empty version-zero Snapshot with `PutMode::Create` and returns
+    /// its unpublished table head. Creation fixes the object prefix using
+    /// `table.db_id`. The caller publishes the head separately through the catalog.
+    /// Thereafter the head's `snapshot_path` and GC tombstones' `storage_prefix`
+    /// are authoritative and must never be recomputed from `table.db_id`.
+    /// A future cross-database RENAME changes only `db_id` and leaves objects
+    /// at their original paths. That operation is outside the scope of M1.
+    /// M1 uses an in-memory object store and its contents are lost on process exit.
+    ///
+    /// Call once per table ID. Each attempt generates a fresh snapshot path.
+    /// An existing object at that path is an `Internal` error. Storage S1 will
+    /// add an exception for S3 retries that receive 412 / `AlreadyExists` after
+    /// a conditional PUT times out. The retry will read the object back and
+    /// accept it if its bytes match. If publication fails, the snapshot is
+    /// eligible for orphan GC (storage design §5.7).
+    async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead>;
+}
+
+/// Merge strategy for sorted batches during writes and compaction (storage design §3.7).
+pub trait MergePolicy: Send + Sync {
+    /// Returns the table key model handled by this policy.
+    fn keys_type(&self) -> KeysType;
+
+    /// Applies the policy to a batch already sorted by the table's sort key.
+    fn merge_sorted(&self, batch: RecordBatch) -> Result<RecordBatch>;
+}
+
+/// Merge policy for Duplicate tables. Preserves every row and the input order.
+pub struct Duplicate;
+
+impl MergePolicy for Duplicate {
+    fn keys_type(&self) -> KeysType {
+        KeysType::DupKeys
+    }
+
+    fn merge_sorted(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        Ok(batch)
+    }
 }
 
 #[async_trait]
@@ -135,4 +176,25 @@ pub trait SegmentWriter: Send {
     fn bytes_written(&self) -> u64;
     async fn finish(self: Box<Self>) -> Result<DataFileEntry>;
     async fn abort(self: Box<Self>) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Int64Array;
+
+    #[test]
+    fn duplicate_merge_preserves_all_rows_in_order() {
+        let batch = RecordBatch::try_from_iter([
+            ("key", Arc::new(Int64Array::from(vec![1, 1, 2])) as _),
+            (
+                "value",
+                Arc::new(Int64Array::from(vec![Some(3), None, Some(4)])) as _,
+            ),
+        ])
+        .unwrap();
+        let policy = Duplicate;
+        assert_eq!(policy.keys_type(), KeysType::DupKeys);
+        assert_eq!(policy.merge_sorted(batch.clone()).unwrap(), batch);
+    }
 }
