@@ -1,8 +1,8 @@
 //! Table-format traits, snapshots, and the phase-0 row-store test double.
 //!
-//! Design: `docs/design/storage-layer.md` (r3.12) §3 and §5, and
+//! Design: `docs/design/storage-layer.md` (r3.14) §3 and §5, and
 //! `docs/design/phase1-standalone-mvp.md` §5. When those documents disagree
-//! about a storage type, r3.12 wins.
+//! about a storage type, r3.14 wins.
 //!
 //! `TableHead` state is `version`, `snapshot_path`, and `data_epoch`.
 //! `format_version` is only the encoding version of that value.
@@ -19,6 +19,7 @@ mod manifest;
 mod mem;
 mod phase0;
 mod predicate;
+mod prune;
 
 pub use backend::{
     MetaStoreKind, build_object_store, build_object_store_for, check_meta_object_store_pairing,
@@ -44,8 +45,11 @@ pub use manifest::{
 pub use mem::MemEngine;
 pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write};
 pub use predicate::{
-    AggPushdown, BucketSet, CmpOp, Estimate, PruningMetrics, PushdownKind, RuntimeFilterHandle,
-    Scalar, ScanPlan, ScanPredicate, ScanRequest, ScanSplit, SendableBatchStream,
+    AggPushdown, AggPushdownResult, BucketId, BucketSet, CmpOp, FileColumnStats, PlannedFile,
+    Precision, PruningMetrics, PushdownKind, RuntimeFilterHandle, Scalar, ScanPlan, ScanPredicate,
+    ScanRequest, SendableBatchStream, TableScanStats,
 };
+
+pub use prune::{PruneResult, evaluate_predicate, prune_files};
 
 pub use ferrolap_catalog::{CommitExtras, MetaExpect, MetaKey, MetaOp, MetaWrite};

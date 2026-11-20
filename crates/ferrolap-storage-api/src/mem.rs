@@ -146,10 +146,14 @@ struct MemReader {
 impl TableReader for MemReader {
     fn plan(&self, req: &ScanRequest) -> Result<ScanPlan> {
         Ok(ScanPlan {
-            files: Vec::new(),
-            pushdown: vec![crate::PushdownKind::Inexact; req.filters.len()],
+            file_groups: Vec::new(),
+            pushdown: vec![crate::PushdownKind::Unsupported; req.predicates.len()],
             pruning: crate::PruningMetrics::default(),
-            est_rows: crate::Estimate { rows: 0.0 },
+            statistics: crate::TableScanStats {
+                est_rows: crate::Precision::Exact(self.bound.snapshot.summary.num_rows),
+                bytes: crate::Precision::Exact(0),
+                columns: Vec::new(),
+            },
             output_order: None,
             agg_result: None,
         })
@@ -340,6 +344,33 @@ mod tests {
         let err = lookup.lookup(&key_batch(), &other, &[0]).await.unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Internal);
         assert!(err.message().contains("cannot rebind"));
+    }
+
+    #[tokio::test]
+    async fn mem_reader_plans_empty_file_groups() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let engine = MemEngine::row(store.clone());
+        let table = column_table(KeysType::PrimaryKeys, Orientation::Row);
+        let handle = engine.open(&table, store).unwrap();
+        let head = TableHead::new(Version(0), "snapshot/0.json", 0);
+        let snapshot = handle.load_snapshot(&head).await.unwrap();
+        let reader = handle.reader(snapshot).unwrap();
+        let plan = reader
+            .plan(&ScanRequest {
+                projection: None,
+                predicates: vec![crate::ScanPredicate::Runtime(1)],
+                limit: None,
+                buckets: None,
+                target_partitions: 4,
+            })
+            .unwrap();
+        assert!(plan.file_groups.is_empty());
+        assert_eq!(plan.statistics.est_rows, crate::Precision::Exact(0));
+        assert_eq!(plan.statistics.bytes, crate::Precision::Exact(0));
+        assert_eq!(plan.pruning, crate::PruningMetrics::default());
+        assert_eq!(plan.pushdown, vec![crate::PushdownKind::Unsupported]);
+        assert!(plan.agg_result.is_none());
+        assert!(plan.output_order.is_none());
     }
 
     #[tokio::test]
