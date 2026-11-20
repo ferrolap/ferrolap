@@ -169,7 +169,16 @@ pub struct ColumnStats {
     pub null_count: u64,
     pub uncompressed_bytes: u64,
     /// Opaque NDV sketch. `ferrolap-stats` is the only crate that interprets it.
-    #[serde(default)]
+    ///
+    /// JSON uses canonical RFC 4648 §4 base64 with the standard alphabet and
+    /// required padding. The codec treats `None` and `Some(Vec::new())` as
+    /// equivalent: both encode as `""`, and either `""` or a missing field
+    /// decodes to `None`. A valid sketch always includes a header.
+    #[serde(
+        default,
+        serialize_with = "binary_stat::serialize_sketch",
+        deserialize_with = "binary_stat::deserialize_sketch"
+    )]
     pub ndv_sketch: Option<Vec<u8>>,
 }
 
@@ -180,7 +189,40 @@ pub enum StatValue {
     Int64(i64),
     Decimal(String),
     Utf8(String),
-    Bytes(Vec<u8>),
+    /// Binary value encoded in JSON as canonical RFC 4648 §4 base64 with the
+    /// standard alphabet and required padding. Empty bytes encode as `""`.
+    Bytes(#[serde(with = "binary_stat")] Vec<u8>),
+}
+
+mod binary_stat {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        // STANDARD requires canonical padding and zero trailing bits.
+        STANDARD.decode(encoded).map_err(D::Error::custom)
+    }
+
+    pub(super) fn serialize_sketch<S: Serializer>(
+        bytes: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serialize(bytes.as_deref().unwrap_or_default(), serializer)
+    }
+
+    pub(super) fn deserialize_sketch<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        let bytes = deserialize(deserializer)?;
+        Ok((!bytes.is_empty()).then_some(bytes))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

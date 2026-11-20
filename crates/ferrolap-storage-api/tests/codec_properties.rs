@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use ferrolap_common::{ColumnId, ErrorKind, TableId, TxnId, Version};
 use ferrolap_storage_api::{
     ColumnRange, ColumnStats, DataFileEntry, DeletionVectorRef, MANIFEST_FORMAT_VERSION, Manifest,
@@ -276,6 +277,14 @@ fn manifest() -> impl Strategy<Value = Manifest> {
         )
 }
 
+fn normalize_empty_sketches(columns: &mut [ColumnStats]) {
+    for column in columns {
+        if column.ndv_sketch.as_ref().is_some_and(Vec::is_empty) {
+            column.ndv_sketch = None;
+        }
+    }
+}
+
 #[test]
 fn table_head_round_trips_with_stable_bytes() {
     check(table_head(), |head| {
@@ -289,9 +298,13 @@ fn table_head_round_trips_with_stable_bytes() {
 
 #[test]
 fn snapshot_round_trips_with_stable_bytes() {
-    check(snapshot(), |snapshot| {
+    check(snapshot(), |mut snapshot| {
         let bytes = encode_snapshot(&snapshot).unwrap();
         let decoded = decode_snapshot(SNAPSHOT_PATH, &bytes).unwrap();
+        normalize_empty_sketches(&mut snapshot.summary.columns);
+        for manifest in &mut snapshot.manifests {
+            normalize_empty_sketches(&mut manifest.columns);
+        }
         prop_assert_eq!(&decoded, &snapshot);
         prop_assert_eq!(encode_snapshot(&decoded).unwrap(), bytes);
         Ok(())
@@ -300,9 +313,12 @@ fn snapshot_round_trips_with_stable_bytes() {
 
 #[test]
 fn manifest_round_trips_with_stable_bytes() {
-    check(manifest(), |manifest| {
+    check(manifest(), |mut manifest| {
         let bytes = encode_manifest(&manifest).unwrap();
         let decoded = decode_manifest(MANIFEST_PATH, &bytes).unwrap();
+        for file in &mut manifest.files {
+            normalize_empty_sketches(&mut file.columns);
+        }
         prop_assert_eq!(&decoded, &manifest);
         prop_assert_eq!(encode_manifest(&decoded).unwrap(), bytes);
         Ok(())
@@ -351,4 +367,43 @@ fn storage_codecs_reject_unknown_format_versions() {
         }
         Ok(())
     });
+}
+
+#[test]
+fn binary_stats_reject_generated_noncanonical_base64() {
+    check(
+        (vec(any::<[u8; 3]>(), 0..=16), any::<u8>()),
+        |(blocks, last_byte)| {
+            // One leftover byte gives two padding characters and four unused bits.
+            let bytes: Vec<_> = blocks.into_iter().flatten().chain([last_byte]).collect();
+            let canonical = STANDARD.encode(bytes);
+            let mut nonzero_tail = canonical.as_bytes().to_vec();
+            let tail_index = nonzero_tail.len() - 3;
+            let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let sextet = alphabet
+                .iter()
+                .position(|&ch| ch == nonzero_tail[tail_index])
+                .unwrap();
+            nonzero_tail[tail_index] = alphabet[sextet | 1];
+
+            for invalid in [
+                canonical.trim_end_matches('=').to_owned(),
+                format!("{canonical}="),
+                String::from_utf8(nonzero_tail).unwrap(),
+            ] {
+                let binary_value = json!({"Bytes": invalid});
+                prop_assert!(serde_json::from_value::<StatValue>(binary_value).is_err());
+                let stats = json!({
+                    "column_id": 1,
+                    "min": null,
+                    "max": null,
+                    "null_count": 0,
+                    "uncompressed_bytes": 0,
+                    "ndv_sketch": invalid,
+                });
+                prop_assert!(serde_json::from_value::<ColumnStats>(stats).is_err());
+            }
+            Ok(())
+        },
+    );
 }

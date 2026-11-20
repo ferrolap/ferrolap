@@ -211,7 +211,11 @@ mod tests {
 
     #[test]
     fn manifest_matches_golden_bytes() {
-        let manifest = manifest();
+        let mut manifest = manifest();
+        let column = &mut manifest.files[0].columns[0];
+        column.min = Some(StatValue::Bytes(vec![0, 255]));
+        column.max = Some(StatValue::Bytes(vec![]));
+        column.ndv_sketch = Some(vec![251, 255]);
         let bytes = encode_manifest(&manifest).unwrap();
         assert_eq!(
             bytes,
@@ -220,14 +224,66 @@ mod tests {
                 r#""table_id":2,"schema_version":4,"kind":"ColumnSegment","created_by":{"Commit":{"txn":6}},"#,
                 r#""files":[{"path":"data.parquet","format":"ParquetV0","bucket_id":7,"bucket_scheme_version":1,"#,
                 r#""partition_id":null,"num_rows":10,"file_size":20,"footer_size":5,"created_ms":499,"#,
-                r#""columns":[{"column_id":8,"min":{"Int64":-1},"max":{"Int64":10},"null_count":0,"#,
-                r#""uncompressed_bytes":80,"ndv_sketch":null}],"sort_key":[8],"deletion_vector":null}]}"#,
+                r#""columns":[{"column_id":8,"min":{"Bytes":"AP8="},"max":{"Bytes":""},"null_count":0,"#,
+                r#""uncompressed_bytes":80,"ndv_sketch":"+/8="}],"sort_key":[8],"deletion_vector":null}]}"#,
             )
             .as_bytes()
         );
         let decoded = decode_manifest(MANIFEST_PATH, &bytes).unwrap();
         assert_eq!(decoded, manifest);
         assert_eq!(encode_manifest(&decoded).unwrap(), bytes);
+    }
+
+    #[test]
+    fn empty_ndv_sketch_normalizes_to_none_with_stable_bytes() {
+        let expected = manifest();
+        let mut manifest = expected.clone();
+        manifest.files[0].columns[0].ndv_sketch = Some(vec![]);
+
+        let bytes = encode_manifest(&manifest).unwrap();
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire["files"][0]["columns"][0]["ndv_sketch"], json!(""));
+        assert_eq!(encode_manifest(&expected).unwrap(), bytes);
+
+        let decoded = decode_manifest(MANIFEST_PATH, &bytes).unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(encode_manifest(&decoded).unwrap(), bytes);
+    }
+
+    #[test]
+    fn file_codecs_reject_invalid_binary_stats_as_internal() {
+        for invalid in [
+            json!([0, 255]),
+            json!("AP8"),
+            json!("AP8=="),
+            json!("-_8="),
+            json!("AP8=\n"),
+            json!("AP9="),
+            json!(null),
+            json!(123),
+            json!(true),
+            json!({}),
+        ] {
+            for (key, value) in [
+                ("min", json!({"Bytes": invalid})),
+                ("ndv_sketch", invalid.clone()),
+            ] {
+                let mut manifest_wire = serde_json::to_value(manifest()).unwrap();
+                let column = &mut manifest_wire["files"][0]["columns"][0];
+                column[key] = value;
+                let mut snapshot_wire = serde_json::to_value(snapshot()).unwrap();
+                snapshot_wire["summary"]["columns"] = json!([column]);
+
+                let manifest_bytes = serde_json::to_vec(&manifest_wire).unwrap();
+                let snapshot_bytes = serde_json::to_vec(&snapshot_wire).unwrap();
+                for error in [
+                    decode_manifest(MANIFEST_PATH, &manifest_bytes).unwrap_err(),
+                    decode_snapshot(SNAPSHOT_PATH, &snapshot_bytes).unwrap_err(),
+                ] {
+                    assert_eq!(error.kind(), &ferrolap_common::ErrorKind::Internal);
+                }
+            }
+        }
     }
 
     fn remove_field(value: &mut Value, field: &str) {
