@@ -132,7 +132,7 @@ impl Default for StorageConfig {
 
 impl Config {
     pub fn load_str(text: &str) -> Result<Self> {
-        toml::from_str(text).map_err(|err| Error::internal(format!("parse config: {err}")))
+        toml::from_str(text).map_err(|err| Error::invalid_argument(format!("parse config: {err}")))
     }
 
     pub fn load_path(path: &Path) -> Result<Self> {
@@ -154,7 +154,7 @@ impl Config {
         let mut usernames = HashSet::new();
         for user in &self.auth.users {
             if !usernames.insert(user.name.as_str()) {
-                return Err(Error::internal(format!(
+                return Err(Error::invalid_argument(format!(
                     "invalid auth.users configuration: duplicate username {:?}",
                     user.name
                 )));
@@ -177,7 +177,7 @@ impl Config {
             Error::internal("timeout ceiling overflowed while checking orphan_grace_period")
         })?;
         if orphan <= limit {
-            return Err(Error::internal(format!(
+            return Err(Error::invalid_argument(format!(
                 "refusing to start: storage.orphan_grace_period ({orphan:?}) must be greater than max(txn_timeout, stream_load_max_timeout) + gc_clock_skew_margin ({limit:?})"
             )));
         }
@@ -198,7 +198,7 @@ pub fn listen_ip(host: &str) -> Result<IpAddr> {
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(trimmed);
     literal.parse::<IpAddr>().map_err(|_| {
-        Error::internal(format!(
+        Error::invalid_argument(format!(
             "listen_host {host:?} is not an IP address; names such as \"localhost\" are not resolved"
         ))
     })
@@ -209,37 +209,34 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 pub fn parse_duration(raw: &str) -> Result<Duration> {
+    let invalid_format = || {
+        Error::invalid_argument(format!(
+            "invalid duration {raw:?}: expected an integer followed by s, m, h, or d"
+        ))
+    };
     let text = raw.trim();
     let split = text
         .find(|c: char| c.is_ascii_alphabetic())
-        .ok_or_else(|| {
-            Error::internal(format!(
-                "invalid duration {raw:?}: expected an integer followed by s, m, h, or d"
-            ))
-        })?;
+        .ok_or_else(invalid_format)?;
     let (num, unit) = text.split_at(split);
     if num.is_empty() || !unit.chars().all(|c| c.is_ascii_alphabetic()) {
-        return Err(Error::internal(format!(
-            "invalid duration {raw:?}: expected an integer followed by s, m, h, or d"
-        )));
+        return Err(invalid_format());
     }
-    let value: u64 = num.parse().map_err(|_| {
-        Error::internal(format!(
-            "invalid duration {raw:?}: expected an integer followed by s, m, h, or d"
-        ))
+    let value: u64 = num.parse().map_err(|err: std::num::ParseIntError| {
+        if matches!(err.kind(), std::num::IntErrorKind::PosOverflow) {
+            Error::internal(format!("duration {raw:?} overflows"))
+        } else {
+            invalid_format()
+        }
     })?;
     let seconds = match unit {
         "s" => Some(value),
         "m" => value.checked_mul(60),
         "h" => value.checked_mul(3_600),
         "d" => value.checked_mul(86_400),
-        _ => None,
-    };
-    let Some(seconds) = seconds else {
-        return Err(Error::internal(format!(
-            "invalid duration {raw:?}: expected an integer followed by s, m, h, or d"
-        )));
-    };
+        _ => return Err(invalid_format()),
+    }
+    .ok_or_else(|| Error::internal(format!("duration {raw:?} overflows")))?;
     Ok(Duration::from_secs(seconds))
 }
 
@@ -269,6 +266,7 @@ mod tests {
         };
         cfg.auth.users = vec![root.clone(), root];
         let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
         assert!(err.message().contains("duplicate username \"root\""));
     }
 
@@ -324,9 +322,14 @@ mod tests {
 
     #[test]
     fn localhost_name_is_not_resolved() {
+        assert_eq!(
+            listen_ip("localhost").unwrap_err().kind(),
+            &crate::ErrorKind::InvalidArgument
+        );
         let mut cfg = config();
         cfg.server.listen_host = "localhost".to_owned();
         let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
         assert!(err.message().contains("not resolved"));
         assert!(!is_loopback_host("localhost"));
         assert!(is_loopback_host("127.0.0.2"));
@@ -351,9 +354,57 @@ mod tests {
         cfg.http.stream_load_max_timeout = "30m".to_owned();
         cfg.storage.gc_clock_skew_margin = "5m".to_owned();
         cfg.storage.orphan_grace_period = "35m".to_owned();
-        assert!(cfg.validate().is_err());
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
         cfg.storage.orphan_grace_period = "36m".to_owned();
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn invalid_toml_is_invalid_argument() {
+        let err = Config::load_str("server = [").unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn unreadable_config_file_stays_internal() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("does-not-exist.toml");
+        let err = Config::load_path(&path).unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::Internal);
+    }
+
+    #[test]
+    fn duration_format_errors_are_invalid_argument() {
+        for raw in ["", "30", "m", "1.5h", "-5m", "10x", "10 m", "abc", "5m5"] {
+            let err = parse_duration(raw).unwrap_err();
+            assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument, "{raw:?}");
+        }
+        assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1800));
+        assert_eq!(parse_duration("2d").unwrap(), Duration::from_secs(172_800));
+    }
+
+    #[test]
+    fn duration_overflow_stays_internal() {
+        let err = parse_duration("99999999999999999d").unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::Internal);
+        let err = parse_duration("18446744073709551616s").unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::Internal);
+        assert_eq!(
+            parse_duration("18446744073709551615s").unwrap(),
+            Duration::from_secs(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn timeout_ceiling_overflow_stays_internal() {
+        let max_seconds = "18446744073709551615s";
+        let mut cfg = config();
+        cfg.storage.txn_timeout = max_seconds.to_owned();
+        cfg.storage.gc_clock_skew_margin = max_seconds.to_owned();
+        cfg.storage.orphan_grace_period = max_seconds.to_owned();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::Internal);
+        assert!(err.message().contains("timeout ceiling overflowed"));
     }
 
     #[test]

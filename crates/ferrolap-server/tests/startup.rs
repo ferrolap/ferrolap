@@ -107,3 +107,33 @@ fn missing_root_off_loopback_refuses_startup() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("empty password"));
 }
+
+#[test]
+fn invalid_listen_host_refuses_startup() {
+    let dir = scratch("invalid-listen-host");
+    let path = dir.0.join("bad.toml");
+    fs::write(&path, "[server]\nlisten_host = \"localhost\"\n").unwrap();
+    let output = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("not an IP address"));
+}
+
+#[test]
+fn invalid_duration_refuses_startup() {
+    let dir = scratch("invalid-duration");
+    let path = dir.0.join("bad.toml");
+    fs::write(&path, "[storage]\ntxn_timeout = \"soon\"\n").unwrap();
+    let output = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("invalid duration"));
+}

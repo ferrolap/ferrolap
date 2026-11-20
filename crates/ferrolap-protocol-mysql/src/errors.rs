@@ -11,11 +11,17 @@ pub struct MysqlMappedError {
     pub sqlstate: &'static str,
 }
 
+/// Maps invalid arguments to ER_WRONG_ARGUMENTS (1210 / HY000), distinct from
+/// parse errors (1064) and unsupported operations (1235).
 pub fn map_error_kind(kind: &ErrorKind) -> MysqlMappedError {
     match kind {
         ErrorKind::Parse => MysqlMappedError {
             errno: 1064,
             sqlstate: "42000",
+        },
+        ErrorKind::InvalidArgument => MysqlMappedError {
+            errno: 1210,
+            sqlstate: "HY000",
         },
         ErrorKind::DatabaseNotFound => MysqlMappedError {
             errno: 1049,
@@ -92,5 +98,24 @@ mod tests {
         assert_eq!(map_error_kind(&ErrorKind::Conflict).errno, 1105);
         assert_eq!(map_error_kind(&ErrorKind::Timeout).errno, 3024);
         assert_eq!(map_error_kind(&ErrorKind::Cancelled).errno, 1317);
+    }
+
+    #[test]
+    fn invalid_argument_maps_to_1210_hy000() {
+        let mapped = map_error_kind(&ErrorKind::InvalidArgument);
+        assert_eq!(
+            mapped,
+            MysqlMappedError {
+                errno: 1210,
+                sqlstate: "HY000",
+            }
+        );
+        for kind in [
+            ErrorKind::Parse,
+            ErrorKind::Unsupported,
+            ErrorKind::Internal,
+        ] {
+            assert_ne!(mapped, map_error_kind(&kind));
+        }
     }
 }

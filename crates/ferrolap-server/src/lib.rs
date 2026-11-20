@@ -56,8 +56,10 @@ fn build_frontends(config: &Config, engine: Arc<Engine>) -> Vec<Box<dyn Protocol
 
 #[cfg(test)]
 mod tests {
-    use ferrolap_catalog::{KeysType, Orientation, TableMeta};
-    use ferrolap_common::{ColumnId, ErrorKind, TableId};
+    use std::time::Duration;
+
+    use ferrolap_catalog::{BeginTxn, KeysType, Orientation, TableMeta, TxnKind};
+    use ferrolap_common::{ColumnId, Config, DbId, ErrorKind, TableId};
     use ferrolap_protocol_mysql::map_error_kind;
     use ferrolap_storage_api::ensure_phase0_write;
 
@@ -82,5 +84,30 @@ mod tests {
             err.kind(),
             &ErrorKind::AlreadyExists(ferrolap_common::AlreadyExistsTarget::UniqueKey)
         );
+    }
+
+    #[test]
+    fn invalid_argument_maps_to_mysql_1210_hy000() {
+        let mut config = Config::default();
+        config.server.listen_host = "localhost".to_owned();
+        let err = config.validate().unwrap_err();
+        let mapped = map_error_kind(err.kind());
+        assert_eq!(mapped.errno, 1210);
+        assert_eq!(mapped.sqlstate, "HY000");
+    }
+
+    #[test]
+    fn empty_transaction_label_maps_to_mysql_1210_hy000() {
+        let req = BeginTxn {
+            db: DbId(1),
+            tables: vec![TableId(1)],
+            kind: TxnKind::Insert,
+            label: Some(String::new()),
+            timeout: Duration::from_secs(1),
+        };
+        let err = req.validate().unwrap_err();
+        let mapped = map_error_kind(err.kind());
+        assert_eq!(mapped.errno, 1210);
+        assert_eq!(mapped.sqlstate, "HY000");
     }
 }
