@@ -131,6 +131,10 @@ pub enum SegmentFormatId {
     NativeV1,
     RowSegmentV0,
     PkIndexV0,
+    /// Arrow IPC stream used by the in-memory Duplicate engine.
+    MemIpc,
+    /// Key-to-row delta used by the in-memory point-lookup test double.
+    MemPkIndex,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

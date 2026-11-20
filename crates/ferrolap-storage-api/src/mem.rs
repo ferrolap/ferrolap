@@ -1,51 +1,72 @@
+use std::io::Cursor;
 use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use arrow::array::{BooleanArray, RecordBatch, new_null_array};
+use arrow::array::{BooleanArray, RecordBatch};
 use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use async_trait::async_trait;
-use object_store::{ObjectStore, PutMode, path::Path};
+use futures::{StreamExt, TryStreamExt, stream};
+use object_store::{ObjectStore, path::Path};
 
-use ferrolap_catalog::TableMeta;
-use ferrolap_common::{Error, Result, TableId, TxnId};
+use ferrolap_catalog::{KeysType, MetaStore, TableMeta};
+use ferrolap_common::{Error, ErrorKind, Result, TableId, TxnId};
 
+use crate::mem_commit::{
+    MAX_FILES, get_object, put_object, read_head, read_manifest, read_snapshot,
+};
 use crate::{
-    EngineKind, FormatCaps, PendingCommit, PointLookup, PredicateOps, ResolvedSnapshot, RowStore,
-    SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest, SendableBatchStream, Snapshot, SnapshotOp,
-    TableFormat, TableHandle, TableHead, TableReader, TableSummary, TableWriter, Version,
-    WriteOptions, encode_snapshot, ensure_phase0_write, new_file_id,
+    CommitOp, DataFileEntry, EngineKind, FileColumnStats, FormatCaps, MANIFEST_FORMAT_VERSION,
+    Manifest, ManifestKind, ManifestOrigin, ManifestRef, PendingCommit, PlannedFile, PointLookup,
+    PredicateOps, ResolvedSnapshot, RowStore, SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest,
+    SegmentFormatId, SendableBatchStream, Snapshot, SnapshotOp, TableFormat, TableHandle,
+    TableHead, TableReader, TableSummary, TableWriter, Version, WriteOptions, WriteStats,
+    encode_manifest, encode_snapshot, ensure_phase0_write, new_file_id, prefix_from_snapshot_path,
 };
 
-const MEM_KEYS: &[ferrolap_catalog::KeysType] = &[
-    ferrolap_catalog::KeysType::DupKeys,
-    ferrolap_catalog::KeysType::PrimaryKeys,
-    ferrolap_catalog::KeysType::UniqueKeys,
+const MEM_KEYS: &[KeysType] = &[
+    KeysType::DupKeys,
+    KeysType::PrimaryKeys,
+    KeysType::UniqueKeys,
 ];
 
-/// In-memory test double for the row and hybrid point-lookup contract.
-///
-/// `TableWriter` still applies the phase-0 write gate. `RowStore::apply` does
-/// not: that path will grow tombstones, latest-row-wins, and `data_epoch`
-/// handling. The scaffold returns a neutral not-implemented error instead.
+/// In-memory Duplicate engine and row/hybrid point-lookup test double.
+/// Pair an in-memory metadata store only with an in-memory object store.
 pub struct MemEngine {
     store: Arc<dyn ObjectStore>,
     kind: EngineKind,
+    meta: Option<Arc<dyn MetaStore>>,
 }
 
 impl MemEngine {
+    /// Creates a Duplicate column engine whose writers bind to the current table head.
+    pub fn column(store: Arc<dyn ObjectStore>, meta: Arc<dyn MetaStore>) -> Self {
+        Self {
+            store,
+            kind: EngineKind::Column,
+            meta: Some(meta),
+        }
+    }
+
+    /// Creates a row-oriented point-lookup test double.
     pub fn row(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,
             kind: EngineKind::Row,
+            meta: None,
         }
     }
 
+    /// Creates a hybrid point-lookup test double.
     pub fn hybrid(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,
             kind: EngineKind::Hybrid,
+            meta: None,
         }
     }
 
+    /// Returns the configured object store label.
     pub fn store_label(&self) -> String {
         self.store.to_string()
     }
@@ -59,9 +80,13 @@ impl TableFormat for MemEngine {
 
     fn capabilities(&self) -> FormatCaps {
         FormatCaps {
-            key_models: MEM_KEYS,
-            predicate_ops: PredicateOps::mvp(),
-            point_lookup: true,
+            key_models: if self.kind == EngineKind::Column {
+                &[KeysType::DupKeys]
+            } else {
+                MEM_KEYS
+            },
+            predicate_ops: PredicateOps::default(),
+            point_lookup: self.kind != EngineKind::Column,
             deletion_vector: false,
         }
     }
@@ -70,7 +95,9 @@ impl TableFormat for MemEngine {
         Ok(Arc::new(MemHandle {
             table: table.clone(),
             schema: schema_of(table),
-            _store: store,
+            store,
+            meta: self.meta.clone(),
+            point_lookup: self.kind != EngineKind::Column,
         }))
     }
 
@@ -93,45 +120,95 @@ async fn write_initial_snapshot(
             as i64,
         ..empty_snapshot_file(table.id, version, snapshot_id)
     };
-    let payload = encode_snapshot(&snapshot)?;
-    store
-        .put_opts(
-            &Path::from(path.as_str()),
-            payload.into(),
-            PutMode::Create.into(),
-        )
-        .await
-        .map_err(|err| Error::internal(format!("create initial Snapshot {path}: {err}")))?;
+    put_object(store, &path, encode_snapshot(&snapshot)?).await?;
     Ok(TableHead::new(version, path, 0))
 }
 
 struct MemHandle {
     table: TableMeta,
     schema: SchemaRef,
-    _store: Arc<dyn ObjectStore>,
+    store: Arc<dyn ObjectStore>,
+    meta: Option<Arc<dyn MetaStore>>,
+    point_lookup: bool,
 }
 
 #[async_trait]
 impl TableHandle for MemHandle {
     async fn load_snapshot(&self, head: &TableHead) -> Result<Arc<ResolvedSnapshot>> {
-        Ok(Arc::new(empty_snapshot(self.table.id, head)))
+        let snapshot = read_snapshot(
+            self.store.as_ref(),
+            self.table.id,
+            head.version,
+            &head.snapshot_path,
+        )
+        .await?;
+        let mut manifests = Vec::with_capacity(snapshot.manifests.len());
+        for reference in &snapshot.manifests {
+            manifests.push(read_manifest(self.store.as_ref(), self.table.id, reference).await?);
+        }
+        Ok(Arc::new(ResolvedSnapshot {
+            snapshot_path: head.snapshot_path.clone(),
+            data_epoch: head.data_epoch,
+            snapshot,
+            manifests,
+        }))
     }
 
     fn reader(&self, snapshot: Arc<ResolvedSnapshot>) -> Result<Box<dyn TableReader>> {
+        if snapshot.snapshot.table_id != self.table.id {
+            return Err(Error::internal("reader Snapshot belongs to another table"));
+        }
         Ok(Box::new(MemReader {
-            table_id: self.table.id,
+            table: self.table.clone(),
             schema: Arc::clone(&self.schema),
+            store: Arc::clone(&self.store),
+            point_lookup: self.point_lookup,
             bound: snapshot,
         }))
     }
 
     async fn writer(&self, txn: TxnId, opts: WriteOptions) -> Result<Box<dyn TableWriter>> {
         ensure_phase0_write(&self.table)?;
-        Ok(Box::new(MemWriter { txn, opts }))
+        let meta = self.meta.as_ref().ok_or_else(|| {
+            Error::unsupported("Duplicate writes require the MemEngine column format")
+        })?;
+        let (_, head) = read_head(meta.as_ref(), self.table.id).await?;
+        let snapshot = read_snapshot(
+            self.store.as_ref(),
+            self.table.id,
+            head.version,
+            &head.snapshot_path,
+        )
+        .await?;
+        if snapshot.schema_version != opts.expected_schema_version
+            || self.table.schema_version != opts.expected_schema_version
+        {
+            return Err(Error::conflict(
+                "SchemaChanged: writer schema version differs from the table schema",
+            ));
+        }
+        if snapshot.summary.num_files >= MAX_FILES {
+            return Err(Error::new(
+                ErrorKind::ResourceExhausted,
+                "table file limit reached",
+            ));
+        }
+        let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
+        Ok(Box::new(MemWriter {
+            table_id: self.table.id,
+            schema: Arc::clone(&self.schema),
+            store: Arc::clone(&self.store),
+            head,
+            prefix,
+            txn,
+            opts,
+            batches: Vec::new(),
+            memory_bytes: 0,
+        }))
     }
 
     fn point_lookup(&self) -> Option<&dyn PointLookup> {
-        Some(self)
+        self.point_lookup.then_some(self)
     }
 }
 
@@ -143,10 +220,19 @@ impl PointLookup for MemHandle {
         snapshot: &ResolvedSnapshot,
         projection: &[usize],
     ) -> Result<(RecordBatch, BooleanArray)> {
-        // The handle is not bound to one snapshot; readers are. This entry
-        // still refuses to invent hits.
-        let _ = snapshot.data_epoch;
-        not_found(&self.schema, keys, projection)
+        if snapshot.snapshot.table_id != self.table.id {
+            return Err(Error::internal(
+                "point_lookup Snapshot belongs to another table",
+            ));
+        }
+        crate::mem_lookup::lookup(
+            self.store.as_ref(),
+            &self.schema,
+            keys,
+            snapshot,
+            projection,
+        )
+        .await
     }
 }
 
@@ -169,20 +255,81 @@ impl RowStore for MemHandle {
 }
 
 struct MemReader {
-    table_id: TableId,
+    table: TableMeta,
     schema: SchemaRef,
+    store: Arc<dyn ObjectStore>,
+    point_lookup: bool,
     bound: Arc<ResolvedSnapshot>,
+}
+
+impl MemReader {
+    fn files<'a>(&'a self, req: &'a ScanRequest) -> impl Iterator<Item = &'a DataFileEntry> {
+        self.bound
+            .manifests
+            .iter()
+            .filter(|manifest| manifest.kind == ManifestKind::ColumnSegment)
+            .flat_map(|manifest| &manifest.files)
+            .filter(|file| {
+                req.buckets
+                    .as_ref()
+                    .is_none_or(|buckets| buckets.contains(&file.bucket_id))
+            })
+    }
 }
 
 impl TableReader for MemReader {
     fn plan(&self, req: &ScanRequest) -> Result<ScanPlan> {
+        let files: Vec<_> = self.files(req).collect();
+        let before = self
+            .bound
+            .manifests
+            .iter()
+            .filter(|manifest| manifest.kind == ManifestKind::ColumnSegment);
+        let manifests_before = before.clone().count() as u32;
+        let manifests_after = before
+            .clone()
+            .filter(|manifest| {
+                manifest.files.iter().any(|file| {
+                    req.buckets
+                        .as_ref()
+                        .is_none_or(|buckets| buckets.contains(&file.bucket_id))
+                })
+            })
+            .count() as u32;
+        let all_files = before.flat_map(|manifest| &manifest.files);
+        let bytes: u64 = files.iter().map(|file| file.file_size).sum();
+        let pruning = crate::PruningMetrics {
+            manifests_before,
+            manifests_after,
+            files_before: all_files.clone().count() as u32,
+            files_after: files.len() as u32,
+            bytes_before: all_files.map(|file| file.file_size).sum(),
+            bytes_after: bytes,
+        };
+        let count = files.len().min(req.target_partitions.max(1));
+        let mut file_groups = vec![Vec::new(); count];
+        for (index, file) in files.iter().enumerate() {
+            let last_modified = UNIX_EPOCH + Duration::from_millis(file.created_ms.max(0) as u64);
+            file_groups[index % count].push(PlannedFile {
+                path: Path::from(file.path.as_str()),
+                size: file.file_size,
+                last_modified,
+                footer_size_hint: 0,
+                bucket_id: file.bucket_id,
+                stats: FileColumnStats {
+                    num_rows: file.num_rows,
+                    columns: file.columns.clone(),
+                },
+                row_groups: None,
+            });
+        }
         Ok(ScanPlan {
-            file_groups: Vec::new(),
+            file_groups,
             pushdown: vec![crate::PushdownKind::Unsupported; req.predicates.len()],
-            pruning: crate::PruningMetrics::default(),
+            pruning,
             statistics: crate::TableScanStats {
-                est_rows: crate::Precision::Exact(self.bound.snapshot.summary.num_rows),
-                bytes: crate::Precision::Exact(0),
+                est_rows: crate::Precision::Exact(files.iter().map(|file| file.num_rows).sum()),
+                bytes: crate::Precision::Exact(bytes),
                 columns: Vec::new(),
             },
             output_order: None,
@@ -190,16 +337,81 @@ impl TableReader for MemReader {
         })
     }
 
-    fn scan(&self, _req: ScanRequest) -> Result<SendableBatchStream> {
-        let _ = self.table_id;
-        Err(Error::unsupported(
-            "MemEngine scan is not implemented in the phase-0 scaffold",
-        ))
+    fn scan(&self, req: ScanRequest) -> Result<SendableBatchStream> {
+        let projection = req
+            .projection
+            .as_ref()
+            .map(|columns| {
+                columns
+                    .iter()
+                    .map(|id| {
+                        self.table
+                            .columns
+                            .iter()
+                            .position(|column| column.id == *id)
+                            .ok_or_else(|| Error::internal(format!("unknown scan column {}", id.0)))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let limit = req
+            .limit
+            .filter(|_| req.predicates.is_empty())
+            .unwrap_or(usize::MAX);
+        let files = self.files(&req).cloned().collect::<Vec<_>>();
+        let store = Arc::clone(&self.store);
+        let batches: SendableBatchStream = Box::pin(
+            stream::iter(files)
+                .then(move |file| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        if file.format != SegmentFormatId::MemIpc {
+                            return Err(Error::internal(format!(
+                                "unsupported MemEngine segment {}",
+                                file.path
+                            )));
+                        }
+                        let reader = ipc_reader(get_object(store.as_ref(), &file.path).await?)?;
+                        Ok(stream::iter(reader.map(|batch| batch.map_err(ipc_error))))
+                    }
+                })
+                .try_flatten(),
+        );
+        Ok(Box::pin(stream::try_unfold(
+            (batches, limit),
+            move |(mut batches, remaining)| {
+                let projection = projection.clone();
+                async move {
+                    if remaining == 0 {
+                        return Ok(None);
+                    }
+                    let Some(mut batch) = batches.try_next().await? else {
+                        return Ok(None);
+                    };
+                    if let Some(projection) = &projection {
+                        batch = batch.project(projection).map_err(ipc_error)?;
+                    }
+                    if batch.num_rows() > remaining {
+                        batch = batch.slice(0, remaining);
+                    }
+                    let remaining = remaining - batch.num_rows();
+                    Ok(Some((batch, (batches, remaining))))
+                }
+            },
+        )))
     }
 
     fn point_lookup(&self) -> Option<&dyn PointLookup> {
-        Some(self)
+        self.point_lookup.then_some(self)
     }
+}
+
+pub(super) fn ipc_reader(bytes: bytes::Bytes) -> Result<StreamReader<Cursor<bytes::Bytes>>> {
+    StreamReader::try_new(Cursor::new(bytes), None).map_err(ipc_error)
+}
+
+pub(super) fn ipc_error(err: arrow::error::ArrowError) -> Error {
+    Error::internal(format!("MemEngine Arrow batch: {err}"))
 }
 
 #[async_trait]
@@ -215,28 +427,147 @@ impl PointLookup for MemReader {
                 "point_lookup cannot rebind snapshot; the reader is bound to the statement snapshot",
             ));
         }
-        not_found(&self.schema, keys, projection)
+        crate::mem_lookup::lookup(
+            self.store.as_ref(),
+            &self.schema,
+            keys,
+            &self.bound,
+            projection,
+        )
+        .await
     }
 }
 
 struct MemWriter {
+    table_id: TableId,
+    schema: SchemaRef,
+    store: Arc<dyn ObjectStore>,
+    head: TableHead,
+    prefix: String,
     txn: TxnId,
     opts: WriteOptions,
+    batches: Vec<RecordBatch>,
+    memory_bytes: u64,
+}
+
+impl MemWriter {
+    fn check_deadline(&self) -> Result<()> {
+        if self
+            .opts
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Error::new(
+                ErrorKind::Timeout,
+                "MemEngine write deadline exceeded",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn encode_batches(schema: &Schema, batches: &[RecordBatch]) -> Result<Vec<u8>> {
+    let mut writer = StreamWriter::try_new(Vec::new(), schema).map_err(ipc_error)?;
+    for batch in batches {
+        writer.write(batch).map_err(ipc_error)?;
+    }
+    writer.into_inner().map_err(ipc_error)
 }
 
 #[async_trait]
 impl TableWriter for MemWriter {
-    async fn write(&mut self, _batch: RecordBatch) -> Result<()> {
-        let _ = (self.txn, &self.opts);
-        Err(Error::unsupported(
-            "MemEngine duplicate persistence is not implemented in the phase-0 scaffold",
-        ))
+    async fn write(&mut self, batch: RecordBatch) -> Result<()> {
+        self.check_deadline()?;
+        if batch.schema().fields() != self.schema.fields() {
+            return Err(Error::invalid_argument(
+                "write batch fields differ from the table schema",
+            ));
+        }
+        if batch.num_rows() > 0 {
+            let memory_bytes = self
+                .memory_bytes
+                .saturating_add(batch.get_array_memory_size() as u64);
+            if self
+                .opts
+                .memory_quota
+                .is_some_and(|quota| memory_bytes > quota)
+            {
+                return Err(Error::new(
+                    ErrorKind::ResourceExhausted,
+                    "MemEngine writer memory quota exceeded",
+                ));
+            }
+            self.memory_bytes = memory_bytes;
+            self.batches.push(batch);
+        }
+        Ok(())
     }
 
     async fn finish(self: Box<Self>) -> Result<PendingCommit> {
-        Err(Error::unsupported(
-            "MemEngine duplicate persistence is not implemented in the phase-0 scaffold",
-        ))
+        self.check_deadline()?;
+        let mut stats = WriteStats::default();
+        let mut manifests = Vec::new();
+        if !self.batches.is_empty() {
+            let data_id = new_file_id();
+            let path = format!("{}data/{data_id}.arrow", self.prefix);
+            let payload = encode_batches(&self.schema, &self.batches)?;
+            stats = WriteStats {
+                rows: self
+                    .batches
+                    .iter()
+                    .map(|batch| batch.num_rows() as u64)
+                    .sum(),
+                bytes: payload.len() as u64,
+                files: 1,
+            };
+            let file = DataFileEntry {
+                path: path.clone(),
+                format: SegmentFormatId::MemIpc,
+                bucket_id: 0,
+                bucket_scheme_version: 1,
+                partition_id: None,
+                num_rows: stats.rows,
+                file_size: stats.bytes,
+                footer_size: 0,
+                created_ms: crate::create::uuid_v7_millis(data_id).unwrap_or_default() as i64,
+                columns: Vec::new(),
+                sort_key: Vec::new(),
+                deletion_vector: None,
+            };
+            let manifest_id = new_file_id();
+            let manifest = Manifest {
+                format_version: MANIFEST_FORMAT_VERSION,
+                manifest_id,
+                table_id: self.table_id,
+                schema_version: self.opts.expected_schema_version,
+                kind: ManifestKind::ColumnSegment,
+                created_by: ManifestOrigin::Commit { txn: self.txn },
+                files: vec![file],
+            };
+            let manifest_path = format!("{}manifest/{manifest_id}.json", self.prefix);
+            let manifest_bytes = encode_manifest(&manifest)?;
+            put_object(self.store.as_ref(), &path, payload).await?;
+            put_object(self.store.as_ref(), &manifest_path, manifest_bytes).await?;
+            manifests.push(ManifestRef {
+                path: manifest_path,
+                kind: manifest.kind,
+                added_in_version: self.head.version,
+                num_files: stats.files,
+                num_rows: stats.rows,
+                bytes: stats.bytes,
+                buckets: vec![0],
+                column_ranges: Vec::new(),
+                columns: Vec::new(),
+            });
+        }
+        Ok(PendingCommit {
+            txn: self.txn,
+            base_version: self.head.version,
+            expected_schema_version: self.opts.expected_schema_version,
+            expected_data_epoch: self.head.data_epoch,
+            op: CommitOp::Append { manifests },
+            stats,
+        })
     }
 
     async fn abort(self: Box<Self>) -> Result<()> {
@@ -251,15 +582,6 @@ fn schema_of(table: &TableMeta) -> SchemaRef {
         .map(|column| Field::new(column.name.clone(), column.arrow_type(), column.nullable))
         .collect::<Vec<_>>();
     Arc::new(Schema::new(fields))
-}
-
-fn empty_snapshot(table: TableId, head: &TableHead) -> ResolvedSnapshot {
-    ResolvedSnapshot {
-        snapshot_path: head.snapshot_path.clone(),
-        data_epoch: head.data_epoch,
-        manifests: Vec::new(),
-        snapshot: empty_snapshot_file(table, head.version, new_file_id()),
-    }
 }
 
 fn empty_snapshot_file(table: TableId, version: Version, snapshot_id: crate::FileId) -> Snapshot {
@@ -287,31 +609,6 @@ fn empty_snapshot_file(table: TableId, version: Version, snapshot_id: crate::Fil
 
 fn same_snapshot(bound: &ResolvedSnapshot, other: &ResolvedSnapshot) -> bool {
     bound.snapshot_path == other.snapshot_path
-}
-
-fn not_found(
-    schema: &SchemaRef,
-    keys: &RecordBatch,
-    projection: &[usize],
-) -> Result<(RecordBatch, BooleanArray)> {
-    if projection.iter().any(|idx| *idx >= schema.fields().len()) {
-        return Err(Error::internal("point_lookup projection is out of range"));
-    }
-    let fields = projection
-        .iter()
-        .map(|idx| schema.field(*idx).clone().with_nullable(true))
-        .collect::<Vec<_>>();
-    let projected = Arc::new(Schema::new(fields));
-    let rows = keys.num_rows();
-    let columns = projected
-        .fields()
-        .iter()
-        .map(|field| new_null_array(field.data_type(), rows))
-        .collect();
-    let batch = RecordBatch::try_new(projected, columns)
-        .map_err(|err| Error::internal(format!("point_lookup batch: {err}")))?;
-    let found = BooleanArray::from(vec![false; rows]);
-    Ok((batch, found))
 }
 
 #[cfg(test)]
@@ -454,13 +751,15 @@ mod tests {
         assert_eq!(MemEngine::hybrid(store).kind(), EngineKind::Hybrid);
 
         let table = column_table(KeysType::PrimaryKeys, Orientation::Row);
-        let handle = engine
-            .open(&table, Arc::new(object_store::memory::InMemory::new()))
+        let handle_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let handle = engine.open(&table, Arc::clone(&handle_store)).unwrap();
+        let head = engine
+            .create(&table, Arc::clone(&handle_store))
+            .await
             .unwrap();
-        let head = TableHead::new(Version(0), "snapshot/0.json", 0);
         let snapshot = handle.load_snapshot(&head).await.unwrap();
         let again = handle.load_snapshot(&head).await.unwrap();
-        assert_ne!(snapshot.snapshot.snapshot_id, again.snapshot.snapshot_id);
+        assert_eq!(snapshot.snapshot.snapshot_id, again.snapshot.snapshot_id);
         assert_eq!(snapshot.snapshot_path, again.snapshot_path);
         let reader = handle.reader(Arc::clone(&snapshot)).unwrap();
         let lookup = reader
@@ -479,11 +778,14 @@ mod tests {
 
     #[tokio::test]
     async fn mem_reader_plans_empty_file_groups() {
-        let store = Arc::new(object_store::memory::InMemory::new());
-        let engine = MemEngine::row(store.clone());
+        let handle_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let engine = MemEngine::row(handle_store.clone());
         let table = column_table(KeysType::PrimaryKeys, Orientation::Row);
-        let handle = engine.open(&table, store).unwrap();
-        let head = TableHead::new(Version(0), "snapshot/0.json", 0);
+        let handle = engine.open(&table, handle_store.clone()).unwrap();
+        let head = engine
+            .create(&table, Arc::clone(&handle_store))
+            .await
+            .unwrap();
         let snapshot = handle.load_snapshot(&head).await.unwrap();
         let reader = handle.reader(snapshot).unwrap();
         let plan = reader
@@ -512,7 +814,9 @@ mod tests {
         let concrete = MemHandle {
             schema: schema_of(&table),
             table: table.clone(),
-            _store: Arc::clone(&store),
+            store: Arc::clone(&store),
+            meta: None,
+            point_lookup: true,
         };
         let keys = key_batch();
         let err = concrete.apply(TxnId(1), &keys, &keys).await.unwrap_err();

@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 description = "Table format traits, snapshots, and the in-memory row-store test double."
 
+[features]
+conformance = []
+
 [dependencies]
 arrow = { workspace = true }
 async-trait = { workspace = true }

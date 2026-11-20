@@ -16,12 +16,16 @@
 mod backend;
 mod codec;
 mod commit;
+#[cfg(any(test, feature = "conformance"))]
+pub mod conformance;
 mod create;
 mod file_codec;
 mod format;
 mod head;
 mod manifest;
 mod mem;
+mod mem_commit;
+mod mem_lookup;
 mod phase0;
 mod predicate;
 mod prune;
@@ -49,6 +53,7 @@ pub use manifest::{
     TableHead, TableSummary, new_file_id,
 };
 pub use mem::MemEngine;
+pub use mem_commit::MemCommitter;
 pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write};
 pub use predicate::{
     AggPushdown, AggPushdownResult, BucketId, BucketSet, CmpOp, FileColumnStats, PlannedFile,
