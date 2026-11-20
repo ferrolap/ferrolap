@@ -106,18 +106,28 @@ pub struct ScanRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushdownKind {
+    /// The reader fully evaluates the predicate. No residual filter is needed.
     Exact,
+    /// The reader uses the predicate to narrow the scan. A residual filter is required.
     Inexact,
+    /// The reader does not apply the predicate. A residual filter is required.
     Unsupported,
 }
 
+/// Manifest and file totals before and after scan pruning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PruningMetrics {
+    /// Number of manifests considered for pruning.
     pub manifests_before: u32,
+    /// Number of manifests retained after pruning.
     pub manifests_after: u32,
+    /// Number of files considered for pruning.
     pub files_before: u32,
+    /// Number of files retained after pruning.
     pub files_after: u32,
+    /// Total size in bytes of the files considered for pruning.
     pub bytes_before: u64,
+    /// Total size in bytes of the files retained after pruning.
     pub bytes_after: u64,
 }
 

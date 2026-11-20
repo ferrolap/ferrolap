@@ -18,9 +18,18 @@ pub enum PruneResult {
 
 /// Evaluates a predicate against file or manifest statistics.
 ///
-/// Missing or unusable statistics leave the result conservative. SQL NULL
-/// outcomes are tracked separately from a lack of evidence, including under
-/// negation. The result is suitable for pruning before residual row filtering.
+/// SQL WHERE keeps only TRUE, so a file can be pruned when every possible
+/// outcome is FALSE or NULL. If TRUE is still possible, the file is kept for
+/// residual row filtering.
+///
+/// # Statistics requirements
+///
+/// Each column's statistics must cover the same row set counted by `num_rows`.
+/// The `null_count` must be exact. Omit the column from `columns` if its
+/// statistics are missing or unreliable, including when the null count is
+/// unknown. A count of zero means the column has no NULLs.
+/// Bounds must use the same comparison ordering as the actual predicate.
+/// Set missing or unreliable bounds to `None`.
 pub fn evaluate_predicate(
     predicate: &ScanPredicate,
     columns: &[ColumnStats],
@@ -37,6 +46,14 @@ pub fn evaluate_predicate(
 ///
 /// Updates the file counts and bytes in `metrics`; manifest counts belong to
 /// the caller. Totals saturate if they exceed the metric's integer capacity.
+///
+/// # Statistics requirements
+///
+/// For each file, column statistics must cover the same row set counted by
+/// its `num_rows`, with exact `null_count` values. Omit missing or unreliable
+/// column statistics from the file's `columns`. A count of zero means the
+/// column has no NULLs. Bounds must use the same comparison ordering as the
+/// actual predicates. Set missing or unreliable bounds to `None`.
 pub fn prune_files<'a>(
     files: &'a [DataFileEntry],
     predicates: &[ScanPredicate],
@@ -113,7 +130,7 @@ fn evaluate(predicate: &ScanPredicate, columns: &[ColumnStats], num_rows: u64) -
     };
     let compare = |col, op, value: &StatValue| {
         if *value == StatValue::Null {
-            return Truth::UNKNOWN;
+            return Truth::NULL;
         }
         column(col).map_or(Truth::UNKNOWN, |stats| {
             compare_column(stats, num_rows, op, value)
@@ -123,9 +140,6 @@ fn evaluate(predicate: &ScanPredicate, columns: &[ColumnStats], num_rows: u64) -
     match predicate {
         Compare { col, op, value } => compare(*col, *op, value),
         Between { col, low, high } => {
-            if *low == StatValue::Null || *high == StatValue::Null {
-                return Truth::UNKNOWN;
-            }
             compare(*col, CmpOp::GtEq, low).and(compare(*col, CmpOp::LtEq, high))
         }
         InList {
@@ -134,12 +148,7 @@ fn evaluate(predicate: &ScanPredicate, columns: &[ColumnStats], num_rows: u64) -
             negated,
         } => {
             let result = values.iter().fold(Truth::FALSE, |result, value| {
-                let equal = if *value == StatValue::Null {
-                    Truth::NULL
-                } else {
-                    compare(*col, CmpOp::Eq, value)
-                };
-                result.or(equal)
+                result.or(compare(*col, CmpOp::Eq, value))
             });
             if *negated { !result } else { result }
         }
@@ -332,55 +341,42 @@ mod tests {
             (GtEq, 5, 6),
         ]
         .into_iter()
-        .map(|(op, hit, miss)| {
-            (
-                integer(op, hit),
-                integer(op, miss),
-                comparison(op, Null),
-                Keep,
-            )
-        })
+        .map(|(op, hit, miss)| (integer(op, hit), integer(op, miss), comparison(op, Null)))
         .collect();
         cases.extend([
             (
                 between(Int64(5), Int64(6)),
                 between(Int64(6), Int64(8)),
                 between(Null, Int64(6)),
-                Keep,
             ),
             (
                 in_list(vec![Int64(5), Int64(7)], false),
                 in_list(vec![Int64(6)], false),
                 in_list(vec![Null], false),
-                Prune,
             ),
             (
                 in_list(vec![Int64(6)], true),
                 in_list(vec![Int64(5), Int64(7)], true),
                 in_list(vec![Int64(6), Null], true),
-                Prune,
             ),
             (
                 And(vec![integer(Eq, 5), integer(Gt, 4)]),
                 And(vec![integer(Eq, 5), integer(Gt, 5)]),
                 And(vec![integer(Eq, 5), comparison(Eq, Null)]),
-                Keep,
             ),
             (
                 Or(vec![integer(Eq, 6), integer(Eq, 5)]),
                 Or(vec![integer(Eq, 6), integer(Eq, 4)]),
                 Or(vec![integer(Eq, 6), comparison(Eq, Null)]),
-                Keep,
             ),
             (
                 Not(Box::new(integer(Eq, 6))),
                 Not(Box::new(integer(Eq, 5))),
                 Not(Box::new(comparison(Eq, Null))),
-                Keep,
             ),
         ]);
 
-        for (hit, miss, null_literal, null_expected) in cases {
+        for (hit, miss, null_literal) in cases {
             for (predicate, columns, expected) in [
                 (&hit, full.as_slice(), Keep),
                 (&miss, full.as_slice(), Prune),
@@ -389,8 +385,8 @@ mod tests {
                 (&miss, all_null.as_slice(), Prune),
                 (&hit, mixed.as_slice(), Keep),
                 (&miss, mixed.as_slice(), Prune),
-                (&null_literal, full.as_slice(), null_expected),
-                (&null_literal, mixed.as_slice(), null_expected),
+                (&null_literal, full.as_slice(), Prune),
+                (&null_literal, mixed.as_slice(), Prune),
             ] {
                 assert_eq!(
                     evaluate_predicate(predicate, columns, ROWS),
@@ -468,6 +464,107 @@ mod tests {
         );
         assert_eq!(evaluate(&And(vec![]), &columns, ROWS), T::TRUE);
         assert_eq!(evaluate(&Or(vec![]), &columns, ROWS), T::FALSE);
+    }
+
+    #[test]
+    fn null_literals_follow_sql_three_valued_logic() {
+        use PruneResult::{Keep, Prune};
+        use ScanPredicate::Not;
+        use StatValue::{Int64, Null};
+
+        let columns = [singleton(Int64(7), 0)];
+        for (predicate, truth, negated_truth, negated_pruning) in [
+            (between(Null, Int64(7)), Truth::NULL, Truth::NULL, Prune),
+            (between(Int64(7), Null), Truth::NULL, Truth::NULL, Prune),
+            (between(Null, Int64(6)), Truth::FALSE, Truth::TRUE, Keep),
+            (between(Int64(8), Null), Truth::FALSE, Truth::TRUE, Keep),
+        ] {
+            assert_eq!(evaluate(&predicate, &columns, ROWS), truth, "{predicate:?}");
+            assert_eq!(evaluate_predicate(&predicate, &columns, ROWS), Prune);
+            let negated = Not(Box::new(predicate));
+            assert_eq!(evaluate(&negated, &columns, ROWS), negated_truth);
+            assert_eq!(
+                evaluate_predicate(&negated, &columns, ROWS),
+                negated_pruning
+            );
+            assert_eq!(evaluate_predicate(&negated, &[], ROWS), Keep);
+        }
+
+        let null_comparison = comparison(CmpOp::Eq, Null);
+        for predicate in [null_comparison.clone(), Not(Box::new(null_comparison))] {
+            assert_eq!(evaluate(&predicate, &[], ROWS), Truth::NULL);
+            assert_eq!(evaluate_predicate(&predicate, &[], ROWS), Prune);
+        }
+    }
+
+    #[test]
+    fn comparisons_at_non_singleton_i64_extreme_bounds() {
+        use CmpOp::*;
+        use StatValue::Int64;
+
+        let columns = [stats(Int64(i64::MIN), Int64(i64::MAX), 0)];
+        let both = Truth::new(true, true, false);
+        for (op, at_min, at_max) in [
+            (Eq, both, both),
+            (NotEq, both, both),
+            (Lt, Truth::FALSE, both),
+            (LtEq, both, Truth::TRUE),
+            (Gt, both, Truth::FALSE),
+            (GtEq, Truth::TRUE, both),
+        ] {
+            for (value, expected) in [(i64::MIN, at_min), (i64::MAX, at_max)] {
+                assert_eq!(
+                    evaluate(&integer(op, value), &columns, ROWS),
+                    expected,
+                    "{op:?} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reversed_between_respects_range_uncertainty() {
+        use PruneResult::{Keep, Prune};
+        use StatValue::Int64;
+
+        let predicate = between(Int64(8), Int64(6));
+        let singleton = [singleton(Int64(7), 0)];
+        let spanning = [stats(Int64(6), Int64(8), 0)];
+        assert_eq!(evaluate_predicate(&predicate, &singleton, ROWS), Prune);
+        assert_eq!(evaluate_predicate(&predicate, &spanning, ROWS), Keep);
+        let negated = ScanPredicate::Not(Box::new(predicate));
+        assert_eq!(evaluate_predicate(&negated, &singleton, ROWS), Keep);
+    }
+
+    #[test]
+    fn empty_in_list_is_false_before_negation() {
+        let all_null = [singleton(StatValue::Null, ROWS)];
+        for columns in [&[][..], all_null.as_slice()] {
+            assert_eq!(
+                evaluate_predicate(&in_list(vec![], false), columns, ROWS),
+                PruneResult::Prune
+            );
+            assert_eq!(
+                evaluate_predicate(&in_list(vec![], true), columns, ROWS),
+                PruneResult::Keep
+            );
+        }
+    }
+
+    #[test]
+    fn starts_with_missing_stats_and_negation() {
+        let predicate = ScanPredicate::StartsWith {
+            col: COL,
+            prefix: "a".into(),
+        };
+        let all_null = [singleton(StatValue::Null, ROWS)];
+        for predicate in [predicate.clone(), ScanPredicate::Not(Box::new(predicate))] {
+            assert_eq!(evaluate_predicate(&predicate, &[], ROWS), PruneResult::Keep);
+            assert_eq!(
+                evaluate_predicate(&predicate, &all_null, ROWS),
+                PruneResult::Prune
+            );
+        }
     }
 
     #[test]
