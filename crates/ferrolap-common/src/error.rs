@@ -56,6 +56,8 @@ pub enum ErrorKind {
     TableNotFound,
     /// The requested column does not exist.
     ColumnNotFound,
+    /// A column reference matches multiple columns or aliases. MySQL 1052 / 23000.
+    AmbiguousColumn,
     /// The indicated target already exists.
     AlreadyExists(AlreadyExistsTarget),
     /// Authentication or authorization failed.
@@ -82,6 +84,7 @@ impl fmt::Display for ErrorKind {
             Self::DatabaseNotFound => f.write_str("database not found"),
             Self::TableNotFound => f.write_str("table not found"),
             Self::ColumnNotFound => f.write_str("column not found"),
+            Self::AmbiguousColumn => f.write_str("ambiguous column"),
             Self::AlreadyExists(target) => write!(f, "already exists ({target})"),
             Self::AccessDenied => f.write_str("access denied"),
             Self::Unsupported => f.write_str("unsupported"),

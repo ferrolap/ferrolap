@@ -368,6 +368,24 @@ async fn truncate_commits_empty_snapshot_and_rejects_pretruncate_write() {
             .unwrap(),
         CommitOutcome::Committed(_)
     ));
+    let result = batch(
+        session
+            .execute_sql("SELECT ID FROM t WHERE Id = 7")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(result.schema().field(0).name(), "ID");
+    assert_eq!(
+        result
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap()
+            .values()
+            .as_ref(),
+        &[7]
+    );
     let stale = handle
         .writer(TxnId(101), options)
         .await
@@ -377,6 +395,22 @@ async fn truncate_commits_empty_snapshot_and_rejects_pretruncate_write() {
         .unwrap();
 
     session.execute_sql("TRUNCATE TABLE t").await.unwrap();
+    let result = batch(
+        session
+            .execute_sql("SELECT COUNT(*) AS total FROM t")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        result
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap()
+            .value(0),
+        0
+    );
     let raw = engine
         .metadata
         .get(table_head_key(table.id).as_slice(), ReadOptions::default())
@@ -412,9 +446,7 @@ async fn unimplemented_sql_and_parser_stage_errors_are_preserved() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
     for sql in [
-        "SELECT 1",
         "INSERT INTO t VALUES (1)",
-        "EXPLAIN SELECT 1",
         "SHOW VARIABLES",
         "DESC t",
         "SHOW CREATE TABLE t",
@@ -433,4 +465,314 @@ async fn unimplemented_sql_and_parser_stage_errors_are_preserved() {
         assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}: {error}");
         assert_eq!(error.message(), expected.message());
     }
+}
+
+#[tokio::test]
+async fn select_and_explain_use_mem_catalog() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE Sales").await.unwrap();
+    session.execute_sql("USE Sales").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE Orders (OrderId INT)")
+        .await
+        .unwrap();
+
+    let QueryOutput::Rows { schema, stream } = session
+        .execute_sql("SELECT `orderID` FROM Orders")
+        .await
+        .unwrap()
+    else {
+        panic!("expected SELECT rows");
+    };
+    assert_eq!(schema.field(0).name(), "orderID");
+    assert_eq!(
+        stream
+            .map(|result| result.unwrap().num_rows())
+            .fold(0, |total, rows| std::future::ready(total + rows))
+            .await,
+        0
+    );
+
+    for sql in [
+        "SELECT OrderId FROM orders",
+        "SELECT OrderId FROM sales.Orders",
+    ] {
+        let error = session.execute_sql(sql).await.err().unwrap();
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::TableNotFound | ErrorKind::DatabaseNotFound
+            ),
+            "{sql}: {error}"
+        );
+    }
+    for sql in [
+        "EXPLAIN SELECT ORDERID FROM Sales.Orders",
+        "EXPLAIN ANALYZE SELECT ORDERID FROM Sales.Orders",
+    ] {
+        let result = batch(session.execute_sql(sql).await.unwrap()).await;
+        assert!(result.num_rows() > 0);
+        assert_eq!(result.schema().field(1).name(), "plan");
+    }
+}
+
+#[tokio::test]
+async fn select_binds_aliases_ctes_subqueries_and_join_columns() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE Db").await.unwrap();
+    session.execute_sql("USE Db").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE A (Id INT)")
+        .await
+        .unwrap();
+    session
+        .execute_sql("CREATE TABLE B (iD INT)")
+        .await
+        .unwrap();
+
+    for (sql, name) in [
+        ("SELECT AlIAS.ID FROM A AS Alias", "ID"),
+        (
+            "WITH MyRows AS (SELECT id FROM A) SELECT MYROWS.ID FROM myrows",
+            "ID",
+        ),
+        (
+            "SELECT Res.id FROM (SELECT Id FROM A) AS res WHERE res.ID > 0",
+            "id",
+        ),
+        ("SELECT id FROM A JOIN B USING (ID)", "id"),
+        ("SELECT * FROM A NATURAL JOIN B", "Id"),
+        (
+            "SELECT Id AS Label FROM A GROUP BY Id HAVING label > 0 ORDER BY LABEL",
+            "Label",
+        ),
+        (
+            "SELECT Id FROM A AS a WHERE EXISTS (SELECT 1 FROM B AS b WHERE b.id = A.ID)",
+            "Id",
+        ),
+    ] {
+        let QueryOutput::Rows { schema, .. } = session
+            .execute_sql(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        else {
+            panic!("expected rows for {sql}");
+        };
+        assert_eq!(schema.fields().len(), 1, "{sql}");
+        assert_eq!(schema.field(0).name(), name, "{sql}");
+    }
+    let total = batch(session.execute_sql(
+        "WITH RECURSIVE Items (Step) AS (SELECT 1 UNION ALL SELECT step + 1 FROM items WHERE STEP < 3) \
+         SELECT SUM(step) AS Total FROM ITEMS",
+    ).await.unwrap()).await;
+    assert_eq!(
+        total
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap()
+            .value(0),
+        6
+    );
+    let error = session
+        .execute_sql("SELECT ID FROM A CROSS JOIN B")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), &ErrorKind::AmbiguousColumn);
+}
+
+#[tokio::test]
+async fn select_rejects_unimplemented_table_models_by_phase() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE db").await.unwrap();
+    session.execute_sql("USE db").await.unwrap();
+    for ddl in [
+        "CREATE TABLE pk (id INT NOT NULL) PRIMARY KEY (id) PROPERTIES ('orientation'='column')",
+        "CREATE TABLE uk (id INT) UNIQUE KEY (id) PROPERTIES ('orientation'='column')",
+        "CREATE TABLE row_table (id INT) PROPERTIES ('orientation'='row')",
+        "CREATE TABLE hybrid_table (id INT) PROPERTIES ('orientation'='hybrid')",
+    ] {
+        session.execute_sql(ddl).await.unwrap();
+    }
+    for name in ["pk", "uk", "row_table", "hybrid_table"] {
+        let error = session
+            .execute_sql(&format!("SELECT * FROM {name}"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), &ErrorKind::Unsupported);
+        if name == "hybrid_table" {
+            assert_eq!(
+                error.message(),
+                "orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly"
+            );
+        } else {
+            assert!(error.message().contains("phase 1"), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn select_reports_memory_pool_exhaustion() {
+    let mut engine = Engine::open();
+    engine.executor = DataFusionExecutor::with_memory_limit(1024);
+    let session = engine.open_embedded_session();
+    let error = session
+        .execute_sql("SELECT n FROM generate_series(1, 512) AS numbers(n)")
+        .await
+        .err()
+        .expect("query should exhaust its memory pool");
+    assert_eq!(error.kind(), &ErrorKind::ResourceExhausted, "{error}");
+    assert!(error.message().contains("fair(pool_size:"), "{error}");
+    assert_eq!(
+        batch(session.execute_sql("SELECT 1").await.unwrap())
+            .await
+            .num_rows(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn group_by_prefers_input_columns_and_falls_back_to_projection_aliases() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE db").await.unwrap();
+    session.execute_sql("USE db").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE t (A BIGINT NOT NULL, B BIGINT NOT NULL)")
+        .await
+        .unwrap();
+    let db = engine.database("db").await.unwrap();
+    let table = engine
+        .catalog
+        .table_by_name(db.id, "t")
+        .await
+        .unwrap()
+        .unwrap();
+    let handle = engine.format.open(&table, engine.objects.clone()).unwrap();
+    let options = WriteOptions {
+        expected_schema_version: table.schema_version,
+        source: WriteSource::Insert,
+        memory_quota: None,
+        deadline: None,
+    };
+    let mut writer = handle.writer(TxnId(100), options).await.unwrap();
+    let data = RecordBatch::try_from_iter([
+        (
+            "A",
+            Arc::new(arrow::array::Int64Array::from(vec![1, 1, 3])) as _,
+        ),
+        (
+            "B",
+            Arc::new(arrow::array::Int64Array::from(vec![4, 5, 6])) as _,
+        ),
+    ])
+    .unwrap();
+    writer.write(data).await.unwrap();
+    let pending = writer.finish().await.unwrap();
+    assert!(matches!(
+        engine
+            .committer
+            .commit(table.id, pending, CommitExtras::default())
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(_)
+    ));
+
+    for (sql, expected) in [
+        ("SELECT COUNT(*) AS a FROM t GROUP BY a ORDER BY a", [1, 2]),
+        ("SELECT A+1 AS grp FROM t GROUP BY GRP ORDER BY grp", [2, 4]),
+    ] {
+        let QueryOutput::Rows { mut stream, .. } = session.execute_sql(sql).await.unwrap() else {
+            panic!("expected grouped rows");
+        };
+        let mut values = Vec::new();
+        while let Some(result) = stream.next().await {
+            let result = result.unwrap();
+            values.extend_from_slice(
+                result
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .unwrap()
+                    .values(),
+            );
+        }
+        assert_eq!(values, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn select_binds_table_function_alias_and_explicit_column_alias() {
+    let engine = Engine::open();
+    let result = batch(
+        engine
+            .execute_sql("SELECT NUMBERS.N FROM generate_series(1, 3) AS numbers(n)")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(result.schema().field(0).name(), "N");
+    assert_eq!(result.num_rows(), 3);
+}
+
+#[tokio::test]
+async fn select_binds_table_function_alias_and_default_column() {
+    let engine = Engine::open();
+    let result = batch(
+        engine
+            .execute_sql("SELECT NUMBERS.value FROM generate_series(1, 3) AS numbers")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(result.schema().field(0).name(), "value");
+    assert_eq!(result.num_rows(), 3);
+}
+
+#[tokio::test]
+async fn group_by_prefers_table_function_default_column_over_projection_alias() {
+    let engine = Engine::open();
+    let QueryOutput::Rows { mut stream, .. } = engine
+        .execute_sql(
+            "SELECT 1 AS VALUE, COUNT(*) AS n FROM generate_series(1, 3) AS numbers GROUP BY VALUE",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected grouped rows");
+    };
+    let mut groups = 0;
+    while let Some(result) = stream.next().await {
+        let result = result.unwrap();
+        let counts = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap();
+        assert!(counts.iter().all(|count| count == Some(1)));
+        groups += result.num_rows();
+    }
+    assert_eq!(groups, 3);
+}
+
+#[tokio::test]
+async fn unconsumed_select_results_hold_shared_memory_until_dropped() {
+    let mut engine = Engine::open();
+    engine.executor = DataFusionExecutor::with_memory_limit(96 * 1024);
+    let sql = "SELECT n FROM generate_series(1, 8192) AS numbers(n)";
+    let first = engine.execute_sql(sql).await.unwrap();
+    let error = engine.execute_sql(sql).await.err().unwrap();
+    assert_eq!(error.kind(), &ErrorKind::ResourceExhausted, "{error}");
+    drop(first);
+    assert_eq!(
+        batch(engine.execute_sql(sql).await.unwrap())
+            .await
+            .num_rows(),
+        8192
+    );
 }

@@ -26,7 +26,7 @@ use ferrolap_protocol::{
     Credential, PreparedInfo, Principal, QueryBackend, QueryOutput, ScalarParam, SessionHandle,
     SessionOptions, StmtId,
 };
-use ferrolap_query::{DataFusionExecutor, QueryContext, QueryExecutor};
+use ferrolap_query::{DataFusionExecutor, QueryCatalog, QueryContext, QueryExecutor};
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
     CommitOp, CommitOutcome, Committer, DdlExecutor, DdlOutcome, MemCommitter, MemEngine,
@@ -109,8 +109,9 @@ impl Engine {
 
         let metadata = Arc::new(MemMetaStore::new());
         let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let memory_limit_percent = config.query.memory_limit_percent()?;
         Ok(Self {
-            executor: DataFusionExecutor::new(),
+            executor: DataFusionExecutor::with_memory_percent(memory_limit_percent),
             catalog: MetaCatalogStore::new(metadata.clone()),
             format: MemEngine::column(objects.clone(), metadata.clone()),
             committer: MemCommitter::new(metadata.clone(), objects.clone()),
@@ -124,7 +125,7 @@ impl Engine {
             max_concurrent_queries: concurrency,
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
-            memory_limit_percent: config.query.memory_limit_percent()?,
+            memory_limit_percent,
         })
     }
 
@@ -195,7 +196,6 @@ impl Engine {
                 session: session.id,
                 group,
                 start,
-                // P4 supplies memory accounting when DataFusion runs a plan.
                 memory_bytes: None,
                 cancel: cancel.clone(),
             },
@@ -443,9 +443,23 @@ impl EmbeddedSession<'_> {
                             .collect(),
                     )
                 }
-                Statement::Query(_) | Statement::Explain { .. } => Err(Error::unsupported(
-                    "SELECT and EXPLAIN execution is scheduled for M2 P4",
-                )),
+                statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
+                    let (schema, stream) = engine
+                        .executor
+                        .execute_sql(
+                            statement,
+                            ctx,
+                            current.as_deref(),
+                            QueryCatalog {
+                                catalog: &engine.catalog,
+                                metadata: engine.metadata.as_ref(),
+                                format: &engine.format,
+                                objects: engine.objects.clone(),
+                            },
+                        )
+                        .await?;
+                    Ok(QueryOutput::Rows { schema, stream })
+                }
                 Statement::Insert(_) => Err(Error::unsupported(
                     "INSERT execution is scheduled for M2 P5",
                 )),

@@ -33,6 +33,10 @@ pub fn map_error_kind(kind: &ErrorKind) -> MysqlMappedError {
             errno: 1146,
             sqlstate: "42S02",
         },
+        ErrorKind::AmbiguousColumn => MysqlMappedError {
+            errno: 1052,
+            sqlstate: "23000",
+        },
         ErrorKind::ColumnNotFound => MysqlMappedError {
             errno: 1054,
             sqlstate: "42S22",
@@ -79,6 +83,17 @@ pub fn map_error_kind(kind: &ErrorKind) -> MysqlMappedError {
 mod tests {
     use super::*;
     use ferrolap_common::{DbId, Error, TxnId, TxnState};
+
+    #[test]
+    fn ambiguous_column_maps_to_mysql_1052() {
+        assert_eq!(
+            map_error_kind(&ErrorKind::AmbiguousColumn),
+            MysqlMappedError {
+                errno: 1052,
+                sqlstate: "23000",
+            }
+        );
+    }
 
     #[test]
     fn mapping_separates_exists_conflict_and_unsupported() {
