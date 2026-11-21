@@ -44,15 +44,10 @@ mod tests {
 
     fn table(keys: KeysType, orientation: Orientation, primary_key: Vec<ColumnId>) -> TableMeta {
         TableMeta {
-            id: TableId(1),
-            db_id: DbId(8),
-            name: "t".to_owned(),
-            schema_version: 0,
             keys_type: keys,
             primary_key,
             orientation,
-            clustering_key: Vec::new(),
-            columns: Vec::new(),
+            ..TableMeta::duplicate_column(TableId(1), DbId(8), "t", Vec::new())
         }
     }
 

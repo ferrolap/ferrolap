@@ -11,19 +11,20 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use ferrolap_catalog::{
-    BatchOutcome, CatalogStore, CommitExtras, DatabaseMeta, DatabaseState, IdSequence, KeyRange,
-    KeysType, LeaseId, LeaseInfo, ListCursor, ListPage, MemMetaStore, MetaCatalogStore, MetaError,
-    MetaExpect, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, MetaWrite, Orientation,
-    OrphanTombstone, ReadOptions, Revision, TableMeta, WatchStart, WatchStream, database_key,
-    database_name_key, decode_table_drop, drop_table_key, encode_database_meta,
-    encode_orphan_tombstone, orphan_table_key, table_head_key, table_key, table_name_key,
+    BatchOutcome, BucketScheme, CatalogStore, CommitExtras, DatabaseMeta, DatabaseState, Ddl,
+    IdSequence, KeyRange, KeysType, LeaseId, LeaseInfo, ListCursor, ListPage, MemMetaStore,
+    MetaCatalogStore, MetaError, MetaExpect, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore,
+    MetaWrite, Orientation, OrphanTombstone, ReadOptions, Revision, TableDefinition, TableMeta,
+    TableName, WatchStart, WatchStream, database_key, database_name_key, decode_table_drop,
+    drop_table_key, encode_database_meta, encode_orphan_tombstone, orphan_table_key,
+    table_head_key, table_key, table_name_key,
 };
 use ferrolap_common::{
     AlreadyExistsTarget, ColumnId, DbId, Error, ErrorKind, Result, TableId, Version,
 };
 use ferrolap_storage_api::{
-    MemEngine, TableFormat, TableHead, check_create_age, decode_snapshot, decode_table_head,
-    encode_table_head, initial_head_extras, prefix_from_snapshot_path,
+    DdlExecutor, DdlOutcome, MemEngine, TableFormat, TableHead, check_create_age, decode_snapshot,
+    decode_table_head, encode_table_head, initial_head_extras, prefix_from_snapshot_path,
 };
 use ferrolap_types::LogicalType;
 
@@ -100,6 +101,7 @@ fn table(id: TableId, db: DbId, name: &str) -> TableMeta {
             name: "id".into(),
             logical_type: LogicalType::BigInt,
             nullable: false,
+            comment: None,
         }],
     );
     meta.clustering_key = vec![ColumnId(1)];
@@ -521,9 +523,11 @@ async fn ddl_batch_order_and_single_db_cas_retry_preserve_raw_bytes() {
     let (store, _, db) = setup().await;
     let db_key = database_key(db);
     let original = raw(&store, &db_key).await.unwrap();
+    let mut changed_db = DatabaseMeta::new(db, "Db");
+    changed_db.table_epoch = 4;
     let changed = Bytes::from(format!(
         " {} ",
-        String::from_utf8(original.to_vec()).unwrap()
+        String::from_utf8(encode_database_meta(&changed_db).unwrap()).unwrap()
     ));
     let observer = Arc::new(ObservedStore::new(
         store.clone(),
@@ -549,14 +553,25 @@ async fn ddl_batch_order_and_single_db_cas_retry_preserve_raw_bytes() {
         put(table_key(id), encode_table_meta(&meta).unwrap()),
         put(name_key, br#"{"format_version":1,"table_id":1}"#.as_slice()),
         put(head_key.clone(), "opaque head"),
+        put(
+            db_key.clone(),
+            br#"{"format_version":1,"id":1,"name":"Db","state":"normal","table_epoch":1}"#
+                .as_slice(),
+        ),
     ];
     {
         let batches = observer.submitted.lock().unwrap();
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0], ops);
-        assert_eq!(batches[1][0], expect(db_key, Some(changed)));
-        assert_eq!(batches[1][1..], ops[1..]);
+        assert_eq!(batches[1][0], expect(db_key.clone(), Some(changed)));
+        assert_eq!(batches[1][1..8], ops[1..8]);
+        changed_db.table_epoch = 5;
+        assert_eq!(
+            batches[1][8],
+            put(db_key, encode_database_meta(&changed_db).unwrap())
+        );
     }
+    assert_eq!(catalog.get_database(db).await.unwrap(), Some(changed_db));
     assert_eq!(raw(&store, &head_key).await.unwrap(), "opaque head");
 }
 
@@ -1019,6 +1034,454 @@ async fn stale_drop_cannot_remove_concurrently_recreated_table() {
     }
     assert!(raw(&store, &table_key(old)).await.is_none());
     assert!(raw(&store, &table_head_key(old)).await.is_none());
+}
+
+fn ddl_head_prefix(raw: &[u8]) -> Result<String> {
+    prefix_from_snapshot_path(&decode_table_head(raw)?.snapshot_path)
+}
+
+#[tokio::test]
+async fn ddl_executor_honors_existence_flags_and_records_primary_and_unique_models() {
+    let (store, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let format = MemEngine::row(objects.clone());
+    let executor = DdlExecutor::new(
+        &catalog,
+        store.as_ref(),
+        &format,
+        objects.clone(),
+        Duration::from_secs(60),
+    );
+    let create_db = |if_not_exists| Ddl::CreateDatabase {
+        name: "Db".into(),
+        if_not_exists,
+    };
+    assert_eq!(
+        executor
+            .execute(create_db(false), None)
+            .await
+            .unwrap_err()
+            .kind(),
+        &ErrorKind::AlreadyExists(AlreadyExistsTarget::Database),
+    );
+    assert_eq!(
+        executor.execute(create_db(true), None).await.unwrap(),
+        DdlOutcome::Complete
+    );
+    executor
+        .execute(
+            Ddl::CreateDatabase {
+                name: "db".into(),
+                if_not_exists: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(catalog.list_databases().await.unwrap().len(), 2);
+
+    let first_id = TableId(1);
+    let tombstone = OrphanTombstone::new(1, "db_1/tbl_1/");
+    apply(
+        &store,
+        vec![put(
+            orphan_table_key(first_id),
+            encode_orphan_tombstone(&tombstone).unwrap(),
+        )],
+    )
+    .await;
+
+    for (name, keys_type, logical_type) in [
+        ("T", KeysType::PrimaryKeys, LogicalType::BigInt),
+        (
+            "t",
+            KeysType::UniqueKeys,
+            LogicalType::Decimal {
+                precision: 38,
+                scale: 2,
+            },
+        ),
+    ] {
+        let name = TableName {
+            database: Some("Db".into()),
+            table: name.into(),
+        };
+        let build = |if_not_exists| {
+            Ddl::CreateTable(TableDefinition {
+                name: name.clone(),
+                if_not_exists,
+                keys_type,
+                key: vec![ColumnId(1)],
+                orientation: Orientation::Row,
+                bucket_scheme: BucketScheme::Hash {
+                    columns: vec![ColumnId(1)],
+                    buckets: 4,
+                },
+                columns: vec![ferrolap_catalog::ColumnMeta {
+                    id: ColumnId(1),
+                    name: "Id".into(),
+                    logical_type: logical_type.clone(),
+                    nullable: false,
+                    comment: Some("identifier".into()),
+                }],
+            })
+        };
+        assert_eq!(
+            executor.execute(build(false), None).await.unwrap(),
+            DdlOutcome::Complete
+        );
+        let meta = catalog
+            .table_by_name(db, &name.table)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(meta.id, first_id);
+        assert_eq!(meta.keys_type, keys_type);
+        assert_eq!(meta.orientation, Orientation::Row);
+        assert_eq!(meta.primary_key, [ColumnId(1)]);
+        assert_eq!(meta.clustering_key, [ColumnId(1)]);
+        assert_eq!(meta.columns[0].comment.as_deref(), Some("identifier"));
+        let head_raw = raw(&store, &table_head_key(meta.id)).await.unwrap();
+        let head = decode_table_head(&head_raw).unwrap();
+        let payload = objects
+            .get(&Path::from(head.snapshot_path.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let snapshot = decode_snapshot(&head.snapshot_path, &payload).unwrap();
+        assert_eq!(snapshot.version, Version(0));
+        assert_eq!(snapshot.summary.num_rows, 0);
+
+        assert_eq!(
+            executor
+                .execute(build(false), None)
+                .await
+                .unwrap_err()
+                .kind(),
+            &ErrorKind::AlreadyExists(AlreadyExistsTarget::Table)
+        );
+        assert_eq!(
+            executor.execute(build(true), None).await.unwrap(),
+            DdlOutcome::Complete
+        );
+        assert_eq!(
+            catalog.table_by_name(db, &name.table).await.unwrap(),
+            Some(meta.clone())
+        );
+        assert_eq!(
+            executor
+                .execute(
+                    Ddl::TruncateTable {
+                        name: name.clone(),
+                        if_exists: false
+                    },
+                    None
+                )
+                .await
+                .unwrap(),
+            DdlOutcome::TruncateTarget(Some(meta.id))
+        );
+        assert_eq!(
+            raw(&store, &table_head_key(meta.id)).await.unwrap(),
+            head_raw
+        );
+    }
+    assert_eq!(catalog.list_tables(db).await.unwrap().len(), 2);
+
+    assert!(raw(&store, &table_head_key(first_id)).await.is_none());
+    let missing = Ddl::DropTable {
+        name: TableName {
+            database: Some("missing".into()),
+            table: "T".into(),
+        },
+        if_exists: true,
+    };
+    assert_eq!(
+        executor.execute(missing, None).await.unwrap(),
+        DdlOutcome::Complete
+    );
+
+    let name = TableName {
+        database: None,
+        table: "T".into(),
+    };
+    let drop = |if_exists| Ddl::DropTable {
+        name: name.clone(),
+        if_exists,
+    };
+    executor.execute(drop(false), Some("Db")).await.unwrap();
+    assert_eq!(
+        executor
+            .execute(drop(false), Some("Db"))
+            .await
+            .unwrap_err()
+            .kind(),
+        &ErrorKind::TableNotFound
+    );
+    assert_eq!(
+        executor.execute(drop(true), Some("Db")).await.unwrap(),
+        DdlOutcome::Complete
+    );
+    assert!(catalog.table_by_name(db, "t").await.unwrap().is_some());
+    assert_eq!(
+        executor
+            .execute(
+                Ddl::TruncateTable {
+                    name,
+                    if_exists: false
+                },
+                Some("Db")
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        &ErrorKind::TableNotFound
+    );
+}
+
+#[tokio::test]
+async fn drop_empty_database_and_if_exists_use_the_two_batch_lifecycle() {
+    let (store, _, db) = setup().await;
+    let observer = Arc::new(ObservedStore::new(store.clone(), []));
+    let catalog = MetaCatalogStore::new(observer.clone());
+    let marker = MetaKey::new([b"g/dropdb/".as_slice(), &db.0.to_be_bytes()].concat());
+
+    catalog
+        .drop_database("Db", false, false, ddl_head_prefix)
+        .await
+        .unwrap();
+    assert!(catalog.get_database(db).await.unwrap().is_none());
+    assert!(catalog.database_by_name("Db").await.unwrap().is_none());
+    assert!(catalog.list_databases().await.unwrap().is_empty());
+    assert!(raw(&store, &marker).await.is_none());
+    catalog
+        .drop_database("Db", true, false, ddl_head_prefix)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .drop_database("Db", false, false, ddl_head_prefix)
+            .await
+            .unwrap_err()
+            .kind(),
+        &ErrorKind::DatabaseNotFound
+    );
+
+    let batches = observer.submitted.lock().unwrap();
+    assert_eq!(batches.len(), 2);
+    assert!(
+        batches[0]
+            .iter()
+            .any(|op| matches!(op, MetaOp::Put { key, .. } if key == &marker))
+    );
+    assert!(
+        batches[1]
+            .iter()
+            .any(|op| matches!(op, MetaOp::Delete { key } if key == &marker))
+    );
+}
+
+#[tokio::test]
+async fn nonempty_database_without_force_keeps_normal_and_submits_no_batch() {
+    let (store, catalog, db) = setup().await;
+    let id = catalog.allocate_table_id().await.unwrap();
+    let meta = table(id, db, "t");
+    catalog
+        .create_table(db, meta.clone(), opaque_head(id))
+        .await
+        .unwrap();
+    let observer = Arc::new(ObservedStore::new(store.clone(), []));
+    let observed = MetaCatalogStore::new(observer.clone());
+    let error = observed
+        .drop_database("Db", true, false, ddl_head_prefix)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), &ErrorKind::Internal);
+    assert_eq!(
+        error.message(),
+        "database 'Db' is not empty; drop the tables first or use FORCE"
+    );
+    assert!(!error.retryable());
+    assert!(observer.submitted.lock().unwrap().is_empty());
+    let db_meta = observed.database_by_name("Db").await.unwrap().unwrap();
+    assert_eq!(db_meta.state, DatabaseState::Normal);
+    assert_eq!(db_meta.table_epoch, 1);
+    assert_eq!(observed.list_tables(db).await.unwrap(), [meta]);
+}
+
+#[tokio::test]
+async fn force_drop_cascades_using_current_head_prefixes() {
+    let (store, catalog, db) = setup().await;
+    let original_db = DbId(901);
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let format = MemEngine::row(objects.clone());
+    let executor = DdlExecutor::new(&catalog, store.as_ref(), &format, objects.clone(), MAX_AGE);
+    let mut ids = Vec::new();
+    for name in ["T", "t"] {
+        let id = catalog.allocate_table_id().await.unwrap();
+        let head = format
+            .create(&table(id, original_db, name), objects.clone())
+            .await
+            .unwrap();
+        catalog
+            .create_table(
+                db,
+                table(id, db, name),
+                initial_head_extras(id, &head).unwrap(),
+            )
+            .await
+            .unwrap();
+        ids.push((id, name));
+    }
+    assert_eq!(
+        executor
+            .execute(
+                Ddl::DropDatabase {
+                    name: "Db".into(),
+                    if_exists: false,
+                    force: true
+                },
+                None
+            )
+            .await
+            .unwrap(),
+        DdlOutcome::Complete,
+    );
+    for (id, name) in ids {
+        assert_table_absent(&store, db, id, name).await;
+        let marker = decode_table_drop(&raw(&store, &drop_table_key(id)).await.unwrap()).unwrap();
+        assert_eq!(
+            marker.storage_prefix,
+            format!("db_{}/tbl_{}/", original_db.0, id.0)
+        );
+    }
+    assert!(catalog.get_database(db).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn interrupted_force_drop_hides_dropping_database_and_resumes_by_id() {
+    let (store, catalog, db) = setup().await;
+    let id = catalog.allocate_table_id().await.unwrap();
+    catalog
+        .create_table(db, table(id, db, "t"), opaque_head(id))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        catalog
+            .drop_database("Db", false, true, ddl_head_prefix)
+            .await
+            .unwrap_err()
+            .kind(),
+        &ErrorKind::Internal
+    );
+    assert_eq!(
+        catalog.get_database(db).await.unwrap().unwrap().state,
+        DatabaseState::Dropping
+    );
+    assert!(catalog.list_databases().await.unwrap().is_empty());
+    assert!(catalog.list_tables(db).await.unwrap().is_empty());
+    assert!(catalog.table_by_name(db, "t").await.unwrap().is_none());
+    assert!(catalog.database_by_name("Db").await.unwrap().is_none());
+
+    let replacement = catalog.create_database("Db").await.unwrap();
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let head = MemEngine::row(objects.clone())
+        .create(&table(id, db, "t"), objects)
+        .await
+        .unwrap();
+    apply(
+        &store,
+        vec![put(table_head_key(id), encode_table_head(&head).unwrap())],
+    )
+    .await;
+    catalog
+        .finish_drop_database(db, ddl_head_prefix)
+        .await
+        .unwrap();
+    assert!(catalog.get_database(db).await.unwrap().is_none());
+    assert_eq!(
+        catalog.database_by_name("Db").await.unwrap().unwrap().id,
+        replacement
+    );
+    assert_table_absent(&store, db, id, "t").await;
+}
+
+#[tokio::test]
+async fn concurrent_create_cannot_make_unforced_drop_cascade() {
+    let (store, catalog, db) = setup().await;
+    let db_key = database_key(db);
+    let original = raw(&store, &db_key).await.unwrap();
+    let mut observer = ObservedStore::new(store, []);
+    observer.batch_pause = Some((Notify::new(), Notify::new()));
+    let observer = Arc::new(observer);
+    let observed = MetaCatalogStore::new(observer.clone());
+    let (ready, resume) = observer.batch_pause.as_ref().unwrap();
+
+    let drop = observed.drop_database("Db", false, false, ddl_head_prefix);
+    let create = async {
+        ready.notified().await;
+        let id = catalog.allocate_table_id().await.unwrap();
+        let meta = table(id, db, "t");
+        catalog
+            .create_table(db, meta.clone(), opaque_head(id))
+            .await
+            .unwrap();
+        resume.notify_one();
+        meta
+    };
+    let (result, meta) = tokio::join!(drop, create);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::Internal);
+    assert!(!error.retryable());
+    assert_eq!(
+        error.message(),
+        "database 'Db' is not empty; drop the tables first or use FORCE"
+    );
+    let current = catalog.database_by_name("Db").await.unwrap().unwrap();
+    assert_eq!(current.state, DatabaseState::Normal);
+    assert_eq!(current.table_epoch, 1);
+    assert_eq!(catalog.list_tables(db).await.unwrap(), [meta]);
+
+    let batches = observer.submitted.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].len(), 5);
+    assert_eq!(batches[0][0], expect(db_key, Some(original)));
+}
+
+#[tokio::test]
+async fn drop_database_retries_with_refreshed_epoch() {
+    for force in [false, true] {
+        let (store, _, db) = setup().await;
+        let db_key = database_key(db);
+        let original = raw(&store, &db_key).await.unwrap();
+        let mut changed_db = DatabaseMeta::new(db, "Db");
+        changed_db.table_epoch = 1;
+        let changed = Bytes::from(encode_database_meta(&changed_db).unwrap());
+
+        let observer = Arc::new(ObservedStore::new(
+            store,
+            [put(db_key.clone(), changed.clone())],
+        ));
+        let catalog = MetaCatalogStore::new(observer.clone());
+        catalog
+            .drop_database("Db", false, force, ddl_head_prefix)
+            .await
+            .unwrap();
+        assert!(catalog.get_database(db).await.unwrap().is_none());
+
+        let batches = observer.submitted.lock().unwrap();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0][0], expect(db_key.clone(), Some(original)));
+        assert_eq!(batches[1][0], expect(db_key.clone(), Some(changed)));
+        changed_db.state = DatabaseState::Dropping;
+        let dropping = Bytes::from(encode_database_meta(&changed_db).unwrap());
+        assert_eq!(batches[1][3], put(db_key.clone(), dropping.clone()));
+        assert_eq!(batches[2][0], expect(db_key, Some(dropping)));
+    }
 }
 
 // Records catalog batches and applies a queued competing write immediately before each batch.

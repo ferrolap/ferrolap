@@ -292,6 +292,7 @@ mod tests {
                     name: name.to_owned(),
                     logical_type: LogicalType::BigInt,
                     nullable: false,
+                    comment: None,
                 })
                 .collect(),
         );
