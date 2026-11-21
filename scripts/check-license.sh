@@ -37,7 +37,7 @@ SQL_START = re.compile(rb"(?im)(?:^|(?<=;))[ \t]*(?:select|with)\b")
 DDL_START = re.compile(rb"(?im)(?:^|(?<=;))[ \t]*create\s+table\b")
 MARKDOWN_FENCE = re.compile(rb"(?m)^ {0,3}(`{3,}(?!`)|~{3,}(?!~))([^\r\n]*)\r?$")
 MARKDOWN_QUOTE = re.compile(rb"^ {0,3}> ?")
-MARKDOWN_INDENT = re.compile(rb"[ \t]*")
+MARKDOWN_INDENT = re.compile(rb" *")
 MARKDOWN_LIST = re.compile(rb"^ {0,3}([-+*]|[0-9]{1,9}[.)])(?=[ \t\r\n]|$)")
 MARKDOWN_ATX = re.compile(rb"^ {0,3}#{1,6}(?=[ \t\r\n]|$)")
 MARKDOWN_SETEXT = re.compile(rb"^ {0,3}(?:=+|-+)[ \t]*$")
@@ -184,6 +184,9 @@ class MarkdownSql:
             self.scan_fence = self.indented = False
 
         for line in lines:
+            # Resolve tab stops before stripping any prefixes so a prefix can
+            # consume part of a tab and leave the remaining columns in place.
+            line = line.expandtabs(4)
             for depth, container in enumerate(self.containers):
                 if container is None:
                     quote = MARKDOWN_QUOTE.match(line)
@@ -191,11 +194,9 @@ class MarkdownSql:
                         break
                     line = line[quote.end():]
                 elif line.strip(b" \t\r\n"):
-                    indent = MARKDOWN_INDENT.match(line)[0]
-                    columns = len(indent.expandtabs(4))
-                    if columns < container:
+                    if MARKDOWN_INDENT.match(line).end() < container:
                         break
-                    line = b" " * (columns - container) + line[len(indent):]
+                    line = line[container:]
             else:
                 depth = len(self.containers)
 
@@ -224,10 +225,8 @@ class MarkdownSql:
                 if not line.strip(b" \t\r\n"):
                     code.append(b"\n")
                     continue
-                indent = MARKDOWN_INDENT.match(line)[0]
-                columns = len(indent.expandtabs(4))
-                if columns >= 4:
-                    code.append(b" " * (columns - 4) + line[len(indent):])
+                if MARKDOWN_INDENT.match(line).end() >= 4:
+                    code.append(line[4:])
                     continue
                 finish_code()
 
@@ -246,26 +245,23 @@ class MarkdownSql:
                     break
                 token = item[1]
                 remainder = line[item.end():]
-                body = remainder.lstrip(b" \t")
+                body = remainder.lstrip(b" ")
                 has_body = bool(body.rstrip(b"\r\n"))
                 if self.paragraph and (not has_body or (len(token) > 1 and token[:-1] != b"1")):
                     break
-                padding = remainder[:len(remainder) - len(body)]
                 start = item.end()
-                width = len((b" " * start + padding).expandtabs(4)) - start if has_body else 1
+                width = len(remainder) - len(body) if has_body else 1
                 # Five or more padding columns leave indented code in the item.
                 padding_width = 1 if width > 4 else width
                 self.containers.append(start + padding_width)
                 line = b" " * (width - padding_width) + body
                 self.paragraph = False
 
-            indent = MARKDOWN_INDENT.match(line)[0]
-            columns = len(indent.expandtabs(4))
             if not content.strip(b" \t"):
                 self.paragraph = False
-            elif columns >= 4 and not self.paragraph:
+            elif MARKDOWN_INDENT.match(line).end() >= 4 and not self.paragraph:
                 self.indented = True
-                code.append(b" " * (columns - 4) + line[len(indent):])
+                code.append(line[4:])
             elif marker := MARKDOWN_FENCE.fullmatch(content):
                 delimiter, info = marker.groups()
                 info = info.strip()
@@ -411,6 +407,15 @@ def self_test():
         ("markdown-ordered-list-quote-indented-sql", "docs/design/probe.md",
          "10. Notes.\n\n    > # Notes\n    >     " + synthetic_query,
          None, "ClickBench query column signature"),
+        ("markdown-tab-after-new-list-quote", "docs/design/probe.md",
+         "10. >\t-     " + synthetic_query, None, "ClickBench query column signature"),
+        ("markdown-tab-after-continuing-list-quote", "docs/design/probe.md",
+         "10. >\t# Notes\n\t>\t-     " + synthetic_query,
+         None, "ClickBench query column signature"),
+        ("markdown-tabbed-list-paragraph-continuation", "docs/design/probe.md",
+         "10. >\t- Notes\n\t>\t  " + synthetic_query, None, None),
+        ("markdown-tabbed-quote-text-fence", "docs/design/probe.md",
+         "10. >\t```text\n\t>     " + synthetic_query + "\t>\t```\n", None, None),
         ("markdown-ordered-list-quote-text-fence", "docs/design/probe.md",
          "10. > ```text\n    >     " + synthetic_query + "    > ```\n",
          None, None),
