@@ -38,6 +38,8 @@ DDL_START = re.compile(rb"(?im)(?:^|(?<=;))[ \t]*create\s+table\b")
 MARKDOWN_FENCE = re.compile(rb"(?m)^ {0,3}(`{3,}(?!`)|~{3,}(?!~))([^\r\n]*)\r?$")
 MARKDOWN_QUOTE = re.compile(rb"^ {0,3}> ?")
 MARKDOWN_INDENT = re.compile(rb"[ \t]*")
+MARKDOWN_LIST = re.compile(rb"^ {0,3}([-+*]|[0-9]{1,9}[.)])(?=[ \t\r\n]|$)")
+MARKDOWN_ATX = re.compile(rb"^ {0,3}#{1,6}(?=[ \t\r\n]|$)")
 SQL_FENCE_LANGUAGES = {b"sql", b"mysql", b"postgresql", b"sqlite"}
 SQL_MARKER = re.compile(rb"""--|#|/\*|['"`]""")
 IDENTIFIER = re.compile(rb"[a-zA-Z0-9_]+")
@@ -165,6 +167,7 @@ class MarkdownSql:
         self.scan_fence = False
         self.indented = False
         self.quote_depth = 0
+        self.list_indents = []
         self.paragraph = False
 
     def sections(self, lines):
@@ -187,6 +190,27 @@ class MarkdownSql:
                 self.fence = None
                 self.scan_fence = self.indented = self.paragraph = False
                 self.quote_depth = depth
+                self.list_indents.clear()
+
+            blank = not line.strip(b" \t\r\n")
+            indent = MARKDOWN_INDENT.match(line)[0]
+            columns = len(indent.expandtabs(4))
+            # Blank lines can separate blocks within the same item.
+            left_item = False
+            if not blank:
+                while self.list_indents and columns < self.list_indents[-1]:
+                    self.list_indents.pop()
+                    left_item = True
+            if left_item and (self.fence or self.indented):
+                if self.scan_fence or self.indented:
+                    sections.extend((b"".join(code), None))
+                    code.clear()
+                self.fence = None
+                self.scan_fence = self.indented = self.paragraph = False
+
+            baseline = self.list_indents[-1] if self.list_indents else 0
+            if baseline and not blank:
+                line = b" " * (columns - baseline) + line[len(indent):]
 
             marker = MARKDOWN_FENCE.fullmatch(line.rstrip(b"\r\n"))
             if self.fence:
@@ -200,7 +224,7 @@ class MarkdownSql:
                     code.append(line)
                 continue
 
-            if not line.strip(b" \t\r\n"):
+            if blank:
                 if self.indented:
                     code.append(b"\n")
                 self.paragraph = False
@@ -220,7 +244,33 @@ class MarkdownSql:
                 while quote := MARKDOWN_QUOTE.match(line):
                     self.quote_depth += 1
                     line = line[quote.end():]
-                marker = MARKDOWN_FENCE.fullmatch(line.rstrip(b"\r\n"))
+                    self.list_indents.clear()
+
+            while item := MARKDOWN_LIST.match(line):
+                token = item[1]
+                body = line[item.end():].lstrip(b" \t")
+                has_body = bool(body.rstrip(b"\r\n"))
+                if self.paragraph and not left_item:
+                    if not has_body or (len(token) > 1 and token[:-1] != b"1"):
+                        break
+                padding = line[item.end():len(line) - len(body)]
+                start = baseline + item.end()
+                width = len((b" " * start + padding).expandtabs(4)) - start
+                if not has_body:
+                    width = 1
+                # Five or more padding columns leave indented code in the item.
+                padding_width = width if width <= 4 else 1
+                baseline = start + padding_width
+                self.list_indents.append(baseline)
+                line = b" " * (width - padding_width) + body
+                self.paragraph = False
+            marker = MARKDOWN_FENCE.fullmatch(line.rstrip(b"\r\n"))
+
+            # A list marker can itself introduce an indented code block.
+            if line.startswith(b"    ") and not self.paragraph:
+                self.indented = True
+                code.append(line[4:])
+                continue
 
             if marker:
                 delimiter, info = marker.groups()
@@ -230,7 +280,7 @@ class MarkdownSql:
                     self.scan_fence = not info or info.lower().split(None, 1)[0] in SQL_FENCE_LANGUAGES
                     self.paragraph = False
                     continue
-            self.paragraph = bool(line.strip(b" \t\r\n"))
+            self.paragraph = not MARKDOWN_ATX.match(line) and bool(line.strip(b" \t\r\n"))
 
         if code:
             sections.append(b"".join(code))
@@ -341,6 +391,17 @@ def self_test():
         ("markdown-paragraph-and-list-continuation", "docs/design/probe.md",
          "Notes.\n    " + synthetic_query + "\n- Notes.\n  " + synthetic_query,
          None, None),
+        ("markdown-ordered-list-continuation-after-blank", "docs/design/probe.md",
+         "10. Notes.\n\n    Select watchid and isrefresh in the editor.\n", None, None),
+        ("markdown-ordered-list-indented-sql", "docs/design/probe.md",
+         "10. Notes.\n\n        " + synthetic_query, None, "ClickBench query column signature"),
+        ("markdown-atx-heading-before-indented-sql", "docs/design/probe.md",
+         "# Notes\n    " + synthetic_query, None, "ClickBench query column signature"),
+        ("markdown-atx-marker-without-space", "docs/design/probe.md",
+         "#Notes\n    " + synthetic_query, None, None),
+        ("markdown-list-end-resets-comment", "docs/design/probe.md",
+         "10. Notes.\n\n        SELECT /* unfinished\n# Notes\n    " + synthetic_query,
+         None, "ClickBench query column signature"),
         ("markdown-indent-to-fence-resets-quote", "docs/design/probe.md",
          "    SELECT 'unfinished\n```sql\n" + synthetic_query + "```\n",
          None, "ClickBench query column signature"),
