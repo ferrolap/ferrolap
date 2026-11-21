@@ -66,6 +66,7 @@ mod tests {
                 name: "id".to_owned(),
                 logical_type: LogicalType::BigInt,
                 nullable: true,
+                comment: None,
             }],
         );
         table.keys_type = keys;

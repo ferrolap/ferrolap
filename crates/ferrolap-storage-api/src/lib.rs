@@ -21,6 +21,7 @@ mod commit;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 mod create;
+mod ddl;
 mod file_codec;
 mod format;
 mod head;
@@ -41,6 +42,7 @@ pub use commit::{
     RejectingCommitter, SnapshotDiff, WriteOptions, WriteSource, WriteStats,
 };
 pub use create::{check_create_age, initial_head_extras, prefix_from_snapshot_path};
+pub use ddl::{DdlExecutor, DdlOutcome};
 pub use ferrolap_common::Version;
 pub use file_codec::{decode_manifest, decode_snapshot, encode_manifest, encode_snapshot};
 pub use format::{

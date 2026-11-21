@@ -70,15 +70,10 @@ mod tests {
     #[test]
     fn unimplemented_pk_write_maps_to_mysql_1235() {
         let table = TableMeta {
-            id: TableId(1),
-            db_id: DbId(8),
-            name: "t".to_owned(),
-            schema_version: 0,
             keys_type: KeysType::DupKeys,
             primary_key: vec![ColumnId(1)],
             orientation: Orientation::Column,
-            clustering_key: Vec::new(),
-            columns: Vec::new(),
+            ..TableMeta::duplicate_column(TableId(1), DbId(8), "t", Vec::new())
         };
         let err = ensure_phase0_write(&table).unwrap_err();
         let mapped = map_error_kind(err.kind());

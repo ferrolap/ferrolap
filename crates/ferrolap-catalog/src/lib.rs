@@ -41,7 +41,7 @@ pub use meta::{
 pub use record::{
     LABEL_RECORD_FORMAT_VERSION, LabelRecord, TxnOwner, decode_label_record, encode_label_record,
 };
-pub use table::{ColumnMeta, KeysType, Orientation, TableMeta};
+pub use table::{BucketScheme, ColumnMeta, KeysType, Orientation, PartitionScheme, TableMeta};
 pub use txn::{
     AbortReason, BeginTxn, CommitExtras, CommittedVersion, StubTxnManager, TxnConflict, TxnHandle,
     TxnInfo, TxnKind, TxnManager,
@@ -53,13 +53,15 @@ mod txn_manager;
 pub use txn_manager::MetaTxnManager;
 mod catalog;
 mod catalog_record;
+mod ddl;
 
-pub use catalog::{CatalogStore, MetaCatalogStore, normalize_table_name};
+pub use catalog::{CatalogStore, HeadPrefix, MetaCatalogStore, normalize_table_name};
 pub use catalog_record::{
     DatabaseMeta, DatabaseState, OrphanTombstone, TableDropMarker, decode_database_meta,
     decode_orphan_tombstone, decode_table_drop, decode_table_meta, encode_database_meta,
     encode_orphan_tombstone, encode_table_drop, encode_table_meta, validate_storage_prefix,
 };
+pub use ddl::{Ddl, TableDefinition, TableName};
 pub use keys::{
     database_key, database_name_key, drop_table_key, orphan_database_key, orphan_table_key,
     table_key, table_name_key,

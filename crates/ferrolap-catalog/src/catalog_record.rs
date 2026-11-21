@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ferrolap_common::{ColumnId, DbId, Error, Result, TableId};
 use ferrolap_types::LogicalType;
 
-use crate::{ColumnMeta, KeysType, Orientation, TableMeta};
+use crate::{BucketScheme, ColumnMeta, KeysType, Orientation, PartitionScheme, TableMeta};
 
 const FORMAT_VERSION: u32 = 1;
 
@@ -230,6 +230,8 @@ struct ColumnWire {
     #[serde(with = "LogicalTypeWire")]
     logical_type: LogicalType,
     nullable: bool,
+    #[serde(default)]
+    comment: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -245,8 +247,31 @@ struct TableWire {
     #[serde(with = "OrientationWire")]
     orientation: Orientation,
     clustering_key: Vec<ColumnId>,
+    #[serde(default)]
+    partition_scheme: PartitionScheme,
+    #[serde(default)]
+    bucket_scheme: BucketScheme,
+    #[serde(default = "bucket_scheme_v1")]
+    bucket_scheme_version: u32,
     columns: Vec<ColumnWire>,
     schema_version: u32,
+}
+
+fn bucket_scheme_v1() -> u32 {
+    ferrolap_types::BUCKET_SCHEME_V1
+}
+
+pub(crate) fn encode_database_drop(dropped_ms: u64) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct DatabaseDrop {
+        format_version: u32,
+        dropped_ms: u64,
+    }
+
+    encode(&DatabaseDrop {
+        format_version: FORMAT_VERSION,
+        dropped_ms,
+    })
 }
 
 /// Encodes a database record as compact decision A JSON.
@@ -273,6 +298,9 @@ pub fn encode_table_meta(meta: &TableMeta) -> Result<Vec<u8>> {
         primary_key: meta.primary_key.clone(),
         orientation: meta.orientation,
         clustering_key: meta.clustering_key.clone(),
+        partition_scheme: meta.partition_scheme,
+        bucket_scheme: meta.bucket_scheme.clone(),
+        bucket_scheme_version: meta.bucket_scheme_version,
         columns: meta
             .columns
             .iter()
@@ -281,6 +309,7 @@ pub fn encode_table_meta(meta: &TableMeta) -> Result<Vec<u8>> {
                 name: column.name.clone(),
                 logical_type: column.logical_type.clone(),
                 nullable: column.nullable,
+                comment: column.comment.clone(),
             })
             .collect(),
         schema_version: meta.schema_version,
@@ -300,6 +329,9 @@ pub fn decode_table_meta(bytes: &[u8]) -> Result<TableMeta> {
         primary_key: wire.primary_key,
         orientation: wire.orientation,
         clustering_key: wire.clustering_key,
+        partition_scheme: wire.partition_scheme,
+        bucket_scheme: wire.bucket_scheme,
+        bucket_scheme_version: wire.bucket_scheme_version,
         columns: wire
             .columns
             .into_iter()
@@ -308,6 +340,7 @@ pub fn decode_table_meta(bytes: &[u8]) -> Result<TableMeta> {
                 name: column.name,
                 logical_type: column.logical_type,
                 nullable: column.nullable,
+                comment: column.comment,
             })
             .collect(),
     })
@@ -480,14 +513,20 @@ mod tests {
                     scale: -2,
                 },
                 nullable: false,
+                comment: Some("精度".into()),
             }],
         );
         table.clustering_key = vec![ColumnId(4)];
         table.schema_version = 3;
+        table.bucket_scheme = BucketScheme::Hash {
+            columns: vec![ColumnId(4)],
+            buckets: 7,
+        };
         let golden = concat!(
             r#"{"format_version":1,"id":7,"db_id":2,"name":"表","#,
             r#""keys_type":"PRIMARY_KEYS","primary_key":[4],"orientation":"row","clustering_key":[4],"#,
-            r#""columns":[{"id":4,"name":"n","logical_type":{"decimal":{"precision":19,"scale":-2}},"nullable":false}],"#,
+            r#""partition_scheme":"default","bucket_scheme":{"hash":{"columns":[4],"buckets":7}},"bucket_scheme_version":1,"#,
+            r#""columns":[{"id":4,"name":"n","logical_type":{"decimal":{"precision":19,"scale":-2}},"nullable":false,"comment":"精度"}],"#,
             r#""schema_version":3}"#,
         );
         assert_record(table, golden, encode_table_meta, decode_table_meta);
@@ -502,6 +541,25 @@ mod tests {
                 &ErrorKind::Internal
             );
         }
+    }
+
+    #[test]
+    fn table_meta_defaults_for_earlier_records() {
+        let prior = concat!(
+            r#"{"format_version":1,"id":7,"db_id":2,"name":"t","#,
+            r#""keys_type":"DUP_KEYS","primary_key":[],"orientation":"column","clustering_key":[],"#,
+            r#""columns":[{"id":1,"name":"n","logical_type":"int","nullable":true}],"schema_version":0}"#,
+        );
+        let table = decode_table_meta(prior.as_bytes()).unwrap();
+        assert_eq!(table.partition_scheme, PartitionScheme::Default);
+        assert_eq!(table.bucket_scheme, BucketScheme::default());
+        assert_eq!(
+            table.bucket_scheme_version,
+            ferrolap_types::BUCKET_SCHEME_V1
+        );
+        assert_eq!(table.columns[0].comment, None);
+        let encoded = encode_table_meta(&table).unwrap();
+        assert_eq!(decode_table_meta(&encoded).unwrap(), table);
     }
 
     #[test]

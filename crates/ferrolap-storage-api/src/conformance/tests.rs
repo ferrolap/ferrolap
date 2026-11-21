@@ -32,6 +32,7 @@ async fn fixture(gate: Option<&Arc<CommitGate>>) -> DuplicateSuite {
             name: "id".to_owned(),
             logical_type: LogicalType::BigInt,
             nullable: false,
+            comment: None,
         }],
     );
     let engine = MemEngine::column(store.clone(), meta.clone());

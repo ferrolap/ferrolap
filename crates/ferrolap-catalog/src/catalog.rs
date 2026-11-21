@@ -7,17 +7,20 @@ use bytes::Bytes;
 use ferrolap_common::{AlreadyExistsTarget, DbId, Error, ErrorKind, Result, TableId};
 
 use crate::{
-    BatchOutcome, CommitExtras, DatabaseMeta, DatabaseState, IdSequence, MetaError, MetaKey,
-    MetaOp, MetaStore, MetaWrite, ReadOptions, TableDropMarker, TableMeta, database_key,
+    BatchOutcome, CommitExtras, DatabaseMeta, DatabaseState, IdSequence, KeyRange, MetaError,
+    MetaKey, MetaOp, MetaStore, MetaWrite, ReadOptions, TableDropMarker, TableMeta, database_key,
     database_name_key, decode_database_meta, decode_table_meta, drop_table_key,
     encode_database_meta, encode_table_meta, orphan_table_key, table_head_key, table_key,
     table_name_key,
 };
 
 use crate::catalog_record::{
-    decode_database_name, decode_table_name, encode_database_name, encode_table_drop,
-    encode_table_name, storage_prefix_table_id,
+    decode_database_name, decode_table_name, encode_database_drop, encode_database_name,
+    encode_table_drop, encode_table_name, storage_prefix_table_id,
 };
+
+/// Decodes the storage prefix from an opaque table head.
+pub type HeadPrefix = for<'a> fn(&'a [u8]) -> Result<String>;
 
 /// Database and table DDL and lookup through the metadata store.
 #[async_trait]
@@ -27,6 +30,26 @@ pub trait CatalogStore: Send + Sync {
 
     /// Looks up a database by its case-sensitive name.
     async fn database_by_name(&self, name: &str) -> Result<Option<DatabaseMeta>>;
+
+    /// Lists databases in the Normal state.
+    async fn list_databases(&self) -> Result<Vec<DatabaseMeta>>;
+
+    /// Lists visible tables in a Normal database.
+    async fn list_tables(&self, db: DbId) -> Result<Vec<TableMeta>>;
+
+    /// Drops a database, cascading through its tables only when forced.
+    ///
+    /// The supplied decoder extracts the storage prefix from the current head.
+    async fn drop_database(
+        &self,
+        name: &str,
+        if_exists: bool,
+        force: bool,
+        head_prefix: HeadPrefix,
+    ) -> Result<()>;
+
+    /// Finishes a database drop by ID after an interrupted cascade.
+    async fn finish_drop_database(&self, db: DbId, head_prefix: HeadPrefix) -> Result<()>;
 
     /// Reads database metadata by ID, including databases in the Dropping state.
     async fn get_database(&self, db: DbId) -> Result<Option<DatabaseMeta>>;
@@ -74,6 +97,57 @@ impl<S: MetaStore> MetaCatalogStore<S> {
             .get(key.as_slice(), ReadOptions::default())
             .await
             .map_err(map_meta_error)
+    }
+
+    async fn list_values(&self, prefix: &[u8]) -> Result<Vec<Bytes>> {
+        let range = KeyRange::prefix(prefix);
+        let mut cursor = None;
+        let mut values = Vec::new();
+        loop {
+            let page = self
+                .store
+                .list(range.clone(), 256, cursor, ReadOptions::default())
+                .await
+                .map_err(map_meta_error)?;
+            values.extend(page.pairs.into_iter().map(|(_, value)| value));
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(values);
+            }
+        }
+    }
+
+    async fn has_indexed_tables(&self, db: DbId) -> Result<bool> {
+        let page = self
+            .store
+            .list(
+                KeyRange::prefix(table_name_key(db, "").as_slice()),
+                1,
+                None,
+                ReadOptions::default(),
+            )
+            .await
+            .map_err(map_meta_error)?;
+        Ok(!page.pairs.is_empty())
+    }
+
+    async fn indexed_tables(&self, db: DbId) -> Result<Vec<TableMeta>> {
+        let mut tables = Vec::new();
+        for raw in self.list_values(table_name_key(db, "").as_slice()).await? {
+            if let Some(table) = self.get_table(decode_table_name(&raw)?).await? {
+                tables.push(table);
+            }
+        }
+        Ok(tables)
+    }
+
+    async fn apply_database_drop_batch(&self, ops: Vec<MetaOp>) -> Result<()> {
+        match self.store.write_batch(ops).await.map_err(map_meta_error)? {
+            BatchOutcome::Applied { .. } => Ok(()),
+            BatchOutcome::Conflict { .. } => {
+                Err(Error::conflict("database changed during drop").with_retryable(true))
+            }
+        }
     }
 
     async fn normal_database_bytes(&self, db: DbId, key: &MetaKey) -> Result<Bytes> {
@@ -132,8 +206,160 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
 
     async fn database_by_name(&self, name: &str) -> Result<Option<DatabaseMeta>> {
         match self.read(&database_name_key(name)).await? {
-            Some(raw) => self.get_database(decode_database_name(&raw)?).await,
+            Some(raw) => Ok(self
+                .get_database(decode_database_name(&raw)?)
+                .await?
+                .filter(|db| db.state == DatabaseState::Normal)),
             None => Ok(None),
+        }
+    }
+
+    async fn list_databases(&self) -> Result<Vec<DatabaseMeta>> {
+        self.list_values(b"c/db/")
+            .await?
+            .into_iter()
+            .map(|raw| decode_database_meta(&raw))
+            .filter(|meta| !matches!(meta, Ok(db) if db.state == DatabaseState::Dropping))
+            .collect()
+    }
+
+    async fn list_tables(&self, db: DbId) -> Result<Vec<TableMeta>> {
+        if !matches!(self.get_database(db).await?, Some(meta) if meta.state == DatabaseState::Normal)
+        {
+            return Ok(Vec::new());
+        }
+        self.indexed_tables(db).await
+    }
+
+    async fn drop_database(
+        &self,
+        name: &str,
+        if_exists: bool,
+        force: bool,
+        head_prefix: HeadPrefix,
+    ) -> Result<()> {
+        let missing = || {
+            if if_exists {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    ErrorKind::DatabaseNotFound,
+                    format!("database '{name}' not found"),
+                ))
+            }
+        };
+        let name_key = database_name_key(name);
+        let Some(name_raw) = self.read(&name_key).await? else {
+            return missing();
+        };
+        let id = decode_database_name(&name_raw)?;
+        let db_key = database_key(id);
+        let Some(db_raw) = self.read(&db_key).await? else {
+            return missing();
+        };
+        let mut db = decode_database_meta(&db_raw)?;
+        if db.state != DatabaseState::Normal {
+            return missing();
+        }
+        let mut ops = vec![
+            MetaOp::Expect {
+                key: db_key.clone(),
+                expected: Some(db_raw),
+            },
+            MetaOp::Expect {
+                key: name_key.clone(),
+                expected: Some(name_raw),
+            },
+        ];
+        let not_empty = || {
+            Error::internal(format!(
+                "database '{name}' is not empty; drop the tables first or use FORCE"
+            ))
+        };
+        if !force {
+            // A concurrent CREATE changes this value atomically with publishing its table.
+            let key = table_creation_key(id);
+            let expected = self.read(&key).await?;
+            if self.has_indexed_tables(id).await? {
+                return Err(not_empty());
+            }
+            ops.push(MetaOp::Expect { key, expected });
+        }
+        db.state = DatabaseState::Dropping;
+        ops.extend([
+            MetaOp::Delete { key: name_key },
+            MetaOp::Put {
+                key: db_key,
+                value: encode_database_meta(&db)?.into(),
+            },
+            MetaOp::Put {
+                key: drop_database_key(id),
+                value: encode_database_drop(unix_millis()?)?.into(),
+            },
+        ]);
+        if let Err(error) = self.apply_database_drop_batch(ops).await {
+            if error.kind() == &ErrorKind::Conflict {
+                match self.database_by_name(name).await? {
+                    None if if_exists => return Ok(()),
+                    Some(current)
+                        if !force && current.id == id && self.has_indexed_tables(id).await? =>
+                    {
+                        return Err(not_empty());
+                    }
+                    _ => {}
+                }
+            }
+            return Err(error);
+        }
+        self.finish_drop_database(id, head_prefix).await
+    }
+
+    async fn finish_drop_database(&self, db: DbId, head_prefix: HeadPrefix) -> Result<()> {
+        let key = database_key(db);
+        let Some(raw) = self.read(&key).await? else {
+            return Ok(());
+        };
+        if decode_database_meta(&raw)?.state != DatabaseState::Dropping {
+            return Err(Error::conflict("database is not in the Dropping state"));
+        }
+        for table in self.indexed_tables(db).await? {
+            let result = async {
+                let head = self
+                    .read(&table_head_key(table.id))
+                    .await?
+                    .ok_or_else(|| Error::internal("missing table head for DROP"))?;
+                self.drop_table(db, table.id, &head_prefix(&head)?).await
+            }
+            .await;
+            if let Err(error) = result
+                && self.get_table(table.id).await?.is_some()
+            {
+                return Err(error);
+            }
+        }
+        let result = self
+            .apply_database_drop_batch(vec![
+                MetaOp::Expect {
+                    key: key.clone(),
+                    expected: Some(raw),
+                },
+                MetaOp::Delete { key },
+                MetaOp::Delete {
+                    key: drop_database_key(db),
+                },
+                MetaOp::Delete {
+                    key: table_creation_key(db),
+                },
+            ])
+            .await;
+        match result {
+            Err(error)
+                if error.kind() == &ErrorKind::Conflict
+                    && self.get_database(db).await?.is_none() =>
+            {
+                Ok(())
+            }
+            result => result,
         }
     }
 
@@ -196,6 +422,10 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
             MetaOp::Put {
                 key: key.clone(),
                 value: value.clone(),
+            },
+            MetaOp::Put {
+                key: table_creation_key(db),
+                value: Bytes::copy_from_slice(&meta.id.0.to_be_bytes()),
             },
         ]);
 
@@ -281,11 +511,7 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
             .await
             .map_err(|err| Error::internal(format!("could not read table head for DROP: {err}")))?
             .ok_or_else(|| Error::internal("missing table head for DROP"))?;
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|err| Error::internal(format!("invalid drop time: {err}")))?;
-        let dropped_ms = u64::try_from(elapsed.as_millis())
-            .map_err(|_| Error::internal("drop time exceeds u64 milliseconds"))?;
+        let dropped_ms = unix_millis()?;
         let ops = vec![
             MetaOp::Expect {
                 key: name_key.clone(),
@@ -325,6 +551,10 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
     }
 
     async fn table_by_name(&self, db: DbId, name: &str) -> Result<Option<TableMeta>> {
+        if !matches!(self.get_database(db).await?, Some(meta) if meta.state == DatabaseState::Normal)
+        {
+            return Ok(None);
+        }
         match self
             .read(&table_name_key(db, normalize_table_name(name)))
             .await?
@@ -339,6 +569,23 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
 /// (`lower_case_table_names=0`).
 pub fn normalize_table_name(name: &str) -> &str {
     name
+}
+
+fn unix_millis() -> Result<u64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| Error::internal(format!("invalid drop time: {err}")))?;
+    u64::try_from(elapsed.as_millis())
+        .map_err(|_| Error::internal("drop time exceeds u64 milliseconds"))
+}
+
+fn drop_database_key(db: DbId) -> MetaKey {
+    MetaKey::new([b"g/dropdb/".as_slice(), &db.0.to_be_bytes()].concat())
+}
+
+// The latest published table ID fences an empty-database check against new tables.
+fn table_creation_key(db: DbId) -> MetaKey {
+    MetaKey::new([b"c/dbtc/".as_slice(), &db.0.to_be_bytes()].concat())
 }
 
 fn map_meta_error(error: MetaError) -> Error {

@@ -6,12 +6,19 @@
 
 #![deny(missing_docs)]
 
+mod ddl;
+
+use std::any::TypeId;
+use std::cell::{Cell, RefCell};
+
+pub use ferrolap_catalog::{Ddl, TableDefinition, TableName};
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
 use sqlparser::ast::Statement;
 use sqlparser::dialect::{Dialect, MySqlDialect};
-use sqlparser::parser::Parser;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::Token;
 
 /// A SQL identifier with its original spelling and quoting information.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,10 +128,47 @@ impl IdentifierPolicy for PgPolicy {
 }
 
 /// Ferrolap SQL dialect for the shared statement parser.
+///
+/// Use [parse_statements] to obtain the Ferrolap DDL payload and error kinds.
 #[derive(Debug, Default)]
-pub struct FerrolapDialect;
+pub struct FerrolapDialect {
+    // sqlparser's hook can return only its own AST and error types.
+    ddl: RefCell<Option<(usize, Result<Ddl>)>>,
+    parsing_ddl: Cell<bool>,
+}
 
 impl Dialect for FerrolapDialect {
+    fn dialect(&self) -> TypeId {
+        if self.parsing_ddl.get() {
+            TypeId::of::<MySqlDialect>()
+        } else {
+            TypeId::of::<Self>()
+        }
+    }
+
+    fn parse_statement(
+        &self,
+        parser: &mut Parser<'_>,
+    ) -> Option<std::result::Result<Statement, ParserError>> {
+        let start = parser.get_current_index();
+        // Reuse MySQL column and constraint parsing inside the intercepted DDL.
+        let was_parsing_ddl = self.parsing_ddl.replace(true);
+        let parsed = ddl::parse(parser);
+        self.parsing_ddl.set(was_parsing_ddl);
+        Some(match parsed? {
+            Ok((ast, ddl)) => {
+                self.ddl.replace(Some((start, Ok(ddl))));
+                Ok(ast)
+            }
+            Err(ddl::DdlError::Syntax(error)) => Err(error),
+            Err(ddl::DdlError::Validation(error)) => {
+                let parser_error = ParserError::ParserError(error.message().to_owned());
+                self.ddl.replace(Some((start, Err(error))));
+                Err(parser_error)
+            }
+        })
+    }
+
     fn is_delimited_identifier_start(&self, ch: char) -> bool {
         MySqlDialect {}.is_delimited_identifier_start(ch)
     }
@@ -138,9 +182,49 @@ impl Dialect for FerrolapDialect {
     }
 }
 
-/// Parse SQL text into statements using the Ferrolap dialect.
-pub fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
-    Parser::parse_sql(&FerrolapDialect, sql).map_err(|err| Error::parse(err.to_string()))
+/// A Ferrolap DDL statement or a statement handled by the shared SQL parser.
+#[derive(Debug, PartialEq)]
+pub enum ParsedStatement {
+    /// Validated catalog and storage operation.
+    Ddl(Ddl),
+    /// A statement using sqlparser's standard AST.
+    Sql(Box<Statement>),
+}
+
+/// Parses SQL text into statements, validating the Ferrolap DDL subset.
+pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
+    let dialect = FerrolapDialect::default();
+    let mut parser = Parser::new(&dialect)
+        .try_with_sql(sql)
+        .map_err(|error| Error::parse(error.to_string()))?;
+    let mut statements = Vec::new();
+    loop {
+        while parser.consume_token(&Token::SemiColon) {}
+        if parser.peek_token_ref().token == Token::EOF {
+            return Ok(statements);
+        }
+        let start = parser.get_current_index();
+        let ast = parser.parse_statement();
+        let statement = match dialect.ddl.take() {
+            Some((at, ddl)) if at == start => ParsedStatement::Ddl(ddl?),
+            Some((_, Err(error))) => return Err(error),
+            Some((_, Ok(_))) => {
+                return Err(Error::unsupported(
+                    "nested Ferrolap DDL is unsupported in M2",
+                ));
+            }
+            _ => ParsedStatement::Sql(Box::new(
+                ast.map_err(|error| Error::parse(error.to_string()))?,
+            )),
+        };
+        statements.push(statement);
+        if !matches!(parser.peek_token_ref().token, Token::SemiColon | Token::EOF) {
+            let error = parser
+                .expected::<()>("end of statement", parser.peek_token())
+                .unwrap_err();
+            return Err(Error::parse(error.to_string()));
+        }
+    }
 }
 
 /// Check a string literal against its VARCHAR character limit.
@@ -197,7 +281,7 @@ mod tests {
             ("`列名`", Ident::quoted("列名")),
             ("`a``b`", Ident::quoted("a`b")),
         ] {
-            let parsed = Parser::new(&FerrolapDialect)
+            let parsed = Parser::new(&FerrolapDialect::default())
                 .try_with_sql(sql)
                 .unwrap()
                 .parse_identifier()

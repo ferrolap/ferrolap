@@ -1,7 +1,8 @@
 use arrow::datatypes::DataType;
 
 use ferrolap_common::{ColumnId, DbId, TableId};
-use ferrolap_types::LogicalType;
+use ferrolap_types::{BUCKET_SCHEME_V1, LogicalType};
+use serde::{Deserialize, Serialize};
 
 /// User-written key model. Storage maps `UNIQUE KEY` onto the primary-key
 /// implementation in phase 1; phase 0 still records the original spelling.
@@ -29,6 +30,51 @@ pub enum Orientation {
     Hybrid,
 }
 
+/// Partition layout supported by the catalog in phase 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionScheme {
+    /// All rows use the single default partition.
+    #[default]
+    Default,
+}
+
+/// Bucket routing and bucket count within the default partition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BucketScheme {
+    /// Writers distribute rows among the buckets in rotation.
+    Random {
+        /// Number of buckets in the partition.
+        buckets: u32,
+    },
+    /// Writers hash the listed columns in order to choose a bucket.
+    Hash {
+        /// Distribution columns in hash input order.
+        columns: Vec<ColumnId>,
+        /// Number of buckets in the partition.
+        buckets: u32,
+    },
+}
+
+impl Default for BucketScheme {
+    fn default() -> Self {
+        Self::Random {
+            buckets: Self::default_bucket_count(),
+        }
+    }
+}
+
+impl BucketScheme {
+    /// Returns the available CPU count, with one bucket if it is unavailable.
+    pub fn default_bucket_count() -> u32 {
+        std::thread::available_parallelism()
+            .ok()
+            .and_then(|count| u32::try_from(count.get()).ok())
+            .unwrap_or(1)
+    }
+}
+
 /// Logical schema metadata for a column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnMeta {
@@ -40,6 +86,8 @@ pub struct ColumnMeta {
     pub logical_type: LogicalType,
     /// Whether the column permits SQL NULL.
     pub nullable: bool,
+    /// User-supplied column comment.
+    pub comment: Option<String>,
 }
 
 impl ColumnMeta {
@@ -74,6 +122,12 @@ pub struct TableMeta {
     pub orientation: Orientation,
     /// Clustering columns in sort order.
     pub clustering_key: Vec<ColumnId>,
+    /// Partition layout.
+    pub partition_scheme: PartitionScheme,
+    /// Bucket routing and count.
+    pub bucket_scheme: BucketScheme,
+    /// Version of the bucket routing scheme.
+    pub bucket_scheme_version: u32,
     /// Columns in schema order.
     pub columns: Vec<ColumnMeta>,
 }
@@ -95,6 +149,9 @@ impl TableMeta {
             primary_key: Vec::new(),
             orientation: Orientation::Column,
             clustering_key: Vec::new(),
+            partition_scheme: PartitionScheme::Default,
+            bucket_scheme: BucketScheme::default(),
+            bucket_scheme_version: BUCKET_SCHEME_V1,
             columns,
         }
     }
@@ -116,6 +173,9 @@ impl TableMeta {
             primary_key,
             orientation: Orientation::Row,
             clustering_key: Vec::new(),
+            partition_scheme: PartitionScheme::Default,
+            bucket_scheme: BucketScheme::default(),
+            bucket_scheme_version: BUCKET_SCHEME_V1,
             columns,
         }
     }
@@ -132,6 +192,7 @@ mod tests {
             name: "id".to_owned(),
             logical_type: LogicalType::BigInt,
             nullable: false,
+            comment: None,
         };
         let table =
             TableMeta::primary_key_row(TableId(7), DbId(2), "t", vec![ColumnId(1)], vec![column]);

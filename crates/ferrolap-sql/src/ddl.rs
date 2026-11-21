@@ -1,0 +1,870 @@
+use ferrolap_catalog::{
+    BucketScheme, ColumnMeta, Ddl, KeysType, Orientation, TableDefinition, TableName,
+};
+use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
+use ferrolap_types::LogicalType;
+use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
+use sqlparser::ast::{
+    CharacterLength, ColumnDef, ColumnOption, DataType, ExactNumberInfo, ObjectName, ObjectType,
+    Statement, TableConstraint,
+};
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan};
+
+use crate::{Ident, IdentifierPolicy, MySqlPolicy};
+
+pub(super) enum DdlError {
+    Syntax(ParserError),
+    Validation(Error),
+}
+
+impl From<ParserError> for DdlError {
+    fn from(value: ParserError) -> Self {
+        Self::Syntax(value)
+    }
+}
+
+impl From<Error> for DdlError {
+    fn from(value: Error) -> Self {
+        Self::Validation(value)
+    }
+}
+
+type ParsedDdl = std::result::Result<(Statement, Ddl), DdlError>;
+
+fn words_match(parser: &Parser<'_>, words: &[&str]) -> bool {
+    words.iter().enumerate().all(|(i, word)| {
+        matches!(&parser.peek_nth_token_ref(i).token,
+            Token::Word(token) if token.quote_style.is_none() && token.value.eq_ignore_ascii_case(word))
+    })
+}
+
+fn consume_words(parser: &mut Parser<'_>, words: &[&str]) -> bool {
+    if !words_match(parser, words) {
+        return false;
+    }
+    for _ in words {
+        parser.next_token();
+    }
+    true
+}
+
+pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
+    for (words, feature, stage) in [
+        (
+            &["ALTER", "TABLE"][..],
+            "ALTER TABLE",
+            "phase 0 unsupported; ADD/DROP COLUMN may be supported in M7",
+        ),
+        (&["CREATE", "INDEX"], "CREATE INDEX", "phase 2"),
+        (
+            &["CREATE", "UNIQUE", "INDEX"],
+            "CREATE UNIQUE INDEX",
+            "phase 2; secondary UNIQUE is unsupported in phase 1",
+        ),
+        (
+            &["CREATE", "MATERIALIZED", "VIEW"],
+            "CREATE MATERIALIZED VIEW",
+            "phase 4",
+        ),
+        (
+            &["CREATE", "DYNAMIC", "TABLE"],
+            "CREATE DYNAMIC TABLE",
+            "phase 4",
+        ),
+        (
+            &["CREATE", "EXTERNAL", "CATALOG"],
+            "CREATE EXTERNAL CATALOG",
+            "optional M9 (phase 0) for read-only external catalogs",
+        ),
+        (&["UPDATE"], "UPDATE", "phase 1–2"),
+        (&["DELETE"], "DELETE", "phase 1 for primary-key DELETE"),
+        (&["INSERT", "OVERWRITE"], "INSERT OVERWRITE", "late phase 1"),
+    ] {
+        if words_match(parser, words) {
+            return Some(Err(unsupported(feature, stage).into()));
+        }
+    }
+    if consume_words(parser, &["CREATE", "TABLE"]) {
+        Some(create_table(parser))
+    } else if consume_words(parser, &["CREATE", "DATABASE"]) {
+        Some(create_database(parser))
+    } else if consume_words(parser, &["DROP", "DATABASE"]) {
+        Some(drop_object(parser, ObjectType::Database))
+    } else if consume_words(parser, &["DROP", "TABLE"]) {
+        Some(drop_object(parser, ObjectType::Table))
+    } else if parser.parse_keyword(Keyword::TRUNCATE) {
+        Some(truncate(parser))
+    } else {
+        None
+    }
+}
+
+fn unsupported(feature: &str, stage: &str) -> Error {
+    Error::unsupported(format!("{feature} is unsupported in M2 ({stage})"))
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidArgument, message)
+}
+
+fn database_name(name: &ObjectName) -> Result<String> {
+    if let [part] = name.0.as_slice()
+        && let Some(ident) = part.as_ident()
+    {
+        return Ok(MySqlPolicy.normalize_database(&Ident::from(ident)));
+    }
+    Err(invalid("expected an unqualified database name"))
+}
+
+fn table_name(name: &ObjectName) -> Result<TableName> {
+    let (database, part) = match name.0.as_slice() {
+        [table] => (None, table),
+        [db, table] => {
+            let db = db
+                .as_ident()
+                .ok_or_else(|| invalid("expected a database identifier"))?;
+            (
+                Some(MySqlPolicy.normalize_database(&Ident::from(db))),
+                table,
+            )
+        }
+        _ => {
+            return Err(invalid(
+                "expected a table name with at most one database qualifier",
+            ));
+        }
+    };
+    let table = part
+        .as_ident()
+        .ok_or_else(|| invalid("expected a table identifier"))?;
+    Ok(TableName {
+        database,
+        table: MySqlPolicy.normalize_table(&Ident::from(table)),
+    })
+}
+
+fn create_database(parser: &mut Parser<'_>) -> ParsedDdl {
+    let stmt = parser.parse_create_database()?;
+    let Statement::CreateDatabase {
+        db_name,
+        if_not_exists,
+        location,
+        managed_location,
+        clone,
+        default_charset,
+        default_collation,
+        ..
+    } = &stmt
+    else {
+        unreachable!("parse_create_database always returns CREATE DATABASE")
+    };
+    if location.is_some()
+        || managed_location.is_some()
+        || clone.is_some()
+        || default_charset.is_some()
+        || default_collation.is_some()
+    {
+        return Err(unsupported("CREATE DATABASE options", "no planned phase").into());
+    }
+    let ddl = Ddl::CreateDatabase {
+        name: database_name(db_name)?,
+        if_not_exists: *if_not_exists,
+    };
+    Ok((stmt, ddl))
+}
+
+fn drop_object(parser: &mut Parser<'_>, object_type: ObjectType) -> ParsedDdl {
+    let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let name = parser.parse_object_name(false)?;
+    let ddl = if object_type == ObjectType::Database {
+        Ddl::DropDatabase {
+            name: database_name(&name)?,
+            if_exists,
+            force: consume_words(parser, &["FORCE"]),
+        }
+    } else {
+        Ddl::DropTable {
+            name: table_name(&name)?,
+            if_exists,
+        }
+    };
+    Ok((
+        Statement::Drop {
+            object_type,
+            if_exists,
+            names: vec![name],
+            cascade: false,
+            restrict: false,
+            purge: false,
+            temporary: false,
+            table: None,
+        },
+        ddl,
+    ))
+}
+
+fn truncate(parser: &mut Parser<'_>) -> ParsedDdl {
+    let ast = parser.parse_truncate()?;
+    let [target] = ast.table_names.as_slice() else {
+        return Err(unsupported("multi-table TRUNCATE", "no planned phase").into());
+    };
+    if ast.partitions.is_some() {
+        return Err(unsupported("TRUNCATE PARTITION", "phase 1").into());
+    }
+    if target.only || target.has_asterisk || ast.on_cluster.is_some() {
+        return Err(unsupported("TRUNCATE TABLE options", "no planned phase").into());
+    }
+    let ddl = Ddl::TruncateTable {
+        name: table_name(&target.name)?,
+        if_exists: ast.if_exists,
+    };
+    Ok((Statement::Truncate(ast), ddl))
+}
+
+fn create_table(parser: &mut Parser<'_>) -> ParsedDdl {
+    let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+    let name = parser.parse_object_name(false)?;
+    if !matches!(parser.peek_token_ref().token, Token::LParen) {
+        return parser
+            .expected("column definitions", parser.peek_token())
+            .map_err(DdlError::from);
+    }
+    let (defs, constraints) = parser.parse_columns()?;
+    if constraints.iter().any(|constraint| {
+        matches!(
+            constraint,
+            TableConstraint::Unique(_) | TableConstraint::UniqueUsingIndex(_)
+        )
+    }) {
+        return Err(secondary_unique().into());
+    }
+    if !constraints.is_empty() {
+        return Err(unsupported("in-schema table constraints", "no planned phase").into());
+    }
+
+    let mut keys_type = KeysType::DupKeys;
+    let mut key_names = None;
+    let mut hash_columns = None;
+    let mut distribution_seen = false;
+    let mut buckets = None;
+    let mut orientation = None;
+    while !matches!(parser.peek_token_ref().token, Token::SemiColon | Token::EOF) {
+        for (words, feature, stage) in [
+            (&["PARTITION", "BY"][..], "PARTITION BY", "phase 1"),
+            (&["AGGREGATE", "KEY"], "AGGREGATE KEY", "phase 1–2"),
+            (
+                &["ORDER", "BY"],
+                "CREATE TABLE ORDER BY",
+                "no planned phase",
+            ),
+        ] {
+            if words_match(parser, words) {
+                return Err(unsupported(feature, stage).into());
+            }
+        }
+        if let Some(model) = parse_key_model(parser) {
+            if key_names.is_some() {
+                return Err(secondary_unique().into());
+            }
+            keys_type = model;
+            key_names = Some(column_names(parser)?);
+        } else if consume_words(parser, &["DISTRIBUTED", "BY"]) {
+            if distribution_seen {
+                return Err(invalid("duplicate DISTRIBUTED BY clause").into());
+            }
+            distribution_seen = true;
+            if consume_words(parser, &["HASH"]) {
+                hash_columns = Some(column_names(parser)?);
+            } else if !consume_words(parser, &["RANDOM"]) {
+                return parser
+                    .expected("HASH or RANDOM", parser.peek_token())
+                    .map_err(DdlError::from);
+            }
+        } else if consume_words(parser, &["BUCKETS"]) {
+            if buckets.is_some() {
+                return Err(invalid("duplicate BUCKETS clause").into());
+            }
+            buckets = Some(bucket_count(parser)?);
+        } else if consume_words(parser, &["PROPERTIES"]) {
+            if orientation.is_some() {
+                return Err(invalid("duplicate PROPERTIES clause").into());
+            }
+            orientation = Some(parse_properties(parser)?);
+        } else {
+            return parser
+                .expected(
+                    "a CREATE TABLE clause or end of statement",
+                    parser.peek_token(),
+                )
+                .map_err(DdlError::from);
+        }
+    }
+
+    let columns = validate_columns(&defs)?;
+    let key = validate_keys(keys_type, key_names.as_deref(), &columns, &defs)?;
+    let buckets = buckets.unwrap_or_else(BucketScheme::default_bucket_count);
+    let bucket_scheme = match hash_columns {
+        Some(names) => BucketScheme::Hash {
+            columns: resolve_columns(&names, &columns)?,
+            buckets,
+        },
+        None => BucketScheme::Random { buckets },
+    };
+    let orientation = orientation.unwrap_or(match keys_type {
+        KeysType::DupKeys => Orientation::Column,
+        _ => Orientation::Row,
+    });
+    let ddl = Ddl::CreateTable(TableDefinition {
+        name: table_name(&name)?,
+        if_not_exists,
+        keys_type,
+        key,
+        orientation,
+        bucket_scheme,
+        columns,
+    });
+    let ast = CreateTableBuilder::new(name)
+        .if_not_exists(if_not_exists)
+        .columns(defs)
+        .build();
+    Ok((Statement::CreateTable(ast), ddl))
+}
+
+fn parse_key_model(parser: &mut Parser<'_>) -> Option<KeysType> {
+    [
+        ("DUPLICATE", KeysType::DupKeys),
+        ("PRIMARY", KeysType::PrimaryKeys),
+        ("UNIQUE", KeysType::UniqueKeys),
+    ]
+    .into_iter()
+    .find_map(|(word, model)| consume_words(parser, &[word, "KEY"]).then_some(model))
+}
+
+fn column_names(parser: &mut Parser<'_>) -> std::result::Result<Vec<Ident>, ParserError> {
+    parser.expect_token(&Token::LParen)?;
+    if parser.consume_token(&Token::RParen) {
+        return Ok(Vec::new());
+    }
+    let names =
+        parser.parse_comma_separated(|p| p.parse_identifier().map(|name| Ident::from(&name)))?;
+    parser.expect_token(&Token::RParen)?;
+    Ok(names)
+}
+
+fn bucket_count(parser: &mut Parser<'_>) -> std::result::Result<u32, DdlError> {
+    let negative = parser.consume_token(&Token::Minus);
+    let token = parser.next_token();
+    let Token::Number(value, _) = &token.token else {
+        return parser
+            .expected("integer bucket count", token)
+            .map_err(DdlError::from);
+    };
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|count| !negative && *count > 0)
+        .ok_or_else(|| invalid("BUCKETS must be a positive 32-bit integer").into())
+}
+
+fn property_string(parser: &mut Parser<'_>) -> std::result::Result<String, ParserError> {
+    let token = parser.next_token();
+    match token {
+        TokenWithSpan {
+            token: Token::SingleQuotedString(s) | Token::DoubleQuotedString(s),
+            ..
+        } => Ok(s),
+        token => parser.expected("quoted property name or value", token),
+    }
+}
+
+fn parse_properties(parser: &mut Parser<'_>) -> std::result::Result<Orientation, DdlError> {
+    parser.expect_token(&Token::LParen)?;
+    let props = parser.parse_comma_separated(|parser| {
+        let key = property_string(parser)?;
+        parser.expect_token(&Token::Eq)?;
+        Ok((key, property_string(parser)?))
+    })?;
+    parser.expect_token(&Token::RParen)?;
+    let mut orientation = None;
+    for (key, value) in props {
+        if !key.eq_ignore_ascii_case("orientation") {
+            return Err(invalid(format!("unknown table property '{key}'")).into());
+        }
+        if orientation.is_some() {
+            return Err(invalid("duplicate orientation property").into());
+        }
+        orientation = Some(match value.to_ascii_lowercase().as_str() {
+            "column" => Orientation::Column,
+            "row" => Orientation::Row,
+            "hybrid" => Orientation::Hybrid,
+            _ => return Err(invalid(format!("invalid orientation '{value}'")).into()),
+        });
+    }
+    orientation.ok_or_else(|| invalid("expected the orientation property").into())
+}
+
+fn secondary_unique() -> Error {
+    unsupported(
+        "multiple table keys or secondary UNIQUE constraints",
+        "phase 1 introduces the table key implementation",
+    )
+}
+
+fn validate_columns(defs: &[ColumnDef]) -> Result<Vec<ColumnMeta>> {
+    let mut columns: Vec<ColumnMeta> = Vec::with_capacity(defs.len());
+    for (index, def) in defs.iter().enumerate() {
+        if columns
+            .iter()
+            .any(|col| MySqlPolicy.column_matches(&Ident::from(&def.name), &col.name))
+        {
+            return Err(invalid(format!("duplicate column '{}'", def.name.value)));
+        }
+        let mut nullable = None;
+        let mut comment = None;
+        for option in &def.options {
+            match &option.option {
+                ColumnOption::Null | ColumnOption::NotNull
+                    if nullable.is_none() && option.name.is_none() =>
+                {
+                    nullable = Some(matches!(option.option, ColumnOption::Null));
+                }
+                ColumnOption::Comment(text) if comment.is_none() && option.name.is_none() => {
+                    comment = Some(text.clone());
+                }
+                ColumnOption::Unique(_) => return Err(secondary_unique()),
+                other => {
+                    return Err(unsupported(
+                        &format!("column option {other}"),
+                        "no planned phase",
+                    ));
+                }
+            }
+        }
+        columns.push(ColumnMeta {
+            id: ColumnId(index as u64 + 1),
+            name: def.name.value.clone(),
+            logical_type: logical_type(def)?,
+            nullable: nullable.unwrap_or(true),
+            comment,
+        });
+    }
+    if columns.is_empty() {
+        return Err(invalid("CREATE TABLE requires at least one column"));
+    }
+    Ok(columns)
+}
+
+fn logical_type(def: &ColumnDef) -> Result<LogicalType> {
+    use DataType as Sql;
+    use LogicalType as Ty;
+
+    let invalid_type = || {
+        invalid(format!(
+            "column '{}' has unsupported or invalid type {}",
+            def.name.value, def.data_type
+        ))
+    };
+    let chars = |length, default: Option<u32>| match length {
+        Some(CharacterLength::IntegerLength { length, unit: None }) => u32::try_from(length)
+            .ok()
+            .filter(|len| *len > 0)
+            .ok_or_else(invalid_type),
+        None => default.ok_or_else(invalid_type),
+        _ => Err(invalid_type()),
+    };
+    Ok(match &def.data_type {
+        Sql::Bool | Sql::Boolean => Ty::Boolean,
+        Sql::TinyInt(_) => Ty::TinyInt,
+        Sql::SmallInt(_) => Ty::SmallInt,
+        Sql::Int(_) | Sql::Integer(_) => Ty::Int,
+        Sql::BigInt(_) => Ty::BigInt,
+        Sql::Float(_) | Sql::Real => Ty::Float32,
+        Sql::Double(_) | Sql::DoublePrecision => Ty::Float64,
+        Sql::Decimal(info) | Sql::Numeric(info) => {
+            let (precision, scale) = match *info {
+                ExactNumberInfo::None => (10, 0),
+                ExactNumberInfo::Precision(p) => (p, 0),
+                ExactNumberInfo::PrecisionAndScale(p, s) => (p, s),
+            };
+            if !(1..=38).contains(&precision) || !(0..=precision as i64).contains(&scale) {
+                return Err(invalid_type());
+            }
+            Ty::Decimal {
+                precision: precision as u8,
+                scale: scale as i8,
+            }
+        }
+        Sql::Date => Ty::Date,
+        Sql::Datetime(None | Some(0..=6)) => Ty::Datetime,
+        Sql::Char(size) | Sql::Character(size) => Ty::Char {
+            chars: chars(*size, Some(1))?,
+        },
+        Sql::Varchar(size) | Sql::CharVarying(size) | Sql::CharacterVarying(size) => Ty::Varchar {
+            chars: chars(*size, None)?,
+        },
+        Sql::String(None) | Sql::Text => Ty::String,
+        Sql::Varbinary(_) => Ty::Varbinary,
+        Sql::JSON => Ty::Json,
+        _ => return Err(invalid_type()),
+    })
+}
+
+fn resolve_columns(names: &[Ident], columns: &[ColumnMeta]) -> Result<Vec<ColumnId>> {
+    if names.is_empty() {
+        return Err(invalid("expected at least one key or distribution column"));
+    }
+    let mut ids = Vec::with_capacity(names.len());
+    for name in names {
+        let column = columns
+            .iter()
+            .find(|col| MySqlPolicy.column_matches(name, &col.name))
+            .ok_or_else(|| invalid(format!("unknown column '{}'", name.value)))?;
+        if ids.contains(&column.id) {
+            return Err(invalid(format!("repeated column '{}'", name.value)));
+        }
+        ids.push(column.id);
+    }
+    Ok(ids)
+}
+
+fn validate_keys(
+    model: KeysType,
+    names: Option<&[Ident]>,
+    columns: &[ColumnMeta],
+    defs: &[ColumnDef],
+) -> Result<Vec<ColumnId>> {
+    let key = match names {
+        Some(names) => resolve_columns(names, columns)?,
+        None => columns.iter().take(3).map(|col| col.id).collect(),
+    };
+    if model == KeysType::DupKeys
+        && !columns
+            .iter()
+            .map(|col| col.id)
+            .take(key.len())
+            .eq(key.iter().copied())
+    {
+        return Err(invalid(
+            "DUPLICATE KEY must match the first K columns in definition order",
+        ));
+    }
+    for id in &key {
+        let i = (id.0 - 1) as usize;
+        let column = &columns[i];
+        let ty = &defs[i].data_type;
+        let allowed = match column.logical_type {
+            LogicalType::Float32
+            | LogicalType::Float64
+            | LogicalType::Json
+            | LogicalType::String
+            | LogicalType::Varbinary => false,
+            LogicalType::Decimal { precision, .. } => {
+                precision == 38 && model != KeysType::PrimaryKeys
+            }
+            _ => true,
+        };
+        if !allowed {
+            let key_name = match model {
+                KeysType::DupKeys => "DUPLICATE KEY",
+                KeysType::PrimaryKeys => "PRIMARY KEY",
+                KeysType::UniqueKeys => "UNIQUE KEY",
+                KeysType::AggregateKeys => unreachable!("AGGREGATE KEY is rejected during parsing"),
+            };
+            return Err(invalid(format!(
+                "column '{}' of type {ty} cannot be used in {key_name}",
+                column.name
+            )));
+        }
+        if model == KeysType::PrimaryKeys && column.nullable {
+            return Err(invalid(format!(
+                "PRIMARY KEY column '{}' of type {ty} must be NOT NULL",
+                column.name
+            )));
+        }
+    }
+    Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use ferrolap_catalog::PartitionScheme;
+    use ferrolap_common::{DbId, TableId};
+    use ferrolap_types::BUCKET_SCHEME_V1;
+
+    use crate::{ParsedStatement, parse_statements};
+
+    use super::*;
+
+    fn definition(sql: &str) -> TableDefinition {
+        let mut statements = parse_statements(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(statements.len(), 1);
+        match statements.pop().unwrap() {
+            ParsedStatement::Ddl(Ddl::CreateTable(definition)) => definition,
+            other => panic!("expected CREATE TABLE, got {other:?}"),
+        }
+    }
+
+    fn invalid_sql(sql: &str, parts: &[&str]) {
+        let error = parse_statements(sql).unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::InvalidArgument, "{sql}: {error}");
+        for part in parts {
+            assert!(error.message().contains(part), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_default_to_first_three_without_changing_nullability() {
+        assert_eq!(definition("CREATE TABLE t (a INT)").key, [ColumnId(1)]);
+        let bounded = definition("CREATE TABLE t (a INT, b DATE NOT NULL, c CHAR(2), d FLOAT)");
+        assert_eq!(bounded.key, [ColumnId(1), ColumnId(2), ColumnId(3)]);
+        assert_eq!(bounded.orientation, Orientation::Column);
+        assert!(bounded.columns[0].nullable);
+        assert!(!bounded.columns[1].nullable);
+        let meta = bounded.into_meta(DbId(2), TableId(7));
+        assert_eq!(meta.partition_scheme, PartitionScheme::Default);
+        assert_eq!(meta.bucket_scheme_version, BUCKET_SCHEME_V1);
+        assert_eq!(meta.clustering_key, [ColumnId(1), ColumnId(2), ColumnId(3)]);
+        assert!(meta.primary_key.is_empty());
+    }
+
+    #[test]
+    fn explicit_duplicate_keys_require_ordered_nonempty_prefix_and_can_exceed_three() {
+        let wide =
+            definition("CREATE TABLE t (A INT, b INT, c INT, d INT) DUPLICATE KEY (a,b,c,d)");
+        assert_eq!(
+            wide.key,
+            [ColumnId(1), ColumnId(2), ColumnId(3), ColumnId(4)]
+        );
+        assert_eq!(
+            definition("CREATE TABLE t (A INT, b FLOAT) DUPLICATE KEY (a)").key,
+            [ColumnId(1)]
+        );
+        for names in ["b", "a,c", "b,a"] {
+            invalid_sql(
+                &format!("CREATE TABLE t (a INT, b INT, c INT) DUPLICATE KEY ({names})"),
+                &["first K"],
+            );
+        }
+        invalid_sql("CREATE TABLE t (a INT) DUPLICATE KEY ()", &["at least one"]);
+    }
+
+    #[test]
+    fn invalid_key_types_are_reported_without_skipping_columns() {
+        for ty in [
+            "FLOAT",
+            "DOUBLE",
+            "JSON",
+            "STRING",
+            "VARBINARY",
+            "DECIMAL(37,2)",
+            "DECIMAL(39,2)",
+        ] {
+            invalid_sql(
+                &format!("CREATE TABLE t (a INT, Bad {ty}, c INT, d INT)"),
+                &["Bad", ty.split('(').next().unwrap()],
+            );
+        }
+        invalid_sql(
+            "CREATE TABLE t (bad STRING) UNIQUE KEY(bad)",
+            &["bad", "STRING"],
+        );
+        invalid_sql(
+            "CREATE TABLE t (bad STRING NOT NULL) PRIMARY KEY(bad)",
+            &["bad", "STRING"],
+        );
+        let allowed = definition("CREATE TABLE t (a DECIMAL(38,8), b VARCHAR(20), c DATETIME)");
+        assert_eq!(allowed.key.len(), 3);
+    }
+
+    #[test]
+    fn primary_and_unique_keys_use_the_written_columns_and_default_to_row() {
+        invalid_sql(
+            "CREATE TABLE t (id INT) PRIMARY KEY(id)",
+            &["id", "INT", "NOT NULL"],
+        );
+        invalid_sql(
+            "CREATE TABLE t (id DECIMAL(38,2) NOT NULL) PRIMARY KEY(id)",
+            &["id", "DECIMAL"],
+        );
+        for (sql, model) in [
+            (
+                "CREATE TABLE t (payload STRING, id BIGINT NOT NULL) PRIMARY KEY(ID)",
+                KeysType::PrimaryKeys,
+            ),
+            (
+                "CREATE TABLE t (payload STRING, id DECIMAL(38,2)) UNIQUE KEY(id)",
+                KeysType::UniqueKeys,
+            ),
+        ] {
+            let meta = definition(sql).into_meta(DbId(2), TableId(7));
+            assert_eq!(meta.keys_type, model);
+            assert_eq!(meta.orientation, Orientation::Row);
+            assert_eq!(meta.clustering_key, [ColumnId(2)]);
+            assert_eq!(meta.primary_key, [ColumnId(2)]);
+        }
+    }
+
+    #[test]
+    fn distribution_defaults_and_validates_bucket_counts_and_columns() {
+        let default = BucketScheme::default_bucket_count();
+        for (clause, expected) in [
+            ("", BucketScheme::Random { buckets: default }),
+            ("BUCKETS 1", BucketScheme::Random { buckets: 1 }),
+            (
+                "DISTRIBUTED BY RANDOM BUCKETS 4000000000",
+                BucketScheme::Random {
+                    buckets: 4_000_000_000,
+                },
+            ),
+            (
+                "DISTRIBUTED BY HASH (b, a)",
+                BucketScheme::Hash {
+                    columns: vec![ColumnId(2), ColumnId(1)],
+                    buckets: default,
+                },
+            ),
+            (
+                "DISTRIBUTED BY HASH (a) BUCKETS 8",
+                BucketScheme::Hash {
+                    columns: vec![ColumnId(1)],
+                    buckets: 8,
+                },
+            ),
+        ] {
+            assert_eq!(
+                definition(&format!("CREATE TABLE t (A INT, b INT) {clause}")).bucket_scheme,
+                expected
+            );
+        }
+        for count in ["0", "-1", "4294967296"] {
+            invalid_sql(
+                &format!("CREATE TABLE t (a INT) DISTRIBUTED BY RANDOM BUCKETS {count}"),
+                &["BUCKETS"],
+            );
+        }
+        invalid_sql(
+            "CREATE TABLE t (a INT) DISTRIBUTED BY HASH (unknown)",
+            &["unknown"],
+        );
+        invalid_sql(
+            "CREATE TABLE t (a INT) DISTRIBUTED BY HASH (a,A)",
+            &["repeated"],
+        );
+    }
+
+    #[test]
+    fn comments_properties_and_case_sensitive_object_names() {
+        let table = definition(
+            "CREATE TABLE IF NOT EXISTS `Db`.`Table Name` (`A B` INT COMMENT 'a; comment') \
+             PROPERTIES (\"orientation\"=\"hybrid\")",
+        );
+        assert!(table.if_not_exists);
+        assert_eq!(table.name.database.as_deref(), Some("Db"));
+        assert_eq!(table.name.table, "Table Name");
+        assert_eq!(table.columns[0].name, "A B");
+        assert_eq!(table.columns[0].comment.as_deref(), Some("a; comment"));
+        assert_eq!(table.orientation, Orientation::Hybrid);
+        invalid_sql("CREATE TABLE t (`A` INT, a INT)", &["duplicate column"]);
+        for key in ["clustering_key", "replication_num"] {
+            invalid_sql(
+                &format!("CREATE TABLE t (a INT) PROPERTIES ('{key}' = 'a')"),
+                &[key],
+            );
+        }
+        invalid_sql(
+            "CREATE TABLE t (a INT) PROPERTIES ('orientation' = 'unset')",
+            &["orientation", "unset"],
+        );
+    }
+
+    #[test]
+    fn parses_database_and_table_existence_flags_and_mixed_statements() {
+        let statements = parse_statements(
+            "; CREATE DATABASE IF NOT EXISTS `Db`; SELECT 1; DROP DATABASE IF EXISTS `Db` FORCE; \
+             DROP TABLE IF EXISTS `Db`.`T`; /* comment */ TRUNCATE TABLE `T`;",
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 5);
+        assert!(
+            matches!(&statements[0], ParsedStatement::Ddl(Ddl::CreateDatabase { name, if_not_exists: true }) if name == "Db")
+        );
+        assert!(
+            matches!(&statements[1], ParsedStatement::Sql(ast) if matches!(ast.as_ref(), Statement::Query(_)))
+        );
+        assert!(
+            matches!(&statements[2], ParsedStatement::Ddl(Ddl::DropDatabase { name, if_exists: true, force: true }) if name == "Db")
+        );
+        assert!(
+            matches!(&statements[3], ParsedStatement::Ddl(Ddl::DropTable { name, if_exists: true }) if name.database.as_deref() == Some("Db") && name.table == "T")
+        );
+        assert!(
+            matches!(&statements[4], ParsedStatement::Ddl(Ddl::TruncateTable { name, if_exists: false }) if name.table == "T")
+        );
+        assert_eq!(
+            parse_statements("DROP DATABASE Db garbage")
+                .unwrap_err()
+                .kind(),
+            &ErrorKind::Parse
+        );
+    }
+
+    #[test]
+    fn unsupported_ddl_and_dml_report_planned_phases() {
+        for (sql, feature, stage) in [
+            (
+                "CREATE TABLE t (a INT) PARTITION BY RANGE(a)",
+                "PARTITION BY",
+                "phase 1",
+            ),
+            (
+                "CREATE TABLE t (a INT) AGGREGATE KEY(a)",
+                "AGGREGATE KEY",
+                "phase 1–2",
+            ),
+            ("ALTER TABLE t ADD COLUMN b INT", "ALTER TABLE", "M7"),
+            ("ALTER TABLE t DROP COLUMN a", "ALTER TABLE", "M7"),
+            ("CREATE INDEX idx ON t(a)", "CREATE INDEX", "phase 2"),
+            (
+                "CREATE MATERIALIZED VIEW v AS SELECT 1",
+                "CREATE MATERIALIZED VIEW",
+                "phase 4",
+            ),
+            (
+                "CREATE DYNAMIC TABLE t AS SELECT 1",
+                "CREATE DYNAMIC TABLE",
+                "phase 4",
+            ),
+            ("CREATE EXTERNAL CATALOG c", "CREATE EXTERNAL CATALOG", "M9"),
+            ("UPDATE t SET a = 1", "UPDATE", "phase 1–2"),
+            ("DELETE FROM t", "DELETE", "phase 1"),
+            ("INSERT OVERWRITE t SELECT 1", "INSERT OVERWRITE", "phase 1"),
+            (
+                "CREATE TABLE t (a INT) ORDER BY(a)",
+                "ORDER BY",
+                "no planned phase",
+            ),
+            (
+                "CREATE TABLE t (a INT, b INT) UNIQUE KEY(a) UNIQUE KEY(b)",
+                "secondary UNIQUE",
+                "phase 1",
+            ),
+            (
+                "CREATE TABLE t (a INT, UNIQUE KEY u(a))",
+                "secondary UNIQUE",
+                "phase 1",
+            ),
+            (
+                "CREATE TABLE t (a INT UNIQUE)",
+                "secondary UNIQUE",
+                "phase 1",
+            ),
+        ] {
+            let error = parse_statements(sql).unwrap_err();
+            assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}: {error}");
+            assert!(error.message().contains(feature), "{sql}: {error}");
+            assert!(error.message().contains(stage), "{sql}: {error}");
+        }
+    }
+}
