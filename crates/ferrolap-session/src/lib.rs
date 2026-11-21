@@ -444,7 +444,7 @@ impl EmbeddedSession<'_> {
                     )
                 }
                 statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
-                    let (schema, batches) = engine
+                    let (schema, stream) = engine
                         .executor
                         .execute_sql(
                             statement,
@@ -458,10 +458,7 @@ impl EmbeddedSession<'_> {
                             },
                         )
                         .await?;
-                    Ok(QueryOutput::Rows {
-                        schema,
-                        stream: Box::pin(futures::stream::iter(batches.into_iter().map(Ok))),
-                    })
+                    Ok(QueryOutput::Rows { schema, stream })
                 }
                 Statement::Insert(_) => Err(Error::unsupported(
                     "INSERT execution is scheduled for M2 P5",

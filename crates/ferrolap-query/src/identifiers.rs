@@ -347,6 +347,7 @@ impl Binder<'_> {
         }
         let mut visitor = self.visitor(ctes, &scope, outer, &output);
         flow_result(VisitMut::visit(&mut having, &mut visitor))?;
+        visitor.input_columns_first = true;
         flow_result(VisitMut::visit(&mut group_by, &mut visitor))?;
         select.having = having;
         select.group_by = group_by;
@@ -481,6 +482,15 @@ impl Binder<'_> {
                 };
                 (qualifier, alias.as_ref(), names, is_cte)
             }
+            TableFactor::Table {
+                args: Some(_),
+                alias,
+                ..
+            }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::TableFunction { alias, .. } => {
+                (Vec::new(), alias.as_ref(), Vec::new(), false)
+            }
             TableFactor::Derived {
                 subquery, alias, ..
             } => (
@@ -563,6 +573,7 @@ impl Binder<'_> {
             scope,
             outer,
             aliases,
+            input_columns_first: false,
             nested: 0,
         }
     }
@@ -574,6 +585,7 @@ struct References<'a> {
     scope: &'a Scope,
     outer: &'a [&'a Scope],
     aliases: &'a [Ident],
+    input_columns_first: bool,
     nested: usize,
 }
 
@@ -620,6 +632,13 @@ impl References<'_> {
             }
             _ => return Ok(()),
         };
+        if qualifier.is_empty()
+            && self.input_columns_first
+            && let Some(column) = self.scope.column(qualifier, name)?
+        {
+            *expr = column.expr.clone();
+            return Ok(());
+        }
         if qualifier.is_empty()
             && let Some(alias) = unique(
                 self.aliases.iter().filter(|alias| matches(name, alias)),

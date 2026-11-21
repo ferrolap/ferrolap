@@ -635,3 +635,104 @@ async fn select_reports_memory_pool_exhaustion() {
         1
     );
 }
+
+#[tokio::test]
+async fn group_by_prefers_input_columns_and_falls_back_to_projection_aliases() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE db").await.unwrap();
+    session.execute_sql("USE db").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE t (A BIGINT NOT NULL, B BIGINT NOT NULL)")
+        .await
+        .unwrap();
+    let db = engine.database("db").await.unwrap();
+    let table = engine
+        .catalog
+        .table_by_name(db.id, "t")
+        .await
+        .unwrap()
+        .unwrap();
+    let handle = engine.format.open(&table, engine.objects.clone()).unwrap();
+    let options = WriteOptions {
+        expected_schema_version: table.schema_version,
+        source: WriteSource::Insert,
+        memory_quota: None,
+        deadline: None,
+    };
+    let mut writer = handle.writer(TxnId(100), options).await.unwrap();
+    let data = RecordBatch::try_from_iter([
+        (
+            "A",
+            Arc::new(arrow::array::Int64Array::from(vec![1, 1, 3])) as _,
+        ),
+        (
+            "B",
+            Arc::new(arrow::array::Int64Array::from(vec![4, 5, 6])) as _,
+        ),
+    ])
+    .unwrap();
+    writer.write(data).await.unwrap();
+    let pending = writer.finish().await.unwrap();
+    assert!(matches!(
+        engine
+            .committer
+            .commit(table.id, pending, CommitExtras::default())
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(_)
+    ));
+
+    for (sql, expected) in [
+        ("SELECT COUNT(*) AS a FROM t GROUP BY a ORDER BY a", [1, 2]),
+        ("SELECT A+1 AS grp FROM t GROUP BY GRP ORDER BY grp", [2, 4]),
+    ] {
+        let QueryOutput::Rows { mut stream, .. } = session.execute_sql(sql).await.unwrap() else {
+            panic!("expected grouped rows");
+        };
+        let mut values = Vec::new();
+        while let Some(result) = stream.next().await {
+            let result = result.unwrap();
+            values.extend_from_slice(
+                result
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .unwrap()
+                    .values(),
+            );
+        }
+        assert_eq!(values, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn select_binds_table_function_alias_and_explicit_column_alias() {
+    let engine = Engine::open();
+    let result = batch(
+        engine
+            .execute_sql("SELECT NUMBERS.N FROM generate_series(1, 3) AS numbers(n)")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(result.schema().field(0).name(), "N");
+    assert_eq!(result.num_rows(), 3);
+}
+
+#[tokio::test]
+async fn unconsumed_select_results_hold_shared_memory_until_dropped() {
+    let mut engine = Engine::open();
+    engine.executor = DataFusionExecutor::with_memory_limit(96 * 1024);
+    let sql = "SELECT n FROM generate_series(1, 8192) AS numbers(n)";
+    let first = engine.execute_sql(sql).await.unwrap();
+    let error = engine.execute_sql(sql).await.err().unwrap();
+    assert_eq!(error.kind(), &ErrorKind::ResourceExhausted, "{error}");
+    drop(first);
+    assert_eq!(
+        batch(engine.execute_sql(sql).await.unwrap())
+            .await
+            .num_rows(),
+        8192
+    );
+}

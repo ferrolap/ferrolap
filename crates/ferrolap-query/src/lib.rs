@@ -21,7 +21,8 @@ use datafusion::sql::parser::Statement as DfStatement;
 use ferrolap_catalog::{CatalogStore, MetaStore};
 use ferrolap_common::{Error, ErrorKind, Result, SchedulingGroupId};
 use ferrolap_storage_api::{SnapshotSet, TableFormat};
-use futures::TryStreamExt;
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use sqlparser::ast::Statement;
 use tokio_util::sync::CancellationToken;
@@ -98,14 +99,15 @@ impl DataFusionExecutor {
     }
 
     /// Bind and execute a read-only SQL statement, collecting its result while
-    /// the caller holds its admission slot and enforces cancellation.
+    /// the caller holds its admission slot and enforces cancellation. The
+    /// returned stream reserves memory for the buffered result until dropped.
     pub async fn execute_sql(
         &self,
         mut statement: Statement,
         mut ctx: QueryContext,
         database: Option<&str>,
         source: QueryCatalog<'_>,
-    ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    ) -> Result<(SchemaRef, BoxStream<'static, Result<RecordBatch>>)> {
         let query = match &mut statement {
             Statement::Query(query) => query,
             Statement::Explain { statement, .. } => match statement.as_mut() {
@@ -146,7 +148,12 @@ impl DataFusionExecutor {
                 .map_err(query_error)?;
             batches.push(batch);
         }
-        Ok((schema, batches))
+        let result = stream::iter(batches).map(move |batch| {
+            // Keep the buffered result charged to the pool for the stream's lifetime.
+            let _reservation = &reservation;
+            Ok(batch)
+        });
+        Ok((schema, result.boxed()))
     }
 }
 
