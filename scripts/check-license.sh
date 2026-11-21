@@ -35,7 +35,10 @@ SSB_QUERY = re.compile(r"q[1-4]\.[1-3]\.sql")
 TPC_LICENSE = re.compile(rb"(?im)^[ \t]*(?:[-#*]+[ \t]*)?TPC END USER LICENSE AGREEMENT\b")
 SQL_START = re.compile(rb"(?im)(?:^|(?<=;))[ \t]*(?:select|with)\b")
 DDL_START = re.compile(rb"(?im)(?:^|(?<=;))[ \t]*create\s+table\b")
+MARKDOWN_FENCE = re.compile(rb"(?m)^ {0,3}(`{3,}(?!`)|~{3,}(?!~))([^\r\n]*)\r?$")
+SQL_FENCE_LANGUAGES = {b"sql", b"mysql", b"postgresql", b"sqlite"}
 SQL_MARKER = re.compile(rb"""--|#|/\*|['"`]""")
+IDENTIFIER = re.compile(rb"[a-zA-Z0-9_]+")
 SQL_QUOTE_END = {
     quote: re.compile(rb"\\[\s\S]|" + quote * 2 + rb"|(" + quote + rb")")
     for quote in (b"'", b'"', b"`")
@@ -94,6 +97,7 @@ def sql_text(data, state):
     # Keep offsets and line breaks so comments cannot join adjacent identifiers.
     sql = bytearray(data)
     offset = 0
+    quote_start = None
     while offset < len(data):
         if state == b"/*":
             end = data.find(b"*/", offset)
@@ -109,12 +113,17 @@ def sql_text(data, state):
                     end = token.end()
                     break
             stop = len(data) if end is None else end
-            quoted = data[offset:stop]
-            sql[offset:stop] = (re.sub(rb"[^\n]", b" ", quoted) if state == b"'"
-                                else quoted.replace(b";", b" "))
+            # Only expose a complete, simple quoted identifier to the schema matcher.
+            if (state != b"'" and quote_start is not None and end is not None
+                    and IDENTIFIER.fullmatch(data[quote_start + 1:end - 1])):
+                sql[quote_start] = data[quote_start]
+            else:
+                start = offset if quote_start is None else quote_start
+                sql[start:stop] = re.sub(rb"[^\n]", b" ", data[start:stop])
             offset = stop
             if end is not None:
                 state = None
+                quote_start = None
         else:
             marker = SQL_MARKER.search(data, offset)
             if marker is None:
@@ -126,8 +135,12 @@ def sql_text(data, state):
                 offset = len(data) if newline == -1 else newline
                 sql[marker.start():offset] = b" " * (offset - marker.start())
                 state = None
-            elif state in (b"/*", b"'"):
+            elif state == b"/*":
                 sql[marker.start():offset] = b" " * (offset - marker.start())
+            else:
+                quote_start = marker.start()
+                # The opening quote can be the last byte of a chunk.
+                sql[quote_start] = ord(" ")
     return bytes(sql), state
 
 
@@ -144,10 +157,36 @@ def text_match(data):
     return None
 
 
-def content_match(stream):
+def markdown_sql(chunk, fence, scan_fence):
+    # Each closed SQL fence ends its own SQL stream, even with an unfinished quote.
+    sections = []
+    start = 0
+    for marker in MARKDOWN_FENCE.finditer(chunk):
+        delimiter, info = marker.groups()
+        info = info.strip()
+        if fence is None:
+            if delimiter.startswith(b"`") and b"`" in info:
+                continue
+            fence = delimiter
+            scan_fence = not info or info.lower().split(None, 1)[0] in SQL_FENCE_LANGUAGES
+            start = marker.end()
+        elif delimiter.startswith(fence) and not info:
+            if scan_fence:
+                sections.extend((chunk[start:marker.start()], None))
+            fence = None
+            scan_fence = False
+    if scan_fence:
+        sections.append(chunk[start:])
+    return sections, fence, scan_fence
+
+
+def content_match(stream, path):
     digest = hashlib.sha256() if UPSTREAM_SHA256 else None
     tail = b""
     state = None
+    markdown = path.suffix.lower() in {".md", ".markdown"}
+    fence = None
+    scan_fence = False
     first_chunk = True
     # Read whole lines so comment delimiters and quoted escapes stay intact.
     while lines := stream.readlines(1024 * 1024):
@@ -160,16 +199,23 @@ def content_match(stream):
         first_chunk = False
         if TPC_LICENSE.search(chunk):
             return "TPC license header"
-        sql, state = sql_text(chunk, state)
-        data = tail + sql
-        if hit := text_match(data):
-            return hit
-        # Keep enough context to match a query signature across chunk boundaries.
-        tail = data[-4096:]
-        if len(data) > 4096:
-            preceding = data[-4097:-4096]
-            # Preserve statement boundaries without treating a cut mid-line as a new line.
-            tail = (preceding if preceding in (b"\n", b";") else b"\0") + tail
+        sections = (chunk,)
+        if markdown:
+            sections, fence, scan_fence = markdown_sql(chunk, fence, scan_fence)
+        for section in sections:
+            if section is None:
+                tail, state = b"", None
+                continue
+            sql, state = sql_text(section, state)
+            data = tail + sql
+            if hit := text_match(data):
+                return hit
+            # Keep enough context to match a query signature across chunk boundaries.
+            tail = data[-4096:]
+            if len(data) > 4096:
+                preceding = data[-4097:-4096]
+                # Preserve statement boundaries without treating a cut mid-line as a new line.
+                tail = (preceding if preceding in (b"\n", b";") else b"\0") + tail
     if digest is not None and (artifact := UPSTREAM_SHA256.get(digest.hexdigest())):
         return f"upstream SHA-256 ({artifact})"
     return None
@@ -209,6 +255,26 @@ def self_test():
         ("query-delimiters-in-quotes-and-comments", "tests/sql/queries.sql",
          "SELECT 'synthetic; --', `watchid`, /* ; */ `isrefresh`;\n",
          None, "ClickBench query column signature"),
+        ("query-columns-in-double-quoted-alias", "tests/sql/queries.sql",
+         'SELECT 1 AS "watchid isrefresh";\n', None, None),
+        ("query-columns-in-backtick-alias", "tests/sql/queries.sql",
+         "SELECT 1 AS `watchid isrefresh`;\n", None, None),
+        ("query-columns-separately-double-quoted", "tests/sql/queries.sql",
+         'SELECT "watchid", "isrefresh";\n', None, "ClickBench query column signature"),
+        ("markdown-sql-after-apostrophe", "docs/design/probe.md",
+         "Ferrolap's notes.\n\n```sql\nSELECT watchid, isrefresh;\n```\n",
+         None, "ClickBench query column signature"),
+        ("markdown-prose-and-non-sql-fence", "docs/design/probe.md",
+         "Select watchid and isrefresh in the editor.\n\n"
+         "```text\nSelect watchid and isrefresh in the editor.\n```\n"
+         "~~~sql\nSELECT 1;\n~~~\n",
+         None, None),
+        ("markdown-sql-fences-have-independent-state", "docs/design/probe.md",
+         "```sql\nSELECT 'unfinished\n```\n\n"
+         "~~~~SQL\nSELECT watchid, isrefresh;\n~~~~\n",
+         None, "ClickBench query column signature"),
+        ("markdown-query-columns-across-fences", "docs/design/probe.md",
+         "```sql\nSELECT watchid\n```\n\n```\nisrefresh\n```\n", None, None),
         ("staged-ddl-signature", "tests/sql/schema.sql",
          synthetic_ddl, ordinary_sql, "ClickBench table definition column signature"),
         ("worktree-query-signature", "tests/sql/queries.sql",
@@ -245,9 +311,9 @@ def self_test():
             print(f"{name}: passed")
 
 
-def index_match(oid):
+def index_match(oid, path):
     with subprocess.Popen(["git", "cat-file", "blob", oid], stdout=subprocess.PIPE) as blob:
-        hit = content_match(blob.stdout)
+        hit = content_match(blob.stdout, path)
         if hit:
             return hit
         if blob.wait():
@@ -288,13 +354,13 @@ for entry in filter(None, entries):
         continue
     hit = path_match(path)
     if not hit:
-        hit = index_match(oid)
+        hit = index_match(oid, path)
     if not hit and stage == "0" and mode.startswith("100"):
         # Also check local edits to tracked regular files without following symlinks.
         try:
             if stat.S_ISREG(worktree_path.lstat().st_mode) and worktree_path == worktree_path.resolve():
                 with worktree_path.open("rb") as stream:
-                    hit = content_match(stream)
+                    hit = content_match(stream, path)
         except FileNotFoundError:
             pass
     if hit:
