@@ -58,14 +58,7 @@ const INSERT_OVERWRITE: (&[&str], &str, &str) =
 pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
     let (_, feature, stage) = match statement {
         Statement::Explain { statement, .. } => return validate_sql(statement),
-        Statement::Query(query) => match query.body.as_ref() {
-            SetExpr::Update(statement)
-            | SetExpr::Delete(statement)
-            | SetExpr::Insert(statement) => {
-                return validate_sql(statement);
-            }
-            _ => return Ok(()),
-        },
+        Statement::Query(query) => return validate_query_body(&query.body),
         Statement::Update(_) => UPDATE,
         Statement::Delete(_) => DELETE,
         Statement::Insert(insert) if insert.overwrite => INSERT_OVERWRITE,
@@ -75,6 +68,16 @@ pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
         _ => return Ok(()),
     };
     Err(unsupported(feature, stage))
+}
+
+fn validate_query_body(body: &SetExpr) -> Result<()> {
+    match body {
+        SetExpr::Query(query) => validate_query_body(&query.body),
+        SetExpr::Update(statement) | SetExpr::Delete(statement) | SetExpr::Insert(statement) => {
+            validate_sql(statement)
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
@@ -919,8 +922,39 @@ mod tests {
     }
 
     #[test]
-    fn with_and_explain_allow_supported_statements() {
+    fn parenthesized_queries_preserve_dml_restrictions() {
+        for dml in [
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "INSERT OVERWRITE t SELECT 1",
+            "INSERT OVERWRITE DIRECTORY 'out' SELECT * FROM c",
+        ] {
+            let plain = parse_statements(dml).unwrap_err();
+            for sql in [
+                format!("({dml})"),
+                format!("(WITH c AS (SELECT 1) {dml})"),
+                format!("((WITH c AS (SELECT 1) {dml}))"),
+                format!("EXPLAIN ({dml})"),
+                format!("EXPLAIN (WITH c AS (SELECT 1) {dml})"),
+                format!("EXPLAIN ANALYZE ((WITH c AS (SELECT 1) {dml}))"),
+            ] {
+                let error = parse_statements(&sql)
+                    .err()
+                    .unwrap_or_else(|| panic!("{sql} should be rejected"));
+                assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}: {error}");
+                assert_eq!(error.message(), plain.message(), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn parentheses_with_and_explain_allow_supported_statements() {
         for sql in [
+            "(SELECT 1)",
+            "((WITH c AS (SELECT 1) SELECT * FROM c))",
+            "(WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c)",
+            "EXPLAIN (SELECT 1)",
+            "EXPLAIN ANALYZE ((SELECT 1))",
             "WITH c AS (SELECT 1) SELECT * FROM c",
             "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c",
             "EXPLAIN SELECT 1",
