@@ -24,6 +24,8 @@ pub struct QueryContext {
     pub group: SchedulingGroupId,
     /// Optional query memory limit in bytes.
     pub memory_limit: Option<usize>,
+    /// Configured process query memory budget as a percentage, before pool sizing.
+    pub memory_limit_percent: Option<u8>,
     /// Optional deadline for the query.
     pub deadline: Option<Instant>,
     /// Cancellation token for the query.

@@ -9,14 +9,19 @@ repository.workspace = true
 description = "Session facade. Implements QueryBackend and owns the executor handle."
 
 [dependencies]
+arrow = { workspace = true }
 async-trait = { workspace = true }
-ferrolap-catalog = { workspace = true }
+ferrolap-catalog = { workspace = true, features = ["mem-store"] }
 ferrolap-common = { workspace = true }
 ferrolap-protocol = { workspace = true }
 ferrolap-query = { workspace = true }
-
-[dev-dependencies]
+ferrolap-sql = { workspace = true }
+ferrolap-storage-api = { workspace = true }
+futures = { workspace = true }
+object_store = { workspace = true }
+sqlparser = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 
 [lints]
 workspace = true

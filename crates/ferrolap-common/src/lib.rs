@@ -10,8 +10,8 @@ mod error;
 mod id;
 
 pub use config::{
-    AuthConfig, AuthUser, Config, HttpConfig, MysqlConfig, PostgresConfig, ServerConfig,
-    StorageBackend, StorageConfig, is_loopback_host, listen_ip, parse_duration,
+    AuthConfig, AuthUser, Config, HttpConfig, MysqlConfig, PostgresConfig, QueryConfig,
+    ServerConfig, StorageBackend, StorageConfig, is_loopback_host, listen_ip, parse_duration,
 };
 pub use error::{AlreadyExistsTarget, Error, ErrorKind, Result};
 pub use id::{

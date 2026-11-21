@@ -6,28 +6,123 @@
 
 #![deny(missing_docs)]
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use arrow::array::{RecordBatch, StringArray, UInt64Array};
 use async_trait::async_trait;
-use ferrolap_catalog::TableMeta;
-use ferrolap_common::{DbId, Error, ErrorKind, Result, TableId};
+use ferrolap_catalog::{
+    CatalogStore, CommitExtras, DatabaseMeta, MemMetaStore, MetaCatalogStore, MetaStore,
+    ReadOptions, TableMeta, table_head_key,
+};
+use ferrolap_common::{
+    Config, DbId, Error, ErrorKind, Result, SchedulingGroupId, TableId, TxnId, parse_duration,
+};
 use ferrolap_protocol::{
     Credential, PreparedInfo, Principal, QueryBackend, QueryOutput, ScalarParam, SessionHandle,
     SessionOptions, StmtId,
 };
-use ferrolap_query::{DataFusionExecutor, QueryExecutor};
+use ferrolap_query::{DataFusionExecutor, QueryContext, QueryExecutor};
+use ferrolap_sql::{ParsedStatement, parse_statements};
+use ferrolap_storage_api::{
+    CommitOp, CommitOutcome, Committer, DdlExecutor, DdlOutcome, MemCommitter, MemEngine,
+    PendingCommit, decode_table_head,
+};
+use object_store::{ObjectStore, memory::InMemory};
+use sqlparser::ast::{KillType, ObjectName, ShowStatementOptions, Statement, Use};
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
 
-/// Session and query-backend facade for the embedded engine scaffold.
+/// Process-local engine with a shared in-memory catalog and table store.
 pub struct Engine {
-    executor: Arc<dyn QueryExecutor>,
+    executor: DataFusionExecutor,
+    catalog: MetaCatalogStore<MemMetaStore>,
+    metadata: Arc<MemMetaStore>,
+    format: MemEngine,
+    committer: MemCommitter,
+    objects: Arc<dyn ObjectStore>,
+    create_max_age: Duration,
+    next_id: AtomicU64,
+    sessions: Mutex<BTreeSet<u64>>,
+    queries: Mutex<BTreeMap<u64, RunningQuery>>,
+    query_slots: Semaphore,
+    queue_timeout: Duration,
+    query_timeout: Duration,
+    memory_limit_percent: u8,
+}
+
+struct RunningQuery {
+    session: u64,
+    group: SchedulingGroupId,
+    start: Instant,
+    memory_bytes: Option<u64>,
+    cancel: CancellationToken,
+}
+
+struct QueryRegistration<'a> {
+    engine: &'a Engine,
+    id: u64,
+    cancel: CancellationToken,
+}
+
+impl Drop for QueryRegistration<'_> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.engine.queries.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// An embedded SQL session with its own current database.
+pub struct EmbeddedSession<'a> {
+    engine: &'a Engine,
+    id: u64,
+    database: Mutex<Option<String>>,
+}
+
+impl Drop for EmbeddedSession<'_> {
+    fn drop(&mut self) {
+        self.engine.sessions.lock().unwrap().remove(&self.id);
+    }
 }
 
 impl Engine {
-    /// Construct the engine with the DataFusion executor scaffold.
+    /// Construct an in-memory engine using the default configuration.
     pub fn open() -> Self {
-        Self {
-            executor: Arc::new(DataFusionExecutor::new()),
+        Self::open_with_config(&Config::default()).expect("valid default engine configuration")
+    }
+
+    /// Construct an in-memory engine with the supplied admission and query limits.
+    pub fn open_with_config(config: &Config) -> Result<Self> {
+        config.validate()?;
+        let concurrency = config.server.max_concurrent_queries;
+        if concurrency > Semaphore::MAX_PERMITS {
+            return Err(Error::invalid_argument(
+                "server.max_concurrent_queries exceeds the semaphore limit",
+            ));
         }
+
+        let metadata = Arc::new(MemMetaStore::new());
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        Ok(Self {
+            executor: DataFusionExecutor::new(),
+            catalog: MetaCatalogStore::new(metadata.clone()),
+            format: MemEngine::column(objects.clone(), metadata.clone()),
+            committer: MemCommitter::new(metadata.clone(), objects.clone()),
+            metadata,
+            objects,
+            create_max_age: parse_duration(&config.storage.orphan_grace_period)? / 2,
+            next_id: AtomicU64::new(1),
+            sessions: Mutex::new(BTreeSet::new()),
+            queries: Mutex::new(BTreeMap::new()),
+            query_slots: Semaphore::new(concurrency),
+            queue_timeout: parse_duration(&config.server.queue_timeout)?,
+            query_timeout: parse_duration(&config.query.query_timeout)?,
+            memory_limit_percent: config.query.memory_limit_percent()?,
+        })
     }
 
     /// Return the configured query executor's name.
@@ -40,13 +135,333 @@ impl Engine {
         TableMeta::duplicate_column(id, db_id, name, Vec::new())
     }
 
-    /// Execute SQL through the embedded facade. Currently returns an unsupported error.
-    pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
-        let _ = sql;
-        Err(Error::unsupported(
-            "SQL execution is not implemented in the phase-0 scaffold",
-        ))
+    /// Open a trusted process-local session. Dropping it removes it from the process list.
+    pub fn open_embedded_session(&self) -> EmbeddedSession<'_> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.sessions.lock().unwrap().insert(id);
+        EmbeddedSession {
+            engine: self,
+            id,
+            database: Mutex::new(None),
+        }
     }
+
+    /// Execute one statement in a fresh embedded session.
+    pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
+        self.open_embedded_session().execute_sql(sql).await
+    }
+
+    // The MVP has no CPU fairness between queries. The semaphore only bounds concurrency.
+    async fn run_query<T, F: Future<Output = Result<T>>>(
+        &self,
+        session: &EmbeddedSession<'_>,
+        run: impl FnOnce(QueryContext) -> F,
+    ) -> Result<T> {
+        let _permit = timeout(self.queue_timeout, self.query_slots.acquire())
+            .await
+            .map_err(|_| Error::new(ErrorKind::Timeout, "query admission timed out"))?
+            .map_err(|_| Error::internal("query admission closed"))?;
+        let start = Instant::now();
+        let deadline = start.checked_add(self.query_timeout).ok_or_else(|| {
+            Error::invalid_argument("query timeout exceeds the supported deadline")
+        })?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let group = SchedulingGroupId::Default;
+        self.queries.lock().unwrap().insert(
+            id,
+            RunningQuery {
+                session: session.id,
+                group,
+                start,
+                // P4 supplies memory accounting when DataFusion runs a plan.
+                memory_bytes: None,
+                cancel: cancel.clone(),
+            },
+        );
+        let _registration = QueryRegistration {
+            engine: self,
+            id,
+            cancel: cancel.clone(),
+        };
+        let ctx = QueryContext {
+            query_id: id,
+            group,
+            memory_limit: None,
+            memory_limit_percent: Some(self.memory_limit_percent),
+            deadline: Some(deadline.into_std()),
+            cancel: cancel.clone(),
+            snapshots: Arc::default(),
+        };
+
+        let execution = async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(Error::new(ErrorKind::Cancelled, "query cancelled")),
+                result = run(ctx) => result,
+            }
+        };
+        tokio::pin!(execution);
+        match timeout_at(deadline, execution.as_mut()).await {
+            Ok(result) => result,
+            Err(_) => {
+                cancel.cancel();
+                Err(Error::new(ErrorKind::Timeout, "query execution timed out"))
+            }
+        }
+    }
+
+    fn kill_query(&self, id: u64) -> Result<QueryOutput> {
+        let queries = self.queries.lock().unwrap();
+        let query = queries
+            .get(&id)
+            .ok_or_else(|| Error::invalid_argument(format!("query {id} is not running")))?;
+        query.cancel.cancel();
+        Ok(command_complete())
+    }
+
+    fn processlist(&self) -> Result<QueryOutput> {
+        let mut sessions = self.sessions.lock().unwrap().clone();
+        let queries = self.queries.lock().unwrap();
+        let mut session_ids = Vec::new();
+        let mut query_ids = Vec::new();
+        let mut groups = Vec::new();
+        let mut states = Vec::new();
+        let mut elapsed_seconds = Vec::new();
+        let mut memory_bytes = Vec::new();
+        for (&id, query) in queries.iter() {
+            sessions.remove(&query.session);
+            session_ids.push(query.session);
+            query_ids.push(Some(id));
+            groups.push(Some(match query.group {
+                SchedulingGroupId::Default => "default",
+                SchedulingGroupId::Background => "background",
+            }));
+            states.push(if query.cancel.is_cancelled() {
+                "Cancelling"
+            } else {
+                "Running"
+            });
+            elapsed_seconds.push(Some(query.start.elapsed().as_secs()));
+            memory_bytes.push(query.memory_bytes);
+        }
+        for id in sessions {
+            session_ids.push(id);
+            query_ids.push(None);
+            groups.push(None);
+            states.push("Idle");
+            elapsed_seconds.push(None);
+            memory_bytes.push(None);
+        }
+        drop(queries);
+        rows(RecordBatch::try_from_iter([
+            ("SessionId", Arc::new(UInt64Array::from(session_ids)) as _),
+            ("QueryId", Arc::new(UInt64Array::from(query_ids)) as _),
+            ("Group", Arc::new(StringArray::from(groups)) as _),
+            ("State", Arc::new(StringArray::from(states)) as _),
+            ("Time", Arc::new(UInt64Array::from(elapsed_seconds)) as _),
+            (
+                "MemoryBytes",
+                Arc::new(UInt64Array::from(memory_bytes)) as _,
+            ),
+        ]))
+    }
+
+    async fn database(&self, name: &str) -> Result<DatabaseMeta> {
+        self.catalog.database_by_name(name).await?.ok_or_else(|| {
+            Error::new(
+                ErrorKind::DatabaseNotFound,
+                format!("database '{name}' not found"),
+            )
+        })
+    }
+
+    async fn truncate(&self, id: TableId, txn: TxnId) -> Result<()> {
+        let not_found = || {
+            Error::new(
+                ErrorKind::TableNotFound,
+                format!("table {} not found", id.0),
+            )
+        };
+        let table = self.catalog.get_table(id).await?.ok_or_else(not_found)?;
+        let raw = self
+            .metadata
+            .get(table_head_key(id).as_slice(), ReadOptions::default())
+            .await
+            .map_err(|error| {
+                Error::internal(format!("could not read table head for TRUNCATE: {error}"))
+            })?
+            .ok_or_else(not_found)?;
+        let head = decode_table_head(&raw)?;
+        let pending = PendingCommit {
+            txn,
+            base_version: head.version,
+            expected_schema_version: table.schema_version,
+            expected_data_epoch: head.data_epoch,
+            op: CommitOp::Truncate,
+            stats: Default::default(),
+        };
+        match self
+            .committer
+            .commit(id, pending, CommitExtras::default())
+            .await?
+        {
+            CommitOutcome::Committed(_) => Ok(()),
+            CommitOutcome::PreconditionFailed { .. } => {
+                Err(Error::conflict("TRUNCATE precondition failed"))
+            }
+        }
+    }
+}
+
+impl EmbeddedSession<'_> {
+    /// Return this process-local session's identifier.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Parse and execute one SQL statement using this session's current database.
+    pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
+        let mut statements = parse_statements(sql)?;
+        if statements.is_empty() {
+            return Err(Error::parse("expected a SQL statement"));
+        }
+        if statements.len() != 1 {
+            return Err(Error::unsupported(
+                "multiple SQL statements per request are not implemented in M2",
+            ));
+        }
+        let statement = statements.pop().unwrap();
+        // Control statements remain available while all query slots are occupied.
+        if let ParsedStatement::Sql(ast) = &statement {
+            match ast.as_ref() {
+                Statement::ShowProcessList { .. } => return self.engine.processlist(),
+                Statement::Kill {
+                    modifier: Some(KillType::Query),
+                    id,
+                } => return self.engine.kill_query(*id),
+                _ => {}
+            }
+        }
+        self.engine
+            .run_query(self, |ctx| self.dispatch(statement, ctx))
+            .await
+    }
+
+    async fn dispatch(&self, statement: ParsedStatement, ctx: QueryContext) -> Result<QueryOutput> {
+        let engine = self.engine;
+        let current = self.database.lock().unwrap().clone();
+        match statement {
+            ParsedStatement::Ddl(ddl) => {
+                let executor = DdlExecutor::new(
+                    &engine.catalog,
+                    engine.metadata.as_ref(),
+                    &engine.format,
+                    engine.objects.clone(),
+                    engine.create_max_age,
+                );
+                if let DdlOutcome::TruncateTarget(Some(id)) =
+                    executor.execute(ddl, current.as_deref()).await?
+                {
+                    engine.truncate(id, TxnId(ctx.query_id)).await?;
+                }
+                Ok(command_complete())
+            }
+            ParsedStatement::Sql(ast) => match *ast {
+                Statement::Use(Use::Object(name)) => {
+                    let name = database_name(&name)?;
+                    engine.database(name).await?;
+                    *self.database.lock().unwrap() = Some(name.to_owned());
+                    Ok(command_complete())
+                }
+                Statement::ShowDatabases {
+                    terse: false,
+                    history: false,
+                    show_options,
+                } if plain_show(&show_options) => names(
+                    "Database",
+                    engine
+                        .catalog
+                        .list_databases()
+                        .await?
+                        .into_iter()
+                        .map(|db| db.name)
+                        .collect(),
+                ),
+                Statement::ShowTables {
+                    terse: false,
+                    history: false,
+                    extended: false,
+                    full: false,
+                    external: false,
+                    show_options,
+                } if plain_show(&show_options) => {
+                    let current = current.ok_or_else(|| {
+                        Error::new(ErrorKind::DatabaseNotFound, "no database selected")
+                    })?;
+                    let db = engine.database(&current).await?;
+                    names(
+                        &format!("Tables_in_{}", db.name),
+                        engine
+                            .catalog
+                            .list_tables(db.id)
+                            .await?
+                            .into_iter()
+                            .map(|table| table.name)
+                            .collect(),
+                    )
+                }
+                Statement::Query(_) | Statement::Explain { .. } => Err(Error::unsupported(
+                    "SELECT and EXPLAIN execution is scheduled for M2 P4",
+                )),
+                Statement::Insert(_) => Err(Error::unsupported(
+                    "INSERT execution is scheduled for M2 P5",
+                )),
+                _ => Err(Error::unsupported(
+                    "statement is not implemented in the M2 session",
+                )),
+            },
+        }
+    }
+}
+
+fn database_name(name: &ObjectName) -> Result<&str> {
+    match name.0.as_slice() {
+        [part] => part.as_ident().map(|ident| ident.value.as_str()),
+        _ => None,
+    }
+    .ok_or_else(|| Error::invalid_argument("expected a single database name"))
+}
+
+fn plain_show(options: &ShowStatementOptions) -> bool {
+    options.show_in.is_none()
+        && options.starts_with.is_none()
+        && options.limit.is_none()
+        && options.limit_from.is_none()
+        && options.filter_position.is_none()
+}
+
+fn command_complete() -> QueryOutput {
+    QueryOutput::Affected {
+        rows: 0,
+        last_insert_id: None,
+        warnings: 0,
+    }
+}
+
+fn names(column: &str, values: Vec<String>) -> Result<QueryOutput> {
+    rows(RecordBatch::try_from_iter([(
+        column,
+        Arc::new(StringArray::from(values)) as _,
+    )]))
+}
+
+fn rows(batch: std::result::Result<RecordBatch, arrow::error::ArrowError>) -> Result<QueryOutput> {
+    let batch = batch.map_err(|error| Error::internal(format!("build SQL result: {error}")))?;
+    Ok(QueryOutput::Rows {
+        schema: batch.schema(),
+        stream: Box::pin(futures::stream::iter([Ok(batch)])),
+    })
 }
 
 #[async_trait]
@@ -67,8 +482,10 @@ impl QueryBackend for Engine {
     }
 
     async fn execute(&self, session: &SessionHandle, sql: &str) -> Result<QueryOutput> {
-        let _ = session;
-        self.execute_sql(sql).await
+        let _ = (session, sql);
+        Err(Error::unsupported(
+            "protocol SQL execution is scheduled for M5",
+        ))
     }
 
     async fn prepare(&self, _session: &SessionHandle, _sql: &str) -> Result<PreparedInfo> {
@@ -92,50 +509,4 @@ impl QueryBackend for Engine {
 }
 
 #[cfg(test)]
-mod tests {
-    use ferrolap_catalog::KeysType;
-    use ferrolap_protocol::{ClientInfo, IdentifierPolicyKind, SqlDialectKind};
-
-    use super::*;
-
-    #[test]
-    fn engine_names_the_datafusion_executor() {
-        let engine = Engine::open();
-        assert_eq!(engine.executor_name(), DataFusionExecutor::NAME);
-        let table = Engine::duplicate_column_table(TableId(1), DbId(8), "T");
-        assert_eq!(table.db_id, DbId(8));
-        assert_eq!(table.name, "T");
-        assert_eq!(table.keys_type, KeysType::DupKeys);
-    }
-
-    #[tokio::test]
-    async fn authenticate_and_open_session_never_succeed() {
-        let engine = Engine::open();
-        let cred = Credential {
-            user: "root".to_owned(),
-            password: String::new(),
-            database: None,
-        };
-        let auth = engine.authenticate(&cred).await;
-        assert!(auth.is_err());
-        assert_eq!(auth.unwrap_err().kind(), &ErrorKind::AccessDenied);
-        let opened = engine
-            .open_session(
-                Principal {
-                    user: "root".to_owned(),
-                },
-                SessionOptions {
-                    dialect: SqlDialectKind::MySql,
-                    ident_policy: IdentifierPolicyKind::MySql,
-                    client: ClientInfo {
-                        user: "root".to_owned(),
-                        host: "127.0.0.1".to_owned(),
-                    },
-                    initial_db: None,
-                },
-            )
-            .await;
-        assert!(opened.is_err());
-        assert_eq!(opened.unwrap_err().kind(), &ErrorKind::Unsupported);
-    }
-}
+mod tests;

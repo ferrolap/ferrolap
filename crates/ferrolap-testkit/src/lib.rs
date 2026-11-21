@@ -15,6 +15,11 @@ pub fn open_engine() -> Engine {
     Engine::open()
 }
 
+/// Open a process-local SQL session on an embedded engine.
+pub fn open_session(engine: &Engine) -> ferrolap_session::EmbeddedSession<'_> {
+    engine.open_embedded_session()
+}
+
 /// Return the path for test inputs generated at runtime.
 pub fn runtime_generated_dir(workspace_root: impl AsRef<Path>) -> PathBuf {
     workspace_root.as_ref().join("tests").join("generated")
@@ -43,5 +48,12 @@ mod tests {
         let dir = runtime_generated_dir(&root);
         assert!(dir.ends_with("tests/generated"));
         assert_eq!(open_engine().executor_name(), "datafusion");
+    }
+    #[test]
+    fn embedded_sessions_have_distinct_ids() {
+        let engine = open_engine();
+        let first = open_session(&engine);
+        let second = open_session(&engine);
+        assert_ne!(first.id(), second.id());
     }
 }
