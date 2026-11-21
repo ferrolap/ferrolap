@@ -1,18 +1,29 @@
-//! Query execution seam.
-//!
-//! Design: `docs/design/query-engine.md` §7.7 and `docs/design/phase1-standalone-mvp.md` §3.5.
-//! `DataFusionExecutor` is the only phase-0 implementation. It is not wired to
-//! run plans yet. DataFusion is a direct dependency of this crate only.
+//! DataFusion query planning and execution over statement-bound snapshots.
 
 #![deny(missing_docs)]
+
+mod catalog;
+mod identifiers;
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use ferrolap_common::{Error, Result, SchedulingGroupId};
-use ferrolap_storage_api::SnapshotSet;
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::DataFusionError;
+use datafusion::common::error::SchemaError;
+use datafusion::execution::memory_pool::{FairSpillPool, MemoryConsumer};
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, execute_stream};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::sql::parser::Statement as DfStatement;
+use ferrolap_catalog::{CatalogStore, MetaStore};
+use ferrolap_common::{Error, ErrorKind, Result, SchedulingGroupId};
+use ferrolap_storage_api::{SnapshotSet, TableFormat};
+use futures::TryStreamExt;
+use object_store::ObjectStore;
+use sqlparser::ast::Statement;
 use tokio_util::sync::CancellationToken;
 
 /// Statement execution context supplied to the query executor.
@@ -44,22 +55,111 @@ pub trait QueryExecutor: Send + Sync {
     async fn execute(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        ctx: QueryContext,
+        _ctx: QueryContext,
     ) -> Result<SendableRecordBatchStream>;
 }
 
-/// DataFusion executor scaffold. Query execution currently returns an unsupported error.
-#[derive(Debug, Default)]
-pub struct DataFusionExecutor;
+/// DataFusion executor with a memory pool shared by its statements.
+#[derive(Debug)]
+pub struct DataFusionExecutor {
+    runtime: Arc<RuntimeEnv>,
+}
+
+impl Default for DataFusionExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl DataFusionExecutor {
     /// Name reported by the DataFusion executor.
     pub const NAME: &'static str = "datafusion";
 
-    /// Construct the executor scaffold.
+    /// Construct an executor using the default 70% query memory budget.
     pub fn new() -> Self {
-        Self
+        Self::with_memory_percent(70)
     }
+
+    /// Size the query pool as a percentage of the detected system memory.
+    pub fn with_memory_percent(percent: u8) -> Self {
+        let bytes = system_memory_bytes() as u128 * u128::from(percent) / 100;
+        Self::with_memory_limit(usize::try_from(bytes).unwrap_or(usize::MAX))
+    }
+
+    /// Construct an executor with the given shared memory budget in bytes.
+    pub fn with_memory_limit(bytes: usize) -> Self {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(bytes.max(1))))
+            .build()
+            .expect("valid DataFusion runtime");
+        Self {
+            runtime: Arc::new(runtime),
+        }
+    }
+
+    /// Bind and execute a read-only SQL statement, collecting its result while
+    /// the caller holds its admission slot and enforces cancellation.
+    pub async fn execute_sql(
+        &self,
+        mut statement: Statement,
+        mut ctx: QueryContext,
+        database: Option<&str>,
+        source: QueryCatalog<'_>,
+    ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+        let query = match &mut statement {
+            Statement::Query(query) => query,
+            Statement::Explain { statement, .. } => match statement.as_mut() {
+                Statement::Query(query) => query,
+                _ => return Err(Error::unsupported("EXPLAIN supports SELECT in M2")),
+            },
+            _ => return Err(Error::unsupported("expected SELECT or EXPLAIN")),
+        };
+        identifiers::check_read_only(query)?;
+        let references = identifiers::resolve_tables(query)?;
+
+        let mut config = SessionConfig::new()
+            .with_create_default_catalog_and_schema(false)
+            .with_default_catalog_and_schema("ferrolap", database.unwrap_or(""));
+        config.options_mut().sql_parser.enable_ident_normalization = false;
+        let session = SessionContext::new_with_config_rt(config, self.runtime.clone());
+        let (schemas, snapshots) =
+            catalog::bind_tables(&session, database, source, references).await?;
+        ctx.snapshots = Arc::new(snapshots);
+        identifiers::rewrite(query, database, &schemas)?;
+        let state = session.state();
+        let logical = state
+            .statement_to_plan(DfStatement::Statement(Box::new(statement)))
+            .await
+            .map_err(query_error)?;
+        let physical = state
+            .create_physical_plan(&logical)
+            .await
+            .map_err(query_error)?;
+        let mut stream = self.execute(physical, ctx).await?;
+        let schema = stream.schema();
+        let reservation =
+            MemoryConsumer::new("embedded query result").register(&self.runtime.memory_pool);
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(query_error)? {
+            reservation
+                .try_grow(batch.get_array_memory_size())
+                .map_err(query_error)?;
+            batches.push(batch);
+        }
+        Ok((schema, batches))
+    }
+}
+
+/// In-process catalog, metadata and storage used to bind query snapshots.
+pub struct QueryCatalog<'a> {
+    /// Catalog used for exact name lookup.
+    pub catalog: &'a dyn CatalogStore,
+    /// Metadata store from which table heads are read.
+    pub metadata: &'a dyn MetaStore,
+    /// Format used to open the tables.
+    pub format: &'a dyn TableFormat,
+    /// Object store used by this format.
+    pub objects: Arc<dyn ObjectStore>,
 }
 
 #[async_trait]
@@ -70,13 +170,75 @@ impl QueryExecutor for DataFusionExecutor {
 
     async fn execute(
         &self,
-        _plan: Arc<dyn ExecutionPlan>,
-        _ctx: QueryContext,
+        plan: Arc<dyn ExecutionPlan>,
+        ctx: QueryContext,
     ) -> Result<SendableRecordBatchStream> {
-        Err(Error::unsupported(
-            "DataFusionExecutor is not wired in the phase-0 scaffold",
-        ))
+        use datafusion::execution::TaskContext;
+        if ctx.cancel.is_cancelled() {
+            return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
+        }
+        let task = TaskContext::default().with_runtime(self.runtime.clone());
+        execute_stream(plan, Arc::new(task)).map_err(query_error)
     }
+}
+
+fn query_error(error: DataFusionError) -> Error {
+    let kind = match error.find_root() {
+        DataFusionError::ResourcesExhausted(_) => ErrorKind::ResourceExhausted,
+        DataFusionError::NotImplemented(_) => ErrorKind::Unsupported,
+        DataFusionError::SchemaError(schema, ..)
+            if matches!(schema.as_ref(), SchemaError::AmbiguousReference { .. }) =>
+        {
+            ErrorKind::AmbiguousColumn
+        }
+        DataFusionError::SchemaError(..) => ErrorKind::ColumnNotFound,
+        DataFusionError::Plan(_) => ErrorKind::InvalidArgument,
+        DataFusionError::External(source) => {
+            if let Some(error) = source.downcast_ref::<Error>() {
+                return error.clone();
+            }
+            ErrorKind::Internal
+        }
+        _ => ErrorKind::Internal,
+    };
+    Error::new(kind, error.to_string())
+}
+
+fn system_memory_bytes() -> usize {
+    // Linux reports KiB in /proc/meminfo. Respect the process's cgroup v2 ceiling
+    // when both the hierarchy and the ceiling are available.
+    let physical = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|info| {
+            info.lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))?
+                .split_whitespace()
+                .next()?
+                .parse::<usize>()
+                .ok()
+        })
+        .map(|kib| kib.saturating_mul(1024));
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|info| {
+            let path = info.lines().find_map(|line| line.strip_prefix("0::"))?;
+            let dir = std::path::Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+            dir.ancestors()
+                .take_while(|dir| dir.starts_with("/sys/fs/cgroup"))
+                .filter_map(|dir| {
+                    std::fs::read_to_string(dir.join("memory.max"))
+                        .ok()?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .min()
+        });
+    physical
+        .into_iter()
+        .chain(cgroup)
+        .min()
+        .unwrap_or(1024 * 1024 * 1024)
 }
 
 #[cfg(test)]
@@ -86,6 +248,5 @@ mod tests {
     #[test]
     fn executor_name_is_datafusion() {
         assert_eq!(DataFusionExecutor::new().name(), "datafusion");
-        let _ = SnapshotSet::default();
     }
 }

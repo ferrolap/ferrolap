@@ -61,9 +61,9 @@ ferrolap-server = { path = "crates/ferrolap-server" }
 ferrolap-testkit = { path = "crates/ferrolap-testkit" }
 
 # Versions locked by docs/design/phase1-standalone-mvp.md §4.2 (verified 2026-11-13).
-# Crates reference a dependency only when a stub uses it. Reserved entries below are
-# not referenced, so they do not enter Cargo.lock.
-datafusion = { version = "=55.2.0", default-features = false }
+# A workspace dependency enters Cargo.lock once a crate actually uses it (or one of its features).
+# Reserved unused entries (for example opensrv-mysql until the MySQL server is wired) stay out of the lockfile.
+datafusion = { version = "=55.2.0", default-features = false, features = ["sql"] }
 arrow = { version = "=59.3.2" }
 parquet = { version = "=59.3.2" }
 sqlparser = { version = "=0.62.0", default-features = false, features = ["std", "visitor"] }
