@@ -33,8 +33,13 @@ TPCHGEN_ANSWER = re.compile(r"answers(?:_[a-z0-9_]+)?\.rs")
 TPCH_QUERY = re.compile(r"q(?:[1-9]|1[0-9]|2[0-2])\.(?:sql|slt)")
 SSB_QUERY = re.compile(r"q[1-4]\.[1-3]\.sql")
 TPC_LICENSE = re.compile(rb"(?im)^[ \t]*(?:[-#*]+[ \t]*)?TPC END USER LICENSE AGREEMENT\b")
-SQL_START = re.compile(rb"(?im)^[ \t]*(?:select|with)\b")
-DDL_START = re.compile(rb"(?im)^[ \t]*create\s+table\b")
+SQL_START = re.compile(rb"(?im)(?:^|(?<=;))[ \t]*(?:select|with)\b")
+DDL_START = re.compile(rb"(?im)(?:^|(?<=;))[ \t]*create\s+table\b")
+SQL_MARKER = re.compile(rb"""--|#|/\*|['"`]""")
+SQL_QUOTE_END = {
+    quote: re.compile(rb"\\[\s\S]|" + quote * 2 + rb"|(" + quote + rb")")
+    for quote in (b"'", b'"', b"`")
+}
 DATA_HEADER = re.compile(
     rb'[\w"]+(?P<separator>[,\t|])[\w"]+(?:(?P=separator)[\w"]+)*(?P=separator)?\r?\n'
 )
@@ -60,6 +65,10 @@ def path_match(path):
         return "upstream query filename"
     if "clickbench" in parents and name == "create.sql":
         return "ClickBench table definition path"
+    if "clickbench" in parents and name == "benchmark.sh":
+        return "ClickBench benchmark script path"
+    if path.parent.name.lower() == "q_and_a" and name == "queries.rs":
+        return "tpchgen query template path"
     if path.parent.name.lower() == "q_and_a" and TPCHGEN_ANSWER.fullmatch(name):
         return "tpchgen reference output path"
     if name.startswith("clickbench") and path.suffix.lower() == ".slt":
@@ -81,16 +90,55 @@ def matching_schema(data):
     return None
 
 
+def sql_text(data, state):
+    # Keep offsets and line breaks so comments cannot join adjacent identifiers.
+    sql = bytearray(data)
+    offset = 0
+    while offset < len(data):
+        if state == b"/*":
+            end = data.find(b"*/", offset)
+            stop = len(data) if end == -1 else end + 2
+            sql[offset:stop] = re.sub(rb"[^\n]", b" ", data[offset:stop])
+            offset = stop
+            if end != -1:
+                state = None
+        elif state is not None:
+            end = None
+            for token in SQL_QUOTE_END[state].finditer(data, offset):
+                if token[1]:
+                    end = token.end()
+                    break
+            stop = len(data) if end is None else end
+            quoted = data[offset:stop]
+            sql[offset:stop] = (re.sub(rb"[^\n]", b" ", quoted) if state == b"'"
+                                else quoted.replace(b";", b" "))
+            offset = stop
+            if end is not None:
+                state = None
+        else:
+            marker = SQL_MARKER.search(data, offset)
+            if marker is None:
+                break
+            offset = marker.end()
+            state = marker[0]
+            if state in (b"--", b"#"):
+                newline = data.find(b"\n", offset)
+                offset = len(data) if newline == -1 else newline
+                sql[marker.start():offset] = b" " * (offset - marker.start())
+                state = None
+            elif state in (b"/*", b"'"):
+                sql[marker.start():offset] = b" " * (offset - marker.start())
+    return bytes(sql), state
+
+
 def text_match(data):
-    if TPC_LICENSE.search(data):
-        return "TPC license header"
     for start in SQL_START.finditer(data):
-        snippet = data[start.end():start.end() + 2048]
+        snippet = data[start.end():start.end() + 2048].split(b";", 1)[0]
         if benchmark := matching_schema(snippet):
             return f"{benchmark} query column signature"
     # TPC-H and SSB permit self-authored DDL. ClickBench DDL carries its own signature.
     for start in DDL_START.finditer(data):
-        snippet = data[start.end():start.end() + 2048]
+        snippet = data[start.end():start.end() + 2048].split(b";", 1)[0]
         if matching_schema(snippet) == "ClickBench":
             return "ClickBench table definition column signature"
     return None
@@ -99,17 +147,29 @@ def text_match(data):
 def content_match(stream):
     digest = hashlib.sha256() if UPSTREAM_SHA256 else None
     tail = b""
-    while chunk := stream.read(1024 * 1024):
-        if not tail and (header := DATA_HEADER.match(chunk)):
+    state = None
+    first_chunk = True
+    # Read whole lines so comment delimiters and quoted escapes stay intact.
+    while lines := stream.readlines(1024 * 1024):
+        chunk = b"".join(lines)
+        if first_chunk and (header := DATA_HEADER.match(chunk)):
             if benchmark := matching_schema(header[0]):
                 return f"{benchmark} dataset header"
         if digest is not None:
             digest.update(chunk)
-        data = tail + chunk
+        first_chunk = False
+        if TPC_LICENSE.search(chunk):
+            return "TPC license header"
+        sql, state = sql_text(chunk, state)
+        data = tail + sql
         if hit := text_match(data):
             return hit
         # Keep enough context to match a query signature across chunk boundaries.
         tail = data[-4096:]
+        if len(data) > 4096:
+            preceding = data[-4097:-4096]
+            # Preserve statement boundaries without treating a cut mid-line as a new line.
+            tail = (preceding if preceding in (b"\n", b";") else b"\0") + tail
     if digest is not None and (artifact := UPSTREAM_SHA256.get(digest.hexdigest())):
         return f"upstream SHA-256 ({artifact})"
     return None
@@ -123,11 +183,32 @@ def self_test():
          "// synthetic placeholder\n", None, "tpchgen reference output path"),
         ("tpchgen-answer-sibling", "q_and_a/answers_sf10.rs",
          "// synthetic placeholder\n", None, "tpchgen reference output path"),
+        ("tpchgen-query-path", "vendor/tpchgen/src/q_and_a/queries.rs",
+         "// synthetic placeholder\n", None, "tpchgen query template path"),
         ("clickbench-create-path", "vendor/ClickBench/doris/create.sql",
          "CREATE TABLE local_probe (id INT);\n", None, "ClickBench table definition path"),
         ("clickbench-queries-path", "benchmarks/clickbench/queries.sql",
          ordinary_sql, None, "upstream query filename"),
+        ("clickbench-benchmark-path", "vendor/ClickBench/doris/benchmark.sh",
+         "# synthetic placeholder\n", None, "ClickBench benchmark script path"),
         ("ordinary-queries", "tests/sql/queries.sql", ordinary_sql, None, None),
+        ("query-columns-across-statements", "tests/sql/queries.sql",
+         "SELECT watchid; SELECT isrefresh;\n", None, None),
+        ("query-columns-in-line-comment", "tests/sql/queries.sql",
+         ordinary_sql + "-- watchid, isrefresh\n", None, None),
+        ("query-columns-in-inline-comment", "tests/sql/queries.sql",
+         "SELECT watchid -- isrefresh\n;\n", None, None),
+        ("query-columns-in-block-comment", "tests/sql/queries.sql",
+         "SELECT watchid /*\nisrefresh\n*/;\n", None, None),
+        ("ddl-columns-across-statements", "tests/sql/schema.sql",
+         "CREATE TABLE local_probe (watchid INT); CREATE TABLE other_probe (isrefresh INT);\n",
+         None, None),
+        ("ddl-columns-in-comments", "tests/sql/schema.sql",
+         "CREATE TABLE local_probe (\n  id INT -- watchid\n  /* isrefresh */\n);\n",
+         None, None),
+        ("query-delimiters-in-quotes-and-comments", "tests/sql/queries.sql",
+         "SELECT 'synthetic; --', `watchid`, /* ; */ `isrefresh`;\n",
+         None, "ClickBench query column signature"),
         ("staged-ddl-signature", "tests/sql/schema.sql",
          synthetic_ddl, ordinary_sql, "ClickBench table definition column signature"),
         ("worktree-query-signature", "tests/sql/queries.sql",
