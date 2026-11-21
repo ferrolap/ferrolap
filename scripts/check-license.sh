@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # Benchmark license guard for local and project-manager checks.
 # Keep it out of CI until CI is approved.
+# Requires Python 3.9+ (Path.is_relative_to). Run with --self-test for synthetic cases.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-python3 - <<'PY'
+python3 - "$@" <<'PY'
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 
 # P9: add verified upstream SHA-256 digests at benchmark version freeze.
 # Keys are lowercase hex digests, values identify the upstream artifacts.
@@ -26,10 +29,12 @@ TABLE_EXPORT = re.compile(rf"(?:{TABLE_NAMES})(?:_\d+)?\.(?:parquet|csv|tsv)(?:\
 ANSWER_FILE = re.compile(
     r"(?:q?\d+(?:\.\d+)?|answers|results)\.(?:ans|out|result|answer|csv|tsv|txt|json)"
 )
+TPCHGEN_ANSWER = re.compile(r"answers(?:_[a-z0-9_]+)?\.rs")
 TPCH_QUERY = re.compile(r"q(?:[1-9]|1[0-9]|2[0-2])\.(?:sql|slt)")
 SSB_QUERY = re.compile(r"q[1-4]\.[1-3]\.sql")
 TPC_LICENSE = re.compile(rb"(?im)^[ \t]*(?:[-#*]+[ \t]*)?TPC END USER LICENSE AGREEMENT\b")
 SQL_START = re.compile(rb"(?im)^[ \t]*(?:select|with)\b")
+DDL_START = re.compile(rb"(?im)^[ \t]*create\s+table\b")
 DATA_HEADER = re.compile(
     rb'[\w"]+(?P<separator>[,\t|])[\w"]+(?:(?P=separator)[\w"]+)*(?P=separator)?\r?\n'
 )
@@ -48,15 +53,19 @@ QUERY_COLUMNS = (
 def path_match(path):
     name = path.name.lower()
     parents = {part.lower() for part in path.parts[:-1]}
+    benchmark_dirs = {"tpch", "tpc-h", "ssb", "ssb-queries", "clickbench"}
     if DATA_FILE.fullmatch(name):
         return "benchmark dataset filename"
-    if name == "queries.sql" or SSB_QUERY.fullmatch(name):
+    if (name == "queries.sql" and parents & benchmark_dirs) or SSB_QUERY.fullmatch(name):
         return "upstream query filename"
+    if "clickbench" in parents and name == "create.sql":
+        return "ClickBench table definition path"
+    if path.parent.name.lower() == "q_and_a" and TPCHGEN_ANSWER.fullmatch(name):
+        return "tpchgen reference output path"
     if name.startswith("clickbench") and path.suffix.lower() == ".slt":
         return "ClickBench test filename"
     if ("benchmarks" in parents or parents & {"tpch", "tpc-h"}) and TPCH_QUERY.fullmatch(name):
         return "TPC-H query path"
-    benchmark_dirs = {"tpch", "tpc-h", "ssb", "clickbench"}
     in_answer_dir = "benchmarks" in parents and parents & {"answers", "results"}
     if (parents & benchmark_dirs or in_answer_dir) and ANSWER_FILE.fullmatch(name):
         return "benchmark reference output path"
@@ -79,6 +88,11 @@ def text_match(data):
         snippet = data[start.end():start.end() + 2048]
         if benchmark := matching_schema(snippet):
             return f"{benchmark} query column signature"
+    # TPC-H and SSB permit self-authored DDL. ClickBench DDL carries its own signature.
+    for start in DDL_START.finditer(data):
+        snippet = data[start.end():start.end() + 2048]
+        if matching_schema(snippet) == "ClickBench":
+            return "ClickBench table definition column signature"
     return None
 
 
@@ -101,6 +115,55 @@ def content_match(stream):
     return None
 
 
+def self_test():
+    ordinary_sql = "SELECT 1;\n"
+    synthetic_ddl = "CREATE TABLE local_probe (watchid INT, isrefresh INT);\n"
+    cases = (
+        ("tpchgen-answer-sf1", "vendor/tpchgen-4.0.0/src/q_and_a/answers_sf1.rs",
+         "// synthetic placeholder\n", None, "tpchgen reference output path"),
+        ("tpchgen-answer-sibling", "q_and_a/answers_sf10.rs",
+         "// synthetic placeholder\n", None, "tpchgen reference output path"),
+        ("clickbench-create-path", "vendor/ClickBench/doris/create.sql",
+         "CREATE TABLE local_probe (id INT);\n", None, "ClickBench table definition path"),
+        ("clickbench-queries-path", "benchmarks/clickbench/queries.sql",
+         ordinary_sql, None, "upstream query filename"),
+        ("ordinary-queries", "tests/sql/queries.sql", ordinary_sql, None, None),
+        ("staged-ddl-signature", "tests/sql/schema.sql",
+         synthetic_ddl, ordinary_sql, "ClickBench table definition column signature"),
+        ("worktree-query-signature", "tests/sql/queries.sql",
+         ordinary_sql, "SELECT watchid, isrefresh FROM local_probe;\n",
+         "ClickBench query column signature"),
+        ("generated-exclusion", "tests/generated/clickbench/create.sql",
+         synthetic_ddl, None, None),
+        ("ignored-exclusion", "ignored/clickbench/create.sql", synthetic_ddl, None, None),
+        ("cache-exclusion", "cache/clickbench/create.sql", synthetic_ddl, None, None),
+    )
+    with tempfile.TemporaryDirectory(prefix="ferrolap-license-") as temp:
+        for name, path, staged, edited, reason in cases:
+            repo = Path(temp) / name
+            (repo / "scripts").mkdir(parents=True)
+            script = repo / "scripts/check-license.sh"
+            shutil.copyfile("scripts/check-license.sh", script)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / ".gitignore").write_text("/ignored/\n", encoding="utf-8")
+            fixture = repo / path
+            fixture.parent.mkdir(parents=True)
+            fixture.write_text(staged, encoding="utf-8")
+            subprocess.run(["git", "add", "-f", "--", path, "scripts/check-license.sh"],
+                           cwd=repo, check=True)
+            if edited is not None:
+                fixture.write_text(edited, encoding="utf-8")
+            result = subprocess.run(
+                ["bash", str(script)], cwd=repo, capture_output=True, text=True,
+                env={**os.environ, "FERROLAP_BENCH_CACHE": "cache"},
+            )
+            expected = int(reason is not None)
+            if result.returncode != expected or (reason and f"{path!r}: {reason}" not in result.stderr):
+                sys.exit(f"{name}: expected status {expected} ({reason}), got "
+                         f"{result.returncode}\n{result.stdout}{result.stderr}")
+            print(f"{name}: passed")
+
+
 def index_match(oid):
     with subprocess.Popen(["git", "cat-file", "blob", oid], stdout=subprocess.PIPE) as blob:
         hit = content_match(blob.stdout)
@@ -113,6 +176,13 @@ def index_match(oid):
 
 def git(*args):
     return subprocess.check_output(["git", *args])
+
+
+if sys.argv[1:] == ["--self-test"]:
+    self_test()
+    sys.exit(0)
+if sys.argv[1:]:
+    sys.exit("usage: scripts/check-license.sh [--self-test]")
 
 
 cache = Path(os.environ.get("FERROLAP_BENCH_CACHE") or "~/.cache/ferrolap-bench").expanduser()
