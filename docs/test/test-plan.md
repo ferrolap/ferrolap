@@ -24,9 +24,9 @@ last_updated: 2026-11-20
 > - **项目经理 2026-11-13 决策**已关闭原文 G-01–G-17、Q-T01–Q-T04、Q-T06–Q-T12 对应缺口，相关条文按已决定的规范执行，不再写「若采纳」「取决于决策」。
 > - **Wei 2026-11-13 决定**（项目经理转达，Asia/Shanghai）：
 >   1. **CI 与云资源先走完全不花钱的方案。** 在 Wei 另行提供机器或明确批准之前：不要开启任何可能产生费用的 GitHub Actions（**包括每个 PR 的 Linux 托管 runner**）；不要采购或开通云资源；不得打开会超额计费的预算。若要用 CI，只允许不产生账单的做法（例如本地跑，或将来 Wei 提供的自托管 runner）。托管 runner 与云资源一律待批准。此前「当前可开：仅 PR Linux」的口径作废。估算数字保留，只改启用纪律，见 `ci-cost-estimate.md` 与 §5.2、R-09、DEP-05。
->   2. **HSAP（含行存点查）必须做，改为正式能力。** 分阶段验收已定，见 §1.5：阶段 0 验收接口，以及「未实现 PK/UNIQUE 表写入必须报错」（纳入本阶段 0 正式准出，§4.3）；阶段 1 验收 Unique/PK、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE；阶段 2 验收行列混存。后两阶段是既定范围，不纳入阶段 0 准出。更细的接口形态、错误码与用例设计见 Q-T18。
+>   2. **HSAP（含行存点查）必须做，改为正式能力。** 分阶段验收已定，见 §1.5：阶段 0 验收接口，以及「未实现 PK/UNIQUE 表写入必须报错」（纳入本阶段 0 正式准出，§4.3）；阶段 1 验收 Unique/PK、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE；阶段 2 验收行列混存。后两阶段是既定范围，不纳入阶段 0 准出。M2 写入门禁见 §2.10.3（Q-T18）。
 > - **架构师已给出 DEP-06 正式里程碑映射**（项目经理 2026-11-13 转达，Asia/Shanghai），见 §1.5：**接口可测在 M1**（storage-api + MemEngine 替身契约测试）；**用户可见「未实现 PK/UNIQUE 表写入必须报错」在 M2**（SQL / 写入开始处）；**catalog 字段耐久持久化在 M3**（redb，重启后仍在；内存 catalog 字段在 M1 就可读写）；**M4** 在列存生产路径上回归 M2 报错与 M3 持久化。阶段 0 最迟在收口前必须同时满足这几条。**D2 是 HSAP 产品决策编号**（存储设计 §11.1），**不是里程碑**；本映射不挂在 D2 上。DEP-06 改为已落地的映射记录（§6.4），不再作为开放依赖。
-> - 仍开放的验收细节待决项： **Q-T05**（Iceberg，靠近 M9 再补）、**Q-T18**（HSAP 更细的接口形态 / 错误码 / 用例设计，**不是**里程碑分配；阶段 1 Unique/PK 冲突码 `1062` / `23000` 已决，不得当作阶段 0「未实现写入报错」的错误码）；Q-T13–Q-T17 为设计未写清的细节，不在此前批次决策范围内，仍列于 §6.3。
+> - **架构师 2026-11-21 决策**已关闭 Q-T14，并确定 Q-T18 在 M2 的错误码与语句清单（§6.3）。仍开放 Q-T05（Iceberg，靠近 M9 再补）、Q-T13、Q-T15–Q-T17，以及 Q-T18 的阶段 0 接口验收所覆盖的符号与可见性、阶段 1 点查「不得全表扫描」的判定方式。
 > - **v3 入库阻塞项**（已决策的依赖跟踪，不是未决问题）：G-15 许可证相关措辞必须在 v3 入库前恢复；G-07 中 v3 删掉超时配置是回退，架构师须在入库前恢复 `txn_timeout`、`stream_load_max_timeout`（均 30m）及启动检查。均已请架构师处理，见 §6.4。
 >
 > **注意**：`docs/design/phase1-standalone-mvp.md` 现为草案 v5，与 `4a2d2bb` 的 v2 有差异。凡本次已决策的事项，本文以项目经理结论与 glossary / 存储设计 / 基准方案 D8 为准。存储设计现行稿为 r3.15（`docs/design/storage-layer.md`）。HSAP 相关章节见其 §1.2.1、§3.7、§6.7、§10、§11。
@@ -100,11 +100,11 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 **阶段 0（纳入本计划正式准出，不再待定）**
 
 1. **验收接口。** 接口形状以存储 r3.15 §3.7 为准：`EngineKind::Row` / `EngineKind::Hybrid`（此前草案的 `FormatKind` 已更名为 `EngineKind`，不保留两套枚举）；`PointLookup::lookup(keys, snapshot, projection) -> (RecordBatch, found mask)`；`RowStore::apply(txn, upserts, deletes)` 并提供 `point_lookup()`；`TableHandle::point_lookup`。阶段 0 把这些升为正式可测试接口，用替身锁契约，不验收生产点查实现，不验收行列混存实现，不交付生产行存。
-2. **未实现 PK/UNIQUE 表写入必须报错。** 阶段 0 尚未交付 Unique / Primary Key 写入实现时，对未实现的 PK/UNIQUE 表写入必须报错，不得静默丢弃或写成可见数据。错误码与具体语句覆盖以 Q-T18 补齐，本文不编造错误码。已决的 `1062` / `23000` 是实现 Unique/PK 之后（阶段 1）的冲突码，不得当作本条错误码。
+2. **未实现的表写入必须报错。** M2 的 `INSERT ... VALUES` 与 `INSERT ... SELECT` 在写入开始处调用 `ensure_phase0_write`，拒绝时返回 `ErrorKind::Unsupported`（1235 / 42000），不得静默丢弃或写成可见数据。适用表模型和语句边界见 §2.10.3。1062 / 23000 用于阶段 1 Unique/PK 冲突。
 
 以上验收写入阶段 0 总体准出（§4.3）。**架构师已给出 DEP-06 正式里程碑映射**（项目经理 2026-11-13 转达）。只写下列条文，不编造额外指标：
 
-- **接口可测：M1**（storage-api + MemEngine 替身契约测试）。
+- **接口可测：M1**（storage-api + MemEngine 替身契约测试）。验收须覆盖哪些符号及其可见性仍开放（Q-T18，§6.3）。
 - **用户可见「未实现 PK/UNIQUE 表写入必须报错」：M2**（SQL / 写入开始处）。
 - **catalog 字段耐久持久化：M3**（redb，重启后仍在）。内存 catalog 字段在 M1 就可读写。
 - **M4**：在列存生产路径上回归 M2 报错与 M3 持久化。
@@ -180,7 +180,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 - **判定规则**：
   - 正确性（DuckDB 为主）：DuckDB 与 DataFusion 一致 → 作为参考；二者不一致 → `reference_disputed`，人工裁决，不计入门槛。比对规则沿用基准方案 §2.2：有 `ORDER BY` 按序比（并列组内排序）；DECIMAL 精确；DOUBLE 相对误差 ≤ 1e-9 或绝对误差 ≤ 1e-6（取宽者）；字符串去尾部空格；`LIMIT` 且无全序的查询只比行数与可判定部分。
-  - 行为对照（Doris/StarRocks）：每个差异归为三类之一：**一致**；**已知差异**（登记在兼容性差异清单 `docs/reference/` 对应页，注明理由，例如“每条语句独立提交”）；**缺陷**（录入缺陷库）。Doris 与 StarRocks 彼此不一致时，以 MySQL 8.0 语义为第三参照，并在差异清单中写明 Ferrolap 跟随哪一方。
+  - 行为对照（Doris/StarRocks）：每个差异归为三类之一：**一致**；**已知差异**（登记在[兼容性差异清单](../reference/compatibility-differences.md)，注明理由，例如“每条语句独立提交”）；**缺陷**（录入缺陷库）。Doris 与 StarRocks 彼此不一致时，以 MySQL 8.0 语义为第三参照，并在差异清单中写明 Ferrolap 跟随哪一方。
 - **对比语料**：自写 `.slt` 中的查询 + 兼容性语句清单（函数、SHOW、变量、错误路径）；基准查询只在运行时语料上对比，结果文件只记编号。
 - **环境**：Doris/StarRocks 行为对照可用 Docker 单机镜像（不用于性能）；性能对比按基准方案 §3.2 用官方二进制包。
 
@@ -261,11 +261,11 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 | 语法 | 期望 | 里程碑 | 对照 |
 | --- | --- | --- | --- |
-| `CREATE DATABASE [IF NOT EXISTS]`、`DROP DATABASE [IF EXISTS] [FORCE]`、`USE` | ✅ | M2 | Doris/StarRocks |
-| `CREATE TABLE [IF NOT EXISTS]` + `DUPLICATE KEY`（可省略，默认前 1~3 列）+ `DISTRIBUTED BY HASH(...) BUCKETS n`（可省略：RANDOM、BUCKETS = CPU 核数）+ `PROPERTIES("orientation"="column")` + 列 `COMMENT` | ✅ | M2 | Doris/StarRocks（`SHOW CREATE TABLE` 输出对照） |
-| HSAP 接口（`EngineKind::Row` / `Hybrid`、`PointLookup`、`RowStore`、`TableHandle::point_lookup`） | ✅ 接口可测（storage-api + MemEngine 替身契约测试；形态见存储 r3.15 §3.7；更细形态见 Q-T18） | M1；M4 在列存生产路径回归相关契约 | 存储 r3.15 §3.7；§1.5 |
+| `CREATE DATABASE [IF NOT EXISTS]`、`DROP DATABASE [IF EXISTS] [FORCE]`、`USE` | ✅ 空库直接删除；非空库无 `FORCE` 在首批写入前拒绝（1105 / HY000），带 `FORCE` 逐表删除后再删库；不存在且带 `IF EXISTS` 时成功 | M2 | [元数据 §3.8](../design/metadata.md#38-drop-的级联清理回答接入-m7)；Q-T14 |
+| `CREATE TABLE [IF NOT EXISTS]` + `DUPLICATE KEY`（无 KEY 子句时取定义顺序的前 `min(3, 列数)` 列）+ `DISTRIBUTED BY HASH(...) BUCKETS n`（可省略：RANDOM、BUCKETS = CPU 核数）+ `PROPERTIES("orientation"="column")` + 列 `COMMENT` | ✅ | M2 | [MVP §7.1](../design/phase1-standalone-mvp.md#71-sql-子集) 键列规则；Doris/StarRocks（`SHOW CREATE TABLE` 输出对照） |
+| HSAP 接口（`EngineKind::Row` / `Hybrid`、`PointLookup`、`RowStore`、`TableHandle::point_lookup`） | ✅ 接口可测（storage-api + MemEngine 替身契约测试；形态见存储 r3.15 §3.7） | M1；M4 在列存生产路径回归相关契约 | 存储 r3.15 §3.7；§1.5 |
 | catalog 字段（HSAP 相关） | ✅ 内存 catalog 字段在 M1 可读写；耐久持久化在 M3（redb，重启后仍在）；M4 在列存生产路径回归 | M1（内存）/ M3（耐久）/ M4（回归） | §1.5 |
-| 未实现 PK/UNIQUE 表写入 | ✅ 必须报错（SQL / 写入开始处；不得静默成功或写成可见数据）。具体错误码与语句清单见 Q-T18；**不要**使用阶段 1 冲突码 `1062` / `23000` | M2；M4 在列存生产路径回归 | §1.5 |
+| 未实现表模型的写入 | ✅ `INSERT ... VALUES` 与 `INSERT ... SELECT` 在写入开始处复用 `ensure_phase0_write`，拒绝时返回 1235 / 42000 | M2；M4 在列存生产路径回归 | §1.5；Q-T18 |
 | Unique/PK 实现、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE | 阶段 1 既定范围，不纳入阶段 0 准出。实现之后的 Unique/PK 冲突码已定为 `1062` / `23000` | 阶段 1 | 见 §1.5 |
 | 行列混存实现 | 阶段 2 既定范围，不纳入阶段 0 准出 | 阶段 2 | 见 §1.5 |
 | `DROP TABLE [IF EXISTS]`、`TRUNCATE TABLE` | ✅ | M2（内存）/ M4（列存） | 同上 |
@@ -273,11 +273,15 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | `INSERT INTO t [(cols)] VALUES / SELECT` | ✅ | M2 | DuckDB |
 | `INSERT INTO t SELECT * FROM FILES('path'=..., 'format'='parquet\|csv')` | ✅ | M6 | StarRocks `FILES()` |
 | DataFusion `SELECT` 全集（JOIN、聚合、窗口、子查询、CTE）、`EXPLAIN [ANALYZE]` | ✅ | M2 | DuckDB |
-| `AGGREGATE KEY`、`PARTITION BY`、`ALTER TABLE`、`CREATE INDEX`、`CREATE MATERIALIZED VIEW`、`CREATE DYNAMIC TABLE`、`CREATE EXTERNAL CATALOG` | ⛔ `Unsupported`（1235 / 42000），错误信息注明计划阶段。`UNIQUE KEY` / `PRIMARY KEY` **不在本行**：未实现写入按上一行报错验收，不把「建表语法本身一律 Unsupported」当作阶段 0 出口 | M2 | — |
+| `AGGREGATE KEY`、`PARTITION BY`、`ALTER TABLE`、`CREATE INDEX`、`CREATE MATERIALIZED VIEW`、`CREATE DYNAMIC TABLE`、`CREATE EXTERNAL CATALOG` | ⛔ `Unsupported`（1235 / 42000），错误信息注明计划阶段。`UNIQUE KEY` / `PRIMARY KEY` **不在本行**：未实现写入按本节 Q-T18 写入门禁验收，不把「建表语法本身一律 Unsupported」当作阶段 0 出口 | M2 | — |
 | `ALTER TABLE ADD/DROP COLUMN` | ◐ 可选（只改元数据，读旧文件补 NULL） | M7（若做） | Doris/StarRocks |
 | `UPDATE`、`DELETE`、`INSERT OVERWRITE` | ⛔ | M2 | — |
 | `KILL QUERY` | ✅ 取消运行中查询 | M2 会话层 + M5 协议层（G-13 / Q-T11，已请架构师写入 v3） | MySQL |
 | 标识符：库表名大小写敏感、列名/别名不敏感且输出保留定义写法、反引号引用、建表列名大小写不敏感查重 | ✅ | M2 | MySQL `lower_case_table_names=0`；Doris/StarRocks |
+
+**Q-T18 写入门禁**：M2 在写入开始处用目标表的 `TableMeta` 调用现有 `ensure_phase0_write`。仅 `keys_type=DupKeys`、`primary_key` 为空且 `orientation=column` 可写。PK / UNIQUE / 非空 `primary_key` / `orientation=row` 使用现有阶段 1 措辞，`orientation=hybrid` 使用现有阶段 2 措辞。
+
+`CREATE` / `SELECT` / `SHOW` / `DROP` / `TRUNCATE` 不走这道写入门禁。`UPDATE` / `DELETE` / `INSERT OVERWRITE` 在阶段 0 对所有表均返回 `Unsupported`，不计入 M2 门禁语句清单。Stream Load / `FILES()` 仍在 M6，同样调用 `ensure_phase0_write`。`FILES()` 若仅为 `INSERT ... SELECT` 的数据源，M2 SQL 门禁已覆盖目标表；M6 重点验收不走 SQL INSERT 的 Stream Load HTTP 路径。
 
 #### 2.10.4 函数
 
@@ -315,17 +319,19 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | AlreadyExists（表 / 库） | 1050 / 42S01；1007 / HY000 | 重复建表 / 建库 | M5 |
 | AlreadyExists（Label） | 1105 / HY000 | `label '<label>' already used by txn <id> (<state>)`，`retryable=false` | M5（协议映射） |
 | AccessDenied | 1045 / 28000 | 错误密码 | M5 |
-| Unsupported | 1235 / 42000 | §2.10.3 ⛔ 清单 | M5 |
-| 其他 | 1105 / HY000 | 内部错误 | M5 |
+| Unsupported | 1235 / 42000 | §2.10.3 ⛔ 清单；Q-T18 的两种 INSERT 写入门禁 | M2（SQL / 写入入口）/ M5（协议） |
+| 其他（含 Internal） | 1105 / HY000 | 内部错误；非空库无 `FORCE` 的 `DROP DATABASE`（`retryable=false`），文案为 `database '<name>' is not empty; drop the tables first or use FORCE` | M2（Q-T14）/ M5（协议） |
 | Conflict、ResourceExhausted | 1105 / HY000（G-03，已决策） | 提交冲突重试用尽；超过 `max_files_per_table` | M4（存储触发）/ M5（经协议映射） |
-| Unique/PK 冲突（实现 Unique/PK **之后**） | **1062 / 23000**（已决） | 主键 / Unique 键冲突。这是阶段 1 冲突码，**不是**阶段 0「未实现 PK/UNIQUE 表写入必须报错」的错误码；后者仍见 Q-T18，本文不编造 | 阶段 1（不纳入阶段 0 准出） |
+| Unique/PK 冲突（实现 Unique/PK **之后**） | **1062 / 23000**（已决） | 主键 / Unique 键冲突 | 阶段 1（不纳入阶段 0 准出） |
 
 #### 2.10.7 与 Doris / StarRocks 行为对照（重点项）
 
 | 行为 | Doris 4.1.5 | StarRocks 4.1.7 | Ferrolap 期望 | 对照方式 | 里程碑 |
 | --- | --- | --- | --- | --- | --- |
 | 建表 DDL 子集与 `SHOW CREATE TABLE` 输出 | 对照 | 对照 | 接受同一份 DDL；输出格式差异登记 | 结果对比工具 | M2 / M5 |
-| `DUPLICATE KEY` 省略时的默认排序键 | 对照 | 对照 | “前 1~3 列”的具体规则待定（Q-T14） | 同上 | M2 |
+| `DUPLICATE KEY` 省略时的默认排序键 | 对照 | 对照 | 未写任何 KEY 子句时按定义顺序取前 `min(3, 列数)` 列，不跳过非法类型，不补 `NOT NULL`（Q-T14） | 同上 | M2 |
+| `STRING` 作为键列 | 禁止 | `VARCHAR` 别名 | 禁止 | [兼容性差异清单](../reference/compatibility-differences.md) | M2 |
+| 非空库的 `DROP DATABASE` 未指定 `FORCE` | 删表并进入回收站 | 删表并进入回收站 | 拒绝，MVP 无 `RECOVER` | [兼容性差异清单](../reference/compatibility-differences.md) | M2 |
 | `BUCKETS` 省略、RANDOM 分布 | 对照 | 对照 | BUCKETS = CPU 核数 | 同上 | M2 |
 | Stream Load header 子集与响应字段（`TxnId`、`Label`、`Status`、`Message`、`NumberTotalRows`、`NumberLoadedRows`、`NumberFilteredRows`、`LoadBytes`、`LoadTimeMs`） | 对照 | 对照 | 字段名与语义一致 | curl 对照脚本 | M6 |
 | label 重复 | `Label Already Exists` | 对照 | `Label Already Exists` | 同上 | M6 |
@@ -395,10 +401,10 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | F50 | Iceberg 只读外部 Catalog（可选） | M9 | — | S、B | 测开 / 基准 | 验收细节待 Q-T05，靠近 M9 再补 |
 | F51 | 配置拒绝启动：`[postgres] enabled=true`、root 空密码且非回环、宽限期检查失败 | M0（单元校验） | M5（拒绝启动） | U、I | 测开 | PR |
 | F52 | `cargo fuzz`（MySQL 包解析、SQL 解析、Stream Load 解码） | M5 起语料就绪 | M6（Stream Load 解码） | L13 | 测开 | 零费用路径可本地短时试跑以校准时长；托管 / 每日 CI **批准前禁用** |
-| F53 | HSAP 接口可测：storage-api + MemEngine 替身契约测试 | M1 | M4 | U、SC | 测开 | 随 M1 门禁（零费用路径）；更细符号与可见性见 Q-T18 |
+| F53 | HSAP 接口可测：storage-api + MemEngine 替身契约测试 | M1 | M4 | U、SC | 测开 | 随 M1 门禁（零费用路径） |
 | F54 | HSAP 阶段 1：Unique/PK、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE | 阶段 1（不纳入阶段 0 准出） | — | 待阶段 1 计划细化 | — | 不在阶段 0 运行。冲突码已定为 `1062` / `23000` |
 | F55 | HSAP 阶段 2：行列混存 | 阶段 2（不纳入阶段 0 准出） | — | 待阶段 2 计划细化 | — | 不在阶段 0 运行 |
-| F56 | 未实现 PK/UNIQUE 表写入必须报错（SQL / 写入开始处） | M2 | M4 | S、I | 测开 | 用户可见报错在 M2 验收；M4 在列存生产路径回归。具体错误码与语句清单见 Q-T18，不用 `1062` / `23000` |
+| F56 | 未实现 PK/UNIQUE 表写入必须报错（SQL / 写入开始处） | M2 | M4 | S、I | 测开 | 用户可见报错在 M2 验收；M4 在列存生产路径回归。两种 INSERT 的门禁返回 1235 / 42000（§2.10.3，Q-T18） |
 | F57 | HSAP catalog 字段耐久持久化（redb，重启后仍在）；内存 catalog 字段在 M1 可读写 | M3（耐久）；M1（内存读写） | M4 | U、SC、I | 测开 | M4 在列存生产路径回归持久化 |
 
 ---
@@ -469,7 +475,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 1. 里程碑变更在**当前零费用路径**上检查全绿（本地跑，或将来 Wei 提供的自托管 runner）。这对应 MVP v5 §9「每个 PR 能独立合入、CI 全绿」的质量要求，但**不以 GitHub 托管 runner 已经运行为准入前提**。托管 CI（包括每个 PR 的 Linux）在批准前保持关闭。
 2. 本里程碑新增功能的用例已评审（测试经理）并已自动化（测开），自动化率见各里程碑。
 3. 前一里程碑的回归集全绿；无未关闭的 S1。
-4. 本次已决策事项按本文执行；仍开放的待决项（§6.3：Q-T05、Q-T13–Q-T17、Q-T18）不得在无结论的情况下把未写清的细节计入该里程碑准出。Q-T18 不影响 §1.5 已定的阶段 0 验收与 DEP-06 正式里程碑映射本身。v3 入库阻塞项（§6.4）未解除前，不得把未恢复的 v3 草案当作验收依据。
+4. 本次已决策事项按本文执行。仍开放的待决项见 §6.3，未决细节不计入里程碑准出。v3 入库阻塞项（§6.4）未解除前，不得把未恢复的 v3 草案当作验收依据。
 
 **里程碑测试准出（通用条件，各里程碑另有专项标准）**
 
@@ -511,7 +517,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   3. 依赖图检查：`storage-api`、`types`、`catalog`、`protocol` 中无 `datafusion`、`parquet`（存储 r3.15 S0）、无任何具体格式 / 协议 / MetaStore 实现。
   4. `MetaStore` 内存实现通过 `MetaStore` 一致性套件（为 M3 双实现对比打底）。
   5. Snapshot/Manifest JSON 往返与前向兼容单元测试 100% 通过。
-  6. **HSAP 接口可测**（§1.5）：`storage-api` + `MemEngine` 替身契约测试通过。不在此编造额外指标；更细的符号与可见性见 Q-T18。
+  6. **HSAP 接口可测**（§1.5）：`storage-api` + `MemEngine` 替身契约测试通过。验收须覆盖哪些符号及其可见性仍开放（Q-T18，§6.3）。
   7. **内存 catalog 字段可读写**（§1.5）。耐久持久化（redb，重启后仍在）在 M3 验收，不在本里程碑要求重启后仍在。
 - **用例设计思路**：
   - 状态机 / 属性测试：随机提交序列下版本单调、可见集合 = 已提交 Manifest 并集。
@@ -527,19 +533,20 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **专项验收标准**：
   1. 仓库内自写 `.slt` 覆盖 DDL、INSERT、查询、函数、标识符、`Unsupported`，在 `MemEngine` 上**通过率 100%**。
   2. TPC-H 派生 22 条（SF0.01）由测试工具运行时获取并生成 `.slt`（缓存目录，不入库），**22/22 与参考结果一致**；单条 < 1s 仅记录（基准方案 §6.1 M2）。
-  3. 大小写规则用例 100% 通过；§7.1 的 `Unsupported` 语法清单**逐条**返回 `Unsupported` 且错误信息注明计划阶段（9 类语法 + `UPDATE`/`DELETE`/`INSERT OVERWRITE`，100%）。`UNIQUE KEY` / `PRIMARY KEY` **不按本条「一律 Unsupported」验收**；其未实现写入报错见下一条。
+  3. 大小写规则用例 100% 通过；§7.1 的 `Unsupported` 语法清单**逐条**返回 `Unsupported` 且错误信息注明计划阶段（9 类语法 + `UPDATE`/`DELETE`/`INSERT OVERWRITE`，100%）。`UNIQUE KEY` / `PRIMARY KEY` **不按本条「一律 Unsupported」验收**；其未实现写入报错见第 8 条。
   4. 第一批 MySQL 兼容函数 15 组**每组至少 5 条用例**（正常 / NULL / 边界 / 非法参数 / 类型），与 Doris/StarRocks/MySQL 对照的差异全部归类。
   5. DataFusion 上游 `.slt` 子集：导入清单经测试经理评审；通过率基线建立，失败项全部登记（不要求 100%，但不得有未归类失败）。
   6. 许可证守卫在 M2 起生效（因运行时生成 TPC-H `.slt` 从本里程碑开始）：仓库中检出基准查询特征即失败。
   7. 会话层 `KILL QUERY` 能取消运行中查询；`SHOW PROCESSLIST` 在内嵌 / 会话 API 下列出会话与运行中查询（协议层验收在 M5）。
-  8. **用户可见「未实现 PK/UNIQUE 表写入必须报错」**（§1.5）：在 SQL / 写入开始处，对未实现的 PK/UNIQUE 表写入必须报错，不得静默丢弃或写成可见数据。具体错误码与语句清单见 Q-T18，本文不编造；**不要**把已决的阶段 1 冲突码 `1062` / `23000` 当作本条错误码。列存生产路径上的回归在 M4。
+  8. **SQL 写入门禁**（Q-T18）：`INSERT ... VALUES` 与 `INSERT ... SELECT` 在写入开始处复用 `ensure_phase0_write`。不满足 §2.10.3 写入条件时返回 `Unsupported`（1235 / 42000），不得静默成功或写成可见数据。列存生产路径上的回归在 M4。
 - **用例设计思路**：
-  - DDL 等价类：省略 / 显式 `DUPLICATE KEY`；HASH / 省略分布；`BUCKETS` 1、默认、大值、0 与负数（错误）；`IF [NOT] EXISTS` 组合；`DROP DATABASE` 带表 / 不带表 / `FORCE`（语义待定，Q-T14）。
+  - DDL 等价类（Q-T14）：无 KEY 子句时覆盖 1、2、3 和多于 3 列、默认键不补 `NOT NULL`、前缀中有非法类型时整句失败。显式 `DUPLICATE KEY` 覆盖合法前 K 列（含 K>3）、跳列和错序。覆盖键列类型、PK / UNIQUE 不应用默认排序键、PK 非空约束、DECIMAL 精度边界和 M2 不接受 `ORDER BY` 排序键语法（MVP §7.1），断言非法类型返回 1210 / HY000 且包含列名和类型。分布覆盖 HASH / 省略分布、`BUCKETS` 1、默认、大值、0 与负数（错误），以及 `IF [NOT] EXISTS` 组合。
+  - 删库（Q-T14）：空库可删；非空无 `FORCE` 断言 1105 / HY000、指定文案、`retryable=false`，库名与原表仍可见且库未进入 `Dropping`。带 `FORCE` 验证逐表删除后再删库；不存在且带 `IF EXISTS` 时成功。
   - 标识符：库表名大小写敏感（`Db1` vs `db1` 是两个对象）；列名大小写不敏感且输出保留定义写法；反引号含空格/保留字/中文；建表时 `a` 与 `A` 列名冲突必须报错；别名大小写；`USE` 与 `CLIENT_CONNECT_WITH_DB` 的一致性（M5 回归）。
   - 查询：JOIN 类型全覆盖（含 NULL 键）、聚合空输入、窗口帧边界、相关子查询、递归 CTE（若 DataFusion 支持）、`EXPLAIN` / `EXPLAIN ANALYZE` 输出可解析。
   - 准入控制：并发数 = `max_concurrent_queries` 时第 N+1 个排队、超过 `queue_timeout` 报错；`query_timeout` 到期取消；内存超过 `memory_limit` 时报错而非崩溃。
   - 错误路径：语法错误、未知表/列/库、类型不匹配插入、NOT NULL 列插入 NULL。
-  - HSAP（§1.5）：在 SQL / 写入开始处覆盖「未实现 PK/UNIQUE 表写入必须报错」；不得静默成功。语句清单待 Q-T18 补齐，本计划不编造具体语句或阶段 0 错误码。
+  - HSAP（Q-T18）：两种 INSERT 均覆盖可写的列存 Duplicate 空主键表，以及 PK、UNIQUE、非空 `primary_key`、row、hybrid 的拒绝路径。断言返回 1235 / 42000、现有阶段 1 或阶段 2 措辞及无可见写入；另验收 §2.10.3 所列不走门禁的语句。阶段 1 点查「不得全表扫描」的判定不在 M2。
 
 #### M3 MetaStore 持久化
 
@@ -674,7 +681,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **专项验收标准**：
   1. 启动前置检查：前提是否满足由项目经理确认；不满足则 M9 标记“顺延”，本节不执行。
   2. 若启用：SF1 Iceberg 表 22/22 正确（基准方案 §6.1 M9），性能仅记录。
-  3. 其余验收标准（支持的 Catalog 类型、Iceberg 规范版本、schema 演进、分区裁剪、对象存储凭据等）：**靠近 M9 再补**（Q-T05）。Q-T05 与 Q-T18 同属仍开放的验收细节，见 §6.3。
+  3. 其余验收标准（支持的 Catalog 类型、Iceberg 规范版本、schema 演进、分区裁剪、对象存储凭据等）：**靠近 M9 再补**（Q-T05）。见 §6.3。
 - **用例设计思路（待定，前提满足后细化）**：只读语义（任何写入被拒）、快照选择、schema 演进后的读取、删除文件（position/equality delete）是否支持、与内部 catalog 同名对象的解析优先级。
 
 #### 后续阶段的 HSAP 既定范围（不纳入本阶段 0 准出）
@@ -749,7 +756,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | I-14 | CI 平台矩阵与费用门禁 | 平台矩阵（Linux 全量 / macOS 持久性 / Windows 只编译+单元）；**当前默认 E0 零费用路径**；全部托管任务（含每个 PR 的 Linux）待 Wei 批准；`ci-cost-estimate.md` | workflow 拆分且默认关闭所有托管 job；本地 / 自托管脚本与 job 定义可先对齐 | 自托管 runner 只能用 Wei 提供的机器，不得自行开通云资源；不得打开会超额计费的预算；任何可能产生费用的 job 先报项目经理（R-09） |
 | I-15 | 配置拒绝启动 | 三类用例：`[postgres] enabled=true`；root 空密码且监听非回环；宽限期检查不通过。均须明确错误。M0 单元校验，M5 进程级验收 | 配置夹具、启动失败断言（退出码与错误信息） | 宽限期公式与存储 r3.15 的 `gc_clock_skew_margin` 对齐；依赖 DEP-02 恢复超时配置 |
 | I-16 | Manifest 合并、元数据缓存、数据 Compaction 验收套件 | M4：连续 1 万次单行 INSERT 后 Manifest 数 ≤ `max_manifests`；1,000 次提交后查询不再读快照文件；缓存命中与 `[storage.cache]` 配置；须显式装上 `CachedParquetFileReaderFactory`。M6：默认关闭行为与 M4 相同；开启后 1 万次单行 Stream Load 不触发 `max_files_per_table`；`ADMIN COMPACT` / HTTP 与导入、查询并发正确；合并 / Compaction 登记为进行中事务 | 可重复的长序列夹具、指标读取、手动触发客户端 | `max_manifests` 等初始值以存储 r3.15 / 当时配置为准，不要在用例里写死过时默认值 |
-| I-17 | HSAP 阶段 0 验收夹具（按 §1.5 正式映射，不挂 D2） | M1：storage-api + MemEngine 替身契约测试，以及内存 catalog 字段读写。M2：SQL / 写入开始处「未实现 PK/UNIQUE 表写入必须报错」（不得静默成功）。M3：catalog 字段 redb 耐久持久化，重启后仍在。M4：在列存生产路径上回归 M2 报错与 M3 持久化。不编造额外指标；阶段 0 未实现写入的错误码与语句清单见 Q-T18；`1062` / `23000` 只用于阶段 1 Unique/PK 冲突 | 契约测试、SQL / 写入入口报错夹具、redb 重启后读回、列存路径回归 | 当前在 E0 零费用路径执行；不要把阶段 1 冲突码用到阶段 0 未实现写入 |
+| I-17 | HSAP 阶段 0 验收夹具（按 §1.5 正式映射，不挂 D2） | M1：storage-api + MemEngine 替身契约测试，以及内存 catalog 字段读写。M2：SQL / 写入开始处「未实现 PK/UNIQUE 表写入必须报错」（不得静默成功）。M3：catalog 字段 redb 耐久持久化，重启后仍在。M4：在列存生产路径上回归 M2 报错与 M3 持久化。M2 两种 INSERT 的门禁返回 1235 / 42000（§2.10.3，Q-T18）；`1062` / `23000` 只用于阶段 1 Unique/PK 冲突 | 契约测试、SQL / 写入入口报错夹具、redb 重启后读回、列存路径回归 | 当前在 E0 零费用路径执行；不要把阶段 1 冲突码用到阶段 0 未实现写入 |
 
 ### 5.4 与缺陷管理工程师的衔接
 
@@ -796,7 +803,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | Q-T09 | 是否引入 cargo fuzz | **引入** `cargo fuzz`（MySQL 包解析、SQL 解析、Stream Load 解码），先放 Linux 每日短时；纳入费用估算，**批准前不要开** |
 | Q-T12 | 拒绝启动的具体行为与里程碑 | `[postgres] enabled=true` 拒绝启动并给出明确错误；root 空密码且监听非回环时拒绝启动；宽限期检查不通过也拒绝启动。单元级配置校验从 **M0** 做，拒绝启动行为在 ferrolapd 装配后（**M5**）验收 |
 | Wei / CI | 托管 CI 与云资源何时可开 | **先走完全不花钱的方案**（2026-11-13，覆盖此前「当前可开：仅 PR Linux」）。在 Wei 另行提供机器或明确批准之前，不要开启任何可能产生费用的 GitHub Actions（包括每个 PR 的 Linux 托管 runner），不要采购或开通云资源，不得打开会超额计费的预算。当前默认 E0。见 §5.2、R-09、DEP-05 |
-| Wei / HSAP | HSAP（含行存点查）是否可选、验收落在哪一阶段 | **必须做，改为正式能力**。阶段 0：验收接口，以及「未实现 PK/UNIQUE 表写入必须报错」（纳入本阶段 0 正式准出）。阶段 1：Unique/PK、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE。阶段 2：行列混存。后两阶段不纳入阶段 0 准出。更细形态 / 错误码 / 用例见 Q-T18。见 §1.5 |
+| Wei / HSAP | HSAP（含行存点查）是否可选、验收落在哪一阶段 | **必须做，改为正式能力**。阶段 0：验收接口，以及「未实现 PK/UNIQUE 表写入必须报错」（纳入本阶段 0 正式准出）。阶段 1：Unique/PK、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE。阶段 2：行列混存。后两阶段不纳入阶段 0 准出。M2 写入门禁见 §2.10.3（Q-T18）。见 §1.5 |
 | DEP-06 映射 | 阶段 0 HSAP 验收具体落到哪个里程碑 | **架构师已给出正式映射**（项目经理 2026-11-13 转达）。接口可测 **M1**（storage-api + MemEngine 替身契约测试）；用户可见「未实现 PK/UNIQUE 表写入必须报错」**M2**（SQL / 写入开始处）；catalog 字段耐久持久化 **M3**（redb，重启后仍在；内存字段 M1 可读写）；**M4** 在列存生产路径回归 M2 报错与 M3 持久化。阶段 0 最迟在收口前必须同时满足。**D2 是 HSAP 产品决策编号，不是里程碑**，本条不挂在 D2 上。DEP-06 改为已落地的映射记录（§6.4） |
 
 ### 6.2 风险
@@ -818,17 +825,17 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 ### 6.3 仍开放的待决问题
 
-HSAP 的**阶段 0 验收与正式里程碑映射已经定下**（§1.5，DEP-06 已落地），不再作为待决项。仍开放的验收细节待决项是 **Q-T05**（Iceberg）和 **Q-T18**（HSAP 更细的接口形态、阶段 0 未实现写入的错误码与语句清单、用例设计）。Q-T13–Q-T17 不在此前批次决策里，设计仍未写清，继续保留。
+架构师于 2026-11-21 关闭 **Q-T14**（排序键、删除库与 ALTER 规则，见 MVP §7.1、元数据 §3.8），并关闭 **Q-T18 的 M2 部分**（写入门禁错误码与语句清单，见 §2.10.3、§4.4 M2）。HSAP 阶段 0 验收与正式里程碑映射见 §1.5，DEP-06 已落地。下表只跟踪仍开放的细节。
 
 | # | 问题 | 状态 / 建议 | 需谁决定 |
 | --- | --- | --- | --- |
 | Q-T05 | M9 Iceberg 只读的验收标准细节（Catalog 类型、规范版本、delete 文件、schema 演进、分区裁剪、对象存储凭据等） | **仍开放**；靠近 M9 再补 | 项目经理 |
 | Q-T13 | 类型细节：`time_zone` 对 DATETIME 的影响、超长 VARCHAR(n) 插入行为（截断 / 报错）、非法 JSON 是否校验、CHAR 尾部空格语义 | 设计未写，需定后才能写期望 | 架构师、查询负责人 |
-| Q-T14 | DDL 细节：`DUPLICATE KEY` 省略时“前 1~3 列”的确切规则；`DROP DATABASE` 非空库无 `FORCE` 时的行为；删除排序键 / 分布列的 ALTER 是否拒绝 | 建议对齐 Doris/StarRocks 行为并在差异清单记录 | 架构师 |
 | Q-T15 | `changes_between` 请求已被 GC 的版本时的行为 | 建议返回明确错误 | 存储负责人 |
 | Q-T16 | M8 是否要求长稳测试（如 24 小时混合负载）及其机器 | 建议要求；机器沿用基准固定机，费用另报 | 项目经理 |
 | Q-T17 | 测试结果看板 / 追溯表放在哪里（`docs/test/`、CI 构件、对象存储） | 与基准方案“看板后定”一起决定 | 项目经理 |
-| Q-T18 | HSAP 更细的接口形态、错误码与用例设计（例如：阶段 0「验收接口」要覆盖到哪些符号与可见性；**未实现 PK/UNIQUE 表写入**的错误码 / SQLSTATE / 语句清单；阶段 1 点查「不得全表扫描」的判定方式） | **里程碑映射已定**（§1.5），本条只跟踪更细设计，不再跟踪挂到哪个 M。阶段 0 验收本身不再待定。**已决**：实现 Unique/PK 之后（阶段 1）的冲突码为 `1062` / `23000`；这**不是**阶段 0「未实现写入报错」的错误码。后者的具体错误码与语句清单仍待细，本文不编造。建议再补用例 | 架构师；项目经理同步 |
+| Q-T18（阶段 0 / M1） | 「验收接口」须覆盖哪些符号及其可见性 | 仍开放，见 §1.5、§4.4 M1 | 架构师；项目经理同步 |
+| Q-T18（阶段 1） | 点查「不得全表扫描」的判定方式 | 仍开放，阶段 1 验收时确定 | 架构师；项目经理同步 |
 
 ### 6.4 已决策的依赖跟踪（含 v3 入库阻塞项）
 

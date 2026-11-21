@@ -748,9 +748,9 @@ CREATE TABLE [IF NOT EXISTS] db.lineorder (
     lo_revenue    DECIMAL(15,2),
     lo_comment    VARCHAR(128) COMMENT '...'
 )
-DUPLICATE KEY(lo_orderkey, lo_orderdate)       -- 可省略：默认取前 1~3 列
+DUPLICATE KEY(lo_orderkey, lo_orderdate)       -- 本例须显式指定：默认键会包含不满足 p≥38 的 lo_revenue
 DISTRIBUTED BY HASH(lo_orderkey) BUCKETS 8     -- 可省略：RANDOM，BUCKETS = CPU 核数
-PROPERTIES ("orientation" = "column");         -- 默认 column；catalog 持久化。PK 表阶段 1 默认 row；hybrid 阶段 2 且须显式声明
+PROPERTIES ("orientation" = "column");         -- Duplicate 默认 column；hybrid 阶段 2 且须显式声明
 
 DROP TABLE [IF EXISTS] t;
 TRUNCATE TABLE t;
@@ -760,7 +760,21 @@ KILL QUERY id;                                -- M2 会话层可取消本进程�
 ADMIN COMPACT TABLE t;                         -- 手动触发数据 Compaction（不受 enabled 开关限制）
 ```
 
-以下语法返回 `Unsupported`，并在错误信息中注明计划阶段：`AGGREGATE KEY`、`PARTITION BY`、`ALTER TABLE`（M7 可选做 `ADD/DROP COLUMN`）、`CREATE INDEX`、`CREATE MATERIALIZED VIEW`、`CREATE DYNAMIC TABLE`、`CREATE EXTERNAL CATALOG`。`UNIQUE KEY` / `PRIMARY KEY` 以及 `orientation` / `clustering_key` 在阶段 0 **解析并写入 catalog**，但写入路径尚未实现：对这些表的 `INSERT` / Stream Load 必须返回明确错误（并注明阶段 1 生效），不得静默按 Duplicate 写入。Unique / PK 约束与点查在阶段 1 生效，且 `UNIQUE KEY` 映射到与 `PRIMARY KEY` 同一套行存实现（Q13）；`orientation = hybrid` 在阶段 2 且必须显式声明。
+**排序键与键列（Q-T14）**：仅在未写任何 KEY 子句时，按列定义顺序取前 `min(3, 列数)` 列作为默认排序键，不跳过非法类型，也不补 `NOT NULL`。其中任一列类型非法，`CREATE TABLE` 失败。显式 `DUPLICATE KEY` 必须按定义顺序列出前 K 列（K≥1），允许 K>3。指定 `PRIMARY KEY` 或 `UNIQUE KEY` 的表不采用此默认。M2 不增加 StarRocks 的 `ORDER BY` 排序键语法。
+
+- 允许的排序键 / 键列类型：BOOLEAN、TINYINT、SMALLINT、INT、BIGINT、DECIMAL(p,s)（p≥38）、DATE、DATETIME、CHAR、VARCHAR。阶段 0 类型本身拒绝 p>38，因此现有类型约束下可作为键的 DECIMAL 实际为 p=38。
+- 禁止 FLOAT、DOUBLE、JSON、STRING、VARBINARY。STRING 跟随 Doris 规则，差异见[兼容性差异清单](../reference/compatibility-differences.md)。
+- 键列类型非法返回 `ErrorKind::InvalidArgument`（1210 / HY000），消息含列名和类型。`PRIMARY KEY` 键列必须为 `NOT NULL`，且禁止 DECIMAL（对齐 StarRocks）。`UNIQUE KEY` 可用符合上述精度规则的 DECIMAL。
+
+**DROP DATABASE（Q-T14）**：空库（没有仍可见的表）可直接删除；非空库未指定 `FORCE` 时拒绝，不写批次、不进入 `Dropping`，返回 `ErrorKind::Internal`（1105 / HY000，`retryable=false`），文案为 `database '<name>' is not empty; drop the tables first or use FORCE`。1064 仅用于语法错误。带 `FORCE` 时按[元数据 §3.8](metadata.md#38-drop-的级联清理回答接入-m7)逐表执行 DROP TABLE，再删库。库不存在且指定 `IF EXISTS` 时成功。若阶段 1 增加 `RECOVER`，再评估非空库无 `FORCE` 时是否可进入回收期。
+
+以下语法返回 `Unsupported`，并在错误信息中注明计划阶段：`AGGREGATE KEY`、`PARTITION BY`、`ALTER TABLE`、`CREATE INDEX`、`CREATE MATERIALIZED VIEW`、`CREATE DYNAMIC TABLE`、`CREATE EXTERNAL CATALOG`。阶段 0 的全部 `ALTER TABLE` 均返回 1235 / 42000。以后实现 ALTER（含 M7 可选的 `ADD/DROP COLUMN`）时，删除排序键或分布列须有单独规则，默认不得允许。
+
+`UNIQUE KEY` / `PRIMARY KEY` 以及 `orientation` / `clustering_key` 在阶段 0 **解析并写入 catalog**。Unique / PK 约束与点查在阶段 1 生效，且 `UNIQUE KEY` 映射到与 `PRIMARY KEY` 同一套行存实现（Q13）；`orientation=hybrid` 在阶段 2 生效且须显式声明。
+
+**写入门禁（Q-T18）**：M2 的 `INSERT ... VALUES` 与 `INSERT ... SELECT` 在写入开始处用目标表的 `TableMeta` 调用现有 `ensure_phase0_write`。仅 `keys_type=DupKeys`、`primary_key` 为空且 `orientation=column` 的表可写。门禁拒绝时返回 `ErrorKind::Unsupported`（1235 / 42000）；1062 / 23000 用于阶段 1 的键冲突。PK / UNIQUE / 非空 `primary_key` / `orientation=row` 使用现有阶段 1 措辞，`orientation=hybrid` 使用现有阶段 2 措辞。`CREATE` / `SELECT` / `SHOW` / `DROP` / `TRUNCATE` 不走这道门禁；阶段 0 对所有表均不支持 `UPDATE` / `DELETE` / `INSERT OVERWRITE`。
+
+Stream Load / `FILES()` 仍在 M6，同样使用 `ensure_phase0_write`。`FILES()` 若仅为 `INSERT ... SELECT` 的数据源，M2 的 SQL 写入门禁已覆盖目标表；M6 重点验收不走 SQL INSERT 的 Stream Load HTTP 路径。阶段 1 点查不得全表扫描的验收不在 M2。
 
 **DML**：`INSERT INTO t [(cols)] VALUES ... / SELECT ...`；`INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='parquet|csv')`（MVP 只读本地路径，受 `storage.files_allowed_dirs` 白名单限制；阶段 1 支持读 S3，凭证用 Secret 对象或 AWS 默认凭证链，§10.1 A3）。COPY INTO 与 Stage 在阶段 2。阶段 0 不支持 `UPDATE`、`DELETE`、`INSERT OVERWRITE`。阶段 1 随 HSAP v1 **必达**按 PK 的 UPSERT / DELETE（用行存墓碑或同一 Snapshot 内主键最新一行，不复用列存 DelVector；`UNIQUE KEY` 表走同一路径，见 Q13）。`TRUNCATE TABLE` 提交空 Snapshot 且 `data_epoch + 1`；进行中导入提交必须返回 `Conflict`，不得把行写回清空后的表（§5.4，P-c）。`VARCHAR(n)` 按字符计长，utf8mb4 下最多占用 4n 字节，检查函数在 `ferrolap-types`（存储架构 A3）。
 
@@ -950,6 +964,8 @@ dir = "./log"
 
 | # | 事项 | 结论 |
 | --- | --- | --- |
+| Q-T14 | M2 DDL 细节 | 2026-11-21 架构师定稿：默认与显式排序键规则、DROP DATABASE 的非空保护与 FORCE 级联、阶段 0 ALTER TABLE 拒绝规则见 §7.1。 |
+| Q-T18 | M2 写入门禁 | 2026-11-21 架构师定稿：`INSERT ... VALUES` 与 `INSERT ... SELECT` 复用 `ensure_phase0_write`，拒绝时返回 1235 / 42000（§7.1）。 |
 | Q1 | 协议路线 | 先做 MySQL 协议。阶段 3 前后加入 PostgreSQL 协议（pgwire），具体时间视需求。协议层从第一天可插拔（`ferrolap-protocol`），与对比文档路线图一致 |
 | Q2 | HSAP（含行存点查） | **正式交付（已拍板）。** 对象存储优先与先做 MySQL 协议不变。阶段 0（M0–M9）不定生产级行存，只把 `point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 升为正式接口，用替身锁住契约；`PRIMARY KEY` / `orientation` / `clustering_key` 在 M1 的内存 catalog 中可读写，M3 使用 redb 验收重启后可读回。未实现的 PK 写入必须明确报错。阶段 1（存算分离）交付 HSAP v1：`ferrolap-storage-row`；主键表、主键索引、行存点查同一阶段；`TableReader::point_lookup` 支持等值与批量 IN；查询走 PointLookup 计划算子，执行期短路调用存储，禁止协议层绕过规划器；行存共用 `Committer` + `TxnManager`；行存数据文件与 PK 索引进入同一 Snapshot 可达集合；本地 serving 缓存随行存引擎交付；**按 PK 的 UPSERT / DELETE 同时必达**，不降级。默认 `orientation = column`；阶段 1 的 PK / UNIQUE KEY 表默认 `row`；`hybrid` 阶段 2 且须显式声明。列存 DelVector 仍在阶段 2；阶段 1 的 PK DELETE / UPSERT 用行存墓碑或同一 Snapshot 内主键最新一行，不复用列存 DelVector。`UNIQUE KEY` 映射到同一套主键实现（Q13）。格式为自研不可变 `RowSegment` + `PkIndexV0`；索引根挂在 Snapshot，表头不加 `unique_index_root`。禁止以本地 RocksDB 等 LSM 为事实来源。点查走现有 MySQL `COM_QUERY`，不为 HSAP 提前做 PostgreSQL。见 §2.3、§5.3、§5.6 |
 | — | 存储接口取向 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端（§5）。阶段 0 的访问库见 P1 |
