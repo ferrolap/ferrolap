@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use ferrolap_catalog::{
     BucketScheme, ColumnMeta, Ddl, KeysType, Orientation, TableDefinition, TableName,
 };
@@ -6,7 +8,7 @@ use ferrolap_types::LogicalType;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
     CharacterLength, ColumnDef, ColumnOption, DataType, ExactNumberInfo, ObjectName, ObjectType,
-    SetExpr, Statement, TableConstraint,
+    Statement, TableConstraint, Visit, Visitor,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -56,27 +58,29 @@ const INSERT_OVERWRITE: (&[&str], &str, &str) =
     (&["INSERT", "OVERWRITE"], "INSERT OVERWRITE", "late phase 1");
 
 pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
-    let (_, feature, stage) = match statement {
-        Statement::Explain { statement, .. } => return validate_sql(statement),
-        Statement::Query(query) => return validate_query_body(&query.body),
-        Statement::Update(_) => UPDATE,
-        Statement::Delete(_) => DELETE,
-        Statement::Insert(insert) if insert.overwrite => INSERT_OVERWRITE,
-        Statement::Directory {
-            overwrite: true, ..
-        } => INSERT_OVERWRITE,
-        _ => return Ok(()),
-    };
-    Err(unsupported(feature, stage))
-}
+    struct DmlValidator;
 
-fn validate_query_body(body: &SetExpr) -> Result<()> {
-    match body {
-        SetExpr::Query(query) => validate_query_body(&query.body),
-        SetExpr::Update(statement) | SetExpr::Delete(statement) | SetExpr::Insert(statement) => {
-            validate_sql(statement)
+    impl Visitor for DmlValidator {
+        type Break = Error;
+
+        fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Error> {
+            let (_, feature, stage) = match statement {
+                Statement::Update(_) => UPDATE,
+                Statement::Delete(_) => DELETE,
+                Statement::Insert(insert) if insert.overwrite => INSERT_OVERWRITE,
+                Statement::Directory {
+                    overwrite: true, ..
+                } => INSERT_OVERWRITE,
+                _ => return ControlFlow::Continue(()),
+            };
+            ControlFlow::Break(unsupported(feature, stage))
         }
-        _ => Ok(()),
+    }
+
+    // sqlparser visits the statements inside SetExpr as well as EXPLAIN.
+    match statement.visit(&mut DmlValidator) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
     }
 }
 
@@ -948,7 +952,38 @@ mod tests {
     }
 
     #[test]
-    fn parentheses_with_and_explain_allow_supported_statements() {
+    fn nested_queries_preserve_dml_restrictions() {
+        for (sql, dml) in [
+            (
+                "SELECT 1 UNION ALL (WITH c AS (SELECT 1) UPDATE t SET a = 1)",
+                "UPDATE t SET a = 1",
+            ),
+            (
+                "WITH c AS (DELETE FROM t RETURNING a) SELECT * FROM c",
+                "DELETE FROM t RETURNING a",
+            ),
+            (
+                "EXPLAIN ((WITH c AS (SELECT 1) INSERT OVERWRITE t SELECT * FROM c) EXCEPT SELECT 2)",
+                "INSERT OVERWRITE t SELECT 1",
+            ),
+            (
+                "SELECT * FROM (WITH c AS (SELECT 1) INSERT OVERWRITE DIRECTORY 'out' SELECT * FROM c) AS d",
+                "INSERT OVERWRITE DIRECTORY 'out' SELECT 1",
+            ),
+            (
+                "INSERT INTO t SELECT (WITH c AS (DELETE FROM t RETURNING a) SELECT * FROM c)",
+                "DELETE FROM t RETURNING a",
+            ),
+        ] {
+            let plain = parse_statements(dml).unwrap_err();
+            let error = parse_statements(sql).unwrap_err();
+            assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}: {error}");
+            assert_eq!(error.message(), plain.message(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn nested_queries_allow_supported_statements() {
         for sql in [
             "(SELECT 1)",
             "((WITH c AS (SELECT 1) SELECT * FROM c))",
@@ -961,6 +996,9 @@ mod tests {
             "EXPLAIN ANALYZE SELECT 1",
             "EXPLAIN WITH c AS (SELECT 1) SELECT * FROM c",
             "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c",
+            "SELECT 1 UNION SELECT 2",
+            "EXPLAIN (WITH c AS (SELECT 1 UNION ALL SELECT 2) SELECT * FROM c)",
+            "INSERT INTO t SELECT * FROM (SELECT 1 UNION ALL SELECT 2) AS d",
         ] {
             assert!(matches!(
                 parse_statements(sql)
