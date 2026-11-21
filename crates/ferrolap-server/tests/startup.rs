@@ -137,3 +137,24 @@ fn invalid_duration_refuses_startup() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("invalid duration"));
 }
+
+#[test]
+fn startup_applies_configured_query_limits() {
+    let dir = scratch("query-limits");
+    let path = dir.0.join("query.toml");
+    fs::write(
+        &path,
+        "[server]\nmax_concurrent_queries = 3\nqueue_timeout = '2s'\n[query]\nquery_timeout = '7s'\n",
+    )
+    .unwrap();
+
+    let engine = ferrolap_server::run_with(Some(&path)).unwrap();
+    assert_eq!(
+        engine.query_limits(),
+        (
+            3,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(7),
+        )
+    );
+}

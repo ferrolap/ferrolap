@@ -18,15 +18,15 @@ use ferrolap_session::Engine;
 
 /// Assemble the process scaffold and validate a configuration file if supplied.
 pub fn run_with(config: Option<&Path>) -> Result<Arc<Engine>> {
-    let engine = Arc::new(Engine::open());
     match config {
         None => {
             println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
-            Ok(engine)
+            Ok(Arc::new(Engine::open()))
         }
         Some(path) => {
             let loaded = Config::load_path(path)?;
             let listen = loaded.validate()?;
+            let engine = Arc::new(Engine::open_with_config(&loaded)?);
             let frontends = build_frontends(&loaded, Arc::clone(&engine));
             let names = frontends
                 .iter()

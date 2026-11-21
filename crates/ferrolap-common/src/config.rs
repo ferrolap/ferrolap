@@ -26,6 +26,9 @@ pub struct Config {
     /// Object storage and transaction configuration.
     #[serde(default)]
     pub storage: StorageConfig,
+    /// Query execution settings.
+    #[serde(default)]
+    pub query: QueryConfig,
     /// Authentication configuration.
     #[serde(default)]
     pub auth: AuthConfig,
@@ -33,10 +36,42 @@ pub struct Config {
 
 /// Process listener settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     /// IP literal to bind, defaulting to IPv4 loopback.
-    #[serde(default = "default_listen_host")]
     pub listen_host: String,
+    /// Maximum number of concurrently admitted queries.
+    pub max_concurrent_queries: usize,
+    /// Maximum wait for a query slot.
+    pub queue_timeout: String,
+    /// Maximum number of concurrent synchronous loads.
+    pub max_concurrent_loads: usize,
+}
+
+/// Query execution limits.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct QueryConfig {
+    /// Query memory budget as an integer percentage of process memory.
+    pub memory_limit: String,
+    /// Maximum execution time after admission.
+    pub query_timeout: String,
+}
+
+impl QueryConfig {
+    /// Parse the configured memory limit as a percentage in 1..=100.
+    pub fn memory_limit_percent(&self) -> Result<u8> {
+        self.memory_limit
+            .trim()
+            .strip_suffix('%')
+            .and_then(|percent| percent.parse::<u8>().ok())
+            .filter(|percent| (1..=100).contains(percent))
+            .ok_or_else(|| {
+                Error::invalid_argument(
+                    "query.memory_limit must be an integer percentage from 1% to 100%",
+                )
+            })
+    }
 }
 
 /// MySQL frontend settings.
@@ -114,10 +149,6 @@ pub struct AuthUser {
     pub password_sha1: String,
 }
 
-fn default_listen_host() -> String {
-    "127.0.0.1".to_owned()
-}
-
 fn default_true() -> bool {
     true
 }
@@ -141,7 +172,19 @@ fn default_skew() -> String {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            listen_host: default_listen_host(),
+            listen_host: "127.0.0.1".to_owned(),
+            max_concurrent_queries: 64,
+            queue_timeout: "30s".to_owned(),
+            max_concurrent_loads: 16,
+        }
+    }
+}
+
+impl Default for QueryConfig {
+    fn default() -> Self {
+        Self {
+            memory_limit: "70%".to_owned(),
+            query_timeout: "300s".to_owned(),
         }
     }
 }
@@ -226,6 +269,23 @@ impl Config {
                 "refusing to start: storage.orphan_grace_period ({orphan:?}) must be greater than max(txn_timeout, stream_load_max_timeout) + gc_clock_skew_margin ({limit:?})"
             )));
         }
+        if self.server.max_concurrent_queries == 0 || self.server.max_concurrent_loads == 0 {
+            return Err(Error::invalid_argument(
+                "server concurrency limits must be positive",
+            ));
+        }
+        for (field, raw) in [
+            ("server.queue_timeout", &self.server.queue_timeout),
+            ("query.query_timeout", &self.query.query_timeout),
+        ] {
+            let duration = parse_duration(raw)?;
+            if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+                return Err(Error::invalid_argument(format!(
+                    "{field} must be a positive, representable duration"
+                )));
+            }
+        }
+        self.query.memory_limit_percent()?;
         Ok(listen)
     }
 }
@@ -491,6 +551,43 @@ mod tests {
         let err = cfg.validate().unwrap_err();
         assert_eq!(err.kind(), &crate::ErrorKind::Internal);
         assert!(err.message().contains("timeout ceiling overflowed"));
+    }
+
+    #[test]
+    fn admission_defaults_match_sample() {
+        let omitted = Config::load_str("[server]\nunknown = true\n[query]").unwrap();
+        let sample = Config::load_str(include_str!("../../../conf/ferrolap.toml")).unwrap();
+        for cfg in [omitted, sample] {
+            cfg.validate().unwrap();
+            assert_eq!(cfg.server.max_concurrent_queries, 64);
+            assert_eq!(cfg.server.max_concurrent_loads, 16);
+            assert_eq!(cfg.server.queue_timeout, "30s");
+            assert_eq!(cfg.query.query_timeout, "300s");
+            assert_eq!(cfg.query.memory_limit, "70%");
+            assert_eq!(cfg.query.memory_limit_percent().unwrap(), 70);
+        }
+    }
+
+    #[test]
+    fn invalid_admission_settings_are_rejected() {
+        for toml in [
+            "[server]\nmax_concurrent_queries = 0",
+            "[server]\nmax_concurrent_loads = 0",
+            "[server]\nqueue_timeout = '0s'",
+            "[server]\nqueue_timeout = '30ms'",
+            "[query]\nquery_timeout = 'soon'",
+            "[query]\nquery_timeout = '0s'",
+            "[query]\nmemory_limit = '101%'",
+            "[query]\nmemory_limit = '0%'",
+            "[query]\nmemory_limit = '70'",
+        ] {
+            let config = Config::load_str(toml).unwrap();
+            assert_eq!(
+                config.validate().unwrap_err().kind(),
+                &crate::ErrorKind::InvalidArgument,
+                "{toml}"
+            );
+        }
     }
 
     #[test]

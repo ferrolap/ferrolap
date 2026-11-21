@@ -1380,12 +1380,19 @@ dependencies = [
 name = "ferrolap-session"
 version = "0.1.0"
 dependencies = [
+ "arrow",
  "async-trait",
  "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-protocol",
  "ferrolap-query",
+ "ferrolap-sql",
+ "ferrolap-storage-api",
+ "futures",
+ "object_store",
+ "sqlparser",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
