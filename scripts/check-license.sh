@@ -36,6 +36,8 @@ TPC_LICENSE = re.compile(rb"(?im)^[ \t]*(?:[-#*]+[ \t]*)?TPC END USER LICENSE AG
 SQL_START = re.compile(rb"(?im)(?:^|(?<=;))[ \t]*(?:select|with)\b")
 DDL_START = re.compile(rb"(?im)(?:^|(?<=;))[ \t]*create\s+table\b")
 MARKDOWN_FENCE = re.compile(rb"(?m)^ {0,3}(`{3,}(?!`)|~{3,}(?!~))([^\r\n]*)\r?$")
+MARKDOWN_QUOTE = re.compile(rb"^ {0,3}> ?")
+MARKDOWN_INDENT = re.compile(rb"[ \t]*")
 SQL_FENCE_LANGUAGES = {b"sql", b"mysql", b"postgresql", b"sqlite"}
 SQL_MARKER = re.compile(rb"""--|#|/\*|['"`]""")
 IDENTIFIER = re.compile(rb"[a-zA-Z0-9_]+")
@@ -157,36 +159,89 @@ def text_match(data):
     return None
 
 
-def markdown_sql(chunk, fence, scan_fence):
-    # Each closed SQL fence ends its own SQL stream, even with an unfinished quote.
-    sections = []
-    start = 0
-    for marker in MARKDOWN_FENCE.finditer(chunk):
-        delimiter, info = marker.groups()
-        info = info.strip()
-        if fence is None:
-            if delimiter.startswith(b"`") and b"`" in info:
+class MarkdownSql:
+    def __init__(self):
+        self.fence = None
+        self.scan_fence = False
+        self.indented = False
+        self.quote_depth = 0
+        self.paragraph = False
+
+    def sections(self, lines):
+        sections = []
+        code = []
+        for line in lines:
+            depth = 0
+            # Inside code, only strip the quote markers that contain the block.
+            while not (self.fence or self.indented) or depth < self.quote_depth:
+                marker = MARKDOWN_QUOTE.match(line)
+                if not marker:
+                    break
+                depth += 1
+                line = line[marker.end():]
+
+            if depth != self.quote_depth:
+                if self.scan_fence or self.indented:
+                    sections.extend((b"".join(code), None))
+                    code.clear()
+                self.fence = None
+                self.scan_fence = self.indented = self.paragraph = False
+                self.quote_depth = depth
+
+            marker = MARKDOWN_FENCE.fullmatch(line.rstrip(b"\r\n"))
+            if self.fence:
+                if marker and marker[1].startswith(self.fence) and not marker[2].strip():
+                    if self.scan_fence:
+                        sections.extend((b"".join(code), None))
+                        code.clear()
+                    self.fence = None
+                    self.scan_fence = False
+                elif self.scan_fence:
+                    code.append(line)
                 continue
-            fence = delimiter
-            scan_fence = not info or info.lower().split(None, 1)[0] in SQL_FENCE_LANGUAGES
-            start = marker.end()
-        elif delimiter.startswith(fence) and not info:
-            if scan_fence:
-                sections.extend((chunk[start:marker.start()], None))
-            fence = None
-            scan_fence = False
-    if scan_fence:
-        sections.append(chunk[start:])
-    return sections, fence, scan_fence
+
+            if not line.strip(b" \t\r\n"):
+                if self.indented:
+                    code.append(b"\n")
+                self.paragraph = False
+                continue
+
+            indent = MARKDOWN_INDENT.match(line)[0]
+            columns = len(indent.expandtabs(4))
+            if columns >= 4 and not self.paragraph:
+                self.indented = True
+                code.append(b" " * (columns - 4) + line[len(indent):])
+                continue
+            if self.indented:
+                sections.extend((b"".join(code), None))
+                code.clear()
+                self.indented = False
+                # The line that ends an indented block can start a quoted block.
+                while quote := MARKDOWN_QUOTE.match(line):
+                    self.quote_depth += 1
+                    line = line[quote.end():]
+                marker = MARKDOWN_FENCE.fullmatch(line.rstrip(b"\r\n"))
+
+            if marker:
+                delimiter, info = marker.groups()
+                info = info.strip()
+                if not (delimiter.startswith(b"`") and b"`" in info):
+                    self.fence = delimiter
+                    self.scan_fence = not info or info.lower().split(None, 1)[0] in SQL_FENCE_LANGUAGES
+                    self.paragraph = False
+                    continue
+            self.paragraph = bool(line.strip(b" \t\r\n"))
+
+        if code:
+            sections.append(b"".join(code))
+        return sections
 
 
 def content_match(stream, path):
     digest = hashlib.sha256() if UPSTREAM_SHA256 else None
     tail = b""
     state = None
-    markdown = path.suffix.lower() in {".md", ".markdown"}
-    fence = None
-    scan_fence = False
+    markdown = MarkdownSql() if path.suffix.lower() in {".md", ".markdown"} else None
     first_chunk = True
     # Read whole lines so comment delimiters and quoted escapes stay intact.
     while lines := stream.readlines(1024 * 1024):
@@ -201,7 +256,7 @@ def content_match(stream, path):
             return "TPC license header"
         sections = (chunk,)
         if markdown:
-            sections, fence, scan_fence = markdown_sql(chunk, fence, scan_fence)
+            sections = markdown.sections(lines)
         for section in sections:
             if section is None:
                 tail, state = b"", None
@@ -223,6 +278,7 @@ def content_match(stream, path):
 
 def self_test():
     ordinary_sql = "SELECT 1;\n"
+    synthetic_query = "SELECT watchid, isrefresh FROM local_probe;\n"
     synthetic_ddl = "CREATE TABLE local_probe (watchid INT, isrefresh INT);\n"
     cases = (
         ("tpchgen-answer-sf1", "vendor/tpchgen-4.0.0/src/q_and_a/answers_sf1.rs",
@@ -269,6 +325,31 @@ def self_test():
          "```text\nSelect watchid and isrefresh in the editor.\n```\n"
          "~~~sql\nSELECT 1;\n~~~\n",
          None, None),
+        ("markdown-four-space-sql", "docs/design/probe.md",
+         "    " + synthetic_query, None, "ClickBench query column signature"),
+        ("markdown-tab-indented-sql", "docs/design/probe.md",
+         "Notes.\n\n\tSELECT watchid,\n\t\n\tisrefresh FROM local_probe;\n",
+         None, "ClickBench query column signature"),
+        ("markdown-quoted-sql-fence", "docs/design/probe.md",
+         "> ```sql\n> " + synthetic_query + "> ```\n",
+         None, "ClickBench query column signature"),
+        ("markdown-nested-quoted-unlabeled-fence", "docs/design/probe.md",
+         ">> ~~~\n> > " + synthetic_query + ">> ~~~\n",
+         None, "ClickBench query column signature"),
+        ("markdown-quoted-text-fence", "docs/design/probe.md",
+         "> ````text\n>     " + synthetic_query + "> ````\n", None, None),
+        ("markdown-paragraph-and-list-continuation", "docs/design/probe.md",
+         "Notes.\n    " + synthetic_query + "\n- Notes.\n  " + synthetic_query,
+         None, None),
+        ("markdown-indent-to-fence-resets-quote", "docs/design/probe.md",
+         "    SELECT 'unfinished\n```sql\n" + synthetic_query + "```\n",
+         None, "ClickBench query column signature"),
+        ("markdown-fence-to-indent-resets-comment", "docs/design/probe.md",
+         "```sql\nSELECT /* unfinished\n```\n\n    " + synthetic_query,
+         None, "ClickBench query column signature"),
+        ("markdown-quote-end-resets-fence", "docs/design/probe.md",
+         "> ```sql\n> SELECT 'unfinished\n```sql\n" + synthetic_query + "```\n",
+         None, "ClickBench query column signature"),
         ("markdown-sql-fences-have-independent-state", "docs/design/probe.md",
          "```sql\nSELECT 'unfinished\n```\n\n"
          "~~~~SQL\nSELECT watchid, isrefresh;\n~~~~\n",
@@ -278,7 +359,7 @@ def self_test():
         ("staged-ddl-signature", "tests/sql/schema.sql",
          synthetic_ddl, ordinary_sql, "ClickBench table definition column signature"),
         ("worktree-query-signature", "tests/sql/queries.sql",
-         ordinary_sql, "SELECT watchid, isrefresh FROM local_probe;\n",
+         ordinary_sql, synthetic_query,
          "ClickBench query column signature"),
         ("generated-exclusion", "tests/generated/clickbench/create.sql",
          synthetic_ddl, None, None),
