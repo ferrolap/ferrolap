@@ -1,5 +1,6 @@
 use std::future::pending;
-use std::task::Poll;
+use std::sync::atomic::AtomicBool;
+use std::task::{Context, Wake, Waker};
 
 use arrow::array::Array;
 use ferrolap_catalog::KeysType;
@@ -116,6 +117,106 @@ async fn query_deadline_cancels_work_before_dropping_it() {
     assert!(error.message().contains("execution"));
     assert!(engine.queries.lock().unwrap().is_empty());
     assert_eq!(engine.query_slots.available_permits(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_deadline_wins_when_slot_becomes_available() {
+    let engine = configured_engine("[server]\nmax_concurrent_queries = 1\nqueue_timeout = '1s'");
+    let session = engine.open_embedded_session();
+    let permit = engine.query_slots.try_acquire().unwrap();
+    let mut queued = Box::pin(
+        engine.run_query(&session, |_| -> std::future::Ready<Result<()>> {
+            panic!("expired request must not start");
+        }),
+    );
+    assert!(futures::poll!(&mut queued).is_pending());
+
+    tokio::time::advance(engine.queue_timeout).await;
+    drop(permit);
+    let error = queued.await.unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::Timeout);
+    assert!(error.message().contains("admission"));
+    assert_eq!(engine.query_slots.available_permits(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn execution_deadline_wins_when_work_becomes_ready() {
+    let engine = configured_engine("[query]\nquery_timeout = '1s'");
+    let session = engine.open_embedded_session();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let mut running = Box::pin(engine.run_query(&session, |_| async {
+        receive.await.unwrap();
+        Ok(())
+    }));
+    assert!(futures::poll!(&mut running).is_pending());
+
+    tokio::time::advance(engine.query_timeout).await;
+    send.send(()).unwrap();
+    let error = running.await.unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::Timeout);
+    assert!(error.message().contains("execution"));
+}
+
+#[tokio::test]
+async fn kill_query_allows_waker_to_reenter_registry() {
+    struct RegistryWaker {
+        engine: Arc<Engine>,
+        reentered: AtomicBool,
+    }
+
+    impl Wake for RegistryWaker {
+        fn wake(self: Arc<Self>) {
+            // Use try_lock so the test can report contention without hanging.
+            let reentered = self
+                .engine
+                .queries
+                .try_lock()
+                .is_ok_and(|queries| queries.len() == 1);
+            self.reentered.store(reentered, Ordering::Relaxed);
+        }
+    }
+
+    let engine = Arc::new(Engine::open());
+    let session = engine.open_embedded_session();
+    let mut running = std::pin::pin!(engine.run_query(&session, |_| pending::<Result<()>>()));
+    let probe = Arc::new(RegistryWaker {
+        engine: engine.clone(),
+        reentered: AtomicBool::new(false),
+    });
+    let waker = Waker::from(probe.clone());
+    assert!(
+        running
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    let id = *engine.queries.lock().unwrap().first_key_value().unwrap().0;
+
+    session
+        .execute_sql(&format!("KILL QUERY {id}"))
+        .await
+        .unwrap();
+    assert!(probe.reentered.load(Ordering::Relaxed));
+    let Poll::Ready(Err(error)) = futures::poll!(&mut running) else {
+        panic!("expected immediate cancellation");
+    };
+    assert_eq!(error.kind(), &ErrorKind::Cancelled);
+}
+
+#[tokio::test]
+async fn bare_kill_cancels_running_query_with_all_slots_occupied() {
+    let engine = configured_engine("[server]\nmax_concurrent_queries = 1");
+    let worker = engine.open_embedded_session();
+    let observer = engine.open_embedded_session();
+    let mut running = std::pin::pin!(engine.run_query(&worker, |_| pending::<Result<()>>()));
+    assert!(futures::poll!(&mut running).is_pending());
+    let id = *engine.queries.lock().unwrap().first_key_value().unwrap().0;
+
+    observer.execute_sql(&format!("KILL {id}")).await.unwrap();
+    let Poll::Ready(Err(error)) = futures::poll!(&mut running) else {
+        panic!("expected immediate cancellation");
+    };
+    assert_eq!(error.kind(), &ErrorKind::Cancelled);
 }
 
 #[tokio::test]

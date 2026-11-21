@@ -7,9 +7,10 @@
 #![deny(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use arrow::array::{RecordBatch, StringArray, UInt64Array};
@@ -34,7 +35,7 @@ use ferrolap_storage_api::{
 use object_store::{ObjectStore, memory::InMemory};
 use sqlparser::ast::{KillType, ObjectName, ShowStatementOptions, Statement, Use};
 use tokio::sync::Semaphore;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 /// Process-local engine with a shared in-memory catalog and table store.
@@ -50,6 +51,7 @@ pub struct Engine {
     sessions: Mutex<BTreeSet<u64>>,
     queries: Mutex<BTreeMap<u64, RunningQuery>>,
     query_slots: Semaphore,
+    max_concurrent_queries: usize,
     queue_timeout: Duration,
     query_timeout: Duration,
     memory_limit_percent: u8,
@@ -119,6 +121,7 @@ impl Engine {
             sessions: Mutex::new(BTreeSet::new()),
             queries: Mutex::new(BTreeMap::new()),
             query_slots: Semaphore::new(concurrency),
+            max_concurrent_queries: concurrency,
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
             memory_limit_percent: config.query.memory_limit_percent()?,
@@ -128,6 +131,15 @@ impl Engine {
     /// Return the configured query executor's name.
     pub fn executor_name(&self) -> &'static str {
         self.executor.name()
+    }
+
+    /// Return the configured concurrency limit, queue timeout, and execution timeout, in that order.
+    pub fn query_limits(&self) -> (usize, Duration, Duration) {
+        (
+            self.max_concurrent_queries,
+            self.queue_timeout,
+            self.query_timeout,
+        )
     }
 
     /// Builds metadata for an empty column-oriented Duplicate table in the given database.
@@ -157,11 +169,20 @@ impl Engine {
         session: &EmbeddedSession<'_>,
         run: impl FnOnce(QueryContext) -> F,
     ) -> Result<T> {
-        let _permit = timeout(self.queue_timeout, self.query_slots.acquire())
+        let queue_deadline = Instant::now()
+            .checked_add(self.queue_timeout)
+            .ok_or_else(|| {
+                Error::invalid_argument("queue timeout exceeds the supported deadline")
+            })?;
+        let admission_timeout = || Error::new(ErrorKind::Timeout, "query admission timed out");
+        let _permit = timeout_at(queue_deadline, self.query_slots.acquire())
             .await
-            .map_err(|_| Error::new(ErrorKind::Timeout, "query admission timed out"))?
+            .map_err(|_| admission_timeout())?
             .map_err(|_| Error::internal("query admission closed"))?;
         let start = Instant::now();
+        if start >= queue_deadline {
+            return Err(admission_timeout());
+        }
         let deadline = start.checked_add(self.query_timeout).ok_or_else(|| {
             Error::invalid_argument("query timeout exceeds the supported deadline")
         })?;
@@ -202,21 +223,32 @@ impl Engine {
             }
         };
         tokio::pin!(execution);
-        match timeout_at(deadline, execution.as_mut()).await {
-            Ok(result) => result,
-            Err(_) => {
+        let timer = sleep_until(deadline);
+        tokio::pin!(timer);
+        poll_fn(|cx| {
+            // Check the clock even if Tokio has yet to wake the deadline timer.
+            if Instant::now() >= deadline || timer.as_mut().poll(cx).is_ready() {
                 cancel.cancel();
-                Err(Error::new(ErrorKind::Timeout, "query execution timed out"))
+                Poll::Ready(Err(Error::new(
+                    ErrorKind::Timeout,
+                    "query execution timed out",
+                )))
+            } else {
+                execution.as_mut().poll(cx)
             }
-        }
+        })
+        .await
     }
 
     fn kill_query(&self, id: u64) -> Result<QueryOutput> {
-        let queries = self.queries.lock().unwrap();
-        let query = queries
+        let cancel = self
+            .queries
+            .lock()
+            .unwrap()
             .get(&id)
+            .map(|query| query.cancel.clone())
             .ok_or_else(|| Error::invalid_argument(format!("query {id} is not running")))?;
-        query.cancel.cancel();
+        cancel.cancel();
         Ok(command_complete())
     }
 
@@ -337,7 +369,7 @@ impl EmbeddedSession<'_> {
             match ast.as_ref() {
                 Statement::ShowProcessList { .. } => return self.engine.processlist(),
                 Statement::Kill {
-                    modifier: Some(KillType::Query),
+                    modifier: None | Some(KillType::Query),
                     id,
                 } => return self.engine.kill_query(*id),
                 _ => {}
