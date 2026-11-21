@@ -40,6 +40,8 @@ MARKDOWN_QUOTE = re.compile(rb"^ {0,3}> ?")
 MARKDOWN_INDENT = re.compile(rb"[ \t]*")
 MARKDOWN_LIST = re.compile(rb"^ {0,3}([-+*]|[0-9]{1,9}[.)])(?=[ \t\r\n]|$)")
 MARKDOWN_ATX = re.compile(rb"^ {0,3}#{1,6}(?=[ \t\r\n]|$)")
+MARKDOWN_SETEXT = re.compile(rb"^ {0,3}(?:=+|-+)[ \t]*$")
+MARKDOWN_BREAK = re.compile(rb"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 SQL_FENCE_LANGUAGES = {b"sql", b"mysql", b"postgresql", b"sqlite"}
 SQL_MARKER = re.compile(rb"""--|#|/\*|['"`]""")
 IDENTIFIER = re.compile(rb"[a-zA-Z0-9_]+")
@@ -166,121 +168,119 @@ class MarkdownSql:
         self.fence = None
         self.scan_fence = False
         self.indented = False
-        self.quote_depth = 0
-        self.list_indents = []
+        # From outermost to innermost, a quote marker or a list item's content indent.
+        self.containers = []
         self.paragraph = False
 
     def sections(self, lines):
         sections = []
         code = []
+
+        def finish_code():
+            if self.scan_fence or self.indented:
+                sections.extend((b"".join(code), None))
+                code.clear()
+            self.fence = None
+            self.scan_fence = self.indented = False
+
         for line in lines:
-            depth = 0
-            # Inside code, only strip the quote markers that contain the block.
-            while not (self.fence or self.indented) or depth < self.quote_depth:
-                marker = MARKDOWN_QUOTE.match(line)
-                if not marker:
-                    break
-                depth += 1
-                line = line[marker.end():]
+            for depth, container in enumerate(self.containers):
+                if container is None:
+                    quote = MARKDOWN_QUOTE.match(line)
+                    if not quote:
+                        break
+                    line = line[quote.end():]
+                elif line.strip(b" \t\r\n"):
+                    indent = MARKDOWN_INDENT.match(line)[0]
+                    columns = len(indent.expandtabs(4))
+                    if columns < container:
+                        break
+                    line = b" " * (columns - container) + line[len(indent):]
+            else:
+                depth = len(self.containers)
 
-            if depth != self.quote_depth:
-                if self.scan_fence or self.indented:
-                    sections.extend((b"".join(code), None))
-                    code.clear()
-                self.fence = None
-                self.scan_fence = self.indented = self.paragraph = False
-                self.quote_depth = depth
-                self.list_indents.clear()
-
-            blank = not line.strip(b" \t\r\n")
-            indent = MARKDOWN_INDENT.match(line)[0]
-            columns = len(indent.expandtabs(4))
-            # Blank lines can separate blocks within the same item.
-            left_item = False
-            if not blank:
-                while self.list_indents and columns < self.list_indents[-1]:
-                    self.list_indents.pop()
-                    left_item = True
-            if left_item and (self.fence or self.indented):
-                if self.scan_fence or self.indented:
-                    sections.extend((b"".join(code), None))
-                    code.clear()
-                self.fence = None
-                self.scan_fence = self.indented = self.paragraph = False
-
-            baseline = self.list_indents[-1] if self.list_indents else 0
-            if baseline and not blank:
-                line = b" " * (columns - baseline) + line[len(indent):]
+            if depth < len(self.containers):
+                # An unmarked paragraph continuation keeps its containers.
+                content = line.rstrip(b"\r\n")
+                fence = MARKDOWN_FENCE.fullmatch(content)
+                item = MARKDOWN_LIST.match(line)
+                if (self.paragraph and content.strip(b" \t")
+                        and not (MARKDOWN_ATX.match(line) or MARKDOWN_QUOTE.match(line)
+                                 or MARKDOWN_BREAK.fullmatch(content) or fence or item)):
+                    continue
+                del self.containers[depth:]
+                finish_code()
+                self.paragraph = False
 
             marker = MARKDOWN_FENCE.fullmatch(line.rstrip(b"\r\n"))
             if self.fence:
                 if marker and marker[1].startswith(self.fence) and not marker[2].strip():
-                    if self.scan_fence:
-                        sections.extend((b"".join(code), None))
-                        code.clear()
-                    self.fence = None
-                    self.scan_fence = False
+                    finish_code()
                 elif self.scan_fence:
                     code.append(line)
                 continue
 
-            if blank:
-                if self.indented:
+            if self.indented:
+                if not line.strip(b" \t\r\n"):
                     code.append(b"\n")
+                    continue
+                indent = MARKDOWN_INDENT.match(line)[0]
+                columns = len(indent.expandtabs(4))
+                if columns >= 4:
+                    code.append(b" " * (columns - 4) + line[len(indent):])
+                    continue
+                finish_code()
+
+            # Consume new containers in the order they appear before classifying the block.
+            while True:
+                content = line.rstrip(b"\r\n")
+                if MARKDOWN_BREAK.fullmatch(content):
+                    break
+                if quote := MARKDOWN_QUOTE.match(line):
+                    self.containers.append(None)
+                    line = line[quote.end():]
+                    self.paragraph = False
+                    continue
+                item = MARKDOWN_LIST.match(line)
+                if not item or (self.paragraph and MARKDOWN_SETEXT.fullmatch(content)):
+                    break
+                token = item[1]
+                remainder = line[item.end():]
+                body = remainder.lstrip(b" \t")
+                has_body = bool(body.rstrip(b"\r\n"))
+                if self.paragraph and (not has_body or (len(token) > 1 and token[:-1] != b"1")):
+                    break
+                padding = remainder[:len(remainder) - len(body)]
+                start = item.end()
+                width = len((b" " * start + padding).expandtabs(4)) - start if has_body else 1
+                # Five or more padding columns leave indented code in the item.
+                padding_width = 1 if width > 4 else width
+                self.containers.append(start + padding_width)
+                line = b" " * (width - padding_width) + body
                 self.paragraph = False
-                continue
 
             indent = MARKDOWN_INDENT.match(line)[0]
             columns = len(indent.expandtabs(4))
-            if columns >= 4 and not self.paragraph:
+            if not content.strip(b" \t"):
+                self.paragraph = False
+            elif columns >= 4 and not self.paragraph:
                 self.indented = True
                 code.append(b" " * (columns - 4) + line[len(indent):])
-                continue
-            if self.indented:
-                sections.extend((b"".join(code), None))
-                code.clear()
-                self.indented = False
-                # The line that ends an indented block can start a quoted block.
-                while quote := MARKDOWN_QUOTE.match(line):
-                    self.quote_depth += 1
-                    line = line[quote.end():]
-                    self.list_indents.clear()
-
-            while item := MARKDOWN_LIST.match(line):
-                token = item[1]
-                body = line[item.end():].lstrip(b" \t")
-                has_body = bool(body.rstrip(b"\r\n"))
-                if self.paragraph and not left_item:
-                    if not has_body or (len(token) > 1 and token[:-1] != b"1"):
-                        break
-                padding = line[item.end():len(line) - len(body)]
-                start = baseline + item.end()
-                width = len((b" " * start + padding).expandtabs(4)) - start
-                if not has_body:
-                    width = 1
-                # Five or more padding columns leave indented code in the item.
-                padding_width = width if width <= 4 else 1
-                baseline = start + padding_width
-                self.list_indents.append(baseline)
-                line = b" " * (width - padding_width) + body
-                self.paragraph = False
-            marker = MARKDOWN_FENCE.fullmatch(line.rstrip(b"\r\n"))
-
-            # A list marker can itself introduce an indented code block.
-            if line.startswith(b"    ") and not self.paragraph:
-                self.indented = True
-                code.append(line[4:])
-                continue
-
-            if marker:
+            elif marker := MARKDOWN_FENCE.fullmatch(content):
                 delimiter, info = marker.groups()
                 info = info.strip()
-                if not (delimiter.startswith(b"`") and b"`" in info):
+                if delimiter.startswith(b"`") and b"`" in info:
+                    self.paragraph = True
+                else:
                     self.fence = delimiter
                     self.scan_fence = not info or info.lower().split(None, 1)[0] in SQL_FENCE_LANGUAGES
                     self.paragraph = False
-                    continue
-            self.paragraph = not MARKDOWN_ATX.match(line) and bool(line.strip(b" \t\r\n"))
+            else:
+                self.paragraph = not (
+                    MARKDOWN_ATX.match(line)
+                    or MARKDOWN_BREAK.fullmatch(content)
+                    or (self.paragraph and MARKDOWN_SETEXT.fullmatch(content))
+                )
 
         if code:
             sections.append(b"".join(code))
@@ -397,6 +397,26 @@ def self_test():
          "10. Notes.\n\n        " + synthetic_query, None, "ClickBench query column signature"),
         ("markdown-atx-heading-before-indented-sql", "docs/design/probe.md",
          "# Notes\n    " + synthetic_query, None, "ClickBench query column signature"),
+        ("markdown-setext-dash-before-indented-sql", "docs/design/probe.md",
+         "Notes\n-----\n    " + synthetic_query, None, "ClickBench query column signature"),
+        ("markdown-setext-equals-in-quote-list-before-indented-sql", "docs/design/probe.md",
+         "> - Notes\n>   ====\n>       " + synthetic_query,
+         None, "ClickBench query column signature"),
+        ("markdown-equals-without-paragraph", "docs/design/probe.md",
+         "====\n    " + synthetic_query, None, None),
+        ("markdown-indented-dashes-within-paragraph", "docs/design/probe.md",
+         "Notes\n    -----\n    " + synthetic_query, None, None),
+        ("markdown-thematic-break-before-indented-sql", "docs/design/probe.md",
+         "- - -\n    " + synthetic_query, None, "ClickBench query column signature"),
+        ("markdown-ordered-list-quote-indented-sql", "docs/design/probe.md",
+         "10. Notes.\n\n    > # Notes\n    >     " + synthetic_query,
+         None, "ClickBench query column signature"),
+        ("markdown-ordered-list-quote-text-fence", "docs/design/probe.md",
+         "10. > ```text\n    >     " + synthetic_query + "    > ```\n",
+         None, None),
+        ("markdown-list-quote-end-resets-comment", "docs/design/probe.md",
+         "10. > # Notes\n    >     SELECT /* unfinished\n    # Notes\n        " + synthetic_query,
+         None, "ClickBench query column signature"),
         ("markdown-atx-marker-without-space", "docs/design/probe.md",
          "#Notes\n    " + synthetic_query, None, None),
         ("markdown-list-end-resets-comment", "docs/design/probe.md",
