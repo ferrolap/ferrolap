@@ -1,7 +1,7 @@
 # Ferrolap 分布式与元数据详细设计
 
-> **状态**：草案 **r2.8**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
-> **日期**：2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
+> **状态**：草案 **r2.9**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
+> **日期**：2026-11-21（r2.9）；2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
 > **许可证**：Apache-2.0
 > **作者角色**：分布式与元数据（元数据 owner）
 > **本版依据**：
@@ -32,6 +32,7 @@
 | **r2.6** | 2026-11-20 | 1. 按 PR #6 骨架：`TxnManager::on_committed` 的参数改为 `CommittedVersion { table, version, snapshot_path }`；`Version` 放在 `ferrolap-common`；`CommittedVersion` 定义在 `ferrolap-catalog`（`txn.rs`），`impl From<&CommitResult> for CommittedVersion` 在 `ferrolap-storage-api`（`commit.rs`）（架构师已定）；`CommitExtras` 定义在 `ferrolap-catalog`，由 `ferrolap-storage-api` 再导出（§3.6.3）<br>2. 按架构师决策 A：MetaStore 值（`TableHead`、`x/txn/`、`x/lbl/`）改为 `format_version: u32 = 1` 首字段、固定字段顺序、无可选字段的 serde_json 紧凑编码，未知版本明确报错；取代原 MD5 的「1 字节版本 + prost」（§1.9、MD5）；S19 改为已决（§7.6、§11.2）；时间戳键名为 `start_ms`；`TxnRecord.ext` 编码为标准带填充 base64 字符串，非规范填充或非零尾位一律拒绝<br>3. §3.6.2 `TxnRecord` 去掉 `Option`：`label` / `reason` 无值为空串，`finish_ms` 无值为 0；确认状态 PREPARE / PREPARED / VISIBLE / ABORTED、`owner {node_id, incarnation}`、`kind` 含 `Internal`、`committed: Vec<(TableId, Version)>`；按架构师已定与代码对齐：`TxnKind` 补 `Upsert` / `Delete` / `RowCompaction`，`owner` 的 `node_id` / `incarnation` 为 `u64`<br>4. 本版正文中的存储引用统一改为现行 **r3.13**（r2.5 及以前的修订记录保持原样；MD19 等历史归因仍写 r3.12）；随 PR #7（`docs/decision-a-metadata-r2.6-storage-r3.13`）引入，决策记录见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md` |
 | **r2.7** | 2026-11-20 | 以 main 上合入的 r2.6 为底稿，回写架构师 M1 待决项 1 的结论（架构师《M1 核心抽象实施拆分》（2026-11-20）的「待决项结论」及「待决项 1 补充」）：<br>1. §3.1 `CREATE TABLE`：新增 `CatalogStore::allocate_table_id` / `create_table` 签名、整体顺序（`allocate_table_id` → 填 `TableMeta` → `TableFormat::create` → `initial_head_extras` → `check_create_age` → `CatalogStore::create_table`）、批次顺序（第 0 项 `Expect(c/db/{db})`）、head 校验与错误映射<br>2. §3.1 / §3.6.5：`TableId` 与 `TxnId` 同样单调递增、永不复用，失败的 id 作废；它是存储「无主表前缀」GC 的前提。写明 redb 必须用 `Durability::Immediate` 提交 `id/*`<br>3. §3.1 建表与「无主表前缀」GC 的竞态：GC 先写 `g/orphan/{id}` 墓碑再删前缀，`create_table` 批次加 `Expect(g/orphan/{id} = None)`，DDL 层调用 storage-api 的 `check_create_age` 做超龄快速失败检查；失败返回 `Conflict { retryable: true }`，DDL 层换新 id 重试；§1.8 新增 `g/orphan/`、预留 `g/orphandb/`；`MemMetaStore` 只能配 memory 对象存储<br>4. §3.8 DROP DATABASE 第一批加对称的 `Expect(c/db/{db} == Normal 原始字节)`<br>5. §3.6.3 删除 `min_running_start_ms` 别名，只保留 `oldest_active_start`<br>6. `TableMeta` 的分区 / 分桶方案随 M2 的 DDL 加入（M3 持久化之前）<br>7. §1.10 明确包括 M3 redb 在内的各 MetaStore 实现都必须满足的五项语义 |
 | **r2.8** | 2026-11-20 | 按架构师决定：补充 `TableMeta.db_id` 与建表路径规则（§1.8、§3.1；路径规则见存储 §3.4）；事务查询改用 `TxnInfo`，明确 label 重复错误映射，`prepare` 签名冻结推迟到阶段 1（§3.6.3）。 |
+| **r2.9** | 2026-11-21 | 回写架构师结论 Q-T14：空库可直接删除，非空库无 `FORCE` 时拒绝，带 `FORCE` 仍按可续做的多批次流程级联删除（§3.8）；M2 不引入 `ORDER BY` 排序键语法（§3.10.1）。 |
 
 ---
 
@@ -781,14 +782,19 @@ catalog 不解码表头。它在写入前校验 `storage_prefix` 非空且符合
 | `c/sch/{t}/..`、`t/pin/{t}/..` | 同上（pin 绑定租约，通常已自行消失） |
 | 对象存储文件 | 存储 GC 在 `snapshot_retention` 之后按 `storage_prefix` 删除（存储 r3.15 §5.7），完成后删除 `g/drop/{t}` |
 
-**DROP DATABASE**（多个写批次，可中断、可续做）：
+**DROP DATABASE [IF EXISTS] [FORCE]**（Q-T14，架构师 2026-11-21 定稿）：
 
-1. 第一批：`Expect(c/db/{db} == 读到的 state 为 Normal 的原始字节)`（与 `CREATE TABLE` 第 0 项配合：删库第一批先落盘，之后的建表会因 `c/db` 的 `Expect` 失败；建表先落盘则不影响本批，由第 2 步的后台级联清理这张表）、`Expect(c/dbn/{name} == db_id)`、`Delete c/dbn/{name}`（名字立即可复用，新库得到新的 `db_id`）、`Put c/db/{db}.state = Dropping`、`Put g/dropdb/{db}`。
-2. 后台任务逐表执行上面的 DROP TABLE 流程（先从当前表头取得实际表前缀，再执行写批次）；把库内剩余的 Routine Load 作业置为 CANCELLED；删除库内 Stage（`c/stage/`、`c/stagen/{db}/..`；内部 Stage 的对象前缀交给 GC，接入草案 §10.1）。
+- 库不存在且指定 `IF EXISTS` 时成功。空库（没有仍可见的表）可以直接删除。
+- 第一批写入前先判断是否有仍可见的表。非空库未指定 `FORCE` 时整句失败，不写任何批次、不删除名字、不进入 `Dropping`。返回 `ErrorKind::Internal`（1105 / HY000，`retryable=false`），文案为 `database '<name>' is not empty; drop the tables first or use FORCE`。1064 仅用于语法错误。MVP 无 `RECOVER`，此规则用于避免不可恢复的误删。
+
+带 `FORCE` 时逐表执行 DROP TABLE，再删库。清理沿用以下多批次流程，可中断、可续做。空库直接进入删库流程，无需逐表清理。
+
+1. 第一批：`Expect(c/db/{db} == 读到的 state 为 Normal 的原始字节)`、`Expect(c/dbn/{name} == db_id)`、`Delete c/dbn/{name}`（名字立即可复用，新库得到新的 `db_id`）、`Put c/db/{db}.state = Dropping`、`Put g/dropdb/{db}`。删库第一批先提交时，之后的建表会因 `CREATE TABLE` 第 0 项的 `Expect(c/db)` 失败；建表先提交时，新表计入非空判断，只有带 `FORCE` 才能进入级联清理。
+2. 后台任务在 `FORCE` 路径逐表执行上面的 DROP TABLE 流程（先从当前表头取得实际表前缀，再执行写批次）；把库内剩余的 Routine Load 作业置为 CANCELLED；删除库内 Stage（`c/stage/`、`c/stagen/{db}/..`；内部 Stage 的对象前缀交给 GC，接入草案 §10.1）。
 3. 最后一批：`Delete c/db/{db}`、`Delete g/dropdb/{db}`。
-4. 进程中途崩溃：后台任务启动时扫描 `g/dropdb/` 续做。`Dropping` 状态的库对用户不可见。
+4. 流程中断后，后台任务扫描 `g/dropdb/` 续做；`Dropping` 状态的库对用户不可见。M2 使用内存后端，续做限于同一进程。后续支持重启恢复的后端在后台任务启动时扫描 `g/dropdb/` 接续清理。
 
-`RECOVER TABLE / DATABASE`：MVP 不提供（MVP v5 DROP 语义）；阶段 1 以后视需求，可利用 `g/drop/` 的回收期实现。
+`RECOVER TABLE / DATABASE`：MVP 不提供（MVP v5 DROP 语义）。若阶段 1 增加 `RECOVER`，再评估非空库无 `FORCE` 时是否可进入回收期。
 
 ### 3.9 GC 安全点与参数（已决 MD12）
 
@@ -829,7 +835,7 @@ GC 由存储层执行（存储 r3.15 §5.7、§5.8），元数据提供“哪些
 | `keys_type` | 用户写下的表模型（`DUP_KEYS` / `UNIQUE_KEYS` / `PRIMARY_KEYS`，名称以术语表 / 存储 `KeysType` 为准） | 按建表语法**原样保留**，供 `SHOW CREATE TABLE` 还原。不得把 `UNIQUE_KEYS` 改写成 `PRIMARY_KEYS` 再写入 catalog |
 | `primary_key` | 主键或 Unique 列的有序列表，可为空 | `CREATE TABLE` 解析后写入。Duplicate 表为空列表。`UNIQUE KEY (cols)` 的列就是表的键，写入同一字段 |
 | `orientation` | `column` / `row` / `hybrid` | 系统默认 `column`（Duplicate 列存）。语句带 `PRIMARY KEY` 或 `UNIQUE KEY` 且未声明 orientation 时，写入 `row`。合法值都写入 catalog |
-| `clustering_key` | 聚簇 / 排序列的有序列表；**TableMeta 的正式字段** | 列存下与排序键同一来源、只存一份：建表语法中的 `ORDER BY` / 排序键写入同一个 `clustering_key`，读路径与写入切分都读它，禁止再单独维护一套会互相漂移的 `sort_key`。若语法上同时出现两者，必须一致，否则 DDL 报错。建表未指定时，按现有 MVP 规则推导后写入同一字段 |
+| `clustering_key` | 聚簇 / 排序列的有序列表；**TableMeta 的正式字段** | 列存下与排序键同一来源、只存一份：建表语法中的 `ORDER BY` / 排序键写入同一个 `clustering_key`，读路径与写入切分都读它，禁止再单独维护一套会互相漂移的 `sort_key`。M2 不引入 StarRocks 的 `ORDER BY` 排序键语法；引入前不适用两者同时出现时必须一致的检查。建表未指定时，按现有 MVP 规则推导后写入同一字段 |
 
 - **对外能力**：阶段 0 只提供 Duplicate + `orientation = column` 的可写可查表（与 MVP 一致）。若语句带了 `UNIQUE KEY` / `PRIMARY KEY`，或 `orientation` 为 `row`，**字段照常写入 catalog**，写入与查询返回 `Unsupported`（计划阶段为阶段 1）。若 `orientation` 为 `hybrid`，字段同样写入 catalog，写入与查询返回 `Unsupported`（计划阶段为阶段 2）。不得把尚未实现的 PK / Unique 表静默当成 Duplicate 追加。
 - 阶段 1 不支持 MySQL 式二级 UNIQUE、一张表多个 UNIQUE 索引：DDL 明确返回 `Unsupported`。不做 `REPLACE` / `REPLACE_IF_NOT_NULL` 等聚合列语义，只做全行 UPSERT。
