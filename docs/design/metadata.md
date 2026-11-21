@@ -787,9 +787,11 @@ catalog 不解码表头。它在写入前校验 `storage_prefix` 非空且符合
 - 库不存在且指定 `IF EXISTS` 时成功。空库（没有仍可见的表）可以直接删除。
 - 第一批写入前先判断是否有仍可见的表。非空库未指定 `FORCE` 时整句失败，不写任何批次、不删除名字、不进入 `Dropping`。返回 `ErrorKind::Internal`（1105 / HY000，`retryable=false`），文案为 `database '<name>' is not empty; drop the tables first or use FORCE`。1064 仅用于语法错误。MVP 无 `RECOVER`，此规则用于避免不可恢复的误删。
 
+未指定 `FORCE` 时，实现必须保证判空与进入 `Dropping` 的第一批写入在并发建表下仍满足同一条件：提交时若已有仍可见的表，须返回上述非空库错误，第一批不得提交，库不得进入 `Dropping`，避免跳过这些表的清理。如何用现有 `Expect` / 重试落实由 M2 P2 实现。
+
 带 `FORCE` 时逐表执行 DROP TABLE，再删库。清理沿用以下多批次流程，可中断、可续做。空库直接进入删库流程，无需逐表清理。
 
-1. 第一批：`Expect(c/db/{db} == 读到的 state 为 Normal 的原始字节)`、`Expect(c/dbn/{name} == db_id)`、`Delete c/dbn/{name}`（名字立即可复用，新库得到新的 `db_id`）、`Put c/db/{db}.state = Dropping`、`Put g/dropdb/{db}`。删库第一批先提交时，之后的建表会因 `CREATE TABLE` 第 0 项的 `Expect(c/db)` 失败；建表先提交时，新表计入非空判断，只有带 `FORCE` 才能进入级联清理。
+1. 第一批：`Expect(c/db/{db} == 读到的 state 为 Normal 的原始字节)`、`Expect(c/dbn/{name} == db_id)`、`Delete c/dbn/{name}`（名字立即可复用，新库得到新的 `db_id`）、`Put c/db/{db}.state = Dropping`、`Put g/dropdb/{db}`。删库第一批先提交时，之后的建表会因 `CREATE TABLE` 第 0 项的 `Expect(c/db)` 失败。
 2. 后台任务在 `FORCE` 路径逐表执行上面的 DROP TABLE 流程（先从当前表头取得实际表前缀，再执行写批次）；把库内剩余的 Routine Load 作业置为 CANCELLED；删除库内 Stage（`c/stage/`、`c/stagen/{db}/..`；内部 Stage 的对象前缀交给 GC，接入草案 §10.1）。
 3. 最后一批：`Delete c/db/{db}`、`Delete g/dropdb/{db}`。
 4. 流程中断后，后台任务扫描 `g/dropdb/` 续做；`Dropping` 状态的库对用户不可见。M2 使用内存后端，续做限于同一进程。后续支持重启恢复的后端在后台任务启动时扫描 `g/dropdb/` 接续清理。

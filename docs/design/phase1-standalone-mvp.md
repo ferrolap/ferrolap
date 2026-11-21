@@ -748,7 +748,7 @@ CREATE TABLE [IF NOT EXISTS] db.lineorder (
     lo_revenue    DECIMAL(15,2),
     lo_comment    VARCHAR(128) COMMENT '...'
 )
-DUPLICATE KEY(lo_orderkey, lo_orderdate)       -- 可省略：未写任何 KEY 子句时取定义顺序的前 min(3, 列数) 列
+DUPLICATE KEY(lo_orderkey, lo_orderdate)       -- 本例须显式指定：默认键会包含不满足 p≥38 的 lo_revenue
 DISTRIBUTED BY HASH(lo_orderkey) BUCKETS 8     -- 可省略：RANDOM，BUCKETS = CPU 核数
 PROPERTIES ("orientation" = "column");         -- Duplicate 默认 column；hybrid 阶段 2 且须显式声明
 
