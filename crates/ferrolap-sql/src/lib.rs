@@ -213,9 +213,11 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
                     "nested Ferrolap DDL is unsupported in M2",
                 ));
             }
-            _ => ParsedStatement::Sql(Box::new(
-                ast.map_err(|error| Error::parse(error.to_string()))?,
-            )),
+            _ => {
+                let ast = ast.map_err(|error| Error::parse(error.to_string()))?;
+                ddl::validate_sql(&ast)?;
+                ParsedStatement::Sql(Box::new(ast))
+            }
         };
         statements.push(statement);
         if !matches!(parser.peek_token_ref().token, Token::SemiColon | Token::EOF) {

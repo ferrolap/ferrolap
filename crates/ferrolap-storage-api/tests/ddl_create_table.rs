@@ -523,9 +523,11 @@ async fn ddl_batch_order_and_single_db_cas_retry_preserve_raw_bytes() {
     let (store, _, db) = setup().await;
     let db_key = database_key(db);
     let original = raw(&store, &db_key).await.unwrap();
+    let mut changed_db = DatabaseMeta::new(db, "Db");
+    changed_db.table_epoch = 4;
     let changed = Bytes::from(format!(
         " {} ",
-        String::from_utf8(original.to_vec()).unwrap()
+        String::from_utf8(encode_database_meta(&changed_db).unwrap()).unwrap()
     ));
     let observer = Arc::new(ObservedStore::new(
         store.clone(),
@@ -552,17 +554,24 @@ async fn ddl_batch_order_and_single_db_cas_retry_preserve_raw_bytes() {
         put(name_key, br#"{"format_version":1,"table_id":1}"#.as_slice()),
         put(head_key.clone(), "opaque head"),
         put(
-            MetaKey::new([b"c/dbtc/".as_slice(), &db.0.to_be_bytes()].concat()),
-            Bytes::copy_from_slice(&id.0.to_be_bytes()),
+            db_key.clone(),
+            br#"{"format_version":1,"id":1,"name":"Db","state":"normal","table_epoch":1}"#
+                .as_slice(),
         ),
     ];
     {
         let batches = observer.submitted.lock().unwrap();
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0], ops);
-        assert_eq!(batches[1][0], expect(db_key, Some(changed)));
-        assert_eq!(batches[1][1..], ops[1..]);
+        assert_eq!(batches[1][0], expect(db_key.clone(), Some(changed)));
+        assert_eq!(batches[1][1..8], ops[1..8]);
+        changed_db.table_epoch = 5;
+        assert_eq!(
+            batches[1][8],
+            put(db_key, encode_database_meta(&changed_db).unwrap())
+        );
     }
+    assert_eq!(catalog.get_database(db).await.unwrap(), Some(changed_db));
     assert_eq!(raw(&store, &head_key).await.unwrap(), "opaque head");
 }
 
@@ -1297,10 +1306,9 @@ async fn nonempty_database_without_force_keeps_normal_and_submits_no_batch() {
     );
     assert!(!error.retryable());
     assert!(observer.submitted.lock().unwrap().is_empty());
-    assert_eq!(
-        observed.database_by_name("Db").await.unwrap(),
-        Some(DatabaseMeta::new(db, "Db"))
-    );
+    let db_meta = observed.database_by_name("Db").await.unwrap().unwrap();
+    assert_eq!(db_meta.state, DatabaseState::Normal);
+    assert_eq!(db_meta.table_epoch, 1);
     assert_eq!(observed.list_tables(db).await.unwrap(), [meta]);
 }
 
@@ -1405,6 +1413,8 @@ async fn interrupted_force_drop_hides_dropping_database_and_resumes_by_id() {
 #[tokio::test]
 async fn concurrent_create_cannot_make_unforced_drop_cascade() {
     let (store, catalog, db) = setup().await;
+    let db_key = database_key(db);
+    let original = raw(&store, &db_key).await.unwrap();
     let mut observer = ObservedStore::new(store, []);
     observer.batch_pause = Some((Notify::new(), Notify::new()));
     let observer = Arc::new(observer);
@@ -1431,11 +1441,47 @@ async fn concurrent_create_cannot_make_unforced_drop_cascade() {
         error.message(),
         "database 'Db' is not empty; drop the tables first or use FORCE"
     );
-    assert_eq!(
-        catalog.database_by_name("Db").await.unwrap().unwrap().state,
-        DatabaseState::Normal
-    );
+    let current = catalog.database_by_name("Db").await.unwrap().unwrap();
+    assert_eq!(current.state, DatabaseState::Normal);
+    assert_eq!(current.table_epoch, 1);
     assert_eq!(catalog.list_tables(db).await.unwrap(), [meta]);
+
+    let batches = observer.submitted.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].len(), 5);
+    assert_eq!(batches[0][0], expect(db_key, Some(original)));
+}
+
+#[tokio::test]
+async fn drop_database_retries_with_refreshed_epoch() {
+    for force in [false, true] {
+        let (store, _, db) = setup().await;
+        let db_key = database_key(db);
+        let original = raw(&store, &db_key).await.unwrap();
+        let mut changed_db = DatabaseMeta::new(db, "Db");
+        changed_db.table_epoch = 1;
+        let changed = Bytes::from(encode_database_meta(&changed_db).unwrap());
+
+        let observer = Arc::new(ObservedStore::new(
+            store,
+            [put(db_key.clone(), changed.clone())],
+        ));
+        let catalog = MetaCatalogStore::new(observer.clone());
+        catalog
+            .drop_database("Db", false, force, ddl_head_prefix)
+            .await
+            .unwrap();
+        assert!(catalog.get_database(db).await.unwrap().is_none());
+
+        let batches = observer.submitted.lock().unwrap();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0][0], expect(db_key.clone(), Some(original)));
+        assert_eq!(batches[1][0], expect(db_key.clone(), Some(changed)));
+        changed_db.state = DatabaseState::Dropping;
+        let dropping = Bytes::from(encode_database_meta(&changed_db).unwrap());
+        assert_eq!(batches[1][3], put(db_key.clone(), dropping.clone()));
+        assert_eq!(batches[2][0], expect(db_key, Some(dropping)));
+    }
 }
 
 // Records catalog batches and applies a queued competing write immediately before each batch.

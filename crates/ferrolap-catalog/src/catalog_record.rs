@@ -29,6 +29,8 @@ pub struct DatabaseMeta {
     pub name: String,
     /// Database lifecycle state.
     pub state: DatabaseState,
+    /// Increments with each table created in this database.
+    pub table_epoch: u64,
 }
 
 impl DatabaseMeta {
@@ -39,6 +41,7 @@ impl DatabaseMeta {
             id,
             name: name.into(),
             state: DatabaseState::Normal,
+            table_epoch: 0,
         }
     }
 }
@@ -475,14 +478,21 @@ mod tests {
         let mut db = DatabaseMeta::new(DbId(2), "库");
         assert_record(
             db.clone(),
-            r#"{"format_version":1,"id":2,"name":"库","state":"normal"}"#,
+            r#"{"format_version":1,"id":2,"name":"库","state":"normal","table_epoch":0}"#,
             encode_database_meta,
             decode_database_meta,
         );
+        assert_eq!(
+            decode_database_meta(br#"{"format_version":1,"id":2,"name":"db","state":"normal"}"#)
+                .unwrap_err()
+                .kind(),
+            &ErrorKind::Internal
+        );
         db.state = DatabaseState::Dropping;
+        db.table_epoch = 3;
         assert_record(
             db,
-            r#"{"format_version":1,"id":2,"name":"库","state":"dropping"}"#,
+            r#"{"format_version":1,"id":2,"name":"库","state":"dropping","table_epoch":3}"#,
             encode_database_meta,
             decode_database_meta,
         );

@@ -1,7 +1,7 @@
 # Ferrolap 分布式与元数据详细设计
 
-> **状态**：草案 **r2.9**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
-> **日期**：2026-11-21（r2.9）；2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
+> **状态**：草案 **r2.10**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
+> **日期**：2026-11-21（r2.9–r2.10，UTC+8）；2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
 > **许可证**：Apache-2.0
 > **作者角色**：分布式与元数据（元数据 owner）
 > **本版依据**：
@@ -33,6 +33,7 @@
 | **r2.7** | 2026-11-20 | 以 main 上合入的 r2.6 为底稿，回写架构师 M1 待决项 1 的结论（架构师《M1 核心抽象实施拆分》（2026-11-20）的「待决项结论」及「待决项 1 补充」）：<br>1. §3.1 `CREATE TABLE`：新增 `CatalogStore::allocate_table_id` / `create_table` 签名、整体顺序（`allocate_table_id` → 填 `TableMeta` → `TableFormat::create` → `initial_head_extras` → `check_create_age` → `CatalogStore::create_table`）、批次顺序（第 0 项 `Expect(c/db/{db})`）、head 校验与错误映射<br>2. §3.1 / §3.6.5：`TableId` 与 `TxnId` 同样单调递增、永不复用，失败的 id 作废；它是存储「无主表前缀」GC 的前提。写明 redb 必须用 `Durability::Immediate` 提交 `id/*`<br>3. §3.1 建表与「无主表前缀」GC 的竞态：GC 先写 `g/orphan/{id}` 墓碑再删前缀，`create_table` 批次加 `Expect(g/orphan/{id} = None)`，DDL 层调用 storage-api 的 `check_create_age` 做超龄快速失败检查；失败返回 `Conflict { retryable: true }`，DDL 层换新 id 重试；§1.8 新增 `g/orphan/`、预留 `g/orphandb/`；`MemMetaStore` 只能配 memory 对象存储<br>4. §3.8 DROP DATABASE 第一批加对称的 `Expect(c/db/{db} == Normal 原始字节)`<br>5. §3.6.3 删除 `min_running_start_ms` 别名，只保留 `oldest_active_start`<br>6. `TableMeta` 的分区 / 分桶方案随 M2 的 DDL 加入（M3 持久化之前）<br>7. §1.10 明确包括 M3 redb 在内的各 MetaStore 实现都必须满足的五项语义 |
 | **r2.8** | 2026-11-20 | 按架构师决定：补充 `TableMeta.db_id` 与建表路径规则（§1.8、§3.1；路径规则见存储 §3.4）；事务查询改用 `TxnInfo`，明确 label 重复错误映射，`prepare` 签名冻结推迟到阶段 1（§3.6.3）。 |
 | **r2.9** | 2026-11-21 | 回写架构师结论 Q-T14：空库可直接删除，非空库无 `FORCE` 时拒绝，带 `FORCE` 仍按可续做的多批次流程级联删除（§3.8）；M2 不引入 `ORDER BY` 排序键语法（§3.10.1）。 |
+| **r2.10** | 2026-11-21（UTC+8） | 落实 r2.9 的无 `FORCE` 空库删除与并发建表不变量。CREATE TABLE 同批 `Put` 更新后的 `c/db`（`table_epoch + 1`，`state` 仍为 `Normal`），使删库第一批的 `Expect(c/db)` 与并发建表冲突（§3.1、§3.8）。不新增键空间。 |
 
 ---
 
@@ -261,7 +262,7 @@ pub enum MetaError {
 
 | 前缀 | Key | Value（定义方） | 写入方 / 时机 | 清理 |
 | --- | --- | --- | --- | --- |
-| `c/db/` | `c/db/{db_id}` | `DatabaseMeta`（元数据），含 `state: Normal \| Dropping` | DDL | DROP DATABASE 级联最后一步（§3.8） |
+| `c/db/` | `c/db/{db_id}` | `DatabaseMeta`（元数据），含 `state: Normal \| Dropping` 与必填的 `table_epoch: u64` | DDL | DROP DATABASE 级联最后一步（§3.8） |
 | `c/dbn/` | `c/dbn/{name}` | `db_id` | DDL，`Expect(None)` 保证唯一 | DROP DATABASE 第一批 |
 | `c/tb/` | `c/tb/{table_id}` | `TableMeta`（元数据）：`id`、必填的 `db_id: DbId`（紧跟 `id`）、列、`keys_type`（按用户语法原样保留）、`primary_key`、`orientation`、`clustering_key`、分区 / 分桶方案、属性、`schema_version`、状态（§3.10） | DDL | DROP TABLE 同批 |
 | `c/tbn/` | `c/tbn/{db_id}/{name}` | `table_id` | DDL | DROP TABLE 同批 |
@@ -475,9 +476,10 @@ internal catalog
      - 第 2 项：`head.expects`，原样放入；
      - 第 3 项：`Put c/tb/{id}`，`TableMeta` 的 `id` 后紧跟必填的 `db_id: DbId`，并含 `keys_type` / `primary_key` / `orientation` / `clustering_key`。阶段 0 即使语句带了 UNIQUE / PRIMARY KEY 或 `orientation=row/hybrid`，这些字段也照常写入 MetaStore，写入与查询返回 Unsupported（§3.10.1；`hybrid` 计划在阶段 2，其余在阶段 1）。值按 §1.9 编码：紧凑 JSON，首字段 `format_version = 1`。分区 / 分桶方案随 M2 的 DDL 加入。M3 之前 `c/tb` 只存在于 `MemMetaStore`，增加 `db_id` 无需迁移；
      - 第 4 项：`Put c/tbn/{db}/{name} = id`；
-     - 第 5 项：`head.writes`，原样放入。
+     - 第 5 项：`head.writes`，原样放入；
+     - 第 6 项：`Put c/db/{db}`，同一条 `DatabaseMeta` 的 `table_epoch` 加 1，`state` 仍为 `Normal`。新库从 0 起，字段追加在现有字段之后，沿用紧凑 JSON 和 `format_version = 1`。该 Put 改变 `c/db` 原始字节，与 §3.8 无 `FORCE` 删库第一批的 `Expect(c/db)` 互斥。
   4. **错误映射**：
-     - `c/db` 的 Expect 失败：重读 `c/db`。已不存在或为 `Dropping` → `NotFound(Database)`（MySQL 1049）；只是库属性被并发修改 → 重新读取后重试一次。
+     - `c/db` 的 Expect 失败：重读 `c/db`。已不存在或为 `Dropping` → `NotFound(Database)`（MySQL 1049）；仍为 `Normal` → 基于重读的原始字节及其 `table_epoch` 更新同批的 `Expect` 和 `Put`，重试一次。
      - 名字的 Expect 失败 → `AlreadyExists(Table)`。
      - `g/orphan/{id}` 的 Expect 失败时，`CatalogStore::create_table` 返回 `Conflict { retryable: true }`，原因记为 `OrphanTombstoned`。建表超龄时，`check_create_age` 返回同类冲突，原因记为 `CreateTooSlow`。DDL 层对两种冲突都从 `allocate_table_id` 重新开始，最多重试 3 次；仍失败则映射为 `1105` / `HY000`。旧 id 作废，旧前缀交给 GC。
      - head 的 Expect 失败或出现其他键 → `Internal`。
@@ -787,7 +789,7 @@ catalog 不解码表头。它在写入前校验 `storage_prefix` 非空且符合
 - 库不存在且指定 `IF EXISTS` 时成功。空库（没有仍可见的表）可以直接删除。
 - 第一批写入前先判断是否有仍可见的表。非空库未指定 `FORCE` 时整句失败，不写任何批次、不删除名字、不进入 `Dropping`。返回 `ErrorKind::Internal`（1105 / HY000，`retryable=false`），文案为 `database '<name>' is not empty; drop the tables first or use FORCE`。1064 仅用于语法错误。MVP 无 `RECOVER`，此规则用于避免不可恢复的误删。
 
-未指定 `FORCE` 时，实现必须保证判空与进入 `Dropping` 的第一批写入在并发建表下仍满足同一条件：提交时若已有仍可见的表，须返回上述非空库错误，第一批不得提交，库不得进入 `Dropping`，避免跳过这些表的清理。如何用现有 `Expect` / 重试落实由 M2 P2 实现。
+未指定 `FORCE` 时，实现必须保证判空与进入 `Dropping` 的第一批写入在并发建表下仍满足同一条件：提交时若已有仍可见的表，须返回上述非空库错误，第一批不得提交，库不得进入 `Dropping`，避免跳过这些表的清理。删库先读取 `Normal` 库的 `c/db` 原始字节，再判空，第一批用这些字节作 `Expect(c/db)`。并发建表在发布表的同一批递增 `table_epoch`（§3.1），若先提交，就会使删库的 `Expect(c/db)` 失败。冲突后重读库元数据。同一 ID 的库仍为 `Normal` 时，无 `FORCE` 则重新判空，有仍可见的表就返回上述非空库错误，仍为空则用重读的字节重试。带 `FORCE` 时，同一 ID 的库仍为 `Normal` 就重试第一批。
 
 带 `FORCE` 时逐表执行 DROP TABLE，再删库。清理沿用以下多批次流程，可中断、可续做。空库直接进入删库流程，无需逐表清理。
 

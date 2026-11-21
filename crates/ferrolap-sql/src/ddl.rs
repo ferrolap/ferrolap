@@ -6,7 +6,7 @@ use ferrolap_types::LogicalType;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
     CharacterLength, ColumnDef, ColumnOption, DataType, ExactNumberInfo, ObjectName, ObjectType,
-    Statement, TableConstraint,
+    SetExpr, Statement, TableConstraint,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -50,6 +50,24 @@ fn consume_words(parser: &mut Parser<'_>, words: &[&str]) -> bool {
     true
 }
 
+const UPDATE: (&[&str], &str, &str) = (&["UPDATE"], "UPDATE", "phase 1–2");
+const DELETE: (&[&str], &str, &str) = (&["DELETE"], "DELETE", "phase 1 for primary-key DELETE");
+const INSERT_OVERWRITE: (&[&str], &str, &str) =
+    (&["INSERT", "OVERWRITE"], "INSERT OVERWRITE", "late phase 1");
+
+pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
+    let Statement::Query(query) = statement else {
+        return Ok(());
+    };
+    let (_, feature, stage) = match query.body.as_ref() {
+        SetExpr::Update(_) => UPDATE,
+        SetExpr::Delete(_) => DELETE,
+        SetExpr::Insert(Statement::Insert(insert)) if insert.overwrite => INSERT_OVERWRITE,
+        _ => return Ok(()),
+    };
+    Err(unsupported(feature, stage))
+}
+
 pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
     for (words, feature, stage) in [
         (
@@ -78,9 +96,9 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
             "CREATE EXTERNAL CATALOG",
             "optional M9 (phase 0) for read-only external catalogs",
         ),
-        (&["UPDATE"], "UPDATE", "phase 1–2"),
-        (&["DELETE"], "DELETE", "phase 1 for primary-key DELETE"),
-        (&["INSERT", "OVERWRITE"], "INSERT OVERWRITE", "late phase 1"),
+        UPDATE,
+        DELETE,
+        INSERT_OVERWRITE,
     ] {
         if words_match(parser, words) {
             return Some(Err(unsupported(feature, stage).into()));
@@ -865,6 +883,28 @@ mod tests {
             assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}: {error}");
             assert!(error.message().contains(feature), "{sql}: {error}");
             assert!(error.message().contains(stage), "{sql}: {error}");
+        }
+    }
+    #[test]
+    fn with_prefix_preserves_dml_restrictions() {
+        for dml in [
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "INSERT OVERWRITE t SELECT 1",
+        ] {
+            let plain = parse_statements(dml).unwrap_err();
+            let with = parse_statements(&format!("WITH c AS (SELECT 1) {dml}")).unwrap_err();
+            assert_eq!(with.kind(), &ErrorKind::Unsupported);
+            assert_eq!(with.message(), plain.message());
+        }
+        for sql in [
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c",
+        ] {
+            assert!(matches!(
+                parse_statements(sql).unwrap().as_slice(),
+                [ParsedStatement::Sql(_)]
+            ));
         }
     }
 }

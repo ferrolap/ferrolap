@@ -150,11 +150,29 @@ impl<S: MetaStore> MetaCatalogStore<S> {
         }
     }
 
-    async fn normal_database_bytes(&self, db: DbId, key: &MetaKey) -> Result<Bytes> {
-        if let Some(raw) = self.read(key).await?
-            && decode_database_meta(&raw)?.state == DatabaseState::Normal
-        {
-            return Ok(raw);
+    async fn table_creation_database_ops(
+        &self,
+        db: DbId,
+        key: &MetaKey,
+    ) -> Result<(MetaOp, MetaOp)> {
+        if let Some(raw) = self.read(key).await? {
+            let mut meta = decode_database_meta(&raw)?;
+            if meta.state == DatabaseState::Normal {
+                meta.table_epoch = meta
+                    .table_epoch
+                    .checked_add(1)
+                    .ok_or_else(|| Error::internal("database table epoch overflow"))?;
+                return Ok((
+                    MetaOp::Expect {
+                        key: key.clone(),
+                        expected: Some(raw),
+                    },
+                    MetaOp::Put {
+                        key: key.clone(),
+                        value: encode_database_meta(&meta)?.into(),
+                    },
+                ));
+            }
         }
         Err(Error::new(
             ErrorKind::DatabaseNotFound,
@@ -249,67 +267,60 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
             }
         };
         let name_key = database_name_key(name);
-        let Some(name_raw) = self.read(&name_key).await? else {
+        let Some(mut name_raw) = self.read(&name_key).await? else {
             return missing();
         };
         let id = decode_database_name(&name_raw)?;
         let db_key = database_key(id);
-        let Some(db_raw) = self.read(&db_key).await? else {
-            return missing();
-        };
-        let mut db = decode_database_meta(&db_raw)?;
-        if db.state != DatabaseState::Normal {
-            return missing();
-        }
-        let mut ops = vec![
-            MetaOp::Expect {
-                key: db_key.clone(),
-                expected: Some(db_raw),
-            },
-            MetaOp::Expect {
-                key: name_key.clone(),
-                expected: Some(name_raw),
-            },
-        ];
-        let not_empty = || {
-            Error::internal(format!(
-                "database '{name}' is not empty; drop the tables first or use FORCE"
-            ))
-        };
-        if !force {
-            // A concurrent CREATE changes this value atomically with publishing its table.
-            let key = table_creation_key(id);
-            let expected = self.read(&key).await?;
-            if self.has_indexed_tables(id).await? {
-                return Err(not_empty());
+        loop {
+            let Some(db_raw) = self.read(&db_key).await? else {
+                return missing();
+            };
+            let mut db = decode_database_meta(&db_raw)?;
+            if db.state != DatabaseState::Normal {
+                return missing();
             }
-            ops.push(MetaOp::Expect { key, expected });
-        }
-        db.state = DatabaseState::Dropping;
-        ops.extend([
-            MetaOp::Delete { key: name_key },
-            MetaOp::Put {
-                key: db_key,
-                value: encode_database_meta(&db)?.into(),
-            },
-            MetaOp::Put {
-                key: drop_database_key(id),
-                value: encode_database_drop(unix_millis()?)?.into(),
-            },
-        ]);
-        if let Err(error) = self.apply_database_drop_batch(ops).await {
-            if error.kind() == &ErrorKind::Conflict {
-                match self.database_by_name(name).await? {
-                    None if if_exists => return Ok(()),
-                    Some(current)
-                        if !force && current.id == id && self.has_indexed_tables(id).await? =>
-                    {
-                        return Err(not_empty());
+            // CREATE TABLE changes these database bytes atomically with publishing the table.
+            if !force && self.has_indexed_tables(id).await? {
+                return Err(Error::internal(format!(
+                    "database '{name}' is not empty; drop the tables first or use FORCE"
+                )));
+            }
+            db.state = DatabaseState::Dropping;
+            let ops = vec![
+                MetaOp::Expect {
+                    key: db_key.clone(),
+                    expected: Some(db_raw),
+                },
+                MetaOp::Expect {
+                    key: name_key.clone(),
+                    expected: Some(name_raw),
+                },
+                MetaOp::Delete {
+                    key: name_key.clone(),
+                },
+                MetaOp::Put {
+                    key: db_key.clone(),
+                    value: encode_database_meta(&db)?.into(),
+                },
+                MetaOp::Put {
+                    key: drop_database_key(id),
+                    value: encode_database_drop(unix_millis()?)?.into(),
+                },
+            ];
+            match self.apply_database_drop_batch(ops).await {
+                Ok(()) => break,
+                Err(error) if error.kind() == &ErrorKind::Conflict => {
+                    let Some(current) = self.read(&name_key).await? else {
+                        return missing();
+                    };
+                    if decode_database_name(&current)? != id {
+                        return missing();
                     }
-                    _ => {}
+                    name_raw = current;
                 }
+                Err(error) => return Err(error),
             }
-            return Err(error);
         }
         self.finish_drop_database(id, head_prefix).await
     }
@@ -346,9 +357,6 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
                 MetaOp::Delete { key },
                 MetaOp::Delete {
                     key: drop_database_key(db),
-                },
-                MetaOp::Delete {
-                    key: table_creation_key(db),
                 },
             ])
             .await;
@@ -389,14 +397,11 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
         }
 
         let db_key = database_key(db);
-        let db_raw = self.normal_database_bytes(db, &db_key).await?;
+        let (db_expect, db_put) = self.table_creation_database_ops(db, &db_key).await?;
         let orphan_key = orphan_table_key(meta.id);
         let name_key = table_name_key(db, normalize_table_name(&meta.name));
         let mut ops = vec![
-            MetaOp::Expect {
-                key: db_key.clone(),
-                expected: Some(db_raw),
-            },
+            db_expect,
             MetaOp::Expect {
                 key: orphan_key.clone(),
                 expected: None,
@@ -423,10 +428,7 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
                 key: key.clone(),
                 value: value.clone(),
             },
-            MetaOp::Put {
-                key: table_creation_key(db),
-                value: Bytes::copy_from_slice(&meta.id.0.to_be_bytes()),
-            },
+            db_put,
         ]);
 
         let mut retried = false;
@@ -439,7 +441,7 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
             {
                 BatchOutcome::Applied { .. } => return Ok(()),
                 BatchOutcome::Conflict { key, .. } if key == db_key => {
-                    let db_raw = self.normal_database_bytes(db, &db_key).await?;
+                    let (db_expect, db_put) = self.table_creation_database_ops(db, &db_key).await?;
                     if retried {
                         return Err(Error::conflict(format!(
                             "database {} changed again during table creation",
@@ -447,10 +449,8 @@ impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
                         )));
                     }
                     retried = true;
-                    ops[0] = MetaOp::Expect {
-                        key: db_key.clone(),
-                        expected: Some(db_raw),
-                    };
+                    ops[0] = db_expect;
+                    *ops.last_mut().expect("database Put ends the batch") = db_put;
                 }
                 BatchOutcome::Conflict { key, .. } if key == orphan_key => {
                     return Err(Error::conflict(format!(
@@ -581,11 +581,6 @@ fn unix_millis() -> Result<u64> {
 
 fn drop_database_key(db: DbId) -> MetaKey {
     MetaKey::new([b"g/dropdb/".as_slice(), &db.0.to_be_bytes()].concat())
-}
-
-// The latest published table ID fences an empty-database check against new tables.
-fn table_creation_key(db: DbId) -> MetaKey {
-    MetaKey::new([b"c/dbtc/".as_slice(), &db.0.to_be_bytes()].concat())
 }
 
 fn map_meta_error(error: MetaError) -> Error {
