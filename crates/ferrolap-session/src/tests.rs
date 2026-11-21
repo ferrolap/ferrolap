@@ -721,6 +721,46 @@ async fn select_binds_table_function_alias_and_explicit_column_alias() {
 }
 
 #[tokio::test]
+async fn select_binds_table_function_alias_and_default_column() {
+    let engine = Engine::open();
+    let result = batch(
+        engine
+            .execute_sql("SELECT NUMBERS.value FROM generate_series(1, 3) AS numbers")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(result.schema().field(0).name(), "value");
+    assert_eq!(result.num_rows(), 3);
+}
+
+#[tokio::test]
+async fn group_by_prefers_table_function_default_column_over_projection_alias() {
+    let engine = Engine::open();
+    let QueryOutput::Rows { mut stream, .. } = engine
+        .execute_sql(
+            "SELECT 1 AS VALUE, COUNT(*) AS n FROM generate_series(1, 3) AS numbers GROUP BY VALUE",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected grouped rows");
+    };
+    let mut groups = 0;
+    while let Some(result) = stream.next().await {
+        let result = result.unwrap();
+        let counts = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap();
+        assert!(counts.iter().all(|count| count == Some(1)));
+        groups += result.num_rows();
+    }
+    assert_eq!(groups, 3);
+}
+
+#[tokio::test]
 async fn unconsumed_select_results_hold_shared_memory_until_dropped() {
     let mut engine = Engine::open();
     engine.executor = DataFusionExecutor::with_memory_limit(96 * 1024);

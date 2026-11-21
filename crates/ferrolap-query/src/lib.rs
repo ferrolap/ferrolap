@@ -127,8 +127,8 @@ impl DataFusionExecutor {
         let (schemas, snapshots) =
             catalog::bind_tables(&session, database, source, references).await?;
         ctx.snapshots = Arc::new(snapshots);
-        identifiers::rewrite(query, database, &schemas)?;
         let state = session.state();
+        identifiers::rewrite(query, database, &schemas, &state)?;
         let logical = state
             .statement_to_plan(DfStatement::Statement(Box::new(statement)))
             .await

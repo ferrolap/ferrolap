@@ -1,6 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
+use datafusion::catalog::TableFunctionArgs;
+use datafusion::common::{DFSchema, DataFusionError, Result as DfResult};
+use datafusion::execution::SessionState;
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::sql::planner::object_name_to_table_reference;
 use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_sql::{Ident as PolicyIdent, IdentifierPolicy, MySqlPolicy};
 use sqlparser::ast::{
@@ -10,7 +16,7 @@ use sqlparser::ast::{
     TableWithJoins, Visit, VisitMut, Visitor, VisitorMut, With,
 };
 
-use super::catalog::Schemas;
+use super::{catalog::Schemas, query_error};
 type Ctes = BTreeMap<String, Vec<Ident>>;
 
 fn matches(reference: &Ident, defined: &Ident) -> bool {
@@ -130,8 +136,18 @@ pub(super) fn resolve_tables(query: &mut Query) -> Result<BTreeSet<ObjectName>> 
     Ok(names.tables)
 }
 
-pub(super) fn rewrite(query: &mut Query, database: Option<&str>, schemas: &Schemas) -> Result<()> {
-    Binder { database, schemas }.query(query, &Ctes::new(), &[])?;
+pub(super) fn rewrite(
+    query: &mut Query,
+    database: Option<&str>,
+    schemas: &Schemas,
+    state: &SessionState,
+) -> Result<()> {
+    Binder {
+        database,
+        schemas,
+        state,
+    }
+    .query(query, &Ctes::new(), &[])?;
     Ok(())
 }
 
@@ -211,6 +227,7 @@ impl Scope {
 struct Binder<'a> {
     database: Option<&'a str>,
     schemas: &'a Schemas,
+    state: &'a SessionState,
 }
 
 impl Binder<'_> {
@@ -483,12 +500,45 @@ impl Binder<'_> {
                 (qualifier, alias.as_ref(), names, is_cte)
             }
             TableFactor::Table {
-                args: Some(_),
+                name,
+                args: Some(args),
                 alias,
                 ..
+            } => {
+                // DataFusion names an unaliased scan of this AST form `name()`.
+                let name = name
+                    .0
+                    .first()
+                    .and_then(|part| part.as_ident())
+                    .ok_or_else(|| Error::invalid_argument("expected a table function name"))?
+                    .to_string();
+                let columns = self
+                    .function_columns(&name, &args.args, false)
+                    .map_err(query_error)?;
+                (
+                    vec![Ident::with_quote('`', format!("{name}()"))],
+                    alias.as_ref(),
+                    columns,
+                    false,
+                )
             }
-            | TableFactor::Function { alias, .. }
-            | TableFactor::TableFunction { alias, .. } => {
+            TableFactor::Function {
+                name, args, alias, ..
+            } => {
+                let reference =
+                    object_name_to_table_reference(name.clone(), false).map_err(query_error)?;
+                let name = reference.table();
+                let columns = self
+                    .function_columns(name, args, true)
+                    .map_err(query_error)?;
+                (
+                    vec![Ident::with_quote('`', name)],
+                    alias.as_ref(),
+                    columns,
+                    false,
+                )
+            }
+            TableFactor::TableFunction { alias, .. } => {
                 (Vec::new(), alias.as_ref(), Vec::new(), false)
             }
             TableFactor::Derived {
@@ -545,6 +595,64 @@ impl Binder<'_> {
             }],
             merged: false,
         })
+    }
+
+    fn function_columns(
+        &self,
+        name: &str,
+        args: &[FunctionArg],
+        allow_named: bool,
+    ) -> DfResult<Vec<Ident>> {
+        let function =
+            self.state.table_functions().get(name).ok_or_else(|| {
+                DataFusionError::Plan(format!("table function '{name}' not found"))
+            })?;
+        let schema = DFSchema::empty();
+        // Match DataFusion's argument coercion and constant folding before asking
+        // the registered function for its provider. Its schema can depend on the arguments.
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_config_options(self.state.config_options().clone())
+                .with_query_execution_start_time(
+                    self.state.execution_props().query_execution_start_time,
+                )
+                .build(),
+        );
+        let args = args
+            .iter()
+            .map(|arg| {
+                let expr = match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => expr,
+                    FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(expr),
+                        ..
+                    } if allow_named => expr,
+                    _ => {
+                        return Err(DataFusionError::Plan(format!(
+                            "Unsupported function argument: {arg}"
+                        )));
+                    }
+                };
+                let expr = self.state.create_logical_expr_from_sql_expr(
+                    sqlparser::ast::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias: None,
+                    },
+                    &schema,
+                )?;
+                simplifier
+                    .coerce(expr, &schema)
+                    .and_then(|expr| simplifier.simplify(expr))
+            })
+            .collect::<DfResult<Vec<_>>>()?;
+        let provider =
+            function.create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
+        Ok(provider
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| Ident::with_quote('`', field.name()))
+            .collect())
     }
 
     fn table_columns(&self, db: &str, table: &str) -> Vec<Ident> {
