@@ -428,6 +428,78 @@ impl MemMetaStore {
         state.reap_expired(now, self.watch_capacity)
     }
 
+    /// Applies a batch only if its preconditions and the publication check pass.
+    ///
+    /// The check runs under the metadata lock immediately before applying the
+    /// batch. It must be brief, avoid panicking, and must not call back into the
+    /// store. A rejected check returns its error without applying the batch.
+    /// Expired lease reclamation may still occur before the batch is rejected.
+    pub fn write_batch_checked<E>(
+        &self,
+        ops: Vec<MetaOp>,
+        check: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> MetaResult<std::result::Result<BatchOutcome, E>> {
+        // Re-home caller bytes before taking the lock: a custom `Bytes` owner's `Drop`
+        // may call back into the store, so nothing caller-owned may be freed under it.
+        let ops = own_ops(ops);
+        let (mut state, now) = self.state_for_write()?;
+        self.limits.check_batch(&ops)?;
+        for op in &ops {
+            if let MetaOp::PutLeased { lease, .. } = op
+                && !state.leases.contains_key(&lease.0)
+            {
+                return Err(MetaError::LeaseNotFound(*lease));
+            }
+        }
+        for op in &ops {
+            if let MetaOp::Expect { key, expected } = op {
+                let actual = state.value(key.as_slice(), now);
+                if actual != *expected {
+                    return Ok(Ok(BatchOutcome::Conflict {
+                        key: key.clone(),
+                        actual,
+                    }));
+                }
+            }
+        }
+
+        if let Err(error) = check() {
+            return Ok(Err(error));
+        }
+        let revision = state.advance_revision()?;
+        let mut events = Vec::new();
+        for op in ops {
+            let (key, value, lease) = match op {
+                MetaOp::Put { key, value } => (key, value, None),
+                MetaOp::PutLeased { key, value, lease } => (key, value, Some(lease)),
+                MetaOp::Delete { key } => {
+                    if state.entries.remove(&key.0).is_some() {
+                        events.push((key.clone(), WatchEvent::Delete { key, revision }));
+                    }
+                    continue;
+                }
+                MetaOp::Expect { .. } => continue,
+            };
+            state.entries.insert(
+                key.0.clone(),
+                Entry {
+                    value: value.clone(),
+                    lease,
+                },
+            );
+            events.push((
+                key.clone(),
+                WatchEvent::Put {
+                    key,
+                    value,
+                    revision,
+                },
+            ));
+        }
+        state.publish(revision, events, self.watch_capacity);
+        Ok(Ok(BatchOutcome::Applied { revision }))
+    }
+
     fn lock_state(&self) -> LockResult<Locked<'_>> {
         let wrap = |guard| Locked { guard: Some(guard) };
         self.state
@@ -544,62 +616,8 @@ impl MetaStore for MemMetaStore {
     }
 
     async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
-        // Re-home caller bytes before taking the lock: a custom `Bytes` owner's `Drop`
-        // may call back into the store, so nothing caller-owned may be freed under it.
-        let ops = own_ops(ops);
-        let (mut state, now) = self.state_for_write()?;
-        self.limits.check_batch(&ops)?;
-        for op in &ops {
-            if let MetaOp::PutLeased { lease, .. } = op
-                && !state.leases.contains_key(&lease.0)
-            {
-                return Err(MetaError::LeaseNotFound(*lease));
-            }
-        }
-        for op in &ops {
-            if let MetaOp::Expect { key, expected } = op {
-                let actual = state.value(key.as_slice(), now);
-                if actual != *expected {
-                    return Ok(BatchOutcome::Conflict {
-                        key: key.clone(),
-                        actual,
-                    });
-                }
-            }
-        }
-
-        let revision = state.advance_revision()?;
-        let mut events = Vec::new();
-        for op in ops {
-            let (key, value, lease) = match op {
-                MetaOp::Put { key, value } => (key, value, None),
-                MetaOp::PutLeased { key, value, lease } => (key, value, Some(lease)),
-                MetaOp::Delete { key } => {
-                    if state.entries.remove(&key.0).is_some() {
-                        events.push((key.clone(), WatchEvent::Delete { key, revision }));
-                    }
-                    continue;
-                }
-                MetaOp::Expect { .. } => continue,
-            };
-            state.entries.insert(
-                key.0.clone(),
-                Entry {
-                    value: value.clone(),
-                    lease,
-                },
-            );
-            events.push((
-                key.clone(),
-                WatchEvent::Put {
-                    key,
-                    value,
-                    revision,
-                },
-            ));
-        }
-        state.publish(revision, events, self.watch_capacity);
-        Ok(BatchOutcome::Applied { revision })
+        let outcome = self.write_batch_checked(ops, || Ok(()))?;
+        Ok(outcome.unwrap_or_else(|never: std::convert::Infallible| match never {}))
     }
 
     async fn next_id(&self, seq: IdSequence, n: u64) -> MetaResult<Range<u64>> {

@@ -4,6 +4,7 @@
 
 mod catalog;
 mod identifiers;
+mod insert;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,7 +25,7 @@ use ferrolap_storage_api::{SnapshotSet, TableFormat};
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
-use sqlparser::ast::Statement;
+use sqlparser::ast::{Query, Statement};
 use tokio_util::sync::CancellationToken;
 
 /// Statement execution context supplied to the query executor.
@@ -116,19 +117,8 @@ impl DataFusionExecutor {
             },
             _ => return Err(Error::unsupported("expected SELECT or EXPLAIN")),
         };
-        identifiers::check_read_only(query)?;
-        let references = identifiers::resolve_tables(query)?;
-
-        let mut config = SessionConfig::new()
-            .with_create_default_catalog_and_schema(false)
-            .with_default_catalog_and_schema("ferrolap", database.unwrap_or(""));
-        config.options_mut().sql_parser.enable_ident_normalization = false;
-        let session = SessionContext::new_with_config_rt(config, self.runtime.clone());
-        let (schemas, snapshots) =
-            catalog::bind_tables(&session, database, source, references).await?;
-        ctx.snapshots = Arc::new(snapshots);
+        let session = self.bind_query(query, &mut ctx, database, source).await?;
         let state = session.state();
-        identifiers::rewrite(query, database, &schemas, &state)?;
         let logical = state
             .statement_to_plan(DfStatement::Statement(Box::new(statement)))
             .await
@@ -154,6 +144,28 @@ impl DataFusionExecutor {
             Ok(batch)
         });
         Ok((schema, result.boxed()))
+    }
+
+    async fn bind_query(
+        &self,
+        query: &mut Query,
+        ctx: &mut QueryContext,
+        database: Option<&str>,
+        source: QueryCatalog<'_>,
+    ) -> Result<SessionContext> {
+        identifiers::check_read_only(query)?;
+        let references = identifiers::resolve_tables(query)?;
+
+        let mut config = SessionConfig::new()
+            .with_create_default_catalog_and_schema(false)
+            .with_default_catalog_and_schema("ferrolap", database.unwrap_or(""));
+        config.options_mut().sql_parser.enable_ident_normalization = false;
+        let session = SessionContext::new_with_config_rt(config, self.runtime.clone());
+        let (schemas, snapshots) =
+            catalog::bind_tables(&session, database, source, references).await?;
+        ctx.snapshots = Arc::new(snapshots);
+        identifiers::rewrite(query, database, &schemas, &session.state())?;
+        Ok(session)
     }
 }
 

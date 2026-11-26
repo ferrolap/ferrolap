@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::future::{Future, ready};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,7 +7,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 
-use ferrolap_catalog::{BatchOutcome, MetaError, MetaStore, ReadOptions, table_head_key};
+use ferrolap_catalog::{
+    BatchOutcome, MemMetaStore, MetaError, MetaStore, ReadOptions, table_head_key,
+};
 use ferrolap_common::{Error, ErrorKind, Result, TableId};
 
 use crate::{
@@ -29,8 +32,8 @@ pub(super) const MAX_FILES: u32 = 10_000;
 /// Head CAS conflicts in the same data epoch can retry against the latest
 /// snapshot, up to ten retries. An epoch change ends the commit with a
 /// nonretryable conflict. A failed extra precondition is returned to the caller.
-pub struct MemCommitter {
-    meta: Arc<dyn MetaStore>,
+pub struct MemCommitter<S: MetaStore + ?Sized = dyn MetaStore> {
+    meta: Arc<S>,
     store: Arc<dyn ObjectStore>,
 }
 
@@ -55,7 +58,10 @@ fn meta_error(error: MetaError) -> Error {
     }
 }
 
-pub(super) async fn read_head(meta: &dyn MetaStore, table: TableId) -> Result<(Bytes, TableHead)> {
+pub(super) async fn read_head(
+    meta: &(impl MetaStore + ?Sized),
+    table: TableId,
+) -> Result<(Bytes, TableHead)> {
     let raw = meta
         .get(table_head_key(table).as_slice(), ReadOptions::default())
         .await
@@ -159,12 +165,57 @@ fn extra_ops(extras: CommitExtras, limit: usize) -> Result<Vec<MetaOp>> {
 }
 
 #[async_trait]
-impl Committer for MemCommitter {
+impl<S: MetaStore + ?Sized> Committer for MemCommitter<S> {
     async fn commit(
         &self,
         table: TableId,
         pending: crate::PendingCommit,
         extras: CommitExtras,
+    ) -> Result<CommitOutcome> {
+        self.commit_with(table, pending, extras, |ops| async {
+            self.meta.write_batch(ops).await.map_err(meta_error)
+        })
+        .await
+    }
+}
+
+impl MemCommitter<MemMetaStore> {
+    /// Uses a process-local metadata store and an in-memory object store.
+    pub fn new_in_memory(meta: Arc<MemMetaStore>, store: Arc<dyn ObjectStore>) -> Self {
+        Self { meta, store }
+    }
+
+    /// Commits through the in-memory metadata batch with a final publication check.
+    ///
+    /// The check runs with the metadata lock held, after preconditions pass.
+    /// Returning an error prevents publication. The check must not access the
+    /// metadata store.
+    pub async fn commit_checked(
+        &self,
+        table: TableId,
+        pending: crate::PendingCommit,
+        extras: CommitExtras,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<CommitOutcome> {
+        self.commit_with(table, pending, extras, |ops| {
+            ready(
+                self.meta
+                    .write_batch_checked(ops, &check)
+                    .map_err(meta_error)
+                    .and_then(|outcome| outcome),
+            )
+        })
+        .await
+    }
+}
+
+impl<S: MetaStore + ?Sized> MemCommitter<S> {
+    async fn commit_with<F: Future<Output = Result<BatchOutcome>>>(
+        &self,
+        table: TableId,
+        pending: crate::PendingCommit,
+        extras: CommitExtras,
+        publish: impl Fn(Vec<MetaOp>) -> F,
     ) -> Result<CommitOutcome> {
         let extras = extra_ops(extras, self.meta.limits().max_batch_ops)?;
         let start = Instant::now();
@@ -304,7 +355,7 @@ impl Committer for MemCommitter {
                 },
             ];
             ops.extend(extras.iter().cloned());
-            match self.meta.write_batch(ops).await.map_err(meta_error)? {
+            match publish(ops).await? {
                 BatchOutcome::Applied { .. } => {
                     return Ok(CommitOutcome::Committed(CommitResult {
                         table,
@@ -370,7 +421,7 @@ fn summarize(manifests: &[ManifestRef]) -> Result<TableSummary> {
 }
 
 #[async_trait]
-impl SnapshotDiff for MemCommitter {
+impl<S: MetaStore + ?Sized> SnapshotDiff for MemCommitter<S> {
     async fn changes_between(
         &self,
         table: TableId,
@@ -436,7 +487,7 @@ impl SnapshotDiff for MemCommitter {
     }
 }
 
-impl MemCommitter {
+impl<S: MetaStore + ?Sized> MemCommitter<S> {
     async fn files(&self, snapshot: &Snapshot) -> Result<BTreeMap<String, crate::DataFileEntry>> {
         let mut files = BTreeMap::new();
         for reference in &snapshot.manifests {
