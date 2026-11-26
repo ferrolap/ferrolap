@@ -1059,6 +1059,7 @@ async fn insert_admission_uses_load_slots_and_select_also_uses_query_slots() {
     let load = engine.load_slots.try_acquire().unwrap();
     for sql in [
         "INSERT INTO T (id) VALUES (1)",
+        "INSERT INTO T (id) WITH c AS (SELECT 1) (VALUES (4))",
         "INSERT INTO T (id) SELECT 1",
     ] {
         let start = Instant::now();
@@ -1083,18 +1084,19 @@ async fn insert_admission_uses_load_slots_and_select_also_uses_query_slots() {
     assert!(start.elapsed() >= engine.queue_timeout);
     assert_eq!(engine.load_slots.available_permits(), 1);
     assert!(engine.transactions.get(TxnId(1)).await.unwrap().is_none());
-    assert_eq!(affected(&session, "INSERT INTO T (id) VALUES (2)").await, 1);
-    assert_eq!(
-        affected(
-            &session,
-            "INSERT INTO T (id) WITH c AS (SELECT 1) VALUES (4)"
-        )
-        .await,
-        1
-    );
+    for sql in [
+        "INSERT INTO T (id) VALUES (2)",
+        "INSERT INTO T (id) WITH c AS (SELECT 1) VALUES (4)",
+        "INSERT INTO T (id) WITH c AS (SELECT 1) (VALUES (5))",
+        "INSERT INTO T (id) WITH c AS (SELECT 1) ((WITH d AS (SELECT 2) (VALUES (6))))",
+    ] {
+        assert_eq!(affected(&session, sql).await, 1);
+    }
     assert_eq!(engine.query_slots.available_permits(), 0);
 
-    let mut queued = Box::pin(session.execute_sql("INSERT INTO T (id) SELECT 3"));
+    let mut queued = Box::pin(
+        session.execute_sql("INSERT INTO T (id) WITH c AS (SELECT 3) ((SELECT * FROM c))"),
+    );
     assert!(futures::poll!(&mut queued).is_pending());
     drop(queued);
     assert_eq!(engine.load_slots.available_permits(), 1);
@@ -1108,7 +1110,7 @@ async fn insert_admission_uses_load_slots_and_select_also_uses_query_slots() {
     assert_eq!(rows, 1);
     assert_eq!(engine.load_slots.available_permits(), 1);
     assert_eq!(engine.query_slots.available_permits(), 1);
-    assert_eq!(table_count(&session).await, 3);
+    assert_eq!(table_count(&session).await, 5);
 }
 
 #[tokio::test(start_paused = true)]

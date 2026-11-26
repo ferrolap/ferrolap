@@ -431,8 +431,9 @@ impl MemMetaStore {
     /// Applies a batch only if its preconditions and the publication check pass.
     ///
     /// The check runs under the metadata lock immediately before applying the
-    /// batch. It must be brief and must not call back into the store. A rejected
-    /// check returns its error without applying the batch.
+    /// batch. It must be brief, avoid panicking, and must not call back into the
+    /// store. A rejected check returns its error without applying the batch.
+    /// Expired lease reclamation may still occur before the batch is rejected.
     pub fn write_batch_checked<E>(
         &self,
         ops: Vec<MetaOp>,

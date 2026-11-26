@@ -453,11 +453,13 @@ impl EmbeddedSession<'_> {
                     id,
                 } => return self.engine.kill_query(id),
                 Statement::Insert(insert) => {
-                    let admission = if insert
-                        .source
-                        .as_ref()
-                        .is_some_and(|query| matches!(query.body.as_ref(), SetExpr::Values(_)))
-                    {
+                    let admission = if insert.source.as_ref().is_some_and(|query| {
+                        let mut body = query.body.as_ref();
+                        while let SetExpr::Query(query) = body {
+                            body = query.body.as_ref();
+                        }
+                        matches!(body, SetExpr::Values(_))
+                    }) {
                         Admission::Values
                     } else {
                         Admission::InsertSelect
