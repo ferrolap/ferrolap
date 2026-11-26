@@ -107,6 +107,14 @@ pub struct StorageConfig {
     /// Object-store backend. Defaults to memory when omitted.
     #[serde(default)]
     pub backend: StorageBackend,
+    /// Process-local data directory (MVP §5.6). Defaults to `./data`.
+    ///
+    /// MetaStore files live at `<data_dir>/meta/ferrolap.redb`; the process
+    /// mutex is `<data_dir>/LOCK`. Modeling this field does not change the
+    /// default of [`StorageBackend`] and does not switch `Engine::open()` off
+    /// the memory MetaStore.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: String,
     /// Minimum age for orphan collection as a duration string.
     #[serde(default = "default_orphan_grace_period")]
     pub orphan_grace_period: String,
@@ -155,6 +163,10 @@ fn default_true() -> bool {
 
 fn default_stream_load_max_timeout() -> String {
     "30m".to_owned()
+}
+
+fn default_data_dir() -> String {
+    "./data".into()
 }
 
 fn default_orphan_grace_period() -> String {
@@ -209,6 +221,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             backend: StorageBackend::default(),
+            data_dir: default_data_dir(),
             orphan_grace_period: default_orphan_grace_period(),
             txn_timeout: default_txn_timeout(),
             gc_clock_skew_margin: default_skew(),
@@ -597,5 +610,33 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.server.listen_host, "127.0.0.1");
         assert!(!cfg.postgres.enabled);
+        assert_eq!(cfg.storage.data_dir, "./data");
+    }
+
+    #[test]
+    fn omitted_storage_data_dir_defaults_to_dot_data() {
+        for input in ["", "[storage]\ntxn_timeout = \"25m\""] {
+            assert_eq!(Config::load_str(input).unwrap().storage.data_dir, "./data");
+        }
+        assert_eq!(Config::default().storage.data_dir, "./data");
+    }
+
+    #[test]
+    fn explicit_storage_data_dir_is_honored() {
+        let cfg = Config::load_str("[storage]\ndata_dir = \"/var/lib/ferrolap\"\n").unwrap();
+        assert_eq!(cfg.storage.data_dir, "/var/lib/ferrolap");
+        assert_eq!(cfg.storage.backend, StorageBackend::Memory);
+    }
+
+    #[test]
+    fn storage_backend_default_remains_memory_when_data_dir_is_set() {
+        let cfg = Config::load_str("[storage]\ndata_dir = \"./data\"\n").unwrap();
+        assert_eq!(cfg.storage.backend, StorageBackend::Memory);
+        assert_eq!(cfg.storage.data_dir, "./data");
+        let sample = Config::load_str(include_str!("../../../conf/ferrolap.toml")).unwrap();
+        assert_eq!(sample.storage.data_dir, "./data");
+        // The sample file sets backend = "local"; the default when the key is
+        // omitted must remain memory (issue #18 stays open; do not change it).
+        assert_eq!(sample.storage.backend, StorageBackend::Local);
     }
 }
