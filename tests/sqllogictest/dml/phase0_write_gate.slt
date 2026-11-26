@@ -1,0 +1,88 @@
+# The session test insert_write_gate_preserves_ddl_and_existing_query_rejections covers
+# a Duplicate/column table with a primary_key supplied through catalog metadata.
+
+statement ok
+CREATE DATABASE WriteGateDb
+
+statement ok
+USE WriteGateDb
+
+statement ok
+CREATE TABLE PrimaryRows (id INT NOT NULL) PRIMARY KEY (id) PROPERTIES ('orientation'='column')
+
+statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+INSERT INTO PrimaryRows VALUES (1)
+
+statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+INSERT INTO PrimaryRows SELECT 1
+
+query TTTTTT
+DESC PrimaryRows
+----
+id INT NO PRI NULL (empty)
+
+statement ok
+TRUNCATE TABLE PrimaryRows
+
+statement ok
+DROP TABLE PrimaryRows
+
+statement ok
+CREATE TABLE UniqueRows (id INT) UNIQUE KEY (id) PROPERTIES ('orientation'='column')
+
+statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+INSERT INTO UniqueRows VALUES (1)
+
+statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+INSERT INTO UniqueRows SELECT 1
+
+query TTTTTT
+DESC UniqueRows
+----
+id INT YES UNI NULL (empty)
+
+statement ok
+TRUNCATE TABLE UniqueRows
+
+statement ok
+DROP TABLE UniqueRows
+
+statement ok
+CREATE TABLE RowRows (id INT) PROPERTIES ('orientation'='row')
+
+statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+INSERT INTO RowRows VALUES (1)
+
+statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+INSERT INTO RowRows SELECT 1
+
+query TTTTTT
+DESC RowRows
+----
+id INT YES MUL NULL (empty)
+
+statement ok
+TRUNCATE TABLE RowRows
+
+statement ok
+DROP TABLE RowRows
+
+statement ok
+CREATE TABLE HybridRows (id INT) PROPERTIES ('orientation'='hybrid')
+
+statement error ^unsupported: orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly$
+INSERT INTO HybridRows VALUES (1)
+
+statement error ^unsupported: orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly$
+INSERT INTO HybridRows SELECT 1
+
+query TTTTTT
+DESC HybridRows
+----
+id INT YES MUL NULL (empty)
+
+statement ok
+TRUNCATE TABLE HybridRows
+
+statement ok
+DROP TABLE HybridRows

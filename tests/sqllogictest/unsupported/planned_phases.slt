@@ -1,0 +1,59 @@
+statement ok
+CREATE DATABASE UnsupportedDb
+
+statement ok
+USE UnsupportedDb
+
+statement ok
+CREATE TABLE T (id INT)
+
+statement error ^unsupported: UPDATE is unsupported in M2 \(phase 1–2\)$
+UPDATE T SET id = 2
+
+statement error ^unsupported: DELETE is unsupported in M2 \(phase 1 for primary-key DELETE\)$
+DELETE FROM T
+
+statement error ^unsupported: INSERT OVERWRITE is unsupported in M2 \(late phase 1\)$
+INSERT OVERWRITE T SELECT 2
+
+statement error ^unsupported: ALTER TABLE is unsupported in M2 \(phase 0 unsupported; ADD/DROP COLUMN may be supported in M7\)$
+ALTER TABLE T ADD COLUMN note INT
+
+statement error ^unsupported: ALTER TABLE is unsupported in M2 \(phase 0 unsupported; ADD/DROP COLUMN may be supported in M7\)$
+ALTER TABLE T DROP COLUMN id
+
+statement error ^unsupported: AGGREGATE KEY is unsupported in M2 \(phase 1–2\)$
+CREATE TABLE Agg (id INT) AGGREGATE KEY (id)
+
+statement error ^unsupported: PARTITION BY is unsupported in M2 \(phase 1\)$
+CREATE TABLE Partitioned (id INT) PARTITION BY RANGE (id) ()
+
+statement error ^unsupported: CREATE INDEX is unsupported in M2 \(phase 2\)$
+CREATE INDEX ix ON T (id)
+
+statement error ^unsupported: CREATE UNIQUE INDEX is unsupported in M2 \(phase 2; secondary UNIQUE is unsupported in phase 1\)$
+CREATE UNIQUE INDEX ux ON T (id)
+
+statement error ^unsupported: multiple table keys or secondary UNIQUE constraints is unsupported in M2 \(phase 1 introduces the table key implementation\)$
+CREATE TABLE t (a INT, b INT) UNIQUE KEY(a) UNIQUE KEY(b)
+
+statement error ^unsupported: multiple table keys or secondary UNIQUE constraints is unsupported in M2 \(phase 1 introduces the table key implementation\)$
+CREATE TABLE t (a INT, UNIQUE KEY u(a))
+
+statement error ^unsupported: multiple table keys or secondary UNIQUE constraints is unsupported in M2 \(phase 1 introduces the table key implementation\)$
+CREATE TABLE t (a INT UNIQUE)
+
+statement error ^unsupported: CREATE MATERIALIZED VIEW is unsupported in M2 \(phase 4\)$
+CREATE MATERIALIZED VIEW Summary AS SELECT id FROM T
+
+statement error ^unsupported: CREATE DYNAMIC TABLE is unsupported in M2 \(phase 4\)$
+CREATE DYNAMIC TABLE Live AS SELECT id FROM T
+
+statement error ^unsupported: CREATE EXTERNAL CATALOG is unsupported in M2 \(optional M9 \(phase 0\) for read-only external catalogs\)$
+CREATE EXTERNAL CATALOG ExternalSource
+
+statement error ^unsupported: TRUNCATE PARTITION is unsupported in M2 \(phase 1\)$
+TRUNCATE TABLE T PARTITION (p)
+
+statement error ^unsupported: CREATE TABLE ORDER BY is unsupported in M2 \(no planned phase\)$
+CREATE TABLE Ordered (id INT) ORDER BY (id)

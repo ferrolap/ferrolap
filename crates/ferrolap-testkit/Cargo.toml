@@ -11,5 +11,14 @@ description = "In-process test helpers. Benchmark query text is generated at run
 [dependencies]
 ferrolap-session = { workspace = true }
 
+[dev-dependencies]
+arrow = { workspace = true }
+async-trait = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-protocol = { workspace = true }
+futures = { workspace = true }
+sqllogictest = { workspace = true }
+tokio = { workspace = true }
+
 [lints]
 workspace = true

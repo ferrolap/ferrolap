@@ -1,0 +1,47 @@
+statement ok
+CREATE DATABASE InsertDb
+
+statement ok
+USE InsertDb
+
+statement ok
+CREATE TABLE InputRows (Id INT NOT NULL, Note VARCHAR(20))
+
+statement ok
+CREATE TABLE OutputRows (Id INT NOT NULL, Note VARCHAR(20))
+
+statement count 2
+INSERT INTO InputRows (nOTE, iD) VALUES ('violet', 5), ('amber', 3)
+
+statement count 1
+INSERT INTO InputRows (ID) VALUES (8)
+
+statement count 3
+INSERT INTO OutputRows (note, id) SELECT Note, Id FROM InputRows
+
+query IT
+SELECT Id, Note FROM OutputRows ORDER BY Id
+----
+3 amber
+5 violet
+8 NULL
+
+statement error ^invalid argument: INSERT requires a value for NOT NULL column 'Id'$
+INSERT INTO OutputRows (id) VALUES (10), (NULL)
+
+query IT
+SELECT Id, Note FROM OutputRows ORDER BY Id
+----
+3 amber
+5 violet
+8 NULL
+
+statement error ^invalid argument: INSERT requires a value for NOT NULL column 'Id'$
+INSERT INTO OutputRows (id) SELECT id FROM InputRows UNION ALL SELECT NULL
+
+query IT
+SELECT Id, Note FROM OutputRows ORDER BY Id
+----
+3 amber
+5 violet
+8 NULL

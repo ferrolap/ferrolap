@@ -1,0 +1,97 @@
+statement ok
+CREATE DATABASE KeysDb
+
+statement ok
+USE KeysDb
+
+statement ok
+CREATE TABLE ExplicitKeys (a INT, b INT, c INT, d INT, note STRING) DUPLICATE KEY (A,b,c,d) DISTRIBUTED BY HASH (B,a) BUCKETS 4
+
+query TT
+SHOW CREATE TABLE ExplicitKeys
+----
+ExplicitKeys CREATE TABLE `ExplicitKeys` (\n  `a` INT,\n  `b` INT,\n  `c` INT,\n  `d` INT,\n  `note` STRING\n)\nDUPLICATE KEY (`a`, `b`, `c`, `d`)\nDISTRIBUTED BY HASH (`b`, `a`) BUCKETS 4\nPROPERTIES ("orientation"="column")
+
+statement ok
+CREATE TABLE ImplicitKeys (a INT, b INT, c INT, d STRING) DISTRIBUTED BY RANDOM BUCKETS 2
+
+query TT
+SHOW CREATE TABLE ImplicitKeys
+----
+ImplicitKeys CREATE TABLE `ImplicitKeys` (\n  `a` INT,\n  `b` INT,\n  `c` INT,\n  `d` STRING\n)\nDUPLICATE KEY (`a`, `b`, `c`)\nDISTRIBUTED BY RANDOM BUCKETS 2\nPROPERTIES ("orientation"="column")
+
+query TTTTTT
+DESC ImplicitKeys
+----
+a INT YES MUL NULL (empty)
+b INT YES MUL NULL (empty)
+c INT YES MUL NULL (empty)
+d STRING YES (empty) NULL (empty)
+
+statement ok
+CREATE TABLE ShortKeys (FirstCol INT, SecondCol INT)
+
+query TTTTTT
+DESC ShortKeys
+----
+FirstCol INT YES MUL NULL (empty)
+SecondCol INT YES MUL NULL (empty)
+
+statement error ^invalid argument: DUPLICATE KEY must match the first K columns in definition order$
+CREATE TABLE BadOrder (a INT, b INT) DUPLICATE KEY (b,a)
+
+statement error ^invalid argument: DUPLICATE KEY must match the first K columns in definition order$
+CREATE TABLE BadOrder (a INT, b INT) DUPLICATE KEY (b)
+
+statement error ^invalid argument: column 'bad' of type FLOAT cannot be used in DUPLICATE KEY$
+CREATE TABLE BadType (a INT, bad FLOAT, c INT, d INT)
+
+statement error ^invalid argument: column 'bad' of type DOUBLE cannot be used in DUPLICATE KEY$
+CREATE TABLE BadType (a INT, bad DOUBLE, c INT, d INT)
+
+statement error ^invalid argument: column 'bad' of type JSON cannot be used in DUPLICATE KEY$
+CREATE TABLE BadType (a INT, bad JSON, c INT, d INT)
+
+statement error ^invalid argument: column 'bad' of type STRING cannot be used in DUPLICATE KEY$
+CREATE TABLE BadType (a INT, bad STRING, c INT, d INT)
+
+statement error ^invalid argument: column 'bad' of type VARBINARY cannot be used in DUPLICATE KEY$
+CREATE TABLE BadType (a INT, bad VARBINARY, c INT, d INT)
+
+statement error ^invalid argument: column 'bad' of type DECIMAL\(37,\s*2\) cannot be used in DUPLICATE KEY$
+CREATE TABLE BadDecimal (a INT, bad DECIMAL(37,2), c INT)
+
+statement error ^invalid argument: column 'bad' of type STRING cannot be used in DUPLICATE KEY$
+CREATE TABLE ExplicitBadType (bad STRING, a INT) DUPLICATE KEY (bad)
+
+statement error ^invalid argument: PRIMARY KEY column 'id' of type INT must be NOT NULL$
+CREATE TABLE NullablePk (id INT) PRIMARY KEY (id)
+
+statement error ^invalid argument: column 'id' of type DECIMAL\(38,\s*2\) cannot be used in PRIMARY KEY$
+CREATE TABLE DecimalPk (id DECIMAL(38,2) NOT NULL) PRIMARY KEY (id)
+
+statement ok
+CREATE TABLE DecimalUk (id DECIMAL(38,2), note STRING) UNIQUE KEY (id)
+
+query TTTTTT
+DESC DecimalUk
+----
+id DECIMAL(38,2) YES UNI NULL (empty)
+note STRING YES (empty) NULL (empty)
+
+statement ok
+CREATE TABLE DecimalDup (id DECIMAL(38,2))
+
+statement error ^invalid argument: BUCKETS must be a positive 32-bit integer$
+CREATE TABLE InvalidBuckets (id INT) DISTRIBUTED BY RANDOM BUCKETS 0
+
+statement error ^invalid argument: BUCKETS must be a positive 32-bit integer$
+CREATE TABLE InvalidBuckets (id INT) DISTRIBUTED BY RANDOM BUCKETS -1
+
+statement ok
+CREATE TABLE WideBuckets (id INT) BUCKETS 4000000000
+
+query TT
+SHOW CREATE TABLE WideBuckets
+----
+WideBuckets CREATE TABLE `WideBuckets` (\n  `id` INT\n)\nDUPLICATE KEY (`id`)\nDISTRIBUTED BY RANDOM BUCKETS 4000000000\nPROPERTIES ("orientation"="column")
