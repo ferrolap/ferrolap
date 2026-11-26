@@ -16,7 +16,7 @@ pub use ferrolap_catalog::{Ddl, TableDefinition, TableName};
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
-use sqlparser::ast::{ShowStatementFilter, Statement};
+use sqlparser::ast::{DateTimeField, Expr, Ident as SqlIdent, ShowStatementFilter, Statement};
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -179,6 +179,44 @@ impl Dialect for FerrolapDialect {
                 Err(parser_error)
             }
         })
+    }
+
+    fn parse_prefix(
+        &self,
+        parser: &mut Parser<'_>,
+    ) -> Option<std::result::Result<Expr, ParserError>> {
+        if !parser.parse_keyword(Keyword::INTERVAL) {
+            return None;
+        }
+        Some(parser.parse_interval().map(|mut expr| {
+            // sqlparser recognizes the simple qualifiers. Consume MySQL's
+            // compound qualifiers when no simple qualifier was present.
+            if let Expr::Interval(interval) = &mut expr
+                && interval.leading_field.is_none()
+                && let Token::Word(word) = &parser.peek_token_ref().token
+                && word.quote_style.is_none()
+            {
+                let unit = word.value.to_ascii_uppercase();
+                if matches!(
+                    unit.as_str(),
+                    "SECOND_MICROSECOND"
+                        | "MINUTE_MICROSECOND"
+                        | "MINUTE_SECOND"
+                        | "HOUR_MICROSECOND"
+                        | "HOUR_SECOND"
+                        | "HOUR_MINUTE"
+                        | "DAY_MICROSECOND"
+                        | "DAY_SECOND"
+                        | "DAY_MINUTE"
+                        | "DAY_HOUR"
+                        | "YEAR_MONTH"
+                ) {
+                    parser.next_token();
+                    interval.leading_field = Some(DateTimeField::Custom(SqlIdent::new(unit)));
+                }
+            }
+            expr
+        }))
     }
 
     fn supports_string_literal_backslash_escape(&self) -> bool {

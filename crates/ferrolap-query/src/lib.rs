@@ -8,6 +8,7 @@ mod insert;
 mod variables;
 
 pub use variables::SystemVariables;
+mod mysql_functions;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -33,6 +34,23 @@ use sqlparser::ast::{Query, Statement};
 use tokio_util::sync::CancellationToken;
 
 /// Statement execution context supplied to the query executor.
+///
+/// ```
+/// use ferrolap_common::SchedulingGroupId;
+/// use ferrolap_query::QueryContext;
+/// use tokio_util::sync::CancellationToken;
+///
+/// let context = QueryContext {
+///     query_id: 1,
+///     group: SchedulingGroupId::Default,
+///     memory_limit: None,
+///     memory_limit_percent: None,
+///     deadline: None,
+///     cancel: CancellationToken::new(),
+///     snapshots: Default::default(),
+/// };
+/// assert_eq!(context.query_id, 1);
+/// ```
 #[derive(Clone, Debug)]
 pub struct QueryContext {
     /// Query identifier.
@@ -187,7 +205,9 @@ impl DataFusionExecutor {
             .with_default_catalog_and_schema("ferrolap", database.unwrap_or(""));
         config.options_mut().sql_parser.enable_ident_normalization = false;
         let session = SessionContext::new_with_config_rt(config, self.runtime.clone());
+        mysql_functions::register(&session, database, variables.session_id);
         session.register_variable(VarType::System, Arc::new(variables));
+        mysql_functions::rewrite_intervals(query)?;
         let (schemas, snapshots) =
             catalog::bind_tables(&session, database, source, references).await?;
         ctx.snapshots = Arc::new(snapshots);

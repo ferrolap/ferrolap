@@ -1,0 +1,47 @@
+# M2 MySQL 兼容函数
+
+本页按测试计划 §2.10.4 维护首批函数清单（MVP §7.1 与查询引擎设计均指向本页，取代早先写的 `docs/compat/functions.md`）。清单之外的 MySQL 函数没有兼容性承诺。查询使用未知函数时，错误会包含函数名。
+
+| 签名 | 返回值和已知差异 |
+| --- | --- |
+| `ifnull(value, fallback)` | 返回第一个非 NULL 值。允许日期等类型参与推导，字符串分支优先统一成字符串。其余共同类型由 DataFusion 推导。 |
+| `if(condition, yes, no)` | 条件为真时返回 `yes`，零或 NULL 时返回 `no`。支持布尔、数值条件及字符串的数值前缀。分支短路，返回类型与 `ifnull` 使用同样的规则。 |
+| `date_format(date, format)` | 字符串。按下方 MySQL 格式解释参数。 |
+| `str_to_date(text, format)` | 常量格式仅含日期字段时返回 DATE，仅含时间字段时返回 TIME，两者都有时返回 DATETIME。列提供的动态格式统一返回 DATETIME，纯时间以 1970-01-01 为基准。按 DataFusion 的解析规则匹配，支持英文月份和星期名。格式不匹配返回 NULL。格式匹配后忽略尾部字符。MySQL 会产生警告，M2 无 `SHOW WARNINGS`。 |
+| `unix_timestamp([date])` | 有符号 64 位整数，单位为秒。无参时取语句开始时间；接受日期、时间戳和 DataFusion 可转换的日期字符串。小数秒返回类型待 Q-T13。 |
+| `from_unixtime(seconds [, format])` | 给定秒数时返回 DATETIME，负值返回 NULL。传入格式时返回字符串。第二个参数解释为 MySQL 格式。 |
+| `curdate()` | DATE，复用 DataFusion 的 `current_date()`。 |
+| `now()` | 语句内一致的时间戳，复用 DataFusion 内置函数。M2 的调用形式为零参数，精度参数见 Q-T13。 |
+| `datediff(left, right)` | 有符号 64 位天数。取两个日期的日期部分，计算左减右。 |
+| `date_add(date, INTERVAL n unit)` | 将间隔加到日期。DATE 加日期单位返回 DATE，加时间单位返回 DATETIME。日期字符串经 DataFusion 转换，返回 DATETIME；MySQL 对字符串输入可返回字符串。 |
+| `date_sub(date, INTERVAL n unit)` | 从日期减去间隔，返回类型规则同 `date_add`。 |
+| `concat_ws(separator, value, ...)` | 复用 DataFusion。跳过 NULL 值，保留空字符串；分隔符为 NULL 时返回 NULL。 |
+| `substring_index(text, delimiter, count)` | 字符串。正数取左侧，负数取右侧，零或空分隔符返回空字符串。分隔符区分大小写。重叠分隔符使用从左开始的非重叠匹配。 |
+| `database()` | 当前库名，未选库时返回 NULL。 |
+| `version()` | 字符串 `8.0.0-Ferrolap-<crate version>`。 |
+| `connection_id()` | 当前嵌入式会话的无符号 64 位 ID。MySQL 协议连接 ID 对齐计入 M5。 |
+| `last_insert_id()` | 无符号 64 位整数 0。M2 无自增列，仅支持零参数形式。 |
+
+简单间隔单位包括 `MICROSECOND`、`SECOND`、`MINUTE`、`HOUR`、`DAY`、`WEEK`、`MONTH`、`QUARTER`、`YEAR`。复合单位包括 `SECOND_MICROSECOND`、`MINUTE_MICROSECOND`、`MINUTE_SECOND`、`HOUR_MICROSECOND`、`HOUR_SECOND`、`HOUR_MINUTE`、`DAY_MICROSECOND`、`DAY_SECOND`、`DAY_MINUTE`、`DAY_HOUR`、`YEAR_MONTH`。复合数量使用字符串，例如 `INTERVAL '-1 02:03:04.5' DAY_MICROSECOND` 和 `INTERVAL '1-2' YEAR_MONTH`。省略的前导字段补零，前导负号作用于整个间隔。目标月较短时取月末。
+
+`DATE_FORMAT` 和带格式的 `FROM_UNIXTIME` 支持 `%a %b %c %D %d %e %f %H %h %I %i %j %k %l %M %m %p %r %S %s %T %U %u %V %v %W %w %X %x %Y %y %%`。未知格式符输出其字面字符，例如 `%Q` 输出 `Q`。周格式中的 `%U` 和 `%u` 允许第 00 周，`%V` 搭配 `%X` 使用星期日为首日的周年，`%v` 搭配 `%x` 使用 ISO 周年。格式化输出的 `%f` 为六位微秒。解析时带点的 `.%f` 可读取可变位数，单独的 `%f` 读取六位。
+
+## 与 DataFusion 同名函数
+
+MySQL 会话中的首批清单采用 MySQL 语义。以下名字覆盖了 DataFusion 的同名入口。已有相同行为的 `now()` 和 `concat_ws(...)` 直接复用 DataFusion。
+
+| 被覆盖的名字 | DataFusion 原签名 | 可改用的入口 |
+| --- | --- | --- |
+| `date_format` | `date_format(value, format)`，`to_char` 的别名，格式采用 Chrono 语法 | `to_char(value, format)` |
+| `from_unixtime` | `from_unixtime(seconds: Int64 [, timezone: Utf8])`，返回秒级时间戳 | `to_timestamp_seconds(seconds)`。如需给结果指定时区，可用 `arrow_cast(to_timestamp_seconds(seconds), 'Timestamp(Second, Some("UTC"))')`。 |
+| `ifnull` | `ifnull(value, fallback)`，`nvl` 的别名 | `nvl(value, fallback)` |
+| `substring_index` | `substring_index(text, delimiter, count: Int64)`，`substr_index` 的别名 | `substr_index(text, delimiter, count)` |
+| `version` | `version()`，返回 DataFusion 版本及平台 | `datafusion_version()` |
+
+`from_unixtime(x, 'UTC')` 的第二参数是格式串。对于有效的 `x`，格式串 `UTC` 直接输出字面字符串 `UTC`。
+
+## Q-T13 待定
+
+- 会话时区依赖 Q-T13，未写期望。M2 的 `now`、`unix_timestamp` 和 `from_unixtime` 沿用 UTC / DataFusion 默认行为。
+- DATETIME 精度和范围边界依赖 Q-T13，未写期望。包括 `now(fsp)` 的精度规则、时间戳转换的小数秒返回类型与范围边界。
+- 非法日历日期依赖 Q-T13，未写期望。包括 2 月 30 日在 MySQL 宽松和严格模式下的处理，M2 沿用 DataFusion / Arrow 行为。
