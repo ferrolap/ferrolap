@@ -1084,6 +1084,15 @@ async fn insert_admission_uses_load_slots_and_select_also_uses_query_slots() {
     assert_eq!(engine.load_slots.available_permits(), 1);
     assert!(engine.transactions.get(TxnId(1)).await.unwrap().is_none());
     assert_eq!(affected(&session, "INSERT INTO T (id) VALUES (2)").await, 1);
+    assert_eq!(
+        affected(
+            &session,
+            "INSERT INTO T (id) WITH c AS (SELECT 1) VALUES (4)"
+        )
+        .await,
+        1
+    );
+    assert_eq!(engine.query_slots.available_permits(), 0);
 
     let mut queued = Box::pin(session.execute_sql("INSERT INTO T (id) SELECT 3"));
     assert!(futures::poll!(&mut queued).is_pending());
@@ -1099,7 +1108,7 @@ async fn insert_admission_uses_load_slots_and_select_also_uses_query_slots() {
     assert_eq!(rows, 1);
     assert_eq!(engine.load_slots.available_permits(), 1);
     assert_eq!(engine.query_slots.available_permits(), 1);
-    assert_eq!(table_count(&session).await, 2);
+    assert_eq!(table_count(&session).await, 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1181,4 +1190,179 @@ async fn running_insert_is_visible_and_aborts_on_kill_timeout_or_drop() {
         assert_eq!(engine.query_slots.available_permits(), 1);
         assert_eq!(table_count(&session).await, 0);
     }
+}
+
+async fn insert_head(engine: &Engine) -> (TableId, ferrolap_storage_api::TableHead) {
+    let database = engine.database("Db").await.unwrap();
+    let table = engine
+        .catalog
+        .table_by_name(database.id, "T")
+        .await
+        .unwrap()
+        .unwrap();
+    let head = engine
+        .metadata
+        .get(table_head_key(table.id).as_slice(), ReadOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
+    (table.id, decode_table_head(&head).unwrap())
+}
+
+async fn assert_insert_aborted(engine: &Engine) {
+    use ferrolap_catalog::{KeyRange, TxnManager, TxnState};
+
+    assert_eq!(
+        engine
+            .transactions
+            .get(TxnId(1))
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        TxnState::Aborted
+    );
+    let running = engine
+        .metadata
+        .list(KeyRange::prefix(b"x/run/"), 1, None, ReadOptions::default())
+        .await
+        .unwrap();
+    assert!(running.pairs.is_empty());
+}
+
+#[test]
+fn dropped_insert_aborts_before_runtime_shutdown() {
+    use ferrolap_catalog::{TxnManager, TxnState};
+
+    let engine = Engine::open();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let head = runtime.block_on(async {
+        let session = insert_fixture(&engine).await;
+        let head = insert_head(&engine).await;
+        let mut insert = Box::pin(session.execute_sql(
+            "INSERT INTO T (Id) SELECT n FROM generate_series(1, 1000000) AS numbers(n) ORDER BY n DESC",
+        ));
+        assert!(futures::poll!(&mut insert).is_pending());
+        assert_eq!(
+            engine.transactions.get(TxnId(1)).await.unwrap().unwrap().state,
+            TxnState::Prepare
+        );
+        drop(insert);
+        head
+    });
+    drop(runtime);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        assert_insert_aborted(&engine).await;
+        assert_eq!(insert_head(&engine).await, head);
+        let session = engine.open_embedded_session();
+        assert_eq!(
+            affected(&session, "INSERT INTO Db.T (Id) VALUES (1)").await,
+            1
+        );
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn insert_publish_rejects_kill_during_commit() {
+    let mut engine = configured_engine("[query]\nquery_timeout = '1s'");
+    engine.before_insert_publish = Some(|engine, query_id| {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| engine.kill_query(query_id).unwrap())
+                .join()
+                .unwrap();
+        });
+    });
+    let session = insert_fixture(&engine).await;
+    let head = insert_head(&engine).await;
+    let result = session.execute_sql("INSERT INTO T (Id) VALUES (1)").await;
+    assert_eq!(result.err().unwrap().kind(), &ErrorKind::Cancelled);
+    assert_insert_aborted(&engine).await;
+    assert_eq!(insert_head(&engine).await, head);
+}
+
+#[tokio::test(start_paused = true)]
+async fn insert_publish_rejects_deadline_crossed_during_commit() {
+    use futures::FutureExt;
+
+    let mut engine = configured_engine("[query]\nquery_timeout = '1s'");
+    engine.before_insert_publish = Some(|engine, _| {
+        // Advance the paused clock without yielding the INSERT's current poll.
+        assert!(
+            tokio::time::advance(engine.query_timeout)
+                .now_or_never()
+                .is_none()
+        );
+    });
+    let session = insert_fixture(&engine).await;
+    let head = insert_head(&engine).await;
+    let result = session.execute_sql("INSERT INTO T (Id) VALUES (1)").await;
+    assert_eq!(result.err().unwrap().kind(), &ErrorKind::Timeout);
+    assert_insert_aborted(&engine).await;
+    assert_eq!(insert_head(&engine).await, head);
+}
+
+#[tokio::test(start_paused = true)]
+async fn insert_publish_keeps_success_when_killed_after_batch_applies() {
+    use ferrolap_catalog::{KeyRange, TxnManager, TxnState, WatchStart};
+
+    struct KillOnHeadChange {
+        engine: std::sync::Weak<Engine>,
+        killed: AtomicBool,
+    }
+
+    impl Wake for KillOnHeadChange {
+        fn wake(self: Arc<Self>) {
+            let engine = self.engine.upgrade().unwrap();
+            let query_id = *engine.queries.lock().unwrap().keys().next().unwrap();
+            engine.kill_query(query_id).unwrap();
+            self.killed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let engine = Arc::new(Engine::open());
+    let session = insert_fixture(&engine).await;
+    let (table, head) = insert_head(&engine).await;
+    let mut watch = engine
+        .metadata
+        .watch(
+            KeyRange::prefix(table_head_key(table).as_slice()),
+            WatchStart::Now,
+        )
+        .await
+        .unwrap();
+    let observer = Arc::new(KillOnHeadChange {
+        engine: Arc::downgrade(&engine),
+        killed: AtomicBool::new(false),
+    });
+    let waker = Waker::from(observer.clone());
+    assert!(
+        watch
+            .as_mut()
+            .poll_next(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    assert_eq!(affected(&session, "INSERT INTO T (Id) VALUES (1)").await, 1);
+    assert!(observer.killed.load(Ordering::Relaxed));
+    assert_eq!(
+        engine
+            .transactions
+            .get(TxnId(1))
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        TxnState::Visible
+    );
+    assert_eq!(insert_head(&engine).await.1.version.0, head.version.0 + 1);
+    assert_eq!(table_count(&session).await, 1);
 }

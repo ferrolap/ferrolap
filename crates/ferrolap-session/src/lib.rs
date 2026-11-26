@@ -53,7 +53,9 @@ pub struct Engine {
     catalog: MetaCatalogStore<MemMetaStore>,
     metadata: Arc<MemMetaStore>,
     format: MemEngine,
-    committer: MemCommitter,
+    committer: MemCommitter<MemMetaStore>,
+    #[cfg(test)]
+    before_insert_publish: Option<fn(&Engine, u64)>,
     transactions: Arc<MetaTxnManager<MemMetaStore>>,
     txn_timeout: Duration,
     objects: Arc<dyn ObjectStore>,
@@ -133,7 +135,9 @@ impl Engine {
             executor: DataFusionExecutor::with_memory_percent(memory_limit_percent),
             catalog: MetaCatalogStore::new(metadata.clone()),
             format: MemEngine::column(objects.clone(), metadata.clone()),
-            committer: MemCommitter::new(metadata.clone(), objects.clone()),
+            committer: MemCommitter::new_in_memory(metadata.clone(), objects.clone()),
+            #[cfg(test)]
+            before_insert_publish: None,
             transactions: Arc::new(MetaTxnManager::new(
                 metadata.clone(),
                 TxnOwner {
@@ -449,9 +453,11 @@ impl EmbeddedSession<'_> {
                     id,
                 } => return self.engine.kill_query(id),
                 Statement::Insert(insert) => {
-                    let admission = if insert.source.as_ref().is_some_and(|query| {
-                        matches!(query.body.as_ref(), SetExpr::Values(_)) && query.with.is_none()
-                    }) {
+                    let admission = if insert
+                        .source
+                        .as_ref()
+                        .is_some_and(|query| matches!(query.body.as_ref(), SetExpr::Values(_)))
+                    {
                         Admission::Values
                     } else {
                         Admission::InsertSelect

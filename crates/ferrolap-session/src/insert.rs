@@ -8,11 +8,10 @@ use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_protocol::QueryOutput;
 use ferrolap_query::{QueryCatalog, QueryContext};
 use ferrolap_storage_api::{
-    CommitOutcome, Committer, TableFormat, TableWriter, WriteOptions, WriteSource,
-    ensure_phase0_write,
+    CommitOutcome, TableFormat, TableWriter, WriteOptions, WriteSource, ensure_phase0_write,
 };
+use futures::FutureExt;
 use sqlparser::ast::{Insert, TableObject};
-use tokio::runtime::Handle;
 use tokio::time::Instant;
 
 use super::{EmbeddedSession, run_cancellable};
@@ -78,7 +77,6 @@ impl EmbeddedSession<'_> {
                     manager: engine.transactions.clone(),
                     handle: Some(handle),
                     writer: None,
-                    runtime: Handle::current(),
                 },
                 now + timeout,
             ))
@@ -86,6 +84,8 @@ impl EmbeddedSession<'_> {
         .await?;
 
         ctx.deadline = Some(deadline.into_std());
+        #[cfg(test)]
+        let query_id = ctx.query_id;
         let result = run_cancellable(cancel.clone(), deadline, async {
             let handle = engine.format.open(&table, engine.objects.clone())?;
             transaction.writer = Some(
@@ -121,13 +121,32 @@ impl EmbeddedSession<'_> {
         let result = match result {
             Ok(pending) => {
                 let affected = pending.stats.rows;
-                run_cancellable(cancel, deadline, async {
+                run_cancellable(cancel.clone(), deadline, async {
                     match engine
                         .committer
-                        .commit(
+                        .commit_checked(
                             table.id,
                             pending,
                             engine.transactions.commit_extras(transaction.handle()),
+                            || {
+                                #[cfg(test)]
+                                if let Some(hook) = &engine.before_insert_publish {
+                                    hook(engine, query_id);
+                                }
+                                if Instant::now() >= deadline {
+                                    return Err(Error::new(
+                                        ErrorKind::Timeout,
+                                        "query execution timed out",
+                                    ));
+                                }
+                                if cancel.is_cancelled() {
+                                    return Err(Error::new(
+                                        ErrorKind::Cancelled,
+                                        "query cancelled",
+                                    ));
+                                }
+                                Ok(())
+                            },
                         )
                         .await?
                     {
@@ -167,7 +186,6 @@ struct InsertTransaction {
     manager: Arc<MetaTxnManager<MemMetaStore>>,
     handle: Option<TxnHandle>,
     writer: Option<Box<dyn TableWriter>>,
-    runtime: Handle,
 }
 
 impl InsertTransaction {
@@ -195,23 +213,13 @@ impl InsertTransaction {
 
 impl Drop for InsertTransaction {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            // Also clean up if an embedded caller drops its execution future.
-            let manager = self.manager.clone();
-            let writer = self.writer.take();
-            self.runtime.spawn(async move {
-                if let Some(writer) = writer {
-                    let _ = writer.abort().await;
-                }
-                let _ = manager
-                    .abort(
-                        handle,
-                        AbortReason {
-                            message: "request dropped".to_owned(),
-                        },
-                    )
-                    .await;
-            });
+        if self.handle.is_some() {
+            // The in-memory writer and transaction manager can abort in one
+            // poll, even if the caller shuts down its runtime immediately.
+            let _ = self
+                .abort("request dropped")
+                .now_or_never()
+                .expect("in-memory INSERT abort must complete without yielding");
         }
     }
 }
