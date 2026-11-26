@@ -152,7 +152,8 @@ fn database_name(name: &ObjectName) -> Result<String> {
     Err(invalid("expected an unqualified database name"))
 }
 
-fn table_name(name: &ObjectName) -> Result<TableName> {
+/// Resolve an unqualified or database-qualified table name with MySQL identifier rules.
+pub fn table_name(name: &ObjectName) -> Result<TableName> {
     let (database, part) = match name.0.as_slice() {
         [table] => (None, table),
         [db, table] => {
