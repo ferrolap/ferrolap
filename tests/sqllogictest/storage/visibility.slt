@@ -1,0 +1,53 @@
+statement ok
+CREATE DATABASE VisibilityDb
+
+statement ok
+USE VisibilityDb
+
+statement ok
+CREATE TABLE InMemory (id INT)
+
+query I
+SELECT id FROM InMemory
+----
+
+statement count 2
+INSERT INTO InMemory VALUES (3),(2)
+
+query I
+SELECT id FROM InMemory ORDER BY id
+----
+2
+3
+
+statement ok
+TRUNCATE TABLE InMemory
+
+query I
+SELECT id FROM InMemory
+----
+
+statement count 1
+INSERT INTO InMemory VALUES (7)
+
+query I
+SELECT id FROM InMemory
+----
+7
+
+statement ok
+DROP TABLE InMemory
+
+statement error ^table not found: .*InMemory
+SELECT id FROM InMemory
+
+query T
+SHOW TABLES
+----
+
+statement ok
+CREATE TABLE InMemory (id INT)
+
+query I
+SELECT id FROM InMemory
+----

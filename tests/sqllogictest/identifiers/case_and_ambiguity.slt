@@ -1,0 +1,59 @@
+statement ok
+CREATE DATABASE CaseDb
+
+statement ok
+USE CaseDb
+
+statement ok
+CREATE DATABASE casedb
+
+statement ok
+CREATE TABLE Mixed (MiXeDId INT)
+
+statement ok
+CREATE TABLE mixed (MiXeDId INT)
+
+statement ok
+CREATE TABLE casedb.Mixed (MiXeDId INT)
+
+statement count 1
+INSERT INTO Mixed VALUES (4)
+
+statement count 1
+INSERT INTO mixed VALUES (8)
+
+statement count 1
+INSERT INTO casedb.Mixed VALUES (12)
+
+query III
+SELECT a.mixedid, B.MIXEDID, c.MixedID FROM CaseDb.Mixed AS a CROSS JOIN CaseDb.mixed AS b CROSS JOIN casedb.Mixed AS C
+----
+4 8 12
+
+statement error ^database not found: database 'CASEDB' not found$
+USE CASEDB
+
+statement error ^table not found: .*MIXED
+SELECT * FROM MIXED
+
+query TTTTTT
+DESC Mixed
+----
+MiXeDId INT YES MUL NULL (empty)
+
+statement ok
+CREATE TABLE `odd name` (`Mixed Column` INT)
+
+statement count 1
+INSERT INTO `odd name` (`mixed column`) VALUES (3)
+
+query I
+SELECT `MIXED COLUMN` AS `User Label` FROM `odd name` ORDER BY `user label`
+----
+3
+
+statement error ^invalid argument: duplicate column 'mixed'$
+CREATE TABLE DuplicateColumn (Mixed INT, mixed INT)
+
+statement error ^ambiguous column: column or alias 'mixedid' is ambiguous$
+SELECT mixedid FROM Mixed AS a CROSS JOIN mixed AS b

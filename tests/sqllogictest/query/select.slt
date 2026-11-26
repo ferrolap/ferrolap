@@ -1,0 +1,62 @@
+statement ok
+CREATE DATABASE QueryDb
+
+statement ok
+USE QueryDb
+
+statement ok
+CREATE TABLE Swatches (Id INT, Shade VARCHAR(16), Weight INT)
+
+statement ok
+CREATE TABLE Tags (Id INT, Tag VARCHAR(16))
+
+statement count 4
+INSERT INTO Swatches VALUES (1,'violet',6),(2,'amber',9),(3,'violet',4),(4,'teal',7)
+
+statement count 2
+INSERT INTO Tags VALUES (1,'warm'),(3,'cool')
+
+query II
+SELECT Id, Weight + 1 FROM Swatches WHERE Weight >= 7 ORDER BY Id
+----
+2 10
+4 8
+
+query IT
+SELECT s.Id, t.Tag FROM Swatches AS s JOIN Tags AS t ON s.Id = t.Id ORDER BY s.Id
+----
+1 warm
+3 cool
+
+query TII
+SELECT Shade, COUNT(*), SUM(Weight) FROM Swatches GROUP BY Shade ORDER BY Shade
+----
+amber 1 9
+teal 1 7
+violet 2 10
+
+query II
+WITH Heavy AS (SELECT Id, Weight FROM Swatches WHERE Weight > 5) SELECT Id, Weight FROM Heavy ORDER BY Id
+----
+1 6
+2 9
+4 7
+
+query I
+SELECT Id FROM Swatches WHERE Id IN (SELECT Id FROM Tags) ORDER BY Id
+----
+1
+3
+
+query II
+SELECT Id, ROW_NUMBER() OVER (ORDER BY Weight) FROM Swatches ORDER BY Id
+----
+1 2
+2 4
+3 1
+4 3
+
+# Plan text depends on DataFusion formatting. Assert successful execution.
+
+statement ok
+EXPLAIN SELECT Id FROM Swatches WHERE Weight > 5

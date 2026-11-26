@@ -1,0 +1,69 @@
+# A fresh engine has one idle embedded session with identifier 1.
+
+query IITTII
+SHOW PROCESSLIST
+----
+1 NULL NULL Idle NULL NULL
+
+statement ok
+CREATE DATABASE SystemDb
+
+statement ok
+USE SystemDb
+
+statement ok
+CREATE DATABASE AnotherDb
+
+query T rowsort
+SHOW DATABASES
+----
+AnotherDb
+SystemDb
+
+statement ok
+CREATE TABLE Palette (ColorId INT NOT NULL COMMENT 'palette id', Label VARCHAR(16)) DUPLICATE KEY (ColorId) DISTRIBUTED BY RANDOM BUCKETS 1
+
+query T
+SHOW TABLES
+----
+Palette
+
+query TTTTTT
+DESC Palette
+----
+ColorId INT NO MUL NULL (empty)
+Label VARCHAR(16) YES (empty) NULL (empty)
+
+query TT
+SHOW CREATE TABLE Palette
+----
+Palette CREATE TABLE `Palette` (\n  `ColorId` INT NOT NULL COMMENT 'palette id',\n  `Label` VARCHAR(16)\n)\nDUPLICATE KEY (`ColorId`)\nDISTRIBUTED BY RANDOM BUCKETS 1\nPROPERTIES ("orientation"="column")
+
+query TT rowsort
+SHOW VARIABLES LIKE 'character_set_c%'
+----
+character_set_client utf8mb4
+character_set_connection utf8mb4
+
+query II
+SELECT @@session.autocommit, @@global.autocommit
+----
+1 1
+
+statement ok
+SET SESSION autocommit = OFF
+
+query II
+SELECT @@autocommit, @@global.autocommit
+----
+0 1
+
+query TT
+SHOW VARIABLES LIKE 'autocommit'
+----
+autocommit OFF
+
+query TT
+SHOW GLOBAL VARIABLES LIKE 'autocommit'
+----
+autocommit ON

@@ -1,0 +1,77 @@
+statement ok
+CREATE DATABASE EmptyDb
+
+statement error ^already exists \(database\): .*EmptyDb
+CREATE DATABASE EmptyDb
+
+statement ok
+CREATE DATABASE IF NOT EXISTS EmptyDb
+
+statement ok
+DROP DATABASE EmptyDb
+
+statement ok
+DROP DATABASE IF EXISTS EmptyDb
+
+statement error ^database not found: database 'EmptyDb' not found$
+USE EmptyDb
+
+statement ok
+CREATE DATABASE BusyDb
+
+statement ok
+USE BusyDb
+
+statement ok
+CREATE TABLE Item (id INT)
+
+statement error ^already exists \(table\): .*Item
+CREATE TABLE Item (id INT)
+
+statement ok
+CREATE TABLE IF NOT EXISTS Item (replacement INT)
+
+statement ok
+CREATE TABLE OtherItem (id INT)
+
+statement count 1
+INSERT INTO Item VALUES (9)
+
+statement error ^internal: database 'BusyDb' is not empty; drop the tables first or use FORCE$
+DROP DATABASE BusyDb
+
+statement ok
+USE BusyDb
+
+query T rowsort
+SHOW TABLES
+----
+Item
+OtherItem
+
+query I
+SELECT id FROM Item
+----
+9
+
+statement ok
+DROP DATABASE BusyDb FORCE
+
+statement error ^database not found: database 'BusyDb' not found$
+USE BusyDb
+
+statement ok
+CREATE DATABASE BusyDb
+
+statement ok
+USE BusyDb
+
+query T
+SHOW TABLES
+----
+
+statement ok
+DROP TABLE IF EXISTS Item
+
+statement ok
+DROP DATABASE BusyDb
