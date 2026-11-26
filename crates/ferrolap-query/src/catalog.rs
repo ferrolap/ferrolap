@@ -134,6 +134,16 @@ fn check_read_model(table: &TableMeta) -> Result<()> {
     }
 }
 
+pub(super) fn table_schema(table: &TableMeta) -> SchemaRef {
+    Arc::new(Schema::new(
+        table
+            .columns
+            .iter()
+            .map(|column| Field::new(&column.name, column.arrow_type(), column.nullable))
+            .collect::<Vec<_>>(),
+    ))
+}
+
 struct SnapshotTable {
     schema: SchemaRef,
     columns: Vec<ColumnId>,
@@ -147,15 +157,8 @@ impl SnapshotTable {
         handle: Arc<dyn TableHandle>,
         snapshot: Arc<ResolvedSnapshot>,
     ) -> Self {
-        let schema = Arc::new(Schema::new(
-            table
-                .columns
-                .iter()
-                .map(|column| Field::new(&column.name, column.arrow_type(), column.nullable))
-                .collect::<Vec<_>>(),
-        ));
         Self {
-            schema,
+            schema: table_schema(table),
             columns: table.columns.iter().map(|column| column.id).collect(),
             handle,
             snapshot,

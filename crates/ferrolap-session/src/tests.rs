@@ -445,12 +445,7 @@ async fn truncate_commits_empty_snapshot_and_rejects_pretruncate_write() {
 async fn unimplemented_sql_and_parser_stage_errors_are_preserved() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
-    for sql in [
-        "INSERT INTO t VALUES (1)",
-        "SHOW VARIABLES",
-        "DESC t",
-        "SHOW CREATE TABLE t",
-    ] {
+    for sql in ["SHOW VARIABLES", "DESC t", "SHOW CREATE TABLE t"] {
         let error = session.execute_sql(sql).await.err().unwrap();
         assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}: {error}");
     }
@@ -775,4 +770,415 @@ async fn unconsumed_select_results_hold_shared_memory_until_dropped() {
             .num_rows(),
         8192
     );
+}
+
+async fn insert_fixture(engine: &Engine) -> EmbeddedSession<'_> {
+    let session = engine.open_embedded_session();
+    for sql in [
+        "CREATE DATABASE Db",
+        "USE Db",
+        "CREATE TABLE T (Id INT NOT NULL, Note VARCHAR(30))",
+    ] {
+        session.execute_sql(sql).await.unwrap();
+    }
+    session
+}
+
+async fn affected(session: &EmbeddedSession<'_>, sql: &str) -> u64 {
+    let QueryOutput::Affected {
+        rows,
+        last_insert_id: None,
+        warnings: 0,
+    } = session.execute_sql(sql).await.unwrap()
+    else {
+        panic!("expected affected rows for {sql}");
+    };
+    rows
+}
+
+async fn table_count(session: &EmbeddedSession<'_>) -> i64 {
+    let result = batch(session.execute_sql("SELECT count(*) FROM T").await.unwrap()).await;
+    result
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap()
+        .value(0)
+}
+
+#[tokio::test]
+async fn insert_values_and_select_publish_rows_then_truncate_and_reinsert() {
+    let engine = Engine::open();
+    let session = insert_fixture(&engine).await;
+    assert_eq!(
+        affected(&session, "INSERT INTO T VALUES (1, 'one')").await,
+        1
+    );
+    assert_eq!(
+        affected(
+            &session,
+            "INSERT INTO T (nOtE, ID) VALUES ('two', 2), ('three', 3)"
+        )
+        .await,
+        2
+    );
+    assert_eq!(affected(&session, "INSERT INTO T (id) VALUES (4)").await, 1);
+    assert_eq!(
+        affected(
+            &session,
+            "INSERT INTO Db.T (iD, note) SELECT ID + 10, NOTE FROM T"
+        )
+        .await,
+        4
+    );
+    assert_eq!(
+        affected(&session, "INSERT INTO T SELECT * FROM T WHERE Id < 0").await,
+        0
+    );
+    assert_eq!(table_count(&session).await, 8);
+    let result = batch(
+        session
+            .execute_sql("SELECT Id, Note FROM T ORDER BY id")
+            .await
+            .unwrap(),
+    )
+    .await;
+    let ids = result
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int32Array>()
+        .unwrap();
+    let notes = result
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(ids.values().as_ref(), &[1, 2, 3, 4, 11, 12, 13, 14]);
+    assert_eq!(
+        notes.iter().collect::<Vec<_>>(),
+        [
+            Some("one"),
+            Some("two"),
+            Some("three"),
+            None,
+            Some("one"),
+            Some("two"),
+            Some("three"),
+            None,
+        ]
+    );
+    session.execute_sql("TRUNCATE TABLE T").await.unwrap();
+    assert_eq!(table_count(&session).await, 0);
+    assert_eq!(affected(&session, "INSERT INTO T (ID) SELECT 99").await, 1);
+    assert_eq!(table_count(&session).await, 1);
+    assert_eq!(
+        session
+            .execute_sql("INSERT INTO t VALUES (1, NULL)")
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        &ErrorKind::TableNotFound,
+    );
+    let fresh = engine.open_embedded_session();
+    assert_eq!(
+        affected(&fresh, "INSERT INTO Db.T (ID) VALUES (100)").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn insert_errors_abort_the_whole_statement() {
+    use ferrolap_catalog::{TxnManager, TxnState};
+    let engine = Engine::open();
+    let session = insert_fixture(&engine).await;
+    for (i, sql) in [
+        "INSERT INTO T (id) VALUES ('1'), ('bad integer')",
+        "INSERT INTO T (id) VALUES (1), (NULL)",
+        "INSERT INTO T (note) VALUES ('missing id')",
+        "INSERT INTO T VALUES (1)",
+        "INSERT INTO T (id) SELECT 1, 2",
+        "INSERT INTO T (id, ID) VALUES (1, 2)",
+        "INSERT INTO T VALUES (1, NULL), (2)",
+        "INSERT INTO T (id) VALUES (1), ('mixed bad integer')",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = session
+            .execute_sql(sql)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected failure: {sql}"));
+        if i == 1 || i == 2 {
+            assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
+        }
+        let txn = engine
+            .transactions
+            .get(TxnId(i as u64 + 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(txn.state, TxnState::Aborted, "{sql}");
+        assert_eq!(table_count(&session).await, 0, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn insert_write_gate_preserves_ddl_and_existing_query_rejections() {
+    use ferrolap_catalog::{MetaOp, TxnManager, encode_table_meta, table_key};
+    use ferrolap_storage_api::PHASE0_PK_UNIQUE_WRITE;
+    let engine = Engine::open();
+    let session = insert_fixture(&engine).await;
+    for (name, ddl, phase) in [
+        (
+            "Pk",
+            "CREATE TABLE Pk (id INT NOT NULL) PRIMARY KEY (id)",
+            1,
+        ),
+        (
+            "Uni",
+            "CREATE TABLE Uni (id INT NOT NULL) UNIQUE KEY (id)",
+            1,
+        ),
+        (
+            "RowT",
+            "CREATE TABLE RowT (id INT) PROPERTIES ('orientation'='row')",
+            1,
+        ),
+        (
+            "HybridT",
+            "CREATE TABLE HybridT (id INT) PROPERTIES ('orientation'='hybrid')",
+            2,
+        ),
+        ("MetadataPk", "CREATE TABLE MetadataPk (id INT)", 1),
+    ] {
+        session.execute_sql(ddl).await.unwrap();
+        let db = engine.database("Db").await.unwrap();
+        let mut table = engine
+            .catalog
+            .table_by_name(db.id, name)
+            .await
+            .unwrap()
+            .unwrap();
+        if name == "MetadataPk" {
+            table.primary_key.push(table.columns[0].id);
+            engine
+                .metadata
+                .write_batch(vec![MetaOp::Put {
+                    key: table_key(table.id),
+                    value: encode_table_meta(&table).unwrap().into(),
+                }])
+                .await
+                .unwrap();
+        }
+        let key = table_head_key(table.id);
+        let head = engine
+            .metadata
+            .get(key.as_slice(), ReadOptions::default())
+            .await
+            .unwrap();
+        let expected = if phase == 1 {
+            PHASE0_PK_UNIQUE_WRITE.to_owned()
+        } else {
+            ferrolap_storage_api::ensure_phase0_write(&table)
+                .unwrap_err()
+                .message()
+                .to_owned()
+        };
+        assert!(expected.contains(&format!("phase {phase}")));
+        for input in ["VALUES (1)", "SELECT 1"] {
+            let error = session
+                .execute_sql(&format!("INSERT INTO {name} {input}"))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), &ErrorKind::Unsupported);
+            assert_eq!(error.message(), expected);
+        }
+        assert_eq!(
+            engine
+                .metadata
+                .get(key.as_slice(), ReadOptions::default())
+                .await
+                .unwrap(),
+            head
+        );
+        assert!(engine.transactions.get(TxnId(1)).await.unwrap().is_none());
+        let error = session
+            .execute_sql(&format!("SELECT * FROM {name}"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), &ErrorKind::Unsupported);
+        // P4 uses the same hybrid message as the write gate.
+        if phase == 1 {
+            assert_ne!(error.message(), expected);
+        }
+        let tables = batch(session.execute_sql("SHOW TABLES").await.unwrap()).await;
+        assert!(
+            tables
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .iter()
+                .any(|value| value == Some(name))
+        );
+        session
+            .execute_sql(&format!("TRUNCATE TABLE {name}"))
+            .await
+            .unwrap();
+        session
+            .execute_sql(&format!("DROP TABLE {name}"))
+            .await
+            .unwrap();
+    }
+    session
+        .execute_sql("CREATE TABLE R (id INT) PROPERTIES ('orientation'='row')")
+        .await
+        .unwrap();
+    let error = session
+        .execute_sql("INSERT INTO T (id) SELECT id FROM R")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), &ErrorKind::Unsupported);
+    assert!(error.message().contains("table queries"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn insert_admission_uses_load_slots_and_select_also_uses_query_slots() {
+    use ferrolap_catalog::TxnManager;
+
+    let engine = configured_engine(
+        "[server]\nmax_concurrent_loads = 1\nmax_concurrent_queries = 1\nqueue_timeout = '1s'",
+    );
+    let session = insert_fixture(&engine).await;
+    let query = engine.query_slots.try_acquire().unwrap();
+    let load = engine.load_slots.try_acquire().unwrap();
+    for sql in [
+        "INSERT INTO T (id) VALUES (1)",
+        "INSERT INTO T (id) SELECT 1",
+    ] {
+        let start = Instant::now();
+        let mut insert = Box::pin(session.execute_sql(sql));
+        let std::task::Poll::Ready(result) = futures::poll!(&mut insert) else {
+            panic!("INSERT waited for a full load slot");
+        };
+        let error = result.err().unwrap();
+        assert_eq!(error.kind(), &ErrorKind::ResourceExhausted);
+        assert!(error.message().contains("max_concurrent_loads"));
+        assert!(start.elapsed() < engine.queue_timeout / 10);
+    }
+    assert!(engine.transactions.get(TxnId(1)).await.unwrap().is_none());
+    drop(load);
+
+    let start = Instant::now();
+    let mut queued = Box::pin(session.execute_sql("INSERT INTO T (id) SELECT 3"));
+    assert!(futures::poll!(&mut queued).is_pending());
+    assert_eq!(engine.load_slots.available_permits(), 0);
+    assert!(engine.transactions.get(TxnId(1)).await.unwrap().is_none());
+    assert_eq!(queued.await.err().unwrap().kind(), &ErrorKind::Timeout);
+    assert!(start.elapsed() >= engine.queue_timeout);
+    assert_eq!(engine.load_slots.available_permits(), 1);
+    assert!(engine.transactions.get(TxnId(1)).await.unwrap().is_none());
+    assert_eq!(affected(&session, "INSERT INTO T (id) VALUES (2)").await, 1);
+
+    let mut queued = Box::pin(session.execute_sql("INSERT INTO T (id) SELECT 3"));
+    assert!(futures::poll!(&mut queued).is_pending());
+    drop(queued);
+    assert_eq!(engine.load_slots.available_permits(), 1);
+
+    let mut queued = Box::pin(session.execute_sql("INSERT INTO T (id) SELECT 3"));
+    assert!(futures::poll!(&mut queued).is_pending());
+    drop(query);
+    let QueryOutput::Affected { rows, .. } = queued.await.unwrap() else {
+        panic!("expected affected rows");
+    };
+    assert_eq!(rows, 1);
+    assert_eq!(engine.load_slots.available_permits(), 1);
+    assert_eq!(engine.query_slots.available_permits(), 1);
+    assert_eq!(table_count(&session).await, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_insert_is_visible_and_aborts_on_kill_timeout_or_drop() {
+    use ferrolap_catalog::{TxnManager, TxnState};
+
+    let engine = configured_engine(
+        "[server]\nmax_concurrent_queries = 1\nmax_concurrent_loads = 1\n[query]\nquery_timeout = '1s'",
+    );
+    let session = insert_fixture(&engine).await;
+    let control = engine.open_embedded_session();
+    let sql = "INSERT INTO T (ID) SELECT n FROM generate_series(1, 1000000) AS numbers(n) ORDER BY n DESC";
+    for (id, failure) in [
+        (1, Some(ErrorKind::Cancelled)),
+        (2, Some(ErrorKind::Timeout)),
+        (3, None),
+    ] {
+        let mut running = Box::pin(session.execute_sql(sql));
+        assert!(futures::poll!(&mut running).is_pending());
+        assert_eq!(
+            engine
+                .transactions
+                .get(TxnId(id))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TxnState::Prepare
+        );
+        let processes = batch(control.execute_sql("SHOW PROCESSLIST").await.unwrap()).await;
+        let query_id = processes
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(engine.load_slots.available_permits(), 0);
+        assert_eq!(engine.query_slots.available_permits(), 0);
+
+        if let Some(kind) = failure {
+            if kind == ErrorKind::Cancelled {
+                control
+                    .execute_sql(&format!("KILL QUERY {query_id}"))
+                    .await
+                    .unwrap();
+            } else {
+                tokio::time::advance(engine.query_timeout).await;
+            }
+            assert_eq!(running.await.err().unwrap().kind(), &kind);
+        } else {
+            drop(running);
+            timeout_at(Instant::now() + engine.query_timeout, async {
+                while engine
+                    .transactions
+                    .get(TxnId(id))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    == TxnState::Prepare
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            engine
+                .transactions
+                .get(TxnId(id))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TxnState::Aborted
+        );
+        assert_eq!(engine.load_slots.available_permits(), 1);
+        assert_eq!(engine.query_slots.available_permits(), 1);
+        assert_eq!(table_count(&session).await, 0);
+    }
 }

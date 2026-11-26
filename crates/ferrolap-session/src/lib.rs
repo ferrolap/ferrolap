@@ -11,13 +11,13 @@ use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use arrow::array::{RecordBatch, StringArray, UInt64Array};
 use async_trait::async_trait;
 use ferrolap_catalog::{
     CatalogStore, CommitExtras, DatabaseMeta, MemMetaStore, MetaCatalogStore, MetaStore,
-    ReadOptions, TableMeta, table_head_key,
+    MetaTxnManager, ReadOptions, TableMeta, TxnOwner, table_head_key,
 };
 use ferrolap_common::{
     Config, DbId, Error, ErrorKind, Result, SchedulingGroupId, TableId, TxnId, parse_duration,
@@ -33,10 +33,19 @@ use ferrolap_storage_api::{
     PendingCommit, decode_table_head,
 };
 use object_store::{ObjectStore, memory::InMemory};
-use sqlparser::ast::{KillType, ObjectName, ShowStatementOptions, Statement, Use};
+use sqlparser::ast::{KillType, ObjectName, SetExpr, ShowStatementOptions, Statement, Use};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
+
+mod insert;
+
+#[derive(Clone, Copy)]
+enum Admission {
+    Query,
+    Values,
+    InsertSelect,
+}
 
 /// Process-local engine with a shared in-memory catalog and table store.
 pub struct Engine {
@@ -45,12 +54,15 @@ pub struct Engine {
     metadata: Arc<MemMetaStore>,
     format: MemEngine,
     committer: MemCommitter,
+    transactions: Arc<MetaTxnManager<MemMetaStore>>,
+    txn_timeout: Duration,
     objects: Arc<dyn ObjectStore>,
     create_max_age: Duration,
     next_id: AtomicU64,
     sessions: Mutex<BTreeSet<u64>>,
     queries: Mutex<BTreeMap<u64, RunningQuery>>,
     query_slots: Semaphore,
+    load_slots: Semaphore,
     max_concurrent_queries: usize,
     queue_timeout: Duration,
     query_timeout: Duration,
@@ -107,6 +119,13 @@ impl Engine {
             ));
         }
 
+        let loads = config.server.max_concurrent_loads;
+        if loads > Semaphore::MAX_PERMITS {
+            return Err(Error::invalid_argument(
+                "server.max_concurrent_loads exceeds the semaphore limit",
+            ));
+        }
+        let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
         let metadata = Arc::new(MemMetaStore::new());
         let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let memory_limit_percent = config.query.memory_limit_percent()?;
@@ -115,6 +134,19 @@ impl Engine {
             catalog: MetaCatalogStore::new(metadata.clone()),
             format: MemEngine::column(objects.clone(), metadata.clone()),
             committer: MemCommitter::new(metadata.clone(), objects.clone()),
+            transactions: Arc::new(MetaTxnManager::new(
+                metadata.clone(),
+                TxnOwner {
+                    node_id: 0,
+                    incarnation: 0,
+                },
+                Arc::new(|| {
+                    let elapsed = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+                    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+                }),
+                txn_timeout,
+            )),
+            txn_timeout,
             metadata,
             objects,
             create_max_age: parse_duration(&config.storage.orphan_grace_period)? / 2,
@@ -122,6 +154,7 @@ impl Engine {
             sessions: Mutex::new(BTreeSet::new()),
             queries: Mutex::new(BTreeMap::new()),
             query_slots: Semaphore::new(concurrency),
+            load_slots: Semaphore::new(loads),
             max_concurrent_queries: concurrency,
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
@@ -170,20 +203,55 @@ impl Engine {
         session: &EmbeddedSession<'_>,
         run: impl FnOnce(QueryContext) -> F,
     ) -> Result<T> {
-        let queue_deadline = Instant::now()
-            .checked_add(self.queue_timeout)
-            .ok_or_else(|| {
-                Error::invalid_argument("queue timeout exceeds the supported deadline")
-            })?;
-        let admission_timeout = || Error::new(ErrorKind::Timeout, "query admission timed out");
-        let _permit = timeout_at(queue_deadline, self.query_slots.acquire())
-            .await
-            .map_err(|_| admission_timeout())?
-            .map_err(|_| Error::internal("query admission closed"))?;
+        self.run_admitted(session, Admission::Query, |ctx| {
+            run_cancellable(
+                ctx.cancel.clone(),
+                Instant::from_std(ctx.deadline.unwrap()),
+                run(ctx),
+            )
+        })
+        .await
+    }
+
+    async fn run_admitted<T, F: Future<Output = Result<T>>>(
+        &self,
+        session: &EmbeddedSession<'_>,
+        admission: Admission,
+        run: impl FnOnce(QueryContext) -> F,
+    ) -> Result<T> {
+        let _load_permit = match admission {
+            Admission::Values | Admission::InsertSelect => {
+                Some(self.load_slots.try_acquire().map_err(|_| {
+                    Error::new(
+                        ErrorKind::ResourceExhausted,
+                        "server.max_concurrent_loads is full",
+                    )
+                })?)
+            }
+            Admission::Query => None,
+        };
+        let _query_permit = match admission {
+            Admission::Query | Admission::InsertSelect => {
+                let queue_deadline =
+                    Instant::now()
+                        .checked_add(self.queue_timeout)
+                        .ok_or_else(|| {
+                            Error::invalid_argument("queue timeout exceeds the supported deadline")
+                        })?;
+                let admission_timeout =
+                    || Error::new(ErrorKind::Timeout, "query admission timed out");
+                let permit = timeout_at(queue_deadline, self.query_slots.acquire())
+                    .await
+                    .map_err(|_| admission_timeout())?
+                    .map_err(|_| Error::internal("query admission closed"))?;
+                if Instant::now() >= queue_deadline {
+                    return Err(admission_timeout());
+                }
+                Some(permit)
+            }
+            Admission::Values => None,
+        };
         let start = Instant::now();
-        if start >= queue_deadline {
-            return Err(admission_timeout());
-        }
         let deadline = start.checked_add(self.query_timeout).ok_or_else(|| {
             Error::invalid_argument("query timeout exceeds the supported deadline")
         })?;
@@ -215,29 +283,7 @@ impl Engine {
             snapshots: Arc::default(),
         };
 
-        let execution = async {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(Error::new(ErrorKind::Cancelled, "query cancelled")),
-                result = run(ctx) => result,
-            }
-        };
-        tokio::pin!(execution);
-        let timer = sleep_until(deadline);
-        tokio::pin!(timer);
-        poll_fn(|cx| {
-            // Check the clock even if Tokio has yet to wake the deadline timer.
-            if Instant::now() >= deadline || timer.as_mut().poll(cx).is_ready() {
-                cancel.cancel();
-                Poll::Ready(Err(Error::new(
-                    ErrorKind::Timeout,
-                    "query execution timed out",
-                )))
-            } else {
-                execution.as_mut().poll(cx)
-            }
-        })
-        .await
+        run(ctx).await
     }
 
     fn kill_query(&self, id: u64) -> Result<QueryOutput> {
@@ -346,6 +392,36 @@ impl Engine {
     }
 }
 
+async fn run_cancellable<T>(
+    cancel: CancellationToken,
+    deadline: Instant,
+    run: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let execution = async {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::new(ErrorKind::Cancelled, "query cancelled")),
+            result = run => result,
+        }
+    };
+    tokio::pin!(execution);
+    let timer = sleep_until(deadline);
+    tokio::pin!(timer);
+    poll_fn(|cx| {
+        // Check the clock even if Tokio has yet to wake the deadline timer.
+        if Instant::now() >= deadline || timer.as_mut().poll(cx).is_ready() {
+            cancel.cancel();
+            Poll::Ready(Err(Error::new(
+                ErrorKind::Timeout,
+                "query execution timed out",
+            )))
+        } else {
+            execution.as_mut().poll(cx)
+        }
+    })
+    .await
+}
+
 impl EmbeddedSession<'_> {
     /// Return this process-local session's identifier.
     pub fn id(&self) -> u64 {
@@ -365,16 +441,30 @@ impl EmbeddedSession<'_> {
         }
         let statement = statements.pop().unwrap();
         // Control statements remain available while all query slots are occupied.
-        if let ParsedStatement::Sql(ast) = &statement {
-            match ast.as_ref() {
+        let statement = match statement {
+            ParsedStatement::Sql(ast) => match *ast {
                 Statement::ShowProcessList { .. } => return self.engine.processlist(),
                 Statement::Kill {
                     modifier: None | Some(KillType::Query),
                     id,
-                } => return self.engine.kill_query(*id),
-                _ => {}
-            }
-        }
+                } => return self.engine.kill_query(id),
+                Statement::Insert(insert) => {
+                    let admission = if insert.source.as_ref().is_some_and(|query| {
+                        matches!(query.body.as_ref(), SetExpr::Values(_)) && query.with.is_none()
+                    }) {
+                        Admission::Values
+                    } else {
+                        Admission::InsertSelect
+                    };
+                    return self
+                        .engine
+                        .run_admitted(self, admission, |ctx| Box::pin(self.insert(insert, ctx)))
+                        .await;
+                }
+                _ => ParsedStatement::Sql(ast),
+            },
+            ddl => ddl,
+        };
         self.engine
             .run_query(self, |ctx| self.dispatch(statement, ctx))
             .await
@@ -460,9 +550,6 @@ impl EmbeddedSession<'_> {
                         .await?;
                     Ok(QueryOutput::Rows { schema, stream })
                 }
-                Statement::Insert(_) => Err(Error::unsupported(
-                    "INSERT execution is scheduled for M2 P5",
-                )),
                 _ => Err(Error::unsupported(
                     "statement is not implemented in the M2 session",
                 )),

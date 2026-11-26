@@ -97,8 +97,13 @@ mod tests {
 
     #[test]
     fn mapping_separates_exists_conflict_and_unsupported() {
-        assert_eq!(map_error_kind(&ErrorKind::Unsupported).errno, 1235);
-        assert_ne!(map_error_kind(&ErrorKind::Unsupported).errno, 1062);
+        assert_eq!(
+            map_error_kind(&ErrorKind::Unsupported),
+            MysqlMappedError {
+                errno: 1235,
+                sqlstate: "42000",
+            }
+        );
         assert_eq!(
             map_error_kind(&ErrorKind::AlreadyExists(AlreadyExistsTarget::UniqueKey)),
             MysqlMappedError {
