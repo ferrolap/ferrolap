@@ -24,6 +24,7 @@ impl EmbeddedSession<'_> {
     ) -> Result<QueryOutput> {
         let engine = self.engine;
         let current = self.database.lock().unwrap().clone();
+        let variables = self.variables.lock().unwrap().clone();
         let TableObject::TableName(name) = &insert.table else {
             return Err(Error::unsupported(
                 "INSERT requires a named target table in M2",
@@ -101,7 +102,7 @@ impl EmbeddedSession<'_> {
                     )
                     .await?,
             );
-            Box::pin(engine.executor.stage_insert(
+            Box::pin(engine.executor.stage_insert_with_variables(
                 insert,
                 ctx,
                 current.as_deref(),
@@ -113,6 +114,7 @@ impl EmbeddedSession<'_> {
                 },
                 &table,
                 &mut transaction.writer,
+                variables,
             ))
             .await
         })

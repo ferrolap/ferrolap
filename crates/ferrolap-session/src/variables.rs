@@ -1,0 +1,93 @@
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, RecordBatch, StringArray};
+use arrow::compute::{filter, ilike};
+use ferrolap_common::{Error, Result};
+use ferrolap_protocol::QueryOutput;
+use ferrolap_query::SystemVariables;
+use sqlparser::ast::ObjectNamePart::Identifier;
+use sqlparser::ast::{ContextModifier, ObjectName, Set, ShowStatementFilter};
+
+use crate::{command_complete, rows};
+
+pub(super) fn show(
+    variables: &SystemVariables,
+    global: bool,
+    pattern: Option<ShowStatementFilter>,
+) -> Result<QueryOutput> {
+    let pattern = match pattern {
+        None => None,
+        Some(ShowStatementFilter::Like(pattern)) => Some(pattern),
+        _ => {
+            return Err(Error::unsupported(
+                "SHOW VARIABLES supports only a LIKE filter in M2",
+            ));
+        }
+    };
+    let (names, values): (Vec<_>, Vec<_>) = variables.display_values(global).unzip();
+    let names = StringArray::from(names);
+    let values = StringArray::from(values);
+    rows((|| {
+        let (names, values): (ArrayRef, ArrayRef) = match pattern {
+            Some(pattern) => {
+                let keep = ilike(&names, &StringArray::new_scalar(pattern))?;
+                (filter(&names, &keep)?, filter(&values, &keep)?)
+            }
+            _ => (Arc::new(names), Arc::new(values)),
+        };
+        RecordBatch::try_from_iter_with_nullable([
+            ("Variable_name", names, false),
+            ("Value", values, true),
+        ])
+    })())
+}
+
+pub(super) fn set(variables: &mut SystemVariables, set: Set) -> Result<QueryOutput> {
+    match set {
+        Set::SetNames {
+            charset_name,
+            collation_name: None,
+        } if charset_name.value.eq_ignore_ascii_case("utf8mb4") => {
+            variables.set_names_utf8mb4();
+            Ok(command_complete())
+        }
+        Set::SingleAssignment {
+            scope: None | Some(ContextModifier::Session),
+            hivevar: false,
+            variable,
+            values,
+        } => {
+            let name = session_variable_name(&variable)?;
+            let [value] = values.as_slice() else {
+                return Err(Error::invalid_argument(
+                    "expected one system variable value",
+                ));
+            };
+            if variables.set(name, value)? {
+                Ok(command_complete())
+            } else {
+                Ok(QueryOutput::Affected {
+                    rows: 0,
+                    last_insert_id: None,
+                    warnings: 1,
+                })
+            }
+        }
+        _ => Err(Error::unsupported(
+            "SET supports session variable assignments and SET NAMES utf8mb4 in M2",
+        )),
+    }
+}
+
+fn session_variable_name(variable: &ObjectName) -> Result<&str> {
+    match variable.0.as_slice() {
+        [Identifier(name)] => Ok(name.value.strip_prefix("@@").unwrap_or(&name.value)),
+        [Identifier(scope), Identifier(name)] if scope.value.eq_ignore_ascii_case("@@session") => {
+            Ok(&name.value)
+        }
+        [Identifier(scope), Identifier(_)] if scope.value.eq_ignore_ascii_case("@@global") => {
+            Err(Error::unsupported("SET GLOBAL is unsupported in M2"))
+        }
+        _ => Err(Error::invalid_argument("expected a system variable name")),
+    }
+}

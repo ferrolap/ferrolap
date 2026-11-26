@@ -6,6 +6,9 @@
 
 #![deny(missing_docs)]
 
+mod show;
+mod variables;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,14 +29,19 @@ use ferrolap_protocol::{
     Credential, PreparedInfo, Principal, QueryBackend, QueryOutput, ScalarParam, SessionHandle,
     SessionOptions, StmtId,
 };
-use ferrolap_query::{DataFusionExecutor, QueryCatalog, QueryContext, QueryExecutor};
+use ferrolap_query::{
+    DataFusionExecutor, QueryCatalog, QueryContext, QueryExecutor, SystemVariables,
+};
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
     CommitOp, CommitOutcome, Committer, DdlExecutor, DdlOutcome, MemCommitter, MemEngine,
     PendingCommit, decode_table_head,
 };
 use object_store::{ObjectStore, memory::InMemory};
-use sqlparser::ast::{KillType, ObjectName, SetExpr, ShowStatementOptions, Statement, Use};
+use sqlparser::ast::{
+    DescribeAlias, KillType, ObjectName, SetExpr, ShowCreateObject, ShowStatementOptions,
+    Statement, Use,
+};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -92,11 +100,12 @@ impl Drop for QueryRegistration<'_> {
     }
 }
 
-/// An embedded SQL session with its own current database.
+/// An embedded SQL session with its own current database and system variable values.
 pub struct EmbeddedSession<'a> {
     engine: &'a Engine,
     id: u64,
     database: Mutex<Option<String>>,
+    variables: Mutex<SystemVariables>,
 }
 
 impl Drop for EmbeddedSession<'_> {
@@ -193,6 +202,7 @@ impl Engine {
             engine: self,
             id,
             database: Mutex::new(None),
+            variables: Mutex::new(SystemVariables::default()),
         }
     }
 
@@ -541,10 +551,47 @@ impl EmbeddedSession<'_> {
                             .collect(),
                     )
                 }
+                Statement::ExplainTable {
+                    describe_alias: DescribeAlias::Desc | DescribeAlias::Describe,
+                    hive_format: None,
+                    has_table_keyword: false,
+                    table_name,
+                } => show::columns(
+                    &engine.show_table(current.as_deref(), &table_name).await?,
+                    false,
+                ),
+                Statement::ShowColumns {
+                    extended: false,
+                    full,
+                    mut show_options,
+                } => {
+                    let table_name = show_options
+                        .show_in
+                        .take()
+                        .and_then(|parent| parent.parent_name);
+                    let table_name = table_name
+                        .filter(|_| plain_show(&show_options))
+                        .ok_or_else(|| {
+                            Error::unsupported("expected SHOW [FULL] COLUMNS FROM table")
+                        })?;
+                    show::columns(
+                        &engine.show_table(current.as_deref(), &table_name).await?,
+                        full,
+                    )
+                }
+                Statement::ShowCreate {
+                    obj_type: ShowCreateObject::Table,
+                    obj_name,
+                } => show::create_table(&engine.show_table(current.as_deref(), &obj_name).await?),
+                Statement::ShowVariables { global, filter, .. } => {
+                    variables::show(&self.variables.lock().unwrap(), global, filter)
+                }
+                Statement::Set(set) => variables::set(&mut self.variables.lock().unwrap(), set),
                 statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
+                    let variables = self.variables.lock().unwrap().clone();
                     let (schema, stream) = engine
                         .executor
-                        .execute_sql(
+                        .execute_sql_with_variables(
                             statement,
                             ctx,
                             current.as_deref(),
@@ -554,6 +601,7 @@ impl EmbeddedSession<'_> {
                                 format: &engine.format,
                                 objects: engine.objects.clone(),
                             },
+                            variables,
                         )
                         .await?;
                     Ok(QueryOutput::Rows { schema, stream })

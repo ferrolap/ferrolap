@@ -15,7 +15,8 @@ use futures::TryStreamExt;
 use sqlparser::ast::{self, Insert, ObjectNamePart, Statement, TableObject};
 
 use super::{
-    DataFusionExecutor, DfStatement, QueryCatalog, QueryContext, QueryExecutor, query_error,
+    DataFusionExecutor, DfStatement, QueryCatalog, QueryContext, QueryExecutor, SystemVariables,
+    query_error,
 };
 use crate::catalog::table_schema;
 
@@ -26,12 +27,42 @@ impl DataFusionExecutor {
     /// and abort any remaining writer if execution fails or is cancelled.
     pub async fn stage_insert(
         &self,
+        insert: Insert,
+        ctx: QueryContext,
+        database: Option<&str>,
+        source: QueryCatalog<'_>,
+        table: &TableMeta,
+        writer: &mut Option<Box<dyn TableWriter>>,
+    ) -> Result<PendingCommit> {
+        self.stage_insert_with_variables(
+            insert,
+            ctx,
+            database,
+            source,
+            table,
+            writer,
+            SystemVariables::default(),
+        )
+        .await
+    }
+
+    /// Execute an INSERT input using the supplied snapshot of session variables.
+    ///
+    /// The caller must check the target's write support before opening the writer
+    /// and abort any remaining writer if execution fails or is cancelled.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends stage_insert with a variable snapshot"
+    )]
+    pub async fn stage_insert_with_variables(
+        &self,
         mut insert: Insert,
         mut ctx: QueryContext,
         database: Option<&str>,
         source: QueryCatalog<'_>,
         table: &TableMeta,
         writer: &mut Option<Box<dyn TableWriter>>,
+        variables: SystemVariables,
     ) -> Result<PendingCommit> {
         if insert.overwrite || insert.replace_into || insert.or.is_some() {
             return Err(Error::unsupported("INSERT supports append only in M2"));
@@ -41,7 +72,9 @@ impl DataFusionExecutor {
             .source
             .as_mut()
             .ok_or_else(|| Error::unsupported("INSERT requires VALUES or SELECT in M2"))?;
-        let session = self.bind_query(query, &mut ctx, database, source).await?;
+        let session = self
+            .bind_query(query, &mut ctx, database, source, variables)
+            .await?;
         let schema = table_schema(table);
 
         // Give the INSERT planner a schema separate from the source snapshots,

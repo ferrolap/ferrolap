@@ -445,10 +445,6 @@ async fn truncate_commits_empty_snapshot_and_rejects_pretruncate_write() {
 async fn unimplemented_sql_and_parser_stage_errors_are_preserved() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
-    for sql in ["SHOW VARIABLES", "DESC t", "SHOW CREATE TABLE t"] {
-        let error = session.execute_sql(sql).await.err().unwrap();
-        assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}: {error}");
-    }
     for sql in [
         "UPDATE t SET a = 1",
         "DELETE FROM t",
@@ -804,6 +800,33 @@ async fn table_count(session: &EmbeddedSession<'_>) -> i64 {
         .downcast_ref::<arrow::array::Int64Array>()
         .unwrap()
         .value(0)
+}
+
+#[tokio::test]
+async fn insert_select_uses_current_session_system_variables() {
+    let engine = Engine::open();
+    let session = insert_fixture(&engine).await;
+    session
+        .execute_sql("SET SESSION wait_timeout = 42")
+        .await
+        .unwrap();
+    assert_eq!(
+        affected(
+            &session,
+            "INSERT INTO T SELECT @@SESSION.wait_timeout, @@GLOBAL.version_comment",
+        )
+        .await,
+        1
+    );
+    let result = batch(
+        session
+            .execute_sql("SELECT CAST(Id AS BIGINT), Note FROM T")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&result, 0), 42);
+    assert_eq!(text_at(&result, 1, 0), Some("Ferrolap"));
 }
 
 #[tokio::test]
@@ -1367,4 +1390,433 @@ async fn insert_publish_keeps_success_when_killed_after_batch_applies() {
     );
     assert_eq!(insert_head(&engine).await.1.version.0, head.version.0 + 1);
     assert_eq!(table_count(&session).await, 1);
+}
+
+fn text_at(result: &RecordBatch, column: usize, row: usize) -> Option<&str> {
+    let values = result
+        .column(column)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    (!values.is_null(row)).then(|| values.value(row))
+}
+
+fn integer_at(result: &RecordBatch, column: usize) -> i64 {
+    result
+        .column(column)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap()
+        .value(0)
+}
+
+#[tokio::test]
+async fn describe_and_show_columns_use_exact_catalog_names() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE Db").await.unwrap();
+    session.execute_sql("USE Db").await.unwrap();
+    session.execute_sql(
+        "CREATE TABLE Orders (Id INT NOT NULL COMMENT 'customer''s id', Label VARCHAR(20)) UNIQUE KEY(Id)",
+    ).await.unwrap();
+    for sql in [
+        "DESC Orders",
+        "DESCRIBE Db.Orders",
+        "SHOW COLUMNS FROM Orders",
+    ] {
+        let result = batch(session.execute_sql(sql).await.unwrap()).await;
+        assert_eq!(
+            result
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            ["Field", "Type", "Null", "Key", "Default", "Extra"]
+        );
+        assert_eq!(result.num_rows(), 2);
+        assert_eq!(
+            (0..6).map(|i| text_at(&result, i, 0)).collect::<Vec<_>>(),
+            [
+                Some("Id"),
+                Some("INT"),
+                Some("NO"),
+                Some("UNI"),
+                None,
+                Some("")
+            ]
+        );
+        assert_eq!(
+            (0..6).map(|i| text_at(&result, i, 1)).collect::<Vec<_>>(),
+            [
+                Some("Label"),
+                Some("VARCHAR(20)"),
+                Some("YES"),
+                Some(""),
+                None,
+                Some("")
+            ]
+        );
+    }
+    let result = batch(
+        session
+            .execute_sql("SHOW FULL COLUMNS FROM Db.Orders")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        result
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Field",
+            "Type",
+            "Collation",
+            "Null",
+            "Key",
+            "Default",
+            "Extra",
+            "Privileges",
+            "Comment"
+        ]
+    );
+    assert_eq!(text_at(&result, 2, 0), None);
+    assert_eq!(text_at(&result, 7, 0), Some(""));
+    assert_eq!(text_at(&result, 8, 0), Some("customer's id"));
+    for sql in [
+        "DESC orders",
+        "SHOW FULL COLUMNS FROM orders",
+        "SHOW CREATE TABLE orders",
+    ] {
+        assert_eq!(
+            session.execute_sql(sql).await.err().unwrap().kind(),
+            &ErrorKind::TableNotFound
+        );
+    }
+    let other = engine.open_embedded_session();
+    assert_eq!(
+        other.execute_sql("DESC Orders").await.err().unwrap().kind(),
+        &ErrorKind::DatabaseNotFound
+    );
+    assert_eq!(
+        other
+            .execute_sql("DESC db.Orders")
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        &ErrorKind::DatabaseNotFound
+    );
+}
+
+#[tokio::test]
+async fn show_create_round_trips_table_models_and_distribution() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql("CREATE DATABASE Original")
+        .await
+        .unwrap();
+    session.execute_sql("CREATE DATABASE Copy").await.unwrap();
+    let original = engine.database("Original").await.unwrap().id;
+    let copy = engine.database("Copy").await.unwrap().id;
+    for (name, definition, key, distribution, orientation) in [
+        (
+            "Implicit",
+            "(a INT, b VARCHAR(8), c DATE, d JSON)",
+            "DUPLICATE KEY (`a`, `b`, `c`)",
+            "RANDOM",
+            "column",
+        ),
+        (
+            "Explicit",
+            "(a INT NOT NULL, b DECIMAL(20,2), `odd``name` VARBINARY COMMENT 'it''s \\ raw') DUPLICATE KEY(a) DISTRIBUTED BY HASH(b,a) BUCKETS 7 PROPERTIES ('orientation'='hybrid')",
+            "DUPLICATE KEY (`a`)",
+            "HASH (`b`, `a`) BUCKETS 7",
+            "hybrid",
+        ),
+        (
+            "Unique",
+            "(a CHAR(2), b SMALLINT) UNIQUE KEY(b) DISTRIBUTED BY RANDOM BUCKETS 5",
+            "UNIQUE KEY (`b`)",
+            "RANDOM BUCKETS 5",
+            "row",
+        ),
+        (
+            "Primary",
+            "(a BIGINT NOT NULL, b DATETIME) PRIMARY KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2",
+            "PRIMARY KEY (`a`)",
+            "HASH (`a`) BUCKETS 2",
+            "row",
+        ),
+    ] {
+        session
+            .execute_sql(&format!("CREATE TABLE Original.`{name}` {definition}"))
+            .await
+            .unwrap();
+        let shown = batch(
+            session
+                .execute_sql(&format!("SHOW CREATE TABLE Original.`{name}`"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(shown.schema().field(0).name(), "Table");
+        assert_eq!(shown.schema().field(1).name(), "Create Table");
+        assert_eq!(text_at(&shown, 0, 0), Some(name));
+        let create = text_at(&shown, 1, 0).unwrap();
+        assert!(create.contains(key), "{create}");
+        assert!(
+            create.contains(&format!("DISTRIBUTED BY {distribution}")),
+            "{create}"
+        );
+        assert!(
+            create.contains(&format!("PROPERTIES (\"orientation\"=\"{orientation}\")")),
+            "{create}"
+        );
+        assert!(!create.contains("ORDER BY"), "{create}");
+        session.execute_sql("USE Copy").await.unwrap();
+        session.execute_sql(create).await.unwrap();
+        let mut expected = engine
+            .catalog
+            .table_by_name(original, name)
+            .await
+            .unwrap()
+            .unwrap();
+        let actual = engine
+            .catalog
+            .table_by_name(copy, name)
+            .await
+            .unwrap()
+            .unwrap();
+        expected.db_id = actual.db_id;
+        expected.id = actual.id;
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
+async fn system_variable_reads_and_show_like_use_mysql_scopes() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let cli = batch(
+        session
+            .execute_sql("select @@version_comment limit 1")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&cli, 0, 0), Some("Ferrolap"));
+    let jdbc = batch(session.execute_sql(
+        "SELECT @@SeSsIoN.Auto_Increment_Increment, @@CHARACTER_SET_CLIENT, @@character_set_connection,
+        @@character_set_results, @@character_set_server, @@collation_connection, @@collation_server,
+        @@init_connect, @@interactive_timeout, @@license, @@lower_case_table_names, @@max_allowed_packet,
+        @@net_write_timeout, @@performance_schema, @@sql_mode, @@system_time_zone, @@time_zone,
+        @@transaction_isolation, @@wait_timeout, @@GLOBAL.autocommit",
+    ).await.unwrap()).await;
+    assert_eq!(jdbc.num_columns(), 20);
+    assert_eq!(integer_at(&jdbc, 0), 1);
+    assert_eq!(integer_at(&jdbc, 10), 0);
+    assert_eq!(integer_at(&jdbc, 19), 1);
+    let all = batch(session.execute_sql("SHOW VARIABLES").await.unwrap()).await;
+    let wildcard = batch(
+        session
+            .execute_sql("SHOW VARIABLES LIKE '%'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(wildcard, all);
+    let result = batch(
+        session
+            .execute_sql(r"SHOW GLOBAL VARIABLES LIKE 'CHARACTER\_SET\_S%'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(result.schema().field(0).name(), "Variable_name");
+    assert_eq!(result.schema().field(1).name(), "Value");
+    assert_eq!(result.num_rows(), 2);
+    assert_eq!(text_at(&result, 0, 0), Some("character_set_server"));
+    assert_eq!(text_at(&result, 1, 1), Some("utf8mb3"));
+    let empty = batch(
+        session
+            .execute_sql("SHOW VARIABLES LIKE 'absent_%'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(empty.num_rows(), 0);
+    assert!(session.execute_sql("SELECT @@missing").await.is_err());
+    assert!(
+        session
+            .execute_sql("SELECT @@invalid.autocommit")
+            .await
+            .is_err()
+    );
+    assert!(
+        session
+            .execute_sql("SHOW VARIABLES WHERE 1 = 1")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn show_variables_like_decodes_backslashes_before_matching() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for pattern in [r"lower\_case%", r"lower\\_case%", "lower_case%"] {
+        let sql = format!("SHOW VARIABLES LIKE '{pattern}'");
+        let result = batch(session.execute_sql(&sql).await.unwrap()).await;
+        assert_eq!(result.num_rows(), 1, "{sql}");
+        assert_eq!(text_at(&result, 0, 0), Some("lower_case_table_names"));
+    }
+    for pattern in [r"lower_case\%", r"lower_case\\%", r"autocommi\_"] {
+        let sql = format!("SHOW VARIABLES LIKE '{pattern}'");
+        let result = batch(session.execute_sql(&sql).await.unwrap()).await;
+        assert_eq!(result.num_rows(), 0, "{sql}");
+    }
+    for scope in ["", " SESSION", " GLOBAL"] {
+        let sql = format!(r"SHOW{scope} VARIABLES LIKE 'auto\'commit'");
+        let result = batch(session.execute_sql(&sql).await.unwrap()).await;
+        assert_eq!(result.num_rows(), 0, "{sql}");
+    }
+    let ordinary = batch(session.execute_sql(r"SELECT 'a\\b'").await.unwrap()).await;
+    assert_eq!(text_at(&ordinary, 0, 0), Some(r"a\\b"));
+}
+
+#[tokio::test]
+async fn set_mysql_system_variable_names_respect_session_scope() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let other = engine.open_embedded_session();
+    for (sql, expected) in [
+        ("SET @@autocommit = 0", 0),
+        ("SET @@SeSsIoN.Autocommit = 1", 1),
+        ("SET @@session.autocommit = 0", 0),
+    ] {
+        assert!(matches!(
+            session.execute_sql(sql).await.unwrap(),
+            QueryOutput::Affected { warnings: 0, .. }
+        ));
+        let current = batch(session.execute_sql("SELECT @@autocommit").await.unwrap()).await;
+        assert_eq!(integer_at(&current, 0), expected, "{sql}");
+    }
+    for sql in [
+        "SET @@unknown_setting = 7",
+        "SET @@session.unknown_setting = 7",
+    ] {
+        assert!(matches!(
+            session.execute_sql(sql).await.unwrap(),
+            QueryOutput::Affected { warnings: 1, .. }
+        ));
+    }
+    for sql in [
+        "SET GLOBAL autocommit = 1",
+        "SET @@GLOBAL.autocommit = 1",
+        "SET GLOBAL @@session.autocommit = 1",
+        "SET SESSION @@global.autocommit = 1",
+    ] {
+        let Err(error) = session.execute_sql(sql).await else {
+            panic!("global assignment succeeded: {sql}");
+        };
+        assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}");
+    }
+    let current = batch(
+        session
+            .execute_sql("SELECT @@autocommit, @@global.autocommit")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&current, 0), 0);
+    assert_eq!(integer_at(&current, 1), 1);
+    let untouched = batch(other.execute_sql("SELECT @@autocommit").await.unwrap()).await;
+    assert_eq!(integer_at(&untouched, 0), 1);
+}
+
+#[tokio::test]
+async fn set_updates_only_the_current_session_and_warns_for_unknown_variables() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "SET SESSION AUTOCOMMIT = 0",
+        "SET SESSION wait_timeout = 42",
+        "SET character_set_client = 'latin1'",
+        "SET character_set_connection = 'latin1'",
+        "SET character_set_results = NULL",
+        "SET collation_connection = 'latin1_swedish_ci'",
+    ] {
+        assert!(matches!(
+            session.execute_sql(sql).await.unwrap(),
+            QueryOutput::Affected { warnings: 0, .. }
+        ));
+    }
+    let assigned = batch(session.execute_sql("SELECT @@autocommit, @@GLOBAL.autocommit, @@session.wait_timeout, @@character_set_results").await.unwrap()).await;
+    assert_eq!(integer_at(&assigned, 0), 0);
+    assert_eq!(integer_at(&assigned, 1), 1);
+    assert_eq!(integer_at(&assigned, 2), 42);
+    assert_eq!(text_at(&assigned, 3, 0), None);
+    let shown = batch(
+        session
+            .execute_sql("SHOW SESSION VARIABLES LIKE 'AUTOCOMMI_'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 1, 0), Some("OFF"));
+    let shown = batch(
+        session
+            .execute_sql("SHOW GLOBAL VARIABLES LIKE 'AUTOCOMMIT'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 1, 0), Some("ON"));
+    let other = engine.open_embedded_session();
+    let untouched = batch(
+        other
+            .execute_sql("SELECT @@wait_timeout, @@character_set_results")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&untouched, 0), 28800);
+    assert_eq!(text_at(&untouched, 1, 0), Some("utf8mb4"));
+    for sql in [
+        "SET autocommit = 2",
+        "SET GLOBAL autocommit = 0",
+        "SET lower_case_table_names = 1",
+        "SET NAMES unknown_charset",
+    ] {
+        assert!(session.execute_sql(sql).await.is_err(), "{sql}");
+    }
+    for sql in [
+        "SET unknown_setting = 7",
+        "SET SESSION unknown_setting = 1 + 2",
+    ] {
+        assert!(matches!(
+            session.execute_sql(sql).await.unwrap(),
+            QueryOutput::Affected { warnings: 1, .. }
+        ));
+    }
+    assert!(
+        session
+            .execute_sql("SELECT @@unknown_setting")
+            .await
+            .is_err()
+    );
+    session.execute_sql("SET NAMES utf8mb4").await.unwrap();
+    session.execute_sql("SET autocommit=1").await.unwrap();
+    let reset = batch(session.execute_sql("SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection, @@autocommit").await.unwrap()).await;
+    for index in 0..3 {
+        assert_eq!(text_at(&reset, index, 0), Some("utf8mb4"));
+    }
+    assert_eq!(text_at(&reset, 3, 0), Some("utf8mb4_general_ci"));
+    assert_eq!(integer_at(&reset, 4), 1);
 }

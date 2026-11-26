@@ -5,6 +5,9 @@
 mod catalog;
 mod identifiers;
 mod insert;
+mod variables;
+
+pub use variables::SystemVariables;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,6 +22,7 @@ use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, execute_stream};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as DfStatement;
+use datafusion::variable::VarType;
 use ferrolap_catalog::{CatalogStore, MetaStore};
 use ferrolap_common::{Error, ErrorKind, Result, SchedulingGroupId};
 use ferrolap_storage_api::{SnapshotSet, TableFormat};
@@ -104,10 +108,29 @@ impl DataFusionExecutor {
     /// returned stream reserves memory for the buffered result until dropped.
     pub async fn execute_sql(
         &self,
+        statement: Statement,
+        ctx: QueryContext,
+        database: Option<&str>,
+        source: QueryCatalog<'_>,
+    ) -> Result<(SchemaRef, BoxStream<'static, Result<RecordBatch>>)> {
+        self.execute_sql_with_variables(
+            statement,
+            ctx,
+            database,
+            source,
+            SystemVariables::default(),
+        )
+        .await
+    }
+
+    /// Execute a read-only SQL statement using a snapshot of the session variables.
+    pub async fn execute_sql_with_variables(
+        &self,
         mut statement: Statement,
         mut ctx: QueryContext,
         database: Option<&str>,
         source: QueryCatalog<'_>,
+        variables: SystemVariables,
     ) -> Result<(SchemaRef, BoxStream<'static, Result<RecordBatch>>)> {
         let query = match &mut statement {
             Statement::Query(query) => query,
@@ -117,7 +140,9 @@ impl DataFusionExecutor {
             },
             _ => return Err(Error::unsupported("expected SELECT or EXPLAIN")),
         };
-        let session = self.bind_query(query, &mut ctx, database, source).await?;
+        let session = self
+            .bind_query(query, &mut ctx, database, source, variables)
+            .await?;
         let state = session.state();
         let logical = state
             .statement_to_plan(DfStatement::Statement(Box::new(statement)))
@@ -152,6 +177,7 @@ impl DataFusionExecutor {
         ctx: &mut QueryContext,
         database: Option<&str>,
         source: QueryCatalog<'_>,
+        variables: SystemVariables,
     ) -> Result<SessionContext> {
         identifiers::check_read_only(query)?;
         let references = identifiers::resolve_tables(query)?;
@@ -161,6 +187,7 @@ impl DataFusionExecutor {
             .with_default_catalog_and_schema("ferrolap", database.unwrap_or(""));
         config.options_mut().sql_parser.enable_ident_normalization = false;
         let session = SessionContext::new_with_config_rt(config, self.runtime.clone());
+        session.register_variable(VarType::System, Arc::new(variables));
         let (schemas, snapshots) =
             catalog::bind_tables(&session, database, source, references).await?;
         ctx.snapshots = Arc::new(snapshots);

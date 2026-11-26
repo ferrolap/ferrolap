@@ -728,9 +728,17 @@ impl VisitorMut for References<'_> {
     }
 }
 
+fn system_variable(name: &Ident) -> bool {
+    name.quote_style.is_none() && name.value.starts_with("@@")
+}
+
 impl References<'_> {
     fn reference(&self, expr: &mut Expr) -> Result<()> {
         let (qualifier, name) = match expr {
+            Expr::Identifier(name) if system_variable(name) => return Ok(()),
+            Expr::CompoundIdentifier(parts) if parts.first().is_some_and(system_variable) => {
+                return Ok(());
+            }
             Expr::Identifier(name) => (&[][..], name),
             Expr::CompoundIdentifier(parts) => {
                 let Some((name, qualifier)) = parts.split_last_mut() else {

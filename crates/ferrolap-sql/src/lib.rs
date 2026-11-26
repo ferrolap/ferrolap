@@ -11,14 +11,16 @@ mod ddl;
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 
+pub use ddl::table_name;
 pub use ferrolap_catalog::{Ddl, TableDefinition, TableName};
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
-use sqlparser::ast::Statement;
+use sqlparser::ast::{ShowStatementFilter, Statement};
 use sqlparser::dialect::{Dialect, MySqlDialect};
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::Token;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, TokenizerError};
 
 /// A SQL identifier with its original spelling and quoting information.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +137,7 @@ pub struct FerrolapDialect {
     // sqlparser's hook can return only its own AST and error types.
     ddl: RefCell<Option<(usize, Result<Ddl>)>>,
     parsing_ddl: Cell<bool>,
+    tokenizing_show_like_pattern: Cell<bool>,
 }
 
 impl Dialect for FerrolapDialect {
@@ -150,6 +153,15 @@ impl Dialect for FerrolapDialect {
         &self,
         parser: &mut Parser<'_>,
     ) -> Option<std::result::Result<Statement, ParserError>> {
+        if parser.parse_keywords(&[Keyword::SHOW, Keyword::VARIABLES]) {
+            return Some(parse_show_variables(parser, false, false));
+        }
+        if parser.parse_keywords(&[Keyword::SHOW, Keyword::SESSION, Keyword::VARIABLES]) {
+            return Some(parse_show_variables(parser, true, false));
+        }
+        if parser.parse_keywords(&[Keyword::SHOW, Keyword::GLOBAL, Keyword::VARIABLES]) {
+            return Some(parse_show_variables(parser, false, true));
+        }
         let start = parser.get_current_index();
         // Reuse MySQL column and constraint parsing inside the intercepted DDL.
         let was_parsing_ddl = self.parsing_ddl.replace(true);
@@ -169,6 +181,18 @@ impl Dialect for FerrolapDialect {
         })
     }
 
+    fn supports_string_literal_backslash_escape(&self) -> bool {
+        self.tokenizing_show_like_pattern.get()
+    }
+
+    fn ignores_wildcard_escapes(&self) -> bool {
+        self.tokenizing_show_like_pattern.get()
+    }
+
+    fn supports_set_names(&self) -> bool {
+        true
+    }
+
     fn is_delimited_identifier_start(&self, ch: char) -> bool {
         MySqlDialect {}.is_delimited_identifier_start(ch)
     }
@@ -180,6 +204,70 @@ impl Dialect for FerrolapDialect {
     fn is_identifier_part(&self, ch: char) -> bool {
         MySqlDialect {}.is_identifier_part(ch)
     }
+}
+
+fn parse_show_variables(
+    parser: &mut Parser<'_>,
+    session: bool,
+    global: bool,
+) -> std::result::Result<Statement, ParserError> {
+    let filter = if parser.parse_keyword(Keyword::LIKE) {
+        Some(ShowStatementFilter::Like(parser.parse_literal_string()?))
+    } else {
+        parser.parse_show_statement_filter()?
+    };
+    Ok(Statement::ShowVariables {
+        filter,
+        global,
+        session,
+    })
+}
+
+fn tokenize_sql(
+    dialect: &FerrolapDialect,
+    sql: &str,
+) -> std::result::Result<Vec<TokenWithSpan>, TokenizerError> {
+    enum Prefix {
+        Start,
+        Show,
+        Scope,
+        Variables,
+        Like,
+        Other,
+    }
+
+    let mut prefix = Prefix::Start;
+    let mut tokens = Vec::new();
+    // The mapper runs before the tokenizer reads the next token, so comments
+    // and whitespace can be skipped without scanning the SQL text ourselves.
+    let result = Tokenizer::new(dialect, sql).tokenize_with_location_into_buf_with_mapper(
+        &mut tokens,
+        |token| {
+            let keyword = match &token.token {
+                Token::Whitespace(_) => return token,
+                Token::SemiColon => {
+                    prefix = Prefix::Start;
+                    dialect.tokenizing_show_like_pattern.set(false);
+                    return token;
+                }
+                Token::Word(word) => word.keyword,
+                _ => Keyword::NoKeyword,
+            };
+            prefix = match (&prefix, keyword) {
+                (Prefix::Start, Keyword::SHOW) => Prefix::Show,
+                (Prefix::Show, Keyword::SESSION | Keyword::GLOBAL) => Prefix::Scope,
+                (Prefix::Show | Prefix::Scope, Keyword::VARIABLES) => Prefix::Variables,
+                (Prefix::Variables, Keyword::LIKE) => Prefix::Like,
+                _ => Prefix::Other,
+            };
+            dialect
+                .tokenizing_show_like_pattern
+                .set(matches!(prefix, Prefix::Like));
+            token
+        },
+    );
+    dialect.tokenizing_show_like_pattern.set(false);
+    result.map(|()| tokens)
 }
 
 /// A Ferrolap DDL statement or a statement handled by the shared SQL parser.
@@ -194,9 +282,9 @@ pub enum ParsedStatement {
 /// Parses SQL text into statements, validating the Ferrolap DDL subset.
 pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
     let dialect = FerrolapDialect::default();
-    let mut parser = Parser::new(&dialect)
-        .try_with_sql(sql)
-        .map_err(|error| Error::parse(error.to_string()))?;
+    let tokens = tokenize_sql(&dialect, sql)
+        .map_err(|error| Error::parse(ParserError::from(error).to_string()))?;
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let mut statements = Vec::new();
     loop {
         while parser.consume_token(&Token::SemiColon) {}
@@ -242,6 +330,29 @@ pub fn is_duplicate_column(keys: KeysType, orientation: Orientation) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_like_escapes_are_scoped_to_the_pattern_token() {
+        let select = parse_statements(r"SELECT 'a\b'").unwrap();
+        let statements = parse_statements(
+            r#"SELECT 'a\b'; SHOW /* scope */ GLOBAL VARIABLES LIKE /* pattern */ "auto\"commit"; SELECT 'a\b'"#,
+        )
+        .unwrap();
+        assert_eq!(&statements[..1], &select);
+        let ParsedStatement::Sql(show) = &statements[1] else {
+            panic!("expected SHOW VARIABLES");
+        };
+        assert!(matches!(
+            show.as_ref(),
+            Statement::ShowVariables {
+                filter: Some(ShowStatementFilter::Like(pattern)),
+                global: true,
+                ..
+            } if pattern == "auto\"commit"
+        ));
+        assert_eq!(&statements[2..], &select);
+        assert!(parse_statements(r"SELECT 'auto\'commit'").is_err());
+    }
 
     // MVP §6.8 is spelled section_6_8 in Rust test names.
     #[test]

@@ -6,6 +6,8 @@
 
 #![deny(missing_docs)]
 
+use std::fmt;
+
 use arrow::datatypes::{DataType, TimeUnit};
 
 use ferrolap_common::{Error, Result};
@@ -57,6 +59,28 @@ pub enum LogicalType {
     Varbinary,
     /// JSON represented as UTF-8 text.
     Json,
+}
+
+impl fmt::Display for LogicalType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Boolean => "BOOLEAN",
+            Self::TinyInt => "TINYINT",
+            Self::SmallInt => "SMALLINT",
+            Self::Int => "INT",
+            Self::BigInt => "BIGINT",
+            Self::Float32 => "FLOAT",
+            Self::Float64 => "DOUBLE",
+            Self::Decimal { precision, scale } => return write!(f, "DECIMAL({precision},{scale})"),
+            Self::Date => "DATE",
+            Self::Datetime => "DATETIME",
+            Self::Char { chars } => return write!(f, "CHAR({chars})"),
+            Self::Varchar { chars } => return write!(f, "VARCHAR({chars})"),
+            Self::String => "STRING",
+            Self::Varbinary => "VARBINARY",
+            Self::Json => "JSON",
+        })
+    }
 }
 
 impl LogicalType {
