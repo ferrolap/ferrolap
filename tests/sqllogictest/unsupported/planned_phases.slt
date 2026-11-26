@@ -31,16 +31,16 @@ CREATE TABLE Partitioned (id INT) PARTITION BY RANGE (id) ()
 statement error ^unsupported: CREATE INDEX is unsupported in M2 \(phase 2\)$
 CREATE INDEX ix ON T (id)
 
-statement error ^unsupported: CREATE UNIQUE INDEX is unsupported in M2 \(phase 2; secondary UNIQUE is unsupported in phase 1\)$
+statement error ^unsupported: CREATE UNIQUE INDEX is unsupported in M2 \(unsupported in phase 1; no committed later phase\)$
 CREATE UNIQUE INDEX ux ON T (id)
 
-statement error ^unsupported: multiple table keys or secondary UNIQUE constraints is unsupported in M2 \(phase 1 introduces the table key implementation\)$
+statement error ^unsupported: multiple table keys or secondary UNIQUE constraints is unsupported in M2 \(unsupported in phase 1; no committed later phase\)$
 CREATE TABLE t (a INT, b INT) UNIQUE KEY(a) UNIQUE KEY(b)
 
-statement error ^unsupported: multiple table keys or secondary UNIQUE constraints is unsupported in M2 \(phase 1 introduces the table key implementation\)$
+statement error ^unsupported: multiple table keys or secondary UNIQUE constraints is unsupported in M2 \(unsupported in phase 1; no committed later phase\)$
 CREATE TABLE t (a INT, UNIQUE KEY u(a))
 
-statement error ^unsupported: multiple table keys or secondary UNIQUE constraints is unsupported in M2 \(phase 1 introduces the table key implementation\)$
+statement error ^unsupported: multiple table keys or secondary UNIQUE constraints is unsupported in M2 \(unsupported in phase 1; no committed later phase\)$
 CREATE TABLE t (a INT UNIQUE)
 
 statement error ^unsupported: CREATE MATERIALIZED VIEW is unsupported in M2 \(phase 4\)$

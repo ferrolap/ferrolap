@@ -95,7 +95,7 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
         (
             &["CREATE", "UNIQUE", "INDEX"],
             "CREATE UNIQUE INDEX",
-            "phase 2; secondary UNIQUE is unsupported in phase 1",
+            SECONDARY_UNIQUE_STAGE,
         ),
         (
             &["CREATE", "MATERIALIZED", "VIEW"],
@@ -440,10 +440,12 @@ fn parse_properties(parser: &mut Parser<'_>) -> std::result::Result<Orientation,
     orientation.ok_or_else(|| invalid("expected the orientation property").into())
 }
 
+const SECONDARY_UNIQUE_STAGE: &str = "unsupported in phase 1; no committed later phase";
+
 fn secondary_unique() -> Error {
     unsupported(
         "multiple table keys or secondary UNIQUE constraints",
-        "phase 1 introduces the table key implementation",
+        SECONDARY_UNIQUE_STAGE,
     )
 }
 
@@ -862,6 +864,11 @@ mod tests {
             ("ALTER TABLE t DROP COLUMN a", "ALTER TABLE", "M7"),
             ("CREATE INDEX idx ON t(a)", "CREATE INDEX", "phase 2"),
             (
+                "CREATE UNIQUE INDEX idx ON t(a)",
+                "CREATE UNIQUE INDEX",
+                "unsupported in phase 1; no committed later phase",
+            ),
+            (
                 "CREATE MATERIALIZED VIEW v AS SELECT 1",
                 "CREATE MATERIALIZED VIEW",
                 "phase 4",
@@ -883,17 +890,17 @@ mod tests {
             (
                 "CREATE TABLE t (a INT, b INT) UNIQUE KEY(a) UNIQUE KEY(b)",
                 "secondary UNIQUE",
-                "phase 1",
+                "unsupported in phase 1; no committed later phase",
             ),
             (
                 "CREATE TABLE t (a INT, UNIQUE KEY u(a))",
                 "secondary UNIQUE",
-                "phase 1",
+                "unsupported in phase 1; no committed later phase",
             ),
             (
                 "CREATE TABLE t (a INT UNIQUE)",
                 "secondary UNIQUE",
-                "phase 1",
+                "unsupported in phase 1; no committed later phase",
             ),
         ] {
             let error = parse_statements(sql).unwrap_err();
