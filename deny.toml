@@ -5,7 +5,7 @@
 [advisories]
 version = 2
 yanked = "warn"
-# Transitive through pinned arrow 59.3.2 / datafusion 55.2.0. Each advisory is
+# Transitive through pinned arrow 59.3.x (59.3.3 since 2026-11-26) / datafusion 55.2.0. Each advisory is
 # "unmaintained", and the advisory says there is no safe upgrade.
 # Remove these ignores once DataFusion/Arrow drop chrono, and recheck object_store for humantime.
 ignore = [

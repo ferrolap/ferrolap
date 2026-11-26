@@ -64,8 +64,8 @@ ferrolap-testkit = { path = "crates/ferrolap-testkit" }
 # A workspace dependency enters Cargo.lock once a crate actually uses it (or one of its features).
 # Reserved unused entries (for example opensrv-mysql until the MySQL server is wired) stay out of the lockfile.
 datafusion = { version = "=55.2.0", default-features = false, features = ["sql"] }
-arrow = { version = "=59.3.2" }
-parquet = { version = "=59.3.2" }
+arrow = { version = "=59.3.3" }
+parquet = { version = "=59.3.3" }
 sqlparser = { version = "=0.62.0", default-features = false, features = ["std", "visitor"] }
 object_store = { version = "=0.13.2", default-features = false }
 # Decision 4: git pin, not the 2024 crates.io 0.7.0 release. Unused until protocol-mysql

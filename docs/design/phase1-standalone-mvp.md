@@ -250,7 +250,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | 依赖 | 建议版本 | 用途 | 备注 |
 | --- | --- | --- | --- |
 | `datafusion` | **55.2.0** | 计划、规则优化、执行、Parquet 数据源 | 依赖 arrow/parquet `^59.2`、sqlparser `^0.62`、object_store `^0.13.2` |
-| `arrow` / `parquet` | **59.3.2**（workspace 直依赖） | 内存列格式、Parquet 读写 | crates.io 最新为 60.1.0，但必须与 DataFusion 一致，用 59.x |
+| `arrow` / `parquet` | **59.3.3**（workspace 直依赖；2026-11-26 由 59.3.2 升补丁版，修复 RUSTSEC-2026-0595） | 内存列格式、Parquet 读写 | crates.io 已有 60.x，但必须与 DataFusion 一致，用 59.x |
 | `sqlparser` | **0.62.0** | SQL 解析 | 最新为 0.64.0，同上原因用 0.62 |
 | `object_store` | **0.13.2** | 存储后端抽象（§4.3） | 最新 0.14.2，但 DataFusion 55.2 要求 `^0.13.2` |
 | `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
