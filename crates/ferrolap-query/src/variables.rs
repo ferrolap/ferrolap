@@ -91,10 +91,21 @@ impl DefaultValue {
 /// System variable overrides for one embedded SQL session.
 #[derive(Clone, Debug, Default)]
 pub struct SystemVariables {
+    pub(crate) session_id: u64,
     overrides: BTreeMap<&'static str, ScalarValue>,
 }
 
 impl SystemVariables {
+    /// Create a session variable snapshot with the given embedded session ID.
+    ///
+    /// A snapshot constructed with `Default` uses ID zero for direct executor calls.
+    pub fn for_session(session_id: u64) -> Self {
+        Self {
+            session_id,
+            ..Self::default()
+        }
+    }
+
     /// Return the variables for SHOW, using server defaults for global scope.
     pub fn display_values(
         &self,

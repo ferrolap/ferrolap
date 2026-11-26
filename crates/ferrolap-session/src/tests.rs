@@ -54,7 +54,7 @@ fn configured_engine(settings: &str) -> Engine {
     Engine::open_with_config(&Config::load_str(settings).unwrap()).unwrap()
 }
 
-async fn batch(result: QueryOutput) -> RecordBatch {
+pub(super) async fn batch(result: QueryOutput) -> RecordBatch {
     let QueryOutput::Rows { mut stream, .. } = result else {
         panic!("expected SQL result rows");
     };

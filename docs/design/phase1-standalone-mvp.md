@@ -780,7 +780,7 @@ Stream Load / `FILES()` 仍在 M6，同样使用 `ensure_phase0_write`。`FILES(
 
 **查询**：DataFusion 支持的 `SELECT` 全集；`EXPLAIN [ANALYZE]`。
 
-**函数**：DataFusion 内置函数，加第一批 MySQL 兼容函数（`ifnull`、`if`、`date_format`、`str_to_date`、`unix_timestamp`、`from_unixtime`、`curdate`/`now`、`datediff`、`date_add`/`date_sub`、`concat_ws`、`substring_index`、`database()`、`version()`、`connection_id()`、`last_insert_id()`）。清单维护在 `docs/compat/functions.md`，避免兼容面无限扩大（对比文档风险 4）。
+**函数**：DataFusion 内置函数，加第一批 MySQL 兼容函数（`ifnull`、`if`、`date_format`、`str_to_date`、`unix_timestamp`、`from_unixtime`、`curdate`/`now`、`datediff`、`date_add`/`date_sub`、`concat_ws`、`substring_index`、`database()`、`version()`、`connection_id()`、`last_insert_id()`）。清单维护在 [`docs/reference/sql/functions.md`](../reference/sql/functions.md)（取代早先写的 `docs/compat/functions.md`），避免兼容面无限扩大（对比文档风险 4）。
 
 ### 7.2 HTTP 接口
 

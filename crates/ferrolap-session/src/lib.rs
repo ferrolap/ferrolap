@@ -202,7 +202,7 @@ impl Engine {
             engine: self,
             id,
             database: Mutex::new(None),
-            variables: Mutex::new(SystemVariables::default()),
+            variables: Mutex::new(SystemVariables::for_session(id)),
         }
     }
 
@@ -697,5 +697,7 @@ impl QueryBackend for Engine {
     async fn close_session(&self, _session: SessionHandle) {}
 }
 
+#[cfg(test)]
+mod mysql_function_tests;
 #[cfg(test)]
 mod tests;
