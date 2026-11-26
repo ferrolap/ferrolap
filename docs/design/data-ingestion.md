@@ -48,7 +48,7 @@
 | MVP §10.1 | P1、P4、P8 在待决 | P1（object_store 0.13，opendal 阶段 3）、P4、P8（Flight SQL 阶段 4）**已定**；决策 4 范围：opensrv、openraft 可直接依赖 | D6、D10 出处改为 main §10.1 |
 | 对比文档第 7 节 | `COPY INTO` / Stage “放在阶段 0 之后” | **“放在阶段 2”**；路线图阶段 2 加入 `COPY INTO` / Stage | 与项目经理决定 1 一致；r0 §1.2 的“PR 描述与正文不一致”已消解 |
 | 对比文档“需要 Wei 决策的事项” | 标题 | 改为 **“已定决策”**，决策 4 写明 Wei 2026-11-13 确认的范围 | 出处名称更新 |
-| 对比文档依赖表 | parquet 58.x、arrow-flight 58.x | Ferrolap 用 **parquet 59.x**（MVP 钉 59.3.2）、arrow-flight 59.x `flight-sql` | §7 arrow-csv/arrow-json 随 arrow 59.x |
+| 对比文档依赖表 | parquet 58.x、arrow-flight 58.x | Ferrolap 用 **parquet 59.x**（MVP 钉 59.3.3）、arrow-flight 59.x `flight-sql` | §7 arrow-csv/arrow-json 随 arrow 59.x |
 | `NOTICE` | 4 行（含“设计参考 Doris、StarRocks，尚未包含第三方代码”） | 2 行（该句移到 `README.md`） | §12.2：引入 librdkafka 时需在 `NOTICE` / 第三方清单补声明 |
 | `README.md`、`docs/README.md`、`doris-vs-starrocks.md`、`LICENSE` | — | 仅 README 一句措辞；其余无差异 | 无 |
 
