@@ -2668,7 +2668,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "opensrv-mysql"
 version = "0.8.0"
-source = "git+https://github.com/ferrolap/opensrv.git?rev=f42ffc2fccd65030fc39a42aca050189fce13337#f42ffc2fccd65030fc39a42aca050189fce13337"
+source = "git+https://github.com/ferrolap/opensrv.git?rev=a48d86822bf89279a0e41deedc63703929c0a0f5#a48d86822bf89279a0e41deedc63703929c0a0f5"
 dependencies = [
  "async-trait",
  "byteorder",

@@ -161,6 +161,25 @@ impl Drop for EmbeddedSession<'_> {
 }
 
 impl Engine {
+    /// Refuse a listen address that this engine's accounts do not allow.
+    ///
+    /// MVP §6.2 / Q-T12 as tightened on 2026-11-27: if any account (including
+    /// the implicit root) has an empty password, only a loopback address may
+    /// serve clients. `Config::validate` checks the configuration; this checks
+    /// the engine actually being served, which a caller may have built from a
+    /// different configuration.
+    pub fn check_listen_address(&self, listen: std::net::IpAddr) -> Result<()> {
+        match self.accounts.first_empty_password_user() {
+            Some(name) if !listen.is_loopback() => Err(Error::new(
+                ErrorKind::AccessDenied,
+                format!(
+                    "refusing to start: user {name:?} has an empty password and listen_host {listen} is not loopback"
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Construct an in-memory engine using the default configuration.
     pub fn open() -> Self {
         Self::open_with_config(&Config::default()).expect("valid default engine configuration")

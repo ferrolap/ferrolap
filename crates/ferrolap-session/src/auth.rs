@@ -37,12 +37,21 @@ impl Accounts {
         Ok(Self { users: table })
     }
 
+    /// First account with an empty password, if any (implicit root included).
+    pub(crate) fn first_empty_password_user(&self) -> Option<&str> {
+        self.users
+            .iter()
+            .find(|(_, hash)| hash.is_none())
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Check `cred` and return the user name on success.
     ///
     /// Unknown users and wrong passwords produce the same error.
     pub(crate) fn verify(&self, cred: &Credential) -> Result<String> {
-        // An unknown user is checked against no stored hash at all, so the
-        // work done and the error returned match a wrong password.
+        // An unknown user gets exactly the error a wrong password gets. The
+        // hash work is skipped for unknown users, so timing is not uniform;
+        // phase 0 only promises that the error does not reveal the account.
         let stored = self.users.get(&cred.user);
         let ok = match stored {
             Some(hash) => credential_matches(cred, hash.as_ref()),
@@ -138,9 +147,9 @@ pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
         message.push(0);
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (index, word) in block.chunks_exact(4).enumerate() {
+        for (index, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for index in 16..80 {
@@ -222,10 +231,17 @@ mod tests {
             hex(&sha1(&million)),
             "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
         );
-        // Block-boundary lengths around the 56-byte padding cut.
-        for len in [55usize, 56, 57, 63, 64, 65] {
-            let data = vec![b'x'; len];
-            assert_eq!(sha1(&data).len(), 20);
+        // Block-boundary lengths around the 56-byte padding cut
+        // (expected digests from Python hashlib).
+        for (len, expected) in [
+            (55usize, "cef734ba81a024479e09eb5a75b6ddae62e6abf1"),
+            (56, "901305367c259952f4e7af8323f480d59f81335b"),
+            (57, "025ecbd5d70f8fb3c5457cd96bab13fda305dc59"),
+            (63, "0ddc4e0cccd9a12850deb5abb0853a4425559fec"),
+            (64, "bb2fa3ee7afb9f54c6dfb5d021f14b1ffe40c163"),
+            (65, "78c741ddc482e4cdf8c474a0876347a0905b6233"),
+        ] {
+            assert_eq!(hex(&sha1(&vec![b'x'; len])), expected, "len {len}");
         }
     }
 

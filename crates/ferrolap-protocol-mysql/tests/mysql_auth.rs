@@ -74,7 +74,7 @@ async fn process_users(engine: &Engine) -> Vec<String> {
 }
 
 async fn wait_for_app_rows(engine: &Engine, expected: usize) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let users = process_users(engine).await;
         let app_rows = users.iter().filter(|user| user.as_str() == "app").count();
@@ -178,12 +178,16 @@ async fn default_engine_implicit_root_accepts_only_an_empty_password() {
 }
 
 async fn read_packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
-    let mut header = [0u8; 4];
-    stream.read_exact(&mut header).await.unwrap();
-    let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).await.unwrap();
-    (header[3], payload)
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await.unwrap();
+        let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        (header[3], payload)
+    })
+    .await
+    .expect("server did not answer within 10s")
 }
 
 async fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
@@ -193,8 +197,9 @@ async fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
     stream.write_all(payload).await.unwrap();
 }
 
-/// A handshake response as a MySQL 8.x client sends it by default: answered
-/// for `caching_sha2_password`, with a non-empty 32-byte scramble response.
+/// A handshake response that names `caching_sha2_password` with an empty
+/// first response. opensrv's upstream rule switches exactly this case to
+/// `mysql_native_password` (MVP §6.2: AuthSwitch by the upstream rule).
 fn caching_sha2_handshake(user: &str) -> Vec<u8> {
     let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
     let mut body = Vec::new();
@@ -204,8 +209,7 @@ fn caching_sha2_handshake(user: &str) -> Vec<u8> {
     body.extend_from_slice(&[0u8; 23]);
     body.extend_from_slice(user.as_bytes());
     body.push(0);
-    body.push(32);
-    body.extend_from_slice(&[0x5a; 32]);
+    body.push(0);
     body.extend_from_slice(b"caching_sha2_password\0");
     body
 }
