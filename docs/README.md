@@ -33,6 +33,10 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库，设计上借鉴 Apache D
 - [文档目录与写作约定](contributing/doc-conventions.md)
 - [ADR 0002：文档站点用 Docusaurus](adr/0002-docs-site-docusaurus.md)
 
+## 品牌
+
+- [品牌与 Logo](brand/README.md)：定稿 Logo（v4 B「负形 F」）、色值与使用说明。
+
 ## 归档
 
 - [架构选型：Doris vs StarRocks 逐模块对比](archive/doris-vs-starrocks.md)：已被主架构对比取代，仅作历史保留。
