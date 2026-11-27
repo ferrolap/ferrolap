@@ -340,17 +340,137 @@ fn persistent_insert_aborts_when_runtime_shuts_down_during_publish() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        assert_eq!(txn_state(&engine, 1).await, Some(TxnState::Aborted));
+        wait_for_state(&engine, 1, TxnState::Aborted).await;
         assert_eq!(head(&engine, &key).await, before);
         assert_eq!(row_count(&engine).await, 0);
     });
     drop(release);
 }
 
-#[test]
-fn persistent_insert_transaction_aborts_when_dropped_without_runtime() {
+async fn open_transaction(engine: &Engine) -> InsertTransaction {
     use ferrolap_catalog::{BeginTxn, TxnKind};
 
+    let database = engine.database("Db").await.unwrap();
+    let table = engine
+        .catalog
+        .table_by_name(database.id, "T")
+        .await
+        .unwrap()
+        .unwrap();
+    let handle = engine
+        .transactions
+        .begin(BeginTxn {
+            db: database.id,
+            tables: vec![table.id],
+            kind: TxnKind::Insert,
+            label: None,
+            timeout: Duration::from_secs(30),
+            ext: Default::default(),
+        })
+        .await
+        .unwrap();
+    InsertTransaction {
+        manager: engine.transactions.clone(),
+        handle: Some(handle),
+        writer: None,
+        cleanup: Some(engine.cleanup.sender()),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn persistent_drop_hands_abort_off_without_blocking() {
+    let (store, engine) = gated_engine("");
+    fixture(&engine).await;
+    let transaction = open_transaction(&engine).await;
+    let (reached, release) = store.arm(|ops| puts_prefix(ops, b"x/txn/"));
+    // On a current-thread runtime a blocking drop could not make progress
+    // here: the abort is held until this task releases it below.
+    drop(transaction);
+    reached.await.unwrap();
+    assert_eq!(txn_state(&engine, 1).await, Some(TxnState::Prepare));
+    release.send(()).unwrap();
+    wait_for_state(&engine, 1, TxnState::Aborted).await;
+}
+
+#[test]
+fn dropping_the_engine_drains_queued_cleanup() {
+    use ferrolap_catalog::{MetaTxnManager, TxnOwner};
+
+    let (store, engine) = gated_engine("");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        fixture(&engine).await;
+        drop(open_transaction(&engine).await);
+    });
+    drop(engine);
+    let manager = MetaTxnManager::new(
+        store as Arc<dyn MetaStore>,
+        TxnOwner {
+            node_id: 0,
+            incarnation: 0,
+        },
+        Arc::new(|| 0),
+        Duration::from_secs(30),
+    );
+    let state = runtime
+        .block_on(manager.get(TxnId(1)))
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(state, TxnState::Aborted);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_insert_retries_after_head_conflict() {
+    let (store, engine) = gated_engine("");
+    let key = fixture(&engine).await;
+    let head_key = key.clone();
+    let (reached, release) = store.arm(move |ops| puts_key(ops, &head_key));
+    let first = engine.open_embedded_session();
+    let second = engine.open_embedded_session();
+    let mut insert = pin!(first.execute_sql("INSERT INTO Db.T (Id) VALUES (1)"));
+    tokio::select! {
+        _ = &mut insert => panic!("INSERT finished while publish was held"),
+        reached = reached => reached.unwrap(),
+    }
+    // Move the head under the held batch so its CAS fails and it retries.
+    assert_affected(second.execute_sql("INSERT INTO Db.T (Id) VALUES (2)").await);
+    release.send(()).unwrap();
+    assert_affected(insert.await);
+    assert_eq!(row_count(&engine).await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_insert_cancelled_before_retry_publishes_nothing() {
+    let (store, engine) = gated_engine("");
+    let key = fixture(&engine).await;
+    let head_key = key.clone();
+    let (reached, release) = store.arm(move |ops| puts_key(ops, &head_key));
+    let first = engine.open_embedded_session();
+    let second = engine.open_embedded_session();
+    let mut insert = pin!(first.execute_sql("INSERT INTO Db.T (Id) VALUES (1)"));
+    tokio::select! {
+        _ = &mut insert => panic!("INSERT finished while publish was held"),
+        reached = reached => reached.unwrap(),
+    }
+    let first_query = *engine.queries.lock().unwrap().keys().next().unwrap();
+    assert_affected(second.execute_sql("INSERT INTO Db.T (Id) VALUES (2)").await);
+    let moved = head(&engine, &key).await;
+    // KILL after the first check: the held batch fails its CAS, publishes
+    // nothing, and the retry's check observes the cancellation, as in memory.
+    engine.kill_query(first_query).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(insert.await.err().unwrap().kind(), &ErrorKind::Cancelled);
+    assert_eq!(head(&engine, &key).await, moved);
+    assert_eq!(txn_state(&engine, 1).await, Some(TxnState::Aborted));
+    assert_eq!(row_count(&engine).await, 1);
+}
+
+#[test]
+fn persistent_insert_transaction_aborts_when_dropped_without_runtime() {
     let (_store, engine) = gated_engine("");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -358,31 +478,7 @@ fn persistent_insert_transaction_aborts_when_dropped_without_runtime() {
         .unwrap();
     let transaction = runtime.block_on(async {
         fixture(&engine).await;
-        let database = engine.database("Db").await.unwrap();
-        let table = engine
-            .catalog
-            .table_by_name(database.id, "T")
-            .await
-            .unwrap()
-            .unwrap();
-        let handle = engine
-            .transactions
-            .begin(BeginTxn {
-                db: database.id,
-                tables: vec![table.id],
-                kind: TxnKind::Insert,
-                label: None,
-                timeout: Duration::from_secs(30),
-                ext: Default::default(),
-            })
-            .await
-            .unwrap();
-        InsertTransaction {
-            manager: engine.transactions.clone(),
-            handle: Some(handle),
-            writer: None,
-            in_memory: false,
-        }
+        open_transaction(&engine).await
     });
     drop(runtime);
     assert!(tokio::runtime::Handle::try_current().is_err());
@@ -391,9 +487,7 @@ fn persistent_insert_transaction_aborts_when_dropped_without_runtime() {
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(async {
-        assert_eq!(txn_state(&engine, 1).await, Some(TxnState::Aborted));
-    });
+    runtime.block_on(wait_for_state(&engine, 1, TxnState::Aborted));
 }
 
 #[test]

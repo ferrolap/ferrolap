@@ -46,6 +46,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+mod cleanup;
 mod insert;
 
 #[derive(Clone, Copy)]
@@ -77,6 +78,14 @@ pub struct Engine {
     queue_timeout: Duration,
     query_timeout: Duration,
     memory_limit_percent: u8,
+    cleanup: cleanup::Cleanup,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Finish queued transaction cleanup before the metadata store goes away.
+        self.cleanup.drain();
+    }
 }
 
 struct RunningQuery {
@@ -179,6 +188,7 @@ impl Engine {
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
             memory_limit_percent,
+            cleanup: cleanup::Cleanup::default(),
         })
     }
 

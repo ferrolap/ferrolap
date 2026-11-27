@@ -19,6 +19,7 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::cleanup::CleanupSender;
 use super::{EmbeddedSession, run_cancellable};
 
 impl EmbeddedSession<'_> {
@@ -80,10 +81,15 @@ impl EmbeddedSession<'_> {
                     manager: engine.transactions.clone(),
                     handle: Some(engine.transactions.begin(request).await?),
                     writer: None,
-                    in_memory,
+                    cleanup: None,
                 }
             } else {
-                begin_detached(engine.transactions.clone(), request).await?
+                begin_detached(
+                    engine.transactions.clone(),
+                    engine.cleanup.sender(),
+                    request,
+                )
+                .await?
             };
             Ok((table, transaction, now + timeout))
         })
@@ -207,6 +213,7 @@ impl EmbeddedSession<'_> {
 /// side drops it last aborts it in `InsertTransaction::drop`.
 async fn begin_detached(
     manager: Arc<MetaTxnManager<dyn MetaStore>>,
+    cleanup: CleanupSender,
     request: BeginTxn,
 ) -> Result<InsertTransaction> {
     let (sender, receiver) = oneshot::channel();
@@ -218,7 +225,7 @@ async fn begin_detached(
                 manager: manager.clone(),
                 handle: Some(handle),
                 writer: None,
-                in_memory: false,
+                cleanup: Some(cleanup),
             });
         let _ = sender.send(result);
     });
@@ -229,10 +236,14 @@ async fn begin_detached(
 
 /// Orders KILL QUERY and the statement deadline against a persistent publish.
 ///
-/// The publish check passes at most once per attempt and marks the gate as
-/// publishing; from then on the request waits for the batch outcome. A request
-/// that stops waiting first closes the gate, so the check fails and nothing is
-/// published.
+/// As on the memory path, the check runs at each commit attempt. A passed check
+/// marks the gate as publishing; from then on a cancelled or timed-out request
+/// waits for the task's outcome instead of returning early. An attempt whose
+/// batch fails its head CAS publishes nothing, and the same-epoch retry checks
+/// again, so cancellation or the deadline seen there ends the INSERT with
+/// `Cancelled` or `Timeout`, as `MemCommitter::commit_checked` does in memory. A
+/// request that stops waiting before any check passes closes the gate, so the
+/// check fails and nothing is published.
 #[derive(Default)]
 struct PublishGate(Mutex<GateState>);
 
@@ -331,7 +342,8 @@ struct InsertTransaction {
     manager: Arc<MetaTxnManager<dyn MetaStore>>,
     handle: Option<TxnHandle>,
     writer: Option<Box<dyn TableWriter>>,
-    in_memory: bool,
+    /// Queue for persistent cleanup; `None` on the in-memory metadata path.
+    cleanup: Option<CleanupSender>,
 }
 
 impl InsertTransaction {
@@ -376,22 +388,17 @@ impl Drop for InsertTransaction {
         let abort = async move {
             abort_insert(&manager, &mut Some(handle), writer, "request dropped").await
         };
-        if self.in_memory {
+        match &self.cleanup {
             // In-memory cleanup can finish even if the runtime is shutting down.
-            let _ = abort
-                .now_or_never()
-                .expect("in-memory INSERT abort must complete without yielding");
-        } else {
-            // Persistent metadata may yield. Finish on a helper thread with its own
-            // runtime so cleanup also completes without a current runtime or while
-            // the caller's runtime shuts down.
-            let _ = std::thread::spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map(|runtime| runtime.block_on(abort))
-            })
-            .join();
+            None => {
+                let _ = abort
+                    .now_or_never()
+                    .expect("in-memory INSERT abort must complete without yielding");
+            }
+            // Persistent metadata may yield; hand the abort off without blocking.
+            Some(cleanup) => cleanup.submit(async move {
+                let _ = abort.await;
+            }),
         }
     }
 }

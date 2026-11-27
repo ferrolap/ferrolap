@@ -50,6 +50,9 @@ impl fmt::Debug for Server {
 /// With a configuration file this holds `<data_dir>/LOCK`, opens the redb
 /// metadata store and runs startup recovery before returning. The call blocks
 /// the current thread, so async callers should run it on a blocking thread.
+/// The returned [`Server`] dereferences to the [`Engine`] (earlier versions
+/// returned `Arc<Engine>`); dropping it finishes queued transaction cleanup and
+/// then releases the lock.
 pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
     match config {
         None => {
