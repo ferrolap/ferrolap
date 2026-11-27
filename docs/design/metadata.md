@@ -1,7 +1,7 @@
 # Ferrolap 分布式与元数据详细设计
 
-> **状态**：草案 **r2.10**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
-> **日期**：2026-11-21（r2.9–r2.10，UTC+8）；2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
+> **状态**：草案 **r2.11**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
+> **日期**：2026-11-27（r2.11，UTC+8）；2026-11-21（r2.9–r2.10，UTC+8）；2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
 > **许可证**：Apache-2.0
 > **作者角色**：分布式与元数据（元数据 owner）
 > **本版依据**：
@@ -34,6 +34,7 @@
 | **r2.8** | 2026-11-20 | 按架构师决定：补充 `TableMeta.db_id` 与建表路径规则（§1.8、§3.1；路径规则见存储 §3.4）；事务查询改用 `TxnInfo`，明确 label 重复错误映射，`prepare` 签名冻结推迟到阶段 1（§3.6.3）。 |
 | **r2.9** | 2026-11-21 | 回写架构师结论 Q-T14：空库可直接删除，非空库无 `FORCE` 时拒绝，带 `FORCE` 仍按可续做的多批次流程级联删除（§3.8）；M2 不引入 `ORDER BY` 排序键语法（§3.10.1）。 |
 | **r2.10** | 2026-11-21（UTC+8） | 落实 r2.9 的无 `FORCE` 空库删除与并发建表不变量。CREATE TABLE 同批 `Put` 更新后的 `c/db`（`table_epoch + 1`，`state` 仍为 `Normal`），使删库第一批的 `Expect(c/db)` 与并发建表冲突（§3.1、§3.8）。不新增键空间。 |
+| **r2.11** | 2026-11-27（UTC+8） | 按架构师 2026-11-27 裁定（`docs/design/decisions/2026-11-27-m3-leases-and-watch.md`）逐句修正过时措辞：§1.1、§1.2、§1.3 注释、§1.5、§1.10 第 4 款与 §7.1 的 MetaStore 行不再把租约、watch、`PutLeased`、`get_many` 写成「阶段 1 追加」，改为 M3 单机 redb 提供进程内语义；产品用法仍按 D4 / 阶段 1。不改语义，不新增键空间。 |
 
 ---
 
@@ -124,7 +125,7 @@
 
 1. **一个 trait，两种实现，同一套语义**：单机 redb（MVP M3）与集群 openraft（阶段 1）对上层透明，换实现时上层代码不改（MVP v5 §1 原则 4）。
 2. **只存少量可变状态**：catalog、表头、ID 分配器、label、事务记录、导入进度与去重记录、节点注册与租约、计算组 / 资源组配置。Snapshot、Manifest、Segment 都在对象存储。容量预期 MB 到百 MB 级，不随数据量增长。
-3. **接口以 MVP v5 §5.5 / 存储 r3.15 §3.6 为准**：`get` / `list` / `next_id` + 一个带 `Expect` 前置条件的 `write_batch`。阶段 1 只做**向后兼容的增加**（租约、watch、多键一致读），不改 MVP 已有签名。语义参考 etcd v3 与 databend-meta（`TxnRequest { condition, if_then, else_then }`、`WatchRequest`、值上的 `expire_at`，见其 `meta.proto`，只参考不依赖）。
+3. **接口以 MVP v5 §5.5 / 存储 r3.15 §3.6 为准**：`get` / `list` / `next_id` + 一个带 `Expect` 前置条件的 `write_batch`。租约、watch、多键一致读已在 trait 中：内存实现与 M3 单机 redb 都提供进程内语义，通过同一套件（决策记录 2026-11-27）；节点注册、catalog 缓存、快照钉住等产品用法仍按 D4 / 阶段 1。之后只做**向后兼容的增加**，不改 MVP 已有签名。语义参考 etcd v3 与 databend-meta（`TxnRequest { condition, if_then, else_then }`、`WatchRequest`、值上的 `expire_at`，见其 `meta.proto`，只参考不依赖）。
 
 ### 1.2 数据模型
 
@@ -132,7 +133,7 @@
 key:      字节串，按字节序排序；编码规则见 §1.8
 value:    字节串；值格式与归属见 §1.9
 revision: 全局写序号；每个 Applied 的 write_batch 分配一个新 revision（只读操作不分配）
-lease:    可选（阶段 1）；绑定租约的 key 在租约过期时被删除
+lease:    可选；绑定租约的 key 在租约过期时被删除（M3 起单机 redb 提供进程内租约；产品用法按 D4 / 阶段 1）
 ```
 
 r1 中每个 key 的 `create_rev` / `mod_rev` / `version` 元数据**不再对外暴露**：MVP v5 的 `Expect` 按值的字节比较，不需要按 revision 比较。实现内部仍记录 revision，用于 watch 和 `min_revision` 读。
@@ -144,13 +145,13 @@ pub type MetaKey = Bytes;
 pub type Revision = u64;
 pub type LeaseId = u64;
 
-/// 与 MVP v5 §5.5 / 存储 r3.15 §3.6 相同的三个变体；阶段 1 只追加变体，不改已有变体
+/// 与 MVP v5 §5.5 / 存储 r3.15 §3.6 相同的三个变体，另有 `PutLeased`（M3 单机 redb 已实现；产品用法按 D4 / 阶段 1）；之后只追加变体，不改已有变体
 pub enum MetaOp {
     Put { key: MetaKey, value: Bytes },
     Delete { key: MetaKey },
     /// 前置条件：key 当前值逐字节等于 expected（None 表示 key 不存在），否则整个批次不生效
     Expect { key: MetaKey, expected: Option<Bytes> },
-    /// [阶段 1 追加] 写入并绑定租约（节点注册、快照钉住、后台任务选主）
+    /// 写入并绑定租约（M3 起单机 redb 提供进程内语义；节点注册、快照钉住、后台任务选主等产品用法按 D4 / 阶段 1）
     PutLeased { key: MetaKey, value: Bytes, lease: LeaseId },
 }
 
@@ -179,7 +180,7 @@ pub trait MetaStore: Send + Sync + 'static {
     async fn next_id(&self, seq: IdSequence, n: u64) -> MetaResult<std::ops::Range<u64>>;
     fn limits(&self) -> MetaLimits;      // §1.7
 
-    // ---- 阶段 1 追加（MVP 的 redb 实现同样提供，单机语义平凡）----
+    // ---- 多键一致读、租约与 watch（M3 单机 redb 提供进程内语义；产品用法按 D4 / 阶段 1）----
     /// 多 key 在同一 revision 上读出（一致的多表快照读，§3.5 L1）
     async fn get_many(&self, keys: &[MetaKey], opt: ReadOptions) -> MetaResult<(Revision, Vec<Option<Bytes>>)>;
     async fn lease_grant(&self, ttl: Duration) -> MetaResult<LeaseInfo>;
@@ -230,9 +231,9 @@ pub enum MetaError {
 ### 1.5 单机实现：`ferrolap-meta-local`（redb 4.5.0）
 
 - **执行**：一个 `WriteTransaction` 内先逐项读取并比较 `Expect`，任一不满足就 abort 并返回 `Conflict`；全部满足再写入并以 `Durability::Immediate` 提交（MVP v5 §5.5）。redb 单写者模型天然满足 G1、G2；redb 为同步 API，调用放在 `spawn_blocking` 中。
-- **表**：`kv`（key → value + 内部 revision）、`leases`（阶段 1 追加时启用）、`sys`（当前 revision、ID 计数器、格式版本）。
+- **表**：`kv`（key → value + 内部 revision）、`leases` 与 `lease_bindings`（M3 进程内租约）、`sys`（当前 revision、ID 计数器、格式版本）。
 - **快照读**：redb 读事务是 MVCC 快照，满足 G4。
-- **watch**（阶段 1 追加）：进程内 `tokio::sync::broadcast` + 按 revision 编号的环形缓冲（初始值 10,000 条，待验证），落后超出缓冲时返回 `Compacted`。
+- **watch**（M3 交付，进程内）：进程内 `tokio::sync::broadcast` + 按 revision 编号的环形缓冲（初始值 10,000 条，待验证），落后超出缓冲时返回 `Compacted`。
 - **进程互斥**：`<data_dir>/LOCK`（MVP v5 §5.6）。
 
 ### 1.6 集群实现：`ferrolap-meta-raft`（openraft 0.10）
@@ -312,7 +313,7 @@ pub enum MetaError {
 1. **`next_id`**：每个序列从 **1** 开始，0 保留给全局对象。`n = 0` 返回空区间，不改变状态。
 2. **`list`**：`limit = 0` 返回 `Internal`。成功返回的一页仍满足 G4。
 3. **`ReadOptions.min_revision`**：三种读模式（`Linearizable`、`LeaseRead`、`Local`）都必须满足此 revision 下限。当前 revision 未达下限时，单机实现立即返回 `Unavailable`；集群实现可立即返回 `Unavailable`，也可有界等待，到期仍未达标则返回 `Unavailable`。成功读取仍满足 G4、G6。
-4. **`WatchStart::FromRevision(r)`**：每个提供 watch 的实现都从 revision `r` 开始，**包含 `r`**。历史不足时按 G7 返回 `Compacted`。M3 redb 是否交付 watch 以 §1.5 的交付范围为准。
+4. **`WatchStart::FromRevision(r)`**：每个提供 watch 的实现都从 revision `r` 开始，**包含 `r`**。历史不足时按 G7 返回 `Compacted`。M3 单机 redb 交付进程内 watch，同样按此执行（决策记录 2026-11-27）。
 5. **`KeyRange`**：严格按半开区间 `[start, end)` 解释，空 `end` 表示空区间。`KeyRange::all()`、空前缀和全 `0xFF` 前缀都以 1025 个 `0xFF` 字节（`KEY_SPACE_END_LEN`）为有限上界。该上界只在 `max_key_bytes <= 1024` 时精确，因此每个实现接受的键长必须 ≤ 1024。配置超过 1024 时，构造器（含参考实现 `MemMetaStore::with_limits`）通过 `ferrolap_common::Result` 返回 `Error`（`ErrorKind::InvalidArgument`），不 panic。运行期超限返回 `MetaError::TooLarge`。
 
 ---
@@ -1176,7 +1177,7 @@ pub trait ScanWorkSource: Send + Sync {
 | 元数据层次 | Snapshot → Manifest → Segment（存储 r3.15 §0、§2.1；术语表） |
 | 存储访问库 | object_store 0.13（存储 r3.15 §4）；本文不直接依赖 |
 | 提交器 | `ferrolap-storage-api::Committer`（存储 r3.15 §3.4） |
-| MetaStore | `get` / `list` / `next_id` + `write_batch(Vec<MetaOp>)`，`MetaOp::{Put, Delete, Expect}`（存储 r3.15 §3.6.1，MVP v5 §5.5）；本文 §1.3 完全兼容，阶段 1 只追加 `PutLeased`、`get_many`、租约、watch。`Expect` 按批次顺序检查。Committer 提交批次的表头 `Expect` 放第一项（存储 r3.15 §3.6.1）；CREATE TABLE 批次按 §3.1，以 `c/db` 的 `Expect` 开头 |
+| MetaStore | `get` / `list` / `next_id` + `write_batch(Vec<MetaOp>)`，`MetaOp::{Put, Delete, Expect}`（存储 r3.15 §3.6.1，MVP v5 §5.5）；本文 §1.3 完全兼容，并增加 `PutLeased`、`get_many`、租约、watch（内存实现与 M3 单机 redb 已实现进程内语义；产品用法按 D4 / 阶段 1）。`Expect` 按批次顺序检查。Committer 提交批次的表头 `Expect` 放第一项（存储 r3.15 §3.6.1）；CREATE TABLE 批次按 §3.1，以 `c/db` 的 `Expect` 开头 |
 
 **分工原则**：存储层拥有 Snapshot / Manifest / Segment 的格式、读写、冲突检测的执行、GC 执行；元数据层拥有表头指针、TxnManager、键空间、冲突规则（§3.3、§3.4）、GC 安全点。`Committer` 位于 `ferrolap-storage-api`，通过 `MetaStore::write_batch` 提交，**不直接拼 key**：表头键由 `MetaKeys::table_head` 提供，事务 / label 操作由 `TxnManager::commit_extras` 提供，接入附加操作并入同一份 `CommitExtras`（§7.3）。Committer **不依赖** `TxnManager`，只接收 `CommitExtras`（存储 r3.15 §3.6.3）。
 
