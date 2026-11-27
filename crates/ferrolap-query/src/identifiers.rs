@@ -73,11 +73,26 @@ pub(super) fn check_read_only(query: &Query) -> Result<()> {
 // Resolve CTE aliases before DataFusion's exact-name lookup. Collect only
 // catalog tables, so table-valued function names never become snapshot lookups.
 pub(super) fn resolve_tables(query: &mut Query) -> Result<BTreeSet<ObjectName>> {
+    collect_tables(query, None)
+}
+
+// Like `resolve_tables`, but also qualifies every unqualified catalog table with
+// the view's own database, so a view binds and plans the same way no matter
+// which database (if any) the caller has selected. CTE names keep their scope.
+pub(super) fn resolve_view_tables(
+    query: &mut Query,
+    database: &str,
+) -> Result<BTreeSet<ObjectName>> {
+    collect_tables(query, Some(Ident::new(database)))
+}
+
+fn collect_tables(query: &mut Query, qualify: Option<Ident>) -> Result<BTreeSet<ObjectName>> {
     #[derive(Default)]
     struct Names {
         ctes: Vec<Ident>,
         frames: Vec<(usize, Option<With>)>,
         tables: BTreeSet<ObjectName>,
+        qualify: Option<Ident>,
     }
     impl VisitorMut for Names {
         type Break = Error;
@@ -125,13 +140,24 @@ pub(super) fn resolve_tables(query: &mut Query) -> Result<BTreeSet<ObjectName>> 
                 {
                     *ident = cte.clone();
                 } else {
+                    if let Some(database) = &self.qualify
+                        && name.0.len() == 1
+                    {
+                        name.0.insert(
+                            0,
+                            sqlparser::ast::ObjectNamePart::Identifier(database.clone()),
+                        );
+                    }
                     self.tables.insert(name.clone());
                 }
             }
             ControlFlow::Continue(())
         }
     }
-    let mut names = Names::default();
+    let mut names = Names {
+        qualify,
+        ..Names::default()
+    };
     flow_result(VisitMut::visit(query, &mut names))?;
     Ok(names.tables)
 }

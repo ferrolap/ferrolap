@@ -64,7 +64,7 @@ ferrolap-testkit = { path = "crates/ferrolap-testkit" }
 # A workspace dependency enters Cargo.lock once a crate actually uses it (or one of its features).
 # Reserved unused entries stay out of the lockfile. opensrv-mysql is used only by
 # ferrolap-protocol-mysql (default features off). mysql_async is a dev-dependency of that crate.
-datafusion = { version = "=55.2.0", default-features = false, features = ["sql"] }
+datafusion = { version = "=55.2.0", default-features = false, features = ["sql", "datetime_expressions", "unicode_expressions"] }
 arrow = { version = "=59.3.3" }
 parquet = { version = "=59.3.3" }
 sqlparser = { version = "=0.62.0", default-features = false, features = ["std", "visitor"] }
