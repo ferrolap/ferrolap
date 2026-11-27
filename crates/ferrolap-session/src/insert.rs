@@ -19,6 +19,7 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::background::Background;
 use super::cleanup::CleanupSender;
 use super::{EmbeddedSession, run_cancellable};
 
@@ -85,6 +86,7 @@ impl EmbeddedSession<'_> {
                 }
             } else {
                 begin_detached(
+                    &engine.background,
                     engine.transactions.clone(),
                     engine.cleanup.sender(),
                     request,
@@ -136,7 +138,7 @@ impl EmbeddedSession<'_> {
                 // Persistent metadata may yield while publishing, so the publish
                 // runs detached from this request and owns the transaction.
                 let gate = Arc::new(PublishGate::default());
-                let task = tokio::spawn(publish_detached(
+                let task = engine.background.spawn(publish_detached(
                     engine.committer.clone(),
                     table.id,
                     pending,
@@ -212,12 +214,15 @@ impl EmbeddedSession<'_> {
 /// The task then hands the transaction back through the channel, and whichever
 /// side drops it last aborts it in `InsertTransaction::drop`.
 async fn begin_detached(
+    background: &Background,
     manager: Arc<MetaTxnManager<dyn MetaStore>>,
     cleanup: CleanupSender,
     request: BeginTxn,
 ) -> Result<InsertTransaction> {
     let (sender, receiver) = oneshot::channel();
-    tokio::spawn(async move {
+    // The task ends early only when the engine shuts down; the receiver then
+    // reports the begin task as stopped.
+    drop(background.spawn(async move {
         let result = manager
             .begin(request)
             .await
@@ -228,7 +233,8 @@ async fn begin_detached(
                 cleanup: Some(cleanup),
             });
         let _ = sender.send(result);
-    });
+        Ok(())
+    }));
     receiver
         .await
         .map_err(|_| Error::internal("INSERT begin task stopped"))?

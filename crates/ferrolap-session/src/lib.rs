@@ -46,6 +46,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+mod background;
 mod cleanup;
 mod insert;
 
@@ -80,11 +81,14 @@ pub struct Engine {
     query_timeout: Duration,
     memory_limit_percent: u8,
     cleanup: cleanup::Cleanup,
+    background: background::Background,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Finish queued transaction cleanup before the metadata store goes away.
+        // Stop background tasks, then finish queued transaction cleanup before
+        // the metadata store goes away.
+        self.background.shut_down();
         self.cleanup.drain();
     }
 }
@@ -159,6 +163,19 @@ impl Engine {
         config: &Config,
         metadata: Arc<dyn MetaStore>,
     ) -> Result<Self> {
+        Self::open_with_config_store_and_objects(config, metadata, Arc::new(InMemory::new()))
+    }
+
+    /// Construct an engine using the supplied metadata and object stores.
+    ///
+    /// Hidden from the product API; tests inject a store that can observe and
+    /// hold object writes.
+    #[doc(hidden)]
+    pub fn open_with_config_store_and_objects(
+        config: &Config,
+        metadata: Arc<dyn MetaStore>,
+        objects: Arc<dyn ObjectStore>,
+    ) -> Result<Self> {
         config.validate()?;
         let concurrency = config.server.max_concurrent_queries;
         if concurrency > Semaphore::MAX_PERMITS {
@@ -174,7 +191,6 @@ impl Engine {
             ));
         }
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
-        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let memory_limit_percent = config.query.memory_limit_percent()?;
         Ok(Self {
             executor: DataFusionExecutor::with_memory_percent(memory_limit_percent),
@@ -210,7 +226,16 @@ impl Engine {
             query_timeout: parse_duration(&config.query.query_timeout)?,
             memory_limit_percent,
             cleanup: cleanup::Cleanup::default(),
+            background: background::Background::default(),
         })
+    }
+
+    /// The metadata store this engine reads and writes.
+    ///
+    /// Hidden from the product API; tests use it to inspect persisted state.
+    #[doc(hidden)]
+    pub fn metadata_store(&self) -> Arc<dyn MetaStore> {
+        self.metadata.clone()
     }
 
     /// Recover interrupted transactions and database drops before serving requests.
