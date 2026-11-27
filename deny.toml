@@ -147,8 +147,6 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # Phase 0 may depend on opensrv-mysql at this commit (MVP §4.2 / decision 4,
 # 2026-10-19, mysql_common 0.37). No other git source is accepted.
-# The crate is pinned in [workspace.dependencies] and is not referenced by a
-# member yet, so it stays out of Cargo.lock until protocol-mysql uses it.
+# ferrolap-protocol-mysql depends on this rev with default-features = false.
 allow-git = ["https://github.com/databendlabs/opensrv.git"]
-# The git allow-list entry is unused until a crate depends on opensrv-mysql.
 unused-allowed-source = "allow"

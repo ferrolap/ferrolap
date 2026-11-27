@@ -2,16 +2,19 @@
 //!
 //! Design: `docs/design/phase1-standalone-mvp.md` §6.
 //! Execution goes through [`ferrolap_protocol::QueryBackend`] only. This crate
-//! does not import the storage crate. opensrv-mysql is pinned in the workspace
-//! and will be wrapped here when the server actually speaks the protocol.
-//! [`resultset`] already turns Arrow result batches into MySQL column metadata
-//! and text-protocol rows (§6.4, §6.5).
+//! does not import the storage crate. The pinned opensrv-mysql git dependency
+//! speaks the handshake and command loop; this crate supplies the shim.
+//! [`resultset`] turns Arrow result batches into MySQL column metadata and
+//! text-protocol rows (§6.4, §6.5). Query execution over `COM_QUERY` is not
+//! part of the listen/handshake slice.
 
 #![deny(missing_docs)]
 
 mod errors;
 pub mod resultset;
+mod serve;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,14 +23,63 @@ use ferrolap_protocol::{ProtocolFrontend, QueryBackend, ShutdownSignal};
 use ferrolap_types::LogicalType;
 
 pub use errors::{MysqlMappedError, map_error_kind};
+pub use serve::MysqlServer;
 
-/// MySQL frontend scaffold. Serving connections currently returns an unsupported error.
-pub struct MysqlFrontend;
+/// MySQL frontend.
+///
+/// [`Self::start`] binds a listener and returns while connections are served.
+/// [`MysqlServer::shutdown`] stops that loop. [`ProtocolFrontend::serve`] is
+/// the same accept loop when the caller already owns a blocking listener; it
+/// returns only after shutdown.
+pub struct MysqlFrontend {
+    server_version: String,
+}
 
 impl MysqlFrontend {
-    /// Construct a MySQL frontend.
+    /// Construct a frontend that greets with [`ferrolap_common::MysqlConfig::DEFAULT_SERVER_VERSION`].
     pub fn new() -> Self {
-        Self
+        Self {
+            server_version: serve::default_version(),
+        }
+    }
+
+    /// Construct a frontend that greets with `server_version`.
+    ///
+    /// The string is sent as-is. An empty string is rejected. The product
+    /// version is not appended.
+    pub fn with_server_version(server_version: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            server_version: serve::parse_server_version(server_version)?,
+        })
+    }
+
+    /// Greeting version advertised to clients.
+    pub fn server_version(&self) -> &str {
+        &self.server_version
+    }
+
+    /// Bind `addr` and start accepting. Returns once the socket is listening.
+    ///
+    /// The returned handle is the shutdown entry point. This function does not
+    /// wait for clients to disconnect.
+    pub async fn start(
+        self,
+        addr: SocketAddr,
+        backend: Arc<dyn QueryBackend>,
+    ) -> Result<MysqlServer> {
+        let listener = tokio::net::TcpListener::bind(addr).await.map_err(|err| {
+            ferrolap_common::Error::internal(format!("bind mysql listener: {err}"))
+        })?;
+        let local_addr = listener.local_addr().map_err(|err| {
+            ferrolap_common::Error::internal(format!("read mysql listen address: {err}"))
+        })?;
+        let shutdown = ShutdownSignal::new();
+        let task_shutdown = shutdown.clone();
+        let version = self.server_version;
+        let join = tokio::spawn(async move {
+            serve::serve_listener(listener, version, backend, task_shutdown).await
+        });
+        Ok(serve::listening(local_addr, shutdown, join))
     }
 }
 
@@ -49,11 +101,8 @@ impl ProtocolFrontend for MysqlFrontend {
         backend: Arc<dyn QueryBackend>,
         shutdown: ShutdownSignal,
     ) -> Result<()> {
-        drop(listener);
-        let _ = (backend, shutdown);
-        Err(ferrolap_common::Error::unsupported(
-            "MySQL protocol frontend does not listen in the phase-0 scaffold",
-        ))
+        let listener = serve::tokio_listener(listener)?;
+        serve::serve_listener(listener, self.server_version, backend, shutdown).await
     }
 }
 
@@ -169,6 +218,11 @@ mod tests {
         assert_eq!(mapped.type_code, VAR_STRING);
         assert_eq!(mapped.charset, 45);
         assert_eq!(mapped.length, 32);
-        assert_eq!(MysqlFrontend::new().name(), "mysql");
+        let frontend = MysqlFrontend::new();
+        assert_eq!(frontend.name(), "mysql");
+        assert_eq!(frontend.server_version(), "8.0.33-ferrolap");
+        let custom = MysqlFrontend::with_server_version("8.4.0-ferrolap").unwrap();
+        assert_eq!(custom.server_version(), "8.4.0-ferrolap");
+        assert!(MysqlFrontend::with_server_version("").is_err());
     }
 }

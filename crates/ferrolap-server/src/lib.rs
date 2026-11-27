@@ -2,9 +2,11 @@
 //!
 //! Design: `docs/design/phase1-standalone-mvp.md` §3.1 and §9 (M0).
 //! `ferrolapd` reads config, refuses a few illegal startups, builds protocol
-//! frontends as trait objects, prints its version, and exits. It does not
-//! listen. PostgreSQL is not a crate; `[postgres] enabled = true` is a startup
-//! error.
+//! frontends as trait objects, prints its version, and exits. [`run_with`]
+//! returns as soon as that assembly finishes. MySQL listening is
+//! [`start_mysql`] and [`ferrolap_protocol_mysql::MysqlServer::shutdown`], not
+//! part of `run_with`. PostgreSQL is not a crate; `[postgres] enabled = true`
+//! is a startup error.
 
 #![deny(missing_docs)]
 
@@ -12,14 +14,15 @@ use std::error::Error as _;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
 use ferrolap_common::{Config, Error, Result};
 use ferrolap_meta_local::{DataDirLock, RedbMetaStore};
-use ferrolap_protocol::ProtocolFrontend;
-use ferrolap_protocol_mysql::MysqlFrontend;
+use ferrolap_protocol::{ProtocolFrontend, QueryBackend};
+use ferrolap_protocol_mysql::{MysqlFrontend, MysqlServer};
 use ferrolap_session::Engine;
 use object_store::ObjectStore;
 
@@ -163,7 +166,7 @@ fn assemble_persistent(
         None => Engine::open_with_config_and_store(&loaded, metadata.clone())?,
     };
     recover(&engine)?;
-    let frontends = build_frontends(&loaded, &engine);
+    let frontends = build_frontends(&loaded, &engine)?;
     let names = frontends
         .iter()
         .map(|frontend| frontend.name())
@@ -200,25 +203,48 @@ pub fn assemble_frontends(
     engine: Arc<Engine>,
 ) -> Result<Vec<Box<dyn ProtocolFrontend>>> {
     config.validate()?;
-    Ok(build_frontends(config, &engine))
+    build_frontends(config, &engine)
 }
 
-fn build_frontends(config: &Config, engine: &Engine) -> Vec<Box<dyn ProtocolFrontend>> {
+fn build_frontends(config: &Config, engine: &Engine) -> Result<Vec<Box<dyn ProtocolFrontend>>> {
     let _ = engine.executor_name();
     let mut frontends: Vec<Box<dyn ProtocolFrontend>> = Vec::new();
     if config.mysql.enabled {
-        frontends.push(Box::new(MysqlFrontend::new()));
+        frontends.push(Box::new(MysqlFrontend::with_server_version(
+            config.mysql.server_version.clone(),
+        )?));
     }
-    frontends
+    Ok(frontends)
+}
+
+/// Bind the MySQL port and return as soon as the socket is listening.
+///
+/// [`run_with`] does not call this. Stop the listener with
+/// [`MysqlServer::shutdown`]. `config` is validated again here; a disabled
+/// MySQL frontend is refused.
+pub async fn start_mysql(config: &Config, engine: Arc<Engine>) -> Result<MysqlServer> {
+    if !config.mysql.enabled {
+        return Err(Error::unsupported(
+            "mysql frontend is disabled; refusing to listen",
+        ));
+    }
+    let listen = config.validate()?;
+    let frontend = MysqlFrontend::with_server_version(config.mysql.server_version.clone())?;
+    let backend: Arc<dyn QueryBackend> = engine;
+    frontend
+        .start(SocketAddr::new(listen, config.mysql.port), backend)
+        .await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use ferrolap_catalog::{BeginTxn, KeysType, Orientation, TableMeta, TxnKind};
     use ferrolap_common::{ColumnId, Config, DbId, ErrorKind, TableId};
     use ferrolap_protocol_mysql::map_error_kind;
+    use ferrolap_session::Engine;
     use ferrolap_storage_api::ensure_phase0_write;
 
     #[test]
@@ -264,5 +290,26 @@ mod tests {
         let mapped = map_error_kind(err.kind());
         assert_eq!(mapped.errno, 1210);
         assert_eq!(mapped.sqlstate, "HY000");
+    }
+
+    #[tokio::test]
+    async fn start_mysql_returns_before_shutdown() {
+        let mut config = Config::default();
+        config.mysql.port = 0;
+        let server = super::start_mysql(&config, Arc::new(Engine::open()))
+            .await
+            .unwrap();
+        assert_ne!(server.local_addr().port(), 0);
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_mysql_refuses_to_listen() {
+        let mut config = Config::default();
+        config.mysql.enabled = false;
+        let err = super::start_mysql(&config, Arc::new(Engine::open()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disabled"));
     }
 }

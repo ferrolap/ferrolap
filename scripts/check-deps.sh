@@ -210,11 +210,56 @@ def check_metadata(meta, label):
         "apache-datasketches",
         "apache-datasketches-sys",
         "hyperloglog",
-        "opensrv-mysql",
     }
     present = sorted(banned & {packages[pkg_id]["name"] for pkg_id in nodes})
     if present:
         errors.append(f"{label}: reserved or banned crates are in the resolve: {', '.join(present)}")
+
+    # opensrv-mysql may appear only as a normal dependency of ferrolap-protocol-mysql.
+    # is_forbidden_impl still treats it as a concrete implementation, so core crates
+    # stay forbidden even though the whole-graph ban is lifted.
+    opensrv_users = []
+    protocol_mysql_normal = False
+    opensrv_sources = set()
+    for node in meta["resolve"]["nodes"]:
+        user = packages[node["id"]]
+        for dep in node.get("deps", []):
+            dep_pkg = packages[dep["pkg"]]
+            if dep_pkg["name"] != "opensrv-mysql":
+                continue
+            opensrv_sources.add(dep_pkg.get("source") or "")
+            if user["name"] != "ferrolap-protocol-mysql" or user.get("source") is not None:
+                opensrv_users.append(user["name"])
+            elif "normal" in kinds_of(dep):
+                protocol_mysql_normal = True
+    if opensrv_users:
+        errors.append(
+            f"{label}: opensrv-mysql is only allowed in ferrolap-protocol-mysql, found via {', '.join(sorted(set(opensrv_users)))}"
+        )
+    if not protocol_mysql_normal:
+        errors.append(f"{label}: ferrolap-protocol-mysql must depend on opensrv-mysql normally")
+    expected_rev = "de6178b204b3b74ea471426a6fa811835d61b4cd"
+    if not opensrv_sources or any(expected_rev not in source for source in opensrv_sources):
+        errors.append(
+            f"{label}: opensrv-mysql source {sorted(opensrv_sources) or ['<missing>']} must pin {expected_rev}"
+        )
+    else:
+        print(f"{label}: opensrv-mysql pinned {expected_rev} in ferrolap-protocol-mysql")
+
+    mysql_frontend = next(
+        pkg for pkg in by_name["ferrolap-protocol-mysql"] if pkg.get("source") is None
+    )
+    opensrv_dep = next(
+        (dep for dep in mysql_frontend.get("dependencies", []) if dep.get("name") == "opensrv-mysql"),
+        None,
+    )
+    if opensrv_dep is None:
+        errors.append(f"{label}: ferrolap-protocol-mysql Cargo.toml is missing opensrv-mysql")
+    else:
+        if opensrv_dep.get("uses_default_features", True):
+            errors.append(f"{label}: opensrv-mysql must set default-features = false")
+        if "tls" in opensrv_dep.get("features", []):
+            errors.append(f"{label}: opensrv-mysql must not enable the tls feature")
     return errors
 
 def check_tree(all_features, label):

@@ -7,8 +7,11 @@
 
 #![deny(missing_docs)]
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -130,10 +133,19 @@ pub enum QueryOutput {
     },
 }
 
-/// Shared shutdown request flag. Clones observe the same request.
+/// Shared shutdown request. Clones observe the same request.
+///
+/// [`Self::request`] is the shutdown entry point. Serving loops wait on
+/// [`Self::cancelled`] instead of polling.
 #[derive(Clone, Debug)]
 pub struct ShutdownSignal {
-    flag: Arc<AtomicBool>,
+    inner: Arc<ShutdownInner>,
+}
+
+#[derive(Debug)]
+struct ShutdownInner {
+    flag: AtomicBool,
+    wakers: std::sync::Mutex<Vec<Waker>>,
 }
 
 impl Default for ShutdownSignal {
@@ -146,18 +158,56 @@ impl ShutdownSignal {
     /// Create a shutdown signal with no pending request.
     pub fn new() -> Self {
         Self {
-            flag: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(ShutdownInner {
+                flag: AtomicBool::new(false),
+                wakers: std::sync::Mutex::new(Vec::new()),
+            }),
         }
     }
 
-    /// Mark shutdown as requested for every clone.
+    /// Mark shutdown as requested and wake every waiter.
     pub fn request(&self) {
-        self.flag.store(true, Ordering::SeqCst);
+        self.inner.flag.store(true, Ordering::SeqCst);
+        let wakers = std::mem::take(&mut *self.inner.wakers.lock().unwrap());
+        for waker in wakers {
+            waker.wake();
+        }
     }
 
     /// Return whether shutdown has been requested.
     pub fn is_requested(&self) -> bool {
-        self.flag.load(Ordering::SeqCst)
+        self.inner.flag.load(Ordering::SeqCst)
+    }
+
+    /// Resolves when [`Self::request`] has been called.
+    ///
+    /// The future is ready immediately if shutdown was already requested.
+    pub fn cancelled(&self) -> ShutdownWait {
+        ShutdownWait {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+/// Future from [`ShutdownSignal::cancelled`].
+#[derive(Debug)]
+pub struct ShutdownWait {
+    inner: Arc<ShutdownInner>,
+}
+
+impl Future for ShutdownWait {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.inner.flag.load(Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+        self.inner.wakers.lock().unwrap().push(cx.waker().clone());
+        if self.inner.flag.load(Ordering::SeqCst) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 
@@ -217,5 +267,18 @@ mod tests {
             result_field_type(&LogicalType::BigInt),
             arrow::datatypes::DataType::Int64
         );
+    }
+
+    #[test]
+    fn shutdown_wait_is_pending_until_request() {
+        let signal = ShutdownSignal::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut waiting = Box::pin(signal.cancelled());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        signal.request();
+        assert!(waiting.as_mut().poll(&mut cx).is_ready());
+
+        let mut already = Box::pin(signal.cancelled());
+        assert!(already.as_mut().poll(&mut cx).is_ready());
     }
 }
