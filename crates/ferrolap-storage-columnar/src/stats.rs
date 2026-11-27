@@ -25,8 +25,6 @@ use ferrolap_common::{ColumnId, Error, Result};
 use ferrolap_storage_api::{ColumnRange, ColumnStats, StatValue};
 use ferrolap_types::LogicalType;
 
-use crate::bucket::value_bytes;
-
 /// Maximum byte length of a stored string bound (storage Q10).
 pub(crate) const STRING_STAT_MAX_BYTES: usize = 64;
 /// Number of leading string columns covered by default (storage Q10).
@@ -77,7 +75,7 @@ pub(crate) fn column_stats(
     let mut values = Vec::with_capacity(array.len() - array.null_count());
     let mut scratch = Vec::new();
     for row in 0..array.len() {
-        if value_bytes(array, row, &mut scratch)? {
+        if ferrolap_types::bucket_value_at(array.as_ref(), row)?.encode_v1(&mut scratch) {
             values.push(scratch.clone());
         }
     }

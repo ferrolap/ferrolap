@@ -6,103 +6,15 @@
 //! RANDOM distribution does per batch), so one small INSERT produces one
 //! file instead of one file per bucket.
 //!
-//! The per-type byte encoding fed into `bucket_hash` is not frozen by the
-//! design (S8 / QE-2 freeze the function and the NULL / UTF-8 rules only).
-//! This module uses the Arrow physical value: integers widened to `i64`
-//! little-endian, Decimal128 as `i128` little-endian, floats as `f64` bits
-//! little-endian with `-0.0` folded into `0.0` and one canonical NaN, Boolean
-//! as one byte, UTF-8 and binary as raw bytes. See the open question in the
-//! M4 Q5 PR; query-side bucket pruning must use the same encoding.
+//! Values are encoded only through the shared V1 entry in `ferrolap-types`
+//! (`bucket_value_at` + `BucketValue::encode_v1`, hashed with `bucket_hash`),
+//! frozen as `BUCKET_SCHEME_V1` by the architect ruling on PR #65 (C1); this
+//! crate keeps no encoding of its own.
 
-use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float32Array, Float64Array,
-};
-use arrow::datatypes::{
-    DataType, Date32Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit,
-    TimestampMicrosecondType,
-};
+use arrow::array::ArrayRef;
 use ferrolap_catalog::{BucketScheme, TableMeta};
 use ferrolap_common::{Error, Result};
-use ferrolap_types::{HashInput, bucket_hash};
-
-/// Canonical bytes for one non-NULL value, or `None` for NULL.
-///
-/// Used for both bucket hashing and NDV sketches so that equal SQL values of
-/// one column always produce equal bytes.
-pub(crate) fn value_bytes(array: &ArrayRef, row: usize, out: &mut Vec<u8>) -> Result<bool> {
-    out.clear();
-    if array.is_null(row) {
-        return Ok(false);
-    }
-    match array.data_type() {
-        DataType::Boolean => {
-            let array: &BooleanArray = array.as_boolean();
-            out.push(u8::from(array.value(row)));
-        }
-        DataType::Int8 => push_i64(out, i64::from(array.as_primitive::<Int8Type>().value(row))),
-        DataType::Int16 => push_i64(out, i64::from(array.as_primitive::<Int16Type>().value(row))),
-        DataType::Int32 => push_i64(out, i64::from(array.as_primitive::<Int32Type>().value(row))),
-        DataType::Int64 => push_i64(out, array.as_primitive::<Int64Type>().value(row)),
-        DataType::Date32 => push_i64(
-            out,
-            i64::from(array.as_primitive::<Date32Type>().value(row)),
-        ),
-        DataType::Timestamp(TimeUnit::Microsecond, None) => {
-            push_i64(
-                out,
-                array.as_primitive::<TimestampMicrosecondType>().value(row),
-            );
-        }
-        DataType::Float32 => {
-            let array = array
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .ok_or_else(downcast)?;
-            push_f64(out, f64::from(array.value(row)));
-        }
-        DataType::Float64 => {
-            let array = array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .ok_or_else(downcast)?;
-            push_f64(out, array.value(row));
-        }
-        DataType::Decimal128(_, _) => {
-            let array = array
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .ok_or_else(downcast)?;
-            out.extend_from_slice(&array.value(row).to_le_bytes());
-        }
-        DataType::Utf8 => out.extend_from_slice(array.as_string::<i32>().value(row).as_bytes()),
-        DataType::Binary => out.extend_from_slice(array.as_binary::<i32>().value(row)),
-        other => {
-            return Err(Error::unsupported(format!(
-                "columnar write does not support Arrow type {other}"
-            )));
-        }
-    }
-    Ok(true)
-}
-
-fn push_i64(out: &mut Vec<u8>, value: i64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn push_f64(out: &mut Vec<u8>, value: f64) {
-    let value = if value == 0.0 {
-        0.0
-    } else if value.is_nan() {
-        f64::NAN
-    } else {
-        value
-    };
-    out.extend_from_slice(&value.to_bits().to_le_bytes());
-}
-
-fn downcast() -> Error {
-    Error::internal("columnar write: Arrow array type does not match its data type")
-}
+use ferrolap_types::{HashInput, bucket_hash, bucket_value_at};
 
 /// Per-writer bucket router.
 pub(crate) struct BucketRouter {
@@ -165,7 +77,8 @@ impl BucketRouter {
         let mut ids = Vec::with_capacity(rows);
         for row in 0..rows {
             for (slot, &column) in hash_columns.iter().enumerate() {
-                nulls[slot] = !value_bytes(&columns[column], row, &mut scratch[slot])?;
+                nulls[slot] =
+                    !bucket_value_at(columns[column].as_ref(), row)?.encode_v1(&mut scratch[slot]);
             }
             let parts: Vec<HashInput<'_>> = scratch
                 .iter()
