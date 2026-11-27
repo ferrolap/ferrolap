@@ -1502,13 +1502,17 @@ dependencies = [
 name = "ferrolap-server"
 version = "0.1.0"
 dependencies = [
+ "arrow",
  "clap",
  "ferrolap-catalog",
  "ferrolap-common",
+ "ferrolap-meta-local",
  "ferrolap-protocol",
  "ferrolap-protocol-mysql",
  "ferrolap-session",
  "ferrolap-storage-api",
+ "futures",
+ "tokio",
 ]
 
 [[package]]

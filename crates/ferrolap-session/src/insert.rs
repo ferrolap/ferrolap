@@ -1,8 +1,9 @@
+use std::any::Any;
 use std::sync::Arc;
 
 use ferrolap_catalog::{
-    AbortReason, BeginTxn, CatalogStore, MemMetaStore, MetaTxnManager, TxnHandle, TxnKind,
-    TxnManager,
+    AbortReason, BeginTxn, CatalogStore, MemMetaStore, MetaStore, MetaTxnManager, TxnHandle,
+    TxnKind, TxnManager,
 };
 use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_protocol::QueryOutput;
@@ -78,6 +79,7 @@ impl EmbeddedSession<'_> {
                     manager: engine.transactions.clone(),
                     handle: Some(handle),
                     writer: None,
+                    in_memory: (engine.metadata.as_ref() as &dyn Any).is::<MemMetaStore>(),
                 },
                 now + timeout,
             ))
@@ -185,9 +187,10 @@ fn invalid_target() -> Error {
 }
 
 struct InsertTransaction {
-    manager: Arc<MetaTxnManager<MemMetaStore>>,
+    manager: Arc<MetaTxnManager<dyn MetaStore>>,
     handle: Option<TxnHandle>,
     writer: Option<Box<dyn TableWriter>>,
+    in_memory: bool,
 }
 
 impl InsertTransaction {
@@ -196,32 +199,50 @@ impl InsertTransaction {
     }
 
     async fn abort(&mut self, message: &str) -> Result<()> {
-        let writer_result = match self.writer.take() {
-            Some(writer) => writer.abort().await,
-            None => Ok(()),
-        };
-        self.manager
-            .abort(
-                self.handle().clone(),
-                AbortReason {
-                    message: message.to_owned(),
-                },
-            )
-            .await?;
-        self.handle = None;
-        writer_result
+        abort_insert(&self.manager, &mut self.handle, self.writer.take(), message).await
     }
+}
+
+async fn abort_insert(
+    manager: &MetaTxnManager<dyn MetaStore>,
+    handle: &mut Option<TxnHandle>,
+    writer: Option<Box<dyn TableWriter>>,
+    message: &str,
+) -> Result<()> {
+    let writer_result = match writer {
+        Some(writer) => writer.abort().await,
+        None => Ok(()),
+    };
+    manager
+        .abort(
+            handle.as_ref().expect("open INSERT transaction").clone(),
+            AbortReason {
+                message: message.to_owned(),
+            },
+        )
+        .await?;
+    *handle = None;
+    writer_result
 }
 
 impl Drop for InsertTransaction {
     fn drop(&mut self) {
-        if self.handle.is_some() {
-            // The in-memory writer and transaction manager can abort in one
-            // poll, even if the caller shuts down its runtime immediately.
-            let _ = self
-                .abort("request dropped")
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let manager = self.manager.clone();
+        let writer = self.writer.take();
+        let abort = async move {
+            abort_insert(&manager, &mut Some(handle), writer, "request dropped").await
+        };
+        if self.in_memory {
+            // In-memory cleanup can finish even if the runtime is shutting down.
+            let _ = abort
                 .now_or_never()
                 .expect("in-memory INSERT abort must complete without yielding");
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // Persistent metadata operations may yield during cleanup.
+            runtime.spawn(abort);
         }
     }
 }

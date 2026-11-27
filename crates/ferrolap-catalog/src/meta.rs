@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -355,7 +356,7 @@ where
 
 /// Byte-keyed metadata service with atomic conditional batches and ID allocation.
 #[async_trait]
-pub trait MetaStore: Send + Sync + 'static {
+pub trait MetaStore: Send + Sync + Any {
     /// Read a key under the requested consistency and revision constraints.
     async fn get(&self, key: &[u8], opt: ReadOptions) -> MetaResult<Option<Bytes>>;
 

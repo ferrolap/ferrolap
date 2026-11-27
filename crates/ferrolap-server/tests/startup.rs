@@ -39,9 +39,17 @@ fn version_without_args() {
 
 #[test]
 fn sample_config_starts_and_exits() {
+    let dir = scratch("sample");
+    let mut body = fs::read_to_string(sample_config()).unwrap();
+    body = body.replace(
+        r#"data_dir = "./data""#,
+        &format!(r#"data_dir = "{}""#, dir.0.join("data").display()),
+    );
+    let path = dir.0.join("ferrolap.toml");
+    fs::write(&path, body).unwrap();
     let output = Command::new(bin())
         .arg("--config")
-        .arg(sample_config())
+        .arg(&path)
         .output()
         .unwrap();
     assert!(
