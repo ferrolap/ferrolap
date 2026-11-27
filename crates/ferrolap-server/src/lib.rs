@@ -551,6 +551,9 @@ fn assemble_persistent(
         None => build_object_store_binding_for(MetaStoreKind::Durable, &loaded.storage)?,
     };
     let engine = open_columnar_engine(&loaded, metadata.clone(), binding.store)?;
+    if let Some(staging) = binding.staging {
+        engine.attach_staged_orphan_gc(staging);
+    }
     recover(&engine)?;
     let frontends = build_frontends(&loaded, &engine)?;
     let names = frontends

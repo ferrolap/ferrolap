@@ -40,7 +40,8 @@ pub fn build_object_store_binding(cfg: &StorageConfig) -> Result<ObjectStoreBind
             let store = Arc::new(DurableLocalFileSystem::open(root)?);
             Ok(ObjectStoreBinding {
                 store: Arc::clone(&store) as Arc<dyn ObjectStore>,
-                close: store,
+                close: Arc::clone(&store) as Arc<dyn crate::ObjectStoreClose>,
+                staging: Some(store),
             })
         }
         StorageBackend::S3 => Err(Error::unsupported(

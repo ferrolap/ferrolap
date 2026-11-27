@@ -44,6 +44,9 @@ type Hook = Arc<dyn Fn() + Send + Sync>;
 pub struct DurableLocalFileSystem {
     inner: LocalFileSystem,
     root: PathBuf,
+    /// Unix 上打开时绑定的根目录句柄，收集残留时从该句柄起步。
+    /// 非 Unix 无法用普通文件 API 打开目录，保持 `None`，不因此拒绝打开本地存储。
+    root_dir: Option<Arc<File>>,
     fence: Arc<CloseFence>,
     pre_commit_hook: Arc<Mutex<Option<Hook>>>,
 }
@@ -72,7 +75,8 @@ impl DurableLocalFileSystem {
         })?;
         Ok(Self {
             inner,
-            root: canonical,
+            root: canonical.clone(),
+            root_dir: open_root_directory(&canonical)?,
             fence: Arc::new(CloseFence::new(STORE_NAME)),
             pre_commit_hook: Arc::new(Mutex::new(None)),
         })
@@ -81,6 +85,11 @@ impl DurableLocalFileSystem {
     /// Filesystem root used as the object-store prefix (`<data_dir>/storage`).
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// 打开时绑定的根目录句柄，供 `#<n>` 残留收集使用；非 Unix 为 `None`。
+    pub(crate) fn root_dir(&self) -> Option<&File> {
+        self.root_dir.as_deref()
     }
 
     /// 等待在途操作结束后，拒绝后续操作。
@@ -389,22 +398,127 @@ where
     .await
 }
 
-struct StagedPath(Option<PathBuf>);
+#[derive(Debug)]
+struct StagingIdentity {
+    path: PathBuf,
+    dev: u64,
+    inode: u64,
+    /// 一直持有原文件描述符，避免异步 Drop 期间 inode 被回收后误匹配新文件。
+    keep_open: Option<File>,
+}
+
+fn staging_from_file(path: PathBuf, file: &File) -> StagingIdentity {
+    file.metadata()
+        .map(|meta| {
+            let mut staging = staging_from_meta(path.clone(), &meta);
+            staging.keep_open = file.try_clone().ok();
+            staging
+        })
+        .unwrap_or(StagingIdentity {
+            path,
+            dev: 0,
+            inode: 0,
+            keep_open: None,
+        })
+}
+
+#[cfg(test)]
+fn staging_from_path(path: PathBuf) -> StagingIdentity {
+    path.symlink_metadata()
+        .map(|meta| {
+            let mut staging = staging_from_meta(path.clone(), &meta);
+            staging.keep_open = File::open(&path).ok();
+            staging
+        })
+        .unwrap_or(StagingIdentity {
+            path,
+            dev: 0,
+            inode: 0,
+            keep_open: None,
+        })
+}
+
+fn staging_from_meta(path: PathBuf, meta: &std::fs::Metadata) -> StagingIdentity {
+    StagingIdentity {
+        path,
+        dev: get_dev(meta),
+        inode: get_inode(meta),
+        keep_open: None,
+    }
+}
+
+fn same_staging(staging: &StagingIdentity, meta: &std::fs::Metadata) -> bool {
+    // 只比较设备号与 inode。长度和 mtime 会随写入变化，不能纳入身份。
+    staging.inode != 0
+        && meta.is_file()
+        && get_dev(meta) == staging.dev
+        && get_inode(meta) == staging.inode
+}
+
+/// 只删除仍是本句柄所创建 inode 的暂存。路径已被 GC 清掉并被新上传复用时不得删除。
+/// `keep_open` 使核验期间原 inode 不被回收。非 Unix 没有稳定 inode，退回按路径删除。
+fn unlink_own_staging(staging: &StagingIdentity) {
+    let _keep = staging.keep_open.as_ref();
+    if staging.inode == 0 {
+        // Unix 在无法取得稳定身份时宁可不删。非 Unix 没有稳定 inode，只能按路径尽力删除。
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&staging.path);
+        }
+        return;
+    }
+    match staging.path.symlink_metadata() {
+        Ok(meta) if same_staging(staging, &meta) => {
+            let _ = std::fs::remove_file(&staging.path);
+        }
+        _ => {}
+    }
+}
+
+fn open_root_directory(canonical: &Path) -> Result<Option<Arc<File>>> {
+    #[cfg(unix)]
+    {
+        let root_dir = File::open(canonical).map_err(|err| {
+            Error::internal(format!(
+                "open object store root directory {}: {err}",
+                canonical.display()
+            ))
+        })?;
+        if !root_dir
+            .metadata()
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(Error::internal(format!(
+                "object store root is not a directory: {}",
+                canonical.display()
+            )));
+        }
+        Ok(Some(Arc::new(root_dir)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = canonical;
+        Ok(None)
+    }
+}
+
+struct StagedPath(Option<StagingIdentity>);
 
 impl StagedPath {
-    fn disarm(mut self) -> PathBuf {
+    fn disarm(mut self) -> StagingIdentity {
         self.0.take().expect("staged path")
     }
 
-    fn take(&mut self) -> Option<PathBuf> {
+    fn take(&mut self) -> Option<StagingIdentity> {
         self.0.take()
     }
 }
 
 impl Drop for StagedPath {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+        if let Some(staging) = self.0.take() {
+            unlink_own_staging(&staging);
         }
     }
 }
@@ -429,7 +543,8 @@ fn durable_put(
     root: &Path,
 ) -> ObjResult<PutResult> {
     ensure_durable_parents(dest, root)?;
-    let (mut file, staging_path) = new_staged_upload(dest, root)?;
+    let (mut file, staging) = new_staged_upload(dest, root)?;
+    let staging_path = staging.path.clone();
     let result = (|| {
         payload
             .iter()
@@ -449,7 +564,7 @@ fn durable_put(
             }
             PutMode::Create => match std::fs::hard_link(&staging_path, dest) {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(&staging_path);
+                    unlink_own_staging(&staging);
                 }
                 Err(source) if source.kind() == ErrorKind::AlreadyExists => {
                     return Err(ObjError::AlreadyExists {
@@ -468,7 +583,7 @@ fn durable_put(
         })
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&staging_path);
+        unlink_own_staging(&staging);
     }
     result
 }
@@ -603,13 +718,25 @@ fn fsync_parent(path: &Path) -> ObjResult<()> {
     }
 }
 
-static NEXT_STAGED_SUFFIX: AtomicU64 = AtomicU64::new(1);
+static NEXT_STAGED_SUFFIX: AtomicU64 = AtomicU64::new(0);
 
-fn new_staged_upload(base: &Path, root: &Path) -> ObjResult<(File, PathBuf)> {
-    // 进程内单调递增，避免成功发布后空出的 `#<n>` 被下一笔上传复用，
-    // 从而被尚未清理的旧句柄误删或误发布。
+fn next_staging_suffix() -> u64 {
+    if NEXT_STAGED_SUFFIX.load(Ordering::Relaxed) == 0 {
+        let seed = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|duration| duration.as_micros() as u64)
+            .unwrap_or(1)
+            .max(1);
+        let _ = NEXT_STAGED_SUFFIX.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    NEXT_STAGED_SUFFIX.fetch_add(1, Ordering::Relaxed)
+}
+
+fn new_staged_upload(base: &Path, root: &Path) -> ObjResult<(File, StagingIdentity)> {
+    // 编号从进程启动时刻起单调递增，避免新进程从 1 起号，复用上一进程
+    // 尚未 Drop 的路径，从而被旧句柄误删或误发布。
     loop {
-        let suffix = NEXT_STAGED_SUFFIX.fetch_add(1, Ordering::Relaxed);
+        let suffix = next_staging_suffix();
         let path = staged_upload_path(base, suffix);
         match OpenOptions::new()
             .read(true)
@@ -617,7 +744,10 @@ fn new_staged_upload(base: &Path, root: &Path) -> ObjResult<(File, PathBuf)> {
             .create_new(true)
             .open(&path)
         {
-            Ok(file) => return Ok((file, path)),
+            Ok(file) => {
+                let staging = staging_from_file(path, &file);
+                return Ok((file, staging));
+            }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) if err.kind() == ErrorKind::NotFound => ensure_durable_parents(&path, root)?,
             Err(err) => return Err(io_error(err)),
@@ -670,6 +800,16 @@ fn get_inode(_metadata: &std::fs::Metadata) -> u64 {
     0
 }
 
+#[cfg(unix)]
+fn get_dev(metadata: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::dev(metadata)
+}
+
+#[cfg(not(unix))]
+fn get_dev(_metadata: &std::fs::Metadata) -> u64 {
+    0
+}
+
 #[derive(Debug)]
 struct UploadState {
     dest: PathBuf,
@@ -679,7 +819,7 @@ struct UploadState {
 
 struct DurableUpload {
     state: Arc<UploadState>,
-    src: Arc<Mutex<Option<PathBuf>>>,
+    src: Arc<Mutex<Option<StagingIdentity>>>,
     offset: u64,
     hook: Option<Hook>,
     fence: Arc<CloseFence>,
@@ -732,7 +872,7 @@ impl MultipartUpload for DurableUpload {
             Ok(guard) => guard,
             Err(err) => {
                 // 失败的 complete 须尽力删除未发布暂存，不把清理权放回句柄。
-                let _ = std::fs::remove_file(&src);
+                unlink_own_staging(&src);
                 return Err(err);
             }
         };
@@ -752,7 +892,7 @@ impl MultipartUpload for DurableUpload {
                 let src = staged
                     .take()
                     .ok_or_else(|| io_error(io::Error::other("upload aborted")))?;
-                match std::fs::rename(&src, &state.dest) {
+                match std::fs::rename(&src.path, &state.dest) {
                     Ok(()) => {}
                     Err(err) => {
                         staged = StagedPath(Some(src));
@@ -771,9 +911,9 @@ impl MultipartUpload for DurableUpload {
             Ok((work, staged))
         })
         .await?;
-        if let Some(path) = leftover.take() {
+        if let Some(staging) = leftover.take() {
             // 同步或发布失败：立刻尽力删除，不把清理权放回句柄。
-            let _ = std::fs::remove_file(&path);
+            unlink_own_staging(&staging);
         }
         result
     }
@@ -792,7 +932,8 @@ impl MultipartUpload for DurableUpload {
         let guard = match self.fence.enter() {
             Ok(guard) => guard,
             Err(err) => {
-                if std::fs::remove_file(&src).is_ok() || !src.exists() {
+                unlink_own_staging(&src);
+                if !src.path.exists() {
                     return Ok(());
                 }
                 return Err(err);
@@ -805,12 +946,12 @@ impl MultipartUpload for DurableUpload {
                 let src = staged
                     .take()
                     .ok_or_else(|| io_error(io::Error::other("upload aborted")))?;
-                match std::fs::remove_file(&src) {
-                    Ok(()) => Ok(()),
-                    Err(err) => {
-                        staged = StagedPath(Some(src));
-                        Err(io_error(err))
-                    }
+                unlink_own_staging(&src);
+                if !src.path.exists() {
+                    Ok(())
+                } else {
+                    staged = StagedPath(Some(src));
+                    Err(io_error(io::Error::other("failed to delete staging file")))
                 }
             })();
             Ok((work, staged))
@@ -832,15 +973,20 @@ impl Drop for DurableUpload {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(src) = src {
+        if let Some(mut src) = src {
+            if src.keep_open.is_none()
+                && let Ok(file) = self.state.file.lock()
+            {
+                src.keep_open = file.try_clone().ok();
+            }
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
                     drop(handle.spawn_blocking(move || {
-                        let _ = std::fs::remove_file(src);
+                        unlink_own_staging(&src);
                     }));
                 }
                 Err(_) => {
-                    let _ = std::fs::remove_file(src);
+                    unlink_own_staging(&src);
                 }
             }
         }
@@ -867,11 +1013,15 @@ mod staged_path_tests {
         path
     }
 
+    fn staged(path: PathBuf) -> StagedPath {
+        StagedPath(Some(super::staging_from_path(path)))
+    }
+
     fn drop_unstarted_work(path: PathBuf) {
         // 模拟 complete / abort 在提交后台任务前就把守卫放进闭包，
         // 任务尚未开始就被丢弃时，未发布的暂存文件仍会被删除。
         let work = {
-            let mut staged = StagedPath(Some(path));
+            let mut staged = staged(path);
             move || {
                 let _ = staged.take();
                 Ok::<(), ()>(())
@@ -898,5 +1048,25 @@ mod staged_path_tests {
             !path.exists(),
             "unstarted abort must delete the staging file"
         );
+    }
+
+    // 身份核验依赖设备号与 inode，仅在 Unix 上可验证同路径复用后不误删。
+    #[cfg(unix)]
+    #[test]
+    fn late_drop_does_not_delete_reused_staging_path() {
+        let path = staging_file("reuse");
+        // 先打开原文件再删路径，避免 inode 被立即回收后与新文件相同。
+        let original = fs::File::open(&path).unwrap();
+        let old = staged(path.clone());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"other-upload").unwrap();
+        drop(old);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"other-upload",
+            "迟到 Drop 不得删除已复用同一路径的新上传暂存"
+        );
+        drop(original);
+        fs::remove_file(&path).ok();
     }
 }
