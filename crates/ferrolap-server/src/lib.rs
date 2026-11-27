@@ -16,6 +16,7 @@
 
 #![deny(missing_docs)]
 
+use std::cell::Cell;
 use std::error::Error as _;
 use std::fmt;
 use std::fs;
@@ -23,6 +24,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
@@ -37,6 +39,11 @@ use ferrolap_storage_api::{
 };
 use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions, build_parquet_exec};
 use object_store::ObjectStore;
+
+thread_local! {
+    /// 当前线程若属于某次监听专用运行时，则为对应世代号；否则为 0。
+    static LISTENER_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
 
 /// 已组装的引擎及其数据目录锁，须经 [`Server::close`] 显式关闭。
 ///
@@ -66,6 +73,8 @@ pub struct Server {
     listener: Mutex<Option<ProtocolListener>>,
     data_dir_lock: Mutex<Option<DataDirLock>>,
     close: CloseGate,
+    /// 已登记监听的世代号；无监听或已汇合后为 0。用原子量避免与关闭门闩抢锁。
+    listener_epoch: AtomicU64,
 }
 
 /// 协调显式关闭与监听挂载：并发 `close()` 会等到第一次关闭完成；
@@ -153,17 +162,17 @@ impl Deref for Server {
 impl Server {
     /// 按定案顺序显式关闭。可重复调用；并发调用会等到第一次关闭完成。
     pub fn close(&self) {
+        if self.on_listener_runtime() {
+            // 禁止在进入关闭状态或等待其它关闭之前就在监听运行时上调用，
+            // 以免与正在汇合的 close 互相等待，或留下 Closing 无法结束。
+            panic!("禁止在监听专用运行时上调用同步 close");
+        }
         if matches!(self.close.begin(), CloseTurn::Already) {
             return;
         }
-        if self.on_listener_runtime() {
-            // 已进入 Closing，但在监听专用运行时上 join 自己会死锁。
-            // 这是契约禁止的调用方式，视为编程错误；不把状态标为 Closed，
-            // 以免误称 LOCK 已释放。
-            panic!("禁止在监听专用运行时上调用同步 close");
-        }
         if let Some(listener) = take_mutex(&self.listener) {
             listener.shutdown_and_join();
+            self.listener_epoch.store(0, Ordering::SeqCst);
         }
         self.engine
             .as_deref()
@@ -202,51 +211,32 @@ impl Server {
                 .expect("server engine is present until drop"),
         );
 
-        {
-            let gate = self
-                .close
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !matches!(*gate, CloseState::Open) {
-                return Err(Error::internal("server is closed"));
-            }
-            if self
-                .listener
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some()
-            {
-                return Err(Error::invalid_argument(
-                    "protocol listener already attached",
-                ));
-            }
-        }
-
-        let started = start_listener_thread(frontend, addr, engine)?;
-
+        // 从检查到登记一直持有关闭门闩，避免 close 在套接字已开始接受
+        // 但句柄尚未登记时释放 LOCK，也避免两次 listen 同时拉起运行时。
         let gate = self
             .close
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !matches!(*gate, CloseState::Open) {
-            drop(gate);
-            started.shutdown_and_join();
             return Err(Error::internal("server is closed"));
         }
-        let mut slot = self.listener.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.is_some() {
-            drop(slot);
-            drop(gate);
-            started.shutdown_and_join();
+        if self
+            .listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
             return Err(Error::invalid_argument(
                 "protocol listener already attached",
             ));
         }
+
+        let started = start_listener_thread(frontend, addr, engine)?;
         let local_addr = started.local_addr;
-        *slot = Some(started);
-        drop(slot);
+        let epoch = started.epoch;
+        *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(started);
+        self.listener_epoch.store(epoch, Ordering::SeqCst);
         drop(gate);
         Ok(local_addr)
     }
@@ -262,14 +252,8 @@ impl Server {
 
     /// 当前是否处于监听专用运行时（含其工作线程）。
     fn on_listener_runtime(&self) -> bool {
-        let Ok(current) = tokio::runtime::Handle::try_current() else {
-            return false;
-        };
-        self.listener
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|listener| listener.runtime_id == current.id())
+        let epoch = self.listener_epoch.load(Ordering::SeqCst);
+        epoch != 0 && LISTENER_EPOCH.get() == epoch
     }
 
     /// 是否已经完成显式关闭（`LOCK` 已释放）。
@@ -342,7 +326,7 @@ impl fmt::Debug for Server {
 struct ProtocolListener {
     thread: Option<thread::JoinHandle<()>>,
     shutdown: ShutdownSignal,
-    runtime_id: tokio::runtime::Id,
+    epoch: u64,
     local_addr: SocketAddr,
 }
 
@@ -363,22 +347,33 @@ impl Drop for ProtocolListener {
     }
 }
 
+fn next_listener_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let epoch = NEXT.fetch_add(1, Ordering::Relaxed);
+        if epoch != 0 {
+            return epoch;
+        }
+    }
+}
+
 fn start_listener_thread(
     frontend: MysqlFrontend,
     addr: SocketAddr,
     engine: Arc<Engine>,
 ) -> Result<ProtocolListener> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (id_tx, id_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
     let shutdown = ShutdownSignal::new();
     let stop = shutdown.clone();
+    let epoch = next_listener_epoch();
     let thread = thread::Builder::new()
         .name("ferrolap-listener".to_owned())
-        .spawn(move || run_listener(frontend, addr, engine, stop, id_tx, ready_tx))
+        .spawn(move || run_listener(frontend, addr, engine, stop, epoch, started_tx, ready_tx))
         .map_err(|err| Error::internal(format!("listener thread: {err}")))?;
 
-    let runtime_id = match id_rx.recv() {
-        Ok(Ok(id)) => id,
+    match started_rx.recv() {
+        Ok(Ok(())) => {}
         Ok(Err(error)) => {
             let _ = thread.join();
             return Err(error);
@@ -404,7 +399,7 @@ fn start_listener_thread(
     Ok(ProtocolListener {
         thread: Some(thread),
         shutdown,
-        runtime_id,
+        epoch,
         local_addr,
     })
 }
@@ -414,22 +409,28 @@ fn run_listener(
     addr: SocketAddr,
     engine: Arc<Engine>,
     stop: ShutdownSignal,
-    id_tx: std::sync::mpsc::Sender<Result<tokio::runtime::Id>>,
+    epoch: u64,
+    started_tx: std::sync::mpsc::Sender<Result<()>>,
     ready_tx: std::sync::mpsc::Sender<Result<SocketAddr>>,
 ) {
+    LISTENER_EPOCH.set(epoch);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("ferrolap-listener-worker")
         .enable_all()
+        .on_thread_start(move || LISTENER_EPOCH.set(epoch))
+        .on_thread_stop(|| LISTENER_EPOCH.set(0))
         .build()
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            let _ = id_tx.send(Err(Error::internal(format!("listener runtime: {err}"))));
+            LISTENER_EPOCH.set(0);
+            let _ = started_tx.send(Err(Error::internal(format!("listener runtime: {err}"))));
             return;
         }
     };
-    if id_tx.send(Ok(runtime.handle().id())).is_err() {
+    if started_tx.send(Ok(())).is_err() {
+        LISTENER_EPOCH.set(0);
         return;
     }
     let backend: Arc<dyn QueryBackend> = engine;
@@ -447,6 +448,7 @@ fn run_listener(
             }
         }
     });
+    LISTENER_EPOCH.set(0);
 }
 
 /// 组装进程骨架；若提供配置文件则先校验。
@@ -466,6 +468,7 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
                 listener: Mutex::new(None),
                 data_dir_lock: Mutex::new(None),
                 close: CloseGate::new(),
+                listener_epoch: AtomicU64::new(0),
             }))
         }
         Some(path) => {
@@ -561,6 +564,7 @@ fn assemble_persistent(
         listener: Mutex::new(None),
         data_dir_lock: Mutex::new(Some(lock)),
         close: CloseGate::new(),
+        listener_epoch: AtomicU64::new(0),
     }))
 }
 

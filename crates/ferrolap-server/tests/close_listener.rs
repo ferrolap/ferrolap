@@ -19,7 +19,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
-use ferrolap_common::Config;
+use ferrolap_common::{Config, ErrorKind};
 
 const WAIT: Duration = Duration::from_secs(30);
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
@@ -77,7 +77,8 @@ impl Default for ObjectGate {
 
 impl ObjectGate {
     /// 挡住下一个匹配 `needle` 的 put；调用方在另一端发送 release 才会继续写入。
-    /// 若 put future 被取消，则不会写入、也不会记入路径。
+    /// 协议侧取消只会丢掉调用方对这次 put 的等待；已准入栅栏的写入仍在
+    /// 独立对象存储线程上做到完成，必须由测试放行后才会记入路径。
     fn arm_containing(
         &self,
         needle: &'static str,
@@ -314,12 +315,14 @@ fn close_joins_listener_on_current_thread_with_in_flight_statement() {
     // 线程上做到完成，调用方取消不会丢掉栅栏占用；close 会在 join 监听后
     // 于对象存储 close 处等待此次写入。
     let (reached, release) = objects.arm_containing("parquet");
+    let (peer_tx, peer_rx) = mpsc::channel();
     let client = std::thread::spawn(move || {
         let mut stream = login(addr);
         com_query(&mut stream, "INSERT INTO CloseDb.T (Id) VALUES (1)");
-        // 保持连接打开，直到服务器关闭把套接字掐掉。
+        // 连接应被监听汇合掐掉；这里等到读结束即证明协议侧已停止该连接。
         let mut buf = [0u8; 1];
-        let _ = stream.read(&mut buf);
+        let result = stream.read(&mut buf);
+        let _ = peer_tx.send(result);
         stream
     });
     reached
@@ -328,8 +331,9 @@ fn close_joins_listener_on_current_thread_with_in_flight_statement() {
 
     let (done_tx, done_rx) = mpsc::channel();
     let server_for_close = Arc::clone(&server);
+    let objects_for_seal = objects.clone();
     // 同步 close 在独立 current-thread runtime 上调用，验证不会与监听汇合死锁。
-    // 放在另一线程是为了给本测试设超时，而不是为了避开 current-thread。
+    // 放在另一线程是为了观察汇合顺序，而不是为了避开 current-thread。
     let closer = std::thread::spawn(move || {
         let caller = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -338,14 +342,27 @@ fn close_joins_listener_on_current_thread_with_in_flight_statement() {
         caller.block_on(async move {
             server_for_close.close();
         });
+        // close 返回时 LOCK 已释放：立刻封账，避免与随后观察之间出现空隙。
+        objects_for_seal.seal();
         done_tx.send(()).unwrap();
     });
+    // 监听汇合会取消连接；对象存储写入仍被挡住，因此 close 此时还不能返回。
+    peer_rx
+        .recv_timeout(WAIT)
+        .expect("listener join dropped the in-flight connection")
+        .ok();
     assert!(
         matches!(
             done_rx.recv_timeout(Duration::from_millis(500)),
             Err(mpsc::RecvTimeoutError::Timeout)
         ),
-        "close returned while an admitted object put was still held"
+        "close returned before the admitted object put was released"
+    );
+    let err = ferrolap_server::run_with(Some(&config_path)).unwrap_err();
+    assert_eq!(
+        err.kind(),
+        &ErrorKind::Conflict,
+        "LOCK must stay held until close finishes"
     );
     // 放行已准入的写入，让对象存储 close 汇合并释放 LOCK。
     let _ = release.send(());
@@ -355,7 +372,6 @@ fn close_joins_listener_on_current_thread_with_in_flight_statement() {
     closer.join().expect("close thread");
     assert!(server.is_closed());
 
-    objects.seal();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         objects.late_puts(),
