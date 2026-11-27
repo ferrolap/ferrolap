@@ -151,8 +151,9 @@ impl ObjectStore for DurableLocalFileSystem {
         }
         let path = self.inner.path_to_filesystem(location)?;
         let hook = self.hook();
+        let root = self.root.clone();
         run_blocking_guarded(&self.fence, move || {
-            durable_put(&path, payload, opts.mode, hook)
+            durable_put(&path, payload, opts.mode, hook, &root)
         })
         .await
     }
@@ -171,28 +172,32 @@ impl ObjectStore for DurableLocalFileSystem {
         let dest = self.inner.path_to_filesystem(location)?;
         let hook = self.hook();
         let staged = dest.clone();
+        let root = self.root.clone();
         let (file, src) = run_blocking_guarded(&self.fence, move || {
-            ensure_durable_parents(&staged)?;
-            new_staged_upload(&staged)
+            ensure_durable_parents(&staged, &root)?;
+            new_staged_upload(&staged, &root)
         })
         .await?;
+        let staged = StagedPath(Some(src));
+        let guard = self.enter()?;
         Ok(Box::new(DurableUpload {
             state: Arc::new(UploadState {
                 dest,
+                root: self.root.clone(),
                 file: Mutex::new(file),
             }),
-            src: Some(src),
+            src: Some(staged.disarm()),
             offset: 0,
             hook,
             fence: Arc::clone(&self.fence),
-            guard: Some(self.enter()?),
+            guard: Some(guard),
         }))
     }
 
     async fn get_opts(&self, location: &StorePath, options: GetOptions) -> ObjResult<GetResult> {
         let inner = self.inner.clone();
         let location = location.clone();
-        run_async_fenced(&self.fence, async move {
+        block_on_guarded(&self.fence, move || async move {
             inner.get_opts(&location, options).await
         })
         .await
@@ -206,7 +211,7 @@ impl ObjectStore for DurableLocalFileSystem {
         let inner = self.inner.clone();
         let location = location.clone();
         let ranges = ranges.to_vec();
-        run_async_fenced(&self.fence, async move {
+        block_on_guarded(&self.fence, move || async move {
             inner.get_ranges(&location, &ranges).await
         })
         .await
@@ -235,17 +240,7 @@ impl ObjectStore for DurableLocalFileSystem {
     }
 
     fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        let guard = match self.enter() {
-            Ok(guard) => guard,
-            Err(err) => return futures::stream::once(async move { Err(err) }).boxed(),
-        };
-        self.inner
-            .list(prefix)
-            .map(move |item| {
-                let _ = &guard;
-                item
-            })
-            .boxed()
+        reject_if_closed_stream(&self.fence, self.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -253,23 +248,13 @@ impl ObjectStore for DurableLocalFileSystem {
         prefix: Option<&StorePath>,
         offset: &StorePath,
     ) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        let guard = match self.enter() {
-            Ok(guard) => guard,
-            Err(err) => return futures::stream::once(async move { Err(err) }).boxed(),
-        };
-        self.inner
-            .list_with_offset(prefix, offset)
-            .map(move |item| {
-                let _ = &guard;
-                item
-            })
-            .boxed()
+        reject_if_closed_stream(&self.fence, self.inner.list_with_offset(prefix, offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
         let inner = self.inner.clone();
         let prefix = prefix.cloned();
-        run_async_fenced(&self.fence, async move {
+        block_on_guarded(&self.fence, move || async move {
             inner.list_with_delimiter(prefix.as_ref()).await
         })
         .await
@@ -284,7 +269,7 @@ impl ObjectStore for DurableLocalFileSystem {
         let inner = self.inner.clone();
         let from = from.clone();
         let to = to.clone();
-        run_async_fenced(&self.fence, async move {
+        block_on_guarded(&self.fence, move || async move {
             inner.copy_opts(&from, &to, options).await
         })
         .await
@@ -299,7 +284,7 @@ impl ObjectStore for DurableLocalFileSystem {
         let inner = self.inner.clone();
         let from = from.clone();
         let to = to.clone();
-        run_async_fenced(&self.fence, async move {
+        block_on_guarded(&self.fence, move || async move {
             inner.rename_opts(&from, &to, options).await
         })
         .await
@@ -354,6 +339,13 @@ impl CloseFence {
         while state.in_flight > 0 {
             state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
     }
 }
 
@@ -423,26 +415,53 @@ async fn run_blocking_guarded<T: Send + 'static>(
     .await
 }
 
-async fn run_async_fenced<T: Send + 'static>(
+async fn block_on_guarded<T, F, Fut>(fence: &Arc<CloseFence>, work: F) -> ObjResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ObjResult<T>>,
+{
+    run_blocking_guarded(fence, move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(io_error)?
+            .block_on(work())
+    })
+    .await
+}
+
+fn reject_if_closed_stream<T: Send + 'static>(
     fence: &Arc<CloseFence>,
-    fut: impl std::future::Future<Output = ObjResult<T>> + Send + 'static,
-) -> ObjResult<T> {
-    let guard = fence.enter()?;
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle
-            .spawn(async move {
-                let _guard = guard;
-                fut.await
-            })
-            .await
-            .map_err(|err| ObjError::Generic {
-                store: STORE_NAME,
-                source: Box::new(err),
-            })?,
-        Err(_) => {
-            let result = fut.await;
-            drop(guard);
-            result
+    inner: BoxStream<'static, ObjResult<T>>,
+) -> BoxStream<'static, ObjResult<T>> {
+    if fence.is_closed() {
+        return futures::stream::once(async { Err(closed_error()) }).boxed();
+    }
+    let fence = Arc::clone(fence);
+    inner
+        .map(move |item| {
+            if fence.is_closed() {
+                Err(closed_error())
+            } else {
+                item
+            }
+        })
+        .boxed()
+}
+
+struct StagedPath(Option<PathBuf>);
+
+impl StagedPath {
+    fn disarm(mut self) -> PathBuf {
+        self.0.take().expect("staged path")
+    }
+}
+
+impl Drop for StagedPath {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -464,9 +483,10 @@ fn durable_put(
     payload: PutPayload,
     mode: PutMode,
     hook: Option<Hook>,
+    root: &Path,
 ) -> ObjResult<PutResult> {
-    ensure_durable_parents(dest)?;
-    let (mut file, staging_path) = new_staged_upload(dest)?;
+    ensure_durable_parents(dest, root)?;
+    let (mut file, staging_path) = new_staged_upload(dest, root)?;
     let result = (|| {
         payload
             .iter()
@@ -498,9 +518,7 @@ fn durable_put(
             },
             PutMode::Update(_) => unreachable!(),
         }
-        if let Some(parent) = dest.parent() {
-            fsync_dir(parent)?;
-        }
+        fsync_ancestors_through(dest.parent().unwrap_or_else(|| Path::new(".")), root)?;
         Ok(PutResult {
             e_tag,
             version: None,
@@ -512,25 +530,32 @@ fn durable_put(
     result
 }
 
-fn ensure_durable_parents(file_path: &Path) -> ObjResult<()> {
-    match file_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => ensure_durable_dir(parent),
-        _ => Ok(()),
-    }
+fn ensure_durable_parents(file_path: &Path, root: &Path) -> ObjResult<()> {
+    let parent = match file_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    ensure_durable_dir(parent)?;
+    fsync_ancestors_through(parent, root)
 }
 
 /// Create `dir` and any missing ancestors, then fsync each parent so the
 /// directory entry is durable. If a directory already exists (including when
-/// another writer just created it), still fsync its parent.
+/// another writer just created it), still fsync its parent. After creation,
+/// fsync from `dir` up through the first pre-existing ancestor.
 fn ensure_durable_dir(dir: &Path) -> ObjResult<()> {
     let mut missing = Vec::new();
     let mut current = Some(dir);
+    let mut existing_ancestor: Option<PathBuf> = None;
     while let Some(path) = current {
         if path.as_os_str().is_empty() {
             break;
         }
         match std::fs::metadata(path) {
-            Ok(meta) if meta.is_dir() => break,
+            Ok(meta) if meta.is_dir() => {
+                existing_ancestor = Some(path.to_path_buf());
+                break;
+            }
             Ok(_) => {
                 return Err(io_error(io::Error::new(
                     ErrorKind::AlreadyExists,
@@ -544,14 +569,43 @@ fn ensure_durable_dir(dir: &Path) -> ObjResult<()> {
             Err(err) => return Err(io_error(err)),
         }
     }
-    if missing.is_empty() {
-        return fsync_parent(dir);
-    }
     for path in missing.iter().rev() {
         match std::fs::create_dir(path) {
             Ok(()) => fsync_parent(path)?,
             Err(err) if err.kind() == ErrorKind::AlreadyExists => fsync_parent(path)?,
             Err(err) => return Err(io_error(err)),
+        }
+    }
+    let stop = existing_ancestor.unwrap_or_else(|| PathBuf::from("."));
+    fsync_ancestors_through(dir, &stop)
+}
+
+/// fsync `start` and every ancestor through `root` (inclusive), so directory
+/// entries created by a concurrent writer are also persisted.
+fn fsync_ancestors_through(start: &Path, root: &Path) -> ObjResult<()> {
+    let mut current = if start.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        start.to_path_buf()
+    };
+    let root = if root.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        root.to_path_buf()
+    };
+    loop {
+        fsync_dir(&current)?;
+        if current == root {
+            break;
+        }
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent.to_path_buf(),
+            _ => {
+                if root == Path::new(".") {
+                    fsync_dir(Path::new("."))?;
+                }
+                break;
+            }
         }
     }
     Ok(())
@@ -560,11 +614,11 @@ fn ensure_durable_dir(dir: &Path) -> ObjResult<()> {
 fn fsync_parent(path: &Path) -> ObjResult<()> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => fsync_dir(parent),
-        _ => Ok(()),
+        _ => fsync_dir(Path::new(".")),
     }
 }
 
-fn new_staged_upload(base: &Path) -> ObjResult<(File, PathBuf)> {
+fn new_staged_upload(base: &Path, root: &Path) -> ObjResult<(File, PathBuf)> {
     let mut suffix = 1;
     loop {
         let path = staged_upload_path(base, suffix);
@@ -576,7 +630,7 @@ fn new_staged_upload(base: &Path) -> ObjResult<(File, PathBuf)> {
         {
             Ok(file) => return Ok((file, path)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => suffix += 1,
-            Err(err) if err.kind() == ErrorKind::NotFound => ensure_durable_parents(&path)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => ensure_durable_parents(&path, root)?,
             Err(err) => return Err(io_error(err)),
         }
     }
@@ -627,6 +681,7 @@ fn get_inode(_metadata: &std::fs::Metadata) -> u64 {
 #[derive(Debug)]
 struct UploadState {
     dest: PathBuf,
+    root: PathBuf,
     file: Mutex<File>,
 }
 
@@ -670,17 +725,18 @@ impl MultipartUpload for DurableUpload {
     }
 
     async fn complete(&mut self) -> ObjResult<PutResult> {
+        // Transfer the upload's existing occupancy. Do not call enter(): close()
+        // may already have set `closed` and be waiting for this upload.
+        let io_guard = self.guard.take().ok_or(ObjError::Generic {
+            store: STORE_NAME,
+            source: Box::new(io::Error::other("upload aborted")),
+        })?;
         let src = self.src.take().ok_or(ObjError::Generic {
             store: STORE_NAME,
             source: Box::new(io::Error::other("upload aborted")),
         })?;
         let state = Arc::clone(&self.state);
         let hook = self.hook.clone();
-        let fence = Arc::clone(&self.fence);
-        // Take the I/O guard first so close() cannot sneak through the gap
-        // between releasing the upload occupancy and starting the job.
-        let io_guard = fence.enter()?;
-        drop(self.guard.take());
         run_blocking(move || {
             let _io_guard = io_guard;
             let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -691,9 +747,10 @@ impl MultipartUpload for DurableUpload {
                 hook();
             }
             std::fs::rename(&src, &state.dest).map_err(io_error)?;
-            if let Some(parent) = state.dest.parent() {
-                fsync_dir(parent)?;
-            }
+            fsync_ancestors_through(
+                state.dest.parent().unwrap_or_else(|| Path::new(".")),
+                &state.root,
+            )?;
             Ok(PutResult {
                 e_tag: Some(get_etag(&metadata)),
                 version: None,
@@ -703,13 +760,14 @@ impl MultipartUpload for DurableUpload {
     }
 
     async fn abort(&mut self) -> ObjResult<()> {
+        let io_guard = self.guard.take().ok_or(ObjError::Generic {
+            store: STORE_NAME,
+            source: Box::new(io::Error::other("upload aborted")),
+        })?;
         let src = self.src.take().ok_or(ObjError::Generic {
             store: STORE_NAME,
             source: Box::new(io::Error::other("upload aborted")),
         })?;
-        let fence = Arc::clone(&self.fence);
-        let io_guard = fence.enter()?;
-        drop(self.guard.take());
         run_blocking(move || {
             let _io_guard = io_guard;
             std::fs::remove_file(&src).map_err(io_error)?;

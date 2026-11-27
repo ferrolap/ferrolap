@@ -359,6 +359,33 @@ async fn close_waits_for_cancelled_put() {
     close.join().expect("close thread");
 }
 
+#[tokio::test]
+async fn complete_finishes_after_close_starts() {
+    maybe_run_kill_helper();
+    let dir = ScratchDir::new("mp-close");
+    let store = DurableLocalFileSystem::open(dir.path()).unwrap();
+    let path = ObjectPath::from("mp.bin");
+    let mut upload = store.put_multipart(&path).await.unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"payload"))
+        .await
+        .unwrap();
+
+    let closer = store.clone();
+    let close = std::thread::spawn(move || closer.close());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !close.is_finished(),
+        "close must wait for the in-flight multipart upload"
+    );
+    upload.complete().await.unwrap();
+    close.join().expect("close thread");
+
+    let reopened = DurableLocalFileSystem::open(dir.path()).unwrap();
+    let got = reopened.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(&got[..], b"payload");
+}
+
 fn maybe_run_kill_helper() {
     let Ok(root) = std::env::var("FERROLAP_Q3_KILL_ROOT") else {
         return;
