@@ -1,0 +1,10 @@
+statement ok
+CREATE DATABASE SubstringFn
+
+statement ok
+USE SubstringFn
+
+query TTT
+SELECT SUBSTRING('138765' FROM 1 FOR 2), substring('abcd' from 2 for 2), SUBSTRING('ab' FROM 1 FOR 2)
+----
+13 bc ab

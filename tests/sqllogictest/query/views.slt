@@ -1,0 +1,65 @@
+statement ok
+CREATE DATABASE ViewQuery
+
+statement ok
+USE ViewQuery
+
+statement ok
+CREATE TABLE Items (Vendor INT, Amount INT)
+
+statement count 3
+INSERT INTO Items VALUES (10, 4), (10, 6), (20, 3)
+
+statement ok
+CREATE VIEW Receipts (VendorNo, Total) AS SELECT Vendor, SUM(Amount) FROM Items GROUP BY Vendor
+
+query II
+SELECT VendorNo, Total FROM Receipts ORDER BY VendorNo
+----
+10 10
+20 3
+
+statement ok
+DROP VIEW Receipts
+
+# Unqualified names in a view resolve in the view's own database, even when the
+# caller has selected another database that has a same-named table.
+statement ok
+CREATE DATABASE ViewOther
+
+statement ok
+CREATE TABLE ViewOther.Items (Vendor INT, Amount INT)
+
+statement count 1
+INSERT INTO ViewOther.Items VALUES (99, 1000)
+
+statement ok
+CREATE VIEW Totals AS SELECT SUM(Amount) AS Total FROM Items
+
+statement ok
+CREATE VIEW Nested AS SELECT Total + 1 AS Next FROM Totals
+
+statement ok
+USE ViewOther
+
+query I
+SELECT Total FROM ViewQuery.Totals
+----
+13
+
+query I
+SELECT Next FROM ViewQuery.Nested
+----
+14
+
+# Definitions are validated before they are published.
+statement error (?i)nosuchtable
+CREATE VIEW ViewQuery.Broken AS SELECT * FROM NoSuchTable
+
+statement error (?i)recursive
+CREATE OR REPLACE VIEW ViewQuery.Totals AS SELECT * FROM ViewQuery.Nested
+
+query I
+SELECT Total FROM ViewQuery.Totals
+----
+13
