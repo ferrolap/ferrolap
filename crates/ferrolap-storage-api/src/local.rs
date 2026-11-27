@@ -15,11 +15,13 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{BoxStream, Stream, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as StorePath;
 use object_store::{
@@ -433,21 +435,21 @@ where
 
 fn reject_if_closed_stream<T: Send + 'static>(
     fence: &Arc<CloseFence>,
-    inner: BoxStream<'static, ObjResult<T>>,
+    mut inner: BoxStream<'static, ObjResult<T>>,
 ) -> BoxStream<'static, ObjResult<T>> {
-    if fence.is_closed() {
-        return futures::stream::once(async { Err(closed_error()) }).boxed();
-    }
     let fence = Arc::clone(fence);
-    inner
-        .map(move |item| {
-            if fence.is_closed() {
-                Err(closed_error())
-            } else {
-                item
+    let mut emitted_closed = false;
+    futures::stream::poll_fn(move |cx| {
+        if fence.is_closed() {
+            if emitted_closed {
+                return Poll::Ready(None);
             }
-        })
-        .boxed()
+            emitted_closed = true;
+            return Poll::Ready(Some(Err(closed_error())));
+        }
+        Pin::new(&mut inner).poll_next(cx)
+    })
+    .boxed()
 }
 
 struct StagedPath(Option<PathBuf>);
@@ -575,6 +577,12 @@ fn ensure_durable_dir(dir: &Path) -> ObjResult<()> {
             Err(err) if err.kind() == ErrorKind::AlreadyExists => fsync_parent(path)?,
             Err(err) => return Err(io_error(err)),
         }
+    }
+    // The first pre-existing ancestor may itself have been created by a
+    // concurrent opener that has not yet fsynced the parent dirent (for
+    // example `open` seeing a store root that another process just mkdir'd).
+    if let Some(existing) = existing_ancestor.as_ref() {
+        fsync_parent(existing)?;
     }
     let stop = existing_ancestor.unwrap_or_else(|| PathBuf::from("."));
     fsync_ancestors_through(dir, &stop)

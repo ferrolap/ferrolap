@@ -373,17 +373,56 @@ async fn complete_finishes_after_close_starts() {
 
     let closer = store.clone();
     let close = std::thread::spawn(move || closer.close());
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        !close.is_finished(),
-        "close must wait for the in-flight multipart upload"
-    );
+    let started = SystemTime::now();
+    loop {
+        assert!(
+            !close.is_finished(),
+            "close must wait for the in-flight multipart upload"
+        );
+        let err = match store.head(&path).await {
+            Err(err) => err,
+            Ok(_) => panic!("object should not be visible before complete"),
+        };
+        if err.to_string().contains("closed") {
+            break;
+        }
+        assert!(
+            started.elapsed().unwrap() < Duration::from_secs(10),
+            "close did not start rejecting later operations, last error: {err}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     upload.complete().await.unwrap();
     close.join().expect("close thread");
 
     let reopened = DurableLocalFileSystem::open(dir.path()).unwrap();
     let got = reopened.get(&path).await.unwrap().bytes().await.unwrap();
     assert_eq!(&got[..], b"payload");
+}
+
+#[tokio::test]
+async fn list_stream_stops_after_close_without_walking() {
+    maybe_run_kill_helper();
+    let dir = ScratchDir::new("list-close");
+    let store = DurableLocalFileSystem::open(dir.path()).unwrap();
+    store
+        .put(
+            &ObjectPath::from("visible.bin"),
+            Bytes::from_static(b"ok").into(),
+        )
+        .await
+        .unwrap();
+    let mut stream = store.list(None);
+    store.close();
+    let err = stream.next().await.expect("one closed error").unwrap_err();
+    assert!(
+        err.to_string().contains("closed"),
+        "list opened before close must fail, got {err}"
+    );
+    assert!(
+        stream.next().await.is_none(),
+        "the list stream must end after a single closed error"
+    );
 }
 
 fn maybe_run_kill_helper() {
