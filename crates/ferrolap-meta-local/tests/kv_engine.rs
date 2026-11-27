@@ -1,19 +1,18 @@
 //! KvEngine / MetaStore tests for the redb backend (M3 P2).
 //!
 //! These tests drive the public `RedbMetaStore` API. The reusable cases come
-//! from `ferrolap_catalog::conformance` (G7/G8 lease and watch cases are
-//! deferred to P3). Persistence across close/reopen is a minimal G5 check;
-//! the full kill -9 suite is P5.
+//! from `ferrolap_catalog::conformance`, including G7/G8 lease and watch.
+//! Persistence across close/reopen is a minimal G5 check; the full kill -9
+//! suite is P5.
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ferrolap_catalog::conformance;
 use ferrolap_catalog::{
-    BatchOutcome, IdSequence, LeaseId, MetaError, MetaKey, MetaLimits, MetaOp, MetaStore,
-    ReadOptions,
+    BatchOutcome, IdSequence, MetaKey, MetaLimits, MetaOp, MetaStore, ReadOptions,
 };
 use ferrolap_meta_local::{COMMIT_DURABILITY, RedbMetaStore};
 
@@ -213,83 +212,45 @@ async fn applied_batch_and_next_id_survive_reopen() {
 }
 
 #[tokio::test]
-async fn leases_and_watch_remain_unsupported_in_p2() {
-    let dir = ScratchDir::new("deferred");
-    let store = open(&dir);
-    for (op, result) in [
-        (
-            "lease_grant",
-            store
-                .lease_grant(Duration::from_secs(1))
-                .await
-                .err()
-                .map(|err| format!("{err:?}")),
-        ),
-        (
-            "lease_keep_alive",
-            store
-                .lease_keep_alive(LeaseId(1))
-                .await
-                .err()
-                .map(|err| format!("{err:?}")),
-        ),
-        (
-            "lease_revoke",
-            store
-                .lease_revoke(LeaseId(1))
-                .await
-                .err()
-                .map(|err| format!("{err:?}")),
-        ),
-        (
-            "watch",
-            store
-                .watch(
-                    ferrolap_catalog::KeyRange::prefix(b"p2/"),
-                    ferrolap_catalog::WatchStart::Now,
-                )
-                .await
-                .err()
-                .map(|err| format!("{err:?}")),
-        ),
-    ] {
-        let message = result.expect(op);
-        assert!(
-            message.contains("Unsupported") || message.to_ascii_lowercase().contains("unsupported"),
-            "{op} must stay unsupported in P2, got {message}"
-        );
-    }
+async fn lease_grant_keep_alive_revoke() {
+    let dir = ScratchDir::new("lease");
+    conformance::lease_grant_keep_alive_revoke(open_arc(&dir).as_ref()).await;
 }
 
-#[tokio::test]
-async fn put_leased_is_unsupported_and_does_not_apply_the_batch() {
-    let dir = ScratchDir::new("put-leased");
-    let store = open(&dir);
-    let key = MetaKey::new("p2/put-leased");
-    let err = store
-        .write_batch(vec![
-            MetaOp::Put {
-                key: key.clone(),
-                value: Bytes::from_static(b"should-not-land"),
-            },
-            MetaOp::PutLeased {
-                key: MetaKey::new("p2/leased"),
-                value: Bytes::from_static(b"v"),
-                lease: LeaseId(1),
-            },
-        ])
-        .await
-        .expect_err("PutLeased is P3");
-    assert!(
-        matches!(err, MetaError::Unsupported(_)),
-        "PutLeased must be unsupported in P2, got {err:?}"
-    );
-    assert_eq!(
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_now_delivers_later_events_in_revision_order() {
+    let dir = ScratchDir::new("watch-now");
+    conformance::watch_now_delivers_later_events_in_revision_order(open_arc(&dir).as_ref()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_initial_snapshot_then_live() {
+    let dir = ScratchDir::new("watch-snap");
+    conformance::watch_initial_snapshot_then_live(open_arc(&dir).as_ref()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_from_revision_replays_history() {
+    let dir = ScratchDir::new("watch-hist");
+    conformance::watch_from_revision_replays_history(open_arc(&dir).as_ref()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_conflicting_batch_emits_no_events() {
+    let dir = ScratchDir::new("watch-quiet");
+    conformance::watch_conflicting_batch_emits_no_events(open_arc(&dir).as_ref()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redb_conformance_run_all() {
+    // Keep scratch directories alive until every case has finished; run_all
+    // drops each store after the case, but the temp files must outlive that.
+    let dirs = Mutex::new(Vec::new());
+    conformance::run_all(|| {
+        let dir = ScratchDir::new("run-all");
+        let store = open_arc(&dir);
+        dirs.lock().expect("scratch dir list").push(dir);
         store
-            .get(key.as_slice(), ReadOptions::default())
-            .await
-            .expect("get after rejected leased batch"),
-        None,
-        "a batch that contains PutLeased must not apply any writes"
-    );
+    })
+    .await;
 }
