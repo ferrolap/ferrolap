@@ -100,6 +100,20 @@ impl Background {
             let _ = thread.join();
         }
     }
+
+    /// 拒绝后续 spawn 并通知后台运行时退出，但不 join 工作线程。
+    ///
+    /// 供 `Server` 的 Drop 兜底使用：不在析构路径上做阻塞等待。
+    pub(crate) fn close_nowait(&self) {
+        let state = std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            State::Closed,
+        );
+        if let State::Running { stop, thread, .. } = state {
+            let _ = stop.send(());
+            drop(thread);
+        }
+    }
 }
 
 fn run(started: std::sync::mpsc::Sender<Result<Handle>>, stopped: oneshot::Receiver<()>) {

@@ -335,6 +335,15 @@ impl Engine {
         self.cleanup.drain();
     }
 
+    /// 非阻塞地拒绝新的后台任务和清理提交，不 join 工作线程。
+    ///
+    /// 供 `Server` 的 Drop 兜底使用：在取消会话之前先封住新写入入口，
+    /// 避免 abort 被送进仍在运行的清理线程。
+    pub fn fence_background_work(&self) {
+        self.cleanup.close_nowait();
+        self.background.close_nowait();
+    }
+
     /// 取消全部协议会话并对每个会话调用关闭逻辑（与 M5 Q12 的 `close_session` 相同）。
     ///
     /// 先拒绝新的协议会话，再取消在途语句的 `CancellationToken`。可重复调用。
@@ -456,11 +465,23 @@ impl Engine {
     /// Open a trusted process-local session. Dropping it removes it from the process list.
     pub fn open_embedded_session(&self) -> EmbeddedSession<'_> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.sessions.lock().unwrap().insert(id, String::new());
+        let state = Arc::new(SessionState::new(id, String::new(), None));
+        let mut sessions = self.sessions.lock().unwrap();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            state.cancel.cancel();
+            drop(sessions);
+            return EmbeddedSession {
+                engine: self,
+                id,
+                state,
+                owns_registration: false,
+            };
+        }
+        sessions.insert(id, String::new());
         EmbeddedSession {
             engine: self,
             id,
-            state: Arc::new(SessionState::new(id, String::new(), None)),
+            state,
             owns_registration: true,
         }
     }
@@ -492,6 +513,9 @@ impl Engine {
         admission: Admission,
         run: impl FnOnce(QueryContext) -> F,
     ) -> Result<T> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
         let _load_permit = match admission {
             Admission::Values | Admission::InsertSelect => {
                 Some(self.load_slots.try_acquire().map_err(|_| {
@@ -1002,6 +1026,9 @@ impl QueryBackend for Engine {
         // change under both locks so close_session cannot interleave.
         let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
         let mut sessions = self.sessions.lock().unwrap();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
         protocol_sessions.insert(id, state);
         sessions.insert(id, user);
         Ok(SessionHandle { id })

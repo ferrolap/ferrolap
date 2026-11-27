@@ -22,8 +22,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
 use ferrolap_catalog::MetaStore;
@@ -59,7 +58,75 @@ pub struct Server {
     store_close: Mutex<Option<Arc<dyn ObjectStoreClose>>>,
     mysql: Mutex<Option<MysqlServer>>,
     data_dir_lock: Mutex<Option<DataDirLock>>,
-    closed: AtomicBool,
+    close: CloseGate,
+}
+
+/// 协调显式关闭与监听挂载：并发 `close()` 会等到第一次关闭完成；
+/// 关闭开始后不再接受新的 `attach_mysql`。
+struct CloseGate {
+    state: Mutex<CloseState>,
+    cv: Condvar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseState {
+    Open,
+    Closing,
+    Closed,
+}
+
+impl CloseGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CloseState::Open),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// 若已关闭返回 `Already`；若正在关闭则等待完成后返回 `Already`；
+    /// 否则把状态置为正在关闭并返回 `First`。
+    fn begin(&self) -> CloseTurn {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match *state {
+                CloseState::Closed => return CloseTurn::Already,
+                CloseState::Closing => {
+                    state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+                CloseState::Open => {
+                    *state = CloseState::Closing;
+                    return CloseTurn::First;
+                }
+            }
+        }
+    }
+
+    fn finish(&self) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = CloseState::Closed;
+        self.cv.notify_all();
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            CloseState::Closed
+        )
+    }
+
+    /// Drop 时若另一线程正在 `close()`，等到它完成（这次等待属于显式关闭，
+    /// 不是兜底路径上的阻塞 I/O）。
+    fn wait_if_closing(&self) -> CloseState {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while *state == CloseState::Closing {
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        *state
+    }
+}
+
+enum CloseTurn {
+    First,
+    Already,
 }
 
 fn take_mutex<T>(mutex: &Mutex<Option<T>>) -> Option<T> {
@@ -77,13 +144,21 @@ impl Deref for Server {
 }
 
 impl Server {
-    /// 按定案顺序显式关闭。可重复调用。
+    /// 按定案顺序显式关闭。可重复调用；并发调用会等到第一次关闭完成。
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        if matches!(self.close.begin(), CloseTurn::Already) {
             return;
         }
         if let Some(mysql) = take_mutex(&self.mysql) {
-            let _ = block_on_detached(async move { mysql.shutdown().await });
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // 当前线程已绑定 tokio 运行时（通常就是监听所在运行时）。
+                // 在这里同步等待 accept 任务汇合，会与该运行时互相等待。
+                // 先发出停止接受的信号；会话取消由下面的 close_all_sessions 负责。
+                // 同步 close 是否改为异步入口，或给监听单独运行时，需架构师决定。
+                drop(mysql);
+            } else {
+                let _ = block_on_detached(async move { mysql.shutdown().await });
+            }
         }
         self.engine
             .as_deref()
@@ -97,29 +172,47 @@ impl Server {
             metadata.close();
         }
         drop(take_mutex(&self.data_dir_lock));
+        self.close.finish();
     }
 
     /// 把已经在听的 MySQL 前端交给本服务器；[`Self::close`] 时先停止接受连接。
+    /// 关闭开始后再次调用会被忽略，传入的监听器会收到停止信号。
     pub fn attach_mysql(&self, server: MysqlServer) {
+        let _gate = self
+            .close
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*_gate, CloseState::Open) {
+            drop(server);
+            return;
+        }
         *self.mysql.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
     }
 
-    /// 是否已经完成显式关闭。
+    /// 是否已经完成显式关闭（`LOCK` 已释放）。
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        self.close.is_closed()
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if self.closed.load(Ordering::SeqCst) {
-            // 显式 close 已经 join 后台任务并释放 LOCK，这里只回收引擎本身。
-            // shut_down 幂等，此时应立即返回。
-            drop(self.engine.take());
-            return;
+        match self.close.wait_if_closing() {
+            CloseState::Closed => {
+                // 显式 close 已经 join 后台任务并释放 LOCK，这里只回收引擎本身。
+                // shut_down 幂等，此时应立即返回。
+                drop(self.engine.take());
+                return;
+            }
+            CloseState::Closing => unreachable!("wait_if_closing 只在 Open 或 Closed 时返回"),
+            CloseState::Open => {}
         }
-        // 兜底：取消在途会话并请求监听退出，但不做阻塞 I/O，不释放 LOCK。
+        // 兜底：先非阻塞地封住新的后台任务与清理提交，再取消在途会话，
+        // 避免 abort 被送进仍在运行的清理线程而产生新的元数据写入。
+        // 不做阻塞 I/O，不释放 LOCK。
         if let Some(engine) = self.engine.as_ref() {
+            engine.fence_background_work();
             engine.close_all_sessions();
         }
         drop(take_mutex(&self.mysql));
@@ -183,7 +276,7 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
                 store_close: Mutex::new(None),
                 mysql: Mutex::new(None),
                 data_dir_lock: Mutex::new(None),
-                closed: AtomicBool::new(false),
+                close: CloseGate::new(),
             }))
         }
         Some(path) => {
@@ -278,7 +371,7 @@ fn assemble_persistent(
         store_close: Mutex::new(Some(binding.close)),
         mysql: Mutex::new(None),
         data_dir_lock: Mutex::new(Some(lock)),
-        closed: AtomicBool::new(false),
+        close: CloseGate::new(),
     }))
 }
 

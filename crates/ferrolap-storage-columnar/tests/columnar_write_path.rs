@@ -520,6 +520,27 @@ async fn reader_uses_write_options_recorded_in_the_segment_footer() {
 }
 
 #[tokio::test]
+async fn invalid_zstd_level_is_resolved_before_writing_the_footer() {
+    let table = wide_table(42, BucketScheme::Random { buckets: 1 });
+    let options = ColumnarWriteOptions::builder().zstd_level(99);
+    let harness = Harness::new(table.clone(), options).await;
+    let pending = harness.write(1, vec![wide_batch(&table, &[1])], None).await;
+    let manifest = harness.manifest(&pending).await;
+    let bytes = harness.get(&manifest.files[0].path).await;
+    let reader = SerializedFileReader::new(bytes).unwrap();
+    let kv = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap();
+    let recorded = ColumnarWriteOptions::from_segment_footer(kv).unwrap();
+    assert_eq!(
+        recorded.zstd_level, 3,
+        "footer must record the level actually used"
+    );
+}
+
+#[tokio::test]
 async fn file_and_manifest_statistics_with_ndv_sketches() {
     let table = wide_table(5, BucketScheme::Random { buckets: 2 });
     let harness = Harness::new(table.clone(), ColumnarWriteOptions::default()).await;

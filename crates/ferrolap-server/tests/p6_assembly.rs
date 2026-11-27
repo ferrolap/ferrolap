@@ -153,6 +153,20 @@ fn close_is_idempotent_and_releases_the_lock() {
     let _server = ferrolap_server::run_with(Some(&path)).unwrap();
 }
 
+#[test]
+fn concurrent_close_waits_and_releases_the_lock() {
+    let dir = scratch("close-concurrent");
+    let path = write_config(&dir);
+    let server = ferrolap_server::run_with(Some(&path)).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.close());
+        scope.spawn(|| server.close());
+    });
+    assert!(server.is_closed());
+    drop(server);
+    let _server = ferrolap_server::run_with(Some(&path)).unwrap();
+}
+
 #[tokio::test]
 async fn catalog_survives_restart_on_the_same_data_dir() {
     let dir = scratch("restart");

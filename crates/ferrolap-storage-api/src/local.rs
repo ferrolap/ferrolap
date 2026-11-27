@@ -6,12 +6,10 @@
 //! `sync_all` on the file, `rename` or `hard_link`, then `sync_all` on the
 //! parent directory (and on the parents of any directories this write created).
 //!
-//! [`DurableLocalFileSystem::close`] is the object-store-side close fence. It
-//! waits for in-flight operations and then rejects later ones. It does not
-//! depend on the caller's runtime. This is the counterpart of the MetaStore
-//! fence; it does not replace that fence. `Server::close` calls this before
-//! releasing `<data_dir>/LOCK`. The `Server` Drop path does not call `close`
-//! (no blocking I/O in the fallback).
+//! [`DurableLocalFileSystem::close`] 是对象存储侧的关闭栅栏：等待在途操作
+//! 结束后拒绝后续操作，且不依赖调用方运行时。这是 MetaStore 栅栏的对应物，
+//! 并不取代它。`Server::close` 在释放 `<data_dir>/LOCK` 之前调用它；
+//! `Server` 的 Drop 兜底路径不调用 `close`（不做阻塞 I/O）。
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};

@@ -15,8 +15,9 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use futures::FutureExt;
@@ -26,8 +27,19 @@ type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// A queued job, or `None` to close the queue.
 type Message = Option<Job>;
 
-#[derive(Default)]
-pub(crate) struct Cleanup(Mutex<State>);
+pub(crate) struct Cleanup {
+    state: Mutex<State>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Default for Cleanup {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::Idle),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
 
 #[derive(Default)]
 enum State {
@@ -42,15 +54,34 @@ enum State {
 
 /// Queue handle held by open persistent transactions.
 #[derive(Clone)]
-pub(crate) struct CleanupSender(Option<mpsc::Sender<Message>>);
+pub(crate) struct CleanupSender {
+    sender: Option<mpsc::Sender<Message>>,
+    closed: Arc<AtomicBool>,
+}
 
 impl Cleanup {
     /// Return a queue handle, starting the worker on first use.
     pub(crate) fn sender(&self) -> CleanupSender {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.load(Ordering::SeqCst) {
+            return CleanupSender {
+                sender: None,
+                closed: Arc::clone(&self.closed),
+            };
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match &*state {
-            State::Running { sender, .. } => return CleanupSender(Some(sender.clone())),
-            State::Closed => return CleanupSender(None),
+            State::Running { sender, .. } => {
+                return CleanupSender {
+                    sender: Some(sender.clone()),
+                    closed: Arc::clone(&self.closed),
+                };
+            }
+            State::Closed => {
+                return CleanupSender {
+                    sender: None,
+                    closed: Arc::clone(&self.closed),
+                };
+            }
             State::Idle => {}
         }
         let (sender, receiver) = mpsc::channel::<Message>();
@@ -63,17 +94,24 @@ impl Cleanup {
                     sender: sender.clone(),
                     thread,
                 };
-                CleanupSender(Some(sender))
+                CleanupSender {
+                    sender: Some(sender),
+                    closed: Arc::clone(&self.closed),
+                }
             }
             // Without a worker, cleanup is left to startup recovery.
-            Err(_) => CleanupSender(None),
+            Err(_) => CleanupSender {
+                sender: None,
+                closed: Arc::clone(&self.closed),
+            },
         }
     }
 
-    /// Close the queue and wait for the jobs queued before the close.
+    /// 关闭队列并等待此前已入队的任务结束。
     pub(crate) fn drain(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         let state = std::mem::replace(
-            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut *self.state.lock().unwrap_or_else(PoisonError::into_inner),
             State::Closed,
         );
         if let State::Running { sender, thread } = state {
@@ -82,13 +120,33 @@ impl Cleanup {
             let _ = thread.join();
         }
     }
+
+    /// 拒绝新的清理提交并通知工作线程停取新任务，但不 join。
+    ///
+    /// 供 [`crate::Engine`] 在 `Server` 的 Drop 兜底路径上调用：取消会话前
+    /// 先封住队列，避免 abort 被送进仍在运行的清理线程而产生新写入。
+    pub(crate) fn close_nowait(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let state = std::mem::replace(
+            &mut *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            State::Closed,
+        );
+        if let State::Running { sender, thread } = state {
+            let _ = sender.send(None);
+            drop(sender);
+            drop(thread);
+        }
+    }
 }
 
 impl CleanupSender {
     /// Queue a cleanup job without blocking the caller. After the queue closes
     /// the job is dropped and left to startup recovery.
     pub(crate) fn submit(&self, job: impl Future<Output = ()> + Send + 'static) {
-        if let Some(sender) = &self.0 {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(sender) = &self.sender {
             let _ = sender.send(Some(Box::pin(job)));
         }
     }

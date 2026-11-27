@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -40,8 +41,9 @@ impl ObjectStoreClose for NoopStoreClose {
 
 /// 给任意 [`ObjectStore`] 加上与本地后端同类的关闭栅栏。
 ///
-/// 栅栏占用记在本次操作的 future（或 multipart 上传）上：`close` 会等待这些
-/// future 结束，包括测试里同步堵住的 `put`。
+/// 写入类操作在独立线程上跑到结束：调用方取消请求后，底层写入和栅栏占用
+/// 仍会保留到完成，`close` 会等到这些在途操作结束。读取类操作的栅栏占用
+/// 仍随本次 future 的寿命；multipart 上传的占用跟上传对象绑定。
 #[derive(Clone)]
 pub struct FencedObjectStore {
     inner: Arc<dyn ObjectStore>,
@@ -54,6 +56,46 @@ impl FencedObjectStore {
         Arc::new(Self {
             inner,
             fence: Arc::new(CloseFence::new()),
+        })
+    }
+}
+
+impl FencedObjectStore {
+    /// 在独立线程上执行写入，调用方取消也不会丢掉栅栏占用。
+    async fn run_write<T, F>(&self, fut: F) -> ObjResult<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = ObjResult<T>> + Send + 'static,
+    {
+        let guard = self.fence.enter()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawned = thread::Builder::new()
+            .name("ferrolap-object-op".to_owned())
+            .spawn(move || {
+                let result = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(fut),
+                    Err(err) => Err(object_store::Error::Generic {
+                        store: "FencedObjectStore",
+                        source: Box::new(err),
+                    }),
+                };
+                drop(guard);
+                let _ = tx.send(result);
+            });
+        if let Err(err) = spawned {
+            return Err(object_store::Error::Generic {
+                store: "FencedObjectStore",
+                source: Box::new(err),
+            });
+        }
+        rx.await.unwrap_or_else(|_| {
+            Err(object_store::Error::Generic {
+                store: "FencedObjectStore",
+                source: Box::new(ClosedError),
+            })
         })
     }
 }
@@ -86,8 +128,10 @@ impl ObjectStore for FencedObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> ObjResult<PutResult> {
-        let _guard = self.fence.enter()?;
-        self.inner.put_opts(location, payload, opts).await
+        let inner = Arc::clone(&self.inner);
+        let location = location.clone();
+        self.run_write(async move { inner.put_opts(&location, payload, opts).await })
+            .await
     }
 
     async fn put_multipart_opts(
@@ -121,11 +165,13 @@ impl ObjectStore for FencedObjectStore {
         &self,
         locations: BoxStream<'static, ObjResult<StorePath>>,
     ) -> BoxStream<'static, ObjResult<StorePath>> {
-        let inner = Arc::clone(&self.inner);
-        let fence = Arc::clone(&self.fence);
+        let this = self.clone();
+        let inner = Arc::clone(&this.inner);
         let collected = async move {
-            let _guard = fence.enter()?;
-            inner.delete_stream(locations).try_collect::<Vec<_>>().await
+            this.run_write(
+                async move { inner.delete_stream(locations).try_collect::<Vec<_>>().await },
+            )
+            .await
         };
         futures::stream::once(collected)
             .map(|result| match result {
@@ -159,8 +205,11 @@ impl ObjectStore for FencedObjectStore {
         to: &StorePath,
         options: CopyOptions,
     ) -> ObjResult<()> {
-        let _guard = self.fence.enter()?;
-        self.inner.copy_opts(from, to, options).await
+        let inner = Arc::clone(&self.inner);
+        let from = from.clone();
+        let to = to.clone();
+        self.run_write(async move { inner.copy_opts(&from, &to, options).await })
+            .await
     }
 
     async fn rename_opts(
@@ -169,8 +218,11 @@ impl ObjectStore for FencedObjectStore {
         to: &StorePath,
         options: RenameOptions,
     ) -> ObjResult<()> {
-        let _guard = self.fence.enter()?;
-        self.inner.rename_opts(from, to, options).await
+        let inner = Arc::clone(&self.inner);
+        let from = from.clone();
+        let to = to.clone();
+        self.run_write(async move { inner.rename_opts(&from, &to, options).await })
+            .await
     }
 }
 
@@ -311,6 +363,9 @@ pub fn bind_object_store(store: Arc<dyn ObjectStore>) -> ObjectStoreBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use object_store::memory::InMemory;
     use object_store::{ObjectStoreExt, path::Path};
 
@@ -330,5 +385,139 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("closed"), "{err}");
+    }
+
+    /// 底层 put 在调用方取消后仍继续；`close` 必须等到它结束才返回。
+    #[derive(Debug)]
+    struct LingeringPut {
+        inner: Arc<InMemory>,
+        reached: mpsc::Sender<()>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl fmt::Display for LingeringPut {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("LingeringPut")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for LingeringPut {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> ObjResult<PutResult> {
+            let _ = self.reached.send(());
+            let release = self
+                .release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("lingering put armed once");
+            let _ = tokio::task::spawn_blocking(move || release.recv()).await;
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: PutMultipartOptions,
+        ) -> ObjResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: GetOptions,
+        ) -> ObjResult<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjResult<StorePath>>,
+        ) -> BoxStream<'static, ObjResult<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: CopyOptions,
+        ) -> ObjResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: RenameOptions,
+        ) -> ObjResult<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_waits_for_a_put_that_outlives_its_caller() {
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let inner = Arc::new(InMemory::new());
+        let binding = bind_object_store(Arc::new(LingeringPut {
+            inner: Arc::clone(&inner),
+            reached: reached_tx,
+            release: Mutex::new(Some(release_rx)),
+        }));
+        let store = Arc::clone(&binding.store);
+        let put = tokio::spawn(async move { store.put(&Path::from("a"), "one".into()).await });
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("put started");
+        put.abort();
+        assert!(put.await.unwrap_err().is_cancelled());
+
+        let closer = Arc::clone(&binding.close);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            closer.close();
+            let _ = done_tx.send(());
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(300)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "close returned before the cancelled put finished"
+        );
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("close finished after the lingering put completed");
+        let err = binding
+            .store
+            .put(&Path::from("b"), "two".into())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
+        // 经已关闭的栅栏无法再读，改从底层存储确认取消后写入仍完成。
+        inner
+            .get(&Path::from("a"))
+            .await
+            .expect("cancelled caller must not drop the in-flight write");
     }
 }

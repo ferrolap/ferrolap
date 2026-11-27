@@ -25,23 +25,32 @@ pub const SCHEMA_VERSION_KEY: &str = "ferrolap.schema.version";
 /// Footer key holding the table ID.
 pub const TABLE_ID_KEY: &str = "ferrolap.table.id";
 
-/// Footer keys recording the write options actually used for this segment.
+/// 记录本段实际使用的写入参数的 footer 键。
 pub const WRITE_BUFFER_SIZE_KEY: &str = "ferrolap.write.buffer_size";
-/// `max_files_per_table` recorded at write time.
+/// 写入时实际使用的 `max_files_per_table`。
 pub const WRITE_MAX_FILES_KEY: &str = "ferrolap.write.max_files_per_table";
-/// Row-group row limit recorded at write time.
+/// 写入时实际使用的行组行数上限。
 pub const WRITE_ROW_GROUP_ROWS_KEY: &str = "ferrolap.write.row_group_rows";
-/// Data-page row limit recorded at write time.
+/// 写入时实际使用的数据页行数上限。
 pub const WRITE_DATA_PAGE_ROWS_KEY: &str = "ferrolap.write.data_page_rows";
-/// Column-index truncation length recorded at write time.
+/// 写入时实际使用的列索引截断长度。
 pub const WRITE_COLUMN_INDEX_TRUNCATE_KEY: &str = "ferrolap.write.column_index_truncate";
-/// Compression codec recorded at write time (`zstd:<level>`).
+/// 写入时实际使用的压缩算法（`zstd:<level>`）。
 pub const WRITE_COMPRESSION_KEY: &str = "ferrolap.write.compression";
 
-/// Table-independent Parquet v0 settings taken from [`ColumnarWriteOptions`].
+/// 得到与 writer 实际使用值一致的参数。非法 ZSTD 级别回退为 3。
+fn effective_options(options: &ColumnarWriteOptions) -> ColumnarWriteOptions {
+    let mut options = *options;
+    options.zstd_level = ZstdLevel::try_new(options.zstd_level)
+        .map(|level| level.compression_level())
+        .unwrap_or(3);
+    options
+}
+
+/// 由 [`ColumnarWriteOptions`] 得到与表无关的 Parquet v0 写入属性。
 pub(crate) fn base_properties(options: &ColumnarWriteOptions) -> WriterPropertiesBuilder {
-    let level = ZstdLevel::try_new(options.zstd_level)
-        .unwrap_or_else(|_| ZstdLevel::try_new(3).expect("ZSTD level 3 is valid"));
+    let options = effective_options(options);
+    let level = ZstdLevel::try_new(options.zstd_level).expect("resolved ZSTD level is valid");
     WriterProperties::builder()
         .set_compression(Compression::ZSTD(level))
         .set_max_row_group_row_count(Some(options.max_row_group_rows))
@@ -164,8 +173,9 @@ pub(crate) fn table_properties(
         ),
         KeyValue::new(TABLE_ID_KEY.to_owned(), table.id.0.to_string()),
     ];
-    metadata.extend(write_option_entries(options));
-    let mut builder = base_properties(options).set_key_value_metadata(Some(metadata));
+    let options = effective_options(options);
+    metadata.extend(write_option_entries(&options));
+    let mut builder = base_properties(&options).set_key_value_metadata(Some(metadata));
     for column in &table.columns {
         if column.arrow_type() == DataType::Utf8 {
             builder =

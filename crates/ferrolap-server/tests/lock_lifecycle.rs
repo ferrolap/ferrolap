@@ -11,6 +11,8 @@
 //! running.
 //!
 //! This binary holds a single test because the redb write hook is global.
+//! 第五步卡住请求侧段文件写入：这条路径不经过引擎后台 join，用来验证
+//! 对象存储关闭栅栏本身。
 
 use std::fmt;
 use std::fs;
@@ -582,17 +584,13 @@ fn old_server_tasks_write_nothing_after_lock_release() {
         "a metadata write hook waited too long to be released"
     );
 
-    // 4. Regression for the first-round review: publish has entered
-    // `commit_with` and is about to write the snapshot object, which is
-    // before the publish check and the metadata batch. The request is
-    // cancelled first so it no longer holds the server (the publish
-    // check has not run, so cancelling drops the task handle; the task
-    // stays in the put until the hook is released). close() must wait;
-    // after release and lock release the old store must see no further
-    // puts, including once a new server is running on the same data
-    // directory. The interrupted transaction is aborted by cleanup
-    // ("request dropped") or left as PREPARE for startup recovery; it
-    // is not published.
+    // 4. 后台 publish 已进入 commit_with，即将写入 snapshot 对象（早于
+    // publish 检查和元数据批次）。先取消请求，调用方不再持有 Server
+    // （publish 检查尚未执行，取消只会丢掉任务句柄；任务仍停在 put 直到
+    // 钩子被释放）。close() 必须等待；释放并解开 LOCK 之后，旧存储以及
+    // 随后在同一目录上启动的新服务器都不应再看到新的 put。被打断的事务
+    // 由清理路径中止（"request dropped"）或保持 PREPARE 交给启动恢复，
+    // 不得被发布。
     server.close();
     drop(server);
     let objects = Arc::new(ObjectGate::default());
@@ -663,6 +661,49 @@ fn old_server_tasks_write_nothing_after_lock_release() {
         !objects.release_timed_out(),
         "an object-put hook waited too long to be released"
     );
+
+    // 5. 卡住请求侧段文件写入。取消请求后 close() 仍须等待；LOCK 释放后
+    // 旧存储不得再新增文件。引擎 join 等不到这条路径，因此能验证对象存储
+    // 关闭栅栏本身。
+    set_write_in_flight_hook(None);
+    server.close();
+    drop(server);
+    let objects = Arc::new(ObjectGate::default());
+    server = ferrolap_server::run_with_objects(&config, objects.clone()).unwrap();
+    create_table(&runtime, &server, "Tseg0");
+    runtime
+        .block_on(spawn_insert(&runtime, &server, "Tseg0"))
+        .unwrap()
+        .unwrap();
+    let calibrated = objects.paths();
+    assert!(
+        calibrated
+            .iter()
+            .any(|path| path.contains("data/") && path.ends_with(".parquet")),
+        "INSERT must write a segment object, got {calibrated:?}"
+    );
+
+    create_table(&runtime, &server, "Tseg1");
+    let (reached, release) = objects.arm_containing("data/");
+    let insert = spawn_insert(&runtime, &server, "Tseg1");
+    reached
+        .recv_timeout(WAIT)
+        .expect("request-side segment put reached the object store");
+    insert.abort();
+    assert!(runtime.block_on(insert).unwrap_err().is_cancelled());
+    close_waits_for_held_write(server, release);
+    objects.seal();
+    let puts_at_release = objects.paths().len();
+    assert_eq!(objects.late_puts(), 0);
+    server = start(&config);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        objects.late_puts(),
+        0,
+        "an old task wrote an object after the new server started: {:?}",
+        objects.paths()
+    );
+    assert_eq!(objects.paths().len(), puts_at_release);
 
     server.close();
     drop(server);
