@@ -22,7 +22,7 @@
 
 ## MySQL 协议已知差异（M5 P4 / P5）
 
-P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原样握手，不 fork。P5 起改用项目 fork [`ferrolap/opensrv`](https://github.com/ferrolap/opensrv)（分支 `ferrolap/m5-auth`，提交 `d5e8f6c8`，基于上游 `de6178b2`，仍 `default-features = false`；改动见该仓库 `FERROLAP_FORK.md`）。下表其余差额仍是上游行为，M5 签收前仍须补齐。
+P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原样握手，不 fork。P5 起改用项目 fork [`ferrolap/opensrv`](https://github.com/ferrolap/opensrv)（分支 `ferrolap/m5-auth`，提交 `b93485d2`，基于上游 `de6178b2`，仍 `default-features = false`；改动见该仓库 `FERROLAP_FORK.md`）。下表其余差额仍是上游行为，M5 签收前仍须补齐。
 
 | 项 | P4 实际行为 | 目标 | 说明 |
 | --- | --- | --- | --- |
