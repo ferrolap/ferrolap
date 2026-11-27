@@ -134,7 +134,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | L3 | SQL 正确性（sqllogictest） | SQL 语义回归；同一份 `.slt` 两种跑法：进程内直连、经 MySQL 协议（`mysql_async`） | sqllogictest 0.29.1、`ferrolap-testkit` 的 `AsyncDB` 实现 | 内嵌 API / 9030 | 每个 PR | 测试经理 | 测试开发工程师 |
 | L3b | 上游用例复用 | DataFusion `.slt` 中与 SQL 语义相关的子集（排除基准相关文件） | 同上 + 导入清单 | 内嵌 API | 每个 PR | 测试经理（选取清单） | 测试开发工程师 |
 | L4 | 差异对比（结果对照） | 同一 SQL 在 Ferrolap 与参考系统上的结果、列元数据、错误码对比 | 结果对比工具（§2.5） | 9030 vs 参考系统 | 每日（全量）、PR（抽样） | 测试经理 | 测试开发工程师 |
-| L5 | 协议与客户端兼容 | 握手、认证、命令、结果集编码、类型/错误码映射、探测语句、预处理语句 | Docker 客户端矩阵；探测语句回放 | 9030 | PR：CLI + JDBC；每日：全矩阵 | 测试经理 | 测试开发工程师 |
+| L5 | 协议与客户端兼容 | 握手、认证、命令、结果集编码、类型/错误码映射、探测语句、预处理语句 | 单元测试 + `mysql_async`（协议 PR 准出）；Docker 客户端矩阵与探测语句回放（M5 / P9 总验收） | 9030 | 协议 PR：单元测试 + `mysql_async`；真实客户端探测 100% 计入 M5 / P9 总验收；每日：全矩阵（规划） | 测试经理 | 测试开发工程师 |
 | L6 | 存储一致性 | 同一套用例跑在 `MemEngine`、列存 + 内存后端、列存 + 本地后端：写后读一致、快照隔离、提交原子、abort 不可见、并发提交、版本单调、`changes_between` | 自研套件 + proptest | `storage-api` trait | PR：小规模；每日：大规模 | 测试经理 | 测试开发工程师（与存储负责人共建） |
 | L7 | 故障注入与崩溃恢复 | 在提交序列第 1~6 步之间逐点 kill；写到一半 kill；重启后可见数据 = 提交前或提交后之一，label 与数据一致，孤儿文件可被 GC 清掉 | 故障注入点（fail point）+ 进程 kill + `strace` 或等价手段 | 进程级 | PR：小规模；每日：大规模 | 测试经理 | 测试开发工程师 |
 | L8 | 对象存储兼容（MinIO） | 存储一致性套件跑在 S3 语义上，验证“对象存储优先”没有被本地后端特性破坏 | MinIO 容器 + object_store S3 后端 | `storage-api` | 每日 | 测试经理 | 测试开发工程师 |
@@ -389,7 +389,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | F33 | Manifest 合并（默认开启，G-01，已决策） | M4 | M6 | SC、F | 测开 | PR 小规模 + 每日 |
 | F34 | MySQL 握手、认证、命令、文本结果集流式编码 | M5 | M7 | U、C、S | 开发 / 测开 | PR + 每日 |
 | F35 | 类型 / 错误码映射 | M5 | M7 | U、C、D | 开发 / 测开 | PR |
-| F36 | 客户端探测语句（CLI 8.4 LTS、JDBC、PyMySQL、mysqlclient-python） | M5 | M7、M8 | C | 测开 | PR + 每日（每日全矩阵**批准前禁用**） |
+| F36 | 客户端探测语句（CLI 8.4 LTS、JDBC、PyMySQL、mysqlclient-python） | M5 | M7、M8 | C | 测开 | M5 / P9 总验收（不作为单个协议 PR 合入门禁）；每日全矩阵（规划，**批准前禁用**） |
 | F37 | 连接资源（1000 空闲连接、`max_connections`） | M5 | M8 | I、R | 测开 / 基准 | 每日 |
 | F38 | `/api/health`、`/metrics` | M6 | M8 | I | 测开 | PR |
 | F39 | Stream Load（CSV/JSON、header、label、过滤率、超时、100-continue、流式） | M6 | M8 | L、D、F | 测开 | PR + 每日 |
