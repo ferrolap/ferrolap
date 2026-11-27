@@ -397,6 +397,33 @@ async fn close_does_not_wait_for_an_idle_multipart_upload() {
 }
 
 #[tokio::test]
+async fn dropping_an_old_handle_does_not_remove_a_newer_upload() {
+    maybe_run_kill_helper();
+    let dir = ScratchDir::new("mp-reuse");
+    let store = DurableLocalFileSystem::open(dir.path()).unwrap();
+    let path = ObjectPath::from("mp.bin");
+    let mut first = store.put_multipart(&path).await.unwrap();
+    first
+        .put_part(PutPayload::from_static(b"old"))
+        .await
+        .unwrap();
+    store.close();
+    let err = first.complete().await.unwrap_err();
+    assert!(err.to_string().contains("closed"), "{err}");
+
+    let store = DurableLocalFileSystem::open(dir.path()).unwrap();
+    let mut second = store.put_multipart(&path).await.unwrap();
+    second
+        .put_part(PutPayload::from_static(b"new-payload"))
+        .await
+        .unwrap();
+    drop(first);
+    second.complete().await.unwrap();
+    let got = store.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(&got[..], b"new-payload");
+}
+
+#[tokio::test]
 async fn close_waits_for_an_in_flight_complete() {
     maybe_run_kill_helper();
     let dir = ScratchDir::new("mp-close");

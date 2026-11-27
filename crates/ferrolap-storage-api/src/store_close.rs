@@ -500,19 +500,19 @@ impl MultipartUpload for FencedUpload {
     fn put_part(&mut self, data: object_store::PutPayload) -> UploadPart {
         let inner = Arc::clone(&self.inner);
         let fence = Arc::clone(&self.fence);
-        Box::pin(async move {
-            drive_to_completion(fence, async move {
-                let part = {
-                    let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-                    match guard.as_mut() {
-                        Some(upload) => upload.put_part(data),
-                        None => return Err(generic_err(ClosedError)),
-                    }
-                };
-                part.await
-            })
-            .await
-        })
+        // 在调用顺序下先准入并登记底层分片，再把分片 I/O 放到独立线程并行驱动。
+        let registered = (|| {
+            let _admit = fence.enter()?;
+            let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.as_mut() {
+                Some(upload) => Ok(upload.put_part(data)),
+                None => Err(generic_err(ClosedError)),
+            }
+        })();
+        match registered {
+            Err(err) => Box::pin(async move { Err(err) }),
+            Ok(part) => Box::pin(async move { drive_to_completion(fence, part).await }),
+        }
     }
 
     async fn complete(&mut self) -> ObjResult<PutResult> {
@@ -1061,5 +1061,29 @@ mod tests {
             .expect("closed interrupt yields an error item")
             .unwrap_err();
         assert!(err.to_string().contains("closed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn multipart_parts_keep_call_order_if_polled_out_of_order() {
+        let binding = bind_object_store(Arc::new(InMemory::new()));
+        let mut upload = binding
+            .store
+            .put_multipart(&Path::from("part"))
+            .await
+            .unwrap();
+        let first = upload.put_part("AAA".into());
+        let second = upload.put_part("BBB".into());
+        second.await.unwrap();
+        first.await.unwrap();
+        upload.complete().await.unwrap();
+        let got = binding
+            .store
+            .get(&Path::from("part"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), b"AAABBB");
     }
 }
