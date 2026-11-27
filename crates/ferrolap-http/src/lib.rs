@@ -64,7 +64,7 @@ struct MetricsState {
     metadata: Arc<CountingMetadataCache>,
 }
 
-/// Build a router with the health and cache metrics endpoints.
+/// 带健康检查与缓存指标端点的路由。
 pub fn health_router(engine: &Engine) -> Router {
     let _ = engine.executor_name();
     Router::new()

@@ -78,7 +78,7 @@ struct Fixture {
     catalog: MetaCatalogStore<dyn MetaStore>,
     format: ColumnarFormat,
     objects: Arc<dyn ObjectStore>,
-    executor: DataFusionExecutor,
+    executor: Arc<DataFusionExecutor>,
     rows: Vec<Row>,
     /// 为 true 时查询经 `build_parquet_exec` 执行（Q6b），否则走 `TableReader::scan`。
     parquet: AtomicBool,
@@ -86,10 +86,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        Self::with(Arc::new(InMemory::new()), DataFusionExecutor::new()).await
+        Self::with(
+            Arc::new(InMemory::new()),
+            Arc::new(DataFusionExecutor::new()),
+        )
+        .await
     }
 
-    async fn with(objects: Arc<dyn ObjectStore>, executor: DataFusionExecutor) -> Self {
+    async fn with(objects: Arc<dyn ObjectStore>, executor: Arc<DataFusionExecutor>) -> Self {
         let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
         let catalog = MetaCatalogStore::new(Arc::clone(&meta));
         let format = ColumnarFormat::new()
@@ -585,6 +589,116 @@ async fn executor_storage_root_is_not_rebound_to_another_store() {
     );
 }
 
+/// 两个不同对象存储并发首次绑定同一执行器：只有一方成功，胜方随后仍能读取。
+#[tokio::test]
+async fn concurrent_first_bind_keeps_the_winner_readable() {
+    let executor = Arc::new(DataFusionExecutor::new());
+    let a = Fixture::with(Arc::new(InMemory::new()), Arc::clone(&executor)).await;
+    let b = Fixture::with(Arc::new(InMemory::new()), Arc::clone(&executor)).await;
+    a.use_parquet_exec(true);
+    b.use_parquet_exec(true);
+
+    let (ra, rb) = tokio::join!(try_keys(&a, "k >= 200"), try_keys(&b, "k >= 200"));
+    let outcomes = [("a", ra, &a), ("b", rb, &b)];
+    let winners: Vec<_> = outcomes
+        .iter()
+        .filter_map(|(name, result, fx)| {
+            result.as_ref().ok().map(|keys| (*name, keys.clone(), *fx))
+        })
+        .collect();
+    let losers: Vec<_> = outcomes
+        .iter()
+        .filter_map(|(name, result, fx)| result.as_ref().err().map(|err| (*name, err.clone(), *fx)))
+        .collect();
+    assert_eq!(
+        winners.len(),
+        1,
+        "恰好一方首次绑定成功：a={:?} b={:?}",
+        outcomes[0]
+            .1
+            .as_ref()
+            .map(|k| k.len())
+            .map_err(String::as_str),
+        outcomes[1]
+            .1
+            .as_ref()
+            .map(|k| k.len())
+            .map_err(String::as_str),
+    );
+    assert_eq!(losers.len(), 1);
+    let (win_name, first_keys, winner) = &winners[0];
+    let (lose_name, lose_err, loser) = &losers[0];
+    assert!(
+        lose_err.contains("another object store"),
+        "{lose_name} 应按绑定冲突失败：{lose_err}"
+    );
+    // 胜方随后仍能读取，且与首次成功结果一致。
+    assert_eq!(
+        winner.keys("k >= 200").await,
+        *first_keys,
+        "胜方={win_name}"
+    );
+    // 败方再次走 Parquet 扫描仍应失败，且不得覆盖胜方绑定。
+    let again = try_keys(loser, "k >= 200").await;
+    let again_err = again.expect_err("败方不得在之后绑定成功");
+    assert!(
+        again_err.contains("another object store"),
+        "{lose_name} 后来绑上了？{again_err}"
+    );
+    assert_eq!(
+        winner.keys("k >= 200").await,
+        *first_keys,
+        "胜方随后仍应可读"
+    );
+}
+
+async fn try_keys(fx: &Fixture, filter: &str) -> Result<Vec<i64>, String> {
+    let sql = format!("SELECT k FROM t WHERE {filter} ORDER BY k");
+    let mut statements = parse_statements(&sql).unwrap();
+    let ParsedStatement::Sql(statement) = statements.remove(0) else {
+        panic!("{sql}")
+    };
+    let ctx = QueryContext {
+        query_id: 3,
+        group: SchedulingGroupId::Default,
+        memory_limit: None,
+        memory_limit_percent: None,
+        deadline: None,
+        cancel: CancellationToken::new(),
+        snapshots: Arc::default(),
+    };
+    let source = QueryCatalog {
+        catalog: &fx.catalog,
+        metadata: fx.meta.as_ref(),
+        format: &fx.format,
+        objects: Arc::clone(&fx.objects),
+        parquet_scan: fx.parquet.load(Ordering::SeqCst).then_some(ParquetScan {
+            build: build_parquet_exec,
+        }),
+    };
+    let (_, stream) = fx
+        .executor
+        .execute_sql(*statement, ctx, Some("db"), source)
+        .await
+        .map_err(|error| error.to_string())?;
+    let batches: Vec<RecordBatch> = stream
+        .try_collect()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect())
+}
+
 /// 记录每次 GET 的路径与范围，用来区分 footer 读取（读到文件末尾）。
 #[derive(Debug, Default)]
 struct RangeCountingStore {
@@ -697,13 +811,13 @@ async fn data_file_sizes(fx: &Fixture) -> BTreeMap<String, u64> {
     sizes
 }
 
-fn executor_for(config: &str) -> DataFusionExecutor {
+fn executor_for(config: &str) -> Arc<DataFusionExecutor> {
     let config = ferrolap_common::Config::load_str(config).unwrap();
     config.validate().unwrap();
-    DataFusionExecutor::with_memory_percent_and_metadata_cache(
+    Arc::new(DataFusionExecutor::with_memory_percent_and_metadata_cache(
         70,
         config.storage.cache.metadata_cache_bytes().unwrap(),
-    )
+    ))
 }
 
 /// 重复查询命中 Parquet 元数据缓存：命中数增长、未命中不变、不再读 footer。
