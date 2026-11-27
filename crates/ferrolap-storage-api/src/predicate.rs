@@ -207,6 +207,25 @@ impl ColumnStats {
     pub fn max_precision(&self) -> Precision<&StatValue> {
         bound_precision(self.max.as_ref())
     }
+
+    /// Lower bound usable as a MIN aggregate result (S10): only an exact
+    /// bound. Inexact `Utf8` bounds (61 bytes or more, C4) may still prune
+    /// but are never returned here.
+    pub fn aggregate_min(&self) -> Option<&StatValue> {
+        match self.min_precision() {
+            Precision::Exact(value) => Some(value),
+            Precision::Inexact(_) | Precision::Absent => None,
+        }
+    }
+
+    /// Upper bound usable as a MAX aggregate result (S10); see
+    /// [`Self::aggregate_min`].
+    pub fn aggregate_max(&self) -> Option<&StatValue> {
+        match self.max_precision() {
+            Precision::Exact(value) => Some(value),
+            Precision::Inexact(_) | Precision::Absent => None,
+        }
+    }
 }
 
 fn bound_precision(bound: Option<&StatValue>) -> Precision<&StatValue> {
@@ -281,6 +300,37 @@ pub struct ScanPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_bounds_answer_min_max_aggregates() {
+        let stats = |min: &str, max: &str| ColumnStats {
+            column_id: ColumnId(1),
+            min: Some(StatValue::Utf8(min.into())),
+            max: Some(StatValue::Utf8(max.into())),
+            null_count: 0,
+            uncompressed_bytes: 0,
+            ndv_sketch: None,
+        };
+        // Positive: < 61 bytes is exact and may answer MIN / MAX.
+        let short = stats("a", &"z".repeat(60));
+        assert_eq!(short.aggregate_min(), Some(&StatValue::Utf8("a".into())));
+        assert_eq!(
+            short.aggregate_max(),
+            Some(&StatValue::Utf8("z".repeat(60)))
+        );
+        // Negative: >= 61 bytes is inexact and must not answer MIN / MAX.
+        let long = stats(&"a".repeat(61), &"z".repeat(64));
+        assert!(matches!(long.min_precision(), Precision::Inexact(_)));
+        assert_eq!((long.aggregate_min(), long.aggregate_max()), (None, None));
+        // Bytes bounds are always exact (C4); missing bounds answer nothing.
+        let bytes = ColumnStats {
+            min: Some(StatValue::Bytes(vec![0; 64])),
+            max: None,
+            ..short.clone()
+        };
+        assert_eq!(bytes.aggregate_min(), Some(&StatValue::Bytes(vec![0; 64])));
+        assert_eq!(bytes.aggregate_max(), None);
+    }
 
     #[test]
     fn scan_request_and_grouped_plan_construction() {

@@ -140,6 +140,74 @@ pub struct StorageConfig {
     /// Clock skew allowance for orphan collection as a duration string.
     #[serde(default = "default_skew")]
     pub gc_clock_skew_margin: String,
+    /// Metadata caches (`[storage.cache]`, storage design §7).
+    #[serde(default)]
+    pub cache: StorageCacheConfig,
+}
+
+/// `[storage.cache]`: metadata caches (storage design §7). Both values are
+/// initial sizes; data-block caching is phase 3.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageCacheConfig {
+    /// Snapshot cache entries (one entry = one version of one table).
+    /// Defaults to 1024.
+    #[serde(default = "default_snapshot_cache_entries")]
+    pub snapshot_cache_entries: usize,
+    /// Parquet metadata cache size, written to DataFusion
+    /// `datafusion.runtime.metadata_cache_limit`. Defaults to `"512MB"`.
+    #[serde(default = "default_metadata_cache_size")]
+    pub metadata_cache_size: String,
+}
+
+impl Default for StorageCacheConfig {
+    fn default() -> Self {
+        Self {
+            snapshot_cache_entries: default_snapshot_cache_entries(),
+            metadata_cache_size: default_metadata_cache_size(),
+        }
+    }
+}
+
+impl StorageCacheConfig {
+    /// `metadata_cache_size` in bytes (see [`parse_size`]).
+    pub fn metadata_cache_bytes(&self) -> Result<usize> {
+        parse_size(&self.metadata_cache_size).map_err(|_| {
+            Error::invalid_argument(format!(
+                "storage.cache.metadata_cache_size must be a size such as \"512MB\", got {:?}",
+                self.metadata_cache_size
+            ))
+        })
+    }
+}
+
+fn default_snapshot_cache_entries() -> usize {
+    1024
+}
+
+fn default_metadata_cache_size() -> String {
+    "512MB".to_owned()
+}
+
+/// Parse a byte size: a non-negative integer with an optional unit `B`,
+/// `KB`/`K`, `MB`/`M`, `GB`/`G` (case-insensitive, 1024-based like
+/// DataFusion's `metadata_cache_limit`).
+pub fn parse_size(text: &str) -> Result<usize> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (digits, unit) = text.split_at(split);
+    let invalid = || Error::invalid_argument(format!("invalid size {text:?}"));
+    let value: usize = digits.parse().map_err(|_| invalid())?;
+    let shift = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 0,
+        "K" | "KB" => 10,
+        "M" | "MB" => 20,
+        "G" | "GB" => 30,
+        _ => return Err(invalid()),
+    };
+    value.checked_mul(1usize << shift).ok_or_else(invalid)
 }
 
 /// Backend selected by `storage.backend`.
@@ -251,6 +319,7 @@ impl Default for StorageConfig {
             orphan_grace_period: default_orphan_grace_period(),
             txn_timeout: default_txn_timeout(),
             gc_clock_skew_margin: default_skew(),
+            cache: StorageCacheConfig::default(),
         }
     }
 }
@@ -307,6 +376,12 @@ impl Config {
             return Err(Error::invalid_argument(format!(
                 "refusing to start: storage.orphan_grace_period ({orphan:?}) must be greater than max(txn_timeout, stream_load_max_timeout) + gc_clock_skew_margin ({limit:?})"
             )));
+        }
+        self.storage.cache.metadata_cache_bytes()?;
+        if self.storage.cache.snapshot_cache_entries == 0 {
+            return Err(Error::invalid_argument(
+                "storage.cache.snapshot_cache_entries must be positive",
+            ));
         }
         if self.server.max_concurrent_queries == 0 || self.server.max_concurrent_loads == 0 {
             return Err(Error::invalid_argument(
@@ -555,6 +630,39 @@ mod tests {
     fn invalid_toml_is_invalid_argument() {
         let err = Config::load_str("server = [").unwrap_err();
         assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn storage_cache_defaults_and_overrides() {
+        let cfg = Config::load_str("").unwrap();
+        assert_eq!(cfg.storage.cache, StorageCacheConfig::default());
+        assert_eq!(cfg.storage.cache.snapshot_cache_entries, 1024);
+        assert_eq!(cfg.storage.cache.metadata_cache_bytes().unwrap(), 512 << 20);
+        let cfg = Config::load_str(
+            "[storage.cache]\nsnapshot_cache_entries = 16\nmetadata_cache_size = \"64M\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.storage.cache.snapshot_cache_entries, 16);
+        assert_eq!(cfg.storage.cache.metadata_cache_bytes().unwrap(), 64 << 20);
+        assert_eq!(cfg.storage.backend, StorageBackend::Memory);
+        cfg.validate().unwrap();
+        for (input, field) in [
+            ("metadata_cache_size = \"lots\"", "metadata_cache_size"),
+            ("snapshot_cache_entries = 0", "snapshot_cache_entries"),
+        ] {
+            let cfg = Config::load_str(&format!("[storage.cache]\n{input}\n")).unwrap();
+            let err = cfg.validate().unwrap_err();
+            assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+            assert!(err.message().contains(field), "{err}");
+        }
+        assert!(Config::load_str("[storage.cache]\nunknown = 1\n").is_err());
+        assert_eq!(parse_size("0").unwrap(), 0);
+        assert_eq!(parse_size("7b").unwrap(), 7);
+        assert_eq!(parse_size("2 KB").unwrap(), 2048);
+        assert_eq!(parse_size("1G").unwrap(), 1 << 30);
+        assert!(parse_size("").is_err());
+        assert!(parse_size("-1MB").is_err());
+        assert!(parse_size("1TB").is_err());
     }
 
     #[test]

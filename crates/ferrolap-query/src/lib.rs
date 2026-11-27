@@ -5,6 +5,8 @@
 mod catalog;
 mod identifiers;
 mod insert;
+mod pushdown;
+mod scan_exec;
 mod variables;
 
 pub use variables::SystemVariables;
@@ -108,19 +110,36 @@ impl DataFusionExecutor {
 
     /// Size the query pool as a percentage of the detected system memory.
     pub fn with_memory_percent(percent: u8) -> Self {
-        let bytes = system_memory_bytes() as u128 * u128::from(percent) / 100;
-        Self::with_memory_limit(usize::try_from(bytes).unwrap_or(usize::MAX))
+        Self::with_memory_limit(memory_percent_bytes(percent))
+    }
+
+    /// Size the query pool as a percentage of system memory and the Parquet
+    /// metadata cache (`storage.cache.metadata_cache_size`, storage design §7)
+    /// in bytes.
+    pub fn with_memory_percent_and_metadata_cache(percent: u8, metadata_cache: usize) -> Self {
+        Self::with_limits(memory_percent_bytes(percent), Some(metadata_cache))
     }
 
     /// Construct an executor with the given shared memory budget in bytes.
     pub fn with_memory_limit(bytes: usize) -> Self {
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(FairSpillPool::new(bytes.max(1))))
-            .build()
-            .expect("valid DataFusion runtime");
+        Self::with_limits(bytes, None)
+    }
+
+    fn with_limits(bytes: usize, metadata_cache: Option<usize>) -> Self {
+        let mut builder =
+            RuntimeEnvBuilder::new().with_memory_pool(Arc::new(FairSpillPool::new(bytes.max(1))));
+        if let Some(limit) = metadata_cache {
+            builder = builder.with_metadata_cache_limit(limit);
+        }
+        let runtime = builder.build().expect("valid DataFusion runtime");
         Self {
             runtime: Arc::new(runtime),
         }
+    }
+
+    /// Capacity of DataFusion's file metadata cache in bytes.
+    pub fn metadata_cache_limit(&self) -> usize {
+        self.runtime.cache_manager.get_metadata_cache_limit()
     }
 
     /// Bind and execute a read-only SQL statement, collecting its result while
@@ -340,6 +359,11 @@ fn query_error(error: DataFusionError) -> Error {
         _ => ErrorKind::Internal,
     };
     Error::new(kind, error.to_string())
+}
+
+fn memory_percent_bytes(percent: u8) -> usize {
+    let bytes = system_memory_bytes() as u128 * u128::from(percent) / 100;
+    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 fn system_memory_bytes() -> usize {

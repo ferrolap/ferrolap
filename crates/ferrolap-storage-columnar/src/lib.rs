@@ -26,6 +26,7 @@ mod commit;
 mod faults;
 mod handle;
 mod objects;
+mod prune;
 mod segment;
 mod stats;
 mod writer;
@@ -41,6 +42,7 @@ use ferrolap_storage_api::{
 use object_store::ObjectStore;
 use parquet::file::properties::WriterProperties;
 
+pub use cache::SnapshotCacheMetrics;
 pub use commit::ColumnarCommitter;
 pub use faults::{FaultInjector, FaultPoint};
 pub use segment::{
@@ -144,6 +146,17 @@ impl ColumnarFormat {
     /// Number of resolved Snapshots currently in the cache. Intended for tests.
     pub fn cache_len(&self) -> usize {
         self.state.cache.len()
+    }
+
+    /// Create a format sized by `[storage.cache]` (storage design §7):
+    /// `snapshot_cache_entries` bounds the snapshot cache.
+    pub fn with_cache_config(config: &ferrolap_common::StorageCacheConfig) -> Self {
+        Self::with_cache_entries(config.snapshot_cache_entries)
+    }
+
+    /// Snapshot cache hit / miss counters (storage design §7 metrics).
+    pub fn snapshot_cache_metrics(&self) -> SnapshotCacheMetrics {
+        self.state.cache.metrics()
     }
 }
 

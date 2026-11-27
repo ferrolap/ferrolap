@@ -203,8 +203,12 @@ impl Engine {
         }
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
         let memory_limit_percent = config.query.memory_limit_percent()?;
+        let metadata_cache = config.storage.cache.metadata_cache_bytes()?;
         Ok(Self {
-            executor: DataFusionExecutor::with_memory_percent(memory_limit_percent),
+            executor: DataFusionExecutor::with_memory_percent_and_metadata_cache(
+                memory_limit_percent,
+                metadata_cache,
+            ),
             catalog: MetaCatalogStore::new(metadata.clone()),
             format: MemEngine::column(objects.clone(), metadata.clone()),
             committer: MemCommitter::new(metadata.clone(), objects.clone()),

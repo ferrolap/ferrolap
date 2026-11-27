@@ -10,6 +10,20 @@ use futures::StreamExt;
 use super::*;
 
 #[test]
+fn storage_cache_config_sizes_the_datafusion_metadata_cache() {
+    let config = Config::load_str("[storage.cache]\nmetadata_cache_size = \"3MB\"\n").unwrap();
+    let engine = Engine::open_with_config(&config).unwrap();
+    assert_eq!(engine.executor.metadata_cache_limit(), 3 << 20);
+    let engine = Engine::open_with_config(&Config::default()).unwrap();
+    assert_eq!(engine.executor.metadata_cache_limit(), 512 << 20);
+    let bad = Config::load_str("[storage.cache]\nmetadata_cache_size = \"x\"\n").unwrap();
+    assert_eq!(
+        Engine::open_with_config(&bad).err().unwrap().kind(),
+        &ErrorKind::InvalidArgument
+    );
+}
+
+#[test]
 fn engine_names_the_datafusion_executor() {
     let engine = Engine::open();
     assert_eq!(engine.executor_name(), DataFusionExecutor::NAME);
@@ -1874,4 +1888,60 @@ fn open_with_config_does_not_create_data_dir_or_lock() {
     drop(engine);
     let _ = Engine::open();
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn explain_reports_storage_pruning_and_pushdown() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "CREATE DATABASE Db",
+        "USE Db",
+        "CREATE TABLE T (k INT, s VARCHAR(10), f DOUBLE) DUPLICATE KEY (k)",
+        "INSERT INTO T VALUES (1, 'a', 1.5), (2, 'b', 2.5)",
+    ] {
+        session.execute_sql(sql).await.unwrap();
+    }
+    let plan = |sql: &'static str| {
+        let session = &session;
+        async move {
+            let result = batch(session.execute_sql(sql).await.unwrap()).await;
+            let plans = result
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..plans.len())
+                .map(|row| plans.value(row).to_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    let text = plan("EXPLAIN SELECT k FROM T WHERE k = 1 AND s > 'a'").await;
+    assert!(text.contains("StorageScanExec: manifests="), "{text}");
+    // The memory store does not prune; it reports both predicates as
+    // Unsupported while DataFusion still keeps them (Inexact) above it.
+    assert!(
+        text.contains("files=1/1, bytes=776/776, pushdown=[Unsupported, Unsupported]"),
+        "{text}"
+    );
+    // Inexact: the exact filter stays above the scan.
+    assert!(text.contains("FilterExec"), "{text}");
+    // C2: a FLOAT predicate is not pushed into storage at all.
+    let text = plan("EXPLAIN SELECT k FROM T WHERE f > 2.0").await;
+    assert!(text.contains("pushdown=[]"), "{text}");
+    assert!(text.contains("FilterExec"), "{text}");
+    for (sql, expected) in [
+        ("SELECT k FROM T WHERE k = 1 AND s > 'a'", 0),
+        ("SELECT k FROM T WHERE f > 2.0", 1),
+    ] {
+        let QueryOutput::Rows { stream, .. } = session.execute_sql(sql).await.unwrap() else {
+            panic!("expected rows");
+        };
+        let rows = stream
+            .map(|batch| batch.unwrap().num_rows())
+            .fold(0, |total, rows| std::future::ready(total + rows))
+            .await;
+        assert_eq!(rows, expected, "{sql}");
+    }
 }

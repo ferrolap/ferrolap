@@ -11,7 +11,8 @@ mod id;
 
 pub use config::{
     AuthConfig, AuthUser, Config, HttpConfig, MysqlConfig, PostgresConfig, QueryConfig,
-    ServerConfig, StorageBackend, StorageConfig, is_loopback_host, listen_ip, parse_duration,
+    ServerConfig, StorageBackend, StorageCacheConfig, StorageConfig, is_loopback_host, listen_ip,
+    parse_duration, parse_size,
 };
 pub use error::{AlreadyExistsTarget, Error, ErrorKind, Result};
 pub use id::{
