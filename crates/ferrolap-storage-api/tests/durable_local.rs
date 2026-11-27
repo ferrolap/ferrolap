@@ -536,6 +536,62 @@ async fn cancelling_complete_then_dropping_the_handle_does_not_delete_the_stagin
     assert_eq!(&got[..], b"payload");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_complete_cleans_staging_file_if_rename_fails() {
+    maybe_run_kill_helper();
+    let dir = ScratchDir::new("mp-cancel-fail");
+    let store = DurableLocalFileSystem::open(dir.path()).unwrap();
+    let path = ObjectPath::from("mp.bin");
+    std::fs::create_dir_all(store.root().join("mp.bin")).unwrap();
+    let entered = Arc::new(Mutex::new(false));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let entered_flag = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+    store.set_pre_commit_hook(Some(Arc::new(move || {
+        *entered_flag.lock().unwrap() = true;
+        release_hook.wait();
+    })));
+    let mut upload = store.put_multipart(&path).await.unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"payload"))
+        .await
+        .unwrap();
+
+    let complete = tokio::spawn(async move { upload.complete().await });
+    let started = SystemTime::now();
+    loop {
+        if *entered.lock().unwrap() {
+            break;
+        }
+        assert!(
+            started.elapsed().unwrap() < Duration::from_secs(10),
+            "complete did not reach the hook"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    complete.abort();
+    let _ = complete.await;
+    let mut release = BarrierRelease::new(release);
+    release.release();
+
+    let started = SystemTime::now();
+    loop {
+        let leftover: Vec<_> = std::fs::read_dir(store.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains('#'))
+            .collect();
+        if leftover.is_empty() {
+            break;
+        }
+        assert!(
+            started.elapsed().unwrap() < Duration::from_secs(10),
+            "staging file leaked after cancelled complete failed to rename: {leftover:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[tokio::test]
 async fn list_stream_stops_after_close_without_walking() {
     maybe_run_kill_helper();

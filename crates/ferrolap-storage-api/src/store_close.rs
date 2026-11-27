@@ -328,7 +328,8 @@ where
                                     range,
                                     attributes,
                                 } = got;
-                                let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+                                let (chunk_tx, chunk_rx) =
+                                    tokio::sync::mpsc::channel(STREAM_PIPE_CAPACITY);
                                 let body = payload_to_stream(
                                     payload,
                                     meta.clone(),
@@ -370,9 +371,9 @@ pub(crate) fn current_thread_runtime() -> std::io::Result<tokio::runtime::Runtim
         .build()
 }
 
-fn receiver_stream<T: Send + 'static>(
-    rx: tokio::sync::mpsc::UnboundedReceiver<T>,
-) -> BoxStream<'static, T> {
+const STREAM_PIPE_CAPACITY: usize = 16;
+
+fn receiver_stream<T: Send + 'static>(rx: tokio::sync::mpsc::Receiver<T>) -> BoxStream<'static, T> {
     // collect_bytes 会在流结束后再 poll 一次；unfold 未 fuse 时会因此 panic。
     futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
@@ -398,21 +399,31 @@ fn payload_to_stream(
 
 async fn pump_stream<T: Send + 'static>(
     mut inner: BoxStream<'static, ObjResult<T>>,
-    tx: tokio::sync::mpsc::UnboundedSender<ObjResult<T>>,
+    tx: tokio::sync::mpsc::Sender<ObjResult<T>>,
     fence: &CloseFence,
 ) {
     loop {
         tokio::select! {
             biased;
             _ = fence.closed() => {
-                let _ = tx.send(Err(fence.closed_err()));
+                let _ = tx.try_send(Err(fence.closed_err()));
                 break;
             }
+            _ = tx.closed() => break,
             item = inner.next() => {
                 match item {
                     Some(item) => {
-                        if tx.send(item).is_err() {
-                            break;
+                        tokio::select! {
+                            biased;
+                            _ = fence.closed() => {
+                                let _ = tx.try_send(Err(fence.closed_err()));
+                                break;
+                            }
+                            result = tx.send(item) => {
+                                if result.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     None => break,
@@ -437,7 +448,7 @@ pub(crate) fn pipe_stream<T: Send + 'static>(
 struct PipedStream<T> {
     fence: Option<Arc<CloseFence>>,
     inner: Option<BoxStream<'static, ObjResult<T>>>,
-    rx: Option<tokio::sync::mpsc::UnboundedReceiver<ObjResult<T>>>,
+    rx: Option<tokio::sync::mpsc::Receiver<ObjResult<T>>>,
 }
 
 impl<T: Send + 'static> Stream for PipedStream<T> {
@@ -448,11 +459,11 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
         if this.rx.is_none() {
             let fence = this.fence.take().expect("piped stream starts once");
             let inner = this.inner.take().expect("piped stream starts once");
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = tokio::sync::mpsc::channel(STREAM_PIPE_CAPACITY);
             this.rx = Some(rx);
             match fence.enter() {
                 Err(err) => {
-                    let _ = tx.send(Err(err));
+                    let _ = tx.try_send(Err(err));
                 }
                 Ok(guard) => {
                     let err_tx = tx.clone();
@@ -467,12 +478,12 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
                                     drop(runtime);
                                 }
                                 Err(err) => {
-                                    let _ = tx.send(Err(store_err(store, err)));
+                                    let _ = tx.try_send(Err(store_err(store, err)));
                                 }
                             }
                         });
                     if let Err(err) = spawned {
-                        let _ = err_tx.send(Err(store_err(store, err)));
+                        let _ = err_tx.try_send(Err(store_err(store, err)));
                     }
                 }
             }
@@ -1095,6 +1106,34 @@ mod tests {
             .expect("closed interrupt yields an error item")
             .unwrap_err();
         assert!(err.to_string().contains("closed"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_pending_get_body_releases_the_fence() {
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let inner = Arc::new(InMemory::new());
+        inner.put(&Path::from("a"), "one".into()).await.unwrap();
+        let binding = bind_object_store(Arc::new(LingeringGet {
+            inner,
+            reached: reached_tx,
+            release: Mutex::new(Some(release_rx)),
+        }));
+        let store = Arc::clone(&binding.store);
+        let got = store.get(&Path::from("a")).await.unwrap();
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("get body started");
+        drop(got);
+        let closer = Arc::clone(&binding.close);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            closer.close();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("close must not wait after the caller dropped a pending body");
     }
 
     #[tokio::test]

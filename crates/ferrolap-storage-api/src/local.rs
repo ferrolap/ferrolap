@@ -350,6 +350,10 @@ impl StagedPath {
     fn disarm(mut self) -> PathBuf {
         self.0.take().expect("staged path")
     }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
 }
 
 impl Drop for StagedPath {
@@ -667,8 +671,9 @@ impl MultipartUpload for DurableUpload {
     }
 
     async fn complete(&mut self) -> ObjResult<PutResult> {
-        // 先取得暂存路径的独占所有权，再准入并启动后台任务；
-        // 这样调用方取消并丢弃句柄时，Drop 不会删掉仍在提交的文件。
+        // 先取得暂存路径的独占所有权，再准入并启动后台任务。
+        // 清理守卫覆盖排队、执行和结果交付：调用方取消时会删除未发布的暂存文件；
+        // 仅在结果成功交还给调用方后，失败路径才把清理权放回句柄。
         let src = self
             .src
             .lock()
@@ -688,8 +693,9 @@ impl MultipartUpload for DurableUpload {
         };
         let state = Arc::clone(&self.state);
         let hook = self.hook.clone();
-        let (result, leftover) = run_blocking(move || {
+        let (result, mut leftover) = run_blocking(move || {
             let _guard = guard;
+            let mut staged = StagedPath(Some(src));
             let work = (|| {
                 let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
                 file.sync_all().map_err(io_error)?;
@@ -698,7 +704,16 @@ impl MultipartUpload for DurableUpload {
                 if let Some(hook) = hook {
                     hook();
                 }
-                std::fs::rename(&src, &state.dest).map_err(io_error)?;
+                let src = staged
+                    .take()
+                    .ok_or_else(|| io_error(io::Error::other("upload aborted")))?;
+                match std::fs::rename(&src, &state.dest) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        staged = StagedPath(Some(src));
+                        return Err(io_error(err));
+                    }
+                }
                 fsync_ancestors_through(
                     state.dest.parent().unwrap_or_else(|| Path::new(".")),
                     &state.root,
@@ -708,17 +723,11 @@ impl MultipartUpload for DurableUpload {
                     version: None,
                 })
             })();
-            match work {
-                Ok(result) => Ok((Ok(result), None)),
-                Err(err) => {
-                    let leftover = if src.exists() { Some(src) } else { None };
-                    Ok((Err(err), leftover))
-                }
-            }
+            Ok((work, staged))
         })
         .await?;
-        if let Some(leftover) = leftover {
-            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(leftover);
+        if let Some(path) = leftover.take() {
+            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
         }
         result
     }
@@ -741,19 +750,26 @@ impl MultipartUpload for DurableUpload {
                 return Err(err);
             }
         };
-        let (result, leftover) = run_blocking(move || {
+        let (result, mut leftover) = run_blocking(move || {
             let _guard = guard;
-            match std::fs::remove_file(&src).map_err(io_error) {
-                Ok(()) => Ok((Ok(()), None)),
-                Err(err) => {
-                    let leftover = if src.exists() { Some(src) } else { None };
-                    Ok((Err(err), leftover))
+            let mut staged = StagedPath(Some(src));
+            let work = (|| {
+                let src = staged
+                    .take()
+                    .ok_or_else(|| io_error(io::Error::other("upload aborted")))?;
+                match std::fs::remove_file(&src) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        staged = StagedPath(Some(src));
+                        Err(io_error(err))
+                    }
                 }
-            }
+            })();
+            Ok((work, staged))
         })
         .await?;
-        if let Some(leftover) = leftover {
-            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(leftover);
+        if let Some(path) = leftover.take() {
+            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
         }
         result
     }
