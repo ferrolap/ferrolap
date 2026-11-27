@@ -334,7 +334,12 @@ where
         let more = index < last || trailing_error;
         match state.backend.execute(&session, sql).await {
             Ok(output) => match write_output(results, output, more).await? {
-                Some(next) => results = next,
+                Some(mut next) => {
+                    // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
+                    // 写失败即返回，剩余语句不再执行。
+                    next.flush_pending_more().await?;
+                    results = next;
+                }
                 None => return Ok(()),
             },
             Err(error) => return write_error(results, &error).await,

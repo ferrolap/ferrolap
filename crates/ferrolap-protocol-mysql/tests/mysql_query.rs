@@ -1,7 +1,9 @@
 //! P6：`COM_QUERY` 单条与多语句，以及未声明 `CLIENT_MULTI_STATEMENTS` 时的拒绝。
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ferrolap_common::Error;
@@ -15,6 +17,7 @@ use mysql_async::Row;
 use mysql_async::prelude::{FromRow, Queryable};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
@@ -125,14 +128,42 @@ fn errno_and_sqlstate(payload: &[u8]) -> (u16, String) {
 
 struct RecordingBackend {
     executed: Mutex<Vec<String>>,
+    closes: AtomicUsize,
+    /// 执行含 `wait_me` 的语句时先通知 `entered`，再等 `release`。
+    entered: Notify,
+    release: Notify,
 }
 
 impl RecordingBackend {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             executed: Mutex::new(Vec::new()),
+            closes: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release: Notify::new(),
         })
     }
+
+    async fn wait_for_closes(&self, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.closes.load(Ordering::SeqCst) < expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("close_session was not called in time");
+        assert_eq!(self.closes.load(Ordering::SeqCst), expected);
+    }
+}
+
+async fn start_recording(backend: &Arc<RecordingBackend>) -> MysqlServer {
+    MysqlFrontend::new()
+        .start(
+            "127.0.0.1:0".parse().unwrap(),
+            backend.clone() as Arc<dyn QueryBackend>,
+        )
+        .await
+        .unwrap()
 }
 
 #[async_trait]
@@ -157,6 +188,10 @@ impl QueryBackend for RecordingBackend {
         sql: &str,
     ) -> ferrolap_common::Result<QueryOutput> {
         self.executed.lock().unwrap().push(sql.to_owned());
+        if sql.contains("wait_me") {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
         if sql.contains("fail_me") {
             return Err(Error::parse("intentional failure"));
         }
@@ -184,7 +219,9 @@ impl QueryBackend for RecordingBackend {
         Err(Error::unsupported("not used"))
     }
 
-    async fn close_session(&self, _session: SessionHandle) {}
+    async fn close_session(&self, _session: SessionHandle) {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[tokio::test]
@@ -466,5 +503,89 @@ async fn mid_failure_first_ok_packet_has_more_results_then_err() {
     );
     let (code, _) = errno_and_sqlstate(&payload_err);
     assert_eq!(code, 1049);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn write_failure_in_a_batch_stops_remaining_statements_and_closes_the_session() {
+    let backend = RecordingBackend::new();
+    let server = start_recording(&backend).await;
+    let mut stream = raw_login(
+        server.local_addr(),
+        CLIENT_PROTOCOL_41
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_MULTI_STATEMENTS
+            | CLIENT_MULTI_RESULTS,
+    )
+    .await;
+    let mut body = vec![0x03];
+    body.extend_from_slice(b"SELECT wait_me; SELECT 2; SELECT 3");
+    write_packet(&mut stream, 0, &body).await;
+    backend.entered.notified().await;
+    // 第一条仍在执行时客户端以 RST 断开，之后写第一条结果必然失败。
+    // linger 为 0 时 drop 立即发 RST，不会阻塞线程。
+    #[allow(deprecated)]
+    stream.set_linger(Some(Duration::ZERO)).unwrap();
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    backend.release.notify_one();
+
+    backend.wait_for_closes(1).await;
+    assert_eq!(
+        *backend.executed.lock().unwrap(),
+        vec!["SELECT wait_me".to_owned()],
+        "写结果失败后剩余语句不得执行"
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn quit_after_a_multi_statement_query_closes_the_session_once() {
+    let backend = RecordingBackend::new();
+    let server = start_recording(&backend).await;
+    let mut conn = mysql_async::Conn::new(
+        mysql_async::OptsBuilder::default()
+            .ip_or_hostname(server.local_addr().ip().to_string())
+            .tcp_port(server.local_addr().port())
+            .user(Some("root".to_owned()))
+            .pass(Some("secret".to_owned()))
+            .prefer_socket(false)
+            .max_allowed_packet(Some(16 * 1024 * 1024))
+            .wait_timeout(Some(28_800)),
+    )
+    .await
+    .unwrap();
+    collect_sets(&mut conn, "BEGIN; COMMIT").await.unwrap();
+    assert_eq!(
+        *backend.executed.lock().unwrap(),
+        vec!["BEGIN".to_owned(), "COMMIT".to_owned()]
+    );
+    assert_eq!(backend.closes.load(Ordering::SeqCst), 0);
+    conn.disconnect().await.unwrap();
+    backend.wait_for_closes(1).await;
+    // 再等一会儿，确认没有重复关闭。
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_statement_then_peer_drop_closes_the_session() {
+    let backend = RecordingBackend::new();
+    let server = start_recording(&backend).await;
+    let mut stream = raw_login(
+        server.local_addr(),
+        CLIENT_PROTOCOL_41
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_MULTI_STATEMENTS
+            | CLIENT_MULTI_RESULTS,
+    )
+    .await;
+    let payload = com_query(&mut stream, "SELECT fail_me").await;
+    assert_eq!(errno_and_sqlstate(&payload), (1064, "42000".to_owned()));
+    drop(stream);
+    backend.wait_for_closes(1).await;
     server.shutdown().await.unwrap();
 }
