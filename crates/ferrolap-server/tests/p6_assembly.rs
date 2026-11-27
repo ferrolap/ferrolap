@@ -236,17 +236,36 @@ fn engine_open_and_open_with_config_stay_on_the_memory_store() {
 }
 
 #[tokio::test]
-async fn authenticate_still_refuses_on_the_persistent_path() {
+async fn authenticate_uses_configured_accounts_on_the_persistent_path() {
     let dir = scratch("auth");
     let path = write_config(&dir);
+    let mut settings = fs::read_to_string(&path).unwrap();
+    // SHA1(SHA1("password")), MySQL's PASSWORD('password').
+    settings.push_str(
+        "[[auth.users]]\nname = \"app\"\npassword_sha1 = \"*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19\"\n",
+    );
+    fs::write(&path, settings).unwrap();
     let server = ferrolap_server::run_with(Some(&path)).unwrap();
-    let err = server
-        .authenticate(&Credential {
-            user: "root".into(),
-            password: String::new(),
-            database: None,
-        })
+    let plain = |user: &str, password: &str| Credential {
+        user: user.into(),
+        password: password.into(),
+        ..Credential::default()
+    };
+    let principal = server
+        .authenticate(&plain("app", "password"))
         .await
-        .unwrap_err();
-    assert_eq!(err.kind(), &ErrorKind::AccessDenied);
+        .unwrap();
+    assert_eq!(principal.user, "app");
+    for (user, password) in [("app", "wrong"), ("app", ""), ("ghost", "password")] {
+        let err = server
+            .authenticate(&plain(user, password))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::AccessDenied, "{user}/{password}");
+    }
+    // No root entry: the implicit root has an empty password (loopback only).
+    assert_eq!(
+        server.authenticate(&plain("root", "")).await.unwrap().user,
+        "root"
+    );
 }

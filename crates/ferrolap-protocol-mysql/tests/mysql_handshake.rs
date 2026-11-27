@@ -1,8 +1,9 @@
 //! Handshake coverage for the MySQL frontend.
 //!
 //! Unit tests live next to the shim. These tests speak the wire protocol and
-//! `mysql_async`. Authentication still fails: the production engine denies
-//! every login, and a backend that would accept is still rejected on the wire.
+//! `mysql_async`. Login is checked by the backend (P5); failures are
+//! 1045 / 28000 from the `ferrolap/opensrv` fork. Account and password tests
+//! against the production engine are in `mysql_auth.rs`.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -241,7 +242,7 @@ async fn custom_server_version_is_not_rewritten() {
 }
 
 #[tokio::test]
-async fn auth_switch_then_upstream_access_denied() {
+async fn auth_switch_then_access_denied() {
     let server = start("8.0.33-ferrolap").await;
     let mut stream = TcpStream::connect(server.local_addr()).await.unwrap();
     let (seq, payload) = read_packet(&mut stream).await;
@@ -263,15 +264,15 @@ async fn auth_switch_then_upstream_access_denied() {
     assert_eq!(seq, 4);
     assert_eq!(payload[0], 0xff);
     let errno = u16::from_le_bytes([payload[1], payload[2]]);
-    assert_eq!(errno, 1698);
-    assert_ne!(errno, 1045);
+    assert_eq!(errno, 1045);
     let sqlstate = std::str::from_utf8(&payload[4..9]).unwrap();
     assert_eq!(sqlstate, "28000");
     server.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn mysql_async_against_the_engine_fails_closed() {
+async fn mysql_async_wrong_password_fails_closed() {
+    // Default configuration: root has an empty password, so "secret" is wrong.
     let engine = Arc::new(Engine::open());
     let server = MysqlFrontend::new()
         .start("127.0.0.1:0".parse().unwrap(), engine.clone())
@@ -286,8 +287,7 @@ async fn mysql_async_against_the_engine_fails_closed() {
     let err = mysql_async::Conn::new(opts).await.unwrap_err();
     match err {
         mysql_async::Error::Server(server_err) => {
-            assert_eq!(server_err.code, 1698);
-            assert_ne!(server_err.code, 1045);
+            assert_eq!(server_err.code, 1045);
             assert_eq!(server_err.state, "28000");
         }
         other => panic!("expected server error, got {other:?}"),
@@ -308,7 +308,7 @@ async fn mysql_async_against_the_engine_fails_closed() {
 }
 
 #[tokio::test]
-async fn accepted_backend_still_fails_the_client_and_closes_the_session() {
+async fn accepted_backend_logs_in_and_disconnect_closes_the_session() {
     let backend = Arc::new(RecordingBackend::new());
     let server = MysqlFrontend::new()
         .start(
@@ -317,28 +317,32 @@ async fn accepted_backend_still_fails_the_client_and_closes_the_session() {
         )
         .await
         .unwrap();
+    // Settings are supplied so mysql_async does not query @@ variables,
+    // which COM_QUERY does not serve yet.
     let opts = mysql_async::OptsBuilder::default()
         .ip_or_hostname(server.local_addr().ip().to_string())
         .tcp_port(server.local_addr().port())
         .user(Some("root".to_owned()))
         .pass(Some("secret".to_owned()))
-        .prefer_socket(false);
-    let err = mysql_async::Conn::new(opts).await.unwrap_err();
-    match err {
-        mysql_async::Error::Server(server_err) => assert_eq!(server_err.code, 1698),
-        other => panic!("expected server error, got {other:?}"),
-    }
+        .prefer_socket(false)
+        .max_allowed_packet(Some(16 * 1024 * 1024))
+        .wait_timeout(Some(28_800));
+    let mut conn = mysql_async::Conn::new(opts).await.unwrap();
+    use mysql_async::prelude::Queryable;
+    conn.ping().await.unwrap();
+    assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.closes.load(Ordering::SeqCst), 0);
+    conn.disconnect().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while backend.closes.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("connection exit must close the session");
+    .expect("COM_QUIT must close the session");
     assert!(*backend.password_empty.lock().unwrap());
-    assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
-    assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
     server.shutdown().await.unwrap();
+    assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
     assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
 }
 
@@ -464,6 +468,10 @@ async fn shutdown_waits_for_close_of_an_open_session() {
     let mut stream = TcpStream::connect(server.local_addr()).await.unwrap();
     let (_seq, _payload) = read_packet(&mut stream).await;
     write_packet(&mut stream, 1, &handshake_response("mysql_native_password")).await;
+    let (_seq, ok) = read_packet(&mut stream).await;
+    assert_eq!(ok[0], 0x00, "the accepting backend logs the client in");
+    // The peer goes away; the connection task hands the session to cleanup.
+    drop(stream);
     tokio::time::timeout(Duration::from_secs(2), async {
         while !close_started.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
@@ -485,5 +493,4 @@ async fn shutdown_waits_for_close_of_an_open_session() {
         .unwrap()
         .unwrap();
     assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
-    drop(stream);
 }

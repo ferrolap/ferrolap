@@ -5,9 +5,12 @@
 //! a socket and returns while the accept loop runs; [`MysqlServer::shutdown`]
 //! stops it.
 //!
-//! Authentication on the wire always fails in this slice. Password checks are
-//! P5. Upstream opensrv behavior that this crate does not patch is listed in
-//! `docs/reference/compatibility-differences.md`.
+//! Authentication (P5): the greeting offers `mysql_native_password` to every
+//! user, AuthSwitch runs in opensrv, and the plugin, scramble and client
+//! response are checked by [`QueryBackend::authenticate`]. opensrv is the
+//! `ferrolap/opensrv` fork, which answers a failed login with 1045 / 28000 and
+//! unrecognized commands with 1047. Upstream behavior that is still not
+//! patched is listed in `docs/reference/compatibility-differences.md`.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -188,17 +191,19 @@ where
         self.state.salt
     }
 
-    /// P4 never accepts a connection. P5 owns hash verification.
+    /// Hand the wire bytes to the backend and open a session on success.
     ///
-    /// Wire auth bytes are not copied into [`Credential::password`]. A test
-    /// backend may still return `Ok`; the session it opens is closed when this
-    /// connection task exits, and the client is still rejected.
+    /// The plugin name, the scramble and the client response go to
+    /// [`QueryBackend::authenticate`] unchanged; this crate does not read
+    /// `[[auth.users]]` or rebuild a password. The connection is accepted only
+    /// if the backend accepts and the session opens. A failure answers
+    /// 1045 / 28000 (the patched opensrv fork).
     async fn authenticate(
         &self,
-        _auth_plugin: &str,
+        auth_plugin: &str,
         username: &[u8],
-        _salt: &[u8],
-        _auth_data: &[u8],
+        salt: &[u8],
+        auth_data: &[u8],
     ) -> bool {
         let Ok(user) = std::str::from_utf8(username) else {
             return false;
@@ -207,22 +212,29 @@ where
             user: user.to_owned(),
             password: String::new(),
             database: None,
+            plugin: auth_plugin.to_owned(),
+            scramble: salt.to_vec(),
+            auth_data: auth_data.to_vec(),
         };
-        if let Ok(principal) = self.state.backend.authenticate(&cred).await {
-            let options = SessionOptions {
-                dialect: SqlDialectKind::MySql,
-                ident_policy: IdentifierPolicyKind::MySql,
-                client: ClientInfo {
-                    user: principal.user.clone(),
-                    host: self.state.peer_host.clone(),
-                },
-                initial_db: None,
-            };
-            if let Ok(handle) = self.state.backend.open_session(principal, options).await {
+        let Ok(principal) = self.state.backend.authenticate(&cred).await else {
+            return false;
+        };
+        let options = SessionOptions {
+            dialect: SqlDialectKind::MySql,
+            ident_policy: IdentifierPolicyKind::MySql,
+            client: ClientInfo {
+                user: principal.user.clone(),
+                host: self.state.peer_host.clone(),
+            },
+            initial_db: None,
+        };
+        match self.state.backend.open_session(principal, options).await {
+            Ok(handle) => {
                 *lock_mutex(&self.state.session) = Some(handle);
+                true
             }
+            Err(_) => false,
         }
-        false
     }
 
     async fn on_prepare<'a>(
@@ -556,15 +568,21 @@ mod tests {
         opens: AtomicUsize,
         closes: AtomicUsize,
         saw_empty_password: Mutex<bool>,
+        last: Mutex<Option<Credential>>,
     }
 
     impl RecordingBackend {
         fn allowing() -> Self {
+            Self::new(true)
+        }
+
+        fn new(allow: bool) -> Self {
             Self {
-                allow: true,
+                allow,
                 opens: AtomicUsize::new(0),
                 closes: AtomicUsize::new(0),
                 saw_empty_password: Mutex::new(false),
+                last: Mutex::new(None),
             }
         }
     }
@@ -578,6 +596,7 @@ mod tests {
             );
             assert!(cred.database.is_none());
             *self.saw_empty_password.lock().unwrap() = true;
+            *self.last.lock().unwrap() = Some(cred.clone());
             if self.allow {
                 Ok(Principal {
                     user: cred.user.clone(),
@@ -627,6 +646,47 @@ mod tests {
         async fn close_session(&self, _session: SessionHandle) {
             self.closes.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    async fn shim_authenticate(state: Arc<ConnectionState>, auth_data: &[u8]) -> bool {
+        let shim = MysqlShim { state };
+        <MysqlShim as AsyncMysqlShim<Vec<u8>>>::authenticate(
+            &shim,
+            NATIVE_PASSWORD,
+            b"root",
+            &[b's'; SALT_LEN],
+            auth_data,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn wire_bytes_reach_the_backend_and_acceptance_opens_a_session() {
+        let backend = Arc::new(RecordingBackend::allowing());
+        let cleanups = CleanupRegistry::new();
+        let state = Arc::new(test_state(backend.clone(), cleanups.clone()));
+        assert!(shim_authenticate(Arc::clone(&state), &[7u8; 20]).await);
+        let cred = backend.last.lock().unwrap().clone().unwrap();
+        assert_eq!(cred.user, "root");
+        assert_eq!(cred.plugin, NATIVE_PASSWORD);
+        assert_eq!(cred.scramble, vec![b's'; SALT_LEN]);
+        assert_eq!(cred.auth_data, vec![7u8; 20]);
+        assert!(cred.password.is_empty());
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
+        assert!(lock_mutex(&state.session).is_some());
+        schedule_close(&state);
+        cleanups.join_all().await;
+        assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn backend_refusal_rejects_without_opening_a_session() {
+        let backend = Arc::new(RecordingBackend::new(false));
+        let cleanups = CleanupRegistry::new();
+        let state = Arc::new(test_state(backend.clone(), cleanups));
+        assert!(!shim_authenticate(Arc::clone(&state), &[]).await);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 0);
+        assert!(lock_mutex(&state.session).is_none());
     }
 
     #[test]
