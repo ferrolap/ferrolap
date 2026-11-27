@@ -12,7 +12,7 @@ mod variables;
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
@@ -36,8 +36,9 @@ use ferrolap_query::{
 };
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
-    CheckedCommitter, CommitOp, CommitOutcome, DdlExecutor, DdlOutcome, FileChanges, MemCommitter,
-    MemEngine, PendingCommit, TableFormat, Version, decode_table_head,
+    CheckedCommitter, CommitOp, CommitOutcome, DdlExecutor, DdlOutcome, DurableLocalFileSystem,
+    FileChanges, MemCommitter, MemEngine, PendingCommit, StagedOrphanGcStats, TableFormat, Version,
+    decode_table_head,
 };
 
 /// Parquet 元数据缓存与缓存键查找计数（存储设计 §7）。
@@ -101,6 +102,14 @@ pub struct Engine {
     snapshot_cache: Arc<SnapshotCache>,
     /// 置位后拒绝新的协议会话；由 [`Engine::close_all_sessions`] 设置。
     shutting_down: AtomicBool,
+    /// `[storage] orphan_grace_period`，用于 §5.7 `#<n>` 残留收集。
+    orphan_grace_period: Duration,
+    /// `[storage] gc_clock_skew_margin`。
+    gc_clock_skew_margin: Duration,
+    /// 本地后端挂接后用于遍历并删除泄漏的 `#<n>`；memory 路径保持 `None`。
+    staging: Mutex<Option<Arc<DurableLocalFileSystem>>>,
+    /// 是否已在后台运行时启动 `#<n>` 收集循环。
+    staged_orphan_gc_started: AtomicBool,
 }
 
 /// 引擎使用的表格式、提交器与扫描入口（M4 Q7）。
@@ -269,6 +278,8 @@ impl Engine {
             ));
         }
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
+        let orphan_grace_period = parse_duration(&config.storage.orphan_grace_period)?;
+        let gc_clock_skew_margin = parse_duration(&config.storage.gc_clock_skew_margin)?;
         let memory_limit_percent = config.query.memory_limit_percent()?;
         let metadata_cache = config.storage.cache.metadata_cache_bytes()?;
         let accounts = auth::Accounts::from_config(&config.auth.users)?;
@@ -308,7 +319,7 @@ impl Engine {
             txn_timeout,
             metadata,
             objects,
-            create_max_age: parse_duration(&config.storage.orphan_grace_period)? / 2,
+            create_max_age: orphan_grace_period / 2,
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(BTreeMap::new()),
             protocol_sessions: Mutex::new(BTreeMap::new()),
@@ -322,6 +333,10 @@ impl Engine {
             cleanup: cleanup::Cleanup::default(),
             background: background::Background::default(),
             shutting_down: AtomicBool::new(false),
+            orphan_grace_period,
+            gc_clock_skew_margin,
+            staging: Mutex::new(None),
+            staged_orphan_gc_started: AtomicBool::new(false),
         })
     }
 
@@ -389,7 +404,95 @@ impl Engine {
     /// Recover interrupted transactions and database drops before serving requests.
     pub async fn recover_on_startup(&self) -> Result<()> {
         self.transactions.recover_on_startup().await?;
-        self.ddl_executor().resume_database_drops().await
+        self.ddl_executor().resume_database_drops().await?;
+        // `#<n>` 收集失败不得阻断启动（§5.7：读不到事务状态或列举失败则跳过本轮）。
+        let _ = self.collect_staged_orphans().await;
+        self.spawn_staged_orphan_gc_loop();
+        Ok(())
+    }
+
+    /// 挂接本地对象存储，供启动与后台收集泄漏的 `#<n>` 暂存。
+    ///
+    /// memory 路径与 [`Engine::open`] 不调用本方法。可重复调用，后一次覆盖前一次。
+    pub fn attach_staged_orphan_gc(&self, store: Arc<DurableLocalFileSystem>) {
+        *self.staging.lock().unwrap_or_else(PoisonError::into_inner) = Some(store);
+    }
+
+    /// 按当前配置的宽限期、时钟余量和 `oldest_active_start()` 收集 `#<n>` 残留。
+    ///
+    /// 未挂接本地存储时返回全零计数。读不到事务状态时返回错误，由调用方跳过本轮。
+    pub async fn collect_staged_orphans(&self) -> Result<StagedOrphanGcStats> {
+        self.collect_staged_orphans_at(
+            SystemTime::now(),
+            self.orphan_grace_period,
+            self.gc_clock_skew_margin,
+        )
+        .await
+    }
+
+    /// 用调用方给定的时刻与宽限参数收集 `#<n>` 残留，供测试覆盖在途事务保护。
+    #[doc(hidden)]
+    pub async fn collect_staged_orphans_at(
+        &self,
+        now: SystemTime,
+        grace: Duration,
+        margin: Duration,
+    ) -> Result<StagedOrphanGcStats> {
+        let Some(store) = self
+            .staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(StagedOrphanGcStats::default());
+        };
+        let oldest = self.transactions.oldest_active_start().await?;
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle
+                .spawn_blocking(move || {
+                    store.collect_unpublished_staging(now, grace, margin, oldest)
+                })
+                .await
+                .map_err(|err| Error::internal(format!("staged orphan gc join: {err}")))?,
+            Err(_) => store.collect_unpublished_staging(now, grace, margin, oldest),
+        }
+    }
+
+    fn spawn_staged_orphan_gc_loop(&self) {
+        let store = self
+            .staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(store) = store else {
+            return;
+        };
+        if self.staged_orphan_gc_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // §5.7 只为无主前缀给出了 24 小时的低频初始周期，未单独规定 `#<n>`
+        // 收集间隔，也未新增配置项。本循环沿用该已写明的初始值，正式间隔待确认。
+        const STAGED_ORPHAN_GC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+        let grace = self.orphan_grace_period;
+        let margin = self.gc_clock_skew_margin;
+        let transactions = Arc::clone(&self.transactions);
+        drop(self.background.spawn(async move {
+            loop {
+                tokio::time::sleep(STAGED_ORPHAN_GC_INTERVAL).await;
+                let oldest = match transactions.oldest_active_start().await {
+                    Ok(oldest) => oldest,
+                    Err(_) => continue,
+                };
+                let now = SystemTime::now();
+                let store = Arc::clone(&store);
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.collect_unpublished_staging(now, grace, margin, oldest)
+                })
+                .await;
+            }
+            #[allow(unreachable_code)]
+            Ok(())
+        }));
     }
 
     fn ddl_executor(&self) -> DdlExecutor<'_> {
@@ -1091,5 +1194,7 @@ impl QueryBackend for Engine {
 mod backend_tests;
 #[cfg(test)]
 mod mysql_function_tests;
+#[cfg(test)]
+mod staged_gc_tests;
 #[cfg(test)]
 mod tests;

@@ -842,6 +842,8 @@ pub struct ObjectStoreBinding {
     pub store: Arc<dyn ObjectStore>,
     /// 与 `store` 对应的关闭栅栏，幂等。
     pub close: Arc<dyn ObjectStoreClose>,
+    /// 本地后端的持久文件系统，供 §5.7 `#<n>` 残留收集使用；memory 路径为 `None`。
+    pub staging: Option<Arc<crate::DurableLocalFileSystem>>,
 }
 
 /// 给调用方注入的对象存储加上关闭栅栏，供测试与 [`ObjectStoreBinding`] 使用。
@@ -850,6 +852,7 @@ pub fn bind_object_store(store: Arc<dyn ObjectStore>) -> ObjectStoreBinding {
     ObjectStoreBinding {
         store: Arc::clone(&fenced) as Arc<dyn ObjectStore>,
         close: fenced,
+        staging: None,
     }
 }
 
