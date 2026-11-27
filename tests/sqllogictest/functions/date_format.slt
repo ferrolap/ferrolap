@@ -1,0 +1,39 @@
+# date_format: MySQL format specifiers. Unknown specifiers are emitted literally.
+
+query T
+SELECT date_format('2024-02-09 13:04:05.123456', '%Y %y %m %c %d %e %H %h %i %s %f %p %W %a %M %b %j %T %%')
+----
+2024 24 02 2 09 9 13 01 04 05 123456 PM Friday Fri February Feb 040 13:04:05 %
+
+query T
+SELECT date_format(NULL, '%Y')
+----
+NULL
+
+query T
+SELECT date_format(DATE '2024-02-29', '%T')
+----
+00:00:00
+
+query T
+SELECT date_format('2024-02-29', NULL)
+----
+NULL
+
+query T
+SELECT date_format('2024-02-29', '')
+----
+(empty)
+
+query TT
+SELECT date_format('2024-02-11 01:04:05', '%k %l %I %r %S %w %D %Q %'), date_format('2024-02-22 23:01:02', '%k %l %r %w %D')
+----
+1 1 01 01:04:05 AM 05 0 11th Q % 23 11 11:01:02 PM 4 22nd
+
+query TTTTTTT
+SELECT date_format(DATE '2017-01-01', '%U %u %V %v %X %x'), date_format(DATE '2018-01-01', '%U %u %V %v %X %x'), date_format(DATE '2018-12-31', '%U %u %V %v %X %x'), date_format(DATE '2021-01-01', '%U %u %V %v %X %x'), date_format(DATE '2021-01-03', '%U %u %V %v %X %x'), date_format(DATE '2021-01-04', '%U %u %V %v %X %x'), to_char(DATE '2024-02-09', '%M')
+----
+01 00 01 52 2017 2016 00 01 53 01 2017 2018 52 53 52 01 2018 2019 00 00 52 53 2020 2020 01 00 01 53 2021 2020 01 01 01 01 2021 2021 00
+
+statement error ^invalid argument: .*date_format
+SELECT date_format('2024-01-01')

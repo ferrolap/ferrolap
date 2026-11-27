@@ -1,0 +1,24 @@
+# concat_ws: skip NULL values, keep empty strings; a NULL separator yields NULL.
+
+query T
+SELECT concat_ws(',', 'a', NULL, '', 'b')
+----
+a,,b
+
+query T
+SELECT concat_ws(NULL, 'a')
+----
+NULL
+
+query T
+SELECT concat_ws('', 'a', 'b')
+----
+ab
+
+query T
+SELECT concat_ws(',', CAST(NULL AS VARCHAR))
+----
+(empty)
+
+statement error ^invalid argument: .*concat_ws
+SELECT concat_ws(',')

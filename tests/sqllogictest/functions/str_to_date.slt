@@ -1,0 +1,64 @@
+# str_to_date: DATE / TIME / DATETIME from a constant format; mismatch yields NULL; trailing input is ignored.
+
+query ?
+SELECT str_to_date('2024/2/29', '%Y/%c/%e')
+----
+2024-02-29
+
+query ?
+SELECT str_to_date(NULL, '%Y-%m-%d')
+----
+NULL
+
+query ??
+SELECT str_to_date('Thursday Thu February Feb 29 24', '%W %a %M %b %d %y'), str_to_date('24 060', '%y %j')
+----
+2024-02-29 2024-02-29
+
+query ?
+SELECT str_to_date('1970-01-01 12:04:05.123456 AM %', '%Y-%m-%d %h:%i:%s.%f %p %%')
+----
+1970-01-01T00:04:05.123456
+
+query ?
+SELECT str_to_date('23:59:59', '%T')
+----
+23:59:59
+
+query ?
+SELECT str_to_date('2024-01-01 02:03:04', '%Y-%m-%d %H:%i:%s')
+----
+2024-01-01T02:03:04
+
+query ??
+SELECT str_to_date('1000-02-01', '%Y-%m-%d'), str_to_date('23:59:59.9', '%T.%f')
+----
+1000-02-01 23:59:59.900
+
+query ?????
+SELECT str_to_date('2024-02-29abc', '%Y-%m-%d'), str_to_date('2024/02/29', '%Y-%m-%d'), str_to_date('2024-02-29 13:04:05.9尾部', '%Y-%m-%d %T.%f'), str_to_date('Feb 29 2024尾部', '%b %d %Y'), str_to_date('2024', '%Q')
+----
+2024-02-29 NULL 2024-02-29T13:04:05.900 2024-02-29 NULL
+
+query ?
+SELECT str_to_date('11:04:05 PMtail', '%r')
+----
+23:04:05
+
+query ?????
+SELECT str_to_date('2020 52 Friday', '%X %V %W'), str_to_date('2020 01 Monday', '%x %v %W'), str_to_date('2021 00 Friday', '%Y %U %W'), str_to_date('2021 00 Fri', '%Y %u %a'), str_to_date('5|52|2020 13:04:05tail', '%w|%V|%X %T')
+----
+2021-01-01 2019-12-30 2021-01-01 2021-01-01 2021-01-01T13:04:05
+
+query ??
+SELECT str_to_date('2021-01-01 00', '%Y-%m-%d %U'), str_to_date('2021-01-01 2020 53', '%Y-%m-%d %x %v')
+----
+2021-01-01 2021-01-01
+
+query ????
+SELECT str_to_date('2020 52 Friday', '%X %v %W'), str_to_date('2020 52 Friday', '%x %V %W'), str_to_date('2020 00 Friday', '%X %V %W'), str_to_date('2020 52', '%X %V')
+----
+NULL NULL NULL NULL
+
+statement error ^invalid argument: .*str_to_date
+SELECT str_to_date('2024')

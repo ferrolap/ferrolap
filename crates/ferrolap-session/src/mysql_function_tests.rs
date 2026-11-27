@@ -1,6 +1,8 @@
 use arrow::array::Array;
 use arrow::datatypes::{DataType, TimeUnit};
 use arrow::util::display::array_value_to_string;
+use ferrolap_protocol::QueryOutput;
+use futures::StreamExt;
 
 use super::{EmbeddedSession, Engine, tests::batch};
 
@@ -242,6 +244,38 @@ async fn mysql_curdate_and_now() {
     for (name, diagnostic) in [("curdate", "current_date"), ("now", "now")] {
         rejects(&session, &format!("{name}(NULL)"), diagnostic).await;
         rejects(&session, &format!("{name}(1, 2)"), diagnostic).await;
+    }
+}
+
+/// slt `?` maps Date, Timestamp, and Boolean the same, so empty-result `.slt`
+/// cases cannot lock the return type. Assert the Arrow schema here instead.
+#[tokio::test]
+async fn mysql_curdate_and_now_empty_result_schema() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for (sql, expect_date) in [
+        ("SELECT curdate() WHERE 1 = 0", true),
+        ("SELECT now() WHERE 1 = 0", false),
+    ] {
+        let QueryOutput::Rows { schema, mut stream } = session.execute_sql(sql).await.unwrap()
+        else {
+            panic!("{sql}: expected rows");
+        };
+        let mut rows = 0usize;
+        while let Some(batch) = stream.next().await {
+            rows += batch.unwrap().num_rows();
+        }
+        assert_eq!(rows, 0, "{sql} should have no rows");
+        assert_eq!(schema.fields().len(), 1, "{sql}");
+        let data_type = schema.field(0).data_type();
+        if expect_date {
+            assert_eq!(data_type, &DataType::Date32, "{sql}: {data_type:?}");
+        } else {
+            assert!(
+                matches!(data_type, DataType::Timestamp(..)),
+                "{sql}: {data_type:?}"
+            );
+        }
     }
 }
 

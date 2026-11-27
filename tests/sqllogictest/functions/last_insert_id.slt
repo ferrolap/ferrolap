@@ -1,0 +1,29 @@
+# last_insert_id(): always 0 in M2 (no auto-increment). Only the zero-argument form is accepted.
+
+query I
+SELECT last_insert_id()
+----
+0
+
+statement ok
+CREATE DATABASE items
+
+statement ok
+USE items
+
+statement ok
+CREATE TABLE t (id BIGINT)
+
+statement count 1
+INSERT INTO t SELECT last_insert_id() + 7
+
+query II
+SELECT last_insert_id(), (SELECT id FROM t)
+----
+0 7
+
+statement error ^invalid argument: .*last_insert_id
+SELECT last_insert_id(NULL)
+
+statement error ^invalid argument: .*last_insert_id
+SELECT last_insert_id(3)
