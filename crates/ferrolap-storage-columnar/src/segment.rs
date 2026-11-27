@@ -128,19 +128,37 @@ pub(crate) struct EncodedSegment {
     pub uncompressed: Vec<u64>,
 }
 
+/// Rows handed to the Parquet writer per call, so that encoder memory can be
+/// reported while a row group is being built.
+const ENCODE_CHUNK_ROWS: usize = 64 * 1024;
+
 /// Encode an already-sorted batch as one Parquet segment.
+///
+/// `track` receives the encoder's current memory (in-progress row group plus
+/// encoded bytes so far) after each chunk; the final value is the full
+/// encoded size.
 pub(crate) fn encode_segment(
     schema: &SchemaRef,
     props: &WriterProperties,
     batch: &RecordBatch,
+    mut track: impl FnMut(u64),
 ) -> Result<EncodedSegment> {
     let batch = RecordBatch::try_new(Arc::clone(schema), batch.columns().to_vec())
         .map_err(|err| Error::internal(format!("segment batch: {err}")))?;
     let mut buffer = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut buffer, Arc::clone(schema), Some(props.clone()))
         .map_err(parquet_error)?;
-    writer.write(&batch).map_err(parquet_error)?;
+    let mut offset = 0;
+    while offset < batch.num_rows() {
+        let len = ENCODE_CHUNK_ROWS.min(batch.num_rows() - offset);
+        writer
+            .write(&batch.slice(offset, len))
+            .map_err(parquet_error)?;
+        offset += len;
+        track((writer.memory_size() + writer.bytes_written()) as u64);
+    }
     let metadata = writer.close().map_err(parquet_error)?;
+    track(buffer.len() as u64);
     let mut uncompressed = vec![0u64; schema.fields().len()];
     for row_group in metadata.row_groups() {
         for (index, column) in row_group.columns().iter().enumerate() {

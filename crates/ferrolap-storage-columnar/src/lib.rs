@@ -20,6 +20,7 @@
 #![deny(missing_docs)]
 
 mod bucket;
+mod budget;
 mod cache;
 mod commit;
 mod faults;

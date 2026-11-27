@@ -415,6 +415,13 @@ mod tests {
         // all-0xFF case cannot occur for strings.)
         let value = "\u{7f}".repeat(70);
         assert_eq!(truncate_max_utf8(&value), None);
+        // "¿" is C2 BF; the carry gives C2 C0, which is not UTF-8 either.
+        let value = format!("{}¿zz", "a".repeat(62));
+        assert_eq!(truncate_max_utf8(&value), None);
+        assert_eq!(
+            truncate_min_utf8(&value),
+            StatValue::Utf8(format!("{}¿", "a".repeat(62)))
+        );
         let value = format!("{}a", "b".repeat(70));
         let StatValue::Utf8(max) = truncate_max_utf8(&value).unwrap() else {
             panic!()

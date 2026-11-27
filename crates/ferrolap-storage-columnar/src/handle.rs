@@ -1,7 +1,6 @@
 //! Table handle, writer, reader, and lazy Snapshot load / recovery.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -23,6 +22,7 @@ use object_store::path::Path;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::ColumnarWriteConfig;
+use crate::budget::TxnShared;
 use crate::cache::SnapshotCache;
 use crate::faults::FaultInjector;
 use crate::objects::{LoadError, get_object, put_create, read_manifest, read_snapshot};
@@ -46,19 +46,6 @@ pub(crate) struct FormatState {
     overlay: Mutex<Option<Arc<dyn CommitHooks>>>,
     write_config: Mutex<ColumnarWriteConfig>,
     txns: Mutex<HashMap<(TableId, TxnId), Weak<TxnShared>>>,
-}
-
-/// Write-buffer bytes and written-but-uncommitted segment count shared by
-/// all live writers of one transaction on one table (§6.2 "本事务写缓冲",
-/// §6.3 "本事务已写文件数"; S11 allows several writers per transaction).
-///
-/// Writers hold the `Arc`; the entry disappears with the last live writer.
-/// Segments of writers that already finished are not counted for writers
-/// opened later in the same transaction; the commit-time check still applies.
-#[derive(Default)]
-pub(crate) struct TxnShared {
-    pub memory: AtomicU64,
-    pub files: AtomicU64,
 }
 
 impl FormatState {

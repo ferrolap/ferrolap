@@ -3,7 +3,6 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use arrow::array::{ArrayRef, UInt32Array};
@@ -23,17 +22,32 @@ use parquet::file::properties::WriterProperties;
 
 use crate::ColumnarWriteConfig;
 use crate::bucket::BucketRouter;
+use crate::budget::{MemReservation, TxnShared};
 use crate::faults::{FaultInjector, FaultPoint};
-use crate::handle::{FormatState, TxnShared, create_age_timestamp_fallback, read_published_head};
+use crate::handle::{FormatState, create_age_timestamp_fallback, read_published_head};
 use crate::objects::{put_create, read_snapshot};
 use crate::segment::{encode_segment, segment_schema, sort_positions, table_properties};
 use crate::stats::{StatsPart, column_stats, covered_columns, merge_stats, sort_key_ranges};
 
 /// One `(writer, bucket)` MemTable: buffered batches without row merging.
-#[derive(Default)]
+/// Its bytes are reserved in the transaction budget until the MemTable is
+/// dropped (after its segment is stored, on error, or on cancellation).
 struct MemTable {
     batches: Vec<RecordBatch>,
-    bytes: u64,
+    reservation: MemReservation,
+}
+
+impl MemTable {
+    fn new(shared: &Arc<TxnShared>) -> Self {
+        Self {
+            batches: Vec::new(),
+            reservation: MemReservation::empty(shared),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.reservation.bytes()
+    }
 }
 
 pub(crate) struct WriterInit {
@@ -60,7 +74,6 @@ pub(crate) struct ColumnarWriter {
     covered: Vec<usize>,
     router: BucketRouter,
     memtables: Vec<MemTable>,
-    buffered: u64,
     files: Vec<DataFileEntry>,
     store: Arc<dyn ObjectStore>,
     head: TableHead,
@@ -72,18 +85,10 @@ pub(crate) struct ColumnarWriter {
     base_files: u32,
     state: Arc<FormatState>,
     shared: Arc<TxnShared>,
-    /// Set after a failure that may have left some segments written: the
-    /// writer must not produce a `PendingCommit` for a partial write.
+    /// Set while a `write()` is in progress and left set if it fails or is
+    /// cancelled: some segments may be written, so the writer must not
+    /// produce a `PendingCommit` for a partial write.
     failed: bool,
-}
-
-impl Drop for ColumnarWriter {
-    fn drop(&mut self) {
-        // Release this writer's share of the transaction write buffer.
-        self.shared
-            .memory
-            .fetch_sub(self.buffered, Ordering::AcqRel);
-    }
 }
 
 fn file_limit_error(files: u64, limit: u32) -> Error {
@@ -106,7 +111,7 @@ impl ColumnarWriter {
             | ferrolap_catalog::BucketScheme::Hash { buckets, .. } => *buckets as usize,
         };
         let mut memtables = Vec::with_capacity(buckets);
-        memtables.resize_with(buckets, MemTable::default);
+        memtables.resize_with(buckets, || MemTable::new(&init.shared));
         Ok(Self {
             segment_schema: segment_schema(&init.table),
             covered: covered_columns(&init.table),
@@ -116,7 +121,6 @@ impl ColumnarWriter {
             sort,
             router,
             memtables,
-            buffered: 0,
             files: Vec::new(),
             store: init.store,
             head: init.head,
@@ -146,42 +150,13 @@ impl ColumnarWriter {
         Ok(())
     }
 
-    fn add_buffered(&mut self, bytes: u64) {
-        self.buffered = self.buffered.saturating_add(bytes);
-        self.shared.memory.fetch_add(bytes, Ordering::AcqRel);
-    }
-
-    fn release_buffered(&mut self, bytes: u64) {
-        let bytes = bytes.min(self.buffered);
-        self.buffered -= bytes;
-        self.shared.memory.fetch_sub(bytes, Ordering::AcqRel);
-    }
-
-    /// Flush this writer's largest MemTables until `extra` more bytes fit in
-    /// the transaction's write buffer, or nothing of ours is left to flush.
-    async fn make_room(&mut self, extra: u64) -> Result<()> {
-        let Some(quota) = self.opts.memory_quota else {
-            return Ok(());
-        };
-        while self
-            .shared
-            .memory
-            .load(Ordering::Acquire)
-            .saturating_add(extra)
-            > quota
-        {
-            let Some((bucket, _)) = self
-                .memtables
-                .iter()
-                .enumerate()
-                .filter(|(_, memtable)| memtable.bytes > 0)
-                .max_by_key(|(_, memtable)| memtable.bytes)
-            else {
-                break;
-            };
-            self.flush(bucket).await?;
-        }
-        Ok(())
+    fn largest_memtable(&self) -> Option<usize> {
+        self.memtables
+            .iter()
+            .enumerate()
+            .filter(|(_, memtable)| !memtable.batches.is_empty())
+            .max_by_key(|(_, memtable)| memtable.bytes())
+            .map(|(bucket, _)| bucket)
     }
 
     /// Route one slice into the bucket MemTables and flush on thresholds.
@@ -201,15 +176,38 @@ impl ColumnarWriter {
             }
             let part = take_rows(&self.schema, &batch, &UInt32Array::from(indices))?;
             let bytes = part.get_array_memory_size() as u64;
-            // Early flush instead of spilling (§6.2): make room first so the
-            // transaction's write buffer stays within `memory_quota`.
-            self.make_room(bytes).await?;
-            let memtable = &mut self.memtables[bucket];
-            memtable.bytes = memtable.bytes.saturating_add(bytes);
-            memtable.batches.push(part);
-            self.add_buffered(bytes);
-            if self.memtables[bucket].bytes >= self.config.write_buffer_size {
-                self.flush(bucket).await?;
+            // Early flush instead of spilling (§6.2): atomically reserve room
+            // in the transaction's write buffer, flushing our own largest
+            // MemTables until it fits.
+            let reservation = loop {
+                if let Some(reservation) = self.shared.try_reserve(bytes, self.opts.memory_quota) {
+                    break Some(reservation);
+                }
+                match self.largest_memtable() {
+                    Some(largest) => self.flush(largest).await?,
+                    None => break None,
+                }
+            };
+            match reservation {
+                Some(reservation) => {
+                    let memtable = &mut self.memtables[bucket];
+                    memtable.reservation.absorb(reservation);
+                    memtable.batches.push(part);
+                    if memtable.bytes() >= self.config.write_buffer_size {
+                        self.flush(bucket).await?;
+                    }
+                }
+                None => {
+                    // Other writers of this transaction hold the budget and we
+                    // have nothing buffered to release: do not buffer the part
+                    // at all, write it straight out as its own segment. Its
+                    // bytes are counted while it is encoded.
+                    let memtable = MemTable {
+                        batches: vec![part],
+                        reservation: self.shared.force_reserve(bytes),
+                    };
+                    self.write_segment(bucket, memtable).await?;
+                }
             }
         }
         Ok(())
@@ -245,26 +243,34 @@ impl ColumnarWriter {
     }
 
     /// Sort a bucket's MemTable and write it as one Parquet segment.
-    ///
-    /// The MemTable's bytes stay counted in the write buffer until the
-    /// segment has been encoded and stored.
     async fn flush(&mut self, bucket: usize) -> Result<()> {
         if self.memtables[bucket].batches.is_empty() {
             return Ok(());
         }
+        let memtable = std::mem::replace(&mut self.memtables[bucket], MemTable::new(&self.shared));
+        self.write_segment(bucket, memtable).await
+    }
+
+    /// Write `memtable` as one segment of `bucket`.
+    ///
+    /// The MemTable's reservation and the encoder's memory stay counted until
+    /// the segment is stored; both guards are released exactly once on
+    /// success, error, or cancellation.
+    async fn write_segment(&mut self, bucket: usize, memtable: MemTable) -> Result<()> {
         // Small-file protection while writing (§6.3): latest published
-        // Snapshot + this transaction's written segments + this one.
-        let files =
-            u64::from(self.published_files().await) + self.shared.files.load(Ordering::Acquire) + 1;
-        if files > u64::from(self.config.max_files_per_table) {
-            return Err(file_limit_error(files, self.config.max_files_per_table));
-        }
-        let memtable = std::mem::take(&mut self.memtables[bucket]);
-        let flushed_bytes = memtable.bytes;
+        // Snapshot + this transaction's claimed segments + this one, claimed
+        // atomically across the transaction's writers.
+        let published = u64::from(self.published_files().await);
+        let slot = self
+            .shared
+            .try_claim_file(published, self.config.max_files_per_table)
+            .map_err(|files| file_limit_error(files, self.config.max_files_per_table))?;
         let batch = concat_batches(&self.schema, &memtable.batches).map_err(arrow_error)?;
-        drop(memtable);
         let batch = self.sort_batch(batch)?;
-        let encoded = encode_segment(&self.segment_schema, &self.props, &batch)?;
+        let mut encoding = MemReservation::empty(&self.shared);
+        let encoded = encode_segment(&self.segment_schema, &self.props, &batch, |bytes| {
+            encoding.resize(bytes)
+        })?;
         let mut columns = Vec::with_capacity(self.covered.len());
         for &index in &self.covered {
             columns.push(column_stats(
@@ -289,9 +295,11 @@ impl ColumnarWriter {
             sort_key: self.table.clustering_key.clone(),
             deletion_vector: None,
         };
+        drop(batch);
         put_create(self.store.as_ref(), &path, encoded.bytes).await?;
-        self.shared.files.fetch_add(1, Ordering::AcqRel);
-        self.release_buffered(flushed_bytes);
+        slot.keep();
+        drop(memtable);
+        drop(encoding);
         self.faults.check(FaultPoint::AfterDataFile)?;
         self.files.push(entry);
         Ok(())
@@ -401,11 +409,11 @@ impl TableWriter for ColumnarWriter {
         if rows == 0 {
             return Ok(());
         }
-        let result = self.write_sliced(batch).await;
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        // Cancellation-safe: stays set unless the whole write succeeds.
+        self.failed = true;
+        self.write_sliced(batch).await?;
+        self.failed = false;
+        Ok(())
     }
 
     async fn finish(mut self: Box<Self>) -> Result<PendingCommit> {

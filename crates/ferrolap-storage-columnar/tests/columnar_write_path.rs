@@ -153,8 +153,15 @@ struct Harness {
 
 impl Harness {
     async fn new(table: TableMeta, config: ColumnarWriteConfig) -> Self {
+        Self::with_store(table, config, Arc::new(InMemory::new())).await
+    }
+
+    async fn with_store(
+        table: TableMeta,
+        config: ColumnarWriteConfig,
+        store: Arc<dyn ObjectStore>,
+    ) -> Self {
         let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = ColumnarFormat::new()
             .with_meta(Arc::clone(&meta))
             .with_write_config(config);
@@ -770,4 +777,121 @@ async fn memory_quota_is_shared_by_writers_of_one_transaction() {
     let pending = alone.finish().await.unwrap();
     assert_eq!(harness.manifest(&pending).await.files.len(), 1);
     drop(first);
+}
+
+/// Object store whose data-segment puts hang while `block` is set.
+#[derive(Debug)]
+struct BlockingStore {
+    inner: InMemory,
+    block: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Display for BlockingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BlockingStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for BlockingStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if self.block.load(std::sync::atomic::Ordering::SeqCst)
+            && location.as_ref().contains("/data/")
+        {
+            futures::future::pending::<()>().await;
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test]
+async fn cancelled_write_poisons_the_writer_and_releases_its_budget() {
+    let table = wide_table(17, BucketScheme::Random { buckets: 1 });
+    let store = Arc::new(BlockingStore {
+        inner: InMemory::new(),
+        block: std::sync::atomic::AtomicBool::new(false),
+    });
+    let config = ColumnarWriteConfig {
+        write_buffer_size: 1,
+        max_files_per_table: 3,
+    };
+    let harness = Harness::with_store(table.clone(), config, store.clone()).await;
+    let handle = harness.handle();
+    let batch = wide_batch(&table, &[1, 2, 3]);
+    let quota = batch.get_array_memory_size() as u64 * 2;
+    let mut writer = handle.writer(TxnId(1), opts(Some(quota))).await.unwrap();
+    writer.write(wide_batch(&table, &[1])).await.unwrap();
+    store.block.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        writer.write(batch.clone()),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the segment put was still pending");
+    store
+        .block
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let err = writer.write(batch.clone()).await.unwrap_err();
+    assert!(err.message().contains("abort the transaction"), "{err}");
+    // The cancelled flush released its MemTable bytes and its file slot: a
+    // second writer of the same transaction can use the full budget and the
+    // remaining slots (1 stored + 2 free of 3).
+    let mut sibling = handle.writer(TxnId(1), opts(Some(quota))).await.unwrap();
+    sibling.write(batch.clone()).await.unwrap();
+    sibling.write(batch).await.unwrap();
+    let pending = sibling.finish().await.unwrap();
+    assert_eq!(harness.manifest(&pending).await.files.len(), 2);
+    let err = writer.finish().await.unwrap_err();
+    assert!(err.message().contains("abort the transaction"), "{err}");
 }
