@@ -125,11 +125,10 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
     }
 }
 
-/// Assemble a server with a caller-supplied object store.
+/// 用调用方提供的对象存储组装服务器。
 ///
-/// Hidden from the product API; tests inject a store that can observe and
-/// hold object writes. The supplied store replaces the one built from
-/// `[storage] backend`; the engine still uses the columnar format.
+/// 不属于产品 API；测试借此注入可观察、可阻塞对象写入的存储。注入的存储
+/// 取代按 `[storage] backend` 构造的存储，引擎仍使用列存表格式。
 #[doc(hidden)]
 pub fn run_with_objects(config: &Path, objects: Arc<dyn ObjectStore>) -> Result<Arc<Server>> {
     let loaded = Config::load_path(config)?;

@@ -1182,10 +1182,10 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 ### 7.1 不可变对象与缓存键（架构师 M4 Q6b 定案第 1 条）
 
 - **对象不可变，禁止同路径替换。** 适用于 Parquet 数据文件（Segment）和 Snapshot / Manifest 文件。表的当前版本只由 MetaStore 中的 `TableHead` 决定，对象本身发布后不再变化。
-- **写入一律仅创建。** 用 `PutMode::Create`，路径带唯一 id（UUIDv7）且不复用。GC 只删除，不在原路径重写。路径已存在时返回 `Internal`；唯一例外是 S3 条件 PUT 超时或返回 412：这时读回整份字节比较，相同才算成功。现状：列存写 Parquet 段、Manifest 和初始 Snapshot 用的 `put_create` 遇到已存在时读回比较，字节相同算成功、不同返回 `Internal`；提交器第 4 步写新 Snapshot（`MemCommitter` 的 `put_object`）遇到已存在直接返回 `Internal`。路径唯一，正常情况下不会走到这两个分支；S3 后端落地（存储 S1）时再按上面的例外核对这两处。
+- **写入一律仅创建。** 用 `PutMode::Create`，路径带唯一 id（UUIDv7）且不复用。GC 只删除，不在原路径重写。路径已存在时返回 `Internal`；唯一例外是 S3 条件 PUT 超时或返回 412：这时读回整份字节比较，相同才算成功。现状（M4 Q7）：列存写 Parquet 段、Manifest 和初始 Snapshot 用的 `put_create`，以及提交器第 4 步写新 Snapshot 用的 `put_object`，遇到已存在一律返回 `Internal`（字节相同也一样），原对象不变。上面的 S3 例外只属于 S3 后端，S3 后端落地时再加；当前 memory 与 local 后端都不走例外。
 - **缓存键不加 ETag 或版本号。** 快照缓存按 `(表, Snapshot 路径)` 做键；Parquet 元数据缓存按对象路径做键，`ObjectMeta` 直接取自 Manifest 的同一条记录（`e_tag`、`version` 为空），DataFusion 按大小与修改时间做的条目校验在当前格式下不会失败。因此两个缓存都不需要失效机制。
 - **以后如需原地替换**（例如外表直接读用户自己的桶），届时再给缓存键加 ETag 或版本号，M4 不做。
-- 测试：`ferrolap-server` 的 `columnar_production` 用例对已发布的 Snapshot、Manifest、Parquet 段按原路径再写，memory 与 local 后端都以 `AlreadyExists` 拒绝，之后查询结果不变，两个缓存都没有新的未命中。
+- 测试：`ferrolap-server` 的 `columnar_production` 用例对已发布的 Snapshot、Manifest、Parquet 段按原路径再写，memory 与 local 后端都以 `AlreadyExists` 拒绝，之后查询结果不变，两个缓存都没有新的未命中；`ferrolap-storage-columnar` 的 `put_create` 单测在两种后端上覆盖同字节与不同字节再写，都返回 `Internal`，原对象不变。
 
 ### 7.2 缓存指标的口径
 
@@ -1200,7 +1200,17 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 ### 7.3 列存生产路径（M4 Q7）
 
-`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（默认仍为 `memory`，issue #18）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，`/metrics` 读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
+`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（默认仍为 `memory`，issue #18）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
+
+各后端的效果：
+
+- `memory`（默认）：只有元数据（redb）跨重启保留，对象随进程消失，重启后已有表的数据不可读。
+- `local`：对象写入 `<data_dir>/storage`（`DurableLocalFileSystem`），数据跨重启保留。
+- `s3`：启动时返回 `Unsupported`（此前会静默改用内存对象存储）。
+
+`/metrics` 是 `ferrolap-http` 路由挂载后才有的能力；当前 `ferrolapd` 入口只做组装，不启动 HTTP 服务。
+
+已知限制：`Server` 释放时不调用本地对象存储的 `close()`（属于 #51 的 Drop 路径，本项不改）。被取消的 INSERT 在请求侧写段或 Manifest 时，阻塞线程上的写入可能在 `LOCK` 释放后才完成，留下未被任何 Snapshot 引用的对象（由 GC 处理，不影响已发布数据）。是否把对象存储关闭栅栏接入 `Server` 的释放顺序需架构师决定。
 
 ## 8. 索引与统计
 

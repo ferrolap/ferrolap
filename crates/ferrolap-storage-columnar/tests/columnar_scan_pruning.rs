@@ -1103,6 +1103,27 @@ async fn one_sided_min_prunes_when_max_is_missing() {
             true,
         ),
         (
+            // 确实返回单侧文件中数据的 `>`。
+            cmp(S, CmpOp::Gt, utf8(&format!("{}1", x7f(70)))),
+            |r| {
+                r.s.as_deref()
+                    .is_some_and(|s| s > format!("{}1", "\u{7f}".repeat(70)).as_str())
+            },
+            true,
+        ),
+        (
+            ScanPredicate::InList {
+                col: ColumnId(S),
+                values: vec![utf8(&format!("{}1", x7f(70)))],
+                negated: true,
+            },
+            |r| {
+                r.s.as_deref()
+                    .is_some_and(|s| s != format!("{}1", "\u{7f}".repeat(70)))
+            },
+            true,
+        ),
+        (
             ScanPredicate::Between {
                 col: ColumnId(S),
                 low: utf8("a"),

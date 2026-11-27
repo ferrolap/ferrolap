@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrolap_catalog::MetaStore;
-use ferrolap_common::{Error, Result, TableId, Version};
+use ferrolap_common::{Error, Result, TableId, TxnId, Version};
 use ferrolap_storage_api::{
-    AfterHeadRead, CheckedCommitter, CommitExtras, CommitHooks, CommitOutcome, Committer,
+    AfterHeadRead, CheckedCommitter, CommitExtras, CommitHooks, CommitOp, CommitOutcome, Committer,
     FileChanges, MemCommitter, PendingCommit, SnapshotDiff, TableHead,
 };
 use object_store::ObjectStore;
@@ -29,6 +29,36 @@ pub struct ColumnarCommitter {
 struct ColumnarHooks {
     state: Arc<FormatState>,
     store: Arc<dyn ObjectStore>,
+}
+
+/// 提交尝试结束（返回或 future 被丢弃）时释放该事务的写入预算。
+///
+/// `PendingCommit` 已被消费：其中的段要么已发布，要么留给 GC，不再计入写入中
+/// 的文件数预检。只有追加 / 替换段的提交才持有预算；TRUNCATE 不写段，其
+/// `TxnId` 来自查询编号，可能与同表并发 INSERT 的事务编号相同，所以不释放，
+/// 以免误删后者的预算条目。
+struct TxnRelease<'a> {
+    state: &'a FormatState,
+    table: TableId,
+    txn: Option<TxnId>,
+}
+
+impl<'a> TxnRelease<'a> {
+    fn new(state: &'a FormatState, table: TableId, pending: &PendingCommit) -> Self {
+        let txn = match pending.op {
+            CommitOp::Truncate => None,
+            CommitOp::Append { .. } | CommitOp::Replace { .. } => Some(pending.txn),
+        };
+        Self { state, table, txn }
+    }
+}
+
+impl Drop for TxnRelease<'_> {
+    fn drop(&mut self) {
+        if let Some(txn) = self.txn {
+            self.state.release_txn(self.table, txn);
+        }
+    }
 }
 
 enum PublishedStatus {
@@ -148,14 +178,11 @@ impl Committer for ColumnarCommitter {
         pending: PendingCommit,
         extras: CommitExtras,
     ) -> Result<CommitOutcome> {
+        // 先装释放守卫再等锁：等锁或提交途中 future 被丢弃时同样释放。
+        let _release = TxnRelease::new(&self.state, table, &pending);
         let lock = self.state.locks.get(table);
         let _guard = lock.lock().await;
-        let txn = pending.txn;
-        let outcome = self.inner.commit(table, pending, extras).await;
-        // The PendingCommit is consumed: its segments are published or left
-        // to GC, so they no longer count toward the in-write file check.
-        self.state.release_txn(table, txn);
-        outcome
+        self.inner.commit(table, pending, extras).await
     }
 }
 
@@ -170,15 +197,12 @@ impl CheckedCommitter for ColumnarCommitter {
         extras: CommitExtras,
         check: &(dyn Fn() -> Result<()> + Send + Sync),
     ) -> Result<CommitOutcome> {
+        let _release = TxnRelease::new(&self.state, table, &pending);
         let lock = self.state.locks.get(table);
         let _guard = lock.lock().await;
-        let txn = pending.txn;
-        let outcome = self
-            .inner
+        self.inner
             .commit_checked(table, pending, extras, check)
-            .await;
-        self.state.release_txn(table, txn);
-        outcome
+            .await
     }
 }
 
@@ -191,5 +215,63 @@ impl SnapshotDiff for ColumnarCommitter {
         to: Version,
     ) -> Result<FileChanges> {
         self.inner.changes_between(table, from, to).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrolap_storage_api::WriteStats;
+
+    fn pending(txn: u64, op: CommitOp) -> PendingCommit {
+        PendingCommit {
+            txn: TxnId(txn),
+            base_version: Version(0),
+            expected_schema_version: 0,
+            expected_data_epoch: 0,
+            op,
+            stats: WriteStats::default(),
+        }
+    }
+
+    /// TRUNCATE 的 `TxnId` 与并发 INSERT 的事务编号相同时，不能删掉后者的
+    /// 预算；追加提交结束（含 future 在等表锁时被丢弃）时释放自己的预算。
+    #[tokio::test]
+    async fn txn_budget_is_released_only_by_its_own_append_commit() {
+        let state = FormatState::new(None, 4);
+        let table = TableId(1);
+        let budget = state.txn_shared(table, TxnId(7));
+
+        drop(TxnRelease::new(
+            &state,
+            table,
+            &pending(7, CommitOp::Truncate),
+        ));
+        assert!(Arc::ptr_eq(&budget, &state.txn_shared(table, TxnId(7))));
+
+        // 表锁被占用时，等锁中的提交 future 被丢弃也要释放预算。
+        let lock = state.locks.get(table);
+        let held = lock.lock().await;
+        let waiting = async {
+            let _release = TxnRelease::new(
+                &state,
+                table,
+                &pending(
+                    7,
+                    CommitOp::Append {
+                        manifests: Vec::new(),
+                    },
+                ),
+            );
+            let lock = state.locks.get(table);
+            let _guard = lock.lock().await;
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), waiting)
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert!(!Arc::ptr_eq(&budget, &state.txn_shared(table, TxnId(7))));
     }
 }

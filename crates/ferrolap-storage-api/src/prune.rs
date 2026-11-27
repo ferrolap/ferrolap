@@ -468,6 +468,33 @@ mod tests {
             Keep
         );
         assert_eq!(eval(&with_nulls, &integer(Lt, 10)), Prune);
+        // 含 NULL 的文件上的 NOT IN：单侧边界不能证明全部不满足，保留；列表
+        // 含 NULL 时 `x NOT IN (..., NULL)` 对任何行都不为真（三值逻辑），
+        // 裁掉是正确的，与单侧边界无关。
+        assert_eq!(eval(&with_nulls, &in_list(vec![Int64(1)], true)), Keep);
+        assert_eq!(
+            eval(&with_nulls, &in_list(vec![Int64(10), Null], true)),
+            Prune
+        );
+        // 负 Decimal 的单侧边界沿用数值比较（-10.5 < -10.25 < -10）。
+        use StatValue::Decimal;
+        let decimal_lower = [stats(Decimal("-10.25".into()), Null, 0)];
+        let decimal_upper = [stats(Null, Decimal("-10.25".into()), 0)];
+        for (columns, op, operand, expected) in [
+            (&decimal_lower, Lt, "-10.25", Prune),
+            (&decimal_lower, LtEq, "-10.5", Prune),
+            (&decimal_lower, Eq, "-10.250", Keep),
+            (&decimal_lower, LtEq, "-10.25", Keep),
+            (&decimal_lower, Gt, "-1000", Keep),
+            (&decimal_upper, Gt, "-10.25", Prune),
+            (&decimal_upper, GtEq, "-10", Prune),
+            (&decimal_upper, Eq, "-10.2500", Keep),
+            (&decimal_upper, GtEq, "-10.5", Keep),
+            (&decimal_upper, Lt, "1000", Keep),
+        ] {
+            let predicate = comparison(op, Decimal(operand.into()));
+            assert_eq!(eval(columns, &predicate), expected, "{predicate:?}");
+        }
     }
 
     #[test]

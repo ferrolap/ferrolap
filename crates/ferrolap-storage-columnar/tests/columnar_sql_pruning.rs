@@ -594,9 +594,9 @@ async fn executor_storage_root_is_not_rebound_to_another_store() {
 /// 两个独立任务跑在多线程运行时的不同工作线程上，在屏障处汇合后同时发起
 /// 完整查询（端到端：解析、绑定、执行）；重复多轮。两条查询到达绑定点的时刻
 /// 受前面异步步骤影响，这里不保证能打中检查与注册之间的窗口；能暴露去掉
-/// 互斥锁后竞态的确定性用例在 `ferrolap-query` 的
+/// 互斥锁后竞态的用例在 `ferrolap-query` 的
 /// `concurrent_first_bind_has_exactly_one_winner`（两个线程加屏障直接调用
-/// 绑定函数，去掉锁后会失败）。
+/// 绑定函数、重复 2000 轮；本地去掉锁反验时会失败，但仍依赖调度）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_first_bind_keeps_the_winner_readable() {
     const ROUNDS: usize = 8;
