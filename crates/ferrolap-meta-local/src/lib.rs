@@ -43,6 +43,10 @@ static WRITE_IN_FLIGHT_HOOK: Mutex<Option<WriteInFlightHook>> = Mutex::new(None)
 ///
 /// Unset, this is a no-op. Hidden from the product API; integration tests use it
 /// to prove a batch has entered the write path and has not yet returned.
+///
+/// Only set this from an isolated helper process. The hook runs while a redb
+/// write transaction and the watch publish lock are still held, so re-entering
+/// the same store's write or watch paths may deadlock.
 #[doc(hidden)]
 pub fn set_write_in_flight_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
     let previous = std::mem::replace(&mut *WRITE_IN_FLIGHT_HOOK.lock().unwrap(), hook);

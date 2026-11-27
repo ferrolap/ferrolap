@@ -163,107 +163,176 @@ impl Rng {
     }
 }
 
-struct RoundPlan {
+struct RoundExpect {
     puts: Vec<(String, String)>,
-    db_name: String,
-    table_name: String,
-    unique_hybrid: bool,
-    label: String,
+    dbs: Vec<(DbId, String)>,
+    tables: Vec<(TableMeta, Bytes)>,
+    txns: Vec<(TxnId, String)>,
+    seqs: Vec<(IdSequence, u64)>,
 }
 
-impl RoundPlan {
-    fn for_round(round: u32) -> Self {
-        let mut rng = Rng(0xC0FF_EE00_D15C_0000 + u64::from(round).wrapping_mul(0x9E37));
-        let n_puts = 4 + rng.bounded(5);
-        let mut puts = Vec::new();
-        for index in 0..n_puts {
-            puts.push((
-                format!("p5/seq/{round}/{index}"),
-                format!("v-{round}-{index}-{}", rng.next_u64()),
-            ));
-        }
-        Self {
-            puts,
-            db_name: format!("Db{round}/{}", rng.bounded(4)),
-            table_name: format!("表/T{round}"),
-            unique_hybrid: rng.bounded(2) == 1,
-            label: format!("lbl-{round}"),
-        }
+fn seq_name(seq: IdSequence) -> &'static str {
+    match seq {
+        IdSequence::Db => "Db",
+        IdSequence::Table => "Table",
+        IdSequence::Partition => "Partition",
+        IdSequence::Txn => "Txn",
+        IdSequence::Stage => "Stage",
+        IdSequence::RlJob => "RlJob",
+        IdSequence::Node => "Node",
+        IdSequence::Pin => "Pin",
     }
 }
 
-struct RoundExpect {
-    plan: RoundPlan,
-    db: DbId,
-    table: TableMeta,
-    committed: TxnId,
+fn parse_seq(name: &str) -> IdSequence {
+    match name {
+        "Db" => IdSequence::Db,
+        "Table" => IdSequence::Table,
+        "Partition" => IdSequence::Partition,
+        "Txn" => IdSequence::Txn,
+        "Stage" => IdSequence::Stage,
+        "RlJob" => IdSequence::RlJob,
+        "Node" => IdSequence::Node,
+        "Pin" => IdSequence::Pin,
+        other => panic!("unknown sequence {other}"),
+    }
+}
+
+const TRACKED_SEQS: [IdSequence; 8] = [
+    IdSequence::Db,
+    IdSequence::Table,
+    IdSequence::Partition,
+    IdSequence::Txn,
+    IdSequence::Stage,
+    IdSequence::RlJob,
+    IdSequence::Node,
+    IdSequence::Pin,
+];
+
+async fn sequence_cursor(store: &RedbMetaStore, seq: IdSequence) -> u64 {
+    store.next_id(seq, 0).await.expect("seq cursor").start
+}
+
+fn head_bytes(db: DbId, table: TableId) -> Bytes {
+    Bytes::from(format!("db_{}/tbl_{}/", db.0, table.0))
 }
 
 async fn write_restart_sequence(store: Arc<RedbMetaStore>, round: u32) -> RoundExpect {
-    let plan = RoundPlan::for_round(round);
-    let mut ops = Vec::new();
-    for (key, value) in &plan.puts {
-        ops.push(MetaOp::Put {
-            key: MetaKey::new(key.clone()),
-            value: Bytes::from(value.clone()),
-        });
-    }
-    assert_applied(store.write_batch(ops).await.expect("seq puts"), "seq puts");
+    let mut rng = Rng(0xC0FF_EE00_D15C_0000 + u64::from(round).wrapping_mul(0x9E37));
     let catalog = MetaCatalogStore::new(Arc::clone(&store));
-    let db = catalog.create_database(&plan.db_name).await.unwrap();
-    let table_id = catalog.allocate_table_id().await.unwrap();
-    let mut table = TableMeta::primary_key_row(
-        table_id,
-        db,
-        &plan.table_name,
-        vec![ColumnId(1)],
-        vec![column()],
-    );
-    table.clustering_key = vec![ColumnId(1)];
-    if plan.unique_hybrid {
-        table.keys_type = KeysType::UniqueKeys;
-        table.orientation = Orientation::Hybrid;
-    }
-    catalog
-        .create_table(db, table.clone(), opaque_head(db, table_id))
-        .await
-        .unwrap();
     let txn = manager(Arc::clone(&store), 1_000 + u64::from(round));
-    let handle = begin(&txn, db, Some(&plan.label)).await;
-    let committed = handle.txn();
-    commit(store.as_ref(), &txn, &handle).await;
-    let _ = store
-        .next_id(IdSequence::Table, 1)
-        .await
-        .expect("seq next_id");
-    RoundExpect {
-        plan,
-        db,
-        table,
-        committed,
+    let mut expect = RoundExpect {
+        puts: Vec::new(),
+        dbs: Vec::new(),
+        tables: Vec::new(),
+        txns: Vec::new(),
+        seqs: Vec::new(),
+    };
+    let steps = 6 + rng.bounded(6);
+    for step in 0..steps {
+        let mut choice = rng.bounded(6);
+        if expect.dbs.is_empty() && matches!(choice, 2 | 3) {
+            choice = 1;
+        }
+        match choice {
+            0 => {
+                let n_puts = 1 + rng.bounded(3);
+                let mut ops = Vec::new();
+                for offset in 0..n_puts {
+                    let key = format!("p5/seq/{round}/{step}/{offset}");
+                    let value = format!("v-{round}-{step}-{offset}-{}", rng.next_u64());
+                    ops.push(MetaOp::Put {
+                        key: MetaKey::new(key.clone()),
+                        value: Bytes::from(value.clone()),
+                    });
+                    expect.puts.push((key, value));
+                }
+                assert_applied(store.write_batch(ops).await.expect("seq puts"), "seq puts");
+            }
+            1 => {
+                let name = format!("Db{round}/{step}");
+                let db = catalog.create_database(&name).await.unwrap();
+                expect.dbs.push((db, name));
+            }
+            2 => {
+                let (db, _) = expect.dbs[rng.bounded(expect.dbs.len() as u32) as usize];
+                let table_id = catalog.allocate_table_id().await.unwrap();
+                let name = format!("表/T{round}-{step}");
+                let mut table = TableMeta::primary_key_row(
+                    table_id,
+                    db,
+                    &name,
+                    vec![ColumnId(1)],
+                    vec![column()],
+                );
+                table.clustering_key = vec![ColumnId(1)];
+                if rng.bounded(2) == 1 {
+                    table.keys_type = KeysType::UniqueKeys;
+                    table.orientation = Orientation::Hybrid;
+                }
+                catalog
+                    .create_table(db, table.clone(), opaque_head(db, table_id))
+                    .await
+                    .unwrap();
+                expect.tables.push((table, head_bytes(db, table_id)));
+            }
+            3 => {
+                let (db, _) = expect.dbs[rng.bounded(expect.dbs.len() as u32) as usize];
+                let label = format!("lbl-{round}-{step}");
+                let handle = begin(&txn, db, Some(&label)).await;
+                let id = handle.txn();
+                commit(store.as_ref(), &txn, &handle).await;
+                expect.txns.push((id, label));
+            }
+            4 => {
+                let n = 1 + u64::from(rng.bounded(3));
+                let _ = store
+                    .next_id(IdSequence::Table, n)
+                    .await
+                    .expect("bump table id");
+            }
+            _ => {
+                let n = 1 + u64::from(rng.bounded(3));
+                let _ = store
+                    .next_id(IdSequence::Txn, n)
+                    .await
+                    .expect("bump txn id");
+            }
+        }
     }
+    for seq in TRACKED_SEQS {
+        expect
+            .seqs
+            .push((seq, sequence_cursor(store.as_ref(), seq).await));
+    }
+    expect
 }
 
 fn write_expect_file(dir: &Path, expect: &RoundExpect) {
-    let mut body = format!(
-        "db {} {}
-table {} {} {}
-txn {}
-label {}
-",
-        expect.db.0,
-        expect.plan.db_name,
-        expect.table.id.0,
-        expect.table.keys_type == KeysType::UniqueKeys,
-        expect.plan.table_name,
-        expect.committed.0,
-        expect.plan.label,
-    );
-    for (key, value) in &expect.plan.puts {
+    let mut body = String::new();
+    for (key, value) in &expect.puts {
+        body.push_str(&format!("put {key} {value}\n"));
+    }
+    for (db, name) in &expect.dbs {
+        body.push_str(&format!("db {} {name}\n", db.0));
+    }
+    for (table, head) in &expect.tables {
+        let hybrid = table.keys_type == KeysType::UniqueKeys;
         body.push_str(&format!(
-            "put {key} {value}
-"
+            "table {} {} {} {}\n",
+            table.id.0, table.db_id.0, hybrid, table.name
         ));
+        body.push_str(&format!(
+            "head {} {}\n",
+            table.id.0,
+            std::str::from_utf8(head).expect("head utf-8")
+        ));
+    }
+    for (id, label) in &expect.txns {
+        body.push_str(&format!("txn {} {label}\n", id.0));
+    }
+    for (seq, start) in &expect.seqs {
+        body.push_str(&format!("seq {} {start}\n", seq_name(*seq)));
     }
     let path = dir.join("expect.txt");
     std::fs::write(&path, &body).expect("expect file");
@@ -271,55 +340,63 @@ label {}
     file.sync_all().expect("expect fsync");
 }
 
-fn read_expect_file(dir: &Path) -> (RoundPlan, DbId, TableId, TxnId) {
+struct LoadedExpect {
+    puts: Vec<(String, String)>,
+    dbs: Vec<(DbId, String)>,
+    tables: Vec<(TableId, DbId, bool, String)>,
+    heads: Vec<(TableId, Bytes)>,
+    txns: Vec<(TxnId, String)>,
+    seqs: Vec<(IdSequence, u64)>,
+}
+
+fn read_expect_file(dir: &Path) -> LoadedExpect {
     let body = std::fs::read_to_string(dir.join("expect.txt")).expect("read expect");
-    let mut db = None;
-    let mut db_name = None;
-    let mut table = None;
-    let mut unique_hybrid = false;
-    let mut table_name = None;
-    let mut txn = None;
-    let mut label = None;
-    let mut puts = Vec::new();
+    let mut loaded = LoadedExpect {
+        puts: Vec::new(),
+        dbs: Vec::new(),
+        tables: Vec::new(),
+        heads: Vec::new(),
+        txns: Vec::new(),
+        seqs: Vec::new(),
+    };
     for line in body.lines() {
-        let mut parts = line.splitn(4, ' ');
+        let mut parts = line.splitn(5, ' ');
         match parts.next() {
-            Some("db") => {
-                db = Some(DbId(parts.next().unwrap().parse().unwrap()));
-                db_name = Some(parts.next().unwrap().to_owned());
-            }
-            Some("table") => {
-                table = Some(TableId(parts.next().unwrap().parse().unwrap()));
-                unique_hybrid = parts.next().unwrap() == "true";
-                table_name = Some(parts.next().unwrap().to_owned());
-            }
-            Some("txn") => txn = Some(TxnId(parts.next().unwrap().parse().unwrap())),
-            Some("label") => label = Some(parts.next().unwrap().to_owned()),
-            Some("put") => {
-                let key = parts.next().unwrap().to_owned();
-                let value = parts.next().unwrap_or("").to_owned();
-                puts.push((key, value));
-            }
+            Some("put") => loaded.puts.push((
+                parts.next().unwrap().to_owned(),
+                parts.next().unwrap_or("").to_owned(),
+            )),
+            Some("db") => loaded.dbs.push((
+                DbId(parts.next().unwrap().parse().unwrap()),
+                parts.next().unwrap().to_owned(),
+            )),
+            Some("table") => loaded.tables.push((
+                TableId(parts.next().unwrap().parse().unwrap()),
+                DbId(parts.next().unwrap().parse().unwrap()),
+                parts.next().unwrap() == "true",
+                parts.next().unwrap().to_owned(),
+            )),
+            Some("head") => loaded.heads.push((
+                TableId(parts.next().unwrap().parse().unwrap()),
+                Bytes::from(parts.next().unwrap().to_owned()),
+            )),
+            Some("txn") => loaded.txns.push((
+                TxnId(parts.next().unwrap().parse().unwrap()),
+                parts.next().unwrap().to_owned(),
+            )),
+            Some("seq") => loaded.seqs.push((
+                parse_seq(parts.next().unwrap()),
+                parts.next().unwrap().parse().unwrap(),
+            )),
             _ => panic!("bad expect line {line}"),
         }
     }
-    (
-        RoundPlan {
-            puts,
-            db_name: db_name.unwrap(),
-            table_name: table_name.unwrap(),
-            unique_hybrid,
-            label: label.unwrap(),
-        },
-        db.unwrap(),
-        table.unwrap(),
-        txn.unwrap(),
-    )
+    loaded
 }
 
 async fn assert_restart_sequence(store: Arc<RedbMetaStore>, dir: &Path) {
-    let (plan, db, table_id, txn_id) = read_expect_file(dir);
-    for (key, value) in &plan.puts {
+    let loaded = read_expect_file(dir);
+    for (key, value) in &loaded.puts {
         assert_eq!(
             store.get(key.as_bytes(), READ).await.expect("get put"),
             Some(Bytes::from(value.clone())),
@@ -327,32 +404,53 @@ async fn assert_restart_sequence(store: Arc<RedbMetaStore>, dir: &Path) {
         );
     }
     let catalog = MetaCatalogStore::new(Arc::clone(&store));
-    let got_db = catalog.database_by_name(&plan.db_name).await.unwrap();
-    assert_eq!(
-        got_db.map(|meta| meta.id),
-        Some(db),
-        "database {}",
-        plan.db_name
-    );
-    let got = catalog
-        .table_by_name(db, &plan.table_name)
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("table {}", plan.table_name));
-    assert_eq!(got.id, table_id);
-    assert_eq!(got.primary_key, vec![ColumnId(1)]);
-    assert_eq!(got.clustering_key, vec![ColumnId(1)]);
-    if plan.unique_hybrid {
-        assert_eq!(got.keys_type, KeysType::UniqueKeys);
-        assert_eq!(got.orientation, Orientation::Hybrid);
-    } else {
-        assert_eq!(got.keys_type, KeysType::PrimaryKeys);
-        assert_eq!(got.orientation, Orientation::Row);
+    for (db, name) in &loaded.dbs {
+        let got = catalog.database_by_name(name).await.unwrap();
+        assert_eq!(got.map(|meta| meta.id), Some(*db), "database {name}");
     }
-    let txn = manager(store, 9_000);
-    let info = txn.get(txn_id).await.unwrap().expect("committed txn");
-    assert_eq!(info.state, TxnState::Visible);
-    assert_eq!(info.label.as_deref(), Some(plan.label.as_str()));
+    for (table_id, db, unique_hybrid, name) in &loaded.tables {
+        let got = catalog
+            .table_by_name(*db, name)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("table {name}"));
+        assert_eq!(got.id, *table_id);
+        assert_eq!(got.db_id, *db);
+        assert_eq!(got.primary_key, vec![ColumnId(1)]);
+        assert_eq!(got.clustering_key, vec![ColumnId(1)]);
+        if *unique_hybrid {
+            assert_eq!(got.keys_type, KeysType::UniqueKeys);
+            assert_eq!(got.orientation, Orientation::Hybrid);
+        } else {
+            assert_eq!(got.keys_type, KeysType::PrimaryKeys);
+            assert_eq!(got.orientation, Orientation::Row);
+        }
+    }
+    for (table_id, head) in &loaded.heads {
+        assert_eq!(
+            store
+                .get(table_head_key(*table_id).as_slice(), READ)
+                .await
+                .expect("get table_head"),
+            Some(head.clone()),
+            "Applied table_head for {} must be visible after SIGKILL restart",
+            table_id.0
+        );
+    }
+    let txn = manager(Arc::clone(&store), 9_000);
+    for (txn_id, label) in &loaded.txns {
+        let info = txn.get(*txn_id).await.unwrap().expect("committed txn");
+        assert_eq!(info.state, TxnState::Visible);
+        assert_eq!(info.label.as_deref(), Some(label.as_str()));
+    }
+    for (seq, start) in &loaded.seqs {
+        assert_eq!(
+            sequence_cursor(store.as_ref(), *seq).await,
+            *start,
+            "{} sequence must not move or go backwards after SIGKILL restart",
+            seq_name(*seq)
+        );
+    }
 }
 
 async fn commit(
