@@ -4,10 +4,10 @@ lang: zh
 status: review
 owner: 测试经理
 module: testing
-doc_version: "4"
+doc_version: "5"
 product_version: unreleased
 milestone: phase-0
-last_updated: 2026-11-20
+last_updated: 2026-11-27
 ---
 
 # 阶段 0 测试策略与测试计划
@@ -15,6 +15,7 @@ last_updated: 2026-11-20
 > **面向阶段 0（单机 MVP），软件尚未发布。** 覆盖里程碑 M0–M9（M9 可选）。
 >
 > **修订（2026-11-20）**：按架构师决定同步存储设计引用、二进制统计编码及 label 重复错误验收。
+> **修订（2026-11-27）**：按架构师 M5 协议定案回写协议被测面、空密码策略（收紧为任一账户）、Q6 / Q7 口径、P4 可登记的上游差额，以及断连取消 / `close_session`。单个协议 PR 以单元测试和 `mysql_async` 为准出；真实客户端探测 100% 是 M5 / P9 总验收门禁；精确版本 P9 前冻结，本次不编造数字。不重开 DataFusion 配置 `SET` 裁定。Q-T13 保持开放。详见 [M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md)。
 >
 > **上游依据**（2026-11-13 读取，Asia/Shanghai）：
 > - 《Ferrolap 第一阶段技术方案：单机 MVP》草案 **v5**：`docs/design/phase1-standalone-mvp.md`。现行配置与接口以该 v5 为准。
@@ -51,7 +52,7 @@ last_updated: 2026-11-20
 
 | 类别 | 被测内容 | 主要里程碑 |
 | --- | --- | --- |
-| 部署 | 单机单进程 `ferrolapd`，一个 TOML 配置文件，环境变量覆盖（`FERROLAP__MYSQL__PORT` 形式）；单元级配置校验从 M0 做；`[postgres] enabled=true`、root 空密码且监听非回环、宽限期检查不通过均拒绝启动（拒绝启动行为在 ferrolapd 装配后的 M5 验收） | M0、M5、M8 |
+| 部署 | 单机单进程 `ferrolapd`，一个 TOML 配置文件，环境变量覆盖（`FERROLAP__MYSQL__PORT` 形式）；单元级配置校验从 M0 做；`[postgres] enabled=true`、任一账户（含缺省的隐式 root）空密码且监听非回环、宽限期检查不通过均拒绝启动（拒绝启动行为在 ferrolapd 装配后的 M5 验收；空密码策略于 2026-11-27 收紧为任一账户） | M0、M5、M8 |
 | 接入 | MySQL 协议（端口 9030）：`mysql` CLI、Connector/J、PyMySQL、Go `go-sql-driver/mysql`；DBeaver/BI 探测语句 | M5、M7 |
 | SQL | `CREATE/DROP DATABASE`、`CREATE/DROP/TRUNCATE TABLE`（Doris/StarRocks 风格 DDL 子集）、`INSERT ... VALUES/SELECT`、DataFusion `SELECT` 全集、`EXPLAIN [ANALYZE]`、`SHOW`/`DESC`/`USE`、`KILL QUERY`、`SHOW PROCESSLIST`、第一批 MySQL 兼容函数；`information_schema` 按 M7 验收，M2 起可先做部分 | M2、M4、M5、M7 |
 | 表模型 | 明细模型（Duplicate） | M2、M4 |
@@ -186,8 +187,9 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 ### 2.6 协议与客户端兼容（L5）
 
-- 被测面：握手（Protocol 10、capability 位、`server_version` 默认 `8.0.33-ferrolap`、collation 45）、认证（`mysql_native_password`、AuthSwitch、`root` 空密码仅在 127.0.0.1 监听时允许）、命令（§6.3）、文本与二进制结果集、类型映射（§6.5）、错误码映射（§6.6）、探测语句（§6.7）、多语句与多结果集、`max_connections`。
-- 探测语句清单维护在 `tests/clients/probe_queries.md`（MVP v5 §6.7；**目前不存在**）。**分工已定**（G-11 / Q-T08）：测试经理于 M5 前起草，协议与工程基础工程师评审。函数清单路径由技术文档工程师确定。每个客户端的冒烟脚本按“连接 → 回放探测语句 → 建表 → 导入少量数据 → 查询每种类型 → 错误路径 → 断开”的固定剧本执行。
+- 被测面：握手（Protocol 10、capability 位、`server_version` 默认 `8.0.33-ferrolap`、总是 `CLIENT_DEPRECATE_EOF`、M5 签收时 collation 45）、认证（`mysql_native_password`、对所有用户统一 AuthSwitch、任一账户空密码仅在回环监听时允许）、命令（§6.3）、文本与二进制结果集、类型映射（§6.5）、错误码映射（§6.6）、探测语句（§6.7）、多语句与多结果集、`max_connections`、断连取消与 `close_session`。
+- 探测语句清单维护在 `tests/clients/probe_queries.md`（MVP v5 §6.7；**目前不存在**）。**分工已定**（G-11 / Q-T08）：测试经理于 M5 前起草，协议与工程基础工程师评审。函数清单路径由技术文档工程师确定。本回写不创建该清单、不冻结客户端精确版本。每个客户端的冒烟脚本按“连接 → 回放探测语句 → 建表 → 导入少量数据 → 查询每种类型 → 错误路径 → 断开”的固定剧本执行。
+- 清单落地前，单个协议 PR 只以单元测试和 `mysql_async` 集成为准出，不把真实 CLI / JDBC / PyMySQL / mysqlclient 探测 100% 成功绑在某一个 PR 上。那是 M5 / P9 总验收门禁。
 - 客户端版本矩阵见 §2.10.1。
 
 ### 2.7 存储一致性与故障注入（L6、L7）
@@ -221,41 +223,43 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 #### 2.10.1 MySQL 协议：客户端与驱动
 
-| 客户端 / 驱动 | 版本（**M5 前冻结**具体 patch） | 关键模式 | 里程碑 | PR | 每日 | 验收口径 |
+| 客户端 / 驱动 | 版本（**P9 前冻结**具体 patch；本次不编造数字） | 关键模式 | 里程碑 | PR | 每日 | 验收口径 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `mysql` CLI | **8.4 LTS**（Q-T07，已纳入） | 交互 + `-e` 批量 | M5 | ✅ | ✅ | 探测语句 100% 成功；`.slt` 经协议 100% 通过 |
 | `mysql` CLI | 8.x 其他小版本（如需对照） | 同上 | M5 | — | ◐ | 与 8.4 LTS 差异记入兼容性清单 |
-| `mysql` CLI | 9.x | 同上 | M5 | — | ◐ | 实测结论记入 P5；若失败，触发 `caching_sha2_password` 决策（MVP v5 §6.2） |
+| `mysql` CLI | 9.x | 同上 | M5 | — | ◐ | 必须实测，不得预写结论；结论记入 P5。若失败需要提前做 `caching_sha2_password`，须先单独授权，未授权前不得实现、不得打开 `tls`（MVP v5 §6.2） |
 | Connector/J | 8.x | `sslMode=DISABLED`，默认客户端拼参 | M5 | ✅ | ✅ | 探测语句 100% 成功 |
 | Connector/J | 9.x | 同上 | M5 | — | ✅ | 同上 |
 | Connector/J | 8.x / 9.x | `useServerPrepStmts=true` | M7 | — | ✅ | 预处理语句用例 100% 通过 |
-| PyMySQL | M5 前冻结 | 文本协议 | M5 | — | ✅ | 探测语句 100% 成功 |
-| mysqlclient（mysqlclient-python） | M5 前冻结 | libmysqlclient 文本 / 本地协议 | M5 | — | ✅ | 探测语句 100% 成功（Q-T07，已纳入） |
-| Go `go-sql-driver/mysql` | M5 前冻结 | 默认配置（服务端预处理） | M7 | — | ✅ | 默认配置下用例 100% 通过 |
+| PyMySQL | P9 前冻结精确版本 | 文本协议 | M5 | — | ✅ | 探测语句 100% 成功（M5 / P9 总验收；不绑在某一个协议 PR 上） |
+| mysqlclient（mysqlclient-python） | P9 前冻结精确版本 | libmysqlclient 文本 / 本地协议 | M5 | — | ✅ | 探测语句 100% 成功（Q-T07，已纳入；同上，总验收门禁） |
+| Go `go-sql-driver/mysql` | P9 前冻结精确版本 | 默认配置（服务端预处理） | M7 | — | ✅ | 默认配置下用例 100% 通过 |
 | Go `go-sql-driver/mysql` | 同上 | `interpolateParams=true` | M5（◐）/ M7 | — | ◐ | M5 期间可用于提前验证文本路径 |
 | DBeaver / BI | 探测语句回放（不驱动 GUI） | `SHOW VARIABLES LIKE`、`SHOW FULL COLUMNS`、`SHOW WARNINGS`、`CONNECTION_ID()`、`information_schema.*` | M7 | — | ✅ | 回放 100% 成功；GUI 手工冒烟 1 次/里程碑 |
-| `mysql_async` 0.37.1 | 测试内部客户端 | `.slt` 协议跑法 | M5 | ✅ | ✅ | — |
+| `mysql_async` 0.37.1 | 已 pin 的测试依赖（P4 集成测试授权提前引用，将进入 `Cargo.lock`；不是新选 crate） | `.slt` 协议跑法；单个协议 PR 的集成准出 | M5 | ✅ | ✅ | 清单落地前，协议 PR 以此与单元测试为准出 |
+
+具体 patch 版本尚未冻结，本次不编造数字。测试经理在 **P9 前**把 CLI 8.4 LTS、CLI 9.x、Connector/J 8.x 与 9.x、PyMySQL、mysqlclient-python 的精确版本写入 `benchmarks/versions.toml` 或 `tests/clients/versions.md`。测试环境默认 E0 本地 + 本地 E3 公共镜像；不得为此打开会花钱的托管 CI / 云主机。上表「PR」列的客户端探测 100% 成功是 M5 / P9 总验收口径，不是某一个协议 PR 的合入门禁。
 
 #### 2.10.2 MySQL 协议：命令、认证与会话
 
 | 项 | MVP v5 出处 | 期望 | 里程碑 | 测试类型 |
 | --- | --- | --- | --- | --- |
-| Protocol 10 握手、capability 位（`CLIENT_PROTOCOL_41`、`SECURE_CONNECTION`、`PLUGIN_AUTH`、`CONNECT_WITH_DB`、`TRANSACTIONS`、`MULTI_RESULTS`） | §6.1 | ✅ 正确声明；不声明 `CLIENT_SSL` | M5 | 单元 + 客户端 |
-| `CLIENT_DEPRECATE_EOF` | §6.1、P6 | ◐ 视 opensrv 实测 | M5 | 客户端 |
-| `server_version` 默认 `8.0.33-ferrolap`、可配置 | §6.1、Q6 | ✅ | M5 | 集成 |
-| `mysql_native_password` + AuthSwitch（8.x 默认 `caching_sha2_password` 客户端） | §6.2 | ✅ | M5 | 客户端 |
-| `root` 空密码仅在监听 127.0.0.1 时允许 | §6.2 | ✅ 空密码且监听非回环时**拒绝启动**并给出明确错误（Q-T12，已决策）；单元级配置校验从 M0 做，拒绝启动行为在 M5 验收 | M0（校验）/ M5（拒绝启动） | 单元 + 集成 |
-| 错误密码 / 未知用户 | §6.6 | ✅ 1045 / 28000 | M5 | 客户端 |
-| `COM_QUERY` + 多语句 | §6.3 | ✅ | M5 | 客户端 |
-| `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | §6.3 | ✅ | M5 | 客户端 |
+| Protocol 10 握手、capability 位（`CLIENT_PROTOCOL_41`、`SECURE_CONNECTION`、`PLUGIN_AUTH`、`CONNECT_WITH_DB`、`TRANSACTIONS`、`MULTI_RESULTS`、`MULTI_STATEMENTS`） | §6.1 | ✅ M5 签收 / P6 之前必须正确声明后三位；不声明 `CLIENT_SSL`。P4 可暂缺 `TRANSACTIONS`、`MULTI_RESULTS`、`MULTI_STATEMENTS` 并登记差异 | M5（P6 前补齐后三位） | 单元 + 客户端 |
+| `CLIENT_DEPRECATE_EOF` | §6.1 | ✅ 总是开启（2026-11-27 关闭原 P6 对该位的产品悬念） | M5 | 客户端 |
+| `server_version` 默认 `8.0.33-ferrolap`、可配置，不要拼产品版本号；产品版本在 `@@version_comment`（或等同变量） | §6.1、Q6 | ✅ | M5 | 集成 |
+| `mysql_native_password` + AuthSwitch（8.x 默认 `caching_sha2_password` 客户端） | §6.2 | ✅ 默认插件固定，对所有用户（含未知用户）统一 AuthSwitch，失败一律 1045 | M5 | 客户端 |
+| 任一账户（含缺省的隐式 root）空密码仅在回环监听时允许 | §6.2 | ✅ 任一账户 `password_sha1` 为空且监听非回环时**拒绝启动**并给出明确错误（Q-T12 的收紧，2026-11-27）；启动后空密码账户只有客户端按空密码证明通过才成功。单元级配置校验从 M0 做，拒绝启动行为在 M5 验收 | M0（校验）/ M5（拒绝启动） | 单元 + 集成 |
+| 错误密码 / 未知用户 | §6.6 | ✅ 1045 / 28000，文案不得泄露用户是否存在。P4 认证恒失败时可以暂时是上游 1698，必须登记；P5 起且 `authenticate` 可返回 Ok 之前必须改为 1045 | M5 | 客户端 |
+| `COM_QUERY` + 多语句 | §6.3 | ✅ 协议层拆分（P6）：多次 `execute`、按序多个结果集；中途失败则已成功结果仍发出随后跟 ERR。客户端未声明 `MULTI_STATEMENTS` 却发来多语句：拒绝并报错。P4 会话层对整段返回 Unsupported，可接受 | M5（多语句在 P6） | 客户端 |
+| `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | §6.3 | ✅ `COM_FIELD_LIST` 在 M5 签收前必须真正实现。P4 可按上游空 EOF 上线并登记差异，不能把空 EOF 当作最终交付 | M5 | 客户端 |
 | `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET`（二进制行协议） | §6.3 | ✅ | M7 | 客户端 |
-| `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | §6.3 | ⛔ 返回 1047 | M5 | 客户端 |
+| `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | §6.3 | ⛔ 返回 1047，不得回 OK。P4（认证尚未成功）可登记上游写 OK 的差异后上线；`authenticate` 可返回 Ok 之前，至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL` 必须改为 1047（或等价失败）。其余未支持 / 未识别命令最迟随 P7、且必须在 M5 签收前改为 1047 | M5 | 客户端 |
 | `LOAD DATA LOCAL INFILE` | §6.3 | ⛔ | M5 | 客户端 |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | §6.7 | ✅ 接受，但每条语句独立提交（`ROLLBACK` 不撤销已执行语句，登记为已知差异） | M5 | `.slt` + 客户端 |
 | 未知 `SET`（仅 MySQL 形态的未知系统变量） | §6.7 | ✅ 接受并给 warning。不含 DataFusion 配置项 | M5 | 客户端 |
 | `datafusion.*` 配置 `SET` | §6.7 | ⛔ 返回 `Unsupported`（1235 / 42000），不得接受并 warning；不要用 1064（除非该语句按 MySQL 方言已经解析失败）；不要把已识别的 `datafusion.*` 当成 `InvalidArgument` 1210。全量或子集都不转发 | M5 | 客户端 |
 | `max_connections`（默认 1024）超限 | §7.3 | ✅ 拒绝新连接且错误明确 | M5 | 集成 |
-| 1000 个空闲连接内存 < 200MB | §9 M5 | ✅ | M5 | 资源测试 |
+| 1000 个空闲连接内存 < 200MB | §9 M5 | ✅ 门槛为被测 `ferrolapd` 进程 RSS < 200MB，**不扣基线**；同时记录 0 连接基线 RSS 与增量供诊断。release、与将发二进制一致（不开 tls），不临时改分配器。正式口径为 E4/E5（`c6a.4xlarge` 级，Ubuntu 24.04）；E0 本地可先跑并标记「已跑但非正式机型」，不能代替正式签收。完全测不了则记为未跑。该项是 M5 硬门禁，正式签收前必须补跑或作有保留签收；**不阻塞 P4–P8 合入** | M5 | 资源测试 |
 | TLS | §6.1 | — 阶段 0 不支持 | — | — |
 
 #### 2.10.3 SQL 语法
@@ -298,10 +302,10 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | BOOLEAN | Boolean | `TINY`(len=1) | M4 | M5（`1/0`） | M7 | M4 | NULL、true/false |
 | TINYINT / SMALLINT / INT / BIGINT | Int8/16/32/64 | `TINY`/`SHORT`/`LONG`/`LONGLONG` | M4 | M5 | M7 | M4 | 最小/最大值、溢出报错、负数 |
-| FLOAT / DOUBLE | Float32/64 | `FLOAT`/`DOUBLE` | M4 | M5 | M7 | M4 | NaN、±Inf、-0.0、次正规数；NaN 对 min/max 统计的影响 |
+| FLOAT / DOUBLE | Float32/64 | `FLOAT`/`DOUBLE` | M4 | M5（Rust 最短十进制，`2.0` → `2`；与 mysql CLI 显示差异见[兼容性清单](../reference/compatibility-differences.md)） | M7 | M4 | NaN、±Inf、-0.0、次正规数；NaN 对 min/max 统计的影响 |
 | DECIMAL(p,s)，p ≤ 38 | Decimal128 | `NEWDECIMAL` | M4 | M5（按 scale 补零） | M7 | M4（统计用字符串） | p=38、s=0、s=p、舍入、p>38 被拒 |
-| DATE | Date32 | `DATE` | M4 | M5（`YYYY-MM-DD`） | M7 | M4 | 0001-01-01、9999-12-31、闰日、非法日期 |
-| DATETIME | Timestamp(µs) | `DATETIME` | M4 | M5（`[.ffffff]`） | M7 | M4 | 微秒精度、时区变量 `time_zone` 影响（待定，Q-T13） |
+| DATE | Date32 | `DATE` | M4 | M5（`YYYY-MM-DD`；合法范围 `1000-01-01`–`9999-12-31`；非法年份编码时语句失败，1235 / 42000，不饱和、不按 ISO 写出） | M7 | M4 | `1000-01-01`、`9999-12-31`；`0001-01-01` 等非法年份须拒绝；闰日、非法日期。不涉及 Q-T13 时区 |
+| DATETIME | Timestamp(µs) | `DATETIME` | M4 | M5（仅当微秒非零时追加 6 位；不按会话变量截断） | M7 | M4 | 整数秒与非零微秒两种形式；时区变量 `time_zone` 影响仍待定（Q-T13 保持开放） |
 | CHAR / VARCHAR / STRING | Utf8 | `VAR_STRING`(charset 45)；STRING 按 `BLOB` 长度报告 | M4 | M5 | M7 | M4（截断 64 字节） | 空串、多字节 UTF-8、> 64 字节前缀相同的串（统计截断）、CHAR 尾部空格、超长 VARCHAR(n) 行为（待定，Q-T13） |
 | VARBINARY | Binary | `BLOB`(charset 63) | M4 | M5 | M7 | M4（base64） | 0x00 字节、空值 |
 | JSON | Utf8 | `JSON` | M4 | M5 | M7 | — | 非法 JSON 行为（待定，Q-T13） |
@@ -313,7 +317,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | --- | --- | --- | --- |
 | Parse | 1064 / 42000 | 语法错误（只用于 SQL 语法，不用于配置错误） | M5 |
 | InvalidArgument | **1210 / HY000**（已决；`ER_WRONG_ARGUMENTS`） | ① 配置：TOML 解析失败、`auth.users` 重名、`listen_host = "localhost"`（只接受 IP 字面量）、时长格式非法（`"10x"`、`"30"`、`"1.5h"`、`"-5m"`；非法单位优先于数值溢出，`"18446744073709551616x"` 也是 1210）、宽限期不满足 `orphan_grace_period > max(txn_timeout, stream_load_max_timeout) + gc_clock_skew_margin`；② 参数：`BeginTxn` 的 label 为空串 | M1（common / protocol-mysql：`ErrorKind::InvalidArgument` → 1210 / HY000 映射单测、配置校验与 `BeginTxn::validate` 单测）/ M5（配置错误发生在监听之前，进程级验收只看启动失败的退出码和诊断信息，不经协议；经协议的 1210 / HY000 由 label 为空等运行期用例验收） |
-| 不属于 InvalidArgument 的边界 | `[postgres] enabled=true` → `Unsupported`（1235 / 42000）；root 空密码且监听非回环 → `AccessDenied`（1045 / 28000）；读配置文件失败、合法单位下的时长数值溢出 → `Internal`（1105 / HY000） | 断言这些情形**没有**被归为 1210；Snapshot / Manifest / TableHead 的格式解码错误同样保持 `Internal` | M1 单测 / M5 |
+| 不属于 InvalidArgument 的边界 | `[postgres] enabled=true` → `Unsupported`（1235 / 42000）；任一账户空密码且监听非回环 → `AccessDenied`（1045 / 28000）；读配置文件失败、合法单位下的时长数值溢出 → `Internal`（1105 / HY000） | 断言这些情形**没有**被归为 1210；Snapshot / Manifest / TableHead 的格式解码错误同样保持 `Internal` | M1 单测 / M5 |
 | DatabaseNotFound | 1049 / 42000 | `USE` 不存在的库 | M5 |
 | TableNotFound | 1146 / 42S02 | 查询不存在的表 | M5 |
 | ColumnNotFound | 1054 / 42S22 | 引用不存在的列 | M5 |
@@ -353,7 +357,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | F01 | workspace、工具链 1.100.0、MSRV 1.94 | M0 | 全程 | G | 测开 | PR |
 | F02 | `deny.toml` 许可证 / advisories / bans | M0 | 全程 | G（含负向 fixture） | 测开 | PR |
 | F03 | 依赖方向检查、`cargo tree -d` 单一主版本 | M0 | 全程 | G（含负向 fixture） | 测开 | PR |
-| F04 | `ferrolapd --config` 启动 / 退出、配置校验、环境变量覆盖；`[postgres] enabled=true`、root 空密码且非回环监听、宽限期检查不通过均拒绝启动 | M0（单元级校验） | M5（拒绝启动行为）、M8 | U、I | 测开 | PR |
+| F04 | `ferrolapd --config` 启动 / 退出、配置校验、环境变量覆盖；`[postgres] enabled=true`、任一账户空密码且非回环监听、宽限期检查不通过均拒绝启动 | M0（单元级校验） | M5（拒绝启动行为）、M8 | U、I | 测开 | PR |
 | F05 | `ferrolap-common` 错误分类、ID、配置结构 | M0 | M1 | U | 开发 | PR |
 | F06 | `ferrolap-types` 类型映射 | M1 | M4、M5、M7 | U、S | 开发 / 测开 | PR |
 | F07 | `MetaStore` trait + 内存实现 | M1 | M3 | U、SC | 开发 / 测开 | PR |
@@ -400,7 +404,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | F48 | 每日性能回归连续 7 天稳定 | M8 | — | R | 基准 | 每日 |
 | F49 | 部署文档、v0.1.0 发布说明的可执行性 | M8 | — | 手工 | 手工 | 发版 |
 | F50 | Iceberg 只读外部 Catalog（可选） | M9 | — | S、B | 测开 / 基准 | 验收细节待 Q-T05，靠近 M9 再补 |
-| F51 | 配置拒绝启动：`[postgres] enabled=true`、root 空密码且非回环、宽限期检查失败 | M0（单元校验） | M5（拒绝启动） | U、I | 测开 | PR |
+| F51 | 配置拒绝启动：`[postgres] enabled=true`、任一账户空密码且非回环、宽限期检查失败 | M0（单元校验） | M5（拒绝启动） | U、I | 测开 | PR |
 | F52 | `cargo fuzz`（MySQL 包解析、SQL 解析、Stream Load 解码） | M5 起语料就绪 | M6（Stream Load 解码） | L13 | 测开 | 零费用路径可本地短时试跑以校准时长；托管 / 每日 CI **批准前禁用** |
 | F53 | HSAP 接口可测：storage-api + MemEngine 替身契约测试 | M1 | M4 | U、SC | 测开 | 随 M1 门禁（零费用路径） |
 | F54 | HSAP 阶段 1：Unique/PK、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE | 阶段 1（不纳入阶段 0 准出） | — | 待阶段 1 计划细化 | — | 不在阶段 0 运行。冲突码已定为 `1062` / `23000` |
@@ -496,7 +500,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 #### M0 工程骨架
 
-- **范围**：workspace、`rust-toolchain.toml`（1.100.0）、`deny.toml`、各 crate 空壳与依赖方向、`ferrolap-common`、CI 第 1~4 步；**单元级配置校验**（Q-T12）：`[postgres] enabled=true`、root 空密码且监听非回环、宽限期必须大于最长超时（存储 r3.15 公式另含 `gc_clock_skew_margin`）。拒绝启动的进程级行为在 ferrolapd 装配完成后的 M5 验收。
+- **范围**：workspace、`rust-toolchain.toml`（1.100.0）、`deny.toml`、各 crate 空壳与依赖方向、`ferrolap-common`、CI 第 1~4 步；**单元级配置校验**（Q-T12，2026-11-27 收紧）：`[postgres] enabled=true`、任一账户（含缺省的隐式 root）空密码且监听非回环、宽限期必须大于最长超时（存储 r3.15 公式另含 `gc_clock_skew_margin`）。拒绝启动的进程级行为在 ferrolapd 装配完成后的 M5 验收。
 - **专项验收标准**：
   1. build / test / clippy（`-D warnings`）/ deny 在 `main` 上全绿。
   2. 依赖方向检查脚本可用，且**负向用例 100% 被拦截**：至少 4 个故意违规的 fixture（核心 crate 依赖 `ferrolap-protocol-*`；`storage-api` 依赖 `datafusion`；出现第二个 arrow 主版本；引入禁用许可证依赖）各自让 CI 失败。
@@ -507,7 +511,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   - 等价类：合法配置 / 缺项（取默认值）/ 非法类型 / 未知键 / 环境变量覆盖（`FERROLAP__...`）优先级。
   - 错误路径：配置文件不存在、无读权限、端口被占用（若 M0 已监听）。
   - 门禁负向测试：用独立的 fixture 分支或 `xtask` 自检模式，避免污染 `main`。
-  - 启动策略（已决策）：`[postgres] enabled=true` 拒绝启动并给出明确错误；root 空密码且监听非回环时拒绝启动；宽限期检查不通过也拒绝启动。进程级验收见 M5。
+  - 启动策略（已决策，空密码于 2026-11-27 收紧为任一账户）：`[postgres] enabled=true` 拒绝启动并给出明确错误；任一账户（含缺省的隐式 root）空密码且监听非回环时拒绝启动；宽限期检查不通过也拒绝启动。进程级验收见 M5。
 
 #### M1 核心抽象
 
@@ -603,22 +607,22 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 - **范围**：`ferrolap-protocol-mysql`（握手、`mysql_native_password` + AuthSwitch、`COM_QUERY` 等、文本结果集流式编码、类型与错误码映射、compat 模块）；`ferrolapd` 装配完成；**协议层 `KILL QUERY` / `SHOW PROCESSLIST`**；装配后的拒绝启动行为（Q-T12）。
 - **专项验收标准**：
-  1. CLI **8.4 LTS**、Connector/J 8.x/9.x、PyMySQL、**mysqlclient-python** 的探测语句 **100% 成功**（以 `tests/clients/probe_queries.md` 为清单；该清单由测试经理 M5 前起草，协议与工程基础工程师评审；各驱动版本 M5 前冻结）。
+  1. CLI **8.4 LTS**、Connector/J 8.x/9.x、PyMySQL、**mysqlclient-python** 的探测语句 **100% 成功**（以 `tests/clients/probe_queries.md` 为清单；该清单由测试经理 M5 前起草，协议与工程基础工程师评审）。这是 M5 / P9 总验收门禁，不把探测 100% 成功绑在某一个协议 PR 上；单个协议 PR 只以单元测试和 `mysql_async` 集成为准出。各驱动**精确** patch 版本由测试经理在 **P9 前**写入 `benchmarks/versions.toml` 或 `tests/clients/versions.md`，本次不编造数字。本回写不创建清单或版本文件。
   2. 经协议跑的 `.slt` **100% 通过**，且与进程内跑法结果逐条一致。
-  3. MySQL 9.x CLI 实测结论记入 P5（通过 / 不通过 + 证据）；若不通过，产出 `caching_sha2_password` 提前实现的决策输入。
-  4. 1000 个空闲连接时 RSS < 200MB（MVP v5 §9；基准方案 §6.1 M5②）。
-  5. 类型映射（§2.10.5）与错误码映射（§2.10.6）表格**每一行**至少一个经协议的用例，100% 通过（含 `Conflict`、`ResourceExhausted` → 1105 / HY000）。监听之前的启动失败（配置类 `InvalidArgument`、`[postgres] enabled=true`、非回环地址空 root 密码、读配置文件失败等）按进程退出码与诊断信息验收，不要求经协议；运行期非法参数（如空 label）经 MySQL 验证 1210 / HY000。
+  3. MySQL 9.x CLI 实测结论记入 P5（通过 / 不通过 + 证据）；必须实测，不得预写结论。若不通过且需要提前做 `caching_sha2_password`，先回来单独授权；未授权前不得实现该路径，也不得打开 `tls`。
+  4. 1000 个空闲连接时 RSS < 200MB（MVP v5 §9；基准方案 §6.1 M5②）。构建为 release，与将要发布的二进制一致（不开 tls）。分配器用生产二进制实际使用的分配器；当前仓库未见 jemalloc，不要为这次测量临时改分配器。指纹记录分配器、commit、`Cargo.lock` sha256。正式口径对齐基准方案标准对比机（E4/E5，`c6a.4xlarge` 级，Ubuntu 24.04）。机器未到位时，允许在记录完整指纹的 E0 本地先跑一版，标记为「已跑但非正式机型」，不能代替正式机型上的签收数字。「空闲」指已完成认证（P4 可用测试 backend 放行），无在途查询、无未消费结果流；不强制已选库。建立 1000 条连接后稳定数秒再采样。门禁用被测 `ferrolapd` 进程的 RSS，**不扣基线**；同时记录 0 连接基线 RSS 和增量，供诊断，不另设新的协议开销数字。完全测不了：记入验收记录为未跑。该项是 M5 硬门禁，正式签收前必须补跑或作有保留签收（对该项保留）。**不阻塞 P4–P8 合入**。
+  5. 类型映射（§2.10.5）与错误码映射（§2.10.6）表格**每一行**至少一个经协议的用例，100% 通过（含 `Conflict`、`ResourceExhausted` → 1105 / HY000）。监听之前的启动失败（配置类 `InvalidArgument`、`[postgres] enabled=true`、非回环地址下任一账户空密码、读配置文件失败等）按进程退出码与诊断信息验收，不要求经协议；运行期非法参数（如空 label）经 MySQL 验证 1210 / HY000。JSON / `CHAR(n)` / `VARCHAR(n)` 须在类型表验收前把 `LogicalType` 传到编码器（Arrow 字段元数据，例如 `ferrolap.logical_type`）。
   6. 性能（基准方案 §6.1 M5）：经协议 SF1 22/22；协议开销（MySQL vs embedded 热几何平均差）≤ 10%；首次计算 R(Doris)、R(StarRocks)，仅记录。
   7. 协议层：经 MySQL 协议执行 `KILL QUERY` 能取消运行中查询；`SHOW PROCESSLIST` 结果与会话层语义一致。
-  8. 拒绝启动（装配后验收）：`[postgres] enabled=true` 拒绝启动并给出明确错误；root 空密码且监听非回环时拒绝启动；宽限期检查不通过也拒绝启动。
+  8. 拒绝启动（装配后验收）：`[postgres] enabled=true` 拒绝启动并给出明确错误；任一账户（含缺省的隐式 root）空密码且监听非回环时拒绝启动；宽限期检查不通过也拒绝启动。
 - **用例设计思路**：
-  - 握手 / 认证：正确 / 错误密码；未知用户；空密码 + 非回环监听；客户端默认 `caching_sha2_password` 触发 AuthSwitch；`CLIENT_CONNECT_WITH_DB` 指定不存在的库（1049）。
-  - 结果集：0 行、1 行、跨多个 RecordBatch 的大结果集（验证流式、不物化，观察 RSS）；超宽行；每种类型 + NULL；`Dictionary` / `Utf8View` / `LargeUtf8` 列；DECIMAL 补零；DATETIME 微秒。
-  - 多语句：成功 + 失败混合时的结果序列；`SHOW WARNINGS` 跟在「MySQL 形态未知系统变量」的未知 `SET` 之后（「未知 `SET` 接受并 warning」不覆盖 DataFusion 配置项）。变量名以 `datafusion.` 开头的 `SET`（包括 `datafusion.execution.*`、`optimizer.*`、`sql_parser.*`、`catalog.*`、`runtime.*`、`explain.*` 等全部前缀，无论写成一段还是多段标识符）必须返回 `Unsupported`（1235 / 42000），不得接受并 warning。
-  - 连接生命周期：`COM_PING`、`COM_QUIT`、客户端异常断开（半开连接）时服务端资源回收；查询执行中断开连接 → 查询被取消；`max_connections` 达上限。
+  - 握手 / 认证：正确 / 错误密码；未知用户（文案不得泄露用户是否存在）；空密码 + 非回环监听（任一账户）；客户端默认 `caching_sha2_password` 触发 AuthSwitch；`CLIENT_CONNECT_WITH_DB` 指定不存在的库（1049）。P4 须覆盖每连接随机 `salt()`。
+  - 结果集：0 行、1 行、跨多个 RecordBatch 的大结果集（验证流式、不物化，观察 RSS）；超宽行；每种类型 + NULL；`Dictionary` / `Utf8View` / `LargeUtf8` 列；DECIMAL 补零；DATETIME 仅当微秒非零时追加 6 位；FLOAT/DOUBLE 最短十进制；Date32 非法年份拒绝；JSON / `CHAR(n)` / `VARCHAR(n)` 的 `LogicalType` 元数据。
+  - 多语句：成功 + 失败混合时的结果序列（已成功结果仍发出，随后跟 ERR）；未声明 `MULTI_STATEMENTS` 的多语句须拒绝。`SHOW WARNINGS` 跟在「MySQL 形态未知系统变量」的未知 `SET` 之后（「未知 `SET` 接受并 warning」不覆盖 DataFusion 配置项）。变量名以 `datafusion.` 开头的 `SET`（包括 `datafusion.execution.*`、`optimizer.*`、`sql_parser.*`、`catalog.*`、`runtime.*`、`explain.*` 等全部前缀，无论写成一段还是多段标识符）必须返回 `Unsupported`（1235 / 42000），不得接受并 warning。
+  - 连接生命周期：`COM_PING`、`COM_QUIT`、客户端异常断开（半开连接）时服务端资源回收；查询执行中断开连接 → 查询被取消（不要故意跑完）；连接任务退出时必须调用 `close_session`（含 QUIT、错误、取消、对端掉线），漏调导致进程行泄漏视为实现缺陷；`max_connections` 达上限。
   - 并发：多个连接并发查询与 DDL；同一连接的命令顺序性。
-  - 错误路径：超过 `max_allowed_packet` 的请求；畸形包。`cargo fuzz` 覆盖 MySQL 包解析、SQL 解析（M6 再纳入 Stream Load 解码），放在 Linux 每日短时任务；**纳入费用估算，批准前禁用**（Q-T09）。
-  - 已知差异登记：事务语句每条独立提交；`ROLLBACK` 不撤销。
+  - 错误路径：超过 `max_allowed_packet` 的请求；畸形包。注意 opensrv 对精确匹配 `SELECT @@max_allowed_packet` 会拦截并写死 67108864，不走 `on_query`（已知差异）。`cargo fuzz` 覆盖 MySQL 包解析、SQL 解析（M6 再纳入 Stream Load 解码），放在 Linux 每日短时任务；**纳入费用估算，批准前禁用**（Q-T09）。
+  - 已知差异登记：事务语句每条独立提交；`ROLLBACK` 不撤销；P4 可先按上游上线的差额（collation 33、暂缺部分 capability、列 charset/decimals、`COM_FIELD_LIST` 空 EOF、认证失败 1698、未支持命令回 OK 等，见[兼容性差异清单](../reference/compatibility-differences.md)）；FLOAT / DOUBLE 与 mysql CLI 的显示差异；`SELECT @@max_allowed_packet` 拦截。
 
 #### M6 导入
 
@@ -721,7 +725,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | `ci-clients-smoke` | 每个 PR（Linux，M5 起） | CLI 8.4 LTS + Connector/J 冒烟 | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
 | `ci-load-smoke` | 每个 PR（Linux，M6 起） | Stream Load 功能用例（非 10GB） | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
 | `bench-smoke` | 见基准方案 §7.1（Linux） | TPC-H / ClickBench / load 冒烟 | M4 起 ✅（D8 阈值） | 基准 | 当前在 E0 / 已有机器上按基准方案能跑的范围执行；**托管 runner 批准前禁用** |
-| `ci-config-guard` | 每个 PR（Linux） | 配置校验与（M5 起）拒绝启动：`[postgres] enabled=true`、root 空密码且非回环、宽限期检查 | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
+| `ci-config-guard` | 每个 PR（Linux） | 配置校验与（M5 起）拒绝启动：`[postgres] enabled=true`、任一账户空密码且非回环、宽限期检查 | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
 | `nightly-storage` | 每日（Linux） | 存储一致性 + 故障注入大规模；MinIO 功能正确性 | 失败开 issue | 测开 | **批准前禁用**（托管）；本地可行时不产生账单 |
 | `nightly-macos-persist` | 每日（macOS） | macOS 持久性（fsync 等价验证、存储一致性子集） | 失败开 issue | 测开 | **批准前禁用**；不要挂到每个 PR |
 | `ci-windows-unit` | 待审批后定（每 PR 或每日） | Windows 只编译 + 单元 | 待审批 | 测开 | **批准前禁用**（托管 runner 计费，见费用估算） |
@@ -749,13 +753,13 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | I-06 | 故障注入框架与平台持久性 | 注入点清单（§2.7）、每点的期望结果；Linux 全量在 E0 / 获批后的门禁执行，macOS 每日持久性 | fail point 宏与命名规范、kill + 重启编排、Linux `strace` 与 macOS 等价验证脚本 | fail point 库选型（如 `fail` crate）与 feature 名；是否在 release 构建中完全剔除；macOS 上 `strace` 的等价手段（`dtruss` 需 SIP 配置）。macOS 托管 job **批准前禁用** |
 | I-07 | 可注入时钟 / 时间推进 / 启动检查 | 需要时间推进的用例（label 3 天、快照保留 24h、宽限期 1h、`txn_timeout` / `stream_load_max_timeout` 30m）；宽限期必须大于最长超时的启动检查用例 | `Clock` trait 或测试配置缩短参数；启动检查失败时的拒绝启动夹具（与 I-15 衔接） | 是否需要开发在 `ferrolap-common` 引入 `Clock` 抽象（需与架构师确认）；v3 须先恢复超时配置（DEP-02） |
 | I-08 | MinIO 环境 | S3 语义用例（§2.8）；功能正确性计入 M4，性能不计 | MinIO 容器、故障代理（注入 503/SlowDown/响应丢失） | 故障代理工具选型（如 toxiproxy）；完整每日托管任务**批准前禁用**；M4 功能正确性在 E0（或获批后的任务）上验收 |
-| I-09 | 客户端矩阵 | 探测语句清单（测试经理 M5 前起草，协议与工程基础工程师评审）、每客户端剧本、版本清单（**M5 前冻结**，含 CLI 8.4 LTS、mysqlclient-python） | 容器镜像、各语言冒烟脚本、结果收集 | 版本锁定文件位置；DBeaver 只回放语句还是加 GUI 自动化；每日全矩阵**批准前禁用** |
+| I-09 | 客户端矩阵 | 探测语句清单（测试经理 M5 前起草，协议与工程基础工程师评审）、每客户端剧本、版本清单（**精确 patch 在 P9 前冻结**，写入 `benchmarks/versions.toml` 或 `tests/clients/versions.md`；含 CLI 8.4 LTS、mysqlclient-python；本次不编造数字） | 容器镜像、各语言冒烟脚本、结果收集 | 版本锁定文件位置；DBeaver 只回放语句还是加 GUI 自动化；每日全矩阵**批准前禁用**；不得为此打开会花钱的托管 CI / 云主机。单个协议 PR 不以真实客户端探测 100% 为准出 |
 | I-10 | Stream Load 测试工具与 Compaction 手动触发 | header 用例矩阵、畸形样例文件；`ADMIN COMPACT` / HTTP 手动触发的用例与并发期望 | 并发导入、断连、chunked、100-continue 模拟；大文件生成与 RSS 采样；手动 / 自动 Compaction 夹具 | RSS 采样方式与基准工程师一致（cgroup v2 `memory.peak`）；10GB 每日任务**批准前禁用** |
 | I-11 | 结果上报与覆盖率 | 报告模板、通过率统计口径；覆盖率门槛（高风险 ≥ 80%，其余 ≥ 60%；M4 前只报告，M4 起计入准出） | JUnit XML / JSON 汇总、与用例 ID 关联、CI summary、`cargo llvm-cov` 报告 | 是否需要独立的测试结果看板（与基准方案“看板后定”一起决定，Q-T17） |
 | I-12 | 许可证守卫与门禁负向 fixture | 需要拦截的内容清单（三套基准查询与数据均不得入库） | 扫描脚本、fixture 分支 / `xtask` | 与基准工程师共用守卫，避免两套；关注 v3 入库前 G-15 措辞是否已恢复 |
 | I-13 | `cargo fuzz`（MySQL 包解析、SQL 解析、Stream Load 解码） | 目标范围、语料约束（不得引入基准查询文本）、每日短时预算建议 | fuzz 目标、语料、CI job 草稿 | **批准前禁用**；单次时长用本地试跑校准后再纳入费用重估 |
 | I-14 | CI 平台矩阵与费用门禁 | 平台矩阵（Linux 全量 / macOS 持久性 / Windows 只编译+单元）；**当前默认 E0 零费用路径**；全部托管任务（含每个 PR 的 Linux）待 Wei 批准；`ci-cost-estimate.md` | workflow 拆分且默认关闭所有托管 job；本地 / 自托管脚本与 job 定义可先对齐 | 自托管 runner 只能用 Wei 提供的机器，不得自行开通云资源；不得打开会超额计费的预算；任何可能产生费用的 job 先报项目经理（R-09） |
-| I-15 | 配置拒绝启动 | 三类用例：`[postgres] enabled=true`；root 空密码且监听非回环；宽限期检查不通过。均须明确错误。M0 单元校验，M5 进程级验收 | 配置夹具、启动失败断言（退出码与错误信息） | 宽限期公式与存储 r3.15 的 `gc_clock_skew_margin` 对齐；依赖 DEP-02 恢复超时配置 |
+| I-15 | 配置拒绝启动 | 三类用例：`[postgres] enabled=true`；任一账户（含缺省的隐式 root）空密码且监听非回环；宽限期检查不通过。均须明确错误。M0 单元校验，M5 进程级验收 | 配置夹具、启动失败断言（退出码与错误信息） | 宽限期公式与存储 r3.15 的 `gc_clock_skew_margin` 对齐；依赖 DEP-02 恢复超时配置 |
 | I-16 | Manifest 合并、元数据缓存、数据 Compaction 验收套件 | M4：连续 1 万次单行 INSERT 后 Manifest 数 ≤ `max_manifests`；1,000 次提交后查询不再读快照文件；缓存命中与 `[storage.cache]` 配置；须显式装上 `CachedParquetFileReaderFactory`。M6：默认关闭行为与 M4 相同；开启后 1 万次单行 Stream Load 不触发 `max_files_per_table`；`ADMIN COMPACT` / HTTP 与导入、查询并发正确；合并 / Compaction 登记为进行中事务 | 可重复的长序列夹具、指标读取、手动触发客户端 | `max_manifests` 等初始值以存储 r3.15 / 当时配置为准，不要在用例里写死过时默认值 |
 | I-17 | HSAP 阶段 0 验收夹具（按 §1.5 正式映射，不挂 D2） | M1：storage-api + MemEngine 替身契约测试，以及内存 catalog 字段读写。M2：SQL / 写入开始处「未实现 PK/UNIQUE 表写入必须报错」（不得静默成功）。M3：catalog 字段 redb 耐久持久化，重启后仍在。M4：在列存生产路径上回归 M2 报错与 M3 持久化。M2 两种 INSERT 的门禁返回 1235 / 42000（§2.10.3，Q-T18）；`1062` / `23000` 只用于阶段 1 Unique/PK 冲突 | 契约测试、SQL / 写入入口报错夹具、redb 重启后读回、列存路径回归 | 当前在 E0 零费用路径执行；不要把阶段 1 冲突码用到阶段 0 未实现写入 |
 
@@ -800,9 +804,9 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | G-15 | v3 工作副本两处许可证相关措辞回退 | **必须在 v3 入库前恢复**。已请架构师处理。这是 **v3 入库阻塞项**，不是已关闭而无依赖，见 §6.4 DEP-01 |
 | G-16 | MinIO「通过」vs「只记录」 | MinIO **功能正确性计入 M4，性能不计** |
 | G-17 / Q-T06 | 平台矩阵与 CI 范围 | 采纳平台矩阵（Linux 全量、macOS 持久性、Windows 只编译 + 单元）。其后 Wei 2026-11-13 补充决定覆盖「每个 PR 跑 Linux」的启用许可：先走完全不花钱的方案；在另行提供机器或明确批准之前，不要开启任何可能产生费用的 GitHub Actions（**包括每个 PR 的 Linux 托管 runner**），不要采购或开通云资源，不得打开会超额计费的预算。当前默认 E0 |
-| Q-T07 | 是否加入 8.4 LTS 与 mysqlclient-python | **加入** MySQL CLI 8.4 LTS 和 mysqlclient-python，版本 **M5 前冻结** |
+| Q-T07 | 是否加入 8.4 LTS 与 mysqlclient-python | **加入** MySQL CLI 8.4 LTS 和 mysqlclient-python；精确版本由测试经理在 **P9 前**冻结（本次不编造数字） |
 | Q-T09 | 是否引入 cargo fuzz | **引入** `cargo fuzz`（MySQL 包解析、SQL 解析、Stream Load 解码），先放 Linux 每日短时；纳入费用估算，**批准前不要开** |
-| Q-T12 | 拒绝启动的具体行为与里程碑 | `[postgres] enabled=true` 拒绝启动并给出明确错误；root 空密码且监听非回环时拒绝启动；宽限期检查不通过也拒绝启动。单元级配置校验从 **M0** 做，拒绝启动行为在 ferrolapd 装配后（**M5**）验收 |
+| Q-T12 | 拒绝启动的具体行为与里程碑 | `[postgres] enabled=true` 拒绝启动并给出明确错误；空密码且监听非回环时拒绝启动（2026-11-27 收紧：任一账户，含缺省的隐式 root，不限于 root）；宽限期检查不通过也拒绝启动。单元级配置校验从 **M0** 做，拒绝启动行为在 ferrolapd 装配后（**M5**）验收 |
 | Wei / CI | 托管 CI 与云资源何时可开 | **先走完全不花钱的方案**（2026-11-13，覆盖此前「当前可开：仅 PR Linux」）。在 Wei 另行提供机器或明确批准之前，不要开启任何可能产生费用的 GitHub Actions（包括每个 PR 的 Linux 托管 runner），不要采购或开通云资源，不得打开会超额计费的预算。当前默认 E0。见 §5.2、R-09、DEP-05 |
 | Wei / HSAP | HSAP（含行存点查）是否可选、验收落在哪一阶段 | **必须做，改为正式能力**。阶段 0：验收接口，以及「未实现 PK/UNIQUE 表写入必须报错」（纳入本阶段 0 正式准出）。阶段 1：Unique/PK、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE。阶段 2：行列混存。后两阶段不纳入阶段 0 准出。M2 写入门禁见 §2.10.3（Q-T18）。见 §1.5 |
 | DEP-06 映射 | 阶段 0 HSAP 验收具体落到哪个里程碑 | **架构师已给出正式映射**（项目经理 2026-11-13 转达）。接口可测 **M1**（storage-api + MemEngine 替身契约测试）；用户可见「未实现 PK/UNIQUE 表写入必须报错」**M2**（SQL / 写入开始处）；catalog 字段耐久持久化 **M3**（redb，重启后仍在；内存字段 M1 可读写）；**M4** 在列存生产路径回归 M2 报错与 M3 持久化。阶段 0 最迟在收口前必须同时满足。**D2 是 HSAP 产品决策编号，不是里程碑**，本条不挂在 D2 上。DEP-06 改为已落地的映射记录（§6.4） |
@@ -815,7 +819,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | R-02 | DuckDB 与 DataFusion 同时出错，或 Doris/StarRocks 行为本身不一致 | 误判正确性 / 兼容性 | 双引擎交叉核对；`reference_disputed` 人工裁决；行为对照以 MySQL 8.0 为第三参照 |
 | R-03 | 故障注入用例不稳定（时序相关、flaky） | 门禁误报，团队对测试失去信任 | 确定性 fail point 优先于随机 kill；失败保存种子可重放；flaky 用例隔离区 + 7 天内修复规则 |
 | R-04 | 许可证污染：运行时生成的 `.slt`、对比报告、缺陷描述中混入基准查询文本 | 合规风险 | 缓存目录 `.gitignore`；许可证守卫覆盖仓库与 CI 构件；缺陷模板禁止粘贴查询文本；跟踪 G-15 |
-| R-05 | opensrv-mysql 对 `CLIENT_DEPRECATE_EOF`、AuthSwitch 的支持不确定（P6），MySQL 9.x 客户端可能连不上（P5） | M5 客户端验收受阻 | M5 早期先做 CLI 9.x / JDBC 9.x 探针测试，尽早给出 P5/P6 证据 |
+| R-05 | MySQL 9.x 客户端可能仅靠 AuthSwitch 连不上（P5）。`CLIENT_DEPRECATE_EOF` 的产品悬念已关闭（总是开启）；AuthSwitch 产品选择已定，连通性实测并入 P5 | M5 客户端验收受阻 | 于 E0 本地 + E3 公共镜像尽早做 CLI 9.x / libmysqlclient 系实测，不得预写结论，也不得为此打开会花钱的托管 CI。结论写入 P5 / M5 验收记录 / `user-guide/connect.md` |
 | R-06 | 测试依赖开发预留可测性钩子（fail point、可注入时钟） | 故障注入与时间相关用例无法自动化 | M1 前与架构师 / 开发对齐 I-06、I-07 |
 | R-07 | Doris/StarRocks 容器启动慢、资源占用大；标准私有 runner 磁盘可能不够 | 每日对照任务失败但仍计费 | 批准前先做可行性核验；必要时使用 larger runner / 自托管 / 固定机（均须报批） |
 | R-08 | 回归固定机 M4 前才申请（基准方案 D4） | M4 PR 冒烟阻塞门禁可能延后 | 由基准工程师在 M3 期间与运维对齐 |

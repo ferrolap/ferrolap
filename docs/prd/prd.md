@@ -4,10 +4,10 @@ lang: zh
 status: draft
 owner: prd
 module: prd
-doc_version: "6"
+doc_version: "7"
 product_version: unreleased
 milestone: phase-0
-last_updated: 2026-11-13
+last_updated: 2026-11-27
 ---
 
 # Ferrolap 产品需求文档（PRD）
@@ -27,6 +27,7 @@ last_updated: 2026-11-13
 > - **doc_version 4（2026-11-13）**：第 4.8 节定为正式排期（不再使用「阶段待定」），并回填兼容表：阶段 0 对尚未实现的 PK 表写入必须明确报错，不能静默当 Duplicate；阶段 1（存算分离）HSAP v1 含 Unique/主键表、单点等值与批量 IN 点查、按主键的 UPSERT/DELETE；阶段 2 HSAP v2 为行列混存（同一 Snapshot 下，行存服务点查、列存服务分析）。对象存储优先、先做 MySQL 协议不变。
 > - **doc_version 5（2026-11-13）**：明确阶段 1（存算分离）的范围——多节点必须配对象存储、计算节点无状态、可多计算节点；弹性伸缩等仍留在第 4.6 节 / 阶段 3，不把阶段 3 的弹性能力一并前移。用语统一交由架构师修订总体方案。
 > - **doc_version 6（2026-11-13）**：补入架构师对 Q6 的拍板（总体方案编号为 Q13，避免与握手版本号 Q6 重号）：阶段 1 的 `UNIQUE KEY` 映射到 Primary Key，不另做独立 Unique 模型，也不提供 Merge-on-Read Unique。详见已决策 D7。
+> - **doc_version 7（2026-11-27）**：回写架构师 M5 协议定案：`server_version` 默认改为 `8.0.33-ferrolap`（产品版本放在 `@@version_comment` 或等同变量）；空密码策略收紧为任一账户；原 MVP 待决策 P6 产品悬念关闭；P5 仍须实测、不得预写结论。详见 [M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md)。
 
 ---
 
@@ -166,9 +167,9 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 
 | 能力 | 阶段 0 | 阶段 1 | 阶段 2 | 阶段 3 | 阶段 4 | 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| MySQL 协议握手（Protocol 10），端口 9030，`server_version` 默认 `8.0.33-ferrolap-<版本号>` | 必须兼容（M5） | 必须兼容 | 必须兼容 | 必须兼容 | 必须兼容 | MVP §6.1 |
-| 认证 `mysql_native_password` + AuthSwitch | 必须兼容（M5） | 必须兼容 | ← | ← | ← | 用户来自配置 `[[auth.users]]`；`root` 空密码只在监听 127.0.0.1 时允许 |
-| `caching_sha2_password` 完整支持 | 取决于 **MVP 待决策 P5**：MySQL 9.x 客户端实测不通过则提前到阶段 0 | 计划（与 TLS 一起） | ← | ← | ← | MVP §6.2 |
+| MySQL 协议握手（Protocol 10），端口 9030，`server_version` 默认 `8.0.33-ferrolap`（不要拼产品版本号；产品版本放在 `@@version_comment` 或等同变量） | 必须兼容（M5） | 必须兼容 | 必须兼容 | 必须兼容 | 必须兼容 | MVP §6.1、§10.1 Q6；[M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md) |
+| 认证 `mysql_native_password` + AuthSwitch | 必须兼容（M5） | 必须兼容 | ← | ← | ← | 用户来自配置 `[[auth.users]]`；默认插件固定为 `mysql_native_password`，对所有用户（含未知用户）统一 AuthSwitch；任一账户（含缺省的隐式 root）`password_sha1` 为空且监听非回环时拒绝启动。`authenticate` 在 P5 按 2026-11-27 裁定落地之前不得返回 Ok |
+| `caching_sha2_password` 完整支持 | 取决于 **MVP 待决策 P5**：MySQL 9.x 能否仅靠 AuthSwitch 连上必须实测，不得预写结论；若实测失败需要提前做（不依赖 TLS 的 RSA 交换），须先单独授权新 crate 或打开 opensrv `tls`，未授权前不得实现，也不得为此打开 `tls` | 计划（与 TLS 一起） | ← | ← | ← | MVP §6.2 |
 | TLS（`CLIENT_SSL`） | 不支持（JDBC 需 `sslMode=DISABLED`） | 计划 | ← | ← | ← | MVP §6.1、§6.2 |
 | `COM_QUERY`（含多语句）、`COM_INIT_DB`、`COM_PING`、`COM_QUIT`、`COM_FIELD_LIST` | 必须兼容（M5） | ← | ← | ← | ← | MVP §6.3 |
 | `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET`，二进制结果集 | 必须兼容（M7） | ← | ← | ← | ← | Go 驱动默认使用服务端预处理 |
@@ -223,7 +224,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | --- | --- | --- | --- |
 | `SELECT`（JOIN、聚合、窗口、子查询、CTE） | 必须兼容：DataFusion 支持的 `SELECT` 全集 | 阶段 1 起由 Processor 图执行，阶段 2 起由自研 Cascades + DPhyp 优化，语义不应退化（建议） | 能力来自 DataFusion；与 MySQL 在类型推导、隐式转换、排序规则等细节上的差异需逐项记录（风险 R3） |
 | `EXPLAIN [ANALYZE]` | 必须兼容（M2；M4 起能看到文件级裁剪） | ← | 输出格式不承诺与 MySQL/Doris/StarRocks 一致（建议） |
-| 系统变量与客户端探测语句 | 必须兼容（MVP §6.7 列出的语句，M5/M7） | ← | 未知 `SET` 接受并给 warning |
+| 系统变量与客户端探测语句 | 必须兼容（MVP §6.7 列出的语句，M5/M7） | ← | MySQL 形态的未知系统变量接受并给 warning；`datafusion.*` 配置 `SET` 返回 `Unsupported`（1235 / 42000），见 MVP §6.7 与 [#54](https://github.com/ferrolap/ferrolap/pull/54) |
 | `information_schema`（`schemata`、`tables`、`columns`） | 必须兼容（M7） | 待确认（是否扩展更多视图） | |
 | 内置函数 | 部分兼容：DataFusion 内置函数 + 第一批 MySQL 兼容函数：`ifnull`、`if`、`date_format`、`str_to_date`、`unix_timestamp`、`from_unixtime`、`curdate`/`now`、`datediff`、`date_add`/`date_sub`、`concat_ws`、`substring_index`、`database()`、`version()`、`connection_id()`、`last_insert_id()` | 每阶段按用户需求扩充（建议） | 清单必须受控维护（对比 风险 4）。MVP 写的路径 `docs/compat/functions.md` 尚不存在；写作约定建议改为 `docs/reference/sql/functions.md`（待确认） |
 | Doris / StarRocks 特有函数（MySQL 之外的部分） | 不兼容（不在第一批清单中的一律视为不支持） | 待确认 | 需要迁移用户反馈驱动（建议） |
@@ -240,7 +241,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | TINYINT / SMALLINT / INT / BIGINT | 必须兼容 | `TINY` / `SHORT` / `LONG` / `LONGLONG` | |
 | FLOAT / DOUBLE | 必须兼容 | `FLOAT` / `DOUBLE` | |
 | DECIMAL(p,s)，p≤38 | 必须兼容 | `NEWDECIMAL` | 按 scale 补零 |
-| DATE / DATETIME | 必须兼容 | `DATE` / `DATETIME` | 微秒精度 |
+| DATE / DATETIME | 必须兼容 | `DATE` / `DATETIME` | DATE 合法范围 `1000-01-01`–`9999-12-31`，非法年份编码时语句失败（1235 / 42000）；DATETIME 仅当微秒非零时追加 6 位。时区等细节仍见 Q-T13 |
 | CHAR / VARCHAR / STRING | 必须兼容 | `VAR_STRING`（charset 45）；STRING 按 `BLOB` 长度报告 | |
 | VARBINARY | 必须兼容 | `BLOB`（charset 63） | |
 | JSON | 部分兼容（以字符串存储） | `JSON` | JSON 函数范围待确认 |
@@ -465,7 +466,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | M2 SQL 与查询（内存） | 基于 `MemEngine` 的 `.slt` 覆盖 DDL、INSERT；TPC-H 22 条查询在运行时获取或生成、不入库；大小写规则用例通过；不支持的 DDL 返回清晰的 `Unsupported`；对 Unique/主键表定义与写入明确报错，不能静默当 Duplicate，不得写出生产行存（R0-30） | TPC-H 派生 22/22 结果正确；性能：仅记录，阈值待性能基准工程师确定 |
 | M3 MetaStore 持久化 | 重启后元数据完整；`MetaStore` 一致性套件在内存和 redb 上都通过；并发 CAS 测试通过 | 提交吞吐：待性能基准工程师确定 |
 | M4 列存表格式 v0 + 存储后端 | 存储一致性套件（含故障注入）通过；M2 全部 `.slt` 在列存上通过；TPC-H 派生 SF1 结果正确；MinIO 兼容测试通过；`EXPLAIN` 能看到文件级裁剪 | SF1 22/22 正确；性能门槛待性能基准工程师确定 |
-| M5 MySQL 协议 v1 | CLI 8.x、Connector/J 8.x/9.x、PyMySQL 的探测语句全部成功；经协议跑的 `.slt` 全部通过；MySQL 9.x CLI 实测结论记入 MVP 待决策 P5 | **1000 个空闲连接时内存低于 200MB**（MVP）；协议开销门槛待性能基准工程师确定 |
+| M5 MySQL 协议 v1 | CLI 8.x、Connector/J 8.x/9.x、PyMySQL 的探测语句全部成功（M5 / P9 总验收门禁；单个协议 PR 以单元测试和 `mysql_async` 集成为准出）；经协议跑的 `.slt` 全部通过；MySQL 9.x CLI 实测结论记入 MVP 待决策 P5（必须实测，不得预写结论） | **1000 个空闲连接时 RSS < 200MB**（不扣基线；正式机型签收，E0 非正式机型不能代替；硬门禁不阻塞 P4–P8 合入）；协议开销门槛待性能基准工程师确定 |
 | M6 导入 | curl 示例可用；label 重复时返回 `Label Already Exists`；可导入 TPC-H 派生 SF10 | **导入 10GB CSV 时 RSS 不随文件大小线性增长**（MVP）；导入吞吐、峰值内存、存储占用门槛待性能基准工程师确定 |
 | M7 兼容性补齐 | Go 驱动（默认配置）和 DBeaver 可用；JDBC 在 `useServerPrepStmts=true` 下测试通过 | 相对 M6 的性能回退门槛待性能基准工程师确定 |
 | M8 基准与发布 | TPC-H 派生 SF10、SSB SF10、ClickBench 43 条结果正确并产出基线；部署文档、v0.1.0 发布说明完成 | **性能回归任务连续 7 天稳定**（MVP）；相对 Doris / StarRocks 的性能目标待性能基准工程师确定 |
@@ -502,11 +503,11 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | R2 | **阶段 0 仅明细模型**，Doris/SR 用户常见的 Aggregate / Unique / Primary Key 表无法直接迁移 | S2 场景迁移成功率低 | 迁移指南给出逐项替代方案；对外明确阶段 0 定位为评估与追加型分析 | MVP §2.2 |
 | R3 | **语义差异**：执行与类型推导来自 DataFusion，与 MySQL 在隐式转换、NULL、排序规则（握手声明 `utf8mb4_general_ci`）等细节可能不同 | 结果不一致、迁移踩坑 | 建立「已知语义差异」清单并入用户文档；sqllogictest 对照用例（待确认是否以 MySQL/Doris 结果为对照基准） | 本文推断，待确认 |
 | R4 | **高频小写入**：阶段 0 无 Compaction、无服务端攒批，只有文件数上限 | 用户触发写入拒绝 | 文档明确推荐批量导入；MVP 待决策 P9 | MVP §5.4、P9 |
-| R5 | **MySQL 9.x 客户端认证**（`mysql_native_password` 变为动态加载插件） | 新版客户端连不上 | M5 实测，不通过则提前做 `caching_sha2_password` | MVP 待决策 P5 |
+| R5 | **MySQL 9.x 客户端认证**（`mysql_native_password` 变为动态加载插件） | 新版客户端连不上 | 必须实测，不得预写结论；若失败需提前做 `caching_sha2_password` 时先回来单独授权，未授权前不得实现、不得打开 `tls` | MVP 待决策 P5 |
 | R6 | **对 DataFusion 的耦合与升级成本**（4 周内跟随大版本） | 行为变化、回归 | 只在 `ferrolap-query` / `storage-columnar` 接触 DataFusion；回归测试 | 对比 风险 2；MVP Q7 |
 | R7 | **存储格式长期兼容**：Segment 格式一旦发布要长期兼容；快照累积旧文件 | 升级困难、存储膨胀 | 格式版本写入文件与 Manifest；GC 与保留策略 | 对比 风险 6 |
 | R8 | **阶段 0 → 阶段 1 升级路径未设计**（redb → openraft） | 早期用户数据无法平滑升级 | v0.1.0 发布说明声明升级兼容承诺范围（待确认） | 本文推断 |
-| R9 | **安全**：阶段 0 无 TLS、无 RBAC，`root` 空密码 | 误部署到公网导致数据泄露 | 默认只监听 127.0.0.1；发布说明与部署文档醒目警告 | MVP §6.2、§7.3 |
+| R9 | **安全**：阶段 0 无 TLS、无 RBAC，空密码账户 | 误部署到公网导致数据泄露 | 默认只监听 127.0.0.1；任一账户（含缺省的隐式 root）`password_sha1` 为空且监听非回环时拒绝启动；发布说明与部署文档醒目警告 | MVP §6.2、§7.3 |
 | R10 | **基准许可证**：ClickBench 为 CC BY-NC-SA 4.0；TPC 名称与结果发布受 EULA 限制 | 合规风险 | 运行时下载、不入库；TPC-H 结果标注「派生、非官方」 | MVP §8.2 |
 | R11 | **HSAP 与阶段 1 存算分离基本形态同阶段交付，范围膨胀** | 阶段 1 同时承担 HSAP v1 与多节点对象存储 / 无状态计算，进度被拖累；或把点查做成完整 OLTP；或把弹性伸缩提前进来 | 阶段 0 只定接口与报错；阶段 1 的 HSAP 范围见第 4.8 节，存算分离范围见第 4.9 节（不含弹性伸缩）；行列混存放到阶段 2 HSAP v2 | 对比 风险 7；已决策 D2、第 4.9 节 |
 | R12 | **优化器难度**（阶段 2 自研 Cascades） | 阶段 2 延期 | 先用 DataFusion 规则优化器，尽早建立回归基线 | 对比 风险 1 |
@@ -516,7 +517,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | 依赖 | 影响的需求 | 状态 |
 | --- | --- | --- |
 | DataFusion 55.2 / arrow 59.x / sqlparser 0.62 / object_store 0.13 | 全部阶段 0 SQL 与存储能力 | 已选型（MVP §4.2） |
-| opensrv-mysql（git 固定提交 `de6178b2`） | R0-15、R0-19 | 已决策；`CLIENT_DEPRECATE_EOF` 与 AuthSwitch 细节待实测（MVP 待决策 P6） |
+| opensrv-mysql（git 固定提交 `de6178b2`） | R0-15、R0-19 | 已决策，并已授权在 `ferrolap-protocol-mysql` 激活（`default-features = false`）。总是 `CLIENT_DEPRECATE_EOF`；默认插件 + 对所有用户统一 AuthSwitch 为产品选择。9.x / AuthSwitch 连通性实测并入 MVP 待决策 P5。必要 fork 与工程补丁见 [M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md) |
 | redb | R0-11 | 已选型 |
 | iceberg-rust 发布与 arrow 59.x / DataFusion 55.x 对齐的版本；MSRV 提升到 1.95 | R0-31（M9） | 外部依赖，未满足（MVP 待决策 P7） |
 | 固定机型的性能回归 runner 与对比机 | R0-22、第 5 节性能指标 | 待性能基准工程师与运维确定；涉及费用，需项目经理批准 |
@@ -544,7 +545,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | Q13 | 语义差异对照基准：sqllogictest 是否以 MySQL / Doris 实际结果为预期值 | 待测试负责人与项目经理确认 | R3 |
 | Q14 | 发布说明的存放位置（GitHub Release、`docs/release-notes/`、站点「发布说明」） | 建议 `docs/release-notes/v0.1.0.md` + GitHub Release 同步 | 第 7 节 |
 
-P2（表头指针在 MetaStore / redb）与 P3（Manifest/Snapshot 用 JSON）已在 MVP v5 §10.1 关闭。仍沿用 MVP v5 §10.2 尚未关闭的待决策：P5（MySQL 9.x 认证）、P6（opensrv 细节）、P7（MSRV）、P9（高频小写入）。
+P2（表头指针在 MetaStore / redb）与 P3（Manifest/Snapshot 用 JSON）已在 MVP v5 §10.1 关闭。原 §10.2 P6（`CLIENT_DEPRECATE_EOF` / AuthSwitch 产品悬念）已于 2026-11-27 关闭，见 [M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md)。仍沿用尚未关闭的待决策：P5（MySQL 9.x 能否仅靠 AuthSwitch 连上，必须实测、不得预写结论）、P7（MSRV）、P9（高频小写入）。Q-T13 与 issue #18 剩余项保持开放。
 
 ---
 
@@ -583,7 +584,7 @@ P2（表头指针在 MetaStore / redb）与 P3（Manifest/Snapshot 用 JSON）�
 2. **新功能**：按第 3 节分层列出（协议/客户端、DDL、DML、查询与函数、类型、导入、表模型）。
 3. **兼容矩阵**：客户端版本矩阵（含 MySQL 9.x 实测结论）、Stream Load header 子集。
 4. **不支持与已知限制**：第 3.9 节清单；文件数上限；无 Compaction；无 TLS / RBAC。
-5. **安全提示**：默认 `root` 空密码只允许 127.0.0.1；对外监听前必须配置密码。
+5. **安全提示**：任一账户（含缺省的隐式 root）空密码只允许回环监听；对外监听前必须为所有账户配置密码。
 6. **升级与兼容承诺**：存储格式版本（数据文件 v0 = Parquet）、元数据格式；跨版本升级是否支持（依 Q4 决定）。
 7. **基准结果**（如发布）：标注「基于 TPC-H 的派生测试，非官方、未经审计、不可与 TPC 公布的结果比较」；ClickBench 只发布结果、注明运行时获取的上游提交；注明机型与环境；不得在仓库中附带 ClickBench 查询或数据。
 8. **依赖与许可证**：Apache-2.0；第三方依赖许可证由 `cargo deny` 检查；移植代码保留 NOTICE。
