@@ -727,8 +727,12 @@ impl QueryBackend for Engine {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(SessionState::new(id, opts.initial_db));
-        self.protocol_sessions.lock().unwrap().insert(id, state);
-        self.sessions.lock().unwrap().insert(id);
+        // Lock order everywhere: protocol_sessions, then sessions. Both maps
+        // change under both locks so close_session cannot interleave.
+        let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        protocol_sessions.insert(id, state);
+        sessions.insert(id);
         Ok(SessionHandle { id })
     }
 
@@ -770,14 +774,10 @@ impl QueryBackend for Engine {
     }
 
     async fn close_session(&self, session: SessionHandle) {
-        if self
-            .protocol_sessions
-            .lock()
-            .unwrap()
-            .remove(&session.id)
-            .is_some()
-        {
-            self.sessions.lock().unwrap().remove(&session.id);
+        let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        if protocol_sessions.remove(&session.id).is_some() {
+            sessions.remove(&session.id);
         }
     }
 }

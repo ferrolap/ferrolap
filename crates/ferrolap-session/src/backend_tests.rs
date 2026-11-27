@@ -224,3 +224,29 @@ async fn kill_query_from_a_protocol_session_cancels_another_sessions_query() {
     let err = running.await.err().unwrap();
     assert_eq!(err.kind(), &ErrorKind::Cancelled);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_open_and_close_leave_no_ghost_sessions() {
+    let engine = Arc::new(Engine::open());
+    let mut tasks = Vec::new();
+    for task in 0..8u64 {
+        let engine = engine.clone();
+        tasks.push(tokio::spawn(async move {
+            for round in 0..50u64 {
+                // Closing guessed ids races with opens on other tasks.
+                engine
+                    .close_session(SessionHandle {
+                        id: task * 50 + round,
+                    })
+                    .await;
+                let session = engine.open_session(root(), options(None)).await.unwrap();
+                engine.close_session(session).await;
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert!(processlist(&engine).await.is_empty());
+    assert!(engine.protocol_sessions.lock().unwrap().is_empty());
+}
