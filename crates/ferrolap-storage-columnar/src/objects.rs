@@ -6,23 +6,22 @@ use object_store::{Error as ObjError, ObjectStore, ObjectStoreExt, PutMode, path
 use ferrolap_common::{Error, Result, TableId, Version};
 use ferrolap_storage_api::{Manifest, ManifestRef, Snapshot, decode_manifest, decode_snapshot};
 
+/// 以 create-only（`PutMode::Create`）写入一个新对象。
+///
+/// 按 M4 Q6b 定案第 1 条：段、Manifest、Snapshot 对象不可变，路径带唯一 id
+/// 且不复用，路径已存在一律返回 `Internal`（无论字节是否相同），原对象保持
+/// 不变。定案中「S3 条件 PUT 超时或 412 时回读整份字节比较」的例外只属于
+/// S3 后端，在 S3 后端落地时再加；当前 memory 与 local 后端都不走例外。
 pub(crate) async fn put_create(store: &dyn ObjectStore, path: &str, bytes: Vec<u8>) -> Result<()> {
     let location = parse_path(path)?;
     match store
-        .put_opts(&location, bytes.clone().into(), PutMode::Create.into())
+        .put_opts(&location, bytes.into(), PutMode::Create.into())
         .await
     {
         Ok(_) => Ok(()),
-        Err(ObjError::AlreadyExists { .. }) => {
-            let existing = get_object(store, path).await?;
-            if existing.as_ref() == bytes.as_slice() {
-                Ok(())
-            } else {
-                Err(Error::internal(format!(
-                    "object already exists at {path} with different bytes"
-                )))
-            }
-        }
+        Err(ObjError::AlreadyExists { .. }) => Err(Error::internal(format!(
+            "object already exists at {path}; published objects are immutable"
+        ))),
         Err(err) => Err(Error::internal(format!("create object {path}: {err}"))),
     }
 }
@@ -168,6 +167,36 @@ pub(crate) fn parse_path(path: &str) -> Result<Path> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+
+    /// 已存在的路径再写一律失败（同字节、不同字节都是 `Internal`），原对象不变。
+    #[tokio::test]
+    async fn put_create_rejects_existing_path_even_with_same_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrolap-put-create-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = ferrolap_storage_api::DurableLocalFileSystem::open(&dir).unwrap();
+        let stores: Vec<(&str, Box<dyn ObjectStore>)> = vec![
+            ("memory", Box::new(InMemory::new())),
+            ("local", Box::new(local)),
+        ];
+        for (name, store) in stores {
+            let path = "db_1/tbl_1/data/x.parquet";
+            put_create(store.as_ref(), path, b"old".to_vec())
+                .await
+                .unwrap();
+            for bytes in [b"old".to_vec(), b"new".to_vec()] {
+                let err = put_create(store.as_ref(), path, bytes).await.unwrap_err();
+                assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Internal, "{name}");
+                assert!(err.message().contains("already exists"), "{name}");
+            }
+            let bytes = get_object(store.as_ref(), path).await.unwrap();
+            assert_eq!(bytes.as_ref(), b"old", "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn load_errors_are_classified_without_message_matching() {

@@ -23,6 +23,15 @@
 //!   prove a match (`ferrolap_storage_api::evaluate_predicate`) and are not
 //!   MIN/MAX results (`ColumnStats::aggregate_min` / `aggregate_max`).
 //! - C5: a `None` max is unbounded and does not prune upward.
+//!
+//! 单侧裁剪（架构师 M4 Q6b 定案第 2 条，M4 Q7 实现于
+//! `ferrolap_storage_api::evaluate_predicate`）：统计缺 max 时只用 min 裁剪，
+//! 缺 min 时只用 max 裁剪，缺的一侧按无界处理。前提是保留的一侧是真实边界
+//! （精确边界，或 C4 截断后的字符串：截断的 min 仍是有效下界），且与执行器
+//! 用同一种比较方式（同类 `StatValue` 之间比较，类型不同时不裁剪）。单侧边界
+//! 只能证明没有行满足，不能证明每行都满足。FLOAT / DOUBLE 仍按 C2 不用
+//! min/max（见 `strip_floats`），NULL 计数照常使用。谓词仍按 `Inexact` 下推、
+//! 保留精确过滤；有残余过滤时不把 `LIMIT` 传给扫描。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, UNIX_EPOCH};

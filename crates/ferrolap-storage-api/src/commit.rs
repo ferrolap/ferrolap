@@ -154,6 +154,25 @@ pub trait Committer: Send + Sync {
     ) -> Result<CommitOutcome>;
 }
 
+/// 带发布前检查的提交器：引擎的 INSERT 发布闸门经由它提交（M4 Q7）。
+///
+/// `check` 在每次 CAS 尝试的发布点执行，返回错误则本次不发布。memory
+/// 元数据存储在持有元数据锁、前置条件通过之后执行它；其他存储在提交批次
+/// 前一刻执行，调用方必须把一次通过的检查视为最终结论（见
+/// `ferrolap-session` 的 INSERT 发布闸门）。`check` 不得访问元数据存储。
+/// 同时要求 [`SnapshotDiff`]，引擎据此提供 `changes_between`。
+#[async_trait]
+pub trait CheckedCommitter: Committer + SnapshotDiff {
+    /// 提交 `pending` 及其元数据附加写；发布前调用 `check`。
+    async fn commit_with_check(
+        &self,
+        table: TableId,
+        pending: PendingCommit,
+        extras: CommitExtras,
+        check: &(dyn Fn() -> Result<()> + Send + Sync),
+    ) -> Result<CommitOutcome>;
+}
+
 /// Scaffold committer. It has no `TxnManager` parameter.
 #[derive(Debug, Default)]
 pub struct RejectingCommitter;

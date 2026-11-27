@@ -58,6 +58,11 @@ impl StorageScanExec {
     }
 }
 
+/// `pushdown=[..]` 逐条对应传给存储层的谓词，取自 `ScanPlan.pushdown`：
+/// `Inexact` 表示分桶或文件级统计可用于裁剪该谓词，`Unsupported` 表示
+/// 没有可用的统计（例如列上没有 min/max 与 NULL 计数）。两者都不改变结果，
+/// 扫描之上始终保留精确过滤；查询层对 DataFusion 的下推契约见
+/// `SnapshotTable::supports_filters_pushdown`。
 impl DisplayAs for StorageScanExec {
     fn fmt_as(&self, _format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let PruningMetrics {

@@ -38,12 +38,18 @@ pub fn render_snapshot_cache_metrics(metrics: &SnapshotCacheMetrics) -> String {
 
 /// Parquet 元数据缓存计数的 Prometheus 文本（存储设计 §7、§9.6 S12）。
 ///
-/// 与快照缓存指标一起由 [`METRICS_PATH`] 输出：命中、未命中、条目数、
-/// 已用字节与容量字节。
+/// 与快照缓存指标一起由 [`METRICS_PATH`] 输出：缓存键查找命中次数、缓存键
+/// 查找未命中次数、条目数、已用字节与容量字节。前两项是按对象路径查缓存的
+/// 次数，计在 DataFusion 校验条目之前；段对象不可变时等于 footer 复用 /
+/// 读取次数（存储设计 §7）。
 pub fn render_metadata_cache_metrics(metrics: &MetadataCacheMetrics) -> String {
     format!(
-        "ferrolap_parquet_metadata_cache_hits {}\nferrolap_parquet_metadata_cache_misses {}\nferrolap_parquet_metadata_cache_entries {}\nferrolap_parquet_metadata_cache_used_bytes {}\nferrolap_parquet_metadata_cache_capacity_bytes {}\n",
-        metrics.hits, metrics.misses, metrics.entries, metrics.used_bytes, metrics.capacity_bytes
+        "ferrolap_parquet_metadata_cache_key_lookup_hits {}\nferrolap_parquet_metadata_cache_key_lookup_misses {}\nferrolap_parquet_metadata_cache_entries {}\nferrolap_parquet_metadata_cache_used_bytes {}\nferrolap_parquet_metadata_cache_capacity_bytes {}\n",
+        metrics.key_lookup_hits,
+        metrics.key_lookup_misses,
+        metrics.entries,
+        metrics.used_bytes,
+        metrics.capacity_bytes
     )
 }
 
@@ -137,8 +143,8 @@ mod tests {
         assert!(text.lines().all(|line| !line.starts_with(' ')), "{text}");
         for line in [
             "ferrolap_snapshot_cache_capacity 1024",
-            "ferrolap_parquet_metadata_cache_hits 0",
-            "ferrolap_parquet_metadata_cache_misses 0",
+            "ferrolap_parquet_metadata_cache_key_lookup_hits 0",
+            "ferrolap_parquet_metadata_cache_key_lookup_misses 0",
             "ferrolap_parquet_metadata_cache_entries 0",
             "ferrolap_parquet_metadata_cache_used_bytes 0",
             "ferrolap_parquet_metadata_cache_capacity_bytes 3145728",

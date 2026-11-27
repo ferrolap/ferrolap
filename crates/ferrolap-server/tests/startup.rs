@@ -236,3 +236,53 @@ fn startup_applies_configured_query_limits() {
         )
     );
 }
+
+#[test]
+fn s3_backend_refuses_startup_with_nonzero_exit() {
+    // M4 Q7 定案第 3 条：backend = s3 启动失败，进程非零退出（DEP-06 Unsupported）。
+    let dir = scratch("s3-backend");
+    let path = dir.0.join("s3.toml");
+    fs::write(
+        &path,
+        "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"data\"\nbackend = \"s3\"\n",
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .current_dir(&dir.0)
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("unsupported: s3 backend unsupported in current phase"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn unknown_backend_refuses_startup_as_invalid_argument() {
+    // M4 Q7 定案第 3 条：未知 backend 值返回 InvalidArgument，不回退到 memory。
+    let dir = scratch("unknown-backend");
+    let path = dir.0.join("unknown.toml");
+    fs::write(
+        &path,
+        "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"data\"\nbackend = \"tape\"\n",
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .current_dir(&dir.0)
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("invalid argument"), "{stderr}");
+    assert!(stderr.contains("tape"), "{stderr}");
+    assert!(
+        !dir.0.join("data").exists(),
+        "invalid configuration must not create the data directory"
+    );
+}

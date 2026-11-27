@@ -590,16 +590,43 @@ async fn executor_storage_root_is_not_rebound_to_another_store() {
 }
 
 /// 两个不同对象存储并发首次绑定同一执行器：只有一方成功，胜方随后仍能读取。
-#[tokio::test]
+///
+/// 两个独立任务跑在多线程运行时的不同工作线程上，在屏障处汇合后同时发起
+/// 完整查询（端到端：解析、绑定、执行）；重复多轮。两条查询到达绑定点的时刻
+/// 受前面异步步骤影响，这里不保证能打中检查与注册之间的窗口；能暴露去掉
+/// 互斥锁后竞态的用例在 `ferrolap-query` 的
+/// `concurrent_first_bind_has_exactly_one_winner`（两个线程加屏障直接调用
+/// 绑定函数、重复 2000 轮；本地去掉锁反验时会失败，但仍依赖调度）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_first_bind_keeps_the_winner_readable() {
-    let executor = Arc::new(DataFusionExecutor::new());
-    let a = Fixture::with(Arc::new(InMemory::new()), Arc::clone(&executor)).await;
-    let b = Fixture::with(Arc::new(InMemory::new()), Arc::clone(&executor)).await;
-    a.use_parquet_exec(true);
-    b.use_parquet_exec(true);
+    const ROUNDS: usize = 8;
+    for round in 0..ROUNDS {
+        let executor = Arc::new(DataFusionExecutor::new());
+        let a = Arc::new(Fixture::with(Arc::new(InMemory::new()), Arc::clone(&executor)).await);
+        let b = Arc::new(Fixture::with(Arc::new(InMemory::new()), Arc::clone(&executor)).await);
+        a.use_parquet_exec(true);
+        b.use_parquet_exec(true);
 
-    let (ra, rb) = tokio::join!(try_keys(&a, "k >= 200"), try_keys(&b, "k >= 200"));
-    let outcomes = [("a", ra, &a), ("b", rb, &b)];
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let spawn = |fx: Arc<Fixture>| {
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                try_keys(&fx, "k >= 200").await
+            })
+        };
+        let (task_a, task_b) = (spawn(Arc::clone(&a)), spawn(Arc::clone(&b)));
+        let ra = task_a.await.expect("任务 a 不应 panic");
+        let rb = task_b.await.expect("任务 b 不应 panic");
+        check_first_bind(round, (&a, ra), (&b, rb)).await;
+    }
+}
+
+type BindOutcome = Result<Vec<i64>, String>;
+
+async fn check_first_bind(round: usize, a: (&Fixture, BindOutcome), b: (&Fixture, BindOutcome)) {
+    let ((a, ra), (b, rb)) = (a, b);
+    let outcomes = [("a", ra, a), ("b", rb, b)];
     let winners: Vec<_> = outcomes
         .iter()
         .filter_map(|(name, result, fx)| {
@@ -613,7 +640,7 @@ async fn concurrent_first_bind_keeps_the_winner_readable() {
     assert_eq!(
         winners.len(),
         1,
-        "恰好一方首次绑定成功：a={:?} b={:?}",
+        "第 {round} 轮应恰好一方首次绑定成功：a={:?} b={:?}",
         outcomes[0]
             .1
             .as_ref()
@@ -820,7 +847,7 @@ fn executor_for(config: &str) -> Arc<DataFusionExecutor> {
     ))
 }
 
-/// 重复查询命中 Parquet 元数据缓存：命中数增长、未命中不变、不再读 footer。
+/// 重复查询命中 Parquet 元数据缓存：缓存键查找命中次数增长、未命中不变、不再读 footer。
 #[tokio::test]
 async fn repeated_queries_hit_the_parquet_metadata_cache() {
     let store = Arc::new(RangeCountingStore::default());
@@ -837,8 +864,8 @@ async fn repeated_queries_hit_the_parquet_metadata_cache() {
     let first = fx.sql(sql).await;
     let (first_gets, first_footers) = data_file_gets(&store, &sizes).await;
     let after_first = cache.metrics();
-    assert_eq!(after_first.misses, files, "{after_first:?}");
-    assert_eq!(after_first.hits, 0, "{after_first:?}");
+    assert_eq!(after_first.key_lookup_misses, files, "{after_first:?}");
+    assert_eq!(after_first.key_lookup_hits, 0, "{after_first:?}");
     assert_eq!(after_first.entries, files, "{after_first:?}");
     assert!(after_first.used_bytes > 0, "{after_first:?}");
     assert!(first_footers >= sizes.len(), "{first_footers} footer reads");
@@ -848,8 +875,8 @@ async fn repeated_queries_hit_the_parquet_metadata_cache() {
         assert_eq!(pretty(&again), pretty(&first));
         let (gets, footers) = data_file_gets(&store, &sizes).await;
         let metrics = cache.metrics();
-        assert_eq!(metrics.hits, files * round, "{metrics:?}");
-        assert_eq!(metrics.misses, files, "no new miss: {metrics:?}");
+        assert_eq!(metrics.key_lookup_hits, files * round, "{metrics:?}");
+        assert_eq!(metrics.key_lookup_misses, files, "no new miss: {metrics:?}");
         assert_eq!(footers, 0, "footer is not read again");
         assert!(gets < first_gets, "{gets} >= {first_gets}");
         assert!(gets > 0, "column chunks are still read");
@@ -859,7 +886,7 @@ async fn repeated_queries_hit_the_parquet_metadata_cache() {
     fx.use_parquet_exec(false);
     let reader = fx.sql(sql).await;
     assert_eq!(pretty(&reader), pretty(&first));
-    assert_eq!(cache.metrics().hits, files * 2);
+    assert_eq!(cache.metrics().key_lookup_hits, files * 2);
 }
 
 /// 容量来自 `[storage.cache].metadata_cache_size`：容量过小时元数据放不进缓存，
@@ -887,8 +914,8 @@ async fn metadata_cache_capacity_comes_from_storage_cache_config() {
     let (_, footers) = data_file_gets(&store, &sizes).await;
     let metrics = cache.metrics();
     assert_eq!(metrics.entries, 0, "{metrics:?}");
-    assert_eq!(metrics.hits, 0, "{metrics:?}");
-    assert_eq!(metrics.misses, files * 2, "{metrics:?}");
+    assert_eq!(metrics.key_lookup_hits, 0, "{metrics:?}");
+    assert_eq!(metrics.key_lookup_misses, files * 2, "{metrics:?}");
     assert!(footers >= sizes.len(), "footer read again: {footers}");
 
     let big = executor_for("[storage.cache]\nmetadata_cache_size = \"64MB\"\n");

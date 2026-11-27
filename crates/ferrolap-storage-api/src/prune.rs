@@ -30,6 +30,9 @@ pub enum PruneResult {
 /// unknown. A count of zero means the column has no NULLs.
 /// Bounds must use the same comparison ordering as the actual predicate.
 /// Set missing or unreliable bounds to `None`.
+///
+/// 只有一侧边界时（例如 C5 的 max 为 `None`）只用该侧裁剪，缺的一侧按无界
+/// 处理（架构师 M4 Q6b 定案第 2 条）；单侧边界不能证明每行都满足。
 pub fn evaluate_predicate(
     predicate: &ScanPredicate,
     columns: &[ColumnStats],
@@ -189,7 +192,13 @@ fn compare_column(stats: &ColumnStats, num_rows: u64, op: CmpOp, value: &StatVal
             Precision::Exact(min) | Precision::Inexact(min),
             Precision::Exact(max) | Precision::Inexact(max),
         ) => (min, max, false),
-        _ => return Truth::UNKNOWN,
+        (Precision::Exact(min) | Precision::Inexact(min), Precision::Absent) => {
+            return compare_one_sided(stats, op, value, Bound::Lower(min));
+        }
+        (Precision::Absent, Precision::Exact(max) | Precision::Inexact(max)) => {
+            return compare_one_sided(stats, op, value, Bound::Upper(max));
+        }
+        (Precision::Absent, Precision::Absent) => return Truth::UNKNOWN,
     };
     if !matches!(
         compare_values(min, max),
@@ -217,6 +226,47 @@ fn compare_column(stats: &ColumnStats, num_rows: u64, op: CmpOp, value: &StatVal
         (can_true || op == CmpOp::NotEq, true)
     };
     Truth::new(can_true, can_false, stats.null_count > 0)
+}
+
+/// 只有一侧边界时保留的那一侧。
+enum Bound<'a> {
+    /// 只有下界（例如 C5：进位后不是合法 UTF-8，max 为 `None`）。
+    Lower(&'a StatValue),
+    /// 只有上界。
+    Upper(&'a StatValue),
+}
+
+/// 单侧裁剪（架构师 M4 Q6b 定案第 2 条）：缺的一侧按无界处理。
+///
+/// 保留的一侧必须是真实边界：精确边界，或 C4 截断后的字符串（截断的 min
+/// 不大于真实 min，进位的 max 不小于真实 max），并与执行器用同一种比较方式
+/// （[`compare_values`] 只比较同类值，类型不同时不裁剪）。单侧边界只能证明
+/// 「没有行满足」，不能证明「每行都满足」，所以 `can_false` 一律为真。
+fn compare_one_sided(stats: &ColumnStats, op: CmpOp, value: &StatValue, bound: Bound<'_>) -> Truth {
+    use Ordering::{Greater, Less};
+    let can_true = match bound {
+        Bound::Lower(min) => {
+            let Some(order) = compare_values(min, value) else {
+                return Truth::UNKNOWN;
+            };
+            match op {
+                CmpOp::Eq | CmpOp::LtEq => order != Greater,
+                CmpOp::Lt => order == Less,
+                CmpOp::NotEq | CmpOp::Gt | CmpOp::GtEq => true,
+            }
+        }
+        Bound::Upper(max) => {
+            let Some(order) = compare_values(max, value) else {
+                return Truth::UNKNOWN;
+            };
+            match op {
+                CmpOp::Eq | CmpOp::GtEq => order != Less,
+                CmpOp::Gt => order == Greater,
+                CmpOp::NotEq | CmpOp::Lt | CmpOp::LtEq => true,
+            }
+        }
+    };
+    Truth::new(can_true, true, stats.null_count > 0)
 }
 
 fn compare_values(left: &StatValue, right: &StatValue) -> Option<Ordering> {
@@ -323,6 +373,127 @@ mod tests {
             col: COL,
             values,
             negated,
+        }
+    }
+
+    /// 架构师 M4 Q6b 定案第 2 条：缺一侧边界时只用另一侧裁剪，缺的一侧按
+    /// 无界处理；单侧边界永远不能证明「每行都满足」。
+    #[test]
+    fn one_sided_bounds_prune_only_from_the_present_side() {
+        use CmpOp::*;
+        use PruneResult::{Keep, Prune};
+        use StatValue::{Int64, Null, Utf8};
+
+        let eval = |columns: &[ColumnStats], predicate: &ScanPredicate| {
+            evaluate_predicate(predicate, columns, ROWS)
+        };
+        // 只有 min = 10（max 为 None，C5）：取值范围 [10, +∞)。
+        let lower = [stats(Int64(10), Null, 0)];
+        for (predicate, expected) in [
+            (integer(Eq, 9), Prune),
+            (integer(Eq, 10), Keep),
+            (integer(Eq, 1_000), Keep),
+            (integer(Lt, 10), Prune),
+            (integer(Lt, 11), Keep),
+            (integer(LtEq, 9), Prune),
+            (integer(LtEq, 10), Keep),
+            (integer(Gt, 1_000), Keep),
+            (integer(GtEq, 1_000), Keep),
+            (integer(NotEq, 10), Keep),
+            (between(Int64(1), Int64(9)), Prune),
+            (between(Int64(1), Int64(10)), Keep),
+            (between(Int64(500), Int64(600)), Keep),
+            (in_list(vec![Int64(1), Int64(9)], false), Prune),
+            (in_list(vec![Int64(1), Int64(99)], false), Keep),
+            // NOT IN 与 NOT 都不能靠单侧边界证明全部不满足。
+            (in_list(vec![Int64(10)], true), Keep),
+            (ScanPredicate::Not(Box::new(integer(GtEq, 10))), Keep),
+        ] {
+            assert_eq!(
+                eval(&lower, &predicate),
+                expected,
+                "min only: {predicate:?}"
+            );
+        }
+        // 只有 max = 10：取值范围 (-∞, 10]。
+        let upper = [stats(Null, Int64(10), 0)];
+        for (predicate, expected) in [
+            (integer(Eq, 11), Prune),
+            (integer(Eq, 10), Keep),
+            (integer(Eq, -1_000), Keep),
+            (integer(Gt, 10), Prune),
+            (integer(Gt, 9), Keep),
+            (integer(GtEq, 11), Prune),
+            (integer(GtEq, 10), Keep),
+            (integer(Lt, -1_000), Keep),
+            (integer(LtEq, -1_000), Keep),
+            (between(Int64(11), Int64(20)), Prune),
+            (between(Int64(-5), Int64(-1)), Keep),
+            (in_list(vec![Int64(11), Int64(12)], false), Prune),
+            (in_list(vec![Int64(11), Int64(-3)], false), Keep),
+        ] {
+            assert_eq!(
+                eval(&upper, &predicate),
+                expected,
+                "max only: {predicate:?}"
+            );
+        }
+        // 截断（不精确，C4）的字符串 min 仍是有效下界。
+        let truncated = "\u{7f}".repeat(64);
+        let inexact = [stats(Utf8(truncated.clone()), Null, 0)];
+        assert_eq!(
+            inexact[0].min_precision(),
+            Precision::Inexact(&Utf8(truncated.clone()))
+        );
+        for (predicate, expected) in [
+            (comparison(Lt, Utf8("\u{7f}".into())), Prune),
+            (comparison(Eq, Utf8("a".into())), Prune),
+            (comparison(LtEq, Utf8(truncated.clone())), Keep),
+            (comparison(Eq, Utf8("\u{7f}".repeat(70))), Keep),
+            (comparison(Gt, Utf8("\u{7f}".repeat(90))), Keep),
+        ] {
+            assert_eq!(eval(&inexact, &predicate), expected, "{predicate:?}");
+        }
+        // 类型不同的常量不裁剪；NULL 计数照常参与。
+        assert_eq!(eval(&lower, &comparison(Eq, Utf8("x".into()))), Keep);
+        let with_nulls = [stats(Int64(10), Null, 1)];
+        assert_eq!(
+            eval(
+                &with_nulls,
+                &ScanPredicate::IsNull {
+                    col: COL,
+                    negated: false
+                }
+            ),
+            Keep
+        );
+        assert_eq!(eval(&with_nulls, &integer(Lt, 10)), Prune);
+        // 含 NULL 的文件上的 NOT IN：单侧边界不能证明全部不满足，保留；列表
+        // 含 NULL 时 `x NOT IN (..., NULL)` 对任何行都不为真（三值逻辑），
+        // 裁掉是正确的，与单侧边界无关。
+        assert_eq!(eval(&with_nulls, &in_list(vec![Int64(1)], true)), Keep);
+        assert_eq!(
+            eval(&with_nulls, &in_list(vec![Int64(10), Null], true)),
+            Prune
+        );
+        // 负 Decimal 的单侧边界沿用数值比较（-10.5 < -10.25 < -10）。
+        use StatValue::Decimal;
+        let decimal_lower = [stats(Decimal("-10.25".into()), Null, 0)];
+        let decimal_upper = [stats(Null, Decimal("-10.25".into()), 0)];
+        for (columns, op, operand, expected) in [
+            (&decimal_lower, Lt, "-10.25", Prune),
+            (&decimal_lower, LtEq, "-10.5", Prune),
+            (&decimal_lower, Eq, "-10.250", Keep),
+            (&decimal_lower, LtEq, "-10.25", Keep),
+            (&decimal_lower, Gt, "-1000", Keep),
+            (&decimal_upper, Gt, "-10.25", Prune),
+            (&decimal_upper, GtEq, "-10", Prune),
+            (&decimal_upper, Eq, "-10.2500", Keep),
+            (&decimal_upper, GtEq, "-10.5", Keep),
+            (&decimal_upper, Lt, "1000", Keep),
+        ] {
+            let predicate = comparison(op, Decimal(operand.into()));
+            assert_eq!(eval(columns, &predicate), expected, "{predicate:?}");
         }
     }
 

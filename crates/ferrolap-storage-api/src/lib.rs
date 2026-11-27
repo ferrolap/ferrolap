@@ -40,7 +40,7 @@ pub use backend::{
 };
 pub use codec::{decode_table_head, encode_table_head, table_head_expect_from_get};
 pub use commit::{
-    CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, PendingCommit,
+    CheckedCommitter, CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, PendingCommit,
     RejectingCommitter, SnapshotDiff, WriteOptions, WriteSource, WriteStats,
 };
 pub use create::{check_create_age, initial_head_extras, prefix_from_snapshot_path, snapshot_path};

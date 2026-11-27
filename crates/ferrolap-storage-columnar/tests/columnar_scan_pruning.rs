@@ -21,9 +21,9 @@ use ferrolap_catalog::{
 };
 use ferrolap_common::{ColumnId, DbId, TableId, TxnId};
 use ferrolap_storage_api::{
-    CmpOp, CommitOutcome, Committer, PendingCommit, PruningMetrics, PushdownKind, ScanPlan,
-    ScanPredicate, ScanRequest, SnapshotCache, StatValue, TableFormat, TableHandle, TableHead,
-    WriteOptions, WriteSource, decode_table_head, initial_head_extras,
+    CmpOp, CommitOutcome, Committer, PendingCommit, Precision, PruningMetrics, PushdownKind,
+    ScanPlan, ScanPredicate, ScanRequest, SnapshotCache, StatValue, TableFormat, TableHandle,
+    TableHead, WriteOptions, WriteSource, decode_table_head, initial_head_extras,
 };
 use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteConfig};
 use ferrolap_types::{BUCKET_SCHEME_V1, BucketValue, LogicalType, bucket_id};
@@ -989,13 +989,13 @@ async fn unbounded_utf8_max_does_not_prune_upward() {
     .await;
     assert_eq!(s_max(&plan), None);
     assert!(plan.pruning.files_after > 0);
-    // The evaluator needs both bounds, so a lone min does not prune either
-    // (conservative; one-sided bounds are an open item).
+    // 架构师 M4 Q6b 定案第 2 条：max 为 None 时只用（截断的）min 做单侧
+    // 裁剪；矩阵见 `one_sided_min_prunes_when_max_is_missing`。
     let plan = assert_equivalent(&harness, cmp(S, CmpOp::Lt, utf8("\u{7f}")), |r| {
         r.s.as_deref().is_some_and(|s| s < "\u{7f}")
     })
     .await;
-    assert_eq!(plan.pruning.files_after, plan.pruning.files_before);
+    assert!(plan.pruning.files_after < plan.pruning.files_before);
     // negative: the 65-byte "y" commit has a (rounded-up) max.
     let plan = assert_equivalent(&harness, cmp(K, CmpOp::GtEq, StatValue::Int64(100)), |r| {
         r.k >= 100
@@ -1003,6 +1003,174 @@ async fn unbounded_utf8_max_does_not_prune_upward() {
     .await;
     assert_eq!(plan.pruning.manifests_after, 1);
     assert!(s_max(&plan).is_some());
+}
+
+/// 架构师 M4 Q6b 定案第 2 条的测试矩阵：max 为 None（C5）、min 是截断的
+/// 不精确字符串时，`=`、`<`、`<=`、`>`、`BETWEEN`、`IN` 只用 min 单侧裁剪；
+/// 每条谓词的结果都与不裁剪的全表扫描逐行一致（`assert_equivalent`）。
+#[tokio::test]
+async fn one_sided_min_prunes_when_max_is_missing() {
+    let table = hash_table(16);
+    let harness = Harness::new(table.clone(), Arc::new(InMemory::new())).await;
+    // 第 1 次提交：0x7F 重复 70 次 + k，max 进位后不是 UTF-8 → None，min 截断到
+    // 64 字节（不精确）。第 2 次提交：65 字节的 "y…"，两端都有（不精确）。
+    let rows: Vec<Row> = (0..4)
+        .map(|k| Row {
+            k,
+            s: Some(format!("{}{k}", "\u{7f}".repeat(70))),
+            d: 0,
+            dt: 0,
+            f: 0.0,
+        })
+        .collect();
+    harness.append(1, batch_of(&table, &rows)).await;
+    harness.append(2, batch_of(&table, &rows_for(1))).await;
+    let resolved = harness
+        .handle()
+        .load_snapshot(&harness.head().await)
+        .await
+        .unwrap();
+    let one_sided: BTreeSet<String> = resolved.manifests[0]
+        .files
+        .iter()
+        .map(|file| {
+            let stats = file
+                .columns
+                .iter()
+                .find(|stats| stats.column_id == ColumnId(S))
+                .unwrap();
+            assert_eq!(stats.max, None, "C5：max 为 None");
+            assert!(
+                matches!(stats.min_precision(), Precision::Inexact(_)),
+                "min 是截断的不精确下界：{stats:?}"
+            );
+            file.path.clone()
+        })
+        .collect();
+    assert!(!one_sided.is_empty());
+    let keeps_one_sided = |plan: &ScanPlan| {
+        let kept: BTreeSet<String> = plan
+            .file_groups
+            .iter()
+            .flatten()
+            .map(|file| file.path.to_string())
+            .collect();
+        let hit = kept.intersection(&one_sided).count();
+        assert!(hit == 0 || hit == one_sided.len(), "{kept:?}");
+        hit > 0
+    };
+    let x7f = |n: usize| "\u{7f}".repeat(n);
+    let cases: Vec<(ScanPredicate, Oracle, bool)> = vec![
+        (
+            cmp(S, CmpOp::Eq, utf8("a")),
+            |r| r.s.as_deref() == Some("a"),
+            false,
+        ),
+        (
+            cmp(S, CmpOp::Eq, utf8(&format!("{}2", x7f(70)))),
+            |r| r.s.as_deref() == Some(format!("{}2", "\u{7f}".repeat(70)).as_str()),
+            true,
+        ),
+        (
+            cmp(S, CmpOp::Lt, utf8("\u{7f}")),
+            |r| r.s.as_deref().is_some_and(|s| s < "\u{7f}"),
+            false,
+        ),
+        (
+            cmp(S, CmpOp::LtEq, utf8(&x7f(10))),
+            |r| {
+                r.s.as_deref()
+                    .is_some_and(|s| s <= "\u{7f}".repeat(10).as_str())
+            },
+            false,
+        ),
+        (
+            // 等于截断后的 min：真实 min 更大，但截断边界不能排除，保留。
+            cmp(S, CmpOp::LtEq, utf8(&x7f(64))),
+            |r| {
+                r.s.as_deref()
+                    .is_some_and(|s| s <= "\u{7f}".repeat(64).as_str())
+            },
+            true,
+        ),
+        (
+            // 缺 max 一侧按无界处理，不向上裁剪。
+            cmp(S, CmpOp::Gt, utf8(&x7f(90))),
+            |r| {
+                r.s.as_deref()
+                    .is_some_and(|s| s > "\u{7f}".repeat(90).as_str())
+            },
+            true,
+        ),
+        (
+            // 确实返回单侧文件中数据的 `>`。
+            cmp(S, CmpOp::Gt, utf8(&format!("{}1", x7f(70)))),
+            |r| {
+                r.s.as_deref()
+                    .is_some_and(|s| s > format!("{}1", "\u{7f}".repeat(70)).as_str())
+            },
+            true,
+        ),
+        (
+            ScanPredicate::InList {
+                col: ColumnId(S),
+                values: vec![utf8(&format!("{}1", x7f(70)))],
+                negated: true,
+            },
+            |r| {
+                r.s.as_deref()
+                    .is_some_and(|s| s != format!("{}1", "\u{7f}".repeat(70)))
+            },
+            true,
+        ),
+        (
+            ScanPredicate::Between {
+                col: ColumnId(S),
+                low: utf8("a"),
+                high: utf8("z"),
+            },
+            |r| r.s.as_deref().is_some_and(|s| ("a"..="z").contains(&s)),
+            false,
+        ),
+        (
+            ScanPredicate::Between {
+                col: ColumnId(S),
+                low: utf8(&x7f(65)),
+                high: utf8(&x7f(100)),
+            },
+            |r| {
+                r.s.as_deref().is_some_and(|s| {
+                    s >= "\u{7f}".repeat(65).as_str() && s <= "\u{7f}".repeat(100).as_str()
+                })
+            },
+            true,
+        ),
+        (
+            ScanPredicate::InList {
+                col: ColumnId(S),
+                values: vec![utf8("a"), utf8("z")],
+                negated: false,
+            },
+            |r| matches!(r.s.as_deref(), Some("a" | "z")),
+            false,
+        ),
+        (
+            ScanPredicate::InList {
+                col: ColumnId(S),
+                values: vec![utf8("a"), utf8(&format!("{}1", x7f(70)))],
+                negated: false,
+            },
+            |r| {
+                r.s.as_deref() == Some("a")
+                    || r.s.as_deref() == Some(format!("{}1", "\u{7f}".repeat(70)).as_str())
+            },
+            true,
+        ),
+    ];
+    for (predicate, oracle, kept) in cases {
+        let plan = assert_equivalent(&harness, predicate.clone(), oracle).await;
+        assert_eq!(keeps_one_sided(&plan), kept, "{predicate:?}");
+    }
 }
 
 #[tokio::test]

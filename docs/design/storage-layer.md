@@ -1,6 +1,6 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.16（架构师已确认），回写 PR #65 C1–C5：`BUCKET_SCHEME_V1` 与写入期统计冻结。
+> **状态**：草案 r3.17（架构师已确认），回写 M4 Q6b 评审遗留两项定案：对象不可变与按路径做缓存键、C5 单侧裁剪。
 > **日期**：2026-11-27
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
@@ -36,6 +36,13 @@
 ---
 
 ## 0. 修订说明
+
+### r3.16 → r3.17（2026-11-27，架构师对 M4 Q6b 评审遗留两项的定案，北京时间 20:16）
+
+- §7.1（新增）：Parquet 数据文件、Snapshot、Manifest 都不可变，禁止同路径替换；缓存键不加 ETag 或版本号，快照缓存与 Parquet 元数据缓存都按路径做键。写入一律仅创建（`PutMode::Create`），路径带唯一 id 且不复用，GC 只删除；路径已存在时返回 Internal，唯一例外是 S3 条件 PUT 超时或返回 412 时读回整份字节比较，相同才算成功。以后若要原地替换（例如外表直接读用户的桶），届时再加 ETag 或版本号，M4 不做。
+- §7.2（新增）：Parquet 元数据缓存的命中指标定为「缓存键查找次数」，并说明与 footer 复用次数的关系。
+- §8.6：C5 允许单侧裁剪：缺 max 时只用 min，缺 min 时只用 max，缺的一侧按无界处理；FLOAT/DOUBLE 仍按 C2 不裁剪，仍按 `Inexact` 下推。
+- 以上在 M4 Q7 落地，同一 PR 把列存接到 `ferrolapd` 带 `data_dir` 时的生产路径（§7.3）。
 
 ### r3.15 → r3.16（2026-11-27，架构师对 PR #65 的 C1–C5 定案）
 
@@ -1172,6 +1179,39 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 两个值都是初始值，计入进程内存预算（DataFusion `memory_limit` 之外），命中率与容量通过 `/metrics` 暴露。
 
+### 7.1 不可变对象与缓存键（架构师 M4 Q6b 定案第 1 条）
+
+- **对象不可变，禁止同路径替换。** 适用于 Parquet 数据文件（Segment）和 Snapshot / Manifest 文件。表的当前版本只由 MetaStore 中的 `TableHead` 决定，对象本身发布后不再变化。
+- **写入一律仅创建。** 用 `PutMode::Create`，路径带唯一 id（UUIDv7）且不复用。GC 只删除，不在原路径重写。路径已存在时返回 `Internal`；唯一例外是 S3 条件 PUT 超时或返回 412：这时读回整份字节比较，相同才算成功。现状（M4 Q7）：列存写 Parquet 段、Manifest 和初始 Snapshot 用的 `put_create`，以及提交器第 4 步写新 Snapshot 用的 `put_object`，遇到已存在一律返回 `Internal`（字节相同也一样），原对象不变。上面的 S3 例外只属于 S3 后端，S3 后端落地时再加；当前 memory 与 local 后端都不走例外。
+- **缓存键不加 ETag 或版本号。** 快照缓存按 `(表, Snapshot 路径)` 做键；Parquet 元数据缓存按对象路径做键，`ObjectMeta` 直接取自 Manifest 的同一条记录（`e_tag`、`version` 为空），DataFusion 按大小与修改时间做的条目校验在当前格式下不会失败。因此两个缓存都不需要失效机制。
+- **以后如需原地替换**（例如外表直接读用户自己的桶），届时再给缓存键加 ETag 或版本号，M4 不做。
+- 测试：`ferrolap-server` 的 `columnar_production` 用例对已发布的 Snapshot、Manifest、Parquet 段按原路径再写，memory 与 local 后端都以 `AlreadyExists` 拒绝，之后查询结果不变，两个缓存都没有新的未命中；`ferrolap-storage-columnar` 的 `put_create` 单测在两种后端上覆盖同字节与不同字节再写，都返回 `Internal`，原对象不变。
+
+### 7.2 缓存指标的口径
+
+| 指标（`/metrics`） | 含义 |
+| --- | --- |
+| `ferrolap_snapshot_cache_hits` / `_misses` | 按 `(表, Snapshot 路径)` 查快照缓存的命中 / 未命中次数；未命中时从对象存储读 Snapshot 与全部 Manifest |
+| `ferrolap_snapshot_cache_entries` / `_capacity` | 当前条目数 / `snapshot_cache_entries` |
+| `ferrolap_parquet_metadata_cache_key_lookup_hits` / `_key_lookup_misses` | **缓存键查找次数**：`CachedParquetFileReaderFactory` 读 footer 前按对象路径查缓存，查到条目记一次命中，查不到记一次未命中 |
+| `ferrolap_parquet_metadata_cache_entries` / `_used_bytes` / `_capacity_bytes` | 当前文件数 / 已用字节 / `metadata_cache_size` |
+
+元数据缓存的计数发生在 DataFusion 校验条目（大小、修改时间）之前，所以键命中本身不等于「复用了 footer」。按 §7.1，对象不可变且 `ObjectMeta` 取自 Manifest，校验不会失败，键命中次数等于 footer 复用次数，键未命中次数等于 footer 读取次数。选择改名而不是把计数挪到实际复用 footer 的位置，是因为那个位置在 DataFusion 内部的读取器里，要计数只能自实现 `ParquetFileReaderFactory`，而本节上文已定阶段 0 不自实现；若以后允许原地替换对象，再改为在复用点计数。
+
+### 7.3 列存生产路径（M4 Q7）
+
+`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（默认仍为 `memory`，issue #18）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
+
+各后端的效果：
+
+- `memory`（默认）：只有元数据（redb）跨重启保留，对象随进程消失，重启后已有表的数据不可读。
+- `local`：对象写入 `<data_dir>/storage`（`DurableLocalFileSystem`），数据跨重启保留。
+- `s3`：启动时返回 `Unsupported`（此前会静默改用内存对象存储）。
+
+`/metrics` 是 `ferrolap-http` 路由挂载后才有的能力；当前 `ferrolapd` 入口只做组装，不启动 HTTP 服务。
+
+已知限制：`Server` 释放时不调用本地对象存储的 `close()`（属于 #51 的 Drop 路径，本项不改）。被取消的 INSERT 在请求侧写段或 Manifest 时，阻塞线程上的写入可能在 `LOCK` 释放后才完成，留下未被任何 Snapshot 引用的对象（不影响已发布数据；当前生产路径可能积留这些对象，留待后续 GC 清理）。是否把对象存储关闭栅栏接入 `Server` 的释放顺序需架构师决定。
+
 ## 8. 索引与统计
 
 ### 8.1 总表
@@ -1221,6 +1261,7 @@ r3.16 按架构师对 [PR #65](https://github.com/ferrolap/ferrolap/pull/65) 的
   - 若截断：min 使用前缀本身（前缀在字节序下 ≤ 原值，可作为下界）；max 必须**上取整**：把前缀视为无符号大端整数，末字节 +1，进位直至某字节未溢出。进位不改变长度。
   - 若 64 个字节全为 `0xFF` 无法进位，则该列 max 记为“无上界”（`None`）。
   - **非法 UTF-8 上界（C5，已冻结）**：进位后不是合法 UTF-8 时 max 为 `None`（无上界），与全 `0xFF` 无法进位的处理同向。不改成 `StatValue::Bytes`，M4 也不改进位规则（按码点进位会改变长度，可能破坏下方 C4 的 ≥ 61 推断规则）。代价是这类列不能做上界裁剪，接受。
+  - **单侧裁剪（架构师 M4 Q6b 定案第 2 条，M4 Q7 实现）**：统计缺 max 时允许只用 min 做单侧裁剪，缺 min 时同理只用 max，缺的一侧按无界处理。前提是保留的一侧是真实边界，且与执行器用同一种比较方式（按原始字节序比较的同类 `StatValue`；类型不同时不裁剪）。截断后的字符串 min 仍是有效下界，可以用。单侧边界只能排除文件，不能证明整文件满足。FLOAT/DOUBLE 仍按 C2 不裁剪，NULL 计数不受影响。仍按 `Inexact` 下推、保留精确过滤；有残余过滤时不把 `LIMIT` 传给扫描。某种类型若无法证明边界与比较方式一致，继续保守、不裁剪。
 - **二进制超长值（C4，已冻结）**：超长二进制（min 或 max 超过 64 字节）两端都不写。由此规定：`StatValue::Bytes` 边界一律是精确值。`format_version = 1` 不加精度标记。
 - **字符串精度推断（C4，已冻结）**：`StatValue::Utf8` 边界的字节长度 ≥ 61 视为可能截断（不精确），< 61 视为精确。这与 64 字节截断到码点边界的规则一致（截断结果为 61–64 字节，进位不改长度）。不精确边界只能用于裁剪，不能用于 MIN/MAX 聚合下推（S10）。以后若加显式精度标记，放在 `ColumnStats` 上作为新增字段。
 - **NDV 草图**（已决策）：必须可合并（文件 → Manifest → Snapshot，以及裁剪后文件/Manifest 子集的合并）。`ferrolap-stats` 使用 crates.io 官方包 `datasketches` 0.6.0（Apache-2.0）的可合并 HLL，精度 `lg_k=12`（每列每文件约 4 KB）。`storage-api` 只存不透明字节，编解码与合并只在 `ferrolap-stats` 中进行。**禁止** cxx 绑定，也**禁止**再引入未白名单的 HLL / sketch crate。许可证政策不变：不得引入 BUSL / Elastic / SSPL / AGPL / GPL / LGPL，CI 会检查。阶段 2 引入删除向量后，HLL 无法扣减，NDV 只能当上界并标为不精确。

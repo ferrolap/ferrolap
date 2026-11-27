@@ -1,8 +1,15 @@
-//! Parquet 元数据缓存的命中计数（存储设计 §7、§9.6 S12）。
+//! Parquet 元数据缓存的缓存键查找计数（存储设计 §7、§9.6 S12）。
 //!
 //! 缓存本体仍是 DataFusion 自带的 `DefaultCache`（`FileMetadataCache`），
-//! 由 `CachedParquetFileReaderFactory` 在读取 footer 前查询。这里只包一层
-//! 计数：每次 `get` 命中或未命中各记一次，供 `/metrics` 暴露命中率。
+//! 由 `CachedParquetFileReaderFactory` 在读取 footer 前按对象路径查询。这里
+//! 只包一层计数，口径是**缓存键查找次数**：每次 `get` 按路径查到条目记一次
+//! 键命中，查不到记一次键未命中，供 `/metrics` 暴露。
+//!
+//! 计数发生在 DataFusion 用 `ObjectMeta`（大小、修改时间）校验条目之前，
+//! 所以键命中本身不等于「复用了 footer」。按架构师 M4 Q6b 定案，段对象
+//! 不可变、禁止同路径替换，`ObjectMeta` 又取自 Manifest 中同一条记录，
+//! 校验在当前格式下不会失败，键命中与 footer 复用次数相同；若以后允许原地
+//! 替换对象（届时缓存键会加 ETag 或版本号），两者才会出现差别。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,12 +22,15 @@ use datafusion::execution::cache::{Cache, CacheEntryInfo};
 use object_store::path::Path;
 
 /// Parquet 元数据缓存的一次读数。
+///
+/// `key_lookup_hits` / `key_lookup_misses` 是缓存键（对象路径）查找次数，
+/// 不是校验通过后的 footer 复用次数，口径见模块说明。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MetadataCacheMetrics {
-    /// 查到已缓存元数据的次数（不再读 footer）。
-    pub hits: u64,
-    /// 未命中、需要读取 footer 的次数。
-    pub misses: u64,
+    /// 按对象路径查到缓存条目的次数（缓存键查找命中）。
+    pub key_lookup_hits: u64,
+    /// 按对象路径未查到缓存条目的次数（缓存键查找未命中），随后会读取 footer。
+    pub key_lookup_misses: u64,
     /// 当前缓存的文件数。
     pub entries: u64,
     /// 当前占用的字节数。
@@ -29,7 +39,7 @@ pub struct MetadataCacheMetrics {
     pub capacity_bytes: u64,
 }
 
-/// 带命中计数的 `FileMetadataCache`，由执行器的 `RuntimeEnv` 持有。
+/// 带缓存键查找计数的 `FileMetadataCache`，由执行器的 `RuntimeEnv` 持有。
 pub struct CountingMetadataCache {
     inner: DefaultCache<Path, CachedFileMetadataEntry>,
     hits: AtomicU64,
@@ -54,11 +64,11 @@ impl CountingMetadataCache {
         }
     }
 
-    /// 当前的命中、未命中、条目数与容量。
+    /// 当前的缓存键查找命中 / 未命中次数、条目数与容量。
     pub fn metrics(&self) -> MetadataCacheMetrics {
         MetadataCacheMetrics {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
+            key_lookup_hits: self.hits.load(Ordering::Relaxed),
+            key_lookup_misses: self.misses.load(Ordering::Relaxed),
             entries: self.inner.len() as u64,
             used_bytes: self.inner.memory_used() as u64,
             capacity_bytes: self.inner.cache_limit() as u64,
@@ -166,7 +176,7 @@ mod tests {
         assert_eq!(
             cache.metrics(),
             MetadataCacheMetrics {
-                misses: 1,
+                key_lookup_misses: 1,
                 capacity_bytes: 1 << 20,
                 ..MetadataCacheMetrics::default()
             }
