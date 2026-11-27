@@ -10,7 +10,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use arrow::array::RecordBatch;
@@ -145,7 +145,14 @@ pub struct ShutdownSignal {
 #[derive(Debug)]
 struct ShutdownInner {
     flag: AtomicBool,
-    wakers: std::sync::Mutex<Vec<Waker>>,
+    next_id: AtomicU64,
+    waiters: std::sync::Mutex<Vec<ShutdownWaiter>>,
+}
+
+#[derive(Debug)]
+struct ShutdownWaiter {
+    id: u64,
+    waker: Waker,
 }
 
 impl Default for ShutdownSignal {
@@ -160,7 +167,8 @@ impl ShutdownSignal {
         Self {
             inner: Arc::new(ShutdownInner {
                 flag: AtomicBool::new(false),
-                wakers: std::sync::Mutex::new(Vec::new()),
+                next_id: AtomicU64::new(1),
+                waiters: std::sync::Mutex::new(Vec::new()),
             }),
         }
     }
@@ -168,9 +176,12 @@ impl ShutdownSignal {
     /// Mark shutdown as requested and wake every waiter.
     pub fn request(&self) {
         self.inner.flag.store(true, Ordering::SeqCst);
-        let wakers = std::mem::take(&mut *self.inner.wakers.lock().unwrap());
-        for waker in wakers {
-            waker.wake();
+        let waiters = {
+            let mut guard = lock_waiters(&self.inner.waiters);
+            std::mem::take(&mut *guard)
+        };
+        for waiter in waiters {
+            waiter.waker.wake();
         }
     }
 
@@ -183,16 +194,49 @@ impl ShutdownSignal {
     ///
     /// The future is ready immediately if shutdown was already requested.
     pub fn cancelled(&self) -> ShutdownWait {
-        ShutdownWait {
-            inner: Arc::clone(&self.inner),
-        }
+        ShutdownWait::new(Arc::clone(&self.inner))
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        lock_waiters(&self.inner.waiters).len()
+    }
+}
+
+fn lock_waiters(
+    waiters: &std::sync::Mutex<Vec<ShutdownWaiter>>,
+) -> std::sync::MutexGuard<'_, Vec<ShutdownWaiter>> {
+    match waiters.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
 /// Future from [`ShutdownSignal::cancelled`].
+///
+/// Each waiter has one registration. Polling updates that waker in place, and
+/// dropping the future removes it, so ended connections do not accumulate.
 #[derive(Debug)]
 pub struct ShutdownWait {
     inner: Arc<ShutdownInner>,
+    id: u64,
+}
+
+impl ShutdownWait {
+    fn new(inner: Arc<ShutdownInner>) -> Self {
+        let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+        Self { inner, id }
+    }
+
+    fn deregister(&self) {
+        lock_waiters(&self.inner.waiters).retain(|waiter| waiter.id != self.id);
+    }
+}
+
+impl Drop for ShutdownWait {
+    fn drop(&mut self) {
+        self.deregister();
+    }
 }
 
 impl Future for ShutdownWait {
@@ -202,7 +246,17 @@ impl Future for ShutdownWait {
         if self.inner.flag.load(Ordering::SeqCst) {
             return Poll::Ready(());
         }
-        self.inner.wakers.lock().unwrap().push(cx.waker().clone());
+        {
+            let mut waiters = lock_waiters(&self.inner.waiters);
+            if let Some(waiter) = waiters.iter_mut().find(|waiter| waiter.id == self.id) {
+                waiter.waker = cx.waker().clone();
+            } else {
+                waiters.push(ShutdownWaiter {
+                    id: self.id,
+                    waker: cx.waker().clone(),
+                });
+            }
+        }
         if self.inner.flag.load(Ordering::SeqCst) {
             Poll::Ready(())
         } else {
@@ -280,5 +334,24 @@ mod tests {
 
         let mut already = Box::pin(signal.cancelled());
         assert!(already.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn dropped_shutdown_waits_do_not_accumulate() {
+        let signal = ShutdownSignal::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..32 {
+            let mut waiting = Box::pin(signal.cancelled());
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            drop(waiting);
+        }
+        assert_eq!(signal.waiter_count(), 0);
+
+        let mut waiting = Box::pin(signal.cancelled());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(signal.waiter_count(), 1);
+        drop(waiting);
+        assert_eq!(signal.waiter_count(), 0);
     }
 }

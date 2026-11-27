@@ -34,11 +34,11 @@ const SALT_LEN: usize = 20;
 const NATIVE_PASSWORD: &str = "mysql_native_password";
 
 /// A MySQL listener whose accept loop is already running.
-#[derive(Debug)]
 ///
 /// Dropping the handle requests shutdown but does not wait for connection
 /// tasks. Call [`Self::shutdown`] to wait until they have exited and any
 /// sessions they opened have been closed.
+#[derive(Debug)]
 pub struct MysqlServer {
     local_addr: SocketAddr,
     shutdown: ShutdownSignal,
@@ -73,11 +73,52 @@ impl Drop for MysqlServer {
     }
 }
 
+/// Session closes that must outlive the connection task that opened them.
+///
+/// `shutdown` joins these after the connection tasks themselves have exited.
+/// Dropping a [`JoinHandle`] would detach the close, so the registry holds
+/// every handle until [`CleanupRegistry::join_all`].
+struct CleanupRegistry {
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl CleanupRegistry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            tasks: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn push(&self, task: JoinHandle<()>) {
+        lock_mutex(&self.tasks).push(task);
+    }
+
+    async fn join_all(&self) {
+        loop {
+            let batch = std::mem::take(&mut *lock_mutex(&self.tasks));
+            if batch.is_empty() {
+                break;
+            }
+            for task in batch {
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// Per-connection handshake state shared by the opensrv shim and the task
 /// that must close the session when that shim is finished.
 struct ConnectionState {
     backend: Arc<dyn QueryBackend>,
     session: Mutex<Option<SessionHandle>>,
+    cleanups: Arc<CleanupRegistry>,
     salt: [u8; SALT_LEN],
     connect_id: u32,
     version: String,
@@ -87,6 +128,7 @@ struct ConnectionState {
 impl ConnectionState {
     fn new(
         backend: Arc<dyn QueryBackend>,
+        cleanups: Arc<CleanupRegistry>,
         salt: [u8; SALT_LEN],
         connect_id: u32,
         version: String,
@@ -95,6 +137,7 @@ impl ConnectionState {
         Self {
             backend,
             session: Mutex::new(None),
+            cleanups,
             salt,
             connect_id,
             version,
@@ -105,17 +148,10 @@ impl ConnectionState {
 
 impl Drop for ConnectionState {
     fn drop(&mut self) {
-        let Some(session) = self.session.get_mut().unwrap().take() else {
-            return;
-        };
-        let backend = Arc::clone(&self.backend);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            // Detach: the task only exists so an aborted connection still
-            // reaches close_session. The runtime observes it independently.
-            drop(handle.spawn(async move {
-                backend.close_session(session).await;
-            }));
-        }
+        // Abort skips `schedule_close` at the end of the connection task.
+        // The handle is still here, and the cleanup task is independent of
+        // this task's cancellation.
+        schedule_close(self);
     }
 }
 
@@ -183,7 +219,7 @@ where
                 initial_db: None,
             };
             if let Ok(handle) = self.state.backend.open_session(principal, options).await {
-                *self.state.session.lock().unwrap() = Some(handle);
+                *lock_mutex(&self.state.session) = Some(handle);
             }
         }
         false
@@ -270,11 +306,24 @@ fn random_salt() -> io::Result<[u8; SALT_LEN]> {
     ))
 }
 
-async fn finish_connection(state: &ConnectionState) {
-    let session = state.session.lock().unwrap().take();
-    if let Some(session) = session {
-        state.backend.close_session(session).await;
-    }
+/// Move an open session onto a task that `shutdown` waits for.
+///
+/// The hand-off does not await. Aborting the connection task afterwards
+/// cannot drop the handle: the cleanup task already owns it, and the
+/// registry keeps the [`JoinHandle`].
+fn schedule_close(state: &ConnectionState) {
+    let session = lock_mutex(&state.session).take();
+    let Some(session) = session else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let backend = Arc::clone(&state.backend);
+    let task = runtime.spawn(async move {
+        backend.close_session(session).await;
+    });
+    state.cleanups.push(task);
 }
 
 async fn drive_connection(
@@ -284,12 +333,14 @@ async fn drive_connection(
     version: String,
     backend: Arc<dyn QueryBackend>,
     shutdown: ShutdownSignal,
+    cleanups: Arc<CleanupRegistry>,
 ) {
     let Ok(salt) = random_salt() else {
         return;
     };
     let state = Arc::new(ConnectionState::new(
         Arc::clone(&backend),
+        cleanups,
         salt,
         connect_id,
         version,
@@ -314,9 +365,9 @@ async fn drive_connection(
     }
     drop(drive);
     // QUIT, an opensrv error (including auth failure), shutdown, and a dropped
-    // peer all arrive here. `ConnectionState`'s destructor covers a task abort
-    // that skips this line.
-    finish_connection(&state).await;
+    // peer all arrive here. Abort before this line is covered by
+    // `ConnectionState`'s destructor, which uses the same registry.
+    schedule_close(&state);
 }
 
 async fn accept_loop(
@@ -325,8 +376,10 @@ async fn accept_loop(
     backend: Arc<dyn QueryBackend>,
     shutdown: ShutdownSignal,
 ) -> Result<()> {
+    let cleanups = CleanupRegistry::new();
     let mut next_id = 1u32;
     let mut tasks = Vec::new();
+    let mut failure: Option<Error> = None;
     loop {
         tokio::select! {
             biased;
@@ -336,13 +389,18 @@ async fn accept_loop(
                     Ok(pair) => pair,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => {
-                        if shutdown.is_requested() {
-                            break;
+                        if !shutdown.is_requested() {
+                            failure = Some(Error::internal(format!(
+                                "accept mysql connection: {err}"
+                            )));
                         }
-                        return Err(Error::internal(format!("accept mysql connection: {err}")));
+                        break;
                     }
                 };
-                reap_finished(&mut tasks).await?;
+                if let Some(err) = join_finished(&mut tasks).await {
+                    failure = Some(err);
+                    break;
+                }
                 if shutdown.is_requested() {
                     break;
                 }
@@ -351,28 +409,71 @@ async fn accept_loop(
                 let backend = Arc::clone(&backend);
                 let version = version.clone();
                 let shutdown = shutdown.clone();
+                let cleanups = Arc::clone(&cleanups);
                 tasks.push(tokio::spawn(async move {
-                    drive_connection(stream, peer.ip().to_string(), connect_id, version, backend, shutdown).await;
+                    drive_connection(
+                        stream,
+                        peer.ip().to_string(),
+                        connect_id,
+                        version,
+                        backend,
+                        shutdown,
+                        cleanups,
+                    )
+                    .await;
                 }));
             }
         }
     }
-    for task in tasks {
-        join_connection(task).await?;
+    // One exit: cancel, wait for every connection task, then wait for session
+    // cleanup. Returning earlier would drop JoinHandles and detach them.
+    if let Some(err) = stop_connections(&shutdown, std::mem::take(&mut tasks), &cleanups).await
+        && failure.is_none()
+    {
+        failure = Some(err);
     }
-    Ok(())
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
-async fn reap_finished(tasks: &mut Vec<JoinHandle<()>>) -> Result<()> {
-    let pending = std::mem::take(tasks);
-    for task in pending {
+/// Request cancellation, join every connection task, then join session closes.
+async fn stop_connections(
+    shutdown: &ShutdownSignal,
+    tasks: Vec<JoinHandle<()>>,
+    cleanups: &CleanupRegistry,
+) -> Option<Error> {
+    shutdown.request();
+    let failure = join_tasks(tasks).await;
+    cleanups.join_all().await;
+    failure
+}
+
+async fn join_finished(tasks: &mut Vec<JoinHandle<()>>) -> Option<Error> {
+    let mut pending = Vec::new();
+    let mut finished = Vec::new();
+    for task in tasks.drain(..) {
         if task.is_finished() {
-            join_connection(task).await?;
+            finished.push(task);
         } else {
-            tasks.push(task);
+            pending.push(task);
         }
     }
-    Ok(())
+    *tasks = pending;
+    join_tasks(finished).await
+}
+
+async fn join_tasks(tasks: Vec<JoinHandle<()>>) -> Option<Error> {
+    let mut failure = None;
+    for task in tasks {
+        if let Err(err) = join_connection(task).await
+            && failure.is_none()
+        {
+            failure = Some(err);
+        }
+    }
+    failure
 }
 
 async fn join_connection(task: JoinHandle<()>) -> Result<()> {
@@ -411,9 +512,9 @@ pub(crate) fn listening(
 
 pub(crate) fn parse_server_version(version: impl Into<String>) -> Result<String> {
     let server_version = version.into();
-    if server_version.is_empty() {
+    if server_version.is_empty() || server_version.contains('\0') {
         return Err(Error::invalid_argument(
-            "mysql.server_version must not be empty",
+            "mysql.server_version must not be empty or contain a NUL byte",
         ));
     }
     Ok(server_version)
@@ -425,7 +526,8 @@ pub(crate) fn default_version() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use ferrolap_common::ErrorKind;
@@ -434,6 +536,20 @@ mod tests {
     };
 
     use super::*;
+
+    fn test_state(
+        backend: Arc<dyn QueryBackend>,
+        cleanups: Arc<CleanupRegistry>,
+    ) -> ConnectionState {
+        ConnectionState::new(
+            backend,
+            cleanups,
+            [b'a'; SALT_LEN],
+            1,
+            default_version(),
+            "127.0.0.1".to_owned(),
+        )
+    }
 
     struct RecordingBackend {
         allow: bool,
@@ -528,38 +644,161 @@ mod tests {
     #[tokio::test]
     async fn finish_connection_closes_once() {
         let backend = Arc::new(RecordingBackend::allowing());
-        let state = ConnectionState::new(
-            backend.clone(),
-            [b'a'; SALT_LEN],
-            1,
-            default_version(),
-            "127.0.0.1".to_owned(),
-        );
-        *state.session.lock().unwrap() = Some(SessionHandle { id: 3 });
-        finish_connection(&state).await;
-        finish_connection(&state).await;
+        let cleanups = CleanupRegistry::new();
+        let state = test_state(backend.clone(), cleanups.clone());
+        *lock_mutex(&state.session) = Some(SessionHandle { id: 3 });
+        schedule_close(&state);
+        schedule_close(&state);
+        cleanups.join_all().await;
         assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn dropping_connection_state_closes_an_open_session() {
         let backend = Arc::new(RecordingBackend::allowing());
-        let state = ConnectionState::new(
-            backend.clone(),
-            [b'b'; SALT_LEN],
-            2,
-            default_version(),
-            "127.0.0.1".to_owned(),
-        );
-        *state.session.lock().unwrap() = Some(SessionHandle { id: 4 });
+        let cleanups = CleanupRegistry::new();
+        let state = test_state(backend.clone(), cleanups.clone());
+        *lock_mutex(&state.session) = Some(SessionHandle { id: 4 });
         drop(state);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while backend.closes.load(Ordering::SeqCst) == 0 {
+        tokio::time::timeout(Duration::from_secs(2), cleanups.join_all())
+            .await
+            .expect("Drop should close the session");
+        assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn poisoned_session_lock_still_closes_on_drop() {
+        let backend = Arc::new(RecordingBackend::allowing());
+        let cleanups = CleanupRegistry::new();
+        let state = Arc::new(test_state(backend.clone(), cleanups.clone()));
+        *lock_mutex(&state.session) = Some(SessionHandle { id: 5 });
+        let state_for_panic = Arc::clone(&state);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state_for_panic.session.lock().unwrap();
+            panic!("poison the session lock");
+        }));
+        drop(state_for_panic);
+        drop(state);
+        tokio::time::timeout(Duration::from_secs(2), cleanups.join_all())
+            .await
+            .expect("poisoned lock must still yield the session handle");
+        assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
+    }
+
+    struct HangingClose {
+        started: Arc<AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl QueryBackend for HangingClose {
+        async fn authenticate(&self, _cred: &Credential) -> ferrolap_common::Result<Principal> {
+            Err(Error::new(ErrorKind::AccessDenied, "unused"))
+        }
+
+        async fn open_session(
+            &self,
+            _who: Principal,
+            _opts: SessionOptions,
+        ) -> ferrolap_common::Result<SessionHandle> {
+            Err(Error::unsupported("unused"))
+        }
+
+        async fn execute(
+            &self,
+            _session: &SessionHandle,
+            _sql: &str,
+        ) -> ferrolap_common::Result<QueryOutput> {
+            Err(Error::unsupported("unused"))
+        }
+
+        async fn prepare(
+            &self,
+            _session: &SessionHandle,
+            _sql: &str,
+        ) -> ferrolap_common::Result<PreparedInfo> {
+            Err(Error::unsupported("unused"))
+        }
+
+        async fn execute_prepared(
+            &self,
+            _session: &SessionHandle,
+            _id: StmtId,
+            _params: Vec<ScalarParam>,
+        ) -> ferrolap_common::Result<QueryOutput> {
+            Err(Error::unsupported("unused"))
+        }
+
+        async fn close_session(&self, _session: SessionHandle) {
+            let notified = self.release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            self.started.store(true, Ordering::SeqCst);
+            notified.await;
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_during_hanging_close_still_finishes_when_shutdown_waits() {
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let closes = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(HangingClose {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            closes: Arc::clone(&closes),
+        });
+        let cleanups = CleanupRegistry::new();
+        let state = Arc::new(test_state(backend, cleanups.clone()));
+        *lock_mutex(&state.session) = Some(SessionHandle { id: 9 });
+
+        let state_for_task = Arc::clone(&state);
+        let connection = tokio::spawn(async move {
+            schedule_close(&state_for_task);
+            std::future::pending::<()>().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !started.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("Drop should close the session");
-        assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
+        .expect("close_session should start");
+
+        connection.abort();
+        let _ = connection.await;
+
+        let cleanups_for_wait = Arc::clone(&cleanups);
+        let mut waiting = tokio::spawn(async move { cleanups_for_wait.join_all().await });
+        tokio::select! {
+            _ = &mut waiting => {
+                panic!("cleanup wait returned while close_session was still hanging");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+        }
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("shutdown must wait for the detached close")
+            .unwrap();
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn stop_connections_waits_for_tasks_that_are_still_running() {
+        let shutdown = ShutdownSignal::new();
+        let task_shutdown = shutdown.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_task = Arc::clone(&finished);
+        let task = tokio::spawn(async move {
+            task_shutdown.cancelled().await;
+            finished_task.store(true, Ordering::SeqCst);
+        });
+        let cleanups = CleanupRegistry::new();
+        stop_connections(&shutdown, vec![task], &cleanups).await;
+        assert!(finished.load(Ordering::SeqCst));
     }
 }

@@ -313,9 +313,11 @@ impl Config {
                 "server concurrency limits must be positive",
             ));
         }
-        if self.mysql.enabled && self.mysql.server_version.is_empty() {
+        if self.mysql.enabled
+            && (self.mysql.server_version.is_empty() || self.mysql.server_version.contains('\0'))
+        {
             return Err(Error::invalid_argument(
-                "mysql.server_version must not be empty",
+                "mysql.server_version must not be empty or contain a NUL byte",
             ));
         }
         for (field, raw) in [
@@ -448,6 +450,12 @@ mod tests {
         let err = cfg.validate().unwrap_err();
         assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
         assert!(err.message().contains("server_version"));
+
+        let mut cfg = Config::default();
+        cfg.mysql.server_version = "8.0.33-ferro\0lap".to_owned();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("NUL"));
     }
 
     #[test]

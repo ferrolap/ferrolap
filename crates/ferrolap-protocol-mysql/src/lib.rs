@@ -224,5 +224,6 @@ mod tests {
         let custom = MysqlFrontend::with_server_version("8.4.0-ferrolap").unwrap();
         assert_eq!(custom.server_version(), "8.4.0-ferrolap");
         assert!(MysqlFrontend::with_server_version("").is_err());
+        assert!(MysqlFrontend::with_server_version("8.0.33-ferro\0lap").is_err());
     }
 }

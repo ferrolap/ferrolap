@@ -5,7 +5,7 @@
 //! every login, and a backend that would accept is still rejected on the wire.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -378,4 +378,112 @@ async fn peer_drop_after_auth_still_closes_the_session() {
     assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
     assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
     server.shutdown().await.unwrap();
+}
+
+struct OpenSessionBackend {
+    opens: AtomicUsize,
+    closes: AtomicUsize,
+    close_started: Arc<AtomicBool>,
+    release_close: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl QueryBackend for OpenSessionBackend {
+    async fn authenticate(&self, cred: &Credential) -> ferrolap_common::Result<Principal> {
+        assert!(cred.password.is_empty());
+        Ok(Principal {
+            user: cred.user.clone(),
+        })
+    }
+
+    async fn open_session(
+        &self,
+        who: Principal,
+        _opts: SessionOptions,
+    ) -> ferrolap_common::Result<SessionHandle> {
+        assert_eq!(who.user, "root");
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        Ok(SessionHandle { id: 21 })
+    }
+
+    async fn execute(
+        &self,
+        _session: &SessionHandle,
+        _sql: &str,
+    ) -> ferrolap_common::Result<QueryOutput> {
+        Err(Error::unsupported("P4 does not execute COM_QUERY"))
+    }
+
+    async fn prepare(
+        &self,
+        _session: &SessionHandle,
+        _sql: &str,
+    ) -> ferrolap_common::Result<PreparedInfo> {
+        Err(Error::unsupported("P4 does not prepare statements"))
+    }
+
+    async fn execute_prepared(
+        &self,
+        _session: &SessionHandle,
+        _id: StmtId,
+        _params: Vec<ScalarParam>,
+    ) -> ferrolap_common::Result<QueryOutput> {
+        Err(Error::unsupported(
+            "P4 does not execute prepared statements",
+        ))
+    }
+
+    async fn close_session(&self, session: SessionHandle) {
+        assert_eq!(session.id, 21);
+        let notified = self.release_close.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        self.close_started.store(true, Ordering::SeqCst);
+        notified.await;
+        self.closes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_close_of_an_open_session() {
+    let close_started = Arc::new(AtomicBool::new(false));
+    let release_close = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(OpenSessionBackend {
+        opens: AtomicUsize::new(0),
+        closes: AtomicUsize::new(0),
+        close_started: Arc::clone(&close_started),
+        release_close: Arc::clone(&release_close),
+    });
+    let server = MysqlFrontend::new()
+        .start(
+            "127.0.0.1:0".parse().unwrap(),
+            backend.clone() as Arc<dyn QueryBackend>,
+        )
+        .await
+        .unwrap();
+    let mut stream = TcpStream::connect(server.local_addr()).await.unwrap();
+    let (_seq, _payload) = read_packet(&mut stream).await;
+    write_packet(&mut stream, 1, &handshake_response("mysql_native_password")).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !close_started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("an opened session should reach close_session");
+    assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
+
+    let mut shutting_down = tokio::spawn(async move { server.shutdown().await });
+    tokio::select! {
+        _ = &mut shutting_down => panic!("shutdown returned while the open session was still closing"),
+        _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+    }
+    release_close.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), shutting_down)
+        .await
+        .expect("shutdown must wait until close_session finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
+    drop(stream);
 }
