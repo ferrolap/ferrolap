@@ -18,9 +18,9 @@ use futures::Stream;
 use futures::stream::{BoxStream, StreamExt};
 use object_store::path::Path as StorePath;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    RenameOptions, Result as ObjResult, UploadPart,
+    CopyOptions, Error as ObjError, GetOptions, GetResult, GetResultPayload, ListResult,
+    MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions,
+    PutPayload, PutResult, RenameOptions, Result as ObjResult, UploadPart,
 };
 
 /// 对象存储的关闭栅栏。调用方在释放数据目录 `LOCK` 之前必须先调用。
@@ -330,6 +330,7 @@ where
                                 } = got;
                                 let (chunk_tx, chunk_rx) =
                                     tokio::sync::mpsc::channel(STREAM_PIPE_CAPACITY);
+                                let (term_tx, term_rx) = tokio::sync::oneshot::channel();
                                 let body = payload_to_stream(
                                     payload,
                                     meta.clone(),
@@ -337,7 +338,9 @@ where
                                     attributes.clone(),
                                 );
                                 let delivered = GetResult {
-                                    payload: GetResultPayload::Stream(receiver_stream(chunk_rx)),
+                                    payload: GetResultPayload::Stream(receiver_stream(
+                                        chunk_rx, term_rx,
+                                    )),
                                     meta,
                                     range,
                                     attributes,
@@ -345,7 +348,7 @@ where
                                 if tx.send(Ok(delivered)).is_err() {
                                     return;
                                 }
-                                pump_stream(body, chunk_tx, &work_fence).await;
+                                pump_stream(body, chunk_tx, term_tx, &work_fence).await;
                             }
                             Err(err) => {
                                 let _ = tx.send(Err(err));
@@ -373,13 +376,62 @@ pub(crate) fn current_thread_runtime() -> std::io::Result<tokio::runtime::Runtim
 
 const STREAM_PIPE_CAPACITY: usize = 16;
 
-fn receiver_stream<T: Send + 'static>(rx: tokio::sync::mpsc::Receiver<T>) -> BoxStream<'static, T> {
-    // collect_bytes 会在流结束后再 poll 一次；unfold 未 fuse 时会因此 panic。
-    futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    })
+fn receiver_stream<T: Send + 'static>(
+    rx: tokio::sync::mpsc::Receiver<ObjResult<T>>,
+    term: tokio::sync::oneshot::Receiver<ObjError>,
+) -> BoxStream<'static, ObjResult<T>> {
+    // collect_bytes 会在流结束后再 poll 一次；未 fuse 时会因此 panic。
+    StreamPipe {
+        rx: Some(rx),
+        term: Some(term),
+        done: false,
+    }
     .fuse()
     .boxed()
+}
+
+/// 先交付通道里已有的条目，再交付一次终止错误（若有）。
+struct StreamPipe<T> {
+    rx: Option<tokio::sync::mpsc::Receiver<ObjResult<T>>>,
+    term: Option<tokio::sync::oneshot::Receiver<ObjError>>,
+    done: bool,
+}
+
+impl<T: Send + 'static> Stream for StreamPipe<T> {
+    type Item = ObjResult<T>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        if let Some(rx) = this.rx.as_mut() {
+            match rx.poll_recv(cx) {
+                Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.rx = None;
+                }
+            }
+        }
+        if let Some(term) = this.term.as_mut() {
+            match Pin::new(term).poll(cx) {
+                Poll::Ready(Ok(err)) => {
+                    this.term = None;
+                    this.done = true;
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(Err(_)) => {
+                    this.term = None;
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        this.done = true;
+        Poll::Ready(None)
+    }
 }
 
 fn payload_to_stream(
@@ -400,36 +452,35 @@ fn payload_to_stream(
 async fn pump_stream<T: Send + 'static>(
     mut inner: BoxStream<'static, ObjResult<T>>,
     tx: tokio::sync::mpsc::Sender<ObjResult<T>>,
+    term_tx: tokio::sync::oneshot::Sender<ObjError>,
     fence: &CloseFence,
 ) {
-    loop {
+    // 关闭错误走独立通道，避免有界缓冲已满时丢失终止状态。
+    let interrupted = 'pump: loop {
         tokio::select! {
             biased;
-            _ = fence.closed() => {
-                let _ = tx.try_send(Err(fence.closed_err()));
-                break;
-            }
-            _ = tx.closed() => break,
+            _ = fence.closed() => break 'pump true,
+            _ = tx.closed() => break 'pump false,
             item = inner.next() => {
                 match item {
                     Some(item) => {
                         tokio::select! {
                             biased;
-                            _ = fence.closed() => {
-                                let _ = tx.try_send(Err(fence.closed_err()));
-                                break;
-                            }
+                            _ = fence.closed() => break 'pump true,
                             result = tx.send(item) => {
                                 if result.is_err() {
-                                    break;
+                                    break 'pump false;
                                 }
                             }
                         }
                     }
-                    None => break,
+                    None => break 'pump false,
                 }
             }
         }
+    };
+    if interrupted {
+        let _ = term_tx.send(fence.closed_err());
     }
 }
 
@@ -440,7 +491,7 @@ pub(crate) fn pipe_stream<T: Send + 'static>(
     Box::pin(PipedStream {
         fence: Some(fence),
         inner: Some(inner),
-        rx: None,
+        pipe: None,
     })
 }
 
@@ -448,7 +499,7 @@ pub(crate) fn pipe_stream<T: Send + 'static>(
 struct PipedStream<T> {
     fence: Option<Arc<CloseFence>>,
     inner: Option<BoxStream<'static, ObjResult<T>>>,
-    rx: Option<tokio::sync::mpsc::Receiver<ObjResult<T>>>,
+    pipe: Option<StreamPipe<T>>,
 }
 
 impl<T: Send + 'static> Stream for PipedStream<T> {
@@ -456,14 +507,19 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.rx.is_none() {
+        if this.pipe.is_none() {
             let fence = this.fence.take().expect("piped stream starts once");
             let inner = this.inner.take().expect("piped stream starts once");
             let (tx, rx) = tokio::sync::mpsc::channel(STREAM_PIPE_CAPACITY);
-            this.rx = Some(rx);
+            let (term_tx, term_rx) = tokio::sync::oneshot::channel();
+            this.pipe = Some(StreamPipe {
+                rx: Some(rx),
+                term: Some(term_rx),
+                done: false,
+            });
             match fence.enter() {
                 Err(err) => {
-                    let _ = tx.try_send(Err(err));
+                    let _ = term_tx.send(err);
                 }
                 Ok(guard) => {
                     let err_tx = tx.clone();
@@ -474,11 +530,11 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
                             let _guard = guard;
                             match current_thread_runtime() {
                                 Ok(runtime) => {
-                                    runtime.block_on(pump_stream(inner, tx, &fence));
+                                    runtime.block_on(pump_stream(inner, tx, term_tx, &fence));
                                     drop(runtime);
                                 }
                                 Err(err) => {
-                                    let _ = tx.try_send(Err(store_err(store, err)));
+                                    let _ = term_tx.send(store_err(store, err));
                                 }
                             }
                         });
@@ -488,10 +544,7 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
                 }
             }
         }
-        this.rx
-            .as_mut()
-            .expect("piped stream receiver")
-            .poll_recv(cx)
+        Pin::new(this.pipe.as_mut().expect("piped stream receiver")).poll_next(cx)
     }
 }
 
@@ -1134,6 +1187,223 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("close must not wait after the caller dropped a pending body");
+    }
+
+    /// 底层 list / get 按需计数，便于测试填满有界缓冲后再关闭。
+    #[derive(Debug)]
+    struct CountingStore {
+        inner: Arc<InMemory>,
+        produced: Arc<std::sync::atomic::AtomicUsize>,
+        chunks: usize,
+    }
+
+    impl fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("CountingStore")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> ObjResult<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: PutMultipartOptions,
+        ) -> ObjResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: GetOptions,
+        ) -> ObjResult<GetResult> {
+            let got = self.inner.get_opts(location, options).await?;
+            let produced = Arc::clone(&self.produced);
+            let chunks = self.chunks;
+            let stream = futures::stream::iter((0..chunks).map(move |_| {
+                produced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Bytes::from_static(b"x"))
+            }));
+            Ok(GetResult {
+                payload: GetResultPayload::Stream(stream.boxed()),
+                meta: got.meta,
+                range: got.range,
+                attributes: got.attributes,
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjResult<StorePath>>,
+        ) -> BoxStream<'static, ObjResult<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
+            let produced = Arc::clone(&self.produced);
+            self.inner
+                .list(prefix)
+                .map(move |item| {
+                    produced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    item
+                })
+                .boxed()
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: CopyOptions,
+        ) -> ObjResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: RenameOptions,
+        ) -> ObjResult<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    fn wait_until_produced(produced: &std::sync::atomic::AtomicUsize, want: usize) {
+        let started = std::time::Instant::now();
+        loop {
+            if produced.load(std::sync::atomic::Ordering::SeqCst) >= want {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "producer did not fill the stream buffer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn close_returns_promptly(close: Arc<dyn ObjectStoreClose>) {
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            close.close();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("close must return after interrupting a full stream buffer");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_errors_a_full_get_body_buffer() {
+        let produced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = Arc::new(InMemory::new());
+        inner
+            .put(&Path::from("a"), "placeholder".into())
+            .await
+            .unwrap();
+        let binding = bind_object_store(Arc::new(CountingStore {
+            inner,
+            produced: Arc::clone(&produced),
+            chunks: STREAM_PIPE_CAPACITY + 16,
+        }));
+        let got = binding.store.get(&Path::from("a")).await.unwrap();
+        wait_until_produced(&produced, STREAM_PIPE_CAPACITY + 1);
+        close_returns_promptly(Arc::clone(&binding.close));
+        let mut stream = got.into_stream();
+        let mut ok = 0;
+        let mut saw_closed = false;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(_) => {
+                    assert!(!saw_closed, "no items after the closed error");
+                    ok += 1;
+                }
+                Err(err) => {
+                    assert!(err.to_string().contains("closed"), "{err}");
+                    saw_closed = true;
+                }
+            }
+        }
+        assert!(ok > 0, "buffered items should be delivered first");
+        assert!(
+            saw_closed,
+            "consumer must see a closed error, not a clean end"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_errors_a_full_list_buffer() {
+        let produced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = Arc::new(InMemory::new());
+        for i in 0..(STREAM_PIPE_CAPACITY + 16) {
+            inner
+                .put(&Path::from(format!("o{i}")), "x".into())
+                .await
+                .unwrap();
+        }
+        let binding = bind_object_store(Arc::new(CountingStore {
+            inner,
+            produced: Arc::clone(&produced),
+            chunks: 0,
+        }));
+        let store = Arc::clone(&binding.store);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut list = store.list(None);
+            let first = list.next().await;
+            let _ = started_tx.send(());
+            let _ = go_rx.await;
+            let mut items = vec![first];
+            while let Some(item) = list.next().await {
+                items.push(Some(item));
+            }
+            items
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("list started");
+        wait_until_produced(&produced, STREAM_PIPE_CAPACITY + 1);
+        close_returns_promptly(Arc::clone(&binding.close));
+        let _ = go_tx.send(());
+        let items = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("list consumer is not stuck")
+            .expect("list task");
+        let mut ok = 0;
+        let mut saw_closed = false;
+        for item in items {
+            match item.expect("list yields an item or a closed error") {
+                Ok(_) => {
+                    assert!(!saw_closed, "no items after the closed error");
+                    ok += 1;
+                }
+                Err(err) => {
+                    assert!(err.to_string().contains("closed"), "{err}");
+                    saw_closed = true;
+                }
+            }
+        }
+        assert!(ok > 0, "buffered list entries should be delivered first");
+        assert!(
+            saw_closed,
+            "list consumer must see a closed error, not a clean end"
+        );
     }
 
     #[tokio::test]

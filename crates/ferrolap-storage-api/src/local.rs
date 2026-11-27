@@ -693,9 +693,9 @@ impl MultipartUpload for DurableUpload {
         };
         let state = Arc::clone(&self.state);
         let hook = self.hook.clone();
+        let mut staged = StagedPath(Some(src));
         let (result, mut leftover) = run_blocking(move || {
             let _guard = guard;
-            let mut staged = StagedPath(Some(src));
             let work = (|| {
                 let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
                 file.sync_all().map_err(io_error)?;
@@ -750,9 +750,9 @@ impl MultipartUpload for DurableUpload {
                 return Err(err);
             }
         };
+        let mut staged = StagedPath(Some(src));
         let (result, mut leftover) = run_blocking(move || {
             let _guard = guard;
-            let mut staged = StagedPath(Some(src));
             let work = (|| {
                 let src = staged
                     .take()
