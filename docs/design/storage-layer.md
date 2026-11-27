@@ -155,7 +155,7 @@
 - **S4 / S5**：`ColumnStats` 增加 `uncompressed_bytes`，`ndv_sketch` 提前到 M4 写入（不再标为阶段 2）；`TableSummary` / `ManifestRef` 持有可合并的列级汇总；`Committer` 提交时增量维护 Snapshot 汇总；`statistics()` 从已缓存的 `ResolvedSnapshot.summary` O(1) 读取。字符串 min/max 截断 64 字节（Q10）及 max 上取整规则见 §8.6。
 - **S7 / S11**：阶段 1 事项，原则确认，阶段 0 预留。
 - **S8**：分桶 hash 放 `ferrolap-types`，写入与查询共用。
-- **S10**：无残余谓词时，`COUNT(*)` / 未截断列的 min/max 可走 Snapshot/Manifest 汇总；`ScanPlan.agg_result` 预留。
+- **S10**：无残余谓词时，`COUNT(*)` / 边界按 §8.6 C4 为精确的列的 min/max 可走 Snapshot/Manifest 汇总；`ScanPlan.agg_result` 预留。
 - **S12**：约定执行期 `ScanMetrics` 字段。
 
 ### r2 → r3
@@ -1354,8 +1354,8 @@ pub fn build_parquet_exec(
 | S2 下推精度 | MVP 文件级裁剪一律 Inexact，`supports_filters_pushdown` 返回 Inexact，扫描之上保留 `FilterExec`。`ScanPlan.pushdown` 记录每个谓词的实际处理方式（用了文件统计则为 Inexact，未能使用则为 Unsupported），便于 EXPLAIN。若之后开启行级 `pushdown_filters`，再考虑对已精确过滤的谓词声明 Exact。 |
 | S4 / S5 统计 | 见 §5.3、§8.6。Manifest 每个 Segment（数据文件）有 `row_count`、`size_bytes`，每列 `min/max/null_count/uncompressed_bytes` 与可合并 NDV 草图。字符串截断 64 字节、max 上取整、浮点列、DATE/DATETIME、二进制与精度推断见 §8.6（C2–C5）。Snapshot 级汇总在提交时增量维护。`statistics()` 必须从已缓存的 `ResolvedSnapshot.summary` O(1) 取到。算法已决策：官方 `datasketches` 0.6.0 可合并 HLL，`lg_k=12`（§8.6）。 |
 | S7 runtime filter | 原则同意。MVP 用 DataFusion 动态过滤器；`PlannedFile` 带 `FileStats`，若 55.2 不能在打开文件前按 Manifest 统计跳过整个文件，阶段 1 由存储扫描路径增加“用 runtime filter 转成的谓词对 `FileStats` 再裁剪”的钩子。阶段 1 自研时再定句柄（建议 `watch` 通道）以及 Bloom 是否与 Parquet / v1 共用（MVP 不共用：Parquet Bloom 在文件 footer，join 侧 Bloom 是执行期构造的，用途不同）。 |
-| S8 分桶 hash | **已冻结**为 `BUCKET_SCHEME_V1`（架构师对 PR #65 的 C1 定案，2026-11-27；colocate 以同日 15:40 北京时间更正为准）。类型编码与 `bucket_hash` 放在 `ferrolap-types`，作为写入、查询裁剪、shuffle 的唯一公共入口，`storage-columnar` 只调用它填写 `bucket_id`。NULL 映射为 `HashInput::Null` 哨兵（所有 NULL 进入同一 bucket）。须有黄金向量测试：每种类型至少一组固定输入 → 固定 `bucket_id`，向量变化即视为破坏 V1。完整编码、跨类型转换与 colocate 规则见本表下方。 |
-| S10 聚合下推 | **同意，并补充前提**：仅当**没有残余谓词**（与 limit 相同）时，`SELECT COUNT(*)` 在无删除向量且行数精确的情况下可走 Snapshot/Manifest 汇总、不读数据文件；min/max 还要求该列 min/max 未因截断变成 Inexact。带 `WHERE` 时，文件级 Inexact 裁剪不能给出精确 COUNT（保留的文件可能不含匹配行），必须回退真实扫描。阶段 2 出现删除向量后一律回退真实扫描（或在有精确删除计数时再讨论修正 COUNT）。结果经 `ScanPlan.agg_result` 返回。 |
+| S8 分桶 hash | **已冻结**为 `BUCKET_SCHEME_V1`（架构师对 PR #65 的 C1 定案，2026-11-27；colocate 以同日 15:40 北京时间更正为准）。类型编码与 `bucket_hash` 放在 `ferrolap-types`，作为写入、查询裁剪、shuffle 的唯一公共入口，`storage-columnar` 只调用它填写 `bucket_id`。NULL 映射为 `HashInput::Null` 哨兵。须有黄金向量测试：每种类型至少一组固定输入 → 固定 `bucket_id`，向量变化即视为破坏 V1。完整编码、跨类型转换与 colocate 规则见本表下方。 |
+| S10 聚合下推 | **同意，并补充前提**：仅当**没有残余谓词**（与 limit 相同）时，`SELECT COUNT(*)` 在无删除向量且行数精确的情况下可走 Snapshot/Manifest 汇总、不读数据文件；min/max 还要求该列边界按 §8.6 C4 为精确（`Utf8` 字节长度 < 61；`Bytes` 一律精确）。带 `WHERE` 时，文件级 Inexact 裁剪不能给出精确 COUNT（保留的文件可能不含匹配行），必须回退真实扫描。阶段 2 出现删除向量后一律回退真实扫描（或在有精确删除计数时再讨论修正 COUNT）。结果经 `ScanPlan.agg_result` 返回。 |
 | S11 | 同意阶段 1 增加 `open_split`（或等价接口）给原生 Processor 扫描和预取；IO/预取预算由调度组通过 `IoContext` 分配，并约定 range 合并阈值。阶段 0 不实现。阶段 3 缓存命中是否占预算届时再定。 |
 | S12 扫描指标 | 执行期使用 §9.4 的 `ScanMetrics`：`bytes_read`、`requests`、`files_opened` / `files_skipped`、`row_groups_read` / `row_groups_skipped`、`pages_read` / `pages_skipped`（若 parquet 层不可得则 0）、`metadata_cache_hits` / `misses`。由读取工厂与 DataFusion 指标汇总，供 `EXPLAIN ANALYZE` 和代价校准。 |
 
@@ -1483,7 +1483,7 @@ pub fn build_parquet_exec(
 
 ### 12.2 仍需总体方案修改的条目
 
-当前总体方案已是草案 v5，并已改引存储设计 r3.16（此前为 r3.15、r3.14、r3.13、r3.12）。下表早期按 v3 列出；第 9 条已关闭。其余条目若 v5 已吸收，以 v5 正文为准，不必倒退。
+当前总体方案已是草案 v5（正文目前仍引存储设计 r3.15，章节号与 r3.16 相同）。本文已是 r3.16。下表早期按 v3 列出；第 9 条已关闭。其余条目若 v5 已吸收，以 v5 正文为准，不必倒退。
 
 | # | v3 现状 | 本设计（r3） | 建议 v3 怎么改 |
 | --- | --- | --- | --- |
