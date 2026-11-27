@@ -12,9 +12,11 @@ mod watch;
 pub use kv_engine::KvEngine;
 pub use lock::{DataDirLock, DataDirLockError};
 
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,11 +28,30 @@ use ferrolap_catalog::{
 };
 
 use kv_engine::{begin_read, begin_write};
-use redb::WriteTransaction;
+use redb::backends::FileBackend;
+use redb::{Database, DatabaseError, StorageError, WriteTransaction};
 use watch::Watches;
 
 /// Durability of a redb metadata commit.
 pub const COMMIT_DURABILITY: redb::Durability = redb::Durability::Immediate;
+
+type WriteInFlightHook = Arc<dyn Fn() + Send + Sync>;
+
+static WRITE_IN_FLIGHT_HOOK: Mutex<Option<WriteInFlightHook>> = Mutex::new(None);
+
+/// Test-only hook run after a committable write is applied and before `commit`.
+///
+/// Unset, this is a no-op. Hidden from the product API; integration tests use it
+/// to prove a batch has entered the write path and has not yet returned.
+///
+/// Only set this from an isolated helper process. The hook runs while a redb
+/// write transaction and the watch publish lock are still held, so re-entering
+/// the same store's write or watch paths may deadlock.
+#[doc(hidden)]
+pub fn set_write_in_flight_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    let previous = std::mem::replace(&mut *WRITE_IN_FLIGHT_HOOK.lock().unwrap(), hook);
+    drop(previous);
+}
 
 /// Single-node metadata store backed by a redb file.
 pub struct RedbMetaStore {
@@ -41,15 +62,36 @@ pub struct RedbMetaStore {
 impl RedbMetaStore {
     /// Open or create a redb database at the given file path.
     pub fn open(path: impl AsRef<Path>) -> MetaResult<Self> {
-        let db = redb::Database::create(path.as_ref()).map_err(|err| {
-            MetaError::Internal(format!("open redb {}: {err}", path.as_ref().display()))
-        })?;
+        let path = path.as_ref();
+        let db = Self::open_database(path)
+            .map_err(|err| MetaError::Internal(format!("open redb {}: {err}", path.display())))?;
         KvEngine::initialize(&db)?;
         let (_, revision) = begin_read(&db, ReadOptions::default())?;
         Ok(Self {
             db: Arc::new(db),
             watches: Arc::new(Watches::new(revision)),
         })
+    }
+
+    fn open_database(path: &Path) -> Result<Database, DatabaseError> {
+        match Database::open(path) {
+            Err(DatabaseError::Storage(StorageError::Io(err)))
+                if err.kind() == ErrorKind::NotFound => {}
+            result => return result,
+        }
+
+        // Initialize only a file created exclusively by this call.
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Database::open(path),
+            Err(err) => return Err(err.into()),
+        };
+        Database::builder().create_with_backend(FileBackend::new(file)?)
     }
 
     async fn blocking<T: Send + 'static>(
@@ -84,6 +126,10 @@ impl RedbMetaStore {
 
                 let result = operation(&txn, now, &mut events)?;
                 if should_commit(&result) {
+                    let hook = WRITE_IN_FLIGHT_HOOK.lock().unwrap().clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
                     txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
                     committed.extend(events);
                 } else {

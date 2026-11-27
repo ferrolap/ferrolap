@@ -17,6 +17,8 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 ferrolap-catalog = { workspace = true, features = ["conformance", "mem-store"] }
+ferrolap-common = { workspace = true }
+ferrolap-types = { workspace = true }
 
 [lints]
 workspace = true
