@@ -1219,7 +1219,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 `/metrics` 是 `ferrolap-http` 路由挂载后才有的能力；当前 `ferrolapd` 入口只做组装，不启动 HTTP 服务。
 
-关闭顺序（架构师 M4 Q7 定案第 1 条）：`Server::close` 是显式步骤，依次为：停止接受新连接；经 `CancellationToken` 取消在途会话并逐个 `close_session`（同 M5 Q12）；关闭引擎，取消并 join 全部后台任务（begin、publish、cleanup、GC、Manifest 合并、快照过期）；调用对象存储的 `close()` 完成 flush / fsync（必须幂等）；关闭 MetaStore 栅栏；最后释放 `LOCK`。#51 的 Drop 路径只是兜底：不做阻塞 I/O，不在 `close` 之前释放 `LOCK`，不产生新写入。`LOCK` 释放后对象存储上不再出现新文件（由关闭栅栏保证）。被取消但已完成的写入若未被任何 Snapshot 引用，留待后续 GC 清理。
+关闭顺序（架构师 M4 Q7 定案第 1 条）：`Server::close` 是显式步骤，依次为：停止接受新连接；经 `CancellationToken` 取消在途会话并逐个 `close_session`（同 M5 Q12）；关闭引擎，取消并 join 全部后台任务（begin、publish、cleanup、GC、Manifest 合并、快照过期）；调用对象存储的 `close()` 完成 flush / fsync（必须幂等）；关闭 MetaStore 栅栏；最后释放 `LOCK`。当前实现里，同步 `Server::close` 对已挂上的协议监听只发出停止接受的信号，不等待监听任务汇合，以免与监听运行时互相等待；随后立即取消会话。是否改为可等待的异步关闭或给监听单独运行时，待决。#51 的 Drop 路径只是兜底：不做阻塞 I/O，不在 `close` 之前释放 `LOCK`，不产生新写入。`LOCK` 释放后对象存储上不再出现新文件（由关闭栅栏保证）。被取消但已完成的写入若未被任何 Snapshot 引用，留待后续 GC 清理。
 
 ## 8. 索引与统计
 

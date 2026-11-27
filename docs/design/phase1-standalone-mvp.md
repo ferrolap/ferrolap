@@ -983,7 +983,7 @@ dir = "./log"
 
 #### M4 关闭顺序、写入参数与默认后端（2026-11-27 定案）
 
-- `Server::close` 必须作为显式步骤加入关闭流程，不能留给 Drop。顺序：停止接受连接；经 `CancellationToken` 取消进行中的会话，并逐个 `close_session`（同 M5 Q12）；关闭引擎，取消并 join 全部后台任务（begin、publish、cleanup、GC、Manifest 合并、快照过期）；调用对象存储的 `close()` 完成 flush 或 fsync；关闭 MetaStore 栅栏；最后释放 LOCK。`close()` 必须幂等。#51 的 Drop 路径只是兜底：不做阻塞 IO，不在 close 之前释放 LOCK，不产生新写入。LOCK 释放后对象存储里不再出现新文件。
+- `Server::close` 必须作为显式步骤加入关闭流程，不能留给 Drop。顺序：停止接受连接；经 `CancellationToken` 取消进行中的会话，并逐个 `close_session`（同 M5 Q12）；关闭引擎，取消并 join 全部后台任务（begin、publish、cleanup、GC、Manifest 合并、快照过期）；调用对象存储的 `close()` 完成 flush 或 fsync；关闭 MetaStore 栅栏；最后释放 LOCK。`close()` 必须幂等。当前实现里，同步 `close` 对已挂上的协议监听只发出停止接受的信号，不等待监听任务汇合，以免与监听运行时互相等待；随后立即取消会话。是否改为可等待的异步关闭或给监听单独运行时，待决。#51 的 Drop 路径只是兜底：不做阻塞 IO，不在 close 之前释放 LOCK，不产生新写入。LOCK 释放后对象存储里不再出现新文件。
 - 列存写入参数本阶段不开放用户配置。放进内部的 `ColumnarWriteOptions` 结构体，带默认值，测试通过 builder 注入，不新增 `[storage]` 配置项。实际使用的值记录在段 footer 里；读取端只依赖文件里记录的值。
 - `backend=s3` 启动失败，进程以非零码退出，报错信息为「s3 backend unsupported in current phase」（DEP-06 Unsupported）。未知的 backend 值返回 `InvalidArgument`。以前会静默回退到 memory，见[已知差异](../reference/compatibility-differences.md)。
 - 注入对象存储的测试一律使用生产列存格式。旧的「注入对象存储但仍走 memory 表格式」入口已删除，`Engine::open()` 与不带配置文件的启动仍是 memory 路径。

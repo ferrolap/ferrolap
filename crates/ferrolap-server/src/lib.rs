@@ -61,7 +61,7 @@ pub struct Server {
 }
 
 /// 协调显式关闭与监听挂载：并发 `close()` 会等到第一次关闭完成；
-/// 关闭开始后不再接受新的 `attach_mysql`。
+/// 关闭开始后不再挂载协议监听。
 struct CloseGate {
     state: Mutex<CloseState>,
     cv: Condvar,
