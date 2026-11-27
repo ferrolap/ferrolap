@@ -1,13 +1,13 @@
 # Ferrolap 分布式与元数据详细设计
 
-> **状态**：草案 **r2.11**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
-> **日期**：2026-11-27（r2.11，UTC+8）；2026-11-21（r2.9–r2.10，UTC+8）；2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
+> **状态**：草案 **r2.12**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
+> **日期**：2026-11-27（r2.11–r2.12，UTC+8）；2026-11-21（r2.9–r2.10，UTC+8）；2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
 > **许可证**：Apache-2.0
 > **作者角色**：分布式与元数据（元数据 owner）
 > **本版依据**：
 > - 仓库 `main` @ **`4a2d2bb`**（PR [#1](https://github.com/ferrolap/ferrolap/pull/1) 已合并）上的当时文本：`docs/architecture/olap-architecture-comparison.md`（下称“对比文档”）、`docs/design/phase1-standalone-mvp.md` v2
 > - MVP 总体设计（草案 **v5**，下称“MVP v5”）：`docs/design/phase1-standalone-mvp.md`。正文部分章节号仍沿用 v3 起已稳定的编号
-> - 《存储层详细设计》草案 **r3.15**：`docs/design/storage-layer.md`。正文引用写作「存储 r3.15 §x」
+> - 《存储层详细设计》草案 **r3.16**：`docs/design/storage-layer.md`。本版回写 PR #65 的 C1（`BUCKET_SCHEME_V1`，见 S13 / QE-2）。正文中未改动章节的出处仍可能写作「存储 r3.15 §x」，章节号与 r3.16 相同
 > - 架构师对 r2.1 的评审（`docs/design/reviews/distributed-metadata-design-review.md`）及对 r2.3 的书面复审（`docs/design/reviews/distributed-metadata-design-review-r2.3.md`）：第 1 项（基线与 HSAP）已在 r2.3 写入；第 2、3 项（`data_epoch` 冲突、MD12 宽限期公式）已在 r2.4 改正，本版按复审用语写清并改引存储 r3.15
 > - 术语表（`docs/glossary.md`，下称“术语表”）
 > - PR #6 代码骨架定稿（2026-11-14）与架构师决策 A（2026-11-20，决策记录 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`）：`on_committed` 改收 `CommittedVersion`；MetaStore 值（`TableHead`、`x/txn/`、`x/lbl/`）编码为 `format_version = 1` 的紧凑 JSON（§1.9、§3.6、§7.2，r2.6）。仓库已迁至 [ferrolap/ferrolap](https://github.com/ferrolap/ferrolap)，旧地址由项目经理在文档 PR 中统一修改
@@ -35,6 +35,7 @@
 | **r2.9** | 2026-11-21 | 回写架构师结论 Q-T14：空库可直接删除，非空库无 `FORCE` 时拒绝，带 `FORCE` 仍按可续做的多批次流程级联删除（§3.8）；M2 不引入 `ORDER BY` 排序键语法（§3.10.1）。 |
 | **r2.10** | 2026-11-21（UTC+8） | 落实 r2.9 的无 `FORCE` 空库删除与并发建表不变量。CREATE TABLE 同批 `Put` 更新后的 `c/db`（`table_epoch + 1`，`state` 仍为 `Normal`），使删库第一批的 `Expect(c/db)` 与并发建表冲突（§3.1、§3.8）。不新增键空间。 |
 | **r2.11** | 2026-11-27（UTC+8） | 按架构师 2026-11-27 裁定（`docs/design/decisions/2026-11-27-m3-leases-and-watch.md`）逐句修正过时措辞：§1.1、§1.2、§1.3 注释、§1.5、§1.10 第 4 款与 §7.1 的 MetaStore 行不再把租约、watch、`PutLeased`、`get_many` 写成「阶段 1 追加」，改为 M3 单机 redb 提供进程内语义；产品用法仍按 D4 / 阶段 1。不改语义，不新增键空间。 |
+| **r2.12** | 2026-11-27（UTC+8） | 回写架构师对 PR #65 的 C1 定案（`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`）：S13 / QE-2 将分桶哈希冻结为 `BUCKET_SCHEME_V1`；写入跨类型强制转换与 colocate 的类型族规则（以 15:40 北京时间更正为准）。存储基线改为 r3.16。Q-T13 仍开放。 |
 
 ---
 
@@ -989,12 +990,12 @@ Table
 ### 5.3 桶数与重分桶
 
 - 桶数可以按分区不同；分桶方案记在分区元数据中，带 `bucket_scheme_version`。
-- **重分桶 = 新写入用新方案 + 后台重写**：`ALTER TABLE … DISTRIBUTED BY … BUCKETS m` 只修改 `TableMeta`（新 `bucket_scheme_version`）；同一分区内新旧方案的文件可以共存，读路径对“混合方案”的分区放弃 bucket-aware 优化。后台 Compaction 把旧方案文件重写为新方案后恢复。Manifest 文件条目需要记录 `bucket_scheme_version`（【S13】，已由存储 r3.15 §5.3 的必填 `bucket_scheme_version: u32` 承担）。
+- **重分桶 = 新写入用新方案 + 后台重写**：`ALTER TABLE … DISTRIBUTED BY … BUCKETS m` 只修改 `TableMeta`（新 `bucket_scheme_version`）；同一分区内新旧方案的文件可以共存，读路径对“混合方案”的分区放弃 bucket-aware 优化。后台 Compaction 把旧方案文件重写为新方案后恢复。Manifest 文件条目需要记录 `bucket_scheme_version`（【S13】，已由存储 r3.16 §5.3 的必填 `bucket_scheme_version: u32` 承担；`BUCKET_SCHEME_V1` 编码已冻结，见存储 r3.16 §9.6 S8）。
 - 自动桶数放到阶段 1 后段。
 
 ### 5.4 Colocate
 
-- 只要同组表**分桶方案相同**，一致性哈希的分配键用 `(colocate_group_id, bucket_id)` 代替 `(table_id, partition_id, bucket_id)`，同桶号自然落在同一节点。元数据：`TableMeta.colocate_group`；组定义存 `c/cg/{group_id}`。阶段 1 后段实现。
+- 只要同组表**分桶方案相同**，一致性哈希的分配键用 `(colocate_group_id, bucket_id)` 代替 `(table_id, partition_id, bucket_id)`，同桶号自然落在同一节点。元数据：`TableMeta.colocate_group`；组定义存 `c/cg/{group_id}`。阶段 1 后段实现。分桶列的类型族与编码是否一致，按已冻结的 C1 规则判断（见本节不重复展开；完整条文在存储 r3.16 §9.6 S8 与下方 QE-2）：colocate 要求双方分布列的类型族与编码一致。整数各宽度之间可以 colocate（都编码为 i64）；DECIMAL 必须 scale 相同（p 可以不同）；CHAR/VARCHAR/STRING 之间可以 colocate（都是原始 UTF-8 字节）；DATE 与 DATETIME 不能互相 colocate，也不能与整数 colocate。
 
 ---
 ## 6. 分布式查询调度与 Shuffle 接口
@@ -1114,7 +1115,7 @@ pub trait ExchangeService: Send + Sync {
 ```
 
 - **传输（【QE-3，已对齐】）**：阶段 1 用 Arrow Flight；推送式 + 信用流控。由查询引擎实现。
-- **哈希函数（【QE-2，已对齐】）**：`Hash` 与 `Bucket` 所用哈希必须与写入时计算 `bucket_id` 的是同一个版本化实现，放在 `ferrolap-types`，存储写入与查询 shuffle 共用。优化器所需的分桶列、桶数、`bucket_scheme_version` 是否在所选分区上一致、以及 colocate group，由 catalog 提供。
+- **哈希函数（【QE-2，已冻结为 `BUCKET_SCHEME_V1`】）**：`Hash` 与 `Bucket` 所用哈希必须与写入时计算 `bucket_id` 的是同一个版本化实现，放在 `ferrolap-types`（与 `bucket_hash` 一起，作为写入、查询裁剪、shuffle 的唯一公共入口），存储写入与查询 shuffle 共用。编码细则见存储 r3.16 §9.6 S8 与 `docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。哈希定义在列的声明类型上。查询侧等值裁剪、shuffle join 时，常量或对端必须先按分布列声明类型强制转换（含 DECIMAL scale）再编码；无法无损转换的谓词不做 bucket 裁剪。colocate 要求双方分布列的类型族与编码一致：整数各宽度之间可以 colocate（都编码为 i64）；DECIMAL 必须 scale 相同（p 可以不同）；CHAR/VARCHAR/STRING 之间可以 colocate（都是原始 UTF-8 字节）；DATE 与 DATETIME 不能互相 colocate，也不能与整数 colocate。优化器所需的分桶列、桶数、`bucket_scheme_version` 是否在所选分区上一致、以及 colocate group，由 catalog 提供。
 - **Runtime Filter（【QE-8，已对齐】）**：跨节点传播由**查询引擎主导**；元数据侧提供片段通道（Exchange 控制帧或独立 RPC）和 `ClusterView`。
 
 ### 6.5 扫描分配与 file stealing
@@ -1153,7 +1154,7 @@ pub trait ScanWorkSource: Send + Sync {
 | # | 问题 | 结论（查询引擎已同意，项目经理已确认） |
 | --- | --- | --- |
 | QE-1 | 片段计划 IR | 阶段 1 用 DataFusion 物理计划 + 自定义扩展节点（Exchange、Ferrolap 扫描）；自有 IR 随 Processor 图与 Cascades 迁移逐步替换 |
-| QE-2 | `Bucket` 分区与 colocate；哈希函数归属 | 哈希函数放 `ferrolap-types`，版本化，与存储写入共用 |
+| QE-2 | `Bucket` 分区与 colocate；哈希函数归属 | **已冻结**为 `BUCKET_SCHEME_V1`（PR #65 C1）。哈希函数放 `ferrolap-types` 并版本化，与存储写入共用；编码见存储 r3.16 §9.6 S8。查询侧等值裁剪、shuffle join 时，常量或对端必须先按分布列声明类型强制转换（含 DECIMAL scale）再编码；无法无损转换的谓词不做 bucket 裁剪。colocate 要求双方分布列的类型族与编码一致：整数各宽度之间可以 colocate（都编码为 i64）；DECIMAL 必须 scale 相同（p 可以不同）；CHAR/VARCHAR/STRING 之间可以 colocate（都是原始 UTF-8 字节）；DATE 与 DATETIME 不能互相 colocate，也不能与整数 colocate。 |
 | QE-3 | Exchange 传输 | 推送式 + 信用流控；**Flight 由查询引擎实现**；元数据侧提供 `FragmentDispatcher` / `ExchangeService` 和 `ClusterView` |
 | QE-4 | 片段放置与 file stealing | 扫描按亲和，其余按负载；只允许普通扫描偷取；bucket-aware 扫描不可偷 |
 | QE-5 | 溢写 / 大中间结果 | 阶段 1 写本地盘；**阶段 3 若用对象存储做中间结果，由查询引擎向项目经理报成本** |
@@ -1267,7 +1268,7 @@ pub enum CommitOutcome {
 | S10 | 路径一律相对存储根 | **已对齐** | 存储 r3.15 §5.3 `ManifestRef.path`、`DataFileEntry.path` 为相对路径 |
 | S11 | 启动恢复的调用方 | **单机已对齐，分布式仍开放** | 存储 r3.15 §5.6 已把 `TxnManager::recover_on_startup()` 列入启动流程（只把 PREPARE 置 ABORTED，PREPARED 保留）。分布式建议由持有 `sys/owner/gc` 租约的元数据节点做表头 / Snapshot 完整性的后台校验（例如 `StorageEngine::verify_heads`），不阻塞服务启动。请存储确认该接口 |
 | S12 | 对象存储语义自检 | **部分对齐，仍开放** | 存储 r3.15 §4.4 给出一致性假设。节点进入 Active 前的“新建对象后立即读、列举可见”自检尚未规定，请存储提供或同意由节点管理调用存储的探测接口 |
-| S13 | 文件条目记录 `bucket_id` + `bucket_scheme_version`；共用分桶哈希 | **已对齐（r2.8，架构师 M1 待决项 2）** | `bucket_id` 已有；哈希放 `ferrolap-types`（QE-2 已对齐，存储 r3.15 §9.5 / 查询侧 S8 已确认共用）。M1 在 `DataFileEntry` 加必填 `bucket_scheme_version: u32`（不用 `Option`，不用 `serde(default)`，阶段 0 写 `BUCKET_SCHEME_V1`，存储 r3.15 §5.3）；`TableMeta` 的分区 / 分桶方案随 M2 的 DDL 加入，赶在 M3 持久化之前 |
+| S13 | 文件条目记录 `bucket_id` + `bucket_scheme_version`；共用分桶哈希 | **已冻结（r2.12，架构师对 PR #65 的 C1 定案）** | `bucket_id` 已有；哈希放 `ferrolap-types`，与 `bucket_hash` 一起作为写入、查询裁剪、shuffle 的唯一公共入口（QE-2 / 存储 r3.16 §9.6 S8）。`DataFileEntry` 必填 `bucket_scheme_version: u32`（不用 `Option`，不用 `serde(default)`），阶段 0 写 `BUCKET_SCHEME_V1`（存储 r3.16 §5.3）。`BUCKET_SCHEME_V1` 的类型编码、`bucket_id = hash % bucket_num`（无符号）、跨类型强制转换与 colocate 类型族规则已冻结，见存储 r3.16 §9.6 S8 与 `docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。须有黄金向量测试。Q-T13 仍开放；若其改变 CHAR 尾空格规范，必须走新 scheme 版本，不得改 V1。`TableMeta` 的分区 / 分桶方案随 M2 的 DDL 加入，赶在 M3 持久化之前 |
 | S14 | 提交提示对象 `_head/<version>`（灾备） | **仍开放，阶段 3** | 已决 MD13：阶段 3 做备份 + 提交提示。MVP / 阶段 1 不做。请存储列入阶段 3 接口预留 |
 | S15 | `ErrorKind::Conflict` / `ResourceExhausted` | **已对齐** | 存储 r3.15 §3.2、§11.1 Q12 / A4（另增 `Timeout` / `Cancelled`） |
 | S16 | GC 参数与安全点接口 | **公式已对齐**（其余见右） | 存储 r3.15 §5.7 / §5.8 已调用 `oldest_active_start()`（只计 PREPARE），`prepared_manifests` 按引用保护，启动检查 `orphan_grace_period > 超时上限 + 5min`。**MD12 现以该启动检查为唯一公式**，不再定义「有效宽限期 = max(配置, 2×超时)」。单机默认 1h、集群默认 6h，均满足 30m + 5m。请存储按配置值本身做 GC，不要再计算第二套宽限期；单机内存 pin 保留，集群普通查询不登记 pin（§3.9） |
@@ -1399,7 +1400,7 @@ pub enum CommitOutcome {
 
 ### 11.2 与存储引擎工程师
 
-已对齐（无需再确认，除非存储有异议）：**S1、S2（含 `data_epoch`）、S3、S5、S7（存储侧）、S8、S10、S15、S17、S13（M1 已定：`bucket_scheme_version` 必填 `u32`）、S18、S19（值编码，r2.6 已决：紧凑 JSON，见 §1.9）**；规划期 `statistics()` O(1)（存储 r3.15，自 r3.1 起）。
+已对齐（无需再确认，除非存储有异议）：**S1、S2（含 `data_epoch`）、S3、S5、S7（存储侧）、S8、S10、S15、S17、S13（`BUCKET_SCHEME_V1` 已由 PR #65 C1 冻结，见 §7.6）、S18、S19（值编码，r2.6 已决：紧凑 JSON，见 §1.9）**；规划期 `statistics()` O(1)（存储 r3.16，自 r3.1 起）。
 
 仍开放、需要确认（详见 §7.6；分区级冲突检测方案见 §3.4）：
 
@@ -1445,7 +1446,7 @@ M1~M7 的完整答复已于 2026-11-13 发出。本文 r2.1 相对该答复有�
 **项目内**
 - 仓库 `main` @ `4a2d2bb`（PR [#1](https://github.com/ferrolap/ferrolap/pull/1) 已合并）：`docs/architecture/olap-architecture-comparison.md`；`docs/design/phase1-standalone-mvp.md` v2
 - MVP 总体设计（草案 v5）：`docs/design/phase1-standalone-mvp.md`
-- 《存储层详细设计》草案 r3.15：`docs/design/storage-layer.md`
+- 《存储层详细设计》草案 r3.16：`docs/design/storage-layer.md`
 - 术语表：`docs/glossary.md`
 - 《数据接入详细设计》草案：`docs/design/data-ingestion.md`（§3、§4、§10、§11、§16）
 
