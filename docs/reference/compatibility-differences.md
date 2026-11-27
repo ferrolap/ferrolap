@@ -22,7 +22,7 @@
 
 ## MySQL 协议已知差异（M5 P4 / P5 / P6）
 
-P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原样握手，不 fork。P5 起改用项目 fork [`ferrolap/opensrv`](https://github.com/ferrolap/opensrv)（分支 `ferrolap/m5-auth`，提交 `136ca5f4`，基于上游 `de6178b2`，仍 `default-features = false`；改动见该仓库 `FERROLAP_FORK.md`）。下表其余差额仍是上游行为或尚未补齐的项，M5 签收前仍须补齐。
+P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原样握手，不 fork。P5 起改用项目 fork [`ferrolap/opensrv`](https://github.com/ferrolap/opensrv)（提交 `f8b285fa`，分支 `ferrolap/m5-disconnect`，基于上游 `de6178b2`，仍 `default-features = false`；改动见该仓库 `FERROLAP_FORK.md`）。下表其余差额仍是上游行为或尚未补齐的项，M5 签收前仍须补齐。
 
 | 项 | P4 实际行为 | 目标 | 说明 |
 | --- | --- | --- | --- |
@@ -34,4 +34,4 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 | 未支持命令 | **P5 已修正**：命令解析器不识别的命令（含 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL`）回 1047 / 08S01，不再回 OK。仍未改：`COM_STMT_SEND_LONG_DATA` 静默追加 | 其余设计点名的未支持命令最迟 P7 改为 1047 | fork 改动 2 |
 | `SELECT @@max_allowed_packet` | 精确匹配被上游拦截，固定返回 67108864，不进入 `on_query` | 与系统变量表一致，或继续作为 compat 项 | 避免和变量表冲突时误判为查询结果 |
 
-`server_version` 可配置，默认 `8.0.33-ferrolap`，不拼接产品版本号。问候插件固定 `mysql_native_password`，AuthSwitch 规则见 MVP §6.2（2026-11-27 P5 定案）：客户端首包插件名不是 `mysql_native_password` 就切换，与首个应答是否为空无关。P5 起口令由 `Engine::authenticate` 按 `[[auth.users]]` 校验。P6 起 `COM_QUERY` 在协议层按顶层分号拆开，对 `QueryBackend` 逐条 `execute` 并按序写出多个结果集；中途失败时已成功结果仍发出，随后跟 ERR，停止后续语句。每条语句的结果（含 OK / EOF 结束包）在执行下一条之前写出；写结果失败（对端已断开）时停止后续语句，连接退出路径照常调用 `close_session`。**执行中断连取消尚未完成**：语句执行期间（尚未写结果时）客户端断开，当前语句不会被取消，要等写结果失败才停；按 2026-11-27 Q12 定案在 M5 签收前单独 PR 补上，不是 P6 合入门槛。客户端未声明 `CLIENT_MULTI_STATEMENTS` 却发来多语句：整段拒绝（1235 / 42000），一条也不执行。单条语句末尾的分号仍是一条语句。会话层对未经拆分的整段多语句仍返回 Unsupported。与事务语句组合时仍是每条独立提交，`ROLLBACK` 不撤销已执行语句（#53 / §6.7）。QUIT 与认证失败、shutdown、对端断开共用同一条连接退出路径。MySQL 9.x / 8.x CLI 能否仅靠 AuthSwitch 连上仍待按 Q3.3 实测（P9），本文不预写结论。
+`server_version` 可配置，默认 `8.0.33-ferrolap`，不拼接产品版本号。问候插件固定 `mysql_native_password`，AuthSwitch 规则见 MVP §6.2（2026-11-27 P5 定案）：客户端首包插件名不是 `mysql_native_password` 就切换，与首个应答是否为空无关。P5 起口令由 `Engine::authenticate` 按 `[[auth.users]]` 校验。P6 起 `COM_QUERY` 在协议层按顶层分号拆开，对 `QueryBackend` 逐条 `execute` 并按序写出多个结果集；中途失败时已成功结果仍发出，随后跟 ERR，停止后续语句。每条语句的结果（含 OK / EOF 结束包）在执行下一条之前写出；写结果失败（对端已断开）时停止后续语句，连接退出路径照常调用 `close_session`。执行中断连取消（2026-11-27 Q12 定案）：语句执行期间，fork 的命令循环对读半边预读，字节追加进 opensrv 自己的包读缓冲（不 peek，上限 4 KiB）；读到 EOF（FIN）、连接重置 / 中止 / 断管，或缓冲头部凑成完整的 `COM_QUIT` 包时，经通用断连回调取消该连接的 `CancellationToken`，正在执行或流式输出的语句被丢弃（即取消），多语句剩余部分不再执行，连接随后退出并调用 `close_session`，进程行消失。管线式提前发来的其他数据不算断连：照常缓存给下一条命令，本条语句内停止继续预读，之后只能靠写失败发现断连。写结果失败同样取消该连接的 token。客户端未声明 `CLIENT_MULTI_STATEMENTS` 却发来多语句：整段拒绝（1235 / 42000），一条也不执行。单条语句末尾的分号仍是一条语句。会话层对未经拆分的整段多语句仍返回 Unsupported。与事务语句组合时仍是每条独立提交，`ROLLBACK` 不撤销已执行语句（#53 / §6.7）。QUIT 与认证失败、shutdown、对端断开共用同一条连接退出路径。MySQL 9.x / 8.x CLI 能否仅靠 AuthSwitch 连上仍待按 Q3.3 实测（P9），本文不预写结论。

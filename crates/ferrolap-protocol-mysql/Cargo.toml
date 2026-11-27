@@ -19,6 +19,7 @@ futures = { workspace = true }
 # Pinned git rev, TLS off. Do not switch this to crates.io 0.7.0 or enable `tls`.
 opensrv-mysql = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["net"] }
+tokio-util = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

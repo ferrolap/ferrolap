@@ -27,12 +27,13 @@ use ferrolap_sql::split_statements;
 use futures::StreamExt;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnFlags, ColumnType,
-    InitWriter, IntermediaryOptions, OkResponse, ParamParser, QueryResultWriter,
+    DisconnectHook, InitWriter, IntermediaryOptions, OkResponse, ParamParser, QueryResultWriter,
     StatementMetaWriter,
 };
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::map_error_kind;
 use crate::resultset::{columns_for_schema, text_rows};
@@ -132,6 +133,9 @@ struct ConnectionState {
     connect_id: u32,
     version: String,
     peer_host: String,
+    /// 执行期间检测到客户端已断开（FIN、连接重置、缓冲中的 COM_QUIT）或写结果失败时取消。
+    /// 正在执行的语句与多语句剩余部分都看这个 token（Q12）。
+    disconnect: CancellationToken,
 }
 
 impl ConnectionState {
@@ -151,6 +155,7 @@ impl ConnectionState {
             connect_id,
             version,
             peer_host,
+            disconnect: CancellationToken::new(),
         }
     }
 }
@@ -272,7 +277,12 @@ where
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        run_query(&self.state, query, results).await
+        let result = run_query(&self.state, query, results).await;
+        if result.is_err() {
+            // 写结果失败（对端已断开）：取消本连接上的语句，连接随后退出并 close_session。
+            self.state.disconnect.cancel();
+        }
+        result
     }
 
     async fn on_init<'a>(
@@ -330,10 +340,20 @@ where
     };
     let last = split.statements.len() - 1;
     let trailing_error = split.error.is_some();
+    let disconnect = &state.disconnect;
     for (index, sql) in split.statements.iter().enumerate() {
+        if disconnect.is_cancelled() {
+            return Ok(());
+        }
         let more = index < last || trailing_error;
-        match state.backend.execute(&session, sql).await {
-            Ok(output) => match write_output(results, output, more).await? {
+        // 客户端在执行期间断开：丢弃执行 future 即取消该语句，剩余语句不再执行。
+        let executed = tokio::select! {
+            biased;
+            () = disconnect.cancelled() => return Ok(()),
+            executed = state.backend.execute(&session, sql) => executed,
+        };
+        match executed {
+            Ok(output) => match write_output(results, output, more, disconnect).await? {
                 Some(mut next) => {
                     // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
                     // 写失败即返回，剩余语句不再执行。
@@ -365,11 +385,12 @@ where
         .await
 }
 
-async fn write_output<W>(
-    results: QueryResultWriter<'_, W>,
+async fn write_output<'a, W>(
+    results: QueryResultWriter<'a, W>,
     output: QueryOutput,
     more: bool,
-) -> io::Result<Option<QueryResultWriter<'_, W>>>
+    disconnect: &CancellationToken,
+) -> io::Result<Option<QueryResultWriter<'a, W>>>
 where
     W: AsyncWrite + Send + Unpin,
 {
@@ -401,7 +422,16 @@ where
                 }
             };
             let mut writer = results.start(&columns).await?;
-            while let Some(batch) = stream.next().await {
+            loop {
+                // 流式结果同样在断连时停止拉取，丢弃 stream 即取消执行。
+                let batch = tokio::select! {
+                    biased;
+                    () = disconnect.cancelled() => return Ok(None),
+                    batch = stream.next() => batch,
+                };
+                let Some(batch) = batch else {
+                    break;
+                };
                 let batch = match batch {
                     Ok(batch) => batch,
                     Err(error) => {
@@ -543,6 +573,7 @@ async fn drive_connection(
         peer_host,
     ));
     let state_for_run = Arc::clone(&state);
+    let disconnect = state.disconnect.clone();
     let mut drive = Box::pin(async move {
         let (read, write) = tokio::io::split(stream);
         AsyncMysqlIntermediary::run_with_options(
@@ -554,6 +585,7 @@ async fn drive_connection(
             &IntermediaryOptions {
                 process_use_statement_on_query: true,
                 reject_connection_on_dbname_absence: false,
+                on_disconnect: Some(DisconnectHook::new(move || disconnect.cancel())),
             },
         )
         .await
