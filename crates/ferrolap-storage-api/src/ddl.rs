@@ -9,7 +9,7 @@ use ferrolap_common::{AlreadyExistsTarget, DbId, Error, ErrorKind, Result, Table
 use object_store::ObjectStore;
 
 use crate::{
-    TableFormat, TableHeadGauges, check_create_age, decode_table_head, initial_head_extras,
+    TableFormat, check_create_age, decode_table_head, initial_head_extras,
     prefix_from_snapshot_path,
 };
 
@@ -30,7 +30,6 @@ pub struct DdlExecutor<'a> {
     objects: Arc<dyn ObjectStore>,
     create_max_age: Duration,
     view_validator: Option<&'a dyn ViewValidator>,
-    table_head_gauges: Option<&'a TableHeadGauges>,
 }
 
 impl<'a> DdlExecutor<'a> {
@@ -51,7 +50,6 @@ impl<'a> DdlExecutor<'a> {
             objects,
             create_max_age,
             view_validator: None,
-            table_head_gauges: None,
         }
     }
 
@@ -61,12 +59,6 @@ impl<'a> DdlExecutor<'a> {
     /// unchecked view definition.
     pub fn with_view_validator(mut self, validator: &'a dyn ViewValidator) -> Self {
         self.view_validator = Some(validator);
-        self
-    }
-
-    /// 接通当前表头运维 gauge，DROP 提交成功后撤掉该 `table_id` 的样本。
-    pub fn with_table_head_gauges(mut self, gauges: &'a TableHeadGauges) -> Self {
-        self.table_head_gauges = Some(gauges);
         self
     }
 
@@ -119,11 +111,9 @@ impl<'a> DdlExecutor<'a> {
                 if_exists,
                 force,
             } => {
-                let dropped = self.tables_in_database(&name).await;
                 self.catalog
                     .drop_database(&name, if_exists, force, head_prefix)
                     .await?;
-                self.remove_table_head_gauges(&dropped);
             }
             Ddl::CreateTable(definition) => {
                 let database = self
@@ -317,30 +307,7 @@ impl<'a> DdlExecutor<'a> {
         };
         self.catalog
             .drop_table(table.db_id, table.id, &head_prefix(&raw)?)
-            .await?;
-        if let Some(gauges) = self.table_head_gauges {
-            gauges.remove(table.id);
-        }
-        Ok(())
-    }
-
-    async fn tables_in_database(&self, name: &str) -> Vec<TableId> {
-        let Ok(Some(database)) = self.catalog.database_by_name(name).await else {
-            return Vec::new();
-        };
-        match self.catalog.list_tables(database.id).await {
-            Ok(tables) => tables.into_iter().map(|table| table.id).collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    fn remove_table_head_gauges(&self, tables: &[TableId]) {
-        let Some(gauges) = self.table_head_gauges else {
-            return;
-        };
-        for &table in tables {
-            gauges.remove(table);
-        }
+            .await
     }
 }
 

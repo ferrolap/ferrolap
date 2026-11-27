@@ -301,16 +301,21 @@ impl Engine {
         } = storage(Arc::clone(&snapshot_cache))?;
         let table_head_gauges = Arc::new(TableHeadGauges::new());
         committer.attach_table_head_gauges(Arc::clone(&table_head_gauges));
+        let catalog = MetaCatalogStore::new(metadata.clone());
+        {
+            let gauges = Arc::clone(&table_head_gauges);
+            catalog.set_on_table_dropped(Arc::new(move |table| gauges.remove(table)));
+        }
         Ok(Self {
             accounts,
             snapshot_cache,
             staging_gc: Arc::new(StagingGcMetrics::new()),
             table_head_gauges,
+            catalog,
             executor: DataFusionExecutor::with_memory_percent_and_metadata_cache(
                 memory_limit_percent,
                 metadata_cache,
             ),
-            catalog: MetaCatalogStore::new(metadata.clone()),
             format,
             committer,
             parquet_scan,
@@ -477,7 +482,7 @@ impl Engine {
         };
         match collected {
             Ok(stats) => {
-                self.staging_gc.record_completed(&stats, now);
+                self.staging_gc.record_completed(&stats, SystemTime::now());
                 Ok(stats)
             }
             Err(err) => {
@@ -523,7 +528,7 @@ impl Engine {
                 })
                 .await;
                 match collected {
-                    Ok(Ok(stats)) => staging_gc.record_completed(&stats, now),
+                    Ok(Ok(stats)) => staging_gc.record_completed(&stats, SystemTime::now()),
                     _ => staging_gc.record_skipped(),
                 }
             }
@@ -540,7 +545,6 @@ impl Engine {
             self.objects.clone(),
             self.create_max_age,
         )
-        .with_table_head_gauges(self.table_head_gauges.as_ref())
     }
 
     /// Return the configured query executor's name.

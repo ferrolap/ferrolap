@@ -1237,7 +1237,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 `/metrics` 输出 Prometheus 文本。已落地的缓存系列见 §7.2，本裁定不改名。
 
-**M4 本片（S4 未齐即可做，且不得改变 `#`+数字暂存 GC 行为）** 增加进程级系列，无标签：`ferrolap_staging_gc_scanned_total`、`ferrolap_staging_gc_deleted_total`、`ferrolap_staging_gc_retained_total`、`ferrolap_staging_gc_failed_total`（均为 counter，累计已完成轮次中 `StagedOrphanGcStats` 对应字段）、`ferrolap_staging_gc_rounds_skipped_total`（counter，因读不到事务状态或整轮举列失败而跳过的轮次）、`ferrolap_staging_gc_last_run_timestamp_seconds`（gauge，最近一次完成收集的 Unix 秒；跳过的轮次不更新；从未运行过为 0）。这些系列描述泄漏的 `#`+数字暂存清理，不是 `Live(R)` 孤儿。
+**M4 本片（S4 未齐即可做，且不得改变 `#`+数字暂存 GC 行为）** 增加进程级系列，无标签：`ferrolap_staging_gc_scanned_total`、`ferrolap_staging_gc_deleted_total`、`ferrolap_staging_gc_retained_total`、`ferrolap_staging_gc_failed_total`（均为 counter，累计已完成轮次中 `StagedOrphanGcStats` 对应字段）、`ferrolap_staging_gc_rounds_skipped_total`（counter，因读不到事务状态或整轮列举失败而跳过的轮次）、`ferrolap_staging_gc_last_run_timestamp_seconds`（gauge，最近一次完成收集的 Unix 秒；跳过的轮次不更新；从未运行过为 0）。这些系列描述泄漏的 `#`+数字暂存清理，不是 `Live(R)` 孤儿。memory 或未挂接本地后端时，这六个系列仍须输出：计数为 0，`last_run` 为 0。
 
 **当前表头运维 gauge**（在提交发布与 DROP 时维护，禁止在刮取时强制加载 Snapshot）：`ferrolap_table_files`、`ferrolap_table_manifests`，类型 gauge，标签仅 `table_id`（`TableId` 的十进制 u64）。口径为当前 `TableHead` 所指数 Snapshot 的 `TableSummary.num_files` / `num_manifests`（§5.3）。DROP 后必须撤掉该 `table_id` 的样本。不要导出当前表头 Snapshot 数。
 

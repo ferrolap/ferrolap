@@ -377,14 +377,14 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
             .unwrap_or_else(PoisonError::into_inner) = Some(gauges);
     }
 
-    fn record_table_head_gauges(&self, table: TableId, summary: &TableSummary) {
+    fn record_table_head_gauges(&self, table: TableId, version: Version, summary: &TableSummary) {
         if let Some(gauges) = self
             .table_head_gauges
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
         {
-            gauges.set(table, summary.num_files, summary.num_manifests);
+            gauges.set(table, version, summary.num_files, summary.num_manifests);
         }
     }
 
@@ -541,10 +541,10 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
             self.hooks.before_meta_batch().await?;
             match publish(ops).await? {
                 BatchOutcome::Applied { .. } => {
+                    self.record_table_head_gauges(table, version, &snapshot.summary);
                     self.hooks.after_meta_batch().await?;
                     self.hooks.before_publish().await?;
                     let published = TableHead::new(version, &snapshot_path, epoch);
-                    self.record_table_head_gauges(table, &snapshot.summary);
                     let _ = self.hooks.publish_resolved(table, &published).await;
                     return Ok(CommitOutcome::Committed(CommitResult {
                         table,

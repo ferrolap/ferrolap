@@ -139,6 +139,8 @@ pub struct MetaCatalogStore<S: MetaStore + ?Sized> {
     /// stay put while it is validated. Held across awaits, hence an async mutex.
     /// The claim is per instance; instances sharing one MetaStore do not share it.
     names: futures::lock::Mutex<()>,
+    /// DROP 表元数据批次生效后调用，供运维 gauge 撤掉该 `table_id` 的样本。
+    on_table_dropped: Mutex<Option<Arc<dyn Fn(TableId) + Send + Sync>>>,
 }
 
 impl<S: MetaStore + ?Sized> MetaCatalogStore<S> {
@@ -148,7 +150,16 @@ impl<S: MetaStore + ?Sized> MetaCatalogStore<S> {
             store,
             views: Mutex::new(HashMap::new()),
             names: futures::lock::Mutex::new(()),
+            on_table_dropped: Mutex::new(None),
         }
+    }
+
+    /// 登记 DROP 表成功后的回调。后一次调用覆盖前一次。
+    pub fn set_on_table_dropped(&self, hook: Arc<dyn Fn(TableId) + Send + Sync>) {
+        *self
+            .on_table_dropped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(hook);
     }
 
     fn views(&self) -> std::sync::MutexGuard<'_, HashMap<(DbId, String), StoredView>> {
@@ -621,7 +632,17 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
             },
         ];
         match self.store.write_batch(ops).await.map_err(map_meta_error)? {
-            BatchOutcome::Applied { .. } => Ok(()),
+            BatchOutcome::Applied { .. } => {
+                if let Some(hook) = self
+                    .on_table_dropped
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+                {
+                    hook(table);
+                }
+                Ok(())
+            }
             BatchOutcome::Conflict { .. } => Err(conflict()),
         }
     }

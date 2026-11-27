@@ -9,7 +9,7 @@ use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ferrolap_common::TableId;
+use ferrolap_common::{TableId, Version};
 
 use crate::StagedOrphanGcStats;
 
@@ -24,7 +24,7 @@ pub struct StagingGcMetricsSnapshot {
     pub retained_total: u64,
     /// 累计已完成轮次中单文件元数据 / 删除失败数。
     pub failed_total: u64,
-    /// 因读不到事务状态或整轮举列失败而跳过的轮次。
+    /// 因读不到事务状态或整轮列举失败而跳过的轮次。
     pub rounds_skipped_total: u64,
     /// 最近一次完成收集的 Unix 秒；从未运行过或只有跳过轮为 0。
     pub last_run_timestamp_seconds: u64,
@@ -107,12 +107,24 @@ pub struct TableHeadGauge {
     pub num_manifests: u32,
 }
 
+/// 按表保存的当前表头样本，或 DROP 后的墓碑。
+///
+/// `TableId` 不复用：撤掉样本后拒绝同一 `table_id` 再被迟到的提交写回。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableHeadGaugeEntry {
+    Live {
+        version: Version,
+        gauge: TableHeadGauge,
+    },
+    Dropped,
+}
+
 /// 按 `table_id` 保存的当前表头文件 / Manifest 数。
 ///
 /// 只在提交发布与 DROP 时维护，刮取时只读本表，不加载 Snapshot。
 #[derive(Debug, Default)]
 pub struct TableHeadGauges {
-    inner: Mutex<BTreeMap<TableId, TableHeadGauge>>,
+    inner: Mutex<BTreeMap<TableId, TableHeadGaugeEntry>>,
 }
 
 impl TableHeadGauges {
@@ -122,30 +134,48 @@ impl TableHeadGauges {
     }
 
     /// 写入或覆盖该表当前表头的文件数与 Manifest 数。
-    pub fn set(&self, table: TableId, num_files: u32, num_manifests: u32) {
-        self.lock().insert(
+    ///
+    /// 版本不高于已记录版本的写入被忽略；已 DROP 的 `table_id` 不会被重新插入。
+    pub fn set(&self, table: TableId, version: Version, num_files: u32, num_manifests: u32) {
+        let mut inner = self.lock();
+        match inner.get(&table) {
+            Some(TableHeadGaugeEntry::Dropped) => return,
+            Some(TableHeadGaugeEntry::Live {
+                version: current, ..
+            }) if version < *current => {
+                return;
+            }
+            _ => {}
+        }
+        inner.insert(
             table,
-            TableHeadGauge {
-                num_files,
-                num_manifests,
+            TableHeadGaugeEntry::Live {
+                version,
+                gauge: TableHeadGauge {
+                    num_files,
+                    num_manifests,
+                },
             },
         );
     }
 
-    /// DROP 提交后撤掉该 `table_id` 的样本。
+    /// DROP 提交后撤掉该 `table_id` 的样本，并拒绝后续写回。
     pub fn remove(&self, table: TableId) {
-        self.lock().remove(&table);
+        self.lock().insert(table, TableHeadGaugeEntry::Dropped);
     }
 
-    /// 按 `table_id` 升序返回当前样本，供 `/metrics` 渲染。
+    /// 按 `table_id` 升序返回当前仍有效的样本，供 `/metrics` 渲染。
     pub fn entries(&self) -> Vec<(TableId, TableHeadGauge)> {
         self.lock()
             .iter()
-            .map(|(&id, gauge)| (id, *gauge))
+            .filter_map(|(&id, entry)| match entry {
+                TableHeadGaugeEntry::Live { gauge, .. } => Some((id, *gauge)),
+                TableHeadGaugeEntry::Dropped => None,
+            })
             .collect()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<TableId, TableHeadGauge>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<TableId, TableHeadGaugeEntry>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -210,9 +240,10 @@ mod tests {
     #[test]
     fn table_head_gauges_set_and_drop_remove() {
         let gauges = TableHeadGauges::new();
-        gauges.set(TableId(2), 4, 1);
-        gauges.set(TableId(1), 1, 1);
-        gauges.set(TableId(2), 5, 2);
+        gauges.set(TableId(2), Version(1), 4, 1);
+        gauges.set(TableId(1), Version(1), 1, 1);
+        gauges.set(TableId(2), Version(2), 5, 2);
+        gauges.set(TableId(2), Version(1), 99, 99);
         let entries = gauges.entries();
         assert_eq!(entries[0].0, TableId(1));
         assert_eq!(entries[0].1.num_files, 1);
@@ -220,6 +251,7 @@ mod tests {
         assert_eq!(entries[1].1.num_files, 5);
         assert_eq!(entries[1].1.num_manifests, 2);
         gauges.remove(TableId(1));
+        gauges.set(TableId(1), Version(3), 8, 3);
         let leftover = gauges.entries();
         assert_eq!(leftover.len(), 1);
         assert_eq!(leftover[0].0, TableId(2));

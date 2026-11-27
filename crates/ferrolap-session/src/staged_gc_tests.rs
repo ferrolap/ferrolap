@@ -30,6 +30,12 @@ impl Drop for TempRoot {
     }
 }
 
+fn unix_secs(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 fn temp_root(tag: &str) -> TempRoot {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -189,10 +195,12 @@ async fn staging_gc_metrics_accumulate_completed_rounds() {
 
     let grace = Duration::from_secs(3600);
     let margin = Duration::from_secs(1);
+    let first_started = unix_secs(SystemTime::now());
     let first = engine
         .collect_staged_orphans_at(now, grace, margin)
         .await
         .unwrap();
+    let first_finished = unix_secs(SystemTime::now());
     assert_eq!(first.scanned, 2);
     assert_eq!(first.deleted, 1);
     assert_eq!(first.retained, 1);
@@ -202,13 +210,24 @@ async fn staging_gc_metrics_accumulate_completed_rounds() {
     assert_eq!(after_first.retained_total, 1);
     assert_eq!(after_first.failed_total, 0);
     assert_eq!(after_first.rounds_skipped_total, 0);
-    assert_eq!(after_first.last_run_timestamp_seconds, 1_800_000_000);
+    assert!(
+        after_first.last_run_timestamp_seconds >= first_started
+            && after_first.last_run_timestamp_seconds <= first_finished,
+        "last_run 应为完成时刻，得到 {} 不在 [{first_started}, {first_finished}]",
+        after_first.last_run_timestamp_seconds
+    );
+    assert_ne!(
+        after_first.last_run_timestamp_seconds, 1_800_000_000,
+        "last_run 不得写成收集判定用的 now"
+    );
 
     let later = now + Duration::from_secs(10);
+    let second_started = unix_secs(SystemTime::now());
     let second = engine
         .collect_staged_orphans_at(later, grace, margin)
         .await
         .unwrap();
+    let second_finished = unix_secs(SystemTime::now());
     assert_eq!(second.deleted, 0);
     let after_second = engine.staging_gc_metrics();
     assert_eq!(
@@ -223,7 +242,12 @@ async fn staging_gc_metrics_accumulate_completed_rounds() {
         after_second.retained_total,
         first.retained as u64 + second.retained as u64
     );
-    assert_eq!(after_second.last_run_timestamp_seconds, 1_800_000_010);
+    assert!(
+        after_second.last_run_timestamp_seconds >= second_started
+            && after_second.last_run_timestamp_seconds <= second_finished,
+        "第二轮 last_run 应为完成时刻，得到 {} 不在 [{second_started}, {second_finished}]",
+        after_second.last_run_timestamp_seconds
+    );
     drop(tmp);
 }
 
@@ -335,7 +359,7 @@ async fn skipped_round_does_not_update_last_run() {
         .await
         .unwrap();
     let after_ok = engine.staging_gc_metrics();
-    assert_eq!(after_ok.last_run_timestamp_seconds, 1_800_000_100);
+    assert_ne!(after_ok.last_run_timestamp_seconds, 0);
     assert_eq!(after_ok.rounds_skipped_total, 0);
 
     gate.fail_lists();
@@ -348,7 +372,10 @@ async fn skipped_round_does_not_update_last_run() {
     );
     let after_skip = engine.staging_gc_metrics();
     assert_eq!(after_skip.rounds_skipped_total, 1);
-    assert_eq!(after_skip.last_run_timestamp_seconds, 1_800_000_100);
+    assert_eq!(
+        after_skip.last_run_timestamp_seconds,
+        after_ok.last_run_timestamp_seconds
+    );
     assert_eq!(after_skip.scanned_total, after_ok.scanned_total);
     drop(tmp);
 }
@@ -391,6 +418,38 @@ async fn table_head_gauges_update_on_publish_and_drop() {
     assert!(
         engine.table_head_gauges().entries().is_empty(),
         "DROP 后必须撤掉该 table_id 的样本: {:?}",
+        engine.table_head_gauges().entries()
+    );
+}
+
+#[tokio::test]
+async fn table_head_gauges_cleared_after_drop_database() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE db").await.unwrap();
+    session.execute_sql("USE db").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE t (id BIGINT NOT NULL)")
+        .await
+        .unwrap();
+    session
+        .execute_sql("CREATE TABLE u (id BIGINT NOT NULL)")
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO t (id) VALUES (1)")
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO u (id) VALUES (2)")
+        .await
+        .unwrap();
+    assert_eq!(engine.table_head_gauges().entries().len(), 2);
+
+    session.execute_sql("DROP DATABASE db FORCE").await.unwrap();
+    assert!(
+        engine.table_head_gauges().entries().is_empty(),
+        "DROP DATABASE 必须撤掉库内已发布表的样本: {:?}",
         engine.table_head_gauges().entries()
     );
 }
