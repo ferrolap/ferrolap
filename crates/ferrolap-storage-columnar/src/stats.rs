@@ -409,12 +409,12 @@ mod tests {
     }
 
     #[test]
-    fn carry_propagates_and_all_ff_is_unbounded() {
-        // "\u{7f}" bytes are 0x7F; +1 gives 0x80 which is not UTF-8 → unbounded.
+    fn round_up_that_is_not_utf8_is_unbounded() {
+        // 0x7F + 1 = 0x80 is not UTF-8 on its own: record no upper bound
+        // rather than a wrong one. (Valid UTF-8 never contains 0xFF, so the
+        // all-0xFF case cannot occur for strings.)
         let value = "\u{7f}".repeat(70);
         assert_eq!(truncate_max_utf8(&value), None);
-        // A prefix with a trailing 0x7F... then a carry from it is not valid
-        // UTF-8 either, so the bound is dropped rather than misreported.
         let value = format!("{}a", "b".repeat(70));
         let StatValue::Utf8(max) = truncate_max_utf8(&value).unwrap() else {
             panic!()

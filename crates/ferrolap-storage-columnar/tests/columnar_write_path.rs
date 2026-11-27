@@ -21,7 +21,7 @@ use ferrolap_storage_api::{
     decode_table_head, initial_head_extras,
 };
 use ferrolap_storage_columnar::{
-    ColumnarFormat, ColumnarWriteConfig, SCHEMA_VERSION_KEY, SEGMENT_FORMAT_KEY,
+    ColumnarFormat, ColumnarWriteConfig, FaultPoint, SCHEMA_VERSION_KEY, SEGMENT_FORMAT_KEY,
     SEGMENT_FORMAT_PARQUET_V0, TABLE_ID_KEY,
 };
 use ferrolap_types::{BUCKET_SCHEME_V1, HashInput, LogicalType, bucket_hash};
@@ -686,4 +686,88 @@ async fn empty_writer_produces_no_manifest() {
         panic!()
     };
     assert!(manifests.is_empty());
+}
+
+#[tokio::test]
+async fn failed_early_flush_poisons_the_writer() {
+    let table = wide_table(13, BucketScheme::Random { buckets: 1 });
+    let config = ColumnarWriteConfig {
+        write_buffer_size: 1,
+        ..ColumnarWriteConfig::default()
+    };
+    let harness = Harness::new(table.clone(), config).await;
+    let handle = harness.handle();
+    let mut writer = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    writer.write(wide_batch(&table, &[1])).await.unwrap();
+    harness.format.faults().fail_once(FaultPoint::AfterDataFile);
+    let err = writer.write(wide_batch(&table, &[2])).await.unwrap_err();
+    assert!(err.message().contains("injected"), "{err}");
+    let err = writer.write(wide_batch(&table, &[3])).await.unwrap_err();
+    assert!(err.message().contains("abort the transaction"), "{err}");
+    let err = writer.finish().await.unwrap_err();
+    assert!(err.message().contains("abort the transaction"), "{err}");
+}
+
+#[tokio::test]
+async fn in_write_file_check_sees_concurrent_commits() {
+    let table = wide_table(14, BucketScheme::Random { buckets: 1 });
+    let harness = Harness::new(table.clone(), limit(2)).await;
+    let handle = harness.handle();
+    let mut slow = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    let other = harness
+        .write(
+            2,
+            vec![wide_batch(&table, &[1]), wide_batch(&table, &[2])],
+            None,
+        )
+        .await;
+    harness.commit(other).await.unwrap();
+    let err = slow.write(wide_batch(&table, &[3])).await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::ResourceExhausted, "{err}");
+}
+
+#[tokio::test]
+async fn writers_of_one_transaction_share_the_file_count() {
+    let table = wide_table(15, BucketScheme::Random { buckets: 1 });
+    let harness = Harness::new(table.clone(), limit(2)).await;
+    let handle = harness.handle();
+    let mut first = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    let mut second = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    first.write(wide_batch(&table, &[1])).await.unwrap();
+    second.write(wide_batch(&table, &[2])).await.unwrap();
+    let err = first.write(wide_batch(&table, &[3])).await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::ResourceExhausted, "{err}");
+    // Another transaction is not affected by txn 1's pending files.
+    let mut other = handle.writer(TxnId(2), opts(None)).await.unwrap();
+    other.write(wide_batch(&table, &[4])).await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_quota_is_shared_by_writers_of_one_transaction() {
+    let table = wide_table(16, BucketScheme::Random { buckets: 1 });
+    let harness = Harness::new(table.clone(), ColumnarWriteConfig::default()).await;
+    let keys: Vec<i64> = (0..512).collect();
+    let batch = wide_batch(&table, &keys);
+    let size = batch.get_array_memory_size() as u64;
+    let quota = size * 5 / 2;
+    let handle = harness.handle();
+    let mut first = handle.writer(TxnId(1), opts(Some(quota))).await.unwrap();
+    first.write(batch.clone()).await.unwrap();
+    first.write(batch.clone()).await.unwrap();
+    let mut second = handle.writer(TxnId(1), opts(Some(quota))).await.unwrap();
+    second.write(batch.clone()).await.unwrap();
+    second.write(batch.clone()).await.unwrap();
+    let pending = second.finish().await.unwrap();
+    assert_eq!(
+        harness.manifest(&pending).await.files.len(),
+        2,
+        "second writer flushed early because the transaction buffer was full"
+    );
+    // A writer of another transaction has its own budget.
+    let mut alone = handle.writer(TxnId(2), opts(Some(quota))).await.unwrap();
+    alone.write(batch.clone()).await.unwrap();
+    alone.write(batch).await.unwrap();
+    let pending = alone.finish().await.unwrap();
+    assert_eq!(harness.manifest(&pending).await.files.len(), 1);
+    drop(first);
 }

@@ -1,7 +1,8 @@
 //! Table handle, writer, reader, and lazy Snapshot load / recovery.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
 use arrow::datatypes::{Field, Schema, SchemaRef};
@@ -44,6 +45,20 @@ pub(crate) struct FormatState {
     unavailable: Mutex<HashMap<TableId, Unavailable>>,
     overlay: Mutex<Option<Arc<dyn CommitHooks>>>,
     write_config: Mutex<ColumnarWriteConfig>,
+    txns: Mutex<HashMap<(TableId, TxnId), Weak<TxnShared>>>,
+}
+
+/// Write-buffer bytes and written-but-uncommitted segment count shared by
+/// all live writers of one transaction on one table (§6.2 "本事务写缓冲",
+/// §6.3 "本事务已写文件数"; S11 allows several writers per transaction).
+///
+/// Writers hold the `Arc`; the entry disappears with the last live writer.
+/// Segments of writers that already finished are not counted for writers
+/// opened later in the same transaction; the commit-time check still applies.
+#[derive(Default)]
+pub(crate) struct TxnShared {
+    pub memory: AtomicU64,
+    pub files: AtomicU64,
 }
 
 impl FormatState {
@@ -56,6 +71,7 @@ impl FormatState {
             unavailable: Mutex::new(HashMap::new()),
             overlay: Mutex::new(None),
             write_config: Mutex::new(ColumnarWriteConfig::default()),
+            txns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -89,6 +105,17 @@ impl FormatState {
                 reason,
             },
         );
+    }
+
+    pub(crate) fn txn_shared(&self, table: TableId, txn: TxnId) -> Arc<TxnShared> {
+        let mut txns = self.txns.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shared) = txns.get(&(table, txn)).and_then(Weak::upgrade) {
+            return shared;
+        }
+        txns.retain(|_, shared| shared.strong_count() > 0);
+        let shared = Arc::new(TxnShared::default());
+        txns.insert((table, txn), Arc::downgrade(&shared));
+        shared
     }
 
     pub(crate) fn set_write_config(&self, config: ColumnarWriteConfig) {
@@ -348,6 +375,8 @@ impl TableHandle for ColumnarHandle {
         }
         let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
         Ok(Box::new(ColumnarWriter::new(WriterInit {
+            shared: self.state.txn_shared(self.table.id, txn),
+            state: Arc::clone(&self.state),
             table: self.table.clone(),
             schema: Arc::clone(&self.schema),
             store: Arc::clone(&self.store),

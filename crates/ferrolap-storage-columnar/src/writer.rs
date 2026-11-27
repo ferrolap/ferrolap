@@ -1,7 +1,9 @@
 //! Columnar `TableWriter`: per-bucket MemTables, sort, Parquet segments,
 //! file statistics, and small-file protection (storage design §6.1–§6.3, §8.6).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use arrow::array::{ArrayRef, UInt32Array};
@@ -22,8 +24,8 @@ use parquet::file::properties::WriterProperties;
 use crate::ColumnarWriteConfig;
 use crate::bucket::BucketRouter;
 use crate::faults::{FaultInjector, FaultPoint};
-use crate::handle::create_age_timestamp_fallback;
-use crate::objects::put_create;
+use crate::handle::{FormatState, TxnShared, create_age_timestamp_fallback, read_published_head};
+use crate::objects::{put_create, read_snapshot};
 use crate::segment::{encode_segment, segment_schema, sort_positions, table_properties};
 use crate::stats::{StatsPart, column_stats, covered_columns, merge_stats, sort_key_ranges};
 
@@ -35,6 +37,8 @@ struct MemTable {
 }
 
 pub(crate) struct WriterInit {
+    pub state: Arc<FormatState>,
+    pub shared: Arc<TxnShared>,
     pub table: TableMeta,
     pub schema: SchemaRef,
     pub store: Arc<dyn ObjectStore>,
@@ -66,6 +70,20 @@ pub(crate) struct ColumnarWriter {
     faults: FaultInjector,
     config: ColumnarWriteConfig,
     base_files: u32,
+    state: Arc<FormatState>,
+    shared: Arc<TxnShared>,
+    /// Set after a failure that may have left some segments written: the
+    /// writer must not produce a `PendingCommit` for a partial write.
+    failed: bool,
+}
+
+impl Drop for ColumnarWriter {
+    fn drop(&mut self) {
+        // Release this writer's share of the transaction write buffer.
+        self.shared
+            .memory
+            .fetch_sub(self.buffered, Ordering::AcqRel);
+    }
 }
 
 fn file_limit_error(files: u64, limit: u32) -> Error {
@@ -108,6 +126,9 @@ impl ColumnarWriter {
             faults: init.faults,
             config: init.config,
             base_files: init.base_files,
+            state: init.state,
+            shared: init.shared,
+            failed: false,
         })
     }
 
@@ -125,6 +146,44 @@ impl ColumnarWriter {
         Ok(())
     }
 
+    fn add_buffered(&mut self, bytes: u64) {
+        self.buffered = self.buffered.saturating_add(bytes);
+        self.shared.memory.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    fn release_buffered(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.buffered);
+        self.buffered -= bytes;
+        self.shared.memory.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    /// Flush this writer's largest MemTables until `extra` more bytes fit in
+    /// the transaction's write buffer, or nothing of ours is left to flush.
+    async fn make_room(&mut self, extra: u64) -> Result<()> {
+        let Some(quota) = self.opts.memory_quota else {
+            return Ok(());
+        };
+        while self
+            .shared
+            .memory
+            .load(Ordering::Acquire)
+            .saturating_add(extra)
+            > quota
+        {
+            let Some((bucket, _)) = self
+                .memtables
+                .iter()
+                .enumerate()
+                .filter(|(_, memtable)| memtable.bytes > 0)
+                .max_by_key(|(_, memtable)| memtable.bytes)
+            else {
+                break;
+            };
+            self.flush(bucket).await?;
+        }
+        Ok(())
+    }
+
     /// Route one slice into the bucket MemTables and flush on thresholds.
     async fn buffer(&mut self, batch: RecordBatch) -> Result<()> {
         let rows = batch.num_rows();
@@ -136,62 +195,72 @@ impl ColumnarWriter {
                 .ok_or_else(|| Error::internal("bucket id out of range"))?
                 .push(row as u32);
         }
-        let mut touched = Vec::new();
         for (bucket, indices) in per_bucket.into_iter().enumerate() {
             if indices.is_empty() {
                 continue;
             }
-            let indices = UInt32Array::from(indices);
-            let columns = batch
-                .columns()
-                .iter()
-                .map(|column| take(column.as_ref(), &indices, None))
-                .collect::<std::result::Result<Vec<ArrayRef>, _>>()
-                .map_err(arrow_error)?;
-            let part =
-                RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(arrow_error)?;
+            let part = take_rows(&self.schema, &batch, &UInt32Array::from(indices))?;
             let bytes = part.get_array_memory_size() as u64;
+            // Early flush instead of spilling (§6.2): make room first so the
+            // transaction's write buffer stays within `memory_quota`.
+            self.make_room(bytes).await?;
             let memtable = &mut self.memtables[bucket];
             memtable.bytes = memtable.bytes.saturating_add(bytes);
             memtable.batches.push(part);
-            self.buffered = self.buffered.saturating_add(bytes);
-            touched.push(bucket);
-        }
-        for bucket in touched {
+            self.add_buffered(bytes);
             if self.memtables[bucket].bytes >= self.config.write_buffer_size {
-                self.flush(bucket).await?;
-            }
-        }
-        if let Some(quota) = self.opts.memory_quota {
-            // Early flush instead of spilling (§6.2): flush the largest
-            // MemTables until the transaction's write buffer fits again.
-            while self.buffered > quota {
-                let Some((bucket, _)) = self
-                    .memtables
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, memtable)| memtable.bytes > 0)
-                    .max_by_key(|(_, memtable)| memtable.bytes)
-                else {
-                    break;
-                };
                 self.flush(bucket).await?;
             }
         }
         Ok(())
     }
 
+    /// Current `num_files` of the latest published Snapshot. Falls back to
+    /// the count seen at `writer()` when the head cannot be read; the
+    /// commit-time check remains authoritative.
+    async fn published_files(&self) -> u32 {
+        let Some(meta) = self.state.meta() else {
+            return self.base_files;
+        };
+        let Ok(head) = read_published_head(meta.as_ref(), self.table.id).await else {
+            return self.base_files;
+        };
+        if head.version == self.head.version && head.snapshot_path == self.head.snapshot_path {
+            return self.base_files;
+        }
+        if let Some(resolved) = self.state.cache.get(self.table.id, &head) {
+            return resolved.snapshot.summary.num_files;
+        }
+        match read_snapshot(
+            self.store.as_ref(),
+            self.table.id,
+            head.version,
+            &head.snapshot_path,
+        )
+        .await
+        {
+            Ok(snapshot) => snapshot.summary.num_files,
+            Err(_) => self.base_files,
+        }
+    }
+
     /// Sort a bucket's MemTable and write it as one Parquet segment.
+    ///
+    /// The MemTable's bytes stay counted in the write buffer until the
+    /// segment has been encoded and stored.
     async fn flush(&mut self, bucket: usize) -> Result<()> {
-        let memtable = std::mem::take(&mut self.memtables[bucket]);
-        self.buffered = self.buffered.saturating_sub(memtable.bytes);
-        if memtable.batches.is_empty() {
+        if self.memtables[bucket].batches.is_empty() {
             return Ok(());
         }
-        let files = u64::from(self.base_files) + self.files.len() as u64 + 1;
+        // Small-file protection while writing (§6.3): latest published
+        // Snapshot + this transaction's written segments + this one.
+        let files =
+            u64::from(self.published_files().await) + self.shared.files.load(Ordering::Acquire) + 1;
         if files > u64::from(self.config.max_files_per_table) {
             return Err(file_limit_error(files, self.config.max_files_per_table));
         }
+        let memtable = std::mem::take(&mut self.memtables[bucket]);
+        let flushed_bytes = memtable.bytes;
         let batch = concat_batches(&self.schema, &memtable.batches).map_err(arrow_error)?;
         drop(memtable);
         let batch = self.sort_batch(batch)?;
@@ -221,8 +290,42 @@ impl ColumnarWriter {
             deletion_vector: None,
         };
         put_create(self.store.as_ref(), &path, encoded.bytes).await?;
+        self.shared.files.fetch_add(1, Ordering::AcqRel);
+        self.release_buffered(flushed_bytes);
         self.faults.check(FaultPoint::AfterDataFile)?;
         self.files.push(entry);
+        Ok(())
+    }
+
+    /// Cut a batch into row slices whose compacted size fits `memory_quota`
+    /// (§6.2: oversized batches are sliced inside the writer), then buffer them
+    /// in order.
+    async fn write_sliced(&mut self, batch: RecordBatch) -> Result<()> {
+        let Some(quota) = self.opts.memory_quota else {
+            return self.buffer(batch).await;
+        };
+        let mut queue = VecDeque::from([batch]);
+        while let Some(batch) = queue.pop_front() {
+            let rows = batch.num_rows();
+            if rows > 1 && batch.get_array_memory_size() as u64 > quota {
+                // Slices share buffers with their parent; measure a compacted
+                // copy before deciding to cut further.
+                let compact = take_rows(
+                    &self.schema,
+                    &batch,
+                    &UInt32Array::from_iter_values(0..rows as u32),
+                )?;
+                if compact.get_array_memory_size() as u64 > quota {
+                    let half = rows / 2;
+                    queue.push_front(batch.slice(half, rows - half));
+                    queue.push_front(batch.slice(0, half));
+                    continue;
+                }
+                self.buffer(compact).await?;
+            } else {
+                self.buffer(batch).await?;
+            }
+        }
         Ok(())
     }
 
@@ -252,6 +355,24 @@ impl ColumnarWriter {
     }
 }
 
+fn take_rows(
+    schema: &SchemaRef,
+    batch: &RecordBatch,
+    indices: &UInt32Array,
+) -> Result<RecordBatch> {
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| take(column.as_ref(), indices, None))
+        .collect::<std::result::Result<Vec<ArrayRef>, _>>()
+        .map_err(arrow_error)?;
+    RecordBatch::try_new(Arc::clone(schema), columns).map_err(arrow_error)
+}
+
+fn poisoned() -> Error {
+    Error::internal("columnar writer failed after writing part of the data; abort the transaction")
+}
+
 fn arrow_error(err: arrow::error::ArrowError) -> Error {
     Error::internal(format!("columnar write: {err}"))
 }
@@ -259,6 +380,9 @@ fn arrow_error(err: arrow::error::ArrowError) -> Error {
 #[async_trait]
 impl TableWriter for ColumnarWriter {
     async fn write(&mut self, batch: RecordBatch) -> Result<()> {
+        if self.failed {
+            return Err(poisoned());
+        }
         self.check_deadline()?;
         if batch.schema().fields() != self.schema.fields() {
             return Err(Error::invalid_argument(
@@ -277,25 +401,17 @@ impl TableWriter for ColumnarWriter {
         if rows == 0 {
             return Ok(());
         }
-        // An oversized batch is cut into row slices inside the writer (§6.2).
-        let size = batch.get_array_memory_size() as u64;
-        let step = match self.opts.memory_quota {
-            Some(quota) if size > quota && quota > 0 => {
-                ((rows as u128 * u128::from(quota)) / u128::from(size)).max(1) as usize
-            }
-            Some(0) => 1,
-            _ => rows,
-        };
-        let mut offset = 0;
-        while offset < rows {
-            let len = step.min(rows - offset);
-            self.buffer(batch.slice(offset, len)).await?;
-            offset += len;
+        let result = self.write_sliced(batch).await;
+        if result.is_err() {
+            self.failed = true;
         }
-        Ok(())
+        result
     }
 
     async fn finish(mut self: Box<Self>) -> Result<PendingCommit> {
+        if self.failed {
+            return Err(poisoned());
+        }
         self.check_deadline()?;
         for bucket in 0..self.memtables.len() {
             self.flush(bucket).await?;
