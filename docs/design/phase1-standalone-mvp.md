@@ -648,7 +648,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 - Server Greeting（Protocol 10）：`server_version` 可配置，默认 `8.0.33-ferrolap`（已决策，§10.1 Q6）。不要在默认值上拼接产品版本号；产品版本放在 `@@version_comment`（或等同 Ferrolap 变量）。握手**总是**声明 `CLIENT_DEPRECATE_EOF`（接受上游行为，以此关闭原 §10.2 P6 对是否开启该位的产品悬念）。M5 签收时 capability 至少包含 `CLIENT_PROTOCOL_41`、`CLIENT_SECURE_CONNECTION`、`CLIENT_PLUGIN_AUTH`、`CLIENT_CONNECT_WITH_DB`、`CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`；默认 collation 为 `utf8mb4_general_ci`（id 45）。P4 曾按上游握手上线：collation 写死 33，暂缺 `CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`，并登记为已知差异。后三位已在 P6 补上；collation 须在 M5 签收前改为 45（需 fork）。
 - 阶段 0 不支持 TLS，不声明 `CLIENT_SSL`。JDBC 需设置 `sslMode=DISABLED`。P4 激活已 pin 的 opensrv-mysql 时必须 `default-features = false`，不得为此打开 `tls`。
 - 连接属性记入 `ClientInfo`。宿主与连接属性放在已有的 `ClientInfo` / `SessionOptions`，不要再塞进 `Principal`。
-- 客户端断连后，取消该连接上已接纳、仍在执行的语句（走已有 `CancellationToken`），不要故意跑完。协议前端必须在连接任务退出时调用 `close_session`（含 QUIT、错误、取消、对端掉线）。这改口 #52 目前「拿到 `Arc<SessionState>` 的语句会跑完」的临时读法，并与测试计划 M5「查询执行中断开连接 → 查询被取消」对齐。漏调 `close_session` 导致进程行泄漏，视为实现缺陷。
+- 客户端断连后，取消该连接上已接纳、仍在执行的语句（走已有 `CancellationToken`），不要故意跑完。协议前端必须在连接任务退出时调用 `close_session`（含 QUIT、错误、取消、对端掉线）。这改口 #52 目前「拿到 `Arc<SessionState>` 的语句会跑完」的临时读法，并与测试计划 M5「查询执行中断开连接 → 查询被取消」对齐。漏调 `close_session` 导致进程行泄漏，视为实现缺陷。执行期间的断连检测按 2026-11-27 Q12 定案落地：fork 命令循环在 `on_query` 执行期间预读（不 peek，缓冲有上限），仅 FIN、连接重置类错误或完整 `COM_QUIT` 触发连接的 `CancellationToken`；管线式数据不取消；写失败同样取消；细节见 `docs/reference/compatibility-differences.md`。
 
 ### 6.2 认证
 

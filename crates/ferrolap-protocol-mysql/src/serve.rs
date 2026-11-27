@@ -27,12 +27,13 @@ use ferrolap_sql::split_statements;
 use futures::StreamExt;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnFlags, ColumnType,
-    InitWriter, IntermediaryOptions, OkResponse, ParamParser, QueryResultWriter,
+    DisconnectHook, InitWriter, IntermediaryOptions, OkResponse, ParamParser, QueryResultWriter,
     StatementMetaWriter,
 };
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::map_error_kind;
 use crate::resultset::{columns_for_schema, text_rows};
@@ -132,6 +133,9 @@ struct ConnectionState {
     connect_id: u32,
     version: String,
     peer_host: String,
+    /// 语句执行期间检测到客户端已断开（FIN、连接重置类错误、缓冲中完整的 COM_QUIT）时，
+    /// 由 opensrv 的断连回调取消（Q12）。
+    disconnect: CancellationToken,
 }
 
 impl ConnectionState {
@@ -151,6 +155,7 @@ impl ConnectionState {
             connect_id,
             version,
             peer_host,
+            disconnect: CancellationToken::new(),
         }
     }
 }
@@ -272,7 +277,17 @@ where
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        run_query(&self.state, query, results).await
+        // 断连时丢弃整个 run_query：正在执行的语句、结果流与挂起的写一并取消，剩余语句不再执行。
+        // 返回错误让 opensrv 立即结束命令循环，不再 flush 或读后续命令；连接随后 close_session。
+        // 写结果失败时 run_query 自身返回错误，同样丢弃当前语句并结束连接。
+        tokio::select! {
+            biased;
+            () = self.state.disconnect.cancelled() => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "client disconnected during query execution",
+            )),
+            result = run_query(&self.state, query, results) => result,
+        }
     }
 
     async fn on_init<'a>(
@@ -543,6 +558,7 @@ async fn drive_connection(
         peer_host,
     ));
     let state_for_run = Arc::clone(&state);
+    let disconnect = state.disconnect.clone();
     let mut drive = Box::pin(async move {
         let (read, write) = tokio::io::split(stream);
         AsyncMysqlIntermediary::run_with_options(
@@ -554,6 +570,7 @@ async fn drive_connection(
             &IntermediaryOptions {
                 process_use_statement_on_query: true,
                 reject_connection_on_dbname_absence: false,
+                on_disconnect: Some(DisconnectHook::new(move || disconnect.cancel())),
             },
         )
         .await

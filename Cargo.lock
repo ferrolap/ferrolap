@@ -1587,6 +1587,7 @@ dependencies = [
  "mysql_async",
  "opensrv-mysql",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2669,7 +2670,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "opensrv-mysql"
 version = "0.8.0"
-source = "git+https://github.com/ferrolap/opensrv.git?rev=136ca5f463fffff5182d8fbcd9ecef4f3dc5a417#136ca5f463fffff5182d8fbcd9ecef4f3dc5a417"
+source = "git+https://github.com/ferrolap/opensrv.git?rev=ae024f48bbd41a82dfb1484aa05bac7825279405#ae024f48bbd41a82dfb1484aa05bac7825279405"
 dependencies = [
  "async-trait",
  "byteorder",
