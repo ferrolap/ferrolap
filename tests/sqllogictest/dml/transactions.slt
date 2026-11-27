@@ -1,0 +1,61 @@
+# MVP §6.7 and test plan §2.10.2: transaction statements are accepted, but each
+# statement commits independently. ROLLBACK does not undo earlier statements;
+# this is listed in docs/reference/compatibility-differences.md.
+
+statement ok
+CREATE DATABASE TxnDb
+
+statement ok
+USE TxnDb
+
+statement ok
+CREATE TABLE Items (Id INT NOT NULL, Note VARCHAR(20))
+
+statement ok
+BEGIN
+
+statement count 1
+INSERT INTO Items VALUES (1, 'kept')
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT Id, Note FROM Items
+----
+1 kept
+
+statement ok
+START TRANSACTION
+
+statement count 1
+INSERT INTO Items VALUES (2, 'also kept')
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN WORK
+
+statement ok
+COMMIT WORK
+
+statement ok
+ROLLBACK WORK
+
+query I
+SELECT count(*) FROM Items
+----
+2
+
+statement error ^unsupported: only plain BEGIN / START TRANSACTION / COMMIT / ROLLBACK are accepted in phase 0
+START TRANSACTION READ ONLY
+
+statement error ^unsupported: only plain BEGIN / START TRANSACTION / COMMIT / ROLLBACK are accepted in phase 0
+COMMIT AND CHAIN
+
+statement error ^unsupported: only plain BEGIN / START TRANSACTION / COMMIT / ROLLBACK are accepted in phase 0
+SAVEPOINT s1
+
+statement error ^unsupported: only plain BEGIN / START TRANSACTION / COMMIT / ROLLBACK are accepted in phase 0
+ROLLBACK TO SAVEPOINT s1
