@@ -35,7 +35,7 @@ last_updated: 2026-11-27
 >
 > **术语**：以 `docs/glossary.md` 为准，本文不擅自生造定义。HSAP 为必做能力，分阶段验收见 §1.5，与术语表 HSAP 行、对比决策 2、MVP v5 Q2 一致。
 >
-> **术语提示**：存储层次为 Snapshot → Manifest → 数据文件；**Segment 只表示数据文件**（v0 = Parquet）。Databend Fuse 的 Segment 对应 Ferrolap 的 Manifest。分布单位为 bucket（分桶）。提交是 MetaStore 的一次带 `Expect` 前置条件的批量写（下称「条件批量写」），表头指针（table head）CAS 比较发生在这次写入内部。
+> **术语提示**：存储层次为 Snapshot → Manifest → 数据文件；**Segment 只表示数据文件**（v0 = Parquet）。文件清单这一层称为 Manifest。分布单位为 bucket（分桶）。提交是 MetaStore 的一次带 `Expect` 前置条件的批量写（下称「条件批量写」），表头指针（table head）CAS 比较发生在这次写入内部。
 
 ---
 
@@ -55,7 +55,7 @@ last_updated: 2026-11-27
 | --- | --- | --- |
 | 部署 | 单机单进程 `ferrolapd`，一个 TOML 配置文件，环境变量覆盖（`FERROLAP__MYSQL__PORT` 形式）；单元级配置校验从 M0 做；`[postgres] enabled=true`、任一账户（含缺省的隐式 root）空密码且监听非回环、宽限期检查不通过均拒绝启动（拒绝启动行为在 ferrolapd 装配后的 M5 验收；空密码策略于 2026-11-27 收紧为任一账户） | M0、M5、M8 |
 | 接入 | MySQL 协议（端口 9030）：`mysql` CLI、Connector/J、PyMySQL、Go `go-sql-driver/mysql`；DBeaver/BI 探测语句 | M5、M7 |
-| SQL | `CREATE/DROP DATABASE`、`CREATE/DROP/TRUNCATE TABLE`（Doris/StarRocks 风格 DDL 子集）、`INSERT ... VALUES/SELECT`、DataFusion `SELECT` 全集、`EXPLAIN [ANALYZE]`、`SHOW`/`DESC`/`USE`、`KILL QUERY`、`SHOW PROCESSLIST`、第一批 MySQL 兼容函数；`information_schema` 按 M7 验收，M2 起可先做部分 | M2、M4、M5、M7 |
+| SQL | `CREATE/DROP DATABASE`、`CREATE/DROP/TRUNCATE TABLE`（OLAP DDL 子集）、`INSERT ... VALUES/SELECT`、DataFusion `SELECT` 全集、`EXPLAIN [ANALYZE]`、`SHOW`/`DESC`/`USE`、`KILL QUERY`、`SHOW PROCESSLIST`、第一批 MySQL 兼容函数；`information_schema` 按 M7 验收，M2 起可先做部分 | M2、M4、M5、M7 |
 | 表模型 | 明细模型（Duplicate） | M2、M4 |
 | 存储 | 对象存储语义接口；不可变 Parquet 数据文件 + Snapshot/Manifest；快照隔离读；本地持久后端、内存后端；S3（MinIO）功能正确性计入 M4、性能不计；快照过期与孤儿 GC；Manifest 合并（默认开启，M4 验收）；元数据缓存（快照缓存 + 显式装上 `CachedParquetFileReaderFactory`，M4 验收命中与配置）；数据 Compaction（默认关闭，M6 交付，可用 `ADMIN COMPACT` / HTTP 手动触发） | M1、M3、M4、M6 |
 | 导入 | `INSERT`；HTTP Stream Load（端口 8030，CSV/JSON）；`INSERT INTO ... SELECT * FROM FILES(...)`（本地白名单路径） | M2、M6 |
@@ -80,15 +80,15 @@ last_updated: 2026-11-27
 
 ### 1.4 关于基准查询文本（已决策 P4，强制）
 
-> **TPC-H、SSB、ClickBench 三套基准的查询文本、参考答案和数据集一律不入库，运行时获取（G-09）。** 本文不贴任何查询文本；用例、清单和报告中只引用**查询编号**（如 `tpch#Q6`、`clickbench#Q3`、`ssb#Q2.1`）。SSB 的口径是 tpchgen 数据转换 + Doris 固定 commit 查询，报告须注明不可与外部 SSB 数字直接比较（G-08）。
+> **TPC-H、SSB、ClickBench 三套基准的查询文本、参考答案和数据集一律不入库，运行时获取（G-09）。** 本文不贴任何查询文本；用例、清单和报告中只引用**查询编号**（如 `tpch#Q6`、`clickbench#Q3`、`ssb#Q2.1`）。SSB 的口径是 tpchgen 数据转换 + 上游 Apache-2.0 仓库固定 commit 查询，报告须注明不可与外部 SSB 数字直接比较（G-08）。
 
 获取方式（细节以基准方案 §2、§8 为准）：
 
 | 基准 | 数据 | 查询文本（运行时获取，固定 commit） | 参考结果 | 落地位置 |
 | --- | --- | --- | --- | --- |
-| TPC-H 派生 | `tpchgen` / `tpchgen-arrow` 4.0.0 生成（不使用 TPC 官方工具包） | 主来源 apache/datafusion `benchmarks/queries/`（固定 commit，冻结前确认）；备选 `tpchgen` 的 `q_and_a`（需自写参数代入） | 运行时由 DuckDB（主）+ DataFusion CLI 55.2.0（次）在同一份 Parquet 上计算；不使用 TPC 答案集，不使用 DuckDB `tpch` 扩展的 queries/answers（TPC EULA） | `$FERROLAP_BENCH_CACHE`（默认 `~/.cache/ferrolap-bench`），`.gitignore` 排除 |
-| SSB | **已确认**：由 tpchgen 数据经自写脚本转换（脚本入库） | apache/doris `tools/ssb-tools/ssb-queries/` 固定 commit | DuckDB + DataFusion | 同上；**报告必须注明不可与外部 SSB 数字直接比** |
-| ClickBench | `datasets.clickhouse.com` 下载 `hits` Parquet，校验 sha256 | ClickBench 仓库固定 commit 的 `queries.sql`（CC BY-NC-SA 4.0，零拷贝） | ClickHouse + DuckDB | 同上 |
+| TPC-H 派生 | `tpchgen` / `tpchgen-arrow` 4.0.0 生成（不使用 TPC 官方工具包） | 主来源 apache/datafusion `benchmarks/queries/`（固定 commit，冻结前确认）；备选 `tpchgen` 的 `q_and_a`（需自写参数代入） | 运行时由独立参考引擎（主）+ DataFusion CLI 55.2.0（次）在同一份 Parquet 上计算；不使用 TPC 答案集，不使用任何 `tpch/dbgen` 扩展自带的 queries/answers（TPC EULA） | `$FERROLAP_BENCH_CACHE`（默认 `~/.cache/ferrolap-bench`），`.gitignore` 排除 |
+| SSB | **已确认**：由 tpchgen 数据经自写脚本转换（脚本入库） | 上游 Apache-2.0 仓库 `tools/ssb-tools/ssb-queries/` 固定 commit | 独立参考引擎 + DataFusion | 同上；**报告必须注明不可与外部 SSB 数字直接比** |
+| ClickBench | 从 ClickBench 官方数据集地址下载 `hits` Parquet，校验 sha256 | ClickBench 仓库固定 commit 的 `queries.sql`（CC BY-NC-SA 4.0，零拷贝） | ClickBench 上游参考结果 + 独立参考引擎 | 同上 |
 
 - 供 sqllogictest 使用的 TPC-H 派生 `.slt`（M2 起，SF0.01）由 `ferrolap-testkit` 在运行时生成到缓存目录，**不入库**；仓库内 `.slt` 只放自写用例（MVP v5 §8.2、§9 M2）。
 - 复用 DataFusion 上游 `.slt` 时**排除** `clickbench*.slt`、`tpch/` 及其他包含第三方基准查询或答案的文件（MVP v5 §8.1、基准方案 §9 C4）；导入清单入库，由 CI「许可证守卫」检查（基准方案 §8.1 第 5 条）。
@@ -140,7 +140,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | L7 | 故障注入与崩溃恢复 | 在提交序列第 1~6 步之间逐点 kill；写到一半 kill；重启后可见数据 = 提交前或提交后之一，label 与数据一致，孤儿文件可被 GC 清掉 | 故障注入点（fail point）+ 进程 kill + `strace` 或等价手段 | 进程级 | PR：小规模；每日：大规模 | 测试经理 | 测试开发工程师 |
 | L8 | 对象存储兼容（MinIO） | 存储一致性套件跑在 S3 语义上，验证“对象存储优先”没有被本地后端特性破坏 | MinIO 容器 + object_store S3 后端 | `storage-api` | 每日 | 测试经理 | 测试开发工程师 |
 | L9 | 导入（Stream Load / `FILES()`） | header 语义、label 幂等、过滤率、大文件流式、超时、`Expect: 100-continue` | curl + 集成测试 | 8030 / SQL | 每个 PR（功能）；每日（10GB 级） | 测试经理 | 测试开发工程师 |
-| L10 | 性能基准 | TPC-H 派生、SSB、ClickBench 正确性 + 耗时；相对 Doris/StarRocks 的比例 R | 基准 harness（基准方案） | embedded（M4 前）/ 9030 | 见基准方案 §7.1 | 性能基准工程师 | 性能基准工程师 |
+| L10 | 性能基准 | TPC-H 派生、SSB、ClickBench 正确性 + 耗时；相对 DataFusion CLI 的比例 R | 基准 harness（基准方案） | embedded（M4 前）/ 9030 | 见基准方案 §7.1 | 性能基准工程师 | 性能基准工程师 |
 | L11 | 性能回归 | PR 冒烟、nightly、bisect | 回归专用固定机 | 9030 | 见基准方案 §7 | 性能基准工程师 | 性能基准工程师 |
 | L12 | 工程门禁 | fmt、clippy、`cargo deny`、依赖方向、`cargo tree -d` 单一主版本、许可证守卫 | CI 第 1~3 步 | 仓库 | 每个 PR | 测试经理（负向用例） | 测试开发工程师 |
 | L13 | 模糊测试 | MySQL 包解析、SQL 解析、Stream Load 解码的短时 fuzz | `cargo fuzz` | 对应 crate | 规划为 Linux 每日短时；托管任务 **批准前禁用**（Q-T09）。允许在 E0 本地短时试跑以校准时长 | 测试经理（目标与时长） | 测试开发工程师 |
@@ -170,21 +170,20 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **结果比较**：无 `ORDER BY` 的查询使用 `rowsort`；浮点按 §2.5 容差；DECIMAL 精确比较。
 - **数据规模**：PR 内用小数据（≤ 10 万行）；SF0.01 TPC-H 派生在 M2 起每个 PR 跑。
 
-### 2.5 结果对比：与 DuckDB / Doris / StarRocks（L4）
+### 2.5 结果对照（L4）
 
 | 参考系统 | 用途 | 版本 | 比较对象 | 说明 |
 | --- | --- | --- | --- | --- |
-| DuckDB | **SQL 语义主参考**：查询结果正确性（基准与自写查询） | 冻结时锁定（基准方案 §3.1） | 结果集 | 与 Ferrolap 内核无关，适合发现 DataFusion 与 Ferrolap 共有的 bug |
+| 独立参考引擎 | **SQL 语义主参考**：查询结果正确性（基准与自写查询） | 冻结时锁定（基准方案 §3.1） | 结果集 | 与 Ferrolap 内核无关，适合发现 DataFusion 与 Ferrolap 共有的 bug |
 | DataFusion CLI 55.2.0 | 次参考 | 与依赖一致 | 结果集 | 与 Ferrolap 共享内核，**不能单独作为参考**（基准方案 §2.2） |
-| Apache Doris | **MySQL 方言与行为对照**：DDL、SHOW/DESC 输出、系统变量、MySQL 兼容函数、错误码、类型显示、Stream Load 响应 | 4.1.5（基准方案 D3） | 结果集 + 列元数据 + errno/SQLSTATE + 响应字段 | 行为对照，**不是**正确性裁判 |
-| StarRocks | 同 Doris | 4.1.7（基准方案 D3） | 同上 | 同上 |
-| ClickHouse | ClickBench 参考结果 | 冻结时锁定 LTS | 结果集 | 仅基准使用 |
+| MySQL 8.0 | **MySQL 方言与行为对照**：SHOW/DESC 输出、系统变量、MySQL 兼容函数、错误码、类型显示 | 冻结时锁定 | 结果集 + 列元数据 + errno/SQLSTATE | 行为对照，**不是**正确性裁判 |
+| ClickBench 上游参考结果 | ClickBench 参考结果 | 随 ClickBench 固定 commit | 结果集 | 仅基准使用 |
 
 - **判定规则**：
-  - 正确性（DuckDB 为主）：DuckDB 与 DataFusion 一致 → 作为参考；二者不一致 → `reference_disputed`，人工裁决，不计入门槛。比对规则沿用基准方案 §2.2：有 `ORDER BY` 按序比（并列组内排序）；DECIMAL 精确；DOUBLE 相对误差 ≤ 1e-9 或绝对误差 ≤ 1e-6（取宽者）；字符串去尾部空格；`LIMIT` 且无全序的查询只比行数与可判定部分。
-  - 行为对照（Doris/StarRocks）：每个差异归为三类之一：**一致**；**已知差异**（登记在[兼容性差异清单](../reference/compatibility-differences.md)，注明理由，例如“每条语句独立提交”）；**缺陷**（录入缺陷库）。Doris 与 StarRocks 彼此不一致时，以 MySQL 8.0 语义为第三参照，并在差异清单中写明 Ferrolap 跟随哪一方。
+  - 正确性（独立参考引擎为主）：主参考与 DataFusion 一致 → 作为参考；二者不一致 → `reference_disputed`，人工裁决，不计入门槛。比对规则沿用基准方案 §2.2：有 `ORDER BY` 按序比（并列组内排序）；DECIMAL 精确；DOUBLE 相对误差 ≤ 1e-9 或绝对误差 ≤ 1e-6（取宽者）；字符串去尾部空格；`LIMIT` 且无全序的查询只比行数与可判定部分。
+  - 行为对照（MySQL 8.0）：每个差异归为三类之一：**一致**；**已知差异**（登记在[兼容性差异清单](../reference/compatibility-differences.md)，注明理由，例如“每条语句独立提交”）；**缺陷**（录入缺陷库）。
 - **对比语料**：自写 `.slt` 中的查询 + 兼容性语句清单（函数、SHOW、变量、错误路径）；基准查询只在运行时语料上对比，结果文件只记编号。
-- **环境**：Doris/StarRocks 行为对照可用 Docker 单机镜像（不用于性能）；性能对比按基准方案 §3.2 用官方二进制包。
+- **环境**：MySQL 8.0 行为对照可用 Docker 单机镜像（不用于性能）；性能测量按基准方案 §3.2。
 
 ### 2.6 协议与客户端兼容（L5）
 
@@ -269,22 +268,22 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | 语法 | 期望 | 里程碑 | 对照 |
 | --- | --- | --- | --- |
 | `CREATE DATABASE [IF NOT EXISTS]`、`DROP DATABASE [IF EXISTS] [FORCE]`、`USE` | ✅ 空库直接删除；非空库无 `FORCE` 在首批写入前拒绝（1105 / HY000），带 `FORCE` 逐表删除后再删库；不存在且带 `IF EXISTS` 时成功 | M2 | [元数据 §3.8](../design/metadata.md#38-drop-的级联清理回答接入-m7)；Q-T14 |
-| `CREATE TABLE [IF NOT EXISTS]` + `DUPLICATE KEY`（无 KEY 子句时取定义顺序的前 `min(3, 列数)` 列）+ `DISTRIBUTED BY HASH(...) BUCKETS n`（可省略：RANDOM、BUCKETS = CPU 核数）+ `PROPERTIES("orientation"="column")` + 列 `COMMENT` | ✅ | M2 | [MVP §7.1](../design/phase1-standalone-mvp.md#71-sql-子集) 键列规则；Doris/StarRocks（`SHOW CREATE TABLE` 输出对照） |
+| `CREATE TABLE [IF NOT EXISTS]` + `DUPLICATE KEY`（无 KEY 子句时取定义顺序的前 `min(3, 列数)` 列）+ `DISTRIBUTED BY HASH(...) BUCKETS n`（可省略：RANDOM、BUCKETS = CPU 核数）+ `PROPERTIES("orientation"="column")` + 列 `COMMENT` | ✅ | M2 | [MVP §7.1](../design/phase1-standalone-mvp.md#71-sql-子集) 键列规则 |
 | HSAP 接口（`EngineKind::Row` / `Hybrid`、`PointLookup`、`RowStore`、`TableHandle::point_lookup`） | ✅ 接口可测（storage-api + MemEngine 替身契约测试；形态见存储 r3.15 §3.7） | M1；M4 在列存生产路径回归相关契约 | 存储 r3.15 §3.7；§1.5 |
 | catalog 字段（HSAP 相关） | ✅ 内存 catalog 字段在 M1 可读写；耐久持久化在 M3（redb，重启后仍在）；M4 在列存生产路径回归 | M1（内存）/ M3（耐久）/ M4（回归） | §1.5 |
 | 未实现表模型的写入 | ✅ `INSERT ... VALUES` 与 `INSERT ... SELECT` 在写入开始处复用 `ensure_phase0_write`，拒绝时返回 1235 / 42000 | M2；M4 在列存生产路径回归 | §1.5；Q-T18 |
 | Unique/PK 实现、点查（等值/IN，不得全表扫描）、按 PK 的 UPSERT/DELETE | 阶段 1 既定范围，不纳入阶段 0 准出。实现之后的 Unique/PK 冲突码已定为 `1062` / `23000` | 阶段 1 | 见 §1.5 |
 | 行列混存实现 | 阶段 2 既定范围，不纳入阶段 0 准出 | 阶段 2 | 见 §1.5 |
 | `DROP TABLE [IF EXISTS]`、`TRUNCATE TABLE` | ✅ | M2（内存）/ M4（列存） | 同上 |
-| `SHOW DATABASES/TABLES`、`SHOW CREATE TABLE`、`DESC`、`SHOW FULL COLUMNS`、`SHOW VARIABLES [LIKE]`、`SHOW PROCESSLIST` | ✅ | M2 会话层（`SHOW PROCESSLIST`）；`SHOW FULL COLUMNS` 计入 M7 BI 探测；`SHOW PROCESSLIST` 协议层 M5 | Doris/StarRocks/MySQL |
-| `INSERT INTO t [(cols)] VALUES / SELECT` | ✅ | M2 | DuckDB |
-| `INSERT INTO t SELECT * FROM FILES('path'=..., 'format'='parquet\|csv')` | ✅ | M6 | StarRocks `FILES()` |
-| DataFusion `SELECT` 全集（JOIN、聚合、窗口、子查询、CTE）、`EXPLAIN [ANALYZE]` | ✅ | M2 | DuckDB |
+| `SHOW DATABASES/TABLES`、`SHOW CREATE TABLE`、`DESC`、`SHOW FULL COLUMNS`、`SHOW VARIABLES [LIKE]`、`SHOW PROCESSLIST` | ✅ | M2 会话层（`SHOW PROCESSLIST`）；`SHOW FULL COLUMNS` 计入 M7 BI 探测；`SHOW PROCESSLIST` 协议层 M5 | MySQL |
+| `INSERT INTO t [(cols)] VALUES / SELECT` | ✅ | M2 | 独立参考引擎 |
+| `INSERT INTO t SELECT * FROM FILES('path'=..., 'format'='parquet\|csv')` | ✅ | M6 | — |
+| DataFusion `SELECT` 全集（JOIN、聚合、窗口、子查询、CTE）、`EXPLAIN [ANALYZE]` | ✅ | M2 | 独立参考引擎 |
 | `AGGREGATE KEY`、`PARTITION BY`、`ALTER TABLE`、`CREATE INDEX`、`CREATE MATERIALIZED VIEW`、`CREATE DYNAMIC TABLE`、`CREATE EXTERNAL CATALOG` | ⛔ `Unsupported`（1235 / 42000），错误信息注明计划阶段。`UNIQUE KEY` / `PRIMARY KEY` **不在本行**：未实现写入按本节 Q-T18 写入门禁验收，不把「建表语法本身一律 Unsupported」当作阶段 0 出口 | M2 | — |
-| `ALTER TABLE ADD/DROP COLUMN` | ◐ 可选（只改元数据，读旧文件补 NULL） | M7（若做） | Doris/StarRocks |
+| `ALTER TABLE ADD/DROP COLUMN` | ◐ 可选（只改元数据，读旧文件补 NULL） | M7（若做） | — |
 | `UPDATE`、`DELETE`、`INSERT OVERWRITE` | ⛔ | M2 | — |
 | `KILL QUERY` | ✅ 取消运行中查询 | M2 会话层 + M5 协议层（G-13 / Q-T11，已请架构师写入 v3） | MySQL |
-| 标识符：库表名大小写敏感、列名/别名不敏感且输出保留定义写法、反引号引用、建表列名大小写不敏感查重 | ✅ | M2 | MySQL `lower_case_table_names=0`；Doris/StarRocks |
+| 标识符：库表名大小写敏感、列名/别名不敏感且输出保留定义写法、反引号引用、建表列名大小写不敏感查重 | ✅ | M2 | MySQL `lower_case_table_names=0` |
 
 **Q-T18 写入门禁**：M2 在写入开始处用目标表的 `TableMeta` 调用现有 `ensure_phase0_write`。仅 `keys_type=DupKeys`、`primary_key` 为空且 `orientation=column` 可写。PK / UNIQUE / 非空 `primary_key` / `orientation=row` 使用现有阶段 1 措辞，`orientation=hybrid` 使用现有阶段 2 措辞。
 
@@ -294,8 +293,8 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 | 类别 | 清单（MVP v5 §7.1） | 期望 | 里程碑 | 对照 |
 | --- | --- | --- | --- | --- |
-| DataFusion 内置 | 全集 | ✅ 由上游 `.slt` 子集 + 自写用例覆盖 | M2 | DuckDB |
-| MySQL 兼容（第一批） | `ifnull`、`if`、`date_format`、`str_to_date`、`unix_timestamp`、`from_unixtime`、`curdate`/`now`、`datediff`、`date_add`/`date_sub`、`concat_ws`、`substring_index`、`database()`、`version()`、`connection_id()`、`last_insert_id()` | ✅ 每个函数至少覆盖：正常值、NULL 输入、边界值、非法参数、类型推导；与 Doris/StarRocks/MySQL 逐项对照 | M2（`connection_id()` 计入 M5） | Doris/StarRocks/MySQL |
+| DataFusion 内置 | 全集 | ✅ 由上游 `.slt` 子集 + 自写用例覆盖 | M2 | 独立参考引擎 |
+| MySQL 兼容（第一批） | `ifnull`、`if`、`date_format`、`str_to_date`、`unix_timestamp`、`from_unixtime`、`curdate`/`now`、`datediff`、`date_add`/`date_sub`、`concat_ws`、`substring_index`、`database()`、`version()`、`connection_id()`、`last_insert_id()` | ✅ 每个函数至少覆盖：正常值、NULL 输入、边界值、非法参数、类型推导；与 MySQL 逐项对照 | M2（`connection_id()` 计入 M5） | MySQL |
 | 清单外的 MySQL 函数 | — | 不承诺；报错信息清晰 | — | 清单维护在 `docs/reference/sql/functions.md`（取代 MVP 引用的 `docs/compat/functions.md`，见 G-11） |
 
 #### 2.10.5 数据类型
@@ -331,24 +330,24 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | Conflict、ResourceExhausted | 1105 / HY000（G-03，已决策） | 提交冲突重试用尽；超过 `max_files_per_table` | M4（存储触发）/ M5（经协议映射） |
 | Unique/PK 冲突（实现 Unique/PK **之后**） | **1062 / 23000**（已决） | 主键 / Unique 键冲突 | 阶段 1（不纳入阶段 0 准出） |
 
-#### 2.10.7 与 Doris / StarRocks 行为对照（重点项）
+#### 2.10.7 行为要点（重点项）
 
-| 行为 | Doris 4.1.5 | StarRocks 4.1.7 | Ferrolap 期望 | 对照方式 | 里程碑 |
-| --- | --- | --- | --- | --- | --- |
-| 建表 DDL 子集与 `SHOW CREATE TABLE` 输出 | 对照 | 对照 | 接受同一份 DDL；输出格式差异登记 | 结果对比工具 | M2 / M5 |
-| `DUPLICATE KEY` 省略时的默认排序键 | 对照 | 对照 | 未写任何 KEY 子句时按定义顺序取前 `min(3, 列数)` 列，不跳过非法类型，不补 `NOT NULL`（Q-T14） | 同上 | M2 |
-| `STRING` 作为键列 | 禁止 | `VARCHAR` 别名 | 禁止 | [兼容性差异清单](../reference/compatibility-differences.md) | M2 |
-| 非空库的 `DROP DATABASE` 未指定 `FORCE` | 删表并进入回收站 | 删表并进入回收站 | 拒绝，MVP 无 `RECOVER` | [兼容性差异清单](../reference/compatibility-differences.md) | M2 |
-| `BUCKETS` 省略、RANDOM 分布 | 对照 | 对照 | BUCKETS = CPU 核数 | 同上 | M2 |
-| Stream Load header 子集与响应字段（`TxnId`、`Label`、`Status`、`Message`、`NumberTotalRows`、`NumberLoadedRows`、`NumberFilteredRows`、`LoadBytes`、`LoadTimeMs`） | 对照 | 对照 | 字段名与语义一致 | curl 对照脚本 | M6 |
-| label 重复 | `Label Already Exists` | 对照 | `Label Already Exists` | 同上 | M6 |
-| `max_filter_ratio` 超限 | 对照 | 对照 | 整体失败，不可见 | 同上 | M6 |
-| `columns` header | 支持表达式 | 支持表达式 | **只做列名映射**；表达式被拒（已知差异） | 同上 | M6 |
-| 系统变量与探测语句返回值 | 对照 | 对照 | 客户端可用即可；数值差异登记 | 探测回放 | M5 / M7 |
-| 事务语句 | 对照 | 对照 | 接受但每条独立提交（已知差异） | `.slt` | M5 |
-| `information_schema.schemata/tables/columns` | 对照 | 对照 | 列集合满足 BI 探测 | 结果对比工具 | M7 |
-| 错误码 | 对照 | 对照 | 按 §2.10.6 | 结果对比工具 | M5 |
-| 默认端口 9030 / 8030 | 一致 | 一致 | 一致 | 集成 | M5 / M6 |
+| 行为 | Ferrolap 期望 | 对照方式 | 里程碑 |
+| --- | --- | --- | --- |
+| 建表 DDL 子集与 `SHOW CREATE TABLE` 输出 | 接受同一份 DDL；输出格式差异登记 | 结果对比工具 | M2 / M5 |
+| `DUPLICATE KEY` 省略时的默认排序键 | 未写任何 KEY 子句时按定义顺序取前 `min(3, 列数)` 列，不跳过非法类型，不补 `NOT NULL`（Q-T14） | 同上 | M2 |
+| `STRING` 作为键列 | 禁止 | [兼容性差异清单](../reference/compatibility-differences.md) | M2 |
+| 非空库的 `DROP DATABASE` 未指定 `FORCE` | 拒绝，MVP 无 `RECOVER` | [兼容性差异清单](../reference/compatibility-differences.md) | M2 |
+| `BUCKETS` 省略、RANDOM 分布 | BUCKETS = CPU 核数 | 同上 | M2 |
+| Stream Load header 子集与响应字段（`TxnId`、`Label`、`Status`、`Message`、`NumberTotalRows`、`NumberLoadedRows`、`NumberFilteredRows`、`LoadBytes`、`LoadTimeMs`） | 字段名与语义按上述列表 | curl 对照脚本 | M6 |
+| label 重复 | `Label Already Exists` | 同上 | M6 |
+| `max_filter_ratio` 超限 | 整体失败，不可见 | 同上 | M6 |
+| `columns` header | **只做列名映射**；表达式被拒（已知差异） | 同上 | M6 |
+| 系统变量与探测语句返回值 | 客户端可用即可；数值差异登记 | 探测回放 | M5 / M7 |
+| 事务语句 | 接受但每条独立提交（已知差异） | `.slt` | M5 |
+| `information_schema.schemata/tables/columns` | 列集合满足 BI 探测 | 结果对比工具 | M7 |
+| 错误码 | 按 §2.10.6 | 结果对比工具 | M5 |
+| 默认端口 9030 / 8030 | 默认 9030 / 8030 | 集成 | M5 / M6 |
 
 ### 2.11 功能覆盖矩阵
 
@@ -425,7 +424,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | E0 零费用路径（**当前默认**） | L1~L9、L12 等与 PR 门禁相同的检查；本地短时试跑（含校准 fuzz 时长） | 开发者 / 测试人员本地机器；或将来 **Wei 提供的**自托管 runner | 不产生 GitHub Actions 托管账单，不采购云主机。自托管 runner 只有 Wei 提供机器后才能用，本计划不自行开通云资源。workflow 可以先写，但不得挂到会计费的托管 runner 上 |
 | E1 GitHub 托管 runner（Linux x86_64） | 规划中的 PR Linux 全量、SF0.01 正确性冒烟（L1~L9、L12） | GitHub Actions 托管 | **不用于性能判定**（基准方案 §7.2）。用量估算见 `ci-cost-estimate.md`。**批准前禁用**，包括每个 PR 的 Linux 托管任务。Wei 另行提供机器或明确批准前不开 |
 | E2 macOS（arm64）托管 runner | 本地后端持久性（平台矩阵已采纳） | GitHub Actions macOS | 规划为每日任务，**不挂每个 PR**。单价高于 Linux，**批准前禁用** |
-| E3 Docker 服务容器 | MinIO；客户端矩阵（CLI 8.4 LTS/9.x、JDBC、PyMySQL、mysqlclient-python、Go）；DuckDB；Doris/StarRocks 单机镜像（行为对照） | 公共镜像，版本在 `benchmarks/versions.toml` 或测试专用版本清单中锁定 | 可在 E0（本地）使用。若放到会计费的托管 runner 上（尤其 Doris/StarRocks 较重），**批准前禁用** |
+| E3 Docker 服务容器 | MinIO；客户端矩阵（CLI 8.4 LTS/9.x、JDBC、PyMySQL、mysqlclient-python、Go）；MySQL 8.0 单机镜像（行为对照） | 公共镜像，版本在 `benchmarks/versions.toml` 或测试专用版本清单中锁定 | 可在 E0（本地）使用。若放到会计费的托管 runner 上，**批准前禁用** |
 | E4 回归专用固定机 | 性能回归、nightly 基准 | 基准方案 §4.1、§11 | **现在不采购、不开通**；须经 Wei 批准。规格与运维与发布工程师对齐 |
 | E5 标准对比机（按需） | 里程碑验收基准 | `c6a.4xlarge` + 500 GB gp2（基准方案） | 按需计费，**现在不采购、不开通**；启用前报项目经理转 Wei 审批 |
 | E6 测试经理本地环境 | 手工探索测试、DBeaver GUI 冒烟、用例评审 | — | 与 E0 共用本地机器时，手工结果与自动化结果分开记录 |
@@ -441,11 +440,11 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | 10GB 级 CSV | 运行时生成（tpchgen 或自写生成器） | ❌ | 缓存目录 |
 | TPC-H 派生 SF0.01/SF1/SF10/SF100 数据 | tpchgen 运行时生成 | ❌ | `$FERROLAP_BENCH_CACHE` |
 | TPC-H 派生查询文本、运行时生成的 `.slt` | apache/datafusion 固定 commit | ❌ | 同上 |
-| SSB 数据 / 查询 | tpchgen 转换（脚本入库）+ apache/doris 固定 commit 查询（G-08，已确认） | 脚本 ✅；数据与查询 ❌ | 报告注明不可与外部 SSB 数字直接比 |
-| ClickBench 数据 / DDL / 查询 | ClickBench 固定 commit、`datasets.clickhouse.com` | ❌（CC BY-NC-SA 4.0，零拷贝） | Ferrolap 方言 `hits` 建表语句按基准方案 D13 运行时转换，不入库 |
-| 参考结果（DuckDB/DataFusion/ClickHouse 计算） | 运行时计算 | ❌ | 缓存 |
+| SSB 数据 / 查询 | tpchgen 转换（脚本入库）+ 上游 Apache-2.0 仓库固定 commit 查询（G-08，已确认） | 脚本 ✅；数据与查询 ❌ | 报告注明不可与外部 SSB 数字直接比 |
+| ClickBench 数据 / DDL / 查询 | ClickBench 固定 commit、ClickBench 官方数据集地址 | ❌（CC BY-NC-SA 4.0，零拷贝） | Ferrolap 方言 `hits` 建表语句按基准方案 D13 运行时转换，不入库 |
+| 参考结果（独立参考引擎 / DataFusion 计算，ClickBench 上游参考结果） | 运行时计算 | ❌ | 缓存 |
 | DataFusion 上游 `.slt` 子集 | apache/datafusion（Apache-2.0） | ✅ 入库（保留来源与许可证头，带导入清单） | 排除基准相关文件 |
-| 自写建表语句（TPC-H/SSB 的 Ferrolap/Doris/StarRocks 版本） | 自写 | ✅ 入库 | 基准方案 D6 |
+| 自写建表语句（TPC-H/SSB 的 Ferrolap 版本） | 自写 | ✅ 入库 | 基准方案 D6 |
 | 探测语句清单 `tests/clients/probe_queries.md` | 测试经理整理（来源：客户端源码/抓包） | ✅ 入库 | 只含客户端发出的系统语句，不含基准查询 |
 
 ### 3.3 配置基线
@@ -463,7 +462,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | --- | --- | --- | --- |
 | **S1 致命** | 数据错误、数据丢失、违反一致性模型、崩溃后不可恢复、安全或许可证合规问题 | 查询结果错误（`wrong_result`）；已确认提交在崩溃后丢失；GC 删除被引用文件；label 与数据不一致；`ferrolapd` panic/崩溃；ClickBench/TPC 文本被提交进仓库；`files_allowed_dirs` 被绕过 | 立即处理；阻塞合入与里程碑准出 |
 | **S2 严重** | 主要功能不可用或无合理绕行 | 某个必测客户端无法连接；Stream Load 某 header 失效；性能门槛未达；内存随导入大小线性增长 | 当前里程碑内修复；阻塞里程碑准出 |
-| **S3 一般** | 功能可用但行为与设计/对照不符，有绕行 | 错误码映射不对；`SHOW` 输出与 Doris/StarRocks 不一致且未登记；错误信息不清晰 | 可延期，需在测试报告中列出 |
+| **S3 一般** | 功能可用但行为与设计/对照不符，有绕行 | 错误码映射不对；`SHOW` 输出与 MySQL 不一致且未登记；错误信息不清晰 | 可延期，需在测试报告中列出 |
 | **S4 轻微** | 文案、日志、文档、易用性 | 警告措辞；指标名称不规范 | 排期处理 |
 
 - 优先级（P0~P3）由缺陷管理工程师在分诊时结合影响面设定；**S1 默认 P0**。性能回归自动开出的 `perf-regression` issue 默认 S2，确认后调整。
@@ -541,7 +540,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   1. 仓库内自写 `.slt` 覆盖 DDL、INSERT、查询、函数、标识符、`Unsupported`，在 `MemEngine` 上**通过率 100%**。
   2. TPC-H 派生 22 条（SF0.01）由测试工具运行时获取并生成 `.slt`（缓存目录，不入库），**22/22 与参考结果一致**；单条 < 1s 仅记录（基准方案 §6.1 M2）。
   3. 大小写规则用例 100% 通过；§7.1 的 `Unsupported` 语法清单**逐条**返回 `Unsupported` 且错误信息注明计划阶段（9 类语法 + `UPDATE`/`DELETE`/`INSERT OVERWRITE`，100%）。`UNIQUE KEY` / `PRIMARY KEY` **不按本条「一律 Unsupported」验收**；其未实现写入报错见第 8 条。
-  4. 第一批 MySQL 兼容函数 15 组**每组至少 5 条用例**（正常 / NULL / 边界 / 非法参数 / 类型），与 Doris/StarRocks/MySQL 对照的差异全部归类。
+  4. 第一批 MySQL 兼容函数 15 组**每组至少 5 条用例**（正常 / NULL / 边界 / 非法参数 / 类型），与 MySQL 对照的差异全部归类。
   5. DataFusion 上游 `.slt` 子集：导入清单经测试经理评审；通过率基线建立，失败项全部登记（不要求 100%，但不得有未归类失败）。
   6. 许可证守卫在 M2 起生效（因运行时生成 TPC-H `.slt` 从本里程碑开始）：仓库中检出基准查询特征即失败。
   7. 会话层 `KILL QUERY` 能取消运行中查询；`SHOW PROCESSLIST` 在内嵌 / 会话 API 下列出会话与运行中查询（协议层验收在 M5）。
@@ -614,7 +613,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   3. MySQL 9.x CLI 实测结论记入 P5（通过 / 不通过 + 证据）；必须实测，不得预写结论。若不通过且需要提前做 `caching_sha2_password`，先回来单独授权；未授权前不得实现该路径，也不得打开 `tls`。
   4. 1000 个空闲连接时 RSS < 200MB（MVP v5 §9；基准方案 §6.1 M5②）。构建为 release，与将要发布的二进制一致（不开 tls）。分配器用生产二进制实际使用的分配器；当前仓库未见 jemalloc，不要为这次测量临时改分配器。指纹记录分配器、commit、`Cargo.lock` sha256。正式口径对齐基准方案标准对比机（E4/E5，`c6a.4xlarge` 级，Ubuntu 24.04）。机器未到位时，允许在记录完整指纹的 E0 本地先跑一版，标记为「已跑但非正式机型」，不能代替正式机型上的签收数字。「空闲」指已完成认证（P4 可用测试 backend 放行），无在途查询、无未消费结果流；不强制已选库。建立 1000 条连接后稳定数秒再采样。门禁用被测 `ferrolapd` 进程的 RSS，**不扣基线**；同时记录 0 连接基线 RSS 和增量，供诊断，不另设新的协议开销数字。完全测不了：记入验收记录为未跑。该项是 M5 硬门禁，正式签收前必须补跑或作有保留签收（对该项保留）。**不阻塞 P4–P8 合入**。
   5. 类型映射（§2.10.5）与错误码映射（§2.10.6）表格**每一行**至少一个经协议的用例，100% 通过（含 `Conflict`、`ResourceExhausted` → 1105 / HY000）。监听之前的启动失败（配置类 `InvalidArgument`、`[postgres] enabled=true`、非回环地址下任一账户空密码、读配置文件失败等）按进程退出码与诊断信息验收，不要求经协议；运行期非法参数（如空 label）经 MySQL 验证 1210 / HY000。JSON / `CHAR(n)` / `VARCHAR(n)` 须在类型表验收前把 `LogicalType` 传到编码器（Arrow 字段元数据，例如 `ferrolap.logical_type`）。
-  6. 性能（基准方案 §6.1 M5）：经协议 SF1 22/22；协议开销（MySQL vs embedded 热几何平均差）≤ 10%；首次计算 R(Doris)、R(StarRocks)，仅记录。
+  6. 性能（基准方案 §6.1 M5）：经协议 SF1 22/22；协议开销（MySQL vs embedded 热几何平均差）≤ 10%。
   7. 协议层：经 MySQL 协议执行 `KILL QUERY` 能取消运行中查询；`SHOW PROCESSLIST` **语义**与会话层一致（空闲 / 运行中可见），但经协议的结果应是 MySQL 的 8 列（`Id, User, Host, db, Command, Time, State, Info`），列名、列数、空值显示不要按进程内 `.slt` 的 6 列会话层形状对齐。
   8. 拒绝启动（装配后验收）：`[postgres] enabled=true` 拒绝启动并给出明确错误；任一账户（含缺省的隐式 root）空密码且监听非回环时拒绝启动；宽限期检查不通过也拒绝启动。
 - **用例设计思路**：
@@ -634,9 +633,9 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   2. begin 阶段发现 label 重复时返回 `Label Already Exists`，`ExistingJobStatus` 对 PREPARE 为 `RUNNING`、对 VISIBLE 为 `FINISHED`。同一 label 并发提交时**恰好一个成功**，数据只出现一次。提交期 `LabelTaken` 的 `ExistingJobStatus` 验收待架构师和接入确定（接入设计 §5.3、§16.5）。
   3. 导入 10GB CSV 时 RSS 不随文件大小线性增长（1GB / 5GB / 10GB 三档峰值 RSS 斜率接近 0），峰值 ≤ 4 GiB（基准方案 §6.1 M6②）。
   4. 可导入 TPC-H 派生 SF10，**行数 100% 一致**。
-  5. Stream Load header 子集（`label`、`format`、`column_separator`、`row_delimiter`、`columns`、`skip_header`、`strip_outer_array`、`max_filter_ratio`、`timeout`）**每个 header 至少 3 条用例**（正常 / 边界 / 非法），响应字段与 Doris/StarRocks 对照差异全部归类。
+  5. Stream Load header 子集（`label`、`format`、`column_separator`、`row_delimiter`、`columns`、`skip_header`、`strip_outer_array`、`max_filter_ratio`、`timeout`）**每个 header 至少 3 条用例**（正常 / 边界 / 非法），响应字段与上文所列字段的差异全部归类。
   6. 导入中途 kill：重启后数据不可见、label 未被占用（可重试成功），孤儿文件被 GC。
-  7. 性能（基准方案 §6.1 M6）：Stream Load 速度 ≥ 0.5 × Doris、≥ 0.5 × StarRocks；存储总量 ≤ 1.5 × 各自；SSB 转换脚本就绪（口径见 G-08）。
+  7. 性能（基准方案 §6.1 M6）：记录 Stream Load 速度与存储总量并建立基线；SSB 转换脚本就绪（口径见 G-08）。
   8. 数据 Compaction 准出（G-01，按原预备追加项计入）：开启后连续 1 万次单行 Stream Load 不触发 `max_files_per_table`；关闭时行为与 M4 相同；手动触发（`ADMIN COMPACT` / HTTP）与导入、查询并发时结果正确；Compaction 任务登记为进行中事务（P11）。
 - **用例设计思路**：
   - 等价类：CSV / JSON（对象数组 + `strip_outer_array`、逐行 JSON）；分隔符为多字符 / 特殊字符 / 与数据冲突；`skip_header` 0/1/大于行数。
@@ -669,8 +668,8 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 - **范围**：`benchmarks/` 脚本（ClickBench 运行时下载）、每日性能回归、部署文档、v0.1.0 发布说明。
 - **专项验收标准**：
-  1. TPC-H 派生 SF10、SSB SF10、ClickBench 43 条**全部正确**并产出基线（MVP v5 §9）。三套基准的查询和数据均运行时获取、不入库（G-09）。SSB 报告必须注明：数据来自 tpchgen 转换、查询来自 Doris 固定 commit，**不可与外部 SSB 数字直接比较**（G-08）。
-  2. 性能门槛（基准方案 §6.1 M8）：TPC-H SF10 热 R(Doris) ≤ 2.0 且热 R(StarRocks) ≤ 2.0，冷 R 各自 ≤ 3.0；ClickBench 热 R 各自 ≤ 2.0、冷 ≤ 3.0；SSB SF10 热 R 各自 ≤ 2.0；单条查询相对任一对比对象不超过 10 倍；SF100 探索性一次，通过率 ≥ 20/22（仅记录数字）。
+  1. TPC-H 派生 SF10、SSB SF10、ClickBench 43 条**全部正确**并产出基线（MVP v5 §9）。三套基准的查询和数据均运行时获取、不入库（G-09）。SSB 报告必须注明：数据来自 tpchgen 转换、查询来自上游 Apache-2.0 仓库固定 commit，**不可与外部 SSB 数字直接比较**（G-08）。
+  2. 性能门槛（基准方案 §6.1 M8）：相对性能门槛在 M4 复评时另定；SF100 探索性一次，通过率 ≥ 20/22（仅记录数字）。
   3. 性能回归任务连续 7 天稳定，A/A 测试 CV ≤ 5%。
   4. 发布准出（§4.3）全部满足；全客户端矩阵、故障注入大规模任务、MinIO 每日任务在**获批启用后**各连续 7 天全绿。这些每日任务批准前禁用，不提前开启；审批时间可能影响本里程碑窗口。
   5. 许可证守卫：仓库、发布包、镜像中**零**第三方基准查询文本 / 数据（扫描通过）。
@@ -707,7 +706,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | 角色 | 负责 | 交付物 |
 | --- | --- | --- |
 | **测试经理**（本文作者） | 测试策略与本计划；用例设计（L2~L9、L13 的用例清单与断言）；兼容性 / 功能覆盖矩阵维护；里程碑验收标准与准入准出判定；探测语句清单起草（M5 前，交协议与工程基础工程师评审）；已知差异清单评审；缺陷分级口径；里程碑与发布测试报告；DBeaver 等 GUI 手工冒烟；CI 费用估算（先报项目经理） | 本文；用例清单（按 §4.2 ID）；`tests/clients/probe_queries.md` 初稿；`docs/test/` 下的追溯表；里程碑测试报告；`ci-cost-estimate.md` |
-| **测试开发工程师** | 自动化实现：sqllogictest 框架与双跑法驱动（`ferrolap-testkit` 的 `AsyncDB`）、TPC-H 派生 `.slt` 运行时生成器、上游 `.slt` 导入与清单、结果对比工具（DuckDB / Doris / StarRocks）、存储一致性套件框架与 proptest 生成器、故障注入框架（fail point + kill + 重启编排）、MinIO 集成、客户端矩阵容器与冒烟脚本（含 CLI 8.4 LTS、mysqlclient-python）、Stream Load 测试工具、可注入时钟、许可证守卫与依赖方向检查脚本的负向 fixture、配置拒绝启动用例、Manifest 合并 / 元数据缓存 / Compaction 验收套件、HSAP 阶段 0 验收夹具（I-17）、`cargo fuzz` 目标（批准前禁用）、CI workflow 集成与结果汇总 | 测试框架代码、CI workflow、结果汇总（JUnit XML / JSON） |
+| **测试开发工程师** | 自动化实现：sqllogictest 框架与双跑法驱动（`ferrolap-testkit` 的 `AsyncDB`）、TPC-H 派生 `.slt` 运行时生成器、上游 `.slt` 导入与清单、结果对比工具（独立参考引擎 / DataFusion / MySQL 8.0）、存储一致性套件框架与 proptest 生成器、故障注入框架（fail point + kill + 重启编排）、MinIO 集成、客户端矩阵容器与冒烟脚本（含 CLI 8.4 LTS、mysqlclient-python）、Stream Load 测试工具、可注入时钟、许可证守卫与依赖方向检查脚本的负向 fixture、配置拒绝启动用例、Manifest 合并 / 元数据缓存 / Compaction 验收套件、HSAP 阶段 0 验收夹具（I-17）、`cargo fuzz` 目标（批准前禁用）、CI workflow 集成与结果汇总 | 测试框架代码、CI workflow、结果汇总（JUnit XML / JSON） |
 | **协议与工程基础工程师** | 评审探测语句清单；协议与 CI 基础设施协作 | 对 `tests/clients/probe_queries.md` 的评审结论 |
 | **技术文档工程师** | 确定函数清单路径（取代 MVP 引用的 `docs/compat/functions.md`） | 函数清单的文档路径与初稿位置 |
 | **模块开发者** | 单元测试；为故障注入预留 fail point；为可测性暴露必要的内部钩子 | 单元测试、fail point |
@@ -732,7 +731,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | `nightly-macos-persist` | 每日（macOS） | macOS 持久性（fsync 等价验证、存储一致性子集） | 失败开 issue | 测开 | **批准前禁用**；不要挂到每个 PR |
 | `ci-windows-unit` | 待审批后定（每 PR 或每日） | Windows 只编译 + 单元 | 待审批 | 测开 | **批准前禁用**（托管 runner 计费，见费用估算） |
 | `nightly-clients` | 每日 | 全客户端矩阵（CLI 8.4 LTS / 9.x、JDBC 9.x、PyMySQL、mysqlclient-python、Go、DBeaver 回放） | 失败开 issue | 测开 | **批准前禁用**（托管）；本地可行时不产生账单 |
-| `nightly-diff` | 每日 | 与 DuckDB / Doris / StarRocks 结果对比（Doris/StarRocks 容器） | 失败开 issue | 测开 | **批准前禁用**（托管）；本地可行时不产生账单 |
+| `nightly-diff` | 每日 | 与独立参考引擎 / MySQL 8.0 结果对比（MySQL 容器） | 失败开 issue | 测开 | **批准前禁用**（托管）；本地可行时不产生账单 |
 | `nightly-load` | 每日（M6 起） | 10GB 级导入、RSS 曲线 | 失败开 issue | 测开 | **批准前禁用** |
 | `nightly-fuzz` | 每日（Linux 短时） | `cargo fuzz`：MySQL 包解析、SQL 解析、Stream Load 解码（M6 起含后者） | 失败开 issue | 测开 | **批准前禁用**（托管）；允许在 E0 本地短时试跑以校准时长，不开启计费任务 |
 | `bench-nightly` / `bench-weekly` / `bench-release` / `bench-bisect` | 见基准方案 | 见基准方案；固定机科目由基准工程师另报 | 见基准方案 | 基准 | 花钱的资源另报且须 Wei 批准；不在未批准的托管 runner 上开大规模基准；现在不采购固定机 |
@@ -749,8 +748,8 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | --- | --- | --- | --- | --- |
 | I-01 | `.slt` 目录结构、命名、文件头元数据（设计出处、用例 ID） | 约定草案（§2.4）；含 `KILL QUERY` / `SHOW PROCESSLIST`、`information_schema`（M2 ◐ / M7）、Compaction 相关 `.slt` 的目录归属 | 驱动按目录 / 标签筛选运行 | 是否用 sqllogictest 的 `include` / 标签机制区分“PR / 每日 / 仅进程内” |
 | I-02 | 双跑法驱动 | 哪些用例允许只跑一种模式（如依赖协议特有行为）；M5 起协议层 `KILL QUERY` 必须两种入口都能测 | `AsyncDB` 两个实现 + 结果一致性比较 | 协议模式下 `rowsort`、浮点格式化、DECIMAL 文本是否与进程内一致；类型标注（`query ITR`）如何映射 |
-| I-03 | 基准派生 `.slt` 运行时生成器（TPC-H / SSB / ClickBench 均运行时获取） | 查询编号清单、比对规则（§2.5）；SSB 报告须带“不可与外部 SSB 数字直接比”的声明字段 | 从固定 commit 获取文本 → 生成 `.slt` → 参考结果（DuckDB + DataFusion）→ 缓存；SSB 走 tpchgen 转换 + Doris 固定 commit 查询 | 生成器放在 `ferrolap-testkit` 还是 `benchmarks/`；与基准工程师共用同一获取逻辑与 `versions.toml` |
-| I-04 | 结果对比工具 | 对比语料、差异分类规则、已知差异清单格式 | 多系统执行、结果 / 列元数据 / 错误码比较、差异报告 | 输出格式（JSON + Markdown）；Doris/StarRocks 容器启动时长与资源（该每日任务**批准前禁用**）；浮点 / DECIMAL / 时间格式规范化 |
+| I-03 | 基准派生 `.slt` 运行时生成器（TPC-H / SSB / ClickBench 均运行时获取） | 查询编号清单、比对规则（§2.5）；SSB 报告须带“不可与外部 SSB 数字直接比”的声明字段 | 从固定 commit 获取文本 → 生成 `.slt` → 参考结果（独立参考引擎 + DataFusion）→ 缓存；SSB 走 tpchgen 转换 + 上游 Apache-2.0 仓库固定 commit 查询 | 生成器放在 `ferrolap-testkit` 还是 `benchmarks/`；与基准工程师共用同一获取逻辑与 `versions.toml` |
+| I-04 | 结果对比工具 | 对比语料、差异分类规则、已知差异清单格式 | 多系统执行、结果 / 列元数据 / 错误码比较、差异报告 | 输出格式（JSON + Markdown）；MySQL 容器启动时长与资源（该每日任务**批准前禁用**）；浮点 / DECIMAL / 时间格式规范化 |
 | I-05 | 存储一致性套件框架（含已决策的存储语义） | 属性清单与断言（§2.7）；临时文件按 `<名>#<n>` 后缀；`write_batch` + `Expect` 一次原子批次；GC 两道保护；P10 / P11；Manifest 合并与元数据缓存的属性 | 参数化跑在 MemEngine / memory / local / s3 上的框架、proptest 策略、失败种子落盘 | 套件放在 `storage-api` 的 `testing` 模块还是 `ferrolap-testkit`；与存储负责人谁写属性实现 |
 | I-06 | 故障注入框架与平台持久性 | 注入点清单（§2.7）、每点的期望结果；Linux 全量在 E0 / 获批后的门禁执行，macOS 每日持久性 | fail point 宏与命名规范、kill + 重启编排、Linux `strace` 与 macOS 等价验证脚本 | fail point 库选型（如 `fail` crate）与 feature 名；是否在 release 构建中完全剔除；macOS 上 `strace` 的等价手段（`dtruss` 需 SIP 配置）。macOS 托管 job **批准前禁用** |
 | I-07 | 可注入时钟 / 时间推进 / 启动检查 | 需要时间推进的用例（label 3 天、快照保留 24h、宽限期 1h、`txn_timeout` / `stream_load_max_timeout` 30m）；宽限期必须大于最长超时的启动检查用例 | `Clock` trait 或测试配置缩短参数；启动检查失败时的拒绝启动夹具（与 I-15 衔接） | 是否需要开发在 `ferrolap-common` 引入 `Clock` 抽象（需与架构师确认）；v3 须先恢复超时配置（DEP-02） |
@@ -776,7 +775,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 - 基准的**正确性**部分（参考结果、比对规则）与 L4 结果对比工具共用规则（§2.5），由两方共同维护一份比对规则说明，避免口径分叉。
 - TPC-H 派生查询获取逻辑、`versions.toml`、`$FERROLAP_BENCH_CACHE` 由基准工程师主导，测开的 `.slt` 生成器复用（I-03）。
-- 里程碑测试报告引用基准结果的 `run_id` 与汇总（R(Doris)、R(StarRocks)、通过率）；性能门槛未达按 S2 处理。
+- 里程碑测试报告引用基准结果的 `run_id` 与汇总（R、通过率）；性能门槛未达按 S2 处理。
 - 回归固定机、标准对比机、对象存储结果库等**花钱的资源由基准工程师按基准方案申请，经项目经理转 Wei 批准后方可采购或开通**；现在不采购、不开通。本计划不新增采购。
 
 ---
@@ -796,7 +795,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | G-05 / Q-T04 | 性能回归阈值口径不一致 | 以基准方案 **D8** 为准（10% 告警 / 15% 失败 / 几何平均 5%，M4 起阻塞） |
 | G-06 | 临时文件命名 | 使用 object_store 的 `<名>#<n>` 后缀 |
 | G-07 / Q-T02 | GC 保护与超时配置 | **两道保护并存**。保留 `txn_timeout`、`stream_load_max_timeout`（均 30m）及启动检查（宽限期必须大于最长超时，否则拒绝启动）；GC 同时不删除晚于进行中事务最早开始时间的文件。P10：启动时把残留进行中事务标为 Aborted（存储 r3.15：`PREPARE` → `ABORTED`，`PREPARED` 保留），事务加超时。P11：合并任务必须登记为进行中事务。v3 删掉超时配置是回退，须在入库前恢复（§6.4 DEP-02，已请架构师处理） |
-| G-08 / Q-T03 | SSB 数据与查询来源 | 确认 SSB = tpchgen 数据转换 + Doris 固定 commit 查询；报告注明不可与外部 SSB 数字直接比 |
+| G-08 / Q-T03 | SSB 数据与查询来源 | 确认 SSB = tpchgen 数据转换 + 上游 Apache-2.0 仓库固定 commit 查询；报告注明不可与外部 SSB 数字直接比 |
 | G-09 | 是否只有 ClickBench 运行时获取 | 三套基准（TPC-H、SSB、ClickBench）的查询和数据都运行时获取，不入库 |
 | G-10 | 基准方案与存储设计的上游引用 | 已关闭。当时的现行稿为存储 r3.13 与基准 v4.1，已随本批入库（当前引用已是存储 r3.15）。不再作为开放缺口 |
 | G-11 / Q-T08 | 探测清单与函数清单缺失 | 探测清单由测试经理 **M5 前起草**，协议与工程基础工程师评审（草案已写在 `tests/clients/probe_queries.md`，2026-11-27 确认可按现口径落地，YAML 保持 draft）。函数清单路径由技术文档工程师定 |
@@ -818,14 +817,14 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | # | 风险 | 影响 | 缓解 |
 | --- | --- | --- | --- |
 | R-01 | v3 工作副本曾有必须恢复的回退（DEP-01、DEP-02） | 若误按未恢复的 v3 草稿验收，会重新引入许可证风险或丢掉超时保护 | 验收以本计划与 glossary / 存储设计 / 基准方案 D8 为准；对照草案 v5 检查 §6.4 |
-| R-02 | DuckDB 与 DataFusion 同时出错，或 Doris/StarRocks 行为本身不一致 | 误判正确性 / 兼容性 | 双引擎交叉核对；`reference_disputed` 人工裁决；行为对照以 MySQL 8.0 为第三参照 |
+| R-02 | 两个参考引擎同时出错 | 误判正确性 / 兼容性 | 双引擎交叉核对；`reference_disputed` 人工裁决；行为对照以 MySQL 8.0 为参照 |
 | R-03 | 故障注入用例不稳定（时序相关、flaky） | 门禁误报，团队对测试失去信任 | 确定性 fail point 优先于随机 kill；失败保存种子可重放；flaky 用例隔离区 + 7 天内修复规则 |
 | R-04 | 许可证污染：运行时生成的 `.slt`、对比报告、缺陷描述中混入基准查询文本 | 合规风险 | 缓存目录 `.gitignore`；许可证守卫覆盖仓库与 CI 构件；缺陷模板禁止粘贴查询文本；跟踪 G-15 |
 | R-05 | MySQL 9.x 客户端可能仅靠 AuthSwitch 连不上（P5）。`CLIENT_DEPRECATE_EOF` 的产品悬念已关闭（总是开启）；AuthSwitch 产品选择已定，连通性实测并入 P5 | M5 客户端验收受阻 | 于 E0 本地 + E3 公共镜像尽早做 CLI 9.x / libmysqlclient 系实测，不得预写结论，也不得为此打开会花钱的托管 CI。结论写入 P5 / M5 验收记录 / `user-guide/connect.md` |
 | R-06 | 测试依赖开发预留可测性钩子（fail point、可注入时钟） | 故障注入与时间相关用例无法自动化 | M1 前与架构师 / 开发对齐 I-06、I-07 |
-| R-07 | Doris/StarRocks 容器启动慢、资源占用大；标准私有 runner 磁盘可能不够 | 每日对照任务失败但仍计费 | 批准前先做可行性核验；必要时使用 larger runner / 自托管 / 固定机（均须报批） |
+| R-07 | 对照容器启动慢、资源占用大；标准私有 runner 磁盘可能不够 | 每日对照任务失败但仍计费 | 批准前先做可行性核验；必要时使用 larger runner / 自托管 / 固定机（均须报批） |
 | R-08 | 回归固定机 M4 前才申请（基准方案 D4） | M4 PR 冒烟阻塞门禁可能延后 | 由基准工程师在 M3 期间与运维对齐 |
-| R-09 | **费用**：私有仓库 GitHub Actions 分钟数（包括每个 PR 的 Linux 托管 runner，以及 macOS、每日大规模故障注入、Doris/StarRocks 容器、10GB 导入、cargo fuzz）可能超出包含计算量或产生账单 | 产生未经批准的费用 | **先走完全不花钱的方案**（E0）。在 Wei 另行提供机器或明确批准之前，不要开启任何可能产生费用的 GitHub Actions（含 PR Linux），不要采购或开通云资源，不得打开会超额计费的预算。任何可能产生费用的 CI / 云资源都先报项目经理。估算见 `ci-cost-estimate.md` |
+| R-09 | **费用**：私有仓库 GitHub Actions 分钟数（包括每个 PR 的 Linux 托管 runner，以及 macOS、每日大规模故障注入、对照容器、10GB 导入、cargo fuzz）可能超出包含计算量或产生账单 | 产生未经批准的费用 | **先走完全不花钱的方案**（E0）。在 Wei 另行提供机器或明确批准之前，不要开启任何可能产生费用的 GitHub Actions（含 PR Linux），不要采购或开通云资源，不得打开会超额计费的预算。任何可能产生费用的 CI / 云资源都先报项目经理。估算见 `ci-cost-estimate.md` |
 | R-10 | 测试开发人力与 2~3 名 Rust 工程师、12~16 周的节奏（v2 §9）不匹配 | 自动化落后于功能 | 按 §2.11 优先级先做 L3、L6、L7；客户端全矩阵与差异对比可滞后一个里程碑，但不晚于 M7 |
 | R-11 | 阶段 0 无 CBO 统计，多表 JOIN 的 R 偏大 | M8 性能门槛未达 | 基准方案 M4 复评门槛；default / tuned 分开报告 |
 | R-12 | M4 / M8 部分准出依赖每日大规模任务或托管 PR 门禁连续通过，但计费任务须审批后才能开 | 里程碑窗口被审批时间拖住 | 当前用 E0 执行已能跑的检查；批准前不把「托管任务未跑」判为测试失败，但也不降低最终准出条数；需要时由项目经理调整窗口 |
@@ -854,5 +853,5 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | DEP-02（G-07） | v3 删掉 `txn_timeout`、`stream_load_max_timeout` 与启动检查是回退，须在 v3 入库前恢复（均为 30m；宽限期必须大于最长超时，否则拒绝启动） | **v3 入库阻塞项**（与 G-15 同类，但是超时恢复） | 已请架构师处理；本计划已按“两道保护并存”写验收，等待设计文档恢复 |
 | DEP-03（G-10） | 基准方案与存储设计的引用复核 | 已关闭：当时的现行稿为存储 r3.13 与基准 v4.1（当前引用已是 r3.15） | 本批文档已入库 |
 | DEP-04（G-11） | 函数清单路径尚未给出 | 已分工，路径待技术文档工程师指定 | 不影响探测清单由测试经理起草 |
-| DEP-05 | 全部可能产生费用的 GitHub Actions（**包括每个 PR 的 Linux 托管 runner**）、macOS / Windows 托管 runner、每日大规模任务、Doris/StarRocks 容器、10GB 导入、`cargo fuzz`，以及云资源采购或开通 | 先走完全不花钱的方案（E0）。估算已报；在 Wei 另行提供机器或明确批准之前一项都不开；不得打开会超额计费的预算 | 估算见 `ci-cost-estimate.md`；启用口径已改为全部待批 |
+| DEP-05 | 全部可能产生费用的 GitHub Actions（**包括每个 PR 的 Linux 托管 runner**）、macOS / Windows 托管 runner、每日大规模任务、对照容器、10GB 导入、`cargo fuzz`，以及云资源采购或开通 | 先走完全不花钱的方案（E0）。估算已报；在 Wei 另行提供机器或明确批准之前一项都不开；不得打开会超额计费的预算 | 估算见 `ci-cost-estimate.md`；启用口径已改为全部待批 |
 | DEP-06 | 阶段 0 HSAP 验收的正式里程碑映射 | **已关闭：已落地的映射记录。** 架构师已给出正式映射（项目经理 2026-11-13 转达），见 §1.5：接口可测 **M1**（storage-api + MemEngine 替身契约测试）；用户可见「未实现 PK/UNIQUE 表写入必须报错」**M2**（SQL / 写入开始处）；catalog 字段耐久持久化 **M3**（redb，重启后仍在；内存字段 M1 可读写）；**M4** 在列存生产路径回归 M2 报错与 M3 持久化。阶段 0 最迟在收口前必须同时满足这几条。**D2 是 HSAP 产品决策编号，不是里程碑**；本条不挂在 D2 上，也不再把 D2 当作里程碑编号 | 映射已写入 §1.5、§2.10、§2.11、§4.3、§4.4 M1–M4 与 I-17；不再作为开放依赖 |

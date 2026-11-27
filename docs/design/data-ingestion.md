@@ -15,7 +15,7 @@
 | **r3** | **2026-11-13 21:20** | 按存储设计 **r3**（`docs/design/storage-layer.md`，2026-11-13 21:10 UTC+8）对齐。第 4 节改为已对齐结论；S1–S12 移入已定。label 改回 begin 时预占；`PendingCommit` 去掉 `label` 字段。当时部分条目（TxnManager 归属、内存名、VARCHAR 计长、TRUNCATE）仍待确认 |
 | **r4** | **2026-11-13 21:20** | 写入架构师 2026-11-13 对 v3 合入、编号、CommitExtras、label 预占、TxnManager 归属（转达项目经理已拍板）、VARCHAR、内存三层、依赖方向、TRUNCATE 必须失败、2PC 阶段 1 的确认 |
 | **r5** | **2026-11-13 23:18** | 收口积压对齐并叠加已定结论。① 存储接口以 **r3.7** 为准（不再把 r3.3 / r3.4 当现行版）：S10 用 `TableHead.data_epoch`，导入中途 TRUNCATE 返回 Conflict、不进表头重试、不 rebase；DROP 仍为 TableNotFound。② 内存口径已与 r3.7 对齐：`storage.load_memory_quota=512MB`（请求头 `load_mem_limit` 可覆盖）、单次 `load_memory_limit=10%`、用户导入合计 `load_memory_global_limit=30%`（Stream Load / INSERT / 以后的 COPY / Routine Load，不含 Compaction）、维护 `maintenance_memory_limit=15%`、非查询硬顶 `non_query_memory_limit=40%`。30% 内同步导入优先，让路顺序为维护 → Routine Load → 同步导入。③ Routine Load **保持阶段 1**（与 FILES 读 S3、Stream Load 2PC 一起）；COPY INTO / Stage 在阶段 2。架构师曾建议改到阶段 2，现已收回，删除「待项目经理确认是否改阶段」的分歧表述。④ 写入元数据工程师对 M1–M7 的答复与接入侧值格式 / `TxnRecord.ext` 草案（§4.6）。⑤ 超时上限 30 分钟与 label 保留期 3 天分开写清。⑥ `PendingCommit` 无 `label`、增 `expected_data_epoch`。⑦ VARCHAR 按 utf8mb4 字符计长；TxnManager 归 `ferrolap-catalog`；`ferrolap-load` 可依赖 datafusion、禁止依赖 `ferrolap-query` |
-| **r6** | **2026-11-13 23:26** | 写入项目经理 2026-11-13 23:20 直接拍板的条目，并与存储现行 **r3.10** 对齐（r5 当时以 r3.7 为准；r3.8 写入 HSAP 排期，r3.9 关闭唯一索引根与 `PkIndexV0`，r3.10 将阶段 1 `UNIQUE KEY` 映射到同一套主键实现。导入提交接口与内存规则相对 r3.7 无变化，只改现行引用）。① P-13：`TxnManager` 归 `ferrolap-catalog`、由元数据工程师负责，项目经理直接确认，删除「架构师转达、待复核」。② P-2：阶段 1 不另做异步批量作业 / Broker Load 式队列，对象存储批量导入即同步 `INSERT ... SELECT FROM FILES()`；服务端攒批仍在阶段 1，但不是异步作业 API。③ P-5：`FILES()` 从 MVP 起支持 JSON/NDJSON；Stream Load 不做 Parquet。④ P-9：M6 性能门槛先不采纳为已定指标，继续标「提议、待确认」。⑤ P-10 / A-10：阶段 1 以 StarRocks 事务接口为准；Doris `two_phase_commit` 能做成同一套 TxnManager 薄封装则同期做，否则先做完 StarRocks 再报告；`prepared_deadline` 为 prepare 时刻加剩余 `txn_timeout`，且不超过从 begin 起算的 30m；超时 PREPARED 由 `reap_expired` 回滚。⑥ P-11：MVP 只做列名映射，表达式与 `where` 放阶段 1。⑦ P-12：Iceberg 增量导入不进阶段 0/1/2 必达范围。⑧ U1/U2/U3/U7/U9 已定。⑨ A-11：架构师 2026-11-13 拍板、项目经理转达（`max_concurrent_loads` 在 `[server]`，默认 16 等，见 §1.9）。⑩ 拟提交路径 `docs/design/data-ingestion.md`（本文不自行提交或开 PR）。存储 HSAP 为必做，导入侧不预先发明 UPSERT/DELETE API |
+| **r6** | **2026-11-13 23:26** | 写入项目经理 2026-11-13 23:20 直接拍板的条目，并与存储现行 **r3.10** 对齐（r5 当时以 r3.7 为准；r3.8 写入 HSAP 排期，r3.9 关闭唯一索引根与 `PkIndexV0`，r3.10 将阶段 1 `UNIQUE KEY` 映射到同一套主键实现。导入提交接口与内存规则相对 r3.7 无变化，只改现行引用）。① P-13：`TxnManager` 归 `ferrolap-catalog`、由元数据工程师负责，项目经理直接确认，删除「架构师转达、待复核」。② P-2：阶段 1 不另做异步批量作业 / Broker Load 式队列，对象存储批量导入即同步 `INSERT ... SELECT FROM FILES()`；服务端攒批仍在阶段 1，但不是异步作业 API。③ P-5：`FILES()` 从 MVP 起支持 JSON/NDJSON；Stream Load 不做 Parquet。④ P-9：M6 性能门槛先不采纳为已定指标，继续标「提议、待确认」。⑤ P-10 / A-10：阶段 1 以 `/api/transaction/{begin,load,prepare,commit,rollback}` 事务接口为准；`two_phase_commit` header 形式若能做成同一套 TxnManager 薄封装则同期做，否则先做完事务接口再报告；`prepared_deadline` 为 prepare 时刻加剩余 `txn_timeout`，且不超过从 begin 起算的 30m；超时 PREPARED 由 `reap_expired` 回滚。⑥ P-11：MVP 只做列名映射，表达式与 `where` 放阶段 1。⑦ P-12：Iceberg 增量导入不进阶段 0/1/2 必达范围。⑧ U1/U2/U3/U7/U9 已定。⑨ A-11：架构师 2026-11-13 拍板、项目经理转达（`max_concurrent_loads` 在 `[server]`，默认 16 等，见 §1.9）。⑩ 拟提交路径 `docs/design/data-ingestion.md`（本文不自行提交或开 PR）。存储 HSAP 为必做，导入侧不预先发明 UPSERT/DELETE API |
 | **r6.1** | **2026-11-13 23:31** | 依据改为总体方案**草案 v5**（`docs/design/phase1-standalone-mvp.md`，已核对状态行为 v5）；不再把仓库 main 上的 MVP v2 当权威，去掉【v3 草稿】及「正在合并 v3 / 工作稿可能落后」。文中「MVP §x」改指 v5 对应章节（章节号相对 v2/v3 未变）。存储现行引用改为 **r3.11**（r6 当时为 r3.10；r3.11 补充 TableSummary / ADMIN COMPACT / `prepared_deadline`、Unique 冲突 1062 / 23000 与点查可见性，导入提交接口与内存规则无变化）。Unique/PK 导入通道已定：不必另发明 HTTP API；阶段 0 对 Unique/PK 表的 Stream Load / INSERT / FILES 写入报 `Unsupported`；阶段 1 走与 SQL 相同的全行按键 UPSERT（冲突 1062 / 23000） |
 | **r6.2** | **2026-11-20 16:57**（随 PR #7 合入 main） | 按架构师决策 A（元数据 r2.6、存储 r3.13）：§4.6.2 值的外层约定由「1 字节格式版本 + protobuf（prost）」改为紧凑 JSON + `format_version` 首字段；`LabelRecord` 为 `{ format_version, txn_id }`；§4.6.3 的 `LoadTxnExt` 与接入自有 `l/*`、`c/stage/` 值同样改用该约定；正文存储引用统一为 r3.13。r6.1 及以前的修订记录保持原样 |
 | **r6.3** | **2026-11-20 17:35** | 按数据接入、代码评审对 PR #7 的复核意见和架构师 M1 待决项结论做文字对齐：`CopyRecord` 的注释移出代码格式；`LoadTxnExt` 的适用类型补上 INSERT；`max_filter_ratio` 由整数千分比改为整数 ppm 并写明取整与比较规则（§4.6.2、§4.6.3、§8.3）；元数据引用改为 r2.7、存储引用改为 r3.14（建表顺序、`DataFileEntry.bucket_scheme_version`、`ScanRequest` 去掉 `snapshot`）。无线格式变更：接入自有 `l/*`、`c/stage/` 值尚未实现，`max_filter_ratio` 由千分比改为 ppm 只是对草案字段的修正，不涉及已冻结的 v1 值（`TableHead` / `TxnRecord` / `LabelRecord`） |
@@ -28,7 +28,7 @@
 ### 0.1 依据
 
 - **总体方案（权威）**：草案 **v5**：`docs/design/phase1-standalone-mvp.md`。文中「MVP §x」均指该 v5 的对应章节（章节编号相对 v2/v3 未变）。v5 以已合入的 main（`4a2d2bb`）为基准，合入 v3 及此后已确认的全部改动。
-- **对比文档**：`docs/architecture/olap-architecture-comparison.md`（下称对比文档）。总体方案依据是草案 v5，不是 `4a2d2bb` 上的 MVP v2。
+- **架构决策文档**：`docs/architecture/architecture-decisions.md`（下称架构决策文档）。总体方案依据是草案 v5，不是 `4a2d2bb` 上的 MVP v2。
 - **存储设计 r3.15**【存储接口以它为准；现行版本】：`docs/design/storage-layer.md`（草案 **r3.15**）。S1–S12、提交流程、`data_epoch`、内存配置名、Routine Load 阶段与内存归属以 r3.15 对应章节为准（口径自 r3.7 起稳定）。r3.8 写入 HSAP 排期；r3.9 规定唯一索引根挂在 Snapshot 上、格式为自研 `PkIndexV0`；r3.10 将阶段 1 的 `UNIQUE KEY` 映射到同一套主键实现；r3.11 补充 TableSummary / `max_files_per_table` / `ADMIN COMPACT` 规则、`prepared_deadline`（A-10）、Unique 冲突 `ErrorKind::AlreadyExists` → MySQL 1062 / 23000，以及点查须读到本会话已提交行；r3.12 为 DEP-06 里程碑映射；r3.13 给 `TableHead` 加首字段 `format_version`、MetaStore 值不用可选字段（决策 A）；r3.14 补建表顺序（`TableFormat::create` / `initial_head_extras`）、`DataFileEntry.bucket_scheme_version`、`ScanRequest` 去掉 `snapshot` 与无主表前缀 GC。**导入提交接口与内存规则无变化。** 本文不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 / r3.13 当作现行版本。
 - **分布式与元数据设计**（M1–M7 的依据）：`docs/design/metadata.md` §1.3–1.9、§2.9、§3.6–3.8、§7.3、§11.3。
 - **参考**：`docs/glossary.md`（术语表，已确认、冻结）；`docs/test/benchmarks.md`；`dm-meta.proto`（只参考，不入库）。
@@ -46,15 +46,15 @@
 | MVP §7.3 配置 | — | **新增 `http.stream_load_max_timeout = "30m"`、`storage.txn_timeout = "30m"`**；`orphan_grace_period = "1h"` 注明须大于二者 | 项目经理决定 4 的“上限 30m”即此项；§3.5 |
 | MVP §8、M0、M2 | TPC-H 查询文本入库待定（P4） | TPC-H/ClickBench 查询文本不入库，运行时获取；SSB 用 `ssb-dbgen` | §15 规模测试的数据来源按此 |
 | MVP §10.1 | P1、P4、P8 在待决 | P1（object_store 0.13，opendal 阶段 3）、P4、P8（Flight SQL 阶段 4）**已定**；决策 4 范围：opensrv、openraft 可直接依赖 | D6、D10 出处改为 main §10.1 |
-| 对比文档第 7 节 | `COPY INTO` / Stage “放在阶段 0 之后” | **“放在阶段 2”**；路线图阶段 2 加入 `COPY INTO` / Stage | 与项目经理决定 1 一致；r0 §1.2 的“PR 描述与正文不一致”已消解 |
-| 对比文档“需要 Wei 决策的事项” | 标题 | 改为 **“已定决策”**，决策 4 写明 Wei 2026-11-13 确认的范围 | 出处名称更新 |
-| 对比文档依赖表 | parquet 58.x、arrow-flight 58.x | Ferrolap 用 **parquet 59.x**（MVP 钉 59.3.2）、arrow-flight 59.x `flight-sql` | §7 arrow-csv/arrow-json 随 arrow 59.x |
-| `NOTICE` | 4 行（含“设计参考 Doris、StarRocks，尚未包含第三方代码”） | 2 行（该句移到 `README.md`） | §12.2：引入 librdkafka 时需在 `NOTICE` / 第三方清单补声明 |
-| `README.md`、`docs/README.md`、`doris-vs-starrocks.md`、`LICENSE` | — | 仅 README 一句措辞；其余无差异 | 无 |
+| 架构决策文档第 7 节 | `COPY INTO` / Stage “放在阶段 0 之后” | **“放在阶段 2”**；路线图阶段 2 加入 `COPY INTO` / Stage | 与项目经理决定 1 一致；r0 §1.2 的“PR 描述与正文不一致”已消解 |
+| 架构决策文档“需要 Wei 决策的事项” | 标题 | 改为 **“已定决策”**，决策 4 写明 Wei 2026-11-13 确认的范围 | 出处名称更新 |
+| 架构决策文档依赖表 | parquet 58.x、arrow-flight 58.x | Ferrolap 用 **parquet 59.x**（MVP 钉 59.3.2）、arrow-flight 59.x `flight-sql` | §7 arrow-csv/arrow-json 随 arrow 59.x |
+| `NOTICE` | 4 行（含一句设计参考说明，尚未包含第三方代码） | 2 行（该句移到 `README.md`） | §12.2：引入 librdkafka 时需在 `NOTICE` / 第三方清单补声明 |
+| `README.md`、`docs/README.md`、`LICENSE` | — | 仅 README 一句措辞；其余无差异 | 无 |
 
 ### 0.3 约定
 
-- **【已定·项目经理 2026-11-13 决定】**：项目经理直接答复。**【已定·架构师 2026-11-13 意见 / 确认】**：架构师的意见或确认。**【已定·架构师 2026-11-13 拍板 / 项目经理转达】**：架构师已拍板，由项目经理转达（A-11）。**【已定·存储 r3.13】**：存储设计现行版本为 r3.15（带 r3.13 标记的结论在 r3.15 中仍然有效），存储接口以该文件为准，**不再标「待 r3」**，也不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 / r3.13 当现行版。**【已定·元数据 2026-11-13】**：分布式元数据设计中对 M1–M7 的书面答复。**【已定】**：来自总体方案草案 v5 / 对比文档。**【建议】**：本文判断。**【待与 X 对齐】**：资料未定。
+- **【已定·项目经理 2026-11-13 决定】**：项目经理直接答复。**【已定·架构师 2026-11-13 意见 / 确认】**：架构师的意见或确认。**【已定·架构师 2026-11-13 拍板 / 项目经理转达】**：架构师已拍板，由项目经理转达（A-11）。**【已定·存储 r3.13】**：存储设计现行版本为 r3.15（带 r3.13 标记的结论在 r3.15 中仍然有效），存储接口以该文件为准，**不再标「待 r3」**，也不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 / r3.13 当现行版。**【已定·元数据 2026-11-13】**：分布式元数据设计中对 M1–M7 的书面答复。**【已定】**：来自总体方案草案 v5 / 架构决策文档。**【建议】**：本文判断。**【待与 X 对齐】**：资料未定。
 - **超时与保留期不要混淆**：导入 / 事务超时上限是 **30 分钟**（`stream_load_max_timeout` / `txn_timeout`）；**3 天**只指 label 与带 label 的事务记录的保留期。
 - 本文不改仓库、不写代码；接口只用于对齐。外部系统行为于 2026-11-13 查阅官方文档或源码，来源见第 17 节。
 
@@ -62,10 +62,10 @@
 
 | 本文用词 | 含义 / 说明 | r0 中被替换的写法 |
 | --- | --- | --- |
-| Snapshot → Manifest → 数据文件（Segment） | Segment **只**指数据文件；Databend Fuse 的 Segment = Ferrolap 的 Manifest | （r0 已一致） |
+| Snapshot → Manifest → 数据文件（Segment） | Segment **只**指数据文件；文件清单称 Manifest | （r0 已一致） |
 | **提交批次** | `MetaStore::write_batch` 的一次带 `Expect` 前置条件的批量写；**表头的比较并更新（CAS）发生在这次写入内部**，没有单独的 `compare_and_swap` | “CAS 表头指针”“表头 CAS”“`table_head` CAS” |
 | 表头指针（`table_head`） | `MetaStore` 中唯一的可变表状态 | — |
-| 元数据节点 / 计算节点 | Ferrolap 节点角色；FE/BE 只在对照 Doris/StarRocks 时出现 | “FE→BE 重定向”“Doris BE” |
+| 元数据节点 / 计算节点 | Ferrolap 节点角色；不用 FE/BE | “FE→BE 重定向”“BE” |
 | bucket（分桶） | 分布单位；Tablet 只是内部逻辑视图；Shard 不用 | — |
 | 调度组（Scheduling Group） | 阶段 1；MVP 只有 `default` / `background` | “新增 `load` 调度组” |
 | 服务端攒批 | 高频小写入在服务端合并；Group Commit 只在对照时出现 | “Group Commit 类” |
@@ -98,22 +98,22 @@
 
 ## 1. 范围、已定决策与里程碑
 
-### 1.1 已定决策（总体方案 v5 / 对比文档）
+### 1.1 已定决策（总体方案 v5 / 架构决策文档）
 
 | # | 决策 | 出处 | 对导入的影响 |
 | --- | --- | --- | --- |
-| D1 | 存储接口对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端 | 对比文档决策 3；MVP §1、§5.1 | 导入只能“写新文件 + 提交新快照” |
+| D1 | 存储接口对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端 | 架构决策文档决策 3；MVP §1、§5.1 | 导入只能“写新文件 + 提交新快照” |
 | D2 | 提交 = 写不可变数据文件 → Manifest → Snapshot → 提交批次更新表头指针（提交点）；不依赖 rename；main 在提交点前加“引用文件仍在”的核对 | MVP §5.1、§5.4 | 导入的可见点就是提交批次；label、事务状态、将来的来源进度必须在同一批次 |
-| D3 | MySQL 协议优先；协议层可插拔 | 对比文档决策 1；MVP Q1 | 导入 SQL 经 `QueryBackend` 进入；`LOAD DATA LOCAL INFILE` 不支持（MVP §6.3） |
+| D3 | MySQL 协议优先；协议层可插拔 | 架构决策文档决策 1；MVP Q1 | 导入 SQL 经 `QueryBackend` 进入；`LOAD DATA LOCAL INFILE` 不支持（MVP §6.3） |
 | D4 | Iceberg 只读为可选 M9 | MVP §9 M9、Q8 | 外部表导入只在 M9 后 |
 | D5 | MVP / 阶段 0 表模型只有明细模型（Duplicate），写入为追加。不支持通用 `UPDATE` / `DELETE` / `INSERT OVERWRITE`，也**不必另发明**导入侧 HTTP UPSERT/DELETE API。**HSAP 为必做**（存储 r3.8 起，现行 r3.15；总体方案 v5）：阶段 0 只定接口与测试替身；对 Unique/PK 表的 Stream Load / INSERT / FILES 写入必须报 `Unsupported`，不得静默当 Duplicate。阶段 1 这些通道写入 Unique/PK 表走与 SQL 相同的**全行按键 UPSERT**（冲突为 `ErrorKind::AlreadyExists`，映射 MySQL **1062 / 23000**，须与表/库已存在区分）。阶段 1 另交付行存 + Unique/PK + 点查；按完整键的 SQL `UPDATE` / `DELETE` 已由查询引擎定稿。阶段 2 混存 | 总体方案 v5 §2.1、§5.6、§7.1；查询引擎定稿；存储 r3.15；项目经理要求写入 | 见 D13、§5.1、§6.1、§6.2 |
-| D6 | 存储访问库 object_store 0.13（opendal 阶段 3） | MVP §10.1 P1；对比文档“项目经理补充决定”1 | `FILES()`、将来 Stage 都经 `Arc<dyn ObjectStore>` |
-| D7 | HTTP 框架 axum | 对比文档补充决定 4；MVP §4.2 | Stream Load 在 `ferrolap-http` |
+| D6 | 存储访问库 object_store 0.13（opendal 阶段 3） | MVP §10.1 P1；架构决策文档“项目经理补充决定”1 | `FILES()`、将来 Stage 都经 `Arc<dyn ObjectStore>` |
+| D7 | HTTP 框架 axum | 架构决策文档补充决定 4；MVP §4.2 | Stream Load 在 `ferrolap-http` |
 | D8 | 单机 `MetaStore` = redb，只存 catalog、表头指针、ID、label、事务记录 | MVP §5.5、Q4 | 阶段 1 换 openraft |
 | D9 | `max_files_per_table`（默认 10,000）超限拒绝写入；服务端攒批在阶段 1 | MVP §5.4、P9 | 高频小批 Stream Load 可能得到 `ResourceExhausted` |
 | D10 | Arrow Flight SQL 在阶段 4 | MVP §10.1 P8 | 不是 MVP 导入通道 |
 | D11 | `stream_load_max_timeout = 30m`、`txn_timeout = 30m`；启动时检查 **宽限期须大于超时上限 + 5min，否则拒绝启动** | 总体方案 v5 §7.2、§7.3；存储 r3.15 §5.8 | §3.5 |
-| D12 | `COPY INTO` / Stage 在阶段 2 | 对比文档第 7 节与路线图；总体方案 v5；术语表 §2.5 | §10 |
+| D12 | `COPY INTO` / Stage 在阶段 2 | 架构决策文档第 7 节与路线图；总体方案 v5；术语表 §2.5 | §10 |
 | D13 | Unique/PK 表的导入通道：**不必另发明 HTTP API**。阶段 0 对 Unique/PK 表的 Stream Load / INSERT / FILES 写入必须报 `Unsupported`；阶段 1 走同一套全行按键 UPSERT，键冲突 1062 / 23000 | 项目经理要求按架构师建议写入（查询引擎已定稿按完整键的 SQL UPSERT / UPDATE / DELETE；存储 r3.15 对齐错误码） | §5.1、§6.1、§6.2 |
 
 ### 1.2 项目经理 2026-11-13 决定（由 r0 待决清单 P-1~P-8 移入）
@@ -124,7 +124,7 @@
 | PM-2 | **Stream Load 两阶段提交放阶段 1**（面向 Flink/Spark connector）；**MVP 不实现，但预留接口** | P-3 | §3.2、§4.2、§5.6、I3、I5 |
 | PM-3 | **MVP 增加 `read_json_by_line` 与 `enclose`/`escape`；ErrorURL 做最小版（返回前 N 条错误行）** | P-4 | §5.2、§7、§8.5、I2、I3 |
 | PM-4 | **导入超时默认 10m；上限取 `stream_load_max_timeout`（30m，MVP §7.3）；请求头超过上限时按上限截断，并在响应中返回警告** | P-7 | §3.5、§5.3 |
-| PM-5 | **支持 `strict_mode`，默认 false（与 Doris/StarRocks 一致）；支持 `max_filter_ratio`** | P-6 | §5.2、§8.2、§8.3 |
+| PM-5 | **支持 `strict_mode`，默认 false；支持 `max_filter_ratio`** | P-6 | §5.2、§8.2、§8.3 |
 | PM-6 | **接受 rdkafka 的 C 依赖，但放在可选 feature 后面，默认构建不引入；阶段 1 前用 PoC 定默认实现。`ferrolap-load` 独立成 crate** | P-8；r0 A1、A4 | §2.2、§12.3 |
 
 ### 1.3 架构师 2026-11-13 意见（由 r0 待决清单移入）
@@ -134,7 +134,7 @@
 | # | 意见（架构师 2026-11-13 意见） | 本文落点 |
 | --- | --- | --- |
 | AR-1 调度、准入、内存 | Stream Load / INSERT 走 `default` 调度组（用户同步等待）；Compaction、Manifest 合并、GC 走 `background`；Routine Load 默认 `background`。与查询共用准入控制器，导入另设并发上限 `max_concurrent_loads`，**超限直接返回 `ResourceExhausted`，不排队**。内存共用 DataFusion 全局 `MemoryPool`，每个导入有 `load_mem_limit`，全部导入合计不超过总内存的一定比例（建议默认 30%）；内存不够时**提前刷出一个 Segment，不做 spill**。阶段 3 资源组用 Classifier 按作业类型分配，现在接口保留 `job_kind` 字段。与存储 r3 S4 的内存配置并存，三层关系与冲突见 §4.5 | §5.5、§4.5 |
-| AR-2 表达式求值 | 复用 DataFusion：`columns` 的 `c=expr` 和 `where` 用 `ferrolap-sql`（MySQL 方言）解析，转成 DataFusion `Expr`，再编译为 `PhysicalExpr`，在 `RecordBatch` 上做投影和过滤；**必须与查询共用同一个函数注册表和类型转换规则，不自写求值器**。`ferrolap-load` 可以依赖 datafusion。strict_mode=false 时类型转换失败按 Doris 口径处理 | §2.2、§5.2、§7.4、§8.2 |
+| AR-2 表达式求值 | 复用 DataFusion：`columns` 的 `c=expr` 和 `where` 用 `ferrolap-sql`（MySQL 方言）解析，转成 DataFusion `Expr`，再编译为 `PhysicalExpr`，在 `RecordBatch` 上做投影和过滤；**必须与查询共用同一个函数注册表和类型转换规则，不自写求值器**。`ferrolap-load` 可以依赖 datafusion。strict_mode=false 时类型转换失败按 §8.2 处理 | §2.2、§5.2、§7.4、§8.2 |
 | AR-3 凭证 | 凭证作为 catalog 中的 **Secret** 对象存入 `MetaStore`，信封加密：每个 Secret 用 AES-256-GCM 加密，主密钥经 `[security] master_key_file` 或环境变量提供，后续可接 KMS；`SHOW` 和日志一律脱敏；证书存成 Secret 或只引用本地路径；优先支持不落盘方式（AWS 默认凭证链、IAM role）。**MVP 只写设计、预留接口，阶段 1 做 `FILES()` 读 S3 时落地** | §9.3、§10.1、§11.6 |
 | AR-4 多表原子导入 | 进路线图，**阶段 2，可选**。单机上用一个带 `Expect` 的提交批次同时更新多个表头；集群上取决于 openraft 状态机是否支持多 key 条件写。**MVP 只支持单表提交，但 `PendingCommit` 不要假设单表** | §3.7、§4.2、S13 |
 | AR-5 提交批次形式 | 沿用带 `Expect` 的批量写，**附带写入放进同一原子批次，不另开提交接口**。存储 r3 以类型化的 `CommitExtras{expects, writes}` 作为调用方入口，由 Committer 并入同一个 `write_batch`（M3 的 redb 实现使用同一写事务），与本意见一致（S1 已退结）。键空间见 §4.6（M2 已定） | §4.1、§4.2、§4.6 |
@@ -144,13 +144,13 @@
 | 能力 | 阶段 | 出处 |
 | --- | --- | --- |
 | `INSERT INTO ... VALUES / SELECT` | **MVP**（M2 内存 → M4 列存） | MVP §2.1、§7.1 |
-| HTTP Stream Load（CSV/JSON，Doris/StarRocks 常用 header 子集；含 `read_json_by_line`、`enclose`/`escape`、`strict_mode`、最小版 ErrorURL；**不做 Parquet**） | **MVP**（M6） | MVP §7.2；PM-3、PM-5、P-5 |
+| HTTP Stream Load（CSV/JSON，常用 header 子集；含 `read_json_by_line`、`enclose`/`escape`、`strict_mode`、最小版 ErrorURL；**不做 Parquet**） | **MVP**（M6） | MVP §7.2；PM-3、PM-5、P-5 |
 | `INSERT ... SELECT * FROM FILES(...)`（只读本地白名单路径；格式为 Parquet / CSV / JSON/NDJSON） | **MVP**（M6） | MVP §7.1；术语表 §2.5；P-5 |
 | Stream Load 两阶段提交 | **阶段 1**；MVP 预留接口 | PM-2 |
 | 对象存储批量导入：`FILES()` 读 S3 + `INSERT ... SELECT` | **阶段 1** | PM-1 |
-| Routine Load（Kafka） | **阶段 1** | 对比文档路线图与项目经理默认范围。架构师曾建议改为阶段 2，**现已收回**，保持阶段 1（与 FILES 读 S3、Stream Load 2PC 一起） |
+| Routine Load（Kafka） | **阶段 1** | 架构决策文档路线图与项目经理默认范围。架构师曾建议改为阶段 2，**现已收回**，保持阶段 1（与 FILES 读 S3、Stream Load 2PC 一起） |
 | 服务端攒批（小请求合并，不是异步作业 API） | **阶段 1** | MVP §2.2、P9；P-2 明确这不是 Broker Load / 异步作业 |
-| `COPY INTO` / Stage | **阶段 2** | PM-1；对比文档第 7 节（main） |
+| `COPY INTO` / Stage | **阶段 2** | PM-1；架构决策文档第 7 节（main） |
 | 多表原子导入 | **阶段 2，可选** | AR-4 |
 | Iceberg 只读外部 Catalog（从湖全量导入复用 INSERT） | **可选 M9** | MVP §9 M9。**增量导入不进阶段 0/1/2 必达范围**，随 M9 之后再评估（P-12） |
 
@@ -172,10 +172,9 @@
 | **I2 解码与转换层** | CSV（含 `enclose`/`escape`）/ JSON（含 `strip_outer_array`、`read_json_by_line`）流式解码；**MVP 只做列名映射**（P-11）；与查询共用的类型转换（AR-2）；`strict_mode`（默认 false）与 `max_filter_ratio`（中途超限提前失败，U3）；错误行收集（前 N 条） | 解码器单元 / 模糊测试；strict_mode 两种取值的转换矩阵测试（§8.2） | M4 前后，可与 M5 并行 |
 | **I3 Stream Load** | `PUT /api/{db}/{table}/_stream_load`、Basic 认证、header 子集（CSV/JSON，**不做 Parquet**，P-5）、`Expect: 100-continue`、流式请求体、兼容响应；超时默认 10m、上限 30m 截断 + 警告（PM-4；警告用 `Message` 追加并加 `Warnings`，U9）；未知 header 忽略并警告（U2）；`max_concurrent_loads`（A-11，§5.5）；内存配额见 §4.5；**最小版 ErrorURL**（PM-3）；`/api/transaction/*` 与 `two_phase_commit` 路由预留（返回 `Unsupported`） | MVP M6 Stream Load 全部条目；超时截断与警告；并发超限返回 `ResourceExhausted` | **M6** |
 | **I4 FILES()（本地）** | 本地 Parquet / CSV / JSON（含 NDJSON，与 Stream Load 共用解码，含 `read_json_by_line`）表函数、白名单、路径规范化、schema 推断（P-5） | `INSERT ... SELECT * FROM FILES(...)` 导入 TPC-H 派生 SF10 | **M6** |
-| **I5 阶段 1：对象存储批量导入 + 2PC + 表达式** | 同步 `FILES()` 读 S3 + `INSERT ... SELECT`（不另做异步作业 / Broker Load，P-2）；Secret 落地（AR-3）；Stream Load 两阶段提交以 StarRocks 事务接口为准（P-10）；`columns` 表达式与 `where`（P-11）；`INSERT ... WITH LABEL`（U7） | §9.5；§5.6、§5.7 验收 | **阶段 1** |
+| **I5 阶段 1：对象存储批量导入 + 2PC + 表达式** | 同步 `FILES()` 读 S3 + `INSERT ... SELECT`（不另做异步作业 / Broker Load，P-2）；Secret 落地（AR-3）；Stream Load 两阶段提交以 `/api/transaction/*` 事务接口为准（P-10）；`columns` 表达式与 `where`（P-11）；`INSERT ... WITH LABEL`（U7） | §9.5；§5.6、§5.7 验收 | **阶段 1** |
 | **I6 阶段 1：Routine Load** | Kafka 持续导入，offset 与数据同批提交（exactly-once）；一次提交建议最多约 490 个 Kafka 分区（M6）；Kafka 客户端在可选 feature 后（PM-6）；内存计入用户导入 30%（§4.5） | §11.7 | **阶段 1** |
 | **I7 阶段 2：COPY INTO / Stage** | Stage 对象、`COPY INTO`、已加载文件去重；单事务建议 ≤ 400 个文件（M6） | §10.5 | **阶段 2** |
-
 
 说明：r0 的 I7（外部表导入）不再单列——M9 落地后，从湖导入复用 I1 的 INSERT 路径（§13）；多表原子导入（阶段 2，可选）也不单列。
 
@@ -208,9 +207,9 @@ M1–M7 的结论与接入侧值格式、`TxnRecord.ext` 草案见 **§4.6**。�
 | --- | --- | --- |
 | P-13 | **`TxnManager` 放在 `ferrolap-catalog`，由分布式元数据工程师负责。** 项目经理直接确认 | §2.2、§4.2、§4.6.4 |
 | P-2 | 阶段 1 **不另做**异步批量作业，也不做 Broker Load 式作业队列。对象存储批量导入就是同步的 `INSERT ... SELECT FROM FILES()`。已定的「服务端攒批」（小请求合并）仍在阶段 1，但那不是异步作业 API | §1.4、§9、I5 |
-| P-5 | `FILES()` 从 **MVP 起**支持 JSON/NDJSON（与 Stream Load 共用解码，含 `read_json_by_line`）。**Stream Load 不做 Parquet**（与 StarRocks 一致）；Parquet 只走 `FILES()` | §5.2、§6.2、§7、I3、I4 |
+| P-5 | `FILES()` 从 **MVP 起**支持 JSON/NDJSON（与 Stream Load 共用解码，含 `read_json_by_line`）。**Stream Load 不做 Parquet**；Parquet 只走 `FILES()` | §5.2、§6.2、§7、I3、I4 |
 | P-9 | 基准方案中的 M6 导入性能门槛**先不采纳为已定指标**。由性能基准工程师稍后给建议，未经项目经理确认前文档里继续标「提议、待确认」，不写成已定数字 | §1.5、§17 |
-| P-10 / A-10 | 阶段 1 以 **StarRocks 事务接口**为准（`/api/transaction/{begin,load,prepare,commit,rollback}`）。Doris 的 `two_phase_commit` header 及随后的提交/中止，若能做成同一套 `TxnManager` 上的薄封装，也在阶段 1 一起做；若工作量明显变大，先把 StarRocks 接口做完并报告项目经理再排 Doris 侧。**`prepared_deadline`**：默认为 `prepare` 时刻加上该事务剩余的 `txn_timeout`，且不超过从 `begin` 起算的 `stream_load_max_timeout`（30m）。超时的 PREPARED 由 `reap_expired` 回滚；启动宽限期仍须大于该上限 + 5min，否则拒绝启动 | §3.5、§5.6、I5 |
+| P-10 / A-10 | 阶段 1 以**事务接口**为准（`/api/transaction/{begin,load,prepare,commit,rollback}`）。`two_phase_commit` header 及随后的提交/中止，若能做成同一套 `TxnManager` 上的薄封装，也在阶段 1 一起做；若工作量明显变大，先把事务接口做完并报告项目经理再排 header 形式。**`prepared_deadline`**：默认为 `prepare` 时刻加上该事务剩余的 `txn_timeout`，且不超过从 `begin` 起算的 `stream_load_max_timeout`（30m）。超时的 PREPARED 由 `reap_expired` 回滚；启动宽限期仍须大于该上限 + 5min，否则拒绝启动 | §3.5、§5.6、I5 |
 | P-11 | **MVP 只做列名映射**；`columns` 表达式与 `where` **放阶段 1**。实现路径仍按架构师已定方案（DataFusion `Expr`，不自写求值器） | §5.2、§5.7、I2、I5 |
 | P-12 | Iceberg **增量导入**不进阶段 0/1/2 必达范围，随可选 M9 之后再评估 | §1.4、§13 |
 | U1 | 自动生成的 label 用 **`ferrolap_` + UUIDv7** | §3.3 |
@@ -221,7 +220,6 @@ M1–M7 的结论与接入侧值格式、`TxnRecord.ext` 草案见 **§4.6**。�
 | A-11 | `max_concurrent_loads` 放在 `[server]`，默认 16（初始值，待压测），只计入同步用户导入（Stream Load、INSERT、以后同步 COPY）。`INSERT ... SELECT` / `INSERT ... FILES()` 同时占用一个查询名额和一个导入名额；`INSERT ... VALUES` 只占导入名额。Routine Load 不计入该上限，走 `background` 调度组，另受 `[server] max_concurrent_background_loads`（默认 4，初始值待压测）限制。超出仍返回 `ResourceExhausted`，不排队。阶段 1 没有单独的异步批量作业 API，因此也不占这个上限 | §5.5、§6.1、§11.3 |
 
 U4、U5（DECIMAL 余项）、U6、U10 仍待实现或与 SQL / 产品对齐，见 §16.6。
-
 
 ---
 
@@ -279,7 +277,7 @@ MVP §3.2 已有：`ferrolap-http`（health、metrics、Stream Load）；`ferrol
 | **事务记录** | `TxnRecord` 是 catalog 内部线格式（元数据 §3.6.2）；`TxnManager::get` / `by_label` 返回 `Result<Option<TxnInfo>>`。GC 用 `oldest_active_start()` 读取开始时间下界（存储 §3.6.3、§5.8） | redb `txns` |
 | **来源进度**（阶段 1+） | Routine Load：`(job_id, Kafka 分区) → next_offset`；COPY INTO（阶段 2）：已加载文件清单 | redb，与表头同一提交批次 |
 
-label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用。保留期“3 天”【已定，MVP §7.2】。
+label 作用域：按数据库唯一【建议】。保留期“3 天”【已定，MVP §7.2】。
 
 ### 3.2 状态机
 
@@ -296,8 +294,8 @@ label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用�
 ```
 
 - `PREPARE`：已分配 TxnId，事务记录已写入 `txns`；导入类已预占 label，正在接收/写入数据。
-- `VISIBLE`：提交批次成功，数据可见（单机没有 Doris 的 COMMITTED→VISIBLE 两步，`Publish Timeout` 不会出现）。
-- `ABORTED`：失败、超时、取消、重启清理；label 可再次使用（Doris 文档：CANCELLED 作业的 label 可复用）。
+- `VISIBLE`：提交批次成功，数据可见（单机没有 COMMITTED→VISIBLE 两步，`Publish Timeout` 不会出现）。
+- `ABORTED`：失败、超时、取消、重启清理；label 可再次使用。
 - `PREPARED`：**阶段 1 的 Stream Load 两阶段提交**（PM-2）。存储 r3：`PendingCommit` 已序列化进事务记录；**启动时不清理**，重启后仍可提交或回滚；GC 按引用保护，不计入 `oldest_active_start()`（S5、S6）。**MVP 预留**：状态枚举和 `prepare(&TxnHandle)` 占位方法。该方法默认返回 `Unsupported`，排除在 M1 接口冻结范围之外。阶段 1 改为 `prepare(h, pending)`，并计划加入 `commit_prepared` 和 `rollback`。
 
 ### 3.3 label 幂等语义（r3：begin 时预占）
@@ -353,7 +351,6 @@ label 作用域：Doris、StarRocks 均按数据库唯一，【建议】沿用�
 
 - 同一张表的多个导入可以并行写文件；提交按表串行（存储 r3“表级提交锁”；阶段 0 因此实际上不会出现表头冲突重试，重试循环为阶段 1 保留）。明细模型追加不冲突。
 - **【已定·架构师 2026-11-13 意见】多表原子导入进路线图，阶段 2，可选**。`BeginTxn.tables` 已是 `Vec<TableId>`；r3 的 `Committer::commit` 仍是单表签名（§4.1）。MVP 只做单表提交。
-
 
 ## 4. 与存储引擎的写入 / 提交接口（已对齐，存储 r3.15）
 
@@ -710,7 +707,6 @@ LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `
 - **DROP TABLE**（同一批次）：按键删除名字、表元数据和表头，写入带有实际对象前缀 `storage_prefix` 的 `g/drop/{t}`（元数据 §3.8）；把目标为该表、尚未结束的 Routine Load 作业同批置为 CANCELLED 并 `epoch+1`。进行中的导入因表头 `Expect` 失败而中止（`TableNotFound`），事务置 ABORTED。label/txn **不立即删**，按自身 3 天过期，保留期内 `SHOW LOAD` 仍可查。ID 永不复用。
 - **DROP DATABASE**：先释放库名并标为 `Dropping`（新库得到新 `db_id`），再逐表执行、取消剩余作业、删 Stage，最后删库记录；可中断、可续做。
 
-
 ## 5. Stream Load（HTTP）
 
 ### 5.1 接口
@@ -718,33 +714,33 @@ LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `
 - `PUT /api/{db}/{table}/_stream_load`，`http.port` 默认 8030【已定，MVP §7.2】。
 - 认证：HTTP Basic【已定】，用户来自 `[[auth.users]]`（与 MySQL 共用）。
 - `Expect: 100-continue`【已定】——【建议】发送 `100 Continue` 前完成认证、库表存在性、并发准入，并完成 `TxnManager.begin`（含 label 预占），失败时直接返回最终响应、不读请求体。
-- 请求体：`Content-Length` 与 `Transfer-Encoding: chunked`（Doris 文档两者都支持）；按流解码不落盘；上限 `http.stream_load_max_bytes = 10GB`【已定，MVP §7.3】。
-- 单机没有 Doris 那种由 FE（对应 Ferrolap 元数据节点）把请求重定向到 BE（对应计算节点）的步骤；客户端常用的 `curl --location-trusted` 不受影响。
+- 请求体：`Content-Length` 与 `Transfer-Encoding: chunked`（两者都支持）；按流解码不落盘；上限 `http.stream_load_max_bytes = 10GB`【已定，MVP §7.3】。
+- 单机没有由元数据节点把请求重定向到计算节点的步骤；客户端常用的 `curl --location-trusted` 不受影响。
 - 【建议】`POST` 也接受【待实测主流客户端后定】。
 - **Unique / PK 表【已定，D5 / D13】**：不必另发明 HTTP UPSERT/DELETE API。阶段 0 对 Unique/PK 表的 Stream Load 必须返回 `Unsupported`（不得静默按 Duplicate 追加）。阶段 1 写入 Unique/PK 表走与 SQL 相同的全行按键 UPSERT；键冲突为 `ErrorKind::AlreadyExists`，映射 MySQL 1062 / 23000，须与表/库已存在区分。
 
 ### 5.2 Header 支持范围
 
-| Header | Doris | StarRocks | Ferrolap MVP | 说明 |
-| --- | --- | --- | --- | --- |
-| `label` | ✓ | ✓ | **必做**【已定】 | §3.3 |
-| `format` | csv/json/parquet/… | csv/json | **csv、json**【已定】；**不做 Parquet**（P-5，与 StarRocks 一致） | 其他值（含 parquet）`Fail` + `Unsupported`；Parquet 只走 `FILES()`（§7.3） |
-| `column_separator` | ✓（默认 `\t`） | ✓（默认 `\t`） | **必做**【已定】 | 支持 `\x01` 形式与多字符分隔符【建议】 |
-| `row_delimiter` / `line_delimiter` | `line_delimiter` | `row_delimiter` | **必做** | 【建议】两个名字都接受；同时出现且不同 → 报错 |
-| `columns` | 列映射 + 表达式 | 列映射 + 表达式 | **MVP 只做列名映射**【已定，MVP §7.2；P-11】 | 表达式 `c=expr` 的实现路径已定（AR-2，§5.7），**排期为阶段 1**（P-11）。MVP 中含 `=` 时返回 `Unsupported` |
-| `skip_header` / `skip_lines` | `skip_lines` | `skip_header` | **必做** | 【建议】两个名字都接受 |
-| `strip_outer_array` | ✓ | ✓ | **必做**【已定】 | JSON |
-| `read_json_by_line` | ✓ | — | **必做【已定·项目经理 2026-11-13 决定】** | NDJSON；与 `strip_outer_array=true` 同时出现 → 报错【建议】 |
-| `enclose` / `escape` | ✓ | ✓ | **必做【已定·项目经理 2026-11-13 决定】** | 单字节字符；`trim_double_quotes` 后续 |
-| `max_filter_ratio` | ✓（默认 0） | ✓（默认 0） | **必做**【已定；项目经理 2026-11-13 决定再次确认】 | §8.3 |
-| `strict_mode` | ✓（默认 false） | ✓（默认 false） | **必做，默认 false【已定·项目经理 2026-11-13 决定】** | §8.2 |
-| `timeout` | ✓ | ✓ | **必做；默认 10m、上限 30m 截断 + 警告【已定·项目经理 2026-11-13 决定】** | §3.5；单位为秒（与 Doris/StarRocks 一致）【建议】 |
-| `two_phase_commit`（Doris）/ `/api/transaction/*`（StarRocks） | ✓ | ✓ | **阶段 1；MVP 预留**【已定·项目经理 2026-11-13 决定】 | MVP 收到 `two_phase_commit: true` 返回 `Fail` + `Unsupported`；§5.6 |
-| `where` | ✓ | ✓ | **阶段 1**【已定·项目经理 2026-11-13 决定，P-11】 | 实现路径已定（AR-2，§5.7）；MVP 收到 `where` 返回 `Unsupported` |
-| `jsonpaths` / `json_root` | ✓ | ✓ | 后续 | |
-| `timezone` | ✓ | ✓ | 【待对齐】 | DATETIME 解析需要；与会话 `time_zone` 一致 |
-| `compress_type` | ✓ | ✓ | 后续 | |
-| `partitions`、`merge_type`、`delete`、`partial_columns`、`sequence_col`、`hidden_columns` | ✓ | 部分 | **不支持**（不另发明这些 HTTP API 做 UPSERT/DELETE，D13） | 阶段 0 只有明细模型、只有默认分区。阶段 1 Unique/PK 表走全行按键 UPSERT，不靠这些 header |
+| Header | Ferrolap MVP | 说明 |
+| --- | --- | --- |
+| `label` | **必做**【已定】 | §3.3 |
+| `format` | **csv、json**【已定】；**不做 Parquet**（P-5） | 其他值（含 parquet）`Fail` + `Unsupported`；Parquet 只走 `FILES()`（§7.3） |
+| `column_separator` | **必做**【已定】 | 支持 `\x01` 形式与多字符分隔符【建议】 |
+| `row_delimiter` / `line_delimiter` | **必做** | 【建议】两个名字都接受；同时出现且不同 → 报错 |
+| `columns` | **MVP 只做列名映射**【已定，MVP §7.2；P-11】 | 表达式 `c=expr` 的实现路径已定（AR-2，§5.7），**排期为阶段 1**（P-11）。MVP 中含 `=` 时返回 `Unsupported` |
+| `skip_header` / `skip_lines` | **必做** | 【建议】两个名字都接受 |
+| `strip_outer_array` | **必做**【已定】 | JSON |
+| `read_json_by_line` | **必做【已定·项目经理 2026-11-13 决定】** | NDJSON；与 `strip_outer_array=true` 同时出现 → 报错【建议】 |
+| `enclose` / `escape` | **必做【已定·项目经理 2026-11-13 决定】** | 单字节字符；`trim_double_quotes` 后续 |
+| `max_filter_ratio` | **必做**【已定；项目经理 2026-11-13 决定再次确认】 | §8.3 |
+| `strict_mode` | **必做，默认 false【已定·项目经理 2026-11-13 决定】** | §8.2 |
+| `timeout` | **必做；默认 10m、上限 30m 截断 + 警告【已定·项目经理 2026-11-13 决定】** | §3.5；单位为秒【建议】 |
+| `two_phase_commit` / `/api/transaction/*` | **阶段 1；MVP 预留**【已定·项目经理 2026-11-13 决定】 | MVP 收到 `two_phase_commit: true` 返回 `Fail` + `Unsupported`；§5.6 |
+| `where` | **阶段 1**【已定·项目经理 2026-11-13 决定，P-11】 | 实现路径已定（AR-2，§5.7）；MVP 收到 `where` 返回 `Unsupported` |
+| `jsonpaths` / `json_root` | 后续 | |
+| `timezone` | 【待对齐】 | DATETIME 解析需要；与会话 `time_zone` 一致 |
+| `compress_type` | 后续 | |
+| `partitions`、`merge_type`、`delete`、`partial_columns`、`sequence_col`、`hidden_columns` | **不支持**（不另发明这些 HTTP API 做 UPSERT/DELETE，D13） | 阶段 0 只有明细模型、只有默认分区。阶段 1 Unique/PK 表走全行按键 UPSERT，不靠这些 header |
 
 未知 header：**忽略并在响应警告中列出**【已定·项目经理 2026-11-13 决定，U2】，不要严格报错。上表「不支持」的语义性 header 必须报错，不能静默忽略。
 
@@ -756,7 +752,7 @@ begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`，HTTP `Label Alr
 
 提交期的 `TxnConflict::LabelTaken` 不携带状态。是否重读 label 指向的事务来填 `ExistingJobStatus`，或将该字段设为非必填，由架构师和接入共同决定（§4.6.1、§16.5 的 issue 待办）。
 
-【建议】补充 Doris / StarRocks 都有的字段：`NumberUnselectedRows`（MVP 恒为 0）、`BeginTxnTimeMs`、`ReadDataTimeMs`、`WriteDataTimeMs`、`CommitAndPublishTimeMs`、`ErrorURL`（有错误行时，§8.5）、`TwoPhaseCommit`（MVP 恒为 `"false"`）。
+【建议】补充字段：`NumberUnselectedRows`（MVP 恒为 0）、`BeginTxnTimeMs`、`ReadDataTimeMs`、`WriteDataTimeMs`、`CommitAndPublishTimeMs`、`ErrorURL`（有错误行时，§8.5）、`TwoPhaseCommit`（MVP 恒为 `"false"`）。
 
 **警告（PM-4；U9【已定·项目经理 2026-11-13 决定】）**：不改变 `Status`（仍为 `Success`），在 `Message` 末尾追加警告文字，同时增加 Ferrolap 扩展字段 `Warnings`（字符串数组）。例：`"timeout 7200s exceeds stream_load_max_timeout 1800s, clamped to 1800s"`。
 
@@ -783,7 +779,7 @@ begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`，HTTP `Label Alr
 }
 ```
 
-**HTTP 状态码**：【建议】进入导入流程的请求一律 HTTP 200 + JSON，认证失败 401【待实测 Doris/StarRocks，U4】。
+**HTTP 状态码**：【建议】进入导入流程的请求一律 HTTP 200 + JSON，认证失败 401【待实测，U4】。
 
 ### 5.4 处理流程
 
@@ -820,8 +816,8 @@ axum handler
 ### 5.6 两阶段提交（阶段 1；MVP 预留接口）
 
 - **【已定·项目经理 2026-11-13 决定】** 放阶段 1，面向 Flink / Spark connector；MVP 不实现，但预留接口。
-- 外部接口事实：Doris 用 `two_phase_commit: true` header + 后续提交/中止请求；StarRocks 提供 `/api/transaction/{begin,load,prepare,commit,rollback}`（官方称可配合 Flink 实现 exactly-once）。两者不同。
-- **接口形态【已定·项目经理 2026-11-13 决定】（P-10）**：阶段 1 以 **StarRocks 事务接口**为准（`/api/transaction/{begin,load,prepare,commit,rollback}`）。Doris 的 `two_phase_commit` header 及随后的提交/中止，若能做成同一套 `TxnManager` 上的薄封装，也在阶段 1 一起做；若工作量明显变大，先把 StarRocks 接口做完并报告项目经理再排 Doris 侧。
+- 两种接口形态：`two_phase_commit: true` header + 后续提交/中止请求；以及 `/api/transaction/{begin,load,prepare,commit,rollback}`（可配合 Flink 实现 exactly-once）。两者不同。
+- **接口形态【已定·项目经理 2026-11-13 决定】（P-10）**：阶段 1 以**事务接口**为准（`/api/transaction/{begin,load,prepare,commit,rollback}`）。`two_phase_commit` header 及随后的提交/中止，若能做成同一套 `TxnManager` 上的薄封装，也在阶段 1 一起做；若工作量明显变大，先把事务接口做完并报告项目经理再排 header 形式。
 - **MVP 预留清单**（I0、I3）：`TxnState::Prepared`；`TxnManager::prepare(&TxnHandle)` 占位方法（默认返回 `Unsupported`，排除在 M1 接口冻结范围之外，阶段 1 改为 `prepare(h, pending)`）；`PendingCommit` 可序列化但阶段 0 不持久化（S5）；HTTP 路由占位（`/api/transaction/*` 与 `two_phase_commit: true` 返回 `Unsupported`）。label 从 begin 起一直由本 txn 占用，不必另设 Reserved 状态（§3.3）。
 - `commit_prepared` 和 `rollback` 是阶段 1 规划，M1 trait 中没有这两个方法。
 - 阶段 1 实现要点（存储 r3.15 §5.8）：`prepare(h, pending)` 在全部 `TableWriter.finish()` 完成后执行，用一个批次 `Expect(txns[txn] == PREPARE)` + `Put(txns[txn] = PREPARED{pending, prepared_at, prepared_deadline})`；`commit_prepared` 的 `commit_extras` 改为 `Expect(txns[txn] == PREPARED 字节)`，再走 `Committer.commit`。启动不清理 PREPARED。**`prepared_deadline`**：默认为 `prepare` 时刻加上该事务剩余的 `txn_timeout`，且不超过从 `begin` 起算的 `stream_load_max_timeout`（30m）；超时的 PREPARED 由 `reap_expired` 回滚（P-10 / A-10）。GC 按 `prepared_manifests()` 引用保护，不拖住 `oldest_active_start()`。
@@ -831,7 +827,7 @@ axum handler
 **【已定·架构师 2026-11-13 确认】** `columns` 中的 `c=expr` 和 `where` 用 `ferrolap-sql`（MySQL 方言）解析，转成 DataFusion `Expr`，由 `ferrolap-load` 自己编译成 `PhysicalExpr`，在 `RecordBatch` 上做投影和过滤。与查询共用同一个函数注册表和类型转换规则，不自写求值器：由调用方注入同一份 `FunctionRegistry` / `SessionState`；`ferrolap-load` 可依赖 datafusion，禁止依赖 `ferrolap-query`（§2.2）。
 
 - 【建议】流程：源列按 CSV/JSON 读成 Utf8（或 JSON 原生类型）的“源 schema” → 表达式在源 schema 上求值 → 再按目标列类型转换（§7.4）。`where` 过滤掉的行计入 `NumberUnselectedRows`，不计入过滤率。
-- 表达式求值出错（例如函数报错）与类型转换失败的区别：Doris 文档说明“函数计算得到的 NULL 不算转换失败”，【建议】Ferrolap 同样口径。
+- 表达式求值出错（例如函数报错）与类型转换失败的区别：函数计算得到的 NULL 不算转换失败【建议】。
 - **【已定·项目经理 2026-11-13 决定】（P-11）**：MVP 只做列名映射；`columns` 表达式与 `where` 放阶段 1。MVP 收到表达式或 `where` 时返回 `Unsupported`。
 
 ---
@@ -843,7 +839,7 @@ axum handler
 - `INSERT INTO t [(cols)] VALUES ... / SELECT ...`【已定，MVP §7.1】，由 `ferrolap-query` 的 INSERT `DataSink` 实现；按存储 §9.6 O10，`DataSink` 内部持有 `TableWriter`。
 - **事务边界（O10，已定）**：会话中的 coordinator 在语句开始时调用 `TxnManager::begin`，把 `TxnHandle` 和 `WriteOptions` 交给 `DataSink`。`DataSink` 持有 `TableWriter`，成功时用 `finish` 交回 `PendingCommit`，写入失败时调用 `TableWriter::abort`，由 coordinator 调用 `TxnManager::abort`。语句结束时由 coordinator 调用 `Committer::commit`，传入 `TxnManager::commit_extras(&h)`，并按 §4.6.1 处理结果。
 - INSERT 也有 TxnId、出现在导入历史和指标中、受 GC 的 PREPARE 保护、计入 `max_concurrent_loads`（A-11：`INSERT ... SELECT` / `INSERT ... FILES()` 同时占用一个查询名额和一个导入名额；`INSERT ... VALUES` 只占导入名额）。类型转换与 NOT NULL / VARCHAR / DECIMAL 检查由 `DataSink` 负责，建议函数放 `ferrolap-types`（S3）。
-- INSERT 的严格性：【建议】`INSERT ... VALUES / SELECT` 遇类型转换失败整句失败（MySQL 语义），不受 Stream Load `strict_mode` 影响。Doris 的对应开关是会话变量 `enable_insert_strict`，`insert_max_filter_ratio` 只对 `INSERT INTO ... FROM S3/HDFS/LOCAL()` 生效（Doris 文档）。`INSERT ... FROM FILES()` 是否提供类似的会话变量【待与项目经理 / SQL 侧对齐，U10】。
+- INSERT 的严格性：【建议】`INSERT ... VALUES / SELECT` 遇类型转换失败整句失败（MySQL 语义），不受 Stream Load `strict_mode` 影响。`INSERT ... FROM FILES()` 是否提供类似的会话变量【待与项目经理 / SQL 侧对齐，U10】。
 - MySQL 的 `BEGIN/COMMIT/ROLLBACK` 被接受但每条语句独立提交【已定，MVP §6.7】。
 - **`INSERT ... WITH LABEL`**【已定·项目经理 2026-11-13 决定，U7】**不进 MVP，阶段 1 再加**。
 - **Unique / PK 表【已定，D5 / D13】**：阶段 0 对 Unique/PK 表的 `INSERT` 必须返回 `Unsupported`，不得静默按 Duplicate 追加。阶段 1 走与 SQL 相同的全行按键 UPSERT；键冲突为 1062 / 23000。不另发明导入侧 HTTP/SQL 形态（按完整键的 `UPDATE` / `DELETE` 已由查询引擎定稿）。
@@ -863,11 +859,11 @@ axum handler
 
 ### 7.1 CSV
 
-- 解码：arrow-csv（arrow 59.x，与 DataFusion 55.2 的 `^59.2` 一致，main 对比文档依赖表）；流式，批大小【建议】8192 行或按字节切分。
+- 解码：arrow-csv（arrow 59.x，与 DataFusion 55.2 的 `^59.2` 一致，main 架构决策文档依赖表）；流式，批大小【建议】8192 行或按字节切分。
 - 分隔符：`column_separator` 默认 `\t`，`row_delimiter` 默认 `\n`。arrow-csv 是否支持任意多字节行分隔符【待实现时核实】；不支持时导入层先按行分隔符切块。
 - **`enclose` / `escape`【已定·项目经理 2026-11-13 决定】**：映射到 arrow-csv 的 quote / escape 配置；`enclose` 包围的字段内可以出现列分隔符和行分隔符，因此切块逻辑必须感知引号状态（跨 chunk 的引号字段是测试重点，§15）。
-- NULL：`\N` 表示 NULL，空字段表示空字符串（Doris 文档约定）【建议】。
-- 列数不匹配：计为过滤行（Doris 文档把“文件列数不匹配”列入 Filtered Rows），与 `strict_mode` 无关。
+- NULL：`\N` 表示 NULL，空字段表示空字符串【建议】。
+- 列数不匹配：计为过滤行，与 `strict_mode` 无关。
 
 ### 7.2 JSON
 
@@ -878,7 +874,7 @@ axum handler
 ### 7.3 Parquet
 
 - `FILES()`：MVP 支持 Parquet，并自 MVP 起支持 JSON/NDJSON（P-5）【已定】。
-- Stream Load：**不做 Parquet**【已定·项目经理 2026-11-13 决定，P-5】，与 StarRocks 一致；Stream Load 只做 CSV/JSON。Parquet 只走 `FILES()`。
+- Stream Load：**不做 Parquet**【已定·项目经理 2026-11-13 决定，P-5】；Stream Load 只做 CSV/JSON。Parquet 只走 `FILES()`。
 
 ### 7.4 类型转换（输入 → 表类型）
 
@@ -887,11 +883,11 @@ axum handler
 | 表类型（MVP §6.5） | 规则（建议，最终以查询侧共用规则为准） |
 | --- | --- |
 | BOOLEAN | `true/false/1/0`（大小写不敏感） |
-| 整数 | 十进制；**溢出视为转换失败**（Doris 文档示例：`2000` 转 TINYINT 得 NULL，按 strict_mode 处理） |
+| 整数 | 十进制；**溢出视为转换失败**（例如 `2000` 转 TINYINT 得 NULL，按 strict_mode 处理） |
 | FLOAT/DOUBLE | 标准浮点文本 |
-| DECIMAL(p,s) | 非数字文本 → 转换失败；整数位超出精度：Doris 文档称“类型满足但超出范围”不受 strict_mode 影响，Ferrolap 的处理（过滤 / 报错）【待实测 Doris 后定，U5】；小数位超出 scale 时舍入还是过滤【U5】 |
+| DECIMAL(p,s) | 非数字文本 → 转换失败；整数位超出精度时 Ferrolap 的处理（过滤 / 报错）【待定，U5】；小数位超出 scale 时舍入还是过滤【U5】 |
 | DATE / DATETIME | `YYYY-MM-DD`、`YYYY-MM-DD HH:MM:SS[.ffffff]`；`timezone` 待对齐 |
-| CHAR/VARCHAR(n) | 超长 → 过滤行（Doris 把“字符串超长”列入 Filtered Rows），与 strict_mode 无关；**按 utf8mb4 字符计长**（最多 4n 字节，**【已定·架构师 2026-11-13 确认】**）。检查在导入层，检查函数放 `ferrolap-types`，sql / storage / load 共用 |
+| CHAR/VARCHAR(n) | 超长 → 过滤行，与 strict_mode 无关；**按 utf8mb4 字符计长**（最多 4n 字节，**【已定·架构师 2026-11-13 确认】**）。检查在导入层，检查函数放 `ferrolap-types`，sql / storage / load 共用 |
 | JSON | 校验是否为合法 JSON【建议】；非法 → 转换失败 |
 | VARBINARY | CSV 中的编码方式【待对齐】 |
 
@@ -907,15 +903,7 @@ axum handler
 | 行级数据质量 | 列数不对、类型转换失败（strict_mode=true）、转换得 NULL 写入 NOT NULL 列、超长 | 计入 `NumberFilteredRows`，记录错误样本，继续导入 |
 | 事务级 | 超时、请求体超限、客户端断开、存储写入失败、`ResourceExhausted`、提交冲突重试用尽、提交前文件核对失败、过滤率超限 | abort；`Fail` + `Message` |
 
-### 8.2 strict_mode（【已定·项目经理 2026-11-13 决定】支持，默认 false；按 Doris 口径）
-
-Doris 官方文档《Handling Data Issues》（https://doris.apache.org/docs/data-operate/import/handling-messy-data ，2026-11-13 用 WebFetch 核对）原文要点：
-
-- strict mode **关闭**时：“Fields that fail conversion are set to NULL, and rows containing these NULL values are loaded along with the correct data rows.”
-- strict mode **开启**时：过滤转换失败的行。“conversion failure” 专指“原始数据非 NULL，但列类型转换后变为 NULL”；**函数计算得到的 NULL 不算**。
-- NULL 处理：“If the target column is defined as NOT NULL, all rows containing NULL values will be filtered out.”
-- 示例（TINYINT 列、允许 NULL）：`\N` → NULL（两种模式）；`"abc"` 或 `2000` → strict=ON 过滤、strict=OFF 写 NULL；`1` → 正常。DECIMAL(1,0)：`aaa` 同上；`10` 虽超出范围，但“类型满足 decimal 要求，strict mode 不影响它”。
-- 默认值：“Strict mode (strict_mode) defaults to False.” Stream Load 用 `-H "strict_mode: true"` 开启；INSERT 用会话变量 `enable_insert_strict`。
+### 8.2 strict_mode（【已定·项目经理 2026-11-13 决定】支持，默认 false）
 
 Ferrolap 对应规则（strict_mode 作用于 Stream Load；阶段 1 的批量导入与 Routine Load 同样提供该属性）：
 
@@ -935,7 +923,7 @@ Ferrolap 对应规则（strict_mode 作用于 Stream Load；阶段 1 的批量�
 
 ### 8.3 max_filter_ratio（【已定】支持；默认 0）
 
-- 计算：Doris 文档写作 `Filtered / (Filtered + Loaded)`，`Unselected Rows`（`where` 过滤）不计入；与 r0 引用的 `Filtered / (Total - Unselected)` 等价。超过阈值则导入失败。默认 0。
+- 计算：`Filtered / (Filtered + Loaded)`，`Unselected Rows`（`where` 过滤）不计入；与 r0 引用的 `Filtered / (Total - Unselected)` 等价。超过阈值则导入失败。默认 0。
 - 判定时机：**【已定·项目经理 2026-11-13 决定】（U3）**过滤率中途超限就**提前失败**（不必等请求体读完）。
 - 精度与存储（r6.3）：用户给出的十进制小数（`0`～`1`）在入口转成整数 **ppm**（百万分比，`0`～`1,000,000`）后保存和比较，接入自有值（`RoutineLoadJob` 等）不存浮点数。取整规则：超过 6 位的小数**向下截断**到 1e-6（偏严格：阈值只会变小，不会放宽）；不接受科学计数法；小于 0、大于 1 或不是十进制小数 → `InvalidArgument`（1210 / HY000）。Routine Load 默认 `1.0` 即 1,000,000。判定用整数运算：`filtered × 1,000,000 > max_filter_ratio_ppm × (filtered + loaded)` 时超限（中间值用 `u128`，不会溢出），`filtered + loaded = 0` 时不超限。
 
@@ -959,7 +947,7 @@ Ferrolap 对应规则（strict_mode 作用于 Stream Load；阶段 1 的批量�
 ### 9.1 形态
 
 - 基本形态：`INSERT INTO t SELECT ... FROM FILES('path'='s3://bucket/prefix/*.parquet', 'format'='parquet', 'credential'='my_secret')`（参数名【建议】）——同步执行，一条语句一个导入事务、一次提交，复用 §6.2 路径。
-- **不另提供**异步作业（不会做 Doris/StarRocks 的 `LOAD LABEL ... WITH S3` 或 StarRocks 的 `SUBMIT TASK AS INSERT ...` 这类作业队列，P-2）。进度查看复用同步语句结果与 `SHOW LOAD`（按 label / 事务记录）。
+- **不另提供**异步作业（不做 `LOAD LABEL ... WITH S3` 或 `SUBMIT TASK AS INSERT ...` 这类作业队列，P-2）。进度查看复用同步语句结果与 `SHOW LOAD`（按 label / 事务记录）。
 
 ### 9.2 与存储后端阶段的关系
 
@@ -985,7 +973,7 @@ MinIO 上的 Parquet/CSV 批量导入行数一致；凭证经 Secret 与 IAM/默
 
 ## 10. COPY INTO 与 Stage（阶段 2）
 
-> **【已定·项目经理 2026-11-13 决定】** `COPY INTO` / Stage 放阶段 2（`ce8718c` 的 PR 描述已被后续提交取代；main 对比文档第 7 节与路线图同为阶段 2；术语表 §2.5 同）。以下为设计草案，语法细节【待对齐】。
+> **【已定·项目经理 2026-11-13 决定】** `COPY INTO` / Stage 放阶段 2（`ce8718c` 的 PR 描述已被后续提交取代；main 架构决策文档第 7 节与路线图同为阶段 2；术语表 §2.5 同）。以下为设计草案，语法细节【待对齐】。
 
 ### 10.1 Stage 对象
 
@@ -997,7 +985,7 @@ MinIO 上的 Parquet/CSV 批量导入行数一致；凭证经 Secret 与 IAM/默
 
 catalog 新对象：键与类型由元数据 `CatalogStore` / `MetaKeys` 提供（`c/stage/`、`c/stagen/`，§4.6.2）；值格式由接入定义。草案：`StageMeta { stage_id, db_id（全局 Stage 写 0）, name, kind, url, file_format, secret_ref, created_at }`（M2 / M6 已定）。
 
-### 10.2 语法（草案，参考 Databend / Snowflake）
+### 10.2 语法（草案）
 
 ```sql
 CREATE STAGE my_stage [URL = 's3://bucket/path/' CONNECTION = (SECRET = my_secret)] [FILE_FORMAT = (TYPE = CSV ...)];
@@ -1031,11 +1019,11 @@ COPY INTO t FROM @my_stage[/path]
 
 ## 11. Kafka Routine Load 与 exactly-once（阶段 1）
 
-> 阶段 1【已定】（对比文档路线图；MVP §2.2 非目标）。以下为设计草案。
+> 阶段 1【已定】（架构决策文档路线图；MVP §2.2 非目标）。以下为设计草案。
 
-### 11.1 模型（参考 Doris）
+### 11.1 模型
 
-Doris 文档：Routine Load 作业拆成若干任务，**每个任务是一个独立事务**；支持 exactly-once。Doris 的 Kafka 消费基于 librdkafka（`property.*` 直接引用 librdkafka 配置）。
+Routine Load 作业拆成若干任务，**每个任务是一个独立事务**；支持 exactly-once。`property.*` 直接引用 librdkafka 配置。
 
 | 对象 | 内容 | 存放 |
 | --- | --- | --- |
@@ -1043,7 +1031,7 @@ Doris 文档：Routine Load 作业拆成若干任务，**每个任务是一个�
 | 进度 | `l/rl/prog/{job_id}/{partition}` = 下一条要读的 offset（接入定义） | `MetaStore`，与表头同一提交批次 |
 | 任务 | 一次“拉一批 → 写文件 → 提交”；label = `rl_<job_id>_<epoch>_<seq>` | 内存 + `txns` |
 
-SQL（Doris/StarRocks 语法子集）：`CREATE ROUTINE LOAD db.job ON t [COLUMNS ...] PROPERTIES(...) FROM KAFKA(...)`、`PAUSE / RESUME / STOP ROUTINE LOAD FOR job`、`SHOW ROUTINE LOAD [FOR job]`、`SHOW ROUTINE LOAD TASK`。
+SQL（语法子集）：`CREATE ROUTINE LOAD db.job ON t [COLUMNS ...] PROPERTIES(...) FROM KAFKA(...)`、`PAUSE / RESUME / STOP ROUTINE LOAD FOR job`、`SHOW ROUTINE LOAD [FOR job]`、`SHOW ROUTINE LOAD TASK`。
 
 ### 11.2 exactly-once 的实现
 
@@ -1070,15 +1058,15 @@ task 开始：读取 MetaStore 中 rl_progress[job, p]（每个分配给本任�
 
 ### 11.3 调度
 
-- **【已定·架构师 2026-11-13 意见】默认 `background` 调度组。** 阶段 1 起有多个计算节点时，任务数 = `min(Kafka 分区数, desired_concurrent_number, 全局上限)`（Doris 公式）。**【已定·架构师 2026-11-13 拍板 / 项目经理转达】（A-11）**：Routine Load **不计入** `max_concurrent_loads`，另受 `[server] max_concurrent_background_loads`（默认 4，初始值待压测）限制；超出返回 `ResourceExhausted`，不排队。
+- **【已定·架构师 2026-11-13 意见】默认 `background` 调度组。** 阶段 1 起有多个计算节点时，任务数 = `min(Kafka 分区数, desired_concurrent_number, 全局上限)`。**【已定·架构师 2026-11-13 拍板 / 项目经理转达】（A-11）**：Routine Load **不计入** `max_concurrent_loads`，另受 `[server] max_concurrent_background_loads`（默认 4，初始值待压测）限制；超出返回 `ResourceExhausted`，不排队。
 - **内存**【已定，§4.5】：计入用户导入 30%，不算维护 15%；只能使用同步导入腾出的余量。内存紧张时先于同步导入让路（暂停消费、提前 flush、降并发），不得把正在等待的同步导入挤成 `ResourceExhausted`。
 - 一次提交建议最多约 **490** 个 Kafka 分区（每个分区 `Expect` + `Put`，受 M6 批次上限约束，§4.6.5）；实际切分以 `MetaStore::limits()` 为准。
-- 小文件：每个任务一次提交至少产生一个 Segment；Doris 默认 `max_batch_interval` 60 秒。【建议】默认批间隔 ≥ 10 秒，配合阶段 1 的服务端攒批 / Compaction，避免触发 `max_files_per_table`。
-- 阶段 1 `MetaStore` 换 openraft 后，提交批次作为一条“带前置条件的日志项”；databend-meta 的 `TxnRequest { condition, if_then, else_then }` 可作参考形式（只参考、不依赖，决策 4）。
+- 小文件：每个任务一次提交至少产生一个 Segment。【建议】默认批间隔 ≥ 10 秒，配合阶段 1 的服务端攒批 / Compaction，避免触发 `max_files_per_table`。
+- 阶段 1 `MetaStore` 换 openraft 后，提交批次作为一条“带前置条件的日志项”；形式可参考 etcd 式 `TxnRequest { condition, if_then, else_then }`。
 
 ### 11.4 错误处理
 
-Doris：采样窗口 `max_batch_rows × 10` 内错误行数超过 `max_error_number`（默认 0）或比例超过 `max_filter_ratio`（Routine Load 默认 1.0）时作业暂停；数据质量导致的暂停不自动恢复，Kafka 故障导致的暂停自动恢复。【建议】沿用；`strict_mode` 默认 false，与 Stream Load 一致（PM-5）。
+采样窗口 `max_batch_rows × 10` 内错误行数超过 `max_error_number`（默认 0）或比例超过 `max_filter_ratio`（Routine Load 默认 1.0）时作业暂停；数据质量导致的暂停不自动恢复，Kafka 故障导致的暂停自动恢复。【建议】沿用；`strict_mode` 默认 false，与 Stream Load 一致（PM-5）。
 
 ### 11.5 格式
 
@@ -1117,7 +1105,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | SASL / TLS | 全部（PLAIN、SCRAM、GSSAPI、OAUTHBEARER；TLS） | SASL PLAIN、SCRAM-SHA-2、OAUTHBEARER；TLS（rustls）；无 GSSAPI | TLS；未见 SASL |
 | async | futures，默认 tokio 集成 | 原生 tokio | 同步 |
 | MSRV | 1.74 | 0.6.0 为 1.85；main 分支 1.95（未发布） | master 1.85 |
-| 生产使用 | Doris 的 BE（对应 Ferrolap 计算节点）用 librdkafka | README：最初用于 InfluxDB 3.0，“but no longer is” | — |
+| 生产使用 | 广泛 | README：最初用于 InfluxDB 3.0，“but no longer is” | — |
 
 ### 12.2 与本项目约束的对照
 
@@ -1164,7 +1152,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 
 ### 14.2 导入历史与 SHOW
 
-- 【建议】`SHOW LOAD [FROM db] [WHERE LABEL = '...']` 与 `information_schema.loads`：从 `txns` + `labels` 生成（保留期内）。Doris 默认不记录 Stream Load 历史（需 `enable_stream_load_record`）；Ferrolap 因 label 本来就存 3 天，可直接提供。
+- 【建议】`SHOW LOAD [FROM db] [WHERE LABEL = '...']` 与 `information_schema.loads`：从 `txns` + `labels` 生成（保留期内）。Ferrolap 因 label 本来就存 3 天，可直接提供。
 - `SHOW PROCESSLIST` 是否显示进行中的导入【待对齐】。
 
 ### 14.3 tracing 与日志
@@ -1181,7 +1169,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | 模糊测试 | 解码器：任意字节输入不 panic、不超内存 | 每日 |
 | 属性测试 | “txn 为 VISIBLE ⇔ 数据可见”；同 label 并发 N 次在 begin 即只成功一次；ABORTED 的 label 可复用（含 S8：Conflict 后 abort 再以同一 label 重试成功）；提交时 `PreconditionFailed`（label 被改写）的映射 | 每个 PR |
 | 故障注入 | 在 begin 后、写文件中、finish 后、提交批次前、提交批次后、响应前 kill；重启后 PREPARE 被置 ABORTED、PREPARED 保留、孤儿文件被 GC；提交前删掉一个数据文件，验证提交前核对使导入 `Fail` | 每个 PR（小规模）/ 每日 |
-| 兼容性 | Doris/StarRocks 文档中的 curl 示例原样回放；DataX / Flink connector / Doris Streamloader 冒烟【待选定清单】 | 每日 |
+| 兼容性 | 常见 Stream Load curl 示例原样回放；DataX / Flink connector 冒烟【待选定清单】 | 每日 |
 | 规模 | 10GB CSV：RSS 不随文件线性增长；全部导入内存不超过配置比例；TPC-H 派生 SF10 经 Stream Load 与 FILES() 导入后行数一致（数据由 `tpchgen` 运行时生成，不入库，MVP §8） | 每日 / 每周 |
 | 超时与断连 | `timeout` 到期、超过上限被截断、客户端中途断开、`Expect: 100-continue` 下认证失败不读请求体；启动时宽限期检查（超时上限 ≥ `orphan_grace_period` 时拒绝启动） | 每个 PR |
 | 资源 | `max_files_per_table` 在 writer 预检 / 写入中 / 提交终检三次触发时的响应（S7）；`max_concurrent_loads` / `max_concurrent_background_loads` 超限直接返回 `ResourceExhausted`（A-11）；超过单次内存上限提前 flush；不得因维护 / Routine Load 占用而把同步导入打成 `ResourceExhausted`；只有这次同步导入自身会使同步导入合计超过 30% 才对该导入返回 `ResourceExhausted`（§4.5）；TRUNCATE 后提交返回 `Conflict` 且不 rebase（S10） | 每个 PR |
@@ -1203,7 +1191,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | P-2 | 阶段 1 不另做异步批量作业 / Broker Load 式作业队列；对象存储批量导入即同步 `INSERT ... SELECT FROM FILES()`。服务端攒批仍在阶段 1，但不是异步作业 API | 项目经理 2026-11-13 决定 |
 | P-5 | `FILES()` 从 MVP 起支持 JSON/NDJSON；Stream Load 不做 Parquet，Parquet 只走 `FILES()` | 项目经理 2026-11-13 决定 |
 | P-9 | M6 导入性能门槛先不采纳为已定指标；未经项目经理确认前继续标「提议、待确认」 | 项目经理 2026-11-13 决定 |
-| P-10 / A-10 | 阶段 1 以 StarRocks 事务接口为准；Doris `two_phase_commit` 若能做成同一套 TxnManager 上的薄封装则同期做，否则先做完 StarRocks 再报告。`prepared_deadline` 与宽限期规则见 §1.9 | 项目经理 2026-11-13 决定 |
+| P-10 / A-10 | 阶段 1 以 `/api/transaction/{begin,load,prepare,commit,rollback}` 事务接口为准；`two_phase_commit` header 形式若能做成同一套 TxnManager 薄封装则同期做，否则先做完事务接口再报告。`prepared_deadline` 与宽限期规则见 §1.9 | 项目经理 2026-11-13 决定 |
 | P-11 | MVP 只做列名映射；`columns` 表达式与 `where` 放阶段 1 | 项目经理 2026-11-13 决定 |
 | P-12 | Iceberg 增量导入不进阶段 0/1/2 必达范围，随可选 M9 之后再评估 | 项目经理 2026-11-13 决定 |
 | U1、U2、U3、U7、U9 | 自动 label 为 `ferrolap_` + UUIDv7；未知 header 忽略并警告；过滤率中途超限提前失败；`INSERT ... WITH LABEL` 阶段 1 再加；警告用 `Message` 追加并加 `Warnings` | 项目经理 2026-11-13 决定 |
@@ -1214,7 +1202,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | S4 / 内存口径 | 见 §4.5 | 架构师确认；已与存储 **r3.15** 对齐（口径自 r3.7 起稳定） |
 | S10 TRUNCATE | 导入中途 TRUNCATE 返回 `Conflict`，不进表头重试、不 rebase；靠 `data_epoch` 检测。DROP 仍为 `TableNotFound` | 架构师确认与存储 r3.2 起（含 r3.15）已对齐（P-c） |
 | 维护内存与 Routine Load 内存 | 维护不计入 30%；Routine Load 算进 30%，不算 15%；让路顺序见 §4.5 | 架构师确认；存储 r3.5 / r3.7 写入，r3.15 保持 |
-| Routine Load 里程碑 | **阶段 1**（与 FILES 读 S3、Stream Load 2PC 一起）；COPY INTO / Stage 在阶段 2。架构师曾建议改到阶段 2，现已收回 | 对比文档与项目经理原范围；架构师收回；存储 r3.7 起 |
+| Routine Load 里程碑 | **阶段 1**（与 FILES 读 S3、Stream Load 2PC 一起）；COPY INTO / Stage 在阶段 2。架构师曾建议改到阶段 2，现已收回 | 架构决策文档与项目经理原范围；架构师收回；存储 r3.7 起 |
 | A-9 | 两项 30m 超时、宽限期检查、提交前核对已写入总体方案草案 v5 | 架构师确认；现以 v5 为准 |
 | A-8 依赖方向 | `ferrolap-load` 可依赖 datafusion，禁止依赖 `ferrolap-query`（CI 检查）；query 可依赖 load | 架构师确认 |
 | AC-4 label 预占 | begin 预占；提交时 `Expect(x/lbl==txn)` + `Expect(x/txn==PREPARE)`；已写入总体方案草案 v5 | 架构师确认；现以 v5 为准 |
@@ -1250,10 +1238,10 @@ M1–M7 已全部退结，见 §4.6。实现期若文档个别用名或 `max_bat
 
 | # | 问题 |
 | --- | --- |
-| U4 | HTTP 状态码策略需实测 Doris/StarRocks 后确认 |
-| U5（余） | DECIMAL 小数位超出 scale 时舍入还是过滤；DECIMAL 整数位超范围在两种 `strict_mode` 下的处理（需实测 Doris）。VARCHAR 计长已定 |
+| U4 | HTTP 状态码策略需实测后确认 |
+| U5（余） | DECIMAL 小数位超出 scale 时舍入还是过滤；DECIMAL 整数位超范围在两种 `strict_mode` 下的处理（需实测）。VARCHAR 计长已定 |
 | U6 | 单个 Stream Load 内部是否并行解码（多 writer，S11） |
-| U10 | `INSERT ... FROM FILES()` 是否提供类似 Doris `enable_insert_strict` / `insert_max_filter_ratio` 的会话变量 |
+| U10 | `INSERT ... FROM FILES()` 是否提供类似 `enable_insert_strict` / `insert_max_filter_ratio` 的会话变量 |
 
 ---
 
@@ -1261,18 +1249,11 @@ M1–M7 已全部退结，见 §4.6。实现期若文档个别用名或 `max_bat
 
 **总体方案（权威：草案 v5）**
 - `docs/design/phase1-standalone-mvp.md`（草案 v5）。文中「MVP §x」指该文件对应章节。
-- 对比文档：`docs/architecture/olap-architecture-comparison.md`。PR #1：https://github.com/ferrolap/ferrolap/pull/1 。总体方案依据是草案 v5，不是 `4a2d2bb` 上的 MVP v2。
+- 架构决策文档：`docs/architecture/architecture-decisions.md`。PR #1：https://github.com/ferrolap/ferrolap/pull/1 。总体方案依据是草案 v5，不是 `4a2d2bb` 上的 MVP v2。
 - **存储设计 r3.15**：`docs/design/storage-layer.md`。存储接口、S1–S12、内存配置名、Routine Load 阶段与 HSAP 排期以该文件为准。本文不再把 r3.3 / r3.4 / r3.7 / r3.8 / r3.9 / r3.10 / r3.11 / r3.12 / r3.13 当作现行版本
 - **分布式与元数据设计**：`docs/design/metadata.md` §1.3–1.9、§2.9、§3.6–3.8、§7.3、§11.3（M1–M7）
 - 术语表：`docs/glossary.md`
 - `docs/test/benchmarks.md`（其中 M6 导入性能门槛为提议值，待确认，P-9）；`dm-meta.proto`（只参考，不入库）
-
-**Doris / StarRocks（2026-11-13 查阅）**
-- Doris 数据问题处理（strict_mode、max_filter_ratio）：https://doris.apache.org/docs/data-operate/import/handling-messy-data
-- Doris Stream Load：https://doris.apache.org/docs/data-operate/import/import-way/stream-load-manual （label 保留 3 天；此 3 天是保留期，不是导入超时）
-- Doris Routine Load：https://doris.apache.org/docs/data-operate/import/import-way/routine-load-manual
-- StarRocks Stream Load 事务接口：https://docs.starrocks.io/docs/loading/Stream_Load_transaction_interface/
-- 导入总览：https://doris.apache.org/docs/data-operate/import/load-manual ；https://docs.starrocks.io/docs/loading/loading_introduction/
 
 **Kafka 客户端（2026-11-13 查阅）**
 - rdkafka：https://crates.io/crates/rdkafka ；https://github.com/fede1024/rust-rdkafka

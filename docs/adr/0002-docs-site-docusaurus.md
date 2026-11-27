@@ -30,7 +30,7 @@
 | --- | --- | --- | --- | --- |
 | 许可证 | MPL-2.0 | **MIT** | MIT | MIT / BSD-2-Clause；可靠中文搜索在 Insiders |
 | i18n | 外挂 Gettext | **官方一等** | 官方 locales | 单配置一种语言，或多项目 / 插件 |
-| 版本化 | 无内置 | **官方 versioning**（Doris 官网同方案） | 无内置 | mike 成熟 |
+| 版本化 | 无内置 | **官方 versioning** | 无内置 | mike 成熟 |
 | 中文搜索 | 主干对 CJK 仍弱 | easyops 本地插件，MIT | MiniSearch + Intl.Segmenter | jieba 能力偏向 Insiders |
 | 维护前景 | 活跃 | 活跃 | 活跃 | **2027-05-05 EOL**，不适合新项目 |
 

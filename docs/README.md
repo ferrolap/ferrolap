@@ -1,10 +1,10 @@
 # 文档索引
 
-Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库，设计上借鉴 Apache Doris、StarRocks 等系统。
+Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 
 ## 架构
 
-- [架构选型：主流 OLAP 系统逐模块对比](architecture/olap-architecture-comparison.md)：主架构对比（Doris、StarRocks、Hologres、ClickHouse、Databend、DuckDB、DataFusion、Snowflake）。
+- [架构决策与路线图](architecture/architecture-decisions.md)：各模块取舍、已定决策、分阶段路线图与关键风险。
 
 ## 设计
 
@@ -36,7 +36,3 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库，设计上借鉴 Apache D
 ## 品牌
 
 - [品牌与 Logo](brand/README.md)：定稿 Logo（v4 B「负形 F」）、色值与使用说明。
-
-## 归档
-
-- [架构选型：Doris vs StarRocks 逐模块对比](archive/doris-vs-starrocks.md)：已被主架构对比取代，仅作历史保留。
