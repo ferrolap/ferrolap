@@ -5,7 +5,9 @@
 #![deny(missing_docs)]
 
 mod kv_engine;
+mod leases;
 mod lock;
+mod watch;
 
 pub use kv_engine::KvEngine;
 pub use lock::{DataDirLock, DataDirLockError};
@@ -19,9 +21,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use ferrolap_catalog::{
     BatchOutcome, IdSequence, KeyRange, LeaseId, LeaseInfo, ListCursor, ListPage, MetaError,
-    MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, ReadOptions, Revision, WatchStart,
-    WatchStream,
+    MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, ReadOptions, Revision, WatchEvent,
+    WatchStart, WatchStream,
 };
+
+use kv_engine::{begin_read, begin_write};
+use redb::WriteTransaction;
+use watch::Watches;
 
 /// Durability of a redb metadata commit.
 pub const COMMIT_DURABILITY: redb::Durability = redb::Durability::Immediate;
@@ -29,6 +35,7 @@ pub const COMMIT_DURABILITY: redb::Durability = redb::Durability::Immediate;
 /// Single-node metadata store backed by a redb file.
 pub struct RedbMetaStore {
     db: Arc<redb::Database>,
+    watches: Arc<Watches>,
 }
 
 impl RedbMetaStore {
@@ -38,7 +45,11 @@ impl RedbMetaStore {
             MetaError::Internal(format!("open redb {}: {err}", path.as_ref().display()))
         })?;
         KvEngine::initialize(&db)?;
-        Ok(Self { db: Arc::new(db) })
+        let (_, revision) = begin_read(&db, ReadOptions::default())?;
+        Ok(Self {
+            db: Arc::new(db),
+            watches: Arc::new(Watches::new(revision)),
+        })
     }
 
     async fn blocking<T: Send + 'static>(
@@ -49,6 +60,39 @@ impl RedbMetaStore {
         tokio::task::spawn_blocking(move || operation(&db))
             .await
             .map_err(|err| MetaError::Internal(format!("spawn_blocking: {err}")))?
+    }
+
+    async fn write<T: Send + 'static>(
+        &self,
+        operation: impl Fn(&WriteTransaction, u64, &mut Vec<WatchEvent>) -> MetaResult<T>
+        + Send
+        + 'static,
+        should_commit: impl FnOnce(&T) -> bool + Send + 'static,
+    ) -> MetaResult<T> {
+        let watches = Arc::clone(&self.watches);
+        self.blocking(move |db| {
+            watches.write(|committed| {
+                let mut txn = begin_write(db)?;
+                let now = leases::now_ms();
+                let mut events = Vec::new();
+                if leases::reap(&txn, now, &mut events)? {
+                    // Reclamation is independent of the outcome of the requested write.
+                    txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
+                    committed.append(&mut events);
+                    txn = begin_write(db)?;
+                }
+
+                let result = operation(&txn, now, &mut events)?;
+                if should_commit(&result) {
+                    txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
+                    committed.extend(events);
+                } else {
+                    txn.abort().map_err(kv_engine::redb_error)?;
+                }
+                Ok(result)
+            })
+        })
+        .await
     }
 }
 
@@ -71,8 +115,11 @@ impl MetaStore for RedbMetaStore {
     }
 
     async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
-        self.blocking(move |db| KvEngine::write_batch(db, &ops))
-            .await
+        self.write(
+            move |txn, now, events| KvEngine::apply_at(txn, &ops, now, events),
+            |outcome| matches!(outcome, BatchOutcome::Applied { .. }),
+        )
+        .await
     }
 
     async fn next_id(&self, seq: IdSequence, n: u64) -> MetaResult<Range<u64>> {
@@ -93,20 +140,31 @@ impl MetaStore for RedbMetaStore {
             .await
     }
 
-    async fn lease_grant(&self, _ttl: Duration) -> MetaResult<LeaseInfo> {
-        Err(MetaError::Unsupported("redb lease_grant".into()))
+    async fn lease_grant(&self, ttl: Duration) -> MetaResult<LeaseInfo> {
+        self.write(move |txn, now, _| leases::grant(txn, ttl, now), |_| true)
+            .await
     }
 
-    async fn lease_keep_alive(&self, _id: LeaseId) -> MetaResult<LeaseInfo> {
-        Err(MetaError::Unsupported("redb lease_keep_alive".into()))
+    async fn lease_keep_alive(&self, id: LeaseId) -> MetaResult<LeaseInfo> {
+        self.write(
+            move |txn, now, _| leases::keep_alive(txn, id, now),
+            |_| true,
+        )
+        .await
     }
 
-    async fn lease_revoke(&self, _id: LeaseId) -> MetaResult<()> {
-        Err(MetaError::Unsupported("redb lease_revoke".into()))
+    async fn lease_revoke(&self, id: LeaseId) -> MetaResult<()> {
+        self.write(
+            move |txn, now, events| leases::revoke(txn, id, now, events),
+            |_| true,
+        )
+        .await
     }
 
-    async fn watch(&self, _range: KeyRange, _start: WatchStart) -> MetaResult<WatchStream> {
-        Err(MetaError::Unsupported("redb watch".into()))
+    async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream> {
+        let watches = Arc::clone(&self.watches);
+        self.blocking(move |db| watches.subscribe(db, range, start))
+            .await
     }
 }
 

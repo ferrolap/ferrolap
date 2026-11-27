@@ -36,7 +36,7 @@ pub use meta::{
     BatchOutcome, IdSequence, KEY_SPACE_END_LEN, KeyRange, LeaseId, LeaseInfo, LimitKind,
     ListCursor, ListPage, MetaError, MetaExpect, MetaKey, MetaLimits, MetaOp, MetaResult,
     MetaStore, MetaWrite, ReadConsistency, ReadOptions, Revision, WatchEvent, WatchStart,
-    WatchStream,
+    WatchStream, watch_stream_from_fn,
 };
 pub use record::{
     LABEL_RECORD_FORMAT_VERSION, LabelRecord, TxnOwner, decode_label_record, encode_label_record,

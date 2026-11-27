@@ -4,16 +4,19 @@ use std::ops::Range;
 use bytes::Bytes;
 use ferrolap_catalog::{
     BatchOutcome, IdSequence, KeyRange, ListCursor, ListPage, MetaError, MetaKey, MetaLimits,
-    MetaOp, MetaResult, ReadOptions, Revision,
+    MetaOp, MetaResult, ReadOptions, Revision, WatchEvent,
 };
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
 
 use crate::COMMIT_DURABILITY;
+use crate::leases::{
+    BINDINGS, LEASES, LeaseRecord, LeaseVisibility, now_ms, reap, require_live_lease,
+};
 
-const KV: TableDefinition<&[u8], (u64, &[u8])> = TableDefinition::new("kv");
-const SYS: TableDefinition<&str, u64> = TableDefinition::new("sys");
+pub(crate) const KV: TableDefinition<&[u8], (u64, &[u8])> = TableDefinition::new("kv");
+pub(crate) const SYS: TableDefinition<&str, u64> = TableDefinition::new("sys");
 const FORMAT: &str = "format_version";
 const FORMAT_VERSION: u64 = 1;
 const REVISION: &str = "revision";
@@ -28,10 +31,7 @@ impl KvEngine {
             let mut sys = txn.open_table(SYS).map_err(redb_error)?;
             let version = sys.get(FORMAT).map_err(redb_error)?.map(|v| v.value());
             match version {
-                Some(FORMAT_VERSION) => {
-                    drop(sys);
-                    return txn.abort().map_err(redb_error);
-                }
+                Some(FORMAT_VERSION) => {}
                 Some(version) => {
                     return Err(MetaError::Internal(format!(
                         "unsupported redb metadata format version {version}"
@@ -44,78 +44,86 @@ impl KvEngine {
                 }
             }
         }
+        txn.open_table(LEASES).map_err(redb_error)?;
+        txn.open_table(BINDINGS).map_err(redb_error)?;
         txn.commit().map_err(redb_error)
-    }
-
-    pub(crate) fn write_batch(db: &Database, ops: &[MetaOp]) -> MetaResult<BatchOutcome> {
-        let txn = begin_write(db)?;
-        match Self::apply_batch(&txn, ops) {
-            Ok(outcome @ BatchOutcome::Applied { .. }) => {
-                txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
-                Ok(outcome)
-            }
-            Ok(outcome @ BatchOutcome::Conflict { .. }) => {
-                txn.abort().map_err(redb_error)?;
-                Ok(outcome)
-            }
-            Err(err) => {
-                let _ = txn.abort();
-                Err(err)
-            }
-        }
     }
 
     /// Validate and apply a batch in an open write transaction on an initialized metadata database.
     ///
-    /// Checks Phase 0 limits, rejects leased puts, and evaluates expectations in
-    /// batch order against the state before the batch. On success, applies the
-    /// mutations in order and advances the revision once.
+    /// Reaps expired leases in the caller's transaction before checking Phase 0
+    /// limits and lease validity. It then evaluates expectations in batch order
+    /// against the post-reap state. On success, applies mutations in order and
+    /// advances the revision once more.
     ///
     /// The caller controls durability and transaction completion. Abort the
     /// transaction on conflict or error.
     pub fn apply_batch(txn: &WriteTransaction, ops: &[MetaOp]) -> MetaResult<BatchOutcome> {
+        Self::apply_at(txn, ops, now_ms(), &mut Vec::new())
+    }
+
+    pub(crate) fn apply_at(
+        txn: &WriteTransaction,
+        ops: &[MetaOp],
+        now: u64,
+        events: &mut Vec<WatchEvent>,
+    ) -> MetaResult<BatchOutcome> {
+        reap(txn, now, events)?;
         MetaLimits::phase0().check_batch(ops)?;
-        if ops.iter().any(|op| matches!(op, MetaOp::PutLeased { .. })) {
-            return Err(MetaError::Unsupported("redb PutLeased".into()));
-        }
         let mut kv = txn.open_table(KV).map_err(redb_error)?;
+        let mut bindings = txn.open_table(BINDINGS).map_err(redb_error)?;
+        let leases = txn.open_table(LEASES).map_err(redb_error)?;
+        for op in ops {
+            if let MetaOp::PutLeased { lease, .. } = op {
+                require_live_lease(&leases, *lease, now)?;
+            }
+        }
+        let visibility = LeaseVisibility::new(&bindings, &leases, now);
         for op in ops {
             if let MetaOp::Expect { key, expected } = op {
-                let entry = kv.get(key.as_slice()).map_err(redb_error)?;
-                let actual = entry.as_ref().map(|entry| entry.value().1);
-                if actual != expected.as_deref() {
+                let actual = read_value(&kv, &visibility, key.as_slice())?;
+                if actual != *expected {
                     return Ok(BatchOutcome::Conflict {
                         key: key.clone(),
-                        actual: actual.map(Bytes::copy_from_slice),
+                        actual,
                     });
                 }
             }
         }
 
-        let mut sys = txn.open_table(SYS).map_err(redb_error)?;
-        let revision = current_revision(&sys)?
-            .0
-            .checked_add(1)
-            .ok_or_else(|| MetaError::Internal("metadata revision overflow".into()))?;
+        let revision = advance_revision(txn)?;
         for op in ops {
-            match op {
-                MetaOp::Put { key, value } => {
-                    kv.insert(key.as_slice(), (revision, value.as_ref()))
-                        .map_err(redb_error)?;
-                }
+            let (key, value, lease) = match op {
+                MetaOp::Put { key, value } => (key, value, None),
+                MetaOp::PutLeased { key, value, lease } => (key, value, Some(*lease)),
                 MetaOp::Delete { key } => {
-                    kv.remove(key.as_slice()).map_err(redb_error)?;
+                    bindings.remove(key.as_slice()).map_err(redb_error)?;
+                    if kv.remove(key.as_slice()).map_err(redb_error)?.is_some() {
+                        events.push(WatchEvent::Delete {
+                            key: MetaKey::new(Bytes::copy_from_slice(key.as_slice())),
+                            revision,
+                        });
+                    }
+                    continue;
                 }
-                MetaOp::Expect { .. } => {}
-                MetaOp::PutLeased { .. } => {
-                    unreachable!("leased puts are rejected before applying")
-                }
+                MetaOp::Expect { .. } => continue,
+            };
+            kv.insert(key.as_slice(), (revision.0, value.as_ref()))
+                .map_err(redb_error)?;
+            if let Some(lease) = lease {
+                bindings
+                    .insert(key.as_slice(), lease.0)
+                    .map_err(redb_error)?;
+            } else {
+                bindings.remove(key.as_slice()).map_err(redb_error)?;
             }
+            events.push(WatchEvent::Put {
+                key: MetaKey::new(Bytes::copy_from_slice(key.as_slice())),
+                value: Bytes::copy_from_slice(value),
+                revision,
+            });
         }
-        sys.insert(REVISION, revision).map_err(redb_error)?;
-        Ok(BatchOutcome::Applied {
-            revision: Revision(revision),
-        })
+        Ok(BatchOutcome::Applied { revision })
     }
 
     pub(crate) fn next_id(db: &Database, seq: IdSequence, n: u64) -> MetaResult<Range<u64>> {
@@ -153,7 +161,13 @@ impl KvEngine {
     pub(crate) fn get(db: &Database, key: &[u8], opt: ReadOptions) -> MetaResult<Option<Bytes>> {
         let (txn, _) = begin_read(db, opt)?;
         let kv = txn.open_table(KV).map_err(redb_error)?;
-        read_value(&kv, key)
+        let bindings = txn.open_table(BINDINGS).map_err(redb_error)?;
+        let leases = txn.open_table(LEASES).map_err(redb_error)?;
+        read_value(
+            &kv,
+            &LeaseVisibility::new(&bindings, &leases, now_ms()),
+            key,
+        )
     }
 
     pub(crate) fn read_many(
@@ -163,9 +177,12 @@ impl KvEngine {
     ) -> MetaResult<(Revision, Vec<Option<Bytes>>)> {
         let (txn, revision) = begin_read(db, opt)?;
         let kv = txn.open_table(KV).map_err(redb_error)?;
+        let bindings = txn.open_table(BINDINGS).map_err(redb_error)?;
+        let leases = txn.open_table(LEASES).map_err(redb_error)?;
+        let visibility = LeaseVisibility::new(&bindings, &leases, now_ms());
         let values = keys
             .iter()
-            .map(|key| read_value(&kv, key.as_slice()))
+            .map(|key| read_value(&kv, &visibility, key.as_slice()))
             .collect::<MetaResult<_>>()?;
         Ok((revision, values))
     }
@@ -201,30 +218,39 @@ impl KvEngine {
             None => range.start.as_slice(),
         };
         let kv = txn.open_table(KV).map_err(redb_error)?;
-        let mut entries = kv.range(start..range.end.as_slice()).map_err(redb_error)?;
-        for entry in entries.by_ref().take(limit) {
+        let bindings = txn.open_table(BINDINGS).map_err(redb_error)?;
+        let leases = txn.open_table(LEASES).map_err(redb_error)?;
+        let visibility = LeaseVisibility::new(&bindings, &leases, now_ms());
+        for entry in kv.range(start..range.end.as_slice()).map_err(redb_error)? {
             let (key, value) = entry.map_err(redb_error)?;
+            let key = key.value();
+            if !visibility.contains(key)? {
+                continue;
+            }
+            if page.pairs.len() == limit {
+                page.next = Some(ListCursor(Bytes::copy_from_slice(key)));
+                break;
+            }
             page.pairs.push((
-                MetaKey(Bytes::copy_from_slice(key.value())),
+                MetaKey(Bytes::copy_from_slice(key)),
                 Bytes::copy_from_slice(value.value().1),
             ));
-        }
-        if let Some(entry) = entries.next() {
-            let (key, _) = entry.map_err(redb_error)?;
-            page.next = Some(ListCursor(Bytes::copy_from_slice(key.value())));
         }
         Ok(page)
     }
 }
 
-fn begin_write(db: &Database) -> MetaResult<WriteTransaction> {
+pub(crate) fn begin_write(db: &Database) -> MetaResult<WriteTransaction> {
     // redb waits for the active writer before returning a write transaction.
     let mut txn = db.begin_write().map_err(redb_error)?;
     txn.set_durability(COMMIT_DURABILITY).map_err(redb_error)?;
     Ok(txn)
 }
 
-fn begin_read(db: &Database, opt: ReadOptions) -> MetaResult<(ReadTransaction, Revision)> {
+pub(crate) fn begin_read(
+    db: &Database,
+    opt: ReadOptions,
+) -> MetaResult<(ReadTransaction, Revision)> {
     let txn = db.begin_read().map_err(redb_error)?;
     let revision = current_revision(&txn.open_table(SYS).map_err(redb_error)?)?;
     if opt.min_revision.is_some_and(|min| revision < min) {
@@ -247,16 +273,33 @@ fn sequence_start(sys: &impl ReadableTable<&'static str, u64>, key: &str) -> Met
         .map_or(1, |entry| entry.value()))
 }
 
-fn read_value(
-    kv: &impl ReadableTable<&'static [u8], (u64, &'static [u8])>,
-    key: &[u8],
-) -> MetaResult<Option<Bytes>> {
-    Ok(kv
-        .get(key)
-        .map_err(redb_error)?
-        .map(|entry| Bytes::copy_from_slice(entry.value().1)))
+pub(crate) fn advance_revision(txn: &WriteTransaction) -> MetaResult<Revision> {
+    let mut sys = txn.open_table(SYS).map_err(redb_error)?;
+    let revision = current_revision(&sys)?
+        .0
+        .checked_add(1)
+        .ok_or_else(|| MetaError::Internal("metadata revision overflow".into()))?;
+    sys.insert(REVISION, revision).map_err(redb_error)?;
+    Ok(Revision(revision))
 }
 
-fn redb_error(err: impl Display) -> MetaError {
+fn read_value(
+    kv: &impl ReadableTable<&'static [u8], (u64, &'static [u8])>,
+    visibility: &LeaseVisibility<
+        '_,
+        impl ReadableTable<&'static [u8], u64>,
+        impl ReadableTable<u64, LeaseRecord>,
+    >,
+    key: &[u8],
+) -> MetaResult<Option<Bytes>> {
+    let Some(entry) = kv.get(key).map_err(redb_error)? else {
+        return Ok(None);
+    };
+    Ok(visibility
+        .contains(key)?
+        .then(|| Bytes::copy_from_slice(entry.value().1)))
+}
+
+pub(crate) fn redb_error(err: impl Display) -> MetaError {
     MetaError::Internal(format!("redb metadata: {err}"))
 }

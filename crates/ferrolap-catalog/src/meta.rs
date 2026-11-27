@@ -341,6 +341,18 @@ pub type MetaResult<T> = std::result::Result<T, MetaError>;
 /// Asynchronous stream of metadata watch events or errors.
 pub type WatchStream = futures::stream::BoxStream<'static, MetaResult<WatchEvent>>;
 
+/// Builds a watch stream from an asynchronous step function and its state.
+///
+/// Return the next event and updated state to continue, or `None` to end the stream.
+pub fn watch_stream_from_fn<S, F, Fut>(state: S, step: F) -> WatchStream
+where
+    S: Send + 'static,
+    F: FnMut(S) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Option<(MetaResult<WatchEvent>, S)>> + Send + 'static,
+{
+    Box::pin(futures::stream::unfold(state, step))
+}
+
 /// Byte-keyed metadata service with atomic conditional batches and ID allocation.
 #[async_trait]
 pub trait MetaStore: Send + Sync + 'static {
