@@ -41,8 +41,7 @@ async fn start(engine: &Arc<Engine>) -> MysqlServer {
 }
 
 fn opts(server: &MysqlServer, user: &str, password: &str) -> mysql_async::OptsBuilder {
-    // Settings are supplied so mysql_async does not query @@ variables,
-    // which COM_QUERY does not serve yet.
+    // Settings skip optional @@ variable probes after login.
     mysql_async::OptsBuilder::default()
         .ip_or_hostname(server.local_addr().ip().to_string())
         .tcp_port(server.local_addr().port())

@@ -5,8 +5,8 @@
 //! does not import the storage crate. The pinned opensrv-mysql git dependency
 //! speaks the handshake and command loop; this crate supplies the shim.
 //! [`resultset`] turns Arrow result batches into MySQL column metadata and
-//! text-protocol rows (§6.4, §6.5). Query execution over `COM_QUERY` is not
-//! part of the listen/handshake slice.
+//! text-protocol rows (§6.4, §6.5). `COM_QUERY` is split at this layer and
+//! executed one statement at a time through [`ferrolap_protocol::QueryBackend`].
 
 #![deny(missing_docs)]
 

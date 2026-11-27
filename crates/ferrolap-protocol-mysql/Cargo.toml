@@ -13,7 +13,9 @@ arrow = { workspace = true }
 async-trait = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-protocol = { workspace = true }
+ferrolap-sql = { workspace = true }
 ferrolap-types = { workspace = true }
+futures = { workspace = true }
 # Pinned git rev, TLS off. Do not switch this to crates.io 0.7.0 or enable `tls`.
 opensrv-mysql = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["net"] }

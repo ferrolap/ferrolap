@@ -20,16 +20,22 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use ferrolap_common::{Error, MysqlConfig, Result};
 use ferrolap_protocol::{
-    ClientInfo, Credential, IdentifierPolicyKind, QueryBackend, SessionHandle, SessionOptions,
-    ShutdownSignal, SqlDialectKind,
+    ClientInfo, Credential, IdentifierPolicyKind, QueryBackend, QueryOutput, SessionHandle,
+    SessionOptions, ShutdownSignal, SqlDialectKind,
 };
+use ferrolap_sql::split_statements;
+use futures::StreamExt;
 use opensrv_mysql::{
-    AsyncMysqlIntermediary, AsyncMysqlShim, InitWriter, ParamParser, QueryResultWriter,
+    AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnFlags, ColumnType,
+    InitWriter, IntermediaryOptions, OkResponse, ParamParser, QueryResultWriter,
     StatementMetaWriter,
 };
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+
+use crate::map_error_kind;
+use crate::resultset::{columns_for_schema, text_rows};
 
 /// Upstream greeting scramble. `salt` must not return this fixed value.
 const UPSTREAM_FIXED_SALT: [u8; SALT_LEN] = *b";X,po_k}>o6^Wz!/kM}N";
@@ -263,10 +269,10 @@ where
 
     async fn on_query<'a>(
         &'a mut self,
-        _query: &'a str,
+        query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        reject_command(results).await
+        run_query(&self.state, query, results).await
     }
 
     async fn on_init<'a>(
@@ -282,6 +288,184 @@ where
             .await?;
         Ok(())
     }
+}
+
+/// 在协议层拆开 COM_QUERY：逐条 `execute`，按序写结果集。
+///
+/// 客户端未声明 `CLIENT_MULTI_STATEMENTS` 却发来多条语句时整段拒绝，一条也不执行。
+/// 中途失败时已成功的结果仍发出，随后跟 ERR，停止后续语句。
+async fn run_query<W>(
+    state: &ConnectionState,
+    query: &str,
+    mut results: QueryResultWriter<'_, W>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    let allow_multi = results
+        .client_capabilities()
+        .contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
+    let split = split_statements(query);
+    if split.statements.is_empty() {
+        let error = split
+            .error
+            .unwrap_or_else(|| Error::parse("expected a SQL statement"));
+        return write_error(results, &error).await;
+    }
+    let is_multi = split.statements.len() > 1 || split.error.is_some();
+    if is_multi && !allow_multi {
+        return write_error(
+            results,
+            &Error::unsupported("multiple statements require CLIENT_MULTI_STATEMENTS"),
+        )
+        .await;
+    }
+    let session = lock_mutex(&state.session).as_ref().copied();
+    let Some(session) = session else {
+        return write_error(
+            results,
+            &Error::internal("COM_QUERY received before a session was opened"),
+        )
+        .await;
+    };
+    let last = split.statements.len() - 1;
+    let trailing_error = split.error.is_some();
+    for (index, sql) in split.statements.iter().enumerate() {
+        let more = index < last || trailing_error;
+        match state.backend.execute(&session, sql).await {
+            Ok(output) => match write_output(results, output, more).await? {
+                Some(mut next) => {
+                    // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
+                    // 写失败即返回，剩余语句不再执行。
+                    next.flush_pending_more().await?;
+                    results = next;
+                }
+                None => return Ok(()),
+            },
+            Err(error) => return write_error(results, &error).await,
+        }
+    }
+    if let Some(error) = split.error {
+        return write_error(results, &error).await;
+    }
+    Ok(())
+}
+
+async fn write_error<W>(results: QueryResultWriter<'_, W>, error: &Error) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    let mapped = map_error_kind(error.kind());
+    results
+        .error_with(
+            mapped.errno,
+            mapped.sqlstate.as_bytes(),
+            error.message().as_bytes(),
+        )
+        .await
+}
+
+async fn write_output<W>(
+    results: QueryResultWriter<'_, W>,
+    output: QueryOutput,
+    more: bool,
+) -> io::Result<Option<QueryResultWriter<'_, W>>>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    match output {
+        QueryOutput::Affected {
+            rows,
+            last_insert_id,
+            warnings,
+        } => {
+            let ok = OkResponse {
+                affected_rows: rows,
+                last_insert_id: last_insert_id.unwrap_or(0),
+                warnings,
+                ..OkResponse::default()
+            };
+            if more {
+                Ok(Some(results.complete_one(ok).await?))
+            } else {
+                results.completed(ok).await?;
+                Ok(None)
+            }
+        }
+        QueryOutput::Rows { schema, mut stream } => {
+            let columns = match opensrv_columns(schema.as_ref()) {
+                Ok(columns) => columns,
+                Err(error) => {
+                    write_error(results, &error).await?;
+                    return Ok(None);
+                }
+            };
+            let mut writer = results.start(&columns).await?;
+            while let Some(batch) = stream.next().await {
+                let batch = match batch {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        let mapped = map_error_kind(error.kind());
+                        writer
+                            .finish_error_with(
+                                mapped.errno,
+                                mapped.sqlstate.as_bytes(),
+                                error.message().as_bytes(),
+                            )
+                            .await?;
+                        return Ok(None);
+                    }
+                };
+                let rows = match text_rows(&batch) {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        let mapped = map_error_kind(error.kind());
+                        writer
+                            .finish_error_with(
+                                mapped.errno,
+                                mapped.sqlstate.as_bytes(),
+                                error.message().as_bytes(),
+                            )
+                            .await?;
+                        return Ok(None);
+                    }
+                };
+                for row in rows {
+                    for value in row {
+                        match value {
+                            None => writer.write_col(None::<&[u8]>)?,
+                            Some(bytes) => writer.write_col(bytes.as_slice())?,
+                        }
+                    }
+                    writer.end_row().await?;
+                }
+            }
+            if more {
+                Ok(Some(writer.finish_one().await?))
+            } else {
+                writer.finish().await?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn opensrv_columns(schema: &arrow::datatypes::Schema) -> ferrolap_common::Result<Vec<Column>> {
+    columns_for_schema(schema)?
+        .into_iter()
+        .map(|column| {
+            let coltype = ColumnType::try_from(column.column_type.type_code).map_err(|code| {
+                Error::internal(format!("unknown MySQL column type code {code}"))
+            })?;
+            Ok(Column {
+                table: String::new(),
+                column: column.name,
+                collen: column.column_type.length,
+                coltype,
+                colflags: ColumnFlags::from_bits_truncate(column.flags),
+            })
+        })
+        .collect()
 }
 
 async fn reject_command<W>(results: QueryResultWriter<'_, W>) -> io::Result<()>
@@ -361,12 +545,16 @@ async fn drive_connection(
     let state_for_run = Arc::clone(&state);
     let mut drive = Box::pin(async move {
         let (read, write) = tokio::io::split(stream);
-        AsyncMysqlIntermediary::run_on(
+        AsyncMysqlIntermediary::run_with_options(
             MysqlShim {
                 state: state_for_run,
             },
             read,
             write,
+            &IntermediaryOptions {
+                process_use_statement_on_query: true,
+                reject_connection_on_dbname_absence: false,
+            },
         )
         .await
     });
