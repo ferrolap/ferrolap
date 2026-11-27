@@ -262,12 +262,18 @@ impl TextColumn {
         match column.as_any_dictionary_opt() {
             None => Ok(Self::Plain(ArrayRef::clone(column))),
             Some(dictionary) => {
-                let keys = dictionary
-                    .normalized_keys()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(row, key)| (!column.is_null(row)).then_some(key))
-                    .collect();
+                // `normalized_keys` asserts on an empty values array. Such a
+                // dictionary is valid only when every key is null.
+                let keys = if dictionary.values().is_empty() {
+                    vec![None; column.len()]
+                } else {
+                    dictionary
+                        .normalized_keys()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(row, key)| (!column.is_null(row)).then_some(key))
+                        .collect()
+                };
                 Ok(Self::Dictionary {
                     keys,
                     values: Box::new(TextColumn::new(dictionary.values())?),

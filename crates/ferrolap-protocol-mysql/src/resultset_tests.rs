@@ -198,7 +198,7 @@ fn date_and_datetime_formats() {
 }
 
 #[test]
-fn strings_are_cast_and_binary_is_raw() {
+fn strings_are_read_in_place_and_binary_is_raw() {
     let view = StringViewArray::from(vec![Some("a long enough string value"), None]);
     let large = LargeStringArray::from(vec![Some("ü"), Some("")]);
     let dictionary: DictionaryArray<Int32Type> = vec!["x", "y", "x"].into_iter().collect();
@@ -367,4 +367,16 @@ fn logical_type_hint_reports_json_and_declared_lengths() {
 fn non_nullable_null_column_has_no_not_null_flag() {
     let column = column_for_field(&Field::new("n", DataType::Null, false)).unwrap();
     assert_eq!(column.flags, 0);
+}
+
+#[test]
+fn dictionary_with_empty_values_is_all_null_or_empty() {
+    let values = StringArray::from(Vec::<Option<&str>>::new());
+    let keys = arrow::array::Int8Array::from(vec![None, None]);
+    let dictionary = Int8DictionaryArray::try_new(keys, Arc::new(values.clone())).unwrap();
+    assert_eq!(one(Arc::new(dictionary)), vec![None, None]);
+    let keys = arrow::array::Int8Array::from(Vec::<Option<i8>>::new());
+    let dictionary = Int8DictionaryArray::try_new(keys, Arc::new(values)).unwrap();
+    let batch = batch(vec![("c", Arc::new(dictionary) as _)]);
+    assert!(text_rows(&batch).unwrap().is_empty());
 }
