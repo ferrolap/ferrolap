@@ -69,43 +69,26 @@ pub fn should_collect_staged_orphan(
     age > grace
 }
 
-#[derive(Clone, Copy)]
-struct CollectParams {
-    now: SystemTime,
-    grace: Duration,
-    margin: Duration,
-    oldest_active_start: Option<SystemTime>,
-}
-
 impl DurableLocalFileSystem {
     /// 遍历存储根下尚未发布的 `#<n>` 文件（不跟随符号链接）。
     pub fn list_unpublished_staging(&self) -> Result<Vec<(PathBuf, SystemTime)>> {
-        let mut out = Vec::new();
-        let dir = open_dir_path(self.root()).map_err(|err| {
-            Error::internal(format!(
-                "open object store root {}: {err}",
-                self.root().display()
-            ))
-        })?;
-        visit_dir(
-            &dir,
-            self.root(),
-            &mut ListVisit(&mut out),
-            CollectParams {
-                now: SystemTime::UNIX_EPOCH,
-                grace: Duration::ZERO,
-                margin: Duration::ZERO,
-                oldest_active_start: None,
-            },
-        )?;
-        Ok(out)
+        let candidates = list_candidates(self.root_dir(), self.root())?;
+        Ok(candidates
+            .into_iter()
+            .map(|candidate| {
+                (
+                    join_parts(self.root(), &candidate.parts),
+                    candidate.modified,
+                )
+            })
+            .collect())
     }
 
     /// 按 §5.7 删除已超过宽限期、且不受在途事务保护的 `#<n>` 残留。
     ///
-    /// 单条文件的元数据或删除失败只计入 [`StagedOrphanGcStats::failed`]，
-    /// 不中断本轮；读目录失败则返回错误，由调用方跳过本轮。
-    /// 遍历与删除都相对于已打开的目录句柄，不跟随符号链接，避免路径被替换后越出存储根。
+    /// 先完整列举；列举失败则本轮不删除任何文件，由调用方跳过本轮。
+    /// 列举成功后再从打开时绑定的根目录句柄逐级进入并删除，删除前重新核验
+    /// 类型与年龄。遍历与删除都不跟随符号链接。
     pub fn collect_unpublished_staging(
         &self,
         now: SystemTime,
@@ -113,95 +96,65 @@ impl DurableLocalFileSystem {
         margin: Duration,
         oldest_active_start: Option<SystemTime>,
     ) -> Result<StagedOrphanGcStats> {
-        let mut stats = StagedOrphanGcStats::default();
-        let dir = open_dir_path(self.root()).map_err(|err| {
-            Error::internal(format!(
-                "open object store root {}: {err}",
-                self.root().display()
-            ))
-        })?;
-        visit_dir(
-            &dir,
-            self.root(),
-            &mut CollectVisit(&mut stats),
-            CollectParams {
-                now,
-                grace,
-                margin,
-                oldest_active_start,
-            },
-        )?;
+        let candidates = list_candidates(self.root_dir(), self.root())?;
+        let mut stats = StagedOrphanGcStats {
+            scanned: candidates.len(),
+            ..StagedOrphanGcStats::default()
+        };
+        for candidate in candidates {
+            match resolve_staging_file(self.root_dir(), &candidate.parts) {
+                Ok((dir, name, modified)) => {
+                    if should_collect_staged_orphan(
+                        now,
+                        modified,
+                        grace,
+                        margin,
+                        oldest_active_start,
+                    ) {
+                        match unlink_in_dir(&dir, &name) {
+                            Ok(()) => stats.deleted += 1,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                stats.deleted += 1
+                            }
+                            Err(_) => stats.failed += 1,
+                        }
+                    } else {
+                        stats.retained += 1;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => stats.retained += 1,
+                Err(_) => stats.failed += 1,
+            }
+        }
         Ok(stats)
     }
 }
 
-trait StagingVisit {
-    fn on_staging(
-        &mut self,
-        dir: &std::fs::File,
-        name: &std::ffi::OsStr,
-        path: PathBuf,
-        modified: SystemTime,
-        params: CollectParams,
-    );
-    fn on_staging_stat_failed(&mut self) {}
+struct StagingCandidate {
+    parts: Vec<std::ffi::OsString>,
+    modified: SystemTime,
 }
 
-struct ListVisit<'a>(&'a mut Vec<(PathBuf, SystemTime)>);
-
-impl StagingVisit for ListVisit<'_> {
-    fn on_staging(
-        &mut self,
-        _dir: &std::fs::File,
-        _name: &std::ffi::OsStr,
-        path: PathBuf,
-        modified: SystemTime,
-        _params: CollectParams,
-    ) {
-        self.0.push((path, modified));
+fn join_parts(root: &Path, parts: &[std::ffi::OsString]) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for part in parts {
+        path.push(part);
     }
+    path
 }
 
-struct CollectVisit<'a>(&'a mut StagedOrphanGcStats);
-
-impl StagingVisit for CollectVisit<'_> {
-    fn on_staging(
-        &mut self,
-        dir: &std::fs::File,
-        name: &std::ffi::OsStr,
-        _path: PathBuf,
-        modified: SystemTime,
-        params: CollectParams,
-    ) {
-        self.0.scanned += 1;
-        if should_collect_staged_orphan(
-            params.now,
-            modified,
-            params.grace,
-            params.margin,
-            params.oldest_active_start,
-        ) {
-            match unlink_in_dir(dir, name) {
-                Ok(()) => self.0.deleted += 1,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => self.0.deleted += 1,
-                Err(_) => self.0.failed += 1,
-            }
-        } else {
-            self.0.retained += 1;
-        }
-    }
-
-    fn on_staging_stat_failed(&mut self) {
-        self.0.scanned += 1;
-        self.0.failed += 1;
-    }
+fn list_candidates(root_dir: &std::fs::File, root_path: &Path) -> Result<Vec<StagingCandidate>> {
+    let mut out = Vec::new();
+    let mut prefix = Vec::new();
+    list_dir(root_dir, root_path, &mut prefix, &mut out)?;
+    Ok(out)
 }
 
-fn visit_dir(
+fn list_dir(
     dir: &std::fs::File,
     dir_path: &Path,
-    visit: &mut impl StagingVisit,
-    params: CollectParams,
+    prefix: &mut Vec<std::ffi::OsString>,
+    out: &mut Vec<StagingCandidate>,
 ) -> Result<()> {
     let entries = read_dir_handle(dir, dir_path)?;
     for entry in entries {
@@ -224,15 +177,15 @@ fn visit_dir(
         }
         let child_path = dir_path.join(&name);
         if file_type.is_dir() {
-            match open_child_dir(dir, &name) {
-                Ok(child) => visit_dir(&child, &child_path, visit, params)?,
-                Err(err) => {
-                    return Err(Error::internal(format!(
-                        "open staging directory {}: {err}",
-                        child_path.display()
-                    )));
-                }
-            }
+            let child = open_child_dir(dir, &name).map_err(|err| {
+                Error::internal(format!(
+                    "open staging directory {}: {err}",
+                    child_path.display()
+                ))
+            })?;
+            prefix.push(name);
+            list_dir(&child, &child_path, prefix, out)?;
+            prefix.pop();
             continue;
         }
         if !file_type.is_file() {
@@ -244,12 +197,46 @@ fn visit_dir(
         if !is_unpublished_staging_name(name_str) {
             continue;
         }
-        match open_child_file(dir, &name).and_then(|file| file.metadata()?.modified()) {
-            Ok(modified) => visit.on_staging(dir, &name, child_path, modified, params),
-            Err(_) => visit.on_staging_stat_failed(),
+        if let Ok(modified) = open_regular_file(dir, &name) {
+            prefix.push(name);
+            out.push(StagingCandidate {
+                parts: prefix.clone(),
+                modified,
+            });
+            prefix.pop();
         }
     }
     Ok(())
+}
+
+fn resolve_staging_file(
+    root_dir: &std::fs::File,
+    parts: &[std::ffi::OsString],
+) -> std::io::Result<(std::fs::File, std::ffi::OsString, SystemTime)> {
+    let Some((name, dirs)) = parts.split_last() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty staging path",
+        ));
+    };
+    let mut dir = root_dir.try_clone()?;
+    for part in dirs {
+        dir = open_child_dir(&dir, part)?;
+    }
+    let modified = open_regular_file(&dir, name)?;
+    Ok((dir, name.clone(), modified))
+}
+
+fn open_regular_file(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<SystemTime> {
+    let file = open_child_file(parent, name)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("staging path is not a regular file"));
+    }
+    meta.modified()
 }
 
 fn name_is_unsafe(name: &std::ffi::OsStr) -> bool {
@@ -257,18 +244,8 @@ fn name_is_unsafe(name: &std::ffi::OsStr) -> bool {
     bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0)
 }
 
-fn open_dir_path(path: &Path) -> std::io::Result<std::fs::File> {
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_dir() {
-        return Err(std::io::Error::other(
-            "object store root is not a directory",
-        ));
-    }
-    Ok(file)
-}
-
 fn read_dir_handle(dir: &std::fs::File, dir_path: &Path) -> Result<fs::ReadDir> {
-    read_dir_from_fd(dir, dir_path).map_err(|err| {
+    read_dir_from_fd(dir).map_err(|err| {
         Error::internal(format!(
             "read staging directory {}: {err}",
             dir_path.display()
@@ -276,15 +253,8 @@ fn read_dir_handle(dir: &std::fs::File, dir_path: &Path) -> Result<fs::ReadDir> 
     })
 }
 
-#[cfg(target_os = "linux")]
-fn read_dir_from_fd(dir: &std::fs::File, _dir_path: &Path) -> std::io::Result<fs::ReadDir> {
-    use std::os::fd::AsRawFd;
-    fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_dir_from_fd(_dir: &std::fs::File, dir_path: &Path) -> std::io::Result<fs::ReadDir> {
-    fs::read_dir(dir_path)
+fn read_dir_from_fd(dir: &std::fs::File) -> std::io::Result<fs::ReadDir> {
+    fs::read_dir(dir_probe_path(dir))
 }
 
 fn open_child_dir(
@@ -315,18 +285,18 @@ fn child_probe_path(parent: &std::fs::File, name: &std::ffi::OsStr) -> std::io::
     Ok(dir_probe_path(parent).join(name))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn dir_probe_path(dir: &std::fs::File) -> PathBuf {
     use std::os::fd::AsRawFd;
-    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+    PathBuf::from(format!("/dev/fd/{}", dir.as_raw_fd()))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn dir_probe_path(_dir: &std::fs::File) -> PathBuf {
     PathBuf::from(".")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn open_child(
     parent: &std::fs::File,
     name: &std::ffi::OsStr,
@@ -338,12 +308,12 @@ fn open_child(
     opts.custom_flags(if directory {
         open_o_directory() | open_o_nofollow() | open_o_cloexec()
     } else {
-        open_o_nofollow() | open_o_cloexec()
+        open_o_nofollow() | open_o_cloexec() | open_o_nonblock()
     });
     opts.open(child_probe_path(parent, name)?)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn open_child(
     _parent: &std::fs::File,
     _name: &std::ffi::OsStr,
@@ -365,6 +335,31 @@ fn open_o_nofollow() -> i32 {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn open_o_cloexec() -> i32 {
     0o2000000
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_o_nonblock() -> i32 {
+    0o4000
+}
+
+#[cfg(target_os = "macos")]
+fn open_o_directory() -> i32 {
+    0x0010_0000
+}
+
+#[cfg(target_os = "macos")]
+fn open_o_nofollow() -> i32 {
+    0x0000_0100
+}
+
+#[cfg(target_os = "macos")]
+fn open_o_cloexec() -> i32 {
+    0x0100_0000
+}
+
+#[cfg(target_os = "macos")]
+fn open_o_nonblock() -> i32 {
+    0x0000_0004
 }
 
 #[cfg(test)]
@@ -636,5 +631,110 @@ mod tests {
                 .is_symlink()
         );
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_uses_bound_root_fd_if_path_is_replaced() {
+        let tmp = TempRoot(temp_root("root-swap"));
+        let store = DurableLocalFileSystem::open(&tmp.0).unwrap();
+        let root = store.root().to_path_buf();
+        let now = SystemTime::now();
+        let grace = Duration::from_secs(60);
+        let margin = Duration::from_secs(10);
+        let inside = root.join("inside.parquet#1");
+        write_file(&inside, ts(now, Duration::from_secs(200)));
+
+        let outside = root.parent().unwrap().join(format!(
+            "ferrolap-q8-root-outside-{}-{}",
+            std::process::id(),
+            now.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&outside).unwrap();
+        let escaped = outside.join("outside.parquet#1");
+        write_file(&escaped, ts(now, Duration::from_secs(200)));
+
+        let backup = root.parent().unwrap().join(format!(
+            "ferrolap-q8-root-real-{}-{}",
+            std::process::id(),
+            now.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::rename(&root, &backup).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+
+        let stats = store
+            .collect_unpublished_staging(now, grace, margin, None)
+            .unwrap();
+        assert_eq!(stats.deleted, 1);
+        assert!(
+            !backup.join("inside.parquet#1").exists(),
+            "应清理打开时绑定的原根目录中的过期暂存"
+        );
+        assert!(
+            escaped.exists(),
+            "根路径被换成符号链接后不得清理链接指向的外部目录"
+        );
+
+        fs::remove_file(&root).ok();
+        fs::rename(&backup, &root).ok();
+        let _ = fs::remove_dir_all(&outside);
+        drop(tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_error_skips_all_deletes() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, store, root) = setup("list-fail");
+        let now = SystemTime::now();
+        let grace = Duration::from_secs(60);
+        let margin = Duration::from_secs(10);
+        let expired = root.join("visible.parquet#1");
+        write_file(&expired, ts(now, Duration::from_secs(200)));
+        let blocked = root.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        write_file(
+            &blocked.join("hidden.parquet#1"),
+            ts(now, Duration::from_secs(200)),
+        );
+        let original = fs::metadata(&blocked).unwrap().permissions();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = store.collect_unpublished_staging(now, grace, margin, None);
+        fs::set_permissions(&blocked, original).unwrap();
+        if result.is_ok() {
+            // 特权进程仍可能读到 000 目录，本用例不适用。
+            return;
+        }
+        assert!(result.is_err(), "子目录列举失败应使整轮返回错误");
+        assert!(expired.exists(), "列举失败时本轮不得删除已经看见的候选文件");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_replacement_does_not_block_or_delete() {
+        let (_tmp, store, root) = setup("fifo");
+        let now = SystemTime::now();
+        let grace = Duration::from_secs(60);
+        let margin = Duration::from_secs(10);
+        let fifo = root.join("data.parquet#1");
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        // 无写端。若收集按阻塞方式打开，本测试会挂起。
+        let started = std::time::Instant::now();
+        let stats = store
+            .collect_unpublished_staging(now, grace, margin, None)
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "打开命名管道不得阻塞启动路径"
+        );
+        assert_eq!(stats.deleted, 0);
+        assert!(fifo.exists());
     }
 }

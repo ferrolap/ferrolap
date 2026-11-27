@@ -44,6 +44,9 @@ type Hook = Arc<dyn Fn() + Send + Sync>;
 pub struct DurableLocalFileSystem {
     inner: LocalFileSystem,
     root: PathBuf,
+    /// 打开时绑定的根目录句柄。收集残留时从该句柄起步，不按路径再次打开，
+    /// 以免根路径事后被换成指向外部的符号链接。
+    root_dir: Arc<File>,
     fence: Arc<CloseFence>,
     pre_commit_hook: Arc<Mutex<Option<Hook>>>,
 }
@@ -70,9 +73,26 @@ impl DurableLocalFileSystem {
                 canonical.display()
             ))
         })?;
+        let root_dir = File::open(&canonical).map_err(|err| {
+            Error::internal(format!(
+                "open object store root directory {}: {err}",
+                canonical.display()
+            ))
+        })?;
+        if !root_dir
+            .metadata()
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(Error::internal(format!(
+                "object store root is not a directory: {}",
+                canonical.display()
+            )));
+        }
         Ok(Self {
             inner,
             root: canonical,
+            root_dir: Arc::new(root_dir),
             fence: Arc::new(CloseFence::new(STORE_NAME)),
             pre_commit_hook: Arc::new(Mutex::new(None)),
         })
@@ -81,6 +101,11 @@ impl DurableLocalFileSystem {
     /// Filesystem root used as the object-store prefix (`<data_dir>/storage`).
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// 打开时绑定的根目录句柄，供 `#<n>` 残留收集使用。
+    pub(crate) fn root_dir(&self) -> &File {
+        &self.root_dir
     }
 
     /// 等待在途操作结束后，拒绝后续操作。
