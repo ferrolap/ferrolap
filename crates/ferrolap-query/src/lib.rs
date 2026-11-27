@@ -9,6 +9,7 @@ mod variables;
 
 pub use variables::SystemVariables;
 mod mysql_functions;
+mod result_types;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,6 +28,7 @@ use datafusion::variable::VarType;
 use ferrolap_catalog::{CatalogStore, MetaStore};
 use ferrolap_common::{Error, ErrorKind, Result, SchedulingGroupId};
 use ferrolap_storage_api::{SnapshotSet, TableFormat};
+use ferrolap_types::{align_batch_to_schema, result_schema_with_logical_types};
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
@@ -171,11 +173,17 @@ impl DataFusionExecutor {
             .await
             .map_err(query_error)?;
         let mut stream = self.execute(physical, ctx).await?;
-        let schema = stream.schema();
+        // Labels come from the output expressions, not from metadata
+        // DataFusion forwarded through CAST or UNION (see `result_types`).
+        let declared = result_types::declared_columns(&logical);
+        let schema = result_schema_with_logical_types(&stream.schema(), &declared);
         let reservation =
             MemoryConsumer::new("embedded query result").register(&self.runtime.memory_pool);
         let mut batches = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(query_error)? {
+            // Align at the result boundary so an incompatible batch is an
+            // error here instead of a panic in the returned stream.
+            let batch = align_batch_to_schema(batch, &schema)?;
             reservation
                 .try_grow(batch.get_array_memory_size())
                 .map_err(query_error)?;

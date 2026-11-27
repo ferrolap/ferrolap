@@ -10,6 +10,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
 use ferrolap_common::ErrorKind;
+use ferrolap_types::{LOGICAL_TYPE_METADATA_KEY, LogicalType, field_with_logical_type};
 
 use super::*;
 
@@ -416,4 +417,40 @@ fn dictionary_with_empty_values_is_all_null_or_empty() {
     let dictionary = Int8DictionaryArray::try_new(keys, Arc::new(values)).unwrap();
     let batch = batch(vec![("c", Arc::new(dictionary) as _)]);
     assert!(text_rows(&batch).unwrap().is_empty());
+}
+
+#[test]
+fn schema_metadata_reports_json_and_declared_lengths() {
+    let schema = Schema::new(vec![
+        field_with_logical_type("j", &LogicalType::Json, true),
+        field_with_logical_type("c", &LogicalType::Char { chars: 4 }, true),
+        field_with_logical_type("v", &LogicalType::Varchar { chars: 10 }, true),
+        Field::new("s", DataType::Utf8, true),
+    ]);
+    let columns = columns_for_schema(&schema).unwrap();
+    assert_eq!(columns[0].column_type.type_code, 245);
+    assert_eq!(
+        (
+            columns[1].column_type.type_code,
+            columns[1].column_type.length
+        ),
+        (253, 16)
+    );
+    assert_eq!(
+        (
+            columns[2].column_type.type_code,
+            columns[2].column_type.length
+        ),
+        (253, 40)
+    );
+    // Bare Utf8 without metadata is still STRING; that is not the final M5 mapping.
+    assert_eq!(columns[3].column_type.type_code, 253);
+    assert_eq!(
+        schema
+            .field(0)
+            .metadata()
+            .get(LOGICAL_TYPE_METADATA_KEY)
+            .map(String::as_str),
+        Some("JSON")
+    );
 }

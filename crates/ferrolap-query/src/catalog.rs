@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, Session, TableProvider};
 use datafusion::common::{DataFusionError, Result as DfResult};
@@ -18,6 +18,7 @@ use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_storage_api::{
     ResolvedSnapshot, ScanRequest, SnapshotSet, TableHandle, decode_table_head,
 };
+use ferrolap_types::{align_batch_to_schema, field_with_logical_type};
 use futures::TryStreamExt;
 
 use sqlparser::ast::ObjectName;
@@ -139,7 +140,9 @@ pub(super) fn table_schema(table: &TableMeta) -> SchemaRef {
         table
             .columns
             .iter()
-            .map(|column| Field::new(&column.name, column.arrow_type(), column.nullable))
+            .map(|column| {
+                field_with_logical_type(&column.name, &column.logical_type, column.nullable)
+            })
             .collect::<Vec<_>>(),
     ))
 }
@@ -244,8 +247,12 @@ impl PartitionStream for SnapshotPartition {
             .handle
             .reader(self.snapshot.clone())
             .and_then(|reader| reader.scan(self.request.clone()));
+        // Storage batches carry the storage schema; re-label them with the
+        // declared scan schema (logical-type metadata) without copying data.
+        let schema = self.schema.clone();
         let batches = futures::stream::iter([stream])
             .try_flatten()
+            .and_then(move |batch| futures::future::ready(align_batch_to_schema(batch, &schema)))
             .map_err(|error| DataFusionError::External(Box::new(error)));
         Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), batches))
     }

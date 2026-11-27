@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use arrow::array::{BooleanArray, RecordBatch};
+use arrow::array::{BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use async_trait::async_trait;
@@ -478,11 +478,36 @@ pub(super) fn encode_batches(schema: &Schema, batches: &[RecordBatch]) -> Result
 impl TableWriter for MemWriter {
     async fn write(&mut self, batch: RecordBatch) -> Result<()> {
         self.check_deadline()?;
-        if batch.schema().fields() != self.schema.fields() {
+        // Compare names, types, and nullability only. Query result and scan
+        // schemas may carry `ferrolap.logical_type` field metadata that the
+        // in-memory writer schema does not.
+        let batch_schema = batch.schema();
+        let same_shape = batch_schema.fields().len() == self.schema.fields().len()
+            && batch_schema
+                .fields()
+                .iter()
+                .zip(self.schema.fields())
+                .all(|(got, want)| {
+                    got.name() == want.name()
+                        && got.data_type() == want.data_type()
+                        && got.is_nullable() == want.is_nullable()
+                });
+        if !same_shape {
             return Err(Error::invalid_argument(
                 "write batch fields differ from the table schema",
             ));
         }
+        let batch = if batch.schema_ref() == &self.schema {
+            batch
+        } else {
+            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            RecordBatch::try_new_with_options(
+                self.schema.clone(),
+                batch.columns().to_vec(),
+                &options,
+            )
+            .map_err(|error| Error::invalid_argument(error.to_string()))?
+        };
         if batch.num_rows() > 0 {
             let memory_bytes = self
                 .memory_bytes
@@ -841,5 +866,71 @@ mod tests {
         };
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
         assert!(err.message().contains("phase 0"));
+    }
+
+    #[tokio::test]
+    async fn writer_accepts_metadata_only_differences_and_rejects_other_shapes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let engine = MemEngine::row(Arc::clone(&store));
+        let table = column_table(KeysType::DupKeys, Orientation::Row);
+        let head = engine.create(&table, Arc::clone(&store)).await.unwrap();
+        let schema = schema_of(&table);
+        let mut writer = MemWriter {
+            table_id: table.id,
+            schema: Arc::clone(&schema),
+            store,
+            head,
+            prefix: "db_8/tbl_1".to_owned(),
+            txn: TxnId(1),
+            opts: WriteOptions {
+                expected_schema_version: 0,
+                source: crate::WriteSource::Insert,
+                memory_quota: None,
+                deadline: None,
+            },
+            batches: Vec::new(),
+            memory_bytes: 0,
+        };
+
+        // Same schema: the batch is stored as is.
+        let same = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        writer.write(same).await.unwrap();
+        assert!(Arc::ptr_eq(writer.batches[0].schema_ref(), &schema));
+
+        // Only field metadata differs: accepted and re-labelled with the table schema.
+        let labelled = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(
+                [(
+                    ferrolap_types::LOGICAL_TYPE_METADATA_KEY.to_owned(),
+                    "BIGINT".to_owned(),
+                )]
+                .into(),
+            ),
+        ]));
+        let batch =
+            RecordBatch::try_new(labelled, vec![Arc::new(Int64Array::from(vec![2, 3]))]).unwrap();
+        writer.write(batch).await.unwrap();
+        assert_eq!(writer.batches[1].schema(), schema);
+        assert_eq!(writer.batches[1].num_rows(), 2);
+
+        for field in [
+            Field::new("other", DataType::Int64, false),
+            Field::new("id", DataType::Int32, false),
+            Field::new("id", DataType::Int64, true),
+        ] {
+            let column: arrow::array::ArrayRef = match field.data_type() {
+                DataType::Int32 => Arc::new(arrow::array::Int32Array::from(vec![1])),
+                _ => Arc::new(Int64Array::from(vec![1])),
+            };
+            let batch =
+                RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column]).unwrap();
+            let err = writer.write(batch).await.unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::InvalidArgument);
+        }
+        assert_eq!(writer.batches.len(), 2);
     }
 }
