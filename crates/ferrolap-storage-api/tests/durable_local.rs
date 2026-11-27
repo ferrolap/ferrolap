@@ -413,16 +413,22 @@ async fn list_stream_stops_after_close_without_walking() {
         .await
         .unwrap();
     let mut stream = store.list(None);
+    let mut offset_stream = store.list_with_offset(None, &ObjectPath::from("visible.bin"));
     store.close();
-    let err = stream.next().await.expect("one closed error").unwrap_err();
-    assert!(
-        err.to_string().contains("closed"),
-        "list opened before close must fail, got {err}"
-    );
-    assert!(
-        stream.next().await.is_none(),
-        "the list stream must end after a single closed error"
-    );
+    for (label, stream) in [
+        ("list", &mut stream),
+        ("list_with_offset", &mut offset_stream),
+    ] {
+        let err = stream.next().await.expect("one closed error").unwrap_err();
+        assert!(
+            err.to_string().contains("closed"),
+            "{label} opened before close must fail, got {err}"
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "{label} must end after a single closed error"
+        );
+    }
 }
 
 fn maybe_run_kill_helper() {

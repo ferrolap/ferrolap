@@ -15,13 +15,12 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::task::Poll;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use futures::stream::{BoxStream, Stream, StreamExt};
+use futures::TryStreamExt;
+use futures::stream::{BoxStream, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as StorePath;
 use object_store::{
@@ -242,7 +241,7 @@ impl ObjectStore for DurableLocalFileSystem {
     }
 
     fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        reject_if_closed_stream(&self.fence, self.inner.list(prefix))
+        fenced_list_stream(&self.fence, self.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -250,7 +249,7 @@ impl ObjectStore for DurableLocalFileSystem {
         prefix: Option<&StorePath>,
         offset: &StorePath,
     ) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        reject_if_closed_stream(&self.fence, self.inner.list_with_offset(prefix, offset))
+        fenced_list_stream(&self.fence, self.inner.list_with_offset(prefix, offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
@@ -342,13 +341,6 @@ impl CloseFence {
             state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
-
-    fn is_closed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .closed
-    }
 }
 
 impl Drop for FenceGuard {
@@ -433,23 +425,30 @@ where
     .await
 }
 
-fn reject_if_closed_stream<T: Send + 'static>(
+/// Drive a list stream on a blocking thread that holds the close fence.
+///
+/// The first poll admits the walk (or fails if the store is already closed).
+/// The fence guard lives in the I/O job, so `close()` waits until the walk
+/// finishes even if the caller drops the stream. An unpolled stream holds
+/// no occupancy.
+fn fenced_list_stream<T: Send + 'static>(
     fence: &Arc<CloseFence>,
-    mut inner: BoxStream<'static, ObjResult<T>>,
+    inner: BoxStream<'static, ObjResult<T>>,
 ) -> BoxStream<'static, ObjResult<T>> {
     let fence = Arc::clone(fence);
-    let mut emitted_closed = false;
-    futures::stream::poll_fn(move |cx| {
-        if fence.is_closed() {
-            if emitted_closed {
-                return Poll::Ready(None);
-            }
-            emitted_closed = true;
-            return Poll::Ready(Some(Err(closed_error())));
-        }
-        Pin::new(&mut inner).poll_next(cx)
-    })
-    .boxed()
+    let collected = async move {
+        block_on_guarded(&fence, move || async move {
+            inner.try_collect::<Vec<T>>().await
+        })
+        .await
+    };
+    futures::stream::once(collected)
+        .map(|result| match result {
+            Ok(items) => futures::stream::iter(items.into_iter().map(Ok)).left_stream(),
+            Err(err) => futures::stream::once(async move { Err(err) }).right_stream(),
+        })
+        .flatten()
+        .boxed()
 }
 
 struct StagedPath(Option<PathBuf>);
@@ -542,9 +541,9 @@ fn ensure_durable_parents(file_path: &Path, root: &Path) -> ObjResult<()> {
 }
 
 /// Create `dir` and any missing ancestors, then fsync each parent so the
-/// directory entry is durable. If a directory already exists (including when
-/// another writer just created it), still fsync its parent. After creation,
-/// fsync from `dir` up through the first pre-existing ancestor.
+/// directory entry is durable. Before creating children, persist the first
+/// existing ancestor's dirent and every ancestor above it, so a concurrent
+/// opener that created several levels cannot leave an unsynced parent.
 fn ensure_durable_dir(dir: &Path) -> ObjResult<()> {
     let mut missing = Vec::new();
     let mut current = Some(dir);
@@ -571,6 +570,14 @@ fn ensure_durable_dir(dir: &Path) -> ObjResult<()> {
             Err(err) => return Err(io_error(err)),
         }
     }
+    // Persist dirents of the first existing ancestor and everything above
+    // it first. Otherwise a later opener that only sees the already-created
+    // child (e.g. `data/storage`) can return before `data` itself is durable.
+    if let Some(existing) = existing_ancestor.as_ref() {
+        fsync_dirent_chain(existing)?;
+    } else {
+        fsync_dir(Path::new("."))?;
+    }
     for path in missing.iter().rev() {
         match std::fs::create_dir(path) {
             Ok(()) => fsync_parent(path)?,
@@ -578,14 +585,33 @@ fn ensure_durable_dir(dir: &Path) -> ObjResult<()> {
             Err(err) => return Err(io_error(err)),
         }
     }
-    // The first pre-existing ancestor may itself have been created by a
-    // concurrent opener that has not yet fsynced the parent dirent (for
-    // example `open` seeing a store root that another process just mkdir'd).
-    if let Some(existing) = existing_ancestor.as_ref() {
-        fsync_parent(existing)?;
-    }
     let stop = existing_ancestor.unwrap_or_else(|| PathBuf::from("."));
     fsync_ancestors_through(dir, &stop)
+}
+
+/// fsync every parent of `path` up to, but not including, the filesystem root.
+fn fsync_dirent_chain(path: &Path) -> ObjResult<()> {
+    let mut current = if path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        path.to_path_buf()
+    };
+    loop {
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if parent == Path::new("/") {
+                    break;
+                }
+                fsync_dir(parent)?;
+                current = parent.to_path_buf();
+            }
+            _ => {
+                fsync_dir(Path::new("."))?;
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// fsync `start` and every ancestor through `root` (inclusive), so directory
