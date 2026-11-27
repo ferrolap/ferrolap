@@ -80,6 +80,22 @@ pub struct MysqlConfig {
     /// Whether to enable the MySQL frontend. Defaults to true.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// TCP port for the MySQL listener. Defaults to 9030.
+    #[serde(default = "default_mysql_port")]
+    pub port: u16,
+    /// Server greeting version string. Defaults to [`Self::DEFAULT_SERVER_VERSION`].
+    ///
+    /// The product version is not appended. Callers that want a Ferrolap build
+    /// identifier expose it elsewhere (for example `@@version_comment`).
+    #[serde(default = "default_server_version")]
+    pub server_version: String,
+}
+
+impl MysqlConfig {
+    /// Default MySQL listen port (Doris / StarRocks compatible).
+    pub const DEFAULT_PORT: u16 = 9030;
+    /// Default Protocol 10 `server_version`. This is the whole greeting string.
+    pub const DEFAULT_SERVER_VERSION: &'static str = "8.0.33-ferrolap";
 }
 
 /// PostgreSQL frontend settings.
@@ -161,6 +177,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_mysql_port() -> u16 {
+    MysqlConfig::DEFAULT_PORT
+}
+
+fn default_server_version() -> String {
+    MysqlConfig::DEFAULT_SERVER_VERSION.to_owned()
+}
+
 fn default_stream_load_max_timeout() -> String {
     "30m".to_owned()
 }
@@ -205,6 +229,8 @@ impl Default for MysqlConfig {
     fn default() -> Self {
         Self {
             enabled: default_true(),
+            port: default_mysql_port(),
+            server_version: default_server_version(),
         }
     }
 }
@@ -285,6 +311,13 @@ impl Config {
         if self.server.max_concurrent_queries == 0 || self.server.max_concurrent_loads == 0 {
             return Err(Error::invalid_argument(
                 "server concurrency limits must be positive",
+            ));
+        }
+        if self.mysql.enabled
+            && (self.mysql.server_version.is_empty() || self.mysql.server_version.contains('\0'))
+        {
+            return Err(Error::invalid_argument(
+                "mysql.server_version must not be empty or contain a NUL byte",
             ));
         }
         for (field, raw) in [
@@ -396,7 +429,41 @@ mod tests {
 
     #[test]
     fn defaults_pass_startup_checks() {
-        config().validate().unwrap();
+        let cfg = config();
+        assert_eq!(cfg.mysql.port, MysqlConfig::DEFAULT_PORT);
+        assert_eq!(
+            cfg.mysql.server_version,
+            MysqlConfig::DEFAULT_SERVER_VERSION
+        );
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn mysql_server_version_is_configurable_and_empty_is_rejected() {
+        let cfg = Config::load_str("[mysql]\nport = 3306\nserver_version = \"8.4.0-ferrolap\"\n")
+            .unwrap();
+        assert_eq!(cfg.mysql.port, 3306);
+        assert_eq!(cfg.mysql.server_version, "8.4.0-ferrolap");
+        cfg.validate().unwrap();
+
+        let cfg = Config::load_str("[mysql]\nserver_version = \"\"\n").unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("server_version"));
+
+        let mut cfg = Config::default();
+        cfg.mysql.server_version = "8.0.33-ferro\0lap".to_owned();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("NUL"));
+    }
+
+    #[test]
+    fn omitted_mysql_section_uses_the_greeting_default() {
+        let cfg = Config::load_str("").unwrap();
+        assert!(cfg.mysql.enabled);
+        assert_eq!(cfg.mysql.port, 9030);
+        assert_eq!(cfg.mysql.server_version, "8.0.33-ferrolap");
     }
 
     #[test]

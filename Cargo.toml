@@ -62,14 +62,15 @@ ferrolap-testkit = { path = "crates/ferrolap-testkit" }
 
 # Versions locked by docs/design/phase1-standalone-mvp.md §4.2 (verified 2026-11-13).
 # A workspace dependency enters Cargo.lock once a crate actually uses it (or one of its features).
-# Reserved unused entries (for example opensrv-mysql until the MySQL server is wired) stay out of the lockfile.
+# Reserved unused entries stay out of the lockfile. opensrv-mysql is used only by
+# ferrolap-protocol-mysql (default features off). mysql_async is a dev-dependency of that crate.
 datafusion = { version = "=55.2.0", default-features = false, features = ["sql"] }
 arrow = { version = "=59.3.3" }
 parquet = { version = "=59.3.3" }
 sqlparser = { version = "=0.62.0", default-features = false, features = ["std", "visitor"] }
 object_store = { version = "=0.13.2", default-features = false }
-# Decision 4: git pin, not the 2024 crates.io 0.7.0 release. Unused until protocol-mysql
-# grows a real server, so this git source is absent from Cargo.lock in phase 0.
+# Decision 4: git pin, not the 2024 crates.io 0.7.0 release. protocol-mysql depends on
+# this rev with default-features = false (no tls). Do not change the rev here.
 opensrv-mysql = { git = "https://github.com/databendlabs/opensrv.git", rev = "de6178b204b3b74ea471426a6fa811835d61b4cd" }
 tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
 axum = { version = "=0.8.9" }
