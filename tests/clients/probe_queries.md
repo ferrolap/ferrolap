@@ -19,12 +19,12 @@ last_updated: 2026-11-27
 > - **评审人**: 协议与工程基础工程师
 > - **日期 / last_updated**: 2026-11-27（Asia/Shanghai）
 >
-> **逐字 SQL 的来源（请先读）**：下文 Connector/J / PyMySQL 的逐字初始化 SQL，目前来自冻结版本的**官方源码**与**已落地的 SystemVariables 默认值**，**不是**实网抓包。本环境没有 JDK、Docker 和官方 `libmysqlclient`，此次未做实网抓包，也未为抓包安装或拉镜像。**P9 在本地镜像和冻结驱动就绪后，仍应用一次实网抓包核对条件分支，再把最终文本写进清单。** mysqlclient 的逐字文本取决于所链 `libmysqlclient`，本次不能凭包装层源码写死，须等 8.4.13.1（若做 AuthSwitch §3，则还有 9.7.4.1）上的实网抓包后再冻结。
+> **逐字 SQL 的来源（请先读）**：下文 Connector/J / PyMySQL 的逐字初始化 SQL，目前来自拟冻结版本的**官方源码**与**已落地的 SystemVariables 默认值**，**不是**实网抓包。本环境没有 JDK、Docker 和官方 `libmysqlclient`，此次未做实网抓包，也未为抓包安装或拉镜像。**P9 在本地镜像和冻结驱动就绪后，仍应用一次实网抓包核对条件分支，再把最终文本写进清单。** mysqlclient 的逐字文本取决于所链 `libmysqlclient`，本次不能凭包装层源码写死，须等 8.4.13.1（若做 AuthSwitch §3，则还有 9.7.4.1）上的实网抓包后再冻结。
 >
 > **依据**（不编造能力）：
 > - 架构师《M5 协议定案》（2026-11-27，下称「裁决」）。准出门禁与环境口径以它为准，照抄不改意。
 > - 《Ferrolap 第一阶段技术方案：单机 MVP》§6.1–§6.7、§9 M5（下称「MVP §6 / §9」）。
-> - 测试计划（本文写入时升至 4.2，预定入库 `docs/test/test-plan.md`）§2.6、§2.10.1–§2.10.2、§4.4 M5。Batch 2 锁定的其它决策不在此改写。
+> - 测试计划（本文写入时升至 5.1，预定入库 `docs/test/test-plan.md`）§2.6、§2.10.1–§2.10.2、§4.4 M5。Batch 2 锁定的其它决策不在此改写。
 > - 协议与工程基础工程师 2026-11-27 评审意见（已全部吸收）。
 > - 仓库内已有 `.slt` 只作旁证。经协议的 `SHOW PROCESSLIST` **不要**按进程内 `.slt` 的 6 列形状对齐（见 PQ-CM-07）。
 >
@@ -286,7 +286,7 @@ last_updated: 2026-11-27
 
 ## 7. Connector/J 典型探测
 
-来源：MVP §6.7；精确文本按协议工程师 2026-11-27 评审，取自冻结版本官方源码（`loadServerVariables` 查询拼接）与已落地 SystemVariables 默认值，**不是**实网抓包。`server_version` 为 `8.0.33-ferrolap` 时，Connector/J **8.4.0 与 9.7.0 查询文本相同**；**26.10.0 拼接相同**，但 26.10.0 只作**非门禁对照**，不替代 9.7.0，不计入 100% 分母。P9 在本地镜像和冻结驱动就绪后，仍应用一次实网抓包核对条件分支，再把最终文本写进清单。
+来源：MVP §6.7；精确文本按协议工程师 2026-11-27 评审，取自拟冻结版本官方源码（`loadServerVariables` 查询拼接）与已落地 SystemVariables 默认值，**不是**实网抓包。`server_version` 为 `8.0.33-ferrolap` 时，Connector/J **8.4.0 与 9.7.0 查询文本相同**；**26.10.0 拼接相同**，但 26.10.0 只作**非门禁对照**，不替代 9.7.0，不计入 100% 分母。P9 在本地镜像和冻结驱动就绪后，仍应用一次实网抓包核对条件分支，再把最终文本写进清单。
 
 JDBC 连接必须 `sslMode=DISABLED`（PQ-HS-07）。`useServerPrepStmts=true` 的预处理语句是 **M7**，不纳入本门禁。
 
@@ -561,7 +561,7 @@ SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@charac
 - **写入探测 / 协议动作，并保持与裁决一致的**：握手插件与 AuthSwitch、错误码 1045、collation 45、capability、salt、`COM_FIELD_LIST` 不能把空 EOF 当最终交付、断连取消、多语句、未支持命令不得回 OK（M5 签收时 `COM_STMT_*` 统一 1047）、DATETIME / 浮点 / DATE 范围、逻辑类型与 ColumnDefinition。
 - **主动未写入实现细节（避免越权）**：`password_sha1` 的 `*HEX` 编码、`Credential` 字段扩展、`Principal` 只保留用户名、opensrv 的 pin / fork 仓库名、`scripts/check-deps.sh` 与 `cargo deny`、分配器与 RSS 指纹算法。
 - **主动未给出的结论**：MySQL 9.x 能否只靠 AuthSwitch 连上。
-- **DataFusion `SET`**：已按评审纳入 M5 验收（PQ-CM-05 第 2 项），并在测试计划 4.2 对齐；其产品裁定原文不在本份协议裁决 Q1–Q12 里。
+- **DataFusion `SET`**：已按评审纳入 M5 验收（PQ-CM-05 第 2 项），并在测试计划 5.1 对齐；其产品裁定原文不在本份协议裁决 Q1–Q12 里。
 
 ## 14. 修订记录
 

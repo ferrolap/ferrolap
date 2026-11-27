@@ -240,7 +240,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | DBeaver / BI | 探测语句回放（不驱动 GUI） | `SHOW VARIABLES LIKE`、`SHOW FULL COLUMNS`、`SHOW WARNINGS`、`CONNECTION_ID()`、`information_schema.*` | M7 | — | ✅ | 回放 100% 成功；GUI 手工冒烟 1 次/里程碑 |
 | `mysql_async` 0.37.1 | 已 pin 的测试依赖（P4 集成测试授权提前引用，将进入 `Cargo.lock`；不是新选 crate） | `.slt` 协议跑法；单个协议 PR 的集成准出 | M5 | ✅ | ✅ | 清单落地前，协议 PR 以此与单元测试为准出 |
 
-客户端精确版本草案已写在 `tests/clients/versions.md`（正式落地；YAML 保持 draft，P9 前正式冻结；现在不要新建 `benchmarks/versions.toml`）。查阅日已核实的精确 patch 见该草案，本文不另编造数字。该草案含 Connector/J **26.10.0** 非门禁对照，不得替代 9.7.0。测试环境默认 E0 本地 + 本地 E3 公共镜像；不得为此打开会花钱的托管 CI / 云主机。上表「PR」列只表示单个协议 PR 的合入门禁：清单正式冻结并完成实网核对前，协议 PR 只以单元测试和 `mysql_async` 集成为准出。真实 CLI / JDBC / PyMySQL / mysqlclient 探测 100% 成功是 M5 / P9 总验收门禁，不绑在某一个协议 PR 上，故这些行的「PR」列为 —。
+客户端精确版本草案已写在 `tests/clients/versions.md`（正式落地；YAML 保持 draft，P9 前正式冻结；现在不要新建 `benchmarks/versions.toml`）。查阅日已核实的精确 patch 见该草案，本文不另编造数字。该草案含 Connector/J **26.10.0** 非门禁对照，不得替代 9.7.0。测试环境默认 E0 本地 + 本地 E3 公共镜像；不得为此打开会花钱的托管 CI / 云主机。上表「PR」列只表示单个协议 PR 的合入门禁：清单落地前，协议 PR 只以单元测试和 `mysql_async` 集成为准出。真实 CLI / JDBC / PyMySQL / mysqlclient 探测 100% 成功是 M5 / P9 总验收门禁，不绑在某一个协议 PR 上，故这些行的「PR」列为 —。
 
 #### 2.10.2 MySQL 协议：命令、认证与会话
 
