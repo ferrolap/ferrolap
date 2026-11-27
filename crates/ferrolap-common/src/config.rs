@@ -300,8 +300,19 @@ impl Default for StorageConfig {
 
 impl Config {
     /// Parse TOML and apply field defaults. Call [`Self::validate`] for startup checks.
+    ///
+    /// Valid `password_sha1` values are stored in their normal form (uppercase
+    /// 40 hex digits, no `*`; MVP §6.2). Invalid values are kept as written so
+    /// [`Self::validate`] rejects them with the account name.
     pub fn load_str(text: &str) -> Result<Self> {
-        toml::from_str(text).map_err(|err| Error::invalid_argument(format!("parse config: {err}")))
+        let mut config: Self = toml::from_str(text)
+            .map_err(|err| Error::invalid_argument(format!("parse config: {err}")))?;
+        for user in &mut config.auth.users {
+            if let Some(normal) = user.normalized_password_sha1() {
+                user.password_sha1 = normal;
+            }
+        }
+        Ok(config)
     }
 
     /// Read and parse a TOML configuration file.
@@ -639,6 +650,22 @@ mod tests {
             let err = bad_user.password_hash().unwrap_err();
             assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
         }
+    }
+
+    #[test]
+    fn loading_stores_password_sha1_in_normal_form() {
+        let cfg = Config::load_str(
+            "[[auth.users]]\nname = \"a\"\npassword_sha1 = \"*2470c0c06dee42fd1618bb99005adca2ec9d1e19\"\n[[auth.users]]\nname = \"b\"\npassword_sha1 = \"\"\n[[auth.users]]\nname = \"c\"\npassword_sha1 = \"abc\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.auth.users[0].password_sha1,
+            "2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19"
+        );
+        assert_eq!(cfg.auth.users[1].password_sha1, "");
+        // Invalid values stay as written for validate to report.
+        assert_eq!(cfg.auth.users[2].password_sha1, "abc");
+        assert!(cfg.validate().unwrap_err().message().contains("\"c\""));
     }
 
     #[test]
