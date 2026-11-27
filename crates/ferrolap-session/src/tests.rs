@@ -4,7 +4,6 @@ use std::task::{Context, Wake, Waker};
 
 use arrow::array::Array;
 use ferrolap_catalog::KeysType;
-use ferrolap_protocol::{ClientInfo, IdentifierPolicyKind, SqlDialectKind};
 use ferrolap_storage_api::{SnapshotOp, TableFormat, WriteOptions, WriteSource};
 use futures::StreamExt;
 
@@ -21,7 +20,8 @@ fn engine_names_the_datafusion_executor() {
 }
 
 #[tokio::test]
-async fn authenticate_and_open_session_never_succeed() {
+async fn authenticate_still_refuses() {
+    // M5 opens protocol sessions, but authentication waits for its own design.
     let engine = Engine::open();
     let cred = Credential {
         user: "root".to_owned(),
@@ -31,25 +31,8 @@ async fn authenticate_and_open_session_never_succeed() {
     let auth = engine.authenticate(&cred).await;
     assert!(auth.is_err());
     assert_eq!(auth.unwrap_err().kind(), &ErrorKind::AccessDenied);
-    let opened = engine
-        .open_session(
-            Principal {
-                user: "root".to_owned(),
-            },
-            SessionOptions {
-                dialect: SqlDialectKind::MySql,
-                ident_policy: IdentifierPolicyKind::MySql,
-                client: ClientInfo {
-                    user: "root".to_owned(),
-                    host: "127.0.0.1".to_owned(),
-                },
-                initial_db: None,
-            },
-        )
-        .await;
-    assert!(opened.is_err());
-    assert_eq!(opened.unwrap_err().kind(), &ErrorKind::Unsupported);
 }
+
 fn configured_engine(settings: &str) -> Engine {
     Engine::open_with_config(&Config::load_str(settings).unwrap()).unwrap()
 }

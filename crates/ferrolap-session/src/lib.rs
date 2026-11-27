@@ -26,8 +26,8 @@ use ferrolap_common::{
     Config, DbId, Error, ErrorKind, Result, SchedulingGroupId, TableId, TxnId, parse_duration,
 };
 use ferrolap_protocol::{
-    Credential, PreparedInfo, Principal, QueryBackend, QueryOutput, ScalarParam, SessionHandle,
-    SessionOptions, StmtId,
+    Credential, IdentifierPolicyKind, PreparedInfo, Principal, QueryBackend, QueryOutput,
+    ScalarParam, SessionHandle, SessionOptions, SqlDialectKind, StmtId,
 };
 use ferrolap_query::{
     DataFusionExecutor, QueryCatalog, QueryContext, QueryExecutor, SystemVariables,
@@ -71,6 +71,7 @@ pub struct Engine {
     create_max_age: Duration,
     next_id: AtomicU64,
     sessions: Mutex<BTreeSet<u64>>,
+    protocol_sessions: Mutex<BTreeMap<u64, Arc<SessionState>>>,
     queries: Mutex<BTreeMap<u64, RunningQuery>>,
     query_slots: Semaphore,
     load_slots: Semaphore,
@@ -109,17 +110,36 @@ impl Drop for QueryRegistration<'_> {
     }
 }
 
-/// An embedded SQL session with its own current database and system variable values.
-pub struct EmbeddedSession<'a> {
-    engine: &'a Engine,
-    id: u64,
+/// Per-session state shared by embedded and protocol sessions.
+struct SessionState {
     database: Mutex<Option<String>>,
     variables: Mutex<SystemVariables>,
 }
 
+impl SessionState {
+    fn new(id: u64, database: Option<String>) -> Self {
+        Self {
+            database: Mutex::new(database),
+            variables: Mutex::new(SystemVariables::for_session(id)),
+        }
+    }
+}
+
+/// An embedded SQL session with its own current database and system variable values.
+pub struct EmbeddedSession<'a> {
+    engine: &'a Engine,
+    id: u64,
+    state: Arc<SessionState>,
+    /// Embedded sessions leave the process list when dropped. Protocol
+    /// sessions are borrowed per statement and leave it in `close_session`.
+    owns_registration: bool,
+}
+
 impl Drop for EmbeddedSession<'_> {
     fn drop(&mut self) {
-        self.engine.sessions.lock().unwrap().remove(&self.id);
+        if self.owns_registration {
+            self.engine.sessions.lock().unwrap().remove(&self.id);
+        }
     }
 }
 
@@ -181,6 +201,7 @@ impl Engine {
             create_max_age: parse_duration(&config.storage.orphan_grace_period)? / 2,
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(BTreeSet::new()),
+            protocol_sessions: Mutex::new(BTreeMap::new()),
             queries: Mutex::new(BTreeMap::new()),
             query_slots: Semaphore::new(concurrency),
             load_slots: Semaphore::new(loads),
@@ -234,8 +255,8 @@ impl Engine {
         EmbeddedSession {
             engine: self,
             id,
-            database: Mutex::new(None),
-            variables: Mutex::new(SystemVariables::for_session(id)),
+            state: Arc::new(SessionState::new(id, None)),
+            owns_registration: true,
         }
     }
 
@@ -523,7 +544,7 @@ impl EmbeddedSession<'_> {
 
     async fn dispatch(&self, statement: ParsedStatement, ctx: QueryContext) -> Result<QueryOutput> {
         let engine = self.engine;
-        let current = self.database.lock().unwrap().clone();
+        let current = self.state.database.lock().unwrap().clone();
         match statement {
             ParsedStatement::Ddl(ddl) => {
                 let executor = engine.ddl_executor();
@@ -538,7 +559,7 @@ impl EmbeddedSession<'_> {
                 Statement::Use(Use::Object(name)) => {
                     let name = database_name(&name)?;
                     engine.database(name).await?;
-                    *self.database.lock().unwrap() = Some(name.to_owned());
+                    *self.state.database.lock().unwrap() = Some(name.to_owned());
                     Ok(command_complete())
                 }
                 Statement::ShowDatabases {
@@ -611,11 +632,13 @@ impl EmbeddedSession<'_> {
                     obj_name,
                 } => show::create_table(&engine.show_table(current.as_deref(), &obj_name).await?),
                 Statement::ShowVariables { global, filter, .. } => {
-                    variables::show(&self.variables.lock().unwrap(), global, filter)
+                    variables::show(&self.state.variables.lock().unwrap(), global, filter)
                 }
-                Statement::Set(set) => variables::set(&mut self.variables.lock().unwrap(), set),
+                Statement::Set(set) => {
+                    variables::set(&mut self.state.variables.lock().unwrap(), set)
+                }
                 statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
-                    let variables = self.variables.lock().unwrap().clone();
+                    let variables = self.state.variables.lock().unwrap().clone();
                     let (schema, stream) = engine
                         .executor
                         .execute_sql_with_variables(
@@ -691,17 +714,46 @@ impl QueryBackend for Engine {
     }
 
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle> {
-        let _ = (who, opts);
-        Err(Error::unsupported(
-            "opening a session is not implemented in the phase-0 scaffold",
-        ))
+        // Authentication is the frontend's gate; the principal is not stored yet.
+        let _ = who;
+        if opts.dialect != SqlDialectKind::MySql || opts.ident_policy != IdentifierPolicyKind::MySql
+        {
+            return Err(Error::unsupported(
+                "only MySQL dialect and identifier rules are implemented in phase 0; PostgreSQL is planned for phase 3",
+            ));
+        }
+        if let Some(name) = opts.initial_db.as_deref() {
+            self.database(name).await?;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let state = Arc::new(SessionState::new(id, opts.initial_db));
+        // Lock order everywhere: protocol_sessions, then sessions. Both maps
+        // change under both locks so close_session cannot interleave.
+        let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        protocol_sessions.insert(id, state);
+        sessions.insert(id);
+        Ok(SessionHandle { id })
     }
 
     async fn execute(&self, session: &SessionHandle, sql: &str) -> Result<QueryOutput> {
-        let _ = (session, sql);
-        Err(Error::unsupported(
-            "protocol SQL execution is scheduled for M5",
-        ))
+        let state = self
+            .protocol_sessions
+            .lock()
+            .unwrap()
+            .get(&session.id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::invalid_argument(format!("session {} is not open", session.id))
+            })?;
+        EmbeddedSession {
+            engine: self,
+            id: session.id,
+            state,
+            owns_registration: false,
+        }
+        .execute_sql(sql)
+        .await
     }
 
     async fn prepare(&self, _session: &SessionHandle, _sql: &str) -> Result<PreparedInfo> {
@@ -721,9 +773,17 @@ impl QueryBackend for Engine {
         ))
     }
 
-    async fn close_session(&self, _session: SessionHandle) {}
+    async fn close_session(&self, session: SessionHandle) {
+        let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        if protocol_sessions.remove(&session.id).is_some() {
+            sessions.remove(&session.id);
+        }
+    }
 }
 
+#[cfg(test)]
+mod backend_tests;
 #[cfg(test)]
 mod mysql_function_tests;
 #[cfg(test)]
