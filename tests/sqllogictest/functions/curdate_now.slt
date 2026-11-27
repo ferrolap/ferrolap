@@ -1,0 +1,35 @@
+# curdate / now: statement-stable values. Exact clock values, now(fsp), and time zone are Q-T13.
+#
+# The slt type letter `?` maps Date, Timestamp, and Boolean alike, so these
+# empty-result queries cannot lock the Arrow return type. Schema is asserted in
+# `mysql_curdate_and_now_empty_result_schema` (mysql_function_tests.rs):
+# curdate() is Date32, now() is Timestamp.
+query ?
+SELECT curdate() WHERE 1 = 0
+----
+
+query ?
+SELECT now() WHERE 1 = 0
+----
+
+query ??
+SELECT curdate() = curdate(), now() = now()
+----
+true true
+
+query ??
+SELECT curdate() IS NOT NULL, now() IS NOT NULL
+----
+true true
+
+statement error ^invalid argument: .*current_date
+SELECT curdate(NULL)
+
+statement error ^invalid argument: .*current_date
+SELECT curdate(1, 2)
+
+statement error ^invalid argument: .*now
+SELECT now(NULL)
+
+statement error ^invalid argument: .*now
+SELECT now(1, 2)

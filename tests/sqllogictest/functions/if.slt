@@ -1,0 +1,40 @@
+# if: true -> yes; zero or NULL -> no; string conditions use a numeric prefix; short-circuit.
+
+query I
+SELECT IF(-1, 2, 3)
+----
+2
+
+query T
+SELECT if(NULL, 'a', 'b')
+----
+b
+
+query I
+SELECT if(0, 2, 3)
+----
+3
+
+query I
+SELECT if(true, NULL, 3)
+----
+NULL
+
+query T
+SELECT if(true, 2, 'x')
+----
+2
+
+query IIII
+SELECT if(' -1.5e2x', 1, 0), if('abc', 1, 0), if(0.2, 1, 0), if('0x', 1, 0)
+----
+1 0 1 0
+
+statement error ^invalid argument: .*if
+SELECT if(true, 1)
+
+query I
+SELECT if(x = 0, 0, 10 / x) FROM (VALUES (0), (2)) AS t(x) ORDER BY x
+----
+0
+5

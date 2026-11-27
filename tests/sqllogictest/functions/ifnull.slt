@@ -1,0 +1,31 @@
+# ifnull: first non-NULL; string branches unify to text; DataFusion otherwise.
+
+query I
+SELECT IFNULL(2, 3)
+----
+2
+
+query I
+SELECT ifnull(NULL, 3)
+----
+3
+
+# DataType::Null is printed as (empty) by the slt runner (Arrow is_null is false).
+# mysql_function_tests::mysql_ifnull asserts this value is a logical NULL.
+query ?
+SELECT ifnull(NULL, NULL)
+----
+(empty)
+
+query I
+SELECT ifnull(0, 3)
+----
+0
+
+query T
+SELECT ifnull(2, 'x')
+----
+2
+
+statement error ^invalid argument: .*ifnull
+SELECT ifnull(1)

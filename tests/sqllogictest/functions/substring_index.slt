@@ -1,0 +1,34 @@
+# substring_index: positive count takes the left; negative takes the right; zero or an empty delimiter yields empty. Overlapping delimiters are matched left-to-right without overlap.
+
+query T
+SELECT substring_index('甲::乙::丙', '::', -2)
+----
+乙::丙
+
+query T
+SELECT substring_index('a.b.c', '.', 2)
+----
+a.b
+
+query T
+SELECT substring_index(NULL, '.', 1)
+----
+NULL
+
+query TT
+SELECT substring_index('a.b', '.', 0), substring_index('a.b', '', 1)
+----
+(empty) (empty)
+
+query TT
+SELECT substring_index('a.b', '.', -9223372036854775808), substring_index('aaa', 'aa', -1)
+----
+a.b a
+
+query T
+SELECT substr_index('a.b', '.', 1)
+----
+a
+
+statement error ^invalid argument: .*substring_index
+SELECT substring_index('a', '.')

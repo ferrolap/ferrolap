@@ -1,0 +1,28 @@
+# database(): current database name, or NULL when none is selected. The value is session-local.
+
+query T
+SELECT database()
+----
+NULL
+
+statement ok
+CREATE DATABASE MixedCase
+
+statement ok
+USE MixedCase
+
+query T
+SELECT database()
+----
+MixedCase
+
+query ?
+SELECT database() IS NOT NULL
+----
+true
+
+statement error ^invalid argument: .*database
+SELECT database(NULL)
+
+statement error ^invalid argument: .*database
+SELECT database(1)

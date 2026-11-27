@@ -1505,6 +1505,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "async-trait",
+ "bytes",
  "clap",
  "ferrolap-catalog",
  "ferrolap-common",
@@ -1513,6 +1514,7 @@ dependencies = [
  "ferrolap-protocol-mysql",
  "ferrolap-session",
  "ferrolap-storage-api",
+ "ferrolap-types",
  "futures",
  "object_store",
  "tokio",

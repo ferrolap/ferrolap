@@ -1,0 +1,27 @@
+# version(): 8.0.0-Ferrolap-<crate version>. datafusion_version() remains the DataFusion entry.
+
+query T
+SELECT version()
+----
+8.0.0-Ferrolap-0.1.0
+
+query ???
+SELECT version() LIKE '8.0.0-Ferrolap-%', version() = version(), datafusion_version() LIKE 'Apache DataFusion %'
+----
+true true true
+
+query ?
+SELECT version() <> datafusion_version()
+----
+true
+
+query ?
+SELECT version() IS NOT NULL
+----
+true
+
+statement error ^invalid argument: .*version
+SELECT version(NULL)
+
+statement error ^invalid argument: .*version
+SELECT version(1)

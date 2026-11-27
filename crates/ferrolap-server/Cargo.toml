@@ -21,12 +21,14 @@ tokio = { workspace = true }
 [dev-dependencies]
 arrow = { workspace = true }
 async-trait = { workspace = true }
+bytes = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-meta-local = { workspace = true }
 ferrolap-protocol = { workspace = true }
 ferrolap-session = { workspace = true }
-ferrolap-storage-api = { workspace = true }
+ferrolap-storage-api = { workspace = true, features = ["conformance"] }
+ferrolap-types = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 

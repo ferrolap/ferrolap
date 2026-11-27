@@ -1,0 +1,34 @@
+# connection_id(): embedded session id (UInt64). Protocol connection ids are an M5 concern.
+
+query ??
+SELECT connection_id() = connection_id(), connection_id() > 0
+----
+true true
+
+statement ok
+CREATE DATABASE connections
+
+statement ok
+USE connections
+
+statement ok
+CREATE TABLE t (id BIGINT)
+
+statement count 1
+INSERT INTO t SELECT connection_id()
+
+query I
+SELECT id FROM t
+----
+1
+
+query I
+SELECT connection_id()
+----
+1
+
+statement error ^invalid argument: .*connection_id
+SELECT connection_id(NULL)
+
+statement error ^invalid argument: .*connection_id
+SELECT connection_id(1)
