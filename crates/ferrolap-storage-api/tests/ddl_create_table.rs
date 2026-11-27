@@ -14,10 +14,10 @@ use ferrolap_catalog::{
     BatchOutcome, BucketScheme, CatalogStore, CommitExtras, DatabaseMeta, DatabaseState, Ddl,
     IdSequence, KeyRange, KeysType, LeaseId, LeaseInfo, ListCursor, ListPage, MemMetaStore,
     MetaCatalogStore, MetaError, MetaExpect, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore,
-    MetaWrite, Orientation, OrphanTombstone, ReadOptions, Revision, TableDefinition, TableMeta,
-    TableName, WatchStart, WatchStream, database_key, database_name_key, decode_table_drop,
-    drop_table_key, encode_database_meta, encode_orphan_tombstone, orphan_table_key,
-    table_head_key, table_key, table_name_key,
+    MetaWrite, Orientation, OrphanTombstone, ReadOptions, Revision, StoredView, TableDefinition,
+    TableMeta, TableName, ViewDefinition, ViewValidator, WatchStart, WatchStream, database_key,
+    database_name_key, decode_table_drop, drop_table_key, encode_database_meta,
+    encode_orphan_tombstone, orphan_table_key, table_head_key, table_key, table_name_key,
 };
 use ferrolap_common::{
     AlreadyExistsTarget, ColumnId, DbId, Error, ErrorKind, Result, TableId, Version,
@@ -1482,6 +1482,324 @@ async fn drop_database_retries_with_refreshed_epoch() {
         assert_eq!(batches[1][3], put(db_key.clone(), dropping.clone()));
         assert_eq!(batches[2][0], expect(db_key, Some(dropping)));
     }
+}
+
+fn view(name: &str) -> StoredView {
+    view_as(name, "SELECT 1")
+}
+
+fn view_as(name: &str, query: &str) -> StoredView {
+    StoredView {
+        name: name.into(),
+        columns: Vec::new(),
+        query: query.into(),
+    }
+}
+
+struct AcceptAll;
+
+#[async_trait]
+impl ViewValidator for AcceptAll {
+    async fn validate(&self, _: &DatabaseMeta, _: &StoredView) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct RejectAll;
+
+#[async_trait]
+impl ViewValidator for RejectAll {
+    async fn validate(&self, _: &DatabaseMeta, view: &StoredView) -> Result<()> {
+        Err(Error::new(
+            ErrorKind::TableNotFound,
+            format!("rejected {}", view.name),
+        ))
+    }
+}
+
+// CREATE TABLE holds the table/view name claim until its batch lands, so a
+// concurrent CREATE VIEW of the same name waits and then sees the table.
+#[tokio::test]
+async fn table_and_view_cannot_both_claim_one_name() {
+    let (store, _, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut observer = ObservedStore::new(store.clone(), []);
+    observer.batch_pause = Some((Notify::new(), Notify::new()));
+    let observer = Arc::new(observer);
+    let catalog = MetaCatalogStore::new(observer.clone());
+    let (ready, resume) = observer.batch_pause.as_ref().unwrap();
+
+    let create_table =
+        create_table_with_retry(&catalog, db, |id| table(id, db, "t"), &objects, created_ms);
+    let create_view = async {
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("CREATE TABLE did not reach its batch");
+        let view = catalog.create_view(db, view("t"), false, false, &AcceptAll);
+        tokio::pin!(view);
+        // Sync point: the table batch is paused while holding the name claim.
+        assert!(futures::poll!(view.as_mut()).is_pending());
+        resume.notify_one();
+        view.await
+    };
+    let (table_result, view_result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(create_table, create_view)
+    })
+    .await
+    .expect("DDL deadlocked");
+    table_result.unwrap();
+    let error = view_result.unwrap_err();
+    assert_eq!(
+        error.kind(),
+        &ErrorKind::AlreadyExists(AlreadyExistsTarget::Table),
+        "{error}"
+    );
+    assert!(catalog.view_by_name(db, "t").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn view_name_blocks_create_table() {
+    let (_, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    catalog
+        .create_view(db, view("u"), false, false, &AcceptAll)
+        .await
+        .unwrap();
+    let error =
+        create_table_with_retry(&catalog, db, |id| table(id, db, "u"), &objects, created_ms)
+            .await
+            .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        &ErrorKind::AlreadyExists(AlreadyExistsTarget::Table),
+        "{error}"
+    );
+    assert!(catalog.table_by_name(db, "u").await.unwrap().is_none());
+}
+
+// Name conflicts and IF NOT EXISTS are settled before validation, and only a
+// validated definition is published.
+#[tokio::test]
+async fn create_view_settles_conflicts_before_validation() {
+    let (_, catalog, db) = setup().await;
+    catalog
+        .create_view(db, view_as("v", "SELECT 1"), false, false, &AcceptAll)
+        .await
+        .unwrap();
+    // IF NOT EXISTS on an existing view is a no-op even for an invalid candidate.
+    catalog
+        .create_view(db, view_as("v", "SELECT 2"), false, true, &RejectAll)
+        .await
+        .unwrap();
+    // A plain duplicate reports the conflict, not the candidate's problem.
+    let error = catalog
+        .create_view(db, view_as("v", "SELECT 3"), false, false, &RejectAll)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        &ErrorKind::AlreadyExists(AlreadyExistsTarget::Table),
+        "{error}"
+    );
+    // A rejected replacement keeps the old definition; a rejected new view is not published.
+    let error = catalog
+        .create_view(db, view_as("v", "SELECT 4"), true, false, &RejectAll)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::TableNotFound, "{error}");
+    let error = catalog
+        .create_view(db, view("w"), false, false, &RejectAll)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::TableNotFound, "{error}");
+    assert_eq!(
+        catalog.view_by_name(db, "v").await.unwrap().unwrap().query,
+        "SELECT 1"
+    );
+    assert!(catalog.view_by_name(db, "w").await.unwrap().is_none());
+}
+
+// Pauses inside validation so a second CREATE VIEW can race the first.
+struct PausedValidator {
+    entered: Notify,
+    resume: Notify,
+}
+
+#[async_trait]
+impl ViewValidator for PausedValidator {
+    async fn validate(&self, _: &DatabaseMeta, _: &StoredView) -> Result<()> {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        Ok(())
+    }
+}
+
+// Records the definition of `a` that the validator of a later CREATE VIEW sees.
+struct SeesA<'a> {
+    catalog: &'a MetaCatalogStore<MemMetaStore>,
+    db: DbId,
+    seen: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl ViewValidator for SeesA<'_> {
+    async fn validate(&self, _: &DatabaseMeta, _: &StoredView) -> Result<()> {
+        let a = self.catalog.view_by_name(self.db, "a").await?;
+        *self.seen.lock().unwrap() = a.map(|view| view.query);
+        Ok(())
+    }
+}
+
+// Two concurrent CREATE OR REPLACE VIEW statements cannot both validate against
+// the other's old definition (which could publish a cycle): the second waits
+// until the first has validated and published.
+#[tokio::test]
+async fn concurrent_view_replacements_validate_one_at_a_time() {
+    let (_, catalog, db) = setup().await;
+    for name in ["a", "b"] {
+        catalog
+            .create_view(db, view_as(name, "SELECT 1"), false, false, &AcceptAll)
+            .await
+            .unwrap();
+    }
+    let paused = PausedValidator {
+        entered: Notify::new(),
+        resume: Notify::new(),
+    };
+    let sees_a = SeesA {
+        catalog: &catalog,
+        db,
+        seen: Mutex::new(None),
+    };
+    let replace_a = catalog.create_view(db, view_as("a", "SELECT * FROM b"), true, false, &paused);
+    let replace_b = async {
+        tokio::time::timeout(Duration::from_secs(5), paused.entered.notified())
+            .await
+            .expect("first replacement did not reach validation");
+        let replace =
+            catalog.create_view(db, view_as("b", "SELECT * FROM a"), true, false, &sees_a);
+        tokio::pin!(replace);
+        // Sync point: the first replacement is mid-validation and holds the name claim.
+        assert!(futures::poll!(replace.as_mut()).is_pending());
+        assert!(sees_a.seen.lock().unwrap().is_none());
+        paused.resume.notify_one();
+        replace.await
+    };
+    let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(replace_a, replace_b)
+    })
+    .await
+    .expect("replacements deadlocked");
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(
+        sees_a.seen.lock().unwrap().as_deref(),
+        Some("SELECT * FROM b")
+    );
+}
+
+// DROP TABLE waits for an in-flight view validation, so a validated view never
+// publishes after its dependency was dropped mid-validation.
+#[tokio::test]
+async fn drop_table_waits_for_view_validation() {
+    let (store, catalog, db) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let id = create_table_with_retry(&catalog, db, |id| table(id, db, "t"), &objects, created_ms)
+        .await
+        .unwrap();
+    let paused = PausedValidator {
+        entered: Notify::new(),
+        resume: Notify::new(),
+    };
+    let create = catalog.create_view(db, view_as("v", "SELECT * FROM t"), false, false, &paused);
+    let drop = async {
+        tokio::time::timeout(Duration::from_secs(5), paused.entered.notified())
+            .await
+            .expect("CREATE VIEW did not reach validation");
+        let drop = drop_table_from_head(store.as_ref(), &catalog, db, id);
+        tokio::pin!(drop);
+        // Sync point: validation is in progress and holds the name claim.
+        assert!(futures::poll!(drop.as_mut()).is_pending());
+        assert!(catalog.table_by_name(db, "t").await.unwrap().is_some());
+        paused.resume.notify_one();
+        drop.await
+    };
+    let (created, dropped) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(create, drop) })
+            .await
+            .expect("CREATE VIEW and DROP TABLE deadlocked");
+    created.unwrap();
+    dropped.unwrap();
+    assert!(catalog.view_by_name(db, "v").await.unwrap().is_some());
+    assert!(catalog.table_by_name(db, "t").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn ddl_executor_rejects_create_view_without_a_validator() {
+    let (store, catalog, _) = setup().await;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let format = MemEngine::row(objects.clone());
+    let executor = DdlExecutor::new(&catalog, store.as_ref(), &format, objects.clone(), MAX_AGE);
+    let ddl = Ddl::CreateView(ViewDefinition {
+        name: TableName {
+            database: Some("Db".into()),
+            table: "v".into(),
+        },
+        or_replace: false,
+        if_not_exists: false,
+        columns: Vec::new(),
+        query: "SELECT 1".into(),
+    });
+    let error = executor.execute(ddl.clone(), None).await.unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::Unsupported, "{error}");
+    let db = catalog.database_by_name("Db").await.unwrap().unwrap().id;
+    assert!(catalog.view_by_name(db, "v").await.unwrap().is_none());
+    executor
+        .with_view_validator(&AcceptAll)
+        .execute(ddl, None)
+        .await
+        .unwrap();
+    assert!(catalog.view_by_name(db, "v").await.unwrap().is_some());
+}
+
+// DROP DATABASE moves the database to Dropping while holding the name claim,
+// so a racing CREATE VIEW cannot store a view under the dropped database ID.
+#[tokio::test]
+async fn view_cannot_land_in_a_dropping_database() {
+    let (store, _, db) = setup().await;
+    let mut observer = ObservedStore::new(store.clone(), []);
+    observer.batch_pause = Some((Notify::new(), Notify::new()));
+    let observer = Arc::new(observer);
+    let catalog = MetaCatalogStore::new(observer.clone());
+    let (ready, resume) = observer.batch_pause.as_ref().unwrap();
+
+    let drop_db = catalog.drop_database("Db", false, false, ddl_head_prefix);
+    let create_view = async {
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("DROP DATABASE did not reach its batch");
+        let view = catalog.create_view(db, view("v"), false, false, &AcceptAll);
+        tokio::pin!(view);
+        assert!(futures::poll!(view.as_mut()).is_pending());
+        resume.notify_one();
+        let result = view.await;
+        // Release the second (final cleanup) batch of the drop.
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("DROP DATABASE did not reach its cleanup batch");
+        resume.notify_one();
+        result
+    };
+    let (drop_result, view_result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(drop_db, create_view)
+    })
+    .await
+    .expect("DDL deadlocked");
+    drop_result.unwrap();
+    let error = view_result.unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::DatabaseNotFound, "{error}");
+    assert!(catalog.view_by_name(db, "v").await.unwrap().is_none());
+    assert!(catalog.get_database(db).await.unwrap().is_none());
 }
 
 // Records catalog batches and applies a queued competing write immediately before each batch.

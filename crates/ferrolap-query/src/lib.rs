@@ -9,6 +9,7 @@ mod variables;
 
 pub use variables::SystemVariables;
 mod mysql_functions;
+mod result_types;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,9 +25,10 @@ use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, execut
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::variable::VarType;
-use ferrolap_catalog::{CatalogStore, MetaStore};
+use ferrolap_catalog::{CatalogStore, DatabaseMeta, MetaStore, StoredView, ViewValidator};
 use ferrolap_common::{Error, ErrorKind, Result, SchedulingGroupId};
 use ferrolap_storage_api::{SnapshotSet, TableFormat};
+use ferrolap_types::{align_batch_to_schema, result_schema_with_logical_types};
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
@@ -158,24 +160,30 @@ impl DataFusionExecutor {
             },
             _ => return Err(Error::unsupported("expected SELECT or EXPLAIN")),
         };
-        let session = self
-            .bind_query(query, &mut ctx, database, source, variables)
-            .await?;
+        let session =
+            Box::pin(self.bind_query(query, &mut ctx, database, source, variables)).await?;
         let state = session.state();
-        let logical = state
-            .statement_to_plan(DfStatement::Statement(Box::new(statement)))
-            .await
-            .map_err(query_error)?;
-        let physical = state
-            .create_physical_plan(&logical)
+        // DataFusion's planner futures are large; box them so debug builds stay
+        // within the default 2 MiB thread stack.
+        let logical =
+            Box::pin(state.statement_to_plan(DfStatement::Statement(Box::new(statement))))
+                .await
+                .map_err(query_error)?;
+        let physical = Box::pin(state.create_physical_plan(&logical))
             .await
             .map_err(query_error)?;
         let mut stream = self.execute(physical, ctx).await?;
-        let schema = stream.schema();
+        // Labels come from the output expressions, not from metadata
+        // DataFusion forwarded through CAST or UNION (see `result_types`).
+        let declared = result_types::declared_columns(&logical);
+        let schema = result_schema_with_logical_types(&stream.schema(), &declared);
         let reservation =
             MemoryConsumer::new("embedded query result").register(&self.runtime.memory_pool);
         let mut batches = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(query_error)? {
+            // Align at the result boundary so an incompatible batch is an
+            // error here instead of a panic in the returned stream.
+            let batch = align_batch_to_schema(batch, &schema)?;
             reservation
                 .try_grow(batch.get_array_memory_size())
                 .map_err(query_error)?;
@@ -187,6 +195,44 @@ impl DataFusionExecutor {
             Ok(batch)
         });
         Ok((schema, result.boxed()))
+    }
+
+    /// Validate a view definition before CREATE VIEW publishes it.
+    ///
+    /// The definition is bound and planned exactly as a later SELECT would see
+    /// it, with `view` shadowing any published view of the same name. This
+    /// checks the read-only rule, that every dependency exists, that the column
+    /// list matches the query's output, and that the view graph has no cycle.
+    pub async fn validate_view(
+        &self,
+        database: &str,
+        view: StoredView,
+        source: QueryCatalog<'_>,
+    ) -> Result<()> {
+        let mut config = SessionConfig::new()
+            .with_create_default_catalog_and_schema(false)
+            .with_default_catalog_and_schema("ferrolap", database);
+        config.options_mut().sql_parser.enable_ident_normalization = false;
+        let session = SessionContext::new_with_config_rt(config, self.runtime.clone());
+        mysql_functions::register(&session, Some(database), 0);
+        session.register_variable(VarType::System, Arc::new(SystemVariables::default()));
+        let name = sqlparser::ast::ObjectName::from(vec![
+            sqlparser::ast::Ident::new(database),
+            sqlparser::ast::Ident::new(view.name.clone()),
+        ]);
+        let candidate = catalog::CandidateView {
+            database: database.to_owned(),
+            view,
+        };
+        Box::pin(catalog::bind_tables(
+            &session,
+            Some(database),
+            source,
+            [name].into(),
+            Some(&candidate),
+        ))
+        .await?;
+        Ok(())
     }
 
     async fn bind_query(
@@ -208,8 +254,11 @@ impl DataFusionExecutor {
         mysql_functions::register(&session, database, variables.session_id);
         session.register_variable(VarType::System, Arc::new(variables));
         mysql_functions::rewrite_intervals(query)?;
-        let (schemas, snapshots) =
-            catalog::bind_tables(&session, database, source, references).await?;
+        // Boxed: binding may plan views, which keeps the caller's future small.
+        let (schemas, snapshots) = Box::pin(catalog::bind_tables(
+            &session, database, source, references, None,
+        ))
+        .await?;
         ctx.snapshots = Arc::new(snapshots);
         identifiers::rewrite(query, database, &schemas, &session.state())?;
         Ok(session)
@@ -217,6 +266,7 @@ impl DataFusionExecutor {
 }
 
 /// In-process catalog, metadata and storage used to bind query snapshots.
+#[derive(Clone)]
 pub struct QueryCatalog<'a> {
     /// Catalog used for exact name lookup.
     pub catalog: &'a dyn CatalogStore,
@@ -226,6 +276,28 @@ pub struct QueryCatalog<'a> {
     pub format: &'a dyn TableFormat,
     /// Object store used by this format.
     pub objects: Arc<dyn ObjectStore>,
+}
+
+/// [`ViewValidator`] that binds and plans a candidate view with DataFusion.
+///
+/// Pass it to `DdlExecutor::with_view_validator` so CREATE VIEW checks the
+/// definition while the catalog holds its name claim.
+pub struct ViewValidation<'a> {
+    /// Executor whose runtime plans the candidate.
+    pub executor: &'a DataFusionExecutor,
+    /// Catalog, metadata and storage the candidate binds against.
+    pub source: QueryCatalog<'a>,
+}
+
+#[async_trait]
+impl ViewValidator for ViewValidation<'_> {
+    async fn validate(&self, database: &DatabaseMeta, view: &StoredView) -> Result<()> {
+        Box::pin(
+            self.executor
+                .validate_view(&database.name, view.clone(), self.source.clone()),
+        )
+        .await
+    }
 }
 
 #[async_trait]

@@ -398,11 +398,9 @@ impl TableWriter for ColumnarWriter {
             return Err(poisoned());
         }
         self.check_deadline()?;
-        if batch.schema().fields() != self.schema.fields() {
-            return Err(Error::invalid_argument(
-                "write batch fields differ from the table schema",
-            ));
-        }
+        // Query results carry `ferrolap.logical_type` field metadata; only
+        // names, types and nullability must match the table schema.
+        let batch = ferrolap_storage_api::conform_write_batch(batch, &self.schema)?;
         for (field, column) in self.schema.fields().iter().zip(batch.columns()) {
             if !field.is_nullable() && column.null_count() > 0 {
                 return Err(Error::internal(format!(

@@ -4,6 +4,8 @@ use arrow::util::display::array_value_to_string;
 use ferrolap_protocol::QueryOutput;
 use futures::StreamExt;
 
+use ferrolap_common::{AlreadyExistsTarget, ErrorKind};
+
 use super::{EmbeddedSession, Engine, tests::batch};
 
 async fn check(
@@ -568,4 +570,412 @@ async fn mysql_all_additional_interval_units() {
         array_value_to_string(rows.column(0).as_ref(), 1).unwrap(),
         "2023-11-30"
     );
+}
+
+#[tokio::test]
+async fn extract_year_from_date() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    check(
+        &session,
+        "EXTRACT(YEAR FROM DATE '1995-07-01'), extract(year from DATE '1996-12-31'), EXTRACT(MONTH FROM DATE '1995-07-01')",
+        &[
+            (DataType::Int32, Some("1995")),
+            (DataType::Int32, Some("1996")),
+            (DataType::Int32, Some("7")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn substring_from_for() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    check(
+        &session,
+        "SUBSTRING('138765' FROM 1 FOR 2), substring('abcd' from 2 for 2), SUBSTRING('ab' FROM 1 FOR 2)",
+        &[
+            (DataType::Utf8, Some("13")),
+            (DataType::Utf8, Some("bc")),
+            (DataType::Utf8, Some("ab")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn create_select_and_drop_view_with_column_list() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE ViewDb").await.unwrap();
+    session.execute_sql("USE ViewDb").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE Items (Vendor INT, Amount INT)")
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO Items VALUES (10, 4), (10, 6), (20, 3)")
+        .await
+        .unwrap();
+    session
+        .execute_sql(
+            "CREATE VIEW Receipts (VendorNo, Total) AS              SELECT Vendor, SUM(Amount) FROM Items GROUP BY Vendor",
+        )
+        .await
+        .unwrap();
+    let rows = batch(
+        session
+            .execute_sql("SELECT VendorNo, Total FROM Receipts ORDER BY VendorNo")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 2, "{rows:?}");
+    assert_eq!(
+        array_value_to_string(rows.column(0).as_ref(), 0).unwrap(),
+        "10"
+    );
+    assert_eq!(
+        array_value_to_string(rows.column(1).as_ref(), 0).unwrap(),
+        "10"
+    );
+    assert_eq!(
+        array_value_to_string(rows.column(0).as_ref(), 1).unwrap(),
+        "20"
+    );
+    assert_eq!(
+        array_value_to_string(rows.column(1).as_ref(), 1).unwrap(),
+        "3"
+    );
+    session.execute_sql("DROP VIEW Receipts").await.unwrap();
+    let error = session
+        .execute_sql("SELECT VendorNo FROM Receipts")
+        .await
+        .err()
+        .expect("dropped view must not resolve");
+    assert!(
+        error.to_string().to_lowercase().contains("receipts"),
+        "{error}"
+    );
+}
+
+async fn scalar(session: &EmbeddedSession<'_>, sql: &str) -> String {
+    let result = session
+        .execute_sql(sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let rows = batch(result).await;
+    assert_eq!((rows.num_rows(), rows.num_columns()), (1, 1), "{sql}");
+    array_value_to_string(rows.column(0).as_ref(), 0).unwrap()
+}
+
+async fn fails(session: &EmbeddedSession<'_>, sql: &str, message: &str) {
+    let Err(error) = session.execute_sql(sql).await else {
+        panic!("{sql} should fail");
+    };
+    assert!(
+        error.to_string().to_lowercase().contains(message),
+        "{sql}: {error}"
+    );
+}
+
+async fn fails_with(session: &EmbeddedSession<'_>, sql: &str, kind: ErrorKind) {
+    let Err(error) = session.execute_sql(sql).await else {
+        panic!("{sql} should fail");
+    };
+    assert_eq!(error.kind(), &kind, "{sql}: {error}");
+}
+
+// Two databases with a same-named table `T`, distinguished by their values.
+async fn two_databases(engine: &Engine) {
+    let session = engine.open_embedded_session();
+    for (db, value) in [("A", 1), ("B", 2)] {
+        session
+            .execute_sql(&format!("CREATE DATABASE {db}"))
+            .await
+            .unwrap();
+        session
+            .execute_sql(&format!("CREATE TABLE {db}.T (X INT)"))
+            .await
+            .unwrap();
+        session
+            .execute_sql(&format!("INSERT INTO {db}.T VALUES ({value})"))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn view_binds_unqualified_tables_in_its_own_database() {
+    let engine = Engine::open();
+    two_databases(&engine).await;
+    let owner = engine.open_embedded_session();
+    owner.execute_sql("USE A").await.unwrap();
+    owner
+        .execute_sql("CREATE VIEW V AS SELECT X FROM T")
+        .await
+        .unwrap();
+    // A CTE named like a base table keeps its scope inside the view.
+    owner
+        .execute_sql("CREATE VIEW C AS WITH T AS (SELECT 40 AS X) SELECT X + 2 AS X FROM T")
+        .await
+        .unwrap();
+    owner
+        .execute_sql("CREATE VIEW Nested AS SELECT X + 10 AS Y FROM V")
+        .await
+        .unwrap();
+
+    // Caller in the other database: `T` inside A.V must still mean A.T.
+    let caller = engine.open_embedded_session();
+    caller.execute_sql("USE B").await.unwrap();
+    assert_eq!(scalar(&caller, "SELECT X FROM A.V").await, "1");
+    assert_eq!(scalar(&caller, "SELECT X FROM T").await, "2");
+    assert_eq!(scalar(&caller, "SELECT X FROM A.C").await, "42");
+    assert_eq!(scalar(&caller, "SELECT Y FROM A.Nested").await, "11");
+
+    // Caller with no database selected.
+    let anonymous = engine.open_embedded_session();
+    assert_eq!(scalar(&anonymous, "SELECT X FROM A.V").await, "1");
+    assert_eq!(scalar(&anonymous, "SELECT Y FROM A.Nested").await, "11");
+    fails(&anonymous, "SELECT X FROM V", "no database selected").await;
+
+    // A view in B over A's view, created without selecting a database.
+    anonymous
+        .execute_sql("CREATE VIEW B.Over AS SELECT V.X + T.X AS S FROM A.V JOIN T ON TRUE")
+        .await
+        .unwrap();
+    assert_eq!(scalar(&anonymous, "SELECT S FROM B.Over").await, "3");
+    assert_eq!(scalar(&owner, "SELECT S FROM B.Over").await, "3");
+}
+
+#[tokio::test]
+async fn create_view_validates_before_publishing() {
+    let engine = Engine::open();
+    two_databases(&engine).await;
+    let session = engine.open_embedded_session();
+    fails(
+        &session,
+        "CREATE VIEW V AS SELECT X FROM A.T",
+        "no database selected",
+    )
+    .await;
+    session.execute_sql("USE A").await.unwrap();
+    session
+        .execute_sql("CREATE VIEW V AS SELECT X FROM T")
+        .await
+        .unwrap();
+
+    // Missing dependency: rejected, and nothing is published.
+    fails_with(
+        &session,
+        "CREATE VIEW Bad AS SELECT X FROM Missing",
+        ErrorKind::TableNotFound,
+    )
+    .await;
+    fails(&session, "SELECT * FROM Bad", "bad").await;
+    // Column list must match the query's output.
+    fails_with(
+        &session,
+        "CREATE VIEW Bad (P, Q) AS SELECT X FROM T",
+        ErrorKind::InvalidArgument,
+    )
+    .await;
+    fails(&session, "SELECT * FROM Bad", "bad").await;
+    // Read-only rule shared with plain SELECT.
+    fails_with(
+        &session,
+        "CREATE VIEW Bad AS SELECT X FROM T FOR UPDATE",
+        ErrorKind::Unsupported,
+    )
+    .await;
+    fails(&session, "SELECT * FROM Bad", "bad").await;
+
+    // Invalid replacements keep the previous definition.
+    for (sql, kind) in [
+        (
+            "CREATE OR REPLACE VIEW V AS SELECT X FROM Missing",
+            ErrorKind::TableNotFound,
+        ),
+        (
+            "CREATE OR REPLACE VIEW V (P, Q) AS SELECT X FROM T",
+            ErrorKind::InvalidArgument,
+        ),
+        (
+            "CREATE OR REPLACE VIEW V AS SELECT X FROM T FOR UPDATE",
+            ErrorKind::Unsupported,
+        ),
+        // Conflicts are settled before validation.
+        (
+            "CREATE VIEW V AS SELECT X FROM Missing",
+            ErrorKind::AlreadyExists(AlreadyExistsTarget::Table),
+        ),
+    ] {
+        fails_with(&session, sql, kind).await;
+        assert_eq!(scalar(&session, "SELECT X FROM V").await, "1", "{sql}");
+    }
+    // IF NOT EXISTS on an existing view is a no-op, even for an invalid candidate.
+    session
+        .execute_sql("CREATE VIEW IF NOT EXISTS V AS SELECT X FROM Missing")
+        .await
+        .unwrap();
+    assert_eq!(scalar(&session, "SELECT X FROM V").await, "1");
+    // A valid replacement takes effect.
+    session
+        .execute_sql("CREATE OR REPLACE VIEW V AS SELECT X + 100 AS X FROM T")
+        .await
+        .unwrap();
+    assert_eq!(scalar(&session, "SELECT X FROM V").await, "101");
+}
+
+#[tokio::test]
+async fn create_view_rejects_direct_and_indirect_cycles() {
+    let engine = Engine::open();
+    two_databases(&engine).await;
+    let session = engine.open_embedded_session();
+    session.execute_sql("USE A").await.unwrap();
+    fails(
+        &session,
+        "CREATE VIEW Loop AS SELECT * FROM Loop",
+        "recursive",
+    )
+    .await;
+    fails_with(
+        &session,
+        "CREATE VIEW Loop2 AS SELECT * FROM Loop2",
+        ErrorKind::InvalidArgument,
+    )
+    .await;
+    fails(&session, "SELECT * FROM Loop", "loop").await;
+
+    session
+        .execute_sql("CREATE VIEW V1 AS SELECT X FROM T")
+        .await
+        .unwrap();
+    session
+        .execute_sql("CREATE VIEW V2 AS SELECT X FROM V1")
+        .await
+        .unwrap();
+    session
+        .execute_sql("CREATE VIEW B.V3 AS SELECT X FROM A.V2")
+        .await
+        .unwrap();
+    // Direct self-reference through OR REPLACE, then a cycle across databases.
+    fails(
+        &session,
+        "CREATE OR REPLACE VIEW V1 AS SELECT X FROM V1",
+        "recursive",
+    )
+    .await;
+    fails(
+        &session,
+        "CREATE OR REPLACE VIEW V1 AS SELECT X FROM B.V3",
+        "recursive",
+    )
+    .await;
+    assert_eq!(scalar(&session, "SELECT X FROM V1").await, "1");
+    assert_eq!(scalar(&session, "SELECT X FROM B.V3").await, "1");
+}
+
+#[tokio::test]
+async fn table_and_view_names_are_exclusive() {
+    let engine = Engine::open();
+    two_databases(&engine).await;
+    let session = engine.open_embedded_session();
+    session.execute_sql("USE A").await.unwrap();
+    fails(&session, "CREATE VIEW T AS SELECT 1 AS X", "already exists").await;
+    session
+        .execute_sql("CREATE VIEW V AS SELECT 1 AS X")
+        .await
+        .unwrap();
+    fails(&session, "CREATE TABLE V (X INT)", "already exists").await;
+    fails(&session, "DROP VIEW T", "not a view").await;
+    assert_eq!(scalar(&session, "SELECT X FROM V").await, "1");
+}
+
+// Records DataFusion 55.2.0 behaviour for SUBSTRING / EXTRACT edge cases. These
+// expectations document what the engine does today; they are not claims about
+// MySQL compatibility (zero and negative starts differ from MySQL).
+#[tokio::test]
+async fn substring_and_extract_columns_nulls_and_edges() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE F").await.unwrap();
+    session.execute_sql("USE F").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE R (Id INT, Txt VARCHAR(20), D DATE, Ts DATETIME)")
+        .await
+        .unwrap();
+    session
+        .execute_sql(
+            "INSERT INTO R VALUES (1, '数据库abc', DATE '1995-07-01', TIMESTAMP '1996-12-31 23:59:58'), (2, NULL, NULL, NULL)",
+        )
+        .await
+        .unwrap();
+    for (sql, kind, expected) in [
+        (
+            "SELECT SUBSTRING(Txt FROM 1 FOR 3) FROM R ORDER BY Id",
+            DataType::Utf8,
+            [Some("数据库"), None],
+        ),
+        (
+            "SELECT SUBSTRING(Txt FROM 3) FROM R ORDER BY Id",
+            DataType::Utf8,
+            [Some("库abc"), None],
+        ),
+        (
+            "SELECT EXTRACT(YEAR FROM D) FROM R ORDER BY Id",
+            DataType::Int32,
+            [Some("1995"), None],
+        ),
+        (
+            "SELECT EXTRACT(MONTH FROM Ts) FROM R ORDER BY Id",
+            DataType::Int32,
+            [Some("12"), None],
+        ),
+        (
+            "SELECT EXTRACT(SECOND FROM Ts) FROM R ORDER BY Id",
+            DataType::Int32,
+            [Some("58"), None],
+        ),
+    ] {
+        let rows = batch(session.execute_sql(sql).await.unwrap()).await;
+        let column = rows.column(0);
+        assert_eq!(column.data_type(), &kind, "{sql}");
+        let actual: Vec<_> = (0..rows.num_rows())
+            .map(|row| {
+                (!column.is_null(row)).then(|| array_value_to_string(column.as_ref(), row).unwrap())
+            })
+            .collect();
+        assert_eq!(
+            actual.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            expected,
+            "{sql}"
+        );
+    }
+    check(
+        &session,
+        "SUBSTRING('数据库' FROM 2 FOR 1), SUBSTRING('abcdef' FROM 0 FOR 3), SUBSTRING('abcdef' FROM -2 FOR 4), SUBSTRING('abcdef' FROM -2), SUBSTRING('abcdef' FROM 0), SUBSTRING('abcdef' FROM 2 FOR 0), SUBSTRING('abcdef' FROM 10), SUBSTRING('abc' FROM NULL)",
+        &[
+            (DataType::Utf8, Some("据")),
+            (DataType::Utf8, Some("ab")),
+            (DataType::Utf8, Some("a")),
+            (DataType::Utf8, Some("abcdef")),
+            (DataType::Utf8, Some("abcdef")),
+            (DataType::Utf8, Some("")),
+            (DataType::Utf8, Some("")),
+            (DataType::Utf8, None),
+        ],
+    )
+    .await;
+    check(
+        &session,
+        "EXTRACT(EPOCH FROM DATE '1970-01-02'), EXTRACT(DAY FROM DATE '1995-07-01')",
+        &[
+            (DataType::Float64, Some("86400.0")),
+            (DataType::Int32, Some("1")),
+        ],
+    )
+    .await;
+    rejects(&session, "SUBSTRING('abcdef' FROM 2 FOR -1)", "negative").await;
 }

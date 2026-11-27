@@ -1,9 +1,10 @@
-# A fresh engine has one idle embedded session with identifier 1.
+# A fresh engine has one idle embedded session with identifier 1. Trusted
+# embedded sessions have no principal, so the trailing User column is empty.
 
-query IITTII
+query IITTIIT
 SHOW PROCESSLIST
 ----
-1 NULL NULL Idle NULL NULL
+1 NULL NULL Idle NULL NULL (empty)
 
 statement ok
 CREATE DATABASE SystemDb

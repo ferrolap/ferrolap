@@ -17,6 +17,8 @@
 | `date_sub(date, INTERVAL n unit)` | 从日期减去间隔，返回类型规则同 `date_add`。 |
 | `concat_ws(separator, value, ...)` | 复用 DataFusion。跳过 NULL 值，保留空字符串；分隔符为 NULL 时返回 NULL。 |
 | `substring_index(text, delimiter, count)` | 字符串。正数取左侧，负数取右侧，零或空分隔符返回空字符串。分隔符区分大小写。重叠分隔符使用从左开始的非重叠匹配。 |
+| `extract(field FROM value)` | 复用 DataFusion 的 `date_part`。`YEAR` / `MONTH` / `DAY` / `SECOND` 等字段返回 32 位整数，`EPOCH` 返回 64 位浮点。NULL 列值返回 NULL；无类型的 `EXTRACT(YEAR FROM NULL)` 在 DataFusion 55.2.0 下报错。M2 为让 TPC-H 派生查询能执行而提供，不列入首批 15 组兼容承诺。 |
+| `substring(text FROM start FOR length)` | 复用 DataFusion 的 `substr`。`FROM` / `FOR` 按字符（非字节）计位，从 1 起算。零或负起点、负长度沿用 DataFusion 55.2.0 行为（如 `FROM 0 FOR 3` 取前 2 个字符，`FROM -2` 返回整串，负长度报错），与 MySQL 是否一致未作结论。M2 为让 TPC-H 派生查询能执行而提供，不列入首批 15 组兼容承诺。 |
 | `database()` | 当前库名，未选库时返回 NULL。 |
 | `version()` | 字符串 `8.0.0-Ferrolap-<crate version>`。 |
 | `connection_id()` | 当前嵌入式会话的无符号 64 位 ID。MySQL 协议连接 ID 对齐计入 M5。 |

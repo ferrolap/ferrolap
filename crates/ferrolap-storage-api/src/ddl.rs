@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ferrolap_catalog::{
     CatalogStore, DatabaseMeta, Ddl, KeyRange, MetaStore, ReadOptions, TableDefinition, TableMeta,
-    TableName, table_head_key,
+    TableName, ViewValidator, table_head_key,
 };
 use ferrolap_common::{AlreadyExistsTarget, DbId, Error, ErrorKind, Result, TableId};
 use object_store::ObjectStore;
@@ -29,6 +29,7 @@ pub struct DdlExecutor<'a> {
     format: &'a dyn TableFormat,
     objects: Arc<dyn ObjectStore>,
     create_max_age: Duration,
+    view_validator: Option<&'a dyn ViewValidator>,
 }
 
 impl<'a> DdlExecutor<'a> {
@@ -48,7 +49,17 @@ impl<'a> DdlExecutor<'a> {
             format,
             objects,
             create_max_age,
+            view_validator: None,
         }
+    }
+
+    /// Supplies the validator that CREATE VIEW runs before publishing a definition.
+    ///
+    /// Without one, CREATE VIEW is rejected, so no entry point can publish an
+    /// unchecked view definition.
+    pub fn with_view_validator(mut self, validator: &'a dyn ViewValidator) -> Self {
+        self.view_validator = Some(validator);
+        self
     }
 
     /// Resumes database drops recorded before the process stopped.
@@ -128,6 +139,45 @@ impl<'a> DdlExecutor<'a> {
                     .await?;
                 return Ok(DdlOutcome::TruncateTarget(table.map(|meta| meta.id)));
             }
+            Ddl::CreateView(definition) => {
+                let validator = self.view_validator.ok_or_else(|| {
+                    Error::unsupported(
+                        "CREATE VIEW needs a query engine to validate the definition",
+                    )
+                })?;
+                let database = self
+                    .resolve_database(&definition.name, current_database)
+                    .await?;
+                let view = ferrolap_catalog::StoredView {
+                    name: definition.name.table,
+                    columns: definition.columns,
+                    query: definition.query,
+                };
+                self.catalog
+                    .create_view(
+                        database.id,
+                        view,
+                        definition.or_replace,
+                        definition.if_not_exists,
+                        validator,
+                    )
+                    .await?;
+            }
+            Ddl::DropView { name, if_exists } => {
+                let database = match self.resolve_database(&name, current_database).await {
+                    Err(error)
+                        if if_exists
+                            && (name.database.is_some() || current_database.is_some())
+                            && error.kind() == &ErrorKind::DatabaseNotFound =>
+                    {
+                        return Ok(DdlOutcome::Complete);
+                    }
+                    result => result?,
+                };
+                self.catalog
+                    .drop_view(database.id, &name.table, if_exists)
+                    .await?;
+            }
         }
         Ok(DdlOutcome::Complete)
     }
@@ -137,6 +187,17 @@ impl<'a> DdlExecutor<'a> {
         database: DatabaseMeta,
         definition: TableDefinition,
     ) -> Result<()> {
+        if self
+            .catalog
+            .view_by_name(database.id, &definition.name.table)
+            .await?
+            .is_some()
+        {
+            return Err(Error::already_exists(
+                AlreadyExistsTarget::Table,
+                format!("view '{}' already exists", definition.name.table),
+            ));
+        }
         if definition.if_not_exists
             && self
                 .catalog
