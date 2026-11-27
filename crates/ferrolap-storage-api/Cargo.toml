@@ -19,14 +19,18 @@ bytes = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
 futures = { workspace = true }
-object_store = { workspace = true }
+object_store = { workspace = true, features = ["fs"] }
+tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
 ferrolap-catalog = { workspace = true, features = ["mem-store"] }
 ferrolap-types = { workspace = true }
+futures = { workspace = true }
+object_store = { workspace = true, features = ["fs"] }
 proptest = { workspace = true }
 tokio = { workspace = true }
 

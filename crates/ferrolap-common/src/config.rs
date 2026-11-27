@@ -130,7 +130,7 @@ pub struct StorageConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StorageBackend {
-    /// Local filesystem backend scheduled for storage S1.
+    /// Local filesystem backend (`DurableLocalFileSystem`).
     Local,
     /// In-process backend used in M1. All objects are lost when the process exits.
     #[default]
