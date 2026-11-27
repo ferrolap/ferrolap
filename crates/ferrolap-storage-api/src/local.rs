@@ -50,7 +50,7 @@ impl DurableLocalFileSystem {
     /// Create the root directory if needed and open a durable store there.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
-        std::fs::create_dir_all(root).map_err(|err| {
+        ensure_durable_dir(root).map_err(|err| {
             Error::internal(format!(
                 "create object store root {}: {err}",
                 root.display()
@@ -83,9 +83,11 @@ impl DurableLocalFileSystem {
 
     /// Wait for in-flight operations, then reject later ones.
     ///
-    /// Blocks the calling thread until operations that already entered the
-    /// fence finish. They may run on blocking threads and do not need the
-    /// caller's runtime. Later operations return a generic object-store error.
+    /// Blocks the calling thread until in-flight I/O finishes, including work
+    /// that outlives a cancelled request future. Open multipart uploads stay
+    /// in flight until `complete`, `abort`, or drop; `close` does not abort
+    /// them. The wait runs on this thread and does not need the caller's
+    /// runtime. Later operations return a generic object-store error.
     /// Idempotent.
     pub fn close(&self) {
         self.fence.close();
@@ -135,7 +137,6 @@ impl ObjectStore for DurableLocalFileSystem {
         payload: PutPayload,
         opts: PutOptions,
     ) -> ObjResult<PutResult> {
-        let _guard = self.enter()?;
         if matches!(opts.mode, PutMode::Update(_)) {
             return Err(ObjError::NotImplemented {
                 operation: "`put_opts` with mode `PutMode::Update`".into(),
@@ -150,7 +151,10 @@ impl ObjectStore for DurableLocalFileSystem {
         }
         let path = self.inner.path_to_filesystem(location)?;
         let hook = self.hook();
-        run_blocking(move || durable_put(&path, payload, opts.mode, hook)).await
+        run_blocking_guarded(&self.fence, move || {
+            durable_put(&path, payload, opts.mode, hook)
+        })
+        .await
     }
 
     async fn put_multipart_opts(
@@ -158,7 +162,6 @@ impl ObjectStore for DurableLocalFileSystem {
         location: &StorePath,
         opts: PutMultipartOptions,
     ) -> ObjResult<Box<dyn MultipartUpload>> {
-        let guard = self.enter()?;
         if !opts.attributes.is_empty() {
             return Err(ObjError::NotImplemented {
                 operation: "`put_multipart_opts` with `opts.attributes` specified".into(),
@@ -168,7 +171,7 @@ impl ObjectStore for DurableLocalFileSystem {
         let dest = self.inner.path_to_filesystem(location)?;
         let hook = self.hook();
         let staged = dest.clone();
-        let (file, src) = run_blocking(move || {
+        let (file, src) = run_blocking_guarded(&self.fence, move || {
             ensure_durable_parents(&staged)?;
             new_staged_upload(&staged)
         })
@@ -181,13 +184,18 @@ impl ObjectStore for DurableLocalFileSystem {
             src: Some(src),
             offset: 0,
             hook,
-            _guard: guard,
+            fence: Arc::clone(&self.fence),
+            guard: Some(self.enter()?),
         }))
     }
 
     async fn get_opts(&self, location: &StorePath, options: GetOptions) -> ObjResult<GetResult> {
-        let _guard = self.enter()?;
-        self.inner.get_opts(location, options).await
+        let inner = self.inner.clone();
+        let location = location.clone();
+        run_async_fenced(&self.fence, async move {
+            inner.get_opts(&location, options).await
+        })
+        .await
     }
 
     async fn get_ranges(
@@ -195,24 +203,34 @@ impl ObjectStore for DurableLocalFileSystem {
         location: &StorePath,
         ranges: &[std::ops::Range<u64>],
     ) -> ObjResult<Vec<bytes::Bytes>> {
-        let _guard = self.enter()?;
-        self.inner.get_ranges(location, ranges).await
+        let inner = self.inner.clone();
+        let location = location.clone();
+        let ranges = ranges.to_vec();
+        run_async_fenced(&self.fence, async move {
+            inner.get_ranges(&location, &ranges).await
+        })
+        .await
     }
 
     fn delete_stream(
         &self,
         locations: BoxStream<'static, ObjResult<StorePath>>,
     ) -> BoxStream<'static, ObjResult<StorePath>> {
-        let guard = match self.enter() {
-            Ok(guard) => guard,
-            Err(err) => return futures::stream::once(async move { Err(err) }).boxed(),
-        };
-        let inner = self.inner.delete_stream(locations);
-        inner
-            .map(move |item| {
-                let _ = &guard;
-                item
+        let fence = Arc::clone(&self.fence);
+        let inner = self.inner.clone();
+        locations
+            .map(move |location| {
+                let fence = Arc::clone(&fence);
+                let inner = inner.clone();
+                async move {
+                    let location = location?;
+                    let to_delete = location.clone();
+                    run_blocking_guarded(&fence, move || delete_location(&inner, &to_delete))
+                        .await?;
+                    Ok(location)
+                }
             })
+            .buffered(10)
             .boxed()
     }
 
@@ -249,8 +267,12 @@ impl ObjectStore for DurableLocalFileSystem {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
-        let _guard = self.enter()?;
-        self.inner.list_with_delimiter(prefix).await
+        let inner = self.inner.clone();
+        let prefix = prefix.cloned();
+        run_async_fenced(&self.fence, async move {
+            inner.list_with_delimiter(prefix.as_ref()).await
+        })
+        .await
     }
 
     async fn copy_opts(
@@ -259,8 +281,13 @@ impl ObjectStore for DurableLocalFileSystem {
         to: &StorePath,
         options: CopyOptions,
     ) -> ObjResult<()> {
-        let _guard = self.enter()?;
-        self.inner.copy_opts(from, to, options).await
+        let inner = self.inner.clone();
+        let from = from.clone();
+        let to = to.clone();
+        run_async_fenced(&self.fence, async move {
+            inner.copy_opts(&from, &to, options).await
+        })
+        .await
     }
 
     async fn rename_opts(
@@ -269,8 +296,13 @@ impl ObjectStore for DurableLocalFileSystem {
         to: &StorePath,
         options: RenameOptions,
     ) -> ObjResult<()> {
-        let _guard = self.enter()?;
-        self.inner.rename_opts(from, to, options).await
+        let inner = self.inner.clone();
+        let from = from.clone();
+        let to = to.clone();
+        run_async_fenced(&self.fence, async move {
+            inner.rename_opts(&from, &to, options).await
+        })
+        .await
     }
 }
 
@@ -379,6 +411,54 @@ async fn run_blocking<T: Send + 'static>(
     }
 }
 
+async fn run_blocking_guarded<T: Send + 'static>(
+    fence: &Arc<CloseFence>,
+    work: impl FnOnce() -> ObjResult<T> + Send + 'static,
+) -> ObjResult<T> {
+    let guard = fence.enter()?;
+    run_blocking(move || {
+        let _guard = guard;
+        work()
+    })
+    .await
+}
+
+async fn run_async_fenced<T: Send + 'static>(
+    fence: &Arc<CloseFence>,
+    fut: impl std::future::Future<Output = ObjResult<T>> + Send + 'static,
+) -> ObjResult<T> {
+    let guard = fence.enter()?;
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle
+            .spawn(async move {
+                let _guard = guard;
+                fut.await
+            })
+            .await
+            .map_err(|err| ObjError::Generic {
+                store: STORE_NAME,
+                source: Box::new(err),
+            })?,
+        Err(_) => {
+            let result = fut.await;
+            drop(guard);
+            result
+        }
+    }
+}
+
+fn delete_location(inner: &LocalFileSystem, location: &StorePath) -> ObjResult<()> {
+    let path = inner.path_to_filesystem(location)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(ObjError::NotFound {
+            path: path.to_string_lossy().into_owned(),
+            source: Box::new(err),
+        }),
+        Err(err) => Err(io_error(err)),
+    }
+}
+
 fn durable_put(
     dest: &Path,
     payload: PutPayload,
@@ -433,41 +513,55 @@ fn durable_put(
 }
 
 fn ensure_durable_parents(file_path: &Path) -> ObjResult<()> {
+    match file_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => ensure_durable_dir(parent),
+        _ => Ok(()),
+    }
+}
+
+/// Create `dir` and any missing ancestors, then fsync each parent so the
+/// directory entry is durable. If a directory already exists (including when
+/// another writer just created it), still fsync its parent.
+fn ensure_durable_dir(dir: &Path) -> ObjResult<()> {
     let mut missing = Vec::new();
-    let mut dir = file_path.parent();
-    while let Some(current) = dir {
-        if current.as_os_str().is_empty() {
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        if path.as_os_str().is_empty() {
             break;
         }
-        match std::fs::metadata(current) {
+        match std::fs::metadata(path) {
             Ok(meta) if meta.is_dir() => break,
             Ok(_) => {
                 return Err(io_error(io::Error::new(
                     ErrorKind::AlreadyExists,
-                    format!("{} exists and is not a directory", current.display()),
+                    format!("{} exists and is not a directory", path.display()),
                 )));
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                missing.push(current.to_path_buf());
-                dir = current.parent();
+                missing.push(path.to_path_buf());
+                current = path.parent();
             }
             Err(err) => return Err(io_error(err)),
         }
     }
-    for dir in missing.iter().rev() {
-        match std::fs::create_dir(dir) {
-            Ok(()) => {
-                if let Some(parent) = dir.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fsync_dir(parent)?;
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+    if missing.is_empty() {
+        return fsync_parent(dir);
+    }
+    for path in missing.iter().rev() {
+        match std::fs::create_dir(path) {
+            Ok(()) => fsync_parent(path)?,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => fsync_parent(path)?,
             Err(err) => return Err(io_error(err)),
         }
     }
     Ok(())
+}
+
+fn fsync_parent(path: &Path) -> ObjResult<()> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => fsync_dir(parent),
+        _ => Ok(()),
+    }
 }
 
 fn new_staged_upload(base: &Path) -> ObjResult<(File, PathBuf)> {
@@ -541,7 +635,8 @@ struct DurableUpload {
     src: Option<PathBuf>,
     offset: u64,
     hook: Option<Hook>,
-    _guard: FenceGuard,
+    fence: Arc<CloseFence>,
+    guard: Option<FenceGuard>,
 }
 
 impl std::fmt::Debug for DurableUpload {
@@ -560,14 +655,18 @@ impl MultipartUpload for DurableUpload {
         let offset = self.offset;
         self.offset += data.content_length() as u64;
         let state = Arc::clone(&self.state);
-        Box::pin(run_blocking(move || {
-            let mut file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
-            file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-            data.iter()
-                .try_for_each(|chunk| file.write_all(chunk))
-                .map_err(io_error)?;
-            Ok(())
-        }))
+        let fence = Arc::clone(&self.fence);
+        Box::pin(async move {
+            run_blocking_guarded(&fence, move || {
+                let mut file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
+                file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+                data.iter()
+                    .try_for_each(|chunk| file.write_all(chunk))
+                    .map_err(io_error)?;
+                Ok(())
+            })
+            .await
+        })
     }
 
     async fn complete(&mut self) -> ObjResult<PutResult> {
@@ -577,7 +676,13 @@ impl MultipartUpload for DurableUpload {
         })?;
         let state = Arc::clone(&self.state);
         let hook = self.hook.clone();
+        let fence = Arc::clone(&self.fence);
+        // Take the I/O guard first so close() cannot sneak through the gap
+        // between releasing the upload occupancy and starting the job.
+        let io_guard = fence.enter()?;
+        drop(self.guard.take());
         run_blocking(move || {
+            let _io_guard = io_guard;
             let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
             file.sync_all().map_err(io_error)?;
             let metadata = file.metadata().map_err(io_error)?;
@@ -602,7 +707,11 @@ impl MultipartUpload for DurableUpload {
             store: STORE_NAME,
             source: Box::new(io::Error::other("upload aborted")),
         })?;
+        let fence = Arc::clone(&self.fence);
+        let io_guard = fence.enter()?;
+        drop(self.guard.take());
         run_blocking(move || {
+            let _io_guard = io_guard;
             std::fs::remove_file(&src).map_err(io_error)?;
             Ok(())
         })
@@ -612,12 +721,17 @@ impl MultipartUpload for DurableUpload {
 
 impl Drop for DurableUpload {
     fn drop(&mut self) {
+        let guard = self.guard.take();
         if let Some(src) = self.src.take() {
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
-                    drop(handle.spawn_blocking(move || std::fs::remove_file(src)));
+                    drop(handle.spawn_blocking(move || {
+                        let _guard = guard;
+                        let _ = std::fs::remove_file(src);
+                    }));
                 }
                 Err(_) => {
+                    let _guard = guard;
                     let _ = std::fs::remove_file(src);
                 }
             }

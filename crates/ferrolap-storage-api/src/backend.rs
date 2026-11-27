@@ -122,8 +122,8 @@ mod tests {
         assert!(err.message().contains("存储 S1"));
     }
 
-    #[test]
-    fn local_backend_uses_data_dir_storage() {
+    #[tokio::test]
+    async fn local_backend_uses_data_dir_storage() {
         let scratch = scratch_dir("factory-local");
         let cfg = StorageConfig {
             backend: StorageBackend::Local,
@@ -131,8 +131,15 @@ mod tests {
             ..Default::default()
         };
         let store = build_object_store(&cfg).unwrap();
-        assert!(scratch.path().join("storage").is_dir());
-        let _ = store;
+        let root = scratch.path().join("storage");
+        assert!(root.is_dir());
+
+        let path = Path::from("prefix/obj");
+        let payload = bytes::Bytes::from_static(b"from-factory");
+        store.put(&path, payload.clone().into()).await.unwrap();
+        let reopened = crate::DurableLocalFileSystem::open(&root).unwrap();
+        let got = reopened.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(got, payload);
     }
 
     #[test]

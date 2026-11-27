@@ -1,7 +1,6 @@
 //! Backend semantics for memory and `DurableLocalFileSystem`, plus the local
 //! close fence and a mid-write kill test (storage S1 / M4 Q3).
 
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -37,6 +36,35 @@ impl ScratchDir {
 impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Releases a two-party barrier on drop so a failed assertion cannot leave
+/// the writer parked in the pre-commit hook.
+struct BarrierRelease {
+    barrier: Arc<std::sync::Barrier>,
+    released: bool,
+}
+
+impl BarrierRelease {
+    fn new(barrier: Arc<std::sync::Barrier>) -> Self {
+        Self {
+            barrier,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.barrier.wait();
+        }
+    }
+}
+
+impl Drop for BarrierRelease {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -210,7 +238,8 @@ async fn list_hides_staging_files_during_in_flight_put() {
         "the staging file must exist on the filesystem during the hook"
     );
 
-    release.wait();
+    let mut release = BarrierRelease::new(release);
+    release.release();
     write.await.unwrap().unwrap();
 }
 
@@ -268,7 +297,8 @@ async fn close_refuses_later_operations_and_waits_for_in_flight() {
         !close.is_finished(),
         "close must wait for the in-flight put"
     );
-    release.wait();
+    let mut release = BarrierRelease::new(release);
+    release.release();
     close.join().expect("close thread");
     write.await.unwrap().unwrap();
 
@@ -287,16 +317,60 @@ async fn close_refuses_later_operations_and_waits_for_in_flight() {
     store.close();
 }
 
+#[tokio::test]
+async fn close_waits_for_cancelled_put() {
+    maybe_run_kill_helper();
+    let dir = ScratchDir::new("cancel-close");
+    let store = DurableLocalFileSystem::open(dir.path()).unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let release_hook = Arc::clone(&release);
+    store.set_pre_commit_hook(Some(Arc::new(move || {
+        let _ = started_tx.send(());
+        release_hook.wait();
+    })));
+
+    let writer = store.clone();
+    let write = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(writer.put(
+            &ObjectPath::from("cancelled.bin"),
+            Bytes::from_static(b"x").into(),
+        ))
+    });
+
+    started_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("put must reach the pre-commit hook");
+    write.abort();
+
+    let closer = store.clone();
+    let close = std::thread::spawn(move || closer.close());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !close.is_finished(),
+        "close must wait for I/O that outlived the cancelled request"
+    );
+    let mut release = BarrierRelease::new(release);
+    release.release();
+    close.join().expect("close thread");
+}
+
 fn maybe_run_kill_helper() {
     let Ok(root) = std::env::var("FERROLAP_Q3_KILL_ROOT") else {
         return;
     };
+    let root = PathBuf::from(root);
+    let staged = root.join("STAGED");
+    let objects = root.join("objects");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let store = DurableLocalFileSystem::open(&root).unwrap();
-        store.set_pre_commit_hook(Some(Arc::new(|| {
-            println!("STAGED");
-            let _ = std::io::stdout().flush();
+        let store = DurableLocalFileSystem::open(&objects).unwrap();
+        store.set_pre_commit_hook(Some(Arc::new(move || {
+            let _ = std::fs::write(&staged, b"1");
             loop {
                 std::thread::sleep(Duration::from_secs(60));
             }
@@ -316,34 +390,53 @@ fn kill_helper() {
     maybe_run_kill_helper();
 }
 
+struct KillOnDrop(Option<std::process::Child>);
+
+impl KillOnDrop {
+    fn kill_and_wait(&mut self) -> std::process::ExitStatus {
+        let mut child = self.0.take().expect("child already taken");
+        child.kill().expect("SIGKILL helper");
+        child.wait().expect("wait helper")
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[tokio::test]
 async fn kill_mid_write_leaves_no_visible_target() {
     maybe_run_kill_helper();
     let dir = ScratchDir::new("kill");
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .env("FERROLAP_Q3_KILL_ROOT", dir.path())
         .args(["--exact", "kill_helper", "--nocapture"])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn mid-write helper");
+    let mut child = KillOnDrop(Some(child));
 
-    let stdout = child.stdout.take().expect("helper stdout");
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line == "STAGED" {
-                let _ = tx.send(());
-                break;
-            }
+    let staged = dir.path().join("STAGED");
+    let started = SystemTime::now();
+    loop {
+        if staged.is_file() {
+            break;
         }
-    });
-    rx.recv_timeout(Duration::from_secs(20))
-        .expect("helper must report STAGED before rename");
+        assert!(
+            started.elapsed().unwrap() < Duration::from_secs(20),
+            "helper must create the STAGED handshake file before rename"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
-    child.kill().expect("SIGKILL helper");
-    let status = child.wait().expect("wait helper");
+    let status = child.kill_and_wait();
     assert!(!status.success(), "helper must not exit successfully");
     #[cfg(unix)]
     {
@@ -355,7 +448,7 @@ async fn kill_mid_write_leaves_no_visible_target() {
         );
     }
 
-    let store = DurableLocalFileSystem::open(dir.path()).unwrap();
+    let store = DurableLocalFileSystem::open(dir.path().join("objects")).unwrap();
     let path = ObjectPath::from("target.bin");
     let err = store.get(&path).await.unwrap_err();
     assert!(
