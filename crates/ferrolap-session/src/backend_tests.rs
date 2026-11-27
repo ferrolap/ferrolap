@@ -250,3 +250,271 @@ async fn concurrent_open_and_close_leave_no_ghost_sessions() {
     assert!(processlist(&engine).await.is_empty());
     assert!(engine.protocol_sessions.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn processlist_reports_principal_user() {
+    let engine = Engine::open();
+    let who = Principal {
+        user: "alice".to_owned(),
+    };
+    let session = engine.open_session(who, options(None)).await.unwrap();
+    let batch = batch(engine.processlist().unwrap()).await;
+    let users = batch
+        .column(6)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(users.value(0), "alice");
+    // Host stays on ClientInfo / SessionOptions, not on Principal.
+    assert_eq!(options(None).client.host, "127.0.0.1");
+    engine.close_session(session).await;
+}
+
+#[tokio::test]
+async fn close_session_cancels_an_admitted_running_statement() {
+    let engine = Engine::open();
+    let session = engine.open_session(root(), options(None)).await.unwrap();
+    let state = engine
+        .protocol_sessions
+        .lock()
+        .unwrap()
+        .get(&session.id)
+        .cloned()
+        .unwrap();
+    let attached = EmbeddedSession {
+        engine: &engine,
+        id: session.id,
+        state,
+        owns_registration: false,
+    };
+    let mut running =
+        Box::pin(engine.run_query(&attached, |_| std::future::pending::<Result<()>>()));
+    assert!(futures::poll!(&mut running).is_pending());
+    assert_eq!(
+        processlist(&engine).await,
+        vec![(session.id, "Running".to_owned())]
+    );
+    engine.close_session(session).await;
+    let err = running.await.err().unwrap();
+    assert_eq!(err.kind(), &ErrorKind::Cancelled);
+    assert!(processlist(&engine).await.is_empty());
+    assert!(engine.protocol_sessions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn select_result_schema_carries_json_char_and_varchar_metadata() {
+    let engine = Engine::open();
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    let session = engine
+        .open_session(root(), options(Some("Shop")))
+        .await
+        .unwrap();
+    engine
+        .execute(
+            &session,
+            "CREATE TABLE t (k INT, j JSON, c CHAR(4), v VARCHAR(10))              DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    let output = engine
+        .execute(&session, "SELECT j, c, v FROM t")
+        .await
+        .unwrap();
+    let QueryOutput::Rows { schema, .. } = output else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        ferrolap_types::LogicalType::from_field(schema.field(0)),
+        Some(ferrolap_types::LogicalType::Json)
+    );
+    assert_eq!(
+        ferrolap_types::LogicalType::from_field(schema.field(1)),
+        Some(ferrolap_types::LogicalType::Char { chars: 4 })
+    );
+    assert_eq!(
+        ferrolap_types::LogicalType::from_field(schema.field(2)),
+        Some(ferrolap_types::LogicalType::Varchar { chars: 10 })
+    );
+    engine.close_session(session).await;
+}
+
+fn attach<'a>(engine: &'a Engine, session: &SessionHandle) -> EmbeddedSession<'a> {
+    let state = engine
+        .protocol_sessions
+        .lock()
+        .unwrap()
+        .get(&session.id)
+        .cloned()
+        .unwrap();
+    EmbeddedSession {
+        engine,
+        id: session.id,
+        state,
+        owns_registration: false,
+    }
+}
+
+/// `(SessionId, State, User)` rows of the process list.
+async fn processlist_users(engine: &Engine) -> Vec<(u64, String, String)> {
+    let batch = batch(engine.processlist().unwrap()).await;
+    let column = |index: usize| {
+        batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .clone()
+    };
+    let ids = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    let (states, users) = (column(3), column(6));
+    (0..batch.num_rows())
+        .map(|row| {
+            (
+                ids.value(row),
+                states.value(row).to_owned(),
+                users.value(row).to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn concurrent_statements_of_one_session_all_report_the_user() {
+    let engine = Engine::open();
+    let alice = Principal {
+        user: "alice".to_owned(),
+    };
+    let session = engine.open_session(alice, options(None)).await.unwrap();
+    let attached = attach(&engine, &session);
+    let mut first = Box::pin(engine.run_query(&attached, |_| std::future::pending::<Result<()>>()));
+    let mut second =
+        Box::pin(engine.run_query(&attached, |_| std::future::pending::<Result<()>>()));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    let running = (session.id, "Running".to_owned(), "alice".to_owned());
+    assert_eq!(
+        processlist_users(&engine).await,
+        vec![running.clone(), running]
+    );
+
+    // After close the rows are Cancelling until the statements exit; they keep the user.
+    engine.close_session(session).await;
+    let cancelling = (attached.id, "Cancelling".to_owned(), "alice".to_owned());
+    assert_eq!(
+        processlist_users(&engine).await,
+        vec![cancelling.clone(), cancelling]
+    );
+    assert_eq!(first.await.unwrap_err().kind(), &ErrorKind::Cancelled);
+    assert_eq!(second.await.unwrap_err().kind(), &ErrorKind::Cancelled);
+    assert!(processlist_users(&engine).await.is_empty());
+}
+
+#[tokio::test]
+async fn closing_one_session_leaves_other_sessions_running() {
+    let engine = Engine::open();
+    let open = |user: &str| {
+        engine.open_session(
+            Principal {
+                user: user.to_owned(),
+            },
+            options(None),
+        )
+    };
+    let alice = open("alice").await.unwrap();
+    let bob = open("bob").await.unwrap();
+    let (alice_id, bob_id) = (alice.id, bob.id);
+    let alice_session = attach(&engine, &alice);
+    let bob_session = attach(&engine, &bob);
+    let mut alice_query =
+        Box::pin(engine.run_query(&alice_session, |_| std::future::pending::<Result<()>>()));
+    let mut bob_query = Box::pin(engine.run_query(&bob_session, |ctx| async move {
+        ctx.cancel.cancelled().await;
+        Ok(())
+    }));
+    assert!(futures::poll!(&mut alice_query).is_pending());
+    assert!(futures::poll!(&mut bob_query).is_pending());
+
+    engine.close_session(alice).await;
+    assert_eq!(alice_query.await.unwrap_err().kind(), &ErrorKind::Cancelled);
+    assert!(futures::poll!(&mut bob_query).is_pending());
+    assert_eq!(
+        processlist_users(&engine).await,
+        vec![(bob_id, "Running".to_owned(), "bob".to_owned())]
+    );
+    assert!(
+        !processlist_users(&engine)
+            .await
+            .iter()
+            .any(|(id, ..)| *id == alice_id)
+    );
+    // Bob's session still executes new statements.
+    engine.execute(&bob, "SELECT 1").await.unwrap();
+
+    engine.close_session(bob).await;
+    assert_eq!(bob_query.await.unwrap_err().kind(), &ErrorKind::Cancelled);
+    assert!(processlist_users(&engine).await.is_empty());
+}
+
+#[tokio::test]
+async fn insert_select_writes_labelled_rows_and_reads_them_back() {
+    let engine = Engine::open();
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    let session = engine
+        .open_session(root(), options(Some("Shop")))
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE t (k INT, v VARCHAR(10)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+        // The SELECT side yields batches labelled with `ferrolap.logical_type`.
+        "INSERT INTO t SELECT k + 10, v FROM t",
+        "INSERT INTO t SELECT * FROM t WHERE k = 1",
+    ] {
+        engine.execute(&session, sql).await.unwrap();
+    }
+    let output = engine
+        .execute(&session, "SELECT k, v FROM t ORDER BY k, v")
+        .await
+        .unwrap();
+    assert_eq!(
+        strings(output, 1).await,
+        ["a", "a", "b", "a", "b"].map(|value| Some(value.to_owned()))
+    );
+    engine.close_session(session).await;
+}
+
+#[tokio::test]
+async fn close_session_releases_a_statement_still_queued_for_admission() {
+    let engine = Engine::open_with_config(
+        &Config::load_str("[server]\nmax_concurrent_queries = 1").unwrap(),
+    )
+    .unwrap();
+    let session = engine.open_session(root(), options(None)).await.unwrap();
+    let attached = attach(&engine, &session);
+    // Another statement holds the only query slot.
+    let held = engine.query_slots.try_acquire().unwrap();
+    let loads = engine.load_slots.available_permits();
+    let mut queued = Box::pin(
+        engine.run_admitted(&attached, Admission::InsertSelect, |_| {
+            std::future::pending::<Result<()>>()
+        }),
+    );
+    assert!(futures::poll!(&mut queued).is_pending());
+    assert_eq!(engine.load_slots.available_permits(), loads - 1);
+    assert!(engine.queries.lock().unwrap().is_empty());
+
+    engine.close_session(session).await;
+    let Poll::Ready(Err(error)) = futures::poll!(&mut queued) else {
+        panic!("expected the queued statement to stop at once");
+    };
+    assert_eq!(error.kind(), &ErrorKind::Cancelled);
+    drop(queued);
+    assert_eq!(engine.load_slots.available_permits(), loads);
+    assert!(engine.queries.lock().unwrap().is_empty());
+    drop(held);
+    assert_eq!(engine.query_slots.available_permits(), 1);
+}

@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use arrow::array::{BooleanArray, RecordBatch};
+use arrow::array::{BooleanArray, RecordBatch, RecordBatchOptions};
+use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use object_store::ObjectStore;
 
 use ferrolap_catalog::{KeysType, TableMeta};
-use ferrolap_common::{Result, TxnId};
+use ferrolap_common::{Error, Result, TxnId};
 
 use crate::{
     DataFileEntry, EngineKind, PendingCommit, ResolvedSnapshot, ScanPlan, ScanRequest,
@@ -147,6 +148,34 @@ pub trait PointLookup: Send + Sync {
         snapshot: &ResolvedSnapshot,
         projection: &[usize],
     ) -> Result<(RecordBatch, BooleanArray)>;
+}
+
+/// Check a batch passed to [`TableWriter::write`] against the table schema
+/// and re-label it with that schema.
+///
+/// Column names, Arrow types and nullability must match in order. Field
+/// metadata may differ: query results and scans carry
+/// `ferrolap.logical_type`, which the storage schema does not. A batch whose
+/// schema already equals `schema` is returned unchanged.
+pub fn conform_write_batch(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    if batch.schema_ref() == schema {
+        return Ok(batch);
+    }
+    let got = batch.schema();
+    let same_shape = got.fields().len() == schema.fields().len()
+        && got.fields().iter().zip(schema.fields()).all(|(got, want)| {
+            got.name() == want.name()
+                && got.data_type() == want.data_type()
+                && got.is_nullable() == want.is_nullable()
+        });
+    if !same_shape {
+        return Err(Error::invalid_argument(
+            "write batch fields differ from the table schema",
+        ));
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(schema.clone(), batch.columns().to_vec(), &options)
+        .map_err(|error| Error::invalid_argument(error.to_string()))
 }
 
 /// Prepares batches for publication in a table commit.

@@ -52,19 +52,24 @@ pub struct MysqlColumn {
 /// Map an Arrow result schema to MySQL column metadata (§6.5).
 ///
 /// Arrow types outside the §6.5 table return [`ferrolap_common::ErrorKind::Unsupported`].
-/// Every `Utf8` column is reported as `STRING`; see [`column_for_field_as`]
-/// for columns whose logical type is known.
+/// Logical types are read from field metadata under
+/// [`ferrolap_types::LOGICAL_TYPE_METADATA_KEY`]. A `Utf8` field without that
+/// key is still reported as `STRING`; that fallback is not the final M5 type
+/// mapping for JSON / `CHAR(n)` / `VARCHAR(n)`.
 pub fn columns_for_schema(schema: &Schema) -> Result<Vec<MysqlColumn>> {
     schema
         .fields()
         .iter()
-        .map(|field| column_for_field_as(field, None))
+        .map(|field| column_for_field(field))
         .collect()
 }
 
 /// Map one Arrow result field to MySQL column metadata (§6.5).
+///
+/// Uses [`LogicalType::from_field`] when the query/session result schema wrote
+/// [`ferrolap_types::LOGICAL_TYPE_METADATA_KEY`].
 pub fn column_for_field(field: &Field) -> Result<MysqlColumn> {
-    column_for_field_as(field, None)
+    column_for_field_as(field, LogicalType::from_field(field).as_ref())
 }
 
 /// Map one Arrow result field to MySQL column metadata, using `logical` when
@@ -74,7 +79,8 @@ pub fn column_for_field(field: &Field) -> Result<MysqlColumn> {
 /// so only a logical type yields the `JSON` type code or a declared length.
 /// `logical` must have the same Arrow type as the field (after the view /
 /// large / dictionary normalisation in [`text_rows`]); otherwise this returns
-/// an internal error. How a frontend obtains logical types is not decided yet.
+/// an internal error. Query and session code write the type onto the result
+/// schema metadata; [`columns_for_schema`] and [`column_for_field`] read it.
 pub fn column_for_field_as(field: &Field, logical: Option<&LogicalType>) -> Result<MysqlColumn> {
     let data_type = text_type(field.data_type())?;
     let not_null = if field.is_nullable() || data_type == DataType::Null {

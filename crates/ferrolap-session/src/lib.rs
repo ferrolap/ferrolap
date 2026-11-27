@@ -9,7 +9,7 @@
 mod show;
 mod variables;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,7 @@ use ferrolap_storage_api::{
     CommitOp, CommitOutcome, Committer, DdlExecutor, DdlOutcome, MemCommitter, MemEngine,
     PendingCommit, decode_table_head,
 };
+use ferrolap_types::attach_logical_type_metadata;
 use object_store::{ObjectStore, memory::InMemory};
 use sqlparser::ast::{
     BeginTransactionKind, DescribeAlias, KillType, ObjectName, SetExpr, ShowCreateObject,
@@ -71,7 +72,7 @@ pub struct Engine {
     objects: Arc<dyn ObjectStore>,
     create_max_age: Duration,
     next_id: AtomicU64,
-    sessions: Mutex<BTreeSet<u64>>,
+    sessions: Mutex<BTreeMap<u64, String>>,
     protocol_sessions: Mutex<BTreeMap<u64, Arc<SessionState>>>,
     queries: Mutex<BTreeMap<u64, RunningQuery>>,
     query_slots: Semaphore,
@@ -95,6 +96,9 @@ impl Drop for Engine {
 
 struct RunningQuery {
     session: u64,
+    /// Session username copied at registration so every row of the session,
+    /// including `Cancelling` rows after close, reports it.
+    user: String,
     group: SchedulingGroupId,
     start: Instant,
     memory_bytes: Option<u64>,
@@ -116,15 +120,22 @@ impl Drop for QueryRegistration<'_> {
 
 /// Per-session state shared by embedded and protocol sessions.
 struct SessionState {
+    /// Username from [`Principal`]. Empty for trusted embedded sessions.
+    user: String,
     database: Mutex<Option<String>>,
     variables: Mutex<SystemVariables>,
+    /// Parent token cancelled by [`Engine::close_session`]. In-flight and
+    /// just-starting statements hold a child token so disconnect aborts them.
+    cancel: CancellationToken,
 }
 
 impl SessionState {
-    fn new(id: u64, database: Option<String>) -> Self {
+    fn new(id: u64, user: String, database: Option<String>) -> Self {
         Self {
+            user,
             database: Mutex::new(database),
             variables: Mutex::new(SystemVariables::for_session(id)),
+            cancel: CancellationToken::new(),
         }
     }
 }
@@ -216,7 +227,7 @@ impl Engine {
             objects,
             create_max_age: parse_duration(&config.storage.orphan_grace_period)? / 2,
             next_id: AtomicU64::new(1),
-            sessions: Mutex::new(BTreeSet::new()),
+            sessions: Mutex::new(BTreeMap::new()),
             protocol_sessions: Mutex::new(BTreeMap::new()),
             queries: Mutex::new(BTreeMap::new()),
             query_slots: Semaphore::new(concurrency),
@@ -276,11 +287,11 @@ impl Engine {
     /// Open a trusted process-local session. Dropping it removes it from the process list.
     pub fn open_embedded_session(&self) -> EmbeddedSession<'_> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.sessions.lock().unwrap().insert(id);
+        self.sessions.lock().unwrap().insert(id, String::new());
         EmbeddedSession {
             engine: self,
             id,
-            state: Arc::new(SessionState::new(id, None)),
+            state: Arc::new(SessionState::new(id, String::new(), None)),
             owns_registration: true,
         }
     }
@@ -333,10 +344,18 @@ impl Engine {
                         })?;
                 let admission_timeout =
                     || Error::new(ErrorKind::Timeout, "query admission timed out");
-                let permit = timeout_at(queue_deadline, self.query_slots.acquire())
-                    .await
-                    .map_err(|_| admission_timeout())?
-                    .map_err(|_| Error::internal("query admission closed"))?;
+                // A queued statement also stops waiting when its session closes,
+                // so a closed connection does not hold a load slot or a queue place.
+                let acquire = timeout_at(queue_deadline, self.query_slots.acquire());
+                let permit = tokio::select! {
+                    biased;
+                    () = session.state.cancel.cancelled() => {
+                        return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
+                    }
+                    permit = acquire => permit
+                        .map_err(|_| admission_timeout())?
+                        .map_err(|_| Error::internal("query admission closed"))?,
+                };
                 if Instant::now() >= queue_deadline {
                     return Err(admission_timeout());
                 }
@@ -349,12 +368,13 @@ impl Engine {
             Error::invalid_argument("query timeout exceeds the supported deadline")
         })?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let cancel = CancellationToken::new();
+        let cancel = session.state.cancel.child_token();
         let group = SchedulingGroupId::Default;
         self.queries.lock().unwrap().insert(
             id,
             RunningQuery {
                 session: session.id,
+                user: session.state.user.clone(),
                 group,
                 start,
                 memory_bytes: None,
@@ -400,8 +420,11 @@ impl Engine {
         let mut states = Vec::new();
         let mut elapsed_seconds = Vec::new();
         let mut memory_bytes = Vec::new();
+        let mut users = Vec::new();
         for (&id, query) in queries.iter() {
+            // Sessions with a running row are not also listed as Idle.
             sessions.remove(&query.session);
+            users.push(query.user.clone());
             session_ids.push(query.session);
             query_ids.push(Some(id));
             groups.push(Some(match query.group {
@@ -416,13 +439,14 @@ impl Engine {
             elapsed_seconds.push(Some(query.start.elapsed().as_secs()));
             memory_bytes.push(query.memory_bytes);
         }
-        for id in sessions {
+        for (id, user) in sessions {
             session_ids.push(id);
             query_ids.push(None);
             groups.push(None);
             states.push("Idle");
             elapsed_seconds.push(None);
             memory_bytes.push(None);
+            users.push(user);
         }
         drop(queries);
         rows(RecordBatch::try_from_iter([
@@ -435,6 +459,7 @@ impl Engine {
                 "MemoryBytes",
                 Arc::new(UInt64Array::from(memory_bytes)) as _,
             ),
+            ("User", Arc::new(StringArray::from(users)) as _),
         ]))
     }
 
@@ -762,8 +787,12 @@ fn names(column: &str, values: Vec<String>) -> Result<QueryOutput> {
 
 fn rows(batch: std::result::Result<RecordBatch, arrow::error::ArrowError>) -> Result<QueryOutput> {
     let batch = batch.map_err(|error| Error::internal(format!("build SQL result: {error}")))?;
+    let schema = attach_logical_type_metadata(batch.schema());
+    let batch = batch
+        .with_schema(schema.clone())
+        .map_err(|error| Error::internal(format!("annotate SQL result: {error}")))?;
     Ok(QueryOutput::Rows {
-        schema: batch.schema(),
+        schema,
         stream: Box::pin(futures::stream::iter([Ok(batch)])),
     })
 }
@@ -779,8 +808,8 @@ impl QueryBackend for Engine {
     }
 
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle> {
-        // Authentication is the frontend's gate; the principal is not stored yet.
-        let _ = who;
+        // Host and other connection attributes stay on ClientInfo / SessionOptions.
+        // The principal's username is stored for PROCESSLIST and later CURRENT_USER.
         if opts.dialect != SqlDialectKind::MySql || opts.ident_policy != IdentifierPolicyKind::MySql
         {
             return Err(Error::unsupported(
@@ -791,13 +820,14 @@ impl QueryBackend for Engine {
             self.database(name).await?;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let state = Arc::new(SessionState::new(id, opts.initial_db));
+        let user = who.user;
+        let state = Arc::new(SessionState::new(id, user.clone(), opts.initial_db));
         // Lock order everywhere: protocol_sessions, then sessions. Both maps
         // change under both locks so close_session cannot interleave.
         let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
         let mut sessions = self.sessions.lock().unwrap();
         protocol_sessions.insert(id, state);
-        sessions.insert(id);
+        sessions.insert(id, user);
         Ok(SessionHandle { id })
     }
 
@@ -841,8 +871,16 @@ impl QueryBackend for Engine {
     async fn close_session(&self, session: SessionHandle) {
         let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
         let mut sessions = self.sessions.lock().unwrap();
-        if protocol_sessions.remove(&session.id).is_some() {
+        let state = protocol_sessions.remove(&session.id);
+        if state.is_some() {
             sessions.remove(&session.id);
+        }
+        drop(sessions);
+        drop(protocol_sessions);
+        // Every admitted statement holds a child of this token, including one
+        // registered after this point, so no scan of `queries` is needed.
+        if let Some(state) = state {
+            state.cancel.cancel();
         }
     }
 }
