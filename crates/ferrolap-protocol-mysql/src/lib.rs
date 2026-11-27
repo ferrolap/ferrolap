@@ -4,10 +4,13 @@
 //! Execution goes through [`ferrolap_protocol::QueryBackend`] only. This crate
 //! does not import the storage crate. opensrv-mysql is pinned in the workspace
 //! and will be wrapped here when the server actually speaks the protocol.
+//! [`resultset`] already turns Arrow result batches into MySQL column metadata
+//! and text-protocol rows (§6.4, §6.5).
 
 #![deny(missing_docs)]
 
 mod errors;
+pub mod resultset;
 
 use std::sync::Arc;
 
