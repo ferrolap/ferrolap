@@ -119,14 +119,17 @@ impl ScanColumns<'_> {
         })
     }
 
-    /// Column index of a column reference, or of an integer column under a
-    /// widening integer cast.
+    /// Column index of a column reference, or of an integer column under
+    /// widening integer casts. Each CAST is checked against its *immediate*
+    /// input type (the column's declared type, or the previous CAST's
+    /// target), so a widen-then-narrow nest is rejected.
     fn column(&self, expr: &Expr) -> Option<usize> {
         match expr {
             Expr::Column(column) => self.schema.index_of(&column.name).ok(),
             Expr::Cast(cast) => {
                 let index = self.column(&cast.expr)?;
-                widens_integer(&self.types[index], cast.field.data_type()).then_some(index)
+                let input = integer_width_of(&cast.expr, &self.types[index])?;
+                widens_width(input, cast.field.data_type()).then_some(index)
             }
             _ => None,
         }
@@ -176,15 +179,28 @@ fn integer_width(logical: &LogicalType) -> Option<u8> {
     })
 }
 
-fn widens_integer(logical: &LogicalType, target: &DataType) -> bool {
-    let target = match target {
+fn arrow_integer_width(data_type: &DataType) -> Option<u8> {
+    Some(match data_type {
         DataType::Int8 => 8,
         DataType::Int16 => 16,
         DataType::Int32 => 32,
         DataType::Int64 => 64,
-        _ => return false,
-    };
-    integer_width(logical).is_some_and(|width| width <= target)
+        _ => return None,
+    })
+}
+
+/// Integer width of `expr`, which is already known to be `declared` or a
+/// widening integer CAST of it.
+fn integer_width_of(expr: &Expr, declared: &LogicalType) -> Option<u8> {
+    match expr {
+        Expr::Column(_) => integer_width(declared),
+        Expr::Cast(cast) => arrow_integer_width(cast.field.data_type()),
+        _ => None,
+    }
+}
+
+fn widens_width(input: u8, target: &DataType) -> bool {
+    arrow_integer_width(target).is_some_and(|target| input <= target)
 }
 
 /// The IR constant for `value` against a column of declared type `logical`,
@@ -353,6 +369,11 @@ mod tests {
             convert(cast(col("t"), DataType::Int64).gt_eq(lit(3_i64))),
             Some(compare(1, CmpOp::GtEq, StatValue::Int64(3)))
         );
+        // two successive widening casts: each layer widens its immediate input
+        assert_eq!(
+            convert(cast(cast(col("t"), DataType::Int32), DataType::Int64).eq(lit(3_i64))),
+            Some(compare(1, CmpOp::Eq, StatValue::Int64(3)))
+        );
         // DECIMAL: exact base-ten text at the literal's scale
         assert_eq!(
             convert(col("d").eq(lit(ScalarValue::Decimal128(Some(-1505), 10, 3)))),
@@ -415,6 +436,16 @@ mod tests {
         // narrowing / non-integer casts are not order preserving
         assert_eq!(convert(cast(col("b"), DataType::Int8).eq(lit(1_i8))), None);
         assert_eq!(convert(cast(col("b"), DataType::Utf8).eq(lit("1"))), None);
+        // a widen then narrow must not use the declared type to skip the
+        // narrow step (SMALLINT via BIGINT back to SMALLINT, or to INT).
+        assert_eq!(
+            convert(cast(cast(col("t"), DataType::Int64), DataType::Int8).eq(lit(1_i8))),
+            None
+        );
+        assert_eq!(
+            convert(cast(cast(col("t"), DataType::Int64), DataType::Int16).eq(lit(1_i16))),
+            None
+        );
         // NULL constants, time-zone timestamps, sub-microsecond nanoseconds
         assert_eq!(convert(col("b").eq(lit(ScalarValue::Int64(None)))), None);
         assert_eq!(
