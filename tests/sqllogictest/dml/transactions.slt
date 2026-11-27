@@ -43,6 +43,21 @@ COMMIT WORK
 statement ok
 ROLLBACK WORK
 
+# Forms the parser does not tell apart from the plain ones have the same
+# meaning and are accepted too: AND NO CHAIN is MySQL's default, and the
+# TRANSACTION / TRAN keyword after BEGIN / COMMIT / ROLLBACK changes nothing.
+statement ok
+COMMIT AND NO CHAIN
+
+statement ok
+ROLLBACK AND NO CHAIN
+
+statement ok
+BEGIN TRANSACTION
+
+statement ok
+COMMIT TRANSACTION
+
 query I
 SELECT count(*) FROM Items
 ----
@@ -59,3 +74,14 @@ SAVEPOINT s1
 
 statement error ^unsupported: only plain BEGIN / START TRANSACTION / COMMIT / ROLLBACK are accepted in phase 0
 ROLLBACK TO SAVEPOINT s1
+
+statement error ^unsupported: only plain BEGIN / START TRANSACTION / COMMIT / ROLLBACK are accepted in phase 0
+ROLLBACK AND CHAIN
+
+statement error ^unsupported: only plain BEGIN / START TRANSACTION / COMMIT / ROLLBACK are accepted in phase 0
+RELEASE SAVEPOINT s1
+
+# A BEGIN ... END block is not a statement in MySQL outside stored programs;
+# it stays a syntax error (1064), as in MySQL.
+statement error ^parse: 
+BEGIN SELECT 1; END
