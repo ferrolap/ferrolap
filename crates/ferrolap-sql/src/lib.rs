@@ -384,7 +384,7 @@ pub struct SplitSql<'a> {
 pub fn split_statements(sql: &str) -> SplitSql<'_> {
     let dialect = FerrolapDialect::default();
     let (tokens, lex_error) = tokenize_sql_partial(&dialect, sql);
-    let line_starts = line_start_offsets(sql);
+    let mut cursor = OffsetCursor::new(sql);
     let mut out = Vec::new();
     let mut start = None;
     let mut end = None;
@@ -395,11 +395,11 @@ pub fn split_statements(sql: &str) -> SplitSql<'_> {
             Token::EOF => break,
             Token::LParen => {
                 depth = depth.saturating_add(1);
-                touch(&mut start, &mut end, sql, &line_starts, token.span);
+                touch(&mut start, &mut end, &mut cursor, token.span);
             }
             Token::RParen => {
                 depth = depth.saturating_sub(1);
-                touch(&mut start, &mut end, sql, &line_starts, token.span);
+                touch(&mut start, &mut end, &mut cursor, token.span);
             }
             Token::SemiColon if depth == 0 => {
                 if let (Some(s), Some(e)) = (start, end) {
@@ -408,7 +408,7 @@ pub fn split_statements(sql: &str) -> SplitSql<'_> {
                 start = None;
                 end = None;
             }
-            _ => touch(&mut start, &mut end, sql, &line_starts, token.span),
+            _ => touch(&mut start, &mut end, &mut cursor, token.span),
         }
     }
     // 词法错误发生在尚未被顶层分号结束的片段上，不能把半截语句当成已完成结果。
@@ -426,53 +426,61 @@ pub fn split_statements(sql: &str) -> SplitSql<'_> {
 fn touch(
     start: &mut Option<usize>,
     end: &mut Option<usize>,
-    sql: &str,
-    line_starts: &[usize],
+    cursor: &mut OffsetCursor<'_>,
     span: sqlparser::tokenizer::Span,
 ) {
-    let s = location_to_offset(sql, line_starts, span.start);
-    let e = location_to_offset(sql, line_starts, span.end);
+    let s = cursor.offset(span.start);
+    let e = cursor.offset(span.end);
     if start.is_none() {
         *start = Some(s);
     }
     *end = Some(e);
 }
 
-fn line_start_offsets(sql: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    for (index, ch) in sql.char_indices() {
-        if ch == '\n' {
-            starts.push(index + 1);
-        }
-    }
-    starts
-}
-
-/// 将 sqlparser 的行/列位置（从 1 起算，按 Unicode 标量计列，遇换行重置）转为字节偏移。
+/// 按 token 出现顺序向前扫描行/列，将位置转为字节偏移（线性）。
 ///
 /// `Span.end` 按词法器示例视为开区间终点。
-fn location_to_offset(
-    sql: &str,
-    line_starts: &[usize],
-    loc: sqlparser::tokenizer::Location,
-) -> usize {
-    if loc.line == 0 || loc.column == 0 {
-        return 0;
-    }
-    let line_index = (loc.line as usize).saturating_sub(1);
-    let line_start = *line_starts.get(line_index).unwrap_or(&sql.len());
-    let rest = sql.get(line_start..).unwrap_or("");
-    for (column, (index, ch)) in (1u64..).zip(rest.char_indices()) {
-        if column == loc.column {
-            return line_start + index;
-        }
-        if ch == '\n' {
-            break;
+struct OffsetCursor<'a> {
+    sql: &'a str,
+    byte: usize,
+    line: u64,
+    column: u64,
+}
+
+impl<'a> OffsetCursor<'a> {
+    fn new(sql: &'a str) -> Self {
+        Self {
+            sql,
+            byte: 0,
+            line: 1,
+            column: 1,
         }
     }
-    match rest.find('\n') {
-        Some(end) => line_start + end,
-        None => sql.len(),
+
+    fn offset(&mut self, loc: sqlparser::tokenizer::Location) -> usize {
+        if loc.line == 0 || loc.column == 0 {
+            return 0;
+        }
+        while self.byte < self.sql.len() {
+            if self.line == loc.line && self.column == loc.column {
+                return self.byte;
+            }
+            if self.line > loc.line || (self.line == loc.line && self.column > loc.column) {
+                break;
+            }
+            let ch = self.sql[self.byte..]
+                .chars()
+                .next()
+                .expect("byte is in range");
+            self.byte += ch.len_utf8();
+            if ch == '\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += 1;
+            }
+        }
+        self.byte
     }
 }
 
