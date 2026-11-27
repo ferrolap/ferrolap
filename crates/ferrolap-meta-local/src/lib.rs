@@ -6,6 +6,10 @@
 
 #![deny(missing_docs)]
 
+mod lock;
+
+pub use lock::{DataDirLock, DataDirLockError};
+
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
