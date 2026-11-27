@@ -1476,6 +1476,7 @@ dependencies = [
 name = "ferrolap-protocol-mysql"
 version = "0.1.0"
 dependencies = [
+ "arrow",
  "async-trait",
  "ferrolap-common",
  "ferrolap-protocol",

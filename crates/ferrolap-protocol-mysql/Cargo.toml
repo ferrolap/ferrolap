@@ -9,6 +9,7 @@ repository.workspace = true
 description = "MySQL wire frontend. The only protocol implementation in phase 0."
 
 [dependencies]
+arrow = { workspace = true }
 async-trait = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-protocol = { workspace = true }
