@@ -7,7 +7,7 @@ use ferrolap_catalog::MetaStore;
 use ferrolap_common::{Error, Result, TableId, TxnId, Version};
 use ferrolap_storage_api::{
     AfterHeadRead, CheckedCommitter, CommitExtras, CommitHooks, CommitOp, CommitOutcome, Committer,
-    FileChanges, MemCommitter, PendingCommit, SnapshotDiff, TableHead,
+    FileChanges, MemCommitter, PendingCommit, SnapshotDiff, TableHead, TableHeadGauges,
 };
 use object_store::ObjectStore;
 
@@ -203,6 +203,10 @@ impl CheckedCommitter for ColumnarCommitter {
         self.inner
             .commit_checked(table, pending, extras, check)
             .await
+    }
+
+    fn attach_table_head_gauges(&self, gauges: Arc<TableHeadGauges>) {
+        self.inner.attach_table_head_gauges(gauges);
     }
 }
 

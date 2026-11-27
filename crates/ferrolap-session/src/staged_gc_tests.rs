@@ -4,9 +4,18 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ferrolap_catalog::{BeginTxn, MemMetaStore, TxnKind, TxnManager};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use ferrolap_catalog::{
+    BatchOutcome, BeginTxn, IdSequence, KeyRange, LeaseId, LeaseInfo, ListCursor, ListPage,
+    MemMetaStore, MetaError, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, ReadOptions,
+    Revision, TxnKind, TxnManager, WatchStart, WatchStream,
+};
 use ferrolap_common::{Config, DbId, TableId};
 use ferrolap_storage_api::{DurableLocalFileSystem, MemCommitter, MemEngine, StagedOrphanGcStats};
 use object_store::ObjectStore;
@@ -149,4 +158,239 @@ async fn within_injected_grace_is_kept_even_without_protection() {
     assert_eq!(stats.retained, 1);
     assert!(fresh.exists());
     drop(tmp);
+}
+
+#[tokio::test]
+async fn memory_engine_metrics_stay_zero_after_idle_collect() {
+    let engine = Engine::open();
+    let before = engine.staging_gc_metrics();
+    engine.collect_staged_orphans().await.unwrap();
+    let after = engine.staging_gc_metrics();
+    assert_eq!(before, after);
+    assert_eq!(after.scanned_total, 0);
+    assert_eq!(after.deleted_total, 0);
+    assert_eq!(after.retained_total, 0);
+    assert_eq!(after.failed_total, 0);
+    assert_eq!(after.rounds_skipped_total, 0);
+    assert_eq!(after.last_run_timestamp_seconds, 0);
+}
+
+#[tokio::test]
+async fn staging_gc_metrics_accumulate_completed_rounds() {
+    let (tmp, engine, store) = engine_with_local();
+    let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let expired = store.root().join("db_1/tbl_1/part.parquet#31");
+    let fresh = store.root().join("db_1/tbl_1/part.parquet#32");
+    write_file(
+        &expired,
+        now.checked_sub(Duration::from_secs(3 * 3600)).unwrap(),
+    );
+    write_file(&fresh, now.checked_sub(Duration::from_secs(60)).unwrap());
+
+    let grace = Duration::from_secs(3600);
+    let margin = Duration::from_secs(1);
+    let first = engine
+        .collect_staged_orphans_at(now, grace, margin)
+        .await
+        .unwrap();
+    assert_eq!(first.scanned, 2);
+    assert_eq!(first.deleted, 1);
+    assert_eq!(first.retained, 1);
+    let after_first = engine.staging_gc_metrics();
+    assert_eq!(after_first.scanned_total, 2);
+    assert_eq!(after_first.deleted_total, 1);
+    assert_eq!(after_first.retained_total, 1);
+    assert_eq!(after_first.failed_total, 0);
+    assert_eq!(after_first.rounds_skipped_total, 0);
+    assert_eq!(after_first.last_run_timestamp_seconds, 1_800_000_000);
+
+    let later = now + Duration::from_secs(10);
+    let second = engine
+        .collect_staged_orphans_at(later, grace, margin)
+        .await
+        .unwrap();
+    assert_eq!(second.deleted, 0);
+    let after_second = engine.staging_gc_metrics();
+    assert_eq!(
+        after_second.scanned_total,
+        first.scanned as u64 + second.scanned as u64
+    );
+    assert_eq!(
+        after_second.deleted_total,
+        first.deleted as u64 + second.deleted as u64
+    );
+    assert_eq!(
+        after_second.retained_total,
+        first.retained as u64 + second.retained as u64
+    );
+    assert_eq!(after_second.last_run_timestamp_seconds, 1_800_000_010);
+    drop(tmp);
+}
+
+struct ListGate {
+    inner: MemMetaStore,
+    fail: AtomicBool,
+}
+
+impl ListGate {
+    fn new() -> Self {
+        Self {
+            inner: MemMetaStore::new(),
+            fail: AtomicBool::new(false),
+        }
+    }
+
+    fn fail_lists(&self) {
+        self.fail.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl MetaStore for ListGate {
+    async fn get(&self, key: &[u8], opt: ReadOptions) -> MetaResult<Option<Bytes>> {
+        self.inner.get(key, opt).await
+    }
+
+    async fn list(
+        &self,
+        range: KeyRange,
+        limit: usize,
+        cursor: Option<ListCursor>,
+        opt: ReadOptions,
+    ) -> MetaResult<ListPage> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(MetaError::Internal("injected list failure".into()));
+        }
+        self.inner.list(range, limit, cursor, opt).await
+    }
+
+    async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
+        self.inner.write_batch(ops).await
+    }
+
+    async fn next_id(&self, seq: IdSequence, n: u64) -> MetaResult<Range<u64>> {
+        self.inner.next_id(seq, n).await
+    }
+
+    fn limits(&self) -> MetaLimits {
+        self.inner.limits()
+    }
+
+    async fn get_many(
+        &self,
+        keys: &[MetaKey],
+        opt: ReadOptions,
+    ) -> MetaResult<(Revision, Vec<Option<Bytes>>)> {
+        self.inner.get_many(keys, opt).await
+    }
+
+    async fn lease_grant(&self, ttl: Duration) -> MetaResult<LeaseInfo> {
+        self.inner.lease_grant(ttl).await
+    }
+
+    async fn lease_keep_alive(&self, id: LeaseId) -> MetaResult<LeaseInfo> {
+        self.inner.lease_keep_alive(id).await
+    }
+
+    async fn lease_revoke(&self, id: LeaseId) -> MetaResult<()> {
+        self.inner.lease_revoke(id).await
+    }
+
+    async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream> {
+        self.inner.watch(range, start).await
+    }
+}
+
+fn engine_with_gated_list() -> (TempRoot, Engine, Arc<ListGate>) {
+    let tmp = temp_root("gate");
+    let store = Arc::new(DurableLocalFileSystem::open(&tmp.0).unwrap());
+    let objects: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+    let metadata = Arc::new(ListGate::new());
+    let memory_metadata = metadata.clone();
+    let memory_objects = objects.clone();
+    let engine =
+        Engine::open_with_storage(&Config::default(), metadata.clone(), objects, move |_| {
+            Ok(EngineStorage {
+                format: Arc::new(MemEngine::column(
+                    memory_objects.clone(),
+                    memory_metadata.clone(),
+                )),
+                committer: Arc::new(MemCommitter::new(memory_metadata, memory_objects)),
+                parquet_scan: None,
+            })
+        })
+        .unwrap();
+    engine.attach_staged_orphan_gc(store);
+    (tmp, engine, metadata)
+}
+
+#[tokio::test]
+async fn skipped_round_does_not_update_last_run() {
+    let (tmp, engine, gate) = engine_with_gated_list();
+    let now = UNIX_EPOCH + Duration::from_secs(1_800_000_100);
+    let grace = Duration::from_secs(3600);
+    let margin = Duration::from_secs(1);
+    engine
+        .collect_staged_orphans_at(now, grace, margin)
+        .await
+        .unwrap();
+    let after_ok = engine.staging_gc_metrics();
+    assert_eq!(after_ok.last_run_timestamp_seconds, 1_800_000_100);
+    assert_eq!(after_ok.rounds_skipped_total, 0);
+
+    gate.fail_lists();
+    let skipped = engine
+        .collect_staged_orphans_at(now + Duration::from_secs(20), grace, margin)
+        .await;
+    assert!(
+        skipped.is_err(),
+        "读不到 oldest_active_start 时应跳过: {skipped:?}"
+    );
+    let after_skip = engine.staging_gc_metrics();
+    assert_eq!(after_skip.rounds_skipped_total, 1);
+    assert_eq!(after_skip.last_run_timestamp_seconds, 1_800_000_100);
+    assert_eq!(after_skip.scanned_total, after_ok.scanned_total);
+    drop(tmp);
+}
+
+#[tokio::test]
+async fn table_head_gauges_update_on_publish_and_drop() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE db").await.unwrap();
+    session.execute_sql("USE db").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE t (id BIGINT NOT NULL)")
+        .await
+        .unwrap();
+    assert!(
+        engine.table_head_gauges().entries().is_empty(),
+        "建表未发布前不应有表头样本"
+    );
+
+    session
+        .execute_sql("INSERT INTO t (id) VALUES (1)")
+        .await
+        .unwrap();
+    let published = engine.table_head_gauges().entries();
+    assert_eq!(published.len(), 1, "{published:?}");
+    let (id, gauge) = published[0];
+    // 标签值是 TableId 的十进制 u64，渲染格式由 HTTP 单测锁定。
+    assert_ne!(id.0, 0);
+    assert_eq!(gauge.num_files, 1, "{published:?}");
+    assert_eq!(gauge.num_manifests, 1, "{published:?}");
+
+    session.execute_sql("TRUNCATE TABLE t").await.unwrap();
+    let truncated = engine.table_head_gauges().entries();
+    assert_eq!(truncated.len(), 1, "{truncated:?}");
+    assert_eq!(truncated[0].0, id);
+    assert_eq!(truncated[0].1.num_files, 0, "{truncated:?}");
+    assert_eq!(truncated[0].1.num_manifests, 0, "{truncated:?}");
+
+    session.execute_sql("DROP TABLE t").await.unwrap();
+    assert!(
+        engine.table_head_gauges().entries().is_empty(),
+        "DROP 后必须撤掉该 table_id 的样本: {:?}",
+        engine.table_head_gauges().entries()
+    );
 }

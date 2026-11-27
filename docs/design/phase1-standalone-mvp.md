@@ -816,7 +816,7 @@ Stream Load / `FILES()` 仍在 M6，同样使用 `ensure_phase0_write`。`FILES(
 | 接口 | 说明 |
 | --- | --- |
 | `GET /api/health` | 存活 / 就绪检查 |
-| `GET /metrics` | Prometheus 指标：连接数、QPS、查询耗时、导入量、各表文件数和 Manifest 数、GC 与 Compaction 统计、快照缓存和 Parquet 元数据缓存命中率 |
+| `GET /metrics` | Prometheus 指标：连接数、QPS、查询耗时、导入量、各表文件数和 Manifest 数、GC 与 Compaction 统计、快照缓存和 Parquet 元数据缓存命中率。已落地的缓存系列、暂存 GC 系列与当前表头运维 gauge 见存储设计 r3.19 §7.4；连接数、QPS、查询耗时、导入量与 Compaction 统计不在 M4 本片，也不在该节预先冻结系列名。 |
 | `PUT /api/{db}/{table}/_stream_load` | Stream Load |
 | `POST /api/{db}/{table}/_compact` | 手动触发数据 Compaction，与 `ADMIN COMPACT TABLE` 等价；鉴权同 Stream Load；同一表已有 Compaction 在运行时不重复启动；立即返回 JSON（`Status`、`TxnId`、`Message`），不等待完成（存储 r3.15 §6.5） |
 

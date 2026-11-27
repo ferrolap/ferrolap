@@ -35,6 +35,7 @@ mod predicate;
 mod prune;
 mod snapshot_cache;
 mod staging_gc;
+mod storage_metrics;
 mod store_close;
 
 pub use backend::{
@@ -76,6 +77,9 @@ pub use prune::{PruneResult, evaluate_predicate, prune_files};
 pub use snapshot_cache::{SnapshotCache, SnapshotCacheMetrics};
 pub use staging_gc::{
     StagedOrphanGcStats, is_unpublished_staging_name, should_collect_staged_orphan,
+};
+pub use storage_metrics::{
+    StagingGcMetrics, StagingGcMetricsSnapshot, TableHeadGauge, TableHeadGauges,
 };
 pub use store_close::{
     FencedObjectStore, NoopStoreClose, ObjectStoreBinding, ObjectStoreClose, bind_object_store,

@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
 use std::future::{Future, ready};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,9 +16,9 @@ use ferrolap_common::{Error, ErrorKind, Result, TableId};
 use crate::{
     CheckedCommitter, CommitExtras, CommitOp, CommitOutcome, CommitResult, Committer, FileChanges,
     Manifest, ManifestKind, ManifestRef, MetaOp, MetaWrite, SNAPSHOT_FORMAT_VERSION, Snapshot,
-    SnapshotDiff, SnapshotOp, TableHead, TableSummary, Version, decode_manifest, decode_snapshot,
-    decode_table_head, encode_snapshot, encode_table_head, new_file_id, prefix_from_snapshot_path,
-    table_head_expect_from_get,
+    SnapshotDiff, SnapshotOp, TableHead, TableHeadGauges, TableSummary, Version, decode_manifest,
+    decode_snapshot, decode_table_head, encode_snapshot, encode_table_head, new_file_id,
+    prefix_from_snapshot_path, table_head_expect_from_get,
 };
 
 pub(super) const MAX_RETRIES: u32 = 10;
@@ -100,6 +100,7 @@ pub struct MemCommitter<S: MetaStore + ?Sized = dyn MetaStore> {
     store: Arc<dyn ObjectStore>,
     hooks: Arc<dyn CommitHooks>,
     max_files: u32,
+    table_head_gauges: Arc<Mutex<Option<Arc<TableHeadGauges>>>>,
 }
 
 impl<S: MetaStore + ?Sized> Clone for MemCommitter<S> {
@@ -109,6 +110,7 @@ impl<S: MetaStore + ?Sized> Clone for MemCommitter<S> {
             store: self.store.clone(),
             hooks: self.hooks.clone(),
             max_files: self.max_files,
+            table_head_gauges: self.table_head_gauges.clone(),
         }
     }
 }
@@ -122,6 +124,7 @@ impl MemCommitter {
             store,
             hooks: Arc::new(()),
             max_files: MAX_FILES,
+            table_head_gauges: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -314,6 +317,10 @@ impl CheckedCommitter for MemCommitter {
     ) -> Result<CommitOutcome> {
         self.commit_checked(table, pending, extras, check).await
     }
+
+    fn attach_table_head_gauges(&self, gauges: Arc<TableHeadGauges>) {
+        MemCommitter::attach_table_head_gauges(self, gauges);
+    }
 }
 
 impl MemCommitter<MemMetaStore> {
@@ -324,6 +331,7 @@ impl MemCommitter<MemMetaStore> {
             store,
             hooks: Arc::new(()),
             max_files: MAX_FILES,
+            table_head_gauges: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -361,6 +369,25 @@ fn checked_memory_batch(
 }
 
 impl<S: MetaStore + ?Sized> MemCommitter<S> {
+    /// 把当前表头运维 gauge 接到本提交器，成功发布后写入 `num_files` / `num_manifests`。
+    pub fn attach_table_head_gauges(&self, gauges: Arc<TableHeadGauges>) {
+        *self
+            .table_head_gauges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gauges);
+    }
+
+    fn record_table_head_gauges(&self, table: TableId, summary: &TableSummary) {
+        if let Some(gauges) = self
+            .table_head_gauges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            gauges.set(table, summary.num_files, summary.num_manifests);
+        }
+    }
+
     async fn commit_with<F: Future<Output = Result<BatchOutcome>>>(
         &self,
         table: TableId,
@@ -517,6 +544,7 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                     self.hooks.after_meta_batch().await?;
                     self.hooks.before_publish().await?;
                     let published = TableHead::new(version, &snapshot_path, epoch);
+                    self.record_table_head_gauges(table, &snapshot.summary);
                     let _ = self.hooks.publish_resolved(table, &published).await;
                     return Ok(CommitOutcome::Committed(CommitResult {
                         table,

@@ -45,6 +45,10 @@ use ferrolap_storage_api::{
 pub use ferrolap_query::{CountingMetadataCache, MetadataCacheMetrics};
 /// Snapshot cache sized by `[storage.cache]` (storage design §7).
 pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
+/// 暂存 GC 与当前表头运维指标（存储设计 r3.19 §7.4）。
+pub use ferrolap_storage_api::{
+    StagingGcMetrics, StagingGcMetricsSnapshot, TableHeadGauge, TableHeadGauges,
+};
 use ferrolap_types::attach_logical_type_metadata;
 use object_store::{ObjectStore, memory::InMemory};
 use sqlparser::ast::{
@@ -110,6 +114,10 @@ pub struct Engine {
     staging: Mutex<Option<Arc<DurableLocalFileSystem>>>,
     /// 是否已在后台运行时启动 `#<n>` 收集循环。
     staged_orphan_gc_started: AtomicBool,
+    /// 泄漏 `#`+数字暂存 GC 的进程级累计指标。
+    staging_gc: Arc<StagingGcMetrics>,
+    /// 当前表头运维 gauge，提交发布时写入，DROP 时撤掉。
+    table_head_gauges: Arc<TableHeadGauges>,
 }
 
 /// 引擎使用的表格式、提交器与扫描入口（M4 Q7）。
@@ -291,9 +299,13 @@ impl Engine {
             committer,
             parquet_scan,
         } = storage(Arc::clone(&snapshot_cache))?;
+        let table_head_gauges = Arc::new(TableHeadGauges::new());
+        committer.attach_table_head_gauges(Arc::clone(&table_head_gauges));
         Ok(Self {
             accounts,
             snapshot_cache,
+            staging_gc: Arc::new(StagingGcMetrics::new()),
+            table_head_gauges,
             executor: DataFusionExecutor::with_memory_percent_and_metadata_cache(
                 memory_limit_percent,
                 metadata_cache,
@@ -446,15 +458,32 @@ impl Engine {
         else {
             return Ok(StagedOrphanGcStats::default());
         };
-        let oldest = self.transactions.oldest_active_start().await?;
-        match tokio::runtime::Handle::try_current() {
+        let oldest = match self.transactions.oldest_active_start().await {
+            Ok(oldest) => oldest,
+            Err(err) => {
+                self.staging_gc.record_skipped();
+                return Err(err);
+            }
+        };
+        let collected = match tokio::runtime::Handle::try_current() {
             Ok(handle) => handle
                 .spawn_blocking(move || {
                     store.collect_unpublished_staging(now, grace, margin, oldest)
                 })
                 .await
-                .map_err(|err| Error::internal(format!("staged orphan gc join: {err}")))?,
+                .map_err(|err| Error::internal(format!("staged orphan gc join: {err}")))
+                .and_then(std::convert::identity),
             Err(_) => store.collect_unpublished_staging(now, grace, margin, oldest),
+        };
+        match collected {
+            Ok(stats) => {
+                self.staging_gc.record_completed(&stats, now);
+                Ok(stats)
+            }
+            Err(err) => {
+                self.staging_gc.record_skipped();
+                Err(err)
+            }
         }
     }
 
@@ -476,19 +505,27 @@ impl Engine {
         let grace = self.orphan_grace_period;
         let margin = self.gc_clock_skew_margin;
         let transactions = Arc::clone(&self.transactions);
+        let staging_gc = Arc::clone(&self.staging_gc);
         drop(self.background.spawn(async move {
             loop {
                 tokio::time::sleep(STAGED_ORPHAN_GC_INTERVAL).await;
                 let oldest = match transactions.oldest_active_start().await {
                     Ok(oldest) => oldest,
-                    Err(_) => continue,
+                    Err(_) => {
+                        staging_gc.record_skipped();
+                        continue;
+                    }
                 };
                 let now = SystemTime::now();
                 let store = Arc::clone(&store);
-                let _ = tokio::task::spawn_blocking(move || {
+                let collected = tokio::task::spawn_blocking(move || {
                     store.collect_unpublished_staging(now, grace, margin, oldest)
                 })
                 .await;
+                match collected {
+                    Ok(Ok(stats)) => staging_gc.record_completed(&stats, now),
+                    _ => staging_gc.record_skipped(),
+                }
             }
             #[allow(unreachable_code)]
             Ok(())
@@ -503,6 +540,7 @@ impl Engine {
             self.objects.clone(),
             self.create_max_age,
         )
+        .with_table_head_gauges(self.table_head_gauges.as_ref())
     }
 
     /// Return the configured query executor's name.
@@ -549,6 +587,21 @@ impl Engine {
     /// Parquet 元数据缓存的缓存键查找命中 / 未命中次数、条目数与容量（存储设计 §7）。
     pub fn metadata_cache_metrics(&self) -> MetadataCacheMetrics {
         self.executor.metadata_cache().metrics()
+    }
+
+    /// 泄漏 `#`+数字暂存 GC 的累计指标（存储设计 §7.4）。
+    pub fn staging_gc(&self) -> Arc<StagingGcMetrics> {
+        Arc::clone(&self.staging_gc)
+    }
+
+    /// 暂存 GC 指标的一次读数。
+    pub fn staging_gc_metrics(&self) -> StagingGcMetricsSnapshot {
+        self.staging_gc.snapshot()
+    }
+
+    /// 当前表头运维 gauge（提交发布时维护，刮取时不加载 Snapshot）。
+    pub fn table_head_gauges(&self) -> Arc<TableHeadGauges> {
+        Arc::clone(&self.table_head_gauges)
     }
 
     /// Return the configured concurrency limit, queue timeout, and execution timeout, in that order.
