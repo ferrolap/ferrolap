@@ -47,20 +47,20 @@ fn scratch(name: &str) -> ScratchDir {
     ScratchDir(dir)
 }
 
+/// 挡住下一次匹配路径的 put：通知测试已到达，再等待放行或取消。
+type HeldPut = (
+    mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    Box<dyn Fn(&str) -> bool + Send>,
+);
+
 /// 记录成功写入的对象，并可对匹配路径的 put 做可取消等待。
 struct ObjectGate {
     inner: InMemory,
     paths: Mutex<Vec<String>>,
     late: AtomicUsize,
     sealed: AtomicBool,
-    /// (reached, release, pred)
-    hold: Mutex<
-        Option<(
-            mpsc::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-            Box<dyn Fn(&str) -> bool + Send>,
-        )>,
-    >,
+    hold: Mutex<Option<HeldPut>>,
 }
 
 impl Default for ObjectGate {
