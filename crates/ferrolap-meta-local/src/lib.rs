@@ -16,7 +16,7 @@ use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -34,6 +34,20 @@ use watch::Watches;
 
 /// Durability of a redb metadata commit.
 pub const COMMIT_DURABILITY: redb::Durability = redb::Durability::Immediate;
+
+type WriteInFlightHook = Arc<dyn Fn() + Send + Sync>;
+
+static WRITE_IN_FLIGHT_HOOK: Mutex<Option<WriteInFlightHook>> = Mutex::new(None);
+
+/// Test-only hook run after a committable write is applied and before `commit`.
+///
+/// Unset, this is a no-op. Hidden from the product API; integration tests use it
+/// to prove a batch has entered the write path and has not yet returned.
+#[doc(hidden)]
+pub fn set_write_in_flight_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    let previous = std::mem::replace(&mut *WRITE_IN_FLIGHT_HOOK.lock().unwrap(), hook);
+    drop(previous);
+}
 
 /// Single-node metadata store backed by a redb file.
 pub struct RedbMetaStore {
@@ -108,6 +122,10 @@ impl RedbMetaStore {
 
                 let result = operation(&txn, now, &mut events)?;
                 if should_commit(&result) {
+                    let hook = WRITE_IN_FLIGHT_HOOK.lock().unwrap().clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
                     txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
                     committed.extend(events);
                 } else {
