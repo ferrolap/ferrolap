@@ -4,10 +4,10 @@
 //! `ferrolapd` reads config, refuses a few illegal startups, builds protocol
 //! frontends as trait objects, prints its version, and exits. [`run_with`]
 //! returns as soon as that assembly finishes. 长期协议监听由 [`Server::listen`]
-//! 在专用运行时上启动，经 [`Server::close`] 发出停止接受信号并 join；在该汇合
-//! 落地前不得把长期监听接到 `ferrolapd` 的关闭路径。独立试用仍可用
+//! 在专用运行时上启动，经 [`Server::close`] 发出停止接受信号并 join。
+//! `ferrolapd` 入口仍只做组装，不把长期监听接到关闭路径。独立试用仍可用
 //! [`start_mysql`] 与 [`ferrolap_protocol_mysql::MysqlServer::shutdown`]。
-//! PostgreSQL is not a crate; `[postgres] enabled = true` is a startup error.
+//! 开启配置项 `[postgres]` 是启动错误。
 //!
 //! M4 Q7：带配置文件（即带 `data_dir`）启动时，引擎使用列存表格式
 //! （`ColumnarFormat`，查询经 `build_parquet_exec` 直接读 Parquet）和按
@@ -194,7 +194,7 @@ impl Server {
     /// 监听与调用方运行时隔离，因此同步 [`Self::close`] 在调用方
     /// current-thread runtime 上也能发出停止接受信号并 join 该运行时。
     /// 关闭开始后再次调用会立刻失败，不会留下仍在接受的监听。已有监听时
-    /// 再次调用会先停掉刚刚拉起的运行时再返回错误。
+    /// 再次调用会在启动新运行时之前返回错误。
     pub fn listen(&self, config: &Config) -> Result<SocketAddr> {
         if !config.mysql.enabled {
             return Err(Error::unsupported(

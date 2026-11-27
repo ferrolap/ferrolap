@@ -341,16 +341,26 @@ fn close_joins_listener_on_current_thread_with_in_flight_statement() {
             .unwrap();
         caller.block_on(async move {
             server_for_close.close();
+            // close 返回时 LOCK 已释放：在离开调用方运行时之前立刻封账。
+            objects_for_seal.seal();
         });
-        // close 返回时 LOCK 已释放：立刻封账，避免与随后观察之间出现空隙。
-        objects_for_seal.seal();
         done_tx.send(()).unwrap();
     });
     // 监听汇合会取消连接；对象存储写入仍被挡住，因此 close 此时还不能返回。
-    peer_rx
+    match peer_rx
         .recv_timeout(WAIT)
         .expect("listener join dropped the in-flight connection")
-        .ok();
+    {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) => {}
+        other => panic!("expected the connection to close, got {other:?}"),
+    }
     assert!(
         matches!(
             done_rx.recv_timeout(Duration::from_millis(500)),
