@@ -29,8 +29,8 @@ impl EmbeddedSession<'_> {
         mut ctx: QueryContext,
     ) -> Result<QueryOutput> {
         let engine = self.engine;
-        let current = self.database.lock().unwrap().clone();
-        let variables = self.variables.lock().unwrap().clone();
+        let current = self.state.database.lock().unwrap().clone();
+        let variables = self.state.variables.lock().unwrap().clone();
         let TableObject::TableName(name) = &insert.table else {
             return Err(Error::unsupported(
                 "INSERT requires a named target table in M2",
