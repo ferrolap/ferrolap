@@ -20,12 +20,12 @@ MVP §9 的 M3 验收补充项：
 | 补充项 | 本地验证 | 结果 | 对应 PR |
 | --- | --- | --- | --- |
 | 启动时只把 `PREPARE` 置为 `ABORTED`，`PREPARED` 保留 | `ferrolap-meta-local` 的 `recover_on_startup_aborts_prepare_and_keeps_prepared`（原因 `server restarted`，TxnId 与 `next_id` 不回退）；`ferrolap-server` 的 `recover_on_startup_aborts_prepare_after_server_restart`（经 `ferrolapd` 启动恢复） | 通过 | #45、#46 |
-| `g/dropdb/` 中断的删库在重启后续做 | `ferrolap-meta-local` 的 `dropdb_scan_resumes_after_reopen`；`ferrolapd` 启动时按同一 `head_prefix` 调用已有 `finish_drop_database` | 通过。经 `ferrolapd` 装配入口的续删用例未单列 | #45、#46 |
+| `g/dropdb/` 中断的删库在重启后续做 | `ferrolap-meta-local` 的 `dropdb_scan_resumes_after_reopen`（redb 重开后扫描 `g/dropdb/` 并调用已有 `finish_drop_database`，标记清除；夹具表头用测试自带的前缀解析）。`ferrolapd` 启动时以生产表头的 `head_prefix` 调用同一 `finish_drop_database` | redb 重开后续删的用例通过。经 `ferrolapd` 启动入口的续删未单列验证 | #45、#46 |
 | `Expect` 不满足时整批不生效 | `kv_engine` 的 `batch_is_atomic_when_expect_fails`、`expects_see_state_before_the_batch`、`expect_compares_raw_bytes` | 通过 | #42 |
-| 附加条件失败返回 `PreconditionFailed`，不进表头重试 | `ferrolap-storage-api` 存储一致性套件的 `commit_is_atomic_with_extras`（在内存 MetaStore 上运行）。提交逻辑与后端无关，redb 上未单列 | 内存路径通过；redb 上未单独验证 | M1 / M2 |
-| 宽限期检查失败拒绝启动 | `ferrolap-common` 的 `grace_period_must_exceed_the_timeout_ceiling`；`ferrolapd` 在取锁、打开 redb 前先走已有 `Config::validate()` | 通过 | M2 |
+| 附加条件失败返回 `PreconditionFailed`，不进表头重试 | `ferrolap-storage-api` 存储一致性套件的 `commit_is_atomic_with_extras`（在内存 MetaStore 上运行，断言返回 `PreconditionFailed`，表头、附加键与可见行均未变化）。「不进表头重试」由实现分支核对 | 内存路径通过；redb 上未单独验证 | #26 |
+| 宽限期检查失败拒绝启动 | `ferrolap-common` 的 `grace_period_must_exceed_the_timeout_ceiling`（`Config::validate()` 拒绝无效宽限期）；`ferrolapd` 在取锁、打开 redb 前先调用 `Config::validate()` | 配置校验用例通过。服务端因此拒绝启动由调用顺序核对，未单列测试 | #6、#46 |
 | redb 文件损坏 / 截断拒绝启动，不静默重建 | `ferrolap-meta-local` 的 `truncated_or_corrupt_redb_refuses_to_start`（含已存在的 0 字节文件；缺失路径可首次建库） | 通过 | #45 |
-| 持久路径上的 INSERT 与 KILL QUERY / 超时 | `ferrolap-session` 的 `insert::tests`（非内存 MetaStore 路径：检查通过后 KILL / 超时仍成功，检查前取消不发布，begin 晚到的 `PREPARE` 被 abort，表头冲突重试，析构不阻塞且引擎释放时排空）；`ferrolap-server` 的 `insert_and_select_on_the_persistent_path` | 通过 | #46 |
+| 持久路径上的 INSERT 与 KILL QUERY / 超时 | `ferrolap-session` 的 `insert::tests`：用包装 `MemMetaStore` 的 `GatedStore` 走非内存 MetaStore 分支（检查通过后 KILL / 超时仍成功，begin 晚到的 `PREPARE` 被 abort，表头冲突后重试、重试前 KILL 不发布，析构不阻塞且引擎释放时排空）。`ferrolap-server` 的 `insert_and_select_on_the_persistent_path` 在真实 redb 上执行 INSERT 后查到两行 | 替身上的取消、超时与重试用例通过；redb 上 INSERT / SELECT 通过，取消与超时未在 redb 上单列验证 | #46 |
 
 测试计划“用例设计思路”中以下项目未在 M3 执行：ID 分配器接近上界、超长 label、同名 label 并发、10,000 张表的 catalog 加载时间（记录项）、磁盘满、只读文件系统。对象存储仍为内存，重启后表数据不在，本里程碑只验收元数据。
 
