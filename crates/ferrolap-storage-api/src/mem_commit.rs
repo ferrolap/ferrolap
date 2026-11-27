@@ -99,6 +99,7 @@ pub struct MemCommitter<S: MetaStore + ?Sized = dyn MetaStore> {
     meta: Arc<S>,
     store: Arc<dyn ObjectStore>,
     hooks: Arc<dyn CommitHooks>,
+    max_files: u32,
 }
 
 impl<S: MetaStore + ?Sized> Clone for MemCommitter<S> {
@@ -107,6 +108,7 @@ impl<S: MetaStore + ?Sized> Clone for MemCommitter<S> {
             meta: self.meta.clone(),
             store: self.store.clone(),
             hooks: self.hooks.clone(),
+            max_files: self.max_files,
         }
     }
 }
@@ -119,12 +121,20 @@ impl MemCommitter {
             meta,
             store,
             hooks: Arc::new(()),
+            max_files: MAX_FILES,
         }
     }
 
     /// Install commit-step hooks used for fault injection and cache publication.
     pub fn with_hooks(mut self, hooks: Arc<dyn CommitHooks>) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Set `max_files_per_table` for the commit-time check (storage design
+    /// §6.3, step 3). The default is 10,000.
+    pub fn with_max_files(mut self, max_files: u32) -> Self {
+        self.max_files = max_files;
         self
     }
 
@@ -300,6 +310,7 @@ impl MemCommitter<MemMetaStore> {
             meta,
             store,
             hooks: Arc::new(()),
+            max_files: MAX_FILES,
         }
     }
 
@@ -431,7 +442,7 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 reference.added_in_version = version;
                 reference
             }));
-            let mut summary = summarize(&manifests)?;
+            let mut summary = summarize(&manifests, self.max_files)?;
             if summary.num_manifests > 0
                 && !manifests
                     .iter()
@@ -529,15 +540,18 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
     }
 }
 
-fn summarize(manifests: &[ManifestRef]) -> Result<TableSummary> {
+fn summarize(manifests: &[ManifestRef], max_files: u32) -> Result<TableSummary> {
     let num_files: u64 = manifests
         .iter()
         .map(|reference| u64::from(reference.num_files))
         .sum();
-    if num_files > u64::from(MAX_FILES) {
+    if num_files > u64::from(max_files) {
         return Err(Error::new(
             ErrorKind::ResourceExhausted,
-            "table file limit exceeded",
+            format!(
+                "table file limit exceeded: {num_files} files > max_files_per_table {max_files}; \
+                 enable Compaction or load in larger batches"
+            ),
         ));
     }
     Ok(TableSummary {

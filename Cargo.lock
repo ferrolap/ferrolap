@@ -1696,6 +1696,7 @@ dependencies = [
  "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-meta-local",
+ "ferrolap-stats",
  "ferrolap-storage-api",
  "ferrolap-types",
  "futures",

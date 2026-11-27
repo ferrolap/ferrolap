@@ -14,6 +14,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
+ferrolap-stats = { workspace = true }
 ferrolap-storage-api = { workspace = true }
 ferrolap-types = { workspace = true }
 futures = { workspace = true }

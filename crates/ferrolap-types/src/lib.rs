@@ -14,8 +14,12 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
 use ferrolap_common::{Error, Result};
 
-/// Phase-0 bucket hash. NULL values share one bucket. Strings are UTF-8 bytes.
-pub const BUCKET_SCHEME_V1: u32 = 1;
+mod bucket;
+
+pub use bucket::{
+    BUCKET_SCHEME_V1, BucketValue, HashInput, bucket_hash, bucket_hash_value, bucket_id,
+    bucket_value_at,
+};
 
 /// Stable Arrow field metadata key for a result column's [`LogicalType`].
 ///
@@ -340,54 +344,6 @@ pub fn check_varchar_chars(value: &str, limit: usize) -> VarcharCheck {
             bytes: value.len(),
         }
     }
-}
-
-/// One input component of a bucket hash.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HashInput<'a> {
-    /// A SQL NULL component.
-    Null,
-    /// An encoded non-NULL component.
-    Bytes(&'a [u8]),
-}
-
-/// FNV-1a over a version prefix and tagged parts. Empty bytes and NULL do not collide.
-pub fn bucket_hash(scheme_version: u32, parts: &[HashInput<'_>], buckets: u32) -> Result<u32> {
-    if buckets == 0 {
-        return Err(Error::internal("bucket count must be non-zero"));
-    }
-    if scheme_version != BUCKET_SCHEME_V1 {
-        return Err(Error::unsupported(format!(
-            "bucket scheme {scheme_version} is not implemented"
-        )));
-    }
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&scheme_version.to_le_bytes());
-    for part in parts {
-        match part {
-            HashInput::Null => bytes.push(0),
-            HashInput::Bytes(value) => {
-                bytes.push(1);
-                bytes.extend_from_slice(
-                    &(u32::try_from(value.len()).unwrap_or(u32::MAX)).to_le_bytes(),
-                );
-                bytes.extend_from_slice(value);
-            }
-        }
-    }
-    let hash = fnv1a64(&bytes);
-    Ok(u32::try_from(hash % u64::from(buckets)).unwrap_or(0))
-}
-
-fn fnv1a64(data: &[u8]) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET;
-    for byte in data {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash
 }
 
 #[cfg(test)]

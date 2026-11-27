@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -10,26 +10,27 @@ use async_trait::async_trait;
 use ferrolap_catalog::{MetaStore, TableMeta};
 use ferrolap_common::{Error, ErrorKind, Result, TableId, TxnId};
 use ferrolap_storage_api::{
-    CommitHooks, CommitOp, DataFileEntry, MANIFEST_FORMAT_VERSION, Manifest, ManifestKind,
-    ManifestOrigin, ManifestRef, PendingCommit, PlannedFile, ResolvedSnapshot,
+    CommitHooks, DataFileEntry, ManifestKind, PlannedFile, ResolvedSnapshot,
     SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest, SegmentFormatId, SendableBatchStream, Snapshot,
     SnapshotOp, TableHandle, TableHead, TableReader, TableSummary, TableWriter, Version,
-    WriteOptions, WriteStats, encode_manifest, encode_snapshot, ensure_phase0_write, new_file_id,
-    prefix_from_snapshot_path, snapshot_path,
+    WriteOptions, encode_snapshot, ensure_phase0_write, new_file_id, prefix_from_snapshot_path,
+    snapshot_path,
 };
-use ferrolap_types::BUCKET_SCHEME_V1;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::arrow::arrow_writer::ArrowWriter;
 
+use crate::ColumnarWriteConfig;
+use crate::budget::TxnShared;
 use crate::cache::SnapshotCache;
-use crate::faults::{FaultInjector, FaultPoint};
-use crate::objects::{get_object, put_create, read_manifest, read_snapshot};
-use crate::parquet_v0_writer_properties;
+use crate::faults::FaultInjector;
+use crate::objects::{LoadError, get_object, put_create, read_manifest, read_snapshot};
+use crate::segment::parquet_error;
+use crate::writer::{ColumnarWriter, WriterInit};
 
-const MAX_FILES: u32 = 10_000;
+/// Bound on tracked transaction write budgets (see [`FormatState::txn_shared`]).
+const MAX_TRACKED_TXNS: usize = 4096;
 
 /// Process-local unavailability bound to a published table-head identity.
 struct Unavailable {
@@ -46,6 +47,8 @@ pub(crate) struct FormatState {
     pub locks: TableLocks,
     unavailable: Mutex<HashMap<TableId, Unavailable>>,
     overlay: Mutex<Option<Arc<dyn CommitHooks>>>,
+    write_config: Mutex<ColumnarWriteConfig>,
+    txns: Mutex<HashMap<(TableId, TxnId), Arc<TxnShared>>>,
 }
 
 impl FormatState {
@@ -57,6 +60,8 @@ impl FormatState {
             locks: TableLocks::new(),
             unavailable: Mutex::new(HashMap::new()),
             overlay: Mutex::new(None),
+            write_config: Mutex::new(ColumnarWriteConfig::default()),
+            txns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -90,6 +95,44 @@ impl FormatState {
                 reason,
             },
         );
+    }
+
+    /// Shared write budget of `(table, txn)`, kept until the transaction's
+    /// commit attempt ([`Self::release_txn`]); an aborting writer returns only
+    /// its own segment slots. Past [`MAX_TRACKED_TXNS`] entries, entries without live
+    /// writers are dropped (a lost count only weakens the in-write
+    /// pre-check; the commit-time check is authoritative).
+    pub(crate) fn txn_shared(&self, table: TableId, txn: TxnId) -> Arc<TxnShared> {
+        let mut txns = self.txns.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shared) = txns.get(&(table, txn)) {
+            return Arc::clone(shared);
+        }
+        if txns.len() >= MAX_TRACKED_TXNS {
+            txns.retain(|_, shared| Arc::strong_count(shared) > 1);
+        }
+        Arc::clone(txns.entry((table, txn)).or_default())
+    }
+
+    /// Forget a transaction's write budget after its commit attempt.
+    pub(crate) fn release_txn(&self, table: TableId, txn: TxnId) {
+        self.txns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(table, txn));
+    }
+
+    pub(crate) fn set_write_config(&self, config: ColumnarWriteConfig) {
+        *self
+            .write_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = config;
+    }
+
+    pub(crate) fn write_config(&self) -> ColumnarWriteConfig {
+        *self
+            .write_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn set_overlay(&self, hooks: Arc<dyn CommitHooks>) {
@@ -220,7 +263,10 @@ impl ColumnarHandle {
         }
     }
 
-    async fn load_from_store(&self, head: &TableHead) -> Result<Arc<ResolvedSnapshot>> {
+    async fn load_from_store(
+        &self,
+        head: &TableHead,
+    ) -> std::result::Result<Arc<ResolvedSnapshot>, LoadError> {
         resolve_snapshot(self.store.as_ref(), self.table.id, head).await
     }
 
@@ -237,30 +283,14 @@ impl ColumnarHandle {
     }
 }
 
-pub(crate) fn is_recovery_error(error: &Error) -> bool {
-    let message = error.to_string();
-    error.kind() == &ErrorKind::Internal
-        && (message.contains("table is unavailable")
-            || message.contains("corrupt")
-            || message.contains("object missing")
-            || message.contains("identity mismatch"))
-}
-
-pub(crate) fn unavailable_error(error: Error) -> Error {
-    let message = error.to_string();
-    let reason = if message.contains("table is unavailable") {
-        message
-    } else {
-        format!("table is unavailable: {message}; not rolled back")
-    };
-    Error::internal(reason)
-}
-
+/// Load the Snapshot a head points at and every Manifest it lists.
+///
+/// Missing, corrupt, or mismatched objects are [`LoadError::Recovery`].
 pub(crate) async fn resolve_snapshot(
     store: &dyn ObjectStore,
     table: TableId,
     head: &TableHead,
-) -> Result<Arc<ResolvedSnapshot>> {
+) -> std::result::Result<Arc<ResolvedSnapshot>, LoadError> {
     let snapshot = read_snapshot(store, table, head.version, &head.snapshot_path).await?;
     let mut manifests = Vec::with_capacity(snapshot.manifests.len());
     for reference in &snapshot.manifests {
@@ -290,19 +320,16 @@ impl TableHandle for ColumnarHandle {
                     .insert(self.table.id, Arc::clone(&resolved));
                 Ok(resolved)
             }
-            Err(err) if is_recovery_error(&err) => {
+            Err(LoadError::Recovery { error, .. }) => {
                 if self.points_at_published_head(head).await {
-                    let err = unavailable_error(err);
                     self.state
-                        .mark_unavailable(self.table.id, head, err.to_string());
-                    Err(err)
-                } else {
-                    // Historical Snapshot / Manifest damage does not take the
-                    // live table offline (§5.6: only the published table head).
-                    Err(err)
+                        .mark_unavailable(self.table.id, head, error.to_string());
                 }
+                // Historical Snapshot / Manifest damage does not take the
+                // live table offline (§5.6: only the published table head).
+                Err(error)
             }
-            Err(err) => Err(err),
+            Err(LoadError::Other(error)) => Err(error),
         }
     }
 
@@ -337,25 +364,33 @@ impl TableHandle for ColumnarHandle {
                 "SchemaChanged: writer schema version differs from the table schema",
             ));
         }
-        if snapshot.snapshot.summary.num_files >= MAX_FILES {
+        let config = self.state.write_config();
+        // Small-file protection, first of three checks (§6.3 / S7).
+        if snapshot.snapshot.summary.num_files >= config.max_files_per_table {
             return Err(Error::new(
                 ErrorKind::ResourceExhausted,
-                "table file limit reached",
+                format!(
+                    "table file limit reached: {} files >= max_files_per_table {}; \
+                     enable Compaction or load in larger batches",
+                    snapshot.snapshot.summary.num_files, config.max_files_per_table
+                ),
             ));
         }
         let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
-        Ok(Box::new(ColumnarWriter {
-            table_id: self.table.id,
+        Ok(Box::new(ColumnarWriter::new(WriterInit {
+            shared: self.state.txn_shared(self.table.id, txn),
+            state: Arc::clone(&self.state),
+            table: self.table.clone(),
             schema: Arc::clone(&self.schema),
             store: Arc::clone(&self.store),
+            base_files: snapshot.snapshot.summary.num_files,
             head,
             prefix,
             txn,
             opts,
-            batches: Vec::new(),
-            memory_bytes: 0,
             faults: self.state.faults.clone(),
-        }))
+            config,
+        })?))
     }
 }
 
@@ -374,164 +409,6 @@ pub(crate) async fn read_published_head(meta: &dyn MetaStore, table: TableId) ->
             )
         })?;
     decode_table_head(&raw)
-}
-
-struct ColumnarWriter {
-    table_id: TableId,
-    schema: SchemaRef,
-    store: Arc<dyn ObjectStore>,
-    head: TableHead,
-    prefix: String,
-    txn: TxnId,
-    opts: WriteOptions,
-    batches: Vec<RecordBatch>,
-    memory_bytes: u64,
-    faults: FaultInjector,
-}
-
-impl ColumnarWriter {
-    fn check_deadline(&self) -> Result<()> {
-        if self
-            .opts
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            return Err(Error::new(
-                ErrorKind::Timeout,
-                "columnar write deadline exceeded",
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn write_parquet(schema: SchemaRef, batches: &[RecordBatch]) -> Result<(Vec<u8>, u32)> {
-    let mut buffer = Vec::new();
-    let mut writer =
-        ArrowWriter::try_new(&mut buffer, schema, Some(parquet_v0_writer_properties()))
-            .map_err(parquet_error)?;
-    for batch in batches {
-        writer.write(batch).map_err(parquet_error)?;
-    }
-    writer.close().map_err(parquet_error)?;
-    if buffer.len() < 8 {
-        return Err(Error::internal("wrote an undersized Parquet segment"));
-    }
-    let metadata_len = u32::from_le_bytes(
-        buffer[buffer.len() - 8..buffer.len() - 4]
-            .try_into()
-            .map_err(|_| Error::internal("Parquet footer length is unreadable"))?,
-    );
-    Ok((buffer, metadata_len.saturating_add(8)))
-}
-
-fn parquet_error(err: parquet::errors::ParquetError) -> Error {
-    Error::internal(format!("Parquet segment: {err}"))
-}
-
-#[async_trait]
-impl TableWriter for ColumnarWriter {
-    async fn write(&mut self, batch: RecordBatch) -> Result<()> {
-        self.check_deadline()?;
-        // Query results carry `ferrolap.logical_type` field metadata; only
-        // names, types and nullability must match the table schema.
-        let batch = ferrolap_storage_api::conform_write_batch(batch, &self.schema)?;
-        if batch.num_rows() > 0 {
-            let memory_bytes = self
-                .memory_bytes
-                .saturating_add(batch.get_array_memory_size() as u64);
-            if self
-                .opts
-                .memory_quota
-                .is_some_and(|quota| memory_bytes > quota)
-            {
-                return Err(Error::new(
-                    ErrorKind::ResourceExhausted,
-                    "columnar writer memory quota exceeded",
-                ));
-            }
-            self.memory_bytes = memory_bytes;
-            self.batches.push(batch);
-        }
-        Ok(())
-    }
-
-    async fn finish(self: Box<Self>) -> Result<PendingCommit> {
-        self.check_deadline()?;
-        let mut stats = WriteStats::default();
-        let mut manifests = Vec::new();
-        if !self.batches.is_empty() {
-            let data_id = new_file_id();
-            let path = format!("{}data/{data_id}.parquet", self.prefix);
-            let (payload, footer_size) = write_parquet(Arc::clone(&self.schema), &self.batches)?;
-            stats = WriteStats {
-                rows: self
-                    .batches
-                    .iter()
-                    .map(|batch| batch.num_rows() as u64)
-                    .sum(),
-                bytes: payload.len() as u64,
-                files: 1,
-            };
-            let file = DataFileEntry {
-                path: path.clone(),
-                format: SegmentFormatId::ParquetV0,
-                bucket_id: 0,
-                bucket_scheme_version: BUCKET_SCHEME_V1,
-                partition_id: None,
-                num_rows: stats.rows,
-                file_size: stats.bytes,
-                footer_size,
-                created_ms: create_age_timestamp_fallback(data_id).unwrap_or_default() as i64,
-                columns: Vec::new(),
-                sort_key: Vec::new(),
-                deletion_vector: None,
-            };
-            put_create(self.store.as_ref(), &path, payload).await?;
-            self.faults.check(FaultPoint::AfterDataFile)?;
-            let manifest_id = new_file_id();
-            let manifest = Manifest {
-                format_version: MANIFEST_FORMAT_VERSION,
-                manifest_id,
-                table_id: self.table_id,
-                schema_version: self.opts.expected_schema_version,
-                kind: ManifestKind::ColumnSegment,
-                created_by: ManifestOrigin::Commit { txn: self.txn },
-                files: vec![file],
-            };
-            let manifest_path = format!("{}manifest/{manifest_id}.json", self.prefix);
-            put_create(
-                self.store.as_ref(),
-                &manifest_path,
-                encode_manifest(&manifest)?,
-            )
-            .await?;
-            self.faults.check(FaultPoint::AfterManifest)?;
-            manifests.push(ManifestRef {
-                path: manifest_path,
-                kind: manifest.kind,
-                added_in_version: self.head.version,
-                num_files: stats.files,
-                num_rows: stats.rows,
-                bytes: stats.bytes,
-                buckets: vec![0],
-                column_ranges: Vec::new(),
-                columns: Vec::new(),
-            });
-        }
-        Ok(PendingCommit {
-            txn: self.txn,
-            base_version: self.head.version,
-            expected_schema_version: self.opts.expected_schema_version,
-            expected_data_epoch: self.head.data_epoch,
-            op: CommitOp::Append { manifests },
-            stats,
-        })
-    }
-
-    async fn abort(self: Box<Self>) -> Result<()> {
-        Ok(())
-    }
 }
 
 struct ColumnarReader {
@@ -644,10 +521,12 @@ impl TableReader for ColumnarReader {
             .unwrap_or(usize::MAX);
         let files = self.files(&req).cloned().collect::<Vec<_>>();
         let store = Arc::clone(&self.store);
+        let table_schema = Arc::clone(&self.schema);
         let batches: SendableBatchStream = Box::pin(
             stream::iter(files)
                 .then(move |file| {
                     let store = Arc::clone(&store);
+                    let schema = Arc::clone(&table_schema);
                     async move {
                         if file.format != SegmentFormatId::ParquetV0 {
                             return Err(Error::internal(format!(
@@ -662,14 +541,23 @@ impl TableReader for ColumnarReader {
                         .build()
                         .map_err(parquet_error)?;
                         let batches = reader
-                            .collect::<std::result::Result<Vec<_>, _>>()
-                            .map_err(|err| Error::internal(format!("Parquet segment: {err}")))?;
+                            .map(|batch| {
+                                let batch = batch.map_err(|err| {
+                                    Error::internal(format!("Parquet segment: {err}"))
+                                })?;
+                                // Drop segment field-id metadata: scans return
+                                // the table schema.
+                                RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec())
+                                    .map_err(|err| {
+                                        Error::internal(format!("Parquet segment: {err}"))
+                                    })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
                         Ok(stream::iter(batches.into_iter().map(Ok)))
                     }
                 })
                 .try_flatten(),
         );
-        let _ = &self.schema;
         Ok(Box::pin(stream::try_unfold(
             (batches, limit),
             move |(mut batches, remaining)| {
