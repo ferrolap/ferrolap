@@ -1698,6 +1698,8 @@ dependencies = [
  "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-meta-local",
+ "ferrolap-query",
+ "ferrolap-sql",
  "ferrolap-stats",
  "ferrolap-storage-api",
  "ferrolap-types",
@@ -1705,6 +1707,7 @@ dependencies = [
  "object_store",
  "parquet",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

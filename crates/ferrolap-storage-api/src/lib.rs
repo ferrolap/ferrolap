@@ -33,6 +33,7 @@ mod mem_lookup;
 mod phase0;
 mod predicate;
 mod prune;
+mod snapshot_cache;
 
 pub use backend::{
     MetaStoreKind, build_object_store, build_object_store_for, check_meta_object_store_pairing,
@@ -69,5 +70,6 @@ pub use predicate::{
 };
 
 pub use prune::{PruneResult, evaluate_predicate, prune_files};
+pub use snapshot_cache::{SnapshotCache, SnapshotCacheMetrics};
 
 pub use ferrolap_catalog::{CommitExtras, MetaExpect, MetaKey, MetaOp, MetaWrite};

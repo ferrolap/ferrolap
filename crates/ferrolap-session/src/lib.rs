@@ -37,6 +37,9 @@ use ferrolap_storage_api::{
     CommitOp, CommitOutcome, Committer, DdlExecutor, DdlOutcome, MemCommitter, MemEngine,
     PendingCommit, decode_table_head,
 };
+
+/// Snapshot cache sized by `[storage.cache]` (storage design §7).
+pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
 use ferrolap_types::attach_logical_type_metadata;
 use object_store::{ObjectStore, memory::InMemory};
 use sqlparser::ast::{
@@ -85,6 +88,10 @@ pub struct Engine {
     cleanup: cleanup::Cleanup,
     background: background::Background,
     accounts: auth::Accounts,
+    /// Process snapshot cache sized by `[storage.cache] snapshot_cache_entries`.
+    /// The default memory backend does not insert into it; the Q7 columnar
+    /// path shares this instance via `ColumnarFormat::with_snapshot_cache`.
+    snapshot_cache: Arc<SnapshotCache>,
 }
 
 impl Drop for Engine {
@@ -224,10 +231,18 @@ impl Engine {
         }
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
         let memory_limit_percent = config.query.memory_limit_percent()?;
+        let metadata_cache = config.storage.cache.metadata_cache_bytes()?;
         let accounts = auth::Accounts::from_config(&config.auth.users)?;
+        let snapshot_cache = Arc::new(SnapshotCache::new(
+            config.storage.cache.snapshot_cache_entries,
+        ));
         Ok(Self {
             accounts,
-            executor: DataFusionExecutor::with_memory_percent(memory_limit_percent),
+            snapshot_cache,
+            executor: DataFusionExecutor::with_memory_percent_and_metadata_cache(
+                memory_limit_percent,
+                metadata_cache,
+            ),
             catalog: MetaCatalogStore::new(metadata.clone()),
             format: MemEngine::column(objects.clone(), metadata.clone()),
             committer: MemCommitter::new(metadata.clone(), objects.clone()),
@@ -291,6 +306,21 @@ impl Engine {
     /// Return the configured query executor's name.
     pub fn executor_name(&self) -> &'static str {
         self.executor.name()
+    }
+
+    /// Process snapshot cache sized by `[storage.cache] snapshot_cache_entries`.
+    ///
+    /// The Q7 columnar path must pass this to
+    /// `ColumnarFormat::with_snapshot_cache` so the running engine and the
+    /// format share capacity and hit / miss counters. `Engine::open()` keeps
+    /// the memory backend; this cache is then empty until that switch.
+    pub fn snapshot_cache(&self) -> Arc<SnapshotCache> {
+        Arc::clone(&self.snapshot_cache)
+    }
+
+    /// Snapshot cache hit / miss counters and capacity (storage design §7).
+    pub fn snapshot_cache_metrics(&self) -> SnapshotCacheMetrics {
+        self.snapshot_cache.metrics()
     }
 
     /// Return the configured concurrency limit, queue timeout, and execution timeout, in that order.

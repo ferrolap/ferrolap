@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, UNIX_EPOCH};
 
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -10,24 +9,22 @@ use async_trait::async_trait;
 use ferrolap_catalog::{MetaStore, TableMeta};
 use ferrolap_common::{Error, ErrorKind, Result, TableId, TxnId};
 use ferrolap_storage_api::{
-    CommitHooks, DataFileEntry, ManifestKind, PlannedFile, ResolvedSnapshot,
-    SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest, SegmentFormatId, SendableBatchStream, Snapshot,
-    SnapshotOp, TableHandle, TableHead, TableReader, TableSummary, TableWriter, Version,
-    WriteOptions, encode_snapshot, ensure_phase0_write, new_file_id, prefix_from_snapshot_path,
-    snapshot_path,
+    CommitHooks, ResolvedSnapshot, SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest, SegmentFormatId,
+    SendableBatchStream, Snapshot, SnapshotOp, TableHandle, TableHead, TableReader, TableSummary,
+    TableWriter, Version, WriteOptions, encode_snapshot, ensure_phase0_write, new_file_id,
+    prefix_from_snapshot_path, snapshot_path,
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
-use object_store::path::Path;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::ColumnarWriteConfig;
 use crate::budget::TxnShared;
-use crate::cache::SnapshotCache;
 use crate::faults::FaultInjector;
 use crate::objects::{LoadError, get_object, put_create, read_manifest, read_snapshot};
 use crate::segment::parquet_error;
 use crate::writer::{ColumnarWriter, WriterInit};
+use ferrolap_storage_api::SnapshotCache;
 
 /// Bound on tracked transaction write budgets (see [`FormatState::txn_shared`]).
 const MAX_TRACKED_TXNS: usize = 4096;
@@ -53,9 +50,16 @@ pub(crate) struct FormatState {
 
 impl FormatState {
     pub(crate) fn new(meta: Option<Arc<dyn MetaStore>>, cache_entries: usize) -> Arc<Self> {
+        Self::with_cache(meta, Arc::new(SnapshotCache::new(cache_entries)))
+    }
+
+    pub(crate) fn with_cache(
+        meta: Option<Arc<dyn MetaStore>>,
+        cache: Arc<SnapshotCache>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             meta: Mutex::new(meta),
-            cache: Arc::new(SnapshotCache::new(cache_entries)),
+            cache,
             faults: FaultInjector::new(),
             locks: TableLocks::new(),
             unavailable: Mutex::new(HashMap::new()),
@@ -418,84 +422,9 @@ struct ColumnarReader {
     bound: Arc<ResolvedSnapshot>,
 }
 
-impl ColumnarReader {
-    fn files<'a>(&'a self, req: &'a ScanRequest) -> impl Iterator<Item = &'a DataFileEntry> {
-        self.bound
-            .manifests
-            .iter()
-            .filter(|manifest| manifest.kind == ManifestKind::ColumnSegment)
-            .flat_map(|manifest| &manifest.files)
-            .filter(|file| {
-                req.buckets
-                    .as_ref()
-                    .is_none_or(|buckets| buckets.contains(&file.bucket_id))
-            })
-    }
-}
-
 impl TableReader for ColumnarReader {
     fn plan(&self, req: &ScanRequest) -> Result<ScanPlan> {
-        let files: Vec<_> = self.files(req).collect();
-        let before = self
-            .bound
-            .manifests
-            .iter()
-            .filter(|manifest| manifest.kind == ManifestKind::ColumnSegment);
-        let manifests_before = before.clone().count() as u32;
-        let manifests_after = before
-            .clone()
-            .filter(|manifest| {
-                manifest.files.iter().any(|file| {
-                    req.buckets
-                        .as_ref()
-                        .is_none_or(|buckets| buckets.contains(&file.bucket_id))
-                })
-            })
-            .count() as u32;
-        let all_files = before.flat_map(|manifest| &manifest.files);
-        let bytes: u64 = files.iter().map(|file| file.file_size).sum();
-        let pruning = ferrolap_storage_api::PruningMetrics {
-            manifests_before,
-            manifests_after,
-            files_before: all_files.clone().count() as u32,
-            files_after: files.len() as u32,
-            bytes_before: all_files.map(|file| file.file_size).sum(),
-            bytes_after: bytes,
-        };
-        let count = files.len().min(req.target_partitions.max(1));
-        let mut file_groups = vec![Vec::new(); count.max(1)];
-        if count == 0 {
-            file_groups.clear();
-        }
-        for (index, file) in files.iter().enumerate() {
-            let last_modified = UNIX_EPOCH + Duration::from_millis(file.created_ms.max(0) as u64);
-            file_groups[index % count.max(1)].push(PlannedFile {
-                path: Path::from(file.path.as_str()),
-                size: file.file_size,
-                last_modified,
-                footer_size_hint: file.footer_size as usize,
-                bucket_id: file.bucket_id,
-                stats: ferrolap_storage_api::FileColumnStats {
-                    num_rows: file.num_rows,
-                    columns: file.columns.clone(),
-                },
-                row_groups: None,
-            });
-        }
-        Ok(ScanPlan {
-            file_groups,
-            pushdown: vec![ferrolap_storage_api::PushdownKind::Unsupported; req.predicates.len()],
-            pruning,
-            statistics: ferrolap_storage_api::TableScanStats {
-                est_rows: ferrolap_storage_api::Precision::Exact(
-                    files.iter().map(|file| file.num_rows).sum(),
-                ),
-                bytes: ferrolap_storage_api::Precision::Exact(bytes),
-                columns: Vec::new(),
-            },
-            output_order: None,
-            agg_result: None,
-        })
+        Ok(crate::prune::plan_scan(&self.table, &self.bound, req)?.plan)
     }
 
     fn scan(&self, req: ScanRequest) -> Result<SendableBatchStream> {
@@ -519,7 +448,7 @@ impl TableReader for ColumnarReader {
             .limit
             .filter(|_| req.predicates.is_empty())
             .unwrap_or(usize::MAX);
-        let files = self.files(&req).cloned().collect::<Vec<_>>();
+        let files = crate::prune::plan_scan(&self.table, &self.bound, &req)?.files;
         let store = Arc::clone(&self.store);
         let table_schema = Arc::clone(&self.schema);
         let batches: SendableBatchStream = Box::pin(

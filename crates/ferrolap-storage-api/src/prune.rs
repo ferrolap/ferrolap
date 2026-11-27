@@ -179,10 +179,17 @@ fn compare_column(stats: &ColumnStats, num_rows: u64, op: CmpOp, value: &StatVal
     if stats.null_count == num_rows {
         return Truth::NULL;
     }
-    let (Precision::Exact(min), Precision::Exact(max)) =
-        (stats.min_precision(), stats.max_precision())
-    else {
-        return Truth::UNKNOWN;
+    // Inexact bounds (C4: `Utf8` of 61 bytes or more, possibly truncated) are
+    // still valid bounds: a truncated min is <= the true min and a rounded-up
+    // max is >= the true max. They can show that no row satisfies the
+    // comparison, but never that every row does.
+    let (min, max, exact) = match (stats.min_precision(), stats.max_precision()) {
+        (Precision::Exact(min), Precision::Exact(max)) => (min, max, true),
+        (
+            Precision::Exact(min) | Precision::Inexact(min),
+            Precision::Exact(max) | Precision::Inexact(max),
+        ) => (min, max, false),
+        _ => return Truth::UNKNOWN,
     };
     if !matches!(
         compare_values(min, max),
@@ -201,6 +208,13 @@ fn compare_column(stats: &ColumnStats, num_rows: u64, op: CmpOp, value: &StatVal
         CmpOp::LtEq => (min != Greater, max == Greater),
         CmpOp::Gt => (max == Greater, min != Greater),
         CmpOp::GtEq => (max != Less, min == Less),
+    };
+    let (can_true, can_false) = if exact {
+        (can_true, can_false)
+    } else {
+        // `min == max == value` on inexact bounds does not mean every row
+        // equals `value`.
+        (can_true || op == CmpOp::NotEq, true)
     };
     Truth::new(can_true, can_false, stats.null_count > 0)
 }
@@ -596,6 +610,58 @@ mod tests {
             evaluate_predicate(&comparison(CmpOp::Eq, Utf8("abc".into())), &[exact], ROWS),
             PruneResult::Prune
         );
+    }
+
+    #[test]
+    fn inexact_utf8_bounds_prune_but_never_prove_a_match() {
+        use StatValue::Utf8;
+
+        // C4: 61+ byte Utf8 bounds are possibly truncated (inexact). A file
+        // whose bounds lie wholly on one side of the operand is still pruned.
+        let low = Utf8("m".repeat(61));
+        let high = Utf8(format!("{}n", "m".repeat(60)));
+        let inexact = [stats(low.clone(), high.clone(), 0)];
+        assert!(matches!(inexact[0].min_precision(), Precision::Inexact(_)));
+        for (predicate, expected) in [
+            (comparison(CmpOp::Eq, Utf8("a".into())), PruneResult::Prune),
+            (comparison(CmpOp::Eq, Utf8("z".into())), PruneResult::Prune),
+            (comparison(CmpOp::Lt, Utf8("m".into())), PruneResult::Prune),
+            (comparison(CmpOp::Gt, Utf8("n".into())), PruneResult::Prune),
+            (
+                between(Utf8("a".into()), Utf8("b".into())),
+                PruneResult::Prune,
+            ),
+            (comparison(CmpOp::Eq, low.clone()), PruneResult::Keep),
+            (comparison(CmpOp::Gt, Utf8("m".into())), PruneResult::Keep),
+        ] {
+            assert_eq!(
+                evaluate_predicate(&predicate, &inexact, ROWS),
+                expected,
+                "{predicate:?}"
+            );
+        }
+        // Negative: inexact bounds never prove that every row matches, so a
+        // negated comparison and `!=` keep the file where exact bounds prune.
+        let same = Utf8("q".repeat(64));
+        let inexact_singleton = [singleton(same.clone(), 0)];
+        let short = Utf8("q".repeat(60));
+        let exact_singleton = [singleton(short.clone(), 0)];
+        for (columns, value, expected) in [
+            (&inexact_singleton, same, PruneResult::Keep),
+            (&exact_singleton, short, PruneResult::Prune),
+        ] {
+            let eq = comparison(CmpOp::Eq, value.clone());
+            for predicate in [
+                ScanPredicate::Not(Box::new(eq)),
+                comparison(CmpOp::NotEq, value),
+            ] {
+                assert_eq!(
+                    evaluate_predicate(&predicate, columns.as_slice(), ROWS),
+                    expected,
+                    "{predicate:?}"
+                );
+            }
+        }
     }
 
     #[test]

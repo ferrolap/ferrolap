@@ -8,7 +8,9 @@ use datafusion::catalog::{CatalogProvider, Session, TableProvider};
 use datafusion::common::{Column, DataFusionError, Result as DfResult};
 use datafusion::datasource::ViewTable;
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableType};
+use datafusion::logical_expr::{
+    Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
@@ -21,11 +23,13 @@ use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
     ResolvedSnapshot, ScanRequest, SnapshotSet, TableHandle, decode_table_head,
 };
-use ferrolap_types::{align_batch_to_schema, field_with_logical_type};
+use ferrolap_types::{LogicalType, align_batch_to_schema, field_with_logical_type};
 use futures::TryStreamExt;
 
 use sqlparser::ast::{ObjectName, Query, Statement};
 
+use super::pushdown::ScanColumns;
+use super::scan_exec::StorageScanExec;
 use super::{QueryCatalog, identifiers, mysql_functions, query_error};
 
 pub(super) type Schemas = BTreeMap<(String, String), SchemaRef>;
@@ -314,6 +318,7 @@ pub(super) fn table_schema(table: &TableMeta) -> SchemaRef {
 struct SnapshotTable {
     schema: SchemaRef,
     columns: Vec<ColumnId>,
+    types: Vec<LogicalType>,
     handle: Arc<dyn TableHandle>,
     snapshot: Arc<ResolvedSnapshot>,
 }
@@ -327,8 +332,23 @@ impl SnapshotTable {
         Self {
             schema: table_schema(table),
             columns: table.columns.iter().map(|column| column.id).collect(),
+            types: table
+                .columns
+                .iter()
+                .map(|column| column.logical_type.clone())
+                .collect(),
             handle,
             snapshot,
+        }
+    }
+}
+
+impl SnapshotTable {
+    fn scan_columns(&self) -> ScanColumns<'_> {
+        ScanColumns {
+            schema: &self.schema,
+            ids: &self.columns,
+            types: &self.types,
         }
     }
 }
@@ -351,38 +371,75 @@ impl TableProvider for SnapshotTable {
         TableType::Base
     }
 
+    /// Storage pruning is conservative (§9.3 S2): every convertible filter
+    /// is `Inexact`, so DataFusion keeps the exact filter above the scan.
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DfResult<Vec<TableProviderFilterPushDown>> {
+        let columns = self.scan_columns();
+        Ok(filters
+            .iter()
+            .map(|filter| {
+                if columns.convert_filter(filter).is_some() {
+                    TableProviderFilterPushDown::Inexact
+                } else {
+                    TableProviderFilterPushDown::Unsupported
+                }
+            })
+            .collect())
+    }
+
     async fn scan(
         &self,
         _state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let schema = match projection {
             Some(indices) => Arc::new(self.schema.project(indices)?),
             None => self.schema.clone(),
         };
+        let columns = self.scan_columns();
+        let predicates: Vec<_> = filters
+            .iter()
+            .filter_map(|filter| columns.convert_filter(filter))
+            .collect();
+        let request = ScanRequest {
+            projection: projection
+                .map(|indices| indices.iter().map(|&index| self.columns[index]).collect()),
+            predicates,
+            // With residual filters the storage limit only reaches the
+            // reader, which ignores it (O9); DataFusion applies the limit.
+            limit,
+            buckets: None,
+            target_partitions: 1,
+        };
+        let plan = self
+            .handle
+            .reader(self.snapshot.clone())
+            .and_then(|reader| reader.plan(&request))
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
         let partition = SnapshotPartition {
             schema: schema.clone(),
             handle: self.handle.clone(),
             snapshot: self.snapshot.clone(),
-            request: ScanRequest {
-                projection: projection
-                    .map(|indices| indices.iter().map(|&index| self.columns[index]).collect()),
-                predicates: Vec::new(),
-                limit,
-                buckets: None,
-                target_partitions: 1,
-            },
+            request,
         };
-        Ok(Arc::new(StreamingTableExec::try_new(
+        let input = Arc::new(StreamingTableExec::try_new(
             schema,
             vec![Arc::new(partition)],
             None,
             None,
             false,
             limit,
-        )?))
+        )?);
+        Ok(Arc::new(StorageScanExec::new(
+            input,
+            plan.pruning,
+            plan.pushdown,
+        )))
     }
 }
 

@@ -338,6 +338,43 @@ mod golden {
                 14,
                 5,
             ),
+            // Finite FLOAT values that round when stored as f32: the f32
+            // value is widened exactly, so it differs from the DOUBLE literal.
+            (
+                "float 0.1 (f32 0x3DCCCCCD)",
+                vec![
+                    f32_bits(0x3dcc_cccd),
+                    V::Float64(f64::from(f32::from_bits(0x3dcc_cccd))),
+                ],
+                le64(0x3fb9_9999_a000_0000),
+                0x04d6_e1f5_7028_eedd,
+                13,
+                1,
+            ),
+            (
+                "double 0.1",
+                vec![V::Float64(0.1)],
+                le64(0x3fb9_9999_9999_999a),
+                0x7128_78d2_c997_8716,
+                6,
+                5,
+            ),
+            (
+                "float 16777217 rounds to 16777216 (f32 0x4B800000)",
+                vec![f32_bits(0x4b80_0000), V::Float64(16_777_216.0)],
+                le64(0x4170_0000_0000_0000),
+                0xe674_a57e_dc5a_e3e4,
+                4,
+                4,
+            ),
+            (
+                "float -0.001 (f32 0xBA83126F)",
+                vec![f32_bits(0xba83_126f)],
+                le64(0xbf50_624d_e000_0000),
+                0xb878_1411_3604_39f9,
+                9,
+                5,
+            ),
             (
                 "double ±0",
                 vec![
@@ -515,6 +552,37 @@ mod golden {
         );
         assert_eq!(bucket_id(BUCKET_SCHEME_V1, &swapped, 16).unwrap(), 2);
         assert_eq!(bucket_id(BUCKET_SCHEME_V1, &swapped, 7).unwrap(), 1);
+    }
+
+    #[test]
+    fn arrow_decimals_of_different_declared_scales_have_fixed_buckets() {
+        // 1.50 as DECIMAL(10,2) is unscaled 150; 1.5 as DECIMAL(10,1) is 15.
+        // V1 does not normalise the scale, so the buckets differ.
+        let cases: [(ArrayRef, u32, u32); 2] = [
+            (
+                Arc::new(
+                    Decimal128Array::from(vec![150])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+                9,
+                1,
+            ),
+            (
+                Arc::new(
+                    Decimal128Array::from(vec![15])
+                        .with_precision_and_scale(10, 1)
+                        .unwrap(),
+                ),
+                0,
+                6,
+            ),
+        ];
+        for (array, b16, b7) in cases {
+            let value = bucket_value_at(array.as_ref(), 0).unwrap();
+            assert_eq!(bucket_id(BUCKET_SCHEME_V1, &[value], 16).unwrap(), b16);
+            assert_eq!(bucket_id(BUCKET_SCHEME_V1, &[value], 7).unwrap(), b7);
+        }
     }
 
     #[test]
