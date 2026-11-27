@@ -16,6 +16,7 @@ use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -240,7 +241,9 @@ impl ObjectStore for DurableLocalFileSystem {
     }
 
     fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        pipe_stream(Arc::clone(&self.fence), self.inner.list(prefix))
+        let inner = self.inner.clone();
+        let prefix = prefix.cloned();
+        pipe_stream(Arc::clone(&self.fence), move || inner.list(prefix.as_ref()))
     }
 
     fn list_with_offset(
@@ -248,10 +251,12 @@ impl ObjectStore for DurableLocalFileSystem {
         prefix: Option<&StorePath>,
         offset: &StorePath,
     ) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        pipe_stream(
-            Arc::clone(&self.fence),
-            self.inner.list_with_offset(prefix, offset),
-        )
+        let inner = self.inner.clone();
+        let prefix = prefix.cloned();
+        let offset = offset.clone();
+        pipe_stream(Arc::clone(&self.fence), move || {
+            inner.list_with_offset(prefix.as_ref(), &offset)
+        })
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
@@ -304,16 +309,22 @@ fn io_error(err: io::Error) -> ObjError {
 async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> ObjResult<T> + Send + 'static,
 ) -> ObjResult<T> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle
-            .spawn_blocking(work)
-            .await
-            .map_err(|err| ObjError::Generic {
-                store: STORE_NAME,
-                source: Box::new(err),
-            })?,
-        Err(_) => work(),
+    // 持有栅栏的工作走独立线程，不占用调用方运行时的阻塞线程池，
+    // 避免同步 close 与池内任务互相等待。
+    if tokio::runtime::Handle::try_current().is_err() {
+        return work();
     }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    thread::Builder::new()
+        .name("ferrolap-local-store".to_owned())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .map_err(io_error)?;
+    rx.await.map_err(|_| ObjError::Generic {
+        store: STORE_NAME,
+        source: Box::new(io::Error::other("local store worker dropped")),
+    })?
 }
 
 async fn run_blocking_guarded<T: Send + 'static>(
@@ -795,5 +806,59 @@ impl Drop for DurableUpload {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod staged_path_tests {
+    use super::StagedPath;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn staging_file(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ferrolap-staged-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::write(&path, b"payload").unwrap();
+        path
+    }
+
+    fn drop_unstarted_work(path: PathBuf) {
+        // 模拟 complete / abort 在提交后台任务前就把守卫放进闭包，
+        // 任务尚未开始就被丢弃时，未发布的暂存文件仍会被删除。
+        let work = {
+            let mut staged = StagedPath(Some(path));
+            move || {
+                let _ = staged.take();
+                Ok::<(), ()>(())
+            }
+        };
+        drop(work);
+    }
+
+    #[test]
+    fn dropping_an_unstarted_complete_closure_deletes_the_staging_file() {
+        let path = staging_file("complete");
+        drop_unstarted_work(path.clone());
+        assert!(
+            !path.exists(),
+            "unstarted complete must delete the staging file"
+        );
+    }
+
+    #[test]
+    fn dropping_an_unstarted_abort_closure_deletes_the_staging_file() {
+        let path = staging_file("abort");
+        drop_unstarted_work(path.clone());
+        assert!(
+            !path.exists(),
+            "unstarted abort must delete the staging file"
+        );
     }
 }

@@ -731,3 +731,69 @@ async fn kill_mid_write_leaves_no_visible_target() {
         "list must not show the target or #<n> temporary files, got {listed:?}"
     );
 }
+
+#[test]
+fn close_completes_when_caller_blocking_pool_is_saturated() {
+    maybe_run_kill_helper();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = ScratchDir::new("mp-close-sat");
+        let store = DurableLocalFileSystem::open(dir.path()).unwrap();
+        let path = ObjectPath::from("mp.bin");
+        let entered = Arc::new(Mutex::new(false));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_flag = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        store.set_pre_commit_hook(Some(Arc::new(move || {
+            *entered_flag.lock().unwrap() = true;
+            release_hook.wait();
+        })));
+
+        let (block_tx, block_rx) = tokio::sync::oneshot::channel::<()>();
+        let parked = tokio::task::spawn_blocking(move || {
+            let _ = block_rx.blocking_recv();
+        });
+        // 让唯一的阻塞线程先被占用。
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut upload = store.put_multipart(&path).await.unwrap();
+        upload
+            .put_part(PutPayload::from_static(b"payload"))
+            .await
+            .unwrap();
+        let complete = tokio::spawn(async move { upload.complete().await });
+        let started = SystemTime::now();
+        loop {
+            if *entered.lock().unwrap() {
+                break;
+            }
+            assert!(
+                started.elapsed().unwrap() < Duration::from_secs(10),
+                "complete did not reach the hook while the caller blocking pool was full"
+            );
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let closer_store = store.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            closer_store.close();
+            let _ = done_tx.send(());
+        });
+        let mut release = BarrierRelease::new(release);
+        release.release();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("close must finish even if the caller blocking pool is saturated");
+        closer.join().unwrap();
+        complete.await.unwrap().expect("complete should finish");
+        let _ = block_tx.send(());
+        parked.await.unwrap();
+    });
+}

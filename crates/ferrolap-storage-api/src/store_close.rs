@@ -241,7 +241,9 @@ impl ObjectStore for FencedObjectStore {
     }
 
     fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        pipe_stream(Arc::clone(&self.fence), self.inner.list(prefix))
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.cloned();
+        pipe_stream(Arc::clone(&self.fence), move || inner.list(prefix.as_ref()))
     }
 
     fn list_with_offset(
@@ -249,10 +251,12 @@ impl ObjectStore for FencedObjectStore {
         prefix: Option<&StorePath>,
         offset: &StorePath,
     ) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        pipe_stream(
-            Arc::clone(&self.fence),
-            self.inner.list_with_offset(prefix, offset),
-        )
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.cloned();
+        let offset = offset.clone();
+        pipe_stream(Arc::clone(&self.fence), move || {
+            inner.list_with_offset(prefix.as_ref(), &offset)
+        })
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
@@ -484,21 +488,25 @@ async fn pump_stream<T: Send + 'static>(
     }
 }
 
-pub(crate) fn pipe_stream<T: Send + 'static>(
+pub(crate) fn pipe_stream<T, F>(
     fence: Arc<CloseFence>,
-    inner: BoxStream<'static, ObjResult<T>>,
-) -> BoxStream<'static, ObjResult<T>> {
+    make_inner: F,
+) -> BoxStream<'static, ObjResult<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> BoxStream<'static, ObjResult<T>> + Send + 'static,
+{
     Box::pin(PipedStream {
         fence: Some(fence),
-        inner: Some(inner),
+        make_inner: Some(Box::new(make_inner)),
         pipe: None,
     })
 }
 
-/// 首次轮询时才启动工作线程，逐项交付，保留错误前已产生的条目。
+/// 首次轮询时才准入并构造底层流，逐项交付，保留错误前已产生的条目。
 struct PipedStream<T> {
     fence: Option<Arc<CloseFence>>,
-    inner: Option<BoxStream<'static, ObjResult<T>>>,
+    make_inner: Option<Box<dyn FnOnce() -> BoxStream<'static, ObjResult<T>> + Send>>,
     pipe: Option<StreamPipe<T>>,
 }
 
@@ -509,7 +517,7 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
         let this = self.get_mut();
         if this.pipe.is_none() {
             let fence = this.fence.take().expect("piped stream starts once");
-            let inner = this.inner.take().expect("piped stream starts once");
+            let make_inner = this.make_inner.take().expect("piped stream starts once");
             let (tx, rx) = tokio::sync::mpsc::channel(STREAM_PIPE_CAPACITY);
             let (term_tx, term_rx) = tokio::sync::oneshot::channel();
             this.pipe = Some(StreamPipe {
@@ -530,6 +538,7 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
                             let _guard = guard;
                             match current_thread_runtime() {
                                 Ok(runtime) => {
+                                    let inner = make_inner();
                                     runtime.block_on(pump_stream(inner, tx, term_tx, &fence));
                                     drop(runtime);
                                 }
@@ -1194,6 +1203,7 @@ mod tests {
     struct CountingStore {
         inner: Arc<InMemory>,
         produced: Arc<std::sync::atomic::AtomicUsize>,
+        list_starts: Arc<std::sync::atomic::AtomicUsize>,
         chunks: usize,
     }
 
@@ -1250,9 +1260,28 @@ mod tests {
         }
 
         fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
+            self.list_starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let produced = Arc::clone(&self.produced);
             self.inner
                 .list(prefix)
+                .map(move |item| {
+                    produced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    item
+                })
+                .boxed()
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&StorePath>,
+            offset: &StorePath,
+        ) -> BoxStream<'static, ObjResult<ObjectMeta>> {
+            self.list_starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let produced = Arc::clone(&self.produced);
+            self.inner
+                .list_with_offset(prefix, offset)
                 .map(move |item| {
                     produced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     item
@@ -1319,6 +1348,7 @@ mod tests {
         let binding = bind_object_store(Arc::new(CountingStore {
             inner,
             produced: Arc::clone(&produced),
+            list_starts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             chunks: STREAM_PIPE_CAPACITY + 16,
         }));
         let got = binding.store.get(&Path::from("a")).await.unwrap();
@@ -1326,24 +1356,24 @@ mod tests {
         close_returns_promptly(Arc::clone(&binding.close));
         let mut stream = got.into_stream();
         let mut ok = 0;
-        let mut saw_closed = false;
+        let mut closed = 0;
         while let Some(item) = stream.next().await {
             match item {
                 Ok(_) => {
-                    assert!(!saw_closed, "no items after the closed error");
+                    assert_eq!(closed, 0, "no items after the closed error");
                     ok += 1;
                 }
                 Err(err) => {
                     assert!(err.to_string().contains("closed"), "{err}");
-                    saw_closed = true;
+                    closed += 1;
                 }
             }
         }
-        assert!(ok > 0, "buffered items should be delivered first");
-        assert!(
-            saw_closed,
-            "consumer must see a closed error, not a clean end"
+        assert_eq!(
+            ok, STREAM_PIPE_CAPACITY,
+            "all buffered body chunks delivered"
         );
+        assert_eq!(closed, 1, "consumer must see exactly one closed error");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1359,6 +1389,7 @@ mod tests {
         let binding = bind_object_store(Arc::new(CountingStore {
             inner,
             produced: Arc::clone(&produced),
+            list_starts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             chunks: 0,
         }));
         let store = Arc::clone(&binding.store);
@@ -1378,7 +1409,7 @@ mod tests {
         started_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("list started");
-        wait_until_produced(&produced, STREAM_PIPE_CAPACITY + 1);
+        wait_until_produced(&produced, STREAM_PIPE_CAPACITY + 2);
         close_returns_promptly(Arc::clone(&binding.close));
         let _ = go_tx.send(());
         let items = tokio::time::timeout(Duration::from_secs(2), reader)
@@ -1386,23 +1417,62 @@ mod tests {
             .expect("list consumer is not stuck")
             .expect("list task");
         let mut ok = 0;
-        let mut saw_closed = false;
+        let mut closed = 0;
         for item in items {
             match item.expect("list yields an item or a closed error") {
                 Ok(_) => {
-                    assert!(!saw_closed, "no items after the closed error");
+                    assert_eq!(closed, 0, "no items after the closed error");
                     ok += 1;
                 }
                 Err(err) => {
                     assert!(err.to_string().contains("closed"), "{err}");
-                    saw_closed = true;
+                    closed += 1;
                 }
             }
         }
-        assert!(ok > 0, "buffered list entries should be delivered first");
-        assert!(
-            saw_closed,
-            "list consumer must see a closed error, not a clean end"
+        assert_eq!(
+            ok,
+            STREAM_PIPE_CAPACITY + 1,
+            "first item plus all buffered list entries delivered"
+        );
+        assert_eq!(closed, 1, "list consumer must see exactly one closed error");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_after_close_does_not_construct_the_inner_stream() {
+        let list_starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = Arc::new(InMemory::new());
+        inner.put(&Path::from("a"), "x".into()).await.unwrap();
+        let binding = bind_object_store(Arc::new(CountingStore {
+            inner,
+            produced: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            list_starts: Arc::clone(&list_starts),
+            chunks: 0,
+        }));
+        binding.close.close();
+        let mut list = binding.store.list(None);
+        let err = list
+            .next()
+            .await
+            .expect("closed list yields an error item")
+            .unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
+        assert_eq!(
+            list_starts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "inner list must not be constructed after close"
+        );
+        let mut offset = binding.store.list_with_offset(None, &Path::from("a"));
+        let err = offset
+            .next()
+            .await
+            .expect("closed list_with_offset yields an error item")
+            .unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
+        assert_eq!(
+            list_starts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "inner list_with_offset must not be constructed after close"
         );
     }
 
