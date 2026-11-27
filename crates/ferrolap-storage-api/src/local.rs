@@ -974,10 +974,10 @@ impl Drop for DurableUpload {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(mut src) = src {
-            if src.keep_open.is_none() {
-                if let Ok(file) = self.state.file.lock() {
-                    src.keep_open = file.try_clone().ok();
-                }
+            if src.keep_open.is_none()
+                && let Ok(file) = self.state.file.lock()
+            {
+                src.keep_open = file.try_clone().ok();
             }
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
@@ -1050,6 +1050,8 @@ mod staged_path_tests {
         );
     }
 
+    // 身份核验依赖设备号与 inode，仅在 Unix 上可验证同路径复用后不误删。
+    #[cfg(unix)]
     #[test]
     fn late_drop_does_not_delete_reused_staging_path() {
         let path = staging_file("reuse");
