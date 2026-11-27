@@ -20,11 +20,11 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::ColumnarWriteConfig;
 use crate::budget::TxnShared;
-use crate::cache::SnapshotCache;
 use crate::faults::FaultInjector;
 use crate::objects::{LoadError, get_object, put_create, read_manifest, read_snapshot};
 use crate::segment::parquet_error;
 use crate::writer::{ColumnarWriter, WriterInit};
+use ferrolap_storage_api::SnapshotCache;
 
 /// Bound on tracked transaction write budgets (see [`FormatState::txn_shared`]).
 const MAX_TRACKED_TXNS: usize = 4096;
@@ -50,9 +50,16 @@ pub(crate) struct FormatState {
 
 impl FormatState {
     pub(crate) fn new(meta: Option<Arc<dyn MetaStore>>, cache_entries: usize) -> Arc<Self> {
+        Self::with_cache(meta, Arc::new(SnapshotCache::new(cache_entries)))
+    }
+
+    pub(crate) fn with_cache(
+        meta: Option<Arc<dyn MetaStore>>,
+        cache: Arc<SnapshotCache>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             meta: Mutex::new(meta),
-            cache: Arc::new(SnapshotCache::new(cache_entries)),
+            cache,
             faults: FaultInjector::new(),
             locks: TableLocks::new(),
             unavailable: Mutex::new(HashMap::new()),

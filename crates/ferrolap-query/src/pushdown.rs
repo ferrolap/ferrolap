@@ -380,6 +380,14 @@ mod tests {
             })
         );
         assert_eq!(
+            convert(col("s").eq(lit(ScalarValue::Utf8View(Some("x".into()))))),
+            Some(compare(6, CmpOp::Eq, StatValue::Utf8("x".into())))
+        );
+        assert_eq!(
+            convert(col("s").eq(lit(ScalarValue::LargeUtf8(Some("x".into()))))),
+            Some(compare(6, CmpOp::Eq, StatValue::Utf8("x".into())))
+        );
+        assert_eq!(
             convert(col("v").eq(lit(ScalarValue::Binary(Some(vec![1, 2]))))),
             Some(compare(8, CmpOp::Eq, StatValue::Bytes(vec![1, 2])))
         );

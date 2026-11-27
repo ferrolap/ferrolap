@@ -111,11 +111,14 @@ pub(crate) fn plan_scan(
                 .map_or(table.bucket_scheme_version, |file| {
                     file.bucket_scheme_version
                 });
+            // The summary is trusted only when it covers every file's bucket
+            // (a summary that disagrees with the file list falls back to the
+            // file level).
             if !reference.buckets.is_empty()
-                && manifest
-                    .files
-                    .iter()
-                    .all(|file| file.bucket_scheme_version == version)
+                && manifest.files.iter().all(|file| {
+                    file.bucket_scheme_version == version
+                        && reference.buckets.contains(&file.bucket_id)
+                })
                 && reference
                     .buckets
                     .iter()
@@ -174,11 +177,39 @@ pub(crate) fn plan_scan(
         bytes: Precision::Exact(pruning.bytes_after),
         columns,
     };
+    // S2: a predicate is reported as used only when some file carries the
+    // statistics it needs, or it selected the buckets.
+    let mut bounded: HashSet<ColumnId> = HashSet::new();
+    let mut counted: HashSet<ColumnId> = HashSet::new();
+    for manifest in &bound.manifests {
+        if manifest.kind != ManifestKind::ColumnSegment {
+            continue;
+        }
+        for file in &manifest.files {
+            for stats in &file.columns {
+                counted.insert(stats.column_id);
+                if !floats.contains(&stats.column_id)
+                    && (stats.min.is_some() || stats.max.is_some())
+                {
+                    bounded.insert(stats.column_id);
+                }
+            }
+        }
+    }
+    let hash_columns: HashSet<ColumnId> = match (&table.bucket_scheme, &derived) {
+        (BucketScheme::Hash { columns, .. }, Some(_)) => columns.iter().copied().collect(),
+        _ => HashSet::new(),
+    };
+    let stats = UsableStats {
+        bounded: &bounded,
+        counted: &counted,
+        hash_columns: &hash_columns,
+    };
     let pushdown = req
         .predicates
         .iter()
         .map(|predicate| {
-            if usable(predicate, &floats) {
+            if stats.usable(predicate) {
                 PushdownKind::Inexact
             } else {
                 PushdownKind::Unsupported
@@ -262,17 +293,39 @@ fn manifest_columns(
     strip_floats(&complete, floats)
 }
 
-/// Whether file-level pruning can use the predicate at all (for
-/// `ScanPlan.pushdown`, S2).
-fn usable(predicate: &ScanPredicate, floats: &HashSet<ColumnId>) -> bool {
-    use ScanPredicate::*;
-    match predicate {
-        Compare { col, .. } | Between { col, .. } | InList { col, .. } => !floats.contains(col),
-        IsNull { .. } => true,
-        StartsWith { .. } | Runtime(_) => false,
-        And(children) => children.iter().any(|child| usable(child, floats)),
-        Or(children) => children.iter().all(|child| usable(child, floats)),
-        Not(child) => usable(child, floats),
+/// Columns whose statistics the planner could use (for `ScanPlan.pushdown`,
+/// S2).
+struct UsableStats<'a> {
+    /// Non-float columns with a min or max in some file.
+    bounded: &'a HashSet<ColumnId>,
+    /// Columns with statistics (NULL counts) in some file.
+    counted: &'a HashSet<ColumnId>,
+    /// Distribution columns, when the predicates selected buckets.
+    hash_columns: &'a HashSet<ColumnId>,
+}
+
+impl UsableStats<'_> {
+    /// Whether bucket or file-level pruning used the predicate.
+    fn usable(&self, predicate: &ScanPredicate) -> bool {
+        use ScanPredicate::*;
+        match predicate {
+            Compare {
+                col, op: CmpOp::Eq, ..
+            }
+            | InList {
+                col,
+                negated: false,
+                ..
+            } if self.hash_columns.contains(col) => true,
+            Compare { col, .. } | Between { col, .. } | InList { col, .. } => {
+                self.bounded.contains(col)
+            }
+            IsNull { col, .. } => self.counted.contains(col),
+            StartsWith { .. } | Runtime(_) => false,
+            And(children) => children.iter().any(|child| self.usable(child)),
+            Or(children) => children.iter().all(|child| self.usable(child)),
+            Not(child) => self.usable(child),
+        }
     }
 }
 
@@ -832,15 +885,28 @@ mod tests {
         };
         assert!(!keeps(&[gt(1)], &columns, 4), "BIGINT bounds prune");
         assert!(keeps(&[gt(2)], &columns, 4), "C2: FLOAT bounds are ignored");
-        assert!(usable(&gt(1), &floats));
-        assert!(!usable(&gt(2), &floats));
+        let bounded = HashSet::from([ColumnId(1)]);
+        let counted = HashSet::from([ColumnId(1), ColumnId(2)]);
+        let none = HashSet::new();
+        let stats = UsableStats {
+            bounded: &bounded,
+            counted: &counted,
+            hash_columns: &none,
+        };
+        assert!(stats.usable(&gt(1)));
+        assert!(!stats.usable(&gt(2)));
+        assert!(!stats.usable(&gt(3)), "no statistics for column 3");
         // NULL counts still apply to FLOAT columns.
         let is_null = ScanPredicate::IsNull {
             col: ColumnId(2),
             negated: false,
         };
         assert!(!keeps(std::slice::from_ref(&is_null), &columns, 4));
-        assert!(usable(&is_null, &floats));
+        assert!(stats.usable(&is_null));
+        assert!(!stats.usable(&ScanPredicate::IsNull {
+            col: ColumnId(3),
+            negated: false,
+        }));
     }
 
     #[test]

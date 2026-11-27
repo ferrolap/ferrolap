@@ -26,8 +26,13 @@ uuid = { workspace = true }
 [dev-dependencies]
 ferrolap-catalog = { workspace = true, features = ["mem-store"] }
 ferrolap-meta-local = { workspace = true }
+# SQL → columnar pruning regression (tests/columnar_sql_pruning.rs). The
+# reverse edge (query → columnar) stays forbidden by check-deps.
+ferrolap-query = { workspace = true }
+ferrolap-sql = { workspace = true }
 ferrolap-storage-api = { workspace = true, features = ["conformance"] }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 
 [lints]
 workspace = true

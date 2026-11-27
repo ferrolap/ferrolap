@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow::array::{
     ArrayRef, Date32Array, Decimal128Array, Float64Array, Int8Array, Int64Array, StringArray,
+    TimestampMicrosecondArray,
 };
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -21,8 +22,8 @@ use ferrolap_catalog::{
 use ferrolap_common::{ColumnId, DbId, TableId, TxnId};
 use ferrolap_storage_api::{
     CmpOp, CommitOutcome, Committer, PendingCommit, PruningMetrics, PushdownKind, ScanPlan,
-    ScanPredicate, ScanRequest, StatValue, TableFormat, TableHandle, TableHead, WriteOptions,
-    WriteSource, decode_table_head, initial_head_extras,
+    ScanPredicate, ScanRequest, SnapshotCache, StatValue, TableFormat, TableHandle, TableHead,
+    WriteOptions, WriteSource, decode_table_head, initial_head_extras,
 };
 use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteConfig};
 use ferrolap_types::{BUCKET_SCHEME_V1, BucketValue, LogicalType, bucket_id};
@@ -841,4 +842,202 @@ async fn snapshot_cache_is_sized_by_storage_cache_config() {
         ColumnarFormat::new().snapshot_cache_metrics().capacity,
         1024
     );
+}
+
+#[tokio::test]
+async fn columnar_format_shares_an_injected_snapshot_cache() {
+    let cache = Arc::new(SnapshotCache::new(2));
+    let table = hash_table(8);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
+    let format = ColumnarFormat::with_snapshot_cache(Arc::clone(&cache))
+        .with_meta(Arc::clone(&meta))
+        .with_write_config(ColumnarWriteConfig::default());
+    let head = format.create(&table, Arc::clone(&store)).await.unwrap();
+    publish_head(meta.as_ref(), table.id, &head).await;
+    let harness = Harness {
+        meta,
+        format: format.clone(),
+        store,
+        table: table.clone(),
+    };
+    harness.append(1, batch_of(&table, &rows_for(0))).await;
+    let handle = harness.handle();
+    let head = harness.head().await;
+    handle.load_snapshot(&head).await.unwrap();
+    handle.load_snapshot(&head).await.unwrap();
+    let metrics = cache.metrics();
+    assert_eq!(metrics.capacity, 2);
+    assert!(metrics.hits >= 1, "{metrics:?}");
+    assert_eq!(format.snapshot_cache_metrics(), metrics);
+    assert_eq!(harness.format.snapshot_cache_metrics(), metrics);
+}
+
+#[tokio::test]
+async fn datetime_bounds_are_microseconds() {
+    let mut table = TableMeta::duplicate_column(
+        TableId(5),
+        DbId(3),
+        "ts",
+        vec![
+            col(1, "k", LogicalType::BigInt),
+            col(2, "ts", LogicalType::Datetime),
+        ],
+    );
+    table.clustering_key = vec![ColumnId(1)];
+    table.bucket_scheme = BucketScheme::Hash {
+        columns: vec![ColumnId(2)],
+        buckets: 4,
+    };
+    let harness = Harness::new(table.clone(), Arc::new(InMemory::new())).await;
+    // commit c holds microseconds c*10^9 .. c*10^9 + 9.
+    for commit in 0..3i64 {
+        let micros: Vec<i64> = (0..10).map(|i| commit * 1_000_000_000 + i).collect();
+        let batch = RecordBatch::try_new(
+            schema_of(&table),
+            vec![
+                Arc::new(Int64Array::from(micros.clone())),
+                Arc::new(TimestampMicrosecondArray::from(micros)),
+            ],
+        )
+        .unwrap();
+        harness.append(commit as u64 + 1, batch).await;
+    }
+    let rows = |batches: &[RecordBatch]| -> BTreeSet<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    };
+    let (_, all) = harness.scan(Vec::new()).await;
+    let all = rows(&all);
+    // positive: µs range selects commit 1 only
+    let (plan, got) = harness
+        .scan(vec![ScanPredicate::Between {
+            col: ColumnId(2),
+            low: StatValue::Int64(1_000_000_000),
+            high: StatValue::Int64(1_000_000_009),
+        }])
+        .await;
+    assert_eq!(plan.pruning.manifests_after, 1);
+    let expected: BTreeSet<i64> = all
+        .iter()
+        .copied()
+        .filter(|ts| (1_000_000_000..=1_000_000_009).contains(ts))
+        .collect();
+    assert_eq!(&rows(&got) & &expected, expected);
+    // positive (C1 on DATETIME): equality hashes TimestampMicros
+    let (plan, got) = harness
+        .scan(vec![cmp(2, CmpOp::Eq, StatValue::Int64(2_000_000_003))])
+        .await;
+    assert_eq!(
+        planned_buckets(&plan),
+        BTreeSet::from([bucket_id(
+            BUCKET_SCHEME_V1,
+            &[BucketValue::TimestampMicros(2_000_000_003)],
+            4
+        )
+        .unwrap()])
+    );
+    assert!(rows(&got).contains(&2_000_000_003));
+    // negative: a constant of another type never prunes
+    let (plan, _) = harness
+        .scan(vec![cmp(2, CmpOp::Eq, utf8("2024-01-01 00:00:00"))])
+        .await;
+    assert_eq!(plan.pruning.files_after, plan.pruning.files_before);
+}
+
+#[tokio::test]
+async fn unbounded_utf8_max_does_not_prune_upward() {
+    let table = hash_table(6);
+    let harness = Harness::new(table.clone(), Arc::new(InMemory::new())).await;
+    // C5: 0x7F repeated: the rounded-up 63-byte max is not UTF-8 → None.
+    let rows: Vec<Row> = (0..4)
+        .map(|k| Row {
+            k,
+            s: Some(format!("{}{k}", "\u{7f}".repeat(70))),
+            d: 0,
+            dt: 0,
+            f: 0.0,
+        })
+        .collect();
+    harness.append(1, batch_of(&table, &rows)).await;
+    harness.append(2, batch_of(&table, &rows_for(1))).await;
+    let s_max = |plan: &ScanPlan| {
+        plan.statistics
+            .columns
+            .iter()
+            .find(|stats| stats.column_id == ColumnId(S))
+            .unwrap()
+            .max
+            .clone()
+    };
+    // positive: no max means no upper bound: s > "\x7f…" keeps commit 1.
+    let probe = "\u{7f}".repeat(71);
+    let plan = assert_equivalent(&harness, cmp(S, CmpOp::Gt, utf8(&probe)), |r| {
+        r.s.as_deref()
+            .is_some_and(|s| s > "\u{7f}".repeat(71).as_str())
+    })
+    .await;
+    assert_eq!(s_max(&plan), None);
+    assert!(plan.pruning.files_after > 0);
+    // The evaluator needs both bounds, so a lone min does not prune either
+    // (conservative; one-sided bounds are an open item).
+    let plan = assert_equivalent(&harness, cmp(S, CmpOp::Lt, utf8("\u{7f}")), |r| {
+        r.s.as_deref().is_some_and(|s| s < "\u{7f}")
+    })
+    .await;
+    assert_eq!(plan.pruning.files_after, plan.pruning.files_before);
+    // negative: the 65-byte "y" commit has a (rounded-up) max.
+    let plan = assert_equivalent(&harness, cmp(K, CmpOp::GtEq, StatValue::Int64(100)), |r| {
+        r.k >= 100
+    })
+    .await;
+    assert_eq!(plan.pruning.manifests_after, 1);
+    assert!(s_max(&plan).is_some());
+}
+
+#[tokio::test]
+async fn files_of_another_scheme_version_skip_bucket_pruning() {
+    let harness = four_commit_harness(7).await;
+    let handle = harness.handle();
+    let snapshot = handle.load_snapshot(&harness.head().await).await.unwrap();
+    let target = key_bucket(17);
+    // Pretend one commit-0 file of another bucket was hashed with another
+    // scheme: it must not be pruned by the derived bucket.
+    let mut mixed = (*snapshot).clone();
+    let file = mixed.manifests[0]
+        .files
+        .iter_mut()
+        .find(|file| file.bucket_id != target)
+        .unwrap();
+    file.bucket_scheme_version = BUCKET_SCHEME_V1 + 1;
+    let odd = file.path.clone();
+    let req = ScanRequest {
+        projection: None,
+        predicates: vec![cmp(K, CmpOp::Eq, StatValue::Int64(17))],
+        limit: None,
+        buckets: None,
+        target_partitions: 4,
+    };
+    let plan = handle.reader(Arc::new(mixed)).unwrap().plan(&req).unwrap();
+    let kept: Vec<&str> = plan
+        .file_groups
+        .iter()
+        .flatten()
+        .map(|file| file.path.as_ref())
+        .collect();
+    assert!(kept.contains(&odd.as_str()), "{kept:?}");
+    assert!(planned_buckets(&plan).contains(&target));
+    // ... while the unmodified snapshot keeps only the target bucket.
+    let plan = handle.reader(snapshot).unwrap().plan(&req).unwrap();
+    assert_eq!(planned_buckets(&plan), BTreeSet::from([target]));
 }

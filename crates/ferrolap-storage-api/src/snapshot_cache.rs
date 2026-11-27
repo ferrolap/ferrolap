@@ -1,11 +1,15 @@
 //! LRU cache of resolved Snapshots (storage design §7).
+//!
+//! Owned by [`crate`] consumers such as `Engine`, which sizes it from
+//! `[storage.cache] snapshot_cache_entries`. The columnar format shares
+//! that instance via `ColumnarFormat::with_snapshot_cache`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::{ResolvedSnapshot, TableHead};
 use ferrolap_common::TableId;
-use ferrolap_storage_api::{ResolvedSnapshot, TableHead};
 
 /// Cache key: one table and one published Snapshot path.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -113,5 +117,10 @@ impl SnapshotCache {
             .unwrap_or_else(PoisonError::into_inner)
             .map
             .len()
+    }
+
+    /// Whether the cache currently holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }

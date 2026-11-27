@@ -5,21 +5,29 @@ use std::fmt;
 use std::sync::Arc;
 
 use datafusion::common::Result as DfResult;
+use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::execution_plan::CardinalityEffect;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, ReplaceChildrenOptions,
-    SendableRecordBatchStream,
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+    ReplaceChildrenOptions, SendableRecordBatchStream, StatisticsArgs,
 };
 use ferrolap_storage_api::{PruningMetrics, PushdownKind};
 
 /// Pass-through node above a storage scan that carries its pruning counts.
+///
+/// It neither changes rows nor partitioning: limits push through it,
+/// statistics come from the input, and the counts are also operator
+/// metrics (`EXPLAIN ANALYZE`).
 #[derive(Debug)]
 pub(crate) struct StorageScanExec {
     input: Arc<dyn ExecutionPlan>,
     pruning: PruningMetrics,
     pushdown: Vec<PushdownKind>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl StorageScanExec {
@@ -28,10 +36,24 @@ impl StorageScanExec {
         pruning: PruningMetrics,
         pushdown: Vec<PushdownKind>,
     ) -> Self {
+        let metrics = ExecutionPlanMetricsSet::new();
+        for (name, value) in [
+            ("manifests_before", u64::from(pruning.manifests_before)),
+            ("manifests_after", u64::from(pruning.manifests_after)),
+            ("files_before", u64::from(pruning.files_before)),
+            ("files_after", u64::from(pruning.files_after)),
+            ("bytes_before", pruning.bytes_before),
+            ("bytes_after", pruning.bytes_after),
+        ] {
+            MetricBuilder::new(&metrics)
+                .global_counter(name)
+                .add(usize::try_from(value).unwrap_or(usize::MAX));
+        }
         Self {
             input,
             pruning,
             pushdown,
+            metrics,
         }
     }
 }
@@ -86,6 +108,33 @@ impl ExecutionPlan for StorageScanExec {
         vec![false]
     }
 
+    fn supports_limit_pushdown(&self) -> bool {
+        true
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
+    }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
+        Ok(input_stats
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Statistics::new_unknown(&self.input.schema()))))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
     fn apply_expressions(
         &self,
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
@@ -103,11 +152,11 @@ impl ExecutionPlan for StorageScanExec {
                 "StorageScanExec needs exactly one child".to_owned(),
             )
         })?;
-        Ok(Arc::new(Self {
+        Ok(Arc::new(Self::new(
             input,
-            pruning: self.pruning,
-            pushdown: self.pushdown.clone(),
-        }))
+            self.pruning,
+            self.pushdown.clone(),
+        )))
     }
 
     fn with_new_children(

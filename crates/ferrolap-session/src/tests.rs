@@ -11,11 +11,26 @@ use super::*;
 
 #[test]
 fn storage_cache_config_sizes_the_datafusion_metadata_cache() {
-    let config = Config::load_str("[storage.cache]\nmetadata_cache_size = \"3MB\"\n").unwrap();
+    let config = Config::load_str(
+        "[storage.cache]\nsnapshot_cache_entries = 7\nmetadata_cache_size = \"3MB\"\n",
+    )
+    .unwrap();
     let engine = Engine::open_with_config(&config).unwrap();
     assert_eq!(engine.executor.metadata_cache_limit(), 3 << 20);
+    assert_eq!(
+        engine.snapshot_cache_metrics(),
+        SnapshotCacheMetrics {
+            hits: 0,
+            misses: 0,
+            entries: 0,
+            capacity: 7,
+        }
+    );
     let engine = Engine::open_with_config(&Config::default()).unwrap();
     assert_eq!(engine.executor.metadata_cache_limit(), 512 << 20);
+    assert_eq!(engine.snapshot_cache_metrics().capacity, 1024);
+    let engine = Engine::open();
+    assert_eq!(engine.snapshot_cache_metrics().capacity, 1024);
     let bad = Config::load_str("[storage.cache]\nmetadata_cache_size = \"x\"\n").unwrap();
     assert_eq!(
         Engine::open_with_config(&bad).err().unwrap().kind(),

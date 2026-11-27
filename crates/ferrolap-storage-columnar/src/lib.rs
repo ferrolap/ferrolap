@@ -21,7 +21,6 @@
 
 mod bucket;
 mod budget;
-mod cache;
 mod commit;
 mod faults;
 mod handle;
@@ -42,9 +41,9 @@ use ferrolap_storage_api::{
 use object_store::ObjectStore;
 use parquet::file::properties::WriterProperties;
 
-pub use cache::SnapshotCacheMetrics;
 pub use commit::ColumnarCommitter;
 pub use faults::{FaultInjector, FaultPoint};
+pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
 pub use segment::{
     SCHEMA_VERSION_KEY, SEGMENT_FORMAT_KEY, SEGMENT_FORMAT_PARQUET_V0, TABLE_ID_KEY,
 };
@@ -152,6 +151,18 @@ impl ColumnarFormat {
     /// `snapshot_cache_entries` bounds the snapshot cache.
     pub fn with_cache_config(config: &ferrolap_common::StorageCacheConfig) -> Self {
         Self::with_cache_entries(config.snapshot_cache_entries)
+    }
+
+    /// Use an already-sized process snapshot cache (storage design §7).
+    ///
+    /// The running `Engine` owns a cache created from
+    /// `storage.cache.snapshot_cache_entries`. The columnar path receives
+    /// that instance through this constructor so hit / miss counters and
+    /// capacity stay on the engine that `/metrics` reads.
+    pub fn with_snapshot_cache(cache: std::sync::Arc<SnapshotCache>) -> Self {
+        Self {
+            state: crate::handle::FormatState::with_cache(None, cache),
+        }
     }
 
     /// Snapshot cache hit / miss counters (storage design §7 metrics).
