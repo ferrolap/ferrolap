@@ -279,12 +279,13 @@ mod tests {
     async fn concurrent_shut_down_waits_for_the_same_join() {
         let background = Background::default();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let finished = Arc::new(AtomicBool::new(false));
         let finished_in_task = finished.clone();
         let _blocking = background.spawn(async move {
             tokio::task::spawn_blocking(move || {
                 entered_tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(200));
+                go_rx.recv().unwrap();
                 finished_in_task.store(true, Ordering::SeqCst);
             })
             .await
@@ -292,9 +293,32 @@ mod tests {
             Ok(())
         });
         entered_rx.recv().unwrap();
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            scope.spawn(|| background.shut_down());
-            scope.spawn(|| background.shut_down());
+            scope.spawn(|| {
+                background.shut_down();
+                let _ = first_tx.send(());
+            });
+            scope.spawn(|| {
+                background.shut_down();
+                let _ = second_tx.send(());
+            });
+            assert!(
+                first_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+                "first shut_down must wait until running work is released"
+            );
+            assert!(
+                second_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+                "second shut_down must wait until running work is released"
+            );
+            go_tx.send(()).unwrap();
+            first_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first shut_down returns after the work finishes");
+            second_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second shut_down returns after the work finishes");
         });
         assert!(
             finished.load(Ordering::SeqCst),

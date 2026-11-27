@@ -323,7 +323,7 @@ where
             let _guard = guard;
             match current_thread_runtime() {
                 Ok(runtime) => {
-                    runtime.block_on(async move {
+                    let pumped = runtime.block_on(async move {
                         match work.await {
                             Ok(got) => {
                                 let GetResult {
@@ -352,16 +352,21 @@ where
                                     attributes,
                                 };
                                 if tx.send(Ok(delivered)).is_err() {
-                                    return;
+                                    return None;
                                 }
-                                pump_stream(body, chunk_tx, term_tx, &work_fence).await;
+                                let end = pump_stream(body, chunk_tx, &work_fence).await;
+                                Some((term_tx, end))
                             }
                             Err(err) => {
                                 let _ = tx.send(Err(err));
+                                None
                             }
                         }
                     });
                     drop(runtime);
+                    if let Some((term_tx, end)) = pumped {
+                        let _ = term_tx.send(end);
+                    }
                 }
                 Err(err) => {
                     let _ = tx.send(Err(work_fence.closed_like(err)));
@@ -475,10 +480,11 @@ fn payload_to_stream(
 async fn pump_stream<T: Send + 'static>(
     mut inner: BoxStream<'static, ObjResult<T>>,
     tx: tokio::sync::mpsc::Sender<ObjResult<T>>,
-    term_tx: tokio::sync::oneshot::Sender<StreamEnd>,
     fence: &CloseFence,
-) {
+) -> StreamEnd {
     // 关闭错误走独立通道，避免有界缓冲已满时丢失终止状态。
+    // 终止状态在底层流和运行时析构后再发送，避免把析构阶段的
+    // panic 覆盖成已经发出的正常结束。
     let interrupted = 'pump: loop {
         tokio::select! {
             biased;
@@ -503,9 +509,9 @@ async fn pump_stream<T: Send + 'static>(
         }
     };
     if interrupted {
-        let _ = term_tx.send(StreamEnd::Failed(fence.closed_err()));
+        StreamEnd::Failed(fence.closed_err())
     } else {
-        let _ = term_tx.send(StreamEnd::Finished);
+        StreamEnd::Finished
     }
 }
 
@@ -560,13 +566,14 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
                             let _guard = guard;
                             match current_thread_runtime() {
                                 Ok(runtime) => {
-                                    runtime.block_on(async move {
+                                    let end = runtime.block_on(async move {
                                         // 在工作线程运行时内构造底层流，允许注入后端
                                         // 在 list 构造阶段使用 Handle::current() 等接口。
                                         let inner = make_inner();
-                                        pump_stream(inner, tx, term_tx, &fence).await;
+                                        pump_stream(inner, tx, &fence).await
                                     });
                                     drop(runtime);
+                                    let _ = term_tx.send(end);
                                 }
                                 Err(err) => {
                                     let _ = term_tx.send(StreamEnd::Failed(store_err(store, err)));
@@ -1713,6 +1720,133 @@ mod tests {
             .next()
             .await
             .expect("worker panic yields an error item")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("dropped") || err.to_string().contains("panic"),
+            "{err}"
+        );
+        assert!(list.next().await.is_none());
+    }
+
+    struct PanicAfterEnd<S> {
+        inner: S,
+        ended: bool,
+    }
+
+    impl<S: Stream<Item = ObjResult<ObjectMeta>> + Unpin> Stream for PanicAfterEnd<S> {
+        type Item = ObjResult<ObjectMeta>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            match Pin::new(&mut this.inner).poll_next(cx) {
+                Poll::Ready(None) => {
+                    this.ended = true;
+                    Poll::Ready(None)
+                }
+                other => other,
+            }
+        }
+    }
+
+    impl<S> Drop for PanicAfterEnd<S> {
+        fn drop(&mut self) {
+            if self.ended {
+                panic!("stream dropped after a clean end");
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct PanicOnDropAfterEnd {
+        inner: Arc<InMemory>,
+    }
+
+    impl fmt::Display for PanicOnDropAfterEnd {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("PanicOnDropAfterEnd")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for PanicOnDropAfterEnd {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> ObjResult<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: PutMultipartOptions,
+        ) -> ObjResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: GetOptions,
+        ) -> ObjResult<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjResult<StorePath>>,
+        ) -> BoxStream<'static, ObjResult<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
+            Box::pin(PanicAfterEnd {
+                inner: self.inner.list(prefix),
+                ended: false,
+            })
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: CopyOptions,
+        ) -> ObjResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: RenameOptions,
+        ) -> ObjResult<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_drop_panic_after_end_is_an_error_not_a_clean_end() {
+        let inner = Arc::new(InMemory::new());
+        inner.put(&Path::from("a"), "x".into()).await.unwrap();
+        let binding = bind_object_store(Arc::new(PanicOnDropAfterEnd { inner }));
+        let mut list = binding.store.list(None);
+        let first = list
+            .next()
+            .await
+            .expect("first item is delivered")
+            .expect("first item is ok");
+        assert_eq!(first.location.as_ref(), "a");
+        let err = list
+            .next()
+            .await
+            .expect("drop panic after end yields an error item")
             .unwrap_err();
         assert!(
             err.to_string().contains("dropped") || err.to_string().contains("panic"),

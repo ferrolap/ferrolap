@@ -202,15 +202,18 @@ impl Cleanup {
     /// 先封住队列，避免 abort 被送进仍在运行的清理线程而产生新写入。
     /// 若随后仍调用 [`Self::drain`]，会接过线程句柄并等待汇合。
     pub(crate) fn close_nowait(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.drop_pending.store(true, Ordering::SeqCst);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.closed.store(true, Ordering::SeqCst);
         match &*state {
-            State::Closed | State::Stopping { .. } => {}
+            State::Closed | State::Stopping { .. } => {
+                // 显式 drain 已经决定排空队列，不再改丢弃策略。
+            }
             State::Idle => {
+                self.drop_pending.store(true, Ordering::SeqCst);
                 *state = State::Closed;
             }
             State::Running { .. } => {
+                self.drop_pending.store(true, Ordering::SeqCst);
                 let State::Running { sender, thread } =
                     std::mem::replace(&mut *state, State::Closed)
                 else {
@@ -255,5 +258,47 @@ fn run_jobs(receiver: mpsc::Receiver<Message>, drop_pending: Arc<AtomicBool>) {
         }
         // One failing job must not stop the jobs queued behind it.
         let _ = runtime.block_on(AssertUnwindSafe(job).catch_unwind());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    #[test]
+    fn close_nowait_during_drain_does_not_drop_queued_jobs() {
+        let cleanup = Cleanup::default();
+        let sender = cleanup.sender();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(Some(go_rx));
+        let second = Arc::new(AtomicBool::new(false));
+        let second_flag = Arc::clone(&second);
+        sender.submit(async move {
+            started_tx.send(()).unwrap();
+            let rx = go_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+        });
+        sender.submit(async move {
+            second_flag.store(true, Ordering::SeqCst);
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first cleanup job started");
+        std::thread::scope(|scope| {
+            scope.spawn(|| cleanup.drain());
+            // 给 drain 一点时间取得排空权并开始汇合。
+            std::thread::sleep(Duration::from_millis(50));
+            cleanup.close_nowait();
+            let _ = go_tx.send(());
+        });
+        assert!(
+            second.load(Ordering::SeqCst),
+            "jobs already queued must still run when close_nowait races with drain"
+        );
     }
 }
