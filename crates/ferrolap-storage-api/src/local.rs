@@ -460,7 +460,11 @@ fn same_staging(staging: &StagingIdentity, meta: &std::fs::Metadata) -> bool {
 fn unlink_own_staging(staging: &StagingIdentity) {
     let _keep = staging.keep_open.as_ref();
     if staging.inode == 0 {
-        let _ = std::fs::remove_file(&staging.path);
+        // Unix 在无法取得稳定身份时宁可不删。非 Unix 没有稳定 inode，只能按路径尽力删除。
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&staging.path);
+        }
         return;
     }
     match staging.path.symlink_metadata() {
@@ -969,7 +973,12 @@ impl Drop for DurableUpload {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(src) = src {
+        if let Some(mut src) = src {
+            if src.keep_open.is_none() {
+                if let Ok(file) = self.state.file.lock() {
+                    src.keep_open = file.try_clone().ok();
+                }
+            }
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
                     drop(handle.spawn_blocking(move || {

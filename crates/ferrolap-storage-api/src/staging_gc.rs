@@ -195,14 +195,20 @@ fn list_dir(
         }
         let child_path = dir_path.join(&name);
         if file_type.is_dir() {
-            let child = open_child_dir(dir, dir_path, &name).map_err(|err| {
-                Error::internal(format!(
-                    "open staging directory {}: {err}",
-                    child_path.display()
-                ))
-            })?;
+            // 有根句柄时继续句柄相对进入。无法打开目录句柄的平台（如 Windows）
+            // 按路径递归，避免普通 File::open 打开目录失败导致整轮跳过。
+            let child = match open_child_dir(dir, dir_path, &name) {
+                Ok(child) => Some(child),
+                Err(_) if dir.is_none() => None,
+                Err(err) => {
+                    return Err(Error::internal(format!(
+                        "open staging directory {}: {err}",
+                        child_path.display()
+                    )));
+                }
+            };
             prefix.push(name);
-            list_dir(Some(&child), &child_path, prefix, out)?;
+            list_dir(child.as_ref(), &child_path, prefix, out)?;
             prefix.pop();
             continue;
         }
