@@ -454,7 +454,12 @@ async fn concurrent_next_id_16x1000_is_unique_and_monotonic() {
         .collect();
     let mut ids = Vec::new();
     for task in tasks {
-        ids.extend(task.await.expect("worker"));
+        let got = task.await.expect("worker");
+        assert!(
+            got.windows(2).all(|pair| pair[0] < pair[1]),
+            "each writer's successive next_id results must be strictly increasing"
+        );
+        ids.extend(got);
     }
     let elapsed = started.elapsed();
     let allocated = CAS_WRITERS * CAS_ITERS as usize;
