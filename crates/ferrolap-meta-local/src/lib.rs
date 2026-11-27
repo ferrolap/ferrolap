@@ -1,11 +1,10 @@
 //! Single-node `MetaStore` on redb.
 //!
 //! Design: `docs/design/metadata.md` §1.5 and `docs/design/storage-layer.md` §3.6.2.
-//! This scaffold opens a redb database and checks read-transaction access with
-//! `tokio::task::spawn_blocking`. Metadata reads and writes are scheduled for M3.
 
 #![deny(missing_docs)]
 
+mod kv_engine;
 mod lock;
 
 pub use lock::{DataDirLock, DataDirLockError};
@@ -22,72 +21,62 @@ use ferrolap_catalog::{
     MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, ReadOptions, Revision, WatchStart,
     WatchStream,
 };
-use redb::ReadableDatabase;
+use kv_engine::KvEngine;
 
-/// Durability of a redb commit. The scaffold records the required level even
-/// though the batch writer is not implemented yet.
+/// Durability of a redb metadata commit.
 pub const COMMIT_DURABILITY: redb::Durability = redb::Durability::Immediate;
 
-/// Redb-backed metadata scaffold. Metadata operations currently return unsupported errors.
+/// Single-node metadata store backed by a redb file.
 pub struct RedbMetaStore {
     db: Arc<redb::Database>,
 }
 
 impl RedbMetaStore {
-    /// Open or create the database used by the scaffold.
+    /// Open or create a redb database at the given file path.
     pub fn open(path: impl AsRef<Path>) -> MetaResult<Self> {
         let db = redb::Database::create(path.as_ref()).map_err(|err| {
             MetaError::Internal(format!("open redb {}: {err}", path.as_ref().display()))
         })?;
+        KvEngine::initialize(&db)?;
         Ok(Self { db: Arc::new(db) })
     }
 
-    async fn touch(&self) -> MetaResult<()> {
+    async fn blocking<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&redb::Database) -> MetaResult<T> + Send + 'static,
+    ) -> MetaResult<T> {
         let db = Arc::clone(&self.db);
-        let joined = tokio::task::spawn_blocking(move || {
-            db.begin_read()
-                .map(|_| ())
-                .map_err(|err| MetaError::Internal(format!("redb begin_read: {err}")))
-        })
-        .await
-        .map_err(|err| MetaError::Internal(format!("spawn_blocking: {err}")))?;
-        let _ = COMMIT_DURABILITY;
-        joined
-    }
-
-    fn not_implemented(&self, op: &str) -> MetaError {
-        MetaError::Unsupported(format!(
-            "phase-0 scaffold: redb MetaStore::{op} is not implemented"
-        ))
+        tokio::task::spawn_blocking(move || operation(&db))
+            .await
+            .map_err(|err| MetaError::Internal(format!("spawn_blocking: {err}")))?
     }
 }
 
 #[async_trait]
 impl MetaStore for RedbMetaStore {
-    async fn get(&self, _key: &[u8], _opt: ReadOptions) -> MetaResult<Option<Bytes>> {
-        self.touch().await?;
-        Err(self.not_implemented("get"))
+    async fn get(&self, key: &[u8], opt: ReadOptions) -> MetaResult<Option<Bytes>> {
+        let key = Bytes::copy_from_slice(key);
+        self.blocking(move |db| KvEngine::get(db, &key, opt)).await
     }
 
     async fn list(
         &self,
-        _range: KeyRange,
-        _limit: usize,
-        _cursor: Option<ListCursor>,
-        _opt: ReadOptions,
+        range: KeyRange,
+        limit: usize,
+        cursor: Option<ListCursor>,
+        opt: ReadOptions,
     ) -> MetaResult<ListPage> {
-        self.touch().await?;
-        Err(self.not_implemented("list"))
+        self.blocking(move |db| KvEngine::list(db, range, limit, cursor, opt))
+            .await
     }
 
-    async fn write_batch(&self, _ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
-        self.touch().await?;
-        Err(self.not_implemented("write_batch"))
+    async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
+        self.blocking(move |db| KvEngine::write_batch(db, &ops))
+            .await
     }
 
-    async fn next_id(&self, _seq: IdSequence, _n: u64) -> MetaResult<Range<u64>> {
-        self.touch().await?;
-        Err(self.not_implemented("next_id"))
+    async fn next_id(&self, seq: IdSequence, n: u64) -> MetaResult<Range<u64>> {
+        self.blocking(move |db| KvEngine::next_id(db, seq, n)).await
     }
 
     fn limits(&self) -> MetaLimits {
@@ -96,31 +85,28 @@ impl MetaStore for RedbMetaStore {
 
     async fn get_many(
         &self,
-        _keys: &[MetaKey],
-        _opt: ReadOptions,
+        keys: &[MetaKey],
+        opt: ReadOptions,
     ) -> MetaResult<(Revision, Vec<Option<Bytes>>)> {
-        self.touch().await?;
-        Err(self.not_implemented("get_many"))
+        let keys = keys.to_vec();
+        self.blocking(move |db| KvEngine::read_many(db, &keys, opt))
+            .await
     }
 
     async fn lease_grant(&self, _ttl: Duration) -> MetaResult<LeaseInfo> {
-        self.touch().await?;
-        Err(self.not_implemented("lease_grant"))
+        Err(MetaError::Unsupported("redb lease_grant".into()))
     }
 
     async fn lease_keep_alive(&self, _id: LeaseId) -> MetaResult<LeaseInfo> {
-        self.touch().await?;
-        Err(self.not_implemented("lease_keep_alive"))
+        Err(MetaError::Unsupported("redb lease_keep_alive".into()))
     }
 
     async fn lease_revoke(&self, _id: LeaseId) -> MetaResult<()> {
-        self.touch().await?;
-        Err(self.not_implemented("lease_revoke"))
+        Err(MetaError::Unsupported("redb lease_revoke".into()))
     }
 
     async fn watch(&self, _range: KeyRange, _start: WatchStart) -> MetaResult<WatchStream> {
-        self.touch().await?;
-        Err(self.not_implemented("watch"))
+        Err(MetaError::Unsupported("redb watch".into()))
     }
 }
 
@@ -139,7 +125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_touches_redb_and_get_is_not_implemented() {
+    async fn open_touches_redb_and_missing_get_is_none() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -151,12 +137,10 @@ mod tests {
         let store = RedbMetaStore::open(dir.0.join("meta.redb")).unwrap();
         assert_eq!(store.limits(), MetaLimits::phase0());
         assert!(matches!(COMMIT_DURABILITY, redb::Durability::Immediate));
-        let err = store
+        let missing = store
             .get(b"t/head/", ReadOptions::default())
             .await
-            .unwrap_err();
-        assert!(
-            matches!(err, MetaError::Unsupported(message) if message.contains("not implemented"))
-        );
+            .expect("get of a missing key must succeed");
+        assert_eq!(missing, None);
     }
 }

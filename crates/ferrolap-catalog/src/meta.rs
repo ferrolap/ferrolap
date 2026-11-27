@@ -206,7 +206,7 @@ impl MetaLimits {
     }
 
     /// Validates batch sizes for both writes and transaction admission.
-    pub(crate) fn check_batch(self, ops: &[MetaOp]) -> MetaResult<()> {
+    pub fn check_batch(self, ops: &[MetaOp]) -> MetaResult<()> {
         check_limit(LimitKind::BatchOps, ops.len(), self.max_batch_ops)?;
         for op in ops {
             check_limit(LimitKind::KeyBytes, sizes(op).0, self.max_key_bytes)?;
