@@ -22,7 +22,8 @@ pub enum MetaStoreKind {
 ///
 /// `memory` keeps objects in process memory; they are lost when the process
 /// exits. `local` opens [`DurableLocalFileSystem`] at `<data_dir>/storage`.
-/// `s3` still returns `Unsupported` pending the MinIO path.
+/// `s3` returns `Unsupported` with the message `s3 backend unsupported in
+/// current phase` (M4 Q7 ruling 3, DEP-06); `ferrolapd` exits non-zero.
 pub fn build_object_store(cfg: &StorageConfig) -> Result<Arc<dyn ObjectStore>> {
     match cfg.backend {
         StorageBackend::Memory => Ok(Arc::new(InMemory::new())),
@@ -31,7 +32,7 @@ pub fn build_object_store(cfg: &StorageConfig) -> Result<Arc<dyn ObjectStore>> {
             Ok(Arc::new(DurableLocalFileSystem::open(root)?))
         }
         StorageBackend::S3 => Err(Error::unsupported(
-            "storage.backend = s3 is not available (storage S1 / 存储 S1)",
+            "s3 backend unsupported in current phase",
         )),
     }
 }
@@ -118,8 +119,7 @@ mod tests {
         let cfg = Config::load_str("[storage]\nbackend = \"s3\"").unwrap();
         let err = build_object_store(&cfg.storage).unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(err.message().contains("s3"));
-        assert!(err.message().contains("存储 S1"));
+        assert_eq!(err.message(), "s3 backend unsupported in current phase");
     }
 
     #[tokio::test]
@@ -168,7 +168,7 @@ mod tests {
                 let err = result.unwrap_err();
                 assert_eq!(err.kind(), &kind, "{meta:?} + {backend:?}");
                 if kind == Unsupported {
-                    assert!(err.message().contains("存储 S1"));
+                    assert_eq!(err.message(), "s3 backend unsupported in current phase");
                 }
             } else {
                 assert!(result.is_ok(), "{meta:?} + {backend:?}: {result:?}");
