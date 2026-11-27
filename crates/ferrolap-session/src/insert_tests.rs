@@ -386,7 +386,10 @@ async fn persistent_drop_hands_abort_off_without_blocking() {
     // On a current-thread runtime a blocking drop could not make progress
     // here: the abort is held until this task releases it below.
     drop(transaction);
-    reached.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), reached)
+        .await
+        .expect("abort never reached the store")
+        .unwrap();
     assert_eq!(txn_state(&engine, 1).await, Some(TxnState::Prepare));
     release.send(()).unwrap();
     wait_for_state(&engine, 1, TxnState::Aborted).await;
@@ -522,4 +525,117 @@ fn publish_gate_orders_check_against_cancel() {
             .kind(),
         &ErrorKind::Timeout
     );
+}
+
+/// Run `body` on its own thread and fail if it does not finish in time, so a
+/// hang inside a runtime is detected from outside that runtime.
+fn within(limit: Duration, body: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        body();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(limit) {
+        Ok(()) => worker.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("did not finish within {limit:?}")
+        }
+    }
+}
+
+#[test]
+fn dropping_the_engine_does_not_wait_for_request_tasks_on_its_runtime() {
+    within(Duration::from_secs(20), || {
+        let (store, engine) = gated_engine("");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let release = runtime.block_on(async {
+            fixture(&engine).await;
+            let (reached, release) = store.arm(|ops| puts_prefix(ops, b"x/txn/"));
+            let session = engine.open_embedded_session();
+            let mut insert = pin!(session.execute_sql("INSERT INTO Db.T (Id) VALUES (1)"));
+            tokio::select! {
+                _ = &mut insert => panic!("INSERT finished while begin was held"),
+                reached = reached => reached.unwrap(),
+            }
+            kill_running(&engine);
+            assert_eq!(insert.await.err().unwrap().kind(), &ErrorKind::Cancelled);
+            release
+        });
+        // The detached begin task still holds a cleanup handle on this
+        // current-thread runtime. Dropping the engine here must not wait for it.
+        runtime.block_on(async move { drop(engine) });
+        drop(release);
+        drop(runtime);
+    });
+}
+
+#[test]
+fn dropping_the_engine_waits_for_jobs_queued_before_close() {
+    use ferrolap_catalog::{MetaTxnManager, TxnOwner};
+
+    let (store, engine) = gated_engine("");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (reached, release) = runtime.block_on(async {
+        fixture(&engine).await;
+        let transaction = open_transaction(&engine).await;
+        let held = store.arm(|ops| puts_prefix(ops, b"x/txn/"));
+        drop(transaction);
+        held
+    });
+    runtime.block_on(reached).unwrap();
+    let dropper = std::thread::spawn(move || drop(engine));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !dropper.is_finished(),
+        "engine drop must wait for the queued abort"
+    );
+    release.send(()).unwrap();
+    dropper.join().unwrap();
+    let manager = MetaTxnManager::new(
+        store as Arc<dyn MetaStore>,
+        TxnOwner {
+            node_id: 0,
+            incarnation: 0,
+        },
+        Arc::new(|| 0),
+        Duration::from_secs(30),
+    );
+    let state = runtime
+        .block_on(manager.get(TxnId(1)))
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(state, TxnState::Aborted);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_insert_deadline_before_retry_publishes_nothing() {
+    let (store, engine) = gated_engine("[query]\nquery_timeout = '1s'");
+    let key = fixture(&engine).await;
+    let head_key = key.clone();
+    let (reached, release) = store.arm(move |ops| puts_key(ops, &head_key));
+    let first = engine.open_embedded_session();
+    let second = engine.open_embedded_session();
+    let mut insert = pin!(first.execute_sql("INSERT INTO Db.T (Id) VALUES (1)"));
+    tokio::select! {
+        _ = &mut insert => panic!("INSERT finished while publish was held"),
+        reached = reached => reached.unwrap(),
+    }
+    assert_affected(second.execute_sql("INSERT INTO Db.T (Id) VALUES (2)").await);
+    let moved = head(&engine, &key).await;
+    // Cross the deadline while the first attempt is held; its CAS then fails
+    // and the retry's check observes the deadline.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    release.send(()).unwrap();
+    assert_eq!(insert.await.err().unwrap().kind(), &ErrorKind::Timeout);
+    assert_eq!(head(&engine, &key).await, moved);
+    assert_eq!(txn_state(&engine, 1).await, Some(TxnState::Aborted));
+    assert_eq!(row_count(&engine).await, 1);
 }
