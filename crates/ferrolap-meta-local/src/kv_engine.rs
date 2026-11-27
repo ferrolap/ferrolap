@@ -11,7 +11,9 @@ use redb::{
 };
 
 use crate::COMMIT_DURABILITY;
-use crate::leases::{BINDINGS, LEASES, LeaseRecord, LeaseVisibility, now_ms, require_live_lease};
+use crate::leases::{
+    BINDINGS, LEASES, LeaseRecord, LeaseVisibility, now_ms, reap, require_live_lease,
+};
 
 pub(crate) const KV: TableDefinition<&[u8], (u64, &[u8])> = TableDefinition::new("kv");
 pub(crate) const SYS: TableDefinition<&str, u64> = TableDefinition::new("sys");
@@ -49,9 +51,10 @@ impl KvEngine {
 
     /// Validate and apply a batch in an open write transaction on an initialized metadata database.
     ///
-    /// Checks Phase 0 limits and lease validity, then evaluates expectations in
-    /// batch order against the visible state before the batch. On success,
-    /// applies mutations in order and advances the revision once.
+    /// Reaps expired leases in the caller's transaction before checking Phase 0
+    /// limits and lease validity. It then evaluates expectations in batch order
+    /// against the post-reap state. On success, applies mutations in order and
+    /// advances the revision once more.
     ///
     /// The caller controls durability and transaction completion. Abort the
     /// transaction on conflict or error.
@@ -65,6 +68,7 @@ impl KvEngine {
         now: u64,
         events: &mut Vec<WatchEvent>,
     ) -> MetaResult<BatchOutcome> {
+        reap(txn, now, events)?;
         MetaLimits::phase0().check_batch(ops)?;
         let mut kv = txn.open_table(KV).map_err(redb_error)?;
         let mut bindings = txn.open_table(BINDINGS).map_err(redb_error)?;

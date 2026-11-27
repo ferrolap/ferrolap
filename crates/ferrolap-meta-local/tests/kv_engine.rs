@@ -7,14 +7,14 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ferrolap_catalog::conformance;
 use ferrolap_catalog::{
-    BatchOutcome, IdSequence, MetaKey, MetaLimits, MetaOp, MetaStore, ReadOptions,
+    BatchOutcome, IdSequence, MetaKey, MetaLimits, MetaOp, MetaStore, ReadOptions, Revision,
 };
-use ferrolap_meta_local::{COMMIT_DURABILITY, RedbMetaStore};
+use ferrolap_meta_local::{COMMIT_DURABILITY, KvEngine, RedbMetaStore};
 
 struct ScratchDir(PathBuf);
 
@@ -253,4 +253,73 @@ async fn redb_conformance_run_all() {
         store
     })
     .await;
+}
+
+#[tokio::test]
+async fn apply_batch_reaps_expired_leases_before_applying() {
+    let dir = ScratchDir::new("apply-batch-reap");
+    let bound = MetaKey::new("p3/reap/bound");
+    let other = MetaKey::new("p3/reap/other");
+    let revision_before;
+    {
+        let store = open(&dir);
+        let lease = store
+            .lease_grant(Duration::from_millis(50))
+            .await
+            .expect("grant");
+        let outcome = store
+            .write_batch(vec![MetaOp::PutLeased {
+                key: bound.clone(),
+                value: Bytes::from_static(b"leased"),
+                lease: lease.id,
+            }])
+            .await
+            .expect("put leased");
+        let BatchOutcome::Applied { revision } = outcome else {
+            panic!("put leased must apply, got {outcome:?}");
+        };
+        revision_before = revision;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drop(store);
+    }
+    {
+        let db = redb::Database::open(dir.db_path()).expect("reopen redb");
+        let mut txn = db.begin_write().expect("begin write");
+        txn.set_durability(COMMIT_DURABILITY)
+            .expect("Immediate durability");
+        let outcome = KvEngine::apply_batch(
+            &txn,
+            &[MetaOp::Put {
+                key: other.clone(),
+                value: Bytes::from_static(b"other"),
+            }],
+        )
+        .expect("apply_batch");
+        let BatchOutcome::Applied { revision } = outcome else {
+            panic!("apply_batch must apply, got {outcome:?}");
+        };
+        // Reclamation of the bound key takes one revision; the put takes the next.
+        assert_eq!(
+            revision,
+            Revision(revision_before.0 + 2),
+            "apply_batch must reap expired bindings before applying the batch"
+        );
+        txn.commit().expect("commit");
+    }
+    let store = open(&dir);
+    assert_eq!(
+        store
+            .get(bound.as_slice(), ReadOptions::default())
+            .await
+            .expect("get bound"),
+        None,
+        "expired leased key must be deleted, not only hidden"
+    );
+    assert_eq!(
+        store
+            .get(other.as_slice(), ReadOptions::default())
+            .await
+            .expect("get other"),
+        Some(Bytes::from_static(b"other"))
+    );
 }
