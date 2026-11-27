@@ -165,16 +165,12 @@ fn decimal_pads_to_scale() {
 
 #[test]
 fn date_and_datetime_formats() {
-    let dates = Date32Array::from(vec![Some(0), Some(19_762), Some(-1), Some(-719_162), None]);
+    // 0001-01-01 (-719_162) is outside MySQL DATE; see
+    // `date32_outside_mysql_date_range_is_unsupported`.
+    let dates = Date32Array::from(vec![Some(0), Some(19_762), Some(-1), None]);
     assert_eq!(
         one(Arc::new(dates)),
-        vec![
-            s("1970-01-01"),
-            s("2024-02-09"),
-            s("1969-12-31"),
-            s("0001-01-01"),
-            None
-        ]
+        vec![s("1970-01-01"), s("2024-02-09"), s("1969-12-31"), None]
     );
     let datetimes = TimestampMicrosecondArray::from(vec![
         Some(0),
@@ -195,6 +191,47 @@ fn date_and_datetime_formats() {
     );
     let seconds = TimestampSecondArray::from(vec![Some(86_399)]);
     assert_eq!(one(Arc::new(seconds)), vec![s("1970-01-01 23:59:59")]);
+}
+
+#[test]
+fn date32_outside_mysql_date_range_is_unsupported() {
+    // Day counts are proleptic Gregorian offsets from 1970-01-01.
+    let rejected = [
+        (-354_286, 999),     // 999-12-31
+        (-719_162, 1),       // 0001-01-01, previously accepted by #50
+        (-719_893, -1),      // negative year
+        (2_932_897, 10_000), // 10000-01-01
+        (i32::MIN, -5_877_641),
+        (i32::MAX, 5_881_580),
+    ];
+    for (days, year) in rejected {
+        let dates = Date32Array::from(vec![Some(days)]);
+        let err = text_rows(&batch(vec![("dt", Arc::new(dates) as _)])).unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported, "year {year}: {err}");
+        let mapped = crate::map_error_kind(err.kind());
+        assert_eq!(
+            (mapped.errno, mapped.sqlstate),
+            (1235, "42000"),
+            "year {year}"
+        );
+        let message = err.to_string();
+        assert!(message.contains(&year.to_string()), "{message}");
+        assert!(
+            !message.contains(&format!("{year:04}-")),
+            "year {year} must not be written as an ISO date: {message}"
+        );
+    }
+
+    let accepted = Date32Array::from(vec![Some(-354_285), Some(2_932_896), None]);
+    assert_eq!(
+        one(Arc::new(accepted)),
+        vec![s("1000-01-01"), s("9999-12-31"), None]
+    );
+
+    // One illegal value fails the batch. The legal neighbor is not returned.
+    let mixed = Date32Array::from(vec![Some(-354_285), Some(-719_162)]);
+    let err = text_rows(&batch(vec![("dt", Arc::new(mixed) as _)])).unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Unsupported);
 }
 
 #[test]
