@@ -1210,7 +1210,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 `/metrics` 是 `ferrolap-http` 路由挂载后才有的能力；当前 `ferrolapd` 入口只做组装，不启动 HTTP 服务。
 
-已知限制：`Server` 释放时不调用本地对象存储的 `close()`（属于 #51 的 Drop 路径，本项不改）。被取消的 INSERT 在请求侧写段或 Manifest 时，阻塞线程上的写入可能在 `LOCK` 释放后才完成，留下未被任何 Snapshot 引用的对象（由 GC 处理，不影响已发布数据）。是否把对象存储关闭栅栏接入 `Server` 的释放顺序需架构师决定。
+已知限制：`Server` 释放时不调用本地对象存储的 `close()`（属于 #51 的 Drop 路径，本项不改）。被取消的 INSERT 在请求侧写段或 Manifest 时，阻塞线程上的写入可能在 `LOCK` 释放后才完成，留下未被任何 Snapshot 引用的对象（不影响已发布数据；当前生产路径可能积留这些对象，留待后续 GC 清理）。是否把对象存储关闭栅栏接入 `Server` 的释放顺序需架构师决定。
 
 ## 8. 索引与统计
 

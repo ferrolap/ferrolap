@@ -143,7 +143,7 @@ impl Drop for DataDir {
 
 /// 持有引擎；列存时还持有 `Server`（数据目录锁、redb）与临时目录。
 enum Harness {
-    Memory(Engine),
+    Memory(Box<Engine>),
     Columnar {
         server: std::sync::Arc<ferrolap_server::Server>,
         _dir: DataDir,
@@ -153,7 +153,7 @@ enum Harness {
 impl Harness {
     fn open(backend: Backend) -> Self {
         match backend {
-            Backend::Memory => Self::Memory(open_engine()),
+            Backend::Memory => Self::Memory(Box::new(open_engine())),
             Backend::Columnar => {
                 let dir = DataDir::new();
                 let config = dir.0.join("ferrolap.toml");
