@@ -398,31 +398,43 @@ where
     .await
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct StagingIdentity {
     path: PathBuf,
     dev: u64,
     inode: u64,
+    /// 一直持有原文件描述符，避免异步 Drop 期间 inode 被回收后误匹配新文件。
+    keep_open: Option<File>,
 }
 
 fn staging_from_file(path: PathBuf, file: &File) -> StagingIdentity {
     file.metadata()
-        .map(|meta| staging_from_meta(path.clone(), &meta))
+        .map(|meta| {
+            let mut staging = staging_from_meta(path.clone(), &meta);
+            staging.keep_open = file.try_clone().ok();
+            staging
+        })
         .unwrap_or(StagingIdentity {
             path,
             dev: 0,
             inode: 0,
+            keep_open: None,
         })
 }
 
 #[cfg(test)]
 fn staging_from_path(path: PathBuf) -> StagingIdentity {
     path.symlink_metadata()
-        .map(|meta| staging_from_meta(path.clone(), &meta))
+        .map(|meta| {
+            let mut staging = staging_from_meta(path.clone(), &meta);
+            staging.keep_open = File::open(&path).ok();
+            staging
+        })
         .unwrap_or(StagingIdentity {
             path,
             dev: 0,
             inode: 0,
+            keep_open: None,
         })
 }
 
@@ -431,6 +443,7 @@ fn staging_from_meta(path: PathBuf, meta: &std::fs::Metadata) -> StagingIdentity
         path,
         dev: get_dev(meta),
         inode: get_inode(meta),
+        keep_open: None,
     }
 }
 
@@ -443,7 +456,13 @@ fn same_staging(staging: &StagingIdentity, meta: &std::fs::Metadata) -> bool {
 }
 
 /// 只删除仍是本句柄所创建 inode 的暂存。路径已被 GC 清掉并被新上传复用时不得删除。
+/// `keep_open` 使核验期间原 inode 不被回收。非 Unix 没有稳定 inode，退回按路径删除。
 fn unlink_own_staging(staging: &StagingIdentity) {
+    let _keep = staging.keep_open.as_ref();
+    if staging.inode == 0 {
+        let _ = std::fs::remove_file(&staging.path);
+        return;
+    }
     match staging.path.symlink_metadata() {
         Ok(meta) if same_staging(staging, &meta) => {
             let _ = std::fs::remove_file(&staging.path);
