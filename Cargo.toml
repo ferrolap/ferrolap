@@ -72,8 +72,8 @@ object_store = { version = "=0.13.2", default-features = false }
 # Decision 4: git pin, not the 2024 crates.io 0.7.0 release. protocol-mysql depends on
 # this rev with default-features = false (no tls). Do not change the rev here.
 # M5 Q5: the project fork ferrolap/opensrv (branch ferrolap/m5-auth), based on upstream
-# databendlabs/opensrv de6178b204b3b74ea471426a6fa811835d61b4cd. Changes: FERROLAP_FORK.md there.
-opensrv-mysql = { git = "https://github.com/ferrolap/opensrv.git", rev = "b93485d28ecb950c6d34b0831dd94f83311274fb", default-features = false }
+# databendlabs/opensrv de6178b204b3b74ea471426a6fa811835d61b4cd。P6 在问候中声明后三位 capability，见该仓库 FERROLAP_FORK.md。
+opensrv-mysql = { git = "https://github.com/ferrolap/opensrv.git", rev = "213364274ce917bd1c0a2f2a7e58f0064d811153", default-features = false }
 tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
 axum = { version = "=0.8.9" }
 redb = { version = "=4.5.0" }

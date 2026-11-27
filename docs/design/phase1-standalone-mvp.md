@@ -645,7 +645,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 ### 6.1 连接与握手
 
 - 监听 `mysql.port`，默认 **9030**（已决策，与 Doris/StarRocks 一致）。
-- Server Greeting（Protocol 10）：`server_version` 可配置，默认 `8.0.33-ferrolap`（已决策，§10.1 Q6）。不要在默认值上拼接产品版本号；产品版本放在 `@@version_comment`（或等同 Ferrolap 变量）。握手**总是**声明 `CLIENT_DEPRECATE_EOF`（接受上游行为，以此关闭原 §10.2 P6 对是否开启该位的产品悬念）。M5 签收时 capability 至少包含 `CLIENT_PROTOCOL_41`、`CLIENT_SECURE_CONNECTION`、`CLIENT_PLUGIN_AUTH`、`CLIENT_CONNECT_WITH_DB`、`CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`；默认 collation 为 `utf8mb4_general_ci`（id 45）。P4 可按上游握手上线：collation 写死 33，暂缺 `CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`，并登记为已知差异；后三位须在 P6 之前补上，collation 须在 M5 签收前改为 45（需 fork）。
+- Server Greeting（Protocol 10）：`server_version` 可配置，默认 `8.0.33-ferrolap`（已决策，§10.1 Q6）。不要在默认值上拼接产品版本号；产品版本放在 `@@version_comment`（或等同 Ferrolap 变量）。握手**总是**声明 `CLIENT_DEPRECATE_EOF`（接受上游行为，以此关闭原 §10.2 P6 对是否开启该位的产品悬念）。M5 签收时 capability 至少包含 `CLIENT_PROTOCOL_41`、`CLIENT_SECURE_CONNECTION`、`CLIENT_PLUGIN_AUTH`、`CLIENT_CONNECT_WITH_DB`、`CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`；默认 collation 为 `utf8mb4_general_ci`（id 45）。P4 曾按上游握手上线：collation 写死 33，暂缺 `CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`，并登记为已知差异。后三位已在 P6 补上；collation 须在 M5 签收前改为 45（需 fork）。
 - 阶段 0 不支持 TLS，不声明 `CLIENT_SSL`。JDBC 需设置 `sslMode=DISABLED`。P4 激活已 pin 的 opensrv-mysql 时必须 `default-features = false`，不得为此打开 `tls`。
 - 连接属性记入 `ClientInfo`。宿主与连接属性放在已有的 `ClientInfo` / `SessionOptions`，不要再塞进 `Principal`。
 - 客户端断连后，取消该连接上已接纳、仍在执行的语句（走已有 `CancellationToken`），不要故意跑完。协议前端必须在连接任务退出时调用 `close_session`（含 QUIT、错误、取消、对端掉线）。这改口 #52 目前「拿到 `Arc<SessionState>` 的语句会跑完」的临时读法，并与测试计划 M5「查询执行中断开连接 → 查询被取消」对齐。漏调 `close_session` 导致进程行泄漏，视为实现缺陷。
@@ -675,7 +675,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 | `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | 不支持 | 返回 1047 |
 | `LOAD DATA LOCAL INFILE` | 不支持 | 用 Stream Load 代替 |
 
-`COM_QUERY` 多语句在 **P6** 落地，P4 不提前做：在协议层拆开，对 `QueryBackend` 多次 `execute`，按顺序写出多个结果集；不要扩展 `execute` 一次返回多个 `QueryOutput`。核心继续「一次一条」（现有会话层对多语句返回 Unsupported，可保持，由协议层拆分）。中途失败：已成功的结果仍发给客户端，随后跟 ERR，停止后续语句。P6 实现多语句时，握手必须声明 `CLIENT_MULTI_STATEMENTS` 与 `CLIENT_MULTI_RESULTS`。客户端未声明 `MULTI_STATEMENTS` 却发来带分号的多语句：拒绝并报错，不得静默只跑第一条，也不得全部执行。P4 尚未实现多语句、上游握手也还没有这两位时，会话层继续对整段多语句返回 Unsupported，可接受。与事务语句组合时仍是「每条语句独立提交」（#53 / §6.7）。
+`COM_QUERY` 多语句在 **P6** 落地，P4 不提前做：在协议层拆开，对 `QueryBackend` 多次 `execute`，按顺序写出多个结果集；不要扩展 `execute` 一次返回多个 `QueryOutput`。核心继续「一次一条」（现有会话层对多语句返回 Unsupported，可保持，由协议层拆分）。中途失败：已成功的结果仍发给客户端，随后跟 ERR，停止后续语句。P6 实现多语句时，握手必须声明 `CLIENT_MULTI_STATEMENTS` 与 `CLIENT_MULTI_RESULTS`。客户端未声明 `MULTI_STATEMENTS` 却发来带分号的多语句：拒绝并报错，不得静默只跑第一条，也不得全部执行。P6 已按上述规则落地；会话层对未经拆分的整段多语句仍返回 Unsupported。与事务语句组合时仍是「每条语句独立提交」（#53 / §6.7）。
 
 `COM_FIELD_LIST`：P4 可按上游固定空 EOF 上线并登记差异（mysql CLI 在 USE 后会发这条，空列表主要影响补全，不阻断普通查询）。M5 签收前必须真正实现，不能把空 EOF 当作最终交付（需 fork）。
 

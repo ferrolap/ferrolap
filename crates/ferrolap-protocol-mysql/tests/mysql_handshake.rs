@@ -180,12 +180,12 @@ fn parse_greeting(payload: &[u8]) -> Greeting {
     }
 }
 
-fn assert_upstream_capability_gaps(capabilities: u32) {
+fn assert_p6_greeting_capabilities(capabilities: u32) {
     assert_ne!(capabilities & CLIENT_DEPRECATE_EOF, 0);
     assert_eq!(capabilities & CLIENT_SSL, 0);
-    assert_eq!(capabilities & CLIENT_TRANSACTIONS, 0);
-    assert_eq!(capabilities & CLIENT_MULTI_RESULTS, 0);
-    assert_eq!(capabilities & CLIENT_MULTI_STATEMENTS, 0);
+    assert_ne!(capabilities & CLIENT_TRANSACTIONS, 0);
+    assert_ne!(capabilities & CLIENT_MULTI_RESULTS, 0);
+    assert_ne!(capabilities & CLIENT_MULTI_STATEMENTS, 0);
 }
 
 const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
@@ -212,7 +212,7 @@ async fn read_greeting(addr: SocketAddr) -> Greeting {
 }
 
 #[tokio::test]
-async fn greeting_uses_configured_version_and_upstream_gaps() {
+async fn greeting_uses_configured_version_and_p6_capabilities() {
     let server = start("8.0.33-ferrolap").await;
     let first = read_greeting(server.local_addr()).await;
     let second = read_greeting(server.local_addr()).await;
@@ -224,7 +224,7 @@ async fn greeting_uses_configured_version_and_upstream_gaps() {
     assert_eq!(second.plugin, "mysql_native_password");
     assert_eq!(first.charset, 33);
     assert_eq!(second.charset, 33);
-    assert_upstream_capability_gaps(first.capabilities);
+    assert_p6_greeting_capabilities(first.capabilities);
     assert_ne!(first.salt.as_slice(), UPSTREAM_FIXED_SALT);
     assert_ne!(second.salt.as_slice(), UPSTREAM_FIXED_SALT);
     assert_ne!(first.salt, second.salt);
@@ -317,8 +317,7 @@ async fn accepted_backend_logs_in_and_disconnect_closes_the_session() {
         )
         .await
         .unwrap();
-    // Settings are supplied so mysql_async does not query @@ variables,
-    // which COM_QUERY does not serve yet.
+    // Settings skip optional @@ variable probes after login.
     let opts = mysql_async::OptsBuilder::default()
         .ip_or_hostname(server.local_addr().ip().to_string())
         .tcp_port(server.local_addr().port())

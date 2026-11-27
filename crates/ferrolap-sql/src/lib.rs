@@ -355,6 +355,68 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
     }
 }
 
+/// 将 COM_QUERY 文本按顶层分号拆成多条语句。
+///
+/// 使用与 [`parse_statements`] 相同的 Ferrolap 词法器（含 `SHOW LIKE` 模式规则）。
+/// 引号、反引号与注释内的分号不会断开。只含空白或注释的片段会被跳过。
+/// 单条语句末尾的分号仍只得到一条语句。词法失败时返回解析错误，整段都不执行。
+pub fn split_statements(sql: &str) -> Result<Vec<&str>> {
+    let dialect = FerrolapDialect::default();
+    let tokens = tokenize_sql(&dialect, sql)
+        .map_err(|error| Error::parse(ParserError::from(error).to_string()))?;
+    let mut out = Vec::new();
+    let mut start = None;
+    let mut end = None;
+    for token in tokens {
+        match &token.token {
+            Token::Whitespace(_) => {}
+            Token::EOF => break,
+            Token::SemiColon => {
+                if let (Some(s), Some(e)) = (start, end) {
+                    out.push(&sql[s..e]);
+                }
+                start = None;
+                end = None;
+            }
+            _ => {
+                let s = location_to_offset(sql, token.span.start);
+                let e = location_to_offset(sql, token.span.end);
+                if start.is_none() {
+                    start = Some(s);
+                }
+                end = Some(e);
+            }
+        }
+    }
+    if let (Some(s), Some(e)) = (start, end) {
+        out.push(&sql[s..e]);
+    }
+    Ok(out)
+}
+
+/// 将 sqlparser 的行/列位置（从 1 起算，按 Unicode 标量计列，遇换行重置）转为字节偏移。
+///
+/// `Span.end` 按词法器示例视为开区间终点。
+fn location_to_offset(sql: &str, loc: sqlparser::tokenizer::Location) -> usize {
+    if loc.line == 0 || loc.column == 0 {
+        return 0;
+    }
+    let mut line = 1u64;
+    let mut column = 1u64;
+    for (index, ch) in sql.char_indices() {
+        if line == loc.line && column == loc.column {
+            return index;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    sql.len()
+}
+
 /// Check a string literal against its VARCHAR character limit.
 pub fn check_varchar_literal(value: &str, limit: usize) -> VarcharCheck {
     check_varchar_chars(value, limit)
@@ -514,5 +576,58 @@ mod tests {
             check_varchar_literal("ab", 1),
             VarcharCheck::TooManyChars { .. }
         ));
+    }
+
+    #[test]
+    fn split_statements_keeps_a_trailing_semicolon_as_one_statement() {
+        assert_eq!(split_statements("SELECT 1").unwrap(), vec!["SELECT 1"]);
+        assert_eq!(split_statements("SELECT 1;").unwrap(), vec!["SELECT 1"]);
+        assert_eq!(
+            split_statements("  SELECT 1 ;  ").unwrap(),
+            vec!["SELECT 1"]
+        );
+        assert_eq!(
+            split_statements("SELECT 1; SELECT 2").unwrap(),
+            vec!["SELECT 1", "SELECT 2"]
+        );
+        assert_eq!(
+            split_statements("SELECT 1; ; SELECT 2;").unwrap(),
+            vec!["SELECT 1", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn split_statements_does_not_split_on_quoted_or_commented_semicolons() {
+        assert_eq!(
+            split_statements("SELECT 'a;b'; SELECT 2").unwrap(),
+            vec!["SELECT 'a;b'", "SELECT 2"]
+        );
+        assert_eq!(
+            split_statements("SELECT 1 FROM `t;x`").unwrap(),
+            vec!["SELECT 1 FROM `t;x`"]
+        );
+        assert_eq!(
+            split_statements("SELECT /* ; */ 1; SELECT 2").unwrap(),
+            vec!["SELECT /* ; */ 1", "SELECT 2"]
+        );
+        assert_eq!(
+            split_statements(r#"SHOW VARIABLES LIKE 'a;b'"#).unwrap(),
+            vec![r#"SHOW VARIABLES LIKE 'a;b'"#]
+        );
+        assert_eq!(
+            split_statements(r#"SHOW VARIABLES LIKE 'a;b'; SELECT 1"#).unwrap(),
+            vec![r#"SHOW VARIABLES LIKE 'a;b'"#, "SELECT 1"]
+        );
+        assert_eq!(
+            split_statements("SELECT '中;文'").unwrap(),
+            vec!["SELECT '中;文'"]
+        );
+    }
+
+    #[test]
+    fn split_statements_skips_comment_only_segments_and_rejects_lex_errors() {
+        assert!(split_statements("  ;  /* x */  ").unwrap().is_empty());
+        assert!(split_statements("-- only comment").unwrap().is_empty());
+        assert!(split_statements("SELECT 'unterminated").is_err());
     }
 }
