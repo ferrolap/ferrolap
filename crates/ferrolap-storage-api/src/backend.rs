@@ -1,7 +1,10 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ferrolap_common::{Error, Result, StorageBackend, StorageConfig};
 use object_store::{ObjectStore, memory::InMemory};
+
+use crate::DurableLocalFileSystem;
 
 /// Whether the metadata store keeps its state in process memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,20 +20,20 @@ pub enum MetaStoreKind {
 /// Clone the returned [`Arc`] to share the same instance between the table
 /// format (writes) and DataFusion's `RuntimeEnv` (reads).
 ///
-/// M1 implements only `memory`. Its objects exist only in process memory and
-/// are lost when the process exits.
-/// The `local` and `s3` backends return `Unsupported` pending storage S1.
-/// The memory backend works independently of the `object_store` features
-/// `fs` and `aws`.
+/// `memory` keeps objects in process memory; they are lost when the process
+/// exits. `local` opens [`DurableLocalFileSystem`] at `<data_dir>/storage`.
+/// `s3` still returns `Unsupported` pending the MinIO path.
 pub fn build_object_store(cfg: &StorageConfig) -> Result<Arc<dyn ObjectStore>> {
-    let backend = match cfg.backend {
-        StorageBackend::Memory => return Ok(Arc::new(InMemory::new())),
-        StorageBackend::Local => "local",
-        StorageBackend::S3 => "s3",
-    };
-    Err(Error::unsupported(format!(
-        "storage.backend = {backend} is not available in M1 (storage S1 / 存储 S1)"
-    )))
+    match cfg.backend {
+        StorageBackend::Memory => Ok(Arc::new(InMemory::new())),
+        StorageBackend::Local => {
+            let root = PathBuf::from(&cfg.data_dir).join("storage");
+            Ok(Arc::new(DurableLocalFileSystem::open(root)?))
+        }
+        StorageBackend::S3 => Err(Error::unsupported(
+            "storage.backend = s3 is not available (storage S1 / 存储 S1)",
+        )),
+    }
 }
 
 /// Checks metadata and object-store pairing, then builds the configured object store.
@@ -62,10 +65,38 @@ pub fn check_meta_object_store_pairing(meta: MetaStoreKind, backend: StorageBack
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path as FsPath, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use ferrolap_common::{Config, ErrorKind};
     use object_store::{ObjectStoreExt, path::Path};
 
     use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn path(&self) -> &FsPath {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch_dir(tag: &str) -> ScratchDir {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("ferrolap-q3-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        ScratchDir(path)
+    }
 
     #[tokio::test]
     async fn memory_object_store_shares_data_between_clones() {
@@ -83,14 +114,32 @@ mod tests {
     }
 
     #[test]
-    fn local_and_s3_are_reserved_for_storage_s1() {
-        for backend in ["local", "s3"] {
-            let cfg = Config::load_str(&format!("[storage]\nbackend = {backend:?}")).unwrap();
-            let err = build_object_store(&cfg.storage).unwrap_err();
-            assert_eq!(err.kind(), &ErrorKind::Unsupported);
-            assert!(err.message().contains(backend));
-            assert!(err.message().contains("存储 S1"));
-        }
+    fn s3_is_still_unsupported() {
+        let cfg = Config::load_str("[storage]\nbackend = \"s3\"").unwrap();
+        let err = build_object_store(&cfg.storage).unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        assert!(err.message().contains("s3"));
+        assert!(err.message().contains("存储 S1"));
+    }
+
+    #[tokio::test]
+    async fn local_backend_uses_data_dir_storage() {
+        let scratch = scratch_dir("factory-local");
+        let cfg = StorageConfig {
+            backend: StorageBackend::Local,
+            data_dir: scratch.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let store = build_object_store(&cfg).unwrap();
+        let root = scratch.path().join("storage");
+        assert!(root.is_dir());
+
+        let path = Path::from("prefix/obj");
+        let payload = bytes::Bytes::from_static(b"from-factory");
+        store.put(&path, payload.clone().into()).await.unwrap();
+        let reopened = crate::DurableLocalFileSystem::open(&root).unwrap();
+        let got = reopened.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(got, payload);
     }
 
     #[test]
@@ -98,16 +147,20 @@ mod tests {
         use ErrorKind::{InvalidArgument, Unsupported};
         use MetaStoreKind::{Durable, Memory};
 
+        let scratch = scratch_dir("pairing");
+        let data_dir = scratch.path().to_string_lossy().into_owned();
+
         for (meta, backend, expected_error) in [
             (Memory, StorageBackend::Memory, None),
             (Memory, StorageBackend::Local, Some(InvalidArgument)),
             (Memory, StorageBackend::S3, Some(InvalidArgument)),
             (Durable, StorageBackend::Memory, None),
-            (Durable, StorageBackend::Local, Some(Unsupported)),
+            (Durable, StorageBackend::Local, None),
             (Durable, StorageBackend::S3, Some(Unsupported)),
         ] {
             let cfg = StorageConfig {
                 backend,
+                data_dir: data_dir.clone(),
                 ..Default::default()
             };
             let result = build_object_store_for(meta, &cfg);

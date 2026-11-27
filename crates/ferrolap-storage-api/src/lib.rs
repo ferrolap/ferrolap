@@ -25,6 +25,7 @@ mod ddl;
 mod file_codec;
 mod format;
 mod head;
+mod local;
 mod manifest;
 mod mem;
 mod mem_commit;
@@ -50,6 +51,7 @@ pub use format::{
     SegmentWriteContext, SegmentWriter, TableFormat, TableHandle, TableReader, TableWriter,
 };
 pub use head::EngineKind;
+pub use local::DurableLocalFileSystem;
 pub use manifest::{
     ColumnRange, ColumnStats, DataFileEntry, DeletionVectorRef, FileId, MANIFEST_FORMAT_VERSION,
     Manifest, ManifestKind, ManifestOrigin, ManifestRef, ResolvedSnapshot, SNAPSHOT_FORMAT_VERSION,
