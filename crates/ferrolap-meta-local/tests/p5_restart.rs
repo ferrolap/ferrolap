@@ -20,7 +20,7 @@ use ferrolap_catalog::{
     database_name_key, encode_database_meta, table_head_key,
 };
 use ferrolap_common::{ColumnId, DbId, Error, Result, TableId, TxnId};
-use ferrolap_meta_local::RedbMetaStore;
+use ferrolap_meta_local::{RedbMetaStore, set_write_in_flight_hook};
 use ferrolap_types::LogicalType;
 
 const READ: ReadOptions = ReadOptions {
@@ -468,6 +468,33 @@ fn pair_ops(index: u32) -> Vec<MetaOp> {
     ]
 }
 
+fn wait_for_file(path: &Path, timeout: Duration, what: &str) {
+    let started = Instant::now();
+    while !path.exists() {
+        assert!(
+            started.elapsed() < timeout,
+            "timed out waiting for {what} at {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn install_in_flight_hook(dir: &Path, index: u32) {
+    let in_flight = dir.join("in_flight");
+    let log_path = dir.join("progress.log");
+    set_write_in_flight_hook(Some(Arc::new(move || {
+        append_progress(&log_path, &format!("BEGIN {index}"));
+        std::fs::write(&in_flight, index.to_string()).expect("in_flight");
+        if let Ok(file) = std::fs::File::open(&in_flight) {
+            file.sync_all().expect("in_flight fsync");
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    })));
+}
+
 fn append_progress(path: &Path, line: &str) {
     let mut log = std::fs::OpenOptions::new()
         .create(true)
@@ -497,8 +524,17 @@ impl HelperChild {
     }
 
     fn kill_and_wait(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill().expect("SIGKILL helper");
+        let status = self.child.wait().expect("wait helper");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                status.signal(),
+                Some(9),
+                "helper must exit from SIGKILL, got {status:?}"
+            );
+        }
     }
 }
 
@@ -557,41 +593,21 @@ fn maybe_run_helper() {
                 write_expect_file(&dir, &expect);
                 println!("APPLIED");
                 let _ = std::io::stdout().flush();
-                // Keep the store open until SIGKILL so this is not a clean close.
-                loop {
-                    std::thread::sleep(Duration::from_secs(60));
-                }
+                // Start a committable batch, then hold inside the write path until SIGKILL.
+                install_in_flight_hook(&dir, 1);
+                let _ = store.write_batch(pair_ops(1)).await;
             });
         }
         "atomic-loop" => {
             let log_path = dir.join("progress.log");
-            let armed_path = dir.join("armed");
-            let go_path = dir.join("go");
             runtime.block_on(async {
                 let store = open(&db_path);
                 // Pair 0 is a committed warmup so restart always has a known Applied baseline.
                 let outcome = store.write_batch(pair_ops(0)).await.expect("warmup pair");
                 assert_applied(outcome, "warmup pair 0");
                 append_progress(&log_path, "APPLIED 0");
-                append_progress(&log_path, "BEGIN 1");
-                std::fs::write(&armed_path, b"1").expect("armed");
-                let armed = std::fs::File::open(&armed_path).expect("armed reopen");
-                armed.sync_all().expect("armed fsync");
-                let wait_go = Instant::now();
-                while !go_path.exists() {
-                    assert!(
-                        wait_go.elapsed() < Duration::from_secs(20),
-                        "parent must arm pair 1"
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                let outcome = store.write_batch(pair_ops(1)).await.expect("armed pair");
-                assert_applied(outcome, "armed pair 1");
-                append_progress(&log_path, "APPLIED 1");
-                // Hold the store open if the parent has not already killed us.
-                loop {
-                    std::thread::sleep(Duration::from_secs(60));
-                }
+                install_in_flight_hook(&dir, 1);
+                let _ = store.write_batch(pair_ops(1)).await;
             });
         }
         other => panic!("unknown FERROLAP_P5_HELPER={other:?}"),
@@ -828,10 +844,18 @@ fn run_applied_kill_rounds(rounds: u32, tag: &str) {
             Stdio::piped(),
         );
         child.wait_applied();
+        wait_for_file(
+            &dir.path().join("in_flight"),
+            Duration::from_secs(10),
+            "in-flight hook",
+        );
         child.kill_and_wait();
         let store = Arc::new(open(&dir.db_path()));
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(assert_restart_sequence(store, dir.path()));
+        runtime.block_on(async {
+            assert_restart_sequence(Arc::clone(&store), dir.path()).await;
+            assert_pair(store.as_ref(), 1, None, round).await;
+        });
     }
 }
 
@@ -882,17 +906,11 @@ fn run_mid_write_kill_rounds(rounds: u32) {
     for round in 0..rounds {
         let dir = ScratchDir::new(&format!("mid-{round}"));
         let mut child = HelperChild::spawn(dir.path(), "atomic-loop", &[], Stdio::null());
-        let armed_path = dir.path().join("armed");
-        let started = Instant::now();
-        while !armed_path.exists() {
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "round {round}: helper must arm pair 1"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        // Release the armed batch, then SIGKILL before or during its return.
-        std::fs::write(dir.path().join("go"), b"1").expect("go");
+        wait_for_file(
+            &dir.path().join("in_flight"),
+            Duration::from_secs(10),
+            "in-flight hook",
+        );
         child.kill_and_wait();
 
         let log = std::fs::read_to_string(dir.path().join("progress.log")).unwrap_or_default();
@@ -902,19 +920,17 @@ fn run_mid_write_kill_rounds(rounds: u32) {
         );
         assert!(
             log.contains("BEGIN 1"),
-            "round {round}: pair 1 must have started before kill"
+            "round {round}: pair 1 must have started inside write_batch before kill"
+        );
+        assert!(
+            !log.contains("APPLIED 1"),
+            "round {round}: in-flight hook must run before commit/return"
         );
         let store = open(&dir.db_path());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             assert_pair(&store, 0, Some(true), round).await;
-            // If APPLIED 1 made the log, the write returned and both keys must match.
-            // If not, the in-flight pair is still all-or-nothing with those values.
-            if log.contains("APPLIED 1") {
-                assert_pair(&store, 1, Some(true), round).await;
-            } else {
-                assert_pair(&store, 1, None, round).await;
-            }
+            assert_pair(&store, 1, None, round).await;
             assert_pair(&store, 2, Some(false), round).await;
         });
     }
