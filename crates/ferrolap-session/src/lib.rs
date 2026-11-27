@@ -20,7 +20,7 @@ use arrow::array::{RecordBatch, StringArray, UInt64Array};
 use async_trait::async_trait;
 use ferrolap_catalog::{
     CatalogStore, CommitExtras, DatabaseMeta, MemMetaStore, MetaCatalogStore, MetaStore,
-    MetaTxnManager, ReadOptions, TableMeta, TxnOwner, table_head_key,
+    MetaTxnManager, ReadOptions, TableMeta, TxnManager, TxnOwner, table_head_key,
 };
 use ferrolap_common::{
     Config, DbId, Error, ErrorKind, Result, SchedulingGroupId, TableId, TxnId, parse_duration,
@@ -46,6 +46,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+mod cleanup;
 mod insert;
 
 #[derive(Clone, Copy)]
@@ -55,16 +56,16 @@ enum Admission {
     InsertSelect,
 }
 
-/// Process-local engine with a shared in-memory catalog and table store.
+/// Process-local engine with shared metadata and an in-memory object store.
 pub struct Engine {
     executor: DataFusionExecutor,
-    catalog: MetaCatalogStore<MemMetaStore>,
-    metadata: Arc<MemMetaStore>,
+    catalog: MetaCatalogStore<dyn MetaStore>,
+    metadata: Arc<dyn MetaStore>,
     format: MemEngine,
-    committer: MemCommitter<MemMetaStore>,
+    committer: MemCommitter,
     #[cfg(test)]
     before_insert_publish: Option<fn(&Engine, u64)>,
-    transactions: Arc<MetaTxnManager<MemMetaStore>>,
+    transactions: Arc<MetaTxnManager<dyn MetaStore>>,
     txn_timeout: Duration,
     objects: Arc<dyn ObjectStore>,
     create_max_age: Duration,
@@ -77,6 +78,14 @@ pub struct Engine {
     queue_timeout: Duration,
     query_timeout: Duration,
     memory_limit_percent: u8,
+    cleanup: cleanup::Cleanup,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Finish queued transaction cleanup before the metadata store goes away.
+        self.cleanup.drain();
+    }
 }
 
 struct RunningQuery {
@@ -122,6 +131,14 @@ impl Engine {
 
     /// Construct an in-memory engine with the supplied admission and query limits.
     pub fn open_with_config(config: &Config) -> Result<Self> {
+        Self::open_with_config_and_store(config, Arc::new(MemMetaStore::new()))
+    }
+
+    /// Construct an engine using the supplied metadata store and in-memory objects.
+    pub fn open_with_config_and_store(
+        config: &Config,
+        metadata: Arc<dyn MetaStore>,
+    ) -> Result<Self> {
         config.validate()?;
         let concurrency = config.server.max_concurrent_queries;
         if concurrency > Semaphore::MAX_PERMITS {
@@ -137,14 +154,13 @@ impl Engine {
             ));
         }
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
-        let metadata = Arc::new(MemMetaStore::new());
         let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let memory_limit_percent = config.query.memory_limit_percent()?;
         Ok(Self {
             executor: DataFusionExecutor::with_memory_percent(memory_limit_percent),
             catalog: MetaCatalogStore::new(metadata.clone()),
             format: MemEngine::column(objects.clone(), metadata.clone()),
-            committer: MemCommitter::new_in_memory(metadata.clone(), objects.clone()),
+            committer: MemCommitter::new(metadata.clone(), objects.clone()),
             #[cfg(test)]
             before_insert_publish: None,
             transactions: Arc::new(MetaTxnManager::new(
@@ -172,7 +188,24 @@ impl Engine {
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
             memory_limit_percent,
+            cleanup: cleanup::Cleanup::default(),
         })
+    }
+
+    /// Recover interrupted transactions and database drops before serving requests.
+    pub async fn recover_on_startup(&self) -> Result<()> {
+        self.transactions.recover_on_startup().await?;
+        self.ddl_executor().resume_database_drops().await
+    }
+
+    fn ddl_executor(&self) -> DdlExecutor<'_> {
+        DdlExecutor::new(
+            &self.catalog,
+            self.metadata.as_ref(),
+            &self.format,
+            self.objects.clone(),
+            self.create_max_age,
+        )
     }
 
     /// Return the configured query executor's name.
@@ -493,13 +526,7 @@ impl EmbeddedSession<'_> {
         let current = self.database.lock().unwrap().clone();
         match statement {
             ParsedStatement::Ddl(ddl) => {
-                let executor = DdlExecutor::new(
-                    &engine.catalog,
-                    engine.metadata.as_ref(),
-                    &engine.format,
-                    engine.objects.clone(),
-                    engine.create_max_age,
-                );
+                let executor = engine.ddl_executor();
                 if let DdlOutcome::TruncateTarget(Some(id)) =
                     executor.execute(ddl, current.as_deref()).await?
                 {

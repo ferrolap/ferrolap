@@ -82,11 +82,11 @@ pub trait CatalogStore: Send + Sync {
 }
 
 /// Catalog implementation backed by a shared metadata store.
-pub struct MetaCatalogStore<S: MetaStore> {
+pub struct MetaCatalogStore<S: MetaStore + ?Sized> {
     store: Arc<S>,
 }
 
-impl<S: MetaStore> MetaCatalogStore<S> {
+impl<S: MetaStore + ?Sized> MetaCatalogStore<S> {
     /// Uses the given metadata store for catalog reads and atomic batches.
     pub fn new(store: Arc<S>) -> Self {
         Self { store }
@@ -191,7 +191,7 @@ impl<S: MetaStore> MetaCatalogStore<S> {
 }
 
 #[async_trait]
-impl<S: MetaStore> CatalogStore for MetaCatalogStore<S> {
+impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
     async fn create_database(&self, name: &str) -> Result<DbId> {
         let id = DbId(self.allocate_id(IdSequence::Db).await?);
         let name_key = database_name_key(name);

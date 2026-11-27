@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ferrolap_catalog::{
-    CatalogStore, DatabaseMeta, Ddl, MetaStore, ReadOptions, TableDefinition, TableMeta, TableName,
-    table_head_key,
+    CatalogStore, DatabaseMeta, Ddl, KeyRange, MetaStore, ReadOptions, TableDefinition, TableMeta,
+    TableName, table_head_key,
 };
-use ferrolap_common::{AlreadyExistsTarget, Error, ErrorKind, Result, TableId};
+use ferrolap_common::{AlreadyExistsTarget, DbId, Error, ErrorKind, Result, TableId};
 use object_store::ObjectStore;
 
 use crate::{
@@ -48,6 +48,35 @@ impl<'a> DdlExecutor<'a> {
             format,
             objects,
             create_max_age,
+        }
+    }
+
+    /// Resumes database drops recorded before the process stopped.
+    pub async fn resume_database_drops(&self) -> Result<()> {
+        const PREFIX: &[u8] = b"g/dropdb/";
+        let range = KeyRange::prefix(PREFIX);
+        let mut cursor = None;
+        loop {
+            let page = self
+                .metadata
+                .list(range.clone(), 256, cursor, ReadOptions::default())
+                .await
+                .map_err(|err| Error::internal(format!("list pending database drops: {err}")))?;
+            for (key, _) in page.pairs {
+                let id = key
+                    .as_slice()
+                    .strip_prefix(PREFIX)
+                    .and_then(|suffix| suffix.try_into().ok())
+                    .map(u64::from_be_bytes)
+                    .ok_or_else(|| Error::internal("invalid pending database drop key"))?;
+                self.catalog
+                    .finish_drop_database(DbId(id), head_prefix)
+                    .await?;
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(());
+            }
         }
     }
 

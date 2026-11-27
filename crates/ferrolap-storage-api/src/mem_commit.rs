@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
 use std::future::{Future, ready};
 use std::sync::Arc;
@@ -37,11 +38,50 @@ pub struct MemCommitter<S: MetaStore + ?Sized = dyn MetaStore> {
     store: Arc<dyn ObjectStore>,
 }
 
+impl<S: MetaStore + ?Sized> Clone for MemCommitter<S> {
+    fn clone(&self) -> Self {
+        Self {
+            meta: self.meta.clone(),
+            store: self.store.clone(),
+        }
+    }
+}
+
 impl MemCommitter {
     /// Uses the same stores as the table handles. Pair MemMetaStore only with
     /// an in-memory object store.
     pub fn new(meta: Arc<dyn MetaStore>, store: Arc<dyn ObjectStore>) -> Self {
         Self { meta, store }
+    }
+
+    /// Checks cancellation or the deadline at each attempt's publication point.
+    ///
+    /// With MemMetaStore the check runs under its metadata lock, after preconditions
+    /// pass. Other stores run it immediately before submitting the batch, so a
+    /// caller that needs a single publication point must treat a passed check as
+    /// final (see the INSERT publish gate in `ferrolap-session`). The check must
+    /// not access the metadata store.
+    pub async fn commit_checked(
+        &self,
+        table: TableId,
+        pending: crate::PendingCommit,
+        extras: CommitExtras,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<CommitOutcome> {
+        if let Some(meta) = (self.meta.as_ref() as &dyn Any).downcast_ref::<MemMetaStore>() {
+            return self
+                .commit_with(table, pending, extras, |ops| {
+                    ready(checked_memory_batch(meta, ops, &check))
+                })
+                .await;
+        }
+
+        let check = &check;
+        self.commit_with(table, pending, extras, |ops| async move {
+            check()?;
+            self.meta.write_batch(ops).await.map_err(meta_error)
+        })
+        .await
     }
 }
 
@@ -198,15 +238,18 @@ impl MemCommitter<MemMetaStore> {
         check: impl Fn() -> Result<()>,
     ) -> Result<CommitOutcome> {
         self.commit_with(table, pending, extras, |ops| {
-            ready(
-                self.meta
-                    .write_batch_checked(ops, &check)
-                    .map_err(meta_error)
-                    .and_then(|outcome| outcome),
-            )
+            ready(checked_memory_batch(self.meta.as_ref(), ops, &check))
         })
         .await
     }
+}
+
+fn checked_memory_batch(
+    meta: &MemMetaStore,
+    ops: Vec<MetaOp>,
+    check: impl Fn() -> Result<()>,
+) -> Result<BatchOutcome> {
+    meta.write_batch_checked(ops, check).map_err(meta_error)?
 }
 
 impl<S: MetaStore + ?Sized> MemCommitter<S> {

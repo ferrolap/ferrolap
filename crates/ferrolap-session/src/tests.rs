@@ -1820,3 +1820,25 @@ async fn set_updates_only_the_current_session_and_warns_for_unknown_variables() 
     assert_eq!(text_at(&reset, 3, 0), Some("utf8mb4_general_ci"));
     assert_eq!(integer_at(&reset, 4), 1);
 }
+
+#[test]
+fn open_with_config_does_not_create_data_dir_or_lock() {
+    let path = std::env::temp_dir().join(format!(
+        "ferrolap-session-memory-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut config = Config::default();
+    config.storage.data_dir = path.display().to_string();
+    let engine = Engine::open_with_config(&config).unwrap();
+    assert!(
+        !path.exists(),
+        "Engine::open_with_config must stay on MemMetaStore and not create data_dir"
+    );
+    drop(engine);
+    let _ = Engine::open();
+    assert!(!path.exists());
+}

@@ -8,26 +8,87 @@
 
 #![deny(missing_docs)]
 
+use std::error::Error as _;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
-use ferrolap_common::{Config, Result};
+use ferrolap_common::{Config, Error, Result};
+use ferrolap_meta_local::{DataDirLock, RedbMetaStore};
 use ferrolap_protocol::ProtocolFrontend;
 use ferrolap_protocol_mysql::MysqlFrontend;
 use ferrolap_session::Engine;
 
+/// Owns the assembled engine and holds its data directory lock until shutdown.
+pub struct Server {
+    engine: Engine,
+    _data_dir_lock: Option<DataDirLock>,
+}
+
+impl Deref for Server {
+    type Target = Engine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl fmt::Debug for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Server")
+            .field("executor", &self.executor_name())
+            .field("data_dir_lock", &self._data_dir_lock)
+            .finish()
+    }
+}
+
 /// Assemble the process scaffold and validate a configuration file if supplied.
-pub fn run_with(config: Option<&Path>) -> Result<Arc<Engine>> {
+///
+/// With a configuration file this holds `<data_dir>/LOCK`, opens the redb
+/// metadata store and runs startup recovery before returning. The call blocks
+/// the current thread, so async callers should run it on a blocking thread.
+/// The returned [`Server`] dereferences to the [`Engine`] (earlier versions
+/// returned `Arc<Engine>`); dropping it finishes queued transaction cleanup and
+/// then releases the lock.
+pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
     match config {
         None => {
             println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
-            Ok(Arc::new(Engine::open()))
+            Ok(Arc::new(Server {
+                engine: Engine::open(),
+                _data_dir_lock: None,
+            }))
         }
         Some(path) => {
             let loaded = Config::load_path(path)?;
             let listen = loaded.validate()?;
-            let engine = Arc::new(Engine::open_with_config(&loaded)?);
-            let frontends = build_frontends(&loaded, Arc::clone(&engine));
+            let data_dir = Path::new(&loaded.storage.data_dir);
+            let lock = DataDirLock::acquire(data_dir).map_err(|err| {
+                match err
+                    .source()
+                    .and_then(|source| source.downcast_ref::<io::Error>())
+                {
+                    Some(source) if source.kind() == io::ErrorKind::WouldBlock => {
+                        Error::conflict(err.to_string())
+                    }
+                    _ => Error::internal(err.to_string()),
+                }
+            })?;
+            let meta_dir = data_dir.join("meta");
+            fs::create_dir_all(&meta_dir).map_err(|err| {
+                Error::internal(format!(
+                    "create metadata directory {}: {err}",
+                    meta_dir.display()
+                ))
+            })?;
+            let metadata = RedbMetaStore::open(meta_dir.join("ferrolap.redb"))
+                .map_err(|err| Error::internal(err.to_string()))?;
+            let engine = Engine::open_with_config_and_store(&loaded, Arc::new(metadata))?;
+            recover(&engine)?;
+            let frontends = build_frontends(&loaded, &engine);
             let names = frontends
                 .iter()
                 .map(|frontend| frontend.name())
@@ -35,9 +96,28 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Engine>> {
                 .join(", ");
             println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
             println!("config ok ({names}); listen {listen}");
-            Ok(engine)
+            Ok(Arc::new(Server {
+                engine,
+                _data_dir_lock: Some(lock),
+            }))
         }
     }
+}
+
+fn recover(engine: &Engine) -> Result<()> {
+    // run_with is synchronous and may also be called from a Tokio runtime.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .map_err(|err| Error::internal(format!("create startup runtime: {err}")))?
+                    .block_on(engine.recover_on_startup())
+            })
+            .map_err(|err| Error::internal(format!("start recovery thread: {err}")))?
+            .join()
+            .map_err(|_| Error::internal("startup recovery thread panicked"))?
+    })
 }
 
 /// Validate the configuration and construct its enabled protocol frontends.
@@ -46,10 +126,10 @@ pub fn assemble_frontends(
     engine: Arc<Engine>,
 ) -> Result<Vec<Box<dyn ProtocolFrontend>>> {
     config.validate()?;
-    Ok(build_frontends(config, engine))
+    Ok(build_frontends(config, &engine))
 }
 
-fn build_frontends(config: &Config, engine: Arc<Engine>) -> Vec<Box<dyn ProtocolFrontend>> {
+fn build_frontends(config: &Config, engine: &Engine) -> Vec<Box<dyn ProtocolFrontend>> {
     let _ = engine.executor_name();
     let mut frontends: Vec<Box<dyn ProtocolFrontend>> = Vec::new();
     if config.mysql.enabled {
