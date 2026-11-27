@@ -939,3 +939,26 @@ async fn aborted_writer_returns_only_its_own_file_slots() {
     let err = retry.write(wide_batch(&table, &[4])).await.unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::ResourceExhausted, "{err}");
 }
+
+#[tokio::test]
+async fn failed_or_dropped_writer_returns_its_file_slots() {
+    let table = wide_table(41, BucketScheme::Random { buckets: 1 });
+    let harness = Harness::new(table.clone(), limit(2)).await;
+    let handle = harness.handle();
+    // finish() 在写 Manifest 后失败：已写段的槽位立即归还。
+    let mut failed = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    failed.write(wide_batch(&table, &[1])).await.unwrap();
+    harness.format.faults().fail_once(FaultPoint::AfterManifest);
+    let err = failed.finish().await.unwrap_err();
+    assert!(err.message().contains("injected"), "{err}");
+    // 写过段后未 finish 也未 abort 就被析构（例如请求被取消）：同样归还。
+    let mut dropped = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    dropped.write(wide_batch(&table, &[2])).await.unwrap();
+    drop(dropped);
+    // 同一事务的新 writer 拿到全部 2 个槽位，第 3 个仍超限（只归还一次）。
+    let mut retry = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    retry.write(wide_batch(&table, &[3])).await.unwrap();
+    retry.write(wide_batch(&table, &[4])).await.unwrap();
+    let err = retry.write(wide_batch(&table, &[5])).await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::ResourceExhausted, "{err}");
+}

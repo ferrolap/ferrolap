@@ -89,10 +89,18 @@ pub(crate) struct ColumnarWriter {
     /// cancelled: some segments may be written, so the writer must not
     /// produce a `PendingCommit` for a partial write.
     failed: bool,
-    /// Segments this writer wrote and keeps counted in `shared.files`;
-    /// returned by `abort()` (segments of finished writers stay counted
-    /// until the commit attempt).
+    /// Segments this writer wrote and keeps counted in `shared.files`.
+    /// `finish()` 成功产出 `PendingCommit` 时清零，计数随事务保留到提交或
+    /// 放弃；其余情况（`abort()`、`finish()` 失败、被取消或直接析构）都由
+    /// `Drop` 归还，且只归还一次。
     kept_files: u64,
+}
+
+impl Drop for ColumnarWriter {
+    fn drop(&mut self) {
+        self.shared
+            .release_files(std::mem::take(&mut self.kept_files));
+    }
 }
 
 fn file_limit_error(files: u64, limit: u32) -> Error {
@@ -484,6 +492,8 @@ impl TableWriter for ColumnarWriter {
                 columns: merged,
             });
         }
+        // 已写段的计数转交给事务，提交或放弃时随事务释放。
+        self.kept_files = 0;
         Ok(PendingCommit {
             txn: self.txn,
             base_version: self.head.version,
@@ -496,8 +506,9 @@ impl TableWriter for ColumnarWriter {
 
     async fn abort(self: Box<Self>) -> Result<()> {
         // Segments already flushed stay unreferenced and are left to GC (§6.1);
-        // they no longer count toward the transaction's file limit.
-        self.shared.release_files(self.kept_files);
+        // they no longer count toward the transaction's file limit (released
+        // by `Drop`).
+        drop(self);
         Ok(())
     }
 }
