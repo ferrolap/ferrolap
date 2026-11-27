@@ -19,7 +19,7 @@ last_updated: 2026-11-27
 > - 仓库 `ferrolap/ferrolap` main（查阅时最新提交 `042624954b488222682a8ee85176187b2a9fbdd6`）中的 `tests/sqllogictest/upstream/README.md`，以及同目录现状。
 > - `docs/test/test-plan.md`（doc_version 4，`last_updated: 2026-11-20`）§1.4、L3b、§3.2、§4.4 M2 第 5 条。
 > - `docs/test/m2-acceptance.md` 第 5 条（未完成：清单待评审、未导入、基线未建立）。
-> - 项目经理 2026-11-27 裁定（本文 §6）。DataFusion 配置 `SET` 未裁定前，相关 43 个文件不正式导入；该题已单独问架构师，定了再补。
+> - 项目经理 2026-11-27 裁定（本文 §6）。DataFusion 配置 `SET` 已由架构师裁定不放行（2026-11-27）：附录 A 的 43 个文件不进入 M2 上游正式导入集。
 
 ## 1. 目录与清单现状
 
@@ -74,7 +74,7 @@ last_updated: 2026-11-27
 
 | 子类 | 文件数 | query/statement | 推迟原因 |
 | --- | --- | --- | --- |
-| 仅依赖 `datafusion` 配置 `SET`（无外部表 / Parquet / COPY / `information_schema`） | 43 | 2,960 | **已裁定**：在 DataFusion 配置 `SET` 未裁定前，这 43 个文件不正式导入。该题已单独问架构师，定了再补。名单见附录 A。 |
+| 仅依赖 `datafusion` 配置 `SET`（无外部表 / Parquet / COPY / `information_schema`） | 43 | 2,960 | **已裁定**（架构师 2026-11-27，不放行 DataFusion 配置 `SET`）：这 43 个文件不进入 M2 上游正式导入集。名单见附录 A。不得改列入 A 类，本里程碑不导入。 |
 | 依赖 `information_schema`（可同时带 `SET`） | 5 | 137 | **已裁定**：这 5 个 B 类一律留到 M7 再评，不纳入本轮上游集。测试计划允许 M2 先做部分，指的是自写用例，不等于现在导入这 5 个上游文件。文件：`cast_to_type.slt`、`ident_normalization.slt`、`information_schema_columns.slt`、`information_schema_multiple_catalogs.slt`、`information_schema_table_types.slt`。 |
 | 依赖外部表 / Parquet / COPY（可同时带上述标记） | 84 | 7,689 | 需要改写或测试夹具，清单也写了「需改写或按失败登记」。改写方案未定，本里程碑不导入。 |
 
@@ -88,7 +88,7 @@ B 类完整文件名见候选清单。仅 `SET` 的 43 个文件名单见文末�
 2. **第 1 批（打通）**：从 candidate-A 中先导入体量较小、与标量表达式 / 字符串 / 日期算术 / 别名相关的文件，目的是打通导入流程、文件头和基线工具，而不是一次灌入全部 3,719 条。
 3. **第 2 批（A 类主体）**：其余 candidate-A 查询、聚合与 `array/` 等。`array/` 与 `functions/` 自写补测并行：上游文件是复用集，不替代测试开发工程师要补的自写函数 `.slt`。
 4. **第 3 批（A 类预期失败登记）**：§2.1 表中那 8 个文件。随本批导入，按 `unsupported` / `out-of-scope` 登记，不要求通过，也不因此改产品语义。
-5. **第 4 批及以后（需裁定或能力到位）**：仅 `SET` 的 B 类（等架构师裁定会话 `SET` 策略后再评）；外部表 / Parquet / COPY 的 B 类（等改写方案）；`information_schema` 的 5 个 B 类一律留到 M7 再评，不纳入本轮上游集。
+5. **第 4 批及以后（能力到位后再评）**：仅依赖 DataFusion 配置 `SET` 的 43 个 B 类已裁定不进入 M2 上游正式导入集（不改列入 A 类，本里程碑不导入）；外部表 / Parquet / COPY 的 B 类（等改写方案）；`information_schema` 的 5 个 B 类一律留到 M7 再评，不纳入本轮上游集。
 
 排除集全程不进入 `tests/sqllogictest/upstream/`。
 
@@ -156,7 +156,7 @@ B 类完整文件名见候选清单。仅 `SET` 的 43 个文件名单见文末�
 ## 6. 项目经理裁定（2026-11-27）
 
 1. **已裁定**：采纳「A 类 113 个文件作为正式导入集，B 类 132 个全部推迟」。
-2. **待架构师裁定**：DataFusion 配置 `SET` 未裁定前，附录 A 的 43 个文件不正式导入。该题已单独问架构师，定了再补本文。
+2. **已裁定**（架构师 2026-11-27，不放行 DataFusion 配置 `SET`）：附录 A 的 43 个文件不进入 M2 上游正式导入集。不得改列入 A 类，本里程碑不导入。公开 `SET` 语义仍是 MySQL 系统变量与客户端探测，走 `VarProvider`；「未知 `SET` 接受并 warning」只覆盖 MySQL 形态的未知系统变量。变量名以 `datafusion.` 开头的语句返回 `Unsupported`（1235 / 42000），不得接受并 warning。
 3. **已裁定**：§2.1 那 8 个 A 类文件随第 3 批导入，按 `unsupported` / `out-of-scope` 登记，不要求通过，也不因此改产品语义。
 4. **已裁定**：5 个 `EXCLUDE?` 维持默认不导入（G-15）。若以后要人工审读，仍不得把基准查询文本写入仓库。
 5. **已裁定**：基线路径采用 `docs/test/m2-upstream-slt-baseline.md` 与 `tests/sqllogictest/upstream/baseline.json`。
@@ -166,4 +166,4 @@ B 类完整文件名见候选清单。仅 `SET` 的 43 个文件名单见文末�
 
 `aggregate_memory_spill.slt`，`aggregates_topk.slt`，`array/array_any_match.slt`，`array/array_filter.slt`，`array/array_first.slt`，`array/array_transform.slt`，`async_udf.slt`，`cast.slt`，`datetime/current_date_timezone.slt`，`datetime/current_time_timezone.slt`，`datetime/date_part.slt`，`datetime/interval_mysql.slt`，`datetime/timestamps.slt`，`delete.slt`，`eliminate_outer_join.slt`，`floor_preimage.slt`，`functional_dependencies.slt`，`join_is_not_distinct_from.slt`，`join_limit_pushdown.slt`，`join_only.slt`，`limit_single_row_batches.slt`，`named_arguments.slt`，`negative_zero.slt`，`nested_loop_join_spill.slt`，`operator.slt`，`options.slt`，`ordered_aggregate_spill.slt`，`prepare.slt`，`propagate_empty_relation_outer_join.slt`，`push_down_filter_outer_joins.slt`，`push_down_filter_unnest.slt`，`push_down_topk_through_join.slt`，`pwmj.slt`，`simplify_predicates.slt`，`sort_merge_join.slt`，`sort_merge_join_spill.slt`，`string/string_view.slt`，`strings.slt`，`struct.slt`，`to_timestamp_timezone.slt`，`type_coercion.slt`，`update.slt`，`window_topn.slt`。
 
-其中 `delete.slt`、`update.slt` 即使将来放行 `SET`，也仍须按 M2 第 3 条的 `Unsupported` 口径登记，不能默认当作通过项。
+其中 `delete.slt`、`update.slt` 即使将来按其他理由再评，也仍须按 M2 第 3 条的 `Unsupported` 口径登记，不能默认当作通过项。

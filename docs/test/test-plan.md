@@ -252,7 +252,8 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | §6.3 | ⛔ 返回 1047 | M5 | 客户端 |
 | `LOAD DATA LOCAL INFILE` | §6.3 | ⛔ | M5 | 客户端 |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | §6.7 | ✅ 接受，但每条语句独立提交（`ROLLBACK` 不撤销已执行语句，登记为已知差异） | M5 | `.slt` + 客户端 |
-| 未知 `SET` | §6.7 | ✅ 接受并给 warning | M5 | 客户端 |
+| 未知 `SET`（仅 MySQL 形态的未知系统变量） | §6.7 | ✅ 接受并给 warning。不含 DataFusion 配置项 | M5 | 客户端 |
+| `datafusion.*` 配置 `SET` | §6.7 | ⛔ 返回 `Unsupported`（1235 / 42000），不得接受并 warning；不要用 1064（除非该语句按 MySQL 方言已经解析失败）；不要把已识别的 `datafusion.*` 当成 `InvalidArgument` 1210。全量或子集都不转发 | M5 | 客户端 |
 | `max_connections`（默认 1024）超限 | §7.3 | ✅ 拒绝新连接且错误明确 | M5 | 集成 |
 | 1000 个空闲连接内存 < 200MB | §9 M5 | ✅ | M5 | 资源测试 |
 | TLS | §6.1 | — 阶段 0 不支持 | — | — |
@@ -613,7 +614,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **用例设计思路**：
   - 握手 / 认证：正确 / 错误密码；未知用户；空密码 + 非回环监听；客户端默认 `caching_sha2_password` 触发 AuthSwitch；`CLIENT_CONNECT_WITH_DB` 指定不存在的库（1049）。
   - 结果集：0 行、1 行、跨多个 RecordBatch 的大结果集（验证流式、不物化，观察 RSS）；超宽行；每种类型 + NULL；`Dictionary` / `Utf8View` / `LargeUtf8` 列；DECIMAL 补零；DATETIME 微秒。
-  - 多语句：成功 + 失败混合时的结果序列；`SHOW WARNINGS` 跟在未知 `SET` 之后。
+  - 多语句：成功 + 失败混合时的结果序列；`SHOW WARNINGS` 跟在「MySQL 形态未知系统变量」的未知 `SET` 之后（「未知 `SET` 接受并 warning」不覆盖 DataFusion 配置项）。变量名以 `datafusion.` 开头的 `SET`（包括 `datafusion.execution.*`、`optimizer.*`、`sql_parser.*`、`catalog.*`、`runtime.*`、`explain.*` 等全部前缀，无论写成一段还是多段标识符）必须返回 `Unsupported`（1235 / 42000），不得接受并 warning。
   - 连接生命周期：`COM_PING`、`COM_QUIT`、客户端异常断开（半开连接）时服务端资源回收；查询执行中断开连接 → 查询被取消；`max_connections` 达上限。
   - 并发：多个连接并发查询与 DDL；同一连接的命令顺序性。
   - 错误路径：超过 `max_allowed_packet` 的请求；畸形包。`cargo fuzz` 覆盖 MySQL 包解析、SQL 解析（M6 再纳入 Stream Load 解码），放在 Linux 每日短时任务；**纳入费用估算，批准前禁用**（Q-T09）。

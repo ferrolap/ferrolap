@@ -1,9 +1,10 @@
 # Ferrolap 第一阶段技术方案：单机 MVP
 
 > **状态**：草案 v5（Draft）。以已合入的 main（`4a2d2bb`）为基准，合入 v3 及此后已确认的全部改动（存储设计 r3.15、数据接入 r6.4、查询引擎决策 D1–D15、性能基准 4 处修订、阶段 1 共享数据路线）。HSAP 已改为正式交付（项目经理 2026-11-13 拍板排期，含阶段 1 按 PK 的 UPSERT / DELETE）；Routine Load 保持阶段 1。保留 `txn_timeout` / `stream_load_max_timeout`（均 30m）和启动检查。
-> **日期**：2026-11-13（2026-11-20 修订：决策 A，见下）
+> **日期**：2026-11-13（2026-11-20 修订：决策 A，见下；2026-11-27 修订：§6.7 DataFusion 配置 SET，见下）
 > **修订（2026-11-20）**：按架构师决策 A（MetaStore 值用 `format_version = 1` 首字段的紧凑 JSON，决策记录 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），§5.3 的 `TableHead` 加 `format_version`（表状态仍是 `{version, snapshot_path, data_epoch}`），`TableReader::point_lookup` 改为 `Option<&dyn PointLookup>`，`CommitResult` 加 `table`；配套文档引用统一为存储 r3.13、元数据 r2.6、数据接入 r6.2。随后配套文档同步到存储 r3.14、元数据 r2.7、数据接入 r6.3（M1 待决项结论：建表顺序、`bucket_scheme_version`、`ScanRequest`；§6.6 错误映射表新增 `InvalidArgument`），本文接口代码无其他变化。
 > **修订（2026-11-20）**：按架构师决定，§5.6 同步表前缀规则，§6.6 补充 label 重复的 MySQL 错误映射。
+> **修订（2026-11-27）**：按架构师裁定（不放行 DataFusion 配置 `SET`），§6.7 写清公开 `SET` 只覆盖 MySQL 系统变量与客户端探测；变量名以 `datafusion.` 开头的语句返回 `Unsupported`（1235 / 42000），不得走「未知 `SET` 接受并 warning」。
 > **许可证**：Apache-2.0
 > **上游文档**：[Ferrolap 架构选型：主流 OLAP 系统逐模块对比](../architecture/olap-architecture-comparison.md)（主参考，对比 Doris、StarRocks、Hologres、ClickHouse、Databend、DuckDB、DataFusion、Snowflake）；较早的两方版本见 [doris-vs-starrocks.md](../archive/doris-vs-starrocks.md)。本文的“单机 MVP”即对比文档路线图中的“阶段 0”。
 > **仓库现状**（2026-11-13）：仓库里已有 `README.md`、`LICENSE`（Apache-2.0）、`NOTICE`，以及 `docs/` 下的文档，没有代码。第 3 节的 workspace 布局按“在这些已有文件旁新增 `crates/` 等目录”设计。
@@ -717,12 +718,14 @@ begin 阶段遇到重复 label 时，错误消息为 `label '<label>' already us
 | 客户端 | 典型探测语句 | 处理 |
 | --- | --- | --- |
 | `mysql` CLI | `select @@version_comment limit 1`、`SELECT DATABASE()`、`show databases/tables` | 系统变量 + SHOW |
-| Connector/J 8.x/9.x | `SELECT @@session.auto_increment_increment, @@character_set_*, @@collation_*, @@init_connect, @@interactive_timeout, @@license, @@lower_case_table_names, @@max_allowed_packet, @@net_write_timeout, @@performance_schema, @@sql_mode, @@system_time_zone, @@time_zone, @@transaction_isolation, @@wait_timeout`；`SET NAMES utf8mb4`；`SET character_set_results = NULL`；`SET autocommit=1` | `VarProvider` 系统变量表；未知 `SET` 接受并给 warning |
+| Connector/J 8.x/9.x | `SELECT @@session.auto_increment_increment, @@character_set_*, @@collation_*, @@init_connect, @@interactive_timeout, @@license, @@lower_case_table_names, @@max_allowed_packet, @@net_write_timeout, @@performance_schema, @@sql_mode, @@system_time_zone, @@time_zone, @@transaction_isolation, @@wait_timeout`；`SET NAMES utf8mb4`；`SET character_set_results = NULL`；`SET autocommit=1` | `VarProvider` 系统变量表；MySQL 形态的未知系统变量接受并给 warning（不含 `datafusion.*`，见表下） |
 | PyMySQL / Go 驱动 | `SET NAMES`、`SET AUTOCOMMIT`；Go 驱动用 `COM_STMT_*` | M5 / M7 |
 | DBeaver / BI | `SHOW VARIABLES LIKE`、`SHOW FULL COLUMNS`、`SHOW WARNINGS`、`SELECT CONNECTION_ID()`、`information_schema.*` | M7 |
 | 事务语句 | `BEGIN` / `COMMIT` / `ROLLBACK` | 接受，但每条语句独立提交 |
 
 探测语句清单维护在 `tests/clients/probe_queries.md`。
+
+公开 `SET` 语义仍是 MySQL 系统变量与客户端探测（`SET NAMES`、`SET @@...`、`SET autocommit` 等），走 `VarProvider`。「未知 `SET` 接受并给 warning」只覆盖 MySQL 形态的未知系统变量，不覆盖 DataFusion 配置项。变量名以 `datafusion.` 开头的语句（包括 `datafusion.execution.*`、`optimizer.*`、`sql_parser.*`、`catalog.*`、`runtime.*`、`explain.*` 等全部前缀，无论写成一段还是多段标识符）返回 `Unsupported`（1235 / 42000）：不得走「未知 `SET` 接受并 warning」（配置会被忽略，上游用例会假绿）；不要用 1064，除非该语句按 MySQL 方言已经解析失败；不要把已识别的 `datafusion.*` 当成 `InvalidArgument` 1210。全量或子集都不转发，以免把引擎内部配置泄漏为产品 API。理由包括：用户 SQL 表面是 MySQL / Doris / StarRocks 兼容，不是 DataFusion SQL；会话必须保持 `datafusion.sql_parser.enable_ident_normalization = false`（G-15）；`target_partitions` 等与自有调度 / 后续 Cascades 不一致。测试工具若在进程内、SQL 之外注入 DataFusion 配置，只是试验装置，不构成会话 SQL 配置模型。（架构师 2026-11-27 裁定：不放行 DataFusion 配置 `SET`。）
 
 ### 6.8 标识符规则（已决策：先按 MySQL 兼容，为 PG 预留）
 
