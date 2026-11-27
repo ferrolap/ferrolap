@@ -168,9 +168,52 @@ pub struct AuthConfig {
 pub struct AuthUser {
     /// Account name used at login.
     pub name: String,
-    /// Configured SHA-1 password hash. An empty string represents an empty password.
+    /// MySQL `mysql.user` style hash: 40 hex digits of `SHA1(SHA1(password))`,
+    /// with an optional leading `*`, case-insensitive. An empty string is an
+    /// empty password. See [`AuthUser::password_hash`].
     #[serde(default)]
     pub password_sha1: String,
+}
+
+impl AuthUser {
+    /// Parse [`Self::password_sha1`].
+    ///
+    /// Returns `None` for an empty password and the 20 raw bytes of
+    /// `SHA1(SHA1(password))` otherwise. Any other value is rejected.
+    pub fn password_hash(&self) -> Result<Option<[u8; 20]>> {
+        parse_password_sha1(&self.password_sha1).ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "invalid auth.users configuration: password_sha1 for {:?} must be empty or 40 hex digits of SHA1(SHA1(password)), optionally prefixed with '*'",
+                self.name
+            ))
+        })
+    }
+
+    /// [`Self::password_sha1`] in its stored form: uppercase 40 hex digits
+    /// without the leading `*`, or empty. `None` if the value is invalid.
+    pub fn normalized_password_sha1(&self) -> Option<String> {
+        let hash = parse_password_sha1(&self.password_sha1)?;
+        Some(match hash {
+            None => String::new(),
+            Some(bytes) => bytes.iter().map(|byte| format!("{byte:02X}")).collect(),
+        })
+    }
+}
+
+/// `Some(None)` for empty, `Some(Some(bytes))` for a valid hash, `None` if invalid.
+fn parse_password_sha1(raw: &str) -> Option<Option<[u8; 20]>> {
+    if raw.is_empty() {
+        return Some(None);
+    }
+    let hex = raw.strip_prefix('*').unwrap_or(raw);
+    if hex.len() != 40 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0u8; 20];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(Some(bytes))
 }
 
 fn default_true() -> bool {
@@ -286,13 +329,15 @@ impl Config {
                     user.name
                 )));
             }
+            user.password_hash()?;
         }
-        if root_has_empty_password(&self.auth.users) && !listen.is_loopback() {
+        if let Some(name) = first_empty_password_user(&self.auth.users)
+            && !listen.is_loopback()
+        {
             return Err(Error::new(
                 crate::ErrorKind::AccessDenied,
                 format!(
-                    "refusing to start: root has an empty password and listen_host {} is not loopback",
-                    listen
+                    "refusing to start: user {name:?} has an empty password and listen_host {listen} is not loopback"
                 ),
             ));
         }
@@ -397,13 +442,30 @@ pub fn parse_duration(raw: &str) -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
-fn root_has_empty_password(users: &[AuthUser]) -> bool {
-    // §6.2's default is root with an empty password. A missing root entry is
-    // that default, not an absent empty-password user.
-    match users.iter().find(|user| user.name == "root") {
-        Some(user) => user.password_sha1.is_empty(),
-        None => true,
+/// The implicit account used when `[[auth.users]]` has no `root` entry.
+pub const IMPLICIT_ROOT_USER: &str = "root";
+
+/// Accounts that authentication accepts: the configured users, plus the
+/// implicit `root` with an empty password when no `root` entry exists
+/// (MVP §6.2).
+pub fn effective_auth_users(users: &[AuthUser]) -> Vec<AuthUser> {
+    let mut effective = users.to_vec();
+    if !users.iter().any(|user| user.name == IMPLICIT_ROOT_USER) {
+        effective.push(AuthUser {
+            name: IMPLICIT_ROOT_USER.to_owned(),
+            password_sha1: String::new(),
+        });
     }
+    effective
+}
+
+fn first_empty_password_user(users: &[AuthUser]) -> Option<String> {
+    // MVP §6.2 / Q-T12 as tightened on 2026-11-27: any account with an empty
+    // password, including the implicit root, refuses a non-loopback listen.
+    effective_auth_users(users)
+        .into_iter()
+        .find(|user| user.password_sha1.is_empty())
+        .map(|user| user.name)
 }
 
 #[cfg(test)]
@@ -533,9 +595,103 @@ mod tests {
         cfg.server.listen_host = "0.0.0.0".to_owned();
         cfg.auth.users.push(AuthUser {
             name: "root".to_owned(),
-            password_sha1: "abc".to_owned(),
+            password_sha1: ROOT_HASH.to_owned(),
         });
         cfg.validate().unwrap();
+    }
+
+    /// `SHA1(SHA1("password"))`, MySQL's `PASSWORD('password')`.
+    const ROOT_HASH: &str = "*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19";
+
+    #[test]
+    fn password_sha1_accepts_mysql_star_hex_in_any_case() {
+        let user = |hash: &str| AuthUser {
+            name: "u".to_owned(),
+            password_sha1: hash.to_owned(),
+        };
+        let upper = user(ROOT_HASH);
+        let lower = user("2470c0c06dee42fd1618bb99005adca2ec9d1e19");
+        assert_eq!(
+            upper.normalized_password_sha1().unwrap(),
+            "2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19"
+        );
+        assert_eq!(
+            lower.normalized_password_sha1(),
+            upper.normalized_password_sha1()
+        );
+        assert_eq!(
+            upper.password_hash().unwrap(),
+            lower.password_hash().unwrap()
+        );
+        assert_eq!(upper.password_hash().unwrap().unwrap()[0], 0x24);
+        assert_eq!(user("").password_hash().unwrap(), None);
+        assert_eq!(user("").normalized_password_sha1().unwrap(), "");
+        for bad in [
+            "abc",
+            "*",
+            "**2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19",
+            "2470C0C06DEE42FD1618BB99005ADCA2EC9D1E1Z",
+            "+470C0C06DEE42FD1618BB99005ADCA2EC9D1E19",
+            "2470C0C06DEE42FD1618BB99005ADCA2EC9D1E1é",
+        ] {
+            let bad_user = user(bad);
+            assert!(bad_user.normalized_password_sha1().is_none(), "{bad}");
+            let err = bad_user.password_hash().unwrap_err();
+            assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn invalid_password_sha1_refuses_to_start() {
+        let mut cfg = config();
+        cfg.auth.users.push(AuthUser {
+            name: "app".to_owned(),
+            password_sha1: "abc".to_owned(),
+        });
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("password_sha1"));
+    }
+
+    #[test]
+    fn any_empty_password_account_off_loopback_is_rejected() {
+        let mut cfg = config();
+        cfg.server.listen_host = "0.0.0.0".to_owned();
+        cfg.auth.users = vec![
+            AuthUser {
+                name: "root".to_owned(),
+                password_sha1: ROOT_HASH.to_owned(),
+            },
+            AuthUser {
+                name: "reader".to_owned(),
+                password_sha1: String::new(),
+            },
+        ];
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::AccessDenied);
+        assert!(err.message().contains("\"reader\" has an empty password"));
+        cfg.server.listen_host = "127.0.0.1".to_owned();
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn implicit_root_joins_configured_users_only_without_a_root_entry() {
+        let reader = AuthUser {
+            name: "reader".to_owned(),
+            password_sha1: ROOT_HASH.to_owned(),
+        };
+        let users = effective_auth_users(std::slice::from_ref(&reader));
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[1].name, "root");
+        assert!(users[1].password_sha1.is_empty());
+        let root = AuthUser {
+            name: "root".to_owned(),
+            password_sha1: ROOT_HASH.to_owned(),
+        };
+        assert_eq!(
+            effective_auth_users(std::slice::from_ref(&root)),
+            vec![root]
+        );
     }
 
     #[test]

@@ -47,6 +47,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+mod auth;
 mod background;
 mod cleanup;
 mod insert;
@@ -83,6 +84,7 @@ pub struct Engine {
     memory_limit_percent: u8,
     cleanup: cleanup::Cleanup,
     background: background::Background,
+    accounts: auth::Accounts,
 }
 
 impl Drop for Engine {
@@ -203,7 +205,9 @@ impl Engine {
         }
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
         let memory_limit_percent = config.query.memory_limit_percent()?;
+        let accounts = auth::Accounts::from_config(&config.auth.users)?;
         Ok(Self {
+            accounts,
             executor: DataFusionExecutor::with_memory_percent(memory_limit_percent),
             catalog: MetaCatalogStore::new(metadata.clone()),
             format: MemEngine::column(objects.clone(), metadata.clone()),
@@ -799,12 +803,14 @@ fn rows(batch: std::result::Result<RecordBatch, arrow::error::ArrowError>) -> Re
 
 #[async_trait]
 impl QueryBackend for Engine {
+    /// Check a login against `[[auth.users]]` (MVP §6.2).
+    ///
+    /// Wire protocols pass `mysql_native_password` with the scramble and the
+    /// client response; other plugins are refused. Unknown users and wrong
+    /// passwords both return [`ErrorKind::AccessDenied`] with the same text.
     async fn authenticate(&self, cred: &Credential) -> Result<Principal> {
-        let _ = cred;
-        Err(Error::new(
-            ErrorKind::AccessDenied,
-            "authentication is not implemented in the phase-0 scaffold",
-        ))
+        let user = self.accounts.verify(cred)?;
+        Ok(Principal { user })
     }
 
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle> {
