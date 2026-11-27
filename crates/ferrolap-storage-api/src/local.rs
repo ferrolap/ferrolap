@@ -401,9 +401,8 @@ where
 #[derive(Debug, Clone)]
 struct StagingIdentity {
     path: PathBuf,
+    dev: u64,
     inode: u64,
-    len: u64,
-    modified: Option<SystemTime>,
 }
 
 fn staging_from_file(path: PathBuf, file: &File) -> StagingIdentity {
@@ -411,9 +410,8 @@ fn staging_from_file(path: PathBuf, file: &File) -> StagingIdentity {
         .map(|meta| staging_from_meta(path.clone(), &meta))
         .unwrap_or(StagingIdentity {
             path,
+            dev: 0,
             inode: 0,
-            len: 0,
-            modified: None,
         })
 }
 
@@ -423,32 +421,28 @@ fn staging_from_path(path: PathBuf) -> StagingIdentity {
         .map(|meta| staging_from_meta(path.clone(), &meta))
         .unwrap_or(StagingIdentity {
             path,
+            dev: 0,
             inode: 0,
-            len: 0,
-            modified: None,
         })
 }
 
 fn staging_from_meta(path: PathBuf, meta: &std::fs::Metadata) -> StagingIdentity {
     StagingIdentity {
         path,
+        dev: get_dev(meta),
         inode: get_inode(meta),
-        len: meta.len(),
-        modified: meta.modified().ok(),
     }
 }
 
 fn same_staging(staging: &StagingIdentity, meta: &std::fs::Metadata) -> bool {
-    if !meta.is_file() {
-        return false;
-    }
-    if staging.inode != 0 && get_inode(meta) != staging.inode {
-        return false;
-    }
-    meta.len() == staging.len && meta.modified().ok() == staging.modified
+    // 只比较设备号与 inode。长度和 mtime 会随写入变化，不能纳入身份。
+    staging.inode != 0
+        && meta.is_file()
+        && get_dev(meta) == staging.dev
+        && get_inode(meta) == staging.inode
 }
 
-/// 只删除仍是本句柄所创建文件的暂存。路径已被 GC 清掉并被新上传复用时不得删除。
+/// 只删除仍是本句柄所创建 inode 的暂存。路径已被 GC 清掉并被新上传复用时不得删除。
 fn unlink_own_staging(staging: &StagingIdentity) {
     match staging.path.symlink_metadata() {
         Ok(meta) if same_staging(staging, &meta) => {
@@ -783,6 +777,16 @@ fn get_inode(_metadata: &std::fs::Metadata) -> u64 {
     0
 }
 
+#[cfg(unix)]
+fn get_dev(metadata: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::dev(metadata)
+}
+
+#[cfg(not(unix))]
+fn get_dev(_metadata: &std::fs::Metadata) -> u64 {
+    0
+}
+
 #[derive(Debug)]
 struct UploadState {
     dest: PathBuf,
@@ -1021,6 +1025,8 @@ mod staged_path_tests {
     #[test]
     fn late_drop_does_not_delete_reused_staging_path() {
         let path = staging_file("reuse");
+        // 先打开原文件再删路径，避免 inode 被立即回收后与新文件相同。
+        let original = fs::File::open(&path).unwrap();
         let old = staged(path.clone());
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"other-upload").unwrap();
@@ -1030,6 +1036,7 @@ mod staged_path_tests {
             b"other-upload",
             "迟到 Drop 不得删除已复用同一路径的新上传暂存"
         );
+        drop(original);
         fs::remove_file(&path).ok();
     }
 }
