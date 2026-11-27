@@ -3,10 +3,11 @@
 //! Design: `docs/design/phase1-standalone-mvp.md` §3.1 and §9 (M0).
 //! `ferrolapd` reads config, refuses a few illegal startups, builds protocol
 //! frontends as trait objects, prints its version, and exits. [`run_with`]
-//! returns as soon as that assembly finishes. MySQL listening is
-//! [`start_mysql`] and [`ferrolap_protocol_mysql::MysqlServer::shutdown`], not
-//! part of `run_with`. PostgreSQL is not a crate; `[postgres] enabled = true`
-//! is a startup error.
+//! returns as soon as that assembly finishes. 长期协议监听由 [`Server::listen`]
+//! 在专用运行时上启动，经 [`Server::close`] 发出停止接受信号并 join；在该汇合
+//! 落地前不得把长期监听接到 `ferrolapd` 的关闭路径。独立试用仍可用
+//! [`start_mysql`] 与 [`ferrolap_protocol_mysql::MysqlServer::shutdown`]。
+//! PostgreSQL is not a crate; `[postgres] enabled = true` is a startup error.
 //!
 //! M4 Q7：带配置文件（即带 `data_dir`）启动时，引擎使用列存表格式
 //! （`ColumnarFormat`，查询经 `build_parquet_exec` 直接读 Parquet）和按
@@ -23,11 +24,12 @@ use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
 
 use ferrolap_catalog::MetaStore;
 use ferrolap_common::{Config, Error, Result};
 use ferrolap_meta_local::{DataDirLock, RedbMetaStore};
-use ferrolap_protocol::{ProtocolFrontend, QueryBackend};
+use ferrolap_protocol::{ProtocolFrontend, QueryBackend, ShutdownSignal};
 use ferrolap_protocol_mysql::{MysqlFrontend, MysqlServer};
 use ferrolap_session::{Engine, EngineStorage, ParquetScan};
 use ferrolap_storage_api::{
@@ -48,20 +50,20 @@ use object_store::ObjectStore;
 /// 5. 关闭 MetaStore 栅栏；
 /// 6. 最后释放 `LOCK`。
 ///
-/// 协议监听由本结构持有，须跑在独立于调用方的专用运行时上。禁止在监听
-/// 专用线程上调用同步 [`Self::close`]。本骨架尚未接入该运行时：`close`
-/// 目前只发出停止接受的信号；在汇合落地前，不得把长期监听接到
-/// `ferrolapd` 的关闭路径。
+/// 协议监听由本结构持有，须跑在独立于调用方的专用运行时上（与引擎后台任务
+/// 相同，不是阶段 3 弹性）。同步 [`Self::close`] 第一步发出停止接受信号，
+/// 并 join 该运行时。禁止在监听专用运行时上调用同步 [`Self::close`]。
+/// `ferrolapd` 入口本身仍只做组装；把长期监听接到其关闭路径须经本方法汇合。
 ///
 /// [`Drop`] 只做兜底：只发停止信号，不 join，取消在途会话、拒绝新写入，
 /// 但不做阻塞 I/O，也不在显式 `close` 之前释放 `LOCK`。未调用 `close`
 /// 就析构时，目录锁会保持到进程退出，以便调用方在同一进程内再次打开
 /// 同一 `data_dir` 之前必须先 [`Server::close`]。
 pub struct Server {
-    engine: Option<Box<Engine>>,
+    engine: Option<Arc<Engine>>,
     metadata: Mutex<Option<Arc<RedbMetaStore>>>,
     store_close: Mutex<Option<Arc<dyn ObjectStoreClose>>>,
-    mysql: Mutex<Option<MysqlServer>>,
+    listener: Mutex<Option<ProtocolListener>>,
     data_dir_lock: Mutex<Option<DataDirLock>>,
     close: CloseGate,
 }
@@ -154,11 +156,14 @@ impl Server {
         if matches!(self.close.begin(), CloseTurn::Already) {
             return;
         }
-        if let Some(mysql) = take_mutex(&self.mysql) {
-            // 契约（方案 C）：这里应发出停止接受信号并 join 监听专用运行时。
-            // 本骨架尚未接入该运行时，目前只发出停止信号；在汇合落地前，
-            // 不得把长期监听接到 ferrolapd 的关闭路径。
-            drop(mysql);
+        if self.on_listener_runtime() {
+            // 已进入 Closing，但在监听专用运行时上 join 自己会死锁。
+            // 这是契约禁止的调用方式，视为编程错误；不把状态标为 Closed，
+            // 以免误称 LOCK 已释放。
+            panic!("禁止在监听专用运行时上调用同步 close");
+        }
+        if let Some(listener) = take_mutex(&self.listener) {
+            listener.shutdown_and_join();
         }
         self.engine
             .as_deref()
@@ -175,22 +180,96 @@ impl Server {
         self.close.finish();
     }
 
-    /// 把已经在听的协议前端交给本服务器。
+    /// 在监听专用运行时上绑定地址并开始接受连接；绑定完成后返回实际地址。
     ///
-    /// 契约：监听须跑在独立于调用方的专用运行时上；[`Self::close`] 第一步
-    /// 发出停止接受信号并 join 该运行时。本骨架尚未接入专用运行时，关闭时
-    /// 只发出停止信号。关闭开始后再次调用会被忽略，传入的监听器会收到停止信号。
-    pub fn attach_mysql(&self, server: MysqlServer) {
-        let _gate = self
+    /// 监听与调用方运行时隔离，因此同步 [`Self::close`] 在调用方
+    /// current-thread runtime 上也能发出停止接受信号并 join 该运行时。
+    /// 关闭开始后再次调用会立刻失败，不会留下仍在接受的监听。已有监听时
+    /// 再次调用会先停掉刚刚拉起的运行时再返回错误。
+    pub fn listen(&self, config: &Config) -> Result<SocketAddr> {
+        if !config.mysql.enabled {
+            return Err(Error::unsupported(
+                "mysql frontend is disabled; refusing to listen",
+            ));
+        }
+        let listen = config.validate()?;
+        self.check_listen_address(listen)?;
+        let frontend = MysqlFrontend::with_server_version(config.mysql.server_version.clone())?;
+        let addr = SocketAddr::new(listen, config.mysql.port);
+        let engine = Arc::clone(
+            self.engine
+                .as_ref()
+                .expect("server engine is present until drop"),
+        );
+
+        {
+            let gate = self
+                .close
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !matches!(*gate, CloseState::Open) {
+                return Err(Error::internal("server is closed"));
+            }
+            if self
+                .listener
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+            {
+                return Err(Error::invalid_argument(
+                    "protocol listener already attached",
+                ));
+            }
+        }
+
+        let started = start_listener_thread(frontend, addr, engine)?;
+
+        let gate = self
             .close
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !matches!(*_gate, CloseState::Open) {
-            drop(server);
-            return;
+        if !matches!(*gate, CloseState::Open) {
+            drop(gate);
+            started.shutdown_and_join();
+            return Err(Error::internal("server is closed"));
         }
-        *self.mysql.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
+        let mut slot = self.listener.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            drop(slot);
+            drop(gate);
+            started.shutdown_and_join();
+            return Err(Error::invalid_argument(
+                "protocol listener already attached",
+            ));
+        }
+        let local_addr = started.local_addr;
+        *slot = Some(started);
+        drop(slot);
+        drop(gate);
+        Ok(local_addr)
+    }
+
+    /// 已附接的监听地址；尚未 [`Self::listen`] 或已关闭时为 `None`。
+    pub fn listener_addr(&self) -> Option<SocketAddr> {
+        self.listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|listener| listener.local_addr)
+    }
+
+    /// 当前是否处于监听专用运行时（含其工作线程）。
+    fn on_listener_runtime(&self) -> bool {
+        let Ok(current) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        self.listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|listener| listener.runtime_id == current.id())
     }
 
     /// 是否已经完成显式关闭（`LOCK` 已释放）。
@@ -217,7 +296,7 @@ impl Drop for Server {
             engine.fence_background_work();
             engine.close_all_sessions();
         }
-        drop(take_mutex(&self.mysql));
+        drop(take_mutex(&self.listener));
         if let Some(close) = self
             .store_close
             .lock()
@@ -243,7 +322,8 @@ impl Drop for Server {
         drop(take_mutex(&self.store_close));
         // 泄漏引擎，避免 Drop 里 join 后台线程或做阻塞 I/O。
         if let Some(engine) = self.engine.take() {
-            let _ = Box::leak(engine);
+            // 泄漏该 Arc，避免引擎析构时 join 后台线程或做阻塞 I/O。
+            std::mem::forget(engine);
         }
     }
 }
@@ -257,6 +337,118 @@ impl fmt::Debug for Server {
     }
 }
 
+/// 协议监听专用运行时。`shutdown_and_join` 发出停止接受信号并等待连接任务
+/// 与协议侧 `close_session` 退出；[`Drop`] 只发停止信号，不 join。
+struct ProtocolListener {
+    thread: Option<thread::JoinHandle<()>>,
+    shutdown: ShutdownSignal,
+    runtime_id: tokio::runtime::Id,
+    local_addr: SocketAddr,
+}
+
+impl ProtocolListener {
+    fn shutdown_and_join(mut self) {
+        self.shutdown.request();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ProtocolListener {
+    fn drop(&mut self) {
+        self.shutdown.request();
+        // 不 join，让工作线程自行退出；句柄丢弃后线程被分离。
+        let _ = self.thread.take();
+    }
+}
+
+fn start_listener_thread(
+    frontend: MysqlFrontend,
+    addr: SocketAddr,
+    engine: Arc<Engine>,
+) -> Result<ProtocolListener> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (id_tx, id_rx) = std::sync::mpsc::channel();
+    let shutdown = ShutdownSignal::new();
+    let stop = shutdown.clone();
+    let thread = thread::Builder::new()
+        .name("ferrolap-listener".to_owned())
+        .spawn(move || run_listener(frontend, addr, engine, stop, id_tx, ready_tx))
+        .map_err(|err| Error::internal(format!("listener thread: {err}")))?;
+
+    let runtime_id = match id_rx.recv() {
+        Ok(Ok(id)) => id,
+        Ok(Err(error)) => {
+            let _ = thread.join();
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = thread.join();
+            return Err(Error::internal("listener runtime did not start"));
+        }
+    };
+    let local_addr = match ready_rx.recv() {
+        Ok(Ok(addr)) => addr,
+        Ok(Err(error)) => {
+            shutdown.request();
+            let _ = thread.join();
+            return Err(error);
+        }
+        Err(_) => {
+            shutdown.request();
+            let _ = thread.join();
+            return Err(Error::internal("listener did not report listen address"));
+        }
+    };
+    Ok(ProtocolListener {
+        thread: Some(thread),
+        shutdown,
+        runtime_id,
+        local_addr,
+    })
+}
+
+fn run_listener(
+    frontend: MysqlFrontend,
+    addr: SocketAddr,
+    engine: Arc<Engine>,
+    stop: ShutdownSignal,
+    id_tx: std::sync::mpsc::Sender<Result<tokio::runtime::Id>>,
+    ready_tx: std::sync::mpsc::Sender<Result<SocketAddr>>,
+) {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("ferrolap-listener-worker")
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            let _ = id_tx.send(Err(Error::internal(format!("listener runtime: {err}"))));
+            return;
+        }
+    };
+    if id_tx.send(Ok(runtime.handle().id())).is_err() {
+        return;
+    }
+    let backend: Arc<dyn QueryBackend> = engine;
+    runtime.block_on(async move {
+        match frontend.start(addr, backend).await {
+            Ok(server) => {
+                let _ = ready_tx.send(Ok(server.local_addr()));
+                stop.cancelled().await;
+                // 取消在途连接，等待连接任务与协议侧 close_session 退出。
+                // 不得在此调用 Server::close。
+                let _ = server.shutdown().await;
+            }
+            Err(error) => {
+                let _ = ready_tx.send(Err(error));
+            }
+        }
+    });
+}
+
 /// 组装进程骨架；若提供配置文件则先校验。
 ///
 /// 带配置文件时会占用 `<data_dir>/LOCK`，打开持久元数据存储并做启动恢复
@@ -268,10 +460,10 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
         None => {
             println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
             Ok(Arc::new(Server {
-                engine: Some(Box::new(Engine::open())),
+                engine: Some(Arc::new(Engine::open())),
                 metadata: Mutex::new(None),
                 store_close: Mutex::new(None),
-                mysql: Mutex::new(None),
+                listener: Mutex::new(None),
                 data_dir_lock: Mutex::new(None),
                 close: CloseGate::new(),
             }))
@@ -363,10 +555,10 @@ fn assemble_persistent(
     println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
     println!("config ok ({names}); listen {listen}");
     Ok(Arc::new(Server {
-        engine: Some(Box::new(engine)),
+        engine: Some(Arc::new(engine)),
         metadata: Mutex::new(Some(metadata)),
         store_close: Mutex::new(Some(binding.close)),
-        mysql: Mutex::new(None),
+        listener: Mutex::new(None),
         data_dir_lock: Mutex::new(Some(lock)),
         close: CloseGate::new(),
     }))
