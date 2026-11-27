@@ -305,7 +305,11 @@ pub trait QueryBackend: Send + Sync + 'static {
 pub trait ProtocolFrontend: Send + Sync {
     /// Return the protocol name.
     fn name(&self) -> &'static str;
-    /// Serve clients on the supplied listener using the backend and shutdown signal.
+    /// 在给定监听套接字上用 backend 和关闭信号服务客户端。
+    ///
+    /// 不检查空密码监听策略，生产路径必须走 start_mysql。
+    /// 此底层入口不强制空密码监听策略（MVP §6.2）；发布的二进制只能经
+    /// `ferrolap_server::start_mysql` / `assemble_frontends` 打开监听。
     async fn serve(
         self: Box<Self>,
         listener: std::net::TcpListener,

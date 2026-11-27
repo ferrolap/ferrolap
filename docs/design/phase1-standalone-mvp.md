@@ -255,7 +255,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | `arrow` / `parquet` | **59.3.3**（workspace 直依赖；2026-11-26 由 59.3.2 升补丁版，修复 RUSTSEC-2026-0595） | 内存列格式、Parquet 读写 | crates.io 已有 60.x，但必须与 DataFusion 一致，用 59.x |
 | `sqlparser` | **0.62.0** | SQL 解析 | 最新为 0.64.0，同上原因用 0.62 |
 | `object_store` | **0.13.2** | 存储后端抽象（§4.3） | 最新 0.14.2，但 DataFusion 55.2 要求 `^0.13.2` |
-| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `a48d8682`（基于 `de6178b2`，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
+| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `d5e8f6c8`（基于 `de6178b2`，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
 | `tokio` | 1.54.1 | 异步运行时 | |
 | `axum` | 0.8.9 | HTTP | MIT |
 | `redb` | 4.5.0 | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
@@ -652,10 +652,11 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 
 ### 6.2 认证
 
-- 阶段 0 使用 `mysql_native_password`；问候包默认插件固定为此插件。所有用户（含未知用户）只接受该插件：先按上游规则 AuthSwitch，再统一校验，失败一律 1045，避免按用户枚举插件。不要按用户配置变化默认插件（阶段 0 只有这一种）。用户来自配置 `[[auth.users]]`。
+- 阶段 0 使用 `mysql_native_password`；问候包默认插件固定为此插件。所有用户（含未知用户）只接受该插件：客户端首包声明的插件名不是 `mysql_native_password` 就发 AuthSwitchRequest（带本连接随机 salt），不管首个应答是否为空；丢弃首包内容，只用切换后的应答校验。客户端没有 `CLIENT_PLUGIN_AUTH` 时按 `mysql_native_password` 处理；插件名相同就直接校验。切换与否只看客户端插件名，与用户无关；失败一律 1045，避免按用户枚举插件（2026-11-27 P5 定案，改口 Q3.1「严格按上游规则」；仍不实现 `caching_sha2_password`，不引入 rsa、不开 tls）。不要按用户配置变化默认插件（阶段 0 只有这一种）。用户来自配置 `[[auth.users]]`。
 - `password_sha1` 编码采用 MySQL `mysql.user` 的 `*HEX` 形式：值为 `SHA1(SHA1(password))` 的 40 位十六进制，可选前导 `*`，输入大小写不敏感，入库后规范成不带 `*` 的大写 40 位。空字符串仍表示空密码。不要存单次 `SHA1(password)`（泄漏后可直接完成 `mysql_native_password` 应答）。
 - 校验放在 `Engine::authenticate`。扩展 `Credential`：增加 `plugin`、`scramble`、`auth_data`；协议路径必须走这三项，不得把线上口令还原成明文填进现有的 `password` 字段。`password` 只留给非线协议调用方（若暂不需要可空）。前端只做握手、AuthSwitch、把线上字节交给 backend，不在 `protocol-mysql` 里读 `[[auth.users]]` 做比对。scramble 比对的纯函数可放在 `ferrolap-protocol-mysql`，由 `Engine::authenticate` 调用；用户查找、空密码策略和错误码由 Engine 统一出口。
-- 未知用户与错误密码一律 `AccessDenied`（1045 / 28000），错误文案不得泄露用户是否存在。
+- 未知用户与错误密码一律 `AccessDenied`（1045 / 28000），错误文案不得泄露用户是否存在。未知用户也走同一条校验路径：用固定的假 `*HEX` 值做完整的 `mysql_native_password` 计算再比对，结果一律失败；比对为手写的定长逐字节异或。阶段 0 只承诺「错误文本、错误码和计算路径一致」，不承诺严格恒定时间（2026-11-27 P5 定案）。
+- 底层 `MysqlFrontend::start` / `ProtocolFrontend::serve` 不检查空密码监听策略，由调用方负责；ferrolapd 及其他发布的二进制只能经 `start_mysql` / `assemble_frontends` 开监听。不给 `QueryBackend` 暴露账号信息（2026-11-27 P5 定案）。
 - 空密码策略（对 §7.3 / Q-T12「只写了 root」的收紧）：任一账户（含缺省的隐式 root）`password_sha1` 为空且监听非回环时拒绝启动；启动后仍按配置校验，空密码账户只有客户端按空密码证明通过才成功。
 - `Principal` 只保留用户名。`open_session` 应保存用户名（供 `CURRENT_USER` / PROCESSLIST），不得再丢弃 `Principal`。
 - P4 / P5 切割：P4 只覆盖 `authenticate()` 恒为 false，带上默认插件并走上游 AuthSwitch；哈希校验留到 P5。P4 必须覆盖 `salt()` 为每连接随机（上游默认是固定字节），并覆盖 `version()` / `connect_id()`。在 Q2 落地之前，以及生产 `Engine` 在 P5 前，`authenticate` 不得返回 Ok（#52 继续拒绝）。P4 认证恒失败时 errno 可以暂时是上游写死的 1698，必须登记；P5 起错误密码 / 未知用户必须是 1045 / 28000，且必须在 `authenticate` 可以返回 Ok 之前合入 fork。

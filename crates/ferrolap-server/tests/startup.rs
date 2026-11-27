@@ -101,6 +101,46 @@ fn empty_root_password_off_loopback_refuses_startup() {
     assert!(stderr.contains("empty password"));
 }
 
+/// MVP §6.2 / 2026-11-27 P5 定案：任一空密码账户（不只是 root）在非回环地址上
+/// 都会让 ferrolapd 拒绝启动。
+#[test]
+fn empty_password_account_off_loopback_refuses_startup() {
+    // `SHA1(SHA1("password"))`.
+    let hash = "*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19";
+    let cases = [
+        (
+            "reader",
+            format!(
+                "[server]\nlisten_host = \"0.0.0.0\"\n[[auth.users]]\nname = \"root\"\npassword_sha1 = \"{hash}\"\n[[auth.users]]\nname = \"reader\"\npassword_sha1 = \"\"\n"
+            ),
+        ),
+        // No root entry: the implicit root has an empty password.
+        (
+            "root",
+            format!(
+                "[server]\nlisten_host = \"::\"\n[[auth.users]]\nname = \"app\"\npassword_sha1 = \"{hash}\"\n"
+            ),
+        ),
+    ];
+    for (user, body) in cases {
+        let dir = scratch("empty-account");
+        let path = dir.0.join("wide.toml");
+        fs::write(&path, body).unwrap();
+        let output = Command::new(bin())
+            .arg("--config")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{user}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("refusing to start"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("user \"{user}\" has an empty password")),
+            "{stderr}"
+        );
+    }
+}
+
 #[test]
 fn grace_period_not_above_timeout_ceiling_refuses_startup() {
     // Test plan I-15 / Q-T12, third case: process-level refusal before LOCK.

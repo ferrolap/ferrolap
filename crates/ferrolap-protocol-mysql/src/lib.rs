@@ -63,10 +63,11 @@ impl MysqlFrontend {
     /// The returned handle is the shutdown entry point. This function does not
     /// wait for clients to disconnect.
     ///
-    /// This crate cannot see the backend's accounts. The caller owns the
-    /// startup refusal for empty-password accounts on a non-loopback address
-    /// (MVP §6.2); `ferrolap-server` does it before calling this or
-    /// [`ProtocolFrontend::serve`].
+    /// 不检查空密码监听策略，生产路径必须走 start_mysql。
+    ///
+    /// 本 crate 看不到 backend 的账户，`QueryBackend` 也不暴露账户信息；空密码
+    /// 账户在非回环地址上拒绝启动（MVP §6.2）由调用方负责。发布的二进制只能经
+    /// `ferrolap_server::start_mysql` / `assemble_frontends` 打开监听。
     pub async fn start(
         self,
         addr: SocketAddr,
@@ -100,6 +101,9 @@ impl ProtocolFrontend for MysqlFrontend {
         "mysql"
     }
 
+    /// 不检查空密码监听策略，生产路径必须走 start_mysql。
+    ///
+    /// 见 [`MysqlFrontend::start`]。
     async fn serve(
         self: Box<Self>,
         listener: std::net::TcpListener,
