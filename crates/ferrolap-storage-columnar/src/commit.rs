@@ -11,9 +11,8 @@ use ferrolap_storage_api::{
 };
 use object_store::ObjectStore;
 
-use crate::handle::{
-    FormatState, is_recovery_error, read_published_head, resolve_snapshot, unavailable_error,
-};
+use crate::handle::{FormatState, read_published_head, resolve_snapshot};
+use crate::objects::LoadError;
 
 /// Publishes columnar commits through the shared object-store Committer.
 ///
@@ -66,7 +65,10 @@ impl ColumnarCommitter {
             state: Arc::clone(&state),
             store: Arc::clone(&store),
         });
-        let inner = MemCommitter::new(meta, store).with_hooks(hooks);
+        let max_files = state.write_config().max_files_per_table;
+        let inner = MemCommitter::new(meta, store)
+            .with_hooks(hooks)
+            .with_max_files(max_files);
         Self { inner, state }
     }
 }
@@ -85,23 +87,24 @@ impl CommitHooks for ColumnarHooks {
         }
         match resolve_snapshot(self.store.as_ref(), table, head).await {
             Ok(_) => Ok(AfterHeadRead::Proceed),
-            Err(err) if is_recovery_error(&err) => match self.published_status(table, head).await {
-                PublishedStatus::Same => {
-                    let err = unavailable_error(err);
-                    self.state.mark_unavailable(table, head, err.to_string());
-                    Err(err)
+            Err(LoadError::Recovery { error, .. }) => {
+                match self.published_status(table, head).await {
+                    PublishedStatus::Same => {
+                        self.state.mark_unavailable(table, head, error.to_string());
+                        Err(error)
+                    }
+                    PublishedStatus::Moved => {
+                        // Re-read the new published head; do not load the old
+                        // Snapshot again (it may already be gone).
+                        Ok(AfterHeadRead::Retry)
+                    }
+                    PublishedStatus::Unknown => Err(Error::internal(format!(
+                        "could not re-read table head after snapshot load failure for table {}",
+                        table.0
+                    ))),
                 }
-                PublishedStatus::Moved => {
-                    // Re-read the new published head; do not load the old
-                    // Snapshot again (it may already be gone).
-                    Ok(AfterHeadRead::Retry)
-                }
-                PublishedStatus::Unknown => Err(Error::internal(format!(
-                    "could not re-read table head after snapshot load failure for table {}",
-                    table.0
-                ))),
-            },
-            Err(err) => Err(err),
+            }
+            Err(LoadError::Other(error)) => Err(error),
         }
     }
 

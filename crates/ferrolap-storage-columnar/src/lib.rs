@@ -1,6 +1,16 @@
 //! Columnar table format. Segment files are Parquet v0.
 //!
-//! Design: `docs/design/storage-layer.md` (r3.15) §3.4, §5.5–§5.6, and §7.
+//! Design: `docs/design/storage-layer.md` (r3.15) §3.4, §5.5–§5.6, §6.1–§6.3,
+//! §7, and §8.6.
+//!
+//! Write path (M4 Q5): each `(writer, bucket)` has a MemTable. Rows are routed
+//! by HASH distribution columns through `ferrolap_types::bucket_hash`, or
+//! rotated across buckets for RANDOM. A MemTable is flushed when it reaches
+//! `write_buffer_size` or when the transaction's write buffer exceeds
+//! `WriteOptions.memory_quota` (early flush, no spill). Each flush sorts by
+//! the DUPLICATE KEY (`clustering_key`) and writes one Parquet v0 segment
+//! whose fields carry `PARQUET_FIELD_ID_META_KEY` = `ColumnId`, with file
+//! statistics and HLL NDV sketches in the Manifest entry.
 //!
 //! `point_lookup` is false. Primary-key, unique-key, row, and hybrid writes
 //! return `Unsupported` and are not stored as Duplicate rows. Create writes a
@@ -9,11 +19,15 @@
 
 #![deny(missing_docs)]
 
+mod bucket;
 mod cache;
 mod commit;
 mod faults;
 mod handle;
 mod objects;
+mod segment;
+mod stats;
+mod writer;
 
 use std::sync::Arc;
 
@@ -28,14 +42,43 @@ use parquet::file::properties::WriterProperties;
 
 pub use commit::ColumnarCommitter;
 pub use faults::{FaultInjector, FaultPoint};
+pub use segment::{
+    SCHEMA_VERSION_KEY, SEGMENT_FORMAT_KEY, SEGMENT_FORMAT_PARQUET_V0, TABLE_ID_KEY,
+};
 
 use crate::handle::{FormatState, write_initial_snapshot};
 
 const COLUMNAR_KEYS: &[KeysType] = &[KeysType::DupKeys];
 
-/// Return the writer properties for the Parquet V0 segment format.
+/// Return the table-independent writer properties for the Parquet V0 segment
+/// format: ZSTD(3), 1M-row row groups, about 8192 rows per page, page-level
+/// statistics, and 64-byte column-index truncation (storage design §6.2).
+///
+/// Segments add per-table settings on top: dictionary encoding for string
+/// columns, a Bloom filter on the first sort-key column, `sorting_columns`,
+/// and the `ferrolap.*` footer keys.
 pub fn parquet_v0_writer_properties() -> WriterProperties {
-    WriterProperties::builder().build()
+    segment::base_properties().build()
+}
+
+/// Write-path limits (storage design §6.2–§6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnarWriteConfig {
+    /// Flush a `(writer, bucket)` MemTable once it holds this many bytes.
+    /// Default 256 MiB.
+    pub write_buffer_size: u64,
+    /// `max_files_per_table`: reject writes that would make the current
+    /// Snapshot reference more data files than this. Default 10,000.
+    pub max_files_per_table: u32,
+}
+
+impl Default for ColumnarWriteConfig {
+    fn default() -> Self {
+        Self {
+            write_buffer_size: 256 * 1024 * 1024,
+            max_files_per_table: 10_000,
+        }
+    }
 }
 
 /// Columnar table format (Parquet segments, Manifest / Snapshot commit, cache).
@@ -68,6 +111,13 @@ impl ColumnarFormat {
     /// Attach the MetaStore used to read table heads when opening writers and committing.
     pub fn with_meta(self, meta: Arc<dyn MetaStore>) -> Self {
         self.state.set_meta(meta);
+        self
+    }
+
+    /// Set write-path limits. Call before [`Self::committer`]: the committer
+    /// copies `max_files_per_table` for its commit-time check.
+    pub fn with_write_config(self, config: ColumnarWriteConfig) -> Self {
+        self.state.set_write_config(config);
         self
     }
 
