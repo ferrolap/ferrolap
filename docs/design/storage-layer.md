@@ -1,7 +1,7 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.15（架构师已确认），回写 M1 建表路径、Manifest 二进制编码与 2PC 接口决定。
-> **日期**：2026-11-13
+> **状态**：草案 r3.16（架构师已确认），回写 PR #65 C1–C5：`BUCKET_SCHEME_V1` 与写入期统计冻结。
+> **日期**：2026-11-27
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
 >
@@ -36,6 +36,12 @@
 ---
 
 ## 0. 修订说明
+
+### r3.15 → r3.16（2026-11-27，架构师对 PR #65 的 C1–C5 定案）
+
+- §8.6：冻结写入期统计（C2–C5）。FLOAT/DOUBLE 只写 NDV、不写 min/max（Q10 已知缺口）；DATE/DATETIME 冻结为 Arrow 物理值 + `StatValue::Int64`；超长二进制两端都不写，`StatValue::Bytes` 边界一律精确；`StatValue::Utf8` 按边界字节长度 ≥ 61 / < 61 推断是否可能截断；进位后不是合法 UTF-8 时 max 为 `None`。`format_version = 1` 不加精度标记。原「未截断即标精确」的表述改为 C4 的长度推断，不另加字段。Q-T13 仍开放。
+- §9.6 S8：分桶哈希冻结为 `BUCKET_SCHEME_V1`。类型编码与 `bucket_hash` 放在 `ferrolap-types`，作为写入、查询裁剪、shuffle 的唯一公共入口；并写入跨类型强制转换与 colocate 的类型族规则（C1，含 15:40 更正）。
+- 决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。
 
 ### r3.14 → r3.15（2026-11-20，架构师决定：建表路径、Manifest 二进制编码、2PC 接口）
 
@@ -149,7 +155,7 @@
 - **S4 / S5**：`ColumnStats` 增加 `uncompressed_bytes`，`ndv_sketch` 提前到 M4 写入（不再标为阶段 2）；`TableSummary` / `ManifestRef` 持有可合并的列级汇总；`Committer` 提交时增量维护 Snapshot 汇总；`statistics()` 从已缓存的 `ResolvedSnapshot.summary` O(1) 读取。字符串 min/max 截断 64 字节（Q10）及 max 上取整规则见 §8.6。
 - **S7 / S11**：阶段 1 事项，原则确认，阶段 0 预留。
 - **S8**：分桶 hash 放 `ferrolap-types`，写入与查询共用。
-- **S10**：无残余谓词时，`COUNT(*)` / 未截断列的 min/max 可走 Snapshot/Manifest 汇总；`ScanPlan.agg_result` 预留。
+- **S10**：无残余谓词时，`COUNT(*)` / 边界按 §8.6 C4 为精确的列的 min/max 可走 Snapshot/Manifest 汇总；`ScanPlan.agg_result` 预留。
 - **S12**：约定执行期 `ScanMetrics` 字段。
 
 ### r2 → r3
@@ -172,7 +178,7 @@
 | # | 决策 | 在本文中的落点 |
 | --- | --- | --- |
 | D1 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端 | 所有 IO 只经 `Arc<dyn object_store::ObjectStore>`，只用整对象写、范围读、列举、删除和 `PutMode::Create`（§4）；唯一可变状态是 `MetaStore` 里的表头指针（§5） |
-| D2 | HSAP（含行存点查）必须做，不再是可选能力（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.15，排期自 r3.8 起）：阶段 0 只定正式接口与测试替身，阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE + serving 缓存），阶段 2 做行列混存与列存 DelVector | 接口见 §3.7（`EngineKind`、`orientation`、`TableHandle::point_lookup`、`RowStore`）；格式、可见性与 GC 见 §6.7；排期见 §10、§11.1 |
+| D2 | HSAP（含行存点查）必须做，不再是可选能力（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.16，排期自 r3.8 起）：阶段 0 只定正式接口与测试替身，阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE + serving 缓存），阶段 2 做行列混存与列存 DelVector | 接口见 §3.7（`EngineKind`、`orientation`、`TableHandle::point_lookup`、`RowStore`）；格式、可见性与 GC 见 §6.7；排期见 §10、§11.1 |
 | D3 | databend-meta 只参考不依赖 | 快照模型参考 Databend Fuse 的文档，不引入任何 Databend crate |
 | D4 | StarRocks Tablet→Rowset→Segment 分层；列存数据文件 v0 = Parquet；阶段 0 只支持 Duplicate。主键 / Unique 表在阶段 1 以行存实现（§6.7），不走列存 Delete+Insert+DelVector。列存删除向量仍在阶段 2 预留，供阶段 2 混存表对齐两边删除可见性 | 分层按 §2 重新映射；行存见 §6.7；Manifest 中列存文件仍预留 `deletion_vector` 字段（§5.3、§6.6）；roaring 0.12 |
 | D5 | 项目经理对 Q1–Q12 的决定（2026-11-13） | 见 §11.1 |
@@ -188,7 +194,7 @@
 
 ### 1.2.1 HSAP（必做，排期已定）
 
-HSAP（含行存点查）是必做能力，不是可选项，也不再写成「先留接口、阶段 3 以后再说」。排期与格式已决策（现行稿 r3.15，项目经理确认、架构师详细结论已生效），正文见 §3.7、§6.7、§10。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
+HSAP（含行存点查）是必做能力，不是可选项，也不再写成「先留接口、阶段 3 以后再说」。排期与格式已决策（现行稿 r3.16，项目经理确认、架构师详细结论已生效），正文见 §3.7、§6.7、§10。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
 
 - **阶段 0**（单机 MVP）：只定正式可测试接口和元数据，不交付生产行存。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 升为正式接口，用内存或测试替身锁契约。`primary_key` / `orientation` / `clustering_key` 在 M1 的内存 catalog 中可读写，M3 使用 redb 验收重启后可读回。阶段 0 写入仍是 Duplicate；对尚未实现的 PK / Unique 表写入必须明确报错，不能静默当 Duplicate。`ferrolap-storage-row` 阶段 1 再创建。
 - **阶段 1**（存算分离，多节点必须配对象存储）：HSAP v1 必达。生产行存 + Unique/PK 表 + 点查（等值与批量 IN）+ 按 PK 的 UPSERT / DELETE（必达，不是次优先）+ 行存 serving 缓存。正确性来源是对象存储上的不可变文件 + 同一套 Manifest / 快照 / GC / TRUNCATE（`data_epoch` 变了返回 `Conflict`，不重试、不 rebase）。本地只有缓存，禁止把节点本地 RocksDB 或任何本地 LSM 当作系统事实来源。
@@ -204,7 +210,7 @@ HSAP（含行存点查）是必做能力，不是可选项，也不再写成「�
 
 ### 1.4 与总体方案的关系
 
-当前依据是总体方案草案 v5。总体方案 §5 只给接口与原则，并写明“文件格式、Manifest 编码、GC 细节、并发冲突处理等详见《存储层详细设计》”。本文就是该文档（现行稿 r3.15）。与总体方案一致的部分直接沿用：原则（§5.1）、快照模型与术语（§5.2）、提交顺序与崩溃语义（§5.4）、redb 只存少量可变状态（§5.5）、存储布局（§5.6）、配置项（§7.3 `[storage]`）、依赖版本（§4.2）。较早的 v3 已吸收 r2 的全部对齐意见（§12.1）；本文相对总体方案仍需回写的地方集中在 §12.2。文中部分历史互引仍写“v3 §X”，在章节号与 v5 相同处即指总体方案对应节。
+当前依据是总体方案草案 v5。总体方案 §5 只给接口与原则，并写明“文件格式、Manifest 编码、GC 细节、并发冲突处理等详见《存储层详细设计》”。本文就是该文档（现行稿 r3.16）。与总体方案一致的部分直接沿用：原则（§5.1）、快照模型与术语（§5.2）、提交顺序与崩溃语义（§5.4）、redb 只存少量可变状态（§5.5）、存储布局（§5.6）、配置项（§7.3 `[storage]`）、依赖版本（§4.2）。较早的 v3 已吸收 r2 的全部对齐意见（§12.1）；本文相对总体方案仍需回写的地方集中在 §12.2。文中部分历史互引仍写“v3 §X”，在章节号与 v5 相同处即指总体方案对应节。
 
 ## 2. 术语与分层映射
 
@@ -546,7 +552,7 @@ pub struct BeginTxn {
 
 存储侧只调用 `begin`（维护任务）、`commit_extras`、`abort`、`oldest_active_start`、`prepared_manifests`。`Committer` 本身**不依赖** `TxnManager`，只接收 `CommitExtras`，因此 `MemEngine` 与单元测试可以不带事务记录提交。
 
-### 3.7 行存与点查接口（正式接口，现行稿 r3.15）
+### 3.7 行存与点查接口（正式接口，现行稿 r3.16）
 
 此前草案中的 `FormatKind` 更名为 **`EngineKind`**，避免与列存 `SegmentFormatId`（ParquetV0 / NativeV1）混淆。二者不要并存为两套互相冲突的枚举。映射为：`FormatKind::Columnar` → `EngineKind::Column`，`FormatKind::Row` → `EngineKind::Row`，`FormatKind::Hybrid` → `EngineKind::Hybrid`。`TableFormat::kind()` 返回 `EngineKind`。表属性 `orientation` 与 `EngineKind` 一一对应，取值 `column` / `row` / `hybrid`，由 catalog 持久化。
 
@@ -803,7 +809,7 @@ pub struct TableSummary {
 }
 ```
 
-- `StatValue` 是存储层自己的可序列化标量（类型标签 + 值，Decimal 用字符串），不使用 DataFusion 的 `ScalarValue`，保持 `storage-api` 不依赖 DataFusion。
+- `StatValue` 是存储层自己的可序列化标量（类型标签 + 值，Decimal 用字符串），不使用 DataFusion 的 `ScalarValue`，保持 `storage-api` 不依赖 DataFusion。DATE / DATETIME、浮点列、二进制与字符串精度的冻结规则见 §8.6（C2–C5）。
 - **二进制统计的 JSON 编码（M1，#22）**。`StatValue::Bytes` 和 `ndv_sketch` 与决策 A 的 `TxnRecord.ext` 一致，使用 RFC 4648 §4 标准字母表、带填充的 base64 字符串。例如 `{"Bytes":"AP8="}`。解码只接受规范形式，拒绝缺填充、多余填充、URL-safe 字母表、空白、非零尾位及数组形式；解码错误归为 `Internal`。`ndv_sketch` 的 `None` 与 `Some(vec![])` 同义，编码器对两者都写 `""`。字段缺失或值为 `""` 时解码为 `None`，`null` 和数组均以 `Internal` 拒绝。`Manifest.format_version` 仍为 1，M4 前没有非内存 Manifest 实例，无需迁移。
 - 统计列范围按 Q10（已定，按推荐）：排序键列 + 所有定长数值/日期列 + 前 32 个字符串列（截断 64 字节）；表属性 `stats_columns` 可覆盖。NDV 草图覆盖同一列集合。
 - Snapshot 持有完整的 Manifest 列表（不是增量），读一个 Snapshot 就能知道全部可见 Manifest；列表随提交次数增长，由 §6.5 的 Manifest 合并控制。
@@ -1047,7 +1053,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 
 ### 6.7 行存与 HSAP
 
-本节是现行稿 r3.15 的正式设计（排期与格式自 r3.8 写入），接口见 §3.7，快照 / GC / `data_epoch` 规则见 §5，排期见 §10，决策记录见 §11.1。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
+本节是现行稿 r3.16 的正式设计（排期与格式自 r3.8 写入），接口见 §3.7，快照 / GC / `data_epoch` 规则见 §5，排期见 §10，决策记录见 §11.1。较早的 `storage-hsap-draft.md` 已被本文取代，不在仓库中。
 
 #### 6.7.1 格式选择与理由（已决策）
 
@@ -1205,11 +1211,18 @@ ClickHouse MergeTree 的稀疏主键索引是每个 granule（默认 8192 行）
 
 ### 8.6 写入期统计：截断规则、NDV 与 Snapshot 汇总
 
+r3.16 按架构师对 [PR #65](https://github.com/ferrolap/ferrolap/pull/65) 的 C2–C5 定案冻结下列规则。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q-T13 仍开放。
+
 - **覆盖列**：与 Q10 相同（排序键 + 定长数值/日期列 + 前 32 个字符串列，表属性 `stats_columns` 可覆盖）。
+- **浮点列（C2，Q10 已知缺口）**：M4 维持 FLOAT/DOUBLE 列只写 NDV、不写 min/max。以后若要加 min/max，另行新增 `StatValue` 变体，不在现有变体里塞浮点位型；届时再定 NaN / `-0.0` / 比较规则。
+- **DATE / DATETIME 的 `StatValue`（C3，已冻结）**：冻结为「Arrow 物理值 + `StatValue::Int64`」：DATE 为 Unix 纪元起的天数（Date32），DATETIME 为 `Timestamp(Microsecond, None)` 的微秒数，无时区。读者按 `TableMeta` 中该列的逻辑类型解释，谓词常量必须先换成同单位再比较。单位不得再改；Q-T13 若改变 DATETIME 的语义（如时区或精度），须走新格式版本或新变体，不得重新解释已写入的 Int64。
 - **字符串 min/max 截断**（长度已由 Q10 定为 **64 字节**，不是查询草案里举例的 32 字节）：
   - 按 UTF-8 **字节**计，截断到不超过 64 字节的码点边界，按原始字节序比较（与分桶 hash 一致，不用 locale collation）。
-  - 原值长度 ≤ 64 且未截断：min/max 标为精确。
-  - 若截断：min 使用前缀本身（前缀在字节序下 ≤ 原值，可作为下界）；max 必须**上取整**：把前缀视为无符号大端整数，末字节 +1，进位直至某字节未溢出。若 64 个字节全为 `0xFF` 无法进位，则该列 max 记为“无上界”（`None`），该列 min/max 标为不精确，不能用于聚合下推（S10）。
+  - 若截断：min 使用前缀本身（前缀在字节序下 ≤ 原值，可作为下界）；max 必须**上取整**：把前缀视为无符号大端整数，末字节 +1，进位直至某字节未溢出。进位不改变长度。
+  - 若 64 个字节全为 `0xFF` 无法进位，则该列 max 记为“无上界”（`None`）。
+  - **非法 UTF-8 上界（C5，已冻结）**：进位后不是合法 UTF-8 时 max 为 `None`（无上界），与全 `0xFF` 无法进位的处理同向。不改成 `StatValue::Bytes`，M4 也不改进位规则（按码点进位会改变长度，可能破坏下方 C4 的 ≥ 61 推断规则）。代价是这类列不能做上界裁剪，接受。
+- **二进制超长值（C4，已冻结）**：超长二进制（min 或 max 超过 64 字节）两端都不写。由此规定：`StatValue::Bytes` 边界一律是精确值。`format_version = 1` 不加精度标记。
+- **字符串精度推断（C4，已冻结）**：`StatValue::Utf8` 边界的字节长度 ≥ 61 视为可能截断（不精确），< 61 视为精确。这与 64 字节截断到码点边界的规则一致（截断结果为 61–64 字节，进位不改长度）。不精确边界只能用于裁剪，不能用于 MIN/MAX 聚合下推（S10）。以后若加显式精度标记，放在 `ColumnStats` 上作为新增字段。
 - **NDV 草图**（已决策）：必须可合并（文件 → Manifest → Snapshot，以及裁剪后文件/Manifest 子集的合并）。`ferrolap-stats` 使用 crates.io 官方包 `datasketches` 0.6.0（Apache-2.0）的可合并 HLL，精度 `lg_k=12`（每列每文件约 4 KB）。`storage-api` 只存不透明字节，编解码与合并只在 `ferrolap-stats` 中进行。**禁止** cxx 绑定，也**禁止**再引入未白名单的 HLL / sketch crate。许可证政策不变：不得引入 BUSL / Elastic / SSPL / AGPL / GPL / LGPL，CI 会检查。阶段 2 引入删除向量后，HLL 无法扣减，NDV 只能当上界并标为不精确。
   - 体积风险：若单表接近 `max_files_per_table`（1 万）且统计列较多，每文件每列 4 KB 会显著增大 Manifest。M4 基准若不可接受，则降级为只在 Manifest 级与 Snapshot 级保存草图，文件级不再保存（裁剪后 NDV 用剩余 Manifest 的草图，偏向上界）。
 - **Snapshot 级汇总**：见 §5.3，提交时增量维护，供 `statistics()` O(1) 使用。
@@ -1332,22 +1345,33 @@ pub fn build_parquet_exec(
 | O2 / S1 谓词 IR | MVP：列与常量的比较、IN、IS NULL、BETWEEN，以及 AND/OR；列用 `ColumnId`。`NOT` 尽量用已有 `negated`。前缀 `LIKE 'abc%'` 转范围比较作为第二步（QE-1 或紧随其后）。`date_trunc` 等分区裁剪函数和 runtime filter 引用放到阶段 1。求值器做在 `storage-api`，基于 `ScanPredicate` 三值逻辑，不依赖 DataFusion `PruningPredicate`（S3）。完整 `Expr` 另走 `ParquetSource::with_predicate`。 |
 | O3 / S9 | MVP 不声明 hash 分区、不声明 `output_order`。阶段 1 条件见 §9.5。 |
 | O4 / D14 | 存储无依赖。QE-1 用 TPC-H 派生 / ClickBench 对比后再决定是否开 `pushdown_filters` / `reorder_filters` / `Utf8View`，查询侧倾向开启。 |
-| O5 | 行数、`null_count` 标精确；字符串截断后的 min/max 标不精确，并据此约束 count/min/max 下推（S10）。 |
+| O5 | 行数、`null_count` 标精确。`StatValue::Utf8` 边界按 §8.6 C4 推断精度（字节长度 ≥ 61 视为可能截断，不精确；< 61 视为精确）；`StatValue::Bytes` 边界一律精确。不精确边界只能用于裁剪，不能用于 MIN/MAX 聚合下推（S10）。 |
 | O6 / S6 | 以本节 `ScanPlan`（`file_groups` / `statistics` / `pruning` / `pushdown` / `PlannedFile`）为基线。`pruning` 写入扫描算子 metrics 并出现在 `EXPLAIN` / `EXPLAIN ANALYZE`；不够用时再加只读包装节点。`est_rows` 在 `TableScanStats`。`agg_result` 预留；`output_order`、每谓词 `PushdownKind` 已纳入结构，MVP 的 `output_order` 为 `None`。必须显式装上 `CachedParquetFileReaderFactory`（§7）。 |
 | O7 | 阶段 2 前再评估当时 DataFusion 把删除向量变成逐文件 `RowSelection` 的扩展点。 |
 | O8 / S12 schema | 查询侧已对照 DataFusion 55.2.0：默认 `DefaultPhysicalExprAdapterFactory` **按列名**匹配，缺的可空列补 NULL，不够做 `RENAME COLUMN` 的稳定映射。**存储从 MVP 写入起**就在 Arrow / Parquet 字段上打 `PARQUET_FIELD_ID_META_KEY`（值 = `ColumnId`，§6.2）。查询侧在 M7 为 `FileScanConfig` / `ParquetSource` 安装按 field id 匹配的自定义 `PhysicalExprAdapterFactory`，缺列补 NULL。 |
 | O9 / S10 limit | 没有残余谓词时，存储层才允许按行数截断文件列表；否则只把 limit 交给 DataFusion / `ParquetSource`。MVP 文件级裁剪一律 Inexact，有残余 Filter 时不截断文件列表。 |
 | O10 事务边界 | 由 `TxnManager` / 会话开启事务并把 `TxnHandle` 与 `WriteOptions` 交给 `DataSink`；`DataSink` **不**自己 `begin`，内部只持有 `TableWriter`。成功：`write_all` 结束时 `finish()`，把 `PendingCommit` 交回 coordinator；失败：`TableWriter::abort()`，由 coordinator 调 `TxnManager::abort`。提交权在**语句结束处**（单机即本进程 coordinator）：`Committer::commit(..., TxnManager::commit_extras(h) ⊕ 其他 extras)`，成功后再 `TxnManager::on_committed`。这修正了 r3 初稿“DataSink 自己 commit”的说法。 |
 | S2 下推精度 | MVP 文件级裁剪一律 Inexact，`supports_filters_pushdown` 返回 Inexact，扫描之上保留 `FilterExec`。`ScanPlan.pushdown` 记录每个谓词的实际处理方式（用了文件统计则为 Inexact，未能使用则为 Unsupported），便于 EXPLAIN。若之后开启行级 `pushdown_filters`，再考虑对已精确过滤的谓词声明 Exact。 |
-| S4 / S5 统计 | 见 §5.3、§8.6。Manifest 每个 Segment（数据文件）有 `row_count`、`size_bytes`，每列 `min/max/null_count/uncompressed_bytes` 与可合并 NDV 草图。字符串截断 64 字节、max 上取整见 §8.6。Snapshot 级汇总在提交时增量维护。`statistics()` 必须从已缓存的 `ResolvedSnapshot.summary` O(1) 取到。算法已决策：官方 `datasketches` 0.6.0 可合并 HLL，`lg_k=12`（§8.6）。 |
+| S4 / S5 统计 | 见 §5.3、§8.6。Manifest 每个 Segment（数据文件）有 `row_count`、`size_bytes`，每列 `min/max/null_count/uncompressed_bytes` 与可合并 NDV 草图。字符串截断 64 字节、max 上取整、浮点列、DATE/DATETIME、二进制与精度推断见 §8.6（C2–C5）。Snapshot 级汇总在提交时增量维护。`statistics()` 必须从已缓存的 `ResolvedSnapshot.summary` O(1) 取到。算法已决策：官方 `datasketches` 0.6.0 可合并 HLL，`lg_k=12`（§8.6）。 |
 | S7 runtime filter | 原则同意。MVP 用 DataFusion 动态过滤器；`PlannedFile` 带 `FileStats`，若 55.2 不能在打开文件前按 Manifest 统计跳过整个文件，阶段 1 由存储扫描路径增加“用 runtime filter 转成的谓词对 `FileStats` 再裁剪”的钩子。阶段 1 自研时再定句柄（建议 `watch` 通道）以及 Bloom 是否与 Parquet / v1 共用（MVP 不共用：Parquet Bloom 在文件 footer，join 侧 Bloom 是执行期构造的，用途不同）。 |
-| S8 分桶 hash | 同意：写入和查询（含 shuffle）共用同一个**版本化**函数，放 `ferrolap-types`。NULL 映射为固定哨兵（所有 NULL 进入同一 bucket）；字符串按 UTF-8 原始字节计 hash，不用 locale collation。具体算法（及 `bucket_scheme_version`）与元数据侧 QE-2 / S13 一起冻结；存储写文件时只调用该函数填写 `bucket_id`。 |
-| S10 聚合下推 | **同意，并补充前提**：仅当**没有残余谓词**（与 limit 相同）时，`SELECT COUNT(*)` 在无删除向量且行数精确的情况下可走 Snapshot/Manifest 汇总、不读数据文件；min/max 还要求该列 min/max 未因截断变成 Inexact。带 `WHERE` 时，文件级 Inexact 裁剪不能给出精确 COUNT（保留的文件可能不含匹配行），必须回退真实扫描。阶段 2 出现删除向量后一律回退真实扫描（或在有精确删除计数时再讨论修正 COUNT）。结果经 `ScanPlan.agg_result` 返回。 |
+| S8 分桶 hash | **已冻结**为 `BUCKET_SCHEME_V1`（架构师对 PR #65 的 C1 定案，2026-11-27；colocate 以同日 15:40 北京时间更正为准）。类型编码与 `bucket_hash` 放在 `ferrolap-types`，作为写入、查询裁剪、shuffle 的唯一公共入口，`storage-columnar` 只调用它填写 `bucket_id`。NULL 映射为 `HashInput::Null` 哨兵。须有黄金向量测试：每种类型至少一组固定输入 → 固定 `bucket_id`，向量变化即视为破坏 V1。完整编码、跨类型转换与 colocate 规则见本表下方。 |
+| S10 聚合下推 | **同意，并补充前提**：仅当**没有残余谓词**（与 limit 相同）时，`SELECT COUNT(*)` 在无删除向量且行数精确的情况下可走 Snapshot/Manifest 汇总、不读数据文件；min/max 还要求该列边界按 §8.6 C4 为精确（`Utf8` 字节长度 < 61；`Bytes` 一律精确）。带 `WHERE` 时，文件级 Inexact 裁剪不能给出精确 COUNT（保留的文件可能不含匹配行），必须回退真实扫描。阶段 2 出现删除向量后一律回退真实扫描（或在有精确删除计数时再讨论修正 COUNT）。结果经 `ScanPlan.agg_result` 返回。 |
 | S11 | 同意阶段 1 增加 `open_split`（或等价接口）给原生 Processor 扫描和预取；IO/预取预算由调度组通过 `IoContext` 分配，并约定 range 合并阈值。阶段 0 不实现。阶段 3 缓存命中是否占预算届时再定。 |
 | S12 扫描指标 | 执行期使用 §9.4 的 `ScanMetrics`：`bytes_read`、`requests`、`files_opened` / `files_skipped`、`row_groups_read` / `row_groups_skipped`、`pages_read` / `pages_skipped`（若 parquet 层不可得则 0）、`metadata_cache_hits` / `misses`。由读取工厂与 DataFusion 指标汇总，供 `EXPLAIN ANALYZE` 和代价校准。 |
 
 查询引擎设计草案路径：`docs/design/query-engine.md`。无新的付费依赖。
 
+**S8 / `BUCKET_SCHEME_V1` 编码（已冻结，C1）**。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q-T13 仍开放；若 Q-T13 改变 CHAR 尾空格规范，必须走新 scheme 版本，不得改 V1。
+
+- TINYINT/SMALLINT/INT/BIGINT、DATE（Date32 天数）、DATETIME（`Timestamp(µs, None)` 微秒）：符号扩展为 i64 小端 8 字节；不带类型标签，同值不同宽度整数哈希相同。
+- FLOAT/DOUBLE：转 f64 后按位小端 8 字节；`-0.0` 归 `+0.0`；所有 NaN 归规范位型 `0x7FF8000000000000`。（FLOAT/DOUBLE 不能做键列；此规则只保证 shuffle 等内部路径一致，分布列类型限制沿用 Q-T14 键列类型清单。）
+- DECIMAL(p,s)：按列声明 scale 的未缩放整数，i128 小端 16 字节；不按值归一化 scale。
+- BOOLEAN：1 字节，false=0x00、true=0x01。
+- CHAR/VARCHAR/STRING：Arrow 存储值的 UTF-8 原始字节，不做 collation、不去尾空格。
+- VARBINARY：原始字节。
+- NULL：`HashInput::Null` 哨兵。多列分布键按定义顺序送入，沿用主线 V1 的版本前缀和长度标签。`bucket_id = hash % bucket_num`（无符号），沿用主线。
+- 跨类型语义：哈希定义在列的声明类型上。查询侧等值裁剪、shuffle join 时，常量或对端必须先按分布列声明类型强制转换（含 DECIMAL scale）再编码；无法无损转换的谓词不做 bucket 裁剪。
+- colocate：要求双方分布列的类型族与编码一致。整数各宽度之间可以 colocate（都编码为 i64）；DECIMAL 必须 scale 相同（p 可以不同）；CHAR/VARCHAR/STRING 之间可以 colocate（都是原始 UTF-8 字节）；DATE 与 DATETIME 不能互相 colocate，也不能与整数 colocate。
 
 ## 10. MVP 范围与里程碑
 
@@ -1395,7 +1419,7 @@ pub fn build_parquet_exec(
 | Q7 | 阶段 0 Compaction | 做最简 size-tiered，默认关闭，可手动触发；覆盖 v2 Q12，v3 已改 |
 | Q8 | 版本号粒度 | 阶段 0 按表 |
 | Q9 | 纯对象存储提交模式 | 阶段 3 可选 |
-| Q10 | 文件级统计覆盖的列 | 排序键 + 定长数值/日期列 + 前 32 个字符串列（截断 64 字节），表属性可覆盖 |
+| Q10 | 文件级统计覆盖的列 | 排序键 + 定长数值/日期列 + 前 32 个字符串列（截断 64 字节），表属性可覆盖。FLOAT/DOUBLE 只写 NDV、不写 min/max（C2，本项已知缺口，见 §8.6） |
 | Q11 | S3 路径哈希前缀 | 阶段 0 不加；路径生成集中在 `PathLayout` |
 | Q12 / A4 | 新增错误分类 | `ErrorKind` 新增 `ResourceExhausted`、`Conflict`、`Timeout`、`Cancelled` |
 | P2 | 表头指针放哪 | `MetaStore`（redb）CAS；对象存储条件写为阶段 3 可选（理由见 §5.2）——**已建议** |
@@ -1417,7 +1441,7 @@ pub fn build_parquet_exec(
 | P-a | Stream Load 超时 | 上限 30m，默认 10m；请求头超过上限则截到 30m 并返回警告。更长必须同时调大 `orphan_grace_period`；阶段 1 长导入 / Routine Load 再评估 |
 | P-b | 导入与维护内存初始值 | 导入三层 + 维护单独预算（r3.4，项目经理已同意），r3.5 补上 Routine Load 归属：单次默认 `load_memory_quota=512MB`（请求头可覆盖），单次上限 `load_memory_limit=10%`，用户导入合计 `load_memory_global_limit=30%`（含阶段 1 的 Routine Load，不含维护），维护 `maintenance_memory_limit=15%`，导入+维护硬顶 `non_query_memory_limit=40%`。30% 内部同步导入优先，Routine Load 只用余量。让路顺序：维护 → Routine Load → 同步导入。M6 实测后调整 |
 | NDV | 基数估计草图 | 已决策（架构师转达项目经理拍板，r3.5）：`ferrolap-stats` 用官方 `datasketches` 0.6.0（Apache-2.0，可合并 HLL，`lg_k=12`），`storage-api` 只存不透明字节，禁止 cxx 绑定和未白名单的 HLL crate。文件级草图体积策略仍可在基准中降级，不改算法 |
-| D2 / HSAP | 行存点查是否可选、排期与格式 | 已改为必做（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.15；项目经理确认，含阶段 1 UPSERT/DELETE 必达；架构师详细结论已生效）：阶段 0 只定正式接口与测试替身，不交付生产行存；阶段 1 交付 HSAP v1（`ferrolap-storage-row`、Unique/PK、`point_lookup` 等值/IN、按 PK 的 UPSERT/DELETE、serving 缓存，对象存储为事实来源）；阶段 2 交付 HSAP v2 混存与列存 DelVector。格式为自研不可变 RowSegment + PkIndex，禁止本地 RocksDB/LSM 当系统事实来源。未实现 PK/UNIQUE 表写入必须报错，按 DEP-06 在 **M2** 做用户可见验收、**M4** 在列存路径回归，**不挂在 D2 上**（D2 不是里程碑）。详见 §3.7、§6.7、§10 |
+| D2 / HSAP | 行存点查是否可选、排期与格式 | 已改为必做（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.16；项目经理确认，含阶段 1 UPSERT/DELETE 必达；架构师详细结论已生效）：阶段 0 只定正式接口与测试替身，不交付生产行存；阶段 1 交付 HSAP v1（`ferrolap-storage-row`、Unique/PK、`point_lookup` 等值/IN、按 PK 的 UPSERT/DELETE、serving 缓存，对象存储为事实来源）；阶段 2 交付 HSAP v2 混存与列存 DelVector。格式为自研不可变 RowSegment + PkIndex，禁止本地 RocksDB/LSM 当系统事实来源。未实现 PK/UNIQUE 表写入必须报错，按 DEP-06 在 **M2** 做用户可见验收、**M4** 在列存路径回归，**不挂在 D2 上**（D2 不是里程碑）。详见 §3.7、§6.7、§10 |
 | HSAP-1 | 主键表 / 主键索引 / 点查同阶段 | 三者同在阶段 1。没有主键就没有点查。列存 DelVector 仍在阶段 2，阶段 1 不提前、不复用其格式 |
 | HSAP-2 | Hybrid 不是默认形态 | 系统默认仍是 `orientation=column` 的 Duplicate 列存。阶段 1 带 `PRIMARY KEY` 或 `UNIQUE KEY` 的表默认 `orientation=row`（也可显式指定）。`hybrid` 只在阶段 2 提供，必须显式声明，不得成为建表默认值 |
 | HSAP-8 | UNIQUE KEY 映射（总体方案 Q13 / 产品经理 Q6） | 阶段 1 映射到同一套主键实现，不另做独立 Unique 模型，也不提供 Merge-on-Read Unique。两种建表语法都接受；catalog 保留用户写下的 `keys_type`，存储共用 `ferrolap-storage-row`、主键索引、`point_lookup` 与按键 UPSERT / DELETE。`UNIQUE KEY (cols)` 的列即表的键。仅有 UNIQUE KEY、无 PRIMARY KEY 的表同样默认 `orientation=row`。二级 UNIQUE、一张表多个 UNIQUE 索引阶段 1 明确报错。不做 `REPLACE` / `REPLACE_IF_NOT_NULL`，只做全行 UPSERT |
@@ -1459,7 +1483,7 @@ pub fn build_parquet_exec(
 
 ### 12.2 仍需总体方案修改的条目
 
-当前总体方案已是草案 v5，并已改引存储设计 r3.15（此前为 r3.14、r3.13、r3.12）。下表早期按 v3 列出；第 9 条已关闭。其余条目若 v5 已吸收，以 v5 正文为准，不必倒退。
+当前总体方案已是草案 v5（正文目前仍引存储设计 r3.15，章节号与 r3.16 相同）。本文已是 r3.16。下表早期按 v3 列出；第 9 条已关闭。其余条目若 v5 已吸收，以 v5 正文为准，不必倒退。
 
 | # | v3 现状 | 本设计（r3） | 建议 v3 怎么改 |
 | --- | --- | --- | --- |
