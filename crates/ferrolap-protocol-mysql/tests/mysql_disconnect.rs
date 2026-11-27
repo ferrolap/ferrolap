@@ -88,6 +88,12 @@ fn drop_with_reset(stream: TcpStream) {
     drop(stream);
 }
 
+async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for: {what}"))
+}
+
 async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !check() {
@@ -123,6 +129,8 @@ struct BlockingBackend {
     closes: AtomicUsize,
     entered: Notify,
     release: Notify,
+    /// 无限结果流已产出的批次数。
+    produced: Arc<AtomicUsize>,
 }
 
 impl BlockingBackend {
@@ -133,6 +141,7 @@ impl BlockingBackend {
             closes: AtomicUsize::new(0),
             entered: Notify::new(),
             release: Notify::new(),
+            produced: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -144,13 +153,32 @@ impl BlockingBackend {
         self.events.lock().unwrap().clone()
     }
 
+    /// 等到结果流因写阻塞（客户端不读）而不再产出。
+    async fn wait_until_writes_block(&self) {
+        within("writes to block", async {
+            let mut last = usize::MAX;
+            let mut stable = 0;
+            while stable < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let now = self.produced.load(Ordering::SeqCst);
+                if now > 0 && now == last {
+                    stable += 1;
+                } else {
+                    stable = 0;
+                }
+                last = now;
+            }
+        })
+        .await;
+    }
+
     async fn wait_closed(&self) {
         eventually("close_session", || self.closes.load(Ordering::SeqCst) >= 1).await;
         assert_eq!(self.closes.load(Ordering::SeqCst), 1);
     }
 }
 
-fn endless_rows(events: Arc<Mutex<Vec<String>>>) -> QueryOutput {
+fn endless_rows(events: Arc<Mutex<Vec<String>>>, produced: Arc<AtomicUsize>) -> QueryOutput {
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
     let guard = Guard {
         events,
@@ -160,7 +188,9 @@ fn endless_rows(events: Arc<Mutex<Vec<String>>>) -> QueryOutput {
     let batch_schema = Arc::clone(&schema);
     let stream = futures::stream::unfold(guard, move |guard| {
         let schema = Arc::clone(&batch_schema);
+        let produced = Arc::clone(&produced);
         async move {
+            produced.fetch_add(1, Ordering::SeqCst);
             let values: Vec<String> = (0..256).map(|_| "x".repeat(256)).collect();
             let batch =
                 RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(values))]).unwrap();
@@ -207,7 +237,10 @@ impl QueryBackend for BlockingBackend {
         }
         if sql.contains("stream_me") {
             self.entered.notify_one();
-            return Ok(endless_rows(Arc::clone(&self.events)));
+            return Ok(endless_rows(
+                Arc::clone(&self.events),
+                Arc::clone(&self.produced),
+            ));
         }
         Ok(QueryOutput::Affected {
             rows: 0,
@@ -257,7 +290,7 @@ async fn client_close_during_execution_cancels_the_statement() {
         .write_all(&com_query("SELECT block_me"))
         .await
         .unwrap();
-    backend.entered.notified().await;
+    within("statement entered", backend.entered.notified()).await;
     // 正常关闭（FIN），不放行：语句只能被断连取消。
     drop(stream);
     backend.wait_closed().await;
@@ -277,7 +310,7 @@ async fn com_quit_during_execution_cancels_the_statement() {
         .write_all(&com_query("SELECT block_me"))
         .await
         .unwrap();
-    backend.entered.notified().await;
+    within("statement entered", backend.entered.notified()).await;
     stream.write_all(&frame(0, &[0x01])).await.unwrap();
     backend.wait_closed().await;
     assert_eq!(
@@ -293,17 +326,19 @@ async fn pipelined_next_query_is_not_cancelled_and_runs() {
     let backend = BlockingBackend::new();
     let server = start_blocking(&backend).await;
     let mut stream = raw_login(server.local_addr(), MULTI_CAPS).await;
-    let mut both = com_query("SELECT block_me");
-    both.extend_from_slice(&com_query("SELECT 2"));
-    stream.write_all(&both).await.unwrap();
-    backend.entered.notified().await;
-    // 留时间让预读看到管线式的下一条；它不得触发取消。
+    stream
+        .write_all(&com_query("SELECT block_me"))
+        .await
+        .unwrap();
+    within("statement entered", backend.entered.notified()).await;
+    // 第一条执行期间才发下一条，预读从套接字读到它；它不得触发取消。
+    stream.write_all(&com_query("SELECT 2")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(backend.events().is_empty());
     backend.release.notify_one();
-    let (_seq, ok1) = read_packet(&mut stream).await;
+    let (_seq, ok1) = within("first result", read_packet(&mut stream)).await;
     assert_eq!(ok1[0], 0x00, "first result: {ok1:?}");
-    let (_seq, ok2) = read_packet(&mut stream).await;
+    let (_seq, ok2) = within("second result", read_packet(&mut stream)).await;
     assert_eq!(ok2[0], 0x00, "second result: {ok2:?}");
     assert_eq!(
         backend.executed(),
@@ -325,7 +360,7 @@ async fn disconnect_mid_batch_skips_the_remaining_statements() {
         .write_all(&com_query("SELECT 1; SELECT block_me; SELECT 3; SELECT 4"))
         .await
         .unwrap();
-    backend.entered.notified().await;
+    within("statement entered", backend.entered.notified()).await;
     drop(stream);
     backend.wait_closed().await;
     assert_eq!(
@@ -345,12 +380,13 @@ async fn write_failure_cancels_the_streaming_statement() {
     let backend = BlockingBackend::new();
     let server = start_blocking(&backend).await;
     let mut stream = raw_login(server.local_addr(), MULTI_CAPS).await;
-    // 先管线式发一个 COM_PING，使预读停止；之后只能靠写失败发现断连。
+    // COM_PING 与查询在同一次写里发出，服务端读查询包时已一并读入缓冲；预读第一次检查缓冲
+    // 就因管线式数据停止，不读套接字。之后只能靠写失败发现断连。
     let mut bytes = com_query("SELECT stream_me; SELECT 2");
     bytes.extend_from_slice(&frame(0, &[0x0e]));
     stream.write_all(&bytes).await.unwrap();
-    backend.entered.notified().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    within("statement entered", backend.entered.notified()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(backend.events().is_empty());
     drop_with_reset(stream);
     backend.wait_closed().await;
@@ -360,6 +396,46 @@ async fn write_failure_cancels_the_streaming_statement() {
         "写失败后剩余语句不得执行"
     );
     assert_eq!(backend.events(), vec!["cancelled:stream_me".to_owned()]);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn com_quit_cancels_a_statement_blocked_on_writes() {
+    let backend = BlockingBackend::new();
+    let server = start_blocking(&backend).await;
+    let mut stream = raw_login(server.local_addr(), MULTI_CAPS).await;
+    stream
+        .write_all(&com_query("SELECT stream_me; SELECT 2"))
+        .await
+        .unwrap();
+    within("statement entered", backend.entered.notified()).await;
+    // 客户端不读，服务端写被背压挂住；此时发 COM_QUIT 且保持连接不关。
+    backend.wait_until_writes_block().await;
+    stream.write_all(&frame(0, &[0x01])).await.unwrap();
+    backend.wait_closed().await;
+    assert_eq!(backend.executed(), vec!["SELECT stream_me".to_owned()]);
+    assert_eq!(backend.events(), vec!["cancelled:stream_me".to_owned()]);
+    drop(stream);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fin_cancels_a_statement_blocked_on_writes() {
+    let backend = BlockingBackend::new();
+    let server = start_blocking(&backend).await;
+    let mut stream = raw_login(server.local_addr(), MULTI_CAPS).await;
+    stream
+        .write_all(&com_query("SELECT stream_me; SELECT 2"))
+        .await
+        .unwrap();
+    within("statement entered", backend.entered.notified()).await;
+    backend.wait_until_writes_block().await;
+    // 只关发送方向（FIN），读方向保持打开但不读。
+    stream.shutdown().await.unwrap();
+    backend.wait_closed().await;
+    assert_eq!(backend.executed(), vec!["SELECT stream_me".to_owned()]);
+    assert_eq!(backend.events(), vec!["cancelled:stream_me".to_owned()]);
+    drop(stream);
     server.shutdown().await.unwrap();
 }
 

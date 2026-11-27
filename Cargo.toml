@@ -73,7 +73,7 @@ object_store = { version = "=0.13.2", default-features = false }
 # this rev with default-features = false (no tls). Do not change the rev here.
 # M5 Q5: the project fork ferrolap/opensrv (branch ferrolap/m5-auth), based on upstream
 # databendlabs/opensrv de6178b204b3b74ea471426a6fa811835d61b4cd。P6 在问候中声明后三位 capability，并提供 flush_pending_more 让多语句逐条写出结束包；Q12 增加执行期间断连回调（分支 ferrolap/m5-disconnect），见该仓库 FERROLAP_FORK.md。
-opensrv-mysql = { git = "https://github.com/ferrolap/opensrv.git", rev = "f8b285fabbac163ce31dac37484767b21a4589f5", default-features = false }
+opensrv-mysql = { git = "https://github.com/ferrolap/opensrv.git", rev = "ae024f48bbd41a82dfb1484aa05bac7825279405", default-features = false }
 tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
 axum = { version = "=0.8.9" }
 redb = { version = "=4.5.0" }

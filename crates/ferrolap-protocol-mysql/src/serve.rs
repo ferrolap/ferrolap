@@ -133,8 +133,8 @@ struct ConnectionState {
     connect_id: u32,
     version: String,
     peer_host: String,
-    /// 执行期间检测到客户端已断开（FIN、连接重置、缓冲中的 COM_QUIT）或写结果失败时取消。
-    /// 正在执行的语句与多语句剩余部分都看这个 token（Q12）。
+    /// 语句执行期间检测到客户端已断开（FIN、连接重置类错误、缓冲中完整的 COM_QUIT）时，
+    /// 由 opensrv 的断连回调取消（Q12）。
     disconnect: CancellationToken,
 }
 
@@ -277,12 +277,17 @@ where
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        let result = run_query(&self.state, query, results).await;
-        if result.is_err() {
-            // 写结果失败（对端已断开）：取消本连接上的语句，连接随后退出并 close_session。
-            self.state.disconnect.cancel();
+        // 断连时丢弃整个 run_query：正在执行的语句、结果流与挂起的写一并取消，剩余语句不再执行。
+        // 返回错误让 opensrv 立即结束命令循环，不再 flush 或读后续命令；连接随后 close_session。
+        // 写结果失败时 run_query 自身返回错误，同样丢弃当前语句并结束连接。
+        tokio::select! {
+            biased;
+            () = self.state.disconnect.cancelled() => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "client disconnected during query execution",
+            )),
+            result = run_query(&self.state, query, results) => result,
         }
-        result
     }
 
     async fn on_init<'a>(
@@ -340,20 +345,10 @@ where
     };
     let last = split.statements.len() - 1;
     let trailing_error = split.error.is_some();
-    let disconnect = &state.disconnect;
     for (index, sql) in split.statements.iter().enumerate() {
-        if disconnect.is_cancelled() {
-            return Ok(());
-        }
         let more = index < last || trailing_error;
-        // 客户端在执行期间断开：丢弃执行 future 即取消该语句，剩余语句不再执行。
-        let executed = tokio::select! {
-            biased;
-            () = disconnect.cancelled() => return Ok(()),
-            executed = state.backend.execute(&session, sql) => executed,
-        };
-        match executed {
-            Ok(output) => match write_output(results, output, more, disconnect).await? {
+        match state.backend.execute(&session, sql).await {
+            Ok(output) => match write_output(results, output, more).await? {
                 Some(mut next) => {
                     // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
                     // 写失败即返回，剩余语句不再执行。
@@ -385,12 +380,11 @@ where
         .await
 }
 
-async fn write_output<'a, W>(
-    results: QueryResultWriter<'a, W>,
+async fn write_output<W>(
+    results: QueryResultWriter<'_, W>,
     output: QueryOutput,
     more: bool,
-    disconnect: &CancellationToken,
-) -> io::Result<Option<QueryResultWriter<'a, W>>>
+) -> io::Result<Option<QueryResultWriter<'_, W>>>
 where
     W: AsyncWrite + Send + Unpin,
 {
@@ -422,16 +416,7 @@ where
                 }
             };
             let mut writer = results.start(&columns).await?;
-            loop {
-                // 流式结果同样在断连时停止拉取，丢弃 stream 即取消执行。
-                let batch = tokio::select! {
-                    biased;
-                    () = disconnect.cancelled() => return Ok(None),
-                    batch = stream.next() => batch,
-                };
-                let Some(batch) = batch else {
-                    break;
-                };
+            while let Some(batch) = stream.next().await {
                 let batch = match batch {
                     Ok(batch) => batch,
                     Err(error) => {
