@@ -133,7 +133,7 @@ mod tests {
 
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::{ViewTable, provider_as_source};
-    use datafusion::logical_expr::{LogicalPlanBuilder, cast, col, table_scan};
+    use datafusion::logical_expr::{LogicalPlan, TableScanBuilder, cast, col, table_scan};
 
     use super::declared_columns;
 
@@ -149,15 +149,18 @@ mod tests {
         assert_eq!(declared_columns(&view_plan), [true, false]);
         let view = provider_as_source(Arc::new(ViewTable::new(view_plan, None)));
 
-        let scan = LogicalPlanBuilder::scan("v", Arc::clone(&view), None)
-            .unwrap()
-            .build()
-            .unwrap();
-        assert_eq!(declared_columns(&scan), [true, false]);
-        let projected = LogicalPlanBuilder::scan("v", view, Some(vec![1]))
-            .unwrap()
-            .build()
-            .unwrap();
-        assert_eq!(declared_columns(&projected), [false]);
+        // `LogicalPlanBuilder::scan` would inline the view; build the
+        // TableScan directly so the ViewTable branch is what is tested.
+        let scan = |projection: Option<Vec<usize>>| {
+            LogicalPlan::TableScan(
+                TableScanBuilder::new("v", Arc::clone(&view))
+                    .with_projection(projection)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(declared_columns(&scan(None)), [true, false]);
+        assert_eq!(declared_columns(&scan(Some(vec![1, 0]))), [false, true]);
+        assert_eq!(declared_columns(&scan(Some(vec![1]))), [false]);
     }
 }

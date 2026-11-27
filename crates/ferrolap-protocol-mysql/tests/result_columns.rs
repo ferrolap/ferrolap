@@ -201,6 +201,12 @@ async fn view_columns_keep_only_labels_of_plain_column_references() {
             vec![(245, 65535)],
             4,
         ),
+        (
+            "SELECT jj FROM nested UNION ALL SELECT j FROM t",
+            vec![Json],
+            vec![(245, 65535)],
+            4,
+        ),
     ];
     for (sql, want_logical, want_codes, want_rows) in cases {
         let (logical, columns, rows) = encode(&engine, &session, sql).await;
@@ -209,5 +215,33 @@ async fn view_columns_keep_only_labels_of_plain_column_references() {
         assert_eq!(codes(&columns), want_codes, "{sql}");
         assert_eq!(rows, want_rows, "{sql}");
     }
+    engine.close_session(session).await;
+}
+
+#[tokio::test]
+async fn cross_database_view_uses_the_view_database_labels() {
+    let (engine, session) = setup().await;
+    for sql in [
+        // Same column names and Arrow types as Shop.t, different declared types.
+        "CREATE DATABASE Other",
+        "CREATE TABLE Other.t (k INT, j VARCHAR(10), c CHAR(4), v JSON) \
+         DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        "INSERT INTO Other.t VALUES (9, 'x', 'y', '{}')",
+        "CREATE VIEW xv (a, b) AS SELECT j, v FROM t",
+        "USE Other",
+    ] {
+        engine.execute(&session, sql).await.unwrap();
+    }
+    use LogicalType::{Json, Varchar};
+    let varchar = Varchar { chars: 10 };
+    // The view reads Shop.t (2 rows) even though Other is selected.
+    let (logical, columns, rows) = encode(&engine, &session, "SELECT a, b FROM Shop.xv").await;
+    assert_eq!(logical, vec![Some(Json), Some(varchar.clone())]);
+    assert_eq!(codes(&columns), vec![(245, 65535), (253, 40)]);
+    assert_eq!(rows, 2);
+    let (logical, columns, rows) = encode(&engine, &session, "SELECT j, v FROM t").await;
+    assert_eq!(logical, vec![Some(varchar), Some(Json)]);
+    assert_eq!(codes(&columns), vec![(253, 40), (245, 65535)]);
+    assert_eq!(rows, 1);
     engine.close_session(session).await;
 }
