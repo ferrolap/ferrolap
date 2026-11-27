@@ -43,6 +43,13 @@ pub(super) fn show(
 }
 
 pub(super) fn set(variables: &mut SystemVariables, set: Set) -> Result<QueryOutput> {
+    if let Set::SingleAssignment { variable, .. } = &set
+        && is_datafusion_config_variable(variable)
+    {
+        return Err(Error::unsupported(
+            "SET of DataFusion configuration variables (datafusion.*) is unsupported",
+        ));
+    }
     match set {
         Set::SetNames {
             charset_name,
@@ -77,6 +84,37 @@ pub(super) fn set(variables: &mut SystemVariables, set: Set) -> Result<QueryOutp
             "SET supports session variable assignments and SET NAMES utf8mb4 in M2",
         )),
     }
+}
+
+/// A DataFusion config key such as `datafusion.execution.batch_size`.
+///
+/// After stripping an optional `@@` / `session` / `global` / `local` scope, the remaining
+/// name is either the identifier `datafusion` followed by one or more segments,
+/// or a single identifier that itself starts with `datafusion.`.
+fn is_datafusion_config_variable(variable: &ObjectName) -> bool {
+    let mut parts = variable.0.iter().filter_map(|part| match part {
+        Identifier(name) => Some(name.value.as_str()),
+        _ => None,
+    });
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let first = first.strip_prefix("@@").unwrap_or(first);
+    let name = if first.eq_ignore_ascii_case("session")
+        || first.eq_ignore_ascii_case("global")
+        || first.eq_ignore_ascii_case("local")
+    {
+        let Some(next) = parts.next() else {
+            return false;
+        };
+        next.strip_prefix("@@").unwrap_or(next)
+    } else {
+        first
+    };
+    if name.eq_ignore_ascii_case("datafusion") {
+        return parts.next().is_some();
+    }
+    name.to_ascii_lowercase().starts_with("datafusion.")
 }
 
 fn session_variable_name(variable: &ObjectName) -> Result<&str> {

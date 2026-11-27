@@ -1724,6 +1724,56 @@ async fn set_mysql_system_variable_names_respect_session_scope() {
 }
 
 #[tokio::test]
+async fn set_datafusion_config_variables_are_unsupported() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "SET datafusion.execution.batch_size = 1",
+        "SET datafusion.optimizer.max_passes = 1",
+        "SET datafusion.sql_parser.enable_ident_normalization = false",
+        "SET datafusion.catalog.default_catalog = 'main'",
+        "SET datafusion.runtime.metadata_cache_limit = '1M'",
+        "SET datafusion.explain.logical_plan = true",
+        "SET datafusion.custom_setting = 1",
+        "SET datafusion.a.b.c = 1",
+        "SET DataFusion.Execution.batch_size = 1",
+        "SET @@datafusion.execution.batch_size = 1",
+        "SET @@session.datafusion.execution.batch_size = 1",
+        "SET SESSION datafusion.execution.batch_size = 1",
+        "SET GLOBAL datafusion.execution.batch_size = 1",
+        "SET LOCAL datafusion.execution.batch_size = 1",
+        "SET @@LOCAL.datafusion.execution.batch_size = 1",
+        "SET `datafusion.execution.batch_size` = 1",
+    ] {
+        let Err(error) = session.execute_sql(sql).await else {
+            panic!("datafusion SET succeeded: {sql}");
+        };
+        assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}: {error}");
+        assert!(
+            !matches!(error.kind(), ErrorKind::InvalidArgument | ErrorKind::Parse),
+            "{sql}: {error}"
+        );
+    }
+    assert!(matches!(
+        session
+            .execute_sql("SET unknown_setting = 7")
+            .await
+            .unwrap(),
+        QueryOutput::Affected { warnings: 1, .. }
+    ));
+    assert!(matches!(
+        session.execute_sql("SET datafusion = 1").await.unwrap(),
+        QueryOutput::Affected { warnings: 1, .. }
+    ));
+    assert!(matches!(
+        session.execute_sql("SET autocommit = 0").await.unwrap(),
+        QueryOutput::Affected { warnings: 0, .. }
+    ));
+    let current = batch(session.execute_sql("SELECT @@autocommit").await.unwrap()).await;
+    assert_eq!(integer_at(&current, 0), 0);
+}
+
+#[tokio::test]
 async fn set_updates_only_the_current_session_and_warns_for_unknown_variables() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
