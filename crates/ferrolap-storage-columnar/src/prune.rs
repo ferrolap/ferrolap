@@ -28,14 +28,13 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, UNIX_EPOCH};
 
 use ferrolap_catalog::{BucketScheme, TableMeta};
-use ferrolap_common::{ColumnId, Result};
+use ferrolap_common::{ColumnId, Error, Result};
 use ferrolap_storage_api::{
     CmpOp, ColumnStats, DataFileEntry, FileColumnStats, ManifestKind, PlannedFile, Precision,
     PruneResult, PruningMetrics, PushdownKind, ResolvedSnapshot, ScanPlan, ScanPredicate,
-    ScanRequest, StatValue, TableScanStats, evaluate_predicate,
+    ScanRequest, SegmentFormatId, StatValue, TableScanStats, evaluate_predicate,
 };
 use ferrolap_types::{BUCKET_SCHEME_V1, BucketValue, LogicalType, bucket_id};
-use object_store::path::Path;
 
 use crate::stats::{StatsPart, merge_stats};
 
@@ -216,7 +215,7 @@ pub(crate) fn plan_scan(
             }
         })
         .collect();
-    let file_groups = group_by_bucket(&kept, req.target_partitions);
+    let file_groups = group_by_bucket(&kept, req.target_partitions)?;
     Ok(PlannedScan {
         plan: ScanPlan {
             file_groups,
@@ -577,14 +576,17 @@ fn decimal_digits(text: &str, scale: u32) -> Option<(bool, u128)> {
 /// Group files by bucket (§9.5): one bucket never spans two groups; buckets
 /// go to the currently smallest of at most `target_partitions` groups,
 /// largest bucket first.
-fn group_by_bucket(files: &[DataFileEntry], target_partitions: usize) -> Vec<Vec<PlannedFile>> {
+fn group_by_bucket(
+    files: &[DataFileEntry],
+    target_partitions: usize,
+) -> Result<Vec<Vec<PlannedFile>>> {
     let mut by_bucket: BTreeMap<u32, Vec<&DataFileEntry>> = BTreeMap::new();
     for file in files {
         by_bucket.entry(file.bucket_id).or_default().push(file);
     }
     let count = by_bucket.len().min(target_partitions.max(1));
     if count == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut buckets: Vec<(u64, Vec<&DataFileEntry>)> = by_bucket
         .into_values()
@@ -604,14 +606,24 @@ fn group_by_bucket(files: &[DataFileEntry], target_partitions: usize) -> Vec<Vec
             .unwrap_or(0);
         let group = &mut groups[target];
         group.0 = group.0.saturating_add(bytes);
-        group.1.extend(files.into_iter().map(planned_file));
+        for file in files {
+            group.1.push(planned_file(file)?);
+        }
     }
-    groups.into_iter().map(|(_, files)| files).collect()
+    Ok(groups.into_iter().map(|(_, files)| files).collect())
 }
 
-fn planned_file(file: &DataFileEntry) -> PlannedFile {
-    PlannedFile {
-        path: Path::from(file.path.as_str()),
+/// 与逐文件读取路径一致：只接受 `ParquetV0` 段，对象路径按 `Path::parse`
+/// 解析（不重新编码），解析失败即报错。
+fn planned_file(file: &DataFileEntry) -> Result<PlannedFile> {
+    if file.format != SegmentFormatId::ParquetV0 {
+        return Err(Error::internal(format!(
+            "unsupported columnar segment {}",
+            file.path
+        )));
+    }
+    Ok(PlannedFile {
+        path: crate::objects::parse_path(&file.path)?,
         size: file.file_size,
         last_modified: UNIX_EPOCH + Duration::from_millis(file.created_ms.max(0) as u64),
         footer_size_hint: file.footer_size as usize,
@@ -621,7 +633,7 @@ fn planned_file(file: &DataFileEntry) -> PlannedFile {
             columns: file.columns.clone(),
         },
         row_groups: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -923,7 +935,7 @@ mod tests {
             file(2, 5),
             file(1, 1),
         ];
-        let groups = group_by_bucket(&files, 2);
+        let groups = group_by_bucket(&files, 2).unwrap();
         assert_eq!(groups.len(), 2);
         for group in &groups {
             let buckets: BTreeSet<u32> = group.iter().map(|f| f.bucket_id).collect();
@@ -934,8 +946,29 @@ mod tests {
             }
         }
         assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), 5);
-        assert_eq!(group_by_bucket(&files, 8).len(), 3);
-        assert!(group_by_bucket(&[], 4).is_empty());
+        assert_eq!(group_by_bucket(&files, 8).unwrap().len(), 3);
+        assert!(group_by_bucket(&[], 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn planned_files_keep_the_reader_checks() {
+        // 非 ParquetV0 段与逐文件读取路径一样被拒绝。
+        let mut native = test_file();
+        native.format = SegmentFormatId::NativeV1;
+        let err = group_by_bucket(&[native], 1).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported columnar segment"),
+            "{err}"
+        );
+        // 对象键按 Path::parse 原样使用，`%` 不被重新编码。
+        let mut percent = test_file();
+        percent.path = "t/data/a%2Fb.parquet".to_owned();
+        let groups = group_by_bucket(std::slice::from_ref(&percent), 1).unwrap();
+        assert_eq!(groups[0][0].path.as_ref(), "t/data/a%2Fb.parquet");
+        // 非法对象键报错，不静默改写。
+        let mut invalid = test_file();
+        invalid.path = "t//data/f.parquet".to_owned();
+        assert!(group_by_bucket(&[invalid], 1).is_err());
     }
 
     fn test_file() -> DataFileEntry {

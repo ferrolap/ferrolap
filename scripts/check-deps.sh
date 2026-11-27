@@ -301,7 +301,8 @@ def check_tree(all_features, label):
 # 唯一途径是可选依赖 feature `datafusion-datasource-parquet`，parquet / default /
 # parquet_encryption 以及各 crate 的 feature 转发都会汇到这个 feature 节点。按 feature
 # 图反查这个节点（以及对它的直接依赖，即它自身的 feature 节点），子树里直接挂在
-# 非 ferrolap 节点下的 ferrolap 包或 ferrolap feature 就是启用方。
+# 非 ferrolap 节点下的 ferrolap 包或 ferrolap feature 就是启用方。`--target all`：只在
+# 其他平台的依赖声明里启用也算。
 PARQUET_READER_ALLOWED = {"ferrolap-storage-columnar"}
 PARQUET_READER_GATES = (
     'datafusion feature "datafusion-datasource-parquet"',
@@ -310,7 +311,7 @@ PARQUET_READER_GATES = (
 
 def check_parquet_reader(all_features, label):
     cmd = [
-        "cargo", "tree", "--workspace", "--locked", "--no-dedupe",
+        "cargo", "tree", "--workspace", "--locked", "--no-dedupe", "--target", "all",
         "-e", "features,normal,build,dev",
         "--invert", "datafusion-datasource-parquet", "--prefix", "depth",
     ]

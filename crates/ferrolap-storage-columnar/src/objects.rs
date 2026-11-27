@@ -160,7 +160,7 @@ pub(crate) async fn read_manifest(
     Ok(manifest)
 }
 
-fn parse_path(path: &str) -> Result<Path> {
+pub(crate) fn parse_path(path: &str) -> Result<Path> {
     Path::parse(path).map_err(|err| Error::internal(format!("invalid object path {path}: {err}")))
 }
 
