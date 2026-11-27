@@ -84,14 +84,14 @@ impl RedbMetaStore {
     /// Blocks the calling thread until operations that already hold the fence
     /// finish; they run on blocking threads and do not need the caller's
     /// runtime. Every later operation returns [`MetaError::Unavailable`].
-    /// Idempotent.
+    /// Idempotent. Must not be called from the write-in-flight hook, which
+    /// runs while the fence is held.
     pub fn close(&self) {
-        let database = self
-            .db
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        drop(database);
+        let mut guard = self.db.write().unwrap_or_else(PoisonError::into_inner);
+        // Destroy the database under the write lock, so a concurrent `close`
+        // returns only after redb has released the file.
+        drop(guard.take());
+        drop(guard);
     }
 
     fn open_database(path: &Path) -> Result<Database, DatabaseError> {

@@ -312,8 +312,11 @@ async fn persistent_insert_dropped_during_publish_still_finishes() {
     assert_eq!(row_count(&engine).await, 1);
 }
 
+/// The publish task belongs to the engine, not to the request's runtime:
+/// shutting that runtime down leaves the publish running, and once its batch
+/// is released the transaction becomes visible.
 #[test]
-fn persistent_insert_aborts_when_runtime_shuts_down_during_publish() {
+fn persistent_publish_outlives_the_request_runtime() {
     let (store, engine) = gated_engine("");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -333,18 +336,18 @@ fn persistent_insert_aborts_when_runtime_shuts_down_during_publish() {
         }
         (key, before, release)
     });
-    // Shutting down drops the held publish task and its transaction.
     drop(runtime);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        wait_for_state(&engine, 1, TxnState::Aborted).await;
-        assert_eq!(head(&engine, &key).await, before);
-        assert_eq!(row_count(&engine).await, 0);
+        assert_eq!(txn_state(&engine, 1).await, Some(TxnState::Prepare));
+        release.send(()).unwrap();
+        wait_for_state(&engine, 1, TxnState::Visible).await;
+        assert_ne!(head(&engine, &key).await, before);
+        assert_eq!(row_count(&engine).await, 1);
     });
-    drop(release);
 }
 
 async fn open_transaction(engine: &Engine) -> InsertTransaction {
