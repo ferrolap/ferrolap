@@ -5,10 +5,12 @@
 mod catalog;
 mod identifiers;
 mod insert;
+mod metadata_cache;
 mod pushdown;
 mod scan_exec;
 mod variables;
 
+pub use metadata_cache::{CountingMetadataCache, MetadataCacheMetrics};
 pub use variables::SystemVariables;
 mod mysql_functions;
 mod result_types;
@@ -21,15 +23,18 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::DataFusionError;
 use datafusion::common::error::SchemaError;
+use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::memory_pool::{FairSpillPool, MemoryConsumer};
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, execute_stream};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::variable::VarType;
 use ferrolap_catalog::{CatalogStore, DatabaseMeta, MetaStore, StoredView, ViewValidator};
 use ferrolap_common::{Error, ErrorKind, Result, SchedulingGroupId};
-use ferrolap_storage_api::{SnapshotSet, TableFormat};
+use ferrolap_storage_api::{ScanPlan, SnapshotSet, TableFormat};
 use ferrolap_types::{align_batch_to_schema, result_schema_with_logical_types};
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
@@ -91,6 +96,9 @@ pub trait QueryExecutor: Send + Sync {
 #[derive(Debug)]
 pub struct DataFusionExecutor {
     runtime: Arc<RuntimeEnv>,
+    metadata_cache: Arc<CountingMetadataCache>,
+    /// 串行化存储根的检查与注册（见 [`ParquetScan`]）。
+    storage_root: std::sync::Mutex<()>,
 }
 
 impl Default for DataFusionExecutor {
@@ -126,20 +134,64 @@ impl DataFusionExecutor {
     }
 
     fn with_limits(bytes: usize, metadata_cache: Option<usize>) -> Self {
-        let mut builder =
-            RuntimeEnvBuilder::new().with_memory_pool(Arc::new(FairSpillPool::new(bytes.max(1))));
+        // 显式提供带命中计数的 FileMetadataCache（存储设计 §7）；容量未配置时
+        // 沿用 DataFusion 默认值。
+        let mut caches = CacheManagerConfig::default();
         if let Some(limit) = metadata_cache {
-            builder = builder.with_metadata_cache_limit(limit);
+            caches = caches.with_metadata_cache_limit(limit);
         }
-        let runtime = builder.build().expect("valid DataFusion runtime");
+        let counting = Arc::new(CountingMetadataCache::new(caches.metadata_cache_limit));
+        caches = caches.with_file_metadata_cache(Some(counting.as_file_metadata_cache()));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(bytes.max(1))))
+            .with_cache_manager(caches)
+            .build()
+            .expect("valid DataFusion runtime");
         Self {
             runtime: Arc::new(runtime),
+            metadata_cache: counting,
+            storage_root: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// 走 [`ParquetScan`] 时，把 `source.objects` 绑定到共享 `RuntimeEnv` 的存储根。
+    ///
+    /// 执行期 `DataSourceExec` 从任务的 `RuntimeEnv` 按地址取对象存储，所以必须
+    /// 注册在执行器共享的运行时上。已绑定同一个对象存储时不做任何事；已绑定
+    /// 另一个时报错，不覆盖（否则并发查询可能从别的存储读文件）。
+    fn bind_storage_root(&self, source: &QueryCatalog<'_>) -> Result<()> {
+        if source.parquet_scan.is_none() {
+            return Ok(());
+        }
+        let url = ObjectStoreUrl::parse(ferrolap_storage_api::STORAGE_OBJECT_STORE_URL)
+            .map_err(query_error)?;
+        let _guard = self
+            .storage_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.runtime.object_store(&url) {
+            Ok(bound) if std::ptr::addr_eq(Arc::as_ptr(&bound), Arc::as_ptr(&source.objects)) => {
+                Ok(())
+            }
+            Ok(_) => Err(Error::internal(
+                "query executor storage root is already bound to another object store",
+            )),
+            Err(_) => {
+                self.runtime
+                    .register_object_store(url.as_ref(), Arc::clone(&source.objects));
+                Ok(())
+            }
         }
     }
 
     /// Capacity of DataFusion's file metadata cache in bytes.
     pub fn metadata_cache_limit(&self) -> usize {
         self.runtime.cache_manager.get_metadata_cache_limit()
+    }
+
+    /// Parquet 元数据缓存（与 `RuntimeEnv` 中的是同一实例），供 `/metrics` 读取命中计数。
+    pub fn metadata_cache(&self) -> Arc<CountingMetadataCache> {
+        Arc::clone(&self.metadata_cache)
     }
 
     /// Bind and execute a read-only SQL statement, collecting its result while
@@ -243,6 +295,7 @@ impl DataFusionExecutor {
             database: database.to_owned(),
             view,
         };
+        self.bind_storage_root(&source)?;
         Box::pin(catalog::bind_tables(
             &session,
             Some(database),
@@ -273,6 +326,7 @@ impl DataFusionExecutor {
         mysql_functions::register(&session, database, variables.session_id);
         session.register_variable(VarType::System, Arc::new(variables));
         mysql_functions::rewrite_intervals(query)?;
+        self.bind_storage_root(&source)?;
         // Boxed: binding may plan views, which keeps the caller's future small.
         let (schemas, snapshots) = Box::pin(catalog::bind_tables(
             &session, database, source, references, None,
@@ -295,6 +349,35 @@ pub struct QueryCatalog<'a> {
     pub format: &'a dyn TableFormat,
     /// Object store used by this format.
     pub objects: Arc<dyn ObjectStore>,
+    /// 由 DataFusion 直接读取 Parquet 数据文件的扫描构造器（存储设计 §9.4）。
+    /// `None` 时沿用表格式自身的 `TableReader::scan`（memory 路径）。
+    pub parquet_scan: Option<ParquetScan>,
+}
+
+/// 构造列存扫描执行计划的函数，签名与存储设计 §9.4 的 `build_parquet_exec` 一致。
+///
+/// 参数依次为：已裁剪的扫描计划、表的完整 schema、投影下标、基于完整 schema
+/// 的物理谓词、limit、取对象存储与元数据缓存的 `RuntimeEnv`。
+pub type BuildParquetExec = fn(
+    &ScanPlan,
+    SchemaRef,
+    Option<&[usize]>,
+    Option<Arc<dyn PhysicalExpr>>,
+    Option<usize>,
+    &RuntimeEnv,
+) -> datafusion::error::Result<Arc<dyn ExecutionPlan>>;
+
+/// 表格式提供的 Parquet 扫描入口。
+///
+/// `ferrolap-query` 不依赖具体表格式：由组装方（测试、Q7 的列存生产路径）
+/// 把 `ferrolap-storage-columnar` 的 `build_parquet_exec` 填进来。绑定表前，
+/// 执行器把 `QueryCatalog.objects` 注册到 `RuntimeEnv` 的
+/// [`ferrolap_storage_api::STORAGE_OBJECT_STORE_URL`] 下；一个执行器只绑定
+/// 一个对象存储，换成另一个会报错，避免并发查询互相覆盖注册。
+#[derive(Clone, Copy, Debug)]
+pub struct ParquetScan {
+    /// 构造 `DataSourceExec` 的函数。
+    pub build: BuildParquetExec,
 }
 
 /// [`ViewValidator`] that binds and plans a candidate view with DataFusion.

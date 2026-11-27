@@ -38,6 +38,8 @@ use ferrolap_storage_api::{
     PendingCommit, decode_table_head,
 };
 
+/// Parquet 元数据缓存与命中计数（存储设计 §7）。
+pub use ferrolap_query::{CountingMetadataCache, MetadataCacheMetrics};
 /// Snapshot cache sized by `[storage.cache]` (storage design §7).
 pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
 use ferrolap_types::attach_logical_type_metadata;
@@ -321,6 +323,17 @@ impl Engine {
     /// Snapshot cache hit / miss counters and capacity (storage design §7).
     pub fn snapshot_cache_metrics(&self) -> SnapshotCacheMetrics {
         self.snapshot_cache.metrics()
+    }
+
+    /// Parquet 元数据缓存（执行器 `RuntimeEnv` 中的同一实例，容量来自
+    /// `[storage.cache].metadata_cache_size`，存储设计 §7）。
+    pub fn metadata_cache(&self) -> Arc<CountingMetadataCache> {
+        self.executor.metadata_cache()
+    }
+
+    /// Parquet 元数据缓存的命中、未命中、条目数与容量（存储设计 §7）。
+    pub fn metadata_cache_metrics(&self) -> MetadataCacheMetrics {
+        self.executor.metadata_cache().metrics()
     }
 
     /// Return the configured concurrency limit, queue timeout, and execution timeout, in that order.
@@ -689,6 +702,8 @@ impl EmbeddedSession<'_> {
                         metadata: engine.metadata.as_ref(),
                         format: &engine.format,
                         objects: engine.objects.clone(),
+                        // memory 路径不经 DataFusion 读 Parquet；列存生产路径在 Q7 接入。
+                        parquet_scan: None,
                     },
                 };
                 let executor = engine.ddl_executor().with_view_validator(&validator);
@@ -793,6 +808,8 @@ impl EmbeddedSession<'_> {
                             metadata: engine.metadata.as_ref(),
                             format: &engine.format,
                             objects: engine.objects.clone(),
+                            // memory 路径不经 DataFusion 读 Parquet；列存生产路径在 Q7 接入。
+                            parquet_scan: None,
                         },
                         variables,
                     ))

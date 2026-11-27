@@ -17,6 +17,14 @@ fn storage_cache_config_sizes_the_datafusion_metadata_cache() {
     .unwrap();
     let engine = Engine::open_with_config(&config).unwrap();
     assert_eq!(engine.executor.metadata_cache_limit(), 3 << 20);
+    // Q6b：命中计数的元数据缓存与 RuntimeEnv 中的是同一实例，容量相同。
+    assert_eq!(
+        engine.metadata_cache_metrics(),
+        MetadataCacheMetrics {
+            capacity_bytes: 3 << 20,
+            ..MetadataCacheMetrics::default()
+        }
+    );
     assert_eq!(
         engine.snapshot_cache_metrics(),
         SnapshotCacheMetrics {
@@ -28,6 +36,7 @@ fn storage_cache_config_sizes_the_datafusion_metadata_cache() {
     );
     let engine = Engine::open_with_config(&Config::default()).unwrap();
     assert_eq!(engine.executor.metadata_cache_limit(), 512 << 20);
+    assert_eq!(engine.metadata_cache_metrics().capacity_bytes, 512 << 20);
     assert_eq!(engine.snapshot_cache_metrics().capacity, 1024);
     let engine = Engine::open();
     assert_eq!(engine.snapshot_cache_metrics().capacity, 1024);

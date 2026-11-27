@@ -12,6 +12,7 @@ description = "Columnar table format: Parquet segments, Manifest/Snapshot commit
 arrow = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+datafusion = { workspace = true, features = ["parquet"] }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-stats = { workspace = true }

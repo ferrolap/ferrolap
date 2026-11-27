@@ -65,8 +65,8 @@ pub use mem_commit::{AfterHeadRead, CommitHooks, MemCommitter};
 pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write};
 pub use predicate::{
     AggPushdown, AggPushdownResult, BucketId, BucketSet, CmpOp, FileColumnStats, PlannedFile,
-    Precision, PruningMetrics, PushdownKind, RuntimeFilterHandle, Scalar, ScanPlan, ScanPredicate,
-    ScanRequest, SendableBatchStream, TableScanStats,
+    Precision, PruningMetrics, PushdownKind, RuntimeFilterHandle, STORAGE_OBJECT_STORE_URL, Scalar,
+    ScanPlan, ScanPredicate, ScanRequest, SendableBatchStream, TableScanStats,
 };
 
 pub use prune::{PruneResult, evaluate_predicate, prune_files};

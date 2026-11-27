@@ -12,7 +12,9 @@ use axum::routing::get;
 use ferrolap_catalog::TableMeta;
 use ferrolap_common::Result;
 use ferrolap_load::execute_stream_load;
-use ferrolap_session::{Engine, SnapshotCache, SnapshotCacheMetrics};
+use ferrolap_session::{
+    CountingMetadataCache, Engine, MetadataCacheMetrics, SnapshotCache, SnapshotCacheMetrics,
+};
 
 use std::sync::Arc;
 
@@ -29,26 +31,57 @@ pub const METRICS_PATH: &str = "/metrics";
 /// exporter is chosen.
 pub fn render_snapshot_cache_metrics(metrics: &SnapshotCacheMetrics) -> String {
     format!(
-        "ferrolap_snapshot_cache_hits {}\n         ferrolap_snapshot_cache_misses {}\n         ferrolap_snapshot_cache_entries {}\n         ferrolap_snapshot_cache_capacity {}\n",
+        "ferrolap_snapshot_cache_hits {}\nferrolap_snapshot_cache_misses {}\nferrolap_snapshot_cache_entries {}\nferrolap_snapshot_cache_capacity {}\n",
         metrics.hits, metrics.misses, metrics.entries, metrics.capacity
     )
 }
 
-/// Build a router with the health and snapshot-cache metrics endpoints.
+/// Parquet 元数据缓存计数的 Prometheus 文本（存储设计 §7、§9.6 S12）。
+///
+/// 与快照缓存指标一起由 [`METRICS_PATH`] 输出：命中、未命中、条目数、
+/// 已用字节与容量字节。
+pub fn render_metadata_cache_metrics(metrics: &MetadataCacheMetrics) -> String {
+    format!(
+        "ferrolap_parquet_metadata_cache_hits {}\nferrolap_parquet_metadata_cache_misses {}\nferrolap_parquet_metadata_cache_entries {}\nferrolap_parquet_metadata_cache_used_bytes {}\nferrolap_parquet_metadata_cache_capacity_bytes {}\n",
+        metrics.hits, metrics.misses, metrics.entries, metrics.used_bytes, metrics.capacity_bytes
+    )
+}
+
+/// [`METRICS_PATH`] 的完整文本：快照缓存与 Parquet 元数据缓存。
+pub fn render_metrics(engine: &Engine) -> String {
+    render_caches(&engine.snapshot_cache(), &engine.metadata_cache())
+}
+
+fn render_caches(snapshot: &SnapshotCache, metadata: &CountingMetadataCache) -> String {
+    let mut text = render_snapshot_cache_metrics(&snapshot.metrics());
+    text.push_str(&render_metadata_cache_metrics(&metadata.metrics()));
+    text
+}
+
+#[derive(Clone)]
+struct MetricsState {
+    snapshot: Arc<SnapshotCache>,
+    metadata: Arc<CountingMetadataCache>,
+}
+
+/// 带健康检查与缓存指标端点的路由。
 pub fn health_router(engine: &Engine) -> Router {
     let _ = engine.executor_name();
     Router::new()
         .route(HEALTH_PATH, get(health))
         .route(METRICS_PATH, get(metrics))
-        .with_state(engine.snapshot_cache())
+        .with_state(MetricsState {
+            snapshot: engine.snapshot_cache(),
+            metadata: engine.metadata_cache(),
+        })
 }
 
 async fn health() -> &'static str {
     "ok"
 }
 
-async fn metrics(State(cache): State<Arc<SnapshotCache>>) -> String {
-    render_snapshot_cache_metrics(&cache.metrics())
+async fn metrics(State(state): State<MetricsState>) -> String {
+    render_caches(&state.snapshot, &state.metadata)
 }
 
 /// Check the table and invoke the Stream Load scaffold.
@@ -90,5 +123,27 @@ mod tests {
             "{text}"
         );
         let _router = health_router(&engine);
+    }
+
+    #[test]
+    fn metrics_path_renders_the_parquet_metadata_cache() {
+        let engine = Engine::open_with_config(
+            &ferrolap_common::Config::load_str("[storage.cache]\nmetadata_cache_size = \"3MB\"\n")
+                .unwrap(),
+        )
+        .unwrap();
+        let text = render_metrics(&engine);
+        // 每行一个序列，行首没有空白。
+        assert!(text.lines().all(|line| !line.starts_with(' ')), "{text}");
+        for line in [
+            "ferrolap_snapshot_cache_capacity 1024",
+            "ferrolap_parquet_metadata_cache_hits 0",
+            "ferrolap_parquet_metadata_cache_misses 0",
+            "ferrolap_parquet_metadata_cache_entries 0",
+            "ferrolap_parquet_metadata_cache_used_bytes 0",
+            "ferrolap_parquet_metadata_cache_capacity_bytes 3145728",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text}");
+        }
     }
 }

@@ -448,7 +448,7 @@ impl TableReader for ColumnarReader {
             .limit
             .filter(|_| req.predicates.is_empty())
             .unwrap_or(usize::MAX);
-        let files = crate::prune::plan_scan(&self.table, &self.bound, &req)?.files;
+        let files = crate::prune::pruned_files(&self.table, &self.bound, &req)?;
         let store = Arc::clone(&self.store);
         let table_schema = Arc::clone(&self.schema);
         let batches: SendableBatchStream = Box::pin(

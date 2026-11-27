@@ -5,12 +5,15 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, Session, TableProvider};
-use datafusion::common::{Column, DataFusionError, Result as DfResult};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, DFSchema, DataFusionError, Result as DfResult};
 use datafusion::datasource::ViewTable;
 use datafusion::execution::TaskContext;
+use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
 };
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
@@ -30,7 +33,7 @@ use sqlparser::ast::{ObjectName, Query, Statement};
 
 use super::pushdown::ScanColumns;
 use super::scan_exec::StorageScanExec;
-use super::{QueryCatalog, identifiers, mysql_functions, query_error};
+use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error};
 
 pub(super) type Schemas = BTreeMap<(String, String), SchemaRef>;
 
@@ -120,7 +123,12 @@ pub(super) async fn bind_tables(
             let snapshot = handle.load_snapshot(&head).await?;
             snapshots.by_table.insert(table.id, snapshot.clone());
 
-            let provider = Arc::new(SnapshotTable::new(&table, handle, snapshot));
+            let provider = Arc::new(SnapshotTable::new(
+                &table,
+                handle,
+                snapshot,
+                source.parquet_scan,
+            ));
             register_provider(&catalog, &db, name.clone(), provider.clone())?;
             schemas.insert((db, name), provider.schema());
         }
@@ -321,6 +329,7 @@ struct SnapshotTable {
     types: Vec<LogicalType>,
     handle: Arc<dyn TableHandle>,
     snapshot: Arc<ResolvedSnapshot>,
+    parquet_scan: Option<ParquetScan>,
 }
 
 impl SnapshotTable {
@@ -328,6 +337,7 @@ impl SnapshotTable {
         table: &TableMeta,
         handle: Arc<dyn TableHandle>,
         snapshot: Arc<ResolvedSnapshot>,
+        parquet_scan: Option<ParquetScan>,
     ) -> Self {
         Self {
             schema: table_schema(table),
@@ -339,11 +349,37 @@ impl SnapshotTable {
                 .collect(),
             handle,
             snapshot,
+            parquet_scan,
         }
     }
 }
 
 impl SnapshotTable {
+    /// 把下推到本表的过滤条件合成一个基于完整表 schema 的物理谓词，交给
+    /// `ParquetSource` 做 row group / 页 / Bloom 裁剪；精确过滤仍在扫描之上。
+    fn physical_predicate(
+        &self,
+        state: &dyn Session,
+        filters: &[Expr],
+    ) -> DfResult<Option<Arc<dyn PhysicalExpr>>> {
+        let Some(predicate) = conjunction(filters.iter().cloned()) else {
+            return Ok(None);
+        };
+        // 表 schema 不带限定名，先去掉列引用上的表限定。
+        let predicate = predicate
+            .transform(|expr| {
+                Ok(match expr {
+                    Expr::Column(column) if column.relation.is_some() => {
+                        Transformed::yes(Expr::Column(Column::new_unqualified(column.name)))
+                    }
+                    other => Transformed::no(other),
+                })
+            })?
+            .data;
+        let schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        state.create_physical_expr(predicate, &schema).map(Some)
+    }
+
     fn scan_columns(&self) -> ScanColumns<'_> {
         ScanColumns {
             schema: &self.schema,
@@ -392,7 +428,7 @@ impl TableProvider for SnapshotTable {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -421,6 +457,24 @@ impl TableProvider for SnapshotTable {
             .reader(self.snapshot.clone())
             .and_then(|reader| reader.plan(&request))
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if let Some(scan) = &self.parquet_scan {
+            // 列存：DataFusion 直接读 Parquet，元数据走缓存读取工厂（§7、§9.4）。
+            let predicate = self.physical_predicate(state, filters)?;
+            let input = (scan.build)(
+                &plan,
+                self.schema.clone(),
+                projection.map(Vec::as_slice),
+                predicate,
+                // 与原路径（O9）一致：有残余过滤时不截断文件读取。
+                limit.filter(|_| filters.is_empty()),
+                state.runtime_env(),
+            )?;
+            return Ok(Arc::new(StorageScanExec::new(
+                input,
+                plan.pruning,
+                plan.pushdown,
+            )));
+        }
         let partition = SnapshotPartition {
             schema: schema.clone(),
             handle: self.handle.clone(),
