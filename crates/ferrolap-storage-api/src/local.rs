@@ -589,29 +589,38 @@ fn ensure_durable_dir(dir: &Path) -> ObjResult<()> {
     fsync_ancestors_through(dir, &stop)
 }
 
-/// fsync every parent of `path` up to, but not including, the filesystem root.
+/// fsync every parent of `path`, including the filesystem root when it is a
+/// parent. The immediate parent must succeed; further ancestors stop the walk
+/// on a permission error so a search-only intermediate (for example `/srv`)
+/// does not make a reachable store unopenable.
 fn fsync_dirent_chain(path: &Path) -> ObjResult<()> {
     let mut current = if path.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
         path.to_path_buf()
     };
+    let mut required = true;
     loop {
-        match current.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                if parent == Path::new("/") {
-                    break;
-                }
-                fsync_dir(parent)?;
-                current = parent.to_path_buf();
-            }
-            _ => {
-                fsync_dir(Path::new("."))?;
-                break;
-            }
+        let parent = match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => return fsync_dir(Path::new(".")),
+        };
+        match fsync_dir_io(&parent) {
+            Ok(()) => {}
+            Err(err) if !required && is_permission_denied(&err) => break,
+            Err(err) => return Err(io_error(err)),
         }
+        if parent == Path::new("/") {
+            break;
+        }
+        current = parent;
+        required = false;
     }
     Ok(())
+}
+
+fn is_permission_denied(err: &io::Error) -> bool {
+    err.kind() == ErrorKind::PermissionDenied
 }
 
 /// fsync `start` and every ancestor through `root` (inclusive), so directory
@@ -678,10 +687,13 @@ fn staged_upload_path(dest: &Path, suffix: u64) -> PathBuf {
 }
 
 fn fsync_dir(path: &Path) -> ObjResult<()> {
+    fsync_dir_io(path).map_err(io_error)
+}
+
+fn fsync_dir_io(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let dir = File::open(path).map_err(io_error)?;
-        dir.sync_all().map_err(io_error)?;
+        File::open(path)?.sync_all()?;
     }
     #[cfg(not(unix))]
     {
