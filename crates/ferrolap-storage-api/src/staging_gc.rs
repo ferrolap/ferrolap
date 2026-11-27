@@ -27,13 +27,14 @@ pub struct StagedOrphanGcStats {
     pub failed: usize,
 }
 
-/// 文件名是否匹配 object_store 会隐藏的 `<名>#<数字>` 暂存约定。
+/// 文件名是否匹配本轮要清理的 `<名>#<数字>` 暂存约定。
 ///
-/// 与 `object_store` 0.13.2 `is_valid_file_path` 一致：只看文件名中第一个
-/// `#` 之后是否为非空纯数字后缀。
+/// 与 `object_store` 0.13.2 隐藏规则一致的部分是：文件名中第一个 `#` 之后为
+/// 非空纯数字后缀。另外要求 `#` 之前的对象名非空，以免把根下的 `#1` 这类
+/// 其它文件当成上传暂存删除。
 pub fn is_unpublished_staging_name(name: &str) -> bool {
     match name.split_once('#') {
-        Some((_, suffix)) if !suffix.is_empty() => {
+        Some((prefix, suffix)) if !prefix.is_empty() && !suffix.is_empty() => {
             suffix.as_bytes().iter().all(|b| b.is_ascii_digit())
         }
         _ => false,
@@ -68,11 +69,35 @@ pub fn should_collect_staged_orphan(
     age > grace
 }
 
+#[derive(Clone, Copy)]
+struct CollectParams {
+    now: SystemTime,
+    grace: Duration,
+    margin: Duration,
+    oldest_active_start: Option<SystemTime>,
+}
+
 impl DurableLocalFileSystem {
     /// 遍历存储根下尚未发布的 `#<n>` 文件（不跟随符号链接）。
     pub fn list_unpublished_staging(&self) -> Result<Vec<(PathBuf, SystemTime)>> {
         let mut out = Vec::new();
-        walk_staging(self.root(), self.root(), &mut out)?;
+        let dir = open_dir_path(self.root()).map_err(|err| {
+            Error::internal(format!(
+                "open object store root {}: {err}",
+                self.root().display()
+            ))
+        })?;
+        visit_dir(
+            &dir,
+            self.root(),
+            &mut ListVisit(&mut out),
+            CollectParams {
+                now: SystemTime::UNIX_EPOCH,
+                grace: Duration::ZERO,
+                margin: Duration::ZERO,
+                oldest_active_start: None,
+            },
+        )?;
         Ok(out)
     }
 
@@ -80,6 +105,7 @@ impl DurableLocalFileSystem {
     ///
     /// 单条文件的元数据或删除失败只计入 [`StagedOrphanGcStats::failed`]，
     /// 不中断本轮；读目录失败则返回错误，由调用方跳过本轮。
+    /// 遍历与删除都相对于已打开的目录句柄，不跟随符号链接，避免路径被替换后越出存储根。
     pub fn collect_unpublished_staging(
         &self,
         now: SystemTime,
@@ -87,50 +113,106 @@ impl DurableLocalFileSystem {
         margin: Duration,
         oldest_active_start: Option<SystemTime>,
     ) -> Result<StagedOrphanGcStats> {
-        let entries = self.list_unpublished_staging()?;
-        let mut stats = StagedOrphanGcStats {
-            scanned: entries.len(),
-            ..StagedOrphanGcStats::default()
-        };
-        for (path, modified) in entries {
-            if should_collect_staged_orphan(now, modified, grace, margin, oldest_active_start) {
-                match fs::remove_file(&path) {
-                    Ok(()) => stats.deleted += 1,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        stats.deleted += 1;
-                    }
-                    Err(_) => stats.failed += 1,
-                }
-            } else {
-                stats.retained += 1;
-            }
-        }
+        let mut stats = StagedOrphanGcStats::default();
+        let dir = open_dir_path(self.root()).map_err(|err| {
+            Error::internal(format!(
+                "open object store root {}: {err}",
+                self.root().display()
+            ))
+        })?;
+        visit_dir(
+            &dir,
+            self.root(),
+            &mut CollectVisit(&mut stats),
+            CollectParams {
+                now,
+                grace,
+                margin,
+                oldest_active_start,
+            },
+        )?;
         Ok(stats)
     }
 }
 
-fn walk_staging(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) -> Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) => {
-            return Err(Error::internal(format!(
-                "read staging directory {}: {err}",
-                dir.display()
-            )));
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                return Err(Error::internal(format!(
-                    "read staging directory {}: {err}",
-                    dir.display()
-                )));
+trait StagingVisit {
+    fn on_staging(
+        &mut self,
+        dir: &std::fs::File,
+        name: &std::ffi::OsStr,
+        path: PathBuf,
+        modified: SystemTime,
+        params: CollectParams,
+    );
+    fn on_staging_stat_failed(&mut self) {}
+}
+
+struct ListVisit<'a>(&'a mut Vec<(PathBuf, SystemTime)>);
+
+impl StagingVisit for ListVisit<'_> {
+    fn on_staging(
+        &mut self,
+        _dir: &std::fs::File,
+        _name: &std::ffi::OsStr,
+        path: PathBuf,
+        modified: SystemTime,
+        _params: CollectParams,
+    ) {
+        self.0.push((path, modified));
+    }
+}
+
+struct CollectVisit<'a>(&'a mut StagedOrphanGcStats);
+
+impl StagingVisit for CollectVisit<'_> {
+    fn on_staging(
+        &mut self,
+        dir: &std::fs::File,
+        name: &std::ffi::OsStr,
+        _path: PathBuf,
+        modified: SystemTime,
+        params: CollectParams,
+    ) {
+        self.0.scanned += 1;
+        if should_collect_staged_orphan(
+            params.now,
+            modified,
+            params.grace,
+            params.margin,
+            params.oldest_active_start,
+        ) {
+            match unlink_in_dir(dir, name) {
+                Ok(()) => self.0.deleted += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => self.0.deleted += 1,
+                Err(_) => self.0.failed += 1,
             }
-        };
-        let path = entry.path();
-        if !path.starts_with(root) {
+        } else {
+            self.0.retained += 1;
+        }
+    }
+
+    fn on_staging_stat_failed(&mut self) {
+        self.0.scanned += 1;
+        self.0.failed += 1;
+    }
+}
+
+fn visit_dir(
+    dir: &std::fs::File,
+    dir_path: &Path,
+    visit: &mut impl StagingVisit,
+    params: CollectParams,
+) -> Result<()> {
+    let entries = read_dir_handle(dir, dir_path)?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            Error::internal(format!(
+                "read staging directory {}: {err}",
+                dir_path.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        if name == "." || name == ".." || name_is_unsafe(&name) {
             continue;
         }
         let file_type = match entry.file_type() {
@@ -140,24 +222,149 @@ fn walk_staging(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) -
         if file_type.is_symlink() {
             continue;
         }
+        let child_path = dir_path.join(&name);
         if file_type.is_dir() {
-            walk_staging(root, &path, out)?;
+            match open_child_dir(dir, &name) {
+                Ok(child) => visit_dir(&child, &child_path, visit, params)?,
+                Err(err) => {
+                    return Err(Error::internal(format!(
+                        "open staging directory {}: {err}",
+                        child_path.display()
+                    )));
+                }
+            }
             continue;
         }
         if !file_type.is_file() {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !is_unpublished_staging_name(name) {
+        if !is_unpublished_staging_name(name_str) {
             continue;
         }
-        if let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) {
-            out.push((path, modified));
+        match open_child_file(dir, &name).and_then(|file| file.metadata()?.modified()) {
+            Ok(modified) => visit.on_staging(dir, &name, child_path, modified, params),
+            Err(_) => visit.on_staging_stat_failed(),
         }
     }
     Ok(())
+}
+
+fn name_is_unsafe(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0)
+}
+
+fn open_dir_path(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(std::io::Error::other(
+            "object store root is not a directory",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_dir_handle(dir: &std::fs::File, dir_path: &Path) -> Result<fs::ReadDir> {
+    read_dir_from_fd(dir, dir_path).map_err(|err| {
+        Error::internal(format!(
+            "read staging directory {}: {err}",
+            dir_path.display()
+        ))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_dir_from_fd(dir: &std::fs::File, _dir_path: &Path) -> std::io::Result<fs::ReadDir> {
+    use std::os::fd::AsRawFd;
+    fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_dir_from_fd(_dir: &std::fs::File, dir_path: &Path) -> std::io::Result<fs::ReadDir> {
+    fs::read_dir(dir_path)
+}
+
+fn open_child_dir(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<std::fs::File> {
+    open_child(parent, name, true)
+}
+
+fn open_child_file(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<std::fs::File> {
+    open_child(parent, name, false)
+}
+
+fn unlink_in_dir(parent: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    fs::remove_file(child_probe_path(parent, name)?)
+}
+
+fn child_probe_path(parent: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<PathBuf> {
+    if name_is_unsafe(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "staging name is not a single path component",
+        ));
+    }
+    Ok(dir_probe_path(parent).join(name))
+}
+
+#[cfg(target_os = "linux")]
+fn dir_probe_path(dir: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn dir_probe_path(_dir: &std::fs::File) -> PathBuf {
+    PathBuf::from(".")
+}
+
+#[cfg(target_os = "linux")]
+fn open_child(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+    directory: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    opts.custom_flags(if directory {
+        open_o_directory() | open_o_nofollow() | open_o_cloexec()
+    } else {
+        open_o_nofollow() | open_o_cloexec()
+    });
+    opts.open(child_probe_path(parent, name)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_child(
+    _parent: &std::fs::File,
+    _name: &std::ffi::OsStr,
+    _directory: bool,
+) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_o_directory() -> i32 {
+    0o200000
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_o_nofollow() -> i32 {
+    0o400000
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_o_cloexec() -> i32 {
+    0o2000000
 }
 
 #[cfg(test)]
@@ -217,6 +424,8 @@ mod tests {
         assert!(!is_unpublished_staging_name("data.parquet#1a"));
         assert!(!is_unpublished_staging_name("foo#1#2"));
         assert!(!is_unpublished_staging_name("#"));
+        assert!(!is_unpublished_staging_name("#1"));
+        assert!(!is_unpublished_staging_name("#42"));
     }
 
     #[test]
@@ -344,5 +553,88 @@ mod tests {
         assert_eq!(stats.retained, 1);
         assert!(!expired.exists());
         assert!(fresh.exists());
+    }
+
+    #[test]
+    fn bare_hash_digit_name_is_not_collected() {
+        let (_tmp, store, root) = setup("bare-hash");
+        let now = SystemTime::now();
+        let grace = Duration::from_secs(60);
+        let margin = Duration::from_secs(10);
+        let bare = root.join("#1");
+        write_file(&bare, ts(now, Duration::from_secs(200)));
+        let stats = store
+            .collect_unpublished_staging(now, grace, margin, None)
+            .unwrap();
+        assert_eq!(stats.scanned, 0);
+        assert_eq!(stats.deleted, 0);
+        assert!(bare.exists(), "根下的 #1 不是上传暂存，即使过期也不应删除");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_dir_outside_root_is_not_followed() {
+        let (_tmp, store, root) = setup("symlink-dir");
+        let now = SystemTime::now();
+        let grace = Duration::from_secs(60);
+        let margin = Duration::from_secs(10);
+        let outside = root.parent().unwrap().join(format!(
+            "ferrolap-q8-outside-{}-{}",
+            std::process::id(),
+            now.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&outside).unwrap();
+        let escaped = outside.join("data.parquet#1");
+        write_file(&escaped, ts(now, Duration::from_secs(200)));
+        std::os::unix::fs::symlink(&outside, root.join("outside_link")).unwrap();
+        let leaked = root.join("db_1/part.parquet#9");
+        write_file(&leaked, ts(now, Duration::from_secs(200)));
+
+        let stats = store
+            .collect_unpublished_staging(now, grace, margin, None)
+            .unwrap();
+        assert_eq!(stats.deleted, 1);
+        assert!(!leaked.exists());
+        assert!(
+            escaped.exists(),
+            "不得跟随指向存储根外的符号链接并删除外部文件"
+        );
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_file_outside_root_is_not_deleted() {
+        let (_tmp, store, root) = setup("symlink-file");
+        let now = SystemTime::now();
+        let grace = Duration::from_secs(60);
+        let margin = Duration::from_secs(10);
+        let outside = root.parent().unwrap().join(format!(
+            "ferrolap-q8-outside-file-{}-{}",
+            std::process::id(),
+            now.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&outside).unwrap();
+        let escaped = outside.join("data.parquet#1");
+        write_file(&escaped, ts(now, Duration::from_secs(200)));
+        std::os::unix::fs::symlink(&escaped, root.join("data.parquet#1")).unwrap();
+
+        let stats = store
+            .collect_unpublished_staging(now, grace, margin, None)
+            .unwrap();
+        assert_eq!(stats.deleted, 0);
+        assert!(escaped.exists(), "不得通过符号链接删除存储根外的文件");
+        assert!(
+            root.join("data.parquet#1")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let _ = fs::remove_dir_all(&outside);
     }
 }
