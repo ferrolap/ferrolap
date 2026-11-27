@@ -152,7 +152,10 @@ fn startup_applies_configured_query_limits() {
     let path = dir.0.join("query.toml");
     fs::write(
         &path,
-        "[server]\nmax_concurrent_queries = 3\nqueue_timeout = '2s'\n[query]\nquery_timeout = '7s'\n",
+        format!(
+            "[server]\nmax_concurrent_queries = 3\nqueue_timeout = '2s'\n[query]\nquery_timeout = '7s'\n[storage]\ndata_dir = '{}'\n",
+            dir.0.join("data").display()
+        ),
     )
     .unwrap();
 
