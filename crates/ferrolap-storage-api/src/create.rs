@@ -62,7 +62,8 @@ pub fn check_create_age(head: &TableHead, now_ms: u64, max_age: Duration) -> Res
 /// thereafter and must never be recomputed from the table's database ID.
 /// A future cross-database RENAME changes only `db_id` and leaves objects at
 /// their original paths. That operation is outside the scope of M1.
-pub(crate) fn snapshot_path(db: DbId, table: TableId, version: Version, id: Uuid) -> String {
+/// Builds `<db_…/tbl_…/snapshot/<20-digit version>_<uuidv7>.json>`. Used at table creation only.
+pub fn snapshot_path(db: DbId, table: TableId, version: Version, id: Uuid) -> String {
     format!(
         "db_{}/tbl_{}/snapshot/{:020}_{id}.json",
         db.0, table.0, version.0

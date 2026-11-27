@@ -6,19 +6,26 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Columnar table format. Phase 0 does not persist Parquet files yet."
+description = "Columnar table format: Parquet segments, Manifest/Snapshot commit, and recovery."
 
 [dependencies]
 arrow = { workspace = true }
 async-trait = { workspace = true }
+bytes = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-storage-api = { workspace = true }
+ferrolap-types = { workspace = true }
+futures = { workspace = true }
 object_store = { workspace = true }
 parquet = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
-ferrolap-types = { workspace = true }
+ferrolap-catalog = { workspace = true, features = ["mem-store"] }
+ferrolap-meta-local = { workspace = true }
+ferrolap-storage-api = { workspace = true, features = ["conformance"] }
 tokio = { workspace = true }
 
 [lints]
