@@ -163,6 +163,11 @@ impl DataFusionExecutor {
         if source.parquet_scan.is_none() {
             return Ok(());
         }
+        self.bind_object_store(&source.objects)
+    }
+
+    /// 检查并注册存储根；检查与注册在同一把互斥锁内完成。
+    fn bind_object_store(&self, objects: &Arc<dyn ObjectStore>) -> Result<()> {
         let url = ObjectStoreUrl::parse(ferrolap_storage_api::STORAGE_OBJECT_STORE_URL)
             .map_err(query_error)?;
         let _guard = self
@@ -170,15 +175,13 @@ impl DataFusionExecutor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self.runtime.object_store(&url) {
-            Ok(bound) if std::ptr::addr_eq(Arc::as_ptr(&bound), Arc::as_ptr(&source.objects)) => {
-                Ok(())
-            }
+            Ok(bound) if std::ptr::addr_eq(Arc::as_ptr(&bound), Arc::as_ptr(objects)) => Ok(()),
             Ok(_) => Err(Error::internal(
                 "query executor storage root is already bound to another object store",
             )),
             Err(_) => {
                 self.runtime
-                    .register_object_store(url.as_ref(), Arc::clone(&source.objects));
+                    .register_object_store(url.as_ref(), Arc::clone(objects));
                 Ok(())
             }
         }
@@ -493,5 +496,54 @@ mod tests {
     #[test]
     fn executor_name_is_datafusion() {
         assert_eq!(DataFusionExecutor::new().name(), "datafusion");
+    }
+
+    /// 并发首次绑定（PR #75 评审非阻断项）：两个独立线程在屏障处汇合后同时
+    /// 绑定各自的对象存储，每轮恰好一方成功，且最终绑定的就是胜方的存储。
+    /// 去掉 `storage_root` 互斥锁时，两方可能都通过「尚未绑定」检查并各自
+    /// 注册，后注册者覆盖前者，本用例会失败。
+    #[test]
+    fn concurrent_first_bind_has_exactly_one_winner() {
+        use object_store::memory::InMemory;
+        use std::sync::Barrier;
+
+        const ROUNDS: usize = 2_000;
+        for round in 0..ROUNDS {
+            let executor = DataFusionExecutor::with_memory_limit(1 << 20);
+            let stores: [Arc<dyn ObjectStore>; 2] =
+                [Arc::new(InMemory::new()), Arc::new(InMemory::new())];
+            let barrier = Barrier::new(2);
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = stores
+                    .iter()
+                    .map(|store| {
+                        let (executor, barrier) = (&executor, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            executor.bind_object_store(store)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("绑定线程不应 panic"))
+                    .collect()
+            });
+            let winners: Vec<usize> = (0..2).filter(|&i| results[i].is_ok()).collect();
+            assert_eq!(winners.len(), 1, "第 {round} 轮：{results:?}");
+            let loser = 1 - winners[0];
+            let error = results[loser].as_ref().unwrap_err();
+            assert!(error.message().contains("another object store"), "{error}");
+            let url =
+                ObjectStoreUrl::parse(ferrolap_storage_api::STORAGE_OBJECT_STORE_URL).unwrap();
+            let bound = executor.runtime.object_store(&url).unwrap();
+            assert!(
+                std::ptr::addr_eq(Arc::as_ptr(&bound), Arc::as_ptr(&stores[winners[0]])),
+                "第 {round} 轮：绑定被败方覆盖"
+            );
+            // 胜方再次绑定是幂等的，败方仍被拒绝。
+            executor.bind_object_store(&stores[winners[0]]).unwrap();
+            assert!(executor.bind_object_store(&stores[loser]).is_err());
+        }
     }
 }

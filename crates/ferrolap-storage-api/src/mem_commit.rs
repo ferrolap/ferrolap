@@ -14,9 +14,9 @@ use ferrolap_catalog::{
 use ferrolap_common::{Error, ErrorKind, Result, TableId};
 
 use crate::{
-    CommitExtras, CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, Manifest,
-    ManifestKind, ManifestRef, MetaOp, MetaWrite, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotDiff,
-    SnapshotOp, TableHead, TableSummary, Version, decode_manifest, decode_snapshot,
+    CheckedCommitter, CommitExtras, CommitOp, CommitOutcome, CommitResult, Committer, FileChanges,
+    Manifest, ManifestKind, ManifestRef, MetaOp, MetaWrite, SNAPSHOT_FORMAT_VERSION, Snapshot,
+    SnapshotDiff, SnapshotOp, TableHead, TableSummary, Version, decode_manifest, decode_snapshot,
     decode_table_head, encode_snapshot, encode_table_head, new_file_id, prefix_from_snapshot_path,
     table_head_expect_from_get,
 };
@@ -300,6 +300,19 @@ impl<S: MetaStore + ?Sized> Committer for MemCommitter<S> {
             self.meta.write_batch(ops).await.map_err(meta_error)
         })
         .await
+    }
+}
+
+#[async_trait]
+impl CheckedCommitter for MemCommitter {
+    async fn commit_with_check(
+        &self,
+        table: TableId,
+        pending: crate::PendingCommit,
+        extras: CommitExtras,
+        check: &(dyn Fn() -> Result<()> + Send + Sync),
+    ) -> Result<CommitOutcome> {
+        self.commit_checked(table, pending, extras, check).await
     }
 }
 

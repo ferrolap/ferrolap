@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use ferrolap_catalog::MetaStore;
 use ferrolap_common::{Error, Result, TableId, Version};
 use ferrolap_storage_api::{
-    AfterHeadRead, CommitExtras, CommitHooks, CommitOutcome, Committer, FileChanges, MemCommitter,
-    PendingCommit, SnapshotDiff, TableHead,
+    AfterHeadRead, CheckedCommitter, CommitExtras, CommitHooks, CommitOutcome, Committer,
+    FileChanges, MemCommitter, PendingCommit, SnapshotDiff, TableHead,
 };
 use object_store::ObjectStore;
 
@@ -154,6 +154,29 @@ impl Committer for ColumnarCommitter {
         let outcome = self.inner.commit(table, pending, extras).await;
         // The PendingCommit is consumed: its segments are published or left
         // to GC, so they no longer count toward the in-write file check.
+        self.state.release_txn(table, txn);
+        outcome
+    }
+}
+
+#[async_trait]
+impl CheckedCommitter for ColumnarCommitter {
+    /// 与 [`Committer::commit`] 相同（持表级提交锁、提交后填快照缓存），
+    /// 只是发布点改为经 `check` 判定；用于引擎的 INSERT 发布闸门。
+    async fn commit_with_check(
+        &self,
+        table: TableId,
+        pending: PendingCommit,
+        extras: CommitExtras,
+        check: &(dyn Fn() -> Result<()> + Send + Sync),
+    ) -> Result<CommitOutcome> {
+        let lock = self.state.locks.get(table);
+        let _guard = lock.lock().await;
+        let txn = pending.txn;
+        let outcome = self
+            .inner
+            .commit_checked(table, pending, extras, check)
+            .await;
         self.state.release_txn(table, txn);
         outcome
     }

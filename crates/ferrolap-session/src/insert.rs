@@ -9,8 +9,8 @@ use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_protocol::QueryOutput;
 use ferrolap_query::{QueryCatalog, QueryContext};
 use ferrolap_storage_api::{
-    CommitOutcome, MemCommitter, PendingCommit, TableFormat, TableWriter, WriteOptions,
-    WriteSource, ensure_phase0_write,
+    CheckedCommitter, CommitOutcome, PendingCommit, TableWriter, WriteOptions, WriteSource,
+    ensure_phase0_write,
 };
 use futures::FutureExt;
 use sqlparser::ast::{Insert, TableObject};
@@ -122,10 +122,9 @@ impl EmbeddedSession<'_> {
                 QueryCatalog {
                     catalog: &engine.catalog,
                     metadata: engine.metadata.as_ref(),
-                    format: &engine.format,
+                    format: engine.format.as_ref(),
                     objects: engine.objects.clone(),
-                    // memory 路径不经 DataFusion 读 Parquet；列存生产路径在 Q7 接入。
-                    parquet_scan: None,
+                    parquet_scan: engine.parquet_scan,
                 },
                 &table,
                 &mut transaction.writer,
@@ -156,11 +155,11 @@ impl EmbeddedSession<'_> {
                 run_cancellable(cancel.clone(), deadline, async {
                     match engine
                         .committer
-                        .commit_checked(
+                        .commit_with_check(
                             table.id,
                             pending,
                             engine.transactions.commit_extras(transaction.handle()),
-                            || {
+                            &|| {
                                 #[cfg(test)]
                                 if let Some(hook) = &engine.before_insert_publish {
                                     hook(engine, query_id);
@@ -249,7 +248,7 @@ async fn begin_detached(
 /// waits for the task's outcome instead of returning early. An attempt whose
 /// batch fails its head CAS publishes nothing, and the same-epoch retry checks
 /// again, so cancellation or the deadline seen there ends the INSERT with
-/// `Cancelled` or `Timeout`, as `MemCommitter::commit_checked` does in memory. A
+/// `Cancelled` or `Timeout`, as `CheckedCommitter::commit_with_check` does in memory. A
 /// request that stops waiting before any check passes closes the gate, so the
 /// check fails and nothing is published.
 #[derive(Default)]
@@ -286,7 +285,7 @@ impl PublishGate {
 }
 
 async fn publish_detached(
-    committer: MemCommitter,
+    committer: Arc<dyn CheckedCommitter>,
     table: ferrolap_common::TableId,
     pending: PendingCommit,
     mut transaction: InsertTransaction,
@@ -297,11 +296,11 @@ async fn publish_detached(
     let affected = pending.stats.rows;
     let manager = transaction.manager.clone();
     let result = match committer
-        .commit_checked(
+        .commit_with_check(
             table,
             pending,
             manager.commit_extras(transaction.handle()),
-            || gate.enter(&cancel, deadline),
+            &|| gate.enter(&cancel, deadline),
         )
         .await
     {

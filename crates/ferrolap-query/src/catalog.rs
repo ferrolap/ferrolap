@@ -407,8 +407,12 @@ impl TableProvider for SnapshotTable {
         TableType::Base
     }
 
-    /// Storage pruning is conservative (§9.3 S2): every convertible filter
-    /// is `Inexact`, so DataFusion keeps the exact filter above the scan.
+    /// 查询层的下推契约（§9.3 S2）：能转换成存储 IR 的过滤条件一律向
+    /// DataFusion 报 `Inexact`，不能转换的报 `Unsupported`；两种情况下
+    /// DataFusion 都在扫描之上保留精确过滤。这与 `EXPLAIN` 中
+    /// `StorageScanExec` 的 `pushdown` 列不是一回事：那一列由存储层按「是否
+    /// 有统计或分桶可用」逐条判定，已转换的谓词在没有可用统计时仍显示
+    /// `Unsupported`。
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],

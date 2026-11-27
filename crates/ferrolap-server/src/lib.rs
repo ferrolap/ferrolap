@@ -7,6 +7,11 @@
 //! [`start_mysql`] and [`ferrolap_protocol_mysql::MysqlServer::shutdown`], not
 //! part of `run_with`. PostgreSQL is not a crate; `[postgres] enabled = true`
 //! is a startup error.
+//!
+//! M4 Q7：带配置文件（即带 `data_dir`）启动时，引擎使用列存表格式
+//! （`ColumnarFormat`，查询经 `build_parquet_exec` 直接读 Parquet）和按
+//! `[storage] backend` 构造的对象存储（默认仍为 memory）。不带配置文件的
+//! [`run_with`]`(None)` 与 [`Engine::open`] 仍是 memory 路径。
 
 #![deny(missing_docs)]
 
@@ -19,11 +24,14 @@ use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
+use ferrolap_catalog::MetaStore;
 use ferrolap_common::{Config, Error, Result};
 use ferrolap_meta_local::{DataDirLock, RedbMetaStore};
 use ferrolap_protocol::{ProtocolFrontend, QueryBackend};
 use ferrolap_protocol_mysql::{MysqlFrontend, MysqlServer};
-use ferrolap_session::Engine;
+use ferrolap_session::{Engine, EngineStorage, ParquetScan};
+use ferrolap_storage_api::{MetaStoreKind, build_object_store_for};
+use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteConfig, build_parquet_exec};
 use object_store::ObjectStore;
 
 /// Owns the assembled engine and holds its data directory lock until shutdown.
@@ -120,8 +128,8 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
 /// Assemble a server with a caller-supplied object store.
 ///
 /// Hidden from the product API; tests inject a store that can observe and
-/// hold object writes. The supplied store is used in place of the process's
-/// usual in-memory object store; it is not persisted across servers.
+/// hold object writes. The supplied store replaces the one built from
+/// `[storage] backend`; the engine still uses the columnar format.
 #[doc(hidden)]
 pub fn run_with_objects(config: &Path, objects: Arc<dyn ObjectStore>) -> Result<Arc<Server>> {
     let loaded = Config::load_path(config)?;
@@ -159,12 +167,11 @@ fn assemble_persistent(
     metadata: Arc<RedbMetaStore>,
     objects: Option<Arc<dyn ObjectStore>>,
 ) -> Result<Arc<Server>> {
-    let engine = match objects {
-        Some(objects) => {
-            Engine::open_with_config_store_and_objects(&loaded, metadata.clone(), objects)?
-        }
-        None => Engine::open_with_config_and_store(&loaded, metadata.clone())?,
+    let objects = match objects {
+        Some(objects) => objects,
+        None => build_object_store_for(MetaStoreKind::Durable, &loaded.storage)?,
     };
+    let engine = open_columnar_engine(&loaded, metadata.clone(), objects)?;
     recover(&engine)?;
     let frontends = build_frontends(&loaded, &engine)?;
     let names = frontends
@@ -179,6 +186,33 @@ fn assemble_persistent(
         metadata: Some(metadata),
         _data_dir_lock: Some(lock),
     }))
+}
+
+/// 用列存表格式组装引擎（M4 Q7，`ferrolapd` 带 `data_dir` 时的生产路径）。
+///
+/// 表格式与提交器共用 `metadata` 和 `objects`，并共用引擎按
+/// `[storage.cache] snapshot_cache_entries` 建的进程快照缓存；查询经
+/// [`build_parquet_exec`] 直接读 Parquet 数据文件，Parquet 元数据缓存是执行器
+/// `RuntimeEnv` 中的那一个。写入参数用 [`ColumnarWriteConfig`] 的默认值。
+/// 不做启动恢复，[`run_with`] 在组装后另行执行。
+pub fn open_columnar_engine(
+    config: &Config,
+    metadata: Arc<dyn MetaStore>,
+    objects: Arc<dyn ObjectStore>,
+) -> Result<Engine> {
+    Engine::open_with_storage(config, metadata.clone(), objects.clone(), |cache| {
+        let format = ColumnarFormat::with_snapshot_cache(cache)
+            .with_meta(metadata)
+            .with_write_config(ColumnarWriteConfig::default());
+        let committer = format.committer(objects)?;
+        Ok(EngineStorage {
+            format: Arc::new(format),
+            committer: Arc::new(committer),
+            parquet_scan: Some(ParquetScan {
+                build: build_parquet_exec,
+            }),
+        })
+    })
 }
 
 fn recover(engine: &Engine) -> Result<()> {

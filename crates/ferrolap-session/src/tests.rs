@@ -4,7 +4,7 @@ use std::task::{Context, Wake, Waker};
 
 use arrow::array::Array;
 use ferrolap_catalog::KeysType;
-use ferrolap_storage_api::{SnapshotOp, TableFormat, WriteOptions, WriteSource};
+use ferrolap_storage_api::{SnapshotOp, WriteOptions, WriteSource};
 use futures::StreamExt;
 
 use super::*;

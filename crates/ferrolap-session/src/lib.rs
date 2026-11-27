@@ -29,16 +29,18 @@ use ferrolap_protocol::{
     Credential, IdentifierPolicyKind, PreparedInfo, Principal, QueryBackend, QueryOutput,
     ScalarParam, SessionHandle, SessionOptions, SqlDialectKind, StmtId,
 };
+/// 列存扫描入口（存储设计 §9.4），由组装方填入 [`EngineStorage::parquet_scan`]。
+pub use ferrolap_query::{BuildParquetExec, ParquetScan};
 use ferrolap_query::{
     DataFusionExecutor, QueryCatalog, QueryContext, QueryExecutor, SystemVariables, ViewValidation,
 };
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
-    CommitOp, CommitOutcome, Committer, DdlExecutor, DdlOutcome, MemCommitter, MemEngine,
-    PendingCommit, decode_table_head,
+    CheckedCommitter, CommitOp, CommitOutcome, DdlExecutor, DdlOutcome, FileChanges, MemCommitter,
+    MemEngine, PendingCommit, TableFormat, Version, decode_table_head,
 };
 
-/// Parquet 元数据缓存与命中计数（存储设计 §7）。
+/// Parquet 元数据缓存与缓存键查找计数（存储设计 §7）。
 pub use ferrolap_query::{CountingMetadataCache, MetadataCacheMetrics};
 /// Snapshot cache sized by `[storage.cache]` (storage design §7).
 pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
@@ -69,8 +71,11 @@ pub struct Engine {
     executor: DataFusionExecutor,
     catalog: MetaCatalogStore<dyn MetaStore>,
     metadata: Arc<dyn MetaStore>,
-    format: MemEngine,
-    committer: MemCommitter,
+    format: Arc<dyn TableFormat>,
+    committer: Arc<dyn CheckedCommitter>,
+    /// `Some` 时查询经 DataFusion 直接读 Parquet 数据文件（列存生产路径）；
+    /// `None` 时沿用表格式自身的 `TableReader::scan`（memory 路径）。
+    parquet_scan: Option<ParquetScan>,
     #[cfg(test)]
     before_insert_publish: Option<fn(&Engine, u64)>,
     transactions: Arc<MetaTxnManager<dyn MetaStore>>,
@@ -90,10 +95,24 @@ pub struct Engine {
     cleanup: cleanup::Cleanup,
     background: background::Background,
     accounts: auth::Accounts,
-    /// Process snapshot cache sized by `[storage.cache] snapshot_cache_entries`.
-    /// The default memory backend does not insert into it; the Q7 columnar
-    /// path shares this instance via `ColumnarFormat::with_snapshot_cache`.
+    /// 进程快照缓存，容量取 `[storage.cache] snapshot_cache_entries`。
+    /// memory 路径不往里放条目；列存生产路径经
+    /// `ColumnarFormat::with_snapshot_cache` 共用这个实例。
     snapshot_cache: Arc<SnapshotCache>,
+}
+
+/// 引擎使用的表格式、提交器与扫描入口（M4 Q7）。
+///
+/// `ferrolap-session` 不依赖具体表格式：`ferrolapd` 带 `data_dir` 启动时由
+/// `ferrolap-server` 组装列存（`ColumnarFormat`、其提交器与
+/// `build_parquet_exec`）；[`Engine::open`] 等构造函数仍用 memory 路径。
+pub struct EngineStorage {
+    /// 建表、打开表、写入所用的表格式。
+    pub format: Arc<dyn TableFormat>,
+    /// INSERT 与 TRUNCATE 的提交器，须与 `format` 共用元数据存储和对象存储。
+    pub committer: Arc<dyn CheckedCommitter>,
+    /// DataFusion 直接读 Parquet 的扫描入口；`None` 时走 `TableReader::scan`。
+    pub parquet_scan: Option<ParquetScan>,
 }
 
 impl Drop for Engine {
@@ -217,6 +236,33 @@ impl Engine {
         metadata: Arc<dyn MetaStore>,
         objects: Arc<dyn ObjectStore>,
     ) -> Result<Self> {
+        let memory_metadata = metadata.clone();
+        let memory_objects = objects.clone();
+        Self::open_with_storage(config, metadata, objects, move |_| {
+            Ok(EngineStorage {
+                format: Arc::new(MemEngine::column(
+                    memory_objects.clone(),
+                    memory_metadata.clone(),
+                )),
+                committer: Arc::new(MemCommitter::new(memory_metadata, memory_objects)),
+                parquet_scan: None,
+            })
+        })
+    }
+
+    /// 用调用方组装的表格式与提交器构造引擎（M4 Q7 列存生产路径）。
+    ///
+    /// `storage` 收到引擎按 `[storage.cache] snapshot_cache_entries` 建好的
+    /// 进程快照缓存，组装方应把它交给表格式（例如
+    /// `ColumnarFormat::with_snapshot_cache`），使 `/metrics` 读到的就是
+    /// 表格式实际使用的缓存。`metadata`、`objects` 必须与 `storage` 里的
+    /// 表格式和提交器是同一组存储。
+    pub fn open_with_storage(
+        config: &Config,
+        metadata: Arc<dyn MetaStore>,
+        objects: Arc<dyn ObjectStore>,
+        storage: impl FnOnce(Arc<SnapshotCache>) -> Result<EngineStorage>,
+    ) -> Result<Self> {
         config.validate()?;
         let concurrency = config.server.max_concurrent_queries;
         if concurrency > Semaphore::MAX_PERMITS {
@@ -238,6 +284,11 @@ impl Engine {
         let snapshot_cache = Arc::new(SnapshotCache::new(
             config.storage.cache.snapshot_cache_entries,
         ));
+        let EngineStorage {
+            format,
+            committer,
+            parquet_scan,
+        } = storage(Arc::clone(&snapshot_cache))?;
         Ok(Self {
             accounts,
             snapshot_cache,
@@ -246,8 +297,9 @@ impl Engine {
                 metadata_cache,
             ),
             catalog: MetaCatalogStore::new(metadata.clone()),
-            format: MemEngine::column(objects.clone(), metadata.clone()),
-            committer: MemCommitter::new(metadata.clone(), objects.clone()),
+            format,
+            committer,
+            parquet_scan,
             #[cfg(test)]
             before_insert_publish: None,
             transactions: Arc::new(MetaTxnManager::new(
@@ -299,7 +351,7 @@ impl Engine {
         DdlExecutor::new(
             &self.catalog,
             self.metadata.as_ref(),
-            &self.format,
+            self.format.as_ref(),
             self.objects.clone(),
             self.create_max_age,
         )
@@ -310,12 +362,11 @@ impl Engine {
         self.executor.name()
     }
 
-    /// Process snapshot cache sized by `[storage.cache] snapshot_cache_entries`.
+    /// 进程快照缓存，容量取 `[storage.cache] snapshot_cache_entries`。
     ///
-    /// The Q7 columnar path must pass this to
-    /// `ColumnarFormat::with_snapshot_cache` so the running engine and the
-    /// format share capacity and hit / miss counters. `Engine::open()` keeps
-    /// the memory backend; this cache is then empty until that switch.
+    /// 列存生产路径（[`Self::open_with_storage`]）把同一实例交给
+    /// `ColumnarFormat::with_snapshot_cache`，引擎与表格式共用容量和命中 /
+    /// 未命中计数。`Engine::open()` 仍是 memory 路径，此时缓存保持为空。
     pub fn snapshot_cache(&self) -> Arc<SnapshotCache> {
         Arc::clone(&self.snapshot_cache)
     }
@@ -325,13 +376,29 @@ impl Engine {
         self.snapshot_cache.metrics()
     }
 
+    /// 表在 `(from, to]` 版本区间内增删的数据文件（存储设计 §3.4
+    /// `changes_between`），经引擎的提交器读取已发布的 Snapshot。
+    pub async fn changes_between(
+        &self,
+        table: TableId,
+        from: Version,
+        to: Version,
+    ) -> Result<FileChanges> {
+        self.committer.changes_between(table, from, to).await
+    }
+
+    /// 查询是否经 DataFusion 直接读 Parquet 数据文件（列存生产路径）。
+    pub fn reads_parquet_directly(&self) -> bool {
+        self.parquet_scan.is_some()
+    }
+
     /// Parquet 元数据缓存（执行器 `RuntimeEnv` 中的同一实例，容量来自
     /// `[storage.cache].metadata_cache_size`，存储设计 §7）。
     pub fn metadata_cache(&self) -> Arc<CountingMetadataCache> {
         self.executor.metadata_cache()
     }
 
-    /// Parquet 元数据缓存的命中、未命中、条目数与容量（存储设计 §7）。
+    /// Parquet 元数据缓存的缓存键查找命中 / 未命中次数、条目数与容量（存储设计 §7）。
     pub fn metadata_cache_metrics(&self) -> MetadataCacheMetrics {
         self.executor.metadata_cache().metrics()
     }
@@ -700,10 +767,9 @@ impl EmbeddedSession<'_> {
                     source: QueryCatalog {
                         catalog: &engine.catalog,
                         metadata: engine.metadata.as_ref(),
-                        format: &engine.format,
+                        format: engine.format.as_ref(),
                         objects: engine.objects.clone(),
-                        // memory 路径不经 DataFusion 读 Parquet；列存生产路径在 Q7 接入。
-                        parquet_scan: None,
+                        parquet_scan: engine.parquet_scan,
                     },
                 };
                 let executor = engine.ddl_executor().with_view_validator(&validator);
@@ -806,10 +872,9 @@ impl EmbeddedSession<'_> {
                         QueryCatalog {
                             catalog: &engine.catalog,
                             metadata: engine.metadata.as_ref(),
-                            format: &engine.format,
+                            format: engine.format.as_ref(),
                             objects: engine.objects.clone(),
-                            // memory 路径不经 DataFusion 读 Parquet；列存生产路径在 Q7 接入。
-                            parquet_scan: None,
+                            parquet_scan: engine.parquet_scan,
                         },
                         variables,
                     ))

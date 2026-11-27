@@ -5,8 +5,12 @@
 //! 自己构造 `ParquetSource`，不经过 ListingTable，DataFusion 不会自动装缓存
 //! 读取工厂（§7）。缓存实例取自 `RuntimeEnv` 的
 //! `CacheManager::get_file_metadata_cache()`，容量来自
-//! `[storage.cache].metadata_cache_size`。数据文件不可变、路径唯一，缓存
-//! 不需要失效。
+//! `[storage.cache].metadata_cache_size`。
+//!
+//! 缓存按对象路径做键，不加 ETag 或版本号（架构师 M4 Q6b 定案）：数据文件、
+//! Snapshot、Manifest 都不可变，只用仅创建写入（`PutMode::Create`），路径带
+//! 唯一 id、不复用，禁止同路径替换；GC 只删除，不在原路径重写。因此缓存
+//! 不需要失效，`ObjectMeta` 直接取自 Manifest（`e_tag`、`version` 为空）。
 
 use std::sync::Arc;
 

@@ -1,14 +1,21 @@
 //! SQL regression tests through the process-local session facade.
+//!
+//! M4 Q7：仓库内全部 `.slt` 各跑两遍：一遍在 memory 路径（[`open_engine`]），
+//! 一遍在列存生产路径（`ferrolap_server::run_with` 带 `data_dir`、
+//! `backend = "local"` 的配置启动，与 `ferrolapd` 相同的组装：redb 元数据、
+//! `DurableLocalFileSystem`、`ColumnarFormat`、`build_parquet_exec`）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow::datatypes::DataType;
 use arrow::util::display::array_value_to_string;
 use async_trait::async_trait;
 use ferrolap_common::Error;
 use ferrolap_protocol::QueryOutput;
-use ferrolap_session::EmbeddedSession;
+use ferrolap_session::{EmbeddedSession, Engine};
 use ferrolap_testkit::{open_engine, open_session};
 use futures::StreamExt;
 use sqllogictest::{
@@ -99,9 +106,92 @@ fn slt_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `.slt` 运行在哪条存储路径上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    /// `Engine::open()`：MemEngine + 内存元数据。
+    Memory,
+    /// `ferrolapd` 的列存生产路径。
+    Columnar,
+}
+
+/// 列存运行用的临时 `data_dir`，结束时删除。
+struct DataDir(PathBuf);
+
+impl DataDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ferrolap-slt-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("create sqllogictest data_dir");
+        Self(path)
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 持有引擎；列存时还持有 `Server`（数据目录锁、redb）与临时目录。
+enum Harness {
+    Memory(Engine),
+    Columnar {
+        server: std::sync::Arc<ferrolap_server::Server>,
+        _dir: DataDir,
+    },
+}
+
+impl Harness {
+    fn open(backend: Backend) -> Self {
+        match backend {
+            Backend::Memory => Self::Memory(open_engine()),
+            Backend::Columnar => {
+                let dir = DataDir::new();
+                let config = dir.0.join("ferrolap.toml");
+                fs::write(
+                    &config,
+                    format!(
+                        "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\nbackend = \"local\"\ndata_dir = \"{}\"\n",
+                        dir.0.join("data").display()
+                    ),
+                )
+                .expect("write sqllogictest config");
+                let server = ferrolap_server::run_with(Some(&config))
+                    .expect("columnar production engine starts");
+                assert!(server.reads_parquet_directly());
+                Self::Columnar { server, _dir: dir }
+            }
+        }
+    }
+
+    fn engine(&self) -> &Engine {
+        match self {
+            Self::Memory(engine) => engine,
+            Self::Columnar { server, .. } => server,
+        }
+    }
+}
+
 async fn run_records(records: Vec<Record<DefaultColumnType>>) -> Result<(), String> {
-    let engine = open_engine();
-    let mut runner = Runner::new(|| async { Ok(Ferrolap(open_session(&engine))) });
+    run_records_on(records, Backend::Memory).await
+}
+
+async fn run_records_on(
+    records: Vec<Record<DefaultColumnType>>,
+    backend: Backend,
+) -> Result<(), String> {
+    let harness = Harness::open(backend);
+    let engine = harness.engine();
+    let mut runner = Runner::new(|| async { Ok(Ferrolap(open_session(engine))) });
     runner.with_column_validator(strict_column_validator);
     for record in records {
         let query_location = match &record {
@@ -139,6 +229,16 @@ async fn query_rejects_statement_completion_for_empty_results() {
 
 #[test]
 fn self_authored_sqllogictests() {
+    run_all_sqllogictests(Backend::Memory);
+}
+
+/// M4 Q7：M2 起的全部仓库内 `.slt` 在列存生产路径上通过。
+#[test]
+fn self_authored_sqllogictests_on_columnar() {
+    run_all_sqllogictests(Backend::Columnar);
+}
+
+fn run_all_sqllogictests(backend: Backend) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/sqllogictest");
     let mut files = Vec::new();
     slt_files(&root, &mut files).unwrap_or_else(|error| panic!("{}: {error}", root.display()));
@@ -153,11 +253,11 @@ fn self_authored_sqllogictests() {
         let mut failures = Vec::new();
         for file in files {
             let result = match parse_file(&file) {
-                Ok(records) => run_records(records).await,
+                Ok(records) => run_records_on(records, backend).await,
                 Err(error) => Err(error.to_string()),
             };
             if let Err(error) = result {
-                failures.push(format!("{}: {error}", file.display()));
+                failures.push(format!("{backend:?} {}: {error}", file.display()));
             }
         }
         failures

@@ -1,0 +1,581 @@
+//! M4 Q7：列存生产路径。
+//!
+//! `ferrolapd` 带 `data_dir` 启动时使用列存表格式和按 `[storage] backend`
+//! 构造的对象存储；`Engine::open()` 与默认 `backend = "memory"` 不变。覆盖：
+//! 重启后数据与建表字段（M3）仍在、未实现的主键 / 唯一键写入仍报错（M2）、
+//! TRUNCATE（`data_epoch`）、DROP（删除标记 `g/drop/` 与存储前缀）、`changes_between`、
+//! 多次提交后查询不读 Snapshot / Manifest（快照缓存），以及对象不可变：同一
+//! 路径不能再写，缓存也读不到新内容（架构师 M4 Q6b 定案第 1 条）。
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use arrow::util::display::array_value_to_string;
+use async_trait::async_trait;
+use ferrolap_catalog::{
+    CatalogStore, MetaCatalogStore, ReadOptions, decode_table_drop, drop_table_key,
+    orphan_table_key, table_head_key,
+};
+use ferrolap_common::{ErrorKind, TableId};
+use ferrolap_protocol::QueryOutput;
+use ferrolap_server::Server;
+use ferrolap_session::Engine;
+use ferrolap_storage_api::{
+    DurableLocalFileSystem, TableHead, Version, decode_snapshot, decode_table_head,
+};
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ferrolap-q7-{tag}-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    fn config(&self, extra: &str) -> PathBuf {
+        let path = self.0.join("ferrolap.toml");
+        fs::write(
+            &path,
+            format!(
+                "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"{}\"\n{extra}",
+                self.data().display()
+            ),
+        )
+        .unwrap();
+        path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn exec(engine: &Engine, sql: &str) -> Result<Vec<Vec<String>>, ferrolap_common::Error> {
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql("CREATE DATABASE IF NOT EXISTS Q7")
+        .await?;
+    session.execute_sql("USE Q7").await?;
+    match session.execute_sql(sql).await? {
+        QueryOutput::Affected { rows, .. } => Ok(vec![vec![rows.to_string()]]),
+        QueryOutput::Rows { mut stream, .. } => {
+            let mut rows = Vec::new();
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                for row in 0..batch.num_rows() {
+                    rows.push(
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|column| {
+                                if column.is_null(row) {
+                                    "NULL".to_owned()
+                                } else {
+                                    array_value_to_string(column, row).unwrap()
+                                }
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            Ok(rows)
+        }
+    }
+}
+
+async fn sql(engine: &Engine, sql: &str) -> Vec<Vec<String>> {
+    exec(engine, sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+async fn ids(engine: &Engine, table: &str) -> Vec<i64> {
+    sql(engine, &format!("SELECT Id FROM {table} ORDER BY Id"))
+        .await
+        .into_iter()
+        .map(|row| row[0].parse().unwrap())
+        .collect()
+}
+
+async fn table_id(engine: &Engine, name: &str) -> TableId {
+    let catalog = MetaCatalogStore::new(engine.metadata_store());
+    let db = catalog.database_by_name("Q7").await.unwrap().unwrap();
+    catalog
+        .table_by_name(db.id, name)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("table {name}"))
+        .id
+}
+
+async fn head(engine: &Engine, table: TableId) -> TableHead {
+    let raw = engine
+        .metadata_store()
+        .get(table_head_key(table).as_slice(), ReadOptions::default())
+        .await
+        .unwrap()
+        .expect("table head");
+    decode_table_head(&raw).unwrap()
+}
+
+/// 对象存储中的全部对象路径。
+async fn object_paths(store: &dyn ObjectStore) -> BTreeSet<String> {
+    store
+        .list(None)
+        .map_ok(|meta| meta.location.to_string())
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+/// `data_dir/storage` 下的全部文件（相对路径），即 local 后端写出的对象。
+fn local_objects(root: &Path) -> BTreeSet<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.insert(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn start(config: &Path) -> Arc<Server> {
+    ferrolap_server::run_with(Some(config)).expect("ferrolapd assembles")
+}
+
+/// 带 `data_dir` 与 `backend = "local"`：数据写成 `data_dir/storage` 下的 Parquet
+/// 段，查询经 DataFusion 直接读 Parquet；重启后数据、建表字段都在，未实现的
+/// 主键表写入仍报同样的错。
+#[tokio::test(flavor = "multi_thread")]
+async fn data_dir_server_persists_columnar_tables_across_restart() {
+    let dir = ScratchDir::new("restart");
+    let config = dir.config("backend = \"local\"\n");
+    let server = start(&config);
+    assert!(server.reads_parquet_directly());
+    sql(
+        &server,
+        "CREATE TABLE Events (Id BIGINT NOT NULL, Tag VARCHAR(16)) DUPLICATE KEY (Id) DISTRIBUTED BY HASH (Id) BUCKETS 3",
+    )
+    .await;
+    sql(
+        &server,
+        "CREATE TABLE Keyed (Id INT NOT NULL, Note STRING) PRIMARY KEY (Id) PROPERTIES ('orientation'='column')",
+    )
+    .await;
+    sql(
+        &server,
+        "INSERT INTO Events VALUES (1, 'a'), (2, 'b'), (3, NULL)",
+    )
+    .await;
+    sql(&server, "INSERT INTO Events VALUES (10, 'c'), (11, 'd')").await;
+    assert_eq!(ids(&server, "Events").await, [1, 2, 3, 10, 11]);
+    let explain = sql(&server, "EXPLAIN SELECT Id FROM Events WHERE Id = 10")
+        .await
+        .concat()
+        .join("\n");
+    assert!(explain.contains("StorageScanExec"), "{explain}");
+    assert!(explain.contains("DataSourceExec"), "{explain}");
+    let show_events = sql(&server, "SHOW CREATE TABLE Events").await;
+    let show_keyed = sql(&server, "SHOW CREATE TABLE Keyed").await;
+    let parquet: Vec<_> = local_objects(&dir.data().join("storage"))
+        .into_iter()
+        .filter(|path| path.ends_with(".parquet"))
+        .collect();
+    assert!(parquet.len() >= 2, "{parquet:?}");
+    drop(server);
+
+    let server = start(&config);
+    assert_eq!(ids(&server, "Events").await, [1, 2, 3, 10, 11]);
+    assert_eq!(
+        sql(&server, "SELECT Tag FROM Events WHERE Id = 3").await,
+        [["NULL"]]
+    );
+    // M3：PRIMARY KEY / orientation / clustering_key 等建表字段持久化。
+    assert_eq!(sql(&server, "SHOW CREATE TABLE Events").await, show_events);
+    assert_eq!(sql(&server, "SHOW CREATE TABLE Keyed").await, show_keyed);
+    // M2：未实现的主键表写入在列存路径上仍返回明确错误，不当作 Duplicate 写入。
+    let error = exec(&server, "INSERT INTO Keyed VALUES (1, 'x')")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::Unsupported, "{error}");
+    assert!(error.message().contains("primary key"), "{error}");
+    sql(&server, "INSERT INTO Events VALUES (12, 'e')").await;
+    assert_eq!(ids(&server, "Events").await, [1, 2, 3, 10, 11, 12]);
+}
+
+/// 默认值不变：不写 `backend` 时对象存储仍是 memory（不建 `data_dir/storage`），
+/// 引擎仍走列存；`Engine::open()` 仍是 memory 路径。
+#[tokio::test(flavor = "multi_thread")]
+async fn default_backend_stays_memory_and_engine_open_is_unchanged() {
+    assert!(!Engine::open().reads_parquet_directly());
+    let dir = ScratchDir::new("default");
+    let server = start(&dir.config(""));
+    assert!(server.reads_parquet_directly());
+    sql(&server, "CREATE TABLE T (Id INT NOT NULL)").await;
+    sql(&server, "INSERT INTO T VALUES (1), (2)").await;
+    assert_eq!(ids(&server, "T").await, [1, 2]);
+    assert!(!dir.data().join("storage").exists());
+}
+
+/// TRUNCATE：`data_epoch` 前进，旧段留给 GC（Q8），之后的写入只看到新数据；
+/// `changes_between` 跨 TRUNCATE 报告 `truncated`。
+#[tokio::test(flavor = "multi_thread")]
+async fn truncate_advances_epoch_and_changes_between_reports_it() {
+    let dir = ScratchDir::new("truncate");
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let server = ferrolap_server::run_with_objects(&dir.config(""), Arc::clone(&objects)).unwrap();
+    sql(
+        &server,
+        "CREATE TABLE T (Id INT NOT NULL) DUPLICATE KEY (Id)",
+    )
+    .await;
+    let id = table_id(&server, "T").await;
+    let created = head(&server, id).await;
+    sql(&server, "INSERT INTO T VALUES (1), (2)").await;
+    sql(&server, "INSERT INTO T VALUES (3)").await;
+    let before = head(&server, id).await;
+    assert_eq!(before.version, Version(created.version.0 + 2));
+    let changes = server
+        .changes_between(id, created.version, before.version)
+        .await
+        .unwrap();
+    assert!(!changes.truncated);
+    assert!(changes.removed.is_empty());
+    assert!(changes.added.len() >= 2, "{changes:?}");
+    let old_files: BTreeSet<String> = changes.added.iter().map(|f| f.path.clone()).collect();
+
+    sql(&server, "TRUNCATE TABLE T").await;
+    let truncated = head(&server, id).await;
+    assert_eq!(truncated.data_epoch, before.data_epoch + 1);
+    assert!(ids(&server, "T").await.is_empty());
+    let stored = object_paths(objects.as_ref()).await;
+    assert!(old_files.is_subset(&stored), "旧段留给 GC");
+
+    sql(&server, "INSERT INTO T VALUES (7)").await;
+    assert_eq!(ids(&server, "T").await, [7]);
+    let after = head(&server, id).await;
+    let changes = server
+        .changes_between(id, before.version, after.version)
+        .await
+        .unwrap();
+    assert!(changes.truncated, "{changes:?}");
+    assert!(!changes.added.is_empty());
+    assert!(
+        changes.added.iter().all(|f| !old_files.contains(&f.path)),
+        "{changes:?}"
+    );
+}
+
+/// DROP TABLE：写入删除标记 `g/drop/{table_id}`（不是建表失败用的
+/// `g/orphan/` 孤儿墓碑），标记里的 `storage_prefix`（带结尾 `/`）恰好覆盖
+/// 该表的全部对象、不覆盖其他表；对象留给 GC（Q8）。同名重建得到新的空表。
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_table_writes_tombstone_with_exact_prefix() {
+    let dir = ScratchDir::new("drop");
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let server = ferrolap_server::run_with_objects(&dir.config(""), Arc::clone(&objects)).unwrap();
+    // 多建几张表，让表 ID 跨过一位数（例如 tbl_1 与 tbl_10），检验前缀按路径段匹配。
+    for n in 0..10 {
+        sql(&server, &format!("CREATE TABLE T{n} (Id INT NOT NULL)")).await;
+        sql(&server, &format!("INSERT INTO T{n} VALUES ({n})")).await;
+    }
+    let dropped = table_id(&server, "T0").await;
+    let raw_head = head(&server, dropped).await;
+    sql(&server, "DROP TABLE T0").await;
+
+    let metadata = server.metadata_store();
+    let raw = metadata
+        .get(drop_table_key(dropped).as_slice(), ReadOptions::default())
+        .await
+        .unwrap()
+        .expect("drop marker");
+    let marker = decode_table_drop(&raw).unwrap();
+    assert!(marker.storage_prefix.ends_with('/'), "{marker:?}");
+    assert!(
+        raw_head.snapshot_path.starts_with(&marker.storage_prefix),
+        "{marker:?} {raw_head:?}"
+    );
+    assert!(
+        metadata
+            .get(orphan_table_key(dropped).as_slice(), ReadOptions::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let all = object_paths(objects.as_ref()).await;
+    let under = |prefix: &str| {
+        all.iter()
+            .filter(|path| path.starts_with(prefix))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    let dropped_objects = under(&marker.storage_prefix);
+    assert!(
+        dropped_objects
+            .iter()
+            .any(|path| path.ends_with(".parquet")),
+        "对象留给 GC：{dropped_objects:?}"
+    );
+    for n in 1..10 {
+        let other = head(&server, table_id(&server, &format!("T{n}")).await).await;
+        let prefix = ferrolap_storage_api::prefix_from_snapshot_path(&other.snapshot_path).unwrap();
+        assert_ne!(prefix, marker.storage_prefix);
+        assert!(under(&prefix).is_disjoint(&dropped_objects));
+        assert_eq!(ids(&server, &format!("T{n}")).await, [n]);
+    }
+    let error = exec(&server, "SELECT * FROM T0").await.unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::TableNotFound, "{error}");
+    sql(&server, "CREATE TABLE T0 (Id INT NOT NULL)").await;
+    assert!(ids(&server, "T0").await.is_empty());
+    assert_ne!(table_id(&server, "T0").await, dropped);
+}
+
+/// 记录 GET 路径的对象存储。
+#[derive(Debug, Default)]
+struct CountingStore {
+    inner: InMemory,
+    record: AtomicBool,
+    gets: Mutex<Vec<String>>,
+}
+
+impl fmt::Display for CountingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CountingStore")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for CountingStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if self.record.load(Ordering::SeqCst) {
+            self.gets.lock().unwrap().push(location.to_string());
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// 快照缓存接在引擎上：多次提交后查询只读数据文件，不读 Snapshot / Manifest；
+/// 命中计在引擎的快照缓存（即 `/metrics` 读取的那个实例）上。
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_after_many_commits_read_only_data_files() {
+    const COMMITS: i64 = 200;
+    let dir = ScratchDir::new("cache");
+    let store = Arc::new(CountingStore::default());
+    let server = ferrolap_server::run_with_objects(&dir.config(""), store.clone()).unwrap();
+    sql(
+        &server,
+        "CREATE TABLE T (Id BIGINT NOT NULL) DUPLICATE KEY (Id) DISTRIBUTED BY HASH (Id) BUCKETS 1",
+    )
+    .await;
+    for n in 0..COMMITS {
+        sql(&server, &format!("INSERT INTO T VALUES ({n})")).await;
+    }
+    let id = table_id(&server, "T").await;
+    let current = head(&server, id).await;
+    let before = server.snapshot_cache_metrics();
+    store.record.store(true, Ordering::SeqCst);
+    for n in [0, COMMITS / 2, COMMITS - 1] {
+        assert_eq!(
+            sql(&server, &format!("SELECT Id FROM T WHERE Id = {n}")).await,
+            [[n.to_string()]]
+        );
+    }
+    store.record.store(false, Ordering::SeqCst);
+    let gets = store.gets.lock().unwrap().clone();
+    assert!(!gets.is_empty());
+    for path in &gets {
+        assert!(path.ends_with(".parquet"), "只读数据文件：{path}");
+        assert_ne!(path, &current.snapshot_path);
+    }
+    let after = server.snapshot_cache_metrics();
+    assert!(after.hits >= before.hits + 3, "{before:?} → {after:?}");
+    assert_eq!(after.misses, before.misses, "没有快照缓存未命中");
+    assert!(after.entries >= 1);
+    let metadata = server.metadata_cache_metrics();
+    assert!(metadata.key_lookup_misses > 0, "{metadata:?}");
+}
+
+/// 对象不可变（架构师 M4 Q6b 定案第 1 条）：Snapshot、Manifest、Parquet 段
+/// 都不能按原路径再写（memory 与 local 后端都以 `AlreadyExists` 拒绝），
+/// 写入失败后快照缓存与 Parquet 元数据缓存都读不到新内容，查询结果不变。
+#[tokio::test(flavor = "multi_thread")]
+async fn published_objects_cannot_be_rewritten_and_caches_see_old_content() {
+    let dir = ScratchDir::new("immutable");
+    let server = start(&dir.config("backend = \"local\"\n"));
+    sql(
+        &server,
+        "CREATE TABLE T (Id BIGINT NOT NULL, Tag STRING) DUPLICATE KEY (Id)",
+    )
+    .await;
+    sql(&server, "INSERT INTO T VALUES (1, 'old'), (2, 'old')").await;
+    let id = table_id(&server, "T").await;
+    let current = head(&server, id).await;
+    let rows = sql(&server, "SELECT Id, Tag FROM T ORDER BY Id").await;
+    // 第一次查询之后两个缓存都已有条目。
+    let snapshot_before = server.snapshot_cache_metrics();
+    let metadata_before = server.metadata_cache_metrics();
+    assert!(snapshot_before.entries >= 1);
+    assert!(metadata_before.entries >= 1);
+
+    // 独立打开同一 `data_dir/storage`，模拟任何写入方。
+    let local = DurableLocalFileSystem::open(dir.data().join("storage")).unwrap();
+    let snapshot_bytes = local
+        .get(&ObjectPath::from(current.snapshot_path.as_str()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let snapshot =
+        decode_snapshot(&current.snapshot_path, &snapshot_bytes).expect("published snapshot");
+    let manifest = snapshot.manifests[0].path.clone();
+    let segment = local_objects(&dir.data().join("storage"))
+        .into_iter()
+        .find(|path| path.ends_with(".parquet"))
+        .expect("parquet segment");
+    for path in [current.snapshot_path.as_str(), manifest.as_str(), &segment] {
+        let location = ObjectPath::parse(path).unwrap();
+        let original = local.get(&location).await.unwrap().bytes().await.unwrap();
+        let error = local
+            .put_opts(
+                &location,
+                PutPayload::from_static(b"replacement"),
+                PutMode::Create.into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, object_store::Error::AlreadyExists { .. }),
+            "{path}: {error}"
+        );
+        let unchanged = local.get(&location).await.unwrap().bytes().await.unwrap();
+        assert_eq!(unchanged, original, "{path} 内容不变");
+
+        let memory = InMemory::new();
+        memory
+            .put(&location, PutPayload::from(original.clone()))
+            .await
+            .unwrap();
+        let error = memory
+            .put_opts(
+                &location,
+                PutPayload::from_static(b"replacement"),
+                PutMode::Create.into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, object_store::Error::AlreadyExists { .. }),
+            "{path}: {error}"
+        );
+    }
+
+    assert_eq!(
+        sql(&server, "SELECT Id, Tag FROM T ORDER BY Id").await,
+        rows
+    );
+    let snapshot_after = server.snapshot_cache_metrics();
+    let metadata_after = server.metadata_cache_metrics();
+    assert!(snapshot_after.hits > snapshot_before.hits);
+    assert_eq!(snapshot_after.misses, snapshot_before.misses);
+    assert!(metadata_after.key_lookup_hits > metadata_before.key_lookup_hits);
+    assert_eq!(
+        metadata_after.key_lookup_misses,
+        metadata_before.key_lookup_misses
+    );
+    assert_eq!(head(&server, id).await, current);
+}
