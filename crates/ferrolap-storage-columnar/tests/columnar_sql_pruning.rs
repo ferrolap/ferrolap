@@ -4,8 +4,15 @@
 //! table format is [`ColumnarFormat`]. Each query's result is compared with
 //! a Rust oracle over the inserted rows, and `EXPLAIN` must show the
 //! `StorageScanExec` pruning counts.
+//!
+//! M4 Q6b：同一批用例分别经 `TableReader::scan`（原路径）和
+//! `build_parquet_exec`（DataFusion 直接读 Parquet、元数据缓存读取工厂）执行，
+//! 结果、`EXPLAIN` 裁剪计数都必须一致；另测元数据缓存命中、footer 不重复读取
+//! 以及容量来自 `[storage.cache]`。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow::array::{
     Array, ArrayRef, Decimal128Array, Float64Array, Int64Array, StringArray,
@@ -18,13 +25,15 @@ use ferrolap_catalog::{
     MetaStore, ReadOptions, TableMeta, table_head_key,
 };
 use ferrolap_common::{ColumnId, SchedulingGroupId, TxnId};
-use ferrolap_query::{DataFusionExecutor, QueryCatalog, QueryContext};
+use ferrolap_query::{DataFusionExecutor, ParquetScan, QueryCatalog, QueryContext};
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
     CommitOutcome, Committer, TableFormat, WriteOptions, WriteSource, decode_table_head,
     initial_head_extras,
 };
-use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteConfig};
+use ferrolap_storage_columnar::{
+    ColumnarFormat, ColumnarWriteConfig, build_parquet_exec, storage_object_store_url,
+};
 use ferrolap_types::LogicalType;
 use futures::TryStreamExt;
 use object_store::ObjectStore;
@@ -73,12 +82,17 @@ struct Fixture {
     objects: Arc<dyn ObjectStore>,
     executor: DataFusionExecutor,
     rows: Vec<Row>,
+    /// 为 true 时查询经 `build_parquet_exec` 执行（Q6b），否则走 `TableReader::scan`。
+    parquet: AtomicBool,
 }
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with(Arc::new(InMemory::new()), DataFusionExecutor::new()).await
+    }
+
+    async fn with(objects: Arc<dyn ObjectStore>, executor: DataFusionExecutor) -> Self {
         let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
-        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let catalog = MetaCatalogStore::new(Arc::clone(&meta));
         let format = ColumnarFormat::new()
             .with_meta(Arc::clone(&meta))
@@ -183,9 +197,14 @@ impl Fixture {
             catalog,
             format,
             objects,
-            executor: DataFusionExecutor::new(),
+            executor,
             rows,
+            parquet: AtomicBool::new(false),
         }
+    }
+
+    fn use_parquet_exec(&self, on: bool) {
+        self.parquet.store(on, Ordering::SeqCst);
     }
 
     async fn sql(&self, sql: &str) -> Vec<RecordBatch> {
@@ -207,6 +226,10 @@ impl Fixture {
             metadata: self.meta.as_ref(),
             format: &self.format,
             objects: Arc::clone(&self.objects),
+            parquet_scan: self.parquet.load(Ordering::SeqCst).then(|| ParquetScan {
+                object_store_url: storage_object_store_url(),
+                build: build_parquet_exec,
+            }),
         };
         let (_, stream) = self
             .executor
@@ -283,6 +306,22 @@ fn counts(explain: &str) -> (u32, u32, u32, u32, String) {
 #[tokio::test]
 async fn sql_predicates_prune_columnar_files_without_losing_rows() {
     let fx = Fixture::new().await;
+    check_pruning_cases(&fx).await;
+}
+
+/// Q6b：同一组裁剪用例经 `build_parquet_exec` 执行，结果与裁剪计数不变。
+#[tokio::test]
+async fn sql_pruning_is_unchanged_through_build_parquet_exec() {
+    let fx = Fixture::new().await;
+    fx.use_parquet_exec(true);
+    check_pruning_cases(&fx).await;
+    let explain = fx.explain("k = 7").await;
+    assert!(explain.contains("DataSourceExec"), "{explain}");
+    assert!(explain.contains("file_type=parquet"), "{explain}");
+    assert!(!explain.contains("StreamingTableExec"), "{explain}");
+}
+
+async fn check_pruning_cases(fx: &Fixture) {
     let (_, _, _, all_files, _) = counts(&fx.explain("k >= 0").await);
     assert!(all_files >= 8, "{all_files}");
 
@@ -410,4 +449,264 @@ async fn sql_predicates_prune_columnar_files_without_losing_rows() {
         // Inexact: the exact filter stays above the scan.
         assert!(explain.contains("FilterExec"), "{filter}: {explain}");
     }
+}
+
+fn pretty(batches: &[RecordBatch]) -> String {
+    datafusion::arrow::util::pretty::pretty_format_batches(batches)
+        .unwrap()
+        .to_string()
+}
+
+/// 两条路径对同一 SQL 给出相同的结果、相同的 schema 与相同的 `StorageScanExec` 行。
+#[tokio::test]
+async fn build_parquet_exec_matches_the_reader_path() {
+    let fx = Fixture::new().await;
+    let queries = [
+        "SELECT * FROM t ORDER BY k",
+        "SELECT s, k FROM t ORDER BY k",
+        "SELECT k, d FROM t WHERE k = 7 ORDER BY k",
+        "SELECT k, ts FROM t WHERE k IN (3, 205) ORDER BY k",
+        "SELECT k FROM t WHERE k >= 200 ORDER BY k",
+        "SELECT k, ts FROM t WHERE ts < TIMESTAMP '2023-11-14 22:15:00' ORDER BY k",
+        "SELECT k, d FROM t WHERE d > 49.00 ORDER BY k",
+        "SELECT k, s FROM t WHERE s > 'x' ORDER BY k",
+        "SELECT k FROM t WHERE s IS NULL ORDER BY k",
+        "SELECT k, f FROM t WHERE f > 50.0 ORDER BY k",
+        "SELECT k FROM t WHERE k = 205 AND f > 0.0 ORDER BY k",
+        "SELECT k FROM t WHERE k = 5 OR f > 50.0 ORDER BY k",
+        "SELECT k FROM t WHERE k = 7.5",
+        "SELECT count(*), min(k), max(k), sum(d) FROM t",
+        "SELECT count(*) FROM t WHERE k >= 100",
+        "SELECT count(*) FROM (SELECT k FROM t LIMIT 5) AS l",
+    ];
+    for sql in queries {
+        fx.use_parquet_exec(false);
+        let reader = fx.sql(sql).await;
+        let reader_explain = fx.sql(&format!("EXPLAIN {sql}")).await;
+        fx.use_parquet_exec(true);
+        let parquet = fx.sql(sql).await;
+        let parquet_explain = fx.sql(&format!("EXPLAIN {sql}")).await;
+        assert_eq!(pretty(&parquet), pretty(&reader), "{sql}");
+        if let (Some(a), Some(b)) = (parquet.first(), reader.first()) {
+            assert_eq!(a.schema(), b.schema(), "{sql}");
+        }
+        let line = |batches: &[RecordBatch]| {
+            pretty(batches)
+                .lines()
+                .filter_map(|l| {
+                    l.find("StorageScanExec:")
+                        .map(|at| l[at..].trim_end_matches(['|', ' ']).to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(line(&parquet_explain), line(&reader_explain), "{sql}");
+    }
+    // 非 ORDER BY 的 LIMIT：行数一致即可。
+    for on in [false, true] {
+        fx.use_parquet_exec(on);
+        let rows: usize = fx
+            .sql("SELECT k FROM t LIMIT 5")
+            .await
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, 5, "parquet={on}");
+    }
+}
+
+/// 记录每次 GET 的路径与范围，用来区分 footer 读取（读到文件末尾）。
+#[derive(Debug, Default)]
+struct RangeCountingStore {
+    inner: InMemory,
+    gets: std::sync::Mutex<Vec<(String, Option<object_store::GetRange>)>>,
+}
+
+impl std::fmt::Display for RangeCountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RangeCountingStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for RangeCountingStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.gets
+            .lock()
+            .unwrap()
+            .push((location.to_string(), options.range.clone()));
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// 一次查询期间的数据文件 GET：(总次数, 读到文件末尾的 footer 读取次数)。
+async fn data_file_gets(
+    store: &RangeCountingStore,
+    sizes: &BTreeMap<String, u64>,
+) -> (usize, usize) {
+    let gets = std::mem::take(&mut *store.gets.lock().unwrap());
+    let mut total = 0;
+    let mut footer = 0;
+    for (path, range) in gets {
+        let Some(&size) = sizes.get(&path) else {
+            continue;
+        };
+        total += 1;
+        let tail = match range {
+            None | Some(object_store::GetRange::Suffix(_)) => true,
+            Some(object_store::GetRange::Offset(_)) => true,
+            Some(object_store::GetRange::Bounded(range)) => range.end >= size,
+        };
+        footer += usize::from(tail);
+    }
+    (total, footer)
+}
+
+async fn data_file_sizes(fx: &Fixture) -> BTreeMap<String, u64> {
+    let mut sizes = BTreeMap::new();
+    let mut listing = fx.objects.list(None);
+    while let Some(meta) = listing.try_next().await.unwrap() {
+        if meta.location.as_ref().ends_with(".parquet") {
+            sizes.insert(meta.location.to_string(), meta.size);
+        }
+    }
+    sizes
+}
+
+fn executor_for(config: &str) -> DataFusionExecutor {
+    let config = ferrolap_common::Config::load_str(config).unwrap();
+    config.validate().unwrap();
+    DataFusionExecutor::with_memory_percent_and_metadata_cache(
+        70,
+        config.storage.cache.metadata_cache_bytes().unwrap(),
+    )
+}
+
+/// 重复查询命中 Parquet 元数据缓存：命中数增长、未命中不变、不再读 footer。
+#[tokio::test]
+async fn repeated_queries_hit_the_parquet_metadata_cache() {
+    let store = Arc::new(RangeCountingStore::default());
+    let fx = Fixture::with(store.clone(), executor_for("")).await;
+    let sizes = data_file_sizes(&fx).await;
+    assert!(sizes.len() >= 8, "{sizes:?}");
+    let files = sizes.len() as u64;
+    fx.use_parquet_exec(true);
+    let cache = fx.executor.metadata_cache();
+    assert_eq!(cache.metrics().capacity_bytes, 512 << 20);
+    store.gets.lock().unwrap().clear();
+
+    let sql = "SELECT k, s, d FROM t WHERE k >= 0 ORDER BY k";
+    let first = fx.sql(sql).await;
+    let (first_gets, first_footers) = data_file_gets(&store, &sizes).await;
+    let after_first = cache.metrics();
+    assert_eq!(after_first.misses, files, "{after_first:?}");
+    assert_eq!(after_first.hits, 0, "{after_first:?}");
+    assert_eq!(after_first.entries, files, "{after_first:?}");
+    assert!(after_first.used_bytes > 0, "{after_first:?}");
+    assert!(first_footers >= sizes.len(), "{first_footers} footer reads");
+
+    for round in 1..=2u64 {
+        let again = fx.sql(sql).await;
+        assert_eq!(pretty(&again), pretty(&first));
+        let (gets, footers) = data_file_gets(&store, &sizes).await;
+        let metrics = cache.metrics();
+        assert_eq!(metrics.hits, files * round, "{metrics:?}");
+        assert_eq!(metrics.misses, files, "no new miss: {metrics:?}");
+        assert_eq!(footers, 0, "footer is not read again");
+        assert!(gets < first_gets, "{gets} >= {first_gets}");
+        assert!(gets > 0, "column chunks are still read");
+    }
+
+    // 原路径不经元数据缓存：计数不变。
+    fx.use_parquet_exec(false);
+    let reader = fx.sql(sql).await;
+    assert_eq!(pretty(&reader), pretty(&first));
+    assert_eq!(cache.metrics().hits, files * 2);
+}
+
+/// 容量来自 `[storage.cache].metadata_cache_size`：容量过小时元数据放不进缓存，
+/// 重复查询仍然未命中并重新读取 footer。
+#[tokio::test]
+async fn metadata_cache_capacity_comes_from_storage_cache_config() {
+    let store = Arc::new(RangeCountingStore::default());
+    let fx = Fixture::with(
+        store.clone(),
+        executor_for("[storage.cache]\nmetadata_cache_size = \"1KB\"\n"),
+    )
+    .await;
+    let sizes = data_file_sizes(&fx).await;
+    let files = sizes.len() as u64;
+    fx.use_parquet_exec(true);
+    let cache = fx.executor.metadata_cache();
+    assert_eq!(cache.metrics().capacity_bytes, 1024);
+    assert_eq!(fx.executor.metadata_cache_limit(), 1024);
+    store.gets.lock().unwrap().clear();
+    let sql = "SELECT k FROM t WHERE k >= 0 ORDER BY k";
+    let first = fx.sql(sql).await;
+    data_file_gets(&store, &sizes).await;
+    let again = fx.sql(sql).await;
+    assert_eq!(pretty(&again), pretty(&first));
+    let (_, footers) = data_file_gets(&store, &sizes).await;
+    let metrics = cache.metrics();
+    assert_eq!(metrics.entries, 0, "{metrics:?}");
+    assert_eq!(metrics.hits, 0, "{metrics:?}");
+    assert_eq!(metrics.misses, files * 2, "{metrics:?}");
+    assert!(footers >= sizes.len(), "footer read again: {footers}");
+
+    let big = executor_for("[storage.cache]\nmetadata_cache_size = \"64MB\"\n");
+    assert_eq!(big.metadata_cache().metrics().capacity_bytes, 64 << 20);
+    assert_eq!(big.metadata_cache_limit(), 64 << 20);
 }

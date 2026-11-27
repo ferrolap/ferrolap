@@ -124,6 +124,8 @@ impl EmbeddedSession<'_> {
                     metadata: engine.metadata.as_ref(),
                     format: &engine.format,
                     objects: engine.objects.clone(),
+                    // memory 路径不经 DataFusion 读 Parquet；列存生产路径在 Q7 接入。
+                    parquet_scan: None,
                 },
                 &table,
                 &mut transaction.writer,

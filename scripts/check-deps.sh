@@ -116,6 +116,27 @@ def check_metadata(meta, label):
                     f"{label}: {pkg['name']} has a direct DataFusion dependency ({dep_name})"
                 )
 
+    # M4 Q6b：DataFusion 的 Parquet 读取（`parquet` feature，即
+    # datafusion-datasource-parquet）只允许列存实现直接启用
+    # （存储设计 §9.1：由 storage-columnar 构造 ParquetSource）。
+    parquet_reader_allowed = {"ferrolap-storage-columnar"}
+    for pkg in meta["packages"]:
+        if pkg.get("source") is not None or not pkg["name"].startswith("ferrolap-"):
+            continue
+        if pkg["name"] in parquet_reader_allowed:
+            continue
+        for dep in pkg.get("dependencies", []):
+            dep_name = dep.get("name", "")
+            if dep_name == "datafusion-datasource-parquet" or (
+                dep_name == "datafusion" and "parquet" in dep.get("features", [])
+            ):
+                errors.append(
+                    f"{label}: {pkg['name']} enables the DataFusion parquet reader ({dep_name})"
+                )
+    for name in ("ferrolap-storage-api", "ferrolap-types", "ferrolap-catalog", "ferrolap-protocol"):
+        if "datafusion-datasource-parquet" in names(closure(workspace_ids(name))):
+            errors.append(f"{label}: {name} reaches datafusion-datasource-parquet")
+
     core = [
         "ferrolap-session",
         "ferrolap-query",
