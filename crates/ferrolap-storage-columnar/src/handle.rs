@@ -98,8 +98,8 @@ impl FormatState {
     }
 
     /// Shared write budget of `(table, txn)`, kept until the transaction's
-    /// commit attempt ([`Self::release_txn`]) or the abort of its last live
-    /// writer. Past [`MAX_TRACKED_TXNS`] entries, entries without live
+    /// commit attempt ([`Self::release_txn`]); an aborting writer returns only
+    /// its own segment slots. Past [`MAX_TRACKED_TXNS`] entries, entries without live
     /// writers are dropped (a lost count only weakens the in-write
     /// pre-check; the commit-time check is authoritative).
     pub(crate) fn txn_shared(&self, table: TableId, txn: TxnId) -> Arc<TxnShared> {
@@ -119,18 +119,6 @@ impl FormatState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&(table, txn));
-    }
-
-    /// Forget a transaction's write budget when its last live writer aborts.
-    pub(crate) fn release_txn_if_idle(&self, table: TableId, txn: TxnId, held: &Arc<TxnShared>) {
-        let mut txns = self.txns.lock().unwrap_or_else(PoisonError::into_inner);
-        // The map and the aborting writer hold the only references.
-        if txns
-            .get(&(table, txn))
-            .is_some_and(|shared| Arc::ptr_eq(shared, held) && Arc::strong_count(shared) == 2)
-        {
-            txns.remove(&(table, txn));
-        }
     }
 
     pub(crate) fn set_write_config(&self, config: ColumnarWriteConfig) {

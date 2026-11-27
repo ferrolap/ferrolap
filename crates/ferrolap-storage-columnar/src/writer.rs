@@ -89,6 +89,10 @@ pub(crate) struct ColumnarWriter {
     /// cancelled: some segments may be written, so the writer must not
     /// produce a `PendingCommit` for a partial write.
     failed: bool,
+    /// Segments this writer wrote and keeps counted in `shared.files`;
+    /// returned by `abort()` (segments of finished writers stay counted
+    /// until the commit attempt).
+    kept_files: u64,
 }
 
 fn file_limit_error(files: u64, limit: u32) -> Error {
@@ -133,6 +137,7 @@ impl ColumnarWriter {
             state: init.state,
             shared: init.shared,
             failed: false,
+            kept_files: 0,
         })
     }
 
@@ -298,6 +303,7 @@ impl ColumnarWriter {
         drop(batch);
         put_create(self.store.as_ref(), &path, encoded.bytes).await?;
         slot.keep();
+        self.kept_files += 1;
         drop(memtable);
         drop(encoding);
         self.faults.check(FaultPoint::AfterDataFile)?;
@@ -491,9 +497,9 @@ impl TableWriter for ColumnarWriter {
     }
 
     async fn abort(self: Box<Self>) -> Result<()> {
-        // Segments already flushed stay unreferenced and are left to GC (§6.1).
-        self.state
-            .release_txn_if_idle(self.table.id, self.txn, &self.shared);
+        // Segments already flushed stay unreferenced and are left to GC (§6.1);
+        // they no longer count toward the transaction's file limit.
+        self.shared.release_files(self.kept_files);
         Ok(())
     }
 }

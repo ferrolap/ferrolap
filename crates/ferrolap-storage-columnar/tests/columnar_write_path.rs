@@ -919,3 +919,23 @@ async fn finished_writers_stay_counted_until_the_transaction_commits() {
     let err = next.write(wide_batch(&table, &[5])).await.unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::ResourceExhausted, "{err}");
 }
+
+#[tokio::test]
+async fn aborted_writer_returns_only_its_own_file_slots() {
+    let table = wide_table(19, BucketScheme::Random { buckets: 1 });
+    let harness = Harness::new(table.clone(), limit(2)).await;
+    let handle = harness.handle();
+    // Writer A finishes with one segment; it stays counted.
+    let mut kept = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    kept.write(wide_batch(&table, &[1])).await.unwrap();
+    let _pending = kept.finish().await.unwrap();
+    // Writer B fills the limit and aborts: its slot is returned.
+    let mut aborted = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    aborted.write(wide_batch(&table, &[2])).await.unwrap();
+    aborted.abort().await.unwrap();
+    // Writer C gets exactly B's slot back, not A's.
+    let mut retry = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    retry.write(wide_batch(&table, &[3])).await.unwrap();
+    let err = retry.write(wide_batch(&table, &[4])).await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::ResourceExhausted, "{err}");
+}

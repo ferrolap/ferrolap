@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Write-buffer bytes and written-but-uncommitted segment count shared by
 /// all live writers of one transaction on one table.
 ///
-/// The entry lives in `FormatState` until the transaction's commit attempt
-/// (or the abort of its last live writer), so segments of writers that
+/// The entry lives in `FormatState` until the transaction's commit attempt,
+/// so segments of writers that
 /// already finished stay counted for writers opened later in the same
 /// transaction. The commit-time check still applies.
 #[derive(Debug, Default)]
@@ -115,6 +115,15 @@ impl Drop for MemReservation {
     fn drop(&mut self) {
         if self.bytes > 0 {
             self.shared.memory.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+impl TxnShared {
+    /// Return `n` kept segment slots (an aborting writer's own segments).
+    pub(crate) fn release_files(&self, n: u64) {
+        if n > 0 {
+            self.files.fetch_sub(n, Ordering::AcqRel);
         }
     }
 }
