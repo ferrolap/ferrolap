@@ -104,14 +104,6 @@ pub(super) async fn bind_tables(
 
     let mut schemas = BTreeMap::new();
     let mut snapshots = SnapshotSet::default();
-    if let Some(scan) = &source.parquet_scan
-        && !tables.is_empty()
-    {
-        // 数据文件经 DataFusion 读取：把本表格式的对象存储注册到存储根地址（§9.4）。
-        session
-            .runtime_env()
-            .register_object_store(scan.object_store_url.as_ref(), source.objects.clone());
-    }
     if !tables.is_empty() {
         // Resolve all heads at one metadata revision before opening any readers.
         let keys: Vec<_> = tables
@@ -135,7 +127,7 @@ pub(super) async fn bind_tables(
                 &table,
                 handle,
                 snapshot,
-                source.parquet_scan.clone(),
+                source.parquet_scan,
             ));
             register_provider(&catalog, &db, name.clone(), provider.clone())?;
             schemas.insert((db, name), provider.schema());

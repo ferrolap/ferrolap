@@ -280,6 +280,12 @@ pub struct PlannedFile {
 /// Batch containing the result of an aggregate answered by storage statistics.
 pub type AggPushdownResult = RecordBatch;
 
+/// 执行器扫描数据文件时，存储后端对象存储的注册地址（存储设计 §9.4 的“存储根”）。
+///
+/// `PlannedFile.path` 是相对这个根的对象路径。登记方（`ferrolap-query`）与
+/// 计划构造方（`ferrolap-storage-columnar` 的 `build_parquet_exec`）都只用这一处定义。
+pub const STORAGE_OBJECT_STORE_URL: &str = "ferrolap-storage://root";
+
 /// File selection and statistics for a scan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanPlan {

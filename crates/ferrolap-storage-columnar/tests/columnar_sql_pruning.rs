@@ -31,9 +31,7 @@ use ferrolap_storage_api::{
     CommitOutcome, Committer, TableFormat, WriteOptions, WriteSource, decode_table_head,
     initial_head_extras,
 };
-use ferrolap_storage_columnar::{
-    ColumnarFormat, ColumnarWriteConfig, build_parquet_exec, storage_object_store_url,
-};
+use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteConfig, build_parquet_exec};
 use ferrolap_types::LogicalType;
 use futures::TryStreamExt;
 use object_store::ObjectStore;
@@ -226,8 +224,7 @@ impl Fixture {
             metadata: self.meta.as_ref(),
             format: &self.format,
             objects: Arc::clone(&self.objects),
-            parquet_scan: self.parquet.load(Ordering::SeqCst).then(|| ParquetScan {
-                object_store_url: storage_object_store_url(),
+            parquet_scan: self.parquet.load(Ordering::SeqCst).then_some(ParquetScan {
                 build: build_parquet_exec,
             }),
         };
@@ -501,7 +498,7 @@ async fn build_parquet_exec_matches_the_reader_path() {
         };
         assert_eq!(line(&parquet_explain), line(&reader_explain), "{sql}");
     }
-    // 非 ORDER BY 的 LIMIT：行数一致即可。
+    // 非 ORDER BY 的 LIMIT：行数一致，且带残余过滤时仍只返回匹配行。
     for on in [false, true] {
         fx.use_parquet_exec(on);
         let rows: usize = fx
@@ -511,7 +508,81 @@ async fn build_parquet_exec_matches_the_reader_path() {
             .map(RecordBatch::num_rows)
             .sum();
         assert_eq!(rows, 5, "parquet={on}");
+        let keys: Vec<i64> = fx
+            .sql("SELECT k FROM t WHERE k >= 200 LIMIT 3")
+            .await
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(keys.len(), 3, "parquet={on}: {keys:?}");
+        assert!(keys.iter().all(|&k| k >= 200), "parquet={on}: {keys:?}");
+        // 零行结果。
+        assert!(fx.keys("k = 7.5").await.is_empty(), "parquet={on}");
+        assert!(fx.keys("k = 99").await.is_empty(), "parquet={on}");
     }
+}
+
+/// 一个执行器只绑定一个对象存储：换成另一个存储走 Parquet 扫描时报错，
+/// 不覆盖已注册的存储；原路径不受影响。
+#[tokio::test]
+async fn executor_storage_root_is_not_rebound_to_another_store() {
+    let fx = Fixture::new().await;
+    fx.use_parquet_exec(true);
+    let expected = fx.keys("k >= 200").await;
+    let other: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let run = |parquet: bool| {
+        let other = Arc::clone(&other);
+        let fx = &fx;
+        async move {
+            let mut statements = parse_statements("SELECT k FROM t ORDER BY k").unwrap();
+            let ParsedStatement::Sql(statement) = statements.remove(0) else {
+                unreachable!()
+            };
+            let ctx = QueryContext {
+                query_id: 2,
+                group: SchedulingGroupId::Default,
+                memory_limit: None,
+                memory_limit_percent: None,
+                deadline: None,
+                cancel: CancellationToken::new(),
+                snapshots: Arc::default(),
+            };
+            let source = QueryCatalog {
+                catalog: &fx.catalog,
+                metadata: fx.meta.as_ref(),
+                format: &fx.format,
+                objects: other,
+                parquet_scan: parquet.then_some(ParquetScan {
+                    build: build_parquet_exec,
+                }),
+            };
+            fx.executor
+                .execute_sql(*statement, ctx, Some("db"), source)
+                .await
+                .map(|_| ())
+        }
+    };
+    let error = run(true).await.unwrap_err();
+    assert!(
+        error.to_string().contains("another object store"),
+        "{error}"
+    );
+    // 原存储仍然绑定，查询照常。
+    assert_eq!(fx.keys("k >= 200").await, expected);
+    // 不走 Parquet 扫描时不涉及存储根绑定（该存储里没有快照，报的是别的错）。
+    let error = run(false).await.unwrap_err();
+    assert!(
+        !error.to_string().contains("another object store"),
+        "{error}"
+    );
 }
 
 /// 记录每次 GET 的路径与范围，用来区分 footer 读取（读到文件末尾）。

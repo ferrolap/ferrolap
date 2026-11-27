@@ -21,16 +21,13 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
-use ferrolap_storage_api::{PlannedFile, ScanPlan};
+use ferrolap_storage_api::{PlannedFile, STORAGE_OBJECT_STORE_URL, ScanPlan};
 use object_store::ObjectMeta;
 
-/// 列存对象存储在 DataFusion `RuntimeEnv` 里的注册地址（§9.4 的“存储根”）。
+/// [`STORAGE_OBJECT_STORE_URL`] 解析后的 `ObjectStoreUrl`。
 ///
 /// 调用方把后端工厂产出的同一个 `Arc<dyn ObjectStore>` 注册在这个地址下；
 /// `PlannedFile.path` 是相对存储根的对象路径，原样作为 `ObjectMeta.location`。
-pub const STORAGE_OBJECT_STORE_URL: &str = "ferrolap-storage://root";
-
-/// [`STORAGE_OBJECT_STORE_URL`] 解析后的 `ObjectStoreUrl`。
 pub fn storage_object_store_url() -> ObjectStoreUrl {
     ObjectStoreUrl::parse(STORAGE_OBJECT_STORE_URL).expect("valid storage object store URL")
 }

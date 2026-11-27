@@ -44,8 +44,9 @@ use parquet::file::properties::WriterProperties;
 
 pub use commit::ColumnarCommitter;
 pub use faults::{FaultInjector, FaultPoint};
+pub use ferrolap_storage_api::STORAGE_OBJECT_STORE_URL;
 pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
-pub use parquet_exec::{STORAGE_OBJECT_STORE_URL, build_parquet_exec, storage_object_store_url};
+pub use parquet_exec::{build_parquet_exec, storage_object_store_url};
 pub use segment::{
     SCHEMA_VERSION_KEY, SEGMENT_FORMAT_KEY, SEGMENT_FORMAT_PARQUET_V0, TABLE_ID_KEY,
 };

@@ -97,6 +97,8 @@ pub trait QueryExecutor: Send + Sync {
 pub struct DataFusionExecutor {
     runtime: Arc<RuntimeEnv>,
     metadata_cache: Arc<CountingMetadataCache>,
+    /// 串行化存储根的检查与注册（见 [`ParquetScan`]）。
+    storage_root: std::sync::Mutex<()>,
 }
 
 impl Default for DataFusionExecutor {
@@ -148,6 +150,37 @@ impl DataFusionExecutor {
         Self {
             runtime: Arc::new(runtime),
             metadata_cache: counting,
+            storage_root: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// 走 [`ParquetScan`] 时，把 `source.objects` 绑定到共享 `RuntimeEnv` 的存储根。
+    ///
+    /// 执行期 `DataSourceExec` 从任务的 `RuntimeEnv` 按地址取对象存储，所以必须
+    /// 注册在执行器共享的运行时上。已绑定同一个对象存储时不做任何事；已绑定
+    /// 另一个时报错，不覆盖（否则并发查询可能从别的存储读文件）。
+    fn bind_storage_root(&self, source: &QueryCatalog<'_>) -> Result<()> {
+        if source.parquet_scan.is_none() {
+            return Ok(());
+        }
+        let url = ObjectStoreUrl::parse(ferrolap_storage_api::STORAGE_OBJECT_STORE_URL)
+            .map_err(query_error)?;
+        let _guard = self
+            .storage_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.runtime.object_store(&url) {
+            Ok(bound) if std::ptr::addr_eq(Arc::as_ptr(&bound), Arc::as_ptr(&source.objects)) => {
+                Ok(())
+            }
+            Ok(_) => Err(Error::internal(
+                "query executor storage root is already bound to another object store",
+            )),
+            Err(_) => {
+                self.runtime
+                    .register_object_store(url.as_ref(), Arc::clone(&source.objects));
+                Ok(())
+            }
         }
     }
 
@@ -262,6 +295,7 @@ impl DataFusionExecutor {
             database: database.to_owned(),
             view,
         };
+        self.bind_storage_root(&source)?;
         Box::pin(catalog::bind_tables(
             &session,
             Some(database),
@@ -292,6 +326,7 @@ impl DataFusionExecutor {
         mysql_functions::register(&session, database, variables.session_id);
         session.register_variable(VarType::System, Arc::new(variables));
         mysql_functions::rewrite_intervals(query)?;
+        self.bind_storage_root(&source)?;
         // Boxed: binding may plan views, which keeps the caller's future small.
         let (schemas, snapshots) = Box::pin(catalog::bind_tables(
             &session, database, source, references, None,
@@ -335,13 +370,12 @@ pub type BuildParquetExec = fn(
 /// 表格式提供的 Parquet 扫描入口。
 ///
 /// `ferrolap-query` 不依赖具体表格式：由组装方（测试、Q7 的列存生产路径）
-/// 把 `ferrolap-storage-columnar` 的 `build_parquet_exec` 与其对象存储地址
-/// 填进来。绑定表时，`QueryCatalog.objects` 会注册到执行器 `RuntimeEnv` 的
-/// `object_store_url` 下。
-#[derive(Clone, Debug)]
+/// 把 `ferrolap-storage-columnar` 的 `build_parquet_exec` 填进来。绑定表前，
+/// 执行器把 `QueryCatalog.objects` 注册到 `RuntimeEnv` 的
+/// [`ferrolap_storage_api::STORAGE_OBJECT_STORE_URL`] 下；一个执行器只绑定
+/// 一个对象存储，换成另一个会报错，避免并发查询互相覆盖注册。
+#[derive(Clone, Copy, Debug)]
 pub struct ParquetScan {
-    /// `QueryCatalog.objects` 在 `RuntimeEnv` 中的注册地址。
-    pub object_store_url: ObjectStoreUrl,
     /// 构造 `DataSourceExec` 的函数。
     pub build: BuildParquetExec,
 }

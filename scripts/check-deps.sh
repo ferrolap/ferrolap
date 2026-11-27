@@ -116,23 +116,7 @@ def check_metadata(meta, label):
                     f"{label}: {pkg['name']} has a direct DataFusion dependency ({dep_name})"
                 )
 
-    # M4 Q6b：DataFusion 的 Parquet 读取（`parquet` feature，即
-    # datafusion-datasource-parquet）只允许列存实现直接启用
-    # （存储设计 §9.1：由 storage-columnar 构造 ParquetSource）。
-    parquet_reader_allowed = {"ferrolap-storage-columnar"}
-    for pkg in meta["packages"]:
-        if pkg.get("source") is not None or not pkg["name"].startswith("ferrolap-"):
-            continue
-        if pkg["name"] in parquet_reader_allowed:
-            continue
-        for dep in pkg.get("dependencies", []):
-            dep_name = dep.get("name", "")
-            if dep_name == "datafusion-datasource-parquet" or (
-                dep_name == "datafusion" and "parquet" in dep.get("features", [])
-            ):
-                errors.append(
-                    f"{label}: {pkg['name']} enables the DataFusion parquet reader ({dep_name})"
-                )
+    # M4 Q6b：核心 crate 不能（直接或传递）依赖 DataFusion 的 Parquet 读取。
     for name in ("ferrolap-storage-api", "ferrolap-types", "ferrolap-catalog", "ferrolap-protocol"):
         if "datafusion-datasource-parquet" in names(closure(workspace_ids(name))):
             errors.append(f"{label}: {name} reaches datafusion-datasource-parquet")
@@ -312,10 +296,60 @@ def check_tree(all_features, label):
             print(f"{label}: cargo tree: {group} {found[0]}")
     return errors
 
+# M4 Q6b：DataFusion 的 Parquet 读取（datafusion-datasource-parquet）只允许列存实现
+# 启用（存储设计 §9.1：由 storage-columnar 构造 ParquetSource）。datafusion 依赖它的
+# 唯一途径是可选依赖 feature `datafusion-datasource-parquet`，parquet / default /
+# parquet_encryption 以及各 crate 的 feature 转发都会汇到这个 feature 节点。按 feature
+# 图反查这个节点（以及对它的直接依赖，即它自身的 feature 节点），子树里直接挂在
+# 非 ferrolap 节点下的 ferrolap 包或 ferrolap feature 就是启用方。
+PARQUET_READER_ALLOWED = {"ferrolap-storage-columnar"}
+PARQUET_READER_GATES = (
+    'datafusion feature "datafusion-datasource-parquet"',
+    "datafusion-datasource-parquet feature ",
+)
+
+def check_parquet_reader(all_features, label):
+    cmd = [
+        "cargo", "tree", "--workspace", "--locked", "--no-dedupe",
+        "-e", "features,normal,build,dev",
+        "--invert", "datafusion-datasource-parquet", "--prefix", "depth",
+    ]
+    if all_features:
+        cmd.append("--all-features")
+    result = subprocess.run(cmd, text=True, capture_output=True)
+    if result.returncode != 0:
+        if "did not match any packages" in result.stderr:
+            print(f"{label}: DataFusion parquet reader not in the graph")
+            return []
+        return [f"{label}: cargo tree --invert datafusion-datasource-parquet failed: {result.stderr.strip()}"]
+    enablers = set()
+    stack = []  # (depth, node, inside a gate subtree)
+    for line in result.stdout.splitlines():
+        match = re.match(r"^(\d+)(.*)$", line)
+        if not match:
+            continue
+        depth, node = int(match.group(1)), match.group(2)
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        parent, parent_inside = (stack[-1][1], stack[-1][2]) if stack else (None, False)
+        inside = parent_inside or node.startswith(PARQUET_READER_GATES)
+        crate = re.match(r"^(ferrolap-[\w-]+)", node)
+        # depth 1：直接依赖 datafusion-datasource-parquet。
+        direct = depth == 1
+        if crate and (direct or (parent_inside and not parent.startswith("ferrolap-"))):
+            enablers.add(crate.group(1))
+        stack.append((depth, node, inside))
+    errors = []
+    for crate in sorted(enablers - PARQUET_READER_ALLOWED):
+        errors.append(f"{label}: {crate} enables the DataFusion parquet reader")
+    print(f"{label}: DataFusion parquet reader enabled by {sorted(enablers) or ['<none>']}")
+    return errors
+
 errors = []
 for label, all_features in (("default", False), ("all-features", True)):
     errors.extend(check_metadata(load_metadata(all_features), label))
     errors.extend(check_tree(all_features, label))
+    errors.extend(check_parquet_reader(all_features, label))
 
 for path in Path("crates").rglob("*.rs"):
     text = path.read_text()
