@@ -563,17 +563,23 @@ impl Engine {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let cancel = session.state.cancel.child_token();
         let group = SchedulingGroupId::Default;
-        self.queries.lock().unwrap().insert(
-            id,
-            RunningQuery {
-                session: session.id,
-                user: session.state.user.clone(),
-                group,
-                start,
-                memory_bytes: None,
-                cancel: cancel.clone(),
-            },
-        );
+        {
+            let mut queries = self.queries.lock().unwrap();
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err(Error::internal("engine is shut down"));
+            }
+            queries.insert(
+                id,
+                RunningQuery {
+                    session: session.id,
+                    user: session.state.user.clone(),
+                    group,
+                    start,
+                    memory_bytes: None,
+                    cancel: cancel.clone(),
+                },
+            );
+        }
         let _registration = QueryRegistration {
             engine: self,
             id,
@@ -741,6 +747,9 @@ impl EmbeddedSession<'_> {
 
     /// Parse and execute one SQL statement using this session's current database.
     pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
+        if self.engine.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
         let mut statements = parse_statements(sql)?;
         if statements.is_empty() {
             return Err(Error::parse("expected a SQL statement"));

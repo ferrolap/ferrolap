@@ -30,6 +30,7 @@ type Message = Option<Job>;
 pub(crate) struct Cleanup {
     state: Mutex<State>,
     closed: Arc<AtomicBool>,
+    drop_pending: Arc<AtomicBool>,
 }
 
 impl Default for Cleanup {
@@ -37,6 +38,7 @@ impl Default for Cleanup {
         Self {
             state: Mutex::new(State::Idle),
             closed: Arc::new(AtomicBool::new(false)),
+            drop_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -85,9 +87,10 @@ impl Cleanup {
             State::Idle => {}
         }
         let (sender, receiver) = mpsc::channel::<Message>();
+        let drop_pending = Arc::clone(&self.drop_pending);
         let spawned = thread::Builder::new()
             .name("ferrolap-txn-cleanup".to_owned())
-            .spawn(move || run_jobs(receiver));
+            .spawn(move || run_jobs(receiver, drop_pending));
         match spawned {
             Ok(thread) => {
                 *state = State::Running {
@@ -127,6 +130,7 @@ impl Cleanup {
     /// 先封住队列，避免 abort 被送进仍在运行的清理线程而产生新写入。
     pub(crate) fn close_nowait(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.drop_pending.store(true, Ordering::SeqCst);
         let state = std::mem::replace(
             &mut *self.state.lock().unwrap_or_else(PoisonError::into_inner),
             State::Closed,
@@ -152,7 +156,7 @@ impl CleanupSender {
     }
 }
 
-fn run_jobs(receiver: mpsc::Receiver<Message>) {
+fn run_jobs(receiver: mpsc::Receiver<Message>, drop_pending: Arc<AtomicBool>) {
     // Without a runtime, queued cleanup is left to startup recovery.
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -161,6 +165,10 @@ fn run_jobs(receiver: mpsc::Receiver<Message>) {
         return;
     };
     while let Ok(Some(job)) = receiver.recv() {
+        if drop_pending.load(Ordering::SeqCst) {
+            // Drop 兜底：丢弃尚未开始的任务，留给启动恢复。
+            continue;
+        }
         // One failing job must not stop the jobs queued behind it.
         let _ = runtime.block_on(AssertUnwindSafe(job).catch_unwind());
     }

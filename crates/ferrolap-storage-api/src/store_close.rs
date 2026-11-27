@@ -41,9 +41,9 @@ impl ObjectStoreClose for NoopStoreClose {
 
 /// 给任意 [`ObjectStore`] 加上与本地后端同类的关闭栅栏。
 ///
-/// 写入类操作在独立线程上跑到结束：调用方取消请求后，底层写入和栅栏占用
-/// 仍会保留到完成，`close` 会等到这些在途操作结束。读取类操作的栅栏占用
-/// 仍随本次 future 的寿命；multipart 上传的占用跟上传对象绑定。
+/// 读写与分片上传都在独立线程上跑到结束：调用方取消请求后，底层操作和
+/// 栅栏占用仍会保留到完成，`close` 会等到这些在途操作结束。独立运行时
+/// 析构后再释放占用，以便等完仍在该运行时上的阻塞工作。
 #[derive(Clone)]
 pub struct FencedObjectStore {
     inner: Arc<dyn ObjectStore>,
@@ -61,43 +61,56 @@ impl FencedObjectStore {
 }
 
 impl FencedObjectStore {
-    /// 在独立线程上执行写入，调用方取消也不会丢掉栅栏占用。
+    /// 在独立线程上执行存储操作，调用方取消也不会丢掉栅栏占用。
     async fn run_write<T, F>(&self, fut: F) -> ObjResult<T>
     where
         T: Send + 'static,
         F: std::future::Future<Output = ObjResult<T>> + Send + 'static,
     {
-        let guard = self.fence.enter()?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let spawned = thread::Builder::new()
-            .name("ferrolap-object-op".to_owned())
-            .spawn(move || {
-                let result = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime.block_on(fut),
-                    Err(err) => Err(object_store::Error::Generic {
-                        store: "FencedObjectStore",
-                        source: Box::new(err),
-                    }),
-                };
-                drop(guard);
-                let _ = tx.send(result);
-            });
-        if let Err(err) = spawned {
-            return Err(object_store::Error::Generic {
-                store: "FencedObjectStore",
-                source: Box::new(err),
-            });
-        }
-        rx.await.unwrap_or_else(|_| {
-            Err(object_store::Error::Generic {
-                store: "FencedObjectStore",
-                source: Box::new(ClosedError),
-            })
-        })
+        drive_to_completion(Arc::clone(&self.fence), fut).await
     }
+}
+
+async fn drive_to_completion<T, F>(fence: Arc<CloseFence>, fut: F) -> ObjResult<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = ObjResult<T>> + Send + 'static,
+{
+    let guard = fence.enter()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawned = thread::Builder::new()
+        .name("ferrolap-object-op".to_owned())
+        .spawn(move || {
+            // 先声明 guard，再声明 runtime：析构时先等运行时退出，再释放占用。
+            let _guard = guard;
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    let result = runtime.block_on(fut);
+                    drop(runtime);
+                    result
+                }
+                Err(err) => Err(object_store::Error::Generic {
+                    store: "FencedObjectStore",
+                    source: Box::new(err),
+                }),
+            };
+            let _ = tx.send(result);
+        });
+    if let Err(err) = spawned {
+        return Err(object_store::Error::Generic {
+            store: "FencedObjectStore",
+            source: Box::new(err),
+        });
+    }
+    rx.await.unwrap_or_else(|_| {
+        Err(object_store::Error::Generic {
+            store: "FencedObjectStore",
+            source: Box::new(ClosedError),
+        })
+    })
 }
 
 impl ObjectStoreClose for FencedObjectStore {
@@ -139,17 +152,24 @@ impl ObjectStore for FencedObjectStore {
         location: &StorePath,
         opts: PutMultipartOptions,
     ) -> ObjResult<Box<dyn MultipartUpload>> {
+        let inner = Arc::clone(&self.inner);
+        let location = location.clone();
+        let upload = self
+            .run_write(async move { inner.put_multipart_opts(&location, opts).await })
+            .await?;
         let guard = self.fence.enter()?;
-        let inner = self.inner.put_multipart_opts(location, opts).await?;
         Ok(Box::new(FencedUpload {
-            inner,
+            inner: upload,
+            fence: Arc::clone(&self.fence),
             _guard: guard,
         }))
     }
 
     async fn get_opts(&self, location: &StorePath, options: GetOptions) -> ObjResult<GetResult> {
-        let _guard = self.fence.enter()?;
-        self.inner.get_opts(location, options).await
+        let inner = Arc::clone(&self.inner);
+        let location = location.clone();
+        self.run_write(async move { inner.get_opts(&location, options).await })
+            .await
     }
 
     async fn get_ranges(
@@ -157,8 +177,11 @@ impl ObjectStore for FencedObjectStore {
         location: &StorePath,
         ranges: &[std::ops::Range<u64>],
     ) -> ObjResult<Vec<bytes::Bytes>> {
-        let _guard = self.fence.enter()?;
-        self.inner.get_ranges(location, ranges).await
+        let inner = Arc::clone(&self.inner);
+        let location = location.clone();
+        let ranges = ranges.to_vec();
+        self.run_write(async move { inner.get_ranges(&location, &ranges).await })
+            .await
     }
 
     fn delete_stream(
@@ -195,8 +218,10 @@ impl ObjectStore for FencedObjectStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
-        let _guard = self.fence.enter()?;
-        self.inner.list_with_delimiter(prefix).await
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.cloned();
+        self.run_write(async move { inner.list_with_delimiter(prefix.as_ref()).await })
+            .await
     }
 
     async fn copy_opts(
@@ -232,8 +257,7 @@ fn collect_stream(
 ) -> BoxStream<'static, ObjResult<ObjectMeta>> {
     let fence = Arc::clone(&store.fence);
     let collected = async move {
-        let _guard = fence.enter()?;
-        inner.try_collect::<Vec<_>>().await
+        drive_to_completion(fence, async move { inner.try_collect::<Vec<_>>().await }).await
     };
     futures::stream::once(collected)
         .map(|result| match result {
@@ -246,6 +270,7 @@ fn collect_stream(
 
 struct FencedUpload {
     inner: Box<dyn MultipartUpload>,
+    fence: Arc<CloseFence>,
     _guard: FenceGuard,
 }
 
@@ -258,7 +283,9 @@ impl std::fmt::Debug for FencedUpload {
 #[async_trait]
 impl MultipartUpload for FencedUpload {
     fn put_part(&mut self, data: object_store::PutPayload) -> UploadPart {
-        self.inner.put_part(data)
+        let part = self.inner.put_part(data);
+        let fence = Arc::clone(&self.fence);
+        Box::pin(async move { drive_to_completion(fence, part).await })
     }
 
     async fn complete(&mut self) -> ObjResult<PutResult> {

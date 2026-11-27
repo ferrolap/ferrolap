@@ -23,7 +23,6 @@ use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread;
 
 use ferrolap_catalog::MetaStore;
 use ferrolap_common::{Config, Error, Result};
@@ -40,7 +39,7 @@ use object_store::ObjectStore;
 /// 已组装的引擎及其数据目录锁，须经 [`Server::close`] 显式关闭。
 ///
 /// 显式关闭顺序（架构师 M4 Q7 定案第 1 条）：
-/// 1. 停止接受新连接（若已挂上 MySQL 监听）；
+/// 1. 停止接受新连接（若已挂上协议监听）；
 /// 2. 经 `CancellationToken` 取消在途会话，并逐个 `close_session`（同 M5 Q12）；
 /// 3. 关闭引擎：取消并 join 全部后台任务（begin、publish、cleanup，以及后续的
 ///    GC、Manifest 合并、快照过期）；
@@ -150,15 +149,10 @@ impl Server {
             return;
         }
         if let Some(mysql) = take_mutex(&self.mysql) {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                // 当前线程已绑定 tokio 运行时（通常就是监听所在运行时）。
-                // 在这里同步等待 accept 任务汇合，会与该运行时互相等待。
-                // 先发出停止接受的信号；会话取消由下面的 close_all_sessions 负责。
-                // 同步 close 是否改为异步入口，或给监听单独运行时，需架构师决定。
-                drop(mysql);
-            } else {
-                let _ = block_on_detached(async move { mysql.shutdown().await });
-            }
+            // 同步 close 只发出停止接受的信号，不等待监听任务汇合，以免与
+            // 监听所在运行时互相等待。会话取消由下面的 close_all_sessions
+            // 负责。是否改为异步 close 或给监听单独运行时，需架构师决定。
+            drop(mysql);
         }
         self.engine
             .as_deref()
@@ -175,7 +169,7 @@ impl Server {
         self.close.finish();
     }
 
-    /// 把已经在听的 MySQL 前端交给本服务器；[`Self::close`] 时先停止接受连接。
+    /// 把已经在听的协议前端交给本服务器；[`Self::close`] 时先发出停止接受的信号。
     /// 关闭开始后再次调用会被忽略，传入的监听器会收到停止信号。
     pub fn attach_mysql(&self, server: MysqlServer) {
         let _gate = self
@@ -239,33 +233,12 @@ impl fmt::Debug for Server {
     }
 }
 
-fn block_on_detached<T: Send + 'static>(
-    fut: impl std::future::Future<Output = T> + Send + 'static,
-) -> T {
-    thread::scope(|scope| {
-        thread::Builder::new()
-            .name("ferrolap-server-close".to_owned())
-            .spawn_scoped(scope, || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("create close runtime")
-                    .block_on(fut)
-            })
-            .expect("start close thread")
-            .join()
-            .unwrap_or_else(|_| panic!("close thread panicked"))
-    })
-}
-
-/// Assemble the process scaffold and validate a configuration file if supplied.
+/// 组装进程骨架；若提供配置文件则先校验。
 ///
-/// With a configuration file this holds `<data_dir>/LOCK`, opens the redb
-/// metadata store and runs startup recovery before returning. The call blocks
-/// the current thread, so async callers should run it on a blocking thread.
-/// The returned [`Server`] dereferences to the [`Engine`] (earlier versions
-/// returned `Arc<Engine>`)。持久路径请调用 [`Server::close`] 再释放；见
-/// [`Server`] 的关闭顺序。
+/// 带配置文件时会占用 `<data_dir>/LOCK`，打开 redb 元数据存储并做启动恢复
+/// 后返回。本函数阻塞当前线程，异步调用方应放到阻塞线程上执行。返回的
+/// [`Server`] 可解引用为 [`Engine`]。持久路径请先调用 [`Server::close`]
+/// 再释放，见 [`Server`] 的关闭顺序。
 pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
     match config {
         None => {

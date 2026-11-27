@@ -55,12 +55,11 @@ use crate::handle::{FormatState, write_initial_snapshot};
 
 const COLUMNAR_KEYS: &[KeysType] = &[KeysType::DupKeys];
 
-/// Return the table-independent writer properties for the Parquet V0 segment
-/// format, using [`ColumnarWriteOptions::default`] (storage design §6.2).
+/// 返回与表无关的 Parquet v0 段写入属性，使用
+/// [`ColumnarWriteOptions::default`]（存储设计 §6.2）。
 ///
-/// Segments add per-table settings on top: dictionary encoding for string
-/// columns, a Bloom filter on the first sort-key column, `sorting_columns`,
-/// and the `ferrolap.*` footer keys（含实际使用的写入参数）。
+/// 段还会叠加表级设置：字符串列的字典编码、第一个排序键列的 Bloom 过滤器、
+/// `sorting_columns`，以及 `ferrolap.*` footer 键（含实际使用的写入参数）。
 pub fn parquet_v0_writer_properties() -> WriterProperties {
     segment::base_properties(&ColumnarWriteOptions::default()).build()
 }
