@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use arrow::array::{BooleanArray, RecordBatch, RecordBatchOptions};
+use arrow::array::{BooleanArray, RecordBatch};
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use async_trait::async_trait;
@@ -478,36 +478,7 @@ pub(super) fn encode_batches(schema: &Schema, batches: &[RecordBatch]) -> Result
 impl TableWriter for MemWriter {
     async fn write(&mut self, batch: RecordBatch) -> Result<()> {
         self.check_deadline()?;
-        // Compare names, types, and nullability only. Query result and scan
-        // schemas may carry `ferrolap.logical_type` field metadata that the
-        // in-memory writer schema does not.
-        let batch_schema = batch.schema();
-        let same_shape = batch_schema.fields().len() == self.schema.fields().len()
-            && batch_schema
-                .fields()
-                .iter()
-                .zip(self.schema.fields())
-                .all(|(got, want)| {
-                    got.name() == want.name()
-                        && got.data_type() == want.data_type()
-                        && got.is_nullable() == want.is_nullable()
-                });
-        if !same_shape {
-            return Err(Error::invalid_argument(
-                "write batch fields differ from the table schema",
-            ));
-        }
-        let batch = if batch.schema_ref() == &self.schema {
-            batch
-        } else {
-            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-            RecordBatch::try_new_with_options(
-                self.schema.clone(),
-                batch.columns().to_vec(),
-                &options,
-            )
-            .map_err(|error| Error::invalid_argument(error.to_string()))?
-        };
+        let batch = crate::conform_write_batch(batch, &self.schema)?;
         if batch.num_rows() > 0 {
             let memory_bytes = self
                 .memory_bytes

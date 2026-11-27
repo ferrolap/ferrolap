@@ -433,11 +433,9 @@ fn parquet_error(err: parquet::errors::ParquetError) -> Error {
 impl TableWriter for ColumnarWriter {
     async fn write(&mut self, batch: RecordBatch) -> Result<()> {
         self.check_deadline()?;
-        if batch.schema().fields() != self.schema.fields() {
-            return Err(Error::invalid_argument(
-                "write batch fields differ from the table schema",
-            ));
-        }
+        // Query results carry `ferrolap.logical_type` field metadata; only
+        // names, types and nullability must match the table schema.
+        let batch = ferrolap_storage_api::conform_write_batch(batch, &self.schema)?;
         if batch.num_rows() > 0 {
             let memory_bytes = self
                 .memory_bytes

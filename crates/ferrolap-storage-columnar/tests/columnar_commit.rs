@@ -386,6 +386,51 @@ async fn create_commit_and_read_roundtrip_on_local() {
 }
 
 #[tokio::test]
+async fn writer_accepts_logical_type_metadata_and_rejects_other_shapes() {
+    let harness = Harness::memory().await;
+    let handle = harness.handle();
+    let mut writer = handle
+        .writer(TxnId(1), write_opts(harness.table.schema_version))
+        .await
+        .unwrap();
+    // Query results label columns with `ferrolap.logical_type`; that alone is accepted.
+    let labelled = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false).with_metadata(
+            [(
+                ferrolap_types::LOGICAL_TYPE_METADATA_KEY.to_owned(),
+                "BIGINT".to_owned(),
+            )]
+            .into(),
+        ),
+    ]));
+    writer
+        .write(
+            RecordBatch::try_new(labelled, vec![Arc::new(Int64Array::from(vec![4, 5]))]).unwrap(),
+        )
+        .await
+        .unwrap();
+    for field in [
+        Field::new("other", DataType::Int64, false),
+        Field::new("id", DataType::Int64, true),
+    ] {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field])),
+            vec![Arc::new(Int64Array::from(vec![6]))],
+        )
+        .unwrap();
+        let err = writer.write(batch).await.unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::InvalidArgument);
+    }
+    let pending = writer.finish().await.unwrap();
+    harness
+        .committer()
+        .commit(harness.table.id, pending, CommitExtras::default())
+        .await
+        .unwrap();
+    assert_eq!(harness.rows().await, [4, 5]);
+}
+
+#[tokio::test]
 async fn truncate_bumps_data_epoch_and_rejects_stale_writer() {
     let harness = Harness::memory().await;
     harness.append(1, &[1]).await;

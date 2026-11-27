@@ -49,6 +49,7 @@ pub use file_codec::{decode_manifest, decode_snapshot, encode_manifest, encode_s
 pub use format::{
     Duplicate, FormatCaps, MergePolicy, PointLookup, PredicateOps, RowStore, SegmentFormat,
     SegmentWriteContext, SegmentWriter, TableFormat, TableHandle, TableReader, TableWriter,
+    conform_write_batch,
 };
 pub use head::EngineKind;
 pub use local::DurableLocalFileSystem;
