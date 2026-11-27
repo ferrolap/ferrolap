@@ -385,6 +385,16 @@ async fn close_does_not_wait_for_an_idle_multipart_upload() {
         err.to_string().contains("closed"),
         "complete after close must fail, got {err}"
     );
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains('#'))
+        .map(|entry| entry.path())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed complete must remove its staging file, still had {leftovers:?}"
+    );
 
     let reopened = DurableLocalFileSystem::open(dir.path()).unwrap();
     let err = reopened.get(&path).await.unwrap_err();

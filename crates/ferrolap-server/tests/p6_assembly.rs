@@ -7,8 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::array::Array;
 use ferrolap_catalog::{
-    BeginTxn, MetaError, MetaKey, MetaOp, MetaStore, MetaTxnManager, TxnKind, TxnManager, TxnOwner,
-    TxnState,
+    BeginTxn, MetaError, MetaKey, MetaOp, MetaTxnManager, TxnKind, TxnManager, TxnOwner, TxnState,
 };
 use ferrolap_common::{Config, DbId, ErrorKind, TableId};
 use ferrolap_meta_local::RedbMetaStore;

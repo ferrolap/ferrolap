@@ -717,8 +717,8 @@ impl MultipartUpload for DurableUpload {
 
     async fn complete(&mut self) -> ObjResult<PutResult> {
         // 先取得暂存路径的独占所有权，再准入并启动后台任务。
-        // 清理守卫覆盖排队、执行和结果交付：调用方取消时会删除未发布的暂存文件；
-        // 仅在结果成功交还给调用方后，失败路径才把清理权放回句柄。
+        // 清理守卫覆盖排队、执行和结果交付：调用方取消或 complete 失败时
+        // 都尽力删除未发布的暂存文件。
         let src = self
             .src
             .lock()
@@ -728,11 +728,11 @@ impl MultipartUpload for DurableUpload {
                 store: STORE_NAME,
                 source: Box::new(io::Error::other("upload aborted")),
             })?;
-        let src_slot = Arc::clone(&self.src);
         let guard = match self.fence.enter() {
             Ok(guard) => guard,
             Err(err) => {
-                *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(src);
+                // 失败的 complete 须尽力删除未发布暂存，不把清理权放回句柄。
+                let _ = std::fs::remove_file(&src);
                 return Err(err);
             }
         };
@@ -772,7 +772,8 @@ impl MultipartUpload for DurableUpload {
         })
         .await?;
         if let Some(path) = leftover.take() {
-            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
+            // 同步或发布失败：立刻尽力删除，不把清理权放回句柄。
+            let _ = std::fs::remove_file(&path);
         }
         result
     }
@@ -791,7 +792,9 @@ impl MultipartUpload for DurableUpload {
         let guard = match self.fence.enter() {
             Ok(guard) => guard,
             Err(err) => {
-                *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(src);
+                if std::fs::remove_file(&src).is_ok() || !src.exists() {
+                    return Ok(());
+                }
                 return Err(err);
             }
         };
