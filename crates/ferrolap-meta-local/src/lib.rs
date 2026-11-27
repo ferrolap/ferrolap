@@ -7,6 +7,7 @@
 mod kv_engine;
 mod lock;
 
+pub use kv_engine::KvEngine;
 pub use lock::{DataDirLock, DataDirLockError};
 
 use std::ops::Range;
@@ -21,7 +22,6 @@ use ferrolap_catalog::{
     MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore, ReadOptions, Revision, WatchStart,
     WatchStream,
 };
-use kv_engine::KvEngine;
 
 /// Durability of a redb metadata commit.
 pub const COMMIT_DURABILITY: redb::Durability = redb::Durability::Immediate;

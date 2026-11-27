@@ -18,7 +18,8 @@ const FORMAT: &str = "format_version";
 const FORMAT_VERSION: u64 = 1;
 const REVISION: &str = "revision";
 
-pub(crate) struct KvEngine;
+/// Synchronous execution engine for redb metadata batches.
+pub struct KvEngine;
 
 impl KvEngine {
     pub(crate) fn initialize(db: &Database) -> MetaResult<()> {
@@ -47,18 +48,33 @@ impl KvEngine {
     }
 
     pub(crate) fn write_batch(db: &Database, ops: &[MetaOp]) -> MetaResult<BatchOutcome> {
-        MetaLimits::phase0().check_batch(ops)?;
         let txn = begin_write(db)?;
-        let outcome = Self::apply_batch(&txn, ops)?;
-        match outcome {
-            BatchOutcome::Applied { .. } => txn.commit().map_err(|_| MetaError::OutcomeUnknown)?,
-            BatchOutcome::Conflict { .. } => txn.abort().map_err(redb_error)?,
+        match Self::apply_batch(&txn, ops) {
+            Ok(outcome @ BatchOutcome::Applied { .. }) => {
+                txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
+                Ok(outcome)
+            }
+            Ok(outcome @ BatchOutcome::Conflict { .. }) => {
+                txn.abort().map_err(redb_error)?;
+                Ok(outcome)
+            }
+            Err(err) => {
+                let _ = txn.abort();
+                Err(err)
+            }
         }
-        Ok(outcome)
     }
 
-    // The caller owns the transaction boundary. Abort on conflict or error.
-    fn apply_batch(txn: &WriteTransaction, ops: &[MetaOp]) -> MetaResult<BatchOutcome> {
+    /// Validate and apply a batch in an open write transaction on an initialized metadata database.
+    ///
+    /// Checks Phase 0 limits, rejects leased puts, and evaluates expectations in
+    /// batch order against the state before the batch. On success, applies the
+    /// mutations in order and advances the revision once.
+    ///
+    /// The caller controls durability and transaction completion. Abort the
+    /// transaction on conflict or error.
+    pub fn apply_batch(txn: &WriteTransaction, ops: &[MetaOp]) -> MetaResult<BatchOutcome> {
+        MetaLimits::phase0().check_batch(ops)?;
         if ops.iter().any(|op| matches!(op, MetaOp::PutLeased { .. })) {
             return Err(MetaError::Unsupported("redb PutLeased".into()));
         }
