@@ -358,7 +358,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | R0-23 | 许可证合规：`deny.toml` 策略；ClickBench DDL/查询/数据与 TPC-H 查询文本不入库；TPC-H 结果对外标注「非官方、未经审计、不可与 TPC 公布的结果比较」 | P0 | M0（deny）/ M8（发布） | MVP §4.4、§8.2 |
 | R0-24 | 用户文档与 v0.1.0 发布说明（第 7 节） | P0 | M8 | MVP §9 M8 |
 | R0-25 | `ALTER TABLE ADD/DROP COLUMN`（只改元数据，读旧文件补 NULL） | P1 | M7（MVP 标为可选） | MVP §9 |
-| R0-26 | `caching_sha2_password`（快速认证 + RSA 公钥交换，不依赖 TLS） | P1；若 MVP 待决策 P5 实测不通过则升为 P0 | M5 | MVP §6.2 |
+| R0-26 | `caching_sha2_password`（快速认证 + RSA 公钥交换，不依赖 TLS） | P1。若 MVP 待决策 P5 实测失败且确需提前实现：须先单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现、不得打开 `tls`，也不得因此自动升为 P0 | M5 | MVP §6.2 |
 | R0-27 | `mysql` CLI 9.x 可连接 | 同 R0-26 | M5 | MVP §8.1 |
 | R0-28 | 内嵌 API `Engine::open(config).execute(sql)` 对外可用（作为 Rust 库的产品形态） | P1（建议：v0.1.0 先作为测试/工具接口，是否对外承诺 API 稳定性待确认） | M2 | MVP §7.4 |
 | R0-29 | `SnapshotDiff::changes_between`（为阶段 4 Dynamic Table 预留的增量变更源） | P1（对用户不可见，但 M4 验收需要） | M4 | MVP §5.6 |
@@ -466,7 +466,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | M2 SQL 与查询（内存） | 基于 `MemEngine` 的 `.slt` 覆盖 DDL、INSERT；TPC-H 22 条查询在运行时获取或生成、不入库；大小写规则用例通过；不支持的 DDL 返回清晰的 `Unsupported`；对 Unique/主键表定义与写入明确报错，不能静默当 Duplicate，不得写出生产行存（R0-30） | TPC-H 派生 22/22 结果正确；性能：仅记录，阈值待性能基准工程师确定 |
 | M3 MetaStore 持久化 | 重启后元数据完整；`MetaStore` 一致性套件在内存和 redb 上都通过；并发 CAS 测试通过 | 提交吞吐：待性能基准工程师确定 |
 | M4 列存表格式 v0 + 存储后端 | 存储一致性套件（含故障注入）通过；M2 全部 `.slt` 在列存上通过；TPC-H 派生 SF1 结果正确；MinIO 兼容测试通过；`EXPLAIN` 能看到文件级裁剪 | SF1 22/22 正确；性能门槛待性能基准工程师确定 |
-| M5 MySQL 协议 v1 | CLI 8.x、Connector/J 8.x/9.x、PyMySQL 的探测语句全部成功（M5 / P9 总验收门禁；单个协议 PR 以单元测试和 `mysql_async` 集成为准出）；经协议跑的 `.slt` 全部通过；MySQL 9.x CLI 实测结论记入 MVP 待决策 P5（必须实测，不得预写结论） | **1000 个空闲连接时 RSS < 200MB**（不扣基线；正式机型签收，E0 非正式机型不能代替；硬门禁不阻塞 P4–P8 合入）；协议开销门槛待性能基准工程师确定 |
+| M5 MySQL 协议 v1 | CLI 8.x、Connector/J 8.x/9.x、PyMySQL、mysqlclient-python 的探测语句全部成功（M5 / P9 总验收门禁；单个协议 PR 以单元测试和 `mysql_async` 集成为准出）；经协议跑的 `.slt` 全部通过；MySQL 9.x CLI 实测结论记入 MVP 待决策 P5（必须实测，不得预写结论） | **1000 个空闲连接时 RSS < 200MB**（不扣基线；正式机型签收，E0 非正式机型不能代替；硬门禁不阻塞 P4–P8 合入）；协议开销门槛待性能基准工程师确定 |
 | M6 导入 | curl 示例可用；label 重复时返回 `Label Already Exists`；可导入 TPC-H 派生 SF10 | **导入 10GB CSV 时 RSS 不随文件大小线性增长**（MVP）；导入吞吐、峰值内存、存储占用门槛待性能基准工程师确定 |
 | M7 兼容性补齐 | Go 驱动（默认配置）和 DBeaver 可用；JDBC 在 `useServerPrepStmts=true` 下测试通过 | 相对 M6 的性能回退门槛待性能基准工程师确定 |
 | M8 基准与发布 | TPC-H 派生 SF10、SSB SF10、ClickBench 43 条结果正确并产出基线；部署文档、v0.1.0 发布说明完成 | **性能回归任务连续 7 天稳定**（MVP）；相对 Doris / StarRocks 的性能目标待性能基准工程师确定 |

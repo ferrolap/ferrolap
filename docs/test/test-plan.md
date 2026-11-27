@@ -223,22 +223,22 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 #### 2.10.1 MySQL 协议：客户端与驱动
 
-| 客户端 / 驱动 | 版本（**P9 前冻结**具体 patch；本次不编造数字） | 关键模式 | 里程碑 | PR | 每日 | 验收口径 |
+| 客户端 / 驱动 | 版本（CLI 8.4 LTS / 9.x、Connector/J 8.x / 9.x、PyMySQL、mysqlclient-python 的精确 patch 由测试经理 **P9 前冻结**，本次不编造数字；未列入该范围的驱动不因此改冻结时点） | 关键模式 | 里程碑 | PR | 每日 | 验收口径 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `mysql` CLI | **8.4 LTS**（Q-T07，已纳入） | 交互 + `-e` 批量 | M5 | ✅ | ✅ | 探测语句 100% 成功；`.slt` 经协议 100% 通过 |
+| `mysql` CLI | **8.4 LTS**（Q-T07，已纳入） | 交互 + `-e` 批量 | M5 | — | ✅ | 探测语句 100% 成功；`.slt` 经协议 100% 通过（M5 / P9 总验收；不作为单个协议 PR 合入门禁） |
 | `mysql` CLI | 8.x 其他小版本（如需对照） | 同上 | M5 | — | ◐ | 与 8.4 LTS 差异记入兼容性清单 |
 | `mysql` CLI | 9.x | 同上 | M5 | — | ◐ | 必须实测，不得预写结论；结论记入 P5。若失败需要提前做 `caching_sha2_password`，须先单独授权，未授权前不得实现、不得打开 `tls`（MVP v5 §6.2） |
-| Connector/J | 8.x | `sslMode=DISABLED`，默认客户端拼参 | M5 | ✅ | ✅ | 探测语句 100% 成功 |
+| Connector/J | 8.x | `sslMode=DISABLED`，默认客户端拼参 | M5 | — | ✅ | 探测语句 100% 成功（M5 / P9 总验收；不作为单个协议 PR 合入门禁） |
 | Connector/J | 9.x | 同上 | M5 | — | ✅ | 同上 |
 | Connector/J | 8.x / 9.x | `useServerPrepStmts=true` | M7 | — | ✅ | 预处理语句用例 100% 通过 |
 | PyMySQL | P9 前冻结精确版本 | 文本协议 | M5 | — | ✅ | 探测语句 100% 成功（M5 / P9 总验收；不绑在某一个协议 PR 上） |
 | mysqlclient（mysqlclient-python） | P9 前冻结精确版本 | libmysqlclient 文本 / 本地协议 | M5 | — | ✅ | 探测语句 100% 成功（Q-T07，已纳入；同上，总验收门禁） |
-| Go `go-sql-driver/mysql` | P9 前冻结精确版本 | 默认配置（服务端预处理） | M7 | — | ✅ | 默认配置下用例 100% 通过 |
+| Go `go-sql-driver/mysql` | M5 前冻结 | 默认配置（服务端预处理） | M7 | — | ✅ | 默认配置下用例 100% 通过 |
 | Go `go-sql-driver/mysql` | 同上 | `interpolateParams=true` | M5（◐）/ M7 | — | ◐ | M5 期间可用于提前验证文本路径 |
 | DBeaver / BI | 探测语句回放（不驱动 GUI） | `SHOW VARIABLES LIKE`、`SHOW FULL COLUMNS`、`SHOW WARNINGS`、`CONNECTION_ID()`、`information_schema.*` | M7 | — | ✅ | 回放 100% 成功；GUI 手工冒烟 1 次/里程碑 |
 | `mysql_async` 0.37.1 | 已 pin 的测试依赖（P4 集成测试授权提前引用，将进入 `Cargo.lock`；不是新选 crate） | `.slt` 协议跑法；单个协议 PR 的集成准出 | M5 | ✅ | ✅ | 清单落地前，协议 PR 以此与单元测试为准出 |
 
-具体 patch 版本尚未冻结，本次不编造数字。测试经理在 **P9 前**把 CLI 8.4 LTS、CLI 9.x、Connector/J 8.x 与 9.x、PyMySQL、mysqlclient-python 的精确版本写入 `benchmarks/versions.toml` 或 `tests/clients/versions.md`。测试环境默认 E0 本地 + 本地 E3 公共镜像；不得为此打开会花钱的托管 CI / 云主机。上表「PR」列的客户端探测 100% 成功是 M5 / P9 总验收口径，不是某一个协议 PR 的合入门禁。
+具体 patch 版本尚未冻结，本次不编造数字。测试经理在 **P9 前**把 CLI 8.4 LTS、CLI 9.x、Connector/J 8.x 与 9.x、PyMySQL、mysqlclient-python 的精确版本写入 `benchmarks/versions.toml` 或 `tests/clients/versions.md`。测试环境默认 E0 本地 + 本地 E3 公共镜像；不得为此打开会花钱的托管 CI / 云主机。上表「PR」列只表示单个协议 PR 的合入门禁：清单落地前，协议 PR 只以单元测试和 `mysql_async` 集成为准出。真实 CLI / JDBC / PyMySQL / mysqlclient 探测 100% 成功是 M5 / P9 总验收门禁，不绑在某一个协议 PR 上，故这些行的「PR」列为 —。
 
 #### 2.10.2 MySQL 协议：命令、认证与会话
 
@@ -722,7 +722,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | `ci-unit` | 每个 PR（Linux） | `cargo nextest run --workspace` | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
 | `ci-slt` | 每个 PR（Linux） | 仓库内 `.slt` × {进程内, MySQL 协议（M5 起）}；上游子集；TPC-H 派生 SF0.01（M2 起） | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
 | `ci-storage-small` | 每个 PR（Linux） | 存储一致性 + 故障注入小规模（MemEngine / memory / local）；含 Manifest 合并 / 元数据缓存的小规模用例（M4 起） | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
-| `ci-clients-smoke` | 每个 PR（Linux，M5 起） | CLI 8.4 LTS + Connector/J 冒烟 | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
+| `ci-clients-smoke` | 规划可在 M5 起于 E0 跑（Linux） | CLI 8.4 LTS + Connector/J 冒烟 | —（不作为单个协议 PR 合入门禁；真实客户端探测 100% 是 M5 / P9 总验收） | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用**；不得为此打开会花钱的托管 CI |
 | `ci-load-smoke` | 每个 PR（Linux，M6 起） | Stream Load 功能用例（非 10GB） | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
 | `bench-smoke` | 见基准方案 §7.1（Linux） | TPC-H / ClickBench / load 冒烟 | M4 起 ✅（D8 阈值） | 基准 | 当前在 E0 / 已有机器上按基准方案能跑的范围执行；**托管 runner 批准前禁用** |
 | `ci-config-guard` | 每个 PR（Linux） | 配置校验与（M5 起）拒绝启动：`[postgres] enabled=true`、任一账户空密码且非回环、宽限期检查 | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
