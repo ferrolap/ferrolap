@@ -5,7 +5,7 @@
 > **许可证**：Apache-2.0
 > **作者角色**：分布式与元数据（元数据 owner）
 > **本版依据**：
-> - 仓库 `main` @ **`4a2d2bb`**（PR [#1](https://github.com/ferrolap/ferrolap/pull/1) 已合并）上的当时文本：`docs/architecture/olap-architecture-comparison.md`（下称“对比文档”）、`docs/design/phase1-standalone-mvp.md` v2
+> - 仓库 `main` @ **`4a2d2bb`**（PR [#1](https://github.com/ferrolap/ferrolap/pull/1) 已合并）上的当时文本：`docs/architecture/architecture-decisions.md`（下称“架构决策文档”）、`docs/design/phase1-standalone-mvp.md` v2
 > - MVP 总体设计（草案 **v5**，下称“MVP v5”）：`docs/design/phase1-standalone-mvp.md`。正文部分章节号仍沿用 v3 起已稳定的编号
 > - 《存储层详细设计》草案 **r3.16**：`docs/design/storage-layer.md`。本版回写 PR #65 的 C1（`BUCKET_SCHEME_V1`，见 S13 / QE-2）。正文中未改动章节的出处仍可能写作「存储 r3.15 §x」，章节号与 r3.16 相同
 > - 架构师对 r2.1 的评审（`docs/design/reviews/distributed-metadata-design-review.md`）及对 r2.3 的书面复审（`docs/design/reviews/distributed-metadata-design-review-r2.3.md`）：第 1 项（基线与 HSAP）已在 r2.3 写入；第 2、3 项（`data_epoch` 冲突、MD12 宽限期公式）已在 r2.4 改正，本版按复审用语写清并改引存储 r3.15
@@ -63,14 +63,14 @@
 
 | # | 方向 | 出处 | 本文落点 |
 | --- | --- | --- | --- |
-| F1 | 存储对象存储优先；**分布式阶段直接采用共享数据（shared-data），多节点部署必须配置对象存储**，“多副本”只指元数据副本 | 对比文档决策 3；项目经理答复 MD1 | 计算节点无状态（§4）；不做数据副本放置、迁移、修复（§5.1） |
+| F1 | 存储对象存储优先；**分布式阶段直接采用共享数据（shared-data），多节点部署必须配置对象存储**，“多副本”只指元数据副本 | 架构决策文档决策 3；项目经理答复 MD1 | 计算节点无状态（§4）；不做数据副本放置、迁移、修复（§5.1） |
 | F2 | 元数据层次 Snapshot → Manifest → Segment；**提交点是 MetaStore 中以 `Expect` 前置条件更新表头** | MVP v5 §5.2、§5.4；存储 r3.15 §5.5 | §3、§7 |
 | F3 | MVP 单机用 redb 存少量可变状态（catalog、表头、ID、label、事务记录） | MVP v5 §5.5 | §1.5 |
-| F4 | 分布式共识用 openraft，阶段 1 起；版本 0.10.x | 对比文档决策 4；术语表“元数据节点”；MD3 | §2 |
-| F5 | databend-meta 只参考、不依赖；Databend `ee` 目录（Elastic-2.0）不参考 | 对比文档决策 4 | 借鉴其 KV / Txn / Watch / TTL 语义，不引用其 crate |
-| F6 | 三层隔离：调度组（阶段 1；MVP 只有 `default` / `background`）、资源组（阶段 3，参考 StarRocks Resource Group）、计算组（阶段 3） | 术语表 | §4.5 |
+| F4 | 分布式共识用 openraft，阶段 1 起；版本 0.10.x | 架构决策文档决策 4；术语表“元数据节点”；MD3 | §2 |
+| F5 | 不依赖其他数据库项目的元数据服务 crate；不参考 Elastic-2.0 许可的代码 | 架构决策 决策 4 | KV / Txn / Watch / TTL 语义自行实现 |
+| F6 | 三层隔离：调度组（阶段 1；MVP 只有 `default` / `background`）、资源组（阶段 3）、计算组（阶段 3） | 术语表 | §4.5 |
 | F7 | 存储访问库 object_store 0.13 | 存储 r3.15 §4 | 本文不直接依赖对象存储库，只经存储层接口 |
-| F8 | 跨节点 Exchange 用 Arrow Flight（阶段 1） | 对比文档路线图 | §6 只定义调度与 Shuffle 的边界接口 |
+| F8 | 跨节点 Exchange 用 Arrow Flight（阶段 1） | 架构决策文档路线图 | §6 只定义调度与 Shuffle 的边界接口 |
 | F9 | **分布式在阶段 1 交付；D3（openraft 元数据服务）可在 MVP 后期提前开工；不追加人力** | 项目经理答复 MD16 | §9 |
 | F10 | **HSAP（含行存点查）必须做。** `keys_type` / `primary_key` / `orientation` / `clustering_key` 在 M1 内存可读写，M3 使用 redb 验收重启后可读回。阶段 1 按行存点查交付生产 Unique/PK 表（默认 `orientation=row`），并交付按 PK 的 UPSERT / UPDATE / DELETE；Unique 冲突在同一 `write_batch` 检测，错误码 `1062` / `23000`。索引根挂在 Snapshot 上，`TableHead` 不加索引指针。点查提交后 read-your-writes，默认仍为 SI。`hybrid` 为阶段 2 必达且须显式声明。`UNIQUE KEY` 与 `PRIMARY KEY` 共用同一套主键实现，catalog 保留 `keys_type`。TxnManager 仍在 `ferrolap-catalog` | 项目经理 2026-11-13 排期与拍板（MD18）；存储 r3.15 / Q13（MD19） | §3.1、§3.10、§7.7、§9 D8 |
 
@@ -78,18 +78,18 @@
 
 | 术语 | 本文用法 |
 | --- | --- |
-| **元数据节点（Metadata Node）** | 负责协议接入、解析、优化、调度、提交和元数据；阶段 1 起其中 3 或 5 个运行 openraft 元数据服务（voter），其余可作 learner。对照 Doris / StarRocks 的 FE 只出现在对比列 |
+| **元数据节点（Metadata Node）** | 负责协议接入、解析、优化、调度、提交和元数据；阶段 1 起其中 3 或 5 个运行 openraft 元数据服务（voter），其余可作 learner |
 | **计算节点（Compute Node）** | 执行查询片段、写数据文件、持有本地缓存的无状态节点（对照 BE / CN 只出现在对比列） |
 | **MetaStore** | 元数据 KV 抽象：`get` / `list` / `next_id` + 带 `Expect` 前置条件的 `write_batch`（术语表；MVP v5 §5.5）。CAS 就是批次中的 `Expect`。本文**不用** “MetaService” 指代自有组件 |
 | **表头（table head）** | 每张表在 MetaStore 中唯一的高频可变值 `TableHead`（三个状态字段 `{version, snapshot_path, data_epoch}` 加编码版本 `format_version`，共 4 个字段；存储 r3.15 §3.3；S2 已对齐） |
-| **Snapshot / Manifest / Segment** | 存储 r3.15 §2.1：Snapshot 是某版本的清单根（含全部 Manifest 引用）；Manifest 是一次提交新增的数据文件清单与统计；Segment 是数据文件。Databend Fuse 的 “Segment” 对应 Ferrolap 的 Manifest |
+| **Snapshot / Manifest / Segment** | 存储 r3.15 §2.1：Snapshot 是某版本的清单根（含全部 Manifest 引用）；Manifest 是一次提交新增的数据文件清单与统计；Segment 是数据文件。文件清单一层称 Manifest，不称 Segment |
 | **bucket（分桶）** | 分布单元；每个 Segment 只属于一个 bucket（`DataFileEntry.bucket_id`）。“Tablet” 只作内部逻辑视图 =“某个 bucket 在当前 Snapshot 中的全部 Segment”，不对用户暴露；不使用 “Shard” 作产品术语 |
 | **调度组 / 资源组 / 计算组** | Scheduling Group / Resource Group / Compute Group（术语表）。不使用 “warehouse”“Workload Group” |
 | **服务端攒批** | 服务端把多个小写入合并成一次提交（术语表），不称“组提交 / Group Commit” |
 | **DelVector** | 删除向量的显示名；代码字段仍为 `deletion_vector`（存储 r3.15 §5.3） |
 | **Revision** | MetaStore 全局单调递增的写序号；每个成功的写批次一个 |
 | **TxnManager** | 事务与 label 的管理组件，**归 `ferrolap-catalog`，由元数据工程师负责**（已确认，§3.6）。行存维护事务同样走它（§3.10.3） |
-| **阶段 / 里程碑** | “阶段 0~4”指对比文档路线图；“M0~M9”指 MVP 里程碑；本文里程碑记为 **D0~D8**（§9；D8 为阶段 1 的生产 Unique/PK、按 PK 的 DML 与 HSAP 提交点；D7 为阶段 2 的混存与可选可串行化） |
+| **阶段 / 里程碑** | “阶段 0~4”指架构决策文档路线图；“M0~M9”指 MVP 里程碑；本文里程碑记为 **D0~D8**（§9；D8 为阶段 1 的生产 Unique/PK、按 PK 的 DML 与 HSAP 提交点；D7 为阶段 2 的混存与可选可串行化） |
 
 ### 0.3 总体结构
 
@@ -126,7 +126,7 @@
 
 1. **一个 trait，两种实现，同一套语义**：单机 redb（MVP M3）与集群 openraft（阶段 1）对上层透明，换实现时上层代码不改（MVP v5 §1 原则 4）。
 2. **只存少量可变状态**：catalog、表头、ID 分配器、label、事务记录、导入进度与去重记录、节点注册与租约、计算组 / 资源组配置。Snapshot、Manifest、Segment 都在对象存储。容量预期 MB 到百 MB 级，不随数据量增长。
-3. **接口以 MVP v5 §5.5 / 存储 r3.15 §3.6 为准**：`get` / `list` / `next_id` + 一个带 `Expect` 前置条件的 `write_batch`。租约、watch、多键一致读已在 trait 中：内存实现与 M3 单机 redb 都提供进程内语义，通过同一套件（决策记录 2026-11-27）；节点注册、catalog 缓存、快照钉住等产品用法仍按 D4 / 阶段 1。之后只做**向后兼容的增加**，不改 MVP 已有签名。语义参考 etcd v3 与 databend-meta（`TxnRequest { condition, if_then, else_then }`、`WatchRequest`、值上的 `expire_at`，见其 `meta.proto`，只参考不依赖）。
+3. **接口以 MVP v5 §5.5 / 存储 r3.15 §3.6 为准**：`get` / `list` / `next_id` + 一个带 `Expect` 前置条件的 `write_batch`。租约、watch、多键一致读已在 trait 中：内存实现与 M3 单机 redb 都提供进程内语义，通过同一套件（决策记录 2026-11-27）；节点注册、catalog 缓存、快照钉住等产品用法仍按 D4 / 阶段 1。之后只做**向后兼容的增加**，不改 MVP 已有签名。语义参考 etcd v3（`TxnRequest { condition, if_then, else_then }`、`WatchRequest`、值上的 `expire_at`，见其 `meta.proto`，只参考不依赖）。
 
 ### 1.2 数据模型
 
@@ -338,9 +338,8 @@ pub enum MetaError {
 | 默认配置 | `election_timeout_min = 150ms`、`heartbeat_interval = 50ms`、`snapshot_policy = LogsSinceLast(5000)`、`max_in_snapshot_log_to_keep = 1000`；leader lease 取 `election_timeout_max` |
 | **日志项 / 复制大小**（M6 依据） | `Config` 里**只有按条数的限制，没有按字节的限制**：`max_payload_entries` 默认 **300**（“每次复制请求最多携带的日志条数”）、`max_append_entries` 默认 **4096**（每次日志存储 append I/O 的条数）、`snapshot_max_chunk_size` 默认 3 MiB（仅 legacy 分块快照）。升级指南：**`RPCError::PayloadTooLarge` 及其自动重试已在 0.10 删除**，“Limit the payload with `Config::max_payload_entries`, and split or resend an oversized request in the network implementation”。`AppendEntriesResponse::PartialSuccess(log_id)` 允许网络层只发送一部分条目并报告已匹配到的位置 |
 | 现成存储 | `openraft-rocksstore` / `openraft-sledstore` 未为 0.10 发布（最后版本 0.9.21） |
-| Databend 自身 | databend-meta 的 `Cargo.toml` 仍钉在 `openraft = "=0.10.0-alpha.29"` |
 
-**版本策略（已决 MD3）**：采用 0.10.x；D3 开工前复核补丁版本、变更日志与 databend-meta 升级情况后再钉精确版本（`=0.10.x`）。风险控制：只在 `ferrolap-meta-raft` 内依赖 openraft，对外只暴露 `MetaStore`；对日志存储运行 `openraft::testing::log::Suite`；用确定性模拟运行时与故障注入跑 `MetaStore` 一致性套件。
+**版本策略（已决 MD3）**：采用 0.10.x；D3 开工前复核补丁版本与变更日志后再钉精确版本（`=0.10.x`）。风险控制：只在 `ferrolap-meta-raft` 内依赖 openraft，对外只暴露 `MetaStore`；对日志存储运行 `openraft::testing::log::Suite`；用确定性模拟运行时与故障注入跑 `MetaStore` 一致性套件。
 
 ### 2.2 TypeConfig 与命令
 
@@ -380,14 +379,14 @@ pub enum MetaCommandBody {
 
 ### 2.4 日志存储（已决 MD4：redb）
 
-- 独立文件 `raft-log.redb`：日志条目按 index 存表；vote、committed 存元信息表；`append` 写事务 `Immediate` 后调用 `IOFlushed`。放在 `RaftLogStore` 抽象后，压测不达标时再评估 `raft-log` 0.4.6（databendlabs，MIT OR Apache-2.0）。
+- 独立文件 `raft-log.redb`：日志条目按 index 存表；vote、committed 存元信息表；`append` 写事务 `Immediate` 后调用 `IOFlushed`。放在 `RaftLogStore` 抽象后，压测不达标时再评估 `raft-log` 0.4.6（MIT OR Apache-2.0）。
 - redb 4.5.0 单个值上限为 3 GiB（源码 `MAX_VALUE_LENGTH = 3 * 1024 * 1024 * 1024`），远大于 §1.7 的批次上限，日志存储不是约束因素。
 - 快照建好后 `purge` 早于快照的日志，保留 `max_in_snapshot_log_to_keep` 条。
 
 ### 2.5 快照、成员变更
 
 - **快照**：开一个 redb 读事务，把全部 KV、租约、`sys` 连同 `last_applied`、`last_membership` 流式写到本地快照文件（带格式版本与校验和）。`SnapshotData` = 快照文件句柄；发送用 `RaftNetworkV2::full_snapshot`，网络层以 gRPC 流分块（每块 ≤ 3 MiB，低于 tonic 默认 4 MiB 接收上限）；接收方校验后新建 redb 文件导入、原子替换、重建 watch 缓冲（订阅者收到 `Compacted`）。快照策略沿用 `LogsSinceLast(5000)`，待压测调整。
-- **成员**：集群用 1 或 3 个 voter 初始化，生产推荐 3 或 5 个 voter 跨可用区。加节点 = `add_learner(blocking)` 追上日志 → `change_membership` 提升；所有成员变更带 `Precondition::LastMembershipLogId`。learner 对应 Doris / StarRocks 的 Observer，可服务 `Local` 读与 watch。管理命令 `ferrolapd admin meta {status|add-learner|promote|remove|transfer-leader|snapshot}`，SQL `SHOW META NODES`。
+- **成员**：集群用 1 或 3 个 voter 初始化，生产推荐 3 或 5 个 voter 跨可用区。加节点 = `add_learner(blocking)` 追上日志 → `change_membership` 提升；所有成员变更带 `Precondition::LastMembershipLogId`。learner 作只读副本，可服务 `Local` 读与 watch。管理命令 `ferrolapd admin meta {status|add-learner|promote|remove|transfer-leader|snapshot}`，SQL `SHOW META NODES`。
 
 ### 2.6 读一致性（已决 MD6）
 
@@ -405,13 +404,13 @@ pub enum MetaCommandBody {
 
 ### 2.7 租约与 TTL 的确定性
 
-- 状态机**不读本地时钟**，以“已应用的最大 `time_ms`”作为逻辑当前时间判断租约过期，所有副本结论相同（G8）。databend-meta 的日志条目同样带 `time_ms`、值带 `expire_at`。
+- 状态机**不读本地时钟**，以“已应用的最大 `time_ms`”作为逻辑当前时间判断租约过期，所有副本结论相同（G8）。日志条目带 `time_ms`、值带 `expire_at`。
 - leader 周期性（初始值每秒，待验证）提议 `ExpireLeases`；读路径对“逻辑上已过期、尚未清理”的 key 视为不存在。
 - **label / 事务记录的保留期不使用租约**（§3.7：有 label 为 3 天，无 label 为 1 小时；3 天不是超时上限）：那是业务保留期，用过期索引 + 清理任务实现，避免为每个 label 建租约。
 
 ### 2.8 服务接口与客户端路由
 
-- **两个 gRPC 服务**（tonic 0.14.x，MIT）：`RaftService`（节点间：append / vote / pre_vote / snapshot / transfer_leader）与 **`KvApi`**（客户端：`WriteBatch`、`Get`、`GetMany`、`List`（流式）、`NextId`、`Watch`（流式）、`Lease*`、`MemberList`、`ClusterStatus`）。服务名不使用 “MetaService”（术语表）；databend-meta 的两服务划分可作接口粒度参考。
+- **两个 gRPC 服务**（tonic 0.14.x，MIT）：`RaftService`（节点间：append / vote / pre_vote / snapshot / transfer_leader）与 **`KvApi`**（客户端：`WriteBatch`、`Get`、`GetMany`、`List`（流式）、`NextId`、`Watch`（流式）、`Lease*`、`MemberList`、`ClusterStatus`）。服务名不使用 “MetaService”（术语表）。
 - **`MetaClient`**（实现 `MetaStore`，供元数据节点与计算节点使用）：缓存 leader；写与 `Linearizable` / `LeaseRead` 读发给 leader，收到 `ForwardToLeader` 时更新并重发；`Local` 读与 watch 发给就近副本；超时、连接失败按指数退避重试。**写请求重试安全性由 G9 的“自证前置条件”保证**，`LogEntryDiscarded` 映射为 `OutcomeUnknown`。
 - 内嵌模式：本节点是 voter 且为 leader 时，`MetaClient` 走进程内通道。
 - 安全：阶段 1 支持节点间 mTLS 与集群 ID 校验。
@@ -548,14 +547,14 @@ Iceberg 规范同样说明重试时只需重写清单根，manifest 写一次即
 
 注：
 1. **已决（P-c）**：TRUNCATE / 整表 OVERWRITE 推进 `data_epoch + 1`，**不得**走「先覆盖、后追加」。须区分两类 APPEND：（a）**TRUNCATE / OVERWRITE 之前就开始的进行中事务**：提交时若 `expected_data_epoch` 与当前表头不一致，必须返回 `Conflict`（`1105` / `HY000`），**不重试、不得 rebase**，以免把行写回已清空或已覆盖的表；（b）**上述操作已提交之后新开始的追加**：会带上新的 `data_epoch` 与 `base_version`，与当前表头一致，按普通 APPEND 绑定当时的 Snapshot，不落入「进行中事务跟在 OVERWRITE 后 rebase」这一格。仅当 `expected_data_epoch` 与当前表头一致时，才允许重新绑定最新 Snapshot。
-2. “兼容”指 T 的写入 schema 可无损映射到新 schema（例如只新增了可空列），否则报元数据已变更，由客户端重试（Delta Lake 的 `MetadataChangedException` 同类）。
+2. “兼容”指 T 的写入 schema 可无损映射到新 schema（例如只新增了可空列），否则报元数据已变更，由客户端重试。
 3. **已决 MD9**：OVERWRITE 遇到目标范围内的并发追加时失败，由用户重试，不静默覆盖并发数据。
 4. COMPACTION 不改数据，OVERWRITE 删除整个范围时连同合并产物一起删除即可。
 5. 与存储 r3.15 §5.5 第 3 步“remove 中的 Manifest 必须全部仍在 v 的列表中”一致；与 Iceberg 规范“a change that rewrites files can be applied to a new table snapshot if all of the rewritten files are still in the table”一致。放弃代价低，不重试。
-6. Delta Lake 冲突表把 INSERT 与 UPDATE / DELETE / MERGE 标为 “Can conflict”，取决于是否作用于同一组文件。
+6. INSERT 与 UPDATE / DELETE / MERGE 是否冲突，取决于是否作用于同一组文件。
 7. 阶段 1 按 PK 的 UPSERT / UPDATE / DELETE 走行存可见性（同一 Snapshot 内同一主键的最新记录胜出，见存储 r3.15 §6.7.4），唯一性在与表头同一 `write_batch` 检测。撞键返回 Unique 冲突（`1062` / `23000`），**不**映射为通用 `Conflict`（`1105` / `HY000`）。`data_epoch` 变化仍走通用 Conflict，且不重试。
 
-**提交热点与服务端攒批**：同一张表的高频小写入会在表头上互相冲突重试。缓解：分布式下同一张表的提交路由到固定的元数据节点（按 `table_id` 对存活元数据节点做一致性哈希），由它排队，把同一时刻的多个 APPEND 合成一个 Snapshot、一次提交（服务端攒批，阶段 1，对比文档第 7 节）。路由只是性能优化，失效时多个提交者并存，正确性由 `Expect` 保证。
+**提交热点与服务端攒批**：同一张表的高频小写入会在表头上互相冲突重试。缓解：分布式下同一张表的提交路由到固定的元数据节点（按 `table_id` 对存活元数据节点做一致性哈希），由它排队，把同一时刻的多个 APPEND 合成一个 Snapshot、一次提交（服务端攒批，阶段 1，架构决策文档第 7 节）。路由只是性能优化，失效时多个提交者并存，正确性由 `Expect` 保证。
 
 ### 3.4 分区级冲突检测（MD7 的细节；待与存储共同确认）
 
@@ -753,7 +752,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 
 - **由元数据清理，不由接入层清理，不用 KV TTL**。原因：清理必须与 label 复用、DROP 级联、GC 安全点使用同一套条件写规则；为每个 label 建租约会让租约数量随导入次数增长。由 `TxnManager::reap_expired` 执行。
 - **保留期**（事务进入终态时在同一批次写 `x/exp/{finish_ms + keep}/{txn_id}`）：
-  - **有 label** 的事务：默认 **3 天**（MVP v2 §7.2 已定，与 Doris `label_keep_max_second` 默认值一致），可配置。ABORTED 的 label 立即可复用，记录同样保留 3 天供 `SHOW LOAD` 查询。
+  - **有 label** 的事务：默认 **3 天**（MVP v2 §7.2 已定），可配置。ABORTED 的 label 立即可复用，记录同样保留 3 天供 `SHOW LOAD` 查询。
   - **无 label** 的事务（INSERT、Compaction、Manifest 合并等维护任务）：终态建议保留 **1 小时**，便于 `SHOW` 排查（存储 r3.15 §5.8 的建议，本文采纳）。
 - **清理任务**：按 `x/exp/` 的 key 顺序扫描 `expire_ms < now` 的项，每批操作数 ≤ 1024（与 `meta_batch_max_ops` 一致；建议每批最多 200 个事务）：删除 `x/txn/{id}`、`x/exp/..`；若 `x/lbl/{db}/{label}` 仍指向该事务，加 `Expect(x/lbl == 原始字节)` 后删除，否则不动 label。批次 `Conflict`（并发复用 label）时重读后重做该批。`l/copyexp/` 按同样方式清理 COPY 去重记录，保留期由接入层定义。
 - **对提交延迟的影响**：清理批次与提交共用 redb 单写者 / Raft 日志，所以限速：每批之间至少间隔 100 ms，单轮最多 5 秒（初始值，待 D1 压测）；运行在 `background` 调度组。即使每天 100 万次导入，每秒平均只需清理约 12 个事务（简单换算，非实测），远低于限速上限。
@@ -841,7 +840,7 @@ GC 由存储层执行（存储 r3.15 §5.7、§5.8），元数据提供“哪些
 | `keys_type` | 用户写下的表模型（`DUP_KEYS` / `UNIQUE_KEYS` / `PRIMARY_KEYS`，名称以术语表 / 存储 `KeysType` 为准） | 按建表语法**原样保留**，供 `SHOW CREATE TABLE` 还原。不得把 `UNIQUE_KEYS` 改写成 `PRIMARY_KEYS` 再写入 catalog |
 | `primary_key` | 主键或 Unique 列的有序列表，可为空 | `CREATE TABLE` 解析后写入。Duplicate 表为空列表。`UNIQUE KEY (cols)` 的列就是表的键，写入同一字段 |
 | `orientation` | `column` / `row` / `hybrid` | 系统默认 `column`（Duplicate 列存）。语句带 `PRIMARY KEY` 或 `UNIQUE KEY` 且未声明 orientation 时，写入 `row`。合法值都写入 catalog |
-| `clustering_key` | 聚簇 / 排序列的有序列表；**TableMeta 的正式字段** | 列存下与排序键同一来源、只存一份：建表语法中的 `ORDER BY` / 排序键写入同一个 `clustering_key`，读路径与写入切分都读它，禁止再单独维护一套会互相漂移的 `sort_key`。M2 不引入 StarRocks 的 `ORDER BY` 排序键语法；引入前不适用两者同时出现时必须一致的检查。建表未指定时，按现有 MVP 规则推导后写入同一字段 |
+| `clustering_key` | 聚簇 / 排序列的有序列表；**TableMeta 的正式字段** | 列存下与排序键同一来源、只存一份：建表语法中的 `ORDER BY` / 排序键写入同一个 `clustering_key`，读路径与写入切分都读它，禁止再单独维护一套会互相漂移的 `sort_key`。M2 不引入 `ORDER BY` 排序键语法；引入前不适用两者同时出现时必须一致的检查。建表未指定时，按现有 MVP 规则推导后写入同一字段 |
 
 - **对外能力**：阶段 0 只提供 Duplicate + `orientation = column` 的可写可查表（与 MVP 一致）。若语句带了 `UNIQUE KEY` / `PRIMARY KEY`，或 `orientation` 为 `row`，**字段照常写入 catalog**，写入与查询返回 `Unsupported`（计划阶段为阶段 1）。若 `orientation` 为 `hybrid`，字段同样写入 catalog，写入与查询返回 `Unsupported`（计划阶段为阶段 2）。不得把尚未实现的 PK / Unique 表静默当成 Duplicate 追加。
 - 阶段 1 不支持 MySQL 式二级 UNIQUE、一张表多个 UNIQUE 索引：DDL 明确返回 `Unsupported`。不做 `REPLACE` / `REPLACE_IF_NOT_NULL` 等聚合列语义，只做全行 UPSERT。
@@ -901,10 +900,10 @@ GC 由存储层执行（存储 r3.15 §5.7、§5.8），元数据提供“哪些
 
 同一二进制 `ferrolapd` 按配置启动角色，默认同进程（术语表：元数据节点 / 计算节点）。
 
-| 角色 | 职责 | 状态 | 对照（仅对比列） |
+| 角色 | 职责 | 状态 | 对照 |
 | --- | --- | --- | --- |
 | **元数据节点（Metadata Node）** | 协议接入、会话、解析、优化、调度、提交、catalog 缓存、TxnManager、后台任务（GC 调度、janitor、Compaction 调度）；其中 3 或 5 个运行 openraft 元数据服务（voter），其余可作 learner | 有状态部分只在运行 raft 的节点上（日志 + 状态机）；协议 / 调度部分无状态 | FE |
-| **计算节点（Compute Node）** | 执行片段、Exchange、写 Segment 与 Manifest、本地缓存（foyer，阶段 3） | 无状态（缓存可丢） | StarRocks CN、Databend query、Snowflake worker |
+| **计算节点（Compute Node）** | 执行片段、Exchange、写 Segment 与 Manifest、本地缓存（foyer，阶段 3） | 无状态（缓存可丢） | BE / CN |
 
 部署形态：
 - 单机（MVP）：两种角色同进程，MetaStore 用 redb（无 raft）。
@@ -949,7 +948,7 @@ pub struct NodeInfo {
 
 ### 4.4 弹性扩缩
 
-- **扩容**：新节点注册即进入哈希环。文件 / bucket 到节点的分配用一致性哈希，节点变化时**惰性迁移**：不预热、不搬数据，部分 bucket 的读落到新节点，新节点按需从对象存储拉取并缓存（对比文档第 12 节）。StarRocks 文档说明存算分离下 CN 增删无需数据重平衡。
+- **扩容**：新节点注册即进入哈希环。文件 / bucket 到节点的分配用一致性哈希，节点变化时**惰性迁移**：不预热、不搬数据，部分 bucket 的读落到新节点，新节点按需从对象存储拉取并缓存（架构决策文档第 12 节）。存算分离下计算节点增删无需数据重平衡。
 - **缩容**：Draining → 片段排空 → 离开。
 - **自动扩缩（阶段 3，已决 MD15）**：只提供计算组级排队长度、CPU 利用率、缓存命中率等指标（`/metrics`、`information_schema.compute_groups`）和可选的扩缩建议接口，供 Kubernetes Operator / HPA 执行。内置“排队触发启动新集群”放在阶段 3 之后视需求。
 
@@ -961,7 +960,7 @@ pub struct NodeInfo {
 | **资源组（Resource Group）** | 阶段 3 | 进程内配额与准入（下表） |
 | **计算组（Compute Group）** | 阶段 3 | 进程间隔离的一组计算节点；会话 `SET compute_group = 'xxx'`；一个查询只在一个计算组内执行。所有计算组共享同一份元数据与对象存储数据，写入可来自任意计算组，提交仍走同一 MetaStore。单机与小集群只有 `default` |
 
-资源组参数建议沿用 StarRocks 名称（官方文档）：`cpu_weight`、`exclusive_cpu_cores`（与前者互斥）、`mem_limit`、`concurrency_limit`、`big_query_cpu_second_limit` / `big_query_scan_rows_limit` / `big_query_mem_limit`、`spill_mem_limit_threshold`。分类器沿用 `user`、`role`、`query_type`、`source_ip`、`db`；按代价分类依赖阶段 2 的 CBO。资源组映射到调度组；`exclusive_cpu_cores > 0` 映射为独立绑核线程池。配置存 `n/rg/{compute_group}/{group}`，计算节点 watch 后热更新；元数据节点在分类后把 `resource_group_id` 写入片段上下文（§6）。
+资源组参数建议名称：`cpu_weight`、`exclusive_cpu_cores`（与前者互斥）、`mem_limit`、`concurrency_limit`、`big_query_cpu_second_limit` / `big_query_scan_rows_limit` / `big_query_mem_limit`、`spill_mem_limit_threshold`。分类器沿用 `user`、`role`、`query_type`、`source_ip`、`db`；按代价分类依赖阶段 2 的 CBO。资源组映射到调度组；`exclusive_cpu_cores > 0` 映射为独立绑核线程池。配置存 `n/rg/{compute_group}/{group}`，计算节点 watch 后热更新；元数据节点在分类后把 `resource_group_id` 写入片段上下文（§6）。
 
 ---
 
@@ -1371,9 +1370,9 @@ pub enum CommitOutcome {
 
 | # | 问题 | 结论 | 本文落点 |
 | --- | --- | --- | --- |
-| **MD1** | 分布式是否直接 shared-data | **直接 shared-data**。多节点部署必须配置对象存储；“多副本”只指元数据副本与可选的缓存副本。单机仍可用本地盘。对比文档路线图阶段 1 的“分区分桶与多副本”由架构师改写 | §0.1 F1、§5.1 |
+| **MD1** | 分布式是否直接 shared-data | **直接 shared-data**。多节点部署必须配置对象存储；“多副本”只指元数据副本与可选的缓存副本。单机仍可用本地盘。架构决策文档路线图阶段 1 的“分区分桶与多副本”由架构师改写 | §0.1 F1、§5.1 |
 | **MD2** | 角色部署形态 | **同一二进制按配置启动角色，默认同进程，可拆出** | §4.1；角色名为元数据节点 / 计算节点 |
-| **MD3** | openraft 版本 | **0.10.x**；D3 开工前复核补丁版本、变更日志与 databend-meta 是否已升级，再钉精确版本。不选 0.9 | §2.1 |
+| **MD3** | openraft 版本 | **0.10.x**；D3 开工前复核补丁版本与变更日志，再钉精确版本。不选 0.9 | §2.1 |
 | **MD4** | Raft 日志存储 | **redb 起步**，放在抽象后，压测不达标再评估 `raft-log` | §2.4 |
 | **MD5** | MetaStore 值编码 | **r2.6 修订（架构师决策 A）**：`TableHead`、`x/txn/`、`x/lbl/` 等值为 `format_version: u32 = 1` 首字段、固定字段顺序、无可选字段（无值为 `0` / 空串）的 serde_json 紧凑编码，未知版本明确报错。`Expect` 按字节比较，依赖确定性编码（MVP v5 §5.5）；接入层拥有的值由接入定义（§1.9）。原结论「1 字节版本 + protobuf（prost）」废弃 | §1.9、§3.6.2、§7.2 |
 | **MD6** | 读一致性默认 | **提交 / DDL 用 ReadIndex，查询开始读表头用 LeaseRead，catalog 缓存用 watch + `min_revision`** | §2.6 |
@@ -1444,7 +1443,7 @@ M1~M7 的完整答复已于 2026-11-13 发出。本文 r2.1 相对该答复有�
 ## 12. 参考资料
 
 **项目内**
-- 仓库 `main` @ `4a2d2bb`（PR [#1](https://github.com/ferrolap/ferrolap/pull/1) 已合并）：`docs/architecture/olap-architecture-comparison.md`；`docs/design/phase1-standalone-mvp.md` v2
+- 仓库 `main` @ `4a2d2bb`（PR [#1](https://github.com/ferrolap/ferrolap/pull/1) 已合并）：`docs/architecture/architecture-decisions.md`；`docs/design/phase1-standalone-mvp.md` v2
 - MVP 总体设计（草案 v5）：`docs/design/phase1-standalone-mvp.md`
 - 《存储层详细设计》草案 r3.16：`docs/design/storage-layer.md`
 - 术语表：`docs/glossary.md`
@@ -1458,22 +1457,9 @@ M1~M7 的完整答复已于 2026-11-13 发出。本文 r2.1 相对该答复有�
 - 动态成员与 `Precondition`：https://docs.rs/openraft/0.10.0/openraft/docs/cluster_control/dynamic_membership/index.html
 - `Config` 默认值（`max_payload_entries = 300`、`max_append_entries = 4096`、`snapshot_max_chunk_size = 3 MiB`）：crate 源码 `src/config/config.rs`
 
-**Databend（只参考，不依赖）**
-- databend-meta：https://github.com/databendlabs/databend-meta （`Cargo.toml` 中 `openraft = "=0.10.0-alpha.29"`；`meta.proto` 中的 `TxnRequest`、`WatchRequest`、`RaftService` / `MetaService`；Apache-2.0）
-- Fuse 引擎：https://docs.databend.com/guides/how-databend-works/how-databend-fuse-engine-works
-
 **表格式与并发控制**
 - Apache Iceberg 表规范，Optimistic Concurrency：https://iceberg.apache.org/spec/
 - Iceberg 表维护（过期快照、删除孤儿文件、默认 3 天及风险提示）：https://iceberg.apache.org/docs/latest/maintenance/
-- Delta Lake 并发控制：https://docs.delta.io/latest/concurrency-control.html
-- Delta Lake 存储配置：https://docs.delta.io/latest/delta-storage.html
-
-**存算分离与资源隔离**
-- The Snowflake Elastic Data Warehouse（SIGMOD 2016）：https://www.cs.cmu.edu/~15721-f24/papers/Snowflake.pdf
-- Snowflake 多集群仓库：https://docs.snowflake.com/en/user-guide/warehouses-multicluster
-- StarRocks 架构（shared-data、CN 无需重平衡）：https://docs.starrocks.io/docs/introduction/Architecture/
-- StarRocks Resource Group：https://docs.starrocks.io/docs/administration/management/resource_management/resource_group/
-- Hologres 计算组：https://help.aliyun.com/zh/hologres/user-guide/architecture-of-virtual-warehouses
 
 **其他**
 - etcd v3 API 语义：https://etcd.io/docs/v3.5/learning/api/

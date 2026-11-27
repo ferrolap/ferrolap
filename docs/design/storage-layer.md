@@ -10,7 +10,7 @@
 > - **历史分叉说明**：较早本机 v3 与远端 PR #1 分支 `cursor/add-design-docs-ebb8` 上该文件 `686a6c9f00ff58d4143d4116f2abf9a9acafacb2`（仍标草案 v2）曾分叉。本文 §5.8 已吸收远端新增的 `stream_load_max_timeout = "30m"`、`txn_timeout = "30m"` 和启动检查；v5 已基于 main 合入这些项。分叉历史仍见 §12.2 第 1 条。
 > - **查询引擎设计草案**：`docs/design/query-engine.md`（对方提出的 S1–S12 在本文 §9.6 对齐冻结）。
 > - **导入设计草案**：`docs/design/data-ingestion.md`（初稿 r0，修改时间 2026-11-13 21:01:20 UTC+8，SHA-256 `63dbbc5b…0aa2`），§4 的 S1–S12 在本文 §5.9 答复。
-> - 对比文档：`docs/architecture/olap-architecture-comparison.md` @ PR #1 `0aab9c19b7727b7ef1cd49420be85f104faa0aae`。
+> - 架构决策：`docs/architecture/architecture-decisions.md`（原文档 @ PR #1 `0aab9c19b7727b7ef1cd49420be85f104faa0aae`）。
 >
 > 依赖与 API 均于 2026-11-13 在 crates.io 下载的源码中核实：object_store 0.13.2、datafusion 55.2.0（含 `datafusion-datasource-parquet`、`datafusion-execution`、`datafusion-common` 55.2.0）、parquet ≥59.2.0（API 于 59.2.0 核实；workspace 钉 59.3.3，与 MVP §4.2 一致，同一 59.x 系列，本文用到的 API 未变）、roaring 0.12.0。标“建议”的是判断。本文没有任何自测的性能数字，需要实测的参数一律标为“初始值，待基准验证”。
 
@@ -179,8 +179,8 @@
 | --- | --- | --- |
 | D1 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端 | 所有 IO 只经 `Arc<dyn object_store::ObjectStore>`，只用整对象写、范围读、列举、删除和 `PutMode::Create`（§4）；唯一可变状态是 `MetaStore` 里的表头指针（§5） |
 | D2 | HSAP（含行存点查）必须做，不再是可选能力（项目经理转达 Wei 决定，r3.6）。排期与格式已决策（现行稿 r3.16，排期自 r3.8 起）：阶段 0 只定正式接口与测试替身，阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE + serving 缓存），阶段 2 做行列混存与列存 DelVector | 接口见 §3.7（`EngineKind`、`orientation`、`TableHandle::point_lookup`、`RowStore`）；格式、可见性与 GC 见 §6.7；排期见 §10、§11.1 |
-| D3 | databend-meta 只参考不依赖 | 快照模型参考 Databend Fuse 的文档，不引入任何 Databend crate |
-| D4 | StarRocks Tablet→Rowset→Segment 分层；列存数据文件 v0 = Parquet；阶段 0 只支持 Duplicate。主键 / Unique 表在阶段 1 以行存实现（§6.7），不走列存 Delete+Insert+DelVector。列存删除向量仍在阶段 2 预留，供阶段 2 混存表对齐两边删除可见性 | 分层按 §2 重新映射；行存见 §6.7；Manifest 中列存文件仍预留 `deletion_vector` 字段（§5.3、§6.6）；roaring 0.12 |
+| D3 | 不引入外部元数据服务 crate | 快照模型自研，不引入其他数据库项目的元数据或表格式 crate |
+| D4 | Tablet→Rowset→Segment 分层；列存数据文件 v0 = Parquet；阶段 0 只支持 Duplicate。主键 / Unique 表在阶段 1 以行存实现（§6.7），不走列存 Delete+Insert+DelVector。列存删除向量仍在阶段 2 预留，供阶段 2 混存表对齐两边删除可见性 | 分层按 §2 重新映射；行存见 §6.7；Manifest 中列存文件仍预留 `deletion_vector` 字段（§5.3、§6.6）；roaring 0.12 |
 | D5 | 项目经理对 Q1–Q12 的决定（2026-11-13） | 见 §11.1 |
 
 ### 1.2 目标（阶段 0 存储层交付）
@@ -226,15 +226,15 @@ HSAP（含行存点查）是必做能力，不是可选项，也不再写成「�
 | **bucket**（Tablet） | 数据分布单位：`DISTRIBUTED BY HASH(...) BUCKETS n` 中的一个桶，记为数据文件的 `bucket_id` 属性 | — | 只是属性，不对应目录 |
 | **删除向量**（DelVector，预留） | 某个**列存** Segment 中已删除行号的 roaring bitmap。阶段 1 的 PK DELETE / UPSERT 不用此格式，走行存墓碑或“同一 Snapshot 中同一主键只保留最新一行”（§6.7） | 不可变（新删除写新文件） | 对象存储，阶段 2 |
 
-**阅读外部资料时的换算**：Databend Fuse 的 Snapshot / Segment / Block 分别对应 Ferrolap 的 Snapshot / **Manifest** / **Segment**；Iceberg 的 Snapshot / Manifest（及 manifest list）/ Data file 分别对应 Snapshot / Manifest / Segment。
+**阅读外部资料时的换算**：Iceberg 的 Snapshot / Manifest（及 manifest list）/ Data file 分别对应 Snapshot / Manifest / Segment。
 
-### 2.2 StarRocks 分层的重新映射
+### 2.2 Tablet / Rowset 分层的重新映射
 
-| StarRocks 概念 | StarRocks 中的含义 | Ferrolap 中的对应 | 变化说明 |
+| 原分层概念 | 原含义 | Ferrolap 中的对应 | 变化说明 |
 | --- | --- | --- | --- |
 | Table / Partition | 表、分区 | Table（catalog）；MVP 只有默认分区，分区 ID 作为数据文件属性预留 | 不变 |
 | **Tablet** | 分区内一个 bucket 的数据，副本与调度单位，物理上一组 Rowset | **bucket**：数据文件的 `bucket_id` 属性；按 bucket 并行扫描；阶段 1 的调度/分布单位 | 不再是目录或元数据对象，只是文件属性；“某个 Tablet 的全部数据”= 当前 Snapshot 中 `bucket_id = b` 的所有 Segment |
-| **Rowset** | 一次导入事务在一个 Tablet 上产生的不可变数据集合，带版本号 | **Manifest 中的条目组**：一次提交的 Manifest 里 `bucket_id = b` 的那些文件，就是 StarRocks 意义上该 Tablet 的一个 Rowset；其版本 = 引入它的 Snapshot 版本（Manifest 记录 `added_in_version`） | 不再是物理目录，也没有独立 ID。Compaction 产物写在新的 Manifest 中，相当于 StarRocks 的“合并后 Rowset” |
+| **Rowset** | 一次导入事务在一个 Tablet 上产生的不可变数据集合，带版本号 | **Manifest 中的条目组**：一次提交的 Manifest 里 `bucket_id = b` 的那些文件，就是原分层意义上该 Tablet 的一个 Rowset；其版本 = 引入它的 Snapshot 版本（Manifest 记录 `added_in_version`） | 不再是物理目录，也没有独立 ID。Compaction 产物写在新的 Manifest 中，相当于原分层的“合并后 Rowset” |
 | **Segment** | Rowset 内的不可变列式文件 | **Segment**（数据文件），v0 = Parquet | 一致 |
 | 版本号（按分区推进） | 每次导入/合并推进分区可见版本 | 表级 `version`（u64），每次提交 +1 | 阶段 0 按表（Q8 已定），阶段 1 前再评估分区级 |
 | Rowset 元数据（存在 BE 本地 / 存算分离时存对象存储） | Rowset 列表 | Snapshot 中的 Manifest 列表 | 都在对象存储，redb 只存指针（Q1 已定） |
@@ -590,7 +590,7 @@ pub trait RowStore: Send + Sync {
     fn point_lookup(&self) -> &dyn PointLookup;
 }
 
-/// 写入 / Compaction 合并策略（对比文档第 6 节）；阶段 0 只有 Duplicate（恒等）
+/// 写入 / Compaction 合并策略（架构决策文档第 6 节）；阶段 0 只有 Duplicate（恒等）
 pub trait MergePolicy: Send + Sync {
     fn keys_type(&self) -> KeysType;
     fn merge_sorted(&self, batch: RecordBatch) -> Result<RecordBatch>;
@@ -609,7 +609,7 @@ pub trait MergePolicy: Send + Sync {
 
 **事务与提交（已决策）**：行存必须共用现有 `Committer` + `TxnManager`，不另起事务栈。label、Expect、`data_epoch`、`CommitExtras`、冲突重试（仅当 epoch 未变才重试，且重试前必须重新绑定快照）规则与列存完全相同。阶段 1 的并发写入仍走 Committer CAS；除已有的 `PREPARED` 预留外，阶段 1 不再为行级另外做 2PC。
 
-Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 提交（参考 Hologres），但 `hybrid` 不是默认形态，必须显式声明。阶段 2 还要解决两边删除的可见性对齐，见 §6.6、§6.7。
+Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 提交，但 `hybrid` 不是默认形态，必须显式声明。阶段 2 还要解决两边删除的可见性对齐，见 §6.6、§6.7。
 
 ## 4. 存储后端：object_store 抽象
 
@@ -717,7 +717,7 @@ put_multipart_opts → complete:
 **理由**：
 1. **本地后端做不到对象存储 CAS**：object_store 0.13.2 的 `LocalFileSystem` 对 `PutMode::Update` 直接返回 `NotImplemented`（§4.3）；只靠 `PutMode::Create` 做“版本文件抢占”还需要额外的“最新版本发现”机制（列举或指针文件），复杂度更高。
 2. **原子性**：Stream Load label、txn 状态本来就在 redb 中，和表头放在同一个事务里提交最简单，天然保证“label 存在 ⇔ 数据可见”。
-3. **远端兼容性**：S3 兼容存储对条件写的支持不一致（object_store 专门提供 `S3ConditionalPut::Disabled` 选项）；Delta Lake 在 S3 上实现多写者提交时需要额外的协调服务，正是要避免的依赖。
+3. **远端兼容性**：S3 兼容存储对条件写的支持不一致（object_store 专门提供 `S3ConditionalPut::Disabled` 选项）；在 S3 上实现多写者提交通常需要额外的协调服务，正是要避免的依赖。
 4. **演进**：阶段 1 换成 openraft 元数据服务时只替换 `MetaStore` 实现，提交逻辑不变；Snapshot 文件本身完整自描述，将来做“对象存储条件写”模式时不需要改格式。
 
 ### 5.3 Snapshot 与 Manifest 格式
@@ -751,7 +751,7 @@ pub struct ManifestRef {
     pub path: String,
     #[serde(default)]
     pub kind: ManifestKind,                    // 缺省 = ColumnSegment
-    pub added_in_version: Version,             // 引入该 Manifest 的版本（StarRocks Rowset 版本的对应物）
+    pub added_in_version: Version,             // 引入该 Manifest 的版本（Rowset 版本的对应物）
     pub num_files: u32,
     pub num_rows: u64,
     pub bytes: u64,
@@ -999,7 +999,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 | --- | --- | --- |
 | 压缩 | ZSTD(3) | 初始值 |
 | row group 行数上限 | 1M 行（`set_max_row_group_size`） | 初始值，待 M8 基准调整 |
-| 页行数上限 | 约 8192 行（`set_data_page_row_count_limit`） | 参考 ClickHouse 默认 granule 大小，使排序键列的页级 min/max 起到稀疏索引的作用（§8.2）；对压缩率的影响需实测 |
+| 页行数上限 | 约 8192 行（`set_data_page_row_count_limit`） | 取常见 granule 大小，使排序键列的页级 min/max 起到稀疏索引的作用（§8.2）；对压缩率的影响需实测 |
 | 统计 | `EnabledStatistics::Page`（列统计 + 页索引） | v3 §5.6 |
 | 列索引截断 | `set_column_index_truncate_length(64)` | 控制页索引体积 |
 | Bloom filter | 按表属性 `bloom_filter_columns` 开启（`set_column_bloom_filter_enabled`），默认只对排序键首列开启 | 见 §8.4 |
@@ -1039,7 +1039,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 
 **参数**（`[storage.compaction]`，初始值待基准验证）：`enabled = false`、`manifest_merge = true`、`max_manifests = 64`、`target_file_size = "256MB"`、`tier_base_size = "16MB"`、`tier_fanout = 4`、`min_merge_count = 4` 与 v3 §7.3 完全一致；r3 只建议 v3 补一项 `max_merge_count = 16`（§12）。
 
-**参考**：思路与 ClickHouse MergeTree 后台合并 part、Cassandra STCS 相同；Iceberg 也区分“重写数据文件”和“重写 Manifest”两类维护操作。StarRocks/Doris 存算一体版用 base/cumulative 两级 Compaction，本文在快照模型下用更简单的分层规则。
+**参考**：思路是 size-tiered 后台合并；Iceberg 也区分“重写数据文件”和“重写 Manifest”两类维护操作。本文在快照模型下不用 base/cumulative 两级 Compaction，而用更简单的分层规则。
 
 ### 6.6 列存删除向量（阶段 2，不用于阶段 1 主键表）
 
@@ -1195,15 +1195,15 @@ v3 §2.2 已写明：阶段 2 的“ZoneMap、Bloom”指自研 Segment v1 中�
 
 ### 8.2 排序键与稀疏索引
 
-ClickHouse MergeTree 的稀疏主键索引是每个 granule（默认 8192 行）一条、常驻内存。Parquet v0 用以下组合接近这个效果：文件内按排序键排序 → 排序键列的页级 min/max 单调，页索引就是“每页一条”的稀疏索引；页行数上限约 8192；页索引随 Parquet 元数据缓存常驻内存。局限：Parquet 各列页边界不对齐，跨列定位要靠 Offset Index 换算行号（parquet-rs 的 `RowSelection` 已处理）。这是 Segment v1 引入对齐 granule 的主要动机。
+granule 稀疏主键索引是每个 granule（8192 行）一条、常驻内存。Parquet v0 用以下组合接近这个效果：文件内按排序键排序 → 排序键列的页级 min/max 单调，页索引就是“每页一条”的稀疏索引；页行数上限约 8192；页索引随 Parquet 元数据缓存常驻内存。局限：Parquet 各列页边界不对齐，跨列定位要靠 Offset Index 换算行号（parquet-rs 的 `RowSelection` 已处理）。这是 Segment v1 引入对齐 granule 的主要动机。
 
 ### 8.3 多级裁剪
 
-裁剪顺序：bucket → Manifest（`ManifestRef` 中的 bucket 集合与排序键范围）→ 数据文件（`ColumnStats`）→ row group → 页 → Bloom。前三级在存储层完成，不产生数据文件 IO；后三级交给 DataFusion。这是 Databend Fuse“Snapshot / Segment / Block 多级统计裁剪”在 Ferrolap 术语下的对应（Fuse Segment = Ferrolap Manifest）。
+裁剪顺序：bucket → Manifest（`ManifestRef` 中的 bucket 集合与排序键范围）→ 数据文件（`ColumnStats`）→ row group → 页 → Bloom。前三级在存储层完成，不产生数据文件 IO；后三级交给 DataFusion。这是 Snapshot / Manifest / Segment 多级统计裁剪。
 
 ### 8.4 Bloom filter
 
-只用 Parquet 内置的 split-block Bloom filter，按表属性 `bloom_filter_columns`（Doris / StarRocks 同名属性，便于迁移）开启，默认只对排序键首列开启；阶段 0 不写独立 Bloom 文件。
+只用 Parquet 内置的 split-block Bloom filter，按表属性 `bloom_filter_columns` 开启，默认只对排序键首列开启；阶段 0 不写独立 Bloom 文件。
 
 ### 8.5 roaring 的用途
 
@@ -1503,7 +1503,7 @@ pub fn build_parquet_exec(
 - 总体方案草案 v5：`docs/design/phase1-standalone-mvp.md`（修订时读取的工作副本 SHA-256 `04022876…e37d`）；较早引用的 v3 为 SHA-256 `a8fbd2ec…8de31`，r2 依据的 v2 为 SHA-256 `ff109537…f1fb461`
 - 远端 PR 分支该文件最新提交：https://github.com/ferrolap/ferrolap/commit/686a6c9f00ff58d4143d4116f2abf9a9acafacb2
 - 导入设计草案 r0：`docs/design/data-ingestion.md`（SHA-256 `63dbbc5b…0aa2`）
-- 对比文档：`docs/architecture/olap-architecture-comparison.md` @ `0aab9c19b7727b7ef1cd49420be85f104faa0aae`
+- 架构决策：`docs/architecture/architecture-decisions.md`（原文档 @ `0aab9c19b7727b7ef1cd49420be85f104faa0aae`）
 - PR #1：https://github.com/ferrolap/ferrolap/pull/1
 
 **源码核实（2026-11-13，crates.io 下载）**
@@ -1513,14 +1513,7 @@ pub fn build_parquet_exec(
 - roaring 0.12.0：https://github.com/RoaringBitmap/roaring-rs
 
 **设计参考**
-- Databend Fuse Engine：https://docs.databend.com/guides/how-databend-works/how-databend-fuse-engine-works
-- StarRocks 表类型 / 主键表 / 索引：https://docs.starrocks.io/docs/table_design/table_types/ ；https://docs.starrocks.io/docs/table_design/table_types/primary_key_table/ ；https://docs.starrocks.io/docs/table_design/indexes/
-- ClickHouse 学术概览（MergeTree、granule、稀疏索引）：https://clickhouse.com/docs/academic_overview
 - Apache Iceberg 表规范：https://iceberg.apache.org/spec/
-- Delta Lake 存储配置：https://docs.delta.io/latest/delta-storage.html
-- Cassandra STCS：https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/stcs.html
 - UUIDv7 时间戳布局：RFC 9562 §5.7 https://www.rfc-editor.org/rfc/rfc9562#section-5.7
 - redb（单写事务、`Durability`）：https://github.com/cberner/redb
-- Doris Stream Load / label：https://doris.apache.org/docs/data-operate/import/load-manual
-- Snowflake（SIGMOD 2016）：https://www.cs.cmu.edu/~15721-f24/papers/Snowflake.pdf
 - Amazon S3：强一致性 https://aws.amazon.com/s3/consistency/ ；条件写 https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html ；限制 https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html ；性能 https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html

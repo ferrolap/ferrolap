@@ -7,13 +7,13 @@
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
-> - [olap-architecture-comparison.md](../architecture/olap-architecture-comparison.md)（主参考，第 2、3、4、9、15 节）
+> - [architecture-decisions.md](../architecture/architecture-decisions.md)（主参考，第 2、3、4、9、15 节）
 > - [phase1-standalone-mvp.md](./phase1-standalone-mvp.md)（以 2026-11-13 的总体方案 **草案 v5** 为准：§3.5 执行与调度、§5.3 表格式接口、§6.8 标识符规则、§9 里程碑、§10 决策记录）
 > - 《存储层详细设计》**r3.16**：`docs/design/storage-layer.md`（点查 / 行存接口已锁定；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；统计见 r3.6+ §8.6；§6.2 field id、§9 扫描接口及已冻结的 O1–O10 / S2–S12）
 > - 《术语表》（已冻结）：`docs/glossary.md`
 > - 《分布式与元数据详细设计》：`docs/design/metadata.md`（§6、§11.1 的 QE-1～QE-12；与本文 §10.2 里程碑编号不是同一套）
 >
-> **核实说明**：文中 DataFusion 的 trait / 类型名均于 2026-11-13 对照 crates.io 上 **`datafusion` 55.2.0 及其子 crate 的源码**核实（下载 `.crate` 包后检索）。Databend 的 `Processor` / `Event` / 端口 API 对照 `databendlabs/databend` 主干 `src/query/pipeline/src/core/{processor,port}.rs` 核实。StarRocks、Doris 的会话变量名与默认值来自官方文档和已合入的 PR。D7 于 2026-11-13 对照 crates.io API、官方 README / 源码与许可证核实（见 §11.1）。标“**待核实**”的是没有找到一手来源的内容；标“建议”的是本文的判断。
+> **核实说明**：文中 DataFusion 的 trait / 类型名均于 2026-11-13 对照 crates.io 上 **`datafusion` 55.2.0 及其子 crate 的源码**核实（下载 `.crate` 包后检索）。D7 于 2026-11-13 对照 crates.io API、官方 README / 源码与许可证核实（见 §11.1）。标“**待核实**”的是没有找到一手来源的内容；标“建议”的是本文的判断。
 >
 > **不在本文范围**：存储格式与 Manifest 编码的实现细节（见存储层详细设计 r3.16）、协议编解码（phase1 §6）、分布式元数据实现（见其设计文档；与查询引擎的接口对齐见 §11.3）。
 
@@ -42,9 +42,9 @@
 | 解析 | sqlparser 0.62 + `FerrolapDialect`（OLAP DDL 走 `Dialect::parse_statement` 钩子，其余沿用 MySQL 方言规则） | 同左；PG 会话换 `PostgreSqlDialect` | 0 / 3 |
 | 语义分析 | DataFusion `SqlToRel`（经 `SessionState`），前置 Ferrolap 的标识符规范化 | 同左，必要时自研 Binder（已定见 D2） | 0 |
 | 逻辑计划 | DataFusion `LogicalPlan` / `Expr`，**作为唯一的逻辑 IR** | 同左；Cascades memo 内部用自有算子枚举包住 `Expr` | 0 |
-| 优化器 | DataFusion `AnalyzerRule` / `OptimizerRule` / `PhysicalOptimizerRule` + 少量 Ferrolap 规则 | StarRocks 式 Cascades（Memo / Group / GroupExpression，属性 enforcer）+ DPhyp join 枚举 + 写入期统计 + ANALYZE | 2（框架可在阶段 1 后半以影子模式起步，已定见 D4） |
+| 优化器 | DataFusion `AnalyzerRule` / `OptimizerRule` / `PhysicalOptimizerRule` + 少量 Ferrolap 规则 | Cascades（Memo / Group / GroupExpression，属性 enforcer）+ DPhyp join 枚举 + 写入期统计 + ANALYZE | 2（框架可在阶段 1 后半以影子模式起步，已定见 D4） |
 | 物理算子 | DataFusion `ExecutionPlan` 全套 | 继续把 DataFusion 算子当“算子库”复用；热点算子按需自研 | 0 起 |
-| 执行调度 | DataFusion pull 式分区流，跑在独立的 CPU tokio 运行时 | Databend 式 Processor 图（Sync / Async 分离）+ Doris 式时间片 + Hologres 式调度组 | 1 |
+| 执行调度 | DataFusion pull 式分区流，跑在独立的 CPU tokio 运行时 | Processor 图（Sync / Async 分离）+ 时间片 + 调度组 | 1 |
 | 资源治理 | 准入信号量、`FairSpillPool`、超时、`KILL` | 调度组（share + vruntime）→ Resource Group（CPU 权重 / 独占核 / 内存上限 / 并发排队） | 1 / 3 |
 | 存储接口 | `TableProvider` 适配 `ferrolap-storage-api`；列存走 DataFusion `DataSourceExec` + `ParquetSource`；文件级 min/max 裁剪 | 增加 runtime filter、聚合下推、granule 索引、预取预算 | 0 起 |
 | HSAP / 点查 | 将与存储的 `PointLookup` / `RowStore` / `TableHandle::point_lookup` **升为正式接口**并用替身锁住契约，**不交付生产点查路径**；协议仍走现有 MySQL `COM_QUERY`，不另开点查协议 | 阶段 1 必达 PointLookup 计划与执行（主键等值 / IN，禁止走全表扫描）及按主键的 UPSERT / DELETE；阶段 2 再做行列混存下的计划选择 | 0（正式接口，无生产路径）/ 1 / 2 |
@@ -148,9 +148,9 @@ phase1 草案 v5 已定：MVP 用 DataFusion 规则优化器和 DataFusion 执�
 
 | 被替换 | 替换为 | 原因 |
 | --- | --- | --- |
-| join 重排 / 物理选择（DataFusion 规则） | Cascades + DPhyp | DataFusion 没有基于代价的多表 join 枚举；`JoinSelection` 只做局部交换和 `PartitionMode` 选择。分布式阶段需要对 shuffle / broadcast / colocate / bucket 做全局权衡，这是 StarRocks Cascades 的强项 |
+| join 重排 / 物理选择（DataFusion 规则） | Cascades + DPhyp | DataFusion 没有基于代价的多表 join 枚举；`JoinSelection` 只做局部交换和 `PartitionMode` 选择。分布式阶段需要对 shuffle / broadcast / colocate / bucket 做全局权衡，这需要 Cascades 式代价搜索 |
 | `EnsureRequirements` 的分布 / 排序补全 | Cascades 属性 enforcer | 规则式补全只看局部需求，无法比较“一次 shuffle 供多个算子共用”和“broadcast”的全局代价 |
-| tokio 分区流执行 | Processor 图调度器 | tokio 是协作式调度，CPU 重任务会占住线程；DataFusion 用 `EnsureCooperative` / tokio 预算缓解，但没有查询间公平、时间片、优先级和调度组（对比文档风险 8） |
+| tokio 分区流执行 | Processor 图调度器 | tokio 是协作式调度，CPU 重任务会占住线程；DataFusion 用 `EnsureCooperative` / tokio 预算缓解，但没有查询间公平、时间片、优先级和调度组（架构决策文档风险 8） |
 | `DefaultPhysicalPlanner` | Cascades 实现规则直接产出 `ExecutionPlan` | 物理算子选择要纳入代价比较 |
 | DataFusion 标识符规范化 | `IdentifierPolicy` | DataFusion 只有“未加引号的全转小写（`enable_ident_normalization = true`）”和“全部大小写敏感（`false`）”两档，没有“表名敏感、列名不敏感”的 MySQL 语义（已核实：55.2 的 `Column` / `DFSchema` 没有大小写不敏感解析选项） |
 | DataFusion 内存 catalog、`information_schema` | `ferrolap-catalog` 适配 | 元数据以 MetaStore 为准 |
@@ -187,7 +187,7 @@ phase1 草案 v5 已定：MVP 用 DataFusion 规则优化器和 DataFusion 执�
 
 - `FerrolapDialect` 实现 sqlparser 的 `Dialect` trait：`parse_statement` 钩子拦截 `CREATE TABLE ... DUPLICATE KEY / PRIMARY KEY / UNIQUE KEY / DISTRIBUTED BY / PROPERTIES`、DataFusion 不支持的 `SHOW` 变体、`ANALYZE TABLE`（阶段 2）、`CREATE DYNAMIC TABLE`（阶段 4，MVP 报 `Unsupported`）；其余返回 `None`，按与 `MySqlDialect` 相同的标识符 / 引号规则继续解析。
 - 多语句：`Parser::parse_sql` 返回 `Vec<Statement>`，逐条执行（`CLIENT_MULTI_STATEMENTS`）。
-- Hint：`/*+ SET_VAR(k=v) */`（StarRocks / Doris 都支持的形式）在阶段 0 只识别 `SET_VAR`，覆盖本语句的会话变量；join hint 放到阶段 2。sqlparser 0.62 是否保留优化器 hint 注释**待核实**，不保留则在解析前预扫描。
+- Hint：`/*+ SET_VAR(k=v) */` 在阶段 0 只识别 `SET_VAR`，覆盖本语句的会话变量；join hint 放到阶段 2。sqlparser 0.62 是否保留优化器 hint 注释**待核实**，不保留则在解析前预扫描。
 
 ### 3.2 语句分类
 
@@ -216,7 +216,7 @@ PG 会话（阶段 3）用 `PgPolicy`：直接打开 `enable_ident_normalization
 
 ### 3.4 类型与表达式的 MySQL 语义
 
-- 类型名映射在 `TypePlanner`：`DATETIME` → `Timestamp(Microsecond, None)`，`STRING` → `Utf8`；`TINYINT(1)` 仍为 `Int8`，不当作布尔（与 Doris / StarRocks 一致，**建议**）。
+- 类型名映射在 `TypePlanner`：`DATETIME` → `Timestamp(Microsecond, None)`，`STRING` → `Utf8`；`TINYINT(1)` 仍为 `Int8`，不当作布尔（**建议**）。
 - 字符串：`ParserOptions.map_string_types_to_utf8view` 打开后得到 `Utf8View`（性能更好），协议层编码前需要 cast（phase1 §6.4 已规定）。已定：QE-1 用 TPC-H / ClickBench 对比后再定，倾向开启（D14）。
 - 运算语义差异逐条进兼容清单，例如：整数 `/` 在 MySQL 返回 DECIMAL，DataFusion 返回整数；字符串与数字比较的隐式转换；NULL 默认排序（MySQL 升序时 NULL 在前，可通过 `ParserOptions.default_null_ordering` 设置，能否完全表达**待核实**）。MVP 只处理 TPC-H / SSB / ClickBench 和常见 BI 探测会触发的差异，通过 `MySqlCoercionRule` 和 UDF 实现。
 
@@ -228,16 +228,15 @@ label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, labe
 
 ### 3.5 预处理语句（phase1 M7）
 
-`COM_STMT_PREPARE` 时解析、绑定为带 `Placeholder` 的 `LogicalPlan` 并缓存；`EXECUTE` 时用 `LogicalPlan::with_param_values` 代入参数后再优化。“优化后计划缓存 + 参数敏感性标记”（参考 StarRocks / Doris 的 plan cache）**建议**放到阶段 3 以后。
+`COM_STMT_PREPARE` 时解析、绑定为带 `Placeholder` 的 `LogicalPlan` 并缓存；`EXECUTE` 时用 `LogicalPlan::with_param_values` 代入参数后再优化。“优化后计划缓存 + 参数敏感性标记”**建议**放到阶段 3 以后。
 
 ## 4. Cascades 优化器
 
 ### 4.1 设计目标与参考
 
-- 骨架参考 **StarRocks**：Memo / Group / GroupExpression；用 task 栈驱动的自顶向下搜索（StarRocks `sql/optimizer/task` 中的 `OptimizeGroupTask`、`OptimizeExpressionTask`、`ExploreGroupTask`、`ApplyRuleTask`、`EnforceAndCostTask`、`DeriveStatsTask` 等，类名**以其主干源码为准，待核实**）；物理属性 = 分布 + 排序（StarRocks `PhysicalPropertySet`）。
-- join 枚举参考 **Doris Nereids** 与 **Databend** 的 DPhyp（Moerkotte & Neumann, SIGMOD 2008）。Doris：开启 `enable_dphyp_optimizer` 且表数超过 `max_table_count_use_cascades_join_reorder`（默认 10）时用 DPhyp，否则 join 重排在 Cascades 内用变换规则完成；DPhyp 枚举的 csg-cmp 对数超过 `dphyper_limit`（默认 1000）时用 GraphSimplifier 简化超图（来源：apache/doris PR #16783、#38739）。Databend 文档描述为先 DPhyp 定 join 顺序，再由 Cascades memo 选物理算子。
-- StarRocks 的 join 重排阈值作为对照：join 输入数 ≤ `cbo_max_reorder_node_use_exhaustive`（默认 4）时用变换规则穷举；≤ `cbo_max_reorder_node_use_dp`（默认 10）时 DP 与贪心都跑并保留多个候选；更多时只用贪心；超过 `cbo_max_reorder_node`（默认 50）不重排（来源：StarRocks 系统变量文档）。
-- 统计采用 Snowflake / Databend 式“写入期维护统计”，辅以 ANALYZE（§5）。
+- 骨架：Memo / Group / GroupExpression；用 task 栈驱动的自顶向下搜索（`OptimizeGroupTask`、`OptimizeExpressionTask`、`ExploreGroupTask`、`ApplyRuleTask`、`EnforceAndCostTask`、`DeriveStatsTask` 等）；物理属性 = 分布 + 排序。
+- join 枚举用 DPhyp（Moerkotte & Neumann, SIGMOD 2008）：表数超过阈值时用 DPhyp 定 join 顺序，否则 join 重排在 Cascades 内用变换规则完成；csg-cmp 对数超过上限时简化超图；随后由 Cascades memo 选物理算子。
+- 统计采用“写入期维护统计”，辅以 ANALYZE（§5）。
 
 ### 4.2 IR：Memo 中的算子
 
@@ -259,7 +258,7 @@ pub enum LogicalOp {
     Limit { skip: usize, fetch: Option<usize> },
     Window { exprs: Vec<Expr> },
     Union { all: bool },
-    CteProducer { id: CteId }, CteConsumer { id: CteId },   // 参考 StarRocks 的 CTE 复用
+    CteProducer { id: CteId }, CteConsumer { id: CteId },   // CTE 复用
     MultiJoin { /* DPhyp 的超图输入 */ },
     Opaque { plan: Arc<LogicalPlan> },                       // Cascades 不认识的节点：整体当叶子
 }
@@ -302,7 +301,7 @@ pub struct Memo {
 ```
 
 - **复用 `Expr`**：谓词、投影、聚合表达式继续用 DataFusion `Expr`，规则里直接用 DataFusion 的表达式工具（`split_conjunction`、`ExprSimplifier` 等）。
-- **去重与合并**：GroupExpression 按（算子指纹，子 GroupId 列表）去重；两个 Group 被证明等价时合并（StarRocks Memo 中的 group 合并做法）。
+- **去重与合并**：GroupExpression 按（算子指纹，子 GroupId 列表）去重；两个 Group 被证明等价时合并。
 - **`Opaque`**：Cascades 尚未建模的节点（递归 CTE、`Unnest`、扩展节点等）整体作为叶子 Group，内部仍由 DataFusion 规划。这样 Cascades 可以逐步覆盖，不会因为一个不认识的节点让整条查询退回旧路径。
 
 ### 4.3 规则体系
@@ -340,7 +339,7 @@ pub enum HashKind { Shuffle, Bucket /* 与表分桶一致，可做 colocate / bu
 - **单机 MVP 下**分布属性退化为“分区数 + 分区方式”：`Single` 对应 1 个分区，`Hash` 对应 `RepartitionExec(Hash)`。Cascades 在单机仍有价值（join 顺序、build 侧、单 / 两阶段聚合、排序消除），分布属性的收益在阶段 1 分布式之后才完全体现。
 - **与 DataFusion 的映射**：`Hash` ↔ `Distribution::KeyPartitioned`（55 起）/ `Partitioning::Hash`；`Single` ↔ `Distribution::SinglePartition`；排序 ↔ `LexOrdering` / `OrderingRequirements`。
 - **属性推导**：每个物理算子实现 `required_child_props(&required) -> Vec<Vec<PhysicalProps>>`（可以有多种子属性组合，例如 hash join 的 broadcast / shuffle / bucket）和 `derive_output_props(&child_props) -> PhysicalProps`。
-- **Snowflake 式运行时决策（建议，阶段 1 之后）**：broadcast 与 shuffle 代价接近或统计不可信时，生成 `AdaptiveJoin`，build 侧物化后按实际大小决定分布方式。对比文档第 3 节建议在代价模型不准的早期采用。
+- **运行时决策（建议，阶段 1 之后）**：broadcast 与 shuffle 代价接近或统计不可信时，生成 `AdaptiveJoin`，build 侧物化后按实际大小决定分布方式。架构决策文档第 3 节建议在代价模型不准的早期采用。
 
 ### 4.5 搜索过程
 
@@ -373,16 +372,16 @@ optimize(root_group, required = {dist: Single, order: <ORDER BY>}):
 
 - **上界剪枝**（branch-and-bound）：子问题携带“父预算 − 已花费”，超出即停止。这是 Cascades 相对 System-R 式自底向上枚举的主要优势。
 - **promise 排序**：实现规则先于转换规则，尽早得到一个可行方案作为上界。
-- **搜索预算**：`optimizer.max_memo_exprs`（参考 Doris `memo_max_group_expression_size`，默认 10000）、`optimizer.timeout_ms`（默认 3000，**建议**）。超预算时停止探索，用已有 winner 出计划；根 Group 仍无 winner 时退回“RBO 计划 + DataFusion 物理规划”。
-- **交换律 / 结合律的爆炸控制**：只在 join 数 ≤ `join_exhaustive_threshold`（默认 4，对齐 StarRocks）时把 `JoinCommutativity` + `JoinAssociativity` 放进 memo；更多时由 DPhyp 产出 join 树（§4.7）。
+- **搜索预算**：`optimizer.max_memo_exprs`（默认 10000）、`optimizer.timeout_ms`（默认 3000，**建议**）。超预算时停止探索，用已有 winner 出计划；根 Group 仍无 winner 时退回“RBO 计划 + DataFusion 物理规划”。
+- **交换律 / 结合律的爆炸控制**：只在 join 数 ≤ `join_exhaustive_threshold`（默认 4）时把 `JoinCommutativity` + `JoinAssociativity` 放进 memo；更多时由 DPhyp 产出 join 树（§4.7）。
 
 ### 4.6 代价模型
 
-- **多维代价**（参考 StarRocks 的 CPU / 内存 / 网络多维代价估计）：`Cost { cpu, mem, net, io }`，比较时用加权和 `w_cpu·cpu + w_mem·mem + w_net·net + w_io·io`，权重是会话变量，便于实验。已定见 D12。
+- **多维代价**：`Cost { cpu, mem, net, io }`，比较时用加权和 `w_cpu·cpu + w_mem·mem + w_net·net + w_io·io`，权重是会话变量，便于实验。已定见 D12。
 - **公式要点**：
   - Scan：`io = 裁剪后文件字节数 × 投影列占比`；`cpu = 行数 × 每行解码代价`。
   - HashJoin：`cpu = build_rows·c_build + probe_rows·c_probe + out_rows·c_out`；`mem = build_bytes`；broadcast 的 `net = build_bytes × (DOP − 1)`，shuffle 的 `net = build_bytes + probe_bytes`；`mem` 超过查询内存配额 50% 时加惩罚（可能 spill 或失败，§8.4）。
-  - HashAgg：`cpu = in_rows·c_hash + groups·c_out`；两阶段聚合按“预聚合压缩比 = groups / in_rows”估计 Local 阶段收益，压缩比差（NDV 接近行数）时倾向单阶段 + shuffle（StarRocks / Doris 的常见做法）。
+  - HashAgg：`cpu = in_rows·c_hash + groups·c_out`；两阶段聚合按“预聚合压缩比 = groups / in_rows”估计 Local 阶段收益，压缩比差（NDV 接近行数）时倾向单阶段 + shuffle。
   - Sort：`n log n`；TopN：`n log k`。
   - Exchange：`net = bytes`；Gather 额外加单点 CPU 惩罚。
 - **校准**：常数在 M8 基准机上用 TPC-H 微基准拟合；阶段 2 的验收包括“估计代价与实际耗时的等级相关性”（Spearman ρ）。
@@ -390,14 +389,14 @@ optimize(root_group, required = {dist: Single, order: <ORDER BY>}):
 
 ### 4.7 DPhyp join 枚举及与 Cascades 的结合
 
-1. **超图构建**：RBO 后把连续的 inner join（含 cross join；阶段 2 先只做 inner/cross）展平成 `MultiJoin`：节点 = join 的叶子输入（每个叶子是一个 Group），超边 = join 谓词引用的节点集合（非等值或多表谓词形成复杂超边）。外连接 / semi / anti join 作为顺序约束，冲突检测按 Moerkotte、Fender、Eich “On the Correct and Complete Enumeration of the Core Search Space”（SIGMOD 2013）的规则，**阶段 2 后期**做；Doris 在 2026-05 才合入 DPhyp 的外连接重排（PR #61146），可作参考。
+1. **超图构建**：RBO 后把连续的 inner join（含 cross join；阶段 2 先只做 inner/cross）展平成 `MultiJoin`：节点 = join 的叶子输入（每个叶子是一个 Group），超边 = join 谓词引用的节点集合（非等值或多表谓词形成复杂超边）。外连接 / semi / anti join 作为顺序约束，冲突检测按 Moerkotte、Fender、Eich “On the Correct and Complete Enumeration of the Core Search Space”（SIGMOD 2013）的规则，**阶段 2 后期**做。
 2. **枚举**：DPhyp 按连通子图–补集对（csg-cmp pair）自底向上枚举，代价用“中间结果基数之和”（C_out）这一轻量模型，只决定**逻辑 join 顺序**，不决定物理算子和分布。
-3. **与 Cascades 的结合**（采用 Doris / Databend 的“先 DPhyp、后 Cascades”，并保留多个候选）：
-   - join 数 ≤ 4：不用 DPhyp，`JoinCommutativity` + `JoinAssociativity` 在 memo 中穷举（与 StarRocks 一致）。
-   - 5 ≤ join 数 ≤ `dphyp_max_nodes`（默认 16，**建议**）：DPhyp 产出 **top-k（默认 k = 3）** 棵 join 树，全部插入 memo（同一个 Group 下的多个逻辑表达式，子 join 也各自进 memo）；Cascades 只在其上做 `JoinCommutativity`（交换 build / probe）和物理 / 分布选择。保留多个候选借鉴 StarRocks“DP 和贪心同时保留多个 plan 供分布式阶段选择”的做法，缓解 C_out 模型与分布代价脱节。
-   - csg-cmp 对数超过 `dphyp_limit`（默认 1000，对齐 Doris `dphyper_limit`）：先做超图简化（按收益贪心固定部分边的顺序）再枚举。
-   - join 数 > `dphyp_max_nodes` 或简化后仍超预算：退回 **贪心**（GOO, Greedy Operator Ordering）；join 数 > 50（对齐 StarRocks `cbo_max_reorder_node`）时保持用户书写顺序。
-4. **统计不可信时**：Doris PR #29902 的经验是“列统计未知时，10~20 表 join 用 Cascades 而非 DPhyp”效果更好。Ferrolap 的处理：统计缺失的叶子在 C_out 中用保守估计，并把 k 提高到 5，给 Cascades 更多选择。
+3. **与 Cascades 的结合**（“先 DPhyp、后 Cascades”，并保留多个候选）：
+   - join 数 ≤ 4：不用 DPhyp，`JoinCommutativity` + `JoinAssociativity` 在 memo 中穷举。
+   - 5 ≤ join 数 ≤ `dphyp_max_nodes`（默认 16，**建议**）：DPhyp 产出 **top-k（默认 k = 3）** 棵 join 树，全部插入 memo（同一个 Group 下的多个逻辑表达式，子 join 也各自进 memo）；Cascades 只在其上做 `JoinCommutativity`（交换 build / probe）和物理 / 分布选择。保留多个候选供分布式阶段选择，缓解 C_out 模型与分布代价脱节。
+   - csg-cmp 对数超过 `dphyp_limit`（默认 1000）：先做超图简化（按收益贪心固定部分边的顺序）再枚举。
+   - join 数 > `dphyp_max_nodes` 或简化后仍超预算：退回 **贪心**（GOO, Greedy Operator Ordering）；join 数 > 50 时保持用户书写顺序。
+4. **统计不可信时**：列统计未知时，10~20 表 join 用 Cascades 比 DPhyp 效果更好。Ferrolap 的处理：统计缺失的叶子在 C_out 中用保守估计，并把 k 提高到 5，给 Cascades 更多选择。
 5. **MVP 提前落地（已定见 D3）**：DPhyp 实现为独立模块 `ferrolap-optimizer::join_order`，输入是抽象超图 + 基数估计回调，不依赖 memo。MVP 里把它包成 DataFusion `OptimizerRule`（`DphypJoinReorder`），对 RBO 后 `LogicalPlan` 中的 inner join 簇重排；阶段 2 原样由 Cascades 调用。
 
 ### 4.8 与 DataFusion 计划的转换
@@ -428,19 +427,19 @@ QueryExecutor
 | 0 | DataFusion 默认规则；Ferrolap 规则：分桶裁剪提示、count/min/max 聚合下推、DPhyp join 重排（已定见 D3）；`FerrolapStatsProvider` 注入 NDV。点查只锁接口，不交付生产路径（§9.8） |
 | 1 | PointLookup 计划与执行：识别对主键的等值 / IN，生成 PointLookup 节点（可用 `UserDefinedLogicalNode` + `ExtensionPlanner`，或物理规划短路）；按主键的 UPSERT / DELETE（§9.8）。与 Cascades 影子模式独立 |
 | 1 后半（已定见 D4） | `ferrolap-optimizer` 框架 + 单机实现规则；影子模式：只出 `EXPLAIN`，不执行；CI 比对计划代价与结果 |
-| 2 | Cascades 成为默认；分布属性 + enforcer（配合阶段 1 分布式）；`AdaptiveJoin`；runtime filter 规划（§9.6）；行列混存下在 PointLookup 与列存扫描之间按代价 / 访问模式做计划选择（§9.8）；低基数字典优化（StarRocks 式，取决于 Segment（数据文件）v1 是否有全局字典） |
+| 2 | Cascades 成为默认；分布属性 + enforcer（配合阶段 1 分布式）；`AdaptiveJoin`；runtime filter 规划（§9.6）；行列混存下在 PointLookup 与列存扫描之间按代价 / 访问模式做计划选择（§9.8）；低基数字典优化（取决于 Segment（数据文件）v1 是否有全局字典） |
 | 4 | MV 改写规则（§6）；HBO（历史统计反馈） |
 
 ## 5. 统计信息与基数估计
 
 ### 5.1 来源：写入期统计 + ANALYZE
 
-| 来源 | 内容 | 时机 | 参考 |
-| --- | --- | --- | --- |
-| **写入期（文件级）** | 每个数据文件：`row_count`、`size_bytes`；每列 `min` / `max` / `null_count` / `uncompressed_bytes`；**每列 HLL 草图**（NDV） | `TableWriter` 写文件时，存进 Manifest（phase1 §5.2 已有 min/max/null_count，§3.5 已预留 NDV 草图字段） | Databend / Snowflake：写入时自动维护 |
-| **写入期（表级汇总）** | Snapshot 级：总行数、总字节，各列合并后的 min/max/null_count，草图合并后的 NDV | 提交 Snapshot 时由 `Committer` 增量维护（Append 合并新 Manifest 汇总，Replace 合并剩余 ManifestRef，O(Manifest 数)） | Databend Fuse 的 Snapshot / Segment 汇总统计（Fuse 的 Segment 对应 Ferrolap Manifest） |
-| **ANALYZE（采样）** | 等高直方图（含桶内 NDV）、MCV（高频值及频率）、平均长度；相关列组 NDV（阶段 2 后期） | `ANALYZE TABLE t [(cols)] [WITH SAMPLE n ROWS / PERCENT]`；自动 ANALYZE 在 background 组执行 | StarRocks（采样 / 全量，直方图含 MCV）、Doris、Hologres（ANALYZE / AutoAnalyze，统计含行数、NDV、MCV、直方图） |
-| **运行期反馈（阶段 4）** | 算子实际行数 → HBO | 查询结束后 | Doris HBO |
+| 来源 | 内容 | 时机 |
+| --- | --- | --- |
+| **写入期（文件级）** | 每个数据文件：`row_count`、`size_bytes`；每列 `min` / `max` / `null_count` / `uncompressed_bytes`；**每列 HLL 草图**（NDV） | `TableWriter` 写文件时，存进 Manifest（phase1 §5.2 已有 min/max/null_count，§3.5 已预留 NDV 草图字段） |
+| **写入期（表级汇总）** | Snapshot 级：总行数、总字节，各列合并后的 min/max/null_count，草图合并后的 NDV | 提交 Snapshot 时由 `Committer` 增量维护（Append 合并新 Manifest 汇总，Replace 合并剩余 ManifestRef，O(Manifest 数)） |
+| **ANALYZE（采样）** | 等高直方图（含桶内 NDV）、MCV（高频值及频率）、平均长度；相关列组 NDV（阶段 2 后期） | `ANALYZE TABLE t [(cols)] [WITH SAMPLE n ROWS / PERCENT]`；自动 ANALYZE 在 background 组执行 |
+| **运行期反馈（阶段 4）** | 算子实际行数 → HBO | 查询结束后 |
 
 写入期统计已覆盖代价估计需要的大部分信息（行数、列范围、NDV、空值），所以**MVP 不需要 ANALYZE**；直方图和 MCV 主要改善倾斜数据和范围谓词的估计，放到阶段 2。
 
@@ -448,14 +447,14 @@ QueryExecutor
 
 - **NDV**：已定采用官方 Apache DataSketches Rust crate `datasketches` 0.6.0（Apache-2.0）的可合并草图（已定见 D7）。默认用 HLL（`lg_k` = 12，即原方案 p = 12，每列每文件约 4 KB，标准误差约 1.6%）。**可合并**是硬要求（文件 → Manifest → Snapshot，以及裁剪后文件 / Manifest 子集的合并）。编码与合并放在 `ferrolap-stats`，`storage-api` 只存不透明字节；`ndv_sketch` 从 M4 起写入（不再标阶段 2）。若需与 Iceberg Puffin 的 `apache-datasketches-theta-v1` 互通，再启用同一 crate 的 `theta` 特征。阶段 2 引入删除向量（DelVector，字段 `deletion_vector`）后 HLL 无法扣减，NDV 只能当上界，统计里要标记为 Inexact。体积风险：1 万文件 × 多列 × 约 4 KB 会撑大 Manifest，M4 若不可接受则降级为只在 Manifest / Snapshot 级存草图。HllType、跨语言 hash 编码与 Puffin blob 包装**实现待 M4 前与存储最终确认**。
 - **MCV**：ANALYZE 采样时精确计数取 top-N（默认 N = 100）；写入期不维护（流式 top-k 草图合并后误差难控，**建议**不做）。
-- **直方图**：等高，默认 64 桶（StarRocks / Doris 的默认桶数**待核实**）；MCV 中的值从直方图中剔除（StarRocks 的做法）。
+- **直方图**：等高，默认 64 桶；MCV 中的值从直方图中剔除。
 - **字符串 min/max**：截断长度已由存储 Q10 定为 **64 字节**（不是 32）。按 UTF-8 字节截到码点边界，按原始字节序比较（不用 locale collation）。精度按存储 r3.16 §8.6 C4 推断：`StatValue::Utf8` 边界字节长度 ≥ 61 视为可能截断（不精确），< 61 视为精确；`format_version = 1` 不加精度标记。截断时 min 用前缀，max 必须上取整（把前缀视为无符号大端整数，末字节 +1 并进位，进位不改长度）。64 字节全为 `0xFF` 无法进位，或进位后不是合法 UTF-8（C5）时，max 记为无上界（`None`）。不精确边界只能用于裁剪，不能用于 MIN/MAX 聚合下推（已定见 S4 / S10 与存储 §8.6）。超长二进制（min 或 max 超过 64 字节）两端都不写，`StatValue::Bytes` 边界一律精确。
 
 ### 5.3 存储
 
 - 写入期统计：在 Manifest / Snapshot 中（不可变对象，随快照版本走，与查询读取的快照天然一致）。
-- ANALYZE 结果：写成不可变对象 `stats/<table_id>/<snapshot_version>_<uuid>.stats`（与数据在同一个对象存储），MetaStore 只存 `table_stats_head[table_id] = { snapshot_version, path, analyzed_at }`。这与 phase1“MetaStore 只放指针”的原则一致，阶段 1 换 openraft 时不用迁移大对象。**对照**：StarRocks 存在内部库 `_statistics_` 的表中，Doris 存在 `__internal_schema` 的表中（具体表名**待核实**）。已定见 D6。
-- 陈旧度：自 `analyzed_snapshot_version` 以来新增行数 / 总行数 > `stats.auto_analyze_ratio`（默认 0.2，**建议**；StarRocks 用“健康度”阈值 `statistic_auto_collect_ratio`，口径相反，**待核实**）时，在 background 组排队 ANALYZE。查询时直方图按“ANALYZE 时行数 → 当前行数”线性放缩，NDV 用写入期 HLL（始终最新）。
+- ANALYZE 结果：写成不可变对象 `stats/<table_id>/<snapshot_version>_<uuid>.stats`（与数据在同一个对象存储），MetaStore 只存 `table_stats_head[table_id] = { snapshot_version, path, analyzed_at }`。这与 phase1“MetaStore 只放指针”的原则一致，阶段 1 换 openraft 时不用迁移大对象。已定见 D6。
+- 陈旧度：自 `analyzed_snapshot_version` 以来新增行数 / 总行数 > `stats.auto_analyze_ratio`（默认 0.2，**建议**）时，在 background 组排队 ANALYZE。查询时直方图按“ANALYZE 时行数 → 当前行数”线性放缩，NDV 用写入期 HLL（始终最新）。
 
 ### 5.4 基数估计
 
@@ -463,7 +462,7 @@ QueryExecutor
   - `col = c`：c 在 MCV 中用其频率；否则 `(1 − Σmcv_freq − null_frac) / (NDV − |MCV|)`；没有 MCV 时 `1 / NDV`。
   - 范围：直方图插值；无直方图时按 `[min, max]` 均匀分布假设。
   - `IN (…)`：各值选择率之和，上限 1。
-  - `AND`：默认独立假设，但采用**指数退避**（按选择率升序，`s1 · s2^(1/2) · s3^(1/4) …`，SQL Server 2014 新基数估计器的做法），减轻相关列导致的低估；`OR`：容斥。
+  - `AND`：默认独立假设，但采用**指数退避**（按选择率升序，`s1 · s2^(1/2) · s3^(1/4) …`），减轻相关列导致的低估；`OR`：容斥。
   - `LIKE 'abc%'`：转成范围；其他 `LIKE`：0.1（启发式）。
 - Join：`|R ⋈ S| = |R| · |S| / max(NDV(R.a), NDV(S.b))`（包含假设）；多键时取选择率最低的键，其余键退避；外连接保底为外侧行数。
 - 聚合：`groups = min(各分组列 NDV 之积（退避）, input_rows)`。
@@ -487,8 +486,8 @@ QueryExecutor
 
 ### 6.1 规格
 
-- 功能规格以 **Doris 异步物化视图透明改写**的能力清单为基线：SPJG（Select–Project–Join–Group-by）模式；join 衍生（视图比查询多 join 时，用外键 / 非空约束证明不改变结果）；谓词补偿（查询谓词比视图更严时在视图上补 Filter）；聚合上卷（视图粒度更细时再聚合，要求聚合函数可上卷：`sum` / `count` / `min` / `max`、`bitmap_union` 等）；`UNION` 补偿（视图只覆盖部分分区时与基表剩余部分 UNION；StarRocks 有 `enable_materialized_view_union_rewrite`）。
-- 刷新用 Dynamic Table 增量模型（Hologres / Snowflake），变更源是存储的 `SnapshotDiff::changes_between`。改写时判断 MV 的**新鲜度**是否满足会话要求（**建议**新增会话变量 `mv_rewrite_staleness`，对应 Snowflake 的 target lag、Hologres 的 freshness）。
+- 功能规格以下列**异步物化视图透明改写**能力为基线：SPJG（Select–Project–Join–Group-by）模式；join 衍生（视图比查询多 join 时，用外键 / 非空约束证明不改变结果）；谓词补偿（查询谓词比视图更严时在视图上补 Filter）；聚合上卷（视图粒度更细时再聚合，要求聚合函数可上卷：`sum` / `count` / `min` / `max`、`bitmap_union` 等）；`UNION` 补偿（视图只覆盖部分分区时与基表剩余部分 UNION）。
+- 刷新用 Dynamic Table 增量模型，变更源是存储的 `SnapshotDiff::changes_between`。改写时判断 MV 的**新鲜度**是否满足会话要求（**建议**新增会话变量 `mv_rewrite_staleness`，表示允许的滞后）。
 
 ### 6.2 位置
 
@@ -507,7 +506,7 @@ Cascades：
 代价比较：MV 方案与原方案在同一 Group 内按代价竞争（不是“能改写就改写”）
 ```
 
-- 采用 **Cascades 内改写**而非 RBO 阶段硬改写，与 Doris Nereids、StarRocks 的主路径一致：两者都把 MV 改写结果放进 memo 参与 CBO 选择（StarRocks 另有基于 RBO 的单表快速改写路径，**细节待核实**）。已定见 D11。
+- 采用 **Cascades 内改写**而非 RBO 阶段硬改写：把 MV 改写结果放进 memo 参与 CBO 选择。已定见 D11。
 - 前置约束：Group 的 `LogicalProps` 需要携带**等价类**和**约束（唯一键、外键、非空）**，阶段 2 设计 `LogicalProps` 时就要预留；catalog 需要能声明外键（仅元数据，不强制校验），需与 catalog 负责人对齐。
 - 结构信息计算（SPJG 规范化：等价类、范围谓词、残余谓词三分）放在 `ferrolap-optimizer::mv::StructInfo`，视图在 `CREATE` 时预计算并缓存。
 
@@ -517,10 +516,10 @@ Cascades：
 
 ### 7.1 模型
 
-参考 Databend（其代码注释写明 “The design is inspired by ClickHouse processors”）：执行计划翻译成由 **Processor** 和 **端口**组成的有向图；每个算子按并行度（DOP）展开成多个 Processor 实例。
+执行计划翻译成由 **Processor** 和 **端口**组成的有向图；每个算子按并行度（DOP）展开成多个 Processor 实例。
 
 ```rust
-// ferrolap-exec（伪代码；接口形态与 Databend 主干一致，按 Ferrolap 需要调整）
+// ferrolap-exec（伪代码）
 pub enum Event {
     NeedData,     // 输入为空，等待上游
     NeedConsume,  // 输出已满，等待下游
@@ -549,8 +548,8 @@ impl OutputPort { fn can_push(&self) -> bool; fn push_data(&self, d: Result<Data
                   fn is_need_data(&self) -> bool; fn finish(&self); fn is_finished(&self) -> bool; }
 ```
 
-- `Event` 的五个取值和端口方法名（`push_data` / `pull_data` / `has_data` / `can_push` / `set_need_data` / `is_need_data` / `finish` / `is_finished`）与 Databend 主干一致（已核实）。端口用原子标志位 + 单槽位实现，**天然背压**：下游不 `set_need_data`，上游就只能 `NeedConsume`。
-- **push-pull 结合**：某个 Processor 状态变化后，调度器沿端口边唤醒相邻 Processor 并重新调用其 `event()`（Databend 的执行图调度），既不是纯 pull（火山）也不是纯 push。
+- `Event` 的五个取值和端口方法名（`push_data` / `pull_data` / `has_data` / `can_push` / `set_need_data` / `is_need_data` / `finish` / `is_finished`）。端口用原子标志位 + 单槽位实现，**天然背压**：下游不 `set_need_data`，上游就只能 `NeedConsume`。
+- **push-pull 结合**：某个 Processor 状态变化后，调度器沿端口边唤醒相邻 Processor 并重新调用其 `event()`，既不是纯 pull（火山）也不是纯 push。
 - 状态机：
 
 ```text
@@ -572,18 +571,18 @@ impl OutputPort { fn can_push(&self) -> bool; fn push_data(&self, d: Result<Data
 | 约束 | 不得阻塞，不得 `.await` | 不得做重 CPU（超过约 1 ms 的计算应拆回 Sync） |
 | 唤醒 | 端口事件 / Async 完成回调把 Processor 放回就绪队列 | `tokio::spawn`，完成后经无锁队列通知 CPU 侧 |
 
-这是对比文档风险 8（tokio 与 CPU 密集计算）的直接解法：CPU 计算不在 tokio 线程上跑，tokio 线程只做 IO 和协议，查询再忙也不会饿死连接处理。
+这是架构决策文档风险 8（tokio 与 CPU 密集计算）的直接解法：CPU 计算不在 tokio 线程上跑，tokio 线程只做 IO 和协议，查询再忙也不会饿死连接处理。
 
-### 7.3 时间片与公平（Doris 式）
+### 7.3 时间片与公平
 
-- Doris pipeline 引擎：固定线程池，一个 PipelineTask 运行超过时间片（默认 100 ms）就让出并重新入队；阻塞条件用 Dependency 表达，不占线程（来源：Doris 4.x Pipeline 执行引擎文档）。
-- Ferrolap：调度单元是“**Processor 链段**”（同一线程上连续执行的一串 Sync Processor，相当于 Doris 的 PipelineTask、StarRocks 的 PipelineDriver）。工作线程执行链段时累计 CPU 时间，超过 `time_slice`（默认 100 ms，可按调度组配置）就在 Processor 边界让出，把链段放回所属调度组的就绪队列。
+- 模型：固定线程池，一个任务运行超过时间片（默认 100 ms）就让出并重新入队；阻塞条件用依赖表达，不占线程。
+- Ferrolap：调度单元是“**Processor 链段**”（同一线程上连续执行的一串 Sync Processor）。工作线程执行链段时累计 CPU 时间，超过 `time_slice`（默认 100 ms，可按调度组配置）就在 Processor 边界让出，把链段放回所属调度组的就绪队列。
 - `process()` 必须可切分：每次处理一个 DataBlock（默认 8192 行，对齐 DataFusion `batch_size`），单次 `process()` 远小于时间片；hash 表构建后的大批量输出、排序归并等长任务在算子内部按“最多 N 行 / M 微秒”切分。
 - 让出时更新 vruntime（下一节）。
 
-### 7.4 调度组（Hologres HOS 式）
+### 7.4 调度组
 
-- Hologres HOS：执行上下文（EC）是用户态协作线程；EC 池分数据绑定、查询、后台三类；**Scheduling Group** 按 share 和 vruntime 做类 CFS 的公平调度（来源：Hologres 执行引擎文档）。HOS 内部实现未公开，以下是 Ferrolap 按文档描述做的设计，不是复刻。
+- 模型：执行上下文是用户态协作线程，分数据绑定、查询、后台三类；**调度组**按 share 和 vruntime 做类 CFS 的公平调度。
 
 ```rust
 pub struct SchedulingGroup {
@@ -599,13 +598,13 @@ pub struct SchedulingGroup {
 - 取任务顺序：先查本地队列（保持缓存局部性，本地队列只放与上一个任务同组的任务）；本地为空时从 **vruntime 最小**的非空组取；仍为空时从其他线程偷。组每运行一段，`vruntime += cpu_time × 1024 / shares`。新激活的组 vruntime 设为 `max(自身, 当前最小 vruntime)`，防止长期空闲的组回来后独占 CPU（CFS 的标准做法）。
 - 查询内部：同一查询的所有链段属于同一组；组内多个查询按 FIFO + 时间片轮转。阶段 3 再考虑组内按查询再做一层公平（避免一个大查询的上百个链段挤占同组小查询）。
 - **预设组**：`default`；`background`（GC、Compaction、ANALYZE、MV 刷新，shares 低）；**阶段 1** 起的 `point_query`（抓主键点查，时间片更短、shares 高，默认时间片如 20 ms，已定见 D8）。阶段 0 的查询上下文已带 `SchedulingGroupId`（phase1 §3.5），但阶段 0 不交付生产点查路径，也不启用该组承载线上点查。
-- 阶段 1 把规划为 PointLookup 的语句分到 `point_query` **调度组**（调度隔离，不是资源组 Classifier，也不能替代 PointLookup 计划算子）。**资源组 Classifier**（按用户、来源 IP、语句类型、优化器估计代价把查询分到资源组；语法参考 StarRocks Resource Group 的 Classifier）在**阶段 3**（QE-10）。MVP / 阶段 1 只有调度组，不交付 Classifier。
+- 阶段 1 把规划为 PointLookup 的语句分到 `point_query` **调度组**（调度隔离，不是资源组 Classifier，也不能替代 PointLookup 计划算子）。**资源组 Classifier**（按用户、来源 IP、语句类型、优化器估计代价把查询分到资源组）在**阶段 3**（QE-10）。MVP / 阶段 1 只有调度组，不交付 Classifier。
 
 ### 7.5 并发控制与排队
 
 - 准入（MVP 已有）：全局 `max_concurrent_queries` 信号量 + `queue_timeout`。
-- 阶段 1：每个调度组有 `max_concurrency` + `max_queue_size` + `queue_timeout`（对应 Doris Workload Group 的排队参数、StarRocks 的 `concurrency_limit`）；排队状态在 `SHOW PROCESSLIST` 中可见。
-- 大查询熔断（阶段 3，参考 StarRocks `big_query_cpu_second_limit` / `big_query_scan_rows_limit` / `big_query_mem_limit`）：运行中超过阈值即取消。
+- 阶段 1：每个调度组有 `max_concurrency` + `max_queue_size` + `queue_timeout`；排队状态在 `SHOW PROCESSLIST` 中可见。
+- 大查询熔断（阶段 3，`big_query_cpu_second_limit` / `big_query_scan_rows_limit` / `big_query_mem_limit`）：运行中超过阈值即取消。
 
 ### 7.6 从 ExecutionPlan 到 Processor 图（PipelineBuilder）
 
@@ -620,7 +619,7 @@ pub struct SchedulingGroup {
 | `AggregateExec(Partial)` → `RepartitionExec(Hash)` → `AggregateExec(FinalPartitioned)` | `AggPartialTransform` ×DOP → `LocalShuffle`（按 hash 分发到 DOP 个输出端口）→ `AggFinalTransform` ×DOP |
 | `HashJoinExec` | `HashBuildSink`（breaker，共享 hash 表）+ `HashProbeTransform`；build 完成后发布 runtime filter |
 | `SortExec` / `SortPreservingMergeExec` | `PartialSortTransform` ×DOP + `MergeSortTransform` |
-| `RepartitionExec` / `CoalescePartitionsExec` | `LocalShuffle` / `Merge`（Doris 也有 Local Shuffle） |
+| `RepartitionExec` / `CoalescePartitionsExec` | `LocalShuffle` / `Merge` |
 | 其他尚未迁移的节点 | **`DataFusionIsland`**，见下 |
 
 - **DataFusion 孤岛（过渡期）**：还没有原生 Processor 的子树整体保留为 `ExecutionPlan`，由 `IslandSource`（Async Processor）调用 `execute(partition, task_ctx)` 拉取 `SendableRecordBatchStream`。它跑在 IO 运行时上，所以孤岛内部的 CPU 计算仍在 tokio 线程上——这是过渡期的已知代价，通过先迁移最重的算子（扫描、过滤、聚合、hash join）来缩小。孤岛的子输入如果已是原生 Processor，则通过 `ProcessorStreamAdapter`（实现 `RecordBatchStream`）反向接入。
@@ -656,30 +655,30 @@ pub struct QueryContext {
 ### 7.8 查询生命周期与可观测性
 
 - 查询注册表：`query_id → { session, group, state, start, memory, cancel }`，供 `SHOW PROCESSLIST`、`KILL QUERY`、`/metrics` 使用。
-- Profile：MVP 用 DataFusion `ExecutionPlan::metrics()`（`EXPLAIN ANALYZE`）；阶段 1 起记录 Processor 级指标（CPU 时间、等待时间、行数、字节、被抢占次数、Async 等待时间），汇总成 Doris / StarRocks 风格的 Query Profile。
+- Profile：MVP 用 DataFusion `ExecutionPlan::metrics()`（`EXPLAIN ANALYZE`）；阶段 1 起记录 Processor 级指标（CPU 时间、等待时间、行数、字节、被抢占次数、Async 等待时间），汇总成分层的 Query Profile。
 
 ## 8. 资源组、内存管理与 spill
 
-### 8.1 三层隔离（对比文档第 15 节：调度组、资源组、计算组）
+### 8.1 三层隔离（架构决策文档第 15 节：调度组、资源组、计算组）
 
 | 层级 | 机制 | 阶段 |
 | --- | --- | --- |
-| 进程内 | 调度组（share + vruntime，软隔离）→ Resource Group（加权 + **独占核**，参考 StarRocks `exclusive_cpu_cores`） | 1 / 3 |
-| 进程间 | 共享数据的多计算组（Snowflake / Hologres） | 3 |
+| 进程内 | 调度组（share + vruntime，软隔离）→ Resource Group（加权 + **独占核**，`exclusive_cpu_cores`） | 1 / 3 |
+| 进程间 | 共享数据的多计算组 | 3 |
 
 ### 8.2 Resource Group（阶段 3，属性草案）
 
-| 属性 | 含义 | 参考 |
-| --- | --- | --- |
-| `cpu_weight` | 映射为调度组 shares | StarRocks `cpu_weight`、Doris `cpu_share` |
-| `exclusive_cpu_cores` | 独占的工作线程（单独线程池，不参与共享池偷取，可绑核） | StarRocks |
-| `mem_limit` | 组内存上限（占进程查询内存的比例） | StarRocks `mem_limit`、Doris `memory_limit` |
-| `spill_mem_limit_threshold` | 组内存用到此比例时触发主动 spill | StarRocks 同名属性 |
-| `concurrency_limit` / `max_queue_size` / `queue_timeout` | 并发与排队 | StarRocks / Doris |
-| `big_query_*` | 大查询熔断 | StarRocks |
-| `io_concurrency` | 对象存储并发请求数上限、预取预算（§9.7） | Ferrolap 新增（对象存储优先场景需要） |
+| 属性 | 含义 |
+| --- | --- |
+| `cpu_weight` | 映射为调度组 shares |
+| `exclusive_cpu_cores` | 独占的工作线程（单独线程池，不参与共享池偷取，可绑核） |
+| `mem_limit` | 组内存上限（占进程查询内存的比例） |
+| `spill_mem_limit_threshold` | 组内存用到此比例时触发主动 spill |
+| `concurrency_limit` / `max_queue_size` / `queue_timeout` | 并发与排队 |
+| `big_query_*` | 大查询熔断 |
+| `io_concurrency` | 对象存储并发请求数上限、预取预算（§9.7） |
 
-CPU 隔离不依赖 cgroup（与 StarRocks 一致），容器内也能工作；需要硬隔离时，部署层可把独占线程绑到 cpuset。
+CPU 隔离不依赖 cgroup，容器内也能工作；需要硬隔离时，部署层可把独占线程绑到 cpuset。
 
 ### 8.3 内存管理
 
@@ -707,7 +706,7 @@ DataFusion 55.2 的现状（已核实：检索 `SpillManager` 的使用方和 ha
 策略：
 
 - MVP：hash join 内存不足时，改用 SMJ（55.2 有 `prefer_hash_join` 配置项）**自动重试一次**，并在结果 warning 中说明（已定见 D9）；排序和聚合依赖 DataFusion spill，spill 目录由 `DiskManager` 指向 `<data_dir>/spill`。
-- 阶段 1：自研 **分区 hash join（grace hash join）** Processor：build 侧按 hash 高位分成 2ⁿ 个分区，内存不足时把部分分区写盘，probe 侧对应分区也写盘，再逐对处理（Doris / StarRocks 都已支持 hash join spill）。spill 读写是 Async 任务，不阻塞 CPU 线程。
+- 阶段 1：自研 **分区 hash join（grace hash join）** Processor：build 侧按 hash 高位分成 2ⁿ 个分区，内存不足时把部分分区写盘，probe 侧对应分区也写盘，再逐对处理。spill 读写是 Async 任务，不阻塞 CPU 线程。
 - 主动 spill：组内存达到 `spill_mem_limit_threshold` 时，调度器选组内可 spill 且占用最大的消费者，通知它在下一个 `process()` 边界 spill，而不是等 `try_grow` 失败。
 - spill 文件格式：Arrow IPC（DataFusion `SpillManager` 已采用），可选 lz4 压缩。阶段 1 溢写写本地盘；阶段 3 是否改写对象存储届时评估，须先报项目经理（已定见 §11.3 QE-5）。
 
@@ -870,9 +869,9 @@ impl TableProvider for FerrolapTable {
 ### 9.6 Runtime filter 下推
 
 - **MVP**：利用 DataFusion 55 的**动态过滤器**：`HashJoinExec` build 完成后更新 `DynamicFilterPhysicalExpr`（build 侧键的范围，小 build 侧时还有成员判断，具体形式以 55.2 实现为准），`FilterPushdown` 物理规则把它推到 probe 侧 `DataSourceExec`，`ParquetSource` 打开后续文件 / row group 时用它裁剪。相关配置 `enable_join_dynamic_filter_pushdown`、`enable_topk_dynamic_filter_pushdown`、`enable_aggregate_dynamic_filter_pushdown` 和总开关 `enable_dynamic_filter_pushdown` 在 55.2 中默认均为 true（已核实）。已定见 S7：`PlannedFile` 带 `FileStats`；若 55.2 不能在打开文件前按 Manifest 统计跳过整个文件，阶段 1 由存储扫描路径增加“用 runtime filter 转成的谓词对 FileStats 再裁剪”的钩子。Bloom 在 MVP 不与 Parquet / v1 共用（footer Bloom 与 join 侧执行期 Bloom 用途不同），阶段 1 再定句柄（同意 `watch` 通道）和是否共用格式。
-- **阶段 1 起**：自研 runtime filter 框架（参考 Doris 的 IN / Bloom / MinMax / IN_OR_BLOOM 类型和 StarRocks 的 Local RF / Global RF）：
-  - 规划：优化器在 hash join probe 侧扫描上挂 `ScanPredicate::Runtime(id)`，按 build 侧大小和预估选择率决定是否生成（StarRocks / Doris 的做法）。
-  - 执行：扫描 Processor 的 `event()` 在 filter 未到达、且等待未超时（`runtime_filter_wait_ms`，参考 Doris `runtime_filter_wait_time_ms`，**默认值待核实**）时返回 `Async` 等待；到达后在 split 级（文件统计）、row group 级、行级三层应用。
+- **阶段 1 起**：自研 runtime filter 框架（IN / Bloom / MinMax / IN_OR_BLOOM 类型；Local RF / Global RF）：
+  - 规划：优化器在 hash join probe 侧扫描上挂 `ScanPredicate::Runtime(id)`，按 build 侧大小和预估选择率决定是否生成。
+  - 执行：扫描 Processor 的 `event()` 在 filter 未到达、且等待未超时（`runtime_filter_wait_ms`，**默认值待定**）时返回 `Async` 等待；到达后在 split 级（文件统计）、row group 级、行级三层应用。
   - 跨节点（阶段 1）：build 分布在多个节点时合并成 Global RF，需要 Exchange 协议支持。
 
 ### 9.7 异步 IO 与预取
@@ -981,7 +980,7 @@ pub trait RowStore: Send + Sync {
 | QE-9 Cascades | 2（框架可提前到阶段 1 后半，已定见 D4） | memo、规则、属性 enforcer、代价模型、DPhyp 集成、`EXPLAIN MEMO`；影子模式 → 默认 | 影子模式下 TPC-H 22 条、TPC-DS 派生 99 条全部能出计划且结果与规则优化器一致；切默认前 TPC-DS 派生 SF100 总耗时比规则优化器快 ≥ 20%，单条回退不超过 30%；优化耗时 p99 < 1 s |
 | QE-9b 行列混存计划选择 | 2 | 优化器按代价 / 访问模式在 PointLookup 与列存扫描之间选择；双写一致性以存储 Hybrid / `Committer` 为准。本行是本文 §10.2 的查询引擎里程碑，**不是** §11.3 元数据对齐项 | 同一张 Hybrid 表上：主键等值 / IN 的 `EXPLAIN` 选择 PointLookup，分析型扫描选择列存扫描（或按代价可解释地二选一）；点查与同快照分析查询结果一致；相关 `.slt` 通过 |
 | QE-10 资源组 | 3 | 属性、Classifier、独占核、大查询熔断 | 两组满负载时 CPU 占比与配置份额偏差在 ±10% 以内 |
-| QE-11 MV | 4 | SPJG 改写规则 + MvScan；与 Dynamic Table 刷新联调 | Doris SPJG 能力清单逐项有 `.slt`；SSB 上建 MV 后查询命中改写且加速 |
+| QE-11 MV | 4 | SPJG 改写规则 + MvScan；与 Dynamic Table 刷新联调 | §6 SPJG 能力清单逐项有 `.slt`；SSB 上建 MV 后查询命中改写且加速 |
 
 ### 10.3 人力与依赖
 
@@ -999,15 +998,15 @@ pub trait RowStore: Send + Sync {
 | D1 | 是否以 DataFusion `LogicalPlan` / `Expr` 作为唯一逻辑 IR | 是；Cascades memo 内部用自有算子枚举包住 `Expr` | 自研完整逻辑 IR + Binder 的工作量以人年计；跟随 DataFusion `Expr` 演进的代价用 §2.4 的隔离措施控制 |
 | D2 | MySQL 列名大小写不敏感怎么实现 | 绑定前做作用域感知的 AST 改写，同时向 DataFusion 上游贡献“列名大小写不敏感解析”选项（A + C 并行） | MVP 用改写（可控、可测），上游合入后删掉改写。不自研 Binder 替换 `SqlToRel` |
 | D3 | MVP 是否提前上 DPhyp join 重排（作为 DataFusion `OptimizerRule`） | 是，QE-3 交付 | DataFusion 没有基于代价的多表 join 重排；该模块在阶段 2 可原样复用 |
-| D4 | Cascades 何时启动 | 阶段 1 后半以影子模式起步，阶段 2 切默认 | Cascades 需要长时间打磨（对比文档风险 1）；影子模式不影响线上，能尽早积累计划对比数据 |
+| D4 | Cascades 何时启动 | 阶段 1 后半以影子模式起步，阶段 2 切默认 | Cascades 需要长时间打磨（架构决策文档风险 1）；影子模式不影响线上，能尽早积累计划对比数据 |
 | D5 | Processor 调度器怎么迁移 | DataFusion 孤岛 + 逐个算子替换 | 项目经理 2026-11-13 正式确认。每一步都能 A/B 验证，风险可控 |
 | D6 | ANALYZE 统计存放在哪 | 不可变对象（与数据同一对象存储）+ MetaStore 只存指针 | 与 phase1“MetaStore 只存指针”一致；内部系统表方案需要先有可写的内部表，MVP 不具备 |
 | D7 | NDV 草图的算法与编码 | 采用官方 Apache DataSketches Rust crate **`datasketches` 0.6.0**（Apache-2.0），在 `ferrolap-stats` 中用可合并 HLL（`lg_k` = 12）；`storage-api` 只存不透明字节。不采用 cxx 绑定，也不采用非官方、不与 DataSketches 编解码互通的 HLL crate（不因 ISC 许可证本身排除，总体方案 §4.4 仍允许 ISC）。M4 若 Manifest 体积不可接受，则降级为只在 Manifest / Snapshot 级存草图；HllType、跨语言 hash 与 Puffin 包装在 M4 前与存储最终冻结 | **crates.io 核实（2026-11-13）**：`datasketches` 0.6.0 于 2026-10-29 16:59 UTC（Asia/Shanghai 2026-10-30 00:59）发布，许可证 Apache-2.0，仓库 `apache/datasketches-rust`，是 Apache DataSketches 官方 Rust 组件，当时总下载约 692 万、近 90 日约 501 万。feature `hll` 提供可合并的 `HllSketch` / `HllUnion`，feature `theta` 提供 `ThetaSketch`；README 写明序列化格式经 [DataSketches TCK](https://github.com/apache/datasketches-tck)，用 Java / C++ / Go 夹具测试。示例即为 `HllSketch::new(12, HllType::Hll8)`，对应 p = 12。MSRV 1.86，低于本项目 1.94；目前只支持小端目标；跨语言对同一输入更新时需使用其 `hash::value` 兼容编码。对照：`apache-datasketches` 0.4.0（MIT OR Apache-2.0，2026-11-10）为第三方 C++ cxx 绑定，下载量约 200，不作为首选；`datasketches-sys` 已 yank；`dsrs` 0.6.1 停更于 2021-09。其他 HLL crate 不采用：`hyperloglog` 不因许可证排除（总体方案 §4.4 仍允许 ISC），因其非官方且不与 DataSketches 编解码互通而不采用；`cardinality-estimator` 等同样不声称与 DataSketches 互通。因此按“有成熟且 Apache-2.0/MIT 的兼容实现就用”的已定策略选 B。`storage-api` 只存不透明字节。体积风险与 HllType、跨语言 hash、Puffin `apache-datasketches-theta-v1` blob 包装，**实现待 M4 前与存储最终确认** |
-| D8 | 时间片默认值 | 默认 100 ms（Doris 默认，phase1 §3.5 已写）；`point_query` 组用更短值（如 20 ms） | QE-6 用混合负载实测后再调 |
+| D8 | 时间片默认值 | 默认 100 ms（phase1 §3.5 已写）；`point_query` 组用更短值（如 20 ms） | QE-6 用混合负载实测后再调 |
 | D9 | MVP 中 hash join 内存不足怎么处理 | 报错后改用 SMJ 自动重试一次 | 自研 grace hash join 依赖 Processor 框架，放阶段 1 |
 | D10 | runtime filter 方案 | MVP 用 DataFusion 动态过滤器，阶段 1 自研（含跨节点） | 与 S7、§11.3 QE-8 一致 |
-| D11 | MV 改写放在哪 | 放在 Cascades 内，与原方案按代价竞争（Doris / StarRocks 式） | 阶段 2 设计 `LogicalProps` 时要预留等价类和约束 |
-| D12 | 代价模型形态 | 多维（CPU / 内存 / 网络 / IO）加权（StarRocks 式） | 权重为会话变量，便于实验 |
+| D11 | MV 改写放在哪 | 放在 Cascades 内，与原方案按代价竞争 | 阶段 2 设计 `LogicalProps` 时要预留等价类和约束 |
+| D12 | 代价模型形态 | 多维（CPU / 内存 / 网络 / IO）加权 | 权重为会话变量，便于实验 |
 | D13 | 新增 crate，以及 phase1 Q7 的范围 | 新增 `ferrolap-stats`（阶段 0，不依赖 DataFusion）和 `ferrolap-optimizer`（阶段 1/2）。phase1 Q7 允许直接依赖 DataFusion 的集合为：`ferrolap-query`、`ferrolap-storage-columnar`、`ferrolap-optimizer`、`ferrolap-exec`、`ferrolap-load`。**依赖方向**（数据接入 A2）：`ferrolap-load` 可以依赖 DataFusion，**不得**依赖 `ferrolap-query`；`ferrolap-query` 可以依赖 `ferrolap-load`。禁止依赖 DataFusion 的集合：`ferrolap-types`、`ferrolap-catalog`、`ferrolap-storage-api`、`ferrolap-protocol`、`ferrolap-stats`、`ferrolap-sql` | `ferrolap-stats` 必须独立，否则存储层为写统计要依赖 DataFusion，违反 phase1 §3.3。CI 依赖方向检查须覆盖允许集、禁止集，以及 load 不得依赖 query |
 | D14 | MVP 是否开启 `Utf8View` 与 Parquet `pushdown_filters` | **QE-1 用 TPC-H / ClickBench 对比后再定**，倾向开启 | 与存储 O4 一致；存储侧无依赖 |
 | D15 | 基数估计用什么数据集评测 | 先用 TPC-H / TPC-DS 派生；JOB（IMDB 数据）等许可确认后再加 | 与 phase1 P4 一样运行时获取、不入库 |
@@ -1060,15 +1059,12 @@ pub trait RowStore: Send + Sync {
 
 ### 11.4 待核实的事实
 
-- StarRocks 优化器 task 类名、`PhysicalPropertySet` 等内部类名以其主干源码为准（本文据既有了解，未逐一打开源码核对）。
-- StarRocks / Doris 的直方图默认桶数、统计内部表名、`statistic_auto_collect_ratio` 的口径；Doris `runtime_filter_wait_time_ms` 默认值、`enable_dphyp_optimizer` 当前默认值。
-- Hologres 优化器是否为 Cascades（对比文档已标待确认）；HOS 调度组的具体算法细节。
 - DataFusion 55.2：`ParserOptions.default_null_ordering` 能否表达 MySQL 的 NULL 排序；`GroupValues` / `JoinHashMap` 等内部部件的公开程度；`ParquetSource` 是否有文件级预取配置；`NestedLoopJoinExec` spill 的覆盖范围；sqlparser 0.62 是否保留 hint 注释。动态过滤器能否在打开文件前按 Manifest `FileStats` 跳过整个文件（若不能，按 S7 在阶段 1 加钩子）。
 
 ## 12. 参考资料
 
 **Ferrolap**
-- 架构对比：`docs/architecture/olap-architecture-comparison.md`（PR #1，已合入 main）
+- 架构决策：`docs/architecture/architecture-decisions.md`（PR #1，已合入 main）
 - 单机 MVP 设计：`docs/design/phase1-standalone-mvp.md`（以草案 v5 为准）
 - 《存储层详细设计》r3.16：`docs/design/storage-layer.md`（点查 / 行存接口；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；r3.6+ §8.6 统计；§6.2、§9.6 已与本文 O1–O10 / S2–S12 冻结）
 - 《术语表》（已冻结）：`docs/glossary.md`
@@ -1077,30 +1073,6 @@ pub trait RowStore: Send + Sync {
 **DataFusion（2026-11-13 对照 crates.io `datafusion` 55.2.0 源码核实）**
 - https://crates.io/crates/datafusion/55.2.0 ；子 crate：`datafusion-session`（`TableProvider`、`ScanArgs`、`ScanResult`、`QueryPlanner`、`ExtensionPlanner`、`PhysicalOptimizerRule`）、`datafusion-expr`（`TableScan.statistics_requests`、`TableProviderFilterPushDown`、`ContextProvider`、`ExprPlanner`、`TypePlanner`、`RelationPlanner`）、`datafusion-physical-plan`（`ExecutionPlan`、`StatisticsRegistry`、`StatisticsProvider`、`SpillManager`、`CooperativeExec`）、`datafusion-physical-optimizer`（默认规则链）、`datafusion-optimizer`（默认规则链）、`datafusion-execution`（`MemoryPool`、`FairSpillPool`）、`datafusion-common`（配置项 `enable_ident_normalization`、`enable_dynamic_filter_pushdown` 等）
 - https://docs.rs/datafusion/55.2.0/datafusion/ ；查询优化器指南：https://datafusion.apache.org/library-user-guide/query-optimizer.html
-
-**StarRocks**
-- 系统变量（`cbo_max_reorder_node_use_dp` = 10、`cbo_max_reorder_node_use_exhaustive` = 4、`cbo_max_reorder_node` = 50）：https://docs.starrocks.io/docs/sql-reference/System_variable/
-- 优化器源码：https://github.com/StarRocks/starrocks/tree/main/fe/fe-core/src/main/java/com/starrocks/sql/optimizer
-- CBO 统计信息：https://docs.starrocks.io/docs/using_starrocks/Cost_based_optimizer/
-- Resource Group：https://docs.starrocks.io/docs/administration/management/resource_management/resource_group/
-- 异步物化视图：https://docs.starrocks.io/docs/using_starrocks/async_mv/Materialized_view/
-
-**Apache Doris**
-- Nereids 优化器：https://doris.apache.org/docs/dev/query-acceleration/optimization-technology-principle/query-optimizer/
-- DPhyp 相关 PR：https://github.com/apache/doris/pull/16783 （`max_table_count_use_cascades_join_reorder` = 10）、https://github.com/apache/doris/pull/38739 （`dphyper_limit` = 1000）、https://github.com/apache/doris/pull/29902 、https://github.com/apache/doris/pull/61146 （2026-05 合入外连接重排）
-- Pipeline 执行引擎：https://doris.apache.org/docs/4.x/key-features/pipeline-execution-engine/
-- 异步物化视图改写能力：https://doris.apache.org/docs/4.x/query-acceleration/materialized-view/async-materialized-view/functions-and-demands/
-- Workload Group：https://doris.apache.org/docs/admin-manual/workload-management/workload-group
-
-**Databend**
-- Processor / 端口源码：https://github.com/databendlabs/databend/blob/main/src/query/pipeline/src/core/processor.rs 、https://github.com/databendlabs/databend/blob/main/src/query/pipeline/src/core/port.rs
-- Pipeline 执行源码解读：https://databend-internals.psiace.me/docs/source-reading/pipeline-execution/
-- 优化器：https://docs.databend.com/guides/how-databend-works/how-databend-optimizer-works
-
-**Hologres**
-- 执行引擎（HQE、HOS、Scheduling Group）：https://help.aliyun.com/zh/hologres/product-overview/qe
-- ANALYZE / Auto Analyze：https://help.aliyun.com/zh/hologres/developer-reference/analyze-and-auto-analyze
-- Dynamic Table：https://help.aliyun.com/zh/hologres/user-guide/introduction-to-dynamic-table
 
 **Apache DataSketches（2026-11-13 对照 crates.io / 官方源码核实）**
 - `datasketches` 0.6.0（Apache-2.0）：https://crates.io/crates/datasketches/0.6.0 ；源码与 README：https://github.com/apache/datasketches-rust ；TCK：https://github.com/apache/datasketches-tck ；项目主页：https://datasketches.apache.org
@@ -1112,5 +1084,3 @@ pub trait RowStore: Send + Sync {
 - G. Moerkotte, T. Neumann, “Dynamic Programming Strikes Back”（DPhyp）, SIGMOD 2008
 - G. Moerkotte, P. Fender, M. Eich, “On the Correct and Complete Enumeration of the Core Search Space”, SIGMOD 2013
 - V. Leis et al., “How Good Are Query Optimizers, Really?”（JOB）, VLDB 2015
-- B. Dageville et al., “The Snowflake Elastic Data Warehouse”, SIGMOD 2016
-- X. Jiang et al., “Alibaba Hologres: A Cloud-Native Service for Hybrid Serving/Analytical Processing”, VLDB 2020

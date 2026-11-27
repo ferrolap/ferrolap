@@ -2,7 +2,7 @@
 
 > **日期**：2026-11-13，Asia/Shanghai（UTC+8）
 > **状态**：项目经理已采纳方向。
-> **原则**：PR #1 已有的 `docs/architecture/`、`docs/design/` **保持原地**（已取代的两方对比迁到 `docs/archive/` 除外）。本约定在其旁扩展用户文档与工程文档。
+> **原则**：PR #1 已有的 `docs/architecture/`、`docs/design/` **保持原地**。本约定在其旁扩展用户文档与工程文档。
 
 ---
 
@@ -15,12 +15,11 @@ docs/
 ├── contributing/
 │   └── doc-conventions.md             # 本文
 │
-├── architecture/                      # 【保留】架构选型与总览
-│   ├── olap-architecture-comparison.md
+├── architecture/                      # 【保留】架构决策与总览
+│   ├── architecture-decisions.md
 │   └── overview.md                    # 【待写】短架构概览
 │
-├── archive/
-│   └── doris-vs-starrocks.md          # 从 architecture/ 迁入（已取代，站点不展示）
+├── archive/                           # 已取代文档（站点不展示）
 │
 ├── design/                            # 【保留】技术设计
 │   ├── phase1-standalone-mvp.md
@@ -65,8 +64,7 @@ PR #1 文档合入后的归宿：
 
 | 现有文件 | 合入后位置 | 站点是否展示 |
 | --- | --- | --- |
-| `docs/architecture/olap-architecture-comparison.md` | 不动 | 可选「设计」分组，或仅仓库内 |
-| `docs/architecture/doris-vs-starrocks.md` | **迁到** `docs/archive/doris-vs-starrocks.md` | **不展示**；更新索引与交叉链接 |
+| `docs/architecture/architecture-decisions.md` | 不动 | 可选「设计」分组，或仅仓库内 |
 | `docs/design/phase1-standalone-mvp.md` | 不动（本批换为草案 v5） | 可选「设计」分组 |
 | `docs/README.md` / 根 `README.md` | 随目录更新 | 站点发布后外链 |
 
@@ -159,7 +157,7 @@ last_updated: YYYY-MM-DD
 
 # <模块>详细设计
 
-> **上游**：链到架构对比、MVP、术语表、相关 ADR。
+> **上游**：链到架构决策、MVP、术语表、相关 ADR。
 
 ## 1. 背景与目标
 ## 2. 非目标
