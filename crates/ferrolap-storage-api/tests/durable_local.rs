@@ -360,9 +360,9 @@ async fn close_waits_for_cancelled_put() {
 }
 
 #[tokio::test]
-async fn complete_finishes_after_close_starts() {
+async fn close_does_not_wait_for_an_idle_multipart_upload() {
     maybe_run_kill_helper();
-    let dir = ScratchDir::new("mp-close");
+    let dir = ScratchDir::new("mp-idle-close");
     let store = DurableLocalFileSystem::open(dir.path()).unwrap();
     let path = ObjectPath::from("mp.bin");
     let mut upload = store.put_multipart(&path).await.unwrap();
@@ -372,28 +372,84 @@ async fn complete_finishes_after_close_starts() {
         .unwrap();
 
     let closer = store.clone();
-    let close = std::thread::spawn(move || closer.close());
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        closer.close();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("close must not wait for an idle multipart handle");
+    let err = upload.complete().await.unwrap_err();
+    assert!(
+        err.to_string().contains("closed"),
+        "complete after close must fail, got {err}"
+    );
+
+    let reopened = DurableLocalFileSystem::open(dir.path()).unwrap();
+    let err = reopened.get(&path).await.unwrap_err();
+    assert!(
+        err.to_string().contains("not found")
+            || err.to_string().contains("NotFound")
+            || err.to_string().contains("not found"),
+        "closed idle handle must not publish, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn close_waits_for_an_in_flight_complete() {
+    maybe_run_kill_helper();
+    let dir = ScratchDir::new("mp-close");
+    let store = DurableLocalFileSystem::open(dir.path()).unwrap();
+    let path = ObjectPath::from("mp.bin");
+    let entered = Arc::new(Mutex::new(false));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let entered_flag = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+    store.set_pre_commit_hook(Some(Arc::new(move || {
+        *entered_flag.lock().unwrap() = true;
+        release_hook.wait();
+    })));
+    let mut upload = store.put_multipart(&path).await.unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"payload"))
+        .await
+        .unwrap();
+
+    let complete = tokio::task::spawn_blocking({
+        let mut upload = upload;
+        move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(upload.complete())
+        }
+    });
+
     let started = SystemTime::now();
     loop {
-        assert!(
-            !close.is_finished(),
-            "close must wait for the in-flight multipart upload"
-        );
-        let err = match store.head(&path).await {
-            Err(err) => err,
-            Ok(_) => panic!("object should not be visible before complete"),
-        };
-        if err.to_string().contains("closed") {
+        if *entered.lock().unwrap() {
             break;
         }
         assert!(
             started.elapsed().unwrap() < Duration::from_secs(10),
-            "close did not start rejecting later operations, last error: {err}"
+            "complete did not reach the hook"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(10));
     }
-    upload.complete().await.unwrap();
+
+    let closer = store.clone();
+    let close = std::thread::spawn(move || closer.close());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !close.is_finished(),
+        "close must wait for the in-flight complete"
+    );
+    let mut release = BarrierRelease::new(release);
+    release.release();
     close.join().expect("close thread");
+    complete.await.unwrap().unwrap();
 
     let reopened = DurableLocalFileSystem::open(dir.path()).unwrap();
     let got = reopened.get(&path).await.unwrap().bytes().await.unwrap();

@@ -14,11 +14,10 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
 use futures::stream::{BoxStream, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as StorePath;
@@ -28,6 +27,7 @@ use object_store::{
     Result as ObjResult, UploadPart,
 };
 
+use crate::store_close::{CloseFence, get_opts_with_fenced_body, pipe_stream};
 use ferrolap_common::{Error, Result};
 
 const STORE_NAME: &str = "DurableLocalFileSystem";
@@ -71,7 +71,7 @@ impl DurableLocalFileSystem {
         Ok(Self {
             inner,
             root: canonical,
-            fence: Arc::new(CloseFence::new()),
+            fence: Arc::new(CloseFence::new(STORE_NAME)),
             pre_commit_hook: Arc::new(Mutex::new(None)),
         })
     }
@@ -84,11 +84,13 @@ impl DurableLocalFileSystem {
     /// Wait for in-flight operations, then reject later ones.
     ///
     /// Blocks the calling thread until in-flight I/O finishes, including work
-    /// that outlives a cancelled request future. Open multipart uploads stay
-    /// in flight until `complete`, `abort`, or drop; `close` does not abort
-    /// them. The wait runs on this thread and does not need the caller's
-    /// runtime. Later operations return a generic object-store error.
-    /// Idempotent.
+    /// that outlives a cancelled request future. Close waits only for started
+    /// part operations; an idle multipart handle does not occupy the fence.
+    /// `close` does not abort idle uploads — who should abort them, and when
+    /// staging files are removed, is still open. The wait runs on this thread
+    /// and does not need the caller's runtime. Later operations, including
+    /// `complete` on a previously idle handle, return a generic object-store
+    /// error and must not publish a new file. Idempotent.
     pub fn close(&self) {
         self.fence.close();
     }
@@ -108,10 +110,6 @@ impl DurableLocalFileSystem {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    fn enter(&self) -> ObjResult<FenceGuard> {
-        self.fence.enter()
     }
 }
 
@@ -185,7 +183,6 @@ impl ObjectStore for DurableLocalFileSystem {
         })
         .await?;
         let staged = StagedPath(Some(src));
-        let guard = self.enter()?;
         Ok(Box::new(DurableUpload {
             state: Arc::new(UploadState {
                 dest,
@@ -196,14 +193,13 @@ impl ObjectStore for DurableLocalFileSystem {
             offset: 0,
             hook,
             fence: Arc::clone(&self.fence),
-            guard: Some(guard),
         }))
     }
 
     async fn get_opts(&self, location: &StorePath, options: GetOptions) -> ObjResult<GetResult> {
         let inner = self.inner.clone();
         let location = location.clone();
-        block_on_guarded(&self.fence, move || async move {
+        get_opts_with_fenced_body(Arc::clone(&self.fence), async move {
             inner.get_opts(&location, options).await
         })
         .await
@@ -246,7 +242,7 @@ impl ObjectStore for DurableLocalFileSystem {
     }
 
     fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        fenced_list_stream(&self.fence, self.inner.list(prefix))
+        pipe_stream(Arc::clone(&self.fence), self.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -254,7 +250,10 @@ impl ObjectStore for DurableLocalFileSystem {
         prefix: Option<&StorePath>,
         offset: &StorePath,
     ) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        fenced_list_stream(&self.fence, self.inner.list_with_offset(prefix, offset))
+        pipe_stream(
+            Arc::clone(&self.fence),
+            self.inner.list_with_offset(prefix, offset),
+        )
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
@@ -296,89 +295,6 @@ impl ObjectStore for DurableLocalFileSystem {
         .await
     }
 }
-
-struct CloseFence {
-    state: Mutex<FenceState>,
-    cv: Condvar,
-}
-
-struct FenceState {
-    closed: bool,
-    in_flight: usize,
-}
-
-struct FenceGuard {
-    fence: Arc<CloseFence>,
-}
-
-impl std::fmt::Debug for FenceGuard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FenceGuard")
-    }
-}
-
-impl CloseFence {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(FenceState {
-                closed: false,
-                in_flight: 0,
-            }),
-            cv: Condvar::new(),
-        }
-    }
-
-    fn enter(self: &Arc<Self>) -> ObjResult<FenceGuard> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed {
-            return Err(closed_error());
-        }
-        state.in_flight += 1;
-        Ok(FenceGuard {
-            fence: Arc::clone(self),
-        })
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.closed = true;
-        while state.in_flight > 0 {
-            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
-
-impl Drop for FenceGuard {
-    fn drop(&mut self) {
-        let mut state = self
-            .fence
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.in_flight -= 1;
-        if state.in_flight == 0 {
-            self.fence.cv.notify_all();
-        }
-    }
-}
-
-fn closed_error() -> ObjError {
-    ObjError::Generic {
-        store: STORE_NAME,
-        source: Box::new(ClosedError),
-    }
-}
-
-#[derive(Debug)]
-struct ClosedError;
-
-impl std::fmt::Display for ClosedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("object store is closed")
-    }
-}
-
-impl std::error::Error for ClosedError {}
 
 fn io_error(err: io::Error) -> ObjError {
     ObjError::Generic {
@@ -428,32 +344,6 @@ where
             .block_on(work())
     })
     .await
-}
-
-/// Drive a list stream on a blocking thread that holds the close fence.
-///
-/// The first poll admits the walk (or fails if the store is already closed).
-/// The fence guard lives in the I/O job, so `close()` waits until the walk
-/// finishes even if the caller drops the stream. An unpolled stream holds
-/// no occupancy.
-fn fenced_list_stream<T: Send + 'static>(
-    fence: &Arc<CloseFence>,
-    inner: BoxStream<'static, ObjResult<T>>,
-) -> BoxStream<'static, ObjResult<T>> {
-    let fence = Arc::clone(fence);
-    let collected = async move {
-        block_on_guarded(&fence, move || async move {
-            inner.try_collect::<Vec<T>>().await
-        })
-        .await
-    };
-    futures::stream::once(collected)
-        .map(|result| match result {
-            Ok(items) => futures::stream::iter(items.into_iter().map(Ok)).left_stream(),
-            Err(err) => futures::stream::once(async move { Err(err) }).right_stream(),
-        })
-        .flatten()
-        .boxed()
 }
 
 struct StagedPath(Option<PathBuf>);
@@ -742,7 +632,6 @@ struct DurableUpload {
     offset: u64,
     hook: Option<Hook>,
     fence: Arc<CloseFence>,
-    guard: Option<FenceGuard>,
 }
 
 impl std::fmt::Debug for DurableUpload {
@@ -776,20 +665,18 @@ impl MultipartUpload for DurableUpload {
     }
 
     async fn complete(&mut self) -> ObjResult<PutResult> {
-        // Transfer the upload's existing occupancy. Do not call enter(): close()
-        // may already have set `closed` and be waiting for this upload.
-        let io_guard = self.guard.take().ok_or(ObjError::Generic {
-            store: STORE_NAME,
-            source: Box::new(io::Error::other("upload aborted")),
-        })?;
-        let src = self.src.take().ok_or(ObjError::Generic {
-            store: STORE_NAME,
-            source: Box::new(io::Error::other("upload aborted")),
-        })?;
+        let src = match &self.src {
+            Some(src) => src.clone(),
+            None => {
+                return Err(ObjError::Generic {
+                    store: STORE_NAME,
+                    source: Box::new(io::Error::other("upload aborted")),
+                });
+            }
+        };
         let state = Arc::clone(&self.state);
         let hook = self.hook.clone();
-        run_blocking(move || {
-            let _io_guard = io_guard;
+        let result = run_blocking_guarded(&self.fence, move || {
             let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
             file.sync_all().map_err(io_error)?;
             let metadata = file.metadata().map_err(io_error)?;
@@ -807,40 +694,46 @@ impl MultipartUpload for DurableUpload {
                 version: None,
             })
         })
-        .await
+        .await;
+        if result.is_ok() {
+            self.src = None;
+        }
+        result
     }
 
     async fn abort(&mut self) -> ObjResult<()> {
-        let io_guard = self.guard.take().ok_or(ObjError::Generic {
-            store: STORE_NAME,
-            source: Box::new(io::Error::other("upload aborted")),
-        })?;
-        let src = self.src.take().ok_or(ObjError::Generic {
-            store: STORE_NAME,
-            source: Box::new(io::Error::other("upload aborted")),
-        })?;
-        run_blocking(move || {
-            let _io_guard = io_guard;
+        let src = match &self.src {
+            Some(src) => src.clone(),
+            None => {
+                return Err(ObjError::Generic {
+                    store: STORE_NAME,
+                    source: Box::new(io::Error::other("upload aborted")),
+                });
+            }
+        };
+        let result = run_blocking_guarded(&self.fence, move || {
             std::fs::remove_file(&src).map_err(io_error)?;
             Ok(())
         })
-        .await
+        .await;
+        if result.is_ok() {
+            self.src = None;
+        }
+        result
     }
 }
 
 impl Drop for DurableUpload {
     fn drop(&mut self) {
-        let guard = self.guard.take();
+        // 闲置句柄不占用栅栏；暂存文件何时清理仍待决，这里只做尽力删除。
         if let Some(src) = self.src.take() {
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
                     drop(handle.spawn_blocking(move || {
-                        let _guard = guard;
                         let _ = std::fs::remove_file(src);
                     }));
                 }
                 Err(_) => {
-                    let _guard = guard;
                     let _ = std::fs::remove_file(src);
                 }
             }

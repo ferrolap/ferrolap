@@ -60,7 +60,7 @@ impl FencedObjectStore {
     pub fn wrap(inner: Arc<dyn ObjectStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
-            fence: Arc::new(CloseFence::new()),
+            fence: Arc::new(CloseFence::new("FencedObjectStore")),
         })
     }
 }
@@ -192,7 +192,7 @@ impl ObjectStore for FencedObjectStore {
         }
         let upload = rx.await.unwrap_or_else(|_| Err(generic_err(ClosedError)))?;
         Ok(Box::new(FencedUpload {
-            inner: Mutex::new(Some(upload)),
+            inner: Arc::new(Mutex::new(Some(upload))),
             fence,
         }))
     }
@@ -200,61 +200,10 @@ impl ObjectStore for FencedObjectStore {
     async fn get_opts(&self, location: &StorePath, options: GetOptions) -> ObjResult<GetResult> {
         let inner = Arc::clone(&self.inner);
         let location = location.clone();
-        let fence = Arc::clone(&self.fence);
-        let guard = fence.enter()?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let spawned = thread::Builder::new()
-            .name("ferrolap-object-get".to_owned())
-            .spawn(move || {
-                let _guard = guard;
-                match current_thread_runtime() {
-                    Ok(runtime) => {
-                        runtime.block_on(async move {
-                            match inner.get_opts(&location, options).await {
-                                Ok(got) => {
-                                    let GetResult {
-                                        payload,
-                                        meta,
-                                        range,
-                                        attributes,
-                                    } = got;
-                                    let (chunk_tx, chunk_rx) =
-                                        tokio::sync::mpsc::unbounded_channel();
-                                    let body = payload_to_stream(
-                                        payload,
-                                        meta.clone(),
-                                        range.clone(),
-                                        attributes.clone(),
-                                    );
-                                    let delivered = GetResult {
-                                        payload: GetResultPayload::Stream(receiver_stream(
-                                            chunk_rx,
-                                        )),
-                                        meta,
-                                        range,
-                                        attributes,
-                                    };
-                                    if tx.send(Ok(delivered)).is_err() {
-                                        return;
-                                    }
-                                    pump_stream(body, chunk_tx, &fence).await;
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(Err(err));
-                                }
-                            }
-                        });
-                        drop(runtime);
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(generic_err(err)));
-                    }
-                }
-            });
-        if let Err(err) = spawned {
-            return Err(generic_err(err));
-        }
-        rx.await.unwrap_or_else(|_| Err(generic_err(ClosedError)))
+        get_opts_with_fenced_body(Arc::clone(&self.fence), async move {
+            inner.get_opts(&location, options).await
+        })
+        .await
     }
 
     async fn get_ranges(
@@ -341,13 +290,81 @@ impl ObjectStore for FencedObjectStore {
 }
 
 fn generic_err(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> object_store::Error {
+    store_err("FencedObjectStore", err)
+}
+
+fn store_err(
+    store: &'static str,
+    err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> object_store::Error {
     object_store::Error::Generic {
-        store: "FencedObjectStore",
+        store,
         source: err.into(),
     }
 }
 
-fn current_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+pub(crate) async fn get_opts_with_fenced_body<F>(
+    fence: Arc<CloseFence>,
+    work: F,
+) -> ObjResult<GetResult>
+where
+    F: std::future::Future<Output = ObjResult<GetResult>> + Send + 'static,
+{
+    let guard = fence.enter()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let work_fence = Arc::clone(&fence);
+    let spawned = thread::Builder::new()
+        .name("ferrolap-object-get".to_owned())
+        .spawn(move || {
+            let _guard = guard;
+            match current_thread_runtime() {
+                Ok(runtime) => {
+                    runtime.block_on(async move {
+                        match work.await {
+                            Ok(got) => {
+                                let GetResult {
+                                    payload,
+                                    meta,
+                                    range,
+                                    attributes,
+                                } = got;
+                                let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+                                let body = payload_to_stream(
+                                    payload,
+                                    meta.clone(),
+                                    range.clone(),
+                                    attributes.clone(),
+                                );
+                                let delivered = GetResult {
+                                    payload: GetResultPayload::Stream(receiver_stream(chunk_rx)),
+                                    meta,
+                                    range,
+                                    attributes,
+                                };
+                                if tx.send(Ok(delivered)).is_err() {
+                                    return;
+                                }
+                                pump_stream(body, chunk_tx, &work_fence).await;
+                            }
+                            Err(err) => {
+                                let _ = tx.send(Err(err));
+                            }
+                        }
+                    });
+                    drop(runtime);
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(work_fence.closed_like(err)));
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        return Err(fence.closed_like(err));
+    }
+    rx.await.unwrap_or_else(|_| Err(fence.closed_err()))
+}
+
+pub(crate) fn current_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -380,17 +397,17 @@ fn payload_to_stream(
 }
 
 async fn pump_stream<T: Send + 'static>(
-    mut inner: BoxStream<'static, T>,
-    tx: tokio::sync::mpsc::UnboundedSender<T>,
+    mut inner: BoxStream<'static, ObjResult<T>>,
+    tx: tokio::sync::mpsc::UnboundedSender<ObjResult<T>>,
     fence: &CloseFence,
 ) {
     loop {
-        if fence.is_closed() {
-            break;
-        }
         tokio::select! {
             biased;
-            _ = fence.closed() => break,
+            _ = fence.closed() => {
+                let _ = tx.send(Err(fence.closed_err()));
+                break;
+            }
             item = inner.next() => {
                 match item {
                     Some(item) => {
@@ -405,7 +422,7 @@ async fn pump_stream<T: Send + 'static>(
     }
 }
 
-fn pipe_stream<T: Send + 'static>(
+pub(crate) fn pipe_stream<T: Send + 'static>(
     fence: Arc<CloseFence>,
     inner: BoxStream<'static, ObjResult<T>>,
 ) -> BoxStream<'static, ObjResult<T>> {
@@ -438,6 +455,8 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
                     let _ = tx.send(Err(err));
                 }
                 Ok(guard) => {
+                    let err_tx = tx.clone();
+                    let store = fence.store;
                     let spawned = thread::Builder::new()
                         .name("ferrolap-object-stream".to_owned())
                         .spawn(move || {
@@ -448,12 +467,12 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
                                     drop(runtime);
                                 }
                                 Err(err) => {
-                                    let _ = tx.send(Err(generic_err(err)));
+                                    let _ = tx.send(Err(store_err(store, err)));
                                 }
                             }
                         });
-                    if let Err(_err) = spawned {
-                        // 启动失败时闭包被丢弃，占用释放，接收端看到通道关闭。
+                    if let Err(err) = spawned {
+                        let _ = err_tx.send(Err(store_err(store, err)));
                     }
                 }
             }
@@ -466,7 +485,7 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
 }
 
 struct FencedUpload {
-    inner: Mutex<Option<Box<dyn MultipartUpload>>>,
+    inner: Arc<Mutex<Option<Box<dyn MultipartUpload>>>>,
     fence: Arc<CloseFence>,
 }
 
@@ -479,51 +498,60 @@ impl std::fmt::Debug for FencedUpload {
 #[async_trait]
 impl MultipartUpload for FencedUpload {
     fn put_part(&mut self, data: object_store::PutPayload) -> UploadPart {
-        let part = {
-            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            match inner.as_mut() {
-                Some(upload) => upload.put_part(data),
-                None => {
-                    return Box::pin(async { Err(generic_err(ClosedError)) });
-                }
-            }
-        };
+        let inner = Arc::clone(&self.inner);
         let fence = Arc::clone(&self.fence);
-        Box::pin(async move { drive_to_completion(fence, part).await })
+        Box::pin(async move {
+            drive_to_completion(fence, async move {
+                let part = {
+                    let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    match guard.as_mut() {
+                        Some(upload) => upload.put_part(data),
+                        None => return Err(generic_err(ClosedError)),
+                    }
+                };
+                part.await
+            })
+            .await
+        })
     }
 
     async fn complete(&mut self) -> ObjResult<PutResult> {
-        let Some(mut upload) = self
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        else {
-            return Err(generic_err(ClosedError));
-        };
-        drive_to_completion(
-            Arc::clone(&self.fence),
-            async move { upload.complete().await },
-        )
+        let inner = Arc::clone(&self.inner);
+        drive_to_completion(Arc::clone(&self.fence), async move {
+            let mut upload = {
+                let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.take().ok_or_else(|| generic_err(ClosedError))?
+            };
+            let result = upload.complete().await;
+            if result.is_err() {
+                *inner.lock().unwrap_or_else(PoisonError::into_inner) = Some(upload);
+            }
+            result
+        })
         .await
     }
 
     async fn abort(&mut self) -> ObjResult<()> {
-        let Some(mut upload) = self
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        else {
-            return Err(generic_err(ClosedError));
-        };
-        drive_to_completion(Arc::clone(&self.fence), async move { upload.abort().await }).await
+        let inner = Arc::clone(&self.inner);
+        drive_to_completion(Arc::clone(&self.fence), async move {
+            let mut upload = {
+                let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.take().ok_or_else(|| generic_err(ClosedError))?
+            };
+            let result = upload.abort().await;
+            if result.is_err() {
+                *inner.lock().unwrap_or_else(PoisonError::into_inner) = Some(upload);
+            }
+            result
+        })
+        .await
     }
 }
 
-struct CloseFence {
+pub(crate) struct CloseFence {
     state: Mutex<FenceState>,
     cv: Condvar,
+    store: &'static str,
 }
 
 struct FenceState {
@@ -532,12 +560,12 @@ struct FenceState {
     close_waiters: Vec<std::task::Waker>,
 }
 
-struct FenceGuard {
+pub(crate) struct FenceGuard {
     fence: Arc<CloseFence>,
 }
 
 impl CloseFence {
-    fn new() -> Self {
+    pub(crate) fn new(store: &'static str) -> Self {
         Self {
             state: Mutex::new(FenceState {
                 closed: false,
@@ -545,16 +573,14 @@ impl CloseFence {
                 close_waiters: Vec::new(),
             }),
             cv: Condvar::new(),
+            store,
         }
     }
 
-    fn enter(self: &Arc<Self>) -> ObjResult<FenceGuard> {
+    pub(crate) fn enter(self: &Arc<Self>) -> ObjResult<FenceGuard> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
-            return Err(object_store::Error::Generic {
-                store: "FencedObjectStore",
-                source: Box::new(ClosedError),
-            });
+            return Err(self.closed_err());
         }
         state.in_flight += 1;
         Ok(FenceGuard {
@@ -562,7 +588,7 @@ impl CloseFence {
         })
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let waiters = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.closed = true;
@@ -577,15 +603,19 @@ impl CloseFence {
         }
     }
 
-    fn is_closed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .closed
-    }
-
     fn closed(&self) -> ClosedWatch<'_> {
         ClosedWatch { fence: self }
+    }
+
+    pub(crate) fn closed_err(&self) -> object_store::Error {
+        store_err(self.store, ClosedError)
+    }
+
+    fn closed_like(
+        &self,
+        err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> object_store::Error {
+        store_err(self.store, err)
     }
 }
 
@@ -1023,9 +1053,13 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("close must interrupt body delivery and return");
-        // 工作端已停止交付，调用方收体会因通道关闭而结束，而不是一直等到底层分块。
-        let _ = tokio::time::timeout(Duration::from_secs(2), body)
+        let item = tokio::time::timeout(Duration::from_secs(2), body)
             .await
-            .expect("caller is not stuck after close interrupts delivery");
+            .expect("caller is not stuck after close interrupts delivery")
+            .expect("body task");
+        let err = item
+            .expect("closed interrupt yields an error item")
+            .unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err}");
     }
 }
