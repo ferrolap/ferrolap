@@ -197,10 +197,10 @@ async fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
     stream.write_all(payload).await.unwrap();
 }
 
-/// A handshake response that names `caching_sha2_password` with an empty
-/// first response. opensrv's upstream rule switches exactly this case to
-/// `mysql_native_password` (MVP §6.2: AuthSwitch by the upstream rule).
-fn caching_sha2_handshake(user: &str) -> Vec<u8> {
+/// 声明 `caching_sha2_password` 的握手应答，`first` 为第一个认证应答。
+/// MVP §6.2（2026-11-27 P5 定案）：插件名不是 `mysql_native_password` 就切换，
+/// 与 `first` 是否为空无关，并且丢弃 `first`。
+fn caching_sha2_handshake(user: &str, first: &[u8]) -> Vec<u8> {
     let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
     let mut body = Vec::new();
     body.extend_from_slice(&capabilities.to_le_bytes());
@@ -209,33 +209,133 @@ fn caching_sha2_handshake(user: &str) -> Vec<u8> {
     body.extend_from_slice(&[0u8; 23]);
     body.extend_from_slice(user.as_bytes());
     body.push(0);
-    body.push(0);
+    body.push(u8::try_from(first.len()).unwrap());
+    body.extend_from_slice(first);
     body.extend_from_slice(b"caching_sha2_password\0");
     body
 }
 
-/// Run the handshake through AuthSwitch and send `switch_response`.
-/// Returns the stream and the server's final answer.
-async fn login_via_auth_switch(
+const UPSTREAM_FIXED_SALT: &[u8] = b";X,po_k}>o6^Wz!/kM}N";
+
+/// 从 Protocol 10 问候包取出 20 字节 scramble。
+fn greeting_salt(payload: &[u8]) -> [u8; 20] {
+    assert_eq!(payload[0], 10);
+    let version_end = 1 + payload[1..].iter().position(|byte| *byte == 0).unwrap();
+    let part1 = version_end + 1 + 4;
+    let mut salt = [0u8; 20];
+    salt[..8].copy_from_slice(&payload[part1..part1 + 8]);
+    // filler(1) caps(2) charset(1) status(2) caps(2) auth_len(1) reserved(10)
+    let part2 = part1 + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+    salt[8..].copy_from_slice(&payload[part2..part2 + 12]);
+    salt
+}
+
+/// 发送 caching_sha2 握手，确认 AuthSwitchRequest 带本连接问候包里的 salt，
+/// 再以 `answer(salt)` 作切换后的应答。返回流和服务器最终包。
+async fn login_via_auth_switch_with(
     server: &MysqlServer,
     user: &str,
-    switch_response: &[u8],
+    first: &[u8],
+    answer: impl FnOnce(&[u8; 20]) -> Vec<u8>,
 ) -> (TcpStream, Vec<u8>) {
     let mut stream = TcpStream::connect(server.local_addr()).await.unwrap();
-    let (seq, _greeting) = read_packet(&mut stream).await;
+    let (seq, greeting) = read_packet(&mut stream).await;
     assert_eq!(seq, 0);
-    write_packet(&mut stream, 1, &caching_sha2_handshake(user)).await;
+    let salt = greeting_salt(&greeting);
+    write_packet(&mut stream, 1, &caching_sha2_handshake(user, first)).await;
     let (seq, switch) = read_packet(&mut stream).await;
     assert_eq!(seq, 2);
     assert_eq!(
         switch[0], 0xfe,
         "expected AuthSwitchRequest, got {switch:?}"
     );
-    assert!(switch[1..].starts_with(b"mysql_native_password\0"));
-    write_packet(&mut stream, 3, switch_response).await;
-    let (seq, answer) = read_packet(&mut stream).await;
+    let name = b"mysql_native_password\0";
+    assert!(switch[1..].starts_with(name));
+    let switch_salt = &switch[1 + name.len()..1 + name.len() + 20];
+    assert_eq!(
+        switch_salt,
+        salt.as_slice(),
+        "AuthSwitchRequest must carry this connection's salt"
+    );
+    assert_ne!(switch_salt, UPSTREAM_FIXED_SALT);
+    write_packet(&mut stream, 3, &answer(&salt)).await;
+    let (seq, reply) = read_packet(&mut stream).await;
     assert_eq!(seq, 4);
-    (stream, answer)
+    (stream, reply)
+}
+
+async fn login_via_auth_switch(
+    server: &MysqlServer,
+    user: &str,
+    switch_response: &[u8],
+) -> (TcpStream, Vec<u8>) {
+    let response = switch_response.to_vec();
+    login_via_auth_switch_with(server, user, &[], move |_| response).await
+}
+
+/// 客户端侧 `mysql_native_password`：
+/// `SHA1(password) XOR SHA1(salt || SHA1(SHA1(password)))`。
+fn native_answer(password: &str, salt: &[u8; 20]) -> Vec<u8> {
+    let stage1 = test_sha1(password.as_bytes());
+    let stage2 = test_sha1(&stage1);
+    let mut input = salt.to_vec();
+    input.extend_from_slice(&stage2);
+    let mask = test_sha1(&input);
+    stage1.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect()
+}
+
+/// 测试用 SHA-1，避免为本客户端应答再引入哈希依赖。
+fn test_sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in message.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (index, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[index] = u32::from_be_bytes(*word);
+        }
+        for index in 16..80 {
+            w[index] = (w[index - 3] ^ w[index - 8] ^ w[index - 14] ^ w[index - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (index, word) in w.iter().enumerate() {
+            let (f, k) = match index {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (index, word) in h.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 fn err_code(payload: &[u8]) -> (u16, String) {
@@ -246,20 +346,53 @@ fn err_code(payload: &[u8]) -> (u16, String) {
     )
 }
 
+#[test]
+fn test_sha1_matches_the_mysql_password_vector() {
+    let hex: String = test_sha1(&test_sha1(b"password"))
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    assert_eq!(hex, "2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19");
+}
+
 #[tokio::test]
 async fn caching_sha2_client_is_switched_to_native_password() {
-    // Implicit root, empty password: the switched response is empty.
+    // 隐式 root、空密码：切换后的应答为空。
     let engine = Arc::new(Engine::open());
     let server = start(&engine).await;
     let (stream, answer) = login_via_auth_switch(&server, "root", &[]).await;
     assert_eq!(answer[0], 0x00, "expected OK, got {answer:?}");
     drop(stream);
 
-    // The same flow with a wrong native response is 1045 for known and
-    // unknown users alike.
+    // 切换后给错误的 native 应答，已知和未知用户都是 1045。
     for user in ["root", "ghost"] {
         let (_stream, answer) = login_via_auth_switch(&server, user, &[0x11; 20]).await;
         assert_eq!(err_code(&answer), (1045, "28000".to_owned()), "{user}");
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn non_empty_caching_sha2_answer_is_switched_and_native_answer_logs_in() {
+    let engine = engine_with_app();
+    let server = start(&engine).await;
+    // 模拟 MySQL 8.x 首包：caching_sha2_password 带 32 字节非空应答。
+    let first = [0x5a; 32];
+    let (stream, reply) = login_via_auth_switch_with(&server, "app", &first, |salt| {
+        native_answer(APP_PASSWORD, salt)
+    })
+    .await;
+    assert_eq!(reply[0], 0x00, "expected OK, got {reply:?}");
+    wait_for_app_rows(&engine, 1).await;
+    drop(stream);
+    wait_for_app_rows(&engine, 0).await;
+
+    // 切换后给错误的 native 应答是 1045；首包内容不会被拿去校验。
+    for user in ["app", "ghost"] {
+        let (_stream, reply) =
+            login_via_auth_switch_with(&server, user, &first, |salt| native_answer("wrong", salt))
+                .await;
+        assert_eq!(err_code(&reply), (1045, "28000".to_owned()), "{user}");
     }
     server.shutdown().await.unwrap();
 }

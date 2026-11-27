@@ -45,18 +45,19 @@ impl Accounts {
             .map(|(name, _)| name.as_str())
     }
 
-    /// Check `cred` and return the user name on success.
+    /// 校验 `cred`，成功时返回用户名。
     ///
-    /// Unknown users and wrong passwords produce the same error.
+    /// 未知用户与错误密码返回相同的错误文案和错误码，并走同一条计算路径：
+    /// 未知用户对照 [`UNKNOWN_USER_FAKE_HASH`] 做完整计算，再把结果强制为失败
+    ///（2026-11-27 P5 定案）。阶段 0 只承诺「错误文本、错误码和计算路径一致」，
+    /// 不承诺严格恒定时间。
     pub(crate) fn verify(&self, cred: &Credential) -> Result<String> {
-        // An unknown user gets exactly the error a wrong password gets. The
-        // hash work is skipped for unknown users, so timing is not uniform;
-        // phase 0 only promises that the error does not reveal the account.
-        let stored = self.users.get(&cred.user);
-        let ok = match stored {
-            Some(hash) => credential_matches(cred, hash.as_ref()),
-            None => false,
+        let (stored, known) = match self.users.get(&cred.user) {
+            Some(hash) => (*hash, true),
+            None => (Some(UNKNOWN_USER_FAKE_HASH), false),
         };
+        // 用非短路的 `&`，匹配结果无论成败都会算完。
+        let ok = credential_matches(cred, stored.as_ref()) & known;
         if ok {
             Ok(cred.user.clone())
         } else {
@@ -64,6 +65,14 @@ impl Accounts {
         }
     }
 }
+
+/// 未知用户使用的固定假哈希：`SHA1(SHA1("ferrolap-unknown-user"))`，即
+/// `*DEA0B9634F9087DE5317F72B67F53CBE521C2098`。即便应答碰巧匹配此值也不会登录，
+/// 只是让计算路径与真实账户相同。
+pub(crate) const UNKNOWN_USER_FAKE_HASH: [u8; 20] = [
+    0xDE, 0xA0, 0xB9, 0x63, 0x4F, 0x90, 0x87, 0xDE, 0x53, 0x17, 0xF7, 0x2B, 0x67, 0xF5, 0x3C, 0xBE,
+    0x52, 0x1C, 0x20, 0x98,
+];
 
 fn access_denied(cred: &Credential) -> Error {
     let using = if cred.auth_data.is_empty() && cred.password.is_empty() {
@@ -80,35 +89,41 @@ fn access_denied(cred: &Credential) -> Error {
     )
 }
 
+/// 单个账户的策略与哈希校验。`stored` 为 `None` 表示空密码账户。哈希计算总会跑完
+///（没有存储哈希时用假哈希），再用非短路的 `&` 组合布尔结果。
 fn credential_matches(cred: &Credential, stored: Option<&[u8; 20]>) -> bool {
+    let target = stored.unwrap_or(&UNKNOWN_USER_FAKE_HASH);
     if cred.plugin.is_empty() {
-        // Not a wire protocol: a plaintext password from an in-process caller.
+        // 非线协议：进程内调用方提供的明文密码。
+        let hash_ok = constant_time_eq(&sha1(&sha1(cred.password.as_bytes())), target);
         return match stored {
             None => cred.password.is_empty(),
-            Some(hash) => {
-                !cred.password.is_empty()
-                    && constant_time_eq(&sha1(&sha1(cred.password.as_bytes())), hash)
-            }
+            Some(_) => !cred.password.is_empty() & hash_ok,
         };
     }
-    if cred.plugin != MYSQL_NATIVE_PASSWORD {
-        return false;
-    }
-    match stored {
-        // An empty-password account only accepts an empty response.
+    let plugin_ok = cred.plugin == MYSQL_NATIVE_PASSWORD;
+    let hash_ok = verify_native_password(&cred.scramble, &cred.auth_data, target);
+    let account_ok = match stored {
+        // 空密码账户只接受空应答。
         None => cred.auth_data.is_empty(),
-        Some(hash) => verify_native_password(&cred.scramble, &cred.auth_data, hash),
-    }
+        Some(_) => hash_ok,
+    };
+    plugin_ok & account_ok
 }
 
-/// `mysql_native_password` check.
+/// `mysql_native_password` 校验。
 ///
-/// The client sends `SHA1(password) XOR SHA1(scramble || SHA1(SHA1(password)))`.
-/// With the stored `SHA1(SHA1(password))`, the server recovers the candidate
-/// `SHA1(password)` and checks that hashing it gives the stored value.
+/// 客户端发送 `SHA1(password) XOR SHA1(scramble || SHA1(SHA1(password)))`。
+/// 服务器用已存的 `SHA1(SHA1(password))` 还原候选 `SHA1(password)`，再哈希后与
+/// 存储值比对。
+///
+/// 对任何输入都跑完整计算，包括长度不对或 scramble 为空的情况；这些条件在最后
+/// 折进结果，中途不提前返回。
 pub(crate) fn verify_native_password(scramble: &[u8], auth_data: &[u8], stored: &[u8; 20]) -> bool {
-    if scramble.is_empty() || auth_data.len() != 20 {
-        return false;
+    let shape_ok = !scramble.is_empty() & (auth_data.len() == 20);
+    let mut response = [0u8; 20];
+    for (slot, byte) in response.iter_mut().zip(auth_data.iter()) {
+        *slot = *byte;
     }
     let mut input = Vec::with_capacity(scramble.len() + stored.len());
     input.extend_from_slice(scramble);
@@ -116,17 +131,19 @@ pub(crate) fn verify_native_password(scramble: &[u8], auth_data: &[u8], stored: 
     let mask = sha1(&input);
     let mut candidate = [0u8; 20];
     for (index, byte) in candidate.iter_mut().enumerate() {
-        *byte = auth_data[index] ^ mask[index];
+        *byte = response[index] ^ mask[index];
     }
-    constant_time_eq(&sha1(&candidate), stored)
+    constant_time_eq(&sha1(&candidate), stored) & shape_ok
 }
 
-fn constant_time_eq(left: &[u8; 20], right: &[u8; 20]) -> bool {
+/// 定长、逐字节异或比对，中途不退出。手写实现，不引入 `subtle` 或新 crate；
+/// `black_box` 避免编译器把它优化回短路比较。
+pub(crate) fn constant_time_eq(left: &[u8; 20], right: &[u8; 20]) -> bool {
     let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
+    for index in 0..20 {
+        diff |= std::hint::black_box(left[index] ^ right[index]);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// SHA-1 (FIPS 180-4). Used only for MySQL's native password scheme; this
@@ -340,6 +357,65 @@ mod tests {
         let mut cred = wire("app", "password");
         cred.plugin = "caching_sha2_password".to_owned();
         assert!(accounts.verify(&cred).is_err());
+    }
+
+    #[test]
+    fn unknown_user_fake_hash_is_the_documented_value() {
+        assert_eq!(
+            hex(&UNKNOWN_USER_FAKE_HASH).to_uppercase(),
+            "DEA0B9634F9087DE5317F72B67F53CBE521C2098"
+        );
+        assert_eq!(
+            sha1(&sha1(b"ferrolap-unknown-user")),
+            UNKNOWN_USER_FAKE_HASH
+        );
+    }
+
+    #[test]
+    fn unknown_user_fails_even_with_the_answer_that_matches_the_fake_hash() {
+        // 该应答对假哈希是合法的，哈希校验会通过；未知账户仍强制失败。
+        let accounts = accounts(&[("app", PASSWORD_HASH)]);
+        let cred = wire("ghost", "ferrolap-unknown-user");
+        assert!(verify_native_password(
+            &cred.scramble,
+            &cred.auth_data,
+            &UNKNOWN_USER_FAKE_HASH
+        ));
+        let err = accounts.verify(&cred).unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::AccessDenied);
+        let mut plain = Credential {
+            user: "ghost".to_owned(),
+            password: "ferrolap-unknown-user".to_owned(),
+            ..Credential::default()
+        };
+        assert!(accounts.verify(&plain).is_err());
+        plain.password.clear();
+        assert!(accounts.verify(&plain).is_err());
+    }
+
+    #[test]
+    fn constant_time_eq_compares_every_byte() {
+        let base = [7u8; 20];
+        assert!(constant_time_eq(&base, &base));
+        for index in 0..20 {
+            let mut other = base;
+            other[index] ^= 0x80;
+            assert!(!constant_time_eq(&base, &other), "byte {index}");
+        }
+    }
+
+    #[test]
+    fn malformed_responses_fail_without_panicking() {
+        let stored = sha1(&sha1(b"password"));
+        let good = native_password_response("password", SCRAMBLE);
+        assert!(verify_native_password(SCRAMBLE, &good, &stored));
+        assert!(!verify_native_password(&[], &good, &stored));
+        assert!(!verify_native_password(SCRAMBLE, &good[..19], &stored));
+        let mut long = good.clone();
+        long.push(0);
+        assert!(!verify_native_password(SCRAMBLE, &long, &stored));
+        assert!(!verify_native_password(SCRAMBLE, &[], &stored));
+        assert!(!verify_native_password(SCRAMBLE, &[1u8; 300], &stored));
     }
 
     #[test]
