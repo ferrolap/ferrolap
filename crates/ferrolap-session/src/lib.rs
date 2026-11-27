@@ -11,7 +11,7 @@ mod variables;
 
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
@@ -99,6 +99,8 @@ pub struct Engine {
     /// memory 路径不往里放条目；列存生产路径经
     /// `ColumnarFormat::with_snapshot_cache` 共用这个实例。
     snapshot_cache: Arc<SnapshotCache>,
+    /// 置位后拒绝新的协议会话；由 [`Engine::close_all_sessions`] 设置。
+    shutting_down: AtomicBool,
 }
 
 /// 引擎使用的表格式、提交器与扫描入口（M4 Q7）。
@@ -117,10 +119,7 @@ pub struct EngineStorage {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Stop background tasks, then finish queued transaction cleanup before
-        // the metadata store goes away.
-        self.background.shut_down();
-        self.cleanup.drain();
+        self.shut_down();
     }
 }
 
@@ -219,23 +218,15 @@ impl Engine {
     }
 
     /// Construct an engine using the supplied metadata store and in-memory objects.
+    ///
+    /// 始终使用 memory 表格式（[`MemEngine`]）。注入对象存储并走生产列存格式
+    /// 的路径在 `ferrolap-server`（`run_with_objects` / `open_columnar_engine`），
+    /// 不经过本构造函数。
     pub fn open_with_config_and_store(
         config: &Config,
         metadata: Arc<dyn MetaStore>,
     ) -> Result<Self> {
-        Self::open_with_config_store_and_objects(config, metadata, Arc::new(InMemory::new()))
-    }
-
-    /// Construct an engine using the supplied metadata and object stores.
-    ///
-    /// Hidden from the product API; tests inject a store that can observe and
-    /// hold object writes.
-    #[doc(hidden)]
-    pub fn open_with_config_store_and_objects(
-        config: &Config,
-        metadata: Arc<dyn MetaStore>,
-        objects: Arc<dyn ObjectStore>,
-    ) -> Result<Self> {
+        let objects = Arc::new(InMemory::new());
         let memory_metadata = metadata.clone();
         let memory_objects = objects.clone();
         Self::open_with_storage(config, metadata, objects, move |_| {
@@ -330,7 +321,61 @@ impl Engine {
             memory_limit_percent,
             cleanup: cleanup::Cleanup::default(),
             background: background::Background::default(),
+            shutting_down: AtomicBool::new(false),
         })
+    }
+
+    /// 取消在途协议会话并逐个 [`Self::close_session`]，然后取消并 join 全部后台任务。
+    ///
+    /// 幂等。覆盖 begin、publish、cleanup，以及后续接入同一运行时的 GC、
+    /// Manifest 合并与快照过期任务。
+    pub fn shut_down(&self) {
+        self.close_all_sessions();
+        self.background.shut_down();
+        self.cleanup.drain();
+    }
+
+    /// 非阻塞地拒绝新的后台任务和清理提交，不 join 工作线程。
+    ///
+    /// 供 `Server` 的 Drop 兜底使用：在取消会话之前先封住新写入入口，
+    /// 避免 abort 被送进仍在运行的清理线程。
+    pub fn fence_background_work(&self) {
+        self.cleanup.close_nowait();
+        self.background.close_nowait();
+    }
+
+    /// 取消全部协议会话并对每个会话调用关闭逻辑（与 M5 Q12 的 `close_session` 相同）。
+    ///
+    /// 先拒绝新的协议会话，再取消在途语句的 `CancellationToken`。可重复调用。
+    pub fn close_all_sessions(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let ids: Vec<u64> = self
+            .protocol_sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
+        for id in ids {
+            self.close_session_sync(SessionHandle { id });
+        }
+        for query in self.queries.lock().unwrap().values() {
+            query.cancel.cancel();
+        }
+    }
+
+    fn close_session_sync(&self, session: SessionHandle) {
+        let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        let state = protocol_sessions.remove(&session.id);
+        if state.is_some() {
+            sessions.remove(&session.id);
+        }
+        drop(sessions);
+        drop(protocol_sessions);
+        if let Some(state) = state {
+            state.cancel.cancel();
+        }
     }
 
     /// The metadata store this engine reads and writes.
@@ -420,11 +465,23 @@ impl Engine {
     /// Open a trusted process-local session. Dropping it removes it from the process list.
     pub fn open_embedded_session(&self) -> EmbeddedSession<'_> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.sessions.lock().unwrap().insert(id, String::new());
+        let state = Arc::new(SessionState::new(id, String::new(), None));
+        let mut sessions = self.sessions.lock().unwrap();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            state.cancel.cancel();
+            drop(sessions);
+            return EmbeddedSession {
+                engine: self,
+                id,
+                state,
+                owns_registration: false,
+            };
+        }
+        sessions.insert(id, String::new());
         EmbeddedSession {
             engine: self,
             id,
-            state: Arc::new(SessionState::new(id, String::new(), None)),
+            state,
             owns_registration: true,
         }
     }
@@ -456,6 +513,9 @@ impl Engine {
         admission: Admission,
         run: impl FnOnce(QueryContext) -> F,
     ) -> Result<T> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
         let _load_permit = match admission {
             Admission::Values | Admission::InsertSelect => {
                 Some(self.load_slots.try_acquire().map_err(|_| {
@@ -503,17 +563,23 @@ impl Engine {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let cancel = session.state.cancel.child_token();
         let group = SchedulingGroupId::Default;
-        self.queries.lock().unwrap().insert(
-            id,
-            RunningQuery {
-                session: session.id,
-                user: session.state.user.clone(),
-                group,
-                start,
-                memory_bytes: None,
-                cancel: cancel.clone(),
-            },
-        );
+        {
+            let mut queries = self.queries.lock().unwrap();
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err(Error::internal("engine is shut down"));
+            }
+            queries.insert(
+                id,
+                RunningQuery {
+                    session: session.id,
+                    user: session.state.user.clone(),
+                    group,
+                    start,
+                    memory_bytes: None,
+                    cancel: cancel.clone(),
+                },
+            );
+        }
         let _registration = QueryRegistration {
             engine: self,
             id,
@@ -681,6 +747,9 @@ impl EmbeddedSession<'_> {
 
     /// Parse and execute one SQL statement using this session's current database.
     pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
+        if self.engine.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
         let mut statements = parse_statements(sql)?;
         if statements.is_empty() {
             return Err(Error::parse("expected a SQL statement"));
@@ -945,6 +1014,9 @@ impl QueryBackend for Engine {
     }
 
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
         // Host and other connection attributes stay on ClientInfo / SessionOptions.
         // The principal's username is stored for PROCESSLIST and later CURRENT_USER.
         if opts.dialect != SqlDialectKind::MySql || opts.ident_policy != IdentifierPolicyKind::MySql
@@ -963,6 +1035,9 @@ impl QueryBackend for Engine {
         // change under both locks so close_session cannot interleave.
         let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
         let mut sessions = self.sessions.lock().unwrap();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
         protocol_sessions.insert(id, state);
         sessions.insert(id, user);
         Ok(SessionHandle { id })
@@ -1006,19 +1081,9 @@ impl QueryBackend for Engine {
     }
 
     async fn close_session(&self, session: SessionHandle) {
-        let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
-        let mut sessions = self.sessions.lock().unwrap();
-        let state = protocol_sessions.remove(&session.id);
-        if state.is_some() {
-            sessions.remove(&session.id);
-        }
-        drop(sessions);
-        drop(protocol_sessions);
         // Every admitted statement holds a child of this token, including one
         // registered after this point, so no scan of `queries` is needed.
-        if let Some(state) = state {
-            state.cancel.cancel();
-        }
+        self.close_session_sync(session);
     }
 }
 

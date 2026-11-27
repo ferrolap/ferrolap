@@ -18,7 +18,10 @@ struct Cli {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match ferrolap_server::run_with(cli.config.as_deref()) {
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(server) => {
+            server.close();
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             eprintln!("ferrolapd: {err}");
             ExitCode::from(1)

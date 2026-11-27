@@ -17,7 +17,7 @@
 //! `PREPARE` is aborted by startup recovery, as after an abnormal exit.
 
 use std::future::Future;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
 use ferrolap_common::{Error, Result};
@@ -28,6 +28,35 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 pub(crate) struct Background(Mutex<State>);
 
+struct JoinWatch {
+    finished: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl JoinWatch {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            finished: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn finish(&self) {
+        *self.finished.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut finished = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*finished {
+            finished = self
+                .cv
+                .wait(finished)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
 #[derive(Default)]
 enum State {
     #[default]
@@ -36,6 +65,11 @@ enum State {
         handle: Handle,
         stop: oneshot::Sender<()>,
         thread: thread::JoinHandle<()>,
+    },
+    /// 已拒绝新任务，线程句柄仍在，供后续 `shut_down` 汇合。
+    Stopping {
+        thread: Option<thread::JoinHandle<()>>,
+        done: Arc<JoinWatch>,
     },
     Closed,
 }
@@ -60,7 +94,9 @@ impl Background {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &*state {
             State::Running { handle, .. } => return Ok(handle.clone()),
-            State::Closed => return Err(Error::internal("engine shut down")),
+            State::Closed | State::Stopping { .. } => {
+                return Err(Error::internal("engine shut down"));
+            }
             State::Idle => {}
         }
         let (stop, stopped) = oneshot::channel::<()>();
@@ -91,13 +127,78 @@ impl Background {
     /// Stop every background task and wait until none is running. Later
     /// spawns are refused.
     pub(crate) fn shut_down(&self) {
-        let state = std::mem::replace(
-            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
-            State::Closed,
-        );
-        if let State::Running { stop, thread, .. } = state {
+        let (thread, stop, done) = {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                match &*state {
+                    State::Closed | State::Idle => {
+                        *state = State::Closed;
+                        return;
+                    }
+                    State::Stopping { thread, done } if thread.is_none() => {
+                        let done = Arc::clone(done);
+                        drop(state);
+                        done.wait();
+                        return;
+                    }
+                    _ => {}
+                }
+                match std::mem::replace(&mut *state, State::Closed) {
+                    State::Running { stop, thread, .. } => {
+                        let done = JoinWatch::new();
+                        *state = State::Stopping {
+                            thread: None,
+                            done: Arc::clone(&done),
+                        };
+                        break (thread, Some(stop), done);
+                    }
+                    State::Stopping {
+                        thread: Some(thread),
+                        done,
+                    } => {
+                        *state = State::Stopping {
+                            thread: None,
+                            done: Arc::clone(&done),
+                        };
+                        break (thread, None, done);
+                    }
+                    other => {
+                        *state = other;
+                    }
+                }
+            }
+        };
+        if let Some(stop) = stop {
             let _ = stop.send(());
-            let _ = thread.join();
+        }
+        let _ = thread.join();
+        done.finish();
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = State::Closed;
+    }
+
+    /// 拒绝后续 spawn 并通知后台运行时退出，但不 join 工作线程。
+    ///
+    /// 供 `Server` 的 Drop 兜底使用：不在析构路径上做阻塞等待。
+    /// 若随后仍调用 [`Self::shut_down`]，会接过线程句柄并等待汇合。
+    pub(crate) fn close_nowait(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            State::Closed | State::Stopping { .. } => {}
+            State::Idle => {
+                *state = State::Closed;
+            }
+            State::Running { .. } => {
+                let State::Running { stop, thread, .. } =
+                    std::mem::replace(&mut *state, State::Closed)
+                else {
+                    unreachable!("running");
+                };
+                let _ = stop.send(());
+                *state = State::Stopping {
+                    thread: Some(thread),
+                    done: JoinWatch::new(),
+                };
+            }
         }
     }
 }
@@ -131,6 +232,16 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    struct ReleaseOnSend(Option<std::sync::mpsc::Sender<()>>);
+
+    impl Drop for ReleaseOnSend {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
 
     /// Shutdown waits for a blocking operation already running and drops a
     /// pending task, even when called inside a current-thread runtime.
@@ -171,6 +282,87 @@ mod tests {
     fn an_unused_background_starts_no_thread() {
         let background = Background::default();
         background.shut_down();
+        assert!(matches!(*background.0.lock().unwrap(), State::Closed));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_shut_down_waits_for_the_same_join() {
+        let background = Background::default();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_in_task = finished.clone();
+        let _blocking = background.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                entered_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                finished_in_task.store(true, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+            Ok(())
+        });
+        entered_rx.recv().unwrap();
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let _release = ReleaseOnSend(Some(go_tx));
+            scope.spawn(|| {
+                background.shut_down();
+                let _ = first_tx.send(());
+            });
+            scope.spawn(|| {
+                background.shut_down();
+                let _ = second_tx.send(());
+            });
+            let first_still_waiting = first_rx.recv_timeout(Duration::from_millis(150)).is_err();
+            let second_still_waiting = second_rx.recv_timeout(Duration::from_millis(150)).is_err();
+            drop(_release);
+            first_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first shut_down returns after the work finishes");
+            second_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second shut_down returns after the work finishes");
+            assert!(
+                first_still_waiting,
+                "first shut_down must wait until running work is released"
+            );
+            assert!(
+                second_still_waiting,
+                "second shut_down must wait until running work is released"
+            );
+        });
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "every concurrent shut_down must wait for running work"
+        );
+        assert!(matches!(*background.0.lock().unwrap(), State::Closed));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_nowait_leaves_the_handle_for_a_later_join() {
+        let background = Background::default();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_in_task = finished.clone();
+        let _blocking = background.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                entered_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                finished_in_task.store(true, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+            Ok(())
+        });
+        entered_rx.recv().unwrap();
+        background.close_nowait();
+        background.shut_down();
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "explicit shut_down must still join after a non-blocking fence"
+        );
         assert!(matches!(*background.0.lock().unwrap(), State::Closed));
     }
 }

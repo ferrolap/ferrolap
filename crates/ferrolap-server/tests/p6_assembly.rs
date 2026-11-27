@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::array::Array;
-use ferrolap_catalog::{BeginTxn, MetaTxnManager, TxnKind, TxnManager, TxnOwner, TxnState};
+use ferrolap_catalog::{
+    BeginTxn, MetaError, MetaKey, MetaOp, MetaTxnManager, TxnKind, TxnManager, TxnOwner, TxnState,
+};
 use ferrolap_common::{Config, DbId, ErrorKind, TableId};
 use ferrolap_meta_local::RedbMetaStore;
 use ferrolap_protocol::{Credential, QueryBackend, QueryOutput};
@@ -132,6 +134,62 @@ fn second_start_on_same_data_dir_fails_with_lock_conflict() {
     );
 }
 
+#[test]
+fn drop_without_close_keeps_the_data_dir_lock() {
+    let dir = scratch("drop-no-close");
+    let path = write_config(&dir);
+    let server = ferrolap_server::run_with(Some(&path)).unwrap();
+    drop(server);
+    let err = ferrolap_server::run_with(Some(&path)).unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Conflict);
+}
+
+#[tokio::test]
+async fn drop_without_close_rejects_new_metadata_writes() {
+    let dir = scratch("drop-rejects-writes");
+    let path = write_config(&dir);
+    let server = ferrolap_server::run_with(Some(&path)).unwrap();
+    let old = server.metadata_store();
+    drop(server);
+    let err = ferrolap_server::run_with(Some(&path)).unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Conflict);
+    let result = old
+        .write_batch(vec![MetaOp::Put {
+            key: MetaKey::new("zz/after-drop"),
+            value: "late".into(),
+        }])
+        .await;
+    assert!(
+        matches!(result, Err(MetaError::Unavailable)),
+        "Drop fallback must refuse new writes, got {result:?}"
+    );
+}
+
+#[test]
+fn close_is_idempotent_and_releases_the_lock() {
+    let dir = scratch("close-idempotent");
+    let path = write_config(&dir);
+    let server = ferrolap_server::run_with(Some(&path)).unwrap();
+    server.close();
+    server.close();
+    drop(server);
+    let _server = ferrolap_server::run_with(Some(&path)).unwrap();
+}
+
+#[test]
+fn concurrent_close_waits_and_releases_the_lock() {
+    let dir = scratch("close-concurrent");
+    let path = write_config(&dir);
+    let server = ferrolap_server::run_with(Some(&path)).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.close());
+        scope.spawn(|| server.close());
+    });
+    assert!(server.is_closed());
+    drop(server);
+    let _server = ferrolap_server::run_with(Some(&path)).unwrap();
+}
+
 #[tokio::test]
 async fn catalog_survives_restart_on_the_same_data_dir() {
     let dir = scratch("restart");
@@ -145,6 +203,7 @@ async fn catalog_survives_restart_on_the_same_data_dir() {
             .execute_sql("CREATE TABLE T (id BIGINT NOT NULL)")
             .await
             .unwrap();
+        server.close();
     }
     let server = ferrolap_server::run_with(Some(&path)).unwrap();
     let session = server.open_embedded_session();
@@ -166,7 +225,8 @@ async fn recover_on_startup_aborts_prepare_after_server_restart() {
     let dir = scratch("recover");
     let path = write_config(&dir);
     {
-        let _server = ferrolap_server::run_with(Some(&path)).unwrap();
+        let server = ferrolap_server::run_with(Some(&path)).unwrap();
+        server.close();
     }
     let store = std::sync::Arc::new(
         RedbMetaStore::open(data_dir(&dir).join("meta").join("ferrolap.redb")).unwrap(),
@@ -200,7 +260,8 @@ async fn recover_on_startup_aborts_prepare_after_server_restart() {
     drop(store);
 
     {
-        let _server = ferrolap_server::run_with(Some(&path)).unwrap();
+        let server = ferrolap_server::run_with(Some(&path)).unwrap();
+        server.close();
     }
     let store = std::sync::Arc::new(
         RedbMetaStore::open(data_dir(&dir).join("meta").join("ferrolap.redb")).unwrap(),

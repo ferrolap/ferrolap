@@ -4,7 +4,7 @@ use std::sync::Arc;
 use ferrolap_common::{Error, Result, StorageBackend, StorageConfig};
 use object_store::{ObjectStore, memory::InMemory};
 
-use crate::DurableLocalFileSystem;
+use crate::{DurableLocalFileSystem, ObjectStoreBinding, bind_object_store};
 
 /// Whether the metadata store keeps its state in process memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +25,23 @@ pub enum MetaStoreKind {
 /// `s3` returns `Unsupported` with the message `s3 backend unsupported in
 /// current phase` (M4 Q7 ruling 3, DEP-06); `ferrolapd` exits non-zero.
 pub fn build_object_store(cfg: &StorageConfig) -> Result<Arc<dyn ObjectStore>> {
+    Ok(build_object_store_binding(cfg)?.store)
+}
+
+/// 按配置构造对象存储，并返回对应的关闭栅栏。
+///
+/// `memory` 会包一层 [`crate::FencedObjectStore`]，使 `close()` 等待在途操作。
+/// `local` 的关闭栅栏就是 [`DurableLocalFileSystem::close`]。
+pub fn build_object_store_binding(cfg: &StorageConfig) -> Result<ObjectStoreBinding> {
     match cfg.backend {
-        StorageBackend::Memory => Ok(Arc::new(InMemory::new())),
+        StorageBackend::Memory => Ok(bind_object_store(Arc::new(InMemory::new()))),
         StorageBackend::Local => {
             let root = PathBuf::from(&cfg.data_dir).join("storage");
-            Ok(Arc::new(DurableLocalFileSystem::open(root)?))
+            let store = Arc::new(DurableLocalFileSystem::open(root)?);
+            Ok(ObjectStoreBinding {
+                store: Arc::clone(&store) as Arc<dyn ObjectStore>,
+                close: store,
+            })
         }
         StorageBackend::S3 => Err(Error::unsupported(
             "s3 backend unsupported in current phase",
@@ -44,8 +56,16 @@ pub fn build_object_store_for(
     meta: MetaStoreKind,
     cfg: &StorageConfig,
 ) -> Result<Arc<dyn ObjectStore>> {
+    Ok(build_object_store_binding_for(meta, cfg)?.store)
+}
+
+/// 与 [`build_object_store_for`] 相同，同时返回关闭栅栏。
+pub fn build_object_store_binding_for(
+    meta: MetaStoreKind,
+    cfg: &StorageConfig,
+) -> Result<ObjectStoreBinding> {
     check_meta_object_store_pairing(meta, cfg.backend)?;
-    build_object_store(cfg)
+    build_object_store_binding(cfg)
 }
 
 /// Checks the M1 pairing rule before constructing an object store.

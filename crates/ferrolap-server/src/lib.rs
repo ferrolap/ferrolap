@@ -22,7 +22,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use ferrolap_catalog::MetaStore;
 use ferrolap_common::{Config, Error, Result};
@@ -30,21 +30,112 @@ use ferrolap_meta_local::{DataDirLock, RedbMetaStore};
 use ferrolap_protocol::{ProtocolFrontend, QueryBackend};
 use ferrolap_protocol_mysql::{MysqlFrontend, MysqlServer};
 use ferrolap_session::{Engine, EngineStorage, ParquetScan};
-use ferrolap_storage_api::{MetaStoreKind, build_object_store_for};
-use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteConfig, build_parquet_exec};
+use ferrolap_storage_api::{
+    MetaStoreKind, ObjectStoreClose, bind_object_store, build_object_store_binding_for,
+};
+use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions, build_parquet_exec};
 use object_store::ObjectStore;
 
-/// Owns the assembled engine and holds its data directory lock until shutdown.
+/// 已组装的引擎及其数据目录锁，须经 [`Server::close`] 显式关闭。
 ///
-/// Dropping a server releases resources in this order: the engine (which
-/// cancels its background tasks and drains queued cleanup), then the metadata
-/// store fence (which waits for operations already running and refuses later
-/// ones), then `<data_dir>/LOCK`. Nothing from this server writes metadata or
-/// object storage after the lock is released.
+/// 显式关闭顺序（架构师 M4 Q7 定案第 1 条，2026-11-28 按方案 C 补定）：
+/// 1. 发出停止接受信号，并 join 监听专用运行时（取消在途连接，等待连接
+///    任务与协议侧 `close_session` 退出）；
+/// 2. 经 `CancellationToken` 取消剩余会话，并逐个 `close_session`（同 M5 Q12）；
+/// 3. 关闭引擎：取消并 join 全部后台任务（begin、publish、cleanup，以及后续的
+///    GC、Manifest 合并、快照过期）；
+/// 4. 调用对象存储的 `close()`（幂等，完成 flush / fsync 并等待在途写入）；
+/// 5. 关闭 MetaStore 栅栏；
+/// 6. 最后释放 `LOCK`。
+///
+/// 协议监听由本结构持有，须跑在独立于调用方的专用运行时上。禁止在监听
+/// 专用线程上调用同步 [`Self::close`]。本骨架尚未接入该运行时：`close`
+/// 目前只发出停止接受的信号；在汇合落地前，不得把长期监听接到
+/// `ferrolapd` 的关闭路径。
+///
+/// [`Drop`] 只做兜底：只发停止信号，不 join，取消在途会话、拒绝新写入，
+/// 但不做阻塞 I/O，也不在显式 `close` 之前释放 `LOCK`。未调用 `close`
+/// 就析构时，目录锁会保持到进程退出，以便调用方在同一进程内再次打开
+/// 同一 `data_dir` 之前必须先 [`Server::close`]。
 pub struct Server {
-    engine: Option<Engine>,
-    metadata: Option<Arc<RedbMetaStore>>,
-    _data_dir_lock: Option<DataDirLock>,
+    engine: Option<Box<Engine>>,
+    metadata: Mutex<Option<Arc<RedbMetaStore>>>,
+    store_close: Mutex<Option<Arc<dyn ObjectStoreClose>>>,
+    mysql: Mutex<Option<MysqlServer>>,
+    data_dir_lock: Mutex<Option<DataDirLock>>,
+    close: CloseGate,
+}
+
+/// 协调显式关闭与监听挂载：并发 `close()` 会等到第一次关闭完成；
+/// 关闭开始后不再挂载协议监听。
+struct CloseGate {
+    state: Mutex<CloseState>,
+    cv: Condvar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseState {
+    Open,
+    Closing,
+    Closed,
+}
+
+impl CloseGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CloseState::Open),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// 若已关闭返回 `Already`；若正在关闭则等待完成后返回 `Already`；
+    /// 否则把状态置为正在关闭并返回 `First`。
+    fn begin(&self) -> CloseTurn {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match *state {
+                CloseState::Closed => return CloseTurn::Already,
+                CloseState::Closing => {
+                    state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+                CloseState::Open => {
+                    *state = CloseState::Closing;
+                    return CloseTurn::First;
+                }
+            }
+        }
+    }
+
+    fn finish(&self) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = CloseState::Closed;
+        self.cv.notify_all();
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            CloseState::Closed
+        )
+    }
+
+    /// Drop 时若另一线程正在 `close()`，等到它完成（这次等待属于显式关闭，
+    /// 不是兜底路径上的阻塞 I/O）。
+    fn wait_if_closing(&self) -> CloseState {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while *state == CloseState::Closing {
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        *state
+    }
+}
+
+enum CloseTurn {
+    First,
+    Already,
+}
+
+fn take_mutex<T>(mutex: &Mutex<Option<T>>) -> Option<T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 impl Deref for Server {
@@ -52,18 +143,108 @@ impl Deref for Server {
 
     fn deref(&self) -> &Self::Target {
         self.engine
-            .as_ref()
+            .as_deref()
             .expect("server engine is present until drop")
+    }
+}
+
+impl Server {
+    /// 按定案顺序显式关闭。可重复调用；并发调用会等到第一次关闭完成。
+    pub fn close(&self) {
+        if matches!(self.close.begin(), CloseTurn::Already) {
+            return;
+        }
+        if let Some(mysql) = take_mutex(&self.mysql) {
+            // 契约（方案 C）：这里应发出停止接受信号并 join 监听专用运行时。
+            // 本骨架尚未接入该运行时，目前只发出停止信号；在汇合落地前，
+            // 不得把长期监听接到 ferrolapd 的关闭路径。
+            drop(mysql);
+        }
+        self.engine
+            .as_deref()
+            .expect("server engine")
+            .close_all_sessions();
+        self.engine.as_deref().expect("server engine").shut_down();
+        if let Some(close) = take_mutex(&self.store_close) {
+            close.close();
+        }
+        if let Some(metadata) = take_mutex(&self.metadata) {
+            metadata.close();
+        }
+        drop(take_mutex(&self.data_dir_lock));
+        self.close.finish();
+    }
+
+    /// 把已经在听的协议前端交给本服务器。
+    ///
+    /// 契约：监听须跑在独立于调用方的专用运行时上；[`Self::close`] 第一步
+    /// 发出停止接受信号并 join 该运行时。本骨架尚未接入专用运行时，关闭时
+    /// 只发出停止信号。关闭开始后再次调用会被忽略，传入的监听器会收到停止信号。
+    pub fn attach_mysql(&self, server: MysqlServer) {
+        let _gate = self
+            .close
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*_gate, CloseState::Open) {
+            drop(server);
+            return;
+        }
+        *self.mysql.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
+    }
+
+    /// 是否已经完成显式关闭（`LOCK` 已释放）。
+    pub fn is_closed(&self) -> bool {
+        self.close.is_closed()
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        drop(self.engine.take());
-        if let Some(metadata) = self.metadata.take() {
-            metadata.close();
+        match self.close.wait_if_closing() {
+            CloseState::Closed => {
+                // 显式 close 已经 join 后台任务并释放 LOCK，这里只回收引擎本身。
+                // shut_down 幂等，此时应立即返回。
+                drop(self.engine.take());
+                return;
+            }
+            CloseState::Closing => unreachable!("wait_if_closing 只在 Open 或 Closed 时返回"),
+            CloseState::Open => {}
         }
-        // `_data_dir_lock` is released after this body returns.
+        // 兜底：先非阻塞地封住新的后台任务与清理提交，再取消在途会话，
+        // 并拒绝对象存储与元数据上的新操作。不做阻塞 I/O，不释放 LOCK。
+        if let Some(engine) = self.engine.as_ref() {
+            engine.fence_background_work();
+            engine.close_all_sessions();
+        }
+        drop(take_mutex(&self.mysql));
+        if let Some(close) = self
+            .store_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            close.reject_new();
+        }
+        if let Some(metadata) = self
+            .metadata
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            metadata.reject_new();
+        }
+        if let Some(lock) = take_mutex(&self.data_dir_lock) {
+            std::mem::forget(lock);
+        }
+        if let Some(metadata) = take_mutex(&self.metadata) {
+            std::mem::forget(metadata);
+        }
+        drop(take_mutex(&self.store_close));
+        // 泄漏引擎，避免 Drop 里 join 后台线程或做阻塞 I/O。
+        if let Some(engine) = self.engine.take() {
+            let _ = Box::leak(engine);
+        }
     }
 }
 
@@ -71,27 +252,28 @@ impl fmt::Debug for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Server")
             .field("executor", &self.executor_name())
-            .field("data_dir_lock", &self._data_dir_lock)
+            .field("closed", &self.is_closed())
             .finish()
     }
 }
 
-/// Assemble the process scaffold and validate a configuration file if supplied.
+/// 组装进程骨架；若提供配置文件则先校验。
 ///
-/// With a configuration file this holds `<data_dir>/LOCK`, opens the redb
-/// metadata store and runs startup recovery before returning. The call blocks
-/// the current thread, so async callers should run it on a blocking thread.
-/// The returned [`Server`] dereferences to the [`Engine`] (earlier versions
-/// returned `Arc<Engine>`); see [`Server`] for the order in which dropping it
-/// releases the engine, the metadata store and the lock.
+/// 带配置文件时会占用 `<data_dir>/LOCK`，打开持久元数据存储并做启动恢复
+/// 后返回。本函数阻塞当前线程，异步调用方应放到阻塞线程上执行。返回的
+/// [`Server`] 可解引用为 [`Engine`]。持久路径请先调用 [`Server::close`]
+/// 再释放，见 [`Server`] 的关闭顺序。
 pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
     match config {
         None => {
             println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
             Ok(Arc::new(Server {
-                engine: Some(Engine::open()),
-                metadata: None,
-                _data_dir_lock: None,
+                engine: Some(Box::new(Engine::open())),
+                metadata: Mutex::new(None),
+                store_close: Mutex::new(None),
+                mysql: Mutex::new(None),
+                data_dir_lock: Mutex::new(None),
+                close: CloseGate::new(),
             }))
         }
         Some(path) => {
@@ -166,11 +348,11 @@ fn assemble_persistent(
     metadata: Arc<RedbMetaStore>,
     objects: Option<Arc<dyn ObjectStore>>,
 ) -> Result<Arc<Server>> {
-    let objects = match objects {
-        Some(objects) => objects,
-        None => build_object_store_for(MetaStoreKind::Durable, &loaded.storage)?,
+    let binding = match objects {
+        Some(objects) => bind_object_store(objects),
+        None => build_object_store_binding_for(MetaStoreKind::Durable, &loaded.storage)?,
     };
-    let engine = open_columnar_engine(&loaded, metadata.clone(), objects)?;
+    let engine = open_columnar_engine(&loaded, metadata.clone(), binding.store)?;
     recover(&engine)?;
     let frontends = build_frontends(&loaded, &engine)?;
     let names = frontends
@@ -181,9 +363,12 @@ fn assemble_persistent(
     println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
     println!("config ok ({names}); listen {listen}");
     Ok(Arc::new(Server {
-        engine: Some(engine),
-        metadata: Some(metadata),
-        _data_dir_lock: Some(lock),
+        engine: Some(Box::new(engine)),
+        metadata: Mutex::new(Some(metadata)),
+        store_close: Mutex::new(Some(binding.close)),
+        mysql: Mutex::new(None),
+        data_dir_lock: Mutex::new(Some(lock)),
+        close: CloseGate::new(),
     }))
 }
 
@@ -192,7 +377,7 @@ fn assemble_persistent(
 /// 表格式与提交器共用 `metadata` 和 `objects`，并共用引擎按
 /// `[storage.cache] snapshot_cache_entries` 建的进程快照缓存；查询经
 /// [`build_parquet_exec`] 直接读 Parquet 数据文件，Parquet 元数据缓存是执行器
-/// `RuntimeEnv` 中的那一个。写入参数用 [`ColumnarWriteConfig`] 的默认值。
+/// `RuntimeEnv` 中的那一个。写入参数用 [`ColumnarWriteOptions`] 的默认值。
 /// 不做启动恢复，[`run_with`] 在组装后另行执行。
 pub fn open_columnar_engine(
     config: &Config,
@@ -202,7 +387,7 @@ pub fn open_columnar_engine(
     Engine::open_with_storage(config, metadata.clone(), objects.clone(), |cache| {
         let format = ColumnarFormat::with_snapshot_cache(cache)
             .with_meta(metadata)
-            .with_write_config(ColumnarWriteConfig::default());
+            .with_write_options(ColumnarWriteOptions::default());
         let committer = format.committer(objects)?;
         Ok(EngineStorage {
             format: Arc::new(format),

@@ -25,7 +25,7 @@ use ferrolap_storage_api::{
     ScanPlan, ScanPredicate, ScanRequest, SnapshotCache, StatValue, TableFormat, TableHandle,
     TableHead, WriteOptions, WriteSource, decode_table_head, initial_head_extras,
 };
-use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteConfig};
+use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions};
 use ferrolap_types::{BUCKET_SCHEME_V1, BucketValue, LogicalType, bucket_id};
 use futures::TryStreamExt;
 use object_store::ObjectStore;
@@ -220,7 +220,7 @@ impl Harness {
         let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
         let format = ColumnarFormat::new()
             .with_meta(Arc::clone(&meta))
-            .with_write_config(ColumnarWriteConfig::default());
+            .with_write_options(ColumnarWriteOptions::default());
         let head = format.create(&table, Arc::clone(&store)).await.unwrap();
         publish_head(meta.as_ref(), table.id, &head).await;
         Self {
@@ -852,7 +852,7 @@ async fn columnar_format_shares_an_injected_snapshot_cache() {
     let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
     let format = ColumnarFormat::with_snapshot_cache(Arc::clone(&cache))
         .with_meta(Arc::clone(&meta))
-        .with_write_config(ColumnarWriteConfig::default());
+        .with_write_options(ColumnarWriteOptions::default());
     let head = format.create(&table, Arc::clone(&store)).await.unwrap();
     publish_head(meta.as_ref(), table.id, &head).await;
     let harness = Harness {

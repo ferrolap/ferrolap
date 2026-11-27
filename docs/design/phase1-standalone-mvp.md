@@ -863,11 +863,12 @@ load_error_log_retention = "3d"  # 错误日志保留时间，与 label 保留�
 
 [storage]
 data_dir = "./data"
-backend = "local"              # local | memory；s3 仅在 CI 兼容性测试中使用
+backend = "memory"             # 当前阶段默认 memory，见 #18；local 须显式选择。s3 启动即拒绝（文案：s3 backend unsupported in current phase）
 # root = "s3://bucket/prefix"  # 阶段 1（共享数据，多节点部署必需）
 format = "columnar"            # 默认列存；row 在阶段 1，hybrid 在阶段 2 且须显式声明
-write_buffer_size = "256MB"
-max_files_per_table = 10000
+# 本阶段不开放下面两项用户配置，默认值在内部 ColumnarWriteOptions 中：
+# write_buffer_size = "256MB"
+# max_files_per_table = 10000
 commit_max_retries = 10
 snapshot_retention = "24h"
 orphan_grace_period = "1h"     # 必须大于 max(txn_timeout, stream_load_max_timeout) + gc_clock_skew_margin，否则拒绝启动
@@ -979,6 +980,15 @@ dir = "./log"
 | **M9（可选）Iceberg 只读** | 基于 iceberg-rust 的只读外部 Catalog | **前提**：iceberg-rust 发布支持 arrow/parquet 59.x 且 `iceberg-datafusion` 支持 DataFusion 55.x 的版本（0.11.0 仍为 arrow `^58.4`、datafusion `^54`），同时 MSRV 从 1.94 提高到至少 1.95（0.11.0 要求 1.95）；依赖未对齐则继续作为可选 M9 推迟，不自动纳入阶段 1（阶段 1 已含 HSAP v1）。只依赖上游 apache/iceberg-rust，不依赖自维护分支 |
 
 依赖关系：M0 → M1 → M2 → {M3 → M4} 与 {M5} 并行 → M6（依赖 M4）→ M7（依赖 M5）→ M8。按 2~3 名全职 Rust 工程师估算，约需 12~16 周。
+
+#### M4 关闭顺序、写入参数与默认后端（2026-11-27 定案；关闭路径于 2026-11-28 按方案 C 补定）
+
+- 协议监听由 Server 持有，跑在独立于调用方的专用运行时上（与引擎后台任务相同，不是阶段 3 弹性）。同步 `Server::close()` 必须作为显式步骤加入关闭流程，不能留给 Drop。第一步发出停止接受的信号，并 join 该运行时（取消在途连接、等待连接任务与协议侧 `close_session` 退出），然后再取消剩余会话并对每个会话调用 `close_session`（幂等，同 M5 Q12）、关闭引擎（取消并 join 全部后台任务：begin、publish、cleanup、GC、Manifest 合并、快照过期）、调用对象存储的 `close()` 完成 flush 或 fsync、关闭 MetaStore 栅栏、最后释放 LOCK。`close()` 必须幂等。#51 的 Drop 路径只是兜底：只发停止信号，不 join，不释放 LOCK，不做阻塞 I/O，也不产生新写入。在此汇合落地前，不得把长期监听接到 `ferrolapd` 的关闭路径。须有回归：附接监听且存在在途语句时，同步 `close` 在调用方 current-thread runtime 上也能结束，且 LOCK 释放后对象存储不再出现新文件。禁止在监听专用线程上调用同步 `close`。
+- 列存写入参数本阶段不开放用户配置。放进内部的 `ColumnarWriteOptions` 结构体，带默认值，测试通过 builder 注入，不新增 `[storage]` 配置项。实际使用的值记录在段 footer 里；读取端只依赖文件里记录的值。
+- `backend=s3` 启动失败，进程以非零码退出，报错信息为「s3 backend unsupported in current phase」（DEP-06 Unsupported）。未知的 backend 值返回 `InvalidArgument`。以前会静默回退到 memory，见[已知差异](../reference/compatibility-differences.md)。
+- 注入对象存储的测试一律使用生产列存格式。旧的「注入对象存储但仍走 memory 表格式」入口已删除，`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
+- 默认后端：文档中标注为「当前阶段默认 memory，见 #18」，保留对象存储优先的原则。
+
 
 阶段 1 / 阶段 2 的 HSAP 与导入交付不纳入上述 M0–M9，已拍板排期如下：
 

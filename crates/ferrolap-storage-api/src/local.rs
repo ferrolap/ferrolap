@@ -6,20 +6,20 @@
 //! `sync_all` on the file, `rename` or `hard_link`, then `sync_all` on the
 //! parent directory (and on the parents of any directories this write created).
 //!
-//! [`DurableLocalFileSystem::close`] is the object-store-side close fence. It
-//! waits for in-flight operations and then rejects later ones. It does not
-//! depend on the caller's runtime. This is the counterpart of the MetaStore
-//! fence; it does not replace that fence and is not wired into `Server` drop
-//! in this change.
+//! [`DurableLocalFileSystem::close`] 是对象存储侧的关闭栅栏：等待在途操作
+//! 结束后拒绝后续操作，且不依赖调用方运行时。这是 MetaStore 栅栏的对应物，
+//! 并不取代它。`Server::close` 在释放 `<data_dir>/LOCK` 之前调用它；
+//! `Server` 的 Drop 兜底路径不调用 `close`（不做阻塞 I/O）。
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
 use futures::stream::{BoxStream, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as StorePath;
@@ -29,6 +29,7 @@ use object_store::{
     Result as ObjResult, UploadPart,
 };
 
+use crate::store_close::{CloseFence, get_opts_with_fenced_body, pipe_stream};
 use ferrolap_common::{Error, Result};
 
 const STORE_NAME: &str = "DurableLocalFileSystem";
@@ -72,7 +73,7 @@ impl DurableLocalFileSystem {
         Ok(Self {
             inner,
             root: canonical,
-            fence: Arc::new(CloseFence::new()),
+            fence: Arc::new(CloseFence::new(STORE_NAME)),
             pre_commit_hook: Arc::new(Mutex::new(None)),
         })
     }
@@ -82,14 +83,13 @@ impl DurableLocalFileSystem {
         &self.root
     }
 
-    /// Wait for in-flight operations, then reject later ones.
+    /// 等待在途操作结束后，拒绝后续操作。
     ///
-    /// Blocks the calling thread until in-flight I/O finishes, including work
-    /// that outlives a cancelled request future. Open multipart uploads stay
-    /// in flight until `complete`, `abort`, or drop; `close` does not abort
-    /// them. The wait runs on this thread and does not need the caller's
-    /// runtime. Later operations return a generic object-store error.
-    /// Idempotent.
+    /// 阻塞当前线程，直到在途 I/O 结束，包括已取消请求留下的工作。关闭只等待
+    /// 已开始的分片操作；闲置的分片句柄不占用栅栏，`close` 不等待它们结束，
+    /// 也不对目录做 `#<n>` 清扫。终止责任在句柄所有者于结束时 abort 或 Drop。
+    /// 等待在本线程上进行，不依赖调用方运行时。后续操作（包括对闲置句柄调用
+    /// `complete` / `put_part`）必须失败，且不得把暂存发布为正式对象。可重复调用。
     pub fn close(&self) {
         self.fence.close();
     }
@@ -110,9 +110,15 @@ impl DurableLocalFileSystem {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+}
 
-    fn enter(&self) -> ObjResult<FenceGuard> {
-        self.fence.enter()
+impl crate::ObjectStoreClose for DurableLocalFileSystem {
+    fn close(&self) {
+        DurableLocalFileSystem::close(self);
+    }
+
+    fn reject_new(&self) {
+        self.fence.reject_new();
     }
 }
 
@@ -174,31 +180,29 @@ impl ObjectStore for DurableLocalFileSystem {
         let hook = self.hook();
         let staged = dest.clone();
         let root = self.root.clone();
-        let (file, src) = run_blocking_guarded(&self.fence, move || {
+        let (file, staged) = run_blocking_guarded(&self.fence, move || {
             ensure_durable_parents(&staged, &root)?;
-            new_staged_upload(&staged, &root)
+            let (file, src) = new_staged_upload(&staged, &root)?;
+            Ok((file, StagedPath(Some(src))))
         })
         .await?;
-        let staged = StagedPath(Some(src));
-        let guard = self.enter()?;
         Ok(Box::new(DurableUpload {
             state: Arc::new(UploadState {
                 dest,
                 root: self.root.clone(),
                 file: Mutex::new(file),
             }),
-            src: Some(staged.disarm()),
+            src: Arc::new(Mutex::new(Some(staged.disarm()))),
             offset: 0,
             hook,
             fence: Arc::clone(&self.fence),
-            guard: Some(guard),
         }))
     }
 
     async fn get_opts(&self, location: &StorePath, options: GetOptions) -> ObjResult<GetResult> {
         let inner = self.inner.clone();
         let location = location.clone();
-        block_on_guarded(&self.fence, move || async move {
+        get_opts_with_fenced_body(Arc::clone(&self.fence), async move {
             inner.get_opts(&location, options).await
         })
         .await
@@ -241,7 +245,9 @@ impl ObjectStore for DurableLocalFileSystem {
     }
 
     fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        fenced_list_stream(&self.fence, self.inner.list(prefix))
+        let inner = self.inner.clone();
+        let prefix = prefix.cloned();
+        pipe_stream(Arc::clone(&self.fence), move || inner.list(prefix.as_ref()))
     }
 
     fn list_with_offset(
@@ -249,7 +255,12 @@ impl ObjectStore for DurableLocalFileSystem {
         prefix: Option<&StorePath>,
         offset: &StorePath,
     ) -> BoxStream<'static, ObjResult<ObjectMeta>> {
-        fenced_list_stream(&self.fence, self.inner.list_with_offset(prefix, offset))
+        let inner = self.inner.clone();
+        let prefix = prefix.cloned();
+        let offset = offset.clone();
+        pipe_stream(Arc::clone(&self.fence), move || {
+            inner.list_with_offset(prefix.as_ref(), &offset)
+        })
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
@@ -268,10 +279,12 @@ impl ObjectStore for DurableLocalFileSystem {
         options: CopyOptions,
     ) -> ObjResult<()> {
         let inner = self.inner.clone();
+        let root = self.root.clone();
         let from = from.clone();
         let to = to.clone();
         block_on_guarded(&self.fence, move || async move {
-            inner.copy_opts(&from, &to, options).await
+            inner.copy_opts(&from, &to, options).await?;
+            persist_copied_or_renamed(&inner, &from, &to, &root, false)
         })
         .await
     }
@@ -283,97 +296,42 @@ impl ObjectStore for DurableLocalFileSystem {
         options: RenameOptions,
     ) -> ObjResult<()> {
         let inner = self.inner.clone();
+        let root = self.root.clone();
         let from = from.clone();
         let to = to.clone();
         block_on_guarded(&self.fence, move || async move {
-            inner.rename_opts(&from, &to, options).await
+            inner.rename_opts(&from, &to, options).await?;
+            persist_copied_or_renamed(&inner, &from, &to, &root, true)
         })
         .await
     }
 }
 
-struct CloseFence {
-    state: Mutex<FenceState>,
-    cv: Condvar,
-}
-
-struct FenceState {
-    closed: bool,
-    in_flight: usize,
-}
-
-struct FenceGuard {
-    fence: Arc<CloseFence>,
-}
-
-impl std::fmt::Debug for FenceGuard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("FenceGuard")
+/// 复制或改名完成后，把目标文件和相关目录项刷盘，与 `durable_put` 对齐。
+/// `renamed` 为真且源、目标不在同一目录时，还要同步源目录。
+fn persist_copied_or_renamed(
+    inner: &LocalFileSystem,
+    from: &StorePath,
+    to: &StorePath,
+    root: &Path,
+    renamed: bool,
+) -> ObjResult<()> {
+    let dest = inner.path_to_filesystem(to)?;
+    if dest.is_file() {
+        let file = std::fs::File::open(&dest).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
     }
-}
-
-impl CloseFence {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(FenceState {
-                closed: false,
-                in_flight: 0,
-            }),
-            cv: Condvar::new(),
+    fsync_ancestors_through(dest.parent().unwrap_or_else(|| Path::new(".")), root)?;
+    if renamed {
+        let src = inner.path_to_filesystem(from)?;
+        let src_parent = src.parent().unwrap_or_else(|| Path::new("."));
+        let dest_parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        if src_parent != dest_parent {
+            fsync_ancestors_through(src_parent, root)?;
         }
     }
-
-    fn enter(self: &Arc<Self>) -> ObjResult<FenceGuard> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed {
-            return Err(closed_error());
-        }
-        state.in_flight += 1;
-        Ok(FenceGuard {
-            fence: Arc::clone(self),
-        })
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.closed = true;
-        while state.in_flight > 0 {
-            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
+    Ok(())
 }
-
-impl Drop for FenceGuard {
-    fn drop(&mut self) {
-        let mut state = self
-            .fence
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.in_flight -= 1;
-        if state.in_flight == 0 {
-            self.fence.cv.notify_all();
-        }
-    }
-}
-
-fn closed_error() -> ObjError {
-    ObjError::Generic {
-        store: STORE_NAME,
-        source: Box::new(ClosedError),
-    }
-}
-
-#[derive(Debug)]
-struct ClosedError;
-
-impl std::fmt::Display for ClosedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("object store is closed")
-    }
-}
-
-impl std::error::Error for ClosedError {}
 
 fn io_error(err: io::Error) -> ObjError {
     ObjError::Generic {
@@ -385,16 +343,22 @@ fn io_error(err: io::Error) -> ObjError {
 async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> ObjResult<T> + Send + 'static,
 ) -> ObjResult<T> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle
-            .spawn_blocking(work)
-            .await
-            .map_err(|err| ObjError::Generic {
-                store: STORE_NAME,
-                source: Box::new(err),
-            })?,
-        Err(_) => work(),
+    // 持有栅栏的工作走独立线程，不占用调用方运行时的阻塞线程池，
+    // 避免同步 close 与池内任务互相等待。
+    if tokio::runtime::Handle::try_current().is_err() {
+        return work();
     }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    thread::Builder::new()
+        .name("ferrolap-local-store".to_owned())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .map_err(io_error)?;
+    rx.await.map_err(|_| ObjError::Generic {
+        store: STORE_NAME,
+        source: Box::new(io::Error::other("local store worker dropped")),
+    })?
 }
 
 async fn run_blocking_guarded<T: Send + 'static>(
@@ -425,37 +389,15 @@ where
     .await
 }
 
-/// Drive a list stream on a blocking thread that holds the close fence.
-///
-/// The first poll admits the walk (or fails if the store is already closed).
-/// The fence guard lives in the I/O job, so `close()` waits until the walk
-/// finishes even if the caller drops the stream. An unpolled stream holds
-/// no occupancy.
-fn fenced_list_stream<T: Send + 'static>(
-    fence: &Arc<CloseFence>,
-    inner: BoxStream<'static, ObjResult<T>>,
-) -> BoxStream<'static, ObjResult<T>> {
-    let fence = Arc::clone(fence);
-    let collected = async move {
-        block_on_guarded(&fence, move || async move {
-            inner.try_collect::<Vec<T>>().await
-        })
-        .await
-    };
-    futures::stream::once(collected)
-        .map(|result| match result {
-            Ok(items) => futures::stream::iter(items.into_iter().map(Ok)).left_stream(),
-            Err(err) => futures::stream::once(async move { Err(err) }).right_stream(),
-        })
-        .flatten()
-        .boxed()
-}
-
 struct StagedPath(Option<PathBuf>);
 
 impl StagedPath {
     fn disarm(mut self) -> PathBuf {
         self.0.take().expect("staged path")
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
     }
 }
 
@@ -661,9 +603,13 @@ fn fsync_parent(path: &Path) -> ObjResult<()> {
     }
 }
 
+static NEXT_STAGED_SUFFIX: AtomicU64 = AtomicU64::new(1);
+
 fn new_staged_upload(base: &Path, root: &Path) -> ObjResult<(File, PathBuf)> {
-    let mut suffix = 1;
+    // 进程内单调递增，避免成功发布后空出的 `#<n>` 被下一笔上传复用，
+    // 从而被尚未清理的旧句柄误删或误发布。
     loop {
+        let suffix = NEXT_STAGED_SUFFIX.fetch_add(1, Ordering::Relaxed);
         let path = staged_upload_path(base, suffix);
         match OpenOptions::new()
             .read(true)
@@ -672,7 +618,7 @@ fn new_staged_upload(base: &Path, root: &Path) -> ObjResult<(File, PathBuf)> {
             .open(&path)
         {
             Ok(file) => return Ok((file, path)),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => suffix += 1,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) if err.kind() == ErrorKind::NotFound => ensure_durable_parents(&path, root)?,
             Err(err) => return Err(io_error(err)),
         }
@@ -733,11 +679,10 @@ struct UploadState {
 
 struct DurableUpload {
     state: Arc<UploadState>,
-    src: Option<PathBuf>,
+    src: Arc<Mutex<Option<PathBuf>>>,
     offset: u64,
     hook: Option<Hook>,
     fence: Arc<CloseFence>,
-    guard: Option<FenceGuard>,
 }
 
 impl std::fmt::Debug for DurableUpload {
@@ -771,74 +716,187 @@ impl MultipartUpload for DurableUpload {
     }
 
     async fn complete(&mut self) -> ObjResult<PutResult> {
-        // Transfer the upload's existing occupancy. Do not call enter(): close()
-        // may already have set `closed` and be waiting for this upload.
-        let io_guard = self.guard.take().ok_or(ObjError::Generic {
-            store: STORE_NAME,
-            source: Box::new(io::Error::other("upload aborted")),
-        })?;
-        let src = self.src.take().ok_or(ObjError::Generic {
-            store: STORE_NAME,
-            source: Box::new(io::Error::other("upload aborted")),
-        })?;
+        // 先取得暂存路径的独占所有权，再准入并启动后台任务。
+        // 清理守卫覆盖排队、执行和结果交付：调用方取消或 complete 失败时
+        // 都尽力删除未发布的暂存文件。
+        let src = self
+            .src
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| ObjError::Generic {
+                store: STORE_NAME,
+                source: Box::new(io::Error::other("upload aborted")),
+            })?;
+        let guard = match self.fence.enter() {
+            Ok(guard) => guard,
+            Err(err) => {
+                // 失败的 complete 须尽力删除未发布暂存，不把清理权放回句柄。
+                let _ = std::fs::remove_file(&src);
+                return Err(err);
+            }
+        };
         let state = Arc::clone(&self.state);
         let hook = self.hook.clone();
-        run_blocking(move || {
-            let _io_guard = io_guard;
-            let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
-            file.sync_all().map_err(io_error)?;
-            let metadata = file.metadata().map_err(io_error)?;
-            drop(file);
-            if let Some(hook) = hook {
-                hook();
-            }
-            std::fs::rename(&src, &state.dest).map_err(io_error)?;
-            fsync_ancestors_through(
-                state.dest.parent().unwrap_or_else(|| Path::new(".")),
-                &state.root,
-            )?;
-            Ok(PutResult {
-                e_tag: Some(get_etag(&metadata)),
-                version: None,
-            })
+        let mut staged = StagedPath(Some(src));
+        let (result, mut leftover) = run_blocking(move || {
+            let _guard = guard;
+            let work = (|| {
+                let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
+                file.sync_all().map_err(io_error)?;
+                let metadata = file.metadata().map_err(io_error)?;
+                drop(file);
+                if let Some(hook) = hook {
+                    hook();
+                }
+                let src = staged
+                    .take()
+                    .ok_or_else(|| io_error(io::Error::other("upload aborted")))?;
+                match std::fs::rename(&src, &state.dest) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        staged = StagedPath(Some(src));
+                        return Err(io_error(err));
+                    }
+                }
+                fsync_ancestors_through(
+                    state.dest.parent().unwrap_or_else(|| Path::new(".")),
+                    &state.root,
+                )?;
+                Ok(PutResult {
+                    e_tag: Some(get_etag(&metadata)),
+                    version: None,
+                })
+            })();
+            Ok((work, staged))
         })
-        .await
+        .await?;
+        if let Some(path) = leftover.take() {
+            // 同步或发布失败：立刻尽力删除，不把清理权放回句柄。
+            let _ = std::fs::remove_file(&path);
+        }
+        result
     }
 
     async fn abort(&mut self) -> ObjResult<()> {
-        let io_guard = self.guard.take().ok_or(ObjError::Generic {
-            store: STORE_NAME,
-            source: Box::new(io::Error::other("upload aborted")),
-        })?;
-        let src = self.src.take().ok_or(ObjError::Generic {
-            store: STORE_NAME,
-            source: Box::new(io::Error::other("upload aborted")),
-        })?;
-        run_blocking(move || {
-            let _io_guard = io_guard;
-            std::fs::remove_file(&src).map_err(io_error)?;
-            Ok(())
+        let src = self
+            .src
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| ObjError::Generic {
+                store: STORE_NAME,
+                source: Box::new(io::Error::other("upload aborted")),
+            })?;
+        let src_slot = Arc::clone(&self.src);
+        let guard = match self.fence.enter() {
+            Ok(guard) => guard,
+            Err(err) => {
+                if std::fs::remove_file(&src).is_ok() || !src.exists() {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
+        let mut staged = StagedPath(Some(src));
+        let (result, mut leftover) = run_blocking(move || {
+            let _guard = guard;
+            let work = (|| {
+                let src = staged
+                    .take()
+                    .ok_or_else(|| io_error(io::Error::other("upload aborted")))?;
+                match std::fs::remove_file(&src) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        staged = StagedPath(Some(src));
+                        Err(io_error(err))
+                    }
+                }
+            })();
+            Ok((work, staged))
         })
-        .await
+        .await?;
+        if let Some(path) = leftover.take() {
+            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
+        }
+        result
     }
 }
 
 impl Drop for DurableUpload {
     fn drop(&mut self) {
-        let guard = self.guard.take();
-        if let Some(src) = self.src.take() {
+        // 闲置句柄不占用栅栏。Drop 只尽力删除本句柄未发布的暂存，不得发布，
+        // 也不得删除其它上传的文件。进程崩溃或泄漏留下的 `#<n>` 由 §5.7 GC 清理。
+        let src = self
+            .src
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(src) = src {
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
                     drop(handle.spawn_blocking(move || {
-                        let _guard = guard;
                         let _ = std::fs::remove_file(src);
                     }));
                 }
                 Err(_) => {
-                    let _guard = guard;
                     let _ = std::fs::remove_file(src);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod staged_path_tests {
+    use super::StagedPath;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn staging_file(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ferrolap-staged-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::write(&path, b"payload").unwrap();
+        path
+    }
+
+    fn drop_unstarted_work(path: PathBuf) {
+        // 模拟 complete / abort 在提交后台任务前就把守卫放进闭包，
+        // 任务尚未开始就被丢弃时，未发布的暂存文件仍会被删除。
+        let work = {
+            let mut staged = StagedPath(Some(path));
+            move || {
+                let _ = staged.take();
+                Ok::<(), ()>(())
+            }
+        };
+        drop(work);
+    }
+
+    #[test]
+    fn dropping_an_unstarted_complete_closure_deletes_the_staging_file() {
+        let path = staging_file("complete");
+        drop_unstarted_work(path.clone());
+        assert!(
+            !path.exists(),
+            "unstarted complete must delete the staging file"
+        );
+    }
+
+    #[test]
+    fn dropping_an_unstarted_abort_closure_deletes_the_staging_file() {
+        let path = staging_file("abort");
+        drop_unstarted_work(path.clone());
+        assert!(
+            !path.exists(),
+            "unstarted abort must delete the staging file"
+        );
     }
 }

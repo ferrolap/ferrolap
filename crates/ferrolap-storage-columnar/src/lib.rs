@@ -55,34 +55,97 @@ use crate::handle::{FormatState, write_initial_snapshot};
 
 const COLUMNAR_KEYS: &[KeysType] = &[KeysType::DupKeys];
 
-/// Return the table-independent writer properties for the Parquet V0 segment
-/// format: ZSTD(3), 1M-row row groups, about 8192 rows per page, page-level
-/// statistics, and 64-byte column-index truncation (storage design §6.2).
+/// 返回与表无关的 Parquet v0 段写入属性，使用
+/// [`ColumnarWriteOptions::default`]（存储设计 §6.2）。
 ///
-/// Segments add per-table settings on top: dictionary encoding for string
-/// columns, a Bloom filter on the first sort-key column, `sorting_columns`,
-/// and the `ferrolap.*` footer keys.
+/// 段还会叠加表级设置：字符串列的字典编码、第一个排序键列的 Bloom 过滤器、
+/// `sorting_columns`，以及 `ferrolap.*` footer 键（含实际使用的写入参数）。
 pub fn parquet_v0_writer_properties() -> WriterProperties {
-    segment::base_properties().build()
+    segment::base_properties(&ColumnarWriteOptions::default()).build()
 }
 
-/// Write-path limits (storage design §6.2–§6.3).
+/// 列存写入参数（存储设计 §6.2–§6.3）。本阶段不开放用户配置，也不新增
+/// `[storage]` 配置项；[`Default`] 给出生产默认值，测试通过 builder 注入。
+///
+/// 实际使用的值写入段 footer（`ferrolap.write.*`）。读取端只看文件里记录的
+/// 值，不回退到进程内这份默认值来解释已有段：扫描路径使用 Parquet 自身的
+/// 元数据，如需核对写入参数请用 [`ColumnarWriteOptions::from_segment_footer`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ColumnarWriteConfig {
-    /// Flush a `(writer, bucket)` MemTable once it holds this many bytes.
-    /// Default 256 MiB.
+pub struct ColumnarWriteOptions {
+    /// 单个 `(writer, bucket)` MemTable 达到该字节数时 flush。默认 256 MiB。
     pub write_buffer_size: u64,
-    /// `max_files_per_table`: reject writes that would make the current
-    /// Snapshot reference more data files than this. Default 10,000.
+    /// 当前 Snapshot 引用的数据文件数上限。默认 10,000。
     pub max_files_per_table: u32,
+    /// 行组行数上限。默认 1,048,576。
+    pub max_row_group_rows: usize,
+    /// 数据页行数上限。默认 8,192。
+    pub data_page_rows: usize,
+    /// 列索引截断字节数。默认 64。
+    pub column_index_truncate: usize,
+    /// ZSTD 压缩级别。默认 3。
+    pub zstd_level: i32,
 }
 
-impl Default for ColumnarWriteConfig {
+impl Default for ColumnarWriteOptions {
     fn default() -> Self {
         Self {
             write_buffer_size: 256 * 1024 * 1024,
             max_files_per_table: 10_000,
+            max_row_group_rows: 1024 * 1024,
+            data_page_rows: 8192,
+            column_index_truncate: 64,
+            zstd_level: 3,
         }
+    }
+}
+
+impl ColumnarWriteOptions {
+    /// 从默认值开始的 builder，供测试注入。
+    pub fn builder() -> Self {
+        Self::default()
+    }
+
+    /// 设置 MemTable flush 阈值（字节）。
+    pub fn write_buffer_size(mut self, value: u64) -> Self {
+        self.write_buffer_size = value;
+        self
+    }
+
+    /// 设置单表数据文件数上限。
+    pub fn max_files_per_table(mut self, value: u32) -> Self {
+        self.max_files_per_table = value;
+        self
+    }
+
+    /// 设置行组行数上限。
+    pub fn max_row_group_rows(mut self, value: usize) -> Self {
+        self.max_row_group_rows = value;
+        self
+    }
+
+    /// 设置数据页行数上限。
+    pub fn data_page_rows(mut self, value: usize) -> Self {
+        self.data_page_rows = value;
+        self
+    }
+
+    /// 设置列索引截断长度。
+    pub fn column_index_truncate(mut self, value: usize) -> Self {
+        self.column_index_truncate = value;
+        self
+    }
+
+    /// 设置 ZSTD 压缩级别。
+    pub fn zstd_level(mut self, value: i32) -> Self {
+        self.zstd_level = value;
+        self
+    }
+
+    /// 从段 footer 的键值对恢复写入时实际使用的参数。
+    ///
+    /// 缺少本阶段写入的 `ferrolap.write.*` 键时返回 `None`，不填默认值。
+    pub fn from_segment_footer(entries: &[parquet::file::metadata::KeyValue]) -> Option<Self> {
+        segment::options_from_footer(entries)
     }
 }
 
@@ -121,8 +184,8 @@ impl ColumnarFormat {
 
     /// Set write-path limits. Call before [`Self::committer`]: the committer
     /// copies `max_files_per_table` for its commit-time check.
-    pub fn with_write_config(self, config: ColumnarWriteConfig) -> Self {
-        self.state.set_write_config(config);
+    pub fn with_write_options(self, options: ColumnarWriteOptions) -> Self {
+        self.state.set_write_options(options);
         self
     }
 

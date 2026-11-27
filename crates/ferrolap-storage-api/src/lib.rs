@@ -34,9 +34,11 @@ mod phase0;
 mod predicate;
 mod prune;
 mod snapshot_cache;
+mod store_close;
 
 pub use backend::{
-    MetaStoreKind, build_object_store, build_object_store_for, check_meta_object_store_pairing,
+    MetaStoreKind, build_object_store, build_object_store_binding, build_object_store_binding_for,
+    build_object_store_for, check_meta_object_store_pairing,
 };
 pub use codec::{decode_table_head, encode_table_head, table_head_expect_from_get};
 pub use commit::{
@@ -71,5 +73,8 @@ pub use predicate::{
 
 pub use prune::{PruneResult, evaluate_predicate, prune_files};
 pub use snapshot_cache::{SnapshotCache, SnapshotCacheMetrics};
+pub use store_close::{
+    FencedObjectStore, NoopStoreClose, ObjectStoreBinding, ObjectStoreClose, bind_object_store,
+};
 
 pub use ferrolap_catalog::{CommitExtras, MetaExpect, MetaKey, MetaOp, MetaWrite};

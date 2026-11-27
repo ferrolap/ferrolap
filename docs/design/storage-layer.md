@@ -1,7 +1,7 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.17（架构师已确认），回写 M4 Q6b 评审遗留两项定案：对象不可变与按路径做缓存键、C5 单侧裁剪。
-> **日期**：2026-11-27
+> **状态**：草案 r3.18（架构师已确认），回写 M4 Q7 定案及 2026-11-28 关闭路径补定（方案 C）。
+> **日期**：2026-11-28
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
 >
@@ -36,6 +36,14 @@
 ---
 
 ## 0. 修订说明
+
+### r3.17 → r3.18（2026-11-27，架构师对 M4 Q7 待决问题的定案，北京时间约 21:24；2026-11-28 按方案 C 补定关闭路径）
+
+- §4.2：当前阶段默认后端标为「当前阶段默认 memory，见 #18」，保留对象存储优先的原则；`Engine::open()` 仍为 memory。
+- §6.2：列存写入参数收入内部 `ColumnarWriteOptions`（带默认值，测试用 builder 注入），本阶段不开放 `[storage]` 配置项；实际使用的值写入段 footer（`ferrolap.write.*`），读取端只依赖文件里记录的值。
+- §7.3：同步 `Server::close()` 采用方案 C：协议监听由 Server 持有，跑在独立于调用方的专用运行时上（与引擎后台任务相同，不是阶段 3 弹性）。第一步发出停止接受的信号并 join 该运行时（取消在途连接、等待连接任务与协议侧 `close_session` 退出），然后再取消剩余会话、关闭引擎、关闭对象存储、关闭 MetaStore 栅栏、释放 LOCK。`close()` 必须幂等。#51 的 Drop 路径只做兜底：只发停止信号，不 join，不释放 LOCK，不做阻塞 I/O，也不产生新写入。在汇合落地前，不得把长期监听接到 `ferrolapd` 的关闭路径。禁止在监听专用线程上调用同步 `close`。
+- §7.3：闲置的对象存储 multipart 句柄不占用关闭栅栏；`close()` 不等待、不依赖它们结束。句柄所有者在请求或会话结束时 abort 或 Drop。关闭后对闲置句柄调用 `complete` / `put_part` 必须失败，且不得把暂存 rename / hard_link 为正式对象。未发布的 `#<n>` 暂存在 abort、失败的 complete 以及句柄 Drop 时尽力删除；`close()` 不对目录做 `#<n>` 清扫。进程崩溃或句柄泄漏留下的 `#<n>`，由 §5.7 GC 在超过 `orphan_grace_period` 且通过进行中事务保护后清理（M4 Q8）。LOCK 释放后，迟到的 Drop 只可以删除该句柄自己未发布的暂存，不得发布，不得删除其它上传的文件。
+- `backend=s3` 启动失败、进程非零退出，文案为 `s3 backend unsupported in current phase`；未知 backend 返回 `InvalidArgument`。以前会静默回退到 memory，记入已知差异文档。
 
 ### r3.16 → r3.17（2026-11-27，架构师对 M4 Q6b 评审遗留两项的定案，北京时间 20:16）
 
@@ -630,9 +638,9 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 
 | 后端 | 实现 | 阶段 0 | 说明 |
 | --- | --- | --- | --- |
-| `local` | `DurableLocalFileSystem`：包装 `object_store::local::LocalFileSystem`（§4.3） | 默认 | root = `<data_dir>/storage`（v3 §5.6） |
-| `memory` | `object_store::memory::InMemory` | 测试 | 存储一致性套件 |
-| `s3` | `object_store::aws::AmazonS3` | 仅 CI 冒烟 | 每日对 MinIO 跑存储一致性套件（Q3 已定） |
+| `local` | `DurableLocalFileSystem`：包装 `object_store::local::LocalFileSystem`（§4.3） | 已实现 | root = `<data_dir>/storage`（v3 §5.6）。对象存储优先的目标后端，须在配置中显式选择 |
+| `memory` | `object_store::memory::InMemory` | 当前阶段默认，见 #18 | 省略 `storage.backend` 时使用；对象随进程消失。`Engine::open()` 也走 memory 路径 |
+| `s3` | 尚未落地 | 启动即拒绝 | 文案为 `s3 backend unsupported in current phase`（DEP-06 Unsupported），进程以非零码退出。以前会静默回退到 memory，见已知差异文档 |
 
 ### 4.3 `LocalFileSystem` 的实际行为（object_store 0.13.2 `src/local.rs`，已核实）
 
@@ -1012,8 +1020,10 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 | Bloom filter | 按表属性 `bloom_filter_columns` 开启（`set_column_bloom_filter_enabled`），默认只对排序键首列开启 | 见 §8.4 |
 | 字典编码 | 字符串列开启 | |
 | 排序声明 | `set_sorting_columns`（Parquet 标准字段） | 供 DataFusion 识别文件内有序 |
-| footer key-value | `ferrolap.segment.format=parquet-v0`、`ferrolap.schema.version`、`ferrolap.table.id` | 格式版本同时写入 Manifest（v3 §5.6） |
+| footer key-value | `ferrolap.segment.format=parquet-v0`、`ferrolap.schema.version`、`ferrolap.table.id`，以及实际使用的写入参数 `ferrolap.write.buffer_size` / `max_files_per_table` / `row_group_rows` / `data_page_rows` / `column_index_truncate` / `compression` | 格式版本同时写入 Manifest（v3 §5.6）。读取端只看文件里记录的值与 Parquet 自身元数据，不回退到进程内默认写入参数来解释已有段 |
 | 字段 field id | 每个 Arrow / Parquet 字段写入 `PARQUET_FIELD_ID_META_KEY`，值 = `ColumnId` | **从 MVP 第一批写入就要打上**（O8）。DataFusion 55.2 默认按列名匹配；查询侧将在 M7 安装按 field id 匹配的 `PhysicalExprAdapterFactory`。不打 id 的旧文件无法在 `RENAME COLUMN` 后按 ID 对齐 |
+
+本阶段这些写入参数放在内部结构体 `ColumnarWriteOptions` 中，带上表默认值；测试通过 builder 注入，不新增 `[storage]` 配置项（架构师 M4 Q7 定案第 2 条）。
 
 ### 6.3 小文件保护
 
@@ -1200,17 +1210,19 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 ### 7.3 列存生产路径（M4 Q7）
 
-`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（默认仍为 `memory`，issue #18）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
+`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（当前阶段默认 memory，见 #18）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
 
 各后端的效果：
 
 - `memory`（默认）：只有元数据（redb）跨重启保留，对象随进程消失，重启后已有表的数据不可读。
 - `local`：对象写入 `<data_dir>/storage`（`DurableLocalFileSystem`），数据跨重启保留。
-- `s3`：启动时返回 `Unsupported`（此前会静默改用内存对象存储）。
+- `s3`：启动失败，进程以非零码退出，报错信息为「s3 backend unsupported in current phase」（此前会静默回退到 memory，见已知差异文档）。
 
 `/metrics` 是 `ferrolap-http` 路由挂载后才有的能力；当前 `ferrolapd` 入口只做组装，不启动 HTTP 服务。
 
-已知限制：`Server` 释放时不调用本地对象存储的 `close()`（属于 #51 的 Drop 路径，本项不改）。被取消的 INSERT 在请求侧写段或 Manifest 时，阻塞线程上的写入可能在 `LOCK` 释放后才完成，留下未被任何 Snapshot 引用的对象（不影响已发布数据；当前生产路径可能积留这些对象，留待后续 GC 清理）。是否把对象存储关闭栅栏接入 `Server` 的释放顺序需架构师决定。
+关闭顺序（架构师 M4 Q7 定案第 1 条，2026-11-28 按方案 C 补定）：协议监听由 Server 持有，跑在独立于调用方的专用运行时上（与引擎后台任务相同，不是阶段 3 弹性）。同步 `Server::close()` 是显式步骤，第一步发出停止接受的信号，并 join 该运行时（取消在途连接、等待连接任务与协议侧 `close_session` 退出），然后再取消剩余会话并对每个会话调用 `close_session`（幂等，同 M5 Q12）；关闭引擎，取消并 join 全部后台任务（begin、publish、cleanup、GC、Manifest 合并、快照过期）；调用对象存储的 `close()` 完成 flush / fsync（必须幂等）；关闭 MetaStore 栅栏；最后释放 `LOCK`。`close()` 必须幂等。#51 的 Drop 路径只是兜底：只发停止信号，不 join，不释放 `LOCK`，不做阻塞 I/O，也不产生新写入。在此汇合落地前，不得把长期监听接到 `ferrolapd` 的关闭路径。须有回归：附接监听且存在在途语句时，同步 `close` 在调用方 current-thread runtime 上也能结束，且 `LOCK` 释放后对象存储不再出现新文件。禁止在监听专用线程上调用同步 `close`。被取消但已完成的写入若未被任何 Snapshot 引用，留待后续 GC 清理。
+
+闲置的对象存储 multipart 句柄（已创建、尚未 `complete` / `abort`、且当前没有已准入栅栏的在途 I/O；不是 tablet / fragment / segment）不占用关闭栅栏；`close()` 不等待、不依赖它们结束。句柄所有者在请求或会话结束时 abort 或 Drop。关闭后对闲置句柄调用 `complete` / `put_part` 必须失败，且不得把暂存 rename / hard_link 为正式对象。未发布的 `#<n>` 暂存在 abort、失败的 complete 以及句柄 Drop 时尽力删除；`close()` 不对目录做 `#<n>` 清扫。进程崩溃或句柄泄漏留下的 `#<n>`，由 §5.7 GC 在超过 `orphan_grace_period` 且通过进行中事务保护后清理（M4 Q8）。LOCK 释放后，迟到的 Drop 只可以删除该句柄自己未发布的暂存，不得发布，不得删除其它上传的文件。列存生产路径目前走 `put_opts(..., PutMode::Create)`，不走 multipart，但合约与本地实现仍覆盖 multipart。
 
 ## 8. 索引与统计
 

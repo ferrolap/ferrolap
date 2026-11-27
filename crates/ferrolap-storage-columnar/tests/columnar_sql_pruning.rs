@@ -31,7 +31,7 @@ use ferrolap_storage_api::{
     CommitOutcome, Committer, TableFormat, WriteOptions, WriteSource, decode_table_head,
     initial_head_extras,
 };
-use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteConfig, build_parquet_exec};
+use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions, build_parquet_exec};
 use ferrolap_types::LogicalType;
 use futures::TryStreamExt;
 use object_store::ObjectStore;
@@ -98,7 +98,7 @@ impl Fixture {
         let catalog = MetaCatalogStore::new(Arc::clone(&meta));
         let format = ColumnarFormat::new()
             .with_meta(Arc::clone(&meta))
-            .with_write_config(ColumnarWriteConfig::default());
+            .with_write_options(ColumnarWriteOptions::default());
         let db = catalog.create_database("db").await.unwrap();
         let id = catalog.allocate_table_id().await.unwrap();
         let mut table = TableMeta::duplicate_column(

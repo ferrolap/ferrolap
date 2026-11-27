@@ -20,7 +20,7 @@ use ferrolap_storage_api::{
 use object_store::ObjectStore;
 use parquet::file::properties::WriterProperties;
 
-use crate::ColumnarWriteConfig;
+use crate::ColumnarWriteOptions;
 use crate::bucket::BucketRouter;
 use crate::budget::{MemReservation, TxnShared};
 use crate::faults::{FaultInjector, FaultPoint};
@@ -61,7 +61,7 @@ pub(crate) struct WriterInit {
     pub txn: TxnId,
     pub opts: WriteOptions,
     pub faults: FaultInjector,
-    pub config: ColumnarWriteConfig,
+    pub config: ColumnarWriteOptions,
     pub base_files: u32,
 }
 
@@ -81,7 +81,7 @@ pub(crate) struct ColumnarWriter {
     txn: TxnId,
     opts: WriteOptions,
     faults: FaultInjector,
-    config: ColumnarWriteConfig,
+    config: ColumnarWriteOptions,
     base_files: u32,
     state: Arc<FormatState>,
     shared: Arc<TxnShared>,
@@ -116,7 +116,7 @@ fn file_limit_error(files: u64, limit: u32) -> Error {
 impl ColumnarWriter {
     pub(crate) fn new(init: WriterInit) -> Result<Self> {
         let sort = sort_positions(&init.table)?;
-        let props = table_properties(&init.table, &sort);
+        let props = table_properties(&init.table, &sort, &init.config);
         let router = BucketRouter::new(&init.table, init.txn.0)?;
         let buckets = match &init.table.bucket_scheme {
             ferrolap_catalog::BucketScheme::Random { buckets }

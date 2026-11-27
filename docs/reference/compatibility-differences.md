@@ -47,3 +47,11 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 | --- | --- | --- | --- |
 | `EXPLAIN` 的 `pushdown` 归因 | 按列判定「有统计」：只要某个文件在该列上有 min 或 max（含只有一侧的情况），该列上的比较谓词就显示 `Inexact`，即使本次查询实际没有裁掉任何文件；分桶裁剪也按列归因，同一列上没参与选桶的其他等值谓词同样显示 `Inexact` | 只影响 `EXPLAIN` 诊断，不改变结果；残余过滤仍保留 | M4 Q6 保守处理 |
 | C5 缺一侧边界时的单侧裁剪 | **M4 Q7 起已支持**：文件某列 max 为 `None`（C5：进位后不是合法 UTF-8）时只用 min 裁剪，缺 min 时同理只用 max，缺的一侧按无界处理；截断后的字符串 min 仍作为下界使用。FLOAT / DOUBLE 仍不用 min/max 裁剪（C2） | 单侧边界只能排除文件，不能证明整文件满足；结果不变 | 架构师 M4 Q6b 定案第 2 条；规则见[存储设计](../design/storage-layer.md) §8.6 |
+
+## 存储后端
+
+| 项 | Ferrolap 行为 | 对照 / 说明 | 决策 |
+| --- | --- | --- | --- |
+| `backend = "s3"` 启动 | 构造对象存储时返回 `Unsupported`，报错信息为 `s3 backend unsupported in current phase`；`ferrolapd` 以非零码退出（退出码 1） | **以前会静默回退到 memory**，进程仍启动成功，对象实际只存在于内存 | 架构师 M4 Q7 定案第 3 条 |
+| 未知 `backend` 值 | 解析配置失败，返回 `InvalidArgument`，进程以非零码退出，不回退到 memory | — | 同上 |
+| 省略 `storage.backend` | 当前阶段默认 memory，见 #18；`Engine::open()` 仍为 memory 路径 | 存储设计示例曾把 `local` 写作阶段 0 默认，代码与现裁定以 memory 为准 | issue #18 保持开放 |
