@@ -732,6 +732,17 @@ async fn kill_mid_write_leaves_no_visible_target() {
     );
 }
 
+/// 测试失败时也释放占用的 spawn_blocking 任务，避免运行时在拆卸时挂住。
+struct UnblockOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for UnblockOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[test]
 fn close_completes_when_caller_blocking_pool_is_saturated() {
     maybe_run_kill_helper();
@@ -752,20 +763,34 @@ fn close_completes_when_caller_blocking_pool_is_saturated() {
             *entered_flag.lock().unwrap() = true;
             release_hook.wait();
         })));
-
-        let (block_tx, block_rx) = tokio::sync::oneshot::channel::<()>();
-        let parked = tokio::task::spawn_blocking(move || {
-            let _ = block_rx.blocking_recv();
-        });
-        // 让唯一的阻塞线程先被占用。
-        tokio::task::yield_now().await;
-        std::thread::sleep(Duration::from_millis(50));
-
+        // 先准备上传和分片，再占满阻塞池，避免旧实现在创建分片时就挂住。
+        let mut release = BarrierRelease::new(release);
         let mut upload = store.put_multipart(&path).await.unwrap();
         upload
             .put_part(PutPayload::from_static(b"payload"))
             .await
             .unwrap();
+
+        let (occupied_tx, occupied_rx) = mpsc::channel();
+        let (block_tx, block_rx) = tokio::sync::oneshot::channel::<()>();
+        let _unblock = UnblockOnDrop(Some(block_tx));
+        let parked = tokio::task::spawn_blocking(move || {
+            let _ = occupied_tx.send(());
+            let _ = block_rx.blocking_recv();
+        });
+        let occupied_since = SystemTime::now();
+        loop {
+            if occupied_rx.try_recv().is_ok() {
+                break;
+            }
+            assert!(
+                occupied_since.elapsed().unwrap() < Duration::from_secs(5),
+                "blocking pool should be occupied"
+            );
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
         let complete = tokio::spawn(async move { upload.complete().await });
         let started = SystemTime::now();
         loop {
@@ -786,14 +811,13 @@ fn close_completes_when_caller_blocking_pool_is_saturated() {
             closer_store.close();
             let _ = done_tx.send(());
         });
-        let mut release = BarrierRelease::new(release);
         release.release();
         done_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("close must finish even if the caller blocking pool is saturated");
         closer.join().unwrap();
         complete.await.unwrap().expect("complete should finish");
-        let _ = block_tx.send(());
+        drop(_unblock);
         parked.await.unwrap();
     });
 }

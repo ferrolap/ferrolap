@@ -538,8 +538,12 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
                             let _guard = guard;
                             match current_thread_runtime() {
                                 Ok(runtime) => {
-                                    let inner = make_inner();
-                                    runtime.block_on(pump_stream(inner, tx, term_tx, &fence));
+                                    runtime.block_on(async move {
+                                        // 在工作线程运行时内构造底层流，允许注入后端
+                                        // 在 list 构造阶段使用 Handle::current() 等接口。
+                                        let inner = make_inner();
+                                        pump_stream(inner, tx, term_tx, &fence).await;
+                                    });
                                     drop(runtime);
                                 }
                                 Err(err) => {
@@ -1474,6 +1478,112 @@ mod tests {
             0,
             "inner list_with_offset must not be constructed after close"
         );
+    }
+
+    /// 构造 list 流时需要 Tokio 运行时上下文的注入后端。
+    #[derive(Debug)]
+    struct TokioContextList {
+        inner: Arc<InMemory>,
+    }
+
+    impl fmt::Display for TokioContextList {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("TokioContextList")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for TokioContextList {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> ObjResult<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: PutMultipartOptions,
+        ) -> ObjResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: GetOptions,
+        ) -> ObjResult<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjResult<StorePath>>,
+        ) -> BoxStream<'static, ObjResult<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
+            let _ = tokio::runtime::Handle::current();
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&StorePath>,
+            offset: &StorePath,
+        ) -> BoxStream<'static, ObjResult<ObjectMeta>> {
+            let _ = tokio::runtime::Handle::current();
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: CopyOptions,
+        ) -> ObjResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: RenameOptions,
+        ) -> ObjResult<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_construction_can_use_the_worker_runtime() {
+        let inner = Arc::new(InMemory::new());
+        inner.put(&Path::from("a"), "x".into()).await.unwrap();
+        let binding = bind_object_store(Arc::new(TokioContextList { inner }));
+        let listed: Vec<_> = binding
+            .store
+            .list(None)
+            .map(|item| {
+                item.expect("list should not treat a tokio-context constructor as a clean end")
+            })
+            .collect()
+            .await;
+        assert_eq!(listed.len(), 1);
+        let offset: Vec<_> = binding
+            .store
+            .list_with_offset(None, &Path::from("a"))
+            .map(|item| item.expect("list_with_offset should keep the worker runtime"))
+            .collect()
+            .await;
+        assert!(offset.is_empty());
     }
 
     #[tokio::test]
