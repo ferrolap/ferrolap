@@ -202,7 +202,8 @@ pub fn assemble_frontends(
     config: &Config,
     engine: Arc<Engine>,
 ) -> Result<Vec<Box<dyn ProtocolFrontend>>> {
-    config.validate()?;
+    let listen = config.validate()?;
+    engine.check_listen_address(listen)?;
     build_frontends(config, &engine)
 }
 
@@ -229,6 +230,8 @@ pub async fn start_mysql(config: &Config, engine: Arc<Engine>) -> Result<MysqlSe
         ));
     }
     let listen = config.validate()?;
+    // The engine may come from another configuration than `config`.
+    engine.check_listen_address(listen)?;
     let frontend = MysqlFrontend::with_server_version(config.mysql.server_version.clone())?;
     let backend: Arc<dyn QueryBackend> = engine;
     frontend
@@ -301,6 +304,32 @@ mod tests {
             .unwrap();
         assert_ne!(server.local_addr().port(), 0);
         server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_mysql_checks_the_engine_accounts_not_only_the_config() {
+        // The config has a root password and listens widely; the engine was
+        // built from defaults and still has the implicit empty-password root.
+        let config = Config::load_str(
+            "[server]\nlisten_host = \"0.0.0.0\"\n[mysql]\nport = 0\n[[auth.users]]\nname = \"root\"\npassword_sha1 = \"*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19\"\n",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let err = super::start_mysql(&config, Arc::new(Engine::open()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::AccessDenied);
+        assert!(err.message().contains("empty password"));
+        let err = super::assemble_frontends(&config, Arc::new(Engine::open()))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), &ErrorKind::AccessDenied);
+        // An engine built from the same config may listen widely.
+        let engine = Arc::new(Engine::open_with_config(&config).unwrap());
+        assert!(super::assemble_frontends(&config, engine.clone()).is_ok());
+        engine
+            .check_listen_address("0.0.0.0".parse().unwrap())
+            .unwrap();
     }
 
     #[tokio::test]

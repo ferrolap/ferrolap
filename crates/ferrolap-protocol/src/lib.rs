@@ -63,14 +63,27 @@ pub struct SessionOptions {
 }
 
 /// Credentials supplied by a client during authentication.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Wire protocols fill [`Self::plugin`], [`Self::scramble`] and
+/// [`Self::auth_data`] with the bytes they received and leave
+/// [`Self::password`] empty; they never turn a wire response back into a
+/// plaintext password. [`Self::password`] is only for callers that are not
+/// a wire protocol, and is used when [`Self::plugin`] is empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credential {
     /// User name supplied at login.
     pub user: String,
-    /// Password supplied by the client.
+    /// Plaintext password from a caller that is not a wire protocol.
     pub password: String,
     /// Database requested during authentication, if any.
     pub database: Option<String>,
+    /// Wire authentication plugin, for example `mysql_native_password`.
+    /// Empty when the caller supplied [`Self::password`] instead.
+    pub plugin: String,
+    /// Server scramble (salt) the client answered.
+    pub scramble: Vec<u8>,
+    /// Client auth response computed from [`Self::scramble`].
+    pub auth_data: Vec<u8>,
 }
 
 /// Identity established by successful authentication.

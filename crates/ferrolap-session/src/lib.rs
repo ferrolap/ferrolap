@@ -47,6 +47,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+mod auth;
 mod background;
 mod cleanup;
 mod insert;
@@ -83,6 +84,7 @@ pub struct Engine {
     memory_limit_percent: u8,
     cleanup: cleanup::Cleanup,
     background: background::Background,
+    accounts: auth::Accounts,
 }
 
 impl Drop for Engine {
@@ -159,6 +161,25 @@ impl Drop for EmbeddedSession<'_> {
 }
 
 impl Engine {
+    /// Refuse a listen address that this engine's accounts do not allow.
+    ///
+    /// MVP §6.2 / Q-T12 as tightened on 2026-11-27: if any account (including
+    /// the implicit root) has an empty password, only a loopback address may
+    /// serve clients. `Config::validate` checks the configuration; this checks
+    /// the engine actually being served, which a caller may have built from a
+    /// different configuration.
+    pub fn check_listen_address(&self, listen: std::net::IpAddr) -> Result<()> {
+        match self.accounts.first_empty_password_user() {
+            Some(name) if !listen.is_loopback() => Err(Error::new(
+                ErrorKind::AccessDenied,
+                format!(
+                    "refusing to start: user {name:?} has an empty password and listen_host {listen} is not loopback"
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Construct an in-memory engine using the default configuration.
     pub fn open() -> Self {
         Self::open_with_config(&Config::default()).expect("valid default engine configuration")
@@ -204,7 +225,9 @@ impl Engine {
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
         let memory_limit_percent = config.query.memory_limit_percent()?;
         let metadata_cache = config.storage.cache.metadata_cache_bytes()?;
+        let accounts = auth::Accounts::from_config(&config.auth.users)?;
         Ok(Self {
+            accounts,
             executor: DataFusionExecutor::with_memory_percent_and_metadata_cache(
                 memory_limit_percent,
                 metadata_cache,
@@ -803,12 +826,14 @@ fn rows(batch: std::result::Result<RecordBatch, arrow::error::ArrowError>) -> Re
 
 #[async_trait]
 impl QueryBackend for Engine {
+    /// Check a login against `[[auth.users]]` (MVP §6.2).
+    ///
+    /// Wire protocols pass `mysql_native_password` with the scramble and the
+    /// client response; other plugins are refused. Unknown users and wrong
+    /// passwords both return [`ErrorKind::AccessDenied`] with the same text.
     async fn authenticate(&self, cred: &Credential) -> Result<Principal> {
-        let _ = cred;
-        Err(Error::new(
-            ErrorKind::AccessDenied,
-            "authentication is not implemented in the phase-0 scaffold",
-        ))
+        let user = self.accounts.verify(cred)?;
+        Ok(Principal { user })
     }
 
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle> {

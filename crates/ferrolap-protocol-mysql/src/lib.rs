@@ -62,6 +62,11 @@ impl MysqlFrontend {
     ///
     /// The returned handle is the shutdown entry point. This function does not
     /// wait for clients to disconnect.
+    ///
+    /// This crate cannot see the backend's accounts. The caller owns the
+    /// startup refusal for empty-password accounts on a non-loopback address
+    /// (MVP §6.2); `ferrolap-server` does it before calling this or
+    /// [`ProtocolFrontend::serve`].
     pub async fn start(
         self,
         addr: SocketAddr,

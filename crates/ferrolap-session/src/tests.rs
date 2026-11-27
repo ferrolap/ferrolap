@@ -34,17 +34,49 @@ fn engine_names_the_datafusion_executor() {
 }
 
 #[tokio::test]
-async fn authenticate_still_refuses() {
-    // M5 opens protocol sessions, but authentication waits for its own design.
+async fn authenticate_checks_configured_accounts() {
+    // Default configuration: only the implicit root with an empty password.
     let engine = Engine::open();
-    let cred = Credential {
-        user: "root".to_owned(),
-        password: String::new(),
-        database: None,
+    let wire = |user: &str, password: &str| Credential {
+        user: user.to_owned(),
+        plugin: "mysql_native_password".to_owned(),
+        scramble: b"0123456789abcdefghij".to_vec(),
+        auth_data: crate::auth::native_password_response(password, b"0123456789abcdefghij"),
+        ..Credential::default()
     };
-    let auth = engine.authenticate(&cred).await;
-    assert!(auth.is_err());
-    assert_eq!(auth.unwrap_err().kind(), &ErrorKind::AccessDenied);
+    assert_eq!(
+        engine.authenticate(&wire("root", "")).await.unwrap().user,
+        "root"
+    );
+    for (user, password) in [("root", "x"), ("ghost", "")] {
+        let err = engine
+            .authenticate(&wire(user, password))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::AccessDenied);
+    }
+
+    let engine = configured_engine(
+        "[[auth.users]]\nname = \"root\"\npassword_sha1 = \"*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19\"\n",
+    );
+    assert_eq!(
+        engine
+            .authenticate(&wire("root", "password"))
+            .await
+            .unwrap()
+            .user,
+        "root"
+    );
+    let err = engine.authenticate(&wire("root", "")).await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::AccessDenied);
+}
+
+#[test]
+fn invalid_password_hash_refuses_to_open() {
+    let config =
+        Config::load_str("[[auth.users]]\nname = \"root\"\npassword_sha1 = \"abc\"\n").unwrap();
+    let err = Engine::open_with_config(&config).err().unwrap();
+    assert_eq!(err.kind(), &ErrorKind::InvalidArgument);
 }
 
 fn configured_engine(settings: &str) -> Engine {
