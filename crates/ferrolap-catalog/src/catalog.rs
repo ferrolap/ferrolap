@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -8,8 +9,8 @@ use ferrolap_common::{AlreadyExistsTarget, DbId, Error, ErrorKind, Result, Table
 
 use crate::{
     BatchOutcome, CommitExtras, DatabaseMeta, DatabaseState, IdSequence, KeyRange, MetaError,
-    MetaKey, MetaOp, MetaStore, MetaWrite, ReadOptions, TableDropMarker, TableMeta, database_key,
-    database_name_key, decode_database_meta, decode_table_meta, drop_table_key,
+    MetaKey, MetaOp, MetaStore, MetaWrite, ReadOptions, StoredView, TableDropMarker, TableMeta,
+    database_key, database_name_key, decode_database_meta, decode_table_meta, drop_table_key,
     encode_database_meta, encode_table_meta, orphan_table_key, table_head_key, table_key,
     table_name_key,
 };
@@ -79,17 +80,83 @@ pub trait CatalogStore: Send + Sync {
 
     /// Looks up a table by its normalized name within a database.
     async fn table_by_name(&self, db: DbId, name: &str) -> Result<Option<TableMeta>>;
+
+    /// Creates a process-local in-memory view. The default implementation is unsupported.
+    ///
+    /// Name conflicts and IF NOT EXISTS are settled first. Only a definition that
+    /// would be published is passed to `validator`, and validation and publication
+    /// form one step with respect to other view, table and database DDL.
+    async fn create_view(
+        &self,
+        _db: DbId,
+        _view: StoredView,
+        _or_replace: bool,
+        _if_not_exists: bool,
+        _validator: &dyn ViewValidator,
+    ) -> Result<()> {
+        Err(Error::unsupported(
+            "CREATE VIEW is not implemented by this catalog",
+        ))
+    }
+
+    /// Drops a process-local in-memory view. The default implementation is unsupported
+    /// unless `if_exists` makes a missing view a no-op.
+    async fn drop_view(&self, _db: DbId, name: &str, if_exists: bool) -> Result<()> {
+        if if_exists {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::TableNotFound,
+                format!("view '{name}' not found"),
+            ))
+        }
+    }
+
+    /// Looks up a process-local in-memory view. The default implementation returns none.
+    async fn view_by_name(&self, _db: DbId, _name: &str) -> Result<Option<StoredView>> {
+        Ok(None)
+    }
+}
+
+/// Checks a view definition before the catalog publishes it.
+///
+/// The catalog calls this while it holds its name claim, so implementations
+/// may read the catalog (tables, views, databases) but must not run DDL.
+#[async_trait]
+pub trait ViewValidator: Send + Sync {
+    /// Validates `view` as it would be seen once published in `database`.
+    async fn validate(&self, database: &DatabaseMeta, view: &StoredView) -> Result<()>;
 }
 
 /// Catalog implementation backed by a shared metadata store.
 pub struct MetaCatalogStore<S: MetaStore + ?Sized> {
     store: Arc<S>,
+    /// Process-local views that are not persisted to the metadata store.
+    views: Mutex<HashMap<(DbId, String), StoredView>>,
+    /// Serializes table/view name claims, view validation, table drops and database
+    /// drops on this instance, so a table and a view cannot both claim one name, no
+    /// view lands in a database that has started dropping, and a view's dependencies
+    /// stay put while it is validated. Held across awaits, hence an async mutex.
+    /// The claim is per instance; instances sharing one MetaStore do not share it.
+    names: futures::lock::Mutex<()>,
 }
 
 impl<S: MetaStore + ?Sized> MetaCatalogStore<S> {
     /// Uses the given metadata store for catalog reads and atomic batches.
     pub fn new(store: Arc<S>) -> Self {
-        Self { store }
+        Self {
+            store,
+            views: Mutex::new(HashMap::new()),
+            names: futures::lock::Mutex::new(()),
+        }
+    }
+
+    fn views(&self) -> std::sync::MutexGuard<'_, HashMap<(DbId, String), StoredView>> {
+        self.views.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn clear_views(&self, db: DbId) {
+        self.views().retain(|(view_db, _), _| *view_db != db);
     }
 
     async fn read(&self, key: &MetaKey) -> Result<Option<Bytes>> {
@@ -267,6 +334,7 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
             }
         };
         let name_key = database_name_key(name);
+        let names = self.names.lock().await;
         let Some(mut name_raw) = self.read(&name_key).await? else {
             return missing();
         };
@@ -322,6 +390,7 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
                 Err(error) => return Err(error),
             }
         }
+        drop(names);
         self.finish_drop_database(id, head_prefix).await
     }
 
@@ -333,6 +402,7 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
         if decode_database_meta(&raw)?.state != DatabaseState::Dropping {
             return Err(Error::conflict("database is not in the Dropping state"));
         }
+        self.clear_views(db);
         for table in self.indexed_tables(db).await? {
             let result = async {
                 let head = self
@@ -396,6 +466,17 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
             ));
         }
 
+        // Hold the name claim until the table record is committed (or rejected).
+        let _names = self.names.lock().await;
+        if self
+            .views()
+            .contains_key(&(db, normalize_table_name(&meta.name).to_owned()))
+        {
+            return Err(Error::already_exists(
+                AlreadyExistsTarget::Table,
+                format!("view '{}' already exists", meta.name),
+            ));
+        }
         let db_key = database_key(db);
         let (db_expect, db_put) = self.table_creation_database_ops(db, &db_key).await?;
         let orphan_key = orphan_table_key(meta.id);
@@ -481,6 +562,8 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
                 "table storage prefix ID does not match the table",
             ));
         }
+        // A view being validated must not lose a dependency before it is published.
+        let _names = self.names.lock().await;
         let table_key = table_key(table);
         let not_found = || {
             Error::new(
@@ -562,6 +645,82 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
             Some(raw) => self.get_table(decode_table_name(&raw)?).await,
             None => Ok(None),
         }
+    }
+
+    async fn create_view(
+        &self,
+        db: DbId,
+        view: StoredView,
+        or_replace: bool,
+        if_not_exists: bool,
+        validator: &dyn ViewValidator,
+    ) -> Result<()> {
+        let _names = self.names.lock().await;
+        let database = match self.get_database(db).await? {
+            Some(meta) if meta.state == DatabaseState::Normal => meta,
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::DatabaseNotFound,
+                    format!("database {} is unavailable for view creation", db.0),
+                ));
+            }
+        };
+        if self.table_by_name(db, &view.name).await?.is_some() {
+            return Err(Error::already_exists(
+                AlreadyExistsTarget::Table,
+                format!("table '{}' already exists", view.name),
+            ));
+        }
+        let key = (db, normalize_table_name(&view.name).to_owned());
+        if let Some(existing) = self.views().get(&key) {
+            if if_not_exists {
+                return Ok(());
+            }
+            if !or_replace {
+                return Err(Error::already_exists(
+                    AlreadyExistsTarget::Table,
+                    format!("view '{}' already exists", existing.name),
+                ));
+            }
+        }
+        // Still under the name claim: no other view, table or database DDL on this
+        // catalog can change what the validator sees before the definition lands.
+        validator.validate(&database, &view).await?;
+        self.views().insert(key, view);
+        Ok(())
+    }
+
+    async fn drop_view(&self, db: DbId, name: &str, if_exists: bool) -> Result<()> {
+        let _names = self.names.lock().await;
+        if self.table_by_name(db, name).await?.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!("'{name}' is not a view"),
+            ));
+        }
+        if self
+            .views()
+            .remove(&(db, normalize_table_name(name).to_owned()))
+            .is_none()
+            && !if_exists
+        {
+            return Err(Error::new(
+                ErrorKind::TableNotFound,
+                format!("view '{name}' not found"),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn view_by_name(&self, db: DbId, name: &str) -> Result<Option<StoredView>> {
+        if !matches!(self.get_database(db).await?, Some(meta) if meta.state == DatabaseState::Normal)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .views()
+            .get(&(db, normalize_table_name(name).to_owned()))
+            .cloned())
     }
 }
 

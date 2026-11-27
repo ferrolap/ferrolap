@@ -1,29 +1,32 @@
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, Session, TableProvider};
-use datafusion::common::{DataFusionError, Result as DfResult};
+use datafusion::common::{Column, DataFusionError, Result as DfResult};
+use datafusion::datasource::ViewTable;
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Expr, TableType};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::SessionContext;
+use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::planner::object_name_to_table_reference;
-use ferrolap_catalog::{KeysType, Orientation, ReadOptions, TableMeta, table_head_key};
+use ferrolap_catalog::{KeysType, Orientation, ReadOptions, StoredView, TableMeta, table_head_key};
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
+use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
     ResolvedSnapshot, ScanRequest, SnapshotSet, TableHandle, decode_table_head,
 };
 use ferrolap_types::{align_batch_to_schema, field_with_logical_type};
 use futures::TryStreamExt;
 
-use sqlparser::ast::ObjectName;
+use sqlparser::ast::{ObjectName, Query, Statement};
 
-use super::{QueryCatalog, query_error};
+use super::{QueryCatalog, identifiers, mysql_functions, query_error};
 
 pub(super) type Schemas = BTreeMap<(String, String), SchemaRef>;
 
@@ -32,84 +35,245 @@ pub(super) async fn bind_tables(
     database: Option<&str>,
     source: QueryCatalog<'_>,
     references: BTreeSet<ObjectName>,
+    candidate: Option<&CandidateView>,
 ) -> Result<(Schemas, SnapshotSet)> {
     let catalog = Arc::new(MemoryCatalogProvider::new());
     session.register_catalog("ferrolap", catalog.clone());
-    let mut tables = BTreeMap::new();
-    for name in references {
-        let reference = object_name_to_table_reference(name, false).map_err(query_error)?;
-        let db_name = reference
-            .schema()
-            .or(database)
-            .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
-        let db_missing = || {
-            Error::new(
-                ErrorKind::DatabaseNotFound,
-                format!("database '{db_name}' not found"),
-            )
-        };
-        if reference.catalog().is_some_and(|name| name != "ferrolap") {
-            return Err(db_missing());
-        }
 
-        let table_name = reference.table();
-        if let Entry::Vacant(entry) = tables.entry((db_name.to_owned(), table_name.to_owned())) {
-            let db = source
-                .catalog
-                .database_by_name(db_name)
-                .await?
-                .ok_or_else(db_missing)?;
-            let table = source
-                .catalog
-                .table_by_name(db.id, table_name)
-                .await?
-                .ok_or_else(|| table_not_found(db_name, table_name))?;
-            check_read_model(&table)?;
-            entry.insert(table);
+    let mut tables = BTreeMap::new();
+    let mut views = BTreeMap::new();
+    let mut stack: Vec<(ObjectName, Vec<(String, String)>)> = references
+        .into_iter()
+        .map(|name| (name, Vec::new()))
+        .collect();
+    while let Some((name, path)) = stack.pop() {
+        let (db_name, table_name) = resolve_names(name.clone(), database)?;
+        let key = (db_name.clone(), table_name.clone());
+        if path.iter().any(|existing| existing == &key) {
+            return Err(view_cycle(&table_name));
         }
+        if tables.contains_key(&key) || views.contains_key(&key) {
+            continue;
+        }
+        let db = source
+            .catalog
+            .database_by_name(&db_name)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::DatabaseNotFound,
+                    format!("database '{db_name}' not found"),
+                )
+            })?;
+        let view = match candidate {
+            // A view being validated shadows the published definition it would replace.
+            Some(candidate)
+                if candidate.database == db_name && candidate.view.name == table_name =>
+            {
+                candidate.view.clone()
+            }
+            _ => {
+                if let Some(table) = source.catalog.table_by_name(db.id, &table_name).await? {
+                    check_read_model(&table)?;
+                    tables.insert(key, table);
+                    continue;
+                }
+                source
+                    .catalog
+                    .view_by_name(db.id, &table_name)
+                    .await?
+                    .ok_or_else(|| table_not_found(&db_name, &table_name))?
+            }
+        };
+        let mut next_path = path;
+        next_path.push(key.clone());
+        let mut query = parse_view_query(&view.query)?;
+        // Unqualified names in a view belong to the view's database, not the caller's.
+        for dep in identifiers::resolve_view_tables(&mut query, &db_name)? {
+            stack.push((dep, next_path.clone()));
+        }
+        views.insert(key, view);
     }
 
     let mut schemas = BTreeMap::new();
     let mut snapshots = SnapshotSet::default();
-    if tables.is_empty() {
-        return Ok((schemas, snapshots));
+    if !tables.is_empty() {
+        // Resolve all heads at one metadata revision before opening any readers.
+        let keys: Vec<_> = tables
+            .values()
+            .map(|table| table_head_key(table.id))
+            .collect();
+        let (_, heads) = source
+            .metadata
+            .get_many(&keys, ReadOptions::default())
+            .await
+            .map_err(|error| {
+                Error::internal(format!("could not read table heads for SELECT: {error}"))
+            })?;
+        for (((db, name), table), raw) in tables.into_iter().zip(heads) {
+            let head = decode_table_head(&raw.ok_or_else(|| table_not_found(&db, &name))?)?;
+            let handle = source.format.open(&table, source.objects.clone())?;
+            let snapshot = handle.load_snapshot(&head).await?;
+            snapshots.by_table.insert(table.id, snapshot.clone());
+
+            let provider = Arc::new(SnapshotTable::new(&table, handle, snapshot));
+            register_provider(&catalog, &db, name.clone(), provider.clone())?;
+            schemas.insert((db, name), provider.schema());
+        }
     }
 
-    // Resolve all heads at one metadata revision before opening any readers.
-    let keys: Vec<_> = tables
-        .values()
-        .map(|table| table_head_key(table.id))
-        .collect();
-    let (_, heads) = source
-        .metadata
-        .get_many(&keys, ReadOptions::default())
-        .await
-        .map_err(|error| {
-            Error::internal(format!("could not read table heads for SELECT: {error}"))
-        })?;
-    for (((db, name), table), raw) in tables.into_iter().zip(heads) {
-        let head = decode_table_head(&raw.ok_or_else(|| table_not_found(&db, &name))?)?;
-        let handle = source.format.open(&table, source.objects.clone())?;
-        let snapshot = handle.load_snapshot(&head).await?;
-        snapshots.by_table.insert(table.id, snapshot.clone());
-
-        let provider = Arc::new(SnapshotTable::new(&table, handle, snapshot));
-        let schema = match catalog.schema(&db) {
-            Some(schema) => schema,
-            None => {
-                let schema = Arc::new(MemorySchemaProvider::new());
-                catalog
-                    .register_schema(&db, schema.clone())
-                    .map_err(query_error)?;
-                schema
-            }
-        };
-        schema
-            .register_table(name.clone(), provider.clone())
-            .map_err(query_error)?;
-        schemas.insert((db, name), provider.schema());
-    }
+    register_views(session, &catalog, &mut schemas, views).await?;
     Ok((schemas, snapshots))
+}
+
+fn resolve_names(name: ObjectName, database: Option<&str>) -> Result<(String, String)> {
+    let reference = object_name_to_table_reference(name, false).map_err(query_error)?;
+    let db_name = reference
+        .schema()
+        .or(database)
+        .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
+    if reference.catalog().is_some_and(|name| name != "ferrolap") {
+        return Err(Error::new(
+            ErrorKind::DatabaseNotFound,
+            format!("database '{db_name}' not found"),
+        ));
+    }
+    Ok((db_name.to_owned(), reference.table().to_owned()))
+}
+
+/// A view definition checked before CREATE VIEW publishes it.
+pub(super) struct CandidateView {
+    /// Database that will own the view.
+    pub(super) database: String,
+    /// Definition to validate.
+    pub(super) view: StoredView,
+}
+
+fn parse_view_query(sql: &str) -> Result<Query> {
+    let mut statements = parse_statements(sql)?;
+    if statements.len() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "view definition must be a single SELECT",
+        ));
+    }
+    match statements.pop() {
+        Some(ParsedStatement::Sql(statement)) => match *statement {
+            Statement::Query(query) => {
+                // Same read-only rule as a top-level SELECT.
+                identifiers::check_read_only(&query)?;
+                Ok(*query)
+            }
+            _ => Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "view definition must be a SELECT",
+            )),
+        },
+        _ => Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "view definition must be a SELECT",
+        )),
+    }
+}
+
+fn view_cycle(name: &str) -> Error {
+    Error::new(
+        ErrorKind::InvalidArgument,
+        format!("view '{name}' has a recursive definition"),
+    )
+}
+
+fn register_provider(
+    catalog: &MemoryCatalogProvider,
+    db: &str,
+    name: String,
+    provider: Arc<dyn TableProvider>,
+) -> Result<()> {
+    let schema = match catalog.schema(db) {
+        Some(schema) => schema,
+        None => {
+            let schema = Arc::new(MemorySchemaProvider::new());
+            catalog
+                .register_schema(db, schema.clone())
+                .map_err(query_error)?;
+            schema
+        }
+    };
+    schema.register_table(name, provider).map_err(query_error)?;
+    Ok(())
+}
+
+fn alias_view_columns(plan: LogicalPlan, columns: &[String]) -> Result<LogicalPlan> {
+    let schema = plan.schema().clone();
+    if columns.len() != schema.fields().len() {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            format!(
+                "view column list has {} names, query has {} columns",
+                columns.len(),
+                schema.fields().len()
+            ),
+        ));
+    }
+    let exprs = (0..columns.len()).map(|index| {
+        let (relation, field) = schema.qualified_field(index);
+        Expr::Column(Column::new(relation.cloned(), field.name())).alias(&columns[index])
+    });
+    LogicalPlanBuilder::from(plan)
+        .project(exprs)
+        .and_then(|builder| builder.build())
+        .map_err(query_error)
+}
+
+async fn register_views(
+    session: &SessionContext,
+    catalog: &MemoryCatalogProvider,
+    schemas: &mut Schemas,
+    mut views: BTreeMap<(String, String), StoredView>,
+) -> Result<()> {
+    while !views.is_empty() {
+        let mut progressed = false;
+        let keys: Vec<_> = views.keys().cloned().collect();
+        for key in keys {
+            let view = &views[&key];
+            let mut query = parse_view_query(&view.query)?;
+            mysql_functions::rewrite_intervals(&mut query)?;
+            let pending_dep = identifiers::resolve_view_tables(&mut query, &key.0)?
+                .into_iter()
+                .any(|name| {
+                    resolve_names(name, Some(&key.0))
+                        .is_ok_and(|dep| views.contains_key(&dep) && dep != key)
+                });
+            if pending_dep {
+                continue;
+            }
+            identifiers::rewrite(&mut query, Some(&key.0), schemas, &session.state())?;
+            let statement = Statement::Query(Box::new(query));
+            // Boxed: the planner future is large and views plan inside the caller's future.
+            let state = session.state();
+            let mut plan =
+                Box::pin(state.statement_to_plan(DfStatement::Statement(Box::new(statement))))
+                    .await
+                    .map_err(query_error)?;
+            if !view.columns.is_empty() {
+                plan = alias_view_columns(plan, &view.columns)?;
+            }
+            let provider = Arc::new(ViewTable::new(plan, Some(view.query.clone())));
+            register_provider(catalog, &key.0, key.1.clone(), provider.clone())?;
+            schemas.insert(key.clone(), provider.schema());
+            views.remove(&key);
+            progressed = true;
+        }
+        if !progressed {
+            let name = views
+                .keys()
+                .next()
+                .map(|(_, name)| name.as_str())
+                .unwrap_or("view");
+            return Err(view_cycle(name));
+        }
+    }
+    Ok(())
 }
 
 fn table_not_found(db: &str, table: &str) -> Error {

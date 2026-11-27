@@ -1,0 +1,10 @@
+statement ok
+CREATE DATABASE ExtractFn
+
+statement ok
+USE ExtractFn
+
+query III
+SELECT EXTRACT(YEAR FROM DATE '1995-07-01'), extract(year from DATE '1996-12-31'), EXTRACT(MONTH FROM DATE '1995-07-01')
+----
+1995 1996 7

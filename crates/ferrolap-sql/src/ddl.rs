@@ -2,13 +2,14 @@ use std::ops::ControlFlow;
 
 use ferrolap_catalog::{
     BucketScheme, ColumnMeta, Ddl, KeysType, Orientation, TableDefinition, TableName,
+    ViewDefinition,
 };
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
-    CharacterLength, ColumnDef, ColumnOption, DataType, ExactNumberInfo, ObjectName, ObjectType,
-    Statement, TableConstraint, Visit, Visitor,
+    CharacterLength, ColumnDef, ColumnOption, CreateTableOptions, DataType, ExactNumberInfo,
+    ObjectName, ObjectType, Statement, TableConstraint, Visit, Visitor,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -120,7 +121,12 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
             return Some(Err(unsupported(feature, stage).into()));
         }
     }
-    if consume_words(parser, &["CREATE", "TABLE"]) {
+    if words_match(parser, &["CREATE", "VIEW"])
+        || words_match(parser, &["CREATE", "OR", "REPLACE", "VIEW"])
+    {
+        assert!(consume_words(parser, &["CREATE"]));
+        Some(create_view(parser))
+    } else if consume_words(parser, &["CREATE", "TABLE"]) {
         Some(create_table(parser))
     } else if consume_words(parser, &["CREATE", "DATABASE"]) {
         Some(create_database(parser))
@@ -128,6 +134,8 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
         Some(drop_object(parser, ObjectType::Database))
     } else if consume_words(parser, &["DROP", "TABLE"]) {
         Some(drop_object(parser, ObjectType::Table))
+    } else if consume_words(parser, &["DROP", "VIEW"]) {
+        Some(drop_object(parser, ObjectType::View))
     } else if parser.parse_keyword(Keyword::TRUNCATE) {
         Some(truncate(parser))
     } else {
@@ -180,6 +188,47 @@ pub fn table_name(name: &ObjectName) -> Result<TableName> {
     })
 }
 
+fn create_view(parser: &mut Parser<'_>) -> ParsedDdl {
+    let stmt = parser.parse_create()?;
+    let Statement::CreateView(view) = &stmt else {
+        return Err(invalid("expected CREATE VIEW").into());
+    };
+    if view.materialized {
+        return Err(unsupported("CREATE MATERIALIZED VIEW", "phase 4").into());
+    }
+    if view.or_alter
+        || view.secure
+        || view.temporary
+        || view.copy_grants
+        || view.with_no_schema_binding
+        || view.to.is_some()
+        || view.comment.is_some()
+        || view.params.is_some()
+        || !view.cluster_by.is_empty()
+        || !matches!(view.options, CreateTableOptions::None)
+    {
+        return Err(unsupported("CREATE VIEW options", "no planned phase").into());
+    }
+    if view.or_replace && view.if_not_exists {
+        return Err(invalid("OR REPLACE and IF NOT EXISTS cannot be combined").into());
+    }
+    let mut columns = Vec::with_capacity(view.columns.len());
+    for column in &view.columns {
+        if column.data_type.is_some() || column.options.is_some() {
+            return Err(invalid("view column list may only contain names").into());
+        }
+        columns.push(column.name.value.clone());
+    }
+    let ddl = Ddl::CreateView(ViewDefinition {
+        name: table_name(&view.name)?,
+        or_replace: view.or_replace,
+        if_not_exists: view.if_not_exists,
+        columns,
+        query: view.query.to_string(),
+    });
+    Ok((stmt, ddl))
+}
+
 fn create_database(parser: &mut Parser<'_>) -> ParsedDdl {
     let stmt = parser.parse_create_database()?;
     let Statement::CreateDatabase {
@@ -218,6 +267,11 @@ fn drop_object(parser: &mut Parser<'_>, object_type: ObjectType) -> ParsedDdl {
             name: database_name(&name)?,
             if_exists,
             force: consume_words(parser, &["FORCE"]),
+        }
+    } else if object_type == ObjectType::View {
+        Ddl::DropView {
+            name: table_name(&name)?,
+            if_exists,
         }
     } else {
         Ddl::DropTable {
@@ -844,6 +898,47 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             &ErrorKind::Parse
+        );
+    }
+
+    #[test]
+    fn parses_create_and_drop_view() {
+        let statements = parse_statements(
+            "CREATE VIEW receipts (vendor_no, total) AS SELECT 1, 2;              CREATE OR REPLACE VIEW `Db`.`V` AS SELECT 3;              DROP VIEW IF EXISTS `Db`.`V`;",
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 3);
+        match &statements[0] {
+            ParsedStatement::Ddl(Ddl::CreateView(view)) => {
+                assert_eq!(view.name.table, "receipts");
+                assert!(!view.or_replace);
+                assert!(!view.if_not_exists);
+                assert_eq!(view.columns, ["vendor_no", "total"]);
+                assert!(
+                    view.query.to_ascii_lowercase().contains("select"),
+                    "{}",
+                    view.query
+                );
+            }
+            other => panic!("expected CREATE VIEW, got {other:?}"),
+        }
+        match &statements[1] {
+            ParsedStatement::Ddl(Ddl::CreateView(view)) => {
+                assert_eq!(view.name.database.as_deref(), Some("Db"));
+                assert_eq!(view.name.table, "V");
+                assert!(view.or_replace);
+                assert!(view.columns.is_empty());
+            }
+            other => panic!("expected CREATE OR REPLACE VIEW, got {other:?}"),
+        }
+        assert!(matches!(
+            &statements[2],
+            ParsedStatement::Ddl(Ddl::DropView { name, if_exists: true })
+                if name.database.as_deref() == Some("Db") && name.table == "V"
+        ));
+        invalid_sql(
+            "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1",
+            &["OR REPLACE", "IF NOT EXISTS"],
         );
     }
 

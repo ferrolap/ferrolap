@@ -30,7 +30,7 @@ use ferrolap_protocol::{
     ScalarParam, SessionHandle, SessionOptions, SqlDialectKind, StmtId,
 };
 use ferrolap_query::{
-    DataFusionExecutor, QueryCatalog, QueryContext, QueryExecutor, SystemVariables,
+    DataFusionExecutor, QueryCatalog, QueryContext, QueryExecutor, SystemVariables, ViewValidation,
 };
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
@@ -627,7 +627,18 @@ impl EmbeddedSession<'_> {
         let current = self.state.database.lock().unwrap().clone();
         match statement {
             ParsedStatement::Ddl(ddl) => {
-                let executor = engine.ddl_executor();
+                // CREATE VIEW validates under the catalog's name claim, so an
+                // invalid CREATE OR REPLACE leaves the previous definition in place.
+                let validator = ViewValidation {
+                    executor: &engine.executor,
+                    source: QueryCatalog {
+                        catalog: &engine.catalog,
+                        metadata: engine.metadata.as_ref(),
+                        format: &engine.format,
+                        objects: engine.objects.clone(),
+                    },
+                };
+                let executor = engine.ddl_executor().with_view_validator(&validator);
                 if let DdlOutcome::TruncateTarget(Some(id)) =
                     executor.execute(ddl, current.as_deref()).await?
                 {
@@ -719,21 +730,20 @@ impl EmbeddedSession<'_> {
                 }
                 statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
                     let variables = self.state.variables.lock().unwrap().clone();
-                    let (schema, stream) = engine
-                        .executor
-                        .execute_sql_with_variables(
-                            statement,
-                            ctx,
-                            current.as_deref(),
-                            QueryCatalog {
-                                catalog: &engine.catalog,
-                                metadata: engine.metadata.as_ref(),
-                                format: &engine.format,
-                                objects: engine.objects.clone(),
-                            },
-                            variables,
-                        )
-                        .await?;
+                    // Boxed so the dispatch future does not inline the whole planner.
+                    let (schema, stream) = Box::pin(engine.executor.execute_sql_with_variables(
+                        statement,
+                        ctx,
+                        current.as_deref(),
+                        QueryCatalog {
+                            catalog: &engine.catalog,
+                            metadata: engine.metadata.as_ref(),
+                            format: &engine.format,
+                            objects: engine.objects.clone(),
+                        },
+                        variables,
+                    ))
+                    .await?;
                     Ok(QueryOutput::Rows { schema, stream })
                 }
                 _ => Err(Error::unsupported(

@@ -55,13 +55,15 @@ mod catalog;
 mod catalog_record;
 mod ddl;
 
-pub use catalog::{CatalogStore, HeadPrefix, MetaCatalogStore, normalize_table_name};
+pub use catalog::{
+    CatalogStore, HeadPrefix, MetaCatalogStore, ViewValidator, normalize_table_name,
+};
 pub use catalog_record::{
     DatabaseMeta, DatabaseState, OrphanTombstone, TableDropMarker, decode_database_meta,
     decode_orphan_tombstone, decode_table_drop, decode_table_meta, encode_database_meta,
     encode_orphan_tombstone, encode_table_drop, encode_table_meta, validate_storage_prefix,
 };
-pub use ddl::{Ddl, TableDefinition, TableName};
+pub use ddl::{Ddl, StoredView, TableDefinition, TableName, ViewDefinition};
 pub use keys::{
     database_key, database_name_key, drop_table_key, orphan_database_key, orphan_table_key,
     table_key, table_name_key,

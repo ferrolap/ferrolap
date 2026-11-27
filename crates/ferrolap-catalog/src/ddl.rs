@@ -89,4 +89,42 @@ pub enum Ddl {
         /// Whether an absent table makes this statement a no-op.
         if_exists: bool,
     },
+    /// Creates an in-memory view for the process lifetime.
+    CreateView(ViewDefinition),
+    /// Drops an in-memory view.
+    DropView {
+        /// Name of the view to drop.
+        name: TableName,
+        /// Whether an absent view makes this statement a no-op.
+        if_exists: bool,
+    },
+}
+
+/// Validated schema and options for CREATE VIEW.
+///
+/// The defining query is stored as SQL text so this crate does not depend on
+/// sqlparser. Views are process-local and are not written to the metadata store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewDefinition {
+    /// View name and optional database qualifier.
+    pub name: TableName,
+    /// Whether to replace an existing view with the same name.
+    pub or_replace: bool,
+    /// Whether an existing view makes this statement a no-op.
+    pub if_not_exists: bool,
+    /// Optional column aliases from the view column list.
+    pub columns: Vec<String>,
+    /// Defining query stored as SQL text.
+    pub query: String,
+}
+
+/// In-memory view stored by the catalog for the process lifetime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredView {
+    /// View name within its database, using MySQL table-name spelling.
+    pub name: String,
+    /// Optional column aliases from CREATE VIEW.
+    pub columns: Vec<String>,
+    /// Defining query SQL.
+    pub query: String,
 }
