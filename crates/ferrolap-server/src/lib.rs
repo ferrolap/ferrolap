@@ -274,13 +274,12 @@ impl Drop for Server {
             CloseState::Closing => unreachable!("wait_if_closing 只在 Open 或 Closed 时返回"),
             CloseState::Open => {}
         }
-        // 兜底：先非阻塞地封住新的后台任务与清理提交，再取消在途会话，
-        // 并拒绝对象存储与元数据上的新操作。不做阻塞 I/O，不释放 LOCK。
+        // 兜底：先非阻塞地封住新的后台任务与清理提交，并拒绝对象存储与
+        // 元数据上的新操作，再取消在途会话并停止监听。已准入的 I/O 可自行结束。
+        // 不做阻塞 I/O，不释放 LOCK。
         if let Some(engine) = self.engine.as_ref() {
             engine.fence_background_work();
-            engine.close_all_sessions();
         }
-        drop(take_mutex(&self.listener));
         if let Some(close) = self
             .store_close
             .lock()
@@ -297,6 +296,10 @@ impl Drop for Server {
         {
             metadata.reject_new();
         }
+        if let Some(engine) = self.engine.as_ref() {
+            engine.close_all_sessions();
+        }
+        drop(take_mutex(&self.listener));
         if let Some(lock) = take_mutex(&self.data_dir_lock) {
             std::mem::forget(lock);
         }
