@@ -1451,6 +1451,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "ferrolap-catalog",
+ "ferrolap-common",
+ "ferrolap-types",
  "redb",
  "tokio",
 ]
