@@ -343,7 +343,9 @@ where
                                 );
                                 let delivered = GetResult {
                                     payload: GetResultPayload::Stream(receiver_stream(
-                                        chunk_rx, term_rx,
+                                        chunk_rx,
+                                        term_rx,
+                                        work_fence.store,
                                     )),
                                     meta,
                                     range,
@@ -380,14 +382,21 @@ pub(crate) fn current_thread_runtime() -> std::io::Result<tokio::runtime::Runtim
 
 const STREAM_PIPE_CAPACITY: usize = 16;
 
+enum StreamEnd {
+    Finished,
+    Failed(ObjError),
+}
+
 fn receiver_stream<T: Send + 'static>(
     rx: tokio::sync::mpsc::Receiver<ObjResult<T>>,
-    term: tokio::sync::oneshot::Receiver<ObjError>,
+    term: tokio::sync::oneshot::Receiver<StreamEnd>,
+    store: &'static str,
 ) -> BoxStream<'static, ObjResult<T>> {
     // collect_bytes 会在流结束后再 poll 一次；未 fuse 时会因此 panic。
     StreamPipe {
         rx: Some(rx),
         term: Some(term),
+        store,
         done: false,
     }
     .fuse()
@@ -395,9 +404,11 @@ fn receiver_stream<T: Send + 'static>(
 }
 
 /// 先交付通道里已有的条目，再交付一次终止错误（若有）。
+/// 终止通道被意外断开时视为工作端异常退出，不能当成正常结束。
 struct StreamPipe<T> {
     rx: Option<tokio::sync::mpsc::Receiver<ObjResult<T>>>,
-    term: Option<tokio::sync::oneshot::Receiver<ObjError>>,
+    term: Option<tokio::sync::oneshot::Receiver<StreamEnd>>,
+    store: &'static str,
     done: bool,
 }
 
@@ -420,15 +431,23 @@ impl<T: Send + 'static> Stream for StreamPipe<T> {
         }
         if let Some(term) = this.term.as_mut() {
             match Pin::new(term).poll(cx) {
-                Poll::Ready(Ok(err)) => {
+                Poll::Ready(Ok(StreamEnd::Failed(err))) => {
                     this.term = None;
                     this.done = true;
                     return Poll::Ready(Some(Err(err)));
                 }
-                Poll::Ready(Err(_)) => {
+                Poll::Ready(Ok(StreamEnd::Finished)) => {
                     this.term = None;
                     this.done = true;
                     return Poll::Ready(None);
+                }
+                Poll::Ready(Err(_)) => {
+                    this.term = None;
+                    this.done = true;
+                    return Poll::Ready(Some(Err(store_err(
+                        this.store,
+                        "object stream worker dropped",
+                    ))));
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -456,7 +475,7 @@ fn payload_to_stream(
 async fn pump_stream<T: Send + 'static>(
     mut inner: BoxStream<'static, ObjResult<T>>,
     tx: tokio::sync::mpsc::Sender<ObjResult<T>>,
-    term_tx: tokio::sync::oneshot::Sender<ObjError>,
+    term_tx: tokio::sync::oneshot::Sender<StreamEnd>,
     fence: &CloseFence,
 ) {
     // 关闭错误走独立通道，避免有界缓冲已满时丢失终止状态。
@@ -484,7 +503,9 @@ async fn pump_stream<T: Send + 'static>(
         }
     };
     if interrupted {
-        let _ = term_tx.send(fence.closed_err());
+        let _ = term_tx.send(StreamEnd::Failed(fence.closed_err()));
+    } else {
+        let _ = term_tx.send(StreamEnd::Finished);
     }
 }
 
@@ -523,11 +544,12 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
             this.pipe = Some(StreamPipe {
                 rx: Some(rx),
                 term: Some(term_rx),
+                store: fence.store,
                 done: false,
             });
             match fence.enter() {
                 Err(err) => {
-                    let _ = term_tx.send(err);
+                    let _ = term_tx.send(StreamEnd::Failed(err));
                 }
                 Ok(guard) => {
                     let err_tx = tx.clone();
@@ -547,7 +569,7 @@ impl<T: Send + 'static> Stream for PipedStream<T> {
                                     drop(runtime);
                                 }
                                 Err(err) => {
-                                    let _ = term_tx.send(store_err(store, err));
+                                    let _ = term_tx.send(StreamEnd::Failed(store_err(store, err)));
                                 }
                             }
                         });
@@ -1591,6 +1613,112 @@ mod tests {
             .collect()
             .await;
         assert_eq!(offset, vec!["b".to_string()]);
+    }
+
+    #[derive(Debug)]
+    struct PanicAfterOneList {
+        inner: Arc<InMemory>,
+    }
+
+    impl fmt::Display for PanicAfterOneList {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("PanicAfterOneList")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for PanicAfterOneList {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> ObjResult<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: PutMultipartOptions,
+        ) -> ObjResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: GetOptions,
+        ) -> ObjResult<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, ObjResult<StorePath>>,
+        ) -> BoxStream<'static, ObjResult<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&StorePath>) -> BoxStream<'static, ObjResult<ObjectMeta>> {
+            let yielded = std::sync::atomic::AtomicUsize::new(0);
+            self.inner
+                .list(prefix)
+                .map(move |item| {
+                    if yielded.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+                        panic!("list worker panic after the first item");
+                    }
+                    item
+                })
+                .boxed()
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> ObjResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: CopyOptions,
+        ) -> ObjResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: RenameOptions,
+        ) -> ObjResult<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_worker_panic_is_an_error_not_a_clean_end() {
+        let inner = Arc::new(InMemory::new());
+        inner.put(&Path::from("a"), "x".into()).await.unwrap();
+        inner.put(&Path::from("b"), "y".into()).await.unwrap();
+        let binding = bind_object_store(Arc::new(PanicAfterOneList { inner }));
+        let mut list = binding.store.list(None);
+        let first = list
+            .next()
+            .await
+            .expect("first item is delivered")
+            .expect("first item is ok");
+        assert_eq!(first.location.as_ref(), "a");
+        let err = list
+            .next()
+            .await
+            .expect("worker panic yields an error item")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("dropped") || err.to_string().contains("panic"),
+            "{err}"
+        );
+        assert!(list.next().await.is_none());
     }
 
     #[tokio::test]

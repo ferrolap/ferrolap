@@ -17,7 +17,7 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
 use futures::FutureExt;
@@ -43,6 +43,35 @@ impl Default for Cleanup {
     }
 }
 
+struct JoinWatch {
+    finished: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl JoinWatch {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            finished: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn finish(&self) {
+        *self.finished.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut finished = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*finished {
+            finished = self
+                .cv
+                .wait(finished)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
 #[derive(Default)]
 enum State {
     #[default]
@@ -50,6 +79,11 @@ enum State {
     Running {
         sender: mpsc::Sender<Message>,
         thread: thread::JoinHandle<()>,
+    },
+    /// 已拒绝新任务，线程句柄仍在，供后续 `drain` 汇合。
+    Stopping {
+        thread: Option<thread::JoinHandle<()>>,
+        done: Arc<JoinWatch>,
     },
     Closed,
 }
@@ -78,7 +112,7 @@ impl Cleanup {
                     closed: Arc::clone(&self.closed),
                 };
             }
-            State::Closed => {
+            State::Closed | State::Stopping { .. } => {
                 return CleanupSender {
                     sender: None,
                     closed: Arc::clone(&self.closed),
@@ -113,32 +147,82 @@ impl Cleanup {
     /// 关闭队列并等待此前已入队的任务结束。
     pub(crate) fn drain(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        let state = std::mem::replace(
-            &mut *self.state.lock().unwrap_or_else(PoisonError::into_inner),
-            State::Closed,
-        );
-        if let State::Running { sender, thread } = state {
-            let _ = sender.send(None);
-            drop(sender);
-            let _ = thread.join();
-        }
+        let (thread, done) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                match &*state {
+                    State::Closed | State::Idle => {
+                        *state = State::Closed;
+                        return;
+                    }
+                    State::Stopping { thread, done } if thread.is_none() => {
+                        let done = Arc::clone(done);
+                        drop(state);
+                        done.wait();
+                        return;
+                    }
+                    _ => {}
+                }
+                match std::mem::replace(&mut *state, State::Closed) {
+                    State::Running { sender, thread } => {
+                        let done = JoinWatch::new();
+                        *state = State::Stopping {
+                            thread: None,
+                            done: Arc::clone(&done),
+                        };
+                        drop(state);
+                        let _ = sender.send(None);
+                        drop(sender);
+                        break (thread, done);
+                    }
+                    State::Stopping {
+                        thread: Some(thread),
+                        done,
+                    } => {
+                        *state = State::Stopping {
+                            thread: None,
+                            done: Arc::clone(&done),
+                        };
+                        break (thread, done);
+                    }
+                    other => {
+                        *state = other;
+                    }
+                }
+            }
+        };
+        let _ = thread.join();
+        done.finish();
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = State::Closed;
     }
 
     /// 拒绝新的清理提交并通知工作线程停取新任务，但不 join。
     ///
     /// 供 [`crate::Engine`] 在 `Server` 的 Drop 兜底路径上调用：取消会话前
     /// 先封住队列，避免 abort 被送进仍在运行的清理线程而产生新写入。
+    /// 若随后仍调用 [`Self::drain`]，会接过线程句柄并等待汇合。
     pub(crate) fn close_nowait(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.drop_pending.store(true, Ordering::SeqCst);
-        let state = std::mem::replace(
-            &mut *self.state.lock().unwrap_or_else(PoisonError::into_inner),
-            State::Closed,
-        );
-        if let State::Running { sender, thread } = state {
-            let _ = sender.send(None);
-            drop(sender);
-            drop(thread);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            State::Closed | State::Stopping { .. } => {}
+            State::Idle => {
+                *state = State::Closed;
+            }
+            State::Running { .. } => {
+                let State::Running { sender, thread } =
+                    std::mem::replace(&mut *state, State::Closed)
+                else {
+                    unreachable!("running");
+                };
+                let _ = sender.send(None);
+                drop(sender);
+                *state = State::Stopping {
+                    thread: Some(thread),
+                    done: JoinWatch::new(),
+                };
+            }
         }
     }
 }
