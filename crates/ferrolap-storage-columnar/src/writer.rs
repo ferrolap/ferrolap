@@ -175,39 +175,39 @@ impl ColumnarWriter {
                 continue;
             }
             let part = take_rows(&self.schema, &batch, &UInt32Array::from(indices))?;
-            let bytes = part.get_array_memory_size() as u64;
-            // Early flush instead of spilling (§6.2): atomically reserve room
-            // in the transaction's write buffer, flushing our own largest
-            // MemTables until it fits.
-            let reservation = loop {
-                if let Some(reservation) = self.shared.try_reserve(bytes, self.opts.memory_quota) {
-                    break Some(reservation);
+            // The part exists from here on: count it in the transaction's
+            // write buffer at once, including while we wait for flushes.
+            let held = self
+                .shared
+                .force_reserve(part.get_array_memory_size() as u64);
+            // Early flush instead of spilling (§6.2): flush our own largest
+            // MemTables until the transaction buffer (which already includes
+            // this part) fits `memory_quota`.
+            let fits = loop {
+                if self.shared.within(self.opts.memory_quota) {
+                    break true;
                 }
                 match self.largest_memtable() {
                     Some(largest) => self.flush(largest).await?,
-                    None => break None,
+                    None => break false,
                 }
             };
-            match reservation {
-                Some(reservation) => {
-                    let memtable = &mut self.memtables[bucket];
-                    memtable.reservation.absorb(reservation);
-                    memtable.batches.push(part);
-                    if memtable.bytes() >= self.config.write_buffer_size {
-                        self.flush(bucket).await?;
-                    }
+            if fits {
+                let memtable = &mut self.memtables[bucket];
+                memtable.reservation.absorb(held);
+                memtable.batches.push(part);
+                if memtable.bytes() >= self.config.write_buffer_size {
+                    self.flush(bucket).await?;
                 }
-                None => {
-                    // Other writers of this transaction hold the budget and we
-                    // have nothing buffered to release: do not buffer the part
-                    // at all, write it straight out as its own segment. Its
-                    // bytes are counted while it is encoded.
-                    let memtable = MemTable {
-                        batches: vec![part],
-                        reservation: self.shared.force_reserve(bytes),
-                    };
-                    self.write_segment(bucket, memtable).await?;
-                }
+            } else {
+                // Other writers of this transaction hold the budget and we
+                // have nothing buffered to release: do not keep the part
+                // buffered, write it straight out as its own segment.
+                let memtable = MemTable {
+                    batches: vec![part],
+                    reservation: held,
+                };
+                self.write_segment(bucket, memtable).await?;
             }
         }
         Ok(())
@@ -492,6 +492,8 @@ impl TableWriter for ColumnarWriter {
 
     async fn abort(self: Box<Self>) -> Result<()> {
         // Segments already flushed stay unreferenced and are left to GC (§6.1).
+        self.state
+            .release_txn_if_idle(self.table.id, self.txn, &self.shared);
         Ok(())
     }
 }

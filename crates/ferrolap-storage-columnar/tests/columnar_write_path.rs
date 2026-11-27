@@ -895,3 +895,27 @@ async fn cancelled_write_poisons_the_writer_and_releases_its_budget() {
     let err = writer.finish().await.unwrap_err();
     assert!(err.message().contains("abort the transaction"), "{err}");
 }
+
+#[tokio::test]
+async fn finished_writers_stay_counted_until_the_transaction_commits() {
+    let table = wide_table(18, BucketScheme::Random { buckets: 1 });
+    let harness = Harness::new(table.clone(), limit(2)).await;
+    let handle = harness.handle();
+    let mut first = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    first.write(wide_batch(&table, &[1])).await.unwrap();
+    let pending = first.finish().await.unwrap();
+    // A later writer of the same transaction still sees the finished
+    // writer's segment.
+    let mut later = handle.writer(TxnId(1), opts(None)).await.unwrap();
+    later.write(wide_batch(&table, &[2])).await.unwrap();
+    let err = later.write(wide_batch(&table, &[3])).await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::ResourceExhausted, "{err}");
+    later.abort().await.unwrap();
+    // After the commit attempt the transaction count is released; the
+    // committed segment is now part of the published Snapshot.
+    harness.commit(pending).await.unwrap();
+    let mut next = handle.writer(TxnId(2), opts(None)).await.unwrap();
+    next.write(wide_batch(&table, &[4])).await.unwrap();
+    let err = next.write(wide_batch(&table, &[5])).await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::ResourceExhausted, "{err}");
+}

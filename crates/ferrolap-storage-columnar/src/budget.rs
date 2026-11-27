@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Write-buffer bytes and written-but-uncommitted segment count shared by
 /// all live writers of one transaction on one table.
 ///
-/// Writers hold the `Arc`; the entry disappears with the last live writer.
-/// Segments of writers that already finished are not counted for writers
-/// opened later in the same transaction; the commit-time check still applies.
+/// The entry lives in `FormatState` until the transaction's commit attempt
+/// (or the abort of its last live writer), so segments of writers that
+/// already finished stay counted for writers opened later in the same
+/// transaction. The commit-time check still applies.
 #[derive(Debug, Default)]
 pub(crate) struct TxnShared {
     memory: AtomicU64,
@@ -26,21 +27,9 @@ impl TxnShared {
         self.memory.load(Ordering::Acquire)
     }
 
-    /// Reserve `bytes` only if the total stays within `quota` (atomic CAS).
-    pub(crate) fn try_reserve(
-        self: &Arc<Self>,
-        bytes: u64,
-        quota: Option<u64>,
-    ) -> Option<MemReservation> {
-        let reserved = cas(&self.memory, |current| {
-            let next = current.saturating_add(bytes);
-            quota.is_none_or(|quota| next <= quota).then_some(next)
-        })
-        .is_ok();
-        reserved.then(|| MemReservation {
-            shared: Arc::clone(self),
-            bytes,
-        })
+    /// Whether the transaction's reserved bytes are within `quota`.
+    pub(crate) fn within(&self, quota: Option<u64>) -> bool {
+        quota.is_none_or(|quota| self.memory.load(Ordering::Acquire) <= quota)
     }
 
     /// Reserve `bytes` unconditionally, for memory that already exists.
@@ -159,15 +148,13 @@ mod tests {
     #[test]
     fn reservations_are_released_exactly_once() {
         let shared = Arc::new(TxnShared::default());
-        let first = shared.try_reserve(60, Some(100)).unwrap();
-        assert!(
-            shared.try_reserve(50, Some(100)).is_none(),
-            "CAS refuses overflow"
-        );
+        let first = shared.force_reserve(60);
+        assert!(shared.within(Some(100)));
         let mut table = MemReservation::empty(&shared);
         table.absorb(first);
-        table.absorb(shared.try_reserve(40, Some(100)).unwrap());
+        table.absorb(shared.force_reserve(40));
         assert_eq!((table.bytes(), shared.memory()), (100, 100));
+        assert!(shared.within(Some(100)) && !shared.within(Some(99)));
         let mut encoded = shared.force_reserve(10);
         encoded.resize(30);
         assert_eq!(shared.memory(), 130);

@@ -150,7 +150,12 @@ impl Committer for ColumnarCommitter {
     ) -> Result<CommitOutcome> {
         let lock = self.state.locks.get(table);
         let _guard = lock.lock().await;
-        self.inner.commit(table, pending, extras).await
+        let txn = pending.txn;
+        let outcome = self.inner.commit(table, pending, extras).await;
+        // The PendingCommit is consumed: its segments are published or left
+        // to GC, so they no longer count toward the in-write file check.
+        self.state.release_txn(table, txn);
+        outcome
     }
 }
 

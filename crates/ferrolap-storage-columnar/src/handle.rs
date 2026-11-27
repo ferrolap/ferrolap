@@ -1,7 +1,7 @@
 //! Table handle, writer, reader, and lazy Snapshot load / recovery.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use arrow::datatypes::{Field, Schema, SchemaRef};
@@ -29,6 +29,9 @@ use crate::objects::{LoadError, get_object, put_create, read_manifest, read_snap
 use crate::segment::parquet_error;
 use crate::writer::{ColumnarWriter, WriterInit};
 
+/// Bound on tracked transaction write budgets (see [`FormatState::txn_shared`]).
+const MAX_TRACKED_TXNS: usize = 4096;
+
 /// Process-local unavailability bound to a published table-head identity.
 struct Unavailable {
     version: Version,
@@ -45,7 +48,7 @@ pub(crate) struct FormatState {
     unavailable: Mutex<HashMap<TableId, Unavailable>>,
     overlay: Mutex<Option<Arc<dyn CommitHooks>>>,
     write_config: Mutex<ColumnarWriteConfig>,
-    txns: Mutex<HashMap<(TableId, TxnId), Weak<TxnShared>>>,
+    txns: Mutex<HashMap<(TableId, TxnId), Arc<TxnShared>>>,
 }
 
 impl FormatState {
@@ -94,15 +97,40 @@ impl FormatState {
         );
     }
 
+    /// Shared write budget of `(table, txn)`, kept until the transaction's
+    /// commit attempt ([`Self::release_txn`]) or the abort of its last live
+    /// writer. Past [`MAX_TRACKED_TXNS`] entries, entries without live
+    /// writers are dropped (a lost count only weakens the in-write
+    /// pre-check; the commit-time check is authoritative).
     pub(crate) fn txn_shared(&self, table: TableId, txn: TxnId) -> Arc<TxnShared> {
         let mut txns = self.txns.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(shared) = txns.get(&(table, txn)).and_then(Weak::upgrade) {
-            return shared;
+        if let Some(shared) = txns.get(&(table, txn)) {
+            return Arc::clone(shared);
         }
-        txns.retain(|_, shared| shared.strong_count() > 0);
-        let shared = Arc::new(TxnShared::default());
-        txns.insert((table, txn), Arc::downgrade(&shared));
-        shared
+        if txns.len() >= MAX_TRACKED_TXNS {
+            txns.retain(|_, shared| Arc::strong_count(shared) > 1);
+        }
+        Arc::clone(txns.entry((table, txn)).or_default())
+    }
+
+    /// Forget a transaction's write budget after its commit attempt.
+    pub(crate) fn release_txn(&self, table: TableId, txn: TxnId) {
+        self.txns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(table, txn));
+    }
+
+    /// Forget a transaction's write budget when its last live writer aborts.
+    pub(crate) fn release_txn_if_idle(&self, table: TableId, txn: TxnId, held: &Arc<TxnShared>) {
+        let mut txns = self.txns.lock().unwrap_or_else(PoisonError::into_inner);
+        // The map and the aborting writer hold the only references.
+        if txns
+            .get(&(table, txn))
+            .is_some_and(|shared| Arc::ptr_eq(shared, held) && Arc::strong_count(shared) == 2)
+        {
+            txns.remove(&(table, txn));
+        }
     }
 
     pub(crate) fn set_write_config(&self, config: ColumnarWriteConfig) {
