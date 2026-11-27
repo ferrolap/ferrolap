@@ -27,7 +27,8 @@ use ferrolap_sql::split_statements;
 use futures::StreamExt;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnFlags, ColumnType,
-    InitWriter, OkResponse, ParamParser, QueryResultWriter, StatementMetaWriter,
+    InitWriter, IntermediaryOptions, OkResponse, ParamParser, QueryResultWriter,
+    StatementMetaWriter,
 };
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
@@ -304,14 +305,15 @@ where
     let allow_multi = results
         .client_capabilities()
         .contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
-    let statements = match split_statements(query) {
-        Ok(statements) => statements,
-        Err(error) => return write_error(results, &error).await,
-    };
-    if statements.is_empty() {
-        return write_error(results, &Error::parse("expected a SQL statement")).await;
+    let split = split_statements(query);
+    if split.statements.is_empty() {
+        let error = split
+            .error
+            .unwrap_or_else(|| Error::parse("expected a SQL statement"));
+        return write_error(results, &error).await;
     }
-    if statements.len() > 1 && !allow_multi {
+    let is_multi = split.statements.len() > 1 || split.error.is_some();
+    if is_multi && !allow_multi {
         return write_error(
             results,
             &Error::unsupported("multiple statements require CLIENT_MULTI_STATEMENTS"),
@@ -326,9 +328,10 @@ where
         )
         .await;
     };
-    let last = statements.len() - 1;
-    for (index, sql) in statements.iter().enumerate() {
-        let more = index < last;
+    let last = split.statements.len() - 1;
+    let trailing_error = split.error.is_some();
+    for (index, sql) in split.statements.iter().enumerate() {
+        let more = index < last || trailing_error;
         match state.backend.execute(&session, sql).await {
             Ok(output) => match write_output(results, output, more).await? {
                 Some(next) => results = next,
@@ -336,6 +339,9 @@ where
             },
             Err(error) => return write_error(results, &error).await,
         }
+    }
+    if let Some(error) = split.error {
+        return write_error(results, &error).await;
     }
     Ok(())
 }
@@ -534,12 +540,16 @@ async fn drive_connection(
     let state_for_run = Arc::clone(&state);
     let mut drive = Box::pin(async move {
         let (read, write) = tokio::io::split(stream);
-        AsyncMysqlIntermediary::run_on(
+        AsyncMysqlIntermediary::run_with_options(
             MysqlShim {
                 state: state_for_run,
             },
             read,
             write,
+            &IntermediaryOptions {
+                process_use_statement_on_query: true,
+                reject_connection_on_dbname_absence: false,
+            },
         )
         .await
     });

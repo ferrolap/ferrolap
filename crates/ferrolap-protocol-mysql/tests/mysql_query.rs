@@ -19,6 +19,8 @@ use tokio::net::TcpStream;
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
 const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
+const CLIENT_MULTI_STATEMENTS: u32 = 1 << 16;
+const CLIENT_MULTI_RESULTS: u32 = 1 << 17;
 
 async fn start_engine() -> (MysqlServer, Arc<Engine>) {
     let engine = Arc::new(Engine::open());
@@ -370,5 +372,99 @@ async fn empty_or_comment_only_query_is_a_parse_error() {
             other => panic!("expected parse error for {sql:?}, got {other:?}"),
         }
     }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn use_in_com_query_is_split_and_executed() {
+    let (server, _engine) = start_engine().await;
+    let mut conn = mysql_async::Conn::new(opts(&server)).await.unwrap();
+    let sets = collect_sets(
+        &mut conn,
+        "CREATE DATABASE p6use; USE p6use; CREATE TABLE t (id BIGINT); INSERT INTO t VALUES (1); SELECT id FROM t",
+    )
+    .await
+    .unwrap();
+    let select = sets.last().expect("SELECT should be last");
+    assert_eq!(first_i64(&select[0]), 1);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn use_multi_statement_without_flag_is_rejected() {
+    let backend = RecordingBackend::new();
+    let server = MysqlFrontend::new()
+        .start(
+            "127.0.0.1:0".parse().unwrap(),
+            backend.clone() as Arc<dyn QueryBackend>,
+        )
+        .await
+        .unwrap();
+    let caps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+    let mut stream = raw_login(server.local_addr(), caps).await;
+    let payload = com_query(&mut stream, "USE db; SELECT 1").await;
+    let (code, state) = errno_and_sqlstate(&payload);
+    assert_eq!(code, 1235);
+    assert_eq!(state, "42000");
+    assert!(backend.executed.lock().unwrap().is_empty());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lex_error_after_a_successful_statement_still_sends_the_first_result() {
+    let (server, _engine) = start_engine().await;
+    let mut conn = mysql_async::Conn::new(opts(&server)).await.unwrap();
+    let err = collect_sets(&mut conn, "SELECT 1; SELECT 'unterminated")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(server_err) => {
+            assert_eq!(server_err.code, 1064);
+            assert_eq!(server_err.state, "42000");
+        }
+        other => panic!("expected parse error, got {other:?}"),
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn parenthesis_semicolon_is_one_statement_without_the_multi_flag() {
+    let (server, _engine) = start_engine().await;
+    let caps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+    let mut stream = raw_login(server.local_addr(), caps).await;
+    let payload = com_query(&mut stream, "SELECT (1; 2)").await;
+    let (code, state) = errno_and_sqlstate(&payload);
+    assert_eq!(code, 1064);
+    assert_eq!(state, "42000");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mid_failure_first_ok_packet_has_more_results_then_err() {
+    let (server, _engine) = start_engine().await;
+    let caps = CLIENT_PROTOCOL_41
+        | CLIENT_SECURE_CONNECTION
+        | CLIENT_PLUGIN_AUTH
+        | CLIENT_MULTI_STATEMENTS
+        | CLIENT_MULTI_RESULTS;
+    let mut stream = raw_login(server.local_addr(), caps).await;
+    let payload_ok;
+    let payload_err;
+    {
+        let mut body = vec![0x03];
+        body.extend_from_slice(b"BEGIN; SELECT * FROM p6missing.t");
+        write_packet(&mut stream, 0, &body).await;
+        payload_ok = read_packet(&mut stream).await.1;
+        payload_err = read_packet(&mut stream).await.1;
+    }
+    assert_eq!(payload_ok[0], 0x00);
+    let status = u16::from_le_bytes([payload_ok[3], payload_ok[4]]);
+    assert_ne!(
+        status & 0x0008,
+        0,
+        "first OK must set SERVER_MORE_RESULTS_EXISTS"
+    );
+    let (code, _) = errno_and_sqlstate(&payload_err);
+    assert_eq!(code, 1049);
     server.shutdown().await.unwrap();
 }

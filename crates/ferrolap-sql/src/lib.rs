@@ -261,10 +261,10 @@ fn parse_show_variables(
     })
 }
 
-fn tokenize_sql(
+fn tokenize_sql_partial(
     dialect: &FerrolapDialect,
     sql: &str,
-) -> std::result::Result<Vec<TokenWithSpan>, TokenizerError> {
+) -> (Vec<TokenWithSpan>, Option<TokenizerError>) {
     enum Prefix {
         Start,
         Show,
@@ -305,7 +305,18 @@ fn tokenize_sql(
         },
     );
     dialect.tokenizing_show_like_pattern.set(false);
-    result.map(|()| tokens)
+    (tokens, result.err())
+}
+
+fn tokenize_sql(
+    dialect: &FerrolapDialect,
+    sql: &str,
+) -> std::result::Result<Vec<TokenWithSpan>, TokenizerError> {
+    let (tokens, error) = tokenize_sql_partial(dialect, sql);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(tokens),
+    }
 }
 
 /// A Ferrolap DDL statement or a statement handled by the shared SQL parser.
@@ -355,66 +366,114 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
     }
 }
 
+/// COM_QUERY 文本按顶层分号拆分的结果。
+#[derive(Debug)]
+pub struct SplitSql<'a> {
+    /// 词法错误之前已经在顶层分号处完整结束的语句。
+    pub statements: Vec<&'a str>,
+    /// 后续片段上的词法错误（若有）。已拆出的语句不受影响。
+    pub error: Option<Error>,
+}
+
 /// 将 COM_QUERY 文本按顶层分号拆成多条语句。
 ///
 /// 使用与 [`parse_statements`] 相同的 Ferrolap 词法器（含 `SHOW LIKE` 模式规则）。
-/// 引号、反引号与注释内的分号不会断开。只含空白或注释的片段会被跳过。
-/// 单条语句末尾的分号仍只得到一条语句。词法失败时返回解析错误，整段都不执行。
-pub fn split_statements(sql: &str) -> Result<Vec<&str>> {
+/// 只在括号深度为零的分号处切开；引号、反引号与注释内的分号不会断开。
+/// 只含空白或注释的片段会被跳过。单条语句末尾的分号仍只得到一条语句。
+/// 词法失败时仍返回错误之前已经结束的语句。
+pub fn split_statements(sql: &str) -> SplitSql<'_> {
     let dialect = FerrolapDialect::default();
-    let tokens = tokenize_sql(&dialect, sql)
-        .map_err(|error| Error::parse(ParserError::from(error).to_string()))?;
+    let (tokens, lex_error) = tokenize_sql_partial(&dialect, sql);
+    let line_starts = line_start_offsets(sql);
     let mut out = Vec::new();
     let mut start = None;
     let mut end = None;
+    let mut depth = 0usize;
     for token in tokens {
         match &token.token {
             Token::Whitespace(_) => {}
             Token::EOF => break,
-            Token::SemiColon => {
+            Token::LParen => {
+                depth = depth.saturating_add(1);
+                touch(&mut start, &mut end, sql, &line_starts, token.span);
+            }
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                touch(&mut start, &mut end, sql, &line_starts, token.span);
+            }
+            Token::SemiColon if depth == 0 => {
                 if let (Some(s), Some(e)) = (start, end) {
                     out.push(&sql[s..e]);
                 }
                 start = None;
                 end = None;
             }
-            _ => {
-                let s = location_to_offset(sql, token.span.start);
-                let e = location_to_offset(sql, token.span.end);
-                if start.is_none() {
-                    start = Some(s);
-                }
-                end = Some(e);
-            }
+            _ => touch(&mut start, &mut end, sql, &line_starts, token.span),
         }
     }
-    if let (Some(s), Some(e)) = (start, end) {
+    // 词法错误发生在尚未被顶层分号结束的片段上，不能把半截语句当成已完成结果。
+    if lex_error.is_none()
+        && let (Some(s), Some(e)) = (start, end)
+    {
         out.push(&sql[s..e]);
     }
-    Ok(out)
+    SplitSql {
+        statements: out,
+        error: lex_error.map(|error| Error::parse(ParserError::from(error).to_string())),
+    }
+}
+
+fn touch(
+    start: &mut Option<usize>,
+    end: &mut Option<usize>,
+    sql: &str,
+    line_starts: &[usize],
+    span: sqlparser::tokenizer::Span,
+) {
+    let s = location_to_offset(sql, line_starts, span.start);
+    let e = location_to_offset(sql, line_starts, span.end);
+    if start.is_none() {
+        *start = Some(s);
+    }
+    *end = Some(e);
+}
+
+fn line_start_offsets(sql: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (index, ch) in sql.char_indices() {
+        if ch == '\n' {
+            starts.push(index + 1);
+        }
+    }
+    starts
 }
 
 /// 将 sqlparser 的行/列位置（从 1 起算，按 Unicode 标量计列，遇换行重置）转为字节偏移。
 ///
 /// `Span.end` 按词法器示例视为开区间终点。
-fn location_to_offset(sql: &str, loc: sqlparser::tokenizer::Location) -> usize {
+fn location_to_offset(
+    sql: &str,
+    line_starts: &[usize],
+    loc: sqlparser::tokenizer::Location,
+) -> usize {
     if loc.line == 0 || loc.column == 0 {
         return 0;
     }
-    let mut line = 1u64;
-    let mut column = 1u64;
-    for (index, ch) in sql.char_indices() {
-        if line == loc.line && column == loc.column {
-            return index;
+    let line_index = (loc.line as usize).saturating_sub(1);
+    let line_start = *line_starts.get(line_index).unwrap_or(&sql.len());
+    let rest = sql.get(line_start..).unwrap_or("");
+    for (column, (index, ch)) in (1u64..).zip(rest.char_indices()) {
+        if column == loc.column {
+            return line_start + index;
         }
         if ch == '\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
+            break;
         }
     }
-    sql.len()
+    match rest.find('\n') {
+        Some(end) => line_start + end,
+        None => sql.len(),
+    }
 }
 
 /// Check a string literal against its VARCHAR character limit.
@@ -578,20 +637,20 @@ mod tests {
         ));
     }
 
+    fn split_ok(sql: &str) -> Vec<&str> {
+        let split = split_statements(sql);
+        assert!(split.error.is_none(), "{sql:?}: {:?}", split.error);
+        split.statements
+    }
+
     #[test]
     fn split_statements_keeps_a_trailing_semicolon_as_one_statement() {
-        assert_eq!(split_statements("SELECT 1").unwrap(), vec!["SELECT 1"]);
-        assert_eq!(split_statements("SELECT 1;").unwrap(), vec!["SELECT 1"]);
+        assert_eq!(split_ok("SELECT 1"), vec!["SELECT 1"]);
+        assert_eq!(split_ok("SELECT 1;"), vec!["SELECT 1"]);
+        assert_eq!(split_ok("  SELECT 1 ;  "), vec!["SELECT 1"]);
+        assert_eq!(split_ok("SELECT 1; SELECT 2"), vec!["SELECT 1", "SELECT 2"]);
         assert_eq!(
-            split_statements("  SELECT 1 ;  ").unwrap(),
-            vec!["SELECT 1"]
-        );
-        assert_eq!(
-            split_statements("SELECT 1; SELECT 2").unwrap(),
-            vec!["SELECT 1", "SELECT 2"]
-        );
-        assert_eq!(
-            split_statements("SELECT 1; ; SELECT 2;").unwrap(),
+            split_ok("SELECT 1; ; SELECT 2;"),
             vec!["SELECT 1", "SELECT 2"]
         );
     }
@@ -599,35 +658,35 @@ mod tests {
     #[test]
     fn split_statements_does_not_split_on_quoted_or_commented_semicolons() {
         assert_eq!(
-            split_statements("SELECT 'a;b'; SELECT 2").unwrap(),
+            split_ok("SELECT 'a;b'; SELECT 2"),
             vec!["SELECT 'a;b'", "SELECT 2"]
         );
+        assert_eq!(split_ok("SELECT 1 FROM `t;x`"), vec!["SELECT 1 FROM `t;x`"]);
         assert_eq!(
-            split_statements("SELECT 1 FROM `t;x`").unwrap(),
-            vec!["SELECT 1 FROM `t;x`"]
-        );
-        assert_eq!(
-            split_statements("SELECT /* ; */ 1; SELECT 2").unwrap(),
+            split_ok("SELECT /* ; */ 1; SELECT 2"),
             vec!["SELECT /* ; */ 1", "SELECT 2"]
         );
         assert_eq!(
-            split_statements(r#"SHOW VARIABLES LIKE 'a;b'"#).unwrap(),
+            split_ok(r#"SHOW VARIABLES LIKE 'a;b'"#),
             vec![r#"SHOW VARIABLES LIKE 'a;b'"#]
         );
         assert_eq!(
-            split_statements(r#"SHOW VARIABLES LIKE 'a;b'; SELECT 1"#).unwrap(),
+            split_ok(r#"SHOW VARIABLES LIKE 'a;b'; SELECT 1"#),
             vec![r#"SHOW VARIABLES LIKE 'a;b'"#, "SELECT 1"]
         );
-        assert_eq!(
-            split_statements("SELECT '中;文'").unwrap(),
-            vec!["SELECT '中;文'"]
-        );
+        assert_eq!(split_ok("SELECT '中;文'"), vec!["SELECT '中;文'"]);
     }
 
     #[test]
-    fn split_statements_skips_comment_only_segments_and_rejects_lex_errors() {
-        assert!(split_statements("  ;  /* x */  ").unwrap().is_empty());
-        assert!(split_statements("-- only comment").unwrap().is_empty());
-        assert!(split_statements("SELECT 'unterminated").is_err());
+    fn split_statements_skips_comment_only_segments_and_keeps_statements_before_a_lex_error() {
+        assert!(split_ok("  ;  /* x */  ").is_empty());
+        assert!(split_ok("-- only comment").is_empty());
+        let first = split_statements("SELECT 'unterminated");
+        assert!(first.statements.is_empty());
+        assert!(first.error.is_some());
+        let partial = split_statements("SELECT 1; SELECT 'unterminated");
+        assert_eq!(partial.statements, vec!["SELECT 1"]);
+        assert!(partial.error.is_some());
+        assert_eq!(split_ok("SELECT (1; 2)"), vec!["SELECT (1; 2)"]);
     }
 }
