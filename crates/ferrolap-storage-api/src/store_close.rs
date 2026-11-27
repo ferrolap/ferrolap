@@ -500,7 +500,8 @@ impl MultipartUpload for FencedUpload {
     fn put_part(&mut self, data: object_store::PutPayload) -> UploadPart {
         let inner = Arc::clone(&self.inner);
         let fence = Arc::clone(&self.fence);
-        // 在调用顺序下先准入并登记底层分片，再把分片 I/O 放到独立线程并行驱动。
+        // 调用当时先准入并按顺序登记底层分片；返回的 future 首次轮询时
+        // 再为实际 I/O 准入。两次准入之间若已关闭，分片 I/O 会返回关闭错误。
         let registered = (|| {
             let _admit = fence.enter()?;
             let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -557,7 +558,8 @@ pub(crate) struct CloseFence {
 struct FenceState {
     closed: bool,
     in_flight: usize,
-    close_waiters: Vec<std::task::Waker>,
+    close_waiters: Vec<(u64, std::task::Waker)>,
+    next_waiter: u64,
 }
 
 pub(crate) struct FenceGuard {
@@ -571,6 +573,7 @@ impl CloseFence {
                 closed: false,
                 in_flight: 0,
                 close_waiters: Vec::new(),
+                next_waiter: 0,
             }),
             cv: Condvar::new(),
             store,
@@ -594,7 +597,7 @@ impl CloseFence {
             state.closed = true;
             std::mem::take(&mut state.close_waiters)
         };
-        for waker in waiters {
+        for (_, waker) in waiters {
             waker.wake();
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -604,7 +607,10 @@ impl CloseFence {
     }
 
     fn closed(&self) -> ClosedWatch<'_> {
-        ClosedWatch { fence: self }
+        ClosedWatch {
+            fence: self,
+            id: None,
+        }
     }
 
     pub(crate) fn closed_err(&self) -> object_store::Error {
@@ -620,31 +626,59 @@ impl CloseFence {
 }
 
 /// 在持有栅栏锁的情况下登记 waker，已关闭则立即就绪，不会错过信号。
+/// 流正常结束或 future 被丢弃时注销登记，避免唤醒器随请求累积。
 struct ClosedWatch<'a> {
     fence: &'a CloseFence,
+    id: Option<u64>,
 }
 
 impl Future for ClosedWatch<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let mut state = self
+        let this = self.get_mut();
+        let mut state = this
             .fence
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if state.closed {
+            this.id = None;
             return Poll::Ready(());
         }
         let waker = cx.waker();
-        if !state
-            .close_waiters
-            .iter()
-            .any(|existing| existing.will_wake(waker))
-        {
-            state.close_waiters.push(waker.clone());
+        if let Some(id) = this.id {
+            if let Some((_, existing)) = state
+                .close_waiters
+                .iter_mut()
+                .find(|(existing_id, _)| *existing_id == id)
+            {
+                if !existing.will_wake(waker) {
+                    *existing = waker.clone();
+                }
+            } else {
+                state.close_waiters.push((id, waker.clone()));
+            }
+        } else {
+            let id = state.next_waiter;
+            state.next_waiter += 1;
+            this.id = Some(id);
+            state.close_waiters.push((id, waker.clone()));
         }
         Poll::Pending
+    }
+}
+
+impl Drop for ClosedWatch<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let mut state = self
+                .fence
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.close_waiters.retain(|(existing, _)| *existing != id);
+        }
     }
 }
 

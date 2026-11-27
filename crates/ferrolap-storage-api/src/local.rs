@@ -175,12 +175,12 @@ impl ObjectStore for DurableLocalFileSystem {
         let hook = self.hook();
         let staged = dest.clone();
         let root = self.root.clone();
-        let (file, src) = run_blocking_guarded(&self.fence, move || {
+        let (file, staged) = run_blocking_guarded(&self.fence, move || {
             ensure_durable_parents(&staged, &root)?;
-            new_staged_upload(&staged, &root)
+            let (file, src) = new_staged_upload(&staged, &root)?;
+            Ok((file, StagedPath(Some(src))))
         })
         .await?;
-        let staged = StagedPath(Some(src));
         Ok(Box::new(DurableUpload {
             state: Arc::new(UploadState {
                 dest,
@@ -667,39 +667,60 @@ impl MultipartUpload for DurableUpload {
     }
 
     async fn complete(&mut self) -> ObjResult<PutResult> {
+        // 先取得暂存路径的独占所有权，再准入并启动后台任务；
+        // 这样调用方取消并丢弃句柄时，Drop 不会删掉仍在提交的文件。
         let src = self
             .src
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .take()
             .ok_or_else(|| ObjError::Generic {
                 store: STORE_NAME,
                 source: Box::new(io::Error::other("upload aborted")),
             })?;
+        let src_slot = Arc::clone(&self.src);
+        let guard = match self.fence.enter() {
+            Ok(guard) => guard,
+            Err(err) => {
+                *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(src);
+                return Err(err);
+            }
+        };
         let state = Arc::clone(&self.state);
         let hook = self.hook.clone();
-        let src_slot = Arc::clone(&self.src);
-        run_blocking_guarded(&self.fence, move || {
-            let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
-            file.sync_all().map_err(io_error)?;
-            let metadata = file.metadata().map_err(io_error)?;
-            drop(file);
-            if let Some(hook) = hook {
-                hook();
+        let (result, leftover) = run_blocking(move || {
+            let _guard = guard;
+            let work = (|| {
+                let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
+                file.sync_all().map_err(io_error)?;
+                let metadata = file.metadata().map_err(io_error)?;
+                drop(file);
+                if let Some(hook) = hook {
+                    hook();
+                }
+                std::fs::rename(&src, &state.dest).map_err(io_error)?;
+                fsync_ancestors_through(
+                    state.dest.parent().unwrap_or_else(|| Path::new(".")),
+                    &state.root,
+                )?;
+                Ok(PutResult {
+                    e_tag: Some(get_etag(&metadata)),
+                    version: None,
+                })
+            })();
+            match work {
+                Ok(result) => Ok((Ok(result), None)),
+                Err(err) => {
+                    let leftover = if src.exists() { Some(src) } else { None };
+                    Ok((Err(err), leftover))
+                }
             }
-            std::fs::rename(&src, &state.dest).map_err(io_error)?;
-            // 重命名成功后立即放弃暂存路径，避免失败或取消的旧句柄误删后续上传。
-            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            fsync_ancestors_through(
-                state.dest.parent().unwrap_or_else(|| Path::new(".")),
-                &state.root,
-            )?;
-            Ok(PutResult {
-                e_tag: Some(get_etag(&metadata)),
-                version: None,
-            })
         })
-        .await
+        .await?;
+        if let Some(leftover) = leftover {
+            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(leftover);
+        }
+        result
     }
 
     async fn abort(&mut self) -> ObjResult<()> {
@@ -707,18 +728,34 @@ impl MultipartUpload for DurableUpload {
             .src
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .take()
             .ok_or_else(|| ObjError::Generic {
                 store: STORE_NAME,
                 source: Box::new(io::Error::other("upload aborted")),
             })?;
         let src_slot = Arc::clone(&self.src);
-        run_blocking_guarded(&self.fence, move || {
-            std::fs::remove_file(&src).map_err(io_error)?;
-            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            Ok(())
+        let guard = match self.fence.enter() {
+            Ok(guard) => guard,
+            Err(err) => {
+                *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(src);
+                return Err(err);
+            }
+        };
+        let (result, leftover) = run_blocking(move || {
+            let _guard = guard;
+            match std::fs::remove_file(&src).map_err(io_error) {
+                Ok(()) => Ok((Ok(()), None)),
+                Err(err) => {
+                    let leftover = if src.exists() { Some(src) } else { None };
+                    Ok((Err(err), leftover))
+                }
+            }
         })
-        .await
+        .await?;
+        if let Some(leftover) = leftover {
+            *src_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(leftover);
+        }
+        result
     }
 }
 
