@@ -21,14 +21,15 @@ use ferrolap_meta_local::{DataDirLock, RedbMetaStore};
 use ferrolap_protocol::ProtocolFrontend;
 use ferrolap_protocol_mysql::MysqlFrontend;
 use ferrolap_session::Engine;
+use object_store::ObjectStore;
 
 /// Owns the assembled engine and holds its data directory lock until shutdown.
 ///
 /// Dropping a server releases resources in this order: the engine (which
 /// cancels its background tasks and drains queued cleanup), then the metadata
 /// store fence (which waits for operations already running and refuses later
-/// ones), then `<data_dir>/LOCK`. Nothing from this server writes metadata
-/// after the lock is released.
+/// ones), then `<data_dir>/LOCK`. Nothing from this server writes metadata or
+/// object storage after the lock is released.
 pub struct Server {
     engine: Option<Engine>,
     metadata: Option<Arc<RedbMetaStore>>,
@@ -108,23 +109,73 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
                 RedbMetaStore::open(meta_dir.join("ferrolap.redb"))
                     .map_err(|err| Error::internal(err.to_string()))?,
             );
-            let engine = Engine::open_with_config_and_store(&loaded, metadata.clone())?;
-            recover(&engine)?;
-            let frontends = build_frontends(&loaded, &engine);
-            let names = frontends
-                .iter()
-                .map(|frontend| frontend.name())
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
-            println!("config ok ({names}); listen {listen}");
-            Ok(Arc::new(Server {
-                engine: Some(engine),
-                metadata: Some(metadata),
-                _data_dir_lock: Some(lock),
-            }))
+            assemble_persistent(loaded, listen, lock, metadata, None)
         }
     }
+}
+
+/// Assemble a server with a caller-supplied object store.
+///
+/// Hidden from the product API; tests inject a store that can observe and
+/// hold object writes. The supplied store is used in place of the process's
+/// usual in-memory object store; it is not persisted across servers.
+#[doc(hidden)]
+pub fn run_with_objects(config: &Path, objects: Arc<dyn ObjectStore>) -> Result<Arc<Server>> {
+    let loaded = Config::load_path(config)?;
+    let listen = loaded.validate()?;
+    let data_dir = Path::new(&loaded.storage.data_dir);
+    let lock = DataDirLock::acquire(data_dir).map_err(|err| {
+        match err
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+        {
+            Some(source) if source.kind() == io::ErrorKind::WouldBlock => {
+                Error::conflict(err.to_string())
+            }
+            _ => Error::internal(err.to_string()),
+        }
+    })?;
+    let meta_dir = data_dir.join("meta");
+    fs::create_dir_all(&meta_dir).map_err(|err| {
+        Error::internal(format!(
+            "create metadata directory {}: {err}",
+            meta_dir.display()
+        ))
+    })?;
+    let metadata = Arc::new(
+        RedbMetaStore::open(meta_dir.join("ferrolap.redb"))
+            .map_err(|err| Error::internal(err.to_string()))?,
+    );
+    assemble_persistent(loaded, listen, lock, metadata, Some(objects))
+}
+
+fn assemble_persistent(
+    loaded: Config,
+    listen: impl fmt::Display,
+    lock: DataDirLock,
+    metadata: Arc<RedbMetaStore>,
+    objects: Option<Arc<dyn ObjectStore>>,
+) -> Result<Arc<Server>> {
+    let engine = match objects {
+        Some(objects) => {
+            Engine::open_with_config_store_and_objects(&loaded, metadata.clone(), objects)?
+        }
+        None => Engine::open_with_config_and_store(&loaded, metadata.clone())?,
+    };
+    recover(&engine)?;
+    let frontends = build_frontends(&loaded, &engine);
+    let names = frontends
+        .iter()
+        .map(|frontend| frontend.name())
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
+    println!("config ok ({names}); listen {listen}");
+    Ok(Arc::new(Server {
+        engine: Some(engine),
+        metadata: Some(metadata),
+        _data_dir_lock: Some(lock),
+    }))
 }
 
 fn recover(engine: &Engine) -> Result<()> {

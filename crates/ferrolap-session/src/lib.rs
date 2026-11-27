@@ -163,6 +163,19 @@ impl Engine {
         config: &Config,
         metadata: Arc<dyn MetaStore>,
     ) -> Result<Self> {
+        Self::open_with_config_store_and_objects(config, metadata, Arc::new(InMemory::new()))
+    }
+
+    /// Construct an engine using the supplied metadata and object stores.
+    ///
+    /// Hidden from the product API; tests inject a store that can observe and
+    /// hold object writes.
+    #[doc(hidden)]
+    pub fn open_with_config_store_and_objects(
+        config: &Config,
+        metadata: Arc<dyn MetaStore>,
+        objects: Arc<dyn ObjectStore>,
+    ) -> Result<Self> {
         config.validate()?;
         let concurrency = config.server.max_concurrent_queries;
         if concurrency > Semaphore::MAX_PERMITS {
@@ -178,7 +191,6 @@ impl Engine {
             ));
         }
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
-        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let memory_limit_percent = config.query.memory_limit_percent()?;
         Ok(Self {
             executor: DataFusionExecutor::with_memory_percent(memory_limit_percent),

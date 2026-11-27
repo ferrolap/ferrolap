@@ -3,18 +3,30 @@
 //! releases `<data_dir>/LOCK`, and nothing it started writes to the next
 //! server on the same data directory.
 //!
-//! Each scenario holds one redb write of the old server inside redb, drops
-//! the old server while the write is held, checks that the drop waits for
-//! it, and then starts a new server on the same data directory in the same
-//! process while the old runtime keeps running.
+//! Each of the first three scenarios holds one redb write of the old server
+//! inside redb; a fourth holds the snapshot object put that precedes the
+//! metadata batch. The test drops the old server while the write is held,
+//! checks that the drop waits for it, and then starts a new server on the
+//! same data directory in the same process while the old runtime keeps
+//! running.
 //!
 //! This binary holds a single test because the redb write hook is global.
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 
 use ferrolap_catalog::{
     KeyRange, MetaError, MetaKey, MetaOp, MetaStore, MetaTxnManager, ReadOptions, Revision,
@@ -41,6 +53,7 @@ struct WriteGate {
     writes: AtomicUsize,
     hold: AtomicUsize,
     channels: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    release_timed_out: AtomicBool,
 }
 
 impl WriteGate {
@@ -54,7 +67,13 @@ impl WriteGate {
         };
         let _ = reached.send(());
         // A failed test drops the release sender and lets the write go.
-        let _ = release.recv_timeout(WAIT);
+        if release.recv_timeout(WAIT).is_err() {
+            self.release_timed_out.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn release_timed_out(&self) -> bool {
+        self.release_timed_out.load(Ordering::SeqCst)
     }
 
     /// Count writes from zero and hold none.
@@ -89,6 +108,162 @@ struct HookGuard;
 impl Drop for HookGuard {
     fn drop(&mut self) {
         set_write_in_flight_hook(None);
+    }
+}
+
+/// Observes and can hold object-store puts. Used to catch a publish that has
+/// already entered `commit_with` and is about to write the snapshot object,
+/// which happens before the metadata batch the redb hook can see.
+type HeldPut = (
+    mpsc::Sender<()>,
+    mpsc::Receiver<()>,
+    Box<dyn Fn(&str) -> bool + Send>,
+);
+
+struct ObjectGate {
+    inner: InMemory,
+    paths: Mutex<Vec<String>>,
+    late: AtomicUsize,
+    sealed: AtomicBool,
+    release_timed_out: AtomicBool,
+    hold: Mutex<Option<HeldPut>>,
+}
+
+impl Default for ObjectGate {
+    fn default() -> Self {
+        Self {
+            inner: InMemory::new(),
+            paths: Mutex::new(Vec::new()),
+            late: AtomicUsize::new(0),
+            sealed: AtomicBool::new(false),
+            release_timed_out: AtomicBool::new(false),
+            hold: Mutex::new(None),
+        }
+    }
+}
+
+impl ObjectGate {
+    /// Hold the next put whose path contains `needle`.
+    fn arm_containing(&self, needle: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *self.hold.lock().unwrap() = Some((
+            reached_tx,
+            release_rx,
+            Box::new(move |path| path.contains(needle)),
+        ));
+        (reached_rx, release_tx)
+    }
+
+    fn on_put(&self, path: &str) {
+        self.paths.lock().unwrap().push(path.to_owned());
+        if self.sealed.load(Ordering::SeqCst) {
+            self.late.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut hold = self.hold.lock().unwrap();
+        let matches = hold.as_ref().is_some_and(|(_, _, pred)| pred(path));
+        if !matches {
+            return;
+        }
+        let Some((reached, release, _)) = hold.take() else {
+            return;
+        };
+        drop(hold);
+        let _ = reached.send(());
+        if release.recv_timeout(WAIT).is_err() {
+            self.release_timed_out.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
+    }
+
+    fn late_puts(&self) -> usize {
+        self.late.load(Ordering::SeqCst)
+    }
+
+    fn release_timed_out(&self) -> bool {
+        self.release_timed_out.load(Ordering::SeqCst)
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.paths.lock().unwrap().clone()
+    }
+}
+
+impl fmt::Debug for ObjectGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectGate")
+            .field("paths", &self.paths())
+            .finish()
+    }
+}
+
+impl fmt::Display for ObjectGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ObjectGate")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ObjectGate {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.on_put(location.as_ref());
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.on_put(location.as_ref());
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.on_put(to.as_ref());
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
@@ -220,7 +395,7 @@ fn drop_waits_for_held_write(old: Arc<Server>, release: mpsc::Sender<()>) {
             done_rx.recv_timeout(Duration::from_millis(500)),
             Err(mpsc::RecvTimeoutError::Timeout)
         ),
-        "the old server released its lock while a metadata write was in flight"
+        "the old server released its lock while a write was in flight"
     );
     release.send(()).unwrap();
     done_rx
@@ -402,6 +577,91 @@ fn old_server_tasks_write_nothing_after_lock_release() {
     assert_eq!(
         after.reason, aborted.reason,
         "recovery left the abort as is"
+    );
+    assert!(
+        !gate.release_timed_out(),
+        "a metadata write hook waited too long to be released"
+    );
+
+    // 4. Regression for the first-round review: publish has entered
+    // `commit_with` and is about to write the snapshot object, which is
+    // before the publish check and the metadata batch. The request is
+    // cancelled first so it no longer holds the server (the publish
+    // check has not run, so cancelling drops the task handle; the task
+    // stays in the put until the hook is released). Drop must wait;
+    // after release and lock release the old store must see no further
+    // puts, including once a new server is running on the same data
+    // directory. The interrupted transaction is aborted by cleanup
+    // ("request dropped") or left as PREPARE for startup recovery; it
+    // is not published.
+    drop(server);
+    let objects = Arc::new(ObjectGate::default());
+    server = ferrolap_server::run_with_objects(&config, objects.clone()).unwrap();
+    create_table(&runtime, &server, "T4");
+    runtime
+        .block_on(spawn_insert(&runtime, &server, "T4"))
+        .unwrap()
+        .unwrap();
+    let calibrated = objects.paths();
+    assert!(
+        calibrated.iter().any(|path| path.contains("snapshot/")),
+        "INSERT must write a snapshot object, got {calibrated:?}"
+    );
+    known = runtime.block_on(txns(server.metadata_store())).len();
+
+    create_table(&runtime, &server, "T5");
+    let (reached, release) = objects.arm_containing("snapshot/");
+    let insert = spawn_insert(&runtime, &server, "T5");
+    reached
+        .recv_timeout(WAIT)
+        .expect("publish reached the snapshot object put");
+    insert.abort();
+    assert!(runtime.block_on(insert).unwrap_err().is_cancelled());
+    let old_store = server.metadata_store();
+    drop_waits_for_held_write(server, release);
+    objects.seal();
+    let puts_at_release = objects.paths().len();
+    let interrupted = only_txn(&quiescent_state(&runtime, &data_dir), known);
+    assert_ne!(
+        interrupted.state,
+        TxnState::Visible,
+        "a publish stopped before the publish check must not become visible: {interrupted:?}"
+    );
+    assert_eq!(
+        objects.paths().len(),
+        puts_at_release,
+        "an old task wrote an object after the lock was released: {:?}",
+        objects.paths()
+    );
+    assert_eq!(objects.late_puts(), 0);
+    server = start(&config);
+    runtime.block_on(assert_old_store_refuses_writes(
+        old_store,
+        server.metadata_store(),
+    ));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        objects.late_puts(),
+        0,
+        "an old task wrote an object after the new server started: {:?}",
+        objects.paths()
+    );
+    assert_eq!(objects.paths().len(), puts_at_release);
+    let infos = runtime.block_on(txns(server.metadata_store()));
+    let after = infos
+        .iter()
+        .find(|i| i.txn_id == interrupted.txn_id)
+        .unwrap();
+    if interrupted.state == TxnState::Prepare {
+        assert_eq!(after.state, TxnState::Aborted);
+        assert_eq!(after.reason.as_deref(), Some("server restarted"));
+    } else {
+        assert_eq!(after.state, interrupted.state);
+        assert_eq!(after.reason, interrupted.reason);
+    }
+    assert!(
+        !objects.release_timed_out(),
+        "an object-put hook waited too long to be released"
     );
 
     drop(server);

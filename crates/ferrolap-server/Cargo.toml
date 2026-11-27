@@ -15,10 +15,12 @@ ferrolap-meta-local = { workspace = true }
 ferrolap-protocol = { workspace = true }
 ferrolap-protocol-mysql = { workspace = true }
 ferrolap-session = { workspace = true }
+object_store = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
 arrow = { workspace = true }
+async-trait = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-meta-local = { workspace = true }
