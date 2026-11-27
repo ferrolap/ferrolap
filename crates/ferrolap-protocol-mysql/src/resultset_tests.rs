@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
-    LargeStringArray, NullArray, RecordBatch, StringViewArray, Time64MicrosecondArray,
-    TimestampMicrosecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
+    DictionaryArray, Float32Array, Float64Array, Int8Array, Int8DictionaryArray, Int16Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, NullArray, RecordBatch,
+    StringArray, StringViewArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
     UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
@@ -299,8 +300,71 @@ fn unsigned_small_types_encode_without_sign() {
 }
 
 #[test]
-fn out_of_range_cast_is_an_error_not_null() {
+fn out_of_range_timestamp_is_an_error_not_null() {
     let seconds = TimestampSecondArray::from(vec![Some(i64::MAX)]);
     let err = text_rows(&batch(vec![("c", Arc::new(seconds) as _)])).unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::Internal);
+}
+
+#[test]
+fn views_millis_and_dictionary_nulls() {
+    let millis = TimestampMillisecondArray::from(vec![Some(1_500), Some(-1), None]);
+    assert_eq!(
+        one(Arc::new(millis)),
+        vec![
+            s("1970-01-01 00:00:01.500000"),
+            s("1969-12-31 23:59:59.999000"),
+            None
+        ]
+    );
+    let view = BinaryViewArray::from(vec![Some(&b"\x00view bytes longer than twelve"[..]), None]);
+    assert_eq!(
+        text_rows(&batch(vec![("b", Arc::new(view) as _)])).unwrap(),
+        vec![
+            vec![Some(b"\x00view bytes longer than twelve".to_vec())],
+            vec![None]
+        ]
+    );
+    // A null key and a key pointing at a null value both encode as NULL.
+    let values = StringArray::from(vec![Some("a"), None]);
+    let keys = arrow::array::Int8Array::from(vec![Some(0), None, Some(1), Some(0)]);
+    let dictionary = Int8DictionaryArray::try_new(keys, Arc::new(values)).unwrap();
+    assert_eq!(one(Arc::new(dictionary)), vec![s("a"), None, None, s("a")]);
+    // Dictionary over view values is read in place, without a cast.
+    let values = StringViewArray::from(vec!["first value that is long", "x"]);
+    let keys = arrow::array::Int8Array::from(vec![1, 0, 1]);
+    let dictionary = Int8DictionaryArray::try_new(keys, Arc::new(values)).unwrap();
+    assert_eq!(
+        one(Arc::new(dictionary)),
+        vec![s("x"), s("first value that is long"), s("x")]
+    );
+}
+
+#[test]
+fn logical_type_hint_reports_json_and_declared_lengths() {
+    let field = Field::new("j", DataType::Utf8, true);
+    let json = column_for_field_as(&field, Some(&LogicalType::Json)).unwrap();
+    let string = column_for_field_as(&field, None).unwrap();
+    assert_eq!(json.column_type.type_code, 245);
+    assert_eq!(string.column_type.type_code, 253);
+    let varchar = column_for_field_as(&field, Some(&LogicalType::Varchar { chars: 10 })).unwrap();
+    assert_eq!(
+        (varchar.column_type.type_code, varchar.column_type.length),
+        (253, 40)
+    );
+    // Views are reported like their base type, so the hint still applies.
+    let view = Field::new("j", DataType::Utf8View, false);
+    let json = column_for_field_as(&view, Some(&LogicalType::Json)).unwrap();
+    assert_eq!(
+        (json.column_type.type_code, json.flags),
+        (245, NOT_NULL_FLAG)
+    );
+    let err = column_for_field_as(&field, Some(&LogicalType::Int)).unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Internal);
+}
+
+#[test]
+fn non_nullable_null_column_has_no_not_null_flag() {
+    let column = column_for_field(&Field::new("n", DataType::Null, false)).unwrap();
+    assert_eq!(column.flags, 0);
 }

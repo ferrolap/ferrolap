@@ -1,21 +1,20 @@
 //! Text result-set encoding.
 //!
 //! Design: `docs/design/phase1-standalone-mvp.md` §6.4 and §6.5.
-//! These functions turn Arrow result schemas and batches into MySQL column
-//! metadata and text-protocol row values, one [`RecordBatch`] at a time, so a
-//! frontend never materialises a whole result set. They do not perform I/O.
+//! These functions turn Arrow query-result schemas and batches into MySQL
+//! column metadata and text-protocol row values, one [`RecordBatch`] at a time,
+//! so a frontend never materialises a whole result set. They do not perform
+//! I/O. The §6.5 limits on table column types (for example no unsigned
+//! integer columns) still apply; unsigned integers here come from built-in
+//! functions such as `connection_id()` and from `SHOW PROCESSLIST`.
 
-use std::sync::Arc;
-
-use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Decimal128Array, RecordBatch, StringArray,
-};
-use arrow::compute::{CastOptions, cast_with_options};
+use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
     DataType, Date32Type, Field, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, Schema, TimeUnit, TimestampMicrosecondType, UInt8Type, UInt16Type, UInt32Type,
-    UInt64Type,
+    Int64Type, Schema, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
+use arrow::record_batch::RecordBatch;
 use ferrolap_common::{Error, Result};
 use ferrolap_types::LogicalType;
 
@@ -53,24 +52,48 @@ pub struct MysqlColumn {
 /// Map an Arrow result schema to MySQL column metadata (§6.5).
 ///
 /// Arrow types outside the §6.5 table return [`ferrolap_common::ErrorKind::Unsupported`].
+/// Every `Utf8` column is reported as `STRING`; see [`column_for_field_as`]
+/// for columns whose logical type is known.
 pub fn columns_for_schema(schema: &Schema) -> Result<Vec<MysqlColumn>> {
     schema
         .fields()
         .iter()
-        .map(|f| column_for_field(f))
+        .map(|field| column_for_field_as(field, None))
         .collect()
 }
 
 /// Map one Arrow result field to MySQL column metadata (§6.5).
 pub fn column_for_field(field: &Field) -> Result<MysqlColumn> {
+    column_for_field_as(field, None)
+}
+
+/// Map one Arrow result field to MySQL column metadata, using `logical` when
+/// the caller knows the column's Ferrolap type.
+///
+/// Arrow carries `CHAR(n)`, `VARCHAR(n)`, `STRING` and `JSON` all as `Utf8`,
+/// so only a logical type yields the `JSON` type code or a declared length.
+/// `logical` must have the same Arrow type as the field (after the view /
+/// large / dictionary normalisation in [`text_rows`]); otherwise this returns
+/// an internal error. How a frontend obtains logical types is not decided yet.
+pub fn column_for_field_as(field: &Field, logical: Option<&LogicalType>) -> Result<MysqlColumn> {
     let data_type = text_type(field.data_type())?;
-    let not_null = if field.is_nullable() {
+    let not_null = if field.is_nullable() || data_type == DataType::Null {
         0
     } else {
         NOT_NULL_FLAG
     };
-    let (column_type, decimals, flags) = match &data_type {
-        DataType::Null => (
+    let (column_type, decimals, flags) = match (&data_type, logical) {
+        (_, Some(logical)) => {
+            if text_type(&logical.to_arrow())? != data_type {
+                return Err(Error::internal(format!(
+                    "logical type {logical:?} does not match result column {} of type {}",
+                    field.name(),
+                    field.data_type()
+                )));
+            }
+            logical_metadata(logical)
+        }
+        (DataType::Null, None) => (
             MysqlColumnType {
                 type_code: NULL_TYPE,
                 charset: 63,
@@ -79,7 +102,7 @@ pub fn column_for_field(field: &Field) -> Result<MysqlColumn> {
             0,
             0,
         ),
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+        (DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64, None) => {
             let (signed, length) = match &data_type {
                 DataType::UInt8 => (LogicalType::TinyInt, 3),
                 DataType::UInt16 => (LogicalType::SmallInt, 5),
@@ -90,21 +113,7 @@ pub fn column_for_field(field: &Field) -> Result<MysqlColumn> {
             mapped.length = length;
             (mapped, 0, UNSIGNED_FLAG)
         }
-        other => {
-            let logical = logical_type(other)?;
-            let decimals = match &logical {
-                LogicalType::Float32 | LogicalType::Float64 => NOT_FIXED_DEC,
-                LogicalType::Decimal { scale, .. } => u8::try_from(*scale).unwrap_or(0),
-                LogicalType::Datetime => 6,
-                _ => 0,
-            };
-            let flags = if logical == LogicalType::Varbinary {
-                BINARY_FLAG
-            } else {
-                0
-            };
-            (map_logical_column(&logical), decimals, flags)
-        }
+        (other, None) => logical_metadata(&default_logical_type(other)?),
     };
     Ok(MysqlColumn {
         name: field.name().clone(),
@@ -114,27 +123,37 @@ pub fn column_for_field(field: &Field) -> Result<MysqlColumn> {
     })
 }
 
+fn logical_metadata(logical: &LogicalType) -> (MysqlColumnType, u8, u16) {
+    let decimals = match logical {
+        LogicalType::Float32 | LogicalType::Float64 => NOT_FIXED_DEC,
+        LogicalType::Decimal { scale, .. } => u8::try_from(*scale).unwrap_or(0),
+        LogicalType::Datetime => 6,
+        _ => 0,
+    };
+    let flags = if *logical == LogicalType::Varbinary {
+        BINARY_FLAG
+    } else {
+        0
+    };
+    (map_logical_column(logical), decimals, flags)
+}
+
 /// Text value of one cell: `None` for SQL NULL, otherwise the bytes written
 /// as a length-encoded string.
 pub type TextValue = Option<Vec<u8>>;
 
 /// Encode every row of `batch` as text-protocol values (§6.4).
 ///
-/// Dictionary, `Utf8View` and `LargeUtf8` columns are cast to `Utf8` first;
-/// `LargeBinary` and `BinaryView` are cast to `Binary`.
+/// Values are read in place: dictionary, view and large string / binary
+/// columns are not cast first, so no intermediate array is built.
 pub fn text_rows(batch: &RecordBatch) -> Result<Vec<Vec<TextValue>>> {
     let columns = batch
         .columns()
         .iter()
-        .map(|column| normalize(column))
+        .map(TextColumn::new)
         .collect::<Result<Vec<_>>>()?;
     (0..batch.num_rows())
-        .map(|row| {
-            columns
-                .iter()
-                .map(|column| text_value(column, row))
-                .collect()
-        })
+        .map(|row| columns.iter().map(|column| column.value(row)).collect())
         .collect()
 }
 
@@ -168,7 +187,7 @@ pub fn put_text_row(out: &mut Vec<u8>, row: &[TextValue]) {
     }
 }
 
-/// The Arrow type a column has after [`normalize`], or `Unsupported`.
+/// The value type a result column is reported as, or `Unsupported`.
 fn text_type(data_type: &DataType) -> Result<DataType> {
     match data_type {
         DataType::Dictionary(_, value) => text_type(value),
@@ -202,7 +221,7 @@ fn text_type(data_type: &DataType) -> Result<DataType> {
     }
 }
 
-fn logical_type(data_type: &DataType) -> Result<LogicalType> {
+fn default_logical_type(data_type: &DataType) -> Result<LogicalType> {
     Ok(match data_type {
         DataType::Boolean => LogicalType::Boolean,
         DataType::Int8 => LogicalType::TinyInt,
@@ -221,28 +240,51 @@ fn logical_type(data_type: &DataType) -> Result<LogicalType> {
         DataType::Binary => LogicalType::Varbinary,
         other => {
             return Err(Error::internal(format!(
-                "no logical type for normalized result type {other}"
+                "no logical type for result type {other}"
             )));
         }
     })
 }
 
-fn normalize(column: &ArrayRef) -> Result<ArrayRef> {
-    let target = text_type(column.data_type())?;
-    if &target == column.data_type() {
-        return Ok(Arc::clone(column));
+/// A result column prepared for row-by-row text encoding.
+enum TextColumn {
+    Plain(ArrayRef),
+    /// Dictionary keys resolved to value indexes; `None` marks a null key.
+    Dictionary {
+        keys: Vec<Option<usize>>,
+        values: Box<TextColumn>,
+    },
+}
+
+impl TextColumn {
+    fn new(column: &ArrayRef) -> Result<Self> {
+        text_type(column.data_type())?;
+        match column.as_any_dictionary_opt() {
+            None => Ok(Self::Plain(ArrayRef::clone(column))),
+            Some(dictionary) => {
+                let keys = dictionary
+                    .normalized_keys()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row, key)| (!column.is_null(row)).then_some(key))
+                    .collect();
+                Ok(Self::Dictionary {
+                    keys,
+                    values: Box::new(TextColumn::new(dictionary.values())?),
+                })
+            }
+        }
     }
-    // `safe: false` turns an out-of-range value into an error instead of NULL.
-    let options = CastOptions {
-        safe: false,
-        ..CastOptions::default()
-    };
-    cast_with_options(column, &target, &options).map_err(|error| {
-        Error::internal(format!(
-            "cast result column from {} to {target}: {error}",
-            column.data_type()
-        ))
-    })
+
+    fn value(&self, row: usize) -> Result<TextValue> {
+        match self {
+            Self::Plain(column) => text_value(column, row),
+            Self::Dictionary { keys, values } => match keys[row] {
+                None => Ok(None),
+                Some(key) => values.value(key),
+            },
+        }
+    }
 }
 
 fn text_value(column: &ArrayRef, row: usize) -> Result<TextValue> {
@@ -251,10 +293,12 @@ fn text_value(column: &ArrayRef, row: usize) -> Result<TextValue> {
     }
     let text = match column.data_type() {
         DataType::Null => return Ok(None),
-        DataType::Boolean => {
-            let array: &BooleanArray = column.as_boolean();
-            if array.value(row) { "1" } else { "0" }.to_owned()
+        DataType::Boolean => if column.as_boolean().value(row) {
+            "1"
+        } else {
+            "0"
         }
+        .to_owned(),
         DataType::Int8 => column.as_primitive::<Int8Type>().value(row).to_string(),
         DataType::Int16 => column.as_primitive::<Int16Type>().value(row).to_string(),
         DataType::Int32 => column.as_primitive::<Int32Type>().value(row).to_string(),
@@ -265,32 +309,60 @@ fn text_value(column: &ArrayRef, row: usize) -> Result<TextValue> {
         DataType::UInt64 => column.as_primitive::<UInt64Type>().value(row).to_string(),
         DataType::Float32 => column.as_primitive::<Float32Type>().value(row).to_string(),
         DataType::Float64 => column.as_primitive::<Float64Type>().value(row).to_string(),
-        DataType::Decimal128(..) => {
-            let array: &Decimal128Array = column.as_primitive();
-            array.value_as_string(row)
-        }
+        DataType::Decimal128(..) => column
+            .as_primitive::<arrow::datatypes::Decimal128Type>()
+            .value_as_string(row),
         DataType::Date32 => {
             let days = column.as_primitive::<Date32Type>().value(row);
             format_date(i64::from(days))
         }
-        DataType::Timestamp(TimeUnit::Microsecond, None) => {
-            format_datetime(column.as_primitive::<TimestampMicrosecondType>().value(row))
+        DataType::Timestamp(unit, None) => {
+            let (value, scale) = match unit {
+                TimeUnit::Second => (
+                    column.as_primitive::<TimestampSecondType>().value(row),
+                    1_000_000,
+                ),
+                TimeUnit::Millisecond => (
+                    column.as_primitive::<TimestampMillisecondType>().value(row),
+                    1_000,
+                ),
+                TimeUnit::Microsecond => (
+                    column.as_primitive::<TimestampMicrosecondType>().value(row),
+                    1,
+                ),
+                TimeUnit::Nanosecond => return Err(unexpected(column)),
+            };
+            let micros = value.checked_mul(scale).ok_or_else(|| {
+                Error::internal(format!("timestamp {value} {unit:?} overflows microseconds"))
+            })?;
+            format_datetime(micros)
         }
         DataType::Utf8 => {
-            let array: &StringArray = column.as_string();
-            return Ok(Some(array.value(row).as_bytes().to_vec()));
+            return Ok(Some(
+                column.as_string::<i32>().value(row).as_bytes().to_vec(),
+            ));
         }
-        DataType::Binary => {
-            let array: &BinaryArray = column.as_binary();
-            return Ok(Some(array.value(row).to_vec()));
+        DataType::LargeUtf8 => {
+            return Ok(Some(
+                column.as_string::<i64>().value(row).as_bytes().to_vec(),
+            ));
         }
-        other => {
-            return Err(Error::internal(format!(
-                "unnormalized result column type {other}"
-            )));
+        DataType::Utf8View => {
+            return Ok(Some(column.as_string_view().value(row).as_bytes().to_vec()));
         }
+        DataType::Binary => return Ok(Some(column.as_binary::<i32>().value(row).to_vec())),
+        DataType::LargeBinary => return Ok(Some(column.as_binary::<i64>().value(row).to_vec())),
+        DataType::BinaryView => return Ok(Some(column.as_binary_view().value(row).to_vec())),
+        _ => return Err(unexpected(column)),
     };
     Ok(Some(text.into_bytes()))
+}
+
+fn unexpected(column: &ArrayRef) -> Error {
+    Error::internal(format!(
+        "unexpected result column type {} in text encoding",
+        column.data_type()
+    ))
 }
 
 /// `YYYY-MM-DD` for a day count since 1970-01-01 (proleptic Gregorian).
