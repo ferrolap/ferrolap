@@ -756,15 +756,17 @@ fn close_completes_when_caller_blocking_pool_is_saturated() {
         let store = DurableLocalFileSystem::open(dir.path()).unwrap();
         let path = ObjectPath::from("mp.bin");
         let entered = Arc::new(Mutex::new(false));
-        let release = Arc::new(std::sync::Barrier::new(2));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
         let entered_flag = Arc::clone(&entered);
-        let release_hook = Arc::clone(&release);
         store.set_pre_commit_hook(Some(Arc::new(move || {
             *entered_flag.lock().unwrap() = true;
-            release_hook.wait();
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                // 失败路径丢弃发送端即可解除等待，不会卡在双参与者屏障上。
+                let _ = rx.blocking_recv();
+            }
         })));
         // 先准备上传和分片，再占满阻塞池，避免旧实现在创建分片时就挂住。
-        let mut release = BarrierRelease::new(release);
         let mut upload = store.put_multipart(&path).await.unwrap();
         upload
             .put_part(PutPayload::from_static(b"payload"))
@@ -811,7 +813,7 @@ fn close_completes_when_caller_blocking_pool_is_saturated() {
             closer_store.close();
             let _ = done_tx.send(());
         });
-        release.release();
+        let _ = release_tx.send(());
         done_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("close must finish even if the caller blocking pool is saturated");

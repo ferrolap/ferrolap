@@ -1567,23 +1567,30 @@ mod tests {
     async fn list_construction_can_use_the_worker_runtime() {
         let inner = Arc::new(InMemory::new());
         inner.put(&Path::from("a"), "x".into()).await.unwrap();
+        inner.put(&Path::from("b"), "y".into()).await.unwrap();
         let binding = bind_object_store(Arc::new(TokioContextList { inner }));
         let listed: Vec<_> = binding
             .store
             .list(None)
             .map(|item| {
                 item.expect("list should not treat a tokio-context constructor as a clean end")
+                    .location
+                    .to_string()
             })
             .collect()
             .await;
-        assert_eq!(listed.len(), 1);
+        assert_eq!(listed, vec!["a".to_string(), "b".to_string()]);
         let offset: Vec<_> = binding
             .store
             .list_with_offset(None, &Path::from("a"))
-            .map(|item| item.expect("list_with_offset should keep the worker runtime"))
+            .map(|item| {
+                item.expect("list_with_offset should keep the worker runtime")
+                    .location
+                    .to_string()
+            })
             .collect()
             .await;
-        assert!(offset.is_empty());
+        assert_eq!(offset, vec!["b".to_string()]);
     }
 
     #[tokio::test]
