@@ -1,10 +1,11 @@
 # Ferrolap 第一阶段技术方案：单机 MVP
 
 > **状态**：草案 v5（Draft）。以已合入的 main（`4a2d2bb`）为基准，合入 v3 及此后已确认的全部改动（存储设计 r3.15、数据接入 r6.4、查询引擎决策 D1–D15、性能基准 4 处修订、阶段 1 共享数据路线）。HSAP 已改为正式交付（项目经理 2026-11-13 拍板排期，含阶段 1 按 PK 的 UPSERT / DELETE）；Routine Load 保持阶段 1。保留 `txn_timeout` / `stream_load_max_timeout`（均 30m）和启动检查。
-> **日期**：2026-11-13（2026-11-20 修订：决策 A，见下；2026-11-27 修订：§6.7 DataFusion 配置 SET，见下）
+> **日期**：2026-11-13（2026-11-20 修订：决策 A，见下；2026-11-27 修订：§6.7 DataFusion 配置 SET，见下；2026-11-27 再修订：M5 协议定案，见下）
 > **修订（2026-11-20）**：按架构师决策 A（MetaStore 值用 `format_version = 1` 首字段的紧凑 JSON，决策记录 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），§5.3 的 `TableHead` 加 `format_version`（表状态仍是 `{version, snapshot_path, data_epoch}`），`TableReader::point_lookup` 改为 `Option<&dyn PointLookup>`，`CommitResult` 加 `table`；配套文档引用统一为存储 r3.13、元数据 r2.6、数据接入 r6.2。随后配套文档同步到存储 r3.14、元数据 r2.7、数据接入 r6.3（M1 待决项结论：建表顺序、`bucket_scheme_version`、`ScanRequest`；§6.6 错误映射表新增 `InvalidArgument`），本文接口代码无其他变化。
 > **修订（2026-11-20）**：按架构师决定，§5.6 同步表前缀规则，§6.6 补充 label 重复的 MySQL 错误映射。
 > **修订（2026-11-27）**：按架构师裁定（不放行 DataFusion 配置 `SET`），§6.7 写清公开 `SET` 只覆盖 MySQL 系统变量与客户端探测；变量名以 `datafusion.` 开头的语句返回 `Unsupported`（1235 / 42000），不得走「未知 `SET` 接受并 warning」。
+> **修订（2026-11-27）**：按架构师 M5 协议定案回写 §6、§7.3、§10：`server_version` 默认 `8.0.33-ferrolap`；空密码策略收紧为任一账户；授权激活 opensrv-mysql；总是 `CLIENT_DEPRECATE_EOF`；P4/P5/P6/P7 切割与已知差异见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md)。不重开 DataFusion 配置 `SET` 裁定。Q-T13 与 issue #18 剩余项保持开放。
 > **许可证**：Apache-2.0
 > **上游文档**：[Ferrolap 架构选型：主流 OLAP 系统逐模块对比](../architecture/olap-architecture-comparison.md)（主参考，对比 Doris、StarRocks、Hologres、ClickHouse、Databend、DuckDB、DataFusion、Snowflake）；较早的两方版本见 [doris-vs-starrocks.md](../archive/doris-vs-starrocks.md)。本文的“单机 MVP”即对比文档路线图中的“阶段 0”。
 > **仓库现状**（2026-11-13）：仓库里已有 `README.md`、`LICENSE`（Apache-2.0）、`NOTICE`，以及 `docs/` 下的文档，没有代码。第 3 节的 workspace 布局按“在这些已有文件旁新增 `crates/` 等目录”设计。
@@ -212,7 +213,7 @@ pub trait ProtocolFrontend: Send + Sync {
 }
 ```
 
-- 结果集统一以 Arrow `RecordBatch` 流交付，由各协议自行编码。
+- 结果集统一以 Arrow `RecordBatch` 流交付，由各协议自行编码。`Credential` / `Principal` 与认证职责见 §6.2（2026-11-27 裁定）：协议路径走 `plugin` / `scramble` / `auth_data`；`Principal` 只保留用户名；`open_session` 须保存用户名，不得丢弃 `Principal`。
 - 错误按 `ErrorKind` 分类：`Parse`、**`InvalidArgument`**、`DatabaseNotFound`、`TableNotFound`、`ColumnNotFound`、`AlreadyExists`、`AccessDenied`、`Unsupported`、**`Conflict`**（并发提交冲突且重试用尽，或 TRUNCATE 与进行中导入冲突）、**`ResourceExhausted`**（如数据文件数超过 `max_files_per_table`、导入并发或内存合计超限）、**`Timeout`**（查询 / 导入 / 事务超过截止时间）、**`Cancelled`**（`KILL QUERY` 等）、`Internal`。由各协议映射成 MySQL errno/SQLSTATE（§6.6）或 PG SQLSTATE。
 - 会话变量在核心中是通用键值表。MySQL 握手期变量和客户端探测语句放在 `protocol-mysql` 的 compat 模块里，不进核心。
 
@@ -291,7 +292,7 @@ pub trait ProtocolFrontend: Send + Sync {
 
 这和对比文档中“opendal 本地文件系统后端”的建议有出入，原因是 DataFusion 55.2 与 OpenDAL 最新桥接版本不兼容，而且 MVP 不需要额外后端。项目经理已确认采用本方案（§10.1 P1）。
 
-**opensrv-mysql**：databendlabs 维护，Apache-2.0，Databend 生产环境在用，提供握手、`mysql_native_password`、`COM_QUERY`/`COM_STMT_*` 回调和行编码。决策 4 允许阶段 0 直接依赖：用 git 依赖固定提交（已决策），确实需要改动时再 fork。它被封装在 `protocol-mysql` 内部，将来换成基于 `mysql_common` 自写也不影响核心。
+**opensrv-mysql**：databendlabs 维护，Apache-2.0，Databend 生产环境在用，提供握手、`mysql_native_password`、`COM_QUERY`/`COM_STMT_*` 回调和行编码。决策 4 允许阶段 0 直接依赖：用 git 依赖固定提交（已决策，`de6178b204b3b74ea471426a6fa811835d61b4cd`），确实需要改动时再 fork 到项目组织（§10.1 Q5）。2026-11-27 授权 P4 只在 `ferrolap-protocol-mysql` 激活该已 pin 依赖，且必须 `default-features = false`（关掉默认 `tls`）。不改 rev，不换 crates.io 0.7.0，不自写一套握手 / 命令栈来代替这次激活。激活时把 `scripts/check-deps.sh` 从「整个 resolve 禁入 opensrv-mysql」改为「只允许出现在 `ferrolap-protocol-mysql`，核心 crate 仍禁止」。P4 不必 fork 即可接线，按上游行为上线、差额登记为已知差异；M5 签收前的必须项通过一次面向项目组织的 fork（建议 `ferrolap/opensrv`，fork `databendlabs/opensrv`）或等价的、仍挂在 opensrv 中间层上的最小补丁补齐，按 P5 / P6 / P7 分批合入。fork 视为改 pin，落地时把 fork 仓库与提交单独报一次授权。它被封装在 `protocol-mysql` 内部，对核心只暴露 `QueryBackend`。详见 [2026-11-27 M5 协议定案](decisions/2026-11-27-m5-protocol.md)。
 
 **redb**：纯 Rust、ACID、单文件，不需要 C++ 工具链。在对象存储优先的设计里，它只保存少量可变状态（catalog、表头指针、ID、导入 label、事务记录），见 §5.5。阶段 1 由 openraft 元数据服务取代（结构参考 databend-meta，但不依赖）。
 
@@ -644,15 +645,22 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 ### 6.1 连接与握手
 
 - 监听 `mysql.port`，默认 **9030**（已决策，与 Doris/StarRocks 一致）。
-- Server Greeting（Protocol 10）：`server_version` 可配置，默认 `8.0.33-ferrolap-<版本号>`（已决策）。capability 至少包含 `CLIENT_PROTOCOL_41`、`CLIENT_SECURE_CONNECTION`、`CLIENT_PLUGIN_AUTH`、`CLIENT_CONNECT_WITH_DB`、`CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`；`CLIENT_DEPRECATE_EOF` 视 opensrv 支持情况而定（待实测，P6）。默认 collation 为 `utf8mb4_general_ci`（id 45）。
-- 阶段 0 不支持 TLS，不声明 `CLIENT_SSL`。JDBC 需设置 `sslMode=DISABLED`。
-- 连接属性记入 `ClientInfo`。
+- Server Greeting（Protocol 10）：`server_version` 可配置，默认 `8.0.33-ferrolap`（已决策，§10.1 Q6）。不要在默认值上拼接产品版本号；产品版本放在 `@@version_comment`（或等同 Ferrolap 变量）。握手**总是**声明 `CLIENT_DEPRECATE_EOF`（接受上游行为，以此关闭原 §10.2 P6 对是否开启该位的产品悬念）。M5 签收时 capability 至少包含 `CLIENT_PROTOCOL_41`、`CLIENT_SECURE_CONNECTION`、`CLIENT_PLUGIN_AUTH`、`CLIENT_CONNECT_WITH_DB`、`CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`；默认 collation 为 `utf8mb4_general_ci`（id 45）。P4 可按上游握手上线：collation 写死 33，暂缺 `CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`，并登记为已知差异；后三位须在 P6 之前补上，collation 须在 M5 签收前改为 45（需 fork）。
+- 阶段 0 不支持 TLS，不声明 `CLIENT_SSL`。JDBC 需设置 `sslMode=DISABLED`。P4 激活已 pin 的 opensrv-mysql 时必须 `default-features = false`，不得为此打开 `tls`。
+- 连接属性记入 `ClientInfo`。宿主与连接属性放在已有的 `ClientInfo` / `SessionOptions`，不要再塞进 `Principal`。
+- 客户端断连后，取消该连接上已接纳、仍在执行的语句（走已有 `CancellationToken`），不要故意跑完。协议前端必须在连接任务退出时调用 `close_session`（含 QUIT、错误、取消、对端掉线）。这改口 #52 目前「拿到 `Arc<SessionState>` 的语句会跑完」的临时读法，并与测试计划 M5「查询执行中断开连接 → 查询被取消」对齐。漏调 `close_session` 导致进程行泄漏，视为实现缺陷。
 
 ### 6.2 认证
 
-- 阶段 0 使用 `mysql_native_password`；用户来自配置 `[[auth.users]]`，默认 `root` 空密码，只在监听 127.0.0.1 时允许。
-- MySQL 8 客户端默认插件为 `caching_sha2_password`，服务端返回 `AuthSwitchRequest` 切换到 `mysql_native_password`。
-- **待实测（P5）**：MySQL 9.0 起服务端移除了 `mysql_native_password`；客户端插件按官方说明保留，但改为动态加载，部分发行版构建曾缺少该插件（例如 Homebrew 的 mysql-client 9.0，后来已修复）。需要实测 MySQL 9.x 的 CLI 和 libmysqlclient 系驱动能否连接。如果不行，就提前实现 `caching_sha2_password`：快速认证加 RSA 公钥交换的完整认证，不依赖 TLS。
+- 阶段 0 使用 `mysql_native_password`；问候包默认插件固定为此插件。所有用户（含未知用户）只接受该插件：先按上游规则 AuthSwitch，再统一校验，失败一律 1045，避免按用户枚举插件。不要按用户配置变化默认插件（阶段 0 只有这一种）。用户来自配置 `[[auth.users]]`。
+- `password_sha1` 编码采用 MySQL `mysql.user` 的 `*HEX` 形式：值为 `SHA1(SHA1(password))` 的 40 位十六进制，可选前导 `*`，输入大小写不敏感，入库后规范成不带 `*` 的大写 40 位。空字符串仍表示空密码。不要存单次 `SHA1(password)`（泄漏后可直接完成 `mysql_native_password` 应答）。
+- 校验放在 `Engine::authenticate`。扩展 `Credential`：增加 `plugin`、`scramble`、`auth_data`；协议路径必须走这三项，不得把线上口令还原成明文填进现有的 `password` 字段。`password` 只留给非线协议调用方（若暂不需要可空）。前端只做握手、AuthSwitch、把线上字节交给 backend，不在 `protocol-mysql` 里读 `[[auth.users]]` 做比对。scramble 比对的纯函数可放在 `ferrolap-protocol-mysql`，由 `Engine::authenticate` 调用；用户查找、空密码策略和错误码由 Engine 统一出口。
+- 未知用户与错误密码一律 `AccessDenied`（1045 / 28000），错误文案不得泄露用户是否存在。
+- 空密码策略（对 §7.3 / Q-T12「只写了 root」的收紧）：任一账户（含缺省的隐式 root）`password_sha1` 为空且监听非回环时拒绝启动；启动后仍按配置校验，空密码账户只有客户端按空密码证明通过才成功。
+- `Principal` 只保留用户名。`open_session` 应保存用户名（供 `CURRENT_USER` / PROCESSLIST），不得再丢弃 `Principal`。
+- P4 / P5 切割：P4 只覆盖 `authenticate()` 恒为 false，带上默认插件并走上游 AuthSwitch；哈希校验留到 P5。P4 必须覆盖 `salt()` 为每连接随机（上游默认是固定字节），并覆盖 `version()` / `connect_id()`。在 Q2 落地之前，以及生产 `Engine` 在 P5 前，`authenticate` 不得返回 Ok（#52 继续拒绝）。P4 认证恒失败时 errno 可以暂时是上游写死的 1698，必须登记；P5 起错误密码 / 未知用户必须是 1045 / 28000，且必须在 `authenticate` 可以返回 Ok 之前合入 fork。
+- MySQL 8 客户端默认插件为 `caching_sha2_password`，服务端按上面的统一规则返回 `AuthSwitchRequest` 切换到 `mysql_native_password`。
+- **待实测（P5）**：MySQL 9.x 能否仅靠 AuthSwitch 连上，必须实测，不得预写结论。由协议与工程基础工程师在测试经理协助下，于 E0 本地使用 E3 公共镜像（CLI 9.x / libmysqlclient 系，不启用会花钱的托管 CI）实测。结论写入：本节与 §10.2 P5、`docs/test/m5-acceptance.md`（或等同验收记录）、`user-guide/connect.md`。原 §10.2 P6 里 AuthSwitch 是否可用的实测与此一并做，不再另开产品选型。若实测失败需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls`。背景：MySQL 9.0 起服务端移除了 `mysql_native_password`；客户端插件按官方说明保留，但改为动态加载，部分发行版构建曾缺少该插件（例如 Homebrew 的 mysql-client 9.0，后来已修复）。这不构成已测结论。
 - `caching_sha2_password` 的完整支持原计划与 TLS 一起在阶段 1 做。
 
 ### 6.3 命令支持
@@ -666,10 +674,19 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 | `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | 不支持 | 返回 1047 |
 | `LOAD DATA LOCAL INFILE` | 不支持 | 用 Stream Load 代替 |
 
+`COM_QUERY` 多语句在 **P6** 落地，P4 不提前做：在协议层拆开，对 `QueryBackend` 多次 `execute`，按顺序写出多个结果集；不要扩展 `execute` 一次返回多个 `QueryOutput`。核心继续「一次一条」（现有会话层对多语句返回 Unsupported，可保持，由协议层拆分）。中途失败：已成功的结果仍发给客户端，随后跟 ERR，停止后续语句。P6 实现多语句时，握手必须声明 `CLIENT_MULTI_STATEMENTS` 与 `CLIENT_MULTI_RESULTS`。客户端未声明 `MULTI_STATEMENTS` 却发来带分号的多语句：拒绝并报错，不得静默只跑第一条，也不得全部执行。P4 尚未实现多语句、上游握手也还没有这两位时，会话层继续对整段多语句返回 Unsupported，可接受。与事务语句组合时仍是「每条语句独立提交」（#53 / §6.7）。
+
+`COM_FIELD_LIST`：P4 可按上游固定空 EOF 上线并登记差异（mysql CLI 在 USE 后会发这条，空列表主要影响补全，不阻断普通查询）。M5 签收前必须真正实现，不能把空 EOF 当作最终交付（需 fork）。
+
+未支持命令不得回 OK。P4（认证尚未成功）可登记上游「常被写成 OK、`COM_STMT_SEND_LONG_DATA` 静默追加」的差异后上线。`authenticate` 可以返回 Ok 之前，至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL` 必须改为 1047（或等价失败），不得回 OK。其余设计点名的未支持命令与未识别命令最迟随 P7、且必须在 M5 签收前，改为 1047，不得回 OK。不要等到 P7 才改 `COM_CHANGE_USER` 谎称切换成功。`COM_PROCESS_KILL` 在本表中仍是 M5 要真正实现的命令；在实现并认证开通之前不得回 OK。
+
 ### 6.4 结果集编码
 
 - ColumnCount → ColumnDefinition41 ×N → 文本行 → OK/EOF；按 `RecordBatch` 逐批编码写出，不在内存中物化整个结果集。
-- 值格式：`DECIMAL` 按 scale 补零；`DATE` = `YYYY-MM-DD`；`DATETIME` = `YYYY-MM-DD HH:MM:SS[.ffffff]`；`BOOLEAN` = `1/0`；NULL 编码为 `0xFB`。编码前先把 `Dictionary`、`Utf8View`、`LargeUtf8` cast 成基础类型。
+- 值格式：`DECIMAL` 按 scale 补零；`DATE` = `YYYY-MM-DD`。编码到非法年份时该语句失败，返回 `Unsupported`（1235 / 42000）。合法范围对齐 MySQL DATE：`1000-01-01` 至 `9999-12-31`（含四位但小于 1000 的年份，如 `0001-01-01`，以及超出四位或负的年份，同样拒绝）。不要饱和，不要按 ISO 写出。不涉及 Q-T13 时区。#50 单测里对 `0001-01-01` 的期望需随本裁定修改。
+- `DATETIME` 仅当微秒部分非零时追加 6 位（`YYYY-MM-DD HH:MM:SS` 或 `YYYY-MM-DD HH:MM:SS.ffffff`），不要始终输出 6 位。阶段 0 的 DATETIME 是 `Timestamp(µs)`，没有列级 FSP；不按会话变量截断。以后若增加 `DATETIME(n)` 再另定。
+- `FLOAT` / `DOUBLE` 文本维持 #50 的 Rust 最短十进制（`2.0` → `2`）。本节未规定与 MySQL / DataFusion 对齐的显示；与 mysql CLI 的显示差异登记为已知差异。
+- `BOOLEAN` = `1/0`；NULL 编码为 `0xFB`。编码前先把 `Dictionary`、`Utf8View`、`LargeUtf8` cast 成基础类型。
 - `Affected` → OK 包。
 
 ### 6.5 类型映射
@@ -686,6 +703,10 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 | JSON | Utf8 | `JSON` |
 
 不支持 LARGEINT、无符号整数列、Decimal256（已决策）；不支持 ARRAY/MAP/STRUCT。类型码映射放在 `protocol-mysql` 中；PG 实现将来另写一份 OID 映射。
+
+结果列须传 `LogicalType`。放在 `QueryOutput::Rows` 的 Arrow schema 字段元数据里（约定稳定键，例如 `ferrolap.logical_type`），不要另搞一套结果 API。查询 / 会话在生成结果 schema 时写入。前端调用已有的 `column_for_field_as`。不传时 Utf8 仍报 STRING（#50 现状），这不能作为 M5 类型映射的最终行为；JSON / `CHAR(n)` / `VARCHAR(n)` 必须在 M5 类型表验收前传到编码器。
+
+P4 若走上游 `QueryResultWriter`，字符列 charset 会写成 33、decimals 恒为 0，可先登记差异。M5 类型映射验收前必须让已按上表算好的 charset 45 / 63 与 decimals 真正出现在 ColumnDefinition41 上。优先在 fork 里给 `Column` 增加字段并改 writer；若能在不离开 opensrv 中间层的前提下于 `ferrolap-protocol-mysql` 自写列定义包且不另起协议栈，也可以，但不要为此在 P4 重写握手。
 
 ### 6.6 错误码映射
 
@@ -707,7 +728,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 | Cancelled（`KILL QUERY` 等） | 1317 | 70100 |
 | 其他（Internal） | 1105 | HY000 |
 
-`InvalidArgument` 对应 MySQL 的 `ER_WRONG_ARGUMENTS`（1210），只用于参数 / 配置值非法；`Parse` 只用于 SQL 语法错误，不借来表示配置错误。不属于它的情形保持原类别：`[postgres] enabled=true` 为 `Unsupported`，root 空密码且监听非回环为 `AccessDenied`，读配置文件的 I/O 错误、数值溢出（合法时长单位下的数值或乘法溢出、超时上限求和溢出；非法单位优先归 `InvalidArgument`）以及 Snapshot / Manifest / TableHead 的格式解码错误为 `Internal`（M1 P1，架构师 2026-11-20 结论第 4、5 项）。
+`InvalidArgument` 对应 MySQL 的 `ER_WRONG_ARGUMENTS`（1210），只用于参数 / 配置值非法；`Parse` 只用于 SQL 语法错误，不借来表示配置错误。不属于它的情形保持原类别：`[postgres] enabled=true` 为 `Unsupported`，任一账户（含缺省的隐式 root）空密码且监听非回环为 `AccessDenied`，读配置文件的 I/O 错误、数值溢出（合法时长单位下的数值或乘法溢出、超时上限求和溢出；非法单位优先归 `InvalidArgument`）以及 Snapshot / Manifest / TableHead 的格式解码错误为 `Internal`（M1 P1，架构师 2026-11-20 结论第 4、5 项）。
 
 begin 阶段遇到重复 label 时，错误消息为 `label '<label>' already used by txn <id> (<state>)`（元数据 §3.6.3，`retryable=false`）；Stream Load HTTP 按数据接入 §3.3 返回 `Label Already Exists` 及 `ExistingJobStatus`。
 
@@ -723,7 +744,9 @@ begin 阶段遇到重复 label 时，错误消息为 `label '<label>' already us
 | DBeaver / BI | `SHOW VARIABLES LIKE`、`SHOW FULL COLUMNS`、`SHOW WARNINGS`、`SELECT CONNECTION_ID()`、`information_schema.*` | M7 |
 | 事务语句 | `BEGIN` / `COMMIT` / `ROLLBACK` | 接受，但每条语句独立提交 |
 
-探测语句清单维护在 `tests/clients/probe_queries.md`。
+探测语句清单维护在 `tests/clients/probe_queries.md`（由测试经理在 M5 前起草，本回写不创建该文件）。
+
+opensrv 对精确匹配 `SELECT @@max_allowed_packet` 会拦截并写死 67108864，不走 `on_query`。登记为已知差异或 compat 项，避免与系统变量表冲突。
 
 公开 `SET` 语义仍是 MySQL 系统变量与客户端探测（`SET NAMES`、`SET @@...`、`SET autocommit` 等），走 `VarProvider`。「未知 `SET` 接受并给 warning」只覆盖 MySQL 形态的未知系统变量，不覆盖 DataFusion 配置项。变量名以 `datafusion.` 开头的语句（包括 `datafusion.execution.*`、`optimizer.*`、`sql_parser.*`、`catalog.*`、`runtime.*`、`explain.*` 等全部前缀，无论写成一段还是多段标识符）返回 `Unsupported`（1235 / 42000）：不得走「未知 `SET` 接受并 warning」（配置会被忽略，上游用例会假绿）；不要用 1064，除非该语句按 MySQL 方言已经解析失败；不要把已识别的 `datafusion.*` 当成 `InvalidArgument` 1210。全量或子集都不转发，以免把引擎内部配置泄漏为产品 API。理由包括：用户 SQL 表面是 MySQL / Doris / StarRocks 兼容，不是 DataFusion SQL；会话必须保持 `datafusion.sql_parser.enable_ident_normalization = false`（G-15）；`target_partitions` 等与自有调度 / 后续 Cascades 不一致。测试工具若在进程内、SQL 之外注入 DataFusion 配置，只是试验装置，不构成会话 SQL 配置模型。（架构师 2026-11-27 裁定：不放行 DataFusion 配置 `SET`。）
 
@@ -888,11 +911,13 @@ level = "info"
 dir = "./log"
 ```
 
+`password_sha1` 的编码与空密码策略见 §6.2。`server_version` 默认 `8.0.33-ferrolap`，不要拼产品版本号。
+
 所有配置项都可以用环境变量覆盖（`FERROLAP__MYSQL__PORT=9030` 形式）。`[storage.cache]` 两项占用的内存不计入 `query.memory_limit`，部署时需要一并预留。导入单次有效上限 = min(请求头 `load_mem_limit` 或 `load_memory_quota`, 进程内存 × `load_memory_limit`)。用户导入合计（含阶段 1 的 Routine Load）不超过 `load_memory_global_limit`（30%）；维护任务不超过 `maintenance_memory_limit`（15%）；两者之和不超过 `non_query_memory_limit`（40%）。30% 内部同步导入优先，Routine Load 只用余量。内存紧张时让路顺序：维护任务 → Routine Load → 同步导入。不得因 Routine Load 或维护占用内存而对正在等待的同步导入返回 `ResourceExhausted`；只有这次同步导入自身就会使**同步导入合计**超过 30% 时，才对它返回 `ResourceExhausted`。Routine Load 在阶段 1 落地，阶段 0 先把上述规则和接口留好。
 
 **启动时拒绝启动（否则进程退出，Q-T12）**：
 1. `[postgres] enabled=true`（阶段 0 尚未实现 PG 协议）；
-2. root 空密码且监听地址不是回环（`127.0.0.1` / `::1`）；
+2. 任一账户（含缺省的隐式 root）`password_sha1` 为空且监听地址不是回环（`127.0.0.1` / `::1`）；
 3. `orphan_grace_period` 不大于 `max(txn_timeout, stream_load_max_timeout)` + `gc_clock_skew_margin`。
 
 ### 7.4 内嵌 API
@@ -911,7 +936,7 @@ dir = "./log"
 | 对象存储兼容 | MinIO 容器 + object_store S3 后端 | 存储一致性套件跑在 S3 语义上，验证“对象存储优先”没有被本地后端的特性破坏 | 每日 |
 | SQL 回归 | sqllogictest 0.29.1 | 同一份 `.slt` 两种跑法：进程内直连，以及经 MySQL 协议（`mysql_async`） | 每个 PR |
 | 复用上游用例 | DataFusion `.slt`（Apache-2.0） | 挑选与 SQL 语义相关的子集（排除 TPC-H/ClickBench 相关用例），保留来源和许可证声明 | 每个 PR |
-| 客户端集成 | Docker 客户端矩阵 | mysql CLI 8.x / **9.x**、Connector/J 8.x / 9.x、PyMySQL、Go 驱动、DBeaver 探测语句回放 | 每个 PR（CLI + JDBC），每日（全矩阵） |
+| 客户端集成 | Docker 客户端矩阵 | mysql CLI 8.x / **9.x**、Connector/J 8.x / 9.x、PyMySQL、mysqlclient-python、Go 驱动、DBeaver 探测语句回放 | 真实客户端探测 100% 是 M5 / P9 总验收门禁，不作为单个协议 PR 合入门禁；协议 PR 以单元测试和 `mysql_async` 为准出。每日（全矩阵，规划） |
 | Stream Load | curl + 集成测试 | CSV/JSON（含 `read_json_by_line`、`enclose` / `escape`）、label 在 begin 预占与 Aborted label 复用、过滤率与 `strict_mode`、`timeout` 截断与 `Warnings`、`max_concurrent_loads` 超限、导入内存三层上限、错误日志、大文件流式；进行中导入遇到 `TRUNCATE` 时提交返回 `Conflict`、TRUNCATE 后表仍为空 | 每个 PR |
 | 基准 | 见 §8.2 | 结果正确性 + 耗时 | 每日 SF1；每周和发版前 SF10、ClickBench |
 | 性能回归 | 固定机型的自托管 runner | 单条查询变慢超过 10% 告警、超过 15% 判失败；热运行几何平均变慢超过 5% 判失败；以上判定同时要求显著性检验通过、绝对变化大于 5 ms；PR 冒烟从 M4 起阻塞合入 | 每日 |
@@ -927,7 +952,7 @@ dir = "./log"
 
 1. `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`
 2. `cargo deny check`（§4.4）
-3. 依赖方向检查：核心 crate 的依赖图中不得出现 `ferrolap-protocol-*`、`ferrolap-storage-columnar`、`ferrolap-meta-local`、`opensrv-mysql`；`types`、`catalog`、`storage-api`、`protocol`、`stats`、`sql` 的依赖图中不得出现 `datafusion`；`ferrolap-load` 不得依赖 `ferrolap-query`；`cargo tree -d` 中 arrow/parquet/object_store 只能各有一个主版本
+3. 依赖方向检查：核心 crate 的依赖图中不得出现 `ferrolap-protocol-*`、`ferrolap-storage-columnar`、`ferrolap-meta-local`、`opensrv-mysql`（`opensrv-mysql` 只允许出现在 `ferrolap-protocol-mysql`，激活时按此修正 `scripts/check-deps.sh`，不是重新选依赖）；`types`、`catalog`、`storage-api`、`protocol`、`stats`、`sql` 的依赖图中不得出现 `datafusion`；`ferrolap-load` 不得依赖 `ferrolap-query`；`cargo tree -d` 中 arrow/parquet/object_store 只能各有一个主版本
 4. `cargo nextest run --workspace`
 5. sqllogictest（进程内 + MySQL 协议两种）
 6. 客户端冒烟（服务容器）
@@ -941,12 +966,12 @@ dir = "./log"
 
 | 里程碑 | 交付物 | 验收标准 |
 | --- | --- | --- |
-| **M0 工程骨架** | workspace、`rust-toolchain.toml`（1.100.0）、`deny.toml`（§4.4）、各 crate 空壳和依赖方向（含 `ferrolap-stats`、`ferrolap-optimizer`、`ferrolap-load`）；`ferrolap-common`；CI 第 1~4 步。`LICENSE` 与 `NOTICE` 已在仓库中 | build / test / clippy / deny 全绿；依赖方向检查脚本可用；`ferrolapd --config` 能启动并正常退出；`[postgres] enabled=true` 或 root 空密码且非回环监听时拒绝启动（Q-T12） |
-| **M1 核心抽象** | `ferrolap-types`（含 VARCHAR 按字符计长、分桶 hash）；`ferrolap-catalog`（含 `MetaStore` trait、`TxnManager` 和内存实现；表级 `primary_key` / `orientation` / `clustering_key` 在内存 catalog 可读写）；`ferrolap-storage-api`（`TableFormat` 等 trait、Snapshot/Manifest 模型、`Committer` / `CommitExtras`、`SnapshotDiff`、谓词 IR 与裁剪求值器、正式的 `point_lookup` / `EngineKind::Row \| Hybrid`、存储后端工厂、`MemEngine` 及行存点查契约替身）；`ferrolap-stats`（模型与编解码，不依赖 DataFusion）；`ferrolap-protocol`；`IdentifierPolicy` trait | trait 都有 rustdoc；`MemEngine` 通过存储一致性套件；点查 / `EngineKind::Row` / `Hybrid` 契约由替身锁定（DEP-06：接口可测挂 M1）；`storage-api` / `stats` / `types` / `catalog` / `protocol` 不依赖 DataFusion；启动检查（宽限期、postgres、root 空密码）在配置校验中落地（Q-T12） |
+| **M0 工程骨架** | workspace、`rust-toolchain.toml`（1.100.0）、`deny.toml`（§4.4）、各 crate 空壳和依赖方向（含 `ferrolap-stats`、`ferrolap-optimizer`、`ferrolap-load`）；`ferrolap-common`；CI 第 1~4 步。`LICENSE` 与 `NOTICE` 已在仓库中 | build / test / clippy / deny 全绿；依赖方向检查脚本可用；`ferrolapd --config` 能启动并正常退出；`[postgres] enabled=true` 或任一账户空密码且非回环监听时拒绝启动（Q-T12，2026-11-27 收紧为任一账户） |
+| **M1 核心抽象** | `ferrolap-types`（含 VARCHAR 按字符计长、分桶 hash）；`ferrolap-catalog`（含 `MetaStore` trait、`TxnManager` 和内存实现；表级 `primary_key` / `orientation` / `clustering_key` 在内存 catalog 可读写）；`ferrolap-storage-api`（`TableFormat` 等 trait、Snapshot/Manifest 模型、`Committer` / `CommitExtras`、`SnapshotDiff`、谓词 IR 与裁剪求值器、正式的 `point_lookup` / `EngineKind::Row \| Hybrid`、存储后端工厂、`MemEngine` 及行存点查契约替身）；`ferrolap-stats`（模型与编解码，不依赖 DataFusion）；`ferrolap-protocol`；`IdentifierPolicy` trait | trait 都有 rustdoc；`MemEngine` 通过存储一致性套件；点查 / `EngineKind::Row` / `Hybrid` 契约由替身锁定（DEP-06：接口可测挂 M1）；`storage-api` / `stats` / `types` / `catalog` / `protocol` 不依赖 DataFusion；启动检查（宽限期、postgres、任一账户空密码）在配置校验中落地（Q-T12，2026-11-27 收紧为任一账户） |
 | **M2 SQL 与查询（内存）** | `ferrolap-sql`（方言、DDL、`MySqlPolicy`）；`ferrolap-query`（DataFusion 适配、`QueryExecutor` + `DataFusionExecutor`、INSERT Sink、系统变量、函数）；`ferrolap-session`（会话、`Engine`、调度组字段、准入控制、`KILL QUERY` / `SHOW PROCESSLIST` 的会话层）；`ferrolap-testkit` 和进程内 sqllogictest | 基于 `MemEngine` 的 `.slt` 覆盖 DDL、INSERT。`point_lookup` 接口由 `MemEngine` / 测试替身实现并通过契约测试；`INSERT ... VALUES` 与 `INSERT ... SELECT` 的写入门禁拒绝时返回 `Unsupported`（1235 / 42000）。PK / UNIQUE / 非空 `primary_key` / `orientation=row` 使用阶段 1 措辞，`orientation=hybrid` 使用阶段 2 措辞；不得静默按 Duplicate 写入（DEP-06：用户可见报错挂 M2）。TPC-H 22 条查询由测试工具在运行时获取或生成 `.slt`，放在 `.gitignore` 目录、不入库；仓库内的 `.slt` 只放自写用例。大小写规则用例通过；不支持的 DDL 返回清晰的 `Unsupported`。会话层可列出本进程内会话并用 `KILL QUERY` 取消本进程内查询（Q-T11） |
 | **M3 MetaStore 持久化** | `ferrolap-meta-local`（redb，`spawn_blocking`）：catalog、带 `Expect` 的条件批量写（按批次顺序、表头 Expect 用原始字节）；`TxnManager`（begin 预占 label、超时回收、启动清理）；ID 分配；`LOCK` 文件 | 重启后元数据完整；启动时只把 `PREPARE` 置为 `ABORTED`，`PREPARED` 保留；`Expect` 不满足时整批不生效；附加条件失败返回 `PreconditionFailed`、不进表头重试；`MetaStore` 一致性套件在内存和 redb 两种实现上都通过；并发 CAS 测试通过；宽限期检查失败拒绝启动；表级 `primary_key` / `orientation` / `clustering_key` 经 redb 持久化，重启后仍在（DEP-06：catalog 字段耐久持久化挂 M3） |
 | **M4 列存表格式 v0 + 存储后端** | `ferrolap-storage-columnar`（Parquet 数据文件、Manifest、Snapshot、提交与冲突重试、提交前文件核对、文件级统计裁剪、原生 Parquet 扫描计划）；本地持久后端（fsync 文件和父目录）与内存后端；`changes_between`；快照过期与孤儿 GC 后台任务（进行中事务登记保护 + 宽限期 + 启动检查）；事务超时（`txn_timeout`）与启动清理（P10）；`CommitOp::Replace` 与 **Manifest 合并（默认开启，以进行中事务登记，P11）**；快照缓存与 DataFusion Parquet 元数据缓存接入（阶段 0 只做元数据缓存）；写入期统计与 NDV 草图（`ferrolap-stats` + `datasketches` 0.6.0 可合并 HLL，`lg_k`=12，M4 写入）；每个 Parquet 字段写入 `PARQUET_FIELD_ID_META_KEY`（值 = `ColumnId`，M4 验收检查）；`TRUNCATE` / `DROP`（`data_epoch`：进行中导入遇 TRUNCATE 提交返回 Conflict）；catalog 在列存路径上继续持久化 `PRIMARY KEY` / `orientation` / `clustering_key`，对未实现的 PRIMARY KEY / UNIQUE KEY 表写入返回明确错误（不静默当 Duplicate）；点查契约测试继续通过（DEP-06：M4 回归 M2 报错与 M3 字段持久化）。**不交付生产行存引擎** | 存储一致性套件（含故障注入）通过；M2 的全部 `.slt` 在列存格式上通过；TPC-H 派生 SF1 结果正确；MinIO 兼容测试通过；`EXPLAIN` 能看到文件级裁剪；连续多轮单行 INSERT（每轮不超过 `max_files_per_table`，例如 9999 次，或先 compact 再测）后当前 Snapshot 的 Manifest 数不超过 `max_manifests`；连续 1,000 次提交后查询不再读取快照文件（缓存命中），元数据缓存命中率有指标；kill -9 后重启，残留的 `PREPARE` 全部为 `ABORTED`，`PREPARED` 保留；Manifest 合并运行超过宽限期时其产物不被 GC 删除 |
-| **M5 MySQL 协议 v1** | `ferrolap-protocol-mysql`（握手、`mysql_native_password` + AuthSwitch、`COM_QUERY` 等、文本结果集流式编码、类型和错误码映射、compat 模块、`COM_PROCESS_INFO` / `COM_PROCESS_KILL` 与 `KILL QUERY` / `SHOW PROCESSLIST` 的协议层）；`ferrolapd` 装配完成 | CLI 8.x、Connector/J 8.x/9.x、PyMySQL 的探测语句全部成功；经协议跑的 `.slt` 全部通过；MySQL 9.x CLI 实测结论记入 P5；1000 个空闲连接时内存低于 200MB；客户端可通过 MySQL 协议执行 `KILL QUERY` / `SHOW PROCESSLIST`（Q-T11） |
+| **M5 MySQL 协议 v1** | `ferrolap-protocol-mysql`（握手、`mysql_native_password` + AuthSwitch、`COM_QUERY` 等、文本结果集流式编码、类型和错误码映射、compat 模块、`COM_PROCESS_INFO` / `COM_PROCESS_KILL` 与 `KILL QUERY` / `SHOW PROCESSLIST` 的协议层）；`ferrolapd` 装配完成 | CLI 8.x、Connector/J 8.x/9.x、PyMySQL、mysqlclient-python 的探测语句全部成功（这是 M5 / P9 总验收门禁；单个协议 PR 以单元测试和 `mysql_async` 集成为准出）；经协议跑的 `.slt` 全部通过；MySQL 9.x CLI 实测结论记入 P5（必须实测，不得预写结论）；1000 个空闲连接时 RSS < 200MB（不扣基线；正式机型签收，细节见测试计划）；客户端可通过 MySQL 协议执行 `KILL QUERY` / `SHOW PROCESSLIST`（Q-T11） |
 | **M6 导入与数据 Compaction** | `ferrolap-load`（解码、列映射与 `where`、`strict_mode`、最小错误日志、导入准入与三层内存上限；调用 catalog 的 `TxnManager`；2PC 只预留接口）；`ferrolap-optimizer` 的 `DphypJoinReorder`（D3）；hash join 内存不足改 SMJ 重试（D9）；`ferrolap-http`（health、metrics、Stream Load、`_compact`）；`FILES()` 表函数（本地文件）；**size-tiered 数据 Compaction（默认关闭）**、`ADMIN COMPACT TABLE` 手动触发、`[storage.compaction]` 配置 | curl 示例可用；label 重复时返回 `Label Already Exists`；`timeout` 超过上限时被截断并返回 `Warnings`；导入 10GB CSV 时 RSS 不随文件大小线性增长；可导入 TPC-H 派生 SF10；进行中导入遇 `TRUNCATE` 时提交返回 `Conflict` 且表仍为空；开启 Compaction 后，连续多轮单行 Stream Load（每轮不超过文件数上限）不触发 `max_files_per_table`；关闭时行为与 M4 相同；手动触发与导入、查询并发时结果正确 |
 | **M7 兼容性补齐** | `COM_STMT_*` 和二进制协议；`information_schema`、BI 探测语句；可选 `ALTER TABLE ADD/DROP COLUMN`（只改元数据，读旧文件时补 NULL） | Go 驱动（默认配置）和 DBeaver 可用；JDBC 在 `useServerPrepStmts=true` 下测试通过 |
 | **M8 基准与发布** | benchmarks/ 脚本、自写的 TPC-H/SSB 建表语句与 SSB 转换脚本；TPC-H、SSB、ClickBench 的查询文本，以及 ClickBench hits 建表语句和数据集，都在运行时获取或生成，不入库；每日性能回归、部署文档、v0.1.0 发布说明 | TPC-H 派生 SF10、SSB SF10、ClickBench 43 条查询结果正确并产出基线；性能回归任务连续 7 天稳定 |
@@ -980,8 +1005,8 @@ dir = "./log"
 | — | Databend 组件 | 只有 databend-meta 和 Databend 维护的 iceberg-rust 分支只参考、不直接依赖。opensrv 与 openraft 可以直接依赖；阶段 0 允许 opensrv 的 git 依赖（对比文档决策 4） |
 | Q3 | 数据文件格式 | v0 用 Parquet，阶段 2 推出自研 v1；格式版本写入文件和 Manifest |
 | Q4 | 单机元数据存储 | 用 redb 实现 `MetaStore`，只保存 catalog、表头指针、ID、label、事务记录等少量可变状态；阶段 1 换成 openraft 元数据服务（多节点部署的元数据节点，§2.2） |
-| Q5 | opensrv-mysql 引入方式 | 阶段 0 允许直接 git 依赖，固定到提交 `de6178b2`（决策 4）；确实需要改动时再 fork 到项目组织 |
-| Q6 | 握手版本号 | 可配置，默认 `8.0.33-ferrolap` |
+| Q5 | opensrv-mysql 引入方式 | 阶段 0 允许直接 git 依赖，固定到提交 `de6178b2`（决策 4）；确实需要改动时再 fork 到项目组织。2026-11-27 授权在 `ferrolap-protocol-mysql` 激活该 pin，且必须 `default-features = false`；必要 fork 建议 `ferrolap/opensrv`，落地时把仓库与提交单独报一次授权。见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md) |
+| Q6 | 握手版本号 | 可配置，默认 `8.0.33-ferrolap`，不要拼产品版本号。产品版本放在 `@@version_comment`（或等同 Ferrolap 变量） |
 | Q7 | DataFusion 版本策略 | 跟随最新大版本，新版发布后 4 周内升级。允许直接依赖 DataFusion 的 crate：`ferrolap-query`、`ferrolap-storage-columnar`、`ferrolap-load`、`ferrolap-optimizer`，以及阶段 1 的 `ferrolap-exec`。`ferrolap-stats`、`types`、`catalog`、`storage-api`、`protocol`、`sql` 不得依赖 DataFusion（D13） |
 | Q8 | Iceberg | 作为可选里程碑 M9，前提见 §9 |
 | Q9 | 默认端口 | 沿用 9030 / 8030，可配置 |
@@ -1043,13 +1068,14 @@ dir = "./log"
 | D12 | 代价模型 | 多维（CPU / 内存 / 网络 / IO）加权 |
 | D13 | 新增 crate 与 Q7 | 新增 `ferrolap-stats`（阶段 0，不依赖 DataFusion）与 `ferrolap-optimizer`（可依赖 DataFusion）。见 Q7 |
 | D15 | 基数估计评测集 | 先用 TPC-H / TPC-DS 派生；JOB 需法务确认，运行时获取、不入库 |
+| — | M5 协议定案（2026-11-27） | 授权激活已 pin 的 opensrv-mysql（`default-features = false`）；认证、AuthSwitch、P4/P5 切割、多语句、fork 差额、探测与内存口径、DATETIME / FLOAT / LogicalType / Date32 年份 / 断连，见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md)。总是 `CLIENT_DEPRECATE_EOF`，关闭原 §10.2 P6 对该位的产品悬念。Q-T13 与 issue #18 剩余项保持开放。DataFusion 配置 `SET` 已单独裁定，不写入该条 |
 
 ### 10.2 待决策 / 待实测
 
 | # | 问题 | 选项 | 倾向建议 | 负责人 |
 | --- | --- | --- | --- | --- |
-| P5 | MySQL 9.x 客户端对 `mysql_native_password` 的支持 | — | M5 实测；不通过则提前实现 `caching_sha2_password`（RSA 交换，不依赖 TLS） | 协议负责人 |
-| P6 | opensrv 对 `CLIENT_DEPRECATE_EOF`、AuthSwitch 细节的支持 | 用上游 / fork 补丁 | M5 实测后决定是否 fork | 协议负责人 |
+| P5 | MySQL 9.x 能否仅靠 AuthSwitch 连上 | — | 必须实测，不得预写结论。于 E0 本地使用 E3 公共镜像（CLI 9.x / libmysqlclient 系，不启用会花钱的托管 CI）实测；原 P6 里 AuthSwitch 是否可用的实测一并做。结论写入本节、`docs/test/m5-acceptance.md`（或等同验收记录）、`user-guide/connect.md`。若实测失败需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls` | 协议与工程基础工程师（测试经理协助） |
+| ~~P6~~ | opensrv 对 `CLIENT_DEPRECATE_EOF`、AuthSwitch 细节的支持 | — | **已关闭（2026-11-27）**：接受上游「总是 `CLIENT_DEPRECATE_EOF`」，关闭对该位的产品悬念；「默认插件 + 对所有用户统一 AuthSwitch」为产品选择。AuthSwitch / 9.x 连通性实测并入 P5，不再另开产品选型。握手缺位、列元数据、错误码等工程补丁见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md) Q5，不重选协议栈 | — |
 | P7 | MSRV | 保持 1.94 / 提高到 1.95 | 保持 1.94；M9 落地时提高到 1.95 | 项目经理 |
 | P9 | 高频小写入：文件数上限 + 默认关闭的数据 Compaction 是否够 | 维持现状 / 提前做服务端攒批 / 默认开启数据 Compaction | MVP 维持现状，阶段 1 做服务端攒批 | 项目经理 |
 | D14 | MVP 是否开启 `Utf8View` 与 Parquet `pushdown_filters` | 开 / 保持 DataFusion 默认 | QE-1 用 TPC-H 派生 / ClickBench 对比后再定，查询侧倾向开启（存储无依赖） | 查询负责人 |
