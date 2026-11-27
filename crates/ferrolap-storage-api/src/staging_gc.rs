@@ -102,8 +102,8 @@ impl DurableLocalFileSystem {
             ..StagedOrphanGcStats::default()
         };
         for candidate in candidates {
-            match resolve_staging_file(self.root_dir(), &candidate.parts) {
-                Ok((dir, name, modified)) => {
+            match resolve_staging_file(self.root_dir(), self.root(), &candidate.parts) {
+                Ok((dir, parent_path, name, modified)) => {
                     if should_collect_staged_orphan(
                         now,
                         modified,
@@ -111,7 +111,7 @@ impl DurableLocalFileSystem {
                         margin,
                         oldest_active_start,
                     ) {
-                        match unlink_in_dir(&dir, &name) {
+                        match unlink_in_dir(&dir, &parent_path, &name) {
                             Ok(()) => stats.deleted += 1,
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                                 stats.deleted += 1
@@ -168,16 +168,19 @@ fn list_dir(
         if name == "." || name == ".." || name_is_unsafe(&name) {
             continue;
         }
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(_) => continue,
-        };
+        let file_type = entry.file_type().map_err(|err| {
+            Error::internal(format!(
+                "stat staging directory entry {}/{}: {err}",
+                dir_path.display(),
+                Path::new(&name).display()
+            ))
+        })?;
         if file_type.is_symlink() {
             continue;
         }
         let child_path = dir_path.join(&name);
         if file_type.is_dir() {
-            let child = open_child_dir(dir, &name).map_err(|err| {
+            let child = open_child_dir(dir, dir_path, &name).map_err(|err| {
                 Error::internal(format!(
                     "open staging directory {}: {err}",
                     child_path.display()
@@ -197,22 +200,24 @@ fn list_dir(
         if !is_unpublished_staging_name(name_str) {
             continue;
         }
-        if let Ok(modified) = open_regular_file(dir, &name) {
-            prefix.push(name);
-            out.push(StagingCandidate {
-                parts: prefix.clone(),
-                modified,
-            });
-            prefix.pop();
-        }
+        let modified = open_regular_file(dir, dir_path, &name).map_err(|err| {
+            Error::internal(format!("stat staging file {}: {err}", child_path.display()))
+        })?;
+        prefix.push(name);
+        out.push(StagingCandidate {
+            parts: prefix.clone(),
+            modified,
+        });
+        prefix.pop();
     }
     Ok(())
 }
 
 fn resolve_staging_file(
     root_dir: &std::fs::File,
+    root_path: &Path,
     parts: &[std::ffi::OsString],
-) -> std::io::Result<(std::fs::File, std::ffi::OsString, SystemTime)> {
+) -> std::io::Result<(std::fs::File, PathBuf, std::ffi::OsString, SystemTime)> {
     let Some((name, dirs)) = parts.split_last() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -220,18 +225,21 @@ fn resolve_staging_file(
         ));
     };
     let mut dir = root_dir.try_clone()?;
+    let mut path = root_path.to_path_buf();
     for part in dirs {
-        dir = open_child_dir(&dir, part)?;
+        dir = open_child_dir(&dir, &path, part)?;
+        path.push(part);
     }
-    let modified = open_regular_file(&dir, name)?;
-    Ok((dir, name.clone(), modified))
+    let modified = open_regular_file(&dir, &path, name)?;
+    Ok((dir, path, name.clone(), modified))
 }
 
 fn open_regular_file(
     parent: &std::fs::File,
+    parent_path: &Path,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<SystemTime> {
-    let file = open_child_file(parent, name)?;
+    let file = open_child_file(parent, parent_path, name)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::other("staging path is not a regular file"));
@@ -245,7 +253,7 @@ fn name_is_unsafe(name: &std::ffi::OsStr) -> bool {
 }
 
 fn read_dir_handle(dir: &std::fs::File, dir_path: &Path) -> Result<fs::ReadDir> {
-    read_dir_from_fd(dir).map_err(|err| {
+    read_dir_from_fd(dir, dir_path).map_err(|err| {
         Error::internal(format!(
             "read staging directory {}: {err}",
             dir_path.display()
@@ -253,83 +261,122 @@ fn read_dir_handle(dir: &std::fs::File, dir_path: &Path) -> Result<fs::ReadDir> 
     })
 }
 
-fn read_dir_from_fd(dir: &std::fs::File) -> std::io::Result<fs::ReadDir> {
-    fs::read_dir(dir_probe_path(dir))
+fn read_dir_from_fd(dir: &std::fs::File, dir_path: &Path) -> std::io::Result<fs::ReadDir> {
+    fs::read_dir(dir_list_path(dir, dir_path))
+}
+
+fn dir_list_path(dir: &std::fs::File, dir_path: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = dir_path;
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        dir_path.to_path_buf()
+    }
 }
 
 fn open_child_dir(
     parent: &std::fs::File,
+    parent_path: &Path,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<std::fs::File> {
-    open_child(parent, name, true)
+    open_child(parent, parent_path, name, true)
 }
 
 fn open_child_file(
     parent: &std::fs::File,
+    parent_path: &Path,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<std::fs::File> {
-    open_child(parent, name, false)
+    open_child(parent, parent_path, name, false)
 }
 
-fn unlink_in_dir(parent: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
-    fs::remove_file(child_probe_path(parent, name)?)
+fn unlink_in_dir(
+    parent: &std::fs::File,
+    parent_path: &Path,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    fs::remove_file(child_probe_path(parent, parent_path, name)?)
 }
 
-fn child_probe_path(parent: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<PathBuf> {
+fn child_probe_path(
+    parent: &std::fs::File,
+    parent_path: &Path,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<PathBuf> {
     if name_is_unsafe(name) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "staging name is not a single path component",
         ));
     }
-    Ok(dir_probe_path(parent).join(name))
+    Ok(dir_list_path(parent, parent_path).join(name))
 }
 
-#[cfg(unix)]
-fn dir_probe_path(dir: &std::fs::File) -> PathBuf {
-    use std::os::fd::AsRawFd;
-    PathBuf::from(format!("/dev/fd/{}", dir.as_raw_fd()))
-}
-
-#[cfg(not(unix))]
-fn dir_probe_path(_dir: &std::fs::File) -> PathBuf {
-    PathBuf::from(".")
-}
-
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn open_child(
     parent: &std::fs::File,
+    parent_path: &Path,
     name: &std::ffi::OsStr,
     directory: bool,
 ) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    opts.custom_flags(if directory {
-        open_o_directory() | open_o_nofollow() | open_o_cloexec()
-    } else {
-        open_o_nofollow() | open_o_cloexec() | open_o_nonblock()
-    });
-    opts.open(child_probe_path(parent, name)?)
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(if directory {
+            open_o_directory() | open_o_nofollow() | open_o_cloexec()
+        } else {
+            open_o_nofollow() | open_o_cloexec() | open_o_nonblock()
+        });
+        opts.open(child_probe_path(parent, parent_path, name)?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (parent, directory);
+        std::fs::OpenOptions::new()
+            .read(true)
+            .open(parent_path.join(name))
+    }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-fn open_child(
-    _parent: &std::fs::File,
-    _name: &std::ffi::OsStr,
-    _directory: bool,
-) -> std::io::Result<std::fs::File> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
+// Linux O_DIRECTORY / O_NOFOLLOW 因架构而异：x86、x86_64、s390x 为
+// 0o200000 / 0o400000，其余（含 aarch64、arm、riscv）为 asm-generic 的
+// 0o40000 / 0o100000。O_CLOEXEC 与 O_NONBLOCK 在各 Linux 架构上相同。
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x")
+))]
 fn open_o_directory() -> i32 {
     0o200000
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x")
+))]
 fn open_o_nofollow() -> i32 {
     0o400000
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x"))
+))]
+fn open_o_directory() -> i32 {
+    0o40000
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x"))
+))]
+fn open_o_nofollow() -> i32 {
+    0o100000
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -633,7 +680,7 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn collect_uses_bound_root_fd_if_path_is_replaced() {
         let tmp = TempRoot(temp_root("root-swap"));
