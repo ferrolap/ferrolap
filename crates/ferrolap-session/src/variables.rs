@@ -88,7 +88,7 @@ pub(super) fn set(variables: &mut SystemVariables, set: Set) -> Result<QueryOutp
 
 /// A DataFusion config key such as `datafusion.execution.batch_size`.
 ///
-/// After stripping an optional `@@` / `session` / `global` scope, the remaining
+/// After stripping an optional `@@` / `session` / `global` / `local` scope, the remaining
 /// name is either the identifier `datafusion` followed by one or more segments,
 /// or a single identifier that itself starts with `datafusion.`.
 fn is_datafusion_config_variable(variable: &ObjectName) -> bool {
@@ -100,7 +100,10 @@ fn is_datafusion_config_variable(variable: &ObjectName) -> bool {
         return false;
     };
     let first = first.strip_prefix("@@").unwrap_or(first);
-    let name = if first.eq_ignore_ascii_case("session") || first.eq_ignore_ascii_case("global") {
+    let name = if first.eq_ignore_ascii_case("session")
+        || first.eq_ignore_ascii_case("global")
+        || first.eq_ignore_ascii_case("local")
+    {
         let Some(next) = parts.next() else {
             return false;
         };

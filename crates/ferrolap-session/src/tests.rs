@@ -1741,6 +1741,8 @@ async fn set_datafusion_config_variables_are_unsupported() {
         "SET @@session.datafusion.execution.batch_size = 1",
         "SET SESSION datafusion.execution.batch_size = 1",
         "SET GLOBAL datafusion.execution.batch_size = 1",
+        "SET LOCAL datafusion.execution.batch_size = 1",
+        "SET @@LOCAL.datafusion.execution.batch_size = 1",
         "SET `datafusion.execution.batch_size` = 1",
     ] {
         let Err(error) = session.execute_sql(sql).await else {
