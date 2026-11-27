@@ -146,6 +146,8 @@ pub type TextValue = Option<Vec<u8>>;
 ///
 /// Values are read in place: dictionary, view and large string / binary
 /// columns are not cast first, so no intermediate array is built.
+/// A `Date32` outside MySQL `DATE` (`1000-01-01` through `9999-12-31`,
+/// inclusive) fails the batch with [`ferrolap_common::ErrorKind::Unsupported`].
 pub fn text_rows(batch: &RecordBatch) -> Result<Vec<Vec<TextValue>>> {
     let columns = batch
         .columns()
@@ -320,7 +322,7 @@ fn text_value(column: &ArrayRef, row: usize) -> Result<TextValue> {
             .value_as_string(row),
         DataType::Date32 => {
             let days = column.as_primitive::<Date32Type>().value(row);
-            format_date(i64::from(days))
+            format_mysql_date(i64::from(days))?
         }
         DataType::Timestamp(unit, None) => {
             let (value, scale) = match unit {
@@ -371,7 +373,28 @@ fn unexpected(column: &ArrayRef) -> Error {
     ))
 }
 
+/// Inclusive MySQL `DATE` years (Q11). Four-digit years below 1000 are illegal.
+const MYSQL_DATE_MIN_YEAR: i64 = 1000;
+const MYSQL_DATE_MAX_YEAR: i64 = 9999;
+
+/// `YYYY-MM-DD` for a `Date32` day count since 1970-01-01.
+///
+/// Years outside [`MYSQL_DATE_MIN_YEAR`]..=[`MYSQL_DATE_MAX_YEAR`] fail with
+/// [`ferrolap_common::ErrorKind::Unsupported`] (mapped to MySQL 1235 / 42000).
+/// The value is not saturated and is not written as an ISO date.
+fn format_mysql_date(days: i64) -> Result<String> {
+    let (year, month, day) = civil_from_days(days);
+    if !(MYSQL_DATE_MIN_YEAR..=MYSQL_DATE_MAX_YEAR).contains(&year) {
+        return Err(Error::unsupported(format!(
+            "DATE year {year} is outside the MySQL DATE range 1000-01-01 through 9999-12-31"
+        )));
+    }
+    Ok(format!("{year:04}-{month:02}-{day:02}"))
+}
+
 /// `YYYY-MM-DD` for a day count since 1970-01-01 (proleptic Gregorian).
+///
+/// Used by DATETIME text encoding. Date32 goes through [`format_mysql_date`].
 fn format_date(days: i64) -> String {
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
