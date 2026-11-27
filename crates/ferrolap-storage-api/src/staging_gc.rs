@@ -72,6 +72,7 @@ pub fn should_collect_staged_orphan(
 impl DurableLocalFileSystem {
     /// 遍历存储根下尚未发布的 `#<n>` 文件（不跟随符号链接）。
     pub fn list_unpublished_staging(&self) -> Result<Vec<(PathBuf, SystemTime)>> {
+        check_linux_collect_supported()?;
         let candidates = list_candidates(self.root_dir(), self.root())?;
         Ok(candidates
             .into_iter()
@@ -96,6 +97,7 @@ impl DurableLocalFileSystem {
         margin: Duration,
         oldest_active_start: Option<SystemTime>,
     ) -> Result<StagedOrphanGcStats> {
+        check_linux_collect_supported()?;
         let candidates = list_candidates(self.root_dir(), self.root())?;
         let mut stats = StagedOrphanGcStats {
             scanned: candidates.len(),
@@ -111,7 +113,7 @@ impl DurableLocalFileSystem {
                         margin,
                         oldest_active_start,
                     ) {
-                        match unlink_in_dir(&dir, &parent_path, &name) {
+                        match unlink_in_dir(dir.as_ref(), &parent_path, &name) {
                             Ok(()) => stats.deleted += 1,
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                                 stats.deleted += 1
@@ -143,7 +145,20 @@ fn join_parts(root: &Path, parts: &[std::ffi::OsString]) -> PathBuf {
     path
 }
 
-fn list_candidates(root_dir: &std::fs::File, root_path: &Path) -> Result<Vec<StagingCandidate>> {
+fn check_linux_collect_supported() -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !linux_dir_open_flags_verified() {
+        return Err(Error::internal(
+            "staged orphan gc open flags are not verified on this architecture",
+        ));
+    }
+    Ok(())
+}
+
+fn list_candidates(
+    root_dir: Option<&std::fs::File>,
+    root_path: &Path,
+) -> Result<Vec<StagingCandidate>> {
     let mut out = Vec::new();
     let mut prefix = Vec::new();
     list_dir(root_dir, root_path, &mut prefix, &mut out)?;
@@ -151,7 +166,7 @@ fn list_candidates(root_dir: &std::fs::File, root_path: &Path) -> Result<Vec<Sta
 }
 
 fn list_dir(
-    dir: &std::fs::File,
+    dir: Option<&std::fs::File>,
     dir_path: &Path,
     prefix: &mut Vec<std::ffi::OsString>,
     out: &mut Vec<StagingCandidate>,
@@ -187,7 +202,7 @@ fn list_dir(
                 ))
             })?;
             prefix.push(name);
-            list_dir(&child, &child_path, prefix, out)?;
+            list_dir(Some(&child), &child_path, prefix, out)?;
             prefix.pop();
             continue;
         }
@@ -214,28 +229,41 @@ fn list_dir(
 }
 
 fn resolve_staging_file(
-    root_dir: &std::fs::File,
+    root_dir: Option<&std::fs::File>,
     root_path: &Path,
     parts: &[std::ffi::OsString],
-) -> std::io::Result<(std::fs::File, PathBuf, std::ffi::OsString, SystemTime)> {
+) -> std::io::Result<(
+    Option<std::fs::File>,
+    PathBuf,
+    std::ffi::OsString,
+    SystemTime,
+)> {
     let Some((name, dirs)) = parts.split_last() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "empty staging path",
         ));
     };
-    let mut dir = root_dir.try_clone()?;
+    if let Some(root_dir) = root_dir {
+        let mut dir = root_dir.try_clone()?;
+        let mut path = root_path.to_path_buf();
+        for part in dirs {
+            dir = open_child_dir(Some(&dir), &path, part)?;
+            path.push(part);
+        }
+        let modified = open_regular_file(Some(&dir), &path, name)?;
+        return Ok((Some(dir), path, name.clone(), modified));
+    }
     let mut path = root_path.to_path_buf();
     for part in dirs {
-        dir = open_child_dir(&dir, &path, part)?;
         path.push(part);
     }
-    let modified = open_regular_file(&dir, &path, name)?;
-    Ok((dir, path, name.clone(), modified))
+    let modified = open_regular_file(None, &path, name)?;
+    Ok((None, path, name.clone(), modified))
 }
 
 fn open_regular_file(
-    parent: &std::fs::File,
+    parent: Option<&std::fs::File>,
     parent_path: &Path,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<SystemTime> {
@@ -252,7 +280,7 @@ fn name_is_unsafe(name: &std::ffi::OsStr) -> bool {
     bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0)
 }
 
-fn read_dir_handle(dir: &std::fs::File, dir_path: &Path) -> Result<fs::ReadDir> {
+fn read_dir_handle(dir: Option<&std::fs::File>, dir_path: &Path) -> Result<fs::ReadDir> {
     read_dir_from_fd(dir, dir_path).map_err(|err| {
         Error::internal(format!(
             "read staging directory {}: {err}",
@@ -261,16 +289,18 @@ fn read_dir_handle(dir: &std::fs::File, dir_path: &Path) -> Result<fs::ReadDir> 
     })
 }
 
-fn read_dir_from_fd(dir: &std::fs::File, dir_path: &Path) -> std::io::Result<fs::ReadDir> {
+fn read_dir_from_fd(dir: Option<&std::fs::File>, dir_path: &Path) -> std::io::Result<fs::ReadDir> {
     fs::read_dir(dir_list_path(dir, dir_path))
 }
 
-fn dir_list_path(dir: &std::fs::File, dir_path: &Path) -> PathBuf {
+fn dir_list_path(dir: Option<&std::fs::File>, dir_path: &Path) -> PathBuf {
     #[cfg(target_os = "linux")]
     {
-        let _ = dir_path;
-        use std::os::fd::AsRawFd;
-        PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        if let Some(dir) = dir {
+            use std::os::fd::AsRawFd;
+            return PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        }
+        dir_path.to_path_buf()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -280,7 +310,7 @@ fn dir_list_path(dir: &std::fs::File, dir_path: &Path) -> PathBuf {
 }
 
 fn open_child_dir(
-    parent: &std::fs::File,
+    parent: Option<&std::fs::File>,
     parent_path: &Path,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<std::fs::File> {
@@ -288,7 +318,7 @@ fn open_child_dir(
 }
 
 fn open_child_file(
-    parent: &std::fs::File,
+    parent: Option<&std::fs::File>,
     parent_path: &Path,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<std::fs::File> {
@@ -296,7 +326,7 @@ fn open_child_file(
 }
 
 fn unlink_in_dir(
-    parent: &std::fs::File,
+    parent: Option<&std::fs::File>,
     parent_path: &Path,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
@@ -304,7 +334,7 @@ fn unlink_in_dir(
 }
 
 fn child_probe_path(
-    parent: &std::fs::File,
+    parent: Option<&std::fs::File>,
     parent_path: &Path,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<PathBuf> {
@@ -318,7 +348,7 @@ fn child_probe_path(
 }
 
 fn open_child(
-    parent: &std::fs::File,
+    parent: Option<&std::fs::File>,
     parent_path: &Path,
     name: &std::ffi::OsStr,
     directory: bool,
@@ -344,12 +374,40 @@ fn open_child(
     }
 }
 
-// Linux O_DIRECTORY / O_NOFOLLOW 因架构而异：x86、x86_64、s390x 为
-// 0o200000 / 0o400000，其余（含 aarch64、arm、riscv）为 asm-generic 的
-// 0o40000 / 0o100000。O_CLOEXEC 与 O_NONBLOCK 在各 Linux 架构上相同。
+// Linux O_DIRECTORY / O_NOFOLLOW 按已核验的 UAPI 分组，不能把「非 x86」一律
+// 当成 asm-generic。x86 族、s390x、riscv、loongarch64 等与 asm-generic 同为
+// 0o200000 / 0o400000；aarch64、arm、powerpc、m68k 在架构头里覆盖为
+// 0o40000 / 0o100000。O_CLOEXEC / O_NONBLOCK 在这些架构上均为 0o2000000 /
+// 0o4000。mips、sparc 等的 NONBLOCK/CLOEXEC 不同，视为未核验，本轮跳过收集。
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x")
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "s390x",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+        target_arch = "hexagon"
+    )
+))]
+fn linux_dir_open_flags_verified() -> bool {
+    true
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "s390x",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+        target_arch = "hexagon"
+    )
 ))]
 fn open_o_directory() -> i32 {
     0o200000
@@ -357,7 +415,16 @@ fn open_o_directory() -> i32 {
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x")
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "s390x",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+        target_arch = "hexagon"
+    )
 ))]
 fn open_o_nofollow() -> i32 {
     0o400000
@@ -365,7 +432,27 @@ fn open_o_nofollow() -> i32 {
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x"))
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+fn linux_dir_open_flags_verified() -> bool {
+    true
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
 ))]
 fn open_o_directory() -> i32 {
     0o40000
@@ -373,10 +460,82 @@ fn open_o_directory() -> i32 {
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x"))
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
 ))]
 fn open_o_nofollow() -> i32 {
     0o100000
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "s390x",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+        target_arch = "hexagon",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))
+))]
+fn linux_dir_open_flags_verified() -> bool {
+    false
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "s390x",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+        target_arch = "hexagon",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))
+))]
+fn open_o_directory() -> i32 {
+    0
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "s390x",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+        target_arch = "hexagon",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))
+))]
+fn open_o_nofollow() -> i32 {
+    0
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
