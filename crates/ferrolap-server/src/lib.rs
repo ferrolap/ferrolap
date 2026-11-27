@@ -46,6 +46,10 @@ impl fmt::Debug for Server {
 }
 
 /// Assemble the process scaffold and validate a configuration file if supplied.
+///
+/// With a configuration file this holds `<data_dir>/LOCK`, opens the redb
+/// metadata store and runs startup recovery before returning. The call blocks
+/// the current thread, so async callers should run it on a blocking thread.
 pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
     match config {
         None => {

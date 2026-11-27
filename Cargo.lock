@@ -1521,6 +1521,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "async-trait",
+ "bytes",
  "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-protocol",

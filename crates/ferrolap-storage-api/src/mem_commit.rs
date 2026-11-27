@@ -38,6 +38,15 @@ pub struct MemCommitter<S: MetaStore + ?Sized = dyn MetaStore> {
     store: Arc<dyn ObjectStore>,
 }
 
+impl<S: MetaStore + ?Sized> Clone for MemCommitter<S> {
+    fn clone(&self) -> Self {
+        Self {
+            meta: self.meta.clone(),
+            store: self.store.clone(),
+        }
+    }
+}
+
 impl MemCommitter {
     /// Uses the same stores as the table handles. Pair MemMetaStore only with
     /// an in-memory object store.
@@ -48,8 +57,10 @@ impl MemCommitter {
     /// Checks cancellation or the deadline at each attempt's publication point.
     ///
     /// With MemMetaStore the check runs under its metadata lock, after preconditions
-    /// pass. Other stores run it immediately before submitting the batch. The
-    /// check must not access the metadata store.
+    /// pass. Other stores run it immediately before submitting the batch, so a
+    /// caller that needs a single publication point must treat a passed check as
+    /// final (see the INSERT publish gate in `ferrolap-session`). The check must
+    /// not access the metadata store.
     pub async fn commit_checked(
         &self,
         table: TableId,

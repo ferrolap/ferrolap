@@ -87,6 +87,38 @@ async fn start_with_data_dir_creates_lock_and_redb() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn insert_and_select_on_the_persistent_path() {
+    let dir = scratch("insert");
+    let path = write_config(&dir);
+    let server = ferrolap_server::run_with(Some(&path)).unwrap();
+    let session = server.open_embedded_session();
+    for sql in [
+        "CREATE DATABASE InsDb",
+        "USE InsDb",
+        "CREATE TABLE T (Id INT NOT NULL, Note VARCHAR(30))",
+        "INSERT INTO T (Id, Note) VALUES (1, 'a'), (2, 'b')",
+    ] {
+        session.execute_sql(sql).await.unwrap();
+    }
+    let QueryOutput::Rows { mut stream, .. } =
+        session.execute_sql("SELECT COUNT(*) FROM T").await.unwrap()
+    else {
+        panic!("expected rows");
+    };
+    let batch = futures::StreamExt::next(&mut stream)
+        .await
+        .unwrap()
+        .unwrap();
+    let count = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(count, 2);
+}
+
 #[test]
 fn second_start_on_same_data_dir_fails_with_lock_conflict() {
     let dir = scratch("lock");
