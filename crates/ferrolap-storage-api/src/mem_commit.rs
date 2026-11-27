@@ -24,6 +24,68 @@ use crate::{
 pub(super) const MAX_RETRIES: u32 = 10;
 pub(super) const MAX_FILES: u32 = 10_000;
 
+/// Action taken after the current table head is read on a CAS attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AfterHeadRead {
+    /// Continue this attempt with the head that was just read.
+    Proceed,
+    /// The published head moved; re-read it and start a new attempt.
+    Retry,
+}
+
+/// Hooks around object-store commit steps 3–6 (storage design §5.5).
+///
+/// Default implementations succeed. Tests use them for fault injection; a
+/// hook that returns an error aborts the attempt at that point. A failure
+/// after the metadata batch has applied leaves the commit visible.
+#[async_trait]
+pub trait CommitHooks: Send + Sync {
+    /// Called after the new Snapshot object is written.
+    async fn after_snapshot_put(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called immediately before the metadata write batch (the commit point).
+    async fn before_meta_batch(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called after the metadata write batch has applied.
+    async fn after_meta_batch(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called when the table-head Expect conflicts and a retry will follow.
+    async fn on_head_conflict(&self, _retries: u32) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called after a successful commit point and before the outcome is returned.
+    async fn before_publish(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called after the current table head is read, at the start of each CAS attempt.
+    ///
+    /// Implementations may load the published Snapshot and its Manifests and
+    /// abort the attempt if those objects are missing or corrupt. Return
+    /// [`AfterHeadRead::Retry`] to discard this attempt and re-read the head,
+    /// without touching the snapshot that was just found to be historical.
+    async fn after_head_read(&self, _table: TableId, _head: &TableHead) -> Result<AfterHeadRead> {
+        Ok(AfterHeadRead::Proceed)
+    }
+
+    /// Called after a successful commit point, with the published table head
+    /// of this attempt. Used to fill the process snapshot cache (step 6).
+    ///
+    /// Default is a no-op so MemEngine commits do not re-read every Manifest.
+    async fn publish_resolved(&self, _table: TableId, _head: &TableHead) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl CommitHooks for () {}
+
 /// Publishes MemEngine snapshots through conditional metadata batches.
 ///
 /// Share the metadata and object stores with the table handles. With in-memory
@@ -36,6 +98,7 @@ pub(super) const MAX_FILES: u32 = 10_000;
 pub struct MemCommitter<S: MetaStore + ?Sized = dyn MetaStore> {
     meta: Arc<S>,
     store: Arc<dyn ObjectStore>,
+    hooks: Arc<dyn CommitHooks>,
 }
 
 impl<S: MetaStore + ?Sized> Clone for MemCommitter<S> {
@@ -43,6 +106,7 @@ impl<S: MetaStore + ?Sized> Clone for MemCommitter<S> {
         Self {
             meta: self.meta.clone(),
             store: self.store.clone(),
+            hooks: self.hooks.clone(),
         }
     }
 }
@@ -51,7 +115,17 @@ impl MemCommitter {
     /// Uses the same stores as the table handles. Pair MemMetaStore only with
     /// an in-memory object store.
     pub fn new(meta: Arc<dyn MetaStore>, store: Arc<dyn ObjectStore>) -> Self {
-        Self { meta, store }
+        Self {
+            meta,
+            store,
+            hooks: Arc::new(()),
+        }
+    }
+
+    /// Install commit-step hooks used for fault injection and cache publication.
+    pub fn with_hooks(mut self, hooks: Arc<dyn CommitHooks>) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     /// Checks cancellation or the deadline at each attempt's publication point.
@@ -222,7 +296,17 @@ impl<S: MetaStore + ?Sized> Committer for MemCommitter<S> {
 impl MemCommitter<MemMetaStore> {
     /// Uses a process-local metadata store and an in-memory object store.
     pub fn new_in_memory(meta: Arc<MemMetaStore>, store: Arc<dyn ObjectStore>) -> Self {
-        Self { meta, store }
+        Self {
+            meta,
+            store,
+            hooks: Arc::new(()),
+        }
+    }
+
+    /// Install commit-step hooks used for fault injection and cache publication.
+    pub fn with_hooks(mut self, hooks: Arc<dyn CommitHooks>) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     /// Commits through the in-memory metadata batch with a final publication check.
@@ -266,6 +350,10 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
         for retries in 0..=MAX_RETRIES {
             let (raw, head) = read_head(self.meta.as_ref(), table).await?;
             let expect = table_head_expect_from_get(key.clone(), Some(raw));
+            match self.hooks.after_head_read(table, &head).await? {
+                AfterHeadRead::Proceed => {}
+                AfterHeadRead::Retry => continue,
+            }
             if head.data_epoch != pending.expected_data_epoch {
                 return Err(Error::conflict("data_epoch changed since writer bind"));
             }
@@ -386,6 +474,7 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 encode_snapshot(&snapshot)?,
             )
             .await?;
+            self.hooks.after_snapshot_put().await?;
             let new_head = TableHead::new(version, &snapshot_path, epoch);
             let mut ops = vec![
                 MetaOp::Expect {
@@ -398,8 +487,13 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 },
             ];
             ops.extend(extras.iter().cloned());
+            self.hooks.before_meta_batch().await?;
             match publish(ops).await? {
                 BatchOutcome::Applied { .. } => {
+                    self.hooks.after_meta_batch().await?;
+                    self.hooks.before_publish().await?;
+                    let published = TableHead::new(version, &snapshot_path, epoch);
+                    let _ = self.hooks.publish_resolved(table, &published).await;
                     return Ok(CommitOutcome::Committed(CommitResult {
                         table,
                         version,
@@ -426,7 +520,9 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                         return Err(Error::conflict("data_epoch changed since writer bind"));
                     }
                 }
-                BatchOutcome::Conflict { .. } => {}
+                BatchOutcome::Conflict { .. } => {
+                    self.hooks.on_head_conflict(retries).await?;
+                }
             }
         }
         Err(Error::conflict("table head commit retry limit exceeded").with_retryable(true))

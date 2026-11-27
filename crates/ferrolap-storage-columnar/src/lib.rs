@@ -1,26 +1,35 @@
 //! Columnar table format. Segment files are Parquet v0.
 //!
-//! Design: `docs/design/storage-layer.md` (r3.12) and
-//! `docs/design/phase1-standalone-mvp.md` §5.
+//! Design: `docs/design/storage-layer.md` (r3.15) §3.4, §5.5–§5.6, and §7.
 //!
 //! `point_lookup` is false. Primary-key, unique-key, row, and hybrid writes
-//! return `Unsupported` and are not stored as Duplicate rows.
+//! return `Unsupported` and are not stored as Duplicate rows. Create writes a
+//! Version 0 empty Snapshot with `PutMode::Create` and does not touch MetaStore.
+//! `Engine::open()` is unchanged; callers still publish the head through the catalog.
 
 #![deny(missing_docs)]
 
+mod cache;
+mod commit;
+mod faults;
+mod handle;
+mod objects;
+
 use std::sync::Arc;
 
-use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
-use ferrolap_catalog::{KeysType, TableMeta};
-use ferrolap_common::{Error, Result, TxnId};
+use ferrolap_catalog::{KeysType, MetaStore, TableMeta};
+use ferrolap_common::Result;
 use ferrolap_storage_api::{
-    EngineKind, FormatCaps, PendingCommit, PredicateOps, ResolvedSnapshot, ScanPlan, ScanRequest,
-    SendableBatchStream, TableFormat, TableHandle, TableHead, TableReader, TableWriter,
-    WriteOptions, ensure_phase0_write,
+    EngineKind, FormatCaps, PredicateOps, TableFormat, TableHandle, TableHead,
 };
 use object_store::ObjectStore;
 use parquet::file::properties::WriterProperties;
+
+pub use commit::ColumnarCommitter;
+pub use faults::{FaultInjector, FaultPoint};
+
+use crate::handle::{FormatState, write_initial_snapshot};
 
 const COLUMNAR_KEYS: &[KeysType] = &[KeysType::DupKeys];
 
@@ -29,8 +38,63 @@ pub fn parquet_v0_writer_properties() -> WriterProperties {
     WriterProperties::builder().build()
 }
 
-/// Columnar table format scaffold.
-pub struct ColumnarFormat;
+/// Columnar table format (Parquet segments, Manifest / Snapshot commit, cache).
+#[derive(Clone)]
+pub struct ColumnarFormat {
+    state: Arc<FormatState>,
+}
+
+impl Default for ColumnarFormat {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ColumnarFormat {
+    /// Create a format with an empty snapshot cache of 1024 entries and no MetaStore.
+    ///
+    /// Writers and the committer require [`Self::with_meta`].
+    pub fn new() -> Self {
+        Self::with_cache_entries(1024)
+    }
+
+    /// Create a format with a snapshot cache of the given entry count.
+    pub fn with_cache_entries(cache_entries: usize) -> Self {
+        Self {
+            state: FormatState::new(None, cache_entries),
+        }
+    }
+
+    /// Attach the MetaStore used to read table heads when opening writers and committing.
+    pub fn with_meta(self, meta: Arc<dyn MetaStore>) -> Self {
+        self.state.set_meta(meta);
+        self
+    }
+
+    /// Shared fault injector for write/commit steps 1–6.
+    pub fn faults(&self) -> FaultInjector {
+        self.state.faults.clone()
+    }
+
+    /// Build a committer that shares this format's MetaStore, cache, locks, and faults.
+    pub fn committer(&self, store: Arc<dyn ObjectStore>) -> Result<ColumnarCommitter> {
+        let meta = self.state.meta().ok_or_else(|| {
+            ferrolap_common::Error::internal("ColumnarFormat committer requires a MetaStore")
+        })?;
+        Ok(ColumnarCommitter::new(meta, store, Arc::clone(&self.state)))
+    }
+
+    /// Install additional commit hooks. Intended for tests that inject a
+    /// competing table-head write during a CAS attempt.
+    pub fn set_commit_overlay(&self, hooks: Arc<dyn ferrolap_storage_api::CommitHooks>) {
+        self.state.set_overlay(hooks);
+    }
+
+    /// Number of resolved Snapshots currently in the cache. Intended for tests.
+    pub fn cache_len(&self) -> usize {
+        self.state.cache.len()
+    }
+}
 
 #[async_trait]
 impl TableFormat for ColumnarFormat {
@@ -48,84 +112,15 @@ impl TableFormat for ColumnarFormat {
     }
 
     fn open(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<Arc<dyn TableHandle>> {
-        drop(store);
-        Ok(Arc::new(ColumnarHandle {
-            table: table.clone(),
-        }))
+        Ok(Arc::new(handle::ColumnarHandle::new(
+            table.clone(),
+            store,
+            Arc::clone(&self.state),
+        )))
     }
 
-    async fn create(&self, _table: &TableMeta, _store: Arc<dyn ObjectStore>) -> Result<TableHead> {
-        Err(Error::unsupported(
-            "columnar table creation is not implemented in the phase-0 scaffold",
-        ))
-    }
-}
-
-struct ColumnarHandle {
-    table: TableMeta,
-}
-
-#[async_trait]
-impl TableHandle for ColumnarHandle {
-    async fn load_snapshot(&self, _head: &TableHead) -> Result<Arc<ResolvedSnapshot>> {
-        Err(Error::unsupported(
-            "columnar snapshot loading is not implemented in the phase-0 scaffold",
-        ))
-    }
-
-    fn reader(&self, _snapshot: Arc<ResolvedSnapshot>) -> Result<Box<dyn TableReader>> {
-        Ok(Box::new(ColumnarReader))
-    }
-
-    async fn writer(&self, txn: TxnId, opts: WriteOptions) -> Result<Box<dyn TableWriter>> {
-        ensure_phase0_write(&self.table)?;
-        Ok(Box::new(ColumnarWriter { txn, opts }))
-    }
-}
-
-struct ColumnarReader;
-
-impl TableReader for ColumnarReader {
-    fn plan(&self, req: &ScanRequest) -> Result<ScanPlan> {
-        Ok(ScanPlan {
-            file_groups: Vec::new(),
-            pushdown: vec![ferrolap_storage_api::PushdownKind::Unsupported; req.predicates.len()],
-            pruning: ferrolap_storage_api::PruningMetrics::default(),
-            statistics: ferrolap_storage_api::TableScanStats::default(),
-            output_order: None,
-            agg_result: None,
-        })
-    }
-
-    fn scan(&self, _req: ScanRequest) -> Result<SendableBatchStream> {
-        Err(Error::unsupported(
-            "columnar scan is not implemented in the phase-0 scaffold",
-        ))
-    }
-}
-
-struct ColumnarWriter {
-    txn: TxnId,
-    opts: WriteOptions,
-}
-
-#[async_trait]
-impl TableWriter for ColumnarWriter {
-    async fn write(&mut self, batch: RecordBatch) -> Result<()> {
-        let _ = (self.txn, &self.opts, batch);
-        Err(Error::unsupported(
-            "columnar persistence is not implemented in the phase-0 scaffold",
-        ))
-    }
-
-    async fn finish(self: Box<Self>) -> Result<PendingCommit> {
-        Err(Error::unsupported(
-            "columnar persistence is not implemented in the phase-0 scaffold",
-        ))
-    }
-
-    async fn abort(self: Box<Self>) -> Result<()> {
-        Ok(())
+    async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead> {
+        write_initial_snapshot(table, store.as_ref()).await
     }
 }
 
@@ -133,8 +128,10 @@ impl TableWriter for ColumnarWriter {
 mod tests {
     use super::*;
     use ferrolap_catalog::{ColumnMeta, Orientation};
-    use ferrolap_common::{ColumnId, DbId, ErrorKind, TableId};
+    use ferrolap_common::{ColumnId, DbId, ErrorKind, TableId, TxnId};
+    use ferrolap_storage_api::{TableHandle, WriteOptions, WriteSource};
     use ferrolap_types::LogicalType;
+    use object_store::ObjectStoreExt;
 
     fn table(keys: KeysType, orientation: Orientation) -> TableMeta {
         let mut table = TableMeta::duplicate_column(
@@ -156,36 +153,56 @@ mod tests {
 
     #[test]
     fn columnar_point_lookup_capability_is_false() {
-        let format = ColumnarFormat;
+        let format = ColumnarFormat::new();
         assert_eq!(format.kind(), EngineKind::Column);
         assert!(!format.capabilities().point_lookup);
         let _ = parquet_v0_writer_properties();
     }
 
     #[tokio::test]
-    async fn columnar_create_is_unsupported() {
+    async fn columnar_create_writes_version_zero_snapshot() {
         let store = Arc::new(object_store::memory::InMemory::new());
         let table = table(KeysType::DupKeys, Orientation::Column);
-        let error = ColumnarFormat.create(&table, store).await.unwrap_err();
-        assert_eq!(error.kind(), &ErrorKind::Unsupported);
+        let head = ColumnarFormat::new()
+            .create(&table, store.clone())
+            .await
+            .unwrap();
+        assert_eq!(head.version, ferrolap_storage_api::Version(0));
+        assert_eq!(head.data_epoch, 0);
+        assert!(
+            head.snapshot_path
+                .starts_with("db_8/tbl_1/snapshot/00000000000000000000_")
+        );
+        let bytes = store
+            .get(&object_store::path::Path::from(head.snapshot_path.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let snapshot = ferrolap_storage_api::decode_snapshot(&head.snapshot_path, &bytes).unwrap();
+        assert_eq!(snapshot.version, ferrolap_storage_api::Version(0));
+        assert!(snapshot.manifests.is_empty());
+        assert_eq!(snapshot.operation, ferrolap_storage_api::SnapshotOp::Create);
     }
 
     #[tokio::test]
     async fn pk_and_hybrid_writes_fail_before_duplicate_persistence() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let format = ColumnarFormat;
+        let format = ColumnarFormat::new();
         let pk = format
             .open(
                 &table(KeysType::PrimaryKeys, Orientation::Column),
                 Arc::clone(&store),
             )
             .unwrap();
+        let pk: &dyn TableHandle = pk.as_ref();
         let err = match pk
             .writer(
                 TxnId(1),
                 WriteOptions {
                     expected_schema_version: 0,
-                    source: ferrolap_storage_api::WriteSource::Insert,
+                    source: WriteSource::Insert,
                     memory_quota: None,
                     deadline: None,
                 },
@@ -207,7 +224,7 @@ mod tests {
                 TxnId(1),
                 WriteOptions {
                     expected_schema_version: 0,
-                    source: ferrolap_storage_api::WriteSource::StreamLoad,
+                    source: WriteSource::StreamLoad,
                     memory_quota: None,
                     deadline: None,
                 },

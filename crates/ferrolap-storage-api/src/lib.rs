@@ -42,7 +42,7 @@ pub use commit::{
     CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, PendingCommit,
     RejectingCommitter, SnapshotDiff, WriteOptions, WriteSource, WriteStats,
 };
-pub use create::{check_create_age, initial_head_extras, prefix_from_snapshot_path};
+pub use create::{check_create_age, initial_head_extras, prefix_from_snapshot_path, snapshot_path};
 pub use ddl::{DdlExecutor, DdlOutcome};
 pub use ferrolap_common::Version;
 pub use file_codec::{decode_manifest, decode_snapshot, encode_manifest, encode_snapshot};
@@ -59,7 +59,7 @@ pub use manifest::{
     TableHead, TableSummary, new_file_id,
 };
 pub use mem::MemEngine;
-pub use mem_commit::MemCommitter;
+pub use mem_commit::{AfterHeadRead, CommitHooks, MemCommitter};
 pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write};
 pub use predicate::{
     AggPushdown, AggPushdownResult, BucketId, BucketSet, CmpOp, FileColumnStats, PlannedFile,
