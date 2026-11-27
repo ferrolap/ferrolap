@@ -102,6 +102,33 @@ fn empty_root_password_off_loopback_refuses_startup() {
 }
 
 #[test]
+fn grace_period_not_above_timeout_ceiling_refuses_startup() {
+    // Test plan I-15 / Q-T12, third case: process-level refusal before LOCK.
+    let dir = scratch("grace");
+    let path = dir.0.join("grace.toml");
+    fs::write(
+        &path,
+        "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"data\"\norphan_grace_period = \"35m\"\ntxn_timeout = \"30m\"\ngc_clock_skew_margin = \"5m\"\n",
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .current_dir(&dir.0)
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("refusing to start"), "{stderr}");
+    assert!(stderr.contains("orphan_grace_period"), "{stderr}");
+    assert!(
+        !dir.0.join("data").exists(),
+        "refused startup must not create the data directory"
+    );
+}
+
+#[test]
 fn missing_root_off_loopback_refuses_startup() {
     let dir = scratch("missing-root");
     let path = dir.0.join("wide.toml");

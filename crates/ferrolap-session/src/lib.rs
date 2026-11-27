@@ -39,8 +39,8 @@ use ferrolap_storage_api::{
 };
 use object_store::{ObjectStore, memory::InMemory};
 use sqlparser::ast::{
-    DescribeAlias, KillType, ObjectName, SetExpr, ShowCreateObject, ShowStatementOptions,
-    Statement, Use,
+    BeginTransactionKind, DescribeAlias, KillType, ObjectName, SetExpr, ShowCreateObject,
+    ShowStatementOptions, Statement, Use,
 };
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -512,6 +512,36 @@ impl EmbeddedSession<'_> {
         let statement = match statement {
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::ShowProcessList { .. } => return self.engine.processlist(),
+                // MVP §6.7: transaction statements are accepted, but every
+                // statement still commits on its own; ROLLBACK undoes nothing.
+                Statement::StartTransaction {
+                    modes,
+                    transaction:
+                        None | Some(BeginTransactionKind::Transaction | BeginTransactionKind::Work),
+                    modifier: None,
+                    statements,
+                    exception: None,
+                    has_end_keyword: false,
+                    ..
+                } if modes.is_empty() && statements.is_empty() => return Ok(command_complete()),
+                Statement::Commit {
+                    chain: false,
+                    end: false,
+                    modifier: None,
+                }
+                | Statement::Rollback {
+                    chain: false,
+                    savepoint: None,
+                } => return Ok(command_complete()),
+                Statement::StartTransaction { .. }
+                | Statement::Commit { .. }
+                | Statement::Rollback { .. }
+                | Statement::Savepoint { .. }
+                | Statement::ReleaseSavepoint { .. } => {
+                    return Err(Error::unsupported(
+                        "only plain BEGIN / START TRANSACTION / COMMIT / ROLLBACK are accepted in phase 0, and each statement commits independently",
+                    ));
+                }
                 Statement::Kill {
                     modifier: None | Some(KillType::Query),
                     id,
