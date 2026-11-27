@@ -16,7 +16,7 @@ use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -54,8 +54,14 @@ pub fn set_write_in_flight_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
 }
 
 /// Single-node metadata store backed by a redb file.
+///
+/// [`RedbMetaStore::close`] fences the store: it waits for operations already
+/// running on blocking threads, then closes the database file. Later
+/// operations return [`MetaError::Unavailable`]. Handles held by tasks that
+/// outlive their server therefore cannot write after its data directory lock
+/// is released.
 pub struct RedbMetaStore {
-    db: Arc<redb::Database>,
+    db: Arc<RwLock<Option<redb::Database>>>,
     watches: Arc<Watches>,
 }
 
@@ -68,9 +74,24 @@ impl RedbMetaStore {
         KvEngine::initialize(&db)?;
         let (_, revision) = begin_read(&db, ReadOptions::default())?;
         Ok(Self {
-            db: Arc::new(db),
+            db: Arc::new(RwLock::new(Some(db))),
             watches: Arc::new(Watches::new(revision)),
         })
+    }
+
+    /// Wait for running operations, then close the database file.
+    ///
+    /// Blocks the calling thread until operations that already hold the fence
+    /// finish; they run on blocking threads and do not need the caller's
+    /// runtime. Every later operation returns [`MetaError::Unavailable`].
+    /// Idempotent.
+    pub fn close(&self) {
+        let database = self
+            .db
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(database);
     }
 
     fn open_database(path: &Path) -> Result<Database, DatabaseError> {
@@ -99,9 +120,16 @@ impl RedbMetaStore {
         operation: impl FnOnce(&redb::Database) -> MetaResult<T> + Send + 'static,
     ) -> MetaResult<T> {
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || operation(&db))
-            .await
-            .map_err(|err| MetaError::Internal(format!("spawn_blocking: {err}")))?
+        tokio::task::spawn_blocking(move || {
+            // Hold the fence for the whole operation so `close` waits for it.
+            let guard = db.read().unwrap_or_else(PoisonError::into_inner);
+            match guard.as_ref() {
+                Some(db) => operation(db),
+                None => Err(MetaError::Unavailable),
+            }
+        })
+        .await
+        .map_err(|err| MetaError::Internal(format!("spawn_blocking: {err}")))?
     }
 
     async fn write<T: Send + 'static>(
@@ -246,5 +274,37 @@ mod tests {
             .await
             .expect("get of a missing key must succeed");
         assert_eq!(missing, None);
+    }
+
+    #[tokio::test]
+    async fn close_refuses_later_operations_and_frees_the_file() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ferrolap-redb-close-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let dir = ScratchDir(path);
+        let file = dir.0.join("meta.redb");
+        let store = RedbMetaStore::open(&file).unwrap();
+        store.next_id(IdSequence::Txn, 1).await.unwrap();
+        store.close();
+        store.close();
+        assert!(matches!(
+            store.get(b"k", ReadOptions::default()).await,
+            Err(MetaError::Unavailable)
+        ));
+        assert!(matches!(
+            store.next_id(IdSequence::Txn, 1).await,
+            Err(MetaError::Unavailable)
+        ));
+        // The closed store no longer holds redb's file lock, while the old
+        // handle is still alive.
+        let reopened = RedbMetaStore::open(&file).unwrap();
+        assert_eq!(reopened.next_id(IdSequence::Txn, 1).await.unwrap(), 2..3);
+        drop(store);
     }
 }

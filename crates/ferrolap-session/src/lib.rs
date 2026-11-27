@@ -46,6 +46,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+mod background;
 mod cleanup;
 mod insert;
 
@@ -80,11 +81,14 @@ pub struct Engine {
     query_timeout: Duration,
     memory_limit_percent: u8,
     cleanup: cleanup::Cleanup,
+    background: background::Background,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Finish queued transaction cleanup before the metadata store goes away.
+        // Stop background tasks, then finish queued transaction cleanup before
+        // the metadata store goes away.
+        self.background.shut_down();
         self.cleanup.drain();
     }
 }
@@ -210,7 +214,16 @@ impl Engine {
             query_timeout: parse_duration(&config.query.query_timeout)?,
             memory_limit_percent,
             cleanup: cleanup::Cleanup::default(),
+            background: background::Background::default(),
         })
+    }
+
+    /// The metadata store this engine reads and writes.
+    ///
+    /// Hidden from the product API; tests use it to inspect persisted state.
+    #[doc(hidden)]
+    pub fn metadata_store(&self) -> Arc<dyn MetaStore> {
+        self.metadata.clone()
     }
 
     /// Recover interrupted transactions and database drops before serving requests.
