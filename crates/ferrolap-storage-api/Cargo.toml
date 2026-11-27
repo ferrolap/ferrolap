@@ -16,7 +16,10 @@ arrow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
-ferrolap-catalog = { workspace = true }
+# Library code (MemCommitter / MemEngine) needs MemMetaStore; the default
+# backend is memory. Enable the feature here, not only in dev-dependencies,
+# so standalone `-p` builds work without feature unification from tests.
+ferrolap-catalog = { workspace = true, features = ["mem-store"] }
 ferrolap-common = { workspace = true }
 futures = { workspace = true }
 object_store = { workspace = true, features = ["fs"] }
@@ -27,7 +30,6 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
-ferrolap-catalog = { workspace = true, features = ["mem-store"] }
 ferrolap-types = { workspace = true }
 futures = { workspace = true }
 object_store = { workspace = true, features = ["fs"] }
