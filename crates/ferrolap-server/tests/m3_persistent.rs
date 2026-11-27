@@ -18,7 +18,8 @@ use ferrolap_catalog::{
 use ferrolap_common::{ColumnId, Config, DbId, ErrorKind, parse_duration};
 use ferrolap_meta_local::RedbMetaStore;
 use ferrolap_storage_api::conformance::DuplicateSuite;
-use ferrolap_storage_api::{MemCommitter, MemEngine, TableFormat, initial_head_extras};
+use ferrolap_storage_api::{TableFormat, initial_head_extras};
+use ferrolap_storage_columnar::ColumnarFormat;
 use ferrolap_types::LogicalType;
 use object_store::memory::InMemory;
 
@@ -134,8 +135,9 @@ async fn suite() -> (ScratchDir, DuplicateSuite) {
             comment: None,
         }],
     );
-    let engine = MemEngine::column(store.clone(), meta.clone());
-    let head = engine.create(&table, store.clone()).await.unwrap();
+    // 定案第 4 条：注入对象存储的测试使用生产列存格式。
+    let format = ColumnarFormat::new().with_meta(meta.clone());
+    let head = format.create(&table, store.clone()).await.unwrap();
     catalog
         .create_table(
             db,
@@ -144,8 +146,8 @@ async fn suite() -> (ScratchDir, DuplicateSuite) {
         )
         .await
         .unwrap();
-    let committer = Arc::new(MemCommitter::new(meta.clone(), store.clone()));
-    let handle = engine.open(&table, store).unwrap();
+    let committer = Arc::new(format.committer(store.clone()).unwrap());
+    let handle = format.open(&table, store).unwrap();
     let suite = DuplicateSuite::new(
         table.id,
         table.schema_version,

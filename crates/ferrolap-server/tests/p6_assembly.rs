@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::array::Array;
-use ferrolap_catalog::{BeginTxn, MetaTxnManager, TxnKind, TxnManager, TxnOwner, TxnState};
+use ferrolap_catalog::{
+    BeginTxn, MetaError, MetaKey, MetaOp, MetaStore, MetaTxnManager, TxnKind, TxnManager, TxnOwner,
+    TxnState,
+};
 use ferrolap_common::{Config, DbId, ErrorKind, TableId};
 use ferrolap_meta_local::RedbMetaStore;
 use ferrolap_protocol::{Credential, QueryBackend, QueryOutput};
@@ -140,6 +143,27 @@ fn drop_without_close_keeps_the_data_dir_lock() {
     drop(server);
     let err = ferrolap_server::run_with(Some(&path)).unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::Conflict);
+}
+
+#[tokio::test]
+async fn drop_without_close_rejects_new_metadata_writes() {
+    let dir = scratch("drop-rejects-writes");
+    let path = write_config(&dir);
+    let server = ferrolap_server::run_with(Some(&path)).unwrap();
+    let old = server.metadata_store();
+    drop(server);
+    let err = ferrolap_server::run_with(Some(&path)).unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Conflict);
+    let result = old
+        .write_batch(vec![MetaOp::Put {
+            key: MetaKey::new("zz/after-drop"),
+            value: "late".into(),
+        }])
+        .await;
+    assert!(
+        matches!(result, Err(MetaError::Unavailable)),
+        "Drop fallback must refuse new writes, got {result:?}"
+    );
 }
 
 #[test]

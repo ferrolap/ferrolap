@@ -86,10 +86,10 @@ impl DurableLocalFileSystem {
     /// 等待在途操作结束后，拒绝后续操作。
     ///
     /// 阻塞当前线程，直到在途 I/O 结束，包括已取消请求留下的工作。关闭只等待
-    /// 已开始的分片操作；闲置的分片句柄不占用栅栏。`close` 不会终止闲置上传：
-    /// 由谁 abort、暂存文件何时清理，仍待决。等待在本线程上进行，不依赖调用方
-    /// 运行时。后续操作（包括对闲置句柄调用 `complete`）会返回通用对象存储错误，
-    /// 且不得发布新文件。可重复调用。
+    /// 已开始的分片操作；闲置的分片句柄不占用栅栏，`close` 不等待它们结束，
+    /// 也不对目录做 `#<n>` 清扫。终止责任在句柄所有者于结束时 abort 或 Drop。
+    /// 等待在本线程上进行，不依赖调用方运行时。后续操作（包括对闲置句柄调用
+    /// `complete` / `put_part`）必须失败，且不得把暂存发布为正式对象。可重复调用。
     pub fn close(&self) {
         self.fence.close();
     }
@@ -115,6 +115,10 @@ impl DurableLocalFileSystem {
 impl crate::ObjectStoreClose for DurableLocalFileSystem {
     fn close(&self) {
         DurableLocalFileSystem::close(self);
+    }
+
+    fn reject_new(&self) {
+        self.fence.reject_new();
     }
 }
 
@@ -275,10 +279,12 @@ impl ObjectStore for DurableLocalFileSystem {
         options: CopyOptions,
     ) -> ObjResult<()> {
         let inner = self.inner.clone();
+        let root = self.root.clone();
         let from = from.clone();
         let to = to.clone();
         block_on_guarded(&self.fence, move || async move {
-            inner.copy_opts(&from, &to, options).await
+            inner.copy_opts(&from, &to, options).await?;
+            persist_copied_or_renamed(&inner, &from, &to, &root, false)
         })
         .await
     }
@@ -290,13 +296,41 @@ impl ObjectStore for DurableLocalFileSystem {
         options: RenameOptions,
     ) -> ObjResult<()> {
         let inner = self.inner.clone();
+        let root = self.root.clone();
         let from = from.clone();
         let to = to.clone();
         block_on_guarded(&self.fence, move || async move {
-            inner.rename_opts(&from, &to, options).await
+            inner.rename_opts(&from, &to, options).await?;
+            persist_copied_or_renamed(&inner, &from, &to, &root, true)
         })
         .await
     }
+}
+
+/// 复制或改名完成后，把目标文件和相关目录项刷盘，与 `durable_put` 对齐。
+/// `renamed` 为真且源、目标不在同一目录时，还要同步源目录。
+fn persist_copied_or_renamed(
+    inner: &LocalFileSystem,
+    from: &StorePath,
+    to: &StorePath,
+    root: &Path,
+    renamed: bool,
+) -> ObjResult<()> {
+    let dest = inner.path_to_filesystem(to)?;
+    if dest.is_file() {
+        let file = std::fs::File::open(&dest).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+    }
+    fsync_ancestors_through(dest.parent().unwrap_or_else(|| Path::new(".")), root)?;
+    if renamed {
+        let src = inner.path_to_filesystem(from)?;
+        let src_parent = src.parent().unwrap_or_else(|| Path::new("."));
+        let dest_parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        if src_parent != dest_parent {
+            fsync_ancestors_through(src_parent, root)?;
+        }
+    }
+    Ok(())
 }
 
 fn io_error(err: io::Error) -> ObjError {
@@ -788,7 +822,8 @@ impl MultipartUpload for DurableUpload {
 
 impl Drop for DurableUpload {
     fn drop(&mut self) {
-        // 闲置句柄不占用栅栏；暂存文件何时清理仍待决，这里只做尽力删除。
+        // 闲置句柄不占用栅栏。Drop 只尽力删除本句柄未发布的暂存，不得发布，
+        // 也不得删除其它上传的文件。进程崩溃或泄漏留下的 `#<n>` 由 §5.7 GC 清理。
         let src = self
             .src
             .lock()

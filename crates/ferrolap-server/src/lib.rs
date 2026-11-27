@@ -38,19 +38,25 @@ use object_store::ObjectStore;
 
 /// 已组装的引擎及其数据目录锁，须经 [`Server::close`] 显式关闭。
 ///
-/// 显式关闭顺序（架构师 M4 Q7 定案第 1 条）：
-/// 1. 停止接受新连接（若已挂上协议监听）；
-/// 2. 经 `CancellationToken` 取消在途会话，并逐个 `close_session`（同 M5 Q12）；
+/// 显式关闭顺序（架构师 M4 Q7 定案第 1 条，2026-11-28 按方案 C 补定）：
+/// 1. 发出停止接受信号，并 join 监听专用运行时（取消在途连接，等待连接
+///    任务与协议侧 `close_session` 退出）；
+/// 2. 经 `CancellationToken` 取消剩余会话，并逐个 `close_session`（同 M5 Q12）；
 /// 3. 关闭引擎：取消并 join 全部后台任务（begin、publish、cleanup，以及后续的
 ///    GC、Manifest 合并、快照过期）；
 /// 4. 调用对象存储的 `close()`（幂等，完成 flush / fsync 并等待在途写入）；
 /// 5. 关闭 MetaStore 栅栏；
 /// 6. 最后释放 `LOCK`。
 ///
-/// [`Drop`] 只做兜底：取消在途会话、不产生新写入，但不做阻塞 I/O，也不在
-/// 显式 `close` 之前释放 `LOCK`。未调用 `close` 就析构时，目录锁会保持到
-/// 进程退出，以便调用方在同一进程内再次打开同一 `data_dir` 之前必须先
-/// [`Server::close`]。
+/// 协议监听由本结构持有，须跑在独立于调用方的专用运行时上。禁止在监听
+/// 专用线程上调用同步 [`Self::close`]。本骨架尚未接入该运行时：`close`
+/// 目前只发出停止接受的信号；在汇合落地前，不得把长期监听接到
+/// `ferrolapd` 的关闭路径。
+///
+/// [`Drop`] 只做兜底：只发停止信号，不 join，取消在途会话、拒绝新写入，
+/// 但不做阻塞 I/O，也不在显式 `close` 之前释放 `LOCK`。未调用 `close`
+/// 就析构时，目录锁会保持到进程退出，以便调用方在同一进程内再次打开
+/// 同一 `data_dir` 之前必须先 [`Server::close`]。
 pub struct Server {
     engine: Option<Box<Engine>>,
     metadata: Mutex<Option<Arc<RedbMetaStore>>>,
@@ -149,9 +155,9 @@ impl Server {
             return;
         }
         if let Some(mysql) = take_mutex(&self.mysql) {
-            // 同步 close 只发出停止接受的信号，不等待监听任务汇合，以免与
-            // 监听所在运行时互相等待。会话取消由下面的 close_all_sessions
-            // 负责。是否改为异步 close 或给监听单独运行时，需架构师决定。
+            // 契约（方案 C）：这里应发出停止接受信号并 join 监听专用运行时。
+            // 本骨架尚未接入该运行时，目前只发出停止信号；在汇合落地前，
+            // 不得把长期监听接到 ferrolapd 的关闭路径。
             drop(mysql);
         }
         self.engine
@@ -169,8 +175,11 @@ impl Server {
         self.close.finish();
     }
 
-    /// 把已经在听的协议前端交给本服务器；[`Self::close`] 时先发出停止接受的信号。
-    /// 关闭开始后再次调用会被忽略，传入的监听器会收到停止信号。
+    /// 把已经在听的协议前端交给本服务器。
+    ///
+    /// 契约：监听须跑在独立于调用方的专用运行时上；[`Self::close`] 第一步
+    /// 发出停止接受信号并 join 该运行时。本骨架尚未接入专用运行时，关闭时
+    /// 只发出停止信号。关闭开始后再次调用会被忽略，传入的监听器会收到停止信号。
     pub fn attach_mysql(&self, server: MysqlServer) {
         let _gate = self
             .close
@@ -203,13 +212,28 @@ impl Drop for Server {
             CloseState::Open => {}
         }
         // 兜底：先非阻塞地封住新的后台任务与清理提交，再取消在途会话，
-        // 避免 abort 被送进仍在运行的清理线程而产生新的元数据写入。
-        // 不做阻塞 I/O，不释放 LOCK。
+        // 并拒绝对象存储与元数据上的新操作。不做阻塞 I/O，不释放 LOCK。
         if let Some(engine) = self.engine.as_ref() {
             engine.fence_background_work();
             engine.close_all_sessions();
         }
         drop(take_mutex(&self.mysql));
+        if let Some(close) = self
+            .store_close
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            close.reject_new();
+        }
+        if let Some(metadata) = self
+            .metadata
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            metadata.reject_new();
+        }
         if let Some(lock) = take_mutex(&self.data_dir_lock) {
             std::mem::forget(lock);
         }

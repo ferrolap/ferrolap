@@ -27,11 +27,22 @@ use object_store::{
 pub trait ObjectStoreClose: Send + Sync {
     /// 等待在途操作结束后拒绝后续操作。可重复调用。
     fn close(&self);
+
+    /// 非阻塞：拒绝后续新操作，不等待在途操作。
+    ///
+    /// `Server` 的 Drop 兜底用它封住新写入，显式 [`Self::close`] 再等待在途
+    /// 操作并完成 flush / fsync。默认转调 [`Self::close`] 的实现必须覆盖本
+    /// 方法，以免兜底路径做阻塞 I/O。
+    fn reject_new(&self);
 }
 
 impl<T: ObjectStoreClose + ?Sized> ObjectStoreClose for Arc<T> {
     fn close(&self) {
         (**self).close();
+    }
+
+    fn reject_new(&self) {
+        (**self).reject_new();
     }
 }
 
@@ -41,6 +52,8 @@ pub struct NoopStoreClose;
 
 impl ObjectStoreClose for NoopStoreClose {
     fn close(&self) {}
+
+    fn reject_new(&self) {}
 }
 
 /// 给任意 [`ObjectStore`] 加上与本地后端同类的关闭栅栏。
@@ -48,7 +61,8 @@ impl ObjectStoreClose for NoopStoreClose {
 /// 读写与已开始的分片操作都在独立线程上跑到结束：调用方取消请求后，底层
 /// 操作和栅栏占用仍会保留到完成，`close` 会等到这些在途操作结束。列表和
 /// 读取响应体由持有占用的工作端增量交付，关闭可以打断交付。闲置的分片
-/// 上传不占用栅栏；由谁终止闲置上传，待决。
+/// 上传不占用栅栏；终止责任在句柄所有者于结束时 abort 或 Drop，`close()`
+/// 不等待闲置句柄。
 #[derive(Clone)]
 pub struct FencedObjectStore {
     inner: Arc<dyn ObjectStore>,
@@ -122,6 +136,10 @@ impl ObjectStoreClose for FencedObjectStore {
     fn close(&self) {
         self.fence.close();
     }
+
+    fn reject_new(&self) {
+        self.fence.reject_new();
+    }
 }
 
 impl fmt::Display for FencedObjectStore {
@@ -179,7 +197,7 @@ impl ObjectStore for FencedObjectStore {
                     Ok(upload) => {
                         if tx.send(Ok(upload)).is_err() {
                             // 调用方已取消，底层上传句柄随未取走的发送被丢弃。
-                            // 闲置上传由谁 abort，待决。
+                            // 闲置句柄不占用栅栏；终止由所有者 abort 或 Drop。
                         }
                     }
                     Err(err) => {
@@ -697,7 +715,8 @@ impl CloseFence {
         })
     }
 
-    pub(crate) fn close(&self) {
+    /// 非阻塞：拒绝后续新操作，不等待在途操作。给 `Server` Drop 兜底用。
+    pub(crate) fn reject_new(&self) {
         let waiters = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.closed = true;
@@ -706,6 +725,10 @@ impl CloseFence {
         for (_, waker) in waiters {
             waker.wake();
         }
+    }
+
+    pub(crate) fn close(&self) {
+        self.reject_new();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while state.in_flight > 0 {
             state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);

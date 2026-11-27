@@ -981,9 +981,9 @@ dir = "./log"
 
 依赖关系：M0 → M1 → M2 → {M3 → M4} 与 {M5} 并行 → M6（依赖 M4）→ M7（依赖 M5）→ M8。按 2~3 名全职 Rust 工程师估算，约需 12~16 周。
 
-#### M4 关闭顺序、写入参数与默认后端（2026-11-27 定案）
+#### M4 关闭顺序、写入参数与默认后端（2026-11-27 定案；关闭路径于 2026-11-28 按方案 C 补定）
 
-- `Server::close` 必须作为显式步骤加入关闭流程，不能留给 Drop。顺序：停止接受连接；经 `CancellationToken` 取消进行中的会话，并逐个 `close_session`（同 M5 Q12）；关闭引擎，取消并 join 全部后台任务（begin、publish、cleanup、GC、Manifest 合并、快照过期）；调用对象存储的 `close()` 完成 flush 或 fsync；关闭 MetaStore 栅栏；最后释放 LOCK。`close()` 必须幂等。当前实现里，同步 `close` 对已挂上的协议监听只发出停止接受的信号，不等待监听任务汇合，以免与监听运行时互相等待；随后立即取消会话。是否改为可等待的异步关闭或给监听单独运行时，待决。#51 的 Drop 路径只是兜底：不做阻塞 IO，不在 close 之前释放 LOCK，不产生新写入。LOCK 释放后对象存储里不再出现新文件。
+- 协议监听由 Server 持有，跑在独立于调用方的专用运行时上（与引擎后台任务相同，不是阶段 3 弹性）。同步 `Server::close()` 必须作为显式步骤加入关闭流程，不能留给 Drop。第一步发出停止接受的信号，并 join 该运行时（取消在途连接、等待连接任务与协议侧 `close_session` 退出），然后再取消剩余会话并对每个会话调用 `close_session`（幂等，同 M5 Q12）、关闭引擎（取消并 join 全部后台任务：begin、publish、cleanup、GC、Manifest 合并、快照过期）、调用对象存储的 `close()` 完成 flush 或 fsync、关闭 MetaStore 栅栏、最后释放 LOCK。`close()` 必须幂等。#51 的 Drop 路径只是兜底：只发停止信号，不 join，不释放 LOCK，不做阻塞 I/O，也不产生新写入。在此汇合落地前，不得把长期监听接到 `ferrolapd` 的关闭路径。须有回归：附接监听且存在在途语句时，同步 `close` 在调用方 current-thread runtime 上也能结束，且 LOCK 释放后对象存储不再出现新文件。禁止在监听专用线程上调用同步 `close`。
 - 列存写入参数本阶段不开放用户配置。放进内部的 `ColumnarWriteOptions` 结构体，带默认值，测试通过 builder 注入，不新增 `[storage]` 配置项。实际使用的值记录在段 footer 里；读取端只依赖文件里记录的值。
 - `backend=s3` 启动失败，进程以非零码退出，报错信息为「s3 backend unsupported in current phase」（DEP-06 Unsupported）。未知的 backend 值返回 `InvalidArgument`。以前会静默回退到 memory，见[已知差异](../reference/compatibility-differences.md)。
 - 注入对象存储的测试一律使用生产列存格式。旧的「注入对象存储但仍走 memory 表格式」入口已删除，`Engine::open()` 与不带配置文件的启动仍是 memory 路径。

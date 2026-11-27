@@ -31,10 +31,11 @@ load_error_log_retention = "3d"
 
 [storage]
 data_dir = "./data"
-backend = "local"              # local | memory
+backend = "local"              # 显式选择 local；当前阶段默认 memory，见 #18
 format = "columnar"
-write_buffer_size = "256MB"
-max_files_per_table = 10000
+# 本阶段不开放下面两项用户配置，默认值在内部 ColumnarWriteOptions 中：
+# write_buffer_size = "256MB"
+# max_files_per_table = 10000
 commit_max_retries = 10
 snapshot_retention = "24h"
 orphan_grace_period = "1h"

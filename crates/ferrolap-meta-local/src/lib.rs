@@ -16,6 +16,7 @@ use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -63,6 +64,9 @@ pub fn set_write_in_flight_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
 pub struct RedbMetaStore {
     db: Arc<RwLock<Option<redb::Database>>>,
     watches: Arc<Watches>,
+    /// 拒绝新操作的非阻塞标志。`reject_new` 只置位；`close` 置位后再等待
+    /// 在途操作并释放文件。
+    closed: Arc<AtomicBool>,
 }
 
 impl RedbMetaStore {
@@ -76,7 +80,16 @@ impl RedbMetaStore {
         Ok(Self {
             db: Arc::new(RwLock::new(Some(db))),
             watches: Arc::new(Watches::new(revision)),
+            closed: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// 非阻塞：拒绝后续新操作，不等待在途操作，也不关闭数据库文件。
+    ///
+    /// 给 `Server` Drop 兜底用，避免在显式 `close` 之前产生新写入。
+    /// 在途操作仍可完成。可重复调用。
+    pub fn reject_new(&self) {
+        self.closed.store(true, Ordering::SeqCst);
     }
 
     /// Wait for running operations, then close the database file.
@@ -87,6 +100,7 @@ impl RedbMetaStore {
     /// Idempotent. Must not be called from the write-in-flight hook, which
     /// runs while the fence is held.
     pub fn close(&self) {
+        self.reject_new();
         let mut guard = self.db.write().unwrap_or_else(PoisonError::into_inner);
         // Destroy the database under the write lock, so a concurrent `close`
         // returns only after redb has released the file.
@@ -120,9 +134,16 @@ impl RedbMetaStore {
         operation: impl FnOnce(&redb::Database) -> MetaResult<T> + Send + 'static,
     ) -> MetaResult<T> {
         let db = Arc::clone(&self.db);
+        let closed = Arc::clone(&self.closed);
         tokio::task::spawn_blocking(move || {
             // Hold the fence for the whole operation so `close` waits for it.
+            if closed.load(Ordering::Acquire) {
+                return Err(MetaError::Unavailable);
+            }
             let guard = db.read().unwrap_or_else(PoisonError::into_inner);
+            if closed.load(Ordering::Acquire) {
+                return Err(MetaError::Unavailable);
+            }
             match guard.as_ref() {
                 Some(db) => operation(db),
                 None => Err(MetaError::Unavailable),
@@ -306,5 +327,36 @@ mod tests {
         let reopened = RedbMetaStore::open(&file).unwrap();
         assert_eq!(reopened.next_id(IdSequence::Txn, 1).await.unwrap(), 2..3);
         drop(store);
+    }
+
+    #[tokio::test]
+    async fn reject_new_refuses_writes_without_releasing_the_file() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ferrolap-redb-reject-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let dir = ScratchDir(path);
+        let file = dir.0.join("meta.redb");
+        let store = RedbMetaStore::open(&file).unwrap();
+        store.next_id(IdSequence::Txn, 1).await.unwrap();
+        store.reject_new();
+        store.reject_new();
+        assert!(matches!(
+            store.get(b"k", ReadOptions::default()).await,
+            Err(MetaError::Unavailable)
+        ));
+        assert!(matches!(
+            store.next_id(IdSequence::Txn, 1).await,
+            Err(MetaError::Unavailable)
+        ));
+        // reject_new 不关闭文件；显式 close 之后才能按关闭语义重开。
+        store.close();
+        let reopened = RedbMetaStore::open(&file).unwrap();
+        assert_eq!(reopened.next_id(IdSequence::Txn, 1).await.unwrap(), 2..3);
     }
 }

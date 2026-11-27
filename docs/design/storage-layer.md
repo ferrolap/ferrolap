@@ -1,7 +1,7 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.17（架构师已确认），回写 M4 Q6b 评审遗留两项定案：对象不可变与按路径做缓存键、C5 单侧裁剪。
-> **日期**：2026-11-27
+> **状态**：草案 r3.18（架构师已确认），回写 M4 Q7 定案及 2026-11-28 关闭路径补定（方案 C）。
+> **日期**：2026-11-28
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
 >
@@ -37,11 +37,12 @@
 
 ## 0. 修订说明
 
-### r3.17 → r3.18（2026-11-27，架构师对 M4 Q7 待决问题的定案，北京时间约 21:24）
+### r3.17 → r3.18（2026-11-27，架构师对 M4 Q7 待决问题的定案，北京时间约 21:24；2026-11-28 按方案 C 补定关闭路径）
 
 - §4.2：当前阶段默认后端标为「当前阶段默认 memory，见 #18」，保留对象存储优先的原则；`Engine::open()` 仍为 memory。
 - §6.2：列存写入参数收入内部 `ColumnarWriteOptions`（带默认值，测试用 builder 注入），本阶段不开放 `[storage]` 配置项；实际使用的值写入段 footer（`ferrolap.write.*`），读取端只依赖文件里记录的值。
-- §7.3：`Server::close` 按显式顺序关闭（停接受连接 → 取消并 `close_session` → 引擎取消并 join 后台任务 → 对象存储 `close()`（幂等）→ MetaStore 栅栏 → 释放 LOCK）。#51 的 Drop 路径只做兜底：不做阻塞 I/O，不在 close 之前释放 LOCK，不产生新写入。
+- §7.3：同步 `Server::close()` 采用方案 C：协议监听由 Server 持有，跑在独立于调用方的专用运行时上（与引擎后台任务相同，不是阶段 3 弹性）。第一步发出停止接受的信号并 join 该运行时（取消在途连接、等待连接任务与协议侧 `close_session` 退出），然后再取消剩余会话、关闭引擎、关闭对象存储、关闭 MetaStore 栅栏、释放 LOCK。`close()` 必须幂等。#51 的 Drop 路径只做兜底：只发停止信号，不 join，不释放 LOCK，不做阻塞 I/O，也不产生新写入。在汇合落地前，不得把长期监听接到 `ferrolapd` 的关闭路径。禁止在监听专用线程上调用同步 `close`。
+- §7.3：闲置的对象存储 multipart 句柄不占用关闭栅栏；`close()` 不等待、不依赖它们结束。句柄所有者在请求或会话结束时 abort 或 Drop。关闭后对闲置句柄调用 `complete` / `put_part` 必须失败，且不得把暂存 rename / hard_link 为正式对象。未发布的 `#<n>` 暂存在 abort、失败的 complete 以及句柄 Drop 时尽力删除；`close()` 不对目录做 `#<n>` 清扫。进程崩溃或句柄泄漏留下的 `#<n>`，由 §5.7 GC 在超过 `orphan_grace_period` 且通过进行中事务保护后清理（M4 Q8）。LOCK 释放后，迟到的 Drop 只可以删除该句柄自己未发布的暂存，不得发布，不得删除其它上传的文件。
 - `backend=s3` 启动失败、进程非零退出，文案为 `s3 backend unsupported in current phase`；未知 backend 返回 `InvalidArgument`。以前会静默回退到 memory，记入已知差异文档。
 
 ### r3.16 → r3.17（2026-11-27，架构师对 M4 Q6b 评审遗留两项的定案，北京时间 20:16）
@@ -1219,7 +1220,9 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 `/metrics` 是 `ferrolap-http` 路由挂载后才有的能力；当前 `ferrolapd` 入口只做组装，不启动 HTTP 服务。
 
-关闭顺序（架构师 M4 Q7 定案第 1 条）：`Server::close` 是显式步骤，依次为：停止接受新连接；经 `CancellationToken` 取消在途会话并逐个 `close_session`（同 M5 Q12）；关闭引擎，取消并 join 全部后台任务（begin、publish、cleanup、GC、Manifest 合并、快照过期）；调用对象存储的 `close()` 完成 flush / fsync（必须幂等）；关闭 MetaStore 栅栏；最后释放 `LOCK`。当前实现里，同步 `Server::close` 对已挂上的协议监听只发出停止接受的信号，不等待监听任务汇合，以免与监听运行时互相等待；随后立即取消会话。是否改为可等待的异步关闭或给监听单独运行时，待决。#51 的 Drop 路径只是兜底：不做阻塞 I/O，不在 `close` 之前释放 `LOCK`，不产生新写入。`LOCK` 释放后对象存储上不再出现新文件（由关闭栅栏保证）。被取消但已完成的写入若未被任何 Snapshot 引用，留待后续 GC 清理。
+关闭顺序（架构师 M4 Q7 定案第 1 条，2026-11-28 按方案 C 补定）：协议监听由 Server 持有，跑在独立于调用方的专用运行时上（与引擎后台任务相同，不是阶段 3 弹性）。同步 `Server::close()` 是显式步骤，第一步发出停止接受的信号，并 join 该运行时（取消在途连接、等待连接任务与协议侧 `close_session` 退出），然后再取消剩余会话并对每个会话调用 `close_session`（幂等，同 M5 Q12）；关闭引擎，取消并 join 全部后台任务（begin、publish、cleanup、GC、Manifest 合并、快照过期）；调用对象存储的 `close()` 完成 flush / fsync（必须幂等）；关闭 MetaStore 栅栏；最后释放 `LOCK`。`close()` 必须幂等。#51 的 Drop 路径只是兜底：只发停止信号，不 join，不释放 `LOCK`，不做阻塞 I/O，也不产生新写入。在此汇合落地前，不得把长期监听接到 `ferrolapd` 的关闭路径。须有回归：附接监听且存在在途语句时，同步 `close` 在调用方 current-thread runtime 上也能结束，且 `LOCK` 释放后对象存储不再出现新文件。禁止在监听专用线程上调用同步 `close`。被取消但已完成的写入若未被任何 Snapshot 引用，留待后续 GC 清理。
+
+闲置的对象存储 multipart 句柄（已创建、尚未 `complete` / `abort`、且当前没有已准入栅栏的在途 I/O；不是 tablet / fragment / segment）不占用关闭栅栏；`close()` 不等待、不依赖它们结束。句柄所有者在请求或会话结束时 abort 或 Drop。关闭后对闲置句柄调用 `complete` / `put_part` 必须失败，且不得把暂存 rename / hard_link 为正式对象。未发布的 `#<n>` 暂存在 abort、失败的 complete 以及句柄 Drop 时尽力删除；`close()` 不对目录做 `#<n>` 清扫。进程崩溃或句柄泄漏留下的 `#<n>`，由 §5.7 GC 在超过 `orphan_grace_period` 且通过进行中事务保护后清理（M4 Q8）。LOCK 释放后，迟到的 Drop 只可以删除该句柄自己未发布的暂存，不得发布，不得删除其它上传的文件。列存生产路径目前走 `put_opts(..., PutMode::Create)`，不走 multipart，但合约与本地实现仍覆盖 multipart。
 
 ## 8. 索引与统计
 
