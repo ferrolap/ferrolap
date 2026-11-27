@@ -19,7 +19,7 @@ use ferrolap_catalog::{
     ReadOptions, TableMeta, TxnKind, TxnManager, TxnOwner, TxnState, database_key,
     database_name_key, encode_database_meta, table_head_key,
 };
-use ferrolap_common::{ColumnId, DbId, Error, Result, TableId};
+use ferrolap_common::{ColumnId, DbId, Error, Result, TableId, TxnId};
 use ferrolap_meta_local::RedbMetaStore;
 use ferrolap_types::LogicalType;
 
@@ -140,6 +140,221 @@ fn manager(store: Arc<RedbMetaStore>, clock: u64) -> MetaTxnManager<RedbMetaStor
     )
 }
 
+fn assert_applied(outcome: ferrolap_catalog::BatchOutcome, what: &str) {
+    assert!(
+        matches!(outcome, ferrolap_catalog::BatchOutcome::Applied { .. }),
+        "{what} must apply, got {outcome:?}"
+    );
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    fn bounded(&mut self, n: u32) -> u32 {
+        (self.next_u64() % u64::from(n.max(1))) as u32
+    }
+}
+
+struct RoundPlan {
+    puts: Vec<(String, String)>,
+    db_name: String,
+    table_name: String,
+    unique_hybrid: bool,
+    label: String,
+}
+
+impl RoundPlan {
+    fn for_round(round: u32) -> Self {
+        let mut rng = Rng(0xC0FF_EE00_D15C_0000 + u64::from(round).wrapping_mul(0x9E37));
+        let n_puts = 4 + rng.bounded(5);
+        let mut puts = Vec::new();
+        for index in 0..n_puts {
+            puts.push((
+                format!("p5/seq/{round}/{index}"),
+                format!("v-{round}-{index}-{}", rng.next_u64()),
+            ));
+        }
+        Self {
+            puts,
+            db_name: format!("Db{round}/{}", rng.bounded(4)),
+            table_name: format!("表/T{round}"),
+            unique_hybrid: rng.bounded(2) == 1,
+            label: format!("lbl-{round}"),
+        }
+    }
+}
+
+struct RoundExpect {
+    plan: RoundPlan,
+    db: DbId,
+    table: TableMeta,
+    committed: TxnId,
+}
+
+async fn write_restart_sequence(store: Arc<RedbMetaStore>, round: u32) -> RoundExpect {
+    let plan = RoundPlan::for_round(round);
+    let mut ops = Vec::new();
+    for (key, value) in &plan.puts {
+        ops.push(MetaOp::Put {
+            key: MetaKey::new(key.clone()),
+            value: Bytes::from(value.clone()),
+        });
+    }
+    assert_applied(store.write_batch(ops).await.expect("seq puts"), "seq puts");
+    let catalog = MetaCatalogStore::new(Arc::clone(&store));
+    let db = catalog.create_database(&plan.db_name).await.unwrap();
+    let table_id = catalog.allocate_table_id().await.unwrap();
+    let mut table = TableMeta::primary_key_row(
+        table_id,
+        db,
+        &plan.table_name,
+        vec![ColumnId(1)],
+        vec![column()],
+    );
+    table.clustering_key = vec![ColumnId(1)];
+    if plan.unique_hybrid {
+        table.keys_type = KeysType::UniqueKeys;
+        table.orientation = Orientation::Hybrid;
+    }
+    catalog
+        .create_table(db, table.clone(), opaque_head(db, table_id))
+        .await
+        .unwrap();
+    let txn = manager(Arc::clone(&store), 1_000 + u64::from(round));
+    let handle = begin(&txn, db, Some(&plan.label)).await;
+    let committed = handle.txn();
+    commit(store.as_ref(), &txn, &handle).await;
+    let _ = store
+        .next_id(IdSequence::Table, 1)
+        .await
+        .expect("seq next_id");
+    RoundExpect {
+        plan,
+        db,
+        table,
+        committed,
+    }
+}
+
+fn write_expect_file(dir: &Path, expect: &RoundExpect) {
+    let mut body = format!(
+        "db {} {}
+table {} {} {}
+txn {}
+label {}
+",
+        expect.db.0,
+        expect.plan.db_name,
+        expect.table.id.0,
+        expect.table.keys_type == KeysType::UniqueKeys,
+        expect.plan.table_name,
+        expect.committed.0,
+        expect.plan.label,
+    );
+    for (key, value) in &expect.plan.puts {
+        body.push_str(&format!(
+            "put {key} {value}
+"
+        ));
+    }
+    let path = dir.join("expect.txt");
+    std::fs::write(&path, &body).expect("expect file");
+    let file = std::fs::File::open(&path).expect("reopen expect");
+    file.sync_all().expect("expect fsync");
+}
+
+fn read_expect_file(dir: &Path) -> (RoundPlan, DbId, TableId, TxnId) {
+    let body = std::fs::read_to_string(dir.join("expect.txt")).expect("read expect");
+    let mut db = None;
+    let mut db_name = None;
+    let mut table = None;
+    let mut unique_hybrid = false;
+    let mut table_name = None;
+    let mut txn = None;
+    let mut label = None;
+    let mut puts = Vec::new();
+    for line in body.lines() {
+        let mut parts = line.splitn(4, ' ');
+        match parts.next() {
+            Some("db") => {
+                db = Some(DbId(parts.next().unwrap().parse().unwrap()));
+                db_name = Some(parts.next().unwrap().to_owned());
+            }
+            Some("table") => {
+                table = Some(TableId(parts.next().unwrap().parse().unwrap()));
+                unique_hybrid = parts.next().unwrap() == "true";
+                table_name = Some(parts.next().unwrap().to_owned());
+            }
+            Some("txn") => txn = Some(TxnId(parts.next().unwrap().parse().unwrap())),
+            Some("label") => label = Some(parts.next().unwrap().to_owned()),
+            Some("put") => {
+                let key = parts.next().unwrap().to_owned();
+                let value = parts.next().unwrap_or("").to_owned();
+                puts.push((key, value));
+            }
+            _ => panic!("bad expect line {line}"),
+        }
+    }
+    (
+        RoundPlan {
+            puts,
+            db_name: db_name.unwrap(),
+            table_name: table_name.unwrap(),
+            unique_hybrid,
+            label: label.unwrap(),
+        },
+        db.unwrap(),
+        table.unwrap(),
+        txn.unwrap(),
+    )
+}
+
+async fn assert_restart_sequence(store: Arc<RedbMetaStore>, dir: &Path) {
+    let (plan, db, table_id, txn_id) = read_expect_file(dir);
+    for (key, value) in &plan.puts {
+        assert_eq!(
+            store.get(key.as_bytes(), READ).await.expect("get put"),
+            Some(Bytes::from(value.clone())),
+            "Applied put {key} must be visible after SIGKILL restart"
+        );
+    }
+    let catalog = MetaCatalogStore::new(Arc::clone(&store));
+    let got_db = catalog.database_by_name(&plan.db_name).await.unwrap();
+    assert_eq!(
+        got_db.map(|meta| meta.id),
+        Some(db),
+        "database {}",
+        plan.db_name
+    );
+    let got = catalog
+        .table_by_name(db, &plan.table_name)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("table {}", plan.table_name));
+    assert_eq!(got.id, table_id);
+    assert_eq!(got.primary_key, vec![ColumnId(1)]);
+    assert_eq!(got.clustering_key, vec![ColumnId(1)]);
+    if plan.unique_hybrid {
+        assert_eq!(got.keys_type, KeysType::UniqueKeys);
+        assert_eq!(got.orientation, Orientation::Hybrid);
+    } else {
+        assert_eq!(got.keys_type, KeysType::PrimaryKeys);
+        assert_eq!(got.orientation, Orientation::Row);
+    }
+    let txn = manager(store, 9_000);
+    let info = txn.get(txn_id).await.unwrap().expect("committed txn");
+    assert_eq!(info.state, TxnState::Visible);
+    assert_eq!(info.label.as_deref(), Some(plan.label.as_str()));
+}
+
 async fn commit(
     store: &RedbMetaStore,
     txn: &MetaTxnManager<RedbMetaStore>,
@@ -172,7 +387,7 @@ async fn mark_prepared(store: &RedbMetaStore, handle: &ferrolap_catalog::TxnHand
     let text = std::str::from_utf8(&raw)
         .unwrap()
         .replace("\"state\":\"PREPARE\"", "\"state\":\"PREPARED\"");
-    store
+    let outcome = store
         .write_batch(vec![
             MetaOp::Put {
                 key: be_key(b"x/txn/", handle.txn().0, None),
@@ -184,6 +399,7 @@ async fn mark_prepared(store: &RedbMetaStore, handle: &ferrolap_catalog::TxnHand
         ])
         .await
         .expect("mark prepared");
+    assert_applied(outcome, "mark prepared");
 }
 
 async fn begin(
@@ -239,6 +455,60 @@ async fn assert_applied_round(store: &RedbMetaStore, round: u32) {
     }
 }
 
+fn pair_ops(index: u32) -> Vec<MetaOp> {
+    vec![
+        MetaOp::Put {
+            key: MetaKey::new(format!("p5/pair/{index}/a")),
+            value: Bytes::from(format!("a{index}")),
+        },
+        MetaOp::Put {
+            key: MetaKey::new(format!("p5/pair/{index}/b")),
+            value: Bytes::from(format!("b{index}")),
+        },
+    ]
+}
+
+fn append_progress(path: &Path, line: &str) {
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("progress log");
+    writeln!(log, "{line}").expect("log write");
+    log.sync_all().expect("log fsync");
+}
+
+struct HelperChild {
+    child: std::process::Child,
+}
+
+impl HelperChild {
+    fn spawn(dir: &Path, mode: &str, extra: &[(&str, String)], stdout: Stdio) -> Self {
+        let child = spawn_helper(dir, mode, extra)
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|err| panic!("spawn {mode}: {err}"));
+        Self { child }
+    }
+
+    fn wait_applied(&mut self) {
+        wait_for_line(&mut self.child, "APPLIED", Duration::from_secs(20));
+    }
+
+    fn kill_and_wait(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for HelperChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn spawn_helper(dir: &Path, mode: &str, extra: &[(&str, String)]) -> Command {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.env("FERROLAP_P5_HELPER", mode)
@@ -282,48 +552,45 @@ fn maybe_run_helper() {
                 .parse()
                 .expect("round");
             runtime.block_on(async {
-                let store = open(&db_path);
-                write_applied_round(&store, round).await;
+                let store = Arc::new(open(&db_path));
+                let expect = write_restart_sequence(Arc::clone(&store), round).await;
+                write_expect_file(&dir, &expect);
+                println!("APPLIED");
+                let _ = std::io::stdout().flush();
+                // Keep the store open until SIGKILL so this is not a clean close.
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
             });
-            println!("APPLIED");
-            let _ = std::io::stdout().flush();
-            loop {
-                std::thread::sleep(Duration::from_secs(60));
-            }
         }
         "atomic-loop" => {
             let log_path = dir.join("progress.log");
+            let armed_path = dir.join("armed");
+            let go_path = dir.join("go");
             runtime.block_on(async {
                 let store = open(&db_path);
-                let mut index = 0u32;
-                loop {
-                    let left = MetaKey::new(format!("p5/pair/{index}/a"));
-                    let right = MetaKey::new(format!("p5/pair/{index}/b"));
-                    let outcome = store
-                        .write_batch(vec![
-                            MetaOp::Put {
-                                key: left,
-                                value: Bytes::from(format!("a{index}")),
-                            },
-                            MetaOp::Put {
-                                key: right,
-                                value: Bytes::from(format!("b{index}")),
-                            },
-                        ])
-                        .await
-                        .expect("pair batch");
+                // Pair 0 is a committed warmup so restart always has a known Applied baseline.
+                let outcome = store.write_batch(pair_ops(0)).await.expect("warmup pair");
+                assert_applied(outcome, "warmup pair 0");
+                append_progress(&log_path, "APPLIED 0");
+                append_progress(&log_path, "BEGIN 1");
+                std::fs::write(&armed_path, b"1").expect("armed");
+                let armed = std::fs::File::open(&armed_path).expect("armed reopen");
+                armed.sync_all().expect("armed fsync");
+                let wait_go = Instant::now();
+                while !go_path.exists() {
                     assert!(
-                        matches!(outcome, ferrolap_catalog::BatchOutcome::Applied { .. }),
-                        "pair {index} must apply, got {outcome:?}"
+                        wait_go.elapsed() < Duration::from_secs(20),
+                        "parent must arm pair 1"
                     );
-                    let mut log = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&log_path)
-                        .expect("progress log");
-                    writeln!(log, "{index}").expect("log write");
-                    log.sync_all().expect("log fsync");
-                    index += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let outcome = store.write_batch(pair_ops(1)).await.expect("armed pair");
+                assert_applied(outcome, "armed pair 1");
+                append_progress(&log_path, "APPLIED 1");
+                // Hold the store open if the parent has not already killed us.
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
                 }
             });
         }
@@ -475,7 +742,7 @@ async fn dropdb_scan_resumes_after_reopen() {
             .await
             .unwrap()
             .unwrap();
-        store
+        let outcome = store
             .write_batch(vec![
                 MetaOp::Expect {
                     key: database_key(db),
@@ -499,6 +766,7 @@ async fn dropdb_scan_resumes_after_reopen() {
             ])
             .await
             .unwrap();
+        assert_applied(outcome, "interrupted dropdb fixture");
         assert!(catalog.get_table(table).await.unwrap().is_some());
         drop(catalog);
         drop(store);
@@ -553,21 +821,17 @@ fn run_applied_kill_rounds(rounds: u32, tag: &str) {
     maybe_run_helper();
     for round in 0..rounds {
         let dir = ScratchDir::new(&format!("{tag}-{round}"));
-        let mut child = spawn_helper(
+        let mut child = HelperChild::spawn(
             dir.path(),
             "applied-hold",
             &[("FERROLAP_P5_ROUND", round.to_string())],
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn applied-hold helper");
-        wait_for_line(&mut child, "APPLIED", Duration::from_secs(20));
-        child.kill().expect("SIGKILL after Applied");
-        let _ = child.wait();
-        let store = open(&dir.db_path());
+            Stdio::piped(),
+        );
+        child.wait_applied();
+        child.kill_and_wait();
+        let store = Arc::new(open(&dir.db_path()));
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(assert_applied_round(&store, round));
+        runtime.block_on(assert_restart_sequence(store, dir.path()));
     }
 }
 
@@ -582,69 +846,76 @@ fn applied_writes_visible_after_kill_1000_rounds() {
     run_applied_kill_rounds(DAILY_ROUNDS, "kill1000");
 }
 
+async fn assert_pair(store: &RedbMetaStore, index: u32, present: Option<bool>, round: u32) {
+    let left = store
+        .get(format!("p5/pair/{index}/a").as_bytes(), READ)
+        .await
+        .unwrap();
+    let right = store
+        .get(format!("p5/pair/{index}/b").as_bytes(), READ)
+        .await
+        .unwrap();
+    let expected = (
+        Bytes::from(format!("a{index}")),
+        Bytes::from(format!("b{index}")),
+    );
+    let got = match (left, right) {
+        (Some(a), Some(b)) => Some((a, b)),
+        (None, None) => None,
+        (left, right) => {
+            panic!("round {round}: pair {index} must be all-or-nothing, got {left:?} / {right:?}")
+        }
+    };
+    if let Some(must_present) = present {
+        if must_present {
+            assert_eq!(got, Some(expected), "round {round}: Applied pair {index}");
+        } else {
+            assert_eq!(got, None, "round {round}: pair {index} must be absent");
+        }
+    } else if let Some((a, b)) = got {
+        assert_eq!((a, b), expected, "round {round}: pair {index} values");
+    }
+}
+
 fn run_mid_write_kill_rounds(rounds: u32) {
     maybe_run_helper();
     for round in 0..rounds {
         let dir = ScratchDir::new(&format!("mid-{round}"));
-        let mut child = spawn_helper(dir.path(), "atomic-loop", &[])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn atomic-loop helper");
-        // Give the helper time to commit at least one batch, then kill mid-loop.
+        let mut child = HelperChild::spawn(dir.path(), "atomic-loop", &[], Stdio::null());
+        let armed_path = dir.path().join("armed");
         let started = Instant::now();
-        let log_path = dir.path().join("progress.log");
-        while started.elapsed() < Duration::from_secs(10) {
-            if std::fs::read_to_string(&log_path)
-                .ok()
-                .is_some_and(|text| !text.is_empty())
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        while !armed_path.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "round {round}: helper must arm pair 1"
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(20));
-        child.kill().expect("SIGKILL during writes");
-        let _ = child.wait();
+        // Release the armed batch, then SIGKILL before or during its return.
+        std::fs::write(dir.path().join("go"), b"1").expect("go");
+        child.kill_and_wait();
 
-        let logged: Vec<u32> = std::fs::read_to_string(&log_path)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| line.parse().expect("index"))
-            .collect();
+        let log = std::fs::read_to_string(dir.path().join("progress.log")).unwrap_or_default();
         assert!(
-            !logged.is_empty(),
-            "round {round}: helper must log at least one Applied pair before kill"
+            log.contains("APPLIED 0"),
+            "round {round}: warmup pair must be logged as Applied"
+        );
+        assert!(
+            log.contains("BEGIN 1"),
+            "round {round}: pair 1 must have started before kill"
         );
         let store = open(&dir.db_path());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            for index in &logged {
-                let left = store
-                    .get(format!("p5/pair/{index}/a").as_bytes(), READ)
-                    .await
-                    .unwrap();
-                let right = store
-                    .get(format!("p5/pair/{index}/b").as_bytes(), READ)
-                    .await
-                    .unwrap();
-                assert_eq!(left, Some(Bytes::from(format!("a{index}"))));
-                assert_eq!(right, Some(Bytes::from(format!("b{index}"))));
+            assert_pair(&store, 0, Some(true), round).await;
+            // If APPLIED 1 made the log, the write returned and both keys must match.
+            // If not, the in-flight pair is still all-or-nothing with those values.
+            if log.contains("APPLIED 1") {
+                assert_pair(&store, 1, Some(true), round).await;
+            } else {
+                assert_pair(&store, 1, None, round).await;
             }
-            let next = logged.iter().copied().max().unwrap() + 1;
-            let left = store
-                .get(format!("p5/pair/{next}/a").as_bytes(), READ)
-                .await
-                .unwrap();
-            let right = store
-                .get(format!("p5/pair/{next}/b").as_bytes(), READ)
-                .await
-                .unwrap();
-            assert_eq!(
-                left.is_some(),
-                right.is_some(),
-                "round {round}: in-flight pair {next} must be all-or-nothing, got {left:?} / {right:?}"
-            );
+            assert_pair(&store, 2, Some(false), round).await;
         });
     }
 }
@@ -688,6 +959,20 @@ async fn truncated_or_corrupt_redb_refuses_to_start() {
     assert!(
         garbage_again.is_err(),
         "a refused open must not silently rebuild the corrupt file"
+    );
+
+    std::fs::write(dir.db_path(), &original).expect("restore before zero truncate");
+    std::fs::write(dir.db_path(), b"").expect("truncate to zero");
+    let empty = RedbMetaStore::open(dir.db_path());
+    assert!(
+        empty.is_err(),
+        "a pre-existing redb truncated to 0 bytes must refuse to open, got {:?}",
+        empty.err()
+    );
+    let empty_again = RedbMetaStore::open(dir.db_path());
+    assert!(
+        empty_again.is_err(),
+        "a refused open must not silently rebuild a zero-length existing file"
     );
 
     // Restore a valid file to prove the API still opens good data afterwards.
