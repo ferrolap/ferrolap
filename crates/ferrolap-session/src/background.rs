@@ -233,6 +233,16 @@ mod tests {
 
     use super::*;
 
+    struct ReleaseOnSend(Option<std::sync::mpsc::Sender<()>>);
+
+    impl Drop for ReleaseOnSend {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
     /// Shutdown waits for a blocking operation already running and drops a
     /// pending task, even when called inside a current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
@@ -296,6 +306,7 @@ mod tests {
         let (first_tx, first_rx) = std::sync::mpsc::channel();
         let (second_tx, second_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
+            let _release = ReleaseOnSend(Some(go_tx));
             scope.spawn(|| {
                 background.shut_down();
                 let _ = first_tx.send(());
@@ -304,21 +315,23 @@ mod tests {
                 background.shut_down();
                 let _ = second_tx.send(());
             });
-            assert!(
-                first_rx.recv_timeout(Duration::from_millis(150)).is_err(),
-                "first shut_down must wait until running work is released"
-            );
-            assert!(
-                second_rx.recv_timeout(Duration::from_millis(150)).is_err(),
-                "second shut_down must wait until running work is released"
-            );
-            go_tx.send(()).unwrap();
+            let first_still_waiting = first_rx.recv_timeout(Duration::from_millis(150)).is_err();
+            let second_still_waiting = second_rx.recv_timeout(Duration::from_millis(150)).is_err();
+            drop(_release);
             first_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("first shut_down returns after the work finishes");
             second_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("second shut_down returns after the work finishes");
+            assert!(
+                first_still_waiting,
+                "first shut_down must wait until running work is released"
+            );
+            assert!(
+                second_still_waiting,
+                "second shut_down must wait until running work is released"
+            );
         });
         assert!(
             finished.load(Ordering::SeqCst),

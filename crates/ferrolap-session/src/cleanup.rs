@@ -264,6 +264,17 @@ fn run_jobs(receiver: mpsc::Receiver<Message>, drop_pending: Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ReleaseOnSend(Option<std::sync::mpsc::Sender<()>>);
+
+    impl Drop for ReleaseOnSend {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
@@ -290,11 +301,24 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("first cleanup job started");
         std::thread::scope(|scope| {
+            let _release = ReleaseOnSend(Some(go_tx));
             scope.spawn(|| cleanup.drain());
-            // 给 drain 一点时间取得排空权并开始汇合。
-            std::thread::sleep(Duration::from_millis(50));
+            let started = std::time::Instant::now();
+            loop {
+                if matches!(
+                    *cleanup.state.lock().unwrap(),
+                    State::Stopping { thread: None, .. }
+                ) {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "drain did not take ownership of the cleanup thread"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
             cleanup.close_nowait();
-            let _ = go_tx.send(());
+            drop(_release);
         });
         assert!(
             second.load(Ordering::SeqCst),
