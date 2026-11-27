@@ -143,3 +143,71 @@ async fn result_columns_follow_output_expressions() {
     }
     engine.close_session(session).await;
 }
+
+#[tokio::test]
+async fn view_columns_keep_only_labels_of_plain_column_references() {
+    let (engine, session) = setup().await;
+    for sql in [
+        "CREATE VIEW plain AS SELECT k, j, c, v FROM t",
+        // DataFusion forwards the source metadata through these CASTs; the
+        // view's output must still be typed from the expressions.
+        "CREATE VIEW exprs (kb, js, uv) AS \
+         SELECT CAST(k AS BIGINT), CAST(j AS VARCHAR), UPPER(v) FROM t",
+        "CREATE VIEW exprs2 AS SELECT CAST(j AS VARCHAR) AS js, CAST(k AS BIGINT) AS kb, \
+         CAST(v AS VARCHAR(10)) AS cv FROM t",
+        "CREATE VIEW mixed AS SELECT v AS y FROM t UNION ALL SELECT c FROM t",
+        "CREATE VIEW nested AS SELECT j AS jj, v AS vv, k FROM plain WHERE k > 0",
+    ] {
+        engine.execute(&session, sql).await.unwrap();
+    }
+    use LogicalType::{BigInt, Char, Int, Json, String, Varchar};
+    let varchar = Varchar { chars: 10 };
+    let cases = [
+        (
+            "SELECT * FROM plain",
+            vec![Int, Json, Char { chars: 4 }, varchar.clone()],
+            vec![(3, 11), (245, 65535), (253, 16), (253, 40)],
+            2,
+        ),
+        (
+            "SELECT kb, js, uv FROM exprs",
+            vec![BigInt, String, String],
+            vec![(8, 20), (253, 65535), (253, 65535)],
+            2,
+        ),
+        (
+            "SELECT js, kb, cv FROM exprs2",
+            vec![String, BigInt, String],
+            vec![(253, 65535), (8, 20), (253, 65535)],
+            2,
+        ),
+        ("SELECT y FROM mixed", vec![String], vec![(253, 65535)], 4),
+        (
+            "SELECT n.jj, n.vv AS w FROM nested AS n ORDER BY n.k",
+            vec![Json, varchar.clone()],
+            vec![(245, 65535), (253, 40)],
+            2,
+        ),
+        // A view column wrapped in an expression in the outer query is re-typed too.
+        (
+            "SELECT CAST(jj AS VARCHAR) AS s FROM nested",
+            vec![String],
+            vec![(253, 65535)],
+            2,
+        ),
+        (
+            "SELECT jj FROM nested UNION ALL SELECT j FROM plain",
+            vec![Json],
+            vec![(245, 65535)],
+            4,
+        ),
+    ];
+    for (sql, want_logical, want_codes, want_rows) in cases {
+        let (logical, columns, rows) = encode(&engine, &session, sql).await;
+        let want_logical: Vec<_> = want_logical.into_iter().map(Some).collect();
+        assert_eq!(logical, want_logical, "{sql}");
+        assert_eq!(codes(&columns), want_codes, "{sql}");
+        assert_eq!(rows, want_rows, "{sql}");
+    }
+    engine.close_session(session).await;
+}

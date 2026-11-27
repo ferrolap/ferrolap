@@ -6,8 +6,16 @@
 //! output column is a plain column reference (optionally aliased) that traces
 //! back to a table scan through row-preserving operators. Every other column
 //! gets a type derived from its Arrow output type.
+//!
+//! Views: the SQL planner inlines a `ViewTable`'s plan as a `SubqueryAlias`,
+//! so view columns are judged by the view's own output expressions. A
+//! `TableScan` over a `ViewTable` (not produced by the pinned planner) is
+//! handled the same way by walking the view plan.
+
+use std::any::Any;
 
 use datafusion::common::JoinType;
+use datafusion::datasource::{ViewTable, source_as_provider};
 use datafusion::logical_expr::{Distinct, Expr, LogicalPlan};
 use ferrolap_types::LOGICAL_TYPE_METADATA_KEY;
 
@@ -15,7 +23,21 @@ use ferrolap_types::LOGICAL_TYPE_METADATA_KEY;
 pub(crate) fn declared_columns(plan: &LogicalPlan) -> Vec<bool> {
     let width = plan.schema().fields().len();
     let flags = match plan {
-        LogicalPlan::TableScan(_) => vec![true; width],
+        LogicalPlan::TableScan(scan) => {
+            let view = source_as_provider(&scan.source).ok().and_then(|provider| {
+                (provider.as_ref() as &dyn Any)
+                    .downcast_ref::<ViewTable>()
+                    .map(|view| declared_columns(view.logical_plan()))
+            });
+            match (view, &scan.projection) {
+                (None, _) => vec![true; width],
+                (Some(flags), None) => flags,
+                (Some(flags), Some(projection)) => projection
+                    .iter()
+                    .map(|&index| flags.get(index).copied().unwrap_or(false))
+                    .collect(),
+            }
+        }
         LogicalPlan::Projection(projection) => {
             let input = declared_columns(&projection.input);
             projection
@@ -102,5 +124,40 @@ fn column_flag(expr: &Expr, input: &LogicalPlan, flags: &[bool]) -> bool {
             .and_then(|index| flags.get(index).copied())
             .unwrap_or(false),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::{ViewTable, provider_as_source};
+    use datafusion::logical_expr::{LogicalPlanBuilder, cast, col, table_scan};
+
+    use super::declared_columns;
+
+    #[test]
+    fn view_table_scan_uses_the_view_output_expressions() {
+        let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
+        let view_plan = table_scan(Some("t"), &schema, None)
+            .unwrap()
+            .project(vec![col("k"), cast(col("k"), DataType::Int64).alias("kb")])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(declared_columns(&view_plan), [true, false]);
+        let view = provider_as_source(Arc::new(ViewTable::new(view_plan, None)));
+
+        let scan = LogicalPlanBuilder::scan("v", Arc::clone(&view), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(declared_columns(&scan), [true, false]);
+        let projected = LogicalPlanBuilder::scan("v", view, Some(vec![1]))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(declared_columns(&projected), [false]);
     }
 }
