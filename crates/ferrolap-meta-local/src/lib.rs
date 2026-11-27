@@ -12,6 +12,8 @@ mod watch;
 pub use kv_engine::KvEngine;
 pub use lock::{DataDirLock, DataDirLockError};
 
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,7 +28,8 @@ use ferrolap_catalog::{
 };
 
 use kv_engine::{begin_read, begin_write};
-use redb::WriteTransaction;
+use redb::backends::FileBackend;
+use redb::{Database, DatabaseError, StorageError, WriteTransaction};
 use watch::Watches;
 
 /// Durability of a redb metadata commit.
@@ -41,15 +44,36 @@ pub struct RedbMetaStore {
 impl RedbMetaStore {
     /// Open or create a redb database at the given file path.
     pub fn open(path: impl AsRef<Path>) -> MetaResult<Self> {
-        let db = redb::Database::create(path.as_ref()).map_err(|err| {
-            MetaError::Internal(format!("open redb {}: {err}", path.as_ref().display()))
-        })?;
+        let path = path.as_ref();
+        let db = Self::open_database(path)
+            .map_err(|err| MetaError::Internal(format!("open redb {}: {err}", path.display())))?;
         KvEngine::initialize(&db)?;
         let (_, revision) = begin_read(&db, ReadOptions::default())?;
         Ok(Self {
             db: Arc::new(db),
             watches: Arc::new(Watches::new(revision)),
         })
+    }
+
+    fn open_database(path: &Path) -> Result<Database, DatabaseError> {
+        match Database::open(path) {
+            Err(DatabaseError::Storage(StorageError::Io(err)))
+                if err.kind() == ErrorKind::NotFound => {}
+            result => return result,
+        }
+
+        // Initialize only a file created exclusively by this call.
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => return Database::open(path),
+            Err(err) => return Err(err.into()),
+        };
+        Database::builder().create_with_backend(FileBackend::new(file)?)
     }
 
     async fn blocking<T: Send + 'static>(
