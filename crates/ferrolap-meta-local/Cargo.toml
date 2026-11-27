@@ -15,5 +15,8 @@ ferrolap-catalog = { workspace = true }
 redb = { workspace = true }
 tokio = { workspace = true }
 
+[dev-dependencies]
+ferrolap-catalog = { workspace = true, features = ["conformance"] }
+
 [lints]
 workspace = true
