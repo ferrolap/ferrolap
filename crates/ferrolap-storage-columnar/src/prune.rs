@@ -54,6 +54,27 @@ pub(crate) fn plan_scan(
     bound: &ResolvedSnapshot,
     req: &ScanRequest,
 ) -> Result<PlannedScan> {
+    plan_scan_inner(table, bound, req, true)
+}
+
+/// 只做多级裁剪，返回保留的文件（读取顺序），不构造文件分组。
+///
+/// 逐文件读取路径用它：段格式与对象路径在读到该文件时才校验，
+/// `LIMIT` 提前满足时不会因后面的文件报错。
+pub(crate) fn pruned_files(
+    table: &TableMeta,
+    bound: &ResolvedSnapshot,
+    req: &ScanRequest,
+) -> Result<Vec<DataFileEntry>> {
+    Ok(plan_scan_inner(table, bound, req, false)?.files)
+}
+
+fn plan_scan_inner(
+    table: &TableMeta,
+    bound: &ResolvedSnapshot,
+    req: &ScanRequest,
+    build_groups: bool,
+) -> Result<PlannedScan> {
     let floats: HashSet<ColumnId> = table
         .columns
         .iter()
@@ -215,7 +236,11 @@ pub(crate) fn plan_scan(
             }
         })
         .collect();
-    let file_groups = group_by_bucket(&kept, req.target_partitions)?;
+    let file_groups = if build_groups {
+        group_by_bucket(&kept, req.target_partitions)?
+    } else {
+        Vec::new()
+    };
     Ok(PlannedScan {
         plan: ScanPlan {
             file_groups,

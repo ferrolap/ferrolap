@@ -1041,3 +1041,48 @@ async fn files_of_another_scheme_version_skip_bucket_pruning() {
     let plan = handle.reader(snapshot).unwrap().plan(&req).unwrap();
     assert_eq!(planned_buckets(&plan), BTreeSet::from([target]));
 }
+
+#[tokio::test]
+async fn per_file_scan_checks_segment_format_lazily() {
+    let harness = four_commit_harness(41).await;
+    let handle = harness.handle();
+    let mut snapshot = (*handle.load_snapshot(&harness.head().await).await.unwrap()).clone();
+    // 读取顺序上的最后一个文件声明为不支持的段格式。
+    snapshot
+        .manifests
+        .last_mut()
+        .unwrap()
+        .files
+        .last_mut()
+        .unwrap()
+        .format = ferrolap_storage_api::SegmentFormatId::NativeV1;
+    let reader = handle.reader(Arc::new(snapshot)).unwrap();
+    let req = |limit| ScanRequest {
+        projection: None,
+        predicates: Vec::new(),
+        limit,
+        buckets: None,
+        target_partitions: 4,
+    };
+    // 计划路径（列存执行）在构造文件分组时拒绝。
+    let err = reader.plan(&req(None)).unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported columnar segment"),
+        "{err}"
+    );
+    // 逐文件读取：LIMIT 在读到坏文件前满足时照常返回。
+    let batches: Vec<RecordBatch> = reader
+        .scan(req(Some(1)))
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(batches.iter().map(RecordBatch::num_rows).sum::<usize>() >= 1);
+    // 没有 LIMIT 时，读到该文件才报错。
+    let stream = reader.scan(req(None)).unwrap();
+    let err = stream.try_collect::<Vec<_>>().await.unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported columnar segment"),
+        "{err}"
+    );
+}
