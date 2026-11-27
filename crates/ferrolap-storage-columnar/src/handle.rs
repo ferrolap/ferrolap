@@ -18,7 +18,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-use crate::ColumnarWriteConfig;
+use crate::ColumnarWriteOptions;
 use crate::budget::TxnShared;
 use crate::faults::FaultInjector;
 use crate::objects::{LoadError, get_object, put_create, read_manifest, read_snapshot};
@@ -44,7 +44,7 @@ pub(crate) struct FormatState {
     pub locks: TableLocks,
     unavailable: Mutex<HashMap<TableId, Unavailable>>,
     overlay: Mutex<Option<Arc<dyn CommitHooks>>>,
-    write_config: Mutex<ColumnarWriteConfig>,
+    write_options: Mutex<ColumnarWriteOptions>,
     txns: Mutex<HashMap<(TableId, TxnId), Arc<TxnShared>>>,
 }
 
@@ -64,7 +64,7 @@ impl FormatState {
             locks: TableLocks::new(),
             unavailable: Mutex::new(HashMap::new()),
             overlay: Mutex::new(None),
-            write_config: Mutex::new(ColumnarWriteConfig::default()),
+            write_options: Mutex::new(ColumnarWriteOptions::default()),
             txns: Mutex::new(HashMap::new()),
         })
     }
@@ -125,16 +125,16 @@ impl FormatState {
             .remove(&(table, txn));
     }
 
-    pub(crate) fn set_write_config(&self, config: ColumnarWriteConfig) {
+    pub(crate) fn set_write_options(&self, config: ColumnarWriteOptions) {
         *self
-            .write_config
+            .write_options
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = config;
     }
 
-    pub(crate) fn write_config(&self) -> ColumnarWriteConfig {
+    pub(crate) fn write_options(&self) -> ColumnarWriteOptions {
         *self
-            .write_config
+            .write_options
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -368,7 +368,7 @@ impl TableHandle for ColumnarHandle {
                 "SchemaChanged: writer schema version differs from the table schema",
             ));
         }
-        let config = self.state.write_config();
+        let config = self.state.write_options();
         // Small-file protection, first of three checks (§6.3 / S7).
         if snapshot.snapshot.summary.num_files >= config.max_files_per_table {
             return Err(Error::new(

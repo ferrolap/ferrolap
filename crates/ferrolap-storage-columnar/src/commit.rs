@@ -95,7 +95,7 @@ impl ColumnarCommitter {
             state: Arc::clone(&state),
             store: Arc::clone(&store),
         });
-        let max_files = state.write_config().max_files_per_table;
+        let max_files = state.write_options().max_files_per_table;
         let inner = MemCommitter::new(meta, store)
             .with_hooks(hooks)
             .with_max_files(max_files);
@@ -221,6 +221,7 @@ impl SnapshotDiff for ColumnarCommitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handle::FormatState;
     use ferrolap_storage_api::WriteStats;
 
     fn pending(txn: u64, op: CommitOp) -> PendingCommit {
@@ -235,37 +236,42 @@ mod tests {
     }
 
     /// TRUNCATE 的 `TxnId` 与并发 INSERT 的事务编号相同时，不能删掉后者的
-    /// 预算；追加提交结束（含 future 在等表锁时被丢弃）时释放自己的预算。
+    /// 预算；追加提交经 `commit` / `commit_with_check` 入口在等表锁时被丢弃
+    /// 也会释放自己的预算。
     #[tokio::test]
     async fn txn_budget_is_released_only_by_its_own_append_commit() {
-        let state = FormatState::new(None, 4);
+        use ferrolap_catalog::{CommitExtras, MemMetaStore};
+        use object_store::memory::InMemory;
+
+        let meta = Arc::new(MemMetaStore::new());
+        let store = Arc::new(InMemory::new());
+        let state = FormatState::new(Some(meta.clone()), 4);
+        let committer = ColumnarCommitter::new(meta, store, Arc::clone(&state));
         let table = TableId(1);
         let budget = state.txn_shared(table, TxnId(7));
+        let extras = CommitExtras {
+            expects: Vec::new(),
+            writes: Vec::new(),
+        };
 
-        drop(TxnRelease::new(
-            &state,
-            table,
-            &pending(7, CommitOp::Truncate),
-        ));
+        let _ = committer
+            .commit(table, pending(7, CommitOp::Truncate), extras.clone())
+            .await;
         assert!(Arc::ptr_eq(&budget, &state.txn_shared(table, TxnId(7))));
 
-        // 表锁被占用时，等锁中的提交 future 被丢弃也要释放预算。
+        // 表锁被占用时，经提交入口进入的 future 被丢弃也要释放预算。
         let lock = state.locks.get(table);
         let held = lock.lock().await;
-        let waiting = async {
-            let _release = TxnRelease::new(
-                &state,
-                table,
-                &pending(
-                    7,
-                    CommitOp::Append {
-                        manifests: Vec::new(),
-                    },
-                ),
-            );
-            let lock = state.locks.get(table);
-            let _guard = lock.lock().await;
-        };
+        let waiting = committer.commit(
+            table,
+            pending(
+                7,
+                CommitOp::Append {
+                    manifests: Vec::new(),
+                },
+            ),
+            extras.clone(),
+        );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), waiting)
                 .await
@@ -273,5 +279,26 @@ mod tests {
         );
         drop(held);
         assert!(!Arc::ptr_eq(&budget, &state.txn_shared(table, TxnId(7))));
+
+        let budget = state.txn_shared(table, TxnId(8));
+        let held = lock.lock().await;
+        let waiting = committer.commit_with_check(
+            table,
+            pending(
+                8,
+                CommitOp::Append {
+                    manifests: Vec::new(),
+                },
+            ),
+            extras,
+            &|| Ok(()),
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), waiting)
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert!(!Arc::ptr_eq(&budget, &state.txn_shared(table, TxnId(8))));
     }
 }

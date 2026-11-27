@@ -21,7 +21,7 @@ use ferrolap_storage_api::{
     decode_table_head, initial_head_extras,
 };
 use ferrolap_storage_columnar::{
-    ColumnarFormat, ColumnarWriteConfig, FaultPoint, SCHEMA_VERSION_KEY, SEGMENT_FORMAT_KEY,
+    ColumnarFormat, ColumnarWriteOptions, FaultPoint, SCHEMA_VERSION_KEY, SEGMENT_FORMAT_KEY,
     SEGMENT_FORMAT_PARQUET_V0, TABLE_ID_KEY,
 };
 use ferrolap_types::{BUCKET_SCHEME_V1, HashInput, LogicalType, bucket_hash};
@@ -152,19 +152,19 @@ struct Harness {
 }
 
 impl Harness {
-    async fn new(table: TableMeta, config: ColumnarWriteConfig) -> Self {
+    async fn new(table: TableMeta, config: ColumnarWriteOptions) -> Self {
         Self::with_store(table, config, Arc::new(InMemory::new())).await
     }
 
     async fn with_store(
         table: TableMeta,
-        config: ColumnarWriteConfig,
+        config: ColumnarWriteOptions,
         store: Arc<dyn ObjectStore>,
     ) -> Self {
         let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
         let format = ColumnarFormat::new()
             .with_meta(Arc::clone(&meta))
-            .with_write_config(config);
+            .with_write_options(config);
         let head = format.create(&table, Arc::clone(&store)).await.unwrap();
         publish_head(meta.as_ref(), table.id, &head).await;
         Self {
@@ -318,7 +318,7 @@ async fn hash_distribution_routes_rows_with_shared_bucket_hash() {
             buckets: 4,
         },
     );
-    let harness = Harness::new(table.clone(), ColumnarWriteConfig::default()).await;
+    let harness = Harness::new(table.clone(), ColumnarWriteOptions::default()).await;
     let keys: Vec<i64> = (0..64).collect();
     let pending = harness
         .write(
@@ -371,7 +371,7 @@ async fn hash_distribution_sends_null_keys_to_one_bucket() {
         columns: vec![ColumnId(1)],
         buckets: 8,
     };
-    let harness = Harness::new(table.clone(), ColumnarWriteConfig::default()).await;
+    let harness = Harness::new(table.clone(), ColumnarWriteOptions::default()).await;
     let batch = RecordBatch::try_new(
         schema_of(&table),
         vec![Arc::new(Int64Array::from(vec![None, Some(3), None, None]))],
@@ -391,7 +391,7 @@ async fn hash_distribution_sends_null_keys_to_one_bucket() {
 #[tokio::test]
 async fn random_distribution_rotates_whole_batches_across_buckets() {
     let table = wide_table(3, BucketScheme::Random { buckets: 3 });
-    let harness = Harness::new(table.clone(), ColumnarWriteConfig::default()).await;
+    let harness = Harness::new(table.clone(), ColumnarWriteOptions::default()).await;
     let batches = (0..6)
         .map(|i| wide_batch(&table, &[i * 10, i * 10 + 1]))
         .collect();
@@ -414,7 +414,7 @@ async fn random_distribution_rotates_whole_batches_across_buckets() {
 async fn segments_are_sorted_and_carry_parquet_v0_settings() {
     let mut table = wide_table(4, BucketScheme::Random { buckets: 1 });
     table.schema_version = 0;
-    let harness = Harness::new(table.clone(), ColumnarWriteConfig::default()).await;
+    let harness = Harness::new(table.clone(), ColumnarWriteOptions::default()).await;
     let pending = harness
         .write(
             1,
@@ -462,6 +462,10 @@ async fn segments_are_sorted_and_carry_parquet_v0_settings() {
     );
     assert_eq!(value(SCHEMA_VERSION_KEY).as_deref(), Some("0"));
     assert_eq!(value(TABLE_ID_KEY).as_deref(), Some("4"));
+    assert_eq!(
+        ColumnarWriteOptions::from_segment_footer(kv).as_ref(),
+        Some(&ColumnarWriteOptions::default())
+    );
     let row_group = metadata.row_group(0);
     let sorting = row_group.sorting_columns().unwrap();
     assert_eq!(sorting.len(), 1);
@@ -484,9 +488,41 @@ async fn segments_are_sorted_and_carry_parquet_v0_settings() {
 }
 
 #[tokio::test]
+async fn reader_uses_write_options_recorded_in_the_segment_footer() {
+    let table = wide_table(41, BucketScheme::Random { buckets: 1 });
+    let options = ColumnarWriteOptions::builder()
+        .write_buffer_size(1)
+        .max_files_per_table(42)
+        .max_row_group_rows(2)
+        .data_page_rows(2)
+        .column_index_truncate(16)
+        .zstd_level(1);
+    let harness = Harness::new(table.clone(), options).await;
+    let pending = harness
+        .write(1, vec![wide_batch(&table, &[3, 1, 2])], None)
+        .await;
+    let manifest = harness.manifest(&pending).await;
+    assert_eq!(manifest.files.len(), 1);
+    let bytes = harness.get(&manifest.files[0].path).await;
+    let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+    let kv = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap();
+    assert_eq!(ColumnarWriteOptions::from_segment_footer(kv), Some(options));
+    assert!(
+        ColumnarWriteOptions::from_segment_footer(&[]).is_none(),
+        "missing footer keys must not fall back to process defaults"
+    );
+    // 读取端按文件自身的 Parquet 元数据解码，不依赖进程内默认写入参数。
+    assert_eq!(file_keys(bytes), vec![1, 2, 3]);
+}
+
+#[tokio::test]
 async fn file_and_manifest_statistics_with_ndv_sketches() {
     let table = wide_table(5, BucketScheme::Random { buckets: 2 });
-    let harness = Harness::new(table.clone(), ColumnarWriteConfig::default()).await;
+    let harness = Harness::new(table.clone(), ColumnarWriteOptions::default()).await;
     let first: Vec<i64> = (1..=100).collect();
     let second: Vec<i64> = (51..=150).collect();
     let pending = harness
@@ -563,7 +599,7 @@ async fn long_strings_are_truncated_with_rounded_up_max() {
         vec![col(1, "s", LogicalType::String, false)],
     );
     table.bucket_scheme = BucketScheme::Random { buckets: 1 };
-    let harness = Harness::new(table.clone(), ColumnarWriteConfig::default()).await;
+    let harness = Harness::new(table.clone(), ColumnarWriteOptions::default()).await;
     let low = format!("{}x", "a".repeat(80));
     let high = format!("{}{}", "b".repeat(63), "雪雪");
     let batch = RecordBatch::try_new(
@@ -591,10 +627,7 @@ async fn long_strings_are_truncated_with_rounded_up_max() {
 #[tokio::test]
 async fn write_buffer_size_flushes_each_bucket_memtable() {
     let table = wide_table(7, BucketScheme::Random { buckets: 1 });
-    let config = ColumnarWriteConfig {
-        write_buffer_size: 1,
-        ..ColumnarWriteConfig::default()
-    };
+    let config = ColumnarWriteOptions::builder().write_buffer_size(1);
     let harness = Harness::new(table.clone(), config).await;
     let pending = harness
         .write(
@@ -619,7 +652,7 @@ async fn write_buffer_size_flushes_each_bucket_memtable() {
 #[tokio::test]
 async fn memory_quota_flushes_early_and_slices_oversized_batches() {
     let table = wide_table(8, BucketScheme::Random { buckets: 1 });
-    let harness = Harness::new(table.clone(), ColumnarWriteConfig::default()).await;
+    let harness = Harness::new(table.clone(), ColumnarWriteOptions::default()).await;
     let keys: Vec<i64> = (0..2000).collect();
     let big = wide_batch(&table, &keys);
     let quota = big.get_array_memory_size() as u64 / 4;
@@ -633,11 +666,10 @@ async fn memory_quota_flushes_early_and_slices_oversized_batches() {
     assert_eq!(harness.scan_keys().await, keys);
 }
 
-fn limit(max_files_per_table: u32) -> ColumnarWriteConfig {
-    ColumnarWriteConfig {
-        write_buffer_size: 1,
-        max_files_per_table,
-    }
+fn limit(max_files_per_table: u32) -> ColumnarWriteOptions {
+    ColumnarWriteOptions::builder()
+        .write_buffer_size(1)
+        .max_files_per_table(max_files_per_table)
 }
 
 #[tokio::test]
@@ -685,7 +717,7 @@ async fn max_files_per_table_is_rechecked_at_commit() {
 #[tokio::test]
 async fn empty_writer_produces_no_manifest() {
     let table = wide_table(12, BucketScheme::Random { buckets: 4 });
-    let harness = Harness::new(table, ColumnarWriteConfig::default()).await;
+    let harness = Harness::new(table, ColumnarWriteOptions::default()).await;
     let handle = harness.handle();
     let writer = handle.writer(TxnId(1), opts(None)).await.unwrap();
     let pending = writer.finish().await.unwrap();
@@ -698,10 +730,7 @@ async fn empty_writer_produces_no_manifest() {
 #[tokio::test]
 async fn failed_early_flush_poisons_the_writer() {
     let table = wide_table(13, BucketScheme::Random { buckets: 1 });
-    let config = ColumnarWriteConfig {
-        write_buffer_size: 1,
-        ..ColumnarWriteConfig::default()
-    };
+    let config = ColumnarWriteOptions::builder().write_buffer_size(1);
     let harness = Harness::new(table.clone(), config).await;
     let handle = harness.handle();
     let mut writer = handle.writer(TxnId(1), opts(None)).await.unwrap();
@@ -752,7 +781,7 @@ async fn writers_of_one_transaction_share_the_file_count() {
 #[tokio::test]
 async fn memory_quota_is_shared_by_writers_of_one_transaction() {
     let table = wide_table(16, BucketScheme::Random { buckets: 1 });
-    let harness = Harness::new(table.clone(), ColumnarWriteConfig::default()).await;
+    let harness = Harness::new(table.clone(), ColumnarWriteOptions::default()).await;
     let keys: Vec<i64> = (0..512).collect();
     let batch = wide_batch(&table, &keys);
     let size = batch.get_array_memory_size() as u64;
@@ -862,10 +891,9 @@ async fn cancelled_write_poisons_the_writer_and_releases_its_budget() {
         inner: InMemory::new(),
         block: std::sync::atomic::AtomicBool::new(false),
     });
-    let config = ColumnarWriteConfig {
-        write_buffer_size: 1,
-        max_files_per_table: 3,
-    };
+    let config = ColumnarWriteOptions::builder()
+        .write_buffer_size(1)
+        .max_files_per_table(3);
     let harness = Harness::with_store(table.clone(), config, store.clone()).await;
     let handle = harness.handle();
     let batch = wide_batch(&table, &[1, 2, 3]);

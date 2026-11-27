@@ -332,6 +332,7 @@ fn kill_and_timeout_on_redb() {
     // Dropping the server drains queued cleanup. Every transaction is final:
     // the two INSERTs stopped before the publish check were aborted by the
     // server itself, not left for startup recovery.
+    server.close();
     drop(server);
     let store: Arc<dyn MetaStore> =
         Arc::new(RedbMetaStore::open(data_dir.join("meta").join("ferrolap.redb")).unwrap());

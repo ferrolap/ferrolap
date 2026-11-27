@@ -37,6 +37,13 @@
 
 ## 0. 修订说明
 
+### r3.17 → r3.18（2026-11-27，架构师对 M4 Q7 待决问题的定案，北京时间约 21:24）
+
+- §4.2：当前阶段默认后端标为「当前阶段默认 memory，见 #18」，保留对象存储优先的原则；`Engine::open()` 仍为 memory。
+- §6.2：列存写入参数收入内部 `ColumnarWriteOptions`（带默认值，测试用 builder 注入），本阶段不开放 `[storage]` 配置项；实际使用的值写入段 footer（`ferrolap.write.*`），读取端只依赖文件里记录的值。
+- §7.3：`Server::close` 按显式顺序关闭（停接受连接 → 取消并 `close_session` → 引擎取消并 join 后台任务 → 对象存储 `close()`（幂等）→ MetaStore 栅栏 → 释放 LOCK）。#51 的 Drop 路径只做兜底：不做阻塞 I/O，不在 close 之前释放 LOCK，不产生新写入。
+- `backend=s3` 启动失败、进程非零退出，文案为 `s3 backend unsupported in current phase`；未知 backend 返回 `InvalidArgument`。以前会静默回退到 memory，记入已知差异文档。
+
 ### r3.16 → r3.17（2026-11-27，架构师对 M4 Q6b 评审遗留两项的定案，北京时间 20:16）
 
 - §7.1（新增）：Parquet 数据文件、Snapshot、Manifest 都不可变，禁止同路径替换；缓存键不加 ETag 或版本号，快照缓存与 Parquet 元数据缓存都按路径做键。写入一律仅创建（`PutMode::Create`），路径带唯一 id 且不复用，GC 只删除；路径已存在时返回 Internal，唯一例外是 S3 条件 PUT 超时或返回 412 时读回整份字节比较，相同才算成功。以后若要原地替换（例如外表直接读用户的桶），届时再加 ETag 或版本号，M4 不做。
@@ -630,9 +637,9 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 
 | 后端 | 实现 | 阶段 0 | 说明 |
 | --- | --- | --- | --- |
-| `local` | `DurableLocalFileSystem`：包装 `object_store::local::LocalFileSystem`（§4.3） | 默认 | root = `<data_dir>/storage`（v3 §5.6） |
-| `memory` | `object_store::memory::InMemory` | 测试 | 存储一致性套件 |
-| `s3` | `object_store::aws::AmazonS3` | 仅 CI 冒烟 | 每日对 MinIO 跑存储一致性套件（Q3 已定） |
+| `local` | `DurableLocalFileSystem`：包装 `object_store::local::LocalFileSystem`（§4.3） | 已实现 | root = `<data_dir>/storage`（v3 §5.6）。对象存储优先的目标后端，须在配置中显式选择 |
+| `memory` | `object_store::memory::InMemory` | 当前阶段默认，见 #18 | 省略 `storage.backend` 时使用；对象随进程消失。`Engine::open()` 也走 memory 路径 |
+| `s3` | 尚未落地 | 启动即拒绝 | 文案为 `s3 backend unsupported in current phase`（DEP-06 Unsupported），进程以非零码退出。以前会静默回退到 memory，见已知差异文档 |
 
 ### 4.3 `LocalFileSystem` 的实际行为（object_store 0.13.2 `src/local.rs`，已核实）
 
@@ -1012,8 +1019,10 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 | Bloom filter | 按表属性 `bloom_filter_columns` 开启（`set_column_bloom_filter_enabled`），默认只对排序键首列开启 | 见 §8.4 |
 | 字典编码 | 字符串列开启 | |
 | 排序声明 | `set_sorting_columns`（Parquet 标准字段） | 供 DataFusion 识别文件内有序 |
-| footer key-value | `ferrolap.segment.format=parquet-v0`、`ferrolap.schema.version`、`ferrolap.table.id` | 格式版本同时写入 Manifest（v3 §5.6） |
+| footer key-value | `ferrolap.segment.format=parquet-v0`、`ferrolap.schema.version`、`ferrolap.table.id`，以及实际使用的写入参数 `ferrolap.write.buffer_size` / `max_files_per_table` / `row_group_rows` / `data_page_rows` / `column_index_truncate` / `compression` | 格式版本同时写入 Manifest（v3 §5.6）。读取端只看文件里记录的值与 Parquet 自身元数据，不回退到进程内默认写入参数来解释已有段 |
 | 字段 field id | 每个 Arrow / Parquet 字段写入 `PARQUET_FIELD_ID_META_KEY`，值 = `ColumnId` | **从 MVP 第一批写入就要打上**（O8）。DataFusion 55.2 默认按列名匹配；查询侧将在 M7 安装按 field id 匹配的 `PhysicalExprAdapterFactory`。不打 id 的旧文件无法在 `RENAME COLUMN` 后按 ID 对齐 |
+
+本阶段这些写入参数放在内部结构体 `ColumnarWriteOptions` 中，带上表默认值；测试通过 builder 注入，不新增 `[storage]` 配置项（架构师 M4 Q7 定案第 2 条）。
 
 ### 6.3 小文件保护
 
@@ -1200,17 +1209,17 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 ### 7.3 列存生产路径（M4 Q7）
 
-`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（默认仍为 `memory`，issue #18）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
+`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（当前阶段默认 memory，见 #18）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
 
 各后端的效果：
 
 - `memory`（默认）：只有元数据（redb）跨重启保留，对象随进程消失，重启后已有表的数据不可读。
 - `local`：对象写入 `<data_dir>/storage`（`DurableLocalFileSystem`），数据跨重启保留。
-- `s3`：启动时返回 `Unsupported`（此前会静默改用内存对象存储）。
+- `s3`：启动失败，进程以非零码退出，报错信息为「s3 backend unsupported in current phase」（此前会静默回退到 memory，见已知差异文档）。
 
 `/metrics` 是 `ferrolap-http` 路由挂载后才有的能力；当前 `ferrolapd` 入口只做组装，不启动 HTTP 服务。
 
-已知限制：`Server` 释放时不调用本地对象存储的 `close()`（属于 #51 的 Drop 路径，本项不改）。被取消的 INSERT 在请求侧写段或 Manifest 时，阻塞线程上的写入可能在 `LOCK` 释放后才完成，留下未被任何 Snapshot 引用的对象（不影响已发布数据；当前生产路径可能积留这些对象，留待后续 GC 清理）。是否把对象存储关闭栅栏接入 `Server` 的释放顺序需架构师决定。
+关闭顺序（架构师 M4 Q7 定案第 1 条）：`Server::close` 是显式步骤，依次为：停止接受新连接；经 `CancellationToken` 取消在途会话并逐个 `close_session`（同 M5 Q12）；关闭引擎，取消并 join 全部后台任务（begin、publish、cleanup、GC、Manifest 合并、快照过期）；调用对象存储的 `close()` 完成 flush / fsync（必须幂等）；关闭 MetaStore 栅栏；最后释放 `LOCK`。#51 的 Drop 路径只是兜底：不做阻塞 I/O，不在 `close` 之前释放 `LOCK`，不产生新写入。`LOCK` 释放后对象存储上不再出现新文件（由关闭栅栏保证）。被取消但已完成的写入若未被任何 Snapshot 引用，留待后续 GC 清理。
 
 ## 8. 索引与统计
 

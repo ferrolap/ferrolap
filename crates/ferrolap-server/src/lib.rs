@@ -22,7 +22,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 use ferrolap_catalog::MetaStore;
 use ferrolap_common::{Config, Error, Result};
@@ -30,21 +32,38 @@ use ferrolap_meta_local::{DataDirLock, RedbMetaStore};
 use ferrolap_protocol::{ProtocolFrontend, QueryBackend};
 use ferrolap_protocol_mysql::{MysqlFrontend, MysqlServer};
 use ferrolap_session::{Engine, EngineStorage, ParquetScan};
-use ferrolap_storage_api::{MetaStoreKind, build_object_store_for};
-use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteConfig, build_parquet_exec};
+use ferrolap_storage_api::{
+    MetaStoreKind, ObjectStoreClose, bind_object_store, build_object_store_binding_for,
+};
+use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions, build_parquet_exec};
 use object_store::ObjectStore;
 
-/// Owns the assembled engine and holds its data directory lock until shutdown.
+/// 已组装的引擎及其数据目录锁，须经 [`Server::close`] 显式关闭。
 ///
-/// Dropping a server releases resources in this order: the engine (which
-/// cancels its background tasks and drains queued cleanup), then the metadata
-/// store fence (which waits for operations already running and refuses later
-/// ones), then `<data_dir>/LOCK`. Nothing from this server writes metadata or
-/// object storage after the lock is released.
+/// 显式关闭顺序（架构师 M4 Q7 定案第 1 条）：
+/// 1. 停止接受新连接（若已挂上 MySQL 监听）；
+/// 2. 经 `CancellationToken` 取消在途会话，并逐个 `close_session`（同 M5 Q12）；
+/// 3. 关闭引擎：取消并 join 全部后台任务（begin、publish、cleanup，以及后续的
+///    GC、Manifest 合并、快照过期）；
+/// 4. 调用对象存储的 `close()`（幂等，完成 flush / fsync 并等待在途写入）；
+/// 5. 关闭 MetaStore 栅栏；
+/// 6. 最后释放 `LOCK`。
+///
+/// [`Drop`] 只做兜底：取消在途会话、不产生新写入，但不做阻塞 I/O，也不在
+/// 显式 `close` 之前释放 `LOCK`。未调用 `close` 就析构时，目录锁会保持到
+/// 进程退出，以便调用方在同一进程内再次打开同一 `data_dir` 之前必须先
+/// [`Server::close`]。
 pub struct Server {
-    engine: Option<Engine>,
-    metadata: Option<Arc<RedbMetaStore>>,
-    _data_dir_lock: Option<DataDirLock>,
+    engine: Option<Box<Engine>>,
+    metadata: Mutex<Option<Arc<RedbMetaStore>>>,
+    store_close: Mutex<Option<Arc<dyn ObjectStoreClose>>>,
+    mysql: Mutex<Option<MysqlServer>>,
+    data_dir_lock: Mutex<Option<DataDirLock>>,
+    closed: AtomicBool,
+}
+
+fn take_mutex<T>(mutex: &Mutex<Option<T>>) -> Option<T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 impl Deref for Server {
@@ -52,18 +71,69 @@ impl Deref for Server {
 
     fn deref(&self) -> &Self::Target {
         self.engine
-            .as_ref()
+            .as_deref()
             .expect("server engine is present until drop")
+    }
+}
+
+impl Server {
+    /// 按定案顺序显式关闭。可重复调用。
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(mysql) = take_mutex(&self.mysql) {
+            let _ = block_on_detached(async move { mysql.shutdown().await });
+        }
+        self.engine
+            .as_deref()
+            .expect("server engine")
+            .close_all_sessions();
+        self.engine.as_deref().expect("server engine").shut_down();
+        if let Some(close) = take_mutex(&self.store_close) {
+            close.close();
+        }
+        if let Some(metadata) = take_mutex(&self.metadata) {
+            metadata.close();
+        }
+        drop(take_mutex(&self.data_dir_lock));
+    }
+
+    /// 把已经在听的 MySQL 前端交给本服务器；[`Self::close`] 时先停止接受连接。
+    pub fn attach_mysql(&self, server: MysqlServer) {
+        *self.mysql.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
+    }
+
+    /// 是否已经完成显式关闭。
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        drop(self.engine.take());
-        if let Some(metadata) = self.metadata.take() {
-            metadata.close();
+        if self.closed.load(Ordering::SeqCst) {
+            // 显式 close 已经 join 后台任务并释放 LOCK，这里只回收引擎本身。
+            // shut_down 幂等，此时应立即返回。
+            drop(self.engine.take());
+            return;
         }
-        // `_data_dir_lock` is released after this body returns.
+        // 兜底：取消在途会话并请求监听退出，但不做阻塞 I/O，不释放 LOCK。
+        if let Some(engine) = self.engine.as_ref() {
+            engine.close_all_sessions();
+        }
+        drop(take_mutex(&self.mysql));
+        if let Some(lock) = take_mutex(&self.data_dir_lock) {
+            std::mem::forget(lock);
+        }
+        if let Some(metadata) = take_mutex(&self.metadata) {
+            std::mem::forget(metadata);
+        }
+        drop(take_mutex(&self.store_close));
+        // 泄漏引擎，避免 Drop 里 join 后台线程或做阻塞 I/O。
+        if let Some(engine) = self.engine.take() {
+            let _ = Box::leak(engine);
+        }
     }
 }
 
@@ -71,9 +141,28 @@ impl fmt::Debug for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Server")
             .field("executor", &self.executor_name())
-            .field("data_dir_lock", &self._data_dir_lock)
+            .field("closed", &self.is_closed())
             .finish()
     }
+}
+
+fn block_on_detached<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .name("ferrolap-server-close".to_owned())
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("create close runtime")
+                    .block_on(fut)
+            })
+            .expect("start close thread")
+            .join()
+            .unwrap_or_else(|_| panic!("close thread panicked"))
+    })
 }
 
 /// Assemble the process scaffold and validate a configuration file if supplied.
@@ -82,16 +171,19 @@ impl fmt::Debug for Server {
 /// metadata store and runs startup recovery before returning. The call blocks
 /// the current thread, so async callers should run it on a blocking thread.
 /// The returned [`Server`] dereferences to the [`Engine`] (earlier versions
-/// returned `Arc<Engine>`); see [`Server`] for the order in which dropping it
-/// releases the engine, the metadata store and the lock.
+/// returned `Arc<Engine>`)。持久路径请调用 [`Server::close`] 再释放；见
+/// [`Server`] 的关闭顺序。
 pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
     match config {
         None => {
             println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
             Ok(Arc::new(Server {
-                engine: Some(Engine::open()),
-                metadata: None,
-                _data_dir_lock: None,
+                engine: Some(Box::new(Engine::open())),
+                metadata: Mutex::new(None),
+                store_close: Mutex::new(None),
+                mysql: Mutex::new(None),
+                data_dir_lock: Mutex::new(None),
+                closed: AtomicBool::new(false),
             }))
         }
         Some(path) => {
@@ -166,11 +258,11 @@ fn assemble_persistent(
     metadata: Arc<RedbMetaStore>,
     objects: Option<Arc<dyn ObjectStore>>,
 ) -> Result<Arc<Server>> {
-    let objects = match objects {
-        Some(objects) => objects,
-        None => build_object_store_for(MetaStoreKind::Durable, &loaded.storage)?,
+    let binding = match objects {
+        Some(objects) => bind_object_store(objects),
+        None => build_object_store_binding_for(MetaStoreKind::Durable, &loaded.storage)?,
     };
-    let engine = open_columnar_engine(&loaded, metadata.clone(), objects)?;
+    let engine = open_columnar_engine(&loaded, metadata.clone(), binding.store)?;
     recover(&engine)?;
     let frontends = build_frontends(&loaded, &engine)?;
     let names = frontends
@@ -181,9 +273,12 @@ fn assemble_persistent(
     println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
     println!("config ok ({names}); listen {listen}");
     Ok(Arc::new(Server {
-        engine: Some(engine),
-        metadata: Some(metadata),
-        _data_dir_lock: Some(lock),
+        engine: Some(Box::new(engine)),
+        metadata: Mutex::new(Some(metadata)),
+        store_close: Mutex::new(Some(binding.close)),
+        mysql: Mutex::new(None),
+        data_dir_lock: Mutex::new(Some(lock)),
+        closed: AtomicBool::new(false),
     }))
 }
 
@@ -192,7 +287,7 @@ fn assemble_persistent(
 /// 表格式与提交器共用 `metadata` 和 `objects`，并共用引擎按
 /// `[storage.cache] snapshot_cache_entries` 建的进程快照缓存；查询经
 /// [`build_parquet_exec`] 直接读 Parquet 数据文件，Parquet 元数据缓存是执行器
-/// `RuntimeEnv` 中的那一个。写入参数用 [`ColumnarWriteConfig`] 的默认值。
+/// `RuntimeEnv` 中的那一个。写入参数用 [`ColumnarWriteOptions`] 的默认值。
 /// 不做启动恢复，[`run_with`] 在组装后另行执行。
 pub fn open_columnar_engine(
     config: &Config,
@@ -202,7 +297,7 @@ pub fn open_columnar_engine(
     Engine::open_with_storage(config, metadata.clone(), objects.clone(), |cache| {
         let format = ColumnarFormat::with_snapshot_cache(cache)
             .with_meta(metadata)
-            .with_write_config(ColumnarWriteConfig::default());
+            .with_write_options(ColumnarWriteOptions::default());
         let committer = format.committer(objects)?;
         Ok(EngineStorage {
             format: Arc::new(format),

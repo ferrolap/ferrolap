@@ -9,8 +9,9 @@
 //! [`DurableLocalFileSystem::close`] is the object-store-side close fence. It
 //! waits for in-flight operations and then rejects later ones. It does not
 //! depend on the caller's runtime. This is the counterpart of the MetaStore
-//! fence; it does not replace that fence and is not wired into `Server` drop
-//! in this change.
+//! fence; it does not replace that fence. `Server::close` calls this before
+//! releasing `<data_dir>/LOCK`. The `Server` Drop path does not call `close`
+//! (no blocking I/O in the fallback).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
@@ -113,6 +114,12 @@ impl DurableLocalFileSystem {
 
     fn enter(&self) -> ObjResult<FenceGuard> {
         self.fence.enter()
+    }
+}
+
+impl crate::ObjectStoreClose for DurableLocalFileSystem {
+    fn close(&self) {
+        DurableLocalFileSystem::close(self);
     }
 }
 

@@ -378,15 +378,14 @@ fn spawn_insert(
     })
 }
 
-/// Drop the old server on another thread; it must not finish while a write
-/// is held, and must finish once the write is released.
-fn drop_waits_for_held_write(old: Arc<Server>, release: mpsc::Sender<()>) {
+/// 在另一线程上显式 close 旧服务器：在途写入未释放时不得返回，释放后必须结束。
+fn close_waits_for_held_write(old: Arc<Server>, release: mpsc::Sender<()>) {
     assert_eq!(Arc::strong_count(&old), 1, "test holds the last reference");
     let (entered_tx, entered_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::spawn(move || {
         entered_tx.send(()).unwrap();
-        drop(old);
+        old.close();
         let _ = done_tx.send(());
     });
     entered_rx.recv_timeout(WAIT).unwrap();
@@ -501,7 +500,7 @@ fn old_server_tasks_write_nothing_after_lock_release() {
     let error = runtime.block_on(insert).unwrap().unwrap_err();
     assert_eq!(error.kind(), &ErrorKind::Cancelled, "got {error}");
     let old_store = server.metadata_store();
-    drop_waits_for_held_write(server, release);
+    close_waits_for_held_write(server, release);
     let prepared = only_txn(&quiescent_state(&runtime, &data_dir), known);
     assert_eq!(prepared.state, TxnState::Prepare, "{prepared:?}");
     server = start(&config);
@@ -529,7 +528,7 @@ fn old_server_tasks_write_nothing_after_lock_release() {
     insert.abort();
     assert!(runtime.block_on(insert).unwrap_err().is_cancelled());
     let old_store = server.metadata_store();
-    drop_waits_for_held_write(server, release);
+    close_waits_for_held_write(server, release);
     let published = only_txn(&quiescent_state(&runtime, &data_dir), known);
     assert_eq!(published.state, TxnState::Visible, "{published:?}");
     server = start(&config);
@@ -559,7 +558,7 @@ fn old_server_tasks_write_nothing_after_lock_release() {
         .recv_timeout(WAIT)
         .expect("cleanup abort reached redb");
     let old_store = server.metadata_store();
-    drop_waits_for_held_write(server, release);
+    close_waits_for_held_write(server, release);
     let aborted = only_txn(&quiescent_state(&runtime, &data_dir), known);
     assert_eq!(aborted.state, TxnState::Aborted, "{aborted:?}");
     assert_ne!(
@@ -588,12 +587,13 @@ fn old_server_tasks_write_nothing_after_lock_release() {
     // before the publish check and the metadata batch. The request is
     // cancelled first so it no longer holds the server (the publish
     // check has not run, so cancelling drops the task handle; the task
-    // stays in the put until the hook is released). Drop must wait;
+    // stays in the put until the hook is released). close() must wait;
     // after release and lock release the old store must see no further
     // puts, including once a new server is running on the same data
     // directory. The interrupted transaction is aborted by cleanup
     // ("request dropped") or left as PREPARE for startup recovery; it
     // is not published.
+    server.close();
     drop(server);
     let objects = Arc::new(ObjectGate::default());
     server = ferrolap_server::run_with_objects(&config, objects.clone()).unwrap();
@@ -618,7 +618,7 @@ fn old_server_tasks_write_nothing_after_lock_release() {
     insert.abort();
     assert!(runtime.block_on(insert).unwrap_err().is_cancelled());
     let old_store = server.metadata_store();
-    drop_waits_for_held_write(server, release);
+    close_waits_for_held_write(server, release);
     objects.seal();
     let puts_at_release = objects.paths().len();
     let interrupted = only_txn(&quiescent_state(&runtime, &data_dir), known);
@@ -664,6 +664,7 @@ fn old_server_tasks_write_nothing_after_lock_release() {
         "an object-put hook waited too long to be released"
     );
 
+    server.close();
     drop(server);
     drop(runtime);
 }

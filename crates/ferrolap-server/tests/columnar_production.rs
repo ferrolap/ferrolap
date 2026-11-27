@@ -225,6 +225,7 @@ async fn data_dir_server_persists_columnar_tables_across_restart() {
         .filter(|path| path.ends_with(".parquet"))
         .collect();
     assert!(parquet.len() >= 2, "{parquet:?}");
+    server.close();
     drop(server);
 
     let server = start(&config);
