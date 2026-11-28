@@ -626,17 +626,49 @@ fn stamp_ident_part(s: &str) -> String {
     out
 }
 
+fn is_stable_internal_right_name(name: &str) -> bool {
+    // 只保留本改写已经打过的内部名。用户列即使以 __ferrolap_ieee_ 开头，
+    // 仍须带上限定关系再编码，否则 b.__ferrolap_ieee_x 会与 c.__ferrolap_ieee_x 撞名。
+    name.starts_with("__ferrolap_ieee_rcol_") || name.starts_with("__ferrolap_ieee_subq_out_")
+}
+
+fn stamp_relation(relation: Option<&datafusion::common::TableReference>) -> String {
+    // 按限定关系的结构编码，不用 Display：Bare("b.c") 与 Partial("b","c")
+    // 的 to_string() 都是 "b.c"。
+    match relation {
+        None => "n".to_string(),
+        Some(datafusion::common::TableReference::Bare { table }) => {
+            format!("b_{}", stamp_ident_part(table))
+        }
+        Some(datafusion::common::TableReference::Partial { schema, table }) => {
+            format!(
+                "p_{}__{}",
+                stamp_ident_part(schema),
+                stamp_ident_part(table)
+            )
+        }
+        Some(datafusion::common::TableReference::Full {
+            catalog,
+            schema,
+            table,
+        }) => format!(
+            "f_{}__{}__{}",
+            stamp_ident_part(catalog),
+            stamp_ident_part(schema),
+            stamp_ident_part(table)
+        ),
+    }
+}
+
 fn stamped_right_col_name(col: &Column) -> String {
-    if col.name.starts_with("__ferrolap_ieee_") {
+    if is_stable_internal_right_name(&col.name) {
         return col.name.clone();
     }
-    let rel = col
-        .relation
-        .as_ref()
-        .map(|relation| stamp_ident_part(&relation.to_string()))
-        .unwrap_or_default();
-    let name = stamp_ident_part(&col.name);
-    format!("__ferrolap_ieee_rcol_{rel}__{name}")
+    format!(
+        "__ferrolap_ieee_rcol_{}__{}",
+        stamp_relation(col.relation.as_ref()),
+        stamp_ident_part(&col.name)
+    )
 }
 
 fn right_column_stamp(col: &Column, right_schema: &DFSchema) -> Option<String> {
@@ -1605,17 +1637,9 @@ fn join_right_inner(
     let mut used_names = std::collections::HashSet::new();
     let mut right_proj = Vec::new();
     for col in right.schema().columns() {
-        let mut name = stamped_right_col_name(&col);
+        let name = stamped_right_col_name(&col);
         if !used_names.insert(name.clone()) {
-            let mut suffix = 1;
-            loop {
-                let candidate = format!("{name}_{suffix}");
-                if used_names.insert(candidate.clone()) {
-                    name = candidate;
-                    break;
-                }
-                suffix += 1;
-            }
+            return datafusion::common::plan_err!("浮点 IN 子查询右侧列内部名冲突: {name}");
         }
         right_proj.push(Expr::Column(col.clone()).alias(name));
     }
@@ -2114,6 +2138,29 @@ fn cmp_f32(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stamped_right_col_name_keeps_relation_and_name_identity() {
+        use datafusion::common::{Column, TableReference};
+
+        let b_ieee = Column::new(Some(TableReference::bare("b")), "__ferrolap_ieee_x");
+        let c_ieee = Column::new(Some(TableReference::bare("c")), "__ferrolap_ieee_x");
+        assert_ne!(
+            stamped_right_col_name(&b_ieee),
+            stamped_right_col_name(&c_ieee)
+        );
+
+        let dotted_bare = Column::new(Some(TableReference::bare("b.c")), "d");
+        let partial = Column::new(Some(TableReference::partial("b", "c")), "d");
+        assert_ne!(
+            stamped_right_col_name(&dotted_bare),
+            stamped_right_col_name(&partial)
+        );
+
+        let b_xd = Column::new(Some(TableReference::bare("b")), "x_d");
+        let bx_d = Column::new(Some(TableReference::bare("b_x")), "d");
+        assert_ne!(stamped_right_col_name(&b_xd), stamped_right_col_name(&bx_d));
+    }
+
     use super::*;
     use datafusion::arrow::array::{BooleanArray, Float64Array};
     use datafusion::arrow::compute::kernels::cmp::{
