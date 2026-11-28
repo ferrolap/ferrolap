@@ -1131,11 +1131,8 @@ fn distinct_user_cols(
             continue;
         }
         if i == 0
-            && let Some(col) = pushed
-                .schema()
-                .columns()
-                .into_iter()
-                .find(|col| col.name == output_name)
+            && let Some(col) =
+                right_output_column(output_name, pushed.schema(), left_schema, right_alias)
         {
             cols.push(Expr::Column(col));
             continue;
@@ -1834,12 +1831,12 @@ fn attach_one_in_subquery(
         keep_right_names: &keep_right_names,
     };
     let joined = push_left_into(left_with_rid.clone(), body, &mut ctx)?;
-    let output = if let Some(found) = joined
-        .schema()
-        .columns()
-        .into_iter()
-        .find(|col| col.name == out_name)
-    {
+    let output = if let Some(found) = right_output_column(
+        &out_name,
+        joined.schema(),
+        left_with_rid.schema(),
+        &right_alias,
+    ) {
         Expr::Column(found)
     } else {
         // 子查询体可能没有独立 Projection（例如 LIMIT 直接作用在过滤后的扫描上）。

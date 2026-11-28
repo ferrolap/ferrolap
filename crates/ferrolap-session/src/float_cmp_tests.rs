@@ -656,4 +656,13 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1]
     );
+    // 子查询输出名不得先命中外侧同名用户列。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM (SELECT Id, D, CAST(Id AS DOUBLE) AS __ferrolap_ieee_subq_out_0 FROM InLimit) a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
 }
