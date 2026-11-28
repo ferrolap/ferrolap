@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -5,7 +6,7 @@ use async_trait::async_trait;
 use ferrolap_catalog::CommitExtras;
 use ferrolap_common::{Error, Result, TableId, TxnId};
 
-use crate::{DataFileEntry, ManifestRef, Version};
+use crate::{DataFileEntry, ManifestRef, TableHeadGauges, Version};
 
 /// Statistics for a write operation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -171,6 +172,12 @@ pub trait CheckedCommitter: Committer + SnapshotDiff {
         extras: CommitExtras,
         check: &(dyn Fn() -> Result<()> + Send + Sync),
     ) -> Result<CommitOutcome>;
+
+    /// 把当前表头运维 gauge 接到本提交器，供提交发布时维护。
+    ///
+    /// 默认空操作。`MemCommitter` 与列存提交器在成功发布后写入
+    /// `num_files` / `num_manifests`，不在刮取时加载 Snapshot。
+    fn attach_table_head_gauges(&self, _gauges: Arc<TableHeadGauges>) {}
 }
 
 /// Scaffold committer. It has no `TxnManager` parameter.
