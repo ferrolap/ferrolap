@@ -477,4 +477,31 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1, 2]
     );
+    // 淘汰行的排序键即使包了 COALESCE，也不得再求值。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id > a.Id ORDER BY 1 / (COALESCE(b.Id, 1) - 1) LIMIT 1) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
+    // DISTINCT 后再 OFFSET 必须看到去重后的行集。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT CAST(10 AS DOUBLE) FROM InLimit b WHERE b.Id >= a.Id LIMIT 1 OFFSET 1) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
+    // 窗口参数同样不得在淘汰行上对 COALESCE 后的值求值。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE CAST(a.Id AS DOUBLE) IN (SELECT SUM(CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE)) OVER () FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
 }

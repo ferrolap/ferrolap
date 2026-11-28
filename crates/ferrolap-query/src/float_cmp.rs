@@ -895,6 +895,115 @@ fn restore_expr_name(expr: Expr, name: &str) -> Expr {
     }
 }
 
+/// 仅在 present 为真时求值。DataFusion 的 CASE 会先按 WHEN 过滤行再计算 THEN，
+/// 因此淘汰行不会执行排序键或窗口参数里的除法等表达式。
+fn mask_when_present(expr: Expr, present_name: &str) -> Expr {
+    Expr::Case(Case {
+        expr: None,
+        when_then_expr: vec![(Box::new(col_name(present_name).is_true()), Box::new(expr))],
+        else_expr: None,
+    })
+}
+
+fn mask_window_eval(expr: Expr, present_name: &str) -> DfResult<Expr> {
+    expr.transform(|expr| {
+        let Expr::WindowFunction(mut window) = expr else {
+            return Ok(Transformed::no(expr));
+        };
+        window.params.args = window
+            .params
+            .args
+            .into_iter()
+            .map(|arg| mask_when_present(arg, present_name))
+            .collect();
+        window.params.order_by = window
+            .params
+            .order_by
+            .into_iter()
+            .map(|mut sort| {
+                sort.expr = mask_when_present(sort.expr, present_name);
+                sort
+            })
+            .collect();
+        Ok(Transformed::yes(Expr::WindowFunction(window)))
+    })
+    .map(|transformed| transformed.data)
+}
+
+fn distinct_user_cols(
+    pushed: &LogicalPlan,
+    orig_schema: &DFSchema,
+    left_schema: &DFSchema,
+    right_alias: &str,
+    output_name: &str,
+) -> DfResult<Vec<Expr>> {
+    let mut cols = Vec::with_capacity(orig_schema.fields().len());
+    for (i, field) in orig_schema.fields().iter().enumerate() {
+        let name = field.name();
+        if let Some(col) = right_output_column(name, pushed.schema(), left_schema, right_alias) {
+            cols.push(Expr::Column(col));
+            continue;
+        }
+        if let Some(col) = pushed
+            .schema()
+            .columns()
+            .into_iter()
+            .find(|col| col.name == *name && !is_same_schema_column(col, left_schema))
+        {
+            cols.push(Expr::Column(col));
+            continue;
+        }
+        let renamed = format!("__ferrolap_ieee_proj_{name}");
+        if let Some(col) = pushed
+            .schema()
+            .columns()
+            .into_iter()
+            .find(|col| col.name == renamed)
+        {
+            cols.push(Expr::Column(col));
+            continue;
+        }
+        if i == 0
+            && let Some(col) = pushed
+                .schema()
+                .columns()
+                .into_iter()
+                .find(|col| col.name == output_name)
+        {
+            cols.push(Expr::Column(col));
+            continue;
+        }
+        return datafusion::common::plan_err!("浮点 IN 子查询无法保留 DISTINCT 的输出列 {name}");
+    }
+    Ok(cols)
+}
+
+fn apply_distinct_all_preserving_outer(
+    plan: LogicalPlan,
+    user_cols: Vec<Expr>,
+    rid_name: &str,
+    present_name: &str,
+    dn_name: &str,
+) -> DfResult<LogicalPlan> {
+    // 按外侧行对用户列去重；present=false 的占位行单独成组，不参与真实行的去重。
+    let plan = LogicalPlanBuilder::from(plan)
+        .repartition(Partitioning::Hash(vec![col_name(rid_name)], 1))?
+        .build()?;
+    let mut partition_by = vec![col_name(rid_name), col_name(present_name)];
+    partition_by.extend(user_cols);
+    let dn = row_number()
+        .partition_by(partition_by)
+        .order_by(vec![col_name(present_name).sort(false, false)])
+        .build()?
+        .alias(dn_name);
+    let keep = col_name(dn_name).eq(lit(1u64));
+    let plan = LogicalPlanBuilder::from(plan)
+        .window(vec![dn])?
+        .filter(keep)?
+        .build()?;
+    replace_named_column(plan, present_name, col_name(present_name), &[dn_name])
+}
+
 fn is_same_schema_column(col: &Column, schema: &DFSchema) -> bool {
     schema
         .columns()
@@ -930,7 +1039,7 @@ fn apply_window_preserving_outer(
     rid_name: &str,
 ) -> DfResult<LogicalPlan> {
     // 窗口与占位行留在同一条执行流水线上：先按 rid 收区，再计算窗口。
-    // 已淘汰行的右侧列在过滤之后被置空，窗口参数不会在原值上求值。
+    // 窗口参数已按 present 门控，淘汰行不会执行原表达式。
     let input = LogicalPlanBuilder::from(input)
         .repartition(Partitioning::Hash(vec![col_name(rid_name)], 1))?
         .build()?;
@@ -1137,6 +1246,7 @@ fn push_left_into(
                     ctx.left_schema,
                     ctx.right_alias,
                 )?;
+                sort.expr = mask_when_present(sort.expr, ctx.present_name);
                 order_by.push(sort);
             }
             *ctx.limit_seq += 1;
@@ -1177,10 +1287,76 @@ fn push_left_into(
             }
         }
         LogicalPlan::Distinct(distinct) => match distinct {
-            // IN/NOT IN 只关心值是否出现，重复行不影响成员关系；仍须下推相关过滤。
-            Distinct::All(input) => push_left_into(left, input.as_ref().clone(), ctx),
+            Distinct::All(input) => {
+                // 仍须下推相关过滤，但去重语义按每个外侧行保留：
+                // 否则 DISTINCT 后再 LIMIT/OFFSET 会看到未折叠的行集。
+                let orig_schema = input.schema().as_ref().clone();
+                let input = push_left_into(left, input.as_ref().clone(), ctx)?;
+                let user_cols = distinct_user_cols(
+                    &input,
+                    &orig_schema,
+                    ctx.left_schema,
+                    ctx.right_alias,
+                    ctx.output_name,
+                )?;
+                *ctx.limit_seq += 1;
+                let dn_name = format!("__ferrolap_ieee_dn_{}", ctx.limit_seq);
+                apply_distinct_all_preserving_outer(
+                    input,
+                    user_cols,
+                    ctx.rid_name,
+                    ctx.present_name,
+                    &dn_name,
+                )
+            }
             Distinct::On(distinct_on) => {
-                push_left_into(left, distinct_on.input.as_ref().clone(), ctx)
+                let right_schema = distinct_on.input.schema().clone();
+                let input = push_left_into(left, distinct_on.input.as_ref().clone(), ctx)?;
+                let mut on_expr = vec![col_name(ctx.rid_name), col_name(ctx.present_name)];
+                for expr in distinct_on.on_expr {
+                    on_expr.push(rewrite_after_push(
+                        expr,
+                        input.schema(),
+                        &right_schema,
+                        ctx.left_schema,
+                        ctx.right_alias,
+                    )?);
+                }
+                let mut select_expr = Vec::new();
+                for expr in distinct_on.select_expr {
+                    let rewritten = rewrite_after_push(
+                        expr,
+                        input.schema(),
+                        &right_schema,
+                        ctx.left_schema,
+                        ctx.right_alias,
+                    )?;
+                    select_expr.push(stamp_output_expr(rewritten, ctx));
+                }
+                select_expr = keep_aux_cols(select_expr, &input, ctx.present_name);
+                let mut sort_expr: Vec<datafusion::logical_expr::SortExpr> = on_expr
+                    .iter()
+                    .cloned()
+                    .map(|expr| expr.sort(true, false))
+                    .collect();
+                if let Some(extra) = distinct_on.sort_expr {
+                    for mut sort in extra {
+                        sort.expr = rewrite_after_push(
+                            sort.expr,
+                            input.schema(),
+                            &right_schema,
+                            ctx.left_schema,
+                            ctx.right_alias,
+                        )?;
+                        sort.expr = mask_when_present(sort.expr, ctx.present_name);
+                        if !on_expr.iter().any(|expr| expr == &sort.expr) {
+                            sort_expr.push(sort);
+                        }
+                    }
+                }
+                LogicalPlanBuilder::from(input)
+                    .distinct_on(on_expr, select_expr, Some(sort_expr))?
+                    .build()
             }
         },
         LogicalPlan::Window(window) => {
@@ -1198,9 +1374,10 @@ fn push_left_into(
                 )?;
                 let isolated =
                     isolate_window_partitions(rewritten, ctx.rid_name, ctx.present_name)?;
+                let masked = mask_window_eval(isolated, ctx.present_name)?;
                 // 窗口上方通常还有投影负责打唯一输出名；这里保留原字段名，
                 // 避免上层投影找不到窗口输出。
-                window_expr.push(restore_expr_name(isolated, &original_name));
+                window_expr.push(restore_expr_name(masked, &original_name));
             }
             let input =
                 null_right_when_absent(input, ctx.left_schema, ctx.present_name, ctx.rid_name)?;
