@@ -128,6 +128,9 @@ pub trait ViewValidator: Send + Sync {
     async fn validate(&self, database: &DatabaseMeta, view: &StoredView) -> Result<()>;
 }
 
+/// DROP 表元数据批次生效后的回调。
+type OnTableDropped = Arc<dyn Fn(TableId) + Send + Sync>;
+
 /// Catalog implementation backed by a shared metadata store.
 pub struct MetaCatalogStore<S: MetaStore + ?Sized> {
     store: Arc<S>,
@@ -140,7 +143,7 @@ pub struct MetaCatalogStore<S: MetaStore + ?Sized> {
     /// The claim is per instance; instances sharing one MetaStore do not share it.
     names: futures::lock::Mutex<()>,
     /// DROP 表元数据批次生效后调用，供运维 gauge 撤掉该 `table_id` 的样本。
-    on_table_dropped: Mutex<Option<Arc<dyn Fn(TableId) + Send + Sync>>>,
+    on_table_dropped: Mutex<Option<OnTableDropped>>,
 }
 
 impl<S: MetaStore + ?Sized> MetaCatalogStore<S> {
