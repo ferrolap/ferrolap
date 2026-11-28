@@ -276,22 +276,25 @@ pub struct ColumnStats {
     pub ndv_sketch: Option<Vec<u8>>,
 }
 
-/// Scalar value used in column statistics and scan predicates.
+/// 列统计与扫描谓词中的标量。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatValue {
     /// SQL NULL.
     Null,
-    /// Boolean value.
+    /// 布尔值。
     Bool(bool),
-    /// Signed 64-bit integer.
+    /// 有符号 64 位整数。
     Int64(i64),
-    /// Decimal value represented as text.
+    /// 以文本表示的十进制值。
     Decimal(String),
-    /// UTF-8 string.
+    /// UTF-8 字符串。
     Utf8(String),
-    /// Binary value encoded in JSON as canonical RFC 4648 §4 base64 with the
-    /// standard alphabet and required padding. Empty bytes encode as `""`.
+    /// 二进制值；JSON 为规范 RFC 4648 §4 base64（标准字母表，必须补齐 padding）。
+    /// 空字节编码为 `""`。
     Bytes(#[serde(with = "binary_stat")] Vec<u8>),
+    /// IEEE-754 binary64 的位型（`to_bits()`）。JSON 为 16 位小写十六进制字符串，
+    /// 不加 `0x`；这是 u64 的十六进制，不是小端字节序。不得写入 NaN 位型。
+    F64(#[serde(with = "f64_stat")] u64),
 }
 
 mod binary_stat {
@@ -322,6 +325,51 @@ mod binary_stat {
     ) -> Result<Option<Vec<u8>>, D::Error> {
         let bytes = deserialize(deserializer)?;
         Ok((!bytes.is_empty()).then_some(bytes))
+    }
+}
+
+mod f64_stat {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    /// 指数全 1 且尾数非 0，即为 NaN 位型。
+    pub(super) fn is_nan_bits(bits: u64) -> bool {
+        let exp = (bits >> 52) & 0x7ff;
+        let frac = bits & 0x000f_ffff_ffff_ffff;
+        exp == 0x7ff && frac != 0
+    }
+
+    /// 只接受恰好 16 位小写十六进制、且不是 NaN 位型的编码。
+    pub(super) fn parse_hex(encoded: &str) -> Result<u64, &'static str> {
+        if encoded.len() != 16
+            || !encoded
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(
+                "StatValue::F64 must be a 16-digit lowercase hex string without a 0x prefix",
+            );
+        }
+        let bits = u64::from_str_radix(encoded, 16).map_err(
+            |_| "StatValue::F64 must be a 16-digit lowercase hex string without a 0x prefix",
+        )?;
+        if is_nan_bits(bits) {
+            return Err("StatValue::F64 must not be a NaN bit pattern");
+        }
+        Ok(bits)
+    }
+
+    pub(super) fn serialize<S: Serializer>(bits: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        if is_nan_bits(*bits) {
+            return Err(serde::ser::Error::custom(
+                "StatValue::F64 must not be a NaN bit pattern",
+            ));
+        }
+        serializer.serialize_str(&format!("{bits:016x}"))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        parse_hex(&encoded).map_err(D::Error::custom)
     }
 }
 
@@ -395,5 +443,98 @@ mod tests {
     fn file_ids_are_uuid_v7() {
         let id = new_file_id();
         assert_eq!(id.get_version(), Some(uuid::Version::SortRand));
+    }
+
+    fn f64_json(bits: u64) -> String {
+        format!(r#"{{"F64":"{bits:016x}"}}"#)
+    }
+
+    #[test]
+    fn f64_json_uses_16_digit_lowercase_hex_not_endian_bytes() {
+        let cases = [
+            (1.0f64, "3ff0000000000000"),
+            (0.0f64, "0000000000000000"),
+            (-0.0f64, "8000000000000000"),
+            (f64::INFINITY, "7ff0000000000000"),
+            (f64::NEG_INFINITY, "fff0000000000000"),
+        ];
+        for (value, hex) in cases {
+            let encoded = serde_json::to_string(&StatValue::F64(value.to_bits())).unwrap();
+            assert_eq!(encoded, format!(r#"{{"F64":"{hex}"}}"#));
+            let decoded: StatValue = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, StatValue::F64(value.to_bits()));
+        }
+        // 1.0 不是 C1 那种小端字节序（000000000000f03f）。
+        assert_ne!(
+            serde_json::to_string(&StatValue::F64(1.0f64.to_bits())).unwrap(),
+            r#"{"F64":"000000000000f03f"}"#
+        );
+        // Eq 按位型：-0.0 与 +0.0 不相等。
+        assert_ne!(
+            StatValue::F64(0.0f64.to_bits()),
+            StatValue::F64((-0.0f64).to_bits())
+        );
+    }
+
+    #[test]
+    fn f64_json_rejects_illegal_encodings() {
+        let illegal = [
+            r#"{"F64":1.0}"#,
+            r#"{"F64":0}"#,
+            r#"{"F64":"3FF0000000000000"}"#,
+            r#"{"F64":"3ff000000000000"}"#,
+            r#"{"F64":"3ff00000000000000"}"#,
+            r#"{"F64":"Infinity"}"#,
+            r#"{"F64":"NaN"}"#,
+            r#"{"F64":"0x3ff0000000000000"}"#,
+            r#"{"F64":"3ff0000000000000 "}"#,
+            r#"{"F64":""}"#,
+        ];
+        for json in illegal {
+            assert!(
+                serde_json::from_str::<StatValue>(json).is_err(),
+                "should reject {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn f64_json_rejects_nan_bits_and_does_not_downgrade_to_none() {
+        // 规范 NaN、payload 非 0 的 qNaN/sNaN、以及符号位为 1 的 NaN。
+        for bits in [
+            0x7ff8_0000_0000_0000u64,
+            0x7ff0_0000_0000_0001,
+            0x7fff_ffff_ffff_ffff,
+            0xfff8_0000_0000_0000,
+        ] {
+            let json = f64_json(bits);
+            assert!(
+                serde_json::from_str::<StatValue>(&json).is_err(),
+                "should reject NaN bits {bits:#x}"
+            );
+            assert!(serde_json::to_string(&StatValue::F64(bits)).is_err());
+        }
+    }
+
+    #[test]
+    fn pre_f64_enum_rejects_f64_variant_instead_of_dropping_it() {
+        // 模拟本变更之前的 StatValue（不含 F64）：遇到 {"F64":...} 必须失败。
+        // 变体载荷只用于还原旧 schema，本测试不读取字段。
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum PreF64StatValue {
+            Null,
+            Bool(bool),
+            Int64(i64),
+            Decimal(String),
+            Utf8(String),
+            Bytes(String),
+        }
+        let json = r#"{"F64":"3ff0000000000000"}"#;
+        assert!(serde_json::from_str::<PreF64StatValue>(json).is_err());
+        let current: StatValue = serde_json::from_str(json).unwrap();
+        assert_eq!(current, StatValue::F64(1.0f64.to_bits()));
+        // 未知变体同样不得被当前读者当成 null / 缺省字段忽略。
+        assert!(serde_json::from_str::<StatValue>(r#"{"F32":"3ff0000000000000"}"#).is_err());
     }
 }

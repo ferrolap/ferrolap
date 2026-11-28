@@ -286,6 +286,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn file_codecs_reject_illegal_or_nan_f64_stats_as_internal() {
+        let illegal = [
+            json!(1.0),
+            json!("3FF0000000000000"),
+            json!("3ff000000000000"),
+            json!("Infinity"),
+            json!("NaN"),
+            json!("0x3ff0000000000000"),
+            json!("7ff8000000000000"),
+            json!("7ff0000000000001"),
+        ];
+        for invalid in illegal {
+            let mut manifest_wire = serde_json::to_value(manifest()).unwrap();
+            manifest_wire["files"][0]["columns"][0]["min"] = json!({"F64": invalid});
+            let mut snapshot_wire = serde_json::to_value(snapshot()).unwrap();
+            snapshot_wire["summary"]["columns"] = json!([manifest_wire["files"][0]["columns"][0]]);
+            let manifest_bytes = serde_json::to_vec(&manifest_wire).unwrap();
+            let snapshot_bytes = serde_json::to_vec(&snapshot_wire).unwrap();
+            for error in [
+                decode_manifest(MANIFEST_PATH, &manifest_bytes).unwrap_err(),
+                decode_snapshot(SNAPSHOT_PATH, &snapshot_bytes).unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), &ferrolap_common::ErrorKind::Internal);
+            }
+        }
+    }
+
+    #[test]
+    fn file_codecs_round_trip_f64_bounds() {
+        let mut manifest = manifest();
+        manifest.files[0].columns[0].min = Some(StatValue::F64(1.0f64.to_bits()));
+        manifest.files[0].columns[0].max = Some(StatValue::F64((-0.0f64).to_bits()));
+        let bytes = encode_manifest(&manifest).unwrap();
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            wire["files"][0]["columns"][0]["min"],
+            json!({"F64": "3ff0000000000000"})
+        );
+        assert_eq!(
+            wire["files"][0]["columns"][0]["max"],
+            json!({"F64": "8000000000000000"})
+        );
+        assert_eq!(decode_manifest(MANIFEST_PATH, &bytes).unwrap(), manifest);
+        let mut bad = manifest.clone();
+        bad.files[0].columns[0].min = Some(StatValue::F64(0x7ff8_0000_0000_0000));
+        assert_eq!(
+            encode_manifest(&bad).unwrap_err().kind(),
+            &ferrolap_common::ErrorKind::Internal
+        );
+    }
+
     fn remove_field(value: &mut Value, field: &str) {
         assert!(value.as_object_mut().unwrap().remove(field).is_some());
     }

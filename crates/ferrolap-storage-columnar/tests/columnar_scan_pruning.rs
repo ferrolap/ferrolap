@@ -469,7 +469,7 @@ async fn pruned_scans_match_full_scans_for_every_rule() {
         "only commit 3 (d >= 303.00)"
     );
 
-    // C2: FLOAT bounds never prune, and the predicate is Unsupported.
+    // Q6b / C2：本片写出浮点边界，但文件级浮点裁剪仍关闭，谓词为 Unsupported。
     let plan = assert_equivalent(&harness, cmp(F, CmpOp::Gt, StatValue::Int64(1_000)), |_| {
         true
     })
@@ -579,7 +579,7 @@ async fn min_max_answers_need_exact_bounds() {
     assert!(stats.min.is_some());
     assert_eq!(stats.aggregate_min(), None);
     assert_eq!(stats.aggregate_max(), None);
-    // C2: FLOAT columns carry no bounds into the scan statistics.
+    // Q10：FLOAT 列写入 min/max；本片不打开文件级裁剪，也不打开 S10 下推。
     let (plan, _) = harness.scan(Vec::new()).await;
     let f = plan
         .statistics
@@ -587,7 +587,8 @@ async fn min_max_answers_need_exact_bounds() {
         .iter()
         .find(|stats| stats.column_id == ColumnId(F))
         .unwrap();
-    assert_eq!((f.min.as_ref(), f.max.as_ref()), (None, None));
+    assert_eq!(f.min, Some(StatValue::F64(0.0f64.to_bits())));
+    assert_eq!(f.max, Some(StatValue::F64(161.5f64.to_bits())));
     assert!(plan.agg_result.is_none());
 }
 

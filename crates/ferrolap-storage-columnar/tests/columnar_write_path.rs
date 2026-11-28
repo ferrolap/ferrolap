@@ -577,11 +577,8 @@ async fn file_and_manifest_statistics_with_ndv_sketches() {
     let dt = stat(&file.columns, 4).unwrap();
     assert_eq!(dt.min, Some(StatValue::Int64(19_001)));
     let f = stat(&file.columns, 5).unwrap();
-    assert_eq!(
-        (f.min.clone(), f.max.clone()),
-        (None, None),
-        "StatValue has no float"
-    );
+    assert_eq!(f.min, Some(StatValue::F64(0.5f64.to_bits())));
+    assert_eq!(f.max, Some(StatValue::F64(50.0f64.to_bits())));
     assert!(ndv(f) > 90.0);
     let n = stat(&file.columns, 6).unwrap();
     assert_eq!(
@@ -601,6 +598,10 @@ async fn file_and_manifest_statistics_with_ndv_sketches() {
         "union NDV {}",
         ndv(merged)
     );
+    let merged_f = stat(&reference.columns, 5).unwrap();
+    assert_eq!(merged_f.min, Some(StatValue::F64(0.5f64.to_bits())));
+    assert_eq!(merged_f.max, Some(StatValue::F64(75.0f64.to_bits())));
+    assert!(ndv(merged_f) > 90.0);
     assert_eq!(stat(&reference.columns, 6).unwrap().null_count, 200);
     assert_eq!(
         reference.column_ranges.len(),

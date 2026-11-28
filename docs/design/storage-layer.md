@@ -1,6 +1,6 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.19（架构师已确认），回写 M4 /metrics 收尾定案；r3.18 的关闭路径补定仍有效。
+> **状态**：草案 r3.20（架构师已确认），回写架构师对 Q10 浮点 min/max 的定案；r3.19 的 /metrics 收尾定案仍有效。
 > **日期**：2026-11-28
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
@@ -36,6 +36,10 @@
 ---
 
 ## 0. 修订说明
+
+### r3.19 → r3.20（2026-11-28，架构师对 Q10 浮点 min/max 的定案）
+
+回写架构师对 Q10 浮点 min/max 的定案。C2「必须新增 `StatValue` 变体、不在现有变体里塞浮点位型」保留；「只写 NDV、不写 min/max」及「NaN / `-0.0` / 比较规则届时再定」由本条取代。Q6b「FLOAT/DOUBLE 仍不裁剪」本片不改。Q-T13 与 issue #18 剩余项保持开放。无新配置项。
 
 ### r3.18 → r3.19（2026-11-28，架构师对 M4 /metrics 收尾的定案）
 
@@ -846,7 +850,7 @@ pub struct TableSummary {
 
 ### 5.4 P3 结论：Manifest / Snapshot 编码用 JSON
 
-**结论**：阶段 0 用 `serde_json`，文件扩展名 `.json`，每个文件带 `format_version`；读取时按扩展名和 `format_version` 分派，与版本无关的新字段（`properties`、`kind`、`deletion_vector`、`ndv_sketch` 等）一律 `#[serde(default)]`，读者忽略未知字段，保证前向兼容；`DataFileEntry.bucket_scheme_version`（r3.14）是例外：必填，缺失即报错，阶段 0 写 `BUCKET_SCHEME_V1`。暂不压缩。
+**结论**：阶段 0 用 `serde_json`，文件扩展名 `.json`，每个文件带 `format_version`；读取时按扩展名和 `format_version` 分派，与版本无关的新字段（`properties`、`kind`、`deletion_vector`、`ndv_sketch` 等）一律 `#[serde(default)]`，读者忽略未知字段，保证前向兼容；`DataFileEntry.bucket_scheme_version`（r3.14）是例外：必填，缺失即报错，阶段 0 写 `BUCKET_SCHEME_V1`。暂不压缩。v1 读者（本变更之后）接受 `StatValue::F64`；`format_version != 1` 仍拒绝；不得把未知 `StatValue` 变体当成缺省字段忽略。
 
 **格式版本（r3.13，决策 A 的边界）**：`format_version` 对 Snapshot 和 Manifest 都是必填字段，不用 `serde(default)` 补默认值；只有与版本无关的字段（`properties`、`kind`、`deletion_vector`、`ndv_sketch`）可以 `serde(default)`。Snapshot 与 Manifest 各自定义版本常量，Manifest 单独用 `MANIFEST_FORMAT_VERSION`，不复用 `SNAPSHOT_FORMAT_VERSION`。M1 的 `decode_snapshot` / `decode_manifest` 按扩展名和 `format_version` 分派，只接受 `format_version = 1`，两者各有一条“v2 被拒绝”的测试。这两类文件不做字节比较，所以不受 MetaStore 值“无可选字段”规则约束（§3.6.2）。
 
@@ -1286,10 +1290,10 @@ granule 稀疏主键索引是每个 granule（8192 行）一条、常驻内存�
 
 ### 8.6 写入期统计：截断规则、NDV 与 Snapshot 汇总
 
-r3.16 按架构师对 [PR #65](https://github.com/ferrolap/ferrolap/pull/65) 的 C2–C5 定案冻结下列规则。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q-T13 仍开放。
+r3.16 按架构师对 [PR #65](https://github.com/ferrolap/ferrolap/pull/65) 的 C2–C5 定案冻结下列规则。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q10 浮点 min/max 见 r3.20 与 `docs/design/decisions/2026-11-28-q10-float-minmax.md`。Q-T13 仍开放。
 
 - **覆盖列**：与 Q10 相同（排序键 + 定长数值/日期列 + 前 32 个字符串列，表属性 `stats_columns` 可覆盖）。
-- **浮点列（C2，Q10 已知缺口）**：M4 维持 FLOAT/DOUBLE 列只写 NDV、不写 min/max。以后若要加 min/max，另行新增 `StatValue` 变体，不在现有变体里塞浮点位型；届时再定 NaN / `-0.0` / 比较规则。
+- **浮点列 min/max（Q10，取代 C2 的「不写边界」；C2「新变体、不塞位型」仍有效）：** FLOAT/DOUBLE 仍覆盖并写 NDV。min/max 写入新增变体 `StatValue::F64`（IEEE-754 binary64 的 `to_bits()`，JSON 为 16 位小写十六进制字符串，例如 `{"F64":"3ff0000000000000"}`，这是 u64 的十六进制，不是小端字节序）。只要一个变体：FLOAT 先提升为 f64（`f64::from(f32)`，对有限值、±0、±Inf 精确），再按 DOUBLE 规则编码。禁止把浮点位型写入 `Int64` / `Bytes` / `Decimal` / `Utf8`。NaN 不进入 min/max；去掉 NaN 与 NULL 后若无剩余值，则 min/max 为 `None`。不得写出 NaN 位型；读到则视为损坏，拒绝解码。本片不新增 `nan_count` / `has_nan`。±Inf 作为普通端点写入。`-0.0` 不按 C1 归为 `+0.0`：位型保留符号；若最小值为 0 且出现过 `-0.0` 则 min 存 `-0.0`，若最大值为 0 且出现过 `+0.0` 则 max 存 `+0.0`。合并边界时用同一规则。C1 的「`-0.0` 归 `+0.0`、NaN 归 `0x7FF8000000000000`」仍只用于分桶哈希与 NDV 输入，不用于 min/max。比较序（用于合并统计，以及将来的裁剪）为 IEEE 数值序：`-Inf < 有限 < +Inf`，`-0.0 == +0.0`；`Eq` 按位型；与其它 `StatValue` 变体不可比则不裁。`format_version` 仍为 1：旧文件无浮点边界，新文件带 `F64`。未知 `StatValue` 变体不得按未知字段忽略。本片不打开文件级浮点裁剪（仍按 Q6b / C2 不裁，NULL 计数照常），也不打开 S10 的 MIN/MAX 下推。
 - **DATE / DATETIME 的 `StatValue`（C3，已冻结）**：冻结为「Arrow 物理值 + `StatValue::Int64`」：DATE 为 Unix 纪元起的天数（Date32），DATETIME 为 `Timestamp(Microsecond, None)` 的微秒数，无时区。读者按 `TableMeta` 中该列的逻辑类型解释，谓词常量必须先换成同单位再比较。单位不得再改；Q-T13 若改变 DATETIME 的语义（如时区或精度），须走新格式版本或新变体，不得重新解释已写入的 Int64。
 - **字符串 min/max 截断**（长度已由 Q10 定为 **64 字节**，不是查询草案里举例的 32 字节）：
   - 按 UTF-8 **字节**计，截断到不超过 64 字节的码点边界，按原始字节序比较（与分桶 hash 一致，不用 locale collation）。
@@ -1495,7 +1499,7 @@ pub fn build_parquet_exec(
 | Q7 | 阶段 0 Compaction | 做最简 size-tiered，默认关闭，可手动触发；覆盖 v2 Q12，v3 已改 |
 | Q8 | 版本号粒度 | 阶段 0 按表 |
 | Q9 | 纯对象存储提交模式 | 阶段 3 可选 |
-| Q10 | 文件级统计覆盖的列 | 排序键 + 定长数值/日期列 + 前 32 个字符串列（截断 64 字节），表属性可覆盖。FLOAT/DOUBLE 只写 NDV、不写 min/max（C2，本项已知缺口，见 §8.6） |
+| Q10 | 文件级统计覆盖的列 | 排序键 + 定长数值/日期列 + 前 32 个字符串列（截断 64 字节），表属性可覆盖。FLOAT/DOUBLE 写 NDV，min/max 用 `StatValue::F64`（规则见 §8.6）。文件级浮点裁剪与 S10 浮点 MIN/MAX 下推仍关闭（Q6b）。 |
 | Q11 | S3 路径哈希前缀 | 阶段 0 不加；路径生成集中在 `PathLayout` |
 | Q12 / A4 | 新增错误分类 | `ErrorKind` 新增 `ResourceExhausted`、`Conflict`、`Timeout`、`Cancelled` |
 | P2 | 表头指针放哪 | `MetaStore`（redb）CAS；对象存储条件写为阶段 3 可选（理由见 §5.2）——**已建议** |

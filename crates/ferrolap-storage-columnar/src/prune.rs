@@ -15,8 +15,8 @@
 //!   *declared* type first and then hashes it through
 //!   `ferrolap_types::bucket_id`; a constant that does not convert losslessly
 //!   disables bucket pruning for the scan.
-//! - C2: FLOAT / DOUBLE columns are never pruned on min/max (only their NULL
-//!   counts are used), even if a Manifest carries bounds for them.
+//! - C2 / Q6b：FLOAT / DOUBLE 虽然按 Q10 写出 min/max，但文件级裁剪仍关闭，只使用它们的
+//!   NULL 计数（见 `strip_floats`）。
 //! - C3: DATE / DATETIME bounds are `Int64` days / microseconds; the IR
 //!   constant must already use the same unit.
 //! - C4: `Utf8` bounds of 61 bytes or more are inexact: they prune but never
@@ -165,12 +165,10 @@ fn plan_scan_inner(
             if !in_buckets(file.bucket_id, file.bucket_scheme_version) {
                 continue;
             }
+            // 只在裁剪判断时去掉浮点边界；保留的文件仍带写入的 min/max。
             let columns = strip_floats(&file.columns, &floats);
             if keeps(&req.predicates, &columns, file.num_rows) {
-                kept.push(DataFileEntry {
-                    columns,
-                    ..file.clone()
-                });
+                kept.push(file.clone());
             }
         }
     }
@@ -287,7 +285,7 @@ fn keeps(predicates: &[ScanPredicate], columns: &[ColumnStats], num_rows: u64) -
         .all(|predicate| evaluate_predicate(predicate, columns, num_rows) == PruneResult::Keep)
 }
 
-/// C2: drop min/max of FLOAT / DOUBLE columns; keep their NULL counts.
+/// C2 / Q6b：去掉 FLOAT / DOUBLE 列的 min/max，保留 NULL 计数。本片不打开文件级浮点裁剪。
 fn strip_floats(columns: &[ColumnStats], floats: &HashSet<ColumnId>) -> Vec<ColumnStats> {
     columns
         .iter()
@@ -915,22 +913,40 @@ mod tests {
     #[test]
     fn float_bounds_never_prune_but_integer_bounds_do() {
         let floats = HashSet::from([ColumnId(2)]);
-        let stats = |id| ColumnStats {
+        let stats = |id, min, max| ColumnStats {
             column_id: ColumnId(id),
-            min: Some(StatValue::Int64(0)),
-            max: Some(StatValue::Int64(1)),
+            min: Some(min),
+            max: Some(max),
             null_count: 0,
             uncompressed_bytes: 8,
             ndv_sketch: None,
         };
-        let columns = strip_floats(&[stats(1), stats(2)], &floats);
-        let gt = |col| ScanPredicate::Compare {
+        let columns = strip_floats(
+            &[
+                stats(1, StatValue::Int64(0), StatValue::Int64(1)),
+                stats(
+                    2,
+                    StatValue::F64(0.0f64.to_bits()),
+                    StatValue::F64(1.0f64.to_bits()),
+                ),
+            ],
+            &floats,
+        );
+        assert_eq!(columns[1].min, None);
+        assert_eq!(columns[1].max, None);
+        let gt = |col, value| ScanPredicate::Compare {
             col: ColumnId(col),
             op: CmpOp::Gt,
-            value: StatValue::Int64(10),
+            value,
         };
-        assert!(!keeps(&[gt(1)], &columns, 4), "BIGINT bounds prune");
-        assert!(keeps(&[gt(2)], &columns, 4), "C2: FLOAT bounds are ignored");
+        assert!(
+            !keeps(&[gt(1, StatValue::Int64(10))], &columns, 4),
+            "BIGINT bounds prune"
+        );
+        assert!(
+            keeps(&[gt(2, StatValue::F64(10.0f64.to_bits()))], &columns, 4),
+            "C2 / Q6b: FLOAT bounds are stripped and still do not prune"
+        );
         let bounded = HashSet::from([ColumnId(1)]);
         let counted = HashSet::from([ColumnId(1), ColumnId(2)]);
         let none = HashSet::new();
@@ -939,9 +955,12 @@ mod tests {
             counted: &counted,
             hash_columns: &none,
         };
-        assert!(stats.usable(&gt(1)));
-        assert!(!stats.usable(&gt(2)));
-        assert!(!stats.usable(&gt(3)), "no statistics for column 3");
+        assert!(stats.usable(&gt(1, StatValue::Int64(10))));
+        assert!(!stats.usable(&gt(2, StatValue::F64(10.0f64.to_bits()))));
+        assert!(
+            !stats.usable(&gt(3, StatValue::Int64(10))),
+            "no statistics for column 3"
+        );
         // NULL counts still apply to FLOAT columns.
         let is_null = ScanPredicate::IsNull {
             col: ColumnId(2),

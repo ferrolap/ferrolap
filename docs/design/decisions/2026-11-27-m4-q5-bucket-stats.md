@@ -33,6 +33,8 @@ PR #65 实现 M4 写入路径，涉及分桶哈希编码与文件级统计的磁
 
 浮点列只写 NDV、不写 min/max，作为 Q10 已知缺口记录。以后要加则新增 `StatValue` 变体，不在现有变体塞浮点位型；届时再定 NaN / `-0.0` / 比较规则。
 
+（Q10 已于 2026-11-28 定案，并取代「只写 NDV、不写 min/max」以及「NaN / `-0.0` / 比较规则届时再定」。见 `docs/design/decisions/2026-11-28-q10-float-minmax.md` 与存储设计 r3.20 §8.6。C2「必须新增 `StatValue` 变体、不在现有变体里塞浮点位型」仍有效。）
+
 ### C3：选 1。
 
 冻结为「Arrow 物理值 + `StatValue::Int64`」：DATE 为纪元天数（Date32），DATETIME 为 `Timestamp(Microsecond, None)` 微秒，无时区。读者按 `TableMeta` 逻辑类型解释，谓词常量先换同单位再比较。单位不得再改；Q-T13 若改变 DATETIME 语义须走新格式版本或新变体，不得重新解释已写入的 Int64。
