@@ -41,8 +41,26 @@ async fn exec(session: &EmbeddedSession<'_>, sql: &str) {
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
 }
 
-#[tokio::test]
-async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
+#[test]
+fn embedded_session_float_cmp_matches_ieee_numeric_order() {
+    // 本用例与 SLT 同表，单测函数体较大；默认测试线程栈（2MiB）会在进入
+    // 异步状态机时溢出。生产查询没有这个超大 Future，这里只加大测试线程栈。
+    std::thread::Builder::new()
+        .name("ieee-float-cmp-session".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(embedded_session_float_cmp_matches_ieee_numeric_order_body())
+        })
+        .expect("启动浮点比较会话测试线程")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn embedded_session_float_cmp_matches_ieee_numeric_order_body() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
     exec(&session, "CREATE DATABASE FloatCmp").await;
@@ -699,4 +717,114 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1]
     );
+}
+
+#[tokio::test]
+async fn embedded_session_float_join_on_uses_ieee_numeric_order() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    exec(&session, "CREATE DATABASE FloatJoinOn").await;
+    exec(&session, "USE FloatJoinOn").await;
+    exec(
+        &session,
+        "CREATE TABLE Specials (Id INT, D DOUBLE, F FLOAT) DUPLICATE KEY (Id)",
+    )
+    .await;
+    exec(
+        &session,
+        "INSERT INTO Specials VALUES
+          (1, 0.0, 0.0),
+          (2, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+          (3, CAST('Infinity' AS DOUBLE), CAST('Infinity' AS FLOAT)),
+          (4, CAST('-Infinity' AS DOUBLE), CAST('-Infinity' AS FLOAT)),
+          (5, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT)),
+          (6, CAST('-NaN' AS DOUBLE), CAST('-NaN' AS FLOAT)),
+          (7, CAST('4.9406564584124654e-324' AS DOUBLE), CAST('1.401298464324817e-45' AS FLOAT)),
+          (8, NULL, NULL),
+          (9, 1.0, 1.0),
+          (10, -1.0, -1.0),
+          (11, 2.0, 2.0)",
+    )
+    .await;
+    exec(
+        &session,
+        "CREATE TABLE RightSide (Id INT, D DOUBLE) DUPLICATE KEY (Id)",
+    )
+    .await;
+    exec(
+        &session,
+        "INSERT INTO RightSide VALUES
+          (1, 0.0),
+          (5, CAST('NaN' AS DOUBLE)),
+          (8, NULL),
+          (9, 1.0)",
+    )
+    .await;
+
+    // 等值连接键改写为 IEEE 过滤：同载荷 NaN 不得匹配；异号零须匹配。
+    assert!(
+        ids(
+            &session,
+            "SELECT b.Id FROM Specials a JOIN Specials b ON a.D = b.D WHERE a.Id = 5 ORDER BY b.Id"
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT b.Id FROM Specials a JOIN Specials b ON a.D = b.D WHERE a.Id IN (1, 2) ORDER BY a.Id, b.Id"
+        )
+        .await,
+        vec![1, 2, 1, 2]
+    );
+    // 非等值 JOIN ON 比较同样走 IEEE：+NaN > +Inf 不得为 TRUE。
+    assert!(
+        ids(
+            &session,
+            "SELECT b.Id FROM Specials a JOIN Specials b ON a.D > CAST('Infinity' AS DOUBLE) WHERE a.Id = 5"
+        )
+        .await
+        .is_empty()
+    );
+    // INNER JOIN ON 中的 IN (SELECT) 不得按库的 NaN = NaN 交出行。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM Specials a JOIN RightSide b ON a.D IN (SELECT r.D FROM RightSide r WHERE r.Id = 5) ORDER BY a.Id, b.Id"
+        )
+        .await
+        .is_empty()
+    );
+    // 投影中的 IN (SELECT) 真值为 FALSE，且无别名时仍保留原输出列名。
+    let result = session
+        .execute_sql(
+            "SELECT q.* FROM (SELECT a.D IN (SELECT r.D FROM RightSide r WHERE r.Id = 5) FROM Specials a WHERE a.Id = 5) q",
+        )
+        .await
+        .unwrap();
+    let ferrolap_protocol::QueryOutput::Rows { schema, mut stream } = result else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        schema.field(0).name(),
+        "a.D IN (SELECT r.D FROM RightSide r WHERE r.Id = 5)"
+    );
+    let mut got = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::BooleanArray>()
+            .unwrap();
+        for i in 0..col.len() {
+            if col.is_null(i) {
+                got.push(None);
+            } else {
+                got.push(Some(col.value(i)));
+            }
+        }
+    }
+    assert_eq!(got, vec![Some(false)]);
 }
