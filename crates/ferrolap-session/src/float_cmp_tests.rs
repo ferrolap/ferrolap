@@ -450,4 +450,31 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1]
     );
+    // 相关投影的输出别名与右侧原列同名时，须用计算后的输出，而不是 b.D。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D + 10 AS D FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
+    // LIMIT 排序键也不得对已淘汰行求值。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id > a.Id ORDER BY 1 / (b.Id - 1) LIMIT 1) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
+    // 相关 DISTINCT 仍须绑定过滤，并走 IEEE 成员比较。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT b.D FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1, 2]
+    );
 }

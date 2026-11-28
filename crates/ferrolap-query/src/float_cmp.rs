@@ -28,7 +28,7 @@ use datafusion::logical_expr::Partitioning;
 use datafusion::logical_expr::ReturnFieldArgs;
 use datafusion::logical_expr::expr::{Between, Case, InList, InSubquery, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::logical_plan::{FetchType, Join, SkipType, Subquery};
+use datafusion::logical_expr::logical_plan::{Distinct, FetchType, Join, SkipType, Subquery};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{
     BinaryExpr, ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF,
@@ -675,7 +675,35 @@ fn rewrite_after_push(
     .map(|transformed| transformed.data)
 }
 
+fn expr_bare_output_name(expr: &Expr) -> String {
+    match expr {
+        Expr::Alias(alias) => alias.name.clone(),
+        Expr::Column(col) => col.name.clone(),
+        other => other.schema_name().to_string(),
+    }
+}
+
 fn keep_aux_cols(mut exprs: Vec<Expr>, input: &LogicalPlan, present_name: &str) -> Vec<Expr> {
+    // 计算输出若与外侧/右侧原列同名（如 b.D + 10 AS D），先改成内部名，
+    // 避免与随后补入的 a.D / right.D 在 schema 里歧义。顶层仍会套唯一输出名。
+    let reserved: std::collections::HashSet<String> = input
+        .schema()
+        .columns()
+        .into_iter()
+        .map(|col| col.name)
+        .chain(std::iter::once(present_name.to_string()))
+        .collect();
+    exprs = exprs
+        .into_iter()
+        .map(|expr| {
+            let bare = expr_bare_output_name(&expr);
+            if reserved.contains(&bare) && !matches!(expr, Expr::Column(_)) {
+                expr.alias(format!("__ferrolap_ieee_proj_{bare}"))
+            } else {
+                expr
+            }
+        })
+        .collect();
     for expr in left_col_exprs(input) {
         if !exprs.contains(&expr) {
             exprs.push(expr);
@@ -786,7 +814,25 @@ struct PushLeft<'a> {
     right_alias: &'a str,
     present_name: &'a str,
     rid_name: &'a str,
+    output_name: &'a str,
+    stamp_output: &'a mut bool,
     limit_seq: &'a mut usize,
+}
+
+fn alias_first_output(plan: LogicalPlan, name: &str) -> DfResult<LogicalPlan> {
+    let first = Expr::Column(Column::from(plan.schema().qualified_field(0)));
+    LogicalPlanBuilder::from(plan)
+        .project(vec![first.alias(name)])?
+        .build()
+}
+
+fn stamp_output_expr(expr: Expr, ctx: &mut PushLeft<'_>) -> Expr {
+    if *ctx.stamp_output {
+        *ctx.stamp_output = false;
+        expr.alias(ctx.output_name)
+    } else {
+        expr
+    }
 }
 
 fn subtree_has_outer_reference(plan: &LogicalPlan) -> bool {
@@ -815,22 +861,25 @@ fn expr_has_window(expr: &Expr) -> bool {
 
 /// 把窗口限制在同一条外侧行、且 present 为真的行集上，避免连接后的副本
 /// 或其他外侧行进入原来的分区。
-fn isolate_window_partitions(expr: Expr, rid_name: &str) -> DfResult<Expr> {
+fn isolate_window_partitions(expr: Expr, rid_name: &str, present_name: &str) -> DfResult<Expr> {
     expr.transform_up(|expr| {
         let Expr::WindowFunction(mut window) = expr else {
             return Ok(Transformed::no(expr));
         };
-        let extra = col_name(rid_name);
-        if !window
-            .params
-            .partition_by
-            .iter()
-            .any(|existing| existing == &extra)
-        {
-            let mut partition_by = vec![extra];
-            partition_by.append(&mut window.params.partition_by);
-            window.params.partition_by = partition_by;
+        let extras = [col_name(rid_name), col_name(present_name)];
+        let mut partition_by = Vec::with_capacity(window.params.partition_by.len() + extras.len());
+        for extra in extras {
+            if !window
+                .params
+                .partition_by
+                .iter()
+                .any(|existing| existing == &extra)
+            {
+                partition_by.push(extra);
+            }
         }
+        partition_by.append(&mut window.params.partition_by);
+        window.params.partition_by = partition_by;
         Ok(Transformed::yes(Expr::WindowFunction(window)))
     })
     .map(|transformed| transformed.data)
@@ -878,65 +927,51 @@ fn right_output_column(
 fn apply_window_preserving_outer(
     input: LogicalPlan,
     window_expr: Vec<Expr>,
-    window_names: &[String],
     rid_name: &str,
-    present_name: &str,
-    row_name: &str,
 ) -> DfResult<LogicalPlan> {
-    // 先去掉 present=FALSE 的候选，再算窗口，避免对已过滤行求值（例如除零）。
-    // 然后按行号把窗口输出接回全量输入，以保留右侧为空的外侧行。
-    // 行号加在已有流水线上，不再对左侧做第二次独立编号。
+    // 窗口与占位行留在同一条执行流水线上：先按 rid 收区，再计算窗口。
+    // 已淘汰行的右侧列在过滤之后被置空，窗口参数不会在原值上求值。
     let input = LogicalPlanBuilder::from(input)
         .repartition(Partitioning::Hash(vec![col_name(rid_name)], 1))?
-        .window(vec![
-            row_number()
-                .order_by(vec![lit(1i64).sort(true, false)])
-                .build()?
-                .alias(row_name),
-        ])?
         .build()?;
-    let present_only = LogicalPlanBuilder::from(input.clone())
-        .filter(col_name(present_name).is_true())?
-        .build()?;
-    let windowed = LogicalPlanBuilder::from(present_only)
-        .window(window_expr)?
-        .build()?;
-    let right_key = format!("{row_name}_rk");
-    let mut win_proj = vec![col_name(row_name).alias(&right_key)];
-    for name in window_names {
-        if let Some(col) = windowed
-            .schema()
-            .columns()
-            .into_iter()
-            .find(|col| col.name == *name)
-        {
-            win_proj.push(Expr::Column(col));
-        } else {
-            win_proj.push(col_name(name));
-        }
-    }
-    let windowed = LogicalPlanBuilder::from(windowed)
-        .project(win_proj)?
-        .build()?;
-    let joined = LogicalPlanBuilder::from(input)
-        .join(
-            windowed,
-            JoinType::Left,
-            (
-                vec![Column::from_name(row_name)],
-                vec![Column::from_name(&right_key)],
-            ),
-            None,
-        )?
-        .build()?;
+    LogicalPlanBuilder::from(input).window(window_expr)?.build()
+}
+
+/// 相关过滤失败时仍保留外侧行，但把已淘汰行的右侧列置成 NULL，
+/// 避免后续窗口参数或 LIMIT 排序键在原值上求值（例如整数除零）。
+fn null_right_when_absent(
+    plan: LogicalPlan,
+    left_schema: &DFSchema,
+    present_name: &str,
+    rid_name: &str,
+) -> DfResult<LogicalPlan> {
+    let present = col_name(present_name).is_true();
     let mut exprs = Vec::new();
-    for col in joined.schema().columns() {
-        if col.name == row_name || col.name == right_key {
+    let mut changed = false;
+    for col in plan.schema().columns() {
+        if col.name == present_name
+            || col.name == rid_name
+            || col.name.starts_with("__ferrolap_ieee_")
+            || is_same_schema_column(&col, left_schema)
+        {
+            exprs.push(Expr::Column(col));
             continue;
         }
-        exprs.push(Expr::Column(col));
+        changed = true;
+        let nulled = Expr::Case(Case {
+            expr: None,
+            when_then_expr: vec![(
+                Box::new(present.clone()),
+                Box::new(Expr::Column(col.clone())),
+            )],
+            else_expr: None,
+        });
+        exprs.push(nulled.alias_qualified(col.relation.clone(), &col.name));
     }
-    LogicalPlanBuilder::from(joined).project(exprs)?.build()
+    if !changed {
+        return Ok(plan);
+    }
+    LogicalPlanBuilder::from(plan).project(exprs)?.build()
 }
 
 fn push_left_into(
@@ -947,6 +982,7 @@ fn push_left_into(
     // 无关的右侧子树先按原行集算完再接外侧行，避免窗口/聚合看到为其他
     // 外侧行复制的右侧记录。
     if !subtree_has_outer_reference(&plan) {
+        // 叶子扫描无相关引用，但第 0 列通常是主键，不能在这里消耗输出命名。
         return join_right_inner(left, plan, ctx.right_alias, ctx.present_name);
     }
     match plan {
@@ -955,6 +991,7 @@ fn push_left_into(
             let mut input = push_left_into(left, projection.input.as_ref().clone(), ctx)?;
             let mut exprs = Vec::new();
             let mut has_window = false;
+            let mut first_output = true;
             for expr in projection.expr {
                 let original_name = expr.schema_name().to_string();
                 let rewritten = rewrite_after_push(
@@ -966,37 +1003,34 @@ fn push_left_into(
                 )?;
                 let has_this_window = expr_has_window(&rewritten);
                 has_window |= has_this_window;
-                let isolated = isolate_window_partitions(rewritten, ctx.rid_name)?;
-                exprs.push(if has_this_window {
+                let isolated =
+                    isolate_window_partitions(rewritten, ctx.rid_name, ctx.present_name)?;
+                let named = if has_this_window {
                     restore_expr_name(isolated, &original_name)
                 } else {
                     isolated
-                });
+                };
+                let named = if first_output {
+                    first_output = false;
+                    stamp_output_expr(named, ctx)
+                } else {
+                    named
+                };
+                exprs.push(named);
             }
             if has_window {
                 let mut window_expr = Vec::new();
-                let mut window_names = Vec::new();
                 let mut proj_exprs = Vec::new();
                 for expr in exprs {
                     if expr_has_window(&expr) {
                         let name = expr.schema_name().to_string();
-                        window_names.push(name.clone());
                         window_expr.push(expr);
                         proj_exprs.push(col_name(&name));
                     } else {
                         proj_exprs.push(expr);
                     }
                 }
-                *ctx.limit_seq += 1;
-                let row_name = format!("__ferrolap_ieee_win_row_{}", ctx.limit_seq);
-                input = apply_window_preserving_outer(
-                    input,
-                    window_expr,
-                    &window_names,
-                    ctx.rid_name,
-                    ctx.present_name,
-                    &row_name,
-                )?;
+                input = apply_window_preserving_outer(input, window_expr, ctx.rid_name)?;
                 LogicalPlanBuilder::from(input.clone())
                     .project(keep_aux_cols(proj_exprs, &input, ctx.present_name))?
                     .build()
@@ -1017,12 +1051,13 @@ fn push_left_into(
                 ctx.right_alias,
             )?;
             // 相关过滤失败时不得删掉外侧行：把谓词合入 present，而不是 Filter 掉整组。
-            replace_named_column(
+            let updated = replace_named_column(
                 input,
                 ctx.present_name,
                 as_bool_flag(col_name(ctx.present_name).and(predicate.is_true())),
                 &[],
-            )
+            )?;
+            null_right_when_absent(updated, ctx.left_schema, ctx.present_name, ctx.rid_name)
         }
         LogicalPlan::Aggregate(aggregate) => {
             let right_schema = aggregate.input.schema().clone();
@@ -1106,6 +1141,8 @@ fn push_left_into(
             }
             *ctx.limit_seq += 1;
             let rn_name = format!("__ferrolap_ieee_rn_{}", ctx.limit_seq);
+            let input =
+                null_right_when_absent(input, ctx.left_schema, ctx.present_name, ctx.rid_name)?;
             apply_limit_preserving_outer(
                 input,
                 extra_skip,
@@ -1139,11 +1176,17 @@ fn push_left_into(
                 )
             }
         }
+        LogicalPlan::Distinct(distinct) => match distinct {
+            // IN/NOT IN 只关心值是否出现，重复行不影响成员关系；仍须下推相关过滤。
+            Distinct::All(input) => push_left_into(left, input.as_ref().clone(), ctx),
+            Distinct::On(distinct_on) => {
+                push_left_into(left, distinct_on.input.as_ref().clone(), ctx)
+            }
+        },
         LogicalPlan::Window(window) => {
             let right_schema = window.input.schema().clone();
             let input = push_left_into(left, window.input.as_ref().clone(), ctx)?;
             let mut window_expr = Vec::with_capacity(window.window_expr.len());
-            let mut window_names = Vec::with_capacity(window.window_expr.len());
             for expr in window.window_expr {
                 let original_name = expr.schema_name().to_string();
                 let rewritten = rewrite_after_push(
@@ -1153,22 +1196,22 @@ fn push_left_into(
                     ctx.left_schema,
                     ctx.right_alias,
                 )?;
-                let isolated = isolate_window_partitions(rewritten, ctx.rid_name)?;
-                window_names.push(original_name.clone());
+                let isolated =
+                    isolate_window_partitions(rewritten, ctx.rid_name, ctx.present_name)?;
+                // 窗口上方通常还有投影负责打唯一输出名；这里保留原字段名，
+                // 避免上层投影找不到窗口输出。
                 window_expr.push(restore_expr_name(isolated, &original_name));
             }
-            *ctx.limit_seq += 1;
-            let row_name = format!("__ferrolap_ieee_win_row_{}", ctx.limit_seq);
-            apply_window_preserving_outer(
-                input,
-                window_expr,
-                &window_names,
-                ctx.rid_name,
-                ctx.present_name,
-                &row_name,
-            )
+            let input =
+                null_right_when_absent(input, ctx.left_schema, ctx.present_name, ctx.rid_name)?;
+            apply_window_preserving_outer(input, window_expr, ctx.rid_name)
         }
-        other => join_right_inner(left, other, ctx.right_alias, ctx.present_name),
+        other => {
+            if subtree_has_outer_reference(&other) {
+                return datafusion::common::plan_err!("浮点 IN 子查询仍含无法接到外侧行的相关引用");
+            }
+            join_right_inner(left, other, ctx.right_alias, ctx.present_name)
+        }
     }
 }
 
@@ -1354,24 +1397,43 @@ fn attach_one_in_subquery(
         .project(with_rid)?
         .build()?;
     let leaf_schema = output_input_schema(&peeled.body);
-    let raw_output = peeled.output;
+    let out_name = format!("__ferrolap_ieee_subq_out_{index}");
     let mut limit_seq = 0usize;
+    let mut body = peeled.body;
+    let mut stamp_output = true;
+    if !subtree_has_outer_reference(&body) {
+        // 整个子查询无关时，把体的第 0 个输出字段标成唯一输出名再连接。
+        body = alias_first_output(body, &out_name)?;
+        stamp_output = false;
+    }
     let mut ctx = PushLeft {
         left_schema: left_with_rid.schema(),
         right_alias: &right_alias,
         present_name: &present_name,
         rid_name: &rid_name,
+        output_name: &out_name,
+        stamp_output: &mut stamp_output,
         limit_seq: &mut limit_seq,
     };
-    let joined = push_left_into(left_with_rid.clone(), peeled.body, &mut ctx)?;
-    let output = resolve_output_after_push(
-        raw_output,
-        joined.schema(),
-        &leaf_schema,
-        left_with_rid.schema(),
-        &right_alias,
-    )?;
-    if joined.contains_outer_reference() {
+    let joined = push_left_into(left_with_rid.clone(), body, &mut ctx)?;
+    let output = if let Some(found) = joined
+        .schema()
+        .columns()
+        .into_iter()
+        .find(|col| col.name == out_name)
+    {
+        Expr::Column(found)
+    } else {
+        // 子查询体可能没有独立 Projection（例如 LIMIT 直接作用在过滤后的扫描上）。
+        resolve_output_after_push(
+            peeled.output,
+            joined.schema(),
+            &leaf_schema,
+            left_with_rid.schema(),
+            &right_alias,
+        )?
+    };
+    if subtree_has_outer_reference(&joined) {
         return datafusion::common::plan_err!("浮点 IN 子查询仍含无法接到外侧行的相关引用");
     }
 
@@ -2419,6 +2481,37 @@ mod tests {
                         || computed.contains("d +")),
                 "右侧计算表达式应出现在改写计划中：{computed}"
             );
+
+            // 多分区下相关窗口也须只对有效右侧行求值，且不得除零。
+            let window_df = ctx
+                .sql("SELECT a.id FROM parts a WHERE CAST(a.id AS DOUBLE) IN (SELECT SUM(CAST(1 / (b.id - 1) AS DOUBLE)) OVER () FROM parts b WHERE b.id > a.id) ORDER BY a.id")
+                .await
+                .unwrap();
+            let window_plan = window_df
+                .clone()
+                .into_optimized_plan()
+                .unwrap()
+                .display_indent()
+                .to_string();
+            assert!(
+                window_plan.contains("ferrolap_ieee_eq"),
+                "多分区相关窗口应走 IEEE 改写：{window_plan}"
+            );
+            let window_batches = window_df.collect().await.unwrap();
+            let mut window_out = Vec::new();
+            for batch in window_batches {
+                let col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Int32Array>()
+                    .unwrap();
+                for i in 0..col.len() {
+                    if !col.is_null(i) {
+                        window_out.push(col.value(i));
+                    }
+                }
+            }
+            assert_eq!(window_out, vec![1], "多分区相关窗口主键集合必须是 {{1}}");
         })
     }
 
