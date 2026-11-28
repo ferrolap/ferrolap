@@ -622,4 +622,13 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1]
     );
+    // 内部名不得把 b.x_d 与 b_x.d 编成同一标识；比较的是 b_x.d。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b_x.d FROM (SELECT Id, D AS x_d FROM InLimit) b JOIN (SELECT Id, D AS d FROM InLimit) b_x ON b.Id = 2 AND b_x.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
 }

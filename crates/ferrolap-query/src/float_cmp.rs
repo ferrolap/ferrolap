@@ -613,6 +613,19 @@ fn right_schema_column_index(schema: &DFSchema, col: &Column) -> Option<(Column,
     matches.next().is_none().then_some((orig, index))
 }
 
+fn stamp_ident_part(s: &str) -> String {
+    // 非字母数字（含下划线、点号）都编成 _xx，避免 b.x_d 与 b_x.d 生成同一内部名。
+    let mut out = String::with_capacity(s.len());
+    for &byte in s.as_bytes() {
+        if byte.is_ascii_alphanumeric() {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("_{byte:02x}"));
+        }
+    }
+    out
+}
+
 fn stamped_right_col_name(col: &Column) -> String {
     if col.name.starts_with("__ferrolap_ieee_") {
         return col.name.clone();
@@ -620,9 +633,10 @@ fn stamped_right_col_name(col: &Column) -> String {
     let rel = col
         .relation
         .as_ref()
-        .map(|relation| relation.to_string().replace(['.', '"'], "_"))
+        .map(|relation| stamp_ident_part(&relation.to_string()))
         .unwrap_or_default();
-    format!("__ferrolap_ieee_rcol_{rel}_{}", col.name)
+    let name = stamp_ident_part(&col.name);
+    format!("__ferrolap_ieee_rcol_{rel}__{name}")
 }
 
 fn right_column_stamp(col: &Column, right_schema: &DFSchema) -> Option<String> {
