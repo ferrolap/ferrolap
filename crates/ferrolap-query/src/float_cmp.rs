@@ -1277,7 +1277,10 @@ fn push_left_into(
                     ctx.left_schema,
                     ctx.right_alias,
                 )?;
-                group_expr.push(rewritten.alias(&field_names[i]));
+                // 分组键也会对整批求值；淘汰行须跳过可能失败的表达式。
+                group_expr.push(
+                    mask_computed_when_present(rewritten, ctx.present_name).alias(&field_names[i]),
+                );
             }
             for expr in left_col_exprs(&left) {
                 if !group_expr.contains(&expr) {

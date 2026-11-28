@@ -595,4 +595,13 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await
         .is_empty()
     );
+    // 分组键也不得在淘汰行上求值。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE) FROM InLimit b WHERE b.Id > a.Id GROUP BY CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE)) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
 }
