@@ -237,4 +237,21 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1, 9]
     );
+
+    // 相关不等式 + ORDER BY + LIMIT：必须先过滤再编号。
+    // 若先对全体内侧行编号，LIMIT 1 会先选中 (1, 10.0)，id=2 会漏掉。
+    exec(
+        &session,
+        "CREATE TABLE InLimit (Id INT, D DOUBLE) DUPLICATE KEY (Id)",
+    )
+    .await;
+    exec(&session, "INSERT INTO InLimit VALUES (1, 10.0), (2, 20.0)").await;
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id >= a.Id ORDER BY b.Id LIMIT 1) ORDER BY a.Id"
+        )
+        .await,
+        vec![1, 2]
+    );
 }

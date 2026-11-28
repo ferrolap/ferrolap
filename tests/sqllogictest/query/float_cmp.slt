@@ -307,3 +307,16 @@ SELECT a.Id FROM Specials a WHERE a.D IN (SELECT b.D FROM RightSide b WHERE b.Id
 ----
 1
 9
+
+# 相关不等式 + ORDER BY + LIMIT：过滤必须先于行号，id=2 应命中 20.0 而不是全局第一行 10.0
+statement ok
+CREATE TABLE InLimit (Id INT, D DOUBLE) DUPLICATE KEY (Id)
+
+statement count 2
+INSERT INTO InLimit VALUES (1, 10.0), (2, 20.0)
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id >= a.Id ORDER BY b.Id LIMIT 1) ORDER BY a.Id
+----
+1
+2

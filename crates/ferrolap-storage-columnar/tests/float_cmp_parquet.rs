@@ -24,6 +24,7 @@ use ferrolap_types::LogicalType;
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
+use parquet::file::page_index::column_index::{ColumnIndexIterators, ColumnIndexMetaData};
 use parquet::file::reader::FileReader;
 use parquet::file::serialized_reader::{ReadOptionsBuilder, SerializedFileReader};
 use tokio_util::sync::CancellationToken;
@@ -202,11 +203,21 @@ impl Fixture {
             let d_col = 1;
             for (rg, columns) in offset_index.iter().enumerate() {
                 let pages = columns[d_col].page_locations().len();
-                let stats_ok = column_index
+                let index = column_index
                     .get(rg)
                     .and_then(|cols| cols.get(d_col))
-                    .is_some();
-                if pages > 1 && stats_ok {
+                    .expect("d 列的 column index");
+                assert!(
+                    matches!(index, ColumnIndexMetaData::DOUBLE(_)),
+                    "d 列应为 DOUBLE 页统计，实际为 {index:?}"
+                );
+                // ColumnIndexMetaData::NONE 也占一个槽位，必须按页检查真实 min/max。
+                let with_minmax = f64::min_values_iter(index)
+                    .zip(f64::max_values_iter(index))
+                    .take(pages)
+                    .filter(|(min, max)| min.is_some() && max.is_some())
+                    .count();
+                if pages > 1 && with_minmax >= 2 {
                     multi_page_rgs += 1;
                 }
             }
@@ -306,7 +317,7 @@ async fn parquet_scan_uses_ieee_numeric_order_and_keeps_nan_pages() {
         .await;
     assert!(ids.is_empty(), "合入门禁：+NaN > +Inf 不得为 TRUE");
     assert!(
-        predicates.iter().all(|p| p.is_none()),
+        !predicates.is_empty() && predicates.iter().all(|p| p.is_none()),
         "纯浮点比较不得交给 ParquetSource：{predicates:?}"
     );
 
@@ -314,11 +325,17 @@ async fn parquet_scan_uses_ieee_numeric_order_and_keeps_nan_pages() {
         .ids_and_predicates("d < CAST('-Infinity' AS DOUBLE)")
         .await;
     assert!(ids.is_empty(), "合入门禁：-NaN < -Inf 不得为 TRUE");
-    assert!(predicates.iter().all(|p| p.is_none()), "{predicates:?}");
+    assert!(
+        !predicates.is_empty() && predicates.iter().all(|p| p.is_none()),
+        "{predicates:?}"
+    );
 
     let (ids, predicates) = fx.ids_and_predicates("d = CAST('NaN' AS DOUBLE)").await;
     assert!(ids.is_empty(), "合入门禁：NaN = NaN 不得为 TRUE");
-    assert!(predicates.iter().all(|p| p.is_none()), "{predicates:?}");
+    assert!(
+        !predicates.is_empty() && predicates.iter().all(|p| p.is_none()),
+        "{predicates:?}"
+    );
 
     assert_eq!(fx.ids("d = 0").await, vec![1, 2]);
     assert_eq!(fx.ids("d = CAST('Infinity' AS DOUBLE)").await, vec![3]);
