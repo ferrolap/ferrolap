@@ -1,15 +1,14 @@
-//! DataFusion `Expr` → storage `ScanPredicate` IR (storage design §9.3, O2).
+//! DataFusion `Expr` → 存储 `ScanPredicate` IR（存储设计 §9.3，O2）。
 //!
-//! Only "column op constant" shapes are converted: comparisons, IN,
-//! IS [NOT] NULL, BETWEEN and AND / OR / NOT of them. Every constant is
-//! converted to the column's *declared* type first (C1 / C3 of the PR #65
-//! ruling): DATE becomes `Int64` days, DATETIME `Int64` microseconds,
-//! DECIMAL a base-ten text; a constant that does not convert losslessly
-//! drops the predicate. FLOAT / DOUBLE columns are never converted (C2).
-//! A cast on the column is accepted only when it widens one integer type to
-//! another (order preserving). The storage IR is used for conservative
-//! file-level pruning only; DataFusion keeps the exact filter
-//! (`TableProviderFilterPushDown::Inexact`).
+//! 只转换「列 op 常量」形态：比较、IN、IS [NOT] NULL、BETWEEN，以及它们的
+//! AND / OR / NOT。常量须先转成列的声明类型（PR #65 定案 C1 / C3）：DATE 为
+//! `Int64` 天数，DATETIME 为 `Int64` 微秒，DECIMAL 为十进制文本；无法无损
+//! 转换则丢弃该谓词。FLOAT / DOUBLE 常量按执行器路径提升为 `StatValue::F64`
+//!（FLOAT 先 `f64::from(f32)`）；NaN 常量与无法按该路径转换的（DECIMAL、原始
+//! 字符串等）仍返回 `None`。列上的 CAST：接受整数拓宽（保序），以及浮点同宽
+//! 转换和 `FLOAT → DOUBLE`（与执行器、`StatValue::F64` 数值序相同）；收窄
+//! 转换不接受。存储 IR 只用于保守的文件级裁剪；DataFusion 仍保留精确过滤
+//!（`TableProviderFilterPushDown::Inexact`）。
 
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::ScalarValue;
@@ -43,6 +42,9 @@ impl ScanColumns<'_> {
 
     /// Full conversion: `None` unless every sub-expression converts.
     fn convert(&self, expr: &Expr) -> Option<ScanPredicate> {
+        if let Some((op, left, right)) = crate::float_cmp::ieee_cmp_parts(expr) {
+            return self.compare_args(op, left, right);
+        }
         match expr {
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
                 Operator::And => Some(ScanPredicate::And(vec![
@@ -55,13 +57,7 @@ impl ScanColumns<'_> {
                 ])),
                 _ => {
                     let op = cmp_op(*op)?;
-                    if let (Some(index), Some(value)) = (self.column(left), literal(right)) {
-                        self.compare(index, op, value)
-                    } else if let (Some(value), Some(index)) = (literal(left), self.column(right)) {
-                        self.compare(index, flip(op), value)
-                    } else {
-                        None
-                    }
+                    self.compare_args(op, left, right)
                 }
             },
             Expr::Not(inner) => Some(ScanPredicate::Not(Box::new(self.convert(inner)?))),
@@ -111,6 +107,16 @@ impl ScanColumns<'_> {
         }
     }
 
+    fn compare_args(&self, op: CmpOp, left: &Expr, right: &Expr) -> Option<ScanPredicate> {
+        if let (Some(index), Some(value)) = (self.column(left), literal(right)) {
+            self.compare(index, op, value)
+        } else if let (Some(value), Some(index)) = (literal(left), self.column(right)) {
+            self.compare(index, flip(op), value)
+        } else {
+            None
+        }
+    }
+
     fn compare(&self, index: usize, op: CmpOp, value: &ScalarValue) -> Option<ScanPredicate> {
         Some(ScanPredicate::Compare {
             col: self.ids[index],
@@ -119,17 +125,20 @@ impl ScanColumns<'_> {
         })
     }
 
-    /// Column index of a column reference, or of an integer column under
-    /// widening integer casts. Each CAST is checked against its *immediate*
-    /// input type (the column's declared type, or the previous CAST's
-    /// target), so a widen-then-narrow nest is rejected.
+    /// 列引用，或列上被接受的 CAST 的下标。整数接受拓宽（保序）；浮点接受
+    /// 同宽转换和 `FLOAT → DOUBLE`。每层 CAST 都按直接输入类型检查（列的声明
+    /// 类型，或上一层 CAST 的目标类型），先拓宽再收窄的嵌套会被拒绝。
     fn column(&self, expr: &Expr) -> Option<usize> {
         match expr {
             Expr::Column(column) => self.schema.index_of(&column.name).ok(),
             Expr::Cast(cast) => {
                 let index = self.column(&cast.expr)?;
-                let input = integer_width_of(&cast.expr, &self.types[index])?;
-                widens_width(input, cast.field.data_type()).then_some(index)
+                if let Some(input) = integer_width_of(&cast.expr, &self.types[index]) {
+                    return widens_width(input, cast.field.data_type()).then_some(index);
+                }
+                // FLOAT→DOUBLE 提升与执行器、`StatValue::F64` 数值序相同。
+                let input = float_width_of(&cast.expr, &self.types[index])?;
+                widens_or_same_float(input, cast.field.data_type()).then_some(index)
             }
             _ => None,
         }
@@ -203,6 +212,36 @@ fn widens_width(input: u8, target: &DataType) -> bool {
     arrow_integer_width(target).is_some_and(|target| input <= target)
 }
 
+/// 浮点列或其已被接受的 CAST 的位宽（32 或 64）。
+fn float_width(logical: &LogicalType) -> Option<u8> {
+    match logical {
+        LogicalType::Float32 => Some(32),
+        LogicalType::Float64 => Some(64),
+        _ => None,
+    }
+}
+
+fn arrow_float_width(data_type: &DataType) -> Option<u8> {
+    match data_type {
+        DataType::Float32 => Some(32),
+        DataType::Float64 => Some(64),
+        _ => None,
+    }
+}
+
+fn float_width_of(expr: &Expr, declared: &LogicalType) -> Option<u8> {
+    match expr {
+        Expr::Column(_) => float_width(declared),
+        Expr::Cast(cast) => arrow_float_width(cast.field.data_type()),
+        _ => None,
+    }
+}
+
+/// 允许同宽或提升到 DOUBLE；拒绝 DOUBLE→FLOAT 收窄。
+fn widens_or_same_float(input: u8, target: &DataType) -> bool {
+    arrow_float_width(target).is_some_and(|target| input <= target)
+}
+
 /// The IR constant for `value` against a column of declared type `logical`,
 /// or `None` when the conversion is not lossless or not supported.
 pub(crate) fn constant_for(logical: &LogicalType, value: &ScalarValue) -> Option<StatValue> {
@@ -265,9 +304,58 @@ pub(crate) fn constant_for(logical: &LogicalType, value: &ScalarValue) -> Option
             | ScalarValue::FixedSizeBinary(_, Some(bytes)) => Some(StatValue::Bytes(bytes.clone())),
             _ => None,
         },
-        // C2: no min/max pruning on FLOAT / DOUBLE.
-        LogicalType::Float32 | LogicalType::Float64 => None,
+        // 问 1.6：按执行器路径提升为 StatValue::F64。NaN 不进入裁剪 IR。
+        LogicalType::Float32 | LogicalType::Float64 => float_constant(logical, value),
     }
+}
+
+/// 把常量变成与执行器相同的 f64 位型。FLOAT 先 `f64::from(f32)`；DOUBLE 列上
+/// 的整数按 DataFusion 数值提升写成 f64。FLOAT 列上的整数走执行器的
+/// `Float32` 强制转换（先收成 f32 再 `f64::from`），以便捕获 `16777217` 这类
+/// 舍入。无法沿该路径转换（含 NaN、DECIMAL、字符串）则返回 `None`。
+fn float_constant(logical: &LogicalType, value: &ScalarValue) -> Option<StatValue> {
+    let bits = match value {
+        ScalarValue::Float32(Some(value)) => {
+            if value.is_nan() {
+                return None;
+            }
+            f64::from(*value).to_bits()
+        }
+        ScalarValue::Float64(Some(value)) => {
+            if value.is_nan() {
+                return None;
+            }
+            value.to_bits()
+        }
+        _ if matches!(logical, LogicalType::Float32) => {
+            let value = integer_as_f32(value)?;
+            f64::from(value).to_bits()
+        }
+        ScalarValue::Int8(Some(value)) => f64::from(*value).to_bits(),
+        ScalarValue::Int16(Some(value)) => f64::from(*value).to_bits(),
+        ScalarValue::Int32(Some(value)) => f64::from(*value).to_bits(),
+        ScalarValue::Int64(Some(value)) => (*value as f64).to_bits(),
+        ScalarValue::UInt8(Some(value)) => f64::from(*value).to_bits(),
+        ScalarValue::UInt16(Some(value)) => f64::from(*value).to_bits(),
+        ScalarValue::UInt32(Some(value)) => f64::from(*value).to_bits(),
+        ScalarValue::UInt64(Some(value)) => (*value as f64).to_bits(),
+        _ => return None,
+    };
+    Some(StatValue::F64(bits))
+}
+
+fn integer_as_f32(value: &ScalarValue) -> Option<f32> {
+    Some(match value {
+        ScalarValue::Int8(Some(value)) => f32::from(*value),
+        ScalarValue::Int16(Some(value)) => f32::from(*value),
+        ScalarValue::Int32(Some(value)) => *value as f32,
+        ScalarValue::Int64(Some(value)) => *value as f32,
+        ScalarValue::UInt8(Some(value)) => f32::from(*value),
+        ScalarValue::UInt16(Some(value)) => f32::from(*value),
+        ScalarValue::UInt32(Some(value)) => *value as f32,
+        ScalarValue::UInt64(Some(value)) => *value as f32,
+        _ => return None,
+    })
 }
 
 fn integer_scalar(value: &ScalarValue) -> Option<i64> {
@@ -322,8 +410,9 @@ mod tests {
             LogicalType::Varchar { chars: 100 },
             LogicalType::Float64,
             LogicalType::Varbinary,
+            LogicalType::Float32,
         ];
-        let names = ["t", "b", "d", "dt", "ts", "s", "f", "v"];
+        let names = ["t", "b", "d", "dt", "ts", "s", "f", "v", "g"];
         let schema = Arc::new(Schema::new(
             names
                 .iter()
@@ -427,15 +516,129 @@ mod tests {
                 negated: false,
             })
         );
+        // FLOAT/DOUBLE：常量提升为 F64（整数、f32、f64）；NaN 不进入 IR。
+        assert_eq!(
+            convert(col("f").gt(lit(1.5_f64))),
+            Some(compare(7, CmpOp::Gt, StatValue::F64(1.5f64.to_bits())))
+        );
+        assert_eq!(
+            convert(col("f").eq(lit(1_i64))),
+            Some(compare(7, CmpOp::Eq, StatValue::F64(1.0f64.to_bits())))
+        );
+        assert_eq!(
+            convert(col("f").eq(lit(0.1_f32))),
+            Some(compare(
+                7,
+                CmpOp::Eq,
+                StatValue::F64(f64::from(0.1f32).to_bits())
+            ))
+        );
+        assert_eq!(
+            convert(col("f").eq(lit(-0.0_f64))),
+            Some(compare(7, CmpOp::Eq, StatValue::F64((-0.0f64).to_bits())))
+        );
+        assert_eq!(
+            convert(lit(2.0_f64).lt(col("f"))),
+            Some(compare(7, CmpOp::Gt, StatValue::F64(2.0f64.to_bits())))
+        );
+        assert_eq!(
+            convert(col("f").in_list(vec![lit(1.0_f64), lit(2_i32)], false)),
+            Some(ScanPredicate::InList {
+                col: ColumnId(7),
+                values: vec![
+                    StatValue::F64(1.0f64.to_bits()),
+                    StatValue::F64(2.0f64.to_bits()),
+                ],
+                negated: false,
+            })
+        );
+        assert_eq!(
+            convert(col("f").eq(lit(1.0_f64)).not()),
+            Some(ScanPredicate::Not(Box::new(compare(
+                7,
+                CmpOp::Eq,
+                StatValue::F64(1.0f64.to_bits())
+            ))))
+        );
+        // 执行器把浮点比较改写成内部 IEEE 函数后，下推须识别同一形状。
+        assert_eq!(
+            convert(crate::float_cmp::ieee_compare(
+                CmpOp::Gt,
+                col("f"),
+                lit(1.5_f64)
+            )),
+            Some(compare(7, CmpOp::Gt, StatValue::F64(1.5f64.to_bits())))
+        );
+        assert_eq!(
+            convert(crate::float_cmp::ieee_compare(
+                CmpOp::Eq,
+                lit(1_i64),
+                col("f")
+            )),
+            Some(compare(7, CmpOp::Eq, StatValue::F64(1.0f64.to_bits())))
+        );
+        assert_eq!(
+            convert(
+                crate::float_cmp::ieee_compare(CmpOp::GtEq, col("f"), lit(1.0_f64)).and(
+                    crate::float_cmp::ieee_compare(CmpOp::LtEq, col("f"), lit(2.0_f64))
+                )
+            ),
+            Some(ScanPredicate::And(vec![
+                compare(7, CmpOp::GtEq, StatValue::F64(1.0f64.to_bits())),
+                compare(7, CmpOp::LtEq, StatValue::F64(2.0f64.to_bits())),
+            ]))
+        );
+        assert_eq!(
+            convert(
+                crate::float_cmp::ieee_compare(CmpOp::Eq, col("f"), lit(7.0_f64))
+                    .or(crate::float_cmp::ieee_compare(
+                        CmpOp::Eq,
+                        col("f"),
+                        lit(10.0_f64)
+                    ))
+                    .not()
+            ),
+            Some(ScanPredicate::Not(Box::new(ScanPredicate::Or(vec![
+                compare(7, CmpOp::Eq, StatValue::F64(7.0f64.to_bits())),
+                compare(7, CmpOp::Eq, StatValue::F64(10.0f64.to_bits())),
+            ]))))
+        );
+        // FLOAT 列被提升为 DOUBLE 再与 DOUBLE 常量比：与执行器路径相同，可裁。
+        assert_eq!(
+            convert(crate::float_cmp::ieee_compare(
+                CmpOp::Eq,
+                cast(col("g"), DataType::Float64),
+                lit(0.1_f64)
+            )),
+            Some(compare(9, CmpOp::Eq, StatValue::F64(0.1f64.to_bits())))
+        );
+        assert_eq!(
+            convert(cast(col("g"), DataType::Float64).eq(lit(0.1_f64))),
+            Some(compare(9, CmpOp::Eq, StatValue::F64(0.1f64.to_bits())))
+        );
     }
 
     #[test]
     fn lossy_or_unsupported_shapes_are_not_converted() {
-        // C2: no min/max predicates on FLOAT / DOUBLE
-        assert_eq!(convert(col("f").gt(lit(1.5_f64))), None);
+        // NaN 与无法按执行器路径提升的常量（DECIMAL、字符串）不进入裁剪 IR。
+        assert_eq!(convert(col("f").eq(lit(f64::NAN))), None);
+        assert_eq!(
+            convert(col("f").eq(lit(ScalarValue::Float32(Some(f32::NAN))))),
+            None
+        );
+        assert_eq!(
+            convert(col("f").eq(lit(ScalarValue::Decimal128(Some(10), 10, 1)))),
+            None
+        );
+        assert_eq!(convert(col("f").eq(lit("1.5"))), None);
         // narrowing / non-integer casts are not order preserving
         assert_eq!(convert(cast(col("b"), DataType::Int8).eq(lit(1_i8))), None);
         assert_eq!(convert(cast(col("b"), DataType::Utf8).eq(lit("1"))), None);
+        // DOUBLE 列收到 FLOAT 的收窄 CAST，不按 F64 边界裁。
+        assert_eq!(
+            convert(cast(col("f"), DataType::Float32).eq(lit(1.0_f32))),
+            None
+        );
         // a widen then narrow must not use the declared type to skip the
         // narrow step (SMALLINT via BIGINT back to SMALLINT, or to INT).
         assert_eq!(
@@ -467,12 +670,12 @@ mod tests {
         assert_eq!(convert(col("s").like(lit("a%"))), None);
         // OR / NOT need every branch; IN needs every value
         assert_eq!(
-            convert(col("b").eq(lit(1_i64)).or(col("f").eq(lit(1.0_f64)))),
+            convert(col("b").in_list(vec![lit(1_i64), lit(ScalarValue::Int64(None))], false)),
             None
         );
-        assert_eq!(convert(col("f").eq(lit(1.0_f64)).not()), None);
+        // OR 的一枝无法转换则整枝放弃。
         assert_eq!(
-            convert(col("b").in_list(vec![lit(1_i64), lit(ScalarValue::Int64(None))], false)),
+            convert(col("b").eq(lit(1_i64)).or(col("f").eq(lit(f64::NAN)))),
             None
         );
     }
@@ -488,12 +691,50 @@ mod tests {
             ),
             Some(ScanPredicate::And(vec![
                 compare(2, CmpOp::Eq, StatValue::Int64(1)),
+                compare(7, CmpOp::Eq, StatValue::F64(1.0f64.to_bits())),
                 compare(6, CmpOp::Gt, StatValue::Utf8("m".into())),
             ]))
         );
         assert_eq!(
             convert(col("f").eq(lit(1.0_f64)).and(col("f").lt(lit(2.0_f64)))),
-            None
+            Some(ScanPredicate::And(vec![
+                compare(7, CmpOp::Eq, StatValue::F64(1.0f64.to_bits())),
+                compare(7, CmpOp::Lt, StatValue::F64(2.0f64.to_bits())),
+            ]))
+        );
+    }
+
+    #[test]
+    fn float32_integer_constant_follows_f32_rounding() {
+        // 16777217 在 f32 中收成 16777216；若按 f64 直接提升会得到不同值。
+        let int = ScalarValue::Int64(Some(16_777_217));
+        assert_eq!(
+            constant_for(&LogicalType::Float32, &int),
+            Some(StatValue::F64(f64::from(16_777_217_i64 as f32).to_bits()))
+        );
+        assert_eq!(
+            constant_for(&LogicalType::Float64, &int),
+            Some(StatValue::F64((16_777_217.0_f64).to_bits()))
+        );
+        assert_ne!(
+            constant_for(&LogicalType::Float32, &int),
+            constant_for(&LogicalType::Float64, &int)
+        );
+        assert_eq!(
+            convert(col("g").eq(lit(16_777_217_i64))),
+            Some(compare(
+                9,
+                CmpOp::Eq,
+                StatValue::F64(f64::from(16_777_216.0_f32).to_bits())
+            ))
+        );
+        assert_eq!(
+            convert(col("f").eq(lit(16_777_217_i64))),
+            Some(compare(
+                7,
+                CmpOp::Eq,
+                StatValue::F64((16_777_217.0_f64).to_bits())
+            ))
         );
     }
 }

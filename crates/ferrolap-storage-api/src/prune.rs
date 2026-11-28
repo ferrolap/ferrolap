@@ -225,6 +225,13 @@ fn compare_column(stats: &ColumnStats, num_rows: u64, op: CmpOp, value: &StatVal
         // equals `value`.
         (can_true || op == CmpOp::NotEq, true)
     };
+    // 无 has_nan：F64 边界不能证明「每行都满足」。NotEq 在 min == max == value
+    // 时不得判不满足，否则会错跳可能夹有 NaN 的文件（IEEE 下 NaN <> x 为真）。
+    let (can_true, can_false) = if matches!(value, StatValue::F64(_)) {
+        (can_true || op == CmpOp::NotEq, true)
+    } else {
+        (can_true, can_false)
+    };
     Truth::new(can_true, can_false, stats.null_count > 0)
 }
 
@@ -278,6 +285,9 @@ fn compare_values(left: &StatValue, right: &StatValue) -> Option<Ordering> {
         (Utf8(left), Utf8(right)) => Some(left.cmp(right)),
         (Bytes(left), Bytes(right)) => Some(left.cmp(right)),
         (Decimal(left), Decimal(right)) => compare_decimals(left, right),
+        // 与 storage-columnar `stats::compare_f64_bits` 相同：IEEE 数值序，
+        // 任一侧是 NaN 则不可比。
+        (F64(left), F64(right)) => f64::from_bits(*left).partial_cmp(&f64::from_bits(*right)),
         _ => None,
     }
 }
@@ -923,5 +933,153 @@ mod tests {
             ),
             (0, 0, 0, 0)
         );
+    }
+
+    fn f64v(value: f64) -> StatValue {
+        StatValue::F64(value.to_bits())
+    }
+
+    fn float_cmp(op: CmpOp, value: f64) -> ScanPredicate {
+        comparison(op, f64v(value))
+    }
+
+    /// 门禁 B/C：F64 用 IEEE 数值序；无 has_nan 时 NotEq / NOT (=) / 否定 IN 保守保留。
+    #[test]
+    fn f64_bounds_use_numeric_order_and_keep_not_eq_conservative() {
+        use CmpOp::*;
+        use PruneResult::{Keep, Prune};
+
+        let eval = |columns: &[ColumnStats], predicate: &ScanPredicate| {
+            evaluate_predicate(predicate, columns, ROWS)
+        };
+
+        // 有限闭区间 [1, 10]。
+        let finite = [stats(f64v(1.0), f64v(10.0), 0)];
+        for (predicate, expected) in [
+            (float_cmp(Eq, 0.0), Prune),
+            (float_cmp(Eq, 5.0), Keep),
+            (float_cmp(Eq, 11.0), Prune),
+            (float_cmp(Lt, 1.0), Prune),
+            (float_cmp(Lt, 1.5), Keep),
+            (float_cmp(Gt, 10.0), Prune),
+            (float_cmp(Gt, 9.0), Keep),
+            (float_cmp(GtEq, 11.0), Prune),
+            (float_cmp(LtEq, 0.0), Prune),
+            (between(f64v(11.0), f64v(12.0)), Prune),
+            (between(f64v(0.0), f64v(0.5)), Prune),
+            (between(f64v(9.0), f64v(11.0)), Keep),
+            (in_list(vec![f64v(0.0), f64v(11.0)], false), Prune),
+            (in_list(vec![f64v(0.0), f64v(5.0)], false), Keep),
+            // 浮点 <> / NOT (=) / 否定 IN：即使区间与常量不相交也须保留（可能有 NaN）。
+            (float_cmp(NotEq, 5.0), Keep),
+            (float_cmp(NotEq, 0.0), Keep),
+            (ScanPredicate::Not(Box::new(float_cmp(Eq, 5.0))), Keep),
+            (ScanPredicate::Not(Box::new(float_cmp(Eq, 0.0))), Keep),
+            (in_list(vec![f64v(5.0)], true), Keep),
+            (in_list(vec![f64v(0.0)], true), Keep),
+        ] {
+            assert_eq!(eval(&finite, &predicate), expected, "{predicate:?}");
+        }
+
+        // min == max == 5：等值可保留（不能证明没有 NaN）；不等于 5 也必须保留；
+        // 等于区间外的有限值可裁。
+        let same = [singleton(f64v(5.0), 0)];
+        assert_eq!(eval(&same, &float_cmp(Eq, 5.0)), Keep);
+        assert_eq!(eval(&same, &float_cmp(Eq, 6.0)), Prune);
+        assert_eq!(eval(&same, &float_cmp(NotEq, 5.0)), Keep);
+        assert_eq!(eval(&same, &float_cmp(NotEq, 6.0)), Keep);
+        assert_eq!(
+            eval(&same, &ScanPredicate::Not(Box::new(float_cmp(Eq, 5.0)))),
+            Keep
+        );
+        assert_eq!(eval(&same, &in_list(vec![f64v(5.0)], true)), Keep);
+        assert_eq!(eval(&same, &float_cmp(Lt, 0.0)), Prune);
+        assert_eq!(eval(&same, &float_cmp(Gt, 5.0)), Prune);
+
+        // ±0 数值相等：= 0 / = -0 保留；> -0 与 < +0 可裁。
+        let zeros = [stats(f64v(-0.0), f64v(0.0), 0)];
+        assert_eq!(eval(&zeros, &float_cmp(Eq, 0.0)), Keep);
+        assert_eq!(eval(&zeros, &float_cmp(Eq, -0.0)), Keep);
+        assert_eq!(eval(&zeros, &float_cmp(Gt, -0.0)), Prune);
+        assert_eq!(eval(&zeros, &float_cmp(Lt, 0.0)), Prune);
+        assert_eq!(eval(&zeros, &float_cmp(NotEq, 0.0)), Keep);
+
+        // min = max = +Inf：col < 0 与 col > +Inf 可裁；= +Inf 保留；<> 保守。
+        let pos_inf = [singleton(f64v(f64::INFINITY), 0)];
+        assert_eq!(eval(&pos_inf, &float_cmp(Lt, 0.0)), Prune);
+        assert_eq!(eval(&pos_inf, &float_cmp(Gt, f64::INFINITY)), Prune);
+        assert_eq!(eval(&pos_inf, &float_cmp(Eq, f64::INFINITY)), Keep);
+        assert_eq!(eval(&pos_inf, &float_cmp(NotEq, f64::INFINITY)), Keep);
+
+        // min = max = -Inf：col > 0 与 col < -Inf 可裁。
+        let neg_inf = [singleton(f64v(f64::NEG_INFINITY), 0)];
+        assert_eq!(eval(&neg_inf, &float_cmp(Gt, 0.0)), Prune);
+        assert_eq!(eval(&neg_inf, &float_cmp(Lt, f64::NEG_INFINITY)), Prune);
+        assert_eq!(eval(&neg_inf, &float_cmp(Eq, f64::NEG_INFINITY)), Keep);
+
+        // 次正规按有限值比较。
+        let sub = f64::from_bits(1);
+        let subnormal = [singleton(f64v(sub), 0)];
+        assert_eq!(eval(&subnormal, &float_cmp(Eq, sub)), Keep);
+        assert_eq!(eval(&subnormal, &float_cmp(Lt, 0.0)), Prune);
+        assert_eq!(eval(&subnormal, &float_cmp(Gt, 1.0)), Prune);
+
+        // min=max=None 且 null_count < num_rows：不得推断为全 NaN，比较一律保留。
+        let all_nan = [stats(StatValue::Null, StatValue::Null, 0)];
+        assert_eq!(all_nan[0].min, None);
+        assert_eq!(all_nan[0].max, None);
+        for predicate in [
+            float_cmp(Eq, 0.0),
+            float_cmp(Gt, 0.0),
+            float_cmp(NotEq, 0.0),
+            float_cmp(Eq, f64::NAN),
+        ] {
+            assert_eq!(eval(&all_nan, &predicate), Keep, "{predicate:?}");
+        }
+        // 整列全 NULL 仍按 null_count 裁掉比较谓词。
+        let all_null = [stats(StatValue::Null, StatValue::Null, ROWS)];
+        assert_eq!(eval(&all_null, &float_cmp(Eq, 1.0)), Prune);
+        assert_eq!(eval(&all_null, &float_cmp(NotEq, 1.0)), Prune);
+
+        // 单侧边界：与 Q6b 相同，缺的一侧按无界；NotEq 仍保守。
+        let lower = [stats(f64v(10.0), StatValue::Null, 0)];
+        assert_eq!(eval(&lower, &float_cmp(Eq, 9.0)), Prune);
+        assert_eq!(eval(&lower, &float_cmp(Eq, 11.0)), Keep);
+        assert_eq!(eval(&lower, &float_cmp(Lt, 10.0)), Prune);
+        assert_eq!(eval(&lower, &float_cmp(Gt, 100.0)), Keep);
+        assert_eq!(eval(&lower, &float_cmp(NotEq, 10.0)), Keep);
+        let upper = [stats(StatValue::Null, f64v(10.0), 0)];
+        assert_eq!(eval(&upper, &float_cmp(Eq, 11.0)), Prune);
+        assert_eq!(eval(&upper, &float_cmp(Gt, 10.0)), Prune);
+        assert_eq!(eval(&upper, &float_cmp(Lt, -100.0)), Keep);
+        assert_eq!(eval(&upper, &float_cmp(NotEq, 10.0)), Keep);
+
+        // 异型 StatValue 不可比，不裁。
+        assert_eq!(eval(&finite, &integer(Eq, 5)), Keep);
+        assert_eq!(
+            eval(&finite, &comparison(Eq, StatValue::Int64(1_000))),
+            Keep
+        );
+
+        // 谓词里的 NaN 位型不可比，保守保留（常量提升路径不应写出 NaN）。
+        let nan = StatValue::F64(f64::NAN.to_bits());
+        assert_eq!(eval(&finite, &comparison(Eq, nan.clone())), Keep);
+        assert_eq!(eval(&same, &comparison(NotEq, nan)), Keep);
+
+        // 数值序：-Inf < 次正规 < 有限 < +Inf；-0 == +0。
+        assert_eq!(
+            compare_values(&f64v(f64::NEG_INFINITY), &f64v(sub)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_values(&f64v(-0.0), &f64v(0.0)),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_values(&f64v(1.0), &f64v(f64::INFINITY)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_values(&f64v(f64::NAN), &f64v(1.0)), None);
+        assert_eq!(compare_values(&f64v(1.0), &StatValue::Int64(1)), None);
     }
 }

@@ -452,13 +452,13 @@ impl TableProvider for SnapshotTable {
             .iter()
             .filter_map(|filter| columns.convert_filter(filter))
             .collect();
+        // 有残余过滤时不把 LIMIT 传给扫描（定案门禁 C / O9）。
+        let scan_limit = limit.filter(|_| filters.is_empty());
         let request = ScanRequest {
             projection: projection
                 .map(|indices| indices.iter().map(|&index| self.columns[index]).collect()),
             predicates,
-            // With residual filters the storage limit only reaches the
-            // reader, which ignores it (O9); DataFusion applies the limit.
-            limit,
+            limit: scan_limit,
             buckets: None,
             target_partitions: 1,
         };
@@ -475,14 +475,14 @@ impl TableProvider for SnapshotTable {
                 self.schema.clone(),
                 projection.map(Vec::as_slice),
                 predicate,
-                // 与原路径（O9）一致：有残余过滤时不截断文件读取。
-                limit.filter(|_| filters.is_empty()),
+                scan_limit,
                 state.runtime_env(),
             )?;
             return Ok(Arc::new(StorageScanExec::new(
                 input,
                 plan.pruning,
                 plan.pushdown,
+                scan_limit,
             )));
         }
         let partition = SnapshotPartition {
@@ -497,12 +497,13 @@ impl TableProvider for SnapshotTable {
             None,
             None,
             false,
-            limit,
+            scan_limit,
         )?);
         Ok(Arc::new(StorageScanExec::new(
             input,
             plan.pruning,
             plan.pushdown,
+            scan_limit,
         )))
     }
 }

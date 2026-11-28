@@ -27,6 +27,8 @@ pub(crate) struct StorageScanExec {
     input: Arc<dyn ExecutionPlan>,
     pruning: PruningMetrics,
     pushdown: Vec<PushdownKind>,
+    /// 实际传给扫描的行数上限；有残余过滤时为 `None`。
+    scan_limit: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -35,6 +37,7 @@ impl StorageScanExec {
         input: Arc<dyn ExecutionPlan>,
         pruning: PruningMetrics,
         pushdown: Vec<PushdownKind>,
+        scan_limit: Option<usize>,
     ) -> Self {
         let metrics = ExecutionPlanMetricsSet::new();
         for (name, value) in [
@@ -53,6 +56,7 @@ impl StorageScanExec {
             input,
             pruning,
             pushdown,
+            scan_limit,
             metrics,
         }
     }
@@ -82,11 +86,15 @@ impl DisplayAs for StorageScanExec {
                 PushdownKind::Unsupported => "Unsupported",
             })
             .collect();
+        let scan_limit = self
+            .scan_limit
+            .map(|limit| limit.to_string())
+            .unwrap_or_else(|| "none".to_owned());
         write!(
             f,
             "StorageScanExec: manifests={manifests_after}/{manifests_before}, \
              files={files_after}/{files_before}, bytes={bytes_after}/{bytes_before}, \
-             pushdown=[{}]",
+             scan_limit={scan_limit}, pushdown=[{}]",
             pushdown.join(", ")
         )
     }
@@ -161,6 +169,7 @@ impl ExecutionPlan for StorageScanExec {
             input,
             self.pruning,
             self.pushdown.clone(),
+            self.scan_limit,
         )))
     }
 
