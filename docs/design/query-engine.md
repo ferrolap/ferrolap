@@ -241,9 +241,11 @@ label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, labe
 4. NaN（任意载荷，含 `-NaN`）：`=`、`<`、`<=`、`>`、`>=` 的结果都不是 TRUE。本片定成 IEEE 关系运算的 **FALSE**，不定成 SQL UNKNOWN。特别地，`NaN = NaN` 不为 TRUE（即使位型相同，即使是 `CAST('NaN' AS DOUBLE)`）。若将来改 UNKNOWN，必须显式改文档并重做 `<>` / `NOT` 的裁剪表。
 5. `<>` / `!=` / `NOT (col = x)`：在 FALSE 口径下，`NaN <> x` 为 TRUE（含 `NaN <> NaN`）。NULL 比较仍是 UNKNOWN，WHERE 只保留 TRUE。`<>` 与 `NOT (=)` 对非 NULL 行应同真假。
 6. 跨类型常量：提升必须与执行器实际 CAST 一致。FLOAT 列对 FLOAT 常量在 f32 域比较，或先 `f64::from(f32)` 再按 DOUBLE 比（对 f32 值域等价）。DOUBLE 列：整数 / FLOAT 常量提升为 f64 后再比（与 DataFusion `numerical_coercion` 一致的路径可接受）。列被 CAST 成 DECIMAL / 字符串再比的谓词，不得做文件级 min/max 裁剪，除非另证与 `StatValue::F64` 数值序相同。
-7. 以上只是谓词比较，不是 MIN/MAX 聚合。聚合语义本片不定。
+7. 以上只是谓词比较，不是 MIN/MAX 聚合。聚合语义本片不定。DataFusion 默认的 MIN/MAX 仍可能走库的 totalOrder；这只是依赖库现状，不是本片冻结的产品语义。
 
-实现：在比较进入 Arrow totalOrder 之前拦截或包装。查询会话在 TypeCoercion 之后、以及在 `SimplifyExpressions` 之前的优化轮次中，把 FLOAT/DOUBLE 的比较、`IN`、`BETWEEN` 改写成内部 IEEE 关系运算（不注册为 SQL 函数，不是产品语法）。残余 `FilterExec`、常量折叠、`IN` 走同一条路。
+实现：在比较进入 Arrow totalOrder 之前拦截或包装。查询会话在 TypeCoercion 之后、以及在 `SimplifyExpressions` 之前的优化轮次中，把 FLOAT/DOUBLE 的比较、`IN`（含 `IN (SELECT …)`）、`BETWEEN` 改写成内部 IEEE 关系运算（不注册为 SQL 函数，不是产品语法）。残余 `FilterExec`、常量折叠、`IN` 走同一条路。
+
+专项验收：必须有执行器单元测试与 SQL/SLT 表格式用例，至少锁住 ±0、±Inf、规范 qNaN、不同载荷 NaN、`-NaN`、次正规、NULL、整数常量、FLOAT vs DOUBLE 常量；断言 `=` / `<>` / `<` / `>`，以及 `isnan`（若函数可见）。对齐之前用这张表暴露与默认 DataFusion 的差异（尤其 `+NaN > +Inf`、`-NaN < -Inf`、`NaN = NaN`）。合入门禁：这三种默认库行为不得再出现在 WHERE 真值里。
 
 Parquet 页 / row group 级统计裁剪：若仍按 totalOrder 跳过，会与执行器不一致。门禁 A 对此保持保守：浮点比较不交给 `ParquetSource` 做统计跳过，由残余 Filter 按本条数值序求值。文件级浮点裁剪仍关闭（保留 `strip_floats`），本片不打开 S10。
 

@@ -1,9 +1,9 @@
 //! FLOAT / DOUBLE 谓词比较：IEEE-754 数值序（存储 r3.20 §8.6，查询引擎门禁 A）。
 //!
 //! DataFusion / Arrow 默认比较走 totalOrder。本模块在进入该路径之前，把
-//! FLOAT / DOUBLE 的比较、`IN`、`BETWEEN` 改写成内部 IEEE 关系运算，使残余
-//! `FilterExec`、常量折叠与 `IN` 走同一条路。内部函数不注册到 SQL 名空间，
-//! 不是产品承诺的语法。
+//! FLOAT / DOUBLE 的比较、`IN`（含 `IN (SELECT …)`）、`BETWEEN` 改写成内部
+//! IEEE 关系运算，使残余 `FilterExec`、常量折叠与 `IN` 走同一条路。内部函数
+//! 不注册到 SQL 名空间，不是产品承诺的语法。
 
 use std::ops::Not;
 use std::sync::{Arc, LazyLock};
@@ -12,16 +12,17 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanBuilder, Float32Array, Float64Array,
 };
 use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
-use datafusion::common::DFSchema;
-use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, DFSchema, ExprSchema, ScalarValue};
 use datafusion::common::{Result as DfResult, exec_err};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::ExprSchemable;
-use datafusion::logical_expr::expr::{Between, InList, ScalarFunction};
+use datafusion::logical_expr::LogicalPlanBuilder;
+use datafusion::logical_expr::expr::{Between, Case, Exists, InList, InSubquery, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::logical_plan::{Join, Subquery};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{
     BinaryExpr, ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF,
@@ -185,6 +186,14 @@ fn is_float_pruning_unsafe(expr: &Expr, schema: &DFSchema) -> bool {
                 unsafe_cmp = true;
                 return Ok(TreeNodeRecursion::Stop);
             }
+            Expr::InSubquery(InSubquery {
+                expr: inner,
+                subquery,
+                ..
+            }) if expr_is_float(inner, schema) || subquery_output_is_float(subquery) => {
+                unsafe_cmp = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
             _ => {}
         }
         Ok(TreeNodeRecursion::Continue)
@@ -200,11 +209,17 @@ impl RewriteFloatComparisons {
     fn rewrite_node(&self, plan: LogicalPlan) -> DfResult<Transformed<LogicalPlan>> {
         let schema = input_schema(&plan)?;
         let name_preserver = NamePreserver::new(&plan);
-        plan.map_expressions(|expr| {
+        let exprs = plan.map_expressions(|expr| {
             let saved = name_preserver.save(&expr);
             rewrite_expr_tree(expr, &schema)
                 .map(|transformed| transformed.update_data(|expr| saved.restore(expr)))
-        })
+        })?;
+        let join = rewrite_float_join_keys(exprs.data)?;
+        if exprs.transformed || join.transformed {
+            Ok(Transformed::yes(join.data))
+        } else {
+            Ok(Transformed::no(join.data))
+        }
     }
 }
 
@@ -306,6 +321,22 @@ fn rewrite_one(expr: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
                 disjunction
             }))
         }
+        Expr::InSubquery(InSubquery {
+            expr: inner,
+            subquery,
+            negated,
+        }) => {
+            if !expr_is_float(&inner, schema) && !subquery_output_is_float(&subquery) {
+                return Ok(Transformed::no(Expr::InSubquery(InSubquery {
+                    expr: inner,
+                    subquery,
+                    negated,
+                })));
+            }
+            Ok(Transformed::yes(rewrite_in_subquery(
+                *inner, subquery, negated, schema,
+            )?))
+        }
         Expr::Between(Between {
             expr: inner,
             negated,
@@ -343,6 +374,135 @@ fn expr_is_float(expr: &Expr, schema: &DFSchema) -> bool {
             Expr::Literal(ScalarValue::Float32(_) | ScalarValue::Float64(_), _)
         ),
     }
+}
+
+fn subquery_output_is_float(subquery: &Subquery) -> bool {
+    subquery
+        .subquery
+        .schema()
+        .fields()
+        .first()
+        .is_some_and(|field| matches!(field.data_type(), DataType::Float32 | DataType::Float64))
+}
+
+fn to_outer_reference(expr: Expr, outer_schema: &DFSchema) -> DfResult<Expr> {
+    expr.transform_up(|expr| match expr {
+        Expr::Column(col) => {
+            let field = outer_schema.field_from_column(&col)?;
+            Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                Arc::clone(field),
+                col,
+            )))
+        }
+        Expr::OuterReferenceColumn(_, _) => Ok(Transformed::no(expr)),
+        _ => Ok(Transformed::no(expr)),
+    })
+    .map(|transformed| transformed.data)
+}
+
+fn exists_subquery(subquery: &Subquery, filter: Expr) -> DfResult<Expr> {
+    let plan = LogicalPlanBuilder::from(subquery.subquery.as_ref().clone())
+        .filter(filter)?
+        .build()?;
+    let outer_ref_columns = plan.all_out_ref_exprs();
+    Ok(Expr::Exists(Exists {
+        subquery: Subquery {
+            subquery: Arc::new(plan),
+            outer_ref_columns,
+            spans: subquery.spans.clone(),
+        },
+        negated: false,
+    }))
+}
+
+/// 把浮点 `IN (SELECT …)` / `NOT IN` 改写成带 IEEE 相等的 `EXISTS`，并保留
+/// 右侧含 NULL 时的三值逻辑。随后 Decorrelate 即使做成半连接，也不会再抽出
+/// 原生 `=` 作为连接键。
+fn rewrite_in_subquery(
+    inner: Expr,
+    subquery: Subquery,
+    negated: bool,
+    outer_schema: &DFSchema,
+) -> DfResult<Expr> {
+    if subquery.subquery.schema().fields().is_empty() {
+        return datafusion::common::plan_err!("IN 子查询需要单个输出表达式");
+    }
+    let left = to_outer_reference(inner, outer_schema)?;
+    let right = Expr::Column(Column::from(subquery.subquery.schema().qualified_field(0)));
+    let eq = call_ieee(IeeeOp::Eq, left, right);
+    let true_exists = exists_subquery(&subquery, Expr::IsTrue(Box::new(eq.clone())))?;
+    let null_exists = exists_subquery(&subquery, Expr::IsNull(Box::new(eq)))?;
+    Ok(Expr::Case(Case {
+        expr: None,
+        when_then_expr: vec![
+            (Box::new(true_exists), Box::new(lit(!negated))),
+            (
+                Box::new(null_exists),
+                Box::new(Expr::Literal(ScalarValue::Boolean(None), None)),
+            ),
+        ],
+        else_expr: Some(Box::new(lit(negated))),
+    }))
+}
+
+/// 优化器后轮次里，若浮点相等已被抽成连接键（仍走 Arrow totalOrder），
+/// 把它移到 join filter，改走 IEEE 相等。
+fn rewrite_float_join_keys(plan: LogicalPlan) -> DfResult<Transformed<LogicalPlan>> {
+    let LogicalPlan::Join(join) = plan else {
+        return Ok(Transformed::no(plan));
+    };
+    let Join {
+        left,
+        right,
+        on,
+        filter,
+        join_type,
+        join_constraint,
+        schema,
+        null_equality,
+        null_aware,
+    } = join;
+    let mut kept_on = Vec::with_capacity(on.len());
+    let mut ieee_filters = Vec::new();
+    for (left_expr, right_expr) in on {
+        if expr_is_float(&left_expr, left.schema()) || expr_is_float(&right_expr, right.schema()) {
+            ieee_filters.push(call_ieee(IeeeOp::Eq, left_expr, right_expr));
+        } else {
+            kept_on.push((left_expr, right_expr));
+        }
+    }
+    if ieee_filters.is_empty() {
+        return Ok(Transformed::no(LogicalPlan::Join(Join {
+            left,
+            right,
+            on: kept_on,
+            filter,
+            join_type,
+            join_constraint,
+            schema,
+            null_equality,
+            null_aware,
+        })));
+    }
+    let filter = match filter {
+        Some(existing) => Some(
+            ieee_filters
+                .into_iter()
+                .fold(existing, |acc, item| acc.and(item)),
+        ),
+        None => conjunction(ieee_filters),
+    };
+    Ok(Transformed::yes(LogicalPlan::Join(Join {
+        left,
+        right,
+        on: kept_on,
+        filter,
+        join_type,
+        join_constraint,
+        schema,
+        null_equality,
+        null_aware,
+    })))
 }
 
 #[derive(Debug, Eq, PartialEq, Hash)]
@@ -887,6 +1047,217 @@ mod tests {
                 )
                 .await,
                 vec![2]
+            );
+            // 0.1 两个提升方向：f32(0.1) 提升为 f64 后与双精度字面量 0.1 不相等。
+            assert_ne!(f64::from(0.1f32), 0.1f64);
+            // FLOAT 列对 DOUBLE 常量：列先提升为 f64 再比，f32(0.1) 不等于 0.1f64。
+            assert!(
+                ids(
+                    &ctx,
+                    "SELECT id FROM td WHERE f = CAST(0.1 AS DOUBLE) ORDER BY id"
+                )
+                .await
+                .is_empty()
+            );
+            // DOUBLE 列对 FLOAT 常量：常量按 f32 舍入后再提升为 f64。
+            // 行 2 的 d 是 0.1f64，不应命中；下面另建一行锁住舍入后的值。
+            assert!(
+                ids(
+                    &ctx,
+                    "SELECT id FROM td WHERE d = CAST(0.1 AS FLOAT) ORDER BY id"
+                )
+                .await
+                .is_empty()
+            );
+            let rounded = RecordBatch::try_new(
+                Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("d", DataType::Float64, true),
+                ])),
+                vec![
+                    Arc::new(datafusion::arrow::array::Int32Array::from(vec![1, 2])),
+                    Arc::new(Float64Array::from(vec![
+                        Some(0.1f64),
+                        Some(f64::from(0.1f32)),
+                    ])),
+                ],
+            )
+            .unwrap();
+            let rounded_table = MemTable::try_new(rounded.schema(), vec![vec![rounded]]).unwrap();
+            ctx.register_table("tr", Arc::new(rounded_table)).unwrap();
+            assert_eq!(
+                ids(
+                    &ctx,
+                    "SELECT id FROM tr WHERE d = CAST(0.1 AS FLOAT) ORDER BY id"
+                )
+                .await,
+                vec![2]
+            );
+            assert_eq!(
+                ids(
+                    &ctx,
+                    "SELECT id FROM tr WHERE d = CAST(0.1 AS DOUBLE) ORDER BY id"
+                )
+                .await,
+                vec![1]
+            );
+        })
+    }
+
+    #[test]
+    fn float_in_subquery_is_rewritten_to_ieee_eq_before_join_keys() {
+        // 子查询物理执行需要 tokio 运行时，本 crate 不用 tokio 跑执行；
+        // 真值与三值逻辑由 ferrolap-session 与 SLT 锁定。这里锁住优化后的
+        // 计划：成员比较走 IEEE，而不是被抽成原生等值连接键。
+        block_on(async {
+            let ctx = ieee_ctx().await;
+            register_specials(&ctx).await;
+            let plan = ctx
+                .sql("SELECT id FROM t WHERE d IN (SELECT d FROM t WHERE id = 5)")
+                .await
+                .unwrap()
+                .into_optimized_plan()
+                .unwrap();
+            let text = plan.display_indent().to_string();
+            assert!(
+                text.contains("ferrolap_ieee_eq"),
+                "IN 子查询应改写为 IEEE 相等：{text}"
+            );
+            for needle in [
+                "Join: t.d =",
+                "Join: d =",
+                "LeftSemi Join: t.d",
+                "LeftMark Join: t.d",
+            ] {
+                assert!(
+                    !text.contains(needle),
+                    "不得把浮点 IN 抽成原生等值连接键（含 {needle}）：{text}"
+                );
+            }
+
+            let not_in = ctx
+                .sql("SELECT id FROM t WHERE d NOT IN (SELECT d FROM t WHERE id IN (9, 10))")
+                .await
+                .unwrap()
+                .into_optimized_plan()
+                .unwrap();
+            let not_in_text = not_in.display_indent().to_string();
+            assert!(
+                not_in_text.contains("ferrolap_ieee_eq"),
+                "NOT IN 子查询也应走 IEEE 相等：{not_in_text}"
+            );
+        })
+    }
+
+    #[test]
+    fn default_datafusion_in_subquery_matches_same_payload_nan() {
+        block_on(async {
+            let ctx = default_ctx().await;
+            register_specials(&ctx).await;
+            assert_eq!(
+                ids(
+                    &ctx,
+                    "SELECT id FROM t WHERE d IN (SELECT d FROM t WHERE id = 5) ORDER BY id"
+                )
+                .await,
+                vec![5],
+                "对齐之前：默认库把同载荷 NaN IN 子查询当成匹配"
+            );
+        })
+    }
+
+    #[test]
+    fn ieee_session_float_column_compares_specials() {
+        block_on(async {
+            let ctx = ieee_ctx().await;
+            let ids_arr =
+                datafusion::arrow::array::Int32Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            let f = datafusion::arrow::array::Float32Array::from(vec![
+                Some(0.0),
+                Some(-0.0),
+                Some(f32::INFINITY),
+                Some(f32::NEG_INFINITY),
+                Some(f32::NAN),
+                Some(f32::from_bits(0x7FC0_0001)),
+                Some(f32::from_bits(0xFFC0_0000)),
+                Some(f32::from_bits(1)),
+                None,
+                Some(1.0),
+                Some(-1.0),
+            ]);
+            let batch = RecordBatch::try_new(
+                Arc::new(datafusion::arrow::datatypes::Schema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("f", DataType::Float32, true),
+                ])),
+                vec![Arc::new(ids_arr), Arc::new(f)],
+            )
+            .unwrap();
+            let table = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+            ctx.register_table("tf", Arc::new(table)).unwrap();
+            assert!(
+                ids(
+                    &ctx,
+                    "SELECT id FROM tf WHERE f > CAST('Infinity' AS FLOAT)"
+                )
+                .await
+                .is_empty()
+            );
+            assert!(
+                ids(
+                    &ctx,
+                    "SELECT id FROM tf WHERE f < CAST('-Infinity' AS FLOAT)"
+                )
+                .await
+                .is_empty()
+            );
+            assert!(
+                ids(&ctx, "SELECT id FROM tf WHERE f = CAST('NaN' AS FLOAT)")
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(
+                ids(
+                    &ctx,
+                    "SELECT id FROM tf WHERE f <> CAST('NaN' AS FLOAT) ORDER BY id"
+                )
+                .await,
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 10, 11]
+            );
+            assert_eq!(
+                ids(&ctx, "SELECT id FROM tf WHERE f < 0 ORDER BY id").await,
+                vec![4, 11]
+            );
+            assert_eq!(
+                ids(&ctx, "SELECT id FROM tf WHERE f > 0 ORDER BY id").await,
+                vec![3, 8, 10]
+            );
+        })
+    }
+
+    #[test]
+    fn in_list_and_between_keep_null_three_valued_logic() {
+        block_on(async {
+            let ctx = ieee_ctx().await;
+            assert_eq!(
+                bools(&ctx, "SELECT CAST(NULL AS DOUBLE) IN (1.0)").await,
+                vec![None]
+            );
+            assert_eq!(
+                bools(&ctx, "SELECT 1.0 IN (CAST(NULL AS DOUBLE))").await,
+                vec![None]
+            );
+            assert_eq!(
+                bools(&ctx, "SELECT 1.0 NOT IN (CAST(NULL AS DOUBLE))").await,
+                vec![None]
+            );
+            assert_eq!(
+                bools(&ctx, "SELECT 1.0 NOT IN (1.0, CAST(NULL AS DOUBLE))").await,
+                vec![Some(false)]
+            );
+            assert_eq!(
+                bools(&ctx, "SELECT 1.0 BETWEEN 0 AND CAST(NULL AS DOUBLE)").await,
+                vec![None]
             );
         })
     }

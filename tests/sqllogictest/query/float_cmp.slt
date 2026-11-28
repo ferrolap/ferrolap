@@ -186,3 +186,114 @@ SELECT Id FROM Specials WHERE isnan(D) ORDER BY Id
 ----
 5
 6
+
+# ---- FLOAT 特殊值行的 <> / < / > ----
+
+query I
+SELECT Id FROM Specials WHERE F > CAST('Infinity' AS FLOAT) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE F < CAST('-Infinity' AS FLOAT) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE F = CAST('NaN' AS FLOAT) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE F <> CAST('NaN' AS FLOAT) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+9
+10
+11
+
+query I
+SELECT Id FROM Specials WHERE F < 0 ORDER BY Id
+----
+4
+10
+
+query I
+SELECT Id FROM Specials WHERE F > 0 ORDER BY Id
+----
+3
+7
+9
+11
+
+# ---- 0.1 两个提升方向 ----
+
+statement ok
+CREATE TABLE Promotions (Id INT, F FLOAT, D DOUBLE) DUPLICATE KEY (Id)
+
+statement count 2
+INSERT INTO Promotions VALUES
+  (1, CAST(0.1 AS FLOAT), CAST(0.1 AS DOUBLE)),
+  (2, CAST(0.1 AS FLOAT), CAST(CAST(0.1 AS FLOAT) AS DOUBLE))
+
+query I
+SELECT Id FROM Promotions WHERE F = CAST(0.1 AS FLOAT) ORDER BY Id
+----
+1
+2
+
+query I
+SELECT Id FROM Promotions WHERE F = CAST(0.1 AS DOUBLE) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Promotions WHERE D = CAST(0.1 AS FLOAT) ORDER BY Id
+----
+2
+
+query I
+SELECT Id FROM Promotions WHERE D = CAST(0.1 AS DOUBLE) ORDER BY Id
+----
+1
+
+# ---- IN (SELECT)：同载荷 NaN 不匹配，异号零匹配；NOT IN 含 NULL 为 UNKNOWN ----
+
+statement ok
+CREATE TABLE RightSide (Id INT, D DOUBLE) DUPLICATE KEY (Id)
+
+statement count 4
+INSERT INTO RightSide VALUES
+  (1, 0.0),
+  (5, CAST('NaN' AS DOUBLE)),
+  (8, NULL),
+  (9, 1.0)
+
+query I
+SELECT Id FROM Specials WHERE D IN (SELECT D FROM RightSide WHERE Id = 5) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE D IN (SELECT D FROM RightSide WHERE Id = 1) ORDER BY Id
+----
+1
+2
+
+query I
+SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 9) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+10
+11
+
+query I
+SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id IN (8, 9)) ORDER BY Id
+----

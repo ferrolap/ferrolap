@@ -121,4 +121,102 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         ids(&session, "SELECT Id FROM Specials WHERE F = 1 ORDER BY Id").await,
         vec![9]
     );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE F <> CAST('NaN' AS FLOAT) ORDER BY Id"
+        )
+        .await,
+        vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
+    );
+    assert_eq!(
+        ids(&session, "SELECT Id FROM Specials WHERE F < 0 ORDER BY Id").await,
+        vec![4, 10]
+    );
+    assert_eq!(
+        ids(&session, "SELECT Id FROM Specials WHERE F > 0 ORDER BY Id").await,
+        vec![3, 7, 9, 11]
+    );
+    exec(
+        &session,
+        "CREATE TABLE Promotions (Id INT, F FLOAT, D DOUBLE) DUPLICATE KEY (Id)",
+    )
+    .await;
+    exec(
+        &session,
+        "INSERT INTO Promotions VALUES
+          (1, CAST(0.1 AS FLOAT), CAST(0.1 AS DOUBLE)),
+          (2, CAST(0.1 AS FLOAT), CAST(CAST(0.1 AS FLOAT) AS DOUBLE))",
+    )
+    .await;
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Promotions WHERE F = CAST(0.1 AS FLOAT) ORDER BY Id"
+        )
+        .await,
+        vec![1, 2]
+    );
+    assert!(
+        ids(
+            &session,
+            "SELECT Id FROM Promotions WHERE F = CAST(0.1 AS DOUBLE) ORDER BY Id"
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Promotions WHERE D = CAST(0.1 AS FLOAT) ORDER BY Id"
+        )
+        .await,
+        vec![2]
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Promotions WHERE D = CAST(0.1 AS DOUBLE) ORDER BY Id"
+        )
+        .await,
+        vec![1]
+    );
+    exec(
+        &session,
+        "CREATE TABLE RightSide (Id INT, D DOUBLE) DUPLICATE KEY (Id)",
+    )
+    .await;
+    exec(
+        &session,
+        "INSERT INTO RightSide VALUES
+          (1, 0.0),
+          (5, CAST('NaN' AS DOUBLE)),
+          (8, NULL),
+          (9, 1.0)",
+    )
+    .await;
+    assert!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D IN (SELECT D FROM RightSide WHERE Id = 5) ORDER BY Id"
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D IN (SELECT D FROM RightSide WHERE Id = 1) ORDER BY Id"
+        )
+        .await,
+        vec![1, 2]
+    );
+    assert!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id IN (8, 9)) ORDER BY Id"
+        )
+        .await
+        .is_empty()
+    );
 }
