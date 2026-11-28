@@ -219,6 +219,15 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await
         .is_empty()
     );
+    // 左侧 NULL 对非空右侧也是 UNKNOWN，不得因 NOT IN 而留下 Id=8。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 9) ORDER BY Id"
+        )
+        .await,
+        vec![1, 2, 3, 4, 5, 6, 7, 10, 11]
+    );
     // 相关 IN 子查询带 OFFSET：右侧每个 Id 只有一行，OFFSET 1 后行集为空。
     assert!(
         ids(

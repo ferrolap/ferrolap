@@ -18,7 +18,7 @@ use datafusion::common::{Result as DfResult, exec_err};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::functions_aggregate::expr_fn::bool_or;
+use datafusion::functions_aggregate::expr_fn::{bool_or, count};
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::ExprFunctionExt;
 use datafusion::logical_expr::ExprSchemable;
@@ -646,6 +646,7 @@ fn attach_one_in_subquery(
     let rn_name = format!("__ferrolap_ieee_rn_{index}");
     let has_eq_name = format!("__ferrolap_ieee_has_eq_{index}");
     let has_null_name = format!("__ferrolap_ieee_has_null_{index}");
+    let has_row_name = format!("__ferrolap_ieee_has_row_{index}");
 
     let left_cols: Vec<Expr> = input
         .schema()
@@ -718,7 +719,7 @@ fn attach_one_in_subquery(
     let flags = LogicalPlanBuilder::from(joined)
         .project([
             col_name(&rid_name),
-            left_expr.alias(&left_name),
+            left_expr.clone().alias(&left_name),
             output.alias(&val_name),
         ])?
         .aggregate(
@@ -731,6 +732,7 @@ fn attach_one_in_subquery(
                 ))
                 .alias(&has_eq_name),
                 bool_or(col_name(&val_name).is_null()).alias(&has_null_name),
+                count(lit(1i64)).alias(&has_row_name),
             ],
         )?
         .build()?;
@@ -741,6 +743,7 @@ fn attach_one_in_subquery(
             col_name(&rid_name).alias(&flag_rid_name),
             col_name(&has_eq_name),
             col_name(&has_null_name),
+            col_name(&has_row_name),
         ])?
         .build()?;
     let result = LogicalPlanBuilder::from(left_with_rid)
@@ -752,12 +755,16 @@ fn attach_one_in_subquery(
         )?
         .build()?;
 
+    // NULL IN 非空集合为 UNKNOWN（即使右侧没有 NULL）。
+    let unknown = col_name(&has_null_name).or(left_expr
+        .is_null()
+        .and(col_name(&has_row_name).gt(lit(0i64))));
     let membership = Expr::Case(Case {
         expr: None,
         when_then_expr: vec![
             (Box::new(col_name(&has_eq_name)), Box::new(lit(!negated))),
             (
-                Box::new(col_name(&has_null_name)),
+                Box::new(unknown),
                 Box::new(Expr::Literal(ScalarValue::Boolean(None), None)),
             ),
         ],
