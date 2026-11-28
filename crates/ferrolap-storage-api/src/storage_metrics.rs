@@ -59,7 +59,7 @@ impl StagingGcMetrics {
 
     /// 将一次已完成轮次的 `StagedOrphanGcStats` 累加进去，并更新上次完成时间。
     ///
-    /// `now` 为该轮收集使用的时刻，写入为 Unix 秒（早于纪元则记 0）。
+    /// `now` 为该轮收集完成时的墙钟，写入为 Unix 秒（早于纪元则记 0）。
     /// 删除数为 0 的成功轮同样更新时间。
     pub fn record_completed(&self, stats: &StagedOrphanGcStats, now: SystemTime) {
         self.scanned_total
@@ -135,7 +135,7 @@ impl TableHeadGauges {
 
     /// 写入或覆盖该表当前表头的文件数与 Manifest 数。
     ///
-    /// 版本不高于已记录版本的写入被忽略；已 DROP 的 `table_id` 不会被重新插入。
+    /// 比已记录版本更旧的写入被忽略；已 DROP 的 `table_id` 不会被重新插入。
     pub fn set(&self, table: TableId, version: Version, num_files: u32, num_manifests: u32) {
         let mut inner = self.lock();
         match inner.get(&table) {
