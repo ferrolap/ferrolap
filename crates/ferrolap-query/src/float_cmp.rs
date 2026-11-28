@@ -1464,7 +1464,10 @@ fn push_left_into(
                 order_by.push(sort);
             }
             *ctx.limit_seq += 1;
-            let rn_name = format!("__ferrolap_ieee_rn_{}", ctx.limit_seq);
+            let rn_name = unique_name_in_schema(
+                &format!("__ferrolap_ieee_rn_{}", ctx.limit_seq),
+                input.schema(),
+            );
             let input =
                 null_right_when_absent(input, ctx.left_schema, ctx.present_name, ctx.rid_name)?;
             apply_limit_preserving_outer(
@@ -1515,7 +1518,10 @@ fn push_left_into(
                     ctx.output_name,
                 )?;
                 *ctx.limit_seq += 1;
-                let dn_name = format!("__ferrolap_ieee_dn_{}", ctx.limit_seq);
+                let dn_name = unique_name_in_schema(
+                    &format!("__ferrolap_ieee_dn_{}", ctx.limit_seq),
+                    input.schema(),
+                );
                 apply_distinct_all_preserving_outer(
                     input,
                     user_cols,
@@ -1557,7 +1563,10 @@ fn push_left_into(
                     }
                 }
                 *ctx.limit_seq += 1;
-                let dn_name = format!("__ferrolap_ieee_dn_{}", ctx.limit_seq);
+                let dn_name = unique_name_in_schema(
+                    &format!("__ferrolap_ieee_dn_{}", ctx.limit_seq),
+                    input.schema(),
+                );
                 let input = apply_distinct_on_preserving_outer(
                     input,
                     on_expr,
@@ -1635,8 +1644,14 @@ fn join_right_inner(
 ) -> DfResult<LogicalPlan> {
     // 用左外连接保留外侧行。present 不作为非空常量出现在连接右侧，
     // 而在连接之后用「右侧键 IS NOT NULL」生成，避免逻辑/物理空性不一致。
-    let left_key = format!("{present_name}_lk");
-    let right_key = format!("{present_name}_rk");
+    let original_left_schema = left.schema().as_ref().clone();
+    let mut taken = schema_reserved_idents(&original_left_schema);
+    taken.extend(schema_reserved_idents(right.schema()));
+    taken.extend(keep_right_names.iter().cloned());
+    taken.insert(right_alias.to_string());
+    taken.insert(present_name.to_string());
+    let left_key = unique_preferred_ident(&format!("{present_name}_lk"), &mut taken);
+    let right_key = unique_preferred_ident(&format!("{present_name}_rk"), &mut taken);
     let mut left_proj = left_col_exprs(&left);
     left_proj.push(lit(1i64).alias(&left_key));
     let left = LogicalPlanBuilder::from(left).project(left_proj)?.build()?;
@@ -1674,7 +1689,10 @@ fn join_right_inner(
         .build()?;
     let mut exprs = Vec::new();
     for col in joined.schema().columns() {
-        if col.name == left_key || col.name == right_key {
+        // 只去掉本步加入的辅助键，不得按裸名误删外侧同名用户列。
+        let is_join_key = (col.name == left_key || col.name == right_key)
+            && !is_same_schema_column(&col, &original_left_schema);
+        if is_join_key {
             continue;
         }
         exprs.push(Expr::Column(col));
@@ -1803,6 +1821,43 @@ fn unique_internal_ident(
     }
 }
 
+fn unique_preferred_ident(
+    preferred: &str,
+    taken: &mut std::collections::HashSet<String>,
+) -> String {
+    if taken.insert(preferred.to_string()) {
+        return preferred.to_string();
+    }
+    unique_internal_ident(&format!("{preferred}_"), 1, taken)
+}
+
+fn unique_name_in_schema(preferred: &str, schema: &DFSchema) -> String {
+    let mut taken = schema_reserved_idents(schema);
+    unique_preferred_ident(preferred, &mut taken)
+}
+
+fn unique_present_ident(
+    prefix: &str,
+    start: usize,
+    taken: &mut std::collections::HashSet<String>,
+) -> String {
+    // present 还会派生 _lk / _rk 连接辅助键，须一并避让。
+    let mut suffix = start;
+    loop {
+        let candidate = format!("{prefix}{suffix}");
+        let left_key = format!("{candidate}_lk");
+        let right_key = format!("{candidate}_rk");
+        if !taken.contains(&candidate) && !taken.contains(&left_key) && !taken.contains(&right_key)
+        {
+            taken.insert(candidate.clone());
+            taken.insert(left_key);
+            taken.insert(right_key);
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 fn attach_one_in_subquery(
     input: LogicalPlan,
     left_expr: Expr,
@@ -1820,7 +1875,7 @@ fn attach_one_in_subquery(
     let has_row_name = unique_internal_ident("__ferrolap_ieee_has_row_", index, &mut taken);
     let left_name = unique_internal_ident("__ferrolap_ieee_in_left_", index, &mut taken);
     let right_alias = unique_internal_ident("__ferrolap_ieee_in_right_", index, &mut taken);
-    let present_name = unique_internal_ident("__ferrolap_ieee_in_present_", index, &mut taken);
+    let present_name = unique_present_ident("__ferrolap_ieee_in_present_", index, &mut taken);
     let rid_name = unique_internal_ident("__ferrolap_ieee_in_rid_", index, &mut taken);
     let out_name = unique_internal_ident("__ferrolap_ieee_subq_out_", index, &mut taken);
 

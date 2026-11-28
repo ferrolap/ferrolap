@@ -602,3 +602,19 @@ query I
 SELECT __ferrolap_ieee_in_right_0.Id FROM (SELECT Id, D, CAST(Id AS DOUBLE) AS __ferrolap_ieee_subq_out_0 FROM InLimit) AS __ferrolap_ieee_in_right_0 WHERE __ferrolap_ieee_in_right_0.D IN (SELECT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY __ferrolap_ieee_in_right_0.Id
 ----
 1
+
+# 连接辅助键不得按裸名删掉外侧同名用户列
+query I
+SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_in_present_0_rk FROM InLimit) a WHERE a.__ferrolap_ieee_in_present_0_rk IN (SELECT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY a.Id
+----
+1
+
+query I
+SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_rn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_rn_1 IN (SELECT b.D FROM InLimit b WHERE b.Id = 1 ORDER BY b.Id LIMIT 1) ORDER BY a.Id
+----
+1
+
+query I
+SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_dn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_dn_1 IN (SELECT DISTINCT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY a.Id
+----
+1

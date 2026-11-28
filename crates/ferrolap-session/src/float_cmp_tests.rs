@@ -674,4 +674,29 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1]
     );
+    // 连接辅助键不得按裸名删掉外侧同名用户列。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_in_present_0_rk FROM InLimit) a WHERE a.__ferrolap_ieee_in_present_0_rk IN (SELECT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_rn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_rn_1 IN (SELECT b.D FROM InLimit b WHERE b.Id = 1 ORDER BY b.Id LIMIT 1) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_dn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_dn_1 IN (SELECT DISTINCT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
 }
