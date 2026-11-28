@@ -1,0 +1,188 @@
+# FLOAT / DOUBLE 谓词比较：IEEE-754 数值序（门禁 A）
+# 表格式用例锁住 ±0、±Inf、规范 qNaN、-NaN、次正规、NULL、整数常量、
+# FLOAT vs DOUBLE 常量；断言 = / <> / < / >，以及 isnan（若函数可见）。
+# 合入门禁：+NaN > +Inf、-NaN < -Inf、NaN = NaN 不得出现在 WHERE 真值里。
+
+statement ok
+CREATE DATABASE FloatCmp
+
+statement ok
+USE FloatCmp
+
+statement ok
+CREATE TABLE Specials (Id INT, D DOUBLE, F FLOAT) DUPLICATE KEY (Id)
+
+statement count 11
+INSERT INTO Specials VALUES
+  (1, 0.0, 0.0),
+  (2, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+  (3, CAST('Infinity' AS DOUBLE), CAST('Infinity' AS FLOAT)),
+  (4, CAST('-Infinity' AS DOUBLE), CAST('-Infinity' AS FLOAT)),
+  (5, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT)),
+  (6, CAST('-NaN' AS DOUBLE), CAST('-NaN' AS FLOAT)),
+  (7, CAST('4.9406564584124654e-324' AS DOUBLE), CAST('1.401298464324817e-45' AS FLOAT)),
+  (8, NULL, NULL),
+  (9, 1.0, 1.0),
+  (10, -1.0, -1.0),
+  (11, 2.0, 2.0)
+
+# ---- 合入门禁：这三种默认库行为不得再出现在 WHERE 真值里 ----
+
+query I
+SELECT Id FROM Specials WHERE D > CAST('Infinity' AS DOUBLE) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE D < CAST('-Infinity' AS DOUBLE) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE D = CAST('NaN' AS DOUBLE) ORDER BY Id
+----
+
+# ---- 符号零 ----
+
+query I
+SELECT Id FROM Specials WHERE D = 0 ORDER BY Id
+----
+1
+2
+
+query I
+SELECT Id FROM Specials WHERE D = CAST('-0.0' AS DOUBLE) ORDER BY Id
+----
+1
+2
+
+query I
+SELECT Id FROM Specials WHERE D > CAST('-0.0' AS DOUBLE) ORDER BY Id
+----
+3
+7
+9
+11
+
+query I
+SELECT Id FROM Specials WHERE D < CAST('0.0' AS DOUBLE) ORDER BY Id
+----
+4
+10
+
+# ---- ±Inf 为可比较端点 ----
+
+query I
+SELECT Id FROM Specials WHERE D = CAST('Infinity' AS DOUBLE) ORDER BY Id
+----
+3
+
+query I
+SELECT Id FROM Specials WHERE D = CAST('-Infinity' AS DOUBLE) ORDER BY Id
+----
+4
+
+query I
+SELECT Id FROM Specials WHERE D < CAST('Infinity' AS DOUBLE) ORDER BY Id
+----
+1
+2
+4
+7
+9
+10
+11
+
+# ---- 次正规按有限值 ----
+
+query I
+SELECT Id FROM Specials WHERE D > 0 AND D < 1 ORDER BY Id
+----
+7
+
+# ---- NaN：= 不是 TRUE；<> 为 TRUE（含 NaN <> NaN）；NULL 不进 WHERE ----
+
+query I
+SELECT Id FROM Specials WHERE D <> CAST('NaN' AS DOUBLE) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+9
+10
+11
+
+query I
+SELECT Id FROM Specials WHERE NOT (D = CAST('NaN' AS DOUBLE)) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+9
+10
+11
+
+query I
+SELECT Id FROM Specials WHERE D < 0 ORDER BY Id
+----
+4
+10
+
+query I
+SELECT Id FROM Specials WHERE D > 0 ORDER BY Id
+----
+3
+7
+9
+11
+
+# ---- 整数常量、FLOAT vs DOUBLE 常量 ----
+
+query I
+SELECT Id FROM Specials WHERE D = 1 ORDER BY Id
+----
+9
+
+query I
+SELECT Id FROM Specials WHERE F = 1 ORDER BY Id
+----
+9
+
+query I
+SELECT Id FROM Specials WHERE F = CAST(1.0 AS FLOAT) ORDER BY Id
+----
+9
+
+# ---- IN / BETWEEN ----
+
+query I
+SELECT Id FROM Specials WHERE D IN (1, CAST('Infinity' AS DOUBLE)) ORDER BY Id
+----
+3
+9
+
+query I
+SELECT Id FROM Specials WHERE D IN (CAST('NaN' AS DOUBLE)) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE D BETWEEN 0 AND 1 ORDER BY Id
+----
+1
+2
+7
+9
+
+# ---- isnan：若函数可见，锁住规范 qNaN 与 -NaN ----
+
+query I
+SELECT Id FROM Specials WHERE isnan(D) ORDER BY Id
+----
+5
+6

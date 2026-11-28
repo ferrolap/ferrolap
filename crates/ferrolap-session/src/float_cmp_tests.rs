@@ -1,0 +1,124 @@
+//! 门禁 A：经 EmbeddedSession 的 FLOAT/DOUBLE IEEE 数值序（与 .slt 表同一组 SQL）。
+
+use arrow::array::{Array, Int32Array};
+use ferrolap_protocol::QueryOutput;
+use futures::StreamExt;
+
+use super::{EmbeddedSession, Engine};
+
+async fn ids(session: &EmbeddedSession<'_>, sql: &str) -> Vec<i32> {
+    let result = session
+        .execute_sql(sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let QueryOutput::Rows { mut stream, .. } = result else {
+        panic!("{sql}: expected rows");
+    };
+    let mut out = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap_or_else(|| panic!("{sql}: {batch:?}"));
+        for i in 0..col.len() {
+            if !col.is_null(i) {
+                out.push(col.value(i));
+            }
+        }
+    }
+    out
+}
+
+async fn exec(session: &EmbeddedSession<'_>, sql: &str) {
+    session
+        .execute_sql(sql)
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+#[tokio::test]
+async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    exec(&session, "CREATE DATABASE FloatCmp").await;
+    exec(&session, "USE FloatCmp").await;
+    exec(
+        &session,
+        "CREATE TABLE Specials (Id INT, D DOUBLE, F FLOAT) DUPLICATE KEY (Id)",
+    )
+    .await;
+    exec(
+        &session,
+        "INSERT INTO Specials VALUES
+          (1, 0.0, 0.0),
+          (2, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+          (3, CAST('Infinity' AS DOUBLE), CAST('Infinity' AS FLOAT)),
+          (4, CAST('-Infinity' AS DOUBLE), CAST('-Infinity' AS FLOAT)),
+          (5, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT)),
+          (6, CAST('-NaN' AS DOUBLE), CAST('-NaN' AS FLOAT)),
+          (7, CAST('4.9406564584124654e-324' AS DOUBLE), CAST('1.401298464324817e-45' AS FLOAT)),
+          (8, NULL, NULL),
+          (9, 1.0, 1.0),
+          (10, -1.0, -1.0),
+          (11, 2.0, 2.0)",
+    )
+    .await;
+
+    assert!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D > CAST('Infinity' AS DOUBLE) ORDER BY Id"
+        )
+        .await
+        .is_empty()
+    );
+    assert!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D < CAST('-Infinity' AS DOUBLE) ORDER BY Id"
+        )
+        .await
+        .is_empty()
+    );
+    assert!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D = CAST('NaN' AS DOUBLE) ORDER BY Id"
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(
+        ids(&session, "SELECT Id FROM Specials WHERE D = 0 ORDER BY Id").await,
+        vec![1, 2]
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D <> CAST('NaN' AS DOUBLE) ORDER BY Id"
+        )
+        .await,
+        vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE isnan(D) ORDER BY Id"
+        )
+        .await,
+        vec![5, 6]
+    );
+    assert_eq!(
+        ids(&session, "SELECT Id FROM Specials WHERE D = 1 ORDER BY Id").await,
+        vec![9]
+    );
+    assert_eq!(
+        ids(&session, "SELECT Id FROM Specials WHERE F = 1 ORDER BY Id").await,
+        vec![9]
+    );
+}

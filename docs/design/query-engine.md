@@ -1,9 +1,10 @@
 # Ferrolap 查询引擎详细设计
 
-> **状态**：草案 v1.4.5。v1.4 已获架构师复审通过，v1.4.1 已补入复审中不阻断的建议。v1.4.2 将存储主引用改为 r3.12，并在 §9.8 写明：点查执行时绑定该语句的已提交 Snapshot（含本语句开始前本会话已成功提交的行），`TableReader::point_lookup` 使用已绑定快照、不得改绑，也不得使用早于本会话最近一次成功提交的过期快照。D1–D17 已定；基线为总体方案 **草案 v5** 与存储层详细设计 **r3.16**；与已冻结的 O1–O10 / S2–S12、元数据 QE-1～QE-12 对齐。接口形状不另造，查询引擎无独立 Unique 路径。
+> **状态**：草案 v1.4.6。v1.4 已获架构师复审通过，v1.4.1 已补入复审中不阻断的建议。v1.4.2 将存储主引用改为 r3.12，并在 §9.8 写明：点查执行时绑定该语句的已提交 Snapshot（含本语句开始前本会话已成功提交的行），`TableReader::point_lookup` 使用已绑定快照、不得改绑，也不得使用早于本会话最近一次成功提交的过期快照。D1–D18 已定；基线为总体方案 **草案 v5** 与存储层详细设计 **r3.16**；与已冻结的 O1–O10 / S2–S12、元数据 QE-1～QE-12 对齐。接口形状不另造，查询引擎无独立 Unique 路径。
 > **版本记录**：v1.4.3（2026-11-20）把正文和上游引用中的存储版本更新为 **r3.14**（先随决策 A 回写到 r3.13，再随架构师 M1 待决项结论同步到 r3.14，见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），点查 / 行存接口无变化，扫描接口只在 §9.3 的 `ScanRequest` 示意中补 `target_partitions`；上面 v1.4.2 的状态说明保持原样。存储 r3.14 的 `ScanRequest` 保留 `target_partitions`、去掉 `snapshot`，本文 §9.3 的 `ScanRequest` 示意已补 `target_partitions: usize`（快照由 `reader` 绑定，请求里不带 `snapshot`）。`projection` / `filters` / `bucket_filter` 的类型以及 `ScanPlan.files` 与存储 `file_groups` 的对应关系仍是查询侧的示意写法，尚未与存储 r3.14 §9.4 的公共类型逐项统一，留给查询引擎负责人在下一版处理。M1 的适配器以存储返回的 `file_groups`（每组对应一个 DataFusion 分区）为输入，`ScanPlan.files` 只是查询侧的示意。
 > **版本记录**：v1.4.4（2026-11-20，架构师决定）在 §3.4 补充 label 重复的 MySQL 错误映射。
 > **版本记录**：v1.4.5（2026-11-27，架构师对 PR #65 的 C1 定案）将分桶哈希冻结为 `BUCKET_SCHEME_V1`，并在 §9.4、S8、QE-2 写入跨类型强制转换与 colocate 的类型族规则（colocate 以 15:40 北京时间更正为准）。存储主引用改为 **r3.16**。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q-T13 仍开放。
+> **版本记录**：v1.4.6（2026-11-28，架构师对 M4 文件级浮点裁剪定案「问 1」）把 FLOAT/DOUBLE 谓词比较冻结为与存储 r3.20 §8.6 相同的 IEEE-754 数值序，写入 §3.6 与 §11.1 D18。落地之前不得把 DataFusion / Arrow 的库行为说成已冻结的产品语义。本片不打开文件级浮点裁剪，不定 MIN/MAX 聚合语义。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md`。Q-T13 与 issue #18 仍开放。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
@@ -229,6 +230,26 @@ label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, labe
 ### 3.5 预处理语句（phase1 M7）
 
 `COM_STMT_PREPARE` 时解析、绑定为带 `Placeholder` 的 `LogicalPlan` 并缓存；`EXECUTE` 时用 `LogicalPlan::with_param_values` 代入参数后再优化。“优化后计划缓存 + 参数敏感性标记”**建议**放到阶段 3 以后。
+
+### 3.6 FLOAT/DOUBLE 比较（WHERE / 谓词求值）
+
+架构师于 2026-11-28 定案（门禁 A）：FLOAT/DOUBLE 比较（WHERE / 谓词求值，含残余 `FilterExec`）采用与存储 r3.20 §8.6 相同的 IEEE-754 **数值序**，不是 Arrow totalOrder，也不是位型序。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md`。本条是产品语义；在落地之前，不得把 DataFusion / Arrow 的库行为说成已冻结的产品语义。
+
+1. 符号零：`-0.0` 与 `+0.0` 比较相等。`col = 0`、`col = -0`、`col > -0`、`col < +0` 与把两个零看成同一个 0 一致。不必改 DataFusion 已有的 normalize。
+2. ±Inf：作为可比较端点。`-Inf < 有限（含次正规）< +Inf`。`col > +Inf` 与 `col < -Inf` 不为 TRUE。
+3. 次正规：按普通有限值比较。
+4. NaN（任意载荷，含 `-NaN`）：`=`、`<`、`<=`、`>`、`>=` 的结果都不是 TRUE。本片定成 IEEE 关系运算的 **FALSE**，不定成 SQL UNKNOWN。特别地，`NaN = NaN` 不为 TRUE（即使位型相同，即使是 `CAST('NaN' AS DOUBLE)`）。若将来改 UNKNOWN，必须显式改文档并重做 `<>` / `NOT` 的裁剪表。
+5. `<>` / `!=` / `NOT (col = x)`：在 FALSE 口径下，`NaN <> x` 为 TRUE（含 `NaN <> NaN`）。NULL 比较仍是 UNKNOWN，WHERE 只保留 TRUE。`<>` 与 `NOT (=)` 对非 NULL 行应同真假。
+6. 跨类型常量：提升必须与执行器实际 CAST 一致。FLOAT 列对 FLOAT 常量在 f32 域比较，或先 `f64::from(f32)` 再按 DOUBLE 比（对 f32 值域等价）。DOUBLE 列：整数 / FLOAT 常量提升为 f64 后再比（与 DataFusion `numerical_coercion` 一致的路径可接受）。列被 CAST 成 DECIMAL / 字符串再比的谓词，不得做文件级 min/max 裁剪，除非另证与 `StatValue::F64` 数值序相同。
+7. 以上只是谓词比较，不是 MIN/MAX 聚合。聚合语义本片不定。
+
+实现：在比较进入 Arrow totalOrder 之前拦截或包装。查询会话在 TypeCoercion 之后、以及在 `SimplifyExpressions` 之前的优化轮次中，把 FLOAT/DOUBLE 的比较、`IN`、`BETWEEN` 改写成内部 IEEE 关系运算（不注册为 SQL 函数，不是产品语法）。残余 `FilterExec`、常量折叠、`IN` 走同一条路。
+
+Parquet 页 / row group 级统计裁剪：若仍按 totalOrder 跳过，会与执行器不一致。门禁 A 对此保持保守：浮点比较不交给 `ParquetSource` 做统计跳过，由残余 Filter 按本条数值序求值。文件级浮点裁剪仍关闭（保留 `strip_floats`），本片不打开 S10。
+
+树内没有 `IS NAN` 语法，也没有 `ScanPredicate::IsNan`。DataFusion 的 `isnan()` 因默认 Session 特性很可能可调用，但不在 `docs/reference/sql/functions.md` 兼容清单里。本片不引入 `IS NAN`，也不把它写成产品承诺。
+
+合入门禁：默认 DataFusion 的 `+NaN > +Inf`、`-NaN < -Inf`、同载荷 `NaN = NaN` 不得再出现在 WHERE 真值里。
 
 ## 4. Cascades 优化器
 
@@ -1012,6 +1033,7 @@ pub trait RowStore: Send + Sync {
 | D15 | 基数估计用什么数据集评测 | 先用 TPC-H / TPC-DS 派生；JOB（IMDB 数据）等许可确认后再加 | 与 phase1 P4 一样运行时获取、不入库 |
 | D16 | HSAP（含行存点查）排期 | **必做，不再可选**。阶段 0 将与存储的 `PointLookup` / `RowStore` / `TableHandle::point_lookup` 升为正式接口并用替身锁住契约（r3.10 起锁定，沿用至 r3.12），**不交付生产点查路径**（列存 `point_lookup()` 返回 `None` 时点查 SQL 报 `Unsupported`）；阶段 1 必达 PointLookup 计划与执行（主键等值 / IN，禁止走全表扫描），语句快照与分析查询一致（O1 / QE-12），并同时支持按主键的 UPSERT / DELETE（走 `RowStore::apply` 或等价路径，提交权仍按 O10）；阶段 2 再做行列混存下的计划选择。协议仍走现有 MySQL `COM_QUERY`，不另开点查协议。UPSERT 为 MySQL 兼容语法，具体句型以产品 / 兼容清单为准 | 项目经理 2026-11-13 已定。不改变 D1–D15、O1–O10、元数据 QE-1～QE-12 的已冻结结论。细节见 §9.8，里程碑见 QE-0b / QE-6b / QE-9b |
 | D17 | `UNIQUE KEY` 映射（总体方案 Q13） | 阶段 1 映射到同一套主键实现，**不另做独立 Unique 路径**，也不提供 Merge-on-Read Unique。两种建表语法都接受；catalog 保留用户写下的 `keys_type`，点查与按键 UPSERT / DELETE 共用 `PointLookup` / `RowStore::apply`。`UNIQUE KEY (cols)` 的列即表的键。带键表默认 `orientation = row`。二级 UNIQUE、一张表多个 UNIQUE 索引阶段 1 报 `Unsupported`。只做全行 UPSERT，不做 `REPLACE` / `REPLACE_IF_NOT_NULL` | 项目经理 2026-11-13 转达：架构师已拍板，并已写入存储 r3.10（沿用至 r3.12）。细节见 §9.8 |
+| D18 | FLOAT/DOUBLE 谓词比较序 | 采用与存储 r3.20 §8.6 相同的 IEEE-754 数值序（WHERE / 谓词求值，含残余 `FilterExec`），不是 Arrow totalOrder，也不是位型序。条文见 §3.6。合入门禁：`+NaN > +Inf`、`-NaN < -Inf`、同载荷 `NaN = NaN` 不得再出现在 WHERE 真值里。本片不打开文件级浮点裁剪，不定 MIN/MAX 聚合语义 | 架构师 2026-11-28 定案（门禁 A）。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md` |
 
 ### 11.2 与存储层对齐（O1–O10 与 S1–S12 合并）
 
