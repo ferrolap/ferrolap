@@ -810,15 +810,31 @@ fn keep_aux_cols(mut exprs: Vec<Expr>, input: &LogicalPlan, present_name: &str) 
     exprs
 }
 
+fn same_column(left: &Column, right: &Column) -> bool {
+    left.name == right.name && left.relation == right.relation
+}
+
+fn added_column(schema: &DFSchema, name: &str, preserve: Option<&DFSchema>) -> Option<Column> {
+    let matches: Vec<Column> = schema
+        .columns()
+        .into_iter()
+        .filter(|col| {
+            col.name == name
+                && preserve.is_none_or(|existing| !is_same_schema_column(col, existing))
+        })
+        .collect();
+    (matches.len() == 1).then(|| matches.into_iter().next().unwrap())
+}
+
 fn replace_named_column(
     plan: LogicalPlan,
     name: &str,
     new_expr: Expr,
-    drop: &[&str],
+    drop: &[Column],
 ) -> DfResult<LogicalPlan> {
     let mut exprs = Vec::new();
     for col in plan.schema().columns() {
-        if drop.iter().any(|item| *item == col.name) {
+        if drop.iter().any(|item| same_column(item, &col)) {
             continue;
         }
         if col.name == name {
@@ -931,11 +947,15 @@ fn apply_limit_preserving_outer(
     }
     // 窗口外的真实行丢掉，但每个外侧行至少留一行（rn = 1），并把 present 清掉。
     let keep = in_window.clone().or(rn_col.eq(lit(1u64)));
+    let before = plan.schema().as_ref().clone();
     let plan = LogicalPlanBuilder::from(plan)
         .window(vec![rn])?
         .filter(keep)?
         .build()?;
-    replace_named_column(plan, present_name, as_bool_flag(in_window), &[rn_name])
+    let Some(rn_col) = added_column(plan.schema(), rn_name, Some(&before)) else {
+        return datafusion::common::plan_err!("浮点 IN 子查询找不到 LIMIT 行号列 {rn_name}");
+    };
+    replace_named_column(plan, present_name, as_bool_flag(in_window), &[rn_col])
 }
 
 struct PushLeft<'a> {
@@ -1161,11 +1181,15 @@ fn apply_distinct_all_preserving_outer(
         .build()?
         .alias(dn_name);
     let keep = col_name(dn_name).eq(lit(1u64));
+    let before = plan.schema().as_ref().clone();
     let plan = LogicalPlanBuilder::from(plan)
         .window(vec![dn])?
         .filter(keep)?
         .build()?;
-    replace_named_column(plan, present_name, col_name(present_name), &[dn_name])
+    let Some(dn_col) = added_column(plan.schema(), dn_name, Some(&before)) else {
+        return datafusion::common::plan_err!("浮点 IN 子查询找不到 DISTINCT 行号列 {dn_name}");
+    };
+    replace_named_column(plan, present_name, col_name(present_name), &[dn_col])
 }
 
 fn apply_distinct_on_preserving_outer(
@@ -1197,11 +1221,15 @@ fn apply_distinct_on_preserving_outer(
         .build()?
         .alias(dn_name);
     let keep = col_name(dn_name).eq(lit(1u64));
+    let before = plan.schema().as_ref().clone();
     let plan = LogicalPlanBuilder::from(plan)
         .window(vec![dn])?
         .filter(keep)?
         .build()?;
-    replace_named_column(plan, present_name, col_name(present_name), &[dn_name])
+    let Some(dn_col) = added_column(plan.schema(), dn_name, Some(&before)) else {
+        return datafusion::common::plan_err!("浮点 IN 子查询找不到 DISTINCT ON 行号列 {dn_name}");
+    };
+    replace_named_column(plan, present_name, col_name(present_name), &[dn_col])
 }
 
 fn is_same_schema_column(col: &Column, schema: &DFSchema) -> bool {
@@ -1688,11 +1716,18 @@ fn join_right_inner(
         )?
         .build()?;
     let mut exprs = Vec::new();
+    let Some(left_key_col) = added_column(joined.schema(), &left_key, Some(&original_left_schema))
+    else {
+        return datafusion::common::plan_err!("浮点 IN 子查询找不到连接辅助键 {left_key}");
+    };
+    let Some(right_key_col) =
+        added_column(joined.schema(), &right_key, Some(&original_left_schema))
+    else {
+        return datafusion::common::plan_err!("浮点 IN 子查询找不到连接辅助键 {right_key}");
+    };
     for col in joined.schema().columns() {
-        // 只去掉本步加入的辅助键，不得按裸名误删外侧同名用户列。
-        let is_join_key = (col.name == left_key || col.name == right_key)
-            && !is_same_schema_column(&col, &original_left_schema);
-        if is_join_key {
+        // 只去掉本步加入的辅助键，按完整列身份匹配。
+        if same_column(&col, &left_key_col) || same_column(&col, &right_key_col) {
             continue;
         }
         exprs.push(Expr::Column(col));

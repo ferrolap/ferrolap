@@ -686,7 +686,7 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
     assert_eq!(
         ids(
             &session,
-            "SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_rn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_rn_1 IN (SELECT b.D FROM InLimit b WHERE b.Id = 1 ORDER BY b.Id LIMIT 1) ORDER BY a.Id"
+            "SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_rn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_rn_1 IN (SELECT b.D FROM InLimit b WHERE b.Id = a.Id AND b.Id < 2 ORDER BY b.Id LIMIT 1) ORDER BY a.Id"
         )
         .await,
         vec![1]
@@ -694,7 +694,7 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
     assert_eq!(
         ids(
             &session,
-            "SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_dn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_dn_1 IN (SELECT DISTINCT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY a.Id"
+            "SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_dn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_dn_1 IN (SELECT DISTINCT b.D FROM InLimit b WHERE b.Id = a.Id AND b.Id < 2) ORDER BY a.Id"
         )
         .await,
         vec![1]

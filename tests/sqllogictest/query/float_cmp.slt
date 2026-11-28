@@ -610,11 +610,11 @@ SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_in_present_0_rk FROM InLimit) 
 1
 
 query I
-SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_rn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_rn_1 IN (SELECT b.D FROM InLimit b WHERE b.Id = 1 ORDER BY b.Id LIMIT 1) ORDER BY a.Id
+SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_rn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_rn_1 IN (SELECT b.D FROM InLimit b WHERE b.Id = a.Id AND b.Id < 2 ORDER BY b.Id LIMIT 1) ORDER BY a.Id
 ----
 1
 
 query I
-SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_dn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_dn_1 IN (SELECT DISTINCT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY a.Id
+SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_dn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_dn_1 IN (SELECT DISTINCT b.D FROM InLimit b WHERE b.Id = a.Id AND b.Id < 2) ORDER BY a.Id
 ----
 1
