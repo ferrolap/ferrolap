@@ -60,7 +60,8 @@ impl StagingGcMetrics {
     /// 将一次已完成轮次的 `StagedOrphanGcStats` 累加进去，并更新上次完成时间。
     ///
     /// `now` 为该轮收集完成时的墙钟，写入为 Unix 秒（早于纪元则记 0）。
-    /// 删除数为 0 的成功轮同样更新时间。
+    /// 删除数为 0 的成功轮同样更新时间。并发完成时只允许 `last_run` 向前推进，
+    /// 较早一轮不得覆盖较新的完成时间。
     pub fn record_completed(&self, stats: &StagedOrphanGcStats, now: SystemTime) {
         self.scanned_total
             .fetch_add(stats.scanned as u64, Ordering::Relaxed);
@@ -70,8 +71,19 @@ impl StagingGcMetrics {
             .fetch_add(stats.retained as u64, Ordering::Relaxed);
         self.failed_total
             .fetch_add(stats.failed as u64, Ordering::Relaxed);
-        self.last_run_timestamp_seconds
-            .store(unix_seconds(now), Ordering::Relaxed);
+        let completed = unix_seconds(now);
+        let mut current = self.last_run_timestamp_seconds.load(Ordering::Relaxed);
+        while completed > current {
+            match self.last_run_timestamp_seconds.compare_exchange_weak(
+                current,
+                completed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// 记录一轮被跳过（不更新 `last_run_timestamp_seconds`）。
@@ -235,6 +247,20 @@ mod tests {
         assert_eq!(after_second.failed_total, 1);
         assert_eq!(after_second.rounds_skipped_total, 2);
         assert_eq!(after_second.last_run_timestamp_seconds, 1_700_000_100);
+
+        metrics.record_completed(
+            &StagedOrphanGcStats {
+                scanned: 2,
+                deleted: 1,
+                retained: 0,
+                failed: 0,
+            },
+            first,
+        );
+        let after_stale = metrics.snapshot();
+        assert_eq!(after_stale.scanned_total, 6);
+        assert_eq!(after_stale.deleted_total, 2);
+        assert_eq!(after_stale.last_run_timestamp_seconds, 1_700_000_100);
     }
 
     #[test]
