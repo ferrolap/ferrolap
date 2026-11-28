@@ -47,6 +47,13 @@ fn stat_value() -> impl Strategy<Value = StatValue> {
         "-?[0-9]{1,18}(\\.[0-9]{1,9})?".prop_map(StatValue::Decimal),
         "(?s:.{0,24})".prop_map(StatValue::Utf8),
         vec(any::<u8>(), 0..=24).prop_map(StatValue::Bytes),
+        any::<u64>()
+            .prop_filter("F64 bounds must not be NaN", |bits| {
+                let exp = (bits >> 52) & 0x7ff;
+                let frac = bits & 0x000f_ffff_ffff_ffff;
+                !(exp == 0x7ff && frac != 0)
+            })
+            .prop_map(StatValue::F64),
     ]
 }
 

@@ -17,8 +17,8 @@ use std::cmp::Ordering;
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute;
 use arrow::datatypes::{
-    DataType, Date32Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit,
-    TimestampMicrosecondType,
+    DataType, Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    TimeUnit, TimestampMicrosecondType,
 };
 use ferrolap_catalog::TableMeta;
 use ferrolap_common::{ColumnId, Error, Result};
@@ -141,8 +141,14 @@ fn bounds(array: &ArrayRef) -> Result<(Option<StatValue>, Option<StatValue>)> {
             let array = array.as_primitive::<TimestampMicrosecondType>();
             int(compute::min(array), compute::max(array))
         }
-        // `StatValue` has no floating-point variant; bounds are unknown.
-        DataType::Float32 | DataType::Float64 => (None, None),
+        DataType::Float32 => {
+            let array = array.as_primitive::<Float32Type>();
+            float_bounds(array.iter().flatten().map(f64::from))
+        }
+        DataType::Float64 => {
+            let array = array.as_primitive::<Float64Type>();
+            float_bounds(array.iter().flatten())
+        }
         DataType::Decimal128(_, scale) => {
             let array = array.as_primitive::<arrow::datatypes::Decimal128Type>();
             (
@@ -247,7 +253,71 @@ fn compare(left: &StatValue, right: &StatValue) -> Option<Ordering> {
         (StatValue::Decimal(a), StatValue::Decimal(b)) => {
             Some(decimal_units(a)?.cmp(&decimal_units(b)?))
         }
+        (StatValue::F64(a), StatValue::F64(b)) => compare_f64_bits(*a, *b),
         _ => None,
+    }
+}
+
+/// 从 Arrow 数组收集 FLOAT/DOUBLE 的 min/max。NaN 排除在外；无剩余值则两端为 None。
+fn float_bounds(values: impl Iterator<Item = f64>) -> (Option<StatValue>, Option<StatValue>) {
+    let mut min_bits: Option<u64> = None;
+    let mut max_bits: Option<u64> = None;
+    for value in values {
+        if value.is_nan() {
+            continue;
+        }
+        let bits = value.to_bits();
+        min_bits = Some(match min_bits {
+            None => bits,
+            Some(current) => pick_f64_bound(current, bits, Ordering::Less),
+        });
+        max_bits = Some(match max_bits {
+            None => bits,
+            Some(current) => pick_f64_bound(current, bits, Ordering::Greater),
+        });
+    }
+    (min_bits.map(StatValue::F64), max_bits.map(StatValue::F64))
+}
+
+/// IEEE-754 数值序（不是位型序）：`-Inf < 有限 < +Inf`，`-0.0 == +0.0`。
+/// 任一端是 NaN 则不可比。
+fn compare_f64_bits(left: u64, right: u64) -> Option<Ordering> {
+    f64::from_bits(left).partial_cmp(&f64::from_bits(right))
+}
+
+/// `keep == Less` 取数值更小者，零值优先 `-0.0`；`keep == Greater` 取数值更大者，零值优先 `+0.0`。
+fn pick_f64_bound(current: u64, candidate: u64, keep: Ordering) -> u64 {
+    match compare_f64_bits(candidate, current) {
+        Some(order) if order == keep => candidate,
+        Some(Ordering::Equal) => prefer_signed_zero(current, candidate, keep),
+        Some(_) => current,
+        None => current,
+    }
+}
+
+/// 数值相等且均为 0 时：min 优先 `-0.0`，max 优先 `+0.0`。
+fn prefer_signed_zero(current: u64, candidate: u64, keep: Ordering) -> u64 {
+    let current_f = f64::from_bits(current);
+    let candidate_f = f64::from_bits(candidate);
+    if current_f != 0.0 || candidate_f != 0.0 {
+        return current;
+    }
+    match keep {
+        Ordering::Less => {
+            if current_f.is_sign_negative() || candidate_f.is_sign_negative() {
+                (-0.0f64).to_bits()
+            } else {
+                0.0f64.to_bits()
+            }
+        }
+        Ordering::Greater => {
+            if current_f.is_sign_positive() || candidate_f.is_sign_positive() {
+                0.0f64.to_bits()
+            } else {
+                (-0.0f64).to_bits()
+            }
+        }
+        Ordering::Equal => current,
     }
 }
 
@@ -331,6 +401,10 @@ pub(crate) fn merge_stats(
     Ok(merged)
 }
 
+fn is_f64_nan(value: &StatValue) -> bool {
+    matches!(value, StatValue::F64(bits) if f64::from_bits(*bits).is_nan())
+}
+
 fn merge_bound(
     acc: &mut Option<StatValue>,
     known: &mut bool,
@@ -344,10 +418,25 @@ fn merge_bound(
         *known = false;
         return;
     };
+    // 边界中不应出现 NaN；若出现，该侧合并后变为未知。
+    if is_f64_nan(value) {
+        *known = false;
+        return;
+    }
     match acc {
         None => *acc = Some(value.clone()),
         Some(current) => match compare(value, current) {
             Some(order) if order == keep => *acc = Some(value.clone()),
+            Some(Ordering::Equal) => {
+                if let (StatValue::F64(current_bits), StatValue::F64(value_bits)) = (current, value)
+                {
+                    *acc = Some(StatValue::F64(prefer_signed_zero(
+                        *current_bits,
+                        *value_bits,
+                        keep,
+                    )));
+                }
+            }
             Some(_) => {}
             None => *known = false,
         },
@@ -370,6 +459,8 @@ pub(crate) fn sort_key_ranges(sort_key: &[ColumnId], merged: &[ColumnStats]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::ArrayRef;
+    use ferrolap_common::ColumnId;
 
     #[test]
     fn short_strings_are_exact() {
@@ -440,5 +531,243 @@ mod tests {
             ),
             Some(Ordering::Less)
         );
+    }
+
+    fn f64_val(value: f64) -> StatValue {
+        StatValue::F64(value.to_bits())
+    }
+
+    fn float_array_f32(values: Vec<Option<f32>>) -> ArrayRef {
+        std::sync::Arc::new(arrow::array::Float32Array::from(values))
+    }
+
+    fn float_array_f64(values: Vec<Option<f64>>) -> ArrayRef {
+        std::sync::Arc::new(arrow::array::Float64Array::from(values))
+    }
+
+    #[test]
+    fn float_bounds_follow_q10_numeric_order_and_signed_zero() {
+        let pos0 = 0.0f64;
+        let neg0 = -0.0f64;
+        assert_eq!(
+            bounds(&float_array_f64(vec![
+                Some(1.0),
+                Some(pos0),
+                Some(neg0),
+                Some(2.0)
+            ]))
+            .unwrap(),
+            (Some(f64_val(neg0)), Some(f64_val(2.0)))
+        );
+        assert_eq!(
+            bounds(&float_array_f64(vec![Some(pos0), Some(neg0)])).unwrap(),
+            (Some(f64_val(neg0)), Some(f64_val(pos0)))
+        );
+        assert_eq!(
+            bounds(&float_array_f64(vec![Some(neg0)])).unwrap(),
+            (Some(f64_val(neg0)), Some(f64_val(neg0)))
+        );
+        assert_eq!(
+            bounds(&float_array_f64(vec![Some(-1.0), Some(neg0), Some(pos0)])).unwrap(),
+            (Some(f64_val(-1.0)), Some(f64_val(pos0)))
+        );
+        assert_eq!(
+            bounds(&float_array_f64(vec![
+                Some(f64::NEG_INFINITY),
+                Some(-1.0),
+                Some(f64::INFINITY)
+            ]))
+            .unwrap(),
+            (
+                Some(f64_val(f64::NEG_INFINITY)),
+                Some(f64_val(f64::INFINITY))
+            )
+        );
+        let sub = f64::from_bits(1);
+        assert_eq!(
+            bounds(&float_array_f64(vec![Some(sub), Some(1.0)])).unwrap(),
+            (Some(StatValue::F64(1)), Some(f64_val(1.0)))
+        );
+        assert_ne!(f64_val(pos0), f64_val(neg0));
+        assert_eq!(
+            compare(&f64_val(neg0), &f64_val(pos0)),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare(&f64_val(f64::NEG_INFINITY), &f64_val(f64::INFINITY)),
+            Some(Ordering::Less)
+        );
+    }
+
+    #[test]
+    fn nan_is_excluded_from_float_bounds() {
+        assert_eq!(
+            bounds(&float_array_f64(vec![
+                Some(f64::NAN),
+                Some(1.0),
+                Some(f64::NAN)
+            ]))
+            .unwrap(),
+            (Some(f64_val(1.0)), Some(f64_val(1.0)))
+        );
+        assert_eq!(
+            bounds(&float_array_f64(vec![Some(f64::NAN), Some(f64::NAN)])).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            bounds(&float_array_f64(vec![Some(f64::NAN), None])).unwrap(),
+            (None, None)
+        );
+        // 全 NULL 仍为 None（与全 NaN 同一表示，靠 null_count 区分）。
+        assert_eq!(
+            bounds(&float_array_f64(vec![None, None])).unwrap(),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn float32_is_promoted_then_encoded_like_double() {
+        let pos0 = 0.0f32;
+        let neg0 = -0.0f32;
+        let sub32 = f32::from_bits(1);
+        assert_eq!(
+            bounds(&float_array_f32(vec![Some(1.0)])).unwrap(),
+            (Some(f64_val(f64::from(1.0f32))), Some(f64_val(1.0)))
+        );
+        assert_eq!(
+            bounds(&float_array_f32(vec![Some(pos0), Some(neg0)])).unwrap(),
+            (Some(f64_val(-0.0)), Some(f64_val(0.0)))
+        );
+        assert_eq!(
+            bounds(&float_array_f32(vec![
+                Some(f32::NEG_INFINITY),
+                Some(f32::INFINITY)
+            ]))
+            .unwrap(),
+            (
+                Some(f64_val(f64::NEG_INFINITY)),
+                Some(f64_val(f64::INFINITY))
+            )
+        );
+        let promoted_sub = f64::from(sub32).to_bits();
+        assert_eq!(
+            bounds(&float_array_f32(vec![Some(sub32)])).unwrap(),
+            (
+                Some(StatValue::F64(promoted_sub)),
+                Some(StatValue::F64(promoted_sub))
+            )
+        );
+        assert_eq!(
+            bounds(&float_array_f32(vec![Some(f32::NAN), Some(2.0), None])).unwrap(),
+            (Some(f64_val(2.0)), Some(f64_val(2.0)))
+        );
+        assert_eq!(
+            bounds(&float_array_f32(vec![Some(f32::NAN), None])).unwrap(),
+            (None, None)
+        );
+    }
+
+    fn part_f64(
+        rows: u64,
+        min: Option<StatValue>,
+        max: Option<StatValue>,
+        nulls: u64,
+    ) -> (u64, ColumnStats) {
+        (
+            rows,
+            ColumnStats {
+                column_id: ColumnId(1),
+                min,
+                max,
+                null_count: nulls,
+                uncompressed_bytes: 8,
+                ndv_sketch: None,
+            },
+        )
+    }
+
+    #[test]
+    fn merge_stats_uses_numeric_order_and_signed_zero_for_f64() {
+        let left = part_f64(2, Some(f64_val(-0.0)), Some(f64_val(1.0)), 0);
+        let right = part_f64(2, Some(f64_val(0.0)), Some(f64_val(2.0)), 0);
+        let parts = [
+            StatsPart {
+                num_rows: left.0,
+                columns: std::slice::from_ref(&left.1),
+            },
+            StatsPart {
+                num_rows: right.0,
+                columns: std::slice::from_ref(&right.1),
+            },
+        ];
+        let merged = merge_stats(&[ColumnId(1)], &parts).unwrap();
+        assert_eq!(merged[0].min, Some(f64_val(-0.0)));
+        assert_eq!(merged[0].max, Some(f64_val(2.0)));
+
+        let only_zeros_a = part_f64(1, Some(f64_val(0.0)), Some(f64_val(-0.0)), 0);
+        let only_zeros_b = part_f64(1, Some(f64_val(-0.0)), Some(f64_val(0.0)), 0);
+        let parts = [
+            StatsPart {
+                num_rows: only_zeros_a.0,
+                columns: std::slice::from_ref(&only_zeros_a.1),
+            },
+            StatsPart {
+                num_rows: only_zeros_b.0,
+                columns: std::slice::from_ref(&only_zeros_b.1),
+            },
+        ];
+        let merged = merge_stats(&[ColumnId(1)], &parts).unwrap();
+        assert_eq!(merged[0].min, Some(f64_val(-0.0)));
+        assert_eq!(merged[0].max, Some(f64_val(0.0)));
+
+        // 边界中出现 NaN：比较不可比，合并后边界变为未知。
+        let nan = StatValue::F64(0x7ff8_0000_0000_0000);
+        // 仅一个输入、且只有 min 为 NaN 时：min 变为未知，max 仍保留。
+        let one_sided = part_f64(1, Some(nan.clone()), Some(f64_val(2.0)), 0);
+        let parts = [StatsPart {
+            num_rows: one_sided.0,
+            columns: std::slice::from_ref(&one_sided.1),
+        }];
+        let merged = merge_stats(&[ColumnId(1)], &parts).unwrap();
+        assert_eq!(merged[0].min, None);
+        assert_eq!(merged[0].max, Some(f64_val(2.0)));
+
+        let only_nan = part_f64(1, Some(nan.clone()), Some(nan.clone()), 0);
+        let parts = [StatsPart {
+            num_rows: only_nan.0,
+            columns: std::slice::from_ref(&only_nan.1),
+        }];
+        let merged = merge_stats(&[ColumnId(1)], &parts).unwrap();
+        assert_eq!((merged[0].min.clone(), merged[0].max.clone()), (None, None));
+
+        let with_nan = part_f64(1, Some(nan.clone()), Some(nan), 0);
+        let finite = part_f64(1, Some(f64_val(1.0)), Some(f64_val(2.0)), 0);
+        let parts = [
+            StatsPart {
+                num_rows: with_nan.0,
+                columns: std::slice::from_ref(&with_nan.1),
+            },
+            StatsPart {
+                num_rows: finite.0,
+                columns: std::slice::from_ref(&finite.1),
+            },
+        ];
+        let merged = merge_stats(&[ColumnId(1)], &parts).unwrap();
+        assert_eq!((merged[0].min.clone(), merged[0].max.clone()), (None, None));
+
+        // 与其它变体不可比。
+        let mixed = part_f64(1, Some(StatValue::Int64(1)), Some(StatValue::Int64(2)), 0);
+        let parts = [
+            StatsPart {
+                num_rows: finite.0,
+                columns: std::slice::from_ref(&finite.1),
+            },
+            StatsPart {
+                num_rows: mixed.0,
+                columns: std::slice::from_ref(&mixed.1),
+            },
+        ];
+        let merged = merge_stats(&[ColumnId(1)], &parts).unwrap();
+        assert_eq!((merged[0].min.clone(), merged[0].max.clone()), (None, None));
     }
 }
