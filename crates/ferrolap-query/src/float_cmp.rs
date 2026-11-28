@@ -1419,6 +1419,7 @@ fn push_left_into(
                     &dn_name,
                 )?;
                 // DistinctOn 把选择列表放在节点内，去重后须投影回来，否则计算列与别名会丢失。
+                // 去重后仍会留下 present=false 的占位行，选择列表也只在行仍有效时求值。
                 let mut projected = Vec::with_capacity(distinct_on.select_expr.len());
                 for expr in distinct_on.select_expr {
                     let rewritten = rewrite_after_push(
@@ -1428,7 +1429,15 @@ fn push_left_into(
                         ctx.left_schema,
                         ctx.right_alias,
                     )?;
-                    projected.push(stamp_output_expr(rewritten, ctx));
+                    let (expr, alias) = match rewritten {
+                        Expr::Alias(alias) => (*alias.expr, Some((alias.relation, alias.name))),
+                        other => (other, None),
+                    };
+                    let mut guarded = mask_when_present(expr, ctx.present_name);
+                    if let Some((relation, name)) = alias {
+                        guarded = guarded.alias_qualified(relation, &name);
+                    }
+                    projected.push(stamp_output_expr(guarded, ctx));
                 }
                 LogicalPlanBuilder::from(input.clone())
                     .project(keep_aux_cols(projected, &input, ctx.present_name))?
