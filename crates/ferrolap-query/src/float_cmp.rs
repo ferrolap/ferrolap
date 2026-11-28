@@ -18,11 +18,14 @@ use datafusion::common::{Result as DfResult, exec_err};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::functions_window::expr_fn::row_number;
+use datafusion::logical_expr::ExprFunctionExt;
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::LogicalPlanBuilder;
-use datafusion::logical_expr::expr::{Between, Case, Exists, InList, InSubquery, ScalarFunction};
+use datafusion::logical_expr::exists;
+use datafusion::logical_expr::expr::{Between, Case, InList, InSubquery, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::logical_plan::{Join, Subquery};
+use datafusion::logical_expr::logical_plan::{EmptyRelation, FetchType, Join, SkipType, Subquery};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{
     BinaryExpr, ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF,
@@ -400,24 +403,174 @@ fn to_outer_reference(expr: Expr, outer_schema: &DFSchema) -> DfResult<Expr> {
     .map(|transformed| transformed.data)
 }
 
-fn exists_subquery(subquery: &Subquery, filter: Expr) -> DfResult<Expr> {
-    let plan = LogicalPlanBuilder::from(subquery.subquery.as_ref().clone())
-        .filter(filter)?
-        .build()?;
-    let outer_ref_columns = plan.all_out_ref_exprs();
-    Ok(Expr::Exists(Exists {
-        subquery: Subquery {
-            subquery: Arc::new(plan),
-            outer_ref_columns,
-            spans: subquery.spans.clone(),
-        },
-        negated: false,
-    }))
+/// 相关等式里的内侧列，用作替换 LIMIT 时的 `ROW_NUMBER` 分区键，使
+/// OFFSET/LIMIT 在去相关之后仍按「每个相关组」生效。
+fn correlation_partition_keys(plan: &LogicalPlan) -> Vec<Expr> {
+    let mut keys = Vec::new();
+    let _ = plan.apply(|node| {
+        let _ = node.apply_expressions(|expr| {
+            let _ = expr.apply(|e| {
+                if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e
+                    && *op == Operator::Eq
+                {
+                    match (left.as_ref(), right.as_ref()) {
+                        (Expr::Column(col), Expr::OuterReferenceColumn(_, _))
+                        | (Expr::OuterReferenceColumn(_, _), Expr::Column(col)) => {
+                            let key = Expr::Column(col.clone());
+                            if !keys.contains(&key) {
+                                keys.push(key);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+            Ok(TreeNodeRecursion::Continue)
+        });
+        Ok(TreeNodeRecursion::Continue)
+    });
+    keys
 }
 
-/// 把浮点 `IN (SELECT …)` / `NOT IN` 改写成带 IEEE 相等的 `EXISTS`，并保留
+/// 把 LIMIT/OFFSET 换成按相关键分区的 `ROW_NUMBER` 过滤，避免 Decorrelate
+/// 在 EXISTS 路径上丢掉 Limit 节点。
+fn apply_row_number_limit(
+    plan: LogicalPlan,
+    skip: usize,
+    fetch: Option<usize>,
+) -> DfResult<LogicalPlan> {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            // 去相关会把相关等式提到 JOIN，必须保留分区键列，否则
+            // `__correlated_sq.id = a.id` 在只投影了比较列时找不到字段。
+            let keys = correlation_partition_keys(projection.input.as_ref());
+            let input = apply_row_number_limit(projection.input.as_ref().clone(), skip, fetch)?;
+            let mut exprs = projection.expr;
+            for key in keys {
+                let already = exprs.iter().any(|expr| match (expr, &key) {
+                    (Expr::Column(left), Expr::Column(right)) => {
+                        left.name == right.name && left.relation == right.relation
+                    }
+                    _ => expr == &key,
+                });
+                if !already {
+                    exprs.push(key);
+                }
+            }
+            Ok(LogicalPlan::Projection(
+                datafusion::logical_expr::Projection::try_new(exprs, Arc::new(input))?,
+            ))
+        }
+        LogicalPlan::SubqueryAlias(alias) => {
+            let input = apply_row_number_limit(alias.input.as_ref().clone(), skip, fetch)?;
+            Ok(LogicalPlan::SubqueryAlias(
+                datafusion::logical_expr::logical_plan::SubqueryAlias::try_new(
+                    Arc::new(input),
+                    alias.alias,
+                )?,
+            ))
+        }
+        LogicalPlan::Sort(sort) => {
+            // 保留原 ORDER BY，作为 ROW_NUMBER 的次序。
+            apply_row_number_on(sort.input.as_ref().clone(), skip, fetch, Some(sort.expr))
+        }
+        other => apply_row_number_on(other, skip, fetch, None),
+    }
+}
+
+fn apply_row_number_on(
+    input: LogicalPlan,
+    skip: usize,
+    fetch: Option<usize>,
+    order_by: Option<Vec<datafusion::logical_expr::SortExpr>>,
+) -> DfResult<LogicalPlan> {
+    let output_cols: Vec<Expr> = input
+        .schema()
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect();
+    let partitions = correlation_partition_keys(&input);
+    let mut builder = row_number().partition_by(partitions);
+    builder = match order_by {
+        Some(order) if !order.is_empty() => builder.order_by(order),
+        _ => builder.order_by(vec![lit(1i64).sort(true, false)]),
+    };
+    let rn = builder.build()?.alias("__ferrolap_ieee_rn");
+    let rn_col = Expr::Column(Column::from_name("__ferrolap_ieee_rn"));
+    // row_number() 的结果是 UInt64，比较字面量必须同型，否则物理层区间比较会失败。
+    let mut pred = rn_col
+        .clone()
+        .gt(lit(u64::try_from(skip).unwrap_or(u64::MAX)));
+    if let Some(fetch) = fetch {
+        let high = skip.saturating_add(fetch);
+        pred = pred.and(rn_col.lt_eq(lit(u64::try_from(high).unwrap_or(u64::MAX))));
+    }
+    LogicalPlanBuilder::from(input)
+        .window(vec![rn])?
+        .filter(pred)?
+        .project(output_cols)?
+        .build()
+}
+
+fn replace_limits_with_row_number(plan: LogicalPlan) -> DfResult<LogicalPlan> {
+    plan.transform_up(|plan| {
+        let LogicalPlan::Limit(limit) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let skip = match limit.get_skip_type()? {
+            SkipType::Literal(skip) => skip,
+            SkipType::UnsupportedExpr => {
+                return Ok(Transformed::no(LogicalPlan::Limit(limit)));
+            }
+        };
+        let fetch = match limit.get_fetch_type()? {
+            FetchType::Literal(fetch) => fetch,
+            FetchType::UnsupportedExpr => {
+                return Ok(Transformed::no(LogicalPlan::Limit(limit)));
+            }
+        };
+        if skip == 0 && fetch.is_none() {
+            return Ok(Transformed::yes(limit.input.as_ref().clone()));
+        }
+        if fetch == Some(0) {
+            return Ok(Transformed::yes(LogicalPlan::EmptyRelation(
+                EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::clone(limit.input.schema()),
+                },
+            )));
+        }
+        let rewritten = apply_row_number_limit(limit.input.as_ref().clone(), skip, fetch)?;
+        Ok(Transformed::yes(rewritten))
+    })
+    .map(|transformed| transformed.data)
+}
+
+/// 先把原子子查询（含 LIMIT/OFFSET）做成派生表，再在其结果上做 IEEE 成员比较。
+///
+/// DataFusion 55.2 对相关 EXISTS 会丢掉非零 LIMIT 节点。因此先把 LIMIT/OFFSET
+/// 改写成按相关键分区的 `ROW_NUMBER` 过滤，再套 EXISTS，这样去相关后行集仍正确。
+fn membership_after_rowset(
+    subquery: &Subquery,
+    left: Expr,
+    wrap: impl FnOnce(Expr) -> Expr,
+) -> DfResult<Expr> {
+    let source = replace_limits_with_row_number(subquery.subquery.as_ref().clone())?;
+    let aliased = LogicalPlanBuilder::from(source)
+        .alias("__ferrolap_ieee_in")?
+        .build()?;
+    let right = Expr::Column(Column::from(aliased.schema().qualified_field(0)));
+    let plan = LogicalPlanBuilder::from(aliased)
+        .filter(wrap(call_ieee(IeeeOp::Eq, left, right)))?
+        .build()?;
+    Ok(exists(Arc::new(plan)))
+}
+
+/// 把浮点 `IN (SELECT …)` / `NOT IN` 改写成在原子行集上的 IEEE 成员比较，并保留
 /// 右侧含 NULL 时的三值逻辑。随后 Decorrelate 即使做成半连接，也不会再抽出
-/// 原生 `=` 作为连接键。
+/// 原生浮点 `=` 作为连接键。
 fn rewrite_in_subquery(
     inner: Expr,
     subquery: Subquery,
@@ -428,10 +581,9 @@ fn rewrite_in_subquery(
         return datafusion::common::plan_err!("IN 子查询需要单个输出表达式");
     }
     let left = to_outer_reference(inner, outer_schema)?;
-    let right = Expr::Column(Column::from(subquery.subquery.schema().qualified_field(0)));
-    let eq = call_ieee(IeeeOp::Eq, left, right);
-    let true_exists = exists_subquery(&subquery, Expr::IsTrue(Box::new(eq.clone())))?;
-    let null_exists = exists_subquery(&subquery, Expr::IsNull(Box::new(eq)))?;
+    let true_exists =
+        membership_after_rowset(&subquery, left.clone(), |eq| Expr::IsTrue(Box::new(eq)))?;
+    let null_exists = membership_after_rowset(&subquery, left, |eq| Expr::IsNull(Box::new(eq)))?;
     Ok(Expr::Case(Case {
         expr: None,
         when_then_expr: vec![
@@ -1145,6 +1297,30 @@ mod tests {
             assert!(
                 not_in_text.contains("ferrolap_ieee_eq"),
                 "NOT IN 子查询也应走 IEEE 相等：{not_in_text}"
+            );
+
+            // 相关子查询带 OFFSET 时，成员比较必须在行集确定之后；计划里应保留跳过。
+            let offset = ctx
+                .sql(
+                    "SELECT id FROM t a WHERE a.d IN (SELECT b.d FROM t b WHERE b.id = a.id LIMIT 1 OFFSET 1)",
+                )
+                .await
+                .unwrap()
+                .into_optimized_plan()
+                .unwrap();
+            let offset_text = offset.display_indent().to_string();
+            assert!(
+                offset_text.contains("ferrolap_ieee_eq"),
+                "带 OFFSET 的 IN 子查询仍应走 IEEE 相等：{offset_text}"
+            );
+            // LIMIT/OFFSET 已改写成按相关键分区的 ROW_NUMBER 过滤，避免 EXISTS
+            // 去相关丢掉 Limit 节点。OFFSET 1 LIMIT 1 对应 rn > 1 AND rn <= 2。
+            assert!(
+                offset_text.contains("__ferrolap_ieee_rn")
+                    && offset_text.contains("row_number()")
+                    && offset_text.contains("__ferrolap_ieee_rn > UInt64(1)")
+                    && offset_text.contains("__ferrolap_ieee_rn <= UInt64(2)"),
+                "带 OFFSET 的原子行集不得被去相关丢掉：{offset_text}"
             );
         })
     }

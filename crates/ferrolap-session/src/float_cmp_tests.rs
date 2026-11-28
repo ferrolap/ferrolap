@@ -219,4 +219,22 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await
         .is_empty()
     );
+    // 相关 IN 子查询带 OFFSET：右侧每个 Id 只有一行，OFFSET 1 后行集为空。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM Specials a WHERE a.D IN (SELECT b.D FROM RightSide b WHERE b.Id = a.Id LIMIT 1 OFFSET 1) ORDER BY Id"
+        )
+        .await
+        .is_empty()
+    );
+    // OFFSET 0 时：Id=1 的异号零匹配，Id=9 的 1.0 匹配；同载荷 NaN（Id=5）仍不匹配。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM Specials a WHERE a.D IN (SELECT b.D FROM RightSide b WHERE b.Id = a.Id LIMIT 1 OFFSET 0) ORDER BY Id"
+        )
+        .await,
+        vec![1, 9]
+    );
 }

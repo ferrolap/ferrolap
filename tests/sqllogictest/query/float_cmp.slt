@@ -297,3 +297,13 @@ SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 9) OR
 query I
 SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id IN (8, 9)) ORDER BY Id
 ----
+
+query I
+SELECT a.Id FROM Specials a WHERE a.D IN (SELECT b.D FROM RightSide b WHERE b.Id = a.Id LIMIT 1 OFFSET 1) ORDER BY Id
+----
+
+query I
+SELECT a.Id FROM Specials a WHERE a.D IN (SELECT b.D FROM RightSide b WHERE b.Id = a.Id LIMIT 1 OFFSET 0) ORDER BY Id
+----
+1
+9

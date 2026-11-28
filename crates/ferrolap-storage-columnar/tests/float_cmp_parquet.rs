@@ -22,7 +22,10 @@ use ferrolap_storage_api::{
 use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions, build_parquet_exec};
 use ferrolap_types::LogicalType;
 use futures::TryStreamExt;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
+use parquet::file::reader::FileReader;
+use parquet::file::serialized_reader::{ReadOptionsBuilder, SerializedFileReader};
 use tokio_util::sync::CancellationToken;
 
 const QNAN: f64 = f64::NAN;
@@ -78,9 +81,12 @@ impl Fixture {
             .with_meta(Arc::clone(&meta))
             .with_write_options(
                 ColumnarWriteOptions::default()
-                    // 同一 row group 内多页（每页一行，带页统计），才能验证页级
-                    // 保守：不再用「每 RG 一行」把页跳过测不到。
-                    .max_row_group_rows(1024)
+                    // 同一 row group 内要有多个带统计的浮点页。含 NULL 的
+                    // 浮点列在 Parquet 59.3.3 会按 1024 行 mini-batch 物化定义
+                    // 层级，九行一次写入往往只有一页。因此先写足够多的非空
+                    // 行（一个 RG），NULL 行进下一个 RG；data_page_rows=1。
+                    .write_buffer_size(1)
+                    .max_row_group_rows(2048)
                     .data_page_rows(1),
             );
         let db = catalog.create_database("db").await.unwrap();
@@ -107,7 +113,7 @@ impl Fixture {
             Field::new("id", table.columns[0].arrow_type(), true),
             Field::new("d", table.columns[1].arrow_type(), true),
         ]));
-        let values: Vec<(i64, Option<f64>)> = vec![
+        let mut values: Vec<(i64, Option<f64>)> = vec![
             (1, Some(0.0)),
             (2, Some(-0.0)),
             (3, Some(f64::INFINITY)),
@@ -115,21 +121,27 @@ impl Fixture {
             (5, Some(QNAN)),
             (6, Some(PAYLOAD_NAN)),
             (7, Some(NEG_NAN)),
-            (8, None),
             (9, Some(1.0)),
         ];
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int64Array::from(
-                    values.iter().map(|(id, _)| Some(*id)).collect::<Vec<_>>(),
-                )) as ArrayRef,
-                Arc::new(Float64Array::from(
-                    values.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
-                )) as ArrayRef,
-            ],
-        )
-        .unwrap();
+        // 填满超过一个 mini-batch，促使同一 RG 的 d 列切出多个带统计的页。
+        for i in 0..2040 {
+            values.push((100 + i, Some(2.0)));
+        }
+        values.push((8, None));
+        let batch = |rows: &[(i64, Option<f64>)]| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|(id, _)| Some(*id)).collect::<Vec<_>>(),
+                    )) as ArrayRef,
+                    Arc::new(Float64Array::from(
+                        rows.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+                    )) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
         let handle = format.open(&table, Arc::clone(&objects)).unwrap();
         let mut writer = handle
             .writer(
@@ -143,7 +155,7 @@ impl Fixture {
             )
             .await
             .unwrap();
-        writer.write(batch).await.unwrap();
+        writer.write(batch(&values)).await.unwrap();
         let pending = writer.finish().await.unwrap();
         let outcome = format
             .committer(Arc::clone(&objects))
@@ -152,13 +164,58 @@ impl Fixture {
             .await
             .unwrap();
         assert!(matches!(outcome, CommitOutcome::Committed(_)));
-        Self {
+        let fx = Self {
             meta,
             catalog,
             format,
             objects,
             executor,
+        };
+        fx.assert_d_column_has_multi_stat_pages().await;
+        fx
+    }
+
+    async fn assert_d_column_has_multi_stat_pages(&self) {
+        let mut listing = self.objects.list(None);
+        let mut files = 0;
+        let mut multi_page_rgs = 0;
+        while let Some(meta) = listing.try_next().await.unwrap() {
+            if !meta.location.as_ref().ends_with(".parquet") {
+                continue;
+            }
+            files += 1;
+            let bytes = self
+                .objects
+                .get(&meta.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let options = ReadOptionsBuilder::new().with_page_index().build();
+            let reader = SerializedFileReader::new_with_options(bytes, options).unwrap();
+            let metadata = reader.metadata();
+            let offset_index = metadata
+                .offset_index()
+                .expect("row group / 页裁剪需要 offset index");
+            let column_index = metadata.column_index().expect("页统计需要 column index");
+            let d_col = 1;
+            for (rg, columns) in offset_index.iter().enumerate() {
+                let pages = columns[d_col].page_locations().len();
+                let stats_ok = column_index
+                    .get(rg)
+                    .and_then(|cols| cols.get(d_col))
+                    .is_some();
+                if pages > 1 && stats_ok {
+                    multi_page_rgs += 1;
+                }
+            }
         }
+        assert!(files > 0, "应写出至少一个 Parquet 文件");
+        assert!(
+            multi_page_rgs > 0,
+            "同一 row group 的 d 列必须有多个带统计的页"
+        );
     }
 
     async fn ids(&self, filter: &str) -> Vec<i64> {
@@ -268,15 +325,23 @@ async fn parquet_scan_uses_ieee_numeric_order_and_keeps_nan_pages() {
 
     // 同一 RG 内 NaN 页与有限值页共存：<> 必须留下三种 NaN。若页统计按
     // totalOrder 把同载荷 NaN <> NaN 判为假并跳过该页，会丢 5。
-    let (ids, predicates) = fx.ids_and_predicates("d <> CAST('NaN' AS DOUBLE)").await;
+    let (ids, predicates) = fx
+        .ids_and_predicates("id <= 9 AND d <> CAST('NaN' AS DOUBLE)")
+        .await;
     assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 9]);
     assert!(
-        predicates.iter().all(|p| p.is_none()),
-        "d <> NaN 不得用于页 / RG 统计裁剪：{predicates:?}"
+        predicates.iter().any(|p| p.is_some()),
+        "整数合取项 id <= 9 应仍走 Parquet 统计裁剪：{predicates:?}"
     );
+    assert_no_float_in_parquet_predicate(&predicates);
     assert_eq!(
-        fx.ids("NOT (d = CAST('NaN' AS DOUBLE))").await,
+        fx.ids("id <= 9 AND NOT (d = CAST('NaN' AS DOUBLE))").await,
         vec![1, 2, 3, 4, 5, 6, 7, 9]
+    );
+    let all_ne = fx.ids("d <> CAST('NaN' AS DOUBLE)").await;
+    assert!(
+        all_ne.contains(&5) && all_ne.contains(&6) && all_ne.contains(&7),
+        "NaN 页不得被页统计跳过：{all_ne:?}"
     );
     assert_eq!(fx.ids("isnan(d)").await, vec![5, 6, 7]);
 
