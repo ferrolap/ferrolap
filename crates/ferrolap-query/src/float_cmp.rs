@@ -839,6 +839,7 @@ fn push_left_into(
                 .map(|field| field.name().to_string())
                 .collect();
             let input = push_left_into(left.clone(), aggregate.input.as_ref().clone(), ctx)?;
+            let originally_ungrouped = aggregate.group_expr.is_empty();
             let n_group = aggregate.group_expr.len();
             let mut group_expr = Vec::new();
             for (i, expr) in aggregate.group_expr.into_iter().enumerate() {
@@ -873,13 +874,14 @@ fn push_left_into(
             let aggregated = LogicalPlanBuilder::from(input)
                 .aggregate(group_expr, aggr_expr)?
                 .build()?;
-            // bool_or 的输出可空；再收成非空标志，避免后续 IS TRUE 出现空性冲突。
-            replace_named_column(
-                aggregated,
-                ctx.present_name,
-                as_bool_flag(col_name(ctx.present_name)),
-                &[],
-            )
+            // 无分组聚合即使输入为空也会产出一行（MAX 为 NULL）；这是真实子查询结果，
+            // 不能再用输入侧 bool_or(present) 把它当成空集。
+            let present_out = if originally_ungrouped {
+                as_bool_flag(lit(true))
+            } else {
+                as_bool_flag(col_name(ctx.present_name))
+            };
+            replace_named_column(aggregated, ctx.present_name, present_out, &[])
         }
         LogicalPlan::Limit(limit) => {
             let extra_skip = match limit.get_skip_type()? {
@@ -1099,47 +1101,6 @@ fn present_row_count(present: Expr) -> Expr {
     }))
 }
 
-fn restore_missing_outer_rows(
-    left: LogicalPlan,
-    flags: LogicalPlan,
-    has_eq_name: &str,
-    has_null_name: &str,
-    has_row_name: &str,
-    rid_name: &str,
-) -> DfResult<LogicalPlan> {
-    // 右侧只保留 rid 与三份标志，避免和外侧列重名。
-    // 连接前标志保持可空；连接后再做成非空，以免逻辑/物理空性不一致。
-    let flags_rid = format!("{rid_name}_f");
-    let flags = LogicalPlanBuilder::from(flags)
-        .project([
-            col_name(rid_name).alias(&flags_rid),
-            col_name(has_eq_name),
-            col_name(has_null_name),
-            col_name(has_row_name),
-        ])?
-        .build()?;
-    let left_cols = left.schema().columns();
-    let joined = LogicalPlanBuilder::from(left)
-        .join(
-            flags,
-            JoinType::Left,
-            (
-                vec![Column::from_name(rid_name)],
-                vec![Column::from_name(&flags_rid)],
-            ),
-            None,
-        )?
-        .build()?;
-    let mut proj = Vec::new();
-    for col in left_cols {
-        proj.push(requalify_column(&col, joined.schema())?);
-    }
-    proj.push(as_bool_flag(col_name(has_eq_name)).alias(has_eq_name));
-    proj.push(as_bool_flag(col_name(has_null_name)).alias(has_null_name));
-    proj.push(nonnull_row_count(col_name(has_row_name), has_row_name));
-    LogicalPlanBuilder::from(joined).project(proj)?.build()
-}
-
 fn attach_one_in_subquery(
     input: LogicalPlan,
     left_expr: Expr,
@@ -1226,14 +1187,15 @@ fn attach_one_in_subquery(
             ],
         )?
         .build()?;
-    let flags = restore_missing_outer_rows(
-        left_with_rid.clone(),
-        flags,
-        &has_eq_name,
-        &has_null_name,
-        &has_row_name,
-        &rid_name,
-    )?;
+    // 不再把 left_with_rid 送到第二条执行分支按行号接回：叶子左外连接已保留
+    // 全部外侧行，成员标志沿同一次编号的流水线输出。
+    let mut flag_proj = left_col_exprs(&left_with_rid);
+    flag_proj.push(as_bool_flag(col_name(&has_eq_name)).alias(&has_eq_name));
+    flag_proj.push(as_bool_flag(col_name(&has_null_name)).alias(&has_null_name));
+    flag_proj.push(nonnull_row_count(col_name(&has_row_name), &has_row_name));
+    let flags = LogicalPlanBuilder::from(flags)
+        .project(flag_proj)?
+        .build()?;
 
     let unknown = col_name(&has_null_name).or(left_expr
         .clone()

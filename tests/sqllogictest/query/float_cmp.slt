@@ -425,3 +425,18 @@ SELECT a.Id FROM InLimit a JOIN InLimit c ON a.Id = c.Id WHERE a.D IN (SELECT b.
 ----
 1
 2
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D + CAST(10 AS DOUBLE) FROM InLimit b) ORDER BY a.Id
+----
+2
+
+query I
+SELECT a.Id FROM InLimit a JOIN InLimit c ON a.Id = 1 AND c.Id = 2 WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id = c.Id) ORDER BY a.Id
+----
+
+# 无分组 MAX 在过滤后输入为空时仍产出 NULL 行：Id=2 的 NOT IN 为 UNKNOWN
+query I
+SELECT a.Id FROM InLimit a WHERE a.D NOT IN (SELECT MAX(b.D) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+1

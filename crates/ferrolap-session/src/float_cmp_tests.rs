@@ -376,6 +376,15 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1, 2]
     );
+    // 加偏移以辨别是否真的计算了右侧表达式：只有 20.0 = 10.0 + 10。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D + CAST(10 AS DOUBLE) FROM InLimit b) ORDER BY a.Id"
+        )
+        .await,
+        vec![2]
+    );
     // 外侧多表：两份 Id 不得冲突，相关引用须落到正确关系。
     assert_eq!(
         ids(
@@ -384,5 +393,24 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         )
         .await,
         vec![1, 2]
+    );
+    // 两个外侧 Id 不同：若把 c.Id 误绑成 a.Id，会变成 10.0 IN (10.0) 而留下 Id=1。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a JOIN InLimit c ON a.Id = 1 AND c.Id = 2 WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id = c.Id) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
+
+    // 无分组 MAX 在过滤后输入为空时仍产出一行 NULL：NOT IN 为 UNKNOWN，不得留下 Id=2。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D NOT IN (SELECT MAX(b.D) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
     );
 }
