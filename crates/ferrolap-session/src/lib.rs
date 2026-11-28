@@ -510,10 +510,7 @@ impl Engine {
                 .await
             {
                 Ok(result) => result,
-                Err(err) => {
-                    self.staging_gc.record_skipped();
-                    Err(Error::internal(format!("staged orphan gc join: {err}")))
-                }
+                Err(err) => Err(Error::internal(format!("staged orphan gc join: {err}"))),
             },
             Err(_) => collect_and_record_staging_gc(
                 store.as_ref(),
@@ -558,7 +555,7 @@ impl Engine {
                 let now = SystemTime::now();
                 let store = Arc::clone(&store);
                 let staging_gc_for_collect = Arc::clone(&staging_gc);
-                if tokio::task::spawn_blocking(move || {
+                let _ = tokio::task::spawn_blocking(move || {
                     collect_and_record_staging_gc(
                         store.as_ref(),
                         now,
@@ -568,11 +565,7 @@ impl Engine {
                         &staging_gc_for_collect,
                     )
                 })
-                .await
-                .is_err()
-                {
-                    staging_gc.record_skipped();
-                }
+                .await;
             }
             #[allow(unreachable_code)]
             Ok(())
