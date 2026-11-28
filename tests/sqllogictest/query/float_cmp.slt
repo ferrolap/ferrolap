@@ -440,3 +440,15 @@ query I
 SELECT a.Id FROM InLimit a WHERE a.D NOT IN (SELECT MAX(b.D) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
 ----
 1
+
+# 窗口函数须保留原右侧行集与分区：SUM(b.D) OVER () = 30.0
+query I
+SELECT a.Id FROM InLimit a WHERE a.D + 20 IN (SELECT SUM(b.D) OVER () FROM InLimit b) ORDER BY a.Id
+----
+1
+
+# 相关过滤后的窗口按外侧行隔离：只有 20.0 匹配
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT SUM(b.D) OVER () FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+2

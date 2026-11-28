@@ -413,4 +413,23 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1]
     );
+
+    // 窗口须在原右侧行集上计算：SUM(b.D) OVER () = 30.0，只有 10.0 + 20 匹配。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D + 20 IN (SELECT SUM(b.D) OVER () FROM InLimit b) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
+    // 相关过滤后的窗口不得混入其他外侧行的右侧副本：Id=1 得到 30.0，Id=2 得到 20.0。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT SUM(b.D) OVER () FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![2]
+    );
 }

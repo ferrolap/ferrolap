@@ -789,24 +789,109 @@ struct PushLeft<'a> {
     limit_seq: &'a mut usize,
 }
 
+fn subtree_has_outer_reference(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.apply(|node| {
+        if node.contains_outer_reference() {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+fn expr_has_window(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        if matches!(node, Expr::WindowFunction(_)) {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+/// 把窗口限制在同一条外侧行、且 present 为真的行集上，避免连接后的副本
+/// 或其他外侧行进入原来的分区。
+fn isolate_window_partitions(expr: Expr, rid_name: &str, present_name: &str) -> DfResult<Expr> {
+    expr.transform_up(|expr| {
+        let Expr::WindowFunction(mut window) = expr else {
+            return Ok(Transformed::no(expr));
+        };
+        let extras = [col_name(rid_name), col_name(present_name)];
+        let mut partition_by = Vec::with_capacity(window.params.partition_by.len() + extras.len());
+        for extra in extras {
+            if !window
+                .params
+                .partition_by
+                .iter()
+                .any(|existing| existing == &extra)
+            {
+                partition_by.push(extra);
+            }
+        }
+        partition_by.append(&mut window.params.partition_by);
+        window.params.partition_by = partition_by;
+        Ok(Transformed::yes(Expr::WindowFunction(window)))
+    })
+    .map(|transformed| transformed.data)
+}
+
+fn repartition_by_rid(plan: LogicalPlan, rid_name: &str) -> DfResult<LogicalPlan> {
+    LogicalPlanBuilder::from(plan)
+        .repartition(Partitioning::Hash(vec![col_name(rid_name)], 1))?
+        .build()
+}
+
+fn restore_expr_name(expr: Expr, name: &str) -> Expr {
+    // 改写窗口的 PARTITION BY / 列限定符会改变默认输出名，需回到原字段名，
+    // 否则上层投影和成员输出无法解析。
+    if expr.schema_name().to_string() == name {
+        expr
+    } else {
+        expr.alias(name)
+    }
+}
+
 fn push_left_into(
     left: LogicalPlan,
     plan: LogicalPlan,
     ctx: &mut PushLeft<'_>,
 ) -> DfResult<LogicalPlan> {
+    // 无关的右侧子树先按原行集算完再接外侧行，避免窗口/聚合看到为其他
+    // 外侧行复制的右侧记录。
+    if !subtree_has_outer_reference(&plan) {
+        return join_right_inner(left, plan, ctx.right_alias, ctx.present_name);
+    }
     match plan {
         LogicalPlan::Projection(projection) => {
             let right_schema = projection.input.schema().clone();
-            let input = push_left_into(left, projection.input.as_ref().clone(), ctx)?;
+            let mut input = push_left_into(left, projection.input.as_ref().clone(), ctx)?;
             let mut exprs = Vec::new();
+            let mut has_window = false;
             for expr in projection.expr {
-                exprs.push(rewrite_after_push(
+                let original_name = expr.schema_name().to_string();
+                let rewritten = rewrite_after_push(
                     expr,
                     input.schema(),
                     &right_schema,
                     ctx.left_schema,
                     ctx.right_alias,
-                )?);
+                )?;
+                let has_this_window = expr_has_window(&rewritten);
+                has_window |= has_this_window;
+                let isolated =
+                    isolate_window_partitions(rewritten, ctx.rid_name, ctx.present_name)?;
+                exprs.push(if has_this_window {
+                    restore_expr_name(isolated, &original_name)
+                } else {
+                    isolated
+                });
+            }
+            if has_window {
+                input = repartition_by_rid(input, ctx.rid_name)?;
             }
             LogicalPlanBuilder::from(input.clone())
                 .project(keep_aux_cols(exprs, &input, ctx.present_name))?
@@ -946,10 +1031,24 @@ fn push_left_into(
             }
         }
         LogicalPlan::Window(window) => {
+            let right_schema = window.input.schema().clone();
             let input = push_left_into(left, window.input.as_ref().clone(), ctx)?;
-            LogicalPlanBuilder::from(input)
-                .window(window.window_expr)?
-                .build()
+            let input = repartition_by_rid(input, ctx.rid_name)?;
+            let mut window_expr = Vec::with_capacity(window.window_expr.len());
+            for expr in window.window_expr {
+                let original_name = expr.schema_name().to_string();
+                let rewritten = rewrite_after_push(
+                    expr,
+                    input.schema(),
+                    &right_schema,
+                    ctx.left_schema,
+                    ctx.right_alias,
+                )?;
+                let isolated =
+                    isolate_window_partitions(rewritten, ctx.rid_name, ctx.present_name)?;
+                window_expr.push(restore_expr_name(isolated, &original_name));
+            }
+            LogicalPlanBuilder::from(input).window(window_expr)?.build()
         }
         other => join_right_inner(left, other, ctx.right_alias, ctx.present_name),
     }
