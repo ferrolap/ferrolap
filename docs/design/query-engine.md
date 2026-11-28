@@ -243,7 +243,7 @@ label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, labe
 6. 跨类型常量：提升必须与执行器实际 CAST 一致。FLOAT 列对 FLOAT 常量在 f32 域比较，或先 `f64::from(f32)` 再按 DOUBLE 比（对 f32 值域等价）。DOUBLE 列：整数 / FLOAT 常量提升为 f64 后再比（与 DataFusion `numerical_coercion` 一致的路径可接受）。列被 CAST 成 DECIMAL / 字符串再比的谓词，不得做文件级 min/max 裁剪，除非另证与 `StatValue::F64` 数值序相同。
 7. 以上只是谓词比较，不是 MIN/MAX 聚合。聚合语义本片不定。附带事实（不影响本片）：DataFusion 的 MIN/MAX 走 totalOrder，可能返回 NaN，与存储 Q10「NaN 不进边界」不同；这只是依赖库现状，不是本片冻结的产品语义。将来开 S10 必须先对齐。
 
-实现：在比较进入 Arrow totalOrder 之前拦截或包装。查询会话在 TypeCoercion 之后、以及在 `SimplifyExpressions` 之前的优化轮次中，把 FLOAT/DOUBLE 的比较、`IN`（含 `IN (SELECT …)`）、`BETWEEN` 改写成内部 IEEE 关系运算（不注册为 SQL 函数，不是产品语法）。残余 `FilterExec`、常量折叠、`IN` 走同一条路。浮点 `IN (SELECT …)` 改写成一次连接后再聚合：先应用相关过滤，再按外侧行编号应用字面量 LIMIT/OFFSET，匹配与 NULL 判定共用这一行集；成员比较不做成等值连接键。
+实现：在比较进入 Arrow totalOrder 之前拦截或包装。查询会话在 TypeCoercion 之后、以及在 `SimplifyExpressions` 之前的优化轮次中，把 FLOAT/DOUBLE 的比较、`IN`（含 `IN (SELECT …)`）、`BETWEEN` 改写成内部 IEEE 关系运算（不注册为 SQL 函数，不是产品语法）。残余 `FilterExec`、常量折叠、`IN` 走同一条路。浮点 `IN (SELECT …)` 把外侧行下推到子查询叶子做左外连接，相关过滤留在聚合等算子之下；字面量 LIMIT/OFFSET 先合并再按同一条流水线上只计算一次的行号分区应用。匹配、NULL 与行存在标志在该行集上聚合，不再用第二次独立编号或浮点相等去接回；成员比较不做成等值连接键。简单 `CASE` 的隐式相等同样走这条 IEEE 路径。
 
 专项验收：必须有执行器单元测试与 SQL/SLT 表格式用例，至少锁住 ±0、±Inf、规范 qNaN、不同载荷 NaN、`-NaN`、次正规、NULL、整数常量、FLOAT vs DOUBLE 常量；断言 `=` / `<>` / `<` / `>`，以及 `isnan`（若函数可见）。对齐之前用这张表暴露与默认 DataFusion 的差异（尤其 `+NaN > +Inf`、`-NaN < -Inf`、`NaN = NaN`）。合入门禁：这三种默认库行为不得再出现在 WHERE 真值里。
 

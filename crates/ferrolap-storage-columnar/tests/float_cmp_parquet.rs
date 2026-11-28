@@ -372,14 +372,12 @@ async fn parquet_scan_uses_ieee_numeric_order_and_keeps_nan_pages() {
         "整数合取项应仍走 Parquet 统计裁剪：{predicates:?}"
     );
     assert_no_float_in_parquet_predicate(&predicates);
-    let joined = predicates
-        .iter()
-        .filter_map(|p| p.as_deref())
-        .collect::<Vec<_>>()
-        .join(" ");
     assert!(
-        joined.contains("id") || joined.contains("Int64(9)") || joined.contains("9"),
-        "交给 ParquetSource 的谓词应保留整数合取：{predicates:?}"
+        predicates.iter().flatten().any(|text| {
+            (text.contains("id@0 = 9") || text.contains("id@0 = Int64(9)"))
+                && !mentions_float_parquet_predicate(text)
+        }),
+        "交给 ParquetSource 的谓词应精确保留 id = 9：{predicates:?}"
     );
 
     let (ids, predicates) = fx.ids_and_predicates("id = 9").await;

@@ -360,6 +360,37 @@ fn rewrite_one(expr: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
             let both = lower.and(upper);
             Ok(Transformed::yes(if negated { both.not() } else { both }))
         }
+        Expr::Case(Case {
+            expr: Some(operand),
+            when_then_expr,
+            else_expr,
+        }) => {
+            let float_case = expr_is_float(&operand, schema)
+                || when_then_expr
+                    .iter()
+                    .any(|(when, _)| expr_is_float(when, schema));
+            if !float_case {
+                return Ok(Transformed::no(Expr::Case(Case {
+                    expr: Some(operand),
+                    when_then_expr,
+                    else_expr,
+                })));
+            }
+            let when_then_expr = when_then_expr
+                .into_iter()
+                .map(|(when, then)| {
+                    (
+                        Box::new(call_ieee(IeeeOp::Eq, (*operand).clone(), *when)),
+                        then,
+                    )
+                })
+                .collect();
+            Ok(Transformed::yes(Expr::Case(Case {
+                expr: None,
+                when_then_expr,
+                else_expr,
+            })))
+        }
         other => Ok(Transformed::no(other)),
     }
 }
@@ -511,12 +542,15 @@ fn peel_subquery_for_membership(mut plan: LogicalPlan) -> DfResult<PeeledSubquer
                         );
                     }
                 };
-                skip = extra_skip.saturating_add(skip);
-                fetch = match (extra_fetch, fetch) {
-                    (Some(inner), Some(outer)) => {
-                        Some(outer.min(inner.saturating_sub(skip.saturating_sub(extra_skip))))
-                    }
-                    (Some(inner), None) => Some(inner),
+                // 先记下的是外层 LIMIT/OFFSET，现在进入内层。
+                // 组合 skip = 内层 skip + 外层 skip；
+                // 外层再从内层已取出的行里跳过，fetch 必须扣掉这段 OFFSET。
+                let outer_skip = skip;
+                let outer_fetch = fetch;
+                skip = extra_skip.saturating_add(outer_skip);
+                fetch = match (extra_fetch, outer_fetch) {
+                    (Some(inner), Some(outer)) => Some(outer.min(inner.saturating_sub(outer_skip))),
+                    (Some(inner), None) => Some(inner.saturating_sub(outer_skip)),
                     (None, outer) => outer,
                 };
                 plan = limit.input.as_ref().clone();
@@ -558,46 +592,63 @@ fn peel_subquery_for_membership(mut plan: LogicalPlan) -> DfResult<PeeledSubquer
     }
 }
 
-fn extract_correlated_filters(plan: LogicalPlan) -> DfResult<(LogicalPlan, Vec<Expr>)> {
-    let mut extracted = Vec::new();
-    let plan = plan
-        .transform_up(|plan| {
-            let LogicalPlan::Filter(filter) = plan else {
-                return Ok(Transformed::no(plan));
-            };
-            let conjuncts: Vec<&Expr> = split_conjunction(&filter.predicate);
-            let mut rest = Vec::new();
-            let mut took = false;
-            for pred in conjuncts {
-                if pred.contains_outer() {
-                    extracted.push(pred.clone());
-                    took = true;
-                } else {
-                    rest.push(pred.clone());
-                }
-            }
-            if !took {
-                return Ok(Transformed::no(LogicalPlan::Filter(filter)));
-            }
-            let new_plan = if let Some(expr) = conjunction(rest) {
-                LogicalPlanBuilder::from(filter.input.as_ref().clone())
-                    .filter(expr)?
-                    .build()?
-            } else {
-                filter.input.as_ref().clone()
-            };
-            Ok(Transformed::yes(new_plan))
-        })?
-        .data;
-    Ok((plan, extracted))
-}
-
-fn bind_outer_refs(expr: Expr) -> DfResult<Expr> {
+fn bind_outer_refs_to(expr: Expr, outer_alias: &str) -> DfResult<Expr> {
     expr.transform_up(|expr| match expr {
-        Expr::OuterReferenceColumn(_, col) => Ok(Transformed::yes(Expr::Column(col))),
+        Expr::OuterReferenceColumn(_, col) => Ok(Transformed::yes(Expr::Column(Column::new(
+            Some(datafusion::common::TableReference::bare(outer_alias)),
+            col.name,
+        )))),
         other => Ok(Transformed::no(other)),
     })
     .map(|transformed| transformed.data)
+}
+
+fn schema_has_right_column(schema: &DFSchema, col: &Column) -> bool {
+    if schema.index_of_column(col).is_ok() {
+        return true;
+    }
+    // 无限定符时才允许按列名对齐，且该名字在右侧必须唯一。
+    if col.relation.is_some() {
+        return false;
+    }
+    schema
+        .columns()
+        .iter()
+        .filter(|existing| existing.name == col.name)
+        .count()
+        == 1
+}
+
+fn schema_has_column(schema: &DFSchema, col: &Column) -> bool {
+    schema.index_of_column(col).is_ok()
+        || schema
+            .columns()
+            .iter()
+            .any(|existing| existing.name == col.name)
+}
+
+fn qualify_input_cols(expr: Expr, input_schema: &DFSchema, alias: &str) -> DfResult<Expr> {
+    expr.transform_up(|expr| {
+        let Expr::Column(col) = expr else {
+            return Ok(Transformed::no(expr));
+        };
+        if !schema_has_column(input_schema, &col) {
+            return Ok(Transformed::no(Expr::Column(col)));
+        }
+        Ok(Transformed::yes(Expr::Column(Column::new(
+            Some(datafusion::common::TableReference::bare(alias)),
+            col.name,
+        ))))
+    })
+    .map(|transformed| transformed.data)
+}
+
+fn left_col_exprs(plan: &LogicalPlan) -> Vec<Expr> {
+    plan.schema()
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect()
 }
 
 fn map_right_columns(expr: Expr, right_schema: &DFSchema, alias: &str) -> DfResult<Expr> {
@@ -605,7 +656,8 @@ fn map_right_columns(expr: Expr, right_schema: &DFSchema, alias: &str) -> DfResu
         let Expr::Column(col) = expr else {
             return Ok(Transformed::no(expr));
         };
-        if right_schema.index_of_column(&col).is_err() {
+        // 只改写属于右侧计划的列。不能仅凭列名匹配，否则 a.Id 会被误改成 b.Id。
+        if !schema_has_right_column(right_schema, &col) {
             return Ok(Transformed::no(Expr::Column(col)));
         }
         Ok(Transformed::yes(Expr::Column(Column::new(
@@ -629,6 +681,234 @@ fn map_sort_exprs(
     Ok(out)
 }
 
+/// 把外侧行接到子查询叶子上，相关过滤留在原位（聚合之下），避免先算全体再过滤。
+fn rewrite_right_expr(
+    expr: Expr,
+    right_schema: &DFSchema,
+    outer_alias: &str,
+    right_alias: &str,
+) -> DfResult<Expr> {
+    map_right_columns(
+        bind_outer_refs_to(expr, outer_alias)?,
+        right_schema,
+        right_alias,
+    )
+}
+
+fn keep_aux_cols(mut exprs: Vec<Expr>, left: &LogicalPlan, present_name: &str) -> Vec<Expr> {
+    for expr in left_col_exprs(left) {
+        if !exprs.contains(&expr) {
+            exprs.push(expr);
+        }
+    }
+    let present = col_name(present_name);
+    if !exprs.contains(&present) {
+        exprs.push(present);
+    }
+    exprs
+}
+
+fn push_left_into(
+    left: LogicalPlan,
+    plan: LogicalPlan,
+    outer_alias: &str,
+    right_alias: &str,
+    present_name: &str,
+) -> DfResult<LogicalPlan> {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            let right_schema = projection.input.schema().clone();
+            let input = push_left_into(
+                left.clone(),
+                projection.input.as_ref().clone(),
+                outer_alias,
+                right_alias,
+                present_name,
+            )?;
+            let mut exprs = Vec::new();
+            for expr in projection.expr {
+                exprs.push(rewrite_right_expr(
+                    expr,
+                    &right_schema,
+                    outer_alias,
+                    right_alias,
+                )?);
+            }
+            LogicalPlanBuilder::from(input)
+                .project(keep_aux_cols(exprs, &left, present_name))?
+                .build()
+        }
+        LogicalPlan::Filter(filter) => {
+            let right_schema = filter.input.schema().clone();
+            let input = push_left_into(
+                left,
+                filter.input.as_ref().clone(),
+                outer_alias,
+                right_alias,
+                present_name,
+            )?;
+            let predicate =
+                rewrite_right_expr(filter.predicate, &right_schema, outer_alias, right_alias)?;
+            // 左外连接的未匹配行必须留下，否则空右侧会被当成「没有外侧行」。
+            let predicate = predicate.or(col_name(present_name).is_null());
+            LogicalPlanBuilder::from(input).filter(predicate)?.build()
+        }
+        LogicalPlan::Aggregate(aggregate) => {
+            let right_schema = aggregate.input.schema().clone();
+            let field_names: Vec<String> = aggregate
+                .schema
+                .fields()
+                .iter()
+                .map(|field| field.name().to_string())
+                .collect();
+            let input = push_left_into(
+                left.clone(),
+                aggregate.input.as_ref().clone(),
+                outer_alias,
+                right_alias,
+                present_name,
+            )?;
+            let n_group = aggregate.group_expr.len();
+            let mut group_expr = Vec::new();
+            for (i, expr) in aggregate.group_expr.into_iter().enumerate() {
+                let rewritten = rewrite_right_expr(expr, &right_schema, outer_alias, right_alias)?;
+                group_expr.push(rewritten.alias(&field_names[i]));
+            }
+            for expr in left_col_exprs(&left) {
+                if !group_expr.contains(&expr) {
+                    group_expr.push(expr);
+                }
+            }
+            let mut aggr_expr = Vec::new();
+            for (i, expr) in aggregate.aggr_expr.into_iter().enumerate() {
+                let rewritten = rewrite_right_expr(expr, &right_schema, outer_alias, right_alias)?;
+                aggr_expr.push(rewritten.alias(&field_names[n_group + i]));
+            }
+            // 聚合会丢掉行级 present；把「是否有真实右侧行」一并聚合上去。
+            aggr_expr.push(bool_or(col_name(present_name)).alias(present_name));
+            LogicalPlanBuilder::from(input)
+                .aggregate(group_expr, aggr_expr)?
+                .build()
+        }
+        LogicalPlan::SubqueryAlias(alias) => {
+            if alias.input.contains_outer_reference()
+                || !matches!(
+                    alias.input.as_ref(),
+                    LogicalPlan::TableScan(_)
+                        | LogicalPlan::EmptyRelation(_)
+                        | LogicalPlan::Values(_)
+                )
+            {
+                push_left_into(
+                    left,
+                    alias.input.as_ref().clone(),
+                    outer_alias,
+                    right_alias,
+                    present_name,
+                )
+            } else {
+                left_join_right(
+                    left,
+                    LogicalPlan::SubqueryAlias(alias),
+                    right_alias,
+                    present_name,
+                )
+            }
+        }
+        LogicalPlan::Window(window) => {
+            let input = push_left_into(
+                left,
+                window.input.as_ref().clone(),
+                outer_alias,
+                right_alias,
+                present_name,
+            )?;
+            LogicalPlanBuilder::from(input)
+                .window(window.window_expr)?
+                .build()
+        }
+        other => left_join_right(left, other, right_alias, present_name),
+    }
+}
+
+fn left_join_right(
+    left: LogicalPlan,
+    right: LogicalPlan,
+    right_alias: &str,
+    present_name: &str,
+) -> DfResult<LogicalPlan> {
+    // DataFusion 不允许空连接条件；用常量键做左外连接，空右侧仍保留外侧行。
+    let left_key = format!("{present_name}_lk");
+    let right_key = format!("{present_name}_rk");
+    let mut left_proj = left_col_exprs(&left);
+    left_proj.push(lit(1i64).alias(&left_key));
+    let left = LogicalPlanBuilder::from(left).project(left_proj)?.build()?;
+    let right_cols: Vec<Expr> = right
+        .schema()
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect();
+    let right = LogicalPlanBuilder::from(right)
+        .alias(right_alias)?
+        .project({
+            let mut exprs = right_cols
+                .into_iter()
+                .map(|expr| match expr {
+                    Expr::Column(col) => Expr::Column(Column::new(
+                        Some(datafusion::common::TableReference::bare(right_alias)),
+                        col.name,
+                    )),
+                    other => other,
+                })
+                .collect::<Vec<_>>();
+            exprs.push(lit(true).alias(present_name));
+            exprs.push(lit(1i64).alias(&right_key));
+            exprs
+        })?
+        .build()?;
+    LogicalPlanBuilder::from(left)
+        .join(
+            right,
+            JoinType::Left,
+            (
+                vec![Column::from_name(&left_key)],
+                vec![Column::from_name(&right_key)],
+            ),
+            None,
+        )?
+        .build()
+}
+
+fn resolve_output_after_push(
+    output: Expr,
+    joined_schema: &DFSchema,
+    right_alias: &str,
+) -> DfResult<Expr> {
+    let Expr::Column(col) = output else {
+        return Ok(output);
+    };
+    if joined_schema.index_of_column(&col).is_ok() {
+        return Ok(Expr::Column(col));
+    }
+    let by_name: Vec<Column> = joined_schema
+        .columns()
+        .into_iter()
+        .filter(|existing| existing.name == col.name)
+        .collect();
+    if by_name.len() == 1 {
+        return Ok(Expr::Column(by_name.into_iter().next().unwrap()));
+    }
+    let aliased = Column::new(
+        Some(datafusion::common::TableReference::bare(right_alias)),
+        col.name.clone(),
+    );
+    if joined_schema.index_of_column(&aliased).is_ok() {
+        return Ok(Expr::Column(aliased));
+    }
+    datafusion::common::plan_err!("浮点 IN 子查询输出列 {} 在下推后的计划中找不到", col)
+}
+
 fn attach_one_in_subquery(
     input: LogicalPlan,
     left_expr: Expr,
@@ -641,20 +921,22 @@ fn attach_one_in_subquery(
         return Ok((input, lit(negated)));
     }
 
-    let rid_name = format!("__ferrolap_ieee_in_rid_{index}");
     let val_name = format!("__ferrolap_ieee_in_val_{index}");
     let rn_name = format!("__ferrolap_ieee_rn_{index}");
     let has_eq_name = format!("__ferrolap_ieee_has_eq_{index}");
     let has_null_name = format!("__ferrolap_ieee_has_null_{index}");
     let has_row_name = format!("__ferrolap_ieee_has_row_{index}");
+    let left_name = format!("__ferrolap_ieee_in_left_{index}");
+    let outer_alias = format!("__ferrolap_ieee_in_outer_{index}");
+    let right_alias = format!("__ferrolap_ieee_in_right_{index}");
+    let present_name = format!("__ferrolap_ieee_in_present_{index}");
+    let rid_name = format!("__ferrolap_ieee_in_rid_{index}");
 
-    let left_cols: Vec<Expr> = input
-        .schema()
-        .columns()
-        .into_iter()
-        .map(Expr::Column)
-        .collect();
-    let mut with_rid = left_cols.clone();
+    // 行号只在同一条流水线上计算一次，用它区分重复的外侧行；不再用第二次
+    // 独立编号或浮点相等去接回标志（NaN / NULL 的 IEEE 相等不是 TRUE）。
+    let input_schema = input.schema().clone();
+    let input_cols = left_col_exprs(&input);
+    let mut with_rid = input_cols.clone();
     with_rid.push(col_name(&rid_name));
     let left_with_rid = LogicalPlanBuilder::from(input)
         .window(vec![
@@ -665,32 +947,23 @@ fn attach_one_in_subquery(
         ])?
         .project(with_rid)?
         .build()?;
-
-    let (body, correlated) = extract_correlated_filters(peeled.body)?;
-    if body.contains_outer_reference() {
-        return datafusion::common::plan_err!("浮点 IN 子查询仍含无法下推到连接过滤的相关引用");
-    }
-    let right_alias = format!("__ferrolap_ieee_in_right_{index}");
-    let right_schema = body.schema().clone();
-    let output = map_right_columns(peeled.output, &right_schema, &right_alias)?;
+    let right_schema = peeled.body.schema().clone();
+    let raw_output = peeled.output;
     let order_by = map_sort_exprs(peeled.order_by, &right_schema, &right_alias)?;
-    let mut bound = Vec::with_capacity(correlated.len());
-    for expr in correlated {
-        bound.push(map_right_columns(
-            bind_outer_refs(expr)?,
-            &right_schema,
-            &right_alias,
-        )?);
-    }
-    let body = LogicalPlanBuilder::from(body)
-        .alias(&right_alias)?
+    let left_as_outer = LogicalPlanBuilder::from(left_with_rid)
+        .alias(&outer_alias)?
         .build()?;
-
-    let mut joined = LogicalPlanBuilder::from(left_with_rid.clone()).cross_join(body)?;
-    if let Some(pred) = conjunction(bound) {
-        joined = joined.filter(pred)?;
+    let mut joined = push_left_into(
+        left_as_outer.clone(),
+        peeled.body,
+        &outer_alias,
+        &right_alias,
+        &present_name,
+    )?;
+    let output = resolve_output_after_push(raw_output, joined.schema(), &right_alias)?;
+    if joined.contains_outer_reference() {
+        return datafusion::common::plan_err!("浮点 IN 子查询仍含无法接到外侧行的相关引用");
     }
-    let mut joined = joined.build()?;
 
     if peeled.skip != 0 || peeled.fetch.is_some() {
         let partitions = vec![col_name(&rid_name)];
@@ -709,54 +982,47 @@ fn attach_one_in_subquery(
             let high = peeled.skip.saturating_add(fetch);
             pred = pred.and(rn_col.lt_eq(lit(u64::try_from(high).unwrap_or(u64::MAX))));
         }
+        // 未匹配的外侧行没有右侧 present，LIMIT 不得把它们丢掉。
+        pred = pred.or(col_name(&present_name).is_null());
         joined = LogicalPlanBuilder::from(joined)
             .window(vec![rn])?
             .filter(pred)?
             .build()?;
     }
 
-    let left_name = format!("__ferrolap_ieee_in_left_{index}");
+    let left_on_outer =
+        qualify_input_cols(left_expr.clone(), left_as_outer.schema(), &outer_alias)?;
+    let present = col_name(&present_name);
     let flags = LogicalPlanBuilder::from(joined)
-        .project([
-            col_name(&rid_name),
-            left_expr.clone().alias(&left_name),
-            output.alias(&val_name),
-        ])?
+        .project({
+            let mut exprs = left_col_exprs(&left_as_outer);
+            exprs.push(left_on_outer.alias(&left_name));
+            exprs.push(output.alias(&val_name));
+            exprs.push(present.clone());
+            exprs
+        })?
         .aggregate(
-            [col_name(&rid_name)],
+            {
+                let mut group = left_col_exprs(&left_as_outer);
+                if !group.contains(&col_name(&rid_name)) {
+                    group.push(col_name(&rid_name));
+                }
+                group
+            },
             [
-                bool_or(call_ieee(
-                    IeeeOp::Eq,
-                    col_name(&left_name),
-                    col_name(&val_name),
-                ))
+                bool_or(
+                    call_ieee(IeeeOp::Eq, col_name(&left_name), col_name(&val_name))
+                        .and(present.clone()),
+                )
                 .alias(&has_eq_name),
-                bool_or(col_name(&val_name).is_null()).alias(&has_null_name),
-                count(lit(1i64)).alias(&has_row_name),
+                bool_or(col_name(&val_name).is_null().and(present.clone())).alias(&has_null_name),
+                count(present).alias(&has_row_name),
             ],
         )?
         .build()?;
 
-    let flag_rid_name = format!("__ferrolap_ieee_flag_rid_{index}");
-    let flags = LogicalPlanBuilder::from(flags)
-        .project([
-            col_name(&rid_name).alias(&flag_rid_name),
-            col_name(&has_eq_name),
-            col_name(&has_null_name),
-            col_name(&has_row_name),
-        ])?
-        .build()?;
-    let result = LogicalPlanBuilder::from(left_with_rid)
-        .join(
-            flags,
-            JoinType::Left,
-            (vec![rid_name], vec![flag_rid_name]),
-            None,
-        )?
-        .build()?;
-
-    // NULL IN 非空集合为 UNKNOWN（即使右侧没有 NULL）。
     let unknown = col_name(&has_null_name).or(left_expr
+        .clone()
         .is_null()
         .and(col_name(&has_row_name).gt(lit(0i64))));
     let membership = Expr::Case(Case {
@@ -770,7 +1036,51 @@ fn attach_one_in_subquery(
         ],
         else_expr: Some(Box::new(lit(negated))),
     });
-    Ok((result, membership))
+    // 把外侧列名（含原限定符）恢复出来，标志列一并留给上层 Filter。
+    let mut restored_proj = Vec::new();
+    for col in input_schema_cols(&input_cols) {
+        restored_proj.push(
+            Expr::Column(Column::new(
+                Some(datafusion::common::TableReference::bare(
+                    outer_alias.as_str(),
+                )),
+                col.name.clone(),
+            ))
+            .alias(&col.name),
+        );
+    }
+    restored_proj.push(col_name(&has_eq_name));
+    restored_proj.push(col_name(&has_null_name));
+    restored_proj.push(col_name(&has_row_name));
+    let restored = LogicalPlanBuilder::from(flags)
+        .project(restored_proj)?
+        .build()?;
+    let restored = if let Some(qualifier) = unique_qualifier(&input_schema) {
+        LogicalPlanBuilder::from(restored)
+            .alias(qualifier)?
+            .build()?
+    } else {
+        restored
+    };
+    Ok((restored, membership))
+}
+
+fn input_schema_cols(exprs: &[Expr]) -> Vec<Column> {
+    exprs
+        .iter()
+        .filter_map(|expr| match expr {
+            Expr::Column(col) => Some(col.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn unique_qualifier(schema: &DFSchema) -> Option<datafusion::common::TableReference> {
+    let cols = schema.columns();
+    let first = cols.first()?.relation.clone()?;
+    cols.iter()
+        .all(|col| col.relation.as_ref() == Some(&first))
+        .then_some(first)
 }
 
 fn col_name(name: &str) -> Expr {
@@ -1527,7 +1837,10 @@ mod tests {
                         || ineq_text.contains("b.id >=")
                         || ineq_text.contains(">= a.id")
                         || ineq_text.contains("a.id <=")
-                        || ineq_text.contains("id <=")),
+                        || ineq_text.contains("id <=")
+                        || ineq_text.contains("__ferrolap_ieee_in_right_0.id >=")
+                        || ineq_text.contains("in_right_0.id >=")
+                        || ineq_text.contains("in_outer_0.id")),
                 "相关过滤应出现在 IN 改写计划中：{ineq_text}"
             );
         })

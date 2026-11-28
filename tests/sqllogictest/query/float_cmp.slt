@@ -320,3 +320,46 @@ SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id >=
 ----
 1
 2
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT MAX(b.D) FROM InLimit b WHERE b.Id = a.Id) ORDER BY a.Id
+----
+1
+2
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN ((SELECT b.D FROM InLimit b ORDER BY b.Id LIMIT 1) OFFSET 1) ORDER BY a.Id
+----
+
+query I
+SELECT Id FROM Specials WHERE CASE D WHEN D THEN TRUE ELSE FALSE END ORDER BY Id
+----
+1
+2
+3
+4
+7
+9
+10
+11
+
+# 多分区：按组聚合 / 按组 LIMIT 必须把标志接回正确的外侧主键
+statement ok
+CREATE TABLE Parts (Id INT, G INT, D DOUBLE) DUPLICATE KEY (Id)
+
+statement count 5
+INSERT INTO Parts VALUES (1, 10, 1.0), (2, 10, 2.0), (3, 20, 3.0), (4, 20, 4.0), (5, 30, 5.0)
+
+query I
+SELECT a.Id FROM Parts a WHERE a.D IN (SELECT MAX(b.D) FROM Parts b WHERE b.G = a.G) ORDER BY a.Id
+----
+2
+4
+5
+
+query I
+SELECT a.Id FROM Parts a WHERE a.D IN (SELECT b.D FROM Parts b WHERE b.G = a.G ORDER BY b.Id DESC LIMIT 1) ORDER BY a.Id
+----
+2
+4
+5

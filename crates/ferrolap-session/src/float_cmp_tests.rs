@@ -263,4 +263,60 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1, 2]
     );
+    // 相关过滤必须留在聚合之下：MAX 应按每个 Id 计算，而不是全体再过滤。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT MAX(b.D) FROM InLimit b WHERE b.Id = a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1, 2]
+    );
+    // 嵌套 OFFSET 作用在已 LIMIT 的行集上：LIMIT 1 后再 OFFSET 1，右侧为空。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN ((SELECT b.D FROM InLimit b ORDER BY b.Id LIMIT 1) OFFSET 1) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
+    // 简单 CASE 的隐式相等也走 IEEE：同载荷 NaN 不得为 TRUE；NULL 仍为 UNKNOWN。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE CASE D WHEN D THEN TRUE ELSE FALSE END ORDER BY Id"
+        )
+        .await,
+        vec![1, 2, 3, 4, 7, 9, 10, 11]
+    );
+
+    // 多分区回归：标志必须按外侧行的真实列接回，不能靠两次独立编号。
+    // 若跨组错接，主键集合会偏离 {2, 4, 5}。
+    exec(
+        &session,
+        "CREATE TABLE Parts (Id INT, G INT, D DOUBLE) DUPLICATE KEY (Id)",
+    )
+    .await;
+    exec(
+        &session,
+        "INSERT INTO Parts VALUES (1, 10, 1.0), (2, 10, 2.0), (3, 20, 3.0), (4, 20, 4.0), (5, 30, 5.0)",
+    )
+    .await;
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM Parts a WHERE a.D IN (SELECT MAX(b.D) FROM Parts b WHERE b.G = a.G) ORDER BY a.Id"
+        )
+        .await,
+        vec![2, 4, 5]
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM Parts a WHERE a.D IN (SELECT b.D FROM Parts b WHERE b.G = a.G ORDER BY b.Id DESC LIMIT 1) ORDER BY a.Id"
+        )
+        .await,
+        vec![2, 4, 5]
+    );
 }
