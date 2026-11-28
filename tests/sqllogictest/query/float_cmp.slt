@@ -557,3 +557,8 @@ SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT MAX(CAST(1 / (COALESCE(b.Id, 1) 
 query I
 SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE) FROM InLimit b WHERE b.Id > a.Id GROUP BY CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE)) ORDER BY a.Id
 ----
+
+# 聚合内部排序键也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT FIRST_VALUE(b.D ORDER BY 1 / (COALESCE(b.Id, 1) - 1)) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----

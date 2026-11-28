@@ -763,8 +763,15 @@ fn sort_input_schema(plan: &LogicalPlan) -> DFSchema {
 }
 
 fn mask_agg_with_present(expr: Expr, present_name: &str) -> Expr {
-    let Expr::AggregateFunction(mut agg) = expr else {
-        return expr;
+    let (inner, alias) = match expr {
+        Expr::Alias(alias) => (*alias.expr, Some((alias.relation, alias.name))),
+        other => (other, None),
+    };
+    let Expr::AggregateFunction(mut agg) = inner else {
+        return match alias {
+            Some((relation, name)) => inner.alias_qualified(relation, &name),
+            None => inner,
+        };
     };
     // DataFusion 会先对整批求值聚合参数，再应用 FILTER；参数也须门控。
     agg.params.args = agg
@@ -773,12 +780,25 @@ fn mask_agg_with_present(expr: Expr, present_name: &str) -> Expr {
         .into_iter()
         .map(|arg| mask_computed_when_present(arg, present_name))
         .collect();
+    agg.params.order_by = agg
+        .params
+        .order_by
+        .into_iter()
+        .map(|mut sort| {
+            sort.expr = mask_when_present(sort.expr, present_name);
+            sort
+        })
+        .collect();
     let pred = col_name(present_name).is_true();
     agg.params.filter = Some(Box::new(match agg.params.filter.take() {
         Some(existing) => existing.and(pred),
         None => pred,
     }));
-    Expr::AggregateFunction(agg)
+    let masked = Expr::AggregateFunction(agg);
+    match alias {
+        Some((relation, name)) => masked.alias_qualified(relation, &name),
+        None => masked,
+    }
 }
 
 fn apply_limit_preserving_outer(

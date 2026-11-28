@@ -604,4 +604,13 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await
         .is_empty()
     );
+    // 聚合内部排序键也不得在淘汰行上求值。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT FIRST_VALUE(b.D ORDER BY 1 / (COALESCE(b.Id, 1) - 1)) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
 }
