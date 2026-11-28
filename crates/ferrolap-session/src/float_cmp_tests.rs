@@ -432,4 +432,22 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![2]
     );
+    // 右侧输出与外侧列同名时，成员比较须用子查询输出，而不是 a.D。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D AS D FROM InLimit b WHERE b.Id = 2) ORDER BY a.Id"
+        )
+        .await,
+        vec![2]
+    );
+    // 已被相关过滤淘汰的行不得进入窗口求值（否则 1/(b.Id-1) 会在 Id=1 上除零）。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE CAST(a.Id AS DOUBLE) IN (SELECT SUM(CAST(1 / (b.Id - 1) AS DOUBLE)) OVER () FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
 }

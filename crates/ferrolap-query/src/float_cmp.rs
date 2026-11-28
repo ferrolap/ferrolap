@@ -815,34 +815,25 @@ fn expr_has_window(expr: &Expr) -> bool {
 
 /// 把窗口限制在同一条外侧行、且 present 为真的行集上，避免连接后的副本
 /// 或其他外侧行进入原来的分区。
-fn isolate_window_partitions(expr: Expr, rid_name: &str, present_name: &str) -> DfResult<Expr> {
+fn isolate_window_partitions(expr: Expr, rid_name: &str) -> DfResult<Expr> {
     expr.transform_up(|expr| {
         let Expr::WindowFunction(mut window) = expr else {
             return Ok(Transformed::no(expr));
         };
-        let extras = [col_name(rid_name), col_name(present_name)];
-        let mut partition_by = Vec::with_capacity(window.params.partition_by.len() + extras.len());
-        for extra in extras {
-            if !window
-                .params
-                .partition_by
-                .iter()
-                .any(|existing| existing == &extra)
-            {
-                partition_by.push(extra);
-            }
+        let extra = col_name(rid_name);
+        if !window
+            .params
+            .partition_by
+            .iter()
+            .any(|existing| existing == &extra)
+        {
+            let mut partition_by = vec![extra];
+            partition_by.append(&mut window.params.partition_by);
+            window.params.partition_by = partition_by;
         }
-        partition_by.append(&mut window.params.partition_by);
-        window.params.partition_by = partition_by;
         Ok(Transformed::yes(Expr::WindowFunction(window)))
     })
     .map(|transformed| transformed.data)
-}
-
-fn repartition_by_rid(plan: LogicalPlan, rid_name: &str) -> DfResult<LogicalPlan> {
-    LogicalPlanBuilder::from(plan)
-        .repartition(Partitioning::Hash(vec![col_name(rid_name)], 1))?
-        .build()
 }
 
 fn restore_expr_name(expr: Expr, name: &str) -> Expr {
@@ -853,6 +844,99 @@ fn restore_expr_name(expr: Expr, name: &str) -> Expr {
     } else {
         expr.alias(name)
     }
+}
+
+fn is_same_schema_column(col: &Column, schema: &DFSchema) -> bool {
+    schema
+        .columns()
+        .iter()
+        .any(|existing| existing.name == col.name && existing.relation == col.relation)
+}
+
+/// 成员比较的右操作数必须落到子查询输出，不能先按裸列名命中外侧列。
+fn right_output_column(
+    name: &str,
+    joined_schema: &DFSchema,
+    left_schema: &DFSchema,
+    right_alias: &str,
+) -> Option<Column> {
+    let aliased = Column::new(
+        Some(datafusion::common::TableReference::bare(right_alias)),
+        name,
+    );
+    if joined_schema.index_of_column(&aliased).is_ok() {
+        return Some(aliased);
+    }
+    let matches: Vec<Column> = joined_schema
+        .columns()
+        .into_iter()
+        .filter(|col| col.name == name && !is_same_schema_column(col, left_schema))
+        .collect();
+    (matches.len() == 1).then(|| matches.into_iter().next().unwrap())
+}
+
+fn apply_window_preserving_outer(
+    input: LogicalPlan,
+    window_expr: Vec<Expr>,
+    window_names: &[String],
+    rid_name: &str,
+    present_name: &str,
+    row_name: &str,
+) -> DfResult<LogicalPlan> {
+    // 先去掉 present=FALSE 的候选，再算窗口，避免对已过滤行求值（例如除零）。
+    // 然后按行号把窗口输出接回全量输入，以保留右侧为空的外侧行。
+    // 行号加在已有流水线上，不再对左侧做第二次独立编号。
+    let input = LogicalPlanBuilder::from(input)
+        .repartition(Partitioning::Hash(vec![col_name(rid_name)], 1))?
+        .window(vec![
+            row_number()
+                .order_by(vec![lit(1i64).sort(true, false)])
+                .build()?
+                .alias(row_name),
+        ])?
+        .build()?;
+    let present_only = LogicalPlanBuilder::from(input.clone())
+        .filter(col_name(present_name).is_true())?
+        .build()?;
+    let windowed = LogicalPlanBuilder::from(present_only)
+        .window(window_expr)?
+        .build()?;
+    let right_key = format!("{row_name}_rk");
+    let mut win_proj = vec![col_name(row_name).alias(&right_key)];
+    for name in window_names {
+        if let Some(col) = windowed
+            .schema()
+            .columns()
+            .into_iter()
+            .find(|col| col.name == *name)
+        {
+            win_proj.push(Expr::Column(col));
+        } else {
+            win_proj.push(col_name(name));
+        }
+    }
+    let windowed = LogicalPlanBuilder::from(windowed)
+        .project(win_proj)?
+        .build()?;
+    let joined = LogicalPlanBuilder::from(input)
+        .join(
+            windowed,
+            JoinType::Left,
+            (
+                vec![Column::from_name(row_name)],
+                vec![Column::from_name(&right_key)],
+            ),
+            None,
+        )?
+        .build()?;
+    let mut exprs = Vec::new();
+    for col in joined.schema().columns() {
+        if col.name == row_name || col.name == right_key {
+            continue;
+        }
+        exprs.push(Expr::Column(col));
+    }
+    LogicalPlanBuilder::from(joined).project(exprs)?.build()
 }
 
 fn push_left_into(
@@ -882,8 +966,7 @@ fn push_left_into(
                 )?;
                 let has_this_window = expr_has_window(&rewritten);
                 has_window |= has_this_window;
-                let isolated =
-                    isolate_window_partitions(rewritten, ctx.rid_name, ctx.present_name)?;
+                let isolated = isolate_window_partitions(rewritten, ctx.rid_name)?;
                 exprs.push(if has_this_window {
                     restore_expr_name(isolated, &original_name)
                 } else {
@@ -891,11 +974,37 @@ fn push_left_into(
                 });
             }
             if has_window {
-                input = repartition_by_rid(input, ctx.rid_name)?;
+                let mut window_expr = Vec::new();
+                let mut window_names = Vec::new();
+                let mut proj_exprs = Vec::new();
+                for expr in exprs {
+                    if expr_has_window(&expr) {
+                        let name = expr.schema_name().to_string();
+                        window_names.push(name.clone());
+                        window_expr.push(expr);
+                        proj_exprs.push(col_name(&name));
+                    } else {
+                        proj_exprs.push(expr);
+                    }
+                }
+                *ctx.limit_seq += 1;
+                let row_name = format!("__ferrolap_ieee_win_row_{}", ctx.limit_seq);
+                input = apply_window_preserving_outer(
+                    input,
+                    window_expr,
+                    &window_names,
+                    ctx.rid_name,
+                    ctx.present_name,
+                    &row_name,
+                )?;
+                LogicalPlanBuilder::from(input.clone())
+                    .project(keep_aux_cols(proj_exprs, &input, ctx.present_name))?
+                    .build()
+            } else {
+                LogicalPlanBuilder::from(input.clone())
+                    .project(keep_aux_cols(exprs, &input, ctx.present_name))?
+                    .build()
             }
-            LogicalPlanBuilder::from(input.clone())
-                .project(keep_aux_cols(exprs, &input, ctx.present_name))?
-                .build()
         }
         LogicalPlan::Filter(filter) => {
             let right_schema = filter.input.schema().clone();
@@ -1033,8 +1142,8 @@ fn push_left_into(
         LogicalPlan::Window(window) => {
             let right_schema = window.input.schema().clone();
             let input = push_left_into(left, window.input.as_ref().clone(), ctx)?;
-            let input = repartition_by_rid(input, ctx.rid_name)?;
             let mut window_expr = Vec::with_capacity(window.window_expr.len());
+            let mut window_names = Vec::with_capacity(window.window_expr.len());
             for expr in window.window_expr {
                 let original_name = expr.schema_name().to_string();
                 let rewritten = rewrite_after_push(
@@ -1044,11 +1153,20 @@ fn push_left_into(
                     ctx.left_schema,
                     ctx.right_alias,
                 )?;
-                let isolated =
-                    isolate_window_partitions(rewritten, ctx.rid_name, ctx.present_name)?;
+                let isolated = isolate_window_partitions(rewritten, ctx.rid_name)?;
+                window_names.push(original_name.clone());
                 window_expr.push(restore_expr_name(isolated, &original_name));
             }
-            LogicalPlanBuilder::from(input).window(window_expr)?.build()
+            *ctx.limit_seq += 1;
+            let row_name = format!("__ferrolap_ieee_win_row_{}", ctx.limit_seq);
+            apply_window_preserving_outer(
+                input,
+                window_expr,
+                &window_names,
+                ctx.rid_name,
+                ctx.present_name,
+                &row_name,
+            )
         }
         other => join_right_inner(left, other, ctx.right_alias, ctx.present_name),
     }
@@ -1142,29 +1260,30 @@ fn resolve_output_after_push(
     right_alias: &str,
 ) -> DfResult<Expr> {
     let output_name = output.schema_name().to_string();
-    if let Some(found) = joined_schema
-        .columns()
-        .into_iter()
-        .find(|col| col.name == output_name)
+    if let Some(found) = right_output_column(&output_name, joined_schema, left_schema, right_alias)
     {
         return Ok(Expr::Column(found));
     }
     if let Expr::Column(col) = &output {
+        if let Some(found) = right_output_column(&col.name, joined_schema, left_schema, right_alias)
+        {
+            return Ok(Expr::Column(found));
+        }
         let aliased = Column::new(
             Some(datafusion::common::TableReference::bare(right_alias)),
             col.name.clone(),
         );
-        if joined_schema.index_of_column(&aliased).is_ok() {
-            return Ok(Expr::Column(aliased));
-        }
         if schema_has_right_column(leaf_schema, col)
             && let Some(found) = column_from_schema(&aliased, joined_schema)
+            && !is_same_schema_column(&found, left_schema)
         {
             return Ok(Expr::Column(found));
         }
         if let Some(found) = column_from_schema(col, joined_schema) {
-            // 只有确认不是右侧叶子列时，才允许按列名落到已有字段（如聚合输出）。
-            if !schema_has_right_column(leaf_schema, col) {
+            // 只有确认不是右侧叶子列、也不是外侧列时，才允许按列名落到已有字段。
+            if !schema_has_right_column(leaf_schema, col)
+                && !is_same_schema_column(&found, left_schema)
+            {
                 return Ok(Expr::Column(found));
             }
         }

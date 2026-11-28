@@ -452,3 +452,15 @@ query I
 SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT SUM(b.D) OVER () FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id
 ----
 2
+
+# 右侧输出与外侧列同名时不得绑到 a.D
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D AS D FROM InLimit b WHERE b.Id = 2) ORDER BY a.Id
+----
+2
+
+# 相关窗口不得对已过滤行求值（1/(b.Id-1) 在 Id=1 上会除零）
+query I
+SELECT a.Id FROM InLimit a WHERE CAST(a.Id AS DOUBLE) IN (SELECT SUM(CAST(1 / (b.Id - 1) AS DOUBLE)) OVER () FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+1
