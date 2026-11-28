@@ -255,6 +255,16 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
     )
     .await;
     exec(&session, "INSERT INTO InLimit VALUES (1, 10.0), (2, 20.0)").await;
+    exec(
+        &session,
+        "CREATE TABLE OnDup (Id INT, K INT, V DOUBLE) DUPLICATE KEY (Id)",
+    )
+    .await;
+    exec(
+        &session,
+        "INSERT INTO OnDup VALUES (1, 1, 10.0), (2, 1, 99.0)",
+    )
+    .await;
     assert_eq!(
         ids(
             &session,
@@ -503,5 +513,41 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         )
         .await,
         vec![1]
+    );
+    // 用户分区键也不得在淘汰行上求值。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT SUM(b.D) OVER (PARTITION BY 1 / (COALESCE(b.Id, 1) - 1)) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
+    // 需要字面量参数的窗口函数不得被门控包掉字面量。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT NTH_VALUE(b.D, 1) OVER (ORDER BY b.Id) FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1, 2]
+    );
+    // DISTINCT ON 后的 LIMIT 须沿用原排序方向。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D FROM InLimit b WHERE b.Id >= a.Id ORDER BY b.Id DESC LIMIT 1) ORDER BY a.Id"
+        )
+        .await,
+        vec![2]
+    );
+    // 重复去重键时组内排序决定保留哪一行。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (t.K) t.V FROM OnDup t WHERE t.Id >= a.Id ORDER BY t.K, t.V DESC) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
     );
 }

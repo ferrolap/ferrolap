@@ -315,6 +315,12 @@ CREATE TABLE InLimit (Id INT, D DOUBLE) DUPLICATE KEY (Id)
 statement count 2
 INSERT INTO InLimit VALUES (1, 10.0), (2, 20.0)
 
+statement ok
+CREATE TABLE OnDup (Id INT, K INT, V DOUBLE) DUPLICATE KEY (Id)
+
+statement ok
+INSERT INTO OnDup VALUES (1, 1, 10.0), (2, 1, 99.0)
+
 query I
 SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id >= a.Id ORDER BY b.Id LIMIT 1) ORDER BY a.Id
 ----
@@ -497,3 +503,26 @@ query I
 SELECT a.Id FROM InLimit a WHERE CAST(a.Id AS DOUBLE) IN (SELECT SUM(CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE)) OVER () FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
 ----
 1
+
+# 用户分区键也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT SUM(b.D) OVER (PARTITION BY 1 / (COALESCE(b.Id, 1) - 1)) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+
+# 需要字面量参数的窗口函数仍可执行
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT NTH_VALUE(b.D, 1) OVER (ORDER BY b.Id) FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1
+2
+
+# DISTINCT ON 后的 LIMIT 须沿用原排序方向
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D FROM InLimit b WHERE b.Id >= a.Id ORDER BY b.Id DESC LIMIT 1) ORDER BY a.Id
+----
+2
+
+# 重复去重键时组内排序决定保留哪一行
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (t.K) t.V FROM OnDup t WHERE t.Id >= a.Id ORDER BY t.K, t.V DESC) ORDER BY a.Id
+----

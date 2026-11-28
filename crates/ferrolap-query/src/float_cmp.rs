@@ -741,6 +741,10 @@ fn collect_sort_exprs(plan: &LogicalPlan) -> Vec<datafusion::logical_expr::SortE
         LogicalPlan::Sort(sort) => sort.expr.clone(),
         LogicalPlan::Projection(projection) => collect_sort_exprs(projection.input.as_ref()),
         LogicalPlan::SubqueryAlias(alias) => collect_sort_exprs(alias.input.as_ref()),
+        LogicalPlan::Distinct(Distinct::On(distinct_on)) => {
+            distinct_on.sort_expr.clone().unwrap_or_default()
+        }
+        LogicalPlan::Distinct(Distinct::All(input)) => collect_sort_exprs(input.as_ref()),
         _ => Vec::new(),
     }
 }
@@ -750,6 +754,10 @@ fn sort_input_schema(plan: &LogicalPlan) -> DFSchema {
         LogicalPlan::Sort(sort) => sort.input.schema().as_ref().clone(),
         LogicalPlan::Projection(projection) => sort_input_schema(projection.input.as_ref()),
         LogicalPlan::SubqueryAlias(alias) => sort_input_schema(alias.input.as_ref()),
+        LogicalPlan::Distinct(Distinct::On(distinct_on)) => {
+            distinct_on.input.schema().as_ref().clone()
+        }
+        LogicalPlan::Distinct(Distinct::All(input)) => sort_input_schema(input.as_ref()),
         other => other.schema().as_ref().clone(),
     }
 }
@@ -898,11 +906,22 @@ fn restore_expr_name(expr: Expr, name: &str) -> Expr {
 /// 仅在 present 为真时求值。DataFusion 的 CASE 会先按 WHEN 过滤行再计算 THEN，
 /// 因此淘汰行不会执行排序键或窗口参数里的除法等表达式。
 fn mask_when_present(expr: Expr, present_name: &str) -> Expr {
+    if matches!(expr, Expr::Literal(_, _)) {
+        return expr;
+    }
     Expr::Case(Case {
         expr: None,
         when_then_expr: vec![(Box::new(col_name(present_name).is_true()), Box::new(expr))],
         else_expr: None,
     })
+}
+
+fn is_internal_partition_key(expr: &Expr, present_name: &str) -> bool {
+    matches!(
+        expr,
+        Expr::Column(col) if col.name == present_name
+            || col.name.starts_with("__ferrolap_ieee_in_rid_")
+    )
 }
 
 fn mask_window_eval(expr: Expr, present_name: &str) -> DfResult<Expr> {
@@ -915,6 +934,18 @@ fn mask_window_eval(expr: Expr, present_name: &str) -> DfResult<Expr> {
             .args
             .into_iter()
             .map(|arg| mask_when_present(arg, present_name))
+            .collect();
+        window.params.partition_by = window
+            .params
+            .partition_by
+            .into_iter()
+            .map(|expr| {
+                if is_internal_partition_key(&expr, present_name) {
+                    expr
+                } else {
+                    mask_when_present(expr, present_name)
+                }
+            })
             .collect();
         window.params.order_by = window
             .params
@@ -994,6 +1025,34 @@ fn apply_distinct_all_preserving_outer(
     let dn = row_number()
         .partition_by(partition_by)
         .order_by(vec![col_name(present_name).sort(false, false)])
+        .build()?
+        .alias(dn_name);
+    let keep = col_name(dn_name).eq(lit(1u64));
+    let plan = LogicalPlanBuilder::from(plan)
+        .window(vec![dn])?
+        .filter(keep)?
+        .build()?;
+    replace_named_column(plan, present_name, col_name(present_name), &[dn_name])
+}
+
+fn apply_distinct_on_preserving_outer(
+    plan: LogicalPlan,
+    on_expr: Vec<Expr>,
+    user_sorts: Vec<datafusion::logical_expr::SortExpr>,
+    rid_name: &str,
+    present_name: &str,
+    dn_name: &str,
+) -> DfResult<LogicalPlan> {
+    let plan = LogicalPlanBuilder::from(plan)
+        .repartition(Partitioning::Hash(vec![col_name(rid_name)], 1))?
+        .build()?;
+    let mut partition_by = vec![col_name(rid_name), col_name(present_name)];
+    partition_by.extend(on_expr);
+    let mut order_by = vec![col_name(present_name).sort(false, false)];
+    order_by.extend(user_sorts);
+    let dn = row_number()
+        .partition_by(partition_by)
+        .order_by(order_by)
         .build()?
         .alias(dn_name);
     let keep = col_name(dn_name).eq(lit(1u64));
@@ -1310,9 +1369,11 @@ fn push_left_into(
                 )
             }
             Distinct::On(distinct_on) => {
+                // 不用 DataFusion 的 DistinctOn 节点重建：它与附加列 / 公共表达式
+                // 折叠组合时会出现物理与逻辑空性不一致。按 rid 用窗口编号实现同语义。
                 let right_schema = distinct_on.input.schema().clone();
                 let input = push_left_into(left, distinct_on.input.as_ref().clone(), ctx)?;
-                let mut on_expr = vec![col_name(ctx.rid_name), col_name(ctx.present_name)];
+                let mut on_expr = Vec::new();
                 for expr in distinct_on.on_expr {
                     on_expr.push(rewrite_after_push(
                         expr,
@@ -1322,25 +1383,9 @@ fn push_left_into(
                         ctx.right_alias,
                     )?);
                 }
-                let mut select_expr = Vec::new();
-                for expr in distinct_on.select_expr {
-                    let rewritten = rewrite_after_push(
-                        expr,
-                        input.schema(),
-                        &right_schema,
-                        ctx.left_schema,
-                        ctx.right_alias,
-                    )?;
-                    select_expr.push(stamp_output_expr(rewritten, ctx));
-                }
-                select_expr = keep_aux_cols(select_expr, &input, ctx.present_name);
-                let mut sort_expr: Vec<datafusion::logical_expr::SortExpr> = on_expr
-                    .iter()
-                    .cloned()
-                    .map(|expr| expr.sort(true, false))
-                    .collect();
-                if let Some(extra) = distinct_on.sort_expr {
-                    for mut sort in extra {
+                let mut user_sorts = Vec::new();
+                if let Some(sorts) = distinct_on.sort_expr {
+                    for mut sort in sorts {
                         sort.expr = rewrite_after_push(
                             sort.expr,
                             input.schema(),
@@ -1348,15 +1393,23 @@ fn push_left_into(
                             ctx.left_schema,
                             ctx.right_alias,
                         )?;
-                        sort.expr = mask_when_present(sort.expr, ctx.present_name);
-                        if !on_expr.iter().any(|expr| expr == &sort.expr) {
-                            sort_expr.push(sort);
-                        }
+                        user_sorts.push(sort);
+                    }
+                } else {
+                    for expr in &on_expr {
+                        user_sorts.push(expr.clone().sort(true, false));
                     }
                 }
-                LogicalPlanBuilder::from(input)
-                    .distinct_on(on_expr, select_expr, Some(sort_expr))?
-                    .build()
+                *ctx.limit_seq += 1;
+                let dn_name = format!("__ferrolap_ieee_dn_{}", ctx.limit_seq);
+                apply_distinct_on_preserving_outer(
+                    input,
+                    on_expr,
+                    user_sorts,
+                    ctx.rid_name,
+                    ctx.present_name,
+                    &dn_name,
+                )
             }
         },
         LogicalPlan::Window(window) => {
