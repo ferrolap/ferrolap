@@ -586,19 +586,68 @@ fn bind_columns_to_schema(expr: Expr, schema: &DFSchema) -> DfResult<Expr> {
 }
 
 fn schema_has_right_column(schema: &DFSchema, col: &Column) -> bool {
-    if schema.index_of_column(col).is_ok() {
-        return true;
+    right_schema_column(schema, col).is_some()
+}
+
+fn right_schema_column(schema: &DFSchema, col: &Column) -> Option<Column> {
+    right_schema_column_index(schema, col).map(|(orig, _)| orig)
+}
+
+fn right_schema_column_index(schema: &DFSchema, col: &Column) -> Option<(Column, usize)> {
+    // 用 schema 里的列和下标生成内部名，避免表达式列与 schema 列
+    // 在 TableReference 形态上不完全相等时对不上号。
+    if let Ok(index) = schema.index_of_column(col) {
+        let orig = schema.columns().into_iter().nth(index)?;
+        return Some((orig, index));
     }
     // 无限定符时才允许按列名对齐，且该名字在右侧必须唯一。
     if col.relation.is_some() {
-        return false;
+        return None;
     }
-    schema
+    let mut matches = schema
         .columns()
-        .iter()
-        .filter(|existing| existing.name == col.name)
-        .count()
-        == 1
+        .into_iter()
+        .enumerate()
+        .filter(|(_, existing)| existing.name == col.name);
+    let (index, orig) = matches.next()?;
+    matches.next().is_none().then_some((orig, index))
+}
+
+fn stamped_right_col_name(col: &Column) -> String {
+    if col.name.starts_with("__ferrolap_ieee_") {
+        return col.name.clone();
+    }
+    let rel = col
+        .relation
+        .as_ref()
+        .map(|relation| relation.to_string().replace(['.', '"'], "_"))
+        .unwrap_or_default();
+    format!("__ferrolap_ieee_rcol_{rel}_{}", col.name)
+}
+
+fn right_column_stamp(col: &Column, right_schema: &DFSchema) -> Option<String> {
+    let (orig, _) = right_schema_column_index(right_schema, col)?;
+    Some(stamped_right_col_name(&orig))
+}
+
+fn find_stamped_right_column(
+    col: &Column,
+    right_schema: &DFSchema,
+    pushed_schema: &DFSchema,
+    right_alias: &str,
+) -> Option<Column> {
+    let stamp = right_column_stamp(col, right_schema)?;
+    let aliased = Column::new(
+        Some(datafusion::common::TableReference::bare(right_alias)),
+        stamp.clone(),
+    );
+    if let Some(found) = column_from_schema(&aliased, pushed_schema) {
+        return Some(found);
+    }
+    pushed_schema
+        .columns()
+        .into_iter()
+        .find(|existing| existing.name == stamp)
 }
 
 fn map_right_columns(expr: Expr, right_schema: &DFSchema, alias: &str) -> DfResult<Expr> {
@@ -607,12 +656,12 @@ fn map_right_columns(expr: Expr, right_schema: &DFSchema, alias: &str) -> DfResu
             return Ok(Transformed::no(expr));
         };
         // 只改写属于右侧计划的列。不能仅凭列名匹配，否则 a.Id 会被误改成 b.Id。
-        if !schema_has_right_column(right_schema, &col) {
+        let Some(stamp) = right_column_stamp(&col, right_schema) else {
             return Ok(Transformed::no(Expr::Column(col)));
-        }
+        };
         Ok(Transformed::yes(Expr::Column(Column::new(
             Some(datafusion::common::TableReference::bare(alias)),
-            col.name,
+            stamp,
         ))))
     })
     .map(|transformed| transformed.data)
@@ -654,18 +703,24 @@ fn rewrite_after_push(
         };
         // 先认右侧列（含与外侧同名、同原表名的列），避免 t.id 接到左表的 t.id。
         if schema_has_right_column(orig_right_schema, &col) {
-            let aliased = Column::new(
-                Some(datafusion::common::TableReference::bare(right_alias)),
-                col.name.clone(),
-            );
-            if let Some(found) = column_from_schema(&aliased, pushed_schema) {
+            if let Some(found) =
+                find_stamped_right_column(&col, orig_right_schema, pushed_schema, right_alias)
+            {
                 return Ok(Transformed::yes(Expr::Column(found)));
             }
-            if let Some(found) = column_from_schema(&col, pushed_schema) {
-                // 中间层计算列（如 max(b.d)）不会带右侧别名。
+            // 中间层计算列（如 max(b.d)）不会带右侧内部名；仅在推入后仍同名、
+            // 且不是外侧列时按原名对齐。
+            if let Some(found) = column_from_schema(&col, pushed_schema)
+                && !is_same_schema_column(&found, left_schema)
+            {
                 return Ok(Transformed::yes(Expr::Column(found)));
             }
-            return Ok(Transformed::yes(Expr::Column(aliased)));
+            if let Some(stamp) = right_column_stamp(&col, orig_right_schema) {
+                return Ok(Transformed::yes(Expr::Column(Column::new(
+                    Some(datafusion::common::TableReference::bare(right_alias)),
+                    stamp,
+                ))));
+            }
         }
         if let Some(found) = column_from_schema(&col, pushed_schema) {
             return Ok(Transformed::yes(Expr::Column(found)));
@@ -1530,28 +1585,30 @@ fn join_right_inner(
     let mut left_proj = left_col_exprs(&left);
     left_proj.push(lit(1i64).alias(&left_key));
     let left = LogicalPlanBuilder::from(left).project(left_proj)?.build()?;
-    let right_cols: Vec<Expr> = right
-        .schema()
-        .columns()
-        .into_iter()
-        .map(Expr::Column)
-        .collect();
+    // 先按原限定列打唯一名再套右侧别名，避免 b.D / c.D 都被写成 right.D。
+    // 内部名只由限定关系与列名决定，不能带 schema 下标：投影或排序的
+    // 字段顺序与叶子连接时不同。
+    let mut used_names = std::collections::HashSet::new();
+    let mut right_proj = Vec::new();
+    for col in right.schema().columns() {
+        let mut name = stamped_right_col_name(&col);
+        if !used_names.insert(name.clone()) {
+            let mut suffix = 1;
+            loop {
+                let candidate = format!("{name}_{suffix}");
+                if used_names.insert(candidate.clone()) {
+                    name = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        right_proj.push(Expr::Column(col.clone()).alias(name));
+    }
+    right_proj.push(lit(1i64).alias(&right_key));
     let right = LogicalPlanBuilder::from(right)
+        .project(right_proj)?
         .alias(right_alias)?
-        .project({
-            let mut exprs = right_cols
-                .into_iter()
-                .map(|expr| match expr {
-                    Expr::Column(col) => Expr::Column(Column::new(
-                        Some(datafusion::common::TableReference::bare(right_alias)),
-                        col.name,
-                    )),
-                    other => other,
-                })
-                .collect::<Vec<_>>();
-            exprs.push(lit(1i64).alias(&right_key));
-            exprs
-        })?
         .build()?;
     let joined = LogicalPlanBuilder::from(left)
         .join(
@@ -1610,6 +1667,10 @@ fn resolve_output_after_push(
         return Ok(Expr::Column(found));
     }
     if let Expr::Column(col) = &output {
+        if let Some(found) = find_stamped_right_column(col, leaf_schema, joined_schema, right_alias)
+        {
+            return Ok(Expr::Column(found));
+        }
         if let Some(found) = right_output_column(&col.name, joined_schema, left_schema, right_alias)
         {
             return Ok(Expr::Column(found));

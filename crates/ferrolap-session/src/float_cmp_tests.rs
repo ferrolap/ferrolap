@@ -613,4 +613,13 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await
         .is_empty()
     );
+    // 右侧连接里同名列须保留原限定身份：比较的是 c.D 而不是 b.D。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.D FROM InLimit b JOIN InLimit c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
 }
