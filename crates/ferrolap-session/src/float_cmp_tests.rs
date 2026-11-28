@@ -319,4 +319,70 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![2, 4, 5]
     );
+
+    // 相关过滤无匹配时不得丢掉外侧行：Id=2 的右侧为空，NOT IN 空集为 TRUE。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D NOT IN (SELECT b.D FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1, 2]
+    );
+    // OFFSET 耗尽后右侧为空，NOT IN 仍应留下全部外侧行。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D NOT IN ((SELECT b.D FROM InLimit b ORDER BY b.Id LIMIT 1) OFFSET 1) ORDER BY a.Id"
+        )
+        .await,
+        vec![1, 2]
+    );
+    // 右侧非空时，左侧 NULL 的 NOT IN 仍为 UNKNOWN，不得留下 Id=8。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 9) ORDER BY Id"
+        )
+        .await,
+        vec![1, 2, 3, 4, 5, 6, 7, 10, 11]
+    );
+    // 右侧为空时，左侧 NULL 的 NOT IN 为 TRUE，应留下 Id=8。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 0) ORDER BY Id"
+        )
+        .await,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    );
+
+    // 嵌套排序 + LIMIT：内层按 Id 升序取 10.0，外层再降序仍只能得到 10.0。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN ((SELECT b.D FROM InLimit b ORDER BY b.Id ASC LIMIT 1) ORDER BY 1 DESC LIMIT 1) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
+
+    // 右侧计算表达式须保留列身份；b.D + 0 仍匹配 10.0 / 20.0。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D + CAST(0 AS DOUBLE) FROM InLimit b) ORDER BY a.Id"
+        )
+        .await,
+        vec![1, 2]
+    );
+    // 外侧多表：两份 Id 不得冲突，相关引用须落到正确关系。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a JOIN InLimit c ON a.Id = c.Id WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id = c.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1, 2]
+    );
 }

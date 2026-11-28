@@ -374,10 +374,11 @@ async fn parquet_scan_uses_ieee_numeric_order_and_keeps_nan_pages() {
     assert_no_float_in_parquet_predicate(&predicates);
     assert!(
         predicates.iter().flatten().any(|text| {
-            (text.contains("id@0 = 9") || text.contains("id@0 = Int64(9)"))
-                && !mentions_float_parquet_predicate(text)
+            let trimmed = text.trim();
+            (trimmed == "id@0 = 9" || trimmed == "id@0 = Int64(9)")
+                && !mentions_float_parquet_predicate(trimmed)
         }),
-        "交给 ParquetSource 的谓词应精确保留 id = 9：{predicates:?}"
+        "交给 ParquetSource 的谓词应是完整的 id = 9 物理表达式：{predicates:?}"
     );
 
     let (ids, predicates) = fx.ids_and_predicates("id = 9").await;

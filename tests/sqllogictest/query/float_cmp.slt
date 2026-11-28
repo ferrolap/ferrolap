@@ -363,3 +363,65 @@ SELECT a.Id FROM Parts a WHERE a.D IN (SELECT b.D FROM Parts b WHERE b.G = a.G O
 2
 4
 5
+
+# 相关过滤无匹配 / OFFSET 耗尽时不得丢掉外侧行
+query I
+SELECT a.Id FROM InLimit a WHERE a.D NOT IN (SELECT b.D FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+1
+2
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D NOT IN ((SELECT b.D FROM InLimit b ORDER BY b.Id LIMIT 1) OFFSET 1) ORDER BY a.Id
+----
+1
+2
+
+# 右侧非空且左侧为 NULL：NOT IN 为 UNKNOWN，不得留下 Id=8
+query I
+SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 9) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+10
+11
+
+# 右侧为空且左侧为 NULL：NOT IN 空集为 TRUE，应留下 Id=8
+query I
+SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 0) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# 嵌套排序 + LIMIT 不得被压成最外层排序
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN ((SELECT b.D FROM InLimit b ORDER BY b.Id ASC LIMIT 1) ORDER BY 1 DESC LIMIT 1) ORDER BY a.Id
+----
+1
+
+# 右侧计算表达式与外侧多表限定符
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D + CAST(0 AS DOUBLE) FROM InLimit b) ORDER BY a.Id
+----
+1
+2
+
+query I
+SELECT a.Id FROM InLimit a JOIN InLimit c ON a.Id = c.Id WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id = c.Id) ORDER BY a.Id
+----
+1
+2
