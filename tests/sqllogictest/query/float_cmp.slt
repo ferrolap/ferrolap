@@ -580,3 +580,13 @@ query I
 SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.__ferrolap_ieee_x FROM (SELECT Id, D AS __ferrolap_ieee_x FROM InLimit) b JOIN (SELECT Id, D AS __ferrolap_ieee_x FROM InLimit) c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id
 ----
 1
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.__ferrolap_ieee_rcol_x FROM (SELECT Id, D AS __ferrolap_ieee_rcol_x FROM InLimit) b JOIN (SELECT Id, D AS __ferrolap_ieee_rcol_x FROM InLimit) c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.__ferrolap_ieee_subq_out_x FROM (SELECT Id, D AS __ferrolap_ieee_subq_out_x FROM InLimit) b JOIN (SELECT Id, D AS __ferrolap_ieee_subq_out_x FROM InLimit) c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1

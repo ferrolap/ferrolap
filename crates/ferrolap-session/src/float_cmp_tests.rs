@@ -640,4 +640,20 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1]
     );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.__ferrolap_ieee_rcol_x FROM (SELECT Id, D AS __ferrolap_ieee_rcol_x FROM InLimit) b JOIN (SELECT Id, D AS __ferrolap_ieee_rcol_x FROM InLimit) c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.__ferrolap_ieee_subq_out_x FROM (SELECT Id, D AS __ferrolap_ieee_subq_out_x FROM InLimit) b JOIN (SELECT Id, D AS __ferrolap_ieee_subq_out_x FROM InLimit) c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![1]
+    );
 }

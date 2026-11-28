@@ -626,12 +626,6 @@ fn stamp_ident_part(s: &str) -> String {
     out
 }
 
-fn is_stable_internal_right_name(name: &str) -> bool {
-    // 只保留本改写已经打过的内部名。用户列即使以 __ferrolap_ieee_ 开头，
-    // 仍须带上限定关系再编码，否则 b.__ferrolap_ieee_x 会与 c.__ferrolap_ieee_x 撞名。
-    name.starts_with("__ferrolap_ieee_rcol_") || name.starts_with("__ferrolap_ieee_subq_out_")
-}
-
 fn stamp_relation(relation: Option<&datafusion::common::TableReference>) -> String {
     // 按限定关系的结构编码，不用 Display：Bare("b.c") 与 Partial("b","c")
     // 的 to_string() 都是 "b.c"。
@@ -661,9 +655,8 @@ fn stamp_relation(relation: Option<&datafusion::common::TableReference>) -> Stri
 }
 
 fn stamped_right_col_name(col: &Column) -> String {
-    if is_stable_internal_right_name(&col.name) {
-        return col.name.clone();
-    }
+    // 用户列一律按限定结构编码，不凭列名前缀跳过；本改写自己赋过的
+    // 稳定输出名由 join_right_inner 根据记录表单独保留。
     format!(
         "__ferrolap_ieee_rcol_{}__{}",
         stamp_relation(col.relation.as_ref()),
@@ -953,6 +946,9 @@ struct PushLeft<'a> {
     output_name: &'a str,
     stamp_output: &'a mut bool,
     limit_seq: &'a mut usize,
+    // 本改写已赋过的稳定输出名（如整个无关子查询体的 __ferrolap_ieee_subq_out_*）。
+    // 仅按记录表保留，不凭前缀猜测。
+    keep_right_names: &'a std::collections::HashSet<String>,
 }
 
 fn alias_first_output(plan: LogicalPlan, name: &str) -> DfResult<LogicalPlan> {
@@ -1299,7 +1295,13 @@ fn push_left_into(
     // 外侧行复制的右侧记录。
     if !subtree_has_outer_reference(&plan) {
         // 叶子扫描无相关引用，但第 0 列通常是主键，不能在这里消耗输出命名。
-        return join_right_inner(left, plan, ctx.right_alias, ctx.present_name);
+        return join_right_inner(
+            left,
+            plan,
+            ctx.right_alias,
+            ctx.present_name,
+            ctx.keep_right_names,
+        );
     }
     match plan {
         LogicalPlan::Projection(projection) => {
@@ -1496,6 +1498,7 @@ fn push_left_into(
                     LogicalPlan::SubqueryAlias(alias),
                     ctx.right_alias,
                     ctx.present_name,
+                    ctx.keep_right_names,
                 )
             }
         }
@@ -1613,7 +1616,13 @@ fn push_left_into(
             if subtree_has_outer_reference(&other) {
                 return datafusion::common::plan_err!("浮点 IN 子查询仍含无法接到外侧行的相关引用");
             }
-            join_right_inner(left, other, ctx.right_alias, ctx.present_name)
+            join_right_inner(
+                left,
+                other,
+                ctx.right_alias,
+                ctx.present_name,
+                ctx.keep_right_names,
+            )
         }
     }
 }
@@ -1623,6 +1632,7 @@ fn join_right_inner(
     right: LogicalPlan,
     right_alias: &str,
     present_name: &str,
+    keep_right_names: &std::collections::HashSet<String>,
 ) -> DfResult<LogicalPlan> {
     // 用左外连接保留外侧行。present 不作为非空常量出现在连接右侧，
     // 而在连接之后用「右侧键 IS NOT NULL」生成，避免逻辑/物理空性不一致。
@@ -1637,7 +1647,11 @@ fn join_right_inner(
     let mut used_names = std::collections::HashSet::new();
     let mut right_proj = Vec::new();
     for col in right.schema().columns() {
-        let name = stamped_right_col_name(&col);
+        let name = if keep_right_names.contains(&col.name) {
+            col.name.clone()
+        } else {
+            stamped_right_col_name(&col)
+        };
         if !used_names.insert(name.clone()) {
             return datafusion::common::plan_err!("浮点 IN 子查询右侧列内部名冲突: {name}");
         }
@@ -1802,10 +1816,12 @@ fn attach_one_in_subquery(
     let mut limit_seq = 0usize;
     let mut body = peeled.body;
     let mut stamp_output = true;
+    let mut keep_right_names = std::collections::HashSet::new();
     if !subtree_has_outer_reference(&body) {
         // 整个子查询无关时，把体的第 0 个输出字段标成唯一输出名再连接。
         body = alias_first_output(body, &out_name)?;
         stamp_output = false;
+        keep_right_names.insert(out_name.clone());
     }
     let mut ctx = PushLeft {
         left_schema: left_with_rid.schema(),
@@ -1815,6 +1831,7 @@ fn attach_one_in_subquery(
         output_name: &out_name,
         stamp_output: &mut stamp_output,
         limit_seq: &mut limit_seq,
+        keep_right_names: &keep_right_names,
     };
     let joined = push_left_into(left_with_rid.clone(), body, &mut ctx)?;
     let output = if let Some(found) = joined
@@ -2159,6 +2176,26 @@ mod tests {
         let b_xd = Column::new(Some(TableReference::bare("b")), "x_d");
         let bx_d = Column::new(Some(TableReference::bare("b_x")), "d");
         assert_ne!(stamped_right_col_name(&b_xd), stamped_right_col_name(&bx_d));
+
+        let b_rcol = Column::new(Some(TableReference::bare("b")), "__ferrolap_ieee_rcol_x");
+        let c_rcol = Column::new(Some(TableReference::bare("c")), "__ferrolap_ieee_rcol_x");
+        assert_ne!(
+            stamped_right_col_name(&b_rcol),
+            stamped_right_col_name(&c_rcol)
+        );
+
+        let b_out = Column::new(
+            Some(TableReference::bare("b")),
+            "__ferrolap_ieee_subq_out_x",
+        );
+        let c_out = Column::new(
+            Some(TableReference::bare("c")),
+            "__ferrolap_ieee_subq_out_x",
+        );
+        assert_ne!(
+            stamped_right_col_name(&b_out),
+            stamped_right_col_name(&c_out)
+        );
     }
 
     use super::*;
