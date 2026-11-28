@@ -31,6 +31,7 @@ use futures::TryStreamExt;
 
 use sqlparser::ast::{ObjectName, Query, Statement};
 
+use super::float_cmp;
 use super::pushdown::ScanColumns;
 use super::scan_exec::StorageScanExec;
 use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error};
@@ -357,6 +358,8 @@ impl SnapshotTable {
 impl SnapshotTable {
     /// 把下推到本表的过滤条件合成一个基于完整表 schema 的物理谓词，交给
     /// `ParquetSource` 做 row group / 页 / Bloom 裁剪；精确过滤仍在扫描之上。
+    /// 浮点比较（含已改写的 IEEE 内部函数）不交给 Parquet 统计裁剪，以免
+    /// 页 / row group 仍按 Arrow totalOrder 错跳；由残余 Filter 按数值序求值。
     fn physical_predicate(
         &self,
         state: &dyn Session,
@@ -377,6 +380,9 @@ impl SnapshotTable {
             })?
             .data;
         let schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let Some(predicate) = float_cmp::strip_float_cmp_for_parquet(predicate, &schema)? else {
+            return Ok(None);
+        };
         state.create_physical_expr(predicate, &schema).map(Some)
     }
 

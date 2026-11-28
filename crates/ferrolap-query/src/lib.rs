@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 mod catalog;
+mod float_cmp;
 mod identifiers;
 mod insert;
 mod metadata_cache;
@@ -287,7 +288,7 @@ impl DataFusionExecutor {
             .with_create_default_catalog_and_schema(false)
             .with_default_catalog_and_schema("ferrolap", database);
         config.options_mut().sql_parser.enable_ident_normalization = false;
-        let session = SessionContext::new_with_config_rt(config, self.runtime.clone());
+        let session = float_cmp::session_context(config, self.runtime.clone());
         mysql_functions::register(&session, Some(database), 0);
         session.register_variable(VarType::System, Arc::new(SystemVariables::default()));
         let name = sqlparser::ast::ObjectName::from(vec![
@@ -325,7 +326,7 @@ impl DataFusionExecutor {
             .with_create_default_catalog_and_schema(false)
             .with_default_catalog_and_schema("ferrolap", database.unwrap_or(""));
         config.options_mut().sql_parser.enable_ident_normalization = false;
-        let session = SessionContext::new_with_config_rt(config, self.runtime.clone());
+        let session = float_cmp::session_context(config, self.runtime.clone());
         mysql_functions::register(&session, database, variables.session_id);
         session.register_variable(VarType::System, Arc::new(variables));
         mysql_functions::rewrite_intervals(query)?;

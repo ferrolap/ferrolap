@@ -1285,6 +1285,8 @@ impl QueryBackend for Engine {
 #[cfg(test)]
 mod backend_tests;
 #[cfg(test)]
+mod float_cmp_tests;
+#[cfg(test)]
 mod mysql_function_tests;
 #[cfg(test)]
 mod staged_gc_tests;

@@ -1639,6 +1639,7 @@ dependencies = [
  "futures",
  "object_store",
  "sqlparser",
+ "tokio",
  "tokio-util",
 ]
 

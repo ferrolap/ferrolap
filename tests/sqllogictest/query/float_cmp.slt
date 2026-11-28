@@ -1,0 +1,620 @@
+# FLOAT / DOUBLE 谓词比较：IEEE-754 数值序（门禁 A）
+# 表格式用例锁住 ±0、±Inf、规范 qNaN、-NaN、次正规、NULL、整数常量、
+# FLOAT vs DOUBLE 常量；断言 = / <> / < / >，以及 isnan（若函数可见）。
+# 合入门禁：+NaN > +Inf、-NaN < -Inf、NaN = NaN 不得出现在 WHERE 真值里。
+
+statement ok
+CREATE DATABASE FloatCmp
+
+statement ok
+USE FloatCmp
+
+statement ok
+CREATE TABLE Specials (Id INT, D DOUBLE, F FLOAT) DUPLICATE KEY (Id)
+
+statement count 11
+INSERT INTO Specials VALUES
+  (1, 0.0, 0.0),
+  (2, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS FLOAT)),
+  (3, CAST('Infinity' AS DOUBLE), CAST('Infinity' AS FLOAT)),
+  (4, CAST('-Infinity' AS DOUBLE), CAST('-Infinity' AS FLOAT)),
+  (5, CAST('NaN' AS DOUBLE), CAST('NaN' AS FLOAT)),
+  (6, CAST('-NaN' AS DOUBLE), CAST('-NaN' AS FLOAT)),
+  (7, CAST('4.9406564584124654e-324' AS DOUBLE), CAST('1.401298464324817e-45' AS FLOAT)),
+  (8, NULL, NULL),
+  (9, 1.0, 1.0),
+  (10, -1.0, -1.0),
+  (11, 2.0, 2.0)
+
+# ---- 合入门禁：这三种默认库行为不得再出现在 WHERE 真值里 ----
+
+query I
+SELECT Id FROM Specials WHERE D > CAST('Infinity' AS DOUBLE) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE D < CAST('-Infinity' AS DOUBLE) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE D = CAST('NaN' AS DOUBLE) ORDER BY Id
+----
+
+# ---- 符号零 ----
+
+query I
+SELECT Id FROM Specials WHERE D = 0 ORDER BY Id
+----
+1
+2
+
+query I
+SELECT Id FROM Specials WHERE D = CAST('-0.0' AS DOUBLE) ORDER BY Id
+----
+1
+2
+
+query I
+SELECT Id FROM Specials WHERE D > CAST('-0.0' AS DOUBLE) ORDER BY Id
+----
+3
+7
+9
+11
+
+query I
+SELECT Id FROM Specials WHERE D < CAST('0.0' AS DOUBLE) ORDER BY Id
+----
+4
+10
+
+# ---- ±Inf 为可比较端点 ----
+
+query I
+SELECT Id FROM Specials WHERE D = CAST('Infinity' AS DOUBLE) ORDER BY Id
+----
+3
+
+query I
+SELECT Id FROM Specials WHERE D = CAST('-Infinity' AS DOUBLE) ORDER BY Id
+----
+4
+
+query I
+SELECT Id FROM Specials WHERE D < CAST('Infinity' AS DOUBLE) ORDER BY Id
+----
+1
+2
+4
+7
+9
+10
+11
+
+# ---- 次正规按有限值 ----
+
+query I
+SELECT Id FROM Specials WHERE D > 0 AND D < 1 ORDER BY Id
+----
+7
+
+# ---- NaN：= 不是 TRUE；<> 为 TRUE（含 NaN <> NaN）；NULL 不进 WHERE ----
+
+query I
+SELECT Id FROM Specials WHERE D <> CAST('NaN' AS DOUBLE) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+9
+10
+11
+
+query I
+SELECT Id FROM Specials WHERE NOT (D = CAST('NaN' AS DOUBLE)) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+9
+10
+11
+
+query I
+SELECT Id FROM Specials WHERE D < 0 ORDER BY Id
+----
+4
+10
+
+query I
+SELECT Id FROM Specials WHERE D > 0 ORDER BY Id
+----
+3
+7
+9
+11
+
+# ---- 整数常量、FLOAT vs DOUBLE 常量 ----
+
+query I
+SELECT Id FROM Specials WHERE D = 1 ORDER BY Id
+----
+9
+
+query I
+SELECT Id FROM Specials WHERE F = 1 ORDER BY Id
+----
+9
+
+query I
+SELECT Id FROM Specials WHERE F = CAST(1.0 AS FLOAT) ORDER BY Id
+----
+9
+
+# ---- IN / BETWEEN ----
+
+query I
+SELECT Id FROM Specials WHERE D IN (1, CAST('Infinity' AS DOUBLE)) ORDER BY Id
+----
+3
+9
+
+query I
+SELECT Id FROM Specials WHERE D IN (CAST('NaN' AS DOUBLE)) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE D BETWEEN 0 AND 1 ORDER BY Id
+----
+1
+2
+7
+9
+
+# ---- isnan：若函数可见，锁住规范 qNaN 与 -NaN ----
+
+query I
+SELECT Id FROM Specials WHERE isnan(D) ORDER BY Id
+----
+5
+6
+
+# ---- FLOAT 特殊值行的 <> / < / > ----
+
+query I
+SELECT Id FROM Specials WHERE F > CAST('Infinity' AS FLOAT) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE F < CAST('-Infinity' AS FLOAT) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE F = CAST('NaN' AS FLOAT) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE F <> CAST('NaN' AS FLOAT) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+9
+10
+11
+
+query I
+SELECT Id FROM Specials WHERE F < 0 ORDER BY Id
+----
+4
+10
+
+query I
+SELECT Id FROM Specials WHERE F > 0 ORDER BY Id
+----
+3
+7
+9
+11
+
+# ---- 0.1 两个提升方向 ----
+
+statement ok
+CREATE TABLE Promotions (Id INT, F FLOAT, D DOUBLE) DUPLICATE KEY (Id)
+
+statement count 2
+INSERT INTO Promotions VALUES
+  (1, CAST(0.1 AS FLOAT), CAST(0.1 AS DOUBLE)),
+  (2, CAST(0.1 AS FLOAT), CAST(CAST(0.1 AS FLOAT) AS DOUBLE))
+
+query I
+SELECT Id FROM Promotions WHERE F = CAST(0.1 AS FLOAT) ORDER BY Id
+----
+1
+2
+
+query I
+SELECT Id FROM Promotions WHERE F = CAST(0.1 AS DOUBLE) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Promotions WHERE D = CAST(0.1 AS FLOAT) ORDER BY Id
+----
+2
+
+query I
+SELECT Id FROM Promotions WHERE D = CAST(0.1 AS DOUBLE) ORDER BY Id
+----
+1
+
+# ---- IN (SELECT)：同载荷 NaN 不匹配，异号零匹配；NOT IN 含 NULL 为 UNKNOWN ----
+
+statement ok
+CREATE TABLE RightSide (Id INT, D DOUBLE) DUPLICATE KEY (Id)
+
+statement count 4
+INSERT INTO RightSide VALUES
+  (1, 0.0),
+  (5, CAST('NaN' AS DOUBLE)),
+  (8, NULL),
+  (9, 1.0)
+
+query I
+SELECT Id FROM Specials WHERE D IN (SELECT D FROM RightSide WHERE Id = 5) ORDER BY Id
+----
+
+query I
+SELECT Id FROM Specials WHERE D IN (SELECT D FROM RightSide WHERE Id = 1) ORDER BY Id
+----
+1
+2
+
+query I
+SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 9) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+10
+11
+
+query I
+SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id IN (8, 9)) ORDER BY Id
+----
+
+query I
+SELECT a.Id FROM Specials a WHERE a.D IN (SELECT b.D FROM RightSide b WHERE b.Id = a.Id LIMIT 1 OFFSET 1) ORDER BY Id
+----
+
+query I
+SELECT a.Id FROM Specials a WHERE a.D IN (SELECT b.D FROM RightSide b WHERE b.Id = a.Id LIMIT 1 OFFSET 0) ORDER BY Id
+----
+1
+9
+
+# 相关不等式 + ORDER BY + LIMIT：过滤必须先于行号，id=2 应命中 20.0 而不是全局第一行 10.0
+statement ok
+CREATE TABLE InLimit (Id INT, D DOUBLE) DUPLICATE KEY (Id)
+
+statement count 2
+INSERT INTO InLimit VALUES (1, 10.0), (2, 20.0)
+
+statement ok
+CREATE TABLE OnDup (Id INT, K INT, V DOUBLE) DUPLICATE KEY (Id)
+
+statement ok
+INSERT INTO OnDup VALUES (1, 1, 10.0), (2, 1, 99.0)
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id >= a.Id ORDER BY b.Id LIMIT 1) ORDER BY a.Id
+----
+1
+2
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT MAX(b.D) FROM InLimit b WHERE b.Id = a.Id) ORDER BY a.Id
+----
+1
+2
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN ((SELECT b.D FROM InLimit b ORDER BY b.Id LIMIT 1) OFFSET 1) ORDER BY a.Id
+----
+
+query I
+SELECT Id FROM Specials WHERE CASE D WHEN D THEN TRUE ELSE FALSE END ORDER BY Id
+----
+1
+2
+3
+4
+7
+9
+10
+11
+
+# 多分区：按组聚合 / 按组 LIMIT 必须把标志接回正确的外侧主键
+statement ok
+CREATE TABLE Parts (Id INT, G INT, D DOUBLE) DUPLICATE KEY (Id)
+
+statement count 5
+INSERT INTO Parts VALUES (1, 10, 1.0), (2, 10, 2.0), (3, 20, 3.0), (4, 20, 4.0), (5, 30, 5.0)
+
+query I
+SELECT a.Id FROM Parts a WHERE a.D IN (SELECT MAX(b.D) FROM Parts b WHERE b.G = a.G) ORDER BY a.Id
+----
+2
+4
+5
+
+query I
+SELECT a.Id FROM Parts a WHERE a.D IN (SELECT b.D FROM Parts b WHERE b.G = a.G ORDER BY b.Id DESC LIMIT 1) ORDER BY a.Id
+----
+2
+4
+5
+
+# 相关过滤无匹配 / OFFSET 耗尽时不得丢掉外侧行
+query I
+SELECT a.Id FROM InLimit a WHERE a.D NOT IN (SELECT b.D FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+1
+2
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D NOT IN ((SELECT b.D FROM InLimit b ORDER BY b.Id LIMIT 1) OFFSET 1) ORDER BY a.Id
+----
+1
+2
+
+# 右侧非空且左侧为 NULL：NOT IN 为 UNKNOWN，不得留下 Id=8
+query I
+SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 9) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+10
+11
+
+# 右侧为空且左侧为 NULL：NOT IN 空集为 TRUE，应留下 Id=8
+query I
+SELECT Id FROM Specials WHERE D NOT IN (SELECT D FROM RightSide WHERE Id = 0) ORDER BY Id
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# 嵌套排序 + LIMIT 不得被压成最外层排序
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN ((SELECT b.D FROM InLimit b ORDER BY b.Id ASC LIMIT 1) ORDER BY 1 DESC LIMIT 1) ORDER BY a.Id
+----
+1
+
+# 右侧计算表达式与外侧多表限定符
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D + CAST(0 AS DOUBLE) FROM InLimit b) ORDER BY a.Id
+----
+1
+2
+
+query I
+SELECT a.Id FROM InLimit a JOIN InLimit c ON a.Id = c.Id WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id = c.Id) ORDER BY a.Id
+----
+1
+2
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D + CAST(10 AS DOUBLE) FROM InLimit b) ORDER BY a.Id
+----
+2
+
+query I
+SELECT a.Id FROM InLimit a JOIN InLimit c ON a.Id = 1 AND c.Id = 2 WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id = c.Id) ORDER BY a.Id
+----
+
+# 无分组 MAX 在过滤后输入为空时仍产出 NULL 行：Id=2 的 NOT IN 为 UNKNOWN
+query I
+SELECT a.Id FROM InLimit a WHERE a.D NOT IN (SELECT MAX(b.D) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+1
+
+# 窗口函数须保留原右侧行集与分区：SUM(b.D) OVER () = 30.0
+query I
+SELECT a.Id FROM InLimit a WHERE a.D + 20 IN (SELECT SUM(b.D) OVER () FROM InLimit b) ORDER BY a.Id
+----
+1
+
+# 相关过滤后的窗口按外侧行隔离：只有 20.0 匹配
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT SUM(b.D) OVER () FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+2
+
+# 右侧输出与外侧列同名时不得绑到 a.D
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D AS D FROM InLimit b WHERE b.Id = 2) ORDER BY a.Id
+----
+2
+
+# 相关窗口不得对已过滤行求值（1/(b.Id-1) 在 Id=1 上会除零）
+query I
+SELECT a.Id FROM InLimit a WHERE CAST(a.Id AS DOUBLE) IN (SELECT SUM(CAST(1 / (b.Id - 1) AS DOUBLE)) OVER () FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+1
+
+# 相关投影输出别名与右侧原列同名时须用计算后的 D
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D + 10 AS D FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+
+# LIMIT 排序键不得对已淘汰行求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id > a.Id ORDER BY 1 / (b.Id - 1) LIMIT 1) ORDER BY a.Id
+----
+
+# 相关 DISTINCT 仍须绑定过滤
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT b.D FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1
+2
+
+# 淘汰行排序键包了 COALESCE 也不得求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id > a.Id ORDER BY 1 / (COALESCE(b.Id, 1) - 1) LIMIT 1) ORDER BY a.Id
+----
+
+# DISTINCT 后再 OFFSET 必须看到去重后的行集
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT CAST(10 AS DOUBLE) FROM InLimit b WHERE b.Id >= a.Id LIMIT 1 OFFSET 1) ORDER BY a.Id
+----
+
+# 窗口参数包了 COALESCE 也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE CAST(a.Id AS DOUBLE) IN (SELECT SUM(CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE)) OVER () FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+1
+
+# 用户分区键也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT SUM(b.D) OVER (PARTITION BY 1 / (COALESCE(b.Id, 1) - 1)) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+
+# 需要字面量参数的窗口函数仍可执行
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT NTH_VALUE(b.D, 1) OVER (ORDER BY b.Id) FROM InLimit b WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1
+2
+
+# DISTINCT ON 后的 LIMIT 须沿用原排序方向
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D FROM InLimit b WHERE b.Id >= a.Id ORDER BY b.Id DESC LIMIT 1) ORDER BY a.Id
+----
+2
+
+# 重复去重键时组内排序决定保留哪一行
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (t.K) t.V FROM OnDup t WHERE t.Id >= a.Id ORDER BY t.K, t.V DESC) ORDER BY a.Id
+----
+
+# DISTINCT ON 必须保留选择列表中的计算列与别名
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D + 10 AS x FROM InLimit b WHERE b.Id <= a.Id ORDER BY b.Id) ORDER BY a.Id
+----
+2
+
+# 去重窗口的组内排序键也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D FROM InLimit b WHERE b.Id > a.Id ORDER BY b.Id, 1 / (COALESCE(b.Id, 1) - 1)) ORDER BY a.Id
+----
+
+# DISTINCT ON 的选择列表也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE) AS x FROM InLimit b WHERE b.Id > a.Id ORDER BY b.Id) ORDER BY a.Id
+----
+
+# 普通相关投影的选择列表也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE) AS x FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+
+# 聚合参数也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT MAX(CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE)) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+
+# 分组键也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE) FROM InLimit b WHERE b.Id > a.Id GROUP BY CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE)) ORDER BY a.Id
+----
+
+# 聚合内部排序键也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT FIRST_VALUE(b.D ORDER BY 1 / (COALESCE(b.Id, 1) - 1)) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id
+----
+
+# 右侧连接里同名列须保留原限定身份
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.D FROM InLimit b JOIN InLimit c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1
+
+# 内部名不得把 b.x_d 与 b_x.d 编成同一标识
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT b_x.d FROM (SELECT Id, D AS x_d FROM InLimit) b JOIN (SELECT Id, D AS d FROM InLimit) b_x ON b.Id = 2 AND b_x.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1
+
+# 用户列即使以内部前缀开头，也须保留限定身份
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.__ferrolap_ieee_x FROM (SELECT Id, D AS __ferrolap_ieee_x FROM InLimit) b JOIN (SELECT Id, D AS __ferrolap_ieee_x FROM InLimit) c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.__ferrolap_ieee_rcol_x FROM (SELECT Id, D AS __ferrolap_ieee_rcol_x FROM InLimit) b JOIN (SELECT Id, D AS __ferrolap_ieee_rcol_x FROM InLimit) c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1
+
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT c.__ferrolap_ieee_subq_out_x FROM (SELECT Id, D AS __ferrolap_ieee_subq_out_x FROM InLimit) b JOIN (SELECT Id, D AS __ferrolap_ieee_subq_out_x FROM InLimit) c ON b.Id = 2 AND c.Id = 1 WHERE b.Id >= a.Id) ORDER BY a.Id
+----
+1
+
+# 子查询输出名不得先命中外侧同名用户列
+query I
+SELECT a.Id FROM (SELECT Id, D, CAST(Id AS DOUBLE) AS __ferrolap_ieee_subq_out_0 FROM InLimit) a WHERE a.D IN (SELECT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY a.Id
+----
+1
+
+# 生成的右侧别名也须避开外侧同名关系
+query I
+SELECT __ferrolap_ieee_in_right_0.Id FROM (SELECT Id, D, CAST(Id AS DOUBLE) AS __ferrolap_ieee_subq_out_0 FROM InLimit) AS __ferrolap_ieee_in_right_0 WHERE __ferrolap_ieee_in_right_0.D IN (SELECT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY __ferrolap_ieee_in_right_0.Id
+----
+1
+
+# 连接辅助键不得按裸名删掉外侧同名用户列
+query I
+SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_in_present_0_rk FROM InLimit) a WHERE a.__ferrolap_ieee_in_present_0_rk IN (SELECT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY a.Id
+----
+1
+
+query I
+SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_rn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_rn_1 IN (SELECT b.D FROM InLimit b WHERE b.Id = a.Id AND b.Id < 2 ORDER BY b.Id LIMIT 1) ORDER BY a.Id
+----
+1
+
+query I
+SELECT a.Id FROM (SELECT Id, D AS __ferrolap_ieee_dn_1 FROM InLimit) a WHERE a.__ferrolap_ieee_dn_1 IN (SELECT DISTINCT b.D FROM InLimit b WHERE b.Id = a.Id AND b.Id < 2) ORDER BY a.Id
+----
+1
