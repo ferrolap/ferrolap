@@ -526,3 +526,14 @@ SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D FROM InLi
 query I
 SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (t.K) t.V FROM OnDup t WHERE t.Id >= a.Id ORDER BY t.K, t.V DESC) ORDER BY a.Id
 ----
+
+# DISTINCT ON 必须保留选择列表中的计算列与别名
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D + 10 AS x FROM InLimit b WHERE b.Id <= a.Id ORDER BY b.Id) ORDER BY a.Id
+----
+2
+
+# 去重窗口的组内排序键也不得在淘汰行上求值
+query I
+SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D FROM InLimit b WHERE b.Id > a.Id ORDER BY b.Id, 1 / (COALESCE(b.Id, 1) - 1)) ORDER BY a.Id
+----

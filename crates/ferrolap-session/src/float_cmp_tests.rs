@@ -550,4 +550,22 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await
         .is_empty()
     );
+    // DISTINCT ON 必须保留选择列表中的计算列与别名。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D + 10 AS x FROM InLimit b WHERE b.Id <= a.Id ORDER BY b.Id) ORDER BY a.Id"
+        )
+        .await,
+        vec![2]
+    );
+    // 去重窗口的组内排序键也不得在淘汰行上求值。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT DISTINCT ON (b.Id) b.D FROM InLimit b WHERE b.Id > a.Id ORDER BY b.Id, 1 / (COALESCE(b.Id, 1) - 1)) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
 }

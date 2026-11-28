@@ -1046,10 +1046,18 @@ fn apply_distinct_on_preserving_outer(
     let plan = LogicalPlanBuilder::from(plan)
         .repartition(Partitioning::Hash(vec![col_name(rid_name)], 1))?
         .build()?;
+    // 去重键与组内排序键也不得在淘汰行上求值。
     let mut partition_by = vec![col_name(rid_name), col_name(present_name)];
-    partition_by.extend(on_expr);
+    partition_by.extend(
+        on_expr
+            .into_iter()
+            .map(|expr| mask_when_present(expr, present_name)),
+    );
     let mut order_by = vec![col_name(present_name).sort(false, false)];
-    order_by.extend(user_sorts);
+    order_by.extend(user_sorts.into_iter().map(|mut sort| {
+        sort.expr = mask_when_present(sort.expr, present_name);
+        sort
+    }));
     let dn = row_number()
         .partition_by(partition_by)
         .order_by(order_by)
@@ -1402,14 +1410,29 @@ fn push_left_into(
                 }
                 *ctx.limit_seq += 1;
                 let dn_name = format!("__ferrolap_ieee_dn_{}", ctx.limit_seq);
-                apply_distinct_on_preserving_outer(
+                let input = apply_distinct_on_preserving_outer(
                     input,
                     on_expr,
                     user_sorts,
                     ctx.rid_name,
                     ctx.present_name,
                     &dn_name,
-                )
+                )?;
+                // DistinctOn 把选择列表放在节点内，去重后须投影回来，否则计算列与别名会丢失。
+                let mut projected = Vec::with_capacity(distinct_on.select_expr.len());
+                for expr in distinct_on.select_expr {
+                    let rewritten = rewrite_after_push(
+                        expr,
+                        input.schema(),
+                        &right_schema,
+                        ctx.left_schema,
+                        ctx.right_alias,
+                    )?;
+                    projected.push(stamp_output_expr(rewritten, ctx));
+                }
+                LogicalPlanBuilder::from(input.clone())
+                    .project(keep_aux_cols(projected, &input, ctx.present_name))?
+                    .build()
             }
         },
         LogicalPlan::Window(window) => {
