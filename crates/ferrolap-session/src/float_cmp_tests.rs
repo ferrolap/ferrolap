@@ -577,4 +577,13 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await
         .is_empty()
     );
+    // 普通相关投影的选择列表也不得在淘汰行上求值。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE) AS x FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
 }

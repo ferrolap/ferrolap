@@ -916,6 +916,18 @@ fn mask_when_present(expr: Expr, present_name: &str) -> Expr {
     })
 }
 
+fn mask_computed_when_present(expr: Expr, present_name: &str) -> Expr {
+    let (inner, alias) = match expr {
+        Expr::Alias(alias) => (*alias.expr, Some((alias.relation, alias.name))),
+        other => (other, None),
+    };
+    let mut guarded = mask_when_present(inner, present_name);
+    if let Some((relation, name)) = alias {
+        guarded = guarded.alias_qualified(relation, &name);
+    }
+    guarded
+}
+
 fn is_internal_partition_key(expr: &Expr, present_name: &str) -> bool {
     matches!(
         expr,
@@ -1182,9 +1194,12 @@ fn push_left_into(
                 let isolated =
                     isolate_window_partitions(rewritten, ctx.rid_name, ctx.present_name)?;
                 let named = if has_this_window {
-                    restore_expr_name(isolated, &original_name)
+                    restore_expr_name(
+                        mask_window_eval(isolated, ctx.present_name)?,
+                        &original_name,
+                    )
                 } else {
-                    isolated
+                    mask_computed_when_present(isolated, ctx.present_name)
                 };
                 let named = if first_output {
                     first_output = false;
@@ -1429,15 +1444,10 @@ fn push_left_into(
                         ctx.left_schema,
                         ctx.right_alias,
                     )?;
-                    let (expr, alias) = match rewritten {
-                        Expr::Alias(alias) => (*alias.expr, Some((alias.relation, alias.name))),
-                        other => (other, None),
-                    };
-                    let mut guarded = mask_when_present(expr, ctx.present_name);
-                    if let Some((relation, name)) = alias {
-                        guarded = guarded.alias_qualified(relation, &name);
-                    }
-                    projected.push(stamp_output_expr(guarded, ctx));
+                    projected.push(stamp_output_expr(
+                        mask_computed_when_present(rewritten, ctx.present_name),
+                        ctx,
+                    ));
                 }
                 LogicalPlanBuilder::from(input.clone())
                     .project(keep_aux_cols(projected, &input, ctx.present_name))?
