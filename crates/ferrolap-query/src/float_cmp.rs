@@ -1222,7 +1222,9 @@ fn right_output_column(
         Some(datafusion::common::TableReference::bare(right_alias)),
         name,
     );
-    if joined_schema.index_of_column(&aliased).is_ok() {
+    if joined_schema.index_of_column(&aliased).is_ok()
+        && !is_same_schema_column(&aliased, left_schema)
+    {
         return Some(aliased);
     }
     let matches: Vec<Column> = joined_schema
@@ -1774,6 +1776,33 @@ fn present_row_count(present: Expr) -> Expr {
     }))
 }
 
+fn schema_reserved_idents(schema: &DFSchema) -> std::collections::HashSet<String> {
+    let mut taken = std::collections::HashSet::new();
+    for col in schema.columns() {
+        taken.insert(col.name.clone());
+        if let Some(relation) = &col.relation {
+            taken.insert(relation.to_string());
+            taken.insert(relation.table().to_string());
+        }
+    }
+    taken
+}
+
+fn unique_internal_ident(
+    prefix: &str,
+    start: usize,
+    taken: &mut std::collections::HashSet<String>,
+) -> String {
+    let mut suffix = start;
+    loop {
+        let candidate = format!("{prefix}{suffix}");
+        if taken.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 fn attach_one_in_subquery(
     input: LogicalPlan,
     left_expr: Expr,
@@ -1783,14 +1812,17 @@ fn attach_one_in_subquery(
 ) -> DfResult<(LogicalPlan, Expr)> {
     let peeled = peel_subquery_for_membership(subquery.subquery.as_ref().clone())?;
 
-    let val_name = format!("__ferrolap_ieee_in_val_{index}");
-    let has_eq_name = format!("__ferrolap_ieee_has_eq_{index}");
-    let has_null_name = format!("__ferrolap_ieee_has_null_{index}");
-    let has_row_name = format!("__ferrolap_ieee_has_row_{index}");
-    let left_name = format!("__ferrolap_ieee_in_left_{index}");
-    let right_alias = format!("__ferrolap_ieee_in_right_{index}");
-    let present_name = format!("__ferrolap_ieee_in_present_{index}");
-    let rid_name = format!("__ferrolap_ieee_in_rid_{index}");
+    // 生成的右侧别名与内部列名须避开外侧 schema，避免与合法用户标识符撞车。
+    let mut taken = schema_reserved_idents(input.schema());
+    let val_name = unique_internal_ident("__ferrolap_ieee_in_val_", index, &mut taken);
+    let has_eq_name = unique_internal_ident("__ferrolap_ieee_has_eq_", index, &mut taken);
+    let has_null_name = unique_internal_ident("__ferrolap_ieee_has_null_", index, &mut taken);
+    let has_row_name = unique_internal_ident("__ferrolap_ieee_has_row_", index, &mut taken);
+    let left_name = unique_internal_ident("__ferrolap_ieee_in_left_", index, &mut taken);
+    let right_alias = unique_internal_ident("__ferrolap_ieee_in_right_", index, &mut taken);
+    let present_name = unique_internal_ident("__ferrolap_ieee_in_present_", index, &mut taken);
+    let rid_name = unique_internal_ident("__ferrolap_ieee_in_rid_", index, &mut taken);
+    let out_name = unique_internal_ident("__ferrolap_ieee_subq_out_", index, &mut taken);
 
     // 行号只在同一条流水线上计算一次，用它区分重复的外侧行；不再用第二次
     // 独立编号或浮点相等去接回标志（NaN / NULL 的 IEEE 相等不是 TRUE）。
@@ -1809,7 +1841,6 @@ fn attach_one_in_subquery(
         .project(with_rid)?
         .build()?;
     let leaf_schema = output_input_schema(&peeled.body);
-    let out_name = format!("__ferrolap_ieee_subq_out_{index}");
     let mut limit_seq = 0usize;
     let mut body = peeled.body;
     let mut stamp_output = true;

@@ -665,4 +665,13 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await,
         vec![1]
     );
+    // 生成的右侧别名也须避开外侧同名关系。
+    assert_eq!(
+        ids(
+            &session,
+            "SELECT __ferrolap_ieee_in_right_0.Id FROM (SELECT Id, D, CAST(Id AS DOUBLE) AS __ferrolap_ieee_subq_out_0 FROM InLimit) AS __ferrolap_ieee_in_right_0 WHERE __ferrolap_ieee_in_right_0.D IN (SELECT b.D FROM InLimit b WHERE b.Id = 1) ORDER BY __ferrolap_ieee_in_right_0.Id"
+        )
+        .await,
+        vec![1]
+    );
 }
