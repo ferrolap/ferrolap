@@ -1,6 +1,6 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.20（架构师已确认），回写架构师对 Q10 浮点 min/max 的定案；r3.19 的 /metrics 收尾定案仍有效。
+> **状态**：草案 r3.21（架构师已确认），回写架构师对文件级浮点裁剪的定案；r3.20 的 Q10 写入/合并规则与 r3.19 的 /metrics 收尾定案仍有效。
 > **日期**：2026-11-28
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
@@ -36,6 +36,10 @@
 ---
 
 ## 0. 修订说明
+
+### r3.20 → r3.21（2026-11-28，架构师对文件级浮点裁剪的定案）
+
+回写架构师对文件级浮点裁剪的定案。门禁 A（执行器按 IEEE 数值序对齐）已合入。本片打开文件级浮点 min/max 裁剪，使用与写入/合并相同的 IEEE 数值序，并按下表保守规则实现（不加 `nan_count` / `has_nan`，不加配置，不升 `format_version`，不打开 S10，不重开 Q10 写入/合并）。Q-T13 与 issue #18 剩余项保持开放。无新配置项。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。
 
 ### r3.19 → r3.20（2026-11-28，架构师对 Q10 浮点 min/max 的定案）
 
@@ -1293,14 +1297,16 @@ granule 稀疏主键索引是每个 granule（8192 行）一条、常驻内存�
 r3.16 按架构师对 [PR #65](https://github.com/ferrolap/ferrolap/pull/65) 的 C2–C5 定案冻结下列规则。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q10 浮点 min/max 见 r3.20 与 `docs/design/decisions/2026-11-28-q10-float-minmax.md`。Q-T13 仍开放。
 
 - **覆盖列**：与 Q10 相同（排序键 + 定长数值/日期列 + 前 32 个字符串列，表属性 `stats_columns` 可覆盖）。
-- **浮点列 min/max（Q10，取代 C2 的「不写边界」；C2「新变体、不塞位型」仍有效）：** FLOAT/DOUBLE 仍覆盖并写 NDV。min/max 写入新增变体 `StatValue::F64`（IEEE-754 binary64 的 `to_bits()`，JSON 为 16 位小写十六进制字符串，例如 `{"F64":"3ff0000000000000"}`，这是 u64 的十六进制，不是小端字节序）。只要一个变体：FLOAT 先提升为 f64（`f64::from(f32)`，对有限值、±0、±Inf 精确），再按 DOUBLE 规则编码。禁止把浮点位型写入 `Int64` / `Bytes` / `Decimal` / `Utf8`。NaN 不进入 min/max；去掉 NaN 与 NULL 后若无剩余值，则 min/max 为 `None`。不得写出 NaN 位型；读到则视为损坏，拒绝解码。本片不新增 `nan_count` / `has_nan`。±Inf 作为普通端点写入。`-0.0` 不按 C1 归为 `+0.0`：位型保留符号；若最小值为 0 且出现过 `-0.0` 则 min 存 `-0.0`，若最大值为 0 且出现过 `+0.0` 则 max 存 `+0.0`。合并边界时用同一规则。C1 的「`-0.0` 归 `+0.0`、NaN 归 `0x7FF8000000000000`」仍只用于分桶哈希与 NDV 输入，不用于 min/max。比较序（用于合并统计，以及将来的裁剪）为 IEEE 数值序：`-Inf < 有限 < +Inf`，`-0.0 == +0.0`；`Eq` 按位型；与其它 `StatValue` 变体不可比则不裁。`format_version` 仍为 1：旧文件无浮点边界，新文件带 `F64`。未知 `StatValue` 变体不得按未知字段忽略。本片不打开文件级浮点裁剪（仍按 Q6b / C2 不裁，NULL 计数照常），也不打开 S10 的 MIN/MAX 下推。
+- **浮点列 min/max（Q10，取代 C2 的「不写边界」；C2「新变体、不塞位型」仍有效）：** FLOAT/DOUBLE 仍覆盖并写 NDV。min/max 写入新增变体 `StatValue::F64`（IEEE-754 binary64 的 `to_bits()`，JSON 为 16 位小写十六进制字符串，例如 `{"F64":"3ff0000000000000"}`，这是 u64 的十六进制，不是小端字节序）。只要一个变体：FLOAT 先提升为 f64（`f64::from(f32)`，对有限值、±0、±Inf 精确），再按 DOUBLE 规则编码。禁止把浮点位型写入 `Int64` / `Bytes` / `Decimal` / `Utf8`。NaN 不进入 min/max；去掉 NaN 与 NULL 后若无剩余值，则 min/max 为 `None`。不得写出 NaN 位型；读到则视为损坏，拒绝解码。本片不新增 `nan_count` / `has_nan`。±Inf 作为普通端点写入。`-0.0` 不按 C1 归为 `+0.0`：位型保留符号；若最小值为 0 且出现过 `-0.0` 则 min 存 `-0.0`，若最大值为 0 且出现过 `+0.0` 则 max 存 `+0.0`。合并边界时用同一规则。C1 的「`-0.0` 归 `+0.0`、NaN 归 `0x7FF8000000000000`」仍只用于分桶哈希与 NDV 输入，不用于 min/max。比较序（用于合并统计，以及文件级裁剪）为 IEEE 数值序：`-Inf < 有限 < +Inf`，`-0.0 == +0.0`；`Eq` 按位型；与其它 `StatValue` 变体不可比则不裁。`format_version` 仍为 1：旧文件无浮点边界，新文件带 `F64`。未知 `StatValue` 变体不得按未知字段忽略。不打开 S10 的 MIN/MAX 下推。
+- **文件级浮点裁剪（r3.21）**：FLOAT/DOUBLE 文件级裁剪使用与写入/合并相同的 IEEE 数值序，且仅在执行器谓词比较已按同一序对齐（见查询引擎「FLOAT/DOUBLE 比较」）之后启用。缺一侧边界时仍按 Q6b 单侧规则，前提不变。`StatValue::F64` 与其它变体不可比则不裁。谓词常量必须先变成与执行器相同的 f64（FLOAT 先 `f64::from(f32)`）；无法按执行器路径转换则不裁。原始字符串字面量即使被类型分析隐式转换成浮点，也不得据此做文件级裁剪；显式浮点 CAST 仍可按执行器路径提升后裁剪。NaN 不在 min/max 中，有有限或 ±Inf 边界的文件仍可能含 NaN 行，裁剪规则见下节。在结果等价矩阵通过前，实现须保留「关闭浮点 min/max 裁剪」的能力；未通过不得去掉该保守路径。本片等价矩阵已通过，生产路径已去掉 `strip_floats` 硬条件。
+- **无 `has_nan` 时的裁剪规则：** `col = c`（`c` 为有限或 ±Inf）和范围（`<` `<=` `>` `>=` `BETWEEN`）在数值序下与区间不相交时可裁。`col = NaN`、`<>` / `NOT (=)` / 否定 `IN`、`isnan` / `NOT isnan` 必须保守不裁（整列全 NULL 已由 null_count 裁掉的除外）。`IN` 非否定按各个 `=` 的析取，全不可满足才裁。`min=max=None` 且 `null_count < num_rows` 不得推断为全 NaN。仍按 `Inexact` 下推、保留精确过滤；有残余过滤时不把 `LIMIT` 传给扫描。本片不加 `nan_count` / `has_nan`。
 - **DATE / DATETIME 的 `StatValue`（C3，已冻结）**：冻结为「Arrow 物理值 + `StatValue::Int64`」：DATE 为 Unix 纪元起的天数（Date32），DATETIME 为 `Timestamp(Microsecond, None)` 的微秒数，无时区。读者按 `TableMeta` 中该列的逻辑类型解释，谓词常量必须先换成同单位再比较。单位不得再改；Q-T13 若改变 DATETIME 的语义（如时区或精度），须走新格式版本或新变体，不得重新解释已写入的 Int64。
 - **字符串 min/max 截断**（长度已由 Q10 定为 **64 字节**，不是查询草案里举例的 32 字节）：
   - 按 UTF-8 **字节**计，截断到不超过 64 字节的码点边界，按原始字节序比较（与分桶 hash 一致，不用 locale collation）。
   - 若截断：min 使用前缀本身（前缀在字节序下 ≤ 原值，可作为下界）；max 必须**上取整**：把前缀视为无符号大端整数，末字节 +1，进位直至某字节未溢出。进位不改变长度。
   - 若 64 个字节全为 `0xFF` 无法进位，则该列 max 记为“无上界”（`None`）。
   - **非法 UTF-8 上界（C5，已冻结）**：进位后不是合法 UTF-8 时 max 为 `None`（无上界），与全 `0xFF` 无法进位的处理同向。不改成 `StatValue::Bytes`，M4 也不改进位规则（按码点进位会改变长度，可能破坏下方 C4 的 ≥ 61 推断规则）。代价是这类列不能做上界裁剪，接受。
-  - **单侧裁剪（架构师 M4 Q6b 定案第 2 条，M4 Q7 实现）**：统计缺 max 时允许只用 min 做单侧裁剪，缺 min 时同理只用 max，缺的一侧按无界处理。前提是保留的一侧是真实边界，且与执行器用同一种比较方式（按原始字节序比较的同类 `StatValue`；类型不同时不裁剪）。截断后的字符串 min 仍是有效下界，可以用。单侧边界只能排除文件，不能证明整文件满足。FLOAT/DOUBLE 仍按 C2 不裁剪，NULL 计数不受影响。仍按 `Inexact` 下推、保留精确过滤；有残余过滤时不把 `LIMIT` 传给扫描。某种类型若无法证明边界与比较方式一致，继续保守、不裁剪。
+  - **单侧裁剪（架构师 M4 Q6b 定案第 2 条，M4 Q7 实现）**：统计缺 max 时允许只用 min 做单侧裁剪，缺 min 时同理只用 max，缺的一侧按无界处理。前提是保留的一侧是真实边界，且与执行器用同一种比较方式（按原始字节序比较的同类 `StatValue`；类型不同时不裁剪）。截断后的字符串 min 仍是有效下界，可以用。单侧边界只能排除文件，不能证明整文件满足。FLOAT/DOUBLE 在执行器已按数值序对齐、且本表所列保守规则下打开文件级 min/max 裁剪，单侧规则同样适用，NULL 计数不受影响。仍按 `Inexact` 下推、保留精确过滤；有残余过滤时不把 `LIMIT` 传给扫描。某种类型若无法证明边界与比较方式一致，继续保守、不裁剪。
 - **二进制超长值（C4，已冻结）**：超长二进制（min 或 max 超过 64 字节）两端都不写。由此规定：`StatValue::Bytes` 边界一律是精确值。`format_version = 1` 不加精度标记。
 - **字符串精度推断（C4，已冻结）**：`StatValue::Utf8` 边界的字节长度 ≥ 61 视为可能截断（不精确），< 61 视为精确。这与 64 字节截断到码点边界的规则一致（截断结果为 61–64 字节，进位不改长度）。不精确边界只能用于裁剪，不能用于 MIN/MAX 聚合下推（S10）。以后若加显式精度标记，放在 `ColumnStats` 上作为新增字段。
 - **NDV 草图**（已决策）：必须可合并（文件 → Manifest → Snapshot，以及裁剪后文件/Manifest 子集的合并）。`ferrolap-stats` 使用 crates.io 官方包 `datasketches` 0.6.0（Apache-2.0）的可合并 HLL，精度 `lg_k=12`（每列每文件约 4 KB）。`storage-api` 只存不透明字节，编解码与合并只在 `ferrolap-stats` 中进行。**禁止** cxx 绑定，也**禁止**再引入未白名单的 HLL / sketch crate。许可证政策不变：不得引入 BUSL / Elastic / SSPL / AGPL / GPL / LGPL，CI 会检查。阶段 2 引入删除向量后，HLL 无法扣减，NDV 只能当上界并标为不精确。
@@ -1429,7 +1435,7 @@ pub fn build_parquet_exec(
 | O6 / S6 | 以本节 `ScanPlan`（`file_groups` / `statistics` / `pruning` / `pushdown` / `PlannedFile`）为基线。`pruning` 写入扫描算子 metrics 并出现在 `EXPLAIN` / `EXPLAIN ANALYZE`；不够用时再加只读包装节点。`est_rows` 在 `TableScanStats`。`agg_result` 预留；`output_order`、每谓词 `PushdownKind` 已纳入结构，MVP 的 `output_order` 为 `None`。必须显式装上 `CachedParquetFileReaderFactory`（§7）。 |
 | O7 | 阶段 2 前再评估当时 DataFusion 把删除向量变成逐文件 `RowSelection` 的扩展点。 |
 | O8 / S12 schema | 查询侧已对照 DataFusion 55.2.0：默认 `DefaultPhysicalExprAdapterFactory` **按列名**匹配，缺的可空列补 NULL，不够做 `RENAME COLUMN` 的稳定映射。**存储从 MVP 写入起**就在 Arrow / Parquet 字段上打 `PARQUET_FIELD_ID_META_KEY`（值 = `ColumnId`，§6.2）。查询侧在 M7 为 `FileScanConfig` / `ParquetSource` 安装按 field id 匹配的自定义 `PhysicalExprAdapterFactory`，缺列补 NULL。 |
-| O9 / S10 limit | 没有残余谓词时，存储层才允许按行数截断文件列表；否则只把 limit 交给 DataFusion / `ParquetSource`。MVP 文件级裁剪一律 Inexact，有残余 Filter 时不截断文件列表。 |
+| O9 / S10 limit | 没有残余谓词时，存储层才允许按行数截断文件列表。MVP 文件级裁剪一律 Inexact，有残余过滤时不把 `LIMIT` 传给扫描（含 `ParquetSource` / `StorageScanExec`），由上层在残余 Filter 之后再应用。 |
 | O10 事务边界 | 由 `TxnManager` / 会话开启事务并把 `TxnHandle` 与 `WriteOptions` 交给 `DataSink`；`DataSink` **不**自己 `begin`，内部只持有 `TableWriter`。成功：`write_all` 结束时 `finish()`，把 `PendingCommit` 交回 coordinator；失败：`TableWriter::abort()`，由 coordinator 调 `TxnManager::abort`。提交权在**语句结束处**（单机即本进程 coordinator）：`Committer::commit(..., TxnManager::commit_extras(h) ⊕ 其他 extras)`，成功后再 `TxnManager::on_committed`。这修正了 r3 初稿“DataSink 自己 commit”的说法。 |
 | S2 下推精度 | MVP 文件级裁剪一律 Inexact，`supports_filters_pushdown` 返回 Inexact，扫描之上保留 `FilterExec`。`ScanPlan.pushdown` 记录每个谓词的实际处理方式（用了文件统计则为 Inexact，未能使用则为 Unsupported），便于 EXPLAIN。若之后开启行级 `pushdown_filters`，再考虑对已精确过滤的谓词声明 Exact。 |
 | S4 / S5 统计 | 见 §5.3、§8.6。Manifest 每个 Segment（数据文件）有 `row_count`、`size_bytes`，每列 `min/max/null_count/uncompressed_bytes` 与可合并 NDV 草图。字符串截断 64 字节、max 上取整、浮点列、DATE/DATETIME、二进制与精度推断见 §8.6（C2–C5）。Snapshot 级汇总在提交时增量维护。`statistics()` 必须从已缓存的 `ResolvedSnapshot.summary` O(1) 取到。算法已决策：官方 `datasketches` 0.6.0 可合并 HLL，`lg_k=12`（§8.6）。 |
@@ -1499,7 +1505,7 @@ pub fn build_parquet_exec(
 | Q7 | 阶段 0 Compaction | 做最简 size-tiered，默认关闭，可手动触发；覆盖 v2 Q12，v3 已改 |
 | Q8 | 版本号粒度 | 阶段 0 按表 |
 | Q9 | 纯对象存储提交模式 | 阶段 3 可选 |
-| Q10 | 文件级统计覆盖的列 | 排序键 + 定长数值/日期列 + 前 32 个字符串列（截断 64 字节），表属性可覆盖。FLOAT/DOUBLE 写 NDV，min/max 用 `StatValue::F64`（规则见 §8.6）。文件级浮点裁剪与 S10 浮点 MIN/MAX 下推仍关闭（Q6b）。 |
+| Q10 | 文件级统计覆盖的列 | 排序键 + 定长数值/日期列 + 前 32 个字符串列（截断 64 字节），表属性可覆盖。FLOAT/DOUBLE 写 NDV，min/max 用 `StatValue::F64`（规则见 §8.6）。文件级浮点裁剪在执行器已按数值序对齐、且本表所列保守规则下打开（r3.21）；S10 浮点 MIN/MAX 下推仍关闭。 |
 | Q11 | S3 路径哈希前缀 | 阶段 0 不加；路径生成集中在 `PathLayout` |
 | Q12 / A4 | 新增错误分类 | `ErrorKind` 新增 `ResourceExhausted`、`Conflict`、`Timeout`、`Cancelled` |
 | P2 | 表头指针放哪 | `MetaStore`（redb）CAS；对象存储条件写为阶段 3 可选（理由见 §5.2）——**已建议** |

@@ -34,8 +34,11 @@ use datafusion::logical_expr::{
     BinaryExpr, ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility, lit,
 };
-use datafusion::optimizer::{AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
+use datafusion::optimizer::{
+    Analyzer, AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule,
+};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use ferrolap_storage_api::CmpOp;
 
 /// 内部 UDF 名前缀。不注册到会话函数表，SQL 不能按名调用。
 const IEEE_EQ: &str = "ferrolap_ieee_eq";
@@ -126,15 +129,41 @@ fn call_ieee(op: IeeeOp, left: Expr, right: Expr) -> Expr {
 }
 
 fn is_ieee_udf(expr: &Expr) -> bool {
-    match expr {
-        Expr::ScalarFunction(ScalarFunction { func, .. }) => {
-            matches!(
-                func.name(),
-                IEEE_EQ | IEEE_NE | IEEE_LT | IEEE_LE | IEEE_GT | IEEE_GE
-            )
-        }
-        _ => false,
+    ieee_cmp_parts(expr).is_some()
+}
+
+/// 把内部 IEEE 比较函数还原为 `CmpOp` 与左右参数，供文件级裁剪接线使用。
+pub(crate) fn ieee_cmp_parts(expr: &Expr) -> Option<(CmpOp, &Expr, &Expr)> {
+    let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
+        return None;
+    };
+    let op = match func.name() {
+        IEEE_EQ => CmpOp::Eq,
+        IEEE_NE => CmpOp::NotEq,
+        IEEE_LT => CmpOp::Lt,
+        IEEE_LE => CmpOp::LtEq,
+        IEEE_GT => CmpOp::Gt,
+        IEEE_GE => CmpOp::GtEq,
+        _ => return None,
+    };
+    match args.as_slice() {
+        [left, right] => Some((op, left, right)),
+        _ => None,
     }
+}
+
+/// 测试与下推共用：构造与执行器相同的 IEEE 比较表达式。
+#[cfg(test)]
+pub(crate) fn ieee_compare(op: CmpOp, left: Expr, right: Expr) -> Expr {
+    let ieee = match op {
+        CmpOp::Eq => IeeeOp::Eq,
+        CmpOp::NotEq => IeeeOp::NotEq,
+        CmpOp::Lt => IeeeOp::Lt,
+        CmpOp::LtEq => IeeeOp::LtEq,
+        CmpOp::Gt => IeeeOp::Gt,
+        CmpOp::GtEq => IeeeOp::GtEq,
+    };
+    call_ieee(ieee, left, right)
 }
 
 /// 为查询会话装上分析期与优化期的浮点比较改写（须在 SimplifyExpressions 之前）。
@@ -142,14 +171,16 @@ pub(super) fn session_context(config: SessionConfig, runtime: Arc<RuntimeEnv>) -
     let mut rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
         vec![Arc::new(RewriteFloatComparisons)];
     rules.extend(Optimizer::new().rules.iter().cloned());
-    let state = SessionStateBuilder::new()
+    let mut builder = SessionStateBuilder::new()
         .with_config(config)
         .with_runtime_env(runtime)
         .with_default_features()
-        .with_analyzer_rule(Arc::new(RewriteFloatComparisons))
-        .with_optimizer_rules(rules)
-        .build();
-    SessionContext::new_with_state(state)
+        .with_optimizer_rules(rules);
+    // 在 TypeCoercion 之前标记原始字符串常量，避免折叠成浮点字面量后被裁剪。
+    let analyzer = builder.analyzer().get_or_insert_with(Analyzer::default);
+    analyzer.rules.insert(0, Arc::new(MarkStringFloatConstants));
+    analyzer.rules.push(Arc::new(RewriteFloatComparisons));
+    SessionContext::new_with_state(builder.build())
 }
 
 /// 从交给 `ParquetSource` 的谓词里去掉浮点比较（含已改写的内部 IEEE 函数）。
@@ -205,6 +236,264 @@ fn is_float_pruning_unsafe(expr: &Expr, schema: &DFSchema) -> bool {
         Ok(TreeNodeRecursion::Continue)
     });
     unsafe_cmp
+}
+
+/// 在 TypeCoercion 把「浮点列与字符串常量」收成浮点比较之前，把原始字符串
+/// 常量包进不可折叠的内部函数。比较 / IN / BETWEEN 的操作数，以及投影中
+/// 的裸字符串字面量（含别名）都要标记，以免下推把投影代回后折成可裁的
+/// 浮点字面量。定案问 1.6 与等价矩阵：执行器会走的数值字符串路径，不能
+/// 安全转换成 `StatValue::F64` 时不得做文件级裁剪。显式 `CAST(s AS DOUBLE)`
+/// 不是原始字符串常量，仍可按执行器路径提升后裁剪。
+#[derive(Debug)]
+struct MarkStringFloatConstants;
+
+impl AnalyzerRule for MarkStringFloatConstants {
+    fn name(&self) -> &str {
+        "ferrolap_mark_string_float_constants"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> DfResult<LogicalPlan> {
+        Ok(plan
+            .transform_up_with_subqueries(|plan| {
+                let schema = input_schema(&plan)?;
+                let name_preserver = NamePreserver::new(&plan);
+                let exprs = plan.map_expressions(|expr| {
+                    let saved = name_preserver.save(&expr);
+                    mark_string_float_tree(expr, &schema)
+                        .map(|transformed| transformed.update_data(|expr| saved.restore(expr)))
+                })?;
+                Ok(if exprs.transformed {
+                    Transformed::yes(exprs.data)
+                } else {
+                    Transformed::no(exprs.data)
+                })
+            })?
+            .data)
+    }
+}
+
+fn mark_string_float_tree(expr: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
+    // 先标记投影/别名上的裸字符串，再处理比较操作数。
+    let expr = wrap_bare_string_origin(expr);
+    expr.transform_up(|expr| mark_string_float_one(expr, schema))
+}
+
+/// 标记投影等处的裸字符串字面量，但不进入显式 CAST 的参数。
+fn wrap_bare_string_origin(expr: Expr) -> Expr {
+    match expr {
+        Expr::Alias(mut alias) => {
+            alias.expr = Box::new(wrap_bare_string_origin(*alias.expr));
+            Expr::Alias(alias)
+        }
+        other if is_string_literal(&other) => wrap_string_as_opaque(other),
+        other => other,
+    }
+}
+
+fn is_string_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(
+            ScalarValue::Utf8(Some(_))
+                | ScalarValue::LargeUtf8(Some(_))
+                | ScalarValue::Utf8View(Some(_)),
+            _
+        )
+    )
+}
+
+fn float_type_of(expr: &Expr, schema: &DFSchema) -> Option<DataType> {
+    match expr.get_type(schema) {
+        Ok(ty @ (DataType::Float32 | DataType::Float64)) => Some(ty),
+        Ok(DataType::Dictionary(_, inner))
+            if matches!(inner.as_ref(), DataType::Float32 | DataType::Float64) =>
+        {
+            Some((*inner).clone())
+        }
+        _ => match expr {
+            Expr::Literal(ScalarValue::Float32(_), _) => Some(DataType::Float32),
+            Expr::Literal(ScalarValue::Float64(_), _) => Some(DataType::Float64),
+            _ => None,
+        },
+    }
+}
+
+fn wrap_string_as_opaque(expr: Expr) -> Expr {
+    // 只标记来源，不改变类型，让 TypeCoercion 仍决定共同类型，
+    // 避免在分析前把字符串收成列的浮点宽度。
+    OPAQUE_FLOAT_UDF.call(vec![expr])
+}
+
+fn mark_string_float_one(expr: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            let Some(_) = IeeeOp::from_operator(op) else {
+                return Ok(Transformed::no(Expr::BinaryExpr(BinaryExpr {
+                    left,
+                    op,
+                    right,
+                })));
+            };
+            let left_ty = float_type_of(&left, schema);
+            let right_ty = float_type_of(&right, schema);
+            let (left, right, changed) = if left_ty.is_some() && is_string_literal(&right) {
+                (*left, wrap_string_as_opaque(*right), true)
+            } else if right_ty.is_some() && is_string_literal(&left) {
+                (wrap_string_as_opaque(*left), *right, true)
+            } else {
+                (*left, *right, false)
+            };
+            let out = Expr::BinaryExpr(BinaryExpr {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            });
+            Ok(if changed {
+                Transformed::yes(out)
+            } else {
+                Transformed::no(out)
+            })
+        }
+        Expr::InList(InList {
+            expr: inner,
+            list,
+            negated,
+        }) => {
+            let inner_float = float_type_of(&inner, schema).is_some();
+            let list_has_float = list
+                .iter()
+                .any(|item| float_type_of(item, schema).is_some());
+            if !inner_float && !(is_string_literal(&inner) && list_has_float) {
+                return Ok(Transformed::no(Expr::InList(InList {
+                    expr: inner,
+                    list,
+                    negated,
+                })));
+            }
+            let mut changed = false;
+            let inner = if !inner_float && is_string_literal(&inner) {
+                changed = true;
+                Box::new(wrap_string_as_opaque(*inner))
+            } else {
+                inner
+            };
+            let list = list
+                .into_iter()
+                .map(|item| {
+                    if inner_float && is_string_literal(&item) {
+                        changed = true;
+                        wrap_string_as_opaque(item)
+                    } else {
+                        item
+                    }
+                })
+                .collect();
+            let out = Expr::InList(InList {
+                expr: inner,
+                list,
+                negated,
+            });
+            Ok(if changed {
+                Transformed::yes(out)
+            } else {
+                Transformed::no(out)
+            })
+        }
+        Expr::Between(Between {
+            expr: inner,
+            negated,
+            low,
+            high,
+        }) => {
+            let inner_float = float_type_of(&inner, schema).is_some();
+            let bound_has_float =
+                float_type_of(&low, schema).is_some() || float_type_of(&high, schema).is_some();
+            if !inner_float && !(is_string_literal(&inner) && bound_has_float) {
+                return Ok(Transformed::no(Expr::Between(Between {
+                    expr: inner,
+                    negated,
+                    low,
+                    high,
+                })));
+            }
+            let mut changed = false;
+            let inner = if !inner_float && is_string_literal(&inner) {
+                changed = true;
+                Box::new(wrap_string_as_opaque(*inner))
+            } else {
+                inner
+            };
+            let low = if inner_float && is_string_literal(&low) {
+                changed = true;
+                Box::new(wrap_string_as_opaque(*low))
+            } else {
+                low
+            };
+            let high = if inner_float && is_string_literal(&high) {
+                changed = true;
+                Box::new(wrap_string_as_opaque(*high))
+            } else {
+                high
+            };
+            let out = Expr::Between(Between {
+                expr: inner,
+                negated,
+                low,
+                high,
+            });
+            Ok(if changed {
+                Transformed::yes(out)
+            } else {
+                Transformed::no(out)
+            })
+        }
+        other => Ok(Transformed::no(other)),
+    }
+}
+
+const OPAQUE_FLOAT: &str = "ferrolap_unpruned_float";
+
+static OPAQUE_FLOAT_UDF: LazyLock<ScalarUDF> =
+    LazyLock::new(|| ScalarUDF::from(OpaqueFloatUdf::new()));
+
+/// 恒等包装：阻止常量折叠把「源自字符串」的浮点值变成可裁剪字面量。
+/// 不注册到 SQL 名空间。
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OpaqueFloatUdf {
+    signature: Signature,
+}
+
+impl OpaqueFloatUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Volatile),
+        }
+    }
+}
+
+impl ScalarUDFImpl for OpaqueFloatUdf {
+    fn name(&self) -> &str {
+        OPAQUE_FLOAT
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        arg_types.first().cloned().ok_or_else(|| {
+            datafusion::common::DataFusionError::Internal(format!(
+                "{OPAQUE_FLOAT} expects 1 argument"
+            ))
+        })
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let [value] = args.args.as_slice() else {
+            return exec_err!("{OPAQUE_FLOAT} expects 1 argument, got {}", args.args.len());
+        };
+        Ok(value.clone())
+    }
 }
 
 /// 在 TypeCoercion 之后、以及优化器各轮中，把浮点比较改写成 IEEE UDF。

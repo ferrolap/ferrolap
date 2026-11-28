@@ -388,15 +388,15 @@ async fn check_pruning_cases(fx: &Fixture) {
             true,
             "[Inexact]",
         ),
-        // C2: FLOAT is never pushed down
+        // 浮点范围：与区间不相交的文件可裁，下推为 Inexact。
         (
             "f > 1000.0",
             Box::new(|r| r.f > 1000.0),
-            Some(3),
-            false,
-            "[]",
+            Some(0),
+            true,
+            "[Inexact]",
         ),
-        ("f < 1.0", Box::new(|r| r.f < 1.0), Some(3), false, "[]"),
+        ("f < 1.0", Box::new(|r| r.f < 1.0), None, true, "[Inexact]"),
         // NULL counts
         (
             "s IS NULL",
@@ -405,21 +405,21 @@ async fn check_pruning_cases(fx: &Fixture) {
             true,
             "[Inexact]",
         ),
-        // mixed conjunction: the float conjunct is dropped, k still prunes
+        // 合取：整数与浮点都可下推（两个合取项各报 Inexact），k 仍能裁到一个 Manifest。
         (
             "k = 205 AND f > 0.0",
             Box::new(|r| r.k == 205 && r.f > 0.0),
             Some(1),
             true,
-            "[Inexact]",
+            "[Inexact, Inexact]",
         ),
-        // OR with a float branch is not pushed down
+        // OR：两枝都能转换；commit 1（f 在 25..29、k 不取 5）可裁。
         (
             "k = 5 OR f > 50.0",
             Box::new(|r| r.k == 5 || r.f > 50.0),
-            Some(3),
-            false,
-            "[]",
+            None,
+            true,
+            "[Inexact]",
         ),
     ];
     // The counts are also operator metrics.

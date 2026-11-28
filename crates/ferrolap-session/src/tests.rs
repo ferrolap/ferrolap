@@ -1978,14 +1978,16 @@ async fn explain_reports_storage_pruning_and_pushdown() {
     // The memory store does not prune; it reports both predicates as
     // Unsupported while DataFusion still keeps them (Inexact) above it.
     assert!(
-        text.contains("files=1/1, bytes=776/776, pushdown=[Unsupported, Unsupported]"),
+        text.contains(
+            "files=1/1, bytes=776/776, scan_limit=none, pushdown=[Unsupported, Unsupported]"
+        ),
         "{text}"
     );
     // Inexact: the exact filter stays above the scan.
     assert!(text.contains("FilterExec"), "{text}");
-    // C2: a FLOAT predicate is not pushed into storage at all.
+    // 内存后端不裁剪：浮点谓词仍会转换并显示 Unsupported，精确过滤留在扫描之上。
     let text = plan("EXPLAIN SELECT k FROM T WHERE f > 2.0").await;
-    assert!(text.contains("pushdown=[]"), "{text}");
+    assert!(text.contains("pushdown=[Unsupported]"), "{text}");
     assert!(text.contains("FilterExec"), "{text}");
     for (sql, expected) in [
         ("SELECT k FROM T WHERE k = 1 AND s > 'a'", 0),

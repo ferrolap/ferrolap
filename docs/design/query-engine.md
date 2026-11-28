@@ -1,22 +1,23 @@
 # Ferrolap 查询引擎详细设计
 
-> **状态**：草案 v1.4.6。v1.4 已获架构师复审通过，v1.4.1 已补入复审中不阻断的建议。v1.4.2 将存储主引用改为 r3.12，并在 §9.8 写明：点查执行时绑定该语句的已提交 Snapshot（含本语句开始前本会话已成功提交的行），`TableReader::point_lookup` 使用已绑定快照、不得改绑，也不得使用早于本会话最近一次成功提交的过期快照。D1–D18 已定；基线为总体方案 **草案 v5** 与存储层详细设计 **r3.16**；与已冻结的 O1–O10 / S2–S12、元数据 QE-1～QE-12 对齐。接口形状不另造，查询引擎无独立 Unique 路径。
+> **状态**：草案 v1.4.7。v1.4 已获架构师复审通过，v1.4.1 已补入复审中不阻断的建议。v1.4.2 将存储主引用改为 r3.12，并在 §9.8 写明：点查执行时绑定该语句的已提交 Snapshot（含本语句开始前本会话已成功提交的行），`TableReader::point_lookup` 使用已绑定快照、不得改绑，也不得使用早于本会话最近一次成功提交的过期快照。D1–D18 已定；基线为总体方案 **草案 v5** 与存储层详细设计 **r3.21**；与已冻结的 O1–O10 / S2–S12、元数据 QE-1～QE-12 对齐。接口形状不另造，查询引擎无独立 Unique 路径。
 > **版本记录**：v1.4.3（2026-11-20）把正文和上游引用中的存储版本更新为 **r3.14**（先随决策 A 回写到 r3.13，再随架构师 M1 待决项结论同步到 r3.14，见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），点查 / 行存接口无变化，扫描接口只在 §9.3 的 `ScanRequest` 示意中补 `target_partitions`；上面 v1.4.2 的状态说明保持原样。存储 r3.14 的 `ScanRequest` 保留 `target_partitions`、去掉 `snapshot`，本文 §9.3 的 `ScanRequest` 示意已补 `target_partitions: usize`（快照由 `reader` 绑定，请求里不带 `snapshot`）。`projection` / `filters` / `bucket_filter` 的类型以及 `ScanPlan.files` 与存储 `file_groups` 的对应关系仍是查询侧的示意写法，尚未与存储 r3.14 §9.4 的公共类型逐项统一，留给查询引擎负责人在下一版处理。M1 的适配器以存储返回的 `file_groups`（每组对应一个 DataFusion 分区）为输入，`ScanPlan.files` 只是查询侧的示意。
 > **版本记录**：v1.4.4（2026-11-20，架构师决定）在 §3.4 补充 label 重复的 MySQL 错误映射。
 > **版本记录**：v1.4.5（2026-11-27，架构师对 PR #65 的 C1 定案）将分桶哈希冻结为 `BUCKET_SCHEME_V1`，并在 §9.4、S8、QE-2 写入跨类型强制转换与 colocate 的类型族规则（colocate 以 15:40 北京时间更正为准）。存储主引用改为 **r3.16**。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q-T13 仍开放。
 > **版本记录**：v1.4.6（2026-11-28，架构师对 M4 文件级浮点裁剪定案「问 1」）把 FLOAT/DOUBLE 谓词比较冻结为与存储 r3.20 §8.6 相同的 IEEE-754 数值序，写入 §3.6 与 §11.1 D18。落地之前不得把 DataFusion / Arrow 的库行为说成已冻结的产品语义。本片不打开文件级浮点裁剪，不定 MIN/MAX 聚合语义。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md`。Q-T13 与 issue #18 仍开放。
+> **版本记录**：v1.4.7（2026-11-28，架构师对 M4 文件级浮点裁剪定案门禁 B+C）在执行器已按数值序对齐、且结果等价矩阵通过之后，打开文件级浮点 min/max 裁剪（保守规则见存储 r3.21 §8.6）。存储主引用改为 **r3.21**。不定 MIN/MAX 聚合语义，不打开 S10。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。Q-T13 与 issue #18 仍开放。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
 > - [architecture-decisions.md](../architecture/architecture-decisions.md)（主参考，第 2、3、4、9、15 节）
 > - [phase1-standalone-mvp.md](./phase1-standalone-mvp.md)（以 2026-11-13 的总体方案 **草案 v5** 为准：§3.5 执行与调度、§5.3 表格式接口、§6.8 标识符规则、§9 里程碑、§10 决策记录）
-> - 《存储层详细设计》**r3.16**：`docs/design/storage-layer.md`（点查 / 行存接口已锁定；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；统计见 r3.6+ §8.6；§6.2 field id、§9 扫描接口及已冻结的 O1–O10 / S2–S12）
+> - 《存储层详细设计》**r3.21**：`docs/design/storage-layer.md`（点查 / 行存接口已锁定；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；统计见 r3.6+ §8.6，文件级浮点裁剪见 r3.21；§6.2 field id、§9 扫描接口及已冻结的 O1–O10 / S2–S12）
 > - 《术语表》（已冻结）：`docs/glossary.md`
 > - 《分布式与元数据详细设计》：`docs/design/metadata.md`（§6、§11.1 的 QE-1～QE-12；与本文 §10.2 里程碑编号不是同一套）
 >
 > **核实说明**：文中 DataFusion 的 trait / 类型名均于 2026-11-13 对照 crates.io 上 **`datafusion` 55.2.0 及其子 crate 的源码**核实（下载 `.crate` 包后检索）。D7 于 2026-11-13 对照 crates.io API、官方 README / 源码与许可证核实（见 §11.1）。标“**待核实**”的是没有找到一手来源的内容；标“建议”的是本文的判断。
 >
-> **不在本文范围**：存储格式与 Manifest 编码的实现细节（见存储层详细设计 r3.16）、协议编解码（phase1 §6）、分布式元数据实现（见其设计文档；与查询引擎的接口对齐见 §11.3）。
+> **不在本文范围**：存储格式与 Manifest 编码的实现细节（见存储层详细设计 r3.21）、协议编解码（phase1 §6）、分布式元数据实现（见其设计文档；与查询引擎的接口对齐见 §11.3）。
 
 ## 目录
 
@@ -247,7 +248,7 @@ label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, labe
 
 专项验收：必须有执行器单元测试与 SQL/SLT 表格式用例，至少锁住 ±0、±Inf、规范 qNaN、不同载荷 NaN、`-NaN`、次正规、NULL、整数常量、FLOAT vs DOUBLE 常量；断言 `=` / `<>` / `<` / `>`，以及 `isnan`（若函数可见）。对齐之前用这张表暴露与默认 DataFusion 的差异（尤其 `+NaN > +Inf`、`-NaN < -Inf`、`NaN = NaN`）。合入门禁：这三种默认库行为不得再出现在 WHERE 真值里。
 
-Parquet 页 / row group 级统计裁剪：若仍按 totalOrder 跳过，会与执行器不一致。门禁 A 对此保持保守：浮点比较不交给 `ParquetSource` 做统计跳过，由残余 Filter 按本条数值序求值。文件级浮点裁剪仍关闭（保留 `strip_floats`），本片不打开 S10。
+Parquet 页 / row group 级统计裁剪：若仍按 totalOrder 跳过，会与执行器不一致。对此保持保守：浮点比较不交给 `ParquetSource` 做统计跳过，由残余 Filter 按本条数值序求值。文件级浮点裁剪在执行器已按本条对齐、且结果等价矩阵通过之后打开（规则见存储 r3.21 §8.6）；下推种类仍为 `Inexact`，有残余过滤时不把 `LIMIT` 传给扫描。不打开 S10。
 
 树内没有 `IS NAN` 语法，也没有 `ScanPredicate::IsNan`。DataFusion 的 `isnan()` 因默认 Session 特性很可能可调用，但不在 `docs/reference/sql/functions.md` 兼容清单里。本片不引入 `IS NAN`，也不把它写成产品承诺。
 
@@ -884,7 +885,7 @@ impl TableProvider for FerrolapTable {
 | 倒排 / Bitmap | 无 | tantivy 倒排、Bitmap 索引（`ScanPredicate` 需增加全文谓词） |
 | 延迟物化 | Parquet 行级过滤 `pushdown_filters`（DataFusion 默认 false；QE-1 对比后再定，倾向开启，D14） | 先读谓词列生成选择向量，再读其余列 |
 | 聚合下推 | **没有残余谓词**时才能走汇总：无删除向量且行数精确时 `COUNT(*)` 可不读数据文件；min/max 还要求该列边界按存储 §8.6 C4 为精确（`Utf8` 字节长度 < 61；`Bytes` 一律精确）。带 `WHERE` 时文件级 Inexact 不能给出精确 COUNT，必须回退扫描。结果经 `ScanPlan.agg_result` 返回（已定见 S10） | 出现删除向量（DelVector）后一律回退（有精确删除计数时再讨论修正 COUNT） |
-| limit 下推 | 没有残余谓词时，存储才允许按行数截断文件列表；MVP 文件级裁剪一律 Inexact，有残余 Filter 时不截断，只把 limit 交给 DataFusion / `ParquetSource`（已定见 O9） | 同左 |
+| limit 下推 | 没有残余谓词时，存储才允许按行数截断文件列表；MVP 文件级裁剪一律 Inexact，有残余过滤时不把 `LIMIT` 传给扫描（含 `ParquetSource` / `StorageScanExec`），由上层在残余 Filter 之后再应用（已定见 O9） | 同左 |
 | TopN / 排序 | 按排序键有序时声明 `output_order`，优化器可消除 Sort；TopN 动态过滤器（`enable_topk_dynamic_filter_pushdown`，默认 true）可跳过后续文件 | 同左 |
 
 ### 9.6 Runtime filter 下推
@@ -1033,11 +1034,11 @@ pub trait RowStore: Send + Sync {
 | D15 | 基数估计用什么数据集评测 | 先用 TPC-H / TPC-DS 派生；JOB（IMDB 数据）等许可确认后再加 | 与 phase1 P4 一样运行时获取、不入库 |
 | D16 | HSAP（含行存点查）排期 | **必做，不再可选**。阶段 0 将与存储的 `PointLookup` / `RowStore` / `TableHandle::point_lookup` 升为正式接口并用替身锁住契约（r3.10 起锁定，沿用至 r3.12），**不交付生产点查路径**（列存 `point_lookup()` 返回 `None` 时点查 SQL 报 `Unsupported`）；阶段 1 必达 PointLookup 计划与执行（主键等值 / IN，禁止走全表扫描），语句快照与分析查询一致（O1 / QE-12），并同时支持按主键的 UPSERT / DELETE（走 `RowStore::apply` 或等价路径，提交权仍按 O10）；阶段 2 再做行列混存下的计划选择。协议仍走现有 MySQL `COM_QUERY`，不另开点查协议。UPSERT 为 MySQL 兼容语法，具体句型以产品 / 兼容清单为准 | 项目经理 2026-11-13 已定。不改变 D1–D15、O1–O10、元数据 QE-1～QE-12 的已冻结结论。细节见 §9.8，里程碑见 QE-0b / QE-6b / QE-9b |
 | D17 | `UNIQUE KEY` 映射（总体方案 Q13） | 阶段 1 映射到同一套主键实现，**不另做独立 Unique 路径**，也不提供 Merge-on-Read Unique。两种建表语法都接受；catalog 保留用户写下的 `keys_type`，点查与按键 UPSERT / DELETE 共用 `PointLookup` / `RowStore::apply`。`UNIQUE KEY (cols)` 的列即表的键。带键表默认 `orientation = row`。二级 UNIQUE、一张表多个 UNIQUE 索引阶段 1 报 `Unsupported`。只做全行 UPSERT，不做 `REPLACE` / `REPLACE_IF_NOT_NULL` | 项目经理 2026-11-13 转达：架构师已拍板，并已写入存储 r3.10（沿用至 r3.12）。细节见 §9.8 |
-| D18 | FLOAT/DOUBLE 谓词比较序 | 采用与存储 r3.20 §8.6 相同的 IEEE-754 数值序（WHERE / 谓词求值，含残余 `FilterExec`），不是 Arrow totalOrder，也不是位型序。条文见 §3.6。合入门禁：`+NaN > +Inf`、`-NaN < -Inf`、同载荷 `NaN = NaN` 不得再出现在 WHERE 真值里。本片不打开文件级浮点裁剪，不定 MIN/MAX 聚合语义 | 架构师 2026-11-28 定案（门禁 A）。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md` |
+| D18 | FLOAT/DOUBLE 谓词比较序 | 采用与存储 r3.20 / r3.21 §8.6 相同的 IEEE-754 数值序（WHERE / 谓词求值，含残余 `FilterExec`），不是 Arrow totalOrder，也不是位型序。条文见 §3.6。合入门禁：`+NaN > +Inf`、`-NaN < -Inf`、同载荷 `NaN = NaN` 不得再出现在 WHERE 真值里。文件级浮点裁剪在门禁 B+C（结果等价矩阵）通过后按存储 r3.21 的保守规则打开；不定 MIN/MAX 聚合语义，不打开 S10 | 架构师 2026-11-28 定案（门禁 A 已合入，门禁 B+C 见 `docs/design/decisions/2026-11-28-m4-float-prune.md`） |
 
 ### 11.2 与存储层对齐（O1–O10 与 S1–S12 合并）
 
-对照《存储层详细设计》当前稿 **r3.16**（扫描 / 统计对齐原文写入 r3.2 §9.6 并沿用至 r3.12；点查 / 行存接口见 r3.10 起，会话可见性见 r3.12 / HSAP-3，`UNIQUE KEY` 映射见 Q13；统计见 r3.6+ §8.6）。下列 O1–O10 / S2–S12 已于 2026-11-13 双方确认并冻结（r3.2 补充了 field id 写入、O1 重试规则，以及 INSERT 遇到 `data_epoch` Conflict 的处理），结论不变。合并编号避免与存储开放问题重复。点查路径按 D16 与 §9.8 对齐，不改本表已冻结项。
+对照《存储层详细设计》当前稿 **r3.21**（扫描 / 统计对齐原文写入 r3.2 §9.6 并沿用至 r3.12；点查 / 行存接口见 r3.10 起，会话可见性见 r3.12 / HSAP-3，`UNIQUE KEY` 映射见 Q13；统计见 r3.6+ §8.6，文件级浮点裁剪见 r3.21）。下列 O1–O10 / S2–S12 已于 2026-11-13 双方确认并冻结（r3.2 补充了 field id 写入、O1 重试规则，以及 INSERT 遇到 `data_epoch` Conflict 的处理），结论不变。合并编号避免与存储开放问题重复。点查路径按 D16 与 §9.8 对齐，不改本表已冻结项。
 
 | # | 问题 | 双方提案与结论 | 状态 |
 | --- | --- | --- | --- |
@@ -1051,7 +1052,7 @@ pub trait RowStore: Send + Sync {
 | O6 / S6 | `ScanPlan` 字段与 EXPLAIN、缓存读取工厂 | 接受存储现有 `ScanPlan` 为基线（`file_groups` / `statistics` / `pruning` / `pushdown` / `PlannedFile`）。`pruning` 写入扫描算子 metrics 并出现在 `EXPLAIN` / `EXPLAIN ANALYZE`；`est_rows` 进 `TableScanStats`；预留 `agg_result`。必须显式装上 `CachedParquetFileReaderFactory`，用 footer 大小作 `metadata_size_hint`，用 Manifest 创建时间构造文件元数据，避免额外 HEAD | 已对齐（2026-11-13） |
 | O7 | 阶段 2 删除向量如何传给 `ParquetSource` | 阶段 2 前再评估当时 DataFusion 的扩展点（例如 `PartitionedFile` 扩展字段 + 自定义 reader factory） | 已对齐（2026-11-13） |
 | O8 / S12 schema | Schema 演进：旧文件缺列时补 NULL | 按 `ColumnId` / Parquet field id 映射，缺列补 NULL。已对照 DataFusion 55.2.0：`DefaultPhysicalExprAdapterFactory` 按列名匹配（`index_of(name)`），缺的可空列补 NULL；`SchemaAdapter` 已在 52 移除。按 ColumnId 稳定映射（例如 RENAME）需要自定义 `PhysicalExprAdapterFactory`，用 `PARQUET_FIELD_ID_META_KEY` 匹配。存储已确认：从 MVP 第一批写入起，就在每个 Arrow / Parquet 字段上打 `PARQUET_FIELD_ID_META_KEY`（值 = `ColumnId`），已写入存储 r3.2 §6.2。M7 时查询侧安装按 field id 匹配的 `PhysicalExprAdapterFactory`，缺列补 NULL | 已对齐（2026-11-13） |
-| O9 / S10 limit | limit 下推语义 | 没有残余谓词时，存储层才允许按行数截断文件列表；否则只把 limit 交给 DataFusion / `ParquetSource`。MVP 文件级裁剪一律 Inexact，有残余 Filter 时不截断 | 已对齐（2026-11-13） |
+| O9 / S10 limit | limit 下推语义 | 没有残余谓词时，存储层才允许按行数截断文件列表。MVP 文件级裁剪一律 Inexact，有残余过滤时不把 `LIMIT` 传给扫描（含 `ParquetSource` / `StorageScanExec`），由上层在残余 Filter 之后再应用 | 已对齐（2026-11-13） |
 | S10 聚合下推 | count / min / max 走汇总的前提 | 与 limit 相同，**没有残余谓词**时才能走汇总。无删除向量且行数精确时 `COUNT(*)` 可不读数据文件；min/max 还要求该列边界按存储 §8.6 C4 为精确（`Utf8` 字节长度 < 61；`Bytes` 一律精确）。带 `WHERE` 时，文件级 Inexact 不能给出精确 COUNT（留下的文件可能没有匹配行），必须回退扫描。阶段 2 出现删除向量后一律回退（有精确删除计数时再讨论修正 COUNT）。结果经 `ScanPlan.agg_result` 返回 | 已对齐（2026-11-13） |
 | O10 | `TableProvider` / INSERT `DataSink` 的事务边界 | **提交权不在 DataSink**。`TxnManager` / 会话 `begin`，把 `TxnHandle` 与 `WriteOptions` 交给 `DataSink`；`DataSink` 不自己 begin/commit，只持有 `TableWriter`。成功则 `finish()` 把 `PendingCommit` 交回，失败则 `TableWriter.abort()` 并由 coordinator 调 `TxnManager.abort`。提交权在语句结束处（单机即本进程 coordinator）：`Committer.commit(..., TxnManager.commit_extras(h) ⊕ 其他 extras)`，成功后再 `on_committed`。`TxnManager` 放 `ferrolap-catalog`，由元数据工程师负责，已拍板。分布式写入按元数据设计 §7.4，compute 不直接写 Manifest / 表头（见 §11.3 QE-9）。**已定**：导入中途发生 `TRUNCATE` 时，提交返回 Conflict（用 `data_epoch` 检测），不把行写回空表；INSERT 路径碰到这个错误必须 abort，不要 rebase | 已对齐（2026-11-13） |
 | S4 / S5 | 写入期统计字段与访问开销 | 接受存储字段：Manifest 每个 Segment 有 `row_count`、`size_bytes`，每列 `min/max/null_count/uncompressed_bytes` 与可合并 NDV 草图（`ndv_sketch` 提前到 M4 写入）。字符串 min/max 截断 **64 字节**（Q10）：按 UTF-8 字节截到码点边界，按原始字节序比较；精度按存储 §8.6 C4 推断（`Utf8` 边界字节长度 ≥ 61 视为可能截断，不精确；< 61 视为精确）。截断时 min 用前缀，max 必须上取整（末字节 +1 并进位，进位不改长度）；全 `0xFF` 无法进位，或进位后不是合法 UTF-8（C5）时，max 记为无上界（`None`）。不精确边界只能用于裁剪，不能用于 MIN/MAX 聚合下推。超长二进制（min 或 max 超过 64 字节）两端都不写，`StatValue::Bytes` 边界一律精确。Snapshot 与 ManifestRef 都持有列级汇总；`Committer` 提交时增量维护（Append 合并新 Manifest 汇总，Replace 合并剩余 ManifestRef，O(Manifest 数)）。`statistics()` 必须从已缓存的 `ResolvedSnapshot.summary` O(1) 取到，规划期不能遍历 Manifest 再合并。编码放 `ferrolap-stats`（`storage-api` 只存不透明字节）。算法按 D7 采用 `datasketches` 0.6.0；体积若 M4 不可接受则降级为只在 Manifest / Snapshot 级存草图 | 已对齐（2026-11-13） |
@@ -1088,7 +1089,7 @@ pub trait RowStore: Send + Sync {
 **Ferrolap**
 - 架构决策：`docs/architecture/architecture-decisions.md`（PR #1，已合入 main）
 - 单机 MVP 设计：`docs/design/phase1-standalone-mvp.md`（以草案 v5 为准）
-- 《存储层详细设计》r3.16：`docs/design/storage-layer.md`（点查 / 行存接口；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；r3.6+ §8.6 统计；§6.2、§9.6 已与本文 O1–O10 / S2–S12 冻结）
+- 《存储层详细设计》r3.21：`docs/design/storage-layer.md`（点查 / 行存接口；点查会话可见性见 r3.12 / HSAP-3；`UNIQUE KEY` 映射见 r3.10 / Q13，沿用至 r3.12；r3.6+ §8.6 统计，文件级浮点裁剪见 r3.21；§6.2、§9.6 已与本文 O1–O10 / S2–S12 冻结）
 - 《术语表》（已冻结）：`docs/glossary.md`
 - 《分布式与元数据详细设计》：`docs/design/metadata.md`（§6、§11.1 QE-1～QE-12）
 

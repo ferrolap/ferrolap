@@ -469,13 +469,21 @@ async fn pruned_scans_match_full_scans_for_every_rule() {
         "only commit 3 (d >= 303.00)"
     );
 
-    // Q6b / C2：本片写出浮点边界，但文件级浮点裁剪仍关闭，谓词为 Unsupported。
+    // 浮点范围按数值序裁剪，下推为 Inexact；异型常量仍不可比、不裁。
+    let plan = assert_equivalent(
+        &harness,
+        cmp(F, CmpOp::Gt, StatValue::F64(1_000.0f64.to_bits())),
+        |r| r.f > 1_000.0,
+    )
+    .await;
+    assert_eq!(plan.pruning.files_after, 0);
+    assert_eq!(plan.pushdown, vec![PushdownKind::Inexact]);
     let plan = assert_equivalent(&harness, cmp(F, CmpOp::Gt, StatValue::Int64(1_000)), |_| {
         true
     })
     .await;
     assert_eq!(plan.pruning.files_after, all_files);
-    assert_eq!(plan.pushdown, vec![PushdownKind::Unsupported]);
+    assert_eq!(plan.pushdown, vec![PushdownKind::Inexact]);
     // ... but FLOAT NULL counts do (no NULL f anywhere).
     let plan = assert_equivalent(
         &harness,
@@ -543,8 +551,7 @@ async fn pruned_scans_match_full_scans_for_every_rule() {
     .await;
     assert_eq!(planned_buckets(&plan), BTreeSet::from([key_bucket(205)]));
     assert_eq!(plan.pruning.manifests_after, 1);
-    // OR of a prunable and an unprunable branch keeps everything that may
-    // match either.
+    // OR：一枝可裁、一枝因异型常量不可比，整枝保守保留。
     assert_equivalent(
         &harness,
         ScanPredicate::Or(vec![
@@ -579,7 +586,7 @@ async fn min_max_answers_need_exact_bounds() {
     assert!(stats.min.is_some());
     assert_eq!(stats.aggregate_min(), None);
     assert_eq!(stats.aggregate_max(), None);
-    // Q10：FLOAT 列写入 min/max；本片不打开文件级裁剪，也不打开 S10 下推。
+    // Q10：FLOAT 列写入 min/max；本片打开文件级裁剪，但仍不打开 S10 下推。
     let (plan, _) = harness.scan(Vec::new()).await;
     let f = plan
         .statistics

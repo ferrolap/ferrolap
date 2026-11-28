@@ -15,8 +15,10 @@
 //!   *declared* type first and then hashes it through
 //!   `ferrolap_types::bucket_id`; a constant that does not convert losslessly
 //!   disables bucket pruning for the scan.
-//! - C2 / Q6b：FLOAT / DOUBLE 虽然按 Q10 写出 min/max，但文件级裁剪仍关闭，只使用它们的
-//!   NULL 计数（见 `strip_floats`）。
+//! - C2 / Q6b：FLOAT / DOUBLE 在执行器已按 IEEE 数值序对齐、且按下表保守规则
+//!   下打开文件级 min/max 裁剪（存储 r3.21）。`=` 与范围在数值序下与区间不相交
+//!   时可裁；`<>` / `NOT (=)` / 否定 `IN` / `isnan` 必须保守保留（整列全 NULL
+//!   已由 null_count 裁掉的除外）。无 `has_nan`。
 //! - C3: DATE / DATETIME bounds are `Int64` days / microseconds; the IR
 //!   constant must already use the same unit.
 //! - C4: `Utf8` bounds of 61 bytes or more are inexact: they prune but never
@@ -29,9 +31,8 @@
 //! 缺 min 时只用 max 裁剪，缺的一侧按无界处理。前提是保留的一侧是真实边界
 //! （精确边界，或 C4 截断后的字符串：截断的 min 仍是有效下界），且与执行器
 //! 用同一种比较方式（同类 `StatValue` 之间比较，类型不同时不裁剪）。单侧边界
-//! 只能证明没有行满足，不能证明每行都满足。FLOAT / DOUBLE 仍按 C2 不用
-//! min/max（见 `strip_floats`），NULL 计数照常使用。谓词仍按 `Inexact` 下推、
-//! 保留精确过滤；有残余过滤时不把 `LIMIT` 传给扫描。
+//! 只能证明没有行满足，不能证明每行都满足。FLOAT / DOUBLE 同样适用单侧规则。
+//! 谓词仍按 `Inexact` 下推、保留精确过滤；有残余过滤时不把 `LIMIT` 传给扫描。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, UNIX_EPOCH};
@@ -84,17 +85,6 @@ fn plan_scan_inner(
     req: &ScanRequest,
     build_groups: bool,
 ) -> Result<PlannedScan> {
-    let floats: HashSet<ColumnId> = table
-        .columns
-        .iter()
-        .filter(|column| {
-            matches!(
-                column.logical_type,
-                LogicalType::Float32 | LogicalType::Float64
-            )
-        })
-        .map(|column| column.id)
-        .collect();
     // Buckets named by the caller (scheduler splits) always restrict the
     // scan; buckets derived from predicates (C1) only apply to files hashed
     // with the table's scheme.
@@ -155,7 +145,7 @@ fn plan_scan_inner(
             {
                 continue;
             }
-            let columns = manifest_columns(&reference.columns, &manifest.files, &floats);
+            let columns = manifest_columns(&reference.columns, &manifest.files);
             if !keeps(&req.predicates, &columns, reference.num_rows) {
                 continue;
             }
@@ -165,9 +155,7 @@ fn plan_scan_inner(
             if !in_buckets(file.bucket_id, file.bucket_scheme_version) {
                 continue;
             }
-            // 只在裁剪判断时去掉浮点边界；保留的文件仍带写入的 min/max。
-            let columns = strip_floats(&file.columns, &floats);
-            if keeps(&req.predicates, &columns, file.num_rows) {
+            if keeps(&req.predicates, &file.columns, file.num_rows) {
                 kept.push(file.clone());
             }
         }
@@ -215,9 +203,7 @@ fn plan_scan_inner(
         for file in &manifest.files {
             for stats in &file.columns {
                 counted.insert(stats.column_id);
-                if !floats.contains(&stats.column_id)
-                    && (stats.min.is_some() || stats.max.is_some())
-                {
+                if stats.min.is_some() || stats.max.is_some() {
                     bounded.insert(stats.column_id);
                 }
             }
@@ -285,32 +271,10 @@ fn keeps(predicates: &[ScanPredicate], columns: &[ColumnStats], num_rows: u64) -
         .all(|predicate| evaluate_predicate(predicate, columns, num_rows) == PruneResult::Keep)
 }
 
-/// C2 / Q6b：去掉 FLOAT / DOUBLE 列的 min/max，保留 NULL 计数。本片不打开文件级浮点裁剪。
-fn strip_floats(columns: &[ColumnStats], floats: &HashSet<ColumnId>) -> Vec<ColumnStats> {
-    columns
-        .iter()
-        .map(|stats| {
-            if floats.contains(&stats.column_id) {
-                ColumnStats {
-                    min: None,
-                    max: None,
-                    ..stats.clone()
-                }
-            } else {
-                stats.clone()
-            }
-        })
-        .collect()
-}
-
 /// Manifest-level statistics usable for pruning: a column only when every
 /// file of the Manifest has statistics for it (so its NULL count is exact).
-fn manifest_columns(
-    columns: &[ColumnStats],
-    files: &[DataFileEntry],
-    floats: &HashSet<ColumnId>,
-) -> Vec<ColumnStats> {
-    let complete: Vec<ColumnStats> = columns
+fn manifest_columns(columns: &[ColumnStats], files: &[DataFileEntry]) -> Vec<ColumnStats> {
+    columns
         .iter()
         .filter(|stats| {
             files.iter().all(|file| {
@@ -320,18 +284,16 @@ fn manifest_columns(
             })
         })
         .cloned()
-        .collect();
-    strip_floats(&complete, floats)
+        .collect()
 }
 
-/// Columns whose statistics the planner could use (for `ScanPlan.pushdown`,
-/// S2).
+/// 规划器可能用到的列统计（写入 `ScanPlan.pushdown`，S2）。
 struct UsableStats<'a> {
-    /// Non-float columns with a min or max in some file.
+    /// 某些文件上有 min 或 max 的列。
     bounded: &'a HashSet<ColumnId>,
-    /// Columns with statistics (NULL counts) in some file.
+    /// 某些文件上有统计（NULL 计数）的列。
     counted: &'a HashSet<ColumnId>,
-    /// Distribution columns, when the predicates selected buckets.
+    /// 谓词已选中分桶时的分布列。
     hash_columns: &'a HashSet<ColumnId>,
 }
 
@@ -511,8 +473,8 @@ impl KeyValue {
                 StatValue::Bytes(bytes) => Some(Self::Binary(bytes.clone())),
                 _ => None,
             },
-            // FLOAT / DOUBLE cannot be distribution columns (Q-T14) and have
-            // no `StatValue`; never bucket-prune on them.
+            // 浮点列不能作为分布列（Q-T14），此处不做分桶裁剪；
+            // 文件级 min/max 裁剪使用 `StatValue::F64`，不走本分支。
             LogicalType::Float32 | LogicalType::Float64 => None,
         }
     }
@@ -911,8 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn float_bounds_never_prune_but_integer_bounds_do() {
-        let floats = HashSet::from([ColumnId(2)]);
+    fn float_bounds_prune_ranges_but_not_eq_stays_conservative() {
         let stats = |id, min, max| ColumnStats {
             column_id: ColumnId(id),
             min: Some(min),
@@ -921,22 +882,22 @@ mod tests {
             uncompressed_bytes: 8,
             ndv_sketch: None,
         };
-        let columns = strip_floats(
-            &[
-                stats(1, StatValue::Int64(0), StatValue::Int64(1)),
-                stats(
-                    2,
-                    StatValue::F64(0.0f64.to_bits()),
-                    StatValue::F64(1.0f64.to_bits()),
-                ),
-            ],
-            &floats,
-        );
-        assert_eq!(columns[1].min, None);
-        assert_eq!(columns[1].max, None);
+        let columns = [
+            stats(1, StatValue::Int64(0), StatValue::Int64(1)),
+            stats(
+                2,
+                StatValue::F64(0.0f64.to_bits()),
+                StatValue::F64(1.0f64.to_bits()),
+            ),
+        ];
         let gt = |col, value| ScanPredicate::Compare {
             col: ColumnId(col),
             op: CmpOp::Gt,
+            value,
+        };
+        let cmp = |op, value| ScanPredicate::Compare {
+            col: ColumnId(2),
+            op,
             value,
         };
         assert!(
@@ -944,21 +905,46 @@ mod tests {
             "BIGINT bounds prune"
         );
         assert!(
-            keeps(&[gt(2, StatValue::F64(10.0f64.to_bits()))], &columns, 4),
-            "C2 / Q6b: FLOAT bounds are stripped and still do not prune"
+            !keeps(&[gt(2, StatValue::F64(10.0f64.to_bits()))], &columns, 4),
+            "FLOAT/DOUBLE 区间不相交时可以裁"
         );
-        let bounded = HashSet::from([ColumnId(1)]);
+        assert!(
+            keeps(
+                &[cmp(CmpOp::NotEq, StatValue::F64(1.0f64.to_bits()))],
+                &columns,
+                4
+            ),
+            "F64 <> 即使 min/max 落在一侧也必须保留"
+        );
+        let same = [stats(
+            2,
+            StatValue::F64(5.0f64.to_bits()),
+            StatValue::F64(5.0f64.to_bits()),
+        )];
+        assert!(
+            keeps(
+                &[cmp(CmpOp::NotEq, StatValue::F64(5.0f64.to_bits()))],
+                &same,
+                4
+            ),
+            "min == max == value 时 F64 NotEq 不得裁"
+        );
+        assert!(
+            keeps(&[gt(2, StatValue::Int64(10))], &columns, 4),
+            "异型 StatValue 不裁"
+        );
+        let bounded = HashSet::from([ColumnId(1), ColumnId(2)]);
         let counted = HashSet::from([ColumnId(1), ColumnId(2)]);
         let none = HashSet::new();
-        let stats = UsableStats {
+        let usable = UsableStats {
             bounded: &bounded,
             counted: &counted,
             hash_columns: &none,
         };
-        assert!(stats.usable(&gt(1, StatValue::Int64(10))));
-        assert!(!stats.usable(&gt(2, StatValue::F64(10.0f64.to_bits()))));
+        assert!(usable.usable(&gt(1, StatValue::Int64(10))));
+        assert!(usable.usable(&gt(2, StatValue::F64(10.0f64.to_bits()))));
         assert!(
-            !stats.usable(&gt(3, StatValue::Int64(10))),
+            !usable.usable(&gt(3, StatValue::Int64(10))),
             "no statistics for column 3"
         );
         // NULL counts still apply to FLOAT columns.
@@ -967,8 +953,8 @@ mod tests {
             negated: false,
         };
         assert!(!keeps(std::slice::from_ref(&is_null), &columns, 4));
-        assert!(stats.usable(&is_null));
-        assert!(!stats.usable(&ScanPredicate::IsNull {
+        assert!(usable.usable(&is_null));
+        assert!(!usable.usable(&ScanPredicate::IsNull {
             col: ColumnId(3),
             negated: false,
         }));
