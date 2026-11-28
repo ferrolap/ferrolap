@@ -766,6 +766,13 @@ fn mask_agg_with_present(expr: Expr, present_name: &str) -> Expr {
     let Expr::AggregateFunction(mut agg) = expr else {
         return expr;
     };
+    // DataFusion 会先对整批求值聚合参数，再应用 FILTER；参数也须门控。
+    agg.params.args = agg
+        .params
+        .args
+        .into_iter()
+        .map(|arg| mask_computed_when_present(arg, present_name))
+        .collect();
     let pred = col_name(present_name).is_true();
     agg.params.filter = Some(Box::new(match agg.params.filter.take() {
         Some(existing) => existing.and(pred),

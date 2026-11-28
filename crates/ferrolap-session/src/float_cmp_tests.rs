@@ -586,4 +586,13 @@ async fn embedded_session_float_cmp_matches_ieee_numeric_order() {
         .await
         .is_empty()
     );
+    // 聚合参数也不得在淘汰行上求值；空输入的无分组 MAX 仍产出一行 NULL。
+    assert!(
+        ids(
+            &session,
+            "SELECT a.Id FROM InLimit a WHERE a.D IN (SELECT MAX(CAST(1 / (COALESCE(b.Id, 1) - 1) AS DOUBLE)) FROM InLimit b WHERE b.Id > a.Id) ORDER BY a.Id"
+        )
+        .await
+        .is_empty()
+    );
 }
