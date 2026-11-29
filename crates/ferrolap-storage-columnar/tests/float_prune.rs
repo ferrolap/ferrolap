@@ -316,6 +316,7 @@ impl Fixture {
             parquet_scan: self.parquet.load(Ordering::SeqCst).then_some(ParquetScan {
                 build: build_parquet_exec,
             }),
+            snapshot_pins: None,
         };
         let (_, stream) = self
             .executor
@@ -1491,6 +1492,7 @@ impl DecimalFixture {
             parquet_scan: self.parquet.load(Ordering::SeqCst).then_some(ParquetScan {
                 build: build_parquet_exec,
             }),
+            snapshot_pins: None,
         };
         let (_, stream) = self
             .executor

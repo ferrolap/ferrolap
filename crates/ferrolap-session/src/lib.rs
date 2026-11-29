@@ -37,18 +37,20 @@ use ferrolap_query::{
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
     CheckedCommitter, CommitOp, CommitOutcome, DdlExecutor, DdlOutcome, DurableLocalFileSystem,
-    FileChanges, MemCommitter, MemEngine, PendingCommit, StagedOrphanGcStats, TableFormat, Version,
+    FileChanges, GcContext, MemCommitter, MemEngine, PendingCommit, StagedOrphanGcStats,
+    TableFormat, Version, collect_drop_gc, collect_table_gc, collect_unowned_prefix_gc,
     decode_table_head,
 };
 
 /// Parquet 元数据缓存与缓存键查找计数（存储设计 §7）。
 pub use ferrolap_query::{CountingMetadataCache, MetadataCacheMetrics};
-/// Snapshot cache sized by `[storage.cache]` (storage design §7).
-pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
 /// 暂存 GC 与当前表头运维指标（存储设计 r3.19 §7.4）。
 pub use ferrolap_storage_api::{
-    StagingGcMetrics, StagingGcMetricsSnapshot, TableHeadGauge, TableHeadGauges,
+    DropGcStats, SnapshotPinRegistry, StagingGcMetrics, StagingGcMetricsSnapshot, TableGcGauge,
+    TableGcMetrics, TableGcStats, TableHeadGauge, TableHeadGauges, UnownedPrefixGcStats,
 };
+/// Snapshot cache sized by `[storage.cache]` (storage design §7).
+pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
 use ferrolap_types::attach_logical_type_metadata;
 use object_store::{ObjectStore, memory::InMemory};
 use sqlparser::ast::{
@@ -107,6 +109,28 @@ pub struct Engine {
     parquet_scan: Option<ParquetScan>,
     #[cfg(test)]
     before_insert_publish: Option<fn(&Engine, u64)>,
+    #[cfg(test)]
+    after_gc_list: Option<fn()>,
+    #[cfg(test)]
+    after_gc_listed_objects: Option<fn()>,
+    #[cfg(test)]
+    after_gc_listed_parents: Option<fn()>,
+    #[cfg(test)]
+    gc_fail_delete: Option<fn(&str) -> bool>,
+    #[cfg(test)]
+    after_gc_delete: Option<fn()>,
+    #[cfg(test)]
+    after_gc_published: Option<fn()>,
+    #[cfg(test)]
+    after_gc_staging: Option<fn()>,
+    #[cfg(test)]
+    before_gc_leftover_list: Option<fn()>,
+    #[cfg(test)]
+    before_gc_remove_empty_dirs: Option<fn()>,
+    #[cfg(test)]
+    after_gc_remove_empty_dirs: Option<fn()>,
+    #[cfg(test)]
+    after_gc_open_prefix_for_residual: Option<fn()>,
     transactions: Arc<MetaTxnManager<dyn MetaStore>>,
     txn_timeout: Duration,
     objects: Arc<dyn ObjectStore>,
@@ -134,14 +158,24 @@ pub struct Engine {
     orphan_grace_period: Duration,
     /// `[storage] gc_clock_skew_margin`。
     gc_clock_skew_margin: Duration,
+    /// `[storage] snapshot_retention`，默认 24h。
+    snapshot_retention: Duration,
     /// 本地后端挂接后用于遍历并删除泄漏的 `#<n>`；memory 路径保持 `None`。
     staging: Mutex<Option<Arc<DurableLocalFileSystem>>>,
     /// 是否已在后台运行时启动 `#<n>` 收集循环。
     staged_orphan_gc_started: AtomicBool,
+    /// 是否已启动按表 GC + DROP 回收循环。
+    table_gc_started: AtomicBool,
+    /// 是否已启动无主前缀回收循环（与按表 GC 分开，同为 24h 初始间隔）。
+    unowned_prefix_gc_started: AtomicBool,
     /// 泄漏 `#`+数字暂存 GC 的进程级累计指标。
     staging_gc: Arc<StagingGcMetrics>,
     /// 当前表头运维 gauge，提交发布时写入，DROP 时撤掉。
     table_head_gauges: Arc<TableHeadGauges>,
+    /// 完整 S4 按表系列，按表 GC 完成时维护，刮取时不加载 Snapshot。
+    table_gc: Arc<TableGcMetrics>,
+    /// 查询固定 Snapshot 的内存注册表。
+    snapshot_pins: Arc<SnapshotPinRegistry>,
 }
 
 /// 引擎使用的表格式、提交器与扫描入口（M4 Q7）。
@@ -312,6 +346,13 @@ impl Engine {
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
         let orphan_grace_period = parse_duration(&config.storage.orphan_grace_period)?;
         let gc_clock_skew_margin = parse_duration(&config.storage.gc_clock_skew_margin)?;
+        let snapshot_retention = parse_duration(&config.storage.snapshot_retention)?;
+        let create_max_age = orphan_grace_period / 2;
+        if create_max_age >= orphan_grace_period {
+            return Err(Error::invalid_argument(
+                "refusing to start: create_table_max_age must be strictly less than storage.orphan_grace_period",
+            ));
+        }
         let memory_limit_percent = config.query.memory_limit_percent()?;
         let metadata_cache = config.storage.cache.metadata_cache_bytes()?;
         let accounts = auth::Accounts::from_config(&config.auth.users)?;
@@ -324,17 +365,24 @@ impl Engine {
             parquet_scan,
         } = storage(Arc::clone(&snapshot_cache))?;
         let table_head_gauges = Arc::new(TableHeadGauges::new());
+        let table_gc = Arc::new(TableGcMetrics::new());
         committer.attach_table_head_gauges(Arc::clone(&table_head_gauges));
         let catalog = MetaCatalogStore::new(metadata.clone());
         {
             let gauges = Arc::clone(&table_head_gauges);
-            catalog.set_on_table_dropped(Arc::new(move |table| gauges.remove(table)));
+            let table_gc = Arc::clone(&table_gc);
+            catalog.set_on_table_dropped(Arc::new(move |table| {
+                gauges.remove(table);
+                table_gc.remove(table);
+            }));
         }
         Ok(Self {
             accounts,
             snapshot_cache,
             staging_gc: Arc::new(StagingGcMetrics::new()),
             table_head_gauges,
+            table_gc,
+            snapshot_pins: Arc::new(SnapshotPinRegistry::new()),
             catalog,
             executor: DataFusionExecutor::with_memory_percent_and_metadata_cache(
                 memory_limit_percent,
@@ -345,6 +393,28 @@ impl Engine {
             parquet_scan,
             #[cfg(test)]
             before_insert_publish: None,
+            #[cfg(test)]
+            after_gc_list: None,
+            #[cfg(test)]
+            after_gc_listed_objects: None,
+            #[cfg(test)]
+            after_gc_listed_parents: None,
+            #[cfg(test)]
+            gc_fail_delete: None,
+            #[cfg(test)]
+            after_gc_delete: None,
+            #[cfg(test)]
+            after_gc_published: None,
+            #[cfg(test)]
+            after_gc_staging: None,
+            #[cfg(test)]
+            before_gc_leftover_list: None,
+            #[cfg(test)]
+            before_gc_remove_empty_dirs: None,
+            #[cfg(test)]
+            after_gc_remove_empty_dirs: None,
+            #[cfg(test)]
+            after_gc_open_prefix_for_residual: None,
             transactions: Arc::new(MetaTxnManager::new(
                 metadata.clone(),
                 TxnOwner {
@@ -360,7 +430,7 @@ impl Engine {
             txn_timeout,
             metadata,
             objects,
-            create_max_age: orphan_grace_period / 2,
+            create_max_age,
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(BTreeMap::new()),
             protocol_sessions: Mutex::new(BTreeMap::new()),
@@ -376,8 +446,11 @@ impl Engine {
             shutting_down: AtomicBool::new(false),
             orphan_grace_period,
             gc_clock_skew_margin,
+            snapshot_retention,
             staging: Mutex::new(None),
             staged_orphan_gc_started: AtomicBool::new(false),
+            table_gc_started: AtomicBool::new(false),
+            unowned_prefix_gc_started: AtomicBool::new(false),
         })
     }
 
@@ -446,9 +519,13 @@ impl Engine {
     pub async fn recover_on_startup(&self) -> Result<()> {
         self.transactions.recover_on_startup().await?;
         self.ddl_executor().resume_database_drops().await?;
-        // `#<n>` 收集失败不得阻断启动（§5.7：读不到事务状态或列举失败则跳过本轮）。
+        // Q8 `#<n>` 仍在启动恢复后先跑一轮；失败不得阻断启动。
+        // 完整 S4（按表、DROP、无主前缀）不进入启动关键路径，由后台任务在
+        // 恢复返回后执行首轮及后续扫描（§5.6 懒加载、§5.7 后台调度）。
         let _ = self.collect_staged_orphans().await;
         self.spawn_staged_orphan_gc_loop();
+        self.spawn_table_gc_loop();
+        self.spawn_unowned_prefix_gc_loop();
         Ok(())
     }
 
@@ -572,6 +649,322 @@ impl Engine {
         }));
     }
 
+    /// 按当前配置执行一轮按表快照过期与已发布孤儿回收。
+    pub async fn collect_table_gc(&self) -> Result<TableGcStats> {
+        self.collect_table_gc_at(
+            SystemTime::now(),
+            self.snapshot_retention,
+            self.orphan_grace_period,
+            self.gc_clock_skew_margin,
+        )
+        .await
+    }
+
+    /// 用调用方给定的时刻与保留 / 宽限参数执行按表 GC。
+    #[doc(hidden)]
+    pub async fn collect_table_gc_at(
+        &self,
+        now: SystemTime,
+        retention: Duration,
+        grace: Duration,
+        margin: Duration,
+    ) -> Result<TableGcStats> {
+        let staging = self.attached_staging();
+        collect_table_gc(&self.gc_context(now, retention, grace, margin, staging.as_deref())).await
+    }
+
+    /// 按当前配置扫描 `g/drop/` 并在保留期之后回收前缀。
+    pub async fn collect_drop_gc(&self) -> Result<DropGcStats> {
+        self.collect_drop_gc_at(
+            SystemTime::now(),
+            self.snapshot_retention,
+            self.orphan_grace_period,
+            self.gc_clock_skew_margin,
+        )
+        .await
+    }
+
+    /// 用调用方给定的时刻与保留参数执行 DROP 前缀回收。
+    #[doc(hidden)]
+    pub async fn collect_drop_gc_at(
+        &self,
+        now: SystemTime,
+        retention: Duration,
+        grace: Duration,
+        margin: Duration,
+    ) -> Result<DropGcStats> {
+        let staging = self.attached_staging();
+        collect_drop_gc(&self.gc_context(now, retention, grace, margin, staging.as_deref())).await
+    }
+
+    /// 按当前配置执行一轮无主表前缀回收。
+    pub async fn collect_unowned_prefix_gc(&self) -> Result<UnownedPrefixGcStats> {
+        self.collect_unowned_prefix_gc_at(
+            SystemTime::now(),
+            self.snapshot_retention,
+            self.orphan_grace_period,
+            self.gc_clock_skew_margin,
+        )
+        .await
+    }
+
+    /// 用调用方给定的时刻与宽限参数执行无主前缀回收。
+    #[doc(hidden)]
+    pub async fn collect_unowned_prefix_gc_at(
+        &self,
+        now: SystemTime,
+        retention: Duration,
+        grace: Duration,
+        margin: Duration,
+    ) -> Result<UnownedPrefixGcStats> {
+        let staging = self.attached_staging();
+        collect_unowned_prefix_gc(&self.gc_context(
+            now,
+            retention,
+            grace,
+            margin,
+            staging.as_deref(),
+        ))
+        .await
+    }
+
+    fn attached_staging(&self) -> Option<Arc<DurableLocalFileSystem>> {
+        self.staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn gc_context<'a>(
+        &'a self,
+        now: SystemTime,
+        retention: Duration,
+        grace: Duration,
+        margin: Duration,
+        staging: Option<&'a DurableLocalFileSystem>,
+    ) -> GcContext<'a> {
+        GcContext {
+            objects: self.objects.as_ref(),
+            metadata: self.metadata.as_ref(),
+            transactions: self.transactions.as_ref(),
+            pins: self.snapshot_pins.as_ref(),
+            now,
+            retention,
+            grace,
+            margin,
+            metrics: Some(self.table_gc.as_ref()),
+            staging,
+            after_list: {
+                #[cfg(test)]
+                {
+                    self.after_gc_list
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            after_listed_objects: {
+                #[cfg(test)]
+                {
+                    self.after_gc_listed_objects
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            after_listed_parents: {
+                #[cfg(test)]
+                {
+                    self.after_gc_listed_parents
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            fail_delete: {
+                #[cfg(test)]
+                {
+                    self.gc_fail_delete
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            after_delete: {
+                #[cfg(test)]
+                {
+                    self.after_gc_delete
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            after_published: {
+                #[cfg(test)]
+                {
+                    self.after_gc_published
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            after_staging: {
+                #[cfg(test)]
+                {
+                    self.after_gc_staging
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            before_leftover_list: {
+                #[cfg(test)]
+                {
+                    self.before_gc_leftover_list
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            before_remove_empty_dirs: {
+                #[cfg(test)]
+                {
+                    self.before_gc_remove_empty_dirs
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            after_remove_empty_dirs: {
+                #[cfg(test)]
+                {
+                    self.after_gc_remove_empty_dirs
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            after_open_prefix_for_residual: {
+                #[cfg(test)]
+                {
+                    self.after_gc_open_prefix_for_residual
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+        }
+    }
+
+    fn spawn_table_gc_loop(&self) {
+        if self.table_gc_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // 未单独给出按表 GC 间隔配置；沿用 §5.7 已写明的 24 小时低频初始值，
+        // 不新增配置项。与无主前缀循环分开调度。
+        const TABLE_GC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+        let objects = self.objects.clone();
+        let metadata = self.metadata.clone();
+        let transactions = Arc::clone(&self.transactions);
+        let pins = Arc::clone(&self.snapshot_pins);
+        let metrics = Arc::clone(&self.table_gc);
+        let staging = self.attached_staging();
+        let retention = self.snapshot_retention;
+        let grace = self.orphan_grace_period;
+        let margin = self.gc_clock_skew_margin;
+        drop(self.background.spawn(async move {
+            loop {
+                let ctx = GcContext {
+                    objects: objects.as_ref(),
+                    metadata: metadata.as_ref(),
+                    transactions: transactions.as_ref(),
+                    pins: pins.as_ref(),
+                    now: SystemTime::now(),
+                    retention,
+                    grace,
+                    margin,
+                    metrics: Some(metrics.as_ref()),
+                    staging: staging.as_deref(),
+                    after_list: None,
+                    after_listed_objects: None,
+                    after_listed_parents: None,
+                    fail_delete: None,
+                    after_delete: None,
+                    after_published: None,
+                    after_staging: None,
+                    before_leftover_list: None,
+                    before_remove_empty_dirs: None,
+                    after_remove_empty_dirs: None,
+                    after_open_prefix_for_residual: None,
+                };
+                let _ = collect_table_gc(&ctx).await;
+                let _ = collect_drop_gc(&ctx).await;
+                tokio::time::sleep(TABLE_GC_INTERVAL).await;
+            }
+            #[allow(unreachable_code)]
+            Ok(())
+        }));
+    }
+
+    fn spawn_unowned_prefix_gc_loop(&self) {
+        if self.unowned_prefix_gc_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // §5.7：无主前缀初始值每 24 小时一轮，与按表 GC 分开限速；不新增配置项。
+        const UNOWNED_PREFIX_GC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+        let objects = self.objects.clone();
+        let metadata = self.metadata.clone();
+        let transactions = Arc::clone(&self.transactions);
+        let pins = Arc::clone(&self.snapshot_pins);
+        let metrics = Arc::clone(&self.table_gc);
+        let staging = self.attached_staging();
+        let retention = self.snapshot_retention;
+        let grace = self.orphan_grace_period;
+        let margin = self.gc_clock_skew_margin;
+        drop(self.background.spawn(async move {
+            loop {
+                let ctx = GcContext {
+                    objects: objects.as_ref(),
+                    metadata: metadata.as_ref(),
+                    transactions: transactions.as_ref(),
+                    pins: pins.as_ref(),
+                    now: SystemTime::now(),
+                    retention,
+                    grace,
+                    margin,
+                    metrics: Some(metrics.as_ref()),
+                    staging: staging.as_deref(),
+                    after_list: None,
+                    after_listed_objects: None,
+                    after_listed_parents: None,
+                    fail_delete: None,
+                    after_delete: None,
+                    after_published: None,
+                    after_staging: None,
+                    before_leftover_list: None,
+                    before_remove_empty_dirs: None,
+                    after_remove_empty_dirs: None,
+                    after_open_prefix_for_residual: None,
+                };
+                let _ = collect_unowned_prefix_gc(&ctx).await;
+                tokio::time::sleep(UNOWNED_PREFIX_GC_INTERVAL).await;
+            }
+            #[allow(unreachable_code)]
+            Ok(())
+        }));
+    }
+
     fn ddl_executor(&self) -> DdlExecutor<'_> {
         DdlExecutor::new(
             &self.catalog,
@@ -641,6 +1034,22 @@ impl Engine {
     /// 当前表头运维 gauge（提交发布时维护，刮取时不加载 Snapshot）。
     pub fn table_head_gauges(&self) -> Arc<TableHeadGauges> {
         Arc::clone(&self.table_head_gauges)
+    }
+
+    /// 完整 S4 按表 GC 指标（按表 GC 完成时维护，刮取时不加载 Snapshot）。
+    pub fn table_gc_metrics(&self) -> Arc<TableGcMetrics> {
+        Arc::clone(&self.table_gc)
+    }
+
+    /// 查询固定 Snapshot 的内存注册表。
+    pub fn snapshot_pins(&self) -> Arc<SnapshotPinRegistry> {
+        Arc::clone(&self.snapshot_pins)
+    }
+
+    /// 引擎使用的对象存储，供测试写入未提交对象。
+    #[doc(hidden)]
+    pub fn object_store(&self) -> Arc<dyn ObjectStore> {
+        self.objects.clone()
     }
 
     /// Return the configured concurrency limit, queue timeout, and execution timeout, in that order.
@@ -1034,6 +1443,7 @@ impl EmbeddedSession<'_> {
                         format: engine.format.as_ref(),
                         objects: engine.objects.clone(),
                         parquet_scan: engine.parquet_scan,
+                        snapshot_pins: Some(std::sync::Arc::clone(&engine.snapshot_pins)),
                     },
                 };
                 let executor = engine.ddl_executor().with_view_validator(&validator);
@@ -1139,6 +1549,7 @@ impl EmbeddedSession<'_> {
                             format: engine.format.as_ref(),
                             objects: engine.objects.clone(),
                             parquet_scan: engine.parquet_scan,
+                            snapshot_pins: Some(std::sync::Arc::clone(&engine.snapshot_pins)),
                         },
                         variables,
                     ))
@@ -1288,6 +1699,8 @@ mod backend_tests;
 mod float_cmp_tests;
 #[cfg(test)]
 mod mysql_function_tests;
+#[cfg(test)]
+mod s4_gc_tests;
 #[cfg(test)]
 mod staged_gc_tests;
 #[cfg(test)]

@@ -37,6 +37,11 @@
 
 ## 0. 修订说明
 
+### r3.21 → r3.22（2026-11-29，完整 S4 GC 落地）
+
+- §5.7：回写已落地事实。快照过期、`Live(R)` 已发布孤儿、DROP 前缀回收、无主前缀回收与按表指标已实现；删除按对象逐个进行，并在两次删除之间让出执行权（按本节限速原则落地，未新增配置键或速率数值）。Q8 `#<n>` 暂存 GC 的判定、24h 初始间隔与进程级 staging 指标口径不变。不改动本节既有规则与默认值。
+- §7.4：完整 S4 按表系列已按已冻结名称导出，刮取时仍不得加载 Snapshot。
+
 ### r3.20 → r3.21（2026-11-28，架构师对文件级浮点裁剪的定案）
 
 回写架构师对文件级浮点裁剪的定案。门禁 A（执行器按 IEEE 数值序对齐）已合入。本片打开文件级浮点 min/max 裁剪，使用与写入/合并相同的 IEEE 数值序，并按下表保守规则实现（不加 `nan_count` / `has_nan`，不加配置，不升 `format_version`，不打开 S10，不重开 Q10 写入/合并）。Q-T13 与 issue #18 剩余项保持开放。无新配置项。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。
@@ -923,7 +928,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **可达集合**：`Live(R)` = R 中所有 Snapshot 引用的 Manifest，以及这些 Manifest 列出的数据文件（含列存 Segment、阶段 1 的 RowSegment 与 PkIndex）与删除向量。
 - **删除顺序**（反向引用顺序，任何时刻都不会出现“被引用的文件已删除”）：先删过期的 Snapshot 文件 → 再删不在 `Live(R)` 中的 Manifest → 最后删不在 `Live(R)` 中的数据文件（含 RowSegment、PkIndex）与删除向量。GC 只能删除“所有保留快照都不可达”的文件，并继续遵守进行中事务和 UUIDv7 宽限期。行存 Compaction 的新文件必须先进入新 Snapshot，旧文件才能回收（§6.7）。
 - **孤儿文件**：`list` 当前 `snapshot_path` 所在的表前缀（`LocalFileSystem` 会自动隐藏 `#<n>` 临时文件，因此另外用本地目录遍历清理早于宽限期的 `#<n>` 残留），不在 `Live(R)` 中、且**年龄**超过 `orphan_grace_period`（默认 1h）的对象删除。**附加保护**：GC 开始时调用 `TxnManager::oldest_active_start()`（即 `txns` 中状态为 `PREPARE` 的事务的最小 `created_at`），创建时间晚于该时刻的文件一律不删；`PREPARED` 事务（2PC，阶段 0 没有）引用的 Manifest 及其文件经 `prepared_manifests()` 显式并入 `Live(R)`（§5.8）。Compaction / Manifest 合并也登记为事务（P11），同样受此保护。
-  阶段 0 已实现的切片（M4 Q8）：本地后端对存储根做目录遍历（`list` 会隐藏 `#<n>`），按本款的 `last_modified`、`gc_clock_skew_margin`、`orphan_grace_period` 与 `TxnManager::oldest_active_start()` 删除符合条件的 `#<n>` 残留；memory 后端无磁盘 `#<n>`，为空操作。启动恢复在事务回收之后跑一轮，随后经引擎后台运行时按 24 小时间隔再跑（沿用本款无主前缀已给出的低频初始值，未新增配置项；正式间隔待确认）。读不到事务状态或列举失败则跳过本轮。快照过期、`Live(R)` 对象孤儿、DROP 前缀回收、无主前缀、删除限速与指标不在本切片。指标契约与 M4 收尾落地范围见 §7.4。
+  阶段 0 已实现的切片（M4 Q8）：本地后端对存储根做目录遍历（`list` 会隐藏 `#<n>`），按本款的 `last_modified`、`gc_clock_skew_margin`、`orphan_grace_period` 与 `TxnManager::oldest_active_start()` 删除符合条件的 `#<n>` 残留；memory 后端无磁盘 `#<n>`，为空操作。启动恢复在事务回收之后跑一轮，随后经引擎后台运行时按 24 小时间隔再跑（沿用本款无主前缀已给出的低频初始值，未新增配置项；正式间隔待确认）。读不到事务状态或列举失败则跳过本轮。快照过期、`Live(R)` 已发布孤儿、DROP 前缀回收、无主前缀与按表指标已落地（完整 S4）；删除按对象逐个进行，并在两次删除之间让出执行权（按本款限速原则落地，未新增配置键或速率数值）。`#<n>` 暂存清理的判定与 24h 初始间隔保持本款既有规则。指标契约见 §7.4。
 - **无主表前缀（r3.14，元数据提议、架构师采纳）**：上面的按表 GC 从已知表和 `g/drop/` 出发，覆盖不到「建表批次未生效」留下的 `db_<db>/tbl_<t>/`（只有 Version 0 Snapshot，该 table_id 从未进入 catalog）。规则：表前缀对应的 id 不在 `c/tb`、不在 `g/drop/`（正在 DROP 的表已没有 `c/tb` 和 `t/head`，只走 DROP 的前缀删除路径，不由本规则重复处理），且前缀下最新对象的 UUIDv7 年龄超过 `orphan_grace_period`，删除整个前缀，与 DROP 后的前缀删除共用实现。不采用「create 前先登记建表意图」（多一次元数据写）。`orphan_grace_period` 必须远大于建表批次的最长耗时（即 id 已分配、批次尚未生效的窗口）。约束：
   - **与并发建表的竞态（由 MetaStore 串行化保证）**：GC 删无主前缀前，先提交一次 `write_batch`：`Expect(c/tb/{id} = None)`、`Expect(t/head/{id} = None)`、`Expect(g/drop/{id} = None)`，并 `Put g/orphan/{table_id}`（墓碑，决策 A 编码，值为 `{format_version, tombstoned_ms, storage_prefix}`；键名见元数据 r2.8 §1.8）。批次成功才删前缀；批次失败则放弃本轮。**墓碑永久保留、不删除**：停顿的建表进程即使已通过 `create_table_max_age` 检查，也可能在墓碑删除之后才发出批次，从而重新打开竞态；墓碑条数等于建表失败次数，量很小。建表批次带 `Expect(g/orphan/{table_id} = None)`（§5.5）。两个批次先生效的一方赢，另一方必然失败，与时钟和进程停顿无关（阶段 1 存算分离下 GC 和建表可能不在同一节点）。墓碑只在发现孤儿时写，正常建表不多写元数据；删前缀中途失败或崩溃时，下一轮看到墓碑（按 `storage_prefix`）直接续删。
   - **建表时限（快速失败）**：DDL 层在 `initial_head_extras` 之后、`CatalogStore::create_table` 之前调用 `check_create_age`（§3.4）。年龄超过 `create_table_max_age` 就返回 `Conflict { retryable: true }`（`CreateTooSlow`），按 §5.5 换新 id 重试。初始值为 `orphan_grace_period / 2`，启动检查要求它严格小于 `orphan_grace_period`。检查与提交批次之间仍可能停顿，竞态由上一条的批次串行化保证。
@@ -935,7 +940,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **TRUNCATE**：提交空 Snapshot，同时 `TableHead.data_epoch + 1`（P-c）；旧文件在快照过期后被回收。进行中的导入 / Compaction / 行存提交因 epoch 不匹配一律返回 `Conflict`，不重试、不 rebase，不会把行写回空表。
 - **DROP TABLE（Issue #25，选项 2 已定）**：DDL 层读取并解码当前 `TableHead`，通过 storage-api 辅助函数（如 `prefix_from_snapshot_path`）从 `snapshot_path` 的 `<表前缀>/snapshot/<文件名>` 中取出对象实际所在的表前缀，再调用 `drop_table(db, table, storage_prefix: &str)`。表头不可读（含缺失或解码失败）、路径无法提取合法前缀或前缀校验失败时返回 `Internal`。DROP 禁止用 `PathLayout` 重算前缀。catalog 校验前缀非空且符合 §5.1 的表前缀形态，不解码表头，同批写入含 `storage_prefix` 的 `g/drop/{table_id}` 并按键删除 `c/tbn`、`c/tb`、`t/head`（元数据 §3.8）。
 - **DROP 回收**：GC 扫描 `g/drop/`，在 `snapshot_retention` 之后按记录的 `storage_prefix` 删除对象，全部删完后才删除对应的 `g/drop/{table_id}`。未清理完的项留待后续重试。
-- **指标**：接入 `/metrics`，完整契约见 §7.4。S4 未齐前，本片只暴露已有的泄漏 `#`+数字暂存清理统计（进程级、无标签，不是 `Live(R)` 孤儿），以及当前表头运维 gauge `ferrolap_table_files` / `ferrolap_table_manifests`（口径为当前 `TableHead` 所指数 Snapshot 的 `TableSummary.num_files` / `num_manifests`，只在提交发布与 DROP 时维护，禁止在刮取时加载 Snapshot，不得冒充 `Live(R)`）。「每表 Snapshot 数、Manifest 数、文件数、孤儿文件数/字节、上次 GC 时间、删除失败数」对应完整 S4 落地后再导出的按表系列（`ferrolap_gc_retained_snapshots`、`ferrolap_gc_live_*`、`ferrolap_gc_orphan_*`、`ferrolap_gc_last_success_timestamp_seconds`、`ferrolap_gc_delete_failures_total`），不要与当前表头 gauge 或暂存 GC 系列合成一套。
+- **指标**：接入 `/metrics`，完整契约见 §7.4。已暴露泄漏 `#`+数字暂存清理统计（进程级、无标签，不是 `Live(R)` 孤儿），以及当前表头运维 gauge `ferrolap_table_files` / `ferrolap_table_manifests`（口径为当前 `TableHead` 所指数 Snapshot 的 `TableSummary.num_files` / `num_manifests`，只在提交发布与 DROP 时维护，禁止在刮取时加载 Snapshot，不得冒充 `Live(R)`）。完整 S4 已按表导出 `ferrolap_gc_retained_snapshots`、`ferrolap_gc_live_*`、`ferrolap_gc_orphan_*`、`ferrolap_gc_last_success_timestamp_seconds`、`ferrolap_gc_delete_failures_total`（标签仅 `table_id`），不要与当前表头 gauge 或暂存 GC 系列合成一套。刮取时不得加载 Snapshot 来填这些系列。
 
 ### 5.8 事务生命周期、超时与 GC 保护（P10、P11、S5、S6）
 
@@ -1249,7 +1254,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 **当前表头运维 gauge**（在提交发布与 DROP 时维护，禁止在刮取时强制加载 Snapshot）：`ferrolap_table_files`、`ferrolap_table_manifests`，类型 gauge，标签仅 `table_id`（`TableId` 的十进制 u64）。口径为当前 `TableHead` 所指数 Snapshot 的 `TableSummary.num_files` / `num_manifests`（§5.3）。DROP 后必须撤掉该 `table_id` 的样本。不要导出当前表头 Snapshot 数。
 
-**完整 S4 落地时再导出**（按表，标签仅 `table_id`）：`ferrolap_gc_retained_snapshots`（gauge，保留集合 R 的 Snapshot 数，即「每表 Snapshot 数」）、`ferrolap_gc_live_manifests` / `ferrolap_gc_live_files`（gauge，`Live(R)`）、`ferrolap_gc_orphan_files` / `ferrolap_gc_orphan_bytes`（gauge，已发布且不在 `Live(R)`、超过宽限期的对象；不含 `#`+数字暂存）、`ferrolap_gc_last_success_timestamp_seconds`（gauge，Unix 秒）、`ferrolap_gc_delete_failures_total`（counter）。不得用当前表头的文件/Manifest 数冒充 `Live(R)`。
+**完整 S4 已导出**（按表，标签仅 `table_id`）：`ferrolap_gc_retained_snapshots`（gauge，保留集合 R 的 Snapshot 数，即「每表 Snapshot 数」）、`ferrolap_gc_live_manifests` / `ferrolap_gc_live_files`（gauge，`Live(R)`）、`ferrolap_gc_orphan_files` / `ferrolap_gc_orphan_bytes`（gauge，已发布且不在 `Live(R)`、超过宽限期的对象；不含 `#`+数字暂存）、`ferrolap_gc_last_success_timestamp_seconds`（gauge，Unix 秒）、`ferrolap_gc_delete_failures_total`（counter）。不得用当前表头的文件/Manifest 数冒充 `Live(R)`。禁止刮取时加载 Snapshot 来填这些系列。
 
 新系列：counter 以 `_total` 结尾，时间用 `_seconds`，字节用 `_bytes`，并写 `# TYPE`。已运的缓存系列保持现名，不补 `_total`。
 

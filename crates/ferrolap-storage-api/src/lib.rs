@@ -24,6 +24,7 @@ mod create;
 mod ddl;
 mod file_codec;
 mod format;
+mod gc;
 mod head;
 mod local;
 mod manifest;
@@ -56,8 +57,18 @@ pub use format::{
     SegmentWriteContext, SegmentWriter, TableFormat, TableHandle, TableReader, TableWriter,
     conform_write_batch,
 };
+pub use gc::{
+    DropGcStats, GcContext, SnapshotPinGuard, SnapshotPinRegistry, TableGcStats,
+    UnownedPrefixGcStats, collect_drop_gc, collect_table_gc, collect_unowned_prefix_gc,
+};
 pub use head::EngineKind;
 pub use local::DurableLocalFileSystem;
+
+/// 当前平台是否对本地 S4 清扫启用了已核验的句柄或约定回退。
+pub fn local_s4_directory_sweep_supported() -> bool {
+    staging_gc::local_dir_flags_supported()
+}
+
 pub use manifest::{
     ColumnRange, ColumnStats, DataFileEntry, DeletionVectorRef, FileId, MANIFEST_FORMAT_VERSION,
     Manifest, ManifestKind, ManifestOrigin, ManifestRef, ResolvedSnapshot, SNAPSHOT_FORMAT_VERSION,
@@ -79,7 +90,8 @@ pub use staging_gc::{
     StagedOrphanGcStats, is_unpublished_staging_name, should_collect_staged_orphan,
 };
 pub use storage_metrics::{
-    StagingGcMetrics, StagingGcMetricsSnapshot, TableHeadGauge, TableHeadGauges,
+    StagingGcMetrics, StagingGcMetricsSnapshot, TableGcExport, TableGcGauge, TableGcMetrics,
+    TableHeadGauge, TableHeadGauges,
 };
 pub use store_close::{
     FencedObjectStore, NoopStoreClose, ObjectStoreBinding, ObjectStoreClose, bind_object_store,

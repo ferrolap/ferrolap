@@ -1684,6 +1684,7 @@ dependencies = [
  "sqlparser",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
