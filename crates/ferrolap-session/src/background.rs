@@ -1,8 +1,8 @@
 //! Engine-owned background tasks.
 //!
-//! Every task that reads or writes the metadata store or object storage
-//! outside a request future starts here: the persistent INSERT begin and
-//! publish tasks today, and later GC, Manifest merge and snapshot expiry.
+//! 所有在请求 Future 之外读写元数据存储或对象存储的任务都从这里启动：持久
+//! INSERT 的 begin 与 publish、暂存 `#<n>` GC，以及完整 S4 GC（快照过期、已发布孤儿、
+//! DROP 与无主前缀回收）。Manifest 合并仍为后续工作。
 //!
 //! The tasks run on a runtime owned by the engine, on a thread of its own.
 //! Dropping the engine shuts that runtime down and joins its thread: tokio

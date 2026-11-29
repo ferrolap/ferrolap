@@ -231,6 +231,7 @@ impl Fixture {
             parquet_scan: self.parquet.load(Ordering::SeqCst).then_some(ParquetScan {
                 build: build_parquet_exec,
             }),
+            snapshot_pins: None,
         };
         let (_, stream) = self
             .executor
@@ -567,6 +568,7 @@ async fn executor_storage_root_is_not_rebound_to_another_store() {
                 parquet_scan: parquet.then_some(ParquetScan {
                     build: build_parquet_exec,
                 }),
+                snapshot_pins: None,
             };
             fx.executor
                 .execute_sql(*statement, ctx, Some("db"), source)
@@ -702,6 +704,7 @@ async fn try_keys(fx: &Fixture, filter: &str) -> Result<Vec<i64>, String> {
         parquet_scan: fx.parquet.load(Ordering::SeqCst).then_some(ParquetScan {
             build: build_parquet_exec,
         }),
+        snapshot_pins: None,
     };
     let (_, stream) = fx
         .executor

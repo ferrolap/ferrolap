@@ -356,6 +356,8 @@ pub struct QueryCatalog<'a> {
     /// 由 DataFusion 直接读取 Parquet 数据文件的扫描构造器（存储设计 §9.4）。
     /// `None` 时沿用表格式自身的 `TableReader::scan`（memory 路径）。
     pub parquet_scan: Option<ParquetScan>,
+    /// 查询固定 Snapshot 时向 GC 登记的注册表；`None` 时不登记（测试替身）。
+    pub snapshot_pins: Option<std::sync::Arc<ferrolap_storage_api::SnapshotPinRegistry>>,
 }
 
 /// 构造列存扫描执行计划的函数，签名与存储设计 §9.4 的 `build_parquet_exec` 一致。

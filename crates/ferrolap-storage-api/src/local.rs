@@ -87,9 +87,27 @@ impl DurableLocalFileSystem {
         &self.root
     }
 
-    /// 打开时绑定的根目录句柄，供 `#<n>` 残留收集使用；非 Unix 为 `None`。
+    /// 打开时绑定的根目录句柄，供 `#<n>` 残留收集与本地 GC 使用。
     pub(crate) fn root_dir(&self) -> Option<&File> {
         self.root_dir.as_deref()
+    }
+
+    /// 当前根路径（跟随链接）是否仍指向打开时绑定的目录。
+    ///
+    /// 根路径被换成另一个真实目录时返回 `false`，避免按路径列举、按句柄删除。
+    pub(crate) fn root_binding_matches_path(&self) -> bool {
+        let Some(dir) = self.root_dir() else {
+            return false;
+        };
+        let Ok(fd_meta) = dir.metadata() else {
+            return false;
+        };
+        let Ok(path_meta) = std::fs::metadata(self.root()) else {
+            return false;
+        };
+        get_dev(&fd_meta) != 0
+            && get_dev(&fd_meta) == get_dev(&path_meta)
+            && get_inode(&fd_meta) == get_inode(&path_meta)
     }
 
     /// 等待在途操作结束后，拒绝后续操作。
@@ -498,6 +516,8 @@ fn open_root_directory(canonical: &Path) -> Result<Option<Arc<File>>> {
     }
     #[cfg(not(unix))]
     {
+        // 与 Q8 一致：非 Unix 不绑定根目录句柄，暂存列举走路径回退。
+        // S4 本地清扫在这些平台另行跳过并保留墓碑。
         let _ = canonical;
         Ok(None)
     }
@@ -808,6 +828,12 @@ fn get_dev(metadata: &std::fs::Metadata) -> u64 {
 #[cfg(not(unix))]
 fn get_dev(_metadata: &std::fs::Metadata) -> u64 {
     0
+}
+
+pub(crate) fn metadata_dev_ino(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    let dev = get_dev(metadata);
+    let ino = get_inode(metadata);
+    (dev != 0).then_some((dev, ino))
 }
 
 #[derive(Debug)]

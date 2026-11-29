@@ -140,6 +140,12 @@ pub struct StorageConfig {
     /// Clock skew allowance for orphan collection as a duration string.
     #[serde(default = "default_skew")]
     pub gc_clock_skew_margin: String,
+    /// 历史 Snapshot 保留窗口，时长字符串。
+    ///
+    /// 默认 `"24h"`（存储设计 §5.7）。此键已出现在示例配置中，本片把它接到
+    /// `StorageConfig`。
+    #[serde(default = "default_snapshot_retention")]
+    pub snapshot_retention: String,
     /// Metadata caches (`[storage.cache]`, storage design §7).
     #[serde(default)]
     pub cache: StorageCacheConfig,
@@ -316,6 +322,10 @@ fn default_skew() -> String {
     "5m".to_owned()
 }
 
+fn default_snapshot_retention() -> String {
+    "24h".to_owned()
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -362,6 +372,7 @@ impl Default for StorageConfig {
             orphan_grace_period: default_orphan_grace_period(),
             txn_timeout: default_txn_timeout(),
             gc_clock_skew_margin: default_skew(),
+            snapshot_retention: default_snapshot_retention(),
             cache: StorageCacheConfig::default(),
         }
     }
@@ -425,6 +436,7 @@ impl Config {
         let txn = parse_duration(&self.storage.txn_timeout)?;
         let stream = parse_duration(&self.http.stream_load_max_timeout)?;
         let skew = parse_duration(&self.storage.gc_clock_skew_margin)?;
+        parse_duration(&self.storage.snapshot_retention)?;
         let limit = txn.max(stream).checked_add(skew).ok_or_else(|| {
             Error::internal("timeout ceiling overflowed while checking orphan_grace_period")
         })?;

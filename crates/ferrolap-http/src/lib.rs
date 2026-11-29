@@ -15,7 +15,8 @@ use ferrolap_common::TableId;
 use ferrolap_load::execute_stream_load;
 use ferrolap_session::{
     CountingMetadataCache, Engine, MetadataCacheMetrics, SnapshotCache, SnapshotCacheMetrics,
-    StagingGcMetrics, StagingGcMetricsSnapshot, TableHeadGauge, TableHeadGauges,
+    StagingGcMetrics, StagingGcMetricsSnapshot, TableGcGauge, TableGcMetrics, TableHeadGauge,
+    TableHeadGauges,
 };
 
 use std::sync::Arc;
@@ -82,6 +83,89 @@ ferrolap_staging_gc_last_run_timestamp_seconds {last_run}
     )
 }
 
+/// 完整 S4 按表 GC 系列的 Prometheus 文本（存储设计 §7.4）。
+///
+/// 标签仅 `table_id`。无表时仍输出全部 `# TYPE`。这些系列描述 `Live(R)`
+/// 与已发布孤儿，不得与表头 gauge 或暂存 GC 系列混用。
+pub fn render_table_gc_metrics(
+    entries: &[(TableId, TableGcGauge)],
+    failure_only: &[(TableId, u64)],
+) -> String {
+    fn series(text: &mut String, name: &str, ty: &str) {
+        text.push_str("# TYPE ");
+        text.push_str(name);
+        text.push(' ');
+        text.push_str(ty);
+        text.push('\n');
+    }
+    fn samples(
+        text: &mut String,
+        name: &str,
+        entries: &[(TableId, TableGcGauge)],
+        value: impl Fn(&TableGcGauge) -> u64,
+    ) {
+        for (table, gauge) in entries {
+            text.push_str(name);
+            text.push_str("{table_id=\"");
+            text.push_str(&table.0.to_string());
+            text.push_str("\"} ");
+            text.push_str(&value(gauge).to_string());
+            text.push('\n');
+        }
+    }
+    fn counters(text: &mut String, name: &str, rows: &[(TableId, u64)]) {
+        for (table, value) in rows {
+            text.push_str(name);
+            text.push_str("{table_id=\"");
+            text.push_str(&table.0.to_string());
+            text.push_str("\"} ");
+            text.push_str(&value.to_string());
+            text.push('\n');
+        }
+    }
+    let mut text = String::new();
+    series(&mut text, "ferrolap_gc_retained_snapshots", "gauge");
+    samples(&mut text, "ferrolap_gc_retained_snapshots", entries, |g| {
+        g.retained_snapshots
+    });
+    series(&mut text, "ferrolap_gc_live_manifests", "gauge");
+    samples(&mut text, "ferrolap_gc_live_manifests", entries, |g| {
+        g.live_manifests
+    });
+    series(&mut text, "ferrolap_gc_live_files", "gauge");
+    samples(&mut text, "ferrolap_gc_live_files", entries, |g| {
+        g.live_files
+    });
+    series(&mut text, "ferrolap_gc_orphan_files", "gauge");
+    samples(&mut text, "ferrolap_gc_orphan_files", entries, |g| {
+        g.orphan_files
+    });
+    series(&mut text, "ferrolap_gc_orphan_bytes", "gauge");
+    samples(&mut text, "ferrolap_gc_orphan_bytes", entries, |g| {
+        g.orphan_bytes
+    });
+    series(
+        &mut text,
+        "ferrolap_gc_last_success_timestamp_seconds",
+        "gauge",
+    );
+    samples(
+        &mut text,
+        "ferrolap_gc_last_success_timestamp_seconds",
+        entries,
+        |g| g.last_success_timestamp_seconds,
+    );
+    series(&mut text, "ferrolap_gc_delete_failures_total", "counter");
+    let mut failures: Vec<(TableId, u64)> = entries
+        .iter()
+        .map(|(table, gauge)| (*table, gauge.delete_failures_total))
+        .collect();
+    failures.extend_from_slice(failure_only);
+    failures.sort_by_key(|(table, _)| table.0);
+    counters(&mut text, "ferrolap_gc_delete_failures_total", &failures);
+    text
+}
+
 /// 当前表头运维 gauge 的 Prometheus 文本（存储设计 §7.4）。
 ///
 /// 标签仅 `table_id`（`TableId` 的十进制 u64）。无表时仍输出 `# TYPE`。
@@ -105,13 +189,14 @@ pub fn render_table_head_metrics(entries: &[(TableId, TableHeadGauge)]) -> Strin
     text
 }
 
-/// [`METRICS_PATH`] 的完整文本：缓存、暂存 GC 与当前表头运维 gauge。
+/// [`METRICS_PATH`] 的完整文本：缓存、暂存 GC、当前表头运维 gauge 与 S4 按表系列。
 pub fn render_metrics(engine: &Engine) -> String {
     render_all(
         &engine.snapshot_cache(),
         &engine.metadata_cache(),
         &engine.staging_gc(),
         &engine.table_head_gauges(),
+        &engine.table_gc_metrics(),
     )
 }
 
@@ -120,11 +205,17 @@ fn render_all(
     metadata: &CountingMetadataCache,
     staging_gc: &StagingGcMetrics,
     table_head_gauges: &TableHeadGauges,
+    table_gc: &TableGcMetrics,
 ) -> String {
     let mut text = render_snapshot_cache_metrics(&snapshot.metrics());
     text.push_str(&render_metadata_cache_metrics(&metadata.metrics()));
     text.push_str(&render_staging_gc_metrics(&staging_gc.snapshot()));
     text.push_str(&render_table_head_metrics(&table_head_gauges.entries()));
+    let exported = table_gc.export();
+    text.push_str(&render_table_gc_metrics(
+        &exported.entries,
+        &exported.failure_only,
+    ));
     text
 }
 
@@ -134,6 +225,7 @@ struct MetricsState {
     metadata: Arc<CountingMetadataCache>,
     staging_gc: Arc<StagingGcMetrics>,
     table_head_gauges: Arc<TableHeadGauges>,
+    table_gc: Arc<TableGcMetrics>,
 }
 
 /// 带健康检查与缓存指标端点的路由。
@@ -147,6 +239,7 @@ pub fn health_router(engine: &Engine) -> Router {
             metadata: engine.metadata_cache(),
             staging_gc: engine.staging_gc(),
             table_head_gauges: engine.table_head_gauges(),
+            table_gc: engine.table_gc_metrics(),
         })
 }
 
@@ -160,6 +253,7 @@ async fn metrics(State(state): State<MetricsState>) -> String {
         &state.metadata,
         &state.staging_gc,
         &state.table_head_gauges,
+        &state.table_gc,
     )
 }
 
@@ -231,6 +325,13 @@ mod tests {
             "ferrolap_staging_gc_last_run_timestamp_seconds 0",
             "# TYPE ferrolap_table_files gauge",
             "# TYPE ferrolap_table_manifests gauge",
+            "# TYPE ferrolap_gc_retained_snapshots gauge",
+            "# TYPE ferrolap_gc_live_manifests gauge",
+            "# TYPE ferrolap_gc_live_files gauge",
+            "# TYPE ferrolap_gc_orphan_files gauge",
+            "# TYPE ferrolap_gc_orphan_bytes gauge",
+            "# TYPE ferrolap_gc_last_success_timestamp_seconds gauge",
+            "# TYPE ferrolap_gc_delete_failures_total counter",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}: {text}");
         }
@@ -315,5 +416,80 @@ mod tests {
         }
         assert!(!text.contains("TableId("), "{text}");
         assert!(!text.contains(r#"table=""#), "{text}");
+    }
+
+    #[test]
+    fn table_gc_metrics_use_decimal_table_id_and_stay_distinct_from_head_and_staging() {
+        let entries = vec![
+            (
+                TableId(1),
+                TableGcGauge {
+                    retained_snapshots: 2,
+                    live_manifests: 3,
+                    live_files: 4,
+                    orphan_files: 1,
+                    orphan_bytes: 8,
+                    last_success_timestamp_seconds: 1_700_000_000,
+                    delete_failures_total: 5,
+                },
+            ),
+            (
+                TableId(10),
+                TableGcGauge {
+                    retained_snapshots: 1,
+                    ..TableGcGauge::default()
+                },
+            ),
+        ];
+        let text = render_table_gc_metrics(&entries, &[]);
+        for line in [
+            r#"# TYPE ferrolap_gc_retained_snapshots gauge"#,
+            r#"# TYPE ferrolap_gc_live_manifests gauge"#,
+            r#"# TYPE ferrolap_gc_live_files gauge"#,
+            r#"# TYPE ferrolap_gc_orphan_files gauge"#,
+            r#"# TYPE ferrolap_gc_orphan_bytes gauge"#,
+            r#"# TYPE ferrolap_gc_last_success_timestamp_seconds gauge"#,
+            r#"# TYPE ferrolap_gc_delete_failures_total counter"#,
+            r#"ferrolap_gc_retained_snapshots{table_id="1"} 2"#,
+            r#"ferrolap_gc_retained_snapshots{table_id="10"} 1"#,
+            r#"ferrolap_gc_live_manifests{table_id="1"} 3"#,
+            r#"ferrolap_gc_live_files{table_id="1"} 4"#,
+            r#"ferrolap_gc_orphan_files{table_id="1"} 1"#,
+            r#"ferrolap_gc_orphan_bytes{table_id="1"} 8"#,
+            r#"ferrolap_gc_last_success_timestamp_seconds{table_id="1"} 1700000000"#,
+            r#"ferrolap_gc_delete_failures_total{table_id="1"} 5"#,
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text}");
+        }
+        assert!(!text.contains("ferrolap_table_files"), "{text}");
+        assert!(!text.contains("ferrolap_staging_gc"), "{text}");
+        assert!(!text.contains("TableId("), "{text}");
+        let empty = render_table_gc_metrics(&[], &[]);
+        assert!(
+            empty.contains("# TYPE ferrolap_gc_retained_snapshots gauge"),
+            "{empty}"
+        );
+        assert!(!empty.contains("table_id="), "{empty}");
+
+        let failures_only = render_table_gc_metrics(&[], &[(TableId(3), 2)]);
+        assert!(
+            failures_only
+                .lines()
+                .any(|line| line == r#"ferrolap_gc_delete_failures_total{table_id="3"} 2"#),
+            "{failures_only}"
+        );
+        for name in [
+            "ferrolap_gc_retained_snapshots",
+            "ferrolap_gc_live_manifests",
+            "ferrolap_gc_live_files",
+            "ferrolap_gc_orphan_files",
+            "ferrolap_gc_orphan_bytes",
+            "ferrolap_gc_last_success_timestamp_seconds",
+        ] {
+            assert!(
+                !failures_only.contains(&format!("{name}{{table_id=\"3\"}}")),
+                "首次仅有失败计数时不得导出零值 gauge {name}: {failures_only}"
+            );
+        }
     }
 }

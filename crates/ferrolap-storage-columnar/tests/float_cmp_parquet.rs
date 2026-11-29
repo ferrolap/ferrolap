@@ -252,6 +252,7 @@ impl Fixture {
             parquet_scan: Some(ParquetScan {
                 build: build_recording_parquet_exec,
             }),
+            snapshot_pins: None,
         };
         let (_, stream) = self
             .executor

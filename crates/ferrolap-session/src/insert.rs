@@ -125,6 +125,7 @@ impl EmbeddedSession<'_> {
                     format: engine.format.as_ref(),
                     objects: engine.objects.clone(),
                     parquet_scan: engine.parquet_scan,
+                    snapshot_pins: Some(std::sync::Arc::clone(&engine.snapshot_pins)),
                 },
                 &table,
                 &mut transaction.writer,

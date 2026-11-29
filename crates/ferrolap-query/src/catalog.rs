@@ -24,7 +24,7 @@ use ferrolap_catalog::{KeysType, Orientation, ReadOptions, StoredView, TableMeta
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
-    ResolvedSnapshot, ScanRequest, SnapshotSet, TableHandle, decode_table_head,
+    ResolvedSnapshot, ScanRequest, SnapshotPinGuard, SnapshotSet, TableHandle, decode_table_head,
 };
 use ferrolap_types::{LogicalType, align_batch_to_schema, field_with_logical_type};
 use futures::TryStreamExt;
@@ -118,8 +118,17 @@ pub(super) async fn bind_tables(
             .map_err(|error| {
                 Error::internal(format!("could not read table heads for SELECT: {error}"))
             })?;
+        // 先为所有表头登记 pin，再加载任何 Snapshot，缩小登记与加载之间的窗口。
+        let mut bound = Vec::new();
         for (((db, name), table), raw) in tables.into_iter().zip(heads) {
             let head = decode_table_head(&raw.ok_or_else(|| table_not_found(&db, &name))?)?;
+            let pin = source
+                .snapshot_pins
+                .as_ref()
+                .map(|registry| registry.pin(table.id, head.snapshot_path.clone()));
+            bound.push((db, name, table, head, pin));
+        }
+        for (db, name, table, head, pin) in bound {
             let handle = source.format.open(&table, source.objects.clone())?;
             let snapshot = handle.load_snapshot(&head).await?;
             snapshots.by_table.insert(table.id, snapshot.clone());
@@ -129,6 +138,7 @@ pub(super) async fn bind_tables(
                 handle,
                 snapshot,
                 source.parquet_scan,
+                pin,
             ));
             register_provider(&catalog, &db, name.clone(), provider.clone())?;
             schemas.insert((db, name), provider.schema());
@@ -331,6 +341,8 @@ struct SnapshotTable {
     handle: Arc<dyn TableHandle>,
     snapshot: Arc<ResolvedSnapshot>,
     parquet_scan: Option<ParquetScan>,
+    /// 查询结束、本表 provider 释放时注销固定的 Snapshot。
+    _pin: Option<SnapshotPinGuard>,
 }
 
 impl SnapshotTable {
@@ -339,6 +351,7 @@ impl SnapshotTable {
         handle: Arc<dyn TableHandle>,
         snapshot: Arc<ResolvedSnapshot>,
         parquet_scan: Option<ParquetScan>,
+        pin: Option<SnapshotPinGuard>,
     ) -> Self {
         Self {
             schema: table_schema(table),
@@ -351,6 +364,7 @@ impl SnapshotTable {
             handle,
             snapshot,
             parquet_scan,
+            _pin: pin,
         }
     }
 }

@@ -1,6 +1,6 @@
-//! 存储侧 `/metrics` 状态：暂存 GC 累计计数与当前表头运维 gauge。
+//! 存储侧 `/metrics` 状态：暂存 GC 累计计数、当前表头运维 gauge 与 S4 按表系列。
 //!
-//! 契约见存储设计 r3.19 §5.7、§7.4。本模块只保存已发布状态，刮取时不得
+//! 契约见存储设计 r3.21 §5.7、§7.4。本模块只保存已发布状态，刮取时不得
 //! 再加载 Snapshot。
 
 use std::collections::BTreeMap;
@@ -198,6 +198,158 @@ fn unix_seconds(now: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
+/// 一张表最近一次成功完成的 S4 按表 GC 读数。
+///
+/// 口径见存储设计 §7.4：`Live(R)` 与已发布孤儿，不含 `#`+数字暂存，也不得
+/// 用当前表头的 `ferrolap_table_files` / `ferrolap_table_manifests` 冒充。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableGcGauge {
+    /// 保留集合 R 的 Snapshot 数。
+    pub retained_snapshots: u64,
+    /// `Live(R)` 中的 Manifest 数。
+    pub live_manifests: u64,
+    /// `Live(R)` 中的数据文件数（含删除向量路径，阶段 0 通常没有）。
+    pub live_files: u64,
+    /// 已发布、不在 `Live(R)`、超过宽限期、本轮结束后仍在的对象数。不含 `#`+数字暂存。
+    pub orphan_files: u64,
+    /// 与 `orphan_files` 同口径的字节数。
+    pub orphan_bytes: u64,
+    /// 最近一次该表 GC 成功完成收集的 Unix 秒。
+    pub last_success_timestamp_seconds: u64,
+    /// 该表累计删除失败次数。
+    pub delete_failures_total: u64,
+}
+
+/// `/metrics` 一次刮取所需的按表 GC 样本。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableGcExport {
+    /// 已有完整收集结果的 gauge。
+    pub entries: Vec<(TableId, TableGcGauge)>,
+    /// 尚无完整收集结果、仅有删除失败计数的表。
+    pub failure_only: Vec<(TableId, u64)>,
+}
+
+/// 按 `table_id` 保存的完整 S4 GC 系列。
+///
+/// 只在按表 GC 完成或 DROP 时维护，刮取时只读本表，禁止加载 Snapshot。
+/// `TableId` 不复用：撤掉样本后拒绝同一 `table_id` 再被写回。
+#[derive(Debug, Default)]
+pub struct TableGcMetrics {
+    inner: Mutex<BTreeMap<TableId, TableGcEntry>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableGcEntry {
+    Live(TableGcGauge),
+    /// 尚无完整收集结果，只累计删除失败。
+    FailuresOnly {
+        delete_failures_total: u64,
+    },
+    Dropped,
+}
+
+impl TableGcMetrics {
+    /// 空表，没有任何样本。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 写入该表本轮结束后的 gauge，并累加删除失败次数。
+    ///
+    /// `gauge.delete_failures_total` 为本轮失败增量。仅当本轮删除全部成功时
+    /// 才刷新 `last_success`；已 DROP 的 `table_id` 不会被写回。
+    pub fn record_success(&self, table: TableId, mut gauge: TableGcGauge, now: SystemTime) {
+        let mut inner = self.lock();
+        if matches!(inner.get(&table), Some(TableGcEntry::Dropped)) {
+            return;
+        }
+        let (previous_failures, previous_success) = match inner.get(&table) {
+            Some(TableGcEntry::Live(previous)) => (
+                previous.delete_failures_total,
+                previous.last_success_timestamp_seconds,
+            ),
+            Some(TableGcEntry::FailuresOnly {
+                delete_failures_total,
+            }) => (*delete_failures_total, 0),
+            _ => (0, 0),
+        };
+        let round_failures = gauge.delete_failures_total;
+        gauge.delete_failures_total = previous_failures.saturating_add(round_failures);
+        if round_failures == 0 {
+            gauge.last_success_timestamp_seconds = unix_seconds(now);
+        } else {
+            gauge.last_success_timestamp_seconds = previous_success;
+        }
+        inner.insert(table, TableGcEntry::Live(gauge));
+    }
+
+    /// 仅累加删除失败（本轮被跳过、不更新其它 gauge 与上次成功时间）。
+    pub fn record_delete_failures(&self, table: TableId, failures: u64) {
+        if failures == 0 {
+            return;
+        }
+        let mut inner = self.lock();
+        match inner.get_mut(&table) {
+            Some(TableGcEntry::Dropped) => {}
+            Some(TableGcEntry::Live(gauge)) => {
+                gauge.delete_failures_total = gauge.delete_failures_total.saturating_add(failures);
+            }
+            Some(TableGcEntry::FailuresOnly {
+                delete_failures_total,
+            }) => {
+                *delete_failures_total = delete_failures_total.saturating_add(failures);
+            }
+            None => {
+                // 尚无完整样本时只记下失败次数，不导出零值 gauge。
+                inner.insert(
+                    table,
+                    TableGcEntry::FailuresOnly {
+                        delete_failures_total: failures,
+                    },
+                );
+            }
+        }
+    }
+
+    /// DROP 提交后撤掉该 `table_id` 的样本，并拒绝后续写回。
+    pub fn remove(&self, table: TableId) {
+        self.lock().insert(table, TableGcEntry::Dropped);
+    }
+
+    /// 一次加锁取得完整 gauge 与仅失败计数，避免刮取中途状态切换漏掉计数。
+    pub fn export(&self) -> TableGcExport {
+        let mut entries = Vec::new();
+        let mut failure_only = Vec::new();
+        for (&id, entry) in self.lock().iter() {
+            match entry {
+                TableGcEntry::Live(gauge) => entries.push((id, *gauge)),
+                TableGcEntry::FailuresOnly {
+                    delete_failures_total,
+                } => failure_only.push((id, *delete_failures_total)),
+                TableGcEntry::Dropped => {}
+            }
+        }
+        TableGcExport {
+            entries,
+            failure_only,
+        }
+    }
+
+    /// 按 `table_id` 升序返回已有完整收集结果的 gauge。
+    pub fn entries(&self) -> Vec<(TableId, TableGcGauge)> {
+        self.export().entries
+    }
+
+    /// 尚无完整收集结果、仅有删除失败计数的表，按 `table_id` 升序。
+    pub fn failure_only_totals(&self) -> Vec<(TableId, u64)> {
+        self.export().failure_only
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<TableId, TableGcEntry>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +435,101 @@ mod tests {
         assert_eq!(leftover[0].0, TableId(2));
         gauges.remove(TableId(2));
         assert!(gauges.entries().is_empty());
+    }
+
+    #[test]
+    fn table_gc_metrics_record_and_drop_remove() {
+        let metrics = TableGcMetrics::new();
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        metrics.record_success(
+            TableId(2),
+            TableGcGauge {
+                retained_snapshots: 3,
+                live_manifests: 2,
+                live_files: 5,
+                orphan_files: 1,
+                orphan_bytes: 10,
+                last_success_timestamp_seconds: 0,
+                delete_failures_total: 0,
+            },
+            now,
+        );
+        metrics.record_success(
+            TableId(1),
+            TableGcGauge {
+                retained_snapshots: 1,
+                live_manifests: 1,
+                live_files: 1,
+                ..TableGcGauge::default()
+            },
+            now,
+        );
+        let entries = metrics.entries();
+        assert_eq!(entries[0].0, TableId(1));
+        assert_eq!(entries[1].1.retained_snapshots, 3);
+        assert_eq!(entries[1].1.delete_failures_total, 0);
+        assert_eq!(entries[1].1.last_success_timestamp_seconds, 1_700_000_000);
+        metrics.record_success(
+            TableId(2),
+            TableGcGauge {
+                retained_snapshots: 2,
+                live_manifests: 1,
+                live_files: 2,
+                delete_failures_total: 1,
+                ..TableGcGauge::default()
+            },
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100),
+        );
+        let second = &metrics.entries()[1].1;
+        assert_eq!(second.retained_snapshots, 2);
+        assert_eq!(second.delete_failures_total, 1);
+        assert_eq!(
+            second.last_success_timestamp_seconds, 1_700_000_000,
+            "删除未完成时不得刷新 last_success"
+        );
+        metrics.remove(TableId(1));
+        metrics.record_success(
+            TableId(1),
+            TableGcGauge {
+                retained_snapshots: 9,
+                ..TableGcGauge::default()
+            },
+            now,
+        );
+        let leftover = metrics.entries();
+        assert_eq!(leftover.len(), 1);
+        assert_eq!(leftover[0].0, TableId(2));
+
+        let fresh = TableGcMetrics::new();
+        fresh.record_delete_failures(TableId(3), 2);
+        assert!(
+            fresh.entries().is_empty(),
+            "首次仅记录失败时不得导出零值 gauge"
+        );
+        assert_eq!(fresh.failure_only_totals(), vec![(TableId(3), 2)]);
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fresh.record_success(
+            TableId(3),
+            TableGcGauge {
+                retained_snapshots: 1,
+                delete_failures_total: 0,
+                ..TableGcGauge::default()
+            },
+            now,
+        );
+        let exported = fresh.export();
+        assert!(exported.failure_only.is_empty());
+        assert_eq!(exported.entries.len(), 1);
+        let entries = exported.entries;
+        assert_eq!(entries[0].0, TableId(3));
+        assert_eq!(entries[0].1.delete_failures_total, 2);
+        assert_eq!(entries[0].1.retained_snapshots, 1);
+        fresh.remove(TableId(3));
+        fresh.record_delete_failures(TableId(3), 1);
+        assert!(fresh.entries().is_empty());
+        assert!(
+            fresh.failure_only_totals().is_empty(),
+            "已 DROP 的 table_id 不得再写回失败次数"
+        );
     }
 }
