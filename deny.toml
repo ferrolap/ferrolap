@@ -5,12 +5,12 @@
 [advisories]
 version = 2
 yanked = "warn"
-# Transitive through pinned arrow 59.3.x (59.3.3 since 2026-11-26) / datafusion 55.2.0. Each advisory is
+# Transitive through pinned arrow 59.3.x (59.3.3 since 2026-11-26) / datafusion 55.3.0 (55.2.0 before 2026-11-30). Each advisory is
 # "unmaintained", and the advisory says there is no safe upgrade.
 # Remove these ignores once DataFusion/Arrow drop chrono, and recheck object_store for humantime.
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is pulled in by Arrow, Parquet, object_store, and DataFusion; no safe upgrade" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is pulled in by arrow-array 59.3.2 and datafusion-functions 55.2.0; no safe upgrade" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is pulled in by arrow-array 59.3.2 and datafusion-functions 55.3.x; no safe upgrade" },
     { id = "RUSTSEC-2026-0542", reason = "humantime is pulled in by object_store 0.13.2; no safe upgrade" },
 ]
 
