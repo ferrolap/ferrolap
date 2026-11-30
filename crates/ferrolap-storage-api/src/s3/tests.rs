@@ -1340,17 +1340,91 @@ async fn create_read_back_shares_the_put_time_budget() {
     assert_eq!(fake.count("GET"), 1);
 }
 
+/// 按连接顺序逐个返回预先写好的原始 HTTP 响应，每个连接只答一次后关闭。
+/// 用于在响应头之后制造响应体断流（替身无法做到）。不校验签名。
+async fn scripted_server(responses: Vec<&'static str>) -> (String, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        for response in responses {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            // 读完请求头与声明长度的请求体。
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head_end, body_len) = loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break (buf.len(), 0);
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    break (pos + 4, len);
+                }
+            };
+            while buf.len() < head_end + body_len {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let request_line = String::from_utf8_lossy(&buf)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split(' ')
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            log.lock().unwrap().push(request_line);
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (endpoint, seen)
+}
+
+fn scripted_store(endpoint: &str) -> S3Store {
+    S3Store::with_policy(
+        &S3Settings {
+            endpoint: endpoint.to_owned(),
+            bucket: BUCKET.to_owned(),
+            prefix: String::new(),
+            region: "us-east-1".to_owned(),
+            allow_http: false,
+        },
+        Credentials::new(ACCESS, SECRET),
+        fast_policy(),
+    )
+    .unwrap()
+}
+
+/// 响应头之后、错误体读到一半连接关闭。
+const BROKEN_408: &str =
+    "HTTP/1.1 408 Request Timeout\r\nContent-Length: 200\r\nConnection: close\r\n\r\n<Error>";
+const BROKEN_403: &str =
+    "HTTP/1.1 403 Forbidden\r\nContent-Length: 200\r\nConnection: close\r\n\r\n<Error>";
+const PLAIN_412: &str =
+    "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const PAYLOAD_200: &str =
+    "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload";
+
 #[tokio::test]
-async fn broken_error_body_counts_as_unknown_outcome() {
-    let fake = FakeS3::start().await;
-    let store = fake.store("");
-    fake.raw_put("c", b"payload");
-    // 408 的错误体只写了一半连接就断开：结果不明，重试得到 412 后必须回读。
-    fake.inject(
-        "PUT",
-        "c",
-        Fault::Custom(408, vec![("content-length", "200".into())], "<Error>"),
-    );
+async fn broken_error_body_on_a_retryable_status_counts_as_unknown_outcome() {
+    // 408 的错误体断流：结果不明，重试得到 412 后必须回读，同字节即成功。
+    let (endpoint, seen) = scripted_server(vec![BROKEN_408, PLAIN_412, PAYLOAD_200]).await;
+    let store = scripted_store(&endpoint);
     store
         .put_opts(
             &Path::from("c"),
@@ -1359,8 +1433,58 @@ async fn broken_error_body_counts_as_unknown_outcome() {
         )
         .await
         .unwrap();
-    assert_eq!(fake.count("PUT"), 2);
-    assert_eq!(fake.count("GET"), 1);
+    assert_eq!(*seen.lock().unwrap(), vec!["PUT", "PUT", "GET"]);
+}
+
+#[tokio::test]
+async fn broken_error_body_on_a_terminal_status_stays_terminal() {
+    // 403 的错误体断流：仍是明确的拒绝，不重试、不回读。
+    let (endpoint, seen) = scripted_server(vec![BROKEN_403, PLAIN_412, PAYLOAD_200]).await;
+    let store = scripted_store(&endpoint);
+    let err = store
+        .put_opts(
+            &Path::from("c"),
+            PutPayload::from_static(b"payload"),
+            create(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, object_store::Error::PermissionDenied { .. }),
+        "{err}"
+    );
+    assert_eq!(*seen.lock().unwrap(), vec!["PUT"]);
+}
+
+#[tokio::test]
+async fn listed_keys_are_not_echoed_in_errors() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("p");
+    for page in [
+        "<ListBucketResult><IsTruncated>false</IsTruncated>\
+         <Contents><Key>q/AKIDTEST</Key><Size>1</Size></Contents></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>false</IsTruncated>\
+         <Contents><Key>p/a//AKIDTEST</Key><Size>1</Size></Contents></ListBucketResult>",
+    ] {
+        fake.inject("GET", "", Fault::Custom(200, vec![], page));
+        let result: object_store::Result<Vec<_>> = store.list(None).try_collect().await;
+        let err = result.unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains(ACCESS), "{text}");
+    }
+    fake.inject(
+        "GET",
+        "",
+        Fault::Custom(
+            200,
+            vec![],
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <CommonPrefixes><Prefix>q/AKIDTEST/</Prefix></CommonPrefixes></ListBucketResult>",
+        ),
+    );
+    let err = store.list_with_delimiter(None).await.unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains(ACCESS), "{text}");
 }
 
 #[tokio::test]

@@ -257,9 +257,10 @@ impl Inner {
         } else {
             key.strip_prefix(&self.prefix)
                 .and_then(|k| k.strip_prefix('/'))
-                .ok_or_else(|| generic(format!("listed key {key:?} is outside the store prefix")))?
+                .ok_or_else(|| generic("S3 listed a key outside the store prefix"))?
         };
-        Path::parse(rel).map_err(Into::into)
+        // 远端返回的 key 不写进错误（可能被注入任意文本）。
+        Path::parse(rel).map_err(|_| generic("S3 listed a key that is not a valid path"))
     }
 
     async fn send(&self, req: &S3Request) -> object_store::Result<Reply> {
@@ -537,7 +538,11 @@ impl Inner {
         let ReplyBody::Unread(body) = reply.body else {
             return Err(generic("S3 read-back body already consumed"));
         };
-        let body_deadline = (std::time::Instant::now() + self.timeout()).min(deadline);
+        // 响应体与响应头共用产生它的那次尝试的截止时间（已不晚于总截止时间）。
+        let body_deadline = reply.deadline.min(deadline);
+        if std::time::Instant::now() >= body_deadline {
+            return Err(generic("S3 read-back GET exceeded its time limit"));
+        }
         // 上限比期望多 1 字节：超出即说明对象更长。
         match client::read_limited(body, expected.len() + 1, body_deadline).await {
             Ok(bytes) => Ok(bytes == *expected),

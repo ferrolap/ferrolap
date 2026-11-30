@@ -152,6 +152,8 @@ pub(crate) struct Reply {
     pub prior_unknown: bool,
     /// 错误响应体读取失败的原因（状态码仍有效）。
     pub body_error: Option<String>,
+    /// 产生该响应的那次尝试的截止时间；调用方继续读取未读的响应体时须遵守。
+    pub deadline: Instant,
 }
 
 impl Reply {
@@ -439,6 +441,7 @@ impl S3Client {
                         body,
                         prior_unknown,
                         body_error,
+                        deadline: attempt_deadline,
                     };
                     if status.is_success() || status.is_redirection() {
                         if !req.read_body {
@@ -467,14 +470,17 @@ impl S3Client {
                             .map(|e| e.code)
                             .unwrap_or_default();
                         let conflict = status == StatusCode::CONFLICT;
-                        // 412 与 409 先判定，错误码与读体结果都不能绕过。
+                        // 412 与 409 先判定，错误码不能绕过；其余 4xx 已有明确结果，
+                        // 错误体断流不改变它们的终止语义。
                         let retryable = match status.as_u16() {
                             412 => false,
                             409 => req.retry_conflict,
                             408 | 429 | 500 | 502 | 503 | 504 => true,
-                            _ => body_broken || code == "SlowDown" || code == "InternalError",
+                            _ => code == "SlowDown" || code == "InternalError",
                         };
-                        let unknown = status.is_server_error() || conflict || body_broken;
+                        // 本来就可重试的响应若错误体断流，按结果不明累计。
+                        let unknown =
+                            status.is_server_error() || conflict || (body_broken && retryable);
                         (
                             retryable,
                             unknown,
