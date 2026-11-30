@@ -101,6 +101,13 @@ impl ColumnarCommitter {
             .with_max_files(max_files);
         Self { inner, state }
     }
+
+    /// 设置表头 CAS 冲突重试次数（`storage.commit_max_retries`，存储设计
+    /// §5.5）：不含首次尝试，总尝试次数为 `max_retries + 1`；默认 10。
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.inner = self.inner.with_max_retries(max_retries);
+        self
+    }
 }
 
 #[async_trait]

@@ -146,6 +146,13 @@ pub struct StorageConfig {
     /// `StorageConfig`。
     #[serde(default = "default_snapshot_retention")]
     pub snapshot_retention: String,
+    /// 表头 CAS 冲突重试次数（存储设计 §5.5）。
+    ///
+    /// 不含首次尝试，总尝试次数为 n + 1；默认 10，合法范围 0..=100，越界时
+    /// [`Config::validate`] 返回 InvalidArgument。用尽时提交返回可重试的
+    /// `Conflict`（MySQL 1105 / HY000）。
+    #[serde(default = "default_commit_max_retries")]
+    pub commit_max_retries: u32,
     /// Metadata caches (`[storage.cache]`, storage design §7).
     #[serde(default)]
     pub cache: StorageCacheConfig,
@@ -422,6 +429,15 @@ fn default_skew() -> String {
     "5m".to_owned()
 }
 
+/// `storage.commit_max_retries` 的默认值。
+pub const DEFAULT_COMMIT_MAX_RETRIES: u32 = 10;
+/// `storage.commit_max_retries` 的上限（含）。
+pub const COMMIT_MAX_RETRIES_LIMIT: u32 = 100;
+
+fn default_commit_max_retries() -> u32 {
+    DEFAULT_COMMIT_MAX_RETRIES
+}
+
 fn default_snapshot_retention() -> String {
     "24h".to_owned()
 }
@@ -473,6 +489,7 @@ impl Default for StorageConfig {
             txn_timeout: default_txn_timeout(),
             gc_clock_skew_margin: default_skew(),
             snapshot_retention: default_snapshot_retention(),
+            commit_max_retries: default_commit_max_retries(),
             cache: StorageCacheConfig::default(),
             compaction: StorageCompactionConfig::default(),
         }
@@ -548,6 +565,12 @@ impl Config {
         }
         self.storage.cache.metadata_cache_bytes()?;
         self.storage.compaction.validate()?;
+        if self.storage.commit_max_retries > COMMIT_MAX_RETRIES_LIMIT {
+            return Err(Error::invalid_argument(format!(
+                "storage.commit_max_retries must be between 0 and {COMMIT_MAX_RETRIES_LIMIT}, got {}",
+                self.storage.commit_max_retries
+            )));
+        }
         if self.storage.cache.snapshot_cache_entries == 0 {
             return Err(Error::invalid_argument(
                 "storage.cache.snapshot_cache_entries must be positive",
@@ -687,6 +710,40 @@ mod tests {
         let err = cfg.validate().unwrap_err();
         assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
         assert!(err.message().contains("duplicate username \"root\""));
+    }
+
+    #[test]
+    fn commit_max_retries_defaults_to_ten_and_accepts_zero_through_hundred() {
+        assert_eq!(config().storage.commit_max_retries, 10);
+        let cfg = Config::load_str("[storage]\n").unwrap();
+        assert_eq!(cfg.storage.commit_max_retries, DEFAULT_COMMIT_MAX_RETRIES);
+        for value in [0, 3, COMMIT_MAX_RETRIES_LIMIT] {
+            let cfg =
+                Config::load_str(&format!("[storage]\ncommit_max_retries = {value}\n")).unwrap();
+            assert_eq!(cfg.storage.commit_max_retries, value);
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn commit_max_retries_out_of_range_is_rejected() {
+        let cfg = Config::load_str("[storage]\ncommit_max_retries = 101\n").unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(
+            err.message().contains("storage.commit_max_retries"),
+            "{err}"
+        );
+
+        for raw in ["-1", "\"10\"", "4294967296"] {
+            let err =
+                Config::load_str(&format!("[storage]\ncommit_max_retries = {raw}\n")).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &crate::ErrorKind::InvalidArgument,
+                "{raw}: {err}"
+            );
+        }
     }
 
     #[test]

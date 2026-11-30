@@ -93,13 +93,15 @@ impl CommitHooks for () {}
 /// the process when the batch applies.
 ///
 /// Head CAS conflicts in the same data epoch can retry against the latest
-/// snapshot, up to ten retries. An epoch change ends the commit with a
+/// snapshot, up to `storage.commit_max_retries` retries (ten by default; the
+/// first attempt is not counted, so at most n + 1 attempts). An epoch change ends the commit with a
 /// nonretryable conflict. A failed extra precondition is returned to the caller.
 pub struct MemCommitter<S: MetaStore + ?Sized = dyn MetaStore> {
     meta: Arc<S>,
     store: Arc<dyn ObjectStore>,
     hooks: Arc<dyn CommitHooks>,
     max_files: u32,
+    max_retries: u32,
     table_head_gauges: Arc<Mutex<Option<Arc<TableHeadGauges>>>>,
 }
 
@@ -110,6 +112,7 @@ impl<S: MetaStore + ?Sized> Clone for MemCommitter<S> {
             store: self.store.clone(),
             hooks: self.hooks.clone(),
             max_files: self.max_files,
+            max_retries: self.max_retries,
             table_head_gauges: self.table_head_gauges.clone(),
         }
     }
@@ -124,6 +127,7 @@ impl MemCommitter {
             store,
             hooks: Arc::new(()),
             max_files: MAX_FILES,
+            max_retries: MAX_RETRIES,
             table_head_gauges: Arc::new(Mutex::new(None)),
         }
     }
@@ -138,6 +142,16 @@ impl MemCommitter {
     /// §6.3, step 3). The default is 10,000.
     pub fn with_max_files(mut self, max_files: u32) -> Self {
         self.max_files = max_files;
+        self
+    }
+
+    /// Set `storage.commit_max_retries` (storage design §5.5): table-head CAS
+    /// retries after the first attempt, so a commit makes at most
+    /// `max_retries + 1` attempts. The default is 10; `Config::validate`
+    /// rejects values above 100. When the retries
+    /// are used up the commit returns a retryable `Conflict`.
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
         self
     }
 
@@ -331,6 +345,7 @@ impl MemCommitter<MemMetaStore> {
             store,
             hooks: Arc::new(()),
             max_files: MAX_FILES,
+            max_retries: MAX_RETRIES,
             table_head_gauges: Arc::new(Mutex::new(None)),
         }
     }
@@ -398,7 +413,7 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
         let extras = extra_ops(extras, self.meta.limits().max_batch_ops)?;
         let start = Instant::now();
         let key = table_head_key(table);
-        for retries in 0..=MAX_RETRIES {
+        for retries in 0..=self.max_retries {
             let (raw, head) = read_head(self.meta.as_ref(), table).await?;
             let expect = table_head_expect_from_get(key.clone(), Some(raw));
             match self.hooks.after_head_read(table, &head).await? {
@@ -566,7 +581,7 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                         actual,
                     });
                 }
-                BatchOutcome::Conflict { actual, .. } if retries == MAX_RETRIES => {
+                BatchOutcome::Conflict { actual, .. } if retries == self.max_retries => {
                     let raw = actual.ok_or_else(|| missing_head(table))?;
                     if decode_table_head(&raw)?.data_epoch != pending.expected_data_epoch {
                         return Err(Error::conflict("data_epoch changed since writer bind"));
