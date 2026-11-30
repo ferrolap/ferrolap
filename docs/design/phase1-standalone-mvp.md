@@ -258,7 +258,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `b93485d2`（基于 `de6178b2`，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
 | `tokio` | 1.54.1 | 异步运行时 | |
 | `axum` | 0.8.9 | HTTP | MIT |
-| `redb` | 4.6.0（2026-11-30 由 4.5.0 升补丁版，修复损坏库可能被误开为空库的问题） | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
+| `redb` | 4.6.0（2026-11-30 由 4.5.0 升级，修复损坏库可能被误开为空库的问题） | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
 | `serde` / `toml` / `clap` / `tracing` / `thiserror` | 1.0.229 / 1.2.1 / 4.6.7 / 0.1.44 / 2.0.21 | 基础设施 | |
 | `uuid` | 1.29.2（`v7`） | 文件名（按时间有序、全局唯一） | |
 | `sqllogictest` | 0.29.1 | SQL 回归 | |
