@@ -1043,7 +1043,10 @@ fn sample_attributes() -> Attributes {
     let mut attributes = Attributes::new();
     attributes.insert(Attribute::ContentType, "text/plain".into());
     attributes.insert(Attribute::CacheControl, "no-cache".into());
-    attributes.insert(Attribute::ContentDisposition, "inline".into());
+    attributes.insert(
+        Attribute::ContentDisposition,
+        "inline;  filename=\"a  b.txt\"".into(),
+    );
     attributes.insert(Attribute::Metadata("origin".into()), "ferrolap".into());
     attributes
 }
@@ -1140,6 +1143,20 @@ async fn server_error_text_is_not_echoed() {
     let err = store.get(&Path::from("k")).await.unwrap_err();
     let text = format!("{err} {err:?}");
     assert!(!text.contains(ACCESS), "{text}");
+    // 纯字母数字的访问密钥 ID 或十六进制签名单独出现在 <Code> 里也不回显。
+    for code in [
+        "<Error><Code>AKIDTEST</Code></Error>",
+        "<Error><Code>f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41</Code></Error>",
+    ] {
+        fake.inject("GET", "k", Fault::Custom(400, vec![], code));
+        let err = store.get(&Path::from("k")).await.unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(
+            !text.contains(ACCESS) && !text.contains("f0e8bdb8"),
+            "{text}"
+        );
+        assert!(text.contains("unrecognized error code"), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -1213,9 +1230,9 @@ async fn copy_requires_a_copy_result_body() {
     let store = fake.store("");
     fake.raw_put("src", b"s");
     for body in [
-        "<Error><Code>InternalError</Code><Message>x</Message></Error>",
         "",
         "<Other/>",
+        "<Error><Code>AccessDenied</Code><Message>x</Message></Error>",
     ] {
         fake.inject("PUT", "dst", Fault::Custom(200, vec![], body));
         let err = store
@@ -1224,10 +1241,33 @@ async fn copy_requires_a_copy_result_body() {
             .unwrap_err();
         assert!(matches!(err, object_store::Error::Generic { .. }), "{err}");
     }
+    // 200 内嵌的 SlowDown / InternalError 走同一重试：一次之后成功。
+    fake.clear_log();
+    fake.inject(
+        "PUT",
+        "dst",
+        Fault::Custom(200, vec![], "<Error><Code>InternalError</Code></Error>"),
+    );
     store
         .copy(&Path::from("src"), &Path::from("dst"))
         .await
         .unwrap();
+    assert_eq!(fake.count("PUT"), 2);
+    // 重试用尽仍是内嵌错误：失败。
+    fake.clear_log();
+    for _ in 0..=fast_policy().max_retries {
+        fake.inject(
+            "PUT",
+            "dst",
+            Fault::Custom(200, vec![], "<Error><Code>SlowDown</Code></Error>"),
+        );
+    }
+    let err = store
+        .copy(&Path::from("src"), &Path::from("dst"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("SlowDown"), "{err}");
+    assert_eq!(fake.count("PUT"), fast_policy().max_retries as usize + 1);
 }
 
 #[tokio::test]
@@ -1272,6 +1312,103 @@ async fn create_read_back_rejects_partial_responses() {
 }
 
 #[tokio::test]
+async fn create_read_back_shares_the_put_time_budget() {
+    let fake = FakeS3::start().await;
+    let store = fake.store_with_policy(
+        "",
+        RetryPolicy {
+            max_elapsed: Duration::from_millis(700),
+            request_timeout: Duration::from_secs(5),
+            ..fast_policy()
+        },
+    );
+    fake.raw_put("c", b"payload");
+    fake.inject("PUT", "c", Fault::Status(503, "SlowDown"));
+    fake.inject("GET", "c", Fault::Delay(Duration::from_secs(3)));
+    let start = std::time::Instant::now();
+    let err = store
+        .put_opts(
+            &Path::from("c"),
+            PutPayload::from_static(b"payload"),
+            create(),
+        )
+        .await
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(matches!(err, object_store::Error::Generic { .. }), "{err}");
+    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+    assert_eq!(fake.count("GET"), 1);
+}
+
+#[tokio::test]
+async fn broken_error_body_counts_as_unknown_outcome() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    fake.raw_put("c", b"payload");
+    // 408 的错误体只写了一半连接就断开：结果不明，重试得到 412 后必须回读。
+    fake.inject(
+        "PUT",
+        "c",
+        Fault::Custom(408, vec![("content-length", "200".into())], "<Error>"),
+    );
+    store
+        .put_opts(
+            &Path::from("c"),
+            PutPayload::from_static(b"payload"),
+            create(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fake.count("PUT"), 2);
+    assert_eq!(fake.count("GET"), 1);
+}
+
+#[tokio::test]
+async fn header_values_are_sent_verbatim_and_metadata_keys_must_not_collide() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let mut attributes = Attributes::new();
+    let disposition = "attachment;  filename=\"a  b.txt\"";
+    attributes.insert(Attribute::ContentDisposition, disposition.into());
+    store
+        .put_opts(
+            &Path::from("v"),
+            PutPayload::from_static(b"v"),
+            PutOptions {
+                attributes,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let got = store.get(&Path::from("v")).await.unwrap();
+    assert_eq!(
+        got.attributes
+            .get(&Attribute::ContentDisposition)
+            .map(|v| v.as_ref()),
+        Some(disposition)
+    );
+
+    fake.clear_log();
+    let mut colliding = Attributes::new();
+    colliding.insert(Attribute::Metadata("Foo".into()), "1".into());
+    colliding.insert(Attribute::Metadata("foo".into()), "2".into());
+    let err = store
+        .put_opts(
+            &Path::from("w"),
+            PutPayload::from_static(b"w"),
+            PutOptions {
+                attributes: colliding,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, object_store::Error::Generic { .. }), "{err}");
+    assert!(fake.log().is_empty());
+}
+
+#[tokio::test]
 async fn list_rejects_a_repeated_continuation_token() {
     let fake = FakeS3::start().await;
     let store = fake.store("");
@@ -1284,6 +1421,14 @@ async fn list_rejects_a_repeated_continuation_token() {
     fake.inject("GET", "", Fault::Custom(200, vec![], PAGE));
     fake.inject("GET", "", Fault::Custom(200, vec![], PAGE));
     assert!(store.list_with_delimiter(None).await.is_err());
+    // 交替重复（t → u → t）同样报错。
+    const PAGE_U: &str = "<ListBucketResult><IsTruncated>true</IsTruncated>\
+        <NextContinuationToken>u</NextContinuationToken></ListBucketResult>";
+    for page in [PAGE, PAGE_U, PAGE] {
+        fake.inject("GET", "", Fault::Custom(200, vec![], page));
+    }
+    let result: object_store::Result<Vec<_>> = store.list(None).try_collect().await;
+    assert!(result.is_err());
 }
 
 #[tokio::test]

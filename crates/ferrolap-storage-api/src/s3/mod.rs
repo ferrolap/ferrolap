@@ -266,6 +266,17 @@ impl Inner {
         self.client.send(req).await.map_err(transport)
     }
 
+    async fn send_until(
+        &self,
+        req: &S3Request,
+        deadline: std::time::Instant,
+    ) -> object_store::Result<Reply> {
+        self.client
+            .send_until(req, deadline)
+            .await
+            .map_err(transport)
+    }
+
     fn timeout(&self) -> std::time::Duration {
         self.client.policy.request_timeout
     }
@@ -288,9 +299,9 @@ fn status_error(reply: &Reply, path: &str) -> object_store::Error {
     let status = reply.status;
     let body = reply.error_body();
     let mut detail = format!("S3 {status}");
-    if let Some(code) = client::safe_code(&body.code) {
+    if !body.code.is_empty() {
         detail.push(' ');
-        detail.push_str(code);
+        detail.push_str(client::known_code(&body.code));
     }
     if reply.body_error.is_some() {
         detail.push_str(" (error body unreadable)");
@@ -394,6 +405,7 @@ pub(crate) fn apply_attributes(
     mut req: S3Request,
     attributes: &Attributes,
 ) -> object_store::Result<S3Request> {
+    let mut seen = std::collections::HashSet::new();
     for (attribute, value) in attributes {
         let Some(name) = attribute_header(attribute) else {
             return Err(object_store::Error::NotImplemented {
@@ -401,6 +413,12 @@ pub(crate) fn apply_attributes(
                 implementer: STORE.to_owned(),
             });
         };
+        // 大小写不同的元数据键会映射到同一个 HTTP 头：拒绝，避免静默覆盖。
+        if !seen.insert(name.clone()) {
+            return Err(generic(format!(
+                "attributes map to the same S3 header {name}"
+            )));
+        }
         req = req.header(&name, value.as_ref());
     }
     Ok(req)
@@ -488,9 +506,18 @@ impl Inner {
     /// 判断已有对象是否与 `expected` 字节完全相同（Create 陷阱比较用）。
     /// 只接受完整 200 响应：声明长度须等于 `expected`，在截止时间前以正常
     /// EOF 读完，读到的字节数与内容都相同才返回 `true`。
-    async fn same_bytes(&self, location: &Path, expected: &Bytes) -> object_store::Result<bool> {
+    /// 回读与触发它的 PUT 共用同一个总截止时间 `deadline`。
+    async fn same_bytes(
+        &self,
+        location: &Path,
+        expected: &Bytes,
+        deadline: std::time::Instant,
+    ) -> object_store::Result<bool> {
         let reply = self
-            .send(&S3Request::new(Method::GET, Some(self.key(location))))
+            .send_until(
+                &S3Request::new(Method::GET, Some(self.key(location))),
+                deadline,
+            )
             .await?;
         if reply.status != StatusCode::OK {
             if reply.status.is_success() {
@@ -510,9 +537,9 @@ impl Inner {
         let ReplyBody::Unread(body) = reply.body else {
             return Err(generic("S3 read-back body already consumed"));
         };
-        let deadline = std::time::Instant::now() + self.timeout();
+        let body_deadline = (std::time::Instant::now() + self.timeout()).min(deadline);
         // 上限比期望多 1 字节：超出即说明对象更长。
-        match client::read_limited(body, expected.len() + 1, deadline).await {
+        match client::read_limited(body, expected.len() + 1, body_deadline).await {
             Ok(bytes) => Ok(bytes == *expected),
             Err(client::ReadError::TooLarge(_)) => Ok(false),
             Err(client::ReadError::Transport(message)) => Err(generic(message)),
@@ -545,7 +572,9 @@ impl Inner {
             req = req.header("if-none-match", "*");
             req.retry_conflict = true;
         }
-        let reply = self.send(&req).await?;
+        // Create 的 PUT 与可能的回读共用一个总截止时间。
+        let deadline = self.client.deadline();
+        let reply = self.send_until(&req, deadline).await?;
         if reply.status.is_success() {
             return Ok(PutResult {
                 e_tag: reply.header("etag").map(str::to_owned),
@@ -561,7 +590,7 @@ impl Inner {
                 });
             }
             // 先前尝试结果不明：读回整份字节比较（ETag 不作为相同的依据）。
-            if self.same_bytes(location, &body).await? {
+            if self.same_bytes(location, &body, deadline).await? {
                 return Ok(PutResult {
                     e_tag: None,
                     version: None,
@@ -674,7 +703,12 @@ fn list_stream(
         Next(String),
         Done,
     }
+    // 本次遍历已出现过的续页令牌：任何重复（含交替重复）都报错，避免无限翻页。
+    let seen = Arc::new(std::sync::Mutex::new(
+        std::collections::HashSet::<String>::new(),
+    ));
     stream::try_unfold(State::Start, move |state| {
+        let seen = Arc::clone(&seen);
         let inner = Arc::clone(&inner);
         let prefix = prefix.clone();
         let start_after = start_after.clone();
@@ -685,9 +719,13 @@ fn list_stream(
                 State::Next(token) => Some(token),
             };
             let after = if token.is_none() { start_after } else { None };
-            let current = token.clone();
             let page: xml::ListPage = inner.list_page(&prefix, false, token, after).await?;
-            if page.next_token.is_some() && page.next_token == current {
+            if let Some(next) = &page.next_token
+                && !seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(next.clone())
+            {
                 return Err(generic("S3 list returned a repeated continuation token"));
             }
             let next = page.next_token.map_or(State::Done, State::Next);
@@ -840,15 +878,17 @@ impl ObjectStore for S3Store {
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         let key_prefix = self.inner.list_prefix(prefix);
+        let mut seen = std::collections::HashSet::new();
         let mut token = None;
         let mut result = ListResult {
             common_prefixes: Vec::new(),
             objects: Vec::new(),
         };
         loop {
-            let current = token.clone();
             let page = self.inner.list_page(&key_prefix, true, token, None).await?;
-            if page.next_token.is_some() && page.next_token == current {
+            if let Some(next) = &page.next_token
+                && !seen.insert(next.clone())
+            {
                 return Err(generic("S3 list returned a repeated continuation token"));
             }
             for common in page.common_prefixes {
@@ -892,10 +932,10 @@ impl ObjectStore for S3Store {
         // CopyObject 的 200 响应体也可能是 <Error>；只有 <CopyObjectResult> 算成功。
         let text = String::from_utf8_lossy(reply.read_bytes().map_err(generic)?).into_owned();
         if let Some(error) = xml::parse_error(&text) {
-            return Err(generic(match client::safe_code(&error.code) {
-                Some(code) => format!("S3 copy failed: {code}"),
-                None => "S3 copy failed".to_owned(),
-            }));
+            return Err(generic(format!(
+                "S3 copy failed: {}",
+                client::known_code(&error.code)
+            )));
         }
         if !xml::is_root(&text, "CopyObjectResult") {
             return Err(generic("S3 copy returned an unexpected response body"));

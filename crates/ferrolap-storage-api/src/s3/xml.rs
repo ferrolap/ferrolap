@@ -36,7 +36,8 @@ fn child_text(node: Node<'_, '_>, name: &str) -> Option<String> {
 }
 
 fn parse(text: &str) -> Result<Document<'_>, String> {
-    Document::parse(text).map_err(|e| format!("malformed S3 XML response: {e}"))
+    // 解析器诊断可能带出远端文本，只给本地说明。
+    Document::parse(text).map_err(|_| "malformed S3 XML response".to_owned())
 }
 
 /// 解析错误响应体；不是 `<Error>` 文档时返回 `None`。
@@ -59,10 +60,7 @@ pub(crate) fn parse_list(text: &str) -> Result<ListPage, String> {
     let doc = parse(text)?;
     let root = doc.root_element();
     if root.tag_name().name() != "ListBucketResult" {
-        return Err(format!(
-            "unexpected S3 list response root <{}>",
-            root.tag_name().name()
-        ));
+        return Err("unexpected S3 list response root element".to_owned());
     }
     let mut page = ListPage::default();
     for node in root.children().filter(|c| c.is_element()) {
@@ -73,7 +71,7 @@ pub(crate) fn parse_list(text: &str) -> Result<ListPage, String> {
                     .ok_or("list entry without Size")?
                     .trim()
                     .parse()
-                    .map_err(|e| format!("invalid list entry Size: {e}"))?;
+                    .map_err(|_| "invalid list entry Size".to_owned())?;
                 page.objects.push(ListedObject {
                     key,
                     last_modified: child_text(node, "LastModified").unwrap_or_default(),

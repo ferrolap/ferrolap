@@ -96,7 +96,9 @@ pub(crate) struct S3Request {
     /// 409 是否可重试（只对 Create）。
     pub retry_conflict: bool,
     /// 成功响应体是否在本次尝试的时限内完整读入（上限 [`MAX_XML_BODY`]）。
-    /// 读取失败按传输失败处理（可重试、结果不明）。
+    /// 读取中断按传输失败处理（可重试、结果不明）；读到的 200 响应体若是
+    /// `SlowDown` / `InternalError` 的 `<Error>`，同样按结果不明重试（Copy、
+    /// Complete）。
     pub read_body: bool,
 }
 
@@ -118,13 +120,10 @@ impl S3Request {
         self
     }
 
-    /// 头值按 SigV4 规范化（去首尾空白、连续 SP/HTAB 折叠为一个空格）后发送，
-    /// 使实际发送值与签名值一致。
+    /// 头值按原样发送；SigV4 规范化（折叠空白）只作用于签名副本。
     pub(crate) fn header(mut self, name: &str, value: impl AsRef<str>) -> Self {
-        self.headers.push((
-            name.to_ascii_lowercase(),
-            sigv4::normalize_value(value.as_ref()),
-        ));
+        self.headers
+            .push((name.to_ascii_lowercase(), value.as_ref().to_owned()));
         self
     }
 
@@ -188,14 +187,6 @@ pub(crate) enum ReadError {
     Transport(String),
 }
 
-impl ReadError {
-    pub(crate) fn message(self) -> String {
-        match self {
-            Self::TooLarge(m) | Self::Transport(m) => m,
-        }
-    }
-}
-
 /// 在 `deadline` 前读完响应体，至多 `limit` 字节。
 pub(crate) async fn read_limited(
     body: Incoming,
@@ -223,17 +214,63 @@ enum Attempt {
     Build(String),
     /// 连接失败或超时：可重试、结果不明。
     Transport(String),
+    /// 签名后发现预算已耗尽：未发送。
+    Expired,
     Response(Response<Incoming>),
 }
 
-/// 错误码是否可安全写进错误信息：只接受短的 ASCII 字母数字。服务端的
-/// `<Message>` 等自由文本一律不回显，避免回显的请求头（含签名）进入错误。
-pub(crate) fn safe_code(code: &str) -> Option<&str> {
-    (!code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .then_some(code)
+/// 已知错误码映射为本地常量后才写进错误信息；未知码只给固定说明。服务端
+/// 的 `<Message>` 等自由文本一律不回显，避免回显的请求头（含签名）进入错误。
+pub(crate) fn known_code(code: &str) -> &'static str {
+    const KNOWN: &[&str] = &[
+        "AccessDenied",
+        "AccountProblem",
+        "AuthorizationHeaderMalformed",
+        "BadDigest",
+        "ConditionalRequestConflict",
+        "EntityTooLarge",
+        "EntityTooSmall",
+        "ExpiredToken",
+        "InternalError",
+        "InvalidAccessKeyId",
+        "InvalidArgument",
+        "InvalidBucketName",
+        "InvalidPart",
+        "InvalidPartOrder",
+        "InvalidRange",
+        "InvalidRequest",
+        "InvalidToken",
+        "KeyTooLongError",
+        "MalformedXML",
+        "MethodNotAllowed",
+        "MissingContentLength",
+        "NoSuchBucket",
+        "NoSuchKey",
+        "NoSuchUpload",
+        "NotImplemented",
+        "OperationAborted",
+        "PreconditionFailed",
+        "RequestTimeTooSkewed",
+        "RequestTimeout",
+        "ServiceUnavailable",
+        "SignatureDoesNotMatch",
+        "SlowDown",
+        "XAmzContentSHA256Mismatch",
+    ];
+    KNOWN
+        .iter()
+        .copied()
+        .find(|known| *known == code)
+        .unwrap_or("(unrecognized error code)")
 }
 
-/// 传输层最终失败（重试用尽或不可重试）。
+/// 200 响应体是否为应重试的内嵌错误。
+fn embedded_transient_error(body: &Bytes) -> bool {
+    xml::parse_error(&String::from_utf8_lossy(body))
+        .is_some_and(|e| matches!(e.code.as_str(), "SlowDown" | "InternalError"))
+}
+
+/// 传输层最终失败（重试用尽、预算耗尽、构造失败或响应体超限）。
 #[derive(Debug)]
 pub(crate) struct TransportError {
     pub message: String,
@@ -349,6 +386,10 @@ impl S3Client {
             Ok(request) => request,
             Err(message) => return Attempt::Build(message),
         };
+        // 构造（签名）之后再检查一次预算：已过期则不发送。
+        if Instant::now() >= deadline {
+            return Attempt::Expired;
+        }
         let deadline = tokio::time::Instant::from_std(deadline);
         match tokio::time::timeout_at(deadline, self.http.request(request)).await {
             Ok(Ok(response)) => Attempt::Response(response),
@@ -357,17 +398,37 @@ impl S3Client {
         }
     }
 
-    /// 发送并按 §4.5 重试。HTTP 响应（含重试用尽后的错误状态）以 [`Reply`]
-    /// 返回，由调用方映射；错误状态的响应体已读入。只有传输层失败用尽、
-    /// 请求构造失败或响应体超限时返回 [`TransportError`]。
+    /// 新的整次调用截止时间（3 分钟）。
+    pub(crate) fn deadline(&self) -> Instant {
+        Instant::now() + self.policy.max_elapsed
+    }
+
+    /// 以新的总截止时间发送，见 [`S3Client::send_until`]。
     pub(crate) async fn send(&self, req: &S3Request) -> Result<Reply, TransportError> {
-        let deadline = Instant::now() + self.policy.max_elapsed;
+        self.send_until(req, self.deadline()).await
+    }
+
+    /// 发送并按 §4.5 重试。所有尝试、退避与需要完整读取的响应体共用
+    /// `deadline`；一次逻辑操作内的多个请求可传同一截止时间。HTTP 响应（含
+    /// 重试用尽后的错误状态）以 [`Reply`] 返回，由调用方映射，错误状态的响应体
+    /// 已读入。传输层失败用尽、预算耗尽、请求构造失败或响应体超限时返回
+    /// [`TransportError`]。
+    pub(crate) async fn send_until(
+        &self,
+        req: &S3Request,
+        deadline: Instant,
+    ) -> Result<Reply, TransportError> {
         let mut prior_unknown = false;
         let mut retry = 0u32;
         loop {
+            // 每次尝试入口检查剩余预算（退避可能晚醒）。
+            if Instant::now() >= deadline {
+                return Err(budget_exhausted(retry));
+            }
             let attempt_deadline = (Instant::now() + self.policy.request_timeout).min(deadline);
             let (retryable, unknown, result) = match self.attempt(req, attempt_deadline).await {
                 Attempt::Build(message) => return Err(TransportError { message }),
+                Attempt::Expired => return Err(budget_exhausted(retry)),
                 Attempt::Transport(message) => (true, true, Err(message)),
                 Attempt::Response(response) => {
                     let status = response.status();
@@ -384,6 +445,9 @@ impl S3Client {
                             return Ok(reply(ReplyBody::Unread(body), None));
                         }
                         match read_limited(body, MAX_XML_BODY, attempt_deadline).await {
+                            Ok(bytes) if embedded_transient_error(&bytes) => {
+                                (true, true, Ok(reply(ReplyBody::Read(bytes), None)))
+                            }
                             Ok(bytes) => return Ok(reply(ReplyBody::Read(bytes), None)),
                             Err(ReadError::TooLarge(message)) => {
                                 return Err(TransportError { message });
@@ -391,23 +455,26 @@ impl S3Client {
                             Err(ReadError::Transport(message)) => (true, true, Err(message)),
                         }
                     } else {
-                        let (bytes, body_error) =
+                        let (bytes, body_error, body_broken) =
                             match read_limited(body, MAX_XML_BODY, attempt_deadline).await {
-                                Ok(bytes) => (bytes, None),
-                                Err(e) => (Bytes::new(), Some(e.message())),
+                                Ok(bytes) => (bytes, None, false),
+                                // 超限：不产生传输重试，由状态码决定。
+                                Err(ReadError::TooLarge(m)) => (Bytes::new(), Some(m), false),
+                                // 错误体读到一半中断：按结果不明处理。
+                                Err(ReadError::Transport(m)) => (Bytes::new(), Some(m), true),
                             };
                         let code = xml::parse_error(&String::from_utf8_lossy(&bytes))
                             .map(|e| e.code)
                             .unwrap_or_default();
                         let conflict = status == StatusCode::CONFLICT;
-                        // 412 与 409 先判定，错误码不能绕过。
+                        // 412 与 409 先判定，错误码与读体结果都不能绕过。
                         let retryable = match status.as_u16() {
                             412 => false,
                             409 => req.retry_conflict,
                             408 | 429 | 500 | 502 | 503 | 504 => true,
-                            _ => code == "SlowDown" || code == "InternalError",
+                            _ => body_broken || code == "SlowDown" || code == "InternalError",
                         };
-                        let unknown = status.is_server_error() || conflict;
+                        let unknown = status.is_server_error() || conflict || body_broken;
                         (
                             retryable,
                             unknown,
@@ -431,6 +498,12 @@ impl S3Client {
             retry += 1;
             tokio::time::sleep(delay).await;
         }
+    }
+}
+
+fn budget_exhausted(retry: u32) -> TransportError {
+    TransportError {
+        message: format!("S3 request time budget exhausted (after {retry} retries)"),
     }
 }
 
