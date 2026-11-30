@@ -1072,9 +1072,10 @@ async fn commit_retry_limit_follows_config_and_does_not_rewrite_files() {
             .expect_err("every table-head CAS conflicts, so the INSERT must fail");
         assert_eq!(error.kind(), &ErrorKind::Conflict, "{extra:?}: {error}");
         assert!(error.retryable(), "{extra:?}: {error}");
-        assert!(
-            error.message().contains("retry limit exceeded"),
-            "{extra:?}: {error}"
+        assert_eq!(
+            error.message(),
+            "table head commit retry limit exceeded",
+            "{extra:?}"
         );
         let mapped = ferrolap_protocol_mysql::map_error_kind(error.kind());
         assert_eq!((mapped.errno, mapped.sqlstate), (1105, "HY000"));
@@ -1128,8 +1129,11 @@ async fn meta_batch_failing_before_apply_leaves_head_unchanged() {
 }
 
 /// 存储设计 §5.5 缺口 B：表头批次实际已生效，但 MetaStore 返回 OutcomeUnknown。
-/// 锁住现状：提交不回读表头，直接返回 Internal（回读表头属后续项，不在 M4）；
-/// 表头已前进一版，新打开的引擎能读到这次写入。
+/// 锁住现状（回读表头属后续项，不在 M4）。两个观察点：提交器（mem_commit
+/// `meta_error`）不回读表头、不重试，把 OutcomeUnknown 转成 Internal；INSERT 随后
+/// abort 事务时发现发布批次已把事务置为 VISIBLE，abort 返回的不可重试 Conflict
+/// 「transaction is already VISIBLE」经 `?` 成为 SQL 调用方收到的错误（1105 / HY000）。
+/// 表头已前进一版，写入实际可见。
 #[tokio::test(flavor = "multi_thread")]
 async fn meta_batch_outcome_unknown_after_apply_is_not_retried() {
     let fixture = fault_fixture("unknown-after-apply", "").await;
@@ -1138,13 +1142,12 @@ async fn meta_batch_outcome_unknown_after_apply_is_not_retried() {
 
     let error = exec(&fixture.engine, "INSERT INTO T VALUES (1)")
         .await
-        .expect_err("OutcomeUnknown is reported to the client");
-    eprintln!(
-        "OBSERVED kind={:?} retryable={} msg={}",
-        error.kind(),
-        error.retryable(),
-        error.message()
-    );
+        .expect_err("the SQL caller sees the abort-time Conflict");
+    assert_eq!(error.kind(), &ErrorKind::Conflict, "{error}");
+    assert!(!error.retryable(), "{error}");
+    assert_eq!(error.message(), "transaction is already VISIBLE");
+    let mapped = ferrolap_protocol_mysql::map_error_kind(error.kind());
+    assert_eq!((mapped.errno, mapped.sqlstate), (1105, "HY000"));
     assert_eq!(
         fixture.meta.head_batches(),
         1,
@@ -1155,6 +1158,7 @@ async fn meta_batch_outcome_unknown_after_apply_is_not_retried() {
     let after = head(&fixture.engine, fixture.table).await;
     assert_eq!(after.version.0, before.version.0 + 1, "the batch applied");
     assert_eq!(after.data_epoch, before.data_epoch);
+    assert_eq!(ids(&fixture.engine, "T").await, vec![1]);
 
     let config = Config::load_path(&fixture._dir.config("")).unwrap();
     let reopened = ferrolap_server::open_columnar_engine(

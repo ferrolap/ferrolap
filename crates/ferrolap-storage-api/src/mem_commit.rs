@@ -21,7 +21,8 @@ use crate::{
     prefix_from_snapshot_path, table_head_expect_from_get,
 };
 
-pub(super) const MAX_RETRIES: u32 = 10;
+/// 默认表头 CAS 冲突重试次数，与 `storage.commit_max_retries` 的默认值一致。
+pub(super) const MAX_RETRIES: u32 = ferrolap_common::DEFAULT_COMMIT_MAX_RETRIES;
 pub(super) const MAX_FILES: u32 = 10_000;
 
 /// Action taken after the current table head is read on a CAS attempt.
