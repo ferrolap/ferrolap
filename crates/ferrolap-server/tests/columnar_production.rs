@@ -7,21 +7,25 @@
 //! 多次提交后查询不读 Snapshot / Manifest（快照缓存），以及对象不可变：同一
 //! 路径不能再写，缓存也读不到新内容（架构师 M4 Q6b 定案第 1 条）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::util::display::array_value_to_string;
 use async_trait::async_trait;
+use bytes::Bytes;
 use ferrolap_catalog::{
-    CatalogStore, MetaCatalogStore, ReadOptions, decode_table_drop, drop_table_key,
+    BatchOutcome, CatalogStore, IdSequence, KeyRange, LeaseId, LeaseInfo, ListCursor, ListPage,
+    MemMetaStore, MetaCatalogStore, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore,
+    ReadOptions, Revision, WatchStart, WatchStream, decode_table_drop, drop_table_key,
     orphan_table_key, table_head_key,
 };
-use ferrolap_common::{ErrorKind, TableId};
+use ferrolap_common::{Config, ErrorKind, TableId};
 use ferrolap_protocol::QueryOutput;
 use ferrolap_server::Server;
 use ferrolap_session::Engine;
@@ -29,7 +33,7 @@ use ferrolap_storage_api::{
     DurableLocalFileSystem, TableHead, Version, decode_snapshot, decode_table_head,
 };
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future::join_all};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
@@ -583,4 +587,316 @@ async fn published_objects_cannot_be_rewritten_and_caches_see_old_content() {
         metadata_before.key_lookup_misses
     );
     assert_eq!(head(&server, id).await, current);
+}
+
+/// M4-D02：多会话并发 INSERT 同一 Duplicate 表。冲突重试不得再写数据文件与 Manifest。
+/// `commit_max_retries` 在 crates 中没有配置标识（实现为硬编码上限），本用例不新增该配置。
+#[derive(Debug)]
+struct WriteAttemptStore {
+    inner: InMemory,
+    attempts: Mutex<Vec<(String, bool)>>,
+    manifests: std::sync::atomic::AtomicUsize,
+    writers: usize,
+    barrier: tokio::sync::Barrier,
+}
+
+impl WriteAttemptStore {
+    fn new(writers: usize) -> Self {
+        Self {
+            inner: InMemory::new(),
+            attempts: Mutex::new(Vec::new()),
+            manifests: std::sync::atomic::AtomicUsize::new(0),
+            writers,
+            barrier: tokio::sync::Barrier::new(writers),
+        }
+    }
+
+    fn record(&self, path: &str, ok: bool) {
+        self.attempts.lock().unwrap().push((path.to_owned(), ok));
+    }
+
+    async fn after_manifest(&self) {
+        let arrived = self.manifests.fetch_add(1, Ordering::SeqCst) + 1;
+        if arrived <= self.writers {
+            self.barrier.wait().await;
+        }
+    }
+
+    fn attempts(&self) -> Vec<(String, bool)> {
+        self.attempts.lock().unwrap().clone()
+    }
+}
+
+impl fmt::Display for WriteAttemptStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WriteAttemptStore")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for WriteAttemptStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let path = location.to_string();
+        let result = self.inner.put_opts(location, payload, opts).await;
+        self.record(&path, result.is_ok());
+        if result.is_ok() && path.contains("/manifest/") {
+            self.after_manifest().await;
+        }
+        result
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        let path = to.to_string();
+        let result = self.inner.copy_opts(from, to, options).await;
+        self.record(&path, result.is_ok());
+        result
+    }
+}
+
+fn is_data_path(path: &str) -> bool {
+    path.contains("/data/") || path.ends_with(".parquet") || path.ends_with(".arrow")
+}
+
+fn counts_by_path(
+    attempts: &[(String, bool)],
+    keep: impl Fn(&str) -> bool,
+) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for (path, _) in attempts {
+        if keep(path) {
+            *counts.entry(path.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// 武装后将第一次表头 CAS 回报为 Conflict，迫使提交路径走冲突重试。
+struct ConflictOnceMeta {
+    store: MemMetaStore,
+    armed: AtomicBool,
+    injected: AtomicUsize,
+}
+
+impl ConflictOnceMeta {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            store: MemMetaStore::new(),
+            armed: AtomicBool::new(false),
+            injected: AtomicUsize::new(0),
+        })
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn injected(&self) -> usize {
+        self.injected.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl MetaStore for ConflictOnceMeta {
+    async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
+        if self.armed.load(Ordering::SeqCst) {
+            for op in &ops {
+                if let MetaOp::Expect { key, .. } = op
+                    && key.0.starts_with(b"t/head/")
+                    && self.injected.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    let actual = self
+                        .store
+                        .get(key.0.as_ref(), ReadOptions::default())
+                        .await?;
+                    return Ok(BatchOutcome::Conflict {
+                        key: key.clone(),
+                        actual,
+                    });
+                }
+            }
+        }
+        self.store.write_batch(ops).await
+    }
+
+    async fn get(&self, key: &[u8], opts: ReadOptions) -> MetaResult<Option<Bytes>> {
+        self.store.get(key, opts).await
+    }
+
+    async fn list(
+        &self,
+        range: KeyRange,
+        limit: usize,
+        cursor: Option<ListCursor>,
+        opts: ReadOptions,
+    ) -> MetaResult<ListPage> {
+        self.store.list(range, limit, cursor, opts).await
+    }
+
+    async fn next_id(&self, seq: IdSequence, count: u64) -> MetaResult<Range<u64>> {
+        self.store.next_id(seq, count).await
+    }
+
+    fn limits(&self) -> MetaLimits {
+        self.store.limits()
+    }
+
+    async fn get_many(
+        &self,
+        keys: &[MetaKey],
+        opts: ReadOptions,
+    ) -> MetaResult<(Revision, Vec<Option<Bytes>>)> {
+        self.store.get_many(keys, opts).await
+    }
+
+    async fn lease_grant(&self, ttl: Duration) -> MetaResult<LeaseInfo> {
+        self.store.lease_grant(ttl).await
+    }
+
+    async fn lease_keep_alive(&self, id: LeaseId) -> MetaResult<LeaseInfo> {
+        self.store.lease_keep_alive(id).await
+    }
+
+    async fn lease_revoke(&self, id: LeaseId) -> MetaResult<()> {
+        self.store.lease_revoke(id).await
+    }
+
+    async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream> {
+        self.store.watch(range, start).await
+    }
+}
+
+/// M4-D02：多会话并发 INSERT 同一 Duplicate 表。先让各会话写完数据文件与
+/// Manifest，再一起进入提交，以确定性地触发至少一次表头 CAS 冲突重试。
+/// 写入尝试按路径记录（含同路径重复尝试）；冲突重试不得再写数据文件与 Manifest。
+/// `commit_max_retries` 在 crates 中没有配置标识（实现为硬编码上限），本用例不新增该配置。
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_sessions_insert_same_duplicate_table() {
+    const WRITERS: usize = 8;
+    let dir = ScratchDir::new("concurrent-insert");
+    let objects = Arc::new(WriteAttemptStore::new(WRITERS));
+    let meta = ConflictOnceMeta::new();
+    let config = Config::load_path(&dir.config("")).unwrap();
+    let engine = Arc::new(
+        ferrolap_server::open_columnar_engine(
+            &config,
+            meta.clone(),
+            objects.clone() as Arc<dyn ObjectStore>,
+        )
+        .unwrap(),
+    );
+    sql(
+        &engine,
+        "CREATE TABLE T (Id INT NOT NULL) DUPLICATE KEY (Id) DISTRIBUTED BY HASH (Id) BUCKETS 1",
+    )
+    .await;
+    meta.arm();
+
+    let inserts = (1..=WRITERS as i64).map(|id| {
+        let engine = Arc::clone(&engine);
+        async move {
+            let session = engine.open_embedded_session();
+            session
+                .execute_sql("CREATE DATABASE IF NOT EXISTS Q7")
+                .await
+                .unwrap();
+            session.execute_sql("USE Q7").await.unwrap();
+            session
+                .execute_sql(&format!("INSERT INTO T VALUES ({id})"))
+                .await
+                .map(|_| id)
+        }
+    });
+    let results = tokio::time::timeout(Duration::from_secs(30), join_all(inserts))
+        .await
+        .expect("concurrent Duplicate INSERT timed out");
+    let mut committed = Vec::new();
+    for result in results {
+        committed.push(result.expect("Duplicate INSERT should succeed or retry to success"));
+    }
+    committed.sort_unstable();
+    assert_eq!(committed, (1..=WRITERS as i64).collect::<Vec<_>>());
+    assert_eq!(ids(&engine, "T").await, committed);
+
+    let attempts = objects.attempts();
+    let data = counts_by_path(&attempts, is_data_path);
+    let manifests = counts_by_path(&attempts, |path| path.contains("/manifest/"));
+    let snapshots = counts_by_path(&attempts, |path| path.contains("/snapshot/"));
+    assert_eq!(
+        data.len(),
+        WRITERS,
+        "each successful INSERT writes one data file, attempts={attempts:?}"
+    );
+    assert_eq!(
+        manifests.len(),
+        WRITERS,
+        "each successful INSERT writes one Manifest, attempts={attempts:?}"
+    );
+    for (path, count) in data.iter().chain(manifests.iter()) {
+        assert_eq!(
+            *count, 1,
+            "retries must not attempt to rewrite {path}, attempts={attempts:?}"
+        );
+    }
+    assert!(
+        meta.injected() >= 1,
+        "the first table-head CAS must be turned into a conflict"
+    );
+    let snapshot_attempts: usize = snapshots.values().sum();
+    assert!(
+        snapshot_attempts > WRITERS + 1,
+        "at least one conflict retry must write an extra Snapshot (got {snapshot_attempts}, attempts={attempts:?})"
+    );
+    for (path, count) in &snapshots {
+        assert_eq!(
+            *count, 1,
+            "Snapshot path must not be rewritten: {path}, attempts={attempts:?}"
+        );
+    }
 }

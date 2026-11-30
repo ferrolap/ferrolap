@@ -78,8 +78,12 @@ mem_cases!(
     versions_increase_monotonically,
     changes_between_equal_versions,
     changes_between_rejects_reverse_range,
+    changes_between_rejects_missing_version,
+    changes_between_rejects_end_past_head,
     changes_between_crosses_truncate,
     version_zero_is_readable_and_empty,
+    noncompact_table_head_cas_uses_original_bytes,
+    scan_applies_column_ids_buckets_and_safe_limits,
 );
 
 #[tokio::test]
@@ -144,74 +148,6 @@ async fn truncate_retries_after_same_epoch_insert() {
     let snapshot = suite.handle.load_snapshot(&head).await.unwrap();
     assert_eq!(snapshot.snapshot.parent_version, Some(Version(1)));
     assert!(rows(suite.reader().await.as_ref()).await.is_empty());
-}
-
-#[tokio::test]
-async fn noncompact_table_head_cas_uses_original_bytes() {
-    let suite = fixture(None).await;
-    let key = table_head_key(suite.table);
-    let original = suite.get(&key).await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    let pretty = Bytes::from(serde_json::to_vec_pretty(&json).unwrap());
-    assert_ne!(original, pretty);
-    suite
-        .meta
-        .write_batch(vec![MetaOp::Put { key, value: pretty }])
-        .await
-        .unwrap();
-    let result = suite.append(1, &[1]).await;
-    assert_eq!(result.retries, 0);
-    assert_eq!(rows(suite.reader().await.as_ref()).await, [1]);
-}
-
-#[tokio::test]
-async fn scan_applies_column_ids_buckets_and_safe_limits() {
-    let suite = fixture(None).await;
-    suite.append(1, &[1, 2, 3]).await;
-    let reader = suite.reader().await;
-    let mut request = ScanRequest {
-        projection: Some(vec![]),
-        predicates: vec![],
-        limit: Some(2),
-        buckets: Some(vec![0]),
-        target_partitions: 2,
-    };
-    let plan = reader.plan(&request).unwrap();
-    assert_eq!(plan.file_groups.len(), 1);
-    assert_eq!(plan.statistics.est_rows, crate::Precision::Exact(3));
-    let projected: Vec<_> = reader
-        .scan(request.clone())
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap();
-    assert_eq!(projected[0].num_rows(), 2);
-    assert_eq!(projected[0].num_columns(), 0);
-    request.predicates = vec![crate::ScanPredicate::Runtime(1)];
-    assert_eq!(
-        reader.plan(&request).unwrap().pushdown,
-        [crate::PushdownKind::Unsupported]
-    );
-    let batches: Vec<_> = reader
-        .scan(request.clone())
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap();
-    assert_eq!(batches[0].num_rows(), 3);
-    request.buckets = Some(vec![1]);
-    assert!(reader.plan(&request).unwrap().file_groups.is_empty());
-    assert!(
-        reader
-            .scan(request.clone())
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    request.projection = Some(vec![ColumnId(2)]);
-    assert!(reader.scan(request).is_err());
 }
 
 proptest! {

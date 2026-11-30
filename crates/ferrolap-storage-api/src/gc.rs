@@ -195,6 +195,10 @@ pub struct GcContext<'a> {
     pub after_remove_empty_dirs: Option<fn()>,
     /// 仅测试：最终残留检查打开前缀后调用；生产路径保持 `None`。
     pub after_open_prefix_for_residual: Option<fn()>,
+    /// 仅测试：过期 Snapshot 删除阶段结束后、Manifest 删除前调用；返回错误则中断本轮后续阶段。生产路径保持 `None`。
+    pub after_expired_snapshot_deletes: Option<fn() -> Result<()>>,
+    /// 仅测试：非 Live Manifest 删除阶段结束后、数据文件删除前调用；返回错误则中断本轮后续阶段。生产路径保持 `None`。
+    pub after_stale_manifest_deletes: Option<fn() -> Result<()>>,
 }
 
 /// 对 catalog 中每张表执行快照过期与已发布孤儿回收。
@@ -546,6 +550,8 @@ async fn gc_one_table(
         }
     }
 
+    run_after_expired_snapshot_deletes(ctx)?;
+
     if !abort_dependents {
         // 仍留在盘上的 Manifest（含未到宽限期或删除失败的）必须保护其数据文件。
         for object in &objects {
@@ -609,6 +615,8 @@ async fn gc_one_table(
             }
         }
     }
+
+    run_after_stale_manifest_deletes(ctx)?;
 
     if !abort_dependents {
         for object in stale_data {
@@ -1643,6 +1651,20 @@ fn run_before_leftover_list(ctx: &GcContext<'_>) {
     if let Some(hook) = ctx.before_leftover_list {
         hook();
     }
+}
+
+fn run_after_expired_snapshot_deletes(ctx: &GcContext<'_>) -> Result<()> {
+    if let Some(hook) = ctx.after_expired_snapshot_deletes {
+        hook()?;
+    }
+    Ok(())
+}
+
+fn run_after_stale_manifest_deletes(ctx: &GcContext<'_>) -> Result<()> {
+    if let Some(hook) = ctx.after_stale_manifest_deletes {
+        hook()?;
+    }
+    Ok(())
 }
 
 fn local_root_is_stable(ctx: &GcContext<'_>) -> bool {

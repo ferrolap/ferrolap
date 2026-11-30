@@ -633,6 +633,17 @@ async fn list_stream_stops_after_close_without_walking() {
     }
 }
 
+const KILL_PAYLOAD: &[u8] = b"partial-or-complete-payload";
+
+fn hang_after_handshake(staged: PathBuf) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let _ = std::fs::write(&staged, b"1");
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    })
+}
+
 fn maybe_run_kill_helper() {
     let Ok(root) = std::env::var("FERROLAP_Q3_KILL_ROOT") else {
         return;
@@ -640,21 +651,31 @@ fn maybe_run_kill_helper() {
     let root = PathBuf::from(root);
     let staged = root.join("STAGED");
     let objects = root.join("objects");
+    let point = std::env::var("FERROLAP_Q3_KILL_POINT").unwrap_or_else(|_| "pre_commit".to_owned());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let store = DurableLocalFileSystem::open(&objects).unwrap();
-        store.set_pre_commit_hook(Some(Arc::new(move || {
-            let _ = std::fs::write(&staged, b"1");
-            loop {
-                std::thread::sleep(Duration::from_secs(60));
+        let hook = hang_after_handshake(staged);
+        match point.as_str() {
+            "pre_fsync" => store.set_pre_fsync_hook(Some(hook)),
+            "pre_commit" => store.set_pre_commit_hook(Some(hook)),
+            "post_commit" => store.set_post_commit_hook(Some(hook)),
+            "pre_parent_fsync" => store.set_pre_parent_fsync_hook(Some(hook)),
+            other => panic!("unknown kill point {other}"),
+        }
+        let mode =
+            std::env::var("FERROLAP_Q3_KILL_MODE").unwrap_or_else(|_| "overwrite".to_owned());
+        let path = ObjectPath::from("target.bin");
+        let payload = Bytes::from_static(KILL_PAYLOAD);
+        let _ = match mode.as_str() {
+            "overwrite" => store.put(&path, payload.into()).await,
+            "create" => {
+                store
+                    .put_opts(&path, payload.into(), PutMode::Create.into())
+                    .await
             }
-        })));
-        let _ = store
-            .put(
-                &ObjectPath::from("target.bin"),
-                Bytes::from_static(b"partial-or-complete-payload").into(),
-            )
-            .await;
+            other => panic!("unknown kill mode {other}"),
+        };
     });
     std::process::exit(0);
 }
@@ -740,6 +761,102 @@ async fn kill_mid_write_leaves_no_visible_target() {
         listed.is_empty(),
         "list must not show the target or #<n> temporary files, got {listed:?}"
     );
+}
+
+async fn kill_at_durable_point(point: &str, mode: &str, target_must_exist: bool) {
+    maybe_run_kill_helper();
+    let dir = ScratchDir::new(&format!("kill-{point}-{mode}"));
+    let child = Command::new(std::env::current_exe().unwrap())
+        .env("FERROLAP_Q3_KILL_ROOT", dir.path())
+        .env("FERROLAP_Q3_KILL_POINT", point)
+        .env("FERROLAP_Q3_KILL_MODE", mode)
+        .args(["--exact", "kill_helper", "--nocapture"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mid-write helper");
+    let mut child = KillOnDrop(Some(child));
+
+    let staged = dir.path().join("STAGED");
+    let started = SystemTime::now();
+    loop {
+        if staged.is_file() {
+            break;
+        }
+        assert!(
+            started.elapsed().unwrap() < Duration::from_secs(20),
+            "helper must create the STAGED handshake file at {point}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let status = child.kill_and_wait();
+    assert!(!status.success(), "helper must not exit successfully");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "helper must exit from SIGKILL, got {status:?}"
+        );
+    }
+
+    let store = DurableLocalFileSystem::open(dir.path().join("objects")).unwrap();
+    let path = ObjectPath::from("target.bin");
+    let listed: Vec<_> = store
+        .list(None)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|item| item.expect("list item"))
+        .collect();
+    if target_must_exist {
+        let got = store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(&got[..], KILL_PAYLOAD);
+        assert_eq!(
+            listed.len(),
+            1,
+            "only the published object may remain, got {listed:?}"
+        );
+        assert_eq!(listed[0].location, path);
+    } else {
+        let err = store.get(&path).await.unwrap_err();
+        assert!(
+            matches!(err, ObjError::NotFound { .. }),
+            "target must not exist after a {point} kill, got {err:?}"
+        );
+        assert!(
+            listed.is_empty(),
+            "list must not show the target or #<n> temporary files, got {listed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn kill_before_fsync_leaves_no_visible_target() {
+    kill_at_durable_point("pre_fsync", "overwrite", false).await;
+}
+
+#[tokio::test]
+async fn kill_after_rename_keeps_complete_target() {
+    kill_at_durable_point("post_commit", "overwrite", true).await;
+}
+
+#[tokio::test]
+async fn kill_before_parent_fsync_keeps_complete_target() {
+    kill_at_durable_point("pre_parent_fsync", "overwrite", true).await;
+}
+
+#[tokio::test]
+async fn kill_before_hard_link_leaves_no_visible_target() {
+    kill_at_durable_point("pre_commit", "create", false).await;
+}
+
+#[tokio::test]
+async fn kill_after_hard_link_keeps_complete_target() {
+    kill_at_durable_point("post_commit", "create", true).await;
 }
 
 /// 测试失败时也释放占用的 spawn_blocking 任务，避免运行时在拆卸时挂住。

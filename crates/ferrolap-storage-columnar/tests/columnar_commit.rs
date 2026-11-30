@@ -636,63 +636,143 @@ async fn fault_on_conflict_retry_leaves_head_and_does_not_rewrite() {
     assert_eq!(rows, [2]);
 }
 
-#[tokio::test]
-async fn fault_after_each_commit_step() {
-    async fn inject(point: FaultPoint, expect_visible: &[i64], expect_committed: bool) {
-        let harness = Harness::memory().await;
-        let before = current_head(harness.meta.as_ref(), harness.table.id).await;
-        harness.format.faults().fail_once(point);
-        let handle = harness.handle();
-        let mut writer = handle
-            .writer(TxnId(9), write_opts(harness.table.schema_version))
+async fn inject_fault_after_commit_step(
+    harness: Harness,
+    point: FaultPoint,
+    expect_visible: &[i64],
+    expect_committed: bool,
+) {
+    let before = current_head(harness.meta.as_ref(), harness.table.id).await;
+    harness.format.faults().fail_once(point);
+    let handle = harness.handle();
+    let mut writer = handle
+        .writer(TxnId(9), write_opts(harness.table.schema_version))
+        .await
+        .unwrap();
+    writer.write(batch(&[5])).await.unwrap();
+    if matches!(point, FaultPoint::AfterDataFile | FaultPoint::AfterManifest) {
+        let err = writer.finish().await.unwrap_err();
+        assert!(err.to_string().contains("injected failure"));
+    } else {
+        let pending = writer.finish().await.unwrap();
+        let cache_before = harness.format.cache_len();
+        let err = harness
+            .committer()
+            .commit(harness.table.id, pending, CommitExtras::default())
             .await
-            .unwrap();
-        writer.write(batch(&[5])).await.unwrap();
-        if matches!(point, FaultPoint::AfterDataFile | FaultPoint::AfterManifest) {
-            let err = writer.finish().await.unwrap_err();
-            assert!(err.to_string().contains("injected failure"));
-        } else {
-            let pending = writer.finish().await.unwrap();
-            let cache_before = harness.format.cache_len();
-            let err = harness
-                .committer()
-                .commit(harness.table.id, pending, CommitExtras::default())
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("injected failure"));
-            if expect_committed {
-                assert_eq!(
-                    harness.format.cache_len(),
-                    cache_before,
-                    "{point:?} must not cache the new Snapshot before step 6 finishes"
-                );
-            }
-        }
-        let after = current_head(harness.meta.as_ref(), harness.table.id).await;
+            .unwrap_err();
+        assert!(err.to_string().contains("injected failure"));
         if expect_committed {
-            assert_ne!(after.snapshot_path, before.snapshot_path);
-            assert_eq!(after.version, Version(1));
-            let fresh = ColumnarFormat::new().with_meta(Arc::clone(&harness.meta));
-            let handle = fresh
-                .open(&harness.table, Arc::clone(&harness.store))
-                .unwrap();
             assert_eq!(
-                Harness::scan_rows(handle.as_ref(), &after).await,
-                expect_visible
+                harness.format.cache_len(),
+                cache_before,
+                "{point:?} must not cache the new Snapshot before step 6 finishes"
             );
-        } else {
-            assert_eq!(after.snapshot_path, before.snapshot_path);
-            assert_eq!(after.version, Version(0));
-            assert_eq!(harness.rows().await, expect_visible);
         }
     }
+    let after = current_head(harness.meta.as_ref(), harness.table.id).await;
+    if expect_committed {
+        assert_ne!(after.snapshot_path, before.snapshot_path);
+        assert_eq!(after.version, Version(1));
+        let fresh = ColumnarFormat::new().with_meta(Arc::clone(&harness.meta));
+        let handle = fresh
+            .open(&harness.table, Arc::clone(&harness.store))
+            .unwrap();
+        assert_eq!(
+            Harness::scan_rows(handle.as_ref(), &after).await,
+            expect_visible
+        );
+    } else {
+        assert_eq!(after.snapshot_path, before.snapshot_path);
+        assert_eq!(after.version, Version(0));
+        assert_eq!(harness.rows().await, expect_visible);
+    }
+}
 
-    inject(FaultPoint::AfterDataFile, &[], false).await;
-    inject(FaultPoint::AfterManifest, &[], false).await;
-    inject(FaultPoint::AfterSnapshot, &[], false).await;
-    inject(FaultPoint::BeforeMetaBatch, &[], false).await;
-    inject(FaultPoint::AfterMetaBatch, &[5], true).await;
-    inject(FaultPoint::BeforePublish, &[5], true).await;
+const COMMIT_STEP_FAULTS: [(FaultPoint, &[i64], bool); 6] = [
+    (FaultPoint::AfterDataFile, &[], false),
+    (FaultPoint::AfterManifest, &[], false),
+    (FaultPoint::AfterSnapshot, &[], false),
+    (FaultPoint::BeforeMetaBatch, &[], false),
+    (FaultPoint::AfterMetaBatch, &[5], true),
+    (FaultPoint::BeforePublish, &[5], true),
+];
+
+#[tokio::test]
+async fn fault_after_each_commit_step() {
+    for (point, expect_visible, expect_committed) in COMMIT_STEP_FAULTS {
+        inject_fault_after_commit_step(
+            Harness::memory().await,
+            point,
+            expect_visible,
+            expect_committed,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn fault_after_each_commit_step_on_local() {
+    for (point, expect_visible, expect_committed) in COMMIT_STEP_FAULTS {
+        let dir = ScratchDir::new(&format!("fault-{point:?}"));
+        inject_fault_after_commit_step(
+            Harness::local(dir.path()).await,
+            point,
+            expect_visible,
+            expect_committed,
+        )
+        .await;
+    }
+}
+
+async fn fault_on_conflict_retry_on(store: Arc<dyn ObjectStore>) {
+    let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::default());
+    let (store, puts) = CountingStore::wrap(store);
+    let store: Arc<dyn ObjectStore> = store;
+    let table = table_meta(6);
+    let format = ColumnarFormat::new().with_meta(Arc::clone(&meta));
+    let head = format.create(&table, Arc::clone(&store)).await.unwrap();
+    publish_head(meta.as_ref(), table.id, &head).await;
+
+    let (pending_a, pending_b) = two_pending_writers(&format, &table, Arc::clone(&store)).await;
+    let (manifest_a, data_a) = pending_data_and_manifest_paths(store.as_ref(), &pending_a).await;
+    arm_competitor(
+        &format,
+        Arc::clone(&meta),
+        Arc::clone(&store),
+        table.id,
+        pending_b,
+    );
+    let puts_before = put_count(&puts, &manifest_a);
+    let data_before: Vec<_> = data_a.iter().map(|path| put_count(&puts, path)).collect();
+
+    format.faults().fail_once(FaultPoint::OnConflictRetry);
+    let err = format
+        .committer(Arc::clone(&store))
+        .unwrap()
+        .commit(table.id, pending_a, CommitExtras::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("injected failure"));
+    let after = current_head(meta.as_ref(), table.id).await;
+    assert_eq!(after.version, Version(1));
+    assert_eq!(put_count(&puts, &manifest_a), puts_before);
+    for (path, before) in data_a.iter().zip(data_before) {
+        assert_eq!(
+            put_count(&puts, path),
+            before,
+            "data file rewritten: {path}"
+        );
+    }
+    let rows = Harness::scan_rows(format.open(&table, store).unwrap().as_ref(), &after).await;
+    assert_eq!(rows, [2]);
+}
+
+#[tokio::test]
+async fn fault_on_conflict_retry_leaves_head_and_does_not_rewrite_on_local() {
+    let dir = ScratchDir::new("fault-retry-local");
+    let store = Arc::new(DurableLocalFileSystem::open(dir.path()).unwrap());
+    fault_on_conflict_retry_on(store).await;
 }
 
 async fn damage_object(store: &dyn ObjectStore, path: &str, corrupt: bool) {
