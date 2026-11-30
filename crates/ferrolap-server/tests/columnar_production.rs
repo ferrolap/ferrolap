@@ -12,7 +12,7 @@ use std::fmt;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use ferrolap_catalog::{
     BatchOutcome, CatalogStore, IdSequence, KeyRange, LeaseId, LeaseInfo, ListCursor, ListPage,
-    MemMetaStore, MetaCatalogStore, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore,
+    MemMetaStore, MetaCatalogStore, MetaError, MetaKey, MetaLimits, MetaOp, MetaResult, MetaStore,
     ReadOptions, Revision, WatchStart, WatchStream, decode_table_drop, drop_table_key,
     orphan_table_key, table_head_key,
 };
@@ -590,7 +590,8 @@ async fn published_objects_cannot_be_rewritten_and_caches_see_old_content() {
 }
 
 /// M4-D02：多会话并发 INSERT 同一 Duplicate 表。冲突重试不得再写数据文件与 Manifest。
-/// `commit_max_retries` 在 crates 中没有配置标识（实现为硬编码上限），本用例不新增该配置。
+/// 冲突重试次数取 `storage.commit_max_retries` 默认值（10）；用尽路径见
+/// `commit_retry_limit_follows_config_and_does_not_rewrite_files`。
 #[derive(Debug)]
 struct WriteAttemptStore {
     inner: InMemory,
@@ -815,7 +816,8 @@ impl MetaStore for ConflictOnceMeta {
 /// M4-D02：多会话并发 INSERT 同一 Duplicate 表。先让各会话写完数据文件与
 /// Manifest，再一起进入提交，以确定性地触发至少一次表头 CAS 冲突重试。
 /// 写入尝试按路径记录（含同路径重复尝试）；冲突重试不得再写数据文件与 Manifest。
-/// `commit_max_retries` 在 crates 中没有配置标识（实现为硬编码上限），本用例不新增该配置。
+/// 冲突重试次数取 `storage.commit_max_retries` 默认值（10）；用尽路径见
+/// `commit_retry_limit_follows_config_and_does_not_rewrite_files`。
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_sessions_insert_same_duplicate_table() {
     const WRITERS: usize = 8;
@@ -899,4 +901,271 @@ async fn concurrent_sessions_insert_same_duplicate_table() {
             "Snapshot path must not be rewritten: {path}, attempts={attempts:?}"
         );
     }
+}
+
+const FAULT_OFF: u8 = 0;
+const FAULT_HEAD_CONFLICT: u8 = 1;
+const FAULT_FAIL_BEFORE_APPLY: u8 = 2;
+const FAULT_UNKNOWN_AFTER_APPLY: u8 = 3;
+
+/// MetaStore 边界的故障注入（存储设计 §5.5）：只拦截带表头 `Expect` 的
+/// `write_batch`，即提交路径的表头 CAS。redb `txn.commit()` 内部不可注入，
+/// 由进程级 kill 用例覆盖；这里覆盖「表头始终冲突」「apply 前失败」与
+/// 「apply 后返回 OutcomeUnknown（批次实际已生效）」。
+struct FaultMeta {
+    store: MemMetaStore,
+    mode: AtomicU8,
+    head_batches: AtomicUsize,
+}
+
+impl FaultMeta {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            store: MemMetaStore::new(),
+            mode: AtomicU8::new(FAULT_OFF),
+            head_batches: AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, mode: u8) {
+        self.head_batches.store(0, Ordering::SeqCst);
+        self.mode.store(mode, Ordering::SeqCst);
+    }
+
+    fn head_batches(&self) -> usize {
+        self.head_batches.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl MetaStore for FaultMeta {
+    async fn write_batch(&self, ops: Vec<MetaOp>) -> MetaResult<BatchOutcome> {
+        let head = ops.iter().find_map(|op| match op {
+            MetaOp::Expect { key, .. } if key.0.starts_with(b"t/head/") => Some(key.clone()),
+            _ => None,
+        });
+        let mode = self.mode.load(Ordering::SeqCst);
+        let Some(key) = head.filter(|_| mode != FAULT_OFF) else {
+            return self.store.write_batch(ops).await;
+        };
+        self.head_batches.fetch_add(1, Ordering::SeqCst);
+        match mode {
+            FAULT_HEAD_CONFLICT => {
+                let actual = self
+                    .store
+                    .get(key.0.as_ref(), ReadOptions::default())
+                    .await?;
+                Ok(BatchOutcome::Conflict { key, actual })
+            }
+            FAULT_FAIL_BEFORE_APPLY => Err(MetaError::Unavailable),
+            FAULT_UNKNOWN_AFTER_APPLY => {
+                let outcome = self.store.write_batch(ops).await?;
+                assert!(
+                    matches!(outcome, BatchOutcome::Applied { .. }),
+                    "the injected batch must really apply: {outcome:?}"
+                );
+                Err(MetaError::OutcomeUnknown)
+            }
+            other => panic!("unknown fault mode {other}"),
+        }
+    }
+
+    async fn get(&self, key: &[u8], opts: ReadOptions) -> MetaResult<Option<Bytes>> {
+        self.store.get(key, opts).await
+    }
+
+    async fn list(
+        &self,
+        range: KeyRange,
+        limit: usize,
+        cursor: Option<ListCursor>,
+        opts: ReadOptions,
+    ) -> MetaResult<ListPage> {
+        self.store.list(range, limit, cursor, opts).await
+    }
+
+    async fn next_id(&self, seq: IdSequence, count: u64) -> MetaResult<Range<u64>> {
+        self.store.next_id(seq, count).await
+    }
+
+    fn limits(&self) -> MetaLimits {
+        self.store.limits()
+    }
+
+    async fn get_many(
+        &self,
+        keys: &[MetaKey],
+        opts: ReadOptions,
+    ) -> MetaResult<(Revision, Vec<Option<Bytes>>)> {
+        self.store.get_many(keys, opts).await
+    }
+
+    async fn lease_grant(&self, ttl: Duration) -> MetaResult<LeaseInfo> {
+        self.store.lease_grant(ttl).await
+    }
+
+    async fn lease_keep_alive(&self, id: LeaseId) -> MetaResult<LeaseInfo> {
+        self.store.lease_keep_alive(id).await
+    }
+
+    async fn lease_revoke(&self, id: LeaseId) -> MetaResult<()> {
+        self.store.lease_revoke(id).await
+    }
+
+    async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream> {
+        self.store.watch(range, start).await
+    }
+}
+
+struct FaultFixture {
+    _dir: ScratchDir,
+    meta: Arc<FaultMeta>,
+    objects: Arc<WriteAttemptStore>,
+    engine: Engine,
+    table: TableId,
+}
+
+async fn fault_fixture(tag: &str, extra: &str) -> FaultFixture {
+    let dir = ScratchDir::new(tag);
+    let meta = FaultMeta::new();
+    let objects = Arc::new(WriteAttemptStore::new(1));
+    let config = Config::load_path(&dir.config(extra)).unwrap();
+    config.validate().unwrap();
+    let engine = ferrolap_server::open_columnar_engine(
+        &config,
+        meta.clone(),
+        objects.clone() as Arc<dyn ObjectStore>,
+    )
+    .unwrap();
+    sql(
+        &engine,
+        "CREATE TABLE T (Id INT NOT NULL) DUPLICATE KEY (Id) DISTRIBUTED BY HASH (Id) BUCKETS 1",
+    )
+    .await;
+    let table = table_id(&engine, "T").await;
+    FaultFixture {
+        _dir: dir,
+        meta,
+        objects,
+        engine,
+        table,
+    }
+}
+
+/// M4-D02 / 存储设计 §5.5：表头 CAS 始终冲突时，提交恰好尝试
+/// `commit_max_retries + 1` 次，用尽返回可重试的 Conflict（MySQL 1105 / HY000）；
+/// 数据文件与 Manifest 只写一次，每次尝试各写一个新 Snapshot，表头不动。
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_retry_limit_follows_config_and_does_not_rewrite_files() {
+    for (extra, attempts) in [
+        ("commit_max_retries = 0\n", 1),
+        ("commit_max_retries = 3\n", 4),
+        ("", 11),
+    ] {
+        let fixture = fault_fixture("retry-limit", extra).await;
+        let before = head(&fixture.engine, fixture.table).await;
+        let writes_before = fixture.objects.attempts().len();
+        fixture.meta.set(FAULT_HEAD_CONFLICT);
+
+        let error = exec(&fixture.engine, "INSERT INTO T VALUES (1)")
+            .await
+            .expect_err("every table-head CAS conflicts, so the INSERT must fail");
+        assert_eq!(error.kind(), &ErrorKind::Conflict, "{extra:?}: {error}");
+        assert!(error.retryable(), "{extra:?}: {error}");
+        assert_eq!(
+            error.message(),
+            "table head commit retry limit exceeded",
+            "{extra:?}"
+        );
+        let mapped = ferrolap_protocol_mysql::map_error_kind(error.kind());
+        assert_eq!((mapped.errno, mapped.sqlstate), (1105, "HY000"));
+        assert_eq!(
+            fixture.meta.head_batches(),
+            attempts,
+            "{extra:?}: total attempts must be commit_max_retries + 1"
+        );
+
+        let attempts_log = fixture.objects.attempts()[writes_before..].to_vec();
+        let data = counts_by_path(&attempts_log, is_data_path);
+        let manifests = counts_by_path(&attempts_log, |path| path.contains("/manifest/"));
+        let snapshots = counts_by_path(&attempts_log, |path| path.contains("/snapshot/"));
+        assert_eq!(data.len(), 1, "{extra:?}: {attempts_log:?}");
+        assert_eq!(manifests.len(), 1, "{extra:?}: {attempts_log:?}");
+        for (path, count) in data.iter().chain(manifests.iter()) {
+            assert_eq!(*count, 1, "{extra:?}: retries rewrote {path}");
+        }
+        assert_eq!(
+            snapshots.len(),
+            attempts,
+            "{extra:?}: one fresh Snapshot per attempt, {attempts_log:?}"
+        );
+        assert!(snapshots.values().all(|count| *count == 1));
+
+        fixture.meta.set(FAULT_OFF);
+        assert_eq!(head(&fixture.engine, fixture.table).await, before);
+        assert!(ids(&fixture.engine, "T").await.is_empty());
+    }
+}
+
+/// 存储设计 §5.5 缺口 B：表头批次在 apply 前失败。提交只尝试一次、不重试，
+/// 返回可重试的后端错误；表头不动，数据不可见。
+#[tokio::test(flavor = "multi_thread")]
+async fn meta_batch_failing_before_apply_leaves_head_unchanged() {
+    let fixture = fault_fixture("fail-before-apply", "").await;
+    let before = head(&fixture.engine, fixture.table).await;
+    fixture.meta.set(FAULT_FAIL_BEFORE_APPLY);
+
+    let error = exec(&fixture.engine, "INSERT INTO T VALUES (1)")
+        .await
+        .expect_err("the table-head batch fails before apply");
+    assert!(error.retryable(), "{error}");
+    assert_eq!(fixture.meta.head_batches(), 1);
+
+    fixture.meta.set(FAULT_OFF);
+    assert_eq!(head(&fixture.engine, fixture.table).await, before);
+    assert!(ids(&fixture.engine, "T").await.is_empty());
+    sql(&fixture.engine, "INSERT INTO T VALUES (2)").await;
+    assert_eq!(ids(&fixture.engine, "T").await, vec![2]);
+}
+
+/// 存储设计 §5.5 缺口 B：表头批次实际已生效，但 MetaStore 返回 OutcomeUnknown。
+/// 锁住现状（回读表头属后续项，不在 M4）。两个观察点：提交器（mem_commit
+/// `meta_error`）不回读表头、不重试，把 OutcomeUnknown 转成 Internal；INSERT 随后
+/// abort 事务时发现发布批次已把事务置为 VISIBLE，abort 返回的不可重试 Conflict
+/// 「transaction is already VISIBLE」经 `?` 成为 SQL 调用方收到的错误（1105 / HY000）。
+/// 表头已前进一版，写入实际可见。
+#[tokio::test(flavor = "multi_thread")]
+async fn meta_batch_outcome_unknown_after_apply_is_not_retried() {
+    let fixture = fault_fixture("unknown-after-apply", "").await;
+    let before = head(&fixture.engine, fixture.table).await;
+    fixture.meta.set(FAULT_UNKNOWN_AFTER_APPLY);
+
+    let error = exec(&fixture.engine, "INSERT INTO T VALUES (1)")
+        .await
+        .expect_err("the SQL caller sees the abort-time Conflict");
+    assert_eq!(error.kind(), &ErrorKind::Conflict, "{error}");
+    assert!(!error.retryable(), "{error}");
+    assert_eq!(error.message(), "transaction is already VISIBLE");
+    let mapped = ferrolap_protocol_mysql::map_error_kind(error.kind());
+    assert_eq!((mapped.errno, mapped.sqlstate), (1105, "HY000"));
+    assert_eq!(
+        fixture.meta.head_batches(),
+        1,
+        "OutcomeUnknown is not retried"
+    );
+
+    fixture.meta.set(FAULT_OFF);
+    let after = head(&fixture.engine, fixture.table).await;
+    assert_eq!(after.version.0, before.version.0 + 1, "the batch applied");
+    assert_eq!(after.data_epoch, before.data_epoch);
+    assert_eq!(ids(&fixture.engine, "T").await, vec![1]);
+
+    let config = Config::load_path(&fixture._dir.config("")).unwrap();
+    let reopened = ferrolap_server::open_columnar_engine(
+        &config,
+        fixture.meta.clone(),
+        fixture.objects.clone() as Arc<dyn ObjectStore>,
+    )
+    .unwrap();
+    assert_eq!(ids(&reopened, "T").await, vec![1]);
 }

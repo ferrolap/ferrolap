@@ -579,7 +579,8 @@ fn assemble_persistent(
 /// 表格式与提交器共用 `metadata` 和 `objects`，并共用引擎按
 /// `[storage.cache] snapshot_cache_entries` 建的进程快照缓存；查询经
 /// [`build_parquet_exec`] 直接读 Parquet 数据文件，Parquet 元数据缓存是执行器
-/// `RuntimeEnv` 中的那一个。写入参数用 [`ColumnarWriteOptions`] 的默认值。
+/// `RuntimeEnv` 中的那一个。写入参数用 [`ColumnarWriteOptions`] 的默认值；
+/// 提交器的表头冲突重试次数取 `storage.commit_max_retries`。
 /// 不做启动恢复，[`run_with`] 在组装后另行执行。
 pub fn open_columnar_engine(
     config: &Config,
@@ -590,7 +591,9 @@ pub fn open_columnar_engine(
         let format = ColumnarFormat::with_snapshot_cache(cache)
             .with_meta(metadata)
             .with_write_options(ColumnarWriteOptions::default());
-        let committer = format.committer(objects)?;
+        let committer = format
+            .committer(objects)?
+            .with_max_retries(config.storage.commit_max_retries);
         Ok(EngineStorage {
             format: Arc::new(format),
             committer: Arc::new(committer),

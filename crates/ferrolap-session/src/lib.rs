@@ -323,13 +323,17 @@ impl Engine {
         let objects = Arc::new(InMemory::new());
         let memory_metadata = metadata.clone();
         let memory_objects = objects.clone();
+        let commit_max_retries = config.storage.commit_max_retries;
         Self::open_with_storage(config, metadata, objects, move |_| {
             Ok(EngineStorage {
                 format: Arc::new(MemEngine::column(
                     memory_objects.clone(),
                     memory_metadata.clone(),
                 )),
-                committer: Arc::new(MemCommitter::new(memory_metadata, memory_objects)),
+                committer: Arc::new(
+                    MemCommitter::new(memory_metadata, memory_objects)
+                        .with_max_retries(commit_max_retries),
+                ),
                 parquet_scan: None,
             })
         })
