@@ -625,7 +625,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   - 连接生命周期：`COM_PING`、`COM_QUIT`、客户端异常断开（半开连接）时服务端资源回收；查询执行中断开连接 → 查询被取消（不要故意跑完）；连接任务退出时必须调用 `close_session`（含 QUIT、错误、取消、对端掉线），漏调导致进程行泄漏视为实现缺陷；`max_connections` 达上限。
   - 并发：多个连接并发查询与 DDL；同一连接的命令顺序性。
   - 错误路径：超过 `max_allowed_packet` 的请求；畸形包。注意 opensrv 对精确匹配 `SELECT @@max_allowed_packet` 会拦截并写死 67108864，不走 `on_query`（已知差异）。`cargo fuzz` 覆盖 MySQL 包解析、SQL 解析（M6 再纳入 Stream Load 解码），放在 Linux 每日短时任务；**纳入费用估算，批准前禁用**（Q-T09）。
-  - 已知差异登记：事务语句每条独立提交；`ROLLBACK` 不撤销；P4 可先按上游上线的差额（collation 33、暂缺部分 capability、列 charset/decimals、`COM_FIELD_LIST` 空 EOF、认证失败 1698、未支持命令回 OK 等，见[兼容性差异清单](../reference/compatibility-differences.md)）；FLOAT / DOUBLE 与 mysql CLI 的显示差异；`SELECT @@max_allowed_packet` 拦截。
+  - 已知差异登记：事务语句每条独立提交；`ROLLBACK` 不撤销；P4 可先按上游上线的差额（问候 collation 已改为 45，P4 时为 33；暂缺部分 capability、列 charset/decimals、`COM_FIELD_LIST` 空 EOF、认证失败 1698、未支持命令回 OK 等，见[兼容性差异清单](../reference/compatibility-differences.md)）；FLOAT / DOUBLE 与 mysql CLI 的显示差异；`SELECT @@max_allowed_packet` 拦截。
 
 #### M6 导入
 

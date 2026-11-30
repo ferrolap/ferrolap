@@ -222,8 +222,8 @@ async fn greeting_uses_configured_version_and_p6_capabilities() {
     assert_eq!(second.version, "8.0.33-ferrolap");
     assert_eq!(first.plugin, "mysql_native_password");
     assert_eq!(second.plugin, "mysql_native_password");
-    assert_eq!(first.charset, 33);
-    assert_eq!(second.charset, 33);
+    assert_eq!(first.charset, 45);
+    assert_eq!(second.charset, 45);
     assert_p6_greeting_capabilities(first.capabilities);
     assert_ne!(first.salt.as_slice(), UPSTREAM_FIXED_SALT);
     assert_ne!(second.salt.as_slice(), UPSTREAM_FIXED_SALT);
