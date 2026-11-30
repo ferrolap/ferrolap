@@ -4,7 +4,13 @@
 //! 退避加全抖动（初始 100ms，上限 15s）；单请求超时 30s、连接超时 5s。
 //! 可重试：连接错误与超时、408/429/500/502/503/504、错误体 `SlowDown` /
 //! `InternalError`；409 只在调用方声明时（Create）重试。超时、连接错误、5xx
-//! 与 409 记为「结果不明」，供 Create / Complete 的判定使用。
+//! 与 409 记为「结果不明」，供 Create / Complete 的判定使用。412 与非 Create 的
+//! 409 一律不重试，不看错误码。
+//!
+//! 时限：整次调用有一个单调时钟总截止时间（3 分钟）；每次尝试的截止时间取
+//! 「本次 30s」与总截止时间的较早者，覆盖响应头、错误体以及调用方声明需要完整
+//! 读取的成功响应体（列举、Copy 等的 XML）。退避若会越过总截止时间则不再重试。
+//! Hyper 自身对未写出请求的池连接重派已关闭，全部重试都由本层计数。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -89,6 +95,9 @@ pub(crate) struct S3Request {
     pub body: Bytes,
     /// 409 是否可重试（只对 Create）。
     pub retry_conflict: bool,
+    /// 成功响应体是否在本次尝试的时限内完整读入（上限 [`MAX_XML_BODY`]）。
+    /// 读取失败按传输失败处理（可重试、结果不明）。
+    pub read_body: bool,
 }
 
 impl S3Request {
@@ -100,6 +109,7 @@ impl S3Request {
             headers: Vec::new(),
             body: Bytes::new(),
             retry_conflict: false,
+            read_body: false,
         }
     }
 
@@ -108,8 +118,18 @@ impl S3Request {
         self
     }
 
-    pub(crate) fn header(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.headers.push((name.to_ascii_lowercase(), value.into()));
+    /// 头值按 SigV4 规范化（去首尾空白、连续 SP/HTAB 折叠为一个空格）后发送，
+    /// 使实际发送值与签名值一致。
+    pub(crate) fn header(mut self, name: &str, value: impl AsRef<str>) -> Self {
+        self.headers.push((
+            name.to_ascii_lowercase(),
+            sigv4::normalize_value(value.as_ref()),
+        ));
+        self
+    }
+
+    pub(crate) fn read_body(mut self) -> Self {
+        self.read_body = true;
         self
     }
 
@@ -131,6 +151,8 @@ pub(crate) struct Reply {
     pub headers: HeaderMap,
     pub body: ReplyBody,
     pub prior_unknown: bool,
+    /// 错误响应体读取失败的原因（状态码仍有效）。
+    pub body_error: Option<String>,
 }
 
 impl Reply {
@@ -138,29 +160,77 @@ impl Reply {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 
-    /// 读取整个响应体（上限 [`MAX_XML_BODY`]）。
-    pub(crate) async fn bytes(self, timeout: Duration) -> Result<Bytes, String> {
-        match self.body {
+    /// 已读入的响应体（发送时声明了 `read_body`，或错误响应）。
+    pub(crate) fn read_bytes(&self) -> Result<&Bytes, String> {
+        match &self.body {
             ReplyBody::Read(bytes) => Ok(bytes),
-            ReplyBody::Unread(body) => read_limited(body, timeout).await,
+            ReplyBody::Unread(_) => Err("S3 response body was not read".to_owned()),
         }
     }
 
-    /// 读取并解析错误体（无法解析时 code 为空）。
-    pub(crate) async fn error_body(self, timeout: Duration) -> S3ErrorBody {
-        match self.bytes(timeout).await {
-            Ok(bytes) => xml::parse_error(&String::from_utf8_lossy(&bytes)).unwrap_or_default(),
-            Err(_) => S3ErrorBody::default(),
+    /// 解析已读入的错误体（无法解析时 code 为空）。
+    pub(crate) fn error_body(&self) -> S3ErrorBody {
+        match &self.body {
+            ReplyBody::Read(bytes) => {
+                xml::parse_error(&String::from_utf8_lossy(bytes)).unwrap_or_default()
+            }
+            ReplyBody::Unread(_) => S3ErrorBody::default(),
         }
     }
 }
 
-async fn read_limited(body: Incoming, timeout: Duration) -> Result<Bytes, String> {
-    match tokio::time::timeout(timeout, Limited::new(body, MAX_XML_BODY).collect()).await {
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(e)) => Err(format!("reading S3 response body: {e}")),
-        Err(_) => Err("reading S3 response body timed out".to_owned()),
+/// 读取有上限的响应体失败的原因。
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    /// 超过上限：不可重试。
+    TooLarge(String),
+    /// 传输中断或超时：可重试、结果不明。
+    Transport(String),
+}
+
+impl ReadError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::TooLarge(m) | Self::Transport(m) => m,
+        }
     }
+}
+
+/// 在 `deadline` 前读完响应体，至多 `limit` 字节。
+pub(crate) async fn read_limited(
+    body: Incoming,
+    limit: usize,
+    deadline: Instant,
+) -> Result<Bytes, ReadError> {
+    let deadline = tokio::time::Instant::from_std(deadline);
+    match tokio::time::timeout_at(deadline, Limited::new(body, limit).collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => Err(ReadError::TooLarge(
+            format!("S3 response body exceeds {limit} bytes"),
+        )),
+        Ok(Err(e)) => Err(ReadError::Transport(format!(
+            "reading S3 response body: {e}"
+        ))),
+        Err(_) => Err(ReadError::Transport(
+            "reading S3 response body timed out".to_owned(),
+        )),
+    }
+}
+
+/// 一次尝试的结果。
+enum Attempt {
+    /// 请求构造失败（如非法头值）：不重试，也不是结果不明。
+    Build(String),
+    /// 连接失败或超时：可重试、结果不明。
+    Transport(String),
+    Response(Response<Incoming>),
+}
+
+/// 错误码是否可安全写进错误信息：只接受短的 ASCII 字母数字。服务端的
+/// `<Message>` 等自由文本一律不回显，避免回显的请求头（含签名）进入错误。
+pub(crate) fn safe_code(code: &str) -> Option<&str> {
+    (!code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(code)
 }
 
 /// 传输层最终失败（重试用尽或不可重试）。
@@ -194,6 +264,7 @@ impl S3Client {
         connector.set_nodelay(true);
         let http = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(15))
+            .retry_canceled_requests(false)
             .build(connector);
         let host = endpoint
             .authority()
@@ -257,78 +328,96 @@ impl S3Client {
         };
         let mut builder = Request::builder().method(req.method.clone()).uri(uri);
         let headers = builder.headers_mut().ok_or("invalid S3 request")?;
-        for (name, value) in signed
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .chain(std::iter::once(("authorization", authorization.as_str())))
-        {
+        for (name, value) in &signed {
             headers.insert(
-                HeaderName::from_bytes(name.as_bytes()).map_err(|e| e.to_string())?,
-                HeaderValue::from_str(value).map_err(|e| format!("invalid header {name}: {e}"))?,
+                HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| format!("invalid S3 header name {name:?}"))?,
+                HeaderValue::from_str(value).map_err(|_| format!("invalid S3 header {name}"))?,
             );
         }
+        let mut authorization = HeaderValue::from_str(&authorization)
+            .map_err(|_| "invalid S3 authorization header".to_owned())?;
+        authorization.set_sensitive(true);
+        headers.insert(hyper::header::AUTHORIZATION, authorization);
         builder
             .body(Full::new(req.body.clone()))
             .map_err(|e| format!("building S3 request: {e}"))
     }
 
-    async fn attempt(&self, req: &S3Request) -> Result<Response<Incoming>, String> {
-        let request = self.build(req)?;
-        match tokio::time::timeout(self.policy.request_timeout, self.http.request(request)).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(e)) => Err(format!("S3 connection error: {e}")),
-            Err(_) => Err("S3 request timed out".to_owned()),
+    async fn attempt(&self, req: &S3Request, deadline: Instant) -> Attempt {
+        let request = match self.build(req) {
+            Ok(request) => request,
+            Err(message) => return Attempt::Build(message),
+        };
+        let deadline = tokio::time::Instant::from_std(deadline);
+        match tokio::time::timeout_at(deadline, self.http.request(request)).await {
+            Ok(Ok(response)) => Attempt::Response(response),
+            Ok(Err(e)) => Attempt::Transport(format!("S3 connection error: {e}")),
+            Err(_) => Attempt::Transport("S3 request timed out".to_owned()),
         }
     }
 
     /// 发送并按 §4.5 重试。HTTP 响应（含重试用尽后的错误状态）以 [`Reply`]
-    /// 返回，由调用方映射；只有传输层失败用尽时返回 [`TransportError`]。
+    /// 返回，由调用方映射；错误状态的响应体已读入。只有传输层失败用尽、
+    /// 请求构造失败或响应体超限时返回 [`TransportError`]。
     pub(crate) async fn send(&self, req: &S3Request) -> Result<Reply, TransportError> {
-        let start = Instant::now();
+        let deadline = Instant::now() + self.policy.max_elapsed;
         let mut prior_unknown = false;
         let mut retry = 0u32;
         loop {
-            let outcome = self.attempt(req).await;
-            let (retryable, unknown, result) = match outcome {
-                Err(message) => (true, true, Err(message)),
-                Ok(response) => {
+            let attempt_deadline = (Instant::now() + self.policy.request_timeout).min(deadline);
+            let (retryable, unknown, result) = match self.attempt(req, attempt_deadline).await {
+                Attempt::Build(message) => return Err(TransportError { message }),
+                Attempt::Transport(message) => (true, true, Err(message)),
+                Attempt::Response(response) => {
                     let status = response.status();
                     let (parts, body) = response.into_parts();
+                    let reply = |body, body_error| Reply {
+                        status,
+                        headers: parts.headers.clone(),
+                        body,
+                        prior_unknown,
+                        body_error,
+                    };
                     if status.is_success() || status.is_redirection() {
-                        return Ok(Reply {
-                            status,
-                            headers: parts.headers,
-                            body: ReplyBody::Unread(body),
-                            prior_unknown,
-                        });
+                        if !req.read_body {
+                            return Ok(reply(ReplyBody::Unread(body), None));
+                        }
+                        match read_limited(body, MAX_XML_BODY, attempt_deadline).await {
+                            Ok(bytes) => return Ok(reply(ReplyBody::Read(bytes), None)),
+                            Err(ReadError::TooLarge(message)) => {
+                                return Err(TransportError { message });
+                            }
+                            Err(ReadError::Transport(message)) => (true, true, Err(message)),
+                        }
+                    } else {
+                        let (bytes, body_error) =
+                            match read_limited(body, MAX_XML_BODY, attempt_deadline).await {
+                                Ok(bytes) => (bytes, None),
+                                Err(e) => (Bytes::new(), Some(e.message())),
+                            };
+                        let code = xml::parse_error(&String::from_utf8_lossy(&bytes))
+                            .map(|e| e.code)
+                            .unwrap_or_default();
+                        let conflict = status == StatusCode::CONFLICT;
+                        // 412 与 409 先判定，错误码不能绕过。
+                        let retryable = match status.as_u16() {
+                            412 => false,
+                            409 => req.retry_conflict,
+                            408 | 429 | 500 | 502 | 503 | 504 => true,
+                            _ => code == "SlowDown" || code == "InternalError",
+                        };
+                        let unknown = status.is_server_error() || conflict;
+                        (
+                            retryable,
+                            unknown,
+                            Ok(reply(ReplyBody::Read(bytes), body_error)),
+                        )
                     }
-                    let bytes = read_limited(body, self.policy.request_timeout)
-                        .await
-                        .unwrap_or_default();
-                    let code = xml::parse_error(&String::from_utf8_lossy(&bytes))
-                        .map(|e| e.code)
-                        .unwrap_or_default();
-                    let conflict = status == StatusCode::CONFLICT;
-                    let retryable = matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
-                        || code == "SlowDown"
-                        || code == "InternalError"
-                        || (conflict && req.retry_conflict);
-                    let unknown = status.is_server_error() || conflict;
-                    (
-                        retryable,
-                        unknown,
-                        Ok(Reply {
-                            status,
-                            headers: parts.headers,
-                            body: ReplyBody::Read(bytes),
-                            prior_unknown,
-                        }),
-                    )
                 }
             };
             let delay = self.policy.backoff(retry);
-            let exhausted = retry >= self.policy.max_retries
-                || start.elapsed() + delay > self.policy.max_elapsed;
+            let exhausted = retry >= self.policy.max_retries || Instant::now() + delay >= deadline;
             if !retryable || exhausted {
                 return result.map_err(|message| TransportError {
                     message: if retryable {

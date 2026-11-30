@@ -50,6 +50,11 @@ pub(crate) fn parse_error(text: &str) -> Option<S3ErrorBody> {
 }
 
 /// 解析 `ListBucketResult`（ListObjectsV2）。
+/// 文档根元素名是否为 `name`。
+pub(crate) fn is_root(text: &str, name: &str) -> bool {
+    roxmltree::Document::parse(text).is_ok_and(|doc| doc.root_element().tag_name().name() == name)
+}
+
 pub(crate) fn parse_list(text: &str) -> Result<ListPage, String> {
     let doc = parse(text)?;
     let root = doc.root_element();

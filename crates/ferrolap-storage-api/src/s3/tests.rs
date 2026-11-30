@@ -24,7 +24,8 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
+    Attribute, Attributes, CopyOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode,
+    PutOptions, PutPayload, TagSet,
 };
 use tokio::net::TcpListener;
 
@@ -43,8 +44,16 @@ fn fast_policy() -> RetryPolicy {
         max_elapsed: Duration::from_secs(20),
         initial_backoff: Duration::from_millis(5),
         max_backoff: Duration::from_millis(40),
-        request_timeout: Duration::from_millis(500),
-        connect_timeout: Duration::from_millis(500),
+        // 普通用例用宽松时限，避免繁忙机器上的意外重试；超时专项另设短时限。
+        request_timeout: Duration::from_secs(5),
+        connect_timeout: Duration::from_secs(2),
+    }
+}
+
+fn short_timeout_policy() -> RetryPolicy {
+    RetryPolicy {
+        request_timeout: Duration::from_millis(300),
+        ..fast_policy()
     }
 }
 
@@ -63,6 +72,8 @@ enum Fault {
     DropAfter,
     /// 延迟后正常处理（用于请求超时）。
     Delay(Duration),
+    /// 不执行请求，返回给定状态、头与响应体（模拟异常服务端）。
+    Custom(u16, Vec<(&'static str, String)>, &'static str),
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +92,8 @@ struct Logged {
 struct StoredObject {
     body: Bytes,
     etag: String,
+    /// 随对象保存并在读取时回传的头（Content-Type 等与 `x-amz-meta-*`）。
+    headers: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -91,6 +104,8 @@ struct State {
     page_size: usize,
     /// 转发目标（`None` 用替身存储）。
     upstream: Option<String>,
+    /// 请求路径中的桶名。
+    bucket: String,
 }
 
 #[derive(Clone)]
@@ -106,15 +121,16 @@ enum Action {
 
 impl FakeS3 {
     async fn start() -> Self {
-        Self::start_with(None).await
+        Self::start_with(None, BUCKET).await
     }
 
-    async fn start_with(upstream: Option<String>) -> Self {
+    async fn start_with(upstream: Option<String>, bucket: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(State {
             page_size: 2,
             upstream,
+            bucket: bucket.to_owned(),
             ..State::default()
         }));
         let fake = Self { addr, state };
@@ -153,6 +169,14 @@ impl FakeS3 {
     }
 
     fn store_with(&self, prefix: &str, credentials: Credentials) -> S3Store {
+        self.store_full(prefix, credentials, fast_policy())
+    }
+
+    fn store_with_policy(&self, prefix: &str, policy: RetryPolicy) -> S3Store {
+        self.store_full(prefix, Credentials::new(ACCESS, SECRET), policy)
+    }
+
+    fn store_full(&self, prefix: &str, credentials: Credentials, policy: RetryPolicy) -> S3Store {
         S3Store::with_policy(
             &S3Settings {
                 endpoint: self.endpoint(),
@@ -162,7 +186,7 @@ impl FakeS3 {
                 allow_http: false,
             },
             credentials,
-            fast_policy(),
+            policy,
         )
         .unwrap()
     }
@@ -193,6 +217,7 @@ impl FakeS3 {
             StoredObject {
                 body: Bytes::from_static(body),
                 etag: format!("\"{}\"", &sigv4::sha256_hex(body)[..32]),
+                headers: Vec::new(),
             },
         );
     }
@@ -207,8 +232,9 @@ impl FakeS3 {
         let method = parts.method.as_str().to_owned();
         let path = parts.uri.path().to_owned();
         let query = parts.uri.query().unwrap_or("").to_owned();
+        let bucket = self.state.lock().unwrap().bucket.clone();
         let key = path
-            .strip_prefix(&format!("/{BUCKET}/"))
+            .strip_prefix(&format!("/{bucket}/"))
             .map(percent_decode);
         let (fault, upstream) = {
             let mut state = self.state.lock().unwrap();
@@ -229,6 +255,17 @@ impl FakeS3 {
         };
         match fault {
             Some(Fault::Status(status, code)) => return Action::Respond(error(status, code)),
+            Some(Fault::Custom(status, headers, body)) => {
+                let mut builder = Response::builder().status(status);
+                for (name, value) in headers {
+                    builder = builder.header(name, value);
+                }
+                return Action::Respond(
+                    builder
+                        .body(Full::new(Bytes::from_static(body.as_bytes())))
+                        .unwrap(),
+                );
+            }
             Some(Fault::DropBefore) => return Action::Drop,
             Some(Fault::Delay(d)) => tokio::time::sleep(d).await,
             Some(Fault::DropAfter) | None => {}
@@ -261,21 +298,38 @@ impl FakeS3 {
     ) -> Response<Full<Bytes>> {
         let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
         let mut state = self.state.lock().unwrap();
+        let bucket_prefix = format!("/{}/", state.bucket);
         match (parts.method.as_str(), key) {
             ("PUT", Some(key)) => {
-                let body = match header("x-amz-copy-source") {
+                let (body, stored_headers) = match header("x-amz-copy-source") {
                     Some(source) => {
-                        let source = percent_decode(
-                            source
-                                .strip_prefix(&format!("/{BUCKET}/"))
-                                .unwrap_or(source),
-                        );
+                        let source =
+                            percent_decode(source.strip_prefix(&bucket_prefix).unwrap_or(source));
                         match state.objects.get(&source) {
-                            Some(object) => object.body.clone(),
+                            Some(object) => (object.body.clone(), object.headers.clone()),
                             None => return error(404, "NoSuchKey"),
                         }
                     }
-                    None => body,
+                    None => (
+                        body,
+                        parts
+                            .headers
+                            .iter()
+                            .filter(|(name, _)| {
+                                let name = name.as_str();
+                                name.starts_with("x-amz-meta-")
+                                    || matches!(
+                                        name,
+                                        "content-type"
+                                            | "content-encoding"
+                                            | "content-disposition"
+                                            | "content-language"
+                                            | "cache-control"
+                                    )
+                            })
+                            .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+                            .collect(),
+                    ),
                 };
                 if header("if-none-match") == Some("*") && state.objects.contains_key(key) {
                     return error(412, "PreconditionFailed");
@@ -286,12 +340,21 @@ impl FakeS3 {
                     StoredObject {
                         body,
                         etag: etag.clone(),
+                        headers: stored_headers,
                     },
                 );
+                let body = if header("x-amz-copy-source").is_some() {
+                    Bytes::from(format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                        super::xml::escape(&etag)
+                    ))
+                } else {
+                    Bytes::new()
+                };
                 Response::builder()
                     .status(200)
                     .header("etag", etag)
-                    .body(Full::new(Bytes::new()))
+                    .body(Full::new(body))
                     .unwrap()
             }
             (method @ ("GET" | "HEAD"), Some(key)) => {
@@ -314,6 +377,9 @@ impl FakeS3 {
                 let mut builder = Response::builder()
                     .header("etag", &object.etag)
                     .header("last-modified", "Fri, 24 May 2013 00:00:00 GMT");
+                for (name, value) in &object.headers {
+                    builder = builder.header(name, value);
+                }
                 let (status, slice) = match header("range").and_then(|r| parse_range(r, len)) {
                     Some(Ok(range)) => {
                         builder = builder.header(
@@ -363,6 +429,8 @@ impl FakeS3 {
                 let mut contents = Vec::new();
                 let mut prefixes: Vec<String> = Vec::new();
                 let mut truncated = None;
+                // 续页令牌取最后实际输出的条目（对象或公共前缀）。
+                let mut last: Option<String> = None;
                 for (key, object) in state.objects.range(after.clone()..) {
                     // 续页令牌是公共前缀时，跳过该前缀下的其余 key（与 S3 一致）。
                     let in_token_prefix =
@@ -370,25 +438,24 @@ impl FakeS3 {
                     if key == &after || in_token_prefix || !key.starts_with(&prefix) {
                         continue;
                     }
-                    if contents.len() + prefixes.len() == state.page_size {
-                        truncated = Some(
-                            contents
-                                .last()
-                                .map(|(k, _): &(String, StoredObject)| k.clone())
-                                .or(prefixes.last().cloned())
-                                .unwrap(),
-                        );
+                    let common = delimiter.as_ref().and_then(|d| {
+                        key[prefix.len()..]
+                            .find(d.as_str())
+                            .map(|pos| key[..prefix.len() + pos + 1].to_owned())
+                    });
+                    let is_new_entry = common.as_ref().is_none_or(|c| !prefixes.contains(c));
+                    if is_new_entry && contents.len() + prefixes.len() == state.page_size {
+                        truncated = last.clone();
                         break;
                     }
-                    if let Some(d) = &delimiter
-                        && let Some(pos) = key[prefix.len()..].find(d.as_str())
-                    {
-                        let common = key[..prefix.len() + pos + 1].to_owned();
-                        if !prefixes.contains(&common) {
+                    if let Some(common) = common {
+                        if is_new_entry {
+                            last = Some(common.clone());
                             prefixes.push(common);
                         }
                         continue;
                     }
+                    last = Some(key.clone());
                     contents.push((key.clone(), object.clone()));
                 }
                 let mut xml =
@@ -638,6 +705,12 @@ async fn put_get_head_range_delete_round_trip() {
     assert_eq!(offset.bytes().await.unwrap(), Bytes::from_static(b"89"));
     assert!(store.get_range(&path, 20..30).await.is_err());
 
+    // 空对象：流结束后再次轮询不得出错。
+    let empty = Path::from("t/1/empty");
+    store.put(&empty, PutPayload::new()).await.unwrap();
+    assert_eq!(read_all(&store, &empty).await, Bytes::new());
+    assert_eq!(store.head(&empty).await.unwrap().size, 0);
+
     store.delete(&path).await.unwrap();
     assert!(matches!(
         store.get(&path).await.unwrap_err(),
@@ -826,7 +899,7 @@ async fn create_unknown_outcome_then_412_with_different_bytes_is_already_exists(
 #[tokio::test]
 async fn create_retries_409_and_timeouts_but_overwrite_does_not_retry_409() {
     let fake = FakeS3::start().await;
-    let store = fake.store("");
+    let store = fake.store_with_policy("", short_timeout_policy());
     fake.inject("PUT", "c", Fault::Status(409, "ConditionalRequestConflict"));
     fake.inject("PUT", "c", Fault::Delay(Duration::from_secs(2)));
     store
@@ -945,7 +1018,294 @@ async fn unsupported_modes_are_rejected() {
         matches!(err, object_store::Error::NotImplemented { .. }),
         "{err}"
     );
+    // 不支持的属性按 trait 约定报错。
+    let mut attributes = Attributes::new();
+    attributes.insert(Attribute::StorageClass, "GLACIER".into());
+    let err = store
+        .put_opts(
+            &Path::from("k"),
+            PutPayload::from_static(b"v"),
+            PutOptions {
+                attributes,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, object_store::Error::NotImplemented { .. }),
+        "{err}"
+    );
     assert!(fake.log().is_empty());
+}
+
+fn sample_attributes() -> Attributes {
+    let mut attributes = Attributes::new();
+    attributes.insert(Attribute::ContentType, "text/plain".into());
+    attributes.insert(Attribute::CacheControl, "no-cache".into());
+    attributes.insert(Attribute::ContentDisposition, "inline".into());
+    attributes.insert(Attribute::Metadata("origin".into()), "ferrolap".into());
+    attributes
+}
+
+#[tokio::test]
+async fn attributes_round_trip_and_tags_are_ignored() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let attrs = sample_attributes();
+    let mut tags = TagSet::default();
+    tags.push("k", "v");
+    store
+        .put_opts(
+            &Path::from("a"),
+            PutPayload::from_static(b"a"),
+            PutOptions {
+                attributes: attrs.clone(),
+                tags,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let got = store.get(&Path::from("a")).await.unwrap();
+    for (attribute, value) in &attrs {
+        assert_eq!(got.attributes.get(attribute), Some(value), "{attribute:?}");
+    }
+}
+
+#[tokio::test]
+async fn retry_rules_cannot_be_bypassed_by_error_codes() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    // 非 Create 的 409 带 SlowDown：不重试。
+    fake.inject("PUT", "o", Fault::Status(409, "SlowDown"));
+    let err = store
+        .put(&Path::from("o"), PutPayload::from_static(b"x"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, object_store::Error::Generic { .. }), "{err}");
+    assert_eq!(fake.count("PUT"), 1);
+
+    // 首次 Create 412 带 InternalError：直接 AlreadyExists，不重试也不读回。
+    fake.clear_log();
+    fake.inject("PUT", "c", Fault::Status(412, "InternalError"));
+    let err = store
+        .put_opts(&Path::from("c"), PutPayload::from_static(b"x"), create())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, object_store::Error::AlreadyExists { .. }),
+        "{err}"
+    );
+    assert_eq!(fake.count("PUT"), 1);
+    assert_eq!(fake.count("GET"), 0);
+
+    // 404 的 DELETE 视为成功。
+    fake.clear_log();
+    fake.inject("DELETE", "gone", Fault::Status(404, "NoSuchKey"));
+    store.delete(&Path::from("gone")).await.unwrap();
+    assert_eq!(fake.count("DELETE"), 1);
+}
+
+#[tokio::test]
+async fn server_error_text_is_not_echoed() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    fake.inject(
+        "GET",
+        "k",
+        Fault::Custom(
+            403,
+            vec![],
+            "<Error><Code>AccessDenied</Code><Message>Authorization: AWS4-HMAC-SHA256 \
+             Credential=AKIDTEST/x, Signature=deadbeef</Message></Error>",
+        ),
+    );
+    let err = store.get(&Path::from("k")).await.unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(text.contains("AccessDenied"), "{text}");
+    assert!(
+        !text.contains(ACCESS) && !text.contains("Signature") && !text.contains("deadbeef"),
+        "{text}"
+    );
+    fake.inject(
+        "GET",
+        "k",
+        Fault::Custom(
+            400,
+            vec![],
+            "<Error><Code>Bad Credential=AKIDTEST</Code></Error>",
+        ),
+    );
+    let err = store.get(&Path::from("k")).await.unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains(ACCESS), "{text}");
+}
+
+#[tokio::test]
+async fn range_responses_are_validated() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    fake.raw_put("k", b"0123456789");
+    fake.raw_put("empty", b"");
+    let k = Path::from("k");
+
+    // 返回区间与请求不符。
+    fake.inject(
+        "GET",
+        "k",
+        Fault::Custom(206, vec![("content-range", "bytes 0-2/10".into())], "012"),
+    );
+    assert!(store.get_range(&k, 2..5).await.is_err());
+    // 异常 Content-Range 不得溢出 panic。
+    fake.inject(
+        "GET",
+        "k",
+        Fault::Custom(
+            206,
+            vec![(
+                "content-range",
+                format!("bytes 0-{}/{}", u64::MAX, u64::MAX),
+            )],
+            "",
+        ),
+    );
+    assert!(store.get_range(&k, 2..5).await.is_err());
+    // 响应体比声明的区间短。
+    fake.inject(
+        "GET",
+        "k",
+        Fault::Custom(206, vec![("content-range", "bytes 2-4/10".into())], "23"),
+    );
+    assert!(store.get_range(&k, 2..5).await.is_err());
+    // 正常区间。
+    assert_eq!(
+        store.get_range(&k, 2..5).await.unwrap(),
+        Bytes::from_static(b"234")
+    );
+
+    // Suffix(0) 与空对象上的 suffix：空区间。
+    let r = store
+        .get_opts(&k, GetOptions::new().with_range(Some(GetRange::Suffix(0))))
+        .await
+        .unwrap();
+    assert_eq!(r.range, 10..10);
+    assert!(r.bytes().await.unwrap().is_empty());
+    let r = store
+        .get_opts(
+            &Path::from("empty"),
+            GetOptions::new().with_range(Some(GetRange::Suffix(3))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.range, 0..0);
+    assert!(r.bytes().await.unwrap().is_empty());
+    let r = store
+        .get_opts(&k, GetOptions::new().with_range(Some(GetRange::Suffix(30))))
+        .await
+        .unwrap();
+    assert_eq!(r.range, 0..10);
+}
+
+#[tokio::test]
+async fn copy_requires_a_copy_result_body() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    fake.raw_put("src", b"s");
+    for body in [
+        "<Error><Code>InternalError</Code><Message>x</Message></Error>",
+        "",
+        "<Other/>",
+    ] {
+        fake.inject("PUT", "dst", Fault::Custom(200, vec![], body));
+        let err = store
+            .copy(&Path::from("src"), &Path::from("dst"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, object_store::Error::Generic { .. }), "{err}");
+    }
+    store
+        .copy(&Path::from("src"), &Path::from("dst"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn create_read_back_rejects_partial_responses() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    fake.raw_put("c", b"payload-and-more");
+    // 先前尝试结果不明，重试得到 412；读回返回与载荷相同的片段（206）不能算成功。
+    fake.inject("PUT", "c", Fault::Status(503, "SlowDown"));
+    fake.inject(
+        "GET",
+        "c",
+        Fault::Custom(
+            206,
+            vec![("content-range", "bytes 0-6/16".into())],
+            "payload",
+        ),
+    );
+    let err = store
+        .put_opts(
+            &Path::from("c"),
+            PutPayload::from_static(b"payload"),
+            create(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, object_store::Error::Generic { .. }), "{err}");
+    // 完整读回：长度不同即 AlreadyExists。
+    fake.inject("PUT", "c", Fault::Status(503, "SlowDown"));
+    let err = store
+        .put_opts(
+            &Path::from("c"),
+            PutPayload::from_static(b"payload"),
+            create(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, object_store::Error::AlreadyExists { .. }),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn list_rejects_a_repeated_continuation_token() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    const PAGE: &str = "<ListBucketResult><IsTruncated>true</IsTruncated>\
+        <NextContinuationToken>t</NextContinuationToken></ListBucketResult>";
+    fake.inject("GET", "", Fault::Custom(200, vec![], PAGE));
+    fake.inject("GET", "", Fault::Custom(200, vec![], PAGE));
+    let result: object_store::Result<Vec<_>> = store.list(None).try_collect().await;
+    assert!(result.is_err());
+    fake.inject("GET", "", Fault::Custom(200, vec![], PAGE));
+    fake.inject("GET", "", Fault::Custom(200, vec![], PAGE));
+    assert!(store.list_with_delimiter(None).await.is_err());
+}
+
+#[tokio::test]
+async fn total_deadline_bounds_the_whole_call() {
+    let fake = FakeS3::start().await;
+    let store = fake.store_with_policy(
+        "",
+        RetryPolicy {
+            max_retries: 10,
+            max_elapsed: Duration::from_millis(800),
+            request_timeout: Duration::from_secs(5),
+            ..fast_policy()
+        },
+    );
+    fake.raw_put("k", b"v");
+    fake.inject("GET", "k", Fault::Delay(Duration::from_secs(3)));
+    let start = std::time::Instant::now();
+    let err = store.get(&Path::from("k")).await.unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(matches!(err, object_store::Error::Generic { .. }), "{err}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(fake.count("GET"), 1);
 }
 
 #[test]
@@ -974,6 +1334,8 @@ fn endpoint_validation() {
         "http://127.0.0.1:9000/bucket",
         "ftp://127.0.0.1",
         "127.0.0.1:9000",
+        "http://user:pass@127.0.0.1:9000",
+        "http://127.0.0.1:9000#frag",
     ] {
         let err = S3Store::new(&settings(bad, true), creds()).unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{bad}: {err}");
@@ -1032,6 +1394,32 @@ fn random_prefix() -> String {
     format!("ferrolap-test/{}", uuid::Uuid::now_v7())
 }
 
+/// 运行用例体；无论成功还是断言失败都清理前缀，失败时再重新抛出。
+async fn with_cleanup<F>(store: &S3Store, body: F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    use futures::FutureExt;
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    match outcome {
+        Ok(()) => cleanup(store).await,
+        Err(panic) => {
+            // 尽力清理，不让清理错误掩盖原始失败。
+            if let Ok(paths) = store
+                .list(None)
+                .map_ok(|m| m.location)
+                .try_collect::<Vec<Path>>()
+                .await
+            {
+                for path in paths {
+                    let _ = store.delete(&path).await;
+                }
+            }
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
 async fn cleanup(store: &S3Store) {
     let paths: Vec<Path> = store
         .list(None)
@@ -1050,143 +1438,206 @@ async fn cleanup(store: &S3Store) {
 async fn s3_minio_object_semantics() {
     let env = minio_env();
     let store = minio_store(&env, &env.endpoint, &random_prefix());
-    let path = Path::from("t/1/data/a b+c.parquet");
-    store
-        .put(&path, PutPayload::from_static(b"0123456789"))
-        .await
-        .unwrap();
-    assert_eq!(
-        read_all(&store, &path).await,
-        Bytes::from_static(b"0123456789")
-    );
-    assert_eq!(store.head(&path).await.unwrap().size, 10);
-    assert_eq!(
-        store.get_range(&path, 2..5).await.unwrap(),
-        Bytes::from_static(b"234")
-    );
-    let suffix = store
-        .get_opts(
-            &path,
-            GetOptions::new().with_range(Some(GetRange::Suffix(3))),
-        )
-        .await
-        .unwrap();
-    assert_eq!(suffix.range, 7..10);
-    assert_eq!(suffix.bytes().await.unwrap(), Bytes::from_static(b"789"));
-
-    let err = store
-        .put_opts(&path, PutPayload::from_static(b"0123456789"), create())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, object_store::Error::AlreadyExists { .. }),
-        "{err}"
-    );
-    store
-        .put_opts(
-            &Path::from("t/1/new"),
-            PutPayload::from_static(b"n"),
-            create(),
-        )
-        .await
-        .unwrap();
-
-    for i in 0..5 {
+    with_cleanup(&store, async {
+        let path = Path::from("t/1/data/a b+c.parquet");
         store
-            .put(
-                &Path::from(format!("t/2/f{i}")),
-                PutPayload::from_static(b"x"),
+            .put(&path, PutPayload::from_static(b"0123456789"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_all(&store, &path).await,
+            Bytes::from_static(b"0123456789")
+        );
+        assert_eq!(store.head(&path).await.unwrap().size, 10);
+        store
+            .put(&Path::from("t/1/empty"), PutPayload::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_all(&store, &Path::from("t/1/empty")).await,
+            Bytes::new()
+        );
+        assert_eq!(
+            store.get_range(&path, 2..5).await.unwrap(),
+            Bytes::from_static(b"234")
+        );
+        let suffix = store
+            .get_opts(
+                &path,
+                GetOptions::new().with_range(Some(GetRange::Suffix(3))),
             )
             .await
             .unwrap();
-    }
-    let listed: Vec<Path> = store
-        .list(Some(&Path::from("t/2")))
-        .map_ok(|m| m.location)
-        .try_collect()
-        .await
-        .unwrap();
-    assert_eq!(listed.len(), 5);
-    let grouped = store
-        .list_with_delimiter(Some(&Path::from("t")))
-        .await
-        .unwrap();
-    assert_eq!(
-        grouped.common_prefixes,
-        vec![Path::from("t/1"), Path::from("t/2")]
-    );
-    store
-        .copy_opts(&path, &Path::from("t/3/copy"), CopyOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        read_all(&store, &Path::from("t/3/copy")).await,
-        Bytes::from_static(b"0123456789")
-    );
-    store.delete(&Path::from("t/missing")).await.unwrap();
-    assert!(matches!(
-        store.get(&Path::from("t/missing")).await.unwrap_err(),
-        object_store::Error::NotFound { .. }
-    ));
-    cleanup(&store).await;
+        assert_eq!(suffix.range, 7..10);
+        assert_eq!(suffix.bytes().await.unwrap(), Bytes::from_static(b"789"));
+
+        let err = store
+            .put_opts(&path, PutPayload::from_static(b"0123456789"), create())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, object_store::Error::AlreadyExists { .. }),
+            "{err}"
+        );
+        store
+            .put_opts(
+                &Path::from("t/1/new"),
+                PutPayload::from_static(b"n"),
+                create(),
+            )
+            .await
+            .unwrap();
+
+        for i in 0..5 {
+            store
+                .put(
+                    &Path::from(format!("t/2/f{i}")),
+                    PutPayload::from_static(b"x"),
+                )
+                .await
+                .unwrap();
+        }
+        let listed: Vec<Path> = store
+            .list(Some(&Path::from("t/2")))
+            .map_ok(|m| m.location)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 5);
+        let grouped = store
+            .list_with_delimiter(Some(&Path::from("t")))
+            .await
+            .unwrap();
+        assert_eq!(
+            grouped.common_prefixes,
+            vec![Path::from("t/1"), Path::from("t/2")]
+        );
+        store
+            .copy_opts(&path, &Path::from("t/3/copy"), CopyOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_all(&store, &Path::from("t/3/copy")).await,
+            Bytes::from_static(b"0123456789")
+        );
+        store.delete(&Path::from("t/missing")).await.unwrap();
+        assert!(matches!(
+            store.get(&Path::from("t/missing")).await.unwrap_err(),
+            object_store::Error::NotFound { .. }
+        ));
+
+        // `%`、非 ASCII 与空格的 key 往返。
+        let odd = Path::from("t/4/pct%é ü");
+        store
+            .put(&odd, PutPayload::from_static(b"odd"))
+            .await
+            .unwrap();
+        assert_eq!(read_all(&store, &odd).await, Bytes::from_static(b"odd"));
+        let listed: Vec<Path> = store
+            .list(Some(&Path::from("t/4")))
+            .map_ok(|m| m.location)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(listed, vec![odd.clone()]);
+
+        // 空区间与空对象上的 suffix。
+        let empty_suffix = store
+            .get_opts(
+                &path,
+                GetOptions::new().with_range(Some(GetRange::Suffix(0))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_suffix.range, 10..10);
+        assert!(empty_suffix.bytes().await.unwrap().is_empty());
+        let on_empty = store
+            .get_opts(
+                &Path::from("t/1/empty"),
+                GetOptions::new().with_range(Some(GetRange::Suffix(3))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(on_empty.range, 0..0);
+
+        // 支持的属性往返，标签被忽略。
+        let attrs = sample_attributes();
+        store
+            .put_opts(
+                &Path::from("t/5/attrs"),
+                PutPayload::from_static(b"a"),
+                PutOptions {
+                    attributes: attrs.clone(),
+                    tags: TagSet::default(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let got = store.get(&Path::from("t/5/attrs")).await.unwrap();
+        for (attribute, value) in &attrs {
+            assert_eq!(got.attributes.get(attribute), Some(value), "{attribute:?}");
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
 #[ignore = "needs local MinIO: FERROLAP_TEST_S3_ENDPOINT / FERROLAP_TEST_S3_BUCKET / AWS_*"]
 async fn s3_minio_create_retry_trap_through_fault_proxy() {
     let env = minio_env();
-    let proxy = FakeS3::start_with(Some(env.endpoint.clone())).await;
+    let proxy = FakeS3::start_with(Some(env.endpoint.clone()), &env.bucket).await;
     let prefix = random_prefix();
     let store = minio_store(&env, &proxy.endpoint(), &prefix);
+    with_cleanup(&store, async {
+        // 第一次 PUT 已在 MinIO 生效但响应丢失；重试得到 412，读回字节相同即成功。
+        proxy.inject("PUT", "same", Fault::DropAfter);
+        store
+            .put_opts(
+                &Path::from("same"),
+                PutPayload::from_static(b"payload"),
+                create(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy.count("PUT"), 2);
+        assert_eq!(proxy.count("GET"), 1);
 
-    // 第一次 PUT 已在 MinIO 生效但响应丢失；重试得到 412，读回字节相同即成功。
-    proxy.inject("PUT", "same", Fault::DropAfter);
-    store
-        .put_opts(
-            &Path::from("same"),
-            PutPayload::from_static(b"payload"),
-            create(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(proxy.count("PUT"), 2);
-    assert_eq!(proxy.count("GET"), 1);
+        // 已有不同字节：先前尝试结果不明（503），重试 412，字节不同 → AlreadyExists。
+        store
+            .put(&Path::from("diff"), PutPayload::from_static(b"other"))
+            .await
+            .unwrap();
+        proxy.clear_log();
+        proxy.inject("PUT", "diff", Fault::Status(503, "SlowDown"));
+        let err = store
+            .put_opts(
+                &Path::from("diff"),
+                PutPayload::from_static(b"payload"),
+                create(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, object_store::Error::AlreadyExists { .. }),
+            "{err}"
+        );
 
-    // 已有不同字节：先前尝试结果不明（503），重试 412，字节不同 → AlreadyExists。
-    store
-        .put(&Path::from("diff"), PutPayload::from_static(b"other"))
-        .await
-        .unwrap();
-    proxy.clear_log();
-    proxy.inject("PUT", "diff", Fault::Status(503, "SlowDown"));
-    let err = store
-        .put_opts(
-            &Path::from("diff"),
-            PutPayload::from_static(b"payload"),
-            create(),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, object_store::Error::AlreadyExists { .. }),
-        "{err}"
-    );
-
-    // 首次即 412：不读回。
-    proxy.clear_log();
-    let err = store
-        .put_opts(
-            &Path::from("same"),
-            PutPayload::from_static(b"payload"),
-            create(),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, object_store::Error::AlreadyExists { .. }),
-        "{err}"
-    );
-    assert_eq!(proxy.count("GET"), 0);
-
-    cleanup(&store).await;
+        // 首次即 412：不读回。
+        proxy.clear_log();
+        let err = store
+            .put_opts(
+                &Path::from("same"),
+                PutPayload::from_static(b"payload"),
+                create(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, object_store::Error::AlreadyExists { .. }),
+            "{err}"
+        );
+        assert_eq!(proxy.count("GET"), 0);
+    })
+    .await;
 }

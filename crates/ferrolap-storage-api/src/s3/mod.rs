@@ -35,9 +35,9 @@ use http_body_util::BodyExt;
 use hyper::{Method, StatusCode, Uri};
 use object_store::path::Path;
 use object_store::{
-    Attribute, CopyMode, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload,
-    ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult,
+    Attribute, Attributes, CopyMode, CopyOptions, GetOptions, GetRange, GetResult,
+    GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
 use ferrolap_common::{Error, Result};
@@ -65,6 +65,12 @@ pub struct S3Settings {
 /// 校验 endpoint：只接受 `http://host[:port]`；`https` 返回 Unsupported；
 /// 非回环地址须 `allow_http`。
 fn validate_endpoint(settings: &S3Settings) -> Result<Uri> {
+    // 按原始输入拒绝 fragment（解析后会被丢弃）。
+    if settings.endpoint.contains('#') {
+        return Err(Error::invalid_argument(
+            "storage.s3.endpoint must not contain a fragment",
+        ));
+    }
     let uri: Uri = settings
         .endpoint
         .parse()
@@ -81,6 +87,11 @@ fn validate_endpoint(settings: &S3Settings) -> Result<Uri> {
                 "storage.s3.endpoint must start with http://",
             ));
         }
+    }
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err(Error::invalid_argument(
+            "storage.s3.endpoint must not contain user information",
+        ));
     }
     let host = uri
         .host()
@@ -158,6 +169,36 @@ impl fmt::Display for S3Store {
 }
 
 impl S3Store {
+    /// 空区间的 suffix 读：HEAD 取元数据，返回 `size..size` 与空流。
+    /// 非空对象上的 416 不应出现，按错误返回。
+    async fn empty_suffix(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let n = match options.range {
+            Some(GetRange::Suffix(n)) => n,
+            _ => return Err(generic("internal: empty_suffix without a suffix range")),
+        };
+        let head = GetOptions {
+            head: true,
+            range: None,
+            ..options
+        };
+        let result = self.get_opts(location, head).await?;
+        let size = result.meta.size;
+        if n != 0 && size != 0 {
+            return Err(generic(format!(
+                "S3 rejected suffix range {n} on an object of {size} bytes"
+            )));
+        }
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(stream::empty().boxed()),
+            range: size..size,
+            ..result
+        })
+    }
+
     /// 校验参数并构造；不发请求。
     pub fn new(settings: &S3Settings, credentials: Credentials) -> Result<Self> {
         Self::with_policy(settings, credentials, RetryPolicy::default())
@@ -241,16 +282,20 @@ fn transport(error: TransportError) -> object_store::Error {
     generic(error.message)
 }
 
-/// 把错误状态映射为 object_store 错误。消息不含签名或凭据。
-async fn status_error(
-    reply: Reply,
-    path: &str,
-    timeout: std::time::Duration,
-) -> object_store::Error {
+/// 把错误状态映射为 object_store 错误。消息只含状态码、白名单形式的错误码和
+/// 本地生成的说明；服务端的自由文本不回显（可能回显请求头与签名）。
+fn status_error(reply: &Reply, path: &str) -> object_store::Error {
     let status = reply.status;
-    let body = reply.error_body(timeout).await;
-    let detail = format!("S3 {status} {} {}", body.code, body.message);
-    let source = detail.trim().to_owned().into();
+    let body = reply.error_body();
+    let mut detail = format!("S3 {status}");
+    if let Some(code) = client::safe_code(&body.code) {
+        detail.push(' ');
+        detail.push_str(code);
+    }
+    if reply.body_error.is_some() {
+        detail.push_str(" (error body unreadable)");
+    }
+    let source = detail.into();
     match status {
         StatusCode::NOT_FOUND => object_store::Error::NotFound {
             path: path.to_owned(),
@@ -301,7 +346,12 @@ fn parse_content_range(value: &str) -> Option<(Range<u64>, u64)> {
     let start: u64 = start.parse().ok()?;
     let end: u64 = end.parse().ok()?;
     let total: u64 = total.parse().ok()?;
-    (start <= end && end < total).then_some((start..end + 1, total))
+    // 先校验 end < total，再做加法，避免溢出。
+    if start <= end && end < total {
+        Some((start..end + 1, total))
+    } else {
+        None
+    }
 }
 
 fn range_header(range: &GetRange) -> object_store::Result<String> {
@@ -315,6 +365,71 @@ fn range_header(range: &GetRange) -> object_store::Result<String> {
         GetRange::Offset(o) => Ok(format!("bytes={o}-")),
         GetRange::Suffix(n) => Ok(format!("bytes=-{n}")),
     }
+}
+
+/// 支持的属性与对应的 HTTP 头。
+fn attribute_header(attribute: &Attribute) -> Option<String> {
+    Some(match attribute {
+        Attribute::ContentDisposition => "content-disposition".to_owned(),
+        Attribute::ContentEncoding => "content-encoding".to_owned(),
+        Attribute::ContentLanguage => "content-language".to_owned(),
+        Attribute::ContentType => "content-type".to_owned(),
+        Attribute::CacheControl => "cache-control".to_owned(),
+        Attribute::Metadata(key) => {
+            let valid = !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !valid {
+                return None;
+            }
+            format!("x-amz-meta-{}", key.to_ascii_lowercase())
+        }
+        _ => return None,
+    })
+}
+
+/// 把属性加到请求头；不支持的属性按 trait 约定报错。
+pub(crate) fn apply_attributes(
+    mut req: S3Request,
+    attributes: &Attributes,
+) -> object_store::Result<S3Request> {
+    for (attribute, value) in attributes {
+        let Some(name) = attribute_header(attribute) else {
+            return Err(object_store::Error::NotImplemented {
+                operation: format!("put with attribute {attribute:?}"),
+                implementer: STORE.to_owned(),
+            });
+        };
+        req = req.header(&name, value.as_ref());
+    }
+    Ok(req)
+}
+
+/// 从响应头恢复支持的属性。
+fn attributes_from_headers(reply: &Reply) -> Attributes {
+    let mut attributes = Attributes::new();
+    for (attribute, name) in [
+        (Attribute::ContentDisposition, "content-disposition"),
+        (Attribute::ContentEncoding, "content-encoding"),
+        (Attribute::ContentLanguage, "content-language"),
+        (Attribute::ContentType, "content-type"),
+        (Attribute::CacheControl, "cache-control"),
+    ] {
+        if let Some(value) = reply.header(name) {
+            attributes.insert(attribute, value.to_owned().into());
+        }
+    }
+    for (name, value) in &reply.headers {
+        if let (Some(key), Ok(value)) = (name.as_str().strip_prefix("x-amz-meta-"), value.to_str())
+        {
+            attributes.insert(
+                Attribute::Metadata(key.to_owned().into()),
+                value.to_owned().into(),
+            );
+        }
+    }
+    attributes
 }
 
 fn payload_bytes(payload: PutPayload) -> Bytes {
@@ -357,22 +472,50 @@ impl Inner {
             req = req.header("if-unmodified-since", time::http_date(SystemTime::from(t)));
         }
         let reply = self.send(&req).await?;
+        // 空对象上的 suffix 范围：S3 返回 416，由调用方按空区间处理。
+        if reply.status == StatusCode::RANGE_NOT_SATISFIABLE
+            && matches!(options.range, Some(GetRange::Suffix(_)))
+            && !options.head
+        {
+            return Ok(reply);
+        }
         if reply.status == StatusCode::NOT_MODIFIED || !reply.status.is_success() {
-            return Err(status_error(reply, location.as_ref(), self.timeout()).await);
+            return Err(status_error(&reply, location.as_ref()));
         }
         Ok(reply)
     }
 
-    /// 读取整个对象（Create 陷阱比较用）。
-    async fn get_all(&self, location: &Path) -> object_store::Result<Bytes> {
-        let reply = self.get_reply(location, &GetOptions::default()).await?;
-        match reply.body {
-            ReplyBody::Read(bytes) => Ok(bytes),
-            ReplyBody::Unread(body) => body
-                .collect()
-                .await
-                .map(|c| c.to_bytes())
-                .map_err(|e| generic(format!("reading S3 object: {e}"))),
+    /// 判断已有对象是否与 `expected` 字节完全相同（Create 陷阱比较用）。
+    /// 只接受完整 200 响应：声明长度须等于 `expected`，在截止时间前以正常
+    /// EOF 读完，读到的字节数与内容都相同才返回 `true`。
+    async fn same_bytes(&self, location: &Path, expected: &Bytes) -> object_store::Result<bool> {
+        let reply = self
+            .send(&S3Request::new(Method::GET, Some(self.key(location))))
+            .await?;
+        if reply.status != StatusCode::OK {
+            if reply.status.is_success() {
+                return Err(generic(format!(
+                    "S3 returned {} for a full read-back GET",
+                    reply.status
+                )));
+            }
+            return Err(status_error(&reply, location.as_ref()));
+        }
+        let declared: Option<u64> = reply.header("content-length").and_then(|v| v.parse().ok());
+        match declared {
+            None => return Err(generic("S3 read-back GET without Content-Length")),
+            Some(len) if len != expected.len() as u64 => return Ok(false),
+            Some(_) => {}
+        }
+        let ReplyBody::Unread(body) = reply.body else {
+            return Err(generic("S3 read-back body already consumed"));
+        };
+        let deadline = std::time::Instant::now() + self.timeout();
+        // 上限比期望多 1 字节：超出即说明对象更长。
+        match client::read_limited(body, expected.len() + 1, deadline).await {
+            Ok(bytes) => Ok(bytes == *expected),
+            Err(client::ReadError::TooLarge(_)) => Ok(false),
+            Err(client::ReadError::Transport(message)) => Err(generic(message)),
         }
     }
 
@@ -392,17 +535,12 @@ impl Inner {
                 });
             }
         };
-        if !opts.tags.encoded().is_empty() {
-            return Err(object_store::Error::NotImplemented {
-                operation: "put with tags".to_owned(),
-                implementer: STORE.to_owned(),
-            });
-        }
+        // 标签不支持：按 trait 约定忽略。
         let body = payload_bytes(payload);
-        let mut req = S3Request::new(Method::PUT, Some(self.key(location))).body(body.clone());
-        if let Some(content_type) = opts.attributes.get(&Attribute::ContentType) {
-            req = req.header("content-type", content_type.as_ref());
-        }
+        let mut req = apply_attributes(
+            S3Request::new(Method::PUT, Some(self.key(location))).body(body.clone()),
+            &opts.attributes,
+        )?;
         if create {
             req = req.header("if-none-match", "*");
             req.retry_conflict = true;
@@ -423,8 +561,7 @@ impl Inner {
                 });
             }
             // 先前尝试结果不明：读回整份字节比较（ETag 不作为相同的依据）。
-            let existing = self.get_all(location).await?;
-            if existing == body {
+            if self.same_bytes(location, &body).await? {
                 return Ok(PutResult {
                     e_tag: None,
                     version: None,
@@ -435,7 +572,7 @@ impl Inner {
                 source: "S3 412 after an unknown-outcome attempt: existing bytes differ".into(),
             });
         }
-        Err(status_error(reply, location.as_ref(), self.timeout()).await)
+        Err(status_error(&reply, location.as_ref()))
     }
 
     async fn delete(&self, location: &Path) -> object_store::Result<()> {
@@ -445,7 +582,7 @@ impl Inner {
         if reply.status.is_success() || reply.status == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        Err(status_error(reply, location.as_ref(), self.timeout()).await)
+        Err(status_error(&reply, location.as_ref()))
     }
 
     async fn list_page(
@@ -468,12 +605,12 @@ impl Inner {
         if let Some(after) = start_after {
             req = req.query("start-after", after);
         }
-        let reply = self.send(&req).await?;
+        let reply = self.send(&req.read_body()).await?;
         if !reply.status.is_success() {
-            return Err(status_error(reply, prefix, self.timeout()).await);
+            return Err(status_error(&reply, prefix));
         }
-        let bytes = reply.bytes(self.timeout()).await.map_err(generic)?;
-        xml::parse_list(&String::from_utf8_lossy(&bytes)).map_err(generic)
+        let bytes = reply.read_bytes().map_err(generic)?;
+        xml::parse_list(&String::from_utf8_lossy(bytes)).map_err(generic)
     }
 
     fn object_meta(&self, object: xml::ListedObject) -> object_store::Result<ObjectMeta> {
@@ -489,20 +626,41 @@ impl Inner {
 }
 
 /// 流式读取对象体；每块之间超过 `idle` 未到数据即报错，避免连接停滞时永久挂起。
+/// 总字节数须恰为 `expected`，否则报错（截断或多出都不当作成功）。
 fn body_stream(
     body: hyper::body::Incoming,
     idle: std::time::Duration,
+    expected: u64,
 ) -> BoxStream<'static, object_store::Result<Bytes>> {
     let data = body.into_data_stream();
-    stream::unfold(Some(data), move |state| async move {
-        let mut data = state?;
+    stream::unfold(Some((data, 0u64)), move |state| async move {
+        let (mut data, seen) = state?;
         match tokio::time::timeout(idle, data.next()).await {
-            Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some(data))),
+            Ok(Some(Ok(chunk))) => {
+                let seen = seen + chunk.len() as u64;
+                if seen > expected {
+                    return Some((
+                        Err(generic(format!(
+                            "S3 object body longer than the expected {expected} bytes"
+                        ))),
+                        None,
+                    ));
+                }
+                Some((Ok(chunk), Some((data, seen))))
+            }
             Ok(Some(Err(e))) => Some((Err(generic(format!("reading S3 object body: {e}"))), None)),
-            Ok(None) => None,
+            Ok(None) if seen == expected => None,
+            Ok(None) => Some((
+                Err(generic(format!(
+                    "S3 object body ended after {seen} of {expected} bytes"
+                ))),
+                None,
+            )),
             Err(_) => Some((Err(generic("reading S3 object body timed out")), None)),
         }
     })
+    // 结束后可能被再次轮询（object_store `collect_bytes` 会这样做）。
+    .fuse()
     .boxed()
 }
 
@@ -527,7 +685,11 @@ fn list_stream(
                 State::Next(token) => Some(token),
             };
             let after = if token.is_none() { start_after } else { None };
+            let current = token.clone();
             let page: xml::ListPage = inner.list_page(&prefix, false, token, after).await?;
+            if page.next_token.is_some() && page.next_token == current {
+                return Err(generic("S3 list returned a repeated continuation token"));
+            }
             let next = page.next_token.map_or(State::Done, State::Next);
             let metas: Vec<object_store::Result<ObjectMeta>> = page
                 .objects
@@ -568,18 +730,48 @@ impl ObjectStore for S3Store {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        // Suffix(0) 是空区间；S3 不接受 `bytes=-0`，改用 HEAD 取元数据。
+        if matches!(options.range, Some(GetRange::Suffix(0))) && !options.head {
+            return self.empty_suffix(location, options).await;
+        }
         let reply = self.inner.get_reply(location, &options).await?;
+        if reply.status == StatusCode::RANGE_NOT_SATISFIABLE {
+            // 只有 suffix 范围会到这里：空对象上的 suffix 按空区间返回。
+            return self.empty_suffix(location, options).await;
+        }
         let (range, size) = if options.head {
             let size = reply
                 .header("content-length")
                 .and_then(|v| v.parse().ok())
                 .ok_or_else(|| generic("S3 HEAD response without Content-Length"))?;
             (0..size, size)
+        } else if reply.status == StatusCode::PARTIAL_CONTENT
+            && matches!(options.range, Some(GetRange::Suffix(_)))
+            && reply
+                .header("content-range")
+                .and_then(|v| v.rsplit_once('/'))
+                .is_some_and(|(_, total)| total.trim() == "0")
+        {
+            // 部分实现对空对象上的 suffix 返回 206 与 `/0` 总长：同样按空区间处理。
+            return self.empty_suffix(location, options).await;
         } else if reply.status == StatusCode::PARTIAL_CONTENT {
-            reply
+            let requested = options
+                .range
+                .as_ref()
+                .ok_or_else(|| generic("S3 returned 206 for a request without a range"))?;
+            let (range, total) = reply
                 .header("content-range")
                 .and_then(parse_content_range)
-                .ok_or_else(|| generic("S3 206 response without a valid Content-Range"))?
+                .ok_or_else(|| generic("S3 206 response without a valid Content-Range"))?;
+            let expected = requested
+                .as_range(total)
+                .map_err(|e| generic(format!("invalid range for object of {total} bytes: {e}")))?;
+            if range != expected {
+                return Err(generic(format!(
+                    "S3 returned range {range:?} but {expected:?} was requested"
+                )));
+            }
+            (range, total)
         } else if options.range.is_some() {
             return Err(generic(format!(
                 "S3 returned {} instead of 206 for a range request",
@@ -593,16 +785,23 @@ impl ObjectStore for S3Store {
             (0..size, size)
         };
         let meta = meta_from_headers(&reply, location, size);
+        let attributes = attributes_from_headers(&reply);
+        let length = range.end - range.start;
         let payload: BoxStream<'static, object_store::Result<Bytes>> = match reply.body {
             _ if options.head => stream::empty().boxed(),
-            ReplyBody::Read(bytes) => stream::once(async move { Ok(bytes) }).boxed(),
-            ReplyBody::Unread(body) => body_stream(body, self.inner.timeout()),
+            ReplyBody::Read(bytes) if bytes.len() as u64 == length => {
+                stream::once(async move { Ok(bytes) }).boxed()
+            }
+            ReplyBody::Read(_) => {
+                return Err(generic("S3 response body length does not match the range"));
+            }
+            ReplyBody::Unread(body) => body_stream(body, self.inner.timeout(), length),
         };
         Ok(GetResult {
             payload: GetResultPayload::Stream(payload),
             meta,
             range,
-            attributes: Default::default(),
+            attributes,
         })
     }
 
@@ -647,7 +846,11 @@ impl ObjectStore for S3Store {
             objects: Vec::new(),
         };
         loop {
+            let current = token.clone();
             let page = self.inner.list_page(&key_prefix, true, token, None).await?;
+            if page.next_token.is_some() && page.next_token == current {
+                return Err(generic("S3 list returned a repeated continuation token"));
+            }
             for common in page.common_prefixes {
                 let trimmed = common.trim_end_matches('/');
                 result.common_prefixes.push(self.inner.location(trimmed)?);
@@ -680,18 +883,22 @@ impl ObjectStore for S3Store {
             sigv4::uri_encode(&self.inner.key(from), true)
         );
         let req = S3Request::new(Method::PUT, Some(self.inner.key(to)))
-            .header("x-amz-copy-source", source);
+            .header("x-amz-copy-source", source)
+            .read_body();
         let reply = self.inner.send(&req).await?;
         if !reply.status.is_success() {
-            return Err(status_error(reply, from.as_ref(), self.inner.timeout()).await);
+            return Err(status_error(&reply, from.as_ref()));
         }
-        // CopyObject 的 200 响应体也可能是 <Error>。
-        let bytes = reply.bytes(self.inner.timeout()).await.map_err(generic)?;
-        if let Some(error) = xml::parse_error(&String::from_utf8_lossy(&bytes)) {
-            return Err(generic(format!(
-                "S3 copy failed: {} {}",
-                error.code, error.message
-            )));
+        // CopyObject 的 200 响应体也可能是 <Error>；只有 <CopyObjectResult> 算成功。
+        let text = String::from_utf8_lossy(reply.read_bytes().map_err(generic)?).into_owned();
+        if let Some(error) = xml::parse_error(&text) {
+            return Err(generic(match client::safe_code(&error.code) {
+                Some(code) => format!("S3 copy failed: {code}"),
+                None => "S3 copy failed".to_owned(),
+            }));
+        }
+        if !xml::is_root(&text, "CopyObjectResult") {
+            return Err(generic("S3 copy returned an unexpected response body"));
         }
         Ok(())
     }

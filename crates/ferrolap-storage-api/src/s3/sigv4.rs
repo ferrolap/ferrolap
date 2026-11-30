@@ -12,8 +12,9 @@ use sha2::{Digest, Sha256};
 pub(crate) const EMPTY_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// S3 访问凭据。只从环境变量 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 读取
-/// （存储设计 r3.24 §4.2），不进配置文件、不进日志。
+/// S3 访问凭据。配置来源约定：服务进程只经 [`Credentials::from_env`] 从环境变量
+/// `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 取得（存储设计 r3.24 §4.2），
+/// 不进配置文件、不进日志；[`Credentials::new`] 供测试与该函数内部使用。
 #[derive(Clone)]
 pub struct Credentials {
     access_key: String,
@@ -111,12 +112,24 @@ pub(crate) struct SigningInput<'a> {
     pub region: &'a str,
 }
 
+/// SigV4 头值规范化：去掉首尾空白，内部连续的 SP/HTAB 折叠为一个空格。
+pub(crate) fn normalize_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for word in value.split([' ', '\t']).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
 /// 计算 `Authorization` 头的值。
 pub(crate) fn authorization(credentials: &Credentials, input: &SigningInput<'_>) -> String {
     let mut headers: Vec<(String, String)> = input
         .headers
         .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_owned()))
+        .map(|(k, v)| (k.to_ascii_lowercase(), normalize_value(v)))
         .collect();
     headers.sort();
     let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
@@ -214,5 +227,48 @@ mod tests {
     fn credentials_debug_is_redacted() {
         let text = format!("{:?}", Credentials::new("AKID", "SECRET"));
         assert!(!text.contains("AKID") && !text.contains("SECRET"), "{text}");
+    }
+
+    /// 头值内部连续空白按 SigV4 折叠后再签名。期望值按 SigV4 规范独立计算
+    /// （规范头值为 `text/plain; charset=utf-8`）。
+    #[test]
+    fn header_values_collapse_internal_whitespace() {
+        assert_eq!(normalize_value("  a \t  b\t\tc  "), "a b c");
+        let credentials = Credentials::new(
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+        let headers = vec![
+            (
+                "content-type".to_owned(),
+                " text/plain;  \t charset=utf-8 ".to_owned(),
+            ),
+            (
+                "host".to_owned(),
+                "examplebucket.s3.amazonaws.com".to_owned(),
+            ),
+            ("range".to_owned(), "bytes=0-9".to_owned()),
+            ("x-amz-content-sha256".to_owned(), EMPTY_SHA256.to_owned()),
+            ("x-amz-date".to_owned(), "20130524T000000Z".to_owned()),
+        ];
+        let value = authorization(
+            &credentials,
+            &SigningInput {
+                method: "GET",
+                canonical_uri: "/test.txt",
+                canonical_query: "",
+                headers: &headers,
+                payload_sha256: EMPTY_SHA256,
+                amz_date: "20130524T000000Z",
+                region: "us-east-1",
+            },
+        );
+        assert!(
+            value.ends_with(
+                "SignedHeaders=content-type;host;range;x-amz-content-sha256;x-amz-date, \
+             Signature=a59d0a4bb01e00dde7f9fae353063abf17b5bef59e8ef459950d25347ffb67ca"
+            ),
+            "{value}"
+        );
     }
 }

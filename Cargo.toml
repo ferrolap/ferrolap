@@ -110,7 +110,7 @@ serde_json = { version = "=1.0.154" }
 
 # M4-04 S3 后端（存储设计 r3.24 §4.2）：自研最小 S3 客户端，不启用 object_store 的
 # aws 特性。hyper / hyper-util / http-body-util / sha2 已在锁文件中（经 axum 等），
-# 版本与锁文件一致；新增包只有 hmac 与 roxmltree。只做 http，不带 TLS。
+# 版本与锁文件一致；新增直接依赖包只有 hmac 与 roxmltree（锁文件另随之新增 subtle、try-lock、want）。只做 http，不带 TLS。
 hyper = { version = "=1.12.0" }
 hyper-util = { version = "=0.1.21" }
 http-body-util = { version = "=0.1.5" }
