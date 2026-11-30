@@ -465,6 +465,10 @@ async fn queries_after_many_commits_read_only_data_files() {
     for n in 0..COMMITS {
         sql(&server, &format!("INSERT INTO T VALUES ({n})")).await;
     }
+    // Manifest 合并默认开启：先同步收口维护任务，再量查询的对象读取，避免
+    // 后台合并读 Manifest 与查询窗口混在一起。收口后的当前 Snapshot 由提交
+    // 路径写入快照缓存，随后查询应只读数据文件。
+    server.merge_due_manifests().await.unwrap();
     let id = table_id(&server, "T").await;
     let current = head(&server, id).await;
     let before = server.snapshot_cache_metrics();

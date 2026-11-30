@@ -149,6 +149,12 @@ pub struct StorageConfig {
     /// Metadata caches (`[storage.cache]`, storage design §7).
     #[serde(default)]
     pub cache: StorageCacheConfig,
+    /// `[storage.compaction]`：Manifest 合并与数据 Compaction 参数（存储设计 §6.5）。
+    ///
+    /// Manifest 合并由 `manifest_merge` 控制（默认开启）。`enabled` 控制数据
+    /// Compaction，默认关闭；本片接入配置但不开启数据 Compaction（M6 / S5b）。
+    #[serde(default)]
+    pub compaction: StorageCompactionConfig,
 }
 
 /// `[storage.cache]`: metadata caches (storage design §7). Both values are
@@ -164,6 +170,100 @@ pub struct StorageCacheConfig {
     /// `datafusion.runtime.metadata_cache_limit`. Defaults to `"512MB"`.
     #[serde(default = "default_metadata_cache_size")]
     pub metadata_cache_size: String,
+}
+
+/// `[storage.compaction]`：Manifest 合并与数据 Compaction（存储设计 §6.5、总体方案 §7.3）。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageCompactionConfig {
+    /// 后台自动数据 Compaction（size-tiered）。默认 `false`；本片不启动该任务。
+    #[serde(default)]
+    pub enabled: bool,
+    /// Manifest 合并（只改写元数据）。默认 `true`。
+    #[serde(default = "default_true")]
+    pub manifest_merge: bool,
+    /// 当前 Snapshot 的 Manifest 数超过该值时触发合并。默认 64。
+    #[serde(default = "default_max_manifests")]
+    pub max_manifests: u32,
+    /// 数据 Compaction 单文件目标大小。初始值 `"256MB"`，本片不使用。
+    #[serde(default = "default_target_file_size")]
+    pub target_file_size: String,
+    /// 数据 Compaction 分层起始大小。初始值 `"16MB"`，本片不使用。
+    #[serde(default = "default_tier_base_size")]
+    pub tier_base_size: String,
+    /// 数据 Compaction 分层倍率。初始值 4，本片不使用。
+    #[serde(default = "default_tier_fanout")]
+    pub tier_fanout: u32,
+    /// 数据 Compaction 一层最少合并文件数。初始值 4，本片不使用。
+    #[serde(default = "default_min_merge_count")]
+    pub min_merge_count: u32,
+    /// 数据 Compaction 单次最多合并文件数。初始值 16，本片不使用。
+    #[serde(default = "default_max_merge_count")]
+    pub max_merge_count: u32,
+}
+
+impl Default for StorageCompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            manifest_merge: default_true(),
+            max_manifests: default_max_manifests(),
+            target_file_size: default_target_file_size(),
+            tier_base_size: default_tier_base_size(),
+            tier_fanout: default_tier_fanout(),
+            min_merge_count: default_min_merge_count(),
+            max_merge_count: default_max_merge_count(),
+        }
+    }
+}
+
+impl StorageCompactionConfig {
+    /// 校验 `max_manifests` 与已解析的大小字段。数据 Compaction 参数仅做格式检查。
+    pub fn validate(&self) -> Result<()> {
+        if self.max_manifests == 0 {
+            return Err(Error::invalid_argument(
+                "storage.compaction.max_manifests must be positive",
+            ));
+        }
+        for (field, raw) in [
+            (
+                "storage.compaction.target_file_size",
+                &self.target_file_size,
+            ),
+            ("storage.compaction.tier_base_size", &self.tier_base_size),
+        ] {
+            parse_size(raw).map_err(|_| {
+                Error::invalid_argument(format!(
+                    "{field} must be a size such as \"256MB\", got {raw:?}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn default_max_manifests() -> u32 {
+    64
+}
+
+fn default_target_file_size() -> String {
+    "256MB".to_owned()
+}
+
+fn default_tier_base_size() -> String {
+    "16MB".to_owned()
+}
+
+fn default_tier_fanout() -> u32 {
+    4
+}
+
+fn default_min_merge_count() -> u32 {
+    4
+}
+
+fn default_max_merge_count() -> u32 {
+    16
 }
 
 impl Default for StorageCacheConfig {
@@ -374,6 +474,7 @@ impl Default for StorageConfig {
             gc_clock_skew_margin: default_skew(),
             snapshot_retention: default_snapshot_retention(),
             cache: StorageCacheConfig::default(),
+            compaction: StorageCompactionConfig::default(),
         }
     }
 }
@@ -446,6 +547,7 @@ impl Config {
             )));
         }
         self.storage.cache.metadata_cache_bytes()?;
+        self.storage.compaction.validate()?;
         if self.storage.cache.snapshot_cache_entries == 0 {
             return Err(Error::invalid_argument(
                 "storage.cache.snapshot_cache_entries must be positive",
@@ -1008,5 +1110,70 @@ mod tests {
         // The sample file sets backend = "local"; the default when the key is
         // omitted must remain memory (issue #18 stays open; do not change it).
         assert_eq!(sample.storage.backend, StorageBackend::Local);
+    }
+
+    #[test]
+    fn omitted_storage_compaction_uses_documented_defaults() {
+        for input in ["", "[storage]\ntxn_timeout = \"25m\""] {
+            let cfg = Config::load_str(input).unwrap();
+            assert!(!cfg.storage.compaction.enabled);
+            assert!(cfg.storage.compaction.manifest_merge);
+            assert_eq!(cfg.storage.compaction.max_manifests, 64);
+            assert_eq!(cfg.storage.compaction.target_file_size, "256MB");
+            assert_eq!(cfg.storage.compaction.tier_base_size, "16MB");
+            assert_eq!(cfg.storage.compaction.tier_fanout, 4);
+            assert_eq!(cfg.storage.compaction.min_merge_count, 4);
+            assert_eq!(cfg.storage.compaction.max_merge_count, 16);
+            cfg.validate().unwrap();
+        }
+        let cfg = Config::default();
+        assert!(!cfg.storage.compaction.enabled);
+        assert!(cfg.storage.compaction.manifest_merge);
+        assert_eq!(cfg.storage.compaction.max_manifests, 64);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn sample_toml_loads_storage_compaction() {
+        let sample = Config::load_str(include_str!("../../../conf/ferrolap.toml")).unwrap();
+        assert!(!sample.storage.compaction.enabled);
+        assert!(sample.storage.compaction.manifest_merge);
+        assert_eq!(sample.storage.compaction.max_manifests, 64);
+        assert_eq!(sample.storage.compaction.target_file_size, "256MB");
+        assert_eq!(sample.storage.compaction.tier_base_size, "16MB");
+        assert_eq!(sample.storage.compaction.tier_fanout, 4);
+        assert_eq!(sample.storage.compaction.min_merge_count, 4);
+        assert_eq!(sample.storage.compaction.max_merge_count, 16);
+        sample.validate().unwrap();
+    }
+
+    #[test]
+    fn storage_compaction_keys_are_honored() {
+        let cfg = Config::load_str(
+            "[storage.compaction]\nenabled = true\nmanifest_merge = false\nmax_manifests = 8\n",
+        )
+        .unwrap();
+        assert!(cfg.storage.compaction.enabled);
+        assert!(!cfg.storage.compaction.manifest_merge);
+        assert_eq!(cfg.storage.compaction.max_manifests, 8);
+        // 其余键仍用默认；数据 Compaction 虽可写成 enabled，本片不会启动它。
+        assert_eq!(cfg.storage.compaction.target_file_size, "256MB");
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn storage_compaction_max_manifests_zero_is_rejected() {
+        let cfg = Config::load_str("[storage.compaction]\nmax_manifests = 0\n").unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("max_manifests"));
+    }
+
+    #[test]
+    fn storage_compaction_invalid_size_is_rejected() {
+        let cfg = Config::load_str("[storage.compaction]\ntarget_file_size = \"big\"\n").unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("target_file_size"));
     }
 }

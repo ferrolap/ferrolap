@@ -28,6 +28,7 @@ mod gc;
 mod head;
 mod local;
 mod manifest;
+mod manifest_merge;
 mod mem;
 mod mem_commit;
 mod mem_lookup;
@@ -75,6 +76,11 @@ pub use manifest::{
     SegmentFormatId, Snapshot, SnapshotOp, SnapshotSet, StatValue, TABLE_HEAD_FORMAT_VERSION,
     TableHead, TableSummary, new_file_id,
 };
+pub use manifest_merge::{
+    aggregate_manifest_refs, concat_manifest_files, replace_pending, select_manifests_to_merge,
+    write_merged_manifest,
+};
+
 pub use mem::MemEngine;
 pub use mem_commit::{AfterHeadRead, CommitHooks, MemCommitter};
 pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write};

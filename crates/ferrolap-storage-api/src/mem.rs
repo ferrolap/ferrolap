@@ -21,7 +21,9 @@ use crate::{
     PredicateOps, ResolvedSnapshot, RowStore, SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest,
     SegmentFormatId, SendableBatchStream, Snapshot, SnapshotOp, TableFormat, TableHandle,
     TableHead, TableReader, TableSummary, TableWriter, Version, WriteOptions, WriteStats,
-    encode_manifest, encode_snapshot, ensure_phase0_write, new_file_id, prefix_from_snapshot_path,
+    aggregate_manifest_refs, concat_manifest_files, encode_manifest, encode_snapshot,
+    ensure_phase0_write, new_file_id, prefix_from_snapshot_path, replace_pending,
+    write_merged_manifest,
 };
 
 const MEM_KEYS: &[KeysType] = &[
@@ -209,6 +211,15 @@ impl TableHandle for MemHandle {
 
     fn point_lookup(&self) -> Option<&dyn PointLookup> {
         self.point_lookup.then_some(self)
+    }
+
+    async fn merge_manifests(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[ManifestRef],
+    ) -> Result<PendingCommit> {
+        mem_merge_manifests(self.store.as_ref(), self.table.id, txn, head, selected).await
     }
 }
 
@@ -569,6 +580,41 @@ impl TableWriter for MemWriter {
     async fn abort(self: Box<Self>) -> Result<()> {
         Ok(())
     }
+}
+
+async fn mem_merge_manifests(
+    store: &dyn ObjectStore,
+    table: TableId,
+    txn: TxnId,
+    head: &TableHead,
+    selected: &[ManifestRef],
+) -> Result<PendingCommit> {
+    // 内存表格式的 ManifestRef 不带列统计（写入时即为空），合并后保持为空。
+    let (_kind, schema_version, files) = concat_manifest_files(store, table, selected).await?;
+    let (path, _manifest) = write_merged_manifest(
+        store,
+        table,
+        &head.snapshot_path,
+        schema_version,
+        selected[0].kind,
+        files,
+    )
+    .await?;
+    let add = aggregate_manifest_refs(selected, path);
+    let stats = WriteStats {
+        rows: add.num_rows,
+        bytes: add.bytes,
+        files: add.num_files,
+    };
+    let remove = selected.iter().map(|item| item.path.clone()).collect();
+    Ok(replace_pending(
+        txn,
+        head,
+        schema_version,
+        remove,
+        vec![add],
+        stats,
+    ))
 }
 
 fn schema_of(table: &TableMeta) -> SchemaRef {

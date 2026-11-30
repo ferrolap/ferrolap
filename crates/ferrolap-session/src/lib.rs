@@ -9,7 +9,7 @@
 mod show;
 mod variables;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,7 +23,8 @@ use ferrolap_catalog::{
     MetaTxnManager, ReadOptions, TableMeta, TxnManager, TxnOwner, table_head_key,
 };
 use ferrolap_common::{
-    Config, DbId, Error, ErrorKind, Result, SchedulingGroupId, TableId, TxnId, parse_duration,
+    Config, DbId, Error, ErrorKind, Result, SchedulingGroupId, StorageCompactionConfig, TableId,
+    TxnId, parse_duration,
 };
 use ferrolap_protocol::{
     Credential, IdentifierPolicyKind, PreparedInfo, Principal, QueryBackend, QueryOutput,
@@ -52,12 +53,13 @@ pub use ferrolap_storage_api::{
 /// Snapshot cache sized by `[storage.cache]` (storage design §7).
 pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
 use ferrolap_types::attach_logical_type_metadata;
+pub use manifest_merge::ManifestMergeStats;
 use object_store::{ObjectStore, memory::InMemory};
 use sqlparser::ast::{
     BeginTransactionKind, DescribeAlias, KillType, ObjectName, SetExpr, ShowCreateObject,
     ShowStatementOptions, Statement, Use,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -65,6 +67,7 @@ mod auth;
 mod background;
 mod cleanup;
 mod insert;
+mod manifest_merge;
 
 #[derive(Clone, Copy)]
 enum Admission {
@@ -131,6 +134,8 @@ pub struct Engine {
     after_gc_remove_empty_dirs: Option<fn()>,
     #[cfg(test)]
     after_gc_open_prefix_for_residual: Option<fn()>,
+    #[cfg(test)]
+    after_manifest_merge_begin: Option<fn(&Engine, TxnId)>,
     transactions: Arc<MetaTxnManager<dyn MetaStore>>,
     txn_timeout: Duration,
     objects: Arc<dyn ObjectStore>,
@@ -176,6 +181,16 @@ pub struct Engine {
     table_gc: Arc<TableGcMetrics>,
     /// 查询固定 Snapshot 的内存注册表。
     snapshot_pins: Arc<SnapshotPinRegistry>,
+    /// `[storage.compaction]`，本片只使用 `manifest_merge` / `max_manifests`。
+    compaction: StorageCompactionConfig,
+    /// 是否已启动 Manifest 合并后台循环。
+    manifest_merge_started: AtomicBool,
+    /// 等待合并检查的表。
+    manifest_merge_dirty: Arc<Mutex<HashSet<TableId>>>,
+    /// 唤醒合并循环。
+    manifest_merge_notify: Arc<Notify>,
+    /// 串行化后台合并与同步收口，避免收口返回后仍有在途对象读取。
+    manifest_merge_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// 引擎使用的表格式、提交器与扫描入口（M4 Q7）。
@@ -415,6 +430,8 @@ impl Engine {
             after_gc_remove_empty_dirs: None,
             #[cfg(test)]
             after_gc_open_prefix_for_residual: None,
+            #[cfg(test)]
+            after_manifest_merge_begin: None,
             transactions: Arc::new(MetaTxnManager::new(
                 metadata.clone(),
                 TxnOwner {
@@ -451,6 +468,11 @@ impl Engine {
             staged_orphan_gc_started: AtomicBool::new(false),
             table_gc_started: AtomicBool::new(false),
             unowned_prefix_gc_started: AtomicBool::new(false),
+            compaction: config.storage.compaction.clone(),
+            manifest_merge_started: AtomicBool::new(false),
+            manifest_merge_dirty: Arc::new(Mutex::new(HashSet::new())),
+            manifest_merge_notify: Arc::new(Notify::new()),
+            manifest_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -526,6 +548,7 @@ impl Engine {
         self.spawn_staged_orphan_gc_loop();
         self.spawn_table_gc_loop();
         self.spawn_unowned_prefix_gc_loop();
+        self.start_manifest_merge_after_recovery();
         Ok(())
     }
 
@@ -1701,6 +1724,8 @@ mod float_cmp_tests;
 mod mysql_function_tests;
 #[cfg(test)]
 mod s4_gc_tests;
+#[cfg(test)]
+mod s5a_manifest_merge_tests;
 #[cfg(test)]
 mod staged_gc_tests;
 #[cfg(test)]

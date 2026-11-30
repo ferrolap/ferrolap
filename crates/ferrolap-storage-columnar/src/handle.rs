@@ -9,10 +9,11 @@ use async_trait::async_trait;
 use ferrolap_catalog::{MetaStore, TableMeta};
 use ferrolap_common::{Error, ErrorKind, Result, TableId, TxnId};
 use ferrolap_storage_api::{
-    CommitHooks, ResolvedSnapshot, SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest, SegmentFormatId,
-    SendableBatchStream, Snapshot, SnapshotOp, TableHandle, TableHead, TableReader, TableSummary,
-    TableWriter, Version, WriteOptions, encode_snapshot, ensure_phase0_write, new_file_id,
-    prefix_from_snapshot_path, snapshot_path,
+    CommitHooks, ManifestRef, PendingCommit, ResolvedSnapshot, SNAPSHOT_FORMAT_VERSION, ScanPlan,
+    ScanRequest, SegmentFormatId, SendableBatchStream, Snapshot, SnapshotOp, TableHandle,
+    TableHead, TableReader, TableSummary, TableWriter, Version, WriteOptions, WriteStats,
+    aggregate_manifest_refs, concat_manifest_files, encode_snapshot, ensure_phase0_write,
+    new_file_id, prefix_from_snapshot_path, replace_pending, snapshot_path, write_merged_manifest,
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
@@ -23,6 +24,7 @@ use crate::budget::TxnShared;
 use crate::faults::FaultInjector;
 use crate::objects::{LoadError, get_object, put_create, read_manifest, read_snapshot};
 use crate::segment::parquet_error;
+use crate::stats::{StatsPart, merge_stats, sort_key_ranges};
 use crate::writer::{ColumnarWriter, WriterInit};
 use ferrolap_storage_api::SnapshotCache;
 
@@ -395,6 +397,52 @@ impl TableHandle for ColumnarHandle {
             faults: self.state.faults.clone(),
             config,
         })?))
+    }
+
+    async fn merge_manifests(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[ManifestRef],
+    ) -> Result<PendingCommit> {
+        let (_kind, schema_version, files) =
+            concat_manifest_files(self.store.as_ref(), self.table.id, selected).await?;
+        let column_ids: Vec<_> = self.table.columns.iter().map(|column| column.id).collect();
+        let parts: Vec<StatsPart<'_>> = files
+            .iter()
+            .map(|file| StatsPart {
+                num_rows: file.num_rows,
+                columns: &file.columns,
+            })
+            .collect();
+        let merged = merge_stats(&column_ids, &parts)?;
+        let column_ranges = sort_key_ranges(&self.table.clustering_key, &merged);
+        let (path, _manifest) = write_merged_manifest(
+            self.store.as_ref(),
+            self.table.id,
+            &head.snapshot_path,
+            schema_version,
+            selected[0].kind,
+            files,
+        )
+        .await?;
+        let mut add = aggregate_manifest_refs(selected, path);
+        add.columns = merged;
+        add.column_ranges = column_ranges;
+        let stats = WriteStats {
+            rows: add.num_rows,
+            bytes: add.bytes,
+            files: add.num_files,
+        };
+        let remove = selected.iter().map(|item| item.path.clone()).collect();
+        Ok(replace_pending(
+            txn,
+            head,
+            schema_version,
+            remove,
+            vec![add],
+            stats,
+        ))
     }
 }
 

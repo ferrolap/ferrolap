@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::background::Background;
 use super::cleanup::CleanupSender;
+use super::manifest_merge::ManifestMergeWake;
 use super::{EmbeddedSession, run_cancellable};
 
 impl EmbeddedSession<'_> {
@@ -140,15 +141,17 @@ impl EmbeddedSession<'_> {
                 // Persistent metadata may yield while publishing, so the publish
                 // runs detached from this request and owns the transaction.
                 let gate = Arc::new(PublishGate::default());
-                let task = engine.background.spawn(publish_detached(
-                    engine.committer.clone(),
-                    table.id,
+                engine.spawn_manifest_merge_loop();
+                let task = engine.background.spawn(publish_detached(DetachedPublish {
+                    committer: engine.committer.clone(),
+                    table: table.id,
                     pending,
                     transaction,
-                    gate.clone(),
-                    cancel.clone(),
+                    gate: gate.clone(),
+                    cancel: cancel.clone(),
                     deadline,
-                ));
+                    wake: engine.manifest_merge_wake(),
+                }));
                 return await_publish(cancel, deadline, &gate, task).await;
             }
             Ok(pending) => {
@@ -188,6 +191,7 @@ impl EmbeddedSession<'_> {
                             engine
                                 .transactions
                                 .on_committed(handle, &(&committed).into());
+                            engine.schedule_manifest_merge(table.id);
                             Ok(QueryOutput::Affected {
                                 rows: affected,
                                 last_insert_id: None,
@@ -283,15 +287,28 @@ impl PublishGate {
     }
 }
 
-async fn publish_detached(
+struct DetachedPublish {
     committer: Arc<dyn CheckedCommitter>,
     table: ferrolap_common::TableId,
     pending: PendingCommit,
-    mut transaction: InsertTransaction,
+    transaction: InsertTransaction,
     gate: Arc<PublishGate>,
     cancel: CancellationToken,
     deadline: Instant,
-) -> Result<QueryOutput> {
+    wake: ManifestMergeWake,
+}
+
+async fn publish_detached(job: DetachedPublish) -> Result<QueryOutput> {
+    let DetachedPublish {
+        committer,
+        table,
+        pending,
+        mut transaction,
+        gate,
+        cancel,
+        deadline,
+        wake,
+    } = job;
     let affected = pending.stats.rows;
     let manager = transaction.manager.clone();
     let result = match committer
@@ -306,6 +323,7 @@ async fn publish_detached(
         Ok(CommitOutcome::Committed(committed)) => {
             let handle = transaction.handle.take().expect("open INSERT transaction");
             manager.on_committed(handle, &(&committed).into());
+            wake.schedule(table);
             Ok(QueryOutput::Affected {
                 rows: affected,
                 last_insert_id: None,

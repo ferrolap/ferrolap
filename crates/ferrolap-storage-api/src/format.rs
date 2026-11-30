@@ -9,7 +9,7 @@ use ferrolap_catalog::{KeysType, TableMeta};
 use ferrolap_common::{Error, Result, TxnId};
 
 use crate::{
-    DataFileEntry, EngineKind, PendingCommit, ResolvedSnapshot, ScanPlan, ScanRequest,
+    DataFileEntry, EngineKind, ManifestRef, PendingCommit, ResolvedSnapshot, ScanPlan, ScanRequest,
     SendableBatchStream, TableHead, WriteOptions,
 };
 
@@ -117,6 +117,23 @@ pub trait TableHandle: Send + Sync {
     /// the snapshot bound by [`TableHandle::reader`].
     fn point_lookup(&self) -> Option<&dyn PointLookup> {
         None
+    }
+
+    /// 将同一 `ManifestKind` 的若干 Manifest 合并为一份新 Manifest，只改写元数据。
+    ///
+    /// 实现必须把选出的 Manifest 文件条目拼进新对象，并以
+    /// `CommitOp::Replace` 返回待提交记录（存储设计 §6.5 (b)）。默认返回
+    /// `Unsupported`；内存表格式与列存格式提供实现。
+    async fn merge_manifests(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[ManifestRef],
+    ) -> Result<PendingCommit> {
+        let _ = (txn, head, selected);
+        Err(Error::unsupported(
+            "manifest merge is not supported by this table format",
+        ))
     }
 }
 
