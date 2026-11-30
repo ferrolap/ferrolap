@@ -8,6 +8,8 @@
 //! 标 `#[ignore]` 的 `s3_minio_*` 用例连本机 MinIO：由 `FERROLAP_TEST_S3_ENDPOINT`、
 //! `FERROLAP_TEST_S3_BUCKET` 与 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 启用；
 //! 被显式运行但缺环境变量时直接失败。每个用例用随机前缀并清理。
+//! 其中 `s3_minio_factory_*` 经产品后端工厂（`build_object_store` /
+//! `build_object_store_binding`，含关闭栅栏）跑与直接构造 `S3Store` 的对应用例。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -32,7 +34,9 @@ use tokio::net::TcpListener;
 use super::client::RetryPolicy;
 use super::sigv4::{self, Credentials, SigningInput};
 use super::{S3Settings, S3Store};
-use ferrolap_common::ErrorKind;
+use ferrolap_common::{ErrorKind, StorageBackend, StorageConfig, StorageS3Config};
+
+use crate::{ObjectStoreBinding, build_object_store, build_object_store_binding};
 
 const ACCESS: &str = "AKIDTEST";
 const SECRET: &str = "test-secret-key-not-real";
@@ -791,7 +795,7 @@ fn verify_signature(parts: &hyper::http::request::Parts, body: &Bytes) -> Result
 // 普通测试（进程内替身，不依赖外部服务）
 // ---------------------------------------------------------------------------
 
-async fn read_all(store: &S3Store, path: &Path) -> Bytes {
+async fn read_all(store: &dyn ObjectStore, path: &Path) -> Bytes {
     store.get(path).await.unwrap().bytes().await.unwrap()
 }
 
@@ -2700,4 +2704,407 @@ async fn s3_minio_multipart() {
         assert!(left.is_empty(), "dropped upload was not aborted: {left:?}");
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// 本机 MinIO × 产品后端工厂（#[ignore]；与上面直接构造 S3Store 的用例对应）
+// ---------------------------------------------------------------------------
+
+fn minio_factory_cfg(env: &MinioEnv, endpoint: &str, prefix: &str) -> StorageConfig {
+    StorageConfig {
+        backend: StorageBackend::S3,
+        s3: Some(StorageS3Config {
+            endpoint: endpoint.to_owned(),
+            bucket: env.bucket.clone(),
+            prefix: prefix.to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http: false,
+        }),
+        ..Default::default()
+    }
+}
+
+fn minio_factory_binding(env: &MinioEnv, endpoint: &str, prefix: &str) -> ObjectStoreBinding {
+    let cfg = minio_factory_cfg(env, endpoint, prefix);
+    // 同时冒烟 `build_object_store`：与 binding 同源配置，构造不发请求。
+    let _ = build_object_store(&cfg).unwrap();
+    let binding = build_object_store_binding(&cfg).unwrap();
+    assert!(
+        binding.staging.is_none(),
+        "S3 factory binding must not expose local staging"
+    );
+    binding
+}
+
+async fn cleanup_dyn(store: &dyn ObjectStore) {
+    let paths: Vec<Path> = store
+        .list(None)
+        .map_ok(|m| m.location)
+        .try_collect()
+        .await
+        .unwrap();
+    for path in paths {
+        store.delete(&path).await.unwrap();
+    }
+    assert!(store.list(None).next().await.is_none());
+}
+
+/// 经工厂得到的 `Arc<dyn ObjectStore>` 跑用例体；可选附带直接构造的
+/// [`S3Store`] 仅用于 Abort 未完成 multipart（栅栏包装后拿不到 `inner`）。
+async fn with_factory_cleanup<F>(store: &dyn ObjectStore, abort_via: Option<&S3Store>, body: F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    use futures::FutureExt;
+    let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    match outcome {
+        Ok(()) => {
+            if let Some(direct) = abort_via {
+                abort_leftover_uploads(direct).await;
+            }
+            cleanup_dyn(store).await;
+        }
+        Err(panic) => {
+            if let Some(direct) = abort_via {
+                abort_leftover_uploads(direct).await;
+            }
+            if let Ok(paths) = store
+                .list(None)
+                .map_ok(|m| m.location)
+                .try_collect::<Vec<Path>>()
+                .await
+            {
+                for path in paths {
+                    let _ = store.delete(&path).await;
+                }
+            }
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs local MinIO: FERROLAP_TEST_S3_ENDPOINT / FERROLAP_TEST_S3_BUCKET / AWS_*"]
+async fn s3_minio_factory_object_semantics() {
+    let env = minio_env();
+    let prefix = random_prefix();
+    let binding = minio_factory_binding(&env, &env.endpoint, &prefix);
+    let store = binding.store.as_ref();
+    with_factory_cleanup(store, None, async {
+        let path = Path::from("t/1/data/a b+c.parquet");
+        store
+            .put(&path, PutPayload::from_static(b"0123456789"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_all(store, &path).await,
+            Bytes::from_static(b"0123456789")
+        );
+        assert_eq!(store.head(&path).await.unwrap().size, 10);
+        store
+            .put(&Path::from("t/1/empty"), PutPayload::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_all(store, &Path::from("t/1/empty")).await,
+            Bytes::new()
+        );
+        assert_eq!(
+            store.get_range(&path, 2..5).await.unwrap(),
+            Bytes::from_static(b"234")
+        );
+        let suffix = store
+            .get_opts(
+                &path,
+                GetOptions::new().with_range(Some(GetRange::Suffix(3))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(suffix.range, 7..10);
+        assert_eq!(suffix.bytes().await.unwrap(), Bytes::from_static(b"789"));
+
+        let err = store
+            .put_opts(&path, PutPayload::from_static(b"0123456789"), create())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, object_store::Error::AlreadyExists { .. }),
+            "{err}"
+        );
+        store
+            .put_opts(
+                &Path::from("t/1/new"),
+                PutPayload::from_static(b"n"),
+                create(),
+            )
+            .await
+            .unwrap();
+
+        for i in 0..5 {
+            store
+                .put(
+                    &Path::from(format!("t/2/f{i}")),
+                    PutPayload::from_static(b"x"),
+                )
+                .await
+                .unwrap();
+        }
+        let listed: Vec<Path> = store
+            .list(Some(&Path::from("t/2")))
+            .map_ok(|m| m.location)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 5);
+        let grouped = store
+            .list_with_delimiter(Some(&Path::from("t")))
+            .await
+            .unwrap();
+        assert_eq!(
+            grouped.common_prefixes,
+            vec![Path::from("t/1"), Path::from("t/2")]
+        );
+        store
+            .copy_opts(&path, &Path::from("t/3/copy"), CopyOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_all(store, &Path::from("t/3/copy")).await,
+            Bytes::from_static(b"0123456789")
+        );
+        store.delete(&Path::from("t/missing")).await.unwrap();
+        assert!(matches!(
+            store.get(&Path::from("t/missing")).await.unwrap_err(),
+            object_store::Error::NotFound { .. }
+        ));
+
+        let odd = Path::from("t/4/pct%é ü");
+        store
+            .put(&odd, PutPayload::from_static(b"odd"))
+            .await
+            .unwrap();
+        assert_eq!(read_all(store, &odd).await, Bytes::from_static(b"odd"));
+        let listed: Vec<Path> = store
+            .list(Some(&Path::from("t/4")))
+            .map_ok(|m| m.location)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(listed, vec![odd.clone()]);
+
+        let empty_suffix = store
+            .get_opts(
+                &path,
+                GetOptions::new().with_range(Some(GetRange::Suffix(0))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_suffix.range, 10..10);
+        assert!(empty_suffix.bytes().await.unwrap().is_empty());
+        let on_empty = store
+            .get_opts(
+                &Path::from("t/1/empty"),
+                GetOptions::new().with_range(Some(GetRange::Suffix(3))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(on_empty.range, 0..0);
+
+        let attrs = sample_attributes();
+        store
+            .put_opts(
+                &Path::from("t/5/attrs"),
+                PutPayload::from_static(b"a"),
+                PutOptions {
+                    attributes: attrs.clone(),
+                    tags: TagSet::default(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let got = store.get(&Path::from("t/5/attrs")).await.unwrap();
+        for (attribute, value) in &attrs {
+            assert_eq!(got.attributes.get(attribute), Some(value), "{attribute:?}");
+        }
+    })
+    .await;
+
+    // 清理完成后行使关闭栅栏：幂等，并拒绝后续写。
+    binding.close.close();
+    binding.close.close();
+    let err = binding
+        .store
+        .put(&Path::from("after-close"), PutPayload::from_static(b"x"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("closed"), "{err}");
+}
+
+#[tokio::test]
+#[ignore = "needs local MinIO: FERROLAP_TEST_S3_ENDPOINT / FERROLAP_TEST_S3_BUCKET / AWS_*"]
+async fn s3_minio_factory_create_retry_trap_through_fault_proxy() {
+    let env = minio_env();
+    let proxy = FakeS3::start_with(Some(env.endpoint.clone()), &env.bucket).await;
+    let prefix = random_prefix();
+    let binding = minio_factory_binding(&env, &proxy.endpoint(), &prefix);
+    let store = binding.store.as_ref();
+    with_factory_cleanup(store, None, async {
+        // 第一次 PUT 已在 MinIO 生效但响应丢失；重试得到 412，读回字节相同即成功。
+        proxy.inject("PUT", "same", Fault::DropAfter);
+        store
+            .put_opts(
+                &Path::from("same"),
+                PutPayload::from_static(b"payload"),
+                create(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy.count("PUT"), 2);
+        assert_eq!(proxy.count("GET"), 1);
+
+        // 已有不同字节：先前尝试结果不明（503），重试 412，字节不同 → AlreadyExists。
+        store
+            .put(&Path::from("diff"), PutPayload::from_static(b"other"))
+            .await
+            .unwrap();
+        proxy.clear_log();
+        proxy.inject("PUT", "diff", Fault::Status(503, "SlowDown"));
+        let err = store
+            .put_opts(
+                &Path::from("diff"),
+                PutPayload::from_static(b"payload"),
+                create(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, object_store::Error::AlreadyExists { .. }),
+            "{err}"
+        );
+
+        // 首次即 412：不读回。
+        proxy.clear_log();
+        let err = store
+            .put_opts(
+                &Path::from("same"),
+                PutPayload::from_static(b"payload"),
+                create(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, object_store::Error::AlreadyExists { .. }),
+            "{err}"
+        );
+        assert_eq!(proxy.count("GET"), 0);
+    })
+    .await;
+
+    binding.close.close();
+    let err = binding
+        .store
+        .put(&Path::from("after-close"), PutPayload::from_static(b"x"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("closed"), "{err}");
+}
+
+#[tokio::test]
+#[ignore = "needs local MinIO: FERROLAP_TEST_S3_ENDPOINT / FERROLAP_TEST_S3_BUCKET / AWS_*"]
+async fn s3_minio_factory_multipart() {
+    let env = minio_env();
+    let prefix = random_prefix();
+    let binding = minio_factory_binding(&env, &env.endpoint, &prefix);
+    // 栅栏包装后拿不到 S3Store::inner；用同前缀的直接构造客户端只做 list_uploads。
+    let direct = minio_store(&env, &env.endpoint, &prefix);
+    let store = binding.store.as_ref();
+    with_factory_cleanup(store, Some(&direct), async {
+        let part: Bytes = (0..5 * 1024 * 1024)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<u8>>()
+            .into();
+        let mut upload = store.put_multipart(&Path::from("big")).await.unwrap();
+        upload.put_part(part.clone().into()).await.unwrap();
+        upload
+            .put_part(PutPayload::from_static(b"tail"))
+            .await
+            .unwrap();
+        let result = upload.complete().await.unwrap();
+        assert!(
+            result
+                .e_tag
+                .as_deref()
+                .unwrap()
+                .trim_matches('"')
+                .ends_with("-2"),
+            "{result:?}"
+        );
+        let back = read_all(store, &Path::from("big")).await;
+        assert_eq!(back.len(), part.len() + 4);
+        assert_eq!(&back[..part.len()], &part[..]);
+        assert_eq!(&back[part.len()..], b"tail");
+        drop(upload);
+
+        // Complete 返回 412：上传被 Abort，原对象不变，未完成的上传不残留、对列举不可见。
+        let mut clash = store.put_multipart(&Path::from("big")).await.unwrap();
+        clash
+            .put_part(PutPayload::from_static(b"other"))
+            .await
+            .unwrap();
+        let err = clash.complete().await.unwrap_err();
+        assert!(
+            matches!(err, object_store::Error::AlreadyExists { .. }),
+            "{err}"
+        );
+        assert_eq!(
+            store.head(&Path::from("big")).await.unwrap().size,
+            part.len() as u64 + 4
+        );
+        assert!(
+            direct
+                .inner
+                .list_uploads(&format!("{prefix}/"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Drop 未完成的上传：尽力 Abort；残留期间对列举不可见。
+        let mut dropped = store.put_multipart(&Path::from("dropped")).await.unwrap();
+        dropped
+            .put_part(PutPayload::from_static(b"x"))
+            .await
+            .unwrap();
+        let listed: Vec<Path> = store
+            .list(None)
+            .map_ok(|m| m.location)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(listed, vec![Path::from("big")]);
+        drop(dropped);
+        let mut left = Vec::new();
+        for _ in 0..100 {
+            left = direct
+                .inner
+                .list_uploads(&format!("{prefix}/"))
+                .await
+                .unwrap();
+            if left.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(left.is_empty(), "dropped upload was not aborted: {left:?}");
+    })
+    .await;
+
+    binding.close.close();
+    let err = binding
+        .store
+        .put(&Path::from("after-close"), PutPayload::from_static(b"x"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("closed"), "{err}");
 }
