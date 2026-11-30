@@ -27,8 +27,18 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
+# S3 后端（存储设计 r3.24 §4.2）：只做 http/1.1 客户端，不带 TLS。
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+http-body-util = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+roxmltree = { workspace = true }
 
 [dev-dependencies]
+# 进程内 S3 替身与故障代理（不依赖外部服务）。
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "server", "tokio"] }
 bytes = { workspace = true }
 ferrolap-types = { workspace = true }
 futures = { workspace = true }
