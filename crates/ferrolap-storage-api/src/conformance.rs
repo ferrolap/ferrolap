@@ -11,13 +11,13 @@ use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures::{TryStreamExt, future::join_all};
 
-use ferrolap_catalog::{MetaStore, ReadOptions, table_head_key};
-use ferrolap_common::{ErrorKind, TableId, TxnId};
+use ferrolap_catalog::{MetaOp, MetaStore, ReadOptions, table_head_key};
+use ferrolap_common::{ColumnId, ErrorKind, TableId, TxnId};
 
 use crate::{
     CommitExtras, CommitOp, CommitOutcome, CommitResult, Committer, MetaExpect, MetaKey, MetaWrite,
-    PendingCommit, ScanRequest, SnapshotDiff, TableHandle, TableReader, TableWriter, Version,
-    WriteOptions, WriteSource, decode_table_head,
+    PendingCommit, Precision, PushdownKind, ScanPredicate, ScanRequest, SnapshotDiff, TableHandle,
+    TableReader, TableWriter, Version, WriteOptions, WriteSource, decode_table_head,
 };
 
 /// Connects one fresh Duplicate table to its backend for the conformance cases.
@@ -234,6 +234,71 @@ impl DuplicateSuite {
         assert_eq!(rows(self.reader().await.as_ref()).await, expected);
     }
 
+    /// Checks that a pretty-printed table head still CAS-matches by original bytes.
+    pub async fn noncompact_table_head_cas_uses_original_bytes(&self) {
+        let key = table_head_key(self.table);
+        let original = self.get(&key).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let pretty = Bytes::from(serde_json::to_vec_pretty(&json).unwrap());
+        assert_ne!(original, pretty);
+        self.meta
+            .write_batch(vec![MetaOp::Put { key, value: pretty }])
+            .await
+            .unwrap();
+        let result = self.append(1, &[1]).await;
+        assert_eq!(result.retries, 0);
+        assert_eq!(rows(self.reader().await.as_ref()).await, [1]);
+    }
+
+    /// Checks that scan planning honors column ids, bucket filters, and safe limits.
+    pub async fn scan_applies_column_ids_buckets_and_safe_limits(&self) {
+        self.append(1, &[1, 2, 3]).await;
+        let reader = self.reader().await;
+        let mut request = ScanRequest {
+            projection: Some(vec![]),
+            predicates: vec![],
+            limit: Some(2),
+            buckets: Some(vec![0]),
+            target_partitions: 2,
+        };
+        let plan = reader.plan(&request).unwrap();
+        assert_eq!(plan.file_groups.len(), 1);
+        assert_eq!(plan.statistics.est_rows, Precision::Exact(3));
+        let projected: Vec<_> = reader
+            .scan(request.clone())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(projected[0].num_rows(), 2);
+        assert_eq!(projected[0].num_columns(), 0);
+        request.predicates = vec![ScanPredicate::Runtime(1)];
+        assert_eq!(
+            reader.plan(&request).unwrap().pushdown,
+            [PushdownKind::Unsupported]
+        );
+        let batches: Vec<_> = reader
+            .scan(request.clone())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), 3);
+        request.buckets = Some(vec![1]);
+        assert!(reader.plan(&request).unwrap().file_groups.is_empty());
+        assert!(
+            reader
+                .scan(request.clone())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        request.projection = Some(vec![ColumnId(2)]);
+        assert!(reader.scan(request).is_err());
+    }
+
     /// Checks that append and truncate publish sequential versions.
     pub async fn versions_increase_monotonically(&self) {
         assert_eq!(self.append(1, &[1]).await.version, Version(1));
@@ -258,6 +323,28 @@ impl DuplicateSuite {
         let error = self
             .diff
             .changes_between(self.table, Version(1), Version(0))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
+    }
+
+    /// Checks that an unpublished version is an invalid argument (M4-D08).
+    pub async fn changes_between_rejects_missing_version(&self) {
+        self.append(1, &[1]).await;
+        let error = self
+            .diff
+            .changes_between(self.table, Version(9), Version(9))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
+    }
+
+    /// Checks that an end version past the table head is an invalid argument (M4-D08).
+    pub async fn changes_between_rejects_end_past_head(&self) {
+        self.append(1, &[1]).await;
+        let error = self
+            .diff
+            .changes_between(self.table, Version(0), Version(9))
             .await
             .unwrap_err();
         assert_eq!(error.kind(), &ErrorKind::InvalidArgument);

@@ -632,10 +632,15 @@ impl<S: MetaStore + ?Sized> SnapshotDiff for MemCommitter<S> {
             removed: Vec::new(),
             truncated: false,
         };
+        let (_, head) = read_head(self.meta.as_ref(), table).await?;
         if from == to {
+            if from > head.version {
+                return Err(Error::invalid_argument(
+                    "changes_between version does not exist",
+                ));
+            }
             return Ok(changes);
         }
-        let (_, head) = read_head(self.meta.as_ref(), table).await?;
         if to > head.version {
             return Err(Error::invalid_argument(
                 "changes_between end version is ahead of the table head",

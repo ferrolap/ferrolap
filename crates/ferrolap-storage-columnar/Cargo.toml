@@ -32,6 +32,7 @@ ferrolap-meta-local = { workspace = true }
 ferrolap-query = { workspace = true }
 ferrolap-sql = { workspace = true }
 ferrolap-storage-api = { workspace = true, features = ["conformance"] }
+proptest = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 

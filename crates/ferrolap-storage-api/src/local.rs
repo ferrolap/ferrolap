@@ -36,6 +36,22 @@ const STORE_NAME: &str = "DurableLocalFileSystem";
 
 type Hook = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Clone, Default)]
+struct DurableHooks {
+    pre_fsync: Option<Hook>,
+    pre_commit: Option<Hook>,
+    post_commit: Option<Hook>,
+    pre_parent_fsync: Option<Hook>,
+}
+
+impl DurableHooks {
+    fn run(hook: &Option<Hook>) {
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// Local object store that fsyncs files and parent directories on write.
 ///
 /// Temporary objects use the object_store `<name>#<n>` suffix, so `list`
@@ -48,7 +64,7 @@ pub struct DurableLocalFileSystem {
     /// 非 Unix 无法用普通文件 API 打开目录，保持 `None`，不因此拒绝打开本地存储。
     root_dir: Option<Arc<File>>,
     fence: Arc<CloseFence>,
-    pre_commit_hook: Arc<Mutex<Option<Hook>>>,
+    hooks: Arc<Mutex<DurableHooks>>,
 }
 
 impl DurableLocalFileSystem {
@@ -78,7 +94,7 @@ impl DurableLocalFileSystem {
             root: canonical.clone(),
             root_dir: open_root_directory(&canonical)?,
             fence: Arc::new(CloseFence::new(STORE_NAME)),
-            pre_commit_hook: Arc::new(Mutex::new(None)),
+            hooks: Arc::new(Mutex::new(DurableHooks::default())),
         })
     }
 
@@ -125,14 +141,41 @@ impl DurableLocalFileSystem {
     /// before `rename` / `hard_link`.
     #[doc(hidden)]
     pub fn set_pre_commit_hook(&self, hook: Option<Hook>) {
-        *self
-            .pre_commit_hook
+        self.hooks
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = hook;
+            .unwrap_or_else(PoisonError::into_inner)
+            .pre_commit = hook;
     }
 
-    fn hook(&self) -> Option<Hook> {
-        self.pre_commit_hook
+    /// Test-only hook run after staging bytes are written and before `sync_all`.
+    #[doc(hidden)]
+    pub fn set_pre_fsync_hook(&self, hook: Option<Hook>) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pre_fsync = hook;
+    }
+
+    /// Test-only hook run after `rename` / `hard_link` and before parent-directory fsync.
+    #[doc(hidden)]
+    pub fn set_post_commit_hook(&self, hook: Option<Hook>) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .post_commit = hook;
+    }
+
+    /// Test-only hook run immediately before the parent-directory fsync.
+    #[doc(hidden)]
+    pub fn set_pre_parent_fsync_hook(&self, hook: Option<Hook>) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pre_parent_fsync = hook;
+    }
+
+    fn hooks(&self) -> DurableHooks {
+        self.hooks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -184,10 +227,10 @@ impl ObjectStore for DurableLocalFileSystem {
             });
         }
         let path = self.inner.path_to_filesystem(location)?;
-        let hook = self.hook();
+        let hooks = self.hooks();
         let root = self.root.clone();
         run_blocking_guarded(&self.fence, move || {
-            durable_put(&path, payload, opts.mode, hook, &root)
+            durable_put(&path, payload, opts.mode, hooks, &root)
         })
         .await
     }
@@ -204,7 +247,7 @@ impl ObjectStore for DurableLocalFileSystem {
             });
         }
         let dest = self.inner.path_to_filesystem(location)?;
-        let hook = self.hook();
+        let hook = self.hooks();
         let staged = dest.clone();
         let root = self.root.clone();
         let (file, staged) = run_blocking_guarded(&self.fence, move || {
@@ -559,7 +602,7 @@ fn durable_put(
     dest: &Path,
     payload: PutPayload,
     mode: PutMode,
-    hook: Option<Hook>,
+    hooks: DurableHooks,
     root: &Path,
 ) -> ObjResult<PutResult> {
     ensure_durable_parents(dest, root)?;
@@ -570,14 +613,13 @@ fn durable_put(
             .iter()
             .try_for_each(|chunk| file.write_all(chunk))
             .map_err(io_error)?;
+        DurableHooks::run(&hooks.pre_fsync);
         file.sync_all().map_err(io_error)?;
         let metadata = file.metadata().map_err(io_error)?;
         let e_tag = Some(get_etag(&metadata));
         // Close the staging fd before rename, matching LocalFileSystem.
         drop(file);
-        if let Some(hook) = hook.as_ref() {
-            hook();
-        }
+        DurableHooks::run(&hooks.pre_commit);
         match mode {
             PutMode::Overwrite => {
                 std::fs::rename(&staging_path, dest).map_err(io_error)?;
@@ -596,6 +638,8 @@ fn durable_put(
             },
             PutMode::Update(_) => unreachable!(),
         }
+        DurableHooks::run(&hooks.post_commit);
+        DurableHooks::run(&hooks.pre_parent_fsync);
         fsync_ancestors_through(dest.parent().unwrap_or_else(|| Path::new(".")), root)?;
         Ok(PutResult {
             e_tag,
@@ -847,7 +891,7 @@ struct DurableUpload {
     state: Arc<UploadState>,
     src: Arc<Mutex<Option<StagingIdentity>>>,
     offset: u64,
-    hook: Option<Hook>,
+    hook: DurableHooks,
     fence: Arc<CloseFence>,
 }
 
@@ -909,12 +953,11 @@ impl MultipartUpload for DurableUpload {
             let _guard = guard;
             let work = (|| {
                 let file = state.file.lock().unwrap_or_else(PoisonError::into_inner);
+                DurableHooks::run(&hook.pre_fsync);
                 file.sync_all().map_err(io_error)?;
                 let metadata = file.metadata().map_err(io_error)?;
                 drop(file);
-                if let Some(hook) = hook {
-                    hook();
-                }
+                DurableHooks::run(&hook.pre_commit);
                 let src = staged
                     .take()
                     .ok_or_else(|| io_error(io::Error::other("upload aborted")))?;
@@ -925,6 +968,8 @@ impl MultipartUpload for DurableUpload {
                         return Err(io_error(err));
                     }
                 }
+                DurableHooks::run(&hook.post_commit);
+                DurableHooks::run(&hook.pre_parent_fsync);
                 fsync_ancestors_through(
                     state.dest.parent().unwrap_or_else(|| Path::new(".")),
                     &state.root,

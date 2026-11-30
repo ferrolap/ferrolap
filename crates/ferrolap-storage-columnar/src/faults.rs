@@ -1,6 +1,8 @@
 //! Deterministic commit-step fault injection (storage design §5.5, test plan §2.7).
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ferrolap_common::{Error, Result};
@@ -25,10 +27,15 @@ pub enum FaultPoint {
     BeforePublish,
 }
 
-/// Shared injector that fails the next occurrence of selected points.
+enum Injection {
+    Fail,
+    Hang { handshake: PathBuf },
+}
+
+/// Shared injector that fails or hangs the next occurrence of selected points.
 #[derive(Clone, Default)]
 pub struct FaultInjector {
-    inner: Arc<Mutex<Vec<FaultPoint>>>,
+    inner: Arc<Mutex<Vec<(FaultPoint, Injection)>>>,
 }
 
 impl FaultInjector {
@@ -42,19 +49,45 @@ impl FaultInjector {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(point);
+            .push((point, Injection::Fail));
+    }
+
+    /// Hang the next check of `point` after writing `handshake`, so a parent
+    /// process can SIGKILL this process at that commit step.
+    pub fn hang_once(&self, point: FaultPoint, handshake: impl Into<PathBuf>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((
+                point,
+                Injection::Hang {
+                    handshake: handshake.into(),
+                },
+            ));
     }
 
     /// Return an error if `point` has a pending failure, consuming one occurrence.
+    /// A pending hang writes the handshake file and never returns.
     pub fn check(&self, point: FaultPoint) -> Result<()> {
-        let mut pending = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = pending.iter().position(|item| *item == point) {
-            pending.remove(index);
-            return Err(Error::internal(format!(
+        let action = {
+            let mut pending = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            pending
+                .iter()
+                .position(|(item, _)| *item == point)
+                .map(|index| pending.remove(index).1)
+        };
+        match action {
+            Some(Injection::Fail) => Err(Error::internal(format!(
                 "injected failure at commit step {point:?}"
-            )));
+            ))),
+            Some(Injection::Hang { handshake }) => {
+                let _ = std::fs::write(&handshake, b"1");
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 

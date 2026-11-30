@@ -135,6 +135,10 @@ pub struct Engine {
     #[cfg(test)]
     after_gc_open_prefix_for_residual: Option<fn()>,
     #[cfg(test)]
+    after_gc_expired_snapshots: Option<fn() -> Result<()>>,
+    #[cfg(test)]
+    after_gc_stale_manifests: Option<fn() -> Result<()>>,
+    #[cfg(test)]
     after_manifest_merge_begin: Option<fn(&Engine, TxnId)>,
     transactions: Arc<MetaTxnManager<dyn MetaStore>>,
     txn_timeout: Duration,
@@ -430,6 +434,10 @@ impl Engine {
             after_gc_remove_empty_dirs: None,
             #[cfg(test)]
             after_gc_open_prefix_for_residual: None,
+            #[cfg(test)]
+            after_gc_expired_snapshots: None,
+            #[cfg(test)]
+            after_gc_stale_manifests: None,
             #[cfg(test)]
             after_manifest_merge_begin: None,
             transactions: Arc::new(MetaTxnManager::new(
@@ -887,6 +895,26 @@ impl Engine {
                     None
                 }
             },
+            after_expired_snapshot_deletes: {
+                #[cfg(test)]
+                {
+                    self.after_gc_expired_snapshots
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
+            after_stale_manifest_deletes: {
+                #[cfg(test)]
+                {
+                    self.after_gc_stale_manifests
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
         }
     }
 
@@ -930,6 +958,8 @@ impl Engine {
                     before_remove_empty_dirs: None,
                     after_remove_empty_dirs: None,
                     after_open_prefix_for_residual: None,
+                    after_expired_snapshot_deletes: None,
+                    after_stale_manifest_deletes: None,
                 };
                 let _ = collect_table_gc(&ctx).await;
                 let _ = collect_drop_gc(&ctx).await;
@@ -979,6 +1009,8 @@ impl Engine {
                     before_remove_empty_dirs: None,
                     after_remove_empty_dirs: None,
                     after_open_prefix_for_residual: None,
+                    after_expired_snapshot_deletes: None,
+                    after_stale_manifest_deletes: None,
                 };
                 let _ = collect_unowned_prefix_gc(&ctx).await;
                 tokio::time::sleep(UNOWNED_PREFIX_GC_INTERVAL).await;
@@ -1722,6 +1754,8 @@ mod backend_tests;
 mod float_cmp_tests;
 #[cfg(test)]
 mod mysql_function_tests;
+#[cfg(test)]
+mod s4_gc_phase_tests;
 #[cfg(test)]
 mod s4_gc_tests;
 #[cfg(test)]
