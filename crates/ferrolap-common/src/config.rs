@@ -544,13 +544,20 @@ fn parse_error(text: &str, err: &toml::de::Error) -> Error {
 
 /// 去掉解析错误说明里可能带出的配置值。
 ///
-/// 类型 / 取值错误（`invalid type: string "x", expected a boolean`）只保留错误
-/// 类别与期望；其余说明里的双引号内容一律替换为 `"…"`。未知键说明保留键名（键名
-/// 不是值，用来定位）。
+/// 类型 / 取值 / 长度错误与未知枚举值（`invalid type: string "x", expected a
+/// boolean`、``unknown variant `x`, expected one of ...``）只保留错误类别与
+/// serde 追加在末尾的期望说明：值写在中间，取最后一个 `, expected ` 之后的部分，
+/// 值里即使含有同样的分隔符也不会被带出。其余说明里的双引号内容一律替换为
+/// `"…"`。未知键说明保留键名（键名不是值，用来定位）。
 fn redact_parse_message(message: &str) -> String {
-    for kind in ["invalid type", "invalid value", "invalid length"] {
+    for kind in [
+        "invalid type",
+        "invalid value",
+        "invalid length",
+        "unknown variant",
+    ] {
         if let Some(rest) = message.strip_prefix(kind) {
-            return match rest.find(", expected ") {
+            return match rest.rfind(", expected ") {
                 Some(at) => format!("{kind}{}", &rest[at..]),
                 None => kind.to_owned(),
             };
@@ -1335,6 +1342,7 @@ mod tests {
     fn parse_errors_do_not_echo_values_of_known_keys() {
         for value in [
             "\"unique-credential-value\"",
+            "\"note, expected unique-credential-value\"",
             "12345678987654321",
             "[\"unique-credential-value\"]",
         ] {
@@ -1347,9 +1355,24 @@ mod tests {
             assert!(!err.message().contains("unique-credential-value"), "{err}");
             assert!(!err.message().contains("12345678987654321"), "{err}");
         }
+        let err =
+            Config::load_str("[storage]\nbackend = \"unique-credential-value, expected x\"\n")
+                .unwrap_err();
+        assert!(err.message().contains("unknown variant"), "{err}");
+        assert!(!err.message().contains("unique-credential-value"), "{err}");
         assert_eq!(
             redact_parse_message("invalid type: string \"s3cr3t\", expected a boolean"),
             "invalid type, expected a boolean"
+        );
+        assert_eq!(
+            redact_parse_message(
+                "invalid type: string \"note, expected s3cr3t\", expected a boolean"
+            ),
+            "invalid type, expected a boolean"
+        );
+        assert_eq!(
+            redact_parse_message("unknown variant `s3cr3t`, expected one of `memory`, `s3`"),
+            "unknown variant, expected one of `memory`, `s3`"
         );
         assert_eq!(
             redact_parse_message("invalid duration \"s3cr3t\""),

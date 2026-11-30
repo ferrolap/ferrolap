@@ -310,9 +310,19 @@ async fn purge_best_effort(store: Arc<dyn ObjectStore>) {
 
 /// 用例前缀守卫：Drop 时（含断言失败的 panic 展开）在独立线程上尽力清理前缀，
 /// 不掩盖原始失败。成功路径调用 [`PrefixGuard::purge`] 并确认前缀已空。
-struct PrefixGuard(Arc<dyn ObjectStore>);
+struct PrefixGuard(Arc<dyn ObjectStore>, Option<Arc<HoldingStore>>);
 
 impl PrefixGuard {
+    fn new(store: Arc<dyn ObjectStore>) -> Self {
+        Self(store, None)
+    }
+
+    /// 清理前先让闸门拒绝新写入，并等闸门内已开始的写入全部结束（上限覆盖 S3
+    /// 客户端的总重试预算），避免清理之后才有对象落盘。
+    fn draining(store: Arc<dyn ObjectStore>, holding: Arc<HoldingStore>) -> Self {
+        Self(store, Some(holding))
+    }
+
     async fn purge(&self) {
         purge_best_effort(Arc::clone(&self.0)).await;
         let left = object_paths(self.0.as_ref()).await;
@@ -325,6 +335,17 @@ impl PrefixGuard {
 
 impl Drop for PrefixGuard {
     fn drop(&mut self) {
+        if let Some(holding) = &self.1
+            && std::thread::panicking()
+        {
+            holding.aborted.store(true, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(200);
+            while holding.inflight.load(Ordering::SeqCst) > 0
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let store = Arc::clone(&self.0);
         let _ = std::thread::spawn(move || {
             if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -347,7 +368,7 @@ async fn s3_server_persists_columnar_tables_across_restart() {
     let dir = ScratchDir::new("s3-restart");
     let (extra, storage) = minio_storage("restart");
     let objects = ferrolap_storage_api::build_object_store(&storage).unwrap();
-    let guard = PrefixGuard(Arc::clone(&objects));
+    let guard = PrefixGuard::new(Arc::clone(&objects));
     let config = dir.config(&extra);
     let server = start(&config);
     assert!(server.reads_parquet_directly());
@@ -411,7 +432,25 @@ struct HoldingStore {
     sealed: AtomicBool,
     /// 用例失败时置位：此后拒绝一切写入，避免清理前缀之后才有对象落盘。
     aborted: AtomicBool,
+    /// 已通过闸门、尚未结束的写入数。
+    inflight: AtomicUsize,
     late: Mutex<Vec<String>>,
+}
+
+/// 写入结束（含被取消）时把在途计数减一。
+struct Inflight<'a>(&'a AtomicUsize);
+
+impl<'a> Inflight<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Inflight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl HoldingStore {
@@ -421,6 +460,7 @@ impl HoldingStore {
             hold: Mutex::new(None),
             sealed: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
+            inflight: AtomicUsize::new(0),
             late: Mutex::new(Vec::new()),
         }
     }
@@ -508,6 +548,7 @@ impl ObjectStore for HoldingStore {
             let _ = reached.send(());
             let _ = release.await;
         }
+        let _inflight = Inflight::enter(&self.inflight);
         self.refuse_if_aborted()?;
         let result = self.inner.put_opts(location, payload, opts).await;
         if result.is_ok() && self.sealed.load(Ordering::SeqCst) {
@@ -521,6 +562,7 @@ impl ObjectStore for HoldingStore {
         location: &ObjectPath,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        let _inflight = Inflight::enter(&self.inflight);
         self.refuse_if_aborted()?;
         if self.sealed.load(Ordering::SeqCst) {
             self.late.lock().unwrap().push(location.to_string());
@@ -563,6 +605,7 @@ impl ObjectStore for HoldingStore {
         to: &ObjectPath,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        let _inflight = Inflight::enter(&self.inflight);
         self.refuse_if_aborted()?;
         if self.sealed.load(Ordering::SeqCst) {
             self.late.lock().unwrap().push(to.to_string());
@@ -580,9 +623,9 @@ async fn s3_close_holds_lock_until_in_flight_put_finishes() {
     let dir = ScratchDir::new("s3-close");
     let (extra, storage) = minio_storage("close");
     let objects = ferrolap_storage_api::build_object_store(&storage).unwrap();
-    let guard = PrefixGuard(Arc::clone(&objects));
     let config = dir.config(&extra);
     let holding = Arc::new(HoldingStore::new(Arc::clone(&objects)));
+    let guard = PrefixGuard::draining(Arc::clone(&objects), Arc::clone(&holding));
     let server = ferrolap_server::run_with_objects(&config, holding.clone()).unwrap();
     sql(
         &server,
@@ -637,12 +680,13 @@ async fn s3_close_holds_lock_until_in_flight_put_finishes() {
     let _ = insert.await.unwrap();
     // 关闭栅栏：经引擎的对象存储句柄直接写一个新 key，须被拒绝且不落盘。
     let after_close = ObjectPath::from("after-close/probe.bin");
+    let refused = engine_store
+        .put(&after_close, PutPayload::from_static(b"late"))
+        .await
+        .expect_err("the closed object store fence must refuse new writes");
     assert!(
-        engine_store
-            .put(&after_close, PutPayload::from_static(b"late"))
-            .await
-            .is_err(),
-        "the closed object store fence must refuse new writes"
+        refused.to_string().contains("object store is closed"),
+        "{refused}"
     );
 
     let sealed = object_paths(objects.as_ref()).await;
