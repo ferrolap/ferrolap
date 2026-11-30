@@ -37,6 +37,13 @@
 
 ## 0. 修订说明
 
+### r3.22 → r3.23（2026-11-30，S5a Manifest 合并落地）
+
+- `[storage.compaction]`（含 `manifest_merge` / `max_manifests` 及本节已写明的其余键）进入 `StorageConfig`。默认 `manifest_merge = true`、`max_manifests = 64`、`enabled = false`。
+- §6.5 (b)：Manifest 合并已落地。成功提交后唤醒后台检查；当前 Snapshot 的 Manifest 数超过 `max_manifests` 时，把同一 `ManifestKind` 中较小的若干个合并成一份（只改写元数据）；维护任务以 `kind = ManifestMerge` 登记为进行中事务，在 `background` 运行时执行，经 `CommitOp::Replace` 提交。被替换的 Manifest 若已不在最新 Snapshot 中（例如被 TRUNCATE），本次结果放弃，产物交给 GC。
+- 数据 Compaction 仍默认关闭，本片不启动、不实现 size-tiered 与 `ADMIN COMPACT`（S5b / M6）。
+- 不新增 Manifest 合并指标系列，也不预先冻结其名称（沿用 §7.4 口径）。不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。本文不更新 `docs/test/m4-acceptance.md`。
+
 ### r3.21 → r3.22（2026-11-29，完整 S4 GC 落地）
 
 - §5.7：回写已落地事实。快照过期、`Live(R)` 已发布孤儿、DROP 前缀回收、无主前缀回收与按表指标已实现；删除按对象逐个进行，并在两次删除之间让出执行权（按本节限速原则落地，未新增配置键或速率数值）。Q8 `#<n>` 暂存 GC 的判定、24h 初始间隔与进程级 staging 指标口径不变。不改动本节既有规则与默认值。
