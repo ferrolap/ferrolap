@@ -35,6 +35,7 @@ mod mem_lookup;
 mod phase0;
 mod predicate;
 mod prune;
+pub mod s3;
 mod snapshot_cache;
 mod staging_gc;
 mod storage_metrics;
