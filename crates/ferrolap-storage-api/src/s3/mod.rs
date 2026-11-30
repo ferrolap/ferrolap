@@ -6,8 +6,8 @@
 //! 凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 读取，不进日志。
 //!
 //! 支持：GET（含 Range 与条件头）、HEAD、PUT（Overwrite / Create）、DELETE、
-//! ListObjectsV2（delimiter 与分页）、CopyObject（仅 Overwrite）。multipart 另见
-//! 后续片；本片 `put_multipart_opts` 返回 NotImplemented。
+//! ListObjectsV2（delimiter 与分页）、CopyObject（仅 Overwrite）、multipart
+//! （见 `multipart` 模块）。
 //!
 //! `PutMode::Create` 依赖 `If-None-Match: *`。重试陷阱（§4.5）：仅当同一次调用
 //! 中此前有结果不明的尝试、重试得到 412 时，读回整份对象逐字节比较，相同即
@@ -15,6 +15,7 @@
 //! 不作为相同的依据。
 
 mod client;
+mod multipart;
 mod sigv4;
 mod time;
 mod xml;
@@ -414,6 +415,12 @@ pub(crate) fn apply_attributes(
                 implementer: STORE.to_owned(),
             });
         };
+        if name == format!("x-amz-meta-{}", multipart::UPLOAD_TOKEN_META) {
+            return Err(generic(format!(
+                "metadata key {} is reserved",
+                multipart::UPLOAD_TOKEN_META
+            )));
+        }
         // 大小写不同的元数据键会映射到同一个 HTTP 头：拒绝，避免静默覆盖。
         if !seen.insert(name.clone()) {
             return Err(generic(format!(
@@ -441,6 +448,7 @@ fn attributes_from_headers(reply: &Reply) -> Attributes {
     }
     for (name, value) in &reply.headers {
         if let (Some(key), Ok(value)) = (name.as_str().strip_prefix("x-amz-meta-"), value.to_str())
+            && key != multipart::UPLOAD_TOKEN_META
         {
             attributes.insert(
                 Attribute::Metadata(key.to_owned().into()),
@@ -759,13 +767,14 @@ impl ObjectStore for S3Store {
 
     async fn put_multipart_opts(
         &self,
-        _location: &Path,
-        _opts: PutMultipartOptions,
+        location: &Path,
+        opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        Err(object_store::Error::NotImplemented {
-            operation: "put_multipart".to_owned(),
-            implementer: STORE.to_owned(),
-        })
+        // 标签不支持：按 trait 约定忽略。
+        let upload =
+            multipart::S3Multipart::initiate(Arc::clone(&self.inner), location, &opts.attributes)
+                .await?;
+        Ok(Box::new(upload))
     }
 
     async fn get_opts(

@@ -97,8 +97,71 @@ pub(crate) fn parse_list(text: &str) -> Result<ListPage, String> {
     Ok(page)
 }
 
-/// 转义 XML 文本（测试替身生成列举响应用）。
+/// 解析 `InitiateMultipartUploadResult` 中的 `UploadId`。
+pub(crate) fn parse_upload_id(text: &str) -> Result<String, String> {
+    let doc = parse(text)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "InitiateMultipartUploadResult" {
+        return Err(
+            "unexpected S3 initiate response (not InitiateMultipartUploadResult)".to_owned(),
+        );
+    }
+    child_text(root, "UploadId")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "S3 initiate response without UploadId".to_owned())
+}
+
+/// CompleteMultipartUpload 的 200 响应体：成功时为 `ETag`，也可能是 `<Error>`。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CompleteBody {
+    Done(Option<String>),
+    Error(S3ErrorBody),
+}
+
+/// 解析 CompleteMultipartUpload 的 200 响应体。
+pub(crate) fn parse_complete(text: &str) -> Result<CompleteBody, String> {
+    if let Some(error) = parse_error(text) {
+        return Ok(CompleteBody::Error(error));
+    }
+    let doc = parse(text)?;
+    let root = doc.root_element();
+    match root.tag_name().name() {
+        "CompleteMultipartUploadResult" => Ok(CompleteBody::Done(child_text(root, "ETag"))),
+        _ => Err("unexpected S3 complete response (not CompleteMultipartUploadResult)".to_owned()),
+    }
+}
+
+/// `(key, upload_id)`。
 #[cfg(test)]
+pub(crate) type UploadRef = (String, String);
+
+/// 解析 `ListMultipartUploadsResult`，返回 `(key, upload_id)` 与续页标记。
+#[cfg(test)]
+pub(crate) fn parse_uploads(text: &str) -> Result<(Vec<UploadRef>, Option<UploadRef>), String> {
+    let doc = parse(text)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "ListMultipartUploadsResult" {
+        return Err("unexpected S3 list-uploads response root element".to_owned());
+    }
+    let uploads = root
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "Upload")
+        .filter_map(|u| Some((child_text(u, "Key")?, child_text(u, "UploadId")?)))
+        .collect();
+    let truncated = child_text(root, "IsTruncated").is_some_and(|t| t.trim() == "true");
+    let next = if truncated {
+        Some((
+            child_text(root, "NextKeyMarker")
+                .ok_or("truncated list-uploads without NextKeyMarker")?,
+            child_text(root, "NextUploadIdMarker").unwrap_or_default(),
+        ))
+    } else {
+        None
+    };
+    Ok((uploads, next))
+}
+
+/// 转义 XML 文本（CompleteMultipartUpload 请求体）。
 pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -160,5 +223,35 @@ mod tests {
         assert_eq!(parse_error("<ListBucketResult/>"), None);
         assert_eq!(parse_error("not xml"), None);
         assert_eq!(escape("a<&>\"'"), "a&lt;&amp;&gt;&quot;&apos;");
+        assert_eq!(
+            parse_upload_id(
+                "<InitiateMultipartUploadResult><UploadId>u-1</UploadId></InitiateMultipartUploadResult>"
+            )
+            .unwrap(),
+            "u-1"
+        );
+        assert!(parse_upload_id("<InitiateMultipartUploadResult/>").is_err());
+        assert_eq!(
+            parse_complete(
+                "<CompleteMultipartUploadResult><ETag>\"e-2\"</ETag></CompleteMultipartUploadResult>"
+            )
+            .unwrap(),
+            CompleteBody::Done(Some("\"e-2\"".into()))
+        );
+        assert_eq!(
+            parse_complete("<Error><Code>InternalError</Code><Message>m</Message></Error>")
+                .unwrap(),
+            CompleteBody::Error(S3ErrorBody {
+                code: "InternalError".into(),
+                message: "m".into()
+            })
+        );
+        let (uploads, next) = parse_uploads(
+            "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>\
+             <Upload><Key>k</Key><UploadId>u</UploadId></Upload></ListMultipartUploadsResult>",
+        )
+        .unwrap();
+        assert_eq!(uploads, vec![("k".to_owned(), "u".to_owned())]);
+        assert_eq!(next, None);
     }
 }

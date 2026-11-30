@@ -80,6 +80,7 @@ enum Fault {
 struct Rule {
     method: &'static str,
     key_contains: String,
+    query_contains: String,
     fault: Fault,
 }
 
@@ -96,9 +97,16 @@ struct StoredObject {
     headers: Vec<(String, String)>,
 }
 
+/// (key, 分片, Initiate 时带的对象头)。
+type FakeUpload = (String, BTreeMap<u32, Bytes>, Vec<(String, String)>);
+
 #[derive(Default)]
 struct State {
     objects: BTreeMap<String, StoredObject>,
+    /// upload id → (key, 分片号 → 字节)。
+    /// upload id → (key, 分片, Initiate 时带的对象头)。
+    uploads: BTreeMap<String, FakeUpload>,
+    next_upload: u64,
     faults: VecDeque<Rule>,
     log: Vec<Logged>,
     page_size: usize,
@@ -192,11 +200,26 @@ impl FakeS3 {
     }
 
     fn inject(&self, method: &'static str, key_contains: &str, fault: Fault) {
+        self.inject_query(method, key_contains, "", fault);
+    }
+
+    fn inject_query(
+        &self,
+        method: &'static str,
+        key_contains: &str,
+        query_contains: &str,
+        fault: Fault,
+    ) {
         self.state.lock().unwrap().faults.push_back(Rule {
             method,
             key_contains: key_contains.to_owned(),
+            query_contains: query_contains.to_owned(),
             fault,
         });
+    }
+
+    fn uploads(&self) -> usize {
+        self.state.lock().unwrap().uploads.len()
     }
 
     fn log(&self) -> Vec<Logged> {
@@ -247,6 +270,7 @@ impl FakeS3 {
                         .as_deref()
                         .unwrap_or("")
                         .contains(rule.key_contains.as_str())
+                    && query.contains(rule.query_contains.as_str())
             });
             (
                 index.and_then(|i| state.faults.remove(i)).map(|r| r.fault),
@@ -289,6 +313,116 @@ impl FakeS3 {
         Action::Respond(response)
     }
 
+    fn multipart(
+        state: &mut State,
+        parts: &hyper::http::request::Parts,
+        key: Option<&str>,
+        params: &BTreeMap<String, String>,
+        body: &Bytes,
+    ) -> Option<Response<Full<Bytes>>> {
+        let method = parts.method.as_str();
+        let upload_id = params.get("uploadId").cloned();
+        let no_such_upload = || error(404, "NoSuchUpload");
+        let ok = |xml: String| {
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from(xml)))
+                .unwrap()
+        };
+        Some(match (method, key, upload_id) {
+            ("POST", Some(key), None) if params.contains_key("uploads") => {
+                state.next_upload += 1;
+                let id = format!("upload-{}", state.next_upload);
+                state.uploads.insert(
+                    id.clone(),
+                    (key.to_owned(), BTreeMap::new(), stored_headers(parts)),
+                );
+                ok(format!(
+                    "<InitiateMultipartUploadResult><Key>{}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>",
+                    super::xml::escape(key)
+                ))
+            }
+            ("PUT", Some(_), Some(id)) => {
+                let number: u32 = params.get("partNumber")?.parse().ok()?;
+                let Some((_, upload_parts, _)) = state.uploads.get_mut(&id) else {
+                    return Some(no_such_upload());
+                };
+                upload_parts.insert(number, body.clone());
+                Response::builder()
+                    .status(200)
+                    .header("etag", format!("\"{}\"", &sigv4::sha256_hex(body)[..32]))
+                    .body(Full::default())
+                    .unwrap()
+            }
+            ("POST", Some(key), Some(id)) => {
+                let Some((_, upload_parts, object_headers)) = state.uploads.get(&id).cloned()
+                else {
+                    return Some(no_such_upload());
+                };
+                let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+                if header("if-none-match") == Some("*") && state.objects.contains_key(key) {
+                    return Some(error(412, "PreconditionFailed"));
+                }
+                let text = String::from_utf8_lossy(body).into_owned();
+                let doc = roxmltree::Document::parse(&text).unwrap();
+                let numbers: Vec<u32> = doc
+                    .descendants()
+                    .filter(|n| n.has_tag_name("PartNumber"))
+                    .map(|n| n.text().unwrap().parse().unwrap())
+                    .collect();
+                let mut assembled = Vec::new();
+                for number in &numbers {
+                    match upload_parts.get(number) {
+                        Some(part) => assembled.extend_from_slice(part),
+                        None => return Some(error(400, "InvalidPart")),
+                    }
+                }
+                let etag = format!(
+                    "\"{}-{}\"",
+                    &sigv4::sha256_hex(&assembled)[..32],
+                    numbers.len()
+                );
+                state.uploads.remove(&id);
+                state.objects.insert(
+                    key.to_owned(),
+                    StoredObject {
+                        body: Bytes::from(assembled),
+                        etag: etag.clone(),
+                        headers: object_headers,
+                    },
+                );
+                ok(format!(
+                    "<CompleteMultipartUploadResult><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>",
+                    super::xml::escape(key),
+                    super::xml::escape(&etag)
+                ))
+            }
+            ("DELETE", Some(_), Some(id)) => match state.uploads.remove(&id) {
+                Some(_) => Response::builder()
+                    .status(204)
+                    .body(Full::default())
+                    .unwrap(),
+                None => no_such_upload(),
+            },
+            ("GET", None, None) if params.contains_key("uploads") => {
+                let prefix = params.get("prefix").cloned().unwrap_or_default();
+                let mut xml =
+                    String::from("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>");
+                for (id, (key, _, _)) in &state.uploads {
+                    if key.starts_with(&prefix) {
+                        xml.push_str(&format!(
+                            "<Upload><Key>{}</Key><UploadId>{id}</UploadId></Upload>",
+                            super::xml::escape(key)
+                        ));
+                    }
+                }
+                xml.push_str("</ListMultipartUploadsResult>");
+                ok(xml)
+            }
+            _ => return None,
+        })
+    }
+
     fn apply(
         &self,
         parts: &hyper::http::request::Parts,
@@ -299,6 +433,17 @@ impl FakeS3 {
         let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
         let mut state = self.state.lock().unwrap();
         let bucket_prefix = format!("/{}/", state.bucket);
+        let params: BTreeMap<String, String> = query
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                (percent_decode(k), percent_decode(v))
+            })
+            .collect();
+        if let Some(response) = Self::multipart(&mut state, parts, key, &params, &body) {
+            return response;
+        }
         match (parts.method.as_str(), key) {
             ("PUT", Some(key)) => {
                 let (body, stored_headers) = match header("x-amz-copy-source") {
@@ -310,26 +455,7 @@ impl FakeS3 {
                             None => return error(404, "NoSuchKey"),
                         }
                     }
-                    None => (
-                        body,
-                        parts
-                            .headers
-                            .iter()
-                            .filter(|(name, _)| {
-                                let name = name.as_str();
-                                name.starts_with("x-amz-meta-")
-                                    || matches!(
-                                        name,
-                                        "content-type"
-                                            | "content-encoding"
-                                            | "content-disposition"
-                                            | "content-language"
-                                            | "cache-control"
-                                    )
-                            })
-                            .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap().to_owned()))
-                            .collect(),
-                    ),
+                    None => (body, stored_headers(parts)),
                 };
                 if header("if-none-match") == Some("*") && state.objects.contains_key(key) {
                     return error(412, "PreconditionFailed");
@@ -523,6 +649,27 @@ async fn forward(
     let (rparts, rbody) = response.into_parts();
     let bytes = rbody.collect().await.map_err(|e| e.to_string())?.to_bytes();
     Ok(Response::from_parts(rparts, Full::new(bytes)))
+}
+
+/// 随对象保存的请求头（Content-Type 等与 `x-amz-meta-*`）。
+fn stored_headers(parts: &hyper::http::request::Parts) -> Vec<(String, String)> {
+    parts
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            let name = name.as_str();
+            name.starts_with("x-amz-meta-")
+                || matches!(
+                    name,
+                    "content-type"
+                        | "content-encoding"
+                        | "content-disposition"
+                        | "content-language"
+                        | "cache-control"
+                )
+        })
+        .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+        .collect()
 }
 
 fn error(status: u16, code: &str) -> Response<Full<Bytes>> {
@@ -1009,11 +1156,6 @@ async fn unsupported_modes_are_rejected() {
         )
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, object_store::Error::NotImplemented { .. }),
-        "{err}"
-    );
-    let err = store.put_multipart(&Path::from("k")).await.unwrap_err();
     assert!(
         matches!(err, object_store::Error::NotImplemented { .. }),
         "{err}"
@@ -1577,6 +1719,431 @@ async fn total_deadline_bounds_the_whole_call() {
     assert_eq!(fake.count("GET"), 1);
 }
 
+async fn wait_for_no_uploads(fake: &FakeS3) {
+    for _ in 0..100 {
+        if fake.uploads() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("multipart upload was not aborted");
+}
+
+#[tokio::test]
+async fn multipart_round_trip_and_empty_upload() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("mp");
+    let mut upload = store.put_multipart(&Path::from("big")).await.unwrap();
+    let first = upload.put_part(PutPayload::from_static(b"hello "));
+    let second = upload.put_part(PutPayload::from_static(b"world"));
+    futures::future::try_join(first, second).await.unwrap();
+    let result = upload.complete().await.unwrap();
+    assert!(
+        result.e_tag.as_deref().unwrap().ends_with("-2\""),
+        "{result:?}"
+    );
+    assert_eq!(
+        read_all(&store, &Path::from("big")).await,
+        Bytes::from_static(b"hello world")
+    );
+    assert_eq!(fake.uploads(), 0);
+    drop(upload);
+
+    let mut empty = store.put_multipart(&Path::from("empty")).await.unwrap();
+    empty.complete().await.unwrap();
+    assert_eq!(read_all(&store, &Path::from("empty")).await, Bytes::new());
+    drop(empty);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.uploads(), 0);
+    assert_eq!(
+        fake.count("DELETE"),
+        0,
+        "completed uploads are not aborted on drop"
+    );
+}
+
+#[tokio::test]
+async fn multipart_carries_attributes_and_rejects_unsupported_ones() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let attrs = sample_attributes();
+    let mut upload = store
+        .put_multipart_opts(
+            &Path::from("m"),
+            object_store::PutMultipartOptions {
+                attributes: attrs.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"m"))
+        .await
+        .unwrap();
+    upload.complete().await.unwrap();
+    let got = store.get(&Path::from("m")).await.unwrap();
+    for (attribute, value) in &attrs {
+        assert_eq!(got.attributes.get(attribute), Some(value), "{attribute:?}");
+    }
+
+    fake.clear_log();
+    let mut unsupported = Attributes::new();
+    unsupported.insert(Attribute::StorageClass, "GLACIER".into());
+    let err = store
+        .put_multipart_opts(
+            &Path::from("n"),
+            object_store::PutMultipartOptions {
+                attributes: unsupported,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, object_store::Error::NotImplemented { .. }),
+        "{err}"
+    );
+    assert!(fake.log().is_empty());
+}
+
+#[tokio::test]
+async fn multipart_complete_412_aborts_and_keeps_existing_object() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    fake.raw_put("taken", b"original");
+    let mut upload = store.put_multipart(&Path::from("taken")).await.unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"new"))
+        .await
+        .unwrap();
+    let err = upload.complete().await.unwrap_err();
+    assert!(
+        matches!(err, object_store::Error::AlreadyExists { .. }),
+        "{err}"
+    );
+    assert_eq!(fake.uploads(), 0, "a 412 on Complete must abort the upload");
+    assert_eq!(
+        read_all(&store, &Path::from("taken")).await,
+        Bytes::from_static(b"original")
+    );
+    // 关闭之后不再发布。
+    assert!(
+        upload
+            .put_part(PutPayload::from_static(b"x"))
+            .await
+            .is_err()
+    );
+    assert!(upload.complete().await.is_err());
+}
+
+#[tokio::test]
+async fn multipart_complete_response_lost_then_no_such_upload_checks_target_etag() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let mut upload = store.put_multipart(&Path::from("k")).await.unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"a"))
+        .await
+        .unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"b"))
+        .await
+        .unwrap();
+    fake.clear_log();
+    fake.inject_query("POST", "k", "uploadId", Fault::DropAfter);
+    upload.complete().await.unwrap();
+    assert_eq!(fake.count("POST"), 2, "Complete is retried once");
+    assert_eq!(
+        fake.count("HEAD"),
+        1,
+        "NoSuchUpload after an unknown outcome checks the target"
+    );
+    assert_eq!(
+        read_all(&store, &Path::from("k")).await,
+        Bytes::from_static(b"ab")
+    );
+}
+
+#[tokio::test]
+async fn multipart_recovery_does_not_claim_another_writers_object() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let mut ours = store.put_multipart(&Path::from("k")).await.unwrap();
+    for part in [&b"a"[..], &b"b"[..]] {
+        ours.put_part(PutPayload::from(part.to_vec()))
+            .await
+            .unwrap();
+    }
+    // 另一个写者以相同分片数先完成同一个 key：ETag 同为 `…-2`。
+    let mut other = store.put_multipart(&Path::from("k")).await.unwrap();
+    for part in [&b"x"[..], &b"y"[..]] {
+        other
+            .put_part(PutPayload::from(part.to_vec()))
+            .await
+            .unwrap();
+    }
+    other.complete().await.unwrap();
+    fake.clear_log();
+    // 本次 Complete 在服务端执行前断线，重试时本次 upload 已不存在。
+    fake.inject_query("POST", "k", "uploadId", Fault::DropBefore);
+    fake.inject_query("POST", "k", "uploadId", Fault::Status(404, "NoSuchUpload"));
+    let err = ours.complete().await.unwrap_err();
+    assert!(matches!(err, object_store::Error::NotFound { .. }), "{err}");
+    assert_eq!(fake.count("HEAD"), 1, "the target is checked once");
+    assert_eq!(
+        read_all(&store, &Path::from("k")).await,
+        Bytes::from_static(b"xy")
+    );
+    assert_eq!(
+        fake.uploads(),
+        0,
+        "the failed upload is aborted before returning"
+    );
+    // 上传标记不对调用方可见。
+    let got = store.get(&Path::from("k")).await.unwrap();
+    assert!(
+        got.attributes
+            .iter()
+            .all(|(attribute, _)| !matches!(attribute, Attribute::Metadata(_))),
+        "{:?}",
+        got.attributes
+    );
+}
+
+#[tokio::test]
+async fn multipart_recovery_requires_no_such_upload() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let mut upload = store.put_multipart(&Path::from("k")).await.unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"a"))
+        .await
+        .unwrap();
+    fake.clear_log();
+    fake.inject_query("POST", "k", "uploadId", Fault::DropBefore);
+    fake.inject_query("POST", "k", "uploadId", Fault::Status(404, "NoSuchKey"));
+    let err = upload.complete().await.unwrap_err();
+    assert!(matches!(err, object_store::Error::NotFound { .. }), "{err}");
+    assert_eq!(
+        fake.count("HEAD"),
+        0,
+        "only NoSuchUpload triggers the target check"
+    );
+    assert_eq!(fake.uploads(), 0, "the upload is aborted before returning");
+}
+
+#[tokio::test]
+async fn multipart_rejects_the_reserved_metadata_key() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let mut attributes = Attributes::new();
+    attributes.insert(
+        Attribute::Metadata("Ferrolap-Upload-Token".into()),
+        "x".into(),
+    );
+    let err = store
+        .put_multipart_opts(
+            &Path::from("k"),
+            object_store::PutMultipartOptions {
+                attributes,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, object_store::Error::Generic { .. }), "{err}");
+    let mut attributes = Attributes::new();
+    attributes.insert(
+        Attribute::Metadata("FERROLAP-UPLOAD-TOKEN".into()),
+        "x".into(),
+    );
+    let err = store
+        .put_opts(
+            &Path::from("k"),
+            PutPayload::from_static(b"x"),
+            PutOptions {
+                attributes,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, object_store::Error::Generic { .. }), "{err}");
+    assert!(fake.log().is_empty());
+}
+
+#[tokio::test]
+async fn multipart_abort_settles_only_on_success_or_no_such_upload() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let mut upload = store.put_multipart(&Path::from("k")).await.unwrap();
+    fake.inject_query("DELETE", "k", "uploadId", Fault::Status(404, "NoSuchKey"));
+    assert!(
+        upload.abort().await.is_err(),
+        "a 404 other than NoSuchUpload is a failure"
+    );
+    assert_eq!(fake.uploads(), 1);
+    // 未结算：Drop 再发一次 Abort。
+    drop(upload);
+    wait_for_no_uploads(&fake).await;
+}
+
+#[tokio::test]
+async fn multipart_xml_errors_do_not_echo_server_text() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    fake.inject_query(
+        "POST",
+        "k",
+        "uploads",
+        Fault::Custom(
+            200,
+            vec![],
+            "<AKIDTESTRoot><UploadId>u</UploadId></AKIDTESTRoot>",
+        ),
+    );
+    let err = store.put_multipart(&Path::from("k")).await.unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains(ACCESS), "{text}");
+
+    let mut upload = store.put_multipart(&Path::from("k")).await.unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"a"))
+        .await
+        .unwrap();
+    fake.inject_query(
+        "POST",
+        "k",
+        "uploadId",
+        Fault::Custom(200, vec![], "<AKIDTESTRoot/>"),
+    );
+    let err = upload.complete().await.unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains(ACCESS), "{text}");
+    fake.inject_query(
+        "POST",
+        "k",
+        "uploads",
+        Fault::Custom(
+            200,
+            vec![],
+            "<Error><Code>AKIDTESTCode</Code><Message>AKIDTEST</Message></Error>",
+        ),
+    );
+    let err = store.put_multipart(&Path::from("k")).await.unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains(ACCESS), "{text}");
+}
+
+#[tokio::test]
+async fn multipart_drop_after_its_runtime_is_gone_still_aborts() {
+    // 句柄在一次性 runtime 里创建，该 runtime 销毁后才被 Drop。
+    let fake = FakeS3::start().await;
+    let store = Arc::new(fake.store(""));
+    let builder = Arc::clone(&store);
+    let upload = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let upload = runtime.block_on(async {
+            let mut upload = builder.put_multipart(&Path::from("k")).await.unwrap();
+            upload
+                .put_part(PutPayload::from_static(b"a"))
+                .await
+                .unwrap();
+            upload
+        });
+        drop(runtime);
+        upload
+    })
+    .await
+    .unwrap();
+    assert_eq!(fake.uploads(), 1);
+    drop(upload);
+    wait_for_no_uploads(&fake).await;
+}
+
+#[tokio::test]
+async fn multipart_no_such_upload_without_unknown_outcome_fails() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let mut upload = store.put_multipart(&Path::from("k")).await.unwrap();
+    upload
+        .put_part(PutPayload::from_static(b"a"))
+        .await
+        .unwrap();
+    fake.state.lock().unwrap().uploads.clear();
+    let err = upload.complete().await.unwrap_err();
+    assert!(matches!(err, object_store::Error::NotFound { .. }), "{err}");
+    assert_eq!(fake.count("HEAD"), 0);
+}
+
+#[tokio::test]
+async fn multipart_retries_parts_and_complete_internal_error_body() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let mut upload = store.put_multipart(&Path::from("k")).await.unwrap();
+    fake.inject_query("PUT", "k", "partNumber", Fault::Status(503, "SlowDown"));
+    fake.inject_query("PUT", "k", "partNumber", Fault::DropAfter);
+    upload
+        .put_part(PutPayload::from_static(b"a"))
+        .await
+        .unwrap();
+    // 200 响应体里的 InternalError：结果不明，重试。
+    fake.inject_query("POST", "k", "uploadId", Fault::Status(200, "InternalError"));
+    upload.complete().await.unwrap();
+    assert_eq!(
+        read_all(&store, &Path::from("k")).await,
+        Bytes::from_static(b"a")
+    );
+    assert_eq!(fake.uploads(), 0);
+}
+
+#[tokio::test]
+async fn multipart_failed_part_or_drop_aborts_and_refuses_to_publish() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("");
+    let mut upload = store.put_multipart(&Path::from("k")).await.unwrap();
+    fake.inject_query("PUT", "k", "partNumber", Fault::Status(403, "AccessDenied"));
+    assert!(
+        upload
+            .put_part(PutPayload::from_static(b"a"))
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.uploads(), 0, "a failed part aborts before returning");
+    assert!(
+        upload.complete().await.is_err(),
+        "a failed upload must not publish"
+    );
+    assert!(store.head(&Path::from("k")).await.is_err());
+
+    let mut dropped = store.put_multipart(&Path::from("d")).await.unwrap();
+    dropped
+        .put_part(PutPayload::from_static(b"a"))
+        .await
+        .unwrap();
+    assert_eq!(fake.uploads(), 1);
+    drop(dropped);
+    wait_for_no_uploads(&fake).await;
+    assert!(store.head(&Path::from("d")).await.is_err());
+
+    let mut aborted = store.put_multipart(&Path::from("e")).await.unwrap();
+    aborted.abort().await.unwrap();
+    assert_eq!(fake.uploads(), 0);
+    assert!(
+        aborted
+            .put_part(PutPayload::from_static(b"a"))
+            .await
+            .is_err()
+    );
+    assert!(aborted.complete().await.is_err());
+    // 再次 Abort：NoSuchUpload 视为成功。
+    aborted.abort().await.unwrap();
+}
+
 #[test]
 fn endpoint_validation() {
     let settings = |endpoint: &str, allow_http: bool| S3Settings {
@@ -1673,7 +2240,8 @@ where
     match outcome {
         Ok(()) => cleanup(store).await,
         Err(panic) => {
-            // 尽力清理，不让清理错误掩盖原始失败。
+            // 尽力清理（含未完成的 multipart），不让清理错误掩盖原始失败。
+            abort_leftover_uploads(store).await;
             if let Ok(paths) = store
                 .list(None)
                 .map_ok(|m| m.location)
@@ -1685,6 +2253,18 @@ where
                 }
             }
             std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+/// 尽力中止前缀下未完成的 multipart 上传。
+async fn abort_leftover_uploads(store: &S3Store) {
+    let prefix = format!("{}/", store.inner.prefix);
+    if let Ok(uploads) = store.inner.list_uploads(&prefix).await {
+        for (key, id) in uploads {
+            let _ =
+                super::multipart::abort_upload(&store.inner, &key, &id, &Path::from(key.as_str()))
+                    .await;
         }
     }
 }
@@ -1907,6 +2487,94 @@ async fn s3_minio_create_retry_trap_through_fault_proxy() {
             "{err}"
         );
         assert_eq!(proxy.count("GET"), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs local MinIO: FERROLAP_TEST_S3_ENDPOINT / FERROLAP_TEST_S3_BUCKET / AWS_*"]
+async fn s3_minio_multipart() {
+    let env = minio_env();
+    let prefix = random_prefix();
+    let store = minio_store(&env, &env.endpoint, &prefix);
+    with_cleanup(&store, async {
+        let part: Bytes = (0..5 * 1024 * 1024)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<u8>>()
+            .into();
+        let mut upload = store.put_multipart(&Path::from("big")).await.unwrap();
+        upload.put_part(part.clone().into()).await.unwrap();
+        upload
+            .put_part(PutPayload::from_static(b"tail"))
+            .await
+            .unwrap();
+        let result = upload.complete().await.unwrap();
+        assert!(
+            result
+                .e_tag
+                .as_deref()
+                .unwrap()
+                .trim_matches('"')
+                .ends_with("-2"),
+            "{result:?}"
+        );
+        let back = read_all(&store, &Path::from("big")).await;
+        assert_eq!(back.len(), part.len() + 4);
+        assert_eq!(&back[..part.len()], &part[..]);
+        assert_eq!(&back[part.len()..], b"tail");
+        drop(upload);
+
+        // Complete 返回 412：上传被 Abort，原对象不变，未完成的上传不残留、对列举不可见。
+        let mut clash = store.put_multipart(&Path::from("big")).await.unwrap();
+        clash
+            .put_part(PutPayload::from_static(b"other"))
+            .await
+            .unwrap();
+        let err = clash.complete().await.unwrap_err();
+        assert!(
+            matches!(err, object_store::Error::AlreadyExists { .. }),
+            "{err}"
+        );
+        assert_eq!(
+            store.head(&Path::from("big")).await.unwrap().size,
+            part.len() as u64 + 4
+        );
+        assert!(
+            store
+                .inner
+                .list_uploads(&format!("{prefix}/"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Drop 未完成的上传：尽力 Abort；残留期间对列举不可见。
+        let mut dropped = store.put_multipart(&Path::from("dropped")).await.unwrap();
+        dropped
+            .put_part(PutPayload::from_static(b"x"))
+            .await
+            .unwrap();
+        let listed: Vec<Path> = store
+            .list(None)
+            .map_ok(|m| m.location)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(listed, vec![Path::from("big")]);
+        drop(dropped);
+        let mut left = Vec::new();
+        for _ in 0..100 {
+            left = store
+                .inner
+                .list_uploads(&format!("{prefix}/"))
+                .await
+                .unwrap();
+            if left.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(left.is_empty(), "dropped upload was not aborted: {left:?}");
     })
     .await;
 }
