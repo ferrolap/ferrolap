@@ -162,6 +162,34 @@ pub struct StorageConfig {
     /// Compaction，默认关闭；本片接入配置但不开启数据 Compaction（M6 / S5b）。
     #[serde(default)]
     pub compaction: StorageCompactionConfig,
+    /// `[storage.s3]`：S3 后端的连接参数（存储设计 §4.2）。`backend = "s3"` 时必填。
+    ///
+    /// 凭据不在这里，只从环境变量 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 读取。
+    #[serde(default)]
+    pub s3: Option<StorageS3Config>,
+}
+
+/// `[storage.s3]`：S3 后端的连接参数（存储设计 §4.2）。未知键报错。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageS3Config {
+    /// `http://host[:port]`，不带路径。阶段 0 只支持 http；`https` 拒绝启动。
+    pub endpoint: String,
+    /// 桶名（path-style 寻址）。
+    pub bucket: String,
+    /// 对象 key 前缀；默认空（桶根）。
+    #[serde(default)]
+    pub prefix: String,
+    /// SigV4 签名区域，默认 `us-east-1`。
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+    /// 非回环 endpoint 使用明文 http 时须显式设为 true；默认 false。
+    #[serde(default)]
+    pub allow_http: bool,
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".to_owned()
 }
 
 /// `[storage.cache]`: metadata caches (storage design §7). Both values are
@@ -332,7 +360,7 @@ pub enum StorageBackend {
     /// In-process backend used in M1. All objects are lost when the process exits.
     #[default]
     Memory,
-    /// S3 backend scheduled for storage S1.
+    /// S3 backend (`[storage.s3]`), self-contained client in `ferrolap-storage-api::s3`.
     S3,
 }
 
@@ -492,8 +520,62 @@ impl Default for StorageConfig {
             commit_max_retries: default_commit_max_retries(),
             cache: StorageCacheConfig::default(),
             compaction: StorageCompactionConfig::default(),
+            s3: None,
         }
     }
+}
+
+/// 配置解析错误只给本地整理过的错误说明与位置（行、列），不回显出错的原文行，
+/// 也不回显配置里的值：误写进配置的凭据或口令（例如 `[storage.s3]` 下的未知键，
+/// 或填错类型的已知键）不应进入日志与 stderr。
+fn parse_error(text: &str, err: &toml::de::Error) -> Error {
+    let position = err.span().map(|span| {
+        let before = text.get(..span.start).unwrap_or(text);
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        format!(" (line {line}, column {column})")
+    });
+    Error::invalid_argument(format!(
+        "parse config: {}{}",
+        redact_parse_message(err.message().trim_end()),
+        position.unwrap_or_default()
+    ))
+}
+
+/// 去掉解析错误说明里可能带出的配置值。
+///
+/// 类型 / 取值 / 长度错误（`invalid type: string "x", expected a boolean`）只
+/// 保留错误类别与 serde 追加在末尾的期望说明：值写在中间，取最后一个
+/// `, expected ` 之后的部分，值里即使含有同样的分隔符也不会被带出。其余说明里的
+/// 双引号内容一律替换为 `"…"`。未知键与未知枚举值（如 `backend = "tape"`）的
+/// 说明保留原样，用来定位（M4 Q7 定案第 3 条的报错含所写的 backend 值）。
+fn redact_parse_message(message: &str) -> String {
+    for kind in ["invalid type", "invalid value", "invalid length"] {
+        if let Some(rest) = message.strip_prefix(kind) {
+            return match rest.rfind(", expected ") {
+                Some(at) => format!("{kind}{}", &rest[at..]),
+                None => kind.to_owned(),
+            };
+        }
+    }
+    let mut out = String::with_capacity(message.len());
+    let mut quoted = false;
+    for ch in message.chars() {
+        if ch == '"' {
+            if quoted {
+                out.push_str("…\"");
+            } else {
+                out.push('"');
+            }
+            quoted = !quoted;
+        } else if !quoted {
+            out.push(ch);
+        }
+    }
+    if quoted {
+        out.push_str("…\"");
+    }
+    out
 }
 
 impl Config {
@@ -503,8 +585,7 @@ impl Config {
     /// 40 hex digits, no `*`; MVP §6.2). Invalid values are kept as written so
     /// [`Self::validate`] rejects them with the account name.
     pub fn load_str(text: &str) -> Result<Self> {
-        let mut config: Self = toml::from_str(text)
-            .map_err(|err| Error::invalid_argument(format!("parse config: {err}")))?;
+        let mut config: Self = toml::from_str(text).map_err(|err| parse_error(text, &err))?;
         for user in &mut config.auth.users {
             if let Some(normal) = user.normalized_password_sha1() {
                 user.password_sha1 = normal;
@@ -570,6 +651,11 @@ impl Config {
                 "storage.commit_max_retries must be between 0 and {COMMIT_MAX_RETRIES_LIMIT}, got {}",
                 self.storage.commit_max_retries
             )));
+        }
+        if self.storage.backend == StorageBackend::S3 && self.storage.s3.is_none() {
+            return Err(Error::invalid_argument(
+                "storage.backend = \"s3\" requires a [storage.s3] section",
+            ));
         }
         if self.storage.cache.snapshot_cache_entries == 0 {
             return Err(Error::invalid_argument(
@@ -1232,5 +1318,51 @@ mod tests {
         let err = cfg.validate().unwrap_err();
         assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
         assert!(err.message().contains("target_file_size"));
+    }
+
+    #[test]
+    fn parse_errors_do_not_echo_the_offending_line() {
+        let text = "[storage]\nbackend = \"s3\"\n[storage.s3]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"ferrolap\"\nsecret_access_key = \"unique-credential-value\"\n";
+        let err = Config::load_str(text).unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument, "{err}");
+        assert!(
+            err.message().contains("unknown field `secret_access_key`"),
+            "{err}"
+        );
+        assert!(err.message().contains("(line 6, column 1)"), "{err}");
+        assert!(!err.message().contains("unique-credential-value"), "{err}");
+    }
+
+    #[test]
+    fn parse_errors_do_not_echo_values_of_known_keys() {
+        for value in [
+            "\"unique-credential-value\"",
+            "\"note, expected unique-credential-value\"",
+            "12345678987654321",
+            "[\"unique-credential-value\"]",
+        ] {
+            let text = format!(
+                "[storage.s3]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"ferrolap\"\nallow_http = {value}\n"
+            );
+            let err = Config::load_str(&text).unwrap_err();
+            assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument, "{err}");
+            assert!(err.message().contains("(line 4, column"), "{err}");
+            assert!(!err.message().contains("unique-credential-value"), "{err}");
+            assert!(!err.message().contains("12345678987654321"), "{err}");
+        }
+        assert_eq!(
+            redact_parse_message("invalid type: string \"s3cr3t\", expected a boolean"),
+            "invalid type, expected a boolean"
+        );
+        assert_eq!(
+            redact_parse_message(
+                "invalid type: string \"note, expected s3cr3t\", expected a boolean"
+            ),
+            "invalid type, expected a boolean"
+        );
+        assert_eq!(
+            redact_parse_message("invalid duration \"s3cr3t\""),
+            "invalid duration \"…\""
+        );
     }
 }

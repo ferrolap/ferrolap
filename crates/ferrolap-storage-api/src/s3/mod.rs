@@ -113,6 +113,12 @@ fn validate_endpoint(settings: &S3Settings) -> Result<Uri> {
     Ok(uri)
 }
 
+/// 只校验参数（endpoint 与桶名、区域），不需要凭据、不发请求。
+pub fn validate_settings(settings: &S3Settings) -> Result<()> {
+    validate_endpoint(settings)?;
+    validate_names(settings)
+}
+
 fn validate_names(settings: &S3Settings) -> Result<()> {
     let bucket = &settings.bucket;
     if bucket.len() < 3
@@ -198,6 +204,17 @@ impl S3Store {
             range: size..size,
             ..result
         })
+    }
+
+    /// 启动探测（存储设计 §4.4）：在 `<prefix>/_ferrolap/probe/<uuidv7>` 上发两次带
+    /// `If-None-Match: *` 的 PUT，首次须 HTTP 200、再次须 HTTP 412，随后删除探测
+    /// 对象。不走 `put_opts` 的结果不明回读（那会把 412 当成成功），直接核对状态码。
+    ///
+    /// 任一不符或请求失败返回 Unsupported，调用方据此拒绝启动。首次写入结果不符
+    /// 或不明时，按本次探测的字节确认对象归属后尽力删除，错误信息附清理结果。
+    /// 错误信息只含状态码与本地说明，不回显服务端文本。
+    pub async fn probe_conditional_create(&self) -> Result<()> {
+        self.inner.probe_conditional_create().await
     }
 
     /// 校验参数并构造；不发请求。
@@ -615,6 +632,95 @@ impl Inner {
             });
         }
         Err(status_error(&reply, location.as_ref()))
+    }
+
+    async fn probe_conditional_create(&self) -> Result<()> {
+        let id = uuid::Uuid::now_v7();
+        let location = Path::from(format!("_ferrolap/probe/{id}"));
+        let first = Bytes::from(format!("ferrolap-probe-1-{id}"));
+        let second = Bytes::from(format!("ferrolap-probe-2-{id}"));
+        let refuse = |detail: String| {
+            Error::unsupported(format!(
+                "object store conditional write probe at {location} failed: {detail}"
+            ))
+        };
+        let create = |body: Bytes| {
+            S3Request::new(Method::PUT, Some(self.key(&location)))
+                .body(body)
+                .header("if-none-match", "*")
+        };
+        let unknown = |reply: &Reply| {
+            if reply.prior_unknown {
+                " after an unknown-outcome attempt"
+            } else {
+                ""
+            }
+        };
+
+        let outcome = match self.send(&create(first.clone())).await {
+            Ok(reply) if reply.status == StatusCode::OK => Ok(()),
+            Ok(reply) => Err(format!(
+                "first Create returned HTTP {}{} (expected 200)",
+                reply.status.as_u16(),
+                unknown(&reply)
+            )),
+            Err(e) => Err(format!("first Create: {e}")),
+        };
+        if let Err(detail) = outcome {
+            let cleanup = match self.remove_if_same(&location, &first).await {
+                Ok(true) => "; probe object removed".to_owned(),
+                Ok(false) => "; no probe object of this attempt found".to_owned(),
+                Err(e) => format!("; probe object cleanup failed: {e}"),
+            };
+            return Err(refuse(format!("{detail}{cleanup}")));
+        }
+
+        let outcome = match self.send(&create(second)).await {
+            // 结果不明后的 412 可能是本次重试撞上了前一次已生效的覆盖写，不能
+            // 证明第二次 Create 被拒绝。
+            Ok(reply)
+                if reply.status == StatusCode::PRECONDITION_FAILED && !reply.prior_unknown =>
+            {
+                Ok(())
+            }
+            Ok(reply) if reply.status.is_success() => Err(format!(
+                "second Create on an existing object returned HTTP {} (If-None-Match ignored, expected 412)",
+                reply.status.as_u16()
+            )),
+            Ok(reply) => Err(format!(
+                "second Create returned HTTP {}{} (expected 412)",
+                reply.status.as_u16(),
+                unknown(&reply)
+            )),
+            Err(e) => Err(format!("second Create: {e}")),
+        };
+        // 探测 key 每次唯一，其上的对象只可能来自本次探测：无论结果都删除。
+        let cleanup = self.delete(&location).await;
+        match (outcome, cleanup) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(e)) => Err(refuse(format!("deleting the probe object: {e}"))),
+            (Err(detail), Ok(())) => Err(refuse(format!("{detail}; probe object removed"))),
+            (Err(detail), Err(e)) => Err(refuse(format!(
+                "{detail}; probe object cleanup failed: {e}"
+            ))),
+        }
+    }
+
+    /// 对象存在且与 `expected` 字节完全相同时删除并返回 `true`；不存在或字节
+    /// 不同返回 `false`。
+    async fn remove_if_same(
+        &self,
+        location: &Path,
+        expected: &Bytes,
+    ) -> object_store::Result<bool> {
+        match self
+            .same_bytes(location, expected, self.client.deadline())
+            .await
+        {
+            Ok(true) => self.delete(location).await.map(|()| true),
+            Ok(false) | Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     async fn delete(&self, location: &Path) -> object_store::Result<()> {

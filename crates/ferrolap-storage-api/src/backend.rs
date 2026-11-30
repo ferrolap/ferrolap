@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ferrolap_common::{Error, Result, StorageBackend, StorageConfig};
+use ferrolap_common::{Error, Result, StorageBackend, StorageConfig, StorageS3Config};
 use object_store::{ObjectStore, memory::InMemory};
 
+use crate::s3::{Credentials, S3Settings, S3Store, validate_settings};
 use crate::{DurableLocalFileSystem, ObjectStoreBinding, bind_object_store};
 
 /// Whether the metadata store keeps its state in process memory.
@@ -22,16 +23,19 @@ pub enum MetaStoreKind {
 ///
 /// `memory` keeps objects in process memory; they are lost when the process
 /// exits. `local` opens [`DurableLocalFileSystem`] at `<data_dir>/storage`.
-/// `s3` returns `Unsupported` with the message `s3 backend unsupported in
-/// current phase` (M4 Q7 ruling 3, DEP-06); `ferrolapd` exits non-zero.
+/// `s3` builds [`S3Store`] from `[storage.s3]` and the `AWS_ACCESS_KEY_ID` /
+/// `AWS_SECRET_ACCESS_KEY` environment variables (storage design §4.2); call
+/// [`probe_backend`] before serving.
 pub fn build_object_store(cfg: &StorageConfig) -> Result<Arc<dyn ObjectStore>> {
     Ok(build_object_store_binding(cfg)?.store)
 }
 
 /// 按配置构造对象存储，并返回对应的关闭栅栏。
 ///
-/// `memory` 会包一层 [`crate::FencedObjectStore`]，使 `close()` 等待在途操作。
-/// `local` 的关闭栅栏就是 [`DurableLocalFileSystem::close`]。
+/// `memory` 与 `s3` 会包一层 [`crate::FencedObjectStore`]，使 `close()` 等待在途
+/// 操作；S3 不产生暂存文件，`staging` 为 `None`。`local` 的关闭栅栏就是
+/// [`DurableLocalFileSystem::close`]。构造 S3 后端不发请求，条件写探测见
+/// [`probe_backend`]。
 pub fn build_object_store_binding(cfg: &StorageConfig) -> Result<ObjectStoreBinding> {
     match cfg.backend {
         StorageBackend::Memory => Ok(bind_object_store(Arc::new(InMemory::new()))),
@@ -44,9 +48,42 @@ pub fn build_object_store_binding(cfg: &StorageConfig) -> Result<ObjectStoreBind
                 staging: Some(store),
             })
         }
-        StorageBackend::S3 => Err(Error::unsupported(
-            "s3 backend unsupported in current phase",
-        )),
+        StorageBackend::S3 => Ok(bind_object_store(Arc::new(s3_store(cfg)?))),
+    }
+}
+
+/// 按 `[storage.s3]` 与凭据环境变量构造 [`S3Store`]；先校验参数再读凭据，
+/// 使 `https` endpoint 无论凭据是否齐全都返回 Unsupported。
+fn s3_store(cfg: &StorageConfig) -> Result<S3Store> {
+    let settings = s3_settings(cfg.s3.as_ref().ok_or_else(|| {
+        Error::invalid_argument("storage.backend = \"s3\" requires a [storage.s3] section")
+    })?);
+    validate_settings(&settings)?;
+    let credentials = Credentials::from_env().ok_or_else(|| {
+        Error::invalid_argument(
+            "storage.backend = \"s3\" requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment",
+        )
+    })?;
+    S3Store::new(&settings, credentials)
+}
+
+fn s3_settings(section: &StorageS3Config) -> S3Settings {
+    S3Settings {
+        endpoint: section.endpoint.clone(),
+        bucket: section.bucket.clone(),
+        prefix: section.prefix.clone(),
+        region: section.region.clone(),
+        allow_http: section.allow_http,
+    }
+}
+
+/// 启动探测：确认后端满足条件写语义（存储设计 §4.4）。`memory` / `local`
+/// 无需探测；`s3` 按同一配置构造客户端，见 [`S3Store::probe_conditional_create`]。
+/// 不符时返回 Unsupported，调用方据此拒绝启动。
+pub async fn probe_backend(cfg: &StorageConfig) -> Result<()> {
+    match cfg.backend {
+        StorageBackend::Memory | StorageBackend::Local => Ok(()),
+        StorageBackend::S3 => s3_store(cfg)?.probe_conditional_create().await,
     }
 }
 
@@ -135,12 +172,69 @@ mod tests {
         assert_eq!(actual, payload);
     }
 
+    fn s3_section(endpoint: &str, allow_http: bool) -> StorageS3Config {
+        StorageS3Config {
+            endpoint: endpoint.to_owned(),
+            bucket: "ferrolap-test".to_owned(),
+            prefix: "p".to_owned(),
+            region: "us-east-1".to_owned(),
+            allow_http,
+        }
+    }
+
     #[test]
-    fn s3_is_still_unsupported() {
+    fn s3_requires_its_section_and_validates_the_endpoint() {
         let cfg = Config::load_str("[storage]\nbackend = \"s3\"").unwrap();
         let err = build_object_store(&cfg.storage).unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert_eq!(err.message(), "s3 backend unsupported in current phase");
+        assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");
+        assert!(err.message().contains("[storage.s3]"), "{err}");
+
+        // 参数先于凭据校验：https 总是 Unsupported，非回环 http 总是参数错误。
+        let err = validate_settings(&s3_settings(&s3_section("https://127.0.0.1:9000", true)))
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+        let err = validate_settings(&s3_settings(&s3_section("http://10.0.0.5:9000", false)))
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");
+        // 构造不发请求；S3 不产生暂存文件；凭据不出现在 Debug 输出里。
+        let store = S3Store::new(
+            &s3_settings(&s3_section("http://127.0.0.1:9", false)),
+            Credentials::new("AKIDTEST", "test-secret-key-not-real"),
+        )
+        .unwrap();
+        let binding = bind_object_store(Arc::new(store));
+        assert!(binding.staging.is_none());
+        let text = format!("{:?}", binding.store);
+        assert!(!text.contains("test-secret-key-not-real"), "{text}");
+        assert!(!text.contains("AKIDTEST"), "{text}");
+    }
+
+    #[test]
+    fn s3_section_rejects_unknown_keys_and_defaults_region() {
+        let cfg = Config::load_str(
+            "[storage]\nbackend = \"s3\"\n[storage.s3]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"b-1\"",
+        )
+        .unwrap();
+        let s3 = cfg.storage.s3.as_ref().unwrap();
+        assert_eq!(s3.region, "us-east-1");
+        assert_eq!(s3.prefix, "");
+        assert!(!s3.allow_http);
+        assert!(
+            Config::load_str(
+                "[storage.s3]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"b-1\"\naccess_key = \"x\"",
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_and_local_backends_are_not_probed() {
+        probe_backend(&StorageConfig::default()).await.unwrap();
+        let cfg = StorageConfig {
+            backend: StorageBackend::Local,
+            ..Default::default()
+        };
+        probe_backend(&cfg).await.unwrap();
     }
 
     #[tokio::test]
@@ -165,7 +259,7 @@ mod tests {
 
     #[test]
     fn object_store_assembly_checks_pairing_before_backend_availability() {
-        use ErrorKind::{InvalidArgument, Unsupported};
+        use ErrorKind::InvalidArgument;
         use MetaStoreKind::{Durable, Memory};
 
         let scratch = scratch_dir("pairing");
@@ -177,7 +271,8 @@ mod tests {
             (Memory, StorageBackend::S3, Some(InvalidArgument)),
             (Durable, StorageBackend::Memory, None),
             (Durable, StorageBackend::Local, None),
-            (Durable, StorageBackend::S3, Some(Unsupported)),
+            // 缺 [storage.s3] 段：参数错误。
+            (Durable, StorageBackend::S3, Some(InvalidArgument)),
         ] {
             let cfg = StorageConfig {
                 backend,
@@ -188,8 +283,8 @@ mod tests {
             if let Some(kind) = expected_error {
                 let err = result.unwrap_err();
                 assert_eq!(err.kind(), &kind, "{meta:?} + {backend:?}");
-                if kind == Unsupported {
-                    assert_eq!(err.message(), "s3 backend unsupported in current phase");
+                if meta == Durable {
+                    assert!(err.message().contains("[storage.s3]"), "{err}");
                 }
             } else {
                 assert!(result.is_ok(), "{meta:?} + {backend:?}: {result:?}");

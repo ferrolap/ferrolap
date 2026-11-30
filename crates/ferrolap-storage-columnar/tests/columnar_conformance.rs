@@ -1,5 +1,6 @@
 //! 列存 + memory / 列存 + local 上重跑存储一致性套件（M4-01）及
-//! `changes_between` 版本边界（M4-D08）。
+//! `changes_between` 版本边界（M4-D08）；列存 + S3（本机 MinIO，经产品后端工厂）
+//! 的同一套用例标 `#[ignore]`（M4-04）。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ use ferrolap_storage_api::{
 use ferrolap_storage_columnar::ColumnarFormat;
 use ferrolap_types::LogicalType;
 use futures::{TryStreamExt, future::join_all};
-use object_store::ObjectStore;
+use object_store::{ObjectStore, ObjectStoreExt};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 
@@ -541,4 +542,101 @@ fn operation_sequence_matches_model_on_columnar_local() {
     let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::default());
     let store: Arc<dyn ObjectStore> = Arc::new(DurableLocalFileSystem::open(dir.path()).unwrap());
     run_generated_sequences(meta, store);
+}
+
+/// 本机 MinIO 上经产品后端工厂（含 FencedObjectStore）构造的 S3 对象存储，前缀
+/// 用 UUIDv7 随机生成。被显式运行但缺少环境变量时直接失败，不静默跳过。
+fn minio_store(tag: &str) -> Arc<dyn ObjectStore> {
+    let var = |name: &str| {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set for the ignored S3 tests"))
+    };
+    var("AWS_ACCESS_KEY_ID");
+    var("AWS_SECRET_ACCESS_KEY");
+    let storage = ferrolap_common::StorageConfig {
+        backend: ferrolap_common::StorageBackend::S3,
+        s3: Some(ferrolap_common::StorageS3Config {
+            endpoint: var("FERROLAP_TEST_S3_ENDPOINT"),
+            bucket: var("FERROLAP_TEST_S3_BUCKET"),
+            prefix: format!("columnar-{tag}-{}", uuid::Uuid::now_v7()),
+            region: "us-east-1".to_owned(),
+            allow_http: false,
+        }),
+        ..Default::default()
+    };
+    ferrolap_storage_api::build_object_store(&storage).unwrap()
+}
+
+/// 尽力删除前缀下的全部对象：单个删除失败不中断，列举失败直接返回。
+async fn purge_best_effort(store: Arc<dyn ObjectStore>) {
+    let Ok(paths) = store
+        .list(None)
+        .map_ok(|meta| meta.location)
+        .try_collect::<Vec<_>>()
+        .await
+    else {
+        return;
+    };
+    for path in paths {
+        let _ = store.delete(&path).await;
+    }
+}
+
+/// 用例前缀守卫：Drop 时（含断言失败的 panic 展开）在独立线程上尽力清理前缀，
+/// 不掩盖原始失败。成功路径调用 [`PrefixGuard::purge`] 并确认前缀已空。
+struct PrefixGuard(Arc<dyn ObjectStore>);
+
+impl PrefixGuard {
+    async fn purge(&self) {
+        purge_best_effort(Arc::clone(&self.0)).await;
+        let left: Vec<_> = self.0.list(None).try_collect().await.unwrap();
+        assert!(
+            left.is_empty(),
+            "objects left under the test prefix: {left:?}"
+        );
+    }
+}
+
+impl Drop for PrefixGuard {
+    fn drop(&mut self) {
+        let store = Arc::clone(&self.0);
+        let _ = std::thread::spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                runtime.block_on(purge_best_effort(store));
+            }
+        })
+        .join();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要本机 MinIO：FERROLAP_TEST_S3_ENDPOINT / _BUCKET 与 AWS 凭据环境变量"]
+async fn s3_duplicate_suite_on_columnar_minio() {
+    let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::default());
+    let store = minio_store("suite");
+    let guard = PrefixGuard(Arc::clone(&store));
+    run_deterministic(Arc::clone(&meta), Arc::clone(&store)).await;
+    guard.purge().await;
+    let gate = CountingMeta::new();
+    let store = minio_store("concurrent");
+    let guard = PrefixGuard(Arc::clone(&store));
+    run_concurrent_with_cas_retries(gate, Arc::clone(&store)).await;
+    guard.purge().await;
+}
+
+#[test]
+#[ignore = "需要本机 MinIO：FERROLAP_TEST_S3_ENDPOINT / _BUCKET 与 AWS 凭据环境变量"]
+fn s3_operation_sequence_matches_model_on_columnar_minio() {
+    let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::default());
+    let store = minio_store("seq");
+    let guard = PrefixGuard(Arc::clone(&store));
+    run_generated_sequences(meta, Arc::clone(&store));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(guard.purge());
 }

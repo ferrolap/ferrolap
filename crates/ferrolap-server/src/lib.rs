@@ -36,6 +36,7 @@ use ferrolap_protocol_mysql::{MysqlFrontend, MysqlServer};
 use ferrolap_session::{Engine, EngineStorage, ParquetScan};
 use ferrolap_storage_api::{
     MetaStoreKind, ObjectStoreClose, bind_object_store, build_object_store_binding_for,
+    probe_backend,
 };
 use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions, build_parquet_exec};
 use object_store::ObjectStore;
@@ -548,7 +549,12 @@ fn assemble_persistent(
 ) -> Result<Arc<Server>> {
     let binding = match objects {
         Some(objects) => bind_object_store(objects),
-        None => build_object_store_binding_for(MetaStoreKind::Durable, &loaded.storage)?,
+        None => {
+            let binding = build_object_store_binding_for(MetaStoreKind::Durable, &loaded.storage)?;
+            // S3：条件写探测不通过即拒绝启动（存储设计 §4.4）。
+            block_on_startup("backend probe", probe_backend(&loaded.storage))?;
+            binding
+        }
     };
     let engine = open_columnar_engine(&loaded, metadata.clone(), binding.store)?;
     if let Some(staging) = binding.staging {
@@ -605,18 +611,29 @@ pub fn open_columnar_engine(
 }
 
 fn recover(engine: &Engine) -> Result<()> {
-    // run_with is synchronous and may also be called from a Tokio runtime.
+    block_on_startup("recovery", engine.recover_on_startup())
+}
+
+/// 在独立线程的临时运行时上执行启动期异步步骤。
+///
+/// run_with is synchronous and may also be called from a Tokio runtime. 运行时
+/// 开启 IO 与计时器，S3 后端的请求需要二者。
+fn block_on_startup<F>(step: &str, future: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>> + Send,
+{
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .spawn_scoped(scope, || {
                 tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
                     .build()
                     .map_err(|err| Error::internal(format!("create startup runtime: {err}")))?
-                    .block_on(engine.recover_on_startup())
+                    .block_on(future)
             })
-            .map_err(|err| Error::internal(format!("start recovery thread: {err}")))?
+            .map_err(|err| Error::internal(format!("start {step} thread: {err}")))?
             .join()
-            .map_err(|_| Error::internal("startup recovery thread panicked"))?
+            .map_err(|_| Error::internal(format!("startup {step} thread panicked")))?
     })
 }
 

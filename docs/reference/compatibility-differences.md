@@ -52,6 +52,6 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 
 | 项 | Ferrolap 行为 | 对照 / 说明 | 决策 |
 | --- | --- | --- | --- |
-| `backend = "s3"` 启动 | 构造对象存储时返回 `Unsupported`，报错信息为 `s3 backend unsupported in current phase`；`ferrolapd` 以非零码退出（退出码 1） | **以前会静默回退到 memory**，进程仍启动成功，对象实际只存在于内存 | 架构师 M4 Q7 定案第 3 条 |
+| `backend = "s3"` 启动 | 须有 `[storage.s3]` 配置段（未知键报错），凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量读取，缺失时返回 `InvalidArgument`。阶段 0 只支持 http：`https` endpoint 返回 `Unsupported`。启动时在 `<prefix>/_ferrolap/probe/<uuidv7>` 探测只创建写：首次带 `If-None-Match: *` 的 PUT 须返回 HTTP 200、再次须返回 412，随后删除探测对象；不符或请求失败即返回 `Unsupported`、不提供退化模式。配置解析错误只报错误说明与行列位置，不回显出错的原文行。以上任一失败，`ferrolapd` 以非零码退出（退出码 1） | M4-04 之前以 `s3 backend unsupported in current phase` 拒绝启动；**更早会静默回退到 memory**，进程仍启动成功，对象实际只存在于内存 | 架构师 M4 Q7 定案第 3 条；存储设计 r3.24 §4.2 / §4.4 |
 | 未知 `backend` 值 | 解析配置失败，返回 `InvalidArgument`，进程以非零码退出，不回退到 memory | — | 同上 |
 | 省略 `storage.backend` | 当前阶段默认 memory，见 #18；`Engine::open()` 仍为 memory 路径 | 存储设计示例曾把 `local` 写作阶段 0 默认，代码与现裁定以 memory 为准 | issue #18 保持开放 |
