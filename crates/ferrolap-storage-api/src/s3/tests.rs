@@ -91,6 +91,10 @@ struct Rule {
 #[derive(Clone, Debug)]
 struct Logged {
     method: String,
+    /// 解码后的对象 key（不含桶名）；解析失败时为 `None`。
+    key: Option<String>,
+    /// 请求的 `Range` 头；整份读取时为 `None`。
+    range: Option<String>,
 }
 
 #[derive(Clone)]
@@ -267,6 +271,12 @@ impl FakeS3 {
             let mut state = self.state.lock().unwrap();
             state.log.push(Logged {
                 method: method.clone(),
+                key: key.clone(),
+                range: parts
+                    .headers
+                    .get(hyper::header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
             });
             let index = state.faults.iter().position(|rule| {
                 rule.method == method
@@ -2365,19 +2375,16 @@ where
     use futures::FutureExt;
     let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
     match outcome {
-        Ok(()) => cleanup(store).await,
-        Err(panic) => {
-            // 尽力清理（含未完成的 multipart），不让清理错误掩盖原始失败。
+        Ok(()) => {
             abort_leftover_uploads(store).await;
-            if let Ok(paths) = store
-                .list(None)
-                .map_ok(|m| m.location)
-                .try_collect::<Vec<Path>>()
-                .await
-            {
-                for path in paths {
-                    let _ = store.delete(&path).await;
-                }
+            cleanup(store).await;
+        }
+        Err(panic) => {
+            // 尽力清理每个已发现的键和未完成 multipart，不让清理错误掩盖原始失败。
+            abort_leftover_uploads(store).await;
+            let cleanup_errors = best_effort_delete(store).await;
+            if !cleanup_errors.is_empty() {
+                eprintln!("cleanup errors (original failure preserved): {cleanup_errors:?}");
             }
             std::panic::resume_unwind(panic);
         }
@@ -2386,27 +2393,137 @@ where
 
 /// 尽力中止前缀下未完成的 multipart 上传。
 async fn abort_leftover_uploads(store: &S3Store) {
-    let prefix = format!("{}/", store.inner.prefix);
-    if let Ok(uploads) = store.inner.list_uploads(&prefix).await {
-        for (key, id) in uploads {
-            let _ =
-                super::multipart::abort_upload(&store.inner, &key, &id, &Path::from(key.as_str()))
-                    .await;
+    match list_prefixed_uploads_result(store, &store.inner.prefix).await {
+        Ok(uploads) => {
+            for (key, id) in uploads {
+                let _ = super::multipart::abort_upload(
+                    &store.inner,
+                    &key,
+                    &id,
+                    &Path::from(key.as_str()),
+                )
+                .await;
+            }
         }
+        Err(err) => eprintln!("list_uploads during cleanup failed: {err}"),
+    }
+}
+
+/// 删除列举到的每个键，不在第一个错误处中断；返回全部删除错误。
+async fn delete_listed(store: &dyn ObjectStore, paths: Vec<Path>) -> Vec<String> {
+    let mut errors = Vec::new();
+    for path in paths {
+        if let Err(err) = store.delete(&path).await {
+            errors.push(format!("{path}: {err}"));
+        }
+    }
+    errors
+}
+
+async fn best_effort_delete(store: &dyn ObjectStore) -> Vec<String> {
+    match store
+        .list(None)
+        .map_ok(|m| m.location)
+        .try_collect::<Vec<Path>>()
+        .await
+    {
+        Ok(paths) => delete_listed(store, paths).await,
+        Err(err) => vec![format!("list: {err}")],
     }
 }
 
 async fn cleanup(store: &S3Store) {
+    cleanup_objects(store).await;
+}
+
+async fn cleanup_objects(store: &dyn ObjectStore) {
     let paths: Vec<Path> = store
         .list(None)
         .map_ok(|m| m.location)
         .try_collect()
         .await
         .unwrap();
-    for path in paths {
-        store.delete(&path).await.unwrap();
-    }
+    let errors = delete_listed(store, paths).await;
+    assert!(errors.is_empty(), "cleanup delete failed: {errors:?}");
     assert!(store.list(None).next().await.is_none());
+}
+
+/// 断言故障代理上针对同一键、无 `Range` 的整份 GET 次数，以及 PUT 次数。
+fn assert_proxy_puts_and_full_get(
+    proxy: &FakeS3,
+    prefix: &str,
+    location: &str,
+    puts: usize,
+    gets: usize,
+) {
+    let expected_key = format!("{prefix}/{location}");
+    let log = proxy.log();
+    assert_eq!(
+        proxy.count("PUT"),
+        puts,
+        "expected {puts} PUT(s) for {location}: {log:?}"
+    );
+    let got: Vec<&Logged> = log.iter().filter(|l| l.method == "GET").collect();
+    assert_eq!(
+        got.len(),
+        gets,
+        "expected {gets} GET(s) for {location}: {log:?}"
+    );
+    for entry in &got {
+        assert_eq!(
+            entry.key.as_deref(),
+            Some(expected_key.as_str()),
+            "GET must target {expected_key}: {log:?}"
+        );
+        assert!(
+            entry.range.is_none(),
+            "byte compare must GET the whole object, got Range {:?}: {log:?}",
+            entry.range
+        );
+    }
+}
+
+/// 列出属于给定对象前缀的未完成 multipart。
+///
+/// 本机 MinIO 上，带 `prefix` 查询的 ListMultipartUploads 经本客户端会得到空集
+/// （空前缀则可列出），因此先列举再按 key 前缀过滤。
+async fn list_prefixed_uploads_result(
+    inspector: &S3Store,
+    prefix: &str,
+) -> object_store::Result<Vec<(String, String)>> {
+    let needle = prefix.trim_end_matches('/');
+    let uploads = inspector.inner.list_uploads("").await?;
+    Ok(uploads
+        .into_iter()
+        .filter(|(key, _)| key == needle || key.starts_with(&format!("{needle}/")))
+        .collect())
+}
+
+async fn list_prefixed_uploads(inspector: &S3Store, prefix: &str) -> Vec<(String, String)> {
+    list_prefixed_uploads_result(inspector, prefix)
+        .await
+        .unwrap()
+}
+
+async fn assert_upload_in_progress(inspector: &S3Store, prefix: &str, location: &str) {
+    let expected = format!("{prefix}/{location}");
+    let uploads = list_prefixed_uploads(inspector, prefix).await;
+    assert!(
+        uploads.iter().any(|(key, _)| key == &expected),
+        "expected in-progress upload for {expected}, got {uploads:?}"
+    );
+}
+
+async fn wait_uploads_empty(inspector: &S3Store, prefix: &str) {
+    let mut left = Vec::new();
+    for _ in 0..100 {
+        left = list_prefixed_uploads(inspector, prefix).await;
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(left.is_empty(), "dropped upload was not aborted: {left:?}");
 }
 
 #[tokio::test]
@@ -2479,7 +2596,12 @@ async fn s3_minio_object_semantics() {
             .try_collect()
             .await
             .unwrap();
-        assert_eq!(listed.len(), 5);
+        assert_eq!(
+            listed,
+            (0..5)
+                .map(|i| Path::from(format!("t/2/f{i}")))
+                .collect::<Vec<_>>()
+        );
         let grouped = store
             .list_with_delimiter(Some(&Path::from("t")))
             .await
@@ -2496,6 +2618,20 @@ async fn s3_minio_object_semantics() {
             read_all(&store, &Path::from("t/3/copy")).await,
             Bytes::from_static(b"0123456789")
         );
+        let doomed = Path::from("t/6/doomed");
+        store
+            .put(&doomed, PutPayload::from_static(b"doomed"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_all(&store, &doomed).await,
+            Bytes::from_static(b"doomed")
+        );
+        store.delete(&doomed).await.unwrap();
+        assert!(matches!(
+            store.get(&doomed).await.unwrap_err(),
+            object_store::Error::NotFound { .. }
+        ));
         store.delete(&Path::from("t/missing")).await.unwrap();
         assert!(matches!(
             store.get(&Path::from("t/missing")).await.unwrap_err(),
@@ -2566,22 +2702,21 @@ async fn s3_minio_create_retry_trap_through_fault_proxy() {
     let prefix = random_prefix();
     let store = minio_store(&env, &proxy.endpoint(), &prefix);
     with_cleanup(&store, async {
-        // 第一次 PUT 已在 MinIO 生效但响应丢失；重试得到 412，读回字节相同即成功。
+        // 第一次 PUT 已在 MinIO 生效但响应丢失；重试 412 后读回整份字节，相同即成功。
         proxy.inject("PUT", "same", Fault::DropAfter);
         store
             .put_opts(
                 &Path::from("same"),
-                PutPayload::from_static(b"payload"),
+                PutPayload::from_static(b"payload-A"),
                 create(),
             )
             .await
             .unwrap();
-        assert_eq!(proxy.count("PUT"), 2);
-        assert_eq!(proxy.count("GET"), 1);
+        assert_proxy_puts_and_full_get(&proxy, &prefix, "same", 2, 1);
 
-        // 已有不同字节：先前尝试结果不明（503），重试 412，字节不同 → AlreadyExists。
+        // 已有等长、仅尾字节不同的内容：结果不明（503）后重试 412，整份比较不同 → AlreadyExists。
         store
-            .put(&Path::from("diff"), PutPayload::from_static(b"other"))
+            .put(&Path::from("diff"), PutPayload::from_static(b"payload-A"))
             .await
             .unwrap();
         proxy.clear_log();
@@ -2589,7 +2724,7 @@ async fn s3_minio_create_retry_trap_through_fault_proxy() {
         let err = store
             .put_opts(
                 &Path::from("diff"),
-                PutPayload::from_static(b"payload"),
+                PutPayload::from_static(b"payload-B"),
                 create(),
             )
             .await
@@ -2598,13 +2733,14 @@ async fn s3_minio_create_retry_trap_through_fault_proxy() {
             matches!(err, object_store::Error::AlreadyExists { .. }),
             "{err}"
         );
+        assert_proxy_puts_and_full_get(&proxy, &prefix, "diff", 2, 1);
 
-        // 首次即 412：不读回。
+        // 首次即 412：不读回，且恰好一次 PUT。
         proxy.clear_log();
         let err = store
             .put_opts(
                 &Path::from("same"),
-                PutPayload::from_static(b"payload"),
+                PutPayload::from_static(b"payload-A"),
                 create(),
             )
             .await
@@ -2614,6 +2750,7 @@ async fn s3_minio_create_retry_trap_through_fault_proxy() {
             "{err}"
         );
         assert_eq!(proxy.count("GET"), 0);
+        assert_eq!(proxy.count("PUT"), 1);
     })
     .await;
 }
@@ -2635,6 +2772,7 @@ async fn s3_minio_multipart() {
             .put_part(PutPayload::from_static(b"tail"))
             .await
             .unwrap();
+        assert_upload_in_progress(&store, &prefix, "big").await;
         let result = upload.complete().await.unwrap();
         assert!(
             result
@@ -2650,6 +2788,7 @@ async fn s3_minio_multipart() {
         assert_eq!(&back[..part.len()], &part[..]);
         assert_eq!(&back[part.len()..], b"tail");
         drop(upload);
+        assert!(list_prefixed_uploads(&store, &prefix).await.is_empty());
 
         // Complete 返回 412：上传被 Abort，原对象不变，未完成的上传不残留、对列举不可见。
         let mut clash = store.put_multipart(&Path::from("big")).await.unwrap();
@@ -2657,6 +2796,7 @@ async fn s3_minio_multipart() {
             .put_part(PutPayload::from_static(b"other"))
             .await
             .unwrap();
+        assert_upload_in_progress(&store, &prefix, "big").await;
         let err = clash.complete().await.unwrap_err();
         assert!(
             matches!(err, object_store::Error::AlreadyExists { .. }),
@@ -2666,14 +2806,8 @@ async fn s3_minio_multipart() {
             store.head(&Path::from("big")).await.unwrap().size,
             part.len() as u64 + 4
         );
-        assert!(
-            store
-                .inner
-                .list_uploads(&format!("{prefix}/"))
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(read_all(&store, &Path::from("big")).await, back);
+        assert!(list_prefixed_uploads(&store, &prefix).await.is_empty());
 
         // Drop 未完成的上传：尽力 Abort；残留期间对列举不可见。
         let mut dropped = store.put_multipart(&Path::from("dropped")).await.unwrap();
@@ -2681,6 +2815,7 @@ async fn s3_minio_multipart() {
             .put_part(PutPayload::from_static(b"x"))
             .await
             .unwrap();
+        assert_upload_in_progress(&store, &prefix, "dropped").await;
         let listed: Vec<Path> = store
             .list(None)
             .map_ok(|m| m.location)
@@ -2689,19 +2824,7 @@ async fn s3_minio_multipart() {
             .unwrap();
         assert_eq!(listed, vec![Path::from("big")]);
         drop(dropped);
-        let mut left = Vec::new();
-        for _ in 0..100 {
-            left = store
-                .inner
-                .list_uploads(&format!("{prefix}/"))
-                .await
-                .unwrap();
-            if left.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(left.is_empty(), "dropped upload was not aborted: {left:?}");
+        wait_uploads_empty(&store, &prefix).await;
     })
     .await;
 }
@@ -2736,19 +2859,6 @@ fn minio_factory_binding(env: &MinioEnv, endpoint: &str, prefix: &str) -> Object
     binding
 }
 
-async fn cleanup_dyn(store: &dyn ObjectStore) {
-    let paths: Vec<Path> = store
-        .list(None)
-        .map_ok(|m| m.location)
-        .try_collect()
-        .await
-        .unwrap();
-    for path in paths {
-        store.delete(&path).await.unwrap();
-    }
-    assert!(store.list(None).next().await.is_none());
-}
-
 /// 经工厂得到的 `Arc<dyn ObjectStore>` 跑用例体；可选附带直接构造的
 /// [`S3Store`] 仅用于 Abort 未完成 multipart（栅栏包装后拿不到 `inner`）。
 async fn with_factory_cleanup<F>(store: &dyn ObjectStore, abort_via: Option<&S3Store>, body: F)
@@ -2762,25 +2872,63 @@ where
             if let Some(direct) = abort_via {
                 abort_leftover_uploads(direct).await;
             }
-            cleanup_dyn(store).await;
+            cleanup_objects(store).await;
         }
         Err(panic) => {
             if let Some(direct) = abort_via {
                 abort_leftover_uploads(direct).await;
             }
-            if let Ok(paths) = store
-                .list(None)
-                .map_ok(|m| m.location)
-                .try_collect::<Vec<Path>>()
-                .await
-            {
-                for path in paths {
-                    let _ = store.delete(&path).await;
-                }
+            let cleanup_errors = best_effort_delete(store).await;
+            if !cleanup_errors.is_empty() {
+                eprintln!("cleanup errors (original failure preserved): {cleanup_errors:?}");
             }
             std::panic::resume_unwind(panic);
         }
     }
+}
+
+fn assert_fence_error(err: &object_store::Error) {
+    match err {
+        object_store::Error::Generic { store, .. } => {
+            assert_eq!(*store, "FencedObjectStore", "{err}");
+        }
+        other => panic!("expected Generic close-fence error, got {other}"),
+    }
+    assert!(err.to_string().contains("object store is closed"), "{err}");
+}
+
+/// 关闭栅栏后探测写入：键名不含 `closed`；无论断言成败，都用直连 MinIO 的
+/// 独立客户端清理探测键，避免对象留在桶里。`backend_endpoint` 必须指向真实
+/// 后端（故障代理用例不要填代理地址）。
+async fn assert_closed_then_cleanup(
+    binding: &ObjectStoreBinding,
+    env: &MinioEnv,
+    backend_endpoint: &str,
+    prefix: &str,
+    proxy: Option<&FakeS3>,
+) {
+    let probe = Path::from("fence-probe");
+    binding.close.close();
+    binding.close.close();
+    if let Some(proxy) = proxy {
+        proxy.clear_log();
+    }
+    let put = binding
+        .store
+        .put(&probe, PutPayload::from_static(b"x"))
+        .await;
+    let inspector = minio_store(env, backend_endpoint, prefix);
+    let _ = inspector.delete(&probe).await;
+    if let Some(proxy) = proxy {
+        assert_eq!(
+            proxy.count("PUT"),
+            0,
+            "closed put must not reach the fault proxy: {:?}",
+            proxy.log()
+        );
+    }
+    let err = put.expect_err("close fence must reject later puts");
+    assert_fence_error(&err);
 }
 
 #[tokio::test]
@@ -2855,7 +3003,12 @@ async fn s3_minio_factory_object_semantics() {
             .try_collect()
             .await
             .unwrap();
-        assert_eq!(listed.len(), 5);
+        assert_eq!(
+            listed,
+            (0..5)
+                .map(|i| Path::from(format!("t/2/f{i}")))
+                .collect::<Vec<_>>()
+        );
         let grouped = store
             .list_with_delimiter(Some(&Path::from("t")))
             .await
@@ -2872,6 +3025,20 @@ async fn s3_minio_factory_object_semantics() {
             read_all(store, &Path::from("t/3/copy")).await,
             Bytes::from_static(b"0123456789")
         );
+        let doomed = Path::from("t/6/doomed");
+        store
+            .put(&doomed, PutPayload::from_static(b"doomed"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_all(store, &doomed).await,
+            Bytes::from_static(b"doomed")
+        );
+        store.delete(&doomed).await.unwrap();
+        assert!(matches!(
+            store.get(&doomed).await.unwrap_err(),
+            object_store::Error::NotFound { .. }
+        ));
         store.delete(&Path::from("t/missing")).await.unwrap();
         assert!(matches!(
             store.get(&Path::from("t/missing")).await.unwrap_err(),
@@ -2930,15 +3097,8 @@ async fn s3_minio_factory_object_semantics() {
     })
     .await;
 
-    // 清理完成后行使关闭栅栏：幂等，并拒绝后续写。
-    binding.close.close();
-    binding.close.close();
-    let err = binding
-        .store
-        .put(&Path::from("after-close"), PutPayload::from_static(b"x"))
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("closed"), "{err}");
+    // 清理完成后行使关闭栅栏：幂等，并拒绝后续写；探测键由独立客户端清理。
+    assert_closed_then_cleanup(&binding, &env, &env.endpoint, &prefix, None).await;
 }
 
 #[tokio::test]
@@ -2950,22 +3110,21 @@ async fn s3_minio_factory_create_retry_trap_through_fault_proxy() {
     let binding = minio_factory_binding(&env, &proxy.endpoint(), &prefix);
     let store = binding.store.as_ref();
     with_factory_cleanup(store, None, async {
-        // 第一次 PUT 已在 MinIO 生效但响应丢失；重试得到 412，读回字节相同即成功。
+        // 第一次 PUT 已在 MinIO 生效但响应丢失；重试 412 后读回整份字节，相同即成功。
         proxy.inject("PUT", "same", Fault::DropAfter);
         store
             .put_opts(
                 &Path::from("same"),
-                PutPayload::from_static(b"payload"),
+                PutPayload::from_static(b"payload-A"),
                 create(),
             )
             .await
             .unwrap();
-        assert_eq!(proxy.count("PUT"), 2);
-        assert_eq!(proxy.count("GET"), 1);
+        assert_proxy_puts_and_full_get(&proxy, &prefix, "same", 2, 1);
 
-        // 已有不同字节：先前尝试结果不明（503），重试 412，字节不同 → AlreadyExists。
+        // 已有等长、仅尾字节不同的内容：结果不明（503）后重试 412，整份比较不同 → AlreadyExists。
         store
-            .put(&Path::from("diff"), PutPayload::from_static(b"other"))
+            .put(&Path::from("diff"), PutPayload::from_static(b"payload-A"))
             .await
             .unwrap();
         proxy.clear_log();
@@ -2973,7 +3132,7 @@ async fn s3_minio_factory_create_retry_trap_through_fault_proxy() {
         let err = store
             .put_opts(
                 &Path::from("diff"),
-                PutPayload::from_static(b"payload"),
+                PutPayload::from_static(b"payload-B"),
                 create(),
             )
             .await
@@ -2982,13 +3141,14 @@ async fn s3_minio_factory_create_retry_trap_through_fault_proxy() {
             matches!(err, object_store::Error::AlreadyExists { .. }),
             "{err}"
         );
+        assert_proxy_puts_and_full_get(&proxy, &prefix, "diff", 2, 1);
 
-        // 首次即 412：不读回。
+        // 首次即 412：不读回，且恰好一次 PUT。
         proxy.clear_log();
         let err = store
             .put_opts(
                 &Path::from("same"),
-                PutPayload::from_static(b"payload"),
+                PutPayload::from_static(b"payload-A"),
                 create(),
             )
             .await
@@ -2998,16 +3158,11 @@ async fn s3_minio_factory_create_retry_trap_through_fault_proxy() {
             "{err}"
         );
         assert_eq!(proxy.count("GET"), 0);
+        assert_eq!(proxy.count("PUT"), 1);
     })
     .await;
 
-    binding.close.close();
-    let err = binding
-        .store
-        .put(&Path::from("after-close"), PutPayload::from_static(b"x"))
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("closed"), "{err}");
+    assert_closed_then_cleanup(&binding, &env, &env.endpoint, &prefix, Some(&proxy)).await;
 }
 
 #[tokio::test]
@@ -3030,6 +3185,7 @@ async fn s3_minio_factory_multipart() {
             .put_part(PutPayload::from_static(b"tail"))
             .await
             .unwrap();
+        assert_upload_in_progress(&direct, &prefix, "big").await;
         let result = upload.complete().await.unwrap();
         assert!(
             result
@@ -3045,6 +3201,7 @@ async fn s3_minio_factory_multipart() {
         assert_eq!(&back[..part.len()], &part[..]);
         assert_eq!(&back[part.len()..], b"tail");
         drop(upload);
+        assert!(list_prefixed_uploads(&direct, &prefix).await.is_empty());
 
         // Complete 返回 412：上传被 Abort，原对象不变，未完成的上传不残留、对列举不可见。
         let mut clash = store.put_multipart(&Path::from("big")).await.unwrap();
@@ -3052,6 +3209,7 @@ async fn s3_minio_factory_multipart() {
             .put_part(PutPayload::from_static(b"other"))
             .await
             .unwrap();
+        assert_upload_in_progress(&direct, &prefix, "big").await;
         let err = clash.complete().await.unwrap_err();
         assert!(
             matches!(err, object_store::Error::AlreadyExists { .. }),
@@ -3061,14 +3219,8 @@ async fn s3_minio_factory_multipart() {
             store.head(&Path::from("big")).await.unwrap().size,
             part.len() as u64 + 4
         );
-        assert!(
-            direct
-                .inner
-                .list_uploads(&format!("{prefix}/"))
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(read_all(store, &Path::from("big")).await, back);
+        assert!(list_prefixed_uploads(&direct, &prefix).await.is_empty());
 
         // Drop 未完成的上传：尽力 Abort；残留期间对列举不可见。
         let mut dropped = store.put_multipart(&Path::from("dropped")).await.unwrap();
@@ -3076,6 +3228,7 @@ async fn s3_minio_factory_multipart() {
             .put_part(PutPayload::from_static(b"x"))
             .await
             .unwrap();
+        assert_upload_in_progress(&direct, &prefix, "dropped").await;
         let listed: Vec<Path> = store
             .list(None)
             .map_ok(|m| m.location)
@@ -3084,27 +3237,9 @@ async fn s3_minio_factory_multipart() {
             .unwrap();
         assert_eq!(listed, vec![Path::from("big")]);
         drop(dropped);
-        let mut left = Vec::new();
-        for _ in 0..100 {
-            left = direct
-                .inner
-                .list_uploads(&format!("{prefix}/"))
-                .await
-                .unwrap();
-            if left.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(left.is_empty(), "dropped upload was not aborted: {left:?}");
+        wait_uploads_empty(&direct, &prefix).await;
     })
     .await;
 
-    binding.close.close();
-    let err = binding
-        .store
-        .put(&Path::from("after-close"), PutPayload::from_static(b"x"))
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("closed"), "{err}");
+    assert_closed_then_cleanup(&binding, &env, &env.endpoint, &prefix, None).await;
 }
