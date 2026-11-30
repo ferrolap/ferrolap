@@ -525,8 +525,9 @@ impl Default for StorageConfig {
     }
 }
 
-/// 配置解析错误只给错误说明与位置（行、列），不回显出错的原文行：配置里
-/// 误写的凭据或口令（例如 `[storage.s3]` 下的未知键）不应进入日志与 stderr。
+/// 配置解析错误只给本地整理过的错误说明与位置（行、列），不回显出错的原文行，
+/// 也不回显配置里的值：误写进配置的凭据或口令（例如 `[storage.s3]` 下的未知键，
+/// 或填错类型的已知键）不应进入日志与 stderr。
 fn parse_error(text: &str, err: &toml::de::Error) -> Error {
     let position = err.span().map(|span| {
         let before = text.get(..span.start).unwrap_or(text);
@@ -536,9 +537,43 @@ fn parse_error(text: &str, err: &toml::de::Error) -> Error {
     });
     Error::invalid_argument(format!(
         "parse config: {}{}",
-        err.message().trim_end(),
+        redact_parse_message(err.message().trim_end()),
         position.unwrap_or_default()
     ))
+}
+
+/// 去掉解析错误说明里可能带出的配置值。
+///
+/// 类型 / 取值错误（`invalid type: string "x", expected a boolean`）只保留错误
+/// 类别与期望；其余说明里的双引号内容一律替换为 `"…"`。未知键说明保留键名（键名
+/// 不是值，用来定位）。
+fn redact_parse_message(message: &str) -> String {
+    for kind in ["invalid type", "invalid value", "invalid length"] {
+        if let Some(rest) = message.strip_prefix(kind) {
+            return match rest.find(", expected ") {
+                Some(at) => format!("{kind}{}", &rest[at..]),
+                None => kind.to_owned(),
+            };
+        }
+    }
+    let mut out = String::with_capacity(message.len());
+    let mut quoted = false;
+    for ch in message.chars() {
+        if ch == '"' {
+            if quoted {
+                out.push_str("…\"");
+            } else {
+                out.push('"');
+            }
+            quoted = !quoted;
+        } else if !quoted {
+            out.push(ch);
+        }
+    }
+    if quoted {
+        out.push_str("…\"");
+    }
+    out
 }
 
 impl Config {
@@ -1294,5 +1329,31 @@ mod tests {
         );
         assert!(err.message().contains("(line 6, column 1)"), "{err}");
         assert!(!err.message().contains("unique-credential-value"), "{err}");
+    }
+
+    #[test]
+    fn parse_errors_do_not_echo_values_of_known_keys() {
+        for value in [
+            "\"unique-credential-value\"",
+            "12345678987654321",
+            "[\"unique-credential-value\"]",
+        ] {
+            let text = format!(
+                "[storage.s3]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"ferrolap\"\nallow_http = {value}\n"
+            );
+            let err = Config::load_str(&text).unwrap_err();
+            assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument, "{err}");
+            assert!(err.message().contains("(line 4, column"), "{err}");
+            assert!(!err.message().contains("unique-credential-value"), "{err}");
+            assert!(!err.message().contains("12345678987654321"), "{err}");
+        }
+        assert_eq!(
+            redact_parse_message("invalid type: string \"s3cr3t\", expected a boolean"),
+            "invalid type, expected a boolean"
+        );
+        assert_eq!(
+            redact_parse_message("invalid duration \"s3cr3t\""),
+            "invalid duration \"…\""
+        );
     }
 }

@@ -409,6 +409,8 @@ struct HoldingStore {
         )>,
     >,
     sealed: AtomicBool,
+    /// 用例失败时置位：此后拒绝一切写入，避免清理前缀之后才有对象落盘。
+    aborted: AtomicBool,
     late: Mutex<Vec<String>>,
 }
 
@@ -418,6 +420,7 @@ impl HoldingStore {
             inner,
             hold: Mutex::new(None),
             sealed: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
             late: Mutex::new(Vec::new()),
         }
     }
@@ -440,6 +443,39 @@ impl HoldingStore {
 
     fn late(&self) -> Vec<String> {
         self.late.lock().unwrap().clone()
+    }
+
+    fn refuse_if_aborted(&self) -> object_store::Result<()> {
+        if self.aborted.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "HoldingStore",
+                source: "test aborted".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// 失败路径的兜底：Drop 时先让闸门拒绝一切写入，再放行被挡住的 put。
+struct AbortOnDrop {
+    store: Arc<HoldingStore>,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl AbortOnDrop {
+    fn release(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if self.release.is_some() || std::thread::panicking() {
+            self.store.aborted.store(true, Ordering::SeqCst);
+        }
+        self.release();
     }
 }
 
@@ -472,6 +508,7 @@ impl ObjectStore for HoldingStore {
             let _ = reached.send(());
             let _ = release.await;
         }
+        self.refuse_if_aborted()?;
         let result = self.inner.put_opts(location, payload, opts).await;
         if result.is_ok() && self.sealed.load(Ordering::SeqCst) {
             self.late.lock().unwrap().push(location.to_string());
@@ -484,6 +521,7 @@ impl ObjectStore for HoldingStore {
         location: &ObjectPath,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.refuse_if_aborted()?;
         if self.sealed.load(Ordering::SeqCst) {
             self.late.lock().unwrap().push(location.to_string());
         }
@@ -525,6 +563,7 @@ impl ObjectStore for HoldingStore {
         to: &ObjectPath,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        self.refuse_if_aborted()?;
         if self.sealed.load(Ordering::SeqCst) {
             self.late.lock().unwrap().push(to.to_string());
         }
@@ -551,7 +590,13 @@ async fn s3_close_holds_lock_until_in_flight_put_finishes() {
     )
     .await;
 
+    // 引擎实际使用的对象存储句柄（产品关闭栅栏包在闸门外）。
+    let engine_store = server.object_store();
     let (reached, release) = holding.arm();
+    let mut release = AbortOnDrop {
+        store: Arc::clone(&holding),
+        release: Some(release),
+    };
     let writer = Arc::clone(&server);
     let insert = tokio::spawn(async move { exec(&writer, "INSERT INTO T VALUES (1)").await });
     tokio::task::spawn_blocking(move || reached.recv_timeout(WAIT))
@@ -582,7 +627,7 @@ async fn s3_close_holds_lock_until_in_flight_put_finishes() {
         "LOCK must stay held until close finishes: {err}"
     );
 
-    let _ = release.send(());
+    release.release();
     tokio::task::spawn_blocking(move || done_rx.recv_timeout(WAIT))
         .await
         .unwrap()
@@ -590,9 +635,14 @@ async fn s3_close_holds_lock_until_in_flight_put_finishes() {
     closer.join().unwrap();
     assert!(server.is_closed());
     let _ = insert.await.unwrap();
+    // 关闭栅栏：经引擎的对象存储句柄直接写一个新 key，须被拒绝且不落盘。
+    let after_close = ObjectPath::from("after-close/probe.bin");
     assert!(
-        exec(&server, "INSERT INTO T VALUES (2)").await.is_err(),
-        "writes after close must be refused"
+        engine_store
+            .put(&after_close, PutPayload::from_static(b"late"))
+            .await
+            .is_err(),
+        "the closed object store fence must refuse new writes"
     );
 
     let sealed = object_paths(objects.as_ref()).await;
@@ -607,6 +657,8 @@ async fn s3_close_holds_lock_until_in_flight_put_finishes() {
         sealed,
         "the S3 prefix grew after LOCK release"
     );
+    assert!(!sealed.contains(after_close.as_ref()), "{sealed:?}");
+    drop(engine_store);
     drop(server);
 
     // LOCK 已释放：同一 data_dir 可立即再次打开（走产品工厂与启动探测）。

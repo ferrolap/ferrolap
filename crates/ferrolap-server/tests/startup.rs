@@ -435,6 +435,19 @@ fn s3_ferrolapd_starts_and_closes_on_minio() {
         hasher.write_u64(NEXT_PREFIX.fetch_add(1, Ordering::Relaxed));
         format!("{:016x}", hasher.finish())
     });
+    let storage = ferrolap_common::StorageConfig {
+        backend: ferrolap_common::StorageBackend::S3,
+        s3: Some(ferrolap_common::StorageS3Config {
+            endpoint: endpoint.clone(),
+            bucket: bucket.clone(),
+            prefix: prefix.clone(),
+            region: "us-east-1".to_owned(),
+            allow_http: false,
+        }),
+        ..Default::default()
+    };
+    // 先建清理守卫：之后任一断言失败也会清理该前缀。
+    let guard = MinioPrefix(ferrolap_storage_api::build_object_store(&storage).unwrap());
     let dir = scratch("s3-minio-start");
     let path = dir.0.join("s3.toml");
     fs::write(
@@ -460,44 +473,46 @@ fn s3_ferrolapd_starts_and_closes_on_minio() {
         !dir.0.join("data").join("storage").exists(),
         "s3 writes no local objects"
     );
-
-    let storage = ferrolap_common::StorageConfig {
-        backend: ferrolap_common::StorageBackend::S3,
-        s3: Some(ferrolap_common::StorageS3Config {
-            endpoint,
-            bucket,
-            prefix,
-            region: "us-east-1".to_owned(),
-            allow_http: false,
-        }),
-        ..Default::default()
-    };
-    let store = ferrolap_storage_api::build_object_store(&storage).unwrap();
-    let left: Vec<String> = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            use futures::TryStreamExt;
-            let paths: Vec<String> = store
-                .list(None)
-                .map_ok(|meta| meta.location.to_string())
-                .try_collect()
-                .await
-                .unwrap();
-            for path in &paths {
-                let _ = object_store::ObjectStoreExt::delete(
-                    store.as_ref(),
-                    &object_store::path::Path::from(path.as_str()),
-                )
-                .await;
-            }
-            paths
-        });
+    let left = guard.purge();
     assert!(
         left.is_empty(),
         "the startup probe must leave no objects: {left:?}"
     );
+}
+
+/// MinIO 用例前缀守卫：`purge` 删除并返回删除前的对象；Drop（含 panic）时
+/// 尽力清理，不掩盖原始失败。
+struct MinioPrefix(Arc<dyn object_store::ObjectStore>);
+
+impl MinioPrefix {
+    fn purge(&self) -> Vec<String> {
+        let store = Arc::clone(&self.0);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                use futures::TryStreamExt;
+                let Ok(paths) = store
+                    .list(None)
+                    .map_ok(|meta| meta.location)
+                    .try_collect::<Vec<_>>()
+                    .await
+                else {
+                    return vec!["<list failed>".to_owned()];
+                };
+                for path in &paths {
+                    let _ = object_store::ObjectStoreExt::delete(store.as_ref(), path).await;
+                }
+                paths.iter().map(ToString::to_string).collect()
+            })
+    }
+}
+
+impl Drop for MinioPrefix {
+    fn drop(&mut self) {
+        let _ = self.purge();
+    }
 }
 
 static NEXT_PREFIX: AtomicU64 = AtomicU64::new(0);

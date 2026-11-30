@@ -1106,6 +1106,26 @@ async fn probe_refuses_412_after_a_lost_first_response_and_cleans_up() {
 }
 
 #[tokio::test]
+async fn probe_refuses_412_after_a_lost_second_response() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("p");
+    // 首次 PUT 正常（零延迟规则只用来占位），第二次 PUT 执行后响应丢失，重试得到
+    // 412：无法证明第二次 Create 被拒绝，探测拒绝并删除探测对象。
+    fake.inject("PUT", "p/_ferrolap/probe/", Fault::Delay(Duration::ZERO));
+    fake.inject("PUT", "p/_ferrolap/probe/", Fault::DropAfter);
+    let err = store.probe_conditional_create().await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+    assert!(
+        err.message()
+            .contains("second Create returned HTTP 412 after an unknown-outcome attempt"),
+        "{err}"
+    );
+    assert!(err.message().contains("probe object removed"), "{err}");
+    assert_eq!(methods(&fake), ["PUT", "PUT", "PUT", "DELETE"]);
+    assert!(no_objects(&fake), "the probe object must be deleted");
+}
+
+#[tokio::test]
 async fn probe_refuses_an_endpoint_that_ignores_if_none_match() {
     let fake = FakeS3::start().await;
     let store = fake.store("p");

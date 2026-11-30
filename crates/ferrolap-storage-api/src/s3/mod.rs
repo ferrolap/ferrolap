@@ -676,7 +676,13 @@ impl Inner {
         }
 
         let outcome = match self.send(&create(second)).await {
-            Ok(reply) if reply.status == StatusCode::PRECONDITION_FAILED => Ok(()),
+            // 结果不明后的 412 可能是本次重试撞上了前一次已生效的覆盖写，不能
+            // 证明第二次 Create 被拒绝。
+            Ok(reply)
+                if reply.status == StatusCode::PRECONDITION_FAILED && !reply.prior_unknown =>
+            {
+                Ok(())
+            }
             Ok(reply) if reply.status.is_success() => Err(format!(
                 "second Create on an existing object returned HTTP {} (If-None-Match ignored, expected 412)",
                 reply.status.as_u16()
