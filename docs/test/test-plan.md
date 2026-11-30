@@ -4,10 +4,10 @@ lang: zh
 status: review
 owner: 测试经理
 module: testing
-doc_version: "5.1"
+doc_version: "5.2"
 product_version: unreleased
 milestone: phase-0
-last_updated: 2026-11-27
+last_updated: 2026-12-01
 ---
 
 # 阶段 0 测试策略与测试计划
@@ -16,6 +16,7 @@ last_updated: 2026-11-27
 >
 > **修订（2026-11-20）**：按架构师决定同步存储设计引用、二进制统计编码及 label 重复错误验收。
 > **修订（2026-11-27）**：按架构师 M5 协议定案回写协议被测面、空密码策略（收紧为任一账户）、Q6 / Q7 口径、P4 可登记的上游差额，以及断连取消 / `close_session`。单个协议 PR 以单元测试和 `mysql_async` 为准出；真实客户端探测 100% 是 M5 / P9 总验收门禁；精确版本 P9 前冻结，本次不编造数字。不重开 DataFusion 配置 `SET` 裁定。Q-T13 保持开放。详见 [M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md)。
+> **修订（2026-12-01，doc_version 5.2）**：按存储设计 r3.24 回写 §2.8 对象存储 / MinIO：S3 后端为自研最小客户端（不经 object_store `AmazonS3`），`Create` 重试陷阱改为整份字节比较，删除 `Disabled` 退化路径，写明本机运行与环境变量门控。
 > **修订（2026-11-27，doc_version 5.1）**：以仓库 main `#57` / `a8cad511d0ceab2c5c2fc2d866fd206276734cf4` 的 doc_version 5 为基底，仅叠加探测清单修订相关的克制补丁，不改写第 5 版已回写的 M5 协议定案正文。探测清单与版本草案分别为 `tests/clients/probe_queries.md`、`tests/clients/versions.md`（协议与工程基础工程师 2026-11-27 确认可按现口径落地；YAML 保持 draft）。此处「P9」在与真实客户端探测、版本冻结连用时，指 M5 工作包 P9，不是 MVP §10.2 的 Compaction 待决策项。
 >
 > **上游依据**（2026-11-13 读取，Asia/Shanghai）：
@@ -207,9 +208,10 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 ### 2.8 对象存储 / MinIO（L8）
 
-- MinIO 容器 + object_store `AmazonS3` 后端，跑完整存储一致性套件与后端语义测试（put / range get / list / delete / `PutMode::Create` / multipart）。
-- 额外用例：`PutMode::Create` 重试陷阱（首次成功但响应丢失 → 重试得 `AlreadyExists` → 读回比较 `snapshot_id` 视为成功，存储 r3.15 §4.5）；`S3ConditionalPut::Disabled` 退化路径；暂时性错误重试（注入 503 / SlowDown）；未完成 multipart 残留不影响正确性。
-- 阶段 0 对 S3 的承诺仅为“CI 冒烟”（存储 r3.15 Q3）。**MinIO 功能正确性计入 M4 准出，性能不计**（G-16；基准方案 §6.1 M4 的“只记录”仅指性能）。
+- 本机 MinIO（只监听回环地址）+ 产品 `s3` 后端（自研最小 S3 客户端，存储 r3.24 §4.2），经产品后端工厂跑完整存储一致性套件（`DuplicateSuite`、列存一致性用例，含生成序列）、`ferrolapd` 端到端用例与后端语义测试（put / range get / list / delete / `PutMode::Create` / multipart）。
+- 额外用例：`PutMode::Create` 重试陷阱（此前尝试结果不明、重试得 412 → 读回**整份字节**比较，相同视为成功，不同为 `AlreadyExists`；首次即 412 直接为 `AlreadyExists`；存储 r3.24 §4.5）；条件写启动探测不符即拒绝启动（不支持条件写关闭的退化模式，存储 r3.24 §4.4）；暂时性错误重试（进程内故障代理注入 503 / SlowDown / 响应丢失 / 412 / 409）；未完成 multipart 残留对列举不可见、不影响正确性，Complete 返回 412 后 Abort。
+- 门控：用到 MinIO 的用例标 `#[ignore]`，由 `FERROLAP_TEST_S3_*` 与 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量启用；被显式运行但缺环境变量时直接失败，不静默跳过；每个用例用随机前缀并清理。故障代理用例不依赖 MinIO，作为普通测试常跑。仓库内不放任何凭据，默认工作区测试计数不受 MinIO 影响。
+- 阶段 0 对 S3 的承诺仅为 MinIO 冒烟（存储 Q3），当前在零费用路径上本机运行，CI 保持关闭。**MinIO 功能正确性计入 M4 准出，性能不计**（G-16；基准方案 §6.1 M4 的“只记录”仅指性能）。
 
 ### 2.9 性能基准与回归（L10、L11）
 

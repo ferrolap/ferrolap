@@ -1,7 +1,7 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.21（架构师已确认），回写架构师对文件级浮点裁剪的定案；r3.20 的 Q10 写入/合并规则与 r3.19 的 /metrics 收尾定案仍有效。
-> **日期**：2026-11-28
+> **状态**：草案 r3.24（架构师已确认），回写 M4-04 S3 后端方案（自研最小 S3 客户端）、`commit_max_retries` 接入与 MetaStore 边界故障注入；r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
+> **日期**：2026-12-01
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
 >
@@ -36,6 +36,16 @@
 ---
 
 ## 0. 修订说明
+
+### r3.23 → r3.24（2026-12-01，M4-04 S3 后端方案定案）
+
+- 页首状态此前仍写 r3.21（修订记录已到 r3.23），本次一并改为 r3.24。
+- §4.1 / §4.2：`s3` 后端改为自研最小 S3 客户端（`ferrolap-storage-api::s3`），实现 object_store 0.13.x 的 `ObjectStore` trait，不启用 object_store `aws` 特性，依赖树中不得出现 quick-xml。不升级 object_store、DataFusion 大版本或 arrow。阶段 0 只支持 http；新增配置段 `[storage.s3]`（`endpoint`、`bucket`、`prefix`、`region`、`allow_http`，未知键报错）；凭据只从环境变量读取。
+- §4.4：S3 的 `PutMode::Create` 依赖服务端 `If-None-Match: *`，启动时探测，不符即拒绝启动；删除「配置 `Disabled` 并退化为覆盖写」一句，不支持条件写关闭的退化模式，不新增 `conditional_put` 配置键。
+- §4.5：重试改为 S3 客户端内部常量；`Create` 重试陷阱只在同一次调用中此前有结果不明的尝试、重试得到 412 时才读回整份字节比较；未完成 multipart 的处理与测试门控写明。
+- §5.5：`storage.commit_max_retries` 接入配置（默认 10，范围 0–100，不含首次尝试，总尝试 n+1），用尽返回可重试的 `Conflict`（1105 / HY000）。redb `txn.commit()` 内部不可注入故障，注入点放在 MetaStore 边界，并以进程级 kill 覆盖。
+- §7.1：S3 例外的触发条件与 §4.5 对齐。Q3：MinIO 测试在零费用路径上本机运行，CI 保持关闭。
+- 不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。
 
 ### r3.22 → r3.23（2026-11-30，S5a Manifest 合并落地）
 
@@ -228,7 +238,7 @@
 ### 1.2 目标（阶段 0 存储层交付）
 
 1. `ferrolap-storage-api`：v3 §5.3 的 trait 落地（签名细化见 §3）、Snapshot/Manifest 数据模型、`Committer`、`SnapshotDiff`、存储后端工厂、`MemEngine`。
-2. 后端：`local`（object_store `LocalFileSystem` 外包一层持久化写入，§4.3）、`memory`（`InMemory`，测试用）；S3 后端只在每日 CI 中对 MinIO 做冒烟测试（Q3 已定）。
+2. 后端：`local`（object_store `LocalFileSystem` 外包一层持久化写入，§4.3）、`memory`（`InMemory`，测试用）；S3 后端（r3.24：自研最小 S3 客户端）只对 MinIO 做冒烟与一致性测试，在零费用路径上本机运行（Q3）。
 3. 格式：数据文件 v0 = Parquet（排序、列统计、页索引、可选 Bloom）；Manifest/Snapshot 用 JSON（Q5/P3 已定）。
 4. 正确性：快照隔离读；提交原子；任何时刻崩溃后，可见数据等于最后一次成功提交；孤儿文件可由 GC 清理。
 5. 读性能基础：先用 Manifest 里的文件级统计裁剪文件，再交给 DataFusion `ParquetSource` 做 row group / 页级裁剪；Parquet 元数据用 DataFusion 自带的缓存（§7）。
@@ -659,6 +669,7 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 
 - 阶段 0 后端层就是 `object_store` 0.13.x 的 `ObjectStore` trait（DataFusion 55.2 要求 `object_store ^0.13.2`），不再自定义 `ObjectStorage` trait，**不引入 opendal**。
 - 存储后端工厂（v3 §3.2）按配置 `storage.backend = local | memory | s3` 生成 `Arc<dyn ObjectStore>`（**M1 只实现 `memory`**：`local` / `s3` 能解析配置，但构造时返回 `Unsupported`，消息注明「存储 S1」；M1 不启用 `object_store` 的 `fs` / `aws` feature），同一个实例同时交给表格式（写）和 DataFusion `RuntimeEnv`（读），两边看到的是同一套语义。
+- **r3.24**：`s3` 由自研最小 S3 客户端（`ferrolap-storage-api::s3`）实现同一个 `ObjectStore` trait，**不启用** object_store 的 `aws` 特性（它引入的 quick-xml 0.39 有未修补的安全公告，修补版需要 object_store 0.14，而 DataFusion 55 / parquet 59 要求 object_store ^0.13.2）。自研客户端只是该 trait 的另一个实现，不违反 Q2，读写栈、DataFusion 读路径与关闭栅栏都不改。
 - opendal 留作后续实现：需要 HDFS / OSS / COS 等 object_store 不支持的后端时，用 `object_store_opendal` 把 opendal 包成 `ObjectStore` 接入，对上层透明；适配代码届时单独建 crate（Q2 已定）。版本约束见 v3 §4.2（0.58.0 是最后一个支持 object_store 0.13 的版本）。
 
 ### 4.2 后端
@@ -667,7 +678,7 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 | --- | --- | --- | --- |
 | `local` | `DurableLocalFileSystem`：包装 `object_store::local::LocalFileSystem`（§4.3） | 已实现 | root = `<data_dir>/storage`（v3 §5.6）。对象存储优先的目标后端，须在配置中显式选择 |
 | `memory` | `object_store::memory::InMemory` | 当前阶段默认，见 #18 | 省略 `storage.backend` 时使用；对象随进程消失。`Engine::open()` 也走 memory 路径 |
-| `s3` | 尚未落地 | 启动即拒绝 | 文案为 `s3 backend unsupported in current phase`（DEP-06 Unsupported），进程以非零码退出。以前会静默回退到 memory，见已知差异文档 |
+| `s3` | 自研最小 S3 客户端（`ferrolap-storage-api::s3`），实现 object_store 0.13.x `ObjectStore` trait，不启用 object_store `aws` 特性（r3.24） | 仅 MinIO 冒烟（Q3） | 阶段 0 只支持 http，endpoint 须为回环地址或显式 `allow_http = true`；`https` 返回 Unsupported 并拒绝启动。凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量读取，不得进入配置文件和日志。配置段 `[storage.s3]`：`endpoint`、`bucket`、`prefix`、`region`（默认 `us-east-1`）、`allow_http`（默认 false），未知键报错。path-style 寻址，SigV4 签名。S3 不产生 `#<n>` 暂存。落地前仍以 `s3 backend unsupported in current phase`（DEP-06 Unsupported）拒绝启动、非零退出 |
 
 ### 4.3 `LocalFileSystem` 的实际行为（object_store 0.13.2 `src/local.rs`，已核实）
 
@@ -709,7 +720,7 @@ put_multipart_opts → complete:
 | --- | --- | --- | --- | --- |
 | 写成功后可读、内容完整 | 所有写入 | ✅ | ✅ | ✅（自 2020-12 起强一致） |
 | 写成功即持久 | 提交点之前必须持久 | ✅（§4.3 补强） | 不适用 | ✅ |
-| `PutMode::Create` | Snapshot 写入的防御性检查（§5.5） | ✅（hard_link） | ✅ | 依赖 `S3ConditionalPut::ETagMatch`（object_store 默认值，发送 `If-None-Match`）；AWS S3 与 MinIO 支持，部分 S3 兼容存储不支持，届时配置 `Disabled` 并退化为覆盖写 |
+| `PutMode::Create` | Snapshot 写入的防御性检查（§5.5） | ✅（hard_link） | ✅ | 依赖服务端 `If-None-Match: *`。启动时在 `<prefix>/_ferrolap/probe/<uuidv7>` 探测：首次 Create 须 200、再次须 412，探测对象随后删除；不符即以 Unsupported 拒绝启动。不支持条件写关闭的退化模式（r3.24） |
 | 范围读 | Parquet footer / 列块 | ✅ | ✅ | ✅ |
 | 列举 | 只用于 GC，不在查询路径上 | ✅ | ✅ | ✅ |
 | 不依赖 | rename、追加写、`PutMode::Update`、目录 | — | — | — |
@@ -718,10 +729,11 @@ put_multipart_opts → complete:
 
 ### 4.5 重试、超时与大文件上传
 
-- **重试**：远端后端使用 object_store 自带的 `RetryConfig`（0.13.2 默认最多重试 10 次、总时长 3 分钟，带退避；对响应体中含 `InternalError` / `SlowDown` 的错误也会重试）和 `ClientOptions` 超时。本地后端不重试 IO 错误。
-- **`Create` 的重试陷阱**：第一次请求实际已成功但响应丢失时，重试会得到 `AlreadyExists`。Snapshot 文件名本身含 UUIDv7，所以遇到 `AlreadyExists` 时读回文件，与本次要写的字节整体比较，完全相同才视为成功（重试发送的是同一份字节，整体比较最严），不同即 `Internal`。同一规则也适用于 §3.4 `TableFormat::create`。
+- **重试（r3.24）**：S3 客户端内部重试，常量：最多 10 次、总时长 3 分钟、指数退避加全抖动（初始 100ms，上限 15s）；单请求超时 30s、连接超时 5s，均为内部常量，不进配置。可重试：连接错误、408/429/500/502/503/504、响应体 `SlowDown` / `InternalError`；409 仅对 Create 重试。DELETE 的 404、Abort 的 `NoSuchUpload` 视为成功；其余 4xx 不重试。Complete 若前次结果不明、重试得到 `NoSuchUpload`，HEAD 目标并比对 ETag 是否为 `…-N`。本地后端不重试 IO 错误。
+- **`Create` 的重试陷阱（r3.24）**：第一次请求实际已成功但响应丢失时，重试会得到 412。仅当同一次调用中此前有结果不明的尝试（超时、连接断开、5xx、409），而重试得到 412 时，读回整份对象与本次字节逐字节比较，相同即成功，不同按 `AlreadyExists` 处理（上层为 `Internal`）。首次尝试即 412 直接按 `AlreadyExists` 处理，与 memory / local 一致（Q6b，撞名即 bug）。ETag 不作为相同的依据（只可用于快速判「不同」）。同一规则也适用于 §3.4 `TableFormat::create`。
 - **大文件**：数据文件用 parquet 59 的 `AsyncArrowWriter` 直接包一个 `object_store::buffered::BufWriter`（小于缓冲阈值时单次 `put`，超过则自动走 `put_multipart`）。parquet 59.2 中的 `ParquetObjectWriter` 已标记为 deprecated，其说明要求改为直接传 `BufWriter`（arrow-rs issue #10308），所以不用它。流式写出，不在内存中拼完整文件。S3 分片下限为 5 MiB、单对象最多 10,000 片；`BufWriter` 默认容量与分片大小的取值在 S3 冒烟测试中确认，本文不预设。
-- **未完成的 multipart**：进程崩溃会在 S3 上留下未完成的分片（不可见但计费），阶段 3 部署文档要求配置 `AbortIncompleteMultipartUpload` 生命周期规则；本地后端的残留 `#<n>` 文件由 GC 清理。
+- **未完成的 multipart（r3.24）**：上传失败、被 Drop 或 Complete 返回 412 时须 Abort（实测 412 后该 upload 仍残留）；close 之后 put_part / complete 失败且不发布。残留对列举不可见，不影响正确性。按 `orphan_grace` 用 `ListMultipartUploads` 回收为后续项；运维建议配置 `AbortIncompleteMultipartUpload` 生命周期规则。S3 不产生 `#<n>` 暂存，staging GC 对 S3 为空操作；本地后端的残留 `#<n>` 文件由 GC 清理。生产写入目前不走 multipart（段、Manifest、Snapshot 都是单次 `put_create`）。
+- **测试（r3.24）**：MinIO 用例经产品后端工厂运行，标 `#[ignore]`，由 `FERROLAP_TEST_S3_*` 与 AWS 凭据环境变量启用，只在本机运行；被显式运行但缺环境变量时直接失败。客户端语义与暂时性错误用例用进程内故障代理，不依赖 MinIO，作为普通测试常跑。
 
 ### 4.6 opendal 作为后续实现
 
@@ -907,7 +919,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
     ])                                                    ← 批次生效即为提交点
  5. Conflict{key}：
       key == table_head[t] → 回到第 3 步（不重写数据文件和 Manifest；上一轮写出的 Snapshot 成为孤儿，交给 GC），
-                              超过 commit_max_retries（初始值 10）返回 Conflict
+                              超过 storage.commit_max_retries（默认 10，范围 0–100；不含首次尝试，总尝试 n+1）返回可重试的 Conflict（1105 / HY000）
       其他 key            → 返回 Ok(PreconditionFailed{key, actual})，不重试；本轮 Snapshot 交给 GC
  6. 增量维护 Snapshot.summary（Append：与新 Manifest 汇总合并；Replace：合并剩余 ManifestRef 汇总），把新 ResolvedSnapshot 放入快照缓存，发布新版本；返回 Ok(Committed(CommitResult))
 ```
@@ -919,6 +931,8 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **崩溃耐久（M3+）**：仅在持久对象后端与 redb（使用 `Durability::Immediate`）合用时，或在后续提供同等保证的生产路径上适用。数据文件、Manifest 和 Snapshot 须在提交点前完成耐久写入。提交点前崩溃，本次写入的对象从已提交表头不可达，由 GC 回收；遗留的 PREPARE 事务在启动时置为 ABORTED（§5.8）。提交点后崩溃，重启后可读取本次提交的数据、元数据、事务状态和附加写入（如 Kafka offset）。
 - **可见性**：一次 INSERT / Stream Load 的所有 bucket、所有 writer 的 Manifest 在同一次提交中，要么整体可见要么整体不可见；INSERT 在第 6 步完成后才返回 OK，因此同会话的下一条语句一定能读到。
 - **快照隔离**：查询开始时取一次表头并固定使用该 `ResolvedSnapshot`（§9.2）。
+- **`commit_max_retries`（r3.24）**：`storage.commit_max_retries` 进入 `StorageConfig`，默认 10，合法范围 0–100，越界返回 `InvalidArgument`。语义为首次尝试之后的重试次数，总尝试次数为 n + 1；用尽返回可重试的 `Conflict`（MySQL 1105 / HY000），消息不变。
+- **元数据提交的故障注入边界（r3.24）**：redb `txn.commit()` 内部不可注入（不 fork redb）。注入点放在 MetaStore 边界：`write_batch` 包装器注入「apply 前失败」与「apply 后返回 `OutcomeUnknown`（批次实际已生效）」两类，加上现有 `set_write_in_flight_hook` 与进程级 kill 用例。当前 `OutcomeUnknown` 直接转为 `Internal`，不回读表头；改为回读表头属后续项，本片只用测试锁住现状。
 
 ### 5.6 启动恢复
 
@@ -1220,7 +1234,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 ### 7.1 不可变对象与缓存键（架构师 M4 Q6b 定案第 1 条）
 
 - **对象不可变，禁止同路径替换。** 适用于 Parquet 数据文件（Segment）和 Snapshot / Manifest 文件。表的当前版本只由 MetaStore 中的 `TableHead` 决定，对象本身发布后不再变化。
-- **写入一律仅创建。** 用 `PutMode::Create`，路径带唯一 id（UUIDv7）且不复用。GC 只删除，不在原路径重写。路径已存在时返回 `Internal`；唯一例外是 S3 条件 PUT 超时或返回 412：这时读回整份字节比较，相同才算成功。现状（M4 Q7）：列存写 Parquet 段、Manifest 和初始 Snapshot 用的 `put_create`，以及提交器第 4 步写新 Snapshot 用的 `put_object`，遇到已存在一律返回 `Internal`（字节相同也一样），原对象不变。上面的 S3 例外只属于 S3 后端，S3 后端落地时再加；当前 memory 与 local 后端都不走例外。
+- **写入一律仅创建。** 用 `PutMode::Create`，路径带唯一 id（UUIDv7）且不复用。GC 只删除，不在原路径重写。路径已存在时返回 `Internal`；唯一例外是 S3 条件 PUT 超时或返回 412：这时读回整份字节比较，相同才算成功。现状（M4 Q7）：列存写 Parquet 段、Manifest 和初始 Snapshot 用的 `put_create`，以及提交器第 4 步写新 Snapshot 用的 `put_object`，遇到已存在一律返回 `Internal`（字节相同也一样），原对象不变。上面的 S3 例外只属于 S3 后端，触发条件按 §4.5（r3.24）：仅在同一次调用中此前有结果不明的尝试、重试得到 412 时才读回比较，首次即 412 仍为 `AlreadyExists`；memory 与 local 后端都不走例外。
 - **缓存键不加 ETag 或版本号。** 快照缓存按 `(表, Snapshot 路径)` 做键；Parquet 元数据缓存按对象路径做键，`ObjectMeta` 直接取自 Manifest 的同一条记录（`e_tag`、`version` 为空），DataFusion 按大小与修改时间做的条目校验在当前格式下不会失败。因此两个缓存都不需要失效机制。
 - **以后如需原地替换**（例如外表直接读用户自己的桶），届时再给缓存键加 ETag 或版本号，M4 不做。
 - 测试：`ferrolap-server` 的 `columnar_production` 用例对已发布的 Snapshot、Manifest、Parquet 段按原路径再写，memory 与 local 后端都以 `AlreadyExists` 拒绝，之后查询结果不变，两个缓存都没有新的未命中；`ferrolap-storage-columnar` 的 `put_create` 单测在两种后端上覆盖同字节与不同字节再写，都返回 `Internal`，原对象不变。
@@ -1478,7 +1492,7 @@ pub fn build_parquet_exec(
 | 里程碑 | 交付物 | 验收标准 | 对应 v3 |
 | --- | --- | --- | --- |
 | **S0 接口与模型** | `storage-api` 的 trait（§3，含正式的 `EngineKind` / `orientation` / `PointLookup` / `RowStore`）、Snapshot/Manifest 数据结构与 JSON 编解码（含 `ManifestKind` 缺省值）、谓词 IR、`MemEngine`（含行存 / 点查测试替身，遵守同一套提交与 Snapshot 可见性）、存储一致性测试套件（写后读一致、快照隔离、提交原子、abort 不可见、并发提交、版本单调、`changes_between`；替身覆盖墓碑可见性与 `data_epoch` 冲突不重试）；内存 catalog 字段（`primary_key` / `orientation` / `clustering_key` / `keys_type`）可读写 | rustdoc 完整；`MemEngine` 通过一致性套件与行存 / 点查替身契约测试；内存 catalog 字段可读写；`storage-api` 依赖图中没有 `datafusion`、`parquet`；**不**创建 `ferrolap-storage-row`，**不**交付生产行存。**本行不验收**用户可见的「未实现 PK/UNIQUE 表写入报错」（见下方 DEP-06，该条在 M2） | M1 |
-| **S1 后端** | 后端工厂（local / memory / s3）；`DurableLocalFileSystem`（fsync 文件与父目录、`#<n>` 临时文件）；后端语义测试（put / range get / list / delete / `PutMode::Create` / multipart） | 后端测试在三种后端上通过（S3 = CI 中的 MinIO）；故障注入：写到一半 kill 后目标 key 不存在、`list` 看不到临时文件；`strace` 或等价手段确认 rename 之前有 fsync、之后有目录 fsync | M1~M3 之间，可与 M2 并行 |
+| **S1 后端** | 后端工厂（local / memory / s3）；`DurableLocalFileSystem`（fsync 文件与父目录、`#<n>` 临时文件）；后端语义测试（put / range get / list / delete / `PutMode::Create` / multipart） | 后端测试在三种后端上通过（S3 = 本机 MinIO，r3.24）；故障注入：写到一半 kill 后目标 key 不存在、`list` 看不到临时文件；`strace` 或等价手段确认 rename 之前有 fsync、之后有目录 fsync | M1~M3 之间，可与 M2 并行 |
 | **S2 提交与恢复** | `Committer`（`CommitExtras` / `CommitOutcome`）、`MetaStore` 条件批量写（与 `meta-local` 协作）、事务超时与启动恢复、快照缓存、懒加载恢复 | 在提交第 1~6 步之间逐一注入 kill，重启后可见数据等于“提交前”或“提交后”之一，label / txn 状态与附加写入（模拟 Kafka offset）都与数据一致；附加条件失败不重试、整批不生效；并发 CAS 冲突重试正确；连续 1,000 次提交后查询不读快照文件（缓存命中） | M3 |
 | **S3 列存 v0** | MemTable、分桶、排序、Parquet `SegmentWriter`、文件级统计、多级裁剪、`build_parquet_exec`（含缓存读取工厂）、`TRUNCATE`、`DROP` | 一致性套件在列存 + local / memory 上通过；v2 M2 的全部 `.slt` 在列存上通过；TPC-H 派生 SF1 结果正确；`EXPLAIN` 显示各级裁剪计数；Parquet 元数据缓存命中率有指标；在列存生产路径上回归 M2「未实现 PK/UNIQUE 表写入必须报错」与 M3 catalog 字段耐久持久化（DEP-06） | M4 |
 | **S4 GC** | 快照过期、孤儿清理（含 `#<n>` 残留）、进行中事务保护、DROP 表回收、限速、指标 | 属性测试：随机交替写入 / TRUNCATE / kill / GC，任何时刻当前 Snapshot 引用的文件都存在；GC 后不存在早于宽限期的未引用文件；长查询固定的 Snapshot 不被删除 | M4 |
@@ -1510,7 +1524,7 @@ pub fn build_parquet_exec(
 | --- | --- | --- |
 | Q1 | Manifest / 数据文件清单放哪 | 放在对象存储的不可变 Snapshot / Manifest 中，`MetaStore` 只存表头指针 |
 | Q2 | 后端抽象与 opendal | 阶段 0 后端层用 object_store 0.13.x；opendal 作为后续实现，届时单独建 crate；阶段 0 不引入（r1 的 C6 不采纳） |
-| Q3 | 阶段 0 对 S3 的承诺 | 只在 CI 中对 MinIO 做冒烟测试 |
+| Q3 | 阶段 0 对 S3 的承诺 | 只对 MinIO 做冒烟测试；r3.24 起在零费用路径上本机运行，CI 保持关闭 |
 | Q4 | DataFusion 读取 Parquet 的 IO 路径 | 用 object_store，直接使用 DataFusion 自带的 Parquet 读取；元数据缓存用 DataFusion 自带的 `CachedParquetFileReaderFactory` + `FileMetadataCache`，阶段 0 不自实现读取工厂（理由见 §7） |
 | Q5 / P3 | Manifest / Snapshot 编码 | JSON，带 `format_version`，扩展名分派（§5.4） |
 | Q6 | 阶段 0 缓存范围 | 只做元数据缓存（快照缓存 + Parquet 元数据缓存） |
