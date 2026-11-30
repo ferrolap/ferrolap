@@ -10,7 +10,7 @@ yanked = "warn"
 # Remove these ignores once DataFusion/Arrow drop chrono, and recheck object_store for humantime.
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is pulled in by Arrow, Parquet, object_store, and DataFusion; no safe upgrade" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is pulled in by arrow-array 59.3.2 and datafusion-functions 55.3.x; no safe upgrade" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is pulled in by arrow-array 59.3.3 and datafusion-functions 55.3.0; no safe upgrade" },
     { id = "RUSTSEC-2026-0542", reason = "humantime is pulled in by object_store 0.13.2; no safe upgrade" },
 ]
 

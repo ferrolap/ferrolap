@@ -229,7 +229,7 @@ pub enum MetaError {
 
 一致性测试套件 `ferrolap-catalog::conformance` 对内存实现、redb 实现、1 节点与 3 节点 raft（含故障注入）分别运行，覆盖 G1–G4、G6–G9 和 §1.10 的适用条款，不测 G5；MVP v5 M3 验收的“`MetaStore` 一致性套件”即指此套件。
 
-### 1.5 单机实现：`ferrolap-meta-local`（redb 4.5.0）
+### 1.5 单机实现：`ferrolap-meta-local`（redb 4.6.0）
 
 - **执行**：一个 `WriteTransaction` 内先逐项读取并比较 `Expect`，任一不满足就 abort 并返回 `Conflict`；全部满足再写入并以 `Durability::Immediate` 提交（MVP v5 §5.5）。redb 单写者模型天然满足 G1、G2；redb 为同步 API，调用放在 `spawn_blocking` 中。
 - **表**：`kv`（key → value + 内部 revision）、`leases` 与 `lease_bindings`（M3 进程内租约）、`sys`（当前 revision、ID 计数器、格式版本）。
@@ -380,7 +380,7 @@ pub enum MetaCommandBody {
 ### 2.4 日志存储（已决 MD4：redb）
 
 - 独立文件 `raft-log.redb`：日志条目按 index 存表；vote、committed 存元信息表；`append` 写事务 `Immediate` 后调用 `IOFlushed`。放在 `RaftLogStore` 抽象后，压测不达标时再评估 `raft-log` 0.4.6（MIT OR Apache-2.0）。
-- redb 4.5.0 单个值上限为 3 GiB（源码 `MAX_VALUE_LENGTH = 3 * 1024 * 1024 * 1024`），远大于 §1.7 的批次上限，日志存储不是约束因素。
+- redb 4.5.0 / 4.6.0 单个值上限均为 3 GiB（源码 `MAX_VALUE_LENGTH = 3 * 1024 * 1024 * 1024`），远大于 §1.7 的批次上限，日志存储不是约束因素。
 - 快照建好后 `purge` 早于快照的日志，保留 `max_in_snapshot_log_to_keep` 条。
 
 ### 2.5 快照、成员变更
@@ -421,7 +421,7 @@ pub enum MetaCommandBody {
 | --- | --- | --- |
 | openraft 0.10.0 | 没有按字节的日志项或复制请求上限；`max_payload_entries = 300`、`max_append_entries = 4096` 只按条数；`PayloadTooLarge` 已删除，超大请求要由网络实现自行拆分（`PartialSuccess`） | 单条日志项大小**完全由应用决定**，必须自己设上限；最坏情况下一个复制请求 = 300 × 单条上限 |
 | tonic 0.14.9 | 解码默认上限 `DEFAULT_MAX_RECV_MESSAGE_SIZE = 4 * 1024 * 1024`，发送默认无限制（`usize::MAX`）；可用 `max_decoding_message_size` 调整 | 不拆分时，一个 AppendEntries 超过 4 MiB 会被接收端拒绝 |
-| redb 4.5.0 | 单值上限 3 GiB | 日志存储不是约束 |
+| redb 4.5.0 / 4.6.0 | 单值上限 3 GiB | 日志存储不是约束 |
 | etcd（对照） | 官方文档：默认单个请求上限 1.5 MiB，可用 `--max-request-bytes` 调整；“etcd is designed to handle small key value pairs typical for metadata” | 元数据型 Raft KV 的常见量级 |
 
 **我们的规定**：

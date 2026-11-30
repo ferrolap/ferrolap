@@ -37,7 +37,7 @@
 Ferrolap 用 Rust 写一个 MPP OLAP 数据库，每个模块采用参考系统中更好的设计（结论见上游架构决策文档）。第一阶段遵循以下原则：
 
 1. **协议可插拔**：查询引擎、catalog、存储都不依赖具体线协议。协议层是独立 crate（`ferrolap-protocol`）。MySQL 是第一个实现；阶段 3 前后加入 PostgreSQL 协议，具体时间视需求（已决策，见 §10.1）。
-2. **存储对象存储优先**：存储接口从第一天按“对象存储 + 不可变文件 + 元数据快照”设计。本地磁盘只是其中一种后端实现，不得把节点本地 LSM（如 RocksDB）当作系统的唯一持久层或事实来源。表格式通过 trait 接入：列存是第一个实现。**HSAP（含行存点查）是正式交付能力**，不再是可选项（§10.1 Q2）。阶段 0（M0–M9）不定生产级行存引擎，只把接口和元数据定死并用替身锁住契约；阶段 1 交付 HSAP v1（主键表、主键索引、行存点查同一阶段，按 PK 的 UPSERT / DELETE 同时必达；`UNIQUE KEY` 映射到同一套主键实现，见 Q13）；阶段 2 交付行列混存（HSAP v2）。对象存储优先与先做 MySQL 协议的原则不变。
+2. **存储对象存储优先**：存储接口从第一天按“对象存储 + 不可变文件 + 元数据快照”设计。本地磁盘只是其中一种后端实现，不得把节点本地 LSM 当作系统的唯一持久层或事实来源。表格式通过 trait 接入：列存是第一个实现。**HSAP（含行存点查）是正式交付能力**，不再是可选项（§10.1 Q2）。阶段 0（M0–M9）不定生产级行存引擎，只把接口和元数据定死并用替身锁住契约；阶段 1 交付 HSAP v1（主键表、主键索引、行存点查同一阶段，按 PK 的 UPSERT / DELETE 同时必达；`UNIQUE KEY` 映射到同一套主键实现，见 Q13）；阶段 2 交付行列混存（HSAP v2）。对象存储优先与先做 MySQL 协议的原则不变。
 3. **复用优先**：解析、优化、执行尽量复用 DataFusion / arrow-rs / sqlparser-rs。自研精力留给表格式、元数据和后续的调度与分布式层。
 4. **为阶段 1 预留接口**：仍是单二进制部署，但元数据走 `MetaStore` trait，执行走 `QueryExecutor` trait。阶段 1 起节点角色分为**元数据节点**（解析、优化、元数据）和**计算节点**（执行、缓存），可用同一个二进制按配置启动；下文 crate 表中的 FE/BE 只出现在“对照”列。阶段 1 的多节点部署走共享数据（shared-data，存算分离）路线：必须配置对象存储，数据按 bucket 分布，计算节点无持久状态，不做数据多副本。阶段 1 换成 openraft 元数据服务和自研 Processor 调度器时，上层代码不用改。
 5. **具体实现可替换、尽量后置**：里程碑先交付抽象和内存实现，跑通 SQL 语义。列存表格式和 MySQL 协议这两个具体实现排在后面，二者可以并行开发。
@@ -74,10 +74,10 @@ Ferrolap 用 Rust 写一个 MPP OLAP 数据库，每个模块采用参考系统�
 
 ### 2.3 后续阶段的正式交付（已拍板排期）
 
-**HSAP（含行存点查）改为正式交付**，不再是可选能力。不把生产级行存推进单机 MVP（阶段 0 的 M0–M9）：MVP 要先稳住对象存储、不可变文件、快照、MySQL 协议和列存。若在阶段 0 用本地 LSM（如 RocksDB）做行存系统，会与“对象存储是事实来源、本地盘只是后端或缓存、阶段 1 存算分离下计算节点无状态”冲突，并拖延 MVP。
+**HSAP（含行存点查）改为正式交付**，不再是可选能力。不把生产级行存推进单机 MVP（阶段 0 的 M0–M9）：MVP 要先稳住对象存储、不可变文件、快照、MySQL 协议和列存。若在阶段 0 用本地 LSM 做行存系统，会与“对象存储是事实来源、本地盘只是后端或缓存、阶段 1 存算分离下计算节点无状态”冲突，并拖延 MVP。
 
 - **阶段 0（单机 MVP）**：把接口和元数据定死，可测试，但不交付生产行存引擎。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 从“预留”升为正式接口，用内存或测试替身锁住契约（接口测试挂 M1，见 DEP-06）。`PRIMARY KEY` / `orientation` / `clustering_key` 等表属性在 M1 的内存 catalog 中可读写，M3 使用 redb 验收重启后可读回；阶段 0 仍只实现 Duplicate 写入语义，Unique / PK 约束和点查在阶段 1 生效。解析了但未实现的 PK 表写入必须明确报错，不得静默当成 Duplicate。新增 crate `ferrolap-storage-row` 在阶段 1 创建，阶段 0 目录里只预留、不实现。
-- **阶段 1（存算分离，多节点必须配置对象存储）：HSAP v1 必达**，这是第一批生产交付。实现 `ferrolap-storage-row`：行存系统的正确性来源仍是对象存储上的不可变文件 + 元数据快照（同一套 `TableHead` / `data_epoch` / `TxnManager` / `CommitExtras` / `Committer`），计算节点本地只有缓存。**主键表、主键索引、行存点查同一阶段交付。** `TableReader::point_lookup` 支持单点等值和批量 IN。查询侧优化器 / 执行器识别 PK 等值和 IN，走 **PointLookup 计划节点**，执行时短路调用存储 `point_lookup`，不得走全表 scan，也**禁止协议层绕过规划器**；语句级快照与分析查询一致。默认 `orientation = column`（Duplicate 列存）；阶段 1 的 `PRIMARY KEY` / `UNIQUE KEY` 表默认 `orientation = row`。列存删除向量（DelVector）仍在阶段 2；阶段 1 的按 PK 的 DELETE / UPSERT **用行存墓碑，或“同一 Snapshot 内主键最新一行”**，不复用列存 DelVector。按 PK 的 UPSERT / DELETE 同时作为阶段 1 必达，不降级、不推到阶段 2；只读点查不算完整 HSAP v1。`UNIQUE KEY` 映射到同一套主键实现（Q13）。行存需要本地 serving 缓存（不要等阶段 3 的通用数据块缓存）；这是行存引擎的一部分，不是把通用块缓存整体提前。格式已定为自研不可变 `RowSegment` + `PkIndexV0`，上传对象存储；禁止把节点本地 RocksDB / LSM 当事实来源。热缓存点查的初始 SLO 见 §5.6（阶段 0 不套用）。
+- **阶段 1（存算分离，多节点必须配置对象存储）：HSAP v1 必达**，这是第一批生产交付。实现 `ferrolap-storage-row`：行存系统的正确性来源仍是对象存储上的不可变文件 + 元数据快照（同一套 `TableHead` / `data_epoch` / `TxnManager` / `CommitExtras` / `Committer`），计算节点本地只有缓存。**主键表、主键索引、行存点查同一阶段交付。** `TableReader::point_lookup` 支持单点等值和批量 IN。查询侧优化器 / 执行器识别 PK 等值和 IN，走 **PointLookup 计划节点**，执行时短路调用存储 `point_lookup`，不得走全表 scan，也**禁止协议层绕过规划器**；语句级快照与分析查询一致。默认 `orientation = column`（Duplicate 列存）；阶段 1 的 `PRIMARY KEY` / `UNIQUE KEY` 表默认 `orientation = row`。列存删除向量（DelVector）仍在阶段 2；阶段 1 的按 PK 的 DELETE / UPSERT **用行存墓碑，或“同一 Snapshot 内主键最新一行”**，不复用列存 DelVector。按 PK 的 UPSERT / DELETE 同时作为阶段 1 必达，不降级、不推到阶段 2；只读点查不算完整 HSAP v1。`UNIQUE KEY` 映射到同一套主键实现（Q13）。行存需要本地 serving 缓存（不要等阶段 3 的通用数据块缓存）；这是行存引擎的一部分，不是把通用块缓存整体提前。格式已定为自研不可变 `RowSegment` + `PkIndexV0`，上传对象存储；禁止把节点本地 LSM 当事实来源。热缓存点查的初始 SLO 见 §5.6（阶段 0 不套用）。
 - **阶段 2：HSAP v2 必达（行列混存）**。`orientation = hybrid` 必须显式声明，不是默认：同一张表行存服务点查、列存服务分析，可见性仍归同一 Snapshot。二级索引等增强可放在这之后，不挡 v2。
 - **导入**：Routine Load 在**阶段 1**落地（与 `FILES()` 读 S3、Stream Load 2PC 一起；阶段 0 先留内存与调度规则和接口）。COPY INTO / Stage、多表原子导入（可选，A4）在阶段 2。内存规则见 §7.3，不因落地阶段变化。
 
@@ -143,8 +143,8 @@ ferrolap/
 | `ferrolap-storage-row` | **阶段 1 创建**（阶段 0 只在目录中预留）：HSAP v1 行存表格式。正确性来源是对象存储上的不可变文件 + 元数据快照；本地仅 serving 缓存。与列存共用 `Committer` / `TxnManager`。PK 索引与行存数据文件进入同一 Snapshot 可达集合 | storage-api、types、common、object_store 0.13。许可证白名单内的实现依赖在阶段 1 详细设计中选定 |
 | `ferrolap-sql` | `FerrolapDialect`（OLAP DDL）、`IdentifierPolicy`（§6.8）、DDL 校验；列映射与 `where` 的 AST 解析。不依赖 DataFusion | types、catalog、sqlparser 0.62 |
 | `ferrolap-stats` | 统计信息模型（表 / 列 / 直方图 / MCV / NDV 草图）、编解码与合并、估计函数；阶段 2 的 ANALYZE。**阶段 0 即创建，明确不依赖 DataFusion**。NDV 采用官方 `datasketches` 0.6.0（Apache-2.0）的可合并 HLL（`lg_k` = 12）；`storage-api` / 文件元数据只存不透明字节，编解码只在本 crate | common、types、datasketches 0.6.0（feature `hll`） |
-| `ferrolap-optimizer` | MVP 后期：`DphypJoinReorder`（DataFusion `OptimizerRule`，D3）；阶段 1 后半影子模式 Cascades，阶段 2 切默认（D4）。可以依赖 DataFusion | stats、sql、datafusion 55.2 |
-| `ferrolap-query` | `CatalogProvider`/`TableProvider` 适配、INSERT `DataSink`（不自己 begin/commit，见 §5.4 O10）、MySQL 兼容函数、`VarProvider`、`FILES()`、`QueryExecutor` trait + `DataFusionExecutor`、`Expr` → `ScanPredicate` 转换。阶段 1 增加 PointLookup 计划与执行路径（PK 等值 / IN 短路到 `point_lookup`，禁止走全表扫描） | catalog、storage-api、stats、load、sql、datafusion 55.2 |
+| `ferrolap-optimizer` | MVP 后期：`DphypJoinReorder`（DataFusion `OptimizerRule`，D3）；阶段 1 后半影子模式 Cascades，阶段 2 切默认（D4）。可以依赖 DataFusion | stats、sql、datafusion 55.3 |
+| `ferrolap-query` | `CatalogProvider`/`TableProvider` 适配、INSERT `DataSink`（不自己 begin/commit，见 §5.4 O10）、MySQL 兼容函数、`VarProvider`、`FILES()`、`QueryExecutor` trait + `DataFusionExecutor`、`Expr` → `ScanPredicate` 转换。阶段 1 增加 PointLookup 计划与执行路径（PK 等值 / IN 短路到 `point_lookup`，禁止走全表扫描） | catalog、storage-api、stats、load、sql、datafusion 55.3 |
 | `ferrolap-session` | 会话状态（当前库、变量、方言、标识符策略、调度组）、`QueryEngine`、实现 `QueryBackend`；后台任务框架（快照过期与 GC、Manifest 合并、数据 Compaction） | sql、query、catalog、protocol |
 | `ferrolap-protocol` | `QueryBackend`、`ProtocolFrontend`、`QueryOutput`、`SessionOptions`（§3.4） | common、types、arrow |
 | `ferrolap-protocol-mysql` | 握手、认证、命令、结果集编码、类型/错误码映射、MySQL 专有兼容 | protocol、opensrv-mysql（git 固定提交）、tokio |
@@ -172,7 +172,7 @@ ferrolap/
 ```
 
 - 核心 crate（session / query / sql / catalog / storage-api）**不得**依赖任何 `protocol-*` 或任何具体表格式/MetaStore 实现。
-- `ferrolap-types`、`ferrolap-catalog`、`ferrolap-storage-api`、`ferrolap-protocol` **直接依赖 workspace 中的 `arrow = "59.3"`**，不经 `datafusion::arrow` 再导出，保证它们不依赖 DataFusion。workspace 把 arrow/parquet 版本钉在 DataFusion 55.2 要求的 59.x，CI 用 `cargo tree -d` 确认依赖图中只有一套 arrow。
+- `ferrolap-types`、`ferrolap-catalog`、`ferrolap-storage-api`、`ferrolap-protocol` **直接依赖 workspace 中的 `arrow = "59.3"`**，不经 `datafusion::arrow` 再导出，保证它们不依赖 DataFusion。workspace 把 arrow/parquet 版本钉在 DataFusion 55.3 要求的 59.x，CI 用 `cargo tree -d` 确认依赖图中只有一套 arrow。
 - `storage-api` 的谓词用自有的最小 IR（§5.3），裁剪求值器也在 `storage-api` 内实现，不用 DataFusion `Expr` 或 `PruningPredicate`。
 - **允许依赖 DataFusion**：`ferrolap-query`、`ferrolap-storage-columnar`、`ferrolap-load`、`ferrolap-optimizer`，以及阶段 1 的 `ferrolap-exec`。
 - **不得依赖 DataFusion**：`ferrolap-types`、`ferrolap-catalog`、`ferrolap-storage-api`、`ferrolap-protocol`、`ferrolap-stats`、`ferrolap-sql`。
@@ -254,11 +254,11 @@ pub trait ProtocolFrontend: Send + Sync {
 | `datafusion` | **55.3.0**（2026-11-30 由 55.2.0 升补丁版，修复整数区间传播、反向 CAST 约束传播导致的 ORDER BY / LIMIT 错误，以及 spill 读回时内存占用放大） | 计划、规则优化、执行、Parquet 数据源 | 依赖 arrow/parquet `^59.2`、sqlparser `^0.62`、object_store `^0.13.2`（55.3.0 与 55.2.0 相同） |
 | `arrow` / `parquet` | **59.3.3**（workspace 直依赖；2026-11-26 由 59.3.2 升补丁版，修复 RUSTSEC-2026-0595） | 内存列格式、Parquet 读写 | crates.io 已有 60.x，但必须与 DataFusion 一致，用 59.x |
 | `sqlparser` | **0.62.0** | SQL 解析 | 最新为 0.64.0，同上原因用 0.62 |
-| `object_store` | **0.13.2** | 存储后端抽象（§4.3） | 最新 0.14.2，但 DataFusion 55.2 要求 `^0.13.2` |
+| `object_store` | **0.13.2** | 存储后端抽象（§4.3） | 最新 0.14.2，但 DataFusion 55.3 要求 `^0.13.2` |
 | `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `b93485d2`（基于 `de6178b2`，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
 | `tokio` | 1.54.1 | 异步运行时 | |
 | `axum` | 0.8.9 | HTTP | MIT |
-| `redb` | 4.6.0（2026-11-30 由 4.5.0 升补丁版，修复修复路径可能把损坏库当成空库打开） | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
+| `redb` | 4.6.0（2026-11-30 由 4.5.0 升补丁版，修复损坏库可能被误开为空库的问题） | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
 | `serde` / `toml` / `clap` / `tracing` / `thiserror` | 1.0.229 / 1.2.1 / 4.6.7 / 0.1.44 / 2.0.21 | 基础设施 | |
 | `uuid` | 1.29.2（`v7`） | 文件名（按时间有序、全局唯一） | |
 | `sqllogictest` | 0.29.1 | SQL 回归 | |
@@ -624,7 +624,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 - **缓存**：阶段 0 只做元数据缓存。快照缓存是 `ResolvedSnapshot` 的 LRU，新提交直接放入；Parquet footer 和页索引用 DataFusion 自带的 `FileMetadataCache`。注意：由于 Ferrolap 自己构造 `ParquetSource`，必须显式装上 `CachedParquetFileReaderFactory`，DataFusion 默认的读取工厂不带缓存（存储设计 r3.15 §7）。文件不可变、路径唯一，缓存不需要失效机制。通用数据块缓存（foyer）在阶段 3。行存的本地 serving 缓存是阶段 1 行存引擎的一部分，不要等阶段 3 的通用块缓存。
 - **HSAP（正式交付，排期已拍板，见 §2.3 / §10.1 Q2）**：
   - **阶段 0（单机 MVP）**：不交付生产行存引擎。`point_lookup`、`EngineKind::Row | Hybrid`、`orientation` 是正式可测试接口，由内存或测试替身锁定契约（M1 验收接口；用户可见报错见 M2）。`PRIMARY KEY` / `orientation` / `clustering_key` 在 M1 的内存 catalog 中可读写，M3 使用 redb 验收重启后可读回。阶段 0 写入仍是 Duplicate；对尚未实现的 PRIMARY KEY / UNIQUE KEY 表或 `orientation=row|hybrid` 的写入必须明确报错，不能静默当 Duplicate。`ferrolap-storage-row` 在阶段 1 创建，阶段 0 只预留目录。
-  - **阶段 1（存算分离，多节点必须配对象存储）：HSAP v1 必达**。实现 `ferrolap-storage-row`。行存事实来源仍是对象存储上的不可变文件 + 元数据快照（同一套 `TableHead` / `data_epoch` / `TxnManager` / `CommitExtras` / `Committer`，不另起事务栈）；计算节点本地只做 serving 缓存，禁止把节点本地 LSM（包括 RocksDB）当作系统事实来源。**主键表、主键索引、行存点查同一阶段交付。** `TableReader::point_lookup` 支持单点等值和批量 IN。查询侧走 PointLookup 计划算子（见下）。列存 DelVector 仍在阶段 2；阶段 1 的按 PK 的 DELETE / UPSERT 用行存墓碑或“同一 Snapshot 内主键最新一行”，不复用列存 DelVector。**按 PK 的 UPSERT / DELETE 同时作为阶段 1 必达**，不降级、不推到阶段 2；只读点查不算完整 HSAP v1。`UNIQUE KEY` 映射到同一套主键实现（Q13），冲突检测在提交批次里做。热缓存下单点 PK get 应达到在线服务可用的毫秒级，具体 SLO 由性能基准工程师确定。行存自带 serving 缓存，不把阶段 3 的通用数据块缓存整体提前。格式已定为自研不可变 `RowSegment` + `PkIndexV0`（索引根挂在 Snapshot 的 `ManifestKind::PkIndex` 列表，表头不加 `unique_index_root`）；禁止本地 RocksDB / LSM 当事实来源。
+  - **阶段 1（存算分离，多节点必须配对象存储）：HSAP v1 必达**。实现 `ferrolap-storage-row`。行存事实来源仍是对象存储上的不可变文件 + 元数据快照（同一套 `TableHead` / `data_epoch` / `TxnManager` / `CommitExtras` / `Committer`，不另起事务栈）；计算节点本地只做 serving 缓存，禁止把节点本地 LSM 当作系统事实来源。**主键表、主键索引、行存点查同一阶段交付。** `TableReader::point_lookup` 支持单点等值和批量 IN。查询侧走 PointLookup 计划算子（见下）。列存 DelVector 仍在阶段 2；阶段 1 的按 PK 的 DELETE / UPSERT 用行存墓碑或“同一 Snapshot 内主键最新一行”，不复用列存 DelVector。**按 PK 的 UPSERT / DELETE 同时作为阶段 1 必达**，不降级、不推到阶段 2；只读点查不算完整 HSAP v1。`UNIQUE KEY` 映射到同一套主键实现（Q13），冲突检测在提交批次里做。热缓存下单点 PK get 应达到在线服务可用的毫秒级，具体 SLO 由性能基准工程师确定。行存自带 serving 缓存，不把阶段 3 的通用数据块缓存整体提前。格式已定为自研不可变 `RowSegment` + `PkIndexV0`（索引根挂在 Snapshot 的 `ManifestKind::PkIndex` 列表，表头不加 `unique_index_root`）；禁止本地 LSM 当事实来源。
   - **阶段 2：HSAP v2 必达（行列混存）**。`orientation = hybrid` 必须显式声明，不是默认：同一张表行存服务点查、列存服务分析，可见性仍归同一 Snapshot。二级索引等增强可放在这之后，不挡 v2。
   - **默认形态**：系统默认仍是 `orientation = column` 的 Duplicate 列存表。阶段 1 带 `PRIMARY KEY` 或 `UNIQUE KEY` 的表默认 `orientation = row`。`hybrid` 不是默认。
   - **UNIQUE KEY 映射（产品经理 Q6，本文 Q13）**：阶段 1 不实现独立的 Unique 存储模型，也不提供 Merge-on-Read Unique（与架构决策文档 §6 建议一致）。`UNIQUE KEY` 与 `PRIMARY KEY` 共用 `ferrolap-storage-row`、同一套主键索引、`point_lookup` 以及按键的 UPSERT / DELETE。catalog 保留用户写下的 `keys_type`（`UNIQUE_KEYS` 或 `PRIMARY_KEYS`），以便 `SHOW CREATE TABLE` 还原原语法。`UNIQUE KEY (cols)` 的列就是表的键，等价于 `PRIMARY KEY (cols)`。MySQL 式二级 UNIQUE 约束、一张表多个 UNIQUE 索引，阶段 1 不支持，解析后明确报错。`REPLACE` / `REPLACE_IF_NOT_NULL` 等 Unique 聚合列语义阶段 1 不做，只做全行 UPSERT。
@@ -1006,7 +1006,7 @@ dir = "./log"
 | Q-T14 | M2 DDL 细节 | 2026-11-21 架构师定稿：默认与显式排序键规则、DROP DATABASE 的非空保护与 FORCE 级联、阶段 0 ALTER TABLE 拒绝规则见 §7.1。 |
 | Q-T18 | M2 写入门禁 | 2026-11-21 架构师定稿：`INSERT ... VALUES` 与 `INSERT ... SELECT` 复用 `ensure_phase0_write`，拒绝时返回 1235 / 42000（§7.1）。 |
 | Q1 | 协议路线 | 先做 MySQL 协议。阶段 3 前后加入 PostgreSQL 协议（pgwire），具体时间视需求。协议层从第一天可插拔（`ferrolap-protocol`），与架构决策文档路线图一致 |
-| Q2 | HSAP（含行存点查） | **正式交付（已拍板）。** 对象存储优先与先做 MySQL 协议不变。阶段 0（M0–M9）不定生产级行存，只把 `point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 升为正式接口，用替身锁住契约；`PRIMARY KEY` / `orientation` / `clustering_key` 在 M1 的内存 catalog 中可读写，M3 使用 redb 验收重启后可读回。未实现的 PK 写入必须明确报错。阶段 1（存算分离）交付 HSAP v1：`ferrolap-storage-row`；主键表、主键索引、行存点查同一阶段；`TableReader::point_lookup` 支持等值与批量 IN；查询走 PointLookup 计划算子，执行期短路调用存储，禁止协议层绕过规划器；行存共用 `Committer` + `TxnManager`；行存数据文件与 PK 索引进入同一 Snapshot 可达集合；本地 serving 缓存随行存引擎交付；**按 PK 的 UPSERT / DELETE 同时必达**，不降级。默认 `orientation = column`；阶段 1 的 PK / UNIQUE KEY 表默认 `row`；`hybrid` 阶段 2 且须显式声明。列存 DelVector 仍在阶段 2；阶段 1 的 PK DELETE / UPSERT 用行存墓碑或同一 Snapshot 内主键最新一行，不复用列存 DelVector。`UNIQUE KEY` 映射到同一套主键实现（Q13）。格式为自研不可变 `RowSegment` + `PkIndexV0`；索引根挂在 Snapshot，表头不加 `unique_index_root`。禁止以本地 RocksDB 等 LSM 为事实来源。点查走现有 MySQL `COM_QUERY`，不为 HSAP 提前做 PostgreSQL。见 §2.3、§5.3、§5.6 |
+| Q2 | HSAP（含行存点查） | **正式交付（已拍板）。** 对象存储优先与先做 MySQL 协议不变。阶段 0（M0–M9）不定生产级行存，只把 `point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 升为正式接口，用替身锁住契约；`PRIMARY KEY` / `orientation` / `clustering_key` 在 M1 的内存 catalog 中可读写，M3 使用 redb 验收重启后可读回。未实现的 PK 写入必须明确报错。阶段 1（存算分离）交付 HSAP v1：`ferrolap-storage-row`；主键表、主键索引、行存点查同一阶段；`TableReader::point_lookup` 支持等值与批量 IN；查询走 PointLookup 计划算子，执行期短路调用存储，禁止协议层绕过规划器；行存共用 `Committer` + `TxnManager`；行存数据文件与 PK 索引进入同一 Snapshot 可达集合；本地 serving 缓存随行存引擎交付；**按 PK 的 UPSERT / DELETE 同时必达**，不降级。默认 `orientation = column`；阶段 1 的 PK / UNIQUE KEY 表默认 `row`；`hybrid` 阶段 2 且须显式声明。列存 DelVector 仍在阶段 2；阶段 1 的 PK DELETE / UPSERT 用行存墓碑或同一 Snapshot 内主键最新一行，不复用列存 DelVector。`UNIQUE KEY` 映射到同一套主键实现（Q13）。格式为自研不可变 `RowSegment` + `PkIndexV0`；索引根挂在 Snapshot，表头不加 `unique_index_root`。禁止以本地 LSM 为事实来源。点查走现有 MySQL `COM_QUERY`，不为 HSAP 提前做 PostgreSQL。见 §2.3、§5.3、§5.6 |
 | — | 存储接口取向 | 对象存储优先：不可变文件 + 元数据快照，本地盘只是一种后端（§5）。阶段 0 的访问库见 P1 |
 | P1 | 存储后端抽象 | MVP 用 object_store 0.13。OpenDAL 留到阶段 3，作为 `ObjectStore` trait 后面的后续选项，做成单独的 crate（`ferrolap-storage-opendal`，经 `object_store_opendal` 桥接）。见架构决策文档「项目经理补充决定」第 1 条 |
 | P2 | 表头指针位置 | 放在 MetaStore（redb），提交时用带前置条件的批量写做 CAS。对象存储条件写的“完全无状态”模式为阶段 3 可选项（理由见存储设计 r3.15 §5.2：本地后端不支持 `PutMode::Update`；label、txn 与表头需要原子提交） |
