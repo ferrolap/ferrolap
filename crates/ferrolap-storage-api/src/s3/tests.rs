@@ -2448,7 +2448,8 @@ async fn cleanup_objects(store: &dyn ObjectStore) {
     assert!(store.list(None).next().await.is_none());
 }
 
-/// 断言故障代理上针对同一键、无 `Range` 的整份 GET 次数，以及 PUT 次数。
+/// 断言故障代理上针对同一键的 PUT，以及针对同一键、无 `Range` 的整份 GET。
+/// 次数与目标键都从同一份请求记录里逐条核对。
 fn assert_proxy_puts_and_full_get(
     proxy: &FakeS3,
     prefix: &str,
@@ -2458,11 +2459,19 @@ fn assert_proxy_puts_and_full_get(
 ) {
     let expected_key = format!("{prefix}/{location}");
     let log = proxy.log();
+    let put_entries: Vec<&Logged> = log.iter().filter(|l| l.method == "PUT").collect();
     assert_eq!(
-        proxy.count("PUT"),
+        put_entries.len(),
         puts,
         "expected {puts} PUT(s) for {location}: {log:?}"
     );
+    for entry in &put_entries {
+        assert_eq!(
+            entry.key.as_deref(),
+            Some(expected_key.as_str()),
+            "PUT must target {expected_key}: {log:?}"
+        );
+    }
     let got: Vec<&Logged> = log.iter().filter(|l| l.method == "GET").collect();
     assert_eq!(
         got.len(),
@@ -2749,8 +2758,7 @@ async fn s3_minio_create_retry_trap_through_fault_proxy() {
             matches!(err, object_store::Error::AlreadyExists { .. }),
             "{err}"
         );
-        assert_eq!(proxy.count("GET"), 0);
-        assert_eq!(proxy.count("PUT"), 1);
+        assert_proxy_puts_and_full_get(&proxy, &prefix, "same", 1, 0);
     })
     .await;
 }
@@ -2887,19 +2895,22 @@ where
     }
 }
 
-fn assert_fence_error(err: &object_store::Error) {
+fn assert_fence_error(err: &object_store::Error, cleanup: &object_store::Result<()>) {
     match err {
         object_store::Error::Generic { store, .. } => {
-            assert_eq!(*store, "FencedObjectStore", "{err}");
+            assert_eq!(*store, "FencedObjectStore", "{err}; cleanup: {cleanup:?}");
         }
-        other => panic!("expected Generic close-fence error, got {other}"),
+        other => panic!("expected Generic close-fence error, got {other}; cleanup: {cleanup:?}"),
     }
-    assert!(err.to_string().contains("object store is closed"), "{err}");
+    assert!(
+        err.to_string().contains("object store is closed"),
+        "{err}; cleanup: {cleanup:?}"
+    );
 }
 
 /// 关闭栅栏后探测写入：键名不含 `closed`；无论断言成败，都用直连 MinIO 的
 /// 独立客户端清理探测键，避免对象留在桶里。`backend_endpoint` 必须指向真实
-/// 后端（故障代理用例不要填代理地址）。
+/// 后端（故障代理用例不要填代理地址）。栅栏或代理断言失败时，一并报告清理结果。
 async fn assert_closed_then_cleanup(
     binding: &ObjectStoreBinding,
     env: &MinioEnv,
@@ -2918,17 +2929,23 @@ async fn assert_closed_then_cleanup(
         .put(&probe, PutPayload::from_static(b"x"))
         .await;
     let inspector = minio_store(env, backend_endpoint, prefix);
-    let _ = inspector.delete(&probe).await;
+    let cleanup = inspector.delete(&probe).await;
     if let Some(proxy) = proxy {
         assert_eq!(
             proxy.count("PUT"),
             0,
-            "closed put must not reach the fault proxy: {:?}",
+            "closed put must not reach the fault proxy: {:?}; cleanup: {cleanup:?}",
             proxy.log()
         );
     }
-    let err = put.expect_err("close fence must reject later puts");
-    assert_fence_error(&err);
+    let err = match put {
+        Err(err) => err,
+        Ok(_) => panic!("close fence must reject later puts; cleanup: {cleanup:?}"),
+    };
+    assert_fence_error(&err, &cleanup);
+    if let Err(err) = cleanup {
+        panic!("probe cleanup failed: {err}");
+    }
 }
 
 #[tokio::test]
@@ -3157,8 +3174,7 @@ async fn s3_minio_factory_create_retry_trap_through_fault_proxy() {
             matches!(err, object_store::Error::AlreadyExists { .. }),
             "{err}"
         );
-        assert_eq!(proxy.count("GET"), 0);
-        assert_eq!(proxy.count("PUT"), 1);
+        assert_proxy_puts_and_full_get(&proxy, &prefix, "same", 1, 0);
     })
     .await;
 
