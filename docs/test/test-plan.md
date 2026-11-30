@@ -139,7 +139,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | L5 | 协议与客户端兼容 | 握手、认证、命令、结果集编码、类型/错误码映射、探测语句、预处理语句 | 单元测试 + `mysql_async`（协议 PR 准出）；Docker 客户端矩阵与探测语句回放（M5 / P9 总验收） | 9030 | 协议 PR：单元测试 + `mysql_async`；真实客户端探测 100% 计入 M5 / P9 总验收；每日：全矩阵（规划） | 测试经理 | 测试开发工程师 |
 | L6 | 存储一致性 | 同一套用例跑在 `MemEngine`、列存 + 内存后端、列存 + 本地后端：写后读一致、快照隔离、提交原子、abort 不可见、并发提交、版本单调、`changes_between` | 自研套件 + proptest | `storage-api` trait | PR：小规模；每日：大规模 | 测试经理 | 测试开发工程师（与存储负责人共建） |
 | L7 | 故障注入与崩溃恢复 | 在提交序列第 1~6 步之间逐点 kill；写到一半 kill；重启后可见数据 = 提交前或提交后之一，label 与数据一致，孤儿文件可被 GC 清掉 | 故障注入点（fail point）+ 进程 kill + `strace` 或等价手段 | 进程级 | PR：小规模；每日：大规模 | 测试经理 | 测试开发工程师 |
-| L8 | 对象存储兼容（MinIO） | 存储一致性套件跑在 S3 语义上，验证“对象存储优先”没有被本地后端特性破坏 | MinIO 容器 + object_store S3 后端 | `storage-api` | 每日 | 测试经理 | 测试开发工程师 |
+| L8 | 对象存储兼容（MinIO） | 存储一致性套件跑在 S3 语义上，验证“对象存储优先”没有被本地后端特性破坏 | 本机 MinIO + 产品 `s3` 后端（经后端工厂，§2.8）；进程内故障代理 | `storage-api` | M4 本机显式运行（§2.8）；每日任务批准前禁用 | 测试经理 | 测试开发工程师 |
 | L9 | 导入（Stream Load / `FILES()`） | header 语义、label 幂等、过滤率、大文件流式、超时、`Expect: 100-continue` | curl + 集成测试 | 8030 / SQL | 每个 PR（功能）；每日（10GB 级） | 测试经理 | 测试开发工程师 |
 | L10 | 性能基准 | TPC-H 派生、SSB、ClickBench 正确性 + 耗时；相对 DataFusion CLI 的比例 R | 基准 harness（基准方案） | embedded（M4 前）/ 9030 | 见基准方案 §7.1 | 性能基准工程师 | 性能基准工程师 |
 | L11 | 性能回归 | PR 冒烟、nightly、bisect | 回归专用固定机 | 9030 | 见基准方案 §7 | 性能基准工程师 | 性能基准工程师 |
@@ -210,7 +210,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 - 本机 MinIO（只监听回环地址）+ 产品 `s3` 后端（自研最小 S3 客户端，存储 r3.24 §4.2），经产品后端工厂跑完整存储一致性套件（`DuplicateSuite`、列存一致性用例，含生成序列）、`ferrolapd` 端到端用例与后端语义测试（put / range get / list / delete / `PutMode::Create` / multipart）。
 - 额外用例：`PutMode::Create` 重试陷阱（此前尝试结果不明、重试得 412 → 读回**整份字节**比较，相同视为成功，不同为 `AlreadyExists`；首次即 412 直接为 `AlreadyExists`；存储 r3.24 §4.5）；条件写启动探测不符即拒绝启动（不支持条件写关闭的退化模式，存储 r3.24 §4.4）；暂时性错误重试（进程内故障代理注入 503 / SlowDown / 响应丢失 / 412 / 409）；未完成 multipart 残留对列举不可见、不影响正确性，Complete 返回 412 后 Abort。
-- 门控：用到 MinIO 的用例标 `#[ignore]`，由 `FERROLAP_TEST_S3_*` 与 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量启用；被显式运行但缺环境变量时直接失败，不静默跳过；每个用例用随机前缀并清理。故障代理用例不依赖 MinIO，作为普通测试常跑。仓库内不放任何凭据，默认工作区测试计数不受 MinIO 影响。
+- 门控：用到 MinIO 的用例标 `#[ignore]`，由 `FERROLAP_TEST_S3_ENDPOINT`、`FERROLAP_TEST_S3_BUCKET` 与 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量启用；被显式运行但缺环境变量时直接失败，不静默跳过；每个用例用随机前缀并清理。故障代理用例不依赖 MinIO，作为普通测试常跑。仓库内不放任何凭据，默认工作区测试计数不受 MinIO 影响。
 - 阶段 0 对 S3 的承诺仅为 MinIO 冒烟（存储 Q3），当前在零费用路径上本机运行，CI 保持关闭。**MinIO 功能正确性计入 M4 准出，性能不计**（G-16；基准方案 §6.1 M4 的“只记录”仅指性能）。
 
 ### 2.9 性能基准与回归（L10、L11）
@@ -729,7 +729,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | `ci-load-smoke` | 每个 PR（Linux，M6 起） | Stream Load 功能用例（非 10GB） | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
 | `bench-smoke` | 见基准方案 §7.1（Linux） | TPC-H / ClickBench / load 冒烟 | M4 起 ✅（D8 阈值） | 基准 | 当前在 E0 / 已有机器上按基准方案能跑的范围执行；**托管 runner 批准前禁用** |
 | `ci-config-guard` | 每个 PR（Linux） | 配置校验与（M5 起）拒绝启动：`[postgres] enabled=true`、任一账户空密码且非回环、宽限期检查 | ✅ | 测开 | 当前在 E0 执行；**托管 runner 批准前禁用** |
-| `nightly-storage` | 每日（Linux） | 存储一致性 + 故障注入大规模；MinIO 功能正确性 | 失败开 issue | 测开 | **批准前禁用**（托管）；本地可行时不产生账单 |
+| `nightly-storage` | 每日（Linux） | 存储一致性 + 故障注入大规模；MinIO 功能正确性（未来任务；M4 验收按 §2.8 本机运行） | 失败开 issue | 测开 | **批准前禁用**（托管）；本地可行时不产生账单 |
 | `nightly-macos-persist` | 每日（macOS） | macOS 持久性（fsync 等价验证、存储一致性子集） | 失败开 issue | 测开 | **批准前禁用**；不要挂到每个 PR |
 | `ci-windows-unit` | 待审批后定（每 PR 或每日） | Windows 只编译 + 单元 | 待审批 | 测开 | **批准前禁用**（托管 runner 计费，见费用估算） |
 | `nightly-clients` | 每日 | 全客户端矩阵（CLI 8.4 LTS / 9.x、JDBC 9.x、PyMySQL、mysqlclient-python、Go、DBeaver 回放） | 失败开 issue | 测开 | **批准前禁用**（托管）；本地可行时不产生账单 |
@@ -755,7 +755,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | I-05 | 存储一致性套件框架（含已决策的存储语义） | 属性清单与断言（§2.7）；临时文件按 `<名>#<n>` 后缀；`write_batch` + `Expect` 一次原子批次；GC 两道保护；P10 / P11；Manifest 合并与元数据缓存的属性 | 参数化跑在 MemEngine / memory / local / s3 上的框架、proptest 策略、失败种子落盘 | 套件放在 `storage-api` 的 `testing` 模块还是 `ferrolap-testkit`；与存储负责人谁写属性实现 |
 | I-06 | 故障注入框架与平台持久性 | 注入点清单（§2.7）、每点的期望结果；Linux 全量在 E0 / 获批后的门禁执行，macOS 每日持久性 | fail point 宏与命名规范、kill + 重启编排、Linux `strace` 与 macOS 等价验证脚本 | fail point 库选型（如 `fail` crate）与 feature 名；是否在 release 构建中完全剔除；macOS 上 `strace` 的等价手段（`dtruss` 需 SIP 配置）。macOS 托管 job **批准前禁用** |
 | I-07 | 可注入时钟 / 时间推进 / 启动检查 | 需要时间推进的用例（label 3 天、快照保留 24h、宽限期 1h、`txn_timeout` / `stream_load_max_timeout` 30m）；宽限期必须大于最长超时的启动检查用例 | `Clock` trait 或测试配置缩短参数；启动检查失败时的拒绝启动夹具（与 I-15 衔接） | 是否需要开发在 `ferrolap-common` 引入 `Clock` 抽象（需与架构师确认）；v3 须先恢复超时配置（DEP-02） |
-| I-08 | MinIO 环境 | S3 语义用例（§2.8）；功能正确性计入 M4，性能不计 | MinIO 容器、故障代理（注入 503/SlowDown/响应丢失） | 故障代理工具选型（如 toxiproxy）；完整每日托管任务**批准前禁用**；M4 功能正确性在 E0（或获批后的任务）上验收 |
+| I-08 | MinIO 环境 | S3 语义用例（§2.8）；功能正确性计入 M4，性能不计 | 本机 MinIO（只监听回环地址）、进程内故障代理（注入 503/SlowDown/响应丢失，§2.8） | 完整每日托管任务**批准前禁用**（未来任务）；M4 功能正确性按 §2.8 在本机经产品后端工厂显式运行验收 |
 | I-09 | 客户端矩阵 | 探测语句清单（测试经理 M5 前起草，协议与工程基础工程师评审；草案 `tests/clients/probe_queries.md`，YAML 保持 draft）、每客户端剧本、版本清单（**精确 patch 在 P9 前正式冻结**，推荐落地 `tests/clients/versions.md`；现在不要新建 `benchmarks/versions.toml`；含 CLI 8.4 LTS、mysqlclient-python） | 容器镜像、各语言冒烟脚本、结果收集 | 版本锁定文件位置已推荐为 `tests/clients/versions.md`；DBeaver 只回放语句还是加 GUI 自动化；每日全矩阵**批准前禁用**；不得为此打开会花钱的托管 CI / 云主机。单个协议 PR 不以真实客户端探测 100% 为准出 |
 | I-10 | Stream Load 测试工具与 Compaction 手动触发 | header 用例矩阵、畸形样例文件；`ADMIN COMPACT` / HTTP 手动触发的用例与并发期望 | 并发导入、断连、chunked、100-continue 模拟；大文件生成与 RSS 采样；手动 / 自动 Compaction 夹具 | RSS 采样方式与基准工程师一致（cgroup v2 `memory.peak`）；10GB 每日任务**批准前禁用** |
 | I-11 | 结果上报与覆盖率 | 报告模板、通过率统计口径；覆盖率门槛（高风险 ≥ 80%，其余 ≥ 60%；M4 前只报告，M4 起计入准出） | JUnit XML / JSON 汇总、与用例 ID 关联、CI summary、`cargo llvm-cov` 报告 | 是否需要独立的测试结果看板（与基准方案“看板后定”一起决定，Q-T17） |

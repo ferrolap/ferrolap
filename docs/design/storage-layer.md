@@ -44,7 +44,7 @@
 - §4.4：S3 的 `PutMode::Create` 依赖服务端 `If-None-Match: *`，启动时探测，不符即拒绝启动；删除「配置 `Disabled` 并退化为覆盖写」一句，不支持条件写关闭的退化模式，不新增 `conditional_put` 配置键。
 - §4.5：重试改为 S3 客户端内部常量；`Create` 重试陷阱只在同一次调用中此前有结果不明的尝试、重试得到 412 时才读回整份字节比较；未完成 multipart 的处理与测试门控写明。
 - §5.5：`storage.commit_max_retries` 接入配置（默认 10，范围 0–100，不含首次尝试，总尝试 n+1），用尽返回可重试的 `Conflict`（1105 / HY000）。redb `txn.commit()` 内部不可注入故障，注入点放在 MetaStore 边界，并以进程级 kill 覆盖。
-- §7.1：S3 例外的触发条件与 §4.5 对齐。Q3：MinIO 测试在零费用路径上本机运行，CI 保持关闭。
+- §3.4 `TableFormat::create` 注释与 §7.1：S3 例外统一引用 §4.5 的触发条件（首次即 412 仍为 `AlreadyExists`）；§5.2 理由 3 不再引用上游退化选项名。Q3：MinIO 测试在零费用路径上本机运行，CI 保持关闭。
 - 不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。
 
 ### r3.22 → r3.23（2026-11-30，S5a Manifest 合并落地）
@@ -364,8 +364,9 @@ pub trait TableFormat: Send + Sync {
     /// TableHead::new(Version(0), snapshot_path, 0)。只写对象存储、不碰 MetaStore；
     /// 批次没生效时该文件是孤儿，由 §5.7「无主表前缀」GC 回收，这里不回滚。
     /// 每个 table.id 只调用一次（重复调用生成不同 key，只多一个孤儿，不影响正确性）。
-    /// 对象已存在 → 先读回比对字节：相同视为成功（只限 S3 条件 PUT 超时后客户端重试得到 412 / `AlreadyExists` 的情形），
-    /// 不同 → Internal（§4.4：撞名即 bug）。不映射 1062。
+    /// 对象已存在 → Internal（§4.4：撞名即 bug）。不映射 1062。唯一例外按 §4.5「Create 的重试陷阱」：
+    /// 仅 S3 客户端在同一次调用中此前有结果不明的尝试、重试得到 412 时读回整份字节比较，相同视为成功；
+    /// 首次即 412 仍为 `AlreadyExists`（上层 Internal）。
     async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead>;
 }
 
@@ -678,7 +679,7 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 | --- | --- | --- | --- |
 | `local` | `DurableLocalFileSystem`：包装 `object_store::local::LocalFileSystem`（§4.3） | 已实现 | root = `<data_dir>/storage`（v3 §5.6）。对象存储优先的目标后端，须在配置中显式选择 |
 | `memory` | `object_store::memory::InMemory` | 当前阶段默认，见 #18 | 省略 `storage.backend` 时使用；对象随进程消失。`Engine::open()` 也走 memory 路径 |
-| `s3` | 自研最小 S3 客户端（`ferrolap-storage-api::s3`），实现 object_store 0.13.x `ObjectStore` trait，不启用 object_store `aws` 特性（r3.24） | 仅 MinIO 冒烟（Q3） | 阶段 0 只支持 http，endpoint 须为回环地址或显式 `allow_http = true`；`https` 返回 Unsupported 并拒绝启动。凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量读取，不得进入配置文件和日志。配置段 `[storage.s3]`：`endpoint`、`bucket`、`prefix`、`region`（默认 `us-east-1`）、`allow_http`（默认 false），未知键报错。path-style 寻址，SigV4 签名。S3 不产生 `#<n>` 暂存。落地前仍以 `s3 backend unsupported in current phase`（DEP-06 Unsupported）拒绝启动、非零退出 |
+| `s3` | 自研最小 S3 客户端（`ferrolap-storage-api::s3`），实现 object_store 0.13.x `ObjectStore` trait，不启用 object_store `aws` 特性（r3.24） | 仅 MinIO 冒烟（Q3） | 阶段 0 只支持 http，endpoint 须为回环地址或显式 `allow_http = true`；`https` 返回 Unsupported 并拒绝启动。凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量读取，不得进入配置文件和日志。配置段 `[storage.s3]`：`endpoint`、`bucket`、`prefix`、`region`（默认 `us-east-1`）、`allow_http`（默认 false），`deny_unknown_fields`（未知键报错）。path-style 寻址，SigV4 签名。S3 不产生 `#<n>` 暂存。落地前仍以 `s3 backend unsupported in current phase`（DEP-06 Unsupported）拒绝启动、非零退出 |
 
 ### 4.3 `LocalFileSystem` 的实际行为（object_store 0.13.2 `src/local.rs`，已核实）
 
@@ -729,10 +730,10 @@ put_multipart_opts → complete:
 
 ### 4.5 重试、超时与大文件上传
 
-- **重试（r3.24）**：S3 客户端内部重试，常量：最多 10 次、总时长 3 分钟、指数退避加全抖动（初始 100ms，上限 15s）；单请求超时 30s、连接超时 5s，均为内部常量，不进配置。可重试：连接错误、408/429/500/502/503/504、响应体 `SlowDown` / `InternalError`；409 仅对 Create 重试。DELETE 的 404、Abort 的 `NoSuchUpload` 视为成功；其余 4xx 不重试。Complete 若前次结果不明、重试得到 `NoSuchUpload`，HEAD 目标并比对 ETag 是否为 `…-N`。本地后端不重试 IO 错误。
+- **重试（r3.24）**：S3 客户端内部重试，常量：首次之后最多重试 10 次、总时长 3 分钟、指数退避加全抖动（初始 100ms，上限 15s）；单请求超时 30s、连接超时 5s，均为内部常量，不进配置。可重试：连接错误、408/429/500/502/503/504、响应体 `SlowDown` / `InternalError`；409 仅对 Create 重试，之后按下条判定。各操作：GET / HEAD / LIST / DELETE 可重试，DELETE 的 404 视为成功；PUT Overwrite 与 UploadPart 可重试；Abort 可重试，`NoSuchUpload` 视为成功；Create 按下条；Complete 可重试，若前次结果不明、重试得到 `NoSuchUpload`，HEAD 目标并比对 ETag 是否为 `…-N`。其余 4xx 不重试。本地后端不重试 IO 错误。
 - **`Create` 的重试陷阱（r3.24）**：第一次请求实际已成功但响应丢失时，重试会得到 412。仅当同一次调用中此前有结果不明的尝试（超时、连接断开、5xx、409），而重试得到 412 时，读回整份对象与本次字节逐字节比较，相同即成功，不同按 `AlreadyExists` 处理（上层为 `Internal`）。首次尝试即 412 直接按 `AlreadyExists` 处理，与 memory / local 一致（Q6b，撞名即 bug）。ETag 不作为相同的依据（只可用于快速判「不同」）。同一规则也适用于 §3.4 `TableFormat::create`。
 - **大文件**：数据文件用 parquet 59 的 `AsyncArrowWriter` 直接包一个 `object_store::buffered::BufWriter`（小于缓冲阈值时单次 `put`，超过则自动走 `put_multipart`）。parquet 59.2 中的 `ParquetObjectWriter` 已标记为 deprecated，其说明要求改为直接传 `BufWriter`（arrow-rs issue #10308），所以不用它。流式写出，不在内存中拼完整文件。S3 分片下限为 5 MiB、单对象最多 10,000 片；`BufWriter` 默认容量与分片大小的取值在 S3 冒烟测试中确认，本文不预设。
-- **未完成的 multipart（r3.24）**：上传失败、被 Drop 或 Complete 返回 412 时须 Abort（实测 412 后该 upload 仍残留）；close 之后 put_part / complete 失败且不发布。残留对列举不可见，不影响正确性。按 `orphan_grace` 用 `ListMultipartUploads` 回收为后续项；运维建议配置 `AbortIncompleteMultipartUpload` 生命周期规则。S3 不产生 `#<n>` 暂存，staging GC 对 S3 为空操作；本地后端的残留 `#<n>` 文件由 GC 清理。生产写入目前不走 multipart（段、Manifest、Snapshot 都是单次 `put_create`）。
+- **未完成的 multipart（r3.24）**：上传失败或被 Drop 时尽力 Abort（在 runtime 上 spawn）；Complete 返回 412 后必须 Abort（实测 412 后该 upload 仍残留）；close 之后 put_part / complete 失败且不发布。残留对列举不可见，不影响正确性。按 `orphan_grace` 用 `ListMultipartUploads` 回收为后续项；运维建议配置 `AbortIncompleteMultipartUpload` 生命周期规则。S3 不产生 `#<n>` 暂存，staging GC 对 S3 为空操作；本地后端的残留 `#<n>` 文件由 GC 清理。生产写入目前不走 multipart（段、Manifest、Snapshot 都是单次 `put_create`）。
 - **测试（r3.24）**：MinIO 用例经产品后端工厂运行，标 `#[ignore]`，由 `FERROLAP_TEST_S3_*` 与 AWS 凭据环境变量启用，只在本机运行；被显式运行但缺环境变量时直接失败。客户端语义与暂时性错误用例用进程内故障代理，不依赖 MinIO，作为普通测试常跑。
 
 ### 4.6 opendal 作为后续实现
@@ -771,7 +772,7 @@ put_multipart_opts → complete:
 **理由**：
 1. **本地后端做不到对象存储 CAS**：object_store 0.13.2 的 `LocalFileSystem` 对 `PutMode::Update` 直接返回 `NotImplemented`（§4.3）；只靠 `PutMode::Create` 做“版本文件抢占”还需要额外的“最新版本发现”机制（列举或指针文件），复杂度更高。
 2. **原子性**：Stream Load label、txn 状态本来就在 redb 中，和表头放在同一个事务里提交最简单，天然保证“label 存在 ⇔ 数据可见”。
-3. **远端兼容性**：S3 兼容存储对条件写的支持不一致（object_store 专门提供 `S3ConditionalPut::Disabled` 选项）；在 S3 上实现多写者提交通常需要额外的协调服务，正是要避免的依赖。
+3. **远端兼容性**：S3 兼容存储对条件写的支持不一致（上游 object_store 为此专门提供了不做条件写的选项；Ferrolap 的 S3 后端不支持该退化，以启动探测拒绝，见 §4.4）；在 S3 上实现多写者提交通常需要额外的协调服务，正是要避免的依赖。
 4. **演进**：阶段 1 换成 openraft 元数据服务时只替换 `MetaStore` 实现，提交逻辑不变；Snapshot 文件本身完整自描述，将来做“对象存储条件写”模式时不需要改格式。
 
 ### 5.3 Snapshot 与 Manifest 格式
@@ -1234,7 +1235,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 ### 7.1 不可变对象与缓存键（架构师 M4 Q6b 定案第 1 条）
 
 - **对象不可变，禁止同路径替换。** 适用于 Parquet 数据文件（Segment）和 Snapshot / Manifest 文件。表的当前版本只由 MetaStore 中的 `TableHead` 决定，对象本身发布后不再变化。
-- **写入一律仅创建。** 用 `PutMode::Create`，路径带唯一 id（UUIDv7）且不复用。GC 只删除，不在原路径重写。路径已存在时返回 `Internal`；唯一例外是 S3 条件 PUT 超时或返回 412：这时读回整份字节比较，相同才算成功。现状（M4 Q7）：列存写 Parquet 段、Manifest 和初始 Snapshot 用的 `put_create`，以及提交器第 4 步写新 Snapshot 用的 `put_object`，遇到已存在一律返回 `Internal`（字节相同也一样），原对象不变。上面的 S3 例外只属于 S3 后端，触发条件按 §4.5（r3.24）：仅在同一次调用中此前有结果不明的尝试、重试得到 412 时才读回比较，首次即 412 仍为 `AlreadyExists`；memory 与 local 后端都不走例外。
+- **写入一律仅创建。** 用 `PutMode::Create`，路径带唯一 id（UUIDv7）且不复用。GC 只删除，不在原路径重写。路径已存在时返回 `Internal`；唯一例外见 §4.5「Create 的重试陷阱」（只属于 S3 后端）。现状（M4 Q7）：列存写 Parquet 段、Manifest 和初始 Snapshot 用的 `put_create`，以及提交器第 4 步写新 Snapshot 用的 `put_object`，遇到已存在一律返回 `Internal`（字节相同也一样），原对象不变。S3 例外的触发条件按 §4.5（r3.24）：仅在同一次调用中此前有结果不明的尝试、重试得到 412 时才读回比较，首次即 412 仍为 `AlreadyExists`；memory 与 local 后端都不走例外。
 - **缓存键不加 ETag 或版本号。** 快照缓存按 `(表, Snapshot 路径)` 做键；Parquet 元数据缓存按对象路径做键，`ObjectMeta` 直接取自 Manifest 的同一条记录（`e_tag`、`version` 为空），DataFusion 按大小与修改时间做的条目校验在当前格式下不会失败。因此两个缓存都不需要失效机制。
 - **以后如需原地替换**（例如外表直接读用户自己的桶），届时再给缓存键加 ETag 或版本号，M4 不做。
 - 测试：`ferrolap-server` 的 `columnar_production` 用例对已发布的 Snapshot、Manifest、Parquet 段按原路径再写，memory 与 local 后端都以 `AlreadyExists` 拒绝，之后查询结果不变，两个缓存都没有新的未命中；`ferrolap-storage-columnar` 的 `put_create` 单测在两种后端上覆盖同字节与不同字节再写，都返回 `Internal`，原对象不变。
