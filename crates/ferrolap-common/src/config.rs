@@ -162,6 +162,34 @@ pub struct StorageConfig {
     /// Compaction，默认关闭；本片接入配置但不开启数据 Compaction（M6 / S5b）。
     #[serde(default)]
     pub compaction: StorageCompactionConfig,
+    /// `[storage.s3]`：S3 后端的连接参数（存储设计 §4.2）。`backend = "s3"` 时必填。
+    ///
+    /// 凭据不在这里，只从环境变量 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 读取。
+    #[serde(default)]
+    pub s3: Option<StorageS3Config>,
+}
+
+/// `[storage.s3]`：S3 后端的连接参数（存储设计 §4.2）。未知键报错。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageS3Config {
+    /// `http://host[:port]`，不带路径。阶段 0 只支持 http；`https` 拒绝启动。
+    pub endpoint: String,
+    /// 桶名（path-style 寻址）。
+    pub bucket: String,
+    /// 对象 key 前缀；默认空（桶根）。
+    #[serde(default)]
+    pub prefix: String,
+    /// SigV4 签名区域，默认 `us-east-1`。
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+    /// 非回环 endpoint 使用明文 http 时须显式设为 true；默认 false。
+    #[serde(default)]
+    pub allow_http: bool,
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".to_owned()
 }
 
 /// `[storage.cache]`: metadata caches (storage design §7). Both values are
@@ -332,7 +360,7 @@ pub enum StorageBackend {
     /// In-process backend used in M1. All objects are lost when the process exits.
     #[default]
     Memory,
-    /// S3 backend scheduled for storage S1.
+    /// S3 backend (`[storage.s3]`), self-contained client in `ferrolap-storage-api::s3`.
     S3,
 }
 
@@ -492,6 +520,7 @@ impl Default for StorageConfig {
             commit_max_retries: default_commit_max_retries(),
             cache: StorageCacheConfig::default(),
             compaction: StorageCompactionConfig::default(),
+            s3: None,
         }
     }
 }
@@ -570,6 +599,11 @@ impl Config {
                 "storage.commit_max_retries must be between 0 and {COMMIT_MAX_RETRIES_LIMIT}, got {}",
                 self.storage.commit_max_retries
             )));
+        }
+        if self.storage.backend == StorageBackend::S3 && self.storage.s3.is_none() {
+            return Err(Error::invalid_argument(
+                "storage.backend = \"s3\" requires a [storage.s3] section",
+            ));
         }
         if self.storage.cache.snapshot_cache_entries == 0 {
             return Err(Error::invalid_argument(

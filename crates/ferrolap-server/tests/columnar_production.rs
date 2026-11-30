@@ -251,6 +251,118 @@ async fn data_dir_server_persists_columnar_tables_across_restart() {
     assert_eq!(ids(&server, "Events").await, [1, 2, 3, 10, 11, 12]);
 }
 
+/// 本机 MinIO 的 `[storage]` 追加段：`backend = "s3"` 与 `[storage.s3]`，前缀按用例
+/// 唯一。被显式运行（`--ignored`）但缺少环境变量时直接失败，不静默跳过。
+fn minio_storage(tag: &str) -> (String, ferrolap_common::StorageConfig) {
+    let var = |name: &str| {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set for the ignored S3 tests"))
+    };
+    let endpoint = var("FERROLAP_TEST_S3_ENDPOINT");
+    let bucket = var("FERROLAP_TEST_S3_BUCKET");
+    var("AWS_ACCESS_KEY_ID");
+    var("AWS_SECRET_ACCESS_KEY");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let prefix = format!("ferrolapd-{tag}-{}-{nanos}", std::process::id());
+    let extra = format!(
+        "backend = \"s3\"\n[storage.s3]\nendpoint = \"{endpoint}\"\nbucket = \"{bucket}\"\nprefix = \"{prefix}\"\n"
+    );
+    let storage = ferrolap_common::StorageConfig {
+        backend: ferrolap_common::StorageBackend::S3,
+        s3: Some(ferrolap_common::StorageS3Config {
+            endpoint,
+            bucket,
+            prefix,
+            region: "us-east-1".to_owned(),
+            allow_http: false,
+        }),
+        ..Default::default()
+    };
+    (extra, storage)
+}
+
+/// 删除用例前缀下的全部对象。
+async fn purge(store: &dyn ObjectStore) {
+    let paths: Vec<_> = store
+        .list(None)
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await
+        .unwrap();
+    for path in paths {
+        store.delete(&path).await.unwrap();
+    }
+}
+
+/// M4-04 端到端：`ferrolapd` 经产品后端工厂接本机 MinIO（`backend = "s3"`）。
+/// 启动探测通过且不留探测对象；建表、写入后重启，数据与建表字段仍在，Parquet
+/// 段写在该前缀下；关闭顺序与 local 相同（`Server::close`）。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要本机 MinIO：FERROLAP_TEST_S3_ENDPOINT / _BUCKET 与 AWS 凭据环境变量"]
+async fn s3_server_persists_columnar_tables_across_restart() {
+    let dir = ScratchDir::new("s3-restart");
+    let (extra, storage) = minio_storage("restart");
+    let objects = ferrolap_storage_api::build_object_store(&storage).unwrap();
+    let config = dir.config(&extra);
+    let server = start(&config);
+    assert!(server.reads_parquet_directly());
+    sql(
+        &server,
+        "CREATE TABLE Events (Id BIGINT NOT NULL, Tag VARCHAR(16)) DUPLICATE KEY (Id) DISTRIBUTED BY HASH (Id) BUCKETS 3",
+    )
+    .await;
+    sql(
+        &server,
+        "INSERT INTO Events VALUES (1, 'a'), (2, 'b'), (3, NULL)",
+    )
+    .await;
+    sql(&server, "INSERT INTO Events VALUES (10, 'c'), (11, 'd')").await;
+    assert_eq!(ids(&server, "Events").await, [1, 2, 3, 10, 11]);
+    let show_events = sql(&server, "SHOW CREATE TABLE Events").await;
+    let stored = object_paths(objects.as_ref()).await;
+    let parquet = stored.iter().filter(|p| p.ends_with(".parquet")).count();
+    assert!(parquet >= 2, "{stored:?}");
+    assert!(
+        stored.iter().all(|p| !p.starts_with("_ferrolap/probe/")),
+        "the startup probe object must be deleted: {stored:?}"
+    );
+    assert!(
+        !dir.data().join("storage").exists(),
+        "s3 writes no local objects"
+    );
+    server.close();
+    drop(server);
+
+    let server = start(&config);
+    assert_eq!(ids(&server, "Events").await, [1, 2, 3, 10, 11]);
+    assert_eq!(
+        sql(&server, "SELECT Tag FROM Events WHERE Id = 3").await,
+        [["NULL"]]
+    );
+    assert_eq!(sql(&server, "SHOW CREATE TABLE Events").await, show_events);
+    sql(&server, "INSERT INTO Events VALUES (12, 'e')").await;
+    assert_eq!(ids(&server, "Events").await, [1, 2, 3, 10, 11, 12]);
+    // 按 M4 Q7 顺序关闭：close 返回时 LOCK 已释放，此后该前缀下不再出现新对象。
+    server.close();
+    assert!(server.is_closed());
+    let sealed = object_paths(objects.as_ref()).await;
+    drop(server);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        object_paths(objects.as_ref()).await,
+        sealed,
+        "object store grew after LOCK release"
+    );
+    // LOCK 已释放：同一 data_dir 可再次打开。
+    let server = start(&config);
+    server.close();
+    drop(server);
+    purge(objects.as_ref()).await;
+}
+
 /// 默认值不变：不写 `backend` 时对象存储仍是 memory（不建 `data_dir/storage`），
 /// 引擎仍走列存；`Engine::open()` 仍是 memory 路径。
 #[tokio::test(flavor = "multi_thread")]

@@ -237,28 +237,118 @@ fn startup_applies_configured_query_limits() {
     );
 }
 
-#[test]
-fn s3_backend_refuses_startup_with_nonzero_exit() {
-    // M4 Q7 定案第 3 条：backend = s3 启动失败，进程非零退出（DEP-06 Unsupported）。
-    let dir = scratch("s3-backend");
+/// 以 `backend = "s3"` 启动 ferrolapd；`s3_section` 为空时不写 `[storage.s3]`。
+/// 凭据用占位值，不连接真实服务。
+fn run_s3(tag: &str, s3_section: &str, credentials: bool) -> (Option<i32>, String) {
+    let dir = scratch(tag);
     let path = dir.0.join("s3.toml");
     fs::write(
         &path,
-        "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"data\"\nbackend = \"s3\"\n",
+        format!(
+            "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"data\"\nbackend = \"s3\"\n{s3_section}"
+        ),
     )
     .unwrap();
-    let output = Command::new(bin())
-        .current_dir(&dir.0)
-        .arg("--config")
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    let mut command = Command::new(bin());
+    command.current_dir(&dir.0).arg("--config").arg(&path);
+    if credentials {
+        command
+            .env("AWS_ACCESS_KEY_ID", "placeholder-id")
+            .env("AWS_SECRET_ACCESS_KEY", "placeholder-secret");
+    } else {
+        command
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY");
+    }
+    let output = command.output().unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("placeholder-secret"), "{stderr}");
+    (output.status.code(), stderr)
+}
+
+/// 对任何请求都回 200 的 HTTP 服务：不支持只创建写（第二次 Create 也成功）。
+fn always_ok_server() -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                loop {
+                    let mut length = 0usize;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let header = line.trim_end().to_ascii_lowercase();
+                        if header.is_empty() {
+                            break;
+                        }
+                        if let Some(value) = header.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    if reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"probe\"\r\n\r\n";
+                    if writer.write_all(reply.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    endpoint
+}
+
+#[test]
+fn s3_backend_requires_its_section_and_credentials() {
+    // 存储设计 §4.2：缺 `[storage.s3]` 或缺凭据环境变量时 InvalidArgument，非零退出。
+    let (code, stderr) = run_s3("s3-no-section", "", true);
+    assert_eq!(code, Some(1));
     assert!(
-        stderr.contains("unsupported: s3 backend unsupported in current phase"),
+        stderr.contains("requires a [storage.s3] section"),
         "{stderr}"
     );
+    let section = "[storage.s3]\nendpoint = \"http://127.0.0.1:9\"\nbucket = \"ferrolap-test\"\n";
+    let (code, stderr) = run_s3("s3-no-credentials", section, false);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("AWS_ACCESS_KEY_ID"), "{stderr}");
+    let (code, stderr) = run_s3(
+        "s3-unknown-key",
+        "[storage.s3]\nendpoint = \"http://127.0.0.1:9\"\nbucket = \"ferrolap-test\"\nsecret = \"x\"\n",
+        true,
+    );
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("secret"), "{stderr}");
+}
+
+#[test]
+fn s3_backend_refuses_https_with_nonzero_exit() {
+    // 阶段 0 只支持 http：https endpoint 返回 Unsupported，拒绝启动。
+    let section = "[storage.s3]\nendpoint = \"https://127.0.0.1:9\"\nbucket = \"ferrolap-test\"\n";
+    let (code, stderr) = run_s3("s3-https", section, true);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("unsupported"), "{stderr}");
+    assert!(stderr.contains("https"), "{stderr}");
+}
+
+#[test]
+fn s3_backend_refuses_startup_when_the_conditional_write_probe_fails() {
+    // 存储设计 §4.4：后端不支持只创建写（第二次 Create 也成功）时拒绝启动。
+    let endpoint = always_ok_server();
+    let section = format!("[storage.s3]\nendpoint = \"{endpoint}\"\nbucket = \"ferrolap-test\"\n");
+    let (code, stderr) = run_s3("s3-probe", &section, true);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("unsupported"), "{stderr}");
+    assert!(stderr.contains("conditional write probe"), "{stderr}");
 }
 
 #[test]

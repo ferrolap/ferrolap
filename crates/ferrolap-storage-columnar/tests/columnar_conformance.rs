@@ -1,5 +1,6 @@
 //! 列存 + memory / 列存 + local 上重跑存储一致性套件（M4-01）及
-//! `changes_between` 版本边界（M4-D08）。
+//! `changes_between` 版本边界（M4-D08）；列存 + S3（本机 MinIO，经产品后端工厂）
+//! 的同一套用例标 `#[ignore]`（M4-04）。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ use ferrolap_storage_api::{
 use ferrolap_storage_columnar::ColumnarFormat;
 use ferrolap_types::LogicalType;
 use futures::{TryStreamExt, future::join_all};
-use object_store::ObjectStore;
+use object_store::{ObjectStore, ObjectStoreExt};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 
@@ -541,4 +542,68 @@ fn operation_sequence_matches_model_on_columnar_local() {
     let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::default());
     let store: Arc<dyn ObjectStore> = Arc::new(DurableLocalFileSystem::open(dir.path()).unwrap());
     run_generated_sequences(meta, store);
+}
+
+/// 本机 MinIO 上经产品后端工厂（含 FencedObjectStore）构造的 S3 对象存储，前缀
+/// 按用例唯一。被显式运行但缺少环境变量时直接失败，不静默跳过。
+fn minio_store(tag: &str) -> Arc<dyn ObjectStore> {
+    let var = |name: &str| {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set for the ignored S3 tests"))
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let storage = ferrolap_common::StorageConfig {
+        backend: ferrolap_common::StorageBackend::S3,
+        s3: Some(ferrolap_common::StorageS3Config {
+            endpoint: var("FERROLAP_TEST_S3_ENDPOINT"),
+            bucket: var("FERROLAP_TEST_S3_BUCKET"),
+            prefix: format!("columnar-{tag}-{}-{nanos}", std::process::id()),
+            region: "us-east-1".to_owned(),
+            allow_http: false,
+        }),
+        ..Default::default()
+    };
+    ferrolap_storage_api::build_object_store(&storage).unwrap()
+}
+
+/// 删除用例前缀下的全部对象。
+async fn purge(store: &dyn ObjectStore) {
+    let paths: Vec<_> = store
+        .list(None)
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await
+        .unwrap();
+    for path in paths {
+        store.delete(&path).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要本机 MinIO：FERROLAP_TEST_S3_ENDPOINT / _BUCKET 与 AWS 凭据环境变量"]
+async fn s3_duplicate_suite_on_columnar_minio() {
+    let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::default());
+    let store = minio_store("suite");
+    run_deterministic(Arc::clone(&meta), Arc::clone(&store)).await;
+    purge(store.as_ref()).await;
+    let gate = CountingMeta::new();
+    let store = minio_store("concurrent");
+    run_concurrent_with_cas_retries(gate, Arc::clone(&store)).await;
+    purge(store.as_ref()).await;
+}
+
+#[test]
+#[ignore = "需要本机 MinIO：FERROLAP_TEST_S3_ENDPOINT / _BUCKET 与 AWS 凭据环境变量"]
+fn s3_operation_sequence_matches_model_on_columnar_minio() {
+    let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::default());
+    let store = minio_store("seq");
+    run_generated_sequences(meta, Arc::clone(&store));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(purge(store.as_ref()));
 }

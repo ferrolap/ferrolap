@@ -863,7 +863,7 @@ load_error_log_retention = "3d"  # 错误日志保留时间，与 label 保留�
 
 [storage]
 data_dir = "./data"
-backend = "memory"             # 当前阶段默认 memory，见 #18；local 须显式选择。s3 启动即拒绝（文案：s3 backend unsupported in current phase）
+backend = "memory"             # 当前阶段默认 memory，见 #18；local、s3 须显式选择。s3 另需 [storage.s3] 段与 AWS_* 凭据环境变量（存储设计 §4.2）
 # root = "s3://bucket/prefix"  # 阶段 1（共享数据，多节点部署必需）
 format = "columnar"            # 默认列存；row 在阶段 1，hybrid 在阶段 2 且须显式声明
 # 本阶段不开放下面两项用户配置，默认值在内部 ColumnarWriteOptions 中：
@@ -985,7 +985,7 @@ dir = "./log"
 
 - 协议监听由 Server 持有，跑在独立于调用方的专用运行时上（与引擎后台任务相同，不是阶段 3 弹性）。同步 `Server::close()` 必须作为显式步骤加入关闭流程，不能留给 Drop。第一步发出停止接受的信号，并 join 该运行时（取消在途连接、等待连接任务与协议侧 `close_session` 退出），然后再取消剩余会话并对每个会话调用 `close_session`（幂等，同 M5 Q12）、关闭引擎（取消并 join 全部后台任务：begin、publish、cleanup、GC、Manifest 合并、快照过期）、调用对象存储的 `close()` 完成 flush 或 fsync、关闭 MetaStore 栅栏、最后释放 LOCK。`close()` 必须幂等。#51 的 Drop 路径只是兜底：只发停止信号，不 join，不释放 LOCK，不做阻塞 I/O，也不产生新写入。同步汇合落地后，`ferrolapd` 入口目前仍只做组装；此后若把长期监听接到其关闭路径，必须经 `Server::listen` 登记并由同步 `Server::close()` 汇合。须有回归：附接监听且存在在途语句时，同步 `close` 在调用方 current-thread runtime 上也能结束，且 LOCK 释放后对象存储不再出现新文件。禁止在监听专用线程上调用同步 `close`。
 - 列存写入参数本阶段不开放用户配置。放进内部的 `ColumnarWriteOptions` 结构体，带默认值，测试通过 builder 注入，不新增 `[storage]` 配置项。实际使用的值记录在段 footer 里；读取端只依赖文件里记录的值。
-- `backend=s3` 启动失败，进程以非零码退出，报错信息为「s3 backend unsupported in current phase」（DEP-06 Unsupported）。未知的 backend 值返回 `InvalidArgument`。以前会静默回退到 memory，见[已知差异](../reference/compatibility-differences.md)。
+- `backend=s3` 启动失败，进程以非零码退出，报错信息为「s3 backend unsupported in current phase」（DEP-06 Unsupported）。未知的 backend 值返回 `InvalidArgument`。以前会静默回退到 memory，见[已知差异](../reference/compatibility-differences.md)。M4-04 起本条由存储设计 r3.24 §4.2 / §4.4 取代：`backend=s3` 按 `[storage.s3]` 接入，缺配置段或凭据、`https` endpoint、条件写探测不符时仍以非零码退出。
 - 注入对象存储的测试一律使用生产列存格式。旧的「注入对象存储但仍走 memory 表格式」入口已删除，`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
 - 默认后端：文档中标注为「当前阶段默认 memory，见 #18」，保留对象存储优先的原则。
 

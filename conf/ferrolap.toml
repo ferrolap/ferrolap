@@ -49,6 +49,15 @@ non_query_memory_limit = "40%"
 meta_batch_max_ops = 1024
 files_allowed_dirs = []
 
+# backend = "s3" 时必填（阶段 0 只支持 http，仅 MinIO 冒烟）。凭据只从环境变量
+# AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY 读取，不写进配置文件。
+# [storage.s3]
+# endpoint = "http://127.0.0.1:9000"   # 回环地址可直接用 http；其它地址须 allow_http = true
+# bucket = "ferrolap"
+# prefix = ""
+# region = "us-east-1"
+# allow_http = false
+
 [storage.compaction]
 enabled = false
 manifest_merge = true

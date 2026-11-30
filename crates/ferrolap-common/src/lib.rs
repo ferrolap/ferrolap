@@ -12,8 +12,8 @@ mod id;
 pub use config::{
     AuthConfig, AuthUser, COMMIT_MAX_RETRIES_LIMIT, Config, DEFAULT_COMMIT_MAX_RETRIES, HttpConfig,
     IMPLICIT_ROOT_USER, MysqlConfig, PostgresConfig, QueryConfig, ServerConfig, StorageBackend,
-    StorageCacheConfig, StorageCompactionConfig, StorageConfig, effective_auth_users,
-    is_loopback_host, listen_ip, parse_duration, parse_size,
+    StorageCacheConfig, StorageCompactionConfig, StorageConfig, StorageS3Config,
+    effective_auth_users, is_loopback_host, listen_ip, parse_duration, parse_size,
 };
 pub use error::{AlreadyExistsTarget, Error, ErrorKind, Result};
 pub use id::{

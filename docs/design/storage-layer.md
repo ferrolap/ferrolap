@@ -679,7 +679,7 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 | --- | --- | --- | --- |
 | `local` | `DurableLocalFileSystem`：包装 `object_store::local::LocalFileSystem`（§4.3） | 已实现 | root = `<data_dir>/storage`（v3 §5.6）。对象存储优先的目标后端，须在配置中显式选择 |
 | `memory` | `object_store::memory::InMemory` | 当前阶段默认，见 #18 | 省略 `storage.backend` 时使用；对象随进程消失。`Engine::open()` 也走 memory 路径 |
-| `s3` | 自研最小 S3 客户端（`ferrolap-storage-api::s3`），实现 object_store 0.13.x `ObjectStore` trait，不启用 object_store `aws` 特性（r3.24） | 仅 MinIO 冒烟（Q3） | 阶段 0 只支持 http，endpoint 须为回环地址或显式 `allow_http = true`；`https` 返回 Unsupported 并拒绝启动。凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量读取，不得进入配置文件和日志。配置段 `[storage.s3]`：`endpoint`、`bucket`、`prefix`、`region`（默认 `us-east-1`）、`allow_http`（默认 false），`deny_unknown_fields`（未知键报错）。path-style 寻址，SigV4 签名。S3 不产生 `#<n>` 暂存。落地前仍以 `s3 backend unsupported in current phase`（DEP-06 Unsupported）拒绝启动、非零退出 |
+| `s3` | 自研最小 S3 客户端（`ferrolap-storage-api::s3`），实现 object_store 0.13.x `ObjectStore` trait，不启用 object_store `aws` 特性（r3.24） | 仅 MinIO 冒烟（Q3） | 阶段 0 只支持 http，endpoint 须为回环地址或显式 `allow_http = true`；`https` 返回 Unsupported 并拒绝启动。凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量读取，不得进入配置文件和日志。配置段 `[storage.s3]`：`endpoint`、`bucket`、`prefix`、`region`（默认 `us-east-1`）、`allow_http`（默认 false），`deny_unknown_fields`（未知键报错）。path-style 寻址，SigV4 签名。S3 不产生 `#<n>` 暂存。启动时做条件写探测（§4.4），不符即拒绝启动、非零退出（M4-04 已落地） |
 
 ### 4.3 `LocalFileSystem` 的实际行为（object_store 0.13.2 `src/local.rs`，已核实）
 
@@ -1259,7 +1259,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 - `memory`（默认）：只有元数据（redb）跨重启保留，对象随进程消失，重启后已有表的数据不可读。
 - `local`：对象写入 `<data_dir>/storage`（`DurableLocalFileSystem`），数据跨重启保留。
-- `s3`：启动失败，进程以非零码退出，报错信息为「s3 backend unsupported in current phase」（此前会静默回退到 memory，见已知差异文档）。
+- `s3`：对象写入 `[storage.s3]` 指定的桶与前缀，数据跨重启保留。缺配置段或凭据环境变量、`https` endpoint、条件写探测不符时启动失败，进程以非零码退出（M4-04 之前以「s3 backend unsupported in current phase」拒绝启动，更早会静默回退到 memory，见已知差异文档）。
 
 `/metrics` 是 `ferrolap-http` 路由挂载后才有的能力；当前 `ferrolapd` 入口只做组装，不启动 HTTP 服务。
 
