@@ -552,10 +552,7 @@ fn assemble_persistent(
         None => {
             let binding = build_object_store_binding_for(MetaStoreKind::Durable, &loaded.storage)?;
             // S3：条件写探测不通过即拒绝启动（存储设计 §4.4）。
-            let store = Arc::clone(&binding.store);
-            block_on_startup("backend probe", async {
-                probe_backend(&loaded.storage, store.as_ref()).await
-            })?;
+            block_on_startup("backend probe", probe_backend(&loaded.storage))?;
             binding
         }
     };

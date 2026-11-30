@@ -251,8 +251,21 @@ async fn data_dir_server_persists_columnar_tables_across_restart() {
     assert_eq!(ids(&server, "Events").await, [1, 2, 3, 10, 11, 12]);
 }
 
-/// 本机 MinIO 的 `[storage]` 追加段：`backend = "s3"` 与 `[storage.s3]`，前缀按用例
-/// 唯一。被显式运行（`--ignored`）但缺少环境变量时直接失败，不静默跳过。
+/// 用例前缀用的随机数：标准库 `RandomState` 每次以随机种子构造，免新增依赖。
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    );
+    hasher.finish()
+}
+
+/// 本机 MinIO 的 `[storage]` 追加段：`backend = "s3"` 与 `[storage.s3]`，前缀随机。
+/// 被显式运行（`--ignored`）但缺少环境变量时直接失败，不静默跳过。
 fn minio_storage(tag: &str) -> (String, ferrolap_common::StorageConfig) {
     let var = |name: &str| {
         std::env::var(name)
@@ -262,11 +275,7 @@ fn minio_storage(tag: &str) -> (String, ferrolap_common::StorageConfig) {
     let bucket = var("FERROLAP_TEST_S3_BUCKET");
     var("AWS_ACCESS_KEY_ID");
     var("AWS_SECRET_ACCESS_KEY");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let prefix = format!("ferrolapd-{tag}-{}-{nanos}", std::process::id());
+    let prefix = format!("ferrolapd-{tag}-{:016x}{:016x}", random_u64(), random_u64());
     let extra = format!(
         "backend = \"s3\"\n[storage.s3]\nendpoint = \"{endpoint}\"\nbucket = \"{bucket}\"\nprefix = \"{prefix}\"\n"
     );
@@ -284,16 +293,48 @@ fn minio_storage(tag: &str) -> (String, ferrolap_common::StorageConfig) {
     (extra, storage)
 }
 
-/// 删除用例前缀下的全部对象。
-async fn purge(store: &dyn ObjectStore) {
-    let paths: Vec<_> = store
+/// 尽力删除前缀下的全部对象：单个删除失败不中断，列举失败直接返回。
+async fn purge_best_effort(store: Arc<dyn ObjectStore>) {
+    let Ok(paths) = store
         .list(None)
         .map_ok(|meta| meta.location)
-        .try_collect()
+        .try_collect::<Vec<_>>()
         .await
-        .unwrap();
+    else {
+        return;
+    };
     for path in paths {
-        store.delete(&path).await.unwrap();
+        let _ = store.delete(&path).await;
+    }
+}
+
+/// 用例前缀守卫：Drop 时（含断言失败的 panic 展开）在独立线程上尽力清理前缀，
+/// 不掩盖原始失败。成功路径调用 [`PrefixGuard::purge`] 并确认前缀已空。
+struct PrefixGuard(Arc<dyn ObjectStore>);
+
+impl PrefixGuard {
+    async fn purge(&self) {
+        purge_best_effort(Arc::clone(&self.0)).await;
+        let left = object_paths(self.0.as_ref()).await;
+        assert!(
+            left.is_empty(),
+            "objects left under the test prefix: {left:?}"
+        );
+    }
+}
+
+impl Drop for PrefixGuard {
+    fn drop(&mut self) {
+        let store = Arc::clone(&self.0);
+        let _ = std::thread::spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                runtime.block_on(purge_best_effort(store));
+            }
+        })
+        .join();
     }
 }
 
@@ -306,6 +347,7 @@ async fn s3_server_persists_columnar_tables_across_restart() {
     let dir = ScratchDir::new("s3-restart");
     let (extra, storage) = minio_storage("restart");
     let objects = ferrolap_storage_api::build_object_store(&storage).unwrap();
+    let guard = PrefixGuard(Arc::clone(&objects));
     let config = dir.config(&extra);
     let server = start(&config);
     assert!(server.reads_parquet_directly());
@@ -345,22 +387,233 @@ async fn s3_server_persists_columnar_tables_across_restart() {
     assert_eq!(sql(&server, "SHOW CREATE TABLE Events").await, show_events);
     sql(&server, "INSERT INTO Events VALUES (12, 'e')").await;
     assert_eq!(ids(&server, "Events").await, [1, 2, 3, 10, 11, 12]);
-    // 按 M4 Q7 顺序关闭：close 返回时 LOCK 已释放，此后该前缀下不再出现新对象。
     server.close();
     assert!(server.is_closed());
-    let sealed = object_paths(objects.as_ref()).await;
     drop(server);
+    let stored = object_paths(objects.as_ref()).await;
+    assert!(
+        stored.iter().all(|p| !p.starts_with("_ferrolap/probe/")),
+        "the startup probe object must be deleted: {stored:?}"
+    );
+    guard.purge().await;
+}
+
+/// 包在 S3 对象存储外的闸门：挡住下一个匹配的数据段 put，直到测试放行；封账后
+/// 完成的 put 记为迟到写入。
+struct HoldingStore {
+    inner: Arc<dyn ObjectStore>,
+    hold: Mutex<
+        Option<(
+            std::sync::mpsc::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    sealed: AtomicBool,
+    late: Mutex<Vec<String>>,
+}
+
+impl HoldingStore {
+    fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            hold: Mutex::new(None),
+            sealed: AtomicBool::new(false),
+            late: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn arm(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.hold.lock().unwrap() = Some((reached_tx, release_rx));
+        (reached_rx, release_tx)
+    }
+
+    fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
+    }
+
+    fn late(&self) -> Vec<String> {
+        self.late.lock().unwrap().clone()
+    }
+}
+
+impl fmt::Debug for HoldingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HoldingStore({})", self.inner)
+    }
+}
+
+impl fmt::Display for HoldingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HoldingStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for HoldingStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let held = if location.as_ref().ends_with(".parquet") {
+            self.hold.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some((reached, release)) = held {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
+        let result = self.inner.put_opts(location, payload, opts).await;
+        if result.is_ok() && self.sealed.load(Ordering::SeqCst) {
+            self.late.lock().unwrap().push(location.to_string());
+        }
+        result
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        if self.sealed.load(Ordering::SeqCst) {
+            self.late.lock().unwrap().push(location.to_string());
+        }
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        if self.sealed.load(Ordering::SeqCst) {
+            self.late.lock().unwrap().push(to.to_string());
+        }
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// M4-04 / M4 Q7：S3 上有在途数据段写入时，`close()` 等它完成才返回，期间 LOCK
+/// 一直被持有；返回即已释放 LOCK，此后该前缀下不再出现新对象，关闭后的写入被拒。
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "需要本机 MinIO：FERROLAP_TEST_S3_ENDPOINT / _BUCKET 与 AWS 凭据环境变量"]
+async fn s3_close_holds_lock_until_in_flight_put_finishes() {
+    const WAIT: Duration = Duration::from_secs(60);
+    let dir = ScratchDir::new("s3-close");
+    let (extra, storage) = minio_storage("close");
+    let objects = ferrolap_storage_api::build_object_store(&storage).unwrap();
+    let guard = PrefixGuard(Arc::clone(&objects));
+    let config = dir.config(&extra);
+    let holding = Arc::new(HoldingStore::new(Arc::clone(&objects)));
+    let server = ferrolap_server::run_with_objects(&config, holding.clone()).unwrap();
+    sql(
+        &server,
+        "CREATE TABLE T (Id BIGINT NOT NULL) DUPLICATE KEY (Id) DISTRIBUTED BY HASH (Id) BUCKETS 1",
+    )
+    .await;
+
+    let (reached, release) = holding.arm();
+    let writer = Arc::clone(&server);
+    let insert = tokio::spawn(async move { exec(&writer, "INSERT INTO T VALUES (1)").await });
+    tokio::task::spawn_blocking(move || reached.recv_timeout(WAIT))
+        .await
+        .unwrap()
+        .expect("the INSERT reached the S3 segment put");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let closing = Arc::clone(&server);
+    let sealing = Arc::clone(&holding);
+    let closer = std::thread::spawn(move || {
+        closing.close();
+        // close 返回时 LOCK 已释放：立刻封账。
+        sealing.seal();
+        done_tx.send(()).unwrap();
+    });
+    assert!(
+        matches!(
+            done_rx.recv_timeout(Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "close returned before the admitted S3 put was released"
+    );
+    let err = ferrolap_server::run_with(Some(&config)).unwrap_err();
+    assert_eq!(
+        err.kind(),
+        &ErrorKind::Conflict,
+        "LOCK must stay held until close finishes: {err}"
+    );
+
+    let _ = release.send(());
+    tokio::task::spawn_blocking(move || done_rx.recv_timeout(WAIT))
+        .await
+        .unwrap()
+        .expect("close finished after the S3 put was released");
+    closer.join().unwrap();
+    assert!(server.is_closed());
+    let _ = insert.await.unwrap();
+    assert!(
+        exec(&server, "INSERT INTO T VALUES (2)").await.is_err(),
+        "writes after close must be refused"
+    );
+
+    let sealed = object_paths(objects.as_ref()).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        holding.late(),
+        Vec::<String>::new(),
+        "object puts after LOCK release"
+    );
     assert_eq!(
         object_paths(objects.as_ref()).await,
         sealed,
-        "object store grew after LOCK release"
+        "the S3 prefix grew after LOCK release"
     );
-    // LOCK 已释放：同一 data_dir 可再次打开。
-    let server = start(&config);
-    server.close();
     drop(server);
-    purge(objects.as_ref()).await;
+
+    // LOCK 已释放：同一 data_dir 可立即再次打开（走产品工厂与启动探测）。
+    let next = start(&config);
+    next.close();
+    drop(next);
+    guard.purge().await;
 }
 
 /// 默认值不变：不写 `backend` 时对象存储仍是 memory（不建 `data_dir/storage`），

@@ -2,12 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ferrolap_common::{Error, Result, StorageBackend, StorageConfig, StorageS3Config};
-use object_store::path::Path;
-use object_store::{
-    ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, memory::InMemory,
-};
+use object_store::{ObjectStore, memory::InMemory};
 
-use crate::s3::{Credentials, S3Settings, S3Store};
+use crate::s3::{Credentials, S3Settings, S3Store, validate_settings};
 use crate::{DurableLocalFileSystem, ObjectStoreBinding, bind_object_store};
 
 /// Whether the metadata store keeps its state in process memory.
@@ -51,79 +48,43 @@ pub fn build_object_store_binding(cfg: &StorageConfig) -> Result<ObjectStoreBind
                 staging: Some(store),
             })
         }
-        StorageBackend::S3 => {
-            let settings = cfg.s3.as_ref().ok_or_else(|| {
-                Error::invalid_argument("storage.backend = \"s3\" requires a [storage.s3] section")
-            })?;
-            let credentials = Credentials::from_env().ok_or_else(|| {
-                Error::invalid_argument(
-                    "storage.backend = \"s3\" requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment",
-                )
-            })?;
-            build_s3_binding(settings, credentials)
-        }
+        StorageBackend::S3 => Ok(bind_object_store(Arc::new(s3_store(cfg)?))),
     }
 }
 
-fn build_s3_binding(
-    settings: &StorageS3Config,
-    credentials: Credentials,
-) -> Result<ObjectStoreBinding> {
-    let store = S3Store::new(
-        &S3Settings {
-            endpoint: settings.endpoint.clone(),
-            bucket: settings.bucket.clone(),
-            prefix: settings.prefix.clone(),
-            region: settings.region.clone(),
-            allow_http: settings.allow_http,
-        },
-        credentials,
-    )?;
-    Ok(bind_object_store(Arc::new(store)))
+/// 按 `[storage.s3]` 与凭据环境变量构造 [`S3Store`]；先校验参数再读凭据，
+/// 使 `https` endpoint 无论凭据是否齐全都返回 Unsupported。
+fn s3_store(cfg: &StorageConfig) -> Result<S3Store> {
+    let settings = s3_settings(cfg.s3.as_ref().ok_or_else(|| {
+        Error::invalid_argument("storage.backend = \"s3\" requires a [storage.s3] section")
+    })?);
+    validate_settings(&settings)?;
+    let credentials = Credentials::from_env().ok_or_else(|| {
+        Error::invalid_argument(
+            "storage.backend = \"s3\" requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment",
+        )
+    })?;
+    S3Store::new(&settings, credentials)
+}
+
+fn s3_settings(section: &StorageS3Config) -> S3Settings {
+    S3Settings {
+        endpoint: section.endpoint.clone(),
+        bucket: section.bucket.clone(),
+        prefix: section.prefix.clone(),
+        region: section.region.clone(),
+        allow_http: section.allow_http,
+    }
 }
 
 /// 启动探测：确认后端满足条件写语义（存储设计 §4.4）。`memory` / `local`
-/// 无需探测；`s3` 见 [`probe_conditional_create`]。
-pub async fn probe_backend(cfg: &StorageConfig, store: &dyn ObjectStore) -> Result<()> {
+/// 无需探测；`s3` 按同一配置构造客户端，见 [`S3Store::probe_conditional_create`]。
+/// 不符时返回 Unsupported，调用方据此拒绝启动。
+pub async fn probe_backend(cfg: &StorageConfig) -> Result<()> {
     match cfg.backend {
         StorageBackend::Memory | StorageBackend::Local => Ok(()),
-        StorageBackend::S3 => probe_conditional_create(store).await,
+        StorageBackend::S3 => s3_store(cfg)?.probe_conditional_create().await,
     }
-}
-
-/// 在 `_ferrolap/probe/<uuidv7>`（相对存储前缀）上探测只创建写：首次 Create 须
-/// 成功，再次 Create 须得到 `AlreadyExists`，随后删除探测对象。不符或请求失败
-/// 都以 Unsupported 返回，调用方据此拒绝启动。
-pub async fn probe_conditional_create(store: &dyn ObjectStore) -> Result<()> {
-    let path = Path::from(format!("_ferrolap/probe/{}", uuid::Uuid::now_v7()));
-    let create = || PutOptions {
-        mode: PutMode::Create,
-        ..Default::default()
-    };
-    let refuse = |detail: String| {
-        Error::unsupported(format!(
-            "object store conditional write probe at {path} failed: {detail}"
-        ))
-    };
-    store
-        .put_opts(&path, PutPayload::from_static(b"probe-1"), create())
-        .await
-        .map_err(|e| refuse(format!("first Create: {e}")))?;
-    // 第二次用不同字节：即使客户端走了结果不明后的回读，也不会把它当成同一次写。
-    let second = store
-        .put_opts(&path, PutPayload::from_static(b"probe-2"), create())
-        .await;
-    let cleanup = store.delete(&path).await;
-    match second {
-        Err(object_store::Error::AlreadyExists { .. }) => {}
-        Ok(_) => {
-            return Err(refuse(
-                "second Create on an existing object succeeded (If-None-Match ignored)".to_owned(),
-            ));
-        }
-        Err(e) => return Err(refuse(format!("second Create: {e}"))),
-    }
-    cleanup.map_err(|e| refuse(format!("deleting the probe object: {e}")))
 }
 
 /// Checks metadata and object-store pairing, then builds the configured object store.
@@ -228,20 +189,24 @@ mod tests {
         assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");
         assert!(err.message().contains("[storage.s3]"), "{err}");
 
-        let creds = || Credentials::new("AKIDTEST", "test-secret-key-not-real");
-        let err = build_s3_binding(&s3_section("https://127.0.0.1:9000", true), creds())
-            .err()
-            .unwrap();
+        // 参数先于凭据校验：https 总是 Unsupported，非回环 http 总是参数错误。
+        let err = validate_settings(&s3_settings(&s3_section("https://127.0.0.1:9000", true)))
+            .unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
-        let err = build_s3_binding(&s3_section("http://10.0.0.5:9000", false), creds())
-            .err()
-            .unwrap();
+        let err = validate_settings(&s3_settings(&s3_section("http://10.0.0.5:9000", false)))
+            .unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");
-        // 构造不发请求；S3 不产生暂存文件。
-        let binding = build_s3_binding(&s3_section("http://127.0.0.1:9", false), creds()).unwrap();
+        // 构造不发请求；S3 不产生暂存文件；凭据不出现在 Debug 输出里。
+        let store = S3Store::new(
+            &s3_settings(&s3_section("http://127.0.0.1:9", false)),
+            Credentials::new("AKIDTEST", "test-secret-key-not-real"),
+        )
+        .unwrap();
+        let binding = bind_object_store(Arc::new(store));
         assert!(binding.staging.is_none());
         let text = format!("{:?}", binding.store);
         assert!(!text.contains("test-secret-key-not-real"), "{text}");
+        assert!(!text.contains("AKIDTEST"), "{text}");
     }
 
     #[test]
@@ -262,96 +227,14 @@ mod tests {
         );
     }
 
-    /// 忽略 `PutMode::Create` 的存储：模拟不支持条件写的端点。
-    #[derive(Debug)]
-    struct IgnoresCreate(InMemory);
-
-    impl std::fmt::Display for IgnoresCreate {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("IgnoresCreate")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for IgnoresCreate {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            _opts: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
-            self.0
-                .put_opts(location, payload, PutOptions::default())
-                .await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-            self.0.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
-            self.0.get_opts(location, options).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-            self.0.delete_stream(locations)
-        }
-
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
-            self.0.list(prefix)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<object_store::ListResult> {
-            self.0.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
-            self.0.copy_opts(from, to, options).await
-        }
-    }
-
     #[tokio::test]
-    async fn conditional_create_probe() {
-        use futures::TryStreamExt;
-
-        let store = InMemory::new();
-        probe_conditional_create(&store).await.unwrap();
-        let left: Vec<_> = store.list(None).try_collect().await.unwrap();
-        assert!(left.is_empty(), "probe object must be deleted: {left:?}");
-
-        let ignoring = IgnoresCreate(InMemory::new());
-        let err = probe_conditional_create(&ignoring).await.unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
-        assert!(err.message().contains("_ferrolap/probe/"), "{err}");
-        let left: Vec<_> = ignoring.list(None).try_collect().await.unwrap();
-        assert!(left.is_empty(), "probe object must be deleted: {left:?}");
-
-        // memory / local 不探测。
-        let cfg = StorageConfig::default();
-        probe_backend(&cfg, &ignoring).await.unwrap();
+    async fn memory_and_local_backends_are_not_probed() {
+        probe_backend(&StorageConfig::default()).await.unwrap();
+        let cfg = StorageConfig {
+            backend: StorageBackend::Local,
+            ..Default::default()
+        };
+        probe_backend(&cfg).await.unwrap();
     }
 
     #[tokio::test]

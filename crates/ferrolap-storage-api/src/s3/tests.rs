@@ -1043,6 +1043,109 @@ async fn create_unknown_outcome_then_412_with_different_bytes_is_already_exists(
     );
 }
 
+// ---------------------------------------------------------------------------
+// 启动探测（存储设计 §4.4）
+// ---------------------------------------------------------------------------
+
+fn methods(fake: &FakeS3) -> Vec<String> {
+    fake.log().into_iter().map(|l| l.method).collect()
+}
+
+fn no_objects(fake: &FakeS3) -> bool {
+    fake.state.lock().unwrap().objects.is_empty()
+}
+
+#[tokio::test]
+async fn probe_requires_200_then_412_and_removes_the_probe_object() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("p");
+    store.probe_conditional_create().await.unwrap();
+    assert_eq!(methods(&fake), ["PUT", "PUT", "DELETE"]);
+    assert!(no_objects(&fake), "the probe object must be deleted");
+}
+
+#[tokio::test]
+async fn probe_refuses_a_first_create_that_is_not_200() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("p");
+    fake.inject(
+        "PUT",
+        "p/_ferrolap/probe/",
+        Fault::Custom(201, vec![("etag", "\"x\"".to_owned())], ""),
+    );
+    let err = store.probe_conditional_create().await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+    assert!(err.message().contains("_ferrolap/probe/"), "{err}");
+    assert!(
+        err.message()
+            .contains("first Create returned HTTP 201 (expected 200)"),
+        "{err}"
+    );
+    // 首次不符后不再发第二次 Create，只按字节确认归属（这里对象不存在）。
+    assert_eq!(methods(&fake), ["PUT", "GET"]);
+    assert!(no_objects(&fake));
+}
+
+#[tokio::test]
+async fn probe_refuses_412_after_a_lost_first_response_and_cleans_up() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("p");
+    // 首次 PUT 已落盘但响应丢失；重试得到 412。put_opts 会回读并当成成功，
+    // 探测则严格要求 200，拒绝并删除本次写入的对象。
+    fake.inject("PUT", "p/_ferrolap/probe/", Fault::DropAfter);
+    let err = store.probe_conditional_create().await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+    assert!(
+        err.message()
+            .contains("first Create returned HTTP 412 after an unknown-outcome attempt"),
+        "{err}"
+    );
+    assert!(err.message().contains("probe object removed"), "{err}");
+    assert_eq!(methods(&fake), ["PUT", "PUT", "GET", "DELETE"]);
+    assert!(no_objects(&fake), "the probe object must be deleted");
+}
+
+#[tokio::test]
+async fn probe_refuses_an_endpoint_that_ignores_if_none_match() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("p");
+    for _ in 0..2 {
+        fake.inject(
+            "PUT",
+            "p/_ferrolap/probe/",
+            Fault::Custom(200, vec![("etag", "\"x\"".to_owned())], ""),
+        );
+    }
+    let err = store.probe_conditional_create().await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+    assert!(
+        err.message()
+            .contains("second Create on an existing object returned HTTP 200"),
+        "{err}"
+    );
+    assert_eq!(methods(&fake), ["PUT", "PUT", "DELETE"]);
+}
+
+#[tokio::test]
+async fn probe_errors_do_not_echo_server_text() {
+    let fake = FakeS3::start().await;
+    let store = fake.store("p");
+    fake.inject(
+        "PUT",
+        "p/_ferrolap/probe/",
+        Fault::Custom(
+            403,
+            Vec::new(),
+            "<Error><Code>AccessDenied</Code><Message>leak-me</Message></Error>",
+        ),
+    );
+    let err = store.probe_conditional_create().await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+    assert!(err.message().contains("HTTP 403"), "{err}");
+    assert!(!err.message().contains("leak-me"), "{err}");
+    assert!(!err.message().contains(SECRET), "{err}");
+}
+
 #[tokio::test]
 async fn create_retries_409_and_timeouts_but_overwrite_does_not_retry_409() {
     let fake = FakeS3::start().await;

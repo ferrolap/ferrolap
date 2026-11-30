@@ -1,6 +1,7 @@
 use std::fs;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_ferrolapd")
@@ -237,8 +238,11 @@ fn startup_applies_configured_query_limits() {
     );
 }
 
+const PLACEHOLDER_KEY_ID: &str = "AKIDPLACEHOLDER7Q2Z";
+const PLACEHOLDER_SECRET: &str = "placeholder-secret-5f3c9e";
+
 /// 以 `backend = "s3"` 启动 ferrolapd；`s3_section` 为空时不写 `[storage.s3]`。
-/// 凭据用占位值，不连接真实服务。
+/// 凭据用占位值，不连接真实服务；断言两个占位凭据都不出现在 stdout / stderr。
 fn run_s3(tag: &str, s3_section: &str, credentials: bool) -> (Option<i32>, String) {
     let dir = scratch(tag);
     let path = dir.0.join("s3.toml");
@@ -253,50 +257,77 @@ fn run_s3(tag: &str, s3_section: &str, credentials: bool) -> (Option<i32>, Strin
     command.current_dir(&dir.0).arg("--config").arg(&path);
     if credentials {
         command
-            .env("AWS_ACCESS_KEY_ID", "placeholder-id")
-            .env("AWS_SECRET_ACCESS_KEY", "placeholder-secret");
+            .env("AWS_ACCESS_KEY_ID", PLACEHOLDER_KEY_ID)
+            .env("AWS_SECRET_ACCESS_KEY", PLACEHOLDER_SECRET);
     } else {
         command
             .env_remove("AWS_ACCESS_KEY_ID")
             .env_remove("AWS_SECRET_ACCESS_KEY");
     }
     let output = command.output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(!stderr.contains("placeholder-secret"), "{stderr}");
+    for text in [&stdout, &stderr] {
+        assert!(!text.contains(PLACEHOLDER_KEY_ID), "{text}");
+        assert!(!text.contains(PLACEHOLDER_SECRET), "{text}");
+    }
     (output.status.code(), stderr)
 }
 
+/// 一次收到的 HTTP 请求：方法、路径与 `If-None-Match` 头。
+type SeenRequest = (String, String, Option<String>);
+
 /// 对任何请求都回 200 的 HTTP 服务：不支持只创建写（第二次 Create 也成功）。
-fn always_ok_server() -> String {
+/// 返回 endpoint 与收到的请求记录。
+fn always_ok_server() -> (String, Arc<Mutex<Vec<SeenRequest>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
+            let log = Arc::clone(&log);
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut writer = stream;
                 loop {
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let target = parts.next().unwrap_or("").to_owned();
                     let mut length = 0usize;
+                    let mut if_none_match = None;
                     let mut line = String::new();
                     loop {
                         line.clear();
                         if reader.read_line(&mut line).unwrap_or(0) == 0 {
                             return;
                         }
-                        let header = line.trim_end().to_ascii_lowercase();
+                        let header = line.trim_end();
                         if header.is_empty() {
                             break;
                         }
-                        if let Some(value) = header.strip_prefix("content-length:") {
-                            length = value.trim().parse().unwrap_or(0);
+                        let Some((name, value)) = header.split_once(':') else {
+                            continue;
+                        };
+                        let name = name.trim().to_ascii_lowercase();
+                        let value = value.trim();
+                        if name == "content-length" {
+                            length = value.parse().unwrap_or(0);
+                        } else if name == "if-none-match" {
+                            if_none_match = Some(value.to_owned());
                         }
                     }
                     let mut body = vec![0u8; length];
                     if reader.read_exact(&mut body).is_err() {
                         return;
                     }
+                    log.lock().unwrap().push((method, target, if_none_match));
                     let reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"probe\"\r\n\r\n";
                     if writer.write_all(reply.as_bytes()).is_err() {
                         return;
@@ -305,7 +336,7 @@ fn always_ok_server() -> String {
             });
         }
     });
-    endpoint
+    (endpoint, seen)
 }
 
 #[test]
@@ -314,42 +345,162 @@ fn s3_backend_requires_its_section_and_credentials() {
     let (code, stderr) = run_s3("s3-no-section", "", true);
     assert_eq!(code, Some(1));
     assert!(
-        stderr.contains("requires a [storage.s3] section"),
+        stderr.contains("invalid argument") && stderr.contains("requires a [storage.s3] section"),
         "{stderr}"
     );
     let section = "[storage.s3]\nendpoint = \"http://127.0.0.1:9\"\nbucket = \"ferrolap-test\"\n";
     let (code, stderr) = run_s3("s3-no-credentials", section, false);
     assert_eq!(code, Some(1));
-    assert!(stderr.contains("AWS_ACCESS_KEY_ID"), "{stderr}");
+    assert!(
+        stderr.contains("requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn s3_section_rejects_unknown_keys_without_echoing_them() {
+    // `deny_unknown_fields`：配置里误写的凭据键被拒绝，值不回显到 stderr。
     let (code, stderr) = run_s3(
         "s3-unknown-key",
-        "[storage.s3]\nendpoint = \"http://127.0.0.1:9\"\nbucket = \"ferrolap-test\"\nsecret = \"x\"\n",
+        "[storage.s3]\nendpoint = \"http://127.0.0.1:9\"\nbucket = \"ferrolap-test\"\nsecret_access_key = \"config-secret-value-81d2\"\n",
         true,
     );
     assert_eq!(code, Some(1));
-    assert!(stderr.contains("secret"), "{stderr}");
+    assert!(
+        stderr.contains("unknown field `secret_access_key`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("config-secret-value-81d2"), "{stderr}");
 }
 
 #[test]
 fn s3_backend_refuses_https_with_nonzero_exit() {
-    // 阶段 0 只支持 http：https endpoint 返回 Unsupported，拒绝启动。
+    // 阶段 0 只支持 http：https endpoint 返回 Unsupported，拒绝启动；与凭据是否齐全无关。
     let section = "[storage.s3]\nendpoint = \"https://127.0.0.1:9\"\nbucket = \"ferrolap-test\"\n";
-    let (code, stderr) = run_s3("s3-https", section, true);
-    assert_eq!(code, Some(1));
-    assert!(stderr.contains("unsupported"), "{stderr}");
-    assert!(stderr.contains("https"), "{stderr}");
+    for credentials in [true, false] {
+        let (code, stderr) = run_s3("s3-https", section, credentials);
+        assert_eq!(code, Some(1));
+        assert!(
+            stderr.contains("unsupported: storage.s3.endpoint: https is not supported"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
 fn s3_backend_refuses_startup_when_the_conditional_write_probe_fails() {
-    // 存储设计 §4.4：后端不支持只创建写（第二次 Create 也成功）时拒绝启动。
-    let endpoint = always_ok_server();
+    // 存储设计 §4.4：后端不支持只创建写（第二次 Create 也成功）时拒绝启动，
+    // 并删除探测对象。
+    let (endpoint, seen) = always_ok_server();
     let section = format!("[storage.s3]\nendpoint = \"{endpoint}\"\nbucket = \"ferrolap-test\"\n");
     let (code, stderr) = run_s3("s3-probe", &section, true);
     assert_eq!(code, Some(1));
-    assert!(stderr.contains("unsupported"), "{stderr}");
-    assert!(stderr.contains("conditional write probe"), "{stderr}");
+    assert!(
+        stderr.contains("unsupported: object store conditional write probe at _ferrolap/probe/"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("second Create on an existing object returned HTTP 200"),
+        "{stderr}"
+    );
+    let seen = seen.lock().unwrap().clone();
+    let methods: Vec<&str> = seen.iter().map(|(m, _, _)| m.as_str()).collect();
+    assert_eq!(methods, ["PUT", "PUT", "DELETE"], "{seen:?}");
+    let key = &seen[0].1;
+    assert!(
+        key.starts_with("/ferrolap-test/_ferrolap/probe/"),
+        "{seen:?}"
+    );
+    assert!(seen.iter().all(|(_, k, _)| k == key), "{seen:?}");
+    assert_eq!(seen[0].2.as_deref(), Some("*"));
+    assert_eq!(seen[1].2.as_deref(), Some("*"));
 }
+
+/// 本机 MinIO：真实 `ferrolapd` 进程经工厂与启动探测成功启动并关闭（退出码 0），
+/// 前缀下不留探测对象。被显式运行但缺环境变量时直接失败。
+#[test]
+#[ignore = "需要本机 MinIO：FERROLAP_TEST_S3_ENDPOINT / _BUCKET 与 AWS 凭据环境变量"]
+fn s3_ferrolapd_starts_and_closes_on_minio() {
+    let var = |name: &str| {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set for the ignored S3 tests"))
+    };
+    let endpoint = var("FERROLAP_TEST_S3_ENDPOINT");
+    let bucket = var("FERROLAP_TEST_S3_BUCKET");
+    var("AWS_ACCESS_KEY_ID");
+    var("AWS_SECRET_ACCESS_KEY");
+    let prefix = format!("ferrolapd-startup-{}-{}", std::process::id(), {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(NEXT_PREFIX.fetch_add(1, Ordering::Relaxed));
+        format!("{:016x}", hasher.finish())
+    });
+    let dir = scratch("s3-minio-start");
+    let path = dir.0.join("s3.toml");
+    fs::write(
+        &path,
+        format!(
+            "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"data\"\nbackend = \"s3\"\n[storage.s3]\nendpoint = \"{endpoint}\"\nbucket = \"{bucket}\"\nprefix = \"{prefix}\"\n"
+        ),
+    )
+    .unwrap();
+    let output = Command::new(bin())
+        .current_dir(&dir.0)
+        .arg("--config")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        dir.0.join("data").join("LOCK").exists(),
+        "LOCK file is created"
+    );
+    assert!(
+        !dir.0.join("data").join("storage").exists(),
+        "s3 writes no local objects"
+    );
+
+    let storage = ferrolap_common::StorageConfig {
+        backend: ferrolap_common::StorageBackend::S3,
+        s3: Some(ferrolap_common::StorageS3Config {
+            endpoint,
+            bucket,
+            prefix,
+            region: "us-east-1".to_owned(),
+            allow_http: false,
+        }),
+        ..Default::default()
+    };
+    let store = ferrolap_storage_api::build_object_store(&storage).unwrap();
+    let left: Vec<String> = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use futures::TryStreamExt;
+            let paths: Vec<String> = store
+                .list(None)
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect()
+                .await
+                .unwrap();
+            for path in &paths {
+                let _ = object_store::ObjectStoreExt::delete(
+                    store.as_ref(),
+                    &object_store::path::Path::from(path.as_str()),
+                )
+                .await;
+            }
+            paths
+        });
+    assert!(
+        left.is_empty(),
+        "the startup probe must leave no objects: {left:?}"
+    );
+}
+
+static NEXT_PREFIX: AtomicU64 = AtomicU64::new(0);
 
 #[test]
 fn unknown_backend_refuses_startup_as_invalid_argument() {

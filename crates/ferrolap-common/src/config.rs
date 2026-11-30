@@ -525,6 +525,22 @@ impl Default for StorageConfig {
     }
 }
 
+/// 配置解析错误只给错误说明与位置（行、列），不回显出错的原文行：配置里
+/// 误写的凭据或口令（例如 `[storage.s3]` 下的未知键）不应进入日志与 stderr。
+fn parse_error(text: &str, err: &toml::de::Error) -> Error {
+    let position = err.span().map(|span| {
+        let before = text.get(..span.start).unwrap_or(text);
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        format!(" (line {line}, column {column})")
+    });
+    Error::invalid_argument(format!(
+        "parse config: {}{}",
+        err.message().trim_end(),
+        position.unwrap_or_default()
+    ))
+}
+
 impl Config {
     /// Parse TOML and apply field defaults. Call [`Self::validate`] for startup checks.
     ///
@@ -532,8 +548,7 @@ impl Config {
     /// 40 hex digits, no `*`; MVP §6.2). Invalid values are kept as written so
     /// [`Self::validate`] rejects them with the account name.
     pub fn load_str(text: &str) -> Result<Self> {
-        let mut config: Self = toml::from_str(text)
-            .map_err(|err| Error::invalid_argument(format!("parse config: {err}")))?;
+        let mut config: Self = toml::from_str(text).map_err(|err| parse_error(text, &err))?;
         for user in &mut config.auth.users {
             if let Some(normal) = user.normalized_password_sha1() {
                 user.password_sha1 = normal;
@@ -1266,5 +1281,18 @@ mod tests {
         let err = cfg.validate().unwrap_err();
         assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
         assert!(err.message().contains("target_file_size"));
+    }
+
+    #[test]
+    fn parse_errors_do_not_echo_the_offending_line() {
+        let text = "[storage]\nbackend = \"s3\"\n[storage.s3]\nendpoint = \"http://127.0.0.1:9000\"\nbucket = \"ferrolap\"\nsecret_access_key = \"unique-credential-value\"\n";
+        let err = Config::load_str(text).unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument, "{err}");
+        assert!(
+            err.message().contains("unknown field `secret_access_key`"),
+            "{err}"
+        );
+        assert!(err.message().contains("(line 6, column 1)"), "{err}");
+        assert!(!err.message().contains("unique-credential-value"), "{err}");
     }
 }
