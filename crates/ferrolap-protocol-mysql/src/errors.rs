@@ -25,6 +25,10 @@ pub fn map_error_kind(kind: &ErrorKind) -> MysqlMappedError {
             errno: 1210,
             sqlstate: "HY000",
         },
+        ErrorKind::NoDatabaseSelected => MysqlMappedError {
+            errno: 1046,
+            sqlstate: "3D000",
+        },
         ErrorKind::DatabaseNotFound => MysqlMappedError {
             errno: 1049,
             sqlstate: "42000",

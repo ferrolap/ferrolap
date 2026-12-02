@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 mod catalog;
+pub use catalog::table_schema;
 mod float_cmp;
 mod identifiers;
 mod insert;

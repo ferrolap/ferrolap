@@ -255,7 +255,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | `arrow` / `parquet` | **59.3.3**（workspace 直依赖；2026-11-26 由 59.3.2 升补丁版，修复 RUSTSEC-2026-0595） | 内存列格式、Parquet 读写 | crates.io 已有 60.x，但必须与 DataFusion 一致，用 59.x |
 | `sqlparser` | **0.62.0** | SQL 解析 | 最新为 0.64.0，同上原因用 0.62 |
 | `object_store` | **0.13.2** | 存储后端抽象（§4.3） | 最新 0.14.2，但 DataFusion 55.3 要求 `^0.13.2` |
-| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `66c6cd05`（基于 `de6178b2` / `a09f66c0`，问候默认 collation 45，`Column` 带 charset / decimals 并写入 ColumnDefinition41，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
+| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `620f3bb3`（基于 `de6178b2` / `a09f66c0`，问候默认 collation 45，`Column` 带 charset / decimals 并写入 ColumnDefinition41，提供 `AsyncMysqlShim::on_list_fields` 和 `ListFieldsWriter` 处理 `COM_FIELD_LIST`，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
 | `tokio` | 1.54.1 | 异步运行时 | |
 | `axum` | 0.8.9 | HTTP | MIT |
 | `redb` | 4.6.0（2026-11-30 由 4.5.0 升级，修复损坏库可能被误开为空库的问题） | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
@@ -677,7 +677,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 
 `COM_QUERY` 多语句在 **P6** 落地，P4 不提前做：在协议层拆开，对 `QueryBackend` 多次 `execute`，按顺序写出多个结果集；不要扩展 `execute` 一次返回多个 `QueryOutput`。核心继续「一次一条」（现有会话层对多语句返回 Unsupported，可保持，由协议层拆分）。中途失败：已成功的结果仍发给客户端，随后跟 ERR，停止后续语句。P6 实现多语句时，握手必须声明 `CLIENT_MULTI_STATEMENTS` 与 `CLIENT_MULTI_RESULTS`。客户端未声明 `MULTI_STATEMENTS` 却发来带分号的多语句：拒绝并报错，不得静默只跑第一条，也不得全部执行。P6 已按上述规则落地；会话层对未经拆分的整段多语句仍返回 Unsupported。与事务语句组合时仍是「每条语句独立提交」（#53 / §6.7）。
 
-`COM_FIELD_LIST`：P4 可按上游固定空 EOF 上线并登记差异（mysql CLI 在 USE 后会发这条，空列表主要影响补全，不阻断普通查询）。M5 签收前必须真正实现，不能把空 EOF 当作最终交付（需 fork）。
+`COM_FIELD_LIST`：已实现。ferrolap 只在当前会话数据库查表，协议传入的完整名称作为表名，不支持限定名。按 LIKE 规则过滤列名。空通配符返回全部列。未选择数据库返回 1046，未知表返回 1146。响应按客户端能力以 EOF 或 `0xfe` OK 结束。
 
 未支持命令不得回 OK。P4（认证尚未成功）可登记上游「常被写成 OK、`COM_STMT_SEND_LONG_DATA` 静默追加」的差异后上线。`authenticate` 可以返回 Ok 之前，至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL` 必须改为 1047（或等价失败），不得回 OK。其余设计点名的未支持命令与未识别命令最迟随 P7、且必须在 M5 签收前，改为 1047，不得回 OK。不要等到 P7 才改 `COM_CHANGE_USER` 谎称切换成功。`COM_PROCESS_KILL` 在本表中仍是 M5 要真正实现的命令；在实现并认证开通之前不得回 OK。
 
@@ -709,12 +709,15 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 
 列定义已由 fork `66c6cd05` 为 `Column` 增加 charset / decimals 字段，`opensrv_columns` 把 P1 已按上表算好的值写入 ColumnDefinition41：字符列 45、VARBINARY 等 63；FLOAT/DOUBLE 的 decimals 为 31，DECIMAL 为 scale，DATETIME 为 6，其余为 0。P4 走上游 `QueryResultWriter` 时字符列曾写成 33、decimals 恒为 0。
 
+`COM_FIELD_LIST` 与 SELECT 共用这套列定义转换。字段列表写出目录表名，并在每个列定义末尾附上 `0xfb` 默认值标记。
+
 ### 6.6 错误码映射
 
 | ErrorKind | errno | SQLSTATE |
 | --- | --- | --- |
 | Parse（SQL 语法错误） | 1064 | 42000 |
 | InvalidArgument（参数 / 配置非法：配置 TOML 解析失败、`auth.users` 重名、`listen_ip`、时长格式、宽限期检查、空 label） | 1210 | HY000 |
+| NoDatabaseSelected（会话尚未选择数据库） | 1046 | 3D000 |
 | DatabaseNotFound | 1049 | 42000 |
 | TableNotFound | 1146 | 42S02 |
 | ColumnNotFound | 1054 | 42S22 |

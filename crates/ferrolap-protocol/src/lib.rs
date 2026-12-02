@@ -287,6 +287,17 @@ pub trait QueryBackend: Send + Sync + 'static {
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle>;
     /// Execute SQL in the specified session.
     async fn execute(&self, session: &SessionHandle, sql: &str) -> Result<QueryOutput>;
+    /// 在指定会话中查找表，返回目录中的表名和列定义。
+    async fn table_schema(
+        &self,
+        _session: &SessionHandle,
+        _database: Option<&str>,
+        _table: &str,
+    ) -> Result<(String, SchemaRef)> {
+        Err(ferrolap_common::Error::unsupported(
+            "table metadata is not implemented",
+        ))
+    }
     /// Prepare a statement in the specified session and return its parameter metadata.
     async fn prepare(&self, session: &SessionHandle, sql: &str) -> Result<PreparedInfo>;
     /// Execute a session's prepared statement with positional parameter values.
