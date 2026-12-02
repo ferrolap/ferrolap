@@ -33,6 +33,11 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 
+#[path = "support/commit_kill.rs"]
+mod commit_kill;
+#[path = "support/sequence.rs"]
+mod sequence;
+
 struct ScratchDir(PathBuf);
 
 impl ScratchDir {
@@ -245,13 +250,17 @@ async fn scan_ids(handle: &dyn TableHandle, meta: &dyn MetaStore, table: TableId
         .unwrap()
         .unwrap();
     let head = decode_table_head(&raw).unwrap();
-    let snapshot = handle.load_snapshot(&head).await.unwrap();
+    scan_ids_at(handle, &head, None).await
+}
+
+async fn scan_ids_at(handle: &dyn TableHandle, head: &TableHead, limit: Option<usize>) -> Vec<i64> {
+    let snapshot = handle.load_snapshot(head).await.unwrap();
     let reader = handle.reader(snapshot).unwrap();
     let batches: Vec<_> = reader
         .scan(ferrolap_storage_api::ScanRequest {
             projection: None,
             predicates: Vec::new(),
-            limit: None,
+            limit,
             buckets: None,
             target_partitions: 1,
         })
@@ -476,11 +485,13 @@ async fn run_concurrent_with_cas_retries(meta: Arc<CountingMeta>, store: Arc<dyn
     );
 }
 
+const SEQUENCE_SEED: u64 = 0x4d34_01c0;
+
 fn sequence_config() -> ProptestConfig {
     let mut config = ProptestConfig::with_cases(256);
     config.source_file = Some(file!());
     config.failure_persistence = Some(Box::new(proptest::test_runner::FileFailurePersistence::Off));
-    config.rng_seed = proptest::test_runner::RngSeed::Fixed(0x4d34_01c0);
+    config.rng_seed = proptest::test_runner::RngSeed::Fixed(SEQUENCE_SEED);
     config
 }
 
@@ -531,17 +542,17 @@ async fn duplicate_suite_on_columnar_local() {
 
 #[test]
 fn operation_sequence_matches_model_on_columnar_memory() {
-    let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::default());
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    run_generated_sequences(meta, store);
+    sequence::run(false);
 }
 
 #[test]
 fn operation_sequence_matches_model_on_columnar_local() {
-    let dir = ScratchDir::new("seq-local");
-    let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::default());
-    let store: Arc<dyn ObjectStore> = Arc::new(DurableLocalFileSystem::open(dir.path()).unwrap());
-    run_generated_sequences(meta, store);
+    sequence::run(true);
+}
+
+#[test]
+fn sequence_kill_helper() {
+    sequence::kill_helper();
 }
 
 /// 本机 MinIO 上经产品后端工厂（含 FencedObjectStore）构造的 S3 对象存储，前缀

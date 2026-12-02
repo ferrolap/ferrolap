@@ -1,7 +1,6 @@
 //! 提交第 1–6 步与 redb 事务提交中的进程级 SIGKILL 再重启（M4-D01 / M4-01）。
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,15 +10,15 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use ferrolap_catalog::{
-    BeginTxn, ColumnMeta, CommitExtras, MetaOp, MetaStore, MetaTxnManager, MetaWrite, TxnKind,
-    TxnManager, TxnOwner, TxnState, table_key,
+    BeginTxn, ColumnMeta, CommitExtras, MetaOp, MetaStore, MetaWrite, TxnKind, TxnManager,
+    TxnState, table_key,
 };
 use ferrolap_common::{ColumnId, DbId, TableId, TxnId, Version};
 use ferrolap_meta_local::{RedbMetaStore, set_write_in_flight_hook};
 use ferrolap_storage_api::{
-    CommitHooks, CommitOutcome, Committer, DurableLocalFileSystem, GcContext, MemCommitter,
-    PendingCommit, ScanRequest, SnapshotPinRegistry, TableFormat, TableHandle, TableHead,
-    WriteOptions, WriteSource, collect_table_gc, decode_table_head, initial_head_extras,
+    CommitHooks, CommitOutcome, Committer, DurableLocalFileSystem, MemCommitter, PendingCommit,
+    ScanRequest, SnapshotPinRegistry, TableFormat, TableHandle, TableHead, WriteOptions,
+    WriteSource, collect_table_gc, decode_table_head, initial_head_extras,
     prefix_from_snapshot_path,
 };
 use ferrolap_storage_columnar::{ColumnarFormat, FaultPoint};
@@ -27,6 +26,11 @@ use ferrolap_types::LogicalType;
 use futures::TryStreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
+
+#[path = "support/commit_kill.rs"]
+mod commit_kill;
+
+use commit_kill::{current_live_paths, gc_context, kill_at_handshake, list_paths, txn_manager};
 
 const TABLE: u64 = 3;
 const DB: DbId = DbId(8);
@@ -162,21 +166,6 @@ async fn scan_rows(handle: &dyn TableHandle, head: &TableHead) -> Vec<i64> {
         .collect();
     values.sort_unstable();
     values
-}
-
-fn txn_manager(meta: Arc<dyn MetaStore>) -> MetaTxnManager<dyn MetaStore> {
-    MetaTxnManager::new(
-        meta,
-        TxnOwner {
-            node_id: 1,
-            incarnation: 1,
-        },
-        Arc::new(|| {
-            let elapsed = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        }),
-        Duration::from_secs(60),
-    )
 }
 
 fn hang_hook(handshake: PathBuf) -> Arc<dyn Fn() + Send + Sync> {
@@ -364,62 +353,6 @@ fn kill_helper() {
     maybe_run_kill_helper();
 }
 
-struct KillOnDrop(Option<std::process::Child>);
-
-impl KillOnDrop {
-    fn kill_and_wait(&mut self) -> std::process::ExitStatus {
-        let mut child = self.0.take().expect("child already taken");
-        child.kill().expect("SIGKILL helper");
-        child.wait().expect("wait helper")
-    }
-}
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-async fn list_paths(store: &dyn ObjectStore) -> Vec<String> {
-    store
-        .list(None)
-        .map_ok(|meta| meta.location.to_string())
-        .try_collect()
-        .await
-        .unwrap()
-}
-
-async fn current_live_paths(store: &dyn ObjectStore, snapshot_path: &str) -> Vec<String> {
-    let mut live = vec![snapshot_path.to_owned()];
-    let bytes = store
-        .get(&ObjectPath::from(snapshot_path))
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    let snapshot = ferrolap_storage_api::decode_snapshot(snapshot_path, &bytes).unwrap();
-    for manifest in &snapshot.manifests {
-        live.push(manifest.path.clone());
-        let bytes = store
-            .get(&ObjectPath::from(manifest.path.as_str()))
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let decoded = ferrolap_storage_api::decode_manifest(&manifest.path, &bytes).unwrap();
-        for file in decoded.files {
-            live.push(file.path);
-        }
-    }
-    live.sort();
-    live
-}
-
 async fn ensure_catalog_table(meta: &dyn MetaStore, table: TableId) {
     let key = table_key(table);
     if meta
@@ -446,32 +379,7 @@ async fn collect_orphans(
     ensure_catalog_table(meta.as_ref(), table).await;
     let txns = txn_manager(Arc::clone(&meta));
     let pins = SnapshotPinRegistry::new();
-    let now = SystemTime::now() + Duration::from_secs(24 * 60 * 60 + 3600);
-    let ctx = GcContext {
-        objects: store.as_ref(),
-        metadata: meta.as_ref(),
-        transactions: &txns,
-        pins: &pins,
-        now,
-        retention: Duration::from_secs(60),
-        grace: Duration::from_secs(10),
-        margin: Duration::from_secs(2),
-        metrics: None,
-        staging: Some(staging),
-        after_list: None,
-        after_listed_objects: None,
-        after_listed_parents: None,
-        fail_delete: None,
-        after_delete: None,
-        after_published: None,
-        after_staging: None,
-        before_leftover_list: None,
-        before_remove_empty_dirs: None,
-        after_remove_empty_dirs: None,
-        after_open_prefix_for_residual: None,
-        after_expired_snapshot_deletes: None,
-        after_stale_manifest_deletes: None,
-    };
+    let ctx = gc_context(store.as_ref(), meta.as_ref(), &txns, &pins, Some(staging));
     collect_table_gc(&ctx).await.unwrap();
     let head = current_head(meta.as_ref(), table).await;
     let live = current_live_paths(store.as_ref(), &head.snapshot_path).await;
@@ -491,46 +399,15 @@ async fn collect_orphans(
 async fn kill_and_restart(point: &str, allowed: &[&[i64]]) {
     maybe_run_kill_helper();
     let dir = ScratchDir::new(point);
-    let child = Command::new(std::env::current_exe().unwrap())
-        .env("FERROLAP_M4_D01_ROOT", dir.path())
-        .env("FERROLAP_M4_D01_POINT", point)
-        .args(["--exact", "kill_helper", "--nocapture"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn commit-kill helper");
-    let mut child = KillOnDrop(Some(child));
-
-    let ready = dir.path().join("READY");
-    let hang = dir.path().join("HANG");
-    let started = SystemTime::now();
-    loop {
-        if hang.is_file() {
-            break;
-        }
-        assert!(
-            started.elapsed().unwrap() < Duration::from_secs(40),
-            "{point}: helper must reach the injection handshake"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(ready.is_file(), "{point}: baseline must be published first");
-
-    let status = child.kill_and_wait();
-    assert!(
-        !status.success(),
-        "{point}: helper must not exit successfully"
+    kill_at_handshake(
+        dir.path(),
+        "kill_helper",
+        point,
+        &[
+            ("FERROLAP_M4_D01_ROOT", dir.path().as_os_str()),
+            ("FERROLAP_M4_D01_POINT", point.as_ref()),
+        ],
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(
-            status.signal(),
-            Some(9),
-            "{point}: helper must exit from SIGKILL, got {status:?}"
-        );
-    }
 
     let objects = dir.path().join("objects");
     let meta_path = dir.path().join("meta.redb");
