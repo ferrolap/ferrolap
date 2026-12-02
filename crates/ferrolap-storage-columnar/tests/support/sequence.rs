@@ -28,8 +28,8 @@ use super::commit_kill::{
     current_live_paths, gc_context, kill_at_handshake, list_paths, txn_manager,
 };
 use super::{
-    SEQUENCE_SEED, ScratchDir, batch, finish_rows, scan_ids, sequence_config, table_meta,
-    write_opts,
+    SEQUENCE_SEED, ScratchDir, batch, finish_rows, scan_ids, scan_ids_at, sequence_config,
+    table_meta, write_opts,
 };
 
 const KILL_ROOT: &str = "FERROLAP_M4_SEQUENCE_KILL_ROOT";
@@ -338,6 +338,44 @@ async fn begin_write(storage: &Storage, table: &TableMeta, label: Option<&str>) 
         .unwrap()
 }
 
+fn absent_value(mut value: i64, expected: &[i64]) -> i64 {
+    while expected.contains(&value) {
+        value = value.wrapping_add(1);
+    }
+    value
+}
+
+async fn check_label(
+    storage: &Storage,
+    table: &TableMeta,
+    label: &str,
+    txn: TxnId,
+    marker: i64,
+    state: TxnState,
+) {
+    let info = txn_manager(Arc::clone(&storage.meta))
+        .by_label(table.db_id, label)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.txn_id, txn, "label {label}");
+    assert_eq!(info.db_id, table.db_id, "label {label}");
+    assert_eq!(info.tables, [table.id], "label {label}");
+    assert_eq!(info.label.as_deref(), Some(label));
+    let rows = scan_ids(
+        storage.open(table).as_ref(),
+        storage.meta.as_ref(),
+        table.id,
+    )
+    .await;
+    assert_eq!(
+        rows.contains(&marker),
+        info.state == TxnState::Visible,
+        "label {label}"
+    );
+    assert_eq!(info.state, state, "label {label}");
+}
+
 async fn new_paths(storage: &Storage, before: &[String]) -> Vec<String> {
     let new: Vec<_> = list_paths(storage.objects.as_ref())
         .await
@@ -374,7 +412,7 @@ async fn restart_after_kill(
     root: &Path,
     table: &TableMeta,
     value: i64,
-) -> Storage {
+) -> (Storage, TxnId) {
     // redb 只允许一个进程打开，父进程释放句柄后由子进程写入到提交钩子。
     drop(storage);
     kill_at_handshake(
@@ -387,18 +425,16 @@ async fn restart_after_kill(
             (KILL_VALUE, value.to_string().as_ref()),
         ],
     );
+    let txn = TxnId(
+        std::fs::read_to_string(root.join("READY"))
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
     let storage = Storage::local(root, true);
     let txns = txn_manager(Arc::clone(&storage.meta));
     assert_eq!(txns.recover_on_startup().await.unwrap(), 1);
-    // 恢复会保留中断写入的 ABORTED label 记录。只有已提交的数据有 VISIBLE label。
-    for (label, state) in [
-        (KILL_LABEL, TxnState::Aborted),
-        (COMMITTED_LABEL, TxnState::Visible),
-    ] {
-        let info = txns.by_label(table.db_id, label).await.unwrap().unwrap();
-        assert_eq!(info.state, state, "label {label}");
-    }
-    storage
+    (storage, txn)
 }
 
 pub(super) fn kill_helper() {
@@ -417,7 +453,8 @@ pub(super) fn kill_helper() {
             let table = storage.catalog.get_table(table).await.unwrap().unwrap();
             let active = begin_write(&storage, &table, Some(KILL_LABEL)).await;
             let pending = storage.prepare(&table, active.txn().0, &[value]).await;
-            std::fs::write(root.join("READY"), b"1").unwrap();
+            // 用子进程实际取得的事务 ID 对照重启后的 label 查询。
+            std::fs::write(root.join("READY"), active.txn().0.to_string()).unwrap();
             storage
                 .format
                 .faults()
@@ -437,22 +474,37 @@ pub(super) fn kill_helper() {
         });
 }
 
+struct PinnedSnapshot {
+    head: TableHead,
+    expected: Vec<i64>,
+    _guard: SnapshotPinGuard,
+}
+
 async fn check_gc(
     storage: &Storage,
     table: &TableMeta,
     sibling: &TableMeta,
-    pinned: Option<&TableHead>,
+    pinned: Option<&PinnedSnapshot>,
     dropped: &mut Vec<String>,
 ) {
     let mut live = Vec::new();
     for head in [storage.head(table).await, storage.head(sibling).await]
         .iter()
-        .chain(pinned)
+        .chain(pinned.map(|pin| &pin.head))
     {
         live.extend(current_live_paths(storage.objects.as_ref(), &head.snapshot_path).await);
     }
     storage.gc(dropped).await;
     storage.assert_present(&live).await;
+    if let Some(pin) = pinned {
+        // 用新格式实例重读历史快照，避免缓存掩盖已丢失的对象。
+        let format = ColumnarFormat::new().with_meta(Arc::clone(&storage.meta));
+        let handle = format.open(table, Arc::clone(&storage.objects)).unwrap();
+        assert_eq!(
+            scan_ids_at(handle.as_ref(), &pin.head, None).await,
+            pin.expected
+        );
+    }
     storage.check_rows(sibling, &[42]).await;
 }
 
@@ -460,7 +512,7 @@ async fn run_sequence(mut storage: Storage, root: Option<&Path>, steps: &[Step])
     let db = storage.catalog.create_database("db").await.unwrap();
     let mut table = storage.create(db, "t").await;
     let sibling = storage.create(db, "sibling").await;
-    if root.is_some() {
+    let committed_txn = if root.is_some() {
         let active = begin_write(&storage, &sibling, Some(COMMITTED_LABEL)).await;
         let pending = storage.prepare(&sibling, active.txn().0, &[42]).await;
         let extras = txn_manager(Arc::clone(&storage.meta)).commit_extras(&active);
@@ -472,15 +524,17 @@ async fn run_sequence(mut storage: Storage, root: Option<&Path>, steps: &[Step])
             .await
             .unwrap();
         assert!(matches!(outcome, CommitOutcome::Committed(_)));
+        Some(active.txn())
     } else {
         let pending = storage.prepare(&sibling, 1, &[42]).await;
         storage.commit(&sibling, pending).await;
-    }
+        None
+    };
 
     let mut expected = Vec::new();
     let mut version = Version(0);
     let mut dropped = Vec::new();
-    let mut pinned: Option<(TableHead, SnapshotPinGuard)> = None;
+    let mut pinned = None;
     for (index, step) in steps.iter().enumerate() {
         let txn = index as u64 + 1000;
         match *step {
@@ -492,26 +546,59 @@ async fn run_sequence(mut storage: Storage, root: Option<&Path>, steps: &[Step])
                 assert_eq!(storage.commit(&table, pending).await, version);
             }
             Step::Abort(value) => {
+                let marker = absent_value(value, &expected);
+                let label = format!("aborted-write-{index}");
+                let active = begin_write(&storage, &table, Some(&label)).await;
+                let aborted_txn = active.txn();
                 let mut writer = storage
                     .open(&table)
-                    .writer(TxnId(txn), write_opts(table.schema_version))
+                    .writer(aborted_txn, write_opts(table.schema_version))
                     .await
                     .unwrap();
-                writer.write(batch(&[value])).await.unwrap();
+                writer.write(batch(&[marker])).await.unwrap();
                 writer.abort().await.unwrap();
+                txn_manager(Arc::clone(&storage.meta))
+                    .abort(
+                        active,
+                        AbortReason {
+                            message: "生成序列取消写入".to_owned(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                check_label(
+                    &storage,
+                    &table,
+                    &label,
+                    aborted_txn,
+                    marker,
+                    TxnState::Aborted,
+                )
+                .await;
             }
             Step::Truncate => {
                 // 固定 TRUNCATE 前的版本，让后续 GC 能验证已不属于当前版本的数据。
                 let head = storage.head(&table).await;
                 let guard = storage.pins.pin(table.id, &head.snapshot_path);
-                pinned = Some((head, guard));
+                pinned = Some(PinnedSnapshot {
+                    head,
+                    expected: expected.clone(),
+                    _guard: guard,
+                });
                 let mut pending = storage.prepare(&table, txn, &[]).await;
                 pending.op = CommitOp::Truncate;
                 expected.clear();
                 version.0 += 1;
                 assert_eq!(storage.commit(&table, pending).await, version);
             }
-            Step::Read => {}
+            Step::Read => {
+                let head = storage.head(&table).await;
+                let handle = storage.open(&table);
+                // 无排序保证的 LIMIT 1 可以返回模型中的任意一行。
+                let rows = scan_ids_at(handle.as_ref(), &head, Some(1)).await;
+                assert_eq!(rows.len(), expected.len().min(1));
+                assert!(rows.iter().all(|row| expected.contains(row)));
+            }
             Step::Drop => {
                 pinned = None;
                 dropped.push(storage.drop_table(&table, txn).await);
@@ -535,7 +622,28 @@ async fn run_sequence(mut storage: Storage, root: Option<&Path>, steps: &[Step])
                 let before = list_paths(storage.objects.as_ref()).await;
                 let head = storage.head(&table).await;
                 let root = root.expect("kill 序列须使用持久化元数据和对象目录");
-                storage = restart_after_kill(storage, root, &table, value).await;
+                let marker = absent_value(value, &expected);
+                let (reopened, killed_txn) =
+                    restart_after_kill(storage, root, &table, marker).await;
+                storage = reopened;
+                check_label(
+                    &storage,
+                    &table,
+                    KILL_LABEL,
+                    killed_txn,
+                    marker,
+                    TxnState::Aborted,
+                )
+                .await;
+                check_label(
+                    &storage,
+                    &sibling,
+                    COMMITTED_LABEL,
+                    committed_txn.unwrap(),
+                    42,
+                    TxnState::Visible,
+                )
+                .await;
                 assert_eq!(storage.head(&table).await, head);
                 storage.check_rows(&table, &expected).await;
                 let abandoned = new_paths(&storage, &before).await;
@@ -544,7 +652,7 @@ async fn run_sequence(mut storage: Storage, root: Option<&Path>, steps: &[Step])
                 assert_removed(&storage, &abandoned).await;
             }
             Step::Gc(value) => {
-                let pin = pinned.as_ref().map(|(head, _guard)| head);
+                let pin = pinned.as_ref();
                 // 先在没有进行中事务时执行，避免事务时间水位掩盖 pin 的保护。
                 check_gc(&storage, &table, &sibling, pin, &mut dropped).await;
                 let before = list_paths(storage.objects.as_ref()).await;
@@ -562,7 +670,7 @@ async fn run_sequence(mut storage: Storage, root: Option<&Path>, steps: &[Step])
                     )
                     .await
                     .unwrap();
-                let expired = pinned.take().map(|(head, _guard)| head.snapshot_path);
+                let expired = pinned.take().map(|pin| pin.head.snapshot_path);
                 check_gc(&storage, &table, &sibling, None, &mut dropped).await;
                 assert_removed(&storage, &staging).await;
                 if let Some(expired) = expired {
@@ -577,13 +685,6 @@ async fn run_sequence(mut storage: Storage, root: Option<&Path>, steps: &[Step])
         );
         storage.check_rows(&table, &expected).await;
     }
-    check_gc(
-        &storage,
-        &table,
-        &sibling,
-        pinned.as_ref().map(|(head, _guard)| head),
-        &mut dropped,
-    )
-    .await;
+    check_gc(&storage, &table, &sibling, pinned.as_ref(), &mut dropped).await;
     storage.check_rows(&table, &expected).await;
 }

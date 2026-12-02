@@ -250,13 +250,17 @@ async fn scan_ids(handle: &dyn TableHandle, meta: &dyn MetaStore, table: TableId
         .unwrap()
         .unwrap();
     let head = decode_table_head(&raw).unwrap();
-    let snapshot = handle.load_snapshot(&head).await.unwrap();
+    scan_ids_at(handle, &head, None).await
+}
+
+async fn scan_ids_at(handle: &dyn TableHandle, head: &TableHead, limit: Option<usize>) -> Vec<i64> {
+    let snapshot = handle.load_snapshot(head).await.unwrap();
     let reader = handle.reader(snapshot).unwrap();
     let batches: Vec<_> = reader
         .scan(ferrolap_storage_api::ScanRequest {
             projection: None,
             predicates: Vec::new(),
-            limit: None,
+            limit,
             buckets: None,
             target_partitions: 1,
         })

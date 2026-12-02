@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,18 +29,32 @@ pub fn txn_manager(meta: Arc<dyn MetaStore>) -> MetaTxnManager<dyn MetaStore> {
 struct KillOnDrop(Option<std::process::Child>);
 
 impl KillOnDrop {
-    fn kill_and_wait(&mut self) -> std::process::ExitStatus {
-        let mut child = self.0.take().expect("child already taken");
-        child.kill().expect("SIGKILL helper");
-        child.wait().expect("wait helper")
+    fn kill_and_wait(&mut self) -> io::Result<ExitStatus> {
+        let child = self.0.as_mut().expect("子进程已经回收");
+        if child.try_wait()?.is_none() {
+            child.kill()?;
+        }
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                self.0.take();
+                return Ok(status);
+            }
+            if started.elapsed() >= Duration::from_secs(5) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "等待子进程退出超时",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if self.0.is_some() {
+            let _ = self.kill_and_wait();
         }
     }
 }
@@ -94,10 +109,16 @@ pub fn kill_at_handshake(root: &Path, helper: &str, point: &str, env: &[(&str, &
     let started = Instant::now();
     while !root.join("HANG").is_file() {
         let status = child.0.as_mut().unwrap().try_wait().unwrap();
-        assert!(status.is_none(), "{point}：子进程提前退出，{status:?}");
+        assert!(
+            status.is_none(),
+            "{point}：等待 HANG 时子进程提前退出，耗时 {:?}，{status:?}",
+            started.elapsed()
+        );
         assert!(
             started.elapsed() < Duration::from_secs(40),
-            "{point}：等待注入点握手超时"
+            "{point}：等待 HANG 超时，耗时 {:?}，READY={}",
+            started.elapsed(),
+            root.join("READY").is_file()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -105,7 +126,9 @@ pub fn kill_at_handshake(root: &Path, helper: &str, point: &str, env: &[(&str, &
         root.join("READY").is_file(),
         "{point}：子进程必须先发布 READY"
     );
-    let status = child.kill_and_wait();
+    let status = child
+        .kill_and_wait()
+        .unwrap_or_else(|err| panic!("{point}：握手后回收子进程失败：{err}"));
     assert!(!status.success(), "{point}：子进程意外成功退出");
     #[cfg(unix)]
     {
