@@ -61,22 +61,22 @@
 
 ### r3.20 → r3.21（2026-11-28，架构师对文件级浮点裁剪的定案）
 
-回写架构师对文件级浮点裁剪的定案。门禁 A（执行器按 IEEE 数值序对齐）已合入。本片打开文件级浮点 min/max 裁剪，使用与写入/合并相同的 IEEE 数值序，并按下表保守规则实现（不加 `nan_count` / `has_nan`，不加配置，不升 `format_version`，不打开 S10，不重开 Q10 写入/合并）。Q-T13 保持开放。无新配置项。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。
+回写架构师对文件级浮点裁剪的定案。门禁 A（执行器按 IEEE 数值序对齐）已合入。本片打开文件级浮点 min/max 裁剪，使用与写入/合并相同的 IEEE 数值序，并按下表保守规则实现（不加 `nan_count` / `has_nan`，不加配置，不升 `format_version`，不打开 S10，不重开 Q10 写入/合并）。Q-T13 与 issue #18 剩余项保持开放。无新配置项。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。
 
 ### r3.19 → r3.20（2026-11-28，架构师对 Q10 浮点 min/max 的定案）
 
-回写架构师对 Q10 浮点 min/max 的定案。C2「必须新增 `StatValue` 变体、不在现有变体里塞浮点位型」保留；「只写 NDV、不写 min/max」及「NaN / `-0.0` / 比较规则届时再定」由本条取代。Q6b「FLOAT/DOUBLE 仍不裁剪」本片不改。Q-T13 保持开放。无新配置项。
+回写架构师对 Q10 浮点 min/max 的定案。C2「必须新增 `StatValue` 变体、不在现有变体里塞浮点位型」保留；「只写 NDV、不写 min/max」及「NaN / `-0.0` / 比较规则届时再定」由本条取代。Q6b「FLOAT/DOUBLE 仍不裁剪」本片不改。Q-T13 与 issue #18 剩余项保持开放。无新配置项。
 
 ### r3.18 → r3.19（2026-11-28，架构师对 M4 /metrics 收尾的定案）
 
 - 展开 §5.7 指标，并新增 §7.4 `/metrics` 契约：保持已落地的缓存系列不变名、不改口径；本片暴露已有 `#`+数字暂存 GC 的进程级累计系列，以及当前表头运维 gauge `ferrolap_table_files` / `ferrolap_table_manifests`（提交发布与 DROP 时维护，禁止在刮取时加载 Snapshot）。
 - 完整 S4 的每表 Snapshot / `Live(R)` / 已发布孤儿系列只定名，等 S4 落地再实现。连接数、QPS、查询耗时、导入量、数据 Compaction 与 Manifest 合并系列，以及导入设计 §14.1 的 `ferrolap_load_*`，不在本片，也不预先冻结它们的系列名。
-- 本片不启动 HTTP 服务；`ferrolapd` 入口仍只组装、不监听。省略 `storage.backend` 与 `Engine::open()` 均使用 memory。Q-T13 保持开放。
+- 本片不启动 HTTP 服务；`ferrolapd` 入口仍只组装、不监听。`Engine::open()` 与当前阶段默认 backend 仍为 memory；#18 与 Q-T13 保持开放。
 
 
 ### r3.17 → r3.18（2026-11-27，架构师对 M4 Q7 待决问题的定案，北京时间约 21:24；2026-11-28 按方案 C 补定关闭路径）
 
-- §4.2：省略 `storage.backend` 时使用 memory，`Engine::open()` 也走内存路径。生产配置显式选择 local 或 s3。
+- §4.2：当前阶段默认后端标为「当前阶段默认 memory，见 #18」，保留对象存储优先的原则；`Engine::open()` 仍为 memory。
 - §6.2：列存写入参数收入内部 `ColumnarWriteOptions`（带默认值，测试用 builder 注入），本阶段不开放 `[storage]` 配置项；实际使用的值写入段 footer（`ferrolap.write.*`），读取端只依赖文件里记录的值。
 - §7.3：同步 `Server::close()` 采用方案 C：协议监听由 Server 持有，跑在独立于调用方的专用运行时上（与引擎后台任务相同，不是阶段 3 弹性）。第一步发出停止接受的信号并 join 该运行时（取消在途连接、等待连接任务与协议侧 `close_session` 退出），然后再取消剩余会话、关闭引擎、关闭对象存储、关闭 MetaStore 栅栏、释放 LOCK。`close()` 必须幂等。#51 的 Drop 路径只做兜底：只发停止信号，不 join，不释放 LOCK，不做阻塞 I/O，也不产生新写入。同步汇合落地后，`ferrolapd` 入口目前仍只做组装；此后若把长期监听接到其关闭路径，必须经 `Server::listen` 登记并由同步 `Server::close()` 汇合。禁止在监听专用线程上调用同步 `close`。
 - §7.3：闲置的对象存储 multipart 句柄不占用关闭栅栏；`close()` 不等待、不依赖它们结束。句柄所有者在请求或会话结束时 abort 或 Drop。关闭后对闲置句柄调用 `complete` / `put_part` 必须失败，且不得把暂存 rename / hard_link 为正式对象。未发布的 `#<n>` 暂存在 abort、失败的 complete 以及句柄 Drop 时尽力删除；`close()` 不对目录做 `#<n>` 清扫。进程崩溃或句柄泄漏留下的 `#<n>`，由 §5.7 GC 在超过 `orphan_grace_period` 且通过进行中事务保护后清理（M4 Q8）。LOCK 释放后，迟到的 Drop 只可以删除该句柄自己未发布的暂存，不得发布，不得删除其它上传的文件。

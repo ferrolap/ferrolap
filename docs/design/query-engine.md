@@ -751,7 +751,7 @@ phase1 草案 v5 已定：一条语句中同一张表的所有扫描使用同一
 
 ### 9.3 公共扫描类型与查询适配
 
-`ScanRequest`、`ScanPlan`、`PlannedFile`、`PushdownKind` 和 `ScanMetrics` 使用 `ferrolap-storage-api` 公共类型，契约见[存储设计 §9.4](storage-layer.md#94-扫描请求与计划)。读取器绑定已解析的快照，规划结果由 `ScanPlan.file_groups` 按执行分区分组。
+`ScanRequest`、`ScanPlan`、`PlannedFile` 和 `PushdownKind` 是 `ferrolap-storage-api` 的公共类型，契约见[存储设计 §9.4](storage-layer.md#94-扫描请求与计划)。读取器绑定已解析的快照，规划结果由 `ScanPlan.file_groups` 按执行分区分组。
 
 **阶段 1 未来扩展**。请求字段 `runtime_filters`、`aggregate`，以及原生 Processor 所需的按 split 打开（`open_split`）、预取与 I/O 上下文，尚未进入公共类型。
 

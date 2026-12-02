@@ -2,8 +2,6 @@
 
 依据 [测试计划 §4.4 的 M3 专项验收](test-plan.md#m3-metastore-持久化)及 MVP 总体设计 §9 的 M3 验收补充项，以 main `015c04d201a40e2ac0f738654480ae399fb5c21b`（含 #46、#47、#48）为基准。M3 的元数据后端为 `ferrolap-meta-local`（redb 4.5.0）。对象存储仍为内存，`StorageBackend` 默认值未改（issue #18 仍开放）。`Engine::open()` 仍使用内存 MetaStore；`ferrolapd --config` 在 `<data_dir>` 上取 `LOCK`、打开 `<data_dir>/meta/ferrolap.redb` 并在启动时恢复。
 
-2026-12-02 架构师已裁定 issue #18 第 1 项：省略 `storage.backend`、`Config::default()` 与 `Engine::open()` 均维持 `memory`，生产配置显式选择 `local` 或 `s3`。
-
 进程内租约与 watch 按[架构师 2026-11-27 裁定](../design/decisions/2026-11-27-m3-leases-and-watch.md)在 M3 交付，以使现有一致性套件在 redb 上全绿。节点注册、catalog 缓存、快照钉住等产品用法仍按 D4 / 阶段 1，不在 M3 验收。
 
 下表中的 Rust 测试可随 `cargo test --workspace --locked --offline --all-targets` 运行。可用 `cargo test -p <crate> --locked --offline <测试名>` 单独过滤。
