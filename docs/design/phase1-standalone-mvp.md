@@ -255,7 +255,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | `arrow` / `parquet` | **59.3.3**（workspace 直依赖；2026-11-26 由 59.3.2 升补丁版，修复 RUSTSEC-2026-0595） | 内存列格式、Parquet 读写 | crates.io 已有 60.x，但必须与 DataFusion 一致，用 59.x |
 | `sqlparser` | **0.62.0** | SQL 解析 | 最新为 0.64.0，同上原因用 0.62 |
 | `object_store` | **0.13.2** | 存储后端抽象（§4.3） | 最新 0.14.2，但 DataFusion 55.3 要求 `^0.13.2` |
-| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `a09f66c0`（基于 `de6178b2`，问候默认 collation 45，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
+| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `66c6cd05`（基于 `de6178b2` / `a09f66c0`，问候默认 collation 45，`Column` 带 charset / decimals 并写入 ColumnDefinition41，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
 | `tokio` | 1.54.1 | 异步运行时 | |
 | `axum` | 0.8.9 | HTTP | MIT |
 | `redb` | 4.6.0（2026-11-30 由 4.5.0 升级，修复损坏库可能被误开为空库的问题） | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
@@ -707,7 +707,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 
 结果列须传 `LogicalType`。放在 `QueryOutput::Rows` 的 Arrow schema 字段元数据里（约定稳定键，例如 `ferrolap.logical_type`），不要另搞一套结果 API。查询 / 会话在生成结果 schema 时写入。前端调用已有的 `column_for_field_as`。不传时 Utf8 仍报 STRING（#50 现状），这不能作为 M5 类型映射的最终行为；JSON / `CHAR(n)` / `VARCHAR(n)` 必须在 M5 类型表验收前传到编码器。
 
-P4 若走上游 `QueryResultWriter`，字符列 charset 会写成 33、decimals 恒为 0，可先登记差异。M5 类型映射验收前必须让已按上表算好的 charset 45 / 63 与 decimals 真正出现在 ColumnDefinition41 上。优先在 fork 里给 `Column` 增加字段并改 writer；若能在不离开 opensrv 中间层的前提下于 `ferrolap-protocol-mysql` 自写列定义包且不另起协议栈，也可以，但不要为此在 P4 重写握手。
+列定义已由 fork `66c6cd05` 为 `Column` 增加 charset / decimals 字段，`opensrv_columns` 把 P1 已按上表算好的值写入 ColumnDefinition41：字符列 45、VARBINARY 等 63；FLOAT/DOUBLE 的 decimals 为 31，DECIMAL 为 scale，DATETIME 为 6，其余为 0。P4 走上游 `QueryResultWriter` 时字符列曾写成 33、decimals 恒为 0。
 
 ### 6.6 错误码映射
 

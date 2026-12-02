@@ -478,6 +478,8 @@ fn opensrv_columns(schema: &arrow::datatypes::Schema) -> ferrolap_common::Result
                 collen: column.column_type.length,
                 coltype,
                 colflags: ColumnFlags::from_bits_truncate(column.flags),
+                charset: column.column_type.charset,
+                decimals: column.decimals,
             })
         })
         .collect()

@@ -72,8 +72,8 @@ object_store = { version = "=0.13.2", default-features = false }
 # Decision 4: git pin, not the 2024 crates.io 0.7.0 release. protocol-mysql depends on
 # this rev with default-features = false (no tls). Do not change the rev here.
 # M5 Q5: the project fork ferrolap/opensrv (branch ferrolap/m5-auth), based on upstream
-# databendlabs/opensrv de6178b204b3b74ea471426a6fa811835d61b4cd。P6 在问候中声明后三位 capability，并提供 flush_pending_more 让多语句逐条写出结束包；Q12 增加执行期间断连回调（分支 ferrolap/m5-disconnect）。a09f66c0 将问候默认 collation 改为 45（utf8mb4_general_ci），其余握手字段不变。见该仓库 FERROLAP_FORK.md。
-opensrv-mysql = { git = "https://github.com/ferrolap/opensrv.git", rev = "a09f66c0475d0390ee95efe31a0ae464a53db4fd", default-features = false }
+# databendlabs/opensrv de6178b204b3b74ea471426a6fa811835d61b4cd。P6 在问候中声明后三位 capability，并提供 flush_pending_more 让多语句逐条写出结束包；Q12 增加执行期间断连回调（分支 ferrolap/m5-disconnect）。a09f66c0 将问候默认 collation 改为 45（utf8mb4_general_ci），其余握手字段不变。66c6cd05 为 Column 增加 charset / decimals，并写入 ColumnDefinition41。见该仓库 FERROLAP_FORK.md。
+opensrv-mysql = { git = "https://github.com/ferrolap/opensrv.git", rev = "66c6cd05b643534ff4240ff3564d2a1af8a71167", default-features = false }
 tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
 axum = { version = "=0.8.9" }
 redb = { version = "=4.6.0" }

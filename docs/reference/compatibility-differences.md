@@ -22,13 +22,13 @@
 
 ## MySQL 协议已知差异（M5 P4 / P5 / P6）
 
-P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原样握手，不 fork。P5 起改用项目 fork [`ferrolap/opensrv`](https://github.com/ferrolap/opensrv)（提交 `a09f66c0`，分支 `ferrolap/m5-disconnect`，基于上游 `de6178b2`，仍 `default-features = false`；改动见该仓库 `FERROLAP_FORK.md`）。下表其余差额仍是上游行为或尚未补齐的项，M5 签收前仍须补齐。
+P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原样握手，不 fork。P5 起改用项目 fork [`ferrolap/opensrv`](https://github.com/ferrolap/opensrv)（提交 `66c6cd05`，基于 `ferrolap/m5-disconnect` / `a09f66c0` 与上游 `de6178b2`，仍 `default-features = false`；改动见该仓库 `FERROLAP_FORK.md`）。下表其余差额仍是上游行为或尚未补齐的项，M5 签收前仍须补齐。
 
 | 项 | P4 实际行为 | 目标 | 说明 |
 | --- | --- | --- | --- |
 | 问候 collation | **已改为 45**（`utf8mb4_general_ci`） | 45（`utf8mb4_general_ci`） | fork `a09f66c0`；P4 时为 33（`utf8_general_ci`），上游写死、无 shim 旋钮。其余握手字段不变 |
 | capability | **P6 已补上**：问候声明 `CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`；仍总是 `CLIENT_DEPRECATE_EOF` | 后三位已在 P6 声明。`CLIENT_DEPRECATE_EOF` 保持开启 | 不声明 `CLIENT_SSL` |
-| 列字符集 / decimals | 走上游 `QueryResultWriter` 时字符列 charset 33、decimals 恒 0 | P1 已算好的 charset 45 / 63 与 decimals 出现在 ColumnDefinition41 | 列定义包留到 fork 或等价补丁 |
+| 列字符集 / decimals | **已按 P1 写出**：字符列 charset 45、VARBINARY 等 63；FLOAT/DOUBLE decimals 31，DECIMAL 为 scale，DATETIME 为 6，其余 0 | P1 已算好的 charset 45 / 63 与 decimals 出现在 ColumnDefinition41 | fork `66c6cd05` 为 `Column` 增加字段；`opensrv_columns` 传入 P1 的值。P4 时字符列 33、decimals 恒 0 |
 | `COM_FIELD_LIST` | 不回调，固定空 EOF | M5 签收前真正实现 | 空列表主要影响补全 |
 | 认证失败 | **P5 已修正**：未知用户与错误密码一律 1045 / 28000，文案 `Access denied for user '<user>' (using password: YES/NO)`，不区分用户是否存在 | 1045 / 28000 | fork 改动 1；P4 时为 1698 |
 | 未支持命令 | **P5 已修正**：命令解析器不识别的命令（含 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL`）回 1047 / 08S01，不再回 OK。仍未改：`COM_STMT_SEND_LONG_DATA` 静默追加 | 其余设计点名的未支持命令最迟 P7 改为 1047 | fork 改动 2 |
