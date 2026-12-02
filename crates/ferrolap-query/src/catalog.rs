@@ -322,7 +322,8 @@ fn check_read_model(table: &TableMeta) -> Result<()> {
     }
 }
 
-pub(super) fn table_schema(table: &TableMeta) -> SchemaRef {
+/// 从目录列生成查询使用的 Arrow 模式。
+pub fn table_schema(table: &TableMeta) -> SchemaRef {
     Arc::new(Schema::new(
         table
             .columns

@@ -27,8 +27,8 @@ use ferrolap_sql::split_statements;
 use futures::StreamExt;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnFlags, ColumnType,
-    DisconnectHook, InitWriter, IntermediaryOptions, OkResponse, ParamParser, QueryResultWriter,
-    StatementMetaWriter,
+    DisconnectHook, InitWriter, IntermediaryOptions, ListFieldsWriter, OkResponse, ParamParser,
+    QueryResultWriter, StatementMetaWriter,
 };
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
@@ -290,6 +290,26 @@ where
         }
     }
 
+    async fn on_list_fields<'a>(
+        &'a mut self,
+        table: &'a str,
+        wildcard: &'a str,
+        writer: ListFieldsWriter<'a, W>,
+    ) -> io::Result<()> {
+        match list_fields(&self.state, table, wildcard).await {
+            Ok(columns) => writer.finish(&columns).await,
+            Err(error) => {
+                let mapped = map_error_kind(error.kind());
+                // fork 的字段列表写入器只接受错误枚举，枚举缺少 3024，因此降级为 1105。
+                let kind = match mapped.errno {
+                    3024 => opensrv_mysql::ErrorKind::ER_UNKNOWN_ERROR,
+                    errno => opensrv_mysql::ErrorKind::from(errno),
+                };
+                writer.error(kind, error.message().as_bytes()).await
+            }
+        }
+    }
+
     async fn on_init<'a>(
         &'a mut self,
         _schema: &'a str,
@@ -302,6 +322,107 @@ where
             )
             .await?;
         Ok(())
+    }
+}
+
+async fn list_fields(state: &ConnectionState, table: &str, wildcard: &str) -> Result<Vec<Column>> {
+    let session = lock_mutex(&state.session)
+        .as_ref()
+        .copied()
+        .ok_or_else(|| Error::internal("COM_FIELD_LIST received before a session was opened"))?;
+    // 使用会话当前库，按协议传入的完整表名查找。
+    let (table, schema) = state.backend.table_schema(&session, None, table).await?;
+    let mut columns = opensrv_columns(&schema, &table)?;
+    columns.retain(|column| matches_field_list_pattern(&column.column, wildcard));
+    Ok(columns)
+}
+
+fn matches_field_list_pattern(name: &str, wildcard: &str) -> bool {
+    use ferrolap_sql::{Ident, IdentifierPolicy, MySqlPolicy};
+
+    #[derive(Clone, Copy)]
+    enum Token {
+        Any,
+        One,
+        Literal(char),
+    }
+
+    if wildcard.is_empty() {
+        return true;
+    }
+    let mut pattern = wildcard.chars();
+    let mut tokens = Vec::new();
+    while let Some(ch) = pattern.next() {
+        tokens.push(match ch {
+            '%' => Token::Any,
+            '_' => Token::One,
+            '\\' => Token::Literal(pattern.next().unwrap_or('\\')),
+            ch => Token::Literal(ch),
+        });
+    }
+
+    let name: Vec<_> = name.chars().collect();
+    let (mut column, mut token) = (0, 0);
+    let mut retry = None;
+    while column < name.len() {
+        match tokens.get(token) {
+            Some(Token::Any) => {
+                token += 1;
+                retry = Some((column, token));
+            }
+            Some(Token::One) => {
+                column += 1;
+                token += 1;
+            }
+            // 字面字符沿用标识符的大小写比较，通配符按原始字符计数。
+            Some(Token::Literal(ch))
+                if *ch == name[column]
+                    || MySqlPolicy.column_matches(
+                        &Ident::unquoted(ch.to_string()),
+                        &name[column].to_string(),
+                    ) =>
+            {
+                column += 1;
+                token += 1;
+            }
+            _ => match retry.as_mut() {
+                Some((matched, after_percent)) => {
+                    // 让最近的百分号多匹配一个字符，再比较后续模式。
+                    *matched += 1;
+                    (column, token) = (*matched, *after_percent);
+                }
+                None => return false,
+            },
+        }
+    }
+    tokens[token..]
+        .iter()
+        .all(|token| matches!(token, Token::Any))
+}
+
+#[cfg(test)]
+#[test]
+fn 字段列表通配符按字符匹配() {
+    for (name, pattern, expected) in [
+        ("任意", "", true),
+        ("", "", true),
+        ("", "%%", true),
+        ("", "_", false),
+        ("a中é", "A_É", true),
+        ("a中文é", "A_É", false),
+        ("列名", "_%", true),
+        ("abbbac", "%a%c", true),
+        ("abc", "a%d", false),
+        ("a%b_c", r"a\%b\_c", true),
+        ("axb_c", r"a\%b\_c", false),
+        (r"a\b", r"a\\b", true),
+        ("a\\", "a\\", true),
+    ] {
+        assert_eq!(
+            matches_field_list_pattern(name, pattern),
+            expected,
+            "{name:?}, {pattern:?}"
+        );
     }
 }
 
@@ -408,7 +529,7 @@ where
             }
         }
         QueryOutput::Rows { schema, mut stream } => {
-            let columns = match opensrv_columns(schema.as_ref()) {
+            let columns = match opensrv_columns(schema.as_ref(), "") {
                 Ok(columns) => columns,
                 Err(error) => {
                     write_error(results, &error).await?;
@@ -465,7 +586,7 @@ where
     }
 }
 
-fn opensrv_columns(schema: &arrow::datatypes::Schema) -> ferrolap_common::Result<Vec<Column>> {
+fn opensrv_columns(schema: &arrow::datatypes::Schema, table: &str) -> Result<Vec<Column>> {
     columns_for_schema(schema)?
         .into_iter()
         .map(|column| {
@@ -473,7 +594,7 @@ fn opensrv_columns(schema: &arrow::datatypes::Schema) -> ferrolap_common::Result
                 Error::internal(format!("unknown MySQL column type code {code}"))
             })?;
             Ok(Column {
-                table: String::new(),
+                table: table.to_owned(),
                 column: column.name,
                 collen: column.column_type.length,
                 coltype,
@@ -749,12 +870,52 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use ferrolap_common::ErrorKind;
+    use ferrolap_common::{AlreadyExistsTarget, DbId, ErrorKind, TxnId, TxnState};
     use ferrolap_protocol::{
         PreparedInfo, Principal, QueryOutput, ScalarParam, SessionHandle, StmtId,
     };
 
     use super::*;
+
+    #[test]
+    fn 字段列表错误码可转换为协议错误枚举() {
+        use ErrorKind::*;
+
+        for kind in [
+            Parse,
+            InvalidArgument,
+            NoDatabaseSelected,
+            DatabaseNotFound,
+            TableNotFound,
+            ColumnNotFound,
+            AmbiguousColumn,
+            AlreadyExists(AlreadyExistsTarget::Database),
+            AlreadyExists(AlreadyExistsTarget::Table),
+            AlreadyExists(AlreadyExistsTarget::UniqueKey),
+            AlreadyExists(AlreadyExistsTarget::Label {
+                db: DbId(1),
+                label: "load".to_owned(),
+                existing_txn: TxnId(1),
+                existing_state: TxnState::Prepare,
+            }),
+            AccessDenied,
+            Unsupported,
+            Conflict,
+            ResourceExhausted,
+            Timeout,
+            Cancelled,
+            Internal,
+        ] {
+            let errno = map_error_kind(&kind).errno;
+            if errno != 3024 {
+                assert_eq!(
+                    opensrv_mysql::ErrorKind::from(errno) as u16,
+                    errno,
+                    "{kind}"
+                );
+            }
+        }
+    }
 
     fn test_state(
         backend: Arc<dyn QueryBackend>,

@@ -50,6 +50,8 @@ pub enum ErrorKind {
     /// (config parse, listen_ip, duration format, grace-period check, empty label).
     /// Not SQL syntax: that is `Parse`. Format-decode errors of stored data stay `Internal`.
     InvalidArgument,
+    /// 会话尚未选择数据库。
+    NoDatabaseSelected,
     /// The requested database does not exist.
     DatabaseNotFound,
     /// The requested table does not exist.
@@ -81,6 +83,7 @@ impl fmt::Display for ErrorKind {
         match self {
             Self::Parse => f.write_str("parse"),
             Self::InvalidArgument => f.write_str("invalid argument"),
+            Self::NoDatabaseSelected => f.write_str("no database selected"),
             Self::DatabaseNotFound => f.write_str("database not found"),
             Self::TableNotFound => f.write_str("table not found"),
             Self::ColumnNotFound => f.write_str("column not found"),

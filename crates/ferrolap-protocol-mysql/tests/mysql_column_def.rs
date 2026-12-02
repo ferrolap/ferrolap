@@ -115,17 +115,19 @@ fn read_lenenc_bytes<'a>(buf: &'a [u8], index: &mut usize) -> &'a [u8] {
 }
 
 #[derive(Debug)]
-struct ColumnDef {
+struct ColumnDef<'a> {
+    table: &'a [u8],
+    trailing: &'a [u8],
     name: String,
     charset: u16,
     decimals: u8,
 }
 
-fn parse_column_definition41(payload: &[u8]) -> ColumnDef {
+fn parse_column_definition41(payload: &[u8]) -> ColumnDef<'_> {
     let mut index = 0;
     assert_eq!(read_lenenc_bytes(payload, &mut index), b"def");
     let _schema = read_lenenc_bytes(payload, &mut index);
-    let _table = read_lenenc_bytes(payload, &mut index);
+    let table = read_lenenc_bytes(payload, &mut index);
     let _org_table = read_lenenc_bytes(payload, &mut index);
     let name = read_lenenc_bytes(payload, &mut index);
     let _org_name = read_lenenc_bytes(payload, &mut index);
@@ -136,12 +138,14 @@ fn parse_column_definition41(payload: &[u8]) -> ColumnDef {
     );
     let charset = u16::from_le_bytes([payload[index], payload[index + 1]]);
     index += 2;
-    index += 4; // column length
+    index += 4; // 列长度
     let _type_code = payload[index];
     index += 1;
-    index += 2; // flags
+    index += 2; // 列标志
     let decimals = payload[index];
     ColumnDef {
+        table,
+        trailing: &payload[index + 3..],
         name: String::from_utf8(name.to_vec()).unwrap(),
         charset,
         decimals,
@@ -182,12 +186,6 @@ async fn column_definition41_carries_p1_charset_and_decimals() {
     );
     assert_eq!(index, count_payload.len());
 
-    let mut columns = Vec::new();
-    for _ in 0..count {
-        let (_seq, payload) = read_packet(&mut stream).await;
-        columns.push(parse_column_definition41(&payload));
-    }
-
     let expected = [
         ("v", 45u16, 0u8),
         ("b", 63, 0),
@@ -197,13 +195,101 @@ async fn column_definition41_carries_p1_charset_and_decimals() {
         ("t", 63, 6),
         ("id", 63, 0),
     ];
-    assert_eq!(columns.len(), expected.len());
-    for (got, (name, charset, decimals)) in columns.iter().zip(expected) {
+    assert_eq!(count as usize, expected.len());
+    for (name, charset, decimals) in expected {
+        let (_seq, payload) = read_packet(&mut stream).await;
+        let got = parse_column_definition41(&payload);
         assert_eq!(got.name, name);
+        assert!(got.trailing.is_empty());
+        assert!(got.table.is_empty());
         assert_eq!(
             (got.charset, got.decimals),
             (charset, decimals),
             "column {name}"
         );
     }
+}
+
+async fn request_field_list(stream: &mut TcpStream, table: &str, wildcard: &str) {
+    let mut body = vec![0x04];
+    body.extend_from_slice(table.as_bytes());
+    body.push(0);
+    body.extend_from_slice(wildcard.as_bytes());
+    write_packet(stream, 0, &body).await;
+}
+
+#[tokio::test]
+async fn 字段列表返回筛选后的列定义和协商的结束包() {
+    let server = start_engine().await;
+    let mut conn = mysql_async::Conn::new(opts(&server)).await.unwrap();
+    conn.query_drop("CREATE DATABASE fieldmeta").await.unwrap();
+    conn.query_drop(
+        r"CREATE TABLE fieldmeta.t (id INT, value_text VARCHAR(16), valueXtext VARCHAR(16),
+          value_bin VARBINARY, n DECIMAL(10,2), f FLOAT, d DOUBLE, stamp DATETIME,
+          `值列` INT, `尾\` INT)
+          DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1",
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    let all = [
+        ("id", 63, 0),
+        ("value_text", 45, 0),
+        ("valueXtext", 45, 0),
+        ("value_bin", 63, 0),
+        ("n", 63, 2),
+        ("f", 63, 31),
+        ("d", 63, 31),
+        ("stamp", 63, 6),
+        ("值列", 63, 0),
+        ("尾\\", 63, 0),
+    ];
+    for (caps, terminator) in [
+        (LOGIN_CAPS, &[0xfe, 0, 0, 0, 0, 0, 0][..]),
+        (LOGIN_CAPS & !CLIENT_DEPRECATE_EOF, &[0xfe, 0, 0, 0, 0][..]),
+    ] {
+        let mut stream = raw_login(server.local_addr(), caps).await;
+        for table in ["t", "fieldmeta.t"] {
+            request_field_list(&mut stream, table, "").await;
+            let (seq, error) = read_packet(&mut stream).await;
+            assert_eq!(seq, 1);
+            assert!(error.starts_with(b"\xff\x16\x04#3D000"), "{error:?}");
+        }
+
+        write_packet(&mut stream, 0, b"\x03USE fieldmeta").await;
+        assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+
+        for (table, wildcard, expected) in [
+            ("t", "", &all[..]),
+            ("t", "value%", &all[1..4]),
+            ("t", "value_text", &all[1..3]),
+            ("t", r"VALUE\_text", &all[1..2]),
+            ("t", "_列", &[("值列", 63, 0)]),
+            ("t", "尾\\", &[("尾\\", 63, 0)]),
+            ("t", "missing%", &all[0..0]),
+        ] {
+            request_field_list(&mut stream, table, wildcard).await;
+            let mut seq = 1;
+            for &(name, charset, decimals) in expected {
+                let (actual_seq, payload) = read_packet(&mut stream).await;
+                assert_eq!(actual_seq, seq);
+                seq += 1;
+                let column = parse_column_definition41(&payload);
+                assert_eq!(column.name, name);
+                assert_eq!(column.table, b"t");
+                assert_eq!((column.charset, column.decimals), (charset, decimals));
+                assert_eq!(column.trailing, &[0xfb]);
+            }
+            assert_eq!(read_packet(&mut stream).await, (seq, terminator.to_vec()));
+        }
+
+        for table in ["missing", "", "T", "fieldmeta.t"] {
+            request_field_list(&mut stream, table, "").await;
+            let (seq, error) = read_packet(&mut stream).await;
+            assert_eq!(seq, 1);
+            assert!(error.starts_with(b"\xff\x7a\x04#42S02"), "{error:?}");
+        }
+    }
+    server.shutdown().await.unwrap();
 }

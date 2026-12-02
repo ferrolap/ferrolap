@@ -21,14 +21,18 @@ impl Engine {
             .as_deref()
             .or(current)
             .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
+        self.catalog_table(database, &name.table).await
+    }
+
+    pub(super) async fn catalog_table(&self, database: &str, table: &str) -> Result<TableMeta> {
         let db = self.database(database).await?;
         self.catalog
-            .table_by_name(db.id, &name.table)
+            .table_by_name(db.id, table)
             .await?
             .ok_or_else(|| {
                 Error::new(
                     ErrorKind::TableNotFound,
-                    format!("table '{database}.{}' not found", name.table),
+                    format!("table '{database}.{table}' not found"),
                 )
             })
     }

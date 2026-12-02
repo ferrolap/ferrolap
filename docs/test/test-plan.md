@@ -255,7 +255,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | 任一账户（含缺省的隐式 root）空密码仅在回环监听时允许 | §6.2 | ✅ 任一账户 `password_sha1` 为空且监听非回环时**拒绝启动**并给出明确错误（Q-T12 的收紧，2026-11-27）；启动后空密码账户只有客户端按空密码证明通过才成功。单元级配置校验从 M0 做，拒绝启动行为在 M5 验收 | M0（校验）/ M5（拒绝启动） | 单元 + 集成 |
 | 错误密码 / 未知用户 | §6.6 | ✅ 1045 / 28000，文案不得泄露用户是否存在。P4 认证恒失败时可以暂时是上游 1698，必须登记；P5 起且 `authenticate` 可返回 Ok 之前必须改为 1045 | M5 | 客户端 |
 | `COM_QUERY` + 多语句 | §6.3 | ✅ 协议层拆分（P6）：多次 `execute`、按序多个结果集；中途失败则已成功结果仍发出随后跟 ERR。客户端未声明 `MULTI_STATEMENTS` 却发来多语句：拒绝并报错。P4 会话层对整段返回 Unsupported，可接受 | M5（多语句在 P6） | 客户端 |
-| `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | §6.3 | ✅ `COM_FIELD_LIST` 在 M5 签收前必须真正实现。P4 可按上游空 EOF 上线并登记差异，不能把空 EOF 当作最终交付 | M5 | 客户端 |
+| `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | §6.3 | ✅ `COM_FIELD_LIST` 已实现，线上包测试覆盖列定义、LIKE 过滤、空结果、查表错误及两种结束包 | M5 | 客户端 |
 | `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET`（二进制行协议） | §6.3 | ✅ M7 实现。M5 签收时这些命令须返回 1047，不得回 OK，不要用 1295 或其他码 | M7 | 客户端 |
 | `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | §6.3 | ⛔ 返回 1047，不得回 OK。P4（认证尚未成功）可登记上游写 OK 的差异后上线；`authenticate` 可返回 Ok 之前，至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL` 必须改为 1047（或等价失败）。其余未支持 / 未识别命令最迟随 P7、且必须在 M5 签收前改为 1047 | M5 | 客户端 |
 | `LOAD DATA LOCAL INFILE` | §6.3 | ⛔ | M5 | 客户端 |
@@ -626,7 +626,8 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   - 连接生命周期：`COM_PING`、`COM_QUIT`、客户端异常断开（半开连接）时服务端资源回收；查询执行中断开连接 → 查询被取消（不要故意跑完）；连接任务退出时必须调用 `close_session`（含 QUIT、错误、取消、对端掉线），漏调导致进程行泄漏视为实现缺陷；`max_connections` 达上限。
   - 并发：多个连接并发查询与 DDL；同一连接的命令顺序性。
   - 错误路径：超过 `max_allowed_packet` 的请求；畸形包。注意 opensrv 对精确匹配 `SELECT @@max_allowed_packet` 会拦截并写死 67108864，不走 `on_query`（已知差异）。`cargo fuzz` 覆盖 MySQL 包解析、SQL 解析（M6 再纳入 Stream Load 解码），放在 Linux 每日短时任务；**纳入费用估算，批准前禁用**（Q-T09）。
-  - 已知差异登记：事务语句每条独立提交；`ROLLBACK` 不撤销；P4 可先按上游上线的差额（`COM_FIELD_LIST` 仍为空 EOF，见[兼容性差异清单](../reference/compatibility-differences.md)；问候 collation 已改为 45，P4 时为 33；认证失败 1045、未支持命令 1047 已在 P5 修正；capability 后三位已在 P6 补上）；列 charset / decimals 已修正（P4 时字符列 33、decimals 恒 0，由 opensrv `66c6cd05` 与 #99 按 P1 写出），不再列为已知差异；FLOAT / DOUBLE 与 mysql CLI 的显示差异；`SELECT @@max_allowed_packet` 拦截。
+  - `COM_FIELD_LIST` 已实现，覆盖当前库查表、通配符及错误响应。
+  - 已知差异登记：事务语句每条独立提交；`ROLLBACK` 不撤销；P4 可先按上游上线的差额（问候 collation 已改为 45，P4 时为 33；认证失败 1045、未支持命令 1047 已在 P5 修正；capability 后三位已在 P6 补上）；列 charset / decimals 已修正（P4 时字符列 33、decimals 恒 0，由 opensrv `66c6cd05` 与 #99 按 P1 写出），不再列为已知差异；FLOAT / DOUBLE 与 mysql CLI 的显示差异；`SELECT @@max_allowed_packet` 拦截。
 
 #### M6 导入
 

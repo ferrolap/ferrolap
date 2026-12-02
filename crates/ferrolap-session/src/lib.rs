@@ -1325,6 +1325,15 @@ impl Engine {
         ]))
     }
 
+    fn protocol_session(&self, session: &SessionHandle) -> Result<Arc<SessionState>> {
+        self.protocol_sessions
+            .lock()
+            .unwrap()
+            .get(&session.id)
+            .cloned()
+            .ok_or_else(|| Error::invalid_argument(format!("session {} is not open", session.id)))
+    }
+
     async fn database(&self, name: &str) -> Result<DatabaseMeta> {
         self.catalog.database_by_name(name).await?.ok_or_else(|| {
             Error::new(
@@ -1709,15 +1718,7 @@ impl QueryBackend for Engine {
     }
 
     async fn execute(&self, session: &SessionHandle, sql: &str) -> Result<QueryOutput> {
-        let state = self
-            .protocol_sessions
-            .lock()
-            .unwrap()
-            .get(&session.id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::invalid_argument(format!("session {} is not open", session.id))
-            })?;
+        let state = self.protocol_session(session)?;
         EmbeddedSession {
             engine: self,
             id: session.id,
@@ -1726,6 +1727,21 @@ impl QueryBackend for Engine {
         }
         .execute_sql(sql)
         .await
+    }
+
+    async fn table_schema(
+        &self,
+        session: &SessionHandle,
+        database: Option<&str>,
+        table: &str,
+    ) -> Result<(String, arrow::datatypes::SchemaRef)> {
+        let state = self.protocol_session(session)?;
+        let current = state.database.lock().unwrap().clone();
+        let database = database
+            .or(current.as_deref())
+            .ok_or_else(|| Error::new(ErrorKind::NoDatabaseSelected, "no database selected"))?;
+        let table = self.catalog_table(database, table).await?;
+        Ok((table.name.clone(), ferrolap_query::table_schema(&table)))
     }
 
     async fn prepare(&self, _session: &SessionHandle, _sql: &str) -> Result<PreparedInfo> {
