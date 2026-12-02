@@ -1253,6 +1253,9 @@ impl Engine {
             id,
             cancel: cancel.clone(),
         };
+        if let Some(connection) = &session.state.connection {
+            connection.set_query_id(id);
+        }
         let ctx = QueryContext {
             query_id: id,
             group,

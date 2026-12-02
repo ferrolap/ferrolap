@@ -14,17 +14,21 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read};
+use std::future::Future;
+use std::io::{self, IoSlice, Read};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ferrolap_common::{Error, ErrorKind, MysqlConfig, Result};
 use ferrolap_protocol::{
     ClientInfo, Credential, IdentifierPolicyKind, ProtocolConnection, ProtocolStatement,
-    QueryBackend, QueryOutput, SessionHandle, SessionOptions, ShutdownSignal, SqlDialectKind,
+    QueryBackend, QueryBatchStream, QueryOutput, SessionHandle, SessionOptions, ShutdownSignal,
+    ShutdownWait, SqlDialectKind,
 };
 use ferrolap_sql::split_statements;
 use futures::StreamExt;
@@ -135,6 +139,7 @@ struct ConnectionState {
     salt: [u8; SALT_LEN],
     connection: Arc<ProtocolConnection>,
     responding: AtomicBool,
+    write_cancel: Mutex<Option<ShutdownWait>>,
     version: String,
     peer_host: String,
     /// 语句执行期间检测到客户端已断开（FIN、连接重置类错误、缓冲中完整的 COM_QUIT）时，
@@ -158,10 +163,16 @@ impl ConnectionState {
             salt,
             connection: Arc::new(ProtocolConnection::new(connect_id)),
             responding: AtomicBool::new(false),
+            write_cancel: Mutex::new(None),
             version,
             peer_host,
             disconnect: CancellationToken::new(),
         }
+    }
+    fn begin_query(&self, sql: &str) -> io::Result<ProtocolStatement<'_>> {
+        let statement = self.connection.begin(sql).ok_or_else(connection_killed)?;
+        *lock_mutex(&self.write_cancel) = Some(statement.cancel().cancelled());
+        Ok(statement)
     }
 }
 
@@ -305,8 +316,15 @@ where
             )),
             result = run_query(&self.state, query, results) => result,
         };
+        *lock_mutex(&self.state.write_cancel) = None;
         self.state.responding.store(false, Ordering::SeqCst);
-        result?;
+        if let Err(error) = result
+            && !error
+                .get_ref()
+                .is_some_and(|source| source.is::<InterruptedReply>())
+        {
+            return Err(error);
+        }
         if self.state.connection.closing().is_requested() {
             // opensrv 已把 OK 或 ERR 写入 TCP，退出命令循环以防执行后续命令。
             return Err(connection_killed());
@@ -480,6 +498,7 @@ async fn run_query<W>(
 where
     W: AsyncWrite + Send + Unpin,
 {
+    let mut statement = state.begin_query(query)?;
     let allow_multi = results
         .client_capabilities()
         .contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
@@ -508,12 +527,13 @@ where
     };
     let last = split.statements.len() - 1;
     let trailing_error = split.error.is_some();
-    for (index, sql) in split.statements.iter().enumerate() {
+    for (index, (sql, original)) in split.statements.iter().zip(split.originals).enumerate() {
         let more = index < last || trailing_error;
-        let info = if is_multi { sql } else { query };
-        let Some(mut statement) = state.connection.begin(info) else {
-            return Err(connection_killed());
-        };
+        if index > 0 {
+            statement = state.begin_query(original)?;
+        } else if is_multi {
+            statement.set_sql(original);
+        }
         let output = tokio::select! {
             biased;
             () = statement.cancel().cancelled() => Err(interrupted()),
@@ -521,26 +541,23 @@ where
         };
         let more = more && !state.connection.closing().is_requested();
         match output {
-            Ok(output) => match write_output(results, output, more, &mut statement).await? {
+            Ok(output) => match write_output(results, output, more, &statement).await? {
                 Some(mut next) => {
                     // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
                     // 写失败即返回，剩余语句不再执行。
                     next.flush_pending_more().await?;
+                    statement.finish();
                     results = next;
                 }
                 None => return Ok(()),
             },
             Err(error) => {
-                let error = if statement.finish() {
-                    interrupted()
-                } else {
-                    error
-                };
                 return write_error(results, &error).await;
             }
         }
     }
     if let Some(error) = split.error {
+        let _statement = state.begin_query(split.error_sql.unwrap_or(query))?;
         return write_error(results, &error).await;
     }
     Ok(())
@@ -564,7 +581,7 @@ async fn write_output<'a, W>(
     results: QueryResultWriter<'a, W>,
     output: QueryOutput,
     more: bool,
-    statement: &mut ProtocolStatement<'_>,
+    statement: &ProtocolStatement<'_>,
 ) -> io::Result<Option<QueryResultWriter<'a, W>>>
 where
     W: AsyncWrite + Send + Unpin,
@@ -575,10 +592,6 @@ where
             last_insert_id,
             warnings,
         } => {
-            if statement.finish() {
-                write_error(results, &interrupted()).await?;
-                return Ok(None);
-            }
             let ok = OkResponse {
                 affected_rows: rows,
                 last_insert_id: last_insert_id.unwrap_or(0),
@@ -600,7 +613,9 @@ where
                     return Ok(None);
                 }
             };
-            let mut writer = results.start(&columns).await?;
+            let mut writer =
+                write_while_streaming(results.start(&columns), statement.cancel(), &mut stream)
+                    .await?;
             let result = loop {
                 let batch = tokio::select! {
                     biased;
@@ -624,14 +639,11 @@ where
                             Some(bytes) => writer.write_col(bytes.as_slice())?,
                         }
                     }
-                    writer.end_row().await?;
+                    write_while_streaming(writer.end_row(), statement.cancel(), &mut stream)
+                        .await?;
                 }
             };
-            let result = if statement.finish() {
-                Err(interrupted())
-            } else {
-                result
-            };
+            drop(stream);
             if let Err(error) = result {
                 let mapped = map_error_kind(error.kind());
                 writer
@@ -650,6 +662,23 @@ where
                 Ok(None)
             }
         }
+    }
+}
+
+async fn write_while_streaming<T>(
+    write: impl Future<Output = io::Result<T>>,
+    cancel: &ShutdownSignal,
+    stream: &mut QueryBatchStream,
+) -> io::Result<T> {
+    tokio::pin!(write);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            // 立即释放查询结果流，取消包可以继续等待对端接收。
+            *stream = futures::stream::empty().boxed();
+            write.await
+        }
+        result = &mut write => result,
     }
 }
 
@@ -716,6 +745,127 @@ fn schedule_close(state: &ConnectionState) {
     state.cleanups.push(task);
 }
 
+/// 表示取消响应已完整写出，命令循环可以继续读取下一条命令。
+#[derive(Debug)]
+struct InterruptedReply;
+
+impl std::fmt::Display for InterruptedReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(INTERRUPTED)
+    }
+}
+
+impl std::error::Error for InterruptedReply {}
+
+/// 在无缓冲的连接写端检查取消，覆盖列头、行、结束包和错误包。
+struct QueryWrite<W> {
+    inner: W,
+    state: Arc<ConnectionState>,
+    remaining: usize,
+    continuation: bool,
+    interruption: Option<(Vec<u8>, usize)>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.get_mut()
+            .poll_packet(cx, buf, |inner, cx| Pin::new(inner).poll_write(cx, buf))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let Some(header) = bufs.iter().find(|buf| !buf.is_empty()) else {
+            return Poll::Ready(Ok(0));
+        };
+        self.get_mut().poll_packet(cx, header, |inner, cx| {
+            Pin::new(inner).poll_write_vectored(cx, bufs)
+        })
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // 生产连接直接使用套接字写端，没有用户态缓冲需要排空。
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl<W: AsyncWrite + Unpin> QueryWrite<W> {
+    fn poll_packet(
+        &mut self,
+        cx: &mut Context<'_>,
+        header: &[u8],
+        write: impl FnOnce(&mut W, &mut Context<'_>) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let cancelled = if self.interruption.is_some() {
+            true
+        } else {
+            lock_mutex(&self.state.write_cancel)
+                .as_mut()
+                .is_some_and(|wait| Pin::new(wait).poll(cx).is_ready())
+        };
+        if cancelled {
+            if self.remaining != 0 || self.continuation {
+                // 当前包已经部分写出，或者上一物理包要求续包。
+                // 此时插入 ERR 会破坏包边界，必须断开连接。
+                return Poll::Ready(Err(connection_killed()));
+            }
+            // PacketWriter 先提交完整的四字节头。原包尚未写出，
+            // 使用它的序号直接替换为 ERR。
+            let (packet, offset) = self
+                .interruption
+                .get_or_insert_with(|| interrupted_packet(header[3]));
+            while *offset < packet.len() {
+                let written = ready!(Pin::new(&mut self.inner).poll_write(cx, &packet[*offset..]))?;
+                if written == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                *offset += written;
+            }
+            self.interruption = None;
+            return Poll::Ready(Err(io::Error::other(InterruptedReply)));
+        }
+
+        let written = ready!(write(&mut self.inner, cx))?;
+        if written != 0 {
+            if self.remaining == 0 {
+                let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+                self.remaining = len + 4;
+                self.continuation = len == opensrv_mysql::U24_MAX;
+            }
+            self.remaining -= written;
+        }
+        Poll::Ready(Ok(written))
+    }
+}
+
+fn interrupted_packet(seq: u8) -> (Vec<u8>, usize) {
+    let mapped = map_error_kind(&ErrorKind::Cancelled);
+    let len = (9 + INTERRUPTED.len()) as u8;
+    let mut packet = vec![len, 0, 0, seq, 0xff];
+    packet.extend_from_slice(&mapped.errno.to_le_bytes());
+    packet.push(b'#');
+    packet.extend_from_slice(mapped.sqlstate.as_bytes());
+    packet.extend_from_slice(INTERRUPTED.as_bytes());
+    (packet, 0)
+}
+
 async fn drive_connection(
     stream: impl AsyncRead + AsyncWrite + Send + Unpin,
     peer_host: String,
@@ -742,10 +892,16 @@ async fn drive_connection(
         let (read, write) = tokio::io::split(stream);
         AsyncMysqlIntermediary::run_with_options(
             MysqlShim {
-                state: state_for_run,
+                state: Arc::clone(&state_for_run),
             },
             read,
-            write,
+            QueryWrite {
+                inner: write,
+                state: state_for_run,
+                remaining: 0,
+                continuation: false,
+                interruption: None,
+            },
             &IntermediaryOptions {
                 process_use_statement_on_query: true,
                 reject_connection_on_dbname_absence: false,
@@ -1074,7 +1230,7 @@ mod tests {
             let id_start = handshake[1..].iter().position(|&byte| byte == 0).unwrap() + 2;
             assert_eq!(&handshake[id_start..id_start + 4], &42u32.to_le_bytes());
 
-            let mut login = 0x0008_8200u32.to_le_bytes().to_vec();
+            let mut login = 0x000b_8200u32.to_le_bytes().to_vec();
             login.extend_from_slice(&0x00ff_ffffu32.to_le_bytes());
             login.push(45);
             login.extend_from_slice(&[0; 23]);
@@ -1100,6 +1256,24 @@ mod tests {
             assert!(row.ends_with(b"\x00\x10SHOW PROCESSLIST"));
             assert_eq!(receive(&mut client).await[0], 0xfe);
 
+            send(
+                &mut client,
+                0,
+                b"\x03BEGIN; /* skip */ ;  /* before */ SHOW FULL PROCESSLIST /* after */  ",
+            )
+            .await;
+            assert_eq!(receive(&mut client).await[0], 0);
+            assert_eq!(receive(&mut client).await, [8]);
+            for _ in 0..8 {
+                let _column = receive(&mut client).await;
+            }
+            assert_eq!(receive(&mut client).await[0], 0xfe);
+            let row = receive(&mut client).await;
+            let info = b"  /* before */ SHOW FULL PROCESSLIST /* after */  ";
+            assert!(row.ends_with(info));
+            assert_eq!(row[row.len() - info.len() - 1], info.len() as u8);
+            assert_eq!(receive(&mut client).await[0], 0xfe);
+
             send(&mut client, 0, b"\x03KILL QUERY 42").await;
             assert_eq!(receive(&mut client).await[0], 0);
             send(&mut client, 0, b"\x03KILL QUERY 4294967296").await;
@@ -1115,6 +1289,67 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn 写背压下取消时按包边界回错或断开() {
+        use tokio::io::AsyncReadExt;
+
+        for partial in [false, true] {
+            let (inner, mut client) = tokio::io::duplex(8);
+            let state = Arc::new(test_state(
+                Arc::new(RecordingBackend::allowing()),
+                CleanupRegistry::new(),
+            ));
+            let _statement = state.begin_query("SELECT 1").unwrap();
+            let mut writer = QueryWrite {
+                inner,
+                state: Arc::clone(&state),
+                remaining: 0,
+                continuation: false,
+                interruption: None,
+            };
+            let previous = [4, 0, 0, 1, 0, 0, 0, 0];
+            if !partial {
+                writer.write_all(&previous).await.unwrap();
+            }
+
+            let row = [8, 0, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8];
+            let mut write = Box::pin(writer.write_all(&row));
+            assert!(futures::poll!(&mut write).is_pending());
+            assert!(state.connection.kill(false, false));
+
+            if partial {
+                let error = write.await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+                drop(writer);
+                let mut received = Vec::new();
+                client.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, row[..8]);
+            } else {
+                let read = async {
+                    let mut received = [0; 8];
+                    client.read_exact(&mut received).await.unwrap();
+                    assert_eq!(received, previous);
+                    let header = client.read_u32_le().await.unwrap();
+                    assert_eq!(header >> 24, 2);
+                    let mut payload = vec![0; (header & 0x00ff_ffff) as usize];
+                    client.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(
+                        payload,
+                        b"\xff\x25\x05#70100Query execution was interrupted"
+                    );
+                };
+                let (result, ()) = tokio::join!(write, read);
+                assert!(
+                    result
+                        .unwrap_err()
+                        .get_ref()
+                        .unwrap()
+                        .is::<InterruptedReply>()
+                );
+            }
+        }
     }
 
     #[test]

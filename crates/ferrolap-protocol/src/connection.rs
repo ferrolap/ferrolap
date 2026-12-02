@@ -15,7 +15,14 @@ pub struct ProtocolConnection {
 struct Activity {
     since: Instant,
     retired: bool,
-    statement: Option<(String, ShutdownSignal)>,
+    statement: Option<ActiveStatement>,
+}
+
+#[derive(Debug)]
+struct ActiveStatement {
+    sql: String,
+    cancel: ShutdownSignal,
+    query_id: Option<u64>,
 }
 
 impl ProtocolConnection {
@@ -50,7 +57,11 @@ impl ProtocolConnection {
         }
         let cancel = ShutdownSignal::new();
         activity.since = Instant::now();
-        activity.statement = Some((sql.to_owned(), cancel.clone()));
+        activity.statement = Some(ActiveStatement {
+            sql: sql.to_owned(),
+            cancel: cancel.clone(),
+            query_id: None,
+        });
         Some(ProtocolStatement {
             connection: self,
             cancel,
@@ -69,14 +80,26 @@ impl ProtocolConnection {
         if activity.retired {
             return None;
         }
-        let sql = activity.statement.as_ref().map(|(sql, _)| {
+        let sql = activity.statement.as_ref().map(|statement| {
             if full {
-                sql.clone()
+                statement.sql.clone()
             } else {
-                sql.chars().take(100).collect()
+                statement.sql.chars().take(100).collect()
             }
         });
         Some((sql, activity.since.elapsed().as_secs()))
+    }
+
+    /// 准入后关联当前协议语句与内部查询编号。
+    pub fn set_query_id(&self, id: u64) {
+        if let Some(statement) = &mut self.activity.lock().unwrap().statement {
+            statement.query_id = Some(id);
+        }
+    }
+
+    /// 当前协议语句关联的内部查询编号。
+    pub fn query_id(&self) -> Option<u64> {
+        self.activity.lock().unwrap().statement.as_ref()?.query_id
     }
 
     /// 连接关闭请求。
@@ -90,8 +113,8 @@ impl ProtocolConnection {
         if activity.retired || self.closing.is_requested() {
             return false;
         }
-        if !own_connection && let Some((_, cancel)) = &activity.statement {
-            cancel.request();
+        if !own_connection && let Some(statement) = &activity.statement {
+            statement.cancel.request();
         }
         if close {
             self.closing.request();
@@ -108,6 +131,13 @@ pub struct ProtocolStatement<'a> {
 }
 
 impl ProtocolStatement<'_> {
+    /// 拆分后更新当前语句文本，保留接收时间与取消信号。
+    pub fn set_sql(&self, sql: &str) {
+        if let Some(statement) = &mut self.connection.activity.lock().unwrap().statement {
+            statement.sql = sql.to_owned();
+        }
+    }
+
     /// 当前语句的取消信号。
     pub fn cancel(&self) -> &ShutdownSignal {
         &self.cancel

@@ -19,8 +19,8 @@
 | P4 可先按上游上线的差额 | 问候 collation 45、列 charset 45 / 63 与 decimals、认证失败 1045、未支持命令 1047、后三位 capability 均已实现。M5 S1 已补齐预处理回调的 1047 / 08S01 | 剩余差额最迟随 P7、且必须在 M5 签收前修改 fork，改为 1047，不得回 OK：已登记语句的 `COM_STMT_SEND_LONG_DATA` 静默追加，未知语句 ID 的 `COM_STMT_EXECUTE` / `COM_STMT_SEND_LONG_DATA` 直接断开连接 | 2026-11-27 Q5 |
 | FLOAT / DOUBLE 文本 | Rust 最短十进制（`2.0` → `2`） | 不对齐 MySQL / DataFusion 显示；与 mysql CLI 的显示差异 | 2026-11-27 Q9（维持 #50） |
 | 协议进程列表与终止权限 | M5 无权限模型，所有已认证用户可查看和终止全部连接 | 权限落地时重新裁定 | Q13 |
-| 协议进程列表状态 | `State` 恒为空字符串，`Command` 只取 `Query` 和 `Sleep` | Q13 | 准入等待也计为 `Query` |
-| `KILL MUTATION` | 返回 1235 / 42000 | Q13 | M5 不支持 |
+| 协议进程列表状态 | `State` 恒为空字符串，`Command` 只取 `Query` 和 `Sleep` | 准入等待也计为 `Query` | Q13 |
+| `KILL MUTATION` | 返回 1235 / 42000 | M5 不支持 | Q13 |
 | `COM_PROCESS_INFO` / `COM_PROCESS_KILL` | fork 实现合入前返回 1047 / 08S01 | 合入后分别等同于普通 `SHOW PROCESSLIST`、`KILL CONNECTION` | Q13，M5 S5 |
 | `SELECT @@max_allowed_packet` | opensrv 对精确匹配拦截并写死 67108864，不走 `on_query` | 避免与系统变量表冲突；登记为已知差异或 compat 项 | 2026-11-27 Q5 |
 
