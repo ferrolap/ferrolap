@@ -16,7 +16,7 @@
 
 | 项 | Ferrolap 行为 | 对照 / 说明 | 决策 |
 | --- | --- | --- | --- |
-| P4 可先按上游上线的差额 | 问候 collation 已改为 45（`utf8mb4_general_ci`；P4 时写死 33）；列 charset / decimals 已修复（P4 历史行为是走上游 `QueryResultWriter` 时字符列 charset 写成 33、decimals 恒为 0，现由 opensrv `66c6cd05` 与 #99 按 P1 写出，见下表）；`COM_STMT_SEND_LONG_DATA` 静默追加（认证失败 1698 与未识别命令回 OK 已在 P5 由 fork 修正，见下表） | 相对设计目标（问候 collation 45、ColumnDefinition41 写出 §6.5 的 charset 45 / 63 与 decimals、错误密码 / 未知用户 1045、未支持命令 1047）的暂态差异。后三位 capability 已在 P6 补上；问候 collation 已改为 45；ColumnDefinition41 的 charset 45 / 63 与 decimals 已写出。其余项 M5 签收前须按裁定补齐。`authenticate` 可以返回 Ok 之前，必须先合入认证失败 1045，以及至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL` 不得回 OK | 2026-11-27 Q5 |
+| P4 可先按上游上线的差额 | 问候 collation 45、列 charset 45 / 63 与 decimals、认证失败 1045、未支持命令 1047、后三位 capability 均已实现。M5 S1 已补齐预处理回调的 1047 / 08S01 | 剩余差额最迟随 P7、且必须在 M5 签收前修改 fork，改为 1047，不得回 OK：已登记语句的 `COM_STMT_SEND_LONG_DATA` 静默追加，未知语句 ID 的 `COM_STMT_EXECUTE` / `COM_STMT_SEND_LONG_DATA` 直接断开连接 | 2026-11-27 Q5 |
 | FLOAT / DOUBLE 文本 | Rust 最短十进制（`2.0` → `2`） | 不对齐 MySQL / DataFusion 显示；与 mysql CLI 的显示差异 | 2026-11-27 Q9（维持 #50） |
 | `SELECT @@max_allowed_packet` | opensrv 对精确匹配拦截并写死 67108864，不走 `on_query` | 避免与系统变量表冲突；登记为已知差异或 compat 项 | 2026-11-27 Q5 |
 
@@ -32,7 +32,7 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 | `COM_FIELD_LIST` | **已实现** | 按表返回列定义 | ferrolap 只在当前库查基础表，不支持限定名，视图返回 1146。通配符按字符匹配，列名比较沿用标识符大小写规则。按客户端能力写出结束包 |
 | 未选择数据库 | `COM_FIELD_LIST` 返回 1046 / 3D000 | — | 需要当前库的 `SHOW` 路径仍返回 1049 / 42000 |
 | 认证失败 | **P5 已修正**：未知用户与错误密码一律 1045 / 28000，文案 `Access denied for user '<user>' (using password: YES/NO)`，不区分用户是否存在 | 1045 / 28000 | fork 改动 1；P4 时为 1698 |
-| 未支持命令 | **P5 已修正**：命令解析器不识别的命令（含 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL`）回 1047 / 08S01，不再回 OK。仍未改：`COM_STMT_SEND_LONG_DATA` 静默追加 | 其余设计点名的未支持命令最迟 P7 改为 1047 | fork 改动 2 |
+| 未支持命令 | **已实现 1047 / 08S01**。P5 由 fork 拒绝命令解析器未识别的命令（含 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL`、`COM_STMT_RESET`）。M5 S1 在 `COM_STMT_PREPARE` 和可达的 `COM_STMT_EXECUTE` 回调返回相同错误，保持到 M7 实现 `COM_STMT_*`。`COM_STMT_CLOSE` 按协议无响应 | 最迟随 P7、且必须在 M5 签收前修改 fork，改为 1047，不得回 OK：已登记语句的 `COM_STMT_SEND_LONG_DATA` 静默追加，未知语句 ID 的 `COM_STMT_EXECUTE` / `COM_STMT_SEND_LONG_DATA` 直接断开连接 | MVP §6.3、Q5.6、PQ-CM-06 |
 | `SELECT @@max_allowed_packet` | 精确匹配被上游拦截，固定返回 67108864，不进入 `on_query` | 与系统变量表一致，或继续作为 compat 项 | 避免和变量表冲突时误判为查询结果 |
 
 `server_version` 可配置，默认 `8.0.33-ferrolap`，不拼接产品版本号。问候插件固定 `mysql_native_password`，AuthSwitch 规则见 MVP §6.2（2026-11-27 P5 定案）：客户端首包插件名不是 `mysql_native_password` 就切换，与首个应答是否为空无关。P5 起口令由 `Engine::authenticate` 按 `[[auth.users]]` 校验。P6 起 `COM_QUERY` 在协议层按顶层分号拆开，对 `QueryBackend` 逐条 `execute` 并按序写出多个结果集；中途失败时已成功结果仍发出，随后跟 ERR，停止后续语句。每条语句的结果（含 OK / EOF 结束包）在执行下一条之前写出；写结果失败（对端已断开）时停止后续语句，连接退出路径照常调用 `close_session`。执行中断连取消（2026-11-27 Q12 定案）：语句执行期间，fork 的命令循环对读半边预读，字节追加进 opensrv 自己的包读缓冲（不 peek；预读追加后缓冲不超过 4 KiB）；读到 EOF（FIN）、连接重置 / 中止 / 断管，或缓冲头部凑成完整的 `COM_QUIT` 包时，经通用断连回调取消该连接的 `CancellationToken`：协议层丢弃整个查询处理（正在执行的语句、结果流与因背压挂起的写一并取消），多语句剩余部分不再执行，命令循环不再 flush 或读后续命令，连接随后退出并调用 `close_session`，进程行消失。管线式提前发来的其他数据（含不完整的包）不算断连：照常缓存给下一条命令，本条语句内停止继续预读，之后只能靠写失败发现断连。写结果失败时查询处理返回错误，同样丢弃当前语句、不执行剩余语句并结束连接。客户端未声明 `CLIENT_MULTI_STATEMENTS` 却发来多语句：整段拒绝（1235 / 42000），一条也不执行。单条语句末尾的分号仍是一条语句。会话层对未经拆分的整段多语句仍返回 Unsupported。与事务语句组合时仍是每条独立提交，`ROLLBACK` 不撤销已执行语句（#53 / §6.7）。QUIT 与认证失败、shutdown、对端断开共用同一条连接退出路径。MySQL 9.x / 8.x CLI 能否仅靠 AuthSwitch 连上仍待按 Q3.3 实测（P9），本文不预写结论。

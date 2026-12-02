@@ -256,8 +256,8 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | 错误密码 / 未知用户 | §6.6 | ✅ 1045 / 28000，文案不得泄露用户是否存在。P4 认证恒失败时可以暂时是上游 1698，必须登记；P5 起且 `authenticate` 可返回 Ok 之前必须改为 1045 | M5 | 客户端 |
 | `COM_QUERY` + 多语句 | §6.3 | ✅ 协议层拆分（P6）：多次 `execute`、按序多个结果集；中途失败则已成功结果仍发出随后跟 ERR。客户端未声明 `MULTI_STATEMENTS` 却发来多语句：拒绝并报错。P4 会话层对整段返回 Unsupported，可接受 | M5（多语句在 P6） | 客户端 |
 | `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | §6.3 | ✅ `COM_FIELD_LIST` 已实现，线上包测试覆盖列定义、LIKE 过滤、空结果、查表错误及两种结束包 | M5 | 客户端 |
-| `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET`（二进制行协议） | §6.3 | ✅ M7 实现。M5 签收时这些命令须返回 1047，不得回 OK，不要用 1295 或其他码 | M7 | 客户端 |
-| `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | §6.3 | ⛔ 返回 1047，不得回 OK。P4（认证尚未成功）可登记上游写 OK 的差异后上线；`authenticate` 可返回 Ok 之前，至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL` 必须改为 1047（或等价失败）。其余未支持 / 未识别命令最迟随 P7、且必须在 M5 签收前改为 1047 | M5 | 客户端 |
+| `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET`（二进制行协议） | §6.3、Q5.6、PQ-CM-06 | 已实现 `PREPARE`、`RESET` 和可达的 `EXECUTE` 回调返回 1047 / 08S01，保持到 M7。`CLOSE` 按协议无响应。未知语句 ID 的 `EXECUTE` 当前直接断开连接，最迟随 P7、且必须在 M5 签收前修改 fork，改为 1047，不得回 OK | M7 | 客户端 |
+| `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | §6.3、Q5.6、PQ-CM-06 | `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL` 已在 P5 实现 1047 / 08S01。已登记语句的 `COM_STMT_SEND_LONG_DATA` 静默追加，未知语句 ID 直接断开连接。这两种情况最迟随 P7、且必须在 M5 签收前修改 fork，改为 1047，不得回 OK | M5 | 客户端 |
 | `LOAD DATA LOCAL INFILE` | §6.3 | ⛔ | M5 | 客户端 |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | §6.7 | ✅ 接受，但每条语句独立提交（`ROLLBACK` 不撤销已执行语句，登记为已知差异） | M5 | `.slt` + 客户端 |
 | 未知 `SET`（仅 MySQL 形态的未知系统变量） | §6.7 | ✅ 接受并给 warning。不含 DataFusion 配置项 | M5 | 客户端 |
@@ -622,12 +622,12 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **用例设计思路**：
   - 握手 / 认证：正确 / 错误密码；未知用户（文案不得泄露用户是否存在）；空密码 + 非回环监听（任一账户）；客户端默认 `caching_sha2_password` 触发 AuthSwitch；`CLIENT_CONNECT_WITH_DB` 指定不存在的库（1049）。P4 须覆盖每连接随机 `salt()`。
   - 结果集：0 行、1 行、跨多个 RecordBatch 的大结果集（验证流式、不物化，观察 RSS）；超宽行；每种类型 + NULL；`Dictionary` / `Utf8View` / `LargeUtf8` 列；DECIMAL 补零；DATETIME 仅当微秒非零时追加 6 位；FLOAT/DOUBLE 最短十进制；Date32 非法年份拒绝；JSON / `CHAR(n)` / `VARCHAR(n)` 的 `LogicalType` 元数据。
-  - 多语句：成功 + 失败混合时的结果序列（已成功结果仍发出，随后跟 ERR）；未声明 `MULTI_STATEMENTS` 的多语句须拒绝。默认 flags 下必须跑多语句探测的是 CLI 8.4 与 mysqlclient（JDBC / PyMySQL 默认不宣告 `MULTI_STATEMENTS`，只在显式打开后对照）。`SHOW WARNINGS` 跟在「MySQL 形态未知系统变量」的未知 `SET` 之后（「未知 `SET` 接受并 warning」不覆盖 DataFusion 配置项）。变量名以 `datafusion.` 开头的 `SET`（包括 `datafusion.execution.*`、`optimizer.*`、`sql_parser.*`、`catalog.*`、`runtime.*`、`explain.*` 等全部前缀，无论写成一段还是多段标识符）必须返回 `Unsupported`（1235 / 42000），不得接受并 warning。M5 签收时，M7 之前的 `COM_STMT_*` 统一返回 1047，不要用 1295 或其他码。
+  - 多语句：成功 + 失败混合时的结果序列（已成功结果仍发出，随后跟 ERR）；未声明 `MULTI_STATEMENTS` 的多语句须拒绝。默认 flags 下必须跑多语句探测的是 CLI 8.4 与 mysqlclient（JDBC / PyMySQL 默认不宣告 `MULTI_STATEMENTS`，只在显式打开后对照）。`SHOW WARNINGS` 跟在「MySQL 形态未知系统变量」的未知 `SET` 之后（「未知 `SET` 接受并 warning」不覆盖 DataFusion 配置项）。变量名以 `datafusion.` 开头的 `SET`（包括 `datafusion.execution.*`、`optimizer.*`、`sql_parser.*`、`catalog.*`、`runtime.*`、`explain.*` 等全部前缀，无论写成一段还是多段标识符）必须返回 `Unsupported`（1235 / 42000），不得接受并 warning。预处理命令的 1047 / 08S01 实现范围、`CLOSE` 的无响应行为和 P7 待补项见 §2.10.2。
   - 连接生命周期：`COM_PING`、`COM_QUIT`、客户端异常断开（半开连接）时服务端资源回收；查询执行中断开连接 → 查询被取消（不要故意跑完）；连接任务退出时必须调用 `close_session`（含 QUIT、错误、取消、对端掉线），漏调导致进程行泄漏视为实现缺陷；`max_connections` 达上限。
   - 并发：多个连接并发查询与 DDL；同一连接的命令顺序性。
   - 错误路径：超过 `max_allowed_packet` 的请求；畸形包。注意 opensrv 对精确匹配 `SELECT @@max_allowed_packet` 会拦截并写死 67108864，不走 `on_query`（已知差异）。`cargo fuzz` 覆盖 MySQL 包解析、SQL 解析（M6 再纳入 Stream Load 解码），放在 Linux 每日短时任务；**纳入费用估算，批准前禁用**（Q-T09）。
   - `COM_FIELD_LIST` 已实现，覆盖当前库查表、通配符及错误响应。
-  - 已知差异登记：事务语句每条独立提交；`ROLLBACK` 不撤销；P4 可先按上游上线的差额（问候 collation 已改为 45，P4 时为 33；认证失败 1045、未支持命令 1047 已在 P5 修正；capability 后三位已在 P6 补上）；列 charset / decimals 已修正（P4 时字符列 33、decimals 恒 0，由 opensrv `66c6cd05` 与 #99 按 P1 写出），不再列为已知差异；FLOAT / DOUBLE 与 mysql CLI 的显示差异；`SELECT @@max_allowed_packet` 拦截。
+  - 已知差异登记：事务语句每条独立提交；`ROLLBACK` 不撤销；P4 可先按上游上线的差额（问候 collation 已改为 45，P4 时为 33；认证失败 1045、未识别命令 1047 已在 P5 修正；capability 后三位已在 P6 补上；预处理回调的 1047 / 08S01 已在 M5 S1 实现并保持到 M7，依据 MVP §6.3、Q5.6、PQ-CM-06；已登记语句的 `COM_STMT_SEND_LONG_DATA` 静默追加，以及未知语句 ID 的 `COM_STMT_EXECUTE` / `COM_STMT_SEND_LONG_DATA` 直接断开连接，均最迟随 P7、且必须在 M5 签收前修改 fork，改为 1047，不得回 OK）；列 charset / decimals 已修正（P4 时字符列 33、decimals 恒 0，由 opensrv `66c6cd05` 与 #99 按 P1 写出），不再列为已知差异；FLOAT / DOUBLE 与 mysql CLI 的显示差异；`SELECT @@max_allowed_packet` 拦截。
 
 #### M6 导入
 

@@ -254,8 +254,8 @@ where
         info: StatementMetaWriter<'a, W>,
     ) -> Result<(), Self::Error> {
         info.error(
-            opensrv_mysql::ErrorKind::ER_NOT_SUPPORTED_YET,
-            &b"prepared statements are not implemented"[..],
+            opensrv_mysql::ErrorKind::ER_UNKNOWN_COM_ERROR,
+            &b"Unknown command"[..],
         )
         .await?;
         Ok(())
@@ -267,7 +267,12 @@ where
         _params: ParamParser<'a>,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        reject_command(results).await
+        results
+            .error(
+                opensrv_mysql::ErrorKind::ER_UNKNOWN_COM_ERROR,
+                &b"Unknown command"[..],
+            )
+            .await
     }
 
     async fn on_close(&mut self, _stmt: u32) {}
@@ -604,18 +609,6 @@ fn opensrv_columns(schema: &arrow::datatypes::Schema, table: &str) -> Result<Vec
             })
         })
         .collect()
-}
-
-async fn reject_command<W>(results: QueryResultWriter<'_, W>) -> io::Result<()>
-where
-    W: AsyncWrite + Send + Unpin,
-{
-    results
-        .error(
-            opensrv_mysql::ErrorKind::ER_NOT_SUPPORTED_YET,
-            &b"command is not implemented"[..],
-        )
-        .await
 }
 
 /// Draw a scramble that is stable for one connection and different from
