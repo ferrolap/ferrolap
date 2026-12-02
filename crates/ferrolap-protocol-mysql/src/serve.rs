@@ -130,6 +130,11 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+struct WriteCancellation {
+    wait: ShutdownWait,
+    result_ended: bool,
+}
+
 /// Per-connection handshake state shared by the opensrv shim and the task
 /// that must close the session when that shim is finished.
 struct ConnectionState {
@@ -139,7 +144,7 @@ struct ConnectionState {
     salt: [u8; SALT_LEN],
     connection: Arc<ProtocolConnection>,
     responding: AtomicBool,
-    write_cancel: Mutex<Option<ShutdownWait>>,
+    write_cancel: Mutex<Option<WriteCancellation>>,
     version: String,
     peer_host: String,
     /// 语句执行期间检测到客户端已断开（FIN、连接重置类错误、缓冲中完整的 COM_QUIT）时，
@@ -171,7 +176,10 @@ impl ConnectionState {
     }
     fn begin_query(&self, sql: &str) -> io::Result<ProtocolStatement<'_>> {
         let statement = self.connection.begin(sql).ok_or_else(connection_killed)?;
-        *lock_mutex(&self.write_cancel) = Some(statement.cancel().cancelled());
+        *lock_mutex(&self.write_cancel) = Some(WriteCancellation {
+            wait: statement.cancel().cancelled(),
+            result_ended: false,
+        });
         Ok(statement)
     }
 }
@@ -476,6 +484,7 @@ fn connection_killed() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, "connection killed")
 }
 
+const INTERRUPTED_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const INTERRUPTED: &str = "Query execution was interrupted";
 
 fn interrupted() -> Error {
@@ -507,20 +516,22 @@ where
         let error = split
             .error
             .unwrap_or_else(|| Error::parse("expected a SQL statement"));
-        return write_error(results, &error).await;
+        return write_statement_error(results, &mut statement, &error).await;
     }
     let is_multi = split.statements.len() > 1 || split.error.is_some();
     if is_multi && !allow_multi {
-        return write_error(
+        return write_statement_error(
             results,
+            &mut statement,
             &Error::unsupported("multiple statements require CLIENT_MULTI_STATEMENTS"),
         )
         .await;
     }
     let session = lock_mutex(&state.session).as_ref().copied();
     let Some(session) = session else {
-        return write_error(
+        return write_statement_error(
             results,
+            &mut statement,
             &Error::internal("COM_QUERY received before a session was opened"),
         )
         .await;
@@ -541,26 +552,40 @@ where
         };
         let more = more && !state.connection.closing().is_requested();
         match output {
-            Ok(output) => match write_output(results, output, more, &statement).await? {
+            Ok(output) => match write_output(state, results, output, more, &mut statement).await? {
                 Some(mut next) => {
                     // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
                     // 写失败即返回，剩余语句不再执行。
                     next.flush_pending_more().await?;
-                    statement.finish();
                     results = next;
                 }
                 None => return Ok(()),
             },
             Err(error) => {
-                return write_error(results, &error).await;
+                return write_statement_error(results, &mut statement, &error).await;
             }
         }
     }
     if let Some(error) = split.error {
-        let _statement = state.begin_query(split.error_sql.unwrap_or(query))?;
-        return write_error(results, &error).await;
+        let mut statement = state.begin_query(split.error_sql.unwrap_or(query))?;
+        return write_statement_error(results, &mut statement, &error).await;
     }
     Ok(())
+}
+
+async fn write_statement_error<W>(
+    results: QueryResultWriter<'_, W>,
+    statement: &mut ProtocolStatement<'_>,
+    error: &Error,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    if statement.finish() {
+        write_error(results, &interrupted()).await
+    } else {
+        write_error(results, error).await
+    }
 }
 
 async fn write_error<W>(results: QueryResultWriter<'_, W>, error: &Error) -> io::Result<()>
@@ -578,10 +603,11 @@ where
 }
 
 async fn write_output<'a, W>(
+    state: &ConnectionState,
     results: QueryResultWriter<'a, W>,
     output: QueryOutput,
     more: bool,
-    statement: &ProtocolStatement<'_>,
+    statement: &mut ProtocolStatement<'_>,
 ) -> io::Result<Option<QueryResultWriter<'a, W>>>
 where
     W: AsyncWrite + Send + Unpin,
@@ -598,6 +624,12 @@ where
                 warnings,
                 ..OkResponse::default()
             };
+            // 提交结束包前在活动锁内检查取消并注销。随后到达的 KILL QUERY
+            // 看到的是空闲连接，即使结束包还在等待套接字可写。
+            if statement.finish() {
+                write_error(results, &interrupted()).await?;
+                return Ok(None);
+            }
             if more {
                 Ok(Some(results.complete_one(ok).await?))
             } else {
@@ -609,7 +641,7 @@ where
             let columns = match opensrv_columns(schema.as_ref(), "") {
                 Ok(columns) => columns,
                 Err(error) => {
-                    write_error(results, &error).await?;
+                    write_statement_error(results, statement, &error).await?;
                     return Ok(None);
                 }
             };
@@ -644,7 +676,15 @@ where
                 }
             };
             drop(stream);
+            let result = if statement.finish() {
+                Err(interrupted())
+            } else {
+                result
+            };
             if let Err(error) = result {
+                if let Some(cancel) = lock_mutex(&state.write_cancel).as_mut() {
+                    cancel.result_ended = true;
+                }
                 let mapped = map_error_kind(error.kind());
                 writer
                     .finish_error_with(
@@ -764,6 +804,7 @@ struct QueryWrite<W> {
     remaining: usize,
     continuation: bool,
     interruption: Option<(Vec<u8>, usize)>,
+    interruption_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
@@ -813,24 +854,36 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
         header: &[u8],
         write: impl FnOnce(&mut W, &mut Context<'_>) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
-        let cancelled = if self.interruption.is_some() {
-            true
-        } else {
+        let (cancelled, result_ended) =
             lock_mutex(&self.state.write_cancel)
                 .as_mut()
-                .is_some_and(|wait| Pin::new(wait).poll(cx).is_ready())
-        };
+                .map_or((false, false), |cancel| {
+                    (
+                        self.interruption_deadline.is_some()
+                            || Pin::new(&mut cancel.wait).poll(cx).is_ready(),
+                        cancel.result_ended,
+                    )
+                });
         if cancelled {
-            if self.remaining != 0 || self.continuation {
-                // 当前包已经部分写出，或者上一物理包要求续包。
-                // 此时插入 ERR 会破坏包边界，必须断开连接。
-                return Poll::Ready(Err(connection_killed()));
+            // 排完已写出的包及其续包，再在完整的消息边界发送 ERR。
+            // 两步共用一个期限。仅在对端持续不读且超时时关闭连接，
+            // 避免后续响应落在未写完的包内。
+            let deadline = self
+                .interruption_deadline
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(INTERRUPTED_WRITE_TIMEOUT)));
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "发送查询取消响应超时",
+                )));
             }
-            // PacketWriter 先提交完整的四字节头。原包尚未写出，
-            // 使用它的序号直接替换为 ERR。
+        }
+        if cancelled && self.remaining == 0 && (!self.continuation || result_ended) {
+            // 原包尚未写出，使用它的序号直接替换为 ERR。若结果流已经结束，
+            // 上一个满长包仍需空续包收尾，ERR 使用再下一个序号。
             let (packet, offset) = self
                 .interruption
-                .get_or_insert_with(|| interrupted_packet(header[3]));
+                .get_or_insert_with(|| interrupted_packet(header[3], self.continuation));
             while *offset < packet.len() {
                 let written = ready!(Pin::new(&mut self.inner).poll_write(cx, &packet[*offset..]))?;
                 if written == 0 {
@@ -839,6 +892,8 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
                 *offset += written;
             }
             self.interruption = None;
+            self.interruption_deadline = None;
+            self.continuation = false;
             return Poll::Ready(Err(io::Error::other(InterruptedReply)));
         }
 
@@ -855,10 +910,15 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
     }
 }
 
-fn interrupted_packet(seq: u8) -> (Vec<u8>, usize) {
+fn interrupted_packet(mut seq: u8, needs_empty_continuation: bool) -> (Vec<u8>, usize) {
     let mapped = map_error_kind(&ErrorKind::Cancelled);
     let len = (9 + INTERRUPTED.len()) as u8;
-    let mut packet = vec![len, 0, 0, seq, 0xff];
+    let mut packet = Vec::new();
+    if needs_empty_continuation {
+        packet.extend_from_slice(&[0, 0, 0, seq]);
+        seq = seq.wrapping_add(1);
+    }
+    packet.extend_from_slice(&[len, 0, 0, seq, 0xff]);
     packet.extend_from_slice(&mapped.errno.to_le_bytes());
     packet.push(b'#');
     packet.extend_from_slice(mapped.sqlstate.as_bytes());
@@ -901,6 +961,7 @@ async fn drive_connection(
                 remaining: 0,
                 continuation: false,
                 interruption: None,
+                interruption_deadline: None,
             },
             &IntermediaryOptions {
                 process_use_statement_on_query: true,
@@ -919,7 +980,7 @@ async fn drive_connection(
                 // 对端不读且套接字写阻塞时，超时后直接断开。
                 tokio::select! {
                     _ = shutdown.cancelled() => {}
-                    _ = tokio::time::timeout(Duration::from_secs(1), &mut drive) => {}
+                    _ = tokio::time::timeout(INTERRUPTED_WRITE_TIMEOUT, &mut drive) => {}
                 }
             }
         }
@@ -1197,23 +1258,38 @@ mod tests {
 
     use super::*;
 
+    use tokio::io::{AsyncReadExt, DuplexStream};
+    use tokio::sync::{Notify, oneshot};
+
+    async fn receive(client: &mut DuplexStream) -> Vec<u8> {
+        let header = client.read_u32_le().await.unwrap();
+        let mut payload = vec![0; (header & 0x00ff_ffff) as usize];
+        client.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    async fn send(client: &mut DuplexStream, seq: u8, payload: &[u8]) {
+        let header = ((u32::from(seq) << 24) | payload.len() as u32).to_le_bytes();
+        client.write_all(&header).await.unwrap();
+        client.write_all(payload).await.unwrap();
+    }
+
+    async fn 登录双工连接(client: &mut DuplexStream, id: u32) {
+        let handshake = receive(client).await;
+        let id_start = handshake[1..].iter().position(|&byte| byte == 0).unwrap() + 2;
+        assert_eq!(&handshake[id_start..id_start + 4], &id.to_le_bytes());
+
+        let mut login = 0x000b_8200u32.to_le_bytes().to_vec();
+        login.extend_from_slice(&0x00ff_ffffu32.to_le_bytes());
+        login.push(45);
+        login.extend_from_slice(&[0; 23]);
+        login.extend_from_slice(b"root\0\0mysql_native_password\0");
+        send(client, 1, &login).await;
+        assert_eq!(receive(client).await[0], 0);
+    }
+
     #[tokio::test]
     async fn 双工流验证握手编号和自身终止回包顺序() {
-        use tokio::io::{AsyncReadExt, DuplexStream};
-
-        async fn receive(client: &mut DuplexStream) -> Vec<u8> {
-            let header = client.read_u32_le().await.unwrap();
-            let mut payload = vec![0; (header & 0x00ff_ffff) as usize];
-            client.read_exact(&mut payload).await.unwrap();
-            payload
-        }
-
-        async fn send(client: &mut DuplexStream, seq: u8, payload: &[u8]) {
-            let header = ((u32::from(seq) << 24) | payload.len() as u32).to_le_bytes();
-            client.write_all(&header).await.unwrap();
-            client.write_all(payload).await.unwrap();
-        }
-
         tokio::time::timeout(Duration::from_secs(5), async {
             let (stream, mut client) = tokio::io::duplex(4096);
             let cleanups = CleanupRegistry::new();
@@ -1226,17 +1302,7 @@ mod tests {
                 ShutdownSignal::new(),
                 Arc::clone(&cleanups),
             ));
-            let handshake = receive(&mut client).await;
-            let id_start = handshake[1..].iter().position(|&byte| byte == 0).unwrap() + 2;
-            assert_eq!(&handshake[id_start..id_start + 4], &42u32.to_le_bytes());
-
-            let mut login = 0x000b_8200u32.to_le_bytes().to_vec();
-            login.extend_from_slice(&0x00ff_ffffu32.to_le_bytes());
-            login.push(45);
-            login.extend_from_slice(&[0; 23]);
-            login.extend_from_slice(b"root\0\0mysql_native_password\0");
-            send(&mut client, 1, &login).await;
-            assert_eq!(receive(&mut client).await[0], 0);
+            登录双工连接(&mut client, 42).await;
 
             send(&mut client, 0, b"\x03SELECT CONNECTION_ID()").await;
             assert_eq!(receive(&mut client).await, [1]);
@@ -1291,65 +1357,232 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn 写背压下取消时按包边界回错或断开() {
-        use tokio::io::AsyncReadExt;
+    // 记录双工写端进入 Pending 的时刻，也可暂停首字节以固定结束包提交窗口。
+    #[derive(Default)]
+    struct 写入协作点 {
+        pending: Notify,
+        pause: Mutex<Option<oneshot::Receiver<()>>>,
+    }
 
-        for partial in [false, true] {
-            let (inner, mut client) = tokio::io::duplex(8);
-            let state = Arc::new(test_state(
-                Arc::new(RecordingBackend::allowing()),
-                CleanupRegistry::new(),
-            ));
-            let _statement = state.begin_query("SELECT 1").unwrap();
-            let mut writer = QueryWrite {
-                inner,
-                state: Arc::clone(&state),
-                remaining: 0,
-                continuation: false,
-                interruption: None,
-            };
-            let previous = [4, 0, 0, 1, 0, 0, 0, 0];
-            if !partial {
-                writer.write_all(&previous).await.unwrap();
+    struct 双工写端 {
+        inner: tokio::io::WriteHalf<DuplexStream>,
+        probe: Arc<写入协作点>,
+    }
+
+    impl AsyncWrite for 双工写端 {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            {
+                let mut pause = lock_mutex(&self.probe.pause);
+                if let Some(resume) = pause.as_mut() {
+                    if Pin::new(resume).poll(cx).is_pending() {
+                        self.probe.pending.notify_one();
+                        return Poll::Pending;
+                    }
+                    *pause = None;
+                }
             }
-
-            let row = [8, 0, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8];
-            let mut write = Box::pin(writer.write_all(&row));
-            assert!(futures::poll!(&mut write).is_pending());
-            assert!(state.connection.kill(false, false));
-
-            if partial {
-                let error = write.await.unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-                drop(writer);
-                let mut received = Vec::new();
-                client.read_to_end(&mut received).await.unwrap();
-                assert_eq!(received, row[..8]);
-            } else {
-                let read = async {
-                    let mut received = [0; 8];
-                    client.read_exact(&mut received).await.unwrap();
-                    assert_eq!(received, previous);
-                    let header = client.read_u32_le().await.unwrap();
-                    assert_eq!(header >> 24, 2);
-                    let mut payload = vec![0; (header & 0x00ff_ffff) as usize];
-                    client.read_exact(&mut payload).await.unwrap();
-                    assert_eq!(
-                        payload,
-                        b"\xff\x25\x05#70100Query execution was interrupted"
-                    );
-                };
-                let (result, ()) = tokio::join!(write, read);
-                assert!(
-                    result
-                        .unwrap_err()
-                        .get_ref()
-                        .unwrap()
-                        .is::<InterruptedReply>()
-                );
+            let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if result.is_pending() {
+                self.probe.pending.notify_one();
             }
+            result
         }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn 终止查询处理持续背压和恢复读取及结束包提交() {
+        enum 写入场景 {
+            持续背压,
+            恢复读取,
+            结束包已提交,
+        }
+        use 写入场景::*;
+
+        for 场景 in [持续背压, 恢复读取, 结束包已提交] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let backend: Arc<dyn QueryBackend> = Arc::new(ferrolap_session::Engine::open());
+                let cleanups = CleanupRegistry::new();
+                let (target, mut client) = tokio::io::duplex(256);
+                let (read, inner) = tokio::io::split(target);
+                let probe = Arc::new(写入协作点::default());
+                let target = tokio::io::join(
+                    read,
+                    双工写端 {
+                        inner,
+                        probe: Arc::clone(&probe),
+                    },
+                );
+                let (killer, mut observer) = tokio::io::duplex(4096);
+                let shutdown = ShutdownSignal::new();
+                let mut target_task = tokio::spawn(drive_connection(
+                    target,
+                    "127.0.0.1:33060".into(),
+                    42,
+                    default_version(),
+                    Arc::clone(&backend),
+                    shutdown.clone(),
+                    Arc::clone(&cleanups),
+                ));
+                let killer_task = tokio::spawn(drive_connection(
+                    killer,
+                    "127.0.0.1:33061".into(),
+                    43,
+                    default_version(),
+                    backend,
+                    shutdown.clone(),
+                    Arc::clone(&cleanups),
+                ));
+                登录双工连接(&mut client, 42).await;
+                登录双工连接(&mut observer, 43).await;
+
+                let (resume, pause) = oneshot::channel();
+                let sql = match 场景 {
+                    持续背压 | 恢复读取 => {
+                        b"\x03SELECT n FROM generate_series(1, 8192) AS t(n); SELECT 2".as_slice()
+                    }
+                    结束包已提交 => {
+                        *lock_mutex(&probe.pause) = Some(pause);
+                        b"\x03BEGIN; SELECT 2".as_slice()
+                    }
+                };
+                send(&mut client, 0, sql).await;
+                probe.pending.notified().await;
+                send(&mut observer, 0, b"\x03KILL QUERY 42").await;
+                assert_eq!(receive(&mut observer).await[0], 0);
+
+                match 场景 {
+                    持续背压 => {
+                        // 始终不读目标端，连旧包也不排空。只有写入超时才能结束等待。
+                        (&mut target_task).await.unwrap();
+                        // 连接任务先退出，再读取剩余字节以确认 EOF。
+                        let mut received = Vec::new();
+                        client.read_to_end(&mut received).await.unwrap();
+                        assert_eq!(received.len(), 256);
+                    }
+                    恢复读取 => loop {
+                        let payload = receive(&mut client).await;
+                        if payload[0] == 0xff {
+                            assert_eq!(
+                                payload,
+                                b"\xff\x25\x05#70100Query execution was interrupted"
+                            );
+                            break;
+                        }
+                    },
+                    结束包已提交 => {
+                        // 成功结束包已选定，首字节仍未写出。此时 KILL QUERY 是空操作。
+                        resume.send(()).unwrap();
+                        let ok = receive(&mut client).await;
+                        assert_eq!(ok[0], 0);
+                        assert_ne!(ok[3] & 8, 0);
+                        assert_eq!(receive(&mut client).await, [1]);
+                        let _column = receive(&mut client).await;
+                        assert_eq!(receive(&mut client).await[0], 0xfe);
+                        assert_eq!(receive(&mut client).await, b"\x012");
+                        assert_eq!(receive(&mut client).await[0], 0xfe);
+                    }
+                }
+                if !matches!(场景, 持续背压) {
+                    // 恢复读取时，下一个包必须是 PING 的 OK，批次的第二条语句应已跳过。
+                    send(&mut client, 0, &[0x0e]).await;
+                    assert_eq!(receive(&mut client).await[0], 0);
+                    drop(client);
+                    target_task.await.unwrap();
+                }
+                shutdown.request();
+                killer_task.await.unwrap();
+                cleanups.join_all().await;
+            })
+            .await
+            .expect("等待终止查询流程完成");
+        }
+    }
+
+    #[tokio::test]
+    async fn 终止查询先写完半包再回中断错误() {
+        let (inner, mut client) = tokio::io::duplex(8);
+        let state = Arc::new(test_state(
+            Arc::new(RecordingBackend::allowing()),
+            CleanupRegistry::new(),
+        ));
+        let _statement = state.begin_query("SELECT 1").unwrap();
+        let mut writer = QueryWrite {
+            inner,
+            state: Arc::clone(&state),
+            remaining: 0,
+            continuation: false,
+            interruption: None,
+            interruption_deadline: None,
+        };
+        let row = [8, 0, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8];
+        let next_header = [5, 0, 0, 3];
+        let mut write = Box::pin(async {
+            writer.write_all(&row).await?;
+            writer.write_all(&next_header).await
+        });
+        assert!(futures::poll!(&mut write).is_pending());
+        assert!(state.connection.kill(false, false));
+
+        let read = async {
+            // 当前包部分写出后，先收齐该包，才能在下一序号读取 ERR。
+            let mut received = [0; 12];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, row);
+            let header = client.read_u32_le().await.unwrap();
+            assert_eq!(header >> 24, 3);
+            let mut payload = vec![0; (header & 0x00ff_ffff) as usize];
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(
+                payload,
+                b"\xff\x25\x05#70100Query execution was interrupted"
+            );
+        };
+        let (result, ()) = tokio::join!(write, read);
+        assert!(
+            result
+                .unwrap_err()
+                .get_ref()
+                .unwrap()
+                .is::<InterruptedReply>()
+        );
+    }
+
+    #[tokio::test]
+    async fn 终止查询的替代包也受写入期限限制() {
+        let (inner, _client) = tokio::io::duplex(8);
+        let state = Arc::new(test_state(
+            Arc::new(RecordingBackend::allowing()),
+            CleanupRegistry::new(),
+        ));
+        let _statement = state.begin_query("SELECT 1").unwrap();
+        let mut writer = QueryWrite {
+            inner,
+            state: Arc::clone(&state),
+            remaining: 0,
+            continuation: false,
+            interruption: None,
+            interruption_deadline: None,
+        };
+        // 完整的旧包恰好填满缓冲，后续 1317 连首字节也无法写出。
+        writer.write_all(&[4, 0, 0, 1, 0, 0, 0, 0]).await.unwrap();
+        assert!(state.connection.kill(false, false));
+        let error = tokio::time::timeout(Duration::from_secs(3), writer.write_all(&[5, 0, 0, 2]))
+            .await
+            .expect("替代包应在期限内结束等待")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
