@@ -918,6 +918,8 @@ level = "info"
 dir = "./log"
 ```
 
+`[mysql] max_connections` 已实现，默认 1024。超限时在握手前返回 1040 / 08004（`Too many connections`）。
+
 `password_sha1` 的编码与空密码策略见 §6.2。`server_version` 默认 `8.0.33-ferrolap`，不要拼产品版本号。
 
 所有配置项都可以用环境变量覆盖（`FERROLAP__MYSQL__PORT=9030` 形式）。`[storage.cache]` 两项占用的内存不计入 `query.memory_limit`，部署时需要一并预留。导入单次有效上限 = min(请求头 `load_mem_limit` 或 `load_memory_quota`, 进程内存 × `load_memory_limit`)。用户导入合计（含阶段 1 的 Routine Load）不超过 `load_memory_global_limit`（30%）；维护任务不超过 `maintenance_memory_limit`（15%）；两者之和不超过 `non_query_memory_limit`（40%）。30% 内部同步导入优先，Routine Load 只用余量。内存紧张时让路顺序：维护任务 → Routine Load → 同步导入。不得因 Routine Load 或维护占用内存而对正在等待的同步导入返回 `ResourceExhausted`；只有这次同步导入自身就会使**同步导入合计**超过 30% 时，才对它返回 `ResourceExhausted`。Routine Load 在阶段 1 落地，阶段 0 先把上述规则和接口留好。

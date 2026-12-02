@@ -15,6 +15,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -30,8 +31,8 @@ use opensrv_mysql::{
     DisconnectHook, InitWriter, IntermediaryOptions, ListFieldsWriter, OkResponse, ParamParser,
     QueryResultWriter, StatementMetaWriter,
 };
-use tokio::io::AsyncWrite;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -703,12 +704,52 @@ async fn drive_connection(
     schedule_close(&state);
 }
 
+/// 名额随连接任务释放，也覆盖握手失败和任务取消。
+struct ConnectionSlot(Arc<AtomicU32>);
+
+impl ConnectionSlot {
+    fn try_acquire(active: &Arc<AtomicU32>, limit: u32) -> Option<Self> {
+        let mut count = active.load(Ordering::Relaxed);
+        while count < limit {
+            match active.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(active))),
+                Err(current) => count = current,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn reject_connection(mut stream: TcpStream) -> io::Result<()> {
+    // ERR 负载以 0xff 和小端错误码 1040 开头。
+    const PAYLOAD: &[u8] = b"\xff\x10\x04#08004Too many connections";
+    // 负载长度占低三字节，首包序号为 0。
+    stream
+        .write_all(&(PAYLOAD.len() as u32).to_le_bytes())
+        .await?;
+    stream.write_all(PAYLOAD).await?;
+    stream.flush().await
+}
+
 async fn accept_loop(
     listener: TcpListener,
     version: String,
+    max_connections: u32,
     backend: Arc<dyn QueryBackend>,
     shutdown: ShutdownSignal,
 ) -> Result<()> {
+    let active = Arc::new(AtomicU32::new(0));
     let cleanups = CleanupRegistry::new();
     let mut next_id = 1u32;
     let mut tasks = Vec::new();
@@ -737,6 +778,14 @@ async fn accept_loop(
                 if shutdown.is_requested() {
                     break;
                 }
+                let Some(slot) = ConnectionSlot::try_acquire(&active, max_connections) else {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = reject_connection(stream) => {}
+                    }
+                    continue;
+                };
                 let connect_id = next_id;
                 next_id = next_id.wrapping_add(1).max(1);
                 let backend = Arc::clone(&backend);
@@ -744,6 +793,7 @@ async fn accept_loop(
                 let shutdown = shutdown.clone();
                 let cleanups = Arc::clone(&cleanups);
                 tasks.push(tokio::spawn(async move {
+                    let _slot = slot;
                     drive_connection(
                         stream,
                         peer.ip().to_string(),
@@ -825,10 +875,11 @@ pub(crate) fn tokio_listener(listener: std::net::TcpListener) -> Result<TcpListe
 pub(crate) async fn serve_listener(
     listener: TcpListener,
     version: String,
+    max_connections: u32,
     backend: Arc<dyn QueryBackend>,
     shutdown: ShutdownSignal,
 ) -> Result<()> {
-    accept_loop(listener, version, backend, shutdown).await
+    accept_loop(listener, version, max_connections, backend, shutdown).await
 }
 
 pub(crate) fn listening(

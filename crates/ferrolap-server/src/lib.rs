@@ -205,7 +205,10 @@ impl Server {
         }
         let listen = config.validate()?;
         self.check_listen_address(listen)?;
-        let frontend = MysqlFrontend::with_server_version(config.mysql.server_version.clone())?;
+        let frontend = MysqlFrontend::with_connection_limit(
+            config.mysql.server_version.clone(),
+            config.mysql.max_connections,
+        )?;
         let addr = SocketAddr::new(listen, config.mysql.port);
         let engine = Arc::clone(
             self.engine
@@ -660,8 +663,9 @@ fn build_frontends(config: &Config, engine: &Engine) -> Result<Vec<Box<dyn Proto
     let _ = engine.executor_name();
     let mut frontends: Vec<Box<dyn ProtocolFrontend>> = Vec::new();
     if config.mysql.enabled {
-        frontends.push(Box::new(MysqlFrontend::with_server_version(
+        frontends.push(Box::new(MysqlFrontend::with_connection_limit(
             config.mysql.server_version.clone(),
+            config.mysql.max_connections,
         )?));
     }
     Ok(frontends)
@@ -681,7 +685,10 @@ pub async fn start_mysql(config: &Config, engine: Arc<Engine>) -> Result<MysqlSe
     let listen = config.validate()?;
     // The engine may come from another configuration than `config`.
     engine.check_listen_address(listen)?;
-    let frontend = MysqlFrontend::with_server_version(config.mysql.server_version.clone())?;
+    let frontend = MysqlFrontend::with_connection_limit(
+        config.mysql.server_version.clone(),
+        config.mysql.max_connections,
+    )?;
     let backend: Arc<dyn QueryBackend> = engine;
     frontend
         .start(SocketAddr::new(listen, config.mysql.port), backend)
