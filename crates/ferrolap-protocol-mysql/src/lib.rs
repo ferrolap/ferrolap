@@ -33,6 +33,7 @@ pub use serve::MysqlServer;
 /// returns only after shutdown.
 pub struct MysqlFrontend {
     server_version: String,
+    max_connections: u32,
 }
 
 impl MysqlFrontend {
@@ -40,6 +41,7 @@ impl MysqlFrontend {
     pub fn new() -> Self {
         Self {
             server_version: serve::default_version(),
+            max_connections: ferrolap_common::MysqlConfig::DEFAULT_MAX_CONNECTIONS,
         }
     }
 
@@ -48,8 +50,25 @@ impl MysqlFrontend {
     /// The string is sent as-is. An empty string is rejected. The product
     /// version is not appended.
     pub fn with_server_version(server_version: impl Into<String>) -> Result<Self> {
+        Self::with_connection_limit(
+            server_version,
+            ferrolap_common::MysqlConfig::DEFAULT_MAX_CONNECTIONS,
+        )
+    }
+
+    /// 指定问候版本与连接数上限。
+    pub fn with_connection_limit(
+        server_version: impl Into<String>,
+        max_connections: u32,
+    ) -> Result<Self> {
+        if max_connections == 0 {
+            return Err(ferrolap_common::Error::invalid_argument(
+                "mysql.max_connections 必须大于 0",
+            ));
+        }
         Ok(Self {
             server_version: serve::parse_server_version(server_version)?,
+            max_connections,
         })
     }
 
@@ -81,9 +100,15 @@ impl MysqlFrontend {
         })?;
         let shutdown = ShutdownSignal::new();
         let task_shutdown = shutdown.clone();
-        let version = self.server_version;
         let join = tokio::spawn(async move {
-            serve::serve_listener(listener, version, backend, task_shutdown).await
+            serve::serve_listener(
+                listener,
+                self.server_version,
+                self.max_connections,
+                backend,
+                task_shutdown,
+            )
+            .await
         });
         Ok(serve::listening(local_addr, shutdown, join))
     }
@@ -111,7 +136,14 @@ impl ProtocolFrontend for MysqlFrontend {
         shutdown: ShutdownSignal,
     ) -> Result<()> {
         let listener = serve::tokio_listener(listener)?;
-        serve::serve_listener(listener, self.server_version, backend, shutdown).await
+        serve::serve_listener(
+            listener,
+            self.server_version,
+            self.max_connections,
+            backend,
+            shutdown,
+        )
+        .await
     }
 }
 

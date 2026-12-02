@@ -89,6 +89,9 @@ pub struct MysqlConfig {
     /// identifier expose it elsewhere (for example `@@version_comment`).
     #[serde(default = "default_server_version")]
     pub server_version: String,
+    /// 同时接纳的连接数上限，包含握手中的连接。
+    #[serde(default = "default_mysql_max_connections")]
+    pub max_connections: u32,
 }
 
 impl MysqlConfig {
@@ -96,6 +99,8 @@ impl MysqlConfig {
     pub const DEFAULT_PORT: u16 = 9030;
     /// Default Protocol 10 `server_version`. This is the whole greeting string.
     pub const DEFAULT_SERVER_VERSION: &'static str = "8.0.33-ferrolap";
+    /// 默认连接数上限。
+    pub const DEFAULT_MAX_CONNECTIONS: u32 = 1024;
 }
 
 /// PostgreSQL frontend settings.
@@ -437,6 +442,10 @@ fn default_server_version() -> String {
     MysqlConfig::DEFAULT_SERVER_VERSION.to_owned()
 }
 
+fn default_mysql_max_connections() -> u32 {
+    MysqlConfig::DEFAULT_MAX_CONNECTIONS
+}
+
 fn default_stream_load_max_timeout() -> String {
     "30m".to_owned()
 }
@@ -496,6 +505,7 @@ impl Default for MysqlConfig {
             enabled: default_true(),
             port: default_mysql_port(),
             server_version: default_server_version(),
+            max_connections: default_mysql_max_connections(),
         }
     }
 }
@@ -688,6 +698,9 @@ impl Config {
             return Err(Error::invalid_argument(
                 "mysql.server_version must not be empty or contain a NUL byte",
             ));
+        }
+        if self.mysql.max_connections == 0 {
+            return Err(Error::invalid_argument("mysql.max_connections 必须大于 0"));
         }
         for (field, raw) in [
             ("server.queue_timeout", &self.server.queue_timeout),
@@ -884,6 +897,32 @@ mod tests {
         assert!(cfg.mysql.enabled);
         assert_eq!(cfg.mysql.port, 9030);
         assert_eq!(cfg.mysql.server_version, "8.0.33-ferrolap");
+    }
+
+    #[test]
+    fn mysql连接上限默认为1024() {
+        assert_eq!(MysqlConfig::default().max_connections, 1024);
+        for settings in [
+            "",
+            "[mysql]\nport = 3306\n",
+            include_str!("../../../conf/ferrolap.toml"),
+        ] {
+            let cfg = Config::load_str(settings).unwrap();
+            assert_eq!(cfg.mysql.max_connections, 1024);
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn mysql连接上限可配置且拒绝零值() {
+        let cfg = Config::load_str("[mysql]\nmax_connections = 2\n").unwrap();
+        assert_eq!(cfg.mysql.max_connections, 2);
+        cfg.validate().unwrap();
+
+        let cfg = Config::load_str("[mysql]\nmax_connections = 0\n").unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("mysql.max_connections"));
     }
 
     #[test]

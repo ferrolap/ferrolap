@@ -189,6 +189,67 @@ async fn read_packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     .expect("server did not answer within 10s")
 }
 
+async fn connect_after_slot_release(
+    server: &MysqlServer,
+    password: &str,
+) -> mysql_async::Result<mysql_async::Conn> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match mysql_async::Conn::new(opts(server, "app", password)).await {
+                Err(mysql_async::Error::Server(err)) if err.code == 1040 => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .expect("连接名额未在 10 秒内释放")
+}
+
+#[tokio::test]
+async fn 握手占用名额且断连和认证失败后释放() {
+    let engine = engine_with_app();
+    let server = MysqlFrontend::with_connection_limit("8.0.33-ferrolap", 1)
+        .unwrap()
+        .start("127.0.0.1:0".parse().unwrap(), engine)
+        .await
+        .unwrap();
+
+    let mut pending = TcpStream::connect(server.local_addr()).await.unwrap();
+    let (seq, greeting) = read_packet(&mut pending).await;
+    assert_eq!(seq, 0);
+    assert_eq!(greeting[0], 10);
+
+    let mut rejected = TcpStream::connect(server.local_addr()).await.unwrap();
+    let (seq, payload) = read_packet(&mut rejected).await;
+    assert_eq!(seq, 0);
+    assert_eq!(err_code(&payload), (1040, "08004".to_owned()));
+    assert_eq!(payload[3], b'#');
+    assert_eq!(&payload[9..], b"Too many connections");
+    let bytes_read = tokio::time::timeout(Duration::from_secs(10), rejected.read(&mut [0]))
+        .await
+        .expect("服务端未在 10 秒内关闭超限连接")
+        .unwrap();
+    assert_eq!(bytes_read, 0);
+
+    drop(pending);
+    let err = connect_after_slot_release(&server, "wrong")
+        .await
+        .unwrap_err();
+    expect_access_denied(err, "app");
+    let mut conn = connect_after_slot_release(&server, APP_PASSWORD)
+        .await
+        .unwrap();
+    conn.ping().await.unwrap();
+    conn.disconnect().await.unwrap();
+    let conn = connect_after_slot_release(&server, APP_PASSWORD)
+        .await
+        .unwrap();
+    conn.disconnect().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
 async fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
     let mut header = (payload.len() as u32).to_le_bytes();
     header[3] = seq;
