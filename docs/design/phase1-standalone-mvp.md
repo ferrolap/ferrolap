@@ -255,7 +255,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | `arrow` / `parquet` | **59.3.3**（workspace 直依赖；2026-11-26 由 59.3.2 升补丁版，修复 RUSTSEC-2026-0595） | 内存列格式、Parquet 读写 | crates.io 已有 60.x，但必须与 DataFusion 一致，用 59.x |
 | `sqlparser` | **0.62.0** | SQL 解析 | 最新为 0.64.0，同上原因用 0.62 |
 | `object_store` | **0.13.2** | 存储后端抽象（§4.3） | 最新 0.14.2，但 DataFusion 55.3 要求 `^0.13.2` |
-| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `b93485d2`（基于 `de6178b2`，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
+| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `a09f66c0`（基于 `de6178b2`，问候默认 collation 45，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
 | `tokio` | 1.54.1 | 异步运行时 | |
 | `axum` | 0.8.9 | HTTP | MIT |
 | `redb` | 4.6.0（2026-11-30 由 4.5.0 升级，修复损坏库可能被误开为空库的问题） | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
@@ -645,7 +645,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 ### 6.1 连接与握手
 
 - 监听 `mysql.port`，默认 **9030**（已决策）。
-- Server Greeting（Protocol 10）：`server_version` 可配置，默认 `8.0.33-ferrolap`（已决策，§10.1 Q6）。不要在默认值上拼接产品版本号；产品版本放在 `@@version_comment`（或等同 Ferrolap 变量）。握手**总是**声明 `CLIENT_DEPRECATE_EOF`（接受上游行为，以此关闭原 §10.2 P6 对是否开启该位的产品悬念）。M5 签收时 capability 至少包含 `CLIENT_PROTOCOL_41`、`CLIENT_SECURE_CONNECTION`、`CLIENT_PLUGIN_AUTH`、`CLIENT_CONNECT_WITH_DB`、`CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`；默认 collation 为 `utf8mb4_general_ci`（id 45）。P4 曾按上游握手上线：collation 写死 33，暂缺 `CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`，并登记为已知差异。后三位已在 P6 补上；collation 须在 M5 签收前改为 45（需 fork）。
+- Server Greeting（Protocol 10）：`server_version` 可配置，默认 `8.0.33-ferrolap`（已决策，§10.1 Q6）。不要在默认值上拼接产品版本号；产品版本放在 `@@version_comment`（或等同 Ferrolap 变量）。握手**总是**声明 `CLIENT_DEPRECATE_EOF`（接受上游行为，以此关闭原 §10.2 P6 对是否开启该位的产品悬念）。M5 签收时 capability 至少包含 `CLIENT_PROTOCOL_41`、`CLIENT_SECURE_CONNECTION`、`CLIENT_PLUGIN_AUTH`、`CLIENT_CONNECT_WITH_DB`、`CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`；默认 collation 为 `utf8mb4_general_ci`（id 45）。P4 曾按上游握手上线：collation 写死 33，暂缺 `CLIENT_TRANSACTIONS`、`CLIENT_MULTI_RESULTS`、`CLIENT_MULTI_STATEMENTS`，并登记为已知差异。后三位已在 P6 补上；问候默认 collation 已改为 45（`utf8mb4_general_ci`，fork `a09f66c0`）。
 - 阶段 0 不支持 TLS，不声明 `CLIENT_SSL`。JDBC 需设置 `sslMode=DISABLED`。P4 激活已 pin 的 opensrv-mysql 时必须 `default-features = false`，不得为此打开 `tls`。
 - 连接属性记入 `ClientInfo`。宿主与连接属性放在已有的 `ClientInfo` / `SessionOptions`，不要再塞进 `Principal`。
 - 客户端断连后，取消该连接上已接纳、仍在执行的语句（走已有 `CancellationToken`），不要故意跑完。协议前端必须在连接任务退出时调用 `close_session`（含 QUIT、错误、取消、对端掉线）。这改口 #52 目前「拿到 `Arc<SessionState>` 的语句会跑完」的临时读法，并与测试计划 M5「查询执行中断开连接 → 查询被取消」对齐。漏调 `close_session` 导致进程行泄漏，视为实现缺陷。执行期间的断连检测按 2026-11-27 Q12 定案落地：fork 命令循环在 `on_query` 执行期间预读（不 peek，缓冲有上限），仅 FIN、连接重置类错误或完整 `COM_QUIT` 触发连接的 `CancellationToken`；管线式数据不取消；写失败同样取消；细节见 `docs/reference/compatibility-differences.md`。
