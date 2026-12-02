@@ -416,8 +416,12 @@ pub fn protocol_kill(sql: &str) -> Result<Option<(KillType, String)>> {
 pub struct SplitSql<'a> {
     /// 词法错误之前已经在顶层分号处完整结束的语句。
     pub statements: Vec<&'a str>,
+    /// 与 statements 逐条对应的原始片段，保留空白和注释，排除分隔分号。
+    pub originals: Vec<&'a str>,
     /// 后续片段上的词法错误（若有）。已拆出的语句不受影响。
     pub error: Option<Error>,
+    /// 发生词法错误的原始片段。
+    pub error_sql: Option<&'a str>,
 }
 
 /// 将 COM_QUERY 文本按顶层分号拆成多条语句。
@@ -431,6 +435,8 @@ pub fn split_statements(sql: &str) -> SplitSql<'_> {
     let (tokens, lex_error) = tokenize_sql_partial(&dialect, sql);
     let mut cursor = OffsetCursor::new(sql);
     let mut out = Vec::new();
+    let mut originals = Vec::new();
+    let mut segment_start = 0;
     let mut start = None;
     let mut end = None;
     let mut depth = 0usize;
@@ -447,9 +453,12 @@ pub fn split_statements(sql: &str) -> SplitSql<'_> {
                 touch(&mut start, &mut end, &mut cursor, token.span);
             }
             Token::SemiColon if depth == 0 => {
+                let separator = cursor.offset(token.span.start);
                 if let (Some(s), Some(e)) = (start, end) {
                     out.push(&sql[s..e]);
+                    originals.push(&sql[segment_start..separator]);
                 }
+                segment_start = separator + 1;
                 start = None;
                 end = None;
             }
@@ -461,9 +470,12 @@ pub fn split_statements(sql: &str) -> SplitSql<'_> {
         && let (Some(s), Some(e)) = (start, end)
     {
         out.push(&sql[s..e]);
+        originals.push(&sql[segment_start..]);
     }
     SplitSql {
         statements: out,
+        originals,
+        error_sql: lex_error.as_ref().map(|_| &sql[segment_start..]),
         error: lex_error.map(|error| Error::parse(ParserError::from(error).to_string())),
     }
 }

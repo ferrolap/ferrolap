@@ -677,11 +677,23 @@ async fn 终止排队和在途语句后连接仍可用且多语句停止() {
     running.write_all(&com_query(slow)).await.unwrap();
     等待语句(&mut observer, running_id, "Query").await;
     queued
-        .write_all(&com_query("SELECT 1; CREATE DATABASE killed_tail"))
+        .write_all(&com_query(
+            " /* 前置注释 */ SELECT 1 /* 尾部注释 */ ; CREATE DATABASE killed_tail",
+        ))
         .await
         .unwrap();
-    let row = 等待语句(&mut observer, queued_id, "Query").await;
-    assert_eq!(row.get::<String, _>("Info").as_deref(), Some("SELECT 1"));
+    within("等待排队语句的完整文本", async {
+        loop {
+            let row = 等待语句(&mut observer, queued_id, "Query").await;
+            if row.get::<String, _>("Info").as_deref()
+                == Some(" /* 前置注释 */ SELECT 1 /* 尾部注释 */ ")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     for (client, id) in [(&mut queued, queued_id), (&mut running, running_id)] {
         observer
             .query_drop(format!("KILL QUERY {id}"))
