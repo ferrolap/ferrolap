@@ -1,11 +1,11 @@
 # Ferrolap 查询引擎详细设计
 
 > **状态**：草案 v1.4.7。v1.4 已获架构师复审通过，v1.4.1 已补入复审中不阻断的建议。v1.4.2 将存储主引用改为 r3.12，并在 §9.8 写明：点查执行时绑定该语句的已提交 Snapshot（含本语句开始前本会话已成功提交的行），`TableReader::point_lookup` 使用已绑定快照、不得改绑，也不得使用早于本会话最近一次成功提交的过期快照。D1–D18 已定；基线为总体方案 **草案 v5** 与存储层详细设计 **r3.21**；与已冻结的 O1–O10 / S2–S12、元数据 QE-1～QE-12 对齐。接口形状不另造，查询引擎无独立 Unique 路径。
-> **版本记录**：v1.4.3（2026-11-20）把正文和上游引用中的存储版本更新为 **r3.14**（先随决策 A 回写到 r3.13，再随架构师 M1 待决项结论同步到 r3.14，见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），点查 / 行存接口无变化，扫描接口只在 §9.3 的 `ScanRequest` 示意中补 `target_partitions`；上面 v1.4.2 的状态说明保持原样。存储 r3.14 的 `ScanRequest` 保留 `target_partitions`、去掉 `snapshot`，本文 §9.3 的 `ScanRequest` 示意已补 `target_partitions: usize`（快照由 `reader` 绑定，请求里不带 `snapshot`）。`projection` / `filters` / `bucket_filter` 的类型以及 `ScanPlan.files` 与存储 `file_groups` 的对应关系仍是查询侧的示意写法，尚未与存储 r3.14 §9.4 的公共类型逐项统一，留给查询引擎负责人在下一版处理。M1 的适配器以存储返回的 `file_groups`（每组对应一个 DataFusion 分区）为输入，`ScanPlan.files` 只是查询侧的示意。
+> **版本记录**：v1.4.3（2026-11-20）把正文和上游引用中的存储版本更新为 **r3.14**（先随决策 A 回写到 r3.13，再随架构师 M1 待决项结论同步到 r3.14，见 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），点查 / 行存接口无变化。扫描契约见 §9.3。
 > **版本记录**：v1.4.4（2026-11-20，架构师决定）在 §3.4 补充 label 重复的 MySQL 错误映射。
 > **版本记录**：v1.4.5（2026-11-27，架构师对 PR #65 的 C1 定案）将分桶哈希冻结为 `BUCKET_SCHEME_V1`，并在 §9.4、S8、QE-2 写入跨类型强制转换与 colocate 的类型族规则（colocate 以 15:40 北京时间更正为准）。存储主引用改为 **r3.16**。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q-T13 仍开放。
-> **版本记录**：v1.4.6（2026-11-28，架构师对 M4 文件级浮点裁剪定案「问 1」）把 FLOAT/DOUBLE 谓词比较冻结为与存储 r3.20 §8.6 相同的 IEEE-754 数值序，写入 §3.6 与 §11.1 D18。落地之前不得把 DataFusion / Arrow 的库行为说成已冻结的产品语义。本片不打开文件级浮点裁剪，不定 MIN/MAX 聚合语义。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md`。Q-T13 与 issue #18 仍开放。
-> **版本记录**：v1.4.7（2026-11-28，架构师对 M4 文件级浮点裁剪定案门禁 B+C）在执行器已按数值序对齐、且结果等价矩阵通过之后，打开文件级浮点 min/max 裁剪（保守规则见存储 r3.21 §8.6）。存储主引用改为 **r3.21**。不定 MIN/MAX 聚合语义，不打开 S10。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。Q-T13 与 issue #18 仍开放。
+> **版本记录**：v1.4.6（2026-11-28，架构师对 M4 文件级浮点裁剪定案「问 1」）把 FLOAT/DOUBLE 谓词比较冻结为与存储 r3.20 §8.6 相同的 IEEE-754 数值序，写入 §3.6 与 §11.1 D18。落地之前不得把 DataFusion / Arrow 的库行为说成已冻结的产品语义。本片不打开文件级浮点裁剪，不定 MIN/MAX 聚合语义。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md`。Q-T13 仍开放。
+> **版本记录**：v1.4.7（2026-11-28，架构师对 M4 文件级浮点裁剪定案门禁 B+C）在执行器已按数值序对齐、且结果等价矩阵通过之后，打开文件级浮点 min/max 裁剪（保守规则见存储 r3.21 §8.6）。存储主引用改为 **r3.21**。不定 MIN/MAX 聚合语义，不打开 S10。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。Q-T13 仍开放。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
@@ -742,102 +742,18 @@ DataFusion 55.2 的现状（已核实：检索 `SpillManager` 的使用方和 ha
 2. **规划期与执行期分开**（与 phase1 草案 v5 一致）：`load_snapshot`（async，读 Manifest）→ `reader(...)`（同步）→ `plan(&ScanRequest)`（bucket / Manifest / 文件三级裁剪）在规划期完成；row group、页、Bloom 的裁剪交给 DataFusion `ParquetSource`。优化器用 `ScanPlan` 里的“裁剪后文件数和字节数”估代价。
 3. **两条扫描路径**：
    - **原生路径**（列存，MVP 主路径）：`ferrolap-query` 的适配层根据 `ScanPlan` 构造 `DataSourceExec` + `ParquetSource` + `FileScanConfig`（phase1 草案 v5：`plan` 的输出“供 DataFusion 适配层构造 FileScanConfig”），并显式装上 `CachedParquetFileReaderFactory`（phase1 草案 v5 §5.6：DataFusion 默认读取工厂不带元数据缓存；已定见 O6）：用 Manifest 中的 footer 大小作 `metadata_size_hint`，用文件创建时间构造 `ObjectMeta.last_modified`，避免额外 HEAD。复用其行级谓词下推（`pushdown_filters`，是否开启见 D14）和动态过滤器（`DynamicFilterPhysicalExpr`）。
-   - **通用路径**：`TableReader::scan` 返回 `SendableBatchStream`，供 `MemEngine` 和兜底使用；阶段 1 的原生 Processor 扫描需要按 split 打开（见 9.3 的 `open_split` 补充）。
+   - **通用路径**：`TableReader::scan` 返回 `SendableBatchStream`，供 `MemEngine` 和兜底使用；阶段 1 的原生 Processor 扫描计划支持按 split 打开（见 §9.3）。
 4. 能力协商：`FormatCaps.predicate_ops` 声明支持的谓词种类；`ScanPlan.pushdown` 记录每个谓词的实际处理方式（Exact / Inexact / Unsupported）。MVP 文件级裁剪一律 Inexact，`supports_filters_pushdown` 返回 Inexact，扫描之上保留 `FilterExec`（已定见 S2）。若之后开启行级 `pushdown_filters`，再考虑对已精确过滤的谓词声明 Exact。
 
 ### 9.2 快照固定
 
 phase1 草案 v5 已定：一条语句中同一张表的所有扫描使用同一个 `ResolvedSnapshot`，GC 保留正在运行的查询所固定的 Snapshot。已与存储 O1、元数据 QE-12 对齐：`ferrolap-session` 的语句上下文按 `TableId` 缓存 `Arc<ResolvedSnapshot>`，`StorageTableProvider` / `FerrolapTable` 从上下文取，绑定阶段每表只 `load_snapshot` 一次，自连接与子查询复用。规划期绑定 `TableSnapshotRef` 并随片段下发；只读查询的整查询重试复用同一组引用，写入因提交冲突或 abort 后重试则重新规划并绑定新的快照引用。统计、裁剪、扫描都基于这一版本；查询结束时释放，GC 据此解除保护。`statistics()` 必须从已缓存的 `ResolvedSnapshot.summary` O(1) 取到，规划期不能遍历 Manifest 再合并（已定见 S5）。
 
-### 9.3 Trait 补充草案
+### 9.3 公共扫描类型与查询适配
 
-以下 `ScanRequest` / `ScanPlan` 与存储 r3.2 §9.4 对齐（已冻结，见 §11.2）。查询引擎侧可保留稍丰富的阶段 1 预留字段（如 `open_split` / runtime filter 句柄），阶段 0 不实现：
+`ScanRequest`、`ScanPlan`、`PlannedFile` 和 `PushdownKind` 是 `ferrolap-storage-api` 的公共类型，契约见[存储设计 §9.4](storage-layer.md#94-扫描请求与计划)。读取器绑定已解析的快照，规划结果由 `ScanPlan.file_groups` 按执行分区分组。
 
-```rust
-// ===== ferrolap-storage-api（不依赖 DataFusion）=====
-
-/// 存储层可理解的谓词 IR（最小集合）
-pub enum ScanPredicate {
-    Compare { col: ColumnId, op: CmpOp, value: Scalar },     // = != < <= > >=
-    Between { col: ColumnId, low: Scalar, high: Scalar },
-    InList  { col: ColumnId, values: Arc<[Scalar]>, negated: bool },
-    IsNull  { col: ColumnId, negated: bool },
-    StartsWith { col: ColumnId, prefix: String },            // 前缀 LIKE 转范围，作为第二步（O2）
-    And(Vec<ScanPredicate>), Or(Vec<ScanPredicate>), Not(Box<ScanPredicate>),
-    Runtime(RuntimeFilterId),                                // 执行期才有值（§9.6），阶段 1
-}
-// Scalar：storage-api 自有标量类型（基于 arrow 59 类型系统），不用 datafusion_common::ScalarValue
-
-pub struct ScanRequest {
-    pub projection: Vec<ColumnId>,              // 输出列
-    pub filters: Vec<ScanPredicate>,            // AND 连接
-    pub limit: Option<usize>,                   // 仅当没有残余谓词时才可截断文件列表（O9 / S10）
-    pub aggregate: Option<AggPushdown>,         // §9.5
-    pub bucket_filter: Option<BucketSet>,       // 分桶裁剪结果（§9.4），也可由存储层自己从 filters 推导
-    pub target_partitions: usize,               // 期望的并行度（存储 r3.16 §9.4；快照由 reader 绑定，请求里不带 snapshot）
-    pub runtime_filters: Vec<RuntimeFilterHandle>,  // 阶段 1
-}
-
-pub enum PushdownKind { Exact, Inexact, Unsupported }
-
-pub struct ScanPlan {
-    pub files: Vec<ScanSplit>,             // 裁剪后的文件（可选再细分到 row group）；存储基线为 file_groups
-    pub pushdown: Vec<PushdownKind>,       // 与谓词一一对应：用了文件统计为 Inexact，未使用为 Unsupported；MVP 文件级一律 Inexact（S2）
-    pub pruning: PruningMetrics,           // 裁剪前后的 Manifest 数、文件数、字节数：写入扫描算子 metrics，并出现在 EXPLAIN
-    pub est_rows: Estimate,                // 基于文件统计的行数估计，进入 TableScanStats（O6）
-    pub output_order: Option<Vec<SortKey>>,// MVP 为 None；Compaction 保证不重叠后再声明（O3 / S9）
-    pub agg_result: Option<RecordBatch>,   // 聚合下推能被统计完全回答时直接给出结果（S10）
-}
-
-/// 执行期扫描指标，供 EXPLAIN ANALYZE 与代价校准（已定见 S12）
-pub struct ScanMetrics {
-    pub bytes_read: u64,
-    pub requests: u64,                     // GET / get_ranges 次数
-    pub files_opened: u32,
-    pub files_skipped: u32,
-    pub row_groups_read: u32,
-    pub row_groups_skipped: u32,
-    pub pages_read: u32,                   // parquet 层不可得则 0
-    pub pages_skipped: u32,
-    pub metadata_cache_hits: u64,
-    pub metadata_cache_misses: u64,
-}
-
-pub struct ScanSplit {
-    pub file: DataFileRef,                 // 路径、大小、格式版本、bucket_id
-    pub row_groups: Option<Vec<usize>>,    // 可选：更细粒度
-    pub stats: Arc<FileStats>,             // 执行期 runtime filter 到达后可再次裁剪
-}
-
-/// 阶段 1 补充：按 split 打开，供原生 Processor 扫描与预取（MVP 不需要）
-#[async_trait]
-pub trait SplitReader: Send + Sync {
-    async fn open_split(&self, split: &ScanSplit, req: &ScanRequest, io: &IoContext)
-        -> Result<SendableBatchStream>;
-}
-
-/// 执行期 IO 上下文：由调度组分配的 IO 预算（阶段 1）
-pub struct IoContext {
-    pub io_permits: Arc<Semaphore>,        // 本查询 / 组的对象存储并发请求上限
-    pub prefetch_bytes: usize,             // 预取窗口
-    pub cancel: CancellationToken,
-}
-
-pub struct AggPushdown { pub group_by: Vec<ColumnId> /* MVP 只支持空 */, pub aggs: Vec<PushedAgg> }
-pub enum PushedAgg { CountStar, Count(ColumnId), Min(ColumnId), Max(ColumnId) }
-
-/// 阶段 1
-pub struct RuntimeFilterHandle {
-    pub id: RuntimeFilterId,
-    pub target: ColumnId,
-    pub rx: tokio::sync::watch::Receiver<Option<Arc<RuntimeFilter>>>,
-}
-pub enum RuntimeFilter {
-    MinMax { min: Scalar, max: Scalar },
-    InList(Arc<[Scalar]>),                 // build 侧 NDV 小于阈值时
-    Bloom(Arc<BloomFilter>),               // MVP 不与 Parquet / v1 共用；阶段 1 再定（S7）
-}
-```
+**阶段 1 未来扩展**。请求字段 `runtime_filters`、`aggregate`，以及原生 Processor 所需的按 split 打开（`open_split`）、预取与 I/O 上下文，尚未进入公共类型。
 
 `ferrolap-query` 侧（依赖 DataFusion）：
 

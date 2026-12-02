@@ -48,10 +48,16 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 | `EXPLAIN` 的 `pushdown` 归因 | 按列判定「有统计」：只要某个文件在该列上有 min 或 max（含只有一侧的情况），该列上的比较谓词就显示 `Inexact`，即使本次查询实际没有裁掉任何文件；分桶裁剪也按列归因，同一列上没参与选桶的其他等值谓词同样显示 `Inexact` | 只影响 `EXPLAIN` 诊断，不改变结果；残余过滤仍保留 | M4 Q6 保守处理 |
 | C5 缺一侧边界时的单侧裁剪 | **M4 Q7 起已支持**：文件某列 max 为 `None`（C5：进位后不是合法 UTF-8）时只用 min 裁剪，缺 min 时同理只用 max，缺的一侧按无界处理；截断后的字符串 min 仍作为下界使用。FLOAT / DOUBLE 在执行器已按数值序对齐后，按存储 r3.21 §8.6 的保守规则打开文件级 min/max 裁剪（同样适用单侧规则） | 单侧边界只能排除文件，不能证明整文件满足；结果不变 | 架构师 M4 Q6b 定案第 2 条与文件级浮点裁剪定案；规则见[存储设计](../design/storage-layer.md) §8.6 |
 
+## 标识符
+
+| 项 | Ferrolap 行为 | MySQL 兼容性 | 决策 |
+| --- | --- | --- | --- |
+| 列名的重音比较 | 保留重音差异，é 与 e 不等价 | MySQL 列名比较还对重音不敏感，é 与 e 等价 | MVP §6.8 |
+
 ## 存储后端
 
 | 项 | Ferrolap 行为 | 对照 / 说明 | 决策 |
 | --- | --- | --- | --- |
 | `backend = "s3"` 启动 | 须有 `[storage.s3]` 配置段（未知键报错），凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量读取，缺失时返回 `InvalidArgument`。阶段 0 只支持 http：`https` endpoint 返回 `Unsupported`。启动时在 `<prefix>/_ferrolap/probe/<uuidv7>` 探测只创建写：首次带 `If-None-Match: *` 的 PUT 须返回 HTTP 200、再次须返回 412，随后删除探测对象；不符或请求失败即返回 `Unsupported`、不提供退化模式。配置解析错误只报错误说明与行列位置，不回显出错的原文行。以上任一失败，`ferrolapd` 以非零码退出（退出码 1） | M4-04 之前以 `s3 backend unsupported in current phase` 拒绝启动；**更早会静默回退到 memory**，进程仍启动成功，对象实际只存在于内存 | 架构师 M4 Q7 定案第 3 条；存储设计 r3.24 §4.2 / §4.4 |
 | 未知 `backend` 值 | 解析配置失败，返回 `InvalidArgument`，进程以非零码退出，不回退到 memory | — | 同上 |
-| 省略 `storage.backend` | 当前阶段默认 memory，见 #18；`Engine::open()` 仍为 memory 路径 | 存储设计示例曾把 `local` 写作阶段 0 默认，代码与现裁定以 memory 为准 | issue #18 保持开放 |
+| 省略 `storage.backend` | 省略值、`Config::default()` 与 `Engine::open()` 均使用 memory。`ferrolapd` 仅在带配置文件启动且省略 `storage.backend` 时发出 WARN，提示数据随进程退出而丢失。不带配置文件时只打印版本，不发出这条 WARN | 生产配置显式选择 local 或 s3 | 已裁定。将来若将省略值改为 local，须另开同时修改文档和代码的 PR |

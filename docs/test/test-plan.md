@@ -367,7 +367,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | F07 | `MetaStore` trait + 内存实现 | M1 | M3 | U、SC | 开发 / 测开 | PR |
 | F08 | `storage-api` trait、Snapshot/Manifest 模型、`Committer`、`SnapshotDiff`、`MemEngine` | M1 | M4 | U、SC | 开发 / 测开 | PR + 每日 |
 | F09 | `ferrolap-protocol` 抽象（`QueryBackend`、`QueryOutput`） | M1 | M5 | U | 开发 | PR |
-| F10 | `IdentifierPolicy` / `MySqlPolicy` | M1（trait）/ M2 | M5 | U、S、D | 开发 / 测开 | PR |
+| F10 | `IdentifierPolicy` / `MySqlPolicy`（MVP §6.8）。列名查找与 DDL 查重共用 `column_matches`，按 `to_uppercase().to_lowercase()` 折叠，无土耳其语定制或 Unicode 规范化。覆盖 ß/SS、Σ/σ/ς、I/i/ı 等价，İ 与 i 不等价，İ 与 `i + U+0307` 等价，ẞ 与 ß 不等价，预组与分解不等价（é 与 `e + U+0301`），é 与 e 不等价。以 `mysql_unicode_folding_approximation_boundaries` 及 §6.8 折叠用例为金标准；映射来自 Rust 标准库的 Unicode 表，工具链升级若改变断言结果，回归须失败并先单独裁定。 | M1（trait）/ M2 | M5 | U、S、D | 开发 / 测开 | PR |
 | F11 | OLAP DDL 子集与 `Unsupported` 清单（`UNIQUE KEY` / `PRIMARY KEY` 未实现写入见 F56，不按本条一律 Unsupported） | M2 | M4、M5 | U、S、D | 测开 | PR |
 | F12 | INSERT VALUES / SELECT、INSERT `DataSink` | M2 | M4 | S、SC | 测开 | PR |
 | F13 | SELECT 全集、`EXPLAIN [ANALYZE]` | M2 | M4、M5 | S、D | 测开 | PR + 每日 |

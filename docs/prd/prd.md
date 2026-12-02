@@ -545,7 +545,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | Q13 | 语义差异对照基准：sqllogictest 是否以 MySQL 实际结果为预期值 | 待测试负责人与项目经理确认 | R3 |
 | Q14 | 发布说明的存放位置（GitHub Release、`docs/release-notes/`、站点「发布说明」） | 建议 `docs/release-notes/v0.1.0.md` + GitHub Release 同步 | 第 7 节 |
 
-P2（表头指针在 MetaStore / redb）与 P3（Manifest/Snapshot 用 JSON）已在 MVP v5 §10.1 关闭。原 §10.2 P6（`CLIENT_DEPRECATE_EOF` / AuthSwitch 产品悬念）已于 2026-11-27 关闭，见 [M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md)。仍沿用尚未关闭的待决策：P5（MySQL 9.x 能否仅靠 AuthSwitch 连上，必须实测、不得预写结论）、P7（MSRV）、P9（高频小写入）。Q-T13 与 issue #18 剩余项保持开放。
+P2（表头指针在 MetaStore / redb）与 P3（Manifest/Snapshot 用 JSON）已在 MVP v5 §10.1 关闭。原 §10.2 P6（`CLIENT_DEPRECATE_EOF` / AuthSwitch 产品悬念）已于 2026-11-27 关闭，见 [M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md)。仍沿用尚未关闭的待决策：P5（MySQL 9.x 能否仅靠 AuthSwitch 连上，必须实测、不得预写结论）、P7（MSRV）、P9（高频小写入）。Q-T13 保持开放。
 
 ---
 

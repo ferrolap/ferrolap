@@ -618,7 +618,9 @@ pub(crate) struct TxnRecord {                  // x/txn/{txn_id} 的值（元数
     pub start_ms: u64,                  // 事务开始时间（Unix 毫秒）；JSON 键名同名，不用 created_at_ms
     pub deadline_ms: u64,               // 超时截止时间（Unix 毫秒）；JSON 键名同名
     pub finish_ms: u64,                 // 未结束为 0（不用 Option）
-    pub committed: Vec<(TableId, Version)>,   // VISIBLE 时填写，其余为空数组
+    // MetaStore JSON v1 已冻结，保留此字段。持久化 VISIBLE 时写空数组。
+    // 读方不得依赖此字段，已发布版本以表头和最终 CommitResult 为准。
+    pub committed: Vec<(TableId, Version)>,
     pub reason: String,                 // ABORTED 时填写，其余为空串 ""
     pub ext: Vec<u8>,                   // 线上为 base64 字符串；接入层自定义（来源信息、统计等），元数据不解析；无则为空。JSON 中编码为标准字母表、带填充的 base64 字符串（RFC 4648 §4；空为 ""），解码拒绝非规范填充与非零尾位
 }
@@ -730,7 +732,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 - **2PC（已推迟到阶段 1）**：现有 `prepare(&TxnHandle)` 是阶段 1 占位，排除在 M1 接口冻结范围之外。阶段 1 改为 `prepare(h, pending)`，由 `pending` 携带待提交内容与 Manifest 引用，并记录 `prepared_deadline`（存储 §5.8）。
 - **label 复用 ABORTED 的条件写**：`begin` 读到 `x/lbl` 指向旧事务且旧事务为 ABORTED 时，批次为 `[Expect(x/lbl == 旧 LabelRecord 原始字节), Expect(x/txn/{旧} == 旧记录原始字节), Put(x/lbl → 新), Put(x/txn/{新} = PREPARE), Put(x/run/..)]`；旧事务记录保留到自己的过期时间。
 - **Committer 只认识表头**：label、事务状态由 `commit_extras` 提供，Committer 不再自己写 `txn` / `label` 键（已与存储 r3.15 §3.4、§5.5、§11.1 A2 / 导入侧 S2 对齐，见【S18】）。
-- 阶段 1 表头冲突重试在 Committer 内部完成（存储 r3.15 §5.5 第 5 步）。`VISIBLE` 记录若要带上最终 `version`，会在 rebase 后变化；阶段 0 有表级提交锁，重试实际不会发生。阶段 1 的做法：持久的 `VISIBLE` 记录可以不写入具体 version（以表头为准），或由外层在得知新版本后再次调用 `commit_extras`；`on_committed` 只更新内存，入参 `CommittedVersion` 取自 Committer 最终的 `CommitResult`（rebase 后的版本）。这一点阶段 1 开工时再与存储确认即可，不阻塞阶段 0。
+- **已发布版本**。持久的 `VISIBLE` 记录不写具体版本，`committed` 保持为空。表头和 Committer 最终返回的 `CommitResult` 是已发布版本的唯一权威。列存 Committer 在内部根据 `commit_max_retries` 处理表头冲突与 rebase（存储 §5.5）。保留 `commit_extras(&TxnHandle)`，`on_committed` 只更新内存状态和指标，其 `CommittedVersion` 来自最终的 `CommitResult`。MetaStore JSON v1 已冻结，保留 `TxnRecord.committed` 字段，读方不得依赖它。
 
 #### 3.6.4 超时、中止与恢复
 

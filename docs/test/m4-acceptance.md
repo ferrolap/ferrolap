@@ -104,6 +104,8 @@ last_updated: 2026-12-01
 5. **已裁定**：M2 第 2 条不改写成新的硬性前置。`EXTRACT` / 视图 / `SUBSTRING` 已由 [PR #64](https://github.com/ferrolap/ferrolap/pull/64) 合入。DECIMAL 比较按架构师裁定：先把参考量化到该结果列的实际 scale（四舍五入），再与 Ferrolap 返回的 DECIMAL 字面量精确相等；不改用 DOUBLE 容差，不对 Ferrolap 一侧再量化，不把固定小数位数冻成新的标准答案，也不把本规则套用到 `avg` 列。按该口径，#95 `a0e5aca` 上 SF0.01 为 22/22；同一轮 SF1 在旧口径下官方第二层仅 q8 未精确相等，将参考量化到该列实际 scale 后精确相等，故 q8 不是正确性失败。2026-12-01 17:11 北京时间，在未重跑查询的前提下用更新后的比对脚本重做第二层对照，`compare.json` 中 SF0.01 与 SF1 均为 22/22（q8 pass），查询合计仍为 6.055 秒。无需为本裁定重跑查询。M4 不改 q8 结果类型。本轮 q8 主参考与次参考按该规则一致，不定为 `reference_disputed`。
 6. **已裁定**：issue #18 保持开放，不计入 M4 准出。M4 可以新增显式的 `local` 后端，但省略 `storage.backend` 时默认仍为 `memory`，`Engine::open()` 也不改，直到 #18 第 1 项另行定案。这不是把第 1 项关掉。
 
+   2026-12-02 架构师已裁定 issue #18 第 1 项：省略 `storage.backend`、`Config::default()` 与 `Engine::open()` 均维持 `memory`，生产配置显式选择 `local` 或 `s3`。
+
 另外：1,000 轮 kill -9 重启已在 2026-11-27 11:37:03–11:37:48 北京时间、main `cf362e0` 上跑过，通过，用时 38.40s。证据写在 [PR #51](https://github.com/ferrolap/ferrolap/pull/51) 正文里。#51 已于 2026-11-27 12:12:59 北京时间 squash 合入 main `926f00822920b66853da2a4d748da11d42fe36c5`（基于当时 main `2af2c8f`，工作区测试 430 passed / 2 ignored）。M4-PRE-01 与 M3-R01 因此记为通过。
 
 浮点门禁（Q10 写入、门禁 A、门禁 B+C 文件级裁剪）只作为 M4-05 的证据记录，不开新的验收编号。
@@ -119,6 +121,8 @@ last_updated: 2026-12-01
 3. 未跑：M3-R02（仅记录、不进门槛）、M3-R07（不升为准出）。
 4. 受阻：M4-08（缺已批准的性能环境）。
 5. 保持开放、不计入 M4 准出：Q-T13；[issue #18](https://github.com/ferrolap/ferrolap/issues/18)（含第 1 项默认后端）。Q-T15 未决细节不计入准出。
+
+   2026-12-02 架构师已裁定 issue #18 第 1 项：省略 `storage.backend`、`Config::default()` 与 `Engine::open()` 均维持 `memory`，生产配置显式选择 `local` 或 `s3`。
 6. #84 / #85 squash 正文中列为需确认、不阻断的项，本签收按原文记下，不自行定案。#84：macOS 路径删除窗口；前缀回收清理到期 `#<n>` 暂存但不计入 staging 轮次；属性测试的 kill 是请求取消，进程级 kill -9 仍是遗留；按表 GC 24 小时初始间隔；最终同步复核到发起删除之间的极窄窗口。#85：存储设计页首仍标 r3.21（#89 已把页首改为 r3.24）；并发测试未覆盖「合并产物已写出、表头尚未发布」窗口；同一快照的 kind 数若超过上限，同 kind 合并的理论下限为 kind 数；同步收口在持久 `Replace` 发布等待期间被取消，可能与已发出批次交错。#84 未把长期监听接到 `ferrolapd`，可选 live-handle abort 未做；#85 同样未把长期监听接到 `ferrolapd`。 #89 / #90 / #95 合入正文中的遗留同样照记：#89：测试计划 §2.7「redb 事务提交中」与 M4-01 判定口径是否写明 MetaStore 边界替代覆盖，留待项目经理与测试经理定口径。#90：表头批次 apply 后结果不明时提交器不回读表头、不重试，返回 `Internal`，SQL 调用方最终收到不可重试的 `Conflict`（1105 / HY000），写入实际可见；回读表头属后续项（存储设计 §5.5）。#95：`parse_error` 注释未写明未知 backend 值会原样报出的例外。
 
 DataFusion 配置 `SET` 已裁定为不允许（Unsupported 1235 / 42000），与本篇准出无关，不在此展开。

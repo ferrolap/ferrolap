@@ -678,8 +678,10 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 | 后端 | 实现 | 阶段 0 | 说明 |
 | --- | --- | --- | --- |
 | `local` | `DurableLocalFileSystem`：包装 `object_store::local::LocalFileSystem`（§4.3） | 已实现 | root = `<data_dir>/storage`（v3 §5.6）。对象存储优先的目标后端，须在配置中显式选择 |
-| `memory` | `object_store::memory::InMemory` | 当前阶段默认，见 #18 | 省略 `storage.backend` 时使用；对象随进程消失。`Engine::open()` 也走 memory 路径 |
+| `memory` | `object_store::memory::InMemory` | 省略时的默认值 | 省略 `storage.backend` 时使用；对象随进程消失。`Engine::open()` 也走 memory 路径 |
 | `s3` | 自研最小 S3 客户端（`ferrolap-storage-api::s3`），实现 object_store 0.13.x `ObjectStore` trait，不启用 object_store `aws` 特性（r3.24） | 仅 MinIO 冒烟（Q3） | 阶段 0 只支持 http，endpoint 须为回环地址或显式 `allow_http = true`；`https` 返回 Unsupported 并拒绝启动。凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量读取，不得进入配置文件和日志。配置段 `[storage.s3]`：`endpoint`、`bucket`、`prefix`、`region`（默认 `us-east-1`）、`allow_http`（默认 false），`deny_unknown_fields`（未知键报错）。path-style 寻址，SigV4 签名。S3 不产生 `#<n>` 暂存。启动时做条件写探测（§4.4），不符即拒绝启动、非零退出（M4-04 已落地） |
+
+`Config::default()` 同样使用 memory。生产配置须显式选择 local 或 s3。将来若将省略值改为 local，须另开同时修改文档和代码的 PR。
 
 ### 4.3 `LocalFileSystem` 的实际行为（object_store 0.13.2 `src/local.rs`，已核实）
 
@@ -927,7 +929,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 
 - **与 v3 §5.4 的差别**：v3 第 4 步写的是 `Expect(label 不存在), Put(label → txn), Put(txn = Visible)`。r3 中 label 在 `TxnManager::begin` 时已经写入（导入设计 §3.3：同 label 并发请求要立刻拒绝，所以不能等到提交才占用），因此提交时检查的是 `Expect(labels[db,label] == txn)` + `Expect(txns[txn] == PREPARE)`，并把 txn 改为 `VISIBLE`。“label 对应的事务为 VISIBLE ⇔ 数据可见”仍然成立，因为二者在同一个批次中写入。这三项由 `TxnManager` 生成，Committer 不解析它们。v3 需同步修改（§12）。
 - **Label Already Exists 的两条路径**：begin 时被占用 → 导入层直接返回（大多数情况）；提交时 `PreconditionFailed{key = labels[...]}` 只会在 label 记录被外部改写时出现（例如被 `reap_expired` 置为 ABORTED 后又被新请求复用），导入层同样映射为 `Label Already Exists` / `Fail`。
-- **单机冲突**：阶段 0 有表级提交锁，第 5 步的表头冲突实际不会发生；重试循环为阶段 1 多元数据节点保留，并由一致性测试用注入冲突覆盖。
+- **单机冲突**：列存 Committer 在第 5 步遇到表头 CAS 冲突时，按 `commit_max_retries` 重新基于最新表头执行 rebase 并提交。一致性测试用注入冲突覆盖重试。
 - **M1 提交语义**：内存 MetaStore 搭配 memory 对象存储，仅保证进程内批次原子可见。表头、事务状态与附加写入在第 4 步一并生效。进程崩溃后，内存中的对象和元数据随进程丢失。
 - **崩溃耐久（M3+）**：仅在持久对象后端与 redb（使用 `Durability::Immediate`）合用时，或在后续提供同等保证的生产路径上适用。数据文件、Manifest 和 Snapshot 须在提交点前完成耐久写入。提交点前崩溃，本次写入的对象从已提交表头不可达，由 GC 回收；遗留的 PREPARE 事务在启动时置为 ABORTED（§5.8）。提交点后崩溃，重启后可读取本次提交的数据、元数据、事务状态和附加写入（如 Kafka offset）。
 - **可见性**：一次 INSERT / Stream Load 的所有 bucket、所有 writer 的 Manifest 在同一次提交中，要么整体可见要么整体不可见；INSERT 在第 6 步完成后才返回 OK，因此同会话的下一条语句一定能读到。
@@ -1002,7 +1004,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 | S5 | `PendingCommit` 序列化与重启后提交 | 可序列化（已加 `Serialize/Deserialize`），**阶段 0 不持久化**。2PC 用独立状态 `PREPARED`；启动时只把 `PREPARE` 置为 `ABORTED`，`PREPARED` 保留 | §3.4、§5.8 |
 | S6 | GC 保护读哪个键 / 字段 | 存储不直接解析键：调用 `TxnManager::oldest_active_start()` = `txns` 中 `state == PREPARE` 的最小 `created_at`。`PREPARED` 不计入该时间点，改为经 `prepared_manifests()` 按引用保护 | §3.6.3、§5.7、§5.8 |
 | S7 | `max_files_per_table` 预检 | **接受**：`writer()` 打开时预检（当前可见文件数 ≥ 上限即 `ResourceExhausted`）；写入中“可见数 + 本 txn 已写文件数”超限即提前失败；提交时最终检查。预检不预留配额，并发导入仍可能在提交时失败 | §3.4、§6.3 |
-| S8 | 冲突重试用尽后导入层是否重试 | **不重试**。重试在 Committer 内部；`commit` 按值消费 `PendingCommit`，返回 `Conflict` 后本事务应 abort，导入层返回 `Fail`，客户端用同一 label 重试（label 已 ABORTED，可复用）。阶段 0 有表级锁，实际不会发生 | §5.5 第 5 步 |
+| S8 | 冲突重试用尽后导入层是否重试 | **不重试**。重试在 Committer 内部；`commit` 按值消费 `PendingCommit`，返回 `Conflict` 后本事务应 abort，导入层返回 `Fail`，客户端用同一 label 重试（label 已 ABORTED，可复用）。 | §5.5 第 5 步 |
 | S9 | `CommitResult` 带耗时与 Snapshot 路径 | **接受**：`snapshot_path`、`retries`、`lock_wait`、`commit_time`、`stats` | §3.4 |
 | S10 | 导入中途 DROP / TRUNCATE | DROP：第 3 步读不到表头 → `TableNotFound`，不重试；导入层 abort；文件随表前缀由 GC 回收。DROP 后同名重建的表 `table_id` 不同，旧事务不会提交到新表。TRUNCATE：提交时 `data_epoch` 已变 → 返回 `Conflict`，不重试、不把行写回空表（P-c）；导入层 abort，需要数据时在 TRUNCATE 之后重新发起。Replace（Compaction）同样因 epoch 或 remove 列表失败而放弃 | §5.5 第 3 步 |
 | S11 | 一个 txn 多个 writer、多 Manifest 一次提交 | **接受**：`CommitOp::Append { manifests: Vec<ManifestRef> }`；多个 writer 各自 `finish`，调用方合并。单次 Stream Load 产生多个 Manifest 会更快触发 Manifest 合并，建议 writer 数不超过 CPU 核数 | §3.4 |
@@ -1253,7 +1255,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 ### 7.3 列存生产路径（M4 Q7）
 
-`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（当前阶段默认 memory，见 #18）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
+`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（省略时使用 memory）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的版本打印路径均使用 memory。`ferrolapd` 仅在带配置文件启动且省略 `storage.backend` 时发出一条 WARN，提示数据仅存于内存，退出即丢失。版本打印路径不发出这条 WARN。
 
 各后端的效果：
 
@@ -1377,6 +1379,8 @@ pub enum ScanPredicate {
 
 ### 9.4 扫描请求与计划
 
+本节与 `ferrolap-storage-api` 定义的公共类型是 `ScanRequest` 的唯一权威。
+
 ```rust
 pub struct ScanRequest {                  // r3.14：去掉 snapshot，快照由 reader(ResolvedSnapshot) 绑定（§3.4、§9.2）
     pub projection: Option<Vec<ColumnId>>,
@@ -1422,12 +1426,16 @@ pub struct ScanMetrics {                      // 执行期，供 EXPLAIN ANALYZE
 pub struct PlannedFile {
     pub path: object_store::path::Path,
     pub size: u64,
-    pub last_modified: DateTime<Utc>,         // 来自 DataFileEntry.created_ms，免 HEAD
+    pub last_modified: SystemTime,            // 来自 DataFileEntry.created_ms，免 HEAD
     pub footer_size_hint: usize,
     pub bucket_id: BucketId,
     pub stats: FileColumnStats,               // 转换为 DataFusion Statistics
+    pub row_groups: Option<Vec<usize>>,       // 文件内的行组下标
 }
 ```
+
+- `PlannedFile.last_modified` 取自 `DataFileEntry.created_ms`，保留毫秒精度，仅在 `build_parquet_exec` 边界转换为 DataFusion 所需的时间类型。`ferrolap-storage-api` 无需依赖 chrono。
+- `row_groups` 若为 `Some`，其元素是该 Parquet 文件内从 0 开始的行组下标，按升序排列且无重复。阶段 0 生产路径恒为 `None`。`build_parquet_exec` 经 `partitioned_file` 收到 `Some` 时返回 Unsupported 类错误（`DataFusionError::NotImplemented`），不得 panic 或忽略该字段。实际消费行组列表须另开实现片。
 
 `storage-columnar` 提供：
 

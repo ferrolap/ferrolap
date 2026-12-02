@@ -30,12 +30,46 @@ fn scratch(name: &str) -> ScratchDir {
     ScratchDir(dir)
 }
 
+const IMPLICIT_BACKEND_WARNING: &str =
+    "WARN ferrolapd: 省略 storage.backend，数据仅存于内存，进程退出即丢失";
+
 #[test]
 fn version_without_args() {
     let output = Command::new(bin()).output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("ferrolapd 0.1.0"));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains(IMPLICIT_BACKEND_WARNING), "{stderr}");
+}
+
+#[test]
+fn warns_only_when_storage_backend_is_omitted() {
+    for (body, expected_warnings) in [
+        ("", 1),
+        ("[storage]\n# backend = 'memory'\n", 1),
+        ("storage.backend = 'memory'\n", 0),
+        ("storage = { backend = \"memory\" }\n", 0),
+        ("[storage]\nbackend = \"memory\"\n", 0),
+        ("[storage]\nbackend = \"local\"\n", 0),
+    ] {
+        let dir = scratch("backend-warning");
+        let path = dir.0.join("ferrolap.toml");
+        fs::write(&path, body).unwrap();
+        let output = Command::new(bin())
+            .current_dir(&dir.0)
+            .arg("--config")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{body:?}: {stderr}");
+        assert_eq!(
+            stderr.matches(IMPLICIT_BACKEND_WARNING).count(),
+            expected_warnings,
+            "{body:?}: {stderr}"
+        );
+    }
 }
 
 #[test]
