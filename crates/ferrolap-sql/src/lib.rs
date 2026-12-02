@@ -16,7 +16,9 @@ pub use ferrolap_catalog::{Ddl, TableDefinition, TableName};
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
-use sqlparser::ast::{DateTimeField, Expr, Ident as SqlIdent, ShowStatementFilter, Statement};
+use sqlparser::ast::{
+    DateTimeField, Expr, Ident as SqlIdent, KillType, ShowStatementFilter, Statement,
+};
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -364,6 +366,49 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
             return Err(Error::parse(error.to_string()));
         }
     }
+}
+
+/// 解析协议路径的 KILL，保留可能超出整数范围的十进制连接编号。
+/// MySQL 方言的通用解析器拒绝 MUTATION，此处识别后交给协议会话返回 1235。
+pub fn protocol_kill(sql: &str) -> Result<Option<(KillType, String)>> {
+    if !sql
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("KILL"))
+    {
+        return Ok(None);
+    }
+    let dialect = FerrolapDialect::default();
+    let tokens = tokenize_sql(&dialect, sql)
+        .map_err(|error| Error::parse(ParserError::from(error).to_string()))?;
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
+    if !parser.parse_keyword(Keyword::KILL) {
+        return Ok(None);
+    }
+    let mode = match parser.parse_one_of_keywords(&[
+        Keyword::CONNECTION,
+        Keyword::QUERY,
+        Keyword::MUTATION,
+    ]) {
+        Some(Keyword::QUERY) => KillType::Query,
+        Some(Keyword::MUTATION) => KillType::Mutation,
+        _ => KillType::Connection,
+    };
+    let negative = parser.consume_token(&Token::Minus);
+    let token = parser.next_token();
+    let Token::Number(mut id, false) = token.token else {
+        return Err(Error::parse("expected a decimal connection id"));
+    };
+    if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::parse("expected a decimal connection id"));
+    }
+    if negative {
+        id.insert(0, '-');
+    }
+    while parser.consume_token(&Token::SemiColon) {}
+    if parser.peek_token_ref().token != Token::EOF {
+        return Err(Error::parse("expected end of KILL statement"));
+    }
+    Ok(Some((mode, id)))
 }
 
 /// COM_QUERY 文本按顶层分号拆分的结果。

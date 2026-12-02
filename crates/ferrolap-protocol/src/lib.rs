@@ -7,6 +7,10 @@
 
 #![deny(missing_docs)]
 
+mod connection;
+
+pub use connection::{ProtocolConnection, ProtocolStatement};
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -285,6 +289,15 @@ pub trait QueryBackend: Send + Sync + 'static {
     async fn authenticate(&self, cred: &Credential) -> Result<Principal>;
     /// Open a session for an authenticated principal using the supplied options.
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle>;
+    /// 使用握手连接和认证身份打开协议会话。
+    async fn open_protocol_session(
+        &self,
+        who: Principal,
+        opts: SessionOptions,
+        _connection: Arc<ProtocolConnection>,
+    ) -> Result<SessionHandle> {
+        self.open_session(who, opts).await
+    }
     /// Execute SQL in the specified session.
     async fn execute(&self, session: &SessionHandle, sql: &str) -> Result<QueryOutput>;
     /// 在指定会话中查找表，返回目录中的表名和列定义。

@@ -74,6 +74,8 @@ pub enum ErrorKind {
     Timeout,
     /// The operation was cancelled.
     Cancelled,
+    /// 协议连接编号不存在。
+    UnknownThread,
     /// An internal failure, including invalid storage encoding.
     Internal,
 }
@@ -94,6 +96,7 @@ impl fmt::Display for ErrorKind {
             Self::Conflict => f.write_str("conflict"),
             Self::ResourceExhausted => f.write_str("resource exhausted"),
             Self::Timeout => f.write_str("timeout"),
+            Self::UnknownThread => f.write_str("unknown thread"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::Internal => f.write_str("internal"),
         }

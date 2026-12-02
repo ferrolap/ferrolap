@@ -199,7 +199,8 @@ phase1 草案 v5 已定：MVP 用 DataFusion 规则优化器和 DataFusion 执�
 | `SHOW` / `DESC` / `USE` / `SET` | 直接执行；`SHOW` 结果以 `RecordBatch` 返回 |
 | `SELECT` / `INSERT` / `EXPLAIN` | 进入绑定和优化。全部仍走现有 MySQL `COM_QUERY`，不另开点查协议 |
 | 按主键的 UPSERT / DELETE（阶段 1） | 同样经 `COM_QUERY` 进入绑定和优化，执行走 `RowStore::apply`（或等价写入路径，§9.8）；语法为 MySQL 兼容语法，具体句型以产品 / 兼容清单为准 |
-| `KILL [QUERY] id` | 通过查询注册表取消（§7.8） |
+| 进程内 `KILL [QUERY] id` | 通过查询注册表按 QueryId 取消（§7.8） |
+| 经 MySQL 协议的 `SHOW [FULL] PROCESSLIST`、`KILL [QUERY\|CONNECTION] id` | 以握手连接编号列出或终止连接，`KILL QUERY` 仅取消当前语句（Q13、§7.8） |
 
 ### 3.3 标识符规则（phase1 §6.8 的实现细化）
 
@@ -676,7 +677,8 @@ pub struct QueryContext {
 
 ### 7.8 查询生命周期与可观测性
 
-- 查询注册表：`query_id → { session, group, state, start, memory, cancel }`，供 `SHOW PROCESSLIST`、`KILL QUERY`、`/metrics` 使用。
+- 查询注册表 `query_id → { session, group, state, start, memory, cancel }` 供进程内 `SHOW PROCESSLIST`、`KILL QUERY` 和 `/metrics` 使用。
+- MySQL 协议连接在认证后登记，握手连接编号通过会话关联内部查询注册项。语句进入会话即登记 SQL、开始时间和取消信号，覆盖准入等待及控制语句。Q13 的 8 列进程列表读取协议连接状态，终止按握手编号寻址。
 - Profile：MVP 用 DataFusion `ExecutionPlan::metrics()`（`EXPLAIN ANALYZE`）；阶段 1 起记录 Processor 级指标（CPU 时间、等待时间、行数、字节、被抢占次数、Async 等待时间），汇总成分层的 Query Profile。
 
 ## 8. 资源组、内存管理与 spill
