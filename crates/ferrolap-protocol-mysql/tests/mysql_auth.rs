@@ -397,28 +397,51 @@ async fn non_empty_caching_sha2_answer_is_switched_and_native_answer_logs_in() {
 }
 
 #[tokio::test]
-async fn unsupported_session_commands_answer_1047_after_login() {
+async fn 登录后未支持的命令返回_1047_且连接仍可用() {
     let engine = Arc::new(Engine::open());
     let server = start(&engine).await;
     let (mut stream, answer) = login_via_auth_switch(&server, "root", &[]).await;
     assert_eq!(answer[0], 0x00);
-    // COM_PROCESS_KILL, COM_CHANGE_USER, COM_RESET_CONNECTION.
-    for command in [
-        vec![0x0c, 1, 0, 0, 0],
-        vec![0x11, b'a', b'p', b'p', 0],
-        vec![0x1f],
+
+    for (name, command) in [
+        ("COM_STMT_PREPARE", &b"\x16SELECT 1"[..]),
+        // 用户名 NUL、认证应答长度 0、空库名 NUL、两字节 collation 45、插件名 NUL。
+        (
+            "COM_CHANGE_USER",
+            &b"\x11app\0\x00\0\x2d\x00mysql_native_password\0"[..],
+        ),
+        ("COM_RESET_CONNECTION", &b"\x1f"[..]),
+        ("COM_PROCESS_KILL", &b"\x0c\x01\0\0\0"[..]),
+        ("COM_STMT_RESET", &b"\x1a\x01\0\0\0"[..]),
     ] {
-        write_packet(&mut stream, 0, &command).await;
+        write_packet(&mut stream, 0, command).await;
         let (seq, payload) = read_packet(&mut stream).await;
-        assert_eq!(seq, 1);
-        assert_eq!(
-            err_code(&payload),
-            (1047, "08S01".to_owned()),
-            "{command:?}"
-        );
+        assert_eq!(seq, 1, "{name}");
+        assert_eq!(err_code(&payload), (1047, "08S01".to_owned()), "{name}");
+        assert_eq!(payload[3], b'#', "{name}");
+        assert_eq!(&payload[9..], b"Unknown command", "{name}");
+
+        write_packet(&mut stream, 0, &[0x0e]).await;
+        let (seq, payload) = read_packet(&mut stream).await;
+        assert_eq!(seq, 1, "{name} 之后的 COM_PING");
+        assert_eq!(payload[0], 0x00, "{name} 之后的 COM_PING 应返回 OK");
     }
-    write_packet(&mut stream, 0, &[0x0e]).await;
-    let (_seq, payload) = read_packet(&mut stream).await;
-    assert_eq!(payload[0], 0x00, "COM_PING still answers OK");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn 驱动预处理返回_1047() {
+    let engine = Arc::new(Engine::open());
+    let server = start(&engine).await;
+    let mut conn = mysql_async::Conn::new(opts(&server, "root", ""))
+        .await
+        .unwrap();
+    match conn.prep("SELECT 1").await.unwrap_err() {
+        mysql_async::Error::Server(err) => {
+            assert_eq!(err.code, 1047);
+            assert_eq!(err.state, "08S01");
+        }
+        other => panic!("预期收到服务端错误，实际收到 {other:?}"),
+    }
     server.shutdown().await.unwrap();
 }
