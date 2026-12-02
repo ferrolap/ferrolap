@@ -5,7 +5,7 @@
 > **修订（2026-11-20）**：按架构师决策 A（MetaStore 值用 `format_version = 1` 首字段的紧凑 JSON，决策记录 `docs/design/decisions/2026-11-20-decision-a-metastore-value-encoding.md`），§5.3 的 `TableHead` 加 `format_version`（表状态仍是 `{version, snapshot_path, data_epoch}`），`TableReader::point_lookup` 改为 `Option<&dyn PointLookup>`，`CommitResult` 加 `table`；配套文档引用统一为存储 r3.13、元数据 r2.6、数据接入 r6.2。随后配套文档同步到存储 r3.14、元数据 r2.7、数据接入 r6.3（M1 待决项结论：建表顺序、`bucket_scheme_version`、`ScanRequest`；§6.6 错误映射表新增 `InvalidArgument`），本文接口代码无其他变化。
 > **修订（2026-11-20）**：按架构师决定，§5.6 同步表前缀规则，§6.6 补充 label 重复的 MySQL 错误映射。
 > **修订（2026-11-27）**：按架构师裁定（不放行 DataFusion 配置 `SET`），§6.7 写清公开 `SET` 只覆盖 MySQL 系统变量与客户端探测；变量名以 `datafusion.` 开头的语句返回 `Unsupported`（1235 / 42000），不得走「未知 `SET` 接受并 warning」。
-> **修订（2026-11-27）**：按架构师 M5 协议定案回写 §6、§7.3、§10：`server_version` 默认 `8.0.33-ferrolap`；空密码策略收紧为任一账户；授权激活 opensrv-mysql；总是 `CLIENT_DEPRECATE_EOF`；P4/P5/P6/P7 切割与已知差异见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md)。不重开 DataFusion 配置 `SET` 裁定。Q-T13 与 issue #18 剩余项保持开放。
+> **修订（2026-11-27）**：按架构师 M5 协议定案回写 §6、§7.3、§10：`server_version` 默认 `8.0.33-ferrolap`；空密码策略收紧为任一账户；授权激活 opensrv-mysql；总是 `CLIENT_DEPRECATE_EOF`；P4/P5/P6/P7 切割与已知差异见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md)。不重开 DataFusion 配置 `SET` 裁定。Q-T13 保持开放。
 > **许可证**：Apache-2.0
 > **上游文档**：[Ferrolap 架构决策与路线图](../architecture/architecture-decisions.md)（主参考）。本文的“单机 MVP”即架构决策文档路线图中的“阶段 0”。
 > **仓库现状**（2026-11-13）：仓库里已有 `README.md`、`LICENSE`（Apache-2.0）、`NOTICE`，以及 `docs/` 下的文档，没有代码。第 3 节的 workspace 布局按“在这些已有文件旁新增 `crates/` 等目录”设计。
@@ -756,7 +756,9 @@ opensrv 对精确匹配 `SELECT @@max_allowed_packet` 会拦截并写死 6710886
 - `ferrolap-sql` 定义 `IdentifierPolicy` trait，由协议前端通过 `SessionOptions.ident_policy` 为每个会话选择：
   - **`MySqlPolicy`（MVP 唯一实现）**：库名、表名大小写敏感（与 MySQL `lower_case_table_names=0` 一致）；列名、别名匹配时大小写不敏感，输出保留定义时的写法；反引号用于引用标识符。
   - **`PgPolicy`（阶段 3 预留）**：未加引号的标识符转小写，双引号内保留原样（即 DataFusion 默认的规范化行为）。
-- 实现上，MySQL 会话关闭 DataFusion 的标识符规范化（`enable_ident_normalization = false`），在绑定前把列引用改写成 catalog 中的规范名。catalog 同时保存原始名和规范化键，建表时按大小写不敏感检查列名是否重复。
+- 实现上，MySQL 会话关闭 DataFusion 的标识符规范化（`enable_ident_normalization = false`），在绑定前把列引用改写成 catalog 中的规范名。列名查找与 DDL 列名查重必须共用 `column_matches`。
+- 列名折叠使用 `fold = to_uppercase().to_lowercase()`，不做土耳其语定制或 Unicode 规范化。ß 与 SS 等价，词尾 sigma ς 与 σ、Σ 等价，I、i、ı 等价。İ 与 i 不等价，İ 与 `i + U+0307` 等价，ẞ 与 ß 不等价。预组的 é 与分解的 `e + U+0301` 不等价，é 与 e 也不等价。
+- 折叠映射来自 Rust 标准库的 Unicode 表。`mysql_unicode_folding_approximation_boundaries` 与 §6.8 的折叠用例共同锁定这些边界。工具链升级若改变断言结果，回归检查须失败，等价关系的变更须先单独裁定。完整折叠表是后续的显式升级，须先评估依赖与许可证。
 
 ## 7. 对外接口
 
@@ -863,7 +865,7 @@ load_error_log_retention = "3d"  # 错误日志保留时间，与 label 保留�
 
 [storage]
 data_dir = "./data"
-backend = "memory"             # 当前阶段默认 memory，见 #18；local、s3 须显式选择。s3 另需 [storage.s3] 段与 AWS_* 凭据环境变量（存储设计 §4.2）
+backend = "local"              # 生产配置显式选择 local 或 s3。s3 另需 [storage.s3] 段与 AWS_* 凭据环境变量（存储设计 §4.2）
 # root = "s3://bucket/prefix"  # 阶段 1（共享数据，多节点部署必需）
 format = "columnar"            # 默认列存；row 在阶段 1，hybrid 在阶段 2 且须显式声明
 # 本阶段不开放下面两项用户配置，默认值在内部 ColumnarWriteOptions 中：
@@ -987,7 +989,7 @@ dir = "./log"
 - 列存写入参数本阶段不开放用户配置。放进内部的 `ColumnarWriteOptions` 结构体，带默认值，测试通过 builder 注入，不新增 `[storage]` 配置项。实际使用的值记录在段 footer 里；读取端只依赖文件里记录的值。
 - `backend=s3` 启动失败，进程以非零码退出，报错信息为「s3 backend unsupported in current phase」（DEP-06 Unsupported）。未知的 backend 值返回 `InvalidArgument`。以前会静默回退到 memory，见[已知差异](../reference/compatibility-differences.md)。M4-04 起本条由存储设计 r3.24 §4.2 / §4.4 取代：`backend=s3` 按 `[storage.s3]` 接入，缺配置段或凭据、`https` endpoint、条件写探测不符时仍以非零码退出。
 - 注入对象存储的测试一律使用生产列存格式。旧的「注入对象存储但仍走 memory 表格式」入口已删除，`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
-- 默认后端：文档中标注为「当前阶段默认 memory，见 #18」，保留对象存储优先的原则。
+- 省略 `storage.backend`、`Config::default()` 与 `Engine::open()` 均使用 memory。`ferrolapd` 仅在带配置文件启动且省略 `storage.backend` 时发出 WARN，提示数据只存于内存，进程退出即丢失。不带配置文件时只打印版本，不发出这条 WARN。生产配置须显式选择 local 或 s3。将来若将省略值改为 local，须另开同时修改文档和代码的 PR。
 
 
 阶段 1 / 阶段 2 的 HSAP 与导入交付不纳入上述 M0–M9，已拍板排期如下：
@@ -1079,7 +1081,7 @@ dir = "./log"
 | D12 | 代价模型 | 多维（CPU / 内存 / 网络 / IO）加权 |
 | D13 | 新增 crate 与 Q7 | 新增 `ferrolap-stats`（阶段 0，不依赖 DataFusion）与 `ferrolap-optimizer`（可依赖 DataFusion）。见 Q7 |
 | D15 | 基数估计评测集 | 先用 TPC-H / TPC-DS 派生；JOB 需法务确认，运行时获取、不入库 |
-| — | M5 协议定案（2026-11-27） | 授权激活已 pin 的 opensrv-mysql（`default-features = false`）；认证、AuthSwitch、P4/P5 切割、多语句、fork 差额、探测与内存口径、DATETIME / FLOAT / LogicalType / Date32 年份 / 断连，见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md)。总是 `CLIENT_DEPRECATE_EOF`，关闭原 §10.2 P6 对该位的产品悬念。Q-T13 与 issue #18 剩余项保持开放。DataFusion 配置 `SET` 已单独裁定，不写入该条 |
+| — | M5 协议定案（2026-11-27） | 授权激活已 pin 的 opensrv-mysql（`default-features = false`）；认证、AuthSwitch、P4/P5 切割、多语句、fork 差额、探测与内存口径、DATETIME / FLOAT / LogicalType / Date32 年份 / 断连，见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md)。总是 `CLIENT_DEPRECATE_EOF`，关闭原 §10.2 P6 对该位的产品悬念。Q-T13 保持开放。DataFusion 配置 `SET` 已单独裁定，不写入该条 |
 
 ### 10.2 待决策 / 待实测
 

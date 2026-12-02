@@ -1,6 +1,6 @@
 # M3 MetaStore 持久化本地验收
 
-依据 [测试计划 §4.4 的 M3 专项验收](test-plan.md#m3-metastore-持久化)及 MVP 总体设计 §9 的 M3 验收补充项，以 main `015c04d201a40e2ac0f738654480ae399fb5c21b`（含 #46、#47、#48）为基准。M3 的元数据后端为 `ferrolap-meta-local`（redb 4.5.0）。对象存储仍为内存，`StorageBackend` 默认值未改（issue #18 仍开放）。`Engine::open()` 仍使用内存 MetaStore；`ferrolapd --config` 在 `<data_dir>` 上取 `LOCK`、打开 `<data_dir>/meta/ferrolap.redb` 并在启动时恢复。
+依据 [测试计划 §4.4 的 M3 专项验收](test-plan.md#m3-metastore-持久化)及 MVP 总体设计 §9 的 M3 验收补充项，以 main `015c04d201a40e2ac0f738654480ae399fb5c21b`（含 #46、#47、#48）为基准。M3 的元数据后端为 `ferrolap-meta-local`（redb 4.5.0）。对象存储仍为内存，省略 `storage.backend` 与默认配置均使用 memory。`Engine::open()` 仍使用内存 MetaStore；`ferrolapd --config` 在 `<data_dir>` 上取 `LOCK`、打开 `<data_dir>/meta/ferrolap.redb` 并在启动时恢复。
 
 进程内租约与 watch 按[架构师 2026-11-27 裁定](../design/decisions/2026-11-27-m3-leases-and-watch.md)在 M3 交付，以使现有一致性套件在 redb 上全绿。节点注册、catalog 缓存、快照钉住等产品用法仍按 D4 / 阶段 1，不在 M3 验收。
 
@@ -35,7 +35,7 @@ MVP §9 的 M3 验收补充项：
 
 ## 架构师签收
 
-架构师于 2026-11-27 签收，基准 main 015c04d。测试计划 §4.4 M3 第 1–6 条与 MVP §9 M3 补充项均有对应验证；租约 / watch 按 2026-11-27 决策在 redb 上交付，§1.5 / §1.10 过时措辞已在 #47 修正。保留项：(1) 1,000 轮 kill -9 重启用例未运行，须在 M4 签收前手动跑一次并记录结果（CI 恢复后转每日任务）；(2) 并发 CAS 吞吐仅记录，不作门槛；(3) 附加条件失败返回 PreconditionFailed、宽限期失败拒绝启动、经 ferrolapd 的 g/dropdb 续删、redb 路径上的 KILL / 超时，目前只在内存或替身上验证或由调用顺序核对，M4 在持久路径上补测；(4) Server 析构时仍在运行的后台 begin / publish 任务未绑定 LOCK 生命周期，M4 引入 GC / Manifest 合并等后台任务前必须解决（见下）；(5) #46 末轮与 #48 待只读补审，补审若有改动不影响本签收结论，但须回写本记录；(6) Q-T13 与 issue #18 剩余项保持开放。
+架构师于 2026-11-27 签收，基准 main 015c04d。测试计划 §4.4 M3 第 1–6 条与 MVP §9 M3 补充项均有对应验证；租约 / watch 按 2026-11-27 决策在 redb 上交付，§1.5 / §1.10 过时措辞已在 #47 修正。保留项：(1) 1,000 轮 kill -9 重启用例未运行，须在 M4 签收前手动跑一次并记录结果（CI 恢复后转每日任务）；(2) 并发 CAS 吞吐仅记录，不作门槛；(3) 附加条件失败返回 PreconditionFailed、宽限期失败拒绝启动、经 ferrolapd 的 g/dropdb 续删、redb 路径上的 KILL / 超时，目前只在内存或替身上验证或由调用顺序核对，M4 在持久路径上补测；(4) Server 析构时仍在运行的后台 begin / publish 任务未绑定 LOCK 生命周期，M4 引入 GC / Manifest 合并等后台任务前必须解决（见下）；(5) #46 末轮与 #48 待只读补审，补审若有改动不影响本签收结论，但须回写本记录；(6) Q-T13 保持开放。
 
 补审回写：#46 末轮与 #48 的只读补审已完成。补审发现 1 项阻塞（清理线程死锁），已在 #48 修复，复审通过。
 

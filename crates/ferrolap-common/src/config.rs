@@ -578,6 +578,11 @@ fn redact_parse_message(message: &str) -> String {
     out
 }
 
+fn read_config(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path)
+        .map_err(|err| Error::internal(format!("read {}: {err}", path.display())))
+}
+
 impl Config {
     /// Parse TOML and apply field defaults. Call [`Self::validate`] for startup checks.
     ///
@@ -596,9 +601,19 @@ impl Config {
 
     /// Read and parse a TOML configuration file.
     pub fn load_path(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|err| Error::internal(format!("read {}: {err}", path.display())))?;
-        Self::load_str(&text)
+        Self::load_str(&read_config(path)?)
+    }
+
+    /// 读取配置，并返回是否省略了 `storage.backend`，供启动日志使用。
+    pub fn load_path_with_backend_omission(path: &Path) -> Result<(Self, bool)> {
+        let text = read_config(path)?;
+        let config = Self::load_str(&text)?;
+        let table: toml::Table = toml::from_str(&text).map_err(|err| parse_error(&text, &err))?;
+        let omitted = table
+            .get("storage")
+            .and_then(|storage| storage.get("backend"))
+            .is_none();
+        Ok((config, omitted))
     }
 
     /// Q-T12 startup checks from MVP §7.3.
@@ -1250,8 +1265,7 @@ mod tests {
         assert_eq!(cfg.storage.data_dir, "./data");
         let sample = Config::load_str(include_str!("../../../conf/ferrolap.toml")).unwrap();
         assert_eq!(sample.storage.data_dir, "./data");
-        // The sample file sets backend = "local"; the default when the key is
-        // omitted must remain memory (issue #18 stays open; do not change it).
+        // 样例显式选择 local。省略后端与默认配置均使用 memory。
         assert_eq!(sample.storage.backend, StorageBackend::Local);
     }
 

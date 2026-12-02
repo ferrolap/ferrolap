@@ -61,22 +61,22 @@
 
 ### r3.20 → r3.21（2026-11-28，架构师对文件级浮点裁剪的定案）
 
-回写架构师对文件级浮点裁剪的定案。门禁 A（执行器按 IEEE 数值序对齐）已合入。本片打开文件级浮点 min/max 裁剪，使用与写入/合并相同的 IEEE 数值序，并按下表保守规则实现（不加 `nan_count` / `has_nan`，不加配置，不升 `format_version`，不打开 S10，不重开 Q10 写入/合并）。Q-T13 与 issue #18 剩余项保持开放。无新配置项。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。
+回写架构师对文件级浮点裁剪的定案。门禁 A（执行器按 IEEE 数值序对齐）已合入。本片打开文件级浮点 min/max 裁剪，使用与写入/合并相同的 IEEE 数值序，并按下表保守规则实现（不加 `nan_count` / `has_nan`，不加配置，不升 `format_version`，不打开 S10，不重开 Q10 写入/合并）。Q-T13 保持开放。无新配置项。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。
 
 ### r3.19 → r3.20（2026-11-28，架构师对 Q10 浮点 min/max 的定案）
 
-回写架构师对 Q10 浮点 min/max 的定案。C2「必须新增 `StatValue` 变体、不在现有变体里塞浮点位型」保留；「只写 NDV、不写 min/max」及「NaN / `-0.0` / 比较规则届时再定」由本条取代。Q6b「FLOAT/DOUBLE 仍不裁剪」本片不改。Q-T13 与 issue #18 剩余项保持开放。无新配置项。
+回写架构师对 Q10 浮点 min/max 的定案。C2「必须新增 `StatValue` 变体、不在现有变体里塞浮点位型」保留；「只写 NDV、不写 min/max」及「NaN / `-0.0` / 比较规则届时再定」由本条取代。Q6b「FLOAT/DOUBLE 仍不裁剪」本片不改。Q-T13 保持开放。无新配置项。
 
 ### r3.18 → r3.19（2026-11-28，架构师对 M4 /metrics 收尾的定案）
 
 - 展开 §5.7 指标，并新增 §7.4 `/metrics` 契约：保持已落地的缓存系列不变名、不改口径；本片暴露已有 `#`+数字暂存 GC 的进程级累计系列，以及当前表头运维 gauge `ferrolap_table_files` / `ferrolap_table_manifests`（提交发布与 DROP 时维护，禁止在刮取时加载 Snapshot）。
 - 完整 S4 的每表 Snapshot / `Live(R)` / 已发布孤儿系列只定名，等 S4 落地再实现。连接数、QPS、查询耗时、导入量、数据 Compaction 与 Manifest 合并系列，以及导入设计 §14.1 的 `ferrolap_load_*`，不在本片，也不预先冻结它们的系列名。
-- 本片不启动 HTTP 服务；`ferrolapd` 入口仍只组装、不监听。`Engine::open()` 与当前阶段默认 backend 仍为 memory；#18 与 Q-T13 保持开放。
+- 本片不启动 HTTP 服务；`ferrolapd` 入口仍只组装、不监听。省略 `storage.backend` 与 `Engine::open()` 均使用 memory。Q-T13 保持开放。
 
 
 ### r3.17 → r3.18（2026-11-27，架构师对 M4 Q7 待决问题的定案，北京时间约 21:24；2026-11-28 按方案 C 补定关闭路径）
 
-- §4.2：当前阶段默认后端标为「当前阶段默认 memory，见 #18」，保留对象存储优先的原则；`Engine::open()` 仍为 memory。
+- §4.2：省略 `storage.backend` 时使用 memory，`Engine::open()` 也走内存路径。生产配置显式选择 local 或 s3。
 - §6.2：列存写入参数收入内部 `ColumnarWriteOptions`（带默认值，测试用 builder 注入），本阶段不开放 `[storage]` 配置项；实际使用的值写入段 footer（`ferrolap.write.*`），读取端只依赖文件里记录的值。
 - §7.3：同步 `Server::close()` 采用方案 C：协议监听由 Server 持有，跑在独立于调用方的专用运行时上（与引擎后台任务相同，不是阶段 3 弹性）。第一步发出停止接受的信号并 join 该运行时（取消在途连接、等待连接任务与协议侧 `close_session` 退出），然后再取消剩余会话、关闭引擎、关闭对象存储、关闭 MetaStore 栅栏、释放 LOCK。`close()` 必须幂等。#51 的 Drop 路径只做兜底：只发停止信号，不 join，不释放 LOCK，不做阻塞 I/O，也不产生新写入。同步汇合落地后，`ferrolapd` 入口目前仍只做组装；此后若把长期监听接到其关闭路径，必须经 `Server::listen` 登记并由同步 `Server::close()` 汇合。禁止在监听专用线程上调用同步 `close`。
 - §7.3：闲置的对象存储 multipart 句柄不占用关闭栅栏；`close()` 不等待、不依赖它们结束。句柄所有者在请求或会话结束时 abort 或 Drop。关闭后对闲置句柄调用 `complete` / `put_part` 必须失败，且不得把暂存 rename / hard_link 为正式对象。未发布的 `#<n>` 暂存在 abort、失败的 complete 以及句柄 Drop 时尽力删除；`close()` 不对目录做 `#<n>` 清扫。进程崩溃或句柄泄漏留下的 `#<n>`，由 §5.7 GC 在超过 `orphan_grace_period` 且通过进行中事务保护后清理（M4 Q8）。LOCK 释放后，迟到的 Drop 只可以删除该句柄自己未发布的暂存，不得发布，不得删除其它上传的文件。
@@ -678,8 +678,10 @@ Hybrid 在阶段 2 的意向仍是列存 + 行存双写、同一次 `Committer` 
 | 后端 | 实现 | 阶段 0 | 说明 |
 | --- | --- | --- | --- |
 | `local` | `DurableLocalFileSystem`：包装 `object_store::local::LocalFileSystem`（§4.3） | 已实现 | root = `<data_dir>/storage`（v3 §5.6）。对象存储优先的目标后端，须在配置中显式选择 |
-| `memory` | `object_store::memory::InMemory` | 当前阶段默认，见 #18 | 省略 `storage.backend` 时使用；对象随进程消失。`Engine::open()` 也走 memory 路径 |
+| `memory` | `object_store::memory::InMemory` | 省略时的默认值 | 省略 `storage.backend` 时使用；对象随进程消失。`Engine::open()` 也走 memory 路径 |
 | `s3` | 自研最小 S3 客户端（`ferrolap-storage-api::s3`），实现 object_store 0.13.x `ObjectStore` trait，不启用 object_store `aws` 特性（r3.24） | 仅 MinIO 冒烟（Q3） | 阶段 0 只支持 http，endpoint 须为回环地址或显式 `allow_http = true`；`https` 返回 Unsupported 并拒绝启动。凭据只从 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 环境变量读取，不得进入配置文件和日志。配置段 `[storage.s3]`：`endpoint`、`bucket`、`prefix`、`region`（默认 `us-east-1`）、`allow_http`（默认 false），`deny_unknown_fields`（未知键报错）。path-style 寻址，SigV4 签名。S3 不产生 `#<n>` 暂存。启动时做条件写探测（§4.4），不符即拒绝启动、非零退出（M4-04 已落地） |
+
+`Config::default()` 同样使用 memory。生产配置须显式选择 local 或 s3。将来若将省略值改为 local，须另开同时修改文档和代码的 PR。
 
 ### 4.3 `LocalFileSystem` 的实际行为（object_store 0.13.2 `src/local.rs`，已核实）
 
@@ -927,7 +929,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 
 - **与 v3 §5.4 的差别**：v3 第 4 步写的是 `Expect(label 不存在), Put(label → txn), Put(txn = Visible)`。r3 中 label 在 `TxnManager::begin` 时已经写入（导入设计 §3.3：同 label 并发请求要立刻拒绝，所以不能等到提交才占用），因此提交时检查的是 `Expect(labels[db,label] == txn)` + `Expect(txns[txn] == PREPARE)`，并把 txn 改为 `VISIBLE`。“label 对应的事务为 VISIBLE ⇔ 数据可见”仍然成立，因为二者在同一个批次中写入。这三项由 `TxnManager` 生成，Committer 不解析它们。v3 需同步修改（§12）。
 - **Label Already Exists 的两条路径**：begin 时被占用 → 导入层直接返回（大多数情况）；提交时 `PreconditionFailed{key = labels[...]}` 只会在 label 记录被外部改写时出现（例如被 `reap_expired` 置为 ABORTED 后又被新请求复用），导入层同样映射为 `Label Already Exists` / `Fail`。
-- **单机冲突**：阶段 0 有表级提交锁，第 5 步的表头冲突实际不会发生；重试循环为阶段 1 多元数据节点保留，并由一致性测试用注入冲突覆盖。
+- **单机冲突**：列存 Committer 在第 5 步遇到表头 CAS 冲突时，按 `commit_max_retries` 重新基于最新表头执行 rebase 并提交。一致性测试用注入冲突覆盖重试。
 - **M1 提交语义**：内存 MetaStore 搭配 memory 对象存储，仅保证进程内批次原子可见。表头、事务状态与附加写入在第 4 步一并生效。进程崩溃后，内存中的对象和元数据随进程丢失。
 - **崩溃耐久（M3+）**：仅在持久对象后端与 redb（使用 `Durability::Immediate`）合用时，或在后续提供同等保证的生产路径上适用。数据文件、Manifest 和 Snapshot 须在提交点前完成耐久写入。提交点前崩溃，本次写入的对象从已提交表头不可达，由 GC 回收；遗留的 PREPARE 事务在启动时置为 ABORTED（§5.8）。提交点后崩溃，重启后可读取本次提交的数据、元数据、事务状态和附加写入（如 Kafka offset）。
 - **可见性**：一次 INSERT / Stream Load 的所有 bucket、所有 writer 的 Manifest 在同一次提交中，要么整体可见要么整体不可见；INSERT 在第 6 步完成后才返回 OK，因此同会话的下一条语句一定能读到。
@@ -1253,7 +1255,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 ### 7.3 列存生产路径（M4 Q7）
 
-`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（当前阶段默认 memory，见 #18）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的启动仍是 memory 路径。
+`ferrolapd` 带配置文件（即带 `data_dir`）启动时，引擎使用 `ColumnarFormat` 及其提交器，查询经 `build_parquet_exec` 直接读 Parquet；对象存储按 `[storage] backend` 构造（省略时使用 memory）。引擎按 `snapshot_cache_entries` 建一个进程快照缓存，经 `ColumnarFormat::with_snapshot_cache` 交给列存，引擎的缓存指标读到的就是列存实际使用的实例；Parquet 元数据缓存是执行器 `RuntimeEnv` 中的那一个。`Engine::open()` 与不带配置文件的版本打印路径均使用 memory。`ferrolapd` 仅在带配置文件启动且省略 `storage.backend` 时发出一条 WARN，提示数据仅存于内存，退出即丢失。版本打印路径不发出这条 WARN。
 
 各后端的效果：
 
@@ -1377,6 +1379,8 @@ pub enum ScanPredicate {
 
 ### 9.4 扫描请求与计划
 
+本节与 `ferrolap-storage-api` 定义的公共类型是 `ScanRequest` 的唯一权威。
+
 ```rust
 pub struct ScanRequest {                  // r3.14：去掉 snapshot，快照由 reader(ResolvedSnapshot) 绑定（§3.4、§9.2）
     pub projection: Option<Vec<ColumnId>>,
@@ -1422,12 +1426,16 @@ pub struct ScanMetrics {                      // 执行期，供 EXPLAIN ANALYZE
 pub struct PlannedFile {
     pub path: object_store::path::Path,
     pub size: u64,
-    pub last_modified: DateTime<Utc>,         // 来自 DataFileEntry.created_ms，免 HEAD
+    pub last_modified: SystemTime,            // 来自 DataFileEntry.created_ms，免 HEAD
     pub footer_size_hint: usize,
     pub bucket_id: BucketId,
     pub stats: FileColumnStats,               // 转换为 DataFusion Statistics
+    pub row_groups: Option<Vec<usize>>,       // 文件内的行组下标
 }
 ```
+
+- `PlannedFile.last_modified` 取自 `DataFileEntry.created_ms`，保留毫秒精度，仅在 `build_parquet_exec` 边界转换为 DataFusion 所需的时间类型。`ferrolap-storage-api` 无需依赖 chrono。
+- `row_groups` 若为 `Some`，其元素是该 Parquet 文件内从 0 开始的行组下标，按升序排列且无重复。阶段 0 生产路径恒为 `None`。`build_parquet_exec` 经 `partitioned_file` 收到 `Some` 时返回 Unsupported 类错误（`DataFusionError::NotImplemented`），不得 panic 或忽略该字段。实际消费行组列表须另开实现片。
 
 `storage-columnar` 提供：
 

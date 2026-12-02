@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn mysql_unicode_folding_approximation_boundaries() {
-        // These results describe the current approximation and may change with it.
+        // 冻结列名折叠的等价边界。升级工具链若改变结果，须先单独裁定。
         assert!(!MySqlPolicy.column_matches(&Ident::unquoted("ẞ"), "ß"));
         assert!(MySqlPolicy.column_matches(&Ident::unquoted("I"), "ı"));
         assert!(MySqlPolicy.column_matches(&Ident::unquoted("i"), "ı"));

@@ -31,7 +31,7 @@ load_error_log_retention = "3d"
 
 [storage]
 data_dir = "./data"
-backend = "local"              # 显式选择 local；当前阶段默认 memory，见 #18
+backend = "local"              # 生产配置显式选择 local。省略时使用 memory，进程退出即丢失数据
 format = "columnar"
 # 本阶段不开放下面两项用户配置，默认值在内部 ColumnarWriteOptions 中：
 # write_buffer_size = "256MB"

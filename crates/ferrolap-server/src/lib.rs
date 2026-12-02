@@ -11,8 +11,9 @@
 //!
 //! M4 Q7：带配置文件（即带 `data_dir`）启动时，引擎使用列存表格式
 //! （`ColumnarFormat`，查询经 `build_parquet_exec` 直接读 Parquet）和按
-//! `[storage] backend` 构造的对象存储（默认仍为 memory）。不带配置文件的
-//! [`run_with`]`(None)` 与 [`Engine::open`] 仍是 memory 路径。
+//! `[storage] backend` 构造的对象存储。省略该键时使用 memory，
+//! [`run_with`]`(None)` 与 [`Engine::open`] 也走 memory 路径。
+//! `ferrolapd` 省略后端启动时会提示数据仅存于内存，进程退出即丢失。
 
 #![deny(missing_docs)]
 
@@ -455,6 +456,10 @@ fn run_listener(
     LISTENER_EPOCH.set(0);
 }
 
+fn warn_implicit_memory_backend() {
+    eprintln!("WARN ferrolapd: 省略 storage.backend，数据仅存于内存，进程退出即丢失");
+}
+
 /// 组装进程骨架；若提供配置文件则先校验。
 ///
 /// 带配置文件时会占用 `<data_dir>/LOCK`，打开持久元数据存储并做启动恢复
@@ -476,7 +481,7 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
             }))
         }
         Some(path) => {
-            let loaded = Config::load_path(path)?;
+            let (loaded, backend_omitted) = Config::load_path_with_backend_omission(path)?;
             let listen = loaded.validate()?;
             let data_dir = Path::new(&loaded.storage.data_dir);
             let lock = DataDirLock::acquire(data_dir).map_err(|err| {
@@ -501,7 +506,11 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
                 RedbMetaStore::open(meta_dir.join("ferrolap.redb"))
                     .map_err(|err| Error::internal(err.to_string()))?,
             );
-            assemble_persistent(loaded, listen, lock, metadata, None)
+            let server = assemble_persistent(loaded, listen, lock, metadata, None)?;
+            if backend_omitted {
+                warn_implicit_memory_backend();
+            }
+            Ok(server)
         }
     }
 }
