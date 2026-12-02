@@ -20,6 +20,7 @@
 | FLOAT / DOUBLE 文本 | Rust 最短十进制（`2.0` → `2`） | 不对齐 MySQL / DataFusion 显示；与 mysql CLI 的显示差异 | 2026-11-27 Q9（维持 #50） |
 | 协议进程列表与终止权限 | M5 无权限模型，所有已认证用户可查看和终止全部连接 | 权限落地时重新裁定 | Q13 |
 | 协议进程列表状态 | `State` 恒为空字符串，`Command` 只取 `Query` 和 `Sleep` | 准入等待也计为 `Query` | Q13 |
+| `KILL QUERY` 与写背压 | 已部分发出的包先写完，再在消息边界返回 1317 / 70100，连接可继续使用 | 两步共用 1 秒写入期限。对端持续不读且超时时关闭连接，以保护包边界。成功结束包提交前原子检查取消并注销语句，此后 `KILL QUERY` 按空闲连接处理 | Q13 |
 | `KILL MUTATION` | 返回 1235 / 42000 | M5 不支持 | Q13 |
 | `COM_PROCESS_INFO` / `COM_PROCESS_KILL` | fork 实现合入前返回 1047 / 08S01 | 合入后分别等同于普通 `SHOW PROCESSLIST`、`KILL CONNECTION` | Q13，M5 S5 |
 | `SELECT @@max_allowed_packet` | opensrv 对精确匹配拦截并写死 67108864，不走 `on_query` | 避免与系统变量表冲突；登记为已知差异或 compat 项 | 2026-11-27 Q5 |

@@ -147,9 +147,12 @@ impl ProtocolStatement<'_> {
     pub fn finish(&mut self) -> bool {
         if !self.finished {
             let mut activity = self.connection.activity.lock().unwrap();
+            // 与 kill 共用活动锁，让取消检查和注销对其他连接同时可见。
+            let cancelled = self.cancel.is_requested();
             activity.statement = None;
             activity.since = Instant::now();
             self.finished = true;
+            return cancelled;
         }
         self.cancel.is_requested()
     }
