@@ -49,6 +49,7 @@ fn warns_only_when_storage_backend_is_omitted() {
         ("", 1),
         ("[storage]\n# backend = 'memory'\n", 1),
         ("storage.backend = 'memory'\n", 0),
+        ("storage = { backend = \"memory\" }\n", 0),
         ("[storage]\nbackend = \"memory\"\n", 0),
         ("[storage]\nbackend = \"local\"\n", 0),
     ] {

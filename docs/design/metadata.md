@@ -618,7 +618,9 @@ pub(crate) struct TxnRecord {                  // x/txn/{txn_id} 的值（元数
     pub start_ms: u64,                  // 事务开始时间（Unix 毫秒）；JSON 键名同名，不用 created_at_ms
     pub deadline_ms: u64,               // 超时截止时间（Unix 毫秒）；JSON 键名同名
     pub finish_ms: u64,                 // 未结束为 0（不用 Option）
-    pub committed: Vec<(TableId, Version)>,   // VISIBLE 时填写，其余为空数组
+    // MetaStore JSON v1 已冻结，保留此字段。持久化 VISIBLE 时写空数组。
+    // 读方不得依赖此字段，已发布版本以表头和最终 CommitResult 为准。
+    pub committed: Vec<(TableId, Version)>,
     pub reason: String,                 // ABORTED 时填写，其余为空串 ""
     pub ext: Vec<u8>,                   // 线上为 base64 字符串；接入层自定义（来源信息、统计等），元数据不解析；无则为空。JSON 中编码为标准字母表、带填充的 base64 字符串（RFC 4648 §4；空为 ""），解码拒绝非规范填充与非零尾位
 }

@@ -1004,7 +1004,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 | S5 | `PendingCommit` 序列化与重启后提交 | 可序列化（已加 `Serialize/Deserialize`），**阶段 0 不持久化**。2PC 用独立状态 `PREPARED`；启动时只把 `PREPARE` 置为 `ABORTED`，`PREPARED` 保留 | §3.4、§5.8 |
 | S6 | GC 保护读哪个键 / 字段 | 存储不直接解析键：调用 `TxnManager::oldest_active_start()` = `txns` 中 `state == PREPARE` 的最小 `created_at`。`PREPARED` 不计入该时间点，改为经 `prepared_manifests()` 按引用保护 | §3.6.3、§5.7、§5.8 |
 | S7 | `max_files_per_table` 预检 | **接受**：`writer()` 打开时预检（当前可见文件数 ≥ 上限即 `ResourceExhausted`）；写入中“可见数 + 本 txn 已写文件数”超限即提前失败；提交时最终检查。预检不预留配额，并发导入仍可能在提交时失败 | §3.4、§6.3 |
-| S8 | 冲突重试用尽后导入层是否重试 | **不重试**。重试在 Committer 内部；`commit` 按值消费 `PendingCommit`，返回 `Conflict` 后本事务应 abort，导入层返回 `Fail`，客户端用同一 label 重试（label 已 ABORTED，可复用）。阶段 0 有表级锁，实际不会发生 | §5.5 第 5 步 |
+| S8 | 冲突重试用尽后导入层是否重试 | **不重试**。重试在 Committer 内部；`commit` 按值消费 `PendingCommit`，返回 `Conflict` 后本事务应 abort，导入层返回 `Fail`，客户端用同一 label 重试（label 已 ABORTED，可复用）。 | §5.5 第 5 步 |
 | S9 | `CommitResult` 带耗时与 Snapshot 路径 | **接受**：`snapshot_path`、`retries`、`lock_wait`、`commit_time`、`stats` | §3.4 |
 | S10 | 导入中途 DROP / TRUNCATE | DROP：第 3 步读不到表头 → `TableNotFound`，不重试；导入层 abort；文件随表前缀由 GC 回收。DROP 后同名重建的表 `table_id` 不同，旧事务不会提交到新表。TRUNCATE：提交时 `data_epoch` 已变 → 返回 `Conflict`，不重试、不把行写回空表（P-c）；导入层 abort，需要数据时在 TRUNCATE 之后重新发起。Replace（Compaction）同样因 epoch 或 remove 列表失败而放弃 | §5.5 第 3 步 |
 | S11 | 一个 txn 多个 writer、多 Manifest 一次提交 | **接受**：`CommitOp::Append { manifests: Vec<ManifestRef> }`；多个 writer 各自 `finish`，调用方合并。单次 Stream Load 产生多个 Manifest 会更快触发 Manifest 合并，建议 writer 数不超过 CPU 核数 | §3.4 |
