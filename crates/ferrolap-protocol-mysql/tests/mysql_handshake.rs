@@ -30,7 +30,6 @@ const CLIENT_MULTI_RESULTS: u32 = 1 << 17;
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
 const UPSTREAM_FIXED_SALT: &[u8] = b";X,po_k}>o6^Wz!/kM}N";
-const UPSTREAM_FIXED_CONNECT_ID: u32 = 8;
 
 struct Greeting {
     version: String,
@@ -229,8 +228,8 @@ async fn greeting_uses_configured_version_and_p6_capabilities() {
     assert_ne!(second.salt.as_slice(), UPSTREAM_FIXED_SALT);
     assert_ne!(first.salt, second.salt);
     assert_ne!(first.connect_id, second.connect_id);
-    assert_ne!(first.connect_id, UPSTREAM_FIXED_CONNECT_ID);
-    assert_ne!(second.connect_id, UPSTREAM_FIXED_CONNECT_ID);
+    assert_ne!(first.connect_id, 0);
+    assert_ne!(second.connect_id, 0);
 }
 
 #[tokio::test]

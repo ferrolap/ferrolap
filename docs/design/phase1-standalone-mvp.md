@@ -670,7 +670,8 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 | --- | --- | --- |
 | `COM_QUERY` | M5 | 支持多语句（`CLIENT_MULTI_STATEMENTS`） |
 | `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | M5 | |
-| `COM_PROCESS_INFO` / `COM_PROCESS_KILL`（及 `KILL QUERY` / `SHOW PROCESSLIST` 的协议层） | M5 | 会话层在 M2 已能列出并取消本进程内查询（Q-T11）；本里程碑对齐 MySQL 协议与客户端 |
+| `SHOW [FULL] PROCESSLIST`、`KILL [QUERY\|CONNECTION] id`（MySQL 协议 SQL） | M5 S4 已实现 | 按 Q13 返回 8 列并以握手连接编号寻址。裸 `KILL` 关闭连接，`KILL QUERY` 取消当前语句并保留连接 |
+| `COM_PROCESS_INFO` / `COM_PROCESS_KILL` | M5 S5 待 fork 实现 | 合入前统一返回 1047 / 08S01 |
 | `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET` | M7 | JDBC 默认在客户端拼接参数；Go 驱动默认使用服务端预处理，所以 M7 必须实现；结果用二进制行协议 |
 | `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | 不支持 | 返回 1047 |
 | `LOAD DATA LOCAL INFILE` | 不支持 | 用 Stream Load 代替 |

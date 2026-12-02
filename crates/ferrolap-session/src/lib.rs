@@ -6,6 +6,7 @@
 
 #![deny(missing_docs)]
 
+mod processlist;
 mod show;
 mod variables;
 
@@ -27,8 +28,8 @@ use ferrolap_common::{
     TxnId, parse_duration,
 };
 use ferrolap_protocol::{
-    Credential, IdentifierPolicyKind, PreparedInfo, Principal, QueryBackend, QueryOutput,
-    ScalarParam, SessionHandle, SessionOptions, SqlDialectKind, StmtId,
+    Credential, IdentifierPolicyKind, PreparedInfo, Principal, ProtocolConnection, QueryBackend,
+    QueryOutput, ScalarParam, SessionHandle, SessionOptions, SqlDialectKind, StmtId,
 };
 /// 列存扫描入口（存储设计 §9.4），由组装方填入 [`EngineStorage::parquet_scan`]。
 pub use ferrolap_query::{BuildParquetExec, ParquetScan};
@@ -247,6 +248,8 @@ struct SessionState {
     user: String,
     database: Mutex<Option<String>>,
     variables: Mutex<SystemVariables>,
+    connection: Option<Arc<ProtocolConnection>>,
+    host: String,
     /// Parent token cancelled by [`Engine::close_session`]. In-flight and
     /// just-starting statements hold a child token so disconnect aborts them.
     cancel: CancellationToken,
@@ -258,6 +261,8 @@ impl SessionState {
             user,
             database: Mutex::new(database),
             variables: Mutex::new(SystemVariables::for_session(id)),
+            connection: None,
+            host: String::new(),
             cancel: CancellationToken::new(),
         }
     }
@@ -1435,7 +1440,13 @@ impl EmbeddedSession<'_> {
         // Control statements remain available while all query slots are occupied.
         let statement = match statement {
             ParsedStatement::Sql(ast) => match *ast {
-                Statement::ShowProcessList { .. } => return self.engine.processlist(),
+                Statement::ShowProcessList { full } => {
+                    return if self.state.connection.is_some() {
+                        self.engine.protocol_processlist(full)
+                    } else {
+                        self.engine.processlist()
+                    };
+                }
                 // MVP §6.7: transaction statements are accepted, but every
                 // statement still commits on its own; ROLLBACK undoes nothing.
                 Statement::StartTransaction {
@@ -1466,10 +1477,19 @@ impl EmbeddedSession<'_> {
                         "only plain BEGIN / START TRANSACTION / COMMIT / ROLLBACK are accepted in phase 0, and each statement commits independently",
                     ));
                 }
-                Statement::Kill {
-                    modifier: None | Some(KillType::Query),
-                    id,
-                } => return self.engine.kill_query(id),
+                Statement::Kill { modifier, id } => {
+                    if let Some(connection) = &self.state.connection {
+                        return self.engine.kill_connection(
+                            connection.id(),
+                            modifier.unwrap_or(KillType::Connection),
+                            &id.to_string(),
+                        );
+                    }
+                    if matches!(modifier, None | Some(KillType::Query)) {
+                        return self.engine.kill_query(id);
+                    }
+                    ParsedStatement::Sql(ast)
+                }
                 Statement::Insert(insert) => {
                     let admission = if insert.source.as_ref().is_some_and(|query| {
                         let mut body = query.body.as_ref();
@@ -1675,6 +1695,47 @@ fn rows(batch: std::result::Result<RecordBatch, arrow::error::ArrowError>) -> Re
     })
 }
 
+impl Engine {
+    async fn open_backend_session(
+        &self,
+        who: Principal,
+        opts: SessionOptions,
+        connection: Option<Arc<ProtocolConnection>>,
+    ) -> Result<SessionHandle> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
+        if opts.dialect != SqlDialectKind::MySql || opts.ident_policy != IdentifierPolicyKind::MySql
+        {
+            return Err(Error::unsupported(
+                "only MySQL dialect and identifier rules are implemented in phase 0; PostgreSQL is planned for phase 3",
+            ));
+        }
+        if let Some(name) = opts.initial_db.as_deref() {
+            self.database(name).await?;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let user = who.user;
+        let function_id = connection
+            .as_ref()
+            .map_or(id, |connection| u64::from(connection.id()));
+        let mut state = SessionState::new(function_id, user.clone(), opts.initial_db);
+        state.connection = connection;
+        state.host = opts.client.host;
+        let state = Arc::new(state);
+        // Lock order everywhere: protocol_sessions, then sessions. Both maps
+        // change under both locks so close_session cannot interleave.
+        let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
+        protocol_sessions.insert(id, state);
+        sessions.insert(id, user);
+        Ok(SessionHandle { id })
+    }
+}
+
 #[async_trait]
 impl QueryBackend for Engine {
     /// Check a login against `[[auth.users]]` (MVP §6.2).
@@ -1688,37 +1749,25 @@ impl QueryBackend for Engine {
     }
 
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle> {
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(Error::internal("engine is shut down"));
-        }
-        // Host and other connection attributes stay on ClientInfo / SessionOptions.
-        // The principal's username is stored for PROCESSLIST and later CURRENT_USER.
-        if opts.dialect != SqlDialectKind::MySql || opts.ident_policy != IdentifierPolicyKind::MySql
-        {
-            return Err(Error::unsupported(
-                "only MySQL dialect and identifier rules are implemented in phase 0; PostgreSQL is planned for phase 3",
-            ));
-        }
-        if let Some(name) = opts.initial_db.as_deref() {
-            self.database(name).await?;
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let user = who.user;
-        let state = Arc::new(SessionState::new(id, user.clone(), opts.initial_db));
-        // Lock order everywhere: protocol_sessions, then sessions. Both maps
-        // change under both locks so close_session cannot interleave.
-        let mut protocol_sessions = self.protocol_sessions.lock().unwrap();
-        let mut sessions = self.sessions.lock().unwrap();
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(Error::internal("engine is shut down"));
-        }
-        protocol_sessions.insert(id, state);
-        sessions.insert(id, user);
-        Ok(SessionHandle { id })
+        self.open_backend_session(who, opts, None).await
+    }
+
+    async fn open_protocol_session(
+        &self,
+        who: Principal,
+        opts: SessionOptions,
+        connection: Arc<ProtocolConnection>,
+    ) -> Result<SessionHandle> {
+        self.open_backend_session(who, opts, Some(connection)).await
     }
 
     async fn execute(&self, session: &SessionHandle, sql: &str) -> Result<QueryOutput> {
         let state = self.protocol_session(session)?;
+        if let Some(connection) = &state.connection
+            && let Some((mode, id)) = ferrolap_sql::protocol_kill(sql)?
+        {
+            return self.kill_connection(connection.id(), mode, &id);
+        }
         EmbeddedSession {
             engine: self,
             id: session.id,

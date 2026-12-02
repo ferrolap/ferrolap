@@ -26,7 +26,7 @@ last_updated: 2026-11-27
 > - 《Ferrolap 第一阶段技术方案：单机 MVP》§6.1–§6.7、§9 M5（下称「MVP §6 / §9」）。
 > - 测试计划（本文写入时升至 5.1，预定入库 `docs/test/test-plan.md`）§2.6、§2.10.1–§2.10.2、§4.4 M5。Batch 2 锁定的其它决策不在此改写。
 > - 协议与工程基础工程师 2026-11-27 评审意见（已全部吸收）。
-> - 仓库内已有 `.slt` 只作旁证。经协议的 `SHOW PROCESSLIST` **不要**按进程内 `.slt` 的 6 列形状对齐（见 PQ-CM-07）。
+> - 仓库内已有 `.slt` 只作旁证。经协议的 `SHOW PROCESSLIST` 按 PQ-CM-07 的协议列形状验收，进程内 `.slt` 沿用会话层列。
 >
 > **术语**：以 `glossary.md` 为准。本文中的 **P9** 一律指 M5 工作包 P9（探测清单、真实客户端冒烟、以及同包内的 9.x 实测记录与 1000 空闲连接测量，见 M5 工作包计划），**不是** MVP §10.2 里关于高频小写入 / 数据 Compaction 的待决策项 P9。
 >
@@ -479,15 +479,15 @@ SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@charac
 - **来源**：裁决 Q5 原则段与 Q5.6；MVP §6.3；协议工程师 2026-11-27 评审（第 6 项）。
 - **状态**：M5 签收必须项（协议层）；纳入 P9 抽查，不把「每个 GUI 都能发出全部 COM_*」当作客户端探测 100% 的前提。
 
-### PQ-CM-07 `SHOW PROCESSLIST` 与 `KILL QUERY`
+### PQ-CM-07 `SHOW [FULL] PROCESSLIST` 与 `KILL`
 
-- **目的**：协议层会话可见性与取消（Q-T11）。
-- **语句或协议动作**：`SHOW PROCESSLIST`；经 MySQL 协议执行 `KILL QUERY`。
-- **适用客户端**：CLI 及至少一种门禁驱动。
-- **预期结果**：**不要按现有 `.slt` 对齐列格式。** 进程内 `show_and_variables.slt` 是 6 列：`SessionId, QueryId, Group, State, Time, MemoryBytes`（类型 `IITTII`，空闲行是 `1 NULL NULL Idle NULL NULL`），这是会话层形状。M5 经协议的结果应是 **MySQL 的 8 列：`Id, User, Host, db, Command, Time, State, Info`**。语义（空闲 / 运行中可见、`KILL QUERY` 能取消）与会话层保持一致，但列名、列数、空值显示不要要求跟 `.slt` 一样。
-- **失败含义**：无法观察或取消协议会话上的查询，或经协议输出被错误地要求成 6 列会话层形状。
-- **来源**：测试计划 §4.4 M5 第 7 条；MVP §6.3、§9 M5；Q-T11；协议工程师 2026-11-27 评审（第 3 项）。
-- **状态**：M5/P9 门禁。
+- **目的**　验证 Q13 的协议连接可见性、取消与关闭。
+- **语句或协议动作**　两条已认证连接分别执行列表查询和被观察语句，覆盖 `KILL QUERY`、裸 `KILL`、`KILL CONNECTION`、`KILL MUTATION`。
+- **适用客户端**　CLI 及至少一种门禁驱动。
+- **列表断言**　固定返回 `Id, User, Host, db, Command, Time, State, Info`，按无符号 `Id` 升序，`Id` 等于握手编号与 `CONNECTION_ID()`。`User` 为认证用户名，`Host` 为对端 `ip:port`（IPv6 用 `[addr]:port`），未选库的 `db` 为 NULL。`Command` 为 `Query` 或 `Sleep`，含准入等待及观察语句自身。`Time` 为进入当前状态后向下取整的秒数，`State` 恒为空字符串。`Info` 在空闲时为 NULL，普通列表只返回前 100 字符（以多字节 SQL 验证），`FULL` 返回全文。进程内 `.slt` 沿用会话层列。
+- **终止断言**　目标收到 1317 / 70100（`Query execution was interrupted`），多语句请求停止执行。跨连接 `KILL QUERY` 保留目标连接，自身和空闲连接执行 `KILL QUERY` 成功且连接仍可用。裸 `KILL` 和 `KILL CONNECTION` 关闭目标连接，关闭自身时先收到 OK。未知、已关闭及超出 u32 的编号回 1094 / HY000（`Unknown thread id: <id>`）。`KILL MUTATION` 回 1235 / 42000。
+- **来源**　Q13、MVP §6.3、测试计划 §4.4 M5 第 7 条。
+- **状态**　M5/P9 门禁。
 
 ### PQ-CM-08 DATETIME 文本格式
 
