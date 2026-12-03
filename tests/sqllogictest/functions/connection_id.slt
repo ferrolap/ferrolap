@@ -17,6 +17,18 @@ CREATE TABLE t (id BIGINT)
 statement count 1
 INSERT INTO t SELECT connection_id()
 
+skipif mysql_wire
+query I
+SELECT id FROM t
+----
+1
+
+skipif mysql_wire
+query I
+SELECT connection_id()
+----
+1
+
 query ??
 SELECT id = connection_id(), id > 0 FROM t
 ----
