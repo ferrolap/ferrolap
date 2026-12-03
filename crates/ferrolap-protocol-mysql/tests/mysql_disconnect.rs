@@ -69,15 +69,21 @@ fn empty_root_handshake(capabilities: u32) -> Vec<u8> {
 }
 
 async fn raw_login(addr: SocketAddr, capabilities: u32) -> TcpStream {
+    raw_login_with_id(addr, capabilities).await.0
+}
+
+async fn raw_login_with_id(addr: SocketAddr, capabilities: u32) -> (TcpStream, u32) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let _greeting = read_packet(&mut stream).await;
+    let (_, greeting) = read_packet(&mut stream).await;
+    let id_at = greeting[1..].iter().position(|&byte| byte == 0).unwrap() + 2;
+    let id = u32::from_le_bytes(greeting[id_at..id_at + 4].try_into().unwrap());
     stream
         .write_all(&frame(1, &empty_root_handshake(capabilities)))
         .await
         .unwrap();
     let (_seq, payload) = read_packet(&mut stream).await;
     assert_eq!(payload[0], 0x00, "login failed: {payload:?}");
-    stream
+    (stream, id)
 }
 
 /// 以 RST 断开：之后服务端读到 ConnectionReset，写必然失败。
@@ -443,8 +449,8 @@ async fn processlist(conn: &mut mysql_async::Conn) -> Vec<(u64, String)> {
     let rows: Vec<Row> = conn.query("SHOW PROCESSLIST").await.unwrap();
     rows.into_iter()
         .map(|row| {
-            let id: u64 = row.get("SessionId").unwrap();
-            let state: String = row.get("State").unwrap();
+            let id: u64 = row.get("Id").unwrap();
+            let state: String = row.get("Command").unwrap();
             (id, state)
         })
         .collect()
@@ -482,14 +488,14 @@ async fn client_close_during_execution_cancels_and_removes_the_process_row() {
         ))
         .await
         .unwrap();
-    // 等到另一个会话的语句处于 Running。
+    // 等到另一个会话的语句处于 Query。
     let mut other = None;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let rows = processlist(&mut observer).await;
             if let Some((id, _)) = rows
                 .iter()
-                .find(|(id, state)| *id != observer_id && state == "Running")
+                .find(|(id, state)| *id != observer_id && state == "Query")
             {
                 other = Some(*id);
                 break;
@@ -498,7 +504,7 @@ async fn client_close_during_execution_cancels_and_removes_the_process_row() {
         }
     })
     .await
-    .expect("slow query never showed as Running");
+    .expect("slow query never showed as Query");
     let other = other.unwrap();
 
     drop(client);
@@ -514,5 +520,298 @@ async fn client_close_during_execution_cancels_and_removes_the_process_row() {
     .await
     .expect("process row of the disconnected client did not disappear");
     observer.disconnect().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+async fn 观察连接(server: &MysqlServer) -> mysql_async::Conn {
+    mysql_async::Conn::new(
+        mysql_async::OptsBuilder::default()
+            .ip_or_hostname(server.local_addr().ip().to_string())
+            .tcp_port(server.local_addr().port())
+            .user(Some("root".to_owned()))
+            .pass(Some("".to_owned()))
+            .prefer_socket(false),
+    )
+    .await
+    .unwrap()
+}
+
+async fn 等待语句(conn: &mut mysql_async::Conn, id: u32, command: &str) -> Row {
+    within("等待进程列表的连接状态", async {
+        loop {
+            let rows: Vec<Row> = conn.query("SHOW FULL PROCESSLIST").await.unwrap();
+            if let Some(row) = rows.into_iter().find(|row| {
+                row.get::<u32, _>("Id") == Some(id)
+                    && row.get::<String, _>("Command").as_deref() == Some(command)
+            }) {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+async fn 收到中断(client: &mut TcpStream) {
+    within("等待 1317", async {
+        loop {
+            let (_, payload) = read_packet(client).await;
+            if payload[0] == 0xff {
+                assert_eq!(
+                    payload,
+                    b"\xff\x25\x05#70100Query execution was interrupted"
+                );
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+async fn 验证断开(client: &mut TcpStream) {
+    let mut byte = [0];
+    assert_eq!(
+        within("等待套接字关闭", client.read(&mut byte))
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 协议进程列表包含握手编号与当前语句并按字符截断() {
+    let server = MysqlFrontend::new()
+        .start("127.0.0.1:0".parse().unwrap(), Arc::new(Engine::open()))
+        .await
+        .unwrap();
+    let mut observer = 观察连接(&server).await;
+    let own: u32 = observer
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(own, observer.id());
+    let (mut client, id) = raw_login_with_id(server.local_addr(), MULTI_CAPS).await;
+    let host = client.local_addr().unwrap().to_string();
+    observer.query_drop("CREATE DATABASE q13").await.unwrap();
+    observer.query_drop("USE q13").await.unwrap();
+    let sql = "SHOW PROCESSLIST";
+    let rows: Vec<Row> = observer.query(sql).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let columns = rows[0].columns_ref();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|column| column.name_str())
+            .collect::<Vec<_>>(),
+        [
+            "Id", "User", "Host", "db", "Command", "Time", "State", "Info"
+        ]
+    );
+    assert!(
+        columns[0]
+            .flags()
+            .contains(mysql_async::consts::ColumnFlags::UNSIGNED_FLAG)
+    );
+    assert!(own < id);
+    assert_eq!(rows[0].get::<u32, _>("Id"), Some(own));
+    assert_eq!(rows[0].get::<String, _>("User").as_deref(), Some("root"));
+    assert_eq!(rows[0].get::<String, _>("db").as_deref(), Some("q13"));
+    assert_eq!(
+        rows[0].get::<String, _>("Command").as_deref(),
+        Some("Query")
+    );
+    assert_eq!(rows[0].get::<String, _>("Info").as_deref(), Some(sql));
+    assert_eq!(rows[1].get::<u32, _>("Id"), Some(id));
+    assert_eq!(rows[1].get::<String, _>("Host"), Some(host));
+    assert_eq!(
+        rows[1].get::<String, _>("Command").as_deref(),
+        Some("Sleep")
+    );
+    assert_eq!(rows[1].get::<Option<String>, _>("db"), Some(None));
+    assert_eq!(rows[1].get::<Option<String>, _>("Info"), Some(None));
+    for row in &rows {
+        assert_eq!(row.get::<String, _>("State").as_deref(), Some(""));
+        assert!(row.get::<i64, _>("Time").unwrap() >= 0);
+    }
+
+    let long_sql = format!(
+        "SELECT /* {} */ sum(n) FROM generate_series(1, 1000000000000) AS t(n)",
+        "查".repeat(110),
+    );
+    client.write_all(&com_query(&long_sql)).await.unwrap();
+    let full = 等待语句(&mut observer, id, "Query").await;
+    assert_eq!(
+        full.get::<String, _>("Info").as_deref(),
+        Some(long_sql.as_str())
+    );
+    let short: Vec<Row> = observer.query(sql).await.unwrap();
+    assert_eq!(
+        short[1].get::<String, _>("Info"),
+        Some(long_sql.chars().take(100).collect())
+    );
+    observer
+        .query_drop(format!("KILL CONNECTION {id}"))
+        .await
+        .unwrap();
+    收到中断(&mut client).await;
+    验证断开(&mut client).await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn 终止排队和在途语句后连接仍可用且多语句停止() {
+    let mut config = ferrolap_common::Config::default();
+    config.server.max_concurrent_queries = 1;
+    let server = MysqlFrontend::new()
+        .start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(Engine::open_with_config(&config).unwrap()),
+        )
+        .await
+        .unwrap();
+    let mut observer = 观察连接(&server).await;
+    let (mut running, running_id) = raw_login_with_id(server.local_addr(), MULTI_CAPS).await;
+    let (mut queued, queued_id) = raw_login_with_id(server.local_addr(), MULTI_CAPS).await;
+    let slow = "SELECT sum(n) FROM generate_series(1, 1000000000000) AS t(n)";
+    running.write_all(&com_query(slow)).await.unwrap();
+    等待语句(&mut observer, running_id, "Query").await;
+    queued
+        .write_all(&com_query(
+            " /* 前置注释 */ SELECT 1 /* 尾部注释 */ ; CREATE DATABASE killed_tail",
+        ))
+        .await
+        .unwrap();
+    within("等待排队语句的完整文本", async {
+        loop {
+            let row = 等待语句(&mut observer, queued_id, "Query").await;
+            if row.get::<String, _>("Info").as_deref()
+                == Some(" /* 前置注释 */ SELECT 1 /* 尾部注释 */ ")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    for (client, id) in [(&mut queued, queued_id), (&mut running, running_id)] {
+        observer
+            .query_drop(format!("KILL QUERY {id}"))
+            .await
+            .unwrap();
+        收到中断(client).await;
+        client.write_all(&frame(0, &[0x0e])).await.unwrap();
+        assert_eq!(within("等待 PING", read_packet(client)).await.1[0], 0);
+        observer
+            .query_drop(format!("KILL QUERY {id}"))
+            .await
+            .unwrap();
+        client.write_all(&frame(0, &[0x0e])).await.unwrap();
+        assert_eq!(
+            within("等待空闲连接 PING", read_packet(client)).await.1[0],
+            0
+        );
+    }
+    let databases: Vec<String> = observer.query("SHOW DATABASES").await.unwrap();
+    assert!(!databases.iter().any(|name| name == "killed_tail"));
+
+    running.write_all(&com_query(slow)).await.unwrap();
+    等待语句(&mut observer, running_id, "Query").await;
+    observer
+        .query_drop(format!("KILL {running_id}"))
+        .await
+        .unwrap();
+    收到中断(&mut running).await;
+    验证断开(&mut running).await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn 自身终止先回包且未知编号与变更模式返回错误() {
+    let server = MysqlFrontend::new()
+        .start("127.0.0.1:0".parse().unwrap(), Arc::new(Engine::open()))
+        .await
+        .unwrap();
+    let (mut client, id) = raw_login_with_id(server.local_addr(), MULTI_CAPS).await;
+    let mut process_lists = Vec::new();
+    for request in [com_query("SHOW PROCESSLIST"), frame(0, &[0x0a])] {
+        client.write_all(&request).await.unwrap();
+        let packets = within("读取进程列表结果集", async {
+            let column_count = read_packet(&mut client).await.1;
+            assert_eq!(column_count, [8]);
+            let mut packets = vec![column_count];
+            // 八个列定义、列定义结束包、一行结果和结果结束包。
+            for _ in 0..11 {
+                packets.push(read_packet(&mut client).await.1);
+            }
+            assert!(packets[10].ends_with(b"\x05Query\x010\x00\x10SHOW PROCESSLIST"));
+            assert_eq!(packets[11][0], 0xfe);
+            packets
+        })
+        .await;
+        process_lists.push(packets);
+    }
+    assert_eq!(process_lists[0], process_lists[1]);
+    client
+        .write_all(&com_query(&format!("KILL QUERY {id}")))
+        .await
+        .unwrap();
+    assert_eq!(
+        within("等待自身 KILL QUERY", read_packet(&mut client))
+            .await
+            .1[0],
+        0
+    );
+    client.write_all(&frame(0, &[0x0e])).await.unwrap();
+    assert_eq!(within("等待 PING", read_packet(&mut client)).await.1[0], 0);
+    client
+        .write_all(&com_query(&format!(
+            "KILL CONNECTION {id}; CREATE DATABASE self_tail"
+        )))
+        .await
+        .unwrap();
+    let ok = within("等待自身 KILL CONNECTION", read_packet(&mut client))
+        .await
+        .1;
+    assert_eq!(ok[0], 0);
+    assert_eq!(ok[3] & 8, 0);
+    验证断开(&mut client).await;
+
+    let mut observer = 观察连接(&server).await;
+    for id in [
+        id.to_string(),
+        "0".into(),
+        "-1".into(),
+        "4294967296".into(),
+        "18446744073709551616".into(),
+    ] {
+        let error = observer
+            .query_drop(format!("KILL QUERY {id}"))
+            .await
+            .unwrap_err();
+        let mysql_async::Error::Server(error) = error else {
+            panic!("{error}")
+        };
+        assert_eq!((error.code, error.state.as_str()), (1094, "HY000"));
+        assert_eq!(error.message, format!("Unknown thread id: {id}"));
+    }
+    let error = observer.query_drop("KILL MUTATION 1").await.unwrap_err();
+    let mysql_async::Error::Server(error) = error else {
+        panic!("{error}")
+    };
+    assert_eq!((error.code, error.state.as_str()), (1235, "42000"));
+    let (mut probe, _) = raw_login_with_id(server.local_addr(), MULTI_CAPS).await;
+    for id in [id, 0] {
+        let mut payload = vec![0x0c];
+        payload.extend_from_slice(&id.to_le_bytes());
+        probe.write_all(&frame(0, &payload)).await.unwrap();
+        let (_, err) = within("等待 COM_PROCESS_KILL 错误", read_packet(&mut probe)).await;
+        assert_eq!(&err[..9], b"\xff\x46\x04#HY000");
+        assert_eq!(&err[9..], format!("Unknown thread id: {id}").as_bytes());
+        probe.write_all(&frame(0, &[0x0e])).await.unwrap();
+        assert_eq!(within("等待 PING", read_packet(&mut probe)).await.1[0], 0);
+    }
+    let databases: Vec<String> = observer.query("SHOW DATABASES").await.unwrap();
+    assert!(!databases.iter().any(|name| name == "self_tail"));
     server.shutdown().await.unwrap();
 }

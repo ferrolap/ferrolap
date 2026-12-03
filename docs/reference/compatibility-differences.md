@@ -16,13 +16,18 @@
 
 | 项 | Ferrolap 行为 | 对照 / 说明 | 决策 |
 | --- | --- | --- | --- |
-| P4 可先按上游上线的差额 | 问候 collation 45、列 charset 45 / 63 与 decimals、认证失败 1045、未支持命令 1047、后三位 capability 均已实现。M5 S1 已补齐预处理回调的 1047 / 08S01 | 剩余差额最迟随 P7、且必须在 M5 签收前修改 fork，改为 1047，不得回 OK：已登记语句的 `COM_STMT_SEND_LONG_DATA` 静默追加，未知语句 ID 的 `COM_STMT_EXECUTE` / `COM_STMT_SEND_LONG_DATA` 直接断开连接 | 2026-11-27 Q5 |
+| P4 登记的差额 | 问候 collation 45、列 charset 45 / 63 与 decimals、认证失败 1045、未支持命令 1047、后三位 capability 均已实现 | `COM_STMT_SEND_LONG_DATA` 及未知语句 ID 的 `COM_STMT_EXECUTE` 返回 1047 / 08S01，连接可继续使用 | 2026-11-27 Q5 |
 | FLOAT / DOUBLE 文本 | Rust 最短十进制（`2.0` → `2`） | 不对齐 MySQL / DataFusion 显示；与 mysql CLI 的显示差异 | 2026-11-27 Q9（维持 #50） |
+| 协议进程列表与终止权限 | M5 无权限模型，所有已认证用户可查看和终止全部连接 | 权限落地时重新裁定 | Q13 |
+| 协议进程列表状态 | `State` 恒为空字符串，`Command` 只取 `Query` 和 `Sleep` | 准入等待也计为 `Query` | Q13 |
+| `KILL QUERY` 与写背压 | 已开始写出的逻辑消息先写完（含同一消息的续包），再在消息边界返回 1317 / 70100，连接可继续使用 | 两步共用 1 秒写入期限。对端持续不读且超时时关闭连接，以保护包边界。成功结束包提交前原子检查取消并注销语句，此后 `KILL QUERY` 按空闲连接处理 | Q13 |
+| `KILL MUTATION` | 返回 1235 / 42000 | M5 不支持 | Q13 |
+| `COM_PROCESS_INFO` / `COM_PROCESS_KILL` | 分别等同普通 `SHOW PROCESSLIST` 和 `KILL CONNECTION` | 未知连接返回 1094 / HY000，终止自身先回 OK 再关闭 | Q13，M5 S5 |
 | `SELECT @@max_allowed_packet` | opensrv 对精确匹配拦截并写死 67108864，不走 `on_query` | 避免与系统变量表冲突；登记为已知差异或 compat 项 | 2026-11-27 Q5 |
 
 ## MySQL 协议已知差异（M5 P4 / P5 / P6）
 
-P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原样握手，不 fork。P5 起改用项目 fork [`ferrolap/opensrv`](https://github.com/ferrolap/opensrv)（提交 `620f3bb3`，基于 `ferrolap/m5-disconnect` / `a09f66c0` 与上游 `de6178b2`，仍 `default-features = false`；改动见该仓库 `FERROLAP_FORK.md`）。下表记录协议实现状态及当前行为。
+P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原样握手，不 fork。P5 起改用项目 fork [`ferrolap/opensrv`](https://github.com/ferrolap/opensrv)（提交 `beb6c0045b3eed0874cf0d5b5850da72f042b616`，基于 `ferrolap/m5-disconnect` / `a09f66c0` 与上游 `de6178b2`，仍 `default-features = false`；改动见该仓库 `FERROLAP_FORK.md`）。下表记录协议实现状态及当前行为。
 
 | 项 | 实际行为 | 目标 | 说明 |
 | --- | --- | --- | --- |
@@ -32,7 +37,7 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 | `COM_FIELD_LIST` | **已实现** | 按表返回列定义 | ferrolap 只在当前库查基础表，不支持限定名，视图返回 1146。通配符按字符匹配，列名比较沿用标识符大小写规则。按客户端能力写出结束包 |
 | 未选择数据库 | `COM_FIELD_LIST` 返回 1046 / 3D000 | — | 需要当前库的 `SHOW` 路径仍返回 1049 / 42000 |
 | 认证失败 | **P5 已修正**：未知用户与错误密码一律 1045 / 28000，文案 `Access denied for user '<user>' (using password: YES/NO)`，不区分用户是否存在 | 1045 / 28000 | fork 改动 1；P4 时为 1698 |
-| 未支持命令 | **已实现 1047 / 08S01**。P5 由 fork 拒绝命令解析器未识别的命令（含 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL`、`COM_STMT_RESET`）。M5 S1 在 `COM_STMT_PREPARE` 和可达的 `COM_STMT_EXECUTE` 回调返回相同错误，保持到 M7 实现 `COM_STMT_*`。`COM_STMT_CLOSE` 按协议无响应 | 最迟随 P7、且必须在 M5 签收前修改 fork，改为 1047，不得回 OK：已登记语句的 `COM_STMT_SEND_LONG_DATA` 静默追加，未知语句 ID 的 `COM_STMT_EXECUTE` / `COM_STMT_SEND_LONG_DATA` 直接断开连接 | MVP §6.3、Q5.6、PQ-CM-06 |
+| 未支持命令 | **已实现 1047 / 08S01**，含 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_STMT_RESET`、`COM_STMT_PREPARE`、`COM_STMT_EXECUTE` 与 `COM_STMT_SEND_LONG_DATA`。`COM_STMT_CLOSE` 按协议无响应 | 未知语句 ID 的 `COM_STMT_EXECUTE` 与 `COM_STMT_SEND_LONG_DATA` 返回 1047 后可继续使用连接 | MVP §6.3、Q5.6、PQ-CM-06 |
 | `SELECT @@max_allowed_packet` | 精确匹配被上游拦截，固定返回 67108864，不进入 `on_query` | 与系统变量表一致，或继续作为 compat 项 | 避免和变量表冲突时误判为查询结果 |
 | `[mysql] max_connections` | 默认 1024，超限时在握手前拒绝新连接，返回 1040 / 08004（`Too many connections`） | MVP §7.3 | 握手中的连接也计入上限 |
 

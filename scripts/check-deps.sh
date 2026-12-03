@@ -244,7 +244,7 @@ def check_metadata(meta, label):
     if not protocol_mysql_normal:
         errors.append(f"{label}: ferrolap-protocol-mysql must depend on opensrv-mysql normally")
     # M5 Q5: project fork ferrolap/opensrv, based on upstream de6178b2.
-    expected_rev = "620f3bb3d28e34a6bba847fb9aace98b263d5609"
+    expected_rev = "beb6c0045b3eed0874cf0d5b5850da72f042b616"
     expected_source = f"git+https://github.com/ferrolap/opensrv.git?rev={expected_rev}#{expected_rev}"
     if opensrv_sources != {expected_source}:
         errors.append(

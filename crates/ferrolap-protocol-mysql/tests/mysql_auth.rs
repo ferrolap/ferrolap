@@ -472,7 +472,11 @@ async fn 登录后未支持的命令返回_1047_且连接仍可用() {
             &b"\x11app\0\x00\0\x2d\x00mysql_native_password\0"[..],
         ),
         ("COM_RESET_CONNECTION", &b"\x1f"[..]),
-        ("COM_PROCESS_KILL", &b"\x0c\x01\0\0\0"[..]),
+        (
+            "未知编号的 COM_STMT_EXECUTE",
+            &b"\x17\x01\0\0\0\0\x01\0\0\0"[..],
+        ),
+        ("COM_STMT_SEND_LONG_DATA", &b"\x18\x01\0\0\0\0\0data"[..]),
         ("COM_STMT_RESET", &b"\x1a\x01\0\0\0"[..]),
     ] {
         write_packet(&mut stream, 0, command).await;

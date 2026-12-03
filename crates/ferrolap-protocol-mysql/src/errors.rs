@@ -76,6 +76,10 @@ pub fn map_error_kind(kind: &ErrorKind) -> MysqlMappedError {
             errno: 3024,
             sqlstate: "HY000",
         },
+        ErrorKind::UnknownThread => MysqlMappedError {
+            errno: 1094,
+            sqlstate: "HY000",
+        },
         ErrorKind::Cancelled => MysqlMappedError {
             errno: 1317,
             sqlstate: "70100",

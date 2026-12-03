@@ -16,7 +16,9 @@ pub use ferrolap_catalog::{Ddl, TableDefinition, TableName};
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
-use sqlparser::ast::{DateTimeField, Expr, Ident as SqlIdent, ShowStatementFilter, Statement};
+use sqlparser::ast::{
+    DateTimeField, Expr, Ident as SqlIdent, KillType, ShowStatementFilter, Statement,
+};
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -366,13 +368,60 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
     }
 }
 
+/// 解析协议路径的 KILL，保留可能超出整数范围的十进制连接编号。
+/// MySQL 方言的通用解析器拒绝 MUTATION，此处识别后交给协议会话返回 1235。
+pub fn protocol_kill(sql: &str) -> Result<Option<(KillType, String)>> {
+    if !sql
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("KILL"))
+    {
+        return Ok(None);
+    }
+    let dialect = FerrolapDialect::default();
+    let tokens = tokenize_sql(&dialect, sql)
+        .map_err(|error| Error::parse(ParserError::from(error).to_string()))?;
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
+    if !parser.parse_keyword(Keyword::KILL) {
+        return Ok(None);
+    }
+    let mode = match parser.parse_one_of_keywords(&[
+        Keyword::CONNECTION,
+        Keyword::QUERY,
+        Keyword::MUTATION,
+    ]) {
+        Some(Keyword::QUERY) => KillType::Query,
+        Some(Keyword::MUTATION) => KillType::Mutation,
+        _ => KillType::Connection,
+    };
+    let negative = parser.consume_token(&Token::Minus);
+    let token = parser.next_token();
+    let Token::Number(mut id, false) = token.token else {
+        return Err(Error::parse("expected a decimal connection id"));
+    };
+    if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::parse("expected a decimal connection id"));
+    }
+    if negative {
+        id.insert(0, '-');
+    }
+    while parser.consume_token(&Token::SemiColon) {}
+    if parser.peek_token_ref().token != Token::EOF {
+        return Err(Error::parse("expected end of KILL statement"));
+    }
+    Ok(Some((mode, id)))
+}
+
 /// COM_QUERY 文本按顶层分号拆分的结果。
 #[derive(Debug)]
 pub struct SplitSql<'a> {
     /// 词法错误之前已经在顶层分号处完整结束的语句。
     pub statements: Vec<&'a str>,
+    /// 与 statements 逐条对应的原始片段，保留空白和注释，排除分隔分号。
+    pub originals: Vec<&'a str>,
     /// 后续片段上的词法错误（若有）。已拆出的语句不受影响。
     pub error: Option<Error>,
+    /// 发生词法错误的原始片段。
+    pub error_sql: Option<&'a str>,
 }
 
 /// 将 COM_QUERY 文本按顶层分号拆成多条语句。
@@ -386,6 +435,8 @@ pub fn split_statements(sql: &str) -> SplitSql<'_> {
     let (tokens, lex_error) = tokenize_sql_partial(&dialect, sql);
     let mut cursor = OffsetCursor::new(sql);
     let mut out = Vec::new();
+    let mut originals = Vec::new();
+    let mut segment_start = 0;
     let mut start = None;
     let mut end = None;
     let mut depth = 0usize;
@@ -402,9 +453,12 @@ pub fn split_statements(sql: &str) -> SplitSql<'_> {
                 touch(&mut start, &mut end, &mut cursor, token.span);
             }
             Token::SemiColon if depth == 0 => {
+                let separator = cursor.offset(token.span.start);
                 if let (Some(s), Some(e)) = (start, end) {
                     out.push(&sql[s..e]);
+                    originals.push(&sql[segment_start..separator]);
                 }
+                segment_start = separator + 1;
                 start = None;
                 end = None;
             }
@@ -416,9 +470,12 @@ pub fn split_statements(sql: &str) -> SplitSql<'_> {
         && let (Some(s), Some(e)) = (start, end)
     {
         out.push(&sql[s..e]);
+        originals.push(&sql[segment_start..]);
     }
     SplitSql {
         statements: out,
+        originals,
+        error_sql: lex_error.as_ref().map(|_| &sql[segment_start..]),
         error: lex_error.map(|error| Error::parse(ParserError::from(error).to_string())),
     }
 }

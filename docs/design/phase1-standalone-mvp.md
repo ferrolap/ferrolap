@@ -255,7 +255,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | `arrow` / `parquet` | **59.3.3**（workspace 直依赖；2026-11-26 由 59.3.2 升补丁版，修复 RUSTSEC-2026-0595） | 内存列格式、Parquet 读写 | crates.io 已有 60.x，但必须与 DataFusion 一致，用 59.x |
 | `sqlparser` | **0.62.0** | SQL 解析 | 最新为 0.64.0，同上原因用 0.62 |
 | `object_store` | **0.13.2** | 存储后端抽象（§4.3） | 最新 0.14.2，但 DataFusion 55.3 要求 `^0.13.2` |
-| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `620f3bb3`（基于 `de6178b2` / `a09f66c0`，问候默认 collation 45，`Column` 带 charset / decimals 并写入 ColumnDefinition41，提供 `AsyncMysqlShim::on_list_fields` 和 `ListFieldsWriter` 处理 `COM_FIELD_LIST`，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
+| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `beb6c0045b3eed0874cf0d5b5850da72f042b616`（基于 `de6178b2` / `a09f66c0`，问候默认 collation 45，`Column` 带 charset / decimals 并写入 ColumnDefinition41，提供 `AsyncMysqlShim::on_list_fields` 和 `ListFieldsWriter` 处理 `COM_FIELD_LIST`，并支持满长逻辑消息的空续包收尾、预处理命令的 1047 响应和进程命令回调，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
 | `tokio` | 1.54.1 | 异步运行时 | |
 | `axum` | 0.8.9 | HTTP | MIT |
 | `redb` | 4.6.0（2026-11-30 由 4.5.0 升级，修复损坏库可能被误开为空库的问题） | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
@@ -670,7 +670,8 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 | --- | --- | --- |
 | `COM_QUERY` | M5 | 支持多语句（`CLIENT_MULTI_STATEMENTS`） |
 | `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | M5 | |
-| `COM_PROCESS_INFO` / `COM_PROCESS_KILL`（及 `KILL QUERY` / `SHOW PROCESSLIST` 的协议层） | M5 | 会话层在 M2 已能列出并取消本进程内查询（Q-T11）；本里程碑对齐 MySQL 协议与客户端 |
+| `SHOW [FULL] PROCESSLIST`、`KILL [QUERY\|CONNECTION] id`（MySQL 协议 SQL） | M5 S4 已实现 | 按 Q13 返回 8 列并以握手连接编号寻址。裸 `KILL` 关闭连接，`KILL QUERY` 取消当前语句并保留连接 |
+| `COM_PROCESS_INFO` / `COM_PROCESS_KILL` | 已接入会话层 | 分别等同普通 `SHOW PROCESSLIST` 和 `KILL CONNECTION`。未知连接返回 1094 / HY000，终止自身先回 OK 再关闭 |
 | `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET` | M7 | JDBC 默认在客户端拼接参数；Go 驱动默认使用服务端预处理，所以 M7 必须实现；结果用二进制行协议 |
 | `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | 不支持 | 返回 1047 |
 | `LOAD DATA LOCAL INFILE` | 不支持 | 用 Stream Load 代替 |
@@ -679,7 +680,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 
 `COM_FIELD_LIST`：已实现。ferrolap 只在当前会话数据库查表，协议传入的完整名称作为表名，不支持限定名。按 LIKE 规则过滤列名。空通配符返回全部列。未选择数据库返回 1046，未知表返回 1146。响应按客户端能力以 EOF 或 `0xfe` OK 结束。
 
-未支持命令不得回 OK。P4（认证尚未成功）可登记上游「常被写成 OK、`COM_STMT_SEND_LONG_DATA` 静默追加」的差异后上线。`authenticate` 可以返回 Ok 之前，至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL` 必须改为 1047（或等价失败），不得回 OK。其余设计点名的未支持命令与未识别命令最迟随 P7、且必须在 M5 签收前，改为 1047，不得回 OK。不要等到 P7 才改 `COM_CHANGE_USER` 谎称切换成功。`COM_PROCESS_KILL` 在本表中仍是 M5 要真正实现的命令；在实现并认证开通之前不得回 OK。
+未支持命令返回 1047 / 08S01（`Unknown command`）。`COM_STMT_SEND_LONG_DATA` 及未知语句 ID 的 `COM_STMT_EXECUTE` 返回该错误后，连接仍可继续使用。
 
 ### 6.4 结果集编码
 
