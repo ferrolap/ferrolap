@@ -9,7 +9,7 @@ from pathlib import Path
 
 from authswitch_9x import clients_9x, fingerprint, run_authswitch
 from capture_proxy import Proxy
-from probe_support import HERE, Client, require_path, server, tsv
+from probe_support import HERE, Client, ClientLaunchError, require_path, server, tsv
 
 HS = {1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 13}
 COMMON = {1, 4, 5, 8, 9, 10, 11}
@@ -20,6 +20,7 @@ CHARSETS = ("SELECT @@character_set_client, @@character_set_connection, "
             "@@character_set_results, @@collation_connection")
 RESULTS = "SET character_set_results = NULL"
 AUTOCOMMIT = "SET autocommit=1"
+SERVER_STATUS_AUTOCOMMIT = 0x0002
 VAR_NAMES = """session.auto_increment_increment character_set_client character_set_connection
 character_set_results character_set_server collation_server collation_connection init_connect
 interactive_timeout license lower_case_table_names max_allowed_packet net_write_timeout
@@ -78,25 +79,42 @@ def check(condition, detail):
         raise AssertionError(detail)
 
 
+class ProductFailure(AssertionError):
+    pass
+
+
+def check_response(condition, detail):
+    if not condition:
+        raise ProductFailure(detail)
+
+
 class Results:
     def __init__(self):
         self.rows = []
         self.gate = defaultdict(dict)
+        self.failure_types = {}
 
     def verdict(self, client, id_, action):
         from pymysql import MySQLError
 
+        failure_type = None
         try:
             detail = action() or "断言通过"
             status = "PASS"
         except (AssertionError, KeyError, ValueError, IndexError, TypeError, StopIteration,
                 OSError, subprocess.TimeoutExpired, MySQLError) as exc:
             status, detail = "FAIL", str(exc) or type(exc).__name__
+            if isinstance(exc, ProductFailure):
+                failure_type = "产品"
+            elif isinstance(exc, ClientLaunchError):
+                failure_type = "环境"
         if client == "jdbc-26.10.0":
             self.rows.append((id_, client, "RECORD", f"{status}: {detail}"))
         else:
             self.rows.append((id_, client, status, detail))
             self.gate[client][id_] = status
+            if failure_type:
+                self.failure_types[id_, client] = failure_type
 
     def report(self, out, matrix):
         for client in matrix:
@@ -117,12 +135,21 @@ class Results:
         for id_, states in sorted(by_id.items()):
             failures = [client if status == "FAIL" else f"{client}（{status}）"
                         for client, status in sorted(states) if status != "PASS"]
-            summary.append((id_, "FAIL" if failures else "PASS", "、".join(failures) or "—"))
-        passed = sum(status == "PASS" for _, status, _ in summary)
+            kinds = [(client, self.failure_types.get((id_, client)))
+                     for client, status in sorted(states) if status != "PASS"]
+            known = {kind for _, kind in kinds}
+            if len(known) == 1 and None not in known:
+                failure_type = known.pop()
+            else:
+                failure_type = "、".join(f"{client}（{kind}）" for client, kind in kinds if kind)
+            summary.append((id_, "FAIL" if failures else "PASS", "、".join(failures) or "—",
+                            failure_type or "—"))
+        passed = sum(status == "PASS" for _, status, _, _ in summary)
         lines = ["# M5 / P9 客户端探测汇总", "",
                  f"总体通过 {passed}/33（按 probe_queries.md §1.1 统计）。", "",
-                 "| PQ-id | 总体状态 | 失败客户端 |", "| --- | --- | --- |"]
-        lines.extend(f"| {id_} | {status} | {failures} |" for id_, status, failures in summary)
+                 "| PQ-id | 总体状态 | 失败客户端 | 失败原因类型 |", "| --- | --- | --- | --- |"]
+        lines.extend(f"| {id_} | {status} | {failures} | {kind} |"
+                     for id_, status, failures, kind in summary)
         (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         print(f"总体: {passed}/33")
         for row in self.rows:
@@ -146,10 +173,12 @@ class Exchange:
     def commands(self, code=None):
         return self.select("command", **({"code": code} if code is not None else {}))
 
+    def response(self, command):
+        return Exchange([e for e in self.events if e.get("command_id") == command["command_id"]
+                         and e["connection"] == command["connection"]])
+
     def queries(self, sql):
-        return [Exchange([e for e in self.events if e.get("command_id") == cmd["command_id"]
-                          and e["connection"] == cmd["connection"]])
-                for cmd in self.commands(3) if cmd["sql"] == sql]
+        return [self.response(cmd) for cmd in self.commands(3) if cmd["sql"] == sql]
 
     def query(self, sql, occurrence=0):
         matches = self.queries(sql)
@@ -160,18 +189,21 @@ class Exchange:
         return [e["values"] for e in self.select("row")]
 
     def success(self):
-        check(not self.select("err") and (self.select("ok") or self.select("eof")),
-              f"没有成功终包或收到错误: {self.events}")
+        errors = self.select("err")
+        check_response(not errors, f"收到服务端错误: {errors}")
+        check(self.select("ok") or self.select("eof"), f"没有成功终包: {self.events}")
 
     def error(self, errno, state):
         errors = self.select("err")
-        check(len(errors) == 1 and (errors[0]["errno"], errors[0]["sqlstate"]) == (errno, state),
-              f"期望 {errno} / {state}，实得 {errors}")
+        detail = f"期望 {errno} / {state}，实得 {self.events}"
+        check(errors or self.select("ok") or self.select("eof"), detail)
+        check_response(len(errors) == 1 and (errors[0]["errno"], errors[0]["sqlstate"])
+                       == (errno, state), detail)
         return errors[0]
 
     def expect(self, expected):
         self.success()
-        check(self.values() == expected, f"期望 {expected}，实得 {self.values()}")
+        check_response(self.values() == expected, f"期望 {expected}，实得 {self.values()}")
 
 
 def sql_input(client, queries):
@@ -223,6 +255,11 @@ def attempt(client, directory, port, label, password, queries=(), user="root", d
         events = proxy.drain()
     with log.open("a") as output:
         print(f"进程退出码: {rc}", file=output)
+    if client.kind == "cli" and rc in (126, 127) and not events:
+        for line in log.read_text(errors="replace").splitlines():
+            if ("error while loading shared libraries:" in line
+                    or (line.startswith(str(HERE / "probes/cli.sh")) and ": exec:" in line)):
+                raise ClientLaunchError(line)
     exchange = Exchange(events)
     exchange.returncode = rc
     return exchange
@@ -284,9 +321,19 @@ def client_queries(record, client, run, db, results):
             check(len(result.values()) == 1 and bool(result.values()[0][0]), "缺少版本说明")
 
         record("CLI", 1, version)
+
         def current_db():
-            run.query(DATABASE).expect([[None]])
-            run.query(DATABASE, 1).expect([[db]])
+            init = run.commands(2)
+            check(len(init) == 1, f"预期一次 COM_INIT_DB，实得 {init}")
+            selection = init[0]
+            run.response(selection).success()
+            queries = [cmd for cmd in run.commands(3)
+                       if cmd["sql"] == DATABASE and cmd["connection"] == selection["connection"]]
+            before = [cmd for cmd in queries if cmd["command_id"] < selection["command_id"]]
+            after = [cmd for cmd in queries if cmd["command_id"] > selection["command_id"]]
+            check(before and after, "未抓到 COM_INIT_DB 前后各一次 SELECT DATABASE()")
+            run.response(before[-1]).expect([[None]])
+            run.response(after[0]).expect([[db]])
 
         record("CLI", 2, current_db)
 
@@ -343,16 +390,34 @@ def assert_names(run, optional=False):
 
 
 def py_autocommit(run):
-    if run.auth().get("status", 0) & 2:
+    auth = run.auth()
+    check(auth.get("event") == "ok" and "status" in auth, f"缺少认证 OK 包状态: {auth}")
+    greetings = run.select("greeting", connection=auth["connection"])
+    greeting_status = greetings[0].get("status") if greetings else None
+    auth_status = auth["status"]
+    greeting_detail = f"{greeting_status:#06x}" if greeting_status is not None else "未记录"
+    detail = f"问候包 status={greeting_detail}，认证 OK 包 status={auth_status:#06x}"
+    settings = run.queries("SET AUTOCOMMIT = 0")
+    readback = run.query("SELECT @@autocommit")
+    if not settings and not auth_status & SERVER_STATUS_AUTOCOMMIT:
+        readback.success()
+        check_response(readback.values() == [["0"]],
+                       f"{detail}；认证 OK 未置 SERVER_STATUS_AUTOCOMMIT (0x0002)，"
+                       "PyMySQL 据此认为服务器已关闭 autocommit，抓包未见 SET AUTOCOMMIT = 0；"
+                       f"SELECT @@autocommit 实得 {readback.values()}，期望 [['0']]")
+    else:
         run.query("SET AUTOCOMMIT = 0").success()
-    run.query("SELECT @@autocommit").expect([["0"]])
+        readback.expect([["0"]])
 
 
 def common(record, client, run, db, results):
     def basics():
         check(run.returncode == 0, f"客户端退出码: {run.returncode}")
+        run.query(f"CREATE DATABASE {db}").success()
         use = run.queries("USE " + db) + run.queries("USE `" + db + "`")
         check(run.commands(2) or use or run.queries("USE " + db.lower()), "没有选库命令")
+        if client.kind == "jdbc":
+            run.query(f"USE `{db}`").success()
         if client.kind == "cli":
             run.query("SELECT 1").expect([["1"]])
         else:
@@ -368,6 +433,7 @@ def common(record, client, run, db, results):
         run.query(MISSING_COLUMN).error(1054, "42S22")
 
     def transaction():
+        require_database_setup()
         for sql in ("BEGIN", "ROLLBACK", "COMMIT"):
             for outcome in run.queries(sql):
                 outcome.success()
@@ -377,8 +443,9 @@ def common(record, client, run, db, results):
     def settings():
         result = run.query(UNKNOWN_SET)
         ok = result.select("ok")
-        check(len(ok) == 1 and not result.select("err") and ok[0]["warnings"] >= 1,
-              f"未知 SET 应返回至少带一条 warning 的 OK 包，实得 {result.events}")
+        result.success()
+        check_response(len(ok) == 1 and ok[0]["warnings"] >= 1,
+                       f"未知 SET 应返回至少带一条 warning 的 OK 包，实得 {result.events}")
         for sql in DATAFUSION:
             run.query(sql).error(1235, "42000")
         return f"未知 SET 的 OK 包 warning 数为 {ok[0]['warnings']}；datafusion.* 返回 1235 / 42000"
@@ -394,35 +461,46 @@ def common(record, client, run, db, results):
     results.rows.append(("PQ-M7-01", client.name, "RECORD",
                          f"M7 辅助断言（PQ-CM-05）：SHOW WARNINGS {detail}"))
 
+    def require_database_setup():
+        if client.kind == "jdbc":
+            creation = run.query(f"CREATE DATABASE {db}")
+            selection = run.query(f"USE `{db}`")
+            check(all(result.select("ok") and not result.select("err")
+                      for result in (creation, selection)), "JDBC 建库或选库未成功，见 PQ-CM-01")
+
     def types():
+        require_database_setup()
         result = run.query(TYPES)
         result.success()
         values = result.values()
-        check(len(values) == 2 and values[0][:5] == ["1", "1", "-8", "-16", "-64"]
-              and values[1][:5] == ["2", "0", None, None, None], f"整数、布尔或 NULL 不符: {values}")
-        check(values[0][7:9] == ["1.20", "2024-02-29"] and values[1][7:9] == [None, None],
-              f"DECIMAL / DATE 不符: {values}")
-        check(json.loads(values[0][10]) == {"x": 1} and values[0][11:] == ["字", "词", "串", "AB"]
-              and values[1][10:] == [None] * 5, f"字符、JSON 或二进制值不符: {values}")
+        check_response(len(values) == 2 and values[0][:5] == ["1", "1", "-8", "-16", "-64"]
+                       and values[1][:5] == ["2", "0", None, None, None], f"整数、布尔或 NULL 不符: {values}")
+        check_response(values[0][7:9] == ["1.20", "2024-02-29"] and values[1][7:9] == [None, None],
+                       f"DECIMAL / DATE 不符: {values}")
+        check_response(json.loads(values[0][10]) == {"x": 1}
+                       and values[0][11:] == ["字", "词", "串", "AB"]
+                       and values[1][10:] == [None] * 5, f"字符、JSON 或二进制值不符: {values}")
         expected = {"j": (245, 45, 0), "c": (253, 45, 0), "v": (253, 45, 0),
                     "bin": (252, 63, 0), "f": (4, 63, 31), "d": (5, 63, 31),
                     "n": (246, 63, 2), "stamp": (12, 63, 6)}
         columns = {e["name"]: (e["type"], e["charset"], e["decimals"])
                    for e in result.select("column")}
-        check(all(columns.get(name) == spec for name, spec in expected.items()),
-              f"列定义不符: {columns}")
+        check_response(all(columns.get(name) == spec for name, spec in expected.items()),
+                       f"列定义不符: {columns}")
 
     def datetime():
+        require_database_setup()
         result = run.query(TYPES)
         result.success()
-        check([row[9] for row in result.values()]
-              == ["2024-02-29 01:02:03", "2024-02-29 01:02:03.123456"], "DATETIME 文本不符")
+        check_response([row[9:10] for row in result.values()]
+                       == [["2024-02-29 01:02:03"], ["2024-02-29 01:02:03.123456"]], "DATETIME 文本不符")
 
     def float_text():
+        require_database_setup()
         result = run.query(TYPES)
         result.success()
-        check([row[5:7] for row in result.values()] == [["2", "2"], ["2", "2"]],
-              "FLOAT / DOUBLE 未使用最短十进制")
+        check_response([row[5:7] for row in result.values()] == [["2", "2"], ["2", "2"]],
+                       "FLOAT / DOUBLE 未使用最短十进制")
 
     def multiple():
         if client.kind == "pymysql":
@@ -458,7 +536,15 @@ def run_client(client, port, password, out, index, results):
     def record(group, number, action):
         results.verdict(client.name, pq(group, number), action)
 
-    run = attempt(client, directory, port, "smoke", password, smoke_script(client, db))
+    try:
+        run = attempt(client, directory, port, "smoke", password, smoke_script(client, db))
+    except ClientLaunchError as exc:
+        def launch_failed():
+            raise exc
+
+        for id_ in sorted(applicable(client.kind)):
+            results.verdict(client.name, id_, launch_failed)
+        return
     wrong = attempt(client, directory, port, "wrong", "wrong-probe-password")
     unknown = attempt(client, directory, port, "unknown", password, user="probe_unknown")
     empty = attempt(client, directory, port, "empty", "", user="probe_empty")

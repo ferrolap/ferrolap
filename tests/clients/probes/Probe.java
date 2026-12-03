@@ -10,13 +10,13 @@ import java.sql.Statement;
 class Probe {
     public static void main(String[] args) throws Exception {
         var db = System.getenv("PROBE_DB");
+        // 回放从不切换只读状态，避免 DDL/DML 前查询 transaction_read_only。
         var url = "jdbc:mysql://127.0.0.1:" + System.getenv("PROBE_PORT")
-                + "/" + (db == null ? "" : db) + "?sslMode=DISABLED";
+                + "/" + (db == null ? "" : db) + "?sslMode=DISABLED&readOnlyPropagatesToServer=false";
         DriverManager.setLoginTimeout(5);
         try (var connection = DriverManager.getConnection(
                 url, System.getenv("PROBE_USER"), System.getenv("MYSQL_PWD"));
-             var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-             var statement = connection.createStatement()) {
+             var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             boolean inComment = false;
             for (String sql; (sql = input.readLine()) != null;) {
                 // 一行一条回放指令，跳过空行和普通注释，保留 MySQL 可执行注释。
@@ -45,7 +45,10 @@ class Probe {
                     } else if (sql.startsWith(":db ")) {
                         connection.setCatalog(sql.substring(4));
                     } else {
-                        query(statement, continuedComment ? sql : original);
+                        // Connector/J 的 Statement 绑定创建时的 catalog。
+                        try (var statement = connection.createStatement()) {
+                            query(statement, continuedComment ? sql : original);
+                        }
                     }
                 } catch (SQLException error) {
                     System.err.printf("%d / %s%n", error.getErrorCode(), error.getSQLState());

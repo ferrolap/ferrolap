@@ -1,5 +1,6 @@
 """管理前台服务、临时口令和真实客户端进程。"""
 
+import errno
 import hashlib
 import json
 import os
@@ -112,6 +113,10 @@ password_sha1 = ""
                 process.stdout.close()
 
 
+class ClientLaunchError(OSError):
+    pass
+
+
 class Client:
     def __init__(self, name, kind, executable, jar=None):
         self.name = name
@@ -149,8 +154,14 @@ class Client:
             child["LD_DEBUG"] = "files"
             child["LD_DEBUG_OUTPUT"] = str(log.with_suffix(".loader"))
         with log.open("w") as output:
-            return subprocess.run(args, env=child, input=sql, text=True, stdout=output,
-                                  stderr=subprocess.STDOUT, timeout=timeout).returncode
+            try:
+                return subprocess.run(args, env=child, input=sql, text=True, stdout=output,
+                                      stderr=subprocess.STDOUT, timeout=timeout).returncode
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.EACCES, errno.ENOEXEC):
+                    raise
+                print(exc, file=output)
+                raise ClientLaunchError(str(exc)) from exc
 
 
 def tsv(path, rows):

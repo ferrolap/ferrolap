@@ -60,7 +60,7 @@ def greeting(data):
     version, i = cstring(data, 1)
     capabilities = number(data[i + 13:i + 15]) | number(data[i + 18:i + 20]) << 16
     return dict(protocol=data[0], server_version=version, connection_id=number(data[i:i + 4]),
-                capability=capabilities, collation=data[i + 15],
+                capability=capabilities, collation=data[i + 15], status=number(data[i + 16:i + 18]),
                 scramble=(data[i + 4:i + 12] + data[i + 31:i + 43]).hex(),
                 plugin=cstring(data, i + 44)[0])
 
@@ -223,6 +223,8 @@ class Proxy(socketserver.ThreadingTCPServer):
 
     def events(self):
         with self.lock:
+            if not self.path.exists():
+                return []
             return [json.loads(line) for line in self.path.read_text().splitlines()]
 
 
