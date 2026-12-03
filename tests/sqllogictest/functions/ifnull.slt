@@ -10,12 +10,11 @@ SELECT ifnull(NULL, 3)
 ----
 3
 
-# DataType::Null is printed as (empty) by the slt runner (Arrow is_null is false).
-# mysql_function_tests::mysql_ifnull asserts this value is a logical NULL.
+# 两种入口都应返回 SQL NULL。
 query ?
 SELECT ifnull(NULL, NULL)
 ----
-(empty)
+NULL
 
 query I
 SELECT ifnull(0, 3)

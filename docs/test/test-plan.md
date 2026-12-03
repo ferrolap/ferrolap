@@ -166,7 +166,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 ### 2.4 SQL 正确性：sqllogictest（L3）
 
-- **双跑法**：每个仓库内 `.slt` 必须同时在进程内与经 MySQL 协议两种模式下通过；两种模式结果不一致本身即缺陷（协议编码问题）。
+- **双跑法**：每个仓库内 `.slt` 必须同时在进程内与经 MySQL 协议两种模式下通过；两种模式按同一份预期逐条验证，结果不一致本身即缺陷。测试驱动统一文本显示，`SHOW PROCESSLIST` 按各自接口的列形状验收（见 §4.4 M5 和 [SQL 回归说明](../../tests/sqllogictest/README.md)）。
 - **目录约定（建议，与测试开发工程师对齐）**：`tests/sqllogictest/` 下按功能分目录：`ddl/`、`dml/`、`query/`、`functions/`、`types/`、`identifiers/`、`unsupported/`、`system/`（SHOW/DESC/变量/information_schema）、`storage/`（快照可见性、TRUNCATE、DROP）、`upstream/`（DataFusion 子集，带来源与许可证头）。运行时生成的基准 `.slt` 只出现在缓存目录。
 - **用例命名**：`<区域>/<功能>_<要点>.slt`；每个文件头注明对应的设计条目（如 `# design: MVP v5 §6.8`）与用例 ID 前缀（§4.2）。
 - **结果比较**：无 `ORDER BY` 的查询使用 `rowsort`；浮点按 §2.5 容差；DECIMAL 精确比较（含义见 §2.5 与基准方案 §2.2：结果类型为 DECIMAL 时仍做精确比较，不改用 DOUBLE 容差；「精确」指先把参考量化到该结果列的实际 scale（四舍五入），再与 Ferrolap 返回的 DECIMAL 字面量精确相等，不对 Ferrolap 一侧再量化；本规则不套用到 `avg` 列）。
@@ -189,6 +189,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 ### 2.6 协议与客户端兼容（L5）
 
+- 按 M5 协议裁决 Q6.3，协议集成测试及 SLT 驱动使用已 pin 的 `mysql_async =0.37.1`。
 - 被测面：握手（Protocol 10、capability 位、`server_version` 默认 `8.0.33-ferrolap`、总是 `CLIENT_DEPRECATE_EOF`、M5 签收时 collation 45）、认证（`mysql_native_password`、对所有用户统一 AuthSwitch、任一账户空密码仅在回环监听时允许）、命令（§6.3）、文本与二进制结果集、类型映射（§6.5）、错误码映射（§6.6）、探测语句（§6.7）、多语句与多结果集、`max_connections`、断连取消与 `close_session`。
 - 探测语句清单维护在 `tests/clients/probe_queries.md`（MVP v5 §6.7；草案 doc_version 2，协议与工程基础工程师 2026-11-27 评审确认可按现口径落地，YAML 保持 draft）。精确版本推荐写入 `tests/clients/versions.md`（正式落地；现在不要新建 `benchmarks/versions.toml`）。**分工已定**（G-11 / Q-T08）：测试经理于 M5 前起草，协议与工程基础工程师评审。函数清单路径由技术文档工程师确定。每个客户端的冒烟脚本按“连接 → 回放探测语句 → 建表 → 导入少量数据 → 查询每种类型 → 错误路径 → 断开”的固定剧本执行。100% 按 PQ-id 计，分母规则见该清单。
 - 清单落地前，单个协议 PR 只以单元测试和 `mysql_async` 集成为准出，不把真实 CLI / JDBC / PyMySQL / mysqlclient 探测 100% 成功绑在某一个 PR 上。那是 M5 / P9 总验收门禁。
@@ -613,7 +614,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **范围**：`ferrolap-protocol-mysql`（握手、`mysql_native_password` + AuthSwitch、`COM_QUERY` 等、文本结果集流式编码、类型与错误码映射、compat 模块）；`ferrolapd` 装配完成；**协议层 `KILL QUERY` / `SHOW PROCESSLIST`**；装配后的拒绝启动行为（Q-T12）。
 - **专项验收标准**：
   1. CLI **8.4 LTS**、Connector/J 8.x/9.x、PyMySQL、**mysqlclient-python** 的探测语句 **100% 成功**（以 `tests/clients/probe_queries.md` 为清单；草案 doc_version 2，协议与工程基础工程师 2026-11-27 评审确认可按现口径落地，YAML 保持 draft。100% 按 PQ-id 计，分母规则见该清单）。这是 M5 / P9 总验收门禁，不把探测 100% 成功绑在某一个协议 PR 上；单个协议 PR 只以单元测试和 `mysql_async` 集成为准出。各驱动**精确** patch 见 `tests/clients/versions.md`（正式落地；YAML 保持 draft，P9 前正式冻结；现在不要新建 `benchmarks/versions.toml`）。含 Connector/J 26.10.0 非门禁对照，不替代 9.7.0。测试环境默认 E0 本地 + 本地 E3 公共镜像。
-  2. 经协议跑的 `.slt` **100% 通过**，且与进程内跑法结果逐条一致。
+  2. 经协议跑的 `.slt` **100% 通过**，且与进程内跑法结果逐条一致。显示转换和 `SHOW PROCESSLIST` 的形状按 §2.4 验收。
   3. MySQL 9.x CLI 实测结论记入 P5（通过 / 不通过 + 证据）；必须实测，不得预写结论。若不通过且需要提前做 `caching_sha2_password`，先回来单独授权；未授权前不得实现该路径，也不得打开 `tls`。
   4. 1000 个空闲连接时 RSS < 200MB（MVP v5 §9；基准方案 §6.1 M5②）。构建为 release，与将要发布的二进制一致（不开 tls）。分配器用生产二进制实际使用的分配器；当前仓库未见 jemalloc，不要为这次测量临时改分配器。指纹记录分配器、commit、`Cargo.lock` sha256。正式口径对齐基准方案标准对比机（E4/E5，`c6a.4xlarge` 级，Ubuntu 24.04）。机器未到位时，允许在记录完整指纹的 E0 本地先跑一版，标记为「已跑但非正式机型」，不能代替正式机型上的签收数字。「空闲」指已完成认证（P4 可用测试 backend 放行），无在途查询、无未消费结果流；不强制已选库。建立 1000 条连接后稳定数秒再采样。门禁用被测 `ferrolapd` 进程的 RSS，**不扣基线**；同时记录 0 连接基线 RSS 和增量，供诊断，不另设新的协议开销数字。完全测不了：记入验收记录为未跑。该项是 M5 硬门禁，正式签收前必须补跑或作有保留签收（对该项保留）。**不阻塞 P4–P8 合入**。
   5. 类型映射（§2.10.5）与错误码映射（§2.10.6）表格**每一行**至少一个经协议的用例，100% 通过（含 `Conflict`、`ResourceExhausted` → 1105 / HY000）。监听之前的启动失败（配置类 `InvalidArgument`、`[postgres] enabled=true`、非回环地址下任一账户空密码、读配置文件失败等）按进程退出码与诊断信息验收，不要求经协议；运行期非法参数（如空 label）经 MySQL 验证 1210 / HY000。JSON / `CHAR(n)` / `VARCHAR(n)` 须在类型表验收前把 `LogicalType` 传到编码器（Arrow 字段元数据，例如 `ferrolap.logical_type`）。

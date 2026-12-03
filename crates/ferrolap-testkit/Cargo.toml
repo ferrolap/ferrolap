@@ -16,8 +16,10 @@ arrow = { workspace = true }
 async-trait = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-protocol = { workspace = true }
+ferrolap-protocol-mysql = { workspace = true }
 ferrolap-server = { workspace = true }
 futures = { workspace = true }
+mysql_async = { workspace = true }
 sqllogictest = { workspace = true }
 tpchgen = { workspace = true }
 tokio = { workspace = true }

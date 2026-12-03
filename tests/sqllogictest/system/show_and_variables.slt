@@ -1,6 +1,6 @@
-# A fresh engine has one idle embedded session with identifier 1. Trusted
-# embedded sessions have no principal, so the trailing User column is empty.
-
+# 全新进程内会话处于 Idle，编号为 1，用户名为空。
+# 协议的八列形状由独立测试验收。
+skipif mysql_wire
 query IITTIIT
 SHOW PROCESSLIST
 ----
