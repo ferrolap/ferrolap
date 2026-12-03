@@ -662,7 +662,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 - 问候包和 AuthSwitchRequest 共用本连接随机生成的 20 字节 scramble。每个字节均为 1–127 范围内的 7 位 ASCII 值，排除美元符号（`$`）。
 - P4 / P5 切割：P4 只覆盖 `authenticate()` 恒为 false，带上默认插件并走上游 AuthSwitch；哈希校验留到 P5。P4 必须覆盖 `salt()` 为每连接随机（上游默认是固定字节），并覆盖 `version()` / `connect_id()`。在 Q2 落地之前，以及生产 `Engine` 在 P5 前，`authenticate` 不得返回 Ok（#52 继续拒绝）。P4 认证恒失败时 errno 可以暂时是上游写死的 1698，必须登记；P5 起错误密码 / 未知用户必须是 1045 / 28000，且必须在 `authenticate` 可以返回 Ok 之前合入 fork。
 - MySQL 8 客户端默认插件为 `caching_sha2_password`，服务端按上面的统一规则返回 `AuthSwitchRequest` 切换到 `mysql_native_password`。
-- **待实测（P5）**：MySQL 9.x 能否仅靠 AuthSwitch 连上，必须实测，不得预写结论。由协议与工程基础工程师在测试经理协助下，于 E0 本地使用 E3 公共镜像（CLI 9.x / libmysqlclient 系，不启用会花钱的托管 CI）实测。结论写入：本节与 §10.2 P5、`docs/test/m5-acceptance.md`（或等同验收记录）、`user-guide/connect.md`。原 §10.2 P6 里 AuthSwitch 是否可用的实测与此一并做，不再另开产品选型。若实测失败需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls`。背景：MySQL 9.0 起服务端移除了 `mysql_native_password`；客户端插件按官方说明保留，但改为动态加载，部分发行版构建曾缺少该插件（例如 Homebrew 的 mysql-client 9.0，后来已修复）。这不构成已测结论。
+- **P5 实测**：本机 CLI 9.7.4.1 与链接同版本客户端库的 mysqlclient 默认组 6/6 在收到 AuthSwitch 后报客户端 2059，服务端无认证终包。配置插件目录的两种客户端，以及同时指定插件目录和默认插件的 CLI 对照，正确口令均连通（3/3），首包即使用 `mysql_native_password`。仅靠 AuthSwitch 连通的成功样本为 0。详见[验收记录](../test/m5-acceptance.md#3-s8-p5-认证分组)和[连接指南](../user-guide/connect.md)。若后续需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls`。
 - `caching_sha2_password` 的完整支持原计划与 TLS 一起在阶段 1 做。
 
 ### 6.3 命令支持
@@ -1094,7 +1094,7 @@ dir = "./log"
 
 | # | 问题 | 选项 | 倾向建议 | 负责人 |
 | --- | --- | --- | --- | --- |
-| P5 | MySQL 9.x 能否仅靠 AuthSwitch 连上 | — | 必须实测，不得预写结论。于 E0 本地使用 E3 公共镜像（CLI 9.x / libmysqlclient 系，不启用会花钱的托管 CI）实测；原 P6 里 AuthSwitch 是否可用的实测一并做。结论写入本节、`docs/test/m5-acceptance.md`（或等同验收记录）、`user-guide/connect.md`。若实测失败需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls` | 协议与工程基础工程师（测试经理协助） |
+| P5 | 9.x 客户端能否仅靠 AuthSwitch 连上 | — | E0 本地发行包实测。默认组 0/6 完成认证，配置组正确口令 3/3 连通，首包即使用 `mysql_native_password`。详见[分组证据](../test/m5-acceptance.md#3-s8-p5-认证分组)及 [#122](https://github.com/ferrolap/ferrolap/issues/122) | 协议与工程基础工程师（测试经理协助） |
 | ~~P6~~ | opensrv 对 `CLIENT_DEPRECATE_EOF`、AuthSwitch 细节的支持 | — | **已关闭（2026-11-27）**：接受上游「总是 `CLIENT_DEPRECATE_EOF`」，关闭对该位的产品悬念；「默认插件 + 对所有用户统一 AuthSwitch」为产品选择。AuthSwitch / 9.x 连通性实测并入 P5，不再另开产品选型。握手缺位、列元数据、错误码等工程补丁见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md) Q5，不重选协议栈 | — |
 | P7 | MSRV | 保持 1.94 / 提高到 1.95 | 保持 1.94；M9 落地时提高到 1.95 | 项目经理 |
 | P9 | 高频小写入：文件数上限 + 默认关闭的数据 Compaction 是否够 | 维持现状 / 提前做服务端攒批 / 默认开启数据 Compaction | MVP 维持现状，阶段 1 做服务端攒批 | 项目经理 |
