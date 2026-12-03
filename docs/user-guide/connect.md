@@ -28,7 +28,7 @@ CLI 9.7.4.1 和链接 9.7.4.1 的 mysqlclient 2.3.2 在默认配置下收到 `Au
 jdbc:mysql://127.0.0.1:PORT/DATABASE?sslMode=DISABLED&readOnlyPropagatesToServer=false
 ```
 
-实测保留了 `readOnlyPropagatesToServer=false`，因为读取 `@@session.transaction_read_only` 会返回 1105。默认连接抓包中未出现逐字 `SET NAMES`，显式回放已通过。26.10.0 为对照版本，本轮实测范围为文本协议。[issue #120](https://github.com/ferrolap/ferrolap/issues/120)
+实测保留了 `readOnlyPropagatesToServer=false`，因为读取 `@@session.transaction_read_only` 在早一轮抓包中返回 1105（该抓包未随仓库提交，最终轮已绕开该查询，未再复现）。默认连接抓包中未出现逐字 `SET NAMES`，显式回放已通过。26.10.0 为对照版本，本轮实测范围为文本协议。[issue #120](https://github.com/ferrolap/ferrolap/issues/120)
 
 ## PyMySQL 与 autocommit
 
