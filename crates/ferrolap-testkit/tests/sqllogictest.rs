@@ -1,9 +1,12 @@
-//! SQL regression tests through the process-local session facade.
+//! 通过进程内会话和 MySQL 协议执行 SQL 回归。
 //!
 //! M4 Q7：仓库内全部 `.slt` 各跑两遍：一遍在 memory 路径（[`open_engine`]），
 //! 一遍在列存生产路径（`ferrolap_server::run_with` 带 `data_dir`、
 //! `backend = "local"` 的配置启动，与 `ferrolapd` 相同的组装：redb 元数据、
 //! `DurableLocalFileSystem`、`ColumnarFormat`、`build_parquet_exec`）。
+
+#[path = "sqllogictest/mysql.rs"]
+mod mysql;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,6 +21,7 @@ use ferrolap_protocol::QueryOutput;
 use ferrolap_session::{EmbeddedSession, Engine};
 use ferrolap_testkit::{open_engine, open_session};
 use futures::StreamExt;
+use sqllogictest::connection::MakeConnection;
 use sqllogictest::{
     AsyncDB, DBOutput, DefaultColumnType, Record, RecordOutput, Runner, parse_file,
     strict_column_validator,
@@ -48,23 +52,12 @@ impl AsyncDB for Ferrolap<'_> {
                             .columns()
                             .iter()
                             .map(|column| {
-                                // SQL NULL is uppercase NULL; empty text is (empty).
-                                if column.is_null(index) {
+                                if column.is_null(index) || column.data_type() == &DataType::Null {
                                     return Ok("NULL".to_owned());
                                 }
                                 let value = array_value_to_string(column, index)
                                     .map_err(|error| Error::internal(error.to_string()))?;
-                                Ok(if value.is_empty() {
-                                    "(empty)".to_owned()
-                                } else if matches!(value.as_str(), "NULL" | "(empty)") {
-                                    format!("\\{value}")
-                                } else {
-                                    value
-                                        .replace('\\', "\\\\")
-                                        .replace('\n', "\\n")
-                                        .replace('\r', "\\r")
-                                        .replace('\t', "\\t")
-                                })
+                                Ok(escape_value(&value))
                             })
                             .collect::<Result<Vec<_>, Error>>()?;
                         rows.push(row);
@@ -76,6 +69,19 @@ impl AsyncDB for Ferrolap<'_> {
     }
 
     async fn shutdown(&mut self) {}
+}
+
+/// 区分 SQL NULL、空文本和与这些标记同名的文本。
+fn escape_value(value: &str) -> String {
+    match value {
+        "" => "(empty)".to_owned(),
+        "NULL" | "(empty)" => format!(r"\{value}"),
+        _ => value
+            .replace('\\', r"\\")
+            .replace('\n', r"\n")
+            .replace('\r', r"\r")
+            .replace('\t', r"\t"),
+    }
 }
 
 fn column_type(data_type: &DataType) -> DefaultColumnType {
@@ -106,13 +112,15 @@ fn slt_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `.slt` 运行在哪条存储路径上。
+/// `.slt` 使用的入口和存储路径。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     /// `Engine::open()`：MemEngine + 内存元数据。
     Memory,
     /// `ferrolapd` 的列存生产路径。
     Columnar,
+    /// 通过 MySQL 协议连接内存引擎。
+    Mysql,
 }
 
 /// 列存运行用的临时 `data_dir`，结束时删除。
@@ -153,6 +161,7 @@ enum Harness {
 impl Harness {
     fn open(backend: Backend) -> Self {
         match backend {
+            Backend::Mysql => unreachable!("协议跑法独立启动监听"),
             Backend::Memory => Self::Memory(Box::new(open_engine())),
             Backend::Columnar => {
                 let dir = DataDir::new();
@@ -189,9 +198,23 @@ async fn run_records_on(
     records: Vec<Record<DefaultColumnType>>,
     backend: Backend,
 ) -> Result<(), String> {
+    if backend == Backend::Mysql {
+        return mysql::run_records(records).await;
+    }
     let harness = Harness::open(backend);
     let engine = harness.engine();
     let mut runner = Runner::new(|| async { Ok(Ferrolap(open_session(engine))) });
+    validate_records(&mut runner, records).await
+}
+
+async fn validate_records<D, M>(
+    runner: &mut Runner<D, M>,
+    records: Vec<Record<DefaultColumnType>>,
+) -> Result<(), String>
+where
+    D: AsyncDB<ColumnType = DefaultColumnType>,
+    M: MakeConnection<Conn = D>,
+{
     runner.with_column_validator(strict_column_validator);
     for record in records {
         let query_location = match &record {
@@ -203,7 +226,7 @@ async fn run_records_on(
             .run_async(record)
             .await
             .map_err(|error| error.to_string())?;
-        // sqllogictest accepts statement completions for queries that expect zero rows.
+        // sqllogictest 会把语句完成包视作符合空结果的预期，这里要求实际返回结果集。
         if let (Some(loc), RecordOutput::Statement { .. }) = (query_location, output) {
             return Err(format!(
                 "{loc}: expected query rows, got statement completion"
@@ -236,6 +259,11 @@ fn self_authored_sqllogictests() {
 #[test]
 fn self_authored_sqllogictests_on_columnar() {
     run_all_sqllogictests(Backend::Columnar);
+}
+
+#[test]
+fn 经协议运行仓库内用例() {
+    run_all_sqllogictests(Backend::Mysql);
 }
 
 fn run_all_sqllogictests(backend: Backend) {

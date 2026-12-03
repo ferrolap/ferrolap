@@ -1,4 +1,4 @@
-# connection_id(): embedded session id (UInt64). Protocol connection ids are an M5 concern.
+# 会话编号为正数，且跨语句保持一致。
 
 query ??
 SELECT connection_id() = connection_id(), connection_id() > 0
@@ -17,15 +17,10 @@ CREATE TABLE t (id BIGINT)
 statement count 1
 INSERT INTO t SELECT connection_id()
 
-query I
-SELECT id FROM t
+query ??
+SELECT id = connection_id(), id > 0 FROM t
 ----
-1
-
-query I
-SELECT connection_id()
-----
-1
+true true
 
 statement error ^invalid argument: .*connection_id
 SELECT connection_id(NULL)

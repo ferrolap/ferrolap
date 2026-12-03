@@ -1,15 +1,12 @@
-# curdate / now: statement-stable values. Exact clock values, now(fsp), and time zone are Q-T13.
-#
-# The slt type letter `?` maps Date, Timestamp, and Boolean alike, so these
-# empty-result queries cannot lock the Arrow return type. Schema is asserted in
-# `mysql_curdate_and_now_empty_result_schema` (mysql_function_tests.rs):
-# curdate() is Date32, now() is Timestamp.
+# curdate() 和 now() 在语句内取值稳定。具体时钟值、now(fsp) 和时区由 Q-T13 裁定。
+# 日期、时间戳和布尔的 SLT 类型均为 ?。原始返回类型由会话测试检查。
+# 空结果仍需返回列定义。now() 显式转为文本协议支持的微秒时间戳。
 query ?
 SELECT curdate() WHERE 1 = 0
 ----
 
 query ?
-SELECT now() WHERE 1 = 0
+SELECT arrow_cast(now(), 'Timestamp(Microsecond, None)') WHERE 1 = 0
 ----
 
 query ??

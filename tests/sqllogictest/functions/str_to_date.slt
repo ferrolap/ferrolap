@@ -1,4 +1,5 @@
-# str_to_date: DATE / TIME / DATETIME from a constant format; mismatch yields NULL; trailing input is ignored.
+# str_to_date 按常量格式返回 DATE、TIME 或 DATETIME。格式不匹配时返回 NULL，忽略尾随文本。
+# 当前文本协议不编码 TIME 结果列，TIME 值统一转为 STRING 后断言。
 
 query ?
 SELECT str_to_date('2024/2/29', '%Y/%c/%e')
@@ -20,8 +21,8 @@ SELECT str_to_date('1970-01-01 12:04:05.123456 AM %', '%Y-%m-%d %h:%i:%s.%f %p %
 ----
 1970-01-01T00:04:05.123456
 
-query ?
-SELECT str_to_date('23:59:59', '%T')
+query T
+SELECT CAST(str_to_date('23:59:59', '%T') AS STRING)
 ----
 23:59:59
 
@@ -30,8 +31,8 @@ SELECT str_to_date('2024-01-01 02:03:04', '%Y-%m-%d %H:%i:%s')
 ----
 2024-01-01T02:03:04
 
-query ??
-SELECT str_to_date('1000-02-01', '%Y-%m-%d'), str_to_date('23:59:59.9', '%T.%f')
+query ?T
+SELECT str_to_date('1000-02-01', '%Y-%m-%d'), CAST(str_to_date('23:59:59.9', '%T.%f') AS STRING)
 ----
 1000-02-01 23:59:59.900
 
@@ -40,8 +41,8 @@ SELECT str_to_date('2024-02-29abc', '%Y-%m-%d'), str_to_date('2024/02/29', '%Y-%
 ----
 2024-02-29 NULL 2024-02-29T13:04:05.900 2024-02-29 NULL
 
-query ?
-SELECT str_to_date('11:04:05 PMtail', '%r')
+query T
+SELECT CAST(str_to_date('11:04:05 PMtail', '%r') AS STRING)
 ----
 23:04:05
 
