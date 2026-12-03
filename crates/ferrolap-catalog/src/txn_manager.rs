@@ -76,6 +76,35 @@ impl<S: MetaStore + ?Sized> MetaTxnManager<S> {
             .transpose()
     }
 
+    async fn abort_handle(
+        &self,
+        handle: TxnHandle,
+        reason: AbortReason,
+        ext: Option<Bytes>,
+    ) -> Result<()> {
+        let raw = handle.prepare_bytes().clone();
+        let mut record = decode_txn_record(&raw)?;
+        if let Some(ext) = ext {
+            record.ext = ext.to_vec();
+        }
+        match self
+            .abort_record(record, raw, &reason.message, (self.clock)())
+            .await?
+        {
+            BatchOutcome::Applied { .. } => Ok(()),
+            BatchOutcome::Conflict {
+                actual: Some(raw), ..
+            } => match decode_txn_record(&raw)?.state {
+                TxnState::Aborted => Ok(()),
+                TxnState::Visible => Err(Error::conflict("transaction is already VISIBLE")),
+                state => Err(Error::conflict(format!("transaction changed to {state}"))),
+            },
+            BatchOutcome::Conflict { actual: None, .. } => {
+                Err(Error::internal("transaction record missing during abort"))
+            }
+        }
+    }
+
     async fn abort_record(
         &self,
         mut record: TxnRecord,
@@ -347,24 +376,16 @@ impl<S: MetaStore + ?Sized> TxnManager for MetaTxnManager<S> {
     }
 
     async fn abort(&self, handle: TxnHandle, reason: AbortReason) -> Result<()> {
-        let raw = handle.prepare_bytes().clone();
-        let record = decode_txn_record(&raw)?;
-        match self
-            .abort_record(record, raw, &reason.message, (self.clock)())
-            .await?
-        {
-            BatchOutcome::Applied { .. } => Ok(()),
-            BatchOutcome::Conflict {
-                actual: Some(raw), ..
-            } => match decode_txn_record(&raw)?.state {
-                TxnState::Aborted => Ok(()),
-                TxnState::Visible => Err(Error::conflict("transaction is already VISIBLE")),
-                state => Err(Error::conflict(format!("transaction changed to {state}"))),
-            },
-            BatchOutcome::Conflict { actual: None, .. } => {
-                Err(Error::internal("transaction record missing during abort"))
-            }
-        }
+        self.abort_handle(handle, reason, None).await
+    }
+
+    async fn abort_with_ext(
+        &self,
+        handle: TxnHandle,
+        reason: AbortReason,
+        ext: Bytes,
+    ) -> Result<()> {
+        self.abort_handle(handle, reason, Some(ext)).await
     }
 
     async fn oldest_active_start(&self) -> Result<Option<SystemTime>> {
