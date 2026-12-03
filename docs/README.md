@@ -27,7 +27,17 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 - [阶段 0 测试计划](test/test-plan.md)：doc_version 4。
 - [基准测试方案](test/benchmarks.md)：v4.1。
 - [M5 验收记录](test/m5-acceptance.md)
+
+## 用户指南
+
+阶段 0 说明。除连接页外，下列五篇为 M6 中文初稿：写明当前 `main` 已有行为与计划中尚未落地的能力，不要把未实现的接口当作已可用。
+
 - [连接 Ferrolap](user-guide/connect.md)
+- [导入数据](user-guide/data-loading.md)
+- [用 Stream Load 导入数据](user-guide/stream-load.md)
+- [用 FILES() 从表函数导入](user-guide/files-table-function.md)
+- [与导入相关的 HTTP 入口](user-guide/http-interfaces.md)
+- [数据 Compaction（默认关闭与手动触发）](user-guide/compaction.md)
 
 ## 术语、约定与决策
 
