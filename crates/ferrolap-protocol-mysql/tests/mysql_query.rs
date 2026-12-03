@@ -182,6 +182,16 @@ impl QueryBackend for RecordingBackend {
         Ok(SessionHandle { id: 1 })
     }
 
+    async fn select_database(
+        &self,
+        _session: &SessionHandle,
+        _name: &str,
+    ) -> ferrolap_common::Result<()> {
+        Err(ferrolap_common::Error::unsupported(
+            "database selection is not implemented by this backend",
+        ))
+    }
+
     async fn execute(
         &self,
         _session: &SessionHandle,

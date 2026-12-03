@@ -1342,6 +1342,12 @@ impl Engine {
             .ok_or_else(|| Error::invalid_argument(format!("session {} is not open", session.id)))
     }
 
+    async fn select_session_database(&self, state: &SessionState, name: &str) -> Result<()> {
+        self.database(name).await?;
+        *state.database.lock().unwrap() = Some(name.to_owned());
+        Ok(())
+    }
+
     async fn database(&self, name: &str) -> Result<DatabaseMeta> {
         self.catalog.database_by_name(name).await?.ok_or_else(|| {
             Error::new(
@@ -1548,8 +1554,7 @@ impl EmbeddedSession<'_> {
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
                     let name = database_name(&name)?;
-                    engine.database(name).await?;
-                    *self.state.database.lock().unwrap() = Some(name.to_owned());
+                    engine.select_session_database(&self.state, name).await?;
                     Ok(command_complete())
                 }
                 Statement::ShowDatabases {
@@ -1762,6 +1767,11 @@ impl QueryBackend for Engine {
         connection: Arc<ProtocolConnection>,
     ) -> Result<SessionHandle> {
         self.open_backend_session(who, opts, Some(connection)).await
+    }
+
+    async fn select_database(&self, session: &SessionHandle, name: &str) -> Result<()> {
+        let state = self.protocol_session(session)?;
+        self.select_session_database(&state, name).await
     }
 
     async fn execute(&self, session: &SessionHandle, sql: &str) -> Result<QueryOutput> {

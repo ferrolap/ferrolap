@@ -20,6 +20,7 @@ use tokio::net::TcpStream;
 const APP_HASH: &str = "*C292B60CEFFB0863C1F1AB21F5D44ABF7C67E375";
 const APP_PASSWORD: &str = "ferrolap-p5";
 
+const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
 const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
@@ -261,7 +262,14 @@ async fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
 /// MVP §6.2（2026-11-27 P5 定案）：插件名不是 `mysql_native_password` 就切换，
 /// 与 `first` 是否为空无关，并且丢弃 `first`。
 fn caching_sha2_handshake(user: &str, first: &[u8]) -> Vec<u8> {
-    let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+    handshake_response(user, first, b"caching_sha2_password", None)
+}
+
+fn handshake_response(user: &str, answer: &[u8], plugin: &[u8], database: Option<&str>) -> Vec<u8> {
+    let mut capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+    if database.is_some() {
+        capabilities |= CLIENT_CONNECT_WITH_DB;
+    }
     let mut body = Vec::new();
     body.extend_from_slice(&capabilities.to_le_bytes());
     body.extend_from_slice(&0x00FF_FFFFu32.to_le_bytes());
@@ -269,9 +277,14 @@ fn caching_sha2_handshake(user: &str, first: &[u8]) -> Vec<u8> {
     body.extend_from_slice(&[0u8; 23]);
     body.extend_from_slice(user.as_bytes());
     body.push(0);
-    body.push(u8::try_from(first.len()).unwrap());
-    body.extend_from_slice(first);
-    body.extend_from_slice(b"caching_sha2_password\0");
+    body.push(u8::try_from(answer.len()).unwrap());
+    body.extend_from_slice(answer);
+    if let Some(database) = database {
+        body.extend_from_slice(database.as_bytes());
+        body.push(0);
+    }
+    body.extend_from_slice(plugin);
+    body.push(0);
     body
 }
 
@@ -508,5 +521,112 @@ async fn 驱动预处理返回_1047() {
         }
         other => panic!("预期收到服务端错误，实际收到 {other:?}"),
     }
+    server.shutdown().await.unwrap();
+}
+
+async fn 原生密码登录(server: &MysqlServer, database: Option<&str>) -> (TcpStream, Vec<u8>) {
+    let mut stream = TcpStream::connect(server.local_addr()).await.unwrap();
+    let (seq, greeting) = read_packet(&mut stream).await;
+    assert_eq!(seq, 0);
+    let salt = greeting_salt(&greeting);
+    assert!(
+        salt.iter()
+            .all(|byte| (1..=127).contains(byte) && *byte != b'$')
+    );
+    let answer = native_answer(APP_PASSWORD, &salt);
+    let response = handshake_response("app", &answer, b"mysql_native_password", database);
+    write_packet(&mut stream, 1, &response).await;
+    let (seq, reply) = read_packet(&mut stream).await;
+    assert_eq!(seq, 2);
+    (stream, reply)
+}
+
+async fn 应用连接当前库(observer: &mut mysql_async::Conn) -> Option<String> {
+    let rows: Vec<mysql_async::Row> = observer.query("SHOW PROCESSLIST").await.unwrap();
+    let app = rows
+        .iter()
+        .find(|row| row.get::<String, _>("User").as_deref() == Some("app"))
+        .expect("进程列表应包含 app 连接");
+    app.get("db").unwrap()
+}
+
+#[tokio::test]
+async fn 问候扰码直接认证且选库命令更新会话() {
+    let engine = engine_with_app();
+    let server = start(&engine).await;
+    let mut observer = mysql_async::Conn::new(opts(&server, "root", APP_PASSWORD))
+        .await
+        .unwrap();
+    observer
+        .query_drop("CREATE DATABASE `Probe Db`")
+        .await
+        .unwrap();
+
+    let (mut stream, reply) = 原生密码登录(&server, None).await;
+    // 首个响应即 OK，说明客户端使用问候包扰码直接通过认证。
+    assert_eq!(reply[0], 0x00);
+    assert_eq!(应用连接当前库(&mut observer).await, None);
+
+    // mysql_async 0.37.1 无公开的 select_db，以原始命令包覆盖此路径。
+    write_packet(&mut stream, 0, b"\x02Probe Db").await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+    assert_eq!(
+        应用连接当前库(&mut observer).await.as_deref(),
+        Some("Probe Db")
+    );
+
+    write_packet(&mut stream, 0, b"\x02probe db").await;
+    assert_eq!(
+        err_code(&read_packet(&mut stream).await.1),
+        (1049, "42000".to_owned())
+    );
+    assert_eq!(
+        应用连接当前库(&mut observer).await.as_deref(),
+        Some("Probe Db")
+    );
+    write_packet(&mut stream, 0, b"\x0e").await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+
+    write_packet(&mut stream, 0, b"\x03SELECT DATABASE()").await;
+    assert_eq!(read_packet(&mut stream).await.1, [1]);
+    let _column = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    assert_eq!(read_packet(&mut stream).await.1, b"\x08Probe Db");
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn 握手选库成功且未知库回包后断开() {
+    let engine = engine_with_app();
+    engine.execute_sql("CREATE DATABASE Probe").await.unwrap();
+    let server = start(&engine).await;
+    let options = opts(&server, "app", APP_PASSWORD);
+    let mut conn = mysql_async::Conn::new(options.clone().db_name(Some("Probe")))
+        .await
+        .unwrap();
+    let database: Option<String> = conn.query_first("SELECT DATABASE()").await.unwrap();
+    assert_eq!(database.as_deref(), Some("Probe"));
+    conn.query_drop("CREATE TABLE t (id BIGINT)").await.unwrap();
+    let tables: Vec<String> = conn.query("SHOW TABLES").await.unwrap();
+    assert_eq!(tables, ["t"]);
+    conn.disconnect().await.unwrap();
+
+    let error = mysql_async::Conn::new(options.db_name(Some("missing")))
+        .await
+        .unwrap_err();
+    let mysql_async::Error::Server(error) = error else {
+        panic!("预期收到服务端错误，实际收到 {error:?}");
+    };
+    assert_eq!((error.code, error.state.as_str()), (1049, "42000"));
+
+    let (mut stream, reply) = 原生密码登录(&server, Some("missing")).await;
+    assert_eq!(err_code(&reply), (1049, "42000".to_owned()));
+    let bytes_read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0]))
+        .await
+        .expect("握手选库失败后应关闭连接")
+        .unwrap();
+    assert_eq!(bytes_read, 0);
     server.shutdown().await.unwrap();
 }

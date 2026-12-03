@@ -298,6 +298,9 @@ pub trait QueryBackend: Send + Sync + 'static {
     ) -> Result<SessionHandle> {
         self.open_session(who, opts).await
     }
+    /// 按会话的标识符规则选择当前库。库名是原始名称，无需 SQL 引号。
+    /// 查找失败时保留原来的当前库。
+    async fn select_database(&self, session: &SessionHandle, name: &str) -> Result<()>;
     /// Execute SQL in the specified session.
     async fn execute(&self, session: &SessionHandle, sql: &str) -> Result<QueryOutput>;
     /// 在指定会话中查找表，返回目录中的表名和列定义。

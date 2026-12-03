@@ -138,6 +138,8 @@ struct ConnectionState {
     cleanups: Arc<CleanupRegistry>,
     salt: [u8; SALT_LEN],
     connection: Arc<ProtocolConnection>,
+    // 认证成功后置位，直至 opensrv 刷出握手应答。
+    handshake_pending: AtomicBool,
     responding: AtomicBool,
     write_cancel: Mutex<Option<ShutdownWait>>,
     version: String,
@@ -162,6 +164,7 @@ impl ConnectionState {
             cleanups,
             salt,
             connection: Arc::new(ProtocolConnection::new(connect_id)),
+            handshake_pending: AtomicBool::new(false),
             responding: AtomicBool::new(false),
             write_cancel: Mutex::new(None),
             version,
@@ -264,6 +267,7 @@ where
         {
             Ok(handle) => {
                 *lock_mutex(&self.state.session) = Some(handle);
+                self.state.handshake_pending.store(true, Ordering::Relaxed);
                 true
             }
             Err(_) => false,
@@ -340,16 +344,43 @@ where
 
     async fn on_init<'a>(
         &'a mut self,
-        _schema: &'a str,
+        schema: &'a str,
         writer: InitWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        writer
-            .error(
-                opensrv_mysql::ErrorKind::ER_NOT_SUPPORTED_YET,
-                &b"COM_INIT_DB is not implemented"[..],
-            )
-            .await?;
-        Ok(())
+        respond(&self.state, run_init_db(&self.state, schema, writer)).await
+    }
+}
+
+async fn run_init_db<W: AsyncWrite + Send + Unpin>(
+    state: &ConnectionState,
+    schema: &str,
+    writer: InitWriter<'_, W>,
+) -> io::Result<()> {
+    let mut statement = state.begin_query(schema)?;
+    let session = (*lock_mutex(&state.session))
+        .ok_or_else(|| io::Error::other("COM_INIT_DB received before a session was opened"))?;
+    let result = tokio::select! {
+        biased;
+        () = statement.cancel().cancelled() => Err(interrupted()),
+        result = state.backend.select_database(&session, schema) => result,
+    };
+    let result = if statement.finish() {
+        Err(interrupted())
+    } else {
+        result
+    };
+    match result {
+        Ok(()) => writer.ok().await,
+        Err(error) => {
+            writer
+                .error(writer_error_kind(&error), wire_message(&error))
+                .await?;
+            if state.handshake_pending.load(Ordering::Relaxed) {
+                // 握手与命令共用 on_init。错误包已写到无缓冲的连接写端，退出即可拒绝登录。
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, error));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -793,17 +824,18 @@ fn opensrv_columns(schema: &arrow::datatypes::Schema, table: &str) -> Result<Vec
         .collect()
 }
 
-/// Draw a scramble that is stable for one connection and different from
-/// opensrv's compiled-in salt. NUL and `$` are rewritten so the bytes can
-/// travel in a handshake packet.
+/// 为每条连接生成问候包和 AuthSwitchRequest 共用的随机 scramble。
 fn random_salt() -> io::Result<[u8; SALT_LEN]> {
     let mut salt = [0u8; SALT_LEN];
     let mut file = File::open("/dev/urandom")?;
     for _ in 0..8 {
         file.read_exact(&mut salt)?;
         for byte in &mut salt {
-            if *byte == 0 || *byte == b'$' {
-                *byte = b'a';
+            // 掩码后拒绝 NUL 和美元符号，使各合法值的概率相同。
+            *byte &= 0x7f;
+            while *byte == 0 || *byte == b'$' {
+                file.read_exact(std::slice::from_mut(byte))?;
+                *byte &= 0x7f;
             }
         }
         if salt != UPSTREAM_FIXED_SALT {
@@ -889,8 +921,14 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // 生产连接直接使用套接字写端，没有用户态缓冲需要排空。
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let writer = self.get_mut();
+        ready!(Pin::new(&mut writer.inner).poll_flush(cx))?;
+        // opensrv 在认证应答发出后 flush，随后才进入命令循环。
+        writer
+            .state
+            .handshake_pending
+            .store(false, Ordering::Relaxed);
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1326,6 +1364,61 @@ mod tests {
         login.extend_from_slice(b"root\0\0mysql_native_password\0");
         send(client, 1, &login).await;
         assert_eq!(receive(client).await[0], 0);
+    }
+
+    #[tokio::test]
+    async fn 双工流区分握手选库失败与命令选库失败() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let engine = Arc::new(ferrolap_session::Engine::open());
+            engine.execute_sql("CREATE DATABASE Probe").await.unwrap();
+            for initial_db in [None, Some("missing")] {
+                let (stream, mut client) = tokio::io::duplex(4096);
+                let cleanups = CleanupRegistry::new();
+                let drive = tokio::spawn(drive_connection(
+                    stream,
+                    "127.0.0.1:33060".into(),
+                    42,
+                    default_version(),
+                    engine.clone(),
+                    ShutdownSignal::new(),
+                    Arc::clone(&cleanups),
+                ));
+                if let Some(database) = initial_db {
+                    let _greeting = receive(&mut client).await;
+                    let mut login = 0x000b_8208u32.to_le_bytes().to_vec();
+                    login.extend_from_slice(&0x00ff_ffffu32.to_le_bytes());
+                    login.push(45);
+                    login.extend_from_slice(&[0; 23]);
+                    login.extend_from_slice(b"root\0\0");
+                    login.extend_from_slice(database.as_bytes());
+                    login.extend_from_slice(b"\0mysql_native_password\0");
+                    send(&mut client, 1, &login).await;
+                    assert!(
+                        receive(&mut client)
+                            .await
+                            .starts_with(b"\xff\x19\x04#42000")
+                    );
+                    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                } else {
+                    登录双工连接(&mut client, 42).await;
+                    send(&mut client, 0, b"\x02missing").await;
+                    assert!(
+                        receive(&mut client)
+                            .await
+                            .starts_with(b"\xff\x19\x04#42000")
+                    );
+                    send(&mut client, 0, b"\x02Probe").await;
+                    assert_eq!(receive(&mut client).await[0], 0);
+                    send(&mut client, 0, b"\x0e").await;
+                    assert_eq!(receive(&mut client).await[0], 0);
+                }
+                drop(client);
+                drive.await.unwrap();
+                cleanups.join_all().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1909,6 +2002,16 @@ mod tests {
             Ok(SessionHandle { id })
         }
 
+        async fn select_database(
+            &self,
+            _session: &SessionHandle,
+            _name: &str,
+        ) -> ferrolap_common::Result<()> {
+            Err(ferrolap_common::Error::unsupported(
+                "database selection is not implemented by this backend",
+            ))
+        }
+
         async fn execute(
             &self,
             _session: &SessionHandle,
@@ -1983,12 +2086,15 @@ mod tests {
     }
 
     #[test]
-    fn salts_differ_from_each_other_and_from_upstream() {
+    fn 随机扰码仅含允许的七位字节且不同于固定值() {
         let mut seen = Vec::new();
         for _ in 0..4 {
             let salt = random_salt().unwrap();
             assert_ne!(salt, UPSTREAM_FIXED_SALT);
-            assert!(salt.iter().all(|byte| *byte != 0 && *byte != b'$'));
+            assert!(
+                salt.iter()
+                    .all(|byte| (1..=127).contains(byte) && *byte != b'$')
+            );
             assert!(!seen.contains(&salt));
             seen.push(salt);
         }
@@ -2056,6 +2162,16 @@ mod tests {
             _opts: SessionOptions,
         ) -> ferrolap_common::Result<SessionHandle> {
             Err(Error::unsupported("unused"))
+        }
+
+        async fn select_database(
+            &self,
+            _session: &SessionHandle,
+            _name: &str,
+        ) -> ferrolap_common::Result<()> {
+            Err(ferrolap_common::Error::unsupported(
+                "database selection is not implemented by this backend",
+            ))
         }
 
         async fn execute(
