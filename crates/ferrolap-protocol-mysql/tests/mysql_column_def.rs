@@ -246,8 +246,8 @@ async fn 字段列表返回筛选后的列定义和协商的结束包() {
         ("尾\\", 63, 0),
     ];
     for (caps, terminator) in [
-        (LOGIN_CAPS, &[0xfe, 0, 0, 0, 0, 0, 0][..]),
-        (LOGIN_CAPS & !CLIENT_DEPRECATE_EOF, &[0xfe, 0, 0, 0, 0][..]),
+        (LOGIN_CAPS, &[0xfe, 0, 0, 2, 0, 0, 0][..]),
+        (LOGIN_CAPS & !CLIENT_DEPRECATE_EOF, &[0xfe, 0, 0, 2, 0][..]),
     ] {
         let mut stream = raw_login(server.local_addr(), caps).await;
         for table in ["t", "fieldmeta.t"] {
