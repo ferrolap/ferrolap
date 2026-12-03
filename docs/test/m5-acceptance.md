@@ -35,7 +35,7 @@ last_updated: 2026-12-03
 
 - `COM_INIT_DB` 和 7 位字节 scramble 的产品修复见 [PR #123](https://github.com/ferrolap/ferrolap/pull/123)。S7 的 PQ-CM-01（选库）、PQ-HS-13（扰码）各有 5 个门禁客户端通过。
 - PQ-CM-05 在 5 个门禁客户端上均看到未知 `SET` 的 OK 包 warning 数为 1。后续 `SHOW WARNINGS` 在 6 条记录中均返回 1235 / 42000，没有返回 warning 行，归入 PQ-M7-01。
-- Connector/J 另有 `@@session.transaction_read_only` 返回 1105 的记录（出自早一轮 run3 的 Connector/J 抓包，错误信息为 “variable [\"@@session\", \"transaction_read_only\"] has no type information”；该抓包未随仓库提交，最终轮已用 `readOnlyPropagatesToServer=false` 绕开，未复现）。[issue #120](https://github.com/ferrolap/ferrolap/issues/120)
+- Connector/J 另有 `@@session.transaction_read_only` 返回 1105 的记录（出自早一轮 run3 的 Connector/J 抓包，错误信息为 “variable ["@@session", "transaction_read_only"] has no type information”；该抓包未随仓库提交，最终轮已用 `readOnlyPropagatesToServer=false` 绕开，未复现）。[issue #120](https://github.com/ferrolap/ferrolap/issues/120)
 
 原始记录位于 `/opt/ferrolap/tmp/m5-s7-run4/`，总体计数见 `summary.md`，逐客户端明细见 `results.tsv`。
 
