@@ -5,6 +5,11 @@ query ?
 SELECT curdate() WHERE 1 = 0
 ----
 
+skipif mysql_wire
+query ?
+SELECT now() WHERE 1 = 0
+----
+
 query ?
 SELECT arrow_cast(now(), 'Timestamp(Microsecond, None)') WHERE 1 = 0
 ----

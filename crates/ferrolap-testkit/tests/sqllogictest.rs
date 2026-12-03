@@ -1,7 +1,7 @@
 //! 通过进程内会话和 MySQL 协议执行 SQL 回归。
 //!
-//! M4 Q7：仓库内全部 `.slt` 各跑两遍：一遍在 memory 路径（[`open_engine`]），
-//! 一遍在列存生产路径（`ferrolap_server::run_with` 带 `data_dir`、
+//! 仓库内的 `.slt` 覆盖进程内 memory 路径（[`open_engine`]）、MySQL 协议路径，
+//! 以及进程内列存生产路径（`ferrolap_server::run_with` 带 `data_dir`、
 //! `backend = "local"` 的配置启动，与 `ferrolapd` 相同的组装：redb 元数据、
 //! `DurableLocalFileSystem`、`ColumnarFormat`、`build_parquet_exec`）。
 
