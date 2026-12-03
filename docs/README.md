@@ -26,6 +26,8 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 - [产品需求文档](prd/prd.md)：PRD doc_version 6。
 - [阶段 0 测试计划](test/test-plan.md)：doc_version 4。
 - [基准测试方案](test/benchmarks.md)：v4.1。
+- [M5 验收记录](test/m5-acceptance.md)
+- [连接 Ferrolap](user-guide/connect.md)
 
 ## 术语、约定与决策
 
