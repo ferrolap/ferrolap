@@ -732,8 +732,26 @@ async fn 自身终止先回包且未知编号与变更模式返回错误() {
         .start("127.0.0.1:0".parse().unwrap(), Arc::new(Engine::open()))
         .await
         .unwrap();
-    let mut observer = 观察连接(&server).await;
     let (mut client, id) = raw_login_with_id(server.local_addr(), MULTI_CAPS).await;
+    let mut process_lists = Vec::new();
+    for request in [com_query("SHOW PROCESSLIST"), frame(0, &[0x0a])] {
+        client.write_all(&request).await.unwrap();
+        let packets = within("读取进程列表结果集", async {
+            let column_count = read_packet(&mut client).await.1;
+            assert_eq!(column_count, [8]);
+            let mut packets = vec![column_count];
+            // 八个列定义、列定义结束包、一行结果和结果结束包。
+            for _ in 0..11 {
+                packets.push(read_packet(&mut client).await.1);
+            }
+            assert!(packets[10].ends_with(b"\x05Query\x010\x00\x10SHOW PROCESSLIST"));
+            assert_eq!(packets[11][0], 0xfe);
+            packets
+        })
+        .await;
+        process_lists.push(packets);
+    }
+    assert_eq!(process_lists[0], process_lists[1]);
     client
         .write_all(&com_query(&format!("KILL QUERY {id}")))
         .await
@@ -759,6 +777,7 @@ async fn 自身终止先回包且未知编号与变更模式返回错误() {
     assert_eq!(ok[3] & 8, 0);
     验证断开(&mut client).await;
 
+    let mut observer = 观察连接(&server).await;
     for id in [
         id.to_string(),
         "0".into(),
@@ -782,10 +801,15 @@ async fn 自身终止先回包且未知编号与变更模式返回错误() {
     };
     assert_eq!((error.code, error.state.as_str()), (1235, "42000"));
     let (mut probe, _) = raw_login_with_id(server.local_addr(), MULTI_CAPS).await;
-    for payload in [vec![0x0a], [vec![0x0c], id.to_le_bytes().to_vec()].concat()] {
+    for id in [id, 0] {
+        let mut payload = vec![0x0c];
+        payload.extend_from_slice(&id.to_le_bytes());
         probe.write_all(&frame(0, &payload)).await.unwrap();
-        let (_, err) = within("等待未实现命令错误", read_packet(&mut probe)).await;
-        assert_eq!(&err[..9], b"\xff\x17\x04#08S01");
+        let (_, err) = within("等待 COM_PROCESS_KILL 错误", read_packet(&mut probe)).await;
+        assert_eq!(&err[..9], b"\xff\x46\x04#HY000");
+        assert_eq!(&err[9..], format!("Unknown thread id: {id}").as_bytes());
+        probe.write_all(&frame(0, &[0x0e])).await.unwrap();
+        assert_eq!(within("等待 PING", read_packet(&mut probe)).await.1[0], 0);
     }
     let databases: Vec<String> = observer.query("SHOW DATABASES").await.unwrap();
     assert!(!databases.iter().any(|name| name == "self_tail"));

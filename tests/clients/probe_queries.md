@@ -471,21 +471,22 @@ SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@charac
 
 ### PQ-CM-06 未支持命令不得回 OK
 
-- **目的**：避免客户端以为切换 / 重置 / kill 或预处理已成功。
-- **语句或协议动作**：至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL`；其余设计点名的未支持命令与未识别命令；以及 M7 之前的 `COM_STMT_*`。
+- **目的**：避免客户端以为切换、重置或预处理已成功。
+- **语句或协议动作**：至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`；其余设计点名的未支持命令与未识别命令；以及 M7 之前的 `COM_STMT_*`。
 - **适用客户端**：协议级测试为主；能发出这些命令的真实客户端作抽查。
-- **预期结果**：在 `authenticate` 可以返回 Ok 之前，至少 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_PROCESS_KILL` 必须改为 **1047**（或等价失败），不得回 OK。其余设计点名的未支持 / 未识别命令最迟随 P7、且必须在 M5 签收前改为 **1047**，不得回 OK。**M5 签收时，M7 之前的 `COM_STMT_*` 统一为 1047**，与裁决 Q5.6 一致；**不要改用 1295 或其他码**。`LOAD DATA LOCAL INFILE` 不支持（MVP §6.3）。
-- **失败含义**：客户端以为会话已切换、查询已杀掉，或预处理已就绪。
+- **预期结果**：未支持和未识别命令返回 1047 / 08S01。M7 前，`COM_STMT_PREPARE`、`COM_STMT_EXECUTE`、`COM_STMT_SEND_LONG_DATA`、`COM_STMT_RESET` 都返回该错误，含未知语句 ID，之后仍可发送 `COM_PING`。`COM_STMT_CLOSE` 按协议无响应。`LOAD DATA LOCAL INFILE` 不支持（MVP §6.3）。
+- **失败含义**：客户端误认为会话已切换、已重置或预处理已就绪。
 - **来源**：裁决 Q5 原则段与 Q5.6；MVP §6.3；协议工程师 2026-11-27 评审（第 6 项）。
 - **状态**：M5 签收必须项（协议层）；纳入 P9 抽查，不把「每个 GUI 都能发出全部 COM_*」当作客户端探测 100% 的前提。
 
 ### PQ-CM-07 `SHOW [FULL] PROCESSLIST` 与 `KILL`
 
 - **目的**　验证 Q13 的协议连接可见性、取消与关闭。
-- **语句或协议动作**　两条已认证连接分别执行列表查询和被观察语句，覆盖 `KILL QUERY`、裸 `KILL`、`KILL CONNECTION`、`KILL MUTATION`。
+- **语句或协议动作**　两条已认证连接分别执行列表查询和被观察语句，覆盖 `KILL QUERY`、裸 `KILL`、`KILL CONNECTION`、`KILL MUTATION`，并通过原始协议包覆盖 `COM_PROCESS_INFO`、`COM_PROCESS_KILL`。
 - **适用客户端**　CLI 及至少一种门禁驱动。
 - **列表断言**　固定返回 `Id, User, Host, db, Command, Time, State, Info`，按无符号 `Id` 升序，`Id` 等于握手编号与 `CONNECTION_ID()`。`User` 为认证用户名，`Host` 为对端 `ip:port`（IPv6 用 `[addr]:port`），未选库的 `db` 为 NULL。`Command` 为 `Query` 或 `Sleep`，含准入等待及观察语句自身。`Time` 为进入当前状态后向下取整的秒数，`State` 恒为空字符串。`Info` 在空闲时为 NULL，普通列表只返回前 100 字符（以多字节 SQL 验证），`FULL` 返回全文。进程内 `.slt` 沿用会话层列。
 - **终止断言**　目标收到 1317 / 70100（`Query execution was interrupted`），多语句请求停止执行。跨连接 `KILL QUERY` 保留目标连接，自身和空闲连接执行 `KILL QUERY` 成功且连接仍可用。裸 `KILL` 和 `KILL CONNECTION` 关闭目标连接，关闭自身时先收到 OK。未知、已关闭及超出 u32 的编号回 1094 / HY000（`Unknown thread id: <id>`）。`KILL MUTATION` 回 1235 / 42000。
+- **协议命令断言**　`COM_PROCESS_INFO` 与普通 `SHOW PROCESSLIST` 结果相同。`COM_PROCESS_KILL` 与 `KILL CONNECTION` 语义一致，未知编号返回 1094 / HY000，发送方可继续使用连接。
 - **来源**　Q13、MVP §6.3、测试计划 §4.4 M5 第 7 条。
 - **状态**　M5/P9 门禁。
 

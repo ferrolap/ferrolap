@@ -35,7 +35,7 @@ use futures::StreamExt;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnFlags, ColumnType,
     DisconnectHook, InitWriter, IntermediaryOptions, ListFieldsWriter, OkResponse, ParamParser,
-    QueryResultWriter, StatementMetaWriter,
+    ProcessKillWriter, QueryResultWriter, StatementMetaWriter,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -304,32 +304,22 @@ where
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        // 断连时丢弃整个 run_query：正在执行的语句、结果流与挂起的写一并取消，剩余语句不再执行。
-        // 返回错误让 opensrv 立即结束命令循环，不再 flush 或读后续命令；连接随后 close_session。
-        // 写结果失败时 run_query 自身返回错误，同样丢弃当前语句并结束连接。
-        self.state.responding.store(true, Ordering::SeqCst);
-        let result = tokio::select! {
-            biased;
-            () = self.state.disconnect.cancelled() => Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "client disconnected during query execution",
-            )),
-            result = run_query(&self.state, query, results) => result,
-        };
-        *lock_mutex(&self.state.write_cancel) = None;
-        self.state.responding.store(false, Ordering::SeqCst);
-        if let Err(error) = result
-            && !error
-                .get_ref()
-                .is_some_and(|source| source.is::<InterruptedReply>())
-        {
-            return Err(error);
-        }
-        if self.state.connection.closing().is_requested() {
-            // opensrv 已把 OK 或 ERR 写入 TCP，退出命令循环以防执行后续命令。
-            return Err(connection_killed());
-        }
-        Ok(())
+        respond(&self.state, run_query(&self.state, query, results)).await
+    }
+
+    async fn on_process_info<'a>(
+        &'a mut self,
+        results: QueryResultWriter<'a, W>,
+    ) -> io::Result<()> {
+        self.on_query("SHOW PROCESSLIST", results).await
+    }
+
+    async fn on_process_kill<'a>(
+        &'a mut self,
+        id: u32,
+        writer: ProcessKillWriter<'a, W>,
+    ) -> io::Result<()> {
+        respond(&self.state, run_process_kill(&self.state, id, writer)).await
     }
 
     async fn on_list_fields<'a>(
@@ -341,13 +331,9 @@ where
         match list_fields(&self.state, table, wildcard).await {
             Ok(columns) => writer.finish(&columns).await,
             Err(error) => {
-                let mapped = map_error_kind(error.kind());
-                // fork 的字段列表写入器只接受错误枚举，枚举缺少 3024，因此降级为 1105。
-                let kind = match mapped.errno {
-                    3024 => opensrv_mysql::ErrorKind::ER_UNKNOWN_ERROR,
-                    errno => opensrv_mysql::ErrorKind::from(errno),
-                };
-                writer.error(kind, error.message().as_bytes()).await
+                writer
+                    .error(writer_error_kind(&error), error.message().as_bytes())
+                    .await
             }
         }
     }
@@ -364,6 +350,83 @@ where
             )
             .await?;
         Ok(())
+    }
+}
+
+async fn respond(
+    state: &ConnectionState,
+    response: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    // 断连时丢弃整个响应：正在执行的语句、结果流与挂起的写一并取消，剩余语句不再执行。
+    // 返回错误让 opensrv 立即结束命令循环，不再 flush 或读后续命令；连接随后 close_session。
+    // 写结果失败时响应任务返回错误，同样丢弃当前语句并结束连接。
+    state.responding.store(true, Ordering::SeqCst);
+    let result = tokio::select! {
+        biased;
+        () = state.disconnect.cancelled() => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "client disconnected during query execution",
+        )),
+        result = response => result,
+    };
+    *lock_mutex(&state.write_cancel) = None;
+    state.responding.store(false, Ordering::SeqCst);
+    if let Err(error) = result
+        && !error
+            .get_ref()
+            .is_some_and(|source| source.is::<InterruptedReply>())
+    {
+        return Err(error);
+    }
+    if state.connection.closing().is_requested() {
+        // opensrv 已把 OK 或 ERR 写入 TCP，退出命令循环以防执行后续命令。
+        return Err(connection_killed());
+    }
+    Ok(())
+}
+
+async fn run_process_kill<W>(
+    state: &ConnectionState,
+    id: u32,
+    writer: ProcessKillWriter<'_, W>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    let sql = format!("KILL CONNECTION {id}");
+    let mut statement = state.begin_query(&sql)?;
+    let session = *lock_mutex(&state.session);
+    let result = if let Some(session) = session {
+        tokio::select! {
+            biased;
+            () = statement.cancel().cancelled() => Err(interrupted()),
+            result = state.backend.execute(&session, &sql) => result,
+        }
+    } else {
+        Err(Error::internal(
+            "COM_PROCESS_KILL received before a session was opened",
+        ))
+    };
+    let result = if statement.finish() {
+        Err(interrupted())
+    } else {
+        result
+    };
+    match result {
+        Ok(_) => writer.ok().await,
+        Err(error) => {
+            writer
+                .error(writer_error_kind(&error), wire_message(&error))
+                .await
+        }
+    }
+}
+
+fn writer_error_kind(error: &Error) -> opensrv_mysql::ErrorKind {
+    // fork 的命令写入器只接受错误枚举，枚举缺少 3024，因此降级为 1105。
+    match map_error_kind(error.kind()).errno {
+        3024 => opensrv_mysql::ErrorKind::ER_UNKNOWN_ERROR,
+        errno => opensrv_mysql::ErrorKind::from(errno),
     }
 }
 
@@ -848,7 +911,7 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
                 self.interruption_deadline.is_some() || Pin::new(wait).poll(cx).is_ready()
             });
         if cancelled {
-            // 补齐已开始写出的物理包，再发送取消响应，两步共用一个期限。
+            // 写完已开始的逻辑消息，再发送取消响应，两步共用一个期限。
             // 期限内未写完就关闭连接，避免后续响应落在未写完的包内。
             let deadline = self
                 .interruption_deadline
@@ -860,12 +923,12 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
                 )));
             }
         }
-        if cancelled && self.remaining == 0 {
-            // 用尚未写出的包的序号发送取消响应。若上一包为满长包，
-            // 先用空续包结束逻辑消息，再用下一序号发送 ERR。
+        if cancelled && self.remaining == 0 && !self.continuation {
+            // 仅在逻辑消息边界用尚未写出的包的序号发送 ERR。
+            // 满长块后由 opensrv 继续写同一消息，直到短包或空续包收尾。
             let (packet, offset) = self
                 .interruption
-                .get_or_insert_with(|| interrupted_packet(header[3], self.continuation));
+                .get_or_insert_with(|| interrupted_packet(header[3]));
             while *offset < packet.len() {
                 let written = ready!(Pin::new(&mut self.inner).poll_write(cx, &packet[*offset..]))?;
                 if written == 0 {
@@ -875,7 +938,6 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
             }
             self.interruption = None;
             self.interruption_deadline = None;
-            self.continuation = false;
             return Poll::Ready(Err(io::Error::other(InterruptedReply)));
         }
 
@@ -892,14 +954,10 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
     }
 }
 
-fn interrupted_packet(mut seq: u8, needs_empty_continuation: bool) -> (Vec<u8>, usize) {
+fn interrupted_packet(seq: u8) -> (Vec<u8>, usize) {
     let mapped = map_error_kind(&ErrorKind::Cancelled);
     let len = (9 + INTERRUPTED.len()) as u8;
     let mut packet = Vec::new();
-    if needs_empty_continuation {
-        packet.extend_from_slice(&[0, 0, 0, seq]);
-        seq = seq.wrapping_add(1);
-    }
     packet.extend_from_slice(&[len, 0, 0, seq, 0xff]);
     packet.extend_from_slice(&mapped.errno.to_le_bytes());
     packet.push(b'#');
@@ -1339,6 +1397,97 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn 进程列表命令与普通进程列表语句逐包一致() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stream, mut client) = tokio::io::duplex(4096);
+            let cleanups = CleanupRegistry::new();
+            let drive = tokio::spawn(drive_connection(
+                stream,
+                "127.0.0.1:33060".into(),
+                42,
+                default_version(),
+                Arc::new(ferrolap_session::Engine::open()),
+                ShutdownSignal::new(),
+                Arc::clone(&cleanups),
+            ));
+            登录双工连接(&mut client, 42).await;
+
+            let mut responses = Vec::new();
+            for command in [b"\x03SHOW PROCESSLIST".as_slice(), &[0x0a]] {
+                send(&mut client, 0, command).await;
+                let mut packets = vec![receive(&mut client).await];
+                assert_eq!(packets[0], [8]);
+                // 八个列定义、列定义结束包、一行结果和结果结束包。
+                for _ in 0..11 {
+                    packets.push(receive(&mut client).await);
+                }
+                assert!(packets[10].ends_with(b"\x05Query\x010\x00\x10SHOW PROCESSLIST"));
+                responses.push(packets);
+            }
+            assert_eq!(responses[0], responses[1]);
+            drop(client);
+            drive.await.unwrap();
+            cleanups.join_all().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn 终止连接命令复用会话语义且错误后连接可用() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let backend: Arc<dyn QueryBackend> = Arc::new(ferrolap_session::Engine::open());
+            let cleanups = CleanupRegistry::new();
+            let start = |id, port| {
+                let (stream, client) = tokio::io::duplex(4096);
+                let drive = tokio::spawn(drive_connection(
+                    stream,
+                    format!("127.0.0.1:{port}"),
+                    id,
+                    default_version(),
+                    Arc::clone(&backend),
+                    ShutdownSignal::new(),
+                    Arc::clone(&cleanups),
+                ));
+                (client, drive)
+            };
+            let (mut caller, caller_task) = start(42, 33060);
+            登录双工连接(&mut caller, 42).await;
+            for (id, command) in [
+                (43, b"\x03KILL CONNECTION 43".as_slice()),
+                (44, b"\x0c\x2c\0\0\0"),
+            ] {
+                let (mut target, target_task) = start(id, 33061);
+                登录双工连接(&mut target, id).await;
+
+                send(&mut caller, 0, command).await;
+                assert_eq!(receive(&mut caller).await[0], 0);
+                assert_eq!(target.read(&mut [0]).await.unwrap(), 0);
+                target_task.await.unwrap();
+
+                send(&mut caller, 0, command).await;
+                let mut expected = b"\xff\x46\x04#HY000".to_vec();
+                expected.extend_from_slice(format!("Unknown thread id: {id}").as_bytes());
+                assert_eq!(receive(&mut caller).await, expected);
+                send(&mut caller, 0, &[0x0e]).await;
+                assert_eq!(receive(&mut caller).await[0], 0);
+            }
+
+            // 自身终止的 OK 之后直接断开，已排队的 PING 不再执行。
+            caller
+                .write_all(&[5, 0, 0, 0, 0x0c, 42, 0, 0, 0, 1, 0, 0, 0, 0x0e])
+                .await
+                .unwrap();
+            assert_eq!(receive(&mut caller).await[0], 0);
+            assert_eq!(caller.read(&mut [0]).await.unwrap(), 0);
+            caller_task.await.unwrap();
+            cleanups.join_all().await;
+        })
+        .await
+        .unwrap();
+    }
+
     // 记录双工写端进入 Pending 的时刻，也可暂停首字节以固定结束包提交窗口。
     #[derive(Default)]
     struct 写入协作点 {
@@ -1560,8 +1709,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 满长包后取消先发空续包再发中断错误() {
-        let (inner, mut client) = tokio::io::duplex(64);
+    async fn 满长消息以空续包收尾后取消只发送中断错误() {
+        验证满长消息取消(false).await;
+    }
+
+    #[tokio::test]
+    async fn 跨包行取消先写完真实续包再发送中断错误() {
+        验证满长消息取消(true).await;
+    }
+
+    async fn 验证满长消息取消(跨包行: bool) {
+        let (inner, mut client) = tokio::io::duplex(64 * 1024);
         let state = Arc::new(test_state(
             Arc::new(RecordingBackend::allowing()),
             CleanupRegistry::new(),
@@ -1571,34 +1729,40 @@ mod tests {
             inner,
             state: Arc::clone(&state),
             remaining: 0,
-            continuation: true,
+            continuation: false,
             interruption: None,
             interruption_deadline: None,
         };
-        // 模拟满长包已经写完，尾部仍占满缓冲，下一行尚未写出。
-        let tail = [b'x'; 64];
-        writer.inner.write_all(&tail).await.unwrap();
-        let mut write = Box::pin(writer.write_all(&[1, 0, 0, 3, b'y']));
-        assert!(futures::poll!(&mut write).is_pending());
-        assert!(state.connection.kill(false, false));
-        assert!(futures::poll!(&mut write).is_pending());
+        let mut full = vec![b'x'; opensrv_mysql::U24_MAX + 4];
+        full[..4].copy_from_slice(&[255, 255, 255, 255]);
+        let mut received = vec![0; full.len()];
+        let (written, read) =
+            tokio::join!(writer.write_all(&full), client.read_exact(&mut received));
+        written.unwrap();
+        read.unwrap();
+        assert_eq!(received, full);
 
-        let mut received_tail = [0; 64];
-        client.read_exact(&mut received_tail).await.unwrap();
-        assert_eq!(received_tail, tail);
-        let error = write.await.unwrap_err();
+        // 满长块序号为 255，续包回绕为 0，下一条逻辑消息使用序号 1。
+        if !跨包行 {
+            writer.write_all(&[0, 0, 0, 0]).await.unwrap();
+            assert_eq!(client.read_u32_le().await.unwrap(), 0);
+        }
+        assert!(state.connection.kill(false, false));
+        if 跨包行 {
+            writer.write_all(&[2, 0, 0, 0, b'y', b'z']).await.unwrap();
+            assert_eq!(client.read_u32_le().await.unwrap(), 2);
+            assert_eq!(client.read_u16_le().await.unwrap().to_le_bytes(), *b"yz");
+        }
+
+        let error = writer.write_all(&[1, 0, 0, 1, b'n']).await.unwrap_err();
         assert!(error.get_ref().unwrap().is::<InterruptedReply>());
 
-        assert_eq!(client.read_u32_le().await.unwrap(), 3 << 24);
         let header = client.read_u32_le().await.unwrap();
         let expected = b"\xff\x25\x05#70100Query execution was interrupted";
-        assert_eq!(header, (4 << 24) | expected.len() as u32);
-        let mut payload = [0; 64];
-        client
-            .read_exact(&mut payload[..expected.len()])
-            .await
-            .unwrap();
-        assert_eq!(&payload[..expected.len()], expected);
+        assert_eq!(header, (1 << 24) | expected.len() as u32);
+        let mut payload = vec![0; expected.len()];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(payload, expected);
         assert!(futures::poll!(Box::pin(client.read_u8())).is_pending());
     }
 
