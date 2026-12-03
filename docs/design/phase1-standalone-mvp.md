@@ -659,6 +659,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 - 底层 `MysqlFrontend::start` / `ProtocolFrontend::serve` 不检查空密码监听策略，由调用方负责；ferrolapd 及其他发布的二进制只能经 `start_mysql` / `assemble_frontends` 开监听。不给 `QueryBackend` 暴露账号信息（2026-11-27 P5 定案）。
 - 空密码策略（对 §7.3 / Q-T12「只写了 root」的收紧）：任一账户（含缺省的隐式 root）`password_sha1` 为空且监听非回环时拒绝启动；启动后仍按配置校验，空密码账户只有客户端按空密码证明通过才成功。
 - `Principal` 只保留用户名。`open_session` 应保存用户名（供 `CURRENT_USER` / PROCESSLIST），不得再丢弃 `Principal`。
+- 问候包和 AuthSwitchRequest 共用本连接随机生成的 20 字节 scramble。每个字节均为 1–127 范围内的 7 位 ASCII 值，排除美元符号（`$`）。
 - P4 / P5 切割：P4 只覆盖 `authenticate()` 恒为 false，带上默认插件并走上游 AuthSwitch；哈希校验留到 P5。P4 必须覆盖 `salt()` 为每连接随机（上游默认是固定字节），并覆盖 `version()` / `connect_id()`。在 Q2 落地之前，以及生产 `Engine` 在 P5 前，`authenticate` 不得返回 Ok（#52 继续拒绝）。P4 认证恒失败时 errno 可以暂时是上游写死的 1698，必须登记；P5 起错误密码 / 未知用户必须是 1045 / 28000，且必须在 `authenticate` 可以返回 Ok 之前合入 fork。
 - MySQL 8 客户端默认插件为 `caching_sha2_password`，服务端按上面的统一规则返回 `AuthSwitchRequest` 切换到 `mysql_native_password`。
 - **待实测（P5）**：MySQL 9.x 能否仅靠 AuthSwitch 连上，必须实测，不得预写结论。由协议与工程基础工程师在测试经理协助下，于 E0 本地使用 E3 公共镜像（CLI 9.x / libmysqlclient 系，不启用会花钱的托管 CI）实测。结论写入：本节与 §10.2 P5、`docs/test/m5-acceptance.md`（或等同验收记录）、`user-guide/connect.md`。原 §10.2 P6 里 AuthSwitch 是否可用的实测与此一并做，不再另开产品选型。若实测失败需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls`。背景：MySQL 9.0 起服务端移除了 `mysql_native_password`；客户端插件按官方说明保留，但改为动态加载，部分发行版构建曾缺少该插件（例如 Homebrew 的 mysql-client 9.0，后来已修复）。这不构成已测结论。

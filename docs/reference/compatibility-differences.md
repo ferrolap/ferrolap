@@ -37,6 +37,7 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 | `COM_FIELD_LIST` | **已实现** | 按表返回列定义 | ferrolap 只在当前库查基础表，不支持限定名，视图返回 1146。通配符按字符匹配，列名比较沿用标识符大小写规则。按客户端能力写出结束包 |
 | 未选择数据库 | `COM_FIELD_LIST` 返回 1046 / 3D000 | — | 需要当前库的 `SHOW` 路径仍返回 1049 / 42000 |
 | 认证失败 | **P5 已修正**：未知用户与错误密码一律 1045 / 28000，文案 `Access denied for user '<user>' (using password: YES/NO)`，不区分用户是否存在 | 1045 / 28000 | fork 改动 1；P4 时为 1698 |
+| 选库 | **已实现**。握手初始库、`COM_INIT_DB` 与 SQL `USE` 更新会话当前库 | 库不存在时返回 1049 / 42000。握手失败后断开，普通命令失败后保留原库和连接 | PQ-CM-01、PQ-HS-10、PQ-CLI-02 |
 | 未支持命令 | **已实现 1047 / 08S01**，含 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_STMT_RESET`、`COM_STMT_PREPARE`、`COM_STMT_EXECUTE` 与 `COM_STMT_SEND_LONG_DATA`。`COM_STMT_CLOSE` 按协议无响应 | 未知语句 ID 的 `COM_STMT_EXECUTE` 与 `COM_STMT_SEND_LONG_DATA` 返回 1047 后可继续使用连接 | MVP §6.3、Q5.6、PQ-CM-06 |
 | `SELECT @@max_allowed_packet` | 精确匹配被上游拦截，固定返回 67108864，不进入 `on_query` | 与系统变量表一致，或继续作为 compat 项 | 避免和变量表冲突时误判为查询结果 |
 | `[mysql] max_connections` | 默认 1024，超限时在握手前拒绝新连接，返回 1040 / 08004（`Too many connections`） | MVP §7.3 | 握手中的连接也计入上限 |

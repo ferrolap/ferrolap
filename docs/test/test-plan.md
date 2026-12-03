@@ -256,7 +256,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | 任一账户（含缺省的隐式 root）空密码仅在回环监听时允许 | §6.2 | ✅ 任一账户 `password_sha1` 为空且监听非回环时**拒绝启动**并给出明确错误（Q-T12 的收紧，2026-11-27）；启动后空密码账户只有客户端按空密码证明通过才成功。单元级配置校验从 M0 做，拒绝启动行为在 M5 验收 | M0（校验）/ M5（拒绝启动） | 单元 + 集成 |
 | 错误密码 / 未知用户 | §6.6 | ✅ 1045 / 28000，文案不得泄露用户是否存在。P4 认证恒失败时可以暂时是上游 1698，必须登记；P5 起且 `authenticate` 可返回 Ok 之前必须改为 1045 | M5 | 客户端 |
 | `COM_QUERY` + 多语句 | §6.3 | ✅ 协议层拆分（P6）：多次 `execute`、按序多个结果集；中途失败则已成功结果仍发出随后跟 ERR。客户端未声明 `MULTI_STATEMENTS` 却发来多语句：拒绝并报错。P4 会话层对整段返回 Unsupported，可接受 | M5（多语句在 P6） | 客户端 |
-| `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | §6.3 | ✅ `COM_FIELD_LIST` 已实现，线上包测试覆盖列定义、LIKE 过滤、空结果、查表错误及两种结束包 | M5 | 客户端 |
+| `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | §6.3 | ✅ `COM_INIT_DB` 已实现，覆盖握手初始库、会话选库及不存在的库（1049 / 42000）。`COM_FIELD_LIST` 线上包测试覆盖列定义、LIKE 过滤、空结果、查表错误及两种结束包 | M5 | 客户端 |
 | `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET`（二进制行协议） | §6.3、Q5.6、PQ-CM-06 | 已实现 `PREPARE`、`RESET` 和可达的 `EXECUTE` 回调返回 1047 / 08S01，保持到 M7。`CLOSE` 按协议无响应。未知语句 ID 的 `EXECUTE` 同样返回 1047 / 08S01，连接仍可继续使用 | M7 | 客户端 |
 | `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | §6.3、Q5.6、PQ-CM-06 | 均返回 1047 / 08S01，包括未知语句 ID 的 `COM_STMT_SEND_LONG_DATA`，连接仍可继续使用 | M5 | 客户端 |
 | `COM_PROCESS_INFO` / `COM_PROCESS_KILL` | §6.3、Q13、PQ-CM-07 | 已分别复用普通 `SHOW PROCESSLIST` 和 `KILL CONNECTION`。覆盖结果集一致、未知或已关闭的连接返回 1094 / HY000、错误后连接可复用、终止其他连接及终止自身先回 OK | M5 | 协议集成 |
