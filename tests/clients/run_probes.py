@@ -1,0 +1,518 @@
+"""按清单汇总真实客户端的逐项断言，通过抓包检查文本协议结果。"""
+
+import json
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+from authswitch_9x import clients_9x, fingerprint, run_authswitch
+from capture_proxy import Proxy
+from probe_support import HERE, Client, require_path, server, tsv
+
+HS = {1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 13}
+COMMON = {1, 4, 5, 8, 9, 10, 11}
+PLUGIN = "mysql_native_password"
+REQUIRED = sum(1 << shift for shift in (3, 9, 13, 15, 16, 17, 19, 24))
+NAMES = "SET NAMES utf8mb4"
+CHARSETS = ("SELECT @@character_set_client, @@character_set_connection, "
+            "@@character_set_results, @@collation_connection")
+RESULTS = "SET character_set_results = NULL"
+AUTOCOMMIT = "SET autocommit=1"
+VAR_NAMES = """session.auto_increment_increment character_set_client character_set_connection
+character_set_results character_set_server collation_server collation_connection init_connect
+interactive_timeout license lower_case_table_names max_allowed_packet net_write_timeout
+performance_schema sql_mode system_time_zone time_zone transaction_isolation wait_timeout""".split()
+JDBC_VARIABLES = "SELECT  " + ", ".join(f"@@{name} AS {name.split('.')[-1]}" for name in VAR_NAMES)
+SQL_MODE = ("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,"
+            "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION")
+DEFAULT_VARS = ["1", *(["utf8mb4"] * 4), "utf8mb4_general_ci", "utf8mb4_general_ci",
+                "", "28800", "Apache-2.0", "0", "67108864", "60", "1",
+                SQL_MODE, "UTC", "SYSTEM", "REPEATABLE-READ", "28800"]
+MAX_PACKET = "SELECT @@max_allowed_packet"
+SHOW_WARNINGS = "SHOW WARNINGS"
+UNKNOWN_SET = "SET @@probe_unknown_variable = 1"
+DATAFUSION = ["SET datafusion.execution.batch_size = 1",
+              "SET `datafusion.execution.batch_size` = 1"]
+INVALID_DATE = "SELECT CAST('0001-01-01' AS DATE)"
+MISSING_TABLE = "SELECT * FROM probe_missing_table"
+MISSING_COLUMN = "SELECT probe_missing_column FROM smoke"
+MULTI_OK = "SELECT 41; SELECT 42"
+MULTI_ERR = "SELECT 43; " + MISSING_TABLE + "; INSERT INTO smoke (id) VALUES (99)"
+MULTI_REJECT = "INSERT INTO smoke (id) VALUES (99); SELECT 42"
+VERSION = "select @@version_comment limit 1"
+DATABASE = "SELECT DATABASE()"
+CREATE = ("CREATE TABLE smoke (id INT NOT NULL, b BOOLEAN, ti TINYINT, si SMALLINT, bi BIGINT, "
+          "f FLOAT, d DOUBLE, n DECIMAL(10,2), dt DATE, stamp DATETIME, j JSON, "
+          "c CHAR(4), v VARCHAR(16), s STRING, bin VARBINARY) "
+          "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1")
+INSERT = ("INSERT INTO smoke VALUES "
+          "(1,true,-8,-16,-64,2.0,2.0,1.20,'2024-02-29','2024-02-29 01:02:03',"
+          "'{\"x\":1}','字','词','串',X'4142'),"
+          "(2,false,NULL,NULL,NULL,2.0,2.0,NULL,NULL,'2024-02-29 01:02:03.123456',"
+          "NULL,NULL,NULL,NULL,NULL)")
+TYPES = "SELECT id,b,ti,si,bi,f,d,n,dt,stamp,j,c,v,s,bin FROM smoke WHERE id <= 2 ORDER BY id"
+ROLLBACK_ROWS = "SELECT id FROM smoke WHERE id >= 3 ORDER BY id"
+MULTI_ROWS = "SELECT count(*) FROM smoke WHERE id = 99"
+
+
+def applicable(kind):
+    entries = {pq("HS", n) for n in HS} | {pq("CM", n) for n in COMMON}
+    by_client = {
+        "cli": ("CLI", range(1, 5), (2, 3, 7)),
+        "jdbc": ("JDBC", range(1, 5), ()),
+        "pymysql": ("PY", (1, 2), (2, 3, 6, 7)),
+        "mysqlclient": ("MC", (1,), (3,)),
+    }
+    group, numbers, commands = by_client[kind]
+    return entries | {pq(group, n) for n in numbers} | {pq("CM", n) for n in commands}
+
+
+def pq(group, index):
+    return f"PQ-{group}-{index:02d}"
+
+
+def check(condition, detail):
+    if not condition:
+        raise AssertionError(detail)
+
+
+class Results:
+    def __init__(self):
+        self.rows = []
+        self.gate = defaultdict(dict)
+
+    def verdict(self, client, id_, action):
+        from pymysql import MySQLError
+
+        try:
+            detail = action() or "断言通过"
+            status = "PASS"
+        except (AssertionError, KeyError, ValueError, IndexError, TypeError, StopIteration,
+                OSError, subprocess.TimeoutExpired, MySQLError) as exc:
+            status, detail = "FAIL", str(exc) or type(exc).__name__
+        if client == "jdbc-26.10.0":
+            self.rows.append((id_, client, "RECORD", f"{status}: {detail}"))
+        else:
+            self.rows.append((id_, client, status, detail))
+            self.gate[client][id_] = status
+
+    def report(self, out, matrix):
+        for client in matrix:
+            if client.name == "jdbc-26.10.0":
+                continue
+            missing = applicable(client.kind) - self.gate[client.name].keys()
+            for id_ in sorted(missing):
+                self.rows.append((id_, client.name, "NOT_RUN", "运行提前结束，缺少该项证据"))
+                self.gate[client.name][id_] = "NOT_RUN"
+        tsv(out / "results.tsv", self.rows)
+        by_id = defaultdict(list)
+        for client, statuses in self.gate.items():
+            print(f"{client}: {sum(v == 'PASS' for v in statuses.values())}/{len(statuses)}")
+            for id_, status in statuses.items():
+                by_id[id_].append((client, status))
+        check(len(by_id) == 33, f"清单覆盖应为 33 项，实际 {len(by_id)} 项")
+        summary = []
+        for id_, states in sorted(by_id.items()):
+            failures = [client if status == "FAIL" else f"{client}（{status}）"
+                        for client, status in sorted(states) if status != "PASS"]
+            summary.append((id_, "FAIL" if failures else "PASS", "、".join(failures) or "—"))
+        passed = sum(status == "PASS" for _, status, _ in summary)
+        lines = ["# M5 / P9 客户端探测汇总", "",
+                 f"总体通过 {passed}/33（按 probe_queries.md §1.1 统计）。", "",
+                 "| PQ-id | 总体状态 | 失败客户端 |", "| --- | --- | --- |"]
+        lines.extend(f"| {id_} | {status} | {failures} |" for id_, status, failures in summary)
+        (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"总体: {passed}/33")
+        for row in self.rows:
+            if row[2] == "FAIL":
+                print("\t".join(row))
+        return any(row[2] in ("FAIL", "NOT_RUN") for row in self.rows)
+
+
+class Exchange:
+    def __init__(self, events):
+        self.events = events
+
+    def select(self, event, **keys):
+        return [item for item in self.events if item["event"] == event
+                and all(item.get(key) == value for key, value in keys.items())]
+
+    def auth(self):
+        return next((e for e in self.events if e["event"] in ("ok", "err")
+                     and e.get("command_id") == 0), {})
+
+    def commands(self, code=None):
+        return self.select("command", **({"code": code} if code is not None else {}))
+
+    def queries(self, sql):
+        return [Exchange([e for e in self.events if e.get("command_id") == cmd["command_id"]
+                          and e["connection"] == cmd["connection"]])
+                for cmd in self.commands(3) if cmd["sql"] == sql]
+
+    def query(self, sql, occurrence=0):
+        matches = self.queries(sql)
+        check(len(matches) > occurrence, f"未抓到语句 {sql}")
+        return matches[occurrence]
+
+    def values(self):
+        return [e["values"] for e in self.select("row")]
+
+    def success(self):
+        check(not self.select("err") and (self.select("ok") or self.select("eof")),
+              f"没有成功终包或收到错误: {self.events}")
+
+    def error(self, errno, state):
+        errors = self.select("err")
+        check(len(errors) == 1 and (errors[0]["errno"], errors[0]["sqlstate"]) == (errno, state),
+              f"期望 {errno} / {state}，实得 {errors}")
+        return errors[0]
+
+    def expect(self, expected):
+        self.success()
+        check(self.values() == expected, f"期望 {expected}，实得 {self.values()}")
+
+
+def sql_input(client, queries):
+    if client.kind != "cli":
+        return "".join(query + "\n" for query in queries)
+    # 使用自定义分隔符，把包含分号的请求原样交给服务端。
+    commands = []
+    for query in queries:
+        if query == ":ping":
+            commands.append("SELECT 1%%")
+        elif query.startswith(":db "):
+            commands.append(r"\u " + query[4:])
+        else:
+            commands.append(query + "%%")
+    return "\n".join(commands) + "\n"
+
+
+def smoke_script(client, db):
+    replay = [VERSION, DATABASE, "SHOW DATABASES"] if client.kind == "cli" else []
+    if client.kind == "jdbc":
+        # 先读取默认连接留下的状态，再做允许补发的字符集探测。
+        replay += ["SELECT @@character_set_results", "SELECT @@autocommit", NAMES, CHARSETS]
+    if client.kind == "pymysql":
+        replay += [CHARSETS, "SELECT @@autocommit"]
+    replay += [MAX_PACKET, f"CREATE DATABASE {db}", f":db {db}", DATABASE,
+               "SHOW DATABASES", ":ping", CREATE, "SHOW TABLES", INSERT, TYPES,
+               "BEGIN", "INSERT INTO smoke (id) VALUES (3)", "ROLLBACK",
+               "BEGIN", "INSERT INTO smoke (id) VALUES (4)", "COMMIT", ROLLBACK_ROWS,
+               UNKNOWN_SET, SHOW_WARNINGS, *DATAFUSION, MISSING_TABLE, MISSING_COLUMN, INVALID_DATE]
+    if client.kind in ("cli", "mysqlclient"):
+        replay += [MULTI_OK, MULTI_ERR, MULTI_ROWS, "BEGIN; INSERT INTO smoke (id) VALUES (5); COMMIT",
+                   "SELECT id FROM smoke WHERE id = 5"]
+    if client.kind == "pymysql":
+        replay += [MULTI_REJECT, MULTI_ROWS]
+    return replay
+
+
+def attempt(client, directory, port, label, password, queries=(), user="root", database=None):
+    log = directory / (label + ".log")
+    path = directory / (label + ".jsonl")
+    path.unlink(missing_ok=True)
+    with Proxy(port, path) as proxy:
+        flags = ("--batch", "--raw", "--force", "--delimiter=%%") if client.kind == "cli" else ()
+        try:
+            rc = client.run(proxy.port, password, log, sql_input(client, queries),
+                            user=user, database=database, flags=flags)
+        except subprocess.TimeoutExpired:
+            rc = "超时"
+        events = proxy.drain()
+    with log.open("a") as output:
+        print(f"进程退出码: {rc}", file=output)
+    exchange = Exchange(events)
+    exchange.returncode = rc
+    return exchange
+
+
+def handshakes(record, run, wrong, unknown, empty, empty_wrong, missing):
+    greetings = [e for exchange in (run, wrong, unknown, empty, empty_wrong, missing)
+                 for e in exchange.select("greeting")]
+    for index, predicate in {
+        1: lambda g: g["plugin"] == PLUGIN,
+        7: lambda g: not g["capability"] & (1 << 11),
+        8: lambda g: g["server_version"] == "8.0.33-ferrolap",
+        11: lambda g: g["collation"] == 45,
+        12: lambda g: g["protocol"] == 10 and g["capability"] & REQUIRED == REQUIRED,
+    }.items():
+        record("HS", index, lambda: check(len(greetings) >= 6 and all(map(predicate, greetings)),
+                                          f"问候不符合断言，见各连接抓包: {greetings}"))
+    record("HS", 13, lambda: check(len(greetings) >= 2 and
+                                   greetings[0]["scramble"] != greetings[1]["scramble"],
+                                   "前两次连接未捕获不同的 scramble"))
+
+    def switch():
+        for exchange in (run, unknown, wrong):
+            login = exchange.select("login")
+            switches = exchange.select("auth_switch")
+            check(len(login) == 1 and [e["plugin"] for e in switches]
+                  == ([] if login[0]["plugin"] == PLUGIN else [PLUGIN]),
+                  f"AuthSwitch 与客户端首包插件不符: {login}, {switches}")
+        check(run.auth().get("event") == "ok", f"正确密码未认证: {run.auth()}")
+        check(unknown.auth().get("event") == "err", "未知用户未拒绝")
+
+    def denied(exchange):
+        error = exchange.auth()
+        check((error.get("errno"), error.get("sqlstate")) == (1045, "28000"), f"认证终包: {error}")
+        return re.sub(r"for user '[^']+'", "for user '<user>'", error["message"])
+
+    def same_error():
+        check(denied(wrong) == denied(unknown) == "Access denied for user '<user>' (using password: YES)",
+              "错误密码与未知用户的归一化文案不一致或不符合清单")
+
+    def empty_password():
+        check(empty.returncode == 0 and empty.auth().get("event") == "ok",
+              f"空密码认证未成功: {empty.auth()}")
+        denied(empty_wrong)
+
+    record("HS", 2, switch)
+    record("HS", 3, same_error)
+    record("HS", 4, same_error)
+    record("HS", 5, empty_password)
+    record("HS", 10, lambda: check((missing.auth().get("errno"), missing.auth().get("sqlstate"))
+                                   == (1049, "42000"), f"初始库认证终包: {missing.auth()}"))
+
+
+def client_queries(record, client, run, db, results):
+    if client.kind == "cli":
+        def version():
+            result = run.query(VERSION)
+            result.success()
+            check(len(result.values()) == 1 and bool(result.values()[0][0]), "缺少版本说明")
+
+        record("CLI", 1, version)
+        def current_db():
+            run.query(DATABASE).expect([[None]])
+            run.query(DATABASE, 1).expect([[db]])
+
+        record("CLI", 2, current_db)
+
+        def catalog():
+            databases, tables = run.query("SHOW DATABASES", 1), run.query("SHOW TABLES")
+            for result, row in ((databases, [db]), (tables, ["smoke"])):
+                result.success()
+                check(row in result.values(), f"catalog 缺少 {row}")
+
+        record("CLI", 3, catalog)
+    if client.kind == "jdbc":
+        def variables():
+            commands = run.commands(3)
+            check(commands, f"未抓到 JDBC 的 COM_QUERY；认证终包 {run.auth()}，"
+                  f"退出码 {run.returncode}，见 smoke.log")
+            first = commands[0]["sql"]
+            check(re.sub(r"^/\*.*?\*/\s*", "", first) == JDBC_VARIABLES,
+                  f"首条 SQL 与清单不符: {first}")
+            run.query(first).expect([DEFAULT_VARS])
+
+        def jdbc_setting(sql, readback, expected):
+            run.query(sql).success()
+            run.query(readback).expect([[expected]])
+
+        record("JDBC", 1, variables)
+        record("JDBC", 2, lambda: assert_names(run, optional=True))
+        record("JDBC", 3, lambda: jdbc_setting(RESULTS, "SELECT @@character_set_results", None))
+        record("JDBC", 4, lambda: jdbc_setting(AUTOCOMMIT, "SELECT @@autocommit", "1"))
+    if client.kind == "pymysql":
+        record("PY", 1, lambda: assert_names(run))
+        record("PY", 2, lambda: py_autocommit(run))
+    if client.kind == "mysqlclient":
+        record("MC", 1, lambda: check(run.auth().get("event") == "ok" and
+                                      bool(run.queries(MAX_PACKET)), "默认连接未完成"))
+        init = []
+        for command in run.commands():
+            if command["sql"] == MAX_PACKET:
+                break
+            if command["name"] != "COM_QUIT":
+                init.append(command["sql"] or command["name"])
+        results.rows.append(("PQ-MC-02", client.name, "RECORD", json.dumps(init, ensure_ascii=False)))
+
+
+def assert_names(run, optional=False):
+    matches = run.queries(NAMES)
+    check(bool(matches), "未抓到逐字 SET NAMES")
+    matches[-1].success()
+    run.query(CHARSETS).expect([["utf8mb4", "utf8mb4", "utf8mb4", "utf8mb4_general_ci"]])
+    if optional:
+        before = run.query("SELECT @@character_set_results").events[0]["command_id"]
+        sent = any(match.events[0]["command_id"] < before for match in matches)
+        return f"默认连接逐字发出 SET NAMES = {sent}；显式回放已通过"
+    check(run.commands(3)[0]["sql"] == NAMES, "默认初始化首条 SQL 不是 SET NAMES")
+
+
+def py_autocommit(run):
+    if run.auth().get("status", 0) & 2:
+        run.query("SET AUTOCOMMIT = 0").success()
+    run.query("SELECT @@autocommit").expect([["0"]])
+
+
+def common(record, client, run, db, results):
+    def basics():
+        check(run.returncode == 0, f"客户端退出码: {run.returncode}")
+        use = run.queries("USE " + db) + run.queries("USE `" + db + "`")
+        check(run.commands(2) or use or run.queries("USE " + db.lower()), "没有选库命令")
+        if client.kind == "cli":
+            run.query("SELECT 1").expect([["1"]])
+        else:
+            pings = {e["command_id"] for e in run.commands(14)}
+            check(any(e["command_id"] in pings for e in run.select("ok")), "没有成功的 COM_PING")
+        check(run.commands(1) and run.select("closed"), "缺少 COM_QUIT 或连接关闭记录")
+        run.query(MAX_PACKET).expect([["67108864"]])
+        schema = run.queries(DATABASE)[-1]
+        schema.expect([[db]])
+        run.query(CREATE).success()
+        run.query(INSERT).success()
+        run.query(MISSING_TABLE).error(1146, "42S02")
+        run.query(MISSING_COLUMN).error(1054, "42S22")
+
+    def transaction():
+        for sql in ("BEGIN", "ROLLBACK", "COMMIT"):
+            for outcome in run.queries(sql):
+                outcome.success()
+            run.query(sql).success()
+        run.query(ROLLBACK_ROWS).expect([["3"], ["4"]])
+
+    def settings():
+        result = run.query(UNKNOWN_SET)
+        ok = result.select("ok")
+        check(len(ok) == 1 and not result.select("err") and ok[0]["warnings"] >= 1,
+              f"未知 SET 应返回至少带一条 warning 的 OK 包，实得 {result.events}")
+        for sql in DATAFUSION:
+            run.query(sql).error(1235, "42000")
+        return f"未知 SET 的 OK 包 warning 数为 {ok[0]['warnings']}；datafusion.* 返回 1235 / 42000"
+
+    # SHOW WARNINGS 属于 M7，保留原始响应供辅助判断。
+    matches = run.queries(SHOW_WARNINGS)
+    detail = "未抓到语句"
+    if matches:
+        warnings = matches[0]
+        matched = (not warnings.select("err") and (warnings.select("ok") or warnings.select("eof"))
+                   and len(warnings.values()) == 1)
+        detail = f"恰好返回一条 warning = {bool(matched)}；{json.dumps(warnings.events, ensure_ascii=False)}"
+    results.rows.append(("PQ-M7-01", client.name, "RECORD",
+                         f"M7 辅助断言（PQ-CM-05）：SHOW WARNINGS {detail}"))
+
+    def types():
+        result = run.query(TYPES)
+        result.success()
+        values = result.values()
+        check(len(values) == 2 and values[0][:5] == ["1", "1", "-8", "-16", "-64"]
+              and values[1][:5] == ["2", "0", None, None, None], f"整数、布尔或 NULL 不符: {values}")
+        check(values[0][7:9] == ["1.20", "2024-02-29"] and values[1][7:9] == [None, None],
+              f"DECIMAL / DATE 不符: {values}")
+        check(json.loads(values[0][10]) == {"x": 1} and values[0][11:] == ["字", "词", "串", "AB"]
+              and values[1][10:] == [None] * 5, f"字符、JSON 或二进制值不符: {values}")
+        expected = {"j": (245, 45, 0), "c": (253, 45, 0), "v": (253, 45, 0),
+                    "bin": (252, 63, 0), "f": (4, 63, 31), "d": (5, 63, 31),
+                    "n": (246, 63, 2), "stamp": (12, 63, 6)}
+        columns = {e["name"]: (e["type"], e["charset"], e["decimals"])
+                   for e in result.select("column")}
+        check(all(columns.get(name) == spec for name, spec in expected.items()),
+              f"列定义不符: {columns}")
+
+    def datetime():
+        result = run.query(TYPES)
+        result.success()
+        check([row[9] for row in result.values()]
+              == ["2024-02-29 01:02:03", "2024-02-29 01:02:03.123456"], "DATETIME 文本不符")
+
+    def float_text():
+        result = run.query(TYPES)
+        result.success()
+        check([row[5:7] for row in result.values()] == [["2", "2"], ["2", "2"]],
+              "FLOAT / DOUBLE 未使用最短十进制")
+
+    def multiple():
+        if client.kind == "pymysql":
+            check(not run.select("login")[0]["capability"] & (1 << 16), "默认连接宣告了多语句")
+            run.query(MULTI_REJECT).error(1235, "42000")
+        else:
+            check(run.select("login")[0]["capability"] & (1 << 16), "默认连接未宣告多语句")
+            run.query(MULTI_OK).expect([["41"], ["42"]])
+            partial = run.query(MULTI_ERR)
+            partial.error(1146, "42S02")
+            check(partial.values() == [["43"]], f"中途失败的结果不符: {partial.values()}")
+            run.query("BEGIN; INSERT INTO smoke (id) VALUES (5); COMMIT").success()
+            run.query("SELECT id FROM smoke WHERE id = 5").expect([["5"]])
+        run.query(MULTI_ROWS).expect([["0"]])
+
+    def invalid_date():
+        run.query(INVALID_DATE).error(1235, "42000")
+
+    for index, action in {1: basics, 4: transaction, 5: settings, 8: datetime,
+                          9: float_text, 10: invalid_date, 11: types}.items():
+        record("CM", index, action)
+    if client.kind != "jdbc":
+        record("CM", 3, multiple)
+
+
+def run_client(client, port, password, out, index, results):
+    from lifecycle import cli_field_list, lifecycle, unsupported
+
+    directory = out / client.name
+    directory.mkdir(exist_ok=True)
+    db = f"probe_{index}"
+
+    def record(group, number, action):
+        results.verdict(client.name, pq(group, number), action)
+
+    run = attempt(client, directory, port, "smoke", password, smoke_script(client, db))
+    wrong = attempt(client, directory, port, "wrong", "wrong-probe-password")
+    unknown = attempt(client, directory, port, "unknown", password, user="probe_unknown")
+    empty = attempt(client, directory, port, "empty", "", user="probe_empty")
+    empty_wrong = attempt(client, directory, port, "empty-wrong", password, user="probe_empty")
+    missing = attempt(client, directory, port, "missing-db", password, database="probe_absent_db")
+    handshakes(record, run, wrong, unknown, empty, empty_wrong, missing)
+    client_queries(record, client, run, db, results)
+    common(record, client, run, db, results)
+    if client.kind == "cli":
+        record("CLI", 4, lambda: cli_field_list(client, port, password, directory, db))
+    if client.kind == "pymysql":
+        record("CM", 6, lambda: unsupported(port, password, directory))
+    if client.kind in ("cli", "pymysql"):
+        for number in (2, 7):
+            record("CM", number, lambda: lifecycle(client, port, password, directory, number))
+
+
+def main():
+    out = Path(sys.argv[1]).resolve()
+    java = require_path("JAVA_HOME", "bin/java")
+    cli = Client("cli-8.4.13.1", "cli", require_path("MYSQL84_HOME", "bin/mysql"))
+    py = require_path("PY84")
+    mc = Client("mysqlclient-8.4.13.1", "mysqlclient", py)
+    matrix = [cli, *(Client(f"jdbc-{v}", "jdbc", java,
+                           require_path("CONNECTOR_J_DIR", f"mysql-connector-j-{v}.jar", executable=False))
+                     for v in ("8.4.0", "9.7.0", "26.10.0")),
+              Client("pymysql-1.2.4", "pymysql", py), mc]
+    trial = clients_9x()
+    # 进程级项单列，资源项由独立入口测量。
+    results = Results()
+    results.rows.append(("PQ-HS-06", "process", "RECORD", "进程级启动约束，不纳入客户端探测"))
+    try:
+        with server(out) as (port, _, credential):
+            password = credential.read_text().strip()
+            (out / "versions.log").write_text(fingerprint(cli) + fingerprint(mc)
+                                             + subprocess.check_output([java, "-version"], text=True,
+                                                                       stderr=subprocess.STDOUT)
+                                             + subprocess.check_output([py, "-c",
+                                                 "from importlib.metadata import version;"
+                                                 "print('PyMySQL', version('PyMySQL'))"], text=True))
+            for index, client in enumerate(matrix, start=1):
+                run_client(client, port, password, out, index, results)
+            results.rows.extend(run_authswitch(out, port, password, trial))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"探测运行中止: {exc}", file=sys.stderr)
+        results.report(out, matrix)
+        return 1
+    return results.report(out, matrix)
+
+
+if __name__ == "__main__":
+    # 支持在 PY84 下重入，以便原始协议检查使用同一份冻结驱动。
+    import os
+    py84 = require_path("PY84")
+    if os.path.abspath(sys.executable) != py84:
+        os.execv(py84, [py84, __file__, *sys.argv[1:]])
+    sys.exit(main())
