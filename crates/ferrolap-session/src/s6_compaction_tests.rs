@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ferrolap_catalog::{CatalogStore, MemMetaStore, ReadOptions, TxnManager, table_head_key};
-use ferrolap_common::{Config, TableId, TxnId};
+use ferrolap_common::{Config, ErrorKind, TableId, TxnId};
 use ferrolap_protocol::QueryOutput;
 use ferrolap_storage_api::{MemCommitter, MemEngine, decode_snapshot, decode_table_head};
 use futures::{StreamExt, TryStreamExt};
@@ -498,4 +498,18 @@ async fn programmatic_trigger_matches_sql_status() {
         (DataCompactionStart::Started { .. }, DataCompactionStart::Started { .. }) => {}
         other => panic!("意外的第二次启动结果：{other:?}"),
     }
+}
+
+/// 调用方持有 DROP 之前的 TableMeta 时，启动接口返回 TableNotFound，而不是 NotNeeded。
+#[tokio::test]
+async fn start_after_drop_returns_table_not_found() {
+    let engine = engine_with("");
+    let session = prepare(&engine).await;
+    for id in 1..=4 {
+        insert_row(&session, id).await;
+    }
+    let meta = table_meta(&engine).await;
+    session.execute_sql("DROP TABLE T").await.unwrap();
+    let err = engine.start_data_compaction(&meta).await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::TableNotFound);
 }

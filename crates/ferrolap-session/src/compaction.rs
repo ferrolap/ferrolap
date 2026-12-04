@@ -171,13 +171,12 @@ impl Engine {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.drain().collect()
                 };
+                let tables_len = tables.len();
                 let catalog = MetaCatalogStore::new(metadata.clone());
+                let mut deferred = Vec::new();
                 for table in tables {
                     if peek_inflight(&inflight, table).is_some() {
-                        dirty
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(table);
+                        deferred.push(table);
                         continue;
                     }
                     let env = CompactEnv {
@@ -191,9 +190,26 @@ impl Engine {
                         params,
                         txn_timeout,
                         inflight: Arc::clone(&inflight),
+                        notify: Arc::clone(&notify),
                     };
                     let _ =
                         compact_table_until_idle(&catalog, &env, table, None, None, false).await;
+                }
+                if !deferred.is_empty() {
+                    dirty
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(deferred.iter().copied());
+                }
+                // 若本轮只碰到已在运行的表，等待占用释放或新的脏通知，避免空转。
+                if !deferred.is_empty() && deferred.len() == tables_len {
+                    let wait = notify.notified();
+                    if deferred
+                        .iter()
+                        .all(|table| peek_inflight(&inflight, *table).is_some())
+                    {
+                        wait.await;
+                    }
                 }
             }
             #[allow(unreachable_code)]
@@ -250,6 +266,7 @@ impl Engine {
                 params,
                 txn_timeout: self.txn_timeout,
                 inflight: Arc::clone(&self.compaction_inflight),
+                notify: Arc::clone(&self.compaction_notify),
             };
             let one = compact_table_until_idle(
                 &self.catalog,
@@ -302,7 +319,7 @@ impl Engine {
     /// 同一表已有任务在运行时返回 [`DataCompactionStart::AlreadyRunning`]，
     /// 并带上该表进行中的维护事务编号。没有可合并文件时返回
     /// [`DataCompactionStart::NotNeeded`]，不登记事务。
-    /// 表类型不受支持等错误通过 `Result::Err` 返回。
+    /// 表已删除或不支持的类型等错误通过 `Result::Err` 返回。
     pub async fn start_data_compaction(&self, table: &TableMeta) -> Result<DataCompactionStart> {
         ensure_phase0_write(table)?;
         if let Some(txn_id) = peek_inflight(&self.compaction_inflight, table.id) {
@@ -315,7 +332,14 @@ impl Engine {
             .await
             .map_err(|err| Error::internal(format!("read table head: {err}")))?;
         let Some(raw) = head_raw else {
-            return Ok(DataCompactionStart::NotNeeded);
+            return if self.catalog.get_table(table.id).await?.is_some() {
+                Ok(DataCompactionStart::NotNeeded)
+            } else {
+                Err(Error::new(
+                    ErrorKind::TableNotFound,
+                    format!("table '{}' not found", table.name),
+                ))
+            };
         };
         let head = decode_table_head(&raw)?;
         let handle = self.format.open(table, self.objects.clone())?;
@@ -339,7 +363,12 @@ impl Engine {
         )
         .await?;
         let txn_id = first.txn();
-        let guard = match try_occupy(&self.compaction_inflight, table.id, txn_id) {
+        let guard = match try_occupy(
+            &self.compaction_inflight,
+            &self.compaction_notify,
+            table.id,
+            txn_id,
+        ) {
             Ok(guard) => guard,
             Err(existing) => {
                 abort_compact_txn(
@@ -363,6 +392,7 @@ impl Engine {
         let env_cleanup = self.compact_cleanup();
         let env_timeout = self.txn_timeout;
         let inflight = Arc::clone(&self.compaction_inflight);
+        let env_notify = Arc::clone(&self.compaction_notify);
         let table_id = table.id;
         drop(self.background.spawn(async move {
             let _guard = guard;
@@ -378,6 +408,7 @@ impl Engine {
                 params,
                 txn_timeout: env_timeout,
                 inflight,
+                notify: env_notify,
             };
             let _ =
                 compact_table_until_idle(&catalog, &env, table_id, None, Some(first), true).await;
@@ -400,6 +431,7 @@ fn peek_inflight(inflight: &Mutex<HashMap<TableId, TxnId>>, table: TableId) -> O
 /// 登记该表的进行中事务。若已被其他事务占用，返回已有编号。
 fn try_occupy(
     inflight: &InflightMap,
+    notify: &Arc<Notify>,
     table: TableId,
     txn: TxnId,
 ) -> std::result::Result<InflightGuard, TxnId> {
@@ -416,6 +448,7 @@ fn try_occupy(
     drop(guard);
     Ok(InflightGuard {
         inflight: Arc::clone(inflight),
+        notify: Arc::clone(notify),
         table,
     })
 }
@@ -429,6 +462,7 @@ fn set_inflight(inflight: &Mutex<HashMap<TableId, TxnId>>, table: TableId, txn: 
 
 struct InflightGuard {
     inflight: InflightMap,
+    notify: Arc<Notify>,
     table: TableId,
 }
 
@@ -438,6 +472,7 @@ impl Drop for InflightGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.table);
+        self.notify.notify_one();
     }
 }
 
@@ -454,6 +489,7 @@ struct CompactEnv<'a> {
     params: CompactionParams,
     txn_timeout: Duration,
     inflight: InflightMap,
+    notify: Arc<Notify>,
 }
 
 struct CompactTxnGuard {
@@ -594,6 +630,7 @@ where
         params,
         txn_timeout,
         inflight,
+        notify,
     } = env;
     let params = *params;
     let txn_timeout = *txn_timeout;
@@ -662,7 +699,7 @@ where
         if already_owned {
             set_inflight(inflight, table, txn.txn());
         } else {
-            match try_occupy(inflight, table, txn.txn()) {
+            match try_occupy(inflight, notify, table, txn.txn()) {
                 Ok(guard) => {
                     // 插入即占用；守卫一直持有到函数返回，Drop 时释放 in-flight。
                     let _prev = auto_guard.insert(guard);
