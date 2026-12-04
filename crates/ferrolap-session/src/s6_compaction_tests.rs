@@ -890,6 +890,21 @@ max_merge_count = 4
             let mut first = GATE.first.lock().unwrap();
             if first.is_none() {
                 *first = Some(txn);
+                drop(first);
+                // 等失败方已经以首轮编号输掉 try_occupy，再允许本轮提交与交接。
+                let mut existing = GATE.existing.lock().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while existing.is_none() {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        panic!("loser did not reach occupy fail within 10s");
+                    }
+                    let (guard, timed_out) = GATE.cv.wait_timeout(existing, remaining).unwrap();
+                    existing = guard;
+                    if timed_out.timed_out() && existing.is_none() {
+                        panic!("loser did not reach occupy fail within 10s");
+                    }
+                }
                 return;
             }
         }
