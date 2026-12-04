@@ -1221,8 +1221,12 @@ async fn commit_extras_with_ext_publishes_final_ext_with_visible() {
     clock.store(START + 7, Ordering::Relaxed);
     log.reset();
     let unchanged = manager.commit_extras(&handle);
-    let same = manager.commit_extras_with_ext(&handle, Bytes::copy_from_slice(INITIAL_EXT));
-    let replaced = manager.commit_extras_with_ext(&handle, Bytes::copy_from_slice(FINAL_EXT));
+    let same = manager
+        .commit_extras_with_ext(&handle, Bytes::copy_from_slice(INITIAL_EXT))
+        .unwrap();
+    let replaced = manager
+        .commit_extras_with_ext(&handle, Bytes::copy_from_slice(FINAL_EXT))
+        .unwrap();
     assert!(log.batches().is_empty());
     assert_eq!(log.reads(), 0);
     assert_eq!(same, unchanged);
@@ -1345,7 +1349,9 @@ async fn empty_ext_clears_begin_bytes() {
         .begin(stream_load("visible", INITIAL_EXT))
         .await
         .unwrap();
-    let extras = manager.commit_extras_with_ext(&visible, Bytes::new());
+    let extras = manager
+        .commit_extras_with_ext(&visible, Bytes::new())
+        .unwrap();
     let record = decode_txn_record(write_bytes(&extras.writes, visible.txn())).unwrap();
     assert_eq!(record.state, TxnState::Visible);
     assert!(record.ext.is_empty());
@@ -1392,8 +1398,12 @@ async fn concurrent_final_ext_keeps_one_complete_value() {
         .begin(stream_load("commit", INITIAL_EXT))
         .await
         .unwrap();
-    let left_ops = ops(manager.commit_extras_with_ext(&committing, left.clone()));
-    let right_ops = ops(manager.commit_extras_with_ext(&committing, right.clone()));
+    let left_ops = ops(manager
+        .commit_extras_with_ext(&committing, left.clone())
+        .unwrap());
+    let right_ops = ops(manager
+        .commit_extras_with_ext(&committing, right.clone())
+        .unwrap());
     let gate = Arc::new(tokio::sync::Barrier::new(2));
     let publish = |ops: Vec<MetaOp>| {
         let manager = Arc::clone(&manager);
@@ -1603,14 +1613,19 @@ fn tight_store() -> MemMetaStore {
         .unwrap()
 }
 
+/// The `None` arm is a control: no second write is armed, so the re-read still
+/// sees PREPARE. `Some` arms one put of a small ext that is neither the begin
+/// ext nor the oversized ext.
 #[tokio::test]
 async fn oversize_abort_with_ext_reread_sees_interleaved_state() {
     let initial = Bytes::from_static(br#"{"loaded_rows":0}"#);
+    let raced_ext = Bytes::from_static(br#"{"racer":1}"#);
     let huge = Bytes::from(vec![b'y'; 2048]);
+    assert_ne!(initial, raced_ext);
+    assert_ne!(raced_ext.as_ref(), huge.as_ref());
     let reason = AbortReason {
         message: "cancelled".into(),
     };
-    // None means the record is still PREPARE when the size error is re-read.
     for raced in [Some(TxnState::Aborted), Some(TxnState::Visible), None] {
         let store = Arc::new(OversizeGate::new(tight_store()));
         let manager = MetaTxnManager::new(
@@ -1624,6 +1639,7 @@ async fn oversize_abort_with_ext_reread_sees_interleaved_state() {
             let mut record = decode_txn_record(handle.prepare_bytes()).unwrap();
             record.state = state;
             record.finish_ms = START;
+            record.ext = raced_ext.to_vec();
             if state == TxnState::Aborted {
                 record.reason = "raced".into();
             }
@@ -1637,24 +1653,27 @@ async fn oversize_abort_with_ext_reread_sees_interleaved_state() {
             .abort_with_ext(handle.clone(), reason.clone(), huge.clone())
             .await;
         let info = manager.get(handle.txn()).await.unwrap().unwrap();
-        assert_eq!(info.ext, initial, "oversized ext must not be stored");
         match raced {
             Some(TxnState::Aborted) => {
                 result.expect("re-read of ABORTED is success");
                 assert_eq!(info.state, TxnState::Aborted);
                 assert_eq!(info.reason.as_deref(), Some("raced"));
+                assert_eq!(info.ext, raced_ext);
             }
             Some(TxnState::Visible) => {
                 let error = result.expect_err("re-read of VISIBLE is Conflict");
                 assert_eq!(error.kind(), &ErrorKind::Conflict);
+                assert!(!error.retryable());
                 assert!(error.message().contains("VISIBLE"));
                 assert_eq!(info.state, TxnState::Visible);
+                assert_eq!(info.ext, raced_ext);
             }
             None => {
-                let error = result.expect_err("PREPARE stays InvalidArgument");
+                let error = result.expect_err("PREPARE control stays InvalidArgument");
                 assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
                 assert!(error.message().contains("exceeds"));
                 assert_eq!(info.state, TxnState::Prepare);
+                assert_eq!(info.ext, initial);
             }
             Some(state) => panic!("unexpected raced state {state}"),
         }
