@@ -6,6 +6,12 @@
 
 use ferrolap_common::{Error, Result};
 
+/// Maximum raw bytes kept for one physical CSV row, including quotes and separators.
+///
+/// A longer row is a malformed filtered row. Parsing skips ahead to the next
+/// row delimiter instead of buffering the rest.
+pub const MAX_CSV_ROW_BYTES: usize = 1024 * 1024;
+
 /// One decoded field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CsvField {
@@ -79,6 +85,7 @@ pub struct CsvParser {
     broken: Option<&'static str>,
     skip_left: u64,
     line: u64,
+    max_row_bytes: usize,
 }
 
 impl CsvParser {
@@ -101,7 +108,14 @@ impl CsvParser {
             broken: None,
             skip_left,
             line: 0,
+            max_row_bytes: MAX_CSV_ROW_BYTES,
         })
+    }
+
+    /// Lower the per-row byte cap. Production uses [`MAX_CSV_ROW_BYTES`].
+    #[cfg(test)]
+    pub(crate) fn set_max_row_bytes(&mut self, max: usize) {
+        self.max_row_bytes = max;
     }
 
     /// Consume a chunk and return every row completed inside it.
@@ -126,14 +140,15 @@ impl CsvParser {
                 break;
             }
             if self.broken.is_some() {
-                match self.match_pat(&self.dialect.delimiter.clone(), eof) {
+                let delim = self.pat_match(true, eof);
+                match delim {
                     Match::Yes => {
-                        self.consume_pat(self.dialect.delimiter.len());
+                        let len = self.dialect.delimiter.len();
+                        self.consume_pat(len);
                         self.emit(&mut rows);
                     }
                     Match::Need => break,
                     Match::No => {
-                        self.raw.push(self.buf[self.pos]);
                         self.pos += 1;
                     }
                 }
@@ -146,18 +161,20 @@ impl CsvParser {
                 continue;
             }
             if self.after_quote {
-                let delim = self.dialect.delimiter.clone();
-                let sep = self.dialect.separator.clone();
-                match (self.match_pat(&delim, eof), self.match_pat(&sep, eof)) {
+                let delim = self.pat_match(true, eof);
+                let sep = self.pat_match(false, eof);
+                match (delim, sep) {
                     (Match::Need, _) | (_, Match::Need) => break,
                     (Match::Yes, _) => {
                         self.finish_field();
-                        self.consume_pat(delim.len());
+                        let len = self.dialect.delimiter.len();
+                        self.consume_pat(len);
                         self.emit(&mut rows);
                     }
                     (_, Match::Yes) => {
                         self.finish_field();
-                        self.consume_pat(sep.len());
+                        let len = self.dialect.separator.len();
+                        self.consume_pat(len);
                     }
                     (Match::No, Match::No) if eof && self.pos + 1 >= self.buf.len() => {
                         // A closed quote at the very end is a complete field.
@@ -171,17 +188,19 @@ impl CsvParser {
                 }
                 continue;
             }
-            let delim = self.dialect.delimiter.clone();
-            let sep = self.dialect.separator.clone();
-            match (self.match_pat(&delim, eof), self.match_pat(&sep, eof)) {
+            let delim = self.pat_match(true, eof);
+            let sep = self.pat_match(false, eof);
+            match (delim, sep) {
                 (Match::Need, _) | (_, Match::Need) => break,
                 (Match::Yes, _) => {
-                    self.consume_pat(delim.len());
+                    let len = self.dialect.delimiter.len();
+                    self.consume_pat(len);
                     self.finish_field();
                     self.emit(&mut rows);
                 }
                 (_, Match::Yes) => {
-                    self.consume_pat(sep.len());
+                    let len = self.dialect.separator.len();
+                    self.consume_pat(len);
                     self.finish_field();
                 }
                 (Match::No, Match::No) => {
@@ -191,11 +210,10 @@ impl CsvParser {
                         self.in_quotes = true;
                         self.quoted = true;
                         self.started = true;
-                        self.raw.push(byte);
+                        self.remember(byte, false);
                         self.pos += 1;
                     } else {
-                        self.field.push(byte);
-                        self.raw.push(byte);
+                        self.remember(byte, true);
                         self.started = true;
                         self.pos += 1;
                     }
@@ -226,53 +244,64 @@ impl CsvParser {
     fn consume_quoted(&mut self, eof: bool) -> bool {
         let byte = self.buf[self.pos];
         if self.escape_next {
-            self.field.push(byte);
-            self.raw.push(byte);
+            self.remember(byte, true);
             self.escape_next = false;
             self.pos += 1;
             return true;
         }
-        if self.dialect.escape == Some(byte) {
+        // When escape and enclose are the same byte, `""` is a literal quote
+        // and a single quote closes. Treating that byte as escape first would
+        // swallow the closing quote.
+        let escape_is_enclose =
+            self.dialect.escape.is_some() && self.dialect.escape == self.dialect.enclose;
+        if self.dialect.escape == Some(byte) && !escape_is_enclose {
             if self.pos + 1 >= self.buf.len() && !eof {
                 return false;
             }
-            if self.pos + 1 >= self.buf.len() {
-                self.raw.push(byte);
-                self.pos += 1;
-                self.escape_next = true;
-                return true;
-            }
-            self.raw.push(byte);
+            self.remember(byte, false);
             self.pos += 1;
             self.escape_next = true;
             return true;
         }
         if self.dialect.enclose == Some(byte) {
-            let doubled =
-                self.dialect.escape.is_none() || self.dialect.escape == self.dialect.enclose;
+            let doubled = self.dialect.escape.is_none() || escape_is_enclose;
             if doubled {
                 if self.pos + 1 >= self.buf.len() && !eof {
                     return false;
                 }
                 if self.pos + 1 < self.buf.len() && self.buf[self.pos + 1] == byte {
-                    self.field.push(byte);
-                    self.raw.push(byte);
-                    self.raw.push(byte);
+                    self.remember(byte, true);
+                    self.remember(byte, false);
                     self.pos += 2;
                     return true;
                 }
             }
-            self.raw.push(byte);
+            self.remember(byte, false);
             self.pos += 1;
             self.in_quotes = false;
             self.after_quote = true;
             self.started = true;
             return true;
         }
-        self.field.push(byte);
-        self.raw.push(byte);
+        self.remember(byte, true);
         self.pos += 1;
         true
+    }
+
+    fn remember(&mut self, byte: u8, field: bool) {
+        if self.raw.len() >= self.max_row_bytes {
+            if self.broken.is_none() {
+                self.broken = Some("row exceeds byte limit");
+                self.in_quotes = false;
+                self.escape_next = false;
+                self.after_quote = false;
+            }
+            return;
+        }
+        self.raw.push(byte);
+        if field {
+            self.field.push(byte);
+        }
     }
 
     fn break_row(&mut self, reason: &'static str) {
@@ -328,13 +357,20 @@ impl CsvParser {
     }
 
     fn consume_pat(&mut self, len: usize) {
-        self.raw
-            .extend_from_slice(&self.buf[self.pos..self.pos + len]);
-        self.pos += len;
+        for _ in 0..len {
+            let byte = self.buf[self.pos];
+            self.pos += 1;
+            self.remember(byte, false);
+        }
         self.started = true;
     }
 
-    fn match_pat(&self, pat: &[u8], eof: bool) -> Match {
+    fn pat_match(&self, delimiter: bool, eof: bool) -> Match {
+        let pat = if delimiter {
+            self.dialect.delimiter.as_slice()
+        } else {
+            self.dialect.separator.as_slice()
+        };
         let rest = &self.buf[self.pos..];
         if rest.len() >= pat.len() {
             if rest.starts_with(pat) {
@@ -475,6 +511,36 @@ mod tests {
         assert_eq!(rows[0].fields.len(), 2);
         let empty = parse(dialect(), &[b""]);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn quote_closes_when_escape_is_the_same_byte() {
+        let dialect = CsvDialect {
+            enclose: Some(b'"'),
+            escape: Some(b'"'),
+            ..dialect()
+        };
+        let rows = parse(dialect.clone(), &[b"\"abc\"\n"]);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].malformed.is_none(), "{rows:?}");
+        assert_eq!(rows[0].fields, vec![CsvField::Bytes(b"abc".to_vec())]);
+        let doubled = parse(dialect.clone(), &[b"\"a\"\"b\"\n"]);
+        assert_eq!(doubled[0].fields, vec![CsvField::Bytes(b"a\"b".to_vec())]);
+        let split = parse(dialect, &[b"\"ab", b"c\"", b"\n"]);
+        assert_eq!(split.len(), 1, "{split:?}");
+        assert!(split[0].malformed.is_none(), "{split:?}");
+        assert_eq!(split[0].fields, vec![CsvField::Bytes(b"abc".to_vec())]);
+    }
+
+    #[test]
+    fn row_over_the_byte_cap_is_malformed_and_the_next_row_remains() {
+        let mut parser = CsvParser::new(dialect()).unwrap();
+        parser.set_max_row_bytes(4);
+        let mut rows = parser.push(b"abcdef\n1\n");
+        rows.extend(parser.finish());
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].malformed, Some("row exceeds byte limit"));
+        assert_eq!(rows[1].fields, vec![CsvField::Bytes(b"1".to_vec())]);
     }
 
     #[test]

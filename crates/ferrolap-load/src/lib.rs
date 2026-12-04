@@ -60,6 +60,7 @@ pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
 /// Pass it as [`StreamLoadJob::max_bytes`]. This crate does not read `HttpConfig`.
 pub const DEFAULT_STREAM_LOAD_MAX_BYTES: u64 = 10u64 << 30;
 
+pub use csv::MAX_CSV_ROW_BYTES;
 pub use execute::{
     BeforeCommitHook, LoadHeaderInput, LoadResponse, LoadStatus, StreamLoadJob,
     existing_job_status, run_stream_load, stream_load_job_from_headers,
