@@ -2,7 +2,7 @@
 
 Docusaurus 3，默认语言 `zh-Hans`，第二语言 `en`。本地搜索使用 `@easyops-cn/docusaurus-search-local`（MIT）。
 
-本目录目前只做构建检查，**不部署**。公开可见性与上线日期由 Wei 待定。
+站点按 GitHub Pages 配置：`url` 为 `https://ferrolap.github.io`，`baseUrl` 为 `/ferrolap/`（即 `https://ferrolap.github.io/ferrolap/`）。本目录的 `npm run build` 只做本地构建检查，不部署；不要在这里执行 `docusaurus deploy`。
 
 ```bash
 cd website

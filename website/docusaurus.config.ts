@@ -2,14 +2,21 @@ import {themes as prismThemes} from 'prism-react-renderer';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
 
+const locale = process.env.DOCUSAURUS_CURRENT_LOCALE ?? 'zh-Hans';
+const taglineByLocale: Record<string, string> = {
+  'zh-Hans': 'MPP OLAP 数据库',
+  en: 'MPP OLAP database',
+};
+
 const config: Config = {
   title: 'Ferrolap',
-  tagline: 'MPP OLAP 数据库',
-  // 尚未部署，占位 URL；公开可见性由 Wei 待定。
-  url: 'https://example.invalid',
-  baseUrl: '/',
+  tagline: taglineByLocale[locale] ?? taglineByLocale['zh-Hans'],
+  // GitHub Pages：https://ferrolap.github.io/ferrolap/
+  url: 'https://ferrolap.github.io',
+  baseUrl: '/ferrolap/',
   organizationName: 'ferrolap',
   projectName: 'ferrolap',
+  deploymentBranch: 'gh-pages',
 
   onBrokenLinks: 'throw',
   markdown: {
