@@ -259,6 +259,10 @@ pub enum TxnConflict {
     /// The transaction is already ABORTED.
     Aborted,
     /// Another transaction has reused the label.
+    ///
+    /// This variant carries no transaction state. Callers identify it from
+    /// [`TxnManager::classify_conflict`] alone and do not read the job to fill
+    /// `ExistingJobStatus`.
     LabelTaken,
     /// The cause could not be determined.
     Unclassified,
@@ -271,6 +275,8 @@ pub enum TxnConflict {
 /// [`Self::prepared_manifests`], [`Self::recover_on_startup`],
 /// [`Self::reap_expired`], [`Self::get`], [`Self::by_label`], and
 /// [`Self::classify_conflict`], with [`Self::prepare`] excluded from the freeze.
+/// [`Self::commit_extras_with_ext`] and [`Self::abort_with_ext`] are additive
+/// and do not change those signatures.
 #[async_trait]
 pub trait TxnManager: Send + Sync {
     /// Allocates a transaction ID and registers its PREPARE record and
@@ -296,6 +302,21 @@ pub trait TxnManager: Send + Sync {
     ///   entry, and a put of its `x/exp/` entry.
     fn commit_extras(&self, handle: &TxnHandle) -> CommitExtras;
 
+    /// Returns [`Self::commit_extras`] with the VISIBLE record's `ext` replaced.
+    ///
+    /// `ext` has the same meaning as [`BeginTxn::ext`]: raw ingestion bytes,
+    /// not base64. The catalog encodes them in the transaction record (standard
+    /// padded base64). The whole value is replaced; fields are not merged.
+    /// [`Self::commit_extras`] is unchanged and keeps the bytes stored at begin.
+    /// The result is still one commit batch for `Committer::commit`.
+    ///
+    /// Returns [`ferrolap_common::ErrorKind::Internal`] when `commit_extras` did
+    /// not emit a put of this transaction. That is an implementation fault, not
+    /// a bad caller argument. The supplied `ext` is never dropped.
+    fn commit_extras_with_ext(&self, handle: &TxnHandle, ext: Bytes) -> Result<CommitExtras> {
+        replace_committed_ext(self.commit_extras(handle), handle.txn(), &ext)
+    }
+
     /// Receives the final [`CommittedVersion`] after the commit batch succeeds.
     /// [`crate::MetaTxnManager`] has no local cache to update in M1.
     fn on_committed(&self, handle: TxnHandle, committed: &CommittedVersion);
@@ -305,6 +326,35 @@ pub trait TxnManager: Send + Sync {
     /// [`crate::MetaTxnManager`] substitutes a short fallback when the JSON-encoded
     /// reason exceeds 16 bytes excluding the surrounding quotes.
     async fn abort(&self, handle: TxnHandle, reason: AbortReason) -> Result<()>;
+
+    /// Aborts like [`Self::abort`] and stores `ext` on that same ABORTED record.
+    ///
+    /// `ext` replaces the begin-time bytes entirely. See
+    /// [`Self::commit_extras_with_ext`] for the encoding. A transaction that is
+    /// already ABORTED stays unchanged, matching [`Self::abort`], even when the
+    /// replacement would exceed the metadata batch limits. If the transaction
+    /// is still PREPARE and the abort batch is too large, [`crate::MetaTxnManager`]
+    /// returns `InvalidArgument` and leaves the record PREPARE.
+    ///
+    /// PREPARED (phase-1 two-phase commit, not implemented here) differs.
+    /// An oversized [`Self::abort_with_ext`] returns `InvalidArgument`, because
+    /// the size check fails before the PREPARE expectation is evaluated.
+    /// A normal [`Self::abort`] of that same record returns `Conflict`: the
+    /// stored bytes are no longer the PREPARE value the expectation requires.
+    ///
+    /// The default implementation returns `Unsupported`. [`crate::MetaTxnManager`]
+    /// writes the state and `ext` in one batch.
+    async fn abort_with_ext(
+        &self,
+        handle: TxnHandle,
+        reason: AbortReason,
+        ext: Bytes,
+    ) -> Result<()> {
+        let _ = (handle, reason, ext);
+        Err(Error::unsupported(
+            "TxnManager::abort_with_ext is not implemented",
+        ))
+    }
 
     /// Returns the earliest `start_ms` among PREPARE transactions for GC, or
     /// `None` if there are none. Only PREPARE contributes to this result.
@@ -341,7 +391,9 @@ pub trait TxnManager: Send + Sync {
     }
 
     /// Interprets a commit `PreconditionFailed` on a transaction or label key
-    /// using the observed value. Defaults to [`TxnConflict::Unclassified`].
+    /// using the observed value. A label value that names another transaction
+    /// is [`TxnConflict::LabelTaken`], which has no state. Classification does
+    /// not read the job. Defaults to [`TxnConflict::Unclassified`].
     fn classify_conflict(
         &self,
         _h: &TxnHandle,
@@ -366,6 +418,30 @@ pub trait TxnManager: Send + Sync {
             "two_phase_commit is not implemented in phase 0",
         ))
     }
+}
+
+/// Replaces `ext` on the VISIBLE transaction put inside one [`CommitExtras`].
+fn replace_committed_ext(mut extras: CommitExtras, txn: TxnId, ext: &[u8]) -> Result<CommitExtras> {
+    let key = crate::txn_keys::txn_key(txn);
+    for write in &mut extras.writes {
+        if let MetaWrite::Put {
+            key: put_key,
+            value,
+        } = write
+            && *put_key == key
+        {
+            let mut record = crate::record::decode_txn_record(value)
+                .expect("commit extras put a transaction record");
+            record.ext = ext.to_vec();
+            *value = crate::record::encode_txn_record(&record)
+                .expect("replaced transaction ext encodes")
+                .into();
+            return Ok(extras);
+        }
+    }
+    Err(Error::internal(
+        "commit_extras_with_ext: commit extras have no transaction put; refusing to drop ext",
+    ))
 }
 
 /// Phase-0 scaffold manager with unsupported transaction lifecycle operations.
@@ -666,5 +742,24 @@ mod tests {
         let manager: &dyn TxnManager = &MinimalManager;
         let err = manager.get(TxnId(1)).await.unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        let handle = TxnHandle::new(TxnId(1), DbId(1), None, 1_000, Bytes::new()).unwrap();
+        let err = manager
+            .commit_extras_with_ext(&handle, Bytes::from_static(b"{}"))
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Internal);
+        assert!(err.message().contains("refusing to drop ext"));
+        assert!(!err.retryable());
+        let err = manager
+            .abort_with_ext(
+                handle,
+                AbortReason {
+                    message: "x".into(),
+                },
+                Bytes::from_static(b"{}"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        assert!(err.message().contains("abort_with_ext"));
     }
 }

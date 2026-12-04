@@ -1,7 +1,8 @@
 //! `POST /api/{db}/{table}/_compact`。
 //!
 //! 只做 HTTP 入口：鉴权与 Stream Load 相同，立即返回 JSON，不等待合并结束。
-//! 不读取 `storage.compaction.enabled`。存储侧的合并任务不在本层。
+//! 不读取 `storage.compaction.enabled`。main 上还没有能启动一次数据 Compaction
+//! 并立刻返回事务号的接口，因此这里记 `fail`，不发明存储实现，也不改 ferrolap-load。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

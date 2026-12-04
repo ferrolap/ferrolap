@@ -276,7 +276,14 @@ where
                 self.state.handshake_pending.store(true, Ordering::Relaxed);
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                self.state
+                    .backend
+                    .on_connection_event(ConnectionEvent::Rejected(session_open_reject_reason(
+                        &error,
+                    )));
+                false
+            }
         }
     }
 
@@ -1162,6 +1169,34 @@ impl Drop for ConnectionId {
     }
 }
 
+fn session_open_reject_reason(error: &Error) -> RejectReason {
+    match error.kind() {
+        ErrorKind::AccessDenied => RejectReason::AccessDenied,
+        ErrorKind::ResourceExhausted => RejectReason::Limit,
+        ErrorKind::Cancelled => RejectReason::Closing,
+        ErrorKind::Internal if error.message() == "engine is shut down" => RejectReason::Closing,
+        _ => RejectReason::Invalid,
+    }
+}
+
+/// 连接任务持有的计数。建立时记 Accepted，Drop（含 panic 和任务被取消）记 Closed。
+struct ConnectionMetricGuard {
+    backend: Arc<dyn QueryBackend>,
+}
+
+impl ConnectionMetricGuard {
+    fn accept(backend: Arc<dyn QueryBackend>) -> Self {
+        backend.on_connection_event(ConnectionEvent::Accepted);
+        Self { backend }
+    }
+}
+
+impl Drop for ConnectionMetricGuard {
+    fn drop(&mut self) {
+        self.backend.on_connection_event(ConnectionEvent::Closed);
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     version: String,
@@ -1195,6 +1230,7 @@ async fn accept_loop(
                     break;
                 }
                 if shutdown.is_requested() {
+                    backend.on_connection_event(ConnectionEvent::Rejected(RejectReason::Closing));
                     break;
                 }
                 let Some(slot) = ConnectionSlot::try_acquire(&active, max_connections) else {
@@ -1211,24 +1247,24 @@ async fn accept_loop(
                     let _ = reject_connection(stream).await;
                     continue;
                 };
-                backend.on_connection_event(ConnectionEvent::Accepted);
+                let guard = ConnectionMetricGuard::accept(Arc::clone(&backend));
                 let backend = Arc::clone(&backend);
                 let version = version.clone();
                 let shutdown = shutdown.clone();
                 let cleanups = Arc::clone(&cleanups);
                 tasks.push(tokio::spawn(async move {
+                    let _guard = guard;
                     let _slot = slot;
                     drive_connection(
                         stream,
                         peer.to_string(),
                         connect_id.get(),
                         version,
-                        Arc::clone(&backend),
+                        backend,
                         shutdown,
                         cleanups,
                     )
                     .await;
-                    backend.on_connection_event(ConnectionEvent::Closed);
                 }));
             }
         }
@@ -1374,6 +1410,87 @@ mod tests {
         login.extend_from_slice(b"root\0\0mysql_native_password\0");
         send(client, 1, &login).await;
         assert_eq!(receive(client).await[0], 0);
+    }
+
+    #[test]
+    fn 列定义交给fork的charset不为零() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use ferrolap_types::{LogicalType, field_with_logical_type};
+
+        use crate::resultset::{BINARY_FLAG, UNSIGNED_FLAG};
+
+        // fork 把 charset 0 改写成 45 或 63，与 §6.5 相同，线上包分不出全传 0。
+        // 这里核对交给 Column 的值：charset 必须已经非 0，长度也按映射传递
+        // （NULL 的逻辑长度仍是 0，由 fork 在线上改写成 1024）。
+        let schema = Schema::new(vec![
+            field_with_logical_type("j", &LogicalType::Json, true),
+            field_with_logical_type("c", &LogicalType::Char { chars: 4 }, true),
+            field_with_logical_type("s", &LogicalType::String, true),
+            field_with_logical_type("v", &LogicalType::Varchar { chars: 16 }, true),
+            field_with_logical_type("b", &LogicalType::Varbinary, true),
+            field_with_logical_type("flag", &LogicalType::Boolean, true),
+            field_with_logical_type("tiny", &LogicalType::TinyInt, true),
+            field_with_logical_type("big", &LogicalType::BigInt, true),
+            field_with_logical_type("dt", &LogicalType::Date, true),
+            field_with_logical_type("stamp", &LogicalType::Datetime, true),
+            field_with_logical_type("f", &LogicalType::Float32, true),
+            field_with_logical_type("d", &LogicalType::Float64, true),
+            field_with_logical_type(
+                "n",
+                &LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                true,
+            ),
+            field_with_logical_type("id", &LogicalType::Int, true),
+            Field::new("u8", DataType::UInt8, true),
+            Field::new("u16", DataType::UInt16, true),
+            Field::new("u32", DataType::UInt32, true),
+            Field::new("u64", DataType::UInt64, true),
+            Field::new("nil", DataType::Null, true),
+        ]);
+        let columns = opensrv_columns(&schema, "").unwrap();
+        let summary: Vec<_> = columns
+            .iter()
+            .map(|column| {
+                (
+                    column.column.as_str(),
+                    column.coltype as u8,
+                    column.charset,
+                    column.collen,
+                    column.decimals,
+                    column.colflags.bits(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("j", 245, 45, 65_535, 0, 0),
+                ("c", 253, 45, 16, 0, 0),
+                ("s", 253, 45, 65_535, 0, 0),
+                ("v", 253, 45, 64, 0, 0),
+                ("b", 252, 63, 65_535, 0, BINARY_FLAG),
+                ("flag", 1, 63, 1, 0, 0),
+                ("tiny", 1, 63, 4, 0, 0),
+                ("big", 8, 63, 20, 0, 0),
+                ("dt", 10, 63, 10, 0, 0),
+                ("stamp", 12, 63, 26, 6, 0),
+                ("f", 4, 63, 12, 31, 0),
+                ("d", 5, 63, 22, 31, 0),
+                ("n", 246, 63, 10, 2, 0),
+                ("id", 3, 63, 11, 0, 0),
+                ("u8", 1, 63, 3, 0, UNSIGNED_FLAG),
+                ("u16", 2, 63, 5, 0, UNSIGNED_FLAG),
+                ("u32", 3, 63, 10, 0, UNSIGNED_FLAG),
+                ("u64", 8, 63, 20, 0, UNSIGNED_FLAG),
+                ("nil", 6, 63, 0, 0, 0),
+            ]
+        );
+        for column in &columns {
+            assert_ne!(column.charset, 0, "{}", column.column);
+        }
     }
 
     #[tokio::test]
@@ -1961,10 +2078,12 @@ mod tests {
 
     struct RecordingBackend {
         allow: bool,
+        fail_open: bool,
         opens: AtomicUsize,
         closes: AtomicUsize,
         saw_empty_password: Mutex<bool>,
         last: Mutex<Option<Credential>>,
+        events: Mutex<Vec<&'static str>>,
     }
 
     impl RecordingBackend {
@@ -1972,13 +2091,21 @@ mod tests {
             Self::new(true)
         }
 
+        fn open_fails() -> Self {
+            let mut backend = Self::new(true);
+            backend.fail_open = true;
+            backend
+        }
+
         fn new(allow: bool) -> Self {
             Self {
                 allow,
+                fail_open: false,
                 opens: AtomicUsize::new(0),
                 closes: AtomicUsize::new(0),
                 saw_empty_password: Mutex::new(false),
                 last: Mutex::new(None),
+                events: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2002,12 +2129,27 @@ mod tests {
             }
         }
 
+        fn on_connection_event(&self, event: ConnectionEvent) {
+            let label = match event {
+                ConnectionEvent::Accepted => "accepted",
+                ConnectionEvent::Closed => "closed",
+                ConnectionEvent::Rejected(RejectReason::Closing) => "rejected-closing",
+                ConnectionEvent::Rejected(RejectReason::AccessDenied) => "rejected-denied",
+                ConnectionEvent::Rejected(RejectReason::Invalid) => "rejected-invalid",
+                ConnectionEvent::Rejected(RejectReason::Limit) => "rejected-limit",
+            };
+            self.events.lock().unwrap().push(label);
+        }
+
         async fn open_session(
             &self,
             who: Principal,
             _opts: SessionOptions,
         ) -> ferrolap_common::Result<SessionHandle> {
             assert_eq!(who.user, "root");
+            if self.fail_open {
+                return Err(Error::internal("engine is shut down"));
+            }
             let id = self.opens.fetch_add(1, Ordering::SeqCst) as u64 + 1;
             Ok(SessionHandle { id })
         }
@@ -2083,6 +2225,35 @@ mod tests {
         schedule_close(&state);
         cleanups.join_all().await;
         assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn session_open_failure_records_the_closing_reject() {
+        let backend = Arc::new(RecordingBackend::open_fails());
+        let cleanups = CleanupRegistry::new();
+        let state = Arc::new(test_state(backend.clone(), cleanups));
+        assert!(!shim_authenticate(Arc::clone(&state), &[]).await);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 0);
+        assert!(lock_mutex(&state.session).is_none());
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            ["rejected-closing"]
+        );
+    }
+
+    #[test]
+    fn connection_guard_records_close_when_the_task_unwinds() {
+        let backend = Arc::new(RecordingBackend::allowing());
+        let guard = ConnectionMetricGuard::accept(backend.clone());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = guard;
+            panic!("connection task");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            ["accepted", "closed"]
+        );
     }
 
     #[tokio::test]

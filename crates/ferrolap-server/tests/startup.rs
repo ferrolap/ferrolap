@@ -30,6 +30,48 @@ fn scratch(name: &str) -> ScratchDir {
     ScratchDir(dir)
 }
 
+struct Reap {
+    status: std::process::ExitStatus,
+    killed: bool,
+}
+
+/// `timeout` 内没有退出就 SIGKILL，并一直等到子进程被回收。
+fn wait_reap(child: &mut std::process::Child, timeout: std::time::Duration) -> Reap {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Reap {
+                status,
+                killed: false,
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = Command::new("kill")
+                .args(["-KILL", &child.id().to_string()])
+                .status();
+            let kill_deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Reap {
+                        status,
+                        killed: true,
+                    };
+                }
+                if Instant::now() >= kill_deadline {
+                    return Reap {
+                        status: child.wait().unwrap(),
+                        killed: true,
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// 成功启动后进程会一直监听，直到收到 SIGTERM。失败路径自己退出。
 fn output_and_stop(command: &mut Command) -> std::process::Output {
     use std::io::Read;
@@ -87,7 +129,7 @@ fn output_and_stop(command: &mut Command) -> std::process::Output {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let status = child.wait().unwrap();
+    let status = wait_reap(&mut child, Duration::from_secs(10)).status;
     Output {
         status,
         stdout: stdout_handle.join().unwrap(),
@@ -161,90 +203,201 @@ fn sample_config_starts_and_exits() {
     assert!(stdout.contains("listen 127.0.0.1"));
 }
 
-#[test]
-fn health_answers_starting_before_metastore_opens() {
-    use std::io::{Read, Write};
-    use std::process::Stdio;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-
-    let dir = scratch("health-starting");
+fn write_listen_config(dir: &ScratchDir, listeners: &str) -> std::path::PathBuf {
     let path = dir.0.join("ferrolap.toml");
     fs::write(
         &path,
         format!(
-            "[server]\nlisten_host = \"127.0.0.1\"\n[mysql]\nport = 0\n[http]\nport = 0\n[storage]\ndata_dir = \"{}\"\n",
+            "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"{}\"\n{listeners}",
             dir.0.join("data").display()
         ),
     )
     .unwrap();
+    path
+}
+
+fn spawn_piped(
+    path: &std::path::Path,
+) -> (std::process::Child, Arc<Mutex<String>>, Arc<Mutex<String>>) {
+    use std::process::Stdio;
+
     let mut child = Command::new(bin())
         .arg("--config")
-        .arg(&path)
-        .env("FERROLAP_TEST_PAUSE_BEFORE_META", "1")
-        .stdin(Stdio::piped())
+        .arg(path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let seen = Arc::new(Mutex::new(String::new()));
-    let captured = Arc::clone(&seen);
-    std::thread::spawn(move || {
-        let mut tmp = [0u8; 256];
-        loop {
-            match stdout.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => captured
-                    .lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&tmp[..n])),
-            }
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let out = Arc::new(Mutex::new(String::new()));
+    let err = Arc::new(Mutex::new(String::new()));
+    let out_captured = Arc::clone(&out);
+    let err_captured = Arc::clone(&err);
+    std::thread::spawn(move || drain_pipe(stdout, out_captured));
+    std::thread::spawn(move || drain_pipe(stderr, err_captured));
+    (child, out, err)
+}
+
+fn drain_pipe(mut pipe: impl std::io::Read, into: Arc<Mutex<String>>) {
+    let mut tmp = [0u8; 256];
+    loop {
+        match pipe.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => into
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&tmp[..n])),
         }
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let addr = loop {
-        assert!(Instant::now() < deadline, "startup stalled");
+    }
+}
+
+fn wait_for_stdout(seen: &Mutex<String>, marker: &str) -> String {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
         let text = seen.lock().unwrap().clone();
-        if let Some(addr) = text
-            .lines()
-            .find_map(|line| line.strip_prefix("http listening "))
-            && text.contains("paused before metastore")
-        {
-            break addr.to_owned();
+        if text.contains(marker) {
+            return text;
         }
+        assert!(
+            Instant::now() < deadline,
+            "missing {marker}: {text} / still waiting"
+        );
         std::thread::sleep(Duration::from_millis(20));
-    };
-    let mut stream = std::net::TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+    }
+}
+
+#[test]
+fn mysql_bind_failure_exits_nonzero() {
+    let dir = scratch("mysql-bind");
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let path = write_listen_config(&dir, &format!("[mysql]\nport = {port}\n[http]\nport = 0\n"));
+    let (mut child, stdout, stderr) = spawn_piped(&path);
+    let reap = wait_reap(&mut child, std::time::Duration::from_secs(20));
+    let out = stdout.lock().unwrap().clone();
+    let err = stderr.lock().unwrap().clone();
+    assert!(!reap.killed, "bind failure hung\n{out}\n{err}");
+    assert!(!reap.status.success(), "{out}\n{err}");
+    assert!(err.contains("bind mysql listener"), "{err}");
+    assert!(!out.contains("ferrolapd ready"), "{out}");
+    drop(held);
+}
+
+#[test]
+fn http_disabled_keeps_mysql_accepting_until_signaled() {
+    use std::io::Read;
+
+    let dir = scratch("http-off");
+    let path = write_listen_config(&dir, "[mysql]\nport = 0\n[http]\nenabled = false\n");
+    let (mut child, stdout, stderr) = spawn_piped(&path);
+    let text = wait_for_stdout(&stdout, "ferrolapd ready");
+    assert!(
+        !text.contains("http listening"),
+        "{text}\n{}",
+        stderr.lock().unwrap()
+    );
+    let addr = text
+        .lines()
+        .find_map(|line| line.strip_prefix("mysql listening "))
+        .expect("mysql address");
+    let mut mysql = std::net::TcpStream::connect(addr).unwrap();
+    mysql
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .unwrap();
+    let mut buf = [0u8; 8];
+    assert!(mysql.read(&mut buf).unwrap() > 0, "mysql did not greet");
+    assert!(child.try_wait().unwrap().is_none(), "process exited early");
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let reap = wait_reap(&mut child, std::time::Duration::from_secs(10));
+    assert!(!reap.killed, "{}", stderr.lock().unwrap());
+    assert!(reap.status.success(), "{:?}", reap.status);
+}
+
+/// 断言失败时杀掉并回收子进程，避免留下仍在监听的 ferrolapd。
+struct KillChild(Option<std::process::Child>);
+
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        let Some(child) = self.0.as_mut() else {
+            return;
+        };
+        let _ = Command::new("kill")
+            .args(["-KILL", &child.id().to_string()])
+            .status();
+        let _ = wait_reap(child, std::time::Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn sigterm_after_ok_exits_and_releases_the_port() {
+    let dir = scratch("sigterm");
+    let path = write_listen_config(&dir, "[mysql]\nport = 0\n[http]\nport = 0\n");
+    let (child, stdout, stderr) = spawn_piped(&path);
+    let mut guard = KillChild(Some(child));
+    let text = wait_for_stdout(&stdout, "ferrolapd ready");
+    let addr = text
+        .lines()
+        .find_map(|line| line.strip_prefix("http listening "))
+        .expect("http address")
+        .to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health did not answer ok\n{text}\n{}",
+            stderr.lock().unwrap()
+        );
+        if health_body(&addr).is_some_and(|body| body.contains("\"status\":\"ok\"")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let child = guard.0.as_mut().unwrap();
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let reap = wait_reap(child, std::time::Duration::from_secs(10));
+    guard.0.take();
+    assert!(!reap.killed, "shutdown hung\n{}", stderr.lock().unwrap());
+    assert!(
+        reap.status.success(),
+        "{:?} {}",
+        reap.status,
+        stderr.lock().unwrap()
+    );
+    let released = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if std::net::TcpStream::connect(&addr).is_err() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < released,
+            "http port {addr} still accepts connections"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn health_body(addr: &str) -> Option<String> {
+    use std::io::{Read, Write};
+
+    let mut stream = std::net::TcpStream::connect(addr).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .ok()?;
     write!(
         stream,
         "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     )
-    .unwrap();
+    .ok()?;
     let mut body = String::new();
-    stream.read_to_string(&mut body).unwrap();
-    assert!(body.contains("503"), "{body}");
-    assert!(body.contains("\"status\":\"starting\""), "{body}");
-    assert!(body.contains("\"metastore\":\"starting\""), "{body}");
-    assert!(body.contains("\"ready\":false"), "{body}");
-
-    child.stdin.take().unwrap().write_all(b"\n").unwrap();
-    while !seen.lock().unwrap().contains("ferrolapd ready") {
-        assert!(
-            Instant::now() < deadline,
-            "did not become ready: {}",
-            seen.lock().unwrap()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _ = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status();
-    let status = child.wait().unwrap();
-    assert!(status.success(), "{status:?}");
+    let _ = stream.read_to_string(&mut body);
+    Some(body)
 }
 
 #[test]

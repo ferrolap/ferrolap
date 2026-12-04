@@ -64,6 +64,39 @@ fn write_config(dir: &ScratchDir, extra: &str) -> PathBuf {
     path
 }
 
+struct Reap {
+    status: std::process::ExitStatus,
+}
+
+fn wait_reap(child: &mut std::process::Child, timeout: std::time::Duration) -> Reap {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Reap { status };
+        }
+        if Instant::now() >= deadline {
+            let _ = Command::new("kill")
+                .args(["-KILL", &child.id().to_string()])
+                .status();
+            let kill_deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Reap { status };
+                }
+                if Instant::now() >= kill_deadline {
+                    return Reap {
+                        status: child.wait().unwrap(),
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn startup_output(config: &std::path::Path) -> std::process::Output {
     use std::io::Read;
     use std::process::Stdio;
@@ -122,7 +155,7 @@ fn startup_output(config: &std::path::Path) -> std::process::Output {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let status = child.wait().unwrap();
+    let status = wait_reap(&mut child, std::time::Duration::from_secs(10)).status;
     std::process::Output {
         status,
         stdout: stdout_handle.join().unwrap(),

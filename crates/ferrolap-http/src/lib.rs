@@ -17,7 +17,6 @@ mod stream_load_api;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ferrolap_catalog::TableMeta;
@@ -381,7 +380,7 @@ impl AppState {
     }
 }
 
-/// 带健康检查与指标的路由。
+/// 带健康检查与指标的路由。连接数在套接字边界计数，不在请求中间件里计。
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(health::health))
@@ -394,7 +393,6 @@ pub(crate) fn router(state: AppState) -> Router {
             "/api/{db}/{table}/_compact",
             axum::routing::post(compact::compact),
         )
-        .layer(from_fn_with_state(state.clone(), serve::track_http))
         .with_state(state)
 }
 

@@ -9,6 +9,7 @@
 //! 标签 `kind` 为 `data` 或 `manifest_merge`。
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::{AlreadyExistsTarget, ErrorKind};
@@ -186,29 +187,46 @@ const QUERY_BOUND_LABELS: [&str; 16] = [
     "120", "300", "600",
 ];
 
+struct HistogramSample {
+    buckets: [u64; QUERY_BOUNDS_NANOS.len()],
+    sum_nanos: u64,
+    count: u64,
+}
+
+/// 桶、sum 与 count 放在同一把锁里，一次刮取读到同一次更新后的快照。
 struct Histogram {
-    buckets: [AtomicU64; QUERY_BOUNDS_NANOS.len()],
-    sum_nanos: AtomicU64,
-    count: AtomicU64,
+    inner: Mutex<HistogramSample>,
 }
 
 impl Histogram {
     fn new() -> Self {
         Self {
-            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            sum_nanos: AtomicU64::new(0),
-            count: AtomicU64::new(0),
+            inner: Mutex::new(HistogramSample {
+                buckets: [0; QUERY_BOUNDS_NANOS.len()],
+                sum_nanos: 0,
+                count: 0,
+            }),
         }
     }
 
     fn observe(&self, elapsed: Duration) {
         let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
-        for (bucket, bound) in self.buckets.iter().zip(QUERY_BOUNDS_NANOS) {
+        let mut sample = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        sample.count = sample.count.saturating_add(1);
+        sample.sum_nanos = sample.sum_nanos.saturating_add(nanos);
+        for (bucket, bound) in sample.buckets.iter_mut().zip(QUERY_BOUNDS_NANOS) {
             if nanos <= bound {
-                bucket.fetch_add(1, Ordering::Relaxed);
+                *bucket = bucket.saturating_add(1);
             }
+        }
+    }
+
+    fn snapshot(&self) -> HistogramSample {
+        let sample = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        HistogramSample {
+            buckets: sample.buckets,
+            sum_nanos: sample.sum_nanos,
+            count: sample.count,
         }
     }
 }
@@ -707,34 +725,34 @@ fn render_job_counter(text: &mut String, name: &str, values: &[AtomicU64; LOAD_J
 }
 
 fn render_histogram(text: &mut String, name: &str, labels: &str, histogram: &Histogram) {
-    let count = histogram.count.load(Ordering::Relaxed);
-    for (bound, bucket) in QUERY_BOUND_LABELS.iter().zip(histogram.buckets.iter()) {
+    let sample = histogram.snapshot();
+    for (bound, bucket) in QUERY_BOUND_LABELS.iter().zip(sample.buckets) {
         text.push_str(name);
         text.push_str("_bucket{");
         text.push_str(labels);
         text.push_str(",le=\"");
         text.push_str(bound);
         text.push_str("\"} ");
-        text.push_str(&bucket.load(Ordering::Relaxed).to_string());
+        text.push_str(&bucket.to_string());
         text.push('\n');
     }
     text.push_str(name);
     text.push_str("_bucket{");
     text.push_str(labels);
     text.push_str(",le=\"+Inf\"} ");
-    text.push_str(&count.to_string());
+    text.push_str(&sample.count.to_string());
     text.push('\n');
     text.push_str(name);
     text.push_str("_sum{");
     text.push_str(labels);
     text.push_str("} ");
-    text.push_str(&format_seconds(histogram.sum_nanos.load(Ordering::Relaxed)));
+    text.push_str(&format_seconds(sample.sum_nanos));
     text.push('\n');
     text.push_str(name);
     text.push_str("_count{");
     text.push_str(labels);
     text.push_str("} ");
-    text.push_str(&count.to_string());
+    text.push_str(&sample.count.to_string());
     text.push('\n');
 }
 
@@ -777,6 +795,8 @@ fn push_labeled(text: &mut String, name: &str, labels: &str, value: u64) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -888,5 +908,63 @@ mod tests {
             text.contains("ferrolap_compaction_in_flight{kind=\"manifest_merge\"} 0"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn histogram_buckets_stay_consistent_with_concurrent_observations() {
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let metrics = Arc::new(OpsMetrics::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|seed| {
+                let metrics = Arc::clone(&metrics);
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    let mut n = seed;
+                    while !stop.load(Ordering::Relaxed) {
+                        metrics.record_query(
+                            WireProtocol::Mysql,
+                            StmtKind::Select,
+                            QueryStatus::Ok,
+                            Duration::from_nanos(n % 700_000_000_000),
+                        );
+                        n = n.wrapping_add(17);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..100 {
+            assert_histogram_monotonic(&metrics.render());
+        }
+        stop.store(true, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_histogram_monotonic(&metrics.render());
+    }
+
+    fn assert_histogram_monotonic(text: &str) {
+        let prefix = "ferrolap_query_duration_seconds_bucket{stmt_kind=\"select\",le=\"";
+        let mut previous = 0u64;
+        let mut saw_inf = false;
+        for line in text.lines() {
+            let Some(rest) = line.strip_prefix(prefix) else {
+                continue;
+            };
+            let (bound, value) = rest.split_once("\"} ").unwrap();
+            let value: u64 = value.parse().unwrap();
+            assert!(value >= previous, "{bound} {value} < {previous}\n{text}");
+            previous = value;
+            if bound == "+Inf" {
+                saw_inf = true;
+                let count_line = format!(
+                    "ferrolap_query_duration_seconds_count{{stmt_kind=\"select\"}} {value}"
+                );
+                assert!(text.lines().any(|line| line == count_line), "{text}");
+            }
+        }
+        assert!(saw_inf, "{text}");
     }
 }
