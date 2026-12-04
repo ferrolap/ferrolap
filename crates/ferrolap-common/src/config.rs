@@ -536,8 +536,10 @@ impl Default for StorageConfig {
 }
 
 /// 配置解析错误只给本地整理过的错误说明与位置（行、列），不回显出错的原文行，
-/// 也不回显配置里的值：误写进配置的凭据或口令（例如 `[storage.s3]` 下的未知键，
-/// 或填错类型的已知键）不应进入日志与 stderr。
+/// 也不回显已知键上填错的值：误写进配置的凭据或口令不应进入日志与 stderr。
+/// 例外是未知键与未知 `backend` 值（如 `backend = "tape"`）：这两类说明原样报出，
+/// 用来定位（M4 Q7 定案第 3 条的报错含所写的 backend 值）。具体替换见
+/// `redact_parse_message`。
 fn parse_error(text: &str, err: &toml::de::Error) -> Error {
     let position = err.span().map(|span| {
         let before = text.get(..span.start).unwrap_or(text);

@@ -694,16 +694,17 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 
 ### 6.5 类型映射
 
-| Ferrolap SQL | Arrow | MySQL 列类型 |
-| --- | --- | --- |
-| BOOLEAN | Boolean | `TINY`（len=1） |
-| TINYINT / SMALLINT / INT / BIGINT | Int8/16/32/64 | `TINY` / `SHORT` / `LONG` / `LONGLONG` |
-| FLOAT / DOUBLE | Float32/64 | `FLOAT` / `DOUBLE` |
-| DECIMAL(p,s)，p≤38 | Decimal128 | `NEWDECIMAL` |
-| DATE / DATETIME | Date32 / Timestamp(µs) | `DATE` / `DATETIME` |
-| CHAR / VARCHAR / STRING | Utf8 | `VAR_STRING`（charset 45）；STRING 按 `BLOB` 长度报告 |
-| VARBINARY | Binary | `BLOB`（charset 63） |
-| JSON | Utf8 | `JSON` |
+| Ferrolap SQL | Arrow | MySQL 列类型 | charset | decimals |
+| --- | --- | --- | --- | --- |
+| BOOLEAN | Boolean | `TINY`（len=1） | 63 | 0 |
+| TINYINT / SMALLINT / INT / BIGINT | Int8/16/32/64 | `TINY` / `SHORT` / `LONG` / `LONGLONG` | 63 | 0 |
+| FLOAT / DOUBLE | Float32/64 | `FLOAT` / `DOUBLE` | 63 | 31 |
+| DECIMAL(p,s)，p≤38 | Decimal128 | `NEWDECIMAL` | 63 | s |
+| DATE | Date32 | `DATE` | 63 | 0 |
+| DATETIME | Timestamp(µs) | `DATETIME` | 63 | 6 |
+| CHAR / VARCHAR / STRING | Utf8 | `VAR_STRING`；STRING 按 `BLOB` 长度报告 | 45 | 0 |
+| VARBINARY | Binary | `BLOB` | 63 | 0 |
+| JSON | Utf8 | `JSON` | 45 | 0 |
 
 不支持 LARGEINT、无符号整数列、Decimal256（已决策）；不支持 ARRAY/MAP/STRUCT。类型码映射放在 `protocol-mysql` 中；PostgreSQL 前端的 OID 映射见[阶段 3 PostgreSQL 协议设计](phase3-postgresql-protocol.md)第 7 节。
 
