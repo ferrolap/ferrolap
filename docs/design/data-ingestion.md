@@ -20,7 +20,7 @@
 | **r6.2** | **2026-11-20 16:57**（随 PR #7 合入 main） | 按架构师决策 A（元数据 r2.6、存储 r3.13）：§4.6.2 值的外层约定由「1 字节格式版本 + protobuf（prost）」改为紧凑 JSON + `format_version` 首字段；`LabelRecord` 为 `{ format_version, txn_id }`；§4.6.3 的 `LoadTxnExt` 与接入自有 `l/*`、`c/stage/` 值同样改用该约定；正文存储引用统一为 r3.13。r6.1 及以前的修订记录保持原样 |
 | **r6.3** | **2026-11-20 17:35** | 按数据接入、代码评审对 PR #7 的复核意见和架构师 M1 待决项结论做文字对齐：`CopyRecord` 的注释移出代码格式；`LoadTxnExt` 的适用类型补上 INSERT；`max_filter_ratio` 由整数千分比改为整数 ppm 并写明取整与比较规则（§4.6.2、§4.6.3、§8.3）；元数据引用改为 r2.7、存储引用改为 r3.14（建表顺序、`DataFileEntry.bucket_scheme_version`、`ScanRequest` 去掉 `snapshot`）。无线格式变更：接入自有 `l/*`、`c/stage/` 值尚未实现，`max_filter_ratio` 由千分比改为 ppm 只是对草案字段的修正，不涉及已冻结的 v1 值（`TableHead` / `TxnRecord` / `LabelRecord`） |
 | **r6.4** | **2026-11-20 19:32** | 按架构师决定：§3、§4、§5.6 同步 label 重复错误、`TxnInfo` 事务查询接口及阶段 1 `prepare` 调用。 |
-| **r6.5** | **2026-12-04 18:10** | 按议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)（架构师已裁定；来源 [#18](https://github.com/ferrolap/ferrolap/issues/18) 第 7 项）回写提交期 `LabelTaken` 的响应形态，实现见 [#128](https://github.com/ferrolap/ferrolap/pull/128)（`556dbf9`）：§3.3、§4.6.1、§5.3 写明提交期不重读事务、响应省略 `ExistingJobStatus`；begin 路径继续按 `existing_state` 填写；错误码 1105 / HY000，不用 1062；§16.5 把该项移入已定。无其他语义变更。 |
+| **r6.5** | **2026-12-04 18:10** | 按议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)（架构师已裁定；来源 [#18](https://github.com/ferrolap/ferrolap/issues/18) 第 7 项）回写提交期 `LabelTaken` 的响应形态，实现见 [#128](https://github.com/ferrolap/ferrolap/pull/128)（`556dbf9`；#128 只实现事务层，HTTP 映射随 M6 实现）：§3.3、§4.6.1、§5.3 写明提交期不重读事务、响应省略 `ExistingJobStatus`；begin 路径继续按 `existing_state` 填写；错误码 1105 / HY000，不用 1062；§16.5 把该项移入已定。无其他语义变更。 |
 
 ---
 
@@ -1196,7 +1196,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | P-11 | MVP 只做列名映射；`columns` 表达式与 `where` 放阶段 1 | 项目经理 2026-11-13 决定 |
 | P-12 | Iceberg 增量导入不进阶段 0/1/2 必达范围，随可选 M9 之后再评估 | 项目经理 2026-11-13 决定 |
 | U1、U2、U3、U7、U9 | 自动 label 为 `ferrolap_` + UUIDv7；未知 header 忽略并警告；过滤率中途超限提前失败；`INSERT ... WITH LABEL` 阶段 1 再加；警告用 `Message` 追加并加 `Warnings` | 项目经理 2026-11-13 决定 |
-| #111（来自 #18 第 7 项） | 提交期 `LabelTaken` 的响应省略 `ExistingJobStatus`（不填 `"UNKNOWN"`，不重读事务）；begin 路径按 `existing_state` 填写；HTTP `Label Already Exists`，MySQL 1105 / HY000，不用 1062 | 架构师裁定；实现 #128 |
+| #111（来自 #18 第 7 项） | 提交期 `LabelTaken` 的响应省略 `ExistingJobStatus`（不填 `"UNKNOWN"`，不重读事务）；begin 路径按 `existing_state` 填写；HTTP `Label Already Exists`，MySQL 1105 / HY000，不用 1062 | 架构师裁定；实现 #128（#128 只实现事务层，HTTP 映射随 M6 实现） |
 | A-11 | `max_concurrent_loads` 在 `[server]`，默认 16；只计同步用户导入；`INSERT ... SELECT` / `FILES()` 同时占查询与导入名额，`VALUES` 只占导入；Routine Load 不计入，另受 `max_concurrent_background_loads`（默认 4）限制；超限 `ResourceExhausted`、不排队 | **架构师 2026-11-13 拍板 / 项目经理转达** |
 | A3、A5、A6、A7、S1 形式 | 调度/准入、表达式、凭证、多表、`CommitExtras` | 架构师 2026-11-13 意见；S1 形式已由存储与架构师确认 |
 | S1–S12（除下述已改定者） | 见 §4.4；存储接口以 **r3.15** 为准 | 存储 r3 起逐次修订，现行 r3.15 |
@@ -1234,7 +1234,7 @@ M1–M7 已全部退结，见 §4.6。实现期若文档个别用名或 `max_bat
 
 原列于本节的 A-10 已随 P-10 退结；A-11 已由架构师 2026-11-13 拍板、经项目经理转达写入（§1.9、§5.5）。
 
-- **已定（r6.5）：提交期 `TxnConflict::LabelTaken` 的 HTTP 响应省略 `ExistingJobStatus`。** 议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)（来源 #18 第 7 项）已由架构师裁定：不重读事务、不填 `"UNKNOWN"`；begin 路径继续按 `existing_state` 填写；错误形态为 HTTP `Label Already Exists`、MySQL 1105 / HY000，不用 1062。已同步 §3.3、§4.6.1、§5.3 与测试计划 M6 专项验收；实现见 #128。原先此处记为「Issue #25」的待办，#25 实为已合并的文档 PR，该项由 #111 跟踪。
+- **已定（r6.5）：提交期 `TxnConflict::LabelTaken` 的 HTTP 响应省略 `ExistingJobStatus`。** 议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)（来源 #18 第 7 项）已由架构师裁定：不重读事务、不填 `"UNKNOWN"`；begin 路径继续按 `existing_state` 填写；错误形态为 HTTP `Label Already Exists`、MySQL 1105 / HY000，不用 1062。已同步 §3.3、§4.6.1、§5.3 与测试计划 M6 专项验收；实现见 #128（#128 只实现事务层，HTTP 映射随 M6 实现）。原先此处记为「Issue #25」的待办，#25 实为已合并的文档 PR，该项由 #111 跟踪。
 
 ### 16.6 其他未定（本文内部；留到实现或与 SQL / 产品对齐时再定）
 

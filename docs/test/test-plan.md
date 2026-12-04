@@ -636,7 +636,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **范围**：`ferrolap-http`（health、metrics、Stream Load）；`FILES()` 表函数；**数据 Compaction**（默认关闭，本里程碑交付；可用 `ADMIN COMPACT TABLE` 与 `POST /api/{db}/{table}/_compact` 手动触发，不受 `enabled` 限制）。
 - **专项验收标准**：
   1. 用户文档中的 curl 示例全部可执行并得到文档所述结果。
-  2. begin 阶段发现 label 重复时返回 `Label Already Exists`，`ExistingJobStatus` 对 PREPARE 为 `RUNNING`、对 VISIBLE 为 `FINISHED`（PREPARED 的文案按接入设计 §5.3 为建议值 `"PREPARED"`，阶段 1 才会出现）。同一 label 并发提交时**恰好一个成功**，数据只出现一次。提交期 `LabelTaken`（议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)，已裁定）：响应 `Status` 为 `Label Already Exists`，**不含** `ExistingJobStatus` 字段（不得出现 `"UNKNOWN"`，也不得为补该字段而重读事务）；经 MySQL 协议为 1105 / HY000，**不是 1062**（接入设计 §4.6.1、§5.3、§16.5；实现 #128）。
+  2. begin 阶段发现 label 重复时返回 `Label Already Exists`，`ExistingJobStatus` 对 PREPARE 为 `RUNNING`、对 VISIBLE 为 `FINISHED`（PREPARED 的文案按接入设计 §5.3 为建议值 `"PREPARED"`，阶段 1 才会出现）。同一 label 并发提交时**恰好一个成功**，数据只出现一次。提交期 `LabelTaken`（议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)，已裁定）：响应 `Status` 为 `Label Already Exists`，**不含** `ExistingJobStatus` 字段（不得出现 `"UNKNOWN"`，也不得为补该字段而重读事务）；经 MySQL 协议为 1105 / HY000，**不是 1062**（接入设计 §4.6.1、§5.3、§16.5；实现 #128；#128 只实现事务层，HTTP 映射随 M6 实现）。
   3. 导入 10GB CSV 时 RSS 不随文件大小线性增长（1GB / 5GB / 10GB 三档峰值 RSS 斜率接近 0），峰值 ≤ 4 GiB（基准方案 §6.1 M6②）。
   4. 可导入 TPC-H 派生 SF10，**行数 100% 一致**。
   5. Stream Load header 子集（`label`、`format`、`column_separator`、`row_delimiter`、`columns`、`skip_header`、`strip_outer_array`、`max_filter_ratio`、`timeout`）**每个 header 至少 3 条用例**（正常 / 边界 / 非法），响应字段与上文所列字段的差异全部归类。
