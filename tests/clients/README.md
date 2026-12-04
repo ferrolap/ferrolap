@@ -45,9 +45,9 @@ tests/clients/idle_connections_rss.sh /tmp/m5-idle-rss 1000
 
 每次使用新的输出目录便于留存。服务仅在回环地址监听，入口在退出时关闭服务的 stdin，触发同步关闭。各次运行生成的口令位于 `server-*/password`（0600），可在查完本次记录后和临时数据目录一起删除。运行目录还保留配置及服务日志。环境需要允许创建 TCP 回环 socket。
 
-- S7 在 `results.tsv` 输出无表头的四列 `pq_id、client、status、detail`，各客户端子目录保留原始驱动日志与 JSONL。进程退出码和协议终包提供互补信息。总体分母为 33，`summary.md` 列出每个门禁 PQ-id 的总体状态和失败客户端。一个 PQ-id 的所有门禁路径均通过才算通过。门禁失败时入口返回非零。Connector/J 26.10.0 只记录对照，HS-06 单列为进程级项，HS-09 与 MC-02 保留实测证据，M7 与 RSS 不进入分母。
-- S8 也由 S7 调用，产物为 `authswitch_9x.md`、`authswitch_9x.tsv`、逐个尝试的驱动日志、抓包及动态加载日志。报告按 `default`、`plugin-dir` 和 CLI 补充对照 `default-auth` 分节。`plugin-dir` 是 §3 的主观察组，CLI 通过 `--plugin-dir` 指定目录，mysqlclient 通过 `LIBMYSQL_PLUGIN_DIR` 指定目录。加载器日志中若无匹配项，表示本次未观察到加载记录。以安装包校验、`ldd`、客户端版本和抓包一起复核，尤其注意客户端可能在服务端认证终包产生前退出。
-- S9 产物 `idle_rss.md` 包含基线、三次采样、门禁值、构建前 Git 工作区状态与机器指纹。采样完成后记录服务端 socket 描述符数，并从独立观察连接记录 `SHOW PROCESSLIST` 的 Sleep 行数。PyMySQL 直接连接被测进程，只完成认证。VmRSS 取三次最大值，按 Linux 的 KiB 换算字节。本地报告按 200 MB = 200,000,000 字节展示，只有 N=1000 才比较。E0 数字不能代替正式机型。入口尝试将文件描述符软上限提到 4096，受硬上限约束。较大的 N 需要先提高上限。
+- S7 在 `results.tsv` 输出无表头的四列 `pq_id、client、status、detail`，各客户端子目录保留原始驱动日志与 JSONL。进程退出码和协议终包提供互补信息。Python / JDBC 回放还会写出 `PROBE_STMT` / `PROBE_REPLAY` 标记：断言按逐条消费结果判定，不能只凭退出码 0。PQ-CM-03 逐结果集核对终包与 `SERVER_MORE_RESULTS_EXISTS`。PQ-CM-01 在 `COM_QUIT` 与对端掉线后用 `SHOW PROCESSLIST` 确认会话已从服务端消失。总体分母为 33，`summary.md` 列出每个门禁 PQ-id 的总体状态和失败客户端。一个 PQ-id 的所有门禁路径均通过才算通过。门禁失败时入口返回非零。Connector/J 26.10.0 只记录对照，HS-06 单列为进程级项，HS-09 与 MC-02 保留实测证据，M7 与 RSS 不进入分母。
+- S8 也由 S7 调用，产物为 `authswitch_9x.md`、`authswitch_9x.tsv`、逐个尝试的驱动日志、抓包及动态加载日志。报告按 `default`、`plugin-dir`、CLI 补充对照 `default-auth` 以及 `authswitch` 分节。`plugin-dir` 是 §3 的主观察组，CLI 通过 `--plugin-dir` 指定目录，mysqlclient 通过 `LIBMYSQL_PLUGIN_DIR` 指定目录。`authswitch` 强制首包为 `caching_sha2_password` 并提供可加载的 `mysql_native_password`，用于寻找「仅靠 AuthSwitch 连上」的成功样本；除 9.x CLI / mysqlclient 外，若环境可用还会试 Connector/J 9.7.0 与 PyMySQL 1.2.4。报告末节按「首包不是 `mysql_native_password`、收到 AuthSwitch、认证 OK、退出码 0」汇总成功样本；若没有样本，则列出已尝试的客户端与结果。加载器日志中若无匹配项，表示本次未观察到加载记录。以安装包校验、`ldd`、客户端版本和抓包一起复核，尤其注意客户端可能在服务端认证终包产生前退出。
+- S9 产物 `idle_rss.md` 包含基线、三次采样、门禁值、构建前 Git 工作区状态与机器指纹。采样完成后记录服务端 socket 描述符数，并从独立观察连接记录 `SHOW PROCESSLIST` 的 Sleep 行数。报告与标准输出同时给出「测量完成」「取证」「满足门槛」三项，只有测量完成且取证成功、并在 N=1000 时 VmRSS 低于 200,000,000 字节才退出 0；取证失败或超过门槛时退出 2，未跑完时退出 1。PyMySQL 直接连接被测进程，只完成认证。VmRSS 取三次最大值，按 Linux 的 KiB 换算字节。本地报告按 200 MB = 200,000,000 字节展示，只有 N=1000 才比较。E0 数字不能代替正式机型。入口尝试将文件描述符软上限提到 4096，受硬上限约束。较大的 N 需要先提高上限。
 
 ## 探测归属
 
@@ -65,3 +65,7 @@ tests/clients/idle_connections_rss.sh /tmp/m5-idle-rss 1000
 | CM-06 | PyMySQL `unsupported` 使用内部 API 发原始命令，抓包读取 SQLSTATE 并检验 CLOSE 无响应 |
 
 CLI 无独立 PING 命令，冒烟使用 `SELECT 1` 探活，PyMySQL 补查原始 COM_PING。JSONL 记录每个连接、命令编号、逐字 SQL、列定义、认证插件和终包。每个结果集最多记录前 128 行，足够覆盖本清单的小结果集。抓包省略认证应答负载。
+
+## AuthSwitch 成功样本（#122）
+
+`authswitch_9x.md` 的 `authswitch` 组在本机零成本环境下得到 4 条「首包 `caching_sha2_password`、收到 `AuthSwitchRequest(mysql_native_password)`、认证 OK、退出码 0」的样本：CLI 9.7.4.1、mysqlclient 2.3.2（链 9.7.4.1）、Connector/J 9.7.0、PyMySQL 1.2.4。前提是客户端能加载 `mysql_native_password` 插件：CLI 与 mysqlclient 指定 `--plugin-dir` / `LIBMYSQL_PLUGIN_DIR`；Connector/J 与 PyMySQL 内置该插件。PyMySQL 通过库内 `_DEFAULT_AUTH_PLUGIN`（测试钩子）强制首包，Connector/J 通过 `defaultAuthenticationPlugin`，mysqlclient 通过 `auth_plugin`。`default` 组（未提供插件目录）仍报 2059，属客户端缺插件，不是服务端缺陷。
