@@ -32,7 +32,7 @@ jdbc:mysql://127.0.0.1:PORT/DATABASE?sslMode=DISABLED&readOnlyPropagatesToServer
 
 ## PyMySQL 与 autocommit
 
-PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已通过。默认连接时，服务端问候包和认证 OK 包的状态位均为 `0x0000`。驱动据此判断服务端已关闭 autocommit，未发送初始化用的 `SET AUTOCOMMIT = 0`，但 `SELECT @@autocommit` 实际读到 1。确认会话变量时可执行 `SELECT @@autocommit`。事务语句的行为见下表。[issue #120](https://github.com/ferrolap/ferrolap/issues/120)
+PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已通过。问候包与认证 OK 包均携带 `SERVER_STATUS_AUTOCOMMIT`。#125 之前的测量中，这两包状态位为 `0x0000`，驱动据此判断服务端已关闭 autocommit，未发送初始化用的 `SET AUTOCOMMIT = 0`，而 `SELECT @@autocommit` 读到 1；该结论依赖当时的 `0x0000`，状态位修复后不再成立。确认会话变量时可执行 `SELECT @@autocommit`。事务语句的行为见下表。[issue #120](https://github.com/ferrolap/ferrolap/issues/120)
 
 其他 PyMySQL 版本、启用 TLS 的连接和服务端预处理的正常执行，本轮未测。测试版本与结果见 [M5 验收记录](../test/m5-acceptance.md)。
 
