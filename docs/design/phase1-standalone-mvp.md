@@ -694,18 +694,19 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 
 ### 6.5 类型映射
 
-| Ferrolap SQL | Arrow | MySQL 列类型 |
-| --- | --- | --- |
-| BOOLEAN | Boolean | `TINY`（len=1） |
-| TINYINT / SMALLINT / INT / BIGINT | Int8/16/32/64 | `TINY` / `SHORT` / `LONG` / `LONGLONG` |
-| FLOAT / DOUBLE | Float32/64 | `FLOAT` / `DOUBLE` |
-| DECIMAL(p,s)，p≤38 | Decimal128 | `NEWDECIMAL` |
-| DATE / DATETIME | Date32 / Timestamp(µs) | `DATE` / `DATETIME` |
-| CHAR / VARCHAR / STRING | Utf8 | `VAR_STRING`（charset 45）；STRING 按 `BLOB` 长度报告 |
-| VARBINARY | Binary | `BLOB`（charset 63） |
-| JSON | Utf8 | `JSON` |
+| Ferrolap SQL | Arrow | MySQL 列类型 | charset | decimals |
+| --- | --- | --- | --- | --- |
+| BOOLEAN | Boolean | `TINY`（len=1） | 63 | 0 |
+| TINYINT / SMALLINT / INT / BIGINT | Int8/16/32/64 | `TINY` / `SHORT` / `LONG` / `LONGLONG` | 63 | 0 |
+| FLOAT / DOUBLE | Float32/64 | `FLOAT` / `DOUBLE` | 63 | 31 |
+| DECIMAL(p,s)，p≤38 | Decimal128 | `NEWDECIMAL` | 63 | s |
+| DATE | Date32 | `DATE` | 63 | 0 |
+| DATETIME | Timestamp(µs) | `DATETIME` | 63 | 6 |
+| CHAR / VARCHAR / STRING | Utf8 | `VAR_STRING`；STRING 按 `BLOB` 长度报告 | 45 | 0 |
+| VARBINARY | Binary | `BLOB` | 63 | 0 |
+| JSON | Utf8 | `JSON` | 45 | 0 |
 
-不支持 LARGEINT、无符号整数列、Decimal256（已决策）；不支持 ARRAY/MAP/STRUCT。类型码映射放在 `protocol-mysql` 中；PG 实现将来另写一份 OID 映射。
+不支持 LARGEINT、无符号整数列、Decimal256（已决策）；不支持 ARRAY/MAP/STRUCT。类型码映射放在 `protocol-mysql` 中；PostgreSQL 前端的 OID 映射见[阶段 3 PostgreSQL 协议设计](phase3-postgresql-protocol.md)第 7 节。
 
 结果列须传 `LogicalType`。放在 `QueryOutput::Rows` 的 Arrow schema 字段元数据里（约定稳定键，例如 `ferrolap.logical_type`），不要另搞一套结果 API。查询 / 会话在生成结果 schema 时写入。前端调用已有的 `column_for_field_as`。不传时 Utf8 仍报 STRING（#50 现状），这不能作为 M5 类型映射的最终行为；JSON / `CHAR(n)` / `VARCHAR(n)` 必须在 M5 类型表验收前传到编码器。
 

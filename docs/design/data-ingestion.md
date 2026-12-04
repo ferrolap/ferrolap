@@ -1,7 +1,7 @@
 # Ferrolap 数据导入模块详细设计
 
-> **状态**：草案 r6.4（Draft），供项目经理、架构师、存储引擎工程师、元数据工程师评审
-> **日期**：2026-11-13（Asia/Shanghai，UTC+8）；r6.4 于 2026-11-20 修订
+> **状态**：草案 r6.5（Draft），供项目经理、架构师、存储引擎工程师、元数据工程师评审
+> **日期**：2026-11-13（Asia/Shanghai，UTC+8）；r6.5 于 2026-12-04 修订
 > **作者角色**：数据接入工程师
 > **许可证**：Apache-2.0
 
@@ -20,6 +20,7 @@
 | **r6.2** | **2026-11-20 16:57**（随 PR #7 合入 main） | 按架构师决策 A（元数据 r2.6、存储 r3.13）：§4.6.2 值的外层约定由「1 字节格式版本 + protobuf（prost）」改为紧凑 JSON + `format_version` 首字段；`LabelRecord` 为 `{ format_version, txn_id }`；§4.6.3 的 `LoadTxnExt` 与接入自有 `l/*`、`c/stage/` 值同样改用该约定；正文存储引用统一为 r3.13。r6.1 及以前的修订记录保持原样 |
 | **r6.3** | **2026-11-20 17:35** | 按数据接入、代码评审对 PR #7 的复核意见和架构师 M1 待决项结论做文字对齐：`CopyRecord` 的注释移出代码格式；`LoadTxnExt` 的适用类型补上 INSERT；`max_filter_ratio` 由整数千分比改为整数 ppm 并写明取整与比较规则（§4.6.2、§4.6.3、§8.3）；元数据引用改为 r2.7、存储引用改为 r3.14（建表顺序、`DataFileEntry.bucket_scheme_version`、`ScanRequest` 去掉 `snapshot`）。无线格式变更：接入自有 `l/*`、`c/stage/` 值尚未实现，`max_filter_ratio` 由千分比改为 ppm 只是对草案字段的修正，不涉及已冻结的 v1 值（`TableHead` / `TxnRecord` / `LabelRecord`） |
 | **r6.4** | **2026-11-20 19:32** | 按架构师决定：§3、§4、§5.6 同步 label 重复错误、`TxnInfo` 事务查询接口及阶段 1 `prepare` 调用。 |
+| **r6.5** | **2026-12-04 18:10** | 按议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)（架构师已裁定；来源 [#18](https://github.com/ferrolap/ferrolap/issues/18) 第 7 项）回写提交期 `LabelTaken` 的响应形态，实现见 [#128](https://github.com/ferrolap/ferrolap/pull/128)（`556dbf9`；#128 只实现事务层，HTTP 映射随 M6 实现）：§3.3、§4.6.1、§5.3 写明提交期不重读事务、响应省略 `ExistingJobStatus`；begin 路径继续按 `existing_state` 填写；错误码 1105 / HY000，不用 1062；§16.5 把该项移入已定。无其他语义变更。 |
 
 ---
 
@@ -49,7 +50,7 @@
 | 架构决策文档第 7 节 | `COPY INTO` / Stage “放在阶段 0 之后” | **“放在阶段 2”**；路线图阶段 2 加入 `COPY INTO` / Stage | 与项目经理决定 1 一致；r0 §1.2 的“PR 描述与正文不一致”已消解 |
 | 架构决策文档“需要 Wei 决策的事项” | 标题 | 改为 **“已定决策”**，决策 4 写明 Wei 2026-11-13 确认的范围 | 出处名称更新 |
 | 架构决策文档依赖表 | parquet 58.x、arrow-flight 58.x | Ferrolap 用 **parquet 59.x**（MVP 钉 59.3.2）、arrow-flight 59.x `flight-sql` | §7 arrow-csv/arrow-json 随 arrow 59.x |
-| `NOTICE` | 4 行（含一句设计参考说明，尚未包含第三方代码） | 2 行（该句移到 `README.md`） | §12.2：引入 librdkafka 时需在 `NOTICE` / 第三方清单补声明 |
+| `NOTICE` | 当时 4 行（含一句设计参考说明，尚未包含第三方代码） | 当时该句已移到 `README.md`，正文只保留项目声明（这是 `4a2d2bb` 当时的内容，不代表此后 NOTICE 的行数） | §12.2：引入 librdkafka 等第三方代码时，须在 `NOTICE` / 第三方清单补声明 |
 | `README.md`、`docs/README.md`、`LICENSE` | — | 仅 README 一句措辞；其余无差异 | 无 |
 
 ### 0.3 约定
@@ -310,7 +311,7 @@ label 作用域：按数据库唯一【建议】。保留期“3 天”【已定
 | label 存在且对应事务为 PREPARE | begin 拒绝 | `Label Already Exists`，`ExistingJobStatus = "RUNNING"` |
 | label 存在且对应事务为 PREPARED（阶段 1） | begin 拒绝 | `Label Already Exists`，`ExistingJobStatus` 的文案【建议】为 `"PREPARED"` |
 | label 存在且对应事务为 VISIBLE | begin 拒绝 | `Label Already Exists`，`ExistingJobStatus = "FINISHED"` |
-| 提交时 label 条件失败 | 先调用 `classify_conflict(&h, &key, actual.as_ref())`，按 §4.6.1 处理 | 重放成功、`Label Already Exists` 或 `Fail` |
+| 提交时 label 条件失败 | 先调用 `classify_conflict(&h, &key, actual.as_ref())`，按 §4.6.1 处理。`LabelTaken` 不重读事务 | 重放成功、`Label Already Exists`（**省略** `ExistingJobStatus`，#111）或 `Fail` |
 | 未指定 label | 自动生成，格式为 **`ferrolap_` + UUIDv7**（U1，**【已定·项目经理 2026-11-13 决定】**）；同样预占并写入 `labels`，便于 `SHOW LOAD` | `Label` 返回生成值 |
 
 - **响应丢失后重试**：提交批次已生效但响应没送达时，客户端用同一 label 重试，begin 发现该 label 已指向 VISIBLE 事务，得到 `Label Already Exists` + `FINISHED`，从而知道已导入。前提是 label 与表头在同一个提交批次中把 txn 改为 VISIBLE。
@@ -624,10 +625,10 @@ write_batch([
 | --- | --- |
 | `AlreadyVisible` | 返回重放成功，跳过 abort 和 `on_committed` |
 | `Aborted` | 调用 `abort`，返回 `Fail` |
-| `LabelTaken` | 调用 `abort`，返回 `Label Already Exists`，`ExistingJobStatus` 待定（§5.3、§16.5） |
+| `LabelTaken` | 调用 `abort`，返回 `Label Already Exists`；响应**省略** `ExistingJobStatus`（【已定】#111，见 §5.3） |
 | `Unclassified` | 调用 `abort`，返回 `Fail` |
 
-begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`。提交期的 `TxnConflict::LabelTaken` 不携带状态。是否重读 label 指向的事务来填 `ExistingJobStatus`，或将该字段设为非必填，由架构师和接入共同决定（§16.5 的 issue 待办）。
+begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`，响应据此填写 `ExistingJobStatus`。提交期的 `TxnConflict::LabelTaken` 不携带状态，**【已定·架构师裁定，议题 #111】**：不重读 label 指向的事务，响应省略 `ExistingJobStatus`，不填 `"UNKNOWN"`。`classify_conflict` 只靠观察到的 label 值判定 `LabelTaken`，不读事务。错误形态为 HTTP `Label Already Exists`；经 MySQL 协议为 1105 / HY000，**不使用 1062**（1062 / 23000 只用于阶段 1 的 Unique / PK 键冲突）。该分类与 begin 预占已在 main 落地（#128：`TxnConflict::LabelTaken` 文档注释、`classify_conflict`、begin 的 `Error::label_already_exists`）；Stream Load 的 HTTP 响应映射随 M6 的 HTTP 路径实现，M6 验收见测试计划 M6 专项第 2 条。
 
 其他附加条件失败和提交错误也调用 `abort` 并返回 `Fail`。按 S8，服务端不重试提交；客户端可用同一 label 重新 begin，仍受 §3.3 的预占规则约束。coordinator 仅在新提交成功后调用 `on_committed`。
 
@@ -748,9 +749,9 @@ LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `
 
 MVP §7.2 已定字段：`TxnId`、`Label`、`Status`、`Message`、`NumberTotalRows`、`NumberLoadedRows`、`NumberFilteredRows`、`LoadBytes`、`LoadTimeMs`【已定】。
 
-begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`，HTTP `Label Already Exists` 响应据此填写 `ExistingJobStatus`。PREPARE 对应 `"RUNNING"`，VISIBLE 对应 `"FINISHED"`。阶段 1 的 PREPARED 文案【建议】为 `"PREPARED"`（§3.3）。
+begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`，HTTP `Label Already Exists` 响应据此填写 `ExistingJobStatus`。PREPARE 对应 `"RUNNING"`，VISIBLE 对应 `"FINISHED"`。阶段 1 的 PREPARED 文案【建议】为 `"PREPARED"`（§3.3；#111 未单独规定，与 `TxnState` 的显示名一致）。
 
-提交期的 `TxnConflict::LabelTaken` 不携带状态。是否重读 label 指向的事务来填 `ExistingJobStatus`，或将该字段设为非必填，由架构师和接入共同决定（§4.6.1、§16.5 的 issue 待办）。
+提交期的 `TxnConflict::LabelTaken` 不携带状态，**【已定·架构师裁定，议题 #111】**：响应的 `Status` 为 `Label Already Exists`，**省略** `ExistingJobStatus` 字段；不填 `"UNKNOWN"`，也不为补这个字段而重读事务（§4.6.1）。因此 `ExistingJobStatus` 只在 begin 路径的 `Label Already Exists` 响应中出现，客户端不能假定该字段必有。该响应经 MySQL 协议为 1105 / HY000，不使用 1062。
 
 【建议】补充字段：`NumberUnselectedRows`（MVP 恒为 0）、`BeginTxnTimeMs`、`ReadDataTimeMs`、`WriteDataTimeMs`、`CommitAndPublishTimeMs`、`ErrorURL`（有错误行时，§8.5）、`TwoPhaseCommit`（MVP 恒为 `"false"`）。
 
@@ -1109,7 +1110,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 
 ### 12.2 与本项目约束的对照
 
-- **许可证**：三者均为宽松许可证，在 MVP §4.4 `deny.toml` 允许列表内。rdkafka 静态链接 librdkafka 时，二进制分发需在 `NOTICE`（main 上现为 2 行）/ 第三方许可证清单中加入 librdkafka 的 BSD-2-Clause 声明及其内置第三方组件声明（librdkafka `LICENSES.txt`）【待发布时核对】。本文不构成法律意见。
+- **许可证**：三者均为宽松许可证，在 MVP §4.4 `deny.toml` 允许列表内。rdkafka 静态链接 librdkafka 时，二进制分发需在根目录 `NOTICE` 和/或第三方许可证清单中加入 librdkafka 的 BSD-2-Clause 声明及其内置第三方组件声明（librdkafka `LICENSES.txt`）【待发布时核对】。本文不构成法律意见。
 - **exactly-once 所需能力**（§11.2）：按 Kafka 分区从指定 offset 拉取、查询最早/最新 offset、`read_committed` 且正确过滤已中止事务、SASL/TLS。不需要消费组 rebalance 和事务性生产者。
 - **纯 Rust 偏好**：MVP 选 redb 的理由之一是“纯 Rust，不需要 C++ 工具链”；rdkafka 默认构建需要 C 工具链。
 
@@ -1195,6 +1196,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | P-11 | MVP 只做列名映射；`columns` 表达式与 `where` 放阶段 1 | 项目经理 2026-11-13 决定 |
 | P-12 | Iceberg 增量导入不进阶段 0/1/2 必达范围，随可选 M9 之后再评估 | 项目经理 2026-11-13 决定 |
 | U1、U2、U3、U7、U9 | 自动 label 为 `ferrolap_` + UUIDv7；未知 header 忽略并警告；过滤率中途超限提前失败；`INSERT ... WITH LABEL` 阶段 1 再加；警告用 `Message` 追加并加 `Warnings` | 项目经理 2026-11-13 决定 |
+| #111（来自 #18 第 7 项） | 提交期 `LabelTaken` 的响应省略 `ExistingJobStatus`（不填 `"UNKNOWN"`，不重读事务）；begin 路径按 `existing_state` 填写；HTTP `Label Already Exists`，MySQL 1105 / HY000，不用 1062 | 架构师裁定；实现 #128（#128 只实现事务层，HTTP 映射随 M6 实现） |
 | A-11 | `max_concurrent_loads` 在 `[server]`，默认 16；只计同步用户导入；`INSERT ... SELECT` / `FILES()` 同时占查询与导入名额，`VALUES` 只占导入；Routine Load 不计入，另受 `max_concurrent_background_loads`（默认 4）限制；超限 `ResourceExhausted`、不排队 | **架构师 2026-11-13 拍板 / 项目经理转达** |
 | A3、A5、A6、A7、S1 形式 | 调度/准入、表达式、凭证、多表、`CommitExtras` | 架构师 2026-11-13 意见；S1 形式已由存储与架构师确认 |
 | S1–S12（除下述已改定者） | 见 §4.4；存储接口以 **r3.15** 为准 | 存储 r3 起逐次修订，现行 r3.15 |
@@ -1232,7 +1234,7 @@ M1–M7 已全部退结，见 §4.6。实现期若文档个别用名或 `max_bat
 
 原列于本节的 A-10 已随 P-10 退结；A-11 已由架构师 2026-11-13 拍板、经项目经理转达写入（§1.9、§5.5）。
 
-- **Issue #25 剩余待办（架构师、接入）** 确定提交期 `TxnConflict::LabelTaken` 的 HTTP `ExistingJobStatus` 契约。两种待评估方案是重读 label 指向的事务以取得状态，或允许该响应省略字段。决定后同步 §4.6.1、§5.3 和测试计划的 M6 验收。
+- **已定（r6.5）：提交期 `TxnConflict::LabelTaken` 的 HTTP 响应省略 `ExistingJobStatus`。** 议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)（来源 #18 第 7 项）已由架构师裁定：不重读事务、不填 `"UNKNOWN"`；begin 路径继续按 `existing_state` 填写；错误形态为 HTTP `Label Already Exists`、MySQL 1105 / HY000，不用 1062。已同步 §3.3、§4.6.1、§5.3 与测试计划 M6 专项验收；实现见 #128（#128 只实现事务层，HTTP 映射随 M6 实现）。原先此处记为「Issue #25」的待办，#25 实为已合并的文档 PR，该项由 #111 跟踪。
 
 ### 16.6 其他未定（本文内部；留到实现或与 SQL / 产品对齐时再定）
 

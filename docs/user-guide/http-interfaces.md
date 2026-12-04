@@ -12,9 +12,9 @@ last_updated: 2026-12-04
 
 # 与导入相关的 HTTP 入口
 
-本文面向阶段 0，软件尚未发布。只列出用户在导入与 Compaction 场景中会用到的 HTTP 路径，以及带配置启动 `ferrolapd` 之后的真实行为。不枚举内部实现细节。
+本文面向阶段 0，软件尚未发布。只列出用户在导入与 Compaction 场景中会用到的 HTTP 路径，以及 `ferrolapd --config` 启动之后的真实行为。不枚举内部实现细节。
 
-`ferrolapd --config` 会按配置监听 HTTP。`http.enabled` 默认为 true，`http.port` 默认为 8030，两项都已进入 `HttpConfig`，启动时生效。`http.enabled = false` 时不绑定 HTTP；MySQL 仍按 `mysql.enabled`（默认 true）在 `mysql.port`（默认 9030）监听，进程保持运行，并在 SIGTERM / SIGINT 之后关闭。
+`ferrolapd --config` 会监听 HTTP。`http.enabled` 默认为 true，`http.port` 默认为 8030，两项都已进入 `HttpConfig`，启动时生效。`http.enabled = false` 时不绑定 HTTP；MySQL 仍按 `mysql.enabled`（默认 true）在 `mysql.port`（默认 9030）监听，进程保持运行，并在 SIGTERM / SIGINT 之后关闭。
 
 ## 存活检查：`GET /api/health`
 
@@ -49,10 +49,10 @@ Prometheus 文本。刮取不为了填指标去加载 Snapshot。没有 `process
 | `ferrolap_snapshot_cache_hits` / `_misses` / `_entries` / `_capacity` | 快照缓存 |
 | `ferrolap_parquet_metadata_cache_key_lookup_hits` / `_key_lookup_misses` / `_entries` / `_used_bytes` / `_capacity_bytes` | Parquet 元数据缓存 |
 | `ferrolap_staging_gc_scanned_total` / `_deleted_total` / `_retained_total` / `_failed_total` / `_rounds_skipped_total` / `_last_run_timestamp_seconds` | 暂存回收 |
-| `ferrolap_table_files` / `ferrolap_table_manifests` | 各表当前文件数与 Manifest 数 |
+| `ferrolap_table_files` / `ferrolap_table_manifests` | 各表当前文件数与 Manifest 数（表头运维 gauge） |
 | `ferrolap_gc_retained_snapshots` / `_live_manifests` / `_live_files` / `_orphan_files` / `_orphan_bytes` / `_last_success_timestamp_seconds` / `_delete_failures_total` | 按表的 Snapshot 保留与孤儿回收 |
 
-按表系列的标签目前是 `table_id`。
+标签目前仅为 `table_id`（适用于按表系列）。
 
 已经接线、会随连接和语句变化的系列：
 
@@ -61,12 +61,12 @@ Prometheus 文本。刮取不为了填指标去加载 Snapshot。没有 `process
 | `ferrolap_connections{protocol}` | 当前连接数。`protocol` 为 `mysql` 或 `http`，按 TCP 连接计，不是按请求计 |
 | `ferrolap_connections_accepted_total{protocol}` | 已接受的连接 |
 | `ferrolap_connections_rejected_total{protocol,reason}` | 拒绝的连接。`reason` 为 `access_denied`、`limit`、`closing`、`invalid` |
-| `ferrolap_queries_total{protocol,stmt_kind,status}` | 已结束的语句。`stmt_kind` 为 `select`、`insert`、`ddl`、`other`；`status` 为 `ok`、`error`、`cancelled`、`timeout` |
+| `ferrolap_queries_total{protocol,stmt_kind,status}` | 已记录的语句。`stmt_kind` 为 `select`、`insert`、`ddl`、`other`；`status` 为 `ok`、`error`、`cancelled`、`timeout` |
 | `ferrolap_query_duration_seconds` | 语句耗时直方图，标签 `stmt_kind`。桶上界为 0.005、0.01、0.025、0.05、0.1、0.25、0.5、1、2.5、5、10、30、60、120、300、600 秒，以及 `+Inf` |
 
-QPS 用 `rate(ferrolap_queries_total[...])` 计算，没有单独的 QPS gauge。当前语句计数来自 MySQL 会话，`protocol="http"` 的查询计数保持 0。
+QPS 用 `rate(ferrolap_queries_total[...])` 计算，没有单独的 QPS gauge。已记录的语句在引擎交回结果流时计入。当前这条路径的 `protocol` 为 `mysql`，`protocol="http"` 的查询计数保持 0。
 
-导入系列会输出。SQL `INSERT` 计入 `ferrolap_load_requests_total{job_kind="insert",status}`。`job_kind` 还有 `stream_load` 和 `files`，以及行数、字节、阶段耗时、`ferrolap_load_in_flight`、`ferrolap_load_timeout_clamped_total`。除 `INSERT` 的请求计数外，这些导入计数当前保持 0：HTTP Stream Load 与 `FILES()` 还没有接到这条路径上。
+导入系列会输出。SQL `INSERT` 计入 `ferrolap_load_requests_total{job_kind="insert",status}`。`job_kind` 还有 `stream_load` 和 `files`，以及行数、字节、阶段耗时、`ferrolap_load_in_flight`、`ferrolap_load_timeout_clamped_total`。除 `INSERT` 的请求计数外，这些导入计数当前保持 0。
 
 Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrolap_compaction_in_flight{kind}` 会输出。`kind` 为 `data` 或 `manifest_merge`。当前没有任务去增加它们，数值保持 0。
 
@@ -88,7 +88,7 @@ GET /api/_load_error_log?file=<txn_id>
 
 ## 手动 Compaction：`POST /api/{db}/{table}/_compact`
 
-**尚未提供。** 计划与 SQL `ADMIN COMPACT TABLE` 等价，鉴权同 Stream Load，不受 `[storage.compaction] enabled` 开关限制。同一表已有 Compaction 在运行时不重复启动；立即返回 JSON（`Status`、`TxnId`、`Message`），不等待完成。说明见 [数据 Compaction](./compaction.md)。指标里的 Compaction 系列目前只是占位，见上文。
+**尚未提供。** 计划与 SQL `ADMIN COMPACT TABLE` 等价，鉴权同 Stream Load，不受 `[storage.compaction] enabled` 开关限制。同一表已有 Compaction 在运行时不重复启动；立即返回 JSON（`Status`、`TxnId`、`Message`），不等待完成。说明见 [数据 Compaction](./compaction.md)。
 
 ## 本里程碑不提供的 HTTP 路径
 

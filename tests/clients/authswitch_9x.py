@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -64,22 +65,37 @@ def run_authswitch(out, port, password, clients):
                       "mysqlclient 使用 `LIBMYSQL_PLUGIN_DIR`。客户端使用各自的默认认证插件。",
         "default-auth": "CLI 补充对照。指定插件目录并通过 "
                         "`--default-auth=mysql_native_password` 配置首包插件。",
+        "authswitch": "强制首包为 `caching_sha2_password`，同时提供可加载的 "
+                      "`mysql_native_password` 插件，检验能否仅靠 AuthSwitch 连通。"
+                      "CLI 使用 `--plugin-dir` 与 `--default-auth=caching_sha2_password`；"
+                      "mysqlclient 使用 `LIBMYSQL_PLUGIN_DIR` 与 `auth_plugin`；"
+                      "PyMySQL 使用库内 `_DEFAULT_AUTH_PLUGIN` 测试钩子；"
+                      "Connector/J 设置 `defaultAuthenticationPlugin`。",
     }
     rows = []
+    samples = []
+    attempts = []
     for mode, description in modes.items():
         sections.append(f"## {mode}\n\n{description}\n")
-        for client in clients:
+        cohort = list(clients)
+        if mode == "authswitch":
+            cohort.extend(extra_authswitch_clients())
+        for client in cohort:
             if mode == "default-auth" and client.kind != "cli":
                 continue
             flags = ()
             # 清理继承值，避免默认组意外用到宿主环境的插件目录。
-            overrides = {"LIBMYSQL_PLUGIN_DIR": None}
+            overrides = {"LIBMYSQL_PLUGIN_DIR": None, "PROBE_AUTH_PLUGIN": None}
+            if mode == "authswitch":
+                overrides["PROBE_AUTH_PLUGIN"] = "caching_sha2_password"
             if mode != "default":
                 if client.kind == "cli":
                     flags = (f"--plugin-dir={plugin_dir}",)
                     if mode == "default-auth":
                         flags += ("--default-auth=mysql_native_password",)
-                else:
+                    elif mode == "authswitch":
+                        flags += ("--default-auth=caching_sha2_password",)
+                elif client.kind == "mysqlclient":
                     overrides["LIBMYSQL_PLUGIN_DIR"] = str(plugin_dir)
             sections.append(f"### {client.name}\n")
             terminals = {}
@@ -132,6 +148,13 @@ def run_authswitch(out, port, password, clients):
                              f"{mode}/{label} rc={rc} AuthSwitch={switch} 终包={wire_result} "
                              f"线上={wire_error} 客户端={errno} / {state} 插件加载={load_status}，"
                              f"见 {log.name} 和 {capture.name}"))
+                if label == "correct":
+                    first = login or "—"
+                    switched = login not in (None, "mysql_native_password") and switches == ["mysql_native_password"]
+                    ok = terminal.get("event") == "ok" and rc == 0
+                    attempts.append((mode, client.name, first, switch, wire_result, rc, switched and ok))
+                    if switched and ok:
+                        samples.append((mode, client.name, first, log.name, capture.name))
                 if label == "correct" and mode == "default" and client.kind == "mysqlclient":
                     init = [item["sql"] or item["name"] for item in events
                             if item["event"] == "command" and item["name"] != "COM_QUIT"]
@@ -145,9 +168,37 @@ def run_authswitch(out, port, password, clients):
                 sections.append("错误密码与未知用户的认证终包均为 1045 / 28000 = "
                                 f"{all((e['errno'], e['sqlstate']) == (1045, '28000') for e in errors)}。"
                                 f"归一化报错一致 = {normalized[0] == normalized[1]}。\n")
-    (out / "authswitch_9x.md").write_text("\n".join(overview + [""] + sections), encoding="utf-8")
+    summary = ["## 仅靠 AuthSwitch 的成功样本\n",
+               "判定标准：正确口令下，首包插件不是 `mysql_native_password`，"
+               "抓到 `AuthSwitchRequest(mysql_native_password)`，认证终包为 OK 且退出码为 0。\n"]
+    if samples:
+        summary.append(f"共 {len(samples)} 条成功样本：\n")
+        for mode, name, first, log_name, capture_name in samples:
+            summary.append(f"- `{mode}` / `{name}`，首包 `{first}`，见 `{log_name}` 与 `{capture_name}`。\n")
+    else:
+        summary.append("本次未获得成功样本。已尝试的正确口令组合与结果：\n")
+        for mode, name, first, switch, result, rc, _ok in attempts:
+            summary.append(f"- `{mode}` / `{name}`：首包 `{first}`，AuthSwitch `{switch}`，"
+                           f"终包 {result}，退出码 {rc}。\n")
+    (out / "authswitch_9x.md").write_text("\n".join(overview + [""] + sections + summary),
+                                          encoding="utf-8")
     tsv(out / "authswitch_9x.tsv", rows)
     return rows
+
+
+def extra_authswitch_clients():
+    extras = []
+    java_home, jar_dir, py84 = (os.environ.get("JAVA_HOME"), os.environ.get("CONNECTOR_J_DIR"),
+                                os.environ.get("PY84"))
+    if java_home and jar_dir:
+        java = Path(java_home) / "bin/java"
+        jar = Path(jar_dir) / "mysql-connector-j-9.7.0.jar"
+        if java.is_file() and jar.is_file():
+            extras.append(Client("jdbc-9.7.0", "jdbc", str(java.resolve()),
+                                 str(jar.resolve())))
+    if py84 and Path(py84).is_file():
+        extras.append(Client("pymysql-1.2.4", "pymysql", py84))
+    return extras
 
 
 def clients_9x():

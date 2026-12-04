@@ -1412,6 +1412,87 @@ mod tests {
         assert_eq!(receive(client).await[0], 0);
     }
 
+    #[test]
+    fn 列定义交给fork的charset不为零() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use ferrolap_types::{LogicalType, field_with_logical_type};
+
+        use crate::resultset::{BINARY_FLAG, UNSIGNED_FLAG};
+
+        // fork 把 charset 0 改写成 45 或 63，与 §6.5 相同，线上包分不出全传 0。
+        // 这里核对交给 Column 的值：charset 必须已经非 0，长度也按映射传递
+        // （NULL 的逻辑长度仍是 0，由 fork 在线上改写成 1024）。
+        let schema = Schema::new(vec![
+            field_with_logical_type("j", &LogicalType::Json, true),
+            field_with_logical_type("c", &LogicalType::Char { chars: 4 }, true),
+            field_with_logical_type("s", &LogicalType::String, true),
+            field_with_logical_type("v", &LogicalType::Varchar { chars: 16 }, true),
+            field_with_logical_type("b", &LogicalType::Varbinary, true),
+            field_with_logical_type("flag", &LogicalType::Boolean, true),
+            field_with_logical_type("tiny", &LogicalType::TinyInt, true),
+            field_with_logical_type("big", &LogicalType::BigInt, true),
+            field_with_logical_type("dt", &LogicalType::Date, true),
+            field_with_logical_type("stamp", &LogicalType::Datetime, true),
+            field_with_logical_type("f", &LogicalType::Float32, true),
+            field_with_logical_type("d", &LogicalType::Float64, true),
+            field_with_logical_type(
+                "n",
+                &LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                true,
+            ),
+            field_with_logical_type("id", &LogicalType::Int, true),
+            Field::new("u8", DataType::UInt8, true),
+            Field::new("u16", DataType::UInt16, true),
+            Field::new("u32", DataType::UInt32, true),
+            Field::new("u64", DataType::UInt64, true),
+            Field::new("nil", DataType::Null, true),
+        ]);
+        let columns = opensrv_columns(&schema, "").unwrap();
+        let summary: Vec<_> = columns
+            .iter()
+            .map(|column| {
+                (
+                    column.column.as_str(),
+                    column.coltype as u8,
+                    column.charset,
+                    column.collen,
+                    column.decimals,
+                    column.colflags.bits(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("j", 245, 45, 65_535, 0, 0),
+                ("c", 253, 45, 16, 0, 0),
+                ("s", 253, 45, 65_535, 0, 0),
+                ("v", 253, 45, 64, 0, 0),
+                ("b", 252, 63, 65_535, 0, BINARY_FLAG),
+                ("flag", 1, 63, 1, 0, 0),
+                ("tiny", 1, 63, 4, 0, 0),
+                ("big", 8, 63, 20, 0, 0),
+                ("dt", 10, 63, 10, 0, 0),
+                ("stamp", 12, 63, 26, 6, 0),
+                ("f", 4, 63, 12, 31, 0),
+                ("d", 5, 63, 22, 31, 0),
+                ("n", 246, 63, 10, 2, 0),
+                ("id", 3, 63, 11, 0, 0),
+                ("u8", 1, 63, 3, 0, UNSIGNED_FLAG),
+                ("u16", 2, 63, 5, 0, UNSIGNED_FLAG),
+                ("u32", 3, 63, 10, 0, UNSIGNED_FLAG),
+                ("u64", 8, 63, 20, 0, UNSIGNED_FLAG),
+                ("nil", 6, 63, 0, 0, 0),
+            ]
+        );
+        for column in &columns {
+            assert_ne!(column.charset, 0, "{}", column.column);
+        }
+    }
+
     #[tokio::test]
     async fn 双工流区分握手选库失败与命令选库失败() {
         tokio::time::timeout(Duration::from_secs(5), async {
