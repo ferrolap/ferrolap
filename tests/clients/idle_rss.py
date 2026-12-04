@@ -79,7 +79,7 @@ def measure(out, count):
                                f"条匹配本次创建的连接 ID，观察连接 ID 为 {observer_id}。")
                 if not evidence_ok:
                     processlist += f" 取证失败：匹配数 {matched} ≠ 建立数 {count}。"
-            except (pymysql.MySQLError, OSError) as exc:
+            except (pymysql.MySQLError, OSError, IndexError) as exc:
                 evidence_ok = False
                 processlist = f"取证失败：{exc!r}。"
     peak = max(s["VmRSS"] for s in samples)
@@ -142,13 +142,23 @@ if __name__ == "__main__":
     py84 = require_path("PY84")
     if os.path.abspath(sys.executable) != py84:
         os.execv(py84, [py84, __file__, *sys.argv[1:]])
+    if len(sys.argv) not in (2, 3):
+        print(f"用法: {sys.argv[0]} <outdir> [N=1000]", file=sys.stderr)
+        sys.exit(64)
     out = Path(sys.argv[1]).resolve()
-    count = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
+    try:
+        count = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
+    except ValueError:
+        print("N 必须为正整数且小于 2^32", file=sys.stderr)
+        sys.exit(64)
     if not 0 < count < 2**32:
-        sys.exit("N 必须为正整数且小于 2^32")
+        print("N 必须为正整数且小于 2^32", file=sys.stderr)
+        sys.exit(64)
     soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft != resource.RLIM_INFINITY and soft < count + 64:
-        sys.exit(f"文件描述符上限为 {soft}，请将 ulimit -n 提高到至少 {count + 64}")
+        print(f"文件描述符上限为 {soft}，请将 ulimit -n 提高到至少 {count + 64}",
+              file=sys.stderr)
+        sys.exit(64)
     out.mkdir(parents=True, exist_ok=True)
     try:
         sys.exit(measure(out, count))

@@ -45,23 +45,32 @@ def client_error(raw):
 
 
 def authswitch_only_success(events, rc):
-    """同一连接内按序出现：客户端首个登录包 caching_sha2_password、AuthSwitchRequest(mysql_native_password)、认证 OK。"""
+    """该连接的第一条 login 必须是 caching_sha2_password，随后按序出现 AuthSwitchRequest(mysql_native_password)、认证 OK。"""
     if rc != 0:
         return False
     by_connection = {}
     for event in events:
         by_connection.setdefault(event["connection"], []).append(event)
     for stream in by_connection.values():
-        seen_login = seen_switch = False
+        first_login = next((event for event in stream if event["event"] == "login"), None)
+        if first_login is None or first_login.get("plugin") != "caching_sha2_password":
+            continue
+        seen_switch = False
+        started = False
         for event in stream:
+            if event is first_login:
+                started = True
+                continue
+            if not started:
+                continue
             kind = event["event"]
-            if kind == "login" and event.get("plugin") == "caching_sha2_password":
-                seen_login = True
-            elif seen_login and kind == "auth_switch" and event.get("plugin") == "mysql_native_password":
+            if not seen_switch and kind == "auth_switch" and event.get("plugin") == "mysql_native_password":
                 seen_switch = True
             elif seen_switch and kind == "ok" and event.get("command_id") == 0:
                 return True
             elif kind == "err" and event.get("command_id") == 0:
+                break
+            elif kind == "login":
                 break
     return False
 
