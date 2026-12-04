@@ -322,6 +322,12 @@ impl Engine {
     /// 表已删除或不支持的类型等错误通过 `Result::Err` 返回。
     pub async fn start_data_compaction(&self, table: &TableMeta) -> Result<DataCompactionStart> {
         ensure_phase0_write(table)?;
+        if self.catalog.get_table(table.id).await?.is_none() {
+            return Err(Error::new(
+                ErrorKind::TableNotFound,
+                format!("table '{}' not found", table.name),
+            ));
+        }
         if let Some(txn_id) = peek_inflight(&self.compaction_inflight, table.id) {
             return Ok(DataCompactionStart::AlreadyRunning { txn_id });
         }
@@ -332,14 +338,7 @@ impl Engine {
             .await
             .map_err(|err| Error::internal(format!("read table head: {err}")))?;
         let Some(raw) = head_raw else {
-            return if self.catalog.get_table(table.id).await?.is_some() {
-                Ok(DataCompactionStart::NotNeeded)
-            } else {
-                Err(Error::new(
-                    ErrorKind::TableNotFound,
-                    format!("table '{}' not found", table.name),
-                ))
-            };
+            return Ok(DataCompactionStart::NotNeeded);
         };
         let head = decode_table_head(&raw)?;
         let handle = self.format.open(table, self.objects.clone())?;

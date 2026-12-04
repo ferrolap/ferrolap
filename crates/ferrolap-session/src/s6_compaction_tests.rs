@@ -513,3 +513,57 @@ async fn start_after_drop_returns_table_not_found() {
     let err = engine.start_data_compaction(&meta).await.unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::TableNotFound);
 }
+
+/// DROP 时若该表仍有进行中的 Compaction，再用旧 TableMeta 启动也返回 TableNotFound。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_after_drop_during_running_compaction_returns_table_not_found() {
+    struct Gate {
+        started: Mutex<bool>,
+        go: Mutex<bool>,
+        cv: Condvar,
+    }
+    static GATE: Gate = Gate {
+        started: Mutex::new(false),
+        go: Mutex::new(false),
+        cv: Condvar::new(),
+    };
+    *GATE.started.lock().unwrap() = false;
+    *GATE.go.lock().unwrap() = false;
+    let mut engine = engine_with("");
+    {
+        let session = prepare(&engine).await;
+        for id in 1..=8 {
+            insert_row(&session, id).await;
+        }
+    }
+    engine.after_compaction_begin = Some(|_, _| {
+        *GATE.started.lock().unwrap() = true;
+        GATE.cv.notify_all();
+        let mut go = GATE.go.lock().unwrap();
+        while !*go {
+            go = GATE.cv.wait(go).unwrap();
+        }
+    });
+    let engine = Arc::new(engine);
+    let meta = table_meta(&engine).await;
+    let first = {
+        let engine = Arc::clone(&engine);
+        let meta = meta.clone();
+        tokio::spawn(async move { engine.start_data_compaction(&meta).await })
+    };
+    {
+        let mut started = GATE.started.lock().unwrap();
+        while !*started {
+            started = GATE.cv.wait(started).unwrap();
+        }
+    }
+    let session = engine.open_embedded_session();
+    session.execute_sql("USE Db").await.unwrap();
+    session.execute_sql("DROP TABLE T").await.unwrap();
+    let err = engine.start_data_compaction(&meta).await.unwrap_err();
+    assert_eq!(err.kind(), &ErrorKind::TableNotFound);
+    *GATE.go.lock().unwrap() = true;
+    GATE.cv.notify_all();
+    let first = first.await.unwrap().unwrap();
+    assert!(matches!(first, DataCompactionStart::Started { .. }));
+}

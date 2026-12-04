@@ -182,7 +182,8 @@ pub struct StorageConfig {
     ///
     /// Manifest 合并由 `manifest_merge` 控制（默认开启）。`enabled` 控制后台
     /// 自动数据 Compaction（size-tiered），默认关闭；也可由 `ADMIN COMPACT TABLE`
-    /// 或 HTTP `_compact` 手动触发（不受 `enabled` 限制）。
+    /// 手动触发（不受 `enabled` 限制）。HTTP `POST /api/{db}/{table}/_compact`
+    /// 由协议侧入口接线，不在本配置项中实现。
     #[serde(default)]
     pub compaction: StorageCompactionConfig,
     /// `[storage.s3]`：S3 后端的连接参数（存储设计 §4.2）。`backend = "s3"` 时必填。
