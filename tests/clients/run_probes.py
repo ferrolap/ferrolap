@@ -206,8 +206,8 @@ class Exchange:
         return errors[0]
 
     def expect(self, expected):
-        self.success()
-        check_response(self.values() == expected, f"期望 {expected}，实得 {self.values()}")
+        # 单语句回读须恰好一个终包，且不得带 SERVER_MORE_RESULTS_EXISTS。
+        assert_result_sets(self, [dict(rows=expected, more=False)])
 
     def result_sets(self):
         sets = []
@@ -258,7 +258,7 @@ REPLAY_ERRORS = {
 REPLAY_OPTIONAL = {SHOW_WARNINGS}
 
 
-def assert_replay(client, run, log):
+def assert_replay(client, run, log, queries):
     if client.kind == "cli":
         check(run.returncode == 0, f"客户端退出码: {run.returncode}")
         return
@@ -279,8 +279,11 @@ def assert_replay(client, run, log):
     check(summary and "failed=0" in summary,
           f"回放未完整结束或存在未消费失败: {summary or '缺少 PROBE_REPLAY'}，退出码 {run.returncode}")
     check(run.returncode == 0, f"客户端退出码: {run.returncode}，{summary}")
-    check(stmts, "缺少 PROBE_STMT 记录，不能只凭退出码 0 判定驱动已消费结果")
-    for sql, status, errno, state in stmts:
+    check(len(stmts) == len(queries),
+          f"PROBE_STMT 数量期望 {len(queries)}，实得 {len(stmts)}，不能只凭退出码 0 判定")
+    for index, ((sql, status, errno, state), expected_sql) in enumerate(zip(stmts, queries), start=1):
+        check(sql == expected_sql,
+              f"第 {index} 条回放语句顺序或文本不符：期望 {expected_sql}，实得 {sql}")
         expected = REPLAY_ERRORS.get(sql)
         if expected:
             code = int(errno) if errno and errno.isdigit() else errno
@@ -302,28 +305,23 @@ def processlist_ids(port, password):
         return {row[0] for row in cursor.fetchall()}
 
 
-def wait_sessions_gone(port, password, ids, message):
-    leftover = ids
+def wait_sessions(port, password, ids, present, message):
+    leftover = set()
+    visible = set()
     deadline = time.monotonic() + 7
     while time.monotonic() <= deadline:
-        leftover = ids & processlist_ids(port, password)
-        if not leftover:
+        visible = ids & processlist_ids(port, password)
+        leftover = ids - visible
+        if present and not leftover:
+            return
+        if not present and not visible:
             return
         time.sleep(0.05)
-    raise AssertionError(f"{message}: {sorted(leftover)}")
+    detail = sorted(leftover if present else visible)
+    raise AssertionError(f"{message}: {detail}")
 
 
-def assert_session_cleanup(run, port, password):
-    greetings = run.select("greeting")
-    check(greetings, "缺少问候包连接 ID")
-    check(run.commands(1) and run.select("closed"), "缺少 COM_QUIT 或连接关闭记录")
-    quit_ids = {item["connection_id"] for item in greetings}
-    wait_sessions_gone(port, password, quit_ids,
-                       "COM_QUIT 后会话仍出现在 SHOW PROCESSLIST")
-    from probes.pymysql_probe import connect
-
-    conn = connect(port, "root", password)
-    dropped = conn.thread_id()
+def drop_without_quit(conn):
     sock = conn._sock
     reader = getattr(conn, "_rfile", None)
     conn._sock = None
@@ -338,10 +336,36 @@ def assert_session_cleanup(run, port, password):
     except OSError:
         pass
     sock.close()
-    wait_sessions_gone(port, password, {dropped},
-                       "对端掉线后会话仍出现在 SHOW PROCESSLIST")
-    return (f"COM_QUIT 后 SHOW PROCESSLIST 已无连接 {sorted(quit_ids)}；"
-            f"对端掉线后已无连接 {dropped}")
+
+
+def assert_session_cleanup(run, port, password):
+    from probes.pymysql_probe import connect
+
+    greetings = run.select("greeting")
+    check(greetings, "缺少问候包连接 ID")
+    check(run.commands(1) and run.select("closed"), "缺少 COM_QUIT 或连接关闭记录")
+    smoke_ids = {item["connection_id"] for item in greetings}
+    wait_sessions(port, password, smoke_ids, False,
+                  "COM_QUIT 后冒烟连接仍出现在 SHOW PROCESSLIST")
+
+    conn = connect(port, "root", password)
+    quit_id = conn.thread_id()
+    wait_sessions(port, password, {quit_id}, True,
+                  "COM_QUIT 前连接未出现在 SHOW PROCESSLIST")
+    conn.close()
+    wait_sessions(port, password, {quit_id}, False,
+                  "COM_QUIT 后会话仍出现在 SHOW PROCESSLIST")
+
+    conn = connect(port, "root", password)
+    dropped = conn.thread_id()
+    wait_sessions(port, password, {dropped}, True,
+                  "对端掉线前连接未出现在 SHOW PROCESSLIST")
+    drop_without_quit(conn)
+    wait_sessions(port, password, {dropped}, False,
+                  "对端掉线后会话仍出现在 SHOW PROCESSLIST")
+    return (f"冒烟连接 {sorted(smoke_ids)} 在 COM_QUIT 后已从 SHOW PROCESSLIST 消失；"
+            f"对照连接 {quit_id} 关闭前可见、COM_QUIT 后消失；"
+            f"对照连接 {dropped} 掉线前可见、对端掉线后消失")
 
 
 def sql_input(client, queries):
@@ -425,7 +449,7 @@ def handshakes(record, run, wrong, unknown, empty, empty_wrong, missing):
             switches = exchange.select("auth_switch")
             check(len(login) == 1 and [e["plugin"] for e in switches]
                   == ([] if login[0]["plugin"] == PLUGIN else [PLUGIN]),
-                  f"AuthSwitch 与客户端首包插件不符: {login}, {switches}")
+                  f"AuthSwitch 与客户端首个登录包插件不符: {login}, {switches}")
         check(run.auth().get("event") == "ok", f"正确密码未认证: {run.auth()}")
         check(unknown.auth().get("event") == "err", "未知用户未拒绝")
 
@@ -550,7 +574,7 @@ def py_autocommit(run):
 
 def common(record, client, run, db, results, directory, port, password):
     def basics():
-        assert_replay(client, run, directory / "smoke.log")
+        assert_replay(client, run, directory / "smoke.log", smoke_script(client, db))
         run.query(f"CREATE DATABASE {db}").success()
         use = run.queries("USE " + db) + run.queries("USE `" + db + "`")
         check(run.commands(2) or use or run.queries("USE " + db.lower()), "没有选库命令")

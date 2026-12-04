@@ -44,12 +44,34 @@ def client_error(raw):
     return (python[1] if python else "—", "—")
 
 
+def authswitch_only_success(events, rc):
+    """同一连接内按序出现：客户端首个登录包 caching_sha2_password、AuthSwitchRequest(mysql_native_password)、认证 OK。"""
+    if rc != 0:
+        return False
+    by_connection = {}
+    for event in events:
+        by_connection.setdefault(event["connection"], []).append(event)
+    for stream in by_connection.values():
+        seen_login = seen_switch = False
+        for event in stream:
+            kind = event["event"]
+            if kind == "login" and event.get("plugin") == "caching_sha2_password":
+                seen_login = True
+            elif seen_login and kind == "auth_switch" and event.get("plugin") == "mysql_native_password":
+                seen_switch = True
+            elif seen_switch and kind == "ok" and event.get("command_id") == 0:
+                return True
+            elif kind == "err" and event.get("command_id") == 0:
+                break
+    return False
+
+
 def run_authswitch(out, port, password, clients):
     out.mkdir(parents=True, exist_ok=True)
     plugin_dir = (Path(env("MYSQL97_HOME")) / "lib/plugin").resolve()
     plugin = plugin_dir / "mysql_native_password.so"
     overview = ["# PQ-HS-09 实测记录", "",
-                "| 变体 | 客户端 | 凭据 | 首包插件 | AuthSwitchRequest | 认证终包 | 线上 errno / SQLSTATE | 客户端 errno / SQLSTATE | 观察到插件加载 | 退出码 |",
+                "| 变体 | 客户端 | 凭据 | 客户端首个登录包插件 | AuthSwitchRequest | 认证终包 | 线上 errno / SQLSTATE | 客户端 errno / SQLSTATE | 观察到插件加载 | 退出码 |",
                 "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     sections = [f"tarball 插件文件 `{plugin}` 存在 = {plugin.is_file()}。"
                 "表中的「—」表示未捕获或该来源未提供该字段。\n",
@@ -64,8 +86,8 @@ def run_authswitch(out, port, password, clients):
         "plugin-dir": "§3 主观察组，对应插件目录配置正确的标准安装。CLI 使用 `--plugin-dir`，"
                       "mysqlclient 使用 `LIBMYSQL_PLUGIN_DIR`。客户端使用各自的默认认证插件。",
         "default-auth": "CLI 补充对照。指定插件目录并通过 "
-                        "`--default-auth=mysql_native_password` 配置首包插件。",
-        "authswitch": "强制首包为 `caching_sha2_password`，同时提供可加载的 "
+                        "`--default-auth=mysql_native_password` 配置客户端首个登录包插件。",
+        "authswitch": "强制客户端首个登录包为 `caching_sha2_password`，同时提供可加载的 "
                       "`mysql_native_password` 插件，检验能否仅靠 AuthSwitch 连通。"
                       "CLI 使用 `--plugin-dir` 与 `--default-auth=caching_sha2_password`；"
                       "mysqlclient 使用 `LIBMYSQL_PLUGIN_DIR` 与 `auth_plugin`；"
@@ -150,10 +172,9 @@ def run_authswitch(out, port, password, clients):
                              f"见 {log.name} 和 {capture.name}"))
                 if label == "correct":
                     first = login or "—"
-                    switched = login not in (None, "mysql_native_password") and switches == ["mysql_native_password"]
-                    ok = terminal.get("event") == "ok" and rc == 0
-                    attempts.append((mode, client.name, first, switch, wire_result, rc, switched and ok))
-                    if switched and ok:
+                    ok = authswitch_only_success(auth, rc)
+                    attempts.append((mode, client.name, first, switch, wire_result, rc, ok))
+                    if ok:
                         samples.append((mode, client.name, first, log.name, capture.name))
                 if label == "correct" and mode == "default" and client.kind == "mysqlclient":
                     init = [item["sql"] or item["name"] for item in events
@@ -169,16 +190,18 @@ def run_authswitch(out, port, password, clients):
                                 f"{all((e['errno'], e['sqlstate']) == (1045, '28000') for e in errors)}。"
                                 f"归一化报错一致 = {normalized[0] == normalized[1]}。\n")
     summary = ["## 仅靠 AuthSwitch 的成功样本\n",
-               "判定标准：正确口令下，首包插件不是 `mysql_native_password`，"
-               "抓到 `AuthSwitchRequest(mysql_native_password)`，认证终包为 OK 且退出码为 0。\n"]
+               "判定标准：正确口令下，同一连接内按顺序出现客户端首个登录包 "
+               "`caching_sha2_password`、`AuthSwitchRequest(mysql_native_password)` "
+               "与认证 OK，且退出码为 0。\n"]
     if samples:
         summary.append(f"共 {len(samples)} 条成功样本：\n")
         for mode, name, first, log_name, capture_name in samples:
-            summary.append(f"- `{mode}` / `{name}`，首包 `{first}`，见 `{log_name}` 与 `{capture_name}`。\n")
+            summary.append(f"- `{mode}` / `{name}`，客户端首个登录包 `{first}`，"
+                           f"见 `{log_name}` 与 `{capture_name}`。\n")
     else:
         summary.append("本次未获得成功样本。已尝试的正确口令组合与结果：\n")
         for mode, name, first, switch, result, rc, _ok in attempts:
-            summary.append(f"- `{mode}` / `{name}`：首包 `{first}`，AuthSwitch `{switch}`，"
+            summary.append(f"- `{mode}` / `{name}`：客户端首个登录包 `{first}`，AuthSwitch `{switch}`，"
                            f"终包 {result}，退出码 {rc}。\n")
     (out / "authswitch_9x.md").write_text("\n".join(overview + [""] + sections + summary),
                                           encoding="utf-8")
