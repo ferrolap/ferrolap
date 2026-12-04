@@ -92,7 +92,7 @@ HTTP 路由已注册，鉴权同 Stream Load，不读取 `storage.compaction.ena
 
 ## 本里程碑不提供的 HTTP 路径
 
-两阶段提交相关的 `/api/transaction/*` **不在本里程碑提供**。即使请求头带上 `two_phase_commit`，本里程碑也只计划返回不支持，且响应里 `TwoPhaseCommit` 恒为 `"false"`。不要把这些路径当作已发布接口。
+两阶段提交相关的 `/api/transaction/*` **不在本里程碑提供**。请求头 `two_phase_commit: true` 会返回不支持，响应里 `TwoPhaseCommit` 恒为 `"false"`。不要把这些路径当作已发布接口。
 
 ## 相关参考
 
