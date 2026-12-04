@@ -869,15 +869,14 @@ where
                 return Ok(stats);
             }
             Err(error) if error.kind() == &ErrorKind::Conflict => {
-                abort_compact_txn(transactions, txn.take(), error.message().to_owned()).await;
-                abort_pending_compact_txn(transactions, next, error.message().to_owned()).await;
                 stats.merges_abandoned = stats.merges_abandoned.saturating_add(1);
                 input_conflicts = input_conflicts.saturating_add(1);
                 if input_conflicts >= MAX_INPUT_CONFLICT_REREADS {
+                    abort_compact_txn(transactions, txn.take(), error.message().to_owned()).await;
+                    abort_pending_compact_txn(transactions, next, error.message().to_owned()).await;
                     return Ok(stats);
                 }
-                // 重试前立刻登记一笔新的维护事务并更新占用编号，
-                // 避免 inflight 停留在刚刚中止的事务号上。
+                // 先发布仍在进行中的接替事务编号，再中止 inflight 当前指向的事务。
                 let retry = begin_compaction_txn(
                     *background,
                     Arc::clone(transactions),
@@ -888,6 +887,8 @@ where
                 )
                 .await?;
                 set_inflight(inflight, table, retry.txn());
+                abort_compact_txn(transactions, txn.take(), error.message().to_owned()).await;
+                abort_pending_compact_txn(transactions, next, error.message().to_owned()).await;
                 first = Some(retry);
                 continue;
             }
