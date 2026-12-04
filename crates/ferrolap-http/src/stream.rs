@@ -71,13 +71,20 @@ pub(crate) async fn stream_load(
             )));
         }
     };
-    let pairs = match load_headers(&headers) {
+    let mut pairs = match load_headers(&headers) {
         Ok(pairs) => pairs,
         Err(message) => {
             record(&state.ops(), &LoadResponse::not_started("", &message));
             return Ok(json_response(LoadResponse::not_started("", message)));
         }
     };
+    if !pairs
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("timeout"))
+    {
+        let secs = state.limits.default_timeout.as_secs().max(1);
+        pairs.push(("timeout".to_owned(), secs.to_string()));
+    }
     let mut job = match stream_load_job_from_headers(
         &pairs,
         LoadHeaderInput {
@@ -144,10 +151,22 @@ pub(crate) async fn stream_load(
             return Ok(json_response(response));
         }
     };
+    let permit = match engine.try_acquire_load_slot() {
+        Ok(permit) => permit,
+        Err(error) => {
+            let label = job.options.label.clone().unwrap_or_default();
+            let response = LoadResponse::not_started(label, error.message());
+            state
+                .ops()
+                .record_load_request(LoadJob::StreamLoad, MetricStatus::ResourceExhausted);
+            return Ok(json_response(response));
+        }
+    };
     let ops = state.ops();
     let idle = job.options.timeout;
     let body = IdleTimeoutBody::new(body, idle);
     let task = tokio::spawn(async move {
+        let _permit = permit;
         let response = run_stream_load(
             engine.txn_manager(),
             handle,
@@ -403,6 +422,139 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn http_loads_stop_at_max_concurrent_loads_and_release_the_slot() {
+        let mut config = ferrolap_common::Config::default();
+        config.server.max_concurrent_loads = 1;
+        let engine = Arc::new(Engine::open_with_config(&config).unwrap());
+        let session = engine.open_embedded_session();
+        session.execute_sql("CREATE DATABASE d").await.unwrap();
+        session.execute_sql("USE d").await.unwrap();
+        session
+            .execute_sql("CREATE TABLE t (id BIGINT)")
+            .await
+            .unwrap();
+        let state = crate::AppState::assemble(
+            false,
+            engine.ops_metrics(),
+            crate::HttpLimits::default(),
+            None,
+        );
+        state.readiness.set_metastore_open();
+        state.attach_engine(&engine);
+        let http =
+            crate::ServingHttp::serve(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), state)
+                .unwrap();
+        let addr = http.local_addr();
+        let held = hold_load(addr, "held");
+        wait_label(&engine, "held").await;
+        let rejected = authed(addr, "1\n", "label: next\r\n");
+        let rejected_json = json_body(&rejected);
+        assert_eq!(rejected_json["Status"], "Fail", "{rejected}");
+        assert!(
+            rejected_json["Message"]
+                .as_str()
+                .unwrap()
+                .contains("server.max_concurrent_loads is full"),
+            "{rejected}"
+        );
+        assert!(
+            engine
+                .txn_manager()
+                .by_label(db_of(&engine).await, "next")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(held);
+        wait_aborted(&engine, "held").await;
+        let again = authed(addr, "1\n", "label: after\r\n");
+        assert_eq!(json_body(&again)["Status"], "Success", "{again}");
+    }
+
+    #[tokio::test]
+    async fn missing_timeout_header_uses_configured_default() {
+        let engine = Arc::new(Engine::open());
+        let session = engine.open_embedded_session();
+        session.execute_sql("CREATE DATABASE d").await.unwrap();
+        session.execute_sql("USE d").await.unwrap();
+        session
+            .execute_sql("CREATE TABLE t (id BIGINT)")
+            .await
+            .unwrap();
+        let limits = crate::HttpLimits {
+            default_timeout: Duration::from_secs(2),
+            ..crate::HttpLimits::default()
+        };
+        let state = crate::AppState::assemble(false, engine.ops_metrics(), limits, None);
+        state.readiness.set_metastore_open();
+        state.attach_engine(&engine);
+        let http =
+            crate::ServingHttp::serve(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), state)
+                .unwrap();
+        let held = hold_load(http.local_addr(), "slow");
+        let info = wait_label(&engine, "slow").await;
+        let span = info.deadline_ms.saturating_sub(info.start_ms);
+        assert!(
+            (1_500..5_000).contains(&span),
+            "configured default should be 2s, span was {span}ms"
+        );
+        drop(held);
+    }
+
+    fn hold_load(addr: std::net::SocketAddr, label: &str) -> std::net::TcpStream {
+        use std::io::Write;
+        let token = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"root:");
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "PUT /api/d/t/_stream_load HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {token}\r\nlabel: {label}\r\nContent-Length: 64\r\n\r\n"
+        )
+        .unwrap();
+        stream
+    }
+
+    async fn wait_label(engine: &Engine, label: &str) -> ferrolap_catalog::TxnInfo {
+        let db = db_of(engine).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(info) = engine.txn_manager().by_label(db, label).await.unwrap() {
+                return info;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "label {label} was not reserved"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_aborted(engine: &Engine, label: &str) {
+        let db = db_of(engine).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let info = engine.txn_manager().by_label(db, label).await.unwrap();
+            if info
+                .as_ref()
+                .is_some_and(|info| info.state == TxnState::Aborted)
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "label {label} still held: {info:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn db_of(engine: &Engine) -> ferrolap_common::DbId {
+        engine.load_target("d", "t").await.unwrap().db_id
     }
 
     fn steal_label(

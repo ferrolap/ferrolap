@@ -66,7 +66,7 @@ Prometheus 文本。刮取不为了填指标去加载 Snapshot。没有 `process
 
 QPS 用 `rate(ferrolap_queries_total[...])` 计算，没有单独的 QPS gauge。已记录的语句在引擎交回结果流时计入。当前这条路径的 `protocol` 为 `mysql`，`protocol="http"` 的查询计数保持 0。
 
-导入系列会输出。SQL `INSERT` 计入 `ferrolap_load_requests_total{job_kind="insert",status}`。`job_kind` 还有 `stream_load` 和 `files`，以及行数、字节、阶段耗时、`ferrolap_load_in_flight`、`ferrolap_load_timeout_clamped_total`。除 `INSERT` 的请求计数外，这些导入计数当前保持 0。
+导入系列会输出。SQL `INSERT` 计入 `ferrolap_load_requests_total{job_kind="insert",status}`。HTTP Stream Load 计入 `job_kind="stream_load"`。`job_kind="files"` 以及行数、字节、阶段耗时目前仍保持 0。`ferrolap_load_timeout_clamped_total` 会在 Stream Load 的 `timeout` 被截断时增加。
 
 Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrolap_compaction_in_flight{kind}` 会输出。`kind` 为 `data` 或 `manifest_merge`。手动 HTTP 触发在还不能启动存储任务时记 `kind="data"`、`status="fail"`，不会留下进行中的任务。
 
@@ -74,7 +74,7 @@ Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrola
 
 ## Stream Load：`PUT /api/{db}/{table}/_stream_load`
 
-HTTP 路由已注册。认证成功后调用 `stream_load_job_from_headers` 和 `run_stream_load`，响应正文是 `LoadResponse` 的 JSON。认证失败在读取请求体之前返回 401。`format=json` 与 `ErrorURL` 仍未提供。接口说明见 [Stream Load](./stream-load.md)。
+`ferrolapd` 提供该路径。Basic 认证成功后执行导入，正文是 JSON `LoadResponse`。认证失败在读取请求体之前返回 401。未带 `timeout` 时使用 `http.stream_load_default_timeout`。并发达到 `server.max_concurrent_loads` 时返回失败，不开始新的导入。客户端断开或请求体空闲超过本次 `timeout` 时，已保留的事务会被中止。`format=json`（#144）与 `ErrorURL`（#143）仍未提供。接口说明见 [Stream Load](./stream-load.md)。
 
 ## 错误日志：`GET /api/_load_error_log`
 

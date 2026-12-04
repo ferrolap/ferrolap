@@ -35,7 +35,7 @@ phase 0 has not implemented primary key / unique key table writes; they take eff
 
 如何连接进程，见 [连接 Ferrolap](./connect.md)。
 
-配置 `[storage.compaction] enabled` 默认已是 `false`：后台自动数据 Compaction 不会运行。Manifest 合并默认仍开启。手动触发接口见下文，**当前尚未提供**。
+配置 `[storage.compaction] enabled` 默认已是 `false`：后台自动数据 Compaction 不会运行。Manifest 合并默认仍开启。HTTP `POST /api/{db}/{table}/_compact` 已注册，但阶段 0 没有可启动的数据 Compaction，调用会立即返回 `Fail`，不留下进行中的任务。SQL `ADMIN COMPACT TABLE` 尚未提供。
 
 ## 本里程碑计划提供、当前尚未落地
 
@@ -43,10 +43,10 @@ phase 0 has not implemented primary key / unique key table writes; they take eff
 
 | 方式 | 计划用途 | 当前状态 |
 | --- | --- | --- |
-| [HTTP Stream Load](./stream-load.md) | `PUT /api/{db}/{table}/_stream_load`，导入 CSV / JSON | 仅有不提交行的脚手架；`ferrolapd` 不监听 HTTP |
+| [HTTP Stream Load](./stream-load.md) | `PUT /api/{db}/{table}/_stream_load`，导入 CSV | `ferrolapd` 监听 HTTP（默认 8030）。Basic 认证后执行导入，响应是 JSON `LoadResponse`。未带 `timeout` 时使用 `http.stream_load_default_timeout`。并发受 `max_concurrent_loads` 限制。`format=json` 尚未提供 |
 | [`FILES()` 表函数](./files-table-function.md) | `INSERT INTO t SELECT * FROM FILES(...)`，只读本地白名单路径 | 未注册表函数；`storage.files_allowed_dirs` 未接入配置结构 |
-| [健康检查与指标](./http-interfaces.md) | `GET /api/health`、`GET /metrics`（默认计划端口 8030） | 适配层可装配路由并渲染已有指标文本，进程不对外提供 HTTP |
-| [数据 Compaction](./compaction.md) | 默认关闭；可用 SQL 或 HTTP 手动触发 | 配置开关已接入且默认关闭，但不会启动数据 Compaction；手动触发接口尚未提供 |
+| [健康检查与指标](./http-interfaces.md) | `GET /api/health`、`GET /metrics`（默认端口 8030） | 进程对外提供。健康检查是三态 JSON；指标包含连接、查询和 `stream_load` 导入计数 |
+| [数据 Compaction](./compaction.md) | 默认关闭；可用 SQL 或 HTTP 手动触发 | 配置开关已接入且默认关闭。HTTP 手动触发会立即返回 `Fail`，不启动数据 Compaction。SQL `ADMIN COMPACT TABLE` 尚未提供 |
 
 ## 本里程碑不提供
 

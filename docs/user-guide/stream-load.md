@@ -14,11 +14,11 @@ last_updated: 2026-12-04
 
 本文面向阶段 0，软件尚未发布。
 
-> **本版本尚未提供。** 下面描述的是本里程碑（M6 P0）计划中的 Stream Load 接口。当前 `main`（`6b9d84e97d609d96e9d7d9e2448f114644ea4dc6`）上，`ferrolapd` 不监听 HTTP，也没有注册 Stream Load 路由。脚手架函数 `ferrolap_load::execute_stream_load` 在通过表模型检查后，固定返回 `Unsupported`，消息为 `Stream Load execution is not implemented in the phase-0 scaffold`。请不要按下列示例向正在运行的进程发送请求并期待导入成功。
+> `ferrolapd --config` 会监听 HTTP，并提供 `PUT /api/{db}/{table}/_stream_load`。CSV 导入在 Basic 认证成功后执行，响应是 JSON `LoadResponse`。`format=json`（#144）和 `ErrorURL`（#143）尚未提供。
 
 ## 你将完成什么
 
-了解计划中的 URL、认证、请求头、请求体格式、响应 JSON、label 幂等、超时截断以及与 `TRUNCATE` 的冲突行为。实现落地后，再用 curl 把 CSV 或 JSON 导入表。
+用 curl 把 CSV 导入一张明细列存表，并了解认证、label、超时和并发限制。JSON 请求体还不能用。
 
 ## 计划接口
 
@@ -28,7 +28,7 @@ last_updated: 2026-12-04
 PUT /api/{db}/{table}/_stream_load
 ```
 
-计划监听 HTTP 端口，示例配置与总体方案中的默认值是 **8030**。`http.port` 目前尚未写入 `HttpConfig`，进程也不会绑定该端口。
+`ferrolapd` 监听 `http.port`，默认 **8030**。`http.enabled` 默认为 true。
 
 本里程碑以 **PUT** 为准。是否同时接受 POST，设计仍待实测确定，本文不把它写成已定行为。
 
@@ -36,15 +36,15 @@ PUT /api/{db}/{table}/_stream_load
 
 ### 认证与 Expect
 
-计划使用 **HTTP Basic**，用户来自配置中的 `[[auth.users]]`，与 MySQL 协议共用同一套账户。认证尚未在 HTTP 层实现。
+使用 **HTTP Basic**，用户来自配置中的 `[[auth.users]]`，与 MySQL 协议共用同一套账户。
 
-计划正确处理 `Expect: 100-continue`：在完成认证、确认库表存在、通过并发准入并预占 label 之前，不读取请求体；失败时直接返回最终响应。
+认证失败返回 401，并且发生在读取请求体之前，因此带 `Expect: 100-continue` 时不会先发 100。库表不存在或请求头无法接受时，返回 200 和 `Status=Fail`，此时还没有预占 label。
 
 ### 请求体
 
 计划同时支持 `Content-Length` 与 `Transfer-Encoding: chunked`。请求体按流解码、不落盘。设计中的大小上限为 `http.stream_load_max_bytes`，示例配置为 **10GB**。该配置键目前未被解析。
 
-格式由请求头 `format` 指定，本里程碑支持 **csv** 与 **json**。Stream Load **不做 Parquet**；其他值（含 `parquet`）计划返回失败，并标明不支持。Parquet 文件请走计划中的 [`FILES()`](./files-table-function.md)。
+当前只支持 CSV。`format=json` 尚未提供（#144）。其他 `format` 值返回失败。
 
 ### 本阶段支持的请求头
 
@@ -63,7 +63,7 @@ PUT /api/{db}/{table}/_stream_load
 | `read_json_by_line` | JSON：按行读取对象（NDJSON）。 |
 | `max_filter_ratio` | 过滤行比例上限，默认 **0**。计算为 `Filtered / (Filtered + Loaded)`；超过阈值则整次导入失败，且计划在中途超限时提前失败。取值须为 `0`～`1` 的十进制小数，不接受科学计数法；超过 6 位的小数向下截断到 1e-6。 |
 | `strict_mode` | 默认 `false`。为 `false` 时，类型转换失败的非 NULL 值写入可空列会变成 NULL，且不计入过滤行；为 `true` 时，这类行计为过滤行。列数不匹配、`VARCHAR` 超长始终计为过滤行，与该开关无关。向 `NOT NULL` 列写入 NULL 也始终过滤。 |
-| `timeout` | 默认 10 分钟，上限为 `http.stream_load_max_timeout`（默认 30 分钟），且不超过 `storage.txn_timeout`。超过上限时按上限截断，导入继续，响应带 `Warnings`。`timeout` 的单位设计建议为秒，实现时待确认。 |
+| `timeout` | 单位是秒。省略时使用 `http.stream_load_default_timeout`（默认 10 分钟），不是写死的 600 秒。上限是 `http.stream_load_max_timeout`（默认 30 分钟）与 `storage.txn_timeout` 中较小的一个。超过上限时按上限截断，导入继续，响应带 `Warnings`。 |
 | `two_phase_commit` | 见下文「两阶段提交」。 |
 
 **未知请求头的处理（已定，计划行为，尚未在 `main` 上实现）：**
@@ -139,7 +139,7 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 
 ## 超时截断
 
-`timeout` 超过上限时按上限截断，导入照常进行，响应带 `Warnings`（例如说明已被截断），`Status` 仍可为 `Success`。`http.stream_load_max_timeout` 当前已被配置解析（默认 `"30m"`），并用于启动时的孤儿回收宽限期检查；默认 10 分钟的 `http.stream_load_default_timeout` 出现在示例配置中，但尚未写入 `HttpConfig`。
+`timeout` 超过上限时按上限截断，导入照常进行，响应带 `Warnings`（例如说明已被截断），`Status` 仍可为 `Success`。省略 `timeout` 时使用 `http.stream_load_default_timeout`。超过 `http.stream_load_max_timeout` 或 `storage.txn_timeout` 时按较小的上限截断，导入继续，响应带 `Warnings`，`Status` 仍可为 `Success`。
 
 ## 进行中导入遇到 `TRUNCATE`
 
@@ -158,7 +158,7 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 
 **类型转换**：计划与查询共用同一套转换规则。`VARCHAR(n)` 按字符计长（utf8mb4）。整数溢出视为转换失败。`DECIMAL` 超出精度或标度时如何处理、以及 `VARBINARY` 在 CSV 中的编码，尚未完全确定，本文不展开。
 
-**并发与内存**：同步导入并发受 `[server] max_concurrent_loads` 限制（示例配置默认 16；该键已被解析，并用于 SQL `INSERT` 的准入）。超出时计划返回 `ResourceExhausted`，不排队。超过单次有效内存上限时，计划提前把已缓冲的 Segment（数据文件）刷出；若再接一次会使同步导入合计超限，则返回 `ResourceExhausted`。相关内存配置键目前多数仅出现在示例配置中，尚未全部接入配置结构。
+**并发与内存**：HTTP Stream Load 与 SQL `INSERT` 共用 `[server] max_concurrent_loads`（默认 16）。名额在导入开始前占用，导入结束、失败、label 冲突、取消、超时或任务退出时释放。已满时 HTTP 返回 `Status=Fail`，消息为 `server.max_concurrent_loads is full`，并且不会开始这次导入。超过单次有效内存上限时的行为仍按存储实现；相关内存配置键目前多数仅出现在示例配置中，尚未全部接入配置结构。
 
 **错误行与错误日志**：
 
@@ -169,7 +169,7 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 
 ## 计划中的 curl 示例
 
-下列命令展示计划接口的形态，**当前向 `ferrolapd` 发送不会完成导入**（默认也不会有进程监听 8030 端口）。本里程碑验收要求官方 curl 示例在默认 HTTP 端口跑通；那是实现落地后的目标，不是当前行为。
+CSV 示例可以对正在监听的 `ferrolapd` 使用。JSON 示例对应的 `format=json` 尚未提供。
 
 CSV：
 
@@ -198,11 +198,14 @@ curl --location-trusted -X PUT \
   "http://127.0.0.1:8030/api/demo/orders/_stream_load"
 ```
 
-## 当前实现提示
+## 当前限制
 
-若将来 HTTP 路由先接到现有脚手架，在明细列存表上仍会得到不支持错误 `Stream Load execution is not implemented in the phase-0 scaffold`；在主键或唯一键表上会先得到 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`。
+- 客户端中途断开，或请求体空闲超过本次 `timeout`，已保留的 label 会被中止，不会一直挂着。
+- 主键表和唯一键表仍返回失败，不会按明细表写入。
+- `ErrorURL` 尚未返回（#143）。有错误行时，失败响应的 `Message` 仍可附带最多 10 条样本。
+- `format=json` 尚未提供（#144）。
 
-在 Stream Load 可用之前，请使用 SQL `INSERT`。说明见 [导入数据](./data-loading.md)。
+SQL `INSERT` 仍然可用，说明见 [导入数据](./data-loading.md)。
 
 ## 相关参考
 
