@@ -662,7 +662,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 - 问候包和 AuthSwitchRequest 共用本连接随机生成的 20 字节 scramble。每个字节均为 1–127 范围内的 7 位 ASCII 值，排除美元符号（`$`）。
 - P4 / P5 切割：P4 只覆盖 `authenticate()` 恒为 false，带上默认插件并走上游 AuthSwitch；哈希校验留到 P5。P4 必须覆盖 `salt()` 为每连接随机（上游默认是固定字节），并覆盖 `version()` / `connect_id()`。在 Q2 落地之前，以及生产 `Engine` 在 P5 前，`authenticate` 不得返回 Ok（#52 继续拒绝）。P4 认证恒失败时 errno 可以暂时是上游写死的 1698，必须登记；P5 起错误密码 / 未知用户必须是 1045 / 28000，且必须在 `authenticate` 可以返回 Ok 之前合入 fork。
 - MySQL 8 客户端默认插件为 `caching_sha2_password`，服务端按上面的统一规则返回 `AuthSwitchRequest` 切换到 `mysql_native_password`。
-- **P5 实测**：本机 CLI 9.7.4.1 与链接同版本客户端库的 mysqlclient 默认组 6/6 在收到 AuthSwitch 后报客户端 2059，服务端无认证终包。配置插件目录的两种客户端，以及同时指定插件目录和默认插件的 CLI 对照，正确口令均连通（3/3），首包即使用 `mysql_native_password`。仅靠 AuthSwitch 连通的成功样本为 0。详见[验收记录](../test/m5-acceptance.md#3-s8-p5-认证分组)和[连接指南](../user-guide/connect.md)。若后续需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls`。
+- **P5 实测**：本机 CLI 9.7.4.1 与链接同版本客户端库的 mysqlclient 默认组 6/6 在收到 AuthSwitch 后报客户端 2059，服务端无认证终包（缺插件目录）。配置插件目录的两种客户端，以及同时指定插件目录和 `--default-auth=mysql_native_password` 的 CLI 对照，正确口令均连通（3/3），客户端首个登录包即使用 `mysql_native_password`。`authswitch` 组在提供插件目录或内置插件的前提下强制客户端首个登录包为 `caching_sha2_password`，同一连接内按序完成 `AuthSwitchRequest(mysql_native_password)` 与认证 OK，4 个客户端正确口令均连通：CLI 9.7.4.1、mysqlclient 2.3.2（链 9.7.4.1）、Connector/J 9.7.0、PyMySQL 1.2.4。默认组 2059 不否定「仅靠 AuthSwitch 可连通」。详见[验收记录](../test/m5-acceptance.md#3-s8-p5-认证分组)和[连接指南](../user-guide/connect.md)。若后续需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls`。
 - `caching_sha2_password` 的完整支持原计划与 TLS 一起在阶段 1 做。
 
 ### 6.3 命令支持
@@ -1090,12 +1090,13 @@ dir = "./log"
 | D13 | 新增 crate 与 Q7 | 新增 `ferrolap-stats`（阶段 0，不依赖 DataFusion）与 `ferrolap-optimizer`（可依赖 DataFusion）。见 Q7 |
 | D15 | 基数估计评测集 | 先用 TPC-H / TPC-DS 派生；JOB 需法务确认，运行时获取、不入库 |
 | — | M5 协议定案（2026-11-27） | 授权激活已 pin 的 opensrv-mysql（`default-features = false`）；认证、AuthSwitch、P4/P5 切割、多语句、fork 差额、探测与内存口径、DATETIME / FLOAT / LogicalType / Date32 年份 / 断连，见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md)。总是 `CLIENT_DEPRECATE_EOF`，关闭原 §10.2 P6 对该位的产品悬念。Q-T13 保持开放。DataFusion 配置 `SET` 已单独裁定，不写入该条 |
+| P5 | 9.x 客户端仅靠 AuthSwitch 连通 | **已关闭（E0 实测）**：`authswitch` 组 4/4 成功；配置组正确口令 3/3 以客户端首个登录包 `mysql_native_password` 连通；默认组因缺插件目录报 2059，不否定仅靠 AuthSwitch 可连通。见 §6.2、[验收记录 §3](../test/m5-acceptance.md#3-s8-p5-认证分组)和[连接指南](../user-guide/connect.md) |
 
 ### 10.2 待决策 / 待实测
 
 | # | 问题 | 选项 | 倾向建议 | 负责人 |
 | --- | --- | --- | --- | --- |
-| P5 | 9.x 客户端能否仅靠 AuthSwitch 连上 | — | E0 本地发行包实测。默认组 0/6 完成认证，配置组正确口令 3/3 连通，首包即使用 `mysql_native_password`。详见[分组证据](../test/m5-acceptance.md#3-s8-p5-认证分组)及 [#122](https://github.com/ferrolap/ferrolap/issues/122) | 协议与工程基础工程师（测试经理协助） |
+| ~~P5~~ | 9.x 客户端能否仅靠 AuthSwitch 连上 | — | **已关闭（E0 实测）**：默认组 0/6 完成认证（缺插件目录时报 2059）；配置组正确口令 3/3 连通，客户端首个登录包即为 `mysql_native_password`；`authswitch` 组 4/4 在提供插件目录或内置插件并强制客户端首个登录包为 `caching_sha2_password` 后，同一连接内按序完成 AuthSwitch 与认证 OK（CLI 9.7.4.1、mysqlclient 2.3.2 链 9.7.4.1、Connector/J 9.7.0、PyMySQL 1.2.4）。默认组 2059 不否定「仅靠 AuthSwitch 可连通」。详见[分组证据](../test/m5-acceptance.md#3-s8-p5-认证分组)、[连接指南](../user-guide/connect.md)及 [#140](https://github.com/ferrolap/ferrolap/pull/140) / [#122](https://github.com/ferrolap/ferrolap/issues/122) | — |
 | ~~P6~~ | opensrv 对 `CLIENT_DEPRECATE_EOF`、AuthSwitch 细节的支持 | — | **已关闭（2026-11-27）**：接受上游「总是 `CLIENT_DEPRECATE_EOF`」，关闭对该位的产品悬念；「默认插件 + 对所有用户统一 AuthSwitch」为产品选择。AuthSwitch / 9.x 连通性实测并入 P5，不再另开产品选型。握手缺位、列元数据、错误码等工程补丁见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md) Q5，不重选协议栈 | — |
 | P7 | MSRV | 保持 1.94 / 提高到 1.95 | 保持 1.94；M9 落地时提高到 1.95 | 项目经理 |
 | P9 | 高频小写入：文件数上限 + 默认关闭的数据 Compaction 是否够 | 维持现状 / 提前做服务端攒批 / 默认开启数据 Compaction | MVP 维持现状，阶段 1 做服务端攒批 | 项目经理 |

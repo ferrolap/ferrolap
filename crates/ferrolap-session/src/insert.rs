@@ -166,8 +166,13 @@ impl EmbeddedSession<'_> {
                             engine.transactions.commit_extras(transaction.handle()),
                             &|| {
                                 #[cfg(test)]
-                                if let Some(hook) = &engine.before_insert_publish {
-                                    hook(engine, query_id);
+                                {
+                                    engine
+                                        .insert_publish_count
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    if let Some(hook) = &engine.before_insert_publish {
+                                        hook(engine, query_id);
+                                    }
                                 }
                                 if Instant::now() >= deadline {
                                     return Err(Error::new(

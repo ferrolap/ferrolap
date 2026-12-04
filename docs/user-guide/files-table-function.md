@@ -12,67 +12,101 @@ last_updated: 2026-12-04
 
 # 用 FILES() 从表函数导入
 
-本文面向阶段 0，软件尚未发布。
-
-> **本版本尚未提供。** 下面的语法与参数是本里程碑（M6 P0）的计划表面。当前 `main`（`6b9d84e97d609d96e9d7d9e2448f114644ea4dc6`）没有注册名为 `FILES` 的表函数，SQL 层也没有为该形态提供专用解析。示例配置中的 `storage.files_allowed_dirs` 尚未写入 `StorageConfig`，白名单不会生效。请不要把下列语句当作已经可以执行的功能。
+本文面向阶段 0，软件尚未发布。下面只写当前已经可以执行的行为，以及明确尚未提供的部分。
 
 ## 你将完成什么
 
-了解计划中的 `FILES()` 语法、参数、格式、路径限制与本里程碑边界。实现落地后，可以用一条 `INSERT ... SELECT` 从本地文件导入表。
+用一条 `INSERT ... SELECT` 把一个本地 CSV 或 Parquet 文件写入表。也可以直接 `SELECT` 这个文件，不写入表。
 
-## 计划语法
+## 当前语法
 
 ```sql
+INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='csv');
 INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='parquet');
 ```
 
-也可以列出目标列：
+`format` 大小写不敏感。`path` 与 `format` 都要写，顺序不限。也可以先选出文件里的行：
 
 ```sql
-INSERT INTO t (id, name, amount)
-SELECT * FROM FILES('path'='/data/orders/*.csv', 'format'='csv');
+SELECT column_1, column_2
+FROM FILES('path'='/var/lib/ferrolap/inbox/orders.csv', 'format'='csv');
 ```
 
-一条 `INSERT ... SELECT * FROM FILES(...)` 计划对应一个导入事务、一次提交。
+一条 `INSERT ... SELECT ... FROM FILES(...)` 是一次导入、一次提交，走现有的 `INSERT ... SELECT`。不经过 `FILES()` 的 `INSERT ... VALUES` 与 `INSERT ... SELECT` 仍然可用，见 [导入数据](./data-loading.md)。
 
-当前已经可用的是不经过 `FILES()` 的 `INSERT ... VALUES` 与 `INSERT ... SELECT`（从已有表或查询读取），见 [导入数据](./data-loading.md)。
+`INSERT ... WITH LABEL` **尚未提供**。
 
-`INSERT ... WITH LABEL` **不在本里程碑提供**。
+## 当前参数
 
-## 计划参数与格式
+必须提供 `path` 和 `format`。
 
-本阶段必须提供 `path` 与 `format`。
-
-| 参数 | 计划含义 |
+| 参数 | 当前行为 |
 | --- | --- |
-| `path` | 文件路径。计划支持 `*` 通配。本里程碑只读**本地白名单**路径，见下文。 |
-| `format` | 本里程碑按已定决策纳入 `parquet`、`csv`、`json`、`ndjson`。JSON / NDJSON 与 Stream Load 共用解码。这是里程碑验收范围，**并不表示当前 `main` 已经实现**。实现第一刀可以先打通 CSV / Parquet，不把 JSON 当作开工阻塞。 |
-| `column_separator` | CSV 列分隔符（与 Stream Load 共用时，设计默认值为制表符）。 |
-| `skip_header` | 跳过 CSV 头部行数。 |
-| `enclose` / `escape` | CSV 包围符与转义符。 |
-| `read_json_by_line` | 与 Stream Load 共用的按行 JSON 选项；`format='ndjson'` 时的具体写法以实现为准。 |
+| `path` | 一个本地文件。先做路径检查，再规范化（解析 `..` 与符号链接），然后对照白名单。 |
+| `format` | `csv` 或 `parquet`。其它值（包括 `json`、`ndjson`）会失败。 |
+| `column_separator` | 仅 `format='csv'`。省略时分隔符是制表符 `\t`。显式传入时，一个字面字节、`\t`，或 `\xNN`（两个十六进制数字）各表示一个字节。结果不是恰好一个字节时失败，消息为 `FILES() column_separator must be exactly one byte`。 |
 
-后三项在设计中标为建议，并计划与 Stream Load 共用解码选项；实现若有出入，以实现为准。
+`format='csv'` 时，第一行是数据，不会被当成表头跳过。未写表头时，列名为 `column_1`、`column_2`，依此类推。
 
-## 路径与权限
+下列能力 **尚未提供**。写进语句里不会被忽略：未知参数返回 `FILES() argument '<name>' is not supported`。
 
-本里程碑计划只允许读取 `storage.files_allowed_dirs` 白名单中的本地目录。路径须先规范化（解析 `..` 与符号链接），再做前缀检查；白名单外拒绝。示例配置中该键默认值为空列表，**空白名单会拒绝所有路径**，下文示例中的目录必须先加入 `storage.files_allowed_dirs` 才能读取。该键目前尚未写入 `StorageConfig`，因此既不存在「默认允许读任意本地文件」的已发布行为，也不能靠写入该配置项开放路径。
+- 通配：SQL 路径里的 `*`、`?`、`[` 返回 `FILES() does not support glob patterns`。本片不按通配展开目录。
+- URL 与对象存储路径（例如 `s3://`、`http://`）返回 `FILES() does not support URL schemes`。
+- `skip_header`、`enclose`、`escape`。
+- JSON / NDJSON。`format='json'` 与 `format='ndjson'` 返回 `FILES() format '<format>' is not supported`。数据接入 P-5 仍把 JSON / NDJSON 列为 M6 验收项，只是这一片还没有实现，不要当成已经可以导入。
+- `read_json_by_line` 与 `INSERT ... WITH LABEL`。
 
-**读取对象存储路径，以及外部凭证 / Secret，不在本里程碑提供。**
+## 路径与白名单
 
-把 `FILES()` 的结果写入表时，权限与其它 `INSERT` 相同。更细的对象权限模型不在本文范围。
+读取前必须配置 `storage.files_allowed_dirs`，列出允许的本地目录。默认是空列表。空列表时 `FILES()` 被拒绝，消息为：
 
-## 计划限制
+```text
+FILES() is disabled because storage.files_allowed_dirs is empty
+```
 
-- 只写入明细（Duplicate）、列存表。对未实现的唯一键表、主键表执行 `INSERT ... FILES()` 时，必须明确报错（经 MySQL 协议时为 1235 / 42000），不得按明细表静默追加。
-- 主键 / 唯一键表上的按键写入属于后续阶段，不在本里程碑。
-- `INSERT ... VALUES` / 从已有表的 `INSERT ... SELECT` 遇到类型转换失败时，设计建议整句失败，不受 Stream Load 的 `strict_mode` 影响。`INSERT ... FROM FILES()` 是否提供类似的会话变量尚未对齐，本文不预先规定。
-- 该语句计划同时占用一个查询名额和一个导入名额（`max_concurrent_queries` 与 `max_concurrent_loads`）。
+配置项里的条目必须是本地目录路径。空字符串、URL，或含 `*`、`?`、`[` 的条目，进程启动校验失败，消息为：
+
+```text
+storage.files_allowed_dirs entries must be local directories
+```
+
+语句里的路径按下面的顺序处理：
+
+1. 拒绝 URL，以及 SQL 路径文本中的通配符。
+2. 规范化路径，解析 `..` 和符号链接。
+3. 规范化后的文件必须落在某个已规范化的白名单目录里面，按目录边界比较。`/allowed-evil` 不算在 `/allowed` 里面。指向白名单外的符号链接会被拒绝。
+
+文件不存在时消息为 `FILES() path not found`。路径是目录时消息为 `FILES() path must be a file`。落在白名单外时消息为 `FILES() path is outside storage.files_allowed_dirs`。
+
+规范化之后，按这一个文件打开。文件名本身含有 `*`、`?` 或 `[` 时，只读该文件，不会把父目录里的其它文件列出来。安全文件名的符号链接若指向这样的文件，也只读该目标文件。
+
+**读取对象存储路径，以及外部凭证 / Secret，尚未提供。**
+
+把 `FILES()` 的结果写入表时，权限与其它 `INSERT` 相同。
+
+## 当前限制
+
+- 只写入明细（Duplicate）、列存表。对未实现的唯一键表、主键表执行 `INSERT ... FILES()` 时返回 `Unsupported`（协议错误码 1235 / 42000），消息为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`。不会按明细表静默追加。
+- 主键 / 唯一键表上的按键写入属于后续阶段。
+- `INSERT ... FROM FILES()` 没有单独的 strict 会话变量。
+- 该语句同时占用一个查询名额和一个导入名额（`max_concurrent_queries` 与 `max_concurrent_loads`）。
 - Parquet 只通过 `FILES()` 导入，不走 Stream Load。
 
-## 计划中的示例
+## 示例
 
-下面的语句展示计划表面，**当前执行不会按文件导入**。示例中的目录 `/var/lib/ferrolap/inbox` 必须先加入 `storage.files_allowed_dirs`；白名单为空时所有路径都会被拒绝。
+先把目录写入配置，再启动进程：
+
+```toml
+[storage]
+files_allowed_dirs = ["/var/lib/ferrolap/inbox"]
+```
+
+CSV 文件没有表头，列之间是制表符：
+
+```text
+1001	widget	12.50
+1002	gadget	3.00
+```
 
 ```sql
 CREATE TABLE orders (
@@ -83,27 +117,53 @@ CREATE TABLE orders (
 
 INSERT INTO orders
 SELECT * FROM FILES(
-  'path'='/var/lib/ferrolap/inbox/orders.parquet',
-  'format'='parquet'
+  'path'='/var/lib/ferrolap/inbox/orders.csv',
+  'format'='csv'
 );
 ```
 
-CSV：
+显式写出默认分隔符，效果相同：
 
 ```sql
 INSERT INTO orders
 SELECT * FROM FILES(
   'path'='/var/lib/ferrolap/inbox/orders.csv',
   'format'='csv',
-  'column_separator'=',',
-  'skip_header'='1'
+  'column_separator'='\t'
 );
 ```
 
-JSON / NDJSON 的写法以实现落地为准。下面只表明本里程碑验收将纳入这些格式，不是当前可用的语句：
+逗号分隔的文件要写上 `column_separator`。`'\x2c'` 也是逗号：
 
 ```sql
 INSERT INTO orders
+SELECT * FROM FILES(
+  'path'='/var/lib/ferrolap/inbox/orders-comma.csv',
+  'format'='csv',
+  'column_separator'=','
+);
+```
+
+Parquet：
+
+```sql
+INSERT INTO orders
+SELECT * FROM FILES(
+  'path'='/var/lib/ferrolap/inbox/orders.parquet',
+  'format'='parquet'
+);
+```
+
+不要写成下面这样。这些语句当前都会失败：
+
+```sql
+-- 通配、skip_header、JSON 都尚未提供
+SELECT * FROM FILES('path'='/var/lib/ferrolap/inbox/*.csv', 'format'='csv');
+SELECT * FROM FILES(
+  'path'='/var/lib/ferrolap/inbox/orders.csv',
+  'format'='csv',
+  'skip_header'='1'
+);
 SELECT * FROM FILES(
   'path'='/var/lib/ferrolap/inbox/orders.ndjson',
   'format'='ndjson'
