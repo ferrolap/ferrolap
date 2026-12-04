@@ -14,7 +14,7 @@ last_updated: 2026-12-04
 
 本文面向阶段 0，软件尚未发布。只列出用户在导入与 Compaction 场景中会用到的 HTTP 路径，以及当前 `main`（`6b9d84e97d609d96e9d7d9e2448f114644ea4dc6`）上的真实状态。不枚举内部实现细节。
 
-> **`ferrolapd` 当前不对外提供 HTTP 服务。** `ferrolap-server` 不依赖 `ferrolap-http`。`run_with` 只装配 MySQL 前端；`Server::listen` 只绑定 MySQL 端口。HTTP 适配层可以装配带 `/api/health` 与 `/metrics` 的路由器，但注释写明：阶段 0 二进制不服务于该路由器，只装配它。因此「适配层已实现」并不等于可以向正在运行的进程发送 HTTP 请求。本里程碑计划把这两条路径挂到默认 HTTP 端口（示例与总体方案中为 **8030**）并对外提供；那是实现目标，不是当前行为。
+> 适配层可构造 `/api/health` 和 `/metrics` 路由，`ferrolapd` 当前未装配也未监听 HTTP 端口。`ferrolap-server` 不依赖 `ferrolap-http`；`run_with` 只装配 MySQL 前端，`Server::listen` 只绑定 MySQL 端口。因此「适配层已实现」并不等于可以向正在运行的进程发送 HTTP 请求。本里程碑计划把这两条路径挂到默认 HTTP 端口（示例与总体方案中为 **8030**）并对外提供；那是实现目标，不是当前行为。
 
 `http.port` 与 `http.enabled` 目前出现在 `conf/ferrolap.toml`，但尚未写入 `HttpConfig`，启动时会被忽略。
 
@@ -56,7 +56,7 @@ curl "http://127.0.0.1:8030/api/health"
 
 ## 错误日志：`GET /api/_load_error_log`
 
-**尚未提供。** 本里程碑计划：过滤行写入 `<data_dir>/load_error_log/<txn_id>.log`（本地文件，不进入对象存储、不受快照回收管理），响应里的 `ErrorURL` 指向：
+**尚未提供。** 本里程碑计划：每次导入只保存前 N 条错误行，超出部分只计数、不保存（已定）；N 可配置，设计建议默认 1000、配置名 `http.load_error_log_max_rows`（**仅为建议，尚未确定**，当前配置中没有这一项）。错误行写入 `<data_dir>/load_error_log/<txn_id>.log`（本地文件，不进入对象存储、不受快照回收管理）。只有存在错误行时，响应才带 `ErrorURL`，没有则不返回；响应的 `Message` 另附前 10 条错误样本（已定，见 M6 P0 清单）。`ErrorURL` 指向：
 
 ```text
 GET /api/_load_error_log?file=<txn_id>

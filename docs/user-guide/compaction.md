@@ -24,7 +24,7 @@ last_updated: 2026-12-04
 
 | 键 | 默认值 | 当前行为 |
 | --- | --- | --- |
-| `enabled` | `false` | 控制后台自动的 size-tiered **数据** Compaction。默认关闭。即使把该键写成 `true`，当前实现也**不会**启动数据 Compaction 任务。 |
+| `enabled` | `false` | 为计划中的后台自动归并预留（size-tiered **数据** Compaction）。默认关闭。即使把该键写成 `true`，当前实现也**不会**启动数据 Compaction 任务。 |
 | `manifest_merge` | `true` | **Manifest 合并**（只改写元数据）默认开启，与 `enabled` 分开。关闭数据 Compaction 时，Manifest 合并的行为与 M4 相同。 |
 | `max_manifests` | `64` | 当前 Snapshot 的 Manifest 数超过该值时触发合并。该键已用于 Manifest 合并。 |
 | `target_file_size` | `"256MB"` | 数据 Compaction 单文件目标大小。配置可解析，当前不使用。 |

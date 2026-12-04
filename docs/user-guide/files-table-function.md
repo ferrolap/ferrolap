@@ -56,7 +56,7 @@ SELECT * FROM FILES('path'='/data/orders/*.csv', 'format'='csv');
 
 ## 路径与权限
 
-本里程碑计划只允许读取 `storage.files_allowed_dirs` 白名单中的本地目录。路径须先规范化（解析 `..` 与符号链接），再做前缀检查；白名单外拒绝。示例配置中该键默认值为空列表，但该键目前尚未写入 `StorageConfig`，因此既不存在「默认允许读任意本地文件」的已发布行为，也不能靠写入该配置项开放路径。
+本里程碑计划只允许读取 `storage.files_allowed_dirs` 白名单中的本地目录。路径须先规范化（解析 `..` 与符号链接），再做前缀检查；白名单外拒绝。示例配置中该键默认值为空列表，**空白名单会拒绝所有路径**，下文示例中的目录必须先加入 `storage.files_allowed_dirs` 才能读取。该键目前尚未写入 `StorageConfig`，因此既不存在「默认允许读任意本地文件」的已发布行为，也不能靠写入该配置项开放路径。
 
 **读取对象存储路径，以及外部凭证 / Secret，不在本里程碑提供。**
 
@@ -72,7 +72,7 @@ SELECT * FROM FILES('path'='/data/orders/*.csv', 'format'='csv');
 
 ## 计划中的示例
 
-下面的语句展示计划表面，**当前执行不会按文件导入**。
+下面的语句展示计划表面，**当前执行不会按文件导入**。示例中的目录 `/var/lib/ferrolap/inbox` 必须先加入 `storage.files_allowed_dirs`；白名单为空时所有路径都会被拒绝。
 
 ```sql
 CREATE TABLE orders (

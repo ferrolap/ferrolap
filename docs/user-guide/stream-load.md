@@ -56,7 +56,7 @@ PUT /api/{db}/{table}/_stream_load
 | `format` | `csv` 或 `json`。 |
 | `column_separator` | CSV 列分隔符。设计默认值为制表符 `\t`。 |
 | `row_delimiter` | CSV 行分隔符。设计默认值为 `\n`。设计建议同时接受 `line_delimiter`；该别名尚未实现，以落地后的行为为准。 |
-| `columns` | 本阶段只做**列名映射**。带表达式的列映射与 `where` 排在下一阶段，不作为本里程碑主路径的签收阻塞。若实现时对含 `=` 的值返回 `Unsupported`，以落地行为为准。 |
+| `columns` | 阶段 0 只做**列名映射**。`columns` 中带表达式的写法（值中含 `=`）返回 `Unsupported`；`where` 请求头同样返回 `Unsupported`。表达式与 `where` 排在下一阶段（已定，尚未提供）。 |
 | `skip_header` | 跳过 CSV 文件头部的行数。设计建议同时接受 `skip_lines`。 |
 | `enclose` / `escape` | CSV 的包围符与转义符，均为单字节字符。 |
 | `strip_outer_array` | JSON：把外层数组拆成多条记录。 |
@@ -66,9 +66,11 @@ PUT /api/{db}/{table}/_stream_load
 | `timeout` | 默认 10 分钟，上限为 `http.stream_load_max_timeout`（默认 30 分钟），且不超过 `storage.txn_timeout`。超过上限时按上限截断，导入继续，响应带 `Warnings`。`timeout` 的单位设计建议为秒，实现时待确认。 |
 | `two_phase_commit` | 见下文「两阶段提交」。 |
 
-语义性的不支持请求头（例如 `merge_type`、`partial_columns`，以及同类的 `partitions`、`delete`、`sequence_col`、`hidden_columns`）**必须报错，不能静默忽略**。
+**未知请求头的处理（已定，计划行为，尚未在 `main` 上实现）：**
 
-其余未知请求头的最终策略（忽略并警告，或直接报错）**尚未最终确认**，本文不预先规定。实现落地前请不要依赖某一种处理方式。
+- 语义性的不支持请求头（`merge_type`、`partial_columns`、`partitions`、`delete`、`sequence_col`、`hidden_columns`）**返回错误**，不会被静默忽略。
+- 其余普通的未知请求头**被忽略**，并在响应的 `Warnings` 与 `Message` 中列出。
+- `columns` 表达式与 `where` 在阶段 0 返回 `Unsupported`（见上表）。
 
 `jsonpaths`、`json_root`、`compress_type` 不在本里程碑范围。`timezone` 与会话时区的对齐尚未确定，本文不描述其行为。
 
@@ -83,20 +85,20 @@ PUT /api/{db}/{table}/_stream_load
 | `TxnId` | 导入事务标识 |
 | `Label` | 本次使用的 label |
 | `Status` | `Success`、`Fail` 或 `Label Already Exists`。单机不会出现 `Publish Timeout`。 |
-| `Message` | 说明；失败时应包含原因，并可附带前 10 条错误样本。有警告时追加警告文字。 |
+| `Message` | 说明；失败时应包含原因，并附带前 10 条错误样本（已定）。有警告时追加警告文字。 |
 | `NumberTotalRows` | 总行数 |
 | `NumberLoadedRows` | 成功写入的行数 |
 | `NumberFilteredRows` | 过滤行数 |
 | `LoadBytes` | 读取的字节数 |
 | `LoadTimeMs` | 耗时（毫秒） |
-| `ErrorURL` | 存在错误行时，用于取回错误日志的 URL |
-| `ExistingJobStatus` | 仅在 **begin 路径**因 label 已被占用而拒绝时填写，见下文。提交期 `LabelTaken` **省略**该字段。 |
+| `ErrorURL` | 仅在存在错误行时返回，用于取回错误日志的 URL；没有错误行则不返回 |
+| `ExistingJobStatus` | 仅在 **begin 路径**因 label 已被占用而拒绝时填写，见下文。提交期 `LabelTaken` **省略**该字段（议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)）。 |
 | `Warnings` | 字符串数组；出现超时截断等提示时才出现。有警告时不改变 `Status`（仍可为 `Success`）。 |
 | `TwoPhaseCommit` | 本里程碑**恒为** `"false"`。 |
 
 设计还建议补充 `NumberUnselectedRows` 以及若干分阶段耗时。这些字段尚未实现，是否出现以实现为准。
 
-示例（展示计划形态，**不是**当前进程的实际输出）：
+示例（展示计划形态，**不是**当前进程的实际输出）。该响应对应的请求：加载 1,000,000 行，请求头显式设置了 `max_filter_ratio: 0.001` 与 `timeout: 7200`。`max_filter_ratio` 默认为 0，若不显式放宽，存在过滤行时整次导入会失败；示例中有 1 行被过滤，过滤率为 1e-6，未超过 0.001，所以仍是 `Success`。`timeout: 7200` 超过 30 分钟上限，被截断并产生 `Warnings`；存在过滤行，所以返回 `ErrorURL`。
 
 ```json
 {
@@ -158,7 +160,12 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 
 **并发与内存**：同步导入并发受 `[server] max_concurrent_loads` 限制（示例配置默认 16；该键已被解析，并用于 SQL `INSERT` 的准入）。超出时计划返回 `ResourceExhausted`，不排队。超过单次有效内存上限时，计划提前把已缓冲的 Segment（数据文件）刷出；若再接一次会使同步导入合计超限，则返回 `ResourceExhausted`。相关内存配置键目前多数仅出现在示例配置中，尚未全部接入配置结构。
 
-**错误日志**：过滤行写入本地错误日志（不进入对象存储，也不由快照回收管理）；响应带 `ErrorURL`，取回接口需认证。见 [HTTP 入口](./http-interfaces.md)。
+**错误行与错误日志**：
+
+- 每次导入只保存前 N 条错误行，超出部分只计数、不保存（已定）。N 可配置，设计建议默认 1000、配置名为 `http.load_error_log_max_rows`；**这个默认值与配置名只是建议，尚未确定，当前 `conf/ferrolap.toml` 与 `HttpConfig` 中也没有这一项**。
+- 只有存在错误行时，响应才带 `ErrorURL`；没有错误行则不返回。
+- `Message` 附带前 10 条错误样本（已定，见 M6 P0 清单）。设计文档里该数字仍标为建议，以 P0 清单为准。
+- 错误日志写入本地文件，不进入对象存储，也不由快照回收管理；取回接口需认证。见 [HTTP 入口](./http-interfaces.md)。
 
 ## 计划中的 curl 示例
 
