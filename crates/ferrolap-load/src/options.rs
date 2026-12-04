@@ -61,7 +61,9 @@ const SEMANTIC_UNSUPPORTED: &[&str] = &[
 /// Parse Stream Load headers into [`LoadOptions`].
 ///
 /// `headers` are `(name, value)` pairs. Names are compared case-insensitively.
-/// Duplicate names with different values are rejected. `where`, a `columns`
+/// A recognized header that appears twice with different values is rejected.
+/// An unknown header is ignored and listed in [`LoadOptions::warnings`], even
+/// when the same name is repeated with a different value. `where`, a `columns`
 /// list containing `=`, `two_phase_commit: true`, and non-CSV formats return
 /// [`ErrorKind::Unsupported`].
 pub fn parse_load_headers(
@@ -77,7 +79,7 @@ pub fn parse_load_headers(
         }
         let value = value.as_ref().to_owned();
         if let Some(previous) = map.get(&name) {
-            if previous != &value {
+            if previous != &value && known_header(&name) {
                 return Err(Error::invalid_argument(format!(
                     "header '{name}' appears more than once with different values"
                 )));
@@ -559,5 +561,19 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("x_custom"))
         );
+        let conflicted =
+            parse_load_headers(&[("x_custom", "1"), ("x_custom", "2")], &table(), limits())
+                .unwrap();
+        assert!(
+            conflicted
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("unknown header 'x_custom' ignored")),
+            "{:?}",
+            conflicted.warnings
+        );
+        let duplicate_label =
+            parse_load_headers(&[("label", "a"), ("label", "b")], &table(), limits()).unwrap_err();
+        assert_eq!(duplicate_label.kind(), &ErrorKind::InvalidArgument);
     }
 }
