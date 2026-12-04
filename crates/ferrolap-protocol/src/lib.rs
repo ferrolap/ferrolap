@@ -282,11 +282,37 @@ impl Future for ShutdownWait {
     }
 }
 
+/// 前端观察到的一条连接事件，供 `/metrics` 计数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionEvent {
+    /// 连接已接入并开始服务。
+    Accepted,
+    /// 连接结束。
+    Closed,
+    /// 连接在建立会话前被拒绝。
+    Rejected(RejectReason),
+}
+
+/// 拒绝连接的封闭原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectReason {
+    /// 认证失败。
+    AccessDenied,
+    /// 连接数达到上限。
+    Limit,
+    /// 进程正在关闭。
+    Closing,
+    /// 握手或请求无法解析。
+    Invalid,
+}
+
 /// Authentication, session management, and execution services used by frontends.
 #[async_trait]
 pub trait QueryBackend: Send + Sync + 'static {
     /// Authenticate client credentials and return the authenticated identity.
     async fn authenticate(&self, cred: &Credential) -> Result<Principal>;
+    /// 记录连接接入、结束或拒绝。默认不做任何事。
+    fn on_connection_event(&self, _event: ConnectionEvent) {}
     /// Open a session for an authenticated principal using the supplied options.
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle>;
     /// 使用握手连接和认证身份打开协议会话。

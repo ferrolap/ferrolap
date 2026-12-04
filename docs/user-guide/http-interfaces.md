@@ -12,30 +12,37 @@ last_updated: 2026-12-04
 
 # 与导入相关的 HTTP 入口
 
-本文面向阶段 0，软件尚未发布。只列出用户在导入与 Compaction 场景中会用到的 HTTP 路径，以及当前 `main`（`6b9d84e97d609d96e9d7d9e2448f114644ea4dc6`）上的真实状态。不枚举内部实现细节。
+本文面向阶段 0，软件尚未发布。只列出用户在导入与 Compaction 场景中会用到的 HTTP 路径，以及 `ferrolapd --config` 启动之后的真实行为。不枚举内部实现细节。
 
-> 适配层可构造 `/api/health` 和 `/metrics` 路由，`ferrolapd` 当前未装配也未监听 HTTP 端口。`ferrolap-server` 不依赖 `ferrolap-http`；`run_with` 只装配 MySQL 前端，`Server::listen` 只绑定 MySQL 端口。因此「适配层已实现」并不等于可以向正在运行的进程发送 HTTP 请求。本里程碑计划把这两条路径挂到默认 HTTP 端口（示例与总体方案中为 **8030**）并对外提供；那是实现目标，不是当前行为。
-
-`http.port` 与 `http.enabled` 目前出现在 `conf/ferrolap.toml`，但尚未写入 `HttpConfig`，启动时会被忽略。
+`ferrolapd --config` 会监听 HTTP。`http.enabled` 默认为 true，`http.port` 默认为 8030，两项都已进入 `HttpConfig`，启动时生效。`http.enabled = false` 时不绑定 HTTP；MySQL 仍按 `mysql.enabled`（默认 true）在 `mysql.port`（默认 9030）监听，进程保持运行，并在 SIGTERM / SIGINT 之后关闭。
 
 ## 存活检查：`GET /api/health`
 
-- **本里程碑计划**：进程存活 / 就绪可探测。
-- **适配层已实现、进程尚未对外提供**：常量 `HEALTH_PATH` 为 `/api/health`，处理函数返回纯文本 `ok`。没有额外的 JSON 字段，也没有鉴权。
-- 在 HTTP 监听接通之前，不能用该路径判断 `ferrolapd` 是否就绪。当前请继续通过 MySQL 协议探测，见 [连接 Ferrolap](./connect.md)。
+只有这一条路径，不另拆存活和就绪。没有鉴权。响应是 `application/json`。`live` 在能够回答时恒为 true。`ready` 仅在 `status` 为 `ok` 时为 true。HTTP 状态码跟随下面三种状态：
 
-计划示例（当前不可用）：
+| `status` | HTTP | 何时出现 |
+| --- | --- | --- |
+| `starting` | 503 | MetaStore 尚未打开，或 MySQL 已启用但端口尚未在监听 |
+| `shutting_down` | 503 | 进程正在关闭 |
+| `ok` | 200 | MetaStore 已打开、尚未关闭，且 MySQL 已禁用或已在监听 |
+
+字段还有 `checks.metastore`（`starting` / `open` / `closed`）、`checks.listeners.http`（能回答时为 `listening`）、`checks.listeners.mysql`（`listening` / `not_listening` / `disabled`）和 `checks.shutting_down`。HTTP 在 MetaStore 打开之前就能回答，因此启动过程中可以先看到 503 `starting`。
 
 ```bash
-curl "http://127.0.0.1:8030/api/health"
+curl -i "http://127.0.0.1:8030/api/health"
 ```
 
-期望正文（仅适配层现有行为）：`ok`。进程对外提供后，若响应形态有调整，以当时实现为准。
+就绪时正文形如：
+
+```json
+{"status":"ok","live":true,"ready":true,"checks":{"metastore":"open","listeners":{"http":"listening","mysql":"listening"},"shutting_down":false}}
+```
 
 ## 指标：`GET /metrics`
 
-- **本里程碑计划**：输出 Prometheus 文本格式指标；刮取时不得为填指标去加载 Snapshot。
-- **适配层已实现、进程尚未对外提供**：`METRICS_PATH` 为 `/metrics`。`render_metrics` 当前输出的系列如下，名称与口径应保持不变：
+Prometheus 文本。刮取不为了填指标去加载 Snapshot。没有 `process_*`，也没有 `ferrolap_build_info`。
+
+存储系列的名称和口径保持不变：
 
 | 系列 | 含义（简述） |
 | --- | --- |
@@ -47,8 +54,23 @@ curl "http://127.0.0.1:8030/api/health"
 
 标签目前仅为 `table_id`（适用于按表系列）。
 
-- **本里程碑计划补齐、当前尚未提供**：连接数、QPS、查询耗时、导入量、数据 Compaction 统计。导入侧具体系列名尚未冻结，本文不预先列出。
-- 没有单独的导入作业查询 HTTP 接口。导入历史类 `SHOW` / 系统表 **不在本里程碑提供**。
+已经接线、会随连接和语句变化的系列：
+
+| 系列 | 含义 |
+| --- | --- |
+| `ferrolap_connections{protocol}` | 当前连接数。`protocol` 为 `mysql` 或 `http`，按 TCP 连接计，不是按请求计 |
+| `ferrolap_connections_accepted_total{protocol}` | 已接受的连接 |
+| `ferrolap_connections_rejected_total{protocol,reason}` | 拒绝的连接。`reason` 为 `access_denied`、`limit`、`closing`、`invalid` |
+| `ferrolap_queries_total{protocol,stmt_kind,status}` | 已记录的语句。`stmt_kind` 为 `select`、`insert`、`ddl`、`other`；`status` 为 `ok`、`error`、`cancelled`、`timeout` |
+| `ferrolap_query_duration_seconds` | 语句耗时直方图，标签 `stmt_kind`。桶上界为 0.005、0.01、0.025、0.05、0.1、0.25、0.5、1、2.5、5、10、30、60、120、300、600 秒，以及 `+Inf` |
+
+QPS 用 `rate(ferrolap_queries_total[...])` 计算，没有单独的 QPS gauge。已记录的语句在引擎交回结果流时计入。当前这条路径的 `protocol` 为 `mysql`，`protocol="http"` 的查询计数保持 0。
+
+导入系列会输出。SQL `INSERT` 计入 `ferrolap_load_requests_total{job_kind="insert",status}`。`job_kind` 还有 `stream_load` 和 `files`，以及行数、字节、阶段耗时、`ferrolap_load_in_flight`、`ferrolap_load_timeout_clamped_total`。除 `INSERT` 的请求计数外，这些导入计数当前保持 0。
+
+Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrolap_compaction_in_flight{kind}` 会输出。`kind` 为 `data` 或 `manifest_merge`。当前没有任务去增加它们，数值保持 0。
+
+没有单独的导入作业查询 HTTP 接口。导入历史类 `SHOW` / 系统表 **不在本里程碑提供**。
 
 ## Stream Load：`PUT /api/{db}/{table}/_stream_load`
 

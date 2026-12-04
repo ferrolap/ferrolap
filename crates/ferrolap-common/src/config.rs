@@ -114,9 +114,26 @@ pub struct PostgresConfig {
 /// HTTP ingestion settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HttpConfig {
+    /// Whether to serve the HTTP listener. Defaults to true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// TCP port for health, metrics, and Stream Load. Defaults to 8030.
+    #[serde(default = "default_http_port")]
+    pub port: u16,
+    /// Maximum Stream Load body size, for example `"10GB"`.
+    #[serde(default = "default_stream_load_max_bytes")]
+    pub stream_load_max_bytes: String,
+    /// Stream Load timeout used when the request omits `timeout`.
+    #[serde(default = "default_stream_load_default_timeout")]
+    pub stream_load_default_timeout: String,
     /// Maximum Stream Load timeout as a duration string.
     #[serde(default = "default_stream_load_max_timeout")]
     pub stream_load_max_timeout: String,
+}
+
+impl HttpConfig {
+    /// Default HTTP listen port.
+    pub const DEFAULT_PORT: u16 = 8030;
 }
 
 /// Object storage and transaction settings.
@@ -446,6 +463,18 @@ fn default_mysql_max_connections() -> u32 {
     MysqlConfig::DEFAULT_MAX_CONNECTIONS
 }
 
+fn default_http_port() -> u16 {
+    HttpConfig::DEFAULT_PORT
+}
+
+fn default_stream_load_max_bytes() -> String {
+    "10GB".to_owned()
+}
+
+fn default_stream_load_default_timeout() -> String {
+    "10m".to_owned()
+}
+
 fn default_stream_load_max_timeout() -> String {
     "30m".to_owned()
 }
@@ -513,6 +542,10 @@ impl Default for MysqlConfig {
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
+            enabled: default_true(),
+            port: default_http_port(),
+            stream_load_max_bytes: default_stream_load_max_bytes(),
+            stream_load_default_timeout: default_stream_load_default_timeout(),
             stream_load_max_timeout: default_stream_load_max_timeout(),
         }
     }
@@ -661,6 +694,13 @@ impl Config {
         let orphan = parse_duration(&self.storage.orphan_grace_period)?;
         let txn = parse_duration(&self.storage.txn_timeout)?;
         let stream = parse_duration(&self.http.stream_load_max_timeout)?;
+        parse_duration(&self.http.stream_load_default_timeout)?;
+        parse_size(&self.http.stream_load_max_bytes).map_err(|_| {
+            Error::invalid_argument(format!(
+                "http.stream_load_max_bytes must be a size such as \"10GB\", got {:?}",
+                self.http.stream_load_max_bytes
+            ))
+        })?;
         let skew = parse_duration(&self.storage.gc_clock_skew_margin)?;
         parse_duration(&self.storage.snapshot_retention)?;
         let limit = txn.max(stream).checked_add(skew).ok_or_else(|| {

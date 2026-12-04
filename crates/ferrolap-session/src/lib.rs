@@ -24,8 +24,9 @@ use ferrolap_catalog::{
     MetaTxnManager, ReadOptions, TableMeta, TxnManager, TxnOwner, table_head_key,
 };
 use ferrolap_common::{
-    Config, DbId, Error, ErrorKind, Result, SchedulingGroupId, StorageCompactionConfig, TableId,
-    TxnId, parse_duration,
+    Config, DbId, Error, ErrorKind, LoadJob, LoadStatus, OpsMetrics, QueryStatus, Result,
+    SchedulingGroupId, StmtKind, StorageCompactionConfig, TableId, TxnId, WireProtocol,
+    parse_duration,
 };
 use ferrolap_protocol::{
     Credential, IdentifierPolicyKind, PreparedInfo, Principal, ProtocolConnection, QueryBackend,
@@ -149,6 +150,8 @@ pub struct Engine {
     sessions: Mutex<BTreeMap<u64, String>>,
     protocol_sessions: Mutex<BTreeMap<u64, Arc<SessionState>>>,
     queries: Mutex<BTreeMap<u64, RunningQuery>>,
+    /// 连接、查询、导入与 Compaction 计数。刮取时只读原子量。
+    ops: Arc<OpsMetrics>,
     query_slots: Semaphore,
     load_slots: Semaphore,
     max_concurrent_queries: usize,
@@ -357,6 +360,25 @@ impl Engine {
         objects: Arc<dyn ObjectStore>,
         storage: impl FnOnce(Arc<SnapshotCache>) -> Result<EngineStorage>,
     ) -> Result<Self> {
+        Self::open_with_ops(
+            config,
+            metadata,
+            objects,
+            storage,
+            Arc::new(OpsMetrics::new()),
+        )
+    }
+
+    /// 与 [`Self::open_with_storage`] 相同，但使用调用方的指标注册表。
+    ///
+    /// HTTP 在 MetaStore 打开之前就要计数，因此进程先建好注册表再交给引擎。
+    pub fn open_with_ops(
+        config: &Config,
+        metadata: Arc<dyn MetaStore>,
+        objects: Arc<dyn ObjectStore>,
+        storage: impl FnOnce(Arc<SnapshotCache>) -> Result<EngineStorage>,
+        ops: Arc<OpsMetrics>,
+    ) -> Result<Self> {
         config.validate()?;
         let concurrency = config.server.max_concurrent_queries;
         if concurrency > Semaphore::MAX_PERMITS {
@@ -469,6 +491,7 @@ impl Engine {
             sessions: Mutex::new(BTreeMap::new()),
             protocol_sessions: Mutex::new(BTreeMap::new()),
             queries: Mutex::new(BTreeMap::new()),
+            ops,
             query_slots: Semaphore::new(concurrency),
             load_slots: Semaphore::new(loads),
             max_concurrent_queries: concurrency,
@@ -501,6 +524,26 @@ impl Engine {
         self.close_all_sessions();
         self.background.shut_down();
         self.cleanup.drain();
+    }
+
+    /// 进程是否已开始拒绝新会话。
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// 连接、查询、导入与 Compaction 计数。与 `/metrics` 读的是同一份。
+    pub fn ops_metrics(&self) -> Arc<OpsMetrics> {
+        Arc::clone(&self.ops)
+    }
+
+    /// 当前已认证的协议会话数。
+    pub fn protocol_session_count(&self) -> u64 {
+        u64::try_from(self.protocol_sessions.lock().unwrap().len()).unwrap_or(u64::MAX)
+    }
+
+    /// 按库名和表名解析导入或 Compaction 的目标表。
+    pub async fn load_target(&self, database: &str, table: &str) -> Result<TableMeta> {
+        self.catalog_table(database, table).await
     }
 
     /// 非阻塞地拒绝新的后台任务和清理提交，不 join 工作线程。
@@ -1425,6 +1468,23 @@ async fn run_cancellable<T>(
     .await
 }
 
+fn statement_kind(sql: &str) -> StmtKind {
+    let Ok(mut statements) = parse_statements(sql) else {
+        return StmtKind::Other;
+    };
+    let Some(statement) = statements.pop() else {
+        return StmtKind::Other;
+    };
+    match statement {
+        ParsedStatement::Ddl(_) => StmtKind::Ddl,
+        ParsedStatement::Sql(ast) => match ast.as_ref() {
+            Statement::Insert(_) => StmtKind::Insert,
+            Statement::Query(_) | Statement::Explain { .. } => StmtKind::Select,
+            _ => StmtKind::Other,
+        },
+    }
+}
+
 impl EmbeddedSession<'_> {
     /// Return this process-local session's identifier.
     pub fn id(&self) -> u64 {
@@ -1433,6 +1493,29 @@ impl EmbeddedSession<'_> {
 
     /// Parse and execute one SQL statement using this session's current database.
     pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
+        let started = tokio::time::Instant::now();
+        let kind = statement_kind(sql);
+        let result = self.execute_sql_inner(sql).await;
+        let status = match &result {
+            Ok(_) => QueryStatus::Ok,
+            Err(error) => OpsMetrics::query_status(error.kind()),
+        };
+        self.engine
+            .ops
+            .record_query(WireProtocol::Mysql, kind, status, started.elapsed());
+        if kind == StmtKind::Insert {
+            let load_status = match &result {
+                Ok(_) => LoadStatus::Success,
+                Err(error) => LoadStatus::from_error_kind(error.kind()),
+            };
+            self.engine
+                .ops
+                .record_load_request(LoadJob::Insert, load_status);
+        }
+        result
+    }
+
+    async fn execute_sql_inner(&self, sql: &str) -> Result<QueryOutput> {
         if self.engine.shutting_down.load(Ordering::SeqCst) {
             return Err(Error::internal("engine is shut down"));
         }
@@ -1754,6 +1837,24 @@ impl QueryBackend for Engine {
     async fn authenticate(&self, cred: &Credential) -> Result<Principal> {
         let user = self.accounts.verify(cred)?;
         Ok(Principal { user })
+    }
+
+    fn on_connection_event(&self, event: ferrolap_protocol::ConnectionEvent) {
+        use ferrolap_common::RejectReason as OpsReason;
+        use ferrolap_protocol::{ConnectionEvent, RejectReason};
+        match event {
+            ConnectionEvent::Accepted => self.ops.connection_accepted(WireProtocol::Mysql),
+            ConnectionEvent::Closed => self.ops.connection_closed(WireProtocol::Mysql),
+            ConnectionEvent::Rejected(reason) => {
+                let reason = match reason {
+                    RejectReason::AccessDenied => OpsReason::AccessDenied,
+                    RejectReason::Limit => OpsReason::Limit,
+                    RejectReason::Closing => OpsReason::Closing,
+                    RejectReason::Invalid => OpsReason::Invalid,
+                };
+                self.ops.connection_rejected(WireProtocol::Mysql, reason);
+            }
+        }
     }
 
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle> {
