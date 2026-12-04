@@ -1221,8 +1221,12 @@ async fn commit_extras_with_ext_publishes_final_ext_with_visible() {
     clock.store(START + 7, Ordering::Relaxed);
     log.reset();
     let unchanged = manager.commit_extras(&handle);
-    let same = manager.commit_extras_with_ext(&handle, Bytes::copy_from_slice(INITIAL_EXT));
-    let replaced = manager.commit_extras_with_ext(&handle, Bytes::copy_from_slice(FINAL_EXT));
+    let same = manager
+        .commit_extras_with_ext(&handle, Bytes::copy_from_slice(INITIAL_EXT))
+        .unwrap();
+    let replaced = manager
+        .commit_extras_with_ext(&handle, Bytes::copy_from_slice(FINAL_EXT))
+        .unwrap();
     assert!(log.batches().is_empty());
     assert_eq!(log.reads(), 0);
     assert_eq!(same, unchanged);
@@ -1345,7 +1349,9 @@ async fn empty_ext_clears_begin_bytes() {
         .begin(stream_load("visible", INITIAL_EXT))
         .await
         .unwrap();
-    let extras = manager.commit_extras_with_ext(&visible, Bytes::new());
+    let extras = manager
+        .commit_extras_with_ext(&visible, Bytes::new())
+        .unwrap();
     let record = decode_txn_record(write_bytes(&extras.writes, visible.txn())).unwrap();
     assert_eq!(record.state, TxnState::Visible);
     assert!(record.ext.is_empty());
@@ -1392,8 +1398,12 @@ async fn concurrent_final_ext_keeps_one_complete_value() {
         .begin(stream_load("commit", INITIAL_EXT))
         .await
         .unwrap();
-    let left_ops = ops(manager.commit_extras_with_ext(&committing, left.clone()));
-    let right_ops = ops(manager.commit_extras_with_ext(&committing, right.clone()));
+    let left_ops = ops(manager
+        .commit_extras_with_ext(&committing, left.clone())
+        .unwrap());
+    let right_ops = ops(manager
+        .commit_extras_with_ext(&committing, right.clone())
+        .unwrap());
     let gate = Arc::new(tokio::sync::Barrier::new(2));
     let publish = |ops: Vec<MetaOp>| {
         let manager = Arc::clone(&manager);
@@ -1500,4 +1510,172 @@ async fn abort_with_ext_over_limit_rejects_prepare_and_accepts_aborted() {
         manager.get(visible.txn()).await.unwrap().unwrap().ext,
         initial
     );
+}
+
+/// After an oversized `write_batch` fails, and before `oversize_abort` reads
+/// the transaction, applies one caller-supplied batch on the inner store.
+struct OversizeGate {
+    inner: MemMetaStore,
+    after_too_large: Mutex<Option<Vec<MetaOp>>>,
+}
+
+impl OversizeGate {
+    fn new(inner: MemMetaStore) -> Self {
+        Self {
+            inner,
+            after_too_large: Mutex::new(None),
+        }
+    }
+
+    fn arm(&self, ops: Vec<MetaOp>) {
+        *self.after_too_large.lock().unwrap() = Some(ops);
+    }
+}
+
+#[async_trait::async_trait]
+impl MetaStore for OversizeGate {
+    async fn get(&self, key: &[u8], opt: ReadOptions) -> crate::MetaResult<Option<Bytes>> {
+        self.inner.get(key, opt).await
+    }
+
+    async fn list(
+        &self,
+        range: KeyRange,
+        limit: usize,
+        cursor: Option<crate::ListCursor>,
+        opt: ReadOptions,
+    ) -> crate::MetaResult<crate::ListPage> {
+        self.inner.list(range, limit, cursor, opt).await
+    }
+
+    async fn write_batch(&self, ops: Vec<MetaOp>) -> crate::MetaResult<BatchOutcome> {
+        let result = self.inner.write_batch(ops).await;
+        let injected = {
+            let mut slot = self.after_too_large.lock().unwrap();
+            if matches!(result, Err(crate::MetaError::TooLarge { .. })) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(ops) = injected {
+            self.inner
+                .write_batch(ops)
+                .await
+                .expect("interleaved transaction write");
+        }
+        result
+    }
+
+    async fn next_id(&self, seq: IdSequence, n: u64) -> crate::MetaResult<std::ops::Range<u64>> {
+        self.inner.next_id(seq, n).await
+    }
+
+    fn limits(&self) -> crate::MetaLimits {
+        self.inner.limits()
+    }
+
+    async fn get_many(
+        &self,
+        keys: &[MetaKey],
+        opt: ReadOptions,
+    ) -> crate::MetaResult<(crate::Revision, Vec<Option<Bytes>>)> {
+        self.inner.get_many(keys, opt).await
+    }
+
+    async fn lease_grant(&self, ttl: Duration) -> crate::MetaResult<crate::LeaseInfo> {
+        self.inner.lease_grant(ttl).await
+    }
+
+    async fn lease_keep_alive(&self, id: crate::LeaseId) -> crate::MetaResult<crate::LeaseInfo> {
+        self.inner.lease_keep_alive(id).await
+    }
+
+    async fn lease_revoke(&self, id: crate::LeaseId) -> crate::MetaResult<()> {
+        self.inner.lease_revoke(id).await
+    }
+
+    async fn watch(
+        &self,
+        range: KeyRange,
+        start: crate::WatchStart,
+    ) -> crate::MetaResult<crate::WatchStream> {
+        self.inner.watch(range, start).await
+    }
+}
+
+fn tight_store() -> MemMetaStore {
+    MemMetaStore::new()
+        .with_limits(MetaLimits {
+            max_value_bytes: 1024,
+            ..MetaLimits::phase0()
+        })
+        .unwrap()
+}
+
+/// The `None` arm is a control: no second write is armed, so the re-read still
+/// sees PREPARE. `Some` arms one put of a small ext that is neither the begin
+/// ext nor the oversized ext.
+#[tokio::test]
+async fn oversize_abort_with_ext_reread_sees_interleaved_state() {
+    let initial = Bytes::from_static(br#"{"loaded_rows":0}"#);
+    let raced_ext = Bytes::from_static(br#"{"racer":1}"#);
+    let huge = Bytes::from(vec![b'y'; 2048]);
+    assert_ne!(initial, raced_ext);
+    assert_ne!(raced_ext.as_ref(), huge.as_ref());
+    let reason = AbortReason {
+        message: "cancelled".into(),
+    };
+    for raced in [Some(TxnState::Aborted), Some(TxnState::Visible), None] {
+        let store = Arc::new(OversizeGate::new(tight_store()));
+        let manager = MetaTxnManager::new(
+            Arc::clone(&store),
+            OWNER,
+            Arc::new(|| START),
+            Duration::from_secs(10),
+        );
+        let handle = manager.begin(stream_load("load", &initial)).await.unwrap();
+        if let Some(state) = raced {
+            let mut record = decode_txn_record(handle.prepare_bytes()).unwrap();
+            record.state = state;
+            record.finish_ms = START;
+            record.ext = raced_ext.to_vec();
+            if state == TxnState::Aborted {
+                record.reason = "raced".into();
+            }
+            store.arm(vec![MetaOp::Put {
+                key: txn_key(handle.txn()),
+                value: encode_txn_record(&record).unwrap().into(),
+            }]);
+        }
+
+        let result = manager
+            .abort_with_ext(handle.clone(), reason.clone(), huge.clone())
+            .await;
+        let info = manager.get(handle.txn()).await.unwrap().unwrap();
+        match raced {
+            Some(TxnState::Aborted) => {
+                result.expect("re-read of ABORTED is success");
+                assert_eq!(info.state, TxnState::Aborted);
+                assert_eq!(info.reason.as_deref(), Some("raced"));
+                assert_eq!(info.ext, raced_ext);
+            }
+            Some(TxnState::Visible) => {
+                let error = result.expect_err("re-read of VISIBLE is Conflict");
+                assert_eq!(error.kind(), &ErrorKind::Conflict);
+                assert!(!error.retryable());
+                assert!(error.message().contains("VISIBLE"));
+                assert_eq!(info.state, TxnState::Visible);
+                assert_eq!(info.ext, raced_ext);
+            }
+            None => {
+                let error = result.expect_err("PREPARE control stays InvalidArgument");
+                assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
+                assert!(error.message().contains("exceeds"));
+                assert_eq!(info.state, TxnState::Prepare);
+                assert_eq!(info.ext, initial);
+            }
+            Some(state) => panic!("unexpected raced state {state}"),
+        }
+    }
 }

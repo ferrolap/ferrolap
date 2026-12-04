@@ -290,7 +290,9 @@ async fn final_ext_is_visible_after_real_committer() {
         .commit(
             suite.table,
             pending,
-            manager.commit_extras_with_ext(&handle, final_ext.clone()),
+            manager
+                .commit_extras_with_ext(&handle, final_ext.clone())
+                .unwrap(),
         )
         .await
         .unwrap();
