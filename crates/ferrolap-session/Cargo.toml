@@ -29,5 +29,6 @@ workspace = true
 
 [dev-dependencies]
 bytes = { workspace = true }
+parquet = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }
