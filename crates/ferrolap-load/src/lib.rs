@@ -7,6 +7,12 @@
 
 #![deny(missing_docs)]
 
+mod convert;
+mod csv;
+mod execute;
+mod ext;
+mod options;
+
 use arrow::datatypes::SchemaRef;
 use ferrolap_catalog::TableMeta;
 use ferrolap_common::{Error, Result};
@@ -41,6 +47,12 @@ pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
         "Stream Load execution is not implemented in the phase-0 scaffold",
     ))
 }
+
+pub use execute::{
+    BeforeCommitHook, LoadResponse, LoadStatus, StreamLoadJob, existing_job_status, run_stream_load,
+};
+pub use ext::LoadTxnExt;
+pub use options::{LoadOptions, TimeoutLimits, parse_load_headers};
 
 /// Return the unsupported error for two-phase preparation.
 pub fn prepare_two_phase() -> Result<()> {

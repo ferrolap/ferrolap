@@ -150,7 +150,7 @@ pub struct Engine {
     protocol_sessions: Mutex<BTreeMap<u64, Arc<SessionState>>>,
     queries: Mutex<BTreeMap<u64, RunningQuery>>,
     query_slots: Semaphore,
-    load_slots: Semaphore,
+    load_slots: Arc<Semaphore>,
     max_concurrent_queries: usize,
     queue_timeout: Duration,
     query_timeout: Duration,
@@ -196,6 +196,20 @@ pub struct Engine {
     manifest_merge_notify: Arc<Notify>,
     /// 串行化后台合并与同步收口，避免收口返回后仍有在途对象读取。
     manifest_merge_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Services a Stream Load uses to reserve a label, write rows, and publish them.
+pub struct LoadGateway {
+    /// Transaction manager. Labels live in its database namespace.
+    pub transactions: Arc<MetaTxnManager<dyn MetaStore>>,
+    /// Publishes the prepared write and the transaction extras in one batch.
+    pub committer: Arc<dyn CheckedCommitter>,
+    /// Opens a [`TableHandle`](ferrolap_storage_api::TableHandle) for `objects`.
+    pub format: Arc<dyn TableFormat>,
+    /// Object store shared with `format` and `committer`.
+    pub objects: Arc<dyn ObjectStore>,
+    /// `storage.txn_timeout`, already parsed.
+    pub txn_timeout: Duration,
 }
 
 /// 引擎使用的表格式、提交器与扫描入口（M4 Q7）。
@@ -470,7 +484,7 @@ impl Engine {
             protocol_sessions: Mutex::new(BTreeMap::new()),
             queries: Mutex::new(BTreeMap::new()),
             query_slots: Semaphore::new(concurrency),
-            load_slots: Semaphore::new(loads),
+            load_slots: Arc::new(Semaphore::new(loads)),
             max_concurrent_queries: concurrency,
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
@@ -1123,6 +1137,65 @@ impl Engine {
             self.queue_timeout,
             self.query_timeout,
         )
+    }
+
+    /// Check a plaintext password against `[[auth.users]]`.
+    ///
+    /// Unknown users and wrong passwords both return [`ErrorKind::AccessDenied`].
+    /// This is the HTTP Basic path; wire protocols use [`QueryBackend::authenticate`].
+    pub fn authenticate_password(&self, user: &str, password: &str) -> Result<Principal> {
+        let user = self.accounts.verify(&Credential {
+            user: user.to_owned(),
+            password: password.to_owned(),
+            ..Credential::default()
+        })?;
+        Ok(Principal { user })
+    }
+
+    /// Take one synchronous load slot without waiting.
+    ///
+    /// A full [`ServerConfig::max_concurrent_loads`](ferrolap_common::ServerConfig::max_concurrent_loads)
+    /// limit returns [`ErrorKind::ResourceExhausted`].
+    pub fn try_acquire_load(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.load_slots)
+            .try_acquire_owned()
+            .map_err(|_| {
+                Error::new(
+                    ErrorKind::ResourceExhausted,
+                    "server.max_concurrent_loads is full",
+                )
+            })
+    }
+
+    /// Resolve a database and table by the names in a Stream Load URL.
+    pub async fn lookup_table(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<(DatabaseMeta, TableMeta)> {
+        let database = self.database(database).await?;
+        let found = self
+            .catalog
+            .table_by_name(database.id, table)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::TableNotFound,
+                    format!("table '{}.{}' not found", database.name, table),
+                )
+            })?;
+        Ok((database, found))
+    }
+
+    /// Transaction, format, and commit handles for one Stream Load.
+    pub fn load_gateway(&self) -> LoadGateway {
+        LoadGateway {
+            transactions: Arc::clone(&self.transactions),
+            committer: Arc::clone(&self.committer),
+            format: Arc::clone(&self.format),
+            objects: Arc::clone(&self.objects),
+            txn_timeout: self.txn_timeout,
+        }
     }
 
     /// Builds metadata for an empty column-oriented Duplicate table in the given database.

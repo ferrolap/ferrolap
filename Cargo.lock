@@ -1561,11 +1561,21 @@ dependencies = [
 name = "ferrolap-http"
 version = "0.1.0"
 dependencies = [
+ "arrow",
  "axum",
+ "base64 0.23.1",
+ "bytes",
  "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-load",
+ "ferrolap-protocol",
  "ferrolap-session",
+ "ferrolap-storage-api",
+ "futures",
+ "http-body-util",
+ "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1573,11 +1583,17 @@ name = "ferrolap-load"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "bytes",
  "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-sql",
  "ferrolap-storage-api",
  "ferrolap-types",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

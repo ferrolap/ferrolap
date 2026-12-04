@@ -1,0 +1,492 @@
+//! Streaming CSV decoder for Stream Load.
+//!
+//! Quote state is kept across chunks. `\N` is NULL only when the field is
+//! unquoted. An empty field is an empty string. A row whose quote is still
+//! open at the end of the body is returned as malformed.
+
+use ferrolap_common::{Error, Result};
+
+/// One decoded field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CsvField {
+    /// Unquoted `\N`.
+    Null,
+    /// Raw field bytes, including an empty field.
+    Bytes(Vec<u8>),
+}
+
+/// One physical row after optional skipping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvRow {
+    /// 1-based row number in the body, counting skipped rows.
+    pub line: u64,
+    /// Fields. Empty when [`Self::malformed`] is set.
+    pub fields: Vec<CsvField>,
+    /// Lossy preview of the raw row, capped for error samples.
+    pub preview: String,
+    /// Set when the row cannot be split cleanly.
+    pub malformed: Option<&'static str>,
+}
+
+/// CSV dialect used by the decoder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvDialect {
+    /// Field separator. Must be non-empty.
+    pub separator: Vec<u8>,
+    /// Row delimiter. Must be non-empty and not a prefix of `separator`.
+    pub delimiter: Vec<u8>,
+    /// Enclosing byte, if quoting is enabled.
+    pub enclose: Option<u8>,
+    /// Escape byte. Inside quotes it makes the next byte literal.
+    pub escape: Option<u8>,
+    /// Physical rows to drop before returning data.
+    pub skip_rows: u64,
+}
+
+impl CsvDialect {
+    /// Reject empty or ambiguous separators.
+    pub fn validate(&self) -> Result<()> {
+        if self.separator.is_empty() || self.delimiter.is_empty() {
+            return Err(Error::invalid_argument(
+                "column_separator and row_delimiter must be non-empty",
+            ));
+        }
+        if self.separator == self.delimiter
+            || self.separator.starts_with(&self.delimiter)
+            || self.delimiter.starts_with(&self.separator)
+        {
+            return Err(Error::invalid_argument(
+                "column_separator and row_delimiter must not be prefixes of each other",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Incremental CSV parser.
+pub struct CsvParser {
+    dialect: CsvDialect,
+    buf: Vec<u8>,
+    pos: usize,
+    field: Vec<u8>,
+    fields: Vec<CsvField>,
+    raw: Vec<u8>,
+    in_quotes: bool,
+    quoted: bool,
+    escape_next: bool,
+    started: bool,
+    after_quote: bool,
+    broken: Option<&'static str>,
+    skip_left: u64,
+    line: u64,
+}
+
+impl CsvParser {
+    /// Build a parser. The dialect is validated.
+    pub fn new(dialect: CsvDialect) -> Result<Self> {
+        dialect.validate()?;
+        let skip_left = dialect.skip_rows;
+        Ok(Self {
+            dialect,
+            buf: Vec::new(),
+            pos: 0,
+            field: Vec::new(),
+            fields: Vec::new(),
+            raw: Vec::new(),
+            in_quotes: false,
+            quoted: false,
+            escape_next: false,
+            started: false,
+            after_quote: false,
+            broken: None,
+            skip_left,
+            line: 0,
+        })
+    }
+
+    /// Consume a chunk and return every row completed inside it.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<CsvRow> {
+        self.buf.extend_from_slice(chunk);
+        let rows = self.pump(false);
+        self.compact();
+        rows
+    }
+
+    /// End of body. A trailing partial row is emitted.
+    pub fn finish(&mut self) -> Vec<CsvRow> {
+        let rows = self.pump(true);
+        self.compact();
+        rows
+    }
+
+    fn pump(&mut self, eof: bool) -> Vec<CsvRow> {
+        let mut rows = Vec::new();
+        loop {
+            if self.pos >= self.buf.len() {
+                break;
+            }
+            if self.broken.is_some() {
+                match self.match_pat(&self.dialect.delimiter.clone(), eof) {
+                    Match::Yes => {
+                        self.consume_pat(self.dialect.delimiter.len());
+                        self.emit(&mut rows);
+                    }
+                    Match::Need => break,
+                    Match::No => {
+                        self.raw.push(self.buf[self.pos]);
+                        self.pos += 1;
+                    }
+                }
+                continue;
+            }
+            if self.in_quotes {
+                if !self.consume_quoted(eof) {
+                    break;
+                }
+                continue;
+            }
+            if self.after_quote {
+                let delim = self.dialect.delimiter.clone();
+                let sep = self.dialect.separator.clone();
+                match (self.match_pat(&delim, eof), self.match_pat(&sep, eof)) {
+                    (Match::Need, _) | (_, Match::Need) => break,
+                    (Match::Yes, _) => {
+                        self.finish_field();
+                        self.consume_pat(delim.len());
+                        self.emit(&mut rows);
+                    }
+                    (_, Match::Yes) => {
+                        self.finish_field();
+                        self.consume_pat(sep.len());
+                    }
+                    (Match::No, Match::No) if eof && self.pos + 1 >= self.buf.len() => {
+                        // A closed quote at the very end is a complete field.
+                        // Bytes before that were already handled. Reaching here
+                        // with leftover non-separator bytes is junk.
+                        self.break_row("junk after closing quote");
+                    }
+                    (Match::No, Match::No) => {
+                        self.break_row("junk after closing quote");
+                    }
+                }
+                continue;
+            }
+            let delim = self.dialect.delimiter.clone();
+            let sep = self.dialect.separator.clone();
+            match (self.match_pat(&delim, eof), self.match_pat(&sep, eof)) {
+                (Match::Need, _) | (_, Match::Need) => break,
+                (Match::Yes, _) => {
+                    self.consume_pat(delim.len());
+                    self.finish_field();
+                    self.emit(&mut rows);
+                }
+                (_, Match::Yes) => {
+                    self.consume_pat(sep.len());
+                    self.finish_field();
+                }
+                (Match::No, Match::No) => {
+                    let byte = self.buf[self.pos];
+                    if !self.started && self.dialect.enclose == Some(byte) && self.field.is_empty()
+                    {
+                        self.in_quotes = true;
+                        self.quoted = true;
+                        self.started = true;
+                        self.raw.push(byte);
+                        self.pos += 1;
+                    } else {
+                        self.field.push(byte);
+                        self.raw.push(byte);
+                        self.started = true;
+                        self.pos += 1;
+                    }
+                }
+            }
+        }
+        if eof {
+            if self.in_quotes || self.escape_next {
+                self.broken = Some("unclosed quoted field");
+                self.in_quotes = false;
+                self.escape_next = false;
+            }
+            if self.started
+                || !self.fields.is_empty()
+                || !self.field.is_empty()
+                || self.broken.is_some()
+            {
+                if self.broken.is_none() {
+                    self.finish_field();
+                }
+                self.emit(&mut rows);
+            }
+        }
+        rows
+    }
+
+    /// Returns false when more bytes are required.
+    fn consume_quoted(&mut self, eof: bool) -> bool {
+        let byte = self.buf[self.pos];
+        if self.escape_next {
+            self.field.push(byte);
+            self.raw.push(byte);
+            self.escape_next = false;
+            self.pos += 1;
+            return true;
+        }
+        if self.dialect.escape == Some(byte) {
+            if self.pos + 1 >= self.buf.len() && !eof {
+                return false;
+            }
+            if self.pos + 1 >= self.buf.len() {
+                self.raw.push(byte);
+                self.pos += 1;
+                self.escape_next = true;
+                return true;
+            }
+            self.raw.push(byte);
+            self.pos += 1;
+            self.escape_next = true;
+            return true;
+        }
+        if self.dialect.enclose == Some(byte) {
+            let doubled =
+                self.dialect.escape.is_none() || self.dialect.escape == self.dialect.enclose;
+            if doubled {
+                if self.pos + 1 >= self.buf.len() && !eof {
+                    return false;
+                }
+                if self.pos + 1 < self.buf.len() && self.buf[self.pos + 1] == byte {
+                    self.field.push(byte);
+                    self.raw.push(byte);
+                    self.raw.push(byte);
+                    self.pos += 2;
+                    return true;
+                }
+            }
+            self.raw.push(byte);
+            self.pos += 1;
+            self.in_quotes = false;
+            self.after_quote = true;
+            self.started = true;
+            return true;
+        }
+        self.field.push(byte);
+        self.raw.push(byte);
+        self.pos += 1;
+        true
+    }
+
+    fn break_row(&mut self, reason: &'static str) {
+        self.broken = Some(reason);
+        self.after_quote = false;
+        self.in_quotes = false;
+        self.started = true;
+    }
+
+    fn finish_field(&mut self) {
+        let value = std::mem::take(&mut self.field);
+        let quoted = self.quoted;
+        self.quoted = false;
+        self.started = false;
+        self.after_quote = false;
+        if !quoted && value == b"\\N" {
+            self.fields.push(CsvField::Null);
+        } else {
+            self.fields.push(CsvField::Bytes(value));
+        }
+    }
+
+    fn emit(&mut self, rows: &mut Vec<CsvRow>) {
+        let fields = std::mem::take(&mut self.fields);
+        let raw = std::mem::take(&mut self.raw);
+        let malformed = self.broken.take();
+        self.field.clear();
+        self.started = false;
+        self.quoted = false;
+        self.after_quote = false;
+        self.in_quotes = false;
+        self.escape_next = false;
+        self.line += 1;
+        let line = self.line;
+        if self.skip_left > 0 {
+            self.skip_left -= 1;
+            return;
+        }
+        let mut preview = String::from_utf8_lossy(&raw).into_owned();
+        if preview.len() > 200 {
+            let mut end = 200;
+            while end > 0 && !preview.is_char_boundary(end) {
+                end -= 1;
+            }
+            preview.truncate(end);
+        }
+        rows.push(CsvRow {
+            line,
+            fields,
+            preview,
+            malformed,
+        });
+    }
+
+    fn consume_pat(&mut self, len: usize) {
+        self.raw
+            .extend_from_slice(&self.buf[self.pos..self.pos + len]);
+        self.pos += len;
+        self.started = true;
+    }
+
+    fn match_pat(&self, pat: &[u8], eof: bool) -> Match {
+        let rest = &self.buf[self.pos..];
+        if rest.len() >= pat.len() {
+            if rest.starts_with(pat) {
+                Match::Yes
+            } else {
+                Match::No
+            }
+        } else if eof {
+            Match::No
+        } else if pat.starts_with(rest) {
+            Match::Need
+        } else {
+            Match::No
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.pos > 0 && (self.pos == self.buf.len() || self.pos > 4096) {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+}
+
+enum Match {
+    Yes,
+    No,
+    Need,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dialect() -> CsvDialect {
+        CsvDialect {
+            separator: b"\t".to_vec(),
+            delimiter: b"\n".to_vec(),
+            enclose: None,
+            escape: None,
+            skip_rows: 0,
+        }
+    }
+
+    fn parse(dialect: CsvDialect, chunks: &[&[u8]]) -> Vec<CsvRow> {
+        let mut parser = CsvParser::new(dialect).unwrap();
+        let mut rows = Vec::new();
+        for chunk in chunks {
+            rows.extend(parser.push(chunk));
+        }
+        rows.extend(parser.finish());
+        rows
+    }
+
+    #[test]
+    fn null_empty_and_plain_fields() {
+        let rows = parse(dialect(), &[b"a\t\\N\t\n"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].fields,
+            vec![
+                CsvField::Bytes(b"a".to_vec()),
+                CsvField::Null,
+                CsvField::Bytes(Vec::new()),
+            ]
+        );
+        let quoted_null = parse(
+            CsvDialect {
+                enclose: Some(b'"'),
+                ..dialect()
+            },
+            &[b"\"\\N\"\n"],
+        );
+        assert_eq!(
+            quoted_null[0].fields,
+            vec![CsvField::Bytes(b"\\N".to_vec())]
+        );
+    }
+
+    #[test]
+    fn quoted_field_spans_chunks_and_holds_delimiters() {
+        let rows = parse(
+            CsvDialect {
+                enclose: Some(b'"'),
+                escape: Some(b'\\'),
+                ..dialect()
+            },
+            &[b"1\t\"hel", b"lo\nwor\\\"ld\"\n"],
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].malformed.is_none(), "{rows:?}");
+        assert_eq!(
+            rows[0].fields,
+            vec![
+                CsvField::Bytes(b"1".to_vec()),
+                CsvField::Bytes(b"hello\nwor\"ld".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn doubled_quote_without_escape_is_literal() {
+        let rows = parse(
+            CsvDialect {
+                enclose: Some(b'"'),
+                separator: b",".to_vec(),
+                ..dialect()
+            },
+            &[b"\"a\"\"b\",c\n"],
+        );
+        assert_eq!(
+            rows[0].fields,
+            vec![
+                CsvField::Bytes(b"a\"b".to_vec()),
+                CsvField::Bytes(b"c".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn skip_header_drops_physical_rows() {
+        let rows = parse(
+            CsvDialect {
+                skip_rows: 1,
+                ..dialect()
+            },
+            &[b"id\tname\n1\ta\n"],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line, 2);
+        assert_eq!(rows[0].fields[0], CsvField::Bytes(b"1".to_vec()));
+    }
+
+    #[test]
+    fn last_row_without_newline_is_kept() {
+        let rows = parse(dialect(), &[b"a\tb"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fields.len(), 2);
+        let empty = parse(dialect(), &[b""]);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn unclosed_quote_is_malformed() {
+        let rows = parse(
+            CsvDialect {
+                enclose: Some(b'"'),
+                ..dialect()
+            },
+            &[b"\"abc"],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].malformed, Some("unclosed quoted field"));
+    }
+}

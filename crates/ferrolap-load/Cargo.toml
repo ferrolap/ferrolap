@@ -16,11 +16,20 @@ kafka = []
 
 [dependencies]
 arrow = { workspace = true }
+bytes = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-sql = { workspace = true }
 ferrolap-storage-api = { workspace = true }
 ferrolap-types = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+ferrolap-catalog = { workspace = true, features = ["mem-store"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

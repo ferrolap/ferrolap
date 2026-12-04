@@ -114,9 +114,42 @@ pub struct PostgresConfig {
 /// HTTP ingestion settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HttpConfig {
+    /// Whether the HTTP listener should be enabled. The listener itself is
+    /// mounted by the process host; this field only records the setting.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// HTTP listen port. Defaults to 8030.
+    #[serde(default = "default_http_port")]
+    pub port: u16,
+    /// Maximum Stream Load request body as a size string. Defaults to `10GB`.
+    #[serde(default = "default_stream_load_max_bytes")]
+    pub stream_load_max_bytes: String,
     /// Maximum Stream Load timeout as a duration string.
     #[serde(default = "default_stream_load_max_timeout")]
     pub stream_load_max_timeout: String,
+}
+
+impl HttpConfig {
+    /// Default HTTP listen port.
+    pub const DEFAULT_PORT: u16 = 8030;
+
+    /// Parse [`Self::stream_load_max_bytes`].
+    pub fn stream_load_max_bytes(&self) -> Result<u64> {
+        let bytes = parse_size(&self.stream_load_max_bytes).map_err(|_| {
+            Error::invalid_argument(format!(
+                "http.stream_load_max_bytes must be a size such as \"10GB\", got {:?}",
+                self.stream_load_max_bytes
+            ))
+        })?;
+        if bytes == 0 {
+            return Err(Error::invalid_argument(
+                "http.stream_load_max_bytes must be positive",
+            ));
+        }
+        u64::try_from(bytes).map_err(|_| {
+            Error::invalid_argument("http.stream_load_max_bytes does not fit into u64")
+        })
+    }
 }
 
 /// Object storage and transaction settings.
@@ -446,6 +479,14 @@ fn default_mysql_max_connections() -> u32 {
     MysqlConfig::DEFAULT_MAX_CONNECTIONS
 }
 
+fn default_http_port() -> u16 {
+    HttpConfig::DEFAULT_PORT
+}
+
+fn default_stream_load_max_bytes() -> String {
+    "10GB".to_owned()
+}
+
 fn default_stream_load_max_timeout() -> String {
     "30m".to_owned()
 }
@@ -513,6 +554,9 @@ impl Default for MysqlConfig {
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
+            enabled: default_true(),
+            port: default_http_port(),
+            stream_load_max_bytes: default_stream_load_max_bytes(),
             stream_load_max_timeout: default_stream_load_max_timeout(),
         }
     }
@@ -659,6 +703,7 @@ impl Config {
         let orphan = parse_duration(&self.storage.orphan_grace_period)?;
         let txn = parse_duration(&self.storage.txn_timeout)?;
         let stream = parse_duration(&self.http.stream_load_max_timeout)?;
+        self.http.stream_load_max_bytes()?;
         let skew = parse_duration(&self.storage.gc_clock_skew_margin)?;
         parse_duration(&self.storage.snapshot_retention)?;
         let limit = txn.max(stream).checked_add(skew).ok_or_else(|| {
@@ -1233,6 +1278,19 @@ mod tests {
         let err = cfg.validate().unwrap_err();
         assert_eq!(err.kind(), &crate::ErrorKind::Internal);
         assert!(err.message().contains("timeout ceiling overflowed"));
+    }
+
+    #[test]
+    fn http_stream_load_limits_follow_the_sample() {
+        let cfg = Config::load_str(include_str!("../../../conf/ferrolap.toml")).unwrap();
+        assert!(cfg.http.enabled);
+        assert_eq!(cfg.http.port, HttpConfig::DEFAULT_PORT);
+        assert_eq!(cfg.http.stream_load_max_bytes().unwrap(), 10u64 << 30);
+        assert_eq!(cfg.http.stream_load_max_timeout, "30m");
+        let defaults = Config::load_str("").unwrap();
+        assert_eq!(defaults.http.stream_load_max_bytes().unwrap(), 10u64 << 30);
+        let cfg = Config::load_str("[http]\nstream_load_max_bytes = \"0\"\n").unwrap();
+        assert!(cfg.http.stream_load_max_bytes().is_err());
     }
 
     #[test]
