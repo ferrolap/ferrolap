@@ -49,6 +49,8 @@ const DEFAULTS: &[(&str, DefaultValue, bool)] = &[
     ("system_time_zone", Text("UTC"), false),
     ("time_zone", Text("SYSTEM"), true),
     ("transaction_isolation", Text("REPEATABLE-READ"), true),
+    // Stored only. SET is accepted, but statements still commit independently.
+    ("transaction_read_only", Switch(false), true),
     ("version_comment", Text("Ferrolap"), false),
     ("wait_timeout", Integer(28800), true),
 ];
