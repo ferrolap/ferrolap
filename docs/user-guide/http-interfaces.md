@@ -74,7 +74,7 @@ Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrola
 
 ## Stream Load：`PUT /api/{db}/{table}/_stream_load`
 
-HTTP 路由已注册。它做 Basic 认证、header 解析、请求体上限检查和 JSON 响应，然后调用已有的 `ferrolap_load::execute_stream_load`。该函数在键模型检查之后仍返回未实现。`run_stream_load` 的接线等 data-ingest 的 #137，本轮不切换。接口说明见 [Stream Load](./stream-load.md)。
+HTTP 路由已注册。认证成功后调用 `stream_load_job_from_headers` 和 `run_stream_load`，响应正文是 `LoadResponse` 的 JSON。认证失败在读取请求体之前返回 401。`format=json` 与 `ErrorURL` 仍未提供。接口说明见 [Stream Load](./stream-load.md)。
 
 ## 错误日志：`GET /api/_load_error_log`
 

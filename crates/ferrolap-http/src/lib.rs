@@ -12,18 +12,15 @@ mod health;
 mod readiness;
 mod serve;
 mod stream;
-mod stream_load_api;
 
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use ferrolap_catalog::TableMeta;
 use ferrolap_common::OpsMetrics;
 use ferrolap_common::Result;
 use ferrolap_common::TableId;
-use ferrolap_load::execute_stream_load;
 use ferrolap_session::{
     CountingMetadataCache, Engine, MetadataCacheMetrics, SnapshotCache, SnapshotCacheMetrics,
     StagingGcMetrics, StagingGcMetricsSnapshot, TableGcGauge, TableGcMetrics, TableHeadGauge,
@@ -31,7 +28,6 @@ use ferrolap_session::{
 };
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
-use stream_load_api::{Phase0StreamLoad, StreamLoadApi};
 
 use std::sync::Arc;
 
@@ -271,8 +267,10 @@ pub struct HttpLimits {
     pub max_bytes: u64,
     /// 未带 `timeout` 时使用的超时。
     pub default_timeout: Duration,
-    /// `timeout` 的上限，已与事务超时取较小值。
+    /// `http.stream_load_max_timeout`。
     pub max_timeout: Duration,
+    /// `storage.txn_timeout`。有效超时不会超过它。
+    pub txn_timeout: Duration,
 }
 
 impl Default for HttpLimits {
@@ -281,6 +279,7 @@ impl Default for HttpLimits {
             max_bytes: 10 * 1024 * 1024 * 1024,
             default_timeout: Duration::from_secs(600),
             max_timeout: Duration::from_secs(1800),
+            txn_timeout: Duration::from_secs(1800),
         }
     }
 }
@@ -291,16 +290,16 @@ impl HttpLimits {
         let default_timeout =
             ferrolap_common::parse_duration(&config.http.stream_load_default_timeout)?;
         let stream_max = ferrolap_common::parse_duration(&config.http.stream_load_max_timeout)?;
-        let txn = ferrolap_common::parse_duration(&config.storage.txn_timeout)?;
-        let max_timeout = stream_max.min(txn);
+        let txn_timeout = ferrolap_common::parse_duration(&config.storage.txn_timeout)?;
         let max_bytes = u64::try_from(ferrolap_common::parse_size(
             &config.http.stream_load_max_bytes,
         )?)
         .unwrap_or(u64::MAX);
         Ok(Self {
             max_bytes,
-            default_timeout: default_timeout.min(max_timeout),
-            max_timeout,
+            default_timeout: default_timeout.min(stream_max.min(txn_timeout)),
+            max_timeout: stream_max,
+            txn_timeout,
         })
     }
 }
@@ -311,33 +310,32 @@ pub(crate) struct AppState {
     readiness: Arc<Readiness>,
     ops: Arc<Mutex<Arc<OpsMetrics>>>,
     engine: Arc<Mutex<Option<Arc<Engine>>>>,
-    pub(crate) loads: Arc<dyn StreamLoadApi>,
     pub(crate) compact: Arc<dyn compact::ManualCompact>,
     pub(crate) limits: HttpLimits,
+    /// 测试在提交前抢走 label。生产路径保持空。
+    pub(crate) before_commit: Arc<Mutex<Option<ferrolap_load::BeforeCommitHook>>>,
 }
 
 impl AppState {
     fn starting(mysql_enabled: bool, ops: Arc<OpsMetrics>) -> Self {
-        Self::assemble(mysql_enabled, ops, HttpLimits::default(), None, None)
+        Self::assemble(mysql_enabled, ops, HttpLimits::default(), None)
     }
 
     pub(crate) fn assemble(
         mysql_enabled: bool,
         ops: Arc<OpsMetrics>,
         limits: HttpLimits,
-        loads: Option<Arc<dyn StreamLoadApi>>,
         compact: Option<Arc<dyn compact::ManualCompact>>,
     ) -> Self {
-        let loads = loads.unwrap_or_else(|| Arc::new(Phase0StreamLoad));
         let compact =
             compact.unwrap_or_else(|| Arc::new(compact::CompactGate::phase0(Arc::clone(&ops))));
         Self {
             readiness: Readiness::starting(mysql_enabled),
             ops: Arc::new(Mutex::new(ops)),
             engine: Arc::new(Mutex::new(None)),
-            loads,
             compact,
             limits,
+            before_commit: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -413,27 +411,14 @@ async fn metrics(State(state): State<AppState>) -> Response {
     response
 }
 
-/// Check the table and invoke the Stream Load scaffold.
-pub fn stream_load(table: &TableMeta) -> Result<()> {
-    execute_stream_load(table)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrolap_catalog::{KeysType, Orientation, TableMeta};
-    use ferrolap_common::{DbId, ErrorKind, TableId};
 
     #[test]
-    fn health_router_builds_and_pk_load_fails() {
+    fn health_router_builds() {
         let engine = Arc::new(Engine::open());
         let _router = health_router(engine);
-        let mut table = TableMeta::duplicate_column(TableId(1), DbId(8), "t", Vec::new());
-        table.keys_type = KeysType::PrimaryKeys;
-        table.orientation = Orientation::Row;
-        let err = stream_load(&table).unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(err.message().contains("phase 0"));
     }
 
     #[test]

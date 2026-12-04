@@ -546,6 +546,24 @@ impl Engine {
         self.catalog_table(database, table).await
     }
 
+    /// 本进程的事务管理器。Stream Load 用它保留 label。
+    pub fn txn_manager(&self) -> &dyn TxnManager {
+        self.transactions.as_ref()
+    }
+
+    /// 打开这张表的存储句柄。对象存储与进程组装时用的是同一份。
+    pub fn open_load_handle(
+        &self,
+        table: &TableMeta,
+    ) -> Result<Arc<dyn ferrolap_storage_api::TableHandle>> {
+        self.format.open(table, Arc::clone(&self.objects))
+    }
+
+    /// 本进程的提交器。
+    pub fn load_committer(&self) -> &dyn ferrolap_storage_api::Committer {
+        self.committer.as_ref()
+    }
+
     /// 非阻塞地拒绝新的后台任务和清理提交，不 join 工作线程。
     ///
     /// 供 `Server` 的 Drop 兜底使用：在取消会话之前先封住新写入入口，
