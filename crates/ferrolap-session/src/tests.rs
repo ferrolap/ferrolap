@@ -1815,6 +1815,18 @@ async fn transaction_read_only_defaults_off_and_select_returns_int64() {
     );
     assert_eq!(integer_at(&current, 0), 0);
     assert_eq!(integer_at(&current, 1), 0);
+    let global_value = batch(
+        session
+            .execute_sql("SELECT @@global.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        global_value.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&global_value, 0), 0);
     let shown = batch(
         session
             .execute_sql("SHOW VARIABLES LIKE 'transaction_read_only'")
@@ -1849,6 +1861,18 @@ async fn transaction_read_only_defaults_off_and_select_returns_int64() {
     );
     assert_eq!(integer_at(&current, 0), 1);
     assert_eq!(integer_at(&current, 1), 1);
+    let global_value = batch(
+        session
+            .execute_sql("SELECT @@global.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        global_value.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&global_value, 0), 0);
     let untouched = batch(
         other
             .execute_sql("SELECT @@session.transaction_read_only")
@@ -1906,6 +1930,107 @@ async fn transaction_read_only_defaults_off_and_select_returns_int64() {
     )
     .await;
     assert_eq!(text_at(&shown, 1, 0), Some("OFF"));
+
+    for (sql, expected) in [
+        ("SET transaction_read_only = 1", 1),
+        ("SET transaction_read_only = 0", 0),
+        ("SET transaction_read_only = TRUE", 1),
+        ("SET transaction_read_only = FALSE", 0),
+    ] {
+        assert!(
+            matches!(
+                session.execute_sql(sql).await.unwrap(),
+                QueryOutput::Affected { warnings: 0, .. }
+            ),
+            "{sql}"
+        );
+        let current = batch(
+            session
+                .execute_sql("SELECT @@transaction_read_only, @@session.transaction_read_only")
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            current.schema().field(0).data_type(),
+            &arrow::datatypes::DataType::Int64,
+            "{sql}"
+        );
+        assert_eq!(
+            current.schema().field(1).data_type(),
+            &arrow::datatypes::DataType::Int64,
+            "{sql}"
+        );
+        assert_eq!(integer_at(&current, 0), expected, "{sql}");
+        assert_eq!(integer_at(&current, 1), expected, "{sql}");
+    }
+    let Err(error) = session.execute_sql("SET transaction_read_only = 2").await else {
+        panic!("invalid assignment succeeded");
+    };
+    assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
+    let unchanged = batch(
+        session
+            .execute_sql("SELECT @@transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&unchanged, 0), 0);
+
+    for sql in [
+        "SET GLOBAL transaction_read_only = ON",
+        "SET @@GLOBAL.transaction_read_only = 1",
+        "SET GLOBAL @@session.transaction_read_only = 1",
+        "SET SESSION @@global.transaction_read_only = 1",
+    ] {
+        let Err(error) = session.execute_sql(sql).await else {
+            panic!("global assignment succeeded: {sql}");
+        };
+        assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}");
+    }
+    let current = batch(
+        session
+            .execute_sql("SELECT @@transaction_read_only, @@global.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        current.schema().field(1).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&current, 0), 0);
+    assert_eq!(integer_at(&current, 1), 0);
+
+    for sql in [
+        "CREATE DATABASE Db",
+        "USE Db",
+        "CREATE TABLE T (Id INT NOT NULL, Note VARCHAR(30))",
+        "SET transaction_read_only = ON",
+    ] {
+        session.execute_sql(sql).await.unwrap();
+    }
+    assert_eq!(
+        affected(&session, "INSERT INTO T VALUES (7, 'kept')").await,
+        1
+    );
+    let written = batch(
+        session
+            .execute_sql("SELECT CAST(Id AS BIGINT), Note FROM T")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&written, 0), 7);
+    assert_eq!(text_at(&written, 1, 0), Some("kept"));
+    let flag = batch(
+        session
+            .execute_sql("SELECT @@session.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&flag, 0), 1);
 }
 
 #[tokio::test]
