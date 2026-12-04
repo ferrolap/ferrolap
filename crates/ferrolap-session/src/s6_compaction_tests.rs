@@ -181,8 +181,9 @@ async fn default_off_matches_m4_file_growth() {
     assert_eq!(count_star(&session).await, 12);
 }
 
-/// 开启后用 INSERT 模拟多轮单行写入（Stream Load 主路径尚未落地）。
-/// 每轮写入不超过文件数上限，同步收口后不得触发 `max_files_per_table`。
+/// 开启后用连续单行 INSERT 模拟多轮写入（Stream Load 主路径尚未落地）。
+/// 写入序列中不主动调用合并；每条 INSERT 都必须成功，由后台调度把文件数
+/// 维持在 `max_files_per_table` 以内。
 #[tokio::test]
 async fn enabled_inserts_stay_within_file_limit() {
     const LIMIT: u32 = 32;
@@ -194,18 +195,24 @@ async fn enabled_inserts_stay_within_file_limit() {
     const N: i32 = 80;
     for id in 1..=N {
         insert_row(&session, id).await;
-        if id % 8 == 0 {
-            engine.compact_due_tables().await.unwrap();
-        }
     }
-    engine.compact_due_tables().await.unwrap();
     let table = first_table(&engine).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let files = file_count(&engine, table).await;
+        if files <= LIMIT && files < N as u32 {
+            break;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("开启 Compaction 后等待超时，文件数 {files}，上限 {LIMIT}，插入 {N}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let files = file_count(&engine, table).await;
     assert!(
         files <= LIMIT,
         "开启 Compaction 后文件数 {files} 应不超过 max_files_per_table {LIMIT}"
     );
-    assert!(files < N as u32, "应已合并小文件，得到 {files}，插入 {N}");
     assert_eq!(count_star(&session).await, i64::from(N));
 }
 

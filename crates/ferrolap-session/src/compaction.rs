@@ -191,6 +191,7 @@ impl Engine {
                         txn_timeout,
                         inflight: Arc::clone(&inflight),
                         notify: Arc::clone(&notify),
+                        dirty: Some(Arc::clone(&dirty)),
                     };
                     let _ =
                         compact_table_until_idle(&catalog, &env, table, None, None, false).await;
@@ -267,6 +268,7 @@ impl Engine {
                 txn_timeout: self.txn_timeout,
                 inflight: Arc::clone(&self.compaction_inflight),
                 notify: Arc::clone(&self.compaction_notify),
+                dirty: None,
             };
             let one = compact_table_until_idle(
                 &self.catalog,
@@ -408,6 +410,7 @@ impl Engine {
                 txn_timeout: env_timeout,
                 inflight,
                 notify: env_notify,
+                dirty: None,
             };
             let _ =
                 compact_table_until_idle(&catalog, &env, table_id, None, Some(first), true).await;
@@ -489,6 +492,7 @@ struct CompactEnv<'a> {
     txn_timeout: Duration,
     inflight: InflightMap,
     notify: Arc<Notify>,
+    dirty: Option<Arc<Mutex<HashSet<TableId>>>>,
 }
 
 struct CompactTxnGuard {
@@ -630,6 +634,7 @@ where
         txn_timeout,
         inflight,
         notify,
+        dirty,
     } = env;
     let params = *params;
     let txn_timeout = *txn_timeout;
@@ -711,6 +716,13 @@ where
                         "compaction already running on this table".into(),
                     )
                     .await;
+                    // 本次唤醒已被消费；把表放回脏队列，等占用释放后再查。
+                    if let Some(dirty) = dirty {
+                        dirty
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(table);
+                    }
                     return Ok(stats);
                 }
             }
