@@ -333,9 +333,16 @@ pub trait TxnManager: Send + Sync {
     /// already ABORTED stays unchanged, matching [`Self::abort`], even when the
     /// replacement would exceed the metadata batch limits. If the transaction
     /// is still PREPARE and the abort batch is too large, [`crate::MetaTxnManager`]
-    /// returns `InvalidArgument` and leaves the record PREPARE. The default
-    /// implementation returns `Unsupported`. [`crate::MetaTxnManager`] writes
-    /// the state and `ext` in one batch.
+    /// returns `InvalidArgument` and leaves the record PREPARE.
+    ///
+    /// PREPARED (phase-1 two-phase commit, not implemented here) differs.
+    /// An oversized [`Self::abort_with_ext`] returns `InvalidArgument`, because
+    /// the size check fails before the PREPARE expectation is evaluated.
+    /// A normal [`Self::abort`] of that same record returns `Conflict`: the
+    /// stored bytes are no longer the PREPARE value the expectation requires.
+    ///
+    /// The default implementation returns `Unsupported`. [`crate::MetaTxnManager`]
+    /// writes the state and `ext` in one batch.
     async fn abort_with_ext(
         &self,
         handle: TxnHandle,
