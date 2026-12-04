@@ -9,6 +9,8 @@ mod config;
 mod error;
 mod id;
 
+pub mod files_messages;
+
 pub use config::{
     AuthConfig, AuthUser, COMMIT_MAX_RETRIES_LIMIT, Config, DEFAULT_COMMIT_MAX_RETRIES, HttpConfig,
     IMPLICIT_ROOT_USER, MysqlConfig, PostgresConfig, QueryConfig, ServerConfig, StorageBackend,

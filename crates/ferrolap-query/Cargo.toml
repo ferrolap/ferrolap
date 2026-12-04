@@ -11,6 +11,7 @@ description = "QueryExecutor seam. The phase-0 executor is DataFusion."
 [dependencies]
 async-trait = { workspace = true }
 datafusion = { workspace = true }
+parquet = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-sql = { workspace = true }

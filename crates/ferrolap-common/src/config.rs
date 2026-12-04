@@ -172,6 +172,14 @@ pub struct StorageConfig {
     /// 凭据不在这里，只从环境变量 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 读取。
     #[serde(default)]
     pub s3: Option<StorageS3Config>,
+    /// Directories `FILES()` may read (`storage.files_allowed_dirs`).
+    ///
+    /// Empty disables `FILES()`. Each entry is a local directory. At read time
+    /// the requested path and every entry are canonicalized, resolving `..`
+    /// and symlinks, and the file must lie inside an entry on a directory
+    /// boundary. URL schemes in an entry are rejected at startup.
+    #[serde(default)]
+    pub files_allowed_dirs: Vec<String>,
 }
 
 /// `[storage.s3]`：S3 后端的连接参数（存储设计 §4.2）。未知键报错。
@@ -531,6 +539,7 @@ impl Default for StorageConfig {
             cache: StorageCacheConfig::default(),
             compaction: StorageCompactionConfig::default(),
             s3: None,
+            files_allowed_dirs: Vec::new(),
         }
     }
 }
@@ -671,6 +680,7 @@ impl Config {
         }
         self.storage.cache.metadata_cache_bytes()?;
         self.storage.compaction.validate()?;
+        crate::files_messages::validate_entries(&self.storage.files_allowed_dirs)?;
         if self.storage.commit_max_retries > COMMIT_MAX_RETRIES_LIMIT {
             return Err(Error::invalid_argument(format!(
                 "storage.commit_max_retries must be between 0 and {COMMIT_MAX_RETRIES_LIMIT}, got {}",
@@ -1288,6 +1298,32 @@ mod tests {
             assert_eq!(Config::load_str(input).unwrap().storage.data_dir, "./data");
         }
         assert_eq!(Config::default().storage.data_dir, "./data");
+    }
+
+    #[test]
+    fn files_allowed_dirs_defaults_to_empty_and_rejects_urls() {
+        assert!(Config::default().storage.files_allowed_dirs.is_empty());
+        let sample = Config::load_str(include_str!("../../../conf/ferrolap.toml")).unwrap();
+        assert!(sample.storage.files_allowed_dirs.is_empty());
+        sample.validate().unwrap();
+
+        let cfg = Config::load_str(
+            "[storage]\nfiles_allowed_dirs = [\"./imports\", \"/var/lib/ferrolap/in\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.storage.files_allowed_dirs,
+            vec!["./imports".to_owned(), "/var/lib/ferrolap/in".to_owned()]
+        );
+        cfg.validate().unwrap();
+
+        for entry in ["s3://bucket", "http://example/data", "", "in/*.csv"] {
+            let cfg = Config::load_str(&format!("[storage]\nfiles_allowed_dirs = [{entry:?}]\n"))
+                .unwrap();
+            let err = cfg.validate().unwrap_err();
+            assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument, "{entry}");
+            assert_eq!(err.message(), crate::files_messages::CONFIG_DIRS, "{entry}");
+        }
     }
 
     #[test]

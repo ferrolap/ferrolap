@@ -4,6 +4,7 @@
 
 mod catalog;
 pub use catalog::table_schema;
+mod files;
 mod float_cmp;
 mod identifiers;
 mod insert;
@@ -101,6 +102,8 @@ pub struct DataFusionExecutor {
     metadata_cache: Arc<CountingMetadataCache>,
     /// 串行化存储根的检查与注册（见 [`ParquetScan`]）。
     storage_root: std::sync::Mutex<()>,
+    /// `storage.files_allowed_dirs`。空列表表示拒绝 `FILES()`。
+    files_allowed_dirs: std::sync::Arc<[std::path::PathBuf]>,
 }
 
 impl Default for DataFusionExecutor {
@@ -153,7 +156,17 @@ impl DataFusionExecutor {
             runtime: Arc::new(runtime),
             metadata_cache: counting,
             storage_root: std::sync::Mutex::new(()),
+            files_allowed_dirs: std::sync::Arc::from([]),
         }
+    }
+
+    /// Replace the directories `FILES()` may read.
+    ///
+    /// An empty list disables `FILES()`. Callers pass
+    /// `storage.files_allowed_dirs` from the process configuration.
+    pub fn with_files_allowed_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.files_allowed_dirs = dirs.into();
+        self
     }
 
     /// 走 [`ParquetScan`] 时，把 `source.objects` 绑定到共享 `RuntimeEnv` 的存储根。
@@ -333,8 +346,16 @@ impl DataFusionExecutor {
         mysql_functions::rewrite_intervals(query)?;
         self.bind_storage_root(&source)?;
         // Boxed: binding may plan views, which keeps the caller's future small.
-        let (schemas, snapshots) = Box::pin(catalog::bind_tables(
+        let (mut schemas, snapshots) = Box::pin(catalog::bind_tables(
             &session, database, source, references, None,
+        ))
+        .await?;
+        Box::pin(files::bind_files(
+            query,
+            &session,
+            database,
+            &self.files_allowed_dirs,
+            &mut schemas,
         ))
         .await?;
         ctx.snapshots = Arc::new(snapshots);

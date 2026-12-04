@@ -113,6 +113,11 @@ pub struct Engine {
     parquet_scan: Option<ParquetScan>,
     #[cfg(test)]
     before_insert_publish: Option<fn(&Engine, u64)>,
+    /// Publish attempts of an in-memory INSERT, including the call that runs
+    /// [`Self::before_insert_publish`]. One successful statement increments it
+    /// once.
+    #[cfg(test)]
+    insert_publish_count: AtomicU64,
     #[cfg(test)]
     after_gc_list: Option<fn()>,
     #[cfg(test)]
@@ -415,12 +420,22 @@ impl Engine {
             executor: DataFusionExecutor::with_memory_percent_and_metadata_cache(
                 memory_limit_percent,
                 metadata_cache,
+            )
+            .with_files_allowed_dirs(
+                config
+                    .storage
+                    .files_allowed_dirs
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .collect(),
             ),
             format,
             committer,
             parquet_scan,
             #[cfg(test)]
             before_insert_publish: None,
+            #[cfg(test)]
+            insert_publish_count: AtomicU64::new(0),
             #[cfg(test)]
             after_gc_list: None,
             #[cfg(test)]
@@ -1832,6 +1847,8 @@ impl QueryBackend for Engine {
 
 #[cfg(test)]
 mod backend_tests;
+#[cfg(test)]
+mod files_tests;
 #[cfg(test)]
 mod float_cmp_tests;
 #[cfg(test)]

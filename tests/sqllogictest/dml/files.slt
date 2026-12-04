@@ -1,0 +1,49 @@
+statement ok
+CREATE DATABASE FilesDb
+
+statement ok
+USE FilesDb
+
+statement ok
+CREATE TABLE T (id INT, note VARCHAR(20))
+
+statement error ^unsupported: FILES\(\) is disabled because storage.files_allowed_dirs is empty$
+INSERT INTO T SELECT * FROM FILES('path'='/tmp/ferrolap-files.csv', 'format'='csv')
+
+statement error ^unsupported: FILES\(\) does not support URL schemes$
+INSERT INTO T SELECT * FROM FILES('path'='s3://bucket/a.csv', 'format'='csv')
+
+statement error ^unsupported: FILES\(\) does not support URL schemes$
+SELECT * FROM FILES('path'='http://example/a.csv', 'format'='parquet')
+
+statement error ^unsupported: FILES\(\) does not support glob patterns$
+INSERT INTO T SELECT * FROM FILES('path'='/tmp/*.csv', 'format'='csv')
+
+statement error ^unsupported: FILES\(\) format 'json' is not supported$
+INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.json', 'format'='json')
+
+statement error ^unsupported: FILES\(\) format 'ndjson' is not supported$
+INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.ndjson', 'format'='ndjson')
+
+statement error ^unsupported: FILES\(\) argument 'column_separator' is not supported$
+INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.csv', 'format'='csv', 'column_separator'=',')
+
+statement error ^invalid argument: FILES\(\) requires path and format$
+INSERT INTO T SELECT * FROM FILES('format'='csv')
+
+statement ok
+CREATE TABLE U (id INT) UNIQUE KEY (id)
+
+statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+INSERT INTO U SELECT * FROM FILES('path'='/tmp/a.csv', 'format'='csv')
+
+statement ok
+CREATE TABLE K (id INT NOT NULL) PRIMARY KEY (id)
+
+statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+INSERT INTO K SELECT * FROM FILES('path'='/tmp/a.parquet', 'format'='parquet')
+
+query I
+SELECT count(*) FROM T
+----
+0
