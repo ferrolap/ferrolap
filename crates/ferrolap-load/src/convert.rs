@@ -59,79 +59,77 @@ pub fn convert_chunk(
     loaded_so_far: u64,
     error_budget: usize,
 ) -> Result<ChunkOutcome> {
+    // Structural failures and conversion failures are decided for every row
+    // first, then counted in the original row order. Counting a later bad row
+    // before an earlier good row is loaded makes the ratio depend on chunking.
+    let mut convertible: Vec<&CsvRow> = Vec::new();
+    let mut structural = Vec::with_capacity(rows.len());
+    for row in rows {
+        structural.push(structural_reason(row, binding));
+        if structural.last().unwrap().is_none() {
+            convertible.push(row);
+        }
+    }
+    let prepared = if convertible.is_empty() {
+        None
+    } else {
+        Some(prepare_columns(&convertible, table, binding)?)
+    };
+    let mut verdicts = Vec::with_capacity(rows.len());
+    let mut convertible_index = 0usize;
+    for (row, structural) in rows.iter().zip(structural) {
+        if let Some(reason) = structural {
+            verdicts.push(RowVerdict::Filter {
+                line: row.line,
+                reason,
+            });
+            continue;
+        }
+        let prepared = prepared.as_ref().expect("convertible rows were prepared");
+        if let Some(reason) = reject_reason(convertible_index, row, table, strict_mode, prepared) {
+            verdicts.push(RowVerdict::Filter {
+                line: row.line,
+                reason,
+            });
+        } else {
+            let prepared_index = u32::try_from(convertible_index)
+                .map_err(|_| Error::internal("batch index overflow"))?;
+            verdicts.push(RowVerdict::Keep { prepared_index });
+        }
+        convertible_index += 1;
+    }
+
     let mut errors = Vec::new();
     let mut filtered = 0u64;
     let mut loaded = 0u64;
-    let mut pending: Vec<&CsvRow> = Vec::new();
+    let mut keep = Vec::new();
     let mut exceeded = false;
-    for row in rows {
-        let count_bad = row.malformed.is_some() || row.fields.len() != binding.expected_fields;
-        if count_bad {
-            filtered += 1;
-            if errors.len() < error_budget {
-                let reason = match row.malformed {
-                    Some(reason) => format!("malformed row ({reason}): {}", row.preview),
-                    None => format!(
-                        "column count mismatch ({} != {}): {}",
-                        row.fields.len(),
-                        binding.expected_fields,
-                        row.preview
-                    ),
-                };
-                errors.push(RowError {
-                    line: row.line,
-                    reason,
-                });
+    for verdict in verdicts {
+        match verdict {
+            RowVerdict::Filter { line, reason } => {
+                filtered += 1;
+                if errors.len() < error_budget {
+                    errors.push(RowError { line, reason });
+                }
+                if ratio_exceeded(
+                    filtered_so_far + filtered,
+                    loaded_so_far + loaded,
+                    max_filter_ratio_ppm,
+                ) {
+                    exceeded = true;
+                    break;
+                }
             }
-            if ratio_exceeded(
-                filtered_so_far + filtered,
-                loaded_so_far + loaded,
-                max_filter_ratio_ppm,
-            ) {
-                exceeded = true;
-                break;
+            RowVerdict::Keep { prepared_index } => {
+                loaded += 1;
+                keep.push(prepared_index);
             }
-        } else {
-            pending.push(row);
-        }
-    }
-    if exceeded || pending.is_empty() {
-        return Ok(ChunkOutcome {
-            batch: None,
-            loaded,
-            filtered,
-            errors,
-            ratio_exceeded: exceeded,
-        });
-    }
-
-    let prepared = prepare_columns(&pending, table, binding)?;
-    let mut keep: Vec<u32> = Vec::new();
-    for (index, row) in pending.iter().enumerate() {
-        if let Some(reason) = reject_reason(index, row, table, strict_mode, &prepared) {
-            filtered += 1;
-            if errors.len() < error_budget {
-                errors.push(RowError {
-                    line: row.line,
-                    reason,
-                });
-            }
-            if ratio_exceeded(
-                filtered_so_far + filtered,
-                loaded_so_far + loaded,
-                max_filter_ratio_ppm,
-            ) {
-                exceeded = true;
-                break;
-            }
-        } else {
-            loaded += 1;
-            keep.push(u32::try_from(index).map_err(|_| Error::internal("batch index overflow"))?);
         }
     }
     let batch = if keep.is_empty() {
         None
     } else {
+        let prepared = prepared.expect("kept rows have prepared columns");
         Some(project_batch(table, &prepared, &keep)?)
     };
     Ok(ChunkOutcome {
@@ -141,6 +139,26 @@ pub fn convert_chunk(
         errors,
         ratio_exceeded: exceeded,
     })
+}
+
+enum RowVerdict {
+    Keep { prepared_index: u32 },
+    Filter { line: u64, reason: String },
+}
+
+fn structural_reason(row: &CsvRow, binding: &ColumnBinding) -> Option<String> {
+    if let Some(reason) = row.malformed {
+        return Some(format!("malformed row ({reason}): {}", row.preview));
+    }
+    if row.fields.len() != binding.expected_fields {
+        return Some(format!(
+            "column count mismatch ({} != {}): {}",
+            row.fields.len(),
+            binding.expected_fields,
+            row.preview
+        ));
+    }
+    None
 }
 
 /// `filtered * 1_000_000 > ppm * (filtered + loaded)`, with an empty denominator allowed.
@@ -472,6 +490,27 @@ mod tests {
         .unwrap();
         assert_eq!(overflow.filtered, 1);
         assert!(overflow.errors[0].reason.contains("conversion failed"));
+    }
+
+    #[test]
+    fn ratio_counts_an_earlier_good_row_before_a_later_bad_row() {
+        let table = table(vec![column(1, "id", LogicalType::BigInt, true)]);
+        let rows = vec![
+            row(1, vec![CsvField::Bytes(b"1".to_vec())]),
+            row(
+                2,
+                vec![
+                    CsvField::Bytes(b"2".to_vec()),
+                    CsvField::Bytes(b"3".to_vec()),
+                ],
+            ),
+        ];
+        let outcome = convert_chunk(&rows, &table, &binding(1), false, 500_000, 0, 0, 10).unwrap();
+        assert!(!outcome.ratio_exceeded, "{:?}", outcome.errors);
+        assert_eq!(outcome.loaded, 1);
+        assert_eq!(outcome.filtered, 1);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(outcome.errors[0].reason.contains("column count"));
     }
 
     #[test]
