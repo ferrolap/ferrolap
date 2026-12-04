@@ -56,7 +56,7 @@ curl "http://127.0.0.1:8030/api/health"
 
 ## 错误日志：`GET /api/_load_error_log`
 
-**尚未提供。** 本里程碑计划：每次导入只保存前 N 条错误行，超出部分只计数、不保存（已定）；N 可配置，设计建议默认 1000、配置名 `http.load_error_log_max_rows`（**仅为建议，尚未确定**，当前配置中没有这一项）。错误行写入 `<data_dir>/load_error_log/<txn_id>.log`（本地文件，不进入对象存储、不受快照回收管理）。只有存在错误行时，响应才带 `ErrorURL`，没有则不返回；响应的 `Message` 另附前 10 条错误样本（已定，见 M6 P0 清单）。`ErrorURL` 指向：
+**尚未提供。** 本里程碑计划：每次导入只保存前 N 条错误行，超出部分只计数、不保存（已定）；N 可配置，设计建议默认 1000、配置名 `http.load_error_log_max_rows`（**仅为建议，尚未确定**，当前配置中没有这一项）。错误行写入 `<data_dir>/load_error_log/<txn_id>.log`（本地文件，不进入对象存储、不受快照回收管理）。只有存在错误行时，响应才带 `ErrorURL`，没有则不返回；仅失败响应的 `Message` 另附前 10 条错误样本（已定，见 M6 P0 清单）。成功响应不在 `Message` 中附带错误样本。`ErrorURL` 指向：
 
 ```text
 GET /api/_load_error_log?file=<txn_id>
