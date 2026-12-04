@@ -1,4 +1,7 @@
-"""以单个 PyMySQL 进程保持空闲连接，采集发布构建进程的 RSS。"""
+"""以单个 PyMySQL 进程保持空闲连接，采集 probe_server（release 构建）的 RSS。
+
+正式签收应测量发布二进制 ferrolapd；本入口不改为拉起 ferrolapd。
+"""
 
 import hashlib
 import os
@@ -58,8 +61,11 @@ def measure(out, count):
                     time.sleep(1)
                 samples.append(sample(pid))
             # 在最后一次 RSS 采样后取证，先数 socket，再打开观察连接。
-            sockets = socket_count(pid)
+            # 进程在取证阶段异常视为取证失败（退出 2），不当作未跑完（退出 1）。
+            sockets = None
+            evidence_ok = False
             try:
+                sockets = socket_count(pid)
                 with closing(IdleConnection(
                         host="127.0.0.1", port=port, user="root", password=password,
                         ssl_disabled=True, autocommit=None, connect_timeout=5,
@@ -73,7 +79,7 @@ def measure(out, count):
                                f"条匹配本次创建的连接 ID，观察连接 ID 为 {observer_id}。")
                 if not evidence_ok:
                     processlist += f" 取证失败：匹配数 {matched} ≠ 建立数 {count}。"
-            except pymysql.MySQLError as exc:
+            except (pymysql.MySQLError, OSError, IndexError) as exc:
                 evidence_ok = False
                 processlist = f"取证失败：{exc!r}。"
     peak = max(s["VmRSS"] for s in samples)
@@ -99,6 +105,7 @@ def measure(out, count):
     report = f"""# PQ-RES-01 空闲连接 RSS
 
 **E0 本地，已跑但非正式机型（正式口径 E4/E5 c6a.4xlarge 级 Ubuntu 24.04），不能代替签收数字。**
+本入口测量的是探测用 `probe_server` 示例进程（release 构建），不是发布二进制 `ferrolapd`。正式签收应测量 `ferrolapd`；本次不改测量对象。
 
 - 建立 {count} 条连接，稳定 5 秒后每隔 1 秒共采样三次。
 - 0 连接基线 VmRSS / VmHWM 为 {base['VmRSS']} / {base['VmHWM']} KiB。
@@ -109,7 +116,7 @@ def measure(out, count):
 
 ## 采样后连接证据
 
-- 服务端 PID {pid} 的 `/proc/{pid}/fd` 中有 {sockets} 个 socket 描述符（含监听等 socket，在观察连接打开前统计）。
+- 服务端 PID {pid} 的 `/proc/{pid}/fd` 中有 {sockets if sockets is not None else "未统计"} 个 socket 描述符（含监听等 socket，在观察连接打开前统计）。
 - 独立观察连接执行 `SHOW PROCESSLIST`：{processlist}
 
 ## 构建与机器指纹
@@ -135,13 +142,23 @@ if __name__ == "__main__":
     py84 = require_path("PY84")
     if os.path.abspath(sys.executable) != py84:
         os.execv(py84, [py84, __file__, *sys.argv[1:]])
+    if len(sys.argv) not in (2, 3):
+        print(f"用法: {sys.argv[0]} <outdir> [N=1000]", file=sys.stderr)
+        sys.exit(64)
     out = Path(sys.argv[1]).resolve()
-    count = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
+    try:
+        count = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
+    except ValueError:
+        print("N 必须为正整数且小于 2^32", file=sys.stderr)
+        sys.exit(64)
     if not 0 < count < 2**32:
-        sys.exit("N 必须为正整数且小于 2^32")
+        print("N 必须为正整数且小于 2^32", file=sys.stderr)
+        sys.exit(64)
     soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft != resource.RLIM_INFINITY and soft < count + 64:
-        sys.exit(f"文件描述符上限为 {soft}，请将 ulimit -n 提高到至少 {count + 64}")
+        print(f"文件描述符上限为 {soft}，请将 ulimit -n 提高到至少 {count + 64}",
+              file=sys.stderr)
+        sys.exit(64)
     out.mkdir(parents=True, exist_ok=True)
     try:
         sys.exit(measure(out, count))

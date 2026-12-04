@@ -11,14 +11,16 @@ mysql --protocol=TCP --host=127.0.0.1 --port="$FERROLAP_PORT" \
   --user="$FERROLAP_USER" --password --ssl-mode=DISABLED -e 'SELECT 1'
 ```
 
-CLI 9.7.4.1 和链接 9.7.4.1 的 mysqlclient 2.3.2 在默认配置下收到 `AuthSwitch(mysql_native_password)` 后，客户端报 2059，服务端没有发出认证终包。实测可用的配置如下。
+CLI 9.7.4.1 和链接 9.7.4.1 的 mysqlclient 2.3.2 在默认配置下收到 `AuthSwitch(mysql_native_password)` 后，客户端报 2059，服务端没有发出认证终包（未把插件装到编译期目录）。在提供 `mysql_native_password` 插件后，本机已测通以下配法。
 
 | 客户端 | 实测可用配置 |
 | --- | --- |
-| CLI 9.7.4.1 | 在上面的命令中加 `--plugin-dir=/路径/lib/plugin`，指向包含 `mysql_native_password.so` 的目录。同时指定该目录与 `--default-auth=mysql_native_password` 的组合也已测通。 |
-| mysqlclient 2.3.2，链接 9.7.4.1 | 在启动 Python 前设置 `LIBMYSQL_PLUGIN_DIR=/路径/lib/plugin`，连接参数用 `ssl_mode="DISABLED"`。 |
+| CLI 9.7.4.1 | 在上面的命令中加 `--plugin-dir=/路径/lib/plugin`，指向包含 `mysql_native_password.so` 的目录。同时指定该目录与 `--default-auth=mysql_native_password` 的组合也已测通；此时客户端首个登录包即为 `mysql_native_password`。若同时指定该目录与 `--default-auth=caching_sha2_password`，则客户端首个登录包为 `caching_sha2_password`，同一连接内按序完成 `AuthSwitchRequest(mysql_native_password)` 与认证 OK。 |
+| mysqlclient 2.3.2，链接 9.7.4.1 | 在启动 Python 前设置 `LIBMYSQL_PLUGIN_DIR=/路径/lib/plugin`，连接参数用 `ssl_mode="DISABLED"`；此时客户端首个登录包即为 `mysql_native_password`。若再设连接参数 `auth_plugin="caching_sha2_password"`，则走与上相同的 AuthSwitch 路径并已测通。 |
+| Connector/J 9.7.0 | 驱动内置 `mysql_native_password`。在连接 URL 中加 `defaultAuthenticationPlugin=caching_sha2_password`，走 AuthSwitch 路径并已测通。 |
+| PyMySQL 1.2.4 | 驱动内置 `mysql_native_password`。本机探测通过库内 `_DEFAULT_AUTH_PLUGIN` 测试钩子强制客户端首个登录包为 `caching_sha2_password`（钩子不存在则无法走此路径），连接参数用 `ssl_disabled=True`。 |
 
-上述配置下，客户端首包即声明 `mysql_native_password`。正确口令可连接，错误口令和未知用户均收到服务端 1045 / 28000。CLI 单独指定 `--default-auth` 未测。本轮仅靠 AuthSwitch 连通的成功样本为 0，其他 9.x 版本和安装包未测。链接 8.4.13.1 的 mysqlclient 2.3.2 也以 `ssl_mode="DISABLED"` 通过了本机连接探测。[issue #122](https://github.com/ferrolap/ferrolap/issues/122)
+只指定插件目录、不强制 `caching_sha2_password` 时，客户端首个登录包即声明 `mysql_native_password`，正确口令可连接。`authswitch` 组在提供插件目录或内置插件的前提下强制客户端首个登录包为 `caching_sha2_password`，4 个客户端仅靠 AuthSwitch 连通：CLI 9.7.4.1、mysqlclient 2.3.2（链 9.7.4.1）、Connector/J 9.7.0、PyMySQL 1.2.4。错误口令和未知用户均收到服务端 1045 / 28000。其他 9.x 版本和安装包未测。链接 8.4.13.1 的 mysqlclient 2.3.2 也以 `ssl_mode="DISABLED"` 通过了本机连接探测。分组证据见 [M5 验收记录](../test/m5-acceptance.md#3-s8-p5-认证分组)。[#122](https://github.com/ferrolap/ferrolap/issues/122)、[#140](https://github.com/ferrolap/ferrolap/pull/140)
 
 ## Connector/J
 
