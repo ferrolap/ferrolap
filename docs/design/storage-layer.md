@@ -1099,7 +1099,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 
 列存有两类维护任务，都以 `CommitOp::Replace` 提交，都在 `background` 调度组执行，开始前都经 `TxnManager::begin(kind = Compaction | ManifestMerge)` 登记事务（P11，受 GC 保护，§5.8）。开关与 v3 §7.3 一致：数据 Compaction 由 `storage.compaction.enabled`（默认 `false`）控制；Manifest 合并由 `storage.compaction.manifest_merge`（默认 `true`）控制。阶段 1 的行存 Compaction 是第三类维护任务，规则见 §6.7.5，同样用 `Replace` 提交并登记事务（`kind = RowCompaction`）。
 
-**手动触发**：`ADMIN COMPACT TABLE t` 与 `POST /api/{db}/{table}/_compact`（总体方案 §7.1、§7.2）等价，不受 `storage.compaction.enabled` 限制。鉴权同 Stream Load（HTTP Basic）；同一表已有 Compaction 在运行时不重复启动；立即返回 JSON（`Status`、`TxnId`、`Message`），不等待完成；结果在 `/metrics` 与日志中可见。阶段 1 起这两条命令覆盖行存：归并 RowSegment 并重写 PkIndex（通常写出新的 base），见 §6.7.5。列存 Duplicate 仍走原 size-tiered。阶段 2 的 hybrid 表分别维护两边（列存 size-tiered 与行存归并各做各的，同一次手动触发可以先后或并行调度，但同一表仍不重复启动已在运行的任务）。
+**手动触发**：`ADMIN COMPACT TABLE t` 与 `Engine::start_data_compaction` 共用同一入口，不受 `storage.compaction.enabled` 限制。同一表已有 Compaction 在运行时不再启动第二次，并返回该表进行中的维护事务编号；没有可合并文件时返回 `NotNeeded`，不登记事务。SQL 立即返回 Status / TxnId / Message（STARTED / RUNNING / OK），不等待完成；结果在 `/metrics` 与日志中可见。HTTP `POST /api/{db}/{table}/_compact`（总体方案 §7.1、§7.2）由协议侧接线，本片不把该路由接到上述启动接口；当前入口已注册且鉴权同 Stream Load（HTTP Basic），但默认立即返回失败，不留下进行中的任务，不得写成与 SQL 等价的成功启动路径。阶段 1 起 SQL 手动触发覆盖行存：归并 RowSegment 并重写 PkIndex（通常写出新的 base），见 §6.7.5。列存 Duplicate 仍走原 size-tiered。阶段 2 的 hybrid 表分别维护两边（列存 size-tiered 与行存归并各做各的，同一次手动触发可以先后或并行调度，但同一表仍不重复启动已在运行的任务）。
 
 **(a) 数据 Compaction（size-tiered）**
 

@@ -150,7 +150,7 @@ pub struct Engine {
     #[cfg(test)]
     after_manifest_merge_begin: Option<fn(&Engine, TxnId)>,
     #[cfg(test)]
-    after_compaction_begin: Option<fn(&Engine, TxnId)>,
+    after_compaction_begin: Option<fn(TxnId)>,
     transactions: Arc<MetaTxnManager<dyn MetaStore>>,
     txn_timeout: Duration,
     objects: Arc<dyn ObjectStore>,

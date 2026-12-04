@@ -9,10 +9,10 @@ use ferrolap_catalog::{
     AbortReason, BeginTxn, CatalogStore, MemMetaStore, MetaCatalogStore, MetaStore, MetaTxnManager,
     ReadOptions, TableMeta, TxnHandle, TxnKind, TxnManager, table_head_key,
 };
-use ferrolap_common::{Error, ErrorKind, Result, TableId, TxnId};
+use ferrolap_common::{DbId, Error, ErrorKind, Result, TableId, TxnId};
 use ferrolap_storage_api::{
-    CheckedCommitter, CommitOutcome, CompactionParams, TableFormat, columnar_data_files,
-    decode_table_head, ensure_phase0_write, select_compaction_group,
+    CheckedCommitter, CommitOutcome, CompactionParams, DataFileEntry, TableFormat, WriteStats,
+    columnar_data_files, decode_table_head, ensure_phase0_write, select_compaction_group,
 };
 use futures::FutureExt;
 use object_store::ObjectStore;
@@ -255,7 +255,7 @@ impl Engine {
             #[cfg(test)]
             let hook = self.after_compaction_begin;
             #[cfg(not(test))]
-            let hook: Option<fn(&Engine, TxnId)> = None;
+            let hook: Option<fn(TxnId)> = None;
             let env = CompactEnv {
                 metadata: self.metadata.clone(),
                 format: Arc::clone(&self.format),
@@ -270,15 +270,8 @@ impl Engine {
                 notify: Arc::clone(&self.compaction_notify),
                 dirty: None,
             };
-            let one = compact_table_until_idle(
-                &self.catalog,
-                &env,
-                table,
-                hook.map(|hook| (self, hook)),
-                None,
-                false,
-            )
-            .await?;
+            let one =
+                compact_table_until_idle(&self.catalog, &env, table, hook, None, false).await?;
             stats.merges_committed = stats.merges_committed.saturating_add(one.merges_committed);
             stats.merges_abandoned = stats.merges_abandoned.saturating_add(one.merges_abandoned);
         }
@@ -382,9 +375,7 @@ impl Engine {
             }
         };
         #[cfg(test)]
-        if let Some(hook) = self.after_compaction_begin {
-            hook(self, txn_id);
-        }
+        let hook = self.after_compaction_begin;
         let env_objects = self.objects.clone();
         let env_metadata = self.metadata.clone();
         let env_format = Arc::clone(&self.format);
@@ -412,8 +403,10 @@ impl Engine {
                 notify: env_notify,
                 dirty: None,
             };
+            #[cfg(not(test))]
+            let hook = None;
             let _ =
-                compact_table_until_idle(&catalog, &env, table_id, None, Some(first), true).await;
+                compact_table_until_idle(&catalog, &env, table_id, hook, Some(first), true).await;
             Ok(())
         }));
         Ok(DataCompactionStart::Started { txn_id })
@@ -478,7 +471,54 @@ impl Drop for InflightGuard {
     }
 }
 
-type CompactBeginHook<'a> = Option<(&'a Engine, fn(&Engine, TxnId))>;
+type CompactBeginHook = Option<fn(TxnId)>;
+
+/// 输出数据文件数或总大小相对本轮输入有下降，才算有进展。
+fn compaction_made_progress(inputs: &[DataFileEntry], stats: &WriteStats) -> bool {
+    let input_files = u32::try_from(inputs.len()).unwrap_or(u32::MAX);
+    let input_bytes = inputs
+        .iter()
+        .map(|file| file.file_size)
+        .fold(0, u64::saturating_add);
+    stats.files < input_files || stats.bytes < input_bytes
+}
+
+async fn begin_compaction_txn(
+    background: Option<&Background>,
+    transactions: Arc<MetaTxnManager<dyn MetaStore>>,
+    cleanup: Option<CleanupSender>,
+    db: DbId,
+    table: TableId,
+    txn_timeout: Duration,
+) -> Result<CompactTxnGuard> {
+    let request = BeginTxn {
+        db,
+        tables: vec![table],
+        kind: TxnKind::Compaction,
+        label: None,
+        timeout: txn_timeout,
+        ext: Default::default(),
+    };
+    if let Some(background) = background {
+        begin_compact_txn(background, transactions, cleanup, request).await
+    } else {
+        Ok(CompactTxnGuard::new(
+            Arc::clone(&transactions),
+            transactions.begin(request).await?,
+            cleanup,
+        ))
+    }
+}
+
+async fn abort_pending_compact_txn(
+    transactions: &Arc<MetaTxnManager<dyn MetaStore>>,
+    txn: Option<CompactTxnGuard>,
+    message: String,
+) {
+    if let Some(mut txn) = txn {
+        abort_compact_txn(transactions, txn.take(), message).await;
+    }
+}
 
 struct CompactEnv<'a> {
     metadata: Arc<dyn MetaStore>,
@@ -615,7 +655,7 @@ async fn compact_table_until_idle<'a, C>(
     catalog: &C,
     env: &CompactEnv<'a>,
     table: TableId,
-    hook: CompactBeginHook<'a>,
+    hook: CompactBeginHook,
     mut first: Option<CompactTxnGuard>,
     mut already_owned: bool,
 ) -> Result<CompactionStats>
@@ -643,9 +683,16 @@ where
     let mut auto_guard: Option<InflightGuard> = None;
     loop {
         let Some(meta) = catalog.get_table(table).await? else {
+            abort_pending_compact_txn(
+                transactions,
+                first.take(),
+                "table no longer in catalog".into(),
+            )
+            .await;
             return Ok(stats);
         };
         if let Err(error) = ensure_phase0_write(&meta) {
+            abort_pending_compact_txn(transactions, first.take(), error.message().to_owned()).await;
             if error.kind() == &ErrorKind::Unsupported {
                 return Ok(stats);
             }
@@ -656,6 +703,8 @@ where
             .await
             .map_err(|err| Error::internal(format!("read table head: {err}")))?
         else {
+            abort_pending_compact_txn(transactions, first.take(), "table head missing".into())
+                .await;
             return Ok(stats);
         };
         let head = decode_table_head(&raw)?;
@@ -727,8 +776,8 @@ where
                 }
             }
         }
-        if let Some((engine, hook)) = hook {
-            hook(engine, txn.txn());
+        if let Some(hook) = hook {
+            hook(txn.txn());
         }
         let deadline_ms = txn.deadline_ms();
         if compact_txn_timed_out(deadline_ms) {
@@ -775,6 +824,22 @@ where
             Ok(CommitOutcome::Committed(committed)) => {
                 transactions.on_committed(txn.take(), &(&committed).into());
                 stats.merges_committed = stats.merges_committed.saturating_add(1);
+                if !compaction_made_progress(&selected.files, &committed.stats) {
+                    return Ok(stats);
+                }
+                // 提交成功后立刻登记下一笔维护事务并更新占用编号，
+                // 避免轮次交接窗口里 AlreadyRunning 带上已结束的事务号。
+                let next = begin_compaction_txn(
+                    *background,
+                    Arc::clone(transactions),
+                    cleanup.clone(),
+                    meta.db_id,
+                    table,
+                    txn_timeout,
+                )
+                .await?;
+                set_inflight(inflight, table, next.txn());
+                first = Some(next);
             }
             Ok(CommitOutcome::PreconditionFailed { .. }) => {
                 abort_compact_txn(

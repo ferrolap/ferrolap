@@ -664,7 +664,8 @@ async fn mem_compact_files(
             arrow::compute::concat_batches(&handle.schema, &batches).map_err(ipc_error)?;
         batches = vec![mem_sort_batch(&handle.schema, &handle.table, combined)?];
     } else if !handle.table.clustering_key.is_empty() && batches.len() == 1 {
-        batches[0] = mem_sort_batch(&handle.schema, &handle.table, batches.pop().unwrap())?;
+        let only = batches.pop().expect("one non-empty batch");
+        batches.push(mem_sort_batch(&handle.schema, &handle.table, only)?);
     }
     let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
     let new_files = write_mem_compaction_files(

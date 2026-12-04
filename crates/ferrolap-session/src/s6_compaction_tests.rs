@@ -6,7 +6,9 @@ use std::time::Duration;
 use ferrolap_catalog::{CatalogStore, MemMetaStore, ReadOptions, TxnManager, table_head_key};
 use ferrolap_common::{Config, ErrorKind, TableId, TxnId};
 use ferrolap_protocol::QueryOutput;
-use ferrolap_storage_api::{MemCommitter, MemEngine, decode_snapshot, decode_table_head};
+use ferrolap_storage_api::{
+    MemCommitter, MemEngine, columnar_data_files, decode_snapshot, decode_table_head,
+};
 use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
@@ -160,6 +162,24 @@ async fn compact_sql(session: &crate::EmbeddedSession<'_>) -> (String, String, S
     (col(0), col(1), col(2))
 }
 
+async fn wait_compaction_idle(engine: &Engine, table: TableId, timeout: Duration) {
+    let start = std::time::Instant::now();
+    loop {
+        let occupied = engine
+            .compaction_inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&table);
+        if !occupied {
+            return;
+        }
+        if start.elapsed() > timeout {
+            panic!("compaction stayed in-flight longer than {timeout:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// 默认 `enabled=false` 时自动数据 Compaction 不运行，行为与 M4 相同：
 /// 每次 INSERT 增加一个数据文件；Manifest 合并仍默认开启。
 #[tokio::test]
@@ -265,7 +285,7 @@ async fn second_compact_on_running_table_is_rejected() {
             insert_row(&session, id).await;
         }
     }
-    engine.after_compaction_begin = Some(|_, _| {
+    engine.after_compaction_begin = Some(|_| {
         *GATE.started.lock().unwrap() = true;
         GATE.cv.notify_all();
         let mut go = GATE.go.lock().unwrap();
@@ -393,7 +413,7 @@ async fn truncate_abandons_compaction_output() {
         }
     }
     engine.compaction.min_merge_count = 4;
-    engine.after_compaction_begin = Some(|_, txn| {
+    engine.after_compaction_begin = Some(|txn| {
         let mut slot = GATE.txn.lock().unwrap();
         if slot.is_some() {
             return;
@@ -543,7 +563,7 @@ async fn start_after_drop_during_running_compaction_returns_table_not_found() {
             insert_row(&session, id).await;
         }
     }
-    engine.after_compaction_begin = Some(|_, _| {
+    engine.after_compaction_begin = Some(|_| {
         *GATE.started.lock().unwrap() = true;
         GATE.cv.notify_all();
         let mut go = GATE.go.lock().unwrap();
@@ -573,4 +593,219 @@ async fn start_after_drop_during_running_compaction_returns_table_not_found() {
     GATE.cv.notify_all();
     let first = first.await.unwrap().unwrap();
     assert!(matches!(first, DataCompactionStart::Started { .. }));
+}
+
+/// 多轮归并交接时，AlreadyRunning 必须带仍在进行中的事务号，而不是上一轮已提交的编号。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn already_running_during_round_handoff_uses_live_txn_id() {
+    struct Gate {
+        first: Mutex<Option<TxnId>>,
+        second: Mutex<Option<TxnId>>,
+        started: Mutex<bool>,
+        go: Mutex<bool>,
+        cv: Condvar,
+    }
+    static GATE: Gate = Gate {
+        first: Mutex::new(None),
+        second: Mutex::new(None),
+        started: Mutex::new(false),
+        go: Mutex::new(false),
+        cv: Condvar::new(),
+    };
+    *GATE.first.lock().unwrap() = None;
+    *GATE.second.lock().unwrap() = None;
+    *GATE.started.lock().unwrap() = false;
+    *GATE.go.lock().unwrap() = false;
+    let mut engine = engine_with(
+        r#"
+[storage.compaction]
+min_merge_count = 4
+max_merge_count = 4
+"#,
+    );
+    {
+        let session = prepare(&engine).await;
+        for id in 1..=8 {
+            insert_row(&session, id).await;
+        }
+    }
+    engine.after_compaction_begin = Some(|txn| {
+        {
+            let mut first = GATE.first.lock().unwrap();
+            if first.is_none() {
+                *first = Some(txn);
+                return;
+            }
+        }
+        *GATE.second.lock().unwrap() = Some(txn);
+        *GATE.started.lock().unwrap() = true;
+        GATE.cv.notify_all();
+        let mut go = GATE.go.lock().unwrap();
+        while !*go {
+            go = GATE.cv.wait(go).unwrap();
+        }
+    });
+    let engine = Arc::new(engine);
+    let meta = table_meta(&engine).await;
+    let started = engine.start_data_compaction(&meta).await.unwrap();
+    let DataCompactionStart::Started { txn_id: first_txn } = started else {
+        panic!("expected Started, got {started:?}");
+    };
+    {
+        let mut started = GATE.started.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !*started {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                panic!("second compaction round did not begin within 10s");
+            }
+            let (guard, timed_out) = GATE.cv.wait_timeout(started, remaining).unwrap();
+            started = guard;
+            if timed_out.timed_out() && !*started {
+                panic!("second compaction round did not begin within 10s");
+            }
+        }
+    }
+    let second = engine.start_data_compaction(&meta).await.unwrap();
+    let DataCompactionStart::AlreadyRunning { txn_id: live } = second else {
+        panic!("expected AlreadyRunning, got {second:?}");
+    };
+    let hook_first = GATE.first.lock().unwrap().expect("first txn");
+    let hook_second = GATE.second.lock().unwrap().expect("second txn");
+    assert_eq!(hook_first, first_txn);
+    assert_eq!(live, hook_second);
+    assert_ne!(
+        live, first_txn,
+        "AlreadyRunning must not carry the committed first-round txn"
+    );
+    *GATE.go.lock().unwrap() = true;
+    GATE.cv.notify_all();
+    wait_compaction_idle(&engine, meta.id, Duration::from_secs(10)).await;
+}
+
+async fn table_data_files(
+    engine: &Engine,
+    table: TableId,
+) -> Vec<ferrolap_storage_api::DataFileEntry> {
+    let (head, _) = current_snapshot(engine, table).await;
+    let meta = table_meta(engine).await;
+    let handle = engine.format.open(&meta, engine.objects.clone()).unwrap();
+    let resolved = handle.load_snapshot(&head).await.unwrap();
+    columnar_data_files(&resolved)
+        .into_iter()
+        .map(|file| file.file)
+        .collect()
+}
+
+async fn compact_write_stats(
+    engine: &Engine,
+    table: TableId,
+    selected: &[ferrolap_storage_api::DataFileEntry],
+    target_file_size: u64,
+) -> ferrolap_storage_api::WriteStats {
+    let (head, _) = current_snapshot(engine, table).await;
+    let meta = table_meta(engine).await;
+    let handle = engine.format.open(&meta, engine.objects.clone()).unwrap();
+    handle
+        .compact_files(TxnId(1), &head, selected, target_file_size)
+        .await
+        .unwrap()
+        .stats
+}
+
+/// 合法但较小的 target_file_size 下，若一次合并未减少文件数或总大小，必须停止而不是无进展地持续重写。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_stops_when_replace_makes_no_progress() {
+    let payload = "x".repeat(64);
+    let probe = engine_with("");
+    let session = probe.open_embedded_session();
+    for sql in [
+        "CREATE DATABASE Db",
+        "USE Db",
+        "CREATE TABLE T (Id INT NOT NULL, Payload VARCHAR(128))",
+    ] {
+        session.execute_sql(sql).await.unwrap();
+    }
+    for id in 1..=2 {
+        session
+            .execute_sql(&format!("INSERT INTO T VALUES ({id}, '{payload}')"))
+            .await
+            .unwrap();
+    }
+    let table = first_table(&probe).await;
+    let files = table_data_files(&probe, table).await;
+    assert_eq!(files.len(), 2);
+    let one_row = compact_write_stats(&probe, table, &files, 1).await;
+    assert_eq!(
+        one_row.files, 2,
+        "target=1 must still write each row as its own file"
+    );
+    let one_row_size = (one_row.bytes / 2).max(1);
+    let two_row = compact_write_stats(&probe, table, &files, u64::MAX).await;
+    assert_eq!(two_row.files, 1);
+    let target = one_row_size.saturating_add(1);
+    assert!(
+        two_row.bytes > target,
+        "two-row compact file ({}) must exceed target {target} (one-row ~{one_row_size})",
+        two_row.bytes
+    );
+    drop(session);
+
+    let engine = engine_with(&format!(
+        r#"
+[storage.compaction]
+min_merge_count = 4
+max_merge_count = 16
+target_file_size = "{target}B"
+"#
+    ));
+    let session = engine.open_embedded_session();
+    for sql in [
+        "CREATE DATABASE Db",
+        "USE Db",
+        "CREATE TABLE T (Id INT NOT NULL, Payload VARCHAR(128))",
+    ] {
+        session.execute_sql(sql).await.unwrap();
+    }
+    for id in 1..=4 {
+        session
+            .execute_sql(&format!("INSERT INTO T VALUES ({id}, '{payload}')"))
+            .await
+            .unwrap();
+    }
+    let table = first_table(&engine).await;
+    let before_files = file_count(&engine, table).await;
+    assert_eq!(before_files, 4);
+    let max_size = table_data_files(&engine, table)
+        .await
+        .into_iter()
+        .map(|file| file.file_size)
+        .max()
+        .unwrap();
+    assert!(
+        max_size < target,
+        "each single-row file ({max_size}) must stay under target {target} to remain selectable"
+    );
+    let meta = table_meta(&engine).await;
+    let started = engine.start_data_compaction(&meta).await.unwrap();
+    assert!(
+        matches!(started, DataCompactionStart::Started { .. }),
+        "expected Started, got {started:?}"
+    );
+    wait_compaction_idle(&engine, table, Duration::from_secs(10)).await;
+    assert_eq!(file_count(&engine, table).await, before_files);
+    assert_eq!(count_star(&session).await, 4);
+    let again = engine.start_data_compaction(&meta).await.unwrap();
+    match again {
+        DataCompactionStart::AlreadyRunning { txn_id } => {
+            panic!("in-flight must be released after a no-progress stop, got {txn_id:?}")
+        }
+        DataCompactionStart::NotNeeded => {}
+        DataCompactionStart::Started { .. } => {
+            // 文件仍可入选时允许再开一轮，但必须再次因无进展而停止并释放占用。
+            wait_compaction_idle(&engine, table, Duration::from_secs(10)).await;
+            assert_eq!(file_count(&engine, table).await, before_files);
+            assert_eq!(count_star(&session).await, 4);
+        }
+    }
 }
