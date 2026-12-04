@@ -135,6 +135,25 @@ pub trait TableHandle: Send + Sync {
             "manifest merge is not supported by this table format",
         ))
     }
+
+    /// 将同一 bucket 的若干数据文件按排序键归并写出，并以
+    /// `CommitOp::Replace` 返回待提交记录（存储设计 §6.5 (a)）。
+    ///
+    /// `selected` 须属于同一 `bucket_id`，且来自当前 `head` 指向的 Snapshot。
+    /// 新文件的目标大小为 `target_file_size`。默认返回 `Unsupported`；
+    /// 内存表格式与列存格式提供实现。
+    async fn compact_files(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[DataFileEntry],
+        target_file_size: u64,
+    ) -> Result<PendingCommit> {
+        let _ = (txn, head, selected, target_file_size);
+        Err(Error::unsupported(
+            "data compaction is not supported by this table format",
+        ))
+    }
 }
 
 /// Plans and executes reads against a bound snapshot.

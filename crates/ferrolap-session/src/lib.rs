@@ -10,7 +10,7 @@ mod processlist;
 mod show;
 mod variables;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -45,6 +45,7 @@ use ferrolap_storage_api::{
     decode_table_head,
 };
 
+pub use compaction::{CompactionStats, DataCompactionStart};
 /// Parquet 元数据缓存与缓存键查找计数（存储设计 §7）。
 pub use ferrolap_query::{CountingMetadataCache, MetadataCacheMetrics};
 /// 暂存 GC 与当前表头运维指标（存储设计 r3.19 §7.4）。
@@ -68,6 +69,7 @@ use tokio_util::sync::CancellationToken;
 mod auth;
 mod background;
 mod cleanup;
+mod compaction;
 mod insert;
 mod manifest_merge;
 
@@ -142,6 +144,8 @@ pub struct Engine {
     after_gc_stale_manifests: Option<fn() -> Result<()>>,
     #[cfg(test)]
     after_manifest_merge_begin: Option<fn(&Engine, TxnId)>,
+    #[cfg(test)]
+    after_compaction_begin: Option<fn(&Engine, TxnId)>,
     transactions: Arc<MetaTxnManager<dyn MetaStore>>,
     txn_timeout: Duration,
     objects: Arc<dyn ObjectStore>,
@@ -189,7 +193,7 @@ pub struct Engine {
     table_gc: Arc<TableGcMetrics>,
     /// 查询固定 Snapshot 的内存注册表。
     snapshot_pins: Arc<SnapshotPinRegistry>,
-    /// `[storage.compaction]`，本片只使用 `manifest_merge` / `max_manifests`。
+    /// `[storage.compaction]`。
     compaction: StorageCompactionConfig,
     /// 是否已启动 Manifest 合并后台循环。
     manifest_merge_started: AtomicBool,
@@ -199,6 +203,14 @@ pub struct Engine {
     manifest_merge_notify: Arc<Notify>,
     /// 串行化后台合并与同步收口，避免收口返回后仍有在途对象读取。
     manifest_merge_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 是否已启动数据 Compaction 后台循环。
+    compaction_started: std::sync::atomic::AtomicBool,
+    /// 等待自动数据 Compaction 检查的表。
+    compaction_dirty: Arc<Mutex<HashSet<TableId>>>,
+    /// 唤醒自动数据 Compaction 循环。
+    compaction_notify: Arc<Notify>,
+    /// 正在执行数据 Compaction 的表及其当前维护事务。
+    compaction_inflight: Arc<Mutex<HashMap<TableId, TxnId>>>,
 }
 
 /// 引擎使用的表格式、提交器与扫描入口（M4 Q7）。
@@ -471,6 +483,8 @@ impl Engine {
             after_gc_stale_manifests: None,
             #[cfg(test)]
             after_manifest_merge_begin: None,
+            #[cfg(test)]
+            after_compaction_begin: None,
             transactions: Arc::new(MetaTxnManager::new(
                 metadata.clone(),
                 TxnOwner {
@@ -513,6 +527,10 @@ impl Engine {
             manifest_merge_dirty: Arc::new(Mutex::new(HashSet::new())),
             manifest_merge_notify: Arc::new(Notify::new()),
             manifest_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+            compaction_started: std::sync::atomic::AtomicBool::new(false),
+            compaction_dirty: Arc::new(Mutex::new(HashSet::new())),
+            compaction_notify: Arc::new(Notify::new()),
+            compaction_inflight: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -609,6 +627,7 @@ impl Engine {
         self.spawn_table_gc_loop();
         self.spawn_unowned_prefix_gc_loop();
         self.start_manifest_merge_after_recovery();
+        self.start_compaction_after_recovery();
         Ok(())
     }
 
@@ -1612,6 +1631,9 @@ impl EmbeddedSession<'_> {
         let engine = self.engine;
         let current = self.state.database.lock().unwrap().clone();
         match statement {
+            ParsedStatement::Ddl(ferrolap_catalog::Ddl::AdminCompactTable { name }) => {
+                self.admin_compact(name).await
+            }
             ParsedStatement::Ddl(ddl) => {
                 // CREATE VIEW validates under the catalog's name claim, so an
                 // invalid CREATE OR REPLACE leaves the previous definition in place.
@@ -1740,6 +1762,58 @@ impl EmbeddedSession<'_> {
                 )),
             },
         }
+    }
+}
+
+impl EmbeddedSession<'_> {
+    async fn admin_compact(&self, name: ferrolap_catalog::TableName) -> Result<QueryOutput> {
+        let current = self.state.database.lock().unwrap().clone();
+        let database = name
+            .database
+            .as_deref()
+            .or(current.as_deref())
+            .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
+        let meta = self
+            .engine
+            .catalog
+            .table_by_name(self.engine.database(database).await?.id, &name.table)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::TableNotFound,
+                    format!("table '{database}.{}' not found", name.table),
+                )
+            })?;
+        let started = self.engine.start_data_compaction(&meta).await?;
+        let (status, txn, message) = match started {
+            crate::DataCompactionStart::Started { txn_id } => (
+                "STARTED",
+                txn_id.0.to_string(),
+                "compaction started".to_owned(),
+            ),
+            crate::DataCompactionStart::AlreadyRunning { txn_id } => (
+                "RUNNING",
+                txn_id.0.to_string(),
+                "compaction already running on this table".to_owned(),
+            ),
+            crate::DataCompactionStart::NotNeeded => {
+                ("OK", String::new(), "no compaction needed".to_owned())
+            }
+        };
+        rows(RecordBatch::try_from_iter([
+            (
+                "Status",
+                Arc::new(arrow::array::StringArray::from(vec![status])) as _,
+            ),
+            (
+                "TxnId",
+                Arc::new(arrow::array::StringArray::from(vec![txn.as_str()])) as _,
+            ),
+            (
+                "Message",
+                Arc::new(arrow::array::StringArray::from(vec![message.as_str()])) as _,
+            ),
+        ]))
     }
 }
 
@@ -1943,6 +2017,8 @@ mod s4_gc_phase_tests;
 mod s4_gc_tests;
 #[cfg(test)]
 mod s5a_manifest_merge_tests;
+#[cfg(test)]
+mod s6_compaction_tests;
 #[cfg(test)]
 mod staged_gc_tests;
 #[cfg(test)]

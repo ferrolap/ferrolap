@@ -1,6 +1,6 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.25（架构师已确认），回写 size-tiered 数据 Compaction 选择规则裁定（第 0 档、优先顺序、按 schema_version 分组、参数合法范围）；r3.24 的 S3 后端方案、r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
+> **状态**：草案 r3.26（架构师已确认），回写 M6 P0 size-tiered 数据 Compaction 维护任务与手动触发；r3.25 的选择规则裁定、r3.24 的 S3 后端方案、r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
 > **日期**：2026-12-04
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
@@ -36,6 +36,13 @@
 ---
 
 ## 0. 修订说明
+
+### r3.25 → r3.26（2026-12-04，M6 P0 size-tiered 数据 Compaction 落地）
+
+- §6.5 (a)：size-tiered 数据 Compaction 维护任务已落地，选择与提交规则沿用 r3.25。默认 `storage.compaction.enabled = false`，关闭时行为与 M4 相同（Manifest 合并仍由 `storage.compaction.manifest_merge` 独立控制，默认开启）。开启后按 r3.25 的分档与选择规则归并；提交走 `CommitOp::Replace`，维护任务以 `kind = Compaction` 登记，在 `background` 运行时执行。冲突（例如 TRUNCATE）放弃本次结果，产物交给 GC。列存 Duplicate 按排序键归并，不改变可见行集合。
+- 手动触发：`ADMIN COMPACT TABLE` 与 `Engine::start_data_compaction` 共用同一入口，不受 `enabled` 门控。同一表已有 Compaction 在运行时不再启动第二次，并返回该表进行中的维护事务编号。没有可合并文件时返回 `NotNeeded`，不登记事务。HTTP `POST /api/{db}/{table}/_compact` 由协议侧接线，本片只导出启动接口与 SQL 触发。SQL 立即返回（Status / TxnId / Message），不等待完成。监听 8030、挂载 `/metrics` 与 Stream Load 鉴权仍属协议与工程基础（S0 / S2），本片不代做。
+- 不实现默认开启的自动数据 Compaction，也不实现行存 / 主键 Compaction（阶段 1，本里程碑明确不做）。`maintenance_memory_limit` 仍未进入配置，本片沿用现有写入路径的 `memory_quota: None`，不自创记账方案。§7.4 仍不预先冻结数据 Compaction 指标系列名称；文件数变化继续体现在已有的 `ferrolap_table_files` / `ferrolap_table_manifests`。
+- 不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。本文不更新 `docs/test/m4-acceptance.md`。
 
 ### r3.24 → r3.25（2026-12-04，size-tiered 选择规则裁定）
 
@@ -1097,7 +1104,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 **(a) 数据 Compaction（size-tiered）**
 
 - 按 bucket 独立进行。在当前 Snapshot 中取数据文件，按文件大小分层（初始值 `base = 16MB`、`fanout = 4`，待验证）：`[0, base)` 为第 0 档；第 i 档（i≥1）为 `[base × fanout^(i-1), base × fanout^i)`。已达 `target_file_size` 的文件不参与。`base = 0` 或 `tier_fanout < 2` 时不分档（见「参数」）。
-- 选择按 `(bucket, tier, schema_version)` 分组，只在同一版本内比较。某一组文件数 ≥ `min_merge_count`（初始值 4）时，按 `created_ms`、其次路径取该组最旧的一组（最多 `max_merge_count` 个，初始值 16；因此单次合并输入不超过 `max_merge_count × target_file_size` = 4GB，不再单设 `max_compaction_bytes`，与 v3 §7.3 一致）。多个 bucket / 档同时达标时，先较低档，再较小 `bucket_id`；每次只选一组，不新增配置键，也不做可调优先级。调度在提交后重新选择，或跳过进行中的 `(bucket, tier)`，以便各桶都有机会（选择本身是纯函数，调度器另述）。
+- 选择按 `(tier, bucket_id, schema_version)` 分组（先较低档，再较小 `bucket_id`，再较小 `schema_version`），只在同一版本内比较。某一组文件数 ≥ `min_merge_count`（初始值 4）时，按 `created_ms`、其次路径取该组最旧的一组（最多 `max_merge_count` 个，初始值 16；因此单次合并输入不超过 `max_merge_count × target_file_size` = 4GB，不再单设 `max_compaction_bytes`，与 v3 §7.3 一致）。多个 bucket / 档同时达标时，先较低档，再较小 `bucket_id`；每次只选一组，不新增配置键，也不做可调优先级。调度在提交后重新选择，或跳过进行中的 `(bucket, tier)`，以便各桶都有机会（选择本身是纯函数，调度器另述）。
 - 选中后按排序键归并（Duplicate 只需归并排序；阶段 2 经 `MergePolicy` 应用删除向量/聚合），写出新的数据文件，单文件目标大小 `target_file_size`（初始值 256MB）。
 - 提交：一次替换所触及的 Manifest 必须 `schema_version` 相同，新 Manifest 沿用该版本。受影响的旧 Manifest（含有被合并文件的那些）整体从 Snapshot 中移除；写一个新 Manifest，内容 = 这些旧 Manifest 中未被合并的文件条目 + 新文件条目。Manifest 不可变，所以“从 Manifest 里删掉几个文件”就是“写一个新 Manifest 替换它”。选择阶段已按版本分组；计划阶段仍校验该不变量，被破坏时返回 Internal。本条只约束数据 Compaction；Manifest 合并应对齐同一原则（选择时按版本分组，而不是拼接时才 Internal），实现另述。
 - 冲突：提交时被替换的 Manifest 若已不在最新 Snapshot 中（例如被 TRUNCATE），放弃本次结果，产物交给 GC。

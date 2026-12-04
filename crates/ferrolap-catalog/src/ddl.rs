@@ -98,6 +98,11 @@ pub enum Ddl {
         /// Whether an absent view makes this statement a no-op.
         if_exists: bool,
     },
+    /// 手动触发一张表的数据 Compaction（`ADMIN COMPACT TABLE`）。
+    AdminCompactTable {
+        /// 目标表名，可带库名。
+        name: TableName,
+    },
 }
 
 /// Validated schema and options for CREATE VIEW.

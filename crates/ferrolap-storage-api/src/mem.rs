@@ -22,8 +22,8 @@ use crate::{
     SegmentFormatId, SendableBatchStream, Snapshot, SnapshotOp, TableFormat, TableHandle,
     TableHead, TableReader, TableSummary, TableWriter, Version, WriteOptions, WriteStats,
     aggregate_manifest_refs, concat_manifest_files, encode_manifest, encode_snapshot,
-    ensure_phase0_write, new_file_id, prefix_from_snapshot_path, replace_pending,
-    write_merged_manifest,
+    ensure_phase0_write, new_file_id, plan_compaction_replace, prefix_from_snapshot_path,
+    replace_pending, write_merged_manifest,
 };
 
 const MEM_KEYS: &[KeysType] = &[
@@ -220,6 +220,16 @@ impl TableHandle for MemHandle {
         selected: &[ManifestRef],
     ) -> Result<PendingCommit> {
         mem_merge_manifests(self.store.as_ref(), self.table.id, txn, head, selected).await
+    }
+
+    async fn compact_files(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[DataFileEntry],
+        target_file_size: u64,
+    ) -> Result<PendingCommit> {
+        mem_compact_files(self, txn, head, selected, target_file_size).await
     }
 }
 
@@ -615,6 +625,220 @@ async fn mem_merge_manifests(
         vec![add],
         stats,
     ))
+}
+
+async fn mem_compact_files(
+    handle: &MemHandle,
+    txn: TxnId,
+    head: &TableHead,
+    selected: &[DataFileEntry],
+    target_file_size: u64,
+) -> Result<PendingCommit> {
+    if selected.is_empty() {
+        return Err(Error::internal("compaction requires at least one file"));
+    }
+    let bucket = selected[0].bucket_id;
+    if selected.iter().any(|file| file.bucket_id != bucket) {
+        return Err(Error::internal("compaction must not cross buckets"));
+    }
+    let resolved = handle.load_snapshot(head).await?;
+    let plan = plan_compaction_replace(&resolved, selected)?;
+    let mut batches = Vec::new();
+    for file in selected {
+        if file.format != SegmentFormatId::MemIpc {
+            return Err(Error::internal(format!(
+                "unsupported MemEngine segment {}",
+                file.path
+            )));
+        }
+        let reader = ipc_reader(get_object(handle.store.as_ref(), &file.path).await?)?;
+        for batch in reader {
+            let batch = crate::conform_write_batch(batch.map_err(ipc_error)?, &handle.schema)?;
+            if batch.num_rows() > 0 {
+                batches.push(batch);
+            }
+        }
+    }
+    if !handle.table.clustering_key.is_empty() && batches.len() > 1 {
+        let combined =
+            arrow::compute::concat_batches(&handle.schema, &batches).map_err(ipc_error)?;
+        batches = vec![mem_sort_batch(&handle.schema, &handle.table, combined)?];
+    } else if !handle.table.clustering_key.is_empty() && batches.len() == 1 {
+        batches[0] = mem_sort_batch(&handle.schema, &handle.table, batches.pop().unwrap())?;
+    }
+    let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
+    let new_files = write_mem_compaction_files(
+        handle.store.as_ref(),
+        &handle.schema,
+        &prefix,
+        bucket,
+        selected[0].bucket_scheme_version,
+        &handle.table.clustering_key,
+        batches,
+        target_file_size,
+    )
+    .await?;
+    let mut files = plan.kept;
+    files.extend(new_files.iter().cloned());
+    let manifest_id = new_file_id();
+    let manifest_path = format!("{prefix}manifest/{manifest_id}.json");
+    let manifest = Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        manifest_id,
+        table_id: handle.table.id,
+        schema_version: plan.schema_version,
+        kind: ManifestKind::ColumnSegment,
+        created_by: ManifestOrigin::Compaction,
+        files,
+    };
+    put_object(
+        handle.store.as_ref(),
+        &manifest_path,
+        encode_manifest(&manifest)?,
+    )
+    .await?;
+    let stats = WriteStats {
+        rows: new_files
+            .iter()
+            .map(|file| file.num_rows)
+            .fold(0, u64::saturating_add),
+        bytes: new_files
+            .iter()
+            .map(|file| file.file_size)
+            .fold(0, u64::saturating_add),
+        files: u32::try_from(new_files.len()).unwrap_or(u32::MAX),
+    };
+    let mut buckets: Vec<u32> = manifest.files.iter().map(|file| file.bucket_id).collect();
+    buckets.sort_unstable();
+    buckets.dedup();
+    let add = ManifestRef {
+        path: manifest_path,
+        kind: ManifestKind::ColumnSegment,
+        added_in_version: head.version,
+        num_files: u32::try_from(manifest.files.len()).unwrap_or(u32::MAX),
+        num_rows: manifest
+            .files
+            .iter()
+            .map(|file| file.num_rows)
+            .fold(0, u64::saturating_add),
+        bytes: manifest
+            .files
+            .iter()
+            .map(|file| file.file_size)
+            .fold(0, u64::saturating_add),
+        buckets,
+        column_ranges: Vec::new(),
+        columns: Vec::new(),
+    };
+    Ok(replace_pending(
+        txn,
+        head,
+        plan.schema_version,
+        plan.remove,
+        vec![add],
+        stats,
+    ))
+}
+
+fn mem_sort_batch(
+    schema: &SchemaRef,
+    table: &TableMeta,
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
+    if batch.num_rows() < 2 {
+        return Ok(batch);
+    }
+    let mut keys = Vec::new();
+    for column_id in &table.clustering_key {
+        let index = table
+            .columns
+            .iter()
+            .position(|column| column.id == *column_id)
+            .ok_or_else(|| Error::internal("compaction sort key is not in the table schema"))?;
+        keys.push(arrow::compute::SortColumn {
+            values: batch.column(index).clone(),
+            options: Some(arrow::compute::SortOptions {
+                descending: false,
+                nulls_first: true,
+            }),
+        });
+    }
+    if keys.is_empty() {
+        return Ok(batch);
+    }
+    let indices = arrow::compute::lexsort_to_indices(&keys, None).map_err(ipc_error)?;
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| arrow::compute::take(column.as_ref(), &indices, None))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(ipc_error)?;
+    RecordBatch::try_new(schema.clone(), columns).map_err(ipc_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_mem_compaction_files(
+    store: &dyn ObjectStore,
+    schema: &SchemaRef,
+    prefix: &str,
+    bucket_id: u32,
+    bucket_scheme_version: u32,
+    sort_key: &[ferrolap_common::ColumnId],
+    batches: Vec<RecordBatch>,
+    target_file_size: u64,
+) -> Result<Vec<DataFileEntry>> {
+    if batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let combined = if batches.len() == 1 {
+        batches.into_iter().next().expect("one batch")
+    } else {
+        arrow::compute::concat_batches(schema, &batches).map_err(ipc_error)?
+    };
+    let total_rows = combined.num_rows();
+    if total_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    let mut start = 0usize;
+    while start < total_rows {
+        let mut low = start + 1;
+        let mut high = total_rows;
+        // 在 [start, total] 上找不超过目标大小的最长前缀；单行也始终写出。
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let slice = combined.slice(start, mid - start);
+            let bytes = encode_batches(schema, &[slice])?;
+            if (bytes.len() as u64) <= target_file_size || mid == start + 1 {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let end = low.max(start + 1);
+        let slice = combined.slice(start, end - start);
+        let data_id = new_file_id();
+        let path = format!("{prefix}data/{data_id}.arrow");
+        let payload = encode_batches(schema, std::slice::from_ref(&slice))?;
+        let file = DataFileEntry {
+            path: path.clone(),
+            format: SegmentFormatId::MemIpc,
+            bucket_id,
+            bucket_scheme_version,
+            partition_id: None,
+            num_rows: slice.num_rows() as u64,
+            file_size: payload.len() as u64,
+            footer_size: 0,
+            created_ms: crate::create::uuid_v7_millis(data_id).unwrap_or_default() as i64,
+            columns: Vec::new(),
+            sort_key: sort_key.to_vec(),
+            deletion_vector: None,
+        };
+        put_object(store, &path, payload).await?;
+        files.push(file);
+        start = end;
+    }
+    Ok(files)
 }
 
 fn schema_of(table: &TableMeta) -> SchemaRef {

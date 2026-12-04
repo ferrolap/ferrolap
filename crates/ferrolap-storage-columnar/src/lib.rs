@@ -22,6 +22,7 @@
 mod bucket;
 mod budget;
 mod commit;
+mod compaction;
 mod faults;
 mod handle;
 mod objects;
