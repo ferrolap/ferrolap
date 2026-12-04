@@ -809,3 +809,146 @@ target_file_size = "{target}B"
         }
     }
 }
+
+/// 启动竞争失败方在中止自身事务期间，获胜方可能已提交旧编号并更新 inflight。
+/// AlreadyRunning 必须返回仍在进行中的事务号，而不是 try_occupy 当时取到的旧编号。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn already_running_after_occupy_race_uses_live_txn_id() {
+    struct Gate {
+        arrived: Mutex<u32>,
+        existing: Mutex<Option<TxnId>>,
+        first: Mutex<Option<TxnId>>,
+        second: Mutex<Option<TxnId>>,
+        advanced: Mutex<bool>,
+        go: Mutex<bool>,
+        cv: Condvar,
+    }
+    static GATE: Gate = Gate {
+        arrived: Mutex::new(0),
+        existing: Mutex::new(None),
+        first: Mutex::new(None),
+        second: Mutex::new(None),
+        advanced: Mutex::new(false),
+        go: Mutex::new(false),
+        cv: Condvar::new(),
+    };
+    *GATE.arrived.lock().unwrap() = 0;
+    *GATE.existing.lock().unwrap() = None;
+    *GATE.first.lock().unwrap() = None;
+    *GATE.second.lock().unwrap() = None;
+    *GATE.advanced.lock().unwrap() = false;
+    *GATE.go.lock().unwrap() = false;
+    let mut engine = engine_with(
+        r#"
+[storage.compaction]
+min_merge_count = 4
+max_merge_count = 4
+"#,
+    );
+    {
+        let session = prepare(&engine).await;
+        for id in 1..=8 {
+            insert_row(&session, id).await;
+        }
+    }
+    engine.before_compaction_try_occupy = Some(|_| {
+        let mut arrived = GATE.arrived.lock().unwrap();
+        *arrived = arrived.saturating_add(1);
+        GATE.cv.notify_all();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while *arrived < 2 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                panic!("two starters did not both reach try_occupy within 10s");
+            }
+            let (guard, timed_out) = GATE.cv.wait_timeout(arrived, remaining).unwrap();
+            arrived = guard;
+            if timed_out.timed_out() && *arrived < 2 {
+                panic!("two starters did not both reach try_occupy within 10s");
+            }
+        }
+    });
+    engine.after_compaction_occupy_fail = Some(|existing| {
+        *GATE.existing.lock().unwrap() = Some(existing);
+        GATE.cv.notify_all();
+        let mut advanced = GATE.advanced.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !*advanced {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                panic!("winner did not advance inflight to the next txn within 10s");
+            }
+            let (guard, timed_out) = GATE.cv.wait_timeout(advanced, remaining).unwrap();
+            advanced = guard;
+            if timed_out.timed_out() && !*advanced {
+                panic!("winner did not advance inflight to the next txn within 10s");
+            }
+        }
+    });
+    engine.after_compaction_begin = Some(|txn| {
+        {
+            let mut first = GATE.first.lock().unwrap();
+            if first.is_none() {
+                *first = Some(txn);
+                return;
+            }
+        }
+        *GATE.second.lock().unwrap() = Some(txn);
+        *GATE.advanced.lock().unwrap() = true;
+        GATE.cv.notify_all();
+        let mut go = GATE.go.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !*go {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                panic!("test did not release the second-round hook within 10s");
+            }
+            let (guard, timed_out) = GATE.cv.wait_timeout(go, remaining).unwrap();
+            go = guard;
+            if timed_out.timed_out() && !*go {
+                panic!("test did not release the second-round hook within 10s");
+            }
+        }
+    });
+    let engine = Arc::new(engine);
+    let meta = table_meta(&engine).await;
+    let left = {
+        let engine = Arc::clone(&engine);
+        let meta = meta.clone();
+        tokio::spawn(async move { engine.start_data_compaction(&meta).await })
+    };
+    let right = {
+        let engine = Arc::clone(&engine);
+        let meta = meta.clone();
+        tokio::spawn(async move { engine.start_data_compaction(&meta).await })
+    };
+    let left = left.await.unwrap().unwrap();
+    let right = right.await.unwrap().unwrap();
+    let started = match (&left, &right) {
+        (DataCompactionStart::Started { txn_id }, DataCompactionStart::AlreadyRunning { .. }) => {
+            *txn_id
+        }
+        (DataCompactionStart::AlreadyRunning { .. }, DataCompactionStart::Started { txn_id }) => {
+            *txn_id
+        }
+        other => panic!("expected one Started and one AlreadyRunning, got {other:?}"),
+    };
+    let already = match (&left, &right) {
+        (DataCompactionStart::AlreadyRunning { txn_id }, _) => *txn_id,
+        (_, DataCompactionStart::AlreadyRunning { txn_id }) => *txn_id,
+        _ => unreachable!(),
+    };
+    let existing = GATE.existing.lock().unwrap().expect("occupy fail existing");
+    let hook_first = GATE.first.lock().unwrap().expect("first-round txn");
+    let hook_second = GATE.second.lock().unwrap().expect("second-round txn");
+    assert_eq!(started, hook_first);
+    assert_eq!(existing, hook_first);
+    assert_eq!(already, hook_second);
+    assert_ne!(
+        already, existing,
+        "AlreadyRunning must not return the committed first-round txn captured at try_occupy"
+    );
+    *GATE.go.lock().unwrap() = true;
+    GATE.cv.notify_all();
+    wait_compaction_idle(&engine, meta.id, Duration::from_secs(10)).await;
+}

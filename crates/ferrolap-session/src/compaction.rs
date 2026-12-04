@@ -316,100 +316,116 @@ impl Engine {
     /// [`DataCompactionStart::NotNeeded`]，不登记事务。
     /// 表已删除或不支持的类型等错误通过 `Result::Err` 返回。
     pub async fn start_data_compaction(&self, table: &TableMeta) -> Result<DataCompactionStart> {
-        ensure_phase0_write(table)?;
-        if self.catalog.get_table(table.id).await?.is_none() {
-            return Err(Error::new(
-                ErrorKind::TableNotFound,
-                format!("table '{}' not found", table.name),
-            ));
-        }
-        if let Some(txn_id) = peek_inflight(&self.compaction_inflight, table.id) {
-            return Ok(DataCompactionStart::AlreadyRunning { txn_id });
-        }
-        let params = self.compaction_params()?;
-        let head_raw = self
-            .metadata
-            .get(table_head_key(table.id).as_slice(), ReadOptions::default())
-            .await
-            .map_err(|err| Error::internal(format!("read table head: {err}")))?;
-        let Some(raw) = head_raw else {
-            return Ok(DataCompactionStart::NotNeeded);
-        };
-        let head = decode_table_head(&raw)?;
-        let handle = self.format.open(table, self.objects.clone())?;
-        let resolved = handle.load_snapshot(&head).await?;
-        if select_compaction_group(&columnar_data_files(&resolved), &params).is_none() {
-            return Ok(DataCompactionStart::NotNeeded);
-        }
-        let request = BeginTxn {
-            db: table.db_id,
-            tables: vec![table.id],
-            kind: TxnKind::Compaction,
-            label: None,
-            timeout: self.txn_timeout,
-            ext: Default::default(),
-        };
-        let mut first = begin_compact_txn(
-            &self.background,
-            Arc::clone(&self.transactions),
-            self.compact_cleanup(),
-            request,
-        )
-        .await?;
-        let txn_id = first.txn();
-        let guard = match try_occupy(
-            &self.compaction_inflight,
-            &self.compaction_notify,
-            table.id,
-            txn_id,
-        ) {
-            Ok(guard) => guard,
-            Err(existing) => {
-                abort_compact_txn(
-                    &self.transactions,
-                    first.take(),
-                    "compaction already running on this table".into(),
-                )
-                .await;
-                return Ok(DataCompactionStart::AlreadyRunning { txn_id: existing });
+        loop {
+            ensure_phase0_write(table)?;
+            if self.catalog.get_table(table.id).await?.is_none() {
+                return Err(Error::new(
+                    ErrorKind::TableNotFound,
+                    format!("table '{}' not found", table.name),
+                ));
             }
-        };
-        #[cfg(test)]
-        let hook = self.after_compaction_begin;
-        let env_objects = self.objects.clone();
-        let env_metadata = self.metadata.clone();
-        let env_format = Arc::clone(&self.format);
-        let env_committer = Arc::clone(&self.committer);
-        let env_transactions = Arc::clone(&self.transactions);
-        let env_cleanup = self.compact_cleanup();
-        let env_timeout = self.txn_timeout;
-        let inflight = Arc::clone(&self.compaction_inflight);
-        let env_notify = Arc::clone(&self.compaction_notify);
-        let table_id = table.id;
-        drop(self.background.spawn(async move {
-            let _guard = guard;
-            let catalog = MetaCatalogStore::new(env_metadata.clone());
-            let env = CompactEnv {
-                metadata: env_metadata,
-                format: env_format,
-                objects: env_objects,
-                committer: env_committer,
-                transactions: env_transactions,
-                cleanup: env_cleanup,
-                background: None,
-                params,
-                txn_timeout: env_timeout,
-                inflight,
-                notify: env_notify,
-                dirty: None,
+            if let Some(txn_id) = peek_inflight(&self.compaction_inflight, table.id) {
+                return Ok(DataCompactionStart::AlreadyRunning { txn_id });
+            }
+            let params = self.compaction_params()?;
+            let head_raw = self
+                .metadata
+                .get(table_head_key(table.id).as_slice(), ReadOptions::default())
+                .await
+                .map_err(|err| Error::internal(format!("read table head: {err}")))?;
+            let Some(raw) = head_raw else {
+                return Ok(DataCompactionStart::NotNeeded);
             };
-            #[cfg(not(test))]
-            let hook = None;
-            let _ =
-                compact_table_until_idle(&catalog, &env, table_id, hook, Some(first), true).await;
-            Ok(())
-        }));
-        Ok(DataCompactionStart::Started { txn_id })
+            let head = decode_table_head(&raw)?;
+            let handle = self.format.open(table, self.objects.clone())?;
+            let resolved = handle.load_snapshot(&head).await?;
+            if select_compaction_group(&columnar_data_files(&resolved), &params).is_none() {
+                return Ok(DataCompactionStart::NotNeeded);
+            }
+            let request = BeginTxn {
+                db: table.db_id,
+                tables: vec![table.id],
+                kind: TxnKind::Compaction,
+                label: None,
+                timeout: self.txn_timeout,
+                ext: Default::default(),
+            };
+            let mut first = begin_compact_txn(
+                &self.background,
+                Arc::clone(&self.transactions),
+                self.compact_cleanup(),
+                request,
+            )
+            .await?;
+            let txn_id = first.txn();
+            #[cfg(test)]
+            if let Some(hook) = self.before_compaction_try_occupy {
+                hook(txn_id);
+            }
+            let guard = match try_occupy(
+                &self.compaction_inflight,
+                &self.compaction_notify,
+                table.id,
+                txn_id,
+            ) {
+                Ok(guard) => guard,
+                Err(existing) => {
+                    #[cfg(test)]
+                    if let Some(hook) = self.after_compaction_occupy_fail {
+                        hook(existing);
+                    }
+                    #[cfg(not(test))]
+                    let _ = existing;
+                    abort_compact_txn(
+                        &self.transactions,
+                        first.take(),
+                        "compaction already running on this table".into(),
+                    )
+                    .await;
+                    if let Some(txn_id) = peek_inflight(&self.compaction_inflight, table.id) {
+                        return Ok(DataCompactionStart::AlreadyRunning { txn_id });
+                    }
+                    // 中止等待期间该表任务可能已经结束并释放占用，重新走启动路径。
+                    continue;
+                }
+            };
+            #[cfg(test)]
+            let hook = self.after_compaction_begin;
+            let env_objects = self.objects.clone();
+            let env_metadata = self.metadata.clone();
+            let env_format = Arc::clone(&self.format);
+            let env_committer = Arc::clone(&self.committer);
+            let env_transactions = Arc::clone(&self.transactions);
+            let env_cleanup = self.compact_cleanup();
+            let env_timeout = self.txn_timeout;
+            let inflight = Arc::clone(&self.compaction_inflight);
+            let env_notify = Arc::clone(&self.compaction_notify);
+            let table_id = table.id;
+            drop(self.background.spawn(async move {
+                let _guard = guard;
+                let catalog = MetaCatalogStore::new(env_metadata.clone());
+                let env = CompactEnv {
+                    metadata: env_metadata,
+                    format: env_format,
+                    objects: env_objects,
+                    committer: env_committer,
+                    transactions: env_transactions,
+                    cleanup: env_cleanup,
+                    background: None,
+                    params,
+                    txn_timeout: env_timeout,
+                    inflight,
+                    notify: env_notify,
+                    dirty: None,
+                };
+                #[cfg(not(test))]
+                let hook = None;
+                let _ = compact_table_until_idle(&catalog, &env, table_id, hook, Some(first), true)
+                    .await;
+                Ok(())
+            }));
+            return Ok(DataCompactionStart::Started { txn_id });
+        }
     }
 }
 

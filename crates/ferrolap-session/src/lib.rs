@@ -151,6 +151,10 @@ pub struct Engine {
     after_manifest_merge_begin: Option<fn(&Engine, TxnId)>,
     #[cfg(test)]
     after_compaction_begin: Option<fn(TxnId)>,
+    #[cfg(test)]
+    before_compaction_try_occupy: Option<fn(TxnId)>,
+    #[cfg(test)]
+    after_compaction_occupy_fail: Option<fn(TxnId)>,
     transactions: Arc<MetaTxnManager<dyn MetaStore>>,
     txn_timeout: Duration,
     objects: Arc<dyn ObjectStore>,
@@ -500,6 +504,10 @@ impl Engine {
             after_manifest_merge_begin: None,
             #[cfg(test)]
             after_compaction_begin: None,
+            #[cfg(test)]
+            before_compaction_try_occupy: None,
+            #[cfg(test)]
+            after_compaction_occupy_fail: None,
             transactions: Arc::new(MetaTxnManager::new(
                 metadata.clone(),
                 TxnOwner {
