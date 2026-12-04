@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use ferrolap_common::{DbId, Error, Result, TableId, TxnId};
+use ferrolap_common::{DbId, Error, ErrorKind, Result, TableId, TxnId};
 
 use crate::{
     AbortReason, BatchOutcome, BeginTxn, CommitExtras, CommittedVersion, IdSequence, KeyRange,
@@ -82,6 +82,7 @@ impl<S: MetaStore + ?Sized> MetaTxnManager<S> {
         reason: AbortReason,
         ext: Option<Bytes>,
     ) -> Result<()> {
+        let txn = handle.txn();
         let raw = handle.prepare_bytes().clone();
         let mut record = decode_txn_record(&raw)?;
         if let Some(ext) = ext {
@@ -89,19 +90,26 @@ impl<S: MetaStore + ?Sized> MetaTxnManager<S> {
         }
         match self
             .abort_record(record, raw, &reason.message, (self.clock)())
-            .await?
+            .await
         {
-            BatchOutcome::Applied { .. } => Ok(()),
-            BatchOutcome::Conflict {
-                actual: Some(raw), ..
-            } => match decode_txn_record(&raw)?.state {
-                TxnState::Aborted => Ok(()),
-                TxnState::Visible => Err(Error::conflict("transaction is already VISIBLE")),
-                state => Err(Error::conflict(format!("transaction changed to {state}"))),
-            },
-            BatchOutcome::Conflict { actual: None, .. } => {
-                Err(Error::internal("transaction record missing during abort"))
+            Ok(outcome) => abort_outcome(outcome),
+            Err(error) if error.kind() == &ErrorKind::InvalidArgument => {
+                // The size check runs before the PREPARE expectation, so an
+                // already-ABORTED record never reaches the conflict arm.
+                self.oversize_abort(txn, error).await
             }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn oversize_abort(&self, txn: TxnId, error: Error) -> Result<()> {
+        match self.read_txn(txn).await? {
+            Some((record, _)) if record.state == TxnState::Aborted => Ok(()),
+            Some((record, _)) if record.state == TxnState::Visible => {
+                Err(Error::conflict("transaction is already VISIBLE"))
+            }
+            None => Err(Error::internal("transaction record missing during abort")),
+            Some(_) => Err(error),
         }
     }
 
@@ -123,7 +131,10 @@ impl<S: MetaStore + ?Sized> MetaTxnManager<S> {
             LONG_ABORT_REASON.to_owned()
         };
         record.finish_ms = finish_ms;
-        self.apply(terminal_ops(&record, raw, None)?).await
+        let ops = terminal_ops(&record, raw, None)?;
+        // TooLarge is an argument error, same as begin. A batch that does not
+        // fit is not applied, so a still-PREPARE record stays PREPARE.
+        self.store.write_batch(ops).await.map_err(begin_error)
     }
 
     async fn abort_running(&self, reason: &str, now_ms: u64, timed_out_only: bool) -> Result<u64> {
@@ -553,6 +564,22 @@ fn millis(duration: Duration) -> u64 {
 
 fn applied(outcome: BatchOutcome) -> bool {
     matches!(outcome, BatchOutcome::Applied { .. })
+}
+
+fn abort_outcome(outcome: BatchOutcome) -> Result<()> {
+    match outcome {
+        BatchOutcome::Applied { .. } => Ok(()),
+        BatchOutcome::Conflict {
+            actual: Some(raw), ..
+        } => match decode_txn_record(&raw)?.state {
+            TxnState::Aborted => Ok(()),
+            TxnState::Visible => Err(Error::conflict("transaction is already VISIBLE")),
+            state => Err(Error::conflict(format!("transaction changed to {state}"))),
+        },
+        BatchOutcome::Conflict { actual: None, .. } => {
+            Err(Error::internal("transaction record missing during abort"))
+        }
+    }
 }
 
 fn begin_error(error: MetaError) -> Error {

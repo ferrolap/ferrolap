@@ -1337,3 +1337,167 @@ async fn abort_with_ext_writes_final_ext_in_the_aborted_batch() {
     assert_eq!(info.reason.as_deref(), Some("cancelled"));
     assert_eq!(info.ext, FINAL_EXT);
 }
+
+#[tokio::test]
+async fn empty_ext_clears_begin_bytes() {
+    let (manager, _) = setup(MemMetaStore::new());
+    let visible = manager
+        .begin(stream_load("visible", INITIAL_EXT))
+        .await
+        .unwrap();
+    let extras = manager.commit_extras_with_ext(&visible, Bytes::new());
+    let record = decode_txn_record(write_bytes(&extras.writes, visible.txn())).unwrap();
+    assert_eq!(record.state, TxnState::Visible);
+    assert!(record.ext.is_empty());
+    assert!(applied(
+        manager.store.write_batch(ops(extras)).await.unwrap()
+    ));
+    assert!(
+        manager
+            .get(visible.txn())
+            .await
+            .unwrap()
+            .unwrap()
+            .ext
+            .is_empty()
+    );
+
+    let aborted = manager
+        .begin(stream_load("aborted", INITIAL_EXT))
+        .await
+        .unwrap();
+    manager
+        .abort_with_ext(
+            aborted.clone(),
+            AbortReason {
+                message: "cancelled".into(),
+            },
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+    let info = manager.get(aborted.txn()).await.unwrap().unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+    assert!(info.ext.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_final_ext_keeps_one_complete_value() {
+    let (manager, _) = setup(MemMetaStore::new());
+    let manager = Arc::new(manager);
+    let left = Bytes::from_static(br#"{"loaded_rows":1}"#);
+    let right = Bytes::from_static(br#"{"loaded_rows":2,"note":"other"}"#);
+
+    let committing = manager
+        .begin(stream_load("commit", INITIAL_EXT))
+        .await
+        .unwrap();
+    let left_ops = ops(manager.commit_extras_with_ext(&committing, left.clone()));
+    let right_ops = ops(manager.commit_extras_with_ext(&committing, right.clone()));
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let publish = |ops: Vec<MetaOp>| {
+        let manager = Arc::clone(&manager);
+        let gate = Arc::clone(&gate);
+        tokio::spawn(async move {
+            gate.wait().await;
+            manager.store.write_batch(ops).await.unwrap()
+        })
+    };
+    let (first, second) = tokio::join!(publish(left_ops), publish(right_ops));
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert!(applied(first) ^ applied(second));
+    let committed = manager.get(committing.txn()).await.unwrap().unwrap().ext;
+    assert!(committed.as_slice() == left.as_ref() || committed.as_slice() == right.as_ref());
+
+    let aborting = manager
+        .begin(stream_load("abort", INITIAL_EXT))
+        .await
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let abort_one = |ext: Bytes| {
+        let manager = Arc::clone(&manager);
+        let gate = Arc::clone(&gate);
+        let handle = aborting.clone();
+        tokio::spawn(async move {
+            gate.wait().await;
+            manager
+                .abort_with_ext(
+                    handle,
+                    AbortReason {
+                        message: "cancelled".into(),
+                    },
+                    ext,
+                )
+                .await
+                .unwrap();
+        })
+    };
+    let (first, second) = tokio::join!(abort_one(left.clone()), abort_one(right.clone()));
+    first.unwrap();
+    second.unwrap();
+    let aborted = manager.get(aborting.txn()).await.unwrap().unwrap();
+    assert_eq!(aborted.state, TxnState::Aborted);
+    assert!(aborted.ext.as_slice() == left.as_ref() || aborted.ext.as_slice() == right.as_ref());
+}
+
+#[tokio::test]
+async fn abort_with_ext_over_limit_rejects_prepare_and_accepts_aborted() {
+    let initial = Bytes::from_static(b"{}");
+    // Small records fit in 1024 bytes. The replacement below does not, so the
+    // size check fails before the PREPARE expectation.
+    let huge = Bytes::from(vec![b'y'; 2048]);
+    let (manager, _) = setup(
+        MemMetaStore::new()
+            .with_limits(MetaLimits {
+                max_value_bytes: 1024,
+                ..MetaLimits::phase0()
+            })
+            .unwrap(),
+    );
+    let reason = AbortReason {
+        message: "cancelled".into(),
+    };
+
+    let open = manager.begin(stream_load("open", &initial)).await.unwrap();
+    let error = manager
+        .abort_with_ext(open.clone(), reason.clone(), huge.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
+    assert!(error.message().contains("exceeds"));
+    let info = manager.get(open.txn()).await.unwrap().unwrap();
+    assert_eq!(info.state, TxnState::Prepare);
+    assert_eq!(info.ext, initial);
+
+    let fitted = Bytes::from_static(br#"{"done":1}"#);
+    manager
+        .abort_with_ext(open.clone(), reason.clone(), fitted.clone())
+        .await
+        .unwrap();
+    let info = manager.get(open.txn()).await.unwrap().unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+    assert_eq!(info.ext, fitted);
+    manager
+        .abort_with_ext(open.clone(), reason.clone(), huge.clone())
+        .await
+        .unwrap();
+    let info = manager.get(open.txn()).await.unwrap().unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+    assert_eq!(info.ext, fitted);
+
+    let visible = manager
+        .begin(stream_load("visible", &initial))
+        .await
+        .unwrap();
+    assert!(applied(commit(&manager, &visible).await));
+    let error = manager
+        .abort_with_ext(visible.clone(), reason, huge)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), &ErrorKind::Conflict);
+    assert!(error.message().contains("VISIBLE"));
+    assert_eq!(
+        manager.get(visible.txn()).await.unwrap().unwrap().ext,
+        initial
+    );
+}

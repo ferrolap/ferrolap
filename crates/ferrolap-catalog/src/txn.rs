@@ -309,6 +309,9 @@ pub trait TxnManager: Send + Sync {
     /// padded base64). The whole value is replaced; fields are not merged.
     /// [`Self::commit_extras`] is unchanged and keeps the bytes stored at begin.
     /// The result is still one commit batch for `Committer::commit`.
+    ///
+    /// Panics if `commit_extras` did not emit a put of this transaction.
+    /// The supplied `ext` is never dropped.
     fn commit_extras_with_ext(&self, handle: &TxnHandle, ext: Bytes) -> CommitExtras {
         replace_committed_ext(self.commit_extras(handle), handle.txn(), &ext)
     }
@@ -327,7 +330,10 @@ pub trait TxnManager: Send + Sync {
     ///
     /// `ext` replaces the begin-time bytes entirely. See
     /// [`Self::commit_extras_with_ext`] for the encoding. A transaction that is
-    /// already ABORTED stays unchanged, matching [`Self::abort`]. The default
+    /// already ABORTED stays unchanged, matching [`Self::abort`], even when the
+    /// replacement would exceed the metadata batch limits. If the transaction
+    /// is still PREPARE and the abort batch is too large, [`crate::MetaTxnManager`]
+    /// returns `InvalidArgument` and leaves the record PREPARE. The default
     /// implementation returns `Unsupported`. [`crate::MetaTxnManager`] writes
     /// the state and `ext` in one batch.
     async fn abort_with_ext(
@@ -422,10 +428,10 @@ fn replace_committed_ext(mut extras: CommitExtras, txn: TxnId, ext: &[u8]) -> Co
             *value = crate::record::encode_txn_record(&record)
                 .expect("replaced transaction ext encodes")
                 .into();
-            break;
+            return extras;
         }
     }
-    extras
+    panic!("commit_extras_with_ext: commit extras have no transaction put; refusing to drop ext")
 }
 
 /// Phase-0 scaffold manager with unsupported transaction lifecycle operations.
@@ -727,9 +733,18 @@ mod tests {
         let err = manager.get(TxnId(1)).await.unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
         let handle = TxnHandle::new(TxnId(1), DbId(1), None, 1_000, Bytes::new()).unwrap();
-        let extras = manager.commit_extras_with_ext(&handle, Bytes::from_static(b"{}"));
-        assert!(extras.expects.is_empty());
-        assert!(extras.writes.is_empty());
+        let missing_put = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            manager.commit_extras_with_ext(&handle, Bytes::from_static(b"{}"));
+        }));
+        let message = missing_put.expect_err("missing transaction put must panic");
+        assert!(
+            message
+                .downcast_ref::<String>()
+                .is_some_and(|text| text.contains("refusing to drop ext"))
+                || message
+                    .downcast_ref::<&str>()
+                    .is_some_and(|text| text.contains("refusing to drop ext"))
+        );
         let err = manager
             .abort_with_ext(
                 handle,
