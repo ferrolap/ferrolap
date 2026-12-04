@@ -50,7 +50,7 @@
 | 架构决策文档第 7 节 | `COPY INTO` / Stage “放在阶段 0 之后” | **“放在阶段 2”**；路线图阶段 2 加入 `COPY INTO` / Stage | 与项目经理决定 1 一致；r0 §1.2 的“PR 描述与正文不一致”已消解 |
 | 架构决策文档“需要 Wei 决策的事项” | 标题 | 改为 **“已定决策”**，决策 4 写明 Wei 2026-11-13 确认的范围 | 出处名称更新 |
 | 架构决策文档依赖表 | parquet 58.x、arrow-flight 58.x | Ferrolap 用 **parquet 59.x**（MVP 钉 59.3.2）、arrow-flight 59.x `flight-sql` | §7 arrow-csv/arrow-json 随 arrow 59.x |
-| `NOTICE` | 4 行（含一句设计参考说明，尚未包含第三方代码） | 2 行（该句移到 `README.md`） | §12.2：引入 librdkafka 时需在 `NOTICE` / 第三方清单补声明 |
+| `NOTICE` | 当时 4 行（含一句设计参考说明，尚未包含第三方代码） | 当时该句已移到 `README.md`，正文只保留项目声明（这是 `4a2d2bb` 当时的内容，不代表此后 NOTICE 的行数） | §12.2：引入 librdkafka 等第三方代码时，须在 `NOTICE` / 第三方清单补声明 |
 | `README.md`、`docs/README.md`、`LICENSE` | — | 仅 README 一句措辞；其余无差异 | 无 |
 
 ### 0.3 约定
@@ -1110,7 +1110,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 
 ### 12.2 与本项目约束的对照
 
-- **许可证**：三者均为宽松许可证，在 MVP §4.4 `deny.toml` 允许列表内。rdkafka 静态链接 librdkafka 时，二进制分发需在 `NOTICE`（main 上现为 2 行）/ 第三方许可证清单中加入 librdkafka 的 BSD-2-Clause 声明及其内置第三方组件声明（librdkafka `LICENSES.txt`）【待发布时核对】。本文不构成法律意见。
+- **许可证**：三者均为宽松许可证，在 MVP §4.4 `deny.toml` 允许列表内。rdkafka 静态链接 librdkafka 时，二进制分发需在根目录 `NOTICE` 和/或第三方许可证清单中加入 librdkafka 的 BSD-2-Clause 声明及其内置第三方组件声明（librdkafka `LICENSES.txt`）【待发布时核对】。本文不构成法律意见。
 - **exactly-once 所需能力**（§11.2）：按 Kafka 分区从指定 offset 拉取、查询最早/最新 offset、`read_committed` 且正确过滤已中止事务、SASL/TLS。不需要消费组 rebalance 和事务性生产者。
 - **纯 Rust 偏好**：MVP 选 redb 的理由之一是“纯 Rust，不需要 C++ 工具链”；rdkafka 默认构建需要 C 工具链。
 

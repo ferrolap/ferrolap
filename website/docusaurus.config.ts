@@ -80,6 +80,14 @@ const config: Config = {
     },
     footer: {
       style: 'dark',
+      links: [
+        {
+          items: [
+            {label: 'GitHub', href: 'https://github.com/ferrolap/ferrolap'},
+            {label: 'NOTICE', href: 'pathname:///NOTICE'},
+          ],
+        },
+      ],
       copyright: `Copyright © ${new Date().getFullYear()} Ferrolap contributors. Licensed under Apache-2.0.`,
     },
     prism: {
