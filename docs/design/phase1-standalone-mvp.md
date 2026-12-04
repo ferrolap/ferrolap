@@ -569,7 +569,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 
   因为有启动清理和事务超时（P10），崩溃残留或卡住的 `PREPARE` 事务不会让“最早开始时间”一直停在过去。架构决策文档风险 6（旧文件累积）由此覆盖。
 - **TRUNCATE**：提交一个空 Snapshot，同时 `TableHead.data_epoch + 1`（与进行中导入的冲突见上）。**DROP TABLE**：DDL 层从当前表头的 `snapshot_path` 提取实际对象前缀并传给 catalog；catalog 同批记录到 `g/drop/{table_id}` 并删除 catalog 项和表头。GC 按记录的前缀延迟清理（元数据 §3.8、存储 §5.7）。
-- **Compaction 与 Manifest 合并**：都以 `CommitOp::Replace` 提交，走同一套第 3~6 步，并登记为进行中事务（P11）。要替换的 Manifest 如果已不在最新 Snapshot 中（例如被 TRUNCATE），本次结果放弃，产物交给 GC。**Manifest 合并默认开启**：当前 Snapshot 的 Manifest 数超过 `max_manifests` 时，把较小的若干个合并成一个，只改写元数据，不读写数据文件。**数据 Compaction（size-tiered）默认关闭**：可配置开启，也可用 `ADMIN COMPACT TABLE` 或 HTTP 接口手动触发。单次合并最多 `max_merge_count`（默认 16）个文件，已达 `target_file_size` 的文件跳过，因此单次输入不超过约 4GB。规则和参数见存储设计 r3.15 §6.5。
+- **Compaction 与 Manifest 合并**：都以 `CommitOp::Replace` 提交，走同一套第 3~6 步，并登记为进行中事务（P11）。要替换的 Manifest 如果已不在最新 Snapshot 中（例如被 TRUNCATE），本次结果放弃，产物交给 GC。**Manifest 合并默认开启**：当前 Snapshot 的 Manifest 数超过 `max_manifests` 时，把较小的若干个合并成一个，只改写元数据，不读写数据文件。**数据 Compaction（size-tiered）默认关闭**：可配置开启，也可用 `ADMIN COMPACT TABLE` 或 HTTP 接口手动触发。单次合并最多 `max_merge_count`（默认 16）个文件，已达 `target_file_size` 的文件跳过，因此单次输入不超过约 4GB。规则和参数见存储设计 §6.5（分层公式、选择优先顺序、按 `schema_version` 分组与参数合法范围以该节为准）。
 - **小文件保护**：单表可见数据文件数超过 `max_files_per_table`（默认 10,000）时拒绝写入，返回 `ResourceExhausted`，并提示开启 Compaction 或改用批量导入。`writer()` 打开时预检，写入中与提交前再检查。服务端攒批写入在阶段 1 做。
 
 **本地文件系统后端的持久性要求**（已按 object_store 0.13.2 源码核实）：`LocalFileSystem` 的 `put` 先在目标目录写临时文件 `<目标名>#<n>`，再 rename 到目标名，**全程不做 fsync**。`PutMode::Create` 用 `hard_link`，是原子的 put-if-absent；`PutMode::Update` 直接返回 `NotImplemented`，所以提交点不能放在对象存储上。Ferrolap 的本地后端因此包一层 `DurableLocalFileSystem`：读、列举、删除都委托给 `LocalFileSystem`，只重写写入：
@@ -894,7 +894,7 @@ files_allowed_dirs = []
 enabled = false                # 后台自动数据 Compaction（size-tiered），默认关闭；可手动触发
 manifest_merge = true          # Manifest 合并（只改写元数据），默认开启
 max_manifests = 64             # 当前 Snapshot 的 Manifest 数超过该值时触发合并
-target_file_size = "256MB"     # 以下为初始值，待基准验证（存储设计 r3.15 §6.5）
+target_file_size = "256MB"     # 以下为初始值，待基准验证；合法范围见存储设计 §6.5「参数」
 tier_base_size = "16MB"
 tier_fanout = 4
 min_merge_count = 4
