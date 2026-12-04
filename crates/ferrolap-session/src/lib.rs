@@ -62,7 +62,7 @@ use sqlparser::ast::{
     BeginTransactionKind, DescribeAlias, KillType, ObjectName, SetExpr, ShowCreateObject,
     ShowStatementOptions, Statement, Use,
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -162,7 +162,7 @@ pub struct Engine {
     /// 连接、查询、导入与 Compaction 计数。刮取时只读原子量。
     ops: Arc<OpsMetrics>,
     query_slots: Semaphore,
-    load_slots: Semaphore,
+    load_slots: Arc<Semaphore>,
     max_concurrent_queries: usize,
     queue_timeout: Duration,
     query_timeout: Duration,
@@ -522,7 +522,7 @@ impl Engine {
             queries: Mutex::new(BTreeMap::new()),
             ops,
             query_slots: Semaphore::new(concurrency),
-            load_slots: Semaphore::new(loads),
+            load_slots: Arc::new(Semaphore::new(loads)),
             max_concurrent_queries: concurrency,
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
@@ -577,6 +577,36 @@ impl Engine {
     /// 按库名和表名解析导入或 Compaction 的目标表。
     pub async fn load_target(&self, database: &str, table: &str) -> Result<TableMeta> {
         self.catalog_table(database, table).await
+    }
+
+    /// 本进程的事务管理器。Stream Load 用它保留 label。
+    pub fn txn_manager(&self) -> &dyn TxnManager {
+        self.transactions.as_ref()
+    }
+
+    /// 打开这张表的存储句柄。对象存储与进程组装时用的是同一份。
+    pub fn open_load_handle(
+        &self,
+        table: &TableMeta,
+    ) -> Result<Arc<dyn ferrolap_storage_api::TableHandle>> {
+        self.format.open(table, Arc::clone(&self.objects))
+    }
+
+    /// 本进程的提交器。
+    pub fn load_committer(&self) -> &dyn ferrolap_storage_api::Committer {
+        self.committer.as_ref()
+    }
+
+    /// 占用一个同步导入名额。名额随返回值的 Drop 释放，任务被取消也不会漏掉。
+    ///
+    /// 名额已满时返回 `ResourceExhausted`，消息与 SQL `INSERT` 相同。
+    pub fn try_acquire_load_slot(&self) -> Result<OwnedSemaphorePermit> {
+        self.load_slots.clone().try_acquire_owned().map_err(|_| {
+            Error::new(
+                ErrorKind::ResourceExhausted,
+                "server.max_concurrent_loads is full",
+            )
+        })
     }
 
     /// 非阻塞地拒绝新的后台任务和清理提交，不 join 工作线程。

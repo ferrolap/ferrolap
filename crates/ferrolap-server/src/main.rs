@@ -52,10 +52,12 @@ fn serve(path: &std::path::Path) -> ferrolap_common::Result<()> {
     let mut signals = ShutdownWatch::install()?;
     let ops = Arc::new(OpsMetrics::new());
     let mut http = if config.http.enabled {
+        let limits = ferrolap_http::HttpLimits::from_config(&config)?;
         let bound = ServingHttp::bind(
             SocketAddr::new(listen_ip, config.http.port),
             config.mysql.enabled,
             Arc::clone(&ops),
+            limits,
         )?;
         println!("http listening {}", bound.local_addr());
         let _ = io::stdout().flush();

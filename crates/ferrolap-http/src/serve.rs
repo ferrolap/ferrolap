@@ -11,7 +11,8 @@ use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use axum::serve::Listener;
+use axum::extract::connect_info::Connected;
+use axum::serve::{IncomingStream, Listener};
 use ferrolap_common::{OpsMetrics, Result, WireProtocol};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,8 +30,17 @@ pub struct ServingHttp {
 
 impl ServingHttp {
     /// 绑定 `addr` 并开始接受连接。`mysql_enabled` 决定就绪是否还要等 9030。
-    pub fn bind(addr: SocketAddr, mysql_enabled: bool, ops: Arc<OpsMetrics>) -> Result<Self> {
-        let state = AppState::starting(mysql_enabled, ops);
+    pub fn bind(
+        addr: SocketAddr,
+        mysql_enabled: bool,
+        ops: Arc<OpsMetrics>,
+        limits: crate::HttpLimits,
+    ) -> Result<Self> {
+        Self::serve(addr, AppState::assemble(mysql_enabled, ops, limits, None))
+    }
+
+    /// 用调用方准备好的状态监听。测试借此换上脚本化的导入或 Compaction。
+    pub(crate) fn serve(addr: SocketAddr, state: AppState) -> Result<Self> {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let app_state = state.clone();
@@ -72,7 +82,8 @@ impl ServingHttp {
                         return;
                     }
                     let ops = app_state.ops();
-                    let app = crate::router(app_state);
+                    let app =
+                        crate::router(app_state).into_make_service_with_connect_info::<PeerAddr>();
                     let listener = CountingListener {
                         inner: listener,
                         ops,
@@ -243,6 +254,16 @@ impl Listener for CountingListener {
     }
 }
 
+/// 接受连接时看到的对端地址。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerAddr(pub SocketAddr);
+
+impl Connected<IncomingStream<'_, CountingListener>> for PeerAddr {
+    fn connect_info(stream: IncomingStream<'_, CountingListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
 fn is_accept_retry(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -279,7 +300,13 @@ mod tests {
     #[test]
     fn health_is_starting_before_metastore_and_ready_after_mysql() {
         let ops = Arc::new(OpsMetrics::new());
-        let http = ServingHttp::bind(SocketAddr::from(([127, 0, 0, 1], 0)), true, ops).unwrap();
+        let http = ServingHttp::bind(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            true,
+            ops,
+            crate::HttpLimits::default(),
+        )
+        .unwrap();
         let (status, body) = get(http.local_addr(), "/api/health");
         assert_eq!(status, 503, "{body}");
         assert!(body.contains("application/json"), "{body}");
@@ -340,6 +367,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             false,
             Arc::clone(&ops),
+            crate::HttpLimits::default(),
         )
         .unwrap();
         let mut stream = std::net::TcpStream::connect(http.local_addr()).unwrap();
@@ -417,6 +445,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             false,
             Arc::clone(&ops),
+            crate::HttpLimits::default(),
         )
         .unwrap();
         http.readiness().set_metastore_open();

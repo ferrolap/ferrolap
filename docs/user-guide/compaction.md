@@ -42,13 +42,13 @@ last_updated: 2026-12-04
 - SQL：`ADMIN COMPACT TABLE t`
 - HTTP：`POST /api/{db}/{table}/_compact`
 
-当前 `main` 没有注册这两条入口：SQL 层没有 `ADMIN COMPACT`，HTTP 适配层也没有 `_compact` 路由。
+SQL 层没有 `ADMIN COMPACT`。HTTP 已注册 `POST /api/{db}/{table}/_compact`，但还没有能启动一次数据 Compaction 并返回事务号的接口，所以该请求记为失败并立即返回，不开始存储任务。
 
 计划行为：
 
 - 同一表已有 Compaction 在运行时，不重复启动。
 - HTTP 立即返回 JSON，不等待完成，字段为 `Status`、`TxnId`、`Message`。完整请求/响应示例以实现落地为准，本文不编造其它字段。
-- 进度与结果计划在 `GET /metrics` 以及日志中可见。数据 Compaction 相关指标系列 **尚未提供**（现有 `/metrics` 渲染函数也不包含它们）。
+- 进度与结果计划在 `GET /metrics` 以及日志中可见。`ferrolap_compaction_*` 系列会输出；在存储任务能够启动之前，手动 HTTP 触发只增加 `kind="data"`、`status="fail"`，不留下进行中的任务。
 - 手动触发与导入、查询并发时，结果应保持正确。这是本里程碑验收项，不是当前可验证的已发布行为。
 
 计划中的 HTTP 形态（当前不可用；默认计划端口 8030）：
