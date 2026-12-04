@@ -42,13 +42,6 @@ pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
     ))
 }
 
-mod http_api;
-
-pub use http_api::{
-    Phase0StreamLoad, StreamLoadApi, StreamLoadFinish, classify_stream_load_error,
-    finish_stream_load,
-};
-
 /// Return the unsupported error for two-phase preparation.
 pub fn prepare_two_phase() -> Result<()> {
     Err(Error::unsupported(

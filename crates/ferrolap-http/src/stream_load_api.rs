@@ -1,20 +1,21 @@
 //! HTTP-facing Stream Load result.
 //!
-//! Decoding stays in execute_stream_load. This module only classifies that result.
+//! Decoding stays in `ferrolap_load::execute_stream_load`. This module only
+//! classifies that result. Transaction begin, `classify_conflict`, and the
+//! final ext hooks stay in ferrolap-load.
 
 use ferrolap_catalog::TableMeta;
 use ferrolap_common::{AlreadyExistsTarget, Error, ErrorKind, TxnId, TxnState};
-
-use crate::execute_stream_load;
+use ferrolap_load::execute_stream_load;
 
 /// Terminal result of one Stream Load call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamLoadFinish {
-    /// execute_stream_load succeeded. Phase 0 does not return this.
+    /// `execute_stream_load` succeeded. Phase 0 does not return this.
     Success,
     /// Failure that is not a label conflict.
     Failed(Error),
-    /// begin found the label taken and returned existing_state.
+    /// begin found the label taken and returned `existing_state`.
     LabelBegin {
         /// Transaction that owns the label.
         existing_txn: TxnId,
@@ -23,14 +24,18 @@ pub enum StreamLoadFinish {
         /// Diagnostic message.
         message: String,
     },
-    /// Submit-time LabelTaken. The conflict carries no transaction state.
+    /// Submit-time `LabelTaken`. The conflict carries no transaction state.
+    ///
+    /// `execute_stream_load` on this base never returns it. The HTTP mapper
+    /// still accepts it so a later ingest result can omit `ExistingJobStatus`.
+    #[allow(dead_code)]
     LabelSubmit {
         /// Diagnostic message without an invented state.
         message: String,
     },
 }
 
-/// Run execute_stream_load and classify a begin-time label error.
+/// Run `execute_stream_load` and classify a begin-time label error.
 pub fn finish_stream_load(table: &TableMeta) -> StreamLoadFinish {
     match execute_stream_load(table) {
         Ok(()) => StreamLoadFinish::Success,
@@ -38,7 +43,10 @@ pub fn finish_stream_load(table: &TableMeta) -> StreamLoadFinish {
     }
 }
 
-/// AlreadyExists(Label) is the begin path. Other errors stay failures.
+/// `AlreadyExists(Label)` is the begin path. Other errors stay failures.
+///
+/// Submit-time `LabelTaken` is not this error: it has no `existing_state`,
+/// and is represented by [`StreamLoadFinish::LabelSubmit`].
 pub fn classify_stream_load_error(error: Error) -> StreamLoadFinish {
     match error.kind() {
         ErrorKind::AlreadyExists(AlreadyExistsTarget::Label {

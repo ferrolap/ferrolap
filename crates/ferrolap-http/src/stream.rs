@@ -14,7 +14,9 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use ferrolap_common::{LoadJob, LoadStatus, TxnState};
-use ferrolap_load::{StreamLoadFinish, prepare_two_phase};
+use ferrolap_load::prepare_two_phase;
+
+use crate::stream_load_api::StreamLoadFinish;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -345,6 +347,7 @@ const KNOWN: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream_load_api::StreamLoadFinish;
     use ferrolap_common::{DbId, Error, ErrorKind, TxnId};
 
     #[test]
@@ -377,9 +380,9 @@ mod tests {
     async fn http_entry_maps_labels_and_records_metrics() {
         use std::sync::{Arc, Mutex};
 
+        use crate::stream_load_api::StreamLoadApi;
         use ferrolap_catalog::TableMeta;
         use ferrolap_common::{DbId, TxnId};
-        use ferrolap_load::StreamLoadApi;
         use ferrolap_session::Engine;
 
         struct Scripted(Mutex<StreamLoadFinish>);

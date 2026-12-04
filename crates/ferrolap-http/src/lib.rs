@@ -12,6 +12,7 @@ mod health;
 mod readiness;
 mod serve;
 mod stream;
+mod stream_load_api;
 
 use axum::Router;
 use axum::extract::State;
@@ -23,7 +24,7 @@ use ferrolap_catalog::TableMeta;
 use ferrolap_common::OpsMetrics;
 use ferrolap_common::Result;
 use ferrolap_common::TableId;
-use ferrolap_load::{Phase0StreamLoad, StreamLoadApi, execute_stream_load};
+use ferrolap_load::execute_stream_load;
 use ferrolap_session::{
     CountingMetadataCache, Engine, MetadataCacheMetrics, SnapshotCache, SnapshotCacheMetrics,
     StagingGcMetrics, StagingGcMetricsSnapshot, TableGcGauge, TableGcMetrics, TableHeadGauge,
@@ -31,6 +32,7 @@ use ferrolap_session::{
 };
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+use stream_load_api::{Phase0StreamLoad, StreamLoadApi};
 
 use std::sync::Arc;
 
