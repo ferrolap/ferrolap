@@ -8,6 +8,7 @@
 mod config;
 mod error;
 mod id;
+mod ops_metrics;
 
 pub mod files_messages;
 
@@ -20,4 +21,8 @@ pub use config::{
 pub use error::{AlreadyExistsTarget, Error, ErrorKind, Result};
 pub use id::{
     ColumnId, DbId, JobKind, QueryId, SchedulingGroupId, TableId, TxnId, TxnState, Version,
+};
+pub use ops_metrics::{
+    CompactionKind, CompactionStatus, LoadJob, LoadPhase, LoadStatus, OpsMetrics, QueryStatus,
+    RejectReason, StmtKind, WireProtocol,
 };

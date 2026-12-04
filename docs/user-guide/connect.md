@@ -11,14 +11,16 @@ mysql --protocol=TCP --host=127.0.0.1 --port="$FERROLAP_PORT" \
   --user="$FERROLAP_USER" --password --ssl-mode=DISABLED -e 'SELECT 1'
 ```
 
-CLI 9.7.4.1 和链接 9.7.4.1 的 mysqlclient 2.3.2 在默认配置下收到 `AuthSwitch(mysql_native_password)` 后，客户端报 2059，服务端没有发出认证终包。实测可用的配置如下。
+CLI 9.7.4.1 和链接 9.7.4.1 的 mysqlclient 2.3.2 在默认配置下收到 `AuthSwitch(mysql_native_password)` 后，客户端报 2059，服务端没有发出认证终包（未把插件装到编译期目录）。在提供 `mysql_native_password` 插件后，本机已测通以下配法。
 
 | 客户端 | 实测可用配置 |
 | --- | --- |
-| CLI 9.7.4.1 | 在上面的命令中加 `--plugin-dir=/路径/lib/plugin`，指向包含 `mysql_native_password.so` 的目录。同时指定该目录与 `--default-auth=mysql_native_password` 的组合也已测通。 |
-| mysqlclient 2.3.2，链接 9.7.4.1 | 在启动 Python 前设置 `LIBMYSQL_PLUGIN_DIR=/路径/lib/plugin`，连接参数用 `ssl_mode="DISABLED"`。 |
+| CLI 9.7.4.1 | 在上面的命令中加 `--plugin-dir=/路径/lib/plugin`，指向包含 `mysql_native_password.so` 的目录。同时指定该目录与 `--default-auth=mysql_native_password` 的组合也已测通；此时客户端首个登录包即为 `mysql_native_password`。若同时指定该目录与 `--default-auth=caching_sha2_password`，则客户端首个登录包为 `caching_sha2_password`，同一连接内按序完成 `AuthSwitchRequest(mysql_native_password)` 与认证 OK。 |
+| mysqlclient 2.3.2，链接 9.7.4.1 | 在启动 Python 前设置 `LIBMYSQL_PLUGIN_DIR=/路径/lib/plugin`，连接参数用 `ssl_mode="DISABLED"`；此时客户端首个登录包即为 `mysql_native_password`。若再设连接参数 `auth_plugin="caching_sha2_password"`，则走与上相同的 AuthSwitch 路径并已测通。 |
+| Connector/J 9.7.0 | 驱动内置 `mysql_native_password`。在连接 URL 中加 `defaultAuthenticationPlugin=caching_sha2_password`，走 AuthSwitch 路径并已测通。 |
+| PyMySQL 1.2.4 | 驱动内置 `mysql_native_password`。本机探测通过库内 `_DEFAULT_AUTH_PLUGIN` 测试钩子强制客户端首个登录包为 `caching_sha2_password`（钩子不存在则无法走此路径），连接参数用 `ssl_disabled=True`。 |
 
-上述配置下，客户端首包即声明 `mysql_native_password`。正确口令可连接，错误口令和未知用户均收到服务端 1045 / 28000。CLI 单独指定 `--default-auth` 未测。本轮仅靠 AuthSwitch 连通的成功样本为 0，其他 9.x 版本和安装包未测。链接 8.4.13.1 的 mysqlclient 2.3.2 也以 `ssl_mode="DISABLED"` 通过了本机连接探测。[issue #122](https://github.com/ferrolap/ferrolap/issues/122)
+只指定插件目录、不强制 `caching_sha2_password` 时，客户端首个登录包即声明 `mysql_native_password`，正确口令可连接。`authswitch` 组在提供插件目录或内置插件的前提下强制客户端首个登录包为 `caching_sha2_password`，4 个客户端仅靠 AuthSwitch 连通：CLI 9.7.4.1、mysqlclient 2.3.2（链 9.7.4.1）、Connector/J 9.7.0、PyMySQL 1.2.4。错误口令和未知用户均收到服务端 1045 / 28000。其他 9.x 版本和安装包未测。链接 8.4.13.1 的 mysqlclient 2.3.2 也以 `ssl_mode="DISABLED"` 通过了本机连接探测。分组证据见 [M5 验收记录](../test/m5-acceptance.md#3-s8-p5-认证分组)。[#122](https://github.com/ferrolap/ferrolap/issues/122)、[#140](https://github.com/ferrolap/ferrolap/pull/140)
 
 ## Connector/J
 
@@ -32,7 +34,7 @@ jdbc:mysql://127.0.0.1:PORT/DATABASE?sslMode=DISABLED&readOnlyPropagatesToServer
 
 ## PyMySQL 与 autocommit
 
-PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已通过。默认连接时，服务端问候包和认证 OK 包的状态位均为 `0x0000`。驱动据此判断服务端已关闭 autocommit，未发送初始化用的 `SET AUTOCOMMIT = 0`，但 `SELECT @@autocommit` 实际读到 1。确认会话变量时可执行 `SELECT @@autocommit`。事务语句的行为见下表。[issue #120](https://github.com/ferrolap/ferrolap/issues/120)
+PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已通过。问候包与认证 OK 包均携带 `SERVER_STATUS_AUTOCOMMIT`。#125 之前的测量中，这两包状态位为 `0x0000`，驱动据此判断服务端已关闭 autocommit，未发送初始化用的 `SET AUTOCOMMIT = 0`，而 `SELECT @@autocommit` 读到 1；该结论依赖当时的 `0x0000`，状态位修复后不再成立。确认会话变量时可执行 `SELECT @@autocommit`。事务语句的行为见下表。[issue #120](https://github.com/ferrolap/ferrolap/issues/120)
 
 其他 PyMySQL 版本、启用 TLS 的连接和服务端预处理的正常执行，本轮未测。测试版本与结果见 [M5 验收记录](../test/m5-acceptance.md)。
 
@@ -44,5 +46,4 @@ PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已
 | FLOAT / DOUBLE 文本显示 | 使用最短十进制表示，例如 `2.0` 输出为 `2`。 | [#50](https://github.com/ferrolap/ferrolap/pull/50) |
 | 事务语句 | 接受 `BEGIN`、`COMMIT` 和 `ROLLBACK`，每条语句独立提交，回滚后已执行的写入仍可见。 | [#53](https://github.com/ferrolap/ferrolap/pull/53) |
 | `SHOW WARNINGS` | 尚未实现。未知 `SET` 的 OK 包可报告 1 条 warning，随后执行 `SHOW WARNINGS` 返回 1235 / 42000。 | [M7 记录项 PQ-M7-01](../../tests/clients/probe_queries.md) |
-| `@@session.transaction_read_only` | 查询返回 1105。 | [#120](https://github.com/ferrolap/ferrolap/issues/120) |
-| autocommit 状态位 | 问候包与认证 OK 包均缺少 `SERVER_STATUS_AUTOCOMMIT`（`0x0002`），会影响 PyMySQL 的默认初始化。 | [#120](https://github.com/ferrolap/ferrolap/issues/120) |
+| `@@session.transaction_read_only` | 默认返回 0，会话可以赋值，但赋值不会启用只读事务。 | [#120](https://github.com/ferrolap/ferrolap/issues/120) |

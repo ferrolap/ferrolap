@@ -569,7 +569,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 
   因为有启动清理和事务超时（P10），崩溃残留或卡住的 `PREPARE` 事务不会让“最早开始时间”一直停在过去。架构决策文档风险 6（旧文件累积）由此覆盖。
 - **TRUNCATE**：提交一个空 Snapshot，同时 `TableHead.data_epoch + 1`（与进行中导入的冲突见上）。**DROP TABLE**：DDL 层从当前表头的 `snapshot_path` 提取实际对象前缀并传给 catalog；catalog 同批记录到 `g/drop/{table_id}` 并删除 catalog 项和表头。GC 按记录的前缀延迟清理（元数据 §3.8、存储 §5.7）。
-- **Compaction 与 Manifest 合并**：都以 `CommitOp::Replace` 提交，走同一套第 3~6 步，并登记为进行中事务（P11）。要替换的 Manifest 如果已不在最新 Snapshot 中（例如被 TRUNCATE），本次结果放弃，产物交给 GC。**Manifest 合并默认开启**：当前 Snapshot 的 Manifest 数超过 `max_manifests` 时，把较小的若干个合并成一个，只改写元数据，不读写数据文件。**数据 Compaction（size-tiered）默认关闭**：可配置开启，也可用 `ADMIN COMPACT TABLE` 或 HTTP 接口手动触发。单次合并最多 `max_merge_count`（默认 16）个文件，已达 `target_file_size` 的文件跳过，因此单次输入不超过约 4GB。规则和参数见存储设计 r3.15 §6.5。
+- **Compaction 与 Manifest 合并**：都以 `CommitOp::Replace` 提交，走同一套第 3~6 步，并登记为进行中事务（P11）。要替换的 Manifest 如果已不在最新 Snapshot 中（例如被 TRUNCATE），本次结果放弃，产物交给 GC。**Manifest 合并默认开启**：当前 Snapshot 的 Manifest 数超过 `max_manifests` 时，把较小的若干个合并成一个，只改写元数据，不读写数据文件。**数据 Compaction（size-tiered）默认关闭**：可配置开启，也可用 `ADMIN COMPACT TABLE` 或 HTTP 接口手动触发。单次合并最多 `max_merge_count`（默认 16）个文件，已达 `target_file_size` 的文件跳过，因此单次输入不超过约 4GB。规则和参数见存储设计 §6.5（分层公式、选择优先顺序、按 `schema_version` 分组与参数合法范围以该节为准）。
 - **小文件保护**：单表可见数据文件数超过 `max_files_per_table`（默认 10,000）时拒绝写入，返回 `ResourceExhausted`，并提示开启 Compaction 或改用批量导入。`writer()` 打开时预检，写入中与提交前再检查。服务端攒批写入在阶段 1 做。
 
 **本地文件系统后端的持久性要求**（已按 object_store 0.13.2 源码核实）：`LocalFileSystem` 的 `put` 先在目标目录写临时文件 `<目标名>#<n>`，再 rename 到目标名，**全程不做 fsync**。`PutMode::Create` 用 `hard_link`，是原子的 put-if-absent；`PutMode::Update` 直接返回 `NotImplemented`，所以提交点不能放在对象存储上。Ferrolap 的本地后端因此包一层 `DurableLocalFileSystem`：读、列举、删除都委托给 `LocalFileSystem`，只重写写入：
@@ -662,7 +662,7 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 - 问候包和 AuthSwitchRequest 共用本连接随机生成的 20 字节 scramble。每个字节均为 1–127 范围内的 7 位 ASCII 值，排除美元符号（`$`）。
 - P4 / P5 切割：P4 只覆盖 `authenticate()` 恒为 false，带上默认插件并走上游 AuthSwitch；哈希校验留到 P5。P4 必须覆盖 `salt()` 为每连接随机（上游默认是固定字节），并覆盖 `version()` / `connect_id()`。在 Q2 落地之前，以及生产 `Engine` 在 P5 前，`authenticate` 不得返回 Ok（#52 继续拒绝）。P4 认证恒失败时 errno 可以暂时是上游写死的 1698，必须登记；P5 起错误密码 / 未知用户必须是 1045 / 28000，且必须在 `authenticate` 可以返回 Ok 之前合入 fork。
 - MySQL 8 客户端默认插件为 `caching_sha2_password`，服务端按上面的统一规则返回 `AuthSwitchRequest` 切换到 `mysql_native_password`。
-- **P5 实测**：本机 CLI 9.7.4.1 与链接同版本客户端库的 mysqlclient 默认组 6/6 在收到 AuthSwitch 后报客户端 2059，服务端无认证终包。配置插件目录的两种客户端，以及同时指定插件目录和默认插件的 CLI 对照，正确口令均连通（3/3），首包即使用 `mysql_native_password`。仅靠 AuthSwitch 连通的成功样本为 0。详见[验收记录](../test/m5-acceptance.md#3-s8-p5-认证分组)和[连接指南](../user-guide/connect.md)。若后续需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls`。
+- **P5 实测**：本机 CLI 9.7.4.1 与链接同版本客户端库的 mysqlclient 默认组 6/6 在收到 AuthSwitch 后报客户端 2059，服务端无认证终包（缺插件目录）。配置插件目录的两种客户端，以及同时指定插件目录和 `--default-auth=mysql_native_password` 的 CLI 对照，正确口令均连通（3/3），客户端首个登录包即使用 `mysql_native_password`。`authswitch` 组在提供插件目录或内置插件的前提下强制客户端首个登录包为 `caching_sha2_password`，同一连接内按序完成 `AuthSwitchRequest(mysql_native_password)` 与认证 OK，4 个客户端正确口令均连通：CLI 9.7.4.1、mysqlclient 2.3.2（链 9.7.4.1）、Connector/J 9.7.0、PyMySQL 1.2.4。默认组 2059 不否定「仅靠 AuthSwitch 可连通」。详见[验收记录](../test/m5-acceptance.md#3-s8-p5-认证分组)和[连接指南](../user-guide/connect.md)。若后续需要提前做 `caching_sha2_password`（不依赖 TLS 的 RSA 交换）：先回来单独授权新 crate（例如 `rsa`）或打开 opensrv `tls`；未授权前不得实现该路径，也不得为此打开 `tls`。
 - `caching_sha2_password` 的完整支持原计划与 TLS 一起在阶段 1 做。
 
 ### 6.3 命令支持
@@ -694,18 +694,19 @@ async fn write_batch(&self, ops: Vec<MetaOp>) -> Result<BatchOutcome>; // Applie
 
 ### 6.5 类型映射
 
-| Ferrolap SQL | Arrow | MySQL 列类型 |
-| --- | --- | --- |
-| BOOLEAN | Boolean | `TINY`（len=1） |
-| TINYINT / SMALLINT / INT / BIGINT | Int8/16/32/64 | `TINY` / `SHORT` / `LONG` / `LONGLONG` |
-| FLOAT / DOUBLE | Float32/64 | `FLOAT` / `DOUBLE` |
-| DECIMAL(p,s)，p≤38 | Decimal128 | `NEWDECIMAL` |
-| DATE / DATETIME | Date32 / Timestamp(µs) | `DATE` / `DATETIME` |
-| CHAR / VARCHAR / STRING | Utf8 | `VAR_STRING`（charset 45）；STRING 按 `BLOB` 长度报告 |
-| VARBINARY | Binary | `BLOB`（charset 63） |
-| JSON | Utf8 | `JSON` |
+| Ferrolap SQL | Arrow | MySQL 列类型 | charset | decimals |
+| --- | --- | --- | --- | --- |
+| BOOLEAN | Boolean | `TINY`（len=1） | 63 | 0 |
+| TINYINT / SMALLINT / INT / BIGINT | Int8/16/32/64 | `TINY` / `SHORT` / `LONG` / `LONGLONG` | 63 | 0 |
+| FLOAT / DOUBLE | Float32/64 | `FLOAT` / `DOUBLE` | 63 | 31 |
+| DECIMAL(p,s)，p≤38 | Decimal128 | `NEWDECIMAL` | 63 | s |
+| DATE | Date32 | `DATE` | 63 | 0 |
+| DATETIME | Timestamp(µs) | `DATETIME` | 63 | 6 |
+| CHAR / VARCHAR / STRING | Utf8 | `VAR_STRING`；STRING 按 `BLOB` 长度报告 | 45 | 0 |
+| VARBINARY | Binary | `BLOB` | 63 | 0 |
+| JSON | Utf8 | `JSON` | 45 | 0 |
 
-不支持 LARGEINT、无符号整数列、Decimal256（已决策）；不支持 ARRAY/MAP/STRUCT。类型码映射放在 `protocol-mysql` 中；PG 实现将来另写一份 OID 映射。
+不支持 LARGEINT、无符号整数列、Decimal256（已决策）；不支持 ARRAY/MAP/STRUCT。类型码映射放在 `protocol-mysql` 中；PostgreSQL 前端的 OID 映射见[阶段 3 PostgreSQL 协议设计](phase3-postgresql-protocol.md)第 7 节。
 
 结果列须传 `LogicalType`。放在 `QueryOutput::Rows` 的 Arrow schema 字段元数据里（约定稳定键，例如 `ferrolap.logical_type`），不要另搞一套结果 API。查询 / 会话在生成结果 schema 时写入。前端调用已有的 `column_for_field_as`。不传时 Utf8 仍报 STRING（#50 现状），这不能作为 M5 类型映射的最终行为；JSON / `CHAR(n)` / `VARCHAR(n)` 必须在 M5 类型表验收前传到编码器。
 
@@ -893,7 +894,7 @@ files_allowed_dirs = []
 enabled = false                # 后台自动数据 Compaction（size-tiered），默认关闭；可手动触发
 manifest_merge = true          # Manifest 合并（只改写元数据），默认开启
 max_manifests = 64             # 当前 Snapshot 的 Manifest 数超过该值时触发合并
-target_file_size = "256MB"     # 以下为初始值，待基准验证（存储设计 r3.15 §6.5）
+target_file_size = "256MB"     # 以下为初始值，待基准验证；合法范围见存储设计 §6.5「参数」
 tier_base_size = "16MB"
 tier_fanout = 4
 min_merge_count = 4
@@ -1089,12 +1090,13 @@ dir = "./log"
 | D13 | 新增 crate 与 Q7 | 新增 `ferrolap-stats`（阶段 0，不依赖 DataFusion）与 `ferrolap-optimizer`（可依赖 DataFusion）。见 Q7 |
 | D15 | 基数估计评测集 | 先用 TPC-H / TPC-DS 派生；JOB 需法务确认，运行时获取、不入库 |
 | — | M5 协议定案（2026-11-27） | 授权激活已 pin 的 opensrv-mysql（`default-features = false`）；认证、AuthSwitch、P4/P5 切割、多语句、fork 差额、探测与内存口径、DATETIME / FLOAT / LogicalType / Date32 年份 / 断连，见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md)。总是 `CLIENT_DEPRECATE_EOF`，关闭原 §10.2 P6 对该位的产品悬念。Q-T13 保持开放。DataFusion 配置 `SET` 已单独裁定，不写入该条 |
+| P5 | 9.x 客户端仅靠 AuthSwitch 连通 | **已关闭（E0 实测）**：`authswitch` 组 4/4 成功；配置组正确口令 3/3 以客户端首个登录包 `mysql_native_password` 连通；默认组因缺插件目录报 2059，不否定仅靠 AuthSwitch 可连通。见 §6.2、[验收记录 §3](../test/m5-acceptance.md#3-s8-p5-认证分组)和[连接指南](../user-guide/connect.md) |
 
 ### 10.2 待决策 / 待实测
 
 | # | 问题 | 选项 | 倾向建议 | 负责人 |
 | --- | --- | --- | --- | --- |
-| P5 | 9.x 客户端能否仅靠 AuthSwitch 连上 | — | E0 本地发行包实测。默认组 0/6 完成认证，配置组正确口令 3/3 连通，首包即使用 `mysql_native_password`。详见[分组证据](../test/m5-acceptance.md#3-s8-p5-认证分组)及 [#122](https://github.com/ferrolap/ferrolap/issues/122) | 协议与工程基础工程师（测试经理协助） |
+| ~~P5~~ | 9.x 客户端能否仅靠 AuthSwitch 连上 | — | **已关闭（E0 实测）**：默认组 0/6 完成认证（缺插件目录时报 2059）；配置组正确口令 3/3 连通，客户端首个登录包即为 `mysql_native_password`；`authswitch` 组 4/4 在提供插件目录或内置插件并强制客户端首个登录包为 `caching_sha2_password` 后，同一连接内按序完成 AuthSwitch 与认证 OK（CLI 9.7.4.1、mysqlclient 2.3.2 链 9.7.4.1、Connector/J 9.7.0、PyMySQL 1.2.4）。默认组 2059 不否定「仅靠 AuthSwitch 可连通」。详见[分组证据](../test/m5-acceptance.md#3-s8-p5-认证分组)、[连接指南](../user-guide/connect.md)及 [#140](https://github.com/ferrolap/ferrolap/pull/140) / [#122](https://github.com/ferrolap/ferrolap/issues/122) | — |
 | ~~P6~~ | opensrv 对 `CLIENT_DEPRECATE_EOF`、AuthSwitch 细节的支持 | — | **已关闭（2026-11-27）**：接受上游「总是 `CLIENT_DEPRECATE_EOF`」，关闭对该位的产品悬念；「默认插件 + 对所有用户统一 AuthSwitch」为产品选择。AuthSwitch / 9.x 连通性实测并入 P5，不再另开产品选型。握手缺位、列元数据、错误码等工程补丁见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md) Q5，不重选协议栈 | — |
 | P7 | MSRV | 保持 1.94 / 提高到 1.95 | 保持 1.94；M9 落地时提高到 1.95 | 项目经理 |
 | P9 | 高频小写入：文件数上限 + 默认关闭的数据 Compaction 是否够 | 维持现状 / 提前做服务端攒批 / 默认开启数据 Compaction | MVP 维持现状，阶段 1 做服务端攒批 | 项目经理 |

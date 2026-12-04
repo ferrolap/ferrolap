@@ -7,6 +7,15 @@
 
 #![deny(missing_docs)]
 
+mod convert;
+mod csv;
+mod execute;
+mod ext;
+mod options;
+
+#[cfg(test)]
+mod pipeline_tests;
+
 use arrow::datatypes::SchemaRef;
 use ferrolap_catalog::TableMeta;
 use ferrolap_common::files_messages::COLUMN_SEPARATOR_ONE_BYTE;
@@ -35,7 +44,11 @@ pub fn ensure_stream_load_allowed(table: &TableMeta) -> Result<()> {
     ensure_phase0_write(table)
 }
 
-/// Does not commit rows. Primary-key and unique-key tables fail first.
+/// 已废弃，请调用 [`run_stream_load`]。
+///
+/// 签名保持不变。主键表和唯一键表仍然先返回 Unsupported，其余表返回
+/// 阶段 0 脚手架错误。不要加 `deprecated` 属性：现有调用方在
+/// `clippy -D warnings` 下仍要能编译。
 pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
     ensure_stream_load_allowed(table)?;
     Err(Error::unsupported(
@@ -43,12 +56,12 @@ pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
     ))
 }
 
-/// Decode a CSV `column_separator`.
+/// Decode a one-byte CSV `column_separator` for `FILES()`.
 ///
 /// A one-byte string is that byte. `\t` is a tab. `\xNN` is one byte written
 /// as two hex digits. Anything else, including a multi-byte result, is an
-/// error. Stream Load does not parse this header yet; `FILES()` calls this
-/// helper so the two paths share one decoder.
+/// error. Stream Load parses its headers separately and can accept more than
+/// one byte. `FILES()` calls this helper and still requires one byte.
 pub fn parse_column_separator(raw: &str) -> Result<u8> {
     let byte = if let Some(hex) = raw.strip_prefix("\\x") {
         if hex.len() == 2 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -68,7 +81,23 @@ pub fn parse_column_separator(raw: &str) -> Result<u8> {
     byte.ok_or_else(|| Error::invalid_argument(COLUMN_SEPARATOR_ONE_BYTE))
 }
 
-/// Return the unsupported error for two-phase preparation.
+/// Default request-body ceiling (10 GiB) when the caller has no configured limit.
+///
+/// Pass it as [`StreamLoadJob::max_bytes`]. This crate does not read `HttpConfig`.
+pub const DEFAULT_STREAM_LOAD_MAX_BYTES: u64 = 10u64 << 30;
+
+pub use csv::MAX_CSV_ROW_BYTES;
+pub use execute::{
+    BeforeCommitHook, LoadHeaderInput, LoadResponse, LoadStatus, StreamLoadJob,
+    existing_job_status, run_stream_load, stream_load_job_from_headers,
+};
+pub use ext::LoadTxnExt;
+pub use options::{LoadOptions, TimeoutLimits, parse_load_headers};
+
+/// 已废弃，请调用 [`run_stream_load`]。
+///
+/// `two_phase_commit: true` 由 [`parse_load_headers`] 返回 Unsupported。
+/// 本函数保留原签名和原错误，供仍直接调用它的代码使用。
 pub fn prepare_two_phase() -> Result<()> {
     Err(Error::unsupported(
         "two_phase_commit is not implemented in phase 0",

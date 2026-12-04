@@ -114,9 +114,26 @@ pub struct PostgresConfig {
 /// HTTP ingestion settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HttpConfig {
+    /// Whether to serve the HTTP listener. Defaults to true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// TCP port for health, metrics, and Stream Load. Defaults to 8030.
+    #[serde(default = "default_http_port")]
+    pub port: u16,
+    /// Maximum Stream Load body size, for example `"10GB"`.
+    #[serde(default = "default_stream_load_max_bytes")]
+    pub stream_load_max_bytes: String,
+    /// Stream Load timeout used when the request omits `timeout`.
+    #[serde(default = "default_stream_load_default_timeout")]
+    pub stream_load_default_timeout: String,
     /// Maximum Stream Load timeout as a duration string.
     #[serde(default = "default_stream_load_max_timeout")]
     pub stream_load_max_timeout: String,
+}
+
+impl HttpConfig {
+    /// Default HTTP listen port.
+    pub const DEFAULT_PORT: u16 = 8030;
 }
 
 /// Object storage and transaction settings.
@@ -288,6 +305,28 @@ impl StorageCompactionConfig {
         }
         Ok(())
     }
+
+    /// `target_file_size` 的字节数（供 size-tiered 选择使用）。
+    pub fn target_file_size_bytes(&self) -> Result<u64> {
+        size_field_bytes(
+            "storage.compaction.target_file_size",
+            &self.target_file_size,
+        )
+    }
+
+    /// `tier_base_size` 的字节数（供 size-tiered 选择使用）。
+    pub fn tier_base_size_bytes(&self) -> Result<u64> {
+        size_field_bytes("storage.compaction.tier_base_size", &self.tier_base_size)
+    }
+}
+
+fn size_field_bytes(field: &str, raw: &str) -> Result<u64> {
+    let bytes = parse_size(raw).map_err(|_| {
+        Error::invalid_argument(format!(
+            "{field} must be a size such as \"256MB\", got {raw:?}"
+        ))
+    })?;
+    u64::try_from(bytes).map_err(|_| Error::invalid_argument(format!("{field} is too large")))
 }
 
 fn default_max_manifests() -> u32 {
@@ -454,6 +493,18 @@ fn default_mysql_max_connections() -> u32 {
     MysqlConfig::DEFAULT_MAX_CONNECTIONS
 }
 
+fn default_http_port() -> u16 {
+    HttpConfig::DEFAULT_PORT
+}
+
+fn default_stream_load_max_bytes() -> String {
+    "10GB".to_owned()
+}
+
+fn default_stream_load_default_timeout() -> String {
+    "10m".to_owned()
+}
+
 fn default_stream_load_max_timeout() -> String {
     "30m".to_owned()
 }
@@ -521,6 +572,10 @@ impl Default for MysqlConfig {
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
+            enabled: default_true(),
+            port: default_http_port(),
+            stream_load_max_bytes: default_stream_load_max_bytes(),
+            stream_load_default_timeout: default_stream_load_default_timeout(),
             stream_load_max_timeout: default_stream_load_max_timeout(),
         }
     }
@@ -545,8 +600,10 @@ impl Default for StorageConfig {
 }
 
 /// 配置解析错误只给本地整理过的错误说明与位置（行、列），不回显出错的原文行，
-/// 也不回显配置里的值：误写进配置的凭据或口令（例如 `[storage.s3]` 下的未知键，
-/// 或填错类型的已知键）不应进入日志与 stderr。
+/// 也不回显已知键上填错的值：误写进配置的凭据或口令不应进入日志与 stderr。
+/// 例外是未知键与未知 `backend` 值（如 `backend = "tape"`）：这两类说明原样报出，
+/// 用来定位（M4 Q7 定案第 3 条的报错含所写的 backend 值）。具体替换见
+/// `redact_parse_message`。
 fn parse_error(text: &str, err: &toml::de::Error) -> Error {
     let position = err.span().map(|span| {
         let before = text.get(..span.start).unwrap_or(text);
@@ -668,6 +725,13 @@ impl Config {
         let orphan = parse_duration(&self.storage.orphan_grace_period)?;
         let txn = parse_duration(&self.storage.txn_timeout)?;
         let stream = parse_duration(&self.http.stream_load_max_timeout)?;
+        parse_duration(&self.http.stream_load_default_timeout)?;
+        parse_size(&self.http.stream_load_max_bytes).map_err(|_| {
+            Error::invalid_argument(format!(
+                "http.stream_load_max_bytes must be a size such as \"10GB\", got {:?}",
+                self.http.stream_load_max_bytes
+            ))
+        })?;
         let skew = parse_duration(&self.storage.gc_clock_skew_margin)?;
         parse_duration(&self.storage.snapshot_retention)?;
         let limit = txn.max(stream).checked_add(skew).ok_or_else(|| {
@@ -1398,6 +1462,20 @@ mod tests {
         // 其余键仍用默认；数据 Compaction 虽可写成 enabled，本片不会启动它。
         assert_eq!(cfg.storage.compaction.target_file_size, "256MB");
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn compaction_size_helpers_return_bytes() {
+        let cfg = StorageCompactionConfig::default();
+        assert_eq!(cfg.target_file_size_bytes().unwrap(), 256 * 1024 * 1024);
+        assert_eq!(cfg.tier_base_size_bytes().unwrap(), 16 * 1024 * 1024);
+        let bad = StorageCompactionConfig {
+            tier_base_size: "many".to_owned(),
+            ..StorageCompactionConfig::default()
+        };
+        let err = bad.tier_base_size_bytes().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("storage.compaction.tier_base_size"));
     }
 
     #[test]
