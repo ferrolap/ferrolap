@@ -61,9 +61,9 @@ R3-05 的产品地位不变：优先级是 P1，时间为「阶段 3 前后、�
 
 握手连接编号（MySQL 问候包中的连接 id，以及 PostgreSQL `BackendKeyData` 中的 pid）在整个进程内由同一分配器发放，处于同一编号空间：任一时刻，一个编号至多属于一条存活连接，无论它属于哪个协议。该分配器应从目前仅存在于 `ferrolap-protocol-mysql` 的实现上移到 `ferrolap-protocol`（或同等的、不为某一前端私有的位置），供两个前端调用。分配发生在握手或启动包完成之前；认证失败的连接占用号码，但不出现在进程列表或 `pg_stat_activity`。
 
-M5 Q13 对 MySQL 的合同不变：MySQL 连接编号取自完整的非零 `u32` 范围，回绕时跳过仍存活的编号。PostgreSQL 的 pid 是协议里的有符号 32 位字段，因此 PostgreSQL 前端从同一编号空间的 `1..=i32::MAX` 子区间取号，同样不得为 0、回绕时跳过仍存活的编号（包括 MySQL 连接占用的编号）。该子区间内没有空闲编号时拒绝这条新连接，SQLSTATE 为 `53300`。MySQL 的 `CONNECTION_ID()` 与 PostgreSQL 的 `pg_backend_pid()` 都返回本连接的这个编号。
+M5 Q13 对 MySQL 的合同不变：MySQL 连接编号取自完整的非零 `u32` 范围，回绕时跳过仍存活的编号。PostgreSQL 的 pid 是协议里的有符号 32 位字段，因此 PostgreSQL 前端从同一编号空间的 `1..=i32::MAX` 子区间取号，同样不得为 0、回绕时跳过仍存活的编号（包括 MySQL 连接占用的编号）。该子区间内没有空闲编号时拒绝这条新连接；拒绝方式与第 3 节达到 `postgres.max_connections` 时相同，SQLSTATE 均为 `53300`。MySQL 的 `CONNECTION_ID()` 与 PostgreSQL 的 `pg_backend_pid()` 都返回本连接的这个编号。
 
-由于编号跨协议唯一，一个编号只指向一条连接，跨协议寻址不需要协议前缀：MySQL 的 `KILL QUERY` / `KILL CONNECTION` 可以按编号指向 PostgreSQL 连接；`pg_cancel_backend` / `pg_terminate_backend` 可以指向编号不超过 `i32::MAX` 的 MySQL 连接。编号大于 `i32::MAX` 的 MySQL 连接无法用 PostgreSQL 的 pid 表示，只能从 MySQL `KILL` 取消或终止，见第 9 节；这是已知差异，写入兼容清单。
+由于编号跨协议唯一，一个编号只指向一条连接，跨协议寻址不需要协议前缀：MySQL 的 `KILL QUERY` / `KILL CONNECTION` 可以按编号指向 PostgreSQL 连接；`pg_cancel_backend` / `pg_terminate_backend` 可以指向编号不超过 `i32::MAX` 的 MySQL 连接。PostgreSQL 会话里没有 SQL `KILL`，见第 9 节。编号大于 `i32::MAX` 的 MySQL 连接无法用 PostgreSQL 的 pid 表示，因此只能从 MySQL 会话用 `KILL` 取消或终止；这是已知差异，写入兼容清单。
 
 `QueryBackend` 的既有方法保持一次一条 SQL：`execute` 不改为一次返回多个 `QueryOutput`。多语句由协议层拆分，见第 6 节。点查必须走规划器，不得为点查或 HSAP 在 PostgreSQL 前端上另做捷径。查询路径上的结果仍是带 `ferrolap.logical_type` 元数据的 Arrow `RecordBatch` 流，由 `ferrolap-protocol-pg` 编码。
 
@@ -80,7 +80,7 @@ HTTP 管理面与导入接口仍按既有设计演进，不因本前端改变。
 | `postgres.server_version` | `16.0-ferrolap` | 不得为空，不得含 NUL；校验与 `mysql.server_version` 相同。 |
 | `postgres.max_connections` | `1024` | 必须大于 0。 |
 
-两个前端的连接上限相互独立：MySQL 连接只计入 `mysql.max_connections`，PostgreSQL 连接只计入 `postgres.max_connections`。M5 Q7 的口径原样沿用：1000 条空闲连接时，`ferrolapd` 的 RSS 低于 200 MB，不扣除基线；本文不另定 PostgreSQL 门槛。两个前端同时启用时，这 1000 条空闲连接在两个前端之间如何配比、以及具体测法，待定，在实现开工时由测试提出并另行确认；确认之前不以单前端结果代替双前端结论。正式机型复测仍等待 issue #121，本文不把它改写成已经签收。
+两个前端的连接上限相互独立：MySQL 连接只计入 `mysql.max_connections`，PostgreSQL 连接只计入 `postgres.max_connections`。PostgreSQL 前端有两种连接准入失败：存活的 PostgreSQL 连接数已达到 `postgres.max_connections`，或第 2 节的 pid 子区间内没有空闲编号。两种情况都在收到启动包后、认证之前判定，由 PostgreSQL 前端发送 ErrorResponse（SQLSTATE `53300`，`too_many_connections`）拒绝这次新会话，然后关闭连接；不分配会话，不出现在 `pg_stat_activity`。`53000` 不用于连接准入，见第 8 节。M5 Q7 的口径原样沿用：1000 条空闲连接时，`ferrolapd` 的 RSS 低于 200 MB，不扣除基线；Q7 定案中的其余条件（release 构建、正式机型、「空闲」的定义）继续适用；本文不另定 PostgreSQL 门槛。两个前端同时启用时，这 1000 条空闲连接在两个前端之间如何配比、以及具体测法，待定，在实现开工时由测试提出并另行确认；确认之前不以单前端结果代替双前端结论。正式机型复测仍等待 issue #121，本文不把它改写成已经签收。
 
 环境变量覆盖形式与现有配置系统一致，例如 `FERROLAP__POSTGRES__PORT`。
 
@@ -149,7 +149,7 @@ PostgreSQL 前端打开的会话使用 `SqlDialectKind::Postgres` 和已经实�
 
 不做可滚动游标，不做 `WITH HOLD`。计划缓存和参数敏感性标记不是本阶段的前提。MySQL 的 `COM_STMT_*` 在 M7 之前仍返回 1047，这不阻碍本前端：PostgreSQL 扩展查询在首交付时，`QueryBackend` 的 `prepare` / `execute_prepared`（或等价接口）必须对 PostgreSQL 会话可用。必要的接口补全属于实现，不另做产品选型，也不得把这项工作排到 M7 之后。
 
-格式码只出现在 Bind 消息里，包括参数格式码与结果列格式码；Execute 只携带 portal 名与 max-rows，不涉及格式。Bind 中任一参数格式码或结果格式码为 1（二进制）时，该 Bind 失败，返回 `feature_not_supported`（SQLSTATE `0A000`），不创建该 portal，也不要默默改成文本格式。扩展查询中任何消息出错后，服务端丢弃此后收到的消息，直到收到 Sync，再发送 ReadyForQuery（状态为 `I`，见第 10 节）。首交付只做文本格式，见第 7 节。
+客户端在 Bind 中指定格式，包括参数格式码与结果列格式码；Execute 只携带 portal 名与 max-rows，不涉及格式。Bind 中任一参数格式码或结果格式码为 1（二进制）时，该 Bind 失败，返回 `feature_not_supported`（SQLSTATE `0A000`），不创建该 portal，也不要默默改成文本格式。扩展查询中任何消息出错后，服务端丢弃此后收到的消息，直到收到 Sync，再发送 ReadyForQuery（状态为 `I`，见第 10 节）。首交付只做文本格式，见第 7 节。
 
 ## 7. 类型 OID 与文本编码
 
@@ -201,7 +201,7 @@ TINYINT 在仓库中是已支持的有符号 8 位整数，但 PostgreSQL 没有
 | `AccessDenied` | `28000` | 认证或权限失败。未知用户与错误密码不可区分。 |
 | `Unsupported` | `0A000` | 功能未实现，包括线协议 COPY、LISTEN/NOTIFY、二进制绑定格式、可滚动游标等。 |
 | `Conflict` | `40001` | 并发提交冲突且重试用尽，或与进行中的操作不兼容。 |
-| `ResourceExhausted` | `53000` | 资源上限，例如文件数、导入并发或内存合计超限。 |
+| `ResourceExhausted` | `53000` | 资源上限，例如文件数、导入并发或内存合计超限。不用于连接准入：PostgreSQL 前端的两种连接准入失败一律以 `53300` 拒绝，见第 3 节。 |
 | `Timeout` | `57014` | 查询、导入或事务超过截止时间。与 `Cancelled` 共用 SQLSTATE，以消息区分。 |
 | `Cancelled` | `57014` | 语句被取消，包括 CancelRequest、`pg_cancel_backend` 以及断连取消。 |
 | `UnknownThread` | `42704` | 协议连接编号不存在。`pg_cancel_backend` / `pg_terminate_backend` 对未知 pid 返回 `false`、不报错；本行只用于仍需把该错误送上线的路径。 |
@@ -218,9 +218,13 @@ CancelRequest 只作用于 PostgreSQL 连接：只有 PostgreSQL 连接持有 se
 - `pg_backend_pid()` 返回本连接的 pid。
 - `pg_cancel_backend(pid)` 等同 `KILL QUERY`：取消目标连接的当前语句，连接保留。未知 pid 返回 `false`，不报错。
 - `pg_terminate_backend(pid)` 等同 `KILL CONNECTION`：取消当前语句并关闭目标连接。未知 pid 返回 `false`，不报错。
+
+这两个函数的参数类型为 integer（int4），返回 boolean；参数为 NULL 时返回 NULL。参数可以来自更宽的整数表达式，但实现必须按原值判断，不得截断、取模或回绕成 `u32`。取值不在 `1..=i32::MAX` 内（0、负数、超出 int4 的值）的，一律视为未知 pid，返回 `false`，不报错，也不会命中编号大于 `i32::MAX` 的 MySQL 连接。
+
+PostgreSQL 会话不接受 SQL `KILL`。现有 `QueryBackend::execute` 在方言解析之前识别 `KILL` 并按完整 `u32` 查找目标，不看会话协议；实现必须让 PostgreSQL 会话的所有执行入口（简单查询、扩展查询的 Parse 及其后的执行、以及 `QueryBackend` 的其它执行方法）在这一步之前按会话协议拒绝 `KILL`，返回 `feature_not_supported`（`0A000`），消息提示改用 `pg_cancel_backend` / `pg_terminate_backend`。不得依赖 PostgreSQL 方言解析器碰巧报错来实现这一拒绝。
 - `current_user`、`session_user`、`current_database()`、`current_schema()` 纳入首交付。
 
-权限模型落地之前，任意已认证用户可以取消或终止任意连接。这与 M5 Q13 是同一缺口，权限落地时重新裁定。
+权限模型落地之前，不检查调用者身份：MySQL 会话中任意已认证用户可以用 `KILL` 取消或终止任意连接（含 PostgreSQL 连接）；PostgreSQL 会话中任意已认证用户可以用上述函数取消或终止任意 PostgreSQL 连接，以及编号不超过 `i32::MAX` 的 MySQL 连接。这与 M5 Q13 是同一缺口，权限落地时重新裁定。
 
 客户端断连后，必须调用 `close_session`。执行过程中断开连接则取消已接纳、仍在执行的语句，对齐 M5 Q12。漏调 `close_session` 导致进程行泄漏，视为实现缺陷。
 
@@ -295,10 +299,12 @@ ReadyForQuery **一律发送事务状态块 `I`（Idle）**。不要在 `BEGIN` 
 - TINYINT 与 SMALLINT 共用 int2 OID。
 - 浮点文本采用引擎已有的最短十进制表示。
 - 首交付只有文本格式；在 Bind 中请求二进制参数或结果格式得到 `0A000`。
-- 编号大于 `i32::MAX` 的 MySQL 连接在 `pg_stat_activity` 中 `pid` 为 NULL，不能用 `pg_cancel_backend` / `pg_terminate_backend` 处理，只能从 MySQL `KILL`。
+- 编号大于 `i32::MAX` 的 MySQL 连接在 `pg_stat_activity` 中 `pid` 为 NULL，不能用 `pg_cancel_backend` / `pg_terminate_backend` 处理，只能从 MySQL 会话用 `KILL`。
+- PostgreSQL 会话不接受 SQL `KILL`，返回 `0A000`；请改用 `pg_cancel_backend` / `pg_terminate_backend`。
+- 连接数达到 `postgres.max_connections` 或 pid 编号耗尽时，新会话以 `53300` 被拒绝。
 - 没有线协议 COPY，没有 `LISTEN` / `NOTIFY`。
 - `pg_catalog` 只是矩阵所需的最小集合；未列出的关系可能不存在或为空壳。
-- 权限模型落地前，任意已认证用户可以查看、取消或终止任意连接。
+- 权限模型落地前，任意已认证用户可以查看任意连接，并可取消或终止上述函数能够寻址的任意连接。
 - `is_superuser` 始终为 `off`。
 - `version()` 与 `server_version` 使用兼容族名称，不表示完整的 PostgreSQL 16 SQL。
 - PostgreSQL 首交付不强制暴露 `transaction_read_only` 这一 GUC。
