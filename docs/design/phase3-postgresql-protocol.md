@@ -59,7 +59,11 @@ R3-05 的产品地位不变：优先级是 P1，时间为「阶段 3 前后、�
 
 `[mysql]` 与 `[postgres]` 可以同时 `enabled=true`，也可以只开其中一种。两者共用 `server.listen_host`。两者都关闭时启动失败：进程至少要启用一种线协议。`assemble_frontends` 与 `Server::listen` 改为可以挂多个前端，不再假设只有一条 MySQL 监听。每个前端使用自己的端口和连接上限，接受循环独立，但连接编号见下文，必须共用一份分配器。
 
-握手连接编号（MySQL 问候包中的连接 id，以及 PostgreSQL `BackendKeyData` 中的 pid）在整个进程内共用同一分配器、同一编号空间，避免 `KILL` 与 pid 冲突。编号范围为 `1..=i32::MAX`，不得为 0；回绕时跳过仍存活的编号。分配发生在握手或启动包完成之前；认证失败的连接占用号码，但不出现在进程列表或 `pg_stat_activity`。该分配器应从目前仅存在于 `ferrolap-protocol-mysql` 的实现上移到 `ferrolap-protocol`（或同等的、不为某一前端私有的位置），供两个前端调用。MySQL 的 `CONNECTION_ID()` 与 PostgreSQL 的 `pg_backend_pid()` 都返回这个编号。
+握手连接编号（MySQL 问候包中的连接 id，以及 PostgreSQL `BackendKeyData` 中的 pid）在整个进程内由同一分配器发放，处于同一编号空间：任一时刻，一个编号至多属于一条存活连接，无论它属于哪个协议。该分配器应从目前仅存在于 `ferrolap-protocol-mysql` 的实现上移到 `ferrolap-protocol`（或同等的、不为某一前端私有的位置），供两个前端调用。分配发生在握手或启动包完成之前；认证失败的连接占用号码，但不出现在进程列表或 `pg_stat_activity`。
+
+M5 Q13 对 MySQL 的合同不变：MySQL 连接编号取自完整的非零 `u32` 范围，回绕时跳过仍存活的编号。PostgreSQL 的 pid 是协议里的有符号 32 位字段，因此 PostgreSQL 前端从同一编号空间的 `1..=i32::MAX` 子区间取号，同样不得为 0、回绕时跳过仍存活的编号（包括 MySQL 连接占用的编号）。该子区间内没有空闲编号时拒绝这条新连接，SQLSTATE 为 `53300`。MySQL 的 `CONNECTION_ID()` 与 PostgreSQL 的 `pg_backend_pid()` 都返回本连接的这个编号。
+
+由于编号跨协议唯一，一个编号只指向一条连接，跨协议寻址不需要协议前缀：MySQL 的 `KILL QUERY` / `KILL CONNECTION` 可以按编号指向 PostgreSQL 连接；`pg_cancel_backend` / `pg_terminate_backend` 可以指向编号不超过 `i32::MAX` 的 MySQL 连接。编号大于 `i32::MAX` 的 MySQL 连接无法用 PostgreSQL 的 pid 表示，只能从 MySQL `KILL` 取消或终止，见第 9 节；这是已知差异，写入兼容清单。
 
 `QueryBackend` 的既有方法保持一次一条 SQL：`execute` 不改为一次返回多个 `QueryOutput`。多语句由协议层拆分，见第 6 节。点查必须走规划器，不得为点查或 HSAP 在 PostgreSQL 前端上另做捷径。查询路径上的结果仍是带 `ferrolap.logical_type` 元数据的 Arrow `RecordBatch` 流，由 `ferrolap-protocol-pg` 编码。
 
@@ -76,7 +80,7 @@ HTTP 管理面与导入接口仍按既有设计演进，不因本前端改变。
 | `postgres.server_version` | `16.0-ferrolap` | 不得为空，不得含 NUL；校验与 `mysql.server_version` 相同。 |
 | `postgres.max_connections` | `1024` | 必须大于 0。 |
 
-两个前端的连接上限相互独立：MySQL 连接只计入 `mysql.max_connections`，PostgreSQL 连接只计入 `postgres.max_connections`。M5 Q7 的空闲连接内存门槛仍是进程合计（跨前端空闲连接之和低于 200 MB），不另定 PostgreSQL 门槛。正式机型复测仍等待 issue #121，本文不把它改写成已经签收。
+两个前端的连接上限相互独立：MySQL 连接只计入 `mysql.max_connections`，PostgreSQL 连接只计入 `postgres.max_connections`。M5 Q7 的口径原样沿用：1000 条空闲连接时，`ferrolapd` 的 RSS 低于 200 MB，不扣除基线；本文不另定 PostgreSQL 门槛。两个前端同时启用时，这 1000 条空闲连接在两个前端之间如何配比、以及具体测法，待定，在实现开工时由测试提出并另行确认；确认之前不以单前端结果代替双前端结论。正式机型复测仍等待 issue #121，本文不把它改写成已经签收。
 
 环境变量覆盖形式与现有配置系统一致，例如 `FERROLAP__POSTGRES__PORT`。
 
@@ -123,7 +127,7 @@ SQL 函数 `version()` 返回 `PostgreSQL 16.0 (Ferrolap)` 这种可被客户端
 
 当 `postgres.enabled` 为 true 且 `listen_host` 非回环时，启动打一条 WARN，说明本前端使用明文口令。这不构成拒绝启动的理由，只要没有空密码。
 
-首交付不做 SSL。客户端在启动前发送 SSLRequest 时，服务端回单字节 `N`，然后继续未加密的启动流程。客户端需要使用 `sslmode=disable`。本文不新增证书类配置键。阶段 1 规划的 MySQL TLS 落地之后，用同一套共享 TLS 配置同时提供给 PostgreSQL 前端；那是另一次裁定，不在本文展开。
+首交付不做 SSL。客户端在启动前发送 SSLRequest 时，服务端回单字节 `N`，然后继续未加密的启动流程。客户端需要使用 `sslmode=disable`。本文不新增证书类配置键。PostgreSQL 前端以后是否启用 TLS、以及是否与阶段 1 规划的 MySQL TLS 共用配置，另写裁定，本文不预先决定。
 
 ## 5. 启动参数、编码、会话方言与标识符
 
@@ -145,11 +149,11 @@ PostgreSQL 前端打开的会话使用 `SqlDialectKind::Postgres` 和已经实�
 
 不做可滚动游标，不做 `WITH HOLD`。计划缓存和参数敏感性标记不是本阶段的前提。MySQL 的 `COM_STMT_*` 在 M7 之前仍返回 1047，这不阻碍本前端：PostgreSQL 扩展查询在首交付时，`QueryBackend` 的 `prepare` / `execute_prepared`（或等价接口）必须对 PostgreSQL 会话可用。必要的接口补全属于实现，不另做产品选型，也不得把这项工作排到 M7 之后。
 
-Bind 或 Execute 请求二进制结果或二进制参数格式时，返回 `feature_not_supported`（SQLSTATE `0A000`），不要默默改成文本格式。首交付只做文本格式，见第 7 节。
+格式码只出现在 Bind 消息里，包括参数格式码与结果列格式码；Execute 只携带 portal 名与 max-rows，不涉及格式。Bind 中任一参数格式码或结果格式码为 1（二进制）时，该 Bind 失败，返回 `feature_not_supported`（SQLSTATE `0A000`），不创建该 portal，也不要默默改成文本格式。扩展查询中任何消息出错后，服务端丢弃此后收到的消息，直到收到 Sync，再发送 ReadyForQuery（状态为 `I`，见第 10 节）。首交付只做文本格式，见第 7 节。
 
 ## 7. 类型 OID 与文本编码
 
-映射表放在 `ferrolap-protocol-pg`，与 MySQL 列类型码相互独立。总体方案 §6.5 中「PG 实现将来另写一份 OID 映射」这一句，在回写文档时改成指向本文，不再使用简称；这同时处理 issue #107 中与协议相关的文档待办。
+映射表放在 `ferrolap-protocol-pg`，与 MySQL 列类型码相互独立。总体方案 §6.5 末句已随本文改为指向本节，不再使用简称；这同时处理了 issue #107 中与协议相关的文档待办。
 
 下表以 main `6b9d84e` 上 `ferrolap-types::LogicalType` 的完整枚举为准。引擎现有逻辑类型是：`Boolean`、`TinyInt`、`SmallInt`、`Int`、`BigInt`、`Float32`、`Float64`、`Decimal`、`Date`、`Datetime`、`Char`、`Varchar`、`String`、`Varbinary`、`Json`。没有 LARGEINT、无符号整数、Decimal256、ARRAY、MAP、STRUCT，也没有枚举、复合类型或 range；那些类型不出现在本表中。JSON 是引擎已有类型，使用 `json`（114）。数组、复合、range、枚举不在首交付范围。
 
@@ -173,7 +177,7 @@ Bind 或 Execute 请求二进制结果或二进制参数格式时，返回 `feat
 
 TINYINT 在仓库中是已支持的有符号 8 位整数，但 PostgreSQL 没有对应的 1 字节整数 OID。首交付把它按 int2（21）做文本编码，并在兼容清单中写明：它与 SMALLINT 共用 OID，客户端看到的类型宽度不是 1 字节。这是按仓库实有类型对映射表做的补全，不引入新的 SQL 类型。
 
-首交付只编码文本格式。RowDescription 中的格式码为 0。客户端在 Bind 或 Execute 中请求格式码 1（二进制）时，按第 6 节返回 `0A000`。文本内容遵循各 OID 的常规文本表示：布尔为 `t` / `f`；整数为十进制；浮点沿用引擎已有的最短十进制，与 PostgreSQL 默认显示若有差异则登记到兼容清单；NUMERIC 按 scale 补零；DATE 为 `YYYY-MM-DD`；DATETIME 按无时区 timestamp 输出，微秒部分为 0 时不带小数，非 0 时带到微秒；CHAR / VARCHAR / STRING / JSON 为 UTF-8 文本；BYTEA 使用 PostgreSQL 十六进制转义形式。非法 DATE 年份仍按已裁定的规则使语句失败，由协议层映射为 `0A000`（见第 8 节的 `Unsupported`）。
+首交付只编码文本格式。RowDescription 中的格式码为 0。客户端在 Bind 中请求格式码 1（二进制）时，按第 6 节返回 `0A000`。文本内容遵循各 OID 的常规文本表示：布尔为 `t` / `f`；整数为十进制；浮点采用引擎已有的最短十进制表示；NUMERIC 按 scale 补零；DATE 为 `YYYY-MM-DD`；DATETIME 按无时区 timestamp 输出，微秒部分为 0 时不带小数，非 0 时带到微秒；CHAR / VARCHAR / STRING / JSON 为 UTF-8 文本；BYTEA 使用 PostgreSQL 十六进制转义形式。非法 DATE 年份仍按已裁定的规则使语句失败，由协议层映射为 `0A000`（见第 8 节的 `Unsupported`）。
 
 `pg_type` 以及结果元数据中的 typmod，应与上表和列的声明精度、长度一致。实现时按冻结的客户端矩阵补齐 typmod 细节，不得为未支持的逻辑类型发明 OID。
 
@@ -207,7 +211,7 @@ TINYINT 在仓库中是已支持的有符号 8 位整数，但 PostgreSQL 没有
 
 进程内共用第 2 节所述的连接编号分配器。PostgreSQL 在启动成功后发送 `BackendKeyData`：pid 就是该编号；secret 是每连接随机生成的取消键，不是 pid 本身。
 
-CancelRequest 走另开的连接，不经过启动认证。若 pid 与 secret 都匹配，行为等同 `KILL QUERY`：取消该连接当前正在执行的语句，连接保持打开，然后关闭这条取消连接。密钥不匹配时静默忽略，不得泄露该 pid 是否存在。空闲连接上的匹配取消视为成功，什么也不做。
+CancelRequest 只作用于 PostgreSQL 连接：只有 PostgreSQL 连接持有 secret，pid 指向 MySQL 连接时按密钥不匹配处理。CancelRequest 走另开的连接，不经过启动认证。若 pid 与 secret 都匹配，行为等同 `KILL QUERY`：取消该连接当前正在执行的语句，连接保持打开，然后关闭这条取消连接。密钥不匹配时静默忽略，不得泄露该 pid 是否存在。空闲连接上的匹配取消视为成功，什么也不做。
 
 提供以下 SQL 函数：
 
@@ -220,7 +224,7 @@ CancelRequest 走另开的连接，不经过启动认证。若 pid 与 secret �
 
 客户端断连后，必须调用 `close_session`。执行过程中断开连接则取消已接纳、仍在执行的语句，对齐 M5 Q12。漏调 `close_session` 导致进程行泄漏，视为实现缺陷。
 
-首交付提供最小的 `pg_stat_activity`，不是完整克隆。至少包含以下列：`pid`、`usename`、`datname`、`client_addr`、`client_port`、`state`、`query`、`query_start`、`application_name`。`state` 在语句执行中为 `active`，空闲为 `idle`。`query` 为完整 SQL 文本，对齐 `SHOW FULL PROCESSLIST`。视图包含另一协议（MySQL）的连接。嵌入式会话不列出，对齐 Q13。本协议没有 `SHOW PROCESSLIST` 这条命令；如果 SQL 引擎仍然能够解析 `SHOW PROCESSLIST`，不禁止，但其结果不得替代 `pg_stat_activity`。
+首交付提供最小的 `pg_stat_activity`，不是完整克隆。至少包含以下列：`pid`、`usename`、`datname`、`client_addr`、`client_port`、`state`、`query`、`query_start`、`application_name`。`state` 在语句执行中为 `active`，空闲为 `idle`。`query` 为完整 SQL 文本，对齐 `SHOW FULL PROCESSLIST`。视图包含另一协议（MySQL）的连接；编号大于 `i32::MAX` 的 MySQL 连接，其 `pid` 列为 NULL。嵌入式会话不列出，对齐 Q13。本协议没有 `SHOW PROCESSLIST` 这条命令；如果 SQL 引擎仍然能够解析 `SHOW PROCESSLIST`，不禁止，但其结果不得替代 `pg_stat_activity`。
 
 ## 10. 事务状态与 ReadyForQuery
 
@@ -257,7 +261,7 @@ ReadyForQuery **一律发送事务状态块 `I`（Idle）**。不要在 `BEGIN` 
 - trust、MD5、SCRAM-SHA-256 认证。
 - 线协议 COPY（CopyIn / CopyOut / CopyBoth）。阶段 2 的 SQL `COPY INTO` 是导入语法，不接到这条线上；以后若要接，另写裁定。
 - `LISTEN` / `NOTIFY`。
-- 扩展查询中的二进制参数或二进制结果格式。
+- 扩展查询中的二进制参数或二进制结果格式（在 Bind 中拒绝）。
 - 可滚动游标与 `WITH HOLD`。
 - 用户自定义 schema。
 - 完整的 `pg_catalog`。
@@ -289,8 +293,9 @@ ReadyForQuery **一律发送事务状态块 `I`（Idle）**。不要在 `BEGIN` 
 - 省略启动参数 `database` 时不会自动创建或选择名为 `postgres` 的库。
 - 每条语句独立提交；ReadyForQuery 始终为 `I`；`BEGIN` 之后也不能 `ROLLBACK` 已执行的语句。
 - TINYINT 与 SMALLINT 共用 int2 OID。
-- 浮点文本为引擎最短十进制，可能与 PostgreSQL 默认显示不同。
-- 首交付只有文本格式；请求二进制格式得到 `0A000`。
+- 浮点文本采用引擎已有的最短十进制表示。
+- 首交付只有文本格式；在 Bind 中请求二进制参数或结果格式得到 `0A000`。
+- 编号大于 `i32::MAX` 的 MySQL 连接在 `pg_stat_activity` 中 `pid` 为 NULL，不能用 `pg_cancel_backend` / `pg_terminate_backend` 处理，只能从 MySQL `KILL`。
 - 没有线协议 COPY，没有 `LISTEN` / `NOTIFY`。
 - `pg_catalog` 只是矩阵所需的最小集合；未列出的关系可能不存在或为空壳。
 - 权限模型落地前，任意已认证用户可以查看、取消或终止任意连接。
@@ -303,7 +308,7 @@ ReadyForQuery **一律发送事务状态块 `I`（Idle）**。不要在 `BEGIN` 
 实现本设计的文档 PR 应做交叉引用，不必在那些文档里重写本规格：
 
 - [总体方案](phase1-standalone-mvp.md) Q1、§3.1 预留 crate、§3.4 协议抽象、§6.8 `PgPolicy`、§7.3 配置样例：补上第 3 节的键，并说明落地前 `enabled=true` 仍拒绝启动。
-- 总体方案 §6.5 最后「类型码映射放在 `protocol-mysql` 中；PG 实现将来另写一份 OID 映射。」改为：类型码映射放在 `protocol-mysql` 中；PostgreSQL 前端的 OID 映射见[阶段 3 PostgreSQL 协议设计](phase3-postgresql-protocol.md)第 7 节。这是 issue #107 在协议文档上的收口，不扩大该议题里其它测试与注释待办。
+- 总体方案 §6.5 末句已随本文改为：类型码映射放在 `protocol-mysql` 中；PostgreSQL 前端的 OID 映射见[阶段 3 PostgreSQL 协议设计](phase3-postgresql-protocol.md)第 7 节。这是 issue #107 在协议文档上的收口，不扩大该议题里其它测试与注释待办。
 - [PRD](../prd/prd.md) D1、§3.2、§4.6 R3-05、§5.3：指向本文，不改变 P1 与「视需求」的优先级表述。
 - [架构决策](../architecture/architecture-decisions.md) 第 14 节与路线图阶段 3：指向本文。
 - [查询引擎](query-engine.md) §3.1–§3.3：已经写明 PostgreSQL 会话换标识符策略并打开规范化；实现时与本文第 5 节对齐。
@@ -322,6 +327,5 @@ ReadyForQuery **一律发送事务状态块 `I`（Idle）**。不要在 `BEGIN` 
 - typmod、`pg_type` 行的完整字段，以及 RowDescription 中长度与 typmod 的填法，按矩阵探测补齐，不得突破第 7 节的类型范围。
 - issue #121 的正式机型 RSS 复测仍待批准，不以本机非正式数字代替签收。
 - `Engine` 打开 PostgreSQL 方言与 `PgPolicy` 的路径、连接编号分配器上移、以及 `assemble_frontends` / `Server::listen` 改为多前端，属于实现落地，不改变本文已经裁定的行为。
-- 阶段 1 MySQL TLS 若在本前端之后落地，共享 TLS 配置如何接到 PostgreSQL，另写裁定。
+- PostgreSQL 前端以后是否启用 TLS、以及是否与阶段 1 规划的 MySQL TLS 共用配置，另写裁定。
 - SCRAM 所需的独立秘密与配置字段，另写裁定。
-
