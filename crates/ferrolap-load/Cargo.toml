@@ -29,6 +29,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 ferrolap-catalog = { workspace = true, features = ["mem-store"] }
+object_store = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]

@@ -25,7 +25,7 @@ use crate::convert::{RowError, convert_chunk};
 use crate::csv::CsvParser;
 use crate::ensure_stream_load_allowed;
 use crate::ext::{LoadTxnExt, truncate_error_summary};
-use crate::options::LoadOptions;
+use crate::options::{LoadOptions, TimeoutLimits, parse_load_headers};
 
 const BATCH_ROWS: usize = 8192;
 
@@ -36,7 +36,49 @@ const BATCH_ROWS: usize = 8192;
 pub type BeforeCommitHook =
     Arc<dyn Fn(TxnHandle) -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync>;
 
-/// Inputs for one HTTP Stream Load after the headers have been accepted.
+/// Values the caller already knows when turning headers into a [`StreamLoadJob`].
+#[derive(Clone)]
+pub struct LoadHeaderInput {
+    /// Database that owns the label namespace.
+    pub db: DbId,
+    /// Resolved target table.
+    pub table: ferrolap_catalog::TableMeta,
+    /// Authenticated user stored in the transaction extension.
+    pub user: String,
+    /// Client address. Empty when the caller has none.
+    pub client_addr: String,
+    /// Request path stored in the transaction extension.
+    pub http_path: String,
+    /// Body ceiling in bytes. See [`crate::DEFAULT_STREAM_LOAD_MAX_BYTES`].
+    pub max_bytes: u64,
+    /// Timeout ceiling from the caller (`stream_load_max_timeout` and `txn_timeout`).
+    pub timeout_limits: TimeoutLimits,
+}
+
+/// Parse load headers into a [`StreamLoadJob`].
+///
+/// `headers` are `(name, value)` pairs. Names are case-insensitive. This is the
+/// entry an HTTP adapter should call before [`run_stream_load`]. Unsupported
+/// headers, including `two_phase_commit: true`, return [`ErrorKind::Unsupported`].
+/// [`StreamLoadJob::before_commit`] is `None`; the caller may set it afterward.
+pub fn stream_load_job_from_headers(
+    headers: &[(impl AsRef<str>, impl AsRef<str>)],
+    input: LoadHeaderInput,
+) -> Result<StreamLoadJob> {
+    let options = parse_load_headers(headers, &input.table, input.timeout_limits)?;
+    Ok(StreamLoadJob {
+        db: input.db,
+        table: input.table,
+        user: input.user,
+        client_addr: input.client_addr,
+        http_path: input.http_path,
+        options,
+        max_bytes: input.max_bytes,
+        before_commit: None,
+    })
+}
+
+/// Inputs for one Stream Load after the headers have been accepted.
 pub struct StreamLoadJob {
     /// Database that owns the label namespace.
     pub db: DbId,
@@ -50,7 +92,8 @@ pub struct StreamLoadJob {
     pub http_path: String,
     /// Parsed headers.
     pub options: LoadOptions,
-    /// `http.stream_load_max_bytes`.
+    /// Maximum request body size in bytes. Callers supply this; the default
+    /// ceiling is [`crate::DEFAULT_STREAM_LOAD_MAX_BYTES`].
     pub max_bytes: u64,
     /// Optional commit-time hook. Production passes `None`.
     pub before_commit: Option<BeforeCommitHook>,
@@ -112,6 +155,28 @@ pub struct LoadResponse {
 }
 
 impl LoadResponse {
+    /// Failure before [`run_stream_load`] reserves a transaction.
+    ///
+    /// `TwoPhaseCommit` is `"false"`. HTTP status codes stay with the caller.
+    pub fn not_started(label: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            txn_id: 0,
+            label: label.into(),
+            status: LoadStatus::Fail,
+            message: message.into(),
+            number_total_rows: 0,
+            number_loaded_rows: 0,
+            number_filtered_rows: 0,
+            number_unselected_rows: 0,
+            load_bytes: 0,
+            load_time_ms: 0,
+            two_phase_commit: "false".to_owned(),
+            existing_job_status: None,
+            warnings: Vec::new(),
+            error_url: None,
+        }
+    }
+
     /// Compact JSON using the Stream Load field names.
     pub fn to_json(&self) -> String {
         serde_json::to_string(&WireResponse {
@@ -504,7 +569,7 @@ where
             .ok_or_else(|| "request body length overflowed".to_owned())?;
         if stats.bytes > job.max_bytes {
             return Err(format!(
-                "request body exceeds http.stream_load_max_bytes ({})",
+                "request body exceeds the stream load byte limit ({})",
                 job.max_bytes
             ));
         }

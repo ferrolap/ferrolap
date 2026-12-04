@@ -19,11 +19,7 @@ use ferrolap_session::{
     TableHeadGauges,
 };
 
-mod stream_load;
-
 use std::sync::Arc;
-
-pub use stream_load::StreamLoadContext;
 
 /// HTTP path registered for health checks.
 pub const HEALTH_PATH: &str = "/api/health";
