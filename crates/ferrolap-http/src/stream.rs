@@ -286,15 +286,8 @@ mod tests {
         let table = engine.load_target("d", "t").await.unwrap();
         let table_id = table.id;
         let db = table.db_id;
-        let ops = engine.ops_metrics();
-        let state = crate::AppState::assemble(
-            false,
-            Arc::clone(&ops),
-            crate::HttpLimits::default(),
-            Some(Arc::new(crate::compact::CompactGate::holding(Arc::clone(
-                &ops,
-            )))),
-        );
+        let state =
+            crate::AppState::assemble(false, engine.ops_metrics(), crate::HttpLimits::default());
         state.readiness.set_metastore_open();
         state.attach_engine(&engine);
         let before_commit = Arc::clone(&state.before_commit);
@@ -355,14 +348,10 @@ mod tests {
             "/api/d/t/_compact",
             "Content-Length: 0\r\n\r\n",
         );
-        assert!(compact.contains("\"Status\":\"Success\""), "{compact}");
-        let again = authed_method(
-            addr,
-            "POST",
-            "/api/d/t/_compact",
-            "Content-Length: 0\r\n\r\n",
-        );
-        assert!(again.contains("already running"), "{again}");
+        let compact_json = json_body(&compact);
+        assert_eq!(compact_json["Status"], "OK", "{compact}");
+        assert!(compact_json["TxnId"].is_null(), "{compact}");
+        assert_eq!(compact_json["Message"], "no compaction needed", "{compact}");
     }
 
     #[tokio::test]
@@ -376,12 +365,8 @@ mod tests {
             .await
             .unwrap();
         let table = engine.load_target("d", "t").await.unwrap();
-        let state = crate::AppState::assemble(
-            false,
-            engine.ops_metrics(),
-            crate::HttpLimits::default(),
-            None,
-        );
+        let state =
+            crate::AppState::assemble(false, engine.ops_metrics(), crate::HttpLimits::default());
         state.readiness.set_metastore_open();
         state.attach_engine(&engine);
         let http =
@@ -436,12 +421,8 @@ mod tests {
             .execute_sql("CREATE TABLE t (id BIGINT)")
             .await
             .unwrap();
-        let state = crate::AppState::assemble(
-            false,
-            engine.ops_metrics(),
-            crate::HttpLimits::default(),
-            None,
-        );
+        let state =
+            crate::AppState::assemble(false, engine.ops_metrics(), crate::HttpLimits::default());
         state.readiness.set_metastore_open();
         state.attach_engine(&engine);
         let http =
@@ -488,7 +469,7 @@ mod tests {
             default_timeout: Duration::from_secs(2),
             ..crate::HttpLimits::default()
         };
-        let state = crate::AppState::assemble(false, engine.ops_metrics(), limits, None);
+        let state = crate::AppState::assemble(false, engine.ops_metrics(), limits);
         state.readiness.set_metastore_open();
         state.attach_engine(&engine);
         let http =

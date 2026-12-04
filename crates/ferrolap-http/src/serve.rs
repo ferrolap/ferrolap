@@ -36,10 +36,10 @@ impl ServingHttp {
         ops: Arc<OpsMetrics>,
         limits: crate::HttpLimits,
     ) -> Result<Self> {
-        Self::serve(addr, AppState::assemble(mysql_enabled, ops, limits, None))
+        Self::serve(addr, AppState::assemble(mysql_enabled, ops, limits))
     }
 
-    /// 用调用方准备好的状态监听。测试借此换上脚本化的导入或 Compaction。
+    /// 用调用方准备好的状态监听。测试借此换上脚本化的导入。
     pub(crate) fn serve(addr: SocketAddr, state: AppState) -> Result<Self> {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel();
