@@ -876,6 +876,19 @@ where
                 if input_conflicts >= MAX_INPUT_CONFLICT_REREADS {
                     return Ok(stats);
                 }
+                // 重试前立刻登记一笔新的维护事务并更新占用编号，
+                // 避免 inflight 停留在刚刚中止的事务号上。
+                let retry = begin_compaction_txn(
+                    *background,
+                    Arc::clone(transactions),
+                    cleanup.clone(),
+                    meta.db_id,
+                    table,
+                    txn_timeout,
+                )
+                .await?;
+                set_inflight(inflight, table, retry.txn());
+                first = Some(retry);
                 continue;
             }
             Err(error) if error.kind() == &ErrorKind::Timeout => {
