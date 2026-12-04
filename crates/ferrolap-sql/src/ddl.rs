@@ -138,9 +138,26 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
         Some(drop_object(parser, ObjectType::View))
     } else if parser.parse_keyword(Keyword::TRUNCATE) {
         Some(truncate(parser))
+    } else if consume_words(parser, &["ADMIN", "COMPACT", "TABLE"]) {
+        Some(admin_compact_table(parser))
     } else {
         None
     }
+}
+
+fn admin_compact_table(parser: &mut Parser<'_>) -> ParsedDdl {
+    let name = parser.parse_object_name(false)?;
+    let ddl = Ddl::AdminCompactTable {
+        name: table_name(&name)?,
+    };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
 }
 
 fn unsupported(feature: &str, stage: &str) -> Error {
@@ -897,6 +914,22 @@ mod tests {
             parse_statements("DROP DATABASE Db garbage")
                 .unwrap_err()
                 .kind(),
+            &ErrorKind::Parse
+        );
+    }
+
+    #[test]
+    fn parses_admin_compact_table() {
+        let statements = parse_statements("ADMIN COMPACT TABLE `Db`.`T`").unwrap();
+        assert!(
+            matches!(&statements[0], ParsedStatement::Ddl(Ddl::AdminCompactTable { name }) if name.database.as_deref() == Some("Db") && name.table == "T")
+        );
+        let statements = parse_statements("admin compact table t").unwrap();
+        assert!(
+            matches!(&statements[0], ParsedStatement::Ddl(Ddl::AdminCompactTable { name }) if name.database.is_none() && name.table == "t")
+        );
+        assert_eq!(
+            parse_statements("ADMIN COMPACT t").unwrap_err().kind(),
             &ErrorKind::Parse
         );
     }

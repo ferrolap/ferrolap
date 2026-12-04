@@ -68,7 +68,7 @@ QPS 用 `rate(ferrolap_queries_total[...])` 计算，没有单独的 QPS gauge�
 
 导入系列会输出。SQL `INSERT` 计入 `ferrolap_load_requests_total{job_kind="insert",status}`。HTTP Stream Load 计入 `job_kind="stream_load"`。`job_kind="files"` 以及行数、字节、阶段耗时目前仍保持 0。`ferrolap_load_timeout_clamped_total` 会在 Stream Load 的 `timeout` 被截断时增加。
 
-Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrolap_compaction_in_flight{kind}` 会输出。`kind` 为 `data` 或 `manifest_merge`。手动 HTTP 触发在还不能启动存储任务时记 `kind="data"`、`status="fail"`，不会留下进行中的任务。
+Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrolap_compaction_in_flight{kind}` 会输出。`kind` 为 `data` 或 `manifest_merge`。手动 HTTP `POST /api/{db}/{table}/_compact` 当前仍是失败桩，记 `kind="data"`、`status="fail"`，不会留下进行中的任务。
 
 没有单独的导入作业查询 HTTP 接口。导入历史类 `SHOW` / 系统表 **不在本里程碑提供**。
 
@@ -88,7 +88,7 @@ GET /api/_load_error_log?file=<txn_id>
 
 ## 手动 Compaction：`POST /api/{db}/{table}/_compact`
 
-HTTP 路由已注册，鉴权同 Stream Load，不读取 `storage.compaction.enabled`。同一表已记为进行中时不再启动，并计入 `ferrolap_compaction_requests_total{kind="data",status="already_running"}`。立即返回 JSON（`Status`、`TxnId`、`Message`），不等待完成。当前 main 没有能启动真实数据 Compaction 并返回事务号的接口，因此默认触发记为 `Fail`，不留下进行中的任务。说明见 [数据 Compaction](./compaction.md)。
+HTTP 路由已注册，鉴权同 Stream Load，不读取 `storage.compaction.enabled`。存储侧启动接口已由 `Engine::start_data_compaction` 与 SQL `ADMIN COMPACT TABLE` 提供，但本 HTTP 入口尚未接到该接口，当前仍是失败桩：默认触发立即返回 JSON，`Status` 为 `Fail`，不启动真实数据 Compaction，不留下进行中的任务。不要把该路径写成可以成功启动任务的入口，也不要把 `already_running` 当成当前 HTTP 默认路径可观察到的成功语义。说明见 [数据 Compaction](./compaction.md)。
 
 ## 本里程碑不提供的 HTTP 路径
 

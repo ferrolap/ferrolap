@@ -38,7 +38,7 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 - [用 Stream Load 导入数据](user-guide/stream-load.md)
 - [用 FILES() 从表函数导入](user-guide/files-table-function.md)
 - [与导入相关的 HTTP 入口](user-guide/http-interfaces.md)
-- [数据 Compaction（默认关闭；手动触发尚未提供）](user-guide/compaction.md)
+- [数据 Compaction（默认关闭；SQL 手动触发已可用，HTTP `_compact` 仍为失败桩）](user-guide/compaction.md)
 
 ## 术语、约定与决策
 

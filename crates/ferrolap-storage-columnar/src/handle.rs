@@ -276,6 +276,14 @@ impl ColumnarHandle {
         resolve_snapshot(self.store.as_ref(), self.table.id, head).await
     }
 
+    pub(crate) fn schema_ref(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    pub(crate) fn store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.store)
+    }
+
     async fn points_at_published_head(&self, head: &TableHead) -> bool {
         let Some(meta) = self.state.meta() else {
             return false;
@@ -443,6 +451,16 @@ impl TableHandle for ColumnarHandle {
             vec![add],
             stats,
         ))
+    }
+
+    async fn compact_files(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[ferrolap_storage_api::DataFileEntry],
+        target_file_size: u64,
+    ) -> Result<PendingCommit> {
+        crate::compaction::compact_columnar_files(self, txn, head, selected, target_file_size).await
     }
 }
 

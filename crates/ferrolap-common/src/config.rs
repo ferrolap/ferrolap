@@ -180,8 +180,10 @@ pub struct StorageConfig {
     pub cache: StorageCacheConfig,
     /// `[storage.compaction]`：Manifest 合并与数据 Compaction 参数（存储设计 §6.5）。
     ///
-    /// Manifest 合并由 `manifest_merge` 控制（默认开启）。`enabled` 控制数据
-    /// Compaction，默认关闭；本片接入配置但不开启数据 Compaction（M6 / S5b）。
+    /// Manifest 合并由 `manifest_merge` 控制（默认开启）。`enabled` 控制后台
+    /// 自动数据 Compaction（size-tiered），默认关闭；也可由 `ADMIN COMPACT TABLE`
+    /// 手动触发（不受 `enabled` 限制）。HTTP `POST /api/{db}/{table}/_compact`
+    /// 由协议侧入口接线，不在本配置项中实现。
     #[serde(default)]
     pub compaction: StorageCompactionConfig,
     /// `[storage.s3]`：S3 后端的连接参数（存储设计 §4.2）。`backend = "s3"` 时必填。
@@ -241,7 +243,7 @@ pub struct StorageCacheConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageCompactionConfig {
-    /// 后台自动数据 Compaction（size-tiered）。默认 `false`；本片不启动该任务。
+    /// 后台自动数据 Compaction（size-tiered）。默认 `false`。
     #[serde(default)]
     pub enabled: bool,
     /// Manifest 合并（只改写元数据）。默认 `true`。
@@ -250,19 +252,19 @@ pub struct StorageCompactionConfig {
     /// 当前 Snapshot 的 Manifest 数超过该值时触发合并。默认 64。
     #[serde(default = "default_max_manifests")]
     pub max_manifests: u32,
-    /// 数据 Compaction 单文件目标大小。初始值 `"256MB"`，本片不使用。
+    /// 数据 Compaction 单文件目标大小。初始值 `"256MB"`。
     #[serde(default = "default_target_file_size")]
     pub target_file_size: String,
-    /// 数据 Compaction 分层起始大小。初始值 `"16MB"`，本片不使用。
+    /// 数据 Compaction 分层起始大小。初始值 `"16MB"`。
     #[serde(default = "default_tier_base_size")]
     pub tier_base_size: String,
-    /// 数据 Compaction 分层倍率。初始值 4，本片不使用。
+    /// 数据 Compaction 分层倍率。初始值 4。
     #[serde(default = "default_tier_fanout")]
     pub tier_fanout: u32,
-    /// 数据 Compaction 一层最少合并文件数。初始值 4，本片不使用。
+    /// 数据 Compaction 一层最少合并文件数。初始值 4。
     #[serde(default = "default_min_merge_count")]
     pub min_merge_count: u32,
-    /// 数据 Compaction 单次最多合并文件数。初始值 16，本片不使用。
+    /// 数据 Compaction 单次最多合并文件数。初始值 16。
     #[serde(default = "default_max_merge_count")]
     pub max_merge_count: u32,
 }
@@ -283,7 +285,8 @@ impl Default for StorageCompactionConfig {
 }
 
 impl StorageCompactionConfig {
-    /// 校验 `max_manifests` 与已解析的大小字段。数据 Compaction 参数仅做格式检查。
+    /// 校验 `max_manifests` 与已解析的大小字段。分层倍率与合并计数不另设范围，
+    /// 无法构成有效分档或分组时 size-tiered 选择不选任何文件。
     pub fn validate(&self) -> Result<()> {
         if self.max_manifests == 0 {
             return Err(Error::invalid_argument(
@@ -1459,7 +1462,7 @@ mod tests {
         assert!(cfg.storage.compaction.enabled);
         assert!(!cfg.storage.compaction.manifest_merge);
         assert_eq!(cfg.storage.compaction.max_manifests, 8);
-        // 其余键仍用默认；数据 Compaction 虽可写成 enabled，本片不会启动它。
+        // 其余键仍用默认。
         assert_eq!(cfg.storage.compaction.target_file_size, "256MB");
         cfg.validate().unwrap();
     }

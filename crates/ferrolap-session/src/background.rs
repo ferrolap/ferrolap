@@ -2,7 +2,7 @@
 //!
 //! 所有在请求 Future 之外读写元数据存储或对象存储的任务都从这里启动：持久
 //! INSERT 的 begin 与 publish、暂存 `#<n>` GC、完整 S4 GC（快照过期、已发布孤儿、
-//! DROP 与无主前缀回收），以及 S5a Manifest 合并。数据 Compaction 仍为后续工作。
+//! DROP 与无主前缀回收），S5a Manifest 合并，以及 M6 size-tiered 数据 Compaction。
 //!
 //! The tasks run on a runtime owned by the engine, on a thread of its own.
 //! Dropping the engine shuts that runtime down and joins its thread: tokio

@@ -516,6 +516,21 @@ mod tests {
     }
 
     #[test]
+    fn smaller_schema_version_wins_when_same_tier_and_bucket_both_qualify() {
+        let p = params();
+        let mut files = Vec::new();
+        for i in 0..4 {
+            files.push(cand_v(&format!("v2-{i}"), 0, 100, i, 2));
+        }
+        for i in 0..4 {
+            files.push(cand_v(&format!("v1-{i}"), 0, 100, 10 + i, 1));
+        }
+        let group = select_compaction_group(&files, &p).unwrap();
+        assert_eq!(group.schema_version, 1);
+        assert!(group.files.iter().all(|f| f.path.starts_with("v1-")));
+    }
+
+    #[test]
     fn select_stays_within_one_schema_version() {
         let p = params();
         let mut files = Vec::new();
