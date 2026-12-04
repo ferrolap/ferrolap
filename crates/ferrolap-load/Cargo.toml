@@ -28,6 +28,7 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 ferrolap-catalog = { workspace = true, features = ["mem-store"] }
 object_store = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

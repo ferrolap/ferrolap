@@ -464,8 +464,8 @@ where
     }
 
     fill_ext(&mut ext, &stats);
-    // #141: a missing transaction put is a non-retryable Internal, not a panic.
-    // The load is still PREPARE, so abort it before returning Fail.
+    // #141: a missing transaction put is non-retryable Internal. The load is
+    // still PREPARE here, so abort it and return Fail.
     let extras = match transactions.commit_extras_with_ext(&handle, ext.encode()) {
         Ok(extras) => extras,
         Err(error) => {
@@ -492,7 +492,7 @@ where
                 LoadStatus::Success,
                 txn_id,
                 &label,
-                success_message(&warnings, &stats.errors),
+                success_message(&warnings),
                 &stats,
                 &warnings,
                 None,
@@ -506,7 +506,7 @@ where
                     LoadStatus::Success,
                     handle.txn().0,
                     &label,
-                    success_message(&warnings, &stats.errors),
+                    success_message(&warnings),
                     &stats,
                     &warnings,
                     None,
@@ -622,6 +622,13 @@ async fn write_rows(
     stats.loaded = stats.loaded.saturating_add(outcome.loaded);
     let room = 10usize.saturating_sub(stats.errors.len());
     stats.errors.extend(outcome.errors.into_iter().take(room));
+    if outcome.ratio_exceeded {
+        return Err(format!(
+            "max_filter_ratio exceeded: filtered {} of {}",
+            stats.filtered,
+            stats.total()
+        ));
+    }
     if let Some(batch) = outcome.batch {
         let Some(writer) = writer.as_mut() else {
             return Err("stream load writer is closed".to_owned());
@@ -630,13 +637,6 @@ async fn write_rows(
             .write(batch)
             .await
             .map_err(|error| error.to_string())?;
-    }
-    if outcome.ratio_exceeded {
-        return Err(format!(
-            "max_filter_ratio exceeded: filtered {} of {}",
-            stats.filtered,
-            stats.total()
-        ));
     }
     Ok(())
 }
@@ -673,8 +673,8 @@ fn fill_ext(ext: &mut LoadTxnExt, stats: &Stats) {
     );
 }
 
-fn success_message(warnings: &[String], errors: &[RowError]) -> String {
-    join_message("OK", warnings, errors)
+fn success_message(warnings: &[String]) -> String {
+    join_message("OK", warnings, &[])
 }
 
 fn join_message(lead: &str, warnings: &[String], errors: &[RowError]) -> String {

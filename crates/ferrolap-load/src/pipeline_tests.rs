@@ -5,18 +5,20 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use arrow::array::{Int64Array, StringArray};
+use arrow::array::{Int64Array, RecordBatch, StringArray};
+use async_trait::async_trait;
 use bytes::Bytes;
 use ferrolap_catalog::{
-    AbortReason, BeginTxn, CatalogStore, ColumnMeta, MemMetaStore, MetaCatalogStore, MetaStore,
-    MetaTxnManager, ReadOptions, TableMeta, TxnKind, TxnManager, TxnOwner, table_head_key,
+    AbortReason, BeginTxn, CatalogStore, ColumnMeta, CommitExtras, CommittedVersion, MemMetaStore,
+    MetaCatalogStore, MetaKey, MetaStore, MetaTxnManager, ReadOptions, TableMeta, TxnConflict,
+    TxnHandle, TxnInfo, TxnKind, TxnManager, TxnOwner, TxnState, table_head_key,
 };
-use ferrolap_common::{ColumnId, DbId, ErrorKind, TableId};
+use ferrolap_common::{ColumnId, DbId, Error, ErrorKind, Result, TableId, TxnId};
 use ferrolap_storage_api::{
-    MemCommitter, MemEngine, ScanRequest, TableFormat, TableHandle, decode_table_head,
-    initial_head_extras,
+    MemCommitter, MemEngine, PendingCommit, ResolvedSnapshot, ScanRequest, TableFormat,
+    TableHandle, TableReader, TableWriter, WriteOptions, decode_table_head, initial_head_extras,
 };
 use ferrolap_types::LogicalType;
 use futures::StreamExt;
@@ -256,6 +258,13 @@ async fn commit_label_taken_omits_existing_job_status() {
     assert_eq!(json["Status"], "Label Already Exists");
     assert_eq!(json["TwoPhaseCommit"], "false");
     assert!(json.get("ExistingJobStatus").is_none(), "{json}");
+    let info = lab
+        .manager
+        .get(ferrolap_common::TxnId(response.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.state, ferrolap_catalog::TxnState::Aborted);
 }
 
 #[tokio::test]
@@ -398,4 +407,366 @@ async fn headers_timeout_pk_and_byte_limit() {
         .unwrap()
         .unwrap();
     assert_eq!(info.state, ferrolap_catalog::TxnState::Aborted);
+}
+
+fn chunk_body(body: &[u8], mode: &str) -> Vec<Vec<u8>> {
+    match mode {
+        "whole" => vec![body.to_vec()],
+        "bytes" => body.iter().copied().map(|byte| vec![byte]).collect(),
+        "random" => {
+            let mut pieces = Vec::new();
+            let mut index = 0;
+            let mut state = 0x1234_5678u32;
+            while index < body.len() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let size = (state % 5) as usize + 1;
+                let end = (index + size).min(body.len());
+                pieces.push(body[index..end].to_vec());
+                index = end;
+            }
+            pieces
+        }
+        other => panic!("unknown chunk mode {other}"),
+    }
+}
+
+async fn load_pieces(lab: &Lab, headers: &[(&str, &str)], pieces: Vec<Vec<u8>>) -> LoadResponse {
+    let job =
+        stream_load_job_from_headers(headers, lab.input(Duration::from_secs(30 * 60))).unwrap();
+    crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter(
+            pieces
+                .into_iter()
+                .map(|piece| Ok::<_, std::io::Error>(Bytes::from(piece))),
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn filter_ratio_is_stable_across_body_chunks() {
+    let body = b"1\n2\t3\n";
+    let mut seen = Vec::new();
+    for mode in ["whole", "bytes", "random"] {
+        let lab = Lab::open(vec![ColumnMeta {
+            id: ColumnId(1),
+            name: "id".to_owned(),
+            logical_type: LogicalType::BigInt,
+            nullable: true,
+            comment: None,
+        }])
+        .await;
+        let response =
+            load_pieces(&lab, &[("max_filter_ratio", "0.5")], chunk_body(body, mode)).await;
+        assert_eq!(
+            response.status,
+            LoadStatus::Success,
+            "{mode}: {}",
+            response.message
+        );
+        assert_eq!(response.number_loaded_rows, 1, "{mode}");
+        assert_eq!(response.number_filtered_rows, 1, "{mode}");
+        assert_eq!(response.message, "OK", "{mode}");
+        seen.push((
+            response.status,
+            response.number_loaded_rows,
+            response.number_filtered_rows,
+            response.message.clone(),
+        ));
+    }
+    assert!(seen.windows(2).all(|pair| pair[0] == pair[1]), "{seen:?}");
+
+    let bad = b"2\t3\n1\n";
+    let mut failed = Vec::new();
+    for mode in ["whole", "bytes", "random"] {
+        let lab = Lab::open(vec![ColumnMeta {
+            id: ColumnId(1),
+            name: "id".to_owned(),
+            logical_type: LogicalType::BigInt,
+            nullable: true,
+            comment: None,
+        }])
+        .await;
+        let response =
+            load_pieces(&lab, &[("max_filter_ratio", "0.5")], chunk_body(bad, mode)).await;
+        assert_eq!(response.status, LoadStatus::Fail, "{mode}");
+        assert_eq!(response.number_loaded_rows, 0, "{mode}");
+        assert_eq!(response.number_filtered_rows, 1, "{mode}");
+        assert!(
+            response.message.contains("column count"),
+            "{mode}: {}",
+            response.message
+        );
+        failed.push(response.message);
+    }
+    assert!(
+        failed.windows(2).all(|pair| pair[0] == pair[1]),
+        "{failed:?}"
+    );
+}
+
+#[tokio::test]
+async fn byte_limit_accepts_an_exact_body_and_rejects_a_split_overrun() {
+    let lab = Lab::open(columns()).await;
+    let exact = b"1\tok\n";
+    let mut job =
+        stream_load_job_from_headers(&[] as &[(&str, &str)], lab.input(Duration::from_secs(60)))
+            .unwrap();
+    job.max_bytes = exact.len() as u64;
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(exact))]),
+    )
+    .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert_eq!(response.load_bytes, exact.len() as u64);
+
+    let mut over = lab.input(Duration::from_secs(60));
+    over.max_bytes = 4;
+    let job = stream_load_job_from_headers(&[] as &[(&str, &str)], over).unwrap();
+    let failed = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"1\t")),
+            Ok(Bytes::from_static(b"hello\n")),
+        ]),
+    )
+    .await;
+    assert_eq!(failed.status, LoadStatus::Fail);
+    assert!(failed.message.contains("byte limit"), "{}", failed.message);
+    let info = lab
+        .manager
+        .get(TxnId(failed.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+}
+
+#[tokio::test]
+async fn body_read_error_and_writer_error_abort_the_transaction() {
+    let lab = Lab::open(columns()).await;
+    let job =
+        stream_load_job_from_headers(&[] as &[(&str, &str)], lab.input(Duration::from_secs(60)))
+            .unwrap();
+    let failed = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Err::<Bytes, _>(std::io::Error::other("broken pipe"))]),
+    )
+    .await;
+    assert_eq!(failed.status, LoadStatus::Fail);
+    assert!(
+        failed.message.contains("read request body"),
+        "{}",
+        failed.message
+    );
+    let info = lab
+        .manager
+        .get(TxnId(failed.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+
+    let job =
+        stream_load_job_from_headers(&[("label", "writer")], lab.input(Duration::from_secs(60)))
+            .unwrap();
+    let failed = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::new(FailWriteHandle {
+            inner: Arc::clone(&lab.handle),
+        }),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"1\tok\n"))]),
+    )
+    .await;
+    assert_eq!(failed.status, LoadStatus::Fail);
+    assert!(
+        failed.message.contains("injected writer failure"),
+        "{}",
+        failed.message
+    );
+    let info = lab
+        .manager
+        .get(TxnId(failed.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+}
+
+struct FailWriteHandle {
+    inner: Arc<dyn TableHandle>,
+}
+
+#[async_trait]
+impl TableHandle for FailWriteHandle {
+    async fn load_snapshot(
+        &self,
+        head: &ferrolap_storage_api::TableHead,
+    ) -> Result<Arc<ResolvedSnapshot>> {
+        self.inner.load_snapshot(head).await
+    }
+
+    fn reader(&self, snapshot: Arc<ResolvedSnapshot>) -> Result<Box<dyn TableReader>> {
+        self.inner.reader(snapshot)
+    }
+
+    async fn writer(&self, txn: TxnId, opts: WriteOptions) -> Result<Box<dyn TableWriter>> {
+        let inner = self.inner.writer(txn, opts).await?;
+        Ok(Box::new(FailWriter(inner)))
+    }
+}
+
+struct FailWriter(Box<dyn TableWriter>);
+
+#[async_trait]
+impl TableWriter for FailWriter {
+    async fn write(&mut self, _batch: RecordBatch) -> Result<()> {
+        Err(Error::internal("injected writer failure"))
+    }
+
+    async fn finish(self: Box<Self>) -> Result<PendingCommit> {
+        self.0.finish().await
+    }
+
+    async fn abort(self: Box<Self>) -> Result<()> {
+        self.0.abort().await
+    }
+}
+
+struct ExtFail {
+    inner: Arc<MetaTxnManager<dyn MetaStore>>,
+    fail_ext: AtomicBool,
+}
+
+#[async_trait]
+impl TxnManager for ExtFail {
+    async fn begin(&self, req: BeginTxn) -> Result<TxnHandle> {
+        self.inner.begin(req).await
+    }
+
+    fn commit_extras(&self, handle: &TxnHandle) -> CommitExtras {
+        self.inner.commit_extras(handle)
+    }
+
+    fn commit_extras_with_ext(&self, handle: &TxnHandle, ext: Bytes) -> Result<CommitExtras> {
+        if self.fail_ext.swap(false, Ordering::SeqCst) {
+            return Err(Error::internal("injected commit_extras_with_ext failure"));
+        }
+        self.inner.commit_extras_with_ext(handle, ext)
+    }
+
+    fn on_committed(&self, handle: TxnHandle, committed: &CommittedVersion) {
+        self.inner.on_committed(handle, committed);
+    }
+
+    async fn abort(&self, handle: TxnHandle, reason: AbortReason) -> Result<()> {
+        self.inner.abort(handle, reason).await
+    }
+
+    async fn abort_with_ext(
+        &self,
+        handle: TxnHandle,
+        reason: AbortReason,
+        ext: Bytes,
+    ) -> Result<()> {
+        self.inner.abort_with_ext(handle, reason, ext).await
+    }
+
+    async fn oldest_active_start(&self) -> Result<Option<SystemTime>> {
+        self.inner.oldest_active_start().await
+    }
+
+    async fn prepared_manifests(&self, table: TableId) -> Result<Vec<String>> {
+        self.inner.prepared_manifests(table).await
+    }
+
+    async fn recover_on_startup(&self) -> Result<u64> {
+        self.inner.recover_on_startup().await
+    }
+
+    async fn reap_expired(&self, now: SystemTime) -> Result<u64> {
+        self.inner.reap_expired(now).await
+    }
+
+    async fn get(&self, txn: TxnId) -> Result<Option<TxnInfo>> {
+        self.inner.get(txn).await
+    }
+
+    async fn by_label(&self, db: DbId, label: &str) -> Result<Option<TxnInfo>> {
+        self.inner.by_label(db, label).await
+    }
+
+    fn classify_conflict(
+        &self,
+        handle: &TxnHandle,
+        key: &MetaKey,
+        actual: Option<&Bytes>,
+    ) -> TxnConflict {
+        self.inner.classify_conflict(handle, key, actual)
+    }
+}
+
+#[tokio::test]
+async fn commit_extras_with_ext_error_aborts_and_reuses_label() {
+    let lab = Lab::open(columns()).await;
+    let gate = ExtFail {
+        inner: Arc::clone(&lab.manager),
+        fail_ext: AtomicBool::new(true),
+    };
+    let job =
+        stream_load_job_from_headers(&[("label", "again")], lab.input(Duration::from_secs(60)))
+            .unwrap();
+    let failed = crate::run_stream_load(
+        &gate,
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"1\tok\n"))]),
+    )
+    .await;
+    assert_eq!(failed.status, LoadStatus::Fail);
+    assert!(
+        failed
+            .message
+            .contains("injected commit_extras_with_ext failure"),
+        "{}",
+        failed.message
+    );
+    let info = lab
+        .manager
+        .get(TxnId(failed.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+
+    let job =
+        stream_load_job_from_headers(&[("label", "again")], lab.input(Duration::from_secs(60)))
+            .unwrap();
+    let response = crate::run_stream_load(
+        &gate,
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"2\tok\n"))]),
+    )
+    .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert_eq!(lab.scanned().await, vec![(2, "ok".to_owned())]);
 }
