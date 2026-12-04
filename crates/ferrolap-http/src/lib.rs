@@ -6,26 +6,28 @@
 
 #![deny(missing_docs)]
 
+mod auth;
+mod compact;
 mod health;
 mod readiness;
 mod serve;
+mod stream;
 
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use ferrolap_catalog::TableMeta;
 use ferrolap_common::OpsMetrics;
 use ferrolap_common::Result;
 use ferrolap_common::TableId;
-use ferrolap_load::execute_stream_load;
 use ferrolap_session::{
     CountingMetadataCache, Engine, MetadataCacheMetrics, SnapshotCache, SnapshotCacheMetrics,
     StagingGcMetrics, StagingGcMetricsSnapshot, TableGcGauge, TableGcMetrics, TableHeadGauge,
     TableHeadGauges,
 };
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use std::sync::Arc;
 
@@ -258,31 +260,96 @@ fn render_all(
     text
 }
 
+/// Stream Load 的字节上限和超时。
+#[derive(Clone, Debug)]
+pub struct HttpLimits {
+    /// 请求体上限。
+    pub max_bytes: u64,
+    /// 未带 `timeout` 时使用的超时。
+    pub default_timeout: Duration,
+    /// `http.stream_load_max_timeout`。
+    pub max_timeout: Duration,
+    /// `storage.txn_timeout`。有效超时不会超过它。
+    pub txn_timeout: Duration,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 10 * 1024 * 1024 * 1024,
+            default_timeout: Duration::from_secs(600),
+            max_timeout: Duration::from_secs(1800),
+            txn_timeout: Duration::from_secs(1800),
+        }
+    }
+}
+
+impl HttpLimits {
+    /// 从进程配置读取。启动校验已经检查过这些字段。
+    pub fn from_config(config: &ferrolap_common::Config) -> Result<Self> {
+        let default_timeout =
+            ferrolap_common::parse_duration(&config.http.stream_load_default_timeout)?;
+        let stream_max = ferrolap_common::parse_duration(&config.http.stream_load_max_timeout)?;
+        let txn_timeout = ferrolap_common::parse_duration(&config.storage.txn_timeout)?;
+        let max_bytes = u64::try_from(ferrolap_common::parse_size(
+            &config.http.stream_load_max_bytes,
+        )?)
+        .unwrap_or(u64::MAX);
+        Ok(Self {
+            max_bytes,
+            default_timeout: default_timeout.min(stream_max.min(txn_timeout)),
+            max_timeout: stream_max,
+            txn_timeout,
+        })
+    }
+}
+
 /// 路由共享状态。引擎在 MetaStore 打开之后才挂上。
 #[derive(Clone)]
 pub(crate) struct AppState {
     readiness: Arc<Readiness>,
     ops: Arc<Mutex<Arc<OpsMetrics>>>,
     engine: Arc<Mutex<Option<Arc<Engine>>>>,
+    pub(crate) compact: Arc<dyn compact::ManualCompact>,
+    pub(crate) limits: HttpLimits,
+    /// 测试在提交前抢走 label。生产路径保持空。
+    pub(crate) before_commit: Arc<Mutex<Option<ferrolap_load::BeforeCommitHook>>>,
 }
 
 impl AppState {
     fn starting(mysql_enabled: bool, ops: Arc<OpsMetrics>) -> Self {
+        Self::assemble(mysql_enabled, ops, HttpLimits::default(), None)
+    }
+
+    pub(crate) fn assemble(
+        mysql_enabled: bool,
+        ops: Arc<OpsMetrics>,
+        limits: HttpLimits,
+        compact: Option<Arc<dyn compact::ManualCompact>>,
+    ) -> Self {
+        let compact =
+            compact.unwrap_or_else(|| Arc::new(compact::CompactGate::phase0(Arc::clone(&ops))));
         Self {
             readiness: Readiness::starting(mysql_enabled),
             ops: Arc::new(Mutex::new(ops)),
             engine: Arc::new(Mutex::new(None)),
+            compact,
+            limits,
+            before_commit: Arc::new(Mutex::new(None)),
         }
     }
 
     fn from_engine(engine: &Engine) -> Self {
-        let readiness = Readiness::starting(false);
-        readiness.set_metastore_open();
-        Self {
-            readiness,
-            ops: Arc::new(Mutex::new(engine.ops_metrics())),
-            engine: Arc::new(Mutex::new(None)),
-        }
+        let state = Self::starting(false, engine.ops_metrics());
+        state.readiness.set_metastore_open();
+        state
+    }
+
+    pub(crate) fn engine_handle(&self) -> Option<Arc<Engine>> {
+        self.engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn ops(&self) -> Arc<OpsMetrics> {
@@ -311,11 +378,19 @@ impl AppState {
     }
 }
 
-/// 带健康检查与指标的路由。
+/// 带健康检查与指标的路由。连接数在套接字边界计数，不在请求中间件里计。
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(health::health))
         .route(METRICS_PATH, get(metrics))
+        .route(
+            "/api/{db}/{table}/_stream_load",
+            axum::routing::put(stream::stream_load),
+        )
+        .route(
+            "/api/{db}/{table}/_compact",
+            axum::routing::post(compact::compact),
+        )
         .with_state(state)
 }
 
@@ -336,27 +411,14 @@ async fn metrics(State(state): State<AppState>) -> Response {
     response
 }
 
-/// Check the table and invoke the Stream Load scaffold.
-pub fn stream_load(table: &TableMeta) -> Result<()> {
-    execute_stream_load(table)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrolap_catalog::{KeysType, Orientation, TableMeta};
-    use ferrolap_common::{DbId, ErrorKind, TableId};
 
     #[test]
-    fn health_router_builds_and_pk_load_fails() {
+    fn health_router_builds() {
         let engine = Arc::new(Engine::open());
         let _router = health_router(engine);
-        let mut table = TableMeta::duplicate_column(TableId(1), DbId(8), "t", Vec::new());
-        table.keys_type = KeysType::PrimaryKeys;
-        table.orientation = Orientation::Row;
-        let err = stream_load(&table).unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(err.message().contains("phase 0"));
     }
 
     #[test]
