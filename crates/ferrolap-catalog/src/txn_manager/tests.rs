@@ -1501,3 +1501,162 @@ async fn abort_with_ext_over_limit_rejects_prepare_and_accepts_aborted() {
         initial
     );
 }
+
+/// After an oversized `write_batch` fails, and before `oversize_abort` reads
+/// the transaction, applies one caller-supplied batch on the inner store.
+struct OversizeGate {
+    inner: MemMetaStore,
+    after_too_large: Mutex<Option<Vec<MetaOp>>>,
+}
+
+impl OversizeGate {
+    fn new(inner: MemMetaStore) -> Self {
+        Self {
+            inner,
+            after_too_large: Mutex::new(None),
+        }
+    }
+
+    fn arm(&self, ops: Vec<MetaOp>) {
+        *self.after_too_large.lock().unwrap() = Some(ops);
+    }
+}
+
+#[async_trait::async_trait]
+impl MetaStore for OversizeGate {
+    async fn get(&self, key: &[u8], opt: ReadOptions) -> crate::MetaResult<Option<Bytes>> {
+        self.inner.get(key, opt).await
+    }
+
+    async fn list(
+        &self,
+        range: KeyRange,
+        limit: usize,
+        cursor: Option<crate::ListCursor>,
+        opt: ReadOptions,
+    ) -> crate::MetaResult<crate::ListPage> {
+        self.inner.list(range, limit, cursor, opt).await
+    }
+
+    async fn write_batch(&self, ops: Vec<MetaOp>) -> crate::MetaResult<BatchOutcome> {
+        let result = self.inner.write_batch(ops).await;
+        let injected = {
+            let mut slot = self.after_too_large.lock().unwrap();
+            if matches!(result, Err(crate::MetaError::TooLarge { .. })) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(ops) = injected {
+            self.inner
+                .write_batch(ops)
+                .await
+                .expect("interleaved transaction write");
+        }
+        result
+    }
+
+    async fn next_id(&self, seq: IdSequence, n: u64) -> crate::MetaResult<std::ops::Range<u64>> {
+        self.inner.next_id(seq, n).await
+    }
+
+    fn limits(&self) -> crate::MetaLimits {
+        self.inner.limits()
+    }
+
+    async fn get_many(
+        &self,
+        keys: &[MetaKey],
+        opt: ReadOptions,
+    ) -> crate::MetaResult<(crate::Revision, Vec<Option<Bytes>>)> {
+        self.inner.get_many(keys, opt).await
+    }
+
+    async fn lease_grant(&self, ttl: Duration) -> crate::MetaResult<crate::LeaseInfo> {
+        self.inner.lease_grant(ttl).await
+    }
+
+    async fn lease_keep_alive(&self, id: crate::LeaseId) -> crate::MetaResult<crate::LeaseInfo> {
+        self.inner.lease_keep_alive(id).await
+    }
+
+    async fn lease_revoke(&self, id: crate::LeaseId) -> crate::MetaResult<()> {
+        self.inner.lease_revoke(id).await
+    }
+
+    async fn watch(
+        &self,
+        range: KeyRange,
+        start: crate::WatchStart,
+    ) -> crate::MetaResult<crate::WatchStream> {
+        self.inner.watch(range, start).await
+    }
+}
+
+fn tight_store() -> MemMetaStore {
+    MemMetaStore::new()
+        .with_limits(MetaLimits {
+            max_value_bytes: 1024,
+            ..MetaLimits::phase0()
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn oversize_abort_with_ext_reread_sees_interleaved_state() {
+    let initial = Bytes::from_static(br#"{"loaded_rows":0}"#);
+    let huge = Bytes::from(vec![b'y'; 2048]);
+    let reason = AbortReason {
+        message: "cancelled".into(),
+    };
+    // None means the record is still PREPARE when the size error is re-read.
+    for raced in [Some(TxnState::Aborted), Some(TxnState::Visible), None] {
+        let store = Arc::new(OversizeGate::new(tight_store()));
+        let manager = MetaTxnManager::new(
+            Arc::clone(&store),
+            OWNER,
+            Arc::new(|| START),
+            Duration::from_secs(10),
+        );
+        let handle = manager.begin(stream_load("load", &initial)).await.unwrap();
+        if let Some(state) = raced {
+            let mut record = decode_txn_record(handle.prepare_bytes()).unwrap();
+            record.state = state;
+            record.finish_ms = START;
+            if state == TxnState::Aborted {
+                record.reason = "raced".into();
+            }
+            store.arm(vec![MetaOp::Put {
+                key: txn_key(handle.txn()),
+                value: encode_txn_record(&record).unwrap().into(),
+            }]);
+        }
+
+        let result = manager
+            .abort_with_ext(handle.clone(), reason.clone(), huge.clone())
+            .await;
+        let info = manager.get(handle.txn()).await.unwrap().unwrap();
+        assert_eq!(info.ext, initial, "oversized ext must not be stored");
+        match raced {
+            Some(TxnState::Aborted) => {
+                result.expect("re-read of ABORTED is success");
+                assert_eq!(info.state, TxnState::Aborted);
+                assert_eq!(info.reason.as_deref(), Some("raced"));
+            }
+            Some(TxnState::Visible) => {
+                let error = result.expect_err("re-read of VISIBLE is Conflict");
+                assert_eq!(error.kind(), &ErrorKind::Conflict);
+                assert!(error.message().contains("VISIBLE"));
+                assert_eq!(info.state, TxnState::Visible);
+            }
+            None => {
+                let error = result.expect_err("PREPARE stays InvalidArgument");
+                assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
+                assert!(error.message().contains("exceeds"));
+                assert_eq!(info.state, TxnState::Prepare);
+            }
+            Some(state) => panic!("unexpected raced state {state}"),
+        }
+    }
+}

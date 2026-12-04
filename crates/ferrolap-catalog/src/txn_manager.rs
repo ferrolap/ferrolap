@@ -109,6 +109,9 @@ impl<S: MetaStore + ?Sized> MetaTxnManager<S> {
                 Err(Error::conflict("transaction is already VISIBLE"))
             }
             None => Err(Error::internal("transaction record missing during abort")),
+            // PREPARED is included. An oversized abort_with_ext returns
+            // InvalidArgument. A normal abort returns Conflict, because its
+            // expectation is still the PREPARE bytes.
             Some(_) => Err(error),
         }
     }
@@ -396,6 +399,9 @@ impl<S: MetaStore + ?Sized> TxnManager for MetaTxnManager<S> {
         reason: AbortReason,
         ext: Bytes,
     ) -> Result<()> {
+        // PREPARED (2PC, not implemented here): an oversized call returns
+        // InvalidArgument. `abort` returns Conflict when the stored record is
+        // no longer the PREPARE bytes.
         self.abort_handle(handle, reason, Some(ext)).await
     }
 
