@@ -18,6 +18,7 @@
 mod backend;
 mod codec;
 mod commit;
+mod compaction;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 mod create;
@@ -49,6 +50,10 @@ pub use codec::{decode_table_head, encode_table_head, table_head_expect_from_get
 pub use commit::{
     CheckedCommitter, CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, PendingCommit,
     RejectingCommitter, SnapshotDiff, WriteOptions, WriteSource, WriteStats,
+};
+pub use compaction::{
+    CompactionGroup, CompactionParams, CompactionReplacePlan, columnar_data_files,
+    plan_compaction_replace, select_compaction_group, size_tier,
 };
 pub use create::{check_create_age, initial_head_extras, prefix_from_snapshot_path, snapshot_path};
 pub use ddl::{DdlExecutor, DdlOutcome};

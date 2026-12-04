@@ -280,6 +280,28 @@ impl StorageCompactionConfig {
         }
         Ok(())
     }
+
+    /// `target_file_size` 的字节数（供 size-tiered 选择使用）。
+    pub fn target_file_size_bytes(&self) -> Result<u64> {
+        size_field_bytes(
+            "storage.compaction.target_file_size",
+            &self.target_file_size,
+        )
+    }
+
+    /// `tier_base_size` 的字节数（供 size-tiered 选择使用）。
+    pub fn tier_base_size_bytes(&self) -> Result<u64> {
+        size_field_bytes("storage.compaction.tier_base_size", &self.tier_base_size)
+    }
+}
+
+fn size_field_bytes(field: &str, raw: &str) -> Result<u64> {
+    let bytes = parse_size(raw).map_err(|_| {
+        Error::invalid_argument(format!(
+            "{field} must be a size such as \"256MB\", got {raw:?}"
+        ))
+    })?;
+    u64::try_from(bytes).map_err(|_| Error::invalid_argument(format!("{field} is too large")))
 }
 
 fn default_max_manifests() -> u32 {
@@ -1355,6 +1377,20 @@ mod tests {
         // 其余键仍用默认；数据 Compaction 虽可写成 enabled，本片不会启动它。
         assert_eq!(cfg.storage.compaction.target_file_size, "256MB");
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn compaction_size_helpers_return_bytes() {
+        let cfg = StorageCompactionConfig::default();
+        assert_eq!(cfg.target_file_size_bytes().unwrap(), 256 * 1024 * 1024);
+        assert_eq!(cfg.tier_base_size_bytes().unwrap(), 16 * 1024 * 1024);
+        let bad = StorageCompactionConfig {
+            tier_base_size: "many".to_owned(),
+            ..StorageCompactionConfig::default()
+        };
+        let err = bad.tier_base_size_bytes().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("storage.compaction.tier_base_size"));
     }
 
     #[test]
