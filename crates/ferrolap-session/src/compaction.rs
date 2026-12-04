@@ -807,6 +807,24 @@ where
             abort_compact_txn(transactions, txn.take(), error.message().to_owned()).await;
             return Err(error);
         }
+        // 若本轮有进展、还会继续，先登记下一笔并更新占用编号，再提交本轮。
+        // 这样提交把本轮事务标为结束后，inflight 已经是仍在进行中的下一笔，
+        // 不会在 begin 等待期间把已结束的编号交给 AlreadyRunning。
+        let will_continue = compaction_made_progress(&selected.files, &pending.stats);
+        let mut next = None;
+        if will_continue {
+            let upcoming = begin_compaction_txn(
+                *background,
+                Arc::clone(transactions),
+                cleanup.clone(),
+                meta.db_id,
+                table,
+                txn_timeout,
+            )
+            .await?;
+            set_inflight(inflight, table, upcoming.txn());
+            next = Some(upcoming);
+        }
         match committer
             .commit_with_check(
                 table,
@@ -824,22 +842,10 @@ where
             Ok(CommitOutcome::Committed(committed)) => {
                 transactions.on_committed(txn.take(), &(&committed).into());
                 stats.merges_committed = stats.merges_committed.saturating_add(1);
-                if !compaction_made_progress(&selected.files, &committed.stats) {
+                if !will_continue {
                     return Ok(stats);
                 }
-                // 提交成功后立刻登记下一笔维护事务并更新占用编号，
-                // 避免轮次交接窗口里 AlreadyRunning 带上已结束的事务号。
-                let next = begin_compaction_txn(
-                    *background,
-                    Arc::clone(transactions),
-                    cleanup.clone(),
-                    meta.db_id,
-                    table,
-                    txn_timeout,
-                )
-                .await?;
-                set_inflight(inflight, table, next.txn());
-                first = Some(next);
+                first = next;
             }
             Ok(CommitOutcome::PreconditionFailed { .. }) => {
                 abort_compact_txn(
@@ -848,15 +854,23 @@ where
                     "data compaction precondition failed".into(),
                 )
                 .await;
+                abort_pending_compact_txn(
+                    transactions,
+                    next,
+                    "data compaction precondition failed".into(),
+                )
+                .await;
                 stats.merges_abandoned = stats.merges_abandoned.saturating_add(1);
                 return Ok(stats);
             }
             Err(error) if error.kind() == &ErrorKind::Conflict && error.retryable() => {
                 abort_compact_txn(transactions, txn.take(), error.message().to_owned()).await;
+                abort_pending_compact_txn(transactions, next, error.message().to_owned()).await;
                 return Ok(stats);
             }
             Err(error) if error.kind() == &ErrorKind::Conflict => {
                 abort_compact_txn(transactions, txn.take(), error.message().to_owned()).await;
+                abort_pending_compact_txn(transactions, next, error.message().to_owned()).await;
                 stats.merges_abandoned = stats.merges_abandoned.saturating_add(1);
                 input_conflicts = input_conflicts.saturating_add(1);
                 if input_conflicts >= MAX_INPUT_CONFLICT_REREADS {
@@ -866,10 +880,12 @@ where
             }
             Err(error) if error.kind() == &ErrorKind::Timeout => {
                 abort_compact_txn(transactions, txn.take(), error.message().to_owned()).await;
+                abort_pending_compact_txn(transactions, next, error.message().to_owned()).await;
                 return Err(error);
             }
             Err(error) => {
                 abort_compact_txn(transactions, txn.take(), error.message().to_owned()).await;
+                abort_pending_compact_txn(transactions, next, error.message().to_owned()).await;
                 return Err(error);
             }
         }
