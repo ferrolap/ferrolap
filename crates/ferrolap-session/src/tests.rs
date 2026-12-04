@@ -1794,6 +1794,121 @@ async fn set_mysql_system_variable_names_respect_session_scope() {
 }
 
 #[tokio::test]
+async fn transaction_read_only_defaults_off_and_select_returns_int64() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let other = engine.open_embedded_session();
+    let current = batch(
+        session
+            .execute_sql("SELECT @@transaction_read_only, @@session.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        current.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(
+        current.schema().field(1).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&current, 0), 0);
+    assert_eq!(integer_at(&current, 1), 0);
+    let shown = batch(
+        session
+            .execute_sql("SHOW VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 0, 0), Some("transaction_read_only"));
+    assert_eq!(text_at(&shown, 1, 0), Some("OFF"));
+
+    assert!(matches!(
+        session
+            .execute_sql("SET transaction_read_only = ON")
+            .await
+            .unwrap(),
+        QueryOutput::Affected { warnings: 0, .. }
+    ));
+    let current = batch(
+        session
+            .execute_sql("SELECT @@transaction_read_only, @@session.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        current.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(
+        current.schema().field(1).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&current, 0), 1);
+    assert_eq!(integer_at(&current, 1), 1);
+    let untouched = batch(
+        other
+            .execute_sql("SELECT @@session.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        untouched.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&untouched, 0), 0);
+    let shown = batch(
+        session
+            .execute_sql("SHOW SESSION VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 1, 0), Some("ON"));
+    let global = batch(
+        session
+            .execute_sql("SHOW GLOBAL VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&global, 1, 0), Some("OFF"));
+
+    assert!(matches!(
+        session
+            .execute_sql("SET @@session.transaction_read_only = OFF")
+            .await
+            .unwrap(),
+        QueryOutput::Affected { warnings: 0, .. }
+    ));
+    let current = batch(
+        session
+            .execute_sql("SELECT @@session.transaction_read_only, @@transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        current.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&current, 0), 0);
+    assert_eq!(integer_at(&current, 1), 0);
+    let shown = batch(
+        session
+            .execute_sql("SHOW VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 1, 0), Some("OFF"));
+}
+
+#[tokio::test]
 async fn set_datafusion_config_variables_are_unsupported() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
