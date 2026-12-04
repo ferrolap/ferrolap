@@ -36,18 +36,18 @@ phase 0 has not implemented primary key / unique key table writes; they take eff
 
 如何连接进程，见 [连接 Ferrolap](./connect.md)。
 
-配置 `[storage.compaction] enabled` 默认已是 `false`：后台自动数据 Compaction 不会运行；写成 `true` 后会启动后台任务。Manifest 合并默认仍开启。SQL `ADMIN COMPACT TABLE` 已经可用，不受 `enabled` 限制，立即返回 `Status` / `TxnId` / `Message`。HTTP `POST /api/{db}/{table}/_compact` 已注册，但当前仍是失败桩，调用会立即返回 `Fail`，不能成功启动数据 Compaction，也不留下进行中的任务。
+配置 `[storage.compaction] enabled` 默认已是 `false`：后台自动数据 Compaction 不会运行；写成 `true` 后会启动后台任务。Manifest 合并默认仍开启。SQL `ADMIN COMPACT TABLE` 与 HTTP `POST /api/{db}/{table}/_compact` 都已可用，不受 `enabled` 限制，立即返回，不等待合并结束。没有可合并文件时 HTTP 的 `Status` 为 `OK`，`TxnId` 为 `null`，`Message` 为 `no compaction needed`。
 
 ## 本里程碑计划提供、当前尚未落地
 
-下列能力属于 M6 P0 范围，写在总体方案 §7 / §9 与数据接入已定条款中。下表里本地单文件 `FILES()`、HTTP Stream Load 的 CSV 路径，以及 SQL `ADMIN COMPACT TABLE` 已经可用；HTTP `_compact` 仍是失败桩：
+下列能力属于 M6 P0 范围，写在总体方案 §7 / §9 与数据接入已定条款中。下表里本地单文件 `FILES()`、HTTP Stream Load 的 CSV 路径，以及 SQL / HTTP 手动 Compaction 已经可用：
 
 | 方式 | 计划用途 | 当前状态 |
 | --- | --- | --- |
 | [HTTP Stream Load](./stream-load.md) | `PUT /api/{db}/{table}/_stream_load`，导入 CSV | `ferrolapd` 监听 HTTP（默认 8030）。Basic 认证后执行导入，响应是 JSON `LoadResponse`。未带 `timeout` 时使用 `http.stream_load_default_timeout`。并发受 `max_concurrent_loads` 限制。`format=json` 与 `ErrorURL` 尚未提供 |
 | [`FILES()` 表函数](./files-table-function.md) | 本地单文件 CSV / Parquet，经 `INSERT ... SELECT` 或直接 `SELECT` | **已可用**，但必须配置 `storage.files_allowed_dirs`。该列表默认为空，空列表会拒绝 `FILES()`。`column_separator` 已可用，默认是制表符。通配、URL / 对象存储、`skip_header` / `enclose` / `escape`、JSON / NDJSON 尚未提供。JSON / NDJSON 仍是 M6 的 P-5 验收项，这一片没有实现 |
 | [健康检查与指标](./http-interfaces.md) | `GET /api/health`、`GET /metrics`（默认端口 8030） | 进程对外提供。健康检查是三态 JSON；指标包含连接、查询和 `stream_load` 导入计数 |
-| [数据 Compaction](./compaction.md) | 默认关闭；可用 SQL 手动触发 | 配置开关已接入且默认关闭；`enabled = true` 会启动后台自动归并。SQL `ADMIN COMPACT TABLE` 已可用。HTTP `POST /api/{db}/{table}/_compact` 仍是失败桩，立即返回 `Fail`，不能成功启动数据 Compaction |
+| [数据 Compaction](./compaction.md) | 默认关闭；可用 SQL 或 HTTP 手动触发 | 配置开关已接入且默认关闭；`enabled = true` 会启动后台自动归并。SQL `ADMIN COMPACT TABLE` 与 HTTP `POST /api/{db}/{table}/_compact` 已可用，立即返回，不等待合并结束 |
 
 ## 本里程碑不提供
 

@@ -16,7 +16,7 @@ last_updated: 2026-12-04
 
 ## 你将完成什么
 
-了解数据 Compaction 的默认开关、它与 Manifest 合并的区别，以及当前可用的 SQL 手动触发，和仍为失败桩的 HTTP 入口。
+了解数据 Compaction 的默认开关、它与 Manifest 合并的区别，以及当前可用的 SQL 与 HTTP 手动触发。
 
 ## 当前已接入的配置
 
@@ -43,13 +43,31 @@ SQL `ADMIN COMPACT TABLE t` 已经可用，与 `Engine::start_data_compaction` �
 - 同一表已有 Compaction 在运行：不再启动第二次，`Status` 为 `RUNNING`，`TxnId` 为该表进行中的维护事务编号，`Message` 为 `compaction already running on this table`。
 - 没有可合并文件：`Status` 为 `OK`，`TxnId` 为空，`Message` 为 `no compaction needed`，不登记事务。
 
-HTTP `POST /api/{db}/{table}/_compact` 已注册，鉴权同 Stream Load，也不读取 `enabled`。该入口当前是失败桩：默认触发立即返回失败（`Status` 为 `Fail`），不启动真实数据 Compaction，不留下进行中的任务，也不是可以成功启动任务的路径。不要把 SQL 启动接口的 `RUNNING` / `already_running` 语义当成当前 HTTP 默认路径可观察到的成功行为。接口说明见 [HTTP 入口](./http-interfaces.md)。
+HTTP `POST /api/{db}/{table}/_compact` 调用同一个 `Engine::start_data_compaction`。鉴权同 Stream Load，也不读取 `enabled`。请求立即返回 JSON，不等待合并结束。HTTP 状态码是 200，结果在 JSON 里：
 
-进度与结果可在 `GET /metrics` 以及日志中观察。`ferrolap_compaction_*` 系列会输出。手动 HTTP 触发增加 `kind="data"`、`status="fail"`，不留下进行中的任务。
+| 启动结果 | `Status` | `TxnId` | `Message` |
+| --- | --- | --- | --- |
+| 已启动 | `Success` | 本次登记的维护事务编号 | `compaction started` |
+| 同一表已有 Compaction 在运行 | `Success` | 该表进行中的维护事务编号 | `compaction already running` |
+| 没有可合并文件 | `OK` | `null` | `no compaction needed` |
+| 表类型不受支持等错误 | `Fail` | `null` | 错误原因 |
 
-手动触发与导入、查询并发时，结果应保持正确；这是本里程碑验收项。当前可用的手动入口是 SQL `ADMIN COMPACT TABLE`。
+没有可合并文件时不登记事务。库或表不存在时也返回 `Fail`，这发生在调用启动接口之前。认证失败仍是 401，发生在执行 Compaction 之前。
 
-当前 HTTP 形态（默认会失败；默认端口 8030）：
+进度与结果可在 `GET /metrics` 以及日志中观察。`ferrolap_compaction_*` 的 `kind` 为 `data` 或 `manifest_merge`。手动触发（SQL 与 HTTP 共用启动接口）记入 `ferrolap_compaction_requests_total{kind="data",status}`：
+
+| 立即结果 | `status` |
+| --- | --- |
+| 已启动 | `started` |
+| 该表已有任务 | `already_running` |
+| 没有可合并文件 | `success` |
+| 启动失败 | `fail` |
+
+已启动的任务使 `ferrolap_compaction_in_flight{kind="data"}` 加 1。任务结束时 gauge 减 1，并按任务结果再记一次 `success` 或 `fail`。没有可合并文件或启动失败时，gauge 不增加。
+
+手动触发与导入、查询并发时，结果应保持正确；这是本里程碑验收项。
+
+当前 HTTP 形态（默认端口 8030）：
 
 ```bash
 curl -u "$FERROLAP_USER:$FERROLAP_PASSWORD" \
@@ -65,8 +83,7 @@ curl -u "$FERROLAP_USER:$FERROLAP_PASSWORD" \
 
 ## 本里程碑不提供
 
-- **默认开启**的自动数据 Compaction（自动任务默认仍为关闭，需显式配置 `enabled = true`，或使用 SQL 手动触发）
-- 经 HTTP `POST /api/{db}/{table}/_compact` 成功启动数据 Compaction（该入口仍为失败桩）
+- **默认开启**的自动数据 Compaction（自动任务默认仍为关闭，需显式配置 `enabled = true`，或使用 SQL / HTTP 手动触发）
 - 行存归并
 - 主键表 Compaction
 

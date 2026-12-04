@@ -9,7 +9,9 @@ use ferrolap_catalog::{
     AbortReason, BeginTxn, CatalogStore, MemMetaStore, MetaCatalogStore, MetaStore, MetaTxnManager,
     ReadOptions, TableMeta, TxnHandle, TxnKind, TxnManager, table_head_key,
 };
-use ferrolap_common::{DbId, Error, ErrorKind, Result, TableId, TxnId};
+use ferrolap_common::{
+    CompactionKind, CompactionStatus, DbId, Error, ErrorKind, OpsMetrics, Result, TableId, TxnId,
+};
 use ferrolap_storage_api::{
     CheckedCommitter, CommitOutcome, CompactionParams, DataFileEntry, TableFormat, WriteStats,
     columnar_data_files, decode_table_head, ensure_phase0_write, select_compaction_group,
@@ -72,7 +74,7 @@ pub struct CompactionStats {
 /// 手动触发数据 Compaction 的立即结果，不等待合并结束。
 ///
 /// 不受 `storage.compaction.enabled` 限制。`ADMIN COMPACT TABLE` 与该入口共用。
-/// HTTP `POST /api/{db}/{table}/_compact` 由协议侧接线，本模块不实现该路由。
+/// HTTP `POST /api/{db}/{table}/_compact` 由协议侧调用本入口，本模块不实现该路由。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataCompactionStart {
     /// 已登记维护事务并启动后台任务。
@@ -315,7 +317,18 @@ impl Engine {
     /// 并带上该表进行中的维护事务编号。没有可合并文件时返回
     /// [`DataCompactionStart::NotNeeded`]，不登记事务。
     /// 表已删除或不支持的类型等错误通过 `Result::Err` 返回。
+    ///
+    /// 立即结果记入 `ferrolap_compaction_requests_total{kind="data"}`：
+    /// `started`、`already_running`、`success`（没有可合并文件）、`fail`（错误）。
+    /// 已启动的任务使 `ferrolap_compaction_in_flight{kind="data"}` 加 1，
+    /// 结束时按任务结果再记 `success` 或 `fail`，并把 gauge 减 1。
     pub async fn start_data_compaction(&self, table: &TableMeta) -> Result<DataCompactionStart> {
+        let result = self.start_data_compaction_inner(table).await;
+        self.record_data_compaction_result(&result);
+        result
+    }
+
+    async fn start_data_compaction_inner(&self, table: &TableMeta) -> Result<DataCompactionStart> {
         loop {
             if self.catalog.get_table(table.id).await?.is_none() {
                 return Err(Error::new(
@@ -401,8 +414,11 @@ impl Engine {
             let inflight = Arc::clone(&self.compaction_inflight);
             let env_notify = Arc::clone(&self.compaction_notify);
             let table_id = table.id;
+            let ops = Arc::clone(&self.ops);
+            let inflight_metric = DataCompactionInFlight::arm(Arc::clone(&ops));
             drop(self.background.spawn(async move {
                 let _guard = guard;
+                let _inflight_metric = inflight_metric;
                 let catalog = MetaCatalogStore::new(env_metadata.clone());
                 let env = CompactEnv {
                     metadata: env_metadata,
@@ -420,12 +436,47 @@ impl Engine {
                 };
                 #[cfg(not(test))]
                 let hook = None;
-                let _ = compact_table_until_idle(&catalog, &env, table_id, hook, Some(first), true)
-                    .await;
+                let outcome =
+                    compact_table_until_idle(&catalog, &env, table_id, hook, Some(first), true)
+                        .await;
+                let status = if outcome.is_ok() {
+                    CompactionStatus::Success
+                } else {
+                    CompactionStatus::Fail
+                };
+                ops.record_compaction(CompactionKind::Data, status);
                 Ok(())
             }));
             return Ok(DataCompactionStart::Started { txn_id });
         }
+    }
+
+    fn record_data_compaction_result(&self, result: &Result<DataCompactionStart>) {
+        let status = match result {
+            Ok(DataCompactionStart::Started { .. }) => CompactionStatus::Started,
+            Ok(DataCompactionStart::AlreadyRunning { .. }) => CompactionStatus::AlreadyRunning,
+            Ok(DataCompactionStart::NotNeeded) => CompactionStatus::Success,
+            Err(_) => CompactionStatus::Fail,
+        };
+        self.ops.record_compaction(CompactionKind::Data, status);
+    }
+}
+
+/// 手动数据 Compaction 的 in-flight gauge。创建时加 1，Drop 时减 1。
+struct DataCompactionInFlight {
+    ops: Arc<OpsMetrics>,
+}
+
+impl DataCompactionInFlight {
+    fn arm(ops: Arc<OpsMetrics>) -> Self {
+        ops.compaction_started(CompactionKind::Data);
+        Self { ops }
+    }
+}
+
+impl Drop for DataCompactionInFlight {
+    fn drop(&mut self) {
+        self.ops.compaction_finished(CompactionKind::Data);
     }
 }
 

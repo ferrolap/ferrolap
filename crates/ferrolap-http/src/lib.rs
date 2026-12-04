@@ -310,7 +310,6 @@ pub(crate) struct AppState {
     readiness: Arc<Readiness>,
     ops: Arc<Mutex<Arc<OpsMetrics>>>,
     engine: Arc<Mutex<Option<Arc<Engine>>>>,
-    pub(crate) compact: Arc<dyn compact::ManualCompact>,
     pub(crate) limits: HttpLimits,
     /// 测试在提交前抢走 label。生产路径保持空。
     pub(crate) before_commit: Arc<Mutex<Option<ferrolap_load::BeforeCommitHook>>>,
@@ -318,22 +317,14 @@ pub(crate) struct AppState {
 
 impl AppState {
     fn starting(mysql_enabled: bool, ops: Arc<OpsMetrics>) -> Self {
-        Self::assemble(mysql_enabled, ops, HttpLimits::default(), None)
+        Self::assemble(mysql_enabled, ops, HttpLimits::default())
     }
 
-    pub(crate) fn assemble(
-        mysql_enabled: bool,
-        ops: Arc<OpsMetrics>,
-        limits: HttpLimits,
-        compact: Option<Arc<dyn compact::ManualCompact>>,
-    ) -> Self {
-        let compact =
-            compact.unwrap_or_else(|| Arc::new(compact::CompactGate::phase0(Arc::clone(&ops))));
+    pub(crate) fn assemble(mysql_enabled: bool, ops: Arc<OpsMetrics>, limits: HttpLimits) -> Self {
         Self {
             readiness: Readiness::starting(mysql_enabled),
             ops: Arc::new(Mutex::new(ops)),
             engine: Arc::new(Mutex::new(None)),
-            compact,
             limits,
             before_commit: Arc::new(Mutex::new(None)),
         }
