@@ -1,14 +1,20 @@
 //! 在配置的 HTTP 端口上提供健康检查和指标。
 //!
 //! 绑定发生在 MetaStore 打开之前，因此 `GET /api/health` 可以先回答 503
-//! `starting`。
+//! `starting`。连接数按接受的 TCP 连接计数，在套接字的 Drop 里减去。
 
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
+use axum::serve::Listener;
 use ferrolap_common::{OpsMetrics, Result, WireProtocol};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::{AppState, Readiness};
@@ -65,7 +71,12 @@ impl ServingHttp {
                     if addr_tx.send(Ok(local)).is_err() {
                         return;
                     }
+                    let ops = app_state.ops();
                     let app = crate::router(app_state);
+                    let listener = CountingListener {
+                        inner: listener,
+                        ops,
+                    };
                     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                         let _ = stop_rx.await;
                     });
@@ -114,12 +125,27 @@ impl ServingHttp {
         self.state.attach_engine(engine);
     }
 
-    /// 停止接受连接并等待服务线程退出。
-    pub fn shutdown(mut self) {
+    /// 通知服务线程停止接受新连接。不等待线程退出。
+    pub fn stop_accepting(&mut self) {
+        self.stop.take();
+    }
+
+    /// 等待服务线程退出。可在 [`Self::stop_accepting`] 之后调用。
+    pub fn join_thread(&mut self) {
         self.stop.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+
+    /// 停止接受连接并等待服务线程退出。
+    pub fn shutdown(mut self) {
+        self.shutdown_in_place();
+    }
+
+    /// 与 [`Self::shutdown`] 相同，但留下外壳，供调用方先安排关闭顺序。
+    pub fn shutdown_in_place(&mut self) {
+        self.join_thread();
     }
 }
 
@@ -132,16 +158,99 @@ impl Drop for ServingHttp {
     }
 }
 
-/// 每来一个 HTTP 请求记一次接入，结束时减去当前连接数。
-pub(crate) async fn track_http(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    state.ops().connection_accepted(WireProtocol::Http);
-    let response = next.run(request).await;
-    state.ops().connection_closed(WireProtocol::Http);
-    response
+/// 接受一条 HTTP 连接时加一，套接字丢弃时减一。
+struct HttpConnectionGuard {
+    ops: Arc<OpsMetrics>,
+}
+
+impl HttpConnectionGuard {
+    fn accept(ops: Arc<OpsMetrics>) -> Self {
+        ops.connection_accepted(WireProtocol::Http);
+        Self { ops }
+    }
+}
+
+impl Drop for HttpConnectionGuard {
+    fn drop(&mut self) {
+        self.ops.connection_closed(WireProtocol::Http);
+    }
+}
+
+struct TrackedTcpStream {
+    inner: TcpStream,
+    _guard: HttpConnectionGuard,
+}
+
+impl AsyncRead for TrackedTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TrackedTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// 在套接字边界计数的监听器。axum 的请求中间件只能看见请求，看不见连接结束。
+struct CountingListener {
+    inner: TcpListener,
+    ops: Arc<OpsMetrics>,
+}
+
+impl Listener for CountingListener {
+    type Io = TrackedTcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    let guard = HttpConnectionGuard::accept(Arc::clone(&self.ops));
+                    return (
+                        TrackedTcpStream {
+                            inner: stream,
+                            _guard: guard,
+                        },
+                        addr,
+                    );
+                }
+                Err(err) if is_accept_retry(&err) => {}
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+fn is_accept_retry(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+    )
 }
 
 #[cfg(test)]
@@ -220,6 +329,85 @@ mod tests {
             }),
             "{body}"
         );
+    }
+
+    #[test]
+    fn one_tcp_connection_counts_once_until_the_socket_is_dropped() {
+        use std::time::Instant;
+
+        let ops = Arc::new(OpsMetrics::new());
+        let http = ServingHttp::bind(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            false,
+            Arc::clone(&ops),
+        )
+        .unwrap();
+        let mut stream = std::net::TcpStream::connect(http.local_addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+        )
+        .unwrap();
+        let first = read_one_response(&mut stream);
+        assert!(first.contains("200") || first.contains("503"), "{first}");
+        write!(
+            stream,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut second = String::new();
+        stream.read_to_string(&mut second).unwrap();
+        assert!(
+            second.contains("ferrolap_connections_accepted_total{protocol=\"http\"} 1"),
+            "{second}"
+        );
+        assert!(
+            second.contains("ferrolap_connections{protocol=\"http\"} 1"),
+            "{second}"
+        );
+        drop(stream);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let text = ops.render();
+            if text.contains("ferrolap_connections{protocol=\"http\"} 0")
+                && text.contains("ferrolap_connections_accepted_total{protocol=\"http\"} 1")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{text}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn read_one_response(stream: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "connection closed before a full response");
+            buf.extend_from_slice(&tmp[..n]);
+            let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let length = headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            });
+            let Some(length) = length else {
+                continue;
+            };
+            if buf.len() >= header_end + 4 + length {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+        }
     }
 
     #[test]

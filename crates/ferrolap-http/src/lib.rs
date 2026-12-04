@@ -13,7 +13,6 @@ mod serve;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ferrolap_catalog::TableMeta;
@@ -317,7 +316,6 @@ pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(health::health))
         .route(METRICS_PATH, get(metrics))
-        .layer(from_fn_with_state(state.clone(), serve::track_http))
         .with_state(state)
 }
 

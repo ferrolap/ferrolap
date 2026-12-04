@@ -276,7 +276,14 @@ where
                 self.state.handshake_pending.store(true, Ordering::Relaxed);
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                self.state
+                    .backend
+                    .on_connection_event(ConnectionEvent::Rejected(session_open_reject_reason(
+                        &error,
+                    )));
+                false
+            }
         }
     }
 
@@ -1162,6 +1169,34 @@ impl Drop for ConnectionId {
     }
 }
 
+fn session_open_reject_reason(error: &Error) -> RejectReason {
+    match error.kind() {
+        ErrorKind::AccessDenied => RejectReason::AccessDenied,
+        ErrorKind::ResourceExhausted => RejectReason::Limit,
+        ErrorKind::Cancelled => RejectReason::Closing,
+        ErrorKind::Internal if error.message() == "engine is shut down" => RejectReason::Closing,
+        _ => RejectReason::Invalid,
+    }
+}
+
+/// 连接任务持有的计数。建立时记 Accepted，Drop（含 panic 和任务被取消）记 Closed。
+struct ConnectionMetricGuard {
+    backend: Arc<dyn QueryBackend>,
+}
+
+impl ConnectionMetricGuard {
+    fn accept(backend: Arc<dyn QueryBackend>) -> Self {
+        backend.on_connection_event(ConnectionEvent::Accepted);
+        Self { backend }
+    }
+}
+
+impl Drop for ConnectionMetricGuard {
+    fn drop(&mut self) {
+        self.backend.on_connection_event(ConnectionEvent::Closed);
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     version: String,
@@ -1195,6 +1230,7 @@ async fn accept_loop(
                     break;
                 }
                 if shutdown.is_requested() {
+                    backend.on_connection_event(ConnectionEvent::Rejected(RejectReason::Closing));
                     break;
                 }
                 let Some(slot) = ConnectionSlot::try_acquire(&active, max_connections) else {
@@ -1211,24 +1247,24 @@ async fn accept_loop(
                     let _ = reject_connection(stream).await;
                     continue;
                 };
-                backend.on_connection_event(ConnectionEvent::Accepted);
+                let guard = ConnectionMetricGuard::accept(Arc::clone(&backend));
                 let backend = Arc::clone(&backend);
                 let version = version.clone();
                 let shutdown = shutdown.clone();
                 let cleanups = Arc::clone(&cleanups);
                 tasks.push(tokio::spawn(async move {
+                    let _guard = guard;
                     let _slot = slot;
                     drive_connection(
                         stream,
                         peer.to_string(),
                         connect_id.get(),
                         version,
-                        Arc::clone(&backend),
+                        backend,
                         shutdown,
                         cleanups,
                     )
                     .await;
-                    backend.on_connection_event(ConnectionEvent::Closed);
                 }));
             }
         }
@@ -1961,10 +1997,12 @@ mod tests {
 
     struct RecordingBackend {
         allow: bool,
+        fail_open: bool,
         opens: AtomicUsize,
         closes: AtomicUsize,
         saw_empty_password: Mutex<bool>,
         last: Mutex<Option<Credential>>,
+        events: Mutex<Vec<&'static str>>,
     }
 
     impl RecordingBackend {
@@ -1972,13 +2010,21 @@ mod tests {
             Self::new(true)
         }
 
+        fn open_fails() -> Self {
+            let mut backend = Self::new(true);
+            backend.fail_open = true;
+            backend
+        }
+
         fn new(allow: bool) -> Self {
             Self {
                 allow,
+                fail_open: false,
                 opens: AtomicUsize::new(0),
                 closes: AtomicUsize::new(0),
                 saw_empty_password: Mutex::new(false),
                 last: Mutex::new(None),
+                events: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2002,12 +2048,27 @@ mod tests {
             }
         }
 
+        fn on_connection_event(&self, event: ConnectionEvent) {
+            let label = match event {
+                ConnectionEvent::Accepted => "accepted",
+                ConnectionEvent::Closed => "closed",
+                ConnectionEvent::Rejected(RejectReason::Closing) => "rejected-closing",
+                ConnectionEvent::Rejected(RejectReason::AccessDenied) => "rejected-denied",
+                ConnectionEvent::Rejected(RejectReason::Invalid) => "rejected-invalid",
+                ConnectionEvent::Rejected(RejectReason::Limit) => "rejected-limit",
+            };
+            self.events.lock().unwrap().push(label);
+        }
+
         async fn open_session(
             &self,
             who: Principal,
             _opts: SessionOptions,
         ) -> ferrolap_common::Result<SessionHandle> {
             assert_eq!(who.user, "root");
+            if self.fail_open {
+                return Err(Error::internal("engine is shut down"));
+            }
             let id = self.opens.fetch_add(1, Ordering::SeqCst) as u64 + 1;
             Ok(SessionHandle { id })
         }
@@ -2083,6 +2144,35 @@ mod tests {
         schedule_close(&state);
         cleanups.join_all().await;
         assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn session_open_failure_records_the_closing_reject() {
+        let backend = Arc::new(RecordingBackend::open_fails());
+        let cleanups = CleanupRegistry::new();
+        let state = Arc::new(test_state(backend.clone(), cleanups));
+        assert!(!shim_authenticate(Arc::clone(&state), &[]).await);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 0);
+        assert!(lock_mutex(&state.session).is_none());
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            ["rejected-closing"]
+        );
+    }
+
+    #[test]
+    fn connection_guard_records_close_when_the_task_unwinds() {
+        let backend = Arc::new(RecordingBackend::allowing());
+        let guard = ConnectionMetricGuard::accept(backend.clone());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = guard;
+            panic!("connection task");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            ["accepted", "closed"]
+        );
     }
 
     #[tokio::test]
