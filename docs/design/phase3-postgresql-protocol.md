@@ -222,14 +222,14 @@ CancelRequest 只作用于 PostgreSQL 连接：只有 PostgreSQL 连接持有 se
 
 `pg_cancel_backend` / `pg_terminate_backend` 的参数类型为 integer（int4），返回 boolean；参数为 NULL 时返回 NULL。参数可以来自更宽的整数表达式，但实现必须按原值判断，不得截断、取模或回绕成 `u32`。取值不在 `1..=i32::MAX` 内（0、负数、超出 int4 的值）的，一律视为未知 pid，返回 `false`，不报错，也不会命中编号大于 `i32::MAX` 的 MySQL 连接。
 
-PostgreSQL 会话不接受 SQL `KILL`（`KILL`、`KILL QUERY`、`KILL CONNECTION`），返回 `feature_not_supported`（`0A000`），消息提示改用 `pg_cancel_backend` / `pg_terminate_backend`。这一拒绝按会话协议判定，必须发生在任何按连接编号取消或终止的副作用之前，并同时覆盖现有的两条路径：
+PostgreSQL 会话不接受 SQL `KILL`（`KILL`、`KILL QUERY`、`KILL CONNECTION`、`KILL MUTATION`），返回 `feature_not_supported`（`0A000`），消息提示改用 `pg_cancel_backend` / `pg_terminate_backend`。这一拒绝按会话协议判定，必须发生在任何按连接编号取消或终止的副作用之前，并同时覆盖现有的两条路径：
 
 - `QueryBackend::execute` 在方言解析之前的 `protocol_kill()` 快速识别路径；
 - 解析之后进入 `Statement::Kill` 分支、按完整 `u32` 调用 `kill_connection` 的路径。
 
 识别必须按单条语句、按词法进行，不得只比较原始文本的前几个字符：前导空白、注释，以及多语句拆分之后的每一条语句都要正确识别。覆盖范围是 PostgreSQL 会话的所有执行入口：简单查询（含多语句拆分后的每一条）、扩展查询的 Parse 及其后的 Bind / Execute，以及 `QueryBackend` 的 `execute`、`prepare`、`execute_prepared`（或等价接口）和其它执行方法；`prepare` 阶段就应拒绝，不得等到执行时。不得依赖 PostgreSQL 方言解析器碰巧报错来实现这一拒绝。
 
-裁定记录：PostgreSQL 会话拒绝 `KILL` 时返回 `0A000` 而不是语法错误 `42601`，是架构师在 #129 评审中的裁定，理由是它对应已有的 `Unsupported`（第 8 节），并与第 5 节「MySQL 独有书写形式明确报错」的口径一致。
+本文规定 PostgreSQL 会话拒绝 `KILL` 时返回 `0A000`，而不是语法错误 `42601`：这类语句属于第 8 节中对应 `0A000` 的 `Unsupported`，也与第 5 节「MySQL 独有书写形式明确报错」的口径一致。
 
 权限模型落地之前，不检查调用者身份：MySQL 会话中任意已认证用户可以用 `KILL` 取消或终止任意连接（含 PostgreSQL 连接）；PostgreSQL 会话中任意已认证用户可以用 `pg_cancel_backend` / `pg_terminate_backend` 取消或终止任意 PostgreSQL 连接，以及编号不超过 `i32::MAX` 的 MySQL 连接。这与 M5 Q13 是同一缺口，权限落地时重新裁定。
 
