@@ -464,11 +464,26 @@ where
     }
 
     fill_ext(&mut ext, &stats);
-    // `commit_extras_with_ext` panics if this manager's `commit_extras` has no
-    // put of the transaction. `MetaTxnManager::commit_extras` always emits that
-    // VISIBLE put. Call it only on the handle just returned by `begin`, before
-    // abort or `on_committed`. A stub or already-finished handle is not used.
-    let extras = transactions.commit_extras_with_ext(&handle, ext.encode());
+    // #141: a missing transaction put is a non-retryable Internal, not a panic.
+    // The load is still PREPARE, so abort it before returning Fail.
+    let extras = match transactions.commit_extras_with_ext(&handle, ext.encode()) {
+        Ok(extras) => extras,
+        Err(error) => {
+            return abort_response(
+                transactions,
+                handle,
+                &mut ext,
+                &label,
+                LoadStatus::Fail,
+                error.message(),
+                &stats,
+                &warnings,
+                None,
+                started,
+            )
+            .await;
+        }
+    };
     match committer.commit(job.table.id, pending, extras).await {
         Ok(CommitOutcome::Committed(result)) => {
             let txn_id = handle.txn().0;
