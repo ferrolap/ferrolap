@@ -67,9 +67,14 @@ def measure(out, count):
                     cursor.execute("SHOW PROCESSLIST")
                     sleeping = [row[0] for row in cursor.fetchall() if row[4] == "Sleep"]
                     observer_id = observer.thread_id()
-                processlist = (f"共 {len(sleeping)} 条 Sleep，其中 {len(idle_ids.intersection(sleeping))} "
+                matched = len(idle_ids.intersection(sleeping))
+                evidence_ok = matched == count
+                processlist = (f"共 {len(sleeping)} 条 Sleep，其中 {matched} "
                                f"条匹配本次创建的连接 ID，观察连接 ID 为 {observer_id}。")
+                if not evidence_ok:
+                    processlist += f" 取证失败：匹配数 {matched} ≠ 建立数 {count}。"
             except pymysql.MySQLError as exc:
+                evidence_ok = False
                 processlist = f"取证失败：{exc!r}。"
     peak = max(s["VmRSS"] for s in samples)
     delta = peak - base["VmRSS"]
@@ -79,9 +84,18 @@ def measure(out, count):
     dist = platform.freedesktop_os_release()["PRETTY_NAME"]
     rust = subprocess.check_output(["rustc", "--version"], cwd=ROOT, text=True).strip()
     digest = hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()
-    gate = ("低于" if peak * 1024 < 200_000_000 else "达到或超过") + " 200 MB（十进制）"
-    if count != 1000:
-        gate = "连接数与 1000 条的资源门禁口径不同"
+    under_limit = peak * 1024 < 200_000_000
+    if count == 1000:
+        meets_gate = evidence_ok and under_limit
+        gate = ("满足门槛" if meets_gate else "未满足门槛") + "：VmRSS " + (
+            "低于" if under_limit else "达到或超过") + " 200 MB（十进制）"
+        if not evidence_ok:
+            gate += "，且连接取证失败"
+    else:
+        meets_gate = None
+        gate = "门槛不适用（连接数与 1000 条的资源门禁口径不同）"
+    evidence = "成功" if evidence_ok else "失败"
+    gate_value = "满足" if meets_gate else ("不适用" if meets_gate is None else "未满足")
     report = f"""# PQ-RES-01 空闲连接 RSS
 
 **E0 本地，已跑但非正式机型（正式口径 E4/E5 c6a.4xlarge 级 Ubuntu 24.04），不能代替签收数字。**
@@ -89,6 +103,7 @@ def measure(out, count):
 - 建立 {count} 条连接，稳定 5 秒后每隔 1 秒共采样三次。
 - 0 连接基线 VmRSS / VmHWM 为 {base['VmRSS']} / {base['VmHWM']} KiB。
 - 三次 VmRSS / VmHWM（KiB）为 {[(p['VmRSS'], p['VmHWM']) for p in samples]}。
+- 测量完成：**是**。取证：**{evidence}**。门槛：**{gate_value}**。
 - 门禁值 VmRSS（取最大，不扣基线）为 **{peak} KiB（{peak * 1024 / 1_000_000:.3f} MB）**，{gate}。
 - RSS 增量为 {delta} KiB，每连接增量为 {delta / count:.3f} KiB。
 
@@ -108,7 +123,12 @@ def measure(out, count):
 - Linux `{platform.release()}`，{dist}。
 """
     (out / "idle_rss.md").write_text(report)
-    print(f"{count} 条空闲连接 VmRSS {peak} KiB，见 {out / 'idle_rss.md'}")
+    print(f"测量完成=是 满足门槛={gate_value} 取证={evidence}；"
+          f"{count} 条空闲连接 VmRSS {peak} KiB，见 {out / 'idle_rss.md'}")
+    # 测量已完成时：取证失败或 N=1000 且超过门槛则返回 2，与未跑完的退出码 1 区分。
+    if not evidence_ok or (count == 1000 and not under_limit):
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
@@ -124,8 +144,8 @@ if __name__ == "__main__":
         sys.exit(f"文件描述符上限为 {soft}，请将 ulimit -n 提高到至少 {count + 64}")
     out.mkdir(parents=True, exist_ok=True)
     try:
-        measure(out, count)
+        sys.exit(measure(out, count))
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         (out / "idle_rss.md").write_text(f"# PQ-RES-01 空闲连接 RSS\n\n"
-                                         f"**E0 本地，未跑完。**\n\n{exc}\n")
+                                         f"**E0 本地，未跑完。测量完成：否。**\n\n{exc}\n")
         sys.exit(f"RSS 测量中止: {exc}")
