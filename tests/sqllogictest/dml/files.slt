@@ -25,7 +25,13 @@ INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.json', 'format'='json')
 statement error ^unsupported: FILES\(\) format 'ndjson' is not supported$
 INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.ndjson', 'format'='ndjson')
 
-statement error ^unsupported: FILES\(\) argument 'column_separator' is not supported$
+statement error ^invalid argument: FILES\(\) column_separator must be exactly one byte$
+INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.csv', 'format'='csv', 'column_separator'='ab')
+
+statement error ^unsupported: FILES\(\) argument 'skip_header' is not supported$
+INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.csv', 'format'='csv', 'skip_header'='1')
+
+statement error ^unsupported: FILES\(\) is disabled because storage.files_allowed_dirs is empty$
 INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.csv', 'format'='csv', 'column_separator'=',')
 
 statement error ^invalid argument: FILES\(\) requires path and format$

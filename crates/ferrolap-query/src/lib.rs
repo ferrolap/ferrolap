@@ -350,14 +350,13 @@ impl DataFusionExecutor {
             &session, database, source, references, None,
         ))
         .await?;
-        Box::pin(files::bind_files(
+        files::bind_files(
             query,
             &session,
             database,
             &self.files_allowed_dirs,
             &mut schemas,
-        ))
-        .await?;
+        )?;
         ctx.snapshots = Arc::new(snapshots);
         identifiers::rewrite(query, database, &schemas, &session.state())?;
         Ok(session)

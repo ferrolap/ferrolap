@@ -1317,7 +1317,14 @@ mod tests {
         );
         cfg.validate().unwrap();
 
-        for entry in ["s3://bucket", "http://example/data", "", "in/*.csv"] {
+        for entry in [
+            "s3://bucket",
+            "http://example/data",
+            "",
+            "in/*.csv",
+            "in/?.csv",
+            "in/[a].csv",
+        ] {
             let cfg = Config::load_str(&format!("[storage]\nfiles_allowed_dirs = [{entry:?}]\n"))
                 .unwrap();
             let err = cfg.validate().unwrap_err();

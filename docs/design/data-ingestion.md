@@ -848,7 +848,7 @@ axum handler
 
 - 语法【已定】：`INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='parquet|csv|json|ndjson')`，**阶段 0 只读本地白名单路径**（`storage.files_allowed_dirs`，默认空）。
 - 实现【建议】：DataFusion 文件数据源（`ListingTable`），`LocalFileSystem`（D6）；路径先规范化（解析 `..`、符号链接）再做白名单前缀检查。
-- 参数【建议】：`path`（支持 `*`）、`format`（**parquet / csv / json / ndjson**）、CSV 的 `column_separator` / `skip_header` / `enclose` / `escape`（与 Stream Load 共用解码选项，PM-3）。**【已定·项目经理 2026-11-13 决定】（P-5）**：`FILES()` 从 MVP 起支持 JSON/NDJSON，与 Stream Load 共用解码（含 `read_json_by_line`）。
+- 参数：`path`、`format`（**parquet / csv / json / ndjson**）。`column_separator`【已定】默认 `\t`，本片已打开。省略时用 `\t`。显式传入时按转义解析，至少覆盖字面单字节、`\t` 和 `\xNN`（两个十六进制数字，一个字节）；解析结果不是恰好一个字节时返回错误。多字符分隔符不在本片，待共享解码落地后再与 §7.1 的建议范围对齐。`skip_header` / `enclose` / `escape` 本片不打开。`path` 的 `*` 通配本片不打开。**【已定·项目经理 2026-11-13 决定】（P-5）**：`FILES()` 从 MVP 起支持 JSON/NDJSON，与 Stream Load 共用解码（含 `read_json_by_line`）。JSON/NDJSON 仍是 M6 验收项；本片尚未实现，调用时返回不支持。
 - 事务：一条 `INSERT ... FROM FILES()` = 一个导入事务、一次提交；DataFusion 执行分区并行读取，写入侧可能需要多个 `TableWriter`（S11）。
 - **阶段 1**：`path` 支持 `s3://`（PM-1，§9），凭证按 AR-3 的 Secret / 默认凭证链。
 - **Unique / PK 表【已定，D5 / D13】**：阶段 0 对 Unique/PK 表的 `INSERT ... FILES()` 必须返回 `Unsupported`。阶段 1 走同一套全行按键 UPSERT，键冲突 1062 / 23000。
@@ -860,7 +860,7 @@ axum handler
 ### 7.1 CSV
 
 - 解码：arrow-csv（arrow 59.x，与 DataFusion 55.2 的 `^59.2` 一致，main 架构决策文档依赖表）；流式，批大小【建议】8192 行或按字节切分。
-- 分隔符：`column_separator` 默认 `\t`，`row_delimiter` 默认 `\n`。arrow-csv 是否支持任意多字节行分隔符【待实现时核实】；不支持时导入层先按行分隔符切块。
+- 分隔符：`column_separator` 默认 `\t`，`row_delimiter` 默认 `\n`。这个默认分隔符同时用于 Stream Load 和 `FILES()`，两条路径不得使用不同的默认值。arrow-csv 是否支持任意多字节行分隔符【待实现时核实】；不支持时导入层先按行分隔符切块。
 - **`enclose` / `escape`【已定·项目经理 2026-11-13 决定】**：映射到 arrow-csv 的 quote / escape 配置；`enclose` 包围的字段内可以出现列分隔符和行分隔符，因此切块逻辑必须感知引号状态（跨 chunk 的引号字段是测试重点，§15）。
 - NULL：`\N` 表示 NULL，空字段表示空字符串【建议】。
 - 列数不匹配：计为过滤行，与 `strict_mode` 无关。

@@ -6,31 +6,33 @@
 //! into a normal table. The scan still goes through the statement's existing
 //! plan and, for `INSERT ... SELECT`, the existing insert sink.
 //!
-//! Decoding seam: [`open_listing`]. CSV uses DataFusion's `CsvFormat` listing
-//! table. Parquet uses the `parquet` crate's Arrow batch reader, which is the
-//! decoder DataFusion's Parquet source is built on. `ferrolap-query` cannot
-//! enable DataFusion's Parquet feature: `scripts/check-deps.sh` allows
-//! `datafusion-datasource-parquet` only in `ferrolap-storage-columnar`.
-//! `ferrolap-load` does not decode CSV or Parquet yet (`execute_stream_load`
-//! is still the phase-0 scaffold), so this reader is not shared with Stream
-//! Load. When that crate grows a decoder, `open_listing` should call it.
-//! JSON and NDJSON are rejected as unsupported formats; the format argument
-//! stays a string so those arms can be added without a new syntax.
+//! Decoding seam: [`open_listing`]. Both formats open the canonical path with
+//! `File::open` and read that file only. CSV is decoded with arrow-csv. The
+//! delimiter defaults to a tab; `column_separator` may override it with one
+//! byte. The first row is data, not a header. The path is not passed to
+//! `ListingTableUrl`, which treats `*`, `?`, and `[` as a glob and would list
+//! the parent directory. Parquet uses the `parquet` crate's Arrow batch reader
+//! (`ArrayReader` is `Send`). `ferrolap-query` does not enable DataFusion's
+//! Parquet feature: `scripts/check-deps.sh` allows `datafusion-datasource-parquet`
+//! only in `ferrolap-storage-columnar`. `ferrolap-load` does not decode CSV or
+//! Parquet yet (`execute_stream_load` is still the phase-0 scaffold), so this
+//! reader is not shared with Stream Load. When that crate grows a decoder,
+//! `open_listing` should call it. JSON and NDJSON are rejected as unsupported
+//! formats; the format argument stays a string so those arms can be added
+//! without a new syntax. The binder rewrites `FILES()` into a registered table
+//! before planning, because named `'path' = '...'` arguments are folded before
+//! a table function would see them.
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, Session, TableProvider};
 use datafusion::common::DataFusionError;
-use datafusion::datasource::file_format::FileFormat;
-use datafusion::datasource::file_format::csv::CsvFormat;
-use datafusion::datasource::listing::{
-    ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr as DfExpr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::SendableRecordBatchStream;
@@ -39,9 +41,8 @@ use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::prelude::SessionContext;
 use ferrolap_common::files_messages::{
     ARGUMENTS_MUST_BE_NAME_EQ_STRING, CANNOT_READ, EMPTY_WHITELIST, GLOB, NOT_A_FILE, NOT_FOUND,
-    ORDINALITY, OUTSIDE, PATH_EMPTY, PATH_NUL, PATH_UTF8, REQUIRES_PATH_AND_FORMAT, SETTINGS,
-    URL_SCHEME, duplicate_argument, has_glob, has_url_scheme, unsupported_argument,
-    unsupported_format,
+    ORDINALITY, OUTSIDE, PATH_EMPTY, PATH_NUL, REQUIRES_PATH_AND_FORMAT, SETTINGS, URL_SCHEME,
+    duplicate_argument, has_glob, has_url_scheme, unsupported_argument, unsupported_format,
 };
 use ferrolap_common::{Error, Result};
 use futures::stream;
@@ -58,7 +59,10 @@ use super::query_error;
 /// Format selected by the `format` argument. CSV and Parquet are this slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilesFormat {
-    Csv,
+    /// Tab by default. `delimiter` is one byte from `column_separator`.
+    Csv {
+        delimiter: u8,
+    },
     Parquet,
 }
 
@@ -72,8 +76,8 @@ struct Job {
     file: ResolvedFile,
 }
 
-/// Resolve every `FILES()` in `query` and register a listing table for it.
-pub(super) async fn bind_files(
+/// Resolve every `FILES()` in `query` and register a table for it.
+pub(super) fn bind_files(
     query: &mut Query,
     session: &SessionContext,
     database: Option<&str>,
@@ -89,9 +93,8 @@ pub(super) async fn bind_files(
         jobs: Vec::new(),
     };
     flow(query.visit(&mut found))?;
-    let state = session.state();
     for job in found.jobs {
-        let provider = open_listing(&state, &job.file).await?;
+        let provider = open_listing(&job.file)?;
         let schema = provider.schema();
         register_provider(session, database, job.name.clone(), provider)?;
         schemas.insert((database.to_owned(), job.name), schema);
@@ -101,35 +104,36 @@ pub(super) async fn bind_files(
 
 /// Open one canonical local file as a table provider.
 ///
-/// CSV goes through DataFusion's listing reader. Parquet goes through the
-/// Arrow reader in the `parquet` crate. See the module docs for why those
-/// two paths differ.
-async fn open_listing(state: &dyn Session, file: &ResolvedFile) -> Result<Arc<dyn TableProvider>> {
+/// The path is opened with `File::open`. CSV is not parsed as a listing URL.
+fn open_listing(file: &ResolvedFile) -> Result<Arc<dyn TableProvider>> {
     match file.format {
-        FilesFormat::Csv => open_csv(state, &file.path).await,
+        FilesFormat::Csv { delimiter } => open_csv(&file.path, delimiter),
         FilesFormat::Parquet => open_parquet(&file.path),
     }
 }
 
-async fn open_csv(state: &dyn Session, path: &Path) -> Result<Arc<dyn TableProvider>> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| Error::invalid_argument(PATH_UTF8))?;
-    let url = ListingTableUrl::parse(path).map_err(|_| Error::invalid_argument(CANNOT_READ))?;
-    let format: Arc<dyn FileFormat> = Arc::new(CsvFormat::default().with_has_header(true));
-    // Empty extension: `format` already selected the reader, and the path is
-    // one canonical file, so a suffix filter must not hide it.
-    let options = ListingOptions::new(format).with_file_extension("");
-    let config = ListingTableConfig::new(url)
-        .with_listing_options(options)
-        .infer_schema(state)
-        .await
+/// CSV with no header row. `delimiter` defaults to tab when the statement
+/// omits `column_separator`.
+fn csv_format(delimiter: u8) -> datafusion::arrow::csv::reader::Format {
+    datafusion::arrow::csv::reader::Format::default()
+        .with_header(false)
+        .with_delimiter(delimiter)
+}
+
+fn open_csv(path: &Path, delimiter: u8) -> Result<Arc<dyn TableProvider>> {
+    let file = std::fs::File::open(path).map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+    let (schema, _) = csv_format(delimiter)
+        .infer_schema(file, Some(1024))
         .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
-    let table = ListingTable::try_new(config).map_err(|_| Error::invalid_argument(CANNOT_READ))?;
-    if table.schema().fields().is_empty() {
+    let schema = Arc::new(schema);
+    if schema.fields().is_empty() {
         return Err(Error::invalid_argument(CANNOT_READ));
     }
-    Ok(Arc::new(table))
+    Ok(Arc::new(LocalFile {
+        path: path.to_owned(),
+        schema,
+        kind: FilesFormat::Csv { delimiter },
+    }))
 }
 
 fn open_parquet(path: &Path) -> Result<Arc<dyn TableProvider>> {
@@ -140,19 +144,21 @@ fn open_parquet(path: &Path) -> Result<Arc<dyn TableProvider>> {
     if schema.fields().is_empty() {
         return Err(Error::invalid_argument(CANNOT_READ));
     }
-    Ok(Arc::new(ParquetFile {
+    Ok(Arc::new(LocalFile {
         path: path.to_owned(),
         schema,
+        kind: FilesFormat::Parquet,
     }))
 }
 
-struct ParquetFile {
+struct LocalFile {
     path: PathBuf,
     schema: SchemaRef,
+    kind: FilesFormat,
 }
 
 #[async_trait]
-impl TableProvider for ParquetFile {
+impl TableProvider for LocalFile {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -178,9 +184,10 @@ impl TableProvider for ParquetFile {
         _filters: &[DfExpr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        let partition = ParquetPartition {
+        let partition = LocalPartition {
             schema: Arc::clone(&self.schema),
             path: self.path.clone(),
+            kind: self.kind,
         };
         Ok(Arc::new(StreamingTableExec::try_new(
             Arc::clone(&self.schema),
@@ -193,48 +200,86 @@ impl TableProvider for ParquetFile {
     }
 }
 
-struct ParquetPartition {
+struct LocalPartition {
     schema: SchemaRef,
     path: PathBuf,
+    kind: FilesFormat,
 }
 
-impl std::fmt::Debug for ParquetFile {
+impl std::fmt::Debug for LocalFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ParquetFile")
+        f.debug_struct("LocalFile")
             .field("path", &self.path)
+            .field("kind", &self.kind)
             .finish_non_exhaustive()
     }
 }
 
-impl std::fmt::Debug for ParquetPartition {
+impl std::fmt::Debug for LocalPartition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ParquetPartition")
+        f.debug_struct("LocalPartition")
             .field("path", &self.path)
+            .field("kind", &self.kind)
             .finish_non_exhaustive()
     }
 }
 
-impl PartitionStream for ParquetPartition {
+impl PartitionStream for LocalPartition {
     fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
-        let opened = std::fs::File::open(&self.path).ok().and_then(|file| {
-            ParquetRecordBatchReaderBuilder::try_new(file)
-                .ok()
-                .and_then(|builder| builder.with_batch_size(8192).build().ok())
-        });
-        let failed = || DataFusionError::External(Box::new(Error::invalid_argument(CANNOT_READ)));
-        // The Arrow reader is not `Send`, so it cannot be polled on the async
-        // runtime. Read its batches here; CSV stays on DataFusion's streaming scan.
-        let batches: Vec<datafusion::common::Result<_>> = match opened {
-            Some(reader) => reader.map(|batch| batch.map_err(|_| failed())).collect(),
-            None => vec![Err(failed())],
+        let batches = match self.kind {
+            FilesFormat::Csv { delimiter } => {
+                read_csv(&self.path, Arc::clone(&self.schema), delimiter)
+            }
+            FilesFormat::Parquet => read_parquet(&self.path),
         };
         Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)))
     }
+}
+
+fn read_failed() -> DataFusionError {
+    DataFusionError::External(Box::new(Error::invalid_argument(CANNOT_READ)))
+}
+
+/// Open `path` itself. Do not list its parent: a canonical name may contain
+/// `*`, `?`, or `[`.
+fn read_csv(
+    path: &Path,
+    schema: SchemaRef,
+    delimiter: u8,
+) -> Vec<datafusion::common::Result<RecordBatch>> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return vec![Err(read_failed())];
+    };
+    let Ok(reader) = datafusion::arrow::csv::ReaderBuilder::new(schema)
+        .with_header(false)
+        .with_delimiter(delimiter)
+        .with_batch_size(8192)
+        .build(file)
+    else {
+        return vec![Err(read_failed())];
+    };
+    reader
+        .map(|batch| batch.map_err(|_| read_failed()))
+        .collect()
+}
+
+fn read_parquet(path: &Path) -> Vec<datafusion::common::Result<RecordBatch>> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return vec![Err(read_failed())];
+    };
+    let Ok(reader) = ParquetRecordBatchReaderBuilder::try_new(file)
+        .and_then(|builder| builder.with_batch_size(8192).build())
+    else {
+        return vec![Err(read_failed())];
+    };
+    reader
+        .map(|batch| batch.map_err(|_| read_failed()))
+        .collect()
 }
 
 fn register_provider(
@@ -330,30 +375,32 @@ fn fresh_name(next: &mut u32, database: &str, schemas: &Schemas) -> String {
 }
 
 fn prepare(args: &TableFunctionArgs, allowed: &[PathBuf]) -> Result<ResolvedFile> {
-    let (path, format) = path_and_format(args)?;
-    let format = parse_format(&format)?;
+    let (path, format, separator) = path_and_format(args)?;
+    let format = parse_format(&format, separator.as_deref())?;
     let path = resolve_local_file(&path, allowed)?;
     Ok(ResolvedFile { path, format })
 }
 
-fn path_and_format(args: &TableFunctionArgs) -> Result<(String, String)> {
+fn path_and_format(args: &TableFunctionArgs) -> Result<(String, String, Option<String>)> {
     if args.settings.is_some() {
         return Err(Error::unsupported(SETTINGS));
     }
     let mut path = None;
     let mut format = None;
+    let mut separator = None;
     for arg in &args.args {
         let (key, value) = named_argument(arg)?;
         let shown = key.trim();
         match shown.to_ascii_lowercase().as_str() {
             "path" => assign(&mut path, "path", value)?,
             "format" => assign(&mut format, "format", value)?,
+            "column_separator" => assign(&mut separator, "column_separator", value)?,
             _ => return Err(Error::unsupported(unsupported_argument(shown))),
         }
     }
     let path = path.ok_or_else(|| Error::invalid_argument(REQUIRES_PATH_AND_FORMAT))?;
     let format = format.ok_or_else(|| Error::invalid_argument(REQUIRES_PATH_AND_FORMAT))?;
-    Ok((path, format))
+    Ok((path, format, separator))
 }
 
 fn assign(slot: &mut Option<String>, name: &str, value: String) -> Result<()> {
@@ -429,10 +476,19 @@ fn expr_string(expr: &Expr) -> Result<String> {
     }
 }
 
-fn parse_format(format: &str) -> Result<FilesFormat> {
+fn parse_format(format: &str, separator: Option<&str>) -> Result<FilesFormat> {
     let shown = format.trim();
     match shown.to_ascii_lowercase().as_str() {
-        "csv" => Ok(FilesFormat::Csv),
+        "csv" => {
+            let delimiter = match separator {
+                None => b'\t',
+                Some(raw) => ferrolap_load::parse_column_separator(raw)?,
+            };
+            Ok(FilesFormat::Csv { delimiter })
+        }
+        "parquet" if separator.is_some() => {
+            Err(Error::unsupported(unsupported_argument("column_separator")))
+        }
         "parquet" => Ok(FilesFormat::Parquet),
         _ => Err(Error::unsupported(unsupported_format(shown))),
     }
@@ -547,17 +603,21 @@ mod tests {
         else {
             panic!("expected FILES() table arguments, got {factor:?}");
         };
-        let (path, format) = path_and_format(args).unwrap();
+        let (path, format, separator) = path_and_format(args).unwrap();
         assert_eq!(path, "/tmp/a.csv");
-        assert_eq!(parse_format(&format).unwrap(), FilesFormat::Csv);
+        assert_eq!(separator, None);
+        assert_eq!(
+            parse_format(&format, None).unwrap(),
+            FilesFormat::Csv { delimiter: b'\t' }
+        );
     }
 
     #[test]
     fn json_format_is_unsupported_and_not_a_syntax_error() {
-        let err = parse_format("json").unwrap_err();
+        let err = parse_format("json", None).unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
         assert_eq!(err.message(), msg::unsupported_format("json"));
-        let err = parse_format("ndjson").unwrap_err();
+        let err = parse_format("ndjson", None).unwrap_err();
         assert_eq!(err.message(), msg::unsupported_format("ndjson"));
     }
 

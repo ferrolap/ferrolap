@@ -126,10 +126,15 @@ async fn visible_inserts(engine: &Engine) -> usize {
 }
 
 fn write_csv(path: &Path) {
+    // No header row. The default separator is a tab, and the first row is data.
+    write_text(path, "1\talpha\n2\tbeta\n");
+}
+
+fn write_text(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
-    fs::write(path, "id,note\n1,alpha\n2,beta\n").unwrap();
+    fs::write(path, body).unwrap();
 }
 
 fn write_parquet(path: &Path) {
@@ -150,9 +155,9 @@ fn write_parquet(path: &Path) {
     writer.close().unwrap();
 }
 
-fn files_sql(path: &Path, format: &str, tail: &str) -> String {
+fn files_sql(path: &Path, format: &str, columns: &str, tail: &str) -> String {
     format!(
-        "SELECT id, note FROM FILES('path'='{}', 'format'='{format}') {tail}",
+        "SELECT {columns} FROM FILES('path'='{}', 'format'='{format}') {tail}",
         path.display()
     )
 }
@@ -174,7 +179,16 @@ async fn insert_select_from_files_reads_csv_and_parquet_in_one_commit() {
     exec(&session, "CREATE DATABASE FilesDb").await;
     exec(&session, "USE FilesDb").await;
 
-    let scanned = rows(&session, &files_sql(&csv_via_dotdot, "csv", "ORDER BY id")).await;
+    let scanned = rows(
+        &session,
+        &files_sql(
+            &csv_via_dotdot,
+            "csv",
+            "column_1, column_2",
+            "ORDER BY column_1",
+        ),
+    )
+    .await;
     assert_eq!(ints(&scanned, 0), vec![1, 2]);
     assert_eq!(texts(&scanned, 1), vec!["alpha", "beta"]);
     assert_eq!(engine.insert_publish_count.load(Ordering::SeqCst), 0);
@@ -185,7 +199,10 @@ async fn insert_select_from_files_reads_csv_and_parquet_in_one_commit() {
     )
     .await;
     let before = version(&engine, "T").await;
-    let inserted = format!("INSERT INTO T {}", files_sql(&csv_via_dotdot, "csv", ""));
+    let inserted = format!(
+        "INSERT INTO T {}",
+        files_sql(&csv_via_dotdot, "csv", "column_1, column_2", "")
+    );
     assert_eq!(affected(&session, &inserted).await, 2);
     assert_eq!(engine.insert_publish_count.load(Ordering::SeqCst), 1);
     assert_eq!(version(&engine, "T").await, before + 1);
@@ -201,7 +218,10 @@ async fn insert_select_from_files_reads_csv_and_parquet_in_one_commit() {
     .await;
     let before = version(&engine, "P").await;
     let publishes = engine.insert_publish_count.load(Ordering::SeqCst);
-    let inserted = format!("INSERT INTO P {}", files_sql(&parquet, "PARQUET", ""));
+    let inserted = format!(
+        "INSERT INTO P {}",
+        files_sql(&parquet, "PARQUET", "id, note", "")
+    );
     assert_eq!(affected(&session, &inserted).await, 2);
     assert_eq!(
         engine.insert_publish_count.load(Ordering::SeqCst),
@@ -212,6 +232,56 @@ async fn insert_select_from_files_reads_csv_and_parquet_in_one_commit() {
     let stored = rows(&session, "SELECT id, note FROM P ORDER BY id").await;
     assert_eq!(ints(&stored, 0), vec![7, 8]);
     assert_eq!(texts(&stored, 1), vec!["p", "q"]);
+}
+
+#[tokio::test]
+async fn csv_names_with_glob_characters_read_only_that_file() {
+    let root = TempDir::new();
+    let allowed = root.0.join("allowed");
+    fs::create_dir_all(&allowed).unwrap();
+    let star = allowed.join("only*.csv");
+    let star_sibling = allowed.join("only-extra.csv");
+    let question = allowed.join("a?.csv");
+    let question_sibling = allowed.join("ab.csv");
+    let bracket = allowed.join("a[b].csv");
+    let bracket_sibling = allowed.join("ac.csv");
+    write_text(&star, "1\tstar\n");
+    write_text(&star_sibling, "2\tstar-sibling\n");
+    write_text(&question, "3\tquestion\n");
+    write_text(&question_sibling, "4\tquestion-sibling\n");
+    write_text(&bracket, "5\tbracket\n");
+    write_text(&bracket_sibling, "6\tbracket-sibling\n");
+    // The SQL text of these links has no glob character. Canonicalizing them
+    // lands on a file whose name contains `*`, `?`, or `[`.
+    let link_star = allowed.join("safe-star.csv");
+    let link_question = allowed.join("safe-question.csv");
+    let link_bracket = allowed.join("safe-bracket.csv");
+    std::os::unix::fs::symlink(&star, &link_star).unwrap();
+    std::os::unix::fs::symlink(&question, &link_question).unwrap();
+    std::os::unix::fs::symlink(&bracket, &link_bracket).unwrap();
+
+    let engine = engine_allowing(std::slice::from_ref(&allowed));
+    let session = engine.open_embedded_session();
+    exec(&session, "CREATE DATABASE FilesDb").await;
+    exec(&session, "USE FilesDb").await;
+
+    for (path, id, note) in [
+        (&link_star, 1, "star"),
+        (&link_question, 3, "question"),
+        (&link_bracket, 5, "bracket"),
+    ] {
+        let batch = rows(&session, &files_sql(path, "csv", "column_1, column_2", "")).await;
+        assert_eq!(ints(&batch, 0), vec![id], "{}", path.display());
+        assert_eq!(texts(&batch, 1), vec![note], "{}", path.display());
+        assert_eq!(batch.num_rows(), 1, "{}", path.display());
+    }
+
+    let err = expect_err(
+        session
+            .execute_sql(&files_sql(&star, "csv", "column_1, column_2", ""))
+            .await,
+    );
+    assert_eq!(err.message(), msg::GLOB);
 }
 
 #[tokio::test]
@@ -261,7 +331,10 @@ async fn files_rejects_paths_outside_the_whitelist() {
         ),
     ];
     for (path, message, kind) in cases {
-        let sql = format!("INSERT INTO T {}", files_sql(&path, "csv", ""));
+        let sql = format!(
+            "INSERT INTO T {}",
+            files_sql(&path, "csv", "column_1, column_2", "")
+        );
         let err = expect_err(session.execute_sql(&sql).await);
         assert_eq!(err.kind(), &kind, "{sql}: {err}");
         assert_eq!(err.message(), message, "{sql}");
@@ -276,7 +349,10 @@ async fn files_rejects_paths_outside_the_whitelist() {
 
     let err = expect_err(
         session
-            .execute_sql(&format!("INSERT INTO T {}", files_sql(&allowed, "csv", "")))
+            .execute_sql(&format!(
+                "INSERT INTO T {}",
+                files_sql(&allowed, "csv", "column_1, column_2", "")
+            ))
             .await,
     );
     assert_eq!(err.message(), msg::NOT_A_FILE);
@@ -323,4 +399,64 @@ async fn empty_whitelist_and_unique_key_do_not_append() {
         );
         assert_eq!(engine.insert_publish_count.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn csv_default_is_tab_and_keeps_the_first_row() {
+    let root = TempDir::new();
+    let allowed = root.0.join("allowed");
+    fs::create_dir_all(&allowed).unwrap();
+    let tabs = allowed.join("tabs.csv");
+    let commas = allowed.join("commas.csv");
+    write_text(&tabs, "9\tfirst\n1\talpha\n");
+    write_text(&commas, "8,comma\n");
+
+    let engine = engine_allowing(std::slice::from_ref(&allowed));
+    let session = engine.open_embedded_session();
+    exec(&session, "CREATE DATABASE FilesDb").await;
+    exec(&session, "USE FilesDb").await;
+
+    let batch = rows(
+        &session,
+        &format!(
+            "SELECT column_1, column_2 FROM FILES('path'='{}', 'format'='csv') ORDER BY column_1",
+            tabs.display()
+        ),
+    )
+    .await;
+    assert_eq!(ints(&batch, 0), vec![1, 9]);
+    assert_eq!(texts(&batch, 1), vec!["alpha", "first"]);
+
+    for separator in [",", "\\x2c"] {
+        let batch = rows(
+            &session,
+            &format!(
+                "SELECT column_1, column_2 FROM FILES('path'='{}', 'format'='csv', 'column_separator'='{separator}')",
+                commas.display()
+            ),
+        )
+        .await;
+        assert_eq!(ints(&batch, 0), vec![8], "{separator}");
+        assert_eq!(texts(&batch, 1), vec!["comma"], "{separator}");
+    }
+
+    let err = expect_err(
+        session
+            .execute_sql(
+                "SELECT * FROM FILES('path'='/tmp/a.csv', 'format'='csv', 'column_separator'='ab')",
+            )
+            .await,
+    );
+    assert_eq!(err.kind(), &ErrorKind::InvalidArgument);
+    assert_eq!(err.message(), msg::COLUMN_SEPARATOR_ONE_BYTE);
+
+    let err = expect_err(
+        session
+            .execute_sql(
+                "SELECT * FROM FILES('path'='/tmp/a.csv', 'format'='csv', 'skip_header'='1')",
+            )
+            .await,
+    );
+    assert_eq!(err.kind(), &ErrorKind::Unsupported);
+    assert_eq!(err.message(), msg::unsupported_argument("skip_header"));
 }

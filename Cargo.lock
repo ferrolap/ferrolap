@@ -1634,6 +1634,7 @@ dependencies = [
  "datafusion",
  "ferrolap-catalog",
  "ferrolap-common",
+ "ferrolap-load",
  "ferrolap-sql",
  "ferrolap-storage-api",
  "ferrolap-types",

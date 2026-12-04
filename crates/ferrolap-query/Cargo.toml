@@ -14,6 +14,7 @@ datafusion = { workspace = true }
 parquet = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
+ferrolap-load = { workspace = true }
 ferrolap-sql = { workspace = true }
 ferrolap-storage-api = { workspace = true }
 ferrolap-types = { workspace = true }

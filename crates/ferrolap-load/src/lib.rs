@@ -9,6 +9,7 @@
 
 use arrow::datatypes::SchemaRef;
 use ferrolap_catalog::TableMeta;
+use ferrolap_common::files_messages::COLUMN_SEPARATOR_ONE_BYTE;
 use ferrolap_common::{Error, Result};
 use ferrolap_sql::{Ident, IdentifierPolicy, MySqlPolicy};
 use ferrolap_storage_api::ensure_phase0_write;
@@ -40,6 +41,31 @@ pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
     Err(Error::unsupported(
         "Stream Load execution is not implemented in the phase-0 scaffold",
     ))
+}
+
+/// Decode a CSV `column_separator`.
+///
+/// A one-byte string is that byte. `\t` is a tab. `\xNN` is one byte written
+/// as two hex digits. Anything else, including a multi-byte result, is an
+/// error. Stream Load does not parse this header yet; `FILES()` calls this
+/// helper so the two paths share one decoder.
+pub fn parse_column_separator(raw: &str) -> Result<u8> {
+    let byte = if let Some(hex) = raw.strip_prefix("\\x") {
+        if hex.len() == 2 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            u8::from_str_radix(hex, 16).ok()
+        } else {
+            None
+        }
+    } else if raw == "\\t" {
+        Some(b'\t')
+    } else {
+        let mut bytes = raw.bytes();
+        match (bytes.next(), bytes.next()) {
+            (Some(byte), None) => Some(byte),
+            _ => None,
+        }
+    };
+    byte.ok_or_else(|| Error::invalid_argument(COLUMN_SEPARATOR_ONE_BYTE))
 }
 
 /// Return the unsupported error for two-phase preparation.
@@ -107,5 +133,25 @@ mod tests {
             check_loaded_varchar("é", 1),
             VarcharCheck::Ok { chars: 1, .. }
         ));
+    }
+
+    #[test]
+    fn column_separator_is_one_byte_with_tab_and_hex_escapes() {
+        assert_eq!(parse_column_separator(",").unwrap(), b',');
+        assert_eq!(parse_column_separator("|").unwrap(), b'|');
+        assert_eq!(parse_column_separator("\\t").unwrap(), b'\t');
+        assert_eq!(parse_column_separator("\t").unwrap(), b'\t');
+        assert_eq!(parse_column_separator("\\x2c").unwrap(), b',');
+        assert_eq!(parse_column_separator("\\x2C").unwrap(), b',');
+        assert_eq!(parse_column_separator("\\x09").unwrap(), b'\t');
+        for raw in ["", "ab", ",,", "\\x2", "\\xzz", "\\n", "，"] {
+            let err = parse_column_separator(raw).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{raw:?}");
+            assert_eq!(
+                err.message(),
+                ferrolap_common::files_messages::COLUMN_SEPARATOR_ONE_BYTE,
+                "{raw:?}"
+            );
+        }
     }
 }

@@ -46,6 +46,9 @@ pub const ORDINALITY: &str = "FILES() does not support WITH ORDINALITY";
 /// A `SETTINGS` clause is not accepted on `FILES()`.
 pub const SETTINGS: &str = "FILES() does not support SETTINGS";
 
+/// `column_separator` did not decode to one byte.
+pub const COLUMN_SEPARATOR_ONE_BYTE: &str = "FILES() column_separator must be exactly one byte";
+
 /// A `storage.files_allowed_dirs` entry is empty, a URL, or a glob.
 pub const CONFIG_DIRS: &str = "storage.files_allowed_dirs entries must be local directories";
 
