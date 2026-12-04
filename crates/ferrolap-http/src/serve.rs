@@ -23,8 +23,19 @@ pub struct ServingHttp {
 
 impl ServingHttp {
     /// 绑定 `addr` 并开始接受连接。`mysql_enabled` 决定就绪是否还要等 9030。
-    pub fn bind(addr: SocketAddr, mysql_enabled: bool, ops: Arc<OpsMetrics>) -> Result<Self> {
-        let state = AppState::starting(mysql_enabled, ops);
+    pub fn bind(
+        addr: SocketAddr,
+        mysql_enabled: bool,
+        ops: Arc<OpsMetrics>,
+        limits: crate::HttpLimits,
+    ) -> Result<Self> {
+        Self::serve(
+            addr,
+            AppState::assemble(mysql_enabled, ops, limits, None, None),
+        )
+    }
+
+    pub(crate) fn serve(addr: SocketAddr, state: AppState) -> Result<Self> {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let app_state = state.clone();
@@ -170,7 +181,13 @@ mod tests {
     #[test]
     fn health_is_starting_before_metastore_and_ready_after_mysql() {
         let ops = Arc::new(OpsMetrics::new());
-        let http = ServingHttp::bind(SocketAddr::from(([127, 0, 0, 1], 0)), true, ops).unwrap();
+        let http = ServingHttp::bind(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            true,
+            ops,
+            crate::HttpLimits::default(),
+        )
+        .unwrap();
         let (status, body) = get(http.local_addr(), "/api/health");
         assert_eq!(status, 503, "{body}");
         assert!(body.contains("application/json"), "{body}");
@@ -229,6 +246,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             false,
             Arc::clone(&ops),
+            crate::HttpLimits::default(),
         )
         .unwrap();
         http.readiness().set_metastore_open();
