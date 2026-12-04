@@ -310,9 +310,10 @@ pub trait TxnManager: Send + Sync {
     /// [`Self::commit_extras`] is unchanged and keeps the bytes stored at begin.
     /// The result is still one commit batch for `Committer::commit`.
     ///
-    /// Panics if `commit_extras` did not emit a put of this transaction.
-    /// The supplied `ext` is never dropped.
-    fn commit_extras_with_ext(&self, handle: &TxnHandle, ext: Bytes) -> CommitExtras {
+    /// Returns [`ferrolap_common::ErrorKind::Internal`] when `commit_extras` did
+    /// not emit a put of this transaction. That is an implementation fault, not
+    /// a bad caller argument. The supplied `ext` is never dropped.
+    fn commit_extras_with_ext(&self, handle: &TxnHandle, ext: Bytes) -> Result<CommitExtras> {
         replace_committed_ext(self.commit_extras(handle), handle.txn(), &ext)
     }
 
@@ -420,7 +421,7 @@ pub trait TxnManager: Send + Sync {
 }
 
 /// Replaces `ext` on the VISIBLE transaction put inside one [`CommitExtras`].
-fn replace_committed_ext(mut extras: CommitExtras, txn: TxnId, ext: &[u8]) -> CommitExtras {
+fn replace_committed_ext(mut extras: CommitExtras, txn: TxnId, ext: &[u8]) -> Result<CommitExtras> {
     let key = crate::txn_keys::txn_key(txn);
     for write in &mut extras.writes {
         if let MetaWrite::Put {
@@ -435,10 +436,12 @@ fn replace_committed_ext(mut extras: CommitExtras, txn: TxnId, ext: &[u8]) -> Co
             *value = crate::record::encode_txn_record(&record)
                 .expect("replaced transaction ext encodes")
                 .into();
-            return extras;
+            return Ok(extras);
         }
     }
-    panic!("commit_extras_with_ext: commit extras have no transaction put; refusing to drop ext")
+    Err(Error::internal(
+        "commit_extras_with_ext: commit extras have no transaction put; refusing to drop ext",
+    ))
 }
 
 /// Phase-0 scaffold manager with unsupported transaction lifecycle operations.
@@ -740,18 +743,12 @@ mod tests {
         let err = manager.get(TxnId(1)).await.unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
         let handle = TxnHandle::new(TxnId(1), DbId(1), None, 1_000, Bytes::new()).unwrap();
-        let missing_put = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            manager.commit_extras_with_ext(&handle, Bytes::from_static(b"{}"));
-        }));
-        let message = missing_put.expect_err("missing transaction put must panic");
-        assert!(
-            message
-                .downcast_ref::<String>()
-                .is_some_and(|text| text.contains("refusing to drop ext"))
-                || message
-                    .downcast_ref::<&str>()
-                    .is_some_and(|text| text.contains("refusing to drop ext"))
-        );
+        let err = manager
+            .commit_extras_with_ext(&handle, Bytes::from_static(b"{}"))
+            .unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Internal);
+        assert!(err.message().contains("refusing to drop ext"));
+        assert!(!err.retryable());
         let err = manager
             .abort_with_ext(
                 handle,
