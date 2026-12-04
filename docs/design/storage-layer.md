@@ -1,7 +1,7 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.24（架构师已确认），回写 M4-04 S3 后端方案（自研最小 S3 客户端）、`commit_max_retries` 接入与 MetaStore 边界故障注入；r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
-> **日期**：2026-12-01
+> **状态**：草案 r3.25（架构师已确认），回写 size-tiered 数据 Compaction 选择规则裁定（第 0 档、优先顺序、按 schema_version 分组、参数合法范围）；r3.24 的 S3 后端方案、r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
+> **日期**：2026-12-04
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
 >
@@ -36,6 +36,14 @@
 ---
 
 ## 0. 修订说明
+
+### r3.24 → r3.25（2026-12-04，size-tiered 选择规则裁定）
+
+- §6.5 (a)：补全分层公式：`[0, base)` 为第 0 档；第 i 档（i≥1）为 `[base × fanout^(i-1), base × fanout^i)`；已达 `target_file_size` 的文件仍不参与。`base = 0` 或 `tier_fanout < 2` 时不分档。
+- §6.5 (a) 选择规则：按 `(bucket, tier, schema_version)` 分组，只在同一版本内取最旧一组；多个分组同时达标时先较低档，再较小 `bucket_id`，每次只选一组。不新增配置键，不做可调优先级。调度在提交后重新选择，或跳过进行中的 `(bucket, tier)`，以便各桶都有机会。
+- §6.5 (a) 提交规则：一次替换所触及的 Manifest 必须 `schema_version` 相同，新 Manifest 沿用该版本。选择阶段已按版本分组；计划阶段的一致性检查作为不变量保留。本条只约束数据 Compaction；Manifest 合并应对齐同一原则（选择时按版本分组，而不是拼接时才 Internal），实现另述。
+- §6.5「参数」：写明现有键合法范围（`tier_fanout ≥ 2`，`min_merge_count ≥ 2`，`max_merge_count ≥ min_merge_count`，`tier_base_size > 0`，`target_file_size > 0`）。`target_file_size` 与 `tier_base_size` 的相对大小不做硬性拒绝。默认值不变。不新增配置键；启动配置校验由后续调度 / 接入片接入。
+- 不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。本文不更新 `docs/test/m4-acceptance.md`。
 
 ### r3.23 → r3.24（2026-12-01，M4-04 S3 后端方案定案）
 
@@ -1088,9 +1096,10 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 
 **(a) 数据 Compaction（size-tiered）**
 
-- 按 bucket 独立进行。在当前 Snapshot 中取 `bucket_id = b` 的所有数据文件，按文件大小分层：第 i 层为 `[base × fanout^i, base × fanout^(i+1))`（初始值 `base = 16MB`、`fanout = 4`，待验证）。
-- 某层文件数 ≥ `min_merge_count`（初始值 4）时，选该层最老的一组（最多 `max_merge_count` 个，初始值 16；大小已达 `target_file_size` 的文件不参与合并，因此单次合并输入不超过 `max_merge_count × target_file_size` = 4GB，不再单设 `max_compaction_bytes`，与 v3 §7.3 一致）按排序键归并（Duplicate 只需归并排序；阶段 2 经 `MergePolicy` 应用删除向量/聚合），写出新的数据文件，单文件目标大小 `target_file_size`（初始值 256MB）。
-- 提交：受影响的旧 Manifest（含有被合并文件的那些）整体从 Snapshot 中移除；写一个新 Manifest，内容 = 这些旧 Manifest 中未被合并的文件条目 + 新文件条目。Manifest 不可变，所以“从 Manifest 里删掉几个文件”就是“写一个新 Manifest 替换它”。
+- 按 bucket 独立进行。在当前 Snapshot 中取数据文件，按文件大小分层（初始值 `base = 16MB`、`fanout = 4`，待验证）：`[0, base)` 为第 0 档；第 i 档（i≥1）为 `[base × fanout^(i-1), base × fanout^i)`。已达 `target_file_size` 的文件不参与。`base = 0` 或 `tier_fanout < 2` 时不分档（见「参数」）。
+- 选择按 `(bucket, tier, schema_version)` 分组，只在同一版本内比较。某一组文件数 ≥ `min_merge_count`（初始值 4）时，按 `created_ms`、其次路径取该组最旧的一组（最多 `max_merge_count` 个，初始值 16；因此单次合并输入不超过 `max_merge_count × target_file_size` = 4GB，不再单设 `max_compaction_bytes`，与 v3 §7.3 一致）。多个 bucket / 档同时达标时，先较低档，再较小 `bucket_id`；每次只选一组，不新增配置键，也不做可调优先级。调度在提交后重新选择，或跳过进行中的 `(bucket, tier)`，以便各桶都有机会（选择本身是纯函数，调度器另述）。
+- 选中后按排序键归并（Duplicate 只需归并排序；阶段 2 经 `MergePolicy` 应用删除向量/聚合），写出新的数据文件，单文件目标大小 `target_file_size`（初始值 256MB）。
+- 提交：一次替换所触及的 Manifest 必须 `schema_version` 相同，新 Manifest 沿用该版本。受影响的旧 Manifest（含有被合并文件的那些）整体从 Snapshot 中移除；写一个新 Manifest，内容 = 这些旧 Manifest 中未被合并的文件条目 + 新文件条目。Manifest 不可变，所以“从 Manifest 里删掉几个文件”就是“写一个新 Manifest 替换它”。选择阶段已按版本分组；计划阶段仍校验该不变量，被破坏时返回 Internal。本条只约束数据 Compaction；Manifest 合并应对齐同一原则（选择时按版本分组，而不是拼接时才 Internal），实现另述。
 - 冲突：提交时被替换的 Manifest 若已不在最新 Snapshot 中（例如被 TRUNCATE），放弃本次结果，产物交给 GC。
 - 版本连续性：列存 Duplicate 不要求合并“版本连续”的文件。阶段 1 行存 Compaction 按主键归并并丢掉过期版本 / 墓碑（§6.7），不是按列存 DelVector 做。若阶段 2 列存也要按 `added_in_version` 连续区间选择，选择器接口已带该字段。
 
@@ -1099,7 +1108,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 - 每次 INSERT 增加一个 Manifest，Snapshot 中的 Manifest 列表随提交次数线性增长。当前 Snapshot 的 Manifest 数超过 `max_manifests`（初始值 64）时，把其中较小的若干个 Manifest 合并成一个（只改写元数据，不读写数据文件）。合并不得跨 `ManifestKind`：`ColumnSegment`、`RowSegment`、`PkIndex` 各自合并。
 - Manifest 合并默认开启（N1，v3 已写入），与数据 Compaction 开关独立。
 
-**参数**（`[storage.compaction]`，初始值待基准验证）：`enabled = false`、`manifest_merge = true`、`max_manifests = 64`、`target_file_size = "256MB"`、`tier_base_size = "16MB"`、`tier_fanout = 4`、`min_merge_count = 4` 与 v3 §7.3 完全一致；r3 只建议 v3 补一项 `max_merge_count = 16`（§12）。
+**参数**（`[storage.compaction]`，初始值待基准验证）：`enabled = false`、`manifest_merge = true`、`max_manifests = 64`、`target_file_size = "256MB"`、`tier_base_size = "16MB"`、`tier_fanout = 4`、`min_merge_count = 4` 与 v3 §7.3 完全一致；r3 只建议 v3 补一项 `max_merge_count = 16`（§12）。合法范围（不新增配置键）：`tier_fanout ≥ 2`，`min_merge_count ≥ 2`，`max_merge_count ≥ min_merge_count`，`tier_base_size > 0`，`target_file_size > 0`。`target_file_size` 与 `tier_base_size` 的相对大小不做硬性拒绝。默认值不变。选择纯函数对非法值返回「不选」，作为防御；启动配置校验（`Config::validate()`）由后续调度 / 接入片接入。
 
 **参考**：思路是 size-tiered 后台合并；Iceberg 也区分“重写数据文件”和“重写 Manifest”两类维护操作。本文在快照模型下不用 base/cumulative 两级 Compaction，而用更简单的分层规则。
 

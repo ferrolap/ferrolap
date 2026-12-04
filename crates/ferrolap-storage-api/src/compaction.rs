@@ -1,8 +1,9 @@
 //! 数据 Compaction 的 size-tiered 选择（存储设计 §6.5 (a)）。
 //!
-//! 当某一 bucket 的某一层文件数不少于 `min_merge_count` 时，选出该层最老
-//! 的一组（至多 `max_merge_count` 个）。大小已达 `target_file_size` 的文件
-//! 不参与。提交由调用方以 [`CommitOp::Replace`](crate::CommitOp::Replace) 发出。
+//! 当某一 `(bucket, tier, schema_version)` 分组的文件数不少于 `min_merge_count`
+//! 时，选出该组最老的一组（至多 `max_merge_count` 个）。大小已达
+//! `target_file_size` 的文件不参与。提交由调用方以
+//! [`CommitOp::Replace`](crate::CommitOp::Replace) 发出。
 //!
 //! 本模块只有纯函数：不启动任何任务，不读写对象存储，也不改变运行时行为。
 
@@ -27,28 +28,37 @@ pub struct CompactionParams {
     pub max_merge_count: u32,
 }
 
-/// 一次合并所选的同一 bucket、同一层文件（按从旧到新排列）。
+/// 带所属 Manifest `schema_version` 的候选数据文件。
+///
+/// 选择按 `(bucket, tier, schema_version)` 分组。不给 [`DataFileEntry`] 加字段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionCandidate {
+    /// 该文件所在 Manifest 的 schema 版本。
+    pub schema_version: u32,
+    /// 数据文件条目。
+    pub file: DataFileEntry,
+}
+
+/// 一次合并所选的同一 bucket、同一档、同一 schema 版本的文件（按从旧到新排列）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactionGroup {
     /// 被合并文件所属的 bucket。
     pub bucket_id: u32,
-    /// 所在层号（见 [`size_tier`]）。
+    /// 所在档号（见 [`size_tier`]）。
     pub tier: u32,
+    /// 所选文件所属 Manifest 的 schema 版本。
+    pub schema_version: u32,
     /// 按从旧到新排列的输入文件，数量不超过 `max_merge_count`。
     pub files: Vec<DataFileEntry>,
 }
 
-/// 为文件分配层号。已达 `target_file_size` 的文件返回 `None`。
+/// 为文件分配档号。已达 `target_file_size` 的文件返回 `None`。
 ///
-/// §6.5 (a) 写明第 i 层为 `[base × fanout^i, base × fanout^(i+1))`，未规定
-/// 小于 `base` 的文件如何分层。本函数把 `[0, base)` 作为第 0 层，其后各层
-/// 按该公式后移一层（文档中的 i=0 对应本函数的第 1 层），使单行写入产生的
-/// 小文件也具备合并资格；能否满足开启后不触发 `max_files_per_table` 的验收，
-/// 还取决于后续调度与归并写入。该口径待设计确认。
-///
-/// `tier_fanout < 2` 时公式各层为空区间，本函数一律返回 `None`（不选任何文件）。
+/// 分层规则（存储设计 §6.5 (a)）：`[0, base)` 为第 0 档；第 i 档（i≥1）为
+/// `[base × fanout^(i-1), base × fanout^i)`。`tier_base_size = 0`、
+/// `tier_fanout < 2` 或 `target_file_size = 0` 时不分档，返回 `None`。
 pub fn size_tier(file_size: u64, params: &CompactionParams) -> Option<u32> {
-    if params.tier_base_size == 0 || params.tier_fanout < 2 {
+    if params.tier_base_size == 0 || params.tier_fanout < 2 || params.target_file_size == 0 {
         return None;
     }
     if file_size >= params.target_file_size {
@@ -72,54 +82,81 @@ pub fn size_tier(file_size: u64, params: &CompactionParams) -> Option<u32> {
     }
 }
 
+fn params_are_selectable(params: &CompactionParams) -> bool {
+    params.tier_base_size > 0
+        && params.tier_fanout >= 2
+        && params.target_file_size > 0
+        && params.min_merge_count >= 2
+        && params.max_merge_count >= params.min_merge_count
+}
+
 /// 在当前 Snapshot 的列存数据文件中选出下一组应合并的文件。
 ///
-/// 按 bucket 独立进行。多个 bucket 或层同时满足阈值时，先较小的
-/// `bucket_id`，再较矮的层。一层内按 `created_ms`、其次路径取最老的一组。
+/// 按 `(bucket, tier, schema_version)` 分组，只在同一版本内取最旧一组。
+/// 多个分组同时达标时，先较低档，再较小的 `bucket_id`；同一档、同一 bucket
+/// 下多个版本同时达标时，按较小的 `schema_version` 取（确定性次序）。
+/// 一组内按 `created_ms`、其次路径取最老的一组。每次只选一组。
+/// 参数不在合法范围内时返回 `None`（防御；启动校验由后续片接入）。
 pub fn select_compaction_group(
-    files: &[DataFileEntry],
+    files: &[CompactionCandidate],
     params: &CompactionParams,
 ) -> Option<CompactionGroup> {
-    if params.min_merge_count < 2 || params.max_merge_count < params.min_merge_count {
+    if !params_are_selectable(params) {
         return None;
     }
-    let mut grouped: BTreeMap<(u32, u32), Vec<&DataFileEntry>> = BTreeMap::new();
-    for file in files {
-        let Some(tier) = size_tier(file.file_size, params) else {
+    let mut grouped: BTreeMap<(u32, u32, u32), Vec<&CompactionCandidate>> = BTreeMap::new();
+    for candidate in files {
+        let Some(tier) = size_tier(candidate.file.file_size, params) else {
             continue;
         };
         grouped
-            .entry((file.bucket_id, tier))
+            .entry((tier, candidate.file.bucket_id, candidate.schema_version))
             .or_default()
-            .push(file);
+            .push(candidate);
     }
-    for ((bucket_id, tier), mut members) in grouped {
+    for ((tier, bucket_id, schema_version), mut members) in grouped {
         if u32::try_from(members.len()).unwrap_or(u32::MAX) < params.min_merge_count {
             continue;
         }
         members.sort_by(|left, right| {
-            left.created_ms
-                .cmp(&right.created_ms)
-                .then(left.path.cmp(&right.path))
+            left.file
+                .created_ms
+                .cmp(&right.file.created_ms)
+                .then(left.file.path.cmp(&right.file.path))
         });
         let take = members.len().min(params.max_merge_count as usize);
-        let files = members.into_iter().take(take).cloned().collect();
+        let files = members
+            .into_iter()
+            .take(take)
+            .map(|candidate| candidate.file.clone())
+            .collect();
         return Some(CompactionGroup {
             bucket_id,
             tier,
+            schema_version,
             files,
         });
     }
     None
 }
 
-/// 从已解析 Snapshot 中收集 `ColumnSegment` 数据文件。
-pub fn columnar_data_files(resolved: &ResolvedSnapshot) -> Vec<DataFileEntry> {
+/// 从已解析 Snapshot 中收集 `ColumnSegment` 数据文件，并带上所属 Manifest 的
+/// `schema_version`。
+pub fn columnar_data_files(resolved: &ResolvedSnapshot) -> Vec<CompactionCandidate> {
     resolved
         .manifests
         .iter()
         .filter(|manifest| manifest.kind == ManifestKind::ColumnSegment)
-        .flat_map(|manifest| manifest.files.iter().cloned())
+        .flat_map(|manifest| {
+            manifest
+                .files
+                .iter()
+                .cloned()
+                .map(|file| CompactionCandidate {
+                    schema_version: manifest.schema_version,
+                    file,
+                })
+        })
         .collect()
 }
 
@@ -224,7 +261,7 @@ mod tests {
         }
     }
 
-    fn file(path: &str, bucket: u32, size: u64, created_ms: i64) -> DataFileEntry {
+    fn entry(path: &str, bucket: u32, size: u64, created_ms: i64) -> DataFileEntry {
         DataFileEntry {
             path: path.to_owned(),
             format: SegmentFormatId::MemIpc,
@@ -238,6 +275,23 @@ mod tests {
             columns: Vec::new(),
             sort_key: vec![ColumnId(1)],
             deletion_vector: None,
+        }
+    }
+
+    fn cand(path: &str, bucket: u32, size: u64, created_ms: i64) -> CompactionCandidate {
+        cand_v(path, bucket, size, created_ms, 1)
+    }
+
+    fn cand_v(
+        path: &str,
+        bucket: u32,
+        size: u64,
+        created_ms: i64,
+        schema_version: u32,
+    ) -> CompactionCandidate {
+        CompactionCandidate {
+            schema_version,
+            file: entry(path, bucket, size, created_ms),
         }
     }
 
@@ -257,7 +311,7 @@ mod tests {
     #[test]
     fn no_group_until_min_merge_count() {
         let p = params();
-        let files: Vec<_> = (0..3).map(|i| file(&format!("f{i}"), 0, 100, i)).collect();
+        let files: Vec<_> = (0..3).map(|i| cand(&format!("f{i}"), 0, 100, i)).collect();
         assert!(select_compaction_group(&files, &p).is_none());
     }
 
@@ -266,51 +320,101 @@ mod tests {
         let mut p = params();
         p.max_merge_count = 4;
         let files = vec![
-            file("newer", 0, 100, 50),
-            file("old-a", 0, 100, 10),
-            file("old-c", 0, 100, 30),
-            file("old-b", 0, 100, 20),
-            file("oldest", 0, 100, 5),
-            file("target", 0, p.target_file_size, 1),
+            cand("newer", 0, 100, 50),
+            cand("old-a", 0, 100, 10),
+            cand("old-c", 0, 100, 30),
+            cand("old-b", 0, 100, 20),
+            cand("oldest", 0, 100, 5),
+            cand("target", 0, p.target_file_size, 1),
         ];
         let group = select_compaction_group(&files, &p).unwrap();
         assert_eq!(group.bucket_id, 0);
         assert_eq!(group.tier, 0);
+        assert_eq!(group.schema_version, 1);
         let paths: Vec<_> = group.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["oldest", "old-a", "old-b", "old-c"]);
     }
 
     #[test]
-    fn buckets_are_independent_and_smaller_bucket_wins() {
+    fn equal_created_ms_breaks_ties_by_path() {
+        let p = params();
+        let files = vec![
+            cand("c", 0, 100, 10),
+            cand("a", 0, 100, 10),
+            cand("d", 0, 100, 10),
+            cand("b", 0, 100, 10),
+        ];
+        let group = select_compaction_group(&files, &p).unwrap();
+        let paths: Vec<_> = group.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn same_tier_prefers_smaller_bucket() {
         let p = params();
         let mut files = Vec::new();
         for i in 0..4 {
-            files.push(file(&format!("b1-{i}"), 1, 100, i));
+            files.push(cand(&format!("b1-{i}"), 1, 100, i));
         }
         for i in 0..4 {
-            files.push(file(&format!("b0-{i}"), 0, 100, 100 + i));
+            files.push(cand(&format!("b0-{i}"), 0, 100, 100 + i));
+        }
+        let group = select_compaction_group(&files, &p).unwrap();
+        assert_eq!(group.tier, 0);
+        assert_eq!(group.bucket_id, 0);
+        assert!(group.files.iter().all(|f| f.bucket_id == 0));
+    }
+
+    #[test]
+    fn lower_tier_wins_over_smaller_bucket() {
+        let p = params();
+        let mut files = Vec::new();
+        // bucket 0 只有较高档达标，bucket 1 有较低档达标：先较低档。
+        for i in 0..4 {
+            files.push(cand(&format!("high-{i}"), 0, p.tier_base_size, i));
+        }
+        for i in 0..4 {
+            files.push(cand(&format!("low-{i}"), 1, 100, 100 + i));
+        }
+        let group = select_compaction_group(&files, &p).unwrap();
+        assert_eq!(group.tier, 0);
+        assert_eq!(group.bucket_id, 1);
+        assert!(group.files.iter().all(|f| f.bucket_id == 1));
+    }
+
+    #[test]
+    fn same_bucket_prefers_lower_tier() {
+        let p = params();
+        let mut files = Vec::new();
+        for i in 0..4 {
+            files.push(cand(&format!("t1-{i}"), 0, p.tier_base_size, i));
+        }
+        for i in 0..4 {
+            files.push(cand(&format!("t0-{i}"), 0, 100, 100 + i));
         }
         let group = select_compaction_group(&files, &p).unwrap();
         assert_eq!(group.bucket_id, 0);
-        assert!(group.files.iter().all(|f| f.bucket_id == 0));
+        assert_eq!(group.tier, 0);
+        assert!(group.files.iter().all(|f| f.file_size == 100));
     }
 
     #[test]
     fn at_target_files_do_not_fill_a_tier() {
         let p = params();
         let files = vec![
-            file("a", 0, p.target_file_size, 1),
-            file("b", 0, p.target_file_size, 2),
-            file("c", 0, p.target_file_size, 3),
-            file("d", 0, p.target_file_size, 4),
-            file("small", 0, 100, 5),
+            cand("a", 0, p.target_file_size, 1),
+            cand("b", 0, p.target_file_size, 2),
+            cand("c", 0, p.target_file_size, 3),
+            cand("d", 0, p.target_file_size, 4),
+            cand("small", 0, 100, 5),
         ];
         assert!(select_compaction_group(&files, &p).is_none());
     }
-    fn resolved(manifests: Vec<(&str, Vec<DataFileEntry>)>) -> ResolvedSnapshot {
+
+    fn resolved(manifests: Vec<(&str, u32, Vec<DataFileEntry>)>) -> ResolvedSnapshot {
         let refs = manifests
             .iter()
-            .map(|(path, files)| crate::ManifestRef {
+            .map(|(path, _, files)| crate::ManifestRef {
                 path: (*path).to_owned(),
                 kind: ManifestKind::ColumnSegment,
                 added_in_version: crate::Version(1),
@@ -324,11 +428,11 @@ mod tests {
             .collect();
         let decoded = manifests
             .into_iter()
-            .map(|(_, files)| crate::Manifest {
+            .map(|(_, schema_version, files)| crate::Manifest {
                 format_version: 1,
                 manifest_id: uuid::Uuid::nil(),
                 table_id: ferrolap_common::TableId(1),
-                schema_version: 1,
+                schema_version,
                 kind: ManifestKind::ColumnSegment,
                 created_by: crate::ManifestOrigin::Compaction,
                 files,
@@ -364,11 +468,11 @@ mod tests {
     #[test]
     fn replace_plan_removes_touched_manifests_and_keeps_the_rest() {
         let snapshot = resolved(vec![
-            ("m1", vec![file("a", 0, 1, 1), file("b", 0, 1, 2)]),
-            ("m2", vec![file("c", 0, 1, 3)]),
-            ("m3", vec![file("d", 0, 1, 4)]),
+            ("m1", 1, vec![entry("a", 0, 1, 1), entry("b", 0, 1, 2)]),
+            ("m2", 1, vec![entry("c", 0, 1, 3)]),
+            ("m3", 1, vec![entry("d", 0, 1, 4)]),
         ]);
-        let selected = vec![file("a", 0, 1, 1), file("c", 0, 1, 3)];
+        let selected = vec![entry("a", 0, 1, 1), entry("c", 0, 1, 3)];
         let plan = plan_compaction_replace(&snapshot, &selected).unwrap();
         assert_eq!(plan.remove, ["m1", "m2"]);
         assert_eq!(plan.schema_version, 1);
@@ -379,36 +483,74 @@ mod tests {
 
     #[test]
     fn replace_plan_rejects_missing_or_duplicate_inputs() {
-        let snapshot = resolved(vec![("m1", vec![file("a", 0, 1, 1)])]);
-        let missing = plan_compaction_replace(&snapshot, &[file("zz", 0, 1, 1)]).unwrap_err();
+        let snapshot = resolved(vec![("m1", 1, vec![entry("a", 0, 1, 1)])]);
+        let missing = plan_compaction_replace(&snapshot, &[entry("zz", 0, 1, 1)]).unwrap_err();
         assert_eq!(missing.kind(), &ferrolap_common::ErrorKind::Internal);
-        let dup = plan_compaction_replace(&snapshot, &[file("a", 0, 1, 1), file("a", 0, 1, 1)])
+        let dup = plan_compaction_replace(&snapshot, &[entry("a", 0, 1, 1), entry("a", 0, 1, 1)])
             .unwrap_err();
         assert_eq!(dup.kind(), &ferrolap_common::ErrorKind::Internal);
     }
 
     #[test]
-    fn invalid_counts_select_nothing() {
-        let mut p = params();
-        p.min_merge_count = 1;
-        let files: Vec<_> = (0..8).map(|i| file(&format!("f{i}"), 0, 100, i)).collect();
-        assert!(select_compaction_group(&files, &p).is_none());
-        let mut p = params();
-        p.max_merge_count = 2;
-        assert!(select_compaction_group(&files, &p).is_none());
-    }
-    #[test]
     fn replace_plan_rejects_duplicates_masking_a_missing_input() {
-        // 两份 Manifest 各含一次 a，缺少 b：命中总数为 2，但输入不齐全。
         let snapshot = resolved(vec![
-            ("m1", vec![file("a", 0, 1, 1)]),
-            ("m2", vec![file("a", 0, 1, 1)]),
+            ("m1", 1, vec![entry("a", 0, 1, 1)]),
+            ("m2", 1, vec![entry("a", 0, 1, 1)]),
         ]);
-        let err = plan_compaction_replace(&snapshot, &[file("a", 0, 1, 1), file("b", 0, 1, 2)])
+        let err = plan_compaction_replace(&snapshot, &[entry("a", 0, 1, 1), entry("b", 0, 1, 2)])
             .unwrap_err();
         assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Internal);
-        let err = plan_compaction_replace(&snapshot, &[file("a", 0, 1, 1)]).unwrap_err();
+        let err = plan_compaction_replace(&snapshot, &[entry("a", 0, 1, 1)]).unwrap_err();
         assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Internal);
+    }
+
+    #[test]
+    fn replace_plan_rejects_mixed_schema_versions() {
+        let snapshot = resolved(vec![
+            ("m1", 1, vec![entry("a", 0, 1, 1)]),
+            ("m2", 2, vec![entry("b", 0, 1, 2)]),
+        ]);
+        let err = plan_compaction_replace(&snapshot, &[entry("a", 0, 1, 1), entry("b", 0, 1, 2)])
+            .unwrap_err();
+        assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Internal);
+    }
+
+    #[test]
+    fn select_stays_within_one_schema_version() {
+        let p = params();
+        let mut files = Vec::new();
+        for i in 0..3 {
+            files.push(cand_v(&format!("v1-{i}"), 0, 100, i, 1));
+        }
+        for i in 0..4 {
+            files.push(cand_v(&format!("v2-{i}"), 0, 100, 10 + i, 2));
+        }
+        let group = select_compaction_group(&files, &p).unwrap();
+        assert_eq!(group.schema_version, 2);
+        assert_eq!(group.files.len(), 4);
+        assert!(group.files.iter().all(|f| f.path.starts_with("v2-")));
+
+        let snapshot = resolved(vec![
+            (
+                "m1",
+                1,
+                (0..3)
+                    .map(|i| entry(&format!("v1-{i}"), 0, 100, i))
+                    .collect(),
+            ),
+            (
+                "m2",
+                2,
+                (0..4)
+                    .map(|i| entry(&format!("v2-{i}"), 0, 100, 10 + i))
+                    .collect(),
+            ),
+        ]);
+        let selected = select_compaction_group(&columnar_data_files(&snapshot), &p).unwrap();
+        assert_eq!(selected.schema_version, 2);
+        let plan = plan_compaction_replace(&snapshot, &selected.files).unwrap();
+        assert_eq!(plan.schema_version, 2);
+        assert_eq!(plan.remove, ["m2"]);
     }
 
     #[test]
@@ -418,7 +560,7 @@ mod tests {
         assert_eq!(size_tier(100, &p), None);
         assert_eq!(size_tier(p.tier_base_size, &p), None);
         let files: Vec<_> = (0..8)
-            .map(|i| file(&format!("f{i}"), 0, p.tier_base_size + 1, i))
+            .map(|i| cand(&format!("f{i}"), 0, p.tier_base_size + 1, i))
             .collect();
         assert!(select_compaction_group(&files, &p).is_none());
         p.tier_fanout = 0;
@@ -426,16 +568,34 @@ mod tests {
     }
 
     #[test]
+    fn invalid_counts_and_zero_sizes_select_nothing() {
+        let files: Vec<_> = (0..8).map(|i| cand(&format!("f{i}"), 0, 100, i)).collect();
+        let mut p = params();
+        p.min_merge_count = 1;
+        assert!(select_compaction_group(&files, &p).is_none());
+        let mut p = params();
+        p.max_merge_count = 2;
+        assert!(select_compaction_group(&files, &p).is_none());
+        let mut p = params();
+        p.tier_base_size = 0;
+        assert_eq!(size_tier(100, &p), None);
+        assert!(select_compaction_group(&files, &p).is_none());
+        let mut p = params();
+        p.target_file_size = 0;
+        assert_eq!(size_tier(100, &p), None);
+        assert!(select_compaction_group(&files, &p).is_none());
+    }
+
+    #[test]
     fn counts_do_not_add_up_across_tiers_or_buckets() {
         let p = params();
-        // 同一 bucket 跨层各 2 个、同一层跨 bucket 各 2 个，都不足 4 个。
         let files = vec![
-            file("t0-a", 0, 100, 1),
-            file("t0-b", 0, 100, 2),
-            file("t1-a", 0, p.tier_base_size, 3),
-            file("t1-b", 0, p.tier_base_size, 4),
-            file("b1-a", 1, 100, 5),
-            file("b1-b", 1, 100, 6),
+            cand("t0-a", 0, 100, 1),
+            cand("t0-b", 0, 100, 2),
+            cand("t1-a", 0, p.tier_base_size, 3),
+            cand("t1-b", 0, p.tier_base_size, 4),
+            cand("b1-a", 1, 100, 5),
+            cand("b1-b", 1, 100, 6),
         ];
         assert!(select_compaction_group(&files, &p).is_none());
     }
