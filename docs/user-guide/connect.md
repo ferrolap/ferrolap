@@ -44,5 +44,5 @@ PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已
 | FLOAT / DOUBLE 文本显示 | 使用最短十进制表示，例如 `2.0` 输出为 `2`。 | [#50](https://github.com/ferrolap/ferrolap/pull/50) |
 | 事务语句 | 接受 `BEGIN`、`COMMIT` 和 `ROLLBACK`，每条语句独立提交，回滚后已执行的写入仍可见。 | [#53](https://github.com/ferrolap/ferrolap/pull/53) |
 | `SHOW WARNINGS` | 尚未实现。未知 `SET` 的 OK 包可报告 1 条 warning，随后执行 `SHOW WARNINGS` 返回 1235 / 42000。 | [M7 记录项 PQ-M7-01](../../tests/clients/probe_queries.md) |
-| `@@session.transaction_read_only` | 查询返回 1105。 | [#120](https://github.com/ferrolap/ferrolap/issues/120) |
+| `@@session.transaction_read_only`、`@@transaction_read_only` | 查询返回整数 0 或 1，默认 0。`SET SESSION` 只改变当前会话的值。 | [#120](https://github.com/ferrolap/ferrolap/issues/120) |
 | autocommit 状态位 | 问候包与认证 OK 包均缺少 `SERVER_STATUS_AUTOCOMMIT`（`0x0002`），会影响 PyMySQL 的默认初始化。 | [#120](https://github.com/ferrolap/ferrolap/issues/120) |

@@ -68,3 +68,31 @@ query TT
 SHOW GLOBAL VARIABLES LIKE 'autocommit'
 ----
 autocommit ON
+
+query II
+SELECT @@session.transaction_read_only, @@transaction_read_only
+----
+0 0
+
+query I
+SELECT @@global.transaction_read_only
+----
+0
+
+statement ok
+SET SESSION transaction_read_only = 1
+
+query III
+SELECT @@session.transaction_read_only, @@transaction_read_only, @@global.transaction_read_only
+----
+1 1 0
+
+query TT
+SHOW VARIABLES LIKE 'transaction_read_only'
+----
+transaction_read_only ON
+
+query TT
+SHOW GLOBAL VARIABLES LIKE 'transaction_read_only'
+----
+transaction_read_only OFF

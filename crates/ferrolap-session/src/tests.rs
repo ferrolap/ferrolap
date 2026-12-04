@@ -1720,6 +1720,78 @@ async fn system_variable_reads_and_show_like_use_mysql_scopes() {
 }
 
 #[tokio::test]
+async fn transaction_read_only_select_returns_typed_zero_or_one() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "SELECT @@session.transaction_read_only",
+        "SELECT @@transaction_read_only",
+        "SELECT @@SESSION.Transaction_Read_Only",
+        "SELECT @@global.transaction_read_only",
+    ] {
+        let result = batch(session.execute_sql(sql).await.unwrap()).await;
+        assert_eq!(
+            result.schema().field(0).data_type(),
+            &arrow::datatypes::DataType::Int64,
+            "{sql}"
+        );
+        assert_eq!(result.num_rows(), 1, "{sql}");
+        assert_eq!(integer_at(&result, 0), 0, "{sql}");
+    }
+    assert!(matches!(
+        session
+            .execute_sql("SET @@session.transaction_read_only = 1")
+            .await
+            .unwrap(),
+        QueryOutput::Affected { warnings: 0, .. }
+    ));
+    let current = batch(
+        session
+            .execute_sql(
+                "SELECT @@session.transaction_read_only, @@transaction_read_only, @@global.transaction_read_only",
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    for column in 0..3 {
+        assert_eq!(
+            current.schema().field(column).data_type(),
+            &arrow::datatypes::DataType::Int64
+        );
+    }
+    assert_eq!(integer_at(&current, 0), 1);
+    assert_eq!(integer_at(&current, 1), 1);
+    assert_eq!(integer_at(&current, 2), 0);
+    let shown = batch(
+        session
+            .execute_sql("SHOW VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 0, 0), Some("transaction_read_only"));
+    assert_eq!(text_at(&shown, 1, 0), Some("ON"));
+    let global = batch(
+        session
+            .execute_sql("SHOW GLOBAL VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&global, 1, 0), Some("OFF"));
+    let other = engine.open_embedded_session();
+    let untouched = batch(
+        other
+            .execute_sql("SELECT @@transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&untouched, 0), 0);
+}
+
+#[tokio::test]
 async fn show_variables_like_decodes_backslashes_before_matching() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();

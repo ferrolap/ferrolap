@@ -49,6 +49,7 @@ const DEFAULTS: &[(&str, DefaultValue, bool)] = &[
     ("system_time_zone", Text("UTC"), false),
     ("time_zone", Text("SYSTEM"), true),
     ("transaction_isolation", Text("REPEATABLE-READ"), true),
+    ("transaction_read_only", Switch(false), true),
     ("version_comment", Text("Ferrolap"), false),
     ("wait_timeout", Integer(28800), true),
 ];
@@ -204,5 +205,35 @@ fn set_value(expr: &Expr) -> Result<Option<String>> {
         _ => Err(Error::invalid_argument(
             "expected a system variable literal",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::variable::VarProvider;
+
+    use super::*;
+
+    #[test]
+    fn transaction_read_only_reports_an_integer_type() {
+        let variables = SystemVariables::default();
+        for parts in [
+            vec!["@@session".to_owned(), "transaction_read_only".to_owned()],
+            vec!["@@transaction_read_only".to_owned()],
+            vec!["@@SESSION".to_owned(), "Transaction_Read_Only".to_owned()],
+            vec!["@@global".to_owned(), "transaction_read_only".to_owned()],
+        ] {
+            assert_eq!(
+                variables.get_type(&parts),
+                Some(DataType::Int64),
+                "{parts:?}"
+            );
+            assert_eq!(
+                variables.get_value(parts.clone()).unwrap(),
+                ScalarValue::Int64(Some(0)),
+                "{parts:?}"
+            );
+        }
     }
 }
