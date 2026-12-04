@@ -256,7 +256,7 @@ U4、U5（DECIMAL 余项）、U6、U10 仍待实现或与 SQL / 产品对齐，�
 
 ### 2.2 crate 归属
 
-MVP §3.2 已有：`ferrolap-http`（health、metrics、Stream Load）；`ferrolap-query`（INSERT `DataSink`、`FILES()`）；`ferrolap-session`（会话、`QueryEngine`、后台任务框架）。
+MVP §3.2 已有：`ferrolap-http`（health 与 metrics 已由 `ferrolapd` 提供；Stream Load 尚未提供，本轮不注册该路由）；`ferrolap-query`（INSERT `DataSink`、`FILES()`）；`ferrolap-session`（会话、`QueryEngine`、后台任务框架）。
 
 - **【已定·项目经理 2026-11-13 决定】`ferrolap-load` 独立成 crate**：导入执行（解码、列映射与类型转换、错误行收集、统计、Stream Load / FILES / Routine Load 调度、COPY INTO 执行器）。
 - **【已定·项目经理 2026-11-13 确认】+【已定·元数据 2026-11-13】**：`TxnManager` trait、`TxnRecord` 与 txn/label 键编码放在 **`ferrolap-catalog`**，由分布式元数据工程师负责（P-13，项目经理直接确认）。`ferrolap-load` **调用**它，不拥有其定义。外部 crate 使用根级重导出，例如 `use ferrolap_catalog::{BeginTxn, TxnConflict, TxnManager};`。

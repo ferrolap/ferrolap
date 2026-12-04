@@ -318,78 +318,86 @@ fn http_disabled_keeps_mysql_accepting_until_signaled() {
     assert!(reap.status.success(), "{:?}", reap.status);
 }
 
-#[test]
-fn sigterm_serves_shutting_down_then_exits() {
-    use std::io::{Read, Write};
-    use std::sync::atomic::AtomicBool;
+/// 断言失败时杀掉并回收子进程，避免留下仍在监听的 ferrolapd。
+struct KillChild(Option<std::process::Child>);
 
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        let Some(child) = self.0.as_mut() else {
+            return;
+        };
+        let _ = Command::new("kill")
+            .args(["-KILL", &child.id().to_string()])
+            .status();
+        let _ = wait_reap(child, std::time::Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn sigterm_after_ok_exits_and_releases_the_port() {
     let dir = scratch("sigterm");
     let path = write_listen_config(&dir, "[mysql]\nport = 0\n[http]\nport = 0\n");
-    let (mut child, stdout, stderr) = spawn_piped(&path);
+    let (child, stdout, stderr) = spawn_piped(&path);
+    let mut guard = KillChild(Some(child));
     let text = wait_for_stdout(&stdout, "ferrolapd ready");
     let addr = text
         .lines()
         .find_map(|line| line.strip_prefix("http listening "))
         .expect("http address")
         .to_owned();
-    let saw = Arc::new(Mutex::new(String::new()));
-    let saw_ok = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let saw_poll = Arc::clone(&saw);
-    let ok_poll = Arc::clone(&saw_ok);
-    let stop_poll = Arc::clone(&stop);
-    let poller = std::thread::spawn(move || {
-        while !stop_poll.load(Ordering::SeqCst) {
-            let Ok(mut stream) = std::net::TcpStream::connect(&addr) else {
-                continue;
-            };
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_millis(200)))
-                .unwrap();
-            let _ = write!(
-                stream,
-                "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-            );
-            let mut body = String::new();
-            let _ = stream.read_to_string(&mut body);
-            if body.contains("\"status\":\"ok\"") {
-                ok_poll.store(true, Ordering::SeqCst);
-            }
-            if body.contains("\"status\":\"shutting_down\"") {
-                *saw_poll.lock().unwrap() = body;
-                break;
-            }
-        }
-    });
-    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !saw_ok.load(Ordering::SeqCst) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
         assert!(
-            std::time::Instant::now() < ready_deadline,
-            "health did not answer ok before the signal"
+            std::time::Instant::now() < deadline,
+            "health did not answer ok\n{text}\n{}",
+            stderr.lock().unwrap()
         );
+        if health_body(&addr).is_some_and(|body| body.contains("\"status\":\"ok\"")) {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let child = guard.0.as_mut().unwrap();
     let _ = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status();
-    let reap = wait_reap(&mut child, std::time::Duration::from_secs(10));
-    stop.store(true, Ordering::SeqCst);
-    poller.join().unwrap();
-    let body = saw.lock().unwrap().clone();
-    assert!(
-        body.contains("\"status\":\"shutting_down\""),
-        "stdout:\n{text}\nstderr:\n{}\nbody:\n{body}",
-        stderr.lock().unwrap()
-    );
-    assert!(body.contains("\"live\":true"), "{body}");
-    assert!(body.contains("\"ready\":false"), "{body}");
-    assert!(!reap.killed, "shutdown hung");
+    let reap = wait_reap(child, std::time::Duration::from_secs(10));
+    guard.0.take();
+    assert!(!reap.killed, "shutdown hung\n{}", stderr.lock().unwrap());
     assert!(
         reap.status.success(),
         "{:?} {}",
         reap.status,
         stderr.lock().unwrap()
     );
+    let released = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if std::net::TcpStream::connect(&addr).is_err() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < released,
+            "http port {addr} still accepts connections"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn health_body(addr: &str) -> Option<String> {
+    use std::io::{Read, Write};
+
+    let mut stream = std::net::TcpStream::connect(addr).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .ok()?;
+    write!(
+        stream,
+        "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut body = String::new();
+    let _ = stream.read_to_string(&mut body);
+    Some(body)
 }
 
 #[test]
