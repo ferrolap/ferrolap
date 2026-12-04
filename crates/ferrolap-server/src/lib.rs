@@ -246,6 +246,15 @@ impl Server {
         Ok(local_addr)
     }
 
+    /// 引擎的共享句柄。
+    pub fn engine_handle(&self) -> Arc<Engine> {
+        Arc::clone(
+            self.engine
+                .as_ref()
+                .expect("server engine is present until drop"),
+        )
+    }
+
     /// 已附接的监听地址；尚未 [`Self::listen`] 或已关闭时为 `None`。
     pub fn listener_addr(&self) -> Option<SocketAddr> {
         self.listener
@@ -470,6 +479,16 @@ fn warn_implicit_memory_backend() {
 /// [`Server`] 可解引用为 [`Engine`]。持久路径请先调用 [`Server::close`]
 /// 再释放，见 [`Server`] 的关闭顺序。
 pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
+    run_with_ops(config, Arc::new(ferrolap_common::OpsMetrics::new()))
+}
+
+/// 与 [`run_with`] 相同，并让引擎使用 `ops`。
+///
+/// `ferrolapd` 在打开 MetaStore 之前就把这份注册表交给 HTTP。
+pub fn run_with_ops(
+    config: Option<&Path>,
+    ops: Arc<ferrolap_common::OpsMetrics>,
+) -> Result<Arc<Server>> {
     match config {
         None => {
             println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
@@ -509,7 +528,7 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
                 RedbMetaStore::open(meta_dir.join("ferrolap.redb"))
                     .map_err(|err| Error::internal(err.to_string()))?,
             );
-            let server = assemble_persistent(loaded, listen, lock, metadata, None)?;
+            let server = assemble_persistent(loaded, listen, lock, metadata, None, ops)?;
             if backend_omitted {
                 warn_implicit_memory_backend();
             }
@@ -549,7 +568,14 @@ pub fn run_with_objects(config: &Path, objects: Arc<dyn ObjectStore>) -> Result<
         RedbMetaStore::open(meta_dir.join("ferrolap.redb"))
             .map_err(|err| Error::internal(err.to_string()))?,
     );
-    assemble_persistent(loaded, listen, lock, metadata, Some(objects))
+    assemble_persistent(
+        loaded,
+        listen,
+        lock,
+        metadata,
+        Some(objects),
+        Arc::new(ferrolap_common::OpsMetrics::new()),
+    )
 }
 
 fn assemble_persistent(
@@ -558,6 +584,7 @@ fn assemble_persistent(
     lock: DataDirLock,
     metadata: Arc<RedbMetaStore>,
     objects: Option<Arc<dyn ObjectStore>>,
+    ops: Arc<ferrolap_common::OpsMetrics>,
 ) -> Result<Arc<Server>> {
     let binding = match objects {
         Some(objects) => bind_object_store(objects),
@@ -568,7 +595,7 @@ fn assemble_persistent(
             binding
         }
     };
-    let engine = open_columnar_engine(&loaded, metadata.clone(), binding.store)?;
+    let engine = open_columnar_engine_with_ops(&loaded, metadata.clone(), binding.store, ops)?;
     if let Some(staging) = binding.staging {
         engine.attach_staged_orphan_gc(staging);
     }
@@ -605,21 +632,41 @@ pub fn open_columnar_engine(
     metadata: Arc<dyn MetaStore>,
     objects: Arc<dyn ObjectStore>,
 ) -> Result<Engine> {
-    Engine::open_with_storage(config, metadata.clone(), objects.clone(), |cache| {
-        let format = ColumnarFormat::with_snapshot_cache(cache)
-            .with_meta(metadata)
-            .with_write_options(ColumnarWriteOptions::default());
-        let committer = format
-            .committer(objects)?
-            .with_max_retries(config.storage.commit_max_retries);
-        Ok(EngineStorage {
-            format: Arc::new(format),
-            committer: Arc::new(committer),
-            parquet_scan: Some(ParquetScan {
-                build: build_parquet_exec,
-            }),
-        })
-    })
+    open_columnar_engine_with_ops(
+        config,
+        metadata,
+        objects,
+        Arc::new(ferrolap_common::OpsMetrics::new()),
+    )
+}
+
+fn open_columnar_engine_with_ops(
+    config: &Config,
+    metadata: Arc<dyn MetaStore>,
+    objects: Arc<dyn ObjectStore>,
+    ops: Arc<ferrolap_common::OpsMetrics>,
+) -> Result<Engine> {
+    Engine::open_with_ops(
+        config,
+        metadata.clone(),
+        objects.clone(),
+        |cache| {
+            let format = ColumnarFormat::with_snapshot_cache(cache)
+                .with_meta(metadata)
+                .with_write_options(ColumnarWriteOptions::default());
+            let committer = format
+                .committer(objects)?
+                .with_max_retries(config.storage.commit_max_retries);
+            Ok(EngineStorage {
+                format: Arc::new(format),
+                committer: Arc::new(committer),
+                parquet_scan: Some(ParquetScan {
+                    build: build_parquet_exec,
+                }),
+            })
+        },
+        ops,
+    )
 }
 
 fn recover(engine: &Engine) -> Result<()> {

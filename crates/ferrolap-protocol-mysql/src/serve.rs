@@ -26,9 +26,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ferrolap_common::{Error, ErrorKind, MysqlConfig, Result};
 use ferrolap_protocol::{
-    ClientInfo, Credential, IdentifierPolicyKind, ProtocolConnection, ProtocolStatement,
-    QueryBackend, QueryBatchStream, QueryOutput, SessionHandle, SessionOptions, ShutdownSignal,
-    ShutdownWait, SqlDialectKind,
+    ClientInfo, ConnectionEvent, Credential, IdentifierPolicyKind, ProtocolConnection,
+    ProtocolStatement, QueryBackend, QueryBatchStream, QueryOutput, RejectReason, SessionHandle,
+    SessionOptions, ShutdownSignal, ShutdownWait, SqlDialectKind,
 };
 use ferrolap_sql::split_statements;
 use futures::StreamExt;
@@ -236,6 +236,9 @@ where
         auth_data: &[u8],
     ) -> bool {
         let Ok(user) = std::str::from_utf8(username) else {
+            self.state
+                .backend
+                .on_connection_event(ConnectionEvent::Rejected(RejectReason::Invalid));
             return false;
         };
         let cred = Credential {
@@ -247,6 +250,9 @@ where
             auth_data: auth_data.to_vec(),
         };
         let Ok(principal) = self.state.backend.authenticate(&cred).await else {
+            self.state
+                .backend
+                .on_connection_event(ConnectionEvent::Rejected(RejectReason::AccessDenied));
             return false;
         };
         let options = SessionOptions {
@@ -1192,6 +1198,7 @@ async fn accept_loop(
                     break;
                 }
                 let Some(slot) = ConnectionSlot::try_acquire(&active, max_connections) else {
+                    backend.on_connection_event(ConnectionEvent::Rejected(RejectReason::Limit));
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => break,
@@ -1200,9 +1207,11 @@ async fn accept_loop(
                     continue;
                 };
                 let Some(connect_id) = ConnectionId::allocate() else {
+                    backend.on_connection_event(ConnectionEvent::Rejected(RejectReason::Invalid));
                     let _ = reject_connection(stream).await;
                     continue;
                 };
+                backend.on_connection_event(ConnectionEvent::Accepted);
                 let backend = Arc::clone(&backend);
                 let version = version.clone();
                 let shutdown = shutdown.clone();
@@ -1214,11 +1223,12 @@ async fn accept_loop(
                         peer.to_string(),
                         connect_id.get(),
                         version,
-                        backend,
+                        Arc::clone(&backend),
                         shutdown,
                         cleanups,
                     )
                     .await;
+                    backend.on_connection_event(ConnectionEvent::Closed);
                 }));
             }
         }

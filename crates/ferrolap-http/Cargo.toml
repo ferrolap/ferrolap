@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "HTTP adapter for health checks and Stream Load."
+description = "HTTP adapter for health checks and metrics."
 
 [dependencies]
 axum = { workspace = true }
@@ -14,6 +14,8 @@ ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-load = { workspace = true }
 ferrolap-session = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

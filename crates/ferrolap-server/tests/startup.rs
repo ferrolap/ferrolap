@@ -30,6 +30,71 @@ fn scratch(name: &str) -> ScratchDir {
     ScratchDir(dir)
 }
 
+/// 成功启动后进程会一直监听，直到收到 SIGTERM。失败路径自己退出。
+fn output_and_stop(command: &mut Command) -> std::process::Output {
+    use std::io::Read;
+    use std::process::{Output, Stdio};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&ready);
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stdout_pipe.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf
+                        .windows(b"ferrolapd ready".len())
+                        .any(|window| window == b"ferrolapd ready")
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stderr_pipe.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if ready.load(Ordering::SeqCst) || Instant::now() > deadline {
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = child.wait().unwrap();
+    Output {
+        status,
+        stdout: stdout_handle.join().unwrap(),
+        stderr: stderr_handle.join().unwrap(),
+    }
+}
+
 const IMPLICIT_BACKEND_WARNING: &str =
     "WARN ferrolapd: 省略 storage.backend，数据仅存于内存，进程退出即丢失";
 
@@ -55,13 +120,11 @@ fn warns_only_when_storage_backend_is_omitted() {
     ] {
         let dir = scratch("backend-warning");
         let path = dir.0.join("ferrolap.toml");
-        fs::write(&path, body).unwrap();
-        let output = Command::new(bin())
-            .current_dir(&dir.0)
-            .arg("--config")
-            .arg(&path)
-            .output()
-            .unwrap();
+        let body = format!("{body}\n[http]\nport = 0\n[mysql]\nport = 0\n");
+        fs::write(&path, &body).unwrap();
+        let mut command = Command::new(bin());
+        command.current_dir(&dir.0).arg("--config").arg(&path);
+        let output = output_and_stop(&mut command);
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{body:?}: {stderr}");
         assert_eq!(
@@ -80,13 +143,13 @@ fn sample_config_starts_and_exits() {
         r#"data_dir = "./data""#,
         &format!(r#"data_dir = "{}""#, dir.0.join("data").display()),
     );
+    body = body.replace("port = 8030", "port = 0");
+    body = body.replace("port = 9030", "port = 0");
     let path = dir.0.join("ferrolap.toml");
     fs::write(&path, body).unwrap();
-    let output = Command::new(bin())
-        .arg("--config")
-        .arg(&path)
-        .output()
-        .unwrap();
+    let mut command = Command::new(bin());
+    command.arg("--config").arg(&path);
+    let output = output_and_stop(&mut command);
     assert!(
         output.status.success(),
         "{}",
@@ -96,6 +159,92 @@ fn sample_config_starts_and_exits() {
     assert!(stdout.contains("ferrolapd 0.1.0"));
     assert!(stdout.contains("config ok (mysql)"));
     assert!(stdout.contains("listen 127.0.0.1"));
+}
+
+#[test]
+fn health_answers_starting_before_metastore_opens() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    let dir = scratch("health-starting");
+    let path = dir.0.join("ferrolap.toml");
+    fs::write(
+        &path,
+        format!(
+            "[server]\nlisten_host = \"127.0.0.1\"\n[mysql]\nport = 0\n[http]\nport = 0\n[storage]\ndata_dir = \"{}\"\n",
+            dir.0.join("data").display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .arg("--config")
+        .arg(&path)
+        .env("FERROLAP_TEST_PAUSE_BEFORE_META", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let captured = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let mut tmp = [0u8; 256];
+        loop {
+            match stdout.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => captured
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&tmp[..n])),
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let addr = loop {
+        assert!(Instant::now() < deadline, "startup stalled");
+        let text = seen.lock().unwrap().clone();
+        if let Some(addr) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("http listening "))
+            && text.contains("paused before metastore")
+        {
+            break addr.to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut body = String::new();
+    stream.read_to_string(&mut body).unwrap();
+    assert!(body.contains("503"), "{body}");
+    assert!(body.contains("\"status\":\"starting\""), "{body}");
+    assert!(body.contains("\"metastore\":\"starting\""), "{body}");
+    assert!(body.contains("\"ready\":false"), "{body}");
+
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    while !seen.lock().unwrap().contains("ferrolapd ready") {
+        assert!(
+            Instant::now() < deadline,
+            "did not become ready: {}",
+            seen.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
 }
 
 #[test]
@@ -283,7 +432,7 @@ fn run_s3(tag: &str, s3_section: &str, credentials: bool) -> (Option<i32>, Strin
     fs::write(
         &path,
         format!(
-            "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"data\"\nbackend = \"s3\"\n{s3_section}"
+            "[server]\nlisten_host = \"127.0.0.1\"\n[mysql]\nport = 0\n[http]\nport = 0\n[storage]\ndata_dir = \"data\"\nbackend = \"s3\"\n{s3_section}"
         ),
     )
     .unwrap();
@@ -487,16 +636,13 @@ fn s3_ferrolapd_starts_and_closes_on_minio() {
     fs::write(
         &path,
         format!(
-            "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"data\"\nbackend = \"s3\"\n[storage.s3]\nendpoint = \"{endpoint}\"\nbucket = \"{bucket}\"\nprefix = \"{prefix}\"\n"
+            "[server]\nlisten_host = \"127.0.0.1\"\n[mysql]\nport = 0\n[http]\nport = 0\n[storage]\ndata_dir = \"data\"\nbackend = \"s3\"\n[storage.s3]\nendpoint = \"{endpoint}\"\nbucket = \"{bucket}\"\nprefix = \"{prefix}\"\n"
         ),
     )
     .unwrap();
-    let output = Command::new(bin())
-        .current_dir(&dir.0)
-        .arg("--config")
-        .arg(&path)
-        .output()
-        .unwrap();
+    let mut command = Command::new(bin());
+    command.current_dir(&dir.0).arg("--config").arg(&path);
+    let output = output_and_stop(&mut command);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(

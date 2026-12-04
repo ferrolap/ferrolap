@@ -1,15 +1,23 @@
 //! HTTP adapter.
 //!
-//! Design: `docs/design/phase1-standalone-mvp.md` §7.2 and
-//! `docs/design/data-ingestion.md`. Stream Load calls `ferrolap-load`.
-//! The phase-0 binary does not serve this router; it only assembles it.
+//! Design: `docs/design/phase1-standalone-mvp.md` §7.2.
+//! `ferrolapd` binds this router on `http.port` (default 8030) before the
+//! MetaStore opens, then serves it until shutdown.
 
 #![deny(missing_docs)]
 
+mod health;
+mod readiness;
+mod serve;
+
 use axum::Router;
 use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::from_fn_with_state;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ferrolap_catalog::TableMeta;
+use ferrolap_common::OpsMetrics;
 use ferrolap_common::Result;
 use ferrolap_common::TableId;
 use ferrolap_load::execute_stream_load;
@@ -18,13 +26,20 @@ use ferrolap_session::{
     StagingGcMetrics, StagingGcMetricsSnapshot, TableGcGauge, TableGcMetrics, TableHeadGauge,
     TableHeadGauges,
 };
+use std::sync::{Mutex, PoisonError};
 
 use std::sync::Arc;
+
+pub use readiness::Readiness;
+pub use serve::ServingHttp;
 
 /// HTTP path registered for health checks.
 pub const HEALTH_PATH: &str = "/api/health";
 /// Reserved HTTP path for metrics.
 pub const METRICS_PATH: &str = "/metrics";
+
+/// Prometheus 文本的 Content-Type。
+const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// Prometheus-style text of the snapshot cache counters (storage design §7).
 ///
@@ -191,12 +206,37 @@ pub fn render_table_head_metrics(entries: &[(TableId, TableHeadGauge)]) -> Strin
 
 /// [`METRICS_PATH`] 的完整文本：缓存、暂存 GC、当前表头运维 gauge 与 S4 按表系列。
 pub fn render_metrics(engine: &Engine) -> String {
+    let mut text = render_storage(engine);
+    text.push_str(&engine.ops_metrics().render());
+    text
+}
+
+fn render_storage(engine: &Engine) -> String {
     render_all(
         &engine.snapshot_cache(),
         &engine.metadata_cache(),
         &engine.staging_gc(),
         &engine.table_head_gauges(),
         &engine.table_gc_metrics(),
+    )
+}
+
+fn render_storage_idle() -> String {
+    render_all_idle()
+}
+
+fn render_all_idle() -> String {
+    let snapshot = SnapshotCache::new(0);
+    let metadata = CountingMetadataCache::new(0);
+    let staging_gc = StagingGcMetrics::new();
+    let table_head_gauges = TableHeadGauges::new();
+    let table_gc = TableGcMetrics::new();
+    render_all(
+        &snapshot,
+        &metadata,
+        &staging_gc,
+        &table_head_gauges,
+        &table_gc,
     )
 }
 
@@ -219,42 +259,83 @@ fn render_all(
     text
 }
 
+/// 路由共享状态。引擎在 MetaStore 打开之后才挂上。
 #[derive(Clone)]
-struct MetricsState {
-    snapshot: Arc<SnapshotCache>,
-    metadata: Arc<CountingMetadataCache>,
-    staging_gc: Arc<StagingGcMetrics>,
-    table_head_gauges: Arc<TableHeadGauges>,
-    table_gc: Arc<TableGcMetrics>,
+pub(crate) struct AppState {
+    readiness: Arc<Readiness>,
+    ops: Arc<Mutex<Arc<OpsMetrics>>>,
+    engine: Arc<Mutex<Option<Arc<Engine>>>>,
 }
 
-/// 带健康检查与缓存指标端点的路由。
-pub fn health_router(engine: &Engine) -> Router {
-    let _ = engine.executor_name();
+impl AppState {
+    fn starting(mysql_enabled: bool, ops: Arc<OpsMetrics>) -> Self {
+        Self {
+            readiness: Readiness::starting(mysql_enabled),
+            ops: Arc::new(Mutex::new(ops)),
+            engine: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn from_engine(engine: &Engine) -> Self {
+        let readiness = Readiness::starting(false);
+        readiness.set_metastore_open();
+        Self {
+            readiness,
+            ops: Arc::new(Mutex::new(engine.ops_metrics())),
+            engine: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn ops(&self) -> Arc<OpsMetrics> {
+        Arc::clone(&self.ops.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn attach_engine(&self, engine: &Arc<Engine>) {
+        *self.ops.lock().unwrap_or_else(PoisonError::into_inner) = engine.ops_metrics();
+        *self.engine.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(engine));
+    }
+
+    fn render(&self) -> String {
+        let engine = self
+            .engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match engine {
+            Some(engine) => render_metrics(&engine),
+            None => {
+                let mut text = render_storage_idle();
+                text.push_str(&self.ops().render());
+                text
+            }
+        }
+    }
+}
+
+/// 带健康检查与指标的路由。
+pub(crate) fn router(state: AppState) -> Router {
     Router::new()
-        .route(HEALTH_PATH, get(health))
+        .route(HEALTH_PATH, get(health::health))
         .route(METRICS_PATH, get(metrics))
-        .with_state(MetricsState {
-            snapshot: engine.snapshot_cache(),
-            metadata: engine.metadata_cache(),
-            staging_gc: engine.staging_gc(),
-            table_head_gauges: engine.table_head_gauges(),
-            table_gc: engine.table_gc_metrics(),
-        })
+        .layer(from_fn_with_state(state.clone(), serve::track_http))
+        .with_state(state)
 }
 
-async fn health() -> &'static str {
-    "ok"
+/// 用已打开的引擎组装路由。MySQL 端口不作为这条路由的就绪条件。
+pub fn health_router(engine: Arc<Engine>) -> Router {
+    let _ = engine.executor_name();
+    let state = AppState::from_engine(&engine);
+    state.attach_engine(&engine);
+    router(state)
 }
 
-async fn metrics(State(state): State<MetricsState>) -> String {
-    render_all(
-        &state.snapshot,
-        &state.metadata,
-        &state.staging_gc,
-        &state.table_head_gauges,
-        &state.table_gc,
-    )
+async fn metrics(State(state): State<AppState>) -> Response {
+    let mut response = (StatusCode::OK, state.render()).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(METRICS_CONTENT_TYPE),
+    );
+    response
 }
 
 /// Check the table and invoke the Stream Load scaffold.
@@ -270,8 +351,8 @@ mod tests {
 
     #[test]
     fn health_router_builds_and_pk_load_fails() {
-        let engine = Engine::open();
-        let _router = health_router(&engine);
+        let engine = Arc::new(Engine::open());
+        let _router = health_router(engine);
         let mut table = TableMeta::duplicate_column(TableId(1), DbId(8), "t", Vec::new());
         table.keys_type = KeysType::PrimaryKeys;
         table.orientation = Orientation::Row;
@@ -295,7 +376,7 @@ mod tests {
             text.contains("ferrolap_snapshot_cache_capacity 11"),
             "{text}"
         );
-        let _router = health_router(&engine);
+        let _router = health_router(Arc::new(engine));
     }
 
     #[test]

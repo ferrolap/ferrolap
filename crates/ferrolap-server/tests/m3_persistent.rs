@@ -64,6 +64,72 @@ fn write_config(dir: &ScratchDir, extra: &str) -> PathBuf {
     path
 }
 
+fn startup_output(config: &std::path::Path) -> std::process::Output {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrolapd"));
+    command.arg("--config").arg(config);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&ready);
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stdout_pipe.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf
+                        .windows(b"ferrolapd ready".len())
+                        .any(|window| window == b"ferrolapd ready")
+                    {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            match stderr_pipe.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if ready.load(Ordering::SeqCst) || Instant::now() > deadline {
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = child.wait().unwrap();
+    std::process::Output {
+        status,
+        stdout: stdout_handle.join().unwrap(),
+        stderr: stderr_handle.join().unwrap(),
+    }
+}
+
 fn redb_path(dir: &ScratchDir) -> PathBuf {
     dir.0.join("data").join("meta").join("ferrolap.redb")
 }
@@ -253,7 +319,7 @@ async fn plant_interrupted_drop(
 #[test]
 fn interrupted_drop_database_resumes_through_ferrolapd() {
     let dir = ScratchDir::new("dropdb");
-    let config = write_config(&dir, "");
+    let config = write_config(&dir, "\n[mysql]\nport = 0\n[http]\nport = 0\n");
     fs::create_dir_all(redb_path(&dir).parent().unwrap()).unwrap();
 
     let kept = "KeepMe";
@@ -283,11 +349,7 @@ fn interrupted_drop_database_resumes_through_ferrolapd() {
         ids
     });
 
-    let output = Command::new(bin())
-        .arg("--config")
-        .arg(&config)
-        .output()
-        .unwrap();
+    let output = startup_output(&config);
     assert!(
         output.status.success(),
         "ferrolapd: {}",
