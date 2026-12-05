@@ -14,6 +14,9 @@ mod errors;
 pub mod resultset;
 mod serve;
 
+#[cfg(test)]
+mod metrics_tests;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 

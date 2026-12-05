@@ -16,11 +16,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
-use ferrolap_common::Result;
+use ferrolap_common::{QueryStatus, Result, StmtKind, WireProtocol};
 use ferrolap_types::LogicalType;
 
 /// Asynchronous stream of Arrow result batches or execution errors.
@@ -313,6 +314,18 @@ pub trait QueryBackend: Send + Sync + 'static {
     async fn authenticate(&self, cred: &Credential) -> Result<Principal>;
     /// 记录连接接入、结束或拒绝。默认不做任何事。
     fn on_connection_event(&self, _event: ConnectionEvent) {}
+    /// 一条语句在协议层到达终态时调用，每条语句一次。
+    ///
+    /// `elapsed` 从协议开始处理该语句算到终态，包含结果流的执行时间。
+    /// 默认不记账。嵌入式调用不经过协议层，因此不会被记成某种 `protocol`。
+    fn on_statement_finished(
+        &self,
+        _protocol: WireProtocol,
+        _kind: StmtKind,
+        _status: QueryStatus,
+        _elapsed: Duration,
+    ) {
+    }
     /// Open a session for an authenticated principal using the supplied options.
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle>;
     /// 使用握手连接和认证身份打开协议会话。

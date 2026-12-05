@@ -1540,23 +1540,6 @@ async fn run_cancellable<T>(
     .await
 }
 
-fn statement_kind(sql: &str) -> StmtKind {
-    let Ok(mut statements) = parse_statements(sql) else {
-        return StmtKind::Other;
-    };
-    let Some(statement) = statements.pop() else {
-        return StmtKind::Other;
-    };
-    match statement {
-        ParsedStatement::Ddl(_) => StmtKind::Ddl,
-        ParsedStatement::Sql(ast) => match ast.as_ref() {
-            Statement::Insert(_) => StmtKind::Insert,
-            Statement::Query(_) | Statement::Explain { .. } => StmtKind::Select,
-            _ => StmtKind::Other,
-        },
-    }
-}
-
 impl EmbeddedSession<'_> {
     /// Return this process-local session's identifier.
     pub fn id(&self) -> u64 {
@@ -1564,18 +1547,12 @@ impl EmbeddedSession<'_> {
     }
 
     /// Parse and execute one SQL statement using this session's current database.
+    ///
+    /// 查询计数由 MySQL 协议在语句终态写入。这里不记 `ferrolap_queries_total`，
+    /// 嵌入式调用因此不会被标成 `protocol=mysql`。`INSERT` 的导入计数仍在语句返回时写入。
     pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
-        let started = tokio::time::Instant::now();
-        let kind = statement_kind(sql);
         let result = self.execute_sql_inner(sql).await;
-        let status = match &result {
-            Ok(_) => QueryStatus::Ok,
-            Err(error) => OpsMetrics::query_status(error.kind()),
-        };
-        self.engine
-            .ops
-            .record_query(WireProtocol::Mysql, kind, status, started.elapsed());
-        if kind == StmtKind::Insert {
+        if ferrolap_sql::statement_kind(sql) == StmtKind::Insert {
             let load_status = match &result {
                 Ok(_) => LoadStatus::Success,
                 Err(error) => LoadStatus::from_error_kind(error.kind()),
@@ -1964,6 +1941,16 @@ impl QueryBackend for Engine {
     async fn authenticate(&self, cred: &Credential) -> Result<Principal> {
         let user = self.accounts.verify(cred)?;
         Ok(Principal { user })
+    }
+
+    fn on_statement_finished(
+        &self,
+        protocol: WireProtocol,
+        kind: StmtKind,
+        status: QueryStatus,
+        elapsed: Duration,
+    ) {
+        self.ops.record_query(protocol, kind, status, elapsed);
     }
 
     fn on_connection_event(&self, event: ferrolap_protocol::ConnectionEvent) {

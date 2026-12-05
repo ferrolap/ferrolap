@@ -24,7 +24,9 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ferrolap_common::{Error, ErrorKind, MysqlConfig, Result};
+use ferrolap_common::{
+    Error, ErrorKind, MysqlConfig, OpsMetrics, QueryStatus, Result, StmtKind, WireProtocol,
+};
 use ferrolap_protocol::{
     ClientInfo, ConnectionEvent, Credential, IdentifierPolicyKind, ProtocolConnection,
     ProtocolStatement, QueryBackend, QueryBatchStream, QueryOutput, RejectReason, SessionHandle,
@@ -438,7 +440,15 @@ where
     W: AsyncWrite + Send + Unpin,
 {
     let sql = format!("KILL CONNECTION {id}");
-    let mut statement = state.begin_query(&sql)?;
+    let mut account = StatementAccount::start(state, &sql);
+    let mut statement = match state.begin_query(&sql) {
+        Ok(statement) => statement,
+        Err(error) => {
+            account.settle(QueryStatus::Cancelled);
+            return Err(error);
+        }
+    };
+    account.arm(statement.cancel().clone());
     let session = *lock_mutex(&state.session);
     let result = if let Some(session) = session {
         tokio::select! {
@@ -457,8 +467,13 @@ where
         result
     };
     match result {
-        Ok(_) => writer.ok().await,
+        Ok(_) => {
+            writer.ok().await?;
+            account.settle(QueryStatus::Ok);
+            Ok(())
+        }
         Err(error) => {
+            account.settle_error(&error);
             writer
                 .error(writer_error_kind(&error), wire_message(&error))
                 .await
@@ -598,6 +613,73 @@ fn wire_message(error: &Error) -> &[u8] {
     }
 }
 
+/// 一条语句的协议层计数守卫。析构时记一次终态，提前返回和任务被丢掉也会记账。
+struct StatementAccount {
+    backend: Arc<dyn QueryBackend>,
+    kind: StmtKind,
+    started: tokio::time::Instant,
+    status: Option<QueryStatus>,
+    disconnect: CancellationToken,
+    closing: ShutdownSignal,
+    cancel: Option<ShutdownSignal>,
+}
+
+impl StatementAccount {
+    fn start(state: &ConnectionState, sql: &str) -> Self {
+        Self {
+            backend: Arc::clone(&state.backend),
+            kind: ferrolap_sql::statement_kind(sql),
+            started: tokio::time::Instant::now(),
+            status: None,
+            disconnect: state.disconnect.clone(),
+            closing: state.connection.closing().clone(),
+            cancel: None,
+        }
+    }
+
+    /// 多语句拆开后，按这一条的文本重新分类。
+    fn retarget(&mut self, sql: &str) {
+        self.kind = ferrolap_sql::statement_kind(sql);
+    }
+
+    fn arm(&mut self, cancel: ShutdownSignal) {
+        self.cancel = Some(cancel);
+    }
+
+    fn settle(&mut self, status: QueryStatus) {
+        self.status = Some(status);
+    }
+
+    fn settle_error(&mut self, error: &Error) {
+        self.settle(OpsMetrics::query_status(error.kind()));
+    }
+
+    fn cancelled(&self) -> bool {
+        self.disconnect.is_cancelled()
+            || self.closing.is_requested()
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(ShutdownSignal::is_requested)
+    }
+}
+
+impl Drop for StatementAccount {
+    fn drop(&mut self) {
+        let status = self.status.unwrap_or(if self.cancelled() {
+            QueryStatus::Cancelled
+        } else {
+            QueryStatus::Error
+        });
+        self.backend.on_statement_finished(
+            WireProtocol::Mysql,
+            self.kind,
+            status,
+            self.started.elapsed(),
+        );
+    }
+}
+
 async fn run_query<W>(
     state: &ConnectionState,
     query: &str,
@@ -606,7 +688,15 @@ async fn run_query<W>(
 where
     W: AsyncWrite + Send + Unpin,
 {
-    let mut statement = state.begin_query(query)?;
+    let mut account = StatementAccount::start(state, query);
+    let mut statement = match state.begin_query(query) {
+        Ok(statement) => statement,
+        Err(error) => {
+            account.settle(QueryStatus::Cancelled);
+            return Err(error);
+        }
+    };
+    account.arm(statement.cancel().clone());
     let allow_multi = results
         .client_capabilities()
         .contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
@@ -615,13 +705,14 @@ where
         let error = split
             .error
             .unwrap_or_else(|| Error::parse("expected a SQL statement"));
-        return write_statement_error(results, &mut statement, &error).await;
+        return write_statement_error(results, &mut statement, &mut account, &error).await;
     }
     let is_multi = split.statements.len() > 1 || split.error.is_some();
     if is_multi && !allow_multi {
         return write_statement_error(
             results,
             &mut statement,
+            &mut account,
             &Error::unsupported("multiple statements require CLIENT_MULTI_STATEMENTS"),
         )
         .await;
@@ -631,6 +722,7 @@ where
         return write_statement_error(
             results,
             &mut statement,
+            &mut account,
             &Error::internal("COM_QUERY received before a session was opened"),
         )
         .await;
@@ -640,10 +732,19 @@ where
     for (index, (sql, original)) in split.statements.iter().zip(split.originals).enumerate() {
         let more = index < last || trailing_error;
         if index > 0 {
-            statement = state.begin_query(original)?;
+            account = StatementAccount::start(state, original);
+            statement = match state.begin_query(original) {
+                Ok(statement) => statement,
+                Err(error) => {
+                    account.settle(QueryStatus::Cancelled);
+                    return Err(error);
+                }
+            };
         } else if is_multi {
             statement.set_sql(original);
+            account.retarget(original);
         }
+        account.arm(statement.cancel().clone());
         let output = tokio::select! {
             biased;
             () = statement.cancel().cancelled() => Err(interrupted()),
@@ -651,23 +752,34 @@ where
         };
         let more = more && !state.connection.closing().is_requested();
         match output {
-            Ok(output) => match write_output(results, output, more, &mut statement).await? {
-                Some(mut next) => {
-                    // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
-                    // 写失败即返回，剩余语句不再执行。
-                    next.flush_pending_more().await?;
-                    results = next;
+            Ok(output) => {
+                match write_output(results, output, more, &mut statement, &mut account).await? {
+                    Some(mut next) => {
+                        // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
+                        // 写失败即返回，剩余语句不再执行。
+                        next.flush_pending_more().await?;
+                        results = next;
+                    }
+                    None => return Ok(()),
                 }
-                None => return Ok(()),
-            },
+            }
             Err(error) => {
-                return write_statement_error(results, &mut statement, &error).await;
+                return write_statement_error(results, &mut statement, &mut account, &error).await;
             }
         }
     }
     if let Some(error) = split.error {
-        let mut statement = state.begin_query(split.error_sql.unwrap_or(query))?;
-        return write_statement_error(results, &mut statement, &error).await;
+        let sql = split.error_sql.unwrap_or(query);
+        account = StatementAccount::start(state, sql);
+        statement = match state.begin_query(sql) {
+            Ok(statement) => statement,
+            Err(io_error) => {
+                account.settle(QueryStatus::Cancelled);
+                return Err(io_error);
+            }
+        };
+        account.arm(statement.cancel().clone());
+        return write_statement_error(results, &mut statement, &mut account, &error).await;
     }
     Ok(())
 }
@@ -675,16 +787,21 @@ where
 async fn write_statement_error<W>(
     results: QueryResultWriter<'_, W>,
     statement: &mut ProtocolStatement<'_>,
+    account: &mut StatementAccount,
     error: &Error,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Send + Unpin,
 {
-    if statement.finish() {
-        write_error(results, &interrupted()).await
+    let interrupted_error;
+    let reported = if statement.finish() {
+        interrupted_error = interrupted();
+        &interrupted_error
     } else {
-        write_error(results, error).await
-    }
+        error
+    };
+    account.settle_error(reported);
+    write_error(results, reported).await
 }
 
 async fn write_error<W>(results: QueryResultWriter<'_, W>, error: &Error) -> io::Result<()>
@@ -706,6 +823,7 @@ async fn write_output<'a, W>(
     output: QueryOutput,
     more: bool,
     statement: &mut ProtocolStatement<'_>,
+    account: &mut StatementAccount,
 ) -> io::Result<Option<QueryResultWriter<'a, W>>>
 where
     W: AsyncWrite + Send + Unpin,
@@ -725,13 +843,17 @@ where
             // 提交结束包前在活动锁内检查取消并注销。随后到达的 KILL QUERY
             // 看到的是空闲连接，即使结束包还在等待套接字可写。
             if statement.finish() {
+                account.settle(QueryStatus::Cancelled);
                 write_error(results, &interrupted()).await?;
                 return Ok(None);
             }
             if more {
-                Ok(Some(results.complete_one(ok).await?))
+                let next = results.complete_one(ok).await?;
+                account.settle(QueryStatus::Ok);
+                Ok(Some(next))
             } else {
                 results.completed(ok).await?;
+                account.settle(QueryStatus::Ok);
                 Ok(None)
             }
         }
@@ -739,7 +861,7 @@ where
             let columns = match opensrv_columns(schema.as_ref(), "") {
                 Ok(columns) => columns,
                 Err(error) => {
-                    write_statement_error(results, statement, &error).await?;
+                    write_statement_error(results, statement, account, &error).await?;
                     return Ok(None);
                 }
             };
@@ -780,6 +902,7 @@ where
                 result
             };
             if let Err(error) = result {
+                account.settle_error(&error);
                 let mapped = map_error_kind(error.kind());
                 writer
                     .finish_error_with(
@@ -791,9 +914,12 @@ where
                 return Ok(None);
             }
             if more {
-                Ok(Some(writer.finish_one().await?))
+                let next = writer.finish_one().await?;
+                account.settle(QueryStatus::Ok);
+                Ok(Some(next))
             } else {
                 writer.finish().await?;
+                account.settle(QueryStatus::Ok);
                 Ok(None)
             }
         }
