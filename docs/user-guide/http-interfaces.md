@@ -64,7 +64,7 @@ Prometheus 文本。刮取不为了填指标去加载 Snapshot。没有 `process
 | `ferrolap_queries_total{protocol,stmt_kind,status}` | 已记录的语句。`stmt_kind` 为 `select`、`insert`、`ddl`、`other`；`status` 为 `ok`、`error`、`cancelled`、`timeout` |
 | `ferrolap_query_duration_seconds` | 语句耗时直方图，标签 `stmt_kind`。桶上界为 0.005、0.01、0.025、0.05、0.1、0.25、0.5、1、2.5、5、10、30、60、120、300、600 秒，以及 `+Inf` |
 
-QPS 用 `rate(ferrolap_queries_total[...])` 计算，没有单独的 QPS gauge。已记录的语句在引擎交回结果流时计入。当前这条路径的 `protocol` 为 `mysql`，`protocol="http"` 的查询计数保持 0。
+QPS 用 `rate(ferrolap_queries_total[...])` 计算，没有单独的 QPS gauge。MySQL 协议在每条语句到达终态时计入一次，终态为成功、失败、超时或取消，耗时包含结果流执行完的时间。嵌入式调用不计入。`protocol="http"` 的查询计数保持 0。
 
 导入系列会输出。SQL `INSERT` 计入 `ferrolap_load_requests_total{job_kind="insert",status}`。HTTP Stream Load 计入 `job_kind="stream_load"`。`job_kind="files"` 以及行数、字节、阶段耗时目前仍保持 0。`ferrolap_load_timeout_clamped_total` 会在 Stream Load 的 `timeout` 被截断时增加。
 

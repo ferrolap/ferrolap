@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 pub use ddl::table_name;
 pub use ferrolap_catalog::{Ddl, TableDefinition, TableName};
 use ferrolap_catalog::{KeysType, Orientation};
-use ferrolap_common::{Error, Result};
+use ferrolap_common::{Error, Result, StmtKind};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
 use sqlparser::ast::{
     DateTimeField, Expr, Ident as SqlIdent, KillType, ShowStatementFilter, Statement,
@@ -365,6 +365,27 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
                 .unwrap_err();
             return Err(Error::parse(error.to_string()));
         }
+    }
+}
+
+/// 查询指标用的语句类别。
+///
+/// 只看最后一条能解析出来的语句：`INSERT` 为 insert，查询和 `EXPLAIN` 为 select，
+/// DDL 为 ddl。空文本、解析失败和其余语句为 other。
+pub fn statement_kind(sql: &str) -> StmtKind {
+    let Ok(mut statements) = parse_statements(sql) else {
+        return StmtKind::Other;
+    };
+    let Some(statement) = statements.pop() else {
+        return StmtKind::Other;
+    };
+    match statement {
+        ParsedStatement::Ddl(_) => StmtKind::Ddl,
+        ParsedStatement::Sql(ast) => match ast.as_ref() {
+            Statement::Insert(_) => StmtKind::Insert,
+            Statement::Query(_) | Statement::Explain { .. } => StmtKind::Select,
+            _ => StmtKind::Other,
+        },
     }
 }
 
@@ -753,5 +774,22 @@ mod tests {
         assert_eq!(partial.statements, vec!["SELECT 1"]);
         assert!(partial.error.is_some());
         assert_eq!(split_ok("SELECT (1; 2)"), vec!["SELECT (1; 2)"]);
+    }
+
+    #[test]
+    fn statement_kind_uses_the_last_parsed_statement() {
+        use ferrolap_common::StmtKind;
+
+        assert_eq!(statement_kind("SELECT 1"), StmtKind::Select);
+        assert_eq!(statement_kind("EXPLAIN SELECT 1"), StmtKind::Select);
+        assert_eq!(statement_kind("INSERT INTO t VALUES (1)"), StmtKind::Insert);
+        assert_eq!(statement_kind("CREATE DATABASE d"), StmtKind::Ddl);
+        assert_eq!(statement_kind("KILL QUERY 1"), StmtKind::Other);
+        assert_eq!(statement_kind("not sql"), StmtKind::Other);
+        assert_eq!(statement_kind("   ;  ; "), StmtKind::Other);
+        assert_eq!(
+            statement_kind("SELECT 1; INSERT INTO t VALUES (1)"),
+            StmtKind::Insert
+        );
     }
 }

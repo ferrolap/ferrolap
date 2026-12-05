@@ -455,18 +455,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn executed_select_shows_up_on_query_metrics() {
+    async fn embedded_select_is_not_counted_as_mysql() {
         let engine = Arc::new(Engine::open());
         engine.execute_sql("SELECT 1").await.unwrap();
         let text = crate::render_metrics(&engine);
         assert!(
             text.contains(
-                "ferrolap_queries_total{protocol=\"mysql\",stmt_kind=\"select\",status=\"ok\"} 1"
+                "ferrolap_queries_total{protocol=\"mysql\",stmt_kind=\"select\",status=\"ok\"} 0"
             ),
             "{text}"
         );
         assert!(
-            text.contains("ferrolap_query_duration_seconds_count{stmt_kind=\"select\"} 1"),
+            text.contains("ferrolap_query_duration_seconds_count{stmt_kind=\"select\"} 0"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "ferrolap_queries_total{protocol=\"http\",stmt_kind=\"select\",status=\"ok\"} 0"
+            ),
             "{text}"
         );
     }
