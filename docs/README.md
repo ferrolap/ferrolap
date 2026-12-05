@@ -13,6 +13,7 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 - [查询引擎详细设计](design/query-engine.md)：草案 v1.4.4。
 - [分布式与元数据详细设计](design/metadata.md)：草案 r2.8。
 - [数据接入详细设计](design/data-ingestion.md)：草案 r6.4。
+- [阶段 3 PostgreSQL 协议设计](design/phase3-postgresql-protocol.md)：草案。
 - 设计评审（`design/reviews/`）：
   - [分布式元数据评审（r2 / r2.1）](design/reviews/distributed-metadata-design-review.md)
   - [分布式元数据评审（r2.3）](design/reviews/distributed-metadata-design-review-r2.3.md)
@@ -27,7 +28,17 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 - [阶段 0 测试计划](test/test-plan.md)：doc_version 4。
 - [基准测试方案](test/benchmarks.md)：v4.1。
 - [M5 验收记录](test/m5-acceptance.md)
+
+## 用户指南
+
+阶段 0 说明。除连接页外，下列五篇为 M6 中文初稿：写明当前 `main` 已有行为与计划中尚未落地的能力，不要把未实现的接口当作已可用。
+
 - [连接 Ferrolap](user-guide/connect.md)
+- [导入数据](user-guide/data-loading.md)
+- [用 Stream Load 导入数据](user-guide/stream-load.md)
+- [用 FILES() 从表函数导入](user-guide/files-table-function.md)
+- [与导入相关的 HTTP 入口](user-guide/http-interfaces.md)
+- [数据 Compaction（默认关闭；SQL 与 HTTP 手动触发已可用）](user-guide/compaction.md)
 
 ## 术语、约定与决策
 

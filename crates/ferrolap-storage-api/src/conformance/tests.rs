@@ -253,3 +253,61 @@ impl MetaStore for CommitGate {
         self.store.watch(range, start).await
     }
 }
+
+#[tokio::test]
+async fn final_ext_is_visible_after_real_committer() {
+    use std::time::Duration;
+
+    use ferrolap_catalog::{BeginTxn, MetaTxnManager, TxnKind, TxnManager, TxnOwner, TxnState};
+    use ferrolap_common::DbId;
+
+    let suite = fixture(None).await;
+    let manager = MetaTxnManager::new(
+        Arc::clone(&suite.meta),
+        TxnOwner {
+            node_id: 1,
+            incarnation: 1,
+        },
+        Arc::new(|| 1_000_u64),
+        Duration::from_secs(30),
+    );
+    let initial = Bytes::from_static(br#"{"loaded_rows":0}"#);
+    let final_ext = Bytes::from_static(br#"{"loaded_rows":1}"#);
+    let handle = manager
+        .begin(BeginTxn {
+            db: DbId(1),
+            tables: vec![suite.table],
+            kind: TxnKind::StreamLoad,
+            label: Some("load".to_owned()),
+            timeout: Duration::from_secs(30),
+            ext: initial,
+        })
+        .await
+        .unwrap();
+    let pending = suite.prepare(handle.txn().0, &[&[7]]).await;
+    let outcome = suite
+        .committer
+        .commit(
+            suite.table,
+            pending,
+            manager
+                .commit_extras_with_ext(&handle, final_ext.clone())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    let info = manager.get(handle.txn()).await.unwrap().unwrap();
+    assert_eq!(info.state, TxnState::Visible);
+    assert_eq!(info.ext, final_ext);
+    let raw = suite
+        .meta
+        .get(
+            table_head_key(suite.table).as_slice(),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode_table_head(&raw).unwrap().version, Version(1));
+}

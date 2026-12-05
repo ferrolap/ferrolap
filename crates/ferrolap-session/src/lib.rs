@@ -10,7 +10,7 @@ mod processlist;
 mod show;
 mod variables;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,8 +24,9 @@ use ferrolap_catalog::{
     MetaTxnManager, ReadOptions, TableMeta, TxnManager, TxnOwner, table_head_key,
 };
 use ferrolap_common::{
-    Config, DbId, Error, ErrorKind, Result, SchedulingGroupId, StorageCompactionConfig, TableId,
-    TxnId, parse_duration,
+    Config, DbId, Error, ErrorKind, LoadJob, LoadStatus, OpsMetrics, QueryStatus, Result,
+    SchedulingGroupId, StmtKind, StorageCompactionConfig, TableId, TxnId, WireProtocol,
+    parse_duration,
 };
 use ferrolap_protocol::{
     Credential, IdentifierPolicyKind, PreparedInfo, Principal, ProtocolConnection, QueryBackend,
@@ -44,6 +45,7 @@ use ferrolap_storage_api::{
     decode_table_head,
 };
 
+pub use compaction::{CompactionStats, DataCompactionStart};
 /// Parquet 元数据缓存与缓存键查找计数（存储设计 §7）。
 pub use ferrolap_query::{CountingMetadataCache, MetadataCacheMetrics};
 /// 暂存 GC 与当前表头运维指标（存储设计 r3.19 §7.4）。
@@ -60,13 +62,14 @@ use sqlparser::ast::{
     BeginTransactionKind, DescribeAlias, KillType, ObjectName, SetExpr, ShowCreateObject,
     ShowStatementOptions, Statement, Use,
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 mod auth;
 mod background;
 mod cleanup;
+mod compaction;
 mod insert;
 mod manifest_merge;
 
@@ -113,6 +116,11 @@ pub struct Engine {
     parquet_scan: Option<ParquetScan>,
     #[cfg(test)]
     before_insert_publish: Option<fn(&Engine, u64)>,
+    /// Publish attempts of an in-memory INSERT, including the call that runs
+    /// [`Self::before_insert_publish`]. One successful statement increments it
+    /// once.
+    #[cfg(test)]
+    insert_publish_count: AtomicU64,
     #[cfg(test)]
     after_gc_list: Option<fn()>,
     #[cfg(test)]
@@ -141,6 +149,12 @@ pub struct Engine {
     after_gc_stale_manifests: Option<fn() -> Result<()>>,
     #[cfg(test)]
     after_manifest_merge_begin: Option<fn(&Engine, TxnId)>,
+    #[cfg(test)]
+    after_compaction_begin: Option<fn(TxnId)>,
+    #[cfg(test)]
+    before_compaction_try_occupy: Option<fn(TxnId)>,
+    #[cfg(test)]
+    after_compaction_occupy_fail: Option<fn(TxnId)>,
     transactions: Arc<MetaTxnManager<dyn MetaStore>>,
     txn_timeout: Duration,
     objects: Arc<dyn ObjectStore>,
@@ -149,8 +163,10 @@ pub struct Engine {
     sessions: Mutex<BTreeMap<u64, String>>,
     protocol_sessions: Mutex<BTreeMap<u64, Arc<SessionState>>>,
     queries: Mutex<BTreeMap<u64, RunningQuery>>,
+    /// 连接、查询、导入与 Compaction 计数。刮取时只读原子量。
+    ops: Arc<OpsMetrics>,
     query_slots: Semaphore,
-    load_slots: Semaphore,
+    load_slots: Arc<Semaphore>,
     max_concurrent_queries: usize,
     queue_timeout: Duration,
     query_timeout: Duration,
@@ -186,7 +202,7 @@ pub struct Engine {
     table_gc: Arc<TableGcMetrics>,
     /// 查询固定 Snapshot 的内存注册表。
     snapshot_pins: Arc<SnapshotPinRegistry>,
-    /// `[storage.compaction]`，本片只使用 `manifest_merge` / `max_manifests`。
+    /// `[storage.compaction]`。
     compaction: StorageCompactionConfig,
     /// 是否已启动 Manifest 合并后台循环。
     manifest_merge_started: AtomicBool,
@@ -196,6 +212,14 @@ pub struct Engine {
     manifest_merge_notify: Arc<Notify>,
     /// 串行化后台合并与同步收口，避免收口返回后仍有在途对象读取。
     manifest_merge_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 是否已启动数据 Compaction 后台循环。
+    compaction_started: std::sync::atomic::AtomicBool,
+    /// 等待自动数据 Compaction 检查的表。
+    compaction_dirty: Arc<Mutex<HashSet<TableId>>>,
+    /// 唤醒自动数据 Compaction 循环。
+    compaction_notify: Arc<Notify>,
+    /// 正在执行数据 Compaction 的表及其当前维护事务。
+    compaction_inflight: Arc<Mutex<HashMap<TableId, TxnId>>>,
 }
 
 /// 引擎使用的表格式、提交器与扫描入口（M4 Q7）。
@@ -357,6 +381,25 @@ impl Engine {
         objects: Arc<dyn ObjectStore>,
         storage: impl FnOnce(Arc<SnapshotCache>) -> Result<EngineStorage>,
     ) -> Result<Self> {
+        Self::open_with_ops(
+            config,
+            metadata,
+            objects,
+            storage,
+            Arc::new(OpsMetrics::new()),
+        )
+    }
+
+    /// 与 [`Self::open_with_storage`] 相同，但使用调用方的指标注册表。
+    ///
+    /// HTTP 在 MetaStore 打开之前就要计数，因此进程先建好注册表再交给引擎。
+    pub fn open_with_ops(
+        config: &Config,
+        metadata: Arc<dyn MetaStore>,
+        objects: Arc<dyn ObjectStore>,
+        storage: impl FnOnce(Arc<SnapshotCache>) -> Result<EngineStorage>,
+        ops: Arc<OpsMetrics>,
+    ) -> Result<Self> {
         config.validate()?;
         let concurrency = config.server.max_concurrent_queries;
         if concurrency > Semaphore::MAX_PERMITS {
@@ -415,12 +458,22 @@ impl Engine {
             executor: DataFusionExecutor::with_memory_percent_and_metadata_cache(
                 memory_limit_percent,
                 metadata_cache,
+            )
+            .with_files_allowed_dirs(
+                config
+                    .storage
+                    .files_allowed_dirs
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .collect(),
             ),
             format,
             committer,
             parquet_scan,
             #[cfg(test)]
             before_insert_publish: None,
+            #[cfg(test)]
+            insert_publish_count: AtomicU64::new(0),
             #[cfg(test)]
             after_gc_list: None,
             #[cfg(test)]
@@ -449,6 +502,12 @@ impl Engine {
             after_gc_stale_manifests: None,
             #[cfg(test)]
             after_manifest_merge_begin: None,
+            #[cfg(test)]
+            after_compaction_begin: None,
+            #[cfg(test)]
+            before_compaction_try_occupy: None,
+            #[cfg(test)]
+            after_compaction_occupy_fail: None,
             transactions: Arc::new(MetaTxnManager::new(
                 metadata.clone(),
                 TxnOwner {
@@ -469,8 +528,9 @@ impl Engine {
             sessions: Mutex::new(BTreeMap::new()),
             protocol_sessions: Mutex::new(BTreeMap::new()),
             queries: Mutex::new(BTreeMap::new()),
+            ops,
             query_slots: Semaphore::new(concurrency),
-            load_slots: Semaphore::new(loads),
+            load_slots: Arc::new(Semaphore::new(loads)),
             max_concurrent_queries: concurrency,
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
@@ -490,6 +550,10 @@ impl Engine {
             manifest_merge_dirty: Arc::new(Mutex::new(HashSet::new())),
             manifest_merge_notify: Arc::new(Notify::new()),
             manifest_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+            compaction_started: std::sync::atomic::AtomicBool::new(false),
+            compaction_dirty: Arc::new(Mutex::new(HashSet::new())),
+            compaction_notify: Arc::new(Notify::new()),
+            compaction_inflight: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -501,6 +565,56 @@ impl Engine {
         self.close_all_sessions();
         self.background.shut_down();
         self.cleanup.drain();
+    }
+
+    /// 进程是否已开始拒绝新会话。
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// 连接、查询、导入与 Compaction 计数。与 `/metrics` 读的是同一份。
+    pub fn ops_metrics(&self) -> Arc<OpsMetrics> {
+        Arc::clone(&self.ops)
+    }
+
+    /// 当前已认证的协议会话数。
+    pub fn protocol_session_count(&self) -> u64 {
+        u64::try_from(self.protocol_sessions.lock().unwrap().len()).unwrap_or(u64::MAX)
+    }
+
+    /// 按库名和表名解析导入或 Compaction 的目标表。
+    pub async fn load_target(&self, database: &str, table: &str) -> Result<TableMeta> {
+        self.catalog_table(database, table).await
+    }
+
+    /// 本进程的事务管理器。Stream Load 用它保留 label。
+    pub fn txn_manager(&self) -> &dyn TxnManager {
+        self.transactions.as_ref()
+    }
+
+    /// 打开这张表的存储句柄。对象存储与进程组装时用的是同一份。
+    pub fn open_load_handle(
+        &self,
+        table: &TableMeta,
+    ) -> Result<Arc<dyn ferrolap_storage_api::TableHandle>> {
+        self.format.open(table, Arc::clone(&self.objects))
+    }
+
+    /// 本进程的提交器。
+    pub fn load_committer(&self) -> &dyn ferrolap_storage_api::Committer {
+        self.committer.as_ref()
+    }
+
+    /// 占用一个同步导入名额。名额随返回值的 Drop 释放，任务被取消也不会漏掉。
+    ///
+    /// 名额已满时返回 `ResourceExhausted`，消息与 SQL `INSERT` 相同。
+    pub fn try_acquire_load_slot(&self) -> Result<OwnedSemaphorePermit> {
+        self.load_slots.clone().try_acquire_owned().map_err(|_| {
+            Error::new(
+                ErrorKind::ResourceExhausted,
+                "server.max_concurrent_loads is full",
+            )
+        })
     }
 
     /// 非阻塞地拒绝新的后台任务和清理提交，不 join 工作线程。
@@ -566,6 +680,7 @@ impl Engine {
         self.spawn_table_gc_loop();
         self.spawn_unowned_prefix_gc_loop();
         self.start_manifest_merge_after_recovery();
+        self.start_compaction_after_recovery();
         Ok(())
     }
 
@@ -1425,6 +1540,23 @@ async fn run_cancellable<T>(
     .await
 }
 
+fn statement_kind(sql: &str) -> StmtKind {
+    let Ok(mut statements) = parse_statements(sql) else {
+        return StmtKind::Other;
+    };
+    let Some(statement) = statements.pop() else {
+        return StmtKind::Other;
+    };
+    match statement {
+        ParsedStatement::Ddl(_) => StmtKind::Ddl,
+        ParsedStatement::Sql(ast) => match ast.as_ref() {
+            Statement::Insert(_) => StmtKind::Insert,
+            Statement::Query(_) | Statement::Explain { .. } => StmtKind::Select,
+            _ => StmtKind::Other,
+        },
+    }
+}
+
 impl EmbeddedSession<'_> {
     /// Return this process-local session's identifier.
     pub fn id(&self) -> u64 {
@@ -1433,6 +1565,29 @@ impl EmbeddedSession<'_> {
 
     /// Parse and execute one SQL statement using this session's current database.
     pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
+        let started = tokio::time::Instant::now();
+        let kind = statement_kind(sql);
+        let result = self.execute_sql_inner(sql).await;
+        let status = match &result {
+            Ok(_) => QueryStatus::Ok,
+            Err(error) => OpsMetrics::query_status(error.kind()),
+        };
+        self.engine
+            .ops
+            .record_query(WireProtocol::Mysql, kind, status, started.elapsed());
+        if kind == StmtKind::Insert {
+            let load_status = match &result {
+                Ok(_) => LoadStatus::Success,
+                Err(error) => LoadStatus::from_error_kind(error.kind()),
+            };
+            self.engine
+                .ops
+                .record_load_request(LoadJob::Insert, load_status);
+        }
+        result
+    }
+
+    async fn execute_sql_inner(&self, sql: &str) -> Result<QueryOutput> {
         if self.engine.shutting_down.load(Ordering::SeqCst) {
             return Err(Error::internal("engine is shut down"));
         }
@@ -1529,6 +1684,9 @@ impl EmbeddedSession<'_> {
         let engine = self.engine;
         let current = self.state.database.lock().unwrap().clone();
         match statement {
+            ParsedStatement::Ddl(ferrolap_catalog::Ddl::AdminCompactTable { name }) => {
+                self.admin_compact(name).await
+            }
             ParsedStatement::Ddl(ddl) => {
                 // CREATE VIEW validates under the catalog's name claim, so an
                 // invalid CREATE OR REPLACE leaves the previous definition in place.
@@ -1660,6 +1818,58 @@ impl EmbeddedSession<'_> {
     }
 }
 
+impl EmbeddedSession<'_> {
+    async fn admin_compact(&self, name: ferrolap_catalog::TableName) -> Result<QueryOutput> {
+        let current = self.state.database.lock().unwrap().clone();
+        let database = name
+            .database
+            .as_deref()
+            .or(current.as_deref())
+            .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
+        let meta = self
+            .engine
+            .catalog
+            .table_by_name(self.engine.database(database).await?.id, &name.table)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::TableNotFound,
+                    format!("table '{database}.{}' not found", name.table),
+                )
+            })?;
+        let started = self.engine.start_data_compaction(&meta).await?;
+        let (status, txn, message) = match started {
+            crate::DataCompactionStart::Started { txn_id } => (
+                "STARTED",
+                txn_id.0.to_string(),
+                "compaction started".to_owned(),
+            ),
+            crate::DataCompactionStart::AlreadyRunning { txn_id } => (
+                "RUNNING",
+                txn_id.0.to_string(),
+                "compaction already running on this table".to_owned(),
+            ),
+            crate::DataCompactionStart::NotNeeded => {
+                ("OK", String::new(), "no compaction needed".to_owned())
+            }
+        };
+        rows(RecordBatch::try_from_iter([
+            (
+                "Status",
+                Arc::new(arrow::array::StringArray::from(vec![status])) as _,
+            ),
+            (
+                "TxnId",
+                Arc::new(arrow::array::StringArray::from(vec![txn.as_str()])) as _,
+            ),
+            (
+                "Message",
+                Arc::new(arrow::array::StringArray::from(vec![message.as_str()])) as _,
+            ),
+        ]))
+    }
+}
+
 fn database_name(name: &ObjectName) -> Result<&str> {
     match name.0.as_slice() {
         [part] => part.as_ident().map(|ident| ident.value.as_str()),
@@ -1756,6 +1966,24 @@ impl QueryBackend for Engine {
         Ok(Principal { user })
     }
 
+    fn on_connection_event(&self, event: ferrolap_protocol::ConnectionEvent) {
+        use ferrolap_common::RejectReason as OpsReason;
+        use ferrolap_protocol::{ConnectionEvent, RejectReason};
+        match event {
+            ConnectionEvent::Accepted => self.ops.connection_accepted(WireProtocol::Mysql),
+            ConnectionEvent::Closed => self.ops.connection_closed(WireProtocol::Mysql),
+            ConnectionEvent::Rejected(reason) => {
+                let reason = match reason {
+                    RejectReason::AccessDenied => OpsReason::AccessDenied,
+                    RejectReason::Limit => OpsReason::Limit,
+                    RejectReason::Closing => OpsReason::Closing,
+                    RejectReason::Invalid => OpsReason::Invalid,
+                };
+                self.ops.connection_rejected(WireProtocol::Mysql, reason);
+            }
+        }
+    }
+
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle> {
         self.open_backend_session(who, opts, None).await
     }
@@ -1833,6 +2061,8 @@ impl QueryBackend for Engine {
 #[cfg(test)]
 mod backend_tests;
 #[cfg(test)]
+mod files_tests;
+#[cfg(test)]
 mod float_cmp_tests;
 #[cfg(test)]
 mod mysql_function_tests;
@@ -1842,6 +2072,8 @@ mod s4_gc_phase_tests;
 mod s4_gc_tests;
 #[cfg(test)]
 mod s5a_manifest_merge_tests;
+#[cfg(test)]
+mod s6_compaction_tests;
 #[cfg(test)]
 mod staged_gc_tests;
 #[cfg(test)]

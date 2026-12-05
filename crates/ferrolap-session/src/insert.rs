@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::background::Background;
 use super::cleanup::CleanupSender;
-use super::manifest_merge::ManifestMergeWake;
+use super::compaction::PostCommitWake;
 use super::{EmbeddedSession, run_cancellable};
 
 impl EmbeddedSession<'_> {
@@ -142,6 +142,7 @@ impl EmbeddedSession<'_> {
                 // runs detached from this request and owns the transaction.
                 let gate = Arc::new(PublishGate::default());
                 engine.spawn_manifest_merge_loop();
+                engine.spawn_compaction_loop();
                 let task = engine.background.spawn(publish_detached(DetachedPublish {
                     committer: engine.committer.clone(),
                     table: table.id,
@@ -150,7 +151,7 @@ impl EmbeddedSession<'_> {
                     gate: gate.clone(),
                     cancel: cancel.clone(),
                     deadline,
-                    wake: engine.manifest_merge_wake(),
+                    wake: engine.post_commit_wake(),
                 }));
                 return await_publish(cancel, deadline, &gate, task).await;
             }
@@ -165,8 +166,13 @@ impl EmbeddedSession<'_> {
                             engine.transactions.commit_extras(transaction.handle()),
                             &|| {
                                 #[cfg(test)]
-                                if let Some(hook) = &engine.before_insert_publish {
-                                    hook(engine, query_id);
+                                {
+                                    engine
+                                        .insert_publish_count
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    if let Some(hook) = &engine.before_insert_publish {
+                                        hook(engine, query_id);
+                                    }
                                 }
                                 if Instant::now() >= deadline {
                                     return Err(Error::new(
@@ -192,6 +198,7 @@ impl EmbeddedSession<'_> {
                                 .transactions
                                 .on_committed(handle, &(&committed).into());
                             engine.schedule_manifest_merge(table.id);
+                            engine.schedule_data_compaction(table.id);
                             Ok(QueryOutput::Affected {
                                 rows: affected,
                                 last_insert_id: None,
@@ -295,7 +302,7 @@ struct DetachedPublish {
     gate: Arc<PublishGate>,
     cancel: CancellationToken,
     deadline: Instant,
-    wake: ManifestMergeWake,
+    wake: PostCommitWake,
 }
 
 async fn publish_detached(job: DetachedPublish) -> Result<QueryOutput> {

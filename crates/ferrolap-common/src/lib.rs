@@ -8,6 +8,9 @@
 mod config;
 mod error;
 mod id;
+mod ops_metrics;
+
+pub mod files_messages;
 
 pub use config::{
     AuthConfig, AuthUser, COMMIT_MAX_RETRIES_LIMIT, Config, DEFAULT_COMMIT_MAX_RETRIES, HttpConfig,
@@ -18,4 +21,8 @@ pub use config::{
 pub use error::{AlreadyExistsTarget, Error, ErrorKind, Result};
 pub use id::{
     ColumnId, DbId, JobKind, QueryId, SchedulingGroupId, TableId, TxnId, TxnState, Version,
+};
+pub use ops_metrics::{
+    CompactionKind, CompactionStatus, LoadJob, LoadPhase, LoadStatus, OpsMetrics, QueryStatus,
+    RejectReason, StmtKind, WireProtocol,
 };

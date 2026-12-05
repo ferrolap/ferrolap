@@ -1562,10 +1562,17 @@ name = "ferrolap-http"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
+ "bytes",
  "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-load",
+ "ferrolap-protocol",
  "ferrolap-session",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1573,11 +1580,19 @@ name = "ferrolap-load"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "async-trait",
+ "bytes",
  "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-sql",
  "ferrolap-storage-api",
  "ferrolap-types",
+ "futures",
+ "object_store",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1634,11 +1649,13 @@ dependencies = [
  "datafusion",
  "ferrolap-catalog",
  "ferrolap-common",
+ "ferrolap-load",
  "ferrolap-sql",
  "ferrolap-storage-api",
  "ferrolap-types",
  "futures",
  "object_store",
+ "parquet",
  "sqlparser",
  "tokio",
  "tokio-util",
@@ -1654,6 +1671,7 @@ dependencies = [
  "clap",
  "ferrolap-catalog",
  "ferrolap-common",
+ "ferrolap-http",
  "ferrolap-meta-local",
  "ferrolap-protocol",
  "ferrolap-protocol-mysql",
@@ -1682,6 +1700,7 @@ dependencies = [
  "ferrolap-types",
  "futures",
  "object_store",
+ "parquet",
  "sqlparser",
  "tokio",
  "tokio-util",
@@ -3275,6 +3294,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3510,6 +3539,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys",

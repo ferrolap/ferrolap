@@ -189,8 +189,8 @@ async fn disabled_merge_leaves_manifest_count_equal_to_inserts() {
 }
 
 #[tokio::test]
-async fn data_compaction_flag_does_not_merge_data_files() {
-    // enabled 只表示数据 Compaction；本片不得因该开关去归并数据文件。
+async fn data_compaction_can_run_alongside_manifest_merge() {
+    // enabled 打开数据 Compaction；Manifest 合并仍独立工作，可见行不变。
     let engine = engine_with("[storage.compaction]\nenabled = true\nmax_manifests = 4\n");
     let session = prepare(&engine).await;
     for id in 1..=10 {
@@ -198,9 +198,14 @@ async fn data_compaction_flag_does_not_merge_data_files() {
     }
     let table = first_table(&engine).await;
     engine.merge_due_manifests().await.unwrap();
+    engine.compact_due_tables().await.unwrap();
     let (_, snapshot) = current_snapshot(&engine, table).await;
     assert!(snapshot.manifests.len() as u32 <= 4);
-    assert_eq!(snapshot.summary.num_files, 10);
+    assert!(
+        snapshot.summary.num_files < 10,
+        "开启数据 Compaction 后应合并小文件，得到 {}",
+        snapshot.summary.num_files
+    );
     assert_eq!(count_star(&session).await, 10);
 }
 

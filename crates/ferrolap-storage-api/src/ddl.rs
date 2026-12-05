@@ -163,6 +163,11 @@ impl<'a> DdlExecutor<'a> {
                     )
                     .await?;
             }
+            Ddl::AdminCompactTable { .. } => {
+                return Err(Error::internal(
+                    "ADMIN COMPACT TABLE must be executed by the session engine",
+                ));
+            }
             Ddl::DropView { name, if_exists } => {
                 let database = match self.resolve_database(&name, current_database).await {
                     Err(error)

@@ -47,6 +47,7 @@ load_memory_global_limit = "30%"
 maintenance_memory_limit = "15%"
 non_query_memory_limit = "40%"
 meta_batch_max_ops = 1024
+# FILES() 可读的本地目录。空列表表示拒绝 FILES()。读取前会规范化路径并做目录边界检查。
 files_allowed_dirs = []
 
 # backend = "s3" 时必填（阶段 0 只支持 http，仅 MinIO 冒烟）。凭据只从环境变量
