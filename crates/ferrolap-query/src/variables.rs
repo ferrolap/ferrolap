@@ -208,3 +208,33 @@ fn set_value(expr: &Expr) -> Result<Option<String>> {
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::variable::VarProvider;
+
+    use super::*;
+
+    #[test]
+    fn transaction_read_only_reports_an_integer_type() {
+        let variables = SystemVariables::default();
+        for parts in [
+            vec!["@@session".to_owned(), "transaction_read_only".to_owned()],
+            vec!["@@transaction_read_only".to_owned()],
+            vec!["@@SESSION".to_owned(), "Transaction_Read_Only".to_owned()],
+            vec!["@@global".to_owned(), "transaction_read_only".to_owned()],
+        ] {
+            assert_eq!(
+                variables.get_type(&parts),
+                Some(DataType::Int64),
+                "{parts:?}"
+            );
+            assert_eq!(
+                variables.get_value(parts.clone()).unwrap(),
+                ScalarValue::Int64(Some(0)),
+                "{parts:?}"
+            );
+        }
+    }
+}
