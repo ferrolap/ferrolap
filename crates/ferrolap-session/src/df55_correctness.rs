@@ -1,0 +1,294 @@
+//! DataFusion 55.3.0 的两条正确性回归。
+//!
+//! 数据和 SQL 都是本仓库自拟的。行数先按算术算出，再与大内存执行对照。
+
+use std::panic::AssertUnwindSafe;
+use std::time::Duration;
+
+use arrow::array::Array;
+use arrow::util::display::array_value_to_string;
+use ferrolap_protocol::QueryOutput;
+use futures::{FutureExt, StreamExt};
+
+use super::{DataFusionExecutor, EmbeddedSession, Engine};
+
+const AMPLE_BYTES: usize = 1 << 20;
+const TIGHT_BYTES: usize = 8 << 10;
+const PARTITIONS: usize = 4;
+
+fn engine(bytes: usize) -> Engine {
+    let mut engine = Engine::open();
+    engine.executor =
+        DataFusionExecutor::with_memory_limit(bytes).with_target_partitions(PARTITIONS);
+    engine
+}
+
+enum Outcome {
+    Rows { names: Vec<String>, body: String },
+    Failed(String),
+    Panic(String),
+    TimedOut,
+}
+
+async fn run(bytes: usize, sql: &str) -> Outcome {
+    let engine = engine(bytes);
+    let session = engine.open_embedded_session();
+    let fut = AssertUnwindSafe(session.execute_sql(sql)).catch_unwind();
+    match tokio::time::timeout(Duration::from_secs(30), fut).await {
+        Err(_) => Outcome::TimedOut,
+        Ok(Err(payload)) => Outcome::Panic(panic_message(payload)),
+        Ok(Ok(Err(error))) => Outcome::Failed(error.to_string()),
+        Ok(Ok(Ok(output))) => outcome_rows(output).await,
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_owned();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    "非字符串 panic".to_owned()
+}
+
+async fn outcome_rows(output: QueryOutput) -> Outcome {
+    let QueryOutput::Rows { schema, mut stream } = output else {
+        return Outcome::Failed("非结果集".to_owned());
+    };
+    let names = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    let mut lines = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(error) => return Outcome::Failed(format!("流错误: {error}")),
+        };
+        for row in 0..batch.num_rows() {
+            let cells: Vec<String> = batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    if column.is_null(row) {
+                        "NULL".to_owned()
+                    } else {
+                        array_value_to_string(column, row).unwrap_or_else(|error| error.to_string())
+                    }
+                })
+                .collect();
+            lines.push(cells.join("\t"));
+        }
+    }
+    Outcome::Rows {
+        names,
+        body: if lines.is_empty() {
+            "(空)".to_owned()
+        } else {
+            lines.join("\n")
+        },
+    }
+}
+
+async fn rows_of(session: &EmbeddedSession<'_>, sql: &str) -> Outcome {
+    match session.execute_sql(sql).await {
+        Ok(output) => outcome_rows(output).await,
+        Err(error) => Outcome::Failed(error.to_string()),
+    }
+}
+
+fn body_of(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Rows { body, .. } => body.clone(),
+        Outcome::Failed(message) => format!("ERR {message}"),
+        Outcome::Panic(message) => format!("panic {message}"),
+        Outcome::TimedOut => "超时".to_owned(),
+    }
+}
+
+fn names_of(outcome: &Outcome) -> Vec<String> {
+    match outcome {
+        Outcome::Rows { names, .. } => names.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// 内连接匹配数、左连接总行数、未匹配左行数、匹配行上 `y` 的和。
+fn inequality_join(xs: i64, ys: i64) -> (i64, i64, i64, i64) {
+    let mut matched = 0i64;
+    let mut y_sum = 0i64;
+    let mut unmatched = 0i64;
+    for x in 1..=xs {
+        let mut hits = 0i64;
+        for y in 1..=ys {
+            if x < y {
+                hits += 1;
+                y_sum += y;
+            }
+        }
+        if hits == 0 {
+            unmatched += 1;
+        }
+        matched += hits;
+    }
+    (matched, matched + unmatched, unmatched, y_sum)
+}
+
+fn assert_rows(outcome: &Outcome, expected: &str, context: &str) {
+    assert_eq!(body_of(outcome), expected, "{context}");
+}
+
+fn assert_exhausted(outcome: &Outcome, context: &str) {
+    let Outcome::Failed(message) = outcome else {
+        panic!("{context}: 应返回资源耗尽，实际 {}", body_of(outcome));
+    };
+    assert!(
+        message.starts_with("resource exhausted:"),
+        "{context}: {message}"
+    );
+    assert!(
+        message.contains("27583"),
+        "{context}: 错误应指向 NestedLoopJoin 溢写问题 {message}"
+    );
+}
+
+async fn plan(sql: &str) -> String {
+    body_of(&run(AMPLE_BYTES, &format!("EXPLAIN {sql}")).await)
+}
+
+#[tokio::test]
+async fn order_by_alias_sorts_by_the_output_column() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    // 输出 price = 12 - 输入 price。升序是 9→3，然后 4→8。
+    // 子查询没有别名时，输入列保持未限定，55.3.0 会按输入 price 排序。
+    let queries = [
+        "SELECT price AS old_price, 12 - price AS price \
+         FROM (SELECT 4 AS price UNION ALL SELECT 9) ORDER BY price",
+        "SELECT price AS old_price, 12 - price AS price \
+         FROM (SELECT 4 AS price UNION ALL SELECT 9) ORDER BY 2",
+        "SELECT price AS old_price, 12 - price AS price \
+         FROM (SELECT 4 AS price UNION ALL SELECT 9) t ORDER BY price",
+        "SELECT price AS old_price, 12 - price AS price \
+         FROM (SELECT 4 AS price UNION ALL SELECT 9) t ORDER BY 2",
+    ];
+    for sql in queries {
+        let got = rows_of(&session, sql).await;
+        assert_eq!(names_of(&got), ["old_price", "price"], "{sql}");
+        assert_rows(&got, "9\t3\n4\t8", sql);
+    }
+}
+
+#[tokio::test]
+async fn group_by_order_by_alias_sorts_by_the_output_column() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    // 输入 4 出现两次，分组后仍是两行。排序键是输出列 12 - price。
+    let queries = [
+        "SELECT price AS old_price, 12 - price AS price \
+         FROM (SELECT 4 AS price UNION ALL SELECT 9 UNION ALL SELECT 4) \
+         GROUP BY price ORDER BY price",
+        "SELECT price AS old_price, 12 - price AS price \
+         FROM (SELECT 4 AS price UNION ALL SELECT 9 UNION ALL SELECT 4) \
+         GROUP BY price ORDER BY 2",
+    ];
+    for sql in queries {
+        let got = rows_of(&session, sql).await;
+        assert_eq!(names_of(&got), ["old_price", "price"], "{sql}");
+        assert_rows(&got, "9\t3\n4\t8", sql);
+    }
+}
+
+#[tokio::test]
+async fn values_swapped_names_sort_by_the_output_column() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    // 输出 column1 是原来的第二列 40、15、28。升序应为 15、28、40。
+    let bare = "SELECT column1 AS column2, column2 AS column1 \
+         FROM (VALUES (3, 40), (7, 15), (5, 28)) ORDER BY column1";
+    let aliased = "SELECT column1 AS column2, column2 AS column1 \
+         FROM (VALUES (3, 40), (7, 15), (5, 28)) v ORDER BY column1";
+    for sql in [bare, aliased] {
+        let got = rows_of(&session, sql).await;
+        assert_eq!(names_of(&got), ["column2", "column1"], "{sql}");
+        assert_rows(&got, "7\t15\n5\t28\n3\t40", sql);
+    }
+}
+
+#[tokio::test]
+async fn nested_loop_join_under_tight_memory_does_not_change_row_counts() {
+    let xs = 8_000i64;
+    let ys = 4i64;
+    let (inner, left_rows, unmatched, y_sum) = inequality_join(xs, ys);
+    let cross_n = xs * ys;
+
+    let cross = format!(
+        "SELECT COUNT(*) AS n FROM generate_series(1, {xs}) AS a(x) \
+         CROSS JOIN generate_series(1, {ys}) AS b(y)"
+    );
+    let theta = format!(
+        "SELECT COUNT(*) AS n FROM generate_series(1, {xs}) AS a(x) \
+         JOIN generate_series(1, {ys}) AS b(y) ON a.x < b.y"
+    );
+    let left = format!(
+        "SELECT COUNT(*) AS rows, \
+         SUM(CASE WHEN b.y IS NULL THEN 1 ELSE 0 END) AS unmatched, \
+         SUM(CASE WHEN b.y IS NULL THEN 0 ELSE b.y END) AS y_sum \
+         FROM generate_series(1, {xs}) AS a(x) \
+         LEFT JOIN generate_series(1, {ys}) AS b(y) ON a.x < b.y"
+    );
+
+    let cross_plan = plan(&cross).await;
+    let theta_plan = plan(&theta).await;
+    let left_plan = plan(&left).await;
+    // 55.3.0 把没有过滤条件的 CROSS JOIN 规划成 CrossJoinExec，不走 NestedLoopJoin 溢写。
+    assert!(
+        cross_plan.contains("CrossJoinExec"),
+        "CROSS JOIN 应是 CrossJoinExec\n{cross_plan}"
+    );
+    assert!(
+        !cross_plan.contains("NestedLoopJoinExec"),
+        "CROSS JOIN 不应是 NestedLoopJoinExec\n{cross_plan}"
+    );
+    assert!(
+        theta_plan.contains("NestedLoopJoinExec"),
+        "不等值连接应是 NestedLoopJoinExec\n{theta_plan}"
+    );
+    assert!(
+        left_plan.contains("NestedLoopJoinExec") && left_plan.contains("join_type=Left"),
+        "左连接应是 NestedLoopJoinExec Left\n{left_plan}"
+    );
+    assert!(
+        left_plan.contains("RoundRobinBatch(4)"),
+        "左连接探测侧应分成 4 个分区\n{left_plan}"
+    );
+
+    let left_expected = format!("{left_rows}\t{unmatched}\t{y_sum}");
+    assert_rows(
+        &run(AMPLE_BYTES, &cross).await,
+        &cross_n.to_string(),
+        "大内存 CROSS JOIN",
+    );
+    assert_rows(
+        &run(AMPLE_BYTES, &theta).await,
+        &inner.to_string(),
+        "大内存不等值连接",
+    );
+    assert_rows(
+        &run(AMPLE_BYTES, &left).await,
+        &left_expected,
+        "大内存左连接",
+    );
+
+    // 构建侧约 64KB。8KB 池放不下，NestedLoopJoin 若溢写，左连接会多出未匹配行
+    // （实测 31997 对 7997，匹配行的 y 之和仍是 20）。溢写被拒绝后应报资源耗尽。
+    assert_rows(
+        &run(TIGHT_BYTES, &cross).await,
+        &cross_n.to_string(),
+        "紧内存 CROSS JOIN",
+    );
+    assert_exhausted(&run(TIGHT_BYTES, &theta).await, "紧内存不等值连接");
+    assert_exhausted(&run(TIGHT_BYTES, &left).await, "紧内存左连接");
+}

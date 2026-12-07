@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 mod catalog;
+mod nlj_spill;
 pub use catalog::table_schema;
 mod files;
 mod float_cmp;
@@ -27,7 +28,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::DataFusionError;
 use datafusion::common::error::SchemaError;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
-use datafusion::execution::memory_pool::{FairSpillPool, MemoryConsumer};
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::physical_expr::PhysicalExpr;
@@ -104,6 +105,8 @@ pub struct DataFusionExecutor {
     storage_root: std::sync::Mutex<()>,
     /// `storage.files_allowed_dirs`。空列表表示拒绝 `FILES()`。
     files_allowed_dirs: std::sync::Arc<[std::path::PathBuf]>,
+    /// 覆盖 DataFusion `target_partitions`。`None` 时沿用其默认值（进程并行度）。
+    target_partitions: Option<usize>,
 }
 
 impl Default for DataFusionExecutor {
@@ -148,7 +151,7 @@ impl DataFusionExecutor {
         let counting = Arc::new(CountingMetadataCache::new(caches.metadata_cache_limit));
         caches = caches.with_file_metadata_cache(Some(counting.as_file_metadata_cache()));
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(FairSpillPool::new(bytes.max(1))))
+            .with_memory_pool(nlj_spill::pool(bytes.max(1)))
             .with_cache_manager(caches)
             .build()
             .expect("valid DataFusion runtime");
@@ -157,7 +160,17 @@ impl DataFusionExecutor {
             metadata_cache: counting,
             storage_root: std::sync::Mutex::new(()),
             files_allowed_dirs: std::sync::Arc::from([]),
+            target_partitions: None,
         }
+    }
+
+    /// 规划时使用固定的 `target_partitions`，而不是 DataFusion 按 CPU 数取的默认值。
+    ///
+    /// 不设置时行为不变。嵌套循环探测侧是否多分区取决于这个值，测试用它把
+    /// 计划钉死，避免结果随机器核数变化。
+    pub fn with_target_partitions(mut self, partitions: usize) -> Self {
+        self.target_partitions = Some(partitions.max(1));
+        self
     }
 
     /// Replace the directories `FILES()` may read.
@@ -339,6 +352,9 @@ impl DataFusionExecutor {
         let mut config = SessionConfig::new()
             .with_create_default_catalog_and_schema(false)
             .with_default_catalog_and_schema("ferrolap", database.unwrap_or(""));
+        if let Some(partitions) = self.target_partitions {
+            config = config.with_target_partitions(partitions);
+        }
         config.options_mut().sql_parser.enable_ident_normalization = false;
         let session = float_cmp::session_context(config, self.runtime.clone());
         mysql_functions::register(&session, database, variables.session_id);

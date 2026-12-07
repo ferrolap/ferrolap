@@ -1,0 +1,45 @@
+# 输出列别名与未限定输入列同名时，ORDER BY 按输出列排序。
+
+query II
+SELECT price AS old_price, 12 - price AS price FROM (SELECT 4 AS price UNION ALL SELECT 9) ORDER BY price
+----
+9 3
+4 8
+
+query II
+SELECT price AS old_price, 12 - price AS price FROM (SELECT 4 AS price UNION ALL SELECT 9) ORDER BY 2
+----
+9 3
+4 8
+
+query II
+SELECT price AS old_price, 12 - price AS price FROM (SELECT 4 AS price UNION ALL SELECT 9) t ORDER BY price
+----
+9 3
+4 8
+
+query II
+SELECT price AS old_price, 12 - price AS price FROM (SELECT 4 AS price UNION ALL SELECT 9 UNION ALL SELECT 4) GROUP BY price ORDER BY price
+----
+9 3
+4 8
+
+query II
+SELECT price AS old_price, 12 - price AS price FROM (SELECT 4 AS price UNION ALL SELECT 9 UNION ALL SELECT 4) GROUP BY price ORDER BY 2
+----
+9 3
+4 8
+
+query II
+SELECT column1 AS column2, column2 AS column1 FROM (VALUES (3, 40), (7, 15), (5, 28)) ORDER BY column1
+----
+7 15
+5 28
+3 40
+
+query II
+SELECT column1 AS column2, column2 AS column1 FROM (VALUES (3, 40), (7, 15), (5, 28)) v ORDER BY column1
+----
+7 15
+5 28
+3 40
