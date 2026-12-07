@@ -1,7 +1,7 @@
 # Ferrolap 数据导入模块详细设计
 
-> **状态**：草案 r6.5（Draft），供项目经理、架构师、存储引擎工程师、元数据工程师评审
-> **日期**：2026-11-13（Asia/Shanghai，UTC+8）；r6.5 于 2026-12-04 修订
+> **状态**：草案 r6.6（Draft），供项目经理、架构师、存储引擎工程师、元数据工程师评审
+> **日期**：2026-11-13（Asia/Shanghai，UTC+8）；r6.6 于 2026-12-07 修订
 > **作者角色**：数据接入工程师
 > **许可证**：Apache-2.0
 
@@ -21,6 +21,7 @@
 | **r6.3** | **2026-11-20 17:35** | 按数据接入、代码评审对 PR #7 的复核意见和架构师 M1 待决项结论做文字对齐：`CopyRecord` 的注释移出代码格式；`LoadTxnExt` 的适用类型补上 INSERT；`max_filter_ratio` 由整数千分比改为整数 ppm 并写明取整与比较规则（§4.6.2、§4.6.3、§8.3）；元数据引用改为 r2.7、存储引用改为 r3.14（建表顺序、`DataFileEntry.bucket_scheme_version`、`ScanRequest` 去掉 `snapshot`）。无线格式变更：接入自有 `l/*`、`c/stage/` 值尚未实现，`max_filter_ratio` 由千分比改为 ppm 只是对草案字段的修正，不涉及已冻结的 v1 值（`TableHead` / `TxnRecord` / `LabelRecord`） |
 | **r6.4** | **2026-11-20 19:32** | 按架构师决定：§3、§4、§5.6 同步 label 重复错误、`TxnInfo` 事务查询接口及阶段 1 `prepare` 调用。 |
 | **r6.5** | **2026-12-04 18:10** | 按议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)（架构师已裁定；来源 [#18](https://github.com/ferrolap/ferrolap/issues/18) 第 7 项）回写提交期 `LabelTaken` 的响应形态，实现见 [#128](https://github.com/ferrolap/ferrolap/pull/128)（`556dbf9`；#128 只实现事务层，HTTP 映射随 M6 实现）：§3.3、§4.6.1、§5.3 写明提交期不重读事务、响应省略 `ExistingJobStatus`；begin 路径继续按 `existing_state` 填写；错误码 1105 / HY000，不用 1062；§16.5 把该项移入已定。无其他语义变更。 |
+| **r6.6** | **2026-12-07 10:40** | 按议题 [#144](https://github.com/ferrolap/ferrolap/issues/144)（架构师已裁定，记录见 `docs/design/decisions/2026-12-07-stream-load-json.md`）回写 Stream Load `format=json` 的七项用户可见行为：① §7.2 重写：值映射（标量取与 CSV 相同的文本再走共用 cast，数字保留原字面量，对象 / 数组压缩成 JSON 文本，JSON `null` 为 SQL NULL）；JSON 解码改用 serde_json（需在 `ferrolap-load` 打开 `raw_value`，不开 `arbitrary_precision`），不使用 arrow-json、不新增其直接依赖。② §8.1 / §8.2 增加 JSON 的行级与整体语法两类错误；NDJSON 坏行、非对象行、超长行与数组中的非对象元素计入过滤行，单对象或外层数组的语法错误使事务失败，空行跳过且不计数。③ 缺键为 NULL、多余键忽略、大小写折叠后撞车的键过滤该行。④ `columns` 在 JSON 下为列名子集，含 `=` 返回 `Unsupported`（§5.2）。⑤ `strip_outer_array` 与 `read_json_by_line` 同为 true 在解析 header 时拒绝，不占 label。⑥ 空请求体与只含空白的请求体在三种模式下都是 0 行成功提交。⑦ 单条记录上限沿用 1 MiB，外层数组必须流式拆分元素。另：§5.7 的“JSON 原生类型”表述改为统一读成 Utf8 源列；§15 补测试项；§16.1 登记 #144。无其他语义变更。 |
 
 ---
 
@@ -49,7 +50,7 @@
 | MVP §10.1 | P1、P4、P8 在待决 | P1（object_store 0.13，opendal 阶段 3）、P4、P8（Flight SQL 阶段 4）**已定**；决策 4 范围：opensrv、openraft 可直接依赖 | D6、D10 出处改为 main §10.1 |
 | 架构决策文档第 7 节 | `COPY INTO` / Stage “放在阶段 0 之后” | **“放在阶段 2”**；路线图阶段 2 加入 `COPY INTO` / Stage | 与项目经理决定 1 一致；r0 §1.2 的“PR 描述与正文不一致”已消解 |
 | 架构决策文档“需要 Wei 决策的事项” | 标题 | 改为 **“已定决策”**，决策 4 写明 Wei 2026-11-13 确认的范围 | 出处名称更新 |
-| 架构决策文档依赖表 | parquet 58.x、arrow-flight 58.x | Ferrolap 用 **parquet 59.x**（MVP 钉 59.3.2）、arrow-flight 59.x `flight-sql` | §7 arrow-csv/arrow-json 随 arrow 59.x |
+| 架构决策文档依赖表 | parquet 58.x、arrow-flight 58.x | Ferrolap 用 **parquet 59.x**（MVP 钉 59.3.2）、arrow-flight 59.x `flight-sql` | §7 arrow-csv 随 arrow 59.x；JSON 解码用 serde_json，不引入 arrow-json 直接依赖（§7.2，#144） |
 | `NOTICE` | 当时 4 行（含一句设计参考说明，尚未包含第三方代码） | 当时该句已移到 `README.md`，正文只保留项目声明（这是 `4a2d2bb` 当时的内容，不代表此后 NOTICE 的行数） | §12.2：引入 librdkafka 等第三方代码时，须在 `NOTICE` / 第三方清单补声明 |
 | `README.md`、`docs/README.md`、`LICENSE` | — | 仅 README 一句措辞；其余无差异 | 无 |
 
@@ -238,7 +239,7 @@ U4、U5（DECIMAL 余项）、U6、U10 仍待实现或与 SQL / 产品对齐，�
                    ▼
    ┌────────────────────────────────────────────────────┐
    │ 导入层 ferrolap-load（解码 → 列映射/表达式 → 类型转换 → 过滤计数）│  ← 本文负责
-   │   CSV / JSON 解码器（arrow-csv / arrow-json，arrow 59.x）│
+   │   CSV 解码器（arrow-csv，arrow 59.x）/ JSON 解码器（serde_json）│
    │   表达式与类型转换：DataFusion PhysicalExpr（与查询共用注册表）│
    │   LoadTxn：label、状态、统计、超时、取消、内存配额        │
    └───────────────┬────────────────────────────────────┘
@@ -728,10 +729,10 @@ LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `
 | `format` | **csv、json**【已定】；**不做 Parquet**（P-5） | 其他值（含 parquet）`Fail` + `Unsupported`；Parquet 只走 `FILES()`（§7.3） |
 | `column_separator` | **必做**【已定】 | 支持 `\x01` 形式与多字符分隔符【建议】 |
 | `row_delimiter` / `line_delimiter` | **必做** | 【建议】两个名字都接受；同时出现且不同 → 报错 |
-| `columns` | **MVP 只做列名映射**【已定，MVP §7.2；P-11】 | 表达式 `c=expr` 的实现路径已定（AR-2，§5.7），**排期为阶段 1**（P-11）。MVP 中含 `=` 时返回 `Unsupported` |
+| `columns` | **MVP 只做列名映射**【已定，MVP §7.2；P-11】 | 表达式 `c=expr` 的实现路径已定（AR-2，§5.7），**排期为阶段 1**（P-11）。MVP 中含 `=` 时返回 `Unsupported` JSON 下的语义见 §7.2：本片只接受列名，作为要装入的列的子集（#144） |
 | `skip_header` / `skip_lines` | **必做** | 【建议】两个名字都接受 |
-| `strip_outer_array` | **必做**【已定】 | JSON |
-| `read_json_by_line` | **必做【已定·项目经理 2026-11-13 决定】** | NDJSON；与 `strip_outer_array=true` 同时出现 → 报错【建议】 |
+| `strip_outer_array` | **必做**【已定】 | JSON；默认 false。与 `read_json_by_line=true` 同时为 true → 解析 header 时拒绝（#144，§7.2） |
+| `read_json_by_line` | **必做【已定·项目经理 2026-11-13 决定】** | NDJSON；默认 false。与 `strip_outer_array=true` 同时为 true → **【已定·架构师，#144】** 解析 header 时拒绝，不占 label，不规定谁优先（错误类别与其他非法 header 相同，`InvalidArgument`） |
 | `enclose` / `escape` | **必做【已定·项目经理 2026-11-13 决定】** | 单字节字符；`trim_double_quotes` 后续 |
 | `max_filter_ratio` | **必做**【已定；项目经理 2026-11-13 决定再次确认】 | §8.3 |
 | `strict_mode` | **必做，默认 false【已定·项目经理 2026-11-13 决定】** | §8.2 |
@@ -742,6 +743,8 @@ LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `
 | `timezone` | 【待对齐】 | DATETIME 解析需要；与会话 `time_zone` 一致 |
 | `compress_type` | 后续 | |
 | `partitions`、`merge_type`、`delete`、`partial_columns`、`sequence_col`、`hidden_columns` | **不支持**（不另发明这些 HTTP API 做 UPSERT/DELETE，D13） | 阶段 0 只有明细模型、只有默认分区。阶段 1 Unique/PK 表走全行按键 UPSERT，不靠这些 header |
+
+**JSON 与 CSV 专用 header 的关系【建议·#144 未单独裁定，请架构师确认】**：`format=json` 时，CSV 专用的 `column_separator`、`row_delimiter` / `line_delimiter`、`enclose`、`escape`、`skip_header` / `skip_lines` 不起作用；静默忽略会违反上一段“语义性 header 不能静默忽略”，因此【建议】在解析 header 时以 `InvalidArgument` 拒绝。反过来，`format=csv` 时 `strip_outer_array=true` 或 `read_json_by_line=true` 同样拒绝（值为 false 可以接受）。这样以后若要放宽，不会改变已有语句的含义。
 
 未知 header：**忽略并在响应警告中列出**【已定·项目经理 2026-11-13 决定，U2】，不要严格报错。上表「不支持」的语义性 header 必须报错，不能静默忽略。
 
@@ -827,7 +830,7 @@ axum handler
 
 **【已定·架构师 2026-11-13 确认】** `columns` 中的 `c=expr` 和 `where` 用 `ferrolap-sql`（MySQL 方言）解析，转成 DataFusion `Expr`，由 `ferrolap-load` 自己编译成 `PhysicalExpr`，在 `RecordBatch` 上做投影和过滤。与查询共用同一个函数注册表和类型转换规则，不自写求值器：由调用方注入同一份 `FunctionRegistry` / `SessionState`；`ferrolap-load` 可依赖 datafusion，禁止依赖 `ferrolap-query`（§2.2）。
 
-- 【建议】流程：源列按 CSV/JSON 读成 Utf8（或 JSON 原生类型）的“源 schema” → 表达式在源 schema 上求值 → 再按目标列类型转换（§7.4）。`where` 过滤掉的行计入 `NumberUnselectedRows`，不计入过滤率。
+- 【建议】流程：源列按 CSV/JSON 一律读成 Utf8 的“源 schema”（JSON 的取值规则见 §7.2，不按原生类型解码，#144） → 表达式在源 schema 上求值 → 再按目标列类型转换（§7.4）。`where` 过滤掉的行计入 `NumberUnselectedRows`，不计入过滤率。
 - 表达式求值出错（例如函数报错）与类型转换失败的区别：函数计算得到的 NULL 不算转换失败【建议】。
 - **【已定·项目经理 2026-11-13 决定】（P-11）**：MVP 只做列名映射；`columns` 表达式与 `where` 放阶段 1。MVP 收到表达式或 `where` 时返回 `Unsupported`。
 
@@ -865,12 +868,78 @@ axum handler
 - **`enclose` / `escape`【已定·项目经理 2026-11-13 决定】**：映射到 arrow-csv 的 quote / escape 配置；`enclose` 包围的字段内可以出现列分隔符和行分隔符，因此切块逻辑必须感知引号状态（跨 chunk 的引号字段是测试重点，§15）。
 - NULL：`\N` 表示 NULL，空字段表示空字符串【建议】。
 - 列数不匹配：计为过滤行，与 `strict_mode` 无关。
+- 单行上限：一条物理行（含引号与分隔符，不含行分隔符）最多 **1 MiB**（1,048,576 字节），超出计为过滤行并跳到下一个行分隔符，不缓存其余部分。同一个上限也用于 JSON 的单条记录（§7.2）；不新增配置项。
 
 ### 7.2 JSON
 
-- 解码：arrow-json。三种输入：单个对象；`strip_outer_array = true` 的数组；**`read_json_by_line = true` 的按行对象流（NDJSON）【已定·项目经理 2026-11-13 决定】**。arrow-json 原生支持按行对象流；外层数组需要导入层流式拆分（不能把 10GB 数组整体读进内存）。
-- 字段匹配：键名 = 列名，列名大小写不敏感（`IdentifierPolicy`，MVP §6.8）；`jsonpaths` 后续。
-- JSON 列（MVP §6.5：`JSON` ↔ Utf8）：嵌套对象原样序列化为字符串。
+**【已定·架构师裁定，议题 [#144](https://github.com/ferrolap/ferrolap/issues/144)】** 本节是 Stream Load `format=json` 的行为规定；`FILES()` 的 JSON/NDJSON 落地时共用本节规则（P-5），不另立行为。记录见 `docs/design/decisions/2026-12-07-stream-load-json.md`。
+
+#### 7.2.1 解码与依赖
+
+- 解码用 **serde_json**（`ferrolap-load` 已直接依赖）。**不使用 arrow-json，也不新增 arrow-json 的直接依赖**（它只作为 arrow 的传递依赖留在锁文件里）。此前写的“arrow-json 原生支持按行对象流”不再作为依据。
+- 数字必须保留请求体里的原始字面量文本，不经过 `f64` 往返，否则 DECIMAL / BIGINT 会丢精度。做法：把每个值先读成 `serde_json::value::RawValue`，再按首个非空白字节判断类型。这要求在 `ferrolap-load` 的 `serde_json` 上**打开 `raw_value` feature**；**不开 `arbitrary_precision`**（它会改变整个工作区里 `serde_json::Number` 的表示，影响其他 crate 的 JSON 编码）；也不开 `preserve_order`。不得依赖其他 crate 恰好把 `raw_value` 带进依赖图，必须在 `ferrolap-load/Cargo.toml` 里写明。
+- 三种输入（均已定）：
+  - 单个对象（`strip_outer_array` 与 `read_json_by_line` 都为 false，默认）：整个请求体是一个 JSON 对象。
+  - `strip_outer_array = true`：整个请求体是一个数组，元素是对象。
+  - **`read_json_by_line = true`**【已定·项目经理 2026-11-13 决定】：按行对象流（NDJSON），行分隔符是 `\n`；行尾的 `\r` 当作空白。
+  - 两个开关同时为 true：解析 header 时拒绝，见 §5.2。
+- 字段匹配：键名 = 列名，列名大小写不敏感（`IdentifierPolicy`，MVP §6.8；代码里用 `column_name_matches`）；`jsonpaths` / `json_root` 后续。
+
+#### 7.2.2 值如何写入各列（#144 第 1 项）
+
+JSON 值先变成与 CSV 同样的文本，再走 §7.4 / §8.2 与查询共用的 cast（源列统一是 Utf8，见 §5.7）：
+
+| JSON 值 | 变成的文本 | 说明 |
+| --- | --- | --- |
+| 数字 | 请求体里的原始字面量，原样不变（`1.10`、`12345678901234567890`、`1e2` 都不改写） | 之后能否转成目标类型由共用 cast 决定，与 CSV 的同一文本一致 |
+| 字符串 | 反转义后的内容 | 总是字面文本：内容恰为 `\N` 的字符串**不是** NULL，空字符串是空字符串（与 CSV 中被引号包住的字段一致）。写入 VARBINARY 时取该文本的 UTF-8 字节 |
+| `true` / `false` | 文本 `true` / `false` | |
+| `null` | SQL NULL | 目标列是 NOT NULL 时过滤该行（与 CSV 的 `\N` 相同） |
+| 对象、数组 | 压缩后的 JSON 文本 | 去掉字符串之外的空白，其余原样：键的顺序、重复键、字符串转义、数字字面量都不变；不经过 `serde_json::Value` 往返（`Value` 会排序键并把浮点规范化）。写入 JSON 列时可直接装入；写入其他类型的列时同样走 cast |
+
+- **对象或数组写入非 JSON 类型的列时，只要转换失败，就过滤该行，不受 `strict_mode` 影响，也不写 NULL**（§8.2）。例：对象写入 INT、DATE、BOOLEAN 列；写入 VARCHAR / VARBINARY 列则能成功，超长仍按 §7.4 过滤。
+- 标量的转换失败按 §8.2 原有规则处理（`strict_mode=false` 且目标列可空则写 NULL，`strict_mode=true` 或目标列 NOT NULL 则过滤）。
+- 写入 JSON 列的 JSON 字符串值按“字符串内容”处理，因此内容必须自己是合法 JSON 才能装入（例如 `"abc"` 的内容 `abc` 不是合法 JSON，按 §7.4 属转换失败；要装入 JSON 字符串 `"abc"` 需写成 `"\"abc\""`）。数字、`true` / `false` 与对象、数组都可以直接装入。
+- JSON `null` 只会得到 SQL NULL，不会得到 JSON 的 `null` 值。
+- 嵌套深度受 serde_json 默认的 128 层递归上限约束，超出按语法错误处理（计入过滤行还是事务失败取决于下一节的位置）。
+
+#### 7.2.3 畸形数据（#144 第 2 项）
+
+| 位置 | 情形 | 处理 |
+| --- | --- | --- |
+| NDJSON | 一行不是合法 JSON；合法但不是对象（含 `null`、数组、标量）；单行超过 1 MiB | **过滤行**，计入 `NumberFilteredRows` 和过滤率 |
+| NDJSON | 空行或只含空白的行，包括正文末尾的换行 | **跳过**，不算过滤行，也不计入总行数 |
+| 数组 | 元素是合法 JSON 但不是对象 | **过滤行** |
+| 数组 | 元素不是合法 JSON（无法定位到单条记录）；外层不是数组；`]` 之后还有非空白内容；数组未闭合 | **事务失败**（abort，`Fail`） |
+| 单对象 | 语法错误；请求体不是对象；对象之后还有非空白内容（例如两个对象连写） | **事务失败** |
+
+- 过滤行与 `strict_mode` 无关（与 CSV 的列数不匹配相同），计入 `NumberFilteredRows`，记录错误样本，参与 `max_filter_ratio` 的提前失败判定（§8.3）。
+- 错误样本里的行号：NDJSON 用从 1 开始的物理行号（空行也占行号）；数组用元素序号（从 1 开始）。预览取原文前若干字节，截断方式与 CSV 一致。
+- 请求体中的非法 UTF-8 属于语法错误，按所在位置处理。
+
+#### 7.2.4 键与列（#144 第 3、4 项）
+
+- **缺键**：该列取 NULL。目标列是 NOT NULL 时，该行被过滤（“NULL 写入 NOT NULL 列”，§8.1）。当前列元数据没有“列默认值”，CSV 对没有列出的列也是取 NULL，因此 JSON 与它一致；日后若加入列默认值，缺键与 CSV 未列出的列同时改用默认值，不另立规则。
+- **多余键**（表里没有对应列的键）：忽略，不报错、不计数。
+- **大小写折叠后撞车的两个键**（包括完全相同的重复键，例如 `{"a":1,"A":2}`）：过滤该行，原因写“重复键”。
+- **`columns`**：本片只接受列名，作为**要装入的列的子集**，与 CSV 的 `columns` 共用同一套名字解析：列名按大小写不敏感匹配；名字不存在返回列不存在错误（`ColumnNotFound`）；名字重复返回 `InvalidArgument`；这些错误都在解析 header 时给出，此时尚未占 label。列表的顺序对 JSON 没有意义，只决定集合。
+  - 列表里的列按键取值（缺键为 NULL）；**没有列出的列取 NULL，即使 JSON 里有对应的键也不读**（与 CSV 没有列出的列同样处理）。没有列出的列是 NOT NULL 时，每一行都会被过滤，这与 CSV 一致，不在解析 header 时额外检查。
+  - 含 `=` 的表达式（`col=expr`）在本片对 JSON 同样返回 `Unsupported`，与 CSV 相同，阶段 1 才做（§5.7）。
+  - 没有 `columns` 时，所有表列都按键取值。
+
+#### 7.2.5 空请求体（#144 第 6 项）
+
+三种模式下，**空请求体**或**只含空白的请求体**都是 0 行成功：`NumberTotalRows = 0`，`Status = Success`。它与 CSV 空请求体的行为完全一致：照常开启事务并提交，提交会产生一个没有数据文件的新表版本（版本号加 1）。数组模式下 `[]` 同样是 0 行成功。
+
+#### 7.2.6 记录大小与流式解析（#144 第 7 项）
+
+- 单条记录上限沿用 CSV 的 **1 MiB**（1,048,576 字节；恰为该值可以通过，超过才算超限），**不新增配置项**。记录的大小从第一个非空白字节算起，到该记录结束，不含前后的空白、记录之间的逗号和行分隔符。
+- NDJSON 的一行超过上限：过滤行，并跳到下一个 `\n`，不缓存其余部分（与 CSV 的超长行相同）。
+- 单对象请求体超过上限，或数组中的某个元素超过上限：**事务失败**。超过的那一刻就失败，不继续读取后面的字节。
+- **外层数组必须流式拆分元素，不得把整个请求体读进内存。** 请求体上限是 `http.stream_load_max_bytes = 10GB`（§5.1），数组模式下导入层要自己做一个跨 chunk 的元素边界扫描：记录字符串与转义状态和括号深度，在最外层逗号处切出一个元素，再交给 serde_json 解析；内存最多只缓存一个未完成的元素（≤ 1 MiB）和当前批。serde_json 的流式反序列化只处理“连续的多个顶层值”，不能直接用在外层数组上。
+- 批的切分沿用 §7.1：每批 8192 行**或**按字节切分，取先到者，避免一批里全是接近 1 MiB 的记录。
+- 请求体累计字节数超过 10GB 仍是事务失败，与 CSV 共用同一处检查。
+
 
 ### 7.3 Parquet
 
@@ -889,7 +958,7 @@ axum handler
 | DECIMAL(p,s) | 非数字文本 → 转换失败；整数位超出精度时 Ferrolap 的处理（过滤 / 报错）【待定，U5】；小数位超出 scale 时舍入还是过滤【U5】 |
 | DATE / DATETIME | `YYYY-MM-DD`、`YYYY-MM-DD HH:MM:SS[.ffffff]`；`timezone` 待对齐 |
 | CHAR/VARCHAR(n) | 超长 → 过滤行，与 strict_mode 无关；**按 utf8mb4 字符计长**（最多 4n 字节，**【已定·架构师 2026-11-13 确认】**）。检查在导入层，检查函数放 `ferrolap-types`，sql / storage / load 共用 |
-| JSON | 校验是否为合法 JSON【建议】；非法 → 转换失败 |
+| JSON | 校验是否为合法 JSON【建议】；非法 → 转换失败。来自 JSON 请求体时，字符串值取反转义后的内容再校验，数字、布尔和对象、数组的文本本身即合法 JSON（§7.2.2） |
 | VARBINARY | CSV 中的编码方式【待对齐】 |
 
 ---
@@ -900,9 +969,11 @@ axum handler
 
 | 类别 | 例子 | 处理 |
 | --- | --- | --- |
-| 请求级 | 认证失败、库表不存在、header 非法/不支持、label 已存在、`max_concurrent_loads` 超限 | 不开始事务或立即 abort；`Fail` / `Label Already Exists` |
+| 请求级 | 认证失败、库表不存在、header 非法/不支持（含 `strip_outer_array` 与 `read_json_by_line` 同时为 true）、label 已存在、`max_concurrent_loads` 超限 | 不开始事务或立即 abort；`Fail` / `Label Already Exists` |
 | 行级数据质量 | 列数不对、类型转换失败（strict_mode=true）、转换得 NULL 写入 NOT NULL 列、超长 | 计入 `NumberFilteredRows`，记录错误样本，继续导入 |
+| JSON 记录级（#144） | NDJSON 的坏行、非对象行、超 1 MiB 行；数组中的非对象元素；大小写折叠后撞车的键；缺键使 NOT NULL 列为 NULL | 计入 `NumberFilteredRows`，记录错误样本，继续导入；与 `strict_mode` 无关。空行跳过，不计数 |
 | 事务级 | 超时、请求体超限、客户端断开、存储写入失败、`ResourceExhausted`、提交冲突重试用尽、提交前文件核对失败、过滤率超限 | abort；`Fail` + `Message` |
+| JSON 整体语法（#144） | 单对象请求体或外层数组的语法错误、无法定位到单条记录；形态不符（要数组却得到对象，反之亦然）；`]` 或对象之后还有非空白内容；单对象请求体或数组元素超过 1 MiB | abort；`Fail` + `Message`（已读入并写入的行随事务回滚） |
 
 ### 8.2 strict_mode（【已定·项目经理 2026-11-13 决定】支持，默认 false）
 
@@ -916,6 +987,7 @@ Ferrolap 对应规则（strict_mode 作用于 Stream Load；阶段 1 的批量�
 | 非 NULL，**转换失败**（非数字文本、整数溢出、非法日期、非法 JSON） | NULL | 可空 | **写 NULL**（不计入过滤行） | **过滤** |
 | 非 NULL，转换失败 | NULL | NOT NULL | **过滤**（NULL 进 NOT NULL 列） | **过滤** |
 | 列数不匹配、VARCHAR 超长 | — | 任意 | 过滤（与 strict_mode 无关） | 过滤 |
+| JSON 的对象 / 数组写入非 JSON 类型的列，转换失败（#144） | NULL | 任意 | **过滤**（不写 NULL） | **过滤** |
 | 表达式（`columns` 中的函数）结果为 NULL | NULL | 可空 / NOT NULL | 不算转换失败；NOT NULL 列则过滤 | 同左 |
 | DECIMAL 整数位超范围 | — | — | 【待实测，U5】 | 【待实测，U5】 |
 
@@ -1166,12 +1238,12 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 
 | 层次 | 内容 | 时机 |
 | --- | --- | --- |
-| 单元 | header 解析（别名、冲突、`timeout` 截断与警告）；CSV/JSON 解码边界（`\N`、空字段、`enclose`/`escape`、引号字段跨 chunk、多字节分隔符、UTF-8 截断、NDJSON 空行）；strict_mode 两种取值的转换矩阵（§8.2 表格逐行）；`max_filter_ratio` 计算；label 状态机 | 每个 PR |
+| 单元 | header 解析（别名、冲突、`timeout` 截断与警告）；CSV/JSON 解码边界（`\N`、空字段、`enclose`/`escape`、引号字段跨 chunk、多字节分隔符、UTF-8 截断、NDJSON 空行）；JSON：数字字面量不丢精度（大整数、高精度 DECIMAL）、字符串 / 布尔 / null / 对象 / 数组各自的文本、缺键 / 多余键 / 折叠撞车键、`columns` 子集与错误、两个开关同为 true 被拒且不占 label、空体与空白体、1 MiB 边界（NDJSON 行与单对象 / 数组元素）、跨 chunk 的数组元素切分、坏行与非对象行计入过滤率；strict_mode 两种取值的转换矩阵（§8.2 表格逐行）；`max_filter_ratio` 计算；label 状态机 | 每个 PR |
 | 模糊测试 | 解码器：任意字节输入不 panic、不超内存 | 每日 |
 | 属性测试 | “txn 为 VISIBLE ⇔ 数据可见”；同 label 并发 N 次在 begin 即只成功一次；ABORTED 的 label 可复用（含 S8：Conflict 后 abort 再以同一 label 重试成功）；提交时 `PreconditionFailed`（label 被改写）的映射 | 每个 PR |
 | 故障注入 | 在 begin 后、写文件中、finish 后、提交批次前、提交批次后、响应前 kill；重启后 PREPARE 被置 ABORTED、PREPARED 保留、孤儿文件被 GC；提交前删掉一个数据文件，验证提交前核对使导入 `Fail` | 每个 PR（小规模）/ 每日 |
 | 兼容性 | 常见 Stream Load curl 示例原样回放；DataX / Flink connector 冒烟【待选定清单】 | 每日 |
-| 规模 | 10GB CSV：RSS 不随文件线性增长；全部导入内存不超过配置比例；TPC-H 派生 SF10 经 Stream Load 与 FILES() 导入后行数一致（数据由 `tpchgen` 运行时生成，不入库，MVP §8） | 每日 / 每周 |
+| 规模 | 10GB CSV 与 10GB 外层数组 JSON：RSS 不随文件线性增长；全部导入内存不超过配置比例；TPC-H 派生 SF10 经 Stream Load 与 FILES() 导入后行数一致（数据由 `tpchgen` 运行时生成，不入库，MVP §8） | 每日 / 每周 |
 | 超时与断连 | `timeout` 到期、超过上限被截断、客户端中途断开、`Expect: 100-continue` 下认证失败不读请求体；启动时宽限期检查（超时上限 ≥ `orphan_grace_period` 时拒绝启动） | 每个 PR |
 | 资源 | `max_files_per_table` 在 writer 预检 / 写入中 / 提交终检三次触发时的响应（S7）；`max_concurrent_loads` / `max_concurrent_background_loads` 超限直接返回 `ResourceExhausted`（A-11）；超过单次内存上限提前 flush；不得因维护 / Routine Load 占用而把同步导入打成 `ResourceExhausted`；只有这次同步导入自身会使同步导入合计超过 30% 才对该导入返回 `ResourceExhausted`（§4.5）；TRUNCATE 后提交返回 `Conflict` 且不 rebase（S10） | 每个 PR |
 | ErrorURL | 只保存前 N 条；需认证；保留期到期删除 | 每个 PR |
@@ -1197,6 +1269,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | P-12 | Iceberg 增量导入不进阶段 0/1/2 必达范围，随可选 M9 之后再评估 | 项目经理 2026-11-13 决定 |
 | U1、U2、U3、U7、U9 | 自动 label 为 `ferrolap_` + UUIDv7；未知 header 忽略并警告；过滤率中途超限提前失败；`INSERT ... WITH LABEL` 阶段 1 再加；警告用 `Message` 追加并加 `Warnings` | 项目经理 2026-11-13 决定 |
 | #111（来自 #18 第 7 项） | 提交期 `LabelTaken` 的响应省略 `ExistingJobStatus`（不填 `"UNKNOWN"`，不重读事务）；begin 路径按 `existing_state` 填写；HTTP `Label Already Exists`，MySQL 1105 / HY000，不用 1062 | 架构师裁定；实现 #128（#128 只实现事务层，HTTP 映射随 M6 实现） |
+| #144（Stream Load `format=json`） | 七项行为见 §7.2 与 §5.2：值映射用同一文本再走共用 cast、数字保留原字面量；坏行 / 非对象行过滤，整体语法错误使事务失败，空行跳过；缺键 NULL、多余键忽略、折叠撞车过滤；`columns` 为列名子集；两个开关同为 true 在解析 header 时拒绝；空体 0 行成功；单条记录 1 MiB、数组必须流式；JSON 解码用 serde_json（`raw_value`），不使用 arrow-json | 架构师裁定；记录 `docs/design/decisions/2026-12-07-stream-load-json.md` |
 | A-11 | `max_concurrent_loads` 在 `[server]`，默认 16；只计同步用户导入；`INSERT ... SELECT` / `FILES()` 同时占查询与导入名额，`VALUES` 只占导入；Routine Load 不计入，另受 `max_concurrent_background_loads`（默认 4）限制；超限 `ResourceExhausted`、不排队 | **架构师 2026-11-13 拍板 / 项目经理转达** |
 | A3、A5、A6、A7、S1 形式 | 调度/准入、表达式、凭证、多表、`CommitExtras` | 架构师 2026-11-13 意见；S1 形式已由存储与架构师确认 |
 | S1–S12（除下述已改定者） | 见 §4.4；存储接口以 **r3.15** 为准 | 存储 r3 起逐次修订，现行 r3.15 |
