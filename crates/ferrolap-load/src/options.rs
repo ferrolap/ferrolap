@@ -12,6 +12,26 @@ use ferrolap_common::{Error, ErrorKind, Result};
 use crate::column_name_matches;
 use crate::csv::CsvDialect;
 
+/// JSON body shape selected by `strip_outer_array` and `read_json_by_line`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonMode {
+    /// One JSON object. Both switches are false.
+    Object,
+    /// A JSON array of objects. `strip_outer_array` is true.
+    Array,
+    /// One JSON object per `\n`-delimited line. `read_json_by_line` is true.
+    Lines,
+}
+
+/// Decoder selected by the `format` header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadFormat {
+    /// CSV with the parsed dialect.
+    Csv(CsvDialect),
+    /// JSON in [`JsonMode`].
+    Json(JsonMode),
+}
+
 /// Limits applied while parsing `timeout`.
 #[derive(Clone, Copy, Debug)]
 pub struct TimeoutLimits {
@@ -35,8 +55,8 @@ pub struct ColumnBinding {
 pub struct LoadOptions {
     /// Caller label, or `None` when the server should generate one.
     pub label: Option<String>,
-    /// Decoder dialect.
-    pub dialect: CsvDialect,
+    /// CSV dialect or JSON shape.
+    pub format: LoadFormat,
     /// Column mapping.
     pub binding: ColumnBinding,
     /// `strict_mode`. Default false.
@@ -64,8 +84,10 @@ const SEMANTIC_UNSUPPORTED: &[&str] = &[
 /// A recognized header that appears twice with different values is rejected.
 /// An unknown header is ignored and listed in [`LoadOptions::warnings`], even
 /// when the same name is repeated with a different value. `where`, a `columns`
-/// list containing `=`, `two_phase_commit: true`, and non-CSV formats return
-/// [`ErrorKind::Unsupported`].
+/// list containing `=`, `two_phase_commit: true`, and formats other than `csv`
+/// and `json` return [`ErrorKind::Unsupported`]. `strip_outer_array` and
+/// `read_json_by_line` both true, or a header that belongs to the other format,
+/// return [`ErrorKind::InvalidArgument`] before a label is reserved.
 pub fn parse_load_headers(
     headers: &[(impl AsRef<str>, impl AsRef<str>)],
     table: &TableMeta,
@@ -107,31 +129,11 @@ pub fn parse_load_headers(
             "two_phase_commit is not supported in this version",
         ));
     }
-    let format = map
+    let format_name = map
         .get("format")
         .map(|value| value.trim().to_ascii_lowercase());
-    match format.as_deref() {
-        None | Some("csv") => {}
-        Some("json") => {
-            return Err(Error::unsupported(
-                "format=json is not supported in this version",
-            ));
-        }
-        Some(other) => {
-            return Err(Error::unsupported(format!(
-                "format={other} is not supported"
-            )));
-        }
-    }
-
-    let separator = match map.get("column_separator") {
-        Some(value) => unescape(value)?,
-        None => b"\t".to_vec(),
-    };
-    let delimiter = resolve_alias(&map, "row_delimiter", "line_delimiter", b"\n")?;
-    let enclose = optional_byte(&map, "enclose")?;
-    let escape = optional_byte(&map, "escape")?;
-    let skip_rows = resolve_skip(&map)?;
+    let strip_raw = map.get("strip_outer_array").cloned();
+    let line_raw = map.get("read_json_by_line").cloned();
     let binding = bind_columns(map.get("columns").map(String::as_str), table)?;
     let strict_mode = match map.get("strict_mode") {
         Some(value) => truth(value)?,
@@ -164,17 +166,82 @@ pub fn parse_load_headers(
         }
         None => None,
     };
-    let dialect = CsvDialect {
-        separator,
-        delimiter,
-        enclose,
-        escape,
-        skip_rows,
+    let format = match format_name.as_deref() {
+        None | Some("csv") => {
+            // True is rejected. Any other value stays an unknown header and warns.
+            if strip_raw.as_deref().is_some_and(header_is_true) {
+                return Err(Error::invalid_argument(
+                    "header 'strip_outer_array' is not valid for format=csv",
+                ));
+            }
+            if line_raw.as_deref().is_some_and(header_is_true) {
+                return Err(Error::invalid_argument(
+                    "header 'read_json_by_line' is not valid for format=csv",
+                ));
+            }
+            if strip_raw.is_some() {
+                warnings.push("unknown header 'strip_outer_array' ignored".to_owned());
+            }
+            if line_raw.is_some() {
+                warnings.push("unknown header 'read_json_by_line' ignored".to_owned());
+            }
+            let separator = match map.get("column_separator") {
+                Some(value) => unescape(value)?,
+                None => b"\t".to_vec(),
+            };
+            let delimiter = resolve_alias(&map, "row_delimiter", "line_delimiter", b"\n")?;
+            let enclose = optional_byte(&map, "enclose")?;
+            let escape = optional_byte(&map, "escape")?;
+            let skip_rows = resolve_skip(&map)?;
+            let dialect = CsvDialect {
+                separator,
+                delimiter,
+                enclose,
+                escape,
+                skip_rows,
+            };
+            dialect.validate()?;
+            LoadFormat::Csv(dialect)
+        }
+        Some("json") => {
+            for name in CSV_ONLY_HEADERS {
+                if map.contains_key(*name) {
+                    return Err(Error::invalid_argument(format!(
+                        "header '{name}' is not valid for format=json"
+                    )));
+                }
+            }
+            let strip = match strip_raw.as_deref() {
+                Some(value) => truth(value)?,
+                None => false,
+            };
+            let by_line = match line_raw.as_deref() {
+                Some(value) => truth(value)?,
+                None => false,
+            };
+            if strip && by_line {
+                return Err(Error::invalid_argument(
+                    "strip_outer_array and read_json_by_line cannot both be true",
+                ));
+            }
+            let mode = if strip {
+                JsonMode::Array
+            } else if by_line {
+                JsonMode::Lines
+            } else {
+                JsonMode::Object
+            };
+            LoadFormat::Json(mode)
+        }
+        Some(other) => {
+            return Err(Error::unsupported(format!(
+                "format={other} is not supported"
+            )));
+        }
     };
-    dialect.validate()?;
     Ok(LoadOptions {
         label,
-        dialect,
+        format,
         binding,
         strict_mode,
         max_filter_ratio_ppm,
@@ -196,6 +263,8 @@ fn known_header(name: &str) -> bool {
             | "skip_lines"
             | "enclose"
             | "escape"
+            | "strip_outer_array"
+            | "read_json_by_line"
             | "max_filter_ratio"
             | "strict_mode"
             | "timeout"
@@ -208,6 +277,20 @@ fn known_header(name: &str) -> bool {
             | "sequence_col"
             | "hidden_columns"
     )
+}
+
+const CSV_ONLY_HEADERS: &[&str] = &[
+    "column_separator",
+    "row_delimiter",
+    "line_delimiter",
+    "enclose",
+    "escape",
+    "skip_header",
+    "skip_lines",
+];
+
+fn header_is_true(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1")
 }
 
 fn resolve_alias(
@@ -494,8 +577,11 @@ mod tests {
     #[test]
     fn defaults_and_ratio_truncation() {
         let options = parse_load_headers(&[] as &[(&str, &str)], &table(), limits()).unwrap();
-        assert_eq!(options.dialect.separator, b"\t");
-        assert_eq!(options.dialect.delimiter, b"\n");
+        let LoadFormat::Csv(dialect) = options.format else {
+            panic!("default format is csv");
+        };
+        assert_eq!(dialect.separator, b"\t");
+        assert_eq!(dialect.delimiter, b"\n");
         assert!(!options.strict_mode);
         assert_eq!(options.max_filter_ratio_ppm, 0);
         assert_eq!(options.timeout, Duration::from_secs(600));
@@ -575,5 +661,87 @@ mod tests {
         let duplicate_label =
             parse_load_headers(&[("label", "a"), ("label", "b")], &table(), limits()).unwrap_err();
         assert_eq!(duplicate_label.kind(), &ErrorKind::InvalidArgument);
+    }
+
+    #[test]
+    fn json_and_csv_headers_are_rejected_for_the_other_format() {
+        let both = parse_load_headers(
+            &[
+                ("format", "json"),
+                ("strip_outer_array", "true"),
+                ("read_json_by_line", "true"),
+            ],
+            &table(),
+            limits(),
+        )
+        .unwrap_err();
+        assert_eq!(both.kind(), &ErrorKind::InvalidArgument);
+        assert!(both.message().contains("cannot both be true"));
+
+        let separator = parse_load_headers(
+            &[("format", "json"), ("column_separator", ",")],
+            &table(),
+            limits(),
+        )
+        .unwrap_err();
+        assert_eq!(separator.kind(), &ErrorKind::InvalidArgument);
+        assert!(separator.message().contains("column_separator"));
+
+        let enclose = parse_load_headers(
+            &[("format", "json"), ("skip_header", "1")],
+            &table(),
+            limits(),
+        )
+        .unwrap_err();
+        assert_eq!(enclose.kind(), &ErrorKind::InvalidArgument);
+
+        let csv_true =
+            parse_load_headers(&[("strip_outer_array", "true")], &table(), limits()).unwrap_err();
+        assert_eq!(csv_true.kind(), &ErrorKind::InvalidArgument);
+        // Omitting `format` is csv, so the same switch is rejected.
+        let omitted =
+            parse_load_headers(&[("read_json_by_line", "true")], &table(), limits()).unwrap_err();
+        assert_eq!(omitted.kind(), &ErrorKind::InvalidArgument);
+        assert!(omitted.message().contains("format=csv"));
+        let csv_line =
+            parse_load_headers(&[("read_json_by_line", "1")], &table(), limits()).unwrap_err();
+        assert_eq!(csv_line.kind(), &ErrorKind::InvalidArgument);
+
+        let csv_false =
+            parse_load_headers(&[("strip_outer_array", "false")], &table(), limits()).unwrap();
+        assert!(matches!(csv_false.format, LoadFormat::Csv(_)));
+        assert!(
+            csv_false
+                .warnings
+                .iter()
+                .any(|warning| warning == "unknown header 'strip_outer_array' ignored"),
+            "{:?}",
+            csv_false.warnings
+        );
+        let csv_line_false =
+            parse_load_headers(&[("read_json_by_line", "false")], &table(), limits()).unwrap();
+        assert!(
+            csv_line_false
+                .warnings
+                .iter()
+                .any(|warning| { warning == "unknown header 'read_json_by_line' ignored" }),
+            "{:?}",
+            csv_line_false.warnings
+        );
+
+        let json = parse_load_headers(
+            &[("format", "json"), ("strip_outer_array", "false")],
+            &table(),
+            limits(),
+        )
+        .unwrap();
+        assert!(matches!(json.format, LoadFormat::Json(JsonMode::Object)));
+        assert!(
+            json.warnings
+                .iter()
+                .all(|warning| !warning.contains("strip_outer_array")),
+            "{:?}",
+            json.warnings
+        );
     }
 }

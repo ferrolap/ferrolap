@@ -178,6 +178,13 @@ struct PreparedColumn {
     conversion_failed: Vec<bool>,
     /// UTF-8 character length exceeded the declared CHAR/VARCHAR limit.
     too_long: Vec<Option<(usize, usize)>>,
+    /// Source was a JSON object or array. A failed cast into a non-JSON column
+    /// filters the row even when `strict_mode` is false.
+    structured: Vec<bool>,
+    /// Object or array rejected before it can be written, including a JSON
+    /// column nested deeper than [`crate::json::JSON_COLUMN_MAX_DEPTH`].
+    /// The row is filtered and the value is not stored as NULL.
+    structured_reject: Vec<Option<&'static str>>,
 }
 
 fn prepare_columns(
@@ -201,6 +208,8 @@ fn prepare_column(
     let mut source_null = vec![false; len];
     let mut conversion_failed = vec![false; len];
     let mut too_long = vec![None; len];
+    let mut structured = vec![false; len];
+    let mut structured_reject = vec![None; len];
     let data_type = column.logical_type.to_arrow();
 
     if matches!(column.logical_type, LogicalType::Varbinary) {
@@ -212,6 +221,10 @@ fn prepare_column(
                     builder.append_null();
                 }
                 Some(CsvField::Bytes(bytes)) => builder.append_value(bytes),
+                Some(CsvField::Structured(bytes)) => {
+                    structured[index] = true;
+                    builder.append_value(bytes);
+                }
             }
         }
         return Ok(PreparedColumn {
@@ -219,40 +232,65 @@ fn prepare_column(
             source_null: BooleanArray::from(source_null),
             conversion_failed,
             too_long,
+            structured,
+            structured_reject,
         });
     }
 
     let mut builder = StringBuilder::with_capacity(len, len.saturating_mul(8));
     for (index, row) in rows.iter().enumerate() {
-        match field_at(row, source) {
+        let field = field_at(row, source);
+        if matches!(field, Some(CsvField::Structured(_))) {
+            structured[index] = true;
+        }
+        match field {
             None | Some(CsvField::Null) => {
                 source_null[index] = true;
                 builder.append_null();
             }
-            Some(CsvField::Bytes(bytes)) => match std::str::from_utf8(bytes) {
-                Err(_) => {
-                    conversion_failed[index] = true;
-                    builder.append_null();
-                }
-                Ok(text) => {
-                    if let Some(limit) = char_limit(&column.logical_type)
-                        && let VarcharCheck::TooManyChars { chars, limit } =
-                            check_varchar_chars(text, limit)
-                    {
-                        too_long[index] = Some((chars, limit));
-                    }
-                    if matches!(column.logical_type, LogicalType::Json)
-                        && serde_json::from_str::<serde_json::Value>(text).is_err()
-                    {
+            Some(CsvField::Bytes(bytes) | CsvField::Structured(bytes)) => {
+                match std::str::from_utf8(bytes) {
+                    Err(_) => {
                         conversion_failed[index] = true;
                         builder.append_null();
-                    } else if matches!(column.logical_type, LogicalType::Boolean) {
-                        builder.append_value(text.to_ascii_lowercase());
-                    } else {
-                        builder.append_value(text);
+                    }
+                    Ok(text) => {
+                        if structured[index] && matches!(column.logical_type, LogicalType::Json) {
+                            // Depth is checked before `serde_json::Value`, which
+                            // recurses and rejects layer 128.
+                            let depth = crate::json::json_container_depth(text);
+                            if depth > crate::json::JSON_COLUMN_MAX_DEPTH {
+                                structured_reject[index] =
+                                    Some("json value is nested deeper than 127");
+                                builder.append_null();
+                            } else if serde_json::from_str::<serde_json::Value>(text).is_err() {
+                                structured_reject[index] =
+                                    Some("json object or array does not convert");
+                                builder.append_null();
+                            } else {
+                                builder.append_value(text);
+                            }
+                            continue;
+                        }
+                        if let Some(limit) = char_limit(&column.logical_type)
+                            && let VarcharCheck::TooManyChars { chars, limit } =
+                                check_varchar_chars(text, limit)
+                        {
+                            too_long[index] = Some((chars, limit));
+                        }
+                        if matches!(column.logical_type, LogicalType::Json)
+                            && serde_json::from_str::<serde_json::Value>(text).is_err()
+                        {
+                            conversion_failed[index] = true;
+                            builder.append_null();
+                        } else if matches!(column.logical_type, LogicalType::Boolean) {
+                            builder.append_value(text.to_ascii_lowercase());
+                        } else {
+                            builder.append_value(text);
+                        }
                     }
                 }
-            },
+            }
         }
     }
     let source = Arc::new(builder.finish());
@@ -289,6 +327,8 @@ fn prepare_column(
         source_null: BooleanArray::from(source_null),
         conversion_failed,
         too_long,
+        structured,
+        structured_reject,
     })
 }
 
@@ -314,6 +354,25 @@ fn reject_reason(
         if let Some((chars, limit)) = prepared.too_long[index] {
             return Some(format!(
                 "value for '{}' has {chars} characters, limit is {limit}: {}",
+                column.name, row.preview
+            ));
+        }
+    }
+    for (column, prepared) in table.columns.iter().zip(prepared) {
+        if let Some(reason) = prepared.structured_reject[index] {
+            return Some(format!(
+                "{reason} into column '{}': {}",
+                column.name, row.preview
+            ));
+        }
+    }
+    for (column, prepared) in table.columns.iter().zip(prepared) {
+        if prepared.structured[index]
+            && prepared.conversion_failed[index]
+            && !matches!(column.logical_type, LogicalType::Json)
+        {
+            return Some(format!(
+                "json object or array does not convert into column '{}': {}",
                 column.name, row.preview
             ));
         }

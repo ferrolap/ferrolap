@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use arrow::array::{Int64Array, RecordBatch, StringArray};
+use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use async_trait::async_trait;
 use bytes::Bytes;
 use ferrolap_catalog::{
@@ -769,4 +769,356 @@ async fn commit_extras_with_ext_error_aborts_and_reuses_label() {
     .await;
     assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
     assert_eq!(lab.scanned().await, vec![(2, "ok".to_owned())]);
+}
+
+fn nested_array(depth: usize) -> String {
+    let mut text = String::new();
+    text.push_str(&"[".repeat(depth));
+    text.push('1');
+    text.push_str(&"]".repeat(depth));
+    text
+}
+
+async fn head_version(lab: &Lab) -> u64 {
+    let raw = lab
+        .meta
+        .get(
+            table_head_key(lab.table.id).as_slice(),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    decode_table_head(&raw).unwrap().version.0
+}
+
+async fn text_column(lab: &Lab, index: usize) -> Vec<Option<String>> {
+    let raw = lab
+        .meta
+        .get(
+            table_head_key(lab.table.id).as_slice(),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let head = decode_table_head(&raw).unwrap();
+    let snapshot = lab.handle.load_snapshot(&head).await.unwrap();
+    let reader = lab.handle.reader(snapshot).unwrap();
+    let mut stream = reader
+        .scan(ScanRequest {
+            projection: None,
+            predicates: Vec::new(),
+            limit: None,
+            buckets: None,
+            target_partitions: 1,
+        })
+        .unwrap();
+    let mut values = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        let column = batch.column(index);
+        let text = column.as_any().downcast_ref::<StringArray>().unwrap();
+        for row in 0..batch.num_rows() {
+            values.push((!text.is_null(row)).then(|| text.value(row).to_owned()));
+        }
+    }
+    values
+}
+
+#[tokio::test]
+async fn json_three_modes_load_the_same_row() {
+    for (headers, body) in [
+        (
+            vec![("format", "json"), ("label", "obj")],
+            br#"{"id":1,"name":"ada"}"#.to_vec(),
+        ),
+        (
+            vec![
+                ("format", "json"),
+                ("strip_outer_array", "true"),
+                ("label", "arr"),
+            ],
+            br#"[{"id":1,"name":"ada"}]"#.to_vec(),
+        ),
+        (
+            vec![
+                ("format", "json"),
+                ("read_json_by_line", "true"),
+                ("label", "line"),
+            ],
+            b"{\"id\":1,\"name\":\"ada\"}\n".to_vec(),
+        ),
+    ] {
+        let lab = Lab::open(columns()).await;
+        let response = load_pieces(&lab, &headers, vec![body]).await;
+        assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+        assert_eq!(response.number_loaded_rows, 1, "{}", response.message);
+        assert_eq!(response.number_filtered_rows, 0);
+        assert_eq!(lab.scanned().await, vec![(1, "ada".to_owned())]);
+    }
+}
+
+#[tokio::test]
+async fn json_filter_ratio_counts_a_bad_line_and_abort_reuses_the_label() {
+    let body = b"{\"id\":1,\"name\":\"ada\"}\nnot-json\n";
+    let mut seen = Vec::new();
+    for mode in ["whole", "bytes", "random"] {
+        let lab = Lab::open(columns()).await;
+        let response = load_pieces(
+            &lab,
+            &[
+                ("format", "json"),
+                ("read_json_by_line", "true"),
+                ("max_filter_ratio", "0.5"),
+                ("label", "ratio"),
+            ],
+            chunk_body(body, mode),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            LoadStatus::Success,
+            "{mode}: {}",
+            response.message
+        );
+        assert_eq!(response.number_loaded_rows, 1, "{mode}");
+        assert_eq!(response.number_filtered_rows, 1, "{mode}");
+        assert_eq!(response.number_total_rows, 2, "{mode}");
+        assert_eq!(response.message, "OK", "{mode}");
+        seen.push((
+            response.number_loaded_rows,
+            response.number_filtered_rows,
+            lab.scanned().await,
+        ));
+    }
+    assert!(seen.windows(2).all(|pair| pair[0] == pair[1]), "{seen:?}");
+
+    let lab = Lab::open(columns()).await;
+    let failed = load_pieces(
+        &lab,
+        &[
+            ("format", "json"),
+            ("read_json_by_line", "true"),
+            ("label", "again"),
+        ],
+        vec![b"not-json\n".to_vec()],
+    )
+    .await;
+    assert_eq!(failed.status, LoadStatus::Fail, "{}", failed.message);
+    assert_eq!(failed.number_filtered_rows, 1);
+    assert_eq!(failed.number_loaded_rows, 0);
+    assert!(
+        failed.message.contains("not an object") || failed.message.contains("invalid json"),
+        "{}",
+        failed.message
+    );
+    let info = lab
+        .manager
+        .get(TxnId(failed.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+    let again = load_pieces(
+        &lab,
+        &[
+            ("format", "json"),
+            ("read_json_by_line", "true"),
+            ("label", "again"),
+        ],
+        vec![b"{\"id\":7,\"name\":\"re\"}\n".to_vec()],
+    )
+    .await;
+    assert_eq!(again.status, LoadStatus::Success, "{}", again.message);
+    assert_eq!(lab.scanned().await, vec![(7, "re".to_owned())]);
+}
+
+#[tokio::test]
+async fn json_empty_body_and_empty_array_commit_zero_rows() {
+    for (headers, body) in [
+        (vec![("format", "json")], Vec::new()),
+        (vec![("format", "json")], b" \n\t".to_vec()),
+        (
+            vec![("format", "json"), ("read_json_by_line", "true")],
+            Vec::new(),
+        ),
+        (
+            vec![("format", "json"), ("strip_outer_array", "true")],
+            b"[]".to_vec(),
+        ),
+        (
+            vec![("format", "json"), ("strip_outer_array", "true")],
+            b"[ ]".to_vec(),
+        ),
+    ] {
+        let lab = Lab::open(columns()).await;
+        let before = head_version(&lab).await;
+        let response = load_pieces(&lab, &headers, vec![body]).await;
+        assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+        assert_eq!(response.number_total_rows, 0, "{}", response.message);
+        assert_eq!(response.number_loaded_rows, 0);
+        assert_eq!(response.number_filtered_rows, 0);
+        assert!(head_version(&lab).await > before);
+        assert!(lab.scanned().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn json_headers_are_rejected_before_a_label_is_reserved() {
+    let lab = Lab::open(columns()).await;
+    for headers in [
+        vec![
+            ("format", "json"),
+            ("strip_outer_array", "true"),
+            ("read_json_by_line", "true"),
+            ("label", "both"),
+        ],
+        vec![
+            ("format", "json"),
+            ("column_separator", ","),
+            ("label", "sep"),
+        ],
+        vec![("strip_outer_array", "true"), ("label", "csv")],
+        vec![("read_json_by_line", "true"), ("label", "omitted")],
+    ] {
+        let label = headers.last().unwrap().1;
+        let err = match stream_load_job_from_headers(&headers, lab.input(Duration::from_secs(60))) {
+            Err(err) => err,
+            Ok(_) => panic!("headers for {label} should be rejected"),
+        };
+        assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{label}: {err}");
+        assert!(
+            lab.manager.by_label(lab.db, label).await.unwrap().is_none(),
+            "{label}"
+        );
+    }
+    let warned = lab
+        .load(
+            &[("strip_outer_array", "false"), ("label", "false")],
+            b"1\tok\n",
+            None,
+        )
+        .await;
+    assert_eq!(warned.status, LoadStatus::Success, "{}", warned.message);
+    assert!(
+        warned
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown header 'strip_outer_array' ignored"),
+        "{:?}",
+        warned.warnings
+    );
+}
+
+#[tokio::test]
+async fn json_object_depth_follows_the_column_it_is_written_to() {
+    let deep = nested_array(10_000);
+    let body = format!(r#"{{"v":{deep}}}"#);
+
+    let json_col = Lab::open(vec![ColumnMeta {
+        id: ColumnId(1),
+        name: "v".to_owned(),
+        logical_type: LogicalType::Json,
+        nullable: true,
+        comment: None,
+    }])
+    .await;
+    let filtered = load_pieces(
+        &json_col,
+        &[
+            ("format", "json"),
+            ("max_filter_ratio", "1"),
+            ("strict_mode", "false"),
+        ],
+        vec![body.as_bytes().to_vec()],
+    )
+    .await;
+    assert_eq!(filtered.status, LoadStatus::Success, "{}", filtered.message);
+    assert_eq!(filtered.number_filtered_rows, 1, "{}", filtered.message);
+    assert_eq!(filtered.number_loaded_rows, 0);
+    assert!(filtered.message.contains("127") || filtered.message == "OK");
+    assert!(text_column(&json_col, 0).await.is_empty());
+
+    let int_col = Lab::open(vec![ColumnMeta {
+        id: ColumnId(1),
+        name: "v".to_owned(),
+        logical_type: LogicalType::Int,
+        nullable: true,
+        comment: None,
+    }])
+    .await;
+    let as_int = load_pieces(
+        &int_col,
+        &[("format", "json"), ("max_filter_ratio", "1")],
+        vec![body.as_bytes().to_vec()],
+    )
+    .await;
+    assert_eq!(as_int.number_filtered_rows, 1, "{}", as_int.message);
+    assert_eq!(as_int.number_loaded_rows, 0);
+
+    let text_col = Lab::open(vec![ColumnMeta {
+        id: ColumnId(1),
+        name: "v".to_owned(),
+        logical_type: LogicalType::Varchar { chars: 30_000 },
+        nullable: true,
+        comment: None,
+    }])
+    .await;
+    let as_text = load_pieces(
+        &text_col,
+        &[("format", "json")],
+        vec![body.as_bytes().to_vec()],
+    )
+    .await;
+    assert_eq!(as_text.status, LoadStatus::Success, "{}", as_text.message);
+    assert_eq!(as_text.number_loaded_rows, 1);
+    assert_eq!(text_column(&text_col, 0).await, vec![Some(deep.clone())]);
+
+    let kept = Lab::open(vec![ColumnMeta {
+        id: ColumnId(1),
+        name: "id".to_owned(),
+        logical_type: LogicalType::BigInt,
+        nullable: true,
+        comment: None,
+    }])
+    .await;
+    let extra = format!(r#"{{"id":1,"ignored":{deep}}}"#);
+    let loaded = load_pieces(&kept, &[("format", "json")], vec![extra.into_bytes()]).await;
+    assert_eq!(loaded.status, LoadStatus::Success, "{}", loaded.message);
+    assert_eq!(loaded.number_loaded_rows, 1);
+    assert_eq!(loaded.number_filtered_rows, 0);
+
+    let boundary = Lab::open(vec![ColumnMeta {
+        id: ColumnId(1),
+        name: "v".to_owned(),
+        logical_type: LogicalType::Json,
+        nullable: true,
+        comment: None,
+    }])
+    .await;
+    let ok = format!(r#"{{"v":{}}}"#, nested_array(127));
+    let accepted = load_pieces(&boundary, &[("format", "json")], vec![ok.into_bytes()]).await;
+    assert_eq!(accepted.status, LoadStatus::Success, "{}", accepted.message);
+    assert_eq!(accepted.number_loaded_rows, 1, "{}", accepted.message);
+    let too_deep = format!(r#"{{"v":{}}}"#, nested_array(128));
+    let rejected = load_pieces(
+        &boundary,
+        &[("format", "json"), ("max_filter_ratio", "1")],
+        vec![too_deep.into_bytes()],
+    )
+    .await;
+    assert_eq!(rejected.number_filtered_rows, 1, "{}", rejected.message);
+    assert_eq!(rejected.number_loaded_rows, 0);
+
+    let scalar = load_pieces(
+        &boundary,
+        &[("format", "json"), ("strict_mode", "false")],
+        vec![br#"{"v":"abc"}"#.to_vec()],
+    )
+    .await;
+    assert_eq!(scalar.status, LoadStatus::Success, "{}", scalar.message);
+    assert_eq!(scalar.number_loaded_rows, 1, "{}", scalar.message);
+    assert_eq!(scalar.number_filtered_rows, 0);
+    assert_eq!(text_column(&boundary, 0).await.last().cloned(), Some(None));
 }

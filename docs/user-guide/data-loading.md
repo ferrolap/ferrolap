@@ -7,7 +7,7 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M6
-last_updated: 2026-12-04
+last_updated: 2026-12-07
 ---
 
 # 导入数据
@@ -44,7 +44,7 @@ phase 0 has not implemented primary key / unique key table writes; they take eff
 
 | 方式 | 计划用途 | 当前状态 |
 | --- | --- | --- |
-| [HTTP Stream Load](./stream-load.md) | `PUT /api/{db}/{table}/_stream_load`，导入 CSV | `ferrolapd` 监听 HTTP（默认 8030）。Basic 认证后执行导入，响应是 JSON `LoadResponse`。未带 `timeout` 时使用 `http.stream_load_default_timeout`。并发受 `max_concurrent_loads` 限制。`format=json` 与 `ErrorURL` 尚未提供 |
+| [HTTP Stream Load](./stream-load.md) | `PUT /api/{db}/{table}/_stream_load`，导入 CSV 或 JSON | `ferrolapd` 监听 HTTP（默认 8030）。Basic 认证后执行导入，响应是 JSON `LoadResponse`。未带 `timeout` 时使用 `http.stream_load_default_timeout`。并发受 `max_concurrent_loads` 限制。省略 `format` 视同 CSV。`ErrorURL` 尚未提供 |
 | [`FILES()` 表函数](./files-table-function.md) | 本地单文件 CSV / Parquet，经 `INSERT ... SELECT` 或直接 `SELECT` | **已可用**，但必须配置 `storage.files_allowed_dirs`。该列表默认为空，空列表会拒绝 `FILES()`。`column_separator` 已可用，默认是制表符。通配、URL / 对象存储、`skip_header` / `enclose` / `escape`、JSON / NDJSON 尚未提供。JSON / NDJSON 仍是 M6 的 P-5 验收项，这一片没有实现 |
 | [健康检查与指标](./http-interfaces.md) | `GET /api/health`、`GET /metrics`（默认端口 8030） | 进程对外提供。健康检查是三态 JSON；指标包含连接、查询和 `stream_load` 导入计数 |
 | [数据 Compaction](./compaction.md) | 默认关闭；可用 SQL 或 HTTP 手动触发 | 配置开关已接入且默认关闭；`enabled = true` 会启动后台自动归并。SQL `ADMIN COMPACT TABLE` 与 HTTP `POST /api/{db}/{table}/_compact` 已可用，立即返回，不等待合并结束 |

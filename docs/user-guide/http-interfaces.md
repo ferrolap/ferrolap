@@ -7,7 +7,7 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M6
-last_updated: 2026-12-04
+last_updated: 2026-12-07
 ---
 
 # 与导入相关的 HTTP 入口
@@ -74,7 +74,7 @@ Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrola
 
 ## Stream Load：`PUT /api/{db}/{table}/_stream_load`
 
-`ferrolapd` 提供该路径。Basic 认证成功后执行导入，正文是 JSON `LoadResponse`。认证失败在读取请求体之前返回 401。未带 `timeout` 时使用 `http.stream_load_default_timeout`。并发达到 `server.max_concurrent_loads` 时返回失败，不开始新的导入。客户端断开或请求体空闲超过本次 `timeout` 时，已保留的事务会被中止。`format=json`（#144）与 `ErrorURL`（#143）仍未提供。接口说明见 [Stream Load](./stream-load.md)。
+`ferrolapd` 提供该路径。Basic 认证成功后执行导入，正文是 JSON `LoadResponse`。认证失败在读取请求体之前返回 401。未带 `timeout` 时使用 `http.stream_load_default_timeout`。并发达到 `server.max_concurrent_loads` 时返回失败，不开始新的导入。客户端断开或请求体空闲超过本次 `timeout` 时，已保留的事务会被中止。`format` 可以是 CSV 或 JSON；省略 `format` 视同 CSV。`ErrorURL`（#143）仍未提供。接口说明见 [Stream Load](./stream-load.md)。
 
 ## 错误日志：`GET /api/_load_error_log`
 

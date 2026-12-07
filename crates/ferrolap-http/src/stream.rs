@@ -456,6 +456,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_stream_load_json_line_round_trips() {
+        let engine = Arc::new(Engine::open());
+        let session = engine.open_embedded_session();
+        session.execute_sql("CREATE DATABASE d").await.unwrap();
+        session.execute_sql("USE d").await.unwrap();
+        session
+            .execute_sql("CREATE TABLE t (id BIGINT, name VARCHAR(16))")
+            .await
+            .unwrap();
+        let state =
+            crate::AppState::assemble(false, engine.ops_metrics(), crate::HttpLimits::default());
+        state.readiness.set_metastore_open();
+        state.attach_engine(&engine);
+        let http =
+            crate::ServingHttp::serve(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), state)
+                .unwrap();
+        let body = "{\"id\":1,\"name\":\"ada\"}\n";
+        let response = authed(
+            http.local_addr(),
+            body,
+            "format: json\r\nread_json_by_line: true\r\nlabel: json-line\r\n",
+        );
+        let json = json_body(&response);
+        assert_eq!(json["Status"], "Success", "{response}");
+        assert_eq!(json["NumberLoadedRows"], 1, "{response}");
+        assert_eq!(json["NumberFilteredRows"], 0, "{response}");
+        assert!(json.get("ErrorURL").is_none(), "{response}");
+        use futures::StreamExt;
+        let again = session.execute_sql("SELECT COUNT(*) FROM t").await.unwrap();
+        let ferrolap_protocol::QueryOutput::Rows { mut stream, .. } = again else {
+            panic!("expected rows");
+        };
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert!(!batch.column(0).is_null(0));
+    }
+
+    #[tokio::test]
     async fn missing_timeout_header_uses_configured_default() {
         let engine = Arc::new(Engine::open());
         let session = engine.open_embedded_session();

@@ -21,11 +21,13 @@ use futures::StreamExt;
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::MAX_RECORD_BYTES;
 use crate::convert::{RowError, convert_chunk};
-use crate::csv::CsvParser;
+use crate::csv::{CsvField, CsvParser, CsvRow};
 use crate::ensure_stream_load_allowed;
 use crate::ext::{LoadTxnExt, truncate_error_summary};
-use crate::options::{LoadOptions, TimeoutLimits, parse_load_headers};
+use crate::json::JsonParser;
+use crate::options::{LoadFormat, LoadOptions, TimeoutLimits, parse_load_headers};
 
 const BATCH_ROWS: usize = 8192;
 
@@ -572,32 +574,93 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send,
     E: std::fmt::Display,
 {
-    let mut parser =
-        CsvParser::new(job.options.dialect.clone()).map_err(|error| error.to_string())?;
-    let mut body = std::pin::pin!(body);
-    let mut batch = Vec::new();
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|error| format!("read request body: {error}"))?;
-        stats.bytes = stats
-            .bytes
-            .checked_add(chunk.len() as u64)
-            .ok_or_else(|| "request body length overflowed".to_owned())?;
-        if stats.bytes > job.max_bytes {
-            return Err(format!(
-                "request body exceeds the stream load byte limit ({})",
-                job.max_bytes
-            ));
+    match &job.options.format {
+        LoadFormat::Csv(dialect) => {
+            let mut parser = CsvParser::new(dialect.clone()).map_err(|error| error.to_string())?;
+            let mut body = std::pin::pin!(body);
+            let mut batch = Vec::new();
+            while let Some(chunk) = body.next().await {
+                let chunk = read_chunk(job, stats, chunk)?;
+                batch.extend(parser.push(&chunk));
+                if batch.len() >= BATCH_ROWS {
+                    write_rows(job, writer, stats, &mut batch).await?;
+                }
+            }
+            batch.extend(parser.finish());
+            if !batch.is_empty() {
+                write_rows(job, writer, stats, &mut batch).await?;
+            }
+            Ok(())
         }
-        batch.extend(parser.push(&chunk));
-        if batch.len() >= BATCH_ROWS {
-            write_rows(job, writer, stats, &mut batch).await?;
+        LoadFormat::Json(mode) => {
+            let mut parser = JsonParser::new(*mode, &job.table, &job.options.binding);
+            let mut body = std::pin::pin!(body);
+            let mut batch = Vec::new();
+            let mut batch_bytes = 0usize;
+            while let Some(chunk) = body.next().await {
+                let chunk = read_chunk(job, stats, chunk)?;
+                let rows = parser.push(&chunk)?;
+                push_json_batch(job, writer, stats, &mut batch, &mut batch_bytes, rows).await?;
+            }
+            let rows = parser.finish()?;
+            push_json_batch(job, writer, stats, &mut batch, &mut batch_bytes, rows).await?;
+            if !batch.is_empty() {
+                write_rows(job, writer, stats, &mut batch).await?;
+            }
+            Ok(())
         }
     }
-    batch.extend(parser.finish());
-    if !batch.is_empty() {
-        write_rows(job, writer, stats, &mut batch).await?;
+}
+
+fn read_chunk<E: std::fmt::Display>(
+    job: &StreamLoadJob,
+    stats: &mut Stats,
+    chunk: Result<Bytes, E>,
+) -> Result<Bytes, String> {
+    let chunk = chunk.map_err(|error| format!("read request body: {error}"))?;
+    stats.bytes = stats
+        .bytes
+        .checked_add(chunk.len() as u64)
+        .ok_or_else(|| "request body length overflowed".to_owned())?;
+    if stats.bytes > job.max_bytes {
+        return Err(format!(
+            "request body exceeds the stream load byte limit ({})",
+            job.max_bytes
+        ));
+    }
+    Ok(chunk)
+}
+
+async fn push_json_batch(
+    job: &StreamLoadJob,
+    writer: &mut Option<Box<dyn TableWriter>>,
+    stats: &mut Stats,
+    batch: &mut Vec<CsvRow>,
+    batch_bytes: &mut usize,
+    rows: Vec<CsvRow>,
+) -> Result<(), String> {
+    for row in rows {
+        *batch_bytes = batch_bytes.saturating_add(row_payload(&row));
+        batch.push(row);
+        // §7.1 / §7.2.6: 8192 rows or a byte budget, whichever comes first.
+        // The byte budget is the 1 MiB record cap so one batch cannot hold
+        // many maximum-size records. The design does not name another number.
+        if batch.len() >= BATCH_ROWS || *batch_bytes >= MAX_RECORD_BYTES {
+            write_rows(job, writer, stats, batch).await?;
+            *batch_bytes = 0;
+        }
     }
     Ok(())
+}
+
+fn row_payload(row: &CsvRow) -> usize {
+    row.fields
+        .iter()
+        .map(|field| match field {
+            CsvField::Null => 0,
+            CsvField::Bytes(bytes) | CsvField::Structured(bytes) => bytes.len(),
+        })
+        .sum()
 }
 
 async fn write_rows(

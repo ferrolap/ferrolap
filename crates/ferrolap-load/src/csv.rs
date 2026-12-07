@@ -6,11 +6,16 @@
 
 use ferrolap_common::{Error, Result};
 
-/// Maximum raw bytes kept for one physical CSV row, including quotes and separators.
+/// Maximum bytes of one CSV row or one JSON record.
 ///
-/// A longer row is a malformed filtered row. Parsing skips ahead to the next
-/// row delimiter instead of buffering the rest.
-pub const MAX_CSV_ROW_BYTES: usize = 1024 * 1024;
+/// Exactly this many bytes is accepted. A longer CSV row or NDJSON line is a
+/// filtered row. A longer JSON object or array element fails the load.
+/// CSV rows count quotes and separators and not the row delimiter. JSON records
+/// count from the first non-whitespace byte through the end of the value.
+pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+
+/// Previous name of [`MAX_RECORD_BYTES`].
+pub const MAX_CSV_ROW_BYTES: usize = MAX_RECORD_BYTES;
 
 /// One decoded field.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +24,11 @@ pub enum CsvField {
     Null,
     /// Raw field bytes, including an empty field.
     Bytes(Vec<u8>),
+    /// Compacted JSON object or array text.
+    ///
+    /// A failed cast of this value into a non-JSON column filters the row
+    /// even when `strict_mode` is false.
+    Structured(Vec<u8>),
 }
 
 /// One physical row after optional skipping.
@@ -108,11 +118,11 @@ impl CsvParser {
             broken: None,
             skip_left,
             line: 0,
-            max_row_bytes: MAX_CSV_ROW_BYTES,
+            max_row_bytes: MAX_RECORD_BYTES,
         })
     }
 
-    /// Lower the per-row byte cap. Production uses [`MAX_CSV_ROW_BYTES`].
+    /// Lower the per-row byte cap. Production uses [`MAX_RECORD_BYTES`].
     #[cfg(test)]
     pub(crate) fn set_max_row_bytes(&mut self, max: usize) {
         self.max_row_bytes = max;
@@ -340,18 +350,10 @@ impl CsvParser {
             self.skip_left -= 1;
             return;
         }
-        let mut preview = String::from_utf8_lossy(&raw).into_owned();
-        if preview.len() > 200 {
-            let mut end = 200;
-            while end > 0 && !preview.is_char_boundary(end) {
-                end -= 1;
-            }
-            preview.truncate(end);
-        }
         rows.push(CsvRow {
             line,
             fields,
-            preview,
+            preview: preview_of(&raw),
             malformed,
         });
     }
@@ -399,6 +401,19 @@ enum Match {
     Yes,
     No,
     Need,
+}
+
+/// Lossy preview capped at 200 bytes on a char boundary.
+pub(crate) fn preview_of(raw: &[u8]) -> String {
+    let mut preview = String::from_utf8_lossy(raw).into_owned();
+    if preview.len() > 200 {
+        let mut end = 200;
+        while end > 0 && !preview.is_char_boundary(end) {
+            end -= 1;
+        }
+        preview.truncate(end);
+    }
+    preview
 }
 
 #[cfg(test)]
