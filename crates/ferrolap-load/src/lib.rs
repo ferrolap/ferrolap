@@ -18,6 +18,9 @@ mod options;
 #[cfg(test)]
 mod pipeline_tests;
 
+#[cfg(test)]
+pub(crate) use execute::{begin_batch_capture, end_batch_capture};
+
 use arrow::datatypes::SchemaRef;
 use ferrolap_catalog::TableMeta;
 use ferrolap_common::files_messages::COLUMN_SEPARATOR_ONE_BYTE;

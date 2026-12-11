@@ -34,6 +34,33 @@ use crate::options::{LoadFormat, LoadOptions, TimeoutLimits, parse_load_headers}
 
 const BATCH_ROWS: usize = 8192;
 
+#[cfg(test)]
+thread_local! {
+    static FLUSHED_BATCHES: std::cell::RefCell<Option<Vec<(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Start recording `(rows, bytes)` for each decoded batch this thread flushes.
+#[cfg(test)]
+pub(crate) fn begin_batch_capture() {
+    FLUSHED_BATCHES.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+}
+
+/// Stop recording and return the batches flushed since [`begin_batch_capture`].
+#[cfg(test)]
+pub(crate) fn end_batch_capture() -> Vec<(usize, usize)> {
+    FLUSHED_BATCHES.with(|cell| cell.borrow_mut().take().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn note_flushed_batch(rows: usize, bytes: usize) {
+    FLUSHED_BATCHES.with(|cell| {
+        if let Some(sizes) = cell.borrow_mut().as_mut() {
+            sizes.push((rows, bytes));
+        }
+    });
+}
+
 /// Invoked after the writer finishes and before `Committer::commit`.
 ///
 /// Tests use it to steal the label so the commit observes
@@ -646,17 +673,16 @@ where
             let mut parser = CsvParser::new(dialect.clone()).map_err(|error| error.to_string())?;
             let mut body = std::pin::pin!(body);
             let mut batch = Vec::new();
+            let mut batch_bytes = 0usize;
             while let Some(chunk) = body.next().await {
                 let chunk = read_chunk(job, stats, chunk)?;
-                batch.extend(parser.push(&chunk));
-                if batch.len() >= BATCH_ROWS {
-                    write_rows(job, writer, stats, log, &mut batch).await?;
-                }
+                let rows = parser.push(&chunk);
+                push_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows)
+                    .await?;
             }
-            batch.extend(parser.finish());
-            if !batch.is_empty() {
-                write_rows(job, writer, stats, log, &mut batch).await?;
-            }
+            let rows = parser.finish();
+            push_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows).await?;
+            flush_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes).await?;
             Ok(())
         }
         LoadFormat::Json(mode) => {
@@ -667,14 +693,12 @@ where
             while let Some(chunk) = body.next().await {
                 let chunk = read_chunk(job, stats, chunk)?;
                 let rows = parser.push(&chunk)?;
-                push_json_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows)
+                push_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows)
                     .await?;
             }
             let rows = parser.finish()?;
-            push_json_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows).await?;
-            if !batch.is_empty() {
-                write_rows(job, writer, stats, log, &mut batch).await?;
-            }
+            push_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows).await?;
+            flush_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes).await?;
             Ok(())
         }
     }
@@ -699,7 +723,7 @@ fn read_chunk<E: std::fmt::Display>(
     Ok(chunk)
 }
 
-async fn push_json_batch(
+async fn push_decoded_batch(
     job: &StreamLoadJob,
     writer: &mut Option<Box<dyn TableWriter>>,
     stats: &mut Stats,
@@ -712,24 +736,52 @@ async fn push_json_batch(
         *batch_bytes = batch_bytes.saturating_add(row_payload(&row));
         batch.push(row);
         // §7.1 / §7.2.6: 8192 rows or a byte budget, whichever comes first.
-        // The byte budget is the 1 MiB record cap so one batch cannot hold
-        // many maximum-size records. The design does not name another number.
+        // The design does not name the byte count. It only says the split
+        // keeps one batch from filling up with records that are each near the
+        // 1 MiB record cap, so both formats use that cap. `row_payload`
+        // counts `CsvRow::raw` and the parsed fields because an unclassified
+        // row holds both. Splitting here does not change loaded or filtered
+        // counts: `convert_chunk` applies the filter ratio in row order and
+        // stops at the same row either way.
         if batch.len() >= BATCH_ROWS || *batch_bytes >= MAX_RECORD_BYTES {
-            write_rows(job, writer, stats, log, batch).await?;
-            *batch_bytes = 0;
+            flush_decoded_batch(job, writer, stats, log, batch, batch_bytes).await?;
         }
     }
     Ok(())
 }
 
+async fn flush_decoded_batch(
+    job: &StreamLoadJob,
+    writer: &mut Option<Box<dyn TableWriter>>,
+    stats: &mut Stats,
+    log: &mut ErrorLog,
+    batch: &mut Vec<CsvRow>,
+    batch_bytes: &mut usize,
+) -> Result<(), String> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    note_flushed_batch(batch.len(), *batch_bytes);
+    write_rows(job, writer, stats, log, batch).await?;
+    *batch_bytes = 0;
+    Ok(())
+}
+
+/// Bytes this unclassified row contributes to the batch budget.
+///
+/// Parsed fields and [`CsvRow::raw`] are both still resident. The 200-byte
+/// preview is capped and is not part of the budget.
 fn row_payload(row: &CsvRow) -> usize {
-    row.fields
+    let fields = row
+        .fields
         .iter()
         .map(|field| match field {
             CsvField::Null => 0,
             CsvField::Bytes(bytes) | CsvField::Structured(bytes) => bytes.len(),
         })
-        .sum()
+        .sum::<usize>();
+    fields.saturating_add(row.raw.len())
 }
 
 async fn write_rows(
@@ -970,6 +1022,18 @@ mod tests {
     use ferrolap_common::{DbId, TableId, TxnState};
 
     use super::*;
+
+    #[test]
+    fn row_payload_counts_raw_and_parsed_fields() {
+        let row = CsvRow {
+            line: 1,
+            fields: vec![CsvField::Bytes(b"ab".to_vec()), CsvField::Null],
+            preview: String::new(),
+            malformed: None,
+            raw: b"ab\t\\N".to_vec(),
+        };
+        assert_eq!(row_payload(&row), 2 + b"ab\t\\N".len());
+    }
 
     #[test]
     fn job_status_uses_the_begin_state_names() {

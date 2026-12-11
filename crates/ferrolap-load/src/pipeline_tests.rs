@@ -26,6 +26,9 @@ use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 
+use crate::convert::convert_chunk;
+use crate::csv::CsvParser;
+use crate::options::LoadFormat;
 use crate::{
     BeforeCommitHook, LoadHeaderInput, LoadResponse, LoadStatus, TimeoutLimits,
     stream_load_job_from_headers,
@@ -513,6 +516,158 @@ async fn filter_ratio_is_stable_across_body_chunks() {
         failed.windows(2).all(|pair| pair[0] == pair[1]),
         "{failed:?}"
     );
+}
+
+fn wide_varchar() -> Vec<ColumnMeta> {
+    vec![ColumnMeta {
+        id: ColumnId(1),
+        name: "name".to_owned(),
+        logical_type: LogicalType::Varchar { chars: 1_000_000 },
+        nullable: true,
+        comment: None,
+    }]
+}
+
+fn csv_lines(rows: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for row in rows {
+        body.extend_from_slice(row);
+        body.push(b'\n');
+    }
+    body
+}
+
+/// Wide CSV rows flush on the 1 MiB budget before 8192 rows. Loaded and
+/// filtered counts match converting the same rows as one chunk.
+#[tokio::test]
+async fn wide_csv_flushes_on_bytes_and_matches_one_chunk() {
+    let width = 400_000;
+    let good = vec![b'a'; width];
+    let body = csv_lines(&[
+        good.clone(),
+        good.clone(),
+        good.clone(),
+        good.clone(),
+        good.clone(),
+        good,
+    ]);
+    let lab = Lab::open(wide_varchar()).await;
+    let mut job =
+        stream_load_job_from_headers(&[("label", "wide-csv")], lab.input(Duration::from_secs(60)))
+            .unwrap();
+    job.objects = Some(Arc::clone(&lab.store));
+    let LoadFormat::Csv(dialect) = job.options.format.clone() else {
+        panic!("csv format");
+    };
+    let binding = job.options.binding.clone();
+    let table = job.table.clone();
+    let strict = job.options.strict_mode;
+    let ppm = job.options.max_filter_ratio_ppm;
+
+    crate::begin_batch_capture();
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(body.clone()))]),
+    )
+    .await;
+    let batches = crate::end_batch_capture();
+
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert_eq!(response.number_loaded_rows, 6);
+    assert_eq!(response.number_filtered_rows, 0);
+    assert_eq!(response.number_total_rows, 6);
+    assert!(
+        batches.len() > 1,
+        "wide rows should flush before 8192: {batches:?}"
+    );
+    assert_eq!(
+        batches.iter().map(|(rows, _)| rows).sum::<usize>(),
+        6,
+        "{batches:?}"
+    );
+    for (rows, bytes) in &batches {
+        assert!(*rows < 8192, "{batches:?}");
+        assert!(
+            *bytes >= crate::MAX_RECORD_BYTES,
+            "flush was not the byte budget: {batches:?}"
+        );
+    }
+
+    let mut parser = CsvParser::new(dialect).unwrap();
+    let mut rows = parser.push(&body);
+    rows.extend(parser.finish());
+    let outcome = convert_chunk(&mut rows, &table, &binding, strict, ppm, 0, 0, 10).unwrap();
+    assert!(!outcome.ratio_exceeded);
+    assert_eq!(response.number_loaded_rows, outcome.loaded);
+    assert_eq!(response.number_filtered_rows, outcome.filtered);
+}
+
+/// A filter-ratio stop that falls across a byte-sized batch counts the same
+/// rows as converting the whole body in one chunk.
+#[tokio::test]
+async fn wide_csv_filter_ratio_matches_one_chunk() {
+    let width = 400_000;
+    let good = vec![b'a'; width];
+    let mut bad = good.clone();
+    bad.extend_from_slice(b"\tx");
+    let body = csv_lines(&[good.clone(), bad.clone(), bad.clone(), good.clone(), good]);
+    let lab = Lab::open(wide_varchar()).await;
+    let mut job = stream_load_job_from_headers(
+        &[("label", "wide-ratio"), ("max_filter_ratio", "0.5")],
+        lab.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job.objects = Some(Arc::clone(&lab.store));
+    let LoadFormat::Csv(dialect) = job.options.format.clone() else {
+        panic!("csv format");
+    };
+    let binding = job.options.binding.clone();
+    let table = job.table.clone();
+    let strict = job.options.strict_mode;
+    let ppm = job.options.max_filter_ratio_ppm;
+
+    crate::begin_batch_capture();
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(body.clone()))]),
+    )
+    .await;
+    let batches = crate::end_batch_capture();
+
+    let mut parser = CsvParser::new(dialect).unwrap();
+    let mut rows = parser.push(&body);
+    rows.extend(parser.finish());
+    assert_eq!(rows.len(), 5);
+    let outcome = convert_chunk(&mut rows, &table, &binding, strict, ppm, 0, 0, 10).unwrap();
+    assert!(outcome.ratio_exceeded);
+    assert_eq!(response.status, LoadStatus::Fail, "{}", response.message);
+    assert!(
+        response.message.contains("max_filter_ratio exceeded"),
+        "{}",
+        response.message
+    );
+    assert_eq!(response.number_loaded_rows, outcome.loaded);
+    assert_eq!(response.number_filtered_rows, outcome.filtered);
+    assert_eq!(response.number_loaded_rows, 1);
+    assert_eq!(response.number_filtered_rows, 2);
+    assert_eq!(response.number_total_rows, 3);
+    assert!(
+        batches.len() > 1,
+        "the ratio stop should cross a byte flush: {batches:?}"
+    );
+    assert!(
+        batches
+            .iter()
+            .any(|(rows, bytes)| { *rows < 8192 && *bytes >= crate::MAX_RECORD_BYTES }),
+        "no batch flushed on the byte budget: {batches:?}"
+    );
+    assert!(batches.iter().all(|(rows, _)| *rows < 8192), "{batches:?}");
 }
 
 #[tokio::test]
