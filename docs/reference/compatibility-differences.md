@@ -56,6 +56,17 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 | `EXPLAIN` 的 `pushdown` 归因 | 按列判定「有统计」：只要某个文件在该列上有 min 或 max（含只有一侧的情况），该列上的比较谓词就显示 `Inexact`，即使本次查询实际没有裁掉任何文件；分桶裁剪也按列归因，同一列上没参与选桶的其他等值谓词同样显示 `Inexact` | 只影响 `EXPLAIN` 诊断，不改变结果；残余过滤仍保留 | M4 Q6 保守处理 |
 | C5 缺一侧边界时的单侧裁剪 | **M4 Q7 起已支持**：文件某列 max 为 `None`（C5：进位后不是合法 UTF-8）时只用 min 裁剪，缺 min 时同理只用 max，缺的一侧按无界处理；截断后的字符串 min 仍作为下界使用。FLOAT / DOUBLE 在执行器已按数值序对齐后，按存储 r3.21 §8.6 的保守规则打开文件级 min/max 裁剪（同样适用单侧规则） | 单侧边界只能排除文件，不能证明整文件满足；结果不变 | 架构师 M4 Q6b 定案第 2 条与文件级浮点裁剪定案；规则见[存储设计](../design/storage-layer.md) §8.6 |
 
+## 执行计划（EXPLAIN）
+
+下面两项只影响 `EXPLAIN` 的诊断输出，不影响查询结果、结果列名和列顺序。
+
+| 项 | Ferrolap 行为 | 说明 | 决策 |
+| --- | --- | --- | --- |
+| 计划中的 `NljBuildExhaustionGuard` 算子 | 嵌套循环连接（`NestedLoopJoinExec`，非等值条件的连接、相关 `EXISTS` / `NOT EXISTS` 等会用到）的左子节点外面，物理计划里会多一层 `NljBuildExhaustionGuard`，它只传递数据，不改变分区、排序和统计 | 内存受限时，DataFusion 55.3.0 的嵌套循环连接会尝试溢写，这条路径可能多出行、少出行或 panic。这一层把左子树里的内存耗尽统一成 Ferrolap 的资源耗尽错误（MySQL 错误码 1105 / HY000，消息 `resource exhausted: query memory limit exceeded`），让查询直接失败而不是返回错误结果。内连接在内存不足时同样报错，不再溢写。`CROSS JOIN` 走交叉连接算子，不会出现这一层 | #152；上游 [apache/datafusion#27583](https://github.com/apache/datafusion/pull/27583) |
+| 计划中的 `__ferrolap_order_out` 派生表 | `ORDER BY` 只引用输出列名或序号，且输出列别名与未限定的输入列同名时（如 `SELECT price AS old_price, 12 - price AS price FROM (…) ORDER BY price`），`EXPLAIN` 里会看到查询被包进名为 `__ferrolap_order_out` 的派生表，排序发生在这层之外 | 按输出列排序，这是 SQL 的预期语义；DataFusion 55.3.0 会错按同名输入列排序。这一层派生表只在需要时才加，限定列、函数表达式、`UNION` 等情形不会出现，结果列名和顺序与原查询一致 | #152；上游 [apache/datafusion#27795](https://github.com/apache/datafusion/issues/27795) |
+
+内存超限只有一条用户可见的消息：无论超限发生在嵌套循环连接、哈希连接还是结果集缓冲，都返回 `resource exhausted: query memory limit exceeded`（1105 / HY000）。上游原文里的内部预约名和字节数不再回显。
+
 ## 标识符
 
 | 项 | Ferrolap 行为 | MySQL 兼容性 | 决策 |

@@ -130,3 +130,11 @@ SELECT * FROM (SELECT price AS old_price, 12 - price AS price FROM (SELECT 4 AS 
 ----
 9 3
 4 8
+
+# 清理本文件建的库，避免影响同一实例里依赖库列表的其他用例。
+
+statement ok
+DROP TABLE OrderAliasT
+
+statement ok
+DROP DATABASE OrderAliasCorr
