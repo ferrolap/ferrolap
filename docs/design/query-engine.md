@@ -723,7 +723,7 @@ DataFusion 55.2 的现状（已核实：检索 `SpillManager` 的使用方和 ha
 | `SortExec`（外排，多级归并） | 是 |
 | `AggregateExec`（hash 聚合） | 是 |
 | `SortMergeJoinExec` | 是 |
-| `NestedLoopJoinExec` | 有 spill 相关代码（覆盖范围**待核实**） |
+| `NestedLoopJoinExec` | **否**。Ferrolap 禁用该算子的溢写：内存不足时返回资源耗尽，内连接也一样。与上游关闭溢写的做法一致（<https://github.com/apache/datafusion/pull/27583>） |
 | `RepartitionExec` | 是（缓冲可 spill） |
 | **`HashJoinExec` build 侧** | **否**：build 侧 `reservation.try_grow` 失败直接报错 |
 
@@ -1000,7 +1000,8 @@ pub trait RowStore: Send + Sync {
 
 ### 11.4 待核实的事实
 
-- DataFusion 55.2：`ParserOptions.default_null_ordering` 能否表达 MySQL 的 NULL 排序；`GroupValues` / `JoinHashMap` 等内部部件的公开程度；`ParquetSource` 是否有文件级预取配置；`NestedLoopJoinExec` spill 的覆盖范围；sqlparser 0.62 是否保留 hint 注释。动态过滤器能否在打开文件前按 Manifest `FileStats` 跳过整个文件（若不能，按 S7 在阶段 1 加钩子）。
+- DataFusion 55.2：`ParserOptions.default_null_ordering` 能否表达 MySQL 的 NULL 排序；`GroupValues` / `JoinHashMap` 等内部部件的公开程度；`ParquetSource` 是否有文件级预取配置；sqlparser 0.62 是否保留 hint 注释。动态过滤器能否在打开文件前按 Manifest `FileStats` 跳过整个文件（若不能，按 S7 在阶段 1 加钩子）。
+- `NestedLoopJoinExec` 的溢写已核实：Ferrolap 禁用该路径。内存不足时返回资源耗尽，内连接同样不再溢写，与上游 <https://github.com/apache/datafusion/pull/27583> 关闭溢写一致。
 
 ## 12. 参考资料
 

@@ -2048,6 +2048,8 @@ impl QueryBackend for Engine {
 #[cfg(test)]
 mod backend_tests;
 #[cfg(test)]
+mod df55_correctness;
+#[cfg(test)]
 mod files_tests;
 #[cfg(test)]
 mod float_cmp_tests;

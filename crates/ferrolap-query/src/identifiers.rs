@@ -287,6 +287,18 @@ impl Binder<'_> {
             let mut visitor = self.visitor(&ctes, &scope, outer, &output);
             flow_result(expressions.visit(&mut visitor))?;
         }
+        // DataFusion 55.3.0 在未限定列名上会把 ORDER BY 输出别名改写成另一个
+        // 同名输入列（https://github.com/apache/datafusion/issues/27795 ，
+        // GROUP BY 变体 https://github.com/apache/datafusion/issues/27814）。
+        // 修复在 v57。这里在别名确实遮蔽输入列时，把排序提到只含输出列的外层查询。
+        // 判定本身不能失败：JOIN 两侧同名时未限定查找会有歧义，那只说明存在同名输入列。
+        if let Some(order) = &query.order_by
+            && let OrderByKind::Expressions(expressions) = &order.kind
+            && let SetExpr::Select(select) = query.body.as_ref()
+            && should_lift_shadowed_order(select, &scope, &output, expressions)
+        {
+            lift_shadowed_order(query, &output);
+        }
         Ok(output)
     }
 
@@ -866,4 +878,186 @@ fn flow_result(flow: ControlFlow<Error>) -> Result<()> {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
     }
+}
+
+const ORDER_OUTPUT_ALIAS: &str = "__ferrolap_order_out";
+
+/// 选择列表里有别名复用了输入列名，且 `ORDER BY` 只引用输出列时，把排序抬到外层。
+///
+/// 不返回错误。未限定名在 `JOIN` 两侧各有一列时，`Scope::column` 会报歧义；
+/// 这里把命中一列或多列都当成“存在同名输入列”。`ORDER BY` 只要引用了输出列
+/// 以外的表达式，就先返回，不再做这次查找。
+fn should_lift_shadowed_order(
+    select: &Select,
+    scope: &Scope,
+    output: &[Ident],
+    order: &[sqlparser::ast::OrderByExpr],
+) -> bool {
+    if output.len() != select.projection.len() || !output_names_unique(output) {
+        return false;
+    }
+    if !order
+        .iter()
+        .all(|item| order_expr_uses_only_outputs(&item.expr, output))
+    {
+        return false;
+    }
+    let mut shadow = vec![false; output.len()];
+    for (index, item) in select.projection.iter().enumerate() {
+        match item {
+            SelectItem::UnnamedExpr(_) => {}
+            SelectItem::ExprWithAlias { expr, alias } => {
+                if input_name_is_visible(scope, alias) && !expr_is_column(expr, alias) {
+                    shadow[index] = true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    shadow.iter().any(|flag| *flag)
+        && order
+            .iter()
+            .any(|item| order_expr_hits_shadow(&item.expr, output, &shadow))
+}
+
+/// 未限定名在当前可见列里出现一次或多次。多次（连接两侧同名）也算遮蔽，不报歧义。
+fn input_name_is_visible(scope: &Scope, name: &Ident) -> bool {
+    scope
+        .visible
+        .iter()
+        .any(|column| matches(name, &column.name))
+}
+
+fn output_names_unique(output: &[Ident]) -> bool {
+    output.iter().enumerate().all(|(index, name)| {
+        output
+            .iter()
+            .skip(index + 1)
+            .all(|other| !matches(name, other))
+    })
+}
+
+fn expr_is_column(expr: &Expr, name: &Ident) -> bool {
+    match expr {
+        Expr::Identifier(ident) => matches(ident, name),
+        Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|ident| matches(ident, name)),
+        _ => false,
+    }
+}
+
+fn order_position(expr: &Expr) -> Option<usize> {
+    let Expr::Value(value) = expr else {
+        return None;
+    };
+    let sqlparser::ast::Value::Number(text, false) = &value.value else {
+        return None;
+    };
+    let position: usize = text.parse().ok()?;
+    position.checked_sub(1)
+}
+
+fn order_expr_uses_only_outputs(expr: &Expr, output: &[Ident]) -> bool {
+    match expr {
+        Expr::Identifier(name) => output.iter().any(|column| matches(name, column)),
+        Expr::Value(_) => true,
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => order_expr_uses_only_outputs(expr, output),
+        Expr::BinaryOp { left, right, .. } => {
+            order_expr_uses_only_outputs(left, output)
+                && order_expr_uses_only_outputs(right, output)
+        }
+        Expr::Cast { expr, .. } => order_expr_uses_only_outputs(expr, output),
+        _ => false,
+    }
+}
+
+fn order_expr_hits_shadow(expr: &Expr, output: &[Ident], shadow: &[bool]) -> bool {
+    if let Some(index) = order_position(expr) {
+        return shadow.get(index).copied().unwrap_or(false);
+    }
+    match expr {
+        Expr::Identifier(name) => output
+            .iter()
+            .zip(shadow)
+            .any(|(column, shadowed)| *shadowed && matches(name, column)),
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => order_expr_hits_shadow(expr, output, shadow),
+        Expr::BinaryOp { left, right, .. } => {
+            order_expr_hits_shadow(left, output, shadow)
+                || order_expr_hits_shadow(right, output, shadow)
+        }
+        Expr::Cast { expr, .. } => order_expr_hits_shadow(expr, output, shadow),
+        _ => false,
+    }
+}
+
+fn lift_shadowed_order(query: &mut Query, output: &[Ident]) {
+    use sqlparser::ast::{
+        GroupByExpr, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
+    };
+
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return;
+    };
+    let mut wrapper = select.as_ref().clone();
+    let alias = Ident::new(ORDER_OUTPUT_ALIAS);
+    let inner = Query {
+        with: query.with.take(),
+        body: query.body.clone(),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    };
+    wrapper.distinct = None;
+    wrapper.top = None;
+    wrapper.select_modifiers = None;
+    wrapper.optimizer_hints.clear();
+    wrapper.projection = output
+        .iter()
+        .map(|name| SelectItem::ExprWithAlias {
+            expr: Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]),
+            alias: name.clone(),
+        })
+        .collect();
+    wrapper.exclude = None;
+    wrapper.into = None;
+    wrapper.from = vec![TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(inner),
+            alias: Some(TableAlias {
+                explicit: true,
+                name: alias,
+                columns: output
+                    .iter()
+                    .map(|name| TableAliasColumnDef::from_name(name.value.clone()))
+                    .collect(),
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
+    }];
+    wrapper.lateral_views.clear();
+    wrapper.prewhere = None;
+    wrapper.selection = None;
+    wrapper.connect_by.clear();
+    wrapper.group_by = GroupByExpr::Expressions(Vec::new(), Vec::new());
+    wrapper.cluster_by.clear();
+    wrapper.distribute_by.clear();
+    wrapper.sort_by.clear();
+    wrapper.having = None;
+    wrapper.named_window.clear();
+    wrapper.qualify = None;
+    wrapper.value_table_mode = None;
+    *query.body = SetExpr::Select(Box::new(wrapper));
 }
