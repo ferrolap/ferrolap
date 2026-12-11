@@ -4,10 +4,10 @@ lang: zh
 status: review
 owner: 测试经理
 module: testing
-doc_version: "5.3"
+doc_version: "5.4"
 product_version: unreleased
 milestone: phase-0
-last_updated: 2026-12-01
+last_updated: 2026-12-02
 ---
 
 # 阶段 0 测试策略与测试计划
@@ -18,6 +18,7 @@ last_updated: 2026-12-01
 > **修订（2026-11-27）**：按架构师 M5 协议定案回写协议被测面、空密码策略（收紧为任一账户）、Q6 / Q7 口径、P4 可登记的上游差额，以及断连取消 / `close_session`。单个协议 PR 以单元测试和 `mysql_async` 为准出；真实客户端探测 100% 是 M5 / P9 总验收门禁；精确版本 P9 前冻结，本次不编造数字。不重开 DataFusion 配置 `SET` 裁定。Q-T13 保持开放。详见 [M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md)。
 > **修订（2026-12-01，doc_version 5.2）**：按存储设计 r3.24 回写 §2.8 对象存储 / MinIO：S3 后端为自研最小客户端（不经 object_store `AmazonS3`），`Create` 重试陷阱改为整份字节比较，删除 `Disabled` 退化路径，写明本机运行与环境变量门控。
 > **修订（2026-12-01，doc_version 5.3）**：按架构师对 M4-03 / TPC-H 派生 q8 DECIMAL 比较的裁定，回写 §2.4 / §2.5：结果类型为 DECIMAL 时仍做精确比较，不改用 DOUBLE 的 1e-9 / 1e-6 容差；「精确」指先把参考量化到该结果列的实际 scale（四舍五入），再与 Ferrolap 返回的 DECIMAL 字面量精确相等，不对 Ferrolap 一侧再量化；缓存保留主参考的原始打印，量化发生在比对时，不把某一固定小数位数冻成新的标准答案。主次交叉核对若一侧为 FLOAT/DOUBLE、一侧为 DECIMAL，同样先量化到该 DECIMAL 列的实际 scale 再精确比较，不得仅凭浮点容差宣布相符。本规则不套用到 `avg` 列（`avg` 仍按基准方案 §2.2 既有规则）。若日后结果列 scale 大到浮点主参考可能影响该位，改用 DECIMAL 主参考或精确有理数，不得自动当成引擎缺陷。DataFusion 除法向零截断；本查询（q8）不受影响；若后续查询下一位 ≥ 5 导致向零截断与四舍五入不一致，另就引擎舍入语义裁定，不得先放宽容差。本轮 q8 主参考与次参考按该规则一致，不定为 `reference_disputed`。对应基准方案修订为 v4.2。
+> **修订（2026-12-02，doc_version 5.4）**：按测试经理对 issue #100 的书面裁定，回写 §2.7「redb 事务提交中」：不 fork redb、不向 `txn.commit()` 内部插桩；替代覆盖为 MetaStore 边界注入与提交第 1–6 步（含 `txn.commit()` 调用前钩子）的进程级 kill，内部窗口委托所钉 redb 在 `Durability::Immediate` 下的文档保证。不把「进程杀在 redb 自行 commit/fsync 之中」写成已由上述用例直接覆盖。
 > **修订（2026-11-27，doc_version 5.1）**：以仓库 main `#57` / `a8cad511d0ceab2c5c2fc2d866fd206276734cf4` 的 doc_version 5 为基底，仅叠加探测清单修订相关的克制补丁，不改写第 5 版已回写的 M5 协议定案正文。探测清单与版本草案分别为 `tests/clients/probe_queries.md`、`tests/clients/versions.md`（协议与工程基础工程师 2026-11-27 确认可按现口径落地；YAML 保持 draft）。此处「P9」在与真实客户端探测、版本冻结连用时，指 M5 工作包 P9，不是 MVP §10.2 的 Compaction 待决策项。
 >
 > **上游依据**（2026-11-13 读取，Asia/Shanghai）：
@@ -204,7 +205,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
   4. abort 不可见；版本只增不减、不复用。
   5. 崩溃语义：任意时刻 kill，重启后可见数据 = 最后一次成功提交；label 存在 ⇔ 数据可见。
   6. GC 安全：任何时刻当前 Snapshot（以及保留期内、被运行中查询固定的 Snapshot）引用的文件都存在；GC 后不存在早于宽限期的未引用文件；进行中事务的文件不被删。
-- **故障注入点**（与测试开发工程师对齐命名，见 §5.3）：提交流程第 1 步数据文件 put 中/后、第 2 步 Manifest put 后、第 3 步 Snapshot put 后、第 4 步条件批量写前/后、第 5 步冲突重试中、第 6 步发布前；`DurableLocalFileSystem` 的 fsync 前、rename/hard_link 前后、父目录 fsync 前；GC 的三个删除阶段之间；redb 事务提交中。
+- **故障注入点**（与测试开发工程师对齐命名，见 §5.3）：提交流程第 1 步数据文件 put 中/后、第 2 步 Manifest put 后、第 3 步 Snapshot put 后、第 4 步条件批量写前/后、第 5 步冲突重试中、第 6 步发布前；`DurableLocalFileSystem` 的 fsync 前、rename/hard_link 前后、父目录 fsync 前；GC 的三个删除阶段之间；redb 事务提交中（不 fork redb，不向 `txn.commit()` 内部插桩）。该点的替代覆盖为：MetaStore 边界对带表头 `Expect` 的 `write_batch` 注入「apply 前失败」与「apply 后返回 `OutcomeUnknown`（批次已生效）」；以及提交第 1–6 步与冲突重试的进程级 `SIGKILL` 再重启，并包含在调用 `txn.commit()` 之前由 `set_write_in_flight_hook` 中断的用例。`txn.commit()` 过程内部（含其 fsync）的原子性与崩溃恢复，委托给所钉 redb 版本在 `Durability::Immediate` 下的文档保证：`commit` 返回即持久，提交变更整体生效或整体不生效，崩溃后打开时选用最近一个校验和有效的提交槽。不把「进程杀在 redb 自行 commit/fsync 之中」或「真实崩溃后的 `OutcomeUnknown`」写成已由上述用例直接覆盖。
 - **方法**：确定性 fail point（编译期 feature 开启）+ 进程级 `SIGKILL`；proptest 随机生成“写入 / TRUNCATE / DROP / kill / GC / 查询”交替序列（存储 r3.15 S4），失败时输出可重放的种子。
 - **持久性验证**：`strace`（或等价手段）确认 rename 之前有文件 fsync、之后有父目录 fsync。平台矩阵已定（G-17 / Q-T06）：Linux 全量、macOS 持久性、Windows 只编译 + 单元。**当前默认在零费用路径上执行**（本地跑，或将来 Wei 提供的自托管 runner）。在 Wei 另行提供机器或明确批准之前，不要开启任何可能产生费用的 GitHub Actions（包括每个 PR 的 Linux 托管 runner）；macOS 持久性、每日大规模任务同样批准前禁用。
 
