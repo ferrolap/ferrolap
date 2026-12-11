@@ -7,18 +7,18 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M6
-last_updated: 2026-12-04
+last_updated: 2026-12-07
 ---
 
 # 用 Stream Load 导入数据
 
 本文面向阶段 0，软件尚未发布。
 
-> `ferrolapd --config` 会监听 HTTP，并提供 `PUT /api/{db}/{table}/_stream_load`。CSV 导入在 Basic 认证成功后执行，响应是 JSON `LoadResponse`。`format=json`（#144）和 `ErrorURL`（#143）尚未提供。
+> `ferrolapd --config` 会监听 HTTP，并提供 `PUT /api/{db}/{table}/_stream_load`。CSV 与 JSON 导入在 Basic 认证成功后执行，响应是 JSON `LoadResponse`。`ErrorURL`（#143）尚未提供。
 
 ## 你将完成什么
 
-用 curl 把 CSV 导入一张明细列存表，并了解认证、label、超时和并发限制。JSON 请求体还不能用。
+用 curl 把 CSV 或 JSON 导入一张明细列存表，并了解认证、label、超时和并发限制。
 
 ## 接口
 
@@ -44,23 +44,23 @@ PUT /api/{db}/{table}/_stream_load
 
 请求可以带 `Content-Length`，也可以用 `Transfer-Encoding: chunked`。请求体按流读取，不落盘。大小上限是 `http.stream_load_max_bytes`，默认 **10GB**。该配置已解析并用作请求体上限：声明的 `Content-Length` 超过上限时，在读取请求体之前返回 200 和 `Status=Fail`。未声明长度时，读到的字节累计超过同一上限也会失败。
 
-当前只支持 CSV。`format=json` 尚未提供（#144）。其他 `format` 值返回失败。
+支持 CSV 和 JSON。省略 `format` 与 `format=csv` 相同。其他 `format` 值返回失败。
 
 ### 本阶段支持的请求头
 
-下列请求头会被识别。名称不区分大小写。`format=json` 与只用于 JSON 的请求头尚未提供，见下表。
+下列请求头会被识别。名称不区分大小写。`jsonpaths` 与 `json_root` 仍是后续能力，见下表之后的说明。
 
 | 请求头 | 行为 |
 | --- | --- |
 | `label` | 幂等键，在同一库内唯一，保留 3 天。详见下文「label 幂等」。 |
-| `format` | 省略或 `csv` 表示 CSV。`json` 尚未提供（#144），返回 `Unsupported`，消息为 `format=json is not supported in this version`。其他值也返回 `Unsupported`。 |
+| `format` | 省略或 `csv` 表示 CSV。`json` 表示 JSON。其他值返回 `Unsupported`。 |
 | `column_separator` | CSV 列分隔符。默认是制表符 `\t`。 |
 | `row_delimiter` | CSV 行分隔符。默认是 `\n`。`line_delimiter` 是已实现的别名。两者都写上且值不同时，请求失败。 |
-| `columns` | 阶段 0 只做**列名映射**。`columns` 中带表达式的写法（值中含 `=`）返回 `Unsupported`；`where` 请求头同样返回 `Unsupported`。表达式与 `where` 尚未提供。 |
+| `columns` | 阶段 0 只做**列名映射**，CSV 与 JSON 共用同一套名字解析。列出的名字是要装入的列子集；没有列出的列取 NULL，即使 JSON 里有对应的键也不读。名字不存在返回列不存在，名字重复返回 `InvalidArgument`。值中含 `=` 的表达式返回 `Unsupported`；`where` 请求头同样返回 `Unsupported`。表达式与 `where` 尚未提供。 |
 | `skip_header` | 跳过 CSV 文件头部的行数。`skip_lines` 是已实现的别名。两者都写上且值不同时，请求失败。 |
 | `enclose` / `escape` | CSV 的包围符与转义符，均为单字节字符。 |
-| `strip_outer_array` | JSON 选项，尚未提供（#144）。当前不是已识别的导入选项；单独出现时按未知请求头忽略，并写入 `Warnings`。 |
-| `read_json_by_line` | JSON 选项，尚未提供（#144）。当前不是已识别的导入选项；单独出现时按未知请求头忽略，并写入 `Warnings`。 |
+| `strip_outer_array` | JSON 数组开关，默认 false。为 true 时请求体是一个数组。与 `read_json_by_line=true` 同时出现时，解析请求头即以 `InvalidArgument` 拒绝，此时还没有占 label。省略 `format` 或 `format=csv` 时，值为 true（或 `1`）同样拒绝；值为 false 时仍按未知请求头忽略，并写入 `Warnings`。 |
+| `read_json_by_line` | NDJSON 开关，默认 false。为 true 时按 `\n` 分隔的一行一个对象读取，紧挨在 `\n` 前的 `\r` 不计入该行字节数。与 `strip_outer_array=true` 同时出现时，解析请求头即以 `InvalidArgument` 拒绝，此时还没有占 label。省略 `format` 或 `format=csv` 时，值为 true（或 `1`）同样拒绝；值为 false 时仍按未知请求头忽略，并写入 `Warnings`。 |
 | `max_filter_ratio` | 过滤行比例上限，默认 **0**。计算为 `Filtered / (Filtered + Loaded)`；超过阈值则整次导入失败，中途超限时提前失败。取值须为 `0`～`1` 的十进制小数，不接受科学计数法；超过 6 位的小数向下截断到 1e-6。 |
 | `strict_mode` | 默认 `false`。为 `false` 时，类型转换失败的非 NULL 值写入可空列会变成 NULL，且不计入过滤行；为 `true` 时，这类行计为过滤行。列数不匹配、`VARCHAR` 超长始终计为过滤行，与该开关无关。向 `NOT NULL` 列写入 NULL 也始终过滤。 |
 | `timeout` | 单位是秒。省略时使用 `http.stream_load_default_timeout`（默认 10 分钟），不是写死的 600 秒。上限是 `http.stream_load_max_timeout`（默认 30 分钟）与 `storage.txn_timeout` 中较小的一个。超过上限时按上限截断，导入继续，响应带 `Warnings`。 |
@@ -72,7 +72,9 @@ PUT /api/{db}/{table}/_stream_load
 - 其余普通的未知请求头**被忽略**，并在响应的 `Warnings` 与 `Message` 中列出。
 - `columns` 表达式与 `where` 在阶段 0 返回 `Unsupported`（见上表）。
 
-`jsonpaths`、`json_root`、`compress_type` 不在本里程碑范围。`timezone` 与会话时区的对齐尚未确定，本文不描述其行为。
+`format=json` 时如果带了 CSV 专用请求头（`column_separator`、`row_delimiter` / `line_delimiter`、`enclose`、`escape`、`skip_header` / `skip_lines`），解析请求头即以 `InvalidArgument` 拒绝，此时还没有占 label。
+
+`jsonpaths`、`json_root` 是后续能力，当前仍按未知请求头忽略并写入 `Warnings`。`compress_type` 不在本里程碑范围。`timezone` 与会话时区的对齐尚未确定，本文不描述其行为。
 
 ### 响应
 
@@ -155,7 +157,13 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 
 **CSV**：`column_separator` 默认 `\t`，`row_delimiter` 默认 `\n`。`enclose` 包围的字段内可以出现列分隔符和行分隔符。列数与表定义不匹配时，该行计为过滤行。未被包围的 `\N` 表示 NULL；空字段表示空字符串。被包围的 `\N` 是普通文本。
 
-**JSON**：尚未提供（#144）。当前不会按 JSON 解码。计划中的形态是单个对象、`strip_outer_array=true` 的数组，或 `read_json_by_line=true` 的按行对象流。
+**JSON** 有三种形态，由上面两个开关选择。两个开关都为 false（默认）时，整个请求体是一个 JSON 对象。`strip_outer_array=true` 时，请求体是数组，元素按对象导入。`read_json_by_line=true` 时，一行一个对象。空请求体、只含空白的请求体，以及数组模式下的 `[]`，都是 0 行成功，仍会提交一个没有数据文件的新版本。
+
+键名按列名匹配，大小写不敏感。缺键写入 NULL；目标列是 `NOT NULL` 时该行被过滤。多余键忽略。大小写折叠后相同的两个键（包括完全相同的重复键，也包括表里没有的多余键）过滤该行。`columns` 未列出的列不读 JSON 里的对应键。
+
+数字保留请求体里的原字面量，再按与 CSV 相同的文本做类型转换。字符串取反转义后的内容；内容恰好是 `\N` 时不是 NULL。JSON `null` 是 SQL NULL。对象和数组先压成紧凑 JSON 文本。写入 `VARCHAR` 时保存这段文本；写入 `INT` 等不能承接对象的列时，该行被过滤，不写成 NULL，与 `strict_mode` 无关。写入 `JSON` 列时，对象或数组最外层计为第 1 层，超过 127 层就过滤该行，不写成 NULL，也不受 `strict_mode` 影响；恰好 127 层可以装入。第 128 层会被过滤。被忽略的多余键不做这个深度检查。内容不是合法 JSON 的字符串写入 `JSON` 列时仍按标量规则：列可空且 `strict_mode` 为 false 时写成 NULL，否则过滤该行。
+
+NDJSON 的空行和只含空白的行（包括超过 1 MiB 的纯空白行）跳过，不计入总行数，也不计入过滤行。单条记录超过 1 MiB（1,048,576 字节）时：NDJSON 的非空白超长行是过滤行；单个对象或数组元素超限则整次导入失败。NDJSON 的字节数不含结尾的 `\n`，也不含紧挨在它前面的 `\r`；行内其他空白计入。
 
 **类型转换**：计划与查询共用同一套转换规则。`VARCHAR(n)` 按字符计长（utf8mb4）。整数溢出视为转换失败。`DECIMAL` 超出精度或标度时如何处理、以及 `VARBINARY` 在 CSV 中的编码，尚未完全确定，本文不展开。
 
@@ -168,7 +176,7 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 
 ## curl 示例
 
-CSV 示例可以对正在监听的 `ferrolapd` 使用。JSON 示例对应的 `format=json` 尚未提供。
+CSV 与 JSON 示例都可以对正在监听的 `ferrolapd` 使用。
 
 CSV：
 
@@ -202,7 +210,7 @@ curl --location-trusted -X PUT \
 - 客户端中途断开，或请求体空闲超过本次 `timeout`，已保留的 label 会被中止，不会一直挂着。
 - 主键表和唯一键表仍返回失败，不会按明细表写入。
 - `ErrorURL` 尚未返回（#143）。有错误行时，失败响应的 `Message` 仍可附带最多 10 条样本。
-- `format=json` 尚未提供（#144）。
+- `jsonpaths` 与 `json_root` 尚未提供。
 
 SQL `INSERT` 仍然可用，说明见 [导入数据](./data-loading.md)。
 

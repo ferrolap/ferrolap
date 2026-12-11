@@ -11,6 +11,7 @@ mod convert;
 mod csv;
 mod execute;
 mod ext;
+mod json;
 mod options;
 
 #[cfg(test)]
@@ -32,6 +33,11 @@ pub fn projected_field_count(schema: &SchemaRef) -> usize {
 /// Matches a load field name against a catalog column using MySQL rules.
 pub fn column_name_matches(reference: &str, defined: &str) -> bool {
     MySqlPolicy.column_matches(&Ident::unquoted(reference), defined)
+}
+
+/// Folds a column or JSON key the same way [`column_name_matches`] does.
+pub fn column_name_key(name: &str) -> String {
+    MySqlPolicy::fold_column_name(name)
 }
 
 /// Check an ingested string against its VARCHAR character limit.
@@ -86,7 +92,7 @@ pub fn parse_column_separator(raw: &str) -> Result<u8> {
 /// Pass it as [`StreamLoadJob::max_bytes`]. This crate does not read `HttpConfig`.
 pub const DEFAULT_STREAM_LOAD_MAX_BYTES: u64 = 10u64 << 30;
 
-pub use csv::MAX_CSV_ROW_BYTES;
+pub use csv::{MAX_CSV_ROW_BYTES, MAX_RECORD_BYTES};
 pub use execute::{
     BeforeCommitHook, LoadHeaderInput, LoadResponse, LoadStatus, StreamLoadJob,
     existing_job_status, run_stream_load, stream_load_job_from_headers,
