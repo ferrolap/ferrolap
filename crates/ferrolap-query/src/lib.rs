@@ -468,7 +468,8 @@ impl QueryExecutor for DataFusionExecutor {
 
 fn query_error(error: DataFusionError) -> Error {
     let kind = match error.find_root() {
-        DataFusionError::ResourcesExhausted(_) => ErrorKind::ResourceExhausted,
+        // 与嵌套循环守卫共用同一条消息，用户只会看到一种内存超限文案。
+        DataFusionError::ResourcesExhausted(_) => return nlj_spill::memory_limit_error(),
         DataFusionError::NotImplemented(_) => ErrorKind::Unsupported,
         DataFusionError::SchemaError(schema, ..)
             if matches!(schema.as_ref(), SchemaError::AmbiguousReference { .. }) =>
