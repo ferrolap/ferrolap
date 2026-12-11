@@ -7,14 +7,14 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M6
-last_updated: 2026-12-07
+last_updated: 2026-12-11
 ---
 
 # 用 Stream Load 导入数据
 
 本文面向阶段 0，软件尚未发布。
 
-> `ferrolapd --config` 会监听 HTTP，并提供 `PUT /api/{db}/{table}/_stream_load`。CSV 与 JSON 导入在 Basic 认证成功后执行，响应是 JSON `LoadResponse`。`ErrorURL`（#143）尚未提供。
+> `ferrolapd --config` 会监听 HTTP，并提供 `PUT /api/{db}/{table}/_stream_load`。CSV 与 JSON 导入在 Basic 认证成功后执行，响应是 JSON `LoadResponse`。有过滤行且错误明细写入成功时，响应带相对路径 `ErrorURL`。
 
 ## 你将完成什么
 
@@ -94,14 +94,14 @@ PUT /api/{db}/{table}/_stream_load
 | `NumberUnselectedRows` | 已写出。本版本不使用 `where`，值为 0 |
 | `LoadBytes` | 读取的字节数 |
 | `LoadTimeMs` | 耗时（毫秒） |
-| `ErrorURL` | 尚未返回（#143）。当前 JSON 不包含该字段 |
+| `ErrorURL` | 明细写入成功且本次有过滤行时出现，值为相对路径 `/api/_load_error_log?file=<txn_id>`。没有过滤行、begin 时 label 已被占用、明细写入失败或行处理结束时事务已经超时，则省略该字段 |
 | `ExistingJobStatus` | 仅在 **begin 路径**因 label 已被占用而拒绝时填写，见下文。提交期 `LabelTaken` **省略**该字段（议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)）。 |
 | `Warnings` | 字符串数组；出现超时截断等提示时才出现。有警告时不改变 `Status`（仍可为 `Success`）。 |
 | `TwoPhaseCommit` | 本里程碑**恒为** `"false"`。 |
 
 分阶段耗时尚未提供。
 
-示例对应当前 JSON。该请求加载 1,000,000 行，请求头显式设置了 `max_filter_ratio: 0.001` 与 `timeout: 7200`。`max_filter_ratio` 默认为 0，若不显式放宽，存在过滤行时整次导入会失败；示例中有 1 行被过滤，过滤率为 1e-6，未超过 0.001，所以仍是 `Success`。`timeout: 7200` 超过 30 分钟上限，被截断并产生 `Warnings`。`ErrorURL` 尚未返回（#143），所以示例里没有该字段。按 U3（数据接入设计 §8.3，已定），过滤率中途超限就提前失败（不必等请求体读完）；本示例假定这 1 行过滤行是最后一行，过滤率在中途和结束时都未超限，因此导入没有提前失败，最终 `Status` 为 `Success`。
+示例对应当前 JSON。该请求加载 1,000,000 行，请求头显式设置了 `max_filter_ratio: 0.001` 与 `timeout: 7200`。`max_filter_ratio` 默认为 0，若不显式放宽，存在过滤行时整次导入会失败；示例中有 1 行被过滤，过滤率为 1e-6，未超过 0.001，所以仍是 `Success`。`timeout: 7200` 超过 30 分钟上限，被截断并产生 `Warnings`。这 1 行过滤行的明细已写入，所以响应带 `ErrorURL`。`Message` 不另加指向该地址的提示。按 U3（数据接入设计 §8.3，已定），过滤率中途超限就提前失败（不必等请求体读完）；本示例假定这 1 行过滤行是最后一行，过滤率在中途和结束时都未超限，因此导入没有提前失败，最终 `Status` 为 `Success`。
 
 ```json
 {
@@ -116,6 +116,7 @@ PUT /api/{db}/{table}/_stream_load
   "NumberUnselectedRows": 0,
   "LoadBytes": 40888898,
   "LoadTimeMs": 2144,
+  "ErrorURL": "/api/_load_error_log?file=1003",
   "TwoPhaseCommit": "false"
 }
 ```
@@ -172,7 +173,9 @@ NDJSON 的空行和只含空白的行（包括超过 1 MiB 的纯空白行）跳
 **错误行与错误日志**：
 
 - 失败响应的 `Message` 附带最多 10 条错误样本。成功响应不附带错误样本。
-- `ErrorURL` 以及可取回的错误日志尚未提供（#143）。`http.load_error_log_max_rows` 不在当前配置中。见 [HTTP 入口](./http-interfaces.md)。
+- 有过滤行时，服务端在进入终态之前把明细写到表存储的 `load_error_log/<txn_id>.log`。写入成功则响应带 `ErrorURL`，并在事务记录里记下 `error_log_ref`。写入失败或超过 `min(事务剩余时间, 30 秒)` 时省略 `ErrorURL`，`Warnings` 与 `Message` 追加 `error log not saved: ...`（超时的原因是 `timeout`），导入原来的成功或失败不变。行处理结束时事务 deadline 已经过去，则不写明细，也不加这条警告。
+- 明细最多保存前 1000 条，文件不超过 64 MiB。超出时文件末尾有截断说明，`Warnings` 为 `error log truncated: saved <已保存条数> of <过滤行总数> filtered rows`。上限和 3 天保留期都是常量，不在配置文件里。
+- 下载见 [HTTP 入口](./http-interfaces.md) 的 `GET /api/_load_error_log`。
 
 ## curl 示例
 
@@ -209,7 +212,7 @@ curl --location-trusted -X PUT \
 
 - 客户端中途断开，或请求体空闲超过本次 `timeout`，已保留的 label 会被中止，不会一直挂着。
 - 主键表和唯一键表仍返回失败，不会按明细表写入。
-- `ErrorURL` 尚未返回（#143）。有错误行时，失败响应的 `Message` 仍可附带最多 10 条样本。
+- 有过滤行时，失败响应的 `Message` 仍可附带最多 10 条样本；明细写入成功时同时带 `ErrorURL`。
 - `jsonpaths` 与 `json_root` 尚未提供。
 
 SQL `INSERT` 仍然可用，说明见 [导入数据](./data-loading.md)。

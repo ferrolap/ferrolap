@@ -9,13 +9,11 @@
 //! from the body. Objects and arrays are compacted without building
 //! `serde_json::Value`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ferrolap_catalog::TableMeta;
-use serde_json::value::RawValue;
 
 use crate::column_name_key;
-use crate::column_name_matches;
 use crate::csv::{CsvField, CsvRow, MAX_RECORD_BYTES, preview_of};
 use crate::options::{ColumnBinding, JsonMode};
 
@@ -247,7 +245,7 @@ impl<'a> JsonParser<'a> {
             1
         };
         let row = interpret(
-            &raw,
+            raw,
             line,
             Policy {
                 invalid_fatal: object_required || self.mode == JsonMode::Array,
@@ -355,11 +353,11 @@ impl LineBuf {
             return Ok(());
         }
         if over {
-            rows.push(malformed(line, "row exceeds byte limit", &buf));
+            rows.push(malformed(line, "row exceeds byte limit", buf));
             return Ok(());
         }
         let row = interpret(
-            &buf,
+            buf,
             line,
             Policy {
                 invalid_fatal: false,
@@ -379,13 +377,13 @@ struct Policy {
 }
 
 fn interpret(
-    raw: &[u8],
+    raw: Vec<u8>,
     line: u64,
     policy: Policy,
     table: &TableMeta,
     binding: &ColumnBinding,
 ) -> Result<CsvRow, String> {
-    let text = match std::str::from_utf8(raw) {
+    let text = match std::str::from_utf8(&raw) {
         Ok(text) => text,
         Err(_) => return bad(policy.invalid_fatal, "invalid json", raw, line),
     };
@@ -413,34 +411,33 @@ fn interpret(
     if keys_collide(pairs.iter().map(|(key, _)| key.as_str())) {
         return Ok(malformed(line, "duplicate key", raw));
     }
+    let mut by_fold = HashMap::with_capacity(pairs.len());
+    for (key, range) in pairs {
+        by_fold.insert(column_name_key(&key), range);
+    }
     let mut fields = vec![CsvField::Null; binding.expected_fields];
     for (index, column) in table.columns.iter().enumerate() {
         let Some(slot) = binding.sources[index] else {
             continue;
         };
-        let mut found = None;
-        for (key, range) in &pairs {
-            if column_name_matches(key, &column.name) {
-                found = Some(range.clone());
-                break;
-            }
-        }
-        if let Some(range) = found {
-            match value_to_field(&bytes[range]) {
-                Ok(field) => fields[slot] = field,
-                Err(()) => return bad(policy.invalid_fatal, "invalid json", raw, line),
-            }
+        let Some(range) = by_fold.get(&column_name_key(&column.name)) else {
+            continue;
+        };
+        match value_to_field(&bytes[range.clone()]) {
+            Ok(field) => fields[slot] = field,
+            Err(()) => return bad(policy.invalid_fatal, "invalid json", raw, line),
         }
     }
     Ok(CsvRow {
         line,
         fields,
-        preview: preview_of(raw),
+        preview: preview_of(&raw),
         malformed: None,
+        raw: crate::error_log::retained_raw(raw, None),
     })
 }
 
-fn bad(fatal: bool, reason: &'static str, raw: &[u8], line: u64) -> Result<CsvRow, String> {
+fn bad(fatal: bool, reason: &'static str, raw: Vec<u8>, line: u64) -> Result<CsvRow, String> {
     if fatal {
         Err(if reason == "invalid json" {
             "json syntax error".to_owned()
@@ -452,12 +449,14 @@ fn bad(fatal: bool, reason: &'static str, raw: &[u8], line: u64) -> Result<CsvRo
     }
 }
 
-fn malformed(line: u64, reason: &'static str, raw: &[u8]) -> CsvRow {
+fn malformed(line: u64, reason: &'static str, raw: Vec<u8>) -> CsvRow {
+    let kept = crate::error_log::retained_raw(raw, Some(reason));
     CsvRow {
         line,
         fields: Vec::new(),
-        preview: preview_of(raw),
+        preview: preview_of(&kept),
         malformed: Some(reason),
+        raw: kept,
     }
 }
 
@@ -483,10 +482,12 @@ fn value_to_field(raw: &[u8]) -> Result<CsvField, ()> {
         }
         Some(b'n') if text == "null" => Ok(CsvField::Null),
         Some(b'{' | b'[') => Ok(CsvField::Structured(compact_json(text).into_bytes())),
-        Some(_) => {
-            let literal: &RawValue = serde_json::from_str(text).map_err(|_| ())?;
-            Ok(CsvField::Bytes(literal.get().as_bytes().to_vec()))
+        Some(b'-' | b'0'..=b'9') => {
+            // 数字保留扫描器已经接受的字面量。`1e400` 这类超出 f64 的指数仍是
+            // 合法 JSON，不能再交给会按 f64 拒绝它的解析器。
+            Ok(CsvField::Bytes(text.as_bytes().to_vec()))
         }
+        Some(_) => Err(()),
         None => Err(()),
     }
 }
@@ -1157,6 +1158,21 @@ mod tests {
         assert_eq!(rows[1].line, 2);
     }
 
+    #[test]
+    fn oversized_ndjson_line_keeps_exactly_200_bytes() {
+        let table = table();
+        let binding = binding(&table);
+        let mut parser = JsonParser::new(JsonMode::Lines, &table, &binding);
+        parser.set_max_record_bytes(201);
+        let mut body = vec![b'a'; 400];
+        body.push(b'\n');
+        let rows = parser.push(&body).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].malformed, Some("row exceeds byte limit"));
+        assert_eq!(rows[0].raw.len(), 200);
+        assert!(rows[0].raw.iter().all(|byte| *byte == b'a'));
+    }
+
     fn object_of_len(len: usize) -> Vec<u8> {
         let prefix = b"{\"name\":\"";
         let suffix = b"\"}";
@@ -1264,26 +1280,104 @@ mod tests {
         assert_eq!(lines[0].malformed, Some("invalid json"));
     }
 
-    #[test]
-    fn distinct_keys_are_compared_in_linear_time() {
+    fn distinct_key_object(count: usize) -> String {
         let mut body = String::from("{");
-        for index in 0..4_000 {
+        for index in 0..count {
             if index > 0 {
                 body.push(',');
             }
-            body.push_str(&format!(r#""k{index}":0"#));
+            body.push_str("\"k");
+            body.push_str(&index.to_string());
+            body.push_str("\":0");
         }
         body.push('}');
-        let started = std::time::Instant::now();
-        let rows = parse(JsonMode::Object, body.as_bytes()).unwrap();
+        body
+    }
+
+    fn fastest_parse(count: usize) -> std::time::Duration {
+        let body = distinct_key_object(count);
+        let bytes = body.as_bytes();
+        let _ = parse(JsonMode::Object, bytes).unwrap();
+        let mut best = std::time::Duration::from_secs(60);
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let rows = parse(JsonMode::Object, bytes).unwrap();
+            assert!(rows[0].malformed.is_none(), "{:?}", rows[0].malformed);
+            best = best.min(started.elapsed());
+        }
+        best
+    }
+
+    #[test]
+    fn distinct_keys_are_compared_in_linear_time() {
+        // 10 倍的键。嵌套扫描大约是 100 倍。取三次里最快的一次，并用下限
+        // 吸收计时噪声，避免慢机器上的绝对时限偶发失败。
+        let small = fastest_parse(400);
+        let large = fastest_parse(4_000);
+        let base = small.max(std::time::Duration::from_millis(5));
         assert!(
-            started.elapsed().as_millis() < 1_000,
-            "{:?}",
-            started.elapsed()
+            large < base.saturating_mul(25),
+            "400 keys {small:?}, 4000 keys {large:?}"
         );
-        assert!(rows[0].malformed.is_none(), "{:?}", rows[0].malformed);
         let collide = parse(JsonMode::Lines, br#"{"id":1,"x":2,"X":3}"#).unwrap();
         assert_eq!(collide[0].malformed, Some("duplicate key"));
+    }
+
+    #[test]
+    fn json_syntax_table_and_oversized_exponent() {
+        let rows = parse(JsonMode::Object, br#"{"id":1e400,"name":"a"}"#).unwrap();
+        assert!(rows[0].malformed.is_none(), "{rows:?}");
+        let CsvField::Bytes(id) = &rows[0].fields[0] else {
+            panic!("{:?}", rows[0].fields);
+        };
+        assert_eq!(id, b"1e400");
+
+        let cases: &[(&str, JsonMode, Option<&str>)] = &[
+            (r#"{"id":1e+400}"#, JsonMode::Object, None),
+            (r#"{"id":-0.5}"#, JsonMode::Object, None),
+            (r#"{"id":0}"#, JsonMode::Lines, None),
+            (r#"{"id":01}"#, JsonMode::Lines, Some("invalid json")),
+            (r#"{"id":1.}"#, JsonMode::Lines, Some("invalid json")),
+            (r#"{"id":1e}"#, JsonMode::Lines, Some("invalid json")),
+            (r#"{"id":1e+}"#, JsonMode::Lines, Some("invalid json")),
+            (r#"{"id":-}"#, JsonMode::Lines, Some("invalid json")),
+            (r#"{"a":1,}"#, JsonMode::Lines, Some("invalid json")),
+            (r#"{"a":1,}"#, JsonMode::Object, Some("invalid json")),
+            ("[", JsonMode::Object, Some("invalid json")),
+            (r#"{"a":"\q"}"#, JsonMode::Lines, Some("invalid json")),
+            ("true", JsonMode::Lines, Some("not an object")),
+            ("null", JsonMode::Lines, Some("not an object")),
+            ("[]", JsonMode::Lines, Some("not an object")),
+        ];
+        for (body, mode, malformed) in cases {
+            match malformed {
+                None => {
+                    let rows = parse(*mode, body.as_bytes()).unwrap_or_else(|err| {
+                        panic!("{mode:?} {body}: {err}");
+                    });
+                    assert!(
+                        rows[0].malformed.is_none(),
+                        "{mode:?} {body}: {:?}",
+                        rows[0].malformed
+                    );
+                    if body.contains("1e+400") {
+                        let CsvField::Bytes(literal) = &rows[0].fields[0] else {
+                            panic!("{:?}", rows[0].fields);
+                        };
+                        assert_eq!(literal, b"1e+400");
+                    }
+                }
+                Some(expect) => {
+                    if *mode == JsonMode::Object {
+                        let err = parse(*mode, body.as_bytes()).unwrap_err();
+                        assert!(err.contains("json syntax error"), "{body}: {err}");
+                    } else {
+                        let rows = parse(*mode, body.as_bytes()).unwrap();
+                        assert_eq!(rows[0].malformed, Some(*expect), "{body}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1292,7 +1386,7 @@ mod tests {
         text.push_str(&"[".repeat(10_000));
         text.push('1');
         text.push_str(&"]".repeat(10_000));
-        let parsed: Result<&RawValue, _> = serde_json::from_str(&text);
+        let parsed: Result<&serde_json::value::RawValue, _> = serde_json::from_str(&text);
         assert!(parsed.is_ok(), "{:?}", parsed.err());
     }
 

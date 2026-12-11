@@ -6,7 +6,7 @@
 //! is reported as `Label Already Exists` without `ExistingJobStatus`.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ferrolap_catalog::{
@@ -21,10 +21,13 @@ use futures::StreamExt;
 use serde::Serialize;
 use uuid::Uuid;
 
+use object_store::ObjectStore;
+
 use crate::MAX_RECORD_BYTES;
 use crate::convert::{RowError, convert_chunk};
 use crate::csv::{CsvField, CsvParser, CsvRow};
 use crate::ensure_stream_load_allowed;
+use crate::error_log::{ErrorLog, LogMeta, LogWrite, write_error_log};
 use crate::ext::{LoadTxnExt, truncate_error_summary};
 use crate::json::JsonParser;
 use crate::options::{LoadFormat, LoadOptions, TimeoutLimits, parse_load_headers};
@@ -77,6 +80,11 @@ pub fn stream_load_job_from_headers(
         options,
         max_bytes: input.max_bytes,
         before_commit: None,
+        objects: None,
+        #[cfg(test)]
+        error_log_put_delay: Duration::ZERO,
+        #[cfg(test)]
+        error_log_put_error: None,
     })
 }
 
@@ -99,6 +107,16 @@ pub struct StreamLoadJob {
     pub max_bytes: u64,
     /// Optional commit-time hook. Production passes `None`.
     pub before_commit: Option<BeforeCommitHook>,
+    /// Table storage. `None` skips the error-log object and reports that it
+    /// was not saved when there are filtered rows.
+    pub objects: Option<Arc<dyn ObjectStore>>,
+    /// Extra delay before the error-log put. Tests use it to trip the write
+    /// budget without waiting out a long deadline.
+    #[cfg(test)]
+    pub error_log_put_delay: Duration,
+    /// When set, the error-log put fails with this reason and does not write.
+    #[cfg(test)]
+    pub error_log_put_error: Option<String>,
 }
 
 /// `Status` values returned to the HTTP client.
@@ -152,7 +170,9 @@ pub struct LoadResponse {
     pub existing_job_status: Option<String>,
     /// Non-fatal warnings.
     pub warnings: Vec<String>,
-    /// Not produced by this version. Always `None`.
+    /// Relative error-log path when the file was written and this response
+    /// should publish it. Omitted for `Label Already Exists` at begin, when
+    /// there are no filtered rows, and when the write did not succeed.
     pub error_url: Option<String>,
 }
 
@@ -281,7 +301,18 @@ where
 {
     let started = Instant::now();
     let label = job.options.label.clone().unwrap_or_else(generated_label);
-    let warnings = job.options.warnings.clone();
+    let mut warnings = job.options.warnings.clone();
+    let objects = job.objects.clone();
+    #[cfg(test)]
+    let put_delay = job.error_log_put_delay;
+    #[cfg(not(test))]
+    let put_delay = Duration::ZERO;
+    #[cfg(test)]
+    let put_error = job.error_log_put_error.clone();
+    #[cfg(not(test))]
+    let put_error: Option<String> = None;
+    let mut log = ErrorLog::new();
+    let mut saved: Option<LogWrite> = None;
     if let Err(error) = ensure_stream_load_allowed(&job.table) {
         return finish(
             LoadStatus::Fail,
@@ -297,6 +328,7 @@ where
             &warnings,
             None,
             started,
+            None,
         );
     }
 
@@ -334,6 +366,7 @@ where
                     &warnings,
                     Some(existing_job_status(state).to_owned()),
                     started,
+                    None,
                 );
             }
             return finish(
@@ -350,10 +383,38 @@ where
                 &warnings,
                 None,
                 started,
+                None,
             );
         }
     };
 
+    let deadline = Instant::now()
+        .checked_add(job.options.timeout)
+        .unwrap_or_else(Instant::now);
+    let meta = LogMeta {
+        txn_id: handle.txn().0,
+        db: job.db,
+        table: job.table.id,
+        label: label.clone(),
+        format: format_name(&job.options.format),
+    };
+    log.set_meta(LogMeta {
+        txn_id: meta.txn_id,
+        db: meta.db,
+        table: meta.table,
+        label: meta.label.clone(),
+        format: meta.format,
+    });
+    let mut logs = LogSession {
+        objects: objects.as_deref(),
+        deadline,
+        meta: &meta,
+        log: &mut log,
+        saved: &mut saved,
+        warnings: &mut warnings,
+        put_delay,
+        put_error: put_error.as_deref(),
+    };
     let mut writer = match table_handle
         .writer(
             handle.txn(),
@@ -361,7 +422,7 @@ where
                 expected_schema_version: job.table.schema_version,
                 source: WriteSource::StreamLoad,
                 memory_quota: None,
-                deadline: Instant::now().checked_add(job.options.timeout),
+                deadline: Some(deadline),
             },
         )
         .await
@@ -381,9 +442,9 @@ where
                     bytes: 0,
                     errors: Vec::new(),
                 },
-                &warnings,
                 None,
                 started,
+                &mut logs,
             )
             .await;
         }
@@ -395,7 +456,7 @@ where
         bytes: 0,
         errors: Vec::new(),
     };
-    let decoded = decode_and_write(&job, &mut writer, &mut stats, body).await;
+    let decoded = decode_and_write(&job, &mut writer, &mut stats, logs.log, body).await;
     if let Err(message) = decoded {
         let _ = abort_writer(&mut writer).await;
         return abort_response(
@@ -406,9 +467,9 @@ where
             LoadStatus::Fail,
             &message,
             &stats,
-            &warnings,
             None,
             started,
+            &mut logs,
         )
         .await;
     }
@@ -422,9 +483,9 @@ where
             LoadStatus::Fail,
             "stream load writer is closed",
             &stats,
-            &warnings,
             None,
             started,
+            &mut logs,
         )
         .await;
     };
@@ -439,9 +500,9 @@ where
                 LoadStatus::Fail,
                 error.message(),
                 &stats,
-                &warnings,
                 None,
                 started,
+                &mut logs,
             )
             .await;
         }
@@ -458,14 +519,15 @@ where
             LoadStatus::Fail,
             error.message(),
             &stats,
-            &warnings,
             None,
             started,
+            &mut logs,
         )
         .await;
     }
 
-    fill_ext(&mut ext, &stats);
+    let outcome = logs.save().await;
+    fill_ext(&mut ext, &stats, logs.warnings, &outcome.error_log_ref);
     // #141: a missing transaction put is non-retryable Internal. The load is
     // still PREPARE here, so abort it and return Fail.
     let extras = match transactions.commit_extras_with_ext(&handle, ext.encode()) {
@@ -479,9 +541,9 @@ where
                 LoadStatus::Fail,
                 error.message(),
                 &stats,
-                &warnings,
                 None,
                 started,
+                &mut logs,
             )
             .await;
         }
@@ -494,25 +556,29 @@ where
                 LoadStatus::Success,
                 txn_id,
                 &label,
-                success_message(&warnings),
+                success_message(logs.warnings),
                 &stats,
-                &warnings,
+                logs.warnings,
                 None,
                 started,
+                outcome.url.clone(),
             )
         }
         Ok(CommitOutcome::PreconditionFailed { key, actual }) => {
             let conflict = transactions.classify_conflict(&handle, &key, actual.as_ref());
             match conflict {
+                // 重放：终态批次已经可见，不再 abort，也不再写明细。
+                // 响应沿用这次尝试在提交前写入的结果。文件已在则带 ErrorURL。
                 TxnConflict::AlreadyVisible => finish(
                     LoadStatus::Success,
                     handle.txn().0,
                     &label,
-                    success_message(&warnings),
+                    success_message(logs.warnings),
                     &stats,
-                    &warnings,
+                    logs.warnings,
                     None,
                     started,
+                    outcome.url.clone(),
                 ),
                 TxnConflict::LabelTaken => {
                     abort_response(
@@ -523,9 +589,9 @@ where
                         LoadStatus::LabelAlreadyExists,
                         "label was taken before commit",
                         &stats,
-                        &warnings,
                         None,
                         started,
+                        &mut logs,
                     )
                     .await
                 }
@@ -538,9 +604,9 @@ where
                         LoadStatus::Fail,
                         "transaction precondition failed",
                         &stats,
-                        &warnings,
                         None,
                         started,
+                        &mut logs,
                     )
                     .await
                 }
@@ -555,9 +621,9 @@ where
                 LoadStatus::Fail,
                 error.message(),
                 &stats,
-                &warnings,
                 None,
                 started,
+                &mut logs,
             )
             .await
         }
@@ -568,6 +634,7 @@ async fn decode_and_write<S, E>(
     job: &StreamLoadJob,
     writer: &mut Option<Box<dyn TableWriter>>,
     stats: &mut Stats,
+    log: &mut ErrorLog,
     body: S,
 ) -> Result<(), String>
 where
@@ -583,12 +650,12 @@ where
                 let chunk = read_chunk(job, stats, chunk)?;
                 batch.extend(parser.push(&chunk));
                 if batch.len() >= BATCH_ROWS {
-                    write_rows(job, writer, stats, &mut batch).await?;
+                    write_rows(job, writer, stats, log, &mut batch).await?;
                 }
             }
             batch.extend(parser.finish());
             if !batch.is_empty() {
-                write_rows(job, writer, stats, &mut batch).await?;
+                write_rows(job, writer, stats, log, &mut batch).await?;
             }
             Ok(())
         }
@@ -600,12 +667,13 @@ where
             while let Some(chunk) = body.next().await {
                 let chunk = read_chunk(job, stats, chunk)?;
                 let rows = parser.push(&chunk)?;
-                push_json_batch(job, writer, stats, &mut batch, &mut batch_bytes, rows).await?;
+                push_json_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows)
+                    .await?;
             }
             let rows = parser.finish()?;
-            push_json_batch(job, writer, stats, &mut batch, &mut batch_bytes, rows).await?;
+            push_json_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows).await?;
             if !batch.is_empty() {
-                write_rows(job, writer, stats, &mut batch).await?;
+                write_rows(job, writer, stats, log, &mut batch).await?;
             }
             Ok(())
         }
@@ -635,6 +703,7 @@ async fn push_json_batch(
     job: &StreamLoadJob,
     writer: &mut Option<Box<dyn TableWriter>>,
     stats: &mut Stats,
+    log: &mut ErrorLog,
     batch: &mut Vec<CsvRow>,
     batch_bytes: &mut usize,
     rows: Vec<CsvRow>,
@@ -646,7 +715,7 @@ async fn push_json_batch(
         // The byte budget is the 1 MiB record cap so one batch cannot hold
         // many maximum-size records. The design does not name another number.
         if batch.len() >= BATCH_ROWS || *batch_bytes >= MAX_RECORD_BYTES {
-            write_rows(job, writer, stats, batch).await?;
+            write_rows(job, writer, stats, log, batch).await?;
             *batch_bytes = 0;
         }
     }
@@ -667,11 +736,12 @@ async fn write_rows(
     job: &StreamLoadJob,
     writer: &mut Option<Box<dyn TableWriter>>,
     stats: &mut Stats,
+    log: &mut ErrorLog,
     rows: &mut Vec<crate::csv::CsvRow>,
 ) -> Result<(), String> {
-    let chunk = std::mem::take(rows);
+    let mut chunk = std::mem::take(rows);
     let outcome = convert_chunk(
-        &chunk,
+        &mut chunk,
         &job.table,
         &job.options.binding,
         job.options.strict_mode,
@@ -685,6 +755,9 @@ async fn write_rows(
     stats.loaded = stats.loaded.saturating_add(outcome.loaded);
     let room = 10usize.saturating_sub(stats.errors.len());
     stats.errors.extend(outcome.errors.into_iter().take(room));
+    for detail in outcome.details {
+        log.record(detail);
+    }
     if outcome.ratio_exceeded {
         return Err(format!(
             "max_filter_ratio exceeded: filtered {} of {}",
@@ -719,7 +792,7 @@ fn label_owner(error: &Error) -> Option<(u64, TxnState)> {
     }
 }
 
-fn fill_ext(ext: &mut LoadTxnExt, stats: &Stats) {
+fn fill_ext(ext: &mut LoadTxnExt, stats: &Stats, warnings: &[String], error_log_ref: &str) {
     ext.number_total_rows = stats.total();
     ext.number_loaded_rows = stats.loaded;
     ext.number_filtered_rows = stats.filtered;
@@ -734,6 +807,48 @@ fn fill_ext(ext: &mut LoadTxnExt, stats: &Stats) {
             .collect::<Vec<_>>()
             .join("; "),
     );
+    ext.error_log_ref = error_log_ref.to_owned();
+    ext.warnings = warnings.to_vec();
+}
+
+fn format_name(format: &LoadFormat) -> &'static str {
+    match format {
+        LoadFormat::Csv(_) => "csv",
+        LoadFormat::Json(_) => "json",
+    }
+}
+
+struct LogSession<'a> {
+    objects: Option<&'a dyn ObjectStore>,
+    deadline: Instant,
+    meta: &'a LogMeta,
+    log: &'a mut ErrorLog,
+    saved: &'a mut Option<LogWrite>,
+    warnings: &'a mut Vec<String>,
+    put_delay: Duration,
+    put_error: Option<&'a str>,
+}
+
+impl LogSession<'_> {
+    async fn save(&mut self) -> LogWrite {
+        if let Some(existing) = self.saved.clone() {
+            return existing;
+        }
+        let outcome = write_error_log(
+            self.objects,
+            self.deadline,
+            self.meta,
+            self.log,
+            self.put_delay,
+            self.put_error,
+        )
+        .await;
+        if let Some(warning) = outcome.warning.clone() {
+            self.warnings.push(warning);
+        }
+        *self.saved = Some(outcome.clone());
+        outcome
+    }
 }
 
 fn success_message(warnings: &[String]) -> String {
@@ -764,6 +879,7 @@ fn finish(
     warnings: &[String],
     existing_job_status: Option<String>,
     started: Instant,
+    error_url: Option<String>,
 ) -> LoadResponse {
     LoadResponse {
         txn_id,
@@ -779,7 +895,7 @@ fn finish(
         two_phase_commit: "false".to_owned(),
         existing_job_status,
         warnings: warnings.to_vec(),
-        error_url: None,
+        error_url,
     }
 }
 
@@ -801,13 +917,14 @@ async fn abort_response(
     status: LoadStatus,
     reason: &str,
     stats: &Stats,
-    warnings: &[String],
     existing_job_status: Option<String>,
     started: Instant,
+    logs: &mut LogSession<'_>,
 ) -> LoadResponse {
+    let outcome = logs.save().await;
     let txn_id = handle.txn().0;
-    fill_ext(ext, stats);
-    let mut message = join_message(reason, warnings, &stats.errors);
+    fill_ext(ext, stats, logs.warnings, &outcome.error_log_ref);
+    let mut message = join_message(reason, logs.warnings, &stats.errors);
     let abort_reason = AbortReason {
         message: reason.to_owned(),
     };
@@ -836,9 +953,10 @@ async fn abort_response(
         label,
         message,
         stats,
-        warnings,
+        logs.warnings,
         existing_job_status,
         started,
+        outcome.url,
     )
 }
 
@@ -926,6 +1044,27 @@ mod tests {
                 reason: "x".repeat(64 * 1024),
             }],
         };
+        let mut warnings = Vec::new();
+        let mut log = ErrorLog::new();
+        let mut saved = None;
+        let meta = LogMeta {
+            txn_id: txn.0,
+            db: DbId(1),
+            table: TableId(1),
+            label: "big-summary".to_owned(),
+            format: "csv",
+        };
+        let deadline = Instant::now();
+        let mut logs = LogSession {
+            objects: None,
+            deadline,
+            meta: &meta,
+            log: &mut log,
+            saved: &mut saved,
+            warnings: &mut warnings,
+            put_delay: Duration::ZERO,
+            put_error: None,
+        };
         let response = abort_response(
             &manager,
             handle,
@@ -934,9 +1073,9 @@ mod tests {
             LoadStatus::Fail,
             "load failed",
             &stats,
-            &[],
             None,
             Instant::now(),
+            &mut logs,
         )
         .await;
         assert_eq!(response.status, LoadStatus::Fail);

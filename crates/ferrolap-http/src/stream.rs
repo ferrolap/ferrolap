@@ -142,6 +142,7 @@ pub(crate) async fn stream_load(
     {
         job.before_commit = Some(hook);
     }
+    job.objects = Some(engine.object_store());
     let handle = match engine.open_load_handle(&job.table) {
         Ok(handle) => handle,
         Err(error) => {
@@ -496,6 +497,72 @@ mod tests {
             "{rendered}"
         );
         assert_eq!(batch.num_rows(), 1, "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn http_error_log_download_checks_auth_and_survives_disconnect() {
+        use std::io::{Read, Write};
+        let engine = Arc::new(Engine::open());
+        let session = engine.open_embedded_session();
+        session.execute_sql("CREATE DATABASE d").await.unwrap();
+        session.execute_sql("USE d").await.unwrap();
+        session
+            .execute_sql("CREATE TABLE t (id BIGINT, name VARCHAR(16))")
+            .await
+            .unwrap();
+        let state =
+            crate::AppState::assemble(false, engine.ops_metrics(), crate::HttpLimits::default());
+        state.readiness.set_metastore_open();
+        state.attach_engine(&engine);
+        let http =
+            crate::ServingHttp::serve(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), state)
+                .unwrap();
+        let addr = http.local_addr();
+        let loaded = authed(addr, "bad\n", "label: err\r\nmax_filter_ratio: 1\r\n");
+        let json = json_body(&loaded);
+        assert_eq!(json["Status"], "Success", "{loaded}");
+        let url = json["ErrorURL"].as_str().expect(&loaded);
+        assert!(url.starts_with("/api/_load_error_log?file="), "{url}");
+
+        let denied = exchange(
+            addr,
+            &format!("GET {url} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(denied.contains("401"), "{denied}");
+        let bad = authed_method(addr, "GET", "/api/_load_error_log?file=01", "\r\n");
+        assert!(bad.contains("400"), "{bad}");
+        let missing = authed_method(addr, "GET", "/api/_load_error_log?file=999999", "\r\n");
+        assert!(missing.contains("404"), "{missing}");
+        let other = authed_method(addr, "GET", "/api/_load_error_log?file=1&extra=1", "\r\n");
+        assert!(other.contains("400"), "{other}");
+
+        let ok = authed_method(addr, "GET", url, "\r\n");
+        assert!(ok.contains("200"), "{ok}");
+        assert!(
+            ok.to_ascii_lowercase()
+                .contains("x-content-type-options: nosniff")
+        );
+        assert!(ok.contains("text/plain; charset=utf-8"));
+        assert!(ok.contains("attachment; filename=\"load_error_log_"));
+        assert!(ok.contains("bad"), "{ok}");
+
+        let token = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"root:");
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {url} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {token}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = [0u8; 80];
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0);
+        drop(stream);
+        let again = authed_method(addr, "GET", url, "\r\n");
+        assert!(again.contains("200"), "{again}");
+        assert!(again.contains("bad"), "{again}");
     }
 
     #[tokio::test]

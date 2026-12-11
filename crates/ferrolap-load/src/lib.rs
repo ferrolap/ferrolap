@@ -9,6 +9,7 @@
 
 mod convert;
 mod csv;
+mod error_log;
 mod execute;
 mod ext;
 mod json;
@@ -93,6 +94,7 @@ pub fn parse_column_separator(raw: &str) -> Result<u8> {
 pub const DEFAULT_STREAM_LOAD_MAX_BYTES: u64 = 10u64 << 30;
 
 pub use csv::{MAX_CSV_ROW_BYTES, MAX_RECORD_BYTES};
+pub use error_log::{import_detail_memory_bytes, import_reject_for_memory};
 pub use execute::{
     BeforeCommitHook, LoadHeaderInput, LoadResponse, LoadStatus, StreamLoadJob,
     existing_job_status, run_stream_load, stream_load_job_from_headers,

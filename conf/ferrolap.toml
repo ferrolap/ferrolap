@@ -26,8 +26,6 @@ port = 8030
 stream_load_max_bytes = "10GB"
 stream_load_default_timeout = "10m"
 stream_load_max_timeout = "30m"
-load_error_log_max_size = "64MB"
-load_error_log_retention = "3d"
 
 [storage]
 data_dir = "./data"

@@ -65,8 +65,10 @@ pub use format::{
     conform_write_batch,
 };
 pub use gc::{
-    DropGcStats, GcContext, SnapshotPinGuard, SnapshotPinRegistry, TableGcStats,
-    UnownedPrefixGcStats, collect_drop_gc, collect_table_gc, collect_unowned_prefix_gc,
+    DropGcStats, GcContext, LOAD_ERROR_LOG_DIR, LOAD_ERROR_LOG_RETENTION, SnapshotPinGuard,
+    SnapshotPinRegistry, TableGcStats, UnownedPrefixGcStats, collect_drop_gc, collect_table_gc,
+    collect_unowned_prefix_gc, delete_expired_load_error_logs, is_load_error_log_object,
+    load_error_log_expired, load_error_log_path,
 };
 pub use head::EngineKind;
 pub use local::DurableLocalFileSystem;

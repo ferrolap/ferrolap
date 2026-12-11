@@ -18,6 +18,7 @@ use ferrolap_common::{Error, Result};
 use ferrolap_types::{LogicalType, VarcharCheck, check_varchar_chars};
 
 use crate::csv::{CsvField, CsvRow};
+use crate::error_log::FilteredDetail;
 use crate::options::ColumnBinding;
 
 /// One filtered row, already formatted for the response sample.
@@ -40,6 +41,9 @@ pub struct ChunkOutcome {
     pub filtered: u64,
     /// Samples, capped by the caller's remaining budget.
     pub errors: Vec<RowError>,
+    /// Every filtered row in this chunk, with the original bytes kept for the
+    /// error log. Stops at the row that trips `max_filter_ratio`.
+    pub details: Vec<FilteredDetail>,
     /// `max_filter_ratio` tripped while converting this chunk.
     pub ratio_exceeded: bool,
 }
@@ -50,7 +54,7 @@ pub struct ChunkOutcome {
     reason = "the running totals and sample budget are per call, not part of the table binding"
 )]
 pub fn convert_chunk(
-    rows: &[CsvRow],
+    rows: &mut [CsvRow],
     table: &TableMeta,
     binding: &ColumnBinding,
     strict_mode: bool,
@@ -64,7 +68,7 @@ pub fn convert_chunk(
     // before an earlier good row is loaded makes the ratio depend on chunking.
     let mut convertible: Vec<&CsvRow> = Vec::new();
     let mut structural = Vec::with_capacity(rows.len());
-    for row in rows {
+    for row in rows.iter() {
         structural.push(structural_reason(row, binding));
         if structural.last().unwrap().is_none() {
             convertible.push(row);
@@ -77,40 +81,51 @@ pub fn convert_chunk(
     };
     let mut verdicts = Vec::with_capacity(rows.len());
     let mut convertible_index = 0usize;
-    for (row, structural) in rows.iter().zip(structural) {
+    for (index, (row, structural)) in rows.iter().zip(structural).enumerate() {
         if let Some(reason) = structural {
             verdicts.push(RowVerdict::Filter {
-                line: row.line,
-                reason,
+                index,
+                stem: reason,
             });
             continue;
         }
         let prepared = prepared.as_ref().expect("convertible rows were prepared");
-        if let Some(reason) = reject_reason(convertible_index, row, table, strict_mode, prepared) {
-            verdicts.push(RowVerdict::Filter {
-                line: row.line,
-                reason,
-            });
+        if let Some(stem) = reject_reason(convertible_index, row, table, strict_mode, prepared) {
+            verdicts.push(RowVerdict::Filter { index, stem });
         } else {
             let prepared_index = u32::try_from(convertible_index)
                 .map_err(|_| Error::internal("batch index overflow"))?;
-            verdicts.push(RowVerdict::Keep { prepared_index });
+            verdicts.push(RowVerdict::Keep {
+                prepared_index,
+                index,
+            });
         }
         convertible_index += 1;
     }
 
     let mut errors = Vec::new();
+    let mut details = Vec::new();
     let mut filtered = 0u64;
     let mut loaded = 0u64;
     let mut keep = Vec::new();
     let mut exceeded = false;
     for verdict in verdicts {
         match verdict {
-            RowVerdict::Filter { line, reason } => {
+            RowVerdict::Filter { index, stem } => {
+                let row = &mut rows[index];
                 filtered += 1;
+                let line = row.line;
                 if errors.len() < error_budget {
-                    errors.push(RowError { line, reason });
+                    errors.push(RowError {
+                        line,
+                        reason: format!("{stem}: {}", row.preview),
+                    });
                 }
+                details.push(FilteredDetail {
+                    line,
+                    reason: stem,
+                    raw: std::mem::take(&mut row.raw),
+                });
                 if ratio_exceeded(
                     filtered_so_far + filtered,
                     loaded_so_far + loaded,
@@ -120,8 +135,12 @@ pub fn convert_chunk(
                     break;
                 }
             }
-            RowVerdict::Keep { prepared_index } => {
+            RowVerdict::Keep {
+                prepared_index,
+                index,
+            } => {
                 loaded += 1;
+                rows[index].raw = Vec::new();
                 keep.push(prepared_index);
             }
         }
@@ -132,30 +151,33 @@ pub fn convert_chunk(
         let prepared = prepared.expect("kept rows have prepared columns");
         Some(project_batch(table, &prepared, &keep)?)
     };
+    for row in rows.iter_mut() {
+        row.raw.clear();
+    }
     Ok(ChunkOutcome {
         batch,
         loaded,
         filtered,
         errors,
+        details,
         ratio_exceeded: exceeded,
     })
 }
 
 enum RowVerdict {
-    Keep { prepared_index: u32 },
-    Filter { line: u64, reason: String },
+    Keep { prepared_index: u32, index: usize },
+    Filter { index: usize, stem: String },
 }
 
 fn structural_reason(row: &CsvRow, binding: &ColumnBinding) -> Option<String> {
     if let Some(reason) = row.malformed {
-        return Some(format!("malformed row ({reason}): {}", row.preview));
+        return Some(format!("malformed row ({reason})"));
     }
     if row.fields.len() != binding.expected_fields {
         return Some(format!(
-            "column count mismatch ({} != {}): {}",
+            "column count mismatch ({} != {})",
             row.fields.len(),
-            binding.expected_fields,
-            row.preview
+            binding.expected_fields
         ));
     }
     None
@@ -345,7 +367,7 @@ fn char_limit(logical: &LogicalType) -> Option<usize> {
 
 fn reject_reason(
     index: usize,
-    row: &CsvRow,
+    _row: &CsvRow,
     table: &TableMeta,
     strict_mode: bool,
     prepared: &[PreparedColumn],
@@ -353,17 +375,14 @@ fn reject_reason(
     for (column, prepared) in table.columns.iter().zip(prepared) {
         if let Some((chars, limit)) = prepared.too_long[index] {
             return Some(format!(
-                "value for '{}' has {chars} characters, limit is {limit}: {}",
-                column.name, row.preview
+                "value for '{}' has {chars} characters, limit is {limit}",
+                column.name
             ));
         }
     }
     for (column, prepared) in table.columns.iter().zip(prepared) {
         if let Some(reason) = prepared.structured_reject[index] {
-            return Some(format!(
-                "{reason} into column '{}': {}",
-                column.name, row.preview
-            ));
+            return Some(format!("{reason} into column '{}'", column.name));
         }
     }
     for (column, prepared) in table.columns.iter().zip(prepared) {
@@ -372,17 +391,14 @@ fn reject_reason(
             && !matches!(column.logical_type, LogicalType::Json)
         {
             return Some(format!(
-                "json object or array does not convert into column '{}': {}",
-                column.name, row.preview
+                "json object or array does not convert into column '{}'",
+                column.name
             ));
         }
     }
     for (column, prepared) in table.columns.iter().zip(prepared) {
         if prepared.conversion_failed[index] && (strict_mode || !column.nullable) {
-            return Some(format!(
-                "conversion failed for column '{}': {}",
-                column.name, row.preview
-            ));
+            return Some(format!("conversion failed for column '{}'", column.name));
         }
     }
     for (column, prepared) in table.columns.iter().zip(prepared) {
@@ -390,10 +406,7 @@ fn reject_reason(
             || prepared.conversion_failed[index]
             || prepared.values.is_null(index);
         if is_null && !column.nullable {
-            return Some(format!(
-                "NULL into NOT NULL column '{}': {}",
-                column.name, row.preview
-            ));
+            return Some(format!("NULL into NOT NULL column '{}'", column.name));
         }
     }
     None
@@ -459,6 +472,7 @@ mod tests {
             fields,
             preview: String::new(),
             malformed: None,
+            raw: Vec::new(),
         }
     }
 
@@ -472,8 +486,8 @@ mod tests {
     #[test]
     fn strict_mode_false_writes_null_and_true_filters() {
         let table = table(vec![column(1, "v", LogicalType::Int, true)]);
-        let rows = vec![row(1, vec![CsvField::Bytes(b"abc".to_vec())])];
-        let loose = convert_chunk(&rows, &table, &binding(1), false, 0, 0, 0, 10).unwrap();
+        let mut rows = vec![row(1, vec![CsvField::Bytes(b"abc".to_vec())])];
+        let loose = convert_chunk(&mut rows, &table, &binding(1), false, 0, 0, 0, 10).unwrap();
         assert!(!loose.ratio_exceeded);
         assert_eq!(loose.loaded, 1);
         assert_eq!(loose.filtered, 0);
@@ -486,7 +500,8 @@ mod tests {
                 .unwrap()
                 .is_null(0)
         );
-        let strict = convert_chunk(&rows, &table, &binding(1), true, 1_000_000, 0, 0, 10).unwrap();
+        let strict =
+            convert_chunk(&mut rows, &table, &binding(1), true, 1_000_000, 0, 0, 10).unwrap();
         assert_eq!(strict.loaded, 0);
         assert_eq!(strict.filtered, 1);
         assert!(strict.errors[0].reason.contains("conversion failed"));
@@ -498,7 +513,7 @@ mod tests {
             column(1, "id", LogicalType::BigInt, false),
             column(2, "name", LogicalType::Varchar { chars: 1 }, true),
         ]);
-        let rows = vec![
+        let mut rows = vec![
             row(1, vec![CsvField::Null, CsvField::Bytes(b"".to_vec())]),
             row(
                 2,
@@ -518,7 +533,7 @@ mod tests {
         ];
         // id is tiny? 2000 fits bigint. The overflow case uses a separate tinyint below.
         let outcome =
-            convert_chunk(&rows, &schema, &binding(2), false, 1_000_000, 0, 0, 10).unwrap();
+            convert_chunk(&mut rows, &schema, &binding(2), false, 1_000_000, 0, 0, 10).unwrap();
         assert_eq!(outcome.filtered, 3, "{:?}", outcome.errors);
         assert_eq!(outcome.loaded, 1);
         let batch = outcome.batch.unwrap();
@@ -536,8 +551,9 @@ mod tests {
         assert_eq!(names.value(0), "é");
 
         let tiny = table(vec![column(1, "v", LogicalType::TinyInt, true)]);
+        let mut overflow_rows = vec![row(1, vec![CsvField::Bytes(b"2000".to_vec())])];
         let overflow = convert_chunk(
-            &[row(1, vec![CsvField::Bytes(b"2000".to_vec())])],
+            &mut overflow_rows,
             &tiny,
             &binding(1),
             true,
@@ -554,7 +570,7 @@ mod tests {
     #[test]
     fn ratio_counts_an_earlier_good_row_before_a_later_bad_row() {
         let table = table(vec![column(1, "id", LogicalType::BigInt, true)]);
-        let rows = vec![
+        let mut rows = vec![
             row(1, vec![CsvField::Bytes(b"1".to_vec())]),
             row(
                 2,
@@ -564,7 +580,8 @@ mod tests {
                 ],
             ),
         ];
-        let outcome = convert_chunk(&rows, &table, &binding(1), false, 500_000, 0, 0, 10).unwrap();
+        let outcome =
+            convert_chunk(&mut rows, &table, &binding(1), false, 500_000, 0, 0, 10).unwrap();
         assert!(!outcome.ratio_exceeded, "{:?}", outcome.errors);
         assert_eq!(outcome.loaded, 1);
         assert_eq!(outcome.filtered, 1);
@@ -590,8 +607,8 @@ mod tests {
             sources: vec![Some(0), None],
             expected_fields: 1,
         };
-        let rows = vec![row(1, vec![CsvField::Bytes(b"7".to_vec())])];
-        let outcome = convert_chunk(&rows, &table, &binding, false, 0, 0, 0, 10).unwrap();
+        let mut rows = vec![row(1, vec![CsvField::Bytes(b"7".to_vec())])];
+        let outcome = convert_chunk(&mut rows, &table, &binding, false, 0, 0, 0, 10).unwrap();
         assert_eq!(outcome.loaded, 1);
         let names = outcome.batch.unwrap().column(1).clone();
         assert!(names.is_null(0));
@@ -600,8 +617,9 @@ mod tests {
             sources: vec![None, Some(0)],
             expected_fields: 1,
         };
-        let rows = vec![row(1, vec![CsvField::Bytes(b"a".to_vec())])];
-        let outcome = convert_chunk(&rows, &table, &binding, false, 1_000_000, 0, 0, 10).unwrap();
+        let mut rows = vec![row(1, vec![CsvField::Bytes(b"a".to_vec())])];
+        let outcome =
+            convert_chunk(&mut rows, &table, &binding, false, 1_000_000, 0, 0, 10).unwrap();
         assert_eq!(outcome.loaded, 0);
         assert!(outcome.errors[0].reason.contains("NOT NULL"));
     }

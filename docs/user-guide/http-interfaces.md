@@ -74,11 +74,27 @@ Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrola
 
 ## Stream Load：`PUT /api/{db}/{table}/_stream_load`
 
-`ferrolapd` 提供该路径。Basic 认证成功后执行导入，正文是 JSON `LoadResponse`。认证失败在读取请求体之前返回 401。未带 `timeout` 时使用 `http.stream_load_default_timeout`。并发达到 `server.max_concurrent_loads` 时返回失败，不开始新的导入。客户端断开或请求体空闲超过本次 `timeout` 时，已保留的事务会被中止。`format` 可以是 CSV 或 JSON；省略 `format` 视同 CSV。`ErrorURL`（#143）仍未提供。接口说明见 [Stream Load](./stream-load.md)。
+`ferrolapd` 提供该路径。Basic 认证成功后执行导入，正文是 JSON `LoadResponse`。认证失败在读取请求体之前返回 401。未带 `timeout` 时使用 `http.stream_load_default_timeout`。并发达到 `server.max_concurrent_loads` 时返回失败，不开始新的导入。客户端断开或请求体空闲超过本次 `timeout` 时，已保留的事务会被中止。`format` 可以是 CSV 或 JSON；省略 `format` 视同 CSV。有过滤行且错误明细写入成功时，响应带相对路径 `ErrorURL`。接口说明见 [Stream Load](./stream-load.md)。
 
 ## 错误日志：`GET /api/_load_error_log`
 
-**尚未提供，设计见 [数据接入设计](../design/data-ingestion.md) §8.5。**
+下载某次 Stream Load 的错误行明细。查询参数只有 `file`，值是该次导入的 txn_id（十进制，不带前导零）。`ErrorURL` 的形式是 `/api/_load_error_log?file=<txn_id>`，不含主机和端口。
+
+认证与 Stream Load 相同，HTTP Basic。URL 里不放令牌。下载不占 `server.max_concurrent_loads`。
+
+| 情况 | HTTP 状态 |
+| --- | --- |
+| 缺少或错误的 Basic 凭证 | 401 |
+| `file` 缺失、不是不带前导零的十进制整数，或有多余查询参数 | 400 |
+| 事务不存在或不是 Stream Load；明细不存在；或写入已满 3 天 | 404 |
+| 对象存储读取失败 | 500 |
+| 成功 | 200 |
+
+成功响应的 `Content-Type` 是 `text/plain; charset=utf-8`，`Content-Disposition` 是 `attachment; filename="load_error_log_<txn_id>.log"`，并带 `X-Content-Type-Options: nosniff`。正文按对象存储的字节流返回。客户端中途断开或这次下载被取消时，服务端停止读取，不删除明细；之后再用同一个 URL 仍可取回全文。
+
+明细保留 3 天，从写入时刻算起。上限是前 1000 条过滤行，且文件不超过 64 MiB。这两项和保留期都是常量，不在配置文件里。到期后下载返回 404，按表 GC 循环删除已到期的文件。
+
+是否返回正文只看文件是否存在且未到期，不看事务最终是成功还是已中止。`memory` 后端的明细随进程退出消失；`local` 与 `s3` 后端在进程重启后仍可下载。
 
 ## 手动 Compaction：`POST /api/{db}/{table}/_compact`
 

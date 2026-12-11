@@ -17,7 +17,9 @@ ferrolap-common = { workspace = true }
 ferrolap-load = { workspace = true }
 ferrolap-protocol = { workspace = true }
 ferrolap-session = { workspace = true }
+ferrolap-storage-api = { workspace = true }
 futures = { workspace = true }
+object_store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
