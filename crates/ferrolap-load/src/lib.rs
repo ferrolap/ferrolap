@@ -35,6 +35,11 @@ pub fn column_name_matches(reference: &str, defined: &str) -> bool {
     MySqlPolicy.column_matches(&Ident::unquoted(reference), defined)
 }
 
+/// Folds a column or JSON key the same way [`column_name_matches`] does.
+pub fn column_name_key(name: &str) -> String {
+    MySqlPolicy::fold_column_name(name)
+}
+
 /// Check an ingested string against its VARCHAR character limit.
 pub fn check_loaded_varchar(value: &str, limit: usize) -> VarcharCheck {
     check_varchar_chars(value, limit)

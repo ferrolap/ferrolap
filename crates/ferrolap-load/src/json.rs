@@ -9,9 +9,12 @@
 //! from the body. Objects and arrays are compacted without building
 //! `serde_json::Value`.
 
+use std::collections::HashSet;
+
 use ferrolap_catalog::TableMeta;
 use serde_json::value::RawValue;
 
+use crate::column_name_key;
 use crate::column_name_matches;
 use crate::csv::{CsvField, CsvRow, MAX_RECORD_BYTES, preview_of};
 use crate::options::{ColumnBinding, JsonMode};
@@ -318,7 +321,9 @@ impl LineBuf {
         self.count += 1;
         if self.count > max {
             self.over = true;
-            if self.buf.len() > 200 {
+            if !self.saw_non_ws {
+                self.buf.clear();
+            } else if self.buf.len() > 200 {
                 self.buf.truncate(200);
             }
             if !is_ws(byte) {
@@ -326,9 +331,12 @@ impl LineBuf {
             }
             return;
         }
-        if !is_ws(byte) {
-            self.saw_non_ws = true;
+        // Leading whitespace is counted but not stored. A blank line therefore
+        // never buffers its bytes.
+        if is_ws(byte) && !self.saw_non_ws {
+            return;
         }
+        self.saw_non_ws = true;
         self.buf.push(byte);
     }
 
@@ -385,6 +393,12 @@ fn interpret(
     if body.is_empty() {
         return bad(policy.invalid_fatal, "invalid json", raw, line);
     }
+    let bytes = body.as_bytes();
+    // Validate the whole value before treating a non-object as a filtered row.
+    // An illegal scalar or a broken nest is not "valid JSON that is not an object".
+    if end_of_value(bytes, 0) != Ok(bytes.len()) {
+        return bad(policy.invalid_fatal, "invalid json", raw, line);
+    }
     if !body.starts_with('{') {
         return if policy.non_object_fatal {
             Err("json syntax error: expected an object".to_owned())
@@ -392,13 +406,12 @@ fn interpret(
             Ok(malformed(line, "not an object", raw))
         };
     }
-    let bytes = body.as_bytes();
     let pairs = match object_pairs(bytes) {
         Ok(pairs) => pairs,
         Err(_) => return bad(policy.invalid_fatal, "invalid json", raw, line),
     };
     if keys_collide(pairs.iter().map(|(key, _)| key.as_str())) {
-        return Ok(malformed(line, "重复键", raw));
+        return Ok(malformed(line, "duplicate key", raw));
     }
     let mut fields = vec![CsvField::Null; binding.expected_fields];
     for (index, column) in table.columns.iter().enumerate() {
@@ -449,12 +462,10 @@ fn malformed(line: u64, reason: &'static str, raw: &[u8]) -> CsvRow {
 }
 
 fn keys_collide<'b>(keys: impl Iterator<Item = &'b str>) -> bool {
-    let keys: Vec<&str> = keys.collect();
-    for left in 0..keys.len() {
-        for right in (left + 1)..keys.len() {
-            if column_name_matches(keys[left], keys[right]) {
-                return true;
-            }
+    let mut seen = HashSet::new();
+    for key in keys {
+        if !seen.insert(column_name_key(key)) {
+            return true;
         }
     }
     false
@@ -528,24 +539,232 @@ fn object_pairs(bytes: &[u8]) -> Result<Vec<(String, std::ops::Range<usize>)>, &
     Ok(pairs)
 }
 
+/// One JSON value, with commas, colons, and member structure checked.
+///
+/// Containers sit on a heap stack. The walk itself does not recurse, so a
+/// 10,000-level value under the record cap does not overflow the call stack
+/// and is not rejected by serde_json's 128-level `Value` limit.
 fn end_of_value(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
-    let Some(first) = bytes.get(start).copied() else {
+    let mut index = start;
+    let mut stack: Vec<Container> = Vec::new();
+    let mut expect = Expect::Value;
+    loop {
+        if index >= bytes.len() {
+            return Err("invalid json");
+        }
+        if is_ws(bytes[index]) {
+            index += 1;
+            continue;
+        }
+        let byte = bytes[index];
+        match expect {
+            Expect::Value => match byte {
+                b'{' => {
+                    stack.push(Container::Object);
+                    expect = Expect::ObjectFirst;
+                    index += 1;
+                }
+                b'[' => {
+                    stack.push(Container::Array);
+                    expect = Expect::ArrayFirst;
+                    index += 1;
+                }
+                b'"' => {
+                    index = take_string(bytes, index)?;
+                    if stack.is_empty() {
+                        return Ok(index);
+                    }
+                    expect = after_value(&stack)?;
+                }
+                b't' => {
+                    index = take_word(bytes, index, b"true")?;
+                    if stack.is_empty() {
+                        return Ok(index);
+                    }
+                    expect = after_value(&stack)?;
+                }
+                b'f' => {
+                    index = take_word(bytes, index, b"false")?;
+                    if stack.is_empty() {
+                        return Ok(index);
+                    }
+                    expect = after_value(&stack)?;
+                }
+                b'n' => {
+                    index = take_word(bytes, index, b"null")?;
+                    if stack.is_empty() {
+                        return Ok(index);
+                    }
+                    expect = after_value(&stack)?;
+                }
+                b'-' | b'0'..=b'9' => {
+                    index = take_number(bytes, index)?;
+                    if stack.is_empty() {
+                        return Ok(index);
+                    }
+                    expect = after_value(&stack)?;
+                }
+                _ => return Err("invalid json"),
+            },
+            Expect::ObjectFirst => match byte {
+                b'}' => {
+                    stack.pop();
+                    index += 1;
+                    if stack.is_empty() {
+                        return Ok(index);
+                    }
+                    expect = after_value(&stack)?;
+                }
+                b'"' => {
+                    index = take_string(bytes, index)?;
+                    expect = Expect::ObjectColon;
+                }
+                _ => return Err("invalid json"),
+            },
+            Expect::ObjectKey => {
+                if byte != b'"' {
+                    return Err("invalid json");
+                }
+                index = take_string(bytes, index)?;
+                expect = Expect::ObjectColon;
+            }
+            Expect::ObjectColon => {
+                if byte != b':' {
+                    return Err("invalid json");
+                }
+                index += 1;
+                expect = Expect::Value;
+            }
+            Expect::ObjectNext => match byte {
+                b'}' => {
+                    stack.pop();
+                    index += 1;
+                    if stack.is_empty() {
+                        return Ok(index);
+                    }
+                    expect = after_value(&stack)?;
+                }
+                b',' => {
+                    index += 1;
+                    expect = Expect::ObjectKey;
+                }
+                _ => return Err("invalid json"),
+            },
+            Expect::ArrayFirst => {
+                if byte == b']' {
+                    stack.pop();
+                    index += 1;
+                    if stack.is_empty() {
+                        return Ok(index);
+                    }
+                    expect = after_value(&stack)?;
+                } else {
+                    expect = Expect::Value;
+                }
+            }
+            Expect::ArrayNext => match byte {
+                b']' => {
+                    stack.pop();
+                    index += 1;
+                    if stack.is_empty() {
+                        return Ok(index);
+                    }
+                    expect = after_value(&stack)?;
+                }
+                b',' => {
+                    index += 1;
+                    expect = Expect::Value;
+                }
+                _ => return Err("invalid json"),
+            },
+        }
+    }
+}
+
+enum Container {
+    Object,
+    Array,
+}
+
+enum Expect {
+    Value,
+    ObjectFirst,
+    ObjectKey,
+    ObjectColon,
+    ObjectNext,
+    ArrayFirst,
+    ArrayNext,
+}
+
+fn after_value(stack: &[Container]) -> Result<Expect, &'static str> {
+    match stack.last() {
+        Some(Container::Object) => Ok(Expect::ObjectNext),
+        Some(Container::Array) => Ok(Expect::ArrayNext),
+        None => Err("invalid json"),
+    }
+}
+
+fn take_string(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
+    let end = end_of_string(bytes, start)?;
+    unescape_string(&bytes[start..end])?;
+    Ok(end)
+}
+
+fn take_word(bytes: &[u8], start: usize, word: &[u8]) -> Result<usize, &'static str> {
+    let end = start + word.len();
+    if bytes.get(start..end) != Some(word) {
+        return Err("invalid json");
+    }
+    if bytes.get(end).is_some_and(|byte| !ends_literal(*byte)) {
+        return Err("invalid json");
+    }
+    Ok(end)
+}
+
+fn take_number(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
+    let mut index = start;
+    if bytes.get(index) == Some(&b'-') {
+        index += 1;
+    }
+    let Some(first) = bytes.get(index).copied() else {
         return Err("invalid json");
     };
-    if first == b'"' {
-        let end = end_of_string(bytes, start)?;
-        unescape_string(&bytes[start..end])?;
-        return Ok(end);
+    if first == b'0' {
+        index += 1;
+    } else if first.is_ascii_digit() {
+        while bytes.get(index).is_some_and(|byte| byte.is_ascii_digit()) {
+            index += 1;
+        }
+    } else {
+        return Err("invalid json");
     }
-    if first == b'{' || first == b'[' {
-        return end_of_nest(bytes, start);
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let frac = index;
+        while bytes.get(index).is_some_and(|byte| byte.is_ascii_digit()) {
+            index += 1;
+        }
+        if index == frac {
+            return Err("invalid json");
+        }
     }
-    if is_literal_start(first) {
-        let end = end_of_literal(bytes, start)?;
-        validate_literal(&bytes[start..end])?;
-        return Ok(end);
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exp = index;
+        while bytes.get(index).is_some_and(|byte| byte.is_ascii_digit()) {
+            index += 1;
+        }
+        if index == exp {
+            return Err("invalid json");
+        }
     }
-    Err("invalid json")
+    if bytes.get(index).is_some_and(|byte| !ends_literal(*byte)) {
+        return Err("invalid json");
+    }
+    Ok(index)
 }
 
 fn end_of_string(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
@@ -569,80 +788,8 @@ fn end_of_string(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
     Err("invalid json")
 }
 
-fn end_of_nest(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
-    // Heap stack of expected closers. Call depth stays constant.
-    let mut stack = Vec::<u8>::new();
-    let mut index = start;
-    let mut in_string = false;
-    let mut escape = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_string {
-            index += 1;
-            if escape {
-                escape = false;
-            } else if byte == b'\\' {
-                escape = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => {
-                let end = end_of_string(bytes, index)?;
-                unescape_string(&bytes[index..end])?;
-                index = end;
-            }
-            b'{' => {
-                stack.push(b'}');
-                index += 1;
-            }
-            b'[' => {
-                stack.push(b']');
-                index += 1;
-            }
-            b'}' | b']' => {
-                if stack.pop() != Some(byte) {
-                    return Err("invalid json");
-                }
-                index += 1;
-                if stack.is_empty() {
-                    return Ok(index);
-                }
-            }
-            byte if is_ws(byte) || matches!(byte, b',' | b':') => index += 1,
-            byte if is_literal_start(byte) => {
-                let end = end_of_literal(bytes, index)?;
-                validate_literal(&bytes[index..end])?;
-                index = end;
-            }
-            _ => return Err("invalid json"),
-        }
-    }
-    Err("invalid json")
-}
-
-fn end_of_literal(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
-    let mut index = start;
-    while index < bytes.len() && !ends_literal(bytes[index]) {
-        index += 1;
-    }
-    if index == start {
-        return Err("invalid json");
-    }
-    Ok(index)
-}
-
 fn ends_literal(byte: u8) -> bool {
     is_ws(byte) || matches!(byte, b',' | b']' | b'}' | b':')
-}
-
-fn validate_literal(bytes: &[u8]) -> Result<(), &'static str> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "invalid json")?;
-    serde_json::from_str::<&RawValue>(text)
-        .map(|_| ())
-        .map_err(|_| "invalid json")
 }
 
 fn unescape_string(bytes: &[u8]) -> Result<String, &'static str> {
@@ -1055,7 +1202,7 @@ mod tests {
         parser.set_max_record_bytes(8);
         let spaces = parser.push(&[b' '; 100]).unwrap();
         assert!(spaces.is_empty());
-        assert!(parser.retained_line_bytes() <= 8);
+        assert_eq!(parser.retained_line_bytes(), 0);
         parser.set_max_record_bytes(MAX_RECORD_BYTES);
         let mut rows = parser.push(b"\n{\"id\":1,\"name\":\"a\"}\n").unwrap();
         rows.extend(parser.finish().unwrap());
@@ -1083,6 +1230,70 @@ mod tests {
         assert_eq!(json_container_depth(&nested_array(127)), 127);
         assert!(json_container_depth(&nested_array(128)) > 127);
         assert!(json_container_depth(&nested_array(10_000)) > 127);
+    }
+
+    #[test]
+    fn illegal_nests_are_not_rewritten_into_records() {
+        for body in [
+            r#"{"name":[1 2]}"#,
+            r#"{"name":[1,,2]}"#,
+            r#"{"name":{"a"}}"#,
+            r#"{"name":{1:2}}"#,
+        ] {
+            let rows = parse(JsonMode::Lines, body.as_bytes()).unwrap();
+            assert_eq!(rows.len(), 1, "{body}");
+            assert_eq!(rows[0].malformed, Some("invalid json"), "{body}");
+            let err = parse(JsonMode::Object, body.as_bytes()).unwrap_err();
+            assert!(err.contains("json syntax error"), "{body}: {err}");
+            let wrapped = format!("[{body}]");
+            let err = parse(JsonMode::Array, wrapped.as_bytes()).unwrap_err();
+            assert!(err.contains("json syntax error"), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn illegal_array_elements_fail_the_load() {
+        for body in ["[tru]", "[[1,]]", "[01]", "[1.]", "[\"\\q\"]", "[1,]"] {
+            let err = parse(JsonMode::Array, body.as_bytes()).unwrap_err();
+            assert!(err.contains("json syntax error"), "{body}: {err}");
+        }
+        let rows = parse(JsonMode::Array, b"[1]").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].malformed, Some("not an object"));
+        let lines = parse(JsonMode::Lines, b"tru\n").unwrap();
+        assert_eq!(lines[0].malformed, Some("invalid json"));
+    }
+
+    #[test]
+    fn distinct_keys_are_compared_in_linear_time() {
+        let mut body = String::from("{");
+        for index in 0..4_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!(r#""k{index}":0"#));
+        }
+        body.push('}');
+        let started = std::time::Instant::now();
+        let rows = parse(JsonMode::Object, body.as_bytes()).unwrap();
+        assert!(
+            started.elapsed().as_millis() < 1_000,
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(rows[0].malformed.is_none(), "{:?}", rows[0].malformed);
+        let collide = parse(JsonMode::Lines, br#"{"id":1,"x":2,"X":3}"#).unwrap();
+        assert_eq!(collide[0].malformed, Some("duplicate key"));
+    }
+
+    #[test]
+    fn raw_value_accepts_ten_thousand_levels_without_the_value_limit() {
+        let mut text = String::new();
+        text.push_str(&"[".repeat(10_000));
+        text.push('1');
+        text.push_str(&"]".repeat(10_000));
+        let parsed: Result<&RawValue, _> = serde_json::from_str(&text);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
     }
 
     fn nested_array(depth: usize) -> String {

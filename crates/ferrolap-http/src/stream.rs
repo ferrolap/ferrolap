@@ -484,13 +484,18 @@ mod tests {
         assert_eq!(json["NumberFilteredRows"], 0, "{response}");
         assert!(json.get("ErrorURL").is_none(), "{response}");
         use futures::StreamExt;
-        let again = session.execute_sql("SELECT COUNT(*) FROM t").await.unwrap();
+        let again = session.execute_sql("SELECT id, name FROM t").await.unwrap();
         let ferrolap_protocol::QueryOutput::Rows { mut stream, .. } = again else {
             panic!("expected rows");
         };
         let batch = stream.next().await.unwrap().unwrap();
-        assert_eq!(batch.num_rows(), 1);
-        assert!(!batch.column(0).is_null(0));
+        assert!(stream.next().await.is_none());
+        let rendered = format!("{batch:?}");
+        assert!(
+            rendered.contains("ada") && rendered.contains('1'),
+            "{rendered}"
+        );
+        assert_eq!(batch.num_rows(), 1, "{rendered}");
     }
 
     #[tokio::test]

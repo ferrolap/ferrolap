@@ -94,12 +94,24 @@ pub fn parse_load_headers(
     limits: TimeoutLimits,
 ) -> Result<LoadOptions> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut strip_seen = Vec::new();
+    let mut line_seen = Vec::new();
     for (name, value) in headers {
         let name = name.as_ref().trim().to_ascii_lowercase();
         if name.is_empty() {
             return Err(Error::invalid_argument("empty stream load header name"));
         }
         let value = value.as_ref().to_owned();
+        // JSON switches are not known CSV headers. Repeated false values must
+        // warn, not fail, and a later `true` must still be visible.
+        if name == "strip_outer_array" {
+            strip_seen.push(value);
+            continue;
+        }
+        if name == "read_json_by_line" {
+            line_seen.push(value);
+            continue;
+        }
         if let Some(previous) = map.get(&name) {
             if previous != &value && known_header(&name) {
                 return Err(Error::invalid_argument(format!(
@@ -132,8 +144,6 @@ pub fn parse_load_headers(
     let format_name = map
         .get("format")
         .map(|value| value.trim().to_ascii_lowercase());
-    let strip_raw = map.get("strip_outer_array").cloned();
-    let line_raw = map.get("read_json_by_line").cloned();
     let binding = bind_columns(map.get("columns").map(String::as_str), table)?;
     let strict_mode = match map.get("strict_mode") {
         Some(value) => truth(value)?,
@@ -169,20 +179,20 @@ pub fn parse_load_headers(
     let format = match format_name.as_deref() {
         None | Some("csv") => {
             // True is rejected. Any other value stays an unknown header and warns.
-            if strip_raw.as_deref().is_some_and(header_is_true) {
+            if strip_seen.iter().any(|value| header_is_true(value)) {
                 return Err(Error::invalid_argument(
                     "header 'strip_outer_array' is not valid for format=csv",
                 ));
             }
-            if line_raw.as_deref().is_some_and(header_is_true) {
+            if line_seen.iter().any(|value| header_is_true(value)) {
                 return Err(Error::invalid_argument(
                     "header 'read_json_by_line' is not valid for format=csv",
                 ));
             }
-            if strip_raw.is_some() {
+            if !strip_seen.is_empty() {
                 warnings.push("unknown header 'strip_outer_array' ignored".to_owned());
             }
-            if line_raw.is_some() {
+            if !line_seen.is_empty() {
                 warnings.push("unknown header 'read_json_by_line' ignored".to_owned());
             }
             let separator = match map.get("column_separator") {
@@ -211,14 +221,8 @@ pub fn parse_load_headers(
                     )));
                 }
             }
-            let strip = match strip_raw.as_deref() {
-                Some(value) => truth(value)?,
-                None => false,
-            };
-            let by_line = match line_raw.as_deref() {
-                Some(value) => truth(value)?,
-                None => false,
-            };
+            let strip = json_switch(&strip_seen, "strip_outer_array")?;
+            let by_line = json_switch(&line_seen, "read_json_by_line")?;
             if strip && by_line {
                 return Err(Error::invalid_argument(
                     "strip_outer_array and read_json_by_line cannot both be true",
@@ -263,8 +267,6 @@ fn known_header(name: &str) -> bool {
             | "skip_lines"
             | "enclose"
             | "escape"
-            | "strip_outer_array"
-            | "read_json_by_line"
             | "max_filter_ratio"
             | "strict_mode"
             | "timeout"
@@ -291,6 +293,18 @@ const CSV_ONLY_HEADERS: &[&str] = &[
 
 fn header_is_true(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1")
+}
+
+fn json_switch(values: &[String], name: &str) -> Result<bool> {
+    let Some(first) = values.first() else {
+        return Ok(false);
+    };
+    if values.iter().any(|value| value != first) {
+        return Err(Error::invalid_argument(format!(
+            "header '{name}' appears more than once with different values"
+        )));
+    }
+    truth(first)
 }
 
 fn resolve_alias(
@@ -742,6 +756,23 @@ mod tests {
                 .all(|warning| !warning.contains("strip_outer_array")),
             "{:?}",
             json.warnings
+        );
+        let repeated_false = parse_load_headers(
+            &[("strip_outer_array", "false"), ("strip_outer_array", "0")],
+            &table(),
+            limits(),
+        )
+        .unwrap();
+        assert!(matches!(repeated_false.format, LoadFormat::Csv(_)));
+        assert_eq!(
+            repeated_false
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("strip_outer_array"))
+                .count(),
+            1,
+            "{:?}",
+            repeated_false.warnings
         );
     }
 }

@@ -87,6 +87,15 @@ fn fold(value: &str) -> String {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MySqlPolicy;
 
+impl MySqlPolicy {
+    /// Column folding used by [`IdentifierPolicy::column_matches`].
+    ///
+    /// Callers that compare many names should fold each name once.
+    pub fn fold_column_name(name: &str) -> String {
+        fold(name)
+    }
+}
+
 impl IdentifierPolicy for MySqlPolicy {
     fn normalize_database(&self, ident: &Ident) -> String {
         ident.value.clone()
