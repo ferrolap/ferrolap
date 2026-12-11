@@ -145,13 +145,39 @@ fn assert_exhausted(outcome: &Outcome, context: &str) {
         panic!("{context}: 应返回资源耗尽，实际 {}", body_of(outcome));
     };
     assert!(
-        message.starts_with("resource exhausted:"),
+        message.starts_with("resource exhausted: query memory limit exceeded"),
         "{context}: {message}"
     );
     assert!(
-        message.contains("27583"),
-        "{context}: 错误应指向 NestedLoopJoin 溢写问题 {message}"
+        !message.contains("NestedLoopJoin") && !message.contains("HashJoin"),
+        "{context}: 错误信息不应包含算子名 {message}"
     );
+}
+
+fn leading_ws(line: &str) -> usize {
+    line.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+/// 每个 `NestedLoopJoinExec` 的左子节点必须是构建侧守卫。
+/// 规则若被后续优化拆掉，或升级后不再套上，这里会失败。
+fn assert_nlj_left_is_guard(plan: &str, context: &str) {
+    let lines: Vec<&str> = plan
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let mut found = false;
+    for (index, line) in lines.iter().enumerate() {
+        if !line.contains("NestedLoopJoinExec") {
+            continue;
+        }
+        found = true;
+        let next = lines.get(index + 1).copied().unwrap_or("");
+        assert!(
+            leading_ws(next) > leading_ws(line) && next.contains("NljBuildExhaustionGuard"),
+            "{context}: NestedLoopJoinExec 的左子节点应是 NljBuildExhaustionGuard\n{plan}"
+        );
+    }
+    assert!(found, "{context}: 计划里没有 NestedLoopJoinExec\n{plan}");
 }
 
 async fn plan(sql: &str) -> String {
@@ -438,6 +464,12 @@ async fn nested_loop_join_under_tight_memory_does_not_change_row_counts() {
         left_plan.contains("RoundRobinBatch(4)"),
         "左连接探测侧应分成 4 个分区\n{left_plan}"
     );
+    assert_nlj_left_is_guard(&theta_plan, "不等值连接");
+    assert_nlj_left_is_guard(&left_plan, "左连接");
+    assert!(
+        !cross_plan.contains("NljBuildExhaustionGuard"),
+        "CROSS JOIN 不应套上嵌套循环守卫\n{cross_plan}"
+    );
 
     let left_expected = format!("{left_rows}\t{unmatched}\t{y_sum}");
     assert_rows(
@@ -456,8 +488,10 @@ async fn nested_loop_join_under_tight_memory_does_not_change_row_counts() {
         "大内存左连接",
     );
 
-    // 构建侧约 64KB。8KB 池放不下，NestedLoopJoin 若溢写，左连接会多出未匹配行
-    // （实测 31997 对 7997，匹配行的 y 之和仍是 20）。溢写被拒绝后应报资源耗尽。
+    // 构建侧约 64KB。8KB 池放不下。上游预约名是 NestedLoopJoinLoad[。
+    // 若升级后这个名字变了，按前缀匹配的守卫会失效，左连接会返回行而不是资源耗尽。
+    // 溢写被拒绝后应报资源耗尽；若溢写，左连接会多出未匹配行
+    // （实测 31997 对 7997，匹配行的 y 之和仍是 20）。
     assert_rows(
         &run(TIGHT_BYTES, &cross).await,
         &cross_n.to_string(),
@@ -465,4 +499,80 @@ async fn nested_loop_join_under_tight_memory_does_not_change_row_counts() {
     );
     assert_exhausted(&run(TIGHT_BYTES, &theta).await, "紧内存不等值连接");
     assert_exhausted(&run(TIGHT_BYTES, &left).await, "紧内存左连接");
+}
+
+#[tokio::test]
+async fn right_nested_loop_join_under_tight_memory_is_exhausted() {
+    let left_n = 8_000i64;
+    let right_n = 4i64;
+    let mut rows = 0i64;
+    for y in 1..=right_n {
+        let hits = (1..=left_n).filter(|x| *x < y).count() as i64;
+        rows += if hits == 0 { 1 } else { hits };
+    }
+    let sql = format!(
+        "SELECT COUNT(*) AS n FROM generate_series(1, {left_n}) AS a(x) \
+         RIGHT JOIN generate_series(1, {right_n}) AS b(y) ON a.x < b.y"
+    );
+    let explained = plan(&sql).await;
+    assert!(
+        explained.contains("NestedLoopJoinExec") && explained.contains("join_type=Right"),
+        "右连接应是 NestedLoopJoinExec Right\n{explained}"
+    );
+    assert_nlj_left_is_guard(&explained, "右连接");
+    assert_rows(
+        &run(AMPLE_BYTES, &sql).await,
+        &rows.to_string(),
+        "大内存右连接",
+    );
+    assert_exhausted(&run(TIGHT_BYTES, &sql).await, "紧内存右连接");
+}
+
+#[tokio::test]
+async fn nested_loop_join_whose_left_is_a_hash_join_under_tight_memory_is_exhausted() {
+    // 左子树是等值哈希连接，构建侧会自己预约内存。紧内存下应报资源耗尽，
+    // 不能靠嵌套循环的溢写回退返回行。
+    let sql = "SELECT COUNT(*) AS n \
+         FROM ( \
+           SELECT l.x AS x \
+           FROM generate_series(1, 2000) AS l(x) \
+           JOIN generate_series(1, 2000) AS r(x) ON l.x = r.x \
+         ) AS a \
+         JOIN generate_series(1, 4) AS b(y) ON a.x < b.y";
+    let explained = plan(sql).await;
+    assert_nlj_left_is_guard(&explained, "左子树为哈希连接");
+    assert!(
+        hash_join_is_under_guard(&explained),
+        "守卫子树里应有 HashJoinExec\n{explained}"
+    );
+    let (inner, _, _, _) = inequality_join(2_000, 4);
+    assert_rows(
+        &run(AMPLE_BYTES, sql).await,
+        &inner.to_string(),
+        "大内存，左子树为哈希连接",
+    );
+    assert_exhausted(&run(TIGHT_BYTES, sql).await, "紧内存，左子树为哈希连接");
+}
+
+fn hash_join_is_under_guard(plan: &str) -> bool {
+    let lines: Vec<&str> = plan
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let Some(nlj) = lines
+        .iter()
+        .position(|line| line.contains("NestedLoopJoinExec"))
+    else {
+        return false;
+    };
+    let guard = lines.get(nlj + 1).copied().unwrap_or("");
+    if !guard.contains("NljBuildExhaustionGuard") {
+        return false;
+    }
+    let guard_indent = leading_ws(guard);
+    lines
+        .iter()
+        .skip(nlj + 2)
+        .take_while(|line| leading_ws(line) > guard_indent)
+        .any(|line| line.contains("HashJoinExec"))
 }

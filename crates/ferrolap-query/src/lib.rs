@@ -168,6 +168,7 @@ impl DataFusionExecutor {
     ///
     /// 不设置时行为不变。嵌套循环探测侧是否多分区取决于这个值，测试用它把
     /// 计划钉死，避免结果随机器核数变化。
+    #[doc(hidden)]
     pub fn with_target_partitions(mut self, partitions: usize) -> Self {
         self.target_partitions = Some(partitions.max(1));
         self
