@@ -576,3 +576,114 @@ fn hash_join_is_under_guard(plan: &str) -> bool {
         .take_while(|line| leading_ws(line) > guard_indent)
         .any(|line| line.contains("HashJoinExec"))
 }
+
+/// 外表取 `1..=outer`，内表取 `1..=inner`，`holds(外值, 内值)` 为连接条件。
+/// 返回有匹配的外表行数（半连接）和没有匹配的外表行数（反连接）。
+fn semi_anti_counts(outer: i64, inner: i64, holds: impl Fn(i64, i64) -> bool) -> (i64, i64) {
+    let mut semi = 0i64;
+    let mut anti = 0i64;
+    for o in 1..=outer {
+        if (1..=inner).any(|i| holds(o, i)) {
+            semi += 1;
+        } else {
+            anti += 1;
+        }
+    }
+    (semi, anti)
+}
+
+/// 一个 `NOT EXISTS` / `EXISTS` 用例：外表是 `outer`，非等值相关条件 `x < y`。
+struct SemiAntiCase {
+    /// 计划里应出现的 `join_type`。
+    join_type: &'static str,
+    sql: String,
+    expected: i64,
+}
+
+fn semi_anti_cases(big: i64, small: i64) -> Vec<SemiAntiCase> {
+    // 外表是大表 a(x)：条件 a.x < b.y。
+    let (big_semi, big_anti) = semi_anti_counts(big, small, |x, y| x < y);
+    // 外表是小表 b(y)：条件 a.x < b.y，内表是大表。
+    let (small_semi, small_anti) = semi_anti_counts(small, big, |y, x| x < y);
+    let outer_big = |kind: &str| {
+        format!(
+            "SELECT COUNT(*) AS n FROM generate_series(1, {big}) AS a(x) \
+             WHERE {kind} (SELECT 1 FROM generate_series(1, {small}) AS b(y) WHERE a.x < b.y)"
+        )
+    };
+    let outer_small = |kind: &str| {
+        format!(
+            "SELECT COUNT(*) AS n FROM generate_series(1, {small}) AS b(y) \
+             WHERE {kind} (SELECT 1 FROM generate_series(1, {big}) AS a(x) WHERE a.x < b.y)"
+        )
+    };
+    vec![
+        SemiAntiCase {
+            join_type: "LeftAnti",
+            sql: outer_big("NOT EXISTS"),
+            expected: big_anti,
+        },
+        SemiAntiCase {
+            join_type: "LeftSemi",
+            sql: outer_big("EXISTS"),
+            expected: big_semi,
+        },
+        SemiAntiCase {
+            join_type: "LeftAnti",
+            sql: outer_small("NOT EXISTS"),
+            expected: small_anti,
+        },
+        SemiAntiCase {
+            join_type: "LeftSemi",
+            sql: outer_small("EXISTS"),
+            expected: small_semi,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn semi_and_anti_nested_loop_join_under_tight_memory_is_exhausted() {
+    // 非等值相关条件没有等值键，EXISTS / NOT EXISTS 规划成嵌套循环的半 / 反连接。
+    // 两侧大小互换，覆盖构建侧是大表和小表两种情形。
+    let cases = semi_anti_cases(8_000, 4);
+    // 先确认数据本身有意义：半连接和反连接都不为空，且合起来是外表总行数。
+    assert_eq!(cases[0].expected + cases[1].expected, 8_000);
+    assert_eq!(cases[2].expected + cases[3].expected, 4);
+    assert!(cases.iter().all(|case| case.expected > 0));
+    for case in &cases {
+        let explained = plan(&case.sql).await;
+        assert!(
+            explained.contains("NestedLoopJoinExec")
+                && explained.contains(&format!("join_type={}", case.join_type)),
+            "应是 NestedLoopJoinExec {}\n{explained}",
+            case.join_type
+        );
+        assert_nlj_left_is_guard(&explained, case.join_type);
+        assert_rows(
+            &run(AMPLE_BYTES, &case.sql).await,
+            &case.expected.to_string(),
+            &format!("大内存 {}：{}", case.join_type, case.sql),
+        );
+        // 8KB 池放不下 8000 行的一侧。无论失败发生在构建侧还是探测侧，
+        // 都必须是统一的资源耗尽，不能返回行。
+        assert_exhausted(
+            &run(TIGHT_BYTES, &case.sql).await,
+            &format!("紧内存 {}：{}", case.join_type, case.sql),
+        );
+    }
+}
+
+#[tokio::test]
+async fn hash_join_memory_exhaustion_uses_the_unified_message() {
+    // 等值哈希连接的构建侧超限不经过嵌套循环守卫，也要是同一条消息。
+    let sql = "SELECT COUNT(*) AS n \
+         FROM generate_series(1, 4000) AS l(x) \
+         JOIN generate_series(1, 4000) AS r(x) ON l.x = r.x";
+    let explained = plan(sql).await;
+    assert!(
+        explained.contains("HashJoinExec") && !explained.contains("NestedLoopJoinExec"),
+        "应是哈希连接\n{explained}"
+    );
+    assert_rows(&run(AMPLE_BYTES, sql).await, "4000", "大内存哈希连接");
+    assert_exhausted(&run(TIGHT_BYTES, sql).await, "紧内存哈希连接");
+}
