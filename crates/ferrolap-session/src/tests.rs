@@ -671,7 +671,8 @@ async fn select_reports_memory_pool_exhaustion() {
         .err()
         .expect("query should exhaust its memory pool");
     assert_eq!(error.kind(), &ErrorKind::ResourceExhausted, "{error}");
-    assert!(error.message().contains("fair(pool_size:"), "{error}");
+    // 统一消息，不回显内存池名和字节数。
+    assert_eq!(error.message(), "query memory limit exceeded", "{error}");
     assert_eq!(
         batch(session.execute_sql("SELECT 1").await.unwrap())
             .await
