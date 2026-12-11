@@ -113,10 +113,14 @@ pub struct TableGcStats {
     pub tables_processed: usize,
     /// 因读不到 MetaStore / 当前 Snapshot 等原因跳过的表数。
     pub tables_skipped: usize,
-    /// 删除成功的对象数。
+    /// 删除成功的表对象数。不含错误明细。
     pub deleted: usize,
-    /// 删除失败的对象数。
+    /// 删除表对象失败的次数。不含错误明细。
     pub delete_failures: usize,
+    /// 本轮删除的 Stream Load 错误明细数。
+    pub load_error_logs_deleted: usize,
+    /// 本轮删除错误明细失败的次数。
+    pub load_error_logs_delete_failures: usize,
 }
 
 /// DROP 前缀回收一轮的计数。
@@ -286,8 +290,8 @@ pub async fn collect_table_gc(ctx: &GcContext<'_>) -> Result<TableGcStats> {
         Err(err) => return Err(err),
     };
     let mut stats = TableGcStats {
-        deleted: log_deleted,
-        delete_failures: log_failed,
+        load_error_logs_deleted: log_deleted,
+        load_error_logs_delete_failures: log_failed,
         ..TableGcStats::default()
     };
     for table in tables {
@@ -2054,7 +2058,9 @@ mod tests {
             after_stale_manifest_deletes: None,
         };
         let stats = collect_table_gc(&ctx).await.unwrap();
-        assert_eq!(stats.deleted, 1);
+        assert_eq!(stats.load_error_logs_deleted, 1);
+        assert_eq!(stats.load_error_logs_delete_failures, 0);
+        assert_eq!(stats.deleted, 0);
         assert_eq!(stats.delete_failures, 0);
         assert!(store.head(&log).await.is_err());
         assert!(store.head(&note).await.is_ok());

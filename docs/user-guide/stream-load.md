@@ -7,7 +7,7 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M6
-last_updated: 2026-12-07
+last_updated: 2026-12-11
 ---
 
 # 用 Stream Load 导入数据

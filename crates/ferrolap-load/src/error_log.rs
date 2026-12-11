@@ -29,13 +29,16 @@ static DETAIL_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// 进行中的导入目前为错误明细保留的字节数。
 ///
-/// 计入本次导入用量，也计入各导入合计，供记账和准入余量使用。写缓冲是否超过
-/// 单次上限仍只看写缓冲，见 [`import_reject_for_memory`]。
+/// 计数已实现，留给以后的导入准入核对余量。当前没有按合计内存拒绝导入的准入，
+/// 本函数的返回值不参与 `ResourceExhausted`。见 [`import_reject_for_memory`]。
 pub fn import_detail_memory_bytes() -> u64 {
     DETAIL_BYTES.load(Ordering::Acquire)
 }
 
 /// 拒绝判定只看写缓冲。`detail_bytes` 不参与比较。
+///
+/// 这是给尚未落地的合计内存准入留的口径：明细字节可以记入用量，但不能单独把
+/// 导入打成 `ResourceExhausted`。现在没有任何调用方用它做准入。
 pub fn import_reject_for_memory(write_bytes: u64, detail_bytes: u64, write_quota: u64) -> bool {
     let _ = detail_bytes;
     write_bytes > write_quota
@@ -87,6 +90,9 @@ pub(crate) struct ErrorLog {
     filtered: u64,
     truncated: bool,
     charge: Charge,
+    /// 已保存各行编码后的长度之和，不含首行和截断标记。
+    body_len: usize,
+    meta: LogMeta,
 }
 
 impl ErrorLog {
@@ -96,7 +102,27 @@ impl ErrorLog {
             filtered: 0,
             truncated: false,
             charge: Charge::new(0),
+            body_len: 0,
+            meta: LogMeta {
+                txn_id: 0,
+                db: DbId(0),
+                table: TableId(0),
+                label: String::new(),
+                format: "csv",
+            },
         }
+    }
+
+    /// 用这次导入的身份计算首行的精确长度。行处理开始前调用。
+    pub(crate) fn set_meta(&mut self, meta: LogMeta) {
+        self.meta = meta;
+    }
+
+    /// 放下已保存的行。编码完成或确定不写文件之后调用，计数随 charge 释放。
+    pub(crate) fn release(&mut self) {
+        self.rows.clear();
+        self.body_len = 0;
+        self.charge = Charge::new(0);
     }
 
     pub(crate) fn filtered(&self) -> u64 {
@@ -131,20 +157,20 @@ impl ErrorLog {
             self.truncated = true;
             return;
         }
+        let row_len = line_len(detail.line, &detail.reason, &detail.raw);
+        let saved_next = self.rows.len() + 1;
+        let file_len =
+            header(&self.meta, self.filtered, saved_next as u64).len() + self.body_len + row_len;
         let addition = detail.reason.len().saturating_add(detail.raw.len());
         if self.charge.bytes().saturating_add(addition as u64) > MAX_LOG_BYTES as u64
-            || encoded_size(
-                self.filtered,
-                self.rows.len() + 1,
-                &self.rows,
-                Some(&detail),
-            ) > MAX_LOG_BYTES
+            || file_len > MAX_LOG_BYTES
         {
             self.truncated = true;
             return;
         }
         let next = self.charge.bytes().saturating_add(addition as u64);
         self.charge = Charge::new(next);
+        self.body_len += row_len;
         self.rows.push(Kept {
             line: detail.line,
             reason: detail.reason,
@@ -232,7 +258,7 @@ pub(crate) async fn write_error_log(
     objects: Option<&dyn ObjectStore>,
     deadline: Instant,
     meta: &LogMeta,
-    log: &ErrorLog,
+    log: &mut ErrorLog,
     put_delay: Duration,
     put_error: Option<&str>,
 ) -> LogWrite {
@@ -247,6 +273,7 @@ pub(crate) async fn write_error_log(
         return failed("object store is unavailable");
     };
     let encoded = log.encode(meta);
+    log.release();
     let warning = encoded.warning.clone();
     if let Some(message) = put_error {
         return failed(message);
@@ -301,35 +328,6 @@ fn one_line(text: &str) -> String {
         }
     }
     out
-}
-
-fn encoded_size(
-    filtered: u64,
-    saved: usize,
-    rows: &[Kept],
-    extra: Option<&FilteredDetail>,
-) -> usize {
-    let mut total = header_len(filtered, saved as u64) + footer_len(saved as u64, filtered);
-    for row in rows
-        .iter()
-        .take(saved.saturating_sub(extra.is_some() as usize))
-    {
-        total = total.saturating_add(line_len(row.line, &row.reason, &row.raw));
-    }
-    if let Some(detail) = extra {
-        total = total.saturating_add(line_len(detail.line, &detail.reason, &detail.raw));
-    }
-    total
-}
-
-fn header_len(filtered: u64, saved: u64) -> usize {
-    // 标签长度在真正编码时才知道。这里用一个足以覆盖短标签的上界，
-    // 真正的文件在 `render` 里再次按 64 MiB 截断。
-    256 + decimal_digits(filtered) + decimal_digits(saved)
-}
-
-fn footer_len(saved: u64, filtered: u64) -> usize {
-    footer(saved, filtered).len()
 }
 
 fn line_len(line: u64, reason: &str, raw: &[u8]) -> usize {
@@ -449,13 +447,12 @@ fn utf8_width(byte: u8) -> usize {
     }
 }
 
-/// 超限行放进 `CsvRow` 之前截到明细前缀。未超限的行原样保留。
-pub(crate) fn retained_raw(raw: &[u8], malformed: Option<&str>) -> Vec<u8> {
+/// 超限行放进 `CsvRow` 之前截到明细前缀。未超限的行原样交还，不再复制。
+pub(crate) fn retained_raw(mut raw: Vec<u8>, malformed: Option<&str>) -> Vec<u8> {
     if malformed == Some("row exceeds byte limit") && raw.len() > RAW_PREFIX {
-        raw[..RAW_PREFIX].to_vec()
-    } else {
-        raw.to_vec()
+        raw.truncate(RAW_PREFIX);
     }
+    raw
 }
 
 #[cfg(test)]
@@ -571,5 +568,45 @@ mod tests {
         assert!(text.contains("label=a\\tb"));
         assert!(text.contains(&format!("\n2\tconversion failed for column 'id'\t{raw}\n")));
         assert!(!text.contains("truncated"));
+    }
+
+    fn record_wide_rows(count: usize, width: usize) -> std::time::Duration {
+        let raw = vec![b'a'; width];
+        let mut log = ErrorLog::new();
+        log.set_meta(LogMeta {
+            txn_id: 1,
+            db: DbId(1),
+            table: TableId(1),
+            label: "wide".to_owned(),
+            format: "csv",
+        });
+        let started = std::time::Instant::now();
+        for line in 1..=count {
+            log.record(FilteredDetail {
+                line: line as u64,
+                reason: "column count mismatch (1 != 2)".to_owned(),
+                raw: raw.clone(),
+            });
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(log.rows.len(), count.min(MAX_SAVED_ROWS));
+        elapsed
+    }
+
+    #[test]
+    fn recording_wide_rows_stays_linear() {
+        const WIDTH: usize = 32 * 1024;
+        let mut small = std::time::Duration::from_secs(60);
+        let mut large = std::time::Duration::from_secs(60);
+        for _ in 0..3 {
+            small = small.min(record_wide_rows(100, WIDTH));
+            large = large.min(record_wide_rows(1_000, WIDTH));
+        }
+        // 10 倍的行。把已保存的行每次都重新转义大约是 100 倍。
+        let base = small.max(std::time::Duration::from_millis(5));
+        assert!(
+            large < base.saturating_mul(25),
+            "100 rows {small:?}, 1000 rows {large:?}"
+        );
     }
 }

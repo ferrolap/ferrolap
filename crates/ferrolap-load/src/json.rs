@@ -245,7 +245,7 @@ impl<'a> JsonParser<'a> {
             1
         };
         let row = interpret(
-            &raw,
+            raw,
             line,
             Policy {
                 invalid_fatal: object_required || self.mode == JsonMode::Array,
@@ -353,11 +353,11 @@ impl LineBuf {
             return Ok(());
         }
         if over {
-            rows.push(malformed(line, "row exceeds byte limit", &buf));
+            rows.push(malformed(line, "row exceeds byte limit", buf));
             return Ok(());
         }
         let row = interpret(
-            &buf,
+            buf,
             line,
             Policy {
                 invalid_fatal: false,
@@ -377,13 +377,13 @@ struct Policy {
 }
 
 fn interpret(
-    raw: &[u8],
+    raw: Vec<u8>,
     line: u64,
     policy: Policy,
     table: &TableMeta,
     binding: &ColumnBinding,
 ) -> Result<CsvRow, String> {
-    let text = match std::str::from_utf8(raw) {
+    let text = match std::str::from_utf8(&raw) {
         Ok(text) => text,
         Err(_) => return bad(policy.invalid_fatal, "invalid json", raw, line),
     };
@@ -431,13 +431,13 @@ fn interpret(
     Ok(CsvRow {
         line,
         fields,
-        preview: preview_of(raw),
+        preview: preview_of(&raw),
         malformed: None,
         raw: crate::error_log::retained_raw(raw, None),
     })
 }
 
-fn bad(fatal: bool, reason: &'static str, raw: &[u8], line: u64) -> Result<CsvRow, String> {
+fn bad(fatal: bool, reason: &'static str, raw: Vec<u8>, line: u64) -> Result<CsvRow, String> {
     if fatal {
         Err(if reason == "invalid json" {
             "json syntax error".to_owned()
@@ -449,7 +449,7 @@ fn bad(fatal: bool, reason: &'static str, raw: &[u8], line: u64) -> Result<CsvRo
     }
 }
 
-fn malformed(line: u64, reason: &'static str, raw: &[u8]) -> CsvRow {
+fn malformed(line: u64, reason: &'static str, raw: Vec<u8>) -> CsvRow {
     let kept = crate::error_log::retained_raw(raw, Some(reason));
     CsvRow {
         line,
@@ -1156,6 +1156,21 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(rows[1].line, 2);
+    }
+
+    #[test]
+    fn oversized_ndjson_line_keeps_exactly_200_bytes() {
+        let table = table();
+        let binding = binding(&table);
+        let mut parser = JsonParser::new(JsonMode::Lines, &table, &binding);
+        parser.set_max_record_bytes(201);
+        let mut body = vec![b'a'; 400];
+        body.push(b'\n');
+        let rows = parser.push(&body).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].malformed, Some("row exceeds byte limit"));
+        assert_eq!(rows[0].raw.len(), 200);
+        assert!(rows[0].raw.iter().all(|byte| *byte == b'a'));
     }
 
     fn object_of_len(len: usize) -> Vec<u8> {

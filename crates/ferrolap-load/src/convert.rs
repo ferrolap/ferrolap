@@ -95,7 +95,10 @@ pub fn convert_chunk(
         } else {
             let prepared_index = u32::try_from(convertible_index)
                 .map_err(|_| Error::internal("batch index overflow"))?;
-            verdicts.push(RowVerdict::Keep { prepared_index });
+            verdicts.push(RowVerdict::Keep {
+                prepared_index,
+                index,
+            });
         }
         convertible_index += 1;
     }
@@ -132,8 +135,12 @@ pub fn convert_chunk(
                     break;
                 }
             }
-            RowVerdict::Keep { prepared_index } => {
+            RowVerdict::Keep {
+                prepared_index,
+                index,
+            } => {
                 loaded += 1;
+                rows[index].raw = Vec::new();
                 keep.push(prepared_index);
             }
         }
@@ -158,7 +165,7 @@ pub fn convert_chunk(
 }
 
 enum RowVerdict {
-    Keep { prepared_index: u32 },
+    Keep { prepared_index: u32, index: usize },
     Filter { index: usize, stem: String },
 }
 

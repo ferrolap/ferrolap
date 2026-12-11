@@ -81,7 +81,9 @@ pub fn stream_load_job_from_headers(
         max_bytes: input.max_bytes,
         before_commit: None,
         objects: None,
+        #[cfg(test)]
         error_log_put_delay: Duration::ZERO,
+        #[cfg(test)]
         error_log_put_error: None,
     })
 }
@@ -108,10 +110,12 @@ pub struct StreamLoadJob {
     /// Table storage. `None` skips the error-log object and reports that it
     /// was not saved when there are filtered rows.
     pub objects: Option<Arc<dyn ObjectStore>>,
-    /// Extra delay before the error-log put. Production leaves this at zero.
-    /// Tests use it to trip the write budget without waiting out a long deadline.
+    /// Extra delay before the error-log put. Tests use it to trip the write
+    /// budget without waiting out a long deadline.
+    #[cfg(test)]
     pub error_log_put_delay: Duration,
     /// When set, the error-log put fails with this reason and does not write.
+    #[cfg(test)]
     pub error_log_put_error: Option<String>,
 }
 
@@ -299,8 +303,14 @@ where
     let label = job.options.label.clone().unwrap_or_else(generated_label);
     let mut warnings = job.options.warnings.clone();
     let objects = job.objects.clone();
+    #[cfg(test)]
     let put_delay = job.error_log_put_delay;
+    #[cfg(not(test))]
+    let put_delay = Duration::ZERO;
+    #[cfg(test)]
     let put_error = job.error_log_put_error.clone();
+    #[cfg(not(test))]
+    let put_error: Option<String> = None;
     let mut log = ErrorLog::new();
     let mut saved: Option<LogWrite> = None;
     if let Err(error) = ensure_stream_load_allowed(&job.table) {
@@ -388,6 +398,13 @@ where
         label: label.clone(),
         format: format_name(&job.options.format),
     };
+    log.set_meta(LogMeta {
+        txn_id: meta.txn_id,
+        db: meta.db,
+        table: meta.table,
+        label: meta.label.clone(),
+        format: meta.format,
+    });
     let mut logs = LogSession {
         objects: objects.as_deref(),
         deadline,

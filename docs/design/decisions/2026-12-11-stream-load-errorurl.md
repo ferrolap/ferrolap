@@ -75,7 +75,8 @@
 
 无。供知悉：若要求 `ErrorURL` 保持绝对 URL，需要新增对外地址配置项，须另行裁定。
 
-## 留给实现 PR
+## 实现时补定
 
-- 提交冲突后 `classify_conflict` 判定 `AlreadyVisible` 的重放路径，其响应是否带 `ErrorURL`。
-- 流式下载过程中超时或客户端中途断开时的处理。
+- 提交冲突后 `classify_conflict` 判定 `AlreadyVisible`：响应沿用这次提交前已经写出的明细。写入成功就带 `ErrorURL`，并且不再 abort。
+- 下载过程中客户端断开或响应被取消：停止读取，不删除文件。之后的 GET 仍返回全文。不另设下载超时。
+- 明细字节计数已实现，按合计内存的准入待数据接入设计 §4.5 落地。计数不参与 `ResourceExhausted`。

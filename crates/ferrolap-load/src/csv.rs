@@ -362,7 +362,7 @@ impl CsvParser {
             self.skip_left -= 1;
             return;
         }
-        let raw = crate::error_log::retained_raw(&raw, malformed);
+        let raw = crate::error_log::retained_raw(raw, malformed);
         rows.push(CsvRow {
             line,
             fields,
