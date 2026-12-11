@@ -1,6 +1,6 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.28（架构师已确认），回写 #103：提交结果不明（`OutcomeUnknown`）时 Committer 回读表头判定；r3.27 的 HTTP `_compact` 接线、r3.26 的 M6 P0 size-tiered 数据 Compaction 维护任务、r3.25 的选择规则裁定、r3.24 的 S3 后端方案、r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
+> **状态**：草案 r3.29（架构师已确认），回写 #103：提交结果不明（`OutcomeUnknown`）时 Committer 回读表头判定；r3.28 的 #143 Stream Load 错误明细、r3.27 的 HTTP `_compact` 接线、r3.26 的 M6 P0 size-tiered 数据 Compaction 维护任务、r3.25 的选择规则裁定、r3.24 的 S3 后端方案、r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
 > **日期**：2026-12-11
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
@@ -37,14 +37,19 @@
 
 ## 0. 修订说明
 
-### r3.27 → r3.28（2026-12-11，#103 提交结果不明时回读表头）
+### r3.28 → r3.29（2026-12-11，#103 提交结果不明时回读表头）
 
-- 页首状态此前仍写 r3.26（修订记录已到 r3.27），本次一并改为 r3.28。
+- 页首状态此前仍写 r3.26（本次并入 main 前修订记录已到 r3.28），本次一并改为 r3.29。
 - §5.5：把 r3.24 写下的「改为回读表头属后续项」写成正式算法（新增 `OutcomeUnknown` 回读判定一条，见 §5.5「提交结果不明时的回读」）。判定依据只有表头：回读 `t/head/{table}`，等于本轮写入的新表头即已生效，等于本轮 `Expect` 的旧值即未生效；已生效按提交成功返回 `Committed`，未生效返回可重试的 `Internal`（本轮不再重试），回读失败或表头与二者都不符返回不可重试的 `Internal`（结果不明），表头不存在返回 `TableNotFound`。回读在表级提交锁内、批次返回之后立即进行；只对 `MetaError::OutcomeUnknown` 触发，`Timeout` / `Unavailable` 等确定未生效的错误和发布检查失败不回读。
 - §5.5 与元数据 §3.6.4 / §8.3 / G9 的分工：阶段 0 单机 Committer 以回读表头为准；重读 `x/txn/{id}` 是事务层（TxnManager）与集群形态的判定规则，保留。两者在阶段 0 的事务提交上等价（表头与 `VISIBLE` 记录在同一批次写入），但 Committer 只认识表头，且 `TRUNCATE` 等提交的 extras 不带事务记录，所以 Committer 不能依赖事务记录。
 - §3.2：错误表补两行（结果不明且回读判定未生效；结果不明且无法判定）。原 §5.5 「当前 `OutcomeUnknown` 直接转为 `Internal`」一句删去。
 - 影响面：`MemCommitter::commit_with` 是列存、Manifest 合并、数据 Compaction、Stream Load 与 `TRUNCATE` 共用的提交实现，改一处即覆盖；INSERT 的 SQL 层不加兜底。不新增配置键，不改表头、Snapshot、事务记录的编码。
 - 测试：`meta_batch_outcome_unknown_after_apply_is_not_retried` 改为锁住「已生效 → SQL 成功且可见」，并补「未生效」「回读失败」「表头不符」「表头缺失」各一条（用例清单见 §5.5）。不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。
+
+### r3.27 → r3.28（2026-12-11，#143 Stream Load 错误明细）
+
+- §5.1：布局中登记存储根下的 `load_error_log/<txn_id>.log`（Stream Load 错误行明细，见数据接入设计 §8.5）。
+- §5.7：按表 GC 的后台循环新增清理 `load_error_log/` 下到期明细文件的职责。`#<n>` 暂存清理不变。其余布局与 GC 规则不变。
 
 ### r3.26 → r3.27（2026-12-04，HTTP `_compact` 接到 `start_data_compaction`）
 
@@ -778,13 +783,14 @@ put_multipart_opts → complete:
 
 ```text
 <storage root>/                                  # local：<data_dir>/storage；s3：s3://bucket/prefix
-└── db_<db_id>/tbl_<table_id>/
-    ├── data/<uuidv7>.parquet                    # 列存 Segment（数据文件）
-    ├── data/<uuidv7>.row                        # 阶段 1：RowSegment（§6.7）
-    ├── data/<uuidv7>.pkidx                      # 阶段 1：PkIndex（§6.7）
-    ├── data/<uuidv7>.del                        # 预留：列存删除向量（roaring），阶段 2
-    ├── manifest/<uuidv7>.json                   # Manifest（按 kind 区分 ColumnSegment / RowSegment / PkIndex）
-    └── snapshot/<version 补零 20 位>_<uuidv7>.json  # Snapshot
+├── db_<db_id>/tbl_<table_id>/
+│   ├── data/<uuidv7>.parquet                    # 列存 Segment（数据文件）
+│   ├── data/<uuidv7>.row                        # 阶段 1：RowSegment（§6.7）
+│   ├── data/<uuidv7>.pkidx                      # 阶段 1：PkIndex（§6.7）
+│   ├── data/<uuidv7>.del                        # 预留：列存删除向量（roaring），阶段 2
+│   ├── manifest/<uuidv7>.json                   # Manifest（按 kind 区分 ColumnSegment / RowSegment / PkIndex）
+│   └── snapshot/<version 补零 20 位>_<uuidv7>.json  # Snapshot
+└── load_error_log/<txn_id>.log                # Stream Load 错误行明细（数据接入设计 §8.5）；按表 GC 循环删除到期文件
 <data_dir>/
 ├── meta/ferrolap.redb                           # MetaStore：catalog、table_head、ID、label、事务记录
 ├── LOCK
@@ -966,8 +972,8 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **可见性**：一次 INSERT / Stream Load 的所有 bucket、所有 writer 的 Manifest 在同一次提交中，要么整体可见要么整体不可见；INSERT 在第 6 步完成后才返回 OK，因此同会话的下一条语句一定能读到。
 - **快照隔离**：查询开始时取一次表头并固定使用该 `ResolvedSnapshot`（§9.2）。
 - **`commit_max_retries`（r3.24）**：`storage.commit_max_retries` 进入 `StorageConfig`，默认 10，合法范围 0–100，越界返回 `InvalidArgument`。语义为首次尝试之后的重试次数，总尝试次数为 n + 1；用尽返回可重试的 `Conflict`（MySQL 1105 / HY000），消息不变。
-- **元数据提交的故障注入边界（r3.24）**：redb `txn.commit()` 内部不可注入（不 fork redb）。注入点放在 MetaStore 边界：`write_batch` 包装器注入「apply 前失败」与「apply 后返回 `OutcomeUnknown`（批次实际已生效）」两类，加上现有 `set_write_in_flight_hook` 与进程级 kill 用例。`OutcomeUnknown` 的处理见下一条（r3.28）。
-- **提交结果不明时的回读（r3.28，#103）**：第 4 步的 `write_batch` 返回 `MetaError::OutcomeUnknown`（调用方无法判断批次是否已生效）时，Committer 不再把它直接转成 `Internal`，而是按下列算法判定。
+- **元数据提交的故障注入边界（r3.24）**：redb `txn.commit()` 内部不可注入（不 fork redb）。注入点放在 MetaStore 边界：`write_batch` 包装器注入「apply 前失败」与「apply 后返回 `OutcomeUnknown`（批次实际已生效）」两类，加上现有 `set_write_in_flight_hook` 与进程级 kill 用例。`OutcomeUnknown` 的处理见下一条（r3.29）。
+- **提交结果不明时的回读（r3.29，#103）**：第 4 步的 `write_batch` 返回 `MetaError::OutcomeUnknown`（调用方无法判断批次是否已生效）时，Committer 不再把它直接转成 `Internal`，而是按下列算法判定。
   - **触发条件**：只对 `OutcomeUnknown` 回读。`Timeout`、`Unavailable`、`TooLarge` 按元数据契约是确定未生效（元数据 §1.3 `MetaError` 注释），仍按原映射返回，不回读；发布检查（`check`，取消或超时）在批次提交之前失败，也不回读。实现上 `commit_with` 的发布闭包必须把 `OutcomeUnknown` 以可区分的形式交给 `commit_with`，不得先转成 `Error`。
   - **判定依据只有表头**。回读发生在第 4 步内部、表级提交锁仍被持有时（上面流程图注：单机按表持有提交锁，锁内只做 3~5），读取 `t/head/{table}`，`ReadOptions` 取默认（线性一致），读一次，不重试。设本轮第 3 步读到的原始字节为 B，本轮写入的新表头为 H′（版本 v+1、本轮新生成的 `snapshot_path'`、`data_epoch'`；`snapshot_path'` 含本轮新生成的 UUIDv7，不会与其他尝试混淆）：
 
@@ -1013,6 +1019,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **DROP TABLE（Issue #25，选项 2 已定）**：DDL 层读取并解码当前 `TableHead`，通过 storage-api 辅助函数（如 `prefix_from_snapshot_path`）从 `snapshot_path` 的 `<表前缀>/snapshot/<文件名>` 中取出对象实际所在的表前缀，再调用 `drop_table(db, table, storage_prefix: &str)`。表头不可读（含缺失或解码失败）、路径无法提取合法前缀或前缀校验失败时返回 `Internal`。DROP 禁止用 `PathLayout` 重算前缀。catalog 校验前缀非空且符合 §5.1 的表前缀形态，不解码表头，同批写入含 `storage_prefix` 的 `g/drop/{table_id}` 并按键删除 `c/tbn`、`c/tb`、`t/head`（元数据 §3.8）。
 - **DROP 回收**：GC 扫描 `g/drop/`，在 `snapshot_retention` 之后按记录的 `storage_prefix` 删除对象，全部删完后才删除对应的 `g/drop/{table_id}`。未清理完的项留待后续重试。
 - **指标**：接入 `/metrics`，完整契约见 §7.4。已暴露泄漏 `#`+数字暂存清理统计（进程级、无标签，不是 `Live(R)` 孤儿），以及当前表头运维 gauge `ferrolap_table_files` / `ferrolap_table_manifests`（口径为当前 `TableHead` 所指数 Snapshot 的 `TableSummary.num_files` / `num_manifests`，只在提交发布与 DROP 时维护，禁止在刮取时加载 Snapshot，不得冒充 `Live(R)`）。完整 S4 已按表导出 `ferrolap_gc_retained_snapshots`、`ferrolap_gc_live_*`、`ferrolap_gc_orphan_*`、`ferrolap_gc_last_success_timestamp_seconds`、`ferrolap_gc_delete_failures_total`（标签仅 `table_id`），不要与当前表头 gauge 或暂存 GC 系列合成一套。刮取时不得加载 Snapshot 来填这些系列。
+- **Stream Load 错误明细清理（#143）**：按表 GC 的后台循环在启动恢复返回后的首轮及此后每 24 小时一轮中，同时列举存储根下的 `load_error_log/`，删除 `last_modified` 距今已满 3 天的 `<txn_id>.log`（数据接入设计 §8.5.5）。这是设计要求，尚未实现。该目录不属于任何表前缀，不参与可达集合、DROP 前缀回收与无主前缀回收；到期与否在下载时另行判定。`load_error_log/` 下遗留的 `#<n>` 暂存文件仍由本节已有的 `#<n>` 清理处理。
 
 ### 5.8 事务生命周期、超时与 GC 保护（P10、P11、S5、S6）
 
