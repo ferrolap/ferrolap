@@ -140,6 +140,9 @@ pub fn convert_chunk(
                 index,
             } => {
                 loaded += 1;
+                // Classification is done for this row, so the original bytes
+                // can go. Rows still waiting in the batch hold both `raw` and
+                // the parsed fields; the batch budget counts both.
                 rows[index].raw = Vec::new();
                 keep.push(prepared_index);
             }

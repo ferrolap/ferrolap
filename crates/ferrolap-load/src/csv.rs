@@ -42,8 +42,15 @@ pub struct CsvRow {
     pub preview: String,
     /// Set when the row cannot be split cleanly.
     pub malformed: Option<&'static str>,
-    /// Original row bytes, without the row delimiter. Over-long rows keep only
-    /// the prefix the error log is allowed to store.
+    /// Original row bytes, without the row delimiter.
+    ///
+    /// Over-long rows keep only the prefix the error log is allowed to store.
+    /// Until the row is classified, the current batch holds both `raw` and
+    /// [`Self::fields`] (the preview is a separate copy capped at 200 bytes).
+    /// Kept rows drop `raw` at classification; filtered rows move it into the
+    /// error log. The batch byte budget counts `raw` together with the parsed
+    /// fields and flushes at 8192 rows or that budget, whichever comes first,
+    /// so those two copies do not accumulate across a full 8192-row batch.
     pub raw: Vec<u8>,
 }
 

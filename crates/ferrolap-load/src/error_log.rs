@@ -8,6 +8,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use std::cell::Cell;
+#[cfg(test)]
+use std::sync::{Mutex, PoisonError};
+
 use bytes::Bytes;
 use ferrolap_common::{DbId, TableId};
 use ferrolap_storage_api::load_error_log_path;
@@ -27,9 +32,21 @@ const FOOTER_LIMITS: &str = "limits=rows:1000,bytes:67108864";
 
 static DETAIL_BYTES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+static DETAIL_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static LAST_CHARGE_DELTA: Cell<u64> = const { Cell::new(0) };
+    static ESCAPE_INPUT_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
 /// 进行中的导入目前为错误明细保留的字节数。
 ///
-/// 计数已实现，留给以后的导入准入核对余量。当前没有按合计内存拒绝导入的准入，
+/// 收集期间按每条已保存过滤行的编码后长度累计，与 64 MiB 文件上限同一口径，
+/// 不按转义前的原文计（转义前的长度最坏大约只有编码长度的四分之一）。
+/// 行缓冲在编码后释放；编码得到的 `Bytes` 从放入内存到 PUT 返回前计入本计数。
+/// 计数留给以后的导入准入核对余量。当前没有按合计内存拒绝导入的准入，
 /// 本函数的返回值不参与 `ResourceExhausted`。见 [`import_reject_for_memory`]。
 pub fn import_detail_memory_bytes() -> u64 {
     DETAIL_BYTES.load(Ordering::Acquire)
@@ -49,7 +66,7 @@ struct Charge(u64);
 impl Charge {
     fn new(bytes: u64) -> Self {
         if bytes > 0 {
-            DETAIL_BYTES.fetch_add(bytes, Ordering::AcqRel);
+            detail_add(bytes);
         }
         Self(bytes)
     }
@@ -59,9 +76,26 @@ impl Charge {
     }
 }
 
+fn detail_add(bytes: u64) {
+    #[cfg(test)]
+    {
+        let _guard = DETAIL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = DETAIL_BYTES.load(Ordering::Relaxed);
+        DETAIL_BYTES.fetch_add(bytes, Ordering::AcqRel);
+        let after = DETAIL_BYTES.load(Ordering::Relaxed);
+        LAST_CHARGE_DELTA.with(|cell| cell.set(after.saturating_sub(before)));
+    }
+    #[cfg(not(test))]
+    {
+        DETAIL_BYTES.fetch_add(bytes, Ordering::AcqRel);
+    }
+}
+
 impl Drop for Charge {
     fn drop(&mut self) {
         if self.0 > 0 {
+            #[cfg(test)]
+            let _guard = DETAIL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             DETAIL_BYTES.fetch_sub(self.0, Ordering::AcqRel);
         }
     }
@@ -161,14 +195,17 @@ impl ErrorLog {
         let saved_next = self.rows.len() + 1;
         let file_len =
             header(&self.meta, self.filtered, saved_next as u64).len() + self.body_len + row_len;
-        let addition = detail.reason.len().saturating_add(detail.raw.len());
-        if self.charge.bytes().saturating_add(addition as u64) > MAX_LOG_BYTES as u64
+        // 按这一行编码后的长度记账。转义前的原因加原文最坏大约只有编码长度的
+        // 四分之一。是否保存仍由 `file_len` 与 64 MiB 的比较决定：编码长度不短于
+        // 转义前的长度，首行又在 `file_len` 里，所以先触顶的仍是文件上限。
+        let addition = row_len as u64;
+        if self.charge.bytes().saturating_add(addition) > MAX_LOG_BYTES as u64
             || file_len > MAX_LOG_BYTES
         {
             self.truncated = true;
             return;
         }
-        let next = self.charge.bytes().saturating_add(addition as u64);
+        let next = self.charge.bytes().saturating_add(addition);
         self.charge = Charge::new(next);
         self.body_len += row_len;
         self.rows.push(Kept {
@@ -274,6 +311,8 @@ pub(crate) async fn write_error_log(
     };
     let encoded = log.encode(meta);
     log.release();
+    // 行缓冲已放下。编码结果在 PUT 返回前仍在内存里，按它的长度计入用量。
+    let _encoded_charge = Charge::new(encoded.bytes.len() as u64);
     let warning = encoded.warning.clone();
     if let Some(message) = put_error {
         return failed(message);
@@ -382,6 +421,10 @@ fn footer(saved: u64, filtered: u64) -> String {
 
 /// 原因列、原文列与首行 label 的转义。
 pub(crate) fn escape_field(input: &[u8]) -> String {
+    #[cfg(test)]
+    ESCAPE_INPUT_BYTES.with(|cell| {
+        cell.set(cell.get().saturating_add(input.len() as u64));
+    });
     let mut out = String::new();
     let mut index = 0;
     while index < input.len() {
@@ -458,6 +501,7 @@ pub(crate) fn retained_raw(mut raw: Vec<u8>, malformed: Option<&str>) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::ObjectStoreExt;
 
     fn detail(line: u64, reason: &str, raw: &str) -> FilteredDetail {
         FilteredDetail {
@@ -570,7 +614,7 @@ mod tests {
         assert!(!text.contains("truncated"));
     }
 
-    fn record_wide_rows(count: usize, width: usize) -> std::time::Duration {
+    fn record_wide_rows(count: usize, width: usize) {
         let raw = vec![b'a'; width];
         let mut log = ErrorLog::new();
         log.set_meta(LogMeta {
@@ -580,7 +624,6 @@ mod tests {
             label: "wide".to_owned(),
             format: "csv",
         });
-        let started = std::time::Instant::now();
         for line in 1..=count {
             log.record(FilteredDetail {
                 line: line as u64,
@@ -588,25 +631,250 @@ mod tests {
                 raw: raw.clone(),
             });
         }
-        let elapsed = started.elapsed();
         assert_eq!(log.rows.len(), count.min(MAX_SAVED_ROWS));
-        elapsed
+    }
+
+    fn escaped_input_bytes() -> u64 {
+        ESCAPE_INPUT_BYTES.with(|cell| cell.get())
+    }
+
+    /// 每保存一行，`line_len` 转义原因和原文各一次，首行再转义 label 一次。
+    /// 把已保存的行每次都重新转义时，1000 行相对 100 行大约是 100 倍而不是 10 倍。
+    #[test]
+    fn recording_wide_rows_escapes_each_field_once() {
+        const WIDTH: usize = 32 * 1024;
+        let reason = "column count mismatch (1 != 2)";
+        let label = "wide";
+        let per_row = (reason.len() + WIDTH + label.len()) as u64;
+        ESCAPE_INPUT_BYTES.with(|cell| cell.set(0));
+        record_wide_rows(100, WIDTH);
+        let small = escaped_input_bytes();
+        ESCAPE_INPUT_BYTES.with(|cell| cell.set(0));
+        record_wide_rows(1_000, WIDTH);
+        let large = escaped_input_bytes();
+        assert_eq!(small, 100 * per_row, "100 rows escaped {small} bytes");
+        assert_eq!(large, 1_000 * per_row, "1000 rows escaped {large} bytes");
+        assert!(large <= small * 25, "100 rows {small}, 1000 rows {large}");
     }
 
     #[test]
-    fn recording_wide_rows_stays_linear() {
-        const WIDTH: usize = 32 * 1024;
-        let mut small = std::time::Duration::from_secs(60);
-        let mut large = std::time::Duration::from_secs(60);
-        for _ in 0..3 {
-            small = small.min(record_wide_rows(100, WIDTH));
-            large = large.min(record_wide_rows(1_000, WIDTH));
-        }
-        // 10 倍的行。把已保存的行每次都重新转义大约是 100 倍。
-        let base = small.max(std::time::Duration::from_millis(5));
+    fn detail_bytes_count_the_escaped_line_not_the_raw_bytes() {
+        let mut log = ErrorLog::new();
+        log.set_meta(LogMeta {
+            txn_id: 1,
+            db: DbId(1),
+            table: TableId(1),
+            label: "lab".to_owned(),
+            format: "csv",
+        });
+        let raw = vec![0x01u8; 32];
+        let reason = "bad\tvalue";
+        log.record(FilteredDetail {
+            line: 3,
+            reason: reason.to_owned(),
+            raw: raw.clone(),
+        });
+        let expected = line_len(3, &log.rows[0].reason, &log.rows[0].raw) as u64;
+        assert_eq!(log.retained_bytes(), expected);
+        assert_eq!(log.body_len as u64, expected);
+        let unescaped = reason.len() + raw.len();
         assert!(
-            large < base.saturating_mul(25),
-            "100 rows {small:?}, 1000 rows {large:?}"
+            expected > unescaped as u64 * 2,
+            "escaped {expected}, unescaped {unescaped}"
         );
+    }
+
+    #[test]
+    fn accounted_length_matches_encoded_bytes_near_the_cap() {
+        let meta = LogMeta {
+            txn_id: 11,
+            db: DbId(2),
+            table: TableId(3),
+            label: "near".to_owned(),
+            format: "csv",
+        };
+        let reason = "column count mismatch (1 != 2)";
+        let raw = vec![b'a'; 1_000_000];
+        let mut log = ErrorLog::new();
+        log.set_meta(LogMeta {
+            txn_id: meta.txn_id,
+            db: meta.db,
+            table: meta.table,
+            label: meta.label.clone(),
+            format: meta.format,
+        });
+        loop {
+            let before = log.rows.len();
+            log.record(FilteredDetail {
+                line: (before as u64) + 1,
+                reason: reason.to_owned(),
+                raw: raw.clone(),
+            });
+            if log.rows.len() == before {
+                break;
+            }
+            assert!(
+                log.rows.len() <= MAX_SAVED_ROWS,
+                "filled the row cap before the byte cap"
+            );
+        }
+        assert!(log.truncated);
+        assert!(
+            log.rows.len() > 60,
+            "stopped at {} rows, not near 64 MiB",
+            log.rows.len()
+        );
+        let saved = log.rows.len() as u64;
+        let encoded = log.encode(&meta);
+        let head = header(&meta, log.filtered(), saved);
+        let foot = footer(saved, log.filtered());
+        let bytes = encoded.bytes.as_ref();
+        assert!(bytes.starts_with(head.as_bytes()));
+        assert!(bytes.ends_with(foot.as_bytes()));
+        let body = &bytes[head.len()..bytes.len() - foot.len()];
+        assert_eq!(body.len(), log.body_len);
+        assert_eq!(bytes.len(), head.len() + log.body_len + foot.len());
+        assert!(bytes.len() <= MAX_LOG_BYTES);
+        let gap = MAX_LOG_BYTES - bytes.len();
+        let one_row = raw.len() + reason.len() + 64;
+        assert!(
+            gap < one_row,
+            "gap {gap} is larger than one more row ({one_row})"
+        );
+        let warning = format!(
+            "error log truncated: saved {saved} of {} filtered rows",
+            log.filtered()
+        );
+        assert_eq!(encoded.warning.as_deref(), Some(warning.as_str()));
+    }
+
+    #[tokio::test]
+    async fn encoded_bytes_stay_charged_until_put_returns() {
+        let meta = LogMeta {
+            txn_id: 42,
+            db: DbId(1),
+            table: TableId(7),
+            label: "a\tb".to_owned(),
+            format: "csv",
+        };
+        let mut log = ErrorLog::new();
+        log.set_meta(LogMeta {
+            txn_id: meta.txn_id,
+            db: meta.db,
+            table: meta.table,
+            label: meta.label.clone(),
+            format: meta.format,
+        });
+        log.record(detail(4, "bad\trow", "x\ny"));
+        LAST_CHARGE_DELTA.with(|cell| cell.set(0));
+        let store = ChargeProbe {
+            inner: object_store::memory::InMemory::new(),
+            during_put: AtomicU64::new(0),
+        };
+        let outcome = write_error_log(
+            Some(&store),
+            Instant::now() + Duration::from_secs(5),
+            &meta,
+            &mut log,
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        assert!(outcome.url.is_some(), "{outcome:?}");
+        let path =
+            object_store::path::Path::from(ferrolap_storage_api::load_error_log_path(meta.txn_id));
+        let stored = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let during = store.during_put.load(Ordering::SeqCst);
+        assert_eq!(during, stored.len() as u64);
+        assert!(during > "bad\trow".len() as u64 + "x\ny".len() as u64);
+        let after = LAST_CHARGE_DELTA.with(|cell| cell.get());
+        assert_eq!(after, stored.len() as u64);
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct ChargeProbe {
+    inner: object_store::memory::InMemory,
+    during_put: AtomicU64,
+}
+
+#[cfg(test)]
+impl std::fmt::Display for ChargeProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("charge probe")
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl ObjectStore for ChargeProbe {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.during_put
+            .store(LAST_CHARGE_DELTA.with(|cell| cell.get()), Ordering::SeqCst);
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
