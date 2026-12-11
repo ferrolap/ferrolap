@@ -36,7 +36,7 @@
 | **r2.10** | 2026-11-21（UTC+8） | 落实 r2.9 的无 `FORCE` 空库删除与并发建表不变量。CREATE TABLE 同批 `Put` 更新后的 `c/db`（`table_epoch + 1`，`state` 仍为 `Normal`），使删库第一批的 `Expect(c/db)` 与并发建表冲突（§3.1、§3.8）。不新增键空间。 |
 | **r2.11** | 2026-11-27（UTC+8） | 按架构师 2026-11-27 裁定（`docs/design/decisions/2026-11-27-m3-leases-and-watch.md`）逐句修正过时措辞：§1.1、§1.2、§1.3 注释、§1.5、§1.10 第 4 款与 §7.1 的 MetaStore 行不再把租约、watch、`PutLeased`、`get_many` 写成「阶段 1 追加」，改为 M3 单机 redb 提供进程内语义；产品用法仍按 D4 / 阶段 1。不改语义，不新增键空间。 |
 | **r2.12** | 2026-11-27（UTC+8） | 回写架构师对 PR #65 的 C1 定案（`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`）：S13 / QE-2 将分桶哈希冻结为 `BUCKET_SCHEME_V1`；写入跨类型强制转换与 colocate 的类型族规则（以 15:40 北京时间更正为准）。存储基线改为 r3.16。Q-T13 仍开放。 |
-| **r2.13** | 2026-12-11（UTC+8） | 回写 #103：`OutcomeUnknown` 的判定分阶段。阶段 0 Committer 只认识表头，结果不明时回读 `t/head` 判定（存储 r3.28 §5.5）；重读 `x/txn/{id}` 保留为事务层与集群形态的规则。改动位置：§1.4 G9 补一句；§3.6.4「结果未知」改写、「Committer 只认识表头」补一句；§8.3 表第三行与 §8.5「表提交」行补阶段 0 说明。不新增键空间、配置键或错误码，不改 `MetaStore` 接口。 |
+| **r2.13** | 2026-12-11（UTC+8） | 回写 #103：`OutcomeUnknown` 的判定分阶段。阶段 0 Committer 只认识表头，结果不明时回读 `t/head` 判定（存储 r3.29 §5.5）；重读 `x/txn/{id}` 保留为事务层与集群形态的规则。改动位置：§1.4 G9 补一句；§3.6.4「结果未知」改写、「Committer 只认识表头」补一句；§8.3 表第三行与 §8.5「表提交」行补阶段 0 说明。不新增键空间、配置键或错误码，不改 `MetaStore` 接口。 |
 
 ---
 
@@ -742,7 +742,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 - **`reap_expired`**（单机：本进程 `background` 调度组，间隔初始值 60 秒，与存储 r3.15 §5.8 一致；集群：持有 `sys/owner/meta-janitor` 租约的那个元数据节点）必须同时处理两类超时：已过 `deadline` 的 PREPARE，以及已过 `prepared_deadline` 的 PREPARED，均置为 `ABORTED("timeout")`。PREPARE 扫描 `x/run/`，批次为 `[Expect(x/txn == PREPARE 原始字节), Put(x/txn = ABORTED{reason}), Delete(x/run/..), Put(x/exp/..)]`；（集群）`owner` 节点已不存在 / incarnation 不同的 PREPARE 同样中止。PREPARED 不在 `x/run/`，扫描结构阶段 1 与存储对齐（例如 prepare 时写入到期索引），批次 `Expect` 为 PREPARED 原始字节。同一方法也扫描 `x/exp/` 做终态清理（§3.7）。
 - **防僵尸提交**：被中止事务的持有者稍后提交时，`Expect(x/txn == PREPARE)`（或 2PC 的 `Expect(PREPARED)`）不满足，整批不生效。
 - **结果未知**（`OutcomeUnknown`）分两层判定，两层结论一致，只是依据不同：
-  - **阶段 0 Committer 以回读表头为准**（单机；存储 r3.28 §5.5「提交结果不明时的回读」）。表头与 `VISIBLE` 事务记录在同一个 `write_batch` 里写入（G1），所以表头等于本轮写入的新值即已生效，等于本轮 `Expect` 的旧值即未生效。已生效按提交成功返回；未生效返回可重试的 `Internal`，Committer 本轮不重放，由调用方 `abort` 事务（该 `abort` 同时封堵迟到的原批次，见上「防僵尸提交」）后重新发起；回读失败或表头与二者都不符返回不可重试的 `Internal`（结果不明）；表头不存在返回 `TableNotFound`。只对 `OutcomeUnknown` 回读，`Timeout` / `Unavailable` / `TooLarge` 是确定未生效，不回读。
+  - **阶段 0 Committer 以回读表头为准**（单机；存储 r3.29 §5.5「提交结果不明时的回读」）。表头与 `VISIBLE` 事务记录在同一个 `write_batch` 里写入（G1），所以表头等于本轮写入的新值即已生效，等于本轮 `Expect` 的旧值即未生效。已生效按提交成功返回；未生效返回可重试的 `Internal`，Committer 本轮不重放，由调用方 `abort` 事务（该 `abort` 同时封堵迟到的原批次，见上「防僵尸提交」）后重新发起；回读失败或表头与二者都不符返回不可重试的 `Internal`（结果不明）；表头不存在返回 `TableNotFound`。只对 `OutcomeUnknown` 回读，`Timeout` / `Unavailable` / `TooLarge` 是确定未生效，不回读。
   - **事务层与集群形态重读 `x/txn/{id}`**（保留，不因阶段 0 的做法而取消）：VISIBLE → 成功；PREPARE → 可以重试同一提交（由调用方以同一 label 或重新发起语句完成，不在同一次 Committer 调用内重放）；PREPARED 且未过期 → 可走 2PC 提交路径；ABORTED → 失败。集群里多个提交者不共享同一把表级提交锁，回读表头可能遇到别的提交者已推进的表头，须用这条规则判定。
 
 #### 3.6.5 TxnId 的保证（回答接入 M4）
