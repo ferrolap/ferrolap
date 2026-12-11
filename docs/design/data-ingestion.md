@@ -1,7 +1,7 @@
 # Ferrolap 数据导入模块详细设计
 
-> **状态**：草案 r6.8（Draft），供项目经理、架构师、存储引擎工程师、元数据工程师评审
-> **日期**：2026-11-13（Asia/Shanghai，UTC+8）；r6.6 于 2026-12-07 修订；r6.7 于 2026-12-11 修订；r6.8 于 2026-12-11 按 #154 评审修订
+> **状态**：草案 r6.9（Draft），供项目经理、架构师、存储引擎工程师、元数据工程师评审
+> **日期**：2026-11-13（Asia/Shanghai，UTC+8）；r6.6 于 2026-12-07 修订；r6.7 于 2026-12-11 修订；r6.8 于 2026-12-11 按 #154 评审修订；r6.9 于 2026-12-11 按 #154 第二轮评审修订
 > **作者角色**：数据接入工程师
 > **许可证**：Apache-2.0
 
@@ -24,6 +24,7 @@
 | **r6.6** | **2026-12-07 10:40** | 按议题 [#144](https://github.com/ferrolap/ferrolap/issues/144)（架构师已裁定，记录见 `docs/design/decisions/2026-12-07-stream-load-json.md`）回写 Stream Load `format=json` 的七项用户可见行为：① §7.2 重写：值映射（标量取与 CSV 相同的文本再走共用 cast，数字保留原字面量，对象 / 数组压缩成 JSON 文本，JSON `null` 为 SQL NULL）；JSON 解码改用 serde_json（需在 `ferrolap-load` 打开 `raw_value`，不开 `arbitrary_precision`），不使用 arrow-json、不新增其直接依赖。② §8.1 / §8.2 增加 JSON 的行级与整体语法两类错误；NDJSON 坏行、非对象行、超长行与数组中的非对象元素计入过滤行，单对象或外层数组的语法错误使事务失败，空行跳过且不计数。③ 缺键为 NULL、多余键忽略、大小写折叠后撞车的键过滤该行。④ `columns` 在 JSON 下为列名子集，含 `=` 返回 `Unsupported`（§5.2）。⑤ `strip_outer_array` 与 `read_json_by_line` 同为 true 在解析 header 时拒绝，不占 label。⑥ 空请求体与只含空白的请求体在三种模式下都是 0 行成功提交。⑦ 单条记录上限沿用 1 MiB，外层数组必须流式拆分元素。另：§5.7 的“JSON 原生类型”表述改为统一读成 Utf8 源列；§7.1 补单行上限说明；§7.4 的 JSON 行；§2 架构图与对照表改解码依赖；§15 补测试项（含深嵌套记录）；§16.1 登记 #144。CSV/JSON 专用 header 互斥为【已定·架构师，#144】（§5.2）；对现行行为的唯一改变是：`format=csv`（含省略 `format`）时，`strip_outer_array` 或 `read_json_by_line` 为 true 改为在解析 header 时拒绝（为 false 仍按未知 header 忽略并写入 Warnings）。对象 / 数组写入 JSON 列的深度上限 N = 127（§7.2.2）；对象 / 数组写入任一列失败一律过滤（§8.2）。 |
 | **r6.7** | **2026-12-11** | 按议题 [#143](https://github.com/ferrolap/ferrolap/issues/143)（架构师已裁定，记录见 `docs/design/decisions/2026-12-11-stream-load-errorurl.md`）回写 Stream Load ErrorURL：① §8.5 重写：明细写入表存储所用的同一个对象存储 `<存储根>/load_error_log/<txn_id>.log`，不再写 `<data_dir>/load_error_log/<txn_id>.log`；规定文件格式（首行注释头，每条过滤行一行，行号、原因、原文三列以制表符分隔，原文转义且不截断）；保留 3 天，到期下载返回 404，独立后台任务启动后先跑一轮、之后每小时清理，不并入存储 GC；`GET /api/_load_error_log?file=<txn_id>`，`ErrorURL` 为相对路径，认证同 Stream Load 的 HTTP Basic；上限为前 1000 条且文件不超过 64 MiB，截断在文件末尾标记并写入 `Warnings`；已开始事务且有过滤行时返回 `ErrorURL`，不论成功或失败，事务失败或中止不删除明细；单机与存算分离同一套实现。② §4.6.3 的 `error_log_ref` 改为 txn_id 十进制字符串。③ §5.3 的 `ErrorURL` 说明与示例改为相对路径。④ §5.4 第 8 步补写入时机。⑤ §8.4 补 `ErrorURL` 提示。⑥ §15 扩充 ErrorURL 测试项。⑦ §16.1 登记 #143。最小版“只保存前 N 条”的已定结论不变。上限、保留期与清理周期均为常量，不新增配置项；`conf/ferrolap.toml` 中未被解析的 `http.load_error_log_max_size`、`http.load_error_log_retention` 不读取。 |
 | **r6.8** | **2026-12-11** | 按 PR #154 评审修改 #143 设计（决策记录 `docs/design/decisions/2026-12-11-stream-load-errorurl.md` 同步）：① B1：改为先写明细、再写终态批次。行处理结束（含中途失败）后、进入 VISIBLE / ABORTED 的终态批次之前写明细；写成功则终态批次的 `ext` 记 `error_log_ref` = txn_id，写失败则不记 ref，响应省略 `ErrorURL` 并加警告（§4.6.3、§5.4、§8.5.4）。终态批次失败或结果不明时可能留下没有 ref 的文件，由保留期清理删除；下载按文件存在且未到期判断，不读 `error_log_ref`。② B2：超过 1 MiB 的 CSV 行与 NDJSON 行在明细中记录行号和原因，原文列写实际保留的前缀（最多 1 KiB）加截断标记，不增加缓冲（§8.5.2；§7.1、§7.2.6、§8.1 补指向）。③ 清理改为存储 GC 的按表 GC 后台循环：启动后首轮及此后每 24 小时删除 `load_error_log/` 下到期的 `.log`；遗留 `#<n>` 沿用存储 GC 的 `#<n>` 清理（§8.5.5）。④ 明细缓冲计入本次导入内存；下载流式返回；成功响应加 `X-Content-Type-Options: nosniff`。⑤ 原因列同样转义；补 CSV 行号定义；两条警告统一只放 `Warnings` 并按 U9 追加到 `Message`，截断警告同时写入文件末尾；§15 补测试项；§16.1 的 #143 行同步。 |
+| **r6.9** | **2026-12-11** | 按 PR #154 第二轮评审修改 #143 设计（决策记录同步）：① N1：明细写入受本次导入的事务 deadline 约束，时限为 min(deadline 剩余时间，30 秒)；超时按明细写入失败处理（ref 为空、省略 `ErrorURL`、`Warnings` 与 `Message` 给出 `error log not saved: timeout`，导入结果不变）；deadline 已过时不写明细，按既有超时规则失败（§5.4、§8.5.4）；§15 补写入超时与 deadline 已过两个用例。② 明细缓冲计入本次导入用量与用户导入合计 30%，用于记账与准入余量，但本身不会触发 `ResourceExhausted`，§4.5 / §5.5 的拒绝判定只看写缓冲（§5.5、§8.5.3）。③ 写明细之后、终态批次之前崩溃：事务停在 PREPARE，由启动恢复置 ABORTED（§3.6），客户端收不到响应；文件无 ref，保留期内可按 txn_id 下载，到期由清理删除（§8.5.4）。④ 超 1 MiB 行是否截断以原因列为准，原因列末尾写 `; retained <n> of > 1 MiB bytes`；原文列只放保留前缀，不再追加标记（§8.5.2）。⑤ 明确明细缓冲包括从过滤到写入期间保留的过滤行原文；现行代码只保留 200 字节预览，实现需保留原文（§8.5.3）。⑥ §16.1 注明重放路径（`AlreadyVisible`）与下载中断留给实现 PR。 |
 
 ---
 
@@ -596,6 +597,7 @@ coordinator：
   - 让路顺序是 **维护 → Routine Load → 同步导入**（暂停消费、提前 flush、降并发）。
   - **不得**因 Routine Load 或维护占着内存，就把正在等待的同步导入变成 `ResourceExhausted`。
   - **只有这次同步导入自身就会使同步导入合计超过 30%** 时，才对这次同步导入返回 `ResourceExhausted`。
+  - **错误明细缓冲（#143）**：Stream Load 的错误明细缓冲计入本次导入的用量与用户导入合计 30%，用于记账与准入余量；但它本身不会触发 `ResourceExhausted`。上面“只有这次同步导入自身就会使合计超过 30% 才返回 `ResourceExhausted`”的判定只看写缓冲，明细缓冲不参与该判定（§8.5.3）。
 - 打开新 writer 或 `write()` 再申请时即做上述判定：若占用可以靠 Routine Load / 维护让路腾出来，就让它们让路，不等待超时也不报错。Routine Load 自己申请内存时，只能使用 30% 里同步导入剩下的余量，没有余量则该 Routine Load 被拒绝或暂停，不得挤占同步导入。初始值待 M6「10GB CSV RSS 不线性增长」验收中实测调整。提前 flush 会增加小文件，需在 M6 观察。
 - `job_kind` / `WriteSource`：r3.15 用 `WriteOptions.source` 与 `BeginTxn.kind`。导入层以此承担 AR-1 的作业类型字段；Routine Load 与维护任务必须能被会计区分，以便计入 30% 或 15%。
 
@@ -802,7 +804,8 @@ axum handler
  6. TableHandle.writer(h.txn(), WriteOptions{ source=StreamLoad, memory_quota, deadline, ... }).await
       → TableWriter.write(batch)*（内存不够则 flush 后 await，S4）；累计 LoadBytes / 行数；超过 stream_load_max_bytes → Fail
  6a. 行处理结束（请求体读完，或中途失败，如 max_filter_ratio 超限）后、写终态批次之前：有过滤行则先写明细文件；
-      写成功则在随后的提交或 abort 批次的 ext 中记 error_log_ref（§8.5.4）
+      写入时限为 min(本次事务 deadline 剩余时间, 30 秒)；写成功则在随后的提交或 abort 批次的 ext 中记 error_log_ref；
+      写入失败或超时不影响导入结果（§8.5.4）
  7. 请求体结束 → finish()（可合并多个 writer，S11）→ 检查 max_filter_ratio
       → Committer.commit(table, pending, TxnManager.commit_extras(&h))（§4.3）
       → 新提交成功：coordinator 调用 TxnManager.on_committed(h, &CommittedVersion::from(&result))
@@ -817,7 +820,7 @@ axum handler
 
 - **调度组**：Stream Load 与 INSERT 走 `default`（用户同步等待）；Compaction、Manifest 合并、GC 走 `background`；Routine Load 默认 `background`。阶段 1 没有单独的异步批量作业 API（P-2）。
 - **准入【已定·架构师 2026-11-13 拍板 / 项目经理转达】（A-11）**：与查询共用准入控制器；导入另设并发上限 **`[server] max_concurrent_loads`**，**默认 16**（初始值，待压测）。该上限**只计入同步用户导入**（Stream Load、INSERT、以后同步 COPY）。`INSERT ... SELECT` / `INSERT ... FILES()` **同时占用一个查询名额和一个导入名额**；`INSERT ... VALUES` **只占导入名额**。Routine Load **不计入**该上限，走 `background` 调度组，另受 **`[server] max_concurrent_background_loads`**（**默认 4**，初始值待压测）限制。超出仍返回 `ResourceExhausted`，不排队（Stream Load：`Status = "Fail"`，`Message` 写明原因）。阶段 1 没有单独的异步批量作业 API，因此也不占 `max_concurrent_loads`。
-- **内存**：口径见 §4.5（已与存储 r3.15 对齐）。单次超过有效上限则提前 flush Segment，不做 spill；不得因 Routine Load 或维护占内存就把正在等待的同步导入变成 `ResourceExhausted`；只有这次同步导入自身就会使同步导入合计超过 30% 时，才对该同步导入返回 `ResourceExhausted`。提前刷出会增加小文件，需在 M6 观察。
+- **内存**：口径见 §4.5（已与存储 r3.15 对齐）。错误明细缓冲（#143）计入本次导入用量与 30% 合计，但本身不会触发 `ResourceExhausted`；下面的拒绝判定只看写缓冲（§8.5.3）。单次超过有效上限则提前 flush Segment，不做 spill；不得因 Routine Load 或维护占内存就把正在等待的同步导入变成 `ResourceExhausted`；只有这次同步导入自身就会使同步导入合计超过 30% 时，才对该同步导入返回 `ResourceExhausted`。提前刷出会增加小文件，需在 M6 观察。
 - **资源组预留**：阶段 3 资源组用 Classifier 按作业类型分配；现在用 `BeginTxn.kind` / `WriteOptions.source`（存储 r3.15）承担 AR-1 的 `job_kind` 职责（§4.5）。
 - 监听地址：默认 `listen_host = "127.0.0.1"`，`root` 空密码只允许本地；阶段 0 无 TLS（MVP §6.1），Basic 认证明文传输，部署文档需说明。
 
@@ -1033,7 +1036,7 @@ UTF-8 文本，`\n` 分行。下例中列之间是真实制表符；原文中的
 2	column count mismatch (3 != 2)	2,alice,extra
 5	conversion failed for column 'id'	abc\tBob
 9	NULL into NOT NULL column 'name'	9\t\\N
-12	malformed row (row exceeds byte limit)	xxxx...[truncated, retained 1024 bytes, original > 1 MiB]
+12	malformed row (row exceeds byte limit); retained 1024 of > 1 MiB bytes	xxxx...
 ```
 
 - 首行以 `# ` 开头，字段以制表符分隔：格式版本 `v1`、`txn_id`、`db_id`、`table_id`、`label`、`format`（`csv` 或 `json`）、`filtered`（过滤行总数）、`saved`（保存条数）。
@@ -1045,11 +1048,13 @@ UTF-8 文本，`\n` 分行。下例中列之间是真实制表符；原文中的
 - **原因**：与 `Message` 样本中的原因相同，但去掉末尾附带的原文预览。
 - **原文**：该行或记录在请求体中的原始字节，不含行分隔符。未超过 1 MiB 的记录按原样保存，单条最多 1 MiB；这与样本所用的 200 字节预览不同。
 - **超过 1 MiB 的记录**：只有 CSV 行与 NDJSON 行会作为过滤行出现（§7.1、§7.2.6）；单对象请求体或数组元素超过 1 MiB 是事务失败，不产生过滤行。这类行的明细：
-  - 原因写 `malformed row (row exceeds byte limit)`，与 `Message` 样本一致；解析器不统计超限行的总长度，所以原因中的长度写“> 1 MiB”，不写具体字节数。
-  - 原文列写解析器**实际保留的前缀**，最多取前 **1 KiB**（1,024 字节，常量），其后紧接截断标记 `[truncated, retained <写入的前缀字节数> bytes, original > 1 MiB]`。前缀按字节截取，可能截在多字节字符中间，截断处按下面的转义规则写成 `\xHH`。
-  - 实际保留的前缀：CSV 解析器在 `raw` 达到 1 MiB 后不再追加（`csv.rs`），保留前 1 MiB，明细取其中前 1 KiB；NDJSON 超过上限时只保留前 200 字节（`json.rs`），明细写这 200 字节；若没有保留任何字节，原文列只写截断标记，前缀字节数为 0。
+  - 原因写 `malformed row (row exceeds byte limit); retained <n> of > 1 MiB bytes`，其中 `<n>` 是原文列实际写入的前缀字节数。前半段与 `Message` 样本一致；解析器不统计超限行的总长度，所以总长度写“> 1 MiB”，不写具体字节数。
+  - 原文列**只写**解析器**实际保留的前缀**，最多取前 **1 KiB**（1,024 字节，常量），不追加任何标记。
+  - **是否截断以原因列为准**：原因列末尾带 `; retained <n> of > 1 MiB bytes` 的行，其原文列是被截断的前缀。原文本身即使以同样的文字结尾，也不会改变原因列，因此不会混淆。
+  - 前缀按字节截取，可能截在多字节字符中间，截断处按下面的转义规则写成 `\xHH`。
+  - 实际保留的前缀：CSV 解析器在 `raw` 达到 1 MiB 后不再追加（`csv.rs`），保留前 1 MiB，明细取其中前 1 KiB；NDJSON 超过上限时只保留前 200 字节（`json.rs`），明细写这 200 字节；若没有保留任何字节，原文列为空，原因列写 `; retained 0 of > 1 MiB bytes`。
   - 不为明细额外缓冲超限行的其余部分，不改变“不缓存其余部分”的流式要求。
-- **转义**（原因列、原文列与首行 label）：`\` → `\\`，制表符 → `\t`，换行 → `\n`，回车 → `\r`；其他小于 0x20 的字节、0x7F 以及非法 UTF-8 字节逐字节写成 `\xHH`（两位大写十六进制）。原因中可能含列名，列名可以含制表符或换行，因此原因列同样转义。每条明细恰好占一行、恰好三列。截断标记本身只含可打印 ASCII，不需要转义。
+- **转义**（原因列、原文列与首行 label）：`\` → `\\`，制表符 → `\t`，换行 → `\n`，回车 → `\r`；其他小于 0x20 的字节、0x7F 以及非法 UTF-8 字节逐字节写成 `\xHH`（两位大写十六进制）。原因中可能含列名，列名可以含制表符或换行，因此原因列同样转义。每条明细恰好占一行、恰好三列。
 - 原文只做转义，不做脱敏。§9.3 的“ErrorURL 一律脱敏”针对 FILES() 读 S3 的凭证，Stream Load 请求本身不带对象存储凭证。
 - 明细按原始行序排列。
 
@@ -1061,16 +1066,25 @@ UTF-8 文本，`\n` 分行。下例中列之间是真实制表符；原文中的
   - 响应 `Warnings` 追加这条文字，并按 U9 同时追加到 `Message` 末尾。
   - 明细文件末尾追加一行 `# truncated: saved=<已保存条数> filtered=<过滤行总数> limits=rows:1000,bytes:67108864; error log truncated: saved <已保存条数> of <过滤行总数> filtered rows`。
   - 截断不改变 `Status`。
-- **内存**：明细在导入期间驻留内存，最多 64 MiB。它计入本次导入的内存用量，与写缓冲一起对照本次导入的单次有效上限（§4.5：`min(请求头 load_mem_limit 或 storage.load_memory_quota, 进程内存 × storage.load_memory_limit)`），并计入用户导入合计 30%（`storage.load_memory_global_limit`）。明细缓冲不能靠提前 flush 释放；它使本次导入超过单次有效上限时，不因此让导入失败，也不丢弃已收集的明细，因为上限最多 64 MiB 且有条数上限。明细写完或导入结束后立即释放。
+- **内存**：明细缓冲指从某行被过滤起、到明细写入完成为止，为明细保留的内容：未超过 1 MiB 的过滤行保留整行原文，超过 1 MiB 的行保留其前缀（最多 1 KiB），加上编码所需的副本。合计最多 64 MiB，另受 1000 条与每个超限前缀 1 KiB 的限制。
+  - 现行代码在发出行时丢弃 `raw`，`CsvRow` 只保留 200 字节 `preview`（`csv.rs`，JSON 同样经 `preview_of`）。按 §8.5.2 保存整行原文，需要把过滤行的原文保留到明细写入，这部分就是明细缓冲的主体；`Message` 样本仍只用 200 字节预览。
+  - 明细缓冲计入本次导入的内存用量，与写缓冲一起对照本次导入的单次有效上限（§4.5：`min(请求头 load_mem_limit 或 storage.load_memory_quota, 进程内存 × storage.load_memory_limit)`），并计入用户导入合计 30%（`storage.load_memory_global_limit`），用于记账与准入余量。
+  - 明细缓冲**本身不会触发 `ResourceExhausted`**。§4.5 / §5.5 中“只有这次同步导入自身就会使同步导入合计超过 30% 时才返回 `ResourceExhausted`”的判定只针对写缓冲，明细缓冲不参与该判定；明细缓冲也不能靠提前 flush 释放。它使本次导入的用量超过单次有效上限或合计上限时，不因此让导入失败，也不丢弃已收集的明细。
+  - 明细写完或导入结束后立即释放。
 
 #### 8.5.4 何时保存与返回
 
 - 只记录计入 `NumberFilteredRows` 的行（§8.1 行级数据质量、JSON 记录级）。`strict_mode=false` 下写成 NULL 的转换失败不记录；跳过的头部行与 JSON 空行不记录。
 - **写入顺序：先写明细，再写终态批次。** 行处理结束（请求体读完，或中途失败，例如 `max_filter_ratio` 超限、超时、客户端断开、存储写入失败、JSON 整体语法错误）后，在写入使事务进入 VISIBLE 或 ABORTED 的终态批次之前，若本次已判定至少一条过滤行，执行导入的节点写 `<存储根>/load_error_log/<txn_id>.log`。这与现行实现一致：提交前 `commit_extras_with_ext` 编码 `ext`（`execute.rs`），abort 时 `abort_with_ext` 编码 `ext`，都在进入终态之前。
+- **写入时限（N1）**：明细写入受本次导入的事务 deadline 约束。deadline 为 begin 时刻加本次有效 `timeout`：`timeout` 默认 10 分钟，上限为 `min(http.stream_load_max_timeout, storage.txn_timeout)`，即 30 分钟（§3.5）；writer 的 `WriteOptions.deadline` 也取 begin 加本次 `timeout`。写入的时限为 **min(deadline 剩余时间，30 秒)**。
+  - 30 秒是固定常量，不新增配置项。它足以写出最多 64 MiB 的对象，同时把对象存储变慢或挂起时拖住响应、占用 `max_concurrent_loads` 名额的时间限制在 30 秒内。
+  - 终态批次（提交或 abort）本身不受这 30 秒限制，按既有规则执行；写明细最多用到 deadline，因此不会因为写明细而使事务越过 deadline。若写入用尽了剩余时间，随后的终态批次按既有的 deadline 规则处理，与没有明细时相同。
+  - 写入超过时限即取消，按明细写入失败处理：`error_log_ref` 为空串，响应省略 `ErrorURL`，`Warnings` 追加 `error log not saved: timeout`，并按 U9 同时追加到 `Message` 末尾；导入结果和 `Status` 不变。超时后写入仍可能在对象存储上完成，留下的文件按下面“终态批次失败或结果不明”一条处理。
+  - 行处理结束时 deadline 已经过去（例如本次导入本来就因超时失败）：不写明细，导入按既有超时规则失败，该规则优先。`error_log_ref` 为空串，响应省略 `ErrorURL`，不追加 `error log not saved` 警告。
   - 明细写入成功：随后的终态批次在 `ext` 中记 `error_log_ref` = txn_id 的十进制字符串；响应带 `ErrorURL`。
   - 明细写入失败：`error_log_ref` 为空串；响应省略 `ErrorURL`，`Warnings` 追加 `error log not saved: <原因>`，并按 U9 同时追加到 `Message` 末尾。导入结果和 `Status` 不变。
   - 终态之后不再写明细，也不再修改 `ext`（§4.6.3“终态记录不可再变”）。
-- **终态批次失败或结果不明**：包括提交冲突后 abort（如 `LabelTaken`）、abort 批次失败、提交结果不明。此时明细文件可能已经写好，而事务记录中没有 ref，或者事务最终状态与预期不同。这类文件不单独删除，由保留期清理按文件自身的写入时刻删除；在保留期内，下载仍按 §8.5.6 的规则返回它。文件由 txn_id 唯一确定，内容只属于这一次导入，不会与其他导入混淆。提交冲突后 abort 的导入同样保留明细。
+- **终态批次失败或结果不明**：包括提交冲突后 abort（如 `LabelTaken`）、abort 批次失败、提交结果不明，以及写明细之后、终态批次之前进程崩溃。崩溃时事务停在 PREPARE，客户端收不到响应；重启后由启动恢复 `TxnManager::recover_on_startup()` 把所有 PREPARE 事务置为 ABORTED（§3.6），未重启而超过 deadline 的 PREPARE 由 `reap_expired` 置为 ABORTED（§3.5）。此时明细文件可能已经写好，而事务记录中没有 ref，或者事务最终状态与预期不同。这类文件不单独删除，由保留期清理按文件自身的写入时刻删除；在保留期内，下载仍按 §8.5.6 的规则返回它。文件由 txn_id 唯一确定，内容只属于这一次导入，不会与其他导入混淆。提交冲突后 abort 的导入同样保留明细。
 - **返回 `ErrorURL` 的条件**：明细写入成功，不论最终 `Status` 是 `Success` 还是 `Fail`。包括成功且有过滤行（`max_filter_ratio` 放宽后）、因 `max_filter_ratio` 超限提前失败，以及已有过滤行之后因其他原因失败。事务失败或中止不删除明细。
 - **不返回**的情况：没有过滤行；事务尚未开始的失败（库表不存在、header 非法、`Label Already Exists`、并发超限等）；明细写入失败。`Label Already Exists` 响应中的 `TxnId` 属于先前的导入，本次不返回 `ErrorURL`。
 - `error_log_ref` 只作记录，下载不读它（§8.5.6）。
@@ -1345,7 +1359,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | 规模 | 10GB CSV 与 10GB 外层数组 JSON：RSS 不随文件线性增长；全部导入内存不超过配置比例；TPC-H 派生 SF10 经 Stream Load 与 FILES() 导入后行数一致（数据由 `tpchgen` 运行时生成，不入库，MVP §8） | 每日 / 每周 |
 | 超时与断连 | `timeout` 到期、超过上限被截断、客户端中途断开、`Expect: 100-continue` 下认证失败不读请求体；启动时宽限期检查（超时上限 ≥ `orphan_grace_period` 时拒绝启动） | 每个 PR |
 | 资源 | `max_files_per_table` 在 writer 预检 / 写入中 / 提交终检三次触发时的响应（S7）；`max_concurrent_loads` / `max_concurrent_background_loads` 超限直接返回 `ResourceExhausted`（A-11）；超过单次内存上限提前 flush；不得因维护 / Routine Load 占用而把同步导入打成 `ResourceExhausted`；只有这次同步导入自身会使同步导入合计超过 30% 才对该导入返回 `ResourceExhausted`（§4.5）；TRUNCATE 后提交返回 `Conflict` 且不 rebase（S10） | 每个 PR |
-| ErrorURL | 只保存前 1000 条且文件不超过 64 MiB，截断标记与 `Warnings`；成功与失败（含 `max_filter_ratio` 超限等中途失败）有过滤行时返回相对路径 `ErrorURL`，无过滤行与 `Label Already Exists` 不返回；明细在终态批次之前写入，写成功时终态 `ext` 的 `error_log_ref` 为 txn_id，写入失败时 ref 为空、省略 `ErrorURL` 并在 `Warnings` 与 `Message` 给出 `error log not saved`；提交冲突后 abort、终态批次失败或写明细后终态前崩溃时，已写出的文件在保留期内仍可下载，之后由清理删除；明细格式：原因列与原文列中的制表符、换行转义，CSV 行号含 `skip_header` 行、引号内换行不另计；超过 1 MiB 的 CSV 行与 NDJSON 行的原文列只含实际保留前缀的前 1 KiB 与截断标记；下载需 Basic 认证（401）、参数非法 400、无明细或到期 404，成功响应带 `nosniff` 且流式返回；不同库同名 label 互不影响；保留期到期后由按表 GC 循环删除；重启后仍可下载（`local` / `s3` 后端）；`s3` 后端下由另一节点下载 | 每个 PR |
+| ErrorURL | 只保存前 1000 条且文件不超过 64 MiB，明细文件末尾的截断说明与 `Warnings`；成功与失败（含 `max_filter_ratio` 超限等中途失败）有过滤行时返回相对路径 `ErrorURL`，无过滤行与 `Label Already Exists` 不返回；明细在终态批次之前写入，写成功时终态 `ext` 的 `error_log_ref` 为 txn_id，写入失败时 ref 为空、省略 `ErrorURL` 并在 `Warnings` 与 `Message` 给出 `error log not saved`；明细写入超过 min(deadline 剩余时间, 30 秒) 时导入照常成功（或保持原有失败结果），不带 `ErrorURL`，`Warnings` 含 `error log not saved: timeout`；行处理结束时 deadline 已过时按既有超时规则失败，不写明细、不带 `ErrorURL`；提交冲突后 abort、终态批次失败或写明细后终态前崩溃时，已写出的文件在保留期内仍可下载，之后由清理删除；明细格式：原因列与原文列中的制表符、换行转义，CSV 行号含 `skip_header` 行、引号内换行不另计；超过 1 MiB 的 CSV 行与 NDJSON 行的原文列只含实际保留前缀的前 1 KiB，是否截断以原因列末尾的 `; retained <n> of > 1 MiB bytes` 为准；明细缓冲计入用量但不触发 `ResourceExhausted`；下载需 Basic 认证（401）、参数非法 400、无明细或到期 404，成功响应带 `nosniff` 且流式返回；不同库同名 label 互不影响；保留期到期后由按表 GC 循环删除；重启后仍可下载（`local` / `s3` 后端）；`s3` 后端下由另一节点下载 | 每个 PR |
 | 2PC 预留 | `two_phase_commit: true` 与 `/api/transaction/*` 返回 `Unsupported` | 每个 PR |
 | 阶段 1 | 对象存储批量导入（§9.5）、2PC（§5.6）、Routine Load（§11.7） | 阶段 1 |
 | 阶段 2 | COPY INTO（§10.5） | 阶段 2 |
@@ -1369,7 +1383,8 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | U1、U2、U3、U7、U9 | 自动 label 为 `ferrolap_` + UUIDv7；未知 header 忽略并警告；过滤率中途超限提前失败；`INSERT ... WITH LABEL` 阶段 1 再加；警告用 `Message` 追加并加 `Warnings` | 项目经理 2026-11-13 决定 |
 | #111（来自 #18 第 7 项） | 提交期 `LabelTaken` 的响应省略 `ExistingJobStatus`（不填 `"UNKNOWN"`，不重读事务）；begin 路径按 `existing_state` 填写；HTTP `Label Already Exists`，MySQL 1105 / HY000，不用 1062 | 架构师裁定；实现 #128（#128 只实现事务层，HTTP 映射随 M6 实现） |
 | #144（Stream Load `format=json`） | 七项行为见 §7.2 与 §5.2：值映射用同一文本再走共用 cast、数字保留原字面量；坏行 / 非对象行过滤，整体语法错误使事务失败，空行跳过；缺键 NULL、多余键忽略、折叠撞车过滤；`columns` 为列名子集；两个开关同为 true 在解析 header 时拒绝；空体 0 行成功；单条记录 1 MiB、数组必须流式；JSON 解码用 serde_json（`raw_value`），不使用 arrow-json。对象 / 数组写入 JSON 列的深度上限 N = 127，超过或共用解析器失败一律过滤；对象 / 数组写入任一列失败一律过滤，不受 `strict_mode` 影响。专用 header 互斥见 §5.2 | 架构师裁定；记录 `docs/design/decisions/2026-12-07-stream-load-json.md` |
-| #143（Stream Load ErrorURL） | 明细存对象存储 `load_error_log/<txn_id>.log`；格式为行号、原因、原文三列，超 1 MiB 的行只写保留前缀与截断标记；先写明细再写终态批次，`error_log_ref` 记录写入结果，下载按文件存在且未到期判断；保留 3 天，由按表 GC 循环清理，到期 404；`GET /api/_load_error_log?file=<txn_id>`，相对路径，Basic 认证，流式返回；前 1000 条且不超过 64 MiB，明细计入导入内存；有过滤行即返回，失败或中止也保留；单机与存算分离同一实现。见 §8.5 | 架构师裁定，#143 |
+| #143（Stream Load ErrorURL） | 明细存对象存储 `load_error_log/<txn_id>.log`；格式为行号、原因、原文三列，超 1 MiB 的行原文列只写保留前缀，截断信息写在原因列末尾；明细写入时限为 min(deadline 剩余时间, 30 秒)，超时按写入失败处理；先写明细再写终态批次，`error_log_ref` 记录写入结果，下载按文件存在且未到期判断；保留 3 天，由按表 GC 循环清理，到期 404；`GET /api/_load_error_log?file=<txn_id>`，相对路径，Basic 认证，流式返回；前 1000 条且不超过 64 MiB，明细计入导入内存；有过滤行即返回，失败或中止也保留；单机与存算分离同一实现。见 §8.5 | 架构师裁定，#143 |
+| #143 留给实现 PR 的边角情形 | 提交冲突后 `classify_conflict` 判定 `AlreadyVisible` 的重放路径，其响应是否带 `ErrorURL`；流式下载过程中超时或客户端中途断开时的处理。二者留给实现 PR 决定并补测试 | 架构师，#154 第二轮评审 |
 | A-11 | `max_concurrent_loads` 在 `[server]`，默认 16；只计同步用户导入；`INSERT ... SELECT` / `FILES()` 同时占查询与导入名额，`VALUES` 只占导入；Routine Load 不计入，另受 `max_concurrent_background_loads`（默认 4）限制；超限 `ResourceExhausted`、不排队 | **架构师 2026-11-13 拍板 / 项目经理转达** |
 | A3、A5、A6、A7、S1 形式 | 调度/准入、表达式、凭证、多表、`CommitExtras` | 架构师 2026-11-13 意见；S1 形式已由存储与架构师确认 |
 | S1–S12（除下述已改定者） | 见 §4.4；存储接口以 **r3.15** 为准 | 存储 r3 起逐次修订，现行 r3.15 |
