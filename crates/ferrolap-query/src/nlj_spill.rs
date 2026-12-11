@@ -37,17 +37,22 @@ use futures::StreamExt;
 /// 上游 55.3.0 构建侧预约名的公共前缀。`NestedLoopJoinLoad[` 是分区预约。
 const NLJ_CONSUMER_PREFIX: &str = "NestedLoopJoin";
 
+/// 内存超限时用户看到的统一消息。嵌套循环守卫和查询错误映射（`query_error`）共用，
+/// 不带上游的预约名、字节数或算子名。对应 MySQL 错误码 1105 / HY000 不变。
 const EXHAUSTED_MESSAGE: &str = "query memory limit exceeded";
+
+/// 统一的查询内存超限错误。上游 `ResourcesExhausted` 的原文含内部预约名和
+/// 字节数，对用户没有可操作的信息，统一成这一条。
+pub(super) fn memory_limit_error() -> Error {
+    Error::new(ErrorKind::ResourceExhausted, EXHAUSTED_MESSAGE)
+}
 
 fn masks_nlj_consumer(name: &str) -> bool {
     name.starts_with(NLJ_CONSUMER_PREFIX)
 }
 
 fn query_memory_exhausted() -> DataFusionError {
-    DataFusionError::External(Box::new(Error::new(
-        ErrorKind::ResourceExhausted,
-        EXHAUSTED_MESSAGE,
-    )))
+    DataFusionError::External(Box::new(memory_limit_error()))
 }
 
 fn mask_resources_exhausted(error: DataFusionError) -> DataFusionError {
