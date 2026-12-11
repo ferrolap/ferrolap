@@ -1,7 +1,7 @@
 # Ferrolap 数据导入模块详细设计
 
-> **状态**：草案 r6.6（Draft），供项目经理、架构师、存储引擎工程师、元数据工程师评审
-> **日期**：2026-11-13（Asia/Shanghai，UTC+8）；r6.6 于 2026-12-07 修订
+> **状态**：草案 r6.7（Draft），供项目经理、架构师、存储引擎工程师、元数据工程师评审
+> **日期**：2026-11-13（Asia/Shanghai，UTC+8）；r6.6 于 2026-12-07 修订；r6.7 于 2026-12-11 修订
 > **作者角色**：数据接入工程师
 > **许可证**：Apache-2.0
 
@@ -22,6 +22,7 @@
 | **r6.4** | **2026-11-20 19:32** | 按架构师决定：§3、§4、§5.6 同步 label 重复错误、`TxnInfo` 事务查询接口及阶段 1 `prepare` 调用。 |
 | **r6.5** | **2026-12-04 18:10** | 按议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)（架构师已裁定；来源 [#18](https://github.com/ferrolap/ferrolap/issues/18) 第 7 项）回写提交期 `LabelTaken` 的响应形态，实现见 [#128](https://github.com/ferrolap/ferrolap/pull/128)（`556dbf9`；#128 只实现事务层，HTTP 映射随 M6 实现）：§3.3、§4.6.1、§5.3 写明提交期不重读事务、响应省略 `ExistingJobStatus`；begin 路径继续按 `existing_state` 填写；错误码 1105 / HY000，不用 1062；§16.5 把该项移入已定。无其他语义变更。 |
 | **r6.6** | **2026-12-07 10:40** | 按议题 [#144](https://github.com/ferrolap/ferrolap/issues/144)（架构师已裁定，记录见 `docs/design/decisions/2026-12-07-stream-load-json.md`）回写 Stream Load `format=json` 的七项用户可见行为：① §7.2 重写：值映射（标量取与 CSV 相同的文本再走共用 cast，数字保留原字面量，对象 / 数组压缩成 JSON 文本，JSON `null` 为 SQL NULL）；JSON 解码改用 serde_json（需在 `ferrolap-load` 打开 `raw_value`，不开 `arbitrary_precision`），不使用 arrow-json、不新增其直接依赖。② §8.1 / §8.2 增加 JSON 的行级与整体语法两类错误；NDJSON 坏行、非对象行、超长行与数组中的非对象元素计入过滤行，单对象或外层数组的语法错误使事务失败，空行跳过且不计数。③ 缺键为 NULL、多余键忽略、大小写折叠后撞车的键过滤该行。④ `columns` 在 JSON 下为列名子集，含 `=` 返回 `Unsupported`（§5.2）。⑤ `strip_outer_array` 与 `read_json_by_line` 同为 true 在解析 header 时拒绝，不占 label。⑥ 空请求体与只含空白的请求体在三种模式下都是 0 行成功提交。⑦ 单条记录上限沿用 1 MiB，外层数组必须流式拆分元素。另：§5.7 的“JSON 原生类型”表述改为统一读成 Utf8 源列；§7.1 补单行上限说明；§7.4 的 JSON 行；§2 架构图与对照表改解码依赖；§15 补测试项（含深嵌套记录）；§16.1 登记 #144。CSV/JSON 专用 header 互斥为【已定·架构师，#144】（§5.2）；对现行行为的唯一改变是：`format=csv`（含省略 `format`）时，`strip_outer_array` 或 `read_json_by_line` 为 true 改为在解析 header 时拒绝（为 false 仍按未知 header 忽略并写入 Warnings）。对象 / 数组写入 JSON 列的深度上限 N = 127（§7.2.2）；对象 / 数组写入任一列失败一律过滤（§8.2）。 |
+| **r6.7** | **2026-12-11** | 按议题 [#143](https://github.com/ferrolap/ferrolap/issues/143)（架构师已裁定，记录见 `docs/design/decisions/2026-12-11-stream-load-errorurl.md`）回写 Stream Load ErrorURL：① §8.5 重写：明细写入表存储所用的同一个对象存储 `<存储根>/load_error_log/<txn_id>.log`，不再写 `<data_dir>/load_error_log/<txn_id>.log`；规定文件格式（首行注释头，每条过滤行一行，行号、原因、原文三列以制表符分隔，原文转义且不截断）；保留 3 天，到期下载返回 404，独立后台任务启动后先跑一轮、之后每小时清理，不并入存储 GC；`GET /api/_load_error_log?file=<txn_id>`，`ErrorURL` 为相对路径，认证同 Stream Load 的 HTTP Basic；上限为前 1000 条且文件不超过 64 MiB，截断在文件末尾标记并写入 `Warnings`；已开始事务且有过滤行时返回 `ErrorURL`，不论成功或失败，事务失败或中止不删除明细；单机与存算分离同一套实现。② §4.6.3 的 `error_log_ref` 改为 txn_id 十进制字符串。③ §5.3 的 `ErrorURL` 说明与示例改为相对路径。④ §5.4 第 8 步补写入时机。⑤ §8.4 补 `ErrorURL` 提示。⑥ §15 扩充 ErrorURL 测试项。⑦ §16.1 登记 #143。最小版“只保存前 N 条”的已定结论不变。上限、保留期与清理周期均为常量，不新增配置项；`conf/ferrolap.toml` 中未被解析的 `http.load_error_log_max_size`、`http.load_error_log_retention` 不读取。 |
 
 ---
 
@@ -686,7 +687,7 @@ LoadTxnExt（UTF-8 紧凑 JSON 对象；先序列化成这段 JSON，再作为 `
    7  number_total_rows, number_loaded_rows, number_filtered_rows,
       number_unselected_rows, load_bytes
    8  error_summary                // 前 N 条错误样本的截断文本（合计 ≤ 4 KiB）
-   9  error_log_ref                // ErrorURL 对应的本地文件 id；无写空串
+   9  error_log_ref                // 保存了错误行明细时为 txn_id 的十进制字符串（§8.5）；无写空串
   10  warnings[]                   // 如 timeout 被截断；可为空数组
 ```
 
@@ -756,7 +757,7 @@ begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`，HTTP `Label Alr
 
 提交期的 `TxnConflict::LabelTaken` 不携带状态，**【已定·架构师裁定，议题 #111】**：响应的 `Status` 为 `Label Already Exists`，**省略** `ExistingJobStatus` 字段；不填 `"UNKNOWN"`，也不为补这个字段而重读事务（§4.6.1）。因此 `ExistingJobStatus` 只在 begin 路径的 `Label Already Exists` 响应中出现，客户端不能假定该字段必有。该响应经 MySQL 协议为 1105 / HY000，不使用 1062。
 
-【建议】补充字段：`NumberUnselectedRows`（MVP 恒为 0）、`BeginTxnTimeMs`、`ReadDataTimeMs`、`WriteDataTimeMs`、`CommitAndPublishTimeMs`、`ErrorURL`（有错误行时，§8.5）、`TwoPhaseCommit`（MVP 恒为 `"false"`）。
+【建议】补充字段：`NumberUnselectedRows`（MVP 恒为 0）、`BeginTxnTimeMs`、`ReadDataTimeMs`、`WriteDataTimeMs`、`CommitAndPublishTimeMs`、`ErrorURL`（已开始事务且有过滤行时，相对路径，§8.5）、`TwoPhaseCommit`（MVP 恒为 `"false"`）。
 
 **警告（PM-4；U9【已定·项目经理 2026-11-13 决定】）**：不改变 `Status`（仍为 `Success`），在 `Message` 末尾追加警告文字，同时增加 Ferrolap 扩展字段 `Warnings`（字符串数组）。例：`"timeout 7200s exceeds stream_load_max_timeout 1800s, clamped to 1800s"`。
 
@@ -779,7 +780,7 @@ begin 阶段的 `AlreadyExists(Label)` 已带 `existing_state`，HTTP `Label Alr
   "ReadDataTimeMs": 325,
   "WriteDataTimeMs": 1933,
   "CommitAndPublishTimeMs": 6,
-  "ErrorURL": "http://127.0.0.1:8030/api/_load_error_log?file=1003"
+  "ErrorURL": "/api/_load_error_log?file=1003"
 }
 ```
 
@@ -805,7 +806,8 @@ axum handler
       → txn/label 条件失败：先调用 TxnManager.classify_conflict(&h, &key, actual.as_ref())
            AlreadyVisible → 重放成功
            Aborted / LabelTaken / Unclassified → TxnManager.abort(h, reason).await，按 §4.6.1 映射响应
- 8. 构造响应 JSON（新提交使用 CommitResult.commit_time 等；含警告）；更新指标；写导入历史（§14.2）；保存前 N 条错误行（§8.5）
+ 8. 构造响应 JSON（新提交使用 CommitResult.commit_time 等；含警告）；更新指标；写导入历史（§14.2）
+      导入进入终态（提交成功或 abort 完成）之后、返回响应之前，保存前 N 条错误行明细（§8.5）
 取得 h 后，写入、校验或提交的其他失败 → TxnManager.abort(h, reason).await，返回 Fail（S8）
 ```
 
@@ -1007,14 +1009,79 @@ Ferrolap 对应规则（strict_mode 作用于 Stream Load；阶段 1 的批量�
 
 ### 8.4 Message 内容
 
-`Fail` 时 `Message` 给出：原因分类、前 10 条【建议】错误样本（行号、字段、原因、截断后的原文）、ErrorURL 提示；有警告时追加警告（§5.3）。
+`Fail` 时 `Message` 给出：原因分类、前 10 条【建议】错误样本（行号、字段、原因、截断后的原文）；响应带 `ErrorURL` 时，`Message` 不另加提示文字；有警告时追加警告（§5.3）。
 
-### 8.5 错误日志 ErrorURL（【已定·项目经理 2026-11-13 决定】最小版：返回前 N 条错误行）
+### 8.5 错误日志 ErrorURL（【已定·项目经理 2026-11-13 决定】最小版：返回前 N 条错误行；细节【已定·架构师，#143】）
 
-- 每个导入最多保存**前 N 条**错误行（N 可配置，【建议】默认 1000，配置名如 `http.load_error_log_max_rows`），超出部分只计数不保存。
-- 存放【建议】：`<data_dir>/load_error_log/<txn_id>.log`（本地文件，不进对象存储、不受快照 GC 管理），按保留时间清理（【建议】与 label 一样 3 天）。
-- `GET /api/_load_error_log?file=<txn_id>`，需认证，只允许该导入所在库的有权限用户读取【建议】。返回纯文本，每行：行号、原因、原始文本（截断）。
-- 有错误行时响应返回 `ErrorURL`；没有则不返回。全量错误日志、分页、对象存储存放不在 MVP。
+最小版：每个导入只保存前 N 条错误行，超出部分只计数不保存。以下细节按议题 #143 裁定，记录见 `docs/design/decisions/2026-12-11-stream-load-errorurl.md`。
+
+#### 8.5.1 存放位置与写入节点
+
+- 路径：`<存储根>/load_error_log/<txn_id>.log`。存储根即存储设计 §5.1 的 `<storage root>`：`local` 后端为 `<data_dir>/storage`，`s3` 后端为 `s3://bucket/prefix`，`memory` 后端为进程内存。txn_id 用十进制，不补零。
+- 由执行这次导入的节点写入，create-only，一次写成，之后不修改。
+- 不写 `<data_dir>/load_error_log/`（原【建议】）：阶段 1 计算节点无持久状态，其他节点读不到本地目录。写入表存储所用的对象存储后，单机与存算分离共用一套实现；`local` 后端下文件实际位于 `<data_dir>/storage/load_error_log/`。
+- 不放表前缀 `db_<db_id>/tbl_<table_id>/` 下：按表 GC 把表前缀下不在 `snapshot/`、`manifest/` 的对象当作数据文件；DROP TABLE 后整个前缀被删除，明细会早于保留 3 天的事务记录消失。无主前缀 GC 只进入 `db_<数字>` 顶层前缀，不会访问 `load_error_log/`。
+
+#### 8.5.2 文件格式
+
+UTF-8 文本，`\n` 分行。
+
+```text
+# ferrolap-load-error-log v1	txn_id=1003	db_id=1	table_id=7	label=orders_20261113_001	format=csv	filtered=3	saved=3
+2	column count mismatch (3 != 2)	2,alice,extra
+5	conversion failed for column 'id'	abc	Bob
+9	NULL into NOT NULL column 'name'	9	\\N
+```
+
+- 首行以 `# ` 开头，字段以制表符分隔：格式版本 `v1`、`txn_id`、`db_id`、`table_id`、`label`、`format`（`csv` 或 `json`）、`filtered`（过滤行总数）、`saved`（保存条数）。
+- 明细行：`<行号>\t<原因>\t<原文>`。行号与 `Message` 样本相同（CSV 与 NDJSON 为从 1 开始的物理行号，JSON 数组为从 1 开始的元素序号）。原因与样本相同，但去掉末尾附带的原文预览。原文是该行或记录在请求体中的原始字节，不含行分隔符，不截断（单条记录上限 1 MiB）；这与样本所用的 200 字节预览不同。
+- 转义（原文列与首行 label）：`\` → `\\`，制表符 → `\t`，换行 → `\n`，回车 → `\r`；其他小于 0x20 的字节、0x7F 以及非法 UTF-8 字节逐字节写成 `\xHH`（两位大写十六进制）。每条明细恰好占一行。
+- 明细按原始行序排列。
+
+#### 8.5.3 单次上限与截断
+
+- 每次导入最多保存前 **1000** 条过滤行，且明细文件（含首行与截断标记）编码后不超过 **64 MiB**，先到者为准。两者都是常量。原【建议】的可配置 N 与 `http.load_error_log_max_rows` 不采用。
+- 达到上限后不再保存后续过滤行，仍照常计数。加入下一条会使文件超过 64 MiB 时不保存这一条，也不保存半条。过滤率提前失败时，明细只包含失败判定之前（含判定的那一条）的过滤行。
+- 截断时文件末尾追加一行 `# truncated: saved=<已保存条数> filtered=<过滤行总数> limits=rows:1000,bytes:67108864`；响应 `Warnings` 追加 `error log truncated: saved <已保存条数> of <过滤行总数> filtered rows`，并按 U9 追加到 `Message`。截断不改变 `Status`。
+
+#### 8.5.4 何时保存与返回
+
+- 只记录计入 `NumberFilteredRows` 的行（§8.1 行级数据质量、JSON 记录级）。`strict_mode=false` 下写成 NULL 的转换失败不记录；跳过的头部行与 JSON 空行不记录。
+- 已开始事务且判定了至少一条过滤行时，响应返回 `ErrorURL`，不论 `Status` 是 `Success` 还是 `Fail`，包括 `max_filter_ratio` 超限提前失败，以及已有过滤行之后因超时、客户端断开、存储写入失败、JSON 整体语法错误、提交冲突等失败。事务失败或中止不删除明细。
+- 没有过滤行、事务尚未开始的失败、`Label Already Exists` 都不返回 `ErrorURL`，也不写文件。
+- 写入时机：导入进入终态之后、返回响应之前。写入失败不影响导入结果和 `Status`：省略 `ErrorURL`，`Warnings` 追加 `error log not saved: <原因>`。
+- `error_log_ref`：保存了明细时写 txn_id 的十进制字符串，否则为空串（§4.6.3）。
+
+#### 8.5.5 保留与清理
+
+- 保留 **3 天**（常量），从明细文件写入时刻算起，与 label 保留期一致。
+- 到期后下载返回 404，即使文件尚未删除；按对象 `last_modified` 判断。
+- 独立后台任务：启动后先执行一轮，之后每 **1 小时**一轮，列举 `load_error_log/`，删除到期文件，并删除遗留 `#<n>` 暂存文件中年龄超过 `storage.orphan_grace_period` 的部分。不并入存储 GC（三类存储 GC 每天一轮）。多节点重复删除是幂等的。
+- DROP TABLE / DROP DATABASE 不提前删除明细。
+
+#### 8.5.6 URL 与鉴权
+
+- `GET /api/_load_error_log?file=<txn_id>`。`file` 为 txn_id：全局唯一、永不复用。不用 label：label 只在库内唯一，不同库可同名，ABORTED 后立即可复用。不用随机令牌。
+- 响应中的 `ErrorURL` 为相对路径 `/api/_load_error_log?file=<txn_id>`，不带主机和端口：服务端不知道客户端应使用的对外地址，按请求 `Host` 头拼接会把客户端可控的值写进响应。
+- 认证与 Stream Load 相同，HTTP Basic；URL 中不放令牌。
+
+| 情况 | HTTP 状态 |
+| --- | --- |
+| 缺少或错误的 Basic 凭证 | 401 |
+| `file` 缺失、不是十进制 `u64`，或有多余查询参数 | 400 |
+| txn_id 不存在、不是 Stream Load 事务、该次导入没有明细、文件不存在，或明细已到期 | 404 |
+| 对象存储读取失败 | 500 |
+| 成功 | 200，`Content-Type: text/plain; charset=utf-8`，`Content-Disposition: attachment; filename="load_error_log_<txn_id>.log"` |
+
+- 服务端按 `TxnManager::get(txn_id)` 核对 `kind = StreamLoad`，再按 txn_id 拼路径。
+- 当前没有权限模型，任意已认证用户可下载。原【建议】“只允许该导入所在库的有权限用户读取”等权限模型落地后再实现。
+- 下载不占 `server.max_concurrent_loads` 名额。
+
+#### 8.5.7 单机与存算分离
+
+- 阶段 0（单机）：同一进程写入并提供下载。`memory` 后端的明细随进程退出丢失。
+- 阶段 1（存算分离）：执行导入的节点写入共享对象存储；下载请求到达任何一个对外提供 HTTP 的节点时，该节点读事务记录、从共享对象存储读取并直接返回，不转发、不重定向。
+- 全量错误日志与分页仍不在 MVP。
 
 ---
 
@@ -1251,7 +1318,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | 规模 | 10GB CSV 与 10GB 外层数组 JSON：RSS 不随文件线性增长；全部导入内存不超过配置比例；TPC-H 派生 SF10 经 Stream Load 与 FILES() 导入后行数一致（数据由 `tpchgen` 运行时生成，不入库，MVP §8） | 每日 / 每周 |
 | 超时与断连 | `timeout` 到期、超过上限被截断、客户端中途断开、`Expect: 100-continue` 下认证失败不读请求体；启动时宽限期检查（超时上限 ≥ `orphan_grace_period` 时拒绝启动） | 每个 PR |
 | 资源 | `max_files_per_table` 在 writer 预检 / 写入中 / 提交终检三次触发时的响应（S7）；`max_concurrent_loads` / `max_concurrent_background_loads` 超限直接返回 `ResourceExhausted`（A-11）；超过单次内存上限提前 flush；不得因维护 / Routine Load 占用而把同步导入打成 `ResourceExhausted`；只有这次同步导入自身会使同步导入合计超过 30% 才对该导入返回 `ResourceExhausted`（§4.5）；TRUNCATE 后提交返回 `Conflict` 且不 rebase（S10） | 每个 PR |
-| ErrorURL | 只保存前 N 条；需认证；保留期到期删除 | 每个 PR |
+| ErrorURL | 只保存前 1000 条且文件不超过 64 MiB，截断标记与 `Warnings`；成功与失败（含 `max_filter_ratio` 超限）有过滤行时返回相对路径 `ErrorURL`，无过滤行与 `Label Already Exists` 不返回；明细格式、转义与行号；下载需 Basic 认证（401）、参数非法 400、无明细或到期 404；不同库同名 label 互不影响；明细写入失败不影响导入结果；保留期到期删除；重启后仍可下载（`local` / `s3` 后端）；`s3` 后端下由另一节点下载 | 每个 PR |
 | 2PC 预留 | `two_phase_commit: true` 与 `/api/transaction/*` 返回 `Unsupported` | 每个 PR |
 | 阶段 1 | 对象存储批量导入（§9.5）、2PC（§5.6）、Routine Load（§11.7） | 阶段 1 |
 | 阶段 2 | COPY INTO（§10.5） | 阶段 2 |
@@ -1275,6 +1342,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | U1、U2、U3、U7、U9 | 自动 label 为 `ferrolap_` + UUIDv7；未知 header 忽略并警告；过滤率中途超限提前失败；`INSERT ... WITH LABEL` 阶段 1 再加；警告用 `Message` 追加并加 `Warnings` | 项目经理 2026-11-13 决定 |
 | #111（来自 #18 第 7 项） | 提交期 `LabelTaken` 的响应省略 `ExistingJobStatus`（不填 `"UNKNOWN"`，不重读事务）；begin 路径按 `existing_state` 填写；HTTP `Label Already Exists`，MySQL 1105 / HY000，不用 1062 | 架构师裁定；实现 #128（#128 只实现事务层，HTTP 映射随 M6 实现） |
 | #144（Stream Load `format=json`） | 七项行为见 §7.2 与 §5.2：值映射用同一文本再走共用 cast、数字保留原字面量；坏行 / 非对象行过滤，整体语法错误使事务失败，空行跳过；缺键 NULL、多余键忽略、折叠撞车过滤；`columns` 为列名子集；两个开关同为 true 在解析 header 时拒绝；空体 0 行成功；单条记录 1 MiB、数组必须流式；JSON 解码用 serde_json（`raw_value`），不使用 arrow-json。对象 / 数组写入 JSON 列的深度上限 N = 127，超过或共用解析器失败一律过滤；对象 / 数组写入任一列失败一律过滤，不受 `strict_mode` 影响。专用 header 互斥见 §5.2 | 架构师裁定；记录 `docs/design/decisions/2026-12-07-stream-load-json.md` |
+| #143（Stream Load ErrorURL） | 明细存对象存储 `load_error_log/<txn_id>.log`；格式为行号、原因、原文三列；保留 3 天，每小时清理，到期 404；`GET /api/_load_error_log?file=<txn_id>`，相对路径，Basic 认证；前 1000 条且不超过 64 MiB；有过滤行即返回，失败或中止也保留；单机与存算分离同一实现。见 §8.5 | 架构师裁定，#143 |
 | A-11 | `max_concurrent_loads` 在 `[server]`，默认 16；只计同步用户导入；`INSERT ... SELECT` / `FILES()` 同时占查询与导入名额，`VALUES` 只占导入；Routine Load 不计入，另受 `max_concurrent_background_loads`（默认 4）限制；超限 `ResourceExhausted`、不排队 | **架构师 2026-11-13 拍板 / 项目经理转达** |
 | A3、A5、A6、A7、S1 形式 | 调度/准入、表达式、凭证、多表、`CommitExtras` | 架构师 2026-11-13 意见；S1 形式已由存储与架构师确认 |
 | S1–S12（除下述已改定者） | 见 §4.4；存储接口以 **r3.15** 为准 | 存储 r3 起逐次修订，现行 r3.15 |
