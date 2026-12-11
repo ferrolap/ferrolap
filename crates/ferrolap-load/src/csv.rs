@@ -42,6 +42,9 @@ pub struct CsvRow {
     pub preview: String,
     /// Set when the row cannot be split cleanly.
     pub malformed: Option<&'static str>,
+    /// Original row bytes, without the row delimiter. Over-long rows keep only
+    /// the prefix the error log is allowed to store.
+    pub raw: Vec<u8>,
 }
 
 /// CSV dialect used by the decoder.
@@ -179,6 +182,7 @@ impl CsvParser {
                         self.finish_field();
                         let len = self.dialect.delimiter.len();
                         self.consume_pat(len);
+                        self.strip_delimiter();
                         self.emit(&mut rows);
                     }
                     (_, Match::Yes) => {
@@ -206,6 +210,7 @@ impl CsvParser {
                     let len = self.dialect.delimiter.len();
                     self.consume_pat(len);
                     self.finish_field();
+                    self.strip_delimiter();
                     self.emit(&mut rows);
                 }
                 (_, Match::Yes) => {
@@ -298,6 +303,13 @@ impl CsvParser {
         true
     }
 
+    fn strip_delimiter(&mut self) {
+        let len = self.dialect.delimiter.len();
+        if self.raw.len() >= len {
+            self.raw.truncate(self.raw.len() - len);
+        }
+    }
+
     fn remember(&mut self, byte: u8, field: bool) {
         if self.raw.len() >= self.max_row_bytes {
             if self.broken.is_none() {
@@ -350,11 +362,13 @@ impl CsvParser {
             self.skip_left -= 1;
             return;
         }
+        let raw = crate::error_log::retained_raw(&raw, malformed);
         rows.push(CsvRow {
             line,
             fields,
             preview: preview_of(&raw),
             malformed,
+            raw,
         });
     }
 

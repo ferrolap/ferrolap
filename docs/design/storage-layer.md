@@ -990,7 +990,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **DROP TABLE（Issue #25，选项 2 已定）**：DDL 层读取并解码当前 `TableHead`，通过 storage-api 辅助函数（如 `prefix_from_snapshot_path`）从 `snapshot_path` 的 `<表前缀>/snapshot/<文件名>` 中取出对象实际所在的表前缀，再调用 `drop_table(db, table, storage_prefix: &str)`。表头不可读（含缺失或解码失败）、路径无法提取合法前缀或前缀校验失败时返回 `Internal`。DROP 禁止用 `PathLayout` 重算前缀。catalog 校验前缀非空且符合 §5.1 的表前缀形态，不解码表头，同批写入含 `storage_prefix` 的 `g/drop/{table_id}` 并按键删除 `c/tbn`、`c/tb`、`t/head`（元数据 §3.8）。
 - **DROP 回收**：GC 扫描 `g/drop/`，在 `snapshot_retention` 之后按记录的 `storage_prefix` 删除对象，全部删完后才删除对应的 `g/drop/{table_id}`。未清理完的项留待后续重试。
 - **指标**：接入 `/metrics`，完整契约见 §7.4。已暴露泄漏 `#`+数字暂存清理统计（进程级、无标签，不是 `Live(R)` 孤儿），以及当前表头运维 gauge `ferrolap_table_files` / `ferrolap_table_manifests`（口径为当前 `TableHead` 所指数 Snapshot 的 `TableSummary.num_files` / `num_manifests`，只在提交发布与 DROP 时维护，禁止在刮取时加载 Snapshot，不得冒充 `Live(R)`）。完整 S4 已按表导出 `ferrolap_gc_retained_snapshots`、`ferrolap_gc_live_*`、`ferrolap_gc_orphan_*`、`ferrolap_gc_last_success_timestamp_seconds`、`ferrolap_gc_delete_failures_total`（标签仅 `table_id`），不要与当前表头 gauge 或暂存 GC 系列合成一套。刮取时不得加载 Snapshot 来填这些系列。
-- **Stream Load 错误明细清理（#143）**：按表 GC 的后台循环在启动恢复返回后的首轮及此后每 24 小时一轮中，同时列举存储根下的 `load_error_log/`，删除 `last_modified` 距今已满 3 天的 `<txn_id>.log`（数据接入设计 §8.5.5）。这是设计要求，尚未实现。该目录不属于任何表前缀，不参与可达集合、DROP 前缀回收与无主前缀回收；到期与否在下载时另行判定。`load_error_log/` 下遗留的 `#<n>` 暂存文件仍由本节已有的 `#<n>` 清理处理。
+- **Stream Load 错误明细清理（#143）**：按表 GC 的后台循环在启动恢复返回后的首轮及此后每 24 小时一轮中，同时列举存储根下的 `load_error_log/`，删除 `last_modified` 距今已满 3 天的 `.log`（数据接入设计 §8.5.5）。该目录不属于任何表前缀，不参与可达集合、DROP 前缀回收与无主前缀回收；到期与否在下载时另行判定。`load_error_log/` 下遗留的 `#<n>` 暂存文件仍由本节已有的 `#<n>` 清理处理。
 
 ### 5.8 事务生命周期、超时与 GC 保护（P10、P11、S5、S6）
 

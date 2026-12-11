@@ -23,8 +23,10 @@ ferrolap-sql = { workspace = true }
 ferrolap-storage-api = { workspace = true }
 ferrolap-types = { workspace = true }
 futures = { workspace = true }
+object_store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

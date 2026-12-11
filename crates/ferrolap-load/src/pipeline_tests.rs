@@ -12,17 +12,19 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use ferrolap_catalog::{
     AbortReason, BeginTxn, CatalogStore, ColumnMeta, CommitExtras, CommittedVersion, MemMetaStore,
-    MetaCatalogStore, MetaKey, MetaStore, MetaTxnManager, ReadOptions, TableMeta, TxnConflict,
-    TxnHandle, TxnInfo, TxnKind, TxnManager, TxnOwner, TxnState, table_head_key,
+    MetaCatalogStore, MetaKey, MetaStore, MetaTxnManager, MetaWrite, ReadOptions, TableMeta,
+    TxnConflict, TxnHandle, TxnInfo, TxnKind, TxnManager, TxnOwner, TxnState, table_head_key,
 };
 use ferrolap_common::{ColumnId, DbId, Error, ErrorKind, Result, TableId, TxnId};
 use ferrolap_storage_api::{
-    MemCommitter, MemEngine, PendingCommit, ResolvedSnapshot, ScanRequest, TableFormat,
-    TableHandle, TableReader, TableWriter, WriteOptions, decode_table_head, initial_head_extras,
+    CommitOutcome, Committer, DurableLocalFileSystem, MemCommitter, MemEngine, PendingCommit,
+    ResolvedSnapshot, ScanRequest, TableFormat, TableHandle, TableReader, TableWriter,
+    WriteOptions, decode_table_head, initial_head_extras, load_error_log_path,
 };
 use ferrolap_types::LogicalType;
 use futures::StreamExt;
-use object_store::{ObjectStore, memory::InMemory};
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 
 use crate::{
     BeforeCommitHook, LoadHeaderInput, LoadResponse, LoadStatus, TimeoutLimits,
@@ -34,6 +36,7 @@ struct Lab {
     meta: Arc<dyn MetaStore>,
     handle: Arc<dyn TableHandle>,
     committer: Arc<MemCommitter>,
+    store: Arc<dyn ObjectStore>,
     table: TableMeta,
     db: DbId,
 }
@@ -57,7 +60,7 @@ impl Lab {
             .await
             .unwrap();
         let handle = engine.open(&table, store.clone()).unwrap();
-        let committer = Arc::new(MemCommitter::new(meta.clone(), store));
+        let committer = Arc::new(MemCommitter::new(meta.clone(), Arc::clone(&store)));
         let manager = Arc::new(MetaTxnManager::new(
             meta.clone(),
             TxnOwner {
@@ -72,6 +75,7 @@ impl Lab {
             meta,
             handle,
             committer,
+            store,
             table,
             db,
         }
@@ -102,6 +106,7 @@ impl Lab {
             stream_load_job_from_headers(headers, self.input(Duration::from_secs(30 * 60)))
                 .unwrap();
         job.before_commit = before_commit;
+        job.objects = Some(Arc::clone(&self.store));
         crate::run_stream_load(
             self.manager.as_ref(),
             Arc::clone(&self.handle),
@@ -431,8 +436,9 @@ fn chunk_body(body: &[u8], mode: &str) -> Vec<Vec<u8>> {
 }
 
 async fn load_pieces(lab: &Lab, headers: &[(&str, &str)], pieces: Vec<Vec<u8>>) -> LoadResponse {
-    let job =
+    let mut job =
         stream_load_job_from_headers(headers, lab.input(Duration::from_secs(30 * 60))).unwrap();
+    job.objects = Some(Arc::clone(&lab.store));
     crate::run_stream_load(
         lab.manager.as_ref(),
         Arc::clone(&lab.handle),
@@ -1121,4 +1127,384 @@ async fn json_object_depth_follows_the_column_it_is_written_to() {
     assert_eq!(scalar.number_loaded_rows, 1, "{}", scalar.message);
     assert_eq!(scalar.number_filtered_rows, 0);
     assert_eq!(text_column(&boundary, 0).await.last().cloned(), Some(None));
+}
+
+async fn error_log_text(store: &dyn ObjectStore, txn_id: u64) -> Option<String> {
+    match store
+        .get(&ObjectPath::from(load_error_log_path(txn_id)))
+        .await
+    {
+        Ok(got) => Some(String::from_utf8(got.bytes().await.unwrap().to_vec()).unwrap()),
+        Err(_) => None,
+    }
+}
+
+fn ext_ref(info: &TxnInfo) -> String {
+    let parsed: serde_json::Value = serde_json::from_slice(&info.ext).unwrap();
+    parsed["error_log_ref"].as_str().unwrap_or("").to_owned()
+}
+
+#[tokio::test]
+async fn filtered_rows_publish_a_relative_error_url_before_the_terminal_batch() {
+    let lab = Lab::open(columns()).await;
+    let response = lab
+        .load(
+            &[("label", "bad-row"), ("max_filter_ratio", "1")],
+            b"1\talice\nbad\n",
+            None,
+        )
+        .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert_eq!(response.number_filtered_rows, 1);
+    assert_eq!(
+        response.error_url.as_deref(),
+        Some(format!("/api/_load_error_log?file={}", response.txn_id)).as_deref()
+    );
+    assert!(!response.message.contains("ErrorURL"));
+    let text = error_log_text(lab.store.as_ref(), response.txn_id)
+        .await
+        .unwrap();
+    assert!(text.contains("column count mismatch (1 != 2)"));
+    assert!(text.contains("\tbad\n"), "{text}");
+    assert!(text.contains("format=csv"));
+    let info = lab
+        .manager
+        .get(TxnId(response.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.state, TxnState::Visible);
+    assert_eq!(ext_ref(&info), response.txn_id.to_string());
+
+    let clean = lab.load(&[("label", "clean")], b"2\tbob\n", None).await;
+    assert_eq!(clean.status, LoadStatus::Success, "{}", clean.message);
+    assert!(clean.error_url.is_none(), "{}", clean.message);
+    assert!(
+        error_log_text(lab.store.as_ref(), clean.txn_id)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn filter_ratio_failure_keeps_the_error_log_on_the_aborted_transaction() {
+    let lab = Lab::open(columns()).await;
+    let response = lab.load(&[("label", "ratio")], b"bad\n", None).await;
+    assert_eq!(response.status, LoadStatus::Fail, "{}", response.message);
+    assert!(response.error_url.is_some(), "{}", response.message);
+    let info = lab
+        .manager
+        .get(TxnId(response.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+    assert_eq!(ext_ref(&info), response.txn_id.to_string());
+    assert!(
+        error_log_text(lab.store.as_ref(), response.txn_id)
+            .await
+            .unwrap()
+            .contains("bad")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_error_log_write_omits_the_url_and_keeps_the_load_result() {
+    let lab = Lab::open(columns()).await;
+    let mut job = stream_load_job_from_headers(
+        &[("label", "nosave"), ("max_filter_ratio", "1")],
+        lab.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job.objects = Some(Arc::clone(&lab.store));
+    job.error_log_put_error = Some("disk full".to_owned());
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"bad\n"))]),
+    )
+    .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert!(response.error_url.is_none());
+    assert!(
+        response
+            .warnings
+            .iter()
+            .any(|warning| warning == "error log not saved: disk full")
+    );
+    assert!(response.message.contains("error log not saved: disk full"));
+    let info = lab
+        .manager
+        .get(TxnId(response.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ext_ref(&info), "");
+    assert!(
+        error_log_text(lab.store.as_ref(), response.txn_id)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn error_log_write_timeout_leaves_the_load_result_and_omits_the_url() {
+    let lab = Lab::open(columns()).await;
+    let mut job = stream_load_job_from_headers(
+        &[
+            ("label", "slowlog"),
+            ("timeout", "2"),
+            ("max_filter_ratio", "1"),
+        ],
+        lab.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job.objects = Some(Arc::clone(&lab.store));
+    job.error_log_put_delay = Duration::from_secs(30);
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"bad\n"))]),
+    )
+    .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert!(response.error_url.is_none(), "{}", response.message);
+    assert!(
+        response
+            .warnings
+            .iter()
+            .any(|warning| warning == "error log not saved: timeout")
+    );
+    assert!(response.message.contains("error log not saved: timeout"));
+}
+
+#[tokio::test]
+async fn a_passed_deadline_skips_the_error_log_without_a_save_warning() {
+    let lab = Lab::open(columns()).await;
+    let job = {
+        let mut job = stream_load_job_from_headers(
+            &[
+                ("label", "late"),
+                ("timeout", "1"),
+                ("max_filter_ratio", "1"),
+            ],
+            lab.input(Duration::from_secs(60)),
+        )
+        .unwrap();
+        job.objects = Some(Arc::clone(&lab.store));
+        job
+    };
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"bad\n"))]).chain(
+            futures::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                Ok(Bytes::new())
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(response.status, LoadStatus::Fail, "{}", response.message);
+    assert!(
+        response.message.contains("deadline"),
+        "{}",
+        response.message
+    );
+    assert!(response.error_url.is_none(), "{}", response.message);
+    assert!(
+        !response.message.contains("error log not saved"),
+        "{}",
+        response.message
+    );
+    assert!(
+        error_log_text(lab.store.as_ref(), response.txn_id)
+            .await
+            .is_none()
+    );
+}
+
+struct ReplayCommitter {
+    inner: Arc<MemCommitter>,
+    meta: Arc<dyn MetaStore>,
+}
+
+#[async_trait]
+impl Committer for ReplayCommitter {
+    async fn commit(
+        &self,
+        table: ferrolap_common::TableId,
+        pending: PendingCommit,
+        extras: CommitExtras,
+    ) -> Result<CommitOutcome> {
+        let key = extras
+            .writes
+            .iter()
+            .find_map(|write| match write {
+                MetaWrite::Put { key, .. } if key.as_slice().starts_with(b"x/txn/") => {
+                    Some(key.clone())
+                }
+                _ => None,
+            })
+            .expect("visible transaction put");
+        let outcome = self.inner.commit(table, pending, extras).await?;
+        assert!(matches!(outcome, CommitOutcome::Committed(_)));
+        let actual = self
+            .meta
+            .get(key.as_slice(), ReadOptions::default())
+            .await
+            .unwrap()
+            .unwrap();
+        Ok(CommitOutcome::PreconditionFailed {
+            key,
+            actual: Some(actual),
+        })
+    }
+}
+
+#[tokio::test]
+async fn already_visible_replay_keeps_the_error_url_and_does_not_abort() {
+    let lab = Lab::open(columns()).await;
+    let committer = ReplayCommitter {
+        inner: Arc::clone(&lab.committer),
+        meta: Arc::clone(&lab.meta),
+    };
+    let mut job = stream_load_job_from_headers(
+        &[("label", "replay"), ("max_filter_ratio", "1")],
+        lab.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job.objects = Some(Arc::clone(&lab.store));
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        &committer,
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"bad\n"))]),
+    )
+    .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert_eq!(
+        response.error_url.as_deref(),
+        Some(format!("/api/_load_error_log?file={}", response.txn_id).as_str())
+    );
+    let info = lab
+        .manager
+        .get(TxnId(response.txn_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.state, TxnState::Visible);
+    assert!(
+        error_log_text(lab.store.as_ref(), response.txn_id)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn local_error_log_is_published_by_hard_link_and_survives_reopen() {
+    let lab = Lab::open(columns()).await;
+    let dir = std::env::temp_dir().join(format!("ferrolap-error-log-{}", uuid::Uuid::now_v7()));
+    let local = DurableLocalFileSystem::open(&dir).unwrap();
+    let mut job = stream_load_job_from_headers(
+        &[("label", "local"), ("max_filter_ratio", "1")],
+        lab.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job.objects = Some(Arc::new(local.clone()));
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"1\talice\nbad\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    let path = dir.join(format!("load_error_log/{}.log", response.txn_id));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("bad"), "{text}");
+    let mut names = Vec::new();
+    for entry in walkdir_files(&dir) {
+        names.push(entry);
+    }
+    assert!(
+        names.iter().all(|name| !name.contains('#')),
+        "staging file left behind: {names:?}"
+    );
+    let reopened = DurableLocalFileSystem::open(&dir).unwrap();
+    let again = reopened
+        .get(&ObjectPath::from(load_error_log_path(response.txn_id)))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(again.as_ref(), text.as_bytes());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn error_log_lines_count_the_header_and_keep_a_quoted_newline_in_one_record() {
+    let lab = Lab::open(columns()).await;
+    let skipped = lab
+        .load(
+            &[
+                ("label", "skip"),
+                ("max_filter_ratio", "1"),
+                ("skip_header", "1"),
+            ],
+            b"id\tname\nbad\n",
+            None,
+        )
+        .await;
+    let text = error_log_text(lab.store.as_ref(), skipped.txn_id)
+        .await
+        .unwrap();
+    assert!(text.contains("\n2\tcolumn count mismatch"), "{text}");
+
+    let quoted = lab
+        .load(
+            &[
+                ("label", "quote"),
+                ("max_filter_ratio", "1"),
+                ("enclose", "\""),
+            ],
+            b"\"a\nb\"\n",
+            None,
+        )
+        .await;
+    let text = error_log_text(lab.store.as_ref(), quoted.txn_id)
+        .await
+        .unwrap();
+    assert!(text.lines().any(|line| line.starts_with("1\t")), "{text}");
+    assert!(text.contains("a\\nb"), "{text}");
+}
+
+fn walkdir_files(root: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    out
 }

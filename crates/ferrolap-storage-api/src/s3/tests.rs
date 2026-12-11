@@ -2537,6 +2537,39 @@ async fn wait_uploads_empty(inspector: &S3Store, prefix: &str) {
 
 #[tokio::test]
 #[ignore = "needs local MinIO: FERROLAP_TEST_S3_ENDPOINT / FERROLAP_TEST_S3_BUCKET / AWS_*"]
+async fn s3_minio_load_error_log_is_one_put_and_readable_from_another_client() {
+    let env = minio_env();
+    let prefix = random_prefix();
+    let writer = minio_store(&env, &env.endpoint, &prefix);
+    let reader = minio_store(&env, &env.endpoint, &prefix);
+    with_cleanup(&writer, async {
+        let path = Path::from("load_error_log/42.log");
+        writer
+            .put_opts(
+                &path,
+                PutPayload::from_static(b"line\n"),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let uploads = list_prefixed_uploads(&writer, "").await;
+        assert!(
+            uploads.is_empty(),
+            "error log must be one PUT, not multipart: {uploads:?}"
+        );
+        assert_eq!(
+            read_all(&reader, &path).await,
+            Bytes::from_static(b"line\n")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs local MinIO: FERROLAP_TEST_S3_ENDPOINT / FERROLAP_TEST_S3_BUCKET / AWS_*"]
 async fn s3_minio_object_semantics() {
     let env = minio_env();
     let store = minio_store(&env, &env.endpoint, &random_prefix());

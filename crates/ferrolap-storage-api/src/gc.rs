@@ -201,10 +201,82 @@ pub struct GcContext<'a> {
     pub after_stale_manifest_deletes: Option<fn() -> Result<()>>,
 }
 
+/// 存储根下 Stream Load 错误明细的目录名（数据接入设计 §8.5）。
+pub const LOAD_ERROR_LOG_DIR: &str = "load_error_log";
+
+/// 明细从写入时刻起保留 3 天。下载与清理用同一判定，不含 GC 时钟余量。
+pub const LOAD_ERROR_LOG_RETENTION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
+/// `<存储根>/load_error_log/<txn_id>.log`。txn_id 用十进制，不补零。
+pub fn load_error_log_path(txn_id: u64) -> String {
+    format!("{LOAD_ERROR_LOG_DIR}/{txn_id}.log")
+}
+
+/// `last_modified` 距 `now` 已满保留期时为真。`modified` 在 `now` 之后视为未到期。
+pub fn load_error_log_expired(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age >= LOAD_ERROR_LOG_RETENTION)
+}
+
+/// 直接位于 `load_error_log/` 下、文件名以 `.log` 结尾、且不是 `#<n>` 暂存名。
+pub fn is_load_error_log_object(path: &str) -> bool {
+    let Some(name) = path.strip_prefix("load_error_log/") else {
+        return false;
+    };
+    !name.is_empty() && !name.contains('/') && !name.contains('#') && name.ends_with(".log")
+}
+
+/// 删除到期的错误明细。失败只记日志，由下一轮重试。`#<n>` 不在这里删除。
+pub async fn delete_expired_load_error_logs(
+    objects: &dyn ObjectStore,
+    now: SystemTime,
+    fail_delete: Option<fn(&str) -> bool>,
+) -> (usize, usize) {
+    let listed = match list_prefix_objects(objects, LOAD_ERROR_LOG_DIR).await {
+        Ok(items) => items,
+        Err(err) => {
+            eprintln!("load_error_log cleanup: list failed: {err}");
+            return (0, 1);
+        }
+    };
+    let mut deleted = 0usize;
+    let mut failed = 0usize;
+    for object in listed {
+        if !is_load_error_log_object(&object.path) {
+            continue;
+        }
+        if !load_error_log_expired(object.last_modified, now) {
+            continue;
+        }
+        if fail_delete.is_some_and(|fail| fail(&object.path)) {
+            failed += 1;
+            eprintln!(
+                "load_error_log cleanup: failed to delete {}: injected failure",
+                object.path
+            );
+            continue;
+        }
+        match objects.delete(&object.location).await {
+            Ok(()) => deleted += 1,
+            Err(err) => {
+                failed += 1;
+                eprintln!(
+                    "load_error_log cleanup: failed to delete {}: {err}",
+                    object.path
+                );
+            }
+        }
+    }
+    (deleted, failed)
+}
+
 /// 对 catalog 中每张表执行快照过期与已发布孤儿回收。
 ///
-/// 读不到 `oldest_active_start`、或列举表 id 失败时，本轮全部跳过、不删除。
+/// 读不到 `oldest_active_start`、或列举表 id 失败时，表对象本轮不删除。
+/// 错误明细清理不依赖这两项，仍会执行。
 pub async fn collect_table_gc(ctx: &GcContext<'_>) -> Result<TableGcStats> {
+    let (log_deleted, log_failed) =
+        delete_expired_load_error_logs(ctx.objects, ctx.now, ctx.fail_delete).await;
     let oldest = match ctx.transactions.oldest_active_start().await {
         Ok(oldest) => oldest,
         Err(err) => return Err(err),
@@ -213,7 +285,11 @@ pub async fn collect_table_gc(ctx: &GcContext<'_>) -> Result<TableGcStats> {
         Ok(tables) => tables,
         Err(err) => return Err(err),
     };
-    let mut stats = TableGcStats::default();
+    let mut stats = TableGcStats {
+        deleted: log_deleted,
+        delete_failures: log_failed,
+        ..TableGcStats::default()
+    };
     for table in tables {
         match gc_one_table(ctx, table, oldest).await {
             Ok(TableGcOutcome::Processed {
@@ -1909,5 +1985,79 @@ mod tests {
             ),
             "db_8/tbl_3/snapshot/00000000000000000001_0180000004d270008000000000000001.json"
         );
+    }
+
+    #[tokio::test]
+    async fn table_gc_deletes_expired_load_error_logs_and_keeps_the_rest() {
+        use ferrolap_catalog::{MemMetaStore, MetaTxnManager, TxnOwner};
+        use object_store::PutPayload;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as StorePath;
+        use std::sync::Arc;
+
+        let store = InMemory::new();
+        let log = StorePath::from("load_error_log/9.log");
+        let note = StorePath::from("load_error_log/note.txt");
+        let staged = StorePath::from("load_error_log/9.log#1");
+        store
+            .put(&log, PutPayload::from_static(b"row"))
+            .await
+            .unwrap();
+        store
+            .put(&note, PutPayload::from_static(b"keep"))
+            .await
+            .unwrap();
+        store
+            .put(&staged, PutPayload::from_static(b"stage"))
+            .await
+            .unwrap();
+        let fresh = SystemTime::now();
+        let (deleted, failed) = delete_expired_load_error_logs(&store, fresh, None).await;
+        assert_eq!((deleted, failed), (0, 0));
+        assert!(store.head(&log).await.is_ok());
+
+        let meta = Arc::new(MemMetaStore::new());
+        let transactions = MetaTxnManager::new(
+            Arc::clone(&meta),
+            TxnOwner {
+                node_id: 1,
+                incarnation: 1,
+            },
+            Arc::new(|| 1_700_000_000_000),
+            Duration::from_secs(60),
+        );
+        let pins = SnapshotPinRegistry::new();
+        let later = fresh + LOAD_ERROR_LOG_RETENTION + Duration::from_secs(5);
+        let ctx = GcContext {
+            objects: &store,
+            metadata: meta.as_ref(),
+            transactions: &transactions,
+            pins: &pins,
+            now: later,
+            retention: Duration::from_secs(24 * 60 * 60),
+            grace: Duration::from_secs(60 * 60),
+            margin: Duration::from_secs(5 * 60),
+            metrics: None,
+            staging: None,
+            after_list: None,
+            after_listed_objects: None,
+            after_listed_parents: None,
+            fail_delete: None,
+            after_delete: None,
+            after_published: None,
+            after_staging: None,
+            before_leftover_list: None,
+            before_remove_empty_dirs: None,
+            after_remove_empty_dirs: None,
+            after_open_prefix_for_residual: None,
+            after_expired_snapshot_deletes: None,
+            after_stale_manifest_deletes: None,
+        };
+        let stats = collect_table_gc(&ctx).await.unwrap();
+        assert_eq!(stats.deleted, 1);
+        assert_eq!(stats.delete_failures, 0);
+        assert!(store.head(&log).await.is_err());
+        assert!(store.head(&note).await.is_ok());
+        assert!(store.head(&staged).await.is_ok());
     }
 }

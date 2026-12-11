@@ -8,6 +8,7 @@
 
 mod auth;
 mod compact;
+mod error_log;
 mod health;
 mod readiness;
 mod serve;
@@ -378,6 +379,7 @@ pub(crate) fn router(state: AppState) -> Router {
             "/api/{db}/{table}/_stream_load",
             axum::routing::put(stream::stream_load),
         )
+        .route("/api/_load_error_log", get(error_log::load_error_log))
         .route(
             "/api/{db}/{table}/_compact",
             axum::routing::post(compact::compact),
