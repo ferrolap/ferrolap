@@ -6,7 +6,7 @@
 > **修订（2026-11-20）**：按架构师决定，§5.6 同步表前缀规则，§6.6 补充 label 重复的 MySQL 错误映射。
 > **修订（2026-11-27）**：按架构师裁定（不放行 DataFusion 配置 `SET`），§6.7 写清公开 `SET` 只覆盖 MySQL 系统变量与客户端探测；变量名以 `datafusion.` 开头的语句返回 `Unsupported`（1235 / 42000），不得走「未知 `SET` 接受并 warning」。
 > **修订（2026-11-27）**：按架构师 M5 协议定案回写 §6、§7.3、§10：`server_version` 默认 `8.0.33-ferrolap`；空密码策略收紧为任一账户；授权激活 opensrv-mysql；总是 `CLIENT_DEPRECATE_EOF`；P4/P5/P6/P7 切割与已知差异见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md)。不重开 DataFusion 配置 `SET` 裁定。Q-T13 保持开放。
-> **修订（2026-12-11）**：按架构师 #143 ErrorURL 裁定（决策记录 `docs/design/decisions/2026-12-11-stream-load-errorurl.md`，数据接入设计 r6.7），§7.2 的错误日志说明改为指向数据接入设计 §8.5。
+> **修订（2026-12-11）**：按架构师 #143 ErrorURL 裁定（决策记录 `docs/design/decisions/2026-12-11-stream-load-errorurl.md`，数据接入设计 r6.7），§7.2 的错误日志说明改为指向数据接入设计 §8.5；§7.3 示例配置删去未被读取的 `http.load_error_log_max_size`、`http.load_error_log_retention`，错误明细的上限与保留期均为常量（见数据接入设计 §8.5）。
 > **许可证**：Apache-2.0
 > **上游文档**：[Ferrolap 架构决策与路线图](../architecture/architecture-decisions.md)（主参考）。本文的“单机 MVP”即架构决策文档路线图中的“阶段 0”。
 > **仓库现状**（2026-11-13）：仓库里已有 `README.md`、`LICENSE`（Apache-2.0）、`NOTICE`，以及 `docs/` 下的文档，没有代码。第 3 节的 workspace 布局按“在这些已有文件旁新增 `crates/` 等目录”设计。
@@ -867,8 +867,6 @@ port = 8030
 stream_load_max_bytes = "10GB"
 stream_load_default_timeout = "10m"  # 未带 timeout header 时的导入超时（已决策）
 stream_load_max_timeout = "30m"  # 导入超时上限，须小于 storage.orphan_grace_period；超出的 timeout 截断到此值并返回 Warnings
-load_error_log_max_size = "64MB" # 单个导入错误日志上限；初始值待定
-load_error_log_retention = "3d"  # 错误日志保留时间，与 label 保留期一致；初始值待定
 
 [storage]
 data_dir = "./data"
