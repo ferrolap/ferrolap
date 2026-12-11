@@ -37,6 +37,10 @@
 
 ## 0. 修订说明
 
+### 2026-12-11（#143 Stream Load 错误明细）
+
+- §5.1：布局中登记存储根下的 `load_error_log/<txn_id>.log`（Stream Load 错误行明细，见数据接入设计 §8.5）。到期文件由按表 GC 的后台循环删除；`#<n>` 暂存清理不变。其余布局不变。
+
 ### r3.26 → r3.27（2026-12-04，HTTP `_compact` 接到 `start_data_compaction`）
 
 - §6.5：`POST /api/{db}/{table}/_compact` 已调用 `Engine::start_data_compaction`。没有可合并文件时 HTTP `Status` 为 `OK`、`TxnId` 为空、`Message` 为 `no compaction needed`；已启动或该表已在运行时返回事务号；错误为 `Fail`。不再把该路由写成阶段 0 的失败桩。
@@ -767,13 +771,14 @@ put_multipart_opts → complete:
 
 ```text
 <storage root>/                                  # local：<data_dir>/storage；s3：s3://bucket/prefix
-└── db_<db_id>/tbl_<table_id>/
+├── db_<db_id>/tbl_<table_id>/
     ├── data/<uuidv7>.parquet                    # 列存 Segment（数据文件）
     ├── data/<uuidv7>.row                        # 阶段 1：RowSegment（§6.7）
     ├── data/<uuidv7>.pkidx                      # 阶段 1：PkIndex（§6.7）
     ├── data/<uuidv7>.del                        # 预留：列存删除向量（roaring），阶段 2
     ├── manifest/<uuidv7>.json                   # Manifest（按 kind 区分 ColumnSegment / RowSegment / PkIndex）
     └── snapshot/<version 补零 20 位>_<uuidv7>.json  # Snapshot
+└── load_error_log/<txn_id>.log                # Stream Load 错误行明细（数据接入设计 §8.5）；按表 GC 循环删除到期文件
 <data_dir>/
 ├── meta/ferrolap.redb                           # MetaStore：catalog、table_head、ID、label、事务记录
 ├── LOCK
