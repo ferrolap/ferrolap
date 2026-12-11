@@ -218,6 +218,180 @@ async fn values_swapped_names_sort_by_the_output_column() {
 }
 
 #[tokio::test]
+async fn order_by_alias_on_a_join_does_not_fail_when_both_sides_share_the_name() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    // 别名只是限定列，ORDER BY 也没用到它。两侧都有 name，不能报歧义。
+    let qualified = "SELECT a.name AS name \
+         FROM (SELECT 1 AS id, 'b' AS name UNION ALL SELECT 2, 'a') a \
+         JOIN (SELECT 1 AS id, 'z' AS name UNION ALL SELECT 2, 'y') b \
+         ON a.id = b.id ORDER BY a.id";
+    let got = rows_of(&session, qualified).await;
+    assert_eq!(names_of(&got), ["name"], "{qualified}");
+    assert_rows(&got, "b\na", qualified);
+
+    // ORDER BY 未限定输出名。连接键相等，行序按 id。
+    let by_output = "SELECT a.id AS id, b.v AS v \
+         FROM (SELECT 2 AS id, 1 AS v UNION ALL SELECT 1, 9) a \
+         JOIN (SELECT 2 AS id, 7 AS v UNION ALL SELECT 1, 3) b \
+         ON a.id = b.id ORDER BY id";
+    let got = rows_of(&session, by_output).await;
+    assert_eq!(names_of(&got), ["id", "v"], "{by_output}");
+    assert_rows(&got, "1\t3\n2\t7", by_output);
+
+    // 自连接：x.n AS n，两侧都有 n。按输出列 n 排序。
+    let self_join = "SELECT x.n AS n, y.n AS other \
+         FROM (SELECT 1 AS id, 10 AS n UNION ALL SELECT 2, 30) x \
+         JOIN (SELECT 1 AS id, 20 AS n UNION ALL SELECT 2, 40) y \
+         ON x.id = y.id ORDER BY n";
+    let got = rows_of(&session, self_join).await;
+    assert_eq!(
+        names_of(&got),
+        ["n", "other"],
+        "{self_join}\n{}",
+        body_of(&got)
+    );
+    assert_rows(&got, "10\t20\n30\t40", self_join);
+
+    // 两侧都有 id，输出 id 是 10 - a.id。歧义也算遮蔽，应按输出列排序：8 然后 9。
+    let shadowed = "SELECT 10 - a.id AS id, b.v AS v \
+         FROM (SELECT 1 AS id UNION ALL SELECT 2) a \
+         JOIN (SELECT 1 AS id, 3 AS v UNION ALL SELECT 2, 7) b \
+         ON a.id = b.id ORDER BY id";
+    let got = rows_of(&session, shadowed).await;
+    assert_eq!(names_of(&got), ["id", "v"], "{shadowed}");
+    assert_rows(&got, "8\t7\n9\t3", shadowed);
+}
+
+#[tokio::test]
+async fn correlated_subquery_order_by_alias_limit_uses_the_output_column() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "CREATE DATABASE order_alias_corr",
+        "USE order_alias_corr",
+        "CREATE TABLE t (id INT, v INT)",
+        "INSERT INTO t VALUES (1, 4), (2, 9), (3, 8)",
+    ] {
+        session
+            .execute_sql(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    // 子查询按输出 price 取 LIMIT 1，得到 3。关联条件 3 + v = 12 只留下 v = 9。
+    // 若按输入 price 排序，LIMIT 1 得到 8，会留下 v = 4。
+    let sql = "SELECT a.id AS id FROM t a WHERE EXISTS ( \
+         SELECT 1 FROM ( \
+           SELECT price AS old_price, 12 - price AS price \
+           FROM (SELECT 4 AS price UNION ALL SELECT 9) s \
+           ORDER BY price LIMIT 1 \
+         ) ranked WHERE ranked.price + a.v = 12 \
+       ) ORDER BY a.id";
+    let got = rows_of(&session, sql).await;
+    assert_eq!(names_of(&got), ["id"], "{sql}\n{}", body_of(&got));
+    assert_rows(&got, "2", sql);
+    let explained = body_of(&rows_of(&session, &format!("EXPLAIN {sql}")).await);
+    assert!(
+        explained.contains(ORDER_OUTPUT_ALIAS),
+        "关联子查询应抬升 ORDER BY\n{explained}"
+    );
+
+    // 限定输入列，不抬升，按输入 price 取到 8，留下 id = 1。
+    let qualified = "SELECT a.id AS id FROM t a WHERE EXISTS ( \
+         SELECT 1 FROM ( \
+           SELECT price AS old_price, 12 - price AS price \
+           FROM (SELECT 4 AS price UNION ALL SELECT 9) s \
+           ORDER BY s.price LIMIT 1 \
+         ) ranked WHERE ranked.price + a.v = 12 \
+       ) ORDER BY a.id";
+    let got = rows_of(&session, qualified).await;
+    assert_eq!(names_of(&got), ["id"], "{qualified}\n{}", body_of(&got));
+    assert_rows(&got, "1", qualified);
+    let explained = body_of(&rows_of(&session, &format!("EXPLAIN {qualified}")).await);
+    assert!(
+        !explained.contains(ORDER_OUTPUT_ALIAS),
+        "限定 ORDER BY 不应抬升\n{explained}"
+    );
+}
+
+#[tokio::test]
+async fn order_by_does_not_lift_unless_the_key_is_only_output_columns() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    // 这些查询都有同名别名，但不应包进 __ferrolap_order_out。
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "限定输入列",
+            "SELECT price AS old_price, 12 - price AS price \
+             FROM (SELECT 4 AS price UNION ALL SELECT 9) s ORDER BY s.price",
+            "4\t8\n9\t3",
+            &["old_price", "price"],
+        ),
+        (
+            "函数",
+            "SELECT price AS old_price, 12 - price AS price \
+             FROM (SELECT 4 AS price UNION ALL SELECT 9) s ORDER BY abs(price)",
+            "9\t3\n4\t8",
+            &["old_price", "price"],
+        ),
+        (
+            "输出里没有的输入列",
+            "SELECT 12 - price AS price \
+             FROM (SELECT 4 AS price, 2 AS extra UNION ALL SELECT 9, 1) s ORDER BY extra",
+            "3\n8",
+            &["price"],
+        ),
+        (
+            "UNION",
+            "SELECT price AS old_price, 12 - price AS price \
+             FROM (SELECT 4 AS price UNION ALL SELECT 9) \
+             UNION ALL SELECT 1 AS old_price, 2 AS price ORDER BY price",
+            "1\t2\n9\t3\n4\t8",
+            &["old_price", "price"],
+        ),
+        (
+            "外层通配",
+            "SELECT * FROM ( \
+               SELECT price AS old_price, 12 - price AS price \
+               FROM (SELECT 4 AS price UNION ALL SELECT 9) \
+             ) t ORDER BY price",
+            "9\t3\n4\t8",
+            &["old_price", "price"],
+        ),
+    ];
+    for (label, sql, body, names) in cases {
+        let got = rows_of(&session, sql).await;
+        let expected_names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(
+            names_of(&got),
+            expected_names,
+            "{label}: {sql}\n{}",
+            body_of(&got)
+        );
+        assert_rows(&got, body, label);
+        let explained = plan(sql).await;
+        assert!(
+            !explained.contains(ORDER_OUTPUT_ALIAS),
+            "{label} 不应抬升 ORDER BY\n{explained}"
+        );
+    }
+    // 输出名重复时不能抬升。DataFusion 要求投影名唯一，查询应失败，且失败信息里没有抬升别名。
+    let duplicate = "SELECT price AS a, 12 - price AS a \
+         FROM (SELECT 4 AS price UNION ALL SELECT 9) ORDER BY 1";
+    let message = body_of(&rows_of(&session, duplicate).await);
+    assert!(
+        message.contains("unique expression names"),
+        "{duplicate}\n{message}"
+    );
+    assert!(
+        !message.contains(ORDER_OUTPUT_ALIAS),
+        "{duplicate}\n{message}"
+    );
+}
+
+const ORDER_OUTPUT_ALIAS: &str = "__ferrolap_order_out";
+
+#[tokio::test]
 async fn nested_loop_join_under_tight_memory_does_not_change_row_counts() {
     let xs = 8_000i64;
     let ys = 4i64;

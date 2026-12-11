@@ -291,10 +291,11 @@ impl Binder<'_> {
         // 同名输入列（https://github.com/apache/datafusion/issues/27795 ，
         // GROUP BY 变体 https://github.com/apache/datafusion/issues/27814）。
         // 修复在 v57。这里在别名确实遮蔽输入列时，把排序提到只含输出列的外层查询。
+        // 判定本身不能失败：JOIN 两侧同名时未限定查找会有歧义，那只说明存在同名输入列。
         if let Some(order) = &query.order_by
             && let OrderByKind::Expressions(expressions) = &order.kind
             && let SetExpr::Select(select) = query.body.as_ref()
-            && should_lift_shadowed_order(select, &scope, &output, expressions)?
+            && should_lift_shadowed_order(select, &scope, &output, expressions)
         {
             lift_shadowed_order(query, &output);
         }
@@ -882,40 +883,49 @@ fn flow_result(flow: ControlFlow<Error>) -> Result<()> {
 const ORDER_OUTPUT_ALIAS: &str = "__ferrolap_order_out";
 
 /// 选择列表里有别名复用了输入列名，且 `ORDER BY` 只引用输出列时，把排序抬到外层。
+///
+/// 不返回错误。未限定名在 `JOIN` 两侧各有一列时，`Scope::column` 会报歧义；
+/// 这里把命中一列或多列都当成“存在同名输入列”。`ORDER BY` 只要引用了输出列
+/// 以外的表达式，就先返回，不再做这次查找。
 fn should_lift_shadowed_order(
     select: &Select,
     scope: &Scope,
     output: &[Ident],
     order: &[sqlparser::ast::OrderByExpr],
-) -> Result<bool> {
+) -> bool {
     if output.len() != select.projection.len() || !output_names_unique(output) {
-        return Ok(false);
+        return false;
+    }
+    if !order
+        .iter()
+        .all(|item| order_expr_uses_only_outputs(&item.expr, output))
+    {
+        return false;
     }
     let mut shadow = vec![false; output.len()];
     for (index, item) in select.projection.iter().enumerate() {
         match item {
             SelectItem::UnnamedExpr(_) => {}
             SelectItem::ExprWithAlias { expr, alias } => {
-                if scope.column(&[], alias)?.is_some() && !expr_is_column(expr, alias) {
+                if input_name_is_visible(scope, alias) && !expr_is_column(expr, alias) {
                     shadow[index] = true;
                 }
             }
-            _ => return Ok(false),
+            _ => return false,
         }
     }
-    if !shadow.iter().any(|flag| *flag) {
-        return Ok(false);
-    }
-    let mut hits_shadow = false;
-    for item in order {
-        if !order_expr_uses_only_outputs(&item.expr, output) {
-            return Ok(false);
-        }
-        if order_expr_hits_shadow(&item.expr, output, &shadow) {
-            hits_shadow = true;
-        }
-    }
-    Ok(hits_shadow)
+    shadow.iter().any(|flag| *flag)
+        && order
+            .iter()
+            .any(|item| order_expr_hits_shadow(&item.expr, output, &shadow))
+}
+
+/// 未限定名在当前可见列里出现一次或多次。多次（连接两侧同名）也算遮蔽，不报歧义。
+fn input_name_is_visible(scope: &Scope, name: &Ident) -> bool {
+    scope
+        .visible
+        .iter()
+        .any(|column| matches(name, &column.name))
 }
 
 fn output_names_unique(output: &[Ident]) -> bool {
