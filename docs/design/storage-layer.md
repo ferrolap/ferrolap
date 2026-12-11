@@ -1,7 +1,7 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.26（架构师已确认），回写 M6 P0 size-tiered 数据 Compaction 维护任务与手动触发；r3.25 的选择规则裁定、r3.24 的 S3 后端方案、r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
-> **日期**：2026-12-04
+> **状态**：草案 r3.28（架构师已确认），回写 #103：提交结果不明（`OutcomeUnknown`）时 Committer 回读表头判定；r3.27 的 HTTP `_compact` 接线、r3.26 的 M6 P0 size-tiered 数据 Compaction 维护任务、r3.25 的选择规则裁定、r3.24 的 S3 后端方案、r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
+> **日期**：2026-12-11
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
 >
@@ -36,6 +36,15 @@
 ---
 
 ## 0. 修订说明
+
+### r3.27 → r3.28（2026-12-11，#103 提交结果不明时回读表头）
+
+- 页首状态此前仍写 r3.26（修订记录已到 r3.27），本次一并改为 r3.28。
+- §5.5：把 r3.24 写下的「改为回读表头属后续项」写成正式算法（新增 `OutcomeUnknown` 回读判定一条，见 §5.5「提交结果不明时的回读」）。判定依据只有表头：回读 `t/head/{table}`，等于本轮写入的新表头即已生效，等于本轮 `Expect` 的旧值即未生效；已生效按提交成功返回 `Committed`，未生效返回可重试的 `Internal`（本轮不再重试），回读失败或表头与二者都不符返回不可重试的 `Internal`（结果不明），表头不存在返回 `TableNotFound`。回读在表级提交锁内、批次返回之后立即进行；只对 `MetaError::OutcomeUnknown` 触发，`Timeout` / `Unavailable` 等确定未生效的错误和发布检查失败不回读。
+- §5.5 与元数据 §3.6.4 / §8.3 / G9 的分工：阶段 0 单机 Committer 以回读表头为准；重读 `x/txn/{id}` 是事务层（TxnManager）与集群形态的判定规则，保留。两者在阶段 0 的事务提交上等价（表头与 `VISIBLE` 记录在同一批次写入），但 Committer 只认识表头，且 `TRUNCATE` 等提交的 extras 不带事务记录，所以 Committer 不能依赖事务记录。
+- §3.2：错误表补两行（结果不明且回读判定未生效；结果不明且无法判定）。原 §5.5 「当前 `OutcomeUnknown` 直接转为 `Internal`」一句删去。
+- 影响面：`MemCommitter::commit_with` 是列存、Manifest 合并、数据 Compaction、Stream Load 与 `TRUNCATE` 共用的提交实现，改一处即覆盖；INSERT 的 SQL 层不加兜底。不新增配置键，不改表头、Snapshot、事务记录的编码。
+- 测试：`meta_batch_outcome_unknown_after_apply_is_not_retried` 改为锁住「已生效 → SQL 成功且可见」，并补「未生效」「回读失败」「表头不符」「表头缺失」各一条（用例清单见 §5.5）。不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。
 
 ### r3.26 → r3.27（2026-12-04，HTTP `_compact` 接到 `start_data_compaction`）
 
@@ -336,6 +345,8 @@ HSAP（含行存点查）是必做能力，不是可选项，也不再写成「�
 | 提交时表已 DROP | `TableNotFound` | §5.5 第 3 步 |
 | 提交时表已被 TRUNCATE（`data_epoch` 已变） | **`Conflict`**（不重试，避免把行写回清空后的表，P-c） | §5.5 第 3 步 |
 | 附加前置条件不满足 | **不是错误**：`Ok(CommitOutcome::PreconditionFailed)` | §5.5 第 5 步 |
+| 提交结果不明（`OutcomeUnknown`），回读表头判定批次**未生效** | `Internal`（附 `retryable = true`；不是 `Conflict`，调用方不得当作输入已变化而重放） | §5.5「提交结果不明时的回读」 |
+| 提交结果不明，回读失败或表头与本轮新旧值都不符 | `Internal`（`retryable = false`，消息含“提交结果不明”）；调用方以 label 或重读数据确认 | §5.5「提交结果不明时的回读」 |
 | 事务或查询超时 | **`Timeout`**，MySQL 3024 / HY000（`ER_QUERY_TIMEOUT`） | `WriteOptions.deadline`、`query_timeout` |
 | 被取消（`KILL QUERY` 等） | **`Cancelled`**，MySQL 1317 / 70100（`ER_QUERY_INTERRUPTED`） | 会话取消 |
 | 同步导入合计将超过 `load_memory_global_limit` | `ResourceExhausted` | §6.2 |
@@ -943,6 +954,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
       key == table_head[t] → 回到第 3 步（不重写数据文件和 Manifest；上一轮写出的 Snapshot 成为孤儿，交给 GC），
                               超过 storage.commit_max_retries（默认 10，范围 0–100；不含首次尝试，总尝试 n+1）返回可重试的 Conflict（1105 / HY000）
       其他 key            → 返回 Ok(PreconditionFailed{key, actual})，不重试；本轮 Snapshot 交给 GC
+    OutcomeUnknown       → 回读表头判定（下文「提交结果不明时的回读」）：已生效 → 第 6 步；未生效 → 可重试的 Internal，不重试；回读失败或表头不符 → 不可重试的 Internal；表头不存在 → TableNotFound
  6. 增量维护 Snapshot.summary（Append：与新 Manifest 汇总合并；Replace：合并剩余 ManifestRef 汇总），把新 ResolvedSnapshot 放入快照缓存，发布新版本；返回 Ok(Committed(CommitResult))
 ```
 
@@ -954,7 +966,24 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **可见性**：一次 INSERT / Stream Load 的所有 bucket、所有 writer 的 Manifest 在同一次提交中，要么整体可见要么整体不可见；INSERT 在第 6 步完成后才返回 OK，因此同会话的下一条语句一定能读到。
 - **快照隔离**：查询开始时取一次表头并固定使用该 `ResolvedSnapshot`（§9.2）。
 - **`commit_max_retries`（r3.24）**：`storage.commit_max_retries` 进入 `StorageConfig`，默认 10，合法范围 0–100，越界返回 `InvalidArgument`。语义为首次尝试之后的重试次数，总尝试次数为 n + 1；用尽返回可重试的 `Conflict`（MySQL 1105 / HY000），消息不变。
-- **元数据提交的故障注入边界（r3.24）**：redb `txn.commit()` 内部不可注入（不 fork redb）。注入点放在 MetaStore 边界：`write_batch` 包装器注入「apply 前失败」与「apply 后返回 `OutcomeUnknown`（批次实际已生效）」两类，加上现有 `set_write_in_flight_hook` 与进程级 kill 用例。当前 `OutcomeUnknown` 直接转为 `Internal`，不回读表头；改为回读表头属后续项，本片只用测试锁住现状。
+- **元数据提交的故障注入边界（r3.24）**：redb `txn.commit()` 内部不可注入（不 fork redb）。注入点放在 MetaStore 边界：`write_batch` 包装器注入「apply 前失败」与「apply 后返回 `OutcomeUnknown`（批次实际已生效）」两类，加上现有 `set_write_in_flight_hook` 与进程级 kill 用例。`OutcomeUnknown` 的处理见下一条（r3.28）。
+- **提交结果不明时的回读（r3.28，#103）**：第 4 步的 `write_batch` 返回 `MetaError::OutcomeUnknown`（调用方无法判断批次是否已生效）时，Committer 不再把它直接转成 `Internal`，而是按下列算法判定。
+  - **触发条件**：只对 `OutcomeUnknown` 回读。`Timeout`、`Unavailable`、`TooLarge` 按元数据契约是确定未生效（元数据 §1.3 `MetaError` 注释），仍按原映射返回，不回读；发布检查（`check`，取消或超时）在批次提交之前失败，也不回读。实现上 `commit_with` 的发布闭包必须把 `OutcomeUnknown` 以可区分的形式交给 `commit_with`，不得先转成 `Error`。
+  - **判定依据只有表头**。回读发生在第 4 步内部、表级提交锁仍被持有时（上面流程图注：单机按表持有提交锁，锁内只做 3~5），读取 `t/head/{table}`，`ReadOptions` 取默认（线性一致），读一次，不重试。设本轮第 3 步读到的原始字节为 B，本轮写入的新表头为 H′（版本 v+1、本轮新生成的 `snapshot_path'`、`data_epoch'`；`snapshot_path'` 含本轮新生成的 UUIDv7，不会与其他尝试混淆）：
+
+    | 回读结果 | 判定 | 返回 |
+    | --- | --- | --- |
+    | 解码后的 `version`、`snapshot_path`、`data_epoch` 与 H′ 全部相同 | **已生效** | 与第 4 步 `Applied` 完全相同的后续（第 6 步：表头 gauge、`after_meta_batch` / `before_publish` / `publish_resolved`、快照缓存），返回 `Ok(Committed(CommitResult))`，`retries` 为已用重试次数 |
+    | 原始字节等于 B | **未生效** | 可重试的 `Internal`（`Error::backend_transient`，消息写明“提交结果不明，回读表头确认批次未生效”）；本轮不再重试；本轮写出的 Snapshot 成为孤儿，由 GC 回收 |
+    | 表头不存在 | 表已被 DROP | `TableNotFound`（与第 3 步一致；DROP 与提交可以交错，此时表已不存在，批次是否生效不再有意义） |
+    | 回读本身失败（含 `Timeout` / `Unavailable`、解码失败） | 结果不明 | 不可重试的 `Internal`，消息含“提交结果不明” |
+    | 其他（既不是 H′ 也不是 B，包括版本更大或相同版本的不同路径） | 结果不明 | 不可重试的 `Internal`，消息含“提交结果不明，表头与本轮不符” |
+
+  - **为什么表头足够**：提交批次把 `Put(t/head)` 与 `extras.writes`（含 `Put(x/txn/{id} = VISIBLE)`、删 `x/run/`、写 `x/exp/`）放在同一个 `write_batch` 里（G1 批次原子，单机 redb 为同一个写事务、一次 `commit`），所以对由 `TxnManager::commit_extras` 生成 extras 的提交（INSERT、Stream Load、Manifest 合并、数据 Compaction），表头前进当且仅当事务记录为 `VISIBLE`；对 extras 不带事务记录的提交（`TRUNCATE`），表头是唯一证据。批次中的 `Expect(t/head == B)` 同时是 G9 的“自证前置条件”：批次生效后表头不再等于 B，未生效则仍等于 B，所以回读表头与重读 `x/txn/{id}` 等价。
+  - **“表头既非 H′ 也非 B”不会因并发提交者合法出现**：单机下所有写 `t/head` 的提交都经 Committer 并持同一把表级提交锁（`DROP TABLE` 只删表头，不推进；`CREATE TABLE` 写初始表头发生在表存在之前），回读在锁内，所以批次生效到回读之间表头不会被别的提交推进。出现这种情况只能是锁外的篡改或存储损坏，一律按结果不明处理，不做自愈。此规则以“回读在提交锁内”为前提；将来多个提交者不共享同一把锁（集群形态）时，须改用元数据 §3.6.4 的 `x/txn/{id}` 重读，或沿 Snapshot 的 `parent_path` 回溯到 v+1 比对路径，那是后续阶段的事，本片不做。
+  - **未生效不在本轮内重试**：`OutcomeUnknown` 说明后端刚刚出过故障，原地重放会把故障放大，也会和后端迟到的原批次竞争。调用方（INSERT、Stream Load、Manifest 合并、Compaction）收到错误后照常对事务 `abort`（`PREPARE → ABORTED` 的条件写）。该 `abort` 同时是封堵：原批次若迟到生效，其 `Expect(x/txn == PREPARE)` 不再成立，整批作废（元数据 §3.6.4 防僵尸提交）。Manifest 合并与 Compaction 只对 `Conflict` 重放，这里返回的是 `Internal`，不会被当作输入变化而重放。
+  - **调用方语义不变**：判定已生效即返回 `Committed`，调用方照常 `on_committed`；`abort` 遇到 `VISIBLE` 仍返回非重试的 `Conflict`（“transaction is already VISIBLE”），不改成成功。这个 `Conflict` 此后只会出现在回读失败或表头不符之后（批次可能已生效，调用方随后的 `abort` 发现事务已 `VISIBLE`）：此时调用方收到的是“结果不明”类错误，不得盲目重放，应以 label 或重读数据确认。
+  - **用例（`crates/ferrolap-server/tests/columnar_production.rs` 的 `FaultMeta`）**：`meta_batch_outcome_unknown_after_apply_is_not_retried` 改为「已生效 → INSERT 成功、表头前进一版、数据可见、事务记录为 `VISIBLE`、`head_batches == 1`、重开后仍可见」（建议改名 `meta_batch_outcome_unknown_after_apply_commits_visible`）；新增「apply 前返回 `OutcomeUnknown`（批次未生效）→ 可重试的 `Internal`、表头不变、事务 `ABORTED`、`head_batches == 1`、随后同一语句再执行恰好写入一次」「apply 后回读失败 → 不可重试的 `Internal`、不重放、数据可见」「apply 后表头被改成既非新值也非旧值 → 不可重试的 `Internal`」「apply 后表头被删除 → `TableNotFound`」；Committer 层对 `CommitExtras::default()`（`TRUNCATE`）补「已生效 → `Committed`」。
 
 ### 5.6 启动恢复
 

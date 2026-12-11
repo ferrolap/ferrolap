@@ -180,8 +180,8 @@ impl MemCommitter {
 
         let check = &check;
         self.commit_with(table, pending, extras, |ops| async move {
-            check()?;
-            self.meta.write_batch(ops).await.map_err(meta_error)
+            check().map_err(PublishError::Failed)?;
+            self.meta.write_batch(ops).await.map_err(publish_error)
         })
         .await
     }
@@ -197,6 +197,24 @@ fn meta_error(error: MetaError) -> Error {
         MetaError::LeaseNotFound(_) | MetaError::OutcomeUnknown | MetaError::Internal(_) => {
             Error::internal(message)
         }
+    }
+}
+
+/// 发布闭包（第 4 步）的错误：`OutcomeUnknown` 要交给 `commit_with` 回读表头
+/// 判定（存储设计 §5.5「提交结果不明时的回读」），不能先转成 `Error`。
+enum PublishError {
+    /// `write_batch` 返回 `MetaError::OutcomeUnknown`：批次可能已生效，也可能未生效。
+    OutcomeUnknown,
+    /// 其他错误（含发布检查失败），已确定批次未生效，原样返回给调用方。
+    Failed(Error),
+}
+
+type PublishResult = std::result::Result<BatchOutcome, PublishError>;
+
+fn publish_error(error: MetaError) -> PublishError {
+    match error {
+        MetaError::OutcomeUnknown => PublishError::OutcomeUnknown,
+        other => PublishError::Failed(meta_error(other)),
     }
 }
 
@@ -315,7 +333,7 @@ impl<S: MetaStore + ?Sized> Committer for MemCommitter<S> {
         extras: CommitExtras,
     ) -> Result<CommitOutcome> {
         self.commit_with(table, pending, extras, |ops| async {
-            self.meta.write_batch(ops).await.map_err(meta_error)
+            self.meta.write_batch(ops).await.map_err(publish_error)
         })
         .await
     }
@@ -380,8 +398,10 @@ fn checked_memory_batch(
     meta: &MemMetaStore,
     ops: Vec<MetaOp>,
     check: impl Fn() -> Result<()>,
-) -> Result<BatchOutcome> {
-    meta.write_batch_checked(ops, check).map_err(meta_error)?
+) -> PublishResult {
+    meta.write_batch_checked(ops, check)
+        .map_err(publish_error)?
+        .map_err(PublishError::Failed)
 }
 
 impl<S: MetaStore + ?Sized> MemCommitter<S> {
@@ -404,7 +424,60 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
         }
     }
 
-    async fn commit_with<F: Future<Output = Result<BatchOutcome>>>(
+    /// 第 4 步批次返回 `OutcomeUnknown` 后回读表头一次，判定本轮批次是否已生效
+    /// （存储设计 §5.5「提交结果不明时的回读」）。
+    ///
+    /// `before` 是本轮第 3 步读到并用作 `Expect` 的原始表头字节，`written` 是
+    /// 本轮写入的新表头。返回 `Ok(())` 表示已生效；未生效返回可重试的
+    /// `Internal`；表头不存在返回 `TableNotFound`；回读失败、无法解码或与二者都
+    /// 不符时返回不可重试的 `Internal`。必须在表级提交锁内调用：锁保证批次生效
+    /// 到回读之间没有别的提交推进表头。
+    async fn resolve_unknown_outcome(
+        &self,
+        table: TableId,
+        before: &Bytes,
+        written: &TableHead,
+    ) -> Result<()> {
+        let raw = match self
+            .meta
+            .get(table_head_key(table).as_slice(), ReadOptions::default())
+            .await
+        {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Err(missing_head(table)),
+            Err(error) => {
+                return Err(Error::internal(format!(
+                    "提交结果不明：回读表 {} 的表头失败：{error}",
+                    table.0
+                )));
+            }
+        };
+        if raw == *before {
+            return Err(Error::backend_transient(format!(
+                "提交结果不明，回读表头确认批次未生效（表 {}）",
+                table.0
+            )));
+        }
+        match decode_table_head(&raw) {
+            Ok(head)
+                if head.version == written.version
+                    && head.snapshot_path == written.snapshot_path
+                    && head.data_epoch == written.data_epoch =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(Error::internal(format!(
+                "提交结果不明，表头与本轮不符（表 {}）",
+                table.0
+            ))),
+            Err(error) => Err(Error::internal(format!(
+                "提交结果不明：回读表 {} 的表头无法解码：{error}",
+                table.0
+            ))),
+        }
+    }
+
+    async fn commit_with<F: Future<Output = PublishResult>>(
         &self,
         table: TableId,
         pending: crate::PendingCommit,
@@ -416,7 +489,7 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
         let key = table_head_key(table);
         for retries in 0..=self.max_retries {
             let (raw, head) = read_head(self.meta.as_ref(), table).await?;
-            let expect = table_head_expect_from_get(key.clone(), Some(raw));
+            let expect = table_head_expect_from_get(key.clone(), Some(raw.clone()));
             match self.hooks.after_head_read(table, &head).await? {
                 AfterHeadRead::Proceed => {}
                 AfterHeadRead::Retry => continue,
@@ -555,42 +628,50 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
             ];
             ops.extend(extras.iter().cloned());
             self.hooks.before_meta_batch().await?;
-            match publish(ops).await? {
-                BatchOutcome::Applied { .. } => {
-                    self.record_table_head_gauges(table, version, &snapshot.summary);
-                    self.hooks.after_meta_batch().await?;
-                    self.hooks.before_publish().await?;
-                    let published = TableHead::new(version, &snapshot_path, epoch);
-                    let _ = self.hooks.publish_resolved(table, &published).await;
-                    return Ok(CommitOutcome::Committed(CommitResult {
-                        table,
-                        version,
-                        snapshot_path,
-                        base_version: pending.base_version,
-                        retries,
-                        lock_wait: Duration::ZERO,
-                        commit_time: start.elapsed(),
-                        stats: pending.stats,
-                    }));
-                }
-                BatchOutcome::Conflict {
+            let applied = match publish(ops).await {
+                Ok(BatchOutcome::Applied { .. }) => true,
+                Ok(BatchOutcome::Conflict {
                     key: failed,
                     actual,
-                } if failed != key => {
+                }) if failed != key => {
                     return Ok(CommitOutcome::PreconditionFailed {
                         key: failed,
                         actual,
                     });
                 }
-                BatchOutcome::Conflict { actual, .. } if retries == self.max_retries => {
+                Ok(BatchOutcome::Conflict { actual, .. }) if retries == self.max_retries => {
                     let raw = actual.ok_or_else(|| missing_head(table))?;
                     if decode_table_head(&raw)?.data_epoch != pending.expected_data_epoch {
                         return Err(Error::conflict("data_epoch changed since writer bind"));
                     }
+                    false
                 }
-                BatchOutcome::Conflict { .. } => {
+                Ok(BatchOutcome::Conflict { .. }) => {
                     self.hooks.on_head_conflict(retries).await?;
+                    false
                 }
+                Err(PublishError::Failed(error)) => return Err(error),
+                Err(PublishError::OutcomeUnknown) => {
+                    // 仍在表级提交锁内（列存 Committer 持锁调用本函数），回读判定。
+                    self.resolve_unknown_outcome(table, &raw, &new_head).await?;
+                    true
+                }
+            };
+            if applied {
+                self.record_table_head_gauges(table, version, &snapshot.summary);
+                self.hooks.after_meta_batch().await?;
+                self.hooks.before_publish().await?;
+                let _ = self.hooks.publish_resolved(table, &new_head).await;
+                return Ok(CommitOutcome::Committed(CommitResult {
+                    table,
+                    version,
+                    snapshot_path,
+                    base_version: pending.base_version,
+                    retries,
+                    lock_wait: Duration::ZERO,
+                    commit_time: start.elapsed(),
+                    stats: pending.stats,
+                }));
             }
         }
         Err(Error::conflict("table head commit retry limit exceeded").with_retryable(true))

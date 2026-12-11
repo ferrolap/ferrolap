@@ -1368,11 +1368,13 @@ const FAULT_OFF: u8 = 0;
 const FAULT_HEAD_CONFLICT: u8 = 1;
 const FAULT_FAIL_BEFORE_APPLY: u8 = 2;
 const FAULT_UNKNOWN_AFTER_APPLY: u8 = 3;
+const FAULT_UNKNOWN_BEFORE_APPLY: u8 = 4;
 
 /// MetaStore 边界的故障注入（存储设计 §5.5）：只拦截带表头 `Expect` 的
 /// `write_batch`，即提交路径的表头 CAS。redb `txn.commit()` 内部不可注入，
-/// 由进程级 kill 用例覆盖；这里覆盖「表头始终冲突」「apply 前失败」与
-/// 「apply 后返回 OutcomeUnknown（批次实际已生效）」。
+/// 由进程级 kill 用例覆盖；这里覆盖「表头始终冲突」「apply 前失败」、
+/// 「apply 后返回 OutcomeUnknown（批次实际已生效）」与「未 apply 就返回
+/// OutcomeUnknown（批次未生效）」。
 struct FaultMeta {
     store: MemMetaStore,
     mode: AtomicU8,
@@ -1419,6 +1421,7 @@ impl MetaStore for FaultMeta {
                 Ok(BatchOutcome::Conflict { key, actual })
             }
             FAULT_FAIL_BEFORE_APPLY => Err(MetaError::Unavailable),
+            FAULT_UNKNOWN_BEFORE_APPLY => Err(MetaError::OutcomeUnknown),
             FAULT_UNKNOWN_AFTER_APPLY => {
                 let outcome = self.store.write_batch(ops).await?;
                 assert!(
@@ -1589,30 +1592,22 @@ async fn meta_batch_failing_before_apply_leaves_head_unchanged() {
     assert_eq!(ids(&fixture.engine, "T").await, vec![2]);
 }
 
-/// 存储设计 §5.5 缺口 B：表头批次实际已生效，但 MetaStore 返回 OutcomeUnknown。
-/// 锁住现状（回读表头属后续项，不在 M4）。两个观察点：提交器（mem_commit
-/// `meta_error`）不回读表头、不重试，把 OutcomeUnknown 转成 Internal；INSERT 随后
-/// abort 事务时发现发布批次已把事务置为 VISIBLE，abort 返回的不可重试 Conflict
-/// 「transaction is already VISIBLE」经 `?` 成为 SQL 调用方收到的错误（1105 / HY000）。
-/// 表头已前进一版，写入实际可见。
+/// 存储设计 §5.5「提交结果不明时的回读」（#103）：表头批次实际已生效，但
+/// MetaStore 返回 OutcomeUnknown。提交器在表级提交锁内回读表头，等于本轮新值
+/// 即按已生效处理：不重放批次，INSERT 成功返回，事务记录为 VISIBLE，表头前进
+/// 一版，写入可见，重开后仍可见。
 #[tokio::test(flavor = "multi_thread")]
-async fn meta_batch_outcome_unknown_after_apply_is_not_retried() {
+async fn meta_batch_outcome_unknown_after_apply_commits_visible() {
     let fixture = fault_fixture("unknown-after-apply", "").await;
     let before = head(&fixture.engine, fixture.table).await;
     fixture.meta.set(FAULT_UNKNOWN_AFTER_APPLY);
 
-    let error = exec(&fixture.engine, "INSERT INTO T VALUES (1)")
-        .await
-        .expect_err("the SQL caller sees the abort-time Conflict");
-    assert_eq!(error.kind(), &ErrorKind::Conflict, "{error}");
-    assert!(!error.retryable(), "{error}");
-    assert_eq!(error.message(), "transaction is already VISIBLE");
-    let mapped = ferrolap_protocol_mysql::map_error_kind(error.kind());
-    assert_eq!((mapped.errno, mapped.sqlstate), (1105, "HY000"));
+    let rows = sql(&fixture.engine, "INSERT INTO T VALUES (1)").await;
+    assert_eq!(rows, vec![vec!["1".to_owned()]]);
     assert_eq!(
         fixture.meta.head_batches(),
         1,
-        "OutcomeUnknown is not retried"
+        "OutcomeUnknown is resolved by re-reading the head, not by replaying"
     );
 
     fixture.meta.set(FAULT_OFF);
@@ -1620,6 +1615,10 @@ async fn meta_batch_outcome_unknown_after_apply_is_not_retried() {
     assert_eq!(after.version.0, before.version.0 + 1, "the batch applied");
     assert_eq!(after.data_epoch, before.data_epoch);
     assert_eq!(ids(&fixture.engine, "T").await, vec![1]);
+    assert_eq!(
+        txn_states(&fixture.engine).await,
+        vec!["VISIBLE".to_owned()]
+    );
 
     let config = Config::load_path(&fixture._dir.config("")).unwrap();
     let reopened = ferrolap_server::open_columnar_engine(
@@ -1629,4 +1628,67 @@ async fn meta_batch_outcome_unknown_after_apply_is_not_retried() {
     )
     .unwrap();
     assert_eq!(ids(&reopened, "T").await, vec![1]);
+}
+
+/// 全部事务记录的状态，按事务编号排序。
+async fn txn_states(engine: &Engine) -> Vec<String> {
+    let page = engine
+        .metadata_store()
+        .list(
+            KeyRange::prefix(b"x/txn/"),
+            1024,
+            None,
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap();
+    page.pairs
+        .iter()
+        .map(|(_, value)| {
+            let record = std::str::from_utf8(value).unwrap();
+            ["PREPARE", "PREPARED", "VISIBLE", "ABORTED"]
+                .into_iter()
+                .find(|state| record.contains(&format!(r#""state":"{state}""#)))
+                .unwrap_or_else(|| panic!("unknown transaction state: {record}"))
+                .to_owned()
+        })
+        .collect()
+}
+
+/// 存储设计 §5.5「提交结果不明时的回读」（#103）：MetaStore 未应用批次就返回
+/// OutcomeUnknown（例如 redb 先行的租约回收提交失败）。回读表头仍等于旧值，
+/// 判定未生效：INSERT 返回可重试的 Internal（不是 Conflict），提交不重试，
+/// 表头不动，事务被 abort；随后同一语句再执行恰好写入一次。
+#[tokio::test(flavor = "multi_thread")]
+async fn meta_batch_outcome_unknown_before_apply_is_retryable() {
+    let fixture = fault_fixture("unknown-before-apply", "").await;
+    let before = head(&fixture.engine, fixture.table).await;
+    fixture.meta.set(FAULT_UNKNOWN_BEFORE_APPLY);
+
+    let error = exec(&fixture.engine, "INSERT INTO T VALUES (1)")
+        .await
+        .expect_err("the table-head batch did not apply");
+    assert_eq!(error.kind(), &ErrorKind::Internal, "{error}");
+    assert!(error.retryable(), "{error}");
+    assert!(error.message().contains("未生效"), "{error}");
+    assert_eq!(
+        fixture.meta.head_batches(),
+        1,
+        "not retried within the commit"
+    );
+
+    fixture.meta.set(FAULT_OFF);
+    assert_eq!(head(&fixture.engine, fixture.table).await, before);
+    assert!(ids(&fixture.engine, "T").await.is_empty());
+    assert_eq!(
+        txn_states(&fixture.engine).await,
+        vec!["ABORTED".to_owned()]
+    );
+
+    sql(&fixture.engine, "INSERT INTO T VALUES (1)").await;
+    assert_eq!(ids(&fixture.engine, "T").await, vec![1]);
+    assert_eq!(
+        head(&fixture.engine, fixture.table).await.version.0,
+        before.version.0 + 1
+    );
 }
