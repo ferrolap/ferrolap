@@ -28,6 +28,7 @@ tokio-util = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+ferrolap-meta-local = { workspace = true }
 bytes = { workspace = true }
 parquet = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
