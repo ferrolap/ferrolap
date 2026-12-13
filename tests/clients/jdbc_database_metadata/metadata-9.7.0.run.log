@@ -1,5 +1,5 @@
 driver=mysql-connector-j-9.7.0 class=com.mysql.cj.jdbc.Driver version=9.7
-url=jdbc:mysql://127.0.0.1:57103/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
+url=jdbc:mysql://127.0.0.1:52451/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
 useServerPrepStmts: 连接串未设置；驱动报告的默认值=false
 sslMode=DISABLED（显式）
 NOTE: 本程序是 Connector/J DatabaseMetaData 探测，不是 DBeaver；不把 DBeaver 记为通过。
@@ -17,32 +17,42 @@ databaseProductName=MySQL databaseProductVersion=8.0.33-ferrolap
 driverName=MySQL Connector/J driverVersion=mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62)
 marker BEFORE:getSchemas
 ---- getSchemas()
-ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+columns=[TABLE_SCHEM, TABLE_CATALOG]
+columnTypes=[CHAR(1), CHAR(1)]
+rowCount=0
 marker AFTER:getSchemas
 marker BEFORE:getCatalogs
 ---- getCatalogs()
-ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+columns=[TABLE_CAT]
+columnTypes=[VARCHAR(12)]
+rowCount=2
+row[0]=[information_schema]
+row[1]=[m7_jdbc_metadata]
 marker AFTER:getCatalogs
 marker BEFORE:getTables_user
 ---- getTables_user catalog=m7_jdbc_metadata schemaPattern=null tableNamePattern=% types=TABLE
-ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+ERROR 1210/HY000 Error during planning: HAVING clause references: information_schema.tables.TABLE_TYPE IN ([Utf8("TABLE"), NULL, NULL, NULL, NULL]) must appear in the GROUP BY clause or be used in an aggregate function
 marker AFTER:getTables_user
 marker BEFORE:getTables_information_schema
 ---- getTables_information_schema catalog=information_schema schemaPattern=null tableNamePattern=columns types=VIEW,SYSTEM TABLE,TABLE
-ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+ERROR 1210/HY000 Error during planning: HAVING clause references: information_schema.tables.TABLE_TYPE IN ([Utf8("VIEW"), Utf8("SYSTEM TABLE"), Utf8("TABLE"), NULL, NULL]) must appear in the GROUP BY clause or be used in an aggregate function
 marker AFTER:getTables_information_schema
 marker BEFORE:getColumns_user
 ---- getColumns_user catalog=m7_jdbc_metadata schemaPattern=null tableNamePattern=orders columnNamePattern=%
-ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+ERROR 1210/HY000 Error during planning: Invalid function 'locate'.
+Did you mean 'concat'?
 marker AFTER:getColumns_user
 marker BEFORE:getColumns_information_schema
 ---- getColumns_information_schema catalog=information_schema schemaPattern=null tableNamePattern=columns columnNamePattern=%
-ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+ERROR 1210/HY000 Error during planning: Invalid function 'locate'.
+Did you mean 'to_date'?
 marker AFTER:getColumns_information_schema
-CALL_ERR getSchemas rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
-CALL_ERR getCatalogs rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
-CALL_ERR getTables_user rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
-CALL_ERR getTables_information_schema rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
-CALL_ERR getColumns_user rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
-CALL_ERR getColumns_information_schema rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
-SUMMARY ok=0 error=6 total=6 (成功仅表示未抛错，未做语义断言)
+CALL_OK getSchemas rows=0
+CALL_OK getCatalogs rows=2
+CALL_ERR getTables_user rows=0 err=1210/HY000 Error during planning: HAVING clause references: information_schema.tables.TABLE_TYPE IN ([Utf8("TABLE"), NULL, NULL, NULL, NULL]) must appear in the GROUP BY clause or be used in an aggregate function
+CALL_ERR getTables_information_schema rows=0 err=1210/HY000 Error during planning: HAVING clause references: information_schema.tables.TABLE_TYPE IN ([Utf8("VIEW"), Utf8("SYSTEM TABLE"), Utf8("TABLE"), NULL, NULL]) must appear in the GROUP BY clause or be used in an aggregate function
+CALL_ERR getColumns_user rows=0 err=1210/HY000 Error during planning: Invalid function 'locate'.
+Did you mean 'concat'?
+CALL_ERR getColumns_information_schema rows=0 err=1210/HY000 Error during planning: Invalid function 'locate'.
+Did you mean 'to_date'?
+SUMMARY ok=2 error=4 total=6 (成功仅表示未抛错，未做语义断言)
