@@ -1,0 +1,144 @@
+---
+title: M7 验收要点
+lang: zh
+status: review
+owner: 测试经理
+module: testing
+doc_version: "1"
+product_version: unreleased
+milestone: m7
+last_updated: 2026-12-14
+---
+
+# M7 兼容性补齐验收
+
+验收依据为测试计划 [§4.4 M7](test-plan.md#m7-兼容性补齐)、§2.10.1 与 §2.10.5，性能门槛见[基准方案](benchmarks.md) §6.1 M7。写法参照 [M5 验收记录](m5-acceptance.md) 与 [M4 验收记录](m4-acceptance.md) 的状态定义。
+
+基线为本地分支 `m7-alter-column-impl` 的 `01b74f2fb47ac2fe10c1c2fd1a799cf5d09bfeb3`。其父提交 `a8a5a609ad86a08550c2cee207365f08a22ac9dc` 之后只改了 `docs/user-guide/connect.md` 一行，实现与 `a8a5a60` 相同。M7 的实现和客户端记录目前都只在本地分支上，尚未推送，也未合入 `main`。
+
+本文是本地验收记录，**不是把本里程碑关闭**。本文未复跑 `cargo test`，未重跑任何客户端探测，也未运行基准。各客户端记录中写明「不是验收」或「不记为通过」的边界，本文引用时保留。
+
+## 1. 记录约定
+
+状态沿用 [M4 验收记录](m4-acceptance.md) §1 的定义：
+
+| 状态 | 含义 |
+| --- | --- |
+| **通过** | 已在声明的环境上按标准执行完毕，结果满足条文，并留下证据。 |
+| **部分完成** | 实现与部分用例已交付并有通过记录，但测试计划原文中的完整准出条件尚未全部取证。不得改写成已通过。 |
+| **未跑** | 实现和用例已具备，或标准允许稍后跑，但本记录尚未执行。 |
+| **受阻** | 按现有条件无法执行。受阻原因取 `前置未完成`、`缺环境`、`设计未决`、`实现未交付` 之一。 |
+
+表格字段：`ID`、`要点`、`来源`、`状态`、`证据`、`受阻原因/依赖`、`备注`。
+
+## 2. 逐条验收
+
+测试计划 §4.4 M7 专项验收标准原文：
+
+1. Go 驱动（默认配置）用例 **100% 通过**；DBeaver 探测语句回放 100% 成功，GUI 手工冒烟（连接、浏览库表、查看列、执行查询）通过。
+2. JDBC `useServerPrepStmts=true` 下用例 100% 通过。
+3. 二进制协议：§2.10.5 每种类型经 `COM_STMT_EXECUTE` 的参数绑定与结果解码各至少 1 条用例，100% 通过。
+4. 若交付 `ALTER TABLE ADD/DROP COLUMN`：旧文件读出新列为 NULL、删除列不可见，跨 Compaction（若有）后仍正确。
+5. 性能：相对 M6 基线，SF1 热几何平均回退 ≤ 5%（基准方案 §6.1 M7）。
+
+| ID | 要点 | 来源 | 状态 | 证据 | 受阻原因/依赖 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M7-01 | Go 驱动（默认配置）用例 100% 通过；DBeaver 探测语句回放 100% 成功；GUI 手工冒烟通过 | §4.4 M7 第 1 条、§2.10.1 | 部分完成 | Go：`tests/clients/go_prepared_probe/RESULTS.zh.md` 在基线 `17294a3` 上 7 通过 / 0 失败；`tests/clients/go_prepared_probe/CAPTURE.zh.md` 在 `78c70aa` 上抓包确认五次 SELECT Prepare 都走 `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`，同为 7/7。BI 回放：`tests/clients/bi_probe_replay/RESULTS.zh.md` 及 `replay-8.4.0-results.json`、`replay-9.7.0-results.json`，Connector/J 8.4.0 与 9.7.0 各 9 条执行成功、0 条报错。 | GUI 冒烟：`缺环境`，DBeaver 未安装。 | 回放经 Connector/J 的 `Statement`（文本协议），**不是 DBeaver 本身**，该记录写明「这不是 DBeaver 验收，DBeaver 未测，不记为通过」。GUI 冒烟（连接、浏览库表、查看列、执行查询）**未跑**。详见 §3。 |
+| M7-02 | JDBC `useServerPrepStmts=true` 下用例 100% 通过 | §4.4 M7 第 2 条、§2.10.1 | 部分完成 | `tests/clients/jdbc_prepared_probe/RESULTS.zh.md` 及 `probe-8.4.0-results.json`、`probe-9.7.0-results.json`：基线 `7a5ddce`，Connector/J 8.4.0 与 9.7.0 各 4 通过 / 0 失败；抓包两版本合计 PREPARE 8、EXECUTE 6、CLOSE 8，无 RESET。`tests/clients/prepared_type_probe_impl_retest/` 在 `98b78b4` 上以 `useServerPrepStmts=true` 重测类型矩阵，两版本均无抛错。 | — | 已跑用例全部通过，但用例集只覆盖 SELECT 的 Prepare / Execute / Close、结果列和关闭后再执行，加上类型矩阵；未覆盖非 SELECT 的 Prepare 等，见 §4。该记录写明不要写成「Connector/J 默认配置已全部验收通过」。 |
+| M7-03 | §2.10.5 每种类型经 `COM_STMT_EXECUTE` 的参数绑定与结果解码各至少 1 条，100% 通过 | §4.4 M7 第 3 条、§2.10.5 | 部分完成 | `tests/clients/prepared_type_probe_impl_retest/RESULTS.zh.md`、`CAPTURE.zh.md`、`probe-go-results.json`、`probe-jdbc-8.4.0-results.json`、`probe-jdbc-9.7.0-results.json`、`capture-summary.json`，基线 `98b78b4`（`build-source-commit.txt`）。 | — | 已探测的类型全部成功，但 TINYINT、SMALLINT、INT、FLOAT、CHAR、STRING 没有单独用例。该记录末尾写明「这不是客户端验收」。逐类型见 §5。 |
+| M7-04 | 若交付 `ALTER TABLE ADD/DROP COLUMN`：旧文件读出新列为 NULL、删除列不可见，跨 Compaction 后仍正确 | §4.4 M7 第 4 条、§2.10.3 | 部分完成 | 实现与测试在 `01b74f2`（`96fc54c` 实现，至 `a8a5a60` 补强测试）：`crates/ferrolap-session/src/alter_column_tests.rs`、`crates/ferrolap-server/tests/m7_alter_restart.rs`。`a8a5a60` 的官方检查记录为 `ALL_OFFICIAL_OK`（1201 通过、0 失败、14 忽略），其中 `alter_add_column_old_rows_read_null_and_drop_hides_values`、`alter_drop_then_readd_same_name_does_not_read_old_values`、`alter_survives_compaction`、`alter_history_survives_restart` 均 ok。 | — | 裁定见 [`docs/design/decisions/2026-12-14-m7-alter-add-drop-column.md`](../design/decisions/2026-12-14-m7-alter-add-drop-column.md)。`01b74f2` 本身没有官方检查运行记录。ALTER 端到端用例都跑在内存列存引擎（Arrow IPC 文件）上，Parquet 列存路径只有扫描适配器的单元测试。详见 §6。 |
+| M7-05 | 相对 M6 基线，SF1 热几何平均回退 ≤ 5% | §4.4 M7 第 5 条、基准方案 §6.1 M7 | 未跑 | 本记录没有 SF1 热查询对照结果，也没有找到 M6 基线的测量记录。 | 正式性能环境尚无已批准的机器。 | 未为此申请或使用付费资源，未运行基准。 |
+
+## 3. M7-01 Go 驱动与 DBeaver / BI 探测
+
+**Go 驱动默认配置。** 探测程序 `tests/clients/go_prepared_probe/main.go`，驱动 `go-sql-driver/mysql` v1.9.2，DSN 未设置 `interpolateParams=true`，默认走服务端预处理。七条用例为：SELECT 无参数 Prepare / 执行 / Close、SELECT 带参数、PREPARE 结果列可见、EXECUTE 二进制结果行、关闭后再执行报错、BI 的 `SHOW WARNINGS`、BI 的 `information_schema.tables`，7/7 通过。抓包记录确认这些 Prepare 没有退化成 `COM_QUERY`。「关闭后再执行」只看到 database/sql 客户端侧的 `sql: statement is closed`，没有向服务端发送未知语句 ID。
+
+边界：
+
+- 探测基线 `17294a3`、抓包基线 `78c70aa` 早于预处理参数类型实现（`a8ea0b3` 至 `98b78b4`）。此后服务端预处理的参数绑定有改动；类型实现后的 Go 默认配置结果见第 3 条的重测（`98b78b4`）。
+- Go 记录写明未做抓包的那一轮依据驱动默认配置推断，后续抓包轮补上了帧证据。
+- JDBC 预处理探测记录写明「Go 驱动此前结论仍不是『默认配置已全部验收通过』」。
+- 未测 `interpolateParams=true` 文本插值路径，未故意 Prepare 非 SELECT。
+
+**BI 探测语句回放。** `tests/clients/bi_probe_replay/` 的基线为 `efb4af7`，经 Connector/J 8.4.0 与 9.7.0，`sslMode=DISABLED`，`useServerPrepStmts` 保持驱动默认（实际 `false`），用 `java.sql.Statement` 回放 9 条：`SHOW VARIABLES LIKE 'autocommit'`、`SHOW VARIABLES LIKE '%'`、`SHOW FULL COLUMNS FROM` 用户表与 `information_schema.columns`、`SHOW WARNINGS`（紧接未知 `SET`）、`SELECT CONNECTION_ID()`、`information_schema.schemata` / `tables` / `columns`。两版本都是 9 条执行成功、0 条报错。该记录只记录「执行成功」，不另行判定 BI 语义是否完全对齐。
+
+该记录写明：**本记录是经 Connector/J 8.4.0 和 9.7.0 的 BI 探测语句回放，不是 DBeaver 本身**；**这不是 DBeaver 验收，DBeaver 未测，不记为通过**。本文保留这一边界。回放基线早于其后的 `information_schema` 与 `DatabaseMetaData` 相关改动，`01b74f2` 上没有重跑。
+
+**GUI 手工冒烟。** DBeaver 未安装，没有下载或启动，GUI 冒烟（连接、浏览库表、查看列、执行查询）未做，记为未跑。回放记录还列出：DBeaver 实际发出的语句文本和顺序未抓包核对；JDBC `DatabaseMetaData` 接口未在该轮单独调用。
+
+## 4. M7-02 JDBC `useServerPrepStmts=true`
+
+`tests/clients/jdbc_prepared_probe/` 在基线 `7a5ddce` 上，连接串为 `sslMode=DISABLED&useServerPrepStmts=true&readOnlyPropagatesToServer=false`。Connector/J 8.4.0 与 9.7.0 各四条用例：SELECT 无参数、SELECT 带参数、PREPARE 结果列可见、关闭后再执行报错，各 4 通过 / 0 失败。抓包显示每个版本各 4 次 PREPARE、3 次 EXECUTE、4 次 CLOSE，PREPARE 响应的结果列数与 SQL 一致。
+
+类型实现后的重测 `tests/clients/prepared_type_probe_impl_retest/`（基线 `98b78b4`）同样在 `useServerPrepStmts=true` 下运行，两版本的参数绑定、结果解码与 `setNull(INTEGER)` 隔离重测均无抛错，见 §5。
+
+缺口：
+
+- 用例只覆盖 SELECT 预处理的生命周期与类型矩阵，未覆盖非 SELECT 的 Prepare、`COM_STMT_SEND_LONG_DATA`、游标。
+- 「关闭后再执行」只看到客户端拦截，未验证服务端对未知语句 ID 的响应。
+- Connector/J 26.10.0 未测。
+- 探测基线 `7a5ddce` 早于参数类型实现；重测基线 `98b78b4` 之后到 `01b74f2` 之间，`crates/ferrolap-protocol-mysql` 没有改动。
+
+## 5. M7-03 二进制协议逐类型
+
+§2.10.5 中「协议二进制」列为 M7 的类型行：BOOLEAN；TINYINT / SMALLINT / INT / BIGINT；FLOAT / DOUBLE；DECIMAL(p,s)；DATE；DATETIME；CHAR / VARCHAR / STRING；VARBINARY；JSON。重测建表为 `id INT, b BOOLEAN, i BIGINT, f DOUBLE, d DECIMAL(10,2), dt DATE, ts DATETIME, s VARCHAR(64), vb VARBINARY, j JSON`。客户端为 Go 驱动默认配置、Connector/J 8.4.0 与 9.7.0（`useServerPrepStmts=true`）。抓包合计 PREPARE 75、EXECUTE 75、CLOSE 75、RESET 0。
+
+| §2.10.5 类型行 | 探测所用列 | 参数绑定 | 结果解码 | 说明 |
+| --- | --- | --- | --- | --- |
+| BOOLEAN | `b BOOLEAN` | 有：三端 TINY `0x01`，成功 | 有：三端成功（Go 见 TINYINT / 1，Connector/J 见 BIT / true） | — |
+| TINYINT / SMALLINT / INT / BIGINT | `i BIGINT` | 有（BIGINT）：三端 LONGLONG，成功 | 有（BIGINT）：三端成功；另有 `SELECT CAST(NULL AS INT)` 的 NULL 结果 | TINYINT、SMALLINT、INT 没有非 NULL 的单独用例 |
+| FLOAT / DOUBLE | `f DOUBLE` | 有（DOUBLE）：三端 DOUBLE `0x05`，成功 | 有（DOUBLE）：三端成功 | FLOAT 没有单独用例；抓包未见 FLOAT `0x04` 参数 |
+| DECIMAL(p,s) | `d DECIMAL(10,2)` | 有：Go 发 STRING 文本，Connector/J 发 NEWDECIMAL，成功 | 有：三端成功 | 只测 `DECIMAL(10,2)` |
+| DATE | `dt DATE` | 有：Connector/J 原生 DATE `0x0a` 成功；Go 的 `time.Time` 以 STRING 发出，成功 | 有：三端成功 | Go 参数路径不是原生 DATE |
+| DATETIME | `ts DATETIME` | 有：Connector/J 原生 TIMESTAMP `0x07` 成功；Go 以 STRING 发出，成功 | 有：三端成功 | Go 参数路径不是原生 DATETIME |
+| CHAR / VARCHAR / STRING | `s VARCHAR(64)` | 有（VARCHAR）：三端字符串成功，UTF-8 字节成功 | 有（VARCHAR）：三端成功 | CHAR、STRING 没有单独用例 |
+| VARBINARY | `vb VARBINARY` | 有：三端非 UTF-8 `0x00FF` 成功 | 有：三端原样返回 `0x00FF` | — |
+| JSON | `j JSON` | 有：三端 UTF-8 JSON 文本成功 | 有：三端成功 | — |
+
+NULL 参数：Go 的 `nil` 成功；Connector/J 8.4.0 与 9.7.0 的 `setNull(INTEGER)` 隔离重测都抓到 EXECUTE 载荷 `170100000000010000000100`，返回空行，之后连接仍可用，不再出现 08S01。
+
+结论：已探测的用例全部成功，但按「每种类型」逐一取证时，TINYINT、SMALLINT、INT、FLOAT、CHAR、STRING 缺单独的参数绑定与结果解码用例；类型行内以 BIGINT、DOUBLE、VARCHAR 代表。加上该记录写明不是客户端验收，本条记为部分完成。该重测基线 `98b78b4` 之后到 `01b74f2`，`crates/ferrolap-protocol-mysql` 没有改动。
+
+## 6. M7-04 `ALTER TABLE ADD/DROP COLUMN`
+
+裁定 [`docs/design/decisions/2026-12-14-m7-alter-add-drop-column.md`](../design/decisions/2026-12-14-m7-alter-add-drop-column.md) 决定 M7 交付这一可选项，只改元数据。
+
+| 条文 | 用例 | 覆盖内容 |
+| --- | --- | --- |
+| 旧文件读出新列为 NULL | `alter_add_column_old_rows_read_null_and_drop_hides_values` | 插入旧行后 `ADD COLUMN Extra INT`，旧行的 `Extra` 为 NULL |
+| 删除列不可见 | 同上；`alter_history_survives_restart` | `DROP COLUMN Extra` 后 `SELECT *` 不含 `Extra`；重启测试中删除且不重加的 `Gone` 在关闭前与重启后都不可见，重启后 `SELECT Gone` 报列不存在 |
+| 删除后重加同名列不读旧值 | `alter_drop_then_readd_same_name_does_not_read_old_values`；重启测试 | 重加的 `Score` 全为 NULL |
+| 跨 Compaction 后仍正确 | `alter_survives_compaction` | `ADMIN COMPACT TABLE` 真正启动并替换掉带 `Extra` 旧值（50/51/52）的 3 个输入文件，输出沿用该组 `schema_version`；Compaction 后重加的 `Extra` 全为 NULL |
+| 重启后历史 schema 仍在 | `alter_history_survives_restart` | 持久 redb 与本地对象存储，关闭重开后版本 0、版本 1 的历史 schema 仍在 |
+
+其他用例：`alter_add_drop_basic_and_case_insensitive_conflict`、`alter_first_after_and_if_exists`、`alter_rejects_drop_key_hash_pk_and_last_column`、`alter_concurrent_insert_still_commits`（含 PREPARE 列集合）、`alter_writes_historical_schema`、`alter_show_columns_reflects_current_schema`、`alter_rejects_unsupported_forms`；`tests/sqllogictest/unsupported/planned_phases.slt` 中 ADD/DROP COLUMN 改为成功，其余 `ALTER TABLE` 仍报不支持。
+
+**存储路径。** `alter_column_tests.rs` 的用例使用 `Engine::open()` 或内存元数据加内存对象存储，重启测试使用持久 redb 与本地对象存储，但两者的表格式都是 `MemEngine::column`，数据文件为 Arrow IPC。`ferrolapd` 装配的是 `ColumnarFormat`（Parquet）。仓库中没有在 Parquet 列存路径上执行 ALTER 的端到端用例，也没有在该路径上跨 Compaction 的 ALTER 用例。Parquet 路径的证据只有扫描适配器测试：`build_parquet_exec_fills_missing_nullable_column_with_null`、`field_id_adapter::tests::missing_non_nullable_column_rewrites_to_null_literal` 等，以及列存 Compaction 按历史 schema 和 field id 对齐的实现改动（`crates/ferrolap-storage-columnar/src/compaction.rs`）。因此本条记为部分完成。
+
+**官方检查。** `a8a5a60` 的本地官方检查记录为 `ALL_OFFICIAL_OK`：工作区测试 1201 通过、0 失败、14 忽略，doctest 6 通过，运行时间为 2026-12-14 04:30:59–04:46:49（北京时间，Asia/Shanghai）。`01b74f2` 相对 `a8a5a60` 只改 `docs/user-guide/connect.md` 一行；`01b74f2` 的只读复审记录写明本轮只改文档、没有重跑官方检查，沿用 `a8a5a60` 的结果。因此上述计数是 `a8a5a60` 上的运行，不是 `01b74f2` 上的运行。
+
+**非阻塞遗留（照实记录）：**
+
+1. `docs/design/phase1-standalone-mvp.md` 第 807 行仍写「阶段 0 的全部 `ALTER TABLE` 均返回 1235 / 42000」，与本实现及裁定不一致。已核对属实。
+2. 缺少针对视图的 ALTER 测试。`crates/ferrolap-storage-api/src/ddl.rs` 在 ADD 与 DROP 路径上都先检查 `view_by_name`，对视图返回 `Unsupported`；`alter_column_tests.rs` 与 `m7_alter_restart.rs` 中没有 `CREATE VIEW`，`alter_rejects_unsupported_forms` 也未覆盖视图。已核对属实。
+3. 删除最后一列的错误常被排序键的 1235 抢先返回。`crates/ferrolap-catalog/src/catalog.rs` 先检查排序键、HASH 分布列和主键并返回 `Unsupported`，之后才在只剩一列时返回 `InvalidArgument`；`alter_rejects_drop_key_hash_pk_and_last_column` 中单列表 `One (OnlyCol INT)` 的唯一列也是默认排序键，断言为 `Unsupported`（注释写明「唯一列也是默认排序键前缀 → 1235」）。`InvalidArgument` 分支没有专门用例。已核对属实。
+4. `c/sch` 历史没有清理。`catalog.rs` 的 `drop_table` 只删除表名键、`c/tb` 和表头键，并写入删除标记，不删除 `c/sch/{table_id}/...`。评审记录把这一项写成「`DROP TABLE` 不清理 `c/sch/*` 历史 schema」；DROP COLUMN 之后保留历史 schema 是按旧文件读取所需，不属于此项。已核对属实，对象是 `DROP TABLE`。
+
+## 7. M7-05 性能
+
+基准方案 §6.1 M7 的性能门槛为「相对 M6 基线，SF1 热几何平均回退 ≤ 5%」，入口为 mysql。本记录没有这项的运行结果，也没有找到 M6 基线的测量记录。正式性能环境尚无已批准的机器。本条记为未跑。
+
+## 8. `COM_STMT_RESET`
+
+`Cargo.toml` 中 `opensrv-mysql` 固定为 `rev = "bcff92008b098d06714ae6331ced64fc9ce16fa5"`，`Cargo.lock` 一致。该版本 opensrv 的命令解析（`mysql/src/commands.rs`）识别 `COM_STMT_PREPARE`、`COM_STMT_EXECUTE`、`COM_STMT_SEND_LONG_DATA` 与 `COM_STMT_CLOSE`，不识别 `COM_STMT_RESET`（`0x1a`）。
+
+`crates/ferrolap-protocol-mysql/tests/mysql_auth.rs` 的 `登录后未支持的命令返回_1047_且连接仍可用` 发送 `COM_STMT_RESET`（`\x1a\x01\0\0\0`），断言返回 1047 / 08S01、消息 `Unknown command`，随后 `COM_PING` 返回 OK。`a8a5a60` 的官方检查记录中该用例为 ok。`docs/reference/compatibility-differences.md` 与 `docs/user-guide/connect.md` 也写明 `COM_STMT_RESET` 返回 1047 / 08S01。测试计划 §2.10.2 该行仍写 `PREPARE`、`RESET` 和可达的 `EXECUTE` 回调返回 1047 并保持到 M7，与当前实现不一致。本文不涉及 opensrv pin 的变更。
+
+## 9. 签收
+
+**M7 签收待 Wei 与测试经理确认。本记录不把 M7 关闭。**
+
+- 通过：无。
+- 部分完成：M7-01（GUI 冒烟未跑，BI 回放不是 DBeaver 本身）、M7-02、M7-03（部分类型缺单独用例）、M7-04（Parquet 列存路径缺端到端 ALTER 证据）。
+- 未跑：M7-05。
+- 受阻：无单列条目；M7-01 的 GUI 冒烟缺 DBeaver 环境。
