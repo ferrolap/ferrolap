@@ -27,8 +27,8 @@ use ferrolap_storage_api::{
     ResolvedSnapshot, ScanRequest, SnapshotPinGuard, SnapshotSet, TableHandle, decode_table_head,
 };
 use ferrolap_types::{LogicalType, align_batch_to_schema, field_with_logical_type};
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use futures::TryStreamExt;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
 use sqlparser::ast::{ObjectName, Query, Statement};
 

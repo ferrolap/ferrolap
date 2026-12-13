@@ -55,8 +55,7 @@ async fn collect_scan(
 ) -> Vec<RecordBatch> {
     let runtime = Arc::new(RuntimeEnvBuilder::new().build().unwrap());
     runtime.register_object_store(storage_object_store_url().as_ref(), store);
-    let exec =
-        build_parquet_exec(plan, table_schema, None, None, None, runtime.as_ref()).unwrap();
+    let exec = build_parquet_exec(plan, table_schema, None, None, None, runtime.as_ref()).unwrap();
     let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
     collect(exec, ctx.task_ctx()).await.unwrap()
 }

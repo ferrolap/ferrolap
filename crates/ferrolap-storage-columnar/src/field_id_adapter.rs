@@ -194,9 +194,7 @@ mod tests {
         let adapter = FieldIdPhysicalExprAdapterFactory
             .create(Arc::clone(&logical), Arc::clone(&physical))
             .unwrap();
-        let rewritten = adapter
-            .rewrite(Arc::new(Column::new("extra", 1)))
-            .unwrap();
+        let rewritten = adapter.rewrite(Arc::new(Column::new("extra", 1))).unwrap();
         assert_eq!(literal_value(&rewritten), ScalarValue::Utf8(None));
     }
 
