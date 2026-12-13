@@ -5,7 +5,7 @@ use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use ferrolap_catalog::{BucketScheme, CatalogStore, KeysType, Orientation, TableMeta};
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_protocol::QueryOutput;
-use ferrolap_query::{INFORMATION_SCHEMA_NAME, VirtualViewColumn, virtual_view_columns};
+use ferrolap_query::{INFORMATION_SCHEMA_NAME, VirtualViewColumn, matches_schema_name, virtual_view_columns};
 use sqlparser::ast::{Ident, ObjectName};
 
 use crate::{Engine, rows};
@@ -41,13 +41,13 @@ impl Engine {
             .as_deref()
             .or(current)
             .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
-        if database == INFORMATION_SCHEMA_NAME {
+        if matches_schema_name(database) {
             return virtual_view_columns(&name.table)
                 .map(ColumnsTarget::Virtual)
                 .ok_or_else(|| {
                     Error::new(
                         ErrorKind::TableNotFound,
-                        format!("table '{database}.{}' not found", name.table),
+                        format!("table '{INFORMATION_SCHEMA_NAME}.{}' not found", name.table),
                     )
                 });
         }

@@ -11,11 +11,13 @@ use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_sql::{Ident as PolicyIdent, IdentifierPolicy, MySqlPolicy};
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-    FunctionArguments, Ident, JoinConstraint, JoinOperator, ObjectName, OrderByKind, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor,
-    TableWithJoins, Visit, VisitMut, Visitor, VisitorMut, With,
+    FunctionArguments, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart,
+    OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetOperator, TableAlias, TableFactor, TableWithJoins, Visit, VisitMut, Visitor,
+    VisitorMut, With,
 };
 
+use super::information_schema;
 use super::{catalog::Schemas, query_error};
 type Ctes = BTreeMap<String, Vec<Ident>>;
 
@@ -72,8 +74,15 @@ pub(super) fn check_read_only(query: &Query) -> Result<()> {
 
 // Resolve CTE aliases before DataFusion's exact-name lookup. Collect only
 // catalog tables, so table-valued function names never become snapshot lookups.
-pub(super) fn resolve_tables(query: &mut Query) -> Result<BTreeSet<ObjectName>> {
-    collect_tables(query, None)
+//
+// When `database` is the virtual `information_schema` (any ASCII case), rewrite
+// unqualified virtual view names to canonical lowercase. Qualified virtual
+// schema/view names are always rewritten to canonical form.
+pub(super) fn resolve_tables(
+    query: &mut Query,
+    database: Option<&str>,
+) -> Result<BTreeSet<ObjectName>> {
+    collect_tables(query, None, database)
 }
 
 // Like `resolve_tables`, but also qualifies every unqualified catalog table with
@@ -83,18 +92,43 @@ pub(super) fn resolve_view_tables(
     query: &mut Query,
     database: &str,
 ) -> Result<BTreeSet<ObjectName>> {
-    collect_tables(query, Some(Ident::new(database)))
+    collect_tables(query, Some(Ident::new(database)), None)
 }
 
-fn collect_tables(query: &mut Query, qualify: Option<Ident>) -> Result<BTreeSet<ObjectName>> {
-    #[derive(Default)]
-    struct Names {
+fn canonicalize_information_schema_name(name: &mut ObjectName, current_db: Option<&str>) {
+    match name.0.as_mut_slice() {
+        [ObjectNamePart::Identifier(db), ObjectNamePart::Identifier(table)] => {
+            if information_schema::matches_schema_name(&db.value) {
+                db.value = information_schema::SCHEMA_NAME.to_owned();
+                if let Some(view) = information_schema::canonical_view_name(&table.value) {
+                    table.value = view.to_owned();
+                }
+            }
+        }
+        [ObjectNamePart::Identifier(table)] => {
+            if current_db.is_some_and(information_schema::matches_schema_name)
+                && let Some(view) = information_schema::canonical_view_name(&table.value)
+            {
+                table.value = view.to_owned();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_tables(
+    query: &mut Query,
+    qualify: Option<Ident>,
+    current_db: Option<&str>,
+) -> Result<BTreeSet<ObjectName>> {
+    struct Names<'a> {
         ctes: Vec<Ident>,
         frames: Vec<(usize, Option<With>)>,
         tables: BTreeSet<ObjectName>,
         qualify: Option<Ident>,
+        current_db: Option<&'a str>,
     }
-    impl VisitorMut for Names {
+    impl<'a> VisitorMut for Names<'a> {
         type Break = Error;
 
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Error> {
@@ -135,7 +169,7 @@ fn collect_tables(query: &mut Query, qualify: Option<Ident>) -> Result<BTreeSet<
                 name, args: None, ..
             } = factor
             {
-                if let [sqlparser::ast::ObjectNamePart::Identifier(ident)] = name.0.as_mut_slice()
+                if let [ObjectNamePart::Identifier(ident)] = name.0.as_mut_slice()
                     && let Some(cte) = self.ctes.iter().rev().find(|cte| matches(ident, cte))
                 {
                     *ident = cte.clone();
@@ -145,9 +179,10 @@ fn collect_tables(query: &mut Query, qualify: Option<Ident>) -> Result<BTreeSet<
                     {
                         name.0.insert(
                             0,
-                            sqlparser::ast::ObjectNamePart::Identifier(database.clone()),
+                            ObjectNamePart::Identifier(database.clone()),
                         );
                     }
+                    canonicalize_information_schema_name(name, self.current_db);
                     self.tables.insert(name.clone());
                 }
             }
@@ -155,8 +190,11 @@ fn collect_tables(query: &mut Query, qualify: Option<Ident>) -> Result<BTreeSet<
         }
     }
     let mut names = Names {
+        ctes: Vec::new(),
+        frames: Vec::new(),
+        tables: BTreeSet::new(),
         qualify,
-        ..Names::default()
+        current_db,
     };
     flow_result(VisitMut::visit(query, &mut names))?;
     Ok(names.tables)

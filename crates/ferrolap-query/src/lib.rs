@@ -7,8 +7,8 @@ mod information_schema;
 mod nlj_spill;
 pub use catalog::table_schema;
 pub use information_schema::{
-    SCHEMA_NAME as INFORMATION_SCHEMA_NAME, VirtualViewColumn, show_table_names,
-    virtual_view_columns,
+    SCHEMA_NAME as INFORMATION_SCHEMA_NAME, VirtualViewColumn, canonical_view_name,
+    matches_schema_name, show_table_names, virtual_view_columns,
 };
 mod files;
 mod float_cmp;
@@ -355,7 +355,7 @@ impl DataFusionExecutor {
         variables: SystemVariables,
     ) -> Result<SessionContext> {
         identifiers::check_read_only(query)?;
-        let references = identifiers::resolve_tables(query)?;
+        let references = identifiers::resolve_tables(query, database)?;
 
         let mut config = SessionConfig::new()
             .with_create_default_catalog_and_schema(false)

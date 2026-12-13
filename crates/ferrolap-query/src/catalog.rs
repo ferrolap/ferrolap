@@ -58,7 +58,13 @@ pub(super) async fn bind_tables(
         .map(|name| (name, Vec::new()))
         .collect();
     while let Some((name, path)) = stack.pop() {
-        let (db_name, table_name) = resolve_names(name.clone(), database)?;
+        let (mut db_name, mut table_name) = resolve_names(name.clone(), database)?;
+        if information_schema::matches_schema_name(&db_name) {
+            db_name = information_schema::SCHEMA_NAME.to_owned();
+            if let Some(view) = information_schema::canonical_view_name(&table_name) {
+                table_name = view.to_owned();
+            }
+        }
         let key = (db_name.clone(), table_name.clone());
         if path.iter().any(|existing| existing == &key) {
             return Err(view_cycle(&table_name));

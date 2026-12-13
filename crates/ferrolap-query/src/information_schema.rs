@@ -20,8 +20,32 @@ use ferrolap_types::LogicalType;
 use super::catalog::Schemas;
 use super::query_error;
 
-/// Case-sensitive database name of the virtual MySQL `information_schema`.
+/// Canonical (lowercase) database name of the virtual MySQL `information_schema`.
+///
+/// Callers match incoming names with [`matches_schema_name`] and rewrite to this
+/// spelling before binding or registering.
 pub const SCHEMA_NAME: &str = "information_schema";
+
+/// Returns true when `name` is the virtual schema under ASCII case-folding.
+pub fn matches_schema_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(SCHEMA_NAME)
+}
+
+/// Canonical lowercase view name when `name` is one of the three virtual views.
+///
+/// Only meaningful after the database has already been resolved as the virtual
+/// schema. Unknown names such as `views` / `VIEWS` return `None`.
+pub fn canonical_view_name(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("schemata") {
+        Some("schemata")
+    } else if name.eq_ignore_ascii_case("tables") {
+        Some("tables")
+    } else if name.eq_ignore_ascii_case("columns") {
+        Some("columns")
+    } else {
+        None
+    }
+}
 
 const CATALOG_NAME: &str = "def";
 const CHARSET: &str = "utf8mb4";
@@ -37,13 +61,15 @@ pub(super) async fn register(
     if requested.is_empty() {
         return Ok(());
     }
+    let mut canonical = BTreeSet::new();
     for name in requested {
-        if !matches!(name.as_str(), "schemata" | "tables" | "columns") {
+        let Some(view) = canonical_view_name(name) else {
             return Err(Error::new(
                 ErrorKind::TableNotFound,
                 format!("table '{SCHEMA_NAME}.{name}' not found"),
             ));
-        }
+        };
+        canonical.insert(view);
     }
 
     let databases = store.list_databases().await?;
@@ -70,7 +96,7 @@ pub(super) async fn register(
     };
 
     for (name, provider) in providers {
-        if !requested.contains(name) {
+        if !canonical.contains(name) {
             continue;
         }
         let _ = schema_provider.deregister_table(name);
@@ -390,9 +416,9 @@ pub struct VirtualViewColumn {
 /// Columns of the `information_schema` virtual view `view`, in ordinal order.
 ///
 /// Returns `None` when `view` is not one of `schemata`, `tables`, or `columns`.
-/// The match is case-sensitive, like the view lookup in query planning.
+/// Matching is ASCII case-insensitive once the database is the virtual schema.
 pub fn virtual_view_columns(view: &str) -> Option<Vec<VirtualViewColumn>> {
-    let defs = match view {
+    let defs = match canonical_view_name(view)? {
         "schemata" => SCHEMATA_COLUMNS,
         "tables" => TABLES_COLUMNS,
         "columns" => COLUMNS_COLUMNS,
@@ -597,4 +623,30 @@ fn i64_col(values: Vec<Option<i64>>) -> ArrayRef {
 
 fn null_i64_col(n: usize) -> ArrayRef {
     Arc::new(Int64Array::from(vec![None; n]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SCHEMA_NAME, canonical_view_name, matches_schema_name, virtual_view_columns};
+
+    #[test]
+    fn schema_name_matches_ascii_case_variants() {
+        assert!(matches_schema_name(SCHEMA_NAME));
+        assert!(matches_schema_name("INFORMATION_SCHEMA"));
+        assert!(matches_schema_name("Information_Schema"));
+        assert!(!matches_schema_name("information_schema_x"));
+        assert!(!matches_schema_name("Information Schema"));
+    }
+
+    #[test]
+    fn view_names_match_ascii_case_variants() {
+        assert_eq!(canonical_view_name("TABLES"), Some("tables"));
+        assert_eq!(canonical_view_name("Columns"), Some("columns"));
+        assert_eq!(canonical_view_name("SCHEMATA"), Some("schemata"));
+        assert_eq!(canonical_view_name("tables"), Some("tables"));
+        assert_eq!(canonical_view_name("views"), None);
+        assert_eq!(canonical_view_name("VIEWS"), None);
+        assert!(virtual_view_columns("TABLES").is_some());
+        assert!(virtual_view_columns("VIEWS").is_none());
+    }
 }

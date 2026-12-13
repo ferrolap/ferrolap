@@ -24,9 +24,9 @@ use ferrolap_catalog::{
     MetaTxnManager, ReadOptions, TableMeta, TxnManager, TxnOwner, table_head_key,
 };
 use ferrolap_common::{
-    Config, DbId, Error, ErrorKind, LoadJob, LoadStatus, OpsMetrics, QueryStatus, Result,
-    SchedulingGroupId, StmtKind, StorageCompactionConfig, TableId, TxnId, WireProtocol,
-    parse_duration,
+    AlreadyExistsTarget, Config, DbId, Error, ErrorKind, LoadJob, LoadStatus, OpsMetrics,
+    QueryStatus, Result, SchedulingGroupId, StmtKind, StorageCompactionConfig, TableId, TxnId,
+    WireProtocol, parse_duration,
 };
 use ferrolap_protocol::{
     Credential, IdentifierPolicyKind, PreparedInfo, Principal, ProtocolConnection, QueryBackend,
@@ -36,7 +36,8 @@ use ferrolap_protocol::{
 pub use ferrolap_query::{BuildParquetExec, ParquetScan};
 use ferrolap_query::{
     DataFusionExecutor, INFORMATION_SCHEMA_NAME, PreparedParam, PreparedPlan, QueryCatalog,
-    QueryContext, QueryExecutor, SystemVariables, ViewValidation, show_table_names,
+    QueryContext, QueryExecutor, SystemVariables, ViewValidation, matches_schema_name,
+    show_table_names,
 };
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
@@ -1481,9 +1482,12 @@ impl Engine {
     }
 
     async fn select_session_database(&self, state: &SessionState, name: &str) -> Result<()> {
-        if name != INFORMATION_SCHEMA_NAME {
+        let name = if matches_schema_name(name) {
+            INFORMATION_SCHEMA_NAME
+        } else {
             self.database(name).await?;
-        }
+            name
+        };
         *state.database.lock().unwrap() = Some(name.to_owned());
         Ok(())
     }
@@ -1695,6 +1699,36 @@ impl EmbeddedSession<'_> {
                 self.admin_compact(name).await
             }
             ParsedStatement::Ddl(ddl) => {
+                if let ferrolap_catalog::Ddl::CreateDatabase {
+                    name,
+                    if_not_exists,
+                } = &ddl
+                {
+                    if matches_schema_name(name) {
+                        if *if_not_exists {
+                            return Ok(command_complete());
+                        }
+                        return Err(Error::already_exists(
+                            AlreadyExistsTarget::Database,
+                            format!("database '{name}' already exists"),
+                        ));
+                    }
+                }
+                if let ferrolap_catalog::Ddl::DropDatabase { name, if_exists, .. } = &ddl {
+                    // Prefer the virtual schema. Drop an exact-name user database if one
+                    // exists; otherwise refuse to drop the virtual schema.
+                    if matches_schema_name(name)
+                        && engine.catalog.database_by_name(name).await?.is_none()
+                    {
+                        if *if_exists {
+                            return Ok(command_complete());
+                        }
+                        return Err(Error::new(
+                            ErrorKind::DatabaseNotFound,
+                            format!("database '{name}' not found"),
+                        ));
+                    }
+                }
                 // CREATE VIEW validates under the catalog's name claim, so an
                 // invalid CREATE OR REPLACE leaves the previous definition in place.
                 let validator = ViewValidation {
@@ -1749,7 +1783,7 @@ impl EmbeddedSession<'_> {
                     let current = current.ok_or_else(|| {
                         Error::new(ErrorKind::DatabaseNotFound, "no database selected")
                     })?;
-                    if current == INFORMATION_SCHEMA_NAME {
+                    if matches_schema_name(&current) {
                         names(
                             &format!("Tables_in_{INFORMATION_SCHEMA_NAME}"),
                             show_table_names(),
@@ -2095,15 +2129,20 @@ impl Engine {
                 "only MySQL dialect and identifier rules are implemented in phase 0; PostgreSQL is planned for phase 3",
             ));
         }
-        if let Some(name) = opts.initial_db.as_deref() {
-            self.database(name).await?;
-        }
+        let initial_db = match opts.initial_db {
+            Some(name) if matches_schema_name(&name) => Some(INFORMATION_SCHEMA_NAME.to_owned()),
+            Some(name) => {
+                self.database(&name).await?;
+                Some(name)
+            }
+            None => None,
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let user = who.user;
         let function_id = connection
             .as_ref()
             .map_or(id, |connection| u64::from(connection.id()));
-        let mut state = SessionState::new(function_id, user.clone(), opts.initial_db);
+        let mut state = SessionState::new(function_id, user.clone(), initial_db);
         state.connection = connection;
         state.host = opts.client.host;
         let state = Arc::new(state);

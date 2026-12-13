@@ -1,7 +1,10 @@
 use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::SchemaRef;
-use ferrolap_common::ErrorKind;
-use ferrolap_protocol::QueryOutput;
+use ferrolap_common::{AlreadyExistsTarget, ErrorKind};
+use ferrolap_protocol::{
+    ClientInfo, IdentifierPolicyKind, Principal, QueryBackend, QueryOutput, SessionHandle,
+    SessionOptions, SqlDialectKind,
+};
 use futures::StreamExt;
 
 use super::*;
@@ -347,19 +350,29 @@ async fn information_schema_unknown_table_and_wrong_case_name() {
         .unwrap();
     assert_eq!(err.kind(), &ErrorKind::TableNotFound);
 
-    let err = session
-        .execute_sql("SELECT * FROM information_schema.TABLES")
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(err.kind(), &ErrorKind::TableNotFound);
+    // 虚拟视图名按 ASCII 大小写不敏感匹配。
+    let tables = column_strings(
+        &session,
+        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'information_schema' ORDER BY TABLE_NAME",
+        "TABLE_NAME",
+    )
+    .await;
+    assert_eq!(tables, vec!["columns".to_owned(), "schemata".to_owned(), "tables".to_owned()]);
 
-    let err = session
+    session
         .execute_sql("USE Information_Schema")
         .await
-        .err()
         .unwrap();
-    assert_eq!(err.kind(), &ErrorKind::DatabaseNotFound);
+    // 会话当前库保存规范小写，随后 SHOW TABLES / 未限定查询可用。
+    let shown = column_strings(&session, "SHOW TABLES", "Tables_in_information_schema").await;
+    assert_eq!(shown, vec!["columns".to_owned(), "schemata".to_owned(), "tables".to_owned()]);
+    let schemas = column_strings(
+        &session,
+        "SELECT SCHEMA_NAME FROM schemata ORDER BY SCHEMA_NAME",
+        "SCHEMA_NAME",
+    )
+    .await;
+    assert!(schemas.contains(&"information_schema".to_owned()));
 }
 
 /// 把 `SHOW COLUMNS` / `DESC` 结果的每一行取成文本（NULL 记为 None）。
@@ -575,8 +588,6 @@ async fn show_columns_unknown_information_schema_view_is_table_not_found() {
         "SHOW FULL COLUMNS FROM information_schema.views",
         "DESC information_schema.views",
         "DESCRIBE information_schema.views",
-        "SHOW COLUMNS FROM information_schema.TABLES",
-        "DESC information_schema.Schemata",
     ] {
         assert_eq!(
             session.execute_sql(sql).await.err().unwrap().kind(),
@@ -584,14 +595,29 @@ async fn show_columns_unknown_information_schema_view_is_table_not_found() {
             "{sql}"
         );
     }
+
+    // 虚拟视图名大小写变体应成功。
+    for sql in [
+        "SHOW COLUMNS FROM information_schema.TABLES",
+        "DESC information_schema.Schemata",
+        "DESC Information_Schema.schemata",
+    ] {
+        let (names, rows) = described_rows(&session, sql).await;
+        assert_eq!(names, ["Field", "Type", "Null", "Key", "Default", "Extra"], "{sql}");
+        assert!(!rows.is_empty(), "{sql}");
+    }
+
     session.execute_sql("USE information_schema").await.unwrap();
-    for sql in ["SHOW COLUMNS FROM views", "DESC views", "DESCRIBE TABLES"] {
+    for sql in ["SHOW COLUMNS FROM views", "DESC views"] {
         assert_eq!(
             session.execute_sql(sql).await.err().unwrap().kind(),
             &ErrorKind::TableNotFound,
             "{sql}"
         );
     }
+    let (names, rows) = described_rows(&session, "DESCRIBE TABLES").await;
+    assert_eq!(names, ["Field", "Type", "Null", "Key", "Default", "Extra"]);
+    assert!(!rows.is_empty());
 
     // 当前库不是 information_schema 时，未限定的视图名仍按当前库查 catalog。
     session.execute_sql("CREATE DATABASE App").await.unwrap();
@@ -605,15 +631,9 @@ async fn show_columns_unknown_information_schema_view_is_table_not_found() {
             .kind(),
         &ErrorKind::TableNotFound
     );
-    assert_eq!(
-        session
-            .execute_sql("DESC Information_Schema.schemata")
-            .await
-            .err()
-            .unwrap()
-            .kind(),
-        &ErrorKind::DatabaseNotFound
-    );
+    // 限定名仍可按大小写不敏感规则描述虚拟视图。
+    let (_, rows) = described_rows(&session, "DESC Information_Schema.schemata").await;
+    assert!(!rows.is_empty());
 }
 
 #[tokio::test]
@@ -698,4 +718,230 @@ async fn show_columns_user_tables_unchanged_by_information_schema_support() {
     assert_eq!(rows[0][0], text("Id"));
     let (_, rows) = described_rows(&session, "SHOW COLUMNS FROM information_schema.tables").await;
     assert_eq!(rows.len(), 21);
+}
+
+#[tokio::test]
+async fn information_schema_accepts_uppercase_qualified_names() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE App").await.unwrap();
+
+    for (sql, column) in [
+        (
+            "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME",
+            "SCHEMA_NAME",
+        ),
+        (
+            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'information_schema' ORDER BY TABLE_NAME",
+            "TABLE_NAME",
+        ),
+        (
+            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'schemata' ORDER BY ORDINAL_POSITION",
+            "COLUMN_NAME",
+        ),
+        (
+            "SELECT SCHEMA_NAME FROM `INFORMATION_SCHEMA`.`SCHEMATA` ORDER BY SCHEMA_NAME",
+            "SCHEMA_NAME",
+        ),
+    ] {
+        let values = column_strings(&session, sql, column).await;
+        assert!(!values.is_empty(), "{sql}");
+    }
+
+    session
+        .execute_sql("USE INFORMATION_SCHEMA")
+        .await
+        .unwrap();
+    let shown = column_strings(&session, "SHOW TABLES", "Tables_in_information_schema").await;
+    assert_eq!(
+        shown,
+        vec![
+            "columns".to_owned(),
+            "schemata".to_owned(),
+            "tables".to_owned()
+        ]
+    );
+    let schemas = column_strings(
+        &session,
+        "SELECT SCHEMA_NAME FROM schemata ORDER BY SCHEMA_NAME",
+        "SCHEMA_NAME",
+    )
+    .await;
+    assert!(schemas.contains(&"App".to_owned()));
+    assert!(schemas.contains(&"information_schema".to_owned()));
+}
+
+#[tokio::test]
+async fn information_schema_predicate_string_stays_case_sensitive() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    // 谓词字符串不是标识符：大写库名不会匹配规范小写的 SCHEMA_NAME。
+    let rows = column_strings(
+        &session,
+        "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME = 'INFORMATION_SCHEMA'",
+        "SCHEMA_NAME",
+    )
+    .await;
+    assert!(rows.is_empty());
+    let rows = column_strings(
+        &session,
+        "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME = 'information_schema'",
+        "SCHEMA_NAME",
+    )
+    .await;
+    assert_eq!(rows, vec!["information_schema".to_owned()]);
+}
+
+#[tokio::test]
+async fn create_database_rejects_information_schema_case_variants() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "CREATE DATABASE information_schema",
+        "CREATE DATABASE INFORMATION_SCHEMA",
+        "CREATE DATABASE Information_Schema",
+        "CREATE DATABASE `INFORMATION_SCHEMA`",
+    ] {
+        let err = session.execute_sql(sql).await.err().unwrap();
+        assert!(
+            matches!(
+                err.kind(),
+                ErrorKind::AlreadyExists(AlreadyExistsTarget::Database)
+            ),
+            "{sql}: {err:?}"
+        );
+    }
+    session
+        .execute_sql("CREATE DATABASE IF NOT EXISTS INFORMATION_SCHEMA")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn drop_database_does_not_remove_virtual_information_schema() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "DROP DATABASE information_schema",
+        "DROP DATABASE INFORMATION_SCHEMA",
+        "DROP DATABASE Information_Schema",
+    ] {
+        let err = session.execute_sql(sql).await.err().unwrap();
+        assert_eq!(err.kind(), &ErrorKind::DatabaseNotFound, "{sql}");
+    }
+    session
+        .execute_sql("DROP DATABASE IF EXISTS INFORMATION_SCHEMA")
+        .await
+        .unwrap();
+    // 虚拟库仍可查询。
+    let schemas = column_strings(
+        &session,
+        "SELECT SCHEMA_NAME FROM information_schema.schemata",
+        "SCHEMA_NAME",
+    )
+    .await;
+    assert!(schemas.contains(&"information_schema".to_owned()));
+}
+
+#[tokio::test]
+async fn connection_initial_db_accepts_information_schema_case_variants() {
+    let engine = Engine::open();
+    for name in ["information_schema", "INFORMATION_SCHEMA", "Information_Schema"] {
+        let session = engine
+            .open_session(
+                Principal {
+                    user: "root".to_owned(),
+                },
+                SessionOptions {
+                    dialect: SqlDialectKind::MySql,
+                    ident_policy: IdentifierPolicyKind::MySql,
+                    client: ClientInfo {
+                        user: "root".to_owned(),
+                        host: "127.0.0.1".to_owned(),
+                    },
+                    initial_db: Some(name.to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        let shown = column_strings_backend(&engine, &session, "SHOW TABLES").await;
+        assert_eq!(
+            shown,
+            vec![
+                "columns".to_owned(),
+                "schemata".to_owned(),
+                "tables".to_owned()
+            ],
+            "{name}"
+        );
+        engine.close_session(session).await;
+    }
+}
+
+#[tokio::test]
+async fn prepared_select_accepts_information_schema_case_variants() {
+    let engine = Engine::open();
+    let session = engine
+        .open_session(
+            Principal {
+                user: "root".to_owned(),
+            },
+            SessionOptions {
+                dialect: SqlDialectKind::MySql,
+                ident_policy: IdentifierPolicyKind::MySql,
+                client: ClientInfo {
+                    user: "root".to_owned(),
+                    host: "127.0.0.1".to_owned(),
+                },
+                initial_db: None,
+            },
+        )
+        .await
+        .unwrap();
+    let prepared = engine
+        .prepare(
+            &session,
+            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'information_schema' ORDER BY TABLE_NAME",
+        )
+        .await
+        .unwrap();
+    let output = engine
+        .execute_prepared(&session, prepared.id, vec![])
+        .await
+        .unwrap();
+    let values = backend_column_strings(output, 0).await;
+    assert_eq!(
+        values,
+        vec![
+            Some("columns".to_owned()),
+            Some("schemata".to_owned()),
+            Some("tables".to_owned())
+        ]
+    );
+    engine.close_session(session).await;
+}
+
+async fn column_strings_backend(
+    engine: &Engine,
+    session: &SessionHandle,
+    sql: &str,
+) -> Vec<String> {
+    backend_column_strings(engine.execute(session, sql).await.unwrap(), 0)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+async fn backend_column_strings(output: QueryOutput, column: usize) -> Vec<Option<String>> {
+    let batch = batch(output).await;
+    let values = batch
+        .column(column)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    values
+        .iter()
+        .map(|value| value.map(str::to_owned))
+        .collect()
 }
