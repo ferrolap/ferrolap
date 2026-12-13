@@ -8,6 +8,7 @@
 > **版本记录**：v1.4.7（2026-11-28，架构师对 M4 文件级浮点裁剪定案门禁 B+C）在执行器已按数值序对齐、且结果等价矩阵通过之后，打开文件级浮点 min/max 裁剪（保守规则见存储 r3.21 §8.6）。存储主引用改为 **r3.21**。不定 MIN/MAX 聚合语义，不打开 S10。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。Q-T13 仍开放。
 > **版本记录**：2026-12-13，架构师对 M7 `information_schema` 库名和视图名大小写的裁定。写入 §3.3。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-information-schema-case.md`。
 > **版本记录**：2026-12-13，架构师对 M7 Connector/J `DatabaseMetaData` 在大小写匹配落地后暴露的两个规划失败的裁定。写入 §3.4。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-planning.md`。
+> **版本记录**：2026-12-13，架构师对 M7 规划实现后 `information_schema` 的 `getTables` 返回 0 行的裁定。写入 §3.4。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-system-view.md`。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
@@ -236,6 +237,16 @@ PG 会话（阶段 3）用 `PgPolicy`：直接打开 `enable_ident_normalization
 同一条 `getColumns` 语句里尚未执行到的语法纳入本次裁定，范围限于抓包已经出现的写法。`IF` 已注册，保持现有三参数语义。`CONCAT` 和 `UPPER` 在当前构建中可用，这些语句要求它们能够规划并执行，不借这次扩展其他字符串函数。9.7.0 在 `IS_NULLABLE` 的等值比较和 `EXTRA` 的 `LIKE` 上写了 `COLLATE utf8mb4_general_ci`。表达式上的这一 `COLLATE` 必须被接受，不能报不支持的语法节点；该校对规则下的比较对 ASCII 字母大小写不敏感。其他校对规则名称本次不纳入。没有 `COLLATE` 的谓词字符串比较不因本条改变。
 
 虚拟视图在 `information_schema.tables` 中的 `TABLE_TYPE` 仍为 `SYSTEM VIEW`。按别名过滤后，`getTables` 对 `information_schema` 且类型列表为 `'VIEW','SYSTEM TABLE','TABLE'` 的调用，仍可能得到 0 行。本条不改这个 `TABLE_TYPE` 取值。规划成功不等于 `getTables`、`getColumns` 的结果已经符合预期。本次只写设计，不改生产代码，不裁定 `ALTER TABLE ADD/DROP COLUMN`，也不是图形客户端验收。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-planning.md`。
+
+**`information_schema` 的 `getTables` 返回 0 行（架构师 2026-12-13 裁定，M7）**：规划实现后的重测中，Connector/J 8.4.0 和 9.7.0 的六个 `DatabaseMetaData` 调用都没有抛 `SQLException`。用户库 `m7_jdbc_metadata` 的 `getTables` 返回 1 行，`TABLE_NAME=orders`，`TABLE_TYPE=TABLE`。`information_schema` 的 `getTables` 返回 0 行。两版抓包原文都是 `WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'columns' HAVING TABLE_TYPE IN ('VIEW','SYSTEM TABLE','TABLE',null,null)`。探测后的直连查询显示，`columns`、`schemata`、`tables` 的源列 `TABLE_TYPE` 都是 `SYSTEM VIEW`，套上驱动的 `CASE` 别名后仍是 `SYSTEM VIEW`，不在上述列表里。上一段保留 `SYSTEM VIEW`，是当时没有裁定这个结果；本段取代那一保留。
+
+这次 `information_schema` 的 `getTables` 必须返回 `columns`。该调用按表名 `columns` 查找，类型列表包含 `VIEW`。`columns` 是已经提供的虚拟视图，同一轮里对 `information_schema.columns` 的 `getColumns` 返回了 22 行。对象存在、列元数据可读，而按包含 `VIEW` 的类型列表列举时得到 0 行，客户端会把它当成不存在。0 行不能保留。`schemata` 和 `tables` 与 `columns` 使用同一源列取值，适用同一规则。
+
+改的是源列 `TABLE_TYPE`。三张虚拟视图在 `information_schema.tables` 中的 `TABLE_TYPE` 从 `SYSTEM VIEW` 改为 `VIEW`。不采用只改驱动别名能看到的取值：抓包中的别名是驱动发出的 `CASE`，`ELSE` 分支返回源列，服务端不能在不改源列、也不改写客户端语句的情况下单独改变别名结果。也不在 `HAVING` 里把 `SYSTEM VIEW` 当作 `VIEW` 匹配：那样即使留下这一行，返回给客户端的 `TABLE_TYPE` 仍是 `SYSTEM VIEW`，不是该调用请求的类型。用户表的源列仍为 `BASE TABLE`，用户库 `getTables` 的别名结果仍为 `TABLE`。
+
+直接查询 `information_schema.tables` 时，这三张虚拟视图的 `TABLE_TYPE` 也改为 `VIEW`，不再是 `SYSTEM VIEW`。源列和别名使用同一个生成值，不保留两套取值。用户指南 `docs/user-guide/connect.md` 中「这三张虚拟表自身的 `TABLE_TYPE` 为 `SYSTEM VIEW`」要在实现落地时改成 `VIEW`。本裁定只写设计，不改该用户指南，也不改生产代码。
+
+`getSchemas` 的 0 行来自驱动自身：8.4.0 在前后标记之间没有向服务端发 SQL；9.7.0 发出的是 `INFORMATION_SCHEMA.SCHEMATA WHERE FALSE`。这不是服务端漏返回，不纳入本条。`getColumns` 的行数只记录，尚未逐列比对。本条不把 Connector/J、Go 驱动或图形客户端写成已经验收通过，也不裁定 `ALTER TABLE ADD/DROP COLUMN`。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-system-view.md`。
 
 label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, label, existing_txn, existing_state })`（`retryable=false`），协议层按 MVP §6.6 映射：
 
