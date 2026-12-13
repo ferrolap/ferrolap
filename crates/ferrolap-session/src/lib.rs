@@ -60,7 +60,7 @@ use ferrolap_types::attach_logical_type_metadata;
 pub use manifest_merge::ManifestMergeStats;
 use object_store::{ObjectStore, memory::InMemory};
 use sqlparser::ast::{
-    BeginTransactionKind, DescribeAlias, KillType, ObjectName, SetExpr, ShowCreateObject,
+    BeginTransactionKind, DescribeAlias, Ident, KillType, ObjectName, SetExpr, ShowCreateObject,
     ShowStatementOptions, Statement, Use,
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -280,6 +280,8 @@ struct SessionState {
     cancel: CancellationToken,
     /// Session-local prepared statements (QE §3.5). Not shared across sessions.
     prepared: Mutex<PreparedCache>,
+    /// Diagnostics from the previous statement for `SHOW WARNINGS` (MVP §6.7 / M7).
+    last_warnings: Mutex<Vec<variables::SessionWarning>>,
 }
 
 /// Per-session prepared statement ids and cached logical plans.
@@ -308,6 +310,7 @@ impl SessionState {
             host: String::new(),
             cancel: CancellationToken::new(),
             prepared: Mutex::new(PreparedCache::default()),
+            last_warnings: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1600,6 +1603,11 @@ impl EmbeddedSession<'_> {
             ));
         }
         let statement = statements.pop().unwrap();
+        // MySQL diagnostics: replace the previous statement's warnings unless this
+        // statement is SHOW WARNINGS (which only reads them).
+        if !preserves_session_warnings(&statement) {
+            self.state.last_warnings.lock().unwrap().clear();
+        }
         // Control statements remain available while all query slots are occupied.
         let statement = match statement {
             ParsedStatement::Sql(ast) => match *ast {
@@ -1795,8 +1803,13 @@ impl EmbeddedSession<'_> {
                 Statement::ShowVariables { global, filter, .. } => {
                     variables::show(&self.state.variables.lock().unwrap(), global, filter)
                 }
+                Statement::ShowVariable { variable } if is_show_warnings(&variable) => {
+                    variables::show_warnings(&self.state.last_warnings.lock().unwrap())
+                }
                 Statement::Set(set) => {
-                    variables::set(&mut self.state.variables.lock().unwrap(), set)
+                    let mut vars = self.state.variables.lock().unwrap();
+                    let mut warnings = self.state.last_warnings.lock().unwrap();
+                    variables::set(&mut vars, set, &mut warnings)
                 }
                 statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
                     let variables = self.state.variables.lock().unwrap().clone();
@@ -2001,6 +2014,23 @@ fn database_name(name: &ObjectName) -> Result<&str> {
         _ => None,
     }
     .ok_or_else(|| Error::invalid_argument("expected a single database name"))
+}
+
+fn preserves_session_warnings(statement: &ParsedStatement) -> bool {
+    match statement {
+        ParsedStatement::Sql(ast) => match ast.as_ref() {
+            Statement::ShowVariable { variable } => is_show_warnings(variable),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_show_warnings(variable: &[Ident]) -> bool {
+    matches!(
+        variable,
+        [name] if name.value.eq_ignore_ascii_case("WARNINGS")
+    )
 }
 
 fn plain_show(options: &ShowStatementOptions) -> bool {

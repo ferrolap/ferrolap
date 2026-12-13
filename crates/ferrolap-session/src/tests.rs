@@ -2157,6 +2157,70 @@ async fn set_datafusion_config_variables_are_unsupported() {
 }
 
 #[tokio::test]
+async fn show_warnings_returns_rows_for_unknown_set_and_clears_after_success() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+
+    // No prior warning: empty result set, not Unsupported / 1235.
+    let empty = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(empty.num_rows(), 0);
+    assert_eq!(
+        empty
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        ["Level", "Code", "Message"]
+    );
+
+    assert!(matches!(
+        session
+            .execute_sql("SET unknown_setting = 7")
+            .await
+            .unwrap(),
+        QueryOutput::Affected { warnings: 1, .. }
+    ));
+    let warned = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(warned.num_rows(), 1);
+    assert_eq!(text_at(&warned, 0, 0), Some("Warning"));
+    let code = warned
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow::array::Int32Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(code, 1193);
+    assert_eq!(
+        text_at(&warned, 2, 0),
+        Some("Unknown system variable 'unknown_setting'")
+    );
+
+    // SHOW WARNINGS itself must not clear the diagnostics area.
+    let again = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(again.num_rows(), 1);
+
+    // A following successful statement with no warning clears them.
+    assert!(matches!(
+        session.execute_sql("SET autocommit = 1").await.unwrap(),
+        QueryOutput::Affected { warnings: 0, .. }
+    ));
+    let cleared = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(cleared.num_rows(), 0);
+
+    // datafusion.* SET stays Unsupported and must not populate SHOW WARNINGS.
+    let Err(error) = session
+        .execute_sql("SET datafusion.execution.batch_size = 1")
+        .await
+    else {
+        panic!("datafusion SET succeeded");
+    };
+    assert_eq!(error.kind(), &ErrorKind::Unsupported);
+    let after_unsupported = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(after_unsupported.num_rows(), 0);
+}
+
+#[tokio::test]
 async fn set_updates_only_the_current_session_and_warns_for_unknown_variables() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
