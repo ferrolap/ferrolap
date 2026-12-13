@@ -26,6 +26,8 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use ferrolap_storage_api::{PlannedFile, STORAGE_OBJECT_STORE_URL, ScanPlan};
+
+use crate::field_id_adapter::FieldIdPhysicalExprAdapterFactory;
 use object_store::ObjectMeta;
 
 /// [`STORAGE_OBJECT_STORE_URL`] 解析后的 `ObjectStoreUrl`。
@@ -90,6 +92,8 @@ pub fn build_parquet_exec(
         .with_file_groups(groups)
         .with_projection_indices(projection.map(<[usize]>::to_vec))?
         .with_limit(limit)
+        // O8 / S12：按 PARQUET_FIELD_ID_META_KEY 对齐；无 field id 的文件回退按列名。
+        .with_expr_adapter(Some(Arc::new(FieldIdPhysicalExprAdapterFactory)))
         .build();
     Ok(DataSourceExec::from_data_source(config))
 }

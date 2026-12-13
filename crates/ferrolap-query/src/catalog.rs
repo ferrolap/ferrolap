@@ -27,6 +27,7 @@ use ferrolap_storage_api::{
     ResolvedSnapshot, ScanRequest, SnapshotPinGuard, SnapshotSet, TableHandle, decode_table_head,
 };
 use ferrolap_types::{LogicalType, align_batch_to_schema, field_with_logical_type};
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use futures::TryStreamExt;
 
 use sqlparser::ast::{ObjectName, Query, Statement};
@@ -336,13 +337,23 @@ fn check_read_model(table: &TableMeta) -> Result<()> {
 }
 
 /// 从目录列生成查询使用的 Arrow 模式。
+///
+/// 每个字段带 `PARQUET_FIELD_ID_META_KEY` = `ColumnId`，供列存扫描的
+/// field-id 适配器在列改名后仍按 id 对齐（O8 / S12）。
 pub fn table_schema(table: &TableMeta) -> SchemaRef {
     Arc::new(Schema::new(
         table
             .columns
             .iter()
             .map(|column| {
-                field_with_logical_type(&column.name, &column.logical_type, column.nullable)
+                let field =
+                    field_with_logical_type(&column.name, &column.logical_type, column.nullable);
+                let mut metadata = field.metadata().clone();
+                metadata.insert(
+                    PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    column.id.0.to_string(),
+                );
+                field.with_metadata(metadata)
             })
             .collect::<Vec<_>>(),
     ))
