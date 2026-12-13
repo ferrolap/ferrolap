@@ -9,6 +9,7 @@
 > **版本记录**：2026-12-13，架构师对 M7 `information_schema` 库名和视图名大小写的裁定。写入 §3.3。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-information-schema-case.md`。
 > **版本记录**：2026-12-13，架构师对 M7 Connector/J `DatabaseMetaData` 在大小写匹配落地后暴露的两个规划失败的裁定。写入 §3.4。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-planning.md`。
 > **版本记录**：2026-12-13，架构师对 M7 规划实现后 `information_schema` 的 `getTables` 返回 0 行的裁定。写入 §3.4。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-system-view.md`。
+> **版本记录**：2026-12-13，架构师对 M7 Connector/J `DatabaseMetaData` 覆盖探测中新出现的失败的裁定。写入 §3.4。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-coverage.md`。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
@@ -247,6 +248,20 @@ PG 会话（阶段 3）用 `PgPolicy`：直接打开 `enable_ident_normalization
 直接查询 `information_schema.tables` 时，这三张虚拟视图的 `TABLE_TYPE` 也改为 `VIEW`，不再是 `SYSTEM VIEW`。源列和别名使用同一个生成值，不保留两套取值。用户指南 `docs/user-guide/connect.md` 中「这三张虚拟表自身的 `TABLE_TYPE` 为 `SYSTEM VIEW`」要在实现落地时改成 `VIEW`。本裁定只写设计，不改该用户指南，也不改生产代码。
 
 `getSchemas` 的 0 行来自驱动自身：8.4.0 在前后标记之间没有向服务端发 SQL；9.7.0 发出的是 `INFORMATION_SCHEMA.SCHEMATA WHERE FALSE`。这不是服务端漏返回，不纳入本条。`getColumns` 的行数只记录，尚未逐列比对。本条不把 Connector/J、Go 驱动或图形客户端写成已经验收通过，也不裁定 `ALTER TABLE ADD/DROP COLUMN`。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-system-view.md`。
+
+**`DatabaseMetaData` 覆盖探测中的新失败（架构师 2026-12-13 裁定，M7）**：更多方法探测的基线是 `258253983e7fdc5f90070cac3ef7886e6b1e0cde`，其父提交是 `448e3c8838b324fe09dd9b6b67fc690172f93c5a`。构建来源是父提交 `448e3c8`。Connector/J 8.4.0 和 9.7.0 的探测不是图形客户端验收。
+
+M7 必须补上 `information_schema.statistics`、`key_column_usage`、`table_constraints`、`referential_constraints`，使 `getPrimaryKeys`、`getIndexInfo`、`getImportedKeys`、`getExportedKeys`、`getCrossReference` 不再因 1146 失败。这四张虚拟视图名与已有三张一样，在虚拟库内按 ASCII 大小写不敏感匹配，驱动发出的大写名可以解析。`information_schema.tables` 和虚拟库的 `SHOW TABLES` 列出它们，`TABLE_TYPE` 为 `VIEW`。列、行来源和空结果见决策记录。没有主键时，`getPrimaryKeys` 返回 0 行。`DUPLICATE KEY` 的排序列不是主键，也不作为索引行列出。当前没有外键，外键类调用在视图存在后返回 0 行，不再返回 1146。阶段 0 仍不支持创建 `PRIMARY KEY`、`UNIQUE KEY` 和外键；本条只补元数据视图，不开放这些建表能力。
+
+`ROUTINES` 和 `PARAMETERS` 不纳入 M7。`getProcedures`、`getFunctions`、`getProcedureColumns`、`getFunctionColumns` 保持 1146 / 42S02。产品没有存储过程和存储函数，M7 不为此增加这两张虚拟视图。
+
+8.4.0 的 `getVersionColumns` 必须支持抓包中的单参数 `LCASE`。它是 `LOWER` 的别名：一个字符串参数，返回小写字符串，参数为 NULL 时返回 NULL，函数名大小写不敏感。抓包写法是 `LCASE(DATA_TYPE)`，并与小写字面量比较。不借这次扩展其他字符串函数。该语句的条件是 `EXTRA LIKE '%on update CURRENT_TIMESTAMP%'`，当前 `EXTRA` 为空串，规划成功后该调用应为 0 行。9.7.0 的同一调用不含 `LCASE`，已经未抛错并返回 0 行。`PARAMETERS` 语句里的 `LCASE` 在表缺失时没有执行到；本条支持 `LCASE`，但不因此把 `PARAMETERS` 纳入 M7。
+
+`getBestRowIdentifier(orders)` 的 0 行不改服务端。8.4.0 的 `SHOW COLUMNS` 已返回 3 行，0 行是驱动过滤后的结果。9.7.0 查询 `COLUMN_KEY = 'PRI'`，而 `orders` 是 `DUPLICATE KEY (id)`，排序列的 `COLUMN_KEY` 为 `MUL`，服务端 0 行符合该条件。不要把 `DUPLICATE KEY` 改成 `PRI`。
+
+整数列 JDBC `DECIMAL_DIGITS` 为 null、直连 `NUMERIC_SCALE` 为 0，不改服务端。整数的 `NUMERIC_SCALE` 保持 0。这个差别来自驱动对整数小数位数的呈现，不是服务端把小数位数写错。
+
+用户库 `getTables` 且 `tableNamePattern=col%` 返回 0 行，因为库里只有 `orders`，不改。`getTableTypes` 和 `getTypeInfo` 没有服务端 SQL。`getSchemas` 的 0 行仍是驱动自身行为。本条不把 Connector/J、Go 驱动或图形客户端写成已经验收通过，也不实现或裁定 `ALTER TABLE ADD/DROP COLUMN`。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-coverage.md`。
 
 label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, label, existing_txn, existing_state })`（`retryable=false`），协议层按 MVP §6.6 映射：
 
