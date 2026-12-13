@@ -95,25 +95,6 @@ async fn current_snapshot(
     (head, snapshot)
 }
 
-async fn data_file_paths(engine: &Engine) -> Vec<String> {
-    let (_, snap) = current_snapshot(engine).await;
-    let mut paths = Vec::new();
-    for manifest_ref in &snap.manifests {
-        let get = engine
-            .objects
-            .get(&ObjectPath::from(manifest_ref.path.as_str()))
-            .await
-            .unwrap();
-        let bytes = get.bytes().await.unwrap();
-        let manifest = decode_manifest(&manifest_ref.path, &bytes).unwrap();
-        for file in manifest.files {
-            paths.push(file.path);
-        }
-    }
-    paths.sort();
-    paths
-}
-
 fn session_options(initial_db: Option<&str>) -> SessionOptions {
     SessionOptions {
         dialect: SqlDialectKind::MySql,
@@ -405,13 +386,19 @@ async fn alter_concurrent_insert_still_commits() {
         .open_session(root_principal(), session_options(Some("Db")))
         .await
         .unwrap();
+    // SELECT * 在 ALTER 后重新规划会多出 Extra，因此能区分是否复用 PREPARE 时的列集合。
     let prepared = engine
-        .prepare(&proto, "SELECT Id, Name FROM T ORDER BY Id")
+        .prepare(&proto, "SELECT * FROM T ORDER BY Id")
         .await
         .unwrap();
     assert_eq!(
-        prepared.columns.fields().len(),
-        2,
+        prepared
+            .columns
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>(),
+        ["Id", "Name"],
         "PREPARE 应绑定 ALTER 前的两列: {:?}",
         prepared.columns
     );
@@ -510,10 +497,30 @@ async fn alter_concurrent_insert_still_commits() {
     else {
         panic!("expected rows");
     };
-    assert_eq!(schema.fields().len(), 2, "{schema:?}");
-    assert!(schema.fields().iter().all(|f| f.name() != "Extra"));
-    let prepared_batch = batch(QueryOutput::Rows { schema, stream }).await;
+    assert_eq!(
+        schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>(),
+        ["Id", "Name"],
+        "EXECUTE 须复用 PREPARE 时的列集合，不含 ALTER 新增的 Extra: {schema:?}"
+    );
+    let prepared_batch = batch(QueryOutput::Rows {
+        schema: Arc::clone(&schema),
+        stream,
+    })
+    .await;
     assert_eq!(prepared_batch.num_columns(), 2);
+    assert_eq!(
+        prepared_batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>(),
+        ["Id", "Name"]
+    );
 
     // 之后新查询使用当前列集合。
     let QueryOutput::Rows { schema, .. } = session.execute_sql("SELECT * FROM T").await.unwrap()
@@ -608,6 +615,60 @@ async fn alter_rejects_unsupported_forms() {
     assert_eq!(err.kind(), &ErrorKind::TableNotFound, "{err}");
 }
 
+/// 返回当前 Snapshot 中每个数据文件：(路径, 所属 Manifest 的 schema_version)。
+async fn data_files_with_schema_version(engine: &Engine) -> Vec<(String, u32)> {
+    let (_, snap) = current_snapshot(engine).await;
+    let mut files = Vec::new();
+    for manifest_ref in &snap.manifests {
+        let get = engine
+            .objects
+            .get(&ObjectPath::from(manifest_ref.path.as_str()))
+            .await
+            .unwrap();
+        let bytes = get.bytes().await.unwrap();
+        let manifest = decode_manifest(&manifest_ref.path, &bytes).unwrap();
+        for file in manifest.files {
+            files.push((file.path, manifest.schema_version));
+        }
+    }
+    files.sort();
+    files
+}
+
+/// 读出内存引擎 Arrow IPC 数据文件中某个 INT 列的值；文件没有该列时返回 None。
+async fn ipc_int_column(engine: &Engine, path: &str, column: &str) -> Option<Vec<Option<i32>>> {
+    use arrow::ipc::reader::StreamReader;
+    use std::io::Cursor;
+
+    let bytes = engine
+        .objects
+        .get(&ObjectPath::from(path))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let reader = StreamReader::try_new(Cursor::new(bytes), None).unwrap();
+    let mut values = Vec::new();
+    let mut present = false;
+    for batch in reader {
+        let batch = batch.unwrap();
+        let Ok(index) = batch.schema().index_of(column) else {
+            continue;
+        };
+        present = true;
+        let col = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        for i in 0..col.len() {
+            values.push((!col.is_null(i)).then(|| col.value(i)));
+        }
+    }
+    present.then_some(values)
+}
+
 #[tokio::test]
 async fn alter_survives_compaction() {
     // enabled=false：避免后台在 ADMIN 前先合并；ADMIN COMPACT 仍可启动。
@@ -621,20 +682,24 @@ async fn alter_survives_compaction() {
     ] {
         session.execute_sql(sql).await.unwrap();
     }
-    for id in 1..=8 {
-        session
-            .execute_sql(&format!("INSERT INTO T VALUES ({id})"))
-            .await
-            .unwrap();
-    }
+    // schema_version 0 只写 1 个文件，低于 min_merge_count，不会形成可合并的更小版本分组。
+    session
+        .execute_sql("INSERT INTO T VALUES (1)")
+        .await
+        .unwrap();
     session
         .execute_sql("ALTER TABLE T ADD COLUMN Extra INT")
         .await
         .unwrap();
-    session
-        .execute_sql("INSERT INTO T (Id, Extra) VALUES (5, 50)")
-        .await
-        .unwrap();
+    let version_with_extra = table_meta(&engine).await.schema_version;
+    assert_eq!(version_with_extra, 1);
+    // Extra 存在期间写 3 个文件，每个都带 Extra 的旧值。
+    for (id, extra) in [(2, 50), (3, 51), (4, 52)] {
+        session
+            .execute_sql(&format!("INSERT INTO T (Id, Extra) VALUES ({id}, {extra})"))
+            .await
+            .unwrap();
+    }
     session
         .execute_sql("ALTER TABLE T DROP COLUMN Extra")
         .await
@@ -644,14 +709,31 @@ async fn alter_survives_compaction() {
         .await
         .unwrap();
 
-    let files_before = data_file_paths(&engine).await;
-    assert!(
-        files_before.len() >= 2,
-        "Compaction 前应有足够数据文件: {}",
-        files_before.len()
-    );
+    let before = data_files_with_schema_version(&engine).await;
+    let v0: Vec<_> = before.iter().filter(|(_, v)| *v == 0).collect();
+    let extra_era: Vec<_> = before
+        .iter()
+        .filter(|(_, v)| *v == version_with_extra)
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert_eq!(v0.len(), 1, "{before:?}");
+    assert_eq!(extra_era.len(), 3, "{before:?}");
+    assert_eq!(before.len(), 4, "{before:?}");
+
+    // 确认将被合并的输入文件确实保存了删除前写入的 Extra 旧值。
+    let mut old_values = Vec::new();
+    for path in &extra_era {
+        let values = ipc_int_column(&engine, path, "Extra")
+            .await
+            .unwrap_or_else(|| panic!("Extra 存在期间写入的文件应含 Extra 列: {path}"));
+        old_values.extend(values.into_iter().flatten());
+    }
+    old_values.sort_unstable();
+    assert_eq!(old_values, [50, 51, 52]);
+
     let (_, snap_before) = current_snapshot(&engine).await;
     let num_files_before = snap_before.summary.num_files;
+    assert_eq!(num_files_before, 4);
 
     let output = session.execute_sql("ADMIN COMPACT TABLE T").await.unwrap();
     let QueryOutput::Rows { mut stream, .. } = output else {
@@ -688,14 +770,27 @@ async fn alter_survives_compaction() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let files_after = data_file_paths(&engine).await;
-    let (_, snap_after) = current_snapshot(&engine).await;
+    let after = data_files_with_schema_version(&engine).await;
+    // 带 Extra 旧值的 3 个输入文件必须全部被替换掉。
+    for path in &extra_era {
+        assert!(
+            after.iter().all(|(p, _)| p != path),
+            "含 Extra 旧值的输入文件 {path} 应被 Compaction 替换: {after:?}"
+        );
+    }
+    // schema_version 0 的单个文件不参与合并，仍保留。
     assert!(
-        snap_after.summary.num_files < num_files_before,
-        "Compaction 后文件数应减少: before={num_files_before} after={}",
-        snap_after.summary.num_files
+        after.iter().any(|(p, v)| p == &v0[0].0 && *v == 0),
+        "{after:?}"
     );
-    assert_ne!(files_before, files_after, "数据文件路径集合应被替换");
+    // 合并输出沿用输入组的 schema_version。
+    let outputs: Vec<_> = after
+        .iter()
+        .filter(|(p, _)| before.iter().all(|(q, _)| q != p))
+        .collect();
+    assert_eq!(outputs.len(), 1, "{after:?}");
+    assert_eq!(outputs[0].1, version_with_extra, "{after:?}");
+    assert_eq!(after.len(), 2, "{after:?}");
 
     let batch = batch(
         session
@@ -704,13 +799,13 @@ async fn alter_survives_compaction() {
             .unwrap(),
     )
     .await;
-    assert_eq!(batch.num_rows(), 9);
+    assert_eq!(batch.num_rows(), 4);
     let extra = batch
         .column(1)
         .as_any()
         .downcast_ref::<Int32Array>()
         .unwrap();
-    // 删除列的旧值不可见；重加的同名列在重加后未再写入 → 全 NULL。
+    // 被替换文件中的 Extra 旧值 50/51/52 不得出现在重加的同名列；重加列全 NULL。
     for i in 0..extra.len() {
         assert!(extra.is_null(i), "row {i} Extra must be NULL after re-add");
     }

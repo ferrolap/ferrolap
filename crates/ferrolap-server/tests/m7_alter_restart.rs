@@ -112,11 +112,32 @@ async fn alter_history_survives_restart() {
             .execute_sql("ALTER TABLE T ADD COLUMN Score INT")
             .await
             .unwrap();
+        // 另加一个不同名的列，写入值后删除且不重加：关闭前它必须已不可见。
+        session
+            .execute_sql("ALTER TABLE T ADD COLUMN Gone INT")
+            .await
+            .unwrap();
+        session
+            .execute_sql("INSERT INTO T (Id, Name, Score, Gone) VALUES (3, 'gone', NULL, 77)")
+            .await
+            .unwrap();
+        session
+            .execute_sql("ALTER TABLE T DROP COLUMN Gone")
+            .await
+            .unwrap();
+        let before_close = session.execute_sql("SELECT * FROM T").await.unwrap();
+        let QueryOutput::Rows { schema, .. } = &before_close else {
+            panic!("expected rows");
+        };
+        assert!(
+            schema.fields().iter().all(|f| f.name() != "Gone"),
+            "关闭前已删除列 Gone 应不可见: {schema:?}"
+        );
         let catalog = MetaCatalogStore::new(engine.metadata_store());
         let db = catalog.database_by_name("Db").await.unwrap().unwrap();
         let table = catalog.table_by_name(db.id, "T").await.unwrap().unwrap();
         table_id = table.id;
-        assert_eq!(table.schema_version, 3);
+        assert_eq!(table.schema_version, 5);
         let history0 = catalog
             .get_schema_history(table.id, 0)
             .await
@@ -155,10 +176,14 @@ async fn alter_history_survives_restart() {
             .unwrap(),
     )
     .await;
-    assert_eq!(got.num_rows(), 2);
+    assert_eq!(got.num_rows(), 3);
     let score = got.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
-    assert!(score.is_null(0));
-    assert!(score.is_null(1), "删除后重加的同名列不得读出旧 Score=99");
+    for i in 0..score.len() {
+        assert!(
+            score.is_null(i),
+            "删除后重加的同名列不得读出旧 Score 值，row {i}"
+        );
+    }
 
     let QueryOutput::Rows { schema, .. } = session.execute_sql("SELECT * FROM T").await.unwrap()
     else {
@@ -170,6 +195,24 @@ async fn alter_history_survives_restart() {
         .filter(|f| f.name() == "Score")
         .count();
     assert_eq!(score_cols, 1, "{schema:?}");
+    let names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    assert!(
+        !names.iter().any(|n| n == "Gone"),
+        "重启后已删除且未重加的列 Gone 仍不可见: {names:?}"
+    );
+    assert_eq!(names, ["Id", "Name", "Score"], "{names:?}");
+
+    // 直接引用已删除列应报列不存在。
+    let err = session
+        .execute_sql("SELECT Gone FROM T")
+        .await
+        .err()
+        .expect("重启后引用已删除列应失败");
+    assert_eq!(
+        err.kind(),
+        &ferrolap_common::ErrorKind::ColumnNotFound,
+        "{err}"
+    );
 
     drop(session);
     drop(engine);
