@@ -2309,6 +2309,7 @@ mod files_tests;
 mod float_cmp_tests;
 #[cfg(test)]
 mod information_schema_tests;
+#[cfg(test)]
 mod jdbc_metadata_coverage_tests;
 #[cfg(test)]
 mod jdbc_metadata_planning_tests;
