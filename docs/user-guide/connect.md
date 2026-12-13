@@ -74,7 +74,7 @@ PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已
 本地实现提供 `information_schema.schemata`、`information_schema.tables` 和 `information_schema.columns` 三张虚拟表，内容在查询时由 catalog 动态生成，DDL 之后的下一条语句即可看到变化。
 
 - `SHOW DATABASES` 的结果包含 `information_schema`，可以 `USE information_schema`。当前库为 `information_schema` 时，`SHOW TABLES` 列出 `columns`、`schemata`、`tables`，未限定库名的查询也可以访问这三张虚拟表。
-- `information_schema.tables` 中，这三张虚拟表自身的 `TABLE_TYPE` 为 `SYSTEM VIEW`。
+- `information_schema.tables` 中，这三张虚拟表自身的 `TABLE_TYPE` 为 `VIEW`。
 - 库名 `information_schema` 和三张虚拟视图名 `schemata`、`tables`、`columns` 按 ASCII 大小写不敏感匹配，反引号引用相同。`USE Information_Schema`、`INFORMATION_SCHEMA.TABLES`、`information_schema.COLUMNS` 都可以访问对应虚拟对象。结果和 `SHOW DATABASES` 仍输出小写 `information_schema`、`schemata`、`tables`、`columns`。用户库名和用户表名仍区分大小写。
 - `SHOW [FULL] COLUMNS`、`DESC` 和 `DESCRIBE` 可以描述这三张虚拟表，写法可以是 `information_schema.<视图>`，当前库为 `information_schema` 时也可以只写视图名。输出的列名、类型和可空性与 `information_schema.columns` 中这三张虚拟表的记录一致；虚拟表的列没有键和注释。
 - 其他 `information_schema` 视图（例如 `views`）不可用，查询或描述时返回 1146 / 42S02。

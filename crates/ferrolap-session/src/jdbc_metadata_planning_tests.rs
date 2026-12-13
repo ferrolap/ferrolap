@@ -82,8 +82,25 @@ async fn jdbc_get_tables_user_returns_orders_with_alias_table_type() {
     }
 }
 
+fn str_value(batch: &arrow::record_batch::RecordBatch, name: &str, row: usize) -> String {
+    let idx = batch.schema().index_of(name).unwrap();
+    batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(row)
+        .to_owned()
+}
+
+fn str_column(batch: &arrow::record_batch::RecordBatch, name: &str) -> Vec<String> {
+    (0..batch.num_rows())
+        .map(|row| str_value(batch, name, row))
+        .collect()
+}
+
 #[tokio::test]
-async fn jdbc_get_tables_information_schema_plans_and_may_return_zero_rows() {
+async fn jdbc_get_tables_information_schema_returns_columns_with_view_type() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
     for (label, sql) in [
@@ -96,12 +113,70 @@ async fn jdbc_get_tables_information_schema_plans_and_may_return_zero_rows() {
             include_str!("jdbc_capture_getTables_information_schema_9_7_0.sql"),
         ),
     ] {
-        let count = row_count(&session, sql).await;
+        let batch = rows(&session, sql).await;
         assert_eq!(
-            count, 0,
-            "{label} information_schema getTables returned {count} rows; expected 0 (SYSTEM VIEW filtered)"
+            batch.num_rows(),
+            1,
+            "{label} information_schema getTables returned {} rows; expected 1 (columns)",
+            batch.num_rows()
         );
+        assert_eq!(str_value(&batch, "TABLE_NAME", 0), "columns", "{label}");
+        assert_eq!(str_value(&batch, "TABLE_TYPE", 0), "VIEW", "{label}");
     }
+}
+
+#[tokio::test]
+async fn information_schema_virtual_views_have_source_table_type_view() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    setup_user_catalog(&session).await;
+
+    let direct = rows(
+        &session,
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_SCHEMA = 'information_schema'",
+    )
+    .await;
+    assert_eq!(direct.num_rows(), 3);
+    let mut names = str_column(&direct, "TABLE_NAME");
+    names.sort();
+    assert_eq!(names, ["columns", "schemata", "tables"]);
+    for (i, schema) in str_column(&direct, "TABLE_SCHEMA").iter().enumerate() {
+        assert_eq!(schema, "information_schema");
+        assert_eq!(str_value(&direct, "TABLE_TYPE", i), "VIEW");
+    }
+
+    let views = rows(
+        &session,
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_TYPE = 'VIEW'",
+    )
+    .await;
+    assert_eq!(views.num_rows(), 3);
+    let mut view_names = str_column(&views, "TABLE_NAME");
+    view_names.sort();
+    assert_eq!(view_names, ["columns", "schemata", "tables"]);
+    for schema in str_column(&views, "TABLE_SCHEMA") {
+        assert_eq!(schema, "information_schema");
+    }
+
+    let system_views = row_count(
+        &session,
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_TYPE = 'SYSTEM VIEW'",
+    )
+    .await;
+    assert_eq!(
+        system_views, 0,
+        "SYSTEM VIEW must no longer match virtual views"
+    );
+
+    let base = rows(
+        &session,
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_TYPE = 'BASE TABLE'",
+    )
+    .await;
+    assert_eq!(base.num_rows(), 1);
+    assert_eq!(str_value(&base, "TABLE_SCHEMA", 0), "m7_jdbc_metadata");
+    assert_eq!(str_value(&base, "TABLE_NAME", 0), "orders");
+    assert_eq!(str_value(&base, "TABLE_TYPE", 0), "BASE TABLE");
 }
 
 #[tokio::test]

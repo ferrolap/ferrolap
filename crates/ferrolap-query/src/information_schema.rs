@@ -161,7 +161,7 @@ fn tables_table(
     for name in ["columns", "schemata", "tables"] {
         schema_col.push(SCHEMA_NAME.to_owned());
         name_col.push(name.to_owned());
-        type_col.push("SYSTEM VIEW".to_owned());
+        type_col.push("VIEW".to_owned());
     }
     for table in tables {
         let Some(db) = databases.iter().find(|db| db.id == table.db_id) else {
