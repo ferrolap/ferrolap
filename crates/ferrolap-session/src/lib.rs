@@ -1773,10 +1773,10 @@ impl EmbeddedSession<'_> {
                     hive_format: None,
                     has_table_keyword: false,
                     table_name,
-                } => show::columns(
-                    &engine.show_table(current.as_deref(), &table_name).await?,
-                    false,
-                ),
+                } => engine
+                    .show_columns_target(current.as_deref(), &table_name)
+                    .await?
+                    .columns(false),
                 Statement::ShowColumns {
                     extended: false,
                     full,
@@ -1791,10 +1791,10 @@ impl EmbeddedSession<'_> {
                         .ok_or_else(|| {
                             Error::unsupported("expected SHOW [FULL] COLUMNS FROM table")
                         })?;
-                    show::columns(
-                        &engine.show_table(current.as_deref(), &table_name).await?,
-                        full,
-                    )
+                    engine
+                        .show_columns_target(current.as_deref(), &table_name)
+                        .await?
+                        .columns(full)
                 }
                 Statement::ShowCreate {
                     obj_type: ShowCreateObject::Table,

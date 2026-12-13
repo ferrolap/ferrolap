@@ -284,85 +284,147 @@ fn user_column_row(
     }
 }
 
-fn push_virtual_columns(rows: &mut Vec<ColumnRow>) {
-    const SCHEMATA_COLS: &[&str] = &[
-        "CATALOG_NAME",
-        "SCHEMA_NAME",
-        "DEFAULT_CHARACTER_SET_NAME",
-        "DEFAULT_COLLATION_NAME",
-        "SQL_PATH",
-    ];
-    for (index, name) in SCHEMATA_COLS.iter().enumerate() {
-        rows.push(virtual_varchar_column(
-            "schemata",
-            index,
-            name,
-            *name == "SQL_PATH",
-        ));
-    }
+/// Definition of one `information_schema` virtual view column.
+struct VirtualColumnDef {
+    name: &'static str,
+    data_type: &'static str,
+    nullable: bool,
+}
 
-    const TABLES_META: &[(&str, &str, bool)] = &[
-        ("TABLE_CATALOG", "varchar", false),
-        ("TABLE_SCHEMA", "varchar", false),
-        ("TABLE_NAME", "varchar", false),
-        ("TABLE_TYPE", "varchar", false),
-        ("ENGINE", "varchar", true),
-        ("VERSION", "bigint", true),
-        ("ROW_FORMAT", "varchar", true),
-        ("TABLE_ROWS", "bigint", true),
-        ("AVG_ROW_LENGTH", "bigint", true),
-        ("DATA_LENGTH", "bigint", true),
-        ("MAX_DATA_LENGTH", "bigint", true),
-        ("INDEX_LENGTH", "bigint", true),
-        ("DATA_FREE", "bigint", true),
-        ("AUTO_INCREMENT", "bigint", true),
-        ("CREATE_TIME", "varchar", true),
-        ("UPDATE_TIME", "varchar", true),
-        ("CHECK_TIME", "varchar", true),
-        ("TABLE_COLLATION", "varchar", true),
-        ("CHECKSUM", "bigint", true),
-        ("CREATE_OPTIONS", "varchar", true),
-        ("TABLE_COMMENT", "varchar", false),
-    ];
-    for (index, (name, data_type, nullable)) in TABLES_META.iter().enumerate() {
-        rows.push(virtual_typed_column(
-            "tables", index, name, data_type, *nullable,
-        ));
-    }
-
-    const COLUMNS_META: &[(&str, &str, bool)] = &[
-        ("TABLE_CATALOG", "varchar", false),
-        ("TABLE_SCHEMA", "varchar", false),
-        ("TABLE_NAME", "varchar", false),
-        ("COLUMN_NAME", "varchar", false),
-        ("ORDINAL_POSITION", "bigint", false),
-        ("COLUMN_DEFAULT", "varchar", true),
-        ("IS_NULLABLE", "varchar", false),
-        ("DATA_TYPE", "varchar", false),
-        ("CHARACTER_MAXIMUM_LENGTH", "bigint", true),
-        ("CHARACTER_OCTET_LENGTH", "bigint", true),
-        ("NUMERIC_PRECISION", "bigint", true),
-        ("NUMERIC_SCALE", "bigint", true),
-        ("DATETIME_PRECISION", "bigint", true),
-        ("CHARACTER_SET_NAME", "varchar", true),
-        ("COLLATION_NAME", "varchar", true),
-        ("COLUMN_TYPE", "varchar", false),
-        ("COLUMN_KEY", "varchar", false),
-        ("EXTRA", "varchar", false),
-        ("PRIVILEGES", "varchar", false),
-        ("COLUMN_COMMENT", "varchar", false),
-        ("GENERATION_EXPRESSION", "varchar", false),
-        ("SRS_ID", "bigint", true),
-    ];
-    for (index, (name, data_type, nullable)) in COLUMNS_META.iter().enumerate() {
-        rows.push(virtual_typed_column(
-            "columns", index, name, data_type, *nullable,
-        ));
+const fn varchar_column(name: &'static str, nullable: bool) -> VirtualColumnDef {
+    VirtualColumnDef {
+        name,
+        data_type: "varchar",
+        nullable,
     }
 }
 
-fn virtual_varchar_column(table: &str, index: usize, name: &str, nullable: bool) -> ColumnRow {
-    virtual_typed_column(table, index, name, "varchar", nullable)
+const fn bigint_column(name: &'static str, nullable: bool) -> VirtualColumnDef {
+    VirtualColumnDef {
+        name,
+        data_type: "bigint",
+        nullable,
+    }
+}
+
+const SCHEMATA_COLUMNS: &[VirtualColumnDef] = &[
+    varchar_column("CATALOG_NAME", false),
+    varchar_column("SCHEMA_NAME", false),
+    varchar_column("DEFAULT_CHARACTER_SET_NAME", false),
+    varchar_column("DEFAULT_COLLATION_NAME", false),
+    varchar_column("SQL_PATH", true),
+];
+
+const TABLES_COLUMNS: &[VirtualColumnDef] = &[
+    varchar_column("TABLE_CATALOG", false),
+    varchar_column("TABLE_SCHEMA", false),
+    varchar_column("TABLE_NAME", false),
+    varchar_column("TABLE_TYPE", false),
+    varchar_column("ENGINE", true),
+    bigint_column("VERSION", true),
+    varchar_column("ROW_FORMAT", true),
+    bigint_column("TABLE_ROWS", true),
+    bigint_column("AVG_ROW_LENGTH", true),
+    bigint_column("DATA_LENGTH", true),
+    bigint_column("MAX_DATA_LENGTH", true),
+    bigint_column("INDEX_LENGTH", true),
+    bigint_column("DATA_FREE", true),
+    bigint_column("AUTO_INCREMENT", true),
+    varchar_column("CREATE_TIME", true),
+    varchar_column("UPDATE_TIME", true),
+    varchar_column("CHECK_TIME", true),
+    varchar_column("TABLE_COLLATION", true),
+    bigint_column("CHECKSUM", true),
+    varchar_column("CREATE_OPTIONS", true),
+    varchar_column("TABLE_COMMENT", false),
+];
+
+const COLUMNS_COLUMNS: &[VirtualColumnDef] = &[
+    varchar_column("TABLE_CATALOG", false),
+    varchar_column("TABLE_SCHEMA", false),
+    varchar_column("TABLE_NAME", false),
+    varchar_column("COLUMN_NAME", false),
+    bigint_column("ORDINAL_POSITION", false),
+    varchar_column("COLUMN_DEFAULT", true),
+    varchar_column("IS_NULLABLE", false),
+    varchar_column("DATA_TYPE", false),
+    bigint_column("CHARACTER_MAXIMUM_LENGTH", true),
+    bigint_column("CHARACTER_OCTET_LENGTH", true),
+    bigint_column("NUMERIC_PRECISION", true),
+    bigint_column("NUMERIC_SCALE", true),
+    bigint_column("DATETIME_PRECISION", true),
+    varchar_column("CHARACTER_SET_NAME", true),
+    varchar_column("COLLATION_NAME", true),
+    varchar_column("COLUMN_TYPE", false),
+    varchar_column("COLUMN_KEY", false),
+    varchar_column("EXTRA", false),
+    varchar_column("PRIVILEGES", false),
+    varchar_column("COLUMN_COMMENT", false),
+    varchar_column("GENERATION_EXPRESSION", false),
+    bigint_column("SRS_ID", true),
+];
+
+const VARCHAR_COLUMN_TYPE: &str = "VARCHAR(1024)";
+const BIGINT_COLUMN_TYPE: &str = "BIGINT";
+
+fn column_type_of(def: &VirtualColumnDef) -> &'static str {
+    if def.data_type == "varchar" {
+        VARCHAR_COLUMN_TYPE
+    } else {
+        BIGINT_COLUMN_TYPE
+    }
+}
+
+/// One column of an `information_schema` virtual view, as described by
+/// `information_schema.columns` and returned by `SHOW COLUMNS` / `DESC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualViewColumn {
+    /// Column name.
+    pub name: &'static str,
+    /// `COLUMN_TYPE` spelling: `VARCHAR(1024)` or `BIGINT`.
+    pub column_type: &'static str,
+    /// Whether the column is nullable.
+    pub nullable: bool,
+}
+
+/// Columns of the `information_schema` virtual view `view`, in ordinal order.
+///
+/// Returns `None` when `view` is not one of `schemata`, `tables`, or `columns`.
+/// The match is case-sensitive, like the view lookup in query planning.
+pub fn virtual_view_columns(view: &str) -> Option<Vec<VirtualViewColumn>> {
+    let defs = match view {
+        "schemata" => SCHEMATA_COLUMNS,
+        "tables" => TABLES_COLUMNS,
+        "columns" => COLUMNS_COLUMNS,
+        _ => return None,
+    };
+    Some(
+        defs.iter()
+            .map(|def| VirtualViewColumn {
+                name: def.name,
+                column_type: column_type_of(def),
+                nullable: def.nullable,
+            })
+            .collect(),
+    )
+}
+
+fn push_virtual_columns(rows: &mut Vec<ColumnRow>) {
+    for (table, defs) in [
+        ("schemata", SCHEMATA_COLUMNS),
+        ("tables", TABLES_COLUMNS),
+        ("columns", COLUMNS_COLUMNS),
+    ] {
+        for (index, def) in defs.iter().enumerate() {
+            rows.push(virtual_typed_column(
+                table,
+                index,
+                def.name,
+                def.data_type,
+                def.nullable,
+            ));
+        }
+    }
 }
 
 fn virtual_typed_column(
@@ -392,9 +454,9 @@ fn virtual_typed_column(
         charset: is_varchar.then(|| CHARSET.to_owned()),
         collation: is_varchar.then(|| COLLATION.to_owned()),
         column_type: if is_varchar {
-            "VARCHAR(1024)".to_owned()
+            VARCHAR_COLUMN_TYPE.to_owned()
         } else {
-            "BIGINT".to_owned()
+            BIGINT_COLUMN_TYPE.to_owned()
         },
         column_key: String::new(),
         comment: String::new(),

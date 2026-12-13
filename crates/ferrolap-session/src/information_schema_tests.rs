@@ -361,3 +361,341 @@ async fn information_schema_unknown_table_and_wrong_case_name() {
         .unwrap();
     assert_eq!(err.kind(), &ErrorKind::DatabaseNotFound);
 }
+
+/// 把 `SHOW COLUMNS` / `DESC` 结果的每一行取成文本（NULL 记为 None）。
+async fn described_rows(
+    session: &EmbeddedSession<'_>,
+    sql: &str,
+) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+    let result = batch(session.execute_sql(sql).await.unwrap()).await;
+    let names = result
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect::<Vec<_>>();
+    let rows = (0..result.num_rows())
+        .map(|row| {
+            (0..names.len())
+                .map(|column| text_at(&result, column, row).map(str::to_owned))
+                .collect()
+        })
+        .collect();
+    (names, rows)
+}
+
+/// `information_schema.columns` 中某个虚拟视图的 (列名, COLUMN_TYPE, 可空性)。
+async fn virtual_column_descriptions(
+    session: &EmbeddedSession<'_>,
+    view: &str,
+) -> Vec<(String, String, String)> {
+    let result = batch(
+        session
+            .execute_sql(&format!(
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE FROM information_schema.columns WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = '{view}' ORDER BY ORDINAL_POSITION"
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    (0..result.num_rows())
+        .map(|row| {
+            (
+                text_at(&result, 0, row).unwrap().to_owned(),
+                text_at(&result, 1, row).unwrap().to_owned(),
+                text_at(&result, 2, row).unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn text(value: &str) -> Option<String> {
+    Some(value.to_owned())
+}
+
+#[tokio::test]
+async fn show_columns_describes_qualified_information_schema_views() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE App").await.unwrap();
+    session.execute_sql("USE App").await.unwrap();
+
+    for view in ["schemata", "tables", "columns"] {
+        let expected = virtual_column_descriptions(&session, view).await;
+        assert!(!expected.is_empty(), "{view}");
+        let (names, rows) = described_rows(
+            &session,
+            &format!("SHOW COLUMNS FROM information_schema.{view}"),
+        )
+        .await;
+        assert_eq!(names, ["Field", "Type", "Null", "Key", "Default", "Extra"]);
+        assert_eq!(rows.len(), expected.len(), "{view}");
+        for (row, (name, column_type, nullable)) in rows.iter().zip(&expected) {
+            assert_eq!(row[0].as_deref(), Some(name.as_str()), "{view}");
+            assert_eq!(row[1].as_deref(), Some(column_type.as_str()), "{view}");
+            assert!(matches!(column_type.as_str(), "VARCHAR(1024)" | "BIGINT"));
+            assert_eq!(row[2].as_deref(), Some(nullable.as_str()), "{view}");
+            assert_eq!(row[3], text(""));
+            assert_eq!(row[4], None);
+            assert_eq!(row[5], text(""));
+        }
+    }
+
+    let (_, schemata) =
+        described_rows(&session, "SHOW COLUMNS FROM information_schema.schemata").await;
+    assert_eq!(
+        schemata
+            .iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>(),
+        [
+            text("CATALOG_NAME"),
+            text("SCHEMA_NAME"),
+            text("DEFAULT_CHARACTER_SET_NAME"),
+            text("DEFAULT_COLLATION_NAME"),
+            text("SQL_PATH"),
+        ]
+    );
+    assert_eq!(schemata[4][2], text("YES"));
+    let (_, tables) = described_rows(&session, "DESCRIBE information_schema.tables").await;
+    assert!(
+        tables
+            .iter()
+            .any(|row| row[0] == text("TABLE_ROWS") && row[1] == text("BIGINT"))
+    );
+}
+
+#[tokio::test]
+async fn show_columns_describes_unqualified_views_in_information_schema() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE App").await.unwrap();
+    session.execute_sql("USE App").await.unwrap();
+    let qualified = [
+        described_rows(&session, "SHOW COLUMNS FROM information_schema.schemata")
+            .await
+            .1,
+        described_rows(&session, "SHOW COLUMNS FROM information_schema.tables")
+            .await
+            .1,
+        described_rows(&session, "SHOW COLUMNS FROM information_schema.columns")
+            .await
+            .1,
+    ];
+
+    session.execute_sql("USE information_schema").await.unwrap();
+    for (view, expected) in ["schemata", "tables", "columns"].iter().zip(&qualified) {
+        for sql in [
+            format!("SHOW COLUMNS FROM {view}"),
+            format!("DESC {view}"),
+            format!("DESCRIBE {view}"),
+            format!("SHOW COLUMNS FROM information_schema.{view}"),
+        ] {
+            let (_, rows) = described_rows(&session, &sql).await;
+            assert_eq!(&rows, expected, "{sql}");
+        }
+    }
+    let expected = virtual_column_descriptions(&session, "columns").await;
+    let (_, rows) = described_rows(&session, "SHOW COLUMNS FROM columns").await;
+    assert_eq!(rows.len(), expected.len());
+    for (row, (name, column_type, nullable)) in rows.iter().zip(&expected) {
+        assert_eq!(row[0].as_deref(), Some(name.as_str()));
+        assert_eq!(row[1].as_deref(), Some(column_type.as_str()));
+        assert_eq!(row[2].as_deref(), Some(nullable.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn show_full_columns_and_desc_describe_information_schema_views() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+
+    let (names, rows) = described_rows(
+        &session,
+        "SHOW FULL COLUMNS FROM information_schema.columns",
+    )
+    .await;
+    assert_eq!(
+        names,
+        [
+            "Field",
+            "Type",
+            "Collation",
+            "Null",
+            "Key",
+            "Default",
+            "Extra",
+            "Privileges",
+            "Comment"
+        ]
+    );
+    let expected = virtual_column_descriptions(&session, "columns").await;
+    assert_eq!(rows.len(), expected.len());
+    for (row, (name, column_type, nullable)) in rows.iter().zip(&expected) {
+        assert_eq!(row[0].as_deref(), Some(name.as_str()));
+        assert_eq!(row[1].as_deref(), Some(column_type.as_str()));
+        assert_eq!(row[2], None);
+        assert_eq!(row[3].as_deref(), Some(nullable.as_str()));
+        assert_eq!(row[4], text(""));
+        assert_eq!(row[5], None);
+        assert_eq!(row[6], text(""));
+        assert_eq!(row[7], text(""));
+        assert_eq!(row[8], text(""));
+    }
+    assert!(
+        rows.iter()
+            .any(|row| row[0] == text("ORDINAL_POSITION") && row[1] == text("BIGINT"))
+    );
+    let (_, from_in) = described_rows(
+        &session,
+        "SHOW FULL COLUMNS FROM columns IN information_schema",
+    )
+    .await;
+    assert_eq!(from_in, rows);
+
+    let (names, desc) = described_rows(&session, "DESC information_schema.tables").await;
+    assert_eq!(names, ["Field", "Type", "Null", "Key", "Default", "Extra"]);
+    let (_, describe) = described_rows(&session, "DESCRIBE information_schema.tables").await;
+    assert_eq!(describe, desc);
+    let expected = virtual_column_descriptions(&session, "tables").await;
+    assert_eq!(desc.len(), expected.len());
+    for (row, (name, column_type, nullable)) in desc.iter().zip(&expected) {
+        assert_eq!(row[0].as_deref(), Some(name.as_str()));
+        assert_eq!(row[1].as_deref(), Some(column_type.as_str()));
+        assert_eq!(row[2].as_deref(), Some(nullable.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn show_columns_unknown_information_schema_view_is_table_not_found() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "SHOW COLUMNS FROM information_schema.views",
+        "SHOW FULL COLUMNS FROM information_schema.views",
+        "DESC information_schema.views",
+        "DESCRIBE information_schema.views",
+        "SHOW COLUMNS FROM information_schema.TABLES",
+        "DESC information_schema.Schemata",
+    ] {
+        assert_eq!(
+            session.execute_sql(sql).await.err().unwrap().kind(),
+            &ErrorKind::TableNotFound,
+            "{sql}"
+        );
+    }
+    session.execute_sql("USE information_schema").await.unwrap();
+    for sql in ["SHOW COLUMNS FROM views", "DESC views", "DESCRIBE TABLES"] {
+        assert_eq!(
+            session.execute_sql(sql).await.err().unwrap().kind(),
+            &ErrorKind::TableNotFound,
+            "{sql}"
+        );
+    }
+
+    // 当前库不是 information_schema 时，未限定的视图名仍按当前库查 catalog。
+    session.execute_sql("CREATE DATABASE App").await.unwrap();
+    session.execute_sql("USE App").await.unwrap();
+    assert_eq!(
+        session
+            .execute_sql("SHOW COLUMNS FROM schemata")
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        &ErrorKind::TableNotFound
+    );
+    assert_eq!(
+        session
+            .execute_sql("DESC Information_Schema.schemata")
+            .await
+            .err()
+            .unwrap()
+            .kind(),
+        &ErrorKind::DatabaseNotFound
+    );
+}
+
+#[tokio::test]
+async fn show_columns_user_tables_unchanged_by_information_schema_support() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE Db").await.unwrap();
+    session.execute_sql("USE Db").await.unwrap();
+    session
+        .execute_sql(
+            "CREATE TABLE Orders (Id INT NOT NULL COMMENT 'pk', Label VARCHAR(20)) UNIQUE KEY(Id)",
+        )
+        .await
+        .unwrap();
+    for sql in [
+        "DESC Orders",
+        "DESCRIBE Db.Orders",
+        "SHOW COLUMNS FROM Orders",
+    ] {
+        let (names, rows) = described_rows(&session, sql).await;
+        assert_eq!(names, ["Field", "Type", "Null", "Key", "Default", "Extra"]);
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    text("Id"),
+                    text("INT"),
+                    text("NO"),
+                    text("UNI"),
+                    None,
+                    text("")
+                ],
+                vec![
+                    text("Label"),
+                    text("VARCHAR(20)"),
+                    text("YES"),
+                    text(""),
+                    None,
+                    text("")
+                ],
+            ],
+            "{sql}"
+        );
+    }
+    let (names, rows) = described_rows(&session, "SHOW FULL COLUMNS FROM Db.Orders").await;
+    assert_eq!(
+        names,
+        [
+            "Field",
+            "Type",
+            "Collation",
+            "Null",
+            "Key",
+            "Default",
+            "Extra",
+            "Privileges",
+            "Comment"
+        ]
+    );
+    assert_eq!(
+        rows[0],
+        vec![
+            text("Id"),
+            text("INT"),
+            None,
+            text("NO"),
+            text("UNI"),
+            None,
+            text(""),
+            text(""),
+            text("pk"),
+        ]
+    );
+
+    // 用户库里确实存在同名表时，未限定名仍描述该用户表。
+    session
+        .execute_sql("CREATE TABLE tables (Id BIGINT)")
+        .await
+        .unwrap();
+    let (_, rows) = described_rows(&session, "SHOW COLUMNS FROM tables").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], text("Id"));
+    let (_, rows) = described_rows(&session, "SHOW COLUMNS FROM information_schema.tables").await;
+    assert_eq!(rows.len(), 21);
+}

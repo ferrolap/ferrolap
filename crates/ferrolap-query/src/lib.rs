@@ -6,7 +6,10 @@ mod catalog;
 mod information_schema;
 mod nlj_spill;
 pub use catalog::table_schema;
-pub use information_schema::{SCHEMA_NAME as INFORMATION_SCHEMA_NAME, show_table_names};
+pub use information_schema::{
+    SCHEMA_NAME as INFORMATION_SCHEMA_NAME, VirtualViewColumn, show_table_names,
+    virtual_view_columns,
+};
 mod files;
 mod float_cmp;
 mod identifiers;
