@@ -1713,7 +1713,10 @@ impl EmbeddedSession<'_> {
                         format!("database '{name}' already exists"),
                     ));
                 }
-                if let ferrolap_catalog::Ddl::DropDatabase { name, if_exists, .. } = &ddl {
+                if let ferrolap_catalog::Ddl::DropDatabase {
+                    name, if_exists, ..
+                } = &ddl
+                {
                     // Prefer the virtual schema. Drop an exact-name user database if one
                     // exists; otherwise refuse to drop the virtual schema.
                     if matches_schema_name(name)

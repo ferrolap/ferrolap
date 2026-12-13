@@ -357,15 +357,26 @@ async fn information_schema_unknown_table_and_wrong_case_name() {
         "TABLE_NAME",
     )
     .await;
-    assert_eq!(tables, vec!["columns".to_owned(), "schemata".to_owned(), "tables".to_owned()]);
+    assert_eq!(
+        tables,
+        vec![
+            "columns".to_owned(),
+            "schemata".to_owned(),
+            "tables".to_owned()
+        ]
+    );
 
-    session
-        .execute_sql("USE Information_Schema")
-        .await
-        .unwrap();
+    session.execute_sql("USE Information_Schema").await.unwrap();
     // 会话当前库保存规范小写，随后 SHOW TABLES / 未限定查询可用。
     let shown = column_strings(&session, "SHOW TABLES", "Tables_in_information_schema").await;
-    assert_eq!(shown, vec!["columns".to_owned(), "schemata".to_owned(), "tables".to_owned()]);
+    assert_eq!(
+        shown,
+        vec![
+            "columns".to_owned(),
+            "schemata".to_owned(),
+            "tables".to_owned()
+        ]
+    );
     let schemas = column_strings(
         &session,
         "SELECT SCHEMA_NAME FROM schemata ORDER BY SCHEMA_NAME",
@@ -603,7 +614,11 @@ async fn show_columns_unknown_information_schema_view_is_table_not_found() {
         "DESC Information_Schema.schemata",
     ] {
         let (names, rows) = described_rows(&session, sql).await;
-        assert_eq!(names, ["Field", "Type", "Null", "Key", "Default", "Extra"], "{sql}");
+        assert_eq!(
+            names,
+            ["Field", "Type", "Null", "Key", "Default", "Extra"],
+            "{sql}"
+        );
         assert!(!rows.is_empty(), "{sql}");
     }
 
@@ -748,10 +763,7 @@ async fn information_schema_accepts_uppercase_qualified_names() {
         assert!(!values.is_empty(), "{sql}");
     }
 
-    session
-        .execute_sql("USE INFORMATION_SCHEMA")
-        .await
-        .unwrap();
+    session.execute_sql("USE INFORMATION_SCHEMA").await.unwrap();
     let shown = column_strings(&session, "SHOW TABLES", "Tables_in_information_schema").await;
     assert_eq!(
         shown,
@@ -846,7 +858,11 @@ async fn drop_database_does_not_remove_virtual_information_schema() {
 #[tokio::test]
 async fn connection_initial_db_accepts_information_schema_case_variants() {
     let engine = Engine::open();
-    for name in ["information_schema", "INFORMATION_SCHEMA", "Information_Schema"] {
+    for name in [
+        "information_schema",
+        "INFORMATION_SCHEMA",
+        "Information_Schema",
+    ] {
         let session = engine
             .open_session(
                 Principal {

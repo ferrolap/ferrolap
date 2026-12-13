@@ -5,7 +5,9 @@ use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use ferrolap_catalog::{BucketScheme, CatalogStore, KeysType, Orientation, TableMeta};
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_protocol::QueryOutput;
-use ferrolap_query::{INFORMATION_SCHEMA_NAME, VirtualViewColumn, matches_schema_name, virtual_view_columns};
+use ferrolap_query::{
+    INFORMATION_SCHEMA_NAME, VirtualViewColumn, matches_schema_name, virtual_view_columns,
+};
 use sqlparser::ast::{Ident, ObjectName};
 
 use crate::{Engine, rows};

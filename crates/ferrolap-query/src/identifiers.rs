@@ -12,9 +12,8 @@ use ferrolap_sql::{Ident as PolicyIdent, IdentifierPolicy, MySqlPolicy};
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
     FunctionArguments, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart,
-    OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetOperator, TableAlias, TableFactor, TableWithJoins, Visit, VisitMut, Visitor,
-    VisitorMut, With,
+    OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
+    TableAlias, TableFactor, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut, With,
 };
 
 use super::information_schema;
@@ -97,7 +96,10 @@ pub(super) fn resolve_view_tables(
 
 fn canonicalize_information_schema_name(name: &mut ObjectName, current_db: Option<&str>) {
     match name.0.as_mut_slice() {
-        [ObjectNamePart::Identifier(db), ObjectNamePart::Identifier(table)] => {
+        [
+            ObjectNamePart::Identifier(db),
+            ObjectNamePart::Identifier(table),
+        ] => {
             if information_schema::matches_schema_name(&db.value) {
                 db.value = information_schema::SCHEMA_NAME.to_owned();
                 if let Some(view) = information_schema::canonical_view_name(&table.value) {
@@ -177,10 +179,8 @@ fn collect_tables(
                     if let Some(database) = &self.qualify
                         && name.0.len() == 1
                     {
-                        name.0.insert(
-                            0,
-                            ObjectNamePart::Identifier(database.clone()),
-                        );
+                        name.0
+                            .insert(0, ObjectNamePart::Identifier(database.clone()));
                     }
                     canonicalize_information_schema_name(name, self.current_db);
                     self.tables.insert(name.clone());
