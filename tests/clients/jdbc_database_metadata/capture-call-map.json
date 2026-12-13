@@ -1,5 +1,5 @@
 {
-  "proxy": "127.0.0.1:52451 -> 127.0.0.1:19042",
+  "proxy": "127.0.0.1:51405 -> 127.0.0.1:19042",
   "drivers": {
     "8.4.0": {
       "getSchemas": {
@@ -21,7 +21,8 @@
               "ok": true,
               "status": 2,
               "warnings": 0
-            }
+            },
+            "row_count": 2
           }
         ]
       },
@@ -38,11 +39,14 @@
               "INFORMATION_SCHEMA.TABLES"
             ],
             "result": {
-              "ok": false,
-              "errno": 1210,
-              "sqlstate": "HY000",
-              "message": "Error during planning: HAVING clause references: information_schema.tables.TABLE_TYPE IN ([Utf8(\"TABLE\"), NULL, NULL, NULL, NULL]) must appear in the GROUP BY clause or be used in an aggregate function"
-            }
+              "ok": true,
+              "status": 2,
+              "warnings": 0
+            },
+            "row_count": 1,
+            "table_name_condition": [
+              "TABLE_NAME LIKE '%'"
+            ]
           }
         ]
       },
@@ -59,11 +63,14 @@
               "INFORMATION_SCHEMA.TABLES"
             ],
             "result": {
-              "ok": false,
-              "errno": 1210,
-              "sqlstate": "HY000",
-              "message": "Error during planning: HAVING clause references: information_schema.tables.TABLE_TYPE IN ([Utf8(\"VIEW\"), Utf8(\"SYSTEM TABLE\"), Utf8(\"TABLE\"), NULL, NULL]) must appear in the GROUP BY clause or be used in an aggregate function"
-            }
+              "ok": true,
+              "status": 2,
+              "warnings": 0
+            },
+            "row_count": 0,
+            "table_name_condition": [
+              "TABLE_NAME = 'columns'"
+            ]
           }
         ]
       },
@@ -80,11 +87,14 @@
               "INFORMATION_SCHEMA.COLUMNS"
             ],
             "result": {
-              "ok": false,
-              "errno": 1210,
-              "sqlstate": "HY000",
-              "message": "Error during planning: Invalid function 'locate'.\nDid you mean 'to_date'?"
-            }
+              "ok": true,
+              "status": 2,
+              "warnings": 0
+            },
+            "row_count": 3,
+            "table_name_condition": [
+              "TABLE_NAME = 'orders'"
+            ]
           }
         ]
       },
@@ -101,11 +111,14 @@
               "INFORMATION_SCHEMA.COLUMNS"
             ],
             "result": {
-              "ok": false,
-              "errno": 1210,
-              "sqlstate": "HY000",
-              "message": "Error during planning: Invalid function 'locate'.\nDid you mean 'concat'?"
-            }
+              "ok": true,
+              "status": 2,
+              "warnings": 0
+            },
+            "row_count": 22,
+            "table_name_condition": [
+              "TABLE_NAME = 'columns'"
+            ]
           }
         ]
       }
@@ -127,7 +140,8 @@
               "ok": true,
               "status": 2,
               "warnings": 0
-            }
+            },
+            "row_count": 0
           }
         ]
       },
@@ -147,7 +161,8 @@
               "ok": true,
               "status": 2,
               "warnings": 0
-            }
+            },
+            "row_count": 2
           }
         ]
       },
@@ -164,11 +179,14 @@
               "INFORMATION_SCHEMA.TABLES"
             ],
             "result": {
-              "ok": false,
-              "errno": 1210,
-              "sqlstate": "HY000",
-              "message": "Error during planning: HAVING clause references: information_schema.tables.TABLE_TYPE IN ([Utf8(\"TABLE\"), NULL, NULL, NULL, NULL]) must appear in the GROUP BY clause or be used in an aggregate function"
-            }
+              "ok": true,
+              "status": 2,
+              "warnings": 0
+            },
+            "row_count": 1,
+            "table_name_condition": [
+              "TABLE_NAME LIKE '%'"
+            ]
           }
         ]
       },
@@ -185,11 +203,14 @@
               "INFORMATION_SCHEMA.TABLES"
             ],
             "result": {
-              "ok": false,
-              "errno": 1210,
-              "sqlstate": "HY000",
-              "message": "Error during planning: HAVING clause references: information_schema.tables.TABLE_TYPE IN ([Utf8(\"VIEW\"), Utf8(\"SYSTEM TABLE\"), Utf8(\"TABLE\"), NULL, NULL]) must appear in the GROUP BY clause or be used in an aggregate function"
-            }
+              "ok": true,
+              "status": 2,
+              "warnings": 0
+            },
+            "row_count": 0,
+            "table_name_condition": [
+              "TABLE_NAME = 'columns'"
+            ]
           }
         ]
       },
@@ -209,7 +230,8 @@
               "ok": true,
               "status": 2,
               "warnings": 0
-            }
+            },
+            "row_count": 1
           },
           {
             "command_id": 27,
@@ -220,11 +242,14 @@
               "INFORMATION_SCHEMA.COLUMNS"
             ],
             "result": {
-              "ok": false,
-              "errno": 1210,
-              "sqlstate": "HY000",
-              "message": "Error during planning: Invalid function 'locate'.\nDid you mean 'concat'?"
-            }
+              "ok": true,
+              "status": 2,
+              "warnings": 0
+            },
+            "row_count": 3,
+            "table_name_condition": [
+              "TABLE_NAME = 'orders'"
+            ]
           }
         ]
       },
@@ -241,11 +266,14 @@
               "INFORMATION_SCHEMA.COLUMNS"
             ],
             "result": {
-              "ok": false,
-              "errno": 1210,
-              "sqlstate": "HY000",
-              "message": "Error during planning: Invalid function 'locate'.\nDid you mean 'to_date'?"
-            }
+              "ok": true,
+              "status": 2,
+              "warnings": 0
+            },
+            "row_count": 22,
+            "table_name_condition": [
+              "TABLE_NAME = 'columns'"
+            ]
           }
         ]
       }
