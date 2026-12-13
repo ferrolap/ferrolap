@@ -7,6 +7,7 @@
 > **版本记录**：v1.4.6（2026-11-28，架构师对 M4 文件级浮点裁剪定案「问 1」）把 FLOAT/DOUBLE 谓词比较冻结为与存储 r3.20 §8.6 相同的 IEEE-754 数值序，写入 §3.6 与 §11.1 D18。落地之前不得把 DataFusion / Arrow 的库行为说成已冻结的产品语义。本片不打开文件级浮点裁剪，不定 MIN/MAX 聚合语义。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md`。Q-T13 仍开放。
 > **版本记录**：v1.4.7（2026-11-28，架构师对 M4 文件级浮点裁剪定案门禁 B+C）在执行器已按数值序对齐、且结果等价矩阵通过之后，打开文件级浮点 min/max 裁剪（保守规则见存储 r3.21 §8.6）。存储主引用改为 **r3.21**。不定 MIN/MAX 聚合语义，不打开 S10。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。Q-T13 仍开放。
 > **版本记录**：2026-12-13，架构师对 M7 `information_schema` 库名和视图名大小写的裁定。写入 §3.3。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-information-schema-case.md`。
+> **版本记录**：2026-12-13，架构师对 M7 Connector/J `DatabaseMetaData` 在大小写匹配落地后暴露的两个规划失败的裁定。写入 §3.4。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-planning.md`。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
@@ -225,6 +226,16 @@ PG 会话（阶段 3）用 `PgPolicy`：直接打开 `enable_ident_normalization
 - 类型名映射在 `TypePlanner`：`DATETIME` → `Timestamp(Microsecond, None)`，`STRING` → `Utf8`；`TINYINT(1)` 仍为 `Int8`，不当作布尔（**建议**）。
 - 字符串：`ParserOptions.map_string_types_to_utf8view` 打开后得到 `Utf8View`（性能更好），协议层编码前需要 cast（phase1 §6.4 已规定）。已定：QE-1 用 TPC-H / ClickBench 对比后再定，倾向开启（D14）。
 - 运算语义差异逐条进兼容清单，例如：整数 `/` 在 MySQL 返回 DECIMAL，DataFusion 返回整数；字符串与数字比较的隐式转换；NULL 默认排序（MySQL 升序时 NULL 在前，可通过 `ParserOptions.default_null_ordering` 设置，能否完全表达**待核实**）。MVP 只处理 TPC-H / SSB / ClickBench 和常见 BI 探测会触发的差异，通过 `MySqlCoercionRule` 和 UDF 实现。
+
+**`DatabaseMetaData` 规划失败（架构师 2026-12-13 裁定，M7）**：大小写匹配落地后，`getTables` 和 `getColumns` 不再因大写 `INFORMATION_SCHEMA` 返回 1049，而是在规划阶段返回 1210 / HY000。
+
+`getTables` 的 `HAVING` 没有 `GROUP BY`。未限定的 `TABLE_TYPE` 若与 SELECT 列表中的别名同名，按该别名解释，也就是把源列 `BASE TABLE` 映射成 `TABLE` 或 `SYSTEM TABLE` 的 `CASE`，不按源列 `information_schema.tables.TABLE_TYPE` 解释。限定名仍指源列。没有 `GROUP BY`、也没有聚合时，这种 `HAVING` 作为投影之后的行过滤生效，不因缺少 `GROUP BY` 而报错。同一语句 `ORDER BY` 中未限定且与该别名同名的 `TABLE_TYPE` 也按别名解释。`WHERE` 和 `GROUP BY` 不因本条改成别名优先。`IN` 列表中的 `NULL` 不使语句失败。
+
+`getColumns` 抓包中的 `LOCATE` 都是两参数 `LOCATE(substr, str)`。本次兼容范围是这一形式：第一个参数是子串，第二个参数是被搜索的字符串；返回第一次出现的 1 起始字符位置，未找到返回 0；任一参数为 NULL 时返回 NULL；空子串在被搜索字符串非 NULL 时返回 1。函数名大小写不敏感。三参数形式不在抓包中，本次不要求实现，也不把它定为不支持。不能直接套用参数顺序相反的已有子串位置函数。
+
+同一条 `getColumns` 语句里尚未执行到的语法纳入本次裁定，范围限于抓包已经出现的写法。`IF` 已注册，保持现有三参数语义。`CONCAT` 和 `UPPER` 在当前构建中可用，这些语句要求它们能够规划并执行，不借这次扩展其他字符串函数。9.7.0 在 `IS_NULLABLE` 的等值比较和 `EXTRA` 的 `LIKE` 上写了 `COLLATE utf8mb4_general_ci`。表达式上的这一 `COLLATE` 必须被接受，不能报不支持的语法节点；该校对规则下的比较对 ASCII 字母大小写不敏感。其他校对规则名称本次不纳入。没有 `COLLATE` 的谓词字符串比较不因本条改变。
+
+虚拟视图在 `information_schema.tables` 中的 `TABLE_TYPE` 仍为 `SYSTEM VIEW`。按别名过滤后，`getTables` 对 `information_schema` 且类型列表为 `'VIEW','SYSTEM TABLE','TABLE'` 的调用，仍可能得到 0 行。本条不改这个 `TABLE_TYPE` 取值。规划成功不等于 `getTables`、`getColumns` 的结果已经符合预期。本次只写设计，不改生产代码，不裁定 `ALTER TABLE ADD/DROP COLUMN`，也不是图形客户端验收。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-planning.md`。
 
 label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, label, existing_txn, existing_state })`（`retryable=false`），协议层按 MVP §6.6 映射：
 
