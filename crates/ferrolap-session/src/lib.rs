@@ -2100,6 +2100,10 @@ fn to_prepared_param(param: ScalarParam) -> PreparedParam {
         ScalarParam::Bool(value) => PreparedParam::Bool(value),
         ScalarParam::Int64(value) => PreparedParam::Int64(value),
         ScalarParam::Utf8(value) => PreparedParam::Utf8(value),
+        ScalarParam::Float64(value) => PreparedParam::Float64(value),
+        ScalarParam::Date(value) => PreparedParam::Date(value),
+        ScalarParam::Datetime(value) => PreparedParam::Datetime(value),
+        ScalarParam::Binary(value) => PreparedParam::Binary(value),
     }
 }
 

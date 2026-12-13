@@ -136,6 +136,14 @@ pub enum ScalarParam {
     Int64(i64),
     /// UTF-8 text.
     Utf8(String),
+    /// IEEE-754 binary64 float (FLOAT 按原值扩展而来).
+    Float64(f64),
+    /// Calendar date as Arrow `Date32` days since 1970-01-01.
+    Date(i32),
+    /// Timestamp as microseconds since 1970-01-01 00:00:00 (no time zone).
+    Datetime(i64),
+    /// Raw binary bytes (including non-UTF-8).
+    Binary(Vec<u8>),
 }
 
 /// Result of executing a statement.

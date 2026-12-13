@@ -47,6 +47,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::map_error_kind;
 use crate::resultset::{MysqlCell, columns_for_schema, text_rows, typed_rows};
+use crate::stmt_execute_fixup::{FixupRead, StmtExecuteFixup};
 
 /// Upstream greeting scramble. `salt` must not return this fixed value.
 const UPSTREAM_FIXED_SALT: [u8; SALT_LEN] = *b";X,po_k}>o6^Wz!/kM}N";
@@ -150,6 +151,8 @@ struct ConnectionState {
     /// 语句执行期间检测到客户端已断开（FIN、连接重置类错误、缓冲中完整的 COM_QUIT）时，
     /// 由 opensrv 的断连回调取消（Q12）。
     disconnect: CancellationToken,
+    /// Tracks prepared parameter counts and rewrites all-NULL EXECUTE frames.
+    stmt_fixup: Arc<StmtExecuteFixup>,
 }
 
 impl ConnectionState {
@@ -173,6 +176,7 @@ impl ConnectionState {
             version,
             peer_host,
             disconnect: CancellationToken::new(),
+            stmt_fixup: StmtExecuteFixup::new(),
         }
     }
     fn begin_query(&self, sql: &str) -> io::Result<ProtocolStatement<'_>> {
@@ -308,6 +312,7 @@ where
     }
 
     async fn on_close(&mut self, stmt: u32) {
+        self.state.stmt_fixup.forget(stmt);
         let session = lock_mutex(&self.state.session).as_ref().copied();
         if let Some(session) = session {
             let _ = self
@@ -730,6 +735,9 @@ where
                         .await;
                 }
             };
+            state
+                .stmt_fixup
+                .record_prepare(prepared.id.0, prepared.param_count);
             info.reply(prepared.id.0, &params, &columns).await?;
             account.settle(QueryStatus::Ok);
             Ok(())
@@ -771,6 +779,17 @@ where
         )
         .await;
     };
+    if state.stmt_fixup.take_missing_type_error(id) {
+        return write_statement_error(
+            results,
+            &mut statement,
+            &mut account,
+            &Error::invalid_argument(
+                "prepared statement parameter types are required when any parameter is non-NULL",
+            ),
+        )
+        .await;
+    }
     let bound = match map_execute_params(params) {
         Ok(bound) => bound,
         Err(error) => {
@@ -828,23 +847,119 @@ fn map_param_value(param: ParamValue<'_>) -> Result<ScalarParam> {
         }
         ValueInner::Bytes(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) => Ok(ScalarParam::Utf8(text.to_owned())),
-            Err(_) => Err(Error::unsupported(
-                "prepared parameter binary value is not valid UTF-8",
-            )),
+            Err(_) => Ok(ScalarParam::Binary(bytes.to_vec())),
         },
-        ValueInner::Double(_) => Err(Error::unsupported(
-            "prepared parameter type DOUBLE/FLOAT is not supported",
-        )),
-        ValueInner::Date(_) => Err(Error::unsupported(
-            "prepared parameter type DATE is not supported",
-        )),
+        ValueInner::Double(value) => Ok(ScalarParam::Float64(value)),
+        ValueInner::Date(bytes) => Ok(ScalarParam::Date(decode_mysql_date(bytes)?)),
         ValueInner::Time(_) => Err(Error::unsupported(
             "prepared parameter type TIME is not supported",
         )),
-        ValueInner::Datetime(_) => Err(Error::unsupported(
-            "prepared parameter type DATETIME/TIMESTAMP is not supported",
-        )),
+        ValueInner::Datetime(bytes) => Ok(ScalarParam::Datetime(decode_mysql_datetime(bytes)?)),
     }
+}
+
+const MYSQL_DATE_MIN_YEAR: i64 = 1000;
+const MYSQL_DATE_MAX_YEAR: i64 = 9999;
+
+fn decode_mysql_date(bytes: &[u8]) -> Result<i32> {
+    if bytes.is_empty() {
+        return Err(Error::unsupported(
+            "prepared parameter DATE zero date is not supported",
+        ));
+    }
+    if bytes.len() != 4 {
+        return Err(Error::invalid_argument(format!(
+            "prepared parameter DATE payload length {} is invalid",
+            bytes.len()
+        )));
+    }
+    let year = i64::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    let month = u32::from(bytes[2]);
+    let day = u32::from(bytes[3]);
+    validate_mysql_date(year, month, day)?;
+    let days = crate::resultset::days_from_civil(year, month, day);
+    i32::try_from(days).map_err(|_| {
+        Error::invalid_argument(format!(
+            "prepared parameter DATE {year:04}-{month:02}-{day:02} overflows Date32"
+        ))
+    })
+}
+
+fn decode_mysql_datetime(bytes: &[u8]) -> Result<i64> {
+    if bytes.is_empty() {
+        return Err(Error::unsupported(
+            "prepared parameter DATETIME zero value is not supported",
+        ));
+    }
+    if ![4, 7, 11].contains(&bytes.len()) {
+        return Err(Error::invalid_argument(format!(
+            "prepared parameter DATETIME/TIMESTAMP payload length {} is invalid",
+            bytes.len()
+        )));
+    }
+    let year = i64::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    let month = u32::from(bytes[2]);
+    let day = u32::from(bytes[3]);
+    validate_mysql_date(year, month, day)?;
+    let (hour, minute, second, micros) = if bytes.len() == 4 {
+        (0u32, 0u32, 0u32, 0u32)
+    } else {
+        let hour = u32::from(bytes[4]);
+        let minute = u32::from(bytes[5]);
+        let second = u32::from(bytes[6]);
+        if hour > 23 || minute > 59 || second > 59 {
+            return Err(Error::unsupported(format!(
+                "prepared parameter DATETIME/TIMESTAMP time {hour:02}:{minute:02}:{second:02} is invalid"
+            )));
+        }
+        let micros = if bytes.len() == 11 {
+            u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]])
+        } else {
+            0
+        };
+        if micros >= 1_000_000 {
+            return Err(Error::unsupported(format!(
+                "prepared parameter DATETIME/TIMESTAMP fractional seconds {micros} are invalid"
+            )));
+        }
+        (hour, minute, second, micros)
+    };
+    let days = crate::resultset::days_from_civil(year, month, day);
+    days.checked_mul(86_400_000_000)
+        .and_then(|base| {
+            base.checked_add(
+                i64::from(hour) * 3_600_000_000
+                    + i64::from(minute) * 60_000_000
+                    + i64::from(second) * 1_000_000
+                    + i64::from(micros),
+            )
+        })
+        .ok_or_else(|| {
+            Error::invalid_argument(
+                "prepared parameter DATETIME/TIMESTAMP overflows microsecond range",
+            )
+        })
+}
+
+fn validate_mysql_date(year: i64, month: u32, day: u32) -> Result<()> {
+    if !(MYSQL_DATE_MIN_YEAR..=MYSQL_DATE_MAX_YEAR).contains(&year) {
+        return Err(Error::unsupported(format!(
+            "DATE year {year} is outside the MySQL DATE range 1000-01-01 through 9999-12-31"
+        )));
+    }
+    if !(1..=12).contains(&month) || day == 0 {
+        return Err(Error::unsupported(format!(
+            "prepared parameter DATE {year:04}-{month:02}-{day:02} is invalid"
+        )));
+    }
+    let days = crate::resultset::days_from_civil(year, month, day);
+    let (y2, m2, d2) = crate::resultset::civil_ymd(days);
+    if y2 != year || m2 != month || d2 != day {
+        return Err(Error::unsupported(format!(
+            "prepared parameter DATE {year:04}-{month:02}-{day:02} is invalid"
+        )));
+    }
+    Ok(())
 }
 
 async fn write_output_typed<'a, W>(
@@ -1582,6 +1697,7 @@ async fn drive_connection(
     let disconnect = state.disconnect.clone();
     let mut drive = Box::pin(async move {
         let (read, write) = tokio::io::split(stream);
+        let read = FixupRead::new(read, Arc::clone(&state_for_run.stmt_fixup));
         AsyncMysqlIntermediary::run_with_options(
             MysqlShim {
                 state: Arc::clone(&state_for_run),

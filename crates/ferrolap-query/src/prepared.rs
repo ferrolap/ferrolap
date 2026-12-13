@@ -29,7 +29,7 @@ use ferrolap_types::{align_batch_to_schema, result_schema_with_logical_types};
 
 /// Positional parameter value for a prepared statement.
 ///
-/// Mirrors the protocol `ScalarParam` set (Null / Bool / Int64 / Utf8) without
+/// Mirrors the protocol `ScalarParam` set without
 /// pulling `ferrolap-protocol` into the query crate.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreparedParam {
@@ -41,6 +41,14 @@ pub enum PreparedParam {
     Int64(i64),
     /// UTF-8 text.
     Utf8(String),
+    /// IEEE-754 binary64 float.
+    Float64(f64),
+    /// Calendar date as Arrow `Date32` days since 1970-01-01.
+    Date(i32),
+    /// Timestamp as microseconds since 1970-01-01 00:00:00 (no time zone).
+    Datetime(i64),
+    /// Raw binary bytes (including non-UTF-8).
+    Binary(Vec<u8>),
 }
 
 /// A bound logical plan with placeholders, ready for parameter substitution.
@@ -250,9 +258,51 @@ fn scalar_param_value(param: &PreparedParam, expected: Option<&DataType>) -> Res
             None => Ok(ScalarValue::Null),
         },
         PreparedParam::Bool(value) => Ok(ScalarValue::Boolean(Some(*value))),
-        PreparedParam::Int64(value) => Ok(ScalarValue::Int64(Some(*value))),
-        PreparedParam::Utf8(value) => Ok(ScalarValue::Utf8(Some(value.clone()))),
+        PreparedParam::Int64(value) => match expected {
+            Some(DataType::Boolean) => match *value {
+                0 => Ok(ScalarValue::Boolean(Some(false))),
+                1 => Ok(ScalarValue::Boolean(Some(true))),
+                other => Err(Error::invalid_argument(format!(
+                    "BOOLEAN prepared parameter must be 0 or 1, got {other}"
+                ))),
+            },
+            _ => Ok(ScalarValue::Int64(Some(*value))),
+        },
+        PreparedParam::Utf8(value) => match expected {
+            Some(ty) if is_binary_data_type(ty) => {
+                Ok(ScalarValue::Binary(Some(value.as_bytes().to_vec())))
+            }
+            _ => Ok(ScalarValue::Utf8(Some(value.clone()))),
+        },
+        PreparedParam::Float64(value) => Ok(ScalarValue::Float64(Some(*value))),
+        PreparedParam::Date(days) => Ok(ScalarValue::Date32(Some(*days))),
+        PreparedParam::Datetime(micros) => {
+            Ok(ScalarValue::TimestampMicrosecond(Some(*micros), None))
+        }
+        PreparedParam::Binary(bytes) => match expected {
+            Some(DataType::Utf8) | Some(DataType::LargeUtf8) | Some(DataType::Utf8View) => Err(
+                Error::unsupported("prepared parameter binary value is not valid UTF-8"),
+            ),
+            Some(DataType::Binary) | Some(DataType::BinaryView) | None => {
+                Ok(ScalarValue::Binary(Some(bytes.clone())))
+            }
+            Some(DataType::LargeBinary) => Ok(ScalarValue::LargeBinary(Some(bytes.clone()))),
+            Some(DataType::FixedSizeBinary(_)) => Ok(ScalarValue::Binary(Some(bytes.clone()))),
+            Some(other) => Err(Error::invalid_argument(format!(
+                "binary prepared parameter is incompatible with {other}"
+            ))),
+        },
     }
+}
+
+fn is_binary_data_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Binary
+            | DataType::LargeBinary
+            | DataType::FixedSizeBinary(_)
+            | DataType::BinaryView
+    )
 }
 
 #[cfg(test)]
@@ -286,5 +336,51 @@ mod tests {
             seen,
             vec!["$1".to_owned(), "$2".to_owned(), "$3".to_owned()]
         );
+    }
+
+    #[test]
+    fn binds_tiny_int_to_boolean_expected_type() {
+        assert_eq!(
+            scalar_param_value(&PreparedParam::Int64(0), Some(&DataType::Boolean)).unwrap(),
+            ScalarValue::Boolean(Some(false))
+        );
+        assert_eq!(
+            scalar_param_value(&PreparedParam::Int64(1), Some(&DataType::Boolean)).unwrap(),
+            ScalarValue::Boolean(Some(true))
+        );
+        let err =
+            scalar_param_value(&PreparedParam::Int64(2), Some(&DataType::Boolean)).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            ferrolap_common::ErrorKind::InvalidArgument
+        ));
+        // SELECT ?：无期望类型时保持 Int64。
+        assert_eq!(
+            scalar_param_value(&PreparedParam::Int64(1), None).unwrap(),
+            ScalarValue::Int64(Some(1))
+        );
+    }
+
+    #[test]
+    fn utf8_binds_as_binary_when_expected_varbinary() {
+        let value = scalar_param_value(
+            &PreparedParam::Utf8("ab".to_owned()),
+            Some(&DataType::Binary),
+        )
+        .unwrap();
+        assert_eq!(value, ScalarValue::Binary(Some(b"ab".to_vec())));
+    }
+
+    #[test]
+    fn binary_rejected_for_character_expected_type() {
+        let err = scalar_param_value(
+            &PreparedParam::Binary(vec![0x00, 0xff]),
+            Some(&DataType::Utf8),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            ferrolap_common::ErrorKind::Unsupported
+        ));
     }
 }
