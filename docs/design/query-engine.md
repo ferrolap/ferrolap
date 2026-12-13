@@ -6,6 +6,7 @@
 > **版本记录**：v1.4.5（2026-11-27，架构师对 PR #65 的 C1 定案）将分桶哈希冻结为 `BUCKET_SCHEME_V1`，并在 §9.4、S8、QE-2 写入跨类型强制转换与 colocate 的类型族规则（colocate 以 15:40 北京时间更正为准）。存储主引用改为 **r3.16**。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q-T13 仍开放。
 > **版本记录**：v1.4.6（2026-11-28，架构师对 M4 文件级浮点裁剪定案「问 1」）把 FLOAT/DOUBLE 谓词比较冻结为与存储 r3.20 §8.6 相同的 IEEE-754 数值序，写入 §3.6 与 §11.1 D18。落地之前不得把 DataFusion / Arrow 的库行为说成已冻结的产品语义。本片不打开文件级浮点裁剪，不定 MIN/MAX 聚合语义。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md`。Q-T13 仍开放。
 > **版本记录**：v1.4.7（2026-11-28，架构师对 M4 文件级浮点裁剪定案门禁 B+C）在执行器已按数值序对齐、且结果等价矩阵通过之后，打开文件级浮点 min/max 裁剪（保守规则见存储 r3.21 §8.6）。存储主引用改为 **r3.21**。不定 MIN/MAX 聚合语义，不打开 S10。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。Q-T13 仍开放。
+> **版本记录**：2026-12-13，架构师对 M7 `information_schema` 库名和视图名大小写的裁定。写入 §3.3。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-information-schema-case.md`。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
@@ -216,6 +217,8 @@ phase1 草案 v5 已定：MVP 用 DataFusion 规则优化器和 DataFusion 执�
 4. 风险：AST 级作用域分析与 DataFusion 绑定逻辑重复，边界情况（相关子查询、`NATURAL JOIN`、`GROUP BY` 序号、`SELECT *` 展开）需要大量 `.slt` 覆盖。已定方案见 **D2**。
 
 PG 会话（阶段 3）用 `PgPolicy`：直接打开 `enable_ident_normalization`，不做 AST 改写。
+
+**虚拟库 `information_schema` 的名称匹配（架构师 2026-12-13 裁定，M7）**：上列库名、表名大小写敏感的规则继续适用于用户库和用户表。虚拟库名 `information_schema`，以及该库中的三张虚拟视图名 `schemata`、`tables`、`columns`，按 ASCII 大小写不敏感匹配，反引号引用与未加引号相同。`INFORMATION_SCHEMA`、`Information_Schema`、`TABLES`、`COLUMNS`、`SCHEMATA` 都解析到对应的虚拟对象。匹配成功后改写成规范小写名，再按现有精确匹配绑定和注册；会话当前库若因此选定虚拟库，也保存为规范小写 `information_schema`。视图名的大小写不敏感只在库名已经解析为虚拟库时生效。`USE`、连接时选择默认库、限定名查询、当前库为虚拟库时的未限定查询，以及 `SHOW [FULL] COLUMNS`、`DESC`、`DESCRIBE`，使用同一规则。`SHOW DATABASES` 和结果中的库名、视图名仍输出规范小写。谓词里的字符串（例如 `TABLE_SCHEMA = 'information_schema'`）不是标识符，不因本条折叠。用户库名、用户表名，以及用户库中的 `TABLES` 这类表名，仍精确匹配。未实现的虚拟视图（例如 `views`、`VIEWS`）仍返回表不存在。`CREATE DATABASE` 不得创建与 `information_schema` 仅大小写不同的用户库。本次只裁定名称匹配，不改生产代码，也不裁定 `ALTER TABLE ADD/DROP COLUMN`。决策记录：`docs/design/decisions/2026-12-13-m7-information-schema-case.md`。
 
 ### 3.4 类型与表达式的 MySQL 语义
 
