@@ -1695,7 +1695,6 @@ dependencies = [
  "bytes",
  "ferrolap-catalog",
  "ferrolap-common",
- "ferrolap-meta-local",
  "ferrolap-protocol",
  "ferrolap-query",
  "ferrolap-sql",

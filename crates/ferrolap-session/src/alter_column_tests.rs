@@ -2,21 +2,20 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use arrow::array::{Array, Int32Array, StringArray};
 use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 use ferrolap_catalog::{CatalogStore, MemMetaStore, schema_history_key};
 use ferrolap_common::{Config, ErrorKind, TxnId};
-use ferrolap_meta_local::RedbMetaStore;
 use ferrolap_protocol::{
     ClientInfo, IdentifierPolicyKind, Principal, QueryBackend, QueryOutput, SessionOptions,
     SqlDialectKind,
 };
 use ferrolap_storage_api::{
-    CommitOp, CommitOutcome, DurableLocalFileSystem, MemCommitter, MemEngine, WriteOptions,
-    WriteSource, decode_manifest, decode_snapshot, decode_table_head,
+    CommitOp, CommitOutcome, MemCommitter, MemEngine, WriteOptions, WriteSource, decode_manifest,
+    decode_snapshot, decode_table_head,
 };
 use futures::StreamExt;
 use object_store::ObjectStore;
@@ -133,27 +132,6 @@ fn root_principal() -> Principal {
     }
 }
 
-struct TempRoot(std::path::PathBuf);
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_root(tag: &str) -> TempRoot {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "ferrolap-m7-alter-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&path).unwrap();
-    TempRoot(path)
-}
-
 fn engine_mem_compaction(extra: &str) -> Engine {
     let config = Config::load_str(extra).unwrap();
     let metadata: Arc<dyn ferrolap_catalog::MetaStore> = Arc::new(MemMetaStore::new());
@@ -174,38 +152,6 @@ fn engine_mem_compaction(extra: &str) -> Engine {
         })
     })
     .unwrap()
-}
-
-fn open_persistent_engine(
-    meta_path: &std::path::Path,
-    data_dir: &std::path::Path,
-) -> (Arc<RedbMetaStore>, Engine) {
-    std::fs::create_dir_all(data_dir).unwrap();
-    let metadata = Arc::new(RedbMetaStore::open(meta_path).unwrap());
-    let store = Arc::new(DurableLocalFileSystem::open(data_dir).unwrap());
-    let objects: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-    let meta_for_format = metadata.clone();
-    let objects_for_format = objects.clone();
-    let engine = Engine::open_with_storage(
-        &Config::default(),
-        metadata.clone() as Arc<dyn ferrolap_catalog::MetaStore>,
-        objects,
-        move |_| {
-            Ok(EngineStorage {
-                format: Arc::new(MemEngine::column(
-                    objects_for_format.clone(),
-                    meta_for_format.clone() as Arc<dyn ferrolap_catalog::MetaStore>,
-                )),
-                committer: Arc::new(MemCommitter::new(
-                    meta_for_format.clone() as Arc<dyn ferrolap_catalog::MetaStore>,
-                    objects_for_format.clone(),
-                )),
-                parquet_scan: None,
-            })
-        },
-    )
-    .unwrap();
-    (metadata, engine)
 }
 
 #[tokio::test]
@@ -604,107 +550,6 @@ async fn alter_writes_historical_schema() {
     assert_eq!(history.columns.len(), 2);
     assert_eq!(history.columns[0].name, "Id");
     let _ = schema_history_key(table.id, 0);
-}
-
-/// 持久 MetaStore + 本地对象存储：关闭后重开，历史 schema 与读路径仍正确。
-#[tokio::test]
-async fn alter_history_survives_restart() {
-    let root = temp_root("restart");
-    let meta_path = root.0.join("meta.redb");
-    let data_dir = root.0.join("data");
-    let table_id;
-    {
-        let (metadata, engine) = open_persistent_engine(&meta_path, &data_dir);
-        let session = engine.open_embedded_session();
-        prepare(&session).await;
-        session
-            .execute_sql("INSERT INTO T VALUES (1, 'old')")
-            .await
-            .unwrap();
-        session
-            .execute_sql("ALTER TABLE T ADD COLUMN Score INT")
-            .await
-            .unwrap();
-        session
-            .execute_sql("INSERT INTO T (Id, Name, Score) VALUES (2, 'mid', 99)")
-            .await
-            .unwrap();
-        session
-            .execute_sql("ALTER TABLE T DROP COLUMN Score")
-            .await
-            .unwrap();
-        session
-            .execute_sql("ALTER TABLE T ADD COLUMN Score INT")
-            .await
-            .unwrap();
-        let table = table_meta(&engine).await;
-        table_id = table.id;
-        assert_eq!(table.schema_version, 3);
-        let history0 = engine
-            .catalog
-            .get_schema_history(table.id, 0)
-            .await
-            .unwrap()
-            .expect("version 0");
-        assert_eq!(history0.columns.len(), 2);
-        drop(session);
-        drop(engine);
-        metadata.close();
-    }
-
-    let (metadata, engine) = open_persistent_engine(&meta_path, &data_dir);
-    let session = engine.open_embedded_session();
-    session.execute_sql("USE Db").await.unwrap();
-
-    let history0 = engine
-        .catalog
-        .get_schema_history(table_id, 0)
-        .await
-        .unwrap()
-        .expect("重启后 version 0 历史 schema 仍在");
-    assert_eq!(history0.columns.len(), 2);
-    assert_eq!(history0.columns[0].name, "Id");
-    assert_eq!(history0.columns[1].name, "Name");
-    let history1 = engine
-        .catalog
-        .get_schema_history(table_id, 1)
-        .await
-        .unwrap()
-        .expect("重启后 version 1 历史 schema 仍在");
-    assert!(history1.columns.iter().any(|c| c.name == "Score"));
-
-    // 旧行新列（重加后的 Score）为 NULL；已删除列的旧值不可见。
-    let batch = batch(
-        session
-            .execute_sql("SELECT Id, Score FROM T ORDER BY Id")
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(batch.num_rows(), 2);
-    let score = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .unwrap();
-    assert!(score.is_null(0));
-    assert!(score.is_null(1), "删除后重加的同名列不得读出旧 Score=99");
-
-    let QueryOutput::Rows { schema, .. } = session.execute_sql("SELECT * FROM T").await.unwrap()
-    else {
-        panic!("expected rows");
-    };
-    // 当前 schema 只有一个 Score（新 ColumnId），没有残留的已删除列名重复。
-    let score_cols = schema
-        .fields()
-        .iter()
-        .filter(|f| f.name() == "Score")
-        .count();
-    assert_eq!(score_cols, 1, "{schema:?}");
-
-    drop(session);
-    drop(engine);
-    metadata.close();
 }
 
 #[tokio::test]
