@@ -1,0 +1,349 @@
+{
+  "url": "jdbc:mysql://127.0.0.1:19042/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000",
+  "sslMode": "DISABLED",
+  "note": "直连核对 COLUMN_KEY/NUMERIC_SCALE/tables 虚拟视图，不是 DatabaseMetaData；不是 DBeaver；非验收通过",
+  "queries": [
+    {
+      "id": "is_tables_views",
+      "sql": "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE table_schema = 'information_schema' ORDER BY TABLE_NAME",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "TABLE_SCHEMA",
+        "TABLE_NAME",
+        "TABLE_TYPE"
+      ],
+      "rowCount": 7,
+      "rows": [
+        [
+          "information_schema",
+          "columns",
+          "VIEW"
+        ],
+        [
+          "information_schema",
+          "key_column_usage",
+          "VIEW"
+        ],
+        [
+          "information_schema",
+          "referential_constraints",
+          "VIEW"
+        ],
+        [
+          "information_schema",
+          "schemata",
+          "VIEW"
+        ],
+        [
+          "information_schema",
+          "statistics",
+          "VIEW"
+        ],
+        [
+          "information_schema",
+          "table_constraints",
+          "VIEW"
+        ],
+        [
+          "information_schema",
+          "tables",
+          "VIEW"
+        ]
+      ]
+    },
+    {
+      "id": "is_columns_orders_key_scale",
+      "sql": "SELECT COLUMN_NAME, COLUMN_KEY, NUMERIC_SCALE, DATA_TYPE, NUMERIC_PRECISION FROM information_schema.columns WHERE table_schema = 'm7_jdbc_metadata' AND table_name = 'orders' ORDER BY ordinal_position",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "COLUMN_NAME",
+        "COLUMN_KEY",
+        "NUMERIC_SCALE",
+        "DATA_TYPE",
+        "NUMERIC_PRECISION"
+      ],
+      "rowCount": 3,
+      "rows": [
+        [
+          "id",
+          "MUL",
+          "0",
+          "int",
+          "10"
+        ],
+        [
+          "label",
+          "",
+          null,
+          "varchar",
+          null
+        ],
+        [
+          "amount",
+          "",
+          "2",
+          "decimal",
+          "10"
+        ]
+      ]
+    },
+    {
+      "id": "show_full_columns_orders",
+      "sql": "SHOW FULL COLUMNS FROM m7_jdbc_metadata.orders",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "Field",
+        "Type",
+        "Collation",
+        "Null",
+        "Key",
+        "Default",
+        "Extra",
+        "Privileges",
+        "Comment"
+      ],
+      "rowCount": 3,
+      "rows": [
+        [
+          "id",
+          "INT",
+          null,
+          "NO",
+          "MUL",
+          null,
+          "",
+          "",
+          "pk"
+        ],
+        [
+          "label",
+          "VARCHAR(20)",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "amount",
+          "DECIMAL(10,2)",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ]
+      ]
+    },
+    {
+      "id": "desc_orders",
+      "sql": "DESC m7_jdbc_metadata.orders",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "Field",
+        "Type",
+        "Null",
+        "Key",
+        "Default",
+        "Extra"
+      ],
+      "rowCount": 3,
+      "rows": [
+        [
+          "id",
+          "INT",
+          "NO",
+          "MUL",
+          null,
+          ""
+        ],
+        [
+          "label",
+          "VARCHAR(20)",
+          "YES",
+          "",
+          null,
+          ""
+        ],
+        [
+          "amount",
+          "DECIMAL(10,2)",
+          "YES",
+          "",
+          null,
+          ""
+        ]
+      ]
+    },
+    {
+      "id": "is_columns_integer_scale",
+      "sql": "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NUMERIC_SCALE FROM information_schema.columns WHERE table_schema = 'information_schema' AND table_name = 'columns' AND lower(DATA_TYPE) IN ('bigint','int','tinyint','smallint') ORDER BY ordinal_position",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "TABLE_NAME",
+        "COLUMN_NAME",
+        "DATA_TYPE",
+        "NUMERIC_SCALE"
+      ],
+      "rowCount": 7,
+      "rows": [
+        [
+          "columns",
+          "ORDINAL_POSITION",
+          "bigint",
+          "0"
+        ],
+        [
+          "columns",
+          "CHARACTER_MAXIMUM_LENGTH",
+          "bigint",
+          "0"
+        ],
+        [
+          "columns",
+          "CHARACTER_OCTET_LENGTH",
+          "bigint",
+          "0"
+        ],
+        [
+          "columns",
+          "NUMERIC_PRECISION",
+          "bigint",
+          "0"
+        ],
+        [
+          "columns",
+          "NUMERIC_SCALE",
+          "bigint",
+          "0"
+        ],
+        [
+          "columns",
+          "DATETIME_PRECISION",
+          "bigint",
+          "0"
+        ],
+        [
+          "columns",
+          "SRS_ID",
+          "bigint",
+          "0"
+        ]
+      ]
+    },
+    {
+      "id": "is_columns_orders_full",
+      "sql": "SELECT * FROM information_schema.columns WHERE table_schema = 'm7_jdbc_metadata' AND table_name = 'orders' ORDER BY ordinal_position",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "TABLE_CATALOG",
+        "TABLE_SCHEMA",
+        "TABLE_NAME",
+        "COLUMN_NAME",
+        "ORDINAL_POSITION",
+        "COLUMN_DEFAULT",
+        "IS_NULLABLE",
+        "DATA_TYPE",
+        "CHARACTER_MAXIMUM_LENGTH",
+        "CHARACTER_OCTET_LENGTH",
+        "NUMERIC_PRECISION",
+        "NUMERIC_SCALE",
+        "DATETIME_PRECISION",
+        "CHARACTER_SET_NAME",
+        "COLLATION_NAME",
+        "COLUMN_TYPE",
+        "COLUMN_KEY",
+        "EXTRA",
+        "PRIVILEGES",
+        "COLUMN_COMMENT",
+        "GENERATION_EXPRESSION",
+        "SRS_ID"
+      ],
+      "rowCount": 3,
+      "rows": [
+        [
+          "def",
+          "m7_jdbc_metadata",
+          "orders",
+          "id",
+          "1",
+          null,
+          "NO",
+          "int",
+          null,
+          null,
+          "10",
+          "0",
+          null,
+          null,
+          null,
+          "INT",
+          "MUL",
+          "",
+          "",
+          "pk",
+          "",
+          null
+        ],
+        [
+          "def",
+          "m7_jdbc_metadata",
+          "orders",
+          "label",
+          "2",
+          null,
+          "YES",
+          "varchar",
+          "20",
+          "80",
+          null,
+          null,
+          null,
+          "utf8mb4",
+          "utf8mb4_general_ci",
+          "VARCHAR(20)",
+          "",
+          "",
+          "",
+          "",
+          "",
+          null
+        ],
+        [
+          "def",
+          "m7_jdbc_metadata",
+          "orders",
+          "amount",
+          "3",
+          null,
+          "YES",
+          "decimal",
+          null,
+          null,
+          "10",
+          "2",
+          null,
+          null,
+          null,
+          "DECIMAL(10,2)",
+          "",
+          "",
+          "",
+          "",
+          "",
+          null
+        ]
+      ]
+    }
+  ]
+}

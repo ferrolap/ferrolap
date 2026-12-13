@@ -1,0 +1,1 @@
+url=jdbc:mysql://127.0.0.1:19042/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
