@@ -455,16 +455,17 @@ fn build_columns_batch(rows: Vec<ColumnRow>) -> Result<Arc<dyn TableProvider>> {
     )
 }
 
-fn type_attributes(
-    logical: &LogicalType,
-) -> (
+/// DATA_TYPE name plus optional length / precision attributes.
+type TypeAttributes = (
     &'static str,
     Option<i64>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
-) {
+);
+
+fn type_attributes(logical: &LogicalType) -> TypeAttributes {
     match logical {
         LogicalType::Boolean => ("boolean", None, None, None, None, None),
         LogicalType::TinyInt => ("tinyint", None, None, Some(3), Some(0), None),
