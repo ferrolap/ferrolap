@@ -14,7 +14,6 @@ use ferrolap_protocol::{
     ClientInfo, IdentifierPolicyKind, Principal, QueryBackend, QueryOutput, SessionOptions,
     SqlDialectKind,
 };
-use ferrolap_storage_api::Committer as _;
 use ferrolap_storage_api::{
     CommitOp, CommitOutcome, DurableLocalFileSystem, MemCommitter, MemEngine, WriteOptions,
     WriteSource, decode_manifest, decode_snapshot, decode_table_head,
