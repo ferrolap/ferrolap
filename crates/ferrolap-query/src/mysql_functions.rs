@@ -70,8 +70,8 @@ fn rewrite_collate_comparison(expr: &mut SqlExpr) -> ferrolap_common::Result<()>
                     | BinaryOperator::LtEq
                     | BinaryOperator::Gt
                     | BinaryOperator::GtEq => {
-                        *left = Box::new(upper_call(*left.clone()));
-                        *right = Box::new(upper_call(*right.clone()));
+                        **left = upper_call(*left.clone());
+                        **right = upper_call(*right.clone());
                     }
                     _ => {}
                 }
