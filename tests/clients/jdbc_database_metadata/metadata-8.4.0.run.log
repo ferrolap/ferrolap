@@ -1,5 +1,5 @@
 driver=mysql-connector-j-8.4.0 class=com.mysql.cj.jdbc.Driver version=8.4
-url=jdbc:mysql://127.0.0.1:51405/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
+url=jdbc:mysql://127.0.0.1:60151/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
 useServerPrepStmts: 连接串未设置；驱动报告的默认值=false
 sslMode=DISABLED（显式）
 NOTE: 本程序是 Connector/J DatabaseMetaData 探测，不是 DBeaver；不把 DBeaver 记为通过。
@@ -40,7 +40,8 @@ marker BEFORE:getTables_information_schema
 ---- getTables_information_schema catalog=information_schema schemaPattern=null tableNamePattern=columns types=VIEW,SYSTEM TABLE,TABLE
 columns=[TABLE_CAT, TABLE_SCHEM, TABLE_NAME, TABLE_TYPE, REMARKS, TYPE_CAT, TYPE_SCHEM, TYPE_NAME, SELF_REFERENCING_COL_NAME, REF_GENERATION]
 columnTypes=[VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12)]
-rowCount=0
+rowCount=1
+row[0]=[information_schema | NULL | columns | VIEW |  | NULL | NULL | NULL | NULL | NULL]
 marker AFTER:getTables_information_schema
 marker BEFORE:getColumns_user
 ---- getColumns_user catalog=m7_jdbc_metadata schemaPattern=null tableNamePattern=orders columnNamePattern=%
@@ -82,7 +83,7 @@ marker AFTER:getColumns_information_schema
 CALL_OK getSchemas rows=0
 CALL_OK getCatalogs rows=2
 CALL_OK getTables_user rows=1
-CALL_OK getTables_information_schema rows=0
+CALL_OK getTables_information_schema rows=1
 CALL_OK getColumns_user rows=3
 CALL_OK getColumns_information_schema rows=22
 SUMMARY ok=6 error=0 total=6 (成功仅表示未抛错，未做语义断言)

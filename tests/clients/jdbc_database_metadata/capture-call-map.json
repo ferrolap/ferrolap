@@ -1,5 +1,5 @@
 {
-  "proxy": "127.0.0.1:51405 -> 127.0.0.1:19042",
+  "proxy": "127.0.0.1:60151 -> 127.0.0.1:19042",
   "drivers": {
     "8.4.0": {
       "getSchemas": {
@@ -43,10 +43,7 @@
               "status": 2,
               "warnings": 0
             },
-            "row_count": 1,
-            "table_name_condition": [
-              "TABLE_NAME LIKE '%'"
-            ]
+            "row_count": 1
           }
         ]
       },
@@ -67,10 +64,7 @@
               "status": 2,
               "warnings": 0
             },
-            "row_count": 0,
-            "table_name_condition": [
-              "TABLE_NAME = 'columns'"
-            ]
+            "row_count": 1
           }
         ]
       },
@@ -91,10 +85,7 @@
               "status": 2,
               "warnings": 0
             },
-            "row_count": 3,
-            "table_name_condition": [
-              "TABLE_NAME = 'orders'"
-            ]
+            "row_count": 3
           }
         ]
       },
@@ -115,10 +106,7 @@
               "status": 2,
               "warnings": 0
             },
-            "row_count": 22,
-            "table_name_condition": [
-              "TABLE_NAME = 'columns'"
-            ]
+            "row_count": 22
           }
         ]
       }
@@ -183,10 +171,7 @@
               "status": 2,
               "warnings": 0
             },
-            "row_count": 1,
-            "table_name_condition": [
-              "TABLE_NAME LIKE '%'"
-            ]
+            "row_count": 1
           }
         ]
       },
@@ -207,10 +192,7 @@
               "status": 2,
               "warnings": 0
             },
-            "row_count": 0,
-            "table_name_condition": [
-              "TABLE_NAME = 'columns'"
-            ]
+            "row_count": 1
           }
         ]
       },
@@ -246,10 +228,7 @@
               "status": 2,
               "warnings": 0
             },
-            "row_count": 3,
-            "table_name_condition": [
-              "TABLE_NAME = 'orders'"
-            ]
+            "row_count": 3
           }
         ]
       },
@@ -270,10 +249,7 @@
               "status": 2,
               "warnings": 0
             },
-            "row_count": 22,
-            "table_name_condition": [
-              "TABLE_NAME = 'columns'"
-            ]
+            "row_count": 22
           }
         ]
       }

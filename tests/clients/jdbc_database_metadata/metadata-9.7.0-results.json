@@ -1,6 +1,6 @@
 {
   "driver": "mysql-connector-j-9.7.0",
-  "url": "jdbc:mysql://127.0.0.1:51405/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000",
+  "url": "jdbc:mysql://127.0.0.1:60151/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000",
   "useServerPrepStmts_in_url": "未设置",
   "useServerPrepStmts_driver_default": "false",
   "useServerPrepStmts_effective": "false",
@@ -143,9 +143,20 @@
         "VARCHAR(12)",
         "VARCHAR(12)"
       ],
-      "rowCount": 0,
+      "rowCount": 1,
       "rows": [
-      
+        [
+          "information_schema",
+          null,
+          "columns",
+          "VIEW",
+          "",
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
       ],
       "note": "catalog=information_schema schemaPattern=null tableNamePattern=columns types=[VIEW,SYSTEM TABLE,TABLE]；成功仅表示未抛错，未做语义断言"
     },
