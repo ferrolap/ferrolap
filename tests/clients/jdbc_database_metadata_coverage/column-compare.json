@@ -1,0 +1,2115 @@
+{
+  "orders_jdbc_vs_direct": [
+    {
+      "column": "id",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "orders",
+          "other": "orders",
+          "src": "information_schema.columns.TABLE_NAME",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "id",
+          "other": "id",
+          "src": "information_schema.columns.COLUMN_NAME",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "1",
+          "other": "1",
+          "src": "information_schema.columns.ORDINAL_POSITION",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "information_schema.columns.IS_NULLABLE",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "pk",
+          "other": "pk",
+          "src": "information_schema.columns.COLUMN_COMMENT",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "INT",
+          "other": "int",
+          "src": "information_schema.columns.DATA_TYPE",
+          "match": true
+        },
+        {
+          "label": "COLUMN_DEF<->COLUMN_DEFAULT",
+          "jdbc": null,
+          "other": null,
+          "src": "information_schema.columns.COLUMN_DEFAULT",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->NUMERIC_PRECISION",
+          "jdbc": "10",
+          "other": "10",
+          "src": "information_schema.columns.NUMERIC_PRECISION",
+          "match": true
+        },
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "information_schema.columns.NUMERIC_SCALE",
+          "match": false
+        },
+        {
+          "label": "present_in_SHOW_FULL_COLUMNS",
+          "jdbc": true,
+          "other": true,
+          "src": "SHOW FULL COLUMNS.Field",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE<->SHOW.Null",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "SHOW FULL COLUMNS.Null",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->SHOW.Comment",
+          "jdbc": "pk",
+          "other": "pk",
+          "src": "SHOW FULL COLUMNS.Comment",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "m7_jdbc_metadata",
+          "other": "m7_jdbc_metadata",
+          "src": "information_schema.columns.TABLE_SCHEMA (驱动填入 TABLE_CAT)",
+          "match": true
+        }
+      ],
+      "mismatches": [
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "information_schema.columns.NUMERIC_SCALE"
+        }
+      ],
+      "notes": [
+        {
+          "SHOW.Type": "INT",
+          "JDBC.TYPE_NAME": "INT",
+          "JDBC.COLUMN_SIZE": "10",
+          "JDBC.DECIMAL_DIGITS": null,
+          "note": "SHOW.Type 是列类型展示串，与 JDBC TYPE_NAME/COLUMN_SIZE 不是同一字段，仅记录不对齐硬判"
+        },
+        {
+          "DESC.Type": "INT",
+          "DESC.Null": "NO",
+          "DESC.Default": null
+        },
+        {
+          "jdbc_only_or_driver_derived": "TABLE_SCHEM",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "BUFFER_LENGTH",
+          "value": "65535",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "NUM_PREC_RADIX",
+          "value": "10",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SQL_DATA_TYPE",
+          "value": "0",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SQL_DATETIME_SUB",
+          "value": "0",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SCOPE_CATALOG",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SCOPE_SCHEMA",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SCOPE_TABLE",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SOURCE_DATA_TYPE",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "IS_AUTOINCREMENT",
+          "value": "NO",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "IS_GENERATEDCOLUMN",
+          "value": "NO",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "DATA_TYPE",
+          "value": "4",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        }
+      ]
+    },
+    {
+      "column": "label",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "orders",
+          "other": "orders",
+          "src": "information_schema.columns.TABLE_NAME",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "label",
+          "other": "label",
+          "src": "information_schema.columns.COLUMN_NAME",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "2",
+          "other": "2",
+          "src": "information_schema.columns.ORDINAL_POSITION",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "information_schema.columns.IS_NULLABLE",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "information_schema.columns.COLUMN_COMMENT",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "information_schema.columns.DATA_TYPE",
+          "match": true
+        },
+        {
+          "label": "COLUMN_DEF<->COLUMN_DEFAULT",
+          "jdbc": null,
+          "other": null,
+          "src": "information_schema.columns.COLUMN_DEFAULT",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "20",
+          "other": "20",
+          "src": "information_schema.columns.CHARACTER_MAXIMUM_LENGTH",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "80",
+          "other": "80",
+          "src": "information_schema.columns.CHARACTER_OCTET_LENGTH",
+          "match": true
+        },
+        {
+          "label": "present_in_SHOW_FULL_COLUMNS",
+          "jdbc": true,
+          "other": true,
+          "src": "SHOW FULL COLUMNS.Field",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE<->SHOW.Null",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "SHOW FULL COLUMNS.Null",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->SHOW.Comment",
+          "jdbc": "",
+          "other": "",
+          "src": "SHOW FULL COLUMNS.Comment",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "m7_jdbc_metadata",
+          "other": "m7_jdbc_metadata",
+          "src": "information_schema.columns.TABLE_SCHEMA (驱动填入 TABLE_CAT)",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": [
+        {
+          "SHOW.Type": "VARCHAR(20)",
+          "JDBC.TYPE_NAME": "VARCHAR",
+          "JDBC.COLUMN_SIZE": "20",
+          "JDBC.DECIMAL_DIGITS": null,
+          "note": "SHOW.Type 是列类型展示串，与 JDBC TYPE_NAME/COLUMN_SIZE 不是同一字段，仅记录不对齐硬判"
+        },
+        {
+          "DESC.Type": "VARCHAR(20)",
+          "DESC.Null": "YES",
+          "DESC.Default": null
+        },
+        {
+          "jdbc_only_or_driver_derived": "TABLE_SCHEM",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "BUFFER_LENGTH",
+          "value": "65535",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "NUM_PREC_RADIX",
+          "value": "10",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SQL_DATA_TYPE",
+          "value": "0",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SQL_DATETIME_SUB",
+          "value": "0",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SCOPE_CATALOG",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SCOPE_SCHEMA",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SCOPE_TABLE",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SOURCE_DATA_TYPE",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "IS_AUTOINCREMENT",
+          "value": "NO",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "IS_GENERATEDCOLUMN",
+          "value": "NO",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "DATA_TYPE",
+          "value": "12",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        }
+      ]
+    },
+    {
+      "column": "amount",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "orders",
+          "other": "orders",
+          "src": "information_schema.columns.TABLE_NAME",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "amount",
+          "other": "amount",
+          "src": "information_schema.columns.COLUMN_NAME",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "3",
+          "other": "3",
+          "src": "information_schema.columns.ORDINAL_POSITION",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "information_schema.columns.IS_NULLABLE",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "information_schema.columns.COLUMN_COMMENT",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "DECIMAL",
+          "other": "decimal",
+          "src": "information_schema.columns.DATA_TYPE",
+          "match": true
+        },
+        {
+          "label": "COLUMN_DEF<->COLUMN_DEFAULT",
+          "jdbc": null,
+          "other": null,
+          "src": "information_schema.columns.COLUMN_DEFAULT",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->NUMERIC_PRECISION",
+          "jdbc": "10",
+          "other": "10",
+          "src": "information_schema.columns.NUMERIC_PRECISION",
+          "match": true
+        },
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": "2",
+          "other": "2",
+          "src": "information_schema.columns.NUMERIC_SCALE",
+          "match": true
+        },
+        {
+          "label": "present_in_SHOW_FULL_COLUMNS",
+          "jdbc": true,
+          "other": true,
+          "src": "SHOW FULL COLUMNS.Field",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE<->SHOW.Null",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "SHOW FULL COLUMNS.Null",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->SHOW.Comment",
+          "jdbc": "",
+          "other": "",
+          "src": "SHOW FULL COLUMNS.Comment",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "m7_jdbc_metadata",
+          "other": "m7_jdbc_metadata",
+          "src": "information_schema.columns.TABLE_SCHEMA (驱动填入 TABLE_CAT)",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": [
+        {
+          "SHOW.Type": "DECIMAL(10,2)",
+          "JDBC.TYPE_NAME": "DECIMAL",
+          "JDBC.COLUMN_SIZE": "10",
+          "JDBC.DECIMAL_DIGITS": "2",
+          "note": "SHOW.Type 是列类型展示串，与 JDBC TYPE_NAME/COLUMN_SIZE 不是同一字段，仅记录不对齐硬判"
+        },
+        {
+          "DESC.Type": "DECIMAL(10,2)",
+          "DESC.Null": "YES",
+          "DESC.Default": null
+        },
+        {
+          "jdbc_only_or_driver_derived": "TABLE_SCHEM",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "BUFFER_LENGTH",
+          "value": "65535",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "NUM_PREC_RADIX",
+          "value": "10",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SQL_DATA_TYPE",
+          "value": "0",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SQL_DATETIME_SUB",
+          "value": "0",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SCOPE_CATALOG",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SCOPE_SCHEMA",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SCOPE_TABLE",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "SOURCE_DATA_TYPE",
+          "value": null,
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "IS_AUTOINCREMENT",
+          "value": "NO",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "IS_GENERATEDCOLUMN",
+          "value": "NO",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        },
+        {
+          "jdbc_only_or_driver_derived": "DATA_TYPE",
+          "value": "3",
+          "note": "无与 information_schema.columns 同名同义列的直接硬映射，或为驱动派生；不与其它产品对照"
+        }
+      ]
+    }
+  ],
+  "information_schema_columns_jdbc_vs_direct": [
+    {
+      "column": "TABLE_CATALOG",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "TABLE_CATALOG",
+          "other": "TABLE_CATALOG",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "1",
+          "other": "1",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "TABLE_SCHEMA",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "TABLE_SCHEMA",
+          "other": "TABLE_SCHEMA",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "2",
+          "other": "2",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "TABLE_NAME",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "TABLE_NAME",
+          "other": "TABLE_NAME",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "3",
+          "other": "3",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "COLUMN_NAME",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "COLUMN_NAME",
+          "other": "COLUMN_NAME",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "4",
+          "other": "4",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "ORDINAL_POSITION",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "ORDINAL_POSITION",
+          "other": "ORDINAL_POSITION",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "5",
+          "other": "5",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "BIGINT",
+          "other": "bigint",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->NUMERIC_PRECISION",
+          "jdbc": "19",
+          "other": "19",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns",
+          "match": false
+        }
+      ],
+      "mismatches": [
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "column": "COLUMN_DEFAULT",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "COLUMN_DEFAULT",
+          "other": "COLUMN_DEFAULT",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "6",
+          "other": "6",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "IS_NULLABLE",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "IS_NULLABLE",
+          "other": "IS_NULLABLE",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "7",
+          "other": "7",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "DATA_TYPE",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "DATA_TYPE",
+          "other": "DATA_TYPE",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "8",
+          "other": "8",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "CHARACTER_MAXIMUM_LENGTH",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "CHARACTER_MAXIMUM_LENGTH",
+          "other": "CHARACTER_MAXIMUM_LENGTH",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "9",
+          "other": "9",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "BIGINT",
+          "other": "bigint",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->NUMERIC_PRECISION",
+          "jdbc": "19",
+          "other": "19",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns",
+          "match": false
+        }
+      ],
+      "mismatches": [
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "column": "CHARACTER_OCTET_LENGTH",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "CHARACTER_OCTET_LENGTH",
+          "other": "CHARACTER_OCTET_LENGTH",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "10",
+          "other": "10",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "BIGINT",
+          "other": "bigint",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->NUMERIC_PRECISION",
+          "jdbc": "19",
+          "other": "19",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns",
+          "match": false
+        }
+      ],
+      "mismatches": [
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "column": "NUMERIC_PRECISION",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "NUMERIC_PRECISION",
+          "other": "NUMERIC_PRECISION",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "11",
+          "other": "11",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "BIGINT",
+          "other": "bigint",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->NUMERIC_PRECISION",
+          "jdbc": "19",
+          "other": "19",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns",
+          "match": false
+        }
+      ],
+      "mismatches": [
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "column": "NUMERIC_SCALE",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "NUMERIC_SCALE",
+          "other": "NUMERIC_SCALE",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "12",
+          "other": "12",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "BIGINT",
+          "other": "bigint",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->NUMERIC_PRECISION",
+          "jdbc": "19",
+          "other": "19",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns",
+          "match": false
+        }
+      ],
+      "mismatches": [
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "column": "DATETIME_PRECISION",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "DATETIME_PRECISION",
+          "other": "DATETIME_PRECISION",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "13",
+          "other": "13",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "BIGINT",
+          "other": "bigint",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->NUMERIC_PRECISION",
+          "jdbc": "19",
+          "other": "19",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns",
+          "match": false
+        }
+      ],
+      "mismatches": [
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns"
+        }
+      ],
+      "notes": []
+    },
+    {
+      "column": "CHARACTER_SET_NAME",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "CHARACTER_SET_NAME",
+          "other": "CHARACTER_SET_NAME",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "14",
+          "other": "14",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "COLLATION_NAME",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "COLLATION_NAME",
+          "other": "COLLATION_NAME",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "15",
+          "other": "15",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "COLUMN_TYPE",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "COLUMN_TYPE",
+          "other": "COLUMN_TYPE",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "16",
+          "other": "16",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "COLUMN_KEY",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "COLUMN_KEY",
+          "other": "COLUMN_KEY",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "17",
+          "other": "17",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "EXTRA",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "EXTRA",
+          "other": "EXTRA",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "18",
+          "other": "18",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "PRIVILEGES",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "PRIVILEGES",
+          "other": "PRIVILEGES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "19",
+          "other": "19",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "COLUMN_COMMENT",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "COLUMN_COMMENT",
+          "other": "COLUMN_COMMENT",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "20",
+          "other": "20",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "GENERATION_EXPRESSION",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "GENERATION_EXPRESSION",
+          "other": "GENERATION_EXPRESSION",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "21",
+          "other": "21",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "NO",
+          "other": "NO",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "VARCHAR",
+          "other": "varchar",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->CHARACTER_MAXIMUM_LENGTH",
+          "jdbc": "1024",
+          "other": "1024",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "CHAR_OCTET_LENGTH<->CHARACTER_OCTET_LENGTH",
+          "jdbc": "4096",
+          "other": "4096",
+          "src": "is.columns",
+          "match": true
+        }
+      ],
+      "mismatches": [],
+      "notes": []
+    },
+    {
+      "column": "SRS_ID",
+      "checks": [
+        {
+          "label": "TABLE_NAME",
+          "jdbc": "columns",
+          "other": "columns",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_NAME",
+          "jdbc": "SRS_ID",
+          "other": "SRS_ID",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "ORDINAL_POSITION",
+          "jdbc": "22",
+          "other": "22",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "IS_NULLABLE",
+          "jdbc": "YES",
+          "other": "YES",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "REMARKS<->COLUMN_COMMENT",
+          "jdbc": "",
+          "other": "",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TYPE_NAME<->DATA_TYPE",
+          "jdbc": "BIGINT",
+          "other": "bigint",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "TABLE_CAT<->TABLE_SCHEMA",
+          "jdbc": "information_schema",
+          "other": "information_schema",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "COLUMN_SIZE<->NUMERIC_PRECISION",
+          "jdbc": "19",
+          "other": "19",
+          "src": "is.columns",
+          "match": true
+        },
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns",
+          "match": false
+        }
+      ],
+      "mismatches": [
+        {
+          "label": "DECIMAL_DIGITS<->NUMERIC_SCALE",
+          "jdbc": null,
+          "other": "0",
+          "src": "is.columns"
+        }
+      ],
+      "notes": []
+    }
+  ]
+}

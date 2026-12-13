@@ -1,5 +1,5 @@
 driver=mysql-connector-j-9.7.0 class=com.mysql.cj.jdbc.Driver version=9.7
-url=jdbc:mysql://127.0.0.1:60151/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
+url=jdbc:mysql://127.0.0.1:52787/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
 useServerPrepStmts: 连接串未设置；驱动报告的默认值=false
 sslMode=DISABLED（显式）
 NOTE: 本程序是 Connector/J DatabaseMetaData 探测，不是 DBeaver；不把 DBeaver 记为通过。
