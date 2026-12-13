@@ -1,0 +1,522 @@
+{
+  "note": "Connector/J DatabaseMetaData 抓包映射；认证应答字节未写入",
+  "proxy": "127.0.0.1:57103 -> 127.0.0.1:19042",
+  "connections": {
+    "1": {
+      "driver": "mysql-connector-j-8.4.0",
+      "commands": [
+        {
+          "command_id": 1,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+        },
+        {
+          "command_id": 2,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SET character_set_results = NULL"
+        },
+        {
+          "command_id": 3,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SET autocommit=1"
+        },
+        {
+          "command_id": 4,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT @@session.transaction_read_only"
+        },
+        {
+          "command_id": 5,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "CREATE DATABASE IF NOT EXISTS m7_jdbc_metadata"
+        },
+        {
+          "command_id": 6,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT @@session.transaction_read_only"
+        },
+        {
+          "command_id": 7,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "DROP TABLE IF EXISTS m7_jdbc_metadata.orders"
+        },
+        {
+          "command_id": 8,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT @@session.transaction_read_only"
+        },
+        {
+          "command_id": 9,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "CREATE TABLE m7_jdbc_metadata.orders (id INT NOT NULL COMMENT 'pk', label VARCHAR(20), amount DECIMAL(10,2)) DUPLICATE KEY (id)"
+        },
+        {
+          "command_id": 10,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT @@session.transaction_read_only"
+        },
+        {
+          "command_id": 11,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "INSERT INTO m7_jdbc_metadata.orders VALUES (1, 'a', 1.50), (2, 'b', 2.25)"
+        },
+        {
+          "command_id": 12,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "USE m7_jdbc_metadata"
+        },
+        {
+          "command_id": 13,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getSchemas' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 14,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getSchemas' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 15,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getCatalogs' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 16,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SHOW DATABASES"
+        },
+        {
+          "command_id": 17,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getCatalogs' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 18,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getTables_user' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 19,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE='BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE='TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'm7_jdbc_metadata' AND TABLE_NAME LIKE '%' HAVING TABLE_TYPE IN ('TABLE',null,null,null,null) ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME"
+        },
+        {
+          "command_id": 20,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getTables_user' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 21,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getTables_information_schema' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 22,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE='BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE='TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'columns' HAVING TABLE_TYPE IN ('VIEW','SYSTEM TABLE','TABLE',null,null) ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME"
+        },
+        {
+          "command_id": 23,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getTables_information_schema' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 24,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getColumns_user' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 25,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME,CASE  WHEN UPPER(DATA_TYPE)='DECIMAL' THEN 3 WHEN UPPER(DATA_TYPE)='DECIMAL UNSIGNED' THEN 3 WHEN UPPER(DATA_TYPE)='TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN -7 ELSE -6 END  WHEN UPPER(DATA_TYPE)='TINYINT UNSIGNED' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN -7 ELSE -6 END  WHEN UPPER(DATA_TYPE)='BOOLEAN' THEN 16 WHEN UPPER(DATA_TYPE)='SMALLINT' THEN 5 WHEN UPPER(DATA_TYPE)='SMALLINT UNSIGNED' THEN 5 WHEN UPPER(DATA_TYPE)='INT' THEN 4 WHEN UPPER(DATA_TYPE)='INT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE)='FLOAT' THEN 7 WHEN UPPER(DATA_TYPE)='FLOAT UNSIGNED' THEN 7 WHEN UPPER(DATA_TYPE)='DOUBLE' THEN 8 WHEN UPPER(DATA_TYPE)='DOUBLE UNSIGNED' THEN 8 WHEN UPPER(DATA_TYPE)='NULL' THEN 0 WHEN UPPER(DATA_TYPE)='TIMESTAMP' THEN 93 WHEN UPPER(DATA_TYPE)='BIGINT' THEN -5 WHEN UPPER(DATA_TYPE)='BIGINT UNSIGNED' THEN -5 WHEN UPPER(DATA_TYPE)='MEDIUMINT' THEN 4 WHEN UPPER(DATA_TYPE)='MEDIUMINT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE)='DATE' THEN 91 WHEN UPPER(DATA_TYPE)='TIME' THEN 92 WHEN UPPER(DATA_TYPE)='DATETIME' THEN 93 WHEN UPPER(DATA_TYPE)='YEAR' THEN 91 WHEN UPPER(DATA_TYPE)='VARCHAR' THEN 12 WHEN UPPER(DATA_TYPE)='VARBINARY' THEN -3 WHEN UPPER(DATA_TYPE)='BIT' THEN -7 WHEN UPPER(DATA_TYPE)='JSON' THEN -1 WHEN UPPER(DATA_TYPE)='ENUM' THEN 1 WHEN UPPER(DATA_TYPE)='SET' THEN 1 WHEN UPPER(DATA_TYPE)='TINYBLOB' THEN -3 WHEN UPPER(DATA_TYPE)='TINYTEXT' THEN 12 WHEN UPPER(DATA_TYPE)='MEDIUMBLOB' THEN -4 WHEN UPPER(DATA_TYPE)='MEDIUMTEXT' THEN -1 WHEN UPPER(DATA_TYPE)='LONGBLOB' THEN -4 WHEN UPPER(DATA_TYPE)='LONGTEXT' THEN -1 WHEN UPPER(DATA_TYPE)='BLOB' THEN -4 WHEN UPPER(DATA_TYPE)='TEXT' THEN -1 WHEN UPPER(DATA_TYPE)='CHAR' THEN 1 WHEN UPPER(DATA_TYPE)='BINARY' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMETRY' THEN -2 WHEN UPPER(DATA_TYPE)='VECTOR' THEN -4 WHEN UPPER(DATA_TYPE)='UNKNOWN' THEN 1111 WHEN UPPER(DATA_TYPE)='POINT' THEN -2 WHEN UPPER(DATA_TYPE)='LINESTRING' THEN -2 WHEN UPPER(DATA_TYPE)='POLYGON' THEN -2 WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN -2 WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN -2 WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN -2 ELSE 1111 END  AS DATA_TYPE, UPPER(CASE WHEN UPPER(DATA_TYPE)='TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 'BIT' WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 THEN 'TINYINT UNSIGNED' ELSE DATA_TYPE END  WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 AND LOCATE('SET', UPPER(DATA_TYPE)) <> 1 AND LOCATE('ENUM', UPPER(DATA_TYPE)) <> 1 THEN CONCAT(DATA_TYPE, ' UNSIGNED') WHEN UPPER(DATA_TYPE)='POINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='LINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='POLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN 'GEOMETRY' ELSE UPPER(DATA_TYPE) END) AS TYPE_NAME,UPPER(CASE WHEN UPPER(DATA_TYPE)='DATE' THEN 10 WHEN UPPER(DATA_TYPE)='TIME'  THEN 8+(CASE WHEN DATETIME_PRECISION>0 THEN DATETIME_PRECISION+1 ELSE DATETIME_PRECISION END) WHEN UPPER(DATA_TYPE)='DATETIME' OR  UPPER(DATA_TYPE)='TIMESTAMP'  THEN 19+(CASE WHEN DATETIME_PRECISION>0 THEN DATETIME_PRECISION+1 ELSE DATETIME_PRECISION END) WHEN UPPER(DATA_TYPE)='YEAR' THEN 4 WHEN UPPER(DATA_TYPE)='TINYINT' AND LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 1 WHEN UPPER(DATA_TYPE)='MEDIUMINT' AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 THEN 8 WHEN UPPER(DATA_TYPE)='JSON' THEN 1073741824 WHEN UPPER(DATA_TYPE)='GEOMETRY' THEN 65535 WHEN UPPER(DATA_TYPE)='POINT' THEN 65535 WHEN UPPER(DATA_TYPE)='LINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE)='POLYGON' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN 65535 WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN 65535 WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN 65535 WHEN CHARACTER_MAXIMUM_LENGTH IS NULL THEN NUMERIC_PRECISION WHEN CHARACTER_MAXIMUM_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_MAXIMUM_LENGTH END) AS COLUMN_SIZE,65535 AS BUFFER_LENGTH,UPPER(CASE WHEN UPPER(DATA_TYPE)='DECIMAL' THEN NUMERIC_SCALE WHEN UPPER(DATA_TYPE)='FLOAT' OR UPPER(DATA_TYPE)='DOUBLE' THEN CASE WHEN NUMERIC_SCALE IS NULL THEN 0 ELSE NUMERIC_SCALE END ELSE NULL END) AS DECIMAL_DIGITS,10 AS NUM_PREC_RADIX,CASE WHEN IS_NULLABLE='NO' THEN 0 ELSE CASE WHEN IS_NULLABLE='YES' THEN 1 ELSE 2 END END AS NULLABLE,COLUMN_COMMENT AS REMARKS,COLUMN_DEFAULT AS COLUMN_DEF,0 AS SQL_DATA_TYPE,0 AS SQL_DATETIME_SUB,CASE WHEN CHARACTER_OCTET_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_OCTET_LENGTH END AS CHAR_OCTET_LENGTH,ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE,IF (EXTRA LIKE '%auto_increment%','YES','NO') AS IS_AUTOINCREMENT, IF (EXTRA LIKE '%GENERATED%','YES','NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'm7_jdbc_metadata' AND TABLE_NAME = 'orders' AND COLUMN_NAME LIKE '%' ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+        },
+        {
+          "command_id": 26,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getColumns_user' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 27,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getColumns_information_schema' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 28,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME,CASE  WHEN UPPER(DATA_TYPE)='DECIMAL' THEN 3 WHEN UPPER(DATA_TYPE)='DECIMAL UNSIGNED' THEN 3 WHEN UPPER(DATA_TYPE)='TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN -7 ELSE -6 END  WHEN UPPER(DATA_TYPE)='TINYINT UNSIGNED' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN -7 ELSE -6 END  WHEN UPPER(DATA_TYPE)='BOOLEAN' THEN 16 WHEN UPPER(DATA_TYPE)='SMALLINT' THEN 5 WHEN UPPER(DATA_TYPE)='SMALLINT UNSIGNED' THEN 5 WHEN UPPER(DATA_TYPE)='INT' THEN 4 WHEN UPPER(DATA_TYPE)='INT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE)='FLOAT' THEN 7 WHEN UPPER(DATA_TYPE)='FLOAT UNSIGNED' THEN 7 WHEN UPPER(DATA_TYPE)='DOUBLE' THEN 8 WHEN UPPER(DATA_TYPE)='DOUBLE UNSIGNED' THEN 8 WHEN UPPER(DATA_TYPE)='NULL' THEN 0 WHEN UPPER(DATA_TYPE)='TIMESTAMP' THEN 93 WHEN UPPER(DATA_TYPE)='BIGINT' THEN -5 WHEN UPPER(DATA_TYPE)='BIGINT UNSIGNED' THEN -5 WHEN UPPER(DATA_TYPE)='MEDIUMINT' THEN 4 WHEN UPPER(DATA_TYPE)='MEDIUMINT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE)='DATE' THEN 91 WHEN UPPER(DATA_TYPE)='TIME' THEN 92 WHEN UPPER(DATA_TYPE)='DATETIME' THEN 93 WHEN UPPER(DATA_TYPE)='YEAR' THEN 91 WHEN UPPER(DATA_TYPE)='VARCHAR' THEN 12 WHEN UPPER(DATA_TYPE)='VARBINARY' THEN -3 WHEN UPPER(DATA_TYPE)='BIT' THEN -7 WHEN UPPER(DATA_TYPE)='JSON' THEN -1 WHEN UPPER(DATA_TYPE)='ENUM' THEN 1 WHEN UPPER(DATA_TYPE)='SET' THEN 1 WHEN UPPER(DATA_TYPE)='TINYBLOB' THEN -3 WHEN UPPER(DATA_TYPE)='TINYTEXT' THEN 12 WHEN UPPER(DATA_TYPE)='MEDIUMBLOB' THEN -4 WHEN UPPER(DATA_TYPE)='MEDIUMTEXT' THEN -1 WHEN UPPER(DATA_TYPE)='LONGBLOB' THEN -4 WHEN UPPER(DATA_TYPE)='LONGTEXT' THEN -1 WHEN UPPER(DATA_TYPE)='BLOB' THEN -4 WHEN UPPER(DATA_TYPE)='TEXT' THEN -1 WHEN UPPER(DATA_TYPE)='CHAR' THEN 1 WHEN UPPER(DATA_TYPE)='BINARY' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMETRY' THEN -2 WHEN UPPER(DATA_TYPE)='VECTOR' THEN -4 WHEN UPPER(DATA_TYPE)='UNKNOWN' THEN 1111 WHEN UPPER(DATA_TYPE)='POINT' THEN -2 WHEN UPPER(DATA_TYPE)='LINESTRING' THEN -2 WHEN UPPER(DATA_TYPE)='POLYGON' THEN -2 WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN -2 WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN -2 WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN -2 ELSE 1111 END  AS DATA_TYPE, UPPER(CASE WHEN UPPER(DATA_TYPE)='TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 'BIT' WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 THEN 'TINYINT UNSIGNED' ELSE DATA_TYPE END  WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 AND LOCATE('SET', UPPER(DATA_TYPE)) <> 1 AND LOCATE('ENUM', UPPER(DATA_TYPE)) <> 1 THEN CONCAT(DATA_TYPE, ' UNSIGNED') WHEN UPPER(DATA_TYPE)='POINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='LINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='POLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN 'GEOMETRY' ELSE UPPER(DATA_TYPE) END) AS TYPE_NAME,UPPER(CASE WHEN UPPER(DATA_TYPE)='DATE' THEN 10 WHEN UPPER(DATA_TYPE)='TIME'  THEN 8+(CASE WHEN DATETIME_PRECISION>0 THEN DATETIME_PRECISION+1 ELSE DATETIME_PRECISION END) WHEN UPPER(DATA_TYPE)='DATETIME' OR  UPPER(DATA_TYPE)='TIMESTAMP'  THEN 19+(CASE WHEN DATETIME_PRECISION>0 THEN DATETIME_PRECISION+1 ELSE DATETIME_PRECISION END) WHEN UPPER(DATA_TYPE)='YEAR' THEN 4 WHEN UPPER(DATA_TYPE)='TINYINT' AND LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 1 WHEN UPPER(DATA_TYPE)='MEDIUMINT' AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 THEN 8 WHEN UPPER(DATA_TYPE)='JSON' THEN 1073741824 WHEN UPPER(DATA_TYPE)='GEOMETRY' THEN 65535 WHEN UPPER(DATA_TYPE)='POINT' THEN 65535 WHEN UPPER(DATA_TYPE)='LINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE)='POLYGON' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN 65535 WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN 65535 WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN 65535 WHEN CHARACTER_MAXIMUM_LENGTH IS NULL THEN NUMERIC_PRECISION WHEN CHARACTER_MAXIMUM_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_MAXIMUM_LENGTH END) AS COLUMN_SIZE,65535 AS BUFFER_LENGTH,UPPER(CASE WHEN UPPER(DATA_TYPE)='DECIMAL' THEN NUMERIC_SCALE WHEN UPPER(DATA_TYPE)='FLOAT' OR UPPER(DATA_TYPE)='DOUBLE' THEN CASE WHEN NUMERIC_SCALE IS NULL THEN 0 ELSE NUMERIC_SCALE END ELSE NULL END) AS DECIMAL_DIGITS,10 AS NUM_PREC_RADIX,CASE WHEN IS_NULLABLE='NO' THEN 0 ELSE CASE WHEN IS_NULLABLE='YES' THEN 1 ELSE 2 END END AS NULLABLE,COLUMN_COMMENT AS REMARKS,COLUMN_DEFAULT AS COLUMN_DEF,0 AS SQL_DATA_TYPE,0 AS SQL_DATETIME_SUB,CASE WHEN CHARACTER_OCTET_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_OCTET_LENGTH END AS CHAR_OCTET_LENGTH,ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE,IF (EXTRA LIKE '%auto_increment%','YES','NO') AS IS_AUTOINCREMENT, IF (EXTRA LIKE '%GENERATED%','YES','NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'columns' AND COLUMN_NAME LIKE '%' ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+        },
+        {
+          "command_id": 29,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getColumns_information_schema' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 30,
+          "code": 1,
+          "name": "COM_QUIT",
+          "sql": null
+        }
+      ],
+      "errors": [
+        {
+          "command_id": 19,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        },
+        {
+          "command_id": 22,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        },
+        {
+          "command_id": 25,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        },
+        {
+          "command_id": 28,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        }
+      ]
+    },
+    "2": {
+      "driver": "mysql-connector-j-9.7.0",
+      "commands": [
+        {
+          "command_id": 1,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+        },
+        {
+          "command_id": 2,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SET character_set_results = NULL"
+        },
+        {
+          "command_id": 3,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SET autocommit=1"
+        },
+        {
+          "command_id": 4,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT @@session.transaction_read_only"
+        },
+        {
+          "command_id": 5,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "CREATE DATABASE IF NOT EXISTS m7_jdbc_metadata"
+        },
+        {
+          "command_id": 6,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT @@session.transaction_read_only"
+        },
+        {
+          "command_id": 7,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "DROP TABLE IF EXISTS m7_jdbc_metadata.orders"
+        },
+        {
+          "command_id": 8,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT @@session.transaction_read_only"
+        },
+        {
+          "command_id": 9,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "CREATE TABLE m7_jdbc_metadata.orders (id INT NOT NULL COMMENT 'pk', label VARCHAR(20), amount DECIMAL(10,2)) DUPLICATE KEY (id)"
+        },
+        {
+          "command_id": 10,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT @@session.transaction_read_only"
+        },
+        {
+          "command_id": 11,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "INSERT INTO m7_jdbc_metadata.orders VALUES (1, 'a', 1.50), (2, 'b', 2.25)"
+        },
+        {
+          "command_id": 12,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "USE m7_jdbc_metadata"
+        },
+        {
+          "command_id": 13,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getSchemas' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 14,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT SCHEMA_NAME AS TABLE_SCHEM, CATALOG_NAME AS TABLE_CATALOG FROM INFORMATION_SCHEMA.SCHEMATA WHERE FALSE ORDER BY TABLE_CATALOG, TABLE_SCHEM"
+        },
+        {
+          "command_id": 15,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getSchemas' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 16,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getCatalogs' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 17,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT SCHEMA_NAME AS TABLE_CAT FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY TABLE_CAT"
+        },
+        {
+          "command_id": 18,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getCatalogs' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 19,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getTables_user' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 20,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' OR TABLE_SCHEMA = 'sys' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE = 'TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'm7_jdbc_metadata' AND TABLE_NAME LIKE '%' HAVING TABLE_TYPE IN ('TABLE',null,null,null,null) ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME"
+        },
+        {
+          "command_id": 21,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getTables_user' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 22,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getTables_information_schema' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 23,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' OR TABLE_SCHEMA = 'sys' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE = 'TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'columns' HAVING TABLE_TYPE IN ('VIEW','SYSTEM TABLE','TABLE',null,null) ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME"
+        },
+        {
+          "command_id": 24,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getTables_information_schema' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 25,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getColumns_user' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 26,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'information_schema'"
+        },
+        {
+          "command_id": 27,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getColumns_user' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 28,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'BEFORE:getColumns_information_schema' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 29,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'information_schema'"
+        },
+        {
+          "command_id": 30,
+          "code": 3,
+          "name": "COM_QUERY",
+          "sql": "SELECT 'AFTER:getColumns_information_schema' AS m7_jdbc_metadata_marker"
+        },
+        {
+          "command_id": 31,
+          "code": 1,
+          "name": "COM_QUIT",
+          "sql": null
+        }
+      ],
+      "errors": [
+        {
+          "command_id": 14,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        },
+        {
+          "command_id": 17,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        },
+        {
+          "command_id": 20,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        },
+        {
+          "command_id": 23,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        },
+        {
+          "command_id": 26,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        },
+        {
+          "command_id": 29,
+          "errno": 1049,
+          "sqlstate": "42000",
+          "message": "database 'INFORMATION_SCHEMA' not found"
+        }
+      ]
+    }
+  },
+  "call_to_command": {
+    "8.4.0": {
+      "getSchemas": {
+        "commands": [],
+        "note": "BEFORE/AFTER 标记之间无服务端 SQL；驱动本地返回空结果集"
+      },
+      "getCatalogs": {
+        "commands": [
+          16
+        ],
+        "sql_summary": "SHOW DATABASES"
+      },
+      "getTables_user": {
+        "commands": [
+          19
+        ],
+        "error": "1049 INFORMATION_SCHEMA"
+      },
+      "getTables_information_schema": {
+        "commands": [
+          22
+        ],
+        "error": "1049 INFORMATION_SCHEMA"
+      },
+      "getColumns_user": {
+        "commands": [
+          25
+        ],
+        "error": "1049 INFORMATION_SCHEMA"
+      },
+      "getColumns_information_schema": {
+        "commands": [
+          28
+        ],
+        "error": "1049 INFORMATION_SCHEMA"
+      }
+    },
+    "9.7.0": {
+      "getSchemas": {
+        "commands": [
+          14
+        ],
+        "error": "1049 INFORMATION_SCHEMA"
+      },
+      "getCatalogs": {
+        "commands": [
+          17
+        ],
+        "error": "1049 INFORMATION_SCHEMA"
+      },
+      "getTables_user": {
+        "commands": [
+          20
+        ],
+        "error": "1049 INFORMATION_SCHEMA"
+      },
+      "getTables_information_schema": {
+        "commands": [
+          23
+        ],
+        "error": "1049 INFORMATION_SCHEMA"
+      },
+      "getColumns_user": {
+        "commands": [
+          26
+        ],
+        "error": "1049 先查 SCHEMATA 校对规则即失败，未发 COLUMNS 主查询"
+      },
+      "getColumns_information_schema": {
+        "commands": [
+          29
+        ],
+        "error": "1049 同上"
+      }
+    }
+  }
+}

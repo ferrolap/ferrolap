@@ -1,0 +1,54 @@
+driver=mysql-connector-j-8.4.0 class=com.mysql.cj.jdbc.Driver version=8.4
+url=jdbc:mysql://127.0.0.1:57103/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
+useServerPrepStmts: 连接串未设置；驱动报告的默认值=false
+sslMode=DISABLED（显式）
+NOTE: 本程序是 Connector/J DatabaseMetaData 探测，不是 DBeaver；不把 DBeaver 记为通过。
+NOTE: 成功仅表示未抛 SQLException，未另做语义断言。
+connect_ok
+connection_class=com.mysql.cj.jdbc.ConnectionImpl
+effective_useServerPrepStmts=false
+setup_ok CREATE DATABASE IF NOT EXISTS m7_jdbc_metadata
+setup_ok DROP TABLE IF EXISTS m7_jdbc_metadata.orders
+setup_ok CREATE TABLE m7_jdbc_metadata.orders (id INT NOT NULL COMMENT 'pk', label VARCHAR(20), amount DECIMAL(10,2)) DUPLICATE KEY (id)
+setup_ok INSERT INTO m7_jdbc_metadata.orders VALUES (1, 'a', 1.50), (2, 'b', 2.25)
+setup_ok USE m7_jdbc_metadata
+DatabaseMetaData_class=com.mysql.cj.jdbc.DatabaseMetaDataUsingInfoSchema
+databaseProductName=MySQL databaseProductVersion=8.0.33-ferrolap
+driverName=MySQL Connector/J driverVersion=mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4)
+marker BEFORE:getSchemas
+---- getSchemas()
+columns=[TABLE_SCHEM, TABLE_CATALOG]
+columnTypes=[CHAR(1), CHAR(1)]
+rowCount=0
+marker AFTER:getSchemas
+marker BEFORE:getCatalogs
+---- getCatalogs()
+columns=[TABLE_CAT]
+columnTypes=[VARCHAR(12)]
+rowCount=2
+row[0]=[information_schema]
+row[1]=[m7_jdbc_metadata]
+marker AFTER:getCatalogs
+marker BEFORE:getTables_user
+---- getTables_user catalog=m7_jdbc_metadata schemaPattern=null tableNamePattern=% types=TABLE
+ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+marker AFTER:getTables_user
+marker BEFORE:getTables_information_schema
+---- getTables_information_schema catalog=information_schema schemaPattern=null tableNamePattern=columns types=VIEW,SYSTEM TABLE,TABLE
+ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+marker AFTER:getTables_information_schema
+marker BEFORE:getColumns_user
+---- getColumns_user catalog=m7_jdbc_metadata schemaPattern=null tableNamePattern=orders columnNamePattern=%
+ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+marker AFTER:getColumns_user
+marker BEFORE:getColumns_information_schema
+---- getColumns_information_schema catalog=information_schema schemaPattern=null tableNamePattern=columns columnNamePattern=%
+ERROR 1049/42000 database 'INFORMATION_SCHEMA' not found
+marker AFTER:getColumns_information_schema
+CALL_OK getSchemas rows=0
+CALL_OK getCatalogs rows=2
+CALL_ERR getTables_user rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
+CALL_ERR getTables_information_schema rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
+CALL_ERR getColumns_user rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
+CALL_ERR getColumns_information_schema rows=0 err=1049/42000 database 'INFORMATION_SCHEMA' not found
+SUMMARY ok=2 error=4 total=6 (成功仅表示未抛错，未做语义断言)

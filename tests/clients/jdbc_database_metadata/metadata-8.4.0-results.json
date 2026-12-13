@@ -1,0 +1,152 @@
+{
+  "driver": "mysql-connector-j-8.4.0",
+  "url": "jdbc:mysql://127.0.0.1:57103/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000",
+  "useServerPrepStmts_in_url": "未设置",
+  "useServerPrepStmts_driver_default": "false",
+  "useServerPrepStmts_effective": "false",
+  "sslMode": "DISABLED",
+  "note": "Connector/J DatabaseMetaData 探测，不是 DBeaver；成功仅表示未抛 SQLException",
+  "ok": 2,
+  "error": 4,
+  "calls": [
+    {
+      "id": "getSchemas",
+      "api": "DatabaseMetaData.getSchemas()",
+      "params": {
+      
+      },
+      "ok": true,
+      "error": "",
+      "columns": [
+        "TABLE_SCHEM",
+        "TABLE_CATALOG"
+      ],
+      "columnTypes": [
+        "CHAR(1)",
+        "CHAR(1)"
+      ],
+      "rowCount": 0,
+      "rows": [
+      
+      ],
+      "note": "无参 getSchemas()；成功仅表示未抛错，未做语义断言"
+    },
+    {
+      "id": "getCatalogs",
+      "api": "DatabaseMetaData.getCatalogs()",
+      "params": {
+      
+      },
+      "ok": true,
+      "error": "",
+      "columns": [
+        "TABLE_CAT"
+      ],
+      "columnTypes": [
+        "VARCHAR(12)"
+      ],
+      "rowCount": 2,
+      "rows": [
+        [
+          "information_schema"
+        ],
+        [
+          "m7_jdbc_metadata"
+        ]
+      ],
+      "note": "无参 getCatalogs()；成功仅表示未抛错，未做语义断言"
+    },
+    {
+      "id": "getTables_user",
+      "api": "DatabaseMetaData.getTables(...)",
+      "params": {
+        "catalog": "m7_jdbc_metadata",
+        "schemaPattern": null,
+        "tableNamePattern": "%",
+        "types": "TABLE"
+      },
+      "ok": false,
+      "error": "1049/42000 database 'INFORMATION_SCHEMA' not found",
+      "columns": [
+      
+      ],
+      "columnTypes": [
+      
+      ],
+      "rowCount": 0,
+      "rows": [
+      
+      ],
+      "note": "复现：同一连接串调用 DatabaseMetaData.getTables(...)；期望：不抛错并返回元数据结果集；实际：1049/42000 database 'INFORMATION_SCHEMA' not found"
+    },
+    {
+      "id": "getTables_information_schema",
+      "api": "DatabaseMetaData.getTables(...)",
+      "params": {
+        "catalog": "information_schema",
+        "schemaPattern": null,
+        "tableNamePattern": "columns",
+        "types": "VIEW,SYSTEM TABLE,TABLE"
+      },
+      "ok": false,
+      "error": "1049/42000 database 'INFORMATION_SCHEMA' not found",
+      "columns": [
+      
+      ],
+      "columnTypes": [
+      
+      ],
+      "rowCount": 0,
+      "rows": [
+      
+      ],
+      "note": "复现：同一连接串调用 DatabaseMetaData.getTables(...)；期望：不抛错并返回元数据结果集；实际：1049/42000 database 'INFORMATION_SCHEMA' not found"
+    },
+    {
+      "id": "getColumns_user",
+      "api": "DatabaseMetaData.getColumns(...)",
+      "params": {
+        "catalog": "m7_jdbc_metadata",
+        "schemaPattern": null,
+        "tableNamePattern": "orders",
+        "columnNamePattern": "%"
+      },
+      "ok": false,
+      "error": "1049/42000 database 'INFORMATION_SCHEMA' not found",
+      "columns": [
+      
+      ],
+      "columnTypes": [
+      
+      ],
+      "rowCount": 0,
+      "rows": [
+      
+      ],
+      "note": "复现：同一连接串调用 DatabaseMetaData.getColumns(...)；期望：不抛错并返回元数据结果集；实际：1049/42000 database 'INFORMATION_SCHEMA' not found"
+    },
+    {
+      "id": "getColumns_information_schema",
+      "api": "DatabaseMetaData.getColumns(...)",
+      "params": {
+        "catalog": "information_schema",
+        "schemaPattern": null,
+        "tableNamePattern": "columns",
+        "columnNamePattern": "%"
+      },
+      "ok": false,
+      "error": "1049/42000 database 'INFORMATION_SCHEMA' not found",
+      "columns": [
+      
+      ],
+      "columnTypes": [
+      
+      ],
+      "rowCount": 0,
+      "rows": [
+      
+      ],
+      "note": "复现：同一连接串调用 DatabaseMetaData.getColumns(...)；期望：不抛错并返回元数据结果集；实际：1049/42000 database 'INFORMATION_SCHEMA' not found"
+    }
+  ]
+}
