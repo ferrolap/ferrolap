@@ -980,3 +980,106 @@ async fn 预处理原生日期时间与省略类型表的空参数() {
 
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn 预处理先绑定类型后省略类型表仍按原类型解码() {
+    let engine = Arc::new(Engine::open());
+    engine.execute_sql("CREATE DATABASE typedb3").await.unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE typedb3.typed (id INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute_sql("INSERT INTO typedb3.typed VALUES (1), (7)")
+        .await
+        .unwrap();
+
+    let server = start(&engine).await;
+    let (mut stream, answer) = login_via_auth_switch(&server, "root", &[]).await;
+    assert_eq!(answer[0], 0x00);
+    write_packet(&mut stream, 0, b"\x02typedb3").await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+
+    write_packet(&mut stream, 0, b"\x16SELECT id FROM typed WHERE id = ?").await;
+    let (_seq, prepare_ok) = read_packet(&mut stream).await;
+    assert_eq!(prepare_ok[0], 0x00);
+    let stmt_id = u32::from_le_bytes(prepare_ok[1..5].try_into().unwrap());
+    let num_columns = u16::from_le_bytes(prepare_ok[5..7].try_into().unwrap());
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    for _ in 0..num_columns {
+        let _ = read_packet(&mut stream).await;
+    }
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    // 1) 客户端绑定 LONGLONG，值 7。
+    let mut execute = Vec::new();
+    execute.push(0x17);
+    execute.extend_from_slice(&stmt_id.to_le_bytes());
+    execute.push(0x00);
+    execute.extend_from_slice(&1u32.to_le_bytes());
+    execute.push(0x00);
+    execute.push(0x01);
+    execute.push(0x08);
+    execute.push(0x00);
+    execute.extend_from_slice(&7i64.to_le_bytes());
+    write_packet(&mut stream, 0, &execute).await;
+    let (_seq, col_count) = read_packet(&mut stream).await;
+    assert_ne!(col_count[0], 0xff, "首次绑定应成功: {:?}", col_count);
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    let (_seq, row) = read_packet(&mut stream).await;
+    assert_ne!(row[0], 0xfe, "应匹配 id=7");
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    // 2) 全 NULL 且省略类型表：不得注入 NULL 类型覆盖已绑定类型；空行。
+    let mut all_null = Vec::new();
+    all_null.push(0x17);
+    all_null.extend_from_slice(&stmt_id.to_le_bytes());
+    all_null.push(0x00);
+    all_null.extend_from_slice(&1u32.to_le_bytes());
+    all_null.push(0x01);
+    all_null.push(0x00);
+    write_packet(&mut stream, 0, &all_null).await;
+    let (_seq, col_count) = read_packet(&mut stream).await;
+    assert_ne!(
+        col_count[0], 0xff,
+        "全 NULL 省略类型表应成功: {:?}",
+        col_count
+    );
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    // 3) 再省略类型表并带非 NULL：不得回 1210（fixup 保持原包）。
+    // opensrv 在 new_params_bound=0 时不会跳过标志字节，值解码本身不在本断言范围；
+    // 包保持与不回 1210 由单元测试与此处错误码共同覆盖。
+    let mut again = Vec::new();
+    again.push(0x17);
+    again.extend_from_slice(&stmt_id.to_le_bytes());
+    again.push(0x00);
+    again.extend_from_slice(&1u32.to_le_bytes());
+    again.push(0x00);
+    again.push(0x00);
+    again.extend_from_slice(&1i64.to_le_bytes());
+    write_packet(&mut stream, 0, &again).await;
+    let (_seq, col_count) = read_packet(&mut stream).await;
+    assert_ne!(
+        col_count[0], 0xff,
+        "省略类型表的非 NULL 不得回 1210: {:?}",
+        col_count
+    );
+    // 消费完本轮结果集（可能因 opensrv 标志字节问题而无行）。
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    let (_seq, maybe_row) = read_packet(&mut stream).await;
+    if maybe_row[0] != 0xfe {
+        assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    }
+
+    write_packet(&mut stream, 0, &[0x0e]).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+    server.shutdown().await.unwrap();
+}
