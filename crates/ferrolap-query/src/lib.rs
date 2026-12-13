@@ -15,8 +15,10 @@ mod scan_exec;
 mod variables;
 
 pub use metadata_cache::{CountingMetadataCache, MetadataCacheMetrics};
+pub use prepared::{PreparedParam, PreparedPlan};
 pub use variables::SystemVariables;
 mod mysql_functions;
+mod prepared;
 mod result_types;
 
 use std::sync::Arc;

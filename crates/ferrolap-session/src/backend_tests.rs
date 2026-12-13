@@ -518,3 +518,196 @@ async fn close_session_releases_a_statement_still_queued_for_admission() {
     drop(held);
     assert_eq!(engine.query_slots.available_permits(), 1);
 }
+
+#[tokio::test]
+async fn prepare_returns_param_count_and_reuses_cache() {
+    let engine = Engine::open();
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    let session = engine
+        .open_session(root(), options(Some("Shop")))
+        .await
+        .unwrap();
+    engine
+        .execute(
+            &session,
+            "CREATE TABLE t (k INT, v VARCHAR(8)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute(&session, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+        .await
+        .unwrap();
+
+    let first = engine
+        .prepare(&session, "SELECT v FROM t WHERE k = ?")
+        .await
+        .unwrap();
+    assert_eq!(first.param_count, 1);
+    let second = engine
+        .prepare(&session, "SELECT v FROM t WHERE k = ? AND v = ?")
+        .await
+        .unwrap();
+    assert_eq!(second.param_count, 2);
+    assert_ne!(first.id, second.id);
+
+    let again = engine
+        .prepare(&session, "SELECT v FROM t WHERE k = ?")
+        .await
+        .unwrap();
+    // Same session keeps both statements; ids advance.
+    assert_ne!(again.id, first.id);
+    assert_eq!(again.param_count, 1);
+
+    engine.close_session(session).await;
+}
+
+#[tokio::test]
+async fn execute_prepared_binds_parameters() {
+    let engine = Engine::open();
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    let session = engine
+        .open_session(root(), options(Some("Shop")))
+        .await
+        .unwrap();
+    engine
+        .execute(
+            &session,
+            "CREATE TABLE t (k INT, v VARCHAR(8)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute(&session, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+        .await
+        .unwrap();
+
+    let prepared = engine
+        .prepare(&session, "SELECT v FROM t WHERE k = ? ORDER BY k")
+        .await
+        .unwrap();
+    assert_eq!(
+        strings(
+            engine
+                .execute_prepared(&session, prepared.id, vec![ScalarParam::Int64(2)])
+                .await
+                .unwrap(),
+            0
+        )
+        .await,
+        vec![Some("b".to_owned())]
+    );
+    assert_eq!(
+        strings(
+            engine
+                .execute_prepared(&session, prepared.id, vec![ScalarParam::Int64(1)])
+                .await
+                .unwrap(),
+            0
+        )
+        .await,
+        vec![Some("a".to_owned())]
+    );
+    engine.close_session(session).await;
+}
+
+#[tokio::test]
+async fn execute_prepared_rejects_wrong_arity_and_unknown_id() {
+    let engine = Engine::open();
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    let session = engine
+        .open_session(root(), options(Some("Shop")))
+        .await
+        .unwrap();
+    engine
+        .execute(
+            &session,
+            "CREATE TABLE t (k INT, v VARCHAR(8)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+
+    let prepared = engine
+        .prepare(&session, "SELECT v FROM t WHERE k = ?")
+        .await
+        .unwrap();
+    let too_few = match engine.execute_prepared(&session, prepared.id, vec![]).await {
+        Err(error) => error,
+        Ok(_) => panic!("expected arity error"),
+    };
+    assert_eq!(too_few.kind(), &ErrorKind::InvalidArgument);
+    let too_many = match engine
+        .execute_prepared(
+            &session,
+            prepared.id,
+            vec![ScalarParam::Int64(1), ScalarParam::Int64(2)],
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("expected arity error"),
+    };
+    assert_eq!(too_many.kind(), &ErrorKind::InvalidArgument);
+    let unknown = match engine
+        .execute_prepared(&session, StmtId(u32::MAX), vec![ScalarParam::Int64(1)])
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("expected unknown id error"),
+    };
+    assert_eq!(unknown.kind(), &ErrorKind::InvalidArgument);
+    engine.close_session(session).await;
+}
+
+#[tokio::test]
+async fn prepared_cache_is_session_local() {
+    let engine = Engine::open();
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    let session_a = engine
+        .open_session(root(), options(Some("Shop")))
+        .await
+        .unwrap();
+    let session_b = engine
+        .open_session(root(), options(Some("Shop")))
+        .await
+        .unwrap();
+    engine
+        .execute(
+            &session_a,
+            "CREATE TABLE t (k INT, v VARCHAR(8)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute(&session_a, "INSERT INTO t VALUES (1, 'a')")
+        .await
+        .unwrap();
+
+    let prepared = engine
+        .prepare(&session_a, "SELECT v FROM t WHERE k = ?")
+        .await
+        .unwrap();
+    let missing = match engine
+        .execute_prepared(&session_b, prepared.id, vec![ScalarParam::Int64(1)])
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("expected session isolation error"),
+    };
+    assert_eq!(missing.kind(), &ErrorKind::InvalidArgument);
+
+    // Same session can still execute after another session failed to see it.
+    assert_eq!(
+        strings(
+            engine
+                .execute_prepared(&session_a, prepared.id, vec![ScalarParam::Int64(1)])
+                .await
+                .unwrap(),
+            0
+        )
+        .await,
+        vec![Some("a".to_owned())]
+    );
+    engine.close_session(session_a).await;
+    engine.close_session(session_b).await;
+}

@@ -35,7 +35,8 @@ use ferrolap_protocol::{
 /// 列存扫描入口（存储设计 §9.4），由组装方填入 [`EngineStorage::parquet_scan`]。
 pub use ferrolap_query::{BuildParquetExec, ParquetScan};
 use ferrolap_query::{
-    DataFusionExecutor, QueryCatalog, QueryContext, QueryExecutor, SystemVariables, ViewValidation,
+    DataFusionExecutor, PreparedParam, PreparedPlan, QueryCatalog, QueryContext, QueryExecutor,
+    SystemVariables, ViewValidation,
 };
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
@@ -277,6 +278,24 @@ struct SessionState {
     /// Parent token cancelled by [`Engine::close_session`]. In-flight and
     /// just-starting statements hold a child token so disconnect aborts them.
     cancel: CancellationToken,
+    /// Session-local prepared statements (QE §3.5). Not shared across sessions.
+    prepared: Mutex<PreparedCache>,
+}
+
+/// Per-session prepared statement ids and cached logical plans.
+struct PreparedCache {
+    next_id: u32,
+    plans: HashMap<u32, PreparedPlan>,
+}
+
+impl Default for PreparedCache {
+    fn default() -> Self {
+        Self {
+            // MySQL statement ids are often treated as non-zero by clients.
+            next_id: 1,
+            plans: HashMap::new(),
+        }
+    }
 }
 
 impl SessionState {
@@ -288,6 +307,7 @@ impl SessionState {
             connection: None,
             host: String::new(),
             cancel: CancellationToken::new(),
+            prepared: Mutex::new(PreparedCache::default()),
         }
     }
 }
@@ -1793,6 +1813,119 @@ impl EmbeddedSession<'_> {
             },
         }
     }
+
+    async fn prepare_sql(&self, sql: &str) -> Result<PreparedInfo> {
+        if self.engine.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
+        let mut statements = parse_statements(sql)?;
+        if statements.is_empty() {
+            return Err(Error::parse("expected a SQL statement"));
+        }
+        if statements.len() != 1 {
+            return Err(Error::unsupported(
+                "multiple SQL statements per request are not implemented in M2",
+            ));
+        }
+        let statement = match statements.pop().unwrap() {
+            ParsedStatement::Sql(ast) => match *ast {
+                statement @ Statement::Query(_) => statement,
+                _ => {
+                    return Err(Error::unsupported(
+                        "prepared statements currently accept SELECT only",
+                    ));
+                }
+            },
+            ParsedStatement::Ddl(_) => {
+                return Err(Error::unsupported(
+                    "prepared statements currently accept SELECT only",
+                ));
+            }
+        };
+        let plan = self
+            .engine
+            .run_query(self, |ctx| {
+                let current = self.state.database.lock().unwrap().clone();
+                let variables = self.state.variables.lock().unwrap().clone();
+                let engine = self.engine;
+                async move {
+                    engine
+                        .executor
+                        .prepare_sql_with_variables(
+                            statement,
+                            ctx,
+                            current.as_deref(),
+                            QueryCatalog {
+                                catalog: &engine.catalog,
+                                metadata: engine.metadata.as_ref(),
+                                format: engine.format.as_ref(),
+                                objects: engine.objects.clone(),
+                                parquet_scan: engine.parquet_scan,
+                                snapshot_pins: Some(std::sync::Arc::clone(&engine.snapshot_pins)),
+                            },
+                            variables,
+                        )
+                        .await
+                }
+            })
+            .await?;
+        let param_count = plan.param_count();
+        let mut cache = self.state.prepared.lock().unwrap();
+        if cache.next_id == 0 {
+            return Err(Error::internal("prepared statement id space exhausted"));
+        }
+        let id = cache.next_id;
+        // wrapping_add: when ids wrap to 0, the next prepare hits the exhausted check.
+        cache.next_id = cache.next_id.wrapping_add(1);
+        cache.plans.insert(id, plan);
+        Ok(PreparedInfo {
+            id: StmtId(id),
+            param_count,
+        })
+    }
+
+    async fn execute_prepared_sql(
+        &self,
+        id: StmtId,
+        params: Vec<ScalarParam>,
+    ) -> Result<QueryOutput> {
+        if self.engine.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
+        let plan = self
+            .state
+            .prepared
+            .lock()
+            .unwrap()
+            .plans
+            .get(&id.0)
+            .cloned()
+            .ok_or_else(|| {
+                Error::invalid_argument(format!("unknown prepared statement id {}", id.0))
+            })?;
+        let prepared_params = params.into_iter().map(to_prepared_param).collect();
+        let (schema, stream) = self
+            .engine
+            .run_query(self, |ctx| {
+                let current = self.state.database.lock().unwrap().clone();
+                let variables = self.state.variables.lock().unwrap().clone();
+                let engine = self.engine;
+                async move {
+                    engine
+                        .executor
+                        .execute_prepared_with_variables(
+                            &plan,
+                            prepared_params,
+                            ctx,
+                            current.as_deref(),
+                            variables,
+                        )
+                        .await
+                }
+            })
+            .await?;
+        Ok(QueryOutput::Rows { schema, stream })
+    }
 }
 
 impl EmbeddedSession<'_> {
@@ -1876,6 +2009,15 @@ fn names(column: &str, values: Vec<String>) -> Result<QueryOutput> {
         column,
         Arc::new(StringArray::from(values)) as _,
     )]))
+}
+
+fn to_prepared_param(param: ScalarParam) -> PreparedParam {
+    match param {
+        ScalarParam::Null => PreparedParam::Null,
+        ScalarParam::Bool(value) => PreparedParam::Bool(value),
+        ScalarParam::Int64(value) => PreparedParam::Int64(value),
+        ScalarParam::Utf8(value) => PreparedParam::Utf8(value),
+    }
 }
 
 fn rows(batch: std::result::Result<RecordBatch, arrow::error::ArrowError>) -> Result<QueryOutput> {
@@ -2021,21 +2163,33 @@ impl QueryBackend for Engine {
         Ok((table.name.clone(), ferrolap_query::table_schema(&table)))
     }
 
-    async fn prepare(&self, _session: &SessionHandle, _sql: &str) -> Result<PreparedInfo> {
-        Err(Error::unsupported(
-            "prepared statements are not implemented in the phase-0 scaffold",
-        ))
+    async fn prepare(&self, session: &SessionHandle, sql: &str) -> Result<PreparedInfo> {
+        let state = self.protocol_session(session)?;
+        EmbeddedSession {
+            engine: self,
+            id: session.id,
+            state,
+            owns_registration: false,
+        }
+        .prepare_sql(sql)
+        .await
     }
 
     async fn execute_prepared(
         &self,
-        _session: &SessionHandle,
-        _id: StmtId,
-        _params: Vec<ScalarParam>,
+        session: &SessionHandle,
+        id: StmtId,
+        params: Vec<ScalarParam>,
     ) -> Result<QueryOutput> {
-        Err(Error::unsupported(
-            "prepared statements are not implemented in the phase-0 scaffold",
-        ))
+        let state = self.protocol_session(session)?;
+        EmbeddedSession {
+            engine: self,
+            id: session.id,
+            state,
+            owns_registration: false,
+        }
+        .execute_prepared_sql(id, params)
+        .await
     }
 
     async fn close_session(&self, session: SessionHandle) {
