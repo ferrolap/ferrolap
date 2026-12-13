@@ -41,8 +41,7 @@ pub(crate) async fn compact_columnar_files(
     let resolved = handle.load_snapshot(head).await?;
     let plan = plan_compaction_replace(&resolved, selected)?;
     // 按输入 Manifest 的 schema_version 取历史 schema，不得用当前句柄 schema 按位置组装。
-    let version_columns =
-        columns_for_schema_version(handle, plan.schema_version).await?;
+    let version_columns = columns_for_schema_version(handle, plan.schema_version).await?;
     let mut version_table = handle.table.clone();
     version_table.columns = version_columns;
     version_table.schema_version = plan.schema_version;
@@ -175,10 +174,9 @@ async fn columns_for_schema_version(
     if schema_version == handle.table.schema_version {
         return Ok(handle.table.columns.clone());
     }
-    let meta = handle
-        .state
-        .meta()
-        .ok_or_else(|| Error::internal("compaction requires a MetaStore to load historical schema"))?;
+    let meta = handle.state.meta().ok_or_else(|| {
+        Error::internal("compaction requires a MetaStore to load historical schema")
+    })?;
     let raw = meta
         .get(
             schema_history_key(handle.table.id, schema_version).as_slice(),

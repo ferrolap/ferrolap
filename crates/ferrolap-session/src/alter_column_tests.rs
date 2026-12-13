@@ -6,8 +6,8 @@ use ferrolap_common::ErrorKind;
 use ferrolap_protocol::QueryOutput;
 use futures::StreamExt;
 
-use crate::tests::batch;
 use crate::Engine;
+use crate::tests::batch;
 
 async fn prepare(session: &crate::EmbeddedSession<'_>) {
     session.execute_sql("CREATE DATABASE Db").await.unwrap();
@@ -53,7 +53,9 @@ async fn alter_add_drop_basic_and_case_insensitive_conflict() {
 
     let err = session
         .execute_sql("ALTER TABLE T ADD COLUMN extra BIGINT")
-        .await.err().unwrap();
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");
     assert!(err.message().contains("duplicate"), "{err}");
 
@@ -65,7 +67,13 @@ async fn alter_add_drop_basic_and_case_insensitive_conflict() {
     let meta = engine
         .catalog
         .table_by_name(
-            engine.catalog.database_by_name("Db").await.unwrap().unwrap().id,
+            engine
+                .catalog
+                .database_by_name("Db")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             "T",
         )
         .await
@@ -84,7 +92,13 @@ async fn alter_add_drop_basic_and_case_insensitive_conflict() {
     let meta = engine
         .catalog
         .table_by_name(
-            engine.catalog.database_by_name("Db").await.unwrap().unwrap().id,
+            engine
+                .catalog
+                .database_by_name("Db")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             "T",
         )
         .await
@@ -108,7 +122,13 @@ async fn alter_first_after_and_if_exists() {
     let meta = engine
         .catalog
         .table_by_name(
-            engine.catalog.database_by_name("Db").await.unwrap().unwrap().id,
+            engine
+                .catalog
+                .database_by_name("Db")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             "T",
         )
         .await
@@ -129,7 +149,13 @@ async fn alter_first_after_and_if_exists() {
     let meta = engine
         .catalog
         .table_by_name(
-            engine.catalog.database_by_name("Db").await.unwrap().unwrap().id,
+            engine
+                .catalog
+                .database_by_name("Db")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             "T",
         )
         .await
@@ -145,7 +171,9 @@ async fn alter_first_after_and_if_exists() {
 
     let err = session
         .execute_sql("ALTER TABLE T ADD COLUMN X INT AFTER Missing")
-        .await.err().unwrap();
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.kind(), &ErrorKind::ColumnNotFound, "{err}");
 
     session
@@ -173,17 +201,23 @@ async fn alter_rejects_drop_key_hash_pk_and_last_column() {
 
     let err = session
         .execute_sql("ALTER TABLE H DROP COLUMN A")
-        .await.err().unwrap();
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
 
     let err = session
         .execute_sql("ALTER TABLE H DROP COLUMN B")
-        .await.err().unwrap();
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
 
     let err = session
         .execute_sql("ALTER TABLE P DROP COLUMN Id")
-        .await.err().unwrap();
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
 
     session
@@ -192,7 +226,9 @@ async fn alter_rejects_drop_key_hash_pk_and_last_column() {
         .unwrap();
     let err = session
         .execute_sql("ALTER TABLE One DROP COLUMN OnlyCol")
-        .await.err().unwrap();
+        .await
+        .err()
+        .unwrap();
     // 唯一列也是默认排序键前缀 → 1235
     assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
 }
@@ -211,7 +247,13 @@ async fn alter_add_column_old_rows_read_null_and_drop_hides_values() {
         .execute_sql("ALTER TABLE T ADD COLUMN Extra INT")
         .await
         .unwrap();
-    let batch = batch(session.execute_sql("SELECT Id, Extra FROM T").await.unwrap()).await;
+    let batch = batch(
+        session
+            .execute_sql("SELECT Id, Extra FROM T")
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(batch.num_rows(), 1);
     let extra = batch
         .column(1)
@@ -228,8 +270,7 @@ async fn alter_add_column_old_rows_read_null_and_drop_hides_values() {
         .execute_sql("ALTER TABLE T DROP COLUMN Extra")
         .await
         .unwrap();
-    let QueryOutput::Rows { schema, .. } =
-        session.execute_sql("SELECT * FROM T").await.unwrap()
+    let QueryOutput::Rows { schema, .. } = session.execute_sql("SELECT * FROM T").await.unwrap()
     else {
         panic!("expected rows");
     };
@@ -265,16 +306,32 @@ async fn alter_drop_then_readd_same_name_does_not_read_old_values() {
     let meta = engine
         .catalog
         .table_by_name(
-            engine.catalog.database_by_name("Db").await.unwrap().unwrap().id,
+            engine
+                .catalog
+                .database_by_name("Db")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             "T",
         )
         .await
         .unwrap()
         .unwrap();
     let score = meta.columns.iter().find(|c| c.name == "Score").unwrap();
-    assert!(score.id.0 > 3, "re-added column must not reuse id, got {}", score.id.0);
+    assert!(
+        score.id.0 > 3,
+        "re-added column must not reuse id, got {}",
+        score.id.0
+    );
 
-    let batch = batch(session.execute_sql("SELECT Score FROM T ORDER BY Id").await.unwrap()).await;
+    let batch = batch(
+        session
+            .execute_sql("SELECT Score FROM T ORDER BY Id")
+            .await
+            .unwrap(),
+    )
+    .await;
     let col = batch
         .column(0)
         .as_any()
@@ -317,7 +374,12 @@ async fn alter_writes_historical_schema() {
         .execute_sql("ALTER TABLE T ADD COLUMN Extra INT")
         .await
         .unwrap();
-    let db = engine.catalog.database_by_name("Db").await.unwrap().unwrap();
+    let db = engine
+        .catalog
+        .database_by_name("Db")
+        .await
+        .unwrap()
+        .unwrap();
     let table = engine
         .catalog
         .table_by_name(db.id, "T")
@@ -346,10 +408,8 @@ async fn alter_show_columns_reflects_current_schema() {
         .execute_sql("ALTER TABLE T ADD COLUMN Extra INT FIRST")
         .await
         .unwrap();
-    let QueryOutput::Rows { mut stream, .. } = session
-        .execute_sql("SHOW COLUMNS FROM T")
-        .await
-        .unwrap()
+    let QueryOutput::Rows { mut stream, .. } =
+        session.execute_sql("SHOW COLUMNS FROM T").await.unwrap()
     else {
         panic!("expected rows");
     };
@@ -365,7 +425,10 @@ async fn alter_show_columns_reflects_current_schema() {
             names.push(col.value(i).to_owned());
         }
     }
-    assert!(names.iter().any(|n| n.eq_ignore_ascii_case("Extra")), "{names:?}");
+    assert!(
+        names.iter().any(|n| n.eq_ignore_ascii_case("Extra")),
+        "{names:?}"
+    );
 }
 
 #[tokio::test]
@@ -386,7 +449,9 @@ async fn alter_rejects_unsupported_forms() {
     }
     let err = session
         .execute_sql("ALTER TABLE Missing ADD COLUMN A INT")
-        .await.err().unwrap();
+        .await
+        .err()
+        .unwrap();
     assert_eq!(err.kind(), &ErrorKind::TableNotFound, "{err}");
 }
 
@@ -395,8 +460,8 @@ async fn alter_survives_compaction() {
     use std::time::Duration;
 
     use ferrolap_storage_api::{MemCommitter, MemEngine};
-    use object_store::memory::InMemory;
     use object_store::ObjectStore;
+    use object_store::memory::InMemory;
 
     use crate::EngineStorage;
 
@@ -462,7 +527,12 @@ async fn alter_survives_compaction() {
     let _ = stream.next().await;
 
     // 等待后台 Compaction 结束（若已启动）。
-    let db = engine.catalog.database_by_name("Db").await.unwrap().unwrap();
+    let db = engine
+        .catalog
+        .database_by_name("Db")
+        .await
+        .unwrap()
+        .unwrap();
     let table = engine
         .catalog
         .table_by_name(db.id, "T")

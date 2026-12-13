@@ -6,13 +6,12 @@ use ferrolap_catalog::{
 };
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
-    AlterTable, AlterTableOperation, CharacterLength, ColumnDef, ColumnOption,
-    CreateTableOptions, DataType, ExactNumberInfo, ObjectName, ObjectType, Statement,
-    TableConstraint, Visit, Visitor,
+    AlterTable, AlterTableOperation, CharacterLength, ColumnDef, ColumnOption, CreateTableOptions,
+    DataType, ExactNumberInfo, ObjectName, ObjectType, Statement, TableConstraint, Visit, Visitor,
 };
-use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan};
@@ -330,7 +329,6 @@ fn truncate(parser: &mut Parser<'_>) -> ParsedDdl {
     Ok((Statement::Truncate(ast), ddl))
 }
 
-
 fn alter_table(parser: &mut Parser<'_>) -> ParsedDdl {
     if parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]) {
         return Err(unsupported("ALTER TABLE IF EXISTS", "no planned phase").into());
@@ -367,11 +365,7 @@ fn alter_add_column(
     let def = parser.parse_column_def()?;
     // Reject multi-column ADD: comma after column def means another operation.
     if matches!(parser.peek_token_ref().token, Token::Comma) {
-        return Err(unsupported(
-            "ALTER TABLE with multiple operations",
-            "no planned phase",
-        )
-        .into());
+        return Err(unsupported("ALTER TABLE with multiple operations", "no planned phase").into());
     }
     let position = parse_column_position(parser)?;
     let column = validate_add_column(&def, position)?;
@@ -406,18 +400,12 @@ fn alter_drop_column(
 ) -> ParsedDdl {
     let column = parser.parse_identifier()?;
     if matches!(parser.peek_token_ref().token, Token::Comma) {
-        return Err(unsupported(
-            "ALTER TABLE DROP with multiple columns",
-            "no planned phase",
-        )
-        .into());
+        return Err(
+            unsupported("ALTER TABLE DROP with multiple columns", "no planned phase").into(),
+        );
     }
     if consume_words(parser, &["CASCADE"]) || consume_words(parser, &["RESTRICT"]) {
-        return Err(unsupported(
-            "DROP COLUMN CASCADE/RESTRICT",
-            "no planned phase",
-        )
-        .into());
+        return Err(unsupported("DROP COLUMN CASCADE/RESTRICT", "no planned phase").into());
     }
     let ddl = Ddl::AlterTableDropColumn {
         name: table,
@@ -462,10 +450,7 @@ fn validate_add_column(def: &ColumnDef, position: ColumnPosition) -> Result<AddC
                 nullable = Some(true);
             }
             ColumnOption::NotNull if nullable.is_none() && option.name.is_none() => {
-                return Err(unsupported(
-                    "ADD COLUMN NOT NULL",
-                    "no planned phase",
-                ));
+                return Err(unsupported("ADD COLUMN NOT NULL", "no planned phase"));
             }
             ColumnOption::Comment(text) if comment.is_none() && option.name.is_none() => {
                 comment = Some(text.clone());
@@ -1136,7 +1121,6 @@ mod tests {
             &["OR REPLACE", "IF NOT EXISTS"],
         );
     }
-
 
     #[test]
     fn parses_alter_add_and_drop_column() {

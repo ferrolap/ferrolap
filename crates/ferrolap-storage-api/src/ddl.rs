@@ -180,10 +180,7 @@ impl<'a> DdlExecutor<'a> {
                         "ALTER TABLE ADD/DROP COLUMN on a view is not supported",
                     ));
                 }
-                let Some(table) = self
-                    .catalog
-                    .table_by_name(database.id, &name.table)
-                    .await?
+                let Some(table) = self.catalog.table_by_name(database.id, &name.table).await?
                 else {
                     return Err(Error::new(
                         ErrorKind::TableNotFound,
@@ -210,10 +207,7 @@ impl<'a> DdlExecutor<'a> {
                         "ALTER TABLE ADD/DROP COLUMN on a view is not supported",
                     ));
                 }
-                let Some(table) = self
-                    .catalog
-                    .table_by_name(database.id, &name.table)
-                    .await?
+                let Some(table) = self.catalog.table_by_name(database.id, &name.table).await?
                 else {
                     return Err(Error::new(
                         ErrorKind::TableNotFound,

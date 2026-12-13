@@ -977,10 +977,9 @@ impl<S: MetaStore + ?Sized> MetaCatalogStore<S> {
         ];
         match self.store.write_batch(ops).await.map_err(map_meta_error)? {
             BatchOutcome::Applied { .. } => Ok(()),
-            BatchOutcome::Conflict { .. } => Err(Error::conflict(
-                "table schema changed during ALTER",
-            )
-            .with_retryable(true)),
+            BatchOutcome::Conflict { .. } => {
+                Err(Error::conflict("table schema changed during ALTER").with_retryable(true))
+            }
         }
     }
 }
@@ -1035,7 +1034,6 @@ fn insert_column(
 pub fn normalize_table_name(name: &str) -> &str {
     name
 }
-
 
 fn unix_millis() -> Result<u64> {
     let elapsed = SystemTime::now()

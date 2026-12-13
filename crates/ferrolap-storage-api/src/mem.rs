@@ -649,8 +649,7 @@ async fn mem_compact_files(
     let resolved = handle.load_snapshot(head).await?;
     let plan = plan_compaction_replace(&resolved, selected)?;
     let mut version_table = handle.table.clone();
-    version_table.columns =
-        mem_columns_for_schema_version(handle, plan.schema_version).await?;
+    version_table.columns = mem_columns_for_schema_version(handle, plan.schema_version).await?;
     version_table.schema_version = plan.schema_version;
     let schema = schema_of(&version_table);
     let mut batches = Vec::new();

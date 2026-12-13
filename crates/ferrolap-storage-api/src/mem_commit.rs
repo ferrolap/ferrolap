@@ -9,8 +9,8 @@ use bytes::Bytes;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 
 use ferrolap_catalog::{
-    BatchOutcome, MemMetaStore, MetaError, MetaStore, ReadOptions, decode_table_meta, table_head_key,
-    table_key,
+    BatchOutcome, MemMetaStore, MetaError, MetaStore, ReadOptions, decode_table_meta,
+    table_head_key, table_key,
 };
 use ferrolap_common::{Error, ErrorKind, Result, TableId};
 
