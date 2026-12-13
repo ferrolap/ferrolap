@@ -1,0 +1,9 @@
+JDK archive:
+dl/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz: OK
+Connector/J 8.4.0:
+dl/mysql-connector-j-8.4.0.jar: OK
+Connector/J 9.7.0:
+dl/mysql-connector-j-9.7.0.jar: OK
+openjdk version "25.0.5.1" 2026-11-17 LTS
+OpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)
+OpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode, sharing)
