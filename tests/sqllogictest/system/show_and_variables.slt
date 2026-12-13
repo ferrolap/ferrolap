@@ -20,6 +20,7 @@ SHOW DATABASES
 ----
 AnotherDb
 SystemDb
+information_schema
 
 statement ok
 CREATE TABLE Palette (ColorId INT NOT NULL COMMENT 'palette id', Label VARCHAR(16)) DUPLICATE KEY (ColorId) DISTRIBUTED BY RANDOM BUCKETS 1

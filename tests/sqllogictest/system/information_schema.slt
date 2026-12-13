@@ -1,0 +1,38 @@
+# information_schema schemata/tables/columns (M7)
+# Design: phase1 §5.5, query-engine §2.1, test-plan M7
+
+statement ok
+CREATE DATABASE InfoDb
+
+statement ok
+USE InfoDb
+
+statement ok
+CREATE TABLE Orders (Id INT NOT NULL, Label VARCHAR(8)) DUPLICATE KEY (Id) DISTRIBUTED BY RANDOM BUCKETS 1
+
+query T rowsort
+SELECT SCHEMA_NAME FROM information_schema.schemata
+----
+InfoDb
+information_schema
+
+query T
+SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'InfoDb'
+----
+Orders
+
+query TTT
+SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE FROM information_schema.columns WHERE TABLE_SCHEMA = 'InfoDb' AND TABLE_NAME = 'Orders' ORDER BY ORDINAL_POSITION
+----
+Id INT NO
+Label VARCHAR(8) YES
+
+statement ok
+DROP TABLE Orders
+
+query T
+SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'InfoDb'
+----
+
+statement ok
+DROP DATABASE InfoDb
