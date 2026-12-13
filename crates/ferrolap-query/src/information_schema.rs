@@ -1,8 +1,8 @@
 //! MySQL-compatible `information_schema` views generated from the catalog.
 //!
 //! Design: phase1 §5.5 and query-engine §2.1 — do not use DataFusion's built-in
-//! `information_schema`; expose `schemata`, `tables`, and `columns` from
-//! `ferrolap-catalog` so DDL is visible on the next statement.
+//! `information_schema`; expose `schemata`, `tables`, `columns`, and the M7 key /
+//! constraint views from `ferrolap-catalog` so DDL is visible on the next statement.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, TableProvider};
 use datafusion::datasource::MemTable;
 use ferrolap_catalog::{CatalogStore, ColumnMeta, KeysType, TableMeta};
-use ferrolap_common::{Error, ErrorKind, Result};
+use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
 
 use super::catalog::Schemas;
@@ -26,25 +26,31 @@ use super::query_error;
 /// spelling before binding or registering.
 pub const SCHEMA_NAME: &str = "information_schema";
 
+/// Canonical view names in `SHOW TABLES` / `information_schema.tables` order.
+const VIRTUAL_VIEW_NAMES: &[&str] = &[
+    "columns",
+    "key_column_usage",
+    "referential_constraints",
+    "schemata",
+    "statistics",
+    "table_constraints",
+    "tables",
+];
+
 /// Returns true when `name` is the virtual schema under ASCII case-folding.
 pub fn matches_schema_name(name: &str) -> bool {
     name.eq_ignore_ascii_case(SCHEMA_NAME)
 }
 
-/// Canonical lowercase view name when `name` is one of the three virtual views.
+/// Canonical lowercase view name when `name` is one of the virtual views.
 ///
 /// Only meaningful after the database has already been resolved as the virtual
 /// schema. Unknown names such as `views` / `VIEWS` return `None`.
 pub fn canonical_view_name(name: &str) -> Option<&'static str> {
-    if name.eq_ignore_ascii_case("schemata") {
-        Some("schemata")
-    } else if name.eq_ignore_ascii_case("tables") {
-        Some("tables")
-    } else if name.eq_ignore_ascii_case("columns") {
-        Some("columns")
-    } else {
-        None
-    }
+    VIRTUAL_VIEW_NAMES
+        .iter()
+        .copied()
+        .find(|view| name.eq_ignore_ascii_case(view))
 }
 
 const CATALOG_NAME: &str = "def";
@@ -82,6 +88,16 @@ pub(super) async fn register(
         ("schemata", schemata_table(&databases)?),
         ("tables", tables_table(&databases, &tables)?),
         ("columns", columns_table(&databases, &tables)?),
+        ("statistics", statistics_table(&databases, &tables)?),
+        (
+            "key_column_usage",
+            key_column_usage_table(&databases, &tables)?,
+        ),
+        (
+            "table_constraints",
+            table_constraints_table(&databases, &tables)?,
+        ),
+        ("referential_constraints", referential_constraints_table()?),
     ];
 
     let schema_provider = match catalog.schema(SCHEMA_NAME) {
@@ -110,11 +126,10 @@ pub(super) async fn register(
 
 /// Names exposed by `SHOW TABLES` when the session database is `information_schema`.
 pub fn show_table_names() -> Vec<String> {
-    vec![
-        "columns".to_owned(),
-        "schemata".to_owned(),
-        "tables".to_owned(),
-    ]
+    VIRTUAL_VIEW_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
 }
 
 fn schemata_table(databases: &[ferrolap_catalog::DatabaseMeta]) -> Result<Arc<dyn TableProvider>> {
@@ -158,9 +173,9 @@ fn tables_table(
     let mut name_col = Vec::new();
     let mut type_col = Vec::new();
 
-    for name in ["columns", "schemata", "tables"] {
+    for name in VIRTUAL_VIEW_NAMES {
         schema_col.push(SCHEMA_NAME.to_owned());
-        name_col.push(name.to_owned());
+        name_col.push((*name).to_owned());
         type_col.push("VIEW".to_owned());
     }
     for table in tables {
@@ -390,6 +405,64 @@ const COLUMNS_COLUMNS: &[VirtualColumnDef] = &[
     bigint_column("SRS_ID", true),
 ];
 
+const STATISTICS_COLUMNS: &[VirtualColumnDef] = &[
+    varchar_column("TABLE_CATALOG", false),
+    varchar_column("TABLE_SCHEMA", false),
+    varchar_column("TABLE_NAME", false),
+    bigint_column("NON_UNIQUE", false),
+    varchar_column("INDEX_SCHEMA", false),
+    varchar_column("INDEX_NAME", false),
+    bigint_column("SEQ_IN_INDEX", false),
+    varchar_column("COLUMN_NAME", false),
+    varchar_column("COLLATION", true),
+    bigint_column("CARDINALITY", true),
+    bigint_column("SUB_PART", true),
+    varchar_column("PACKED", true),
+    varchar_column("NULLABLE", false),
+    varchar_column("INDEX_TYPE", false),
+    varchar_column("COMMENT", false),
+    varchar_column("INDEX_COMMENT", false),
+];
+
+const KEY_COLUMN_USAGE_COLUMNS: &[VirtualColumnDef] = &[
+    varchar_column("CONSTRAINT_CATALOG", false),
+    varchar_column("CONSTRAINT_SCHEMA", false),
+    varchar_column("CONSTRAINT_NAME", false),
+    varchar_column("TABLE_CATALOG", false),
+    varchar_column("TABLE_SCHEMA", false),
+    varchar_column("TABLE_NAME", false),
+    varchar_column("COLUMN_NAME", false),
+    bigint_column("ORDINAL_POSITION", false),
+    bigint_column("POSITION_IN_UNIQUE_CONSTRAINT", true),
+    varchar_column("REFERENCED_TABLE_SCHEMA", true),
+    varchar_column("REFERENCED_TABLE_NAME", true),
+    varchar_column("REFERENCED_COLUMN_NAME", true),
+];
+
+const TABLE_CONSTRAINTS_COLUMNS: &[VirtualColumnDef] = &[
+    varchar_column("CONSTRAINT_CATALOG", false),
+    varchar_column("CONSTRAINT_SCHEMA", false),
+    varchar_column("CONSTRAINT_NAME", false),
+    varchar_column("TABLE_SCHEMA", false),
+    varchar_column("TABLE_NAME", false),
+    varchar_column("CONSTRAINT_TYPE", false),
+    varchar_column("ENFORCED", false),
+];
+
+const REFERENTIAL_CONSTRAINTS_COLUMNS: &[VirtualColumnDef] = &[
+    varchar_column("CONSTRAINT_CATALOG", false),
+    varchar_column("CONSTRAINT_SCHEMA", false),
+    varchar_column("CONSTRAINT_NAME", false),
+    varchar_column("UNIQUE_CONSTRAINT_CATALOG", true),
+    varchar_column("UNIQUE_CONSTRAINT_SCHEMA", true),
+    varchar_column("UNIQUE_CONSTRAINT_NAME", true),
+    varchar_column("MATCH_OPTION", false),
+    varchar_column("UPDATE_RULE", false),
+    varchar_column("DELETE_RULE", false),
+    varchar_column("TABLE_NAME", false),
+    varchar_column("REFERENCED_TABLE_NAME", false),
+];
+
 const VARCHAR_COLUMN_TYPE: &str = "VARCHAR(1024)";
 const BIGINT_COLUMN_TYPE: &str = "BIGINT";
 
@@ -415,13 +488,17 @@ pub struct VirtualViewColumn {
 
 /// Columns of the `information_schema` virtual view `view`, in ordinal order.
 ///
-/// Returns `None` when `view` is not one of `schemata`, `tables`, or `columns`.
-/// Matching is ASCII case-insensitive once the database is the virtual schema.
+/// Returns `None` when `view` is not a known virtual view. Matching is ASCII
+/// case-insensitive once the database is the virtual schema.
 pub fn virtual_view_columns(view: &str) -> Option<Vec<VirtualViewColumn>> {
     let defs = match canonical_view_name(view)? {
         "schemata" => SCHEMATA_COLUMNS,
         "tables" => TABLES_COLUMNS,
         "columns" => COLUMNS_COLUMNS,
+        "statistics" => STATISTICS_COLUMNS,
+        "key_column_usage" => KEY_COLUMN_USAGE_COLUMNS,
+        "table_constraints" => TABLE_CONSTRAINTS_COLUMNS,
+        "referential_constraints" => REFERENTIAL_CONSTRAINTS_COLUMNS,
         _ => return None,
     };
     Some(
@@ -440,6 +517,10 @@ fn push_virtual_columns(rows: &mut Vec<ColumnRow>) {
         ("schemata", SCHEMATA_COLUMNS),
         ("tables", TABLES_COLUMNS),
         ("columns", COLUMNS_COLUMNS),
+        ("statistics", STATISTICS_COLUMNS),
+        ("key_column_usage", KEY_COLUMN_USAGE_COLUMNS),
+        ("table_constraints", TABLE_CONSTRAINTS_COLUMNS),
+        ("referential_constraints", REFERENTIAL_CONSTRAINTS_COLUMNS),
     ] {
         for (index, def) in defs.iter().enumerate() {
             rows.push(virtual_typed_column(
@@ -543,6 +624,255 @@ fn build_columns_batch(rows: Vec<ColumnRow>) -> Result<Arc<dyn TableProvider>> {
     )
 }
 
+struct StatisticsRow {
+    schema: String,
+    table: String,
+    non_unique: i64,
+    index_name: String,
+    seq_in_index: i64,
+    column_name: String,
+    nullable: String,
+}
+
+fn statistics_table(
+    databases: &[ferrolap_catalog::DatabaseMeta],
+    tables: &[TableMeta],
+) -> Result<Arc<dyn TableProvider>> {
+    let mut rows = Vec::new();
+    for table in tables {
+        let Some(db) = databases.iter().find(|db| db.id == table.db_id) else {
+            continue;
+        };
+        let Some((index_name, key_cols)) = index_key_columns(table) else {
+            continue;
+        };
+        for (seq, column_id) in key_cols.iter().enumerate() {
+            let Some(column) = find_column(table, *column_id) else {
+                continue;
+            };
+            rows.push(StatisticsRow {
+                schema: db.name.clone(),
+                table: table.name.clone(),
+                non_unique: 0,
+                index_name: index_name.to_owned(),
+                seq_in_index: (seq + 1) as i64,
+                column_name: column.name.clone(),
+                nullable: if column.nullable {
+                    "YES".to_owned()
+                } else {
+                    String::new()
+                },
+            });
+        }
+    }
+    let n = rows.len();
+    mem_table(
+        vec![
+            Field::new("TABLE_CATALOG", DataType::Utf8, false),
+            Field::new("TABLE_SCHEMA", DataType::Utf8, false),
+            Field::new("TABLE_NAME", DataType::Utf8, false),
+            Field::new("NON_UNIQUE", DataType::Int64, false),
+            Field::new("INDEX_SCHEMA", DataType::Utf8, false),
+            Field::new("INDEX_NAME", DataType::Utf8, false),
+            Field::new("SEQ_IN_INDEX", DataType::Int64, false),
+            Field::new("COLUMN_NAME", DataType::Utf8, false),
+            Field::new("COLLATION", DataType::Utf8, true),
+            Field::new("CARDINALITY", DataType::Int64, true),
+            Field::new("SUB_PART", DataType::Int64, true),
+            Field::new("PACKED", DataType::Utf8, true),
+            Field::new("NULLABLE", DataType::Utf8, false),
+            Field::new("INDEX_TYPE", DataType::Utf8, false),
+            Field::new("COMMENT", DataType::Utf8, false),
+            Field::new("INDEX_COMMENT", DataType::Utf8, false),
+        ],
+        vec![
+            owned_str_col(vec![CATALOG_NAME.to_owned(); n]),
+            owned_str_col(rows.iter().map(|r| r.schema.clone()).collect()),
+            owned_str_col(rows.iter().map(|r| r.table.clone()).collect()),
+            i64_col(rows.iter().map(|r| Some(r.non_unique)).collect()),
+            owned_str_col(rows.iter().map(|r| r.schema.clone()).collect()),
+            owned_str_col(rows.iter().map(|r| r.index_name.clone()).collect()),
+            i64_col(rows.iter().map(|r| Some(r.seq_in_index)).collect()),
+            owned_str_col(rows.iter().map(|r| r.column_name.clone()).collect()),
+            opt_str_col(vec![Some("A".to_owned()); n]),
+            null_i64_col(n),
+            null_i64_col(n),
+            opt_str_col(vec![None; n]),
+            owned_str_col(rows.iter().map(|r| r.nullable.clone()).collect()),
+            owned_str_col(vec!["BTREE".to_owned(); n]),
+            owned_str_col(vec![String::new(); n]),
+            owned_str_col(vec![String::new(); n]),
+        ],
+    )
+}
+
+struct KeyColumnUsageRow {
+    schema: String,
+    constraint_name: String,
+    table: String,
+    column_name: String,
+    ordinal: i64,
+}
+
+fn key_column_usage_table(
+    databases: &[ferrolap_catalog::DatabaseMeta],
+    tables: &[TableMeta],
+) -> Result<Arc<dyn TableProvider>> {
+    let mut rows = Vec::new();
+    for table in tables {
+        let Some(db) = databases.iter().find(|db| db.id == table.db_id) else {
+            continue;
+        };
+        let Some((constraint_name, key_cols)) = index_key_columns(table) else {
+            continue;
+        };
+        for (seq, column_id) in key_cols.iter().enumerate() {
+            let Some(column) = find_column(table, *column_id) else {
+                continue;
+            };
+            rows.push(KeyColumnUsageRow {
+                schema: db.name.clone(),
+                constraint_name: constraint_name.to_owned(),
+                table: table.name.clone(),
+                column_name: column.name.clone(),
+                ordinal: (seq + 1) as i64,
+            });
+        }
+    }
+    let n = rows.len();
+    mem_table(
+        vec![
+            Field::new("CONSTRAINT_CATALOG", DataType::Utf8, false),
+            Field::new("CONSTRAINT_SCHEMA", DataType::Utf8, false),
+            Field::new("CONSTRAINT_NAME", DataType::Utf8, false),
+            Field::new("TABLE_CATALOG", DataType::Utf8, false),
+            Field::new("TABLE_SCHEMA", DataType::Utf8, false),
+            Field::new("TABLE_NAME", DataType::Utf8, false),
+            Field::new("COLUMN_NAME", DataType::Utf8, false),
+            Field::new("ORDINAL_POSITION", DataType::Int64, false),
+            Field::new("POSITION_IN_UNIQUE_CONSTRAINT", DataType::Int64, true),
+            Field::new("REFERENCED_TABLE_SCHEMA", DataType::Utf8, true),
+            Field::new("REFERENCED_TABLE_NAME", DataType::Utf8, true),
+            Field::new("REFERENCED_COLUMN_NAME", DataType::Utf8, true),
+        ],
+        vec![
+            owned_str_col(vec![CATALOG_NAME.to_owned(); n]),
+            owned_str_col(rows.iter().map(|r| r.schema.clone()).collect()),
+            owned_str_col(rows.iter().map(|r| r.constraint_name.clone()).collect()),
+            owned_str_col(vec![CATALOG_NAME.to_owned(); n]),
+            owned_str_col(rows.iter().map(|r| r.schema.clone()).collect()),
+            owned_str_col(rows.iter().map(|r| r.table.clone()).collect()),
+            owned_str_col(rows.iter().map(|r| r.column_name.clone()).collect()),
+            i64_col(rows.iter().map(|r| Some(r.ordinal)).collect()),
+            null_i64_col(n),
+            opt_str_col(vec![None; n]),
+            opt_str_col(vec![None; n]),
+            opt_str_col(vec![None; n]),
+        ],
+    )
+}
+
+struct TableConstraintRow {
+    schema: String,
+    constraint_name: String,
+    table: String,
+    constraint_type: String,
+}
+
+fn table_constraints_table(
+    databases: &[ferrolap_catalog::DatabaseMeta],
+    tables: &[TableMeta],
+) -> Result<Arc<dyn TableProvider>> {
+    let mut rows = Vec::new();
+    for table in tables {
+        let Some(db) = databases.iter().find(|db| db.id == table.db_id) else {
+            continue;
+        };
+        let Some((constraint_name, constraint_type)) = table_constraint_identity(table) else {
+            continue;
+        };
+        rows.push(TableConstraintRow {
+            schema: db.name.clone(),
+            constraint_name: constraint_name.to_owned(),
+            table: table.name.clone(),
+            constraint_type: constraint_type.to_owned(),
+        });
+    }
+    let n = rows.len();
+    mem_table(
+        vec![
+            Field::new("CONSTRAINT_CATALOG", DataType::Utf8, false),
+            Field::new("CONSTRAINT_SCHEMA", DataType::Utf8, false),
+            Field::new("CONSTRAINT_NAME", DataType::Utf8, false),
+            Field::new("TABLE_SCHEMA", DataType::Utf8, false),
+            Field::new("TABLE_NAME", DataType::Utf8, false),
+            Field::new("CONSTRAINT_TYPE", DataType::Utf8, false),
+            Field::new("ENFORCED", DataType::Utf8, false),
+        ],
+        vec![
+            owned_str_col(vec![CATALOG_NAME.to_owned(); n]),
+            owned_str_col(rows.iter().map(|r| r.schema.clone()).collect()),
+            owned_str_col(rows.iter().map(|r| r.constraint_name.clone()).collect()),
+            owned_str_col(rows.iter().map(|r| r.schema.clone()).collect()),
+            owned_str_col(rows.iter().map(|r| r.table.clone()).collect()),
+            owned_str_col(rows.iter().map(|r| r.constraint_type.clone()).collect()),
+            owned_str_col(vec!["YES".to_owned(); n]),
+        ],
+    )
+}
+
+fn referential_constraints_table() -> Result<Arc<dyn TableProvider>> {
+    mem_table(
+        vec![
+            Field::new("CONSTRAINT_CATALOG", DataType::Utf8, false),
+            Field::new("CONSTRAINT_SCHEMA", DataType::Utf8, false),
+            Field::new("CONSTRAINT_NAME", DataType::Utf8, false),
+            Field::new("UNIQUE_CONSTRAINT_CATALOG", DataType::Utf8, true),
+            Field::new("UNIQUE_CONSTRAINT_SCHEMA", DataType::Utf8, true),
+            Field::new("UNIQUE_CONSTRAINT_NAME", DataType::Utf8, true),
+            Field::new("MATCH_OPTION", DataType::Utf8, false),
+            Field::new("UPDATE_RULE", DataType::Utf8, false),
+            Field::new("DELETE_RULE", DataType::Utf8, false),
+            Field::new("TABLE_NAME", DataType::Utf8, false),
+            Field::new("REFERENCED_TABLE_NAME", DataType::Utf8, false),
+        ],
+        vec![
+            owned_str_col(Vec::new()),
+            owned_str_col(Vec::new()),
+            owned_str_col(Vec::new()),
+            opt_str_col(Vec::new()),
+            opt_str_col(Vec::new()),
+            opt_str_col(Vec::new()),
+            owned_str_col(Vec::new()),
+            owned_str_col(Vec::new()),
+            owned_str_col(Vec::new()),
+            owned_str_col(Vec::new()),
+            owned_str_col(Vec::new()),
+        ],
+    )
+}
+
+/// Index name and key columns for PrimaryKeys / UniqueKeys only.
+fn index_key_columns(table: &TableMeta) -> Option<(&'static str, &[ColumnId])> {
+    match table.keys_type {
+        KeysType::PrimaryKeys => Some(("PRIMARY", table.primary_key.as_slice())),
+        KeysType::UniqueKeys => Some(("UNIQUE", table.primary_key.as_slice())),
+        KeysType::DupKeys | KeysType::AggregateKeys => None,
+    }
+}
+
+fn table_constraint_identity(table: &TableMeta) -> Option<(&'static str, &'static str)> {
+    match table.keys_type {
+        KeysType::PrimaryKeys => Some(("PRIMARY", "PRIMARY KEY")),
+        KeysType::UniqueKeys => Some(("UNIQUE", "UNIQUE")),
+        KeysType::DupKeys | KeysType::AggregateKeys => None,
+    }
+}
+
+fn find_column(table: &TableMeta, id: ColumnId) -> Option<&ColumnMeta> {
+    table.columns.iter().find(|column| column.id == id)
+}
+
 /// DATA_TYPE name plus optional length / precision attributes.
 type TypeAttributes = (
     &'static str,
@@ -627,7 +957,13 @@ fn null_i64_col(n: usize) -> ArrayRef {
 
 #[cfg(test)]
 mod tests {
-    use super::{SCHEMA_NAME, canonical_view_name, matches_schema_name, virtual_view_columns};
+    use super::{
+        SCHEMA_NAME, VIRTUAL_VIEW_NAMES, canonical_view_name, matches_schema_name,
+        virtual_view_columns,
+    };
+    use ferrolap_catalog::{ColumnMeta, KeysType, Orientation, TableMeta};
+    use ferrolap_common::{ColumnId, DbId, TableId};
+    use ferrolap_types::LogicalType;
 
     #[test]
     fn schema_name_matches_ascii_case_variants() {
@@ -643,10 +979,73 @@ mod tests {
         assert_eq!(canonical_view_name("TABLES"), Some("tables"));
         assert_eq!(canonical_view_name("Columns"), Some("columns"));
         assert_eq!(canonical_view_name("SCHEMATA"), Some("schemata"));
+        assert_eq!(canonical_view_name("STATISTICS"), Some("statistics"));
+        assert_eq!(
+            canonical_view_name("KEY_COLUMN_USAGE"),
+            Some("key_column_usage")
+        );
+        assert_eq!(
+            canonical_view_name("TABLE_CONSTRAINTS"),
+            Some("table_constraints")
+        );
+        assert_eq!(
+            canonical_view_name("REFERENTIAL_CONSTRAINTS"),
+            Some("referential_constraints")
+        );
         assert_eq!(canonical_view_name("tables"), Some("tables"));
         assert_eq!(canonical_view_name("views"), None);
         assert_eq!(canonical_view_name("VIEWS"), None);
+        assert_eq!(canonical_view_name("ROUTINES"), None);
+        assert_eq!(canonical_view_name("PARAMETERS"), None);
         assert!(virtual_view_columns("TABLES").is_some());
+        assert!(virtual_view_columns("STATISTICS").is_some());
         assert!(virtual_view_columns("VIEWS").is_none());
+        assert_eq!(VIRTUAL_VIEW_NAMES.len(), 7);
+    }
+
+    fn sample_table(keys_type: KeysType, key: Vec<ColumnId>) -> TableMeta {
+        let mut table = TableMeta::duplicate_column(
+            TableId(1),
+            DbId(1),
+            "t",
+            vec![
+                ColumnMeta {
+                    id: ColumnId(1),
+                    name: "id".to_owned(),
+                    logical_type: LogicalType::Int,
+                    nullable: false,
+                    comment: None,
+                },
+                ColumnMeta {
+                    id: ColumnId(2),
+                    name: "label".to_owned(),
+                    logical_type: LogicalType::Varchar { chars: 20 },
+                    nullable: true,
+                    comment: None,
+                },
+            ],
+        );
+        table.keys_type = keys_type;
+        table.orientation = Orientation::Row;
+        table.primary_key = key.clone();
+        table.clustering_key = key;
+        table
+    }
+
+    #[test]
+    fn index_key_columns_only_for_primary_and_unique() {
+        use super::index_key_columns;
+        let primary = sample_table(KeysType::PrimaryKeys, vec![ColumnId(1)]);
+        let (name, cols) = index_key_columns(&primary).unwrap();
+        assert_eq!(name, "PRIMARY");
+        assert_eq!(cols, &[ColumnId(1)]);
+        let unique = sample_table(KeysType::UniqueKeys, vec![ColumnId(1)]);
+        let (name, cols) = index_key_columns(&unique).unwrap();
+        assert_eq!(name, "UNIQUE");
+        assert_eq!(cols, &[ColumnId(1)]);
+        assert!(index_key_columns(&sample_table(KeysType::DupKeys, vec![ColumnId(1)])).is_none());
+        assert!(
+            index_key_columns(&sample_table(KeysType::AggregateKeys, vec![ColumnId(1)])).is_none()
+        );
     }
 }

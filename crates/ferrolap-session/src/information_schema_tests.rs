@@ -326,7 +326,11 @@ async fn information_schema_use_and_unqualified_select() {
         tables,
         vec![
             "columns".to_owned(),
+            "key_column_usage".to_owned(),
+            "referential_constraints".to_owned(),
             "schemata".to_owned(),
+            "statistics".to_owned(),
+            "table_constraints".to_owned(),
             "tables".to_owned()
         ]
     );
@@ -361,7 +365,11 @@ async fn information_schema_unknown_table_and_wrong_case_name() {
         tables,
         vec![
             "columns".to_owned(),
+            "key_column_usage".to_owned(),
+            "referential_constraints".to_owned(),
             "schemata".to_owned(),
+            "statistics".to_owned(),
+            "table_constraints".to_owned(),
             "tables".to_owned()
         ]
     );
@@ -373,7 +381,11 @@ async fn information_schema_unknown_table_and_wrong_case_name() {
         shown,
         vec![
             "columns".to_owned(),
+            "key_column_usage".to_owned(),
+            "referential_constraints".to_owned(),
             "schemata".to_owned(),
+            "statistics".to_owned(),
+            "table_constraints".to_owned(),
             "tables".to_owned()
         ]
     );
@@ -769,7 +781,11 @@ async fn information_schema_accepts_uppercase_qualified_names() {
         shown,
         vec![
             "columns".to_owned(),
+            "key_column_usage".to_owned(),
+            "referential_constraints".to_owned(),
             "schemata".to_owned(),
+            "statistics".to_owned(),
+            "table_constraints".to_owned(),
             "tables".to_owned()
         ]
     );
@@ -885,7 +901,11 @@ async fn connection_initial_db_accepts_information_schema_case_variants() {
             shown,
             vec![
                 "columns".to_owned(),
+                "key_column_usage".to_owned(),
+                "referential_constraints".to_owned(),
                 "schemata".to_owned(),
+                "statistics".to_owned(),
+                "table_constraints".to_owned(),
                 "tables".to_owned()
             ],
             "{name}"
@@ -930,7 +950,11 @@ async fn prepared_select_accepts_information_schema_case_variants() {
         values,
         vec![
             Some("columns".to_owned()),
+            Some("key_column_usage".to_owned()),
+            Some("referential_constraints".to_owned()),
             Some("schemata".to_owned()),
+            Some("statistics".to_owned()),
+            Some("table_constraints".to_owned()),
             Some("tables".to_owned())
         ]
     );

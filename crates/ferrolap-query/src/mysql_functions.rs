@@ -170,6 +170,7 @@ pub(super) fn register(session: &SessionContext, database: Option<&str>, session
     );
     session.register_udf(Locate(Signature::exact(vec![Utf8, Utf8], Volatility::Immutable)).into());
     session.register_udf(MysqlUpper(Signature::user_defined(Volatility::Immutable)).into());
+    session.register_udf(MysqlLower(Signature::user_defined(Volatility::Immutable)).into());
     for (name, value) in [
         ("database", ScalarValue::Utf8(database.map(str::to_owned))),
         (
@@ -402,6 +403,44 @@ impl ScalarUDFImpl for MysqlUpper {
 
     fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
         internal_err!("upper should be simplified before execution")
+    }
+}
+
+/// MySQL LCASE: LOWER alias with Utf8 coercion (Connector/J getVersionColumns).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MysqlLower(Signature);
+
+impl ScalarUDFImpl for MysqlLower {
+    fn name(&self) -> &str {
+        "lcase"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [_] => Ok(vec![Utf8]),
+            _ => plan_err!("lcase expects 1 argument"),
+        }
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(Utf8)
+    }
+
+    fn simplify(&self, args: Vec<Expr>, _: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        let [arg] = args
+            .try_into()
+            .map_err(|_| datafusion::common::plan_datafusion_err!("lcase expects 1 argument"))?;
+        Ok(ExprSimplifyResult::Simplified(
+            datafusion::functions::string::lower().call(vec![try_cast(arg, Utf8)]),
+        ))
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("lcase should be simplified before execution")
     }
 }
 

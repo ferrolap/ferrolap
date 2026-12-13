@@ -136,10 +136,21 @@ async fn information_schema_virtual_views_have_source_table_type_view() {
         "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_SCHEMA = 'information_schema'",
     )
     .await;
-    assert_eq!(direct.num_rows(), 3);
+    assert_eq!(direct.num_rows(), 7);
     let mut names = str_column(&direct, "TABLE_NAME");
     names.sort();
-    assert_eq!(names, ["columns", "schemata", "tables"]);
+    assert_eq!(
+        names,
+        [
+            "columns",
+            "key_column_usage",
+            "referential_constraints",
+            "schemata",
+            "statistics",
+            "table_constraints",
+            "tables",
+        ]
+    );
     for (i, schema) in str_column(&direct, "TABLE_SCHEMA").iter().enumerate() {
         assert_eq!(schema, "information_schema");
         assert_eq!(str_value(&direct, "TABLE_TYPE", i), "VIEW");
@@ -150,10 +161,21 @@ async fn information_schema_virtual_views_have_source_table_type_view() {
         "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_TYPE = 'VIEW'",
     )
     .await;
-    assert_eq!(views.num_rows(), 3);
+    assert_eq!(views.num_rows(), 7);
     let mut view_names = str_column(&views, "TABLE_NAME");
     view_names.sort();
-    assert_eq!(view_names, ["columns", "schemata", "tables"]);
+    assert_eq!(
+        view_names,
+        [
+            "columns",
+            "key_column_usage",
+            "referential_constraints",
+            "schemata",
+            "statistics",
+            "table_constraints",
+            "tables",
+        ]
+    );
     for schema in str_column(&views, "TABLE_SCHEMA") {
         assert_eq!(schema, "information_schema");
     }
