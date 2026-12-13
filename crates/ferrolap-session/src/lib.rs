@@ -2310,6 +2310,8 @@ mod float_cmp_tests;
 #[cfg(test)]
 mod information_schema_tests;
 #[cfg(test)]
+mod jdbc_metadata_planning_tests;
+#[cfg(test)]
 mod mysql_function_tests;
 #[cfg(test)]
 mod s4_gc_phase_tests;

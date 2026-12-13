@@ -281,6 +281,7 @@ async fn register_views(
             let view = &views[&key];
             let mut query = parse_view_query(&view.query)?;
             mysql_functions::rewrite_intervals(&mut query)?;
+            mysql_functions::rewrite_collate(&mut query)?;
             let pending_dep = identifiers::resolve_view_tables(&mut query, &key.0)?
                 .into_iter()
                 .any(|name| {

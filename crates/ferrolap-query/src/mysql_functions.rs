@@ -1,4 +1,6 @@
-use datafusion::arrow::datatypes::DataType::{self, Boolean, Float64, Int64, Null, Utf8};
+use std::ops::ControlFlow;
+
+use datafusion::arrow::datatypes::DataType::{self, Boolean, Float64, Int32, Int64, Null, Utf8};
 use datafusion::common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion::functions::{core, datetime, regex};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -7,10 +9,141 @@ use datafusion::logical_expr::{
     when,
 };
 use datafusion::prelude::SessionContext;
+use ferrolap_common::Error;
+use sqlparser::ast::{
+    BinaryOperator, Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, VisitMut, VisitorMut,
+};
 
 mod temporal;
-pub(super) fn rewrite_intervals(query: &mut sqlparser::ast::Query) -> ferrolap_common::Result<()> {
+pub(super) fn rewrite_intervals(query: &mut Query) -> ferrolap_common::Result<()> {
     temporal::rewrite_intervals(query)
+}
+
+/// Accept expression-level COLLATE utf8mb4_general_ci used by Connector/J 9.7.0.
+///
+/// Comparisons under that collation are ASCII case-insensitive. Other collation
+/// names stay unsupported. Predicates without COLLATE are unchanged.
+pub(super) fn rewrite_collate(query: &mut Query) -> ferrolap_common::Result<()> {
+    struct CollateRewrite;
+    impl VisitorMut for CollateRewrite {
+        type Break = Error;
+
+        // Rewrite comparisons before children strip Collate nodes.
+        fn pre_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<Error> {
+            match rewrite_collate_comparison(expr) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => ControlFlow::Break(error),
+            }
+        }
+
+        fn post_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<Error> {
+            if let SqlExpr::Collate {
+                expr: inner,
+                collation,
+            } = expr
+            {
+                if let Err(error) = ensure_general_ci(collation) {
+                    return ControlFlow::Break(error);
+                }
+                *expr = *inner.clone();
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    match query.visit(&mut CollateRewrite) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
+}
+
+fn rewrite_collate_comparison(expr: &mut SqlExpr) -> ferrolap_common::Result<()> {
+    match expr {
+        SqlExpr::BinaryOp { left, op, right } => {
+            let left_ci = take_general_ci(left)?;
+            let right_ci = take_general_ci(right)?;
+            if left_ci || right_ci {
+                match op {
+                    BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq => {
+                        *left = Box::new(upper_call(*left.clone()));
+                        *right = Box::new(upper_call(*right.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        SqlExpr::Like {
+            negated,
+            any,
+            expr: target,
+            pattern,
+            escape_char,
+        } => {
+            if take_general_ci(target)? {
+                *expr = SqlExpr::ILike {
+                    negated: *negated,
+                    any: *any,
+                    expr: target.clone(),
+                    pattern: pattern.clone(),
+                    escape_char: escape_char.clone(),
+                };
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn take_general_ci(expr: &mut SqlExpr) -> ferrolap_common::Result<bool> {
+    if let SqlExpr::Collate {
+        expr: inner,
+        collation,
+    } = expr
+    {
+        ensure_general_ci(collation)?;
+        *expr = *inner.clone();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn ensure_general_ci(collation: &ObjectName) -> ferrolap_common::Result<()> {
+    let name = collation
+        .0
+        .iter()
+        .filter_map(ObjectNamePart::as_ident)
+        .map(|part| part.value.as_str())
+        .collect::<Vec<_>>()
+        .join(".");
+    if name.eq_ignore_ascii_case("utf8mb4_general_ci") {
+        Ok(())
+    } else {
+        Err(Error::unsupported(format!(
+            "COLLATE {name} is not supported"
+        )))
+    }
+}
+
+fn upper_call(expr: SqlExpr) -> SqlExpr {
+    SqlExpr::Function(Function {
+        name: ObjectName::from(vec![Ident::new("upper")]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))],
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    })
 }
 
 pub(super) fn register(session: &SessionContext, database: Option<&str>, session_id: u64) {
@@ -35,6 +168,8 @@ pub(super) fn register(session: &SessionContext, database: Option<&str>, session
         ))
         .into(),
     );
+    session.register_udf(Locate(Signature::exact(vec![Utf8, Utf8], Volatility::Immutable)).into());
+    session.register_udf(MysqlUpper(Signature::user_defined(Volatility::Immutable)).into());
     for (name, value) in [
         ("database", ScalarValue::Utf8(database.map(str::to_owned))),
         (
@@ -229,6 +364,122 @@ impl ScalarUDFImpl for SubstringIndex {
             };
             Ok(ScalarValue::from(result))
         })
+    }
+}
+
+/// MySQL UPPER: coerce non-strings to Utf8 before uppercasing (Connector/J getColumns).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MysqlUpper(Signature);
+
+impl ScalarUDFImpl for MysqlUpper {
+    fn name(&self) -> &str {
+        "upper"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [_] => Ok(vec![Utf8]),
+            _ => plan_err!("upper expects 1 argument"),
+        }
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(Utf8)
+    }
+
+    fn simplify(&self, args: Vec<Expr>, _: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        let [arg] = args
+            .try_into()
+            .map_err(|_| datafusion::common::plan_datafusion_err!("upper expects 1 argument"))?;
+        Ok(ExprSimplifyResult::Simplified(
+            datafusion::functions::string::upper().call(vec![try_cast(arg, Utf8)]),
+        ))
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("upper should be simplified before execution")
+    }
+}
+
+/// MySQL two-argument LOCATE(substr, str): substring first, then haystack.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Locate(Signature);
+
+impl ScalarUDFImpl for Locate {
+    fn name(&self) -> &str {
+        "locate"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(Int32)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let evaluate = |values: &[ScalarValue]| -> Result<ScalarValue> {
+            let [substr, haystack] = values else {
+                return exec_err!("locate expects two string arguments");
+            };
+            let (Some(substr), Some(haystack)) = (utf8_value(substr)?, utf8_value(haystack)?)
+            else {
+                return Ok(ScalarValue::Int32(None));
+            };
+            if substr.is_empty() {
+                return Ok(ScalarValue::Int32(Some(1)));
+            }
+            let position = match haystack.find(substr) {
+                Some(byte_index) => {
+                    i32::try_from(haystack[..byte_index].chars().count() + 1).unwrap_or(i32::MAX)
+                }
+                None => 0,
+            };
+            Ok(ScalarValue::Int32(Some(position)))
+        };
+        if let Some(values) = args
+            .args
+            .iter()
+            .map(|arg| match arg {
+                ColumnarValue::Scalar(value) => Some(value.clone()),
+                ColumnarValue::Array(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        {
+            return Ok(ColumnarValue::Scalar(evaluate(&values)?));
+        }
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        if args.number_rows == 0 {
+            return Ok(ColumnarValue::Array(
+                datafusion::arrow::array::new_empty_array(args.return_type()),
+            ));
+        }
+        let mut row = Vec::with_capacity(arrays.len());
+        let values = (0..args.number_rows).map(|index| {
+            row.clear();
+            for array in &arrays {
+                row.push(ScalarValue::try_from_array(array, index)?);
+            }
+            evaluate(&row)
+        });
+        Ok(ColumnarValue::Array(ScalarValue::iter_to_array(
+            values.collect::<Result<Vec<_>>>()?,
+        )?))
+    }
+}
+
+fn utf8_value(value: &ScalarValue) -> Result<Option<&str>> {
+    match value {
+        ScalarValue::Utf8(value) | ScalarValue::LargeUtf8(value) | ScalarValue::Utf8View(value) => {
+            Ok(value.as_deref())
+        }
+        ScalarValue::Null => Ok(None),
+        other => exec_err!("locate expects strings, got {other}"),
     }
 }
 

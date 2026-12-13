@@ -330,12 +330,34 @@ impl Binder<'_> {
         // GROUP BY 变体 https://github.com/apache/datafusion/issues/27814）。
         // 修复在 v57。这里在别名确实遮蔽输入列时，把排序提到只含输出列的外层查询。
         // 判定本身不能失败：JOIN 两侧同名时未限定查找会有歧义，那只说明存在同名输入列。
-        if let Some(order) = &query.order_by
+        //
+        // 没有 GROUP BY、也没有聚合时，HAVING 作为投影之后的行过滤（M7 JDBC
+        // DatabaseMetaData）。外提到只含输出列的查询后，同名 SELECT 别名按别名
+        // 表达式求值，不再绑到源列，也不再要求出现在 GROUP BY 中。
+        let lift_having = if let SetExpr::Select(select) = query.body.as_ref() {
+            should_lift_having_as_filter(select, &scope, &output)
+        } else {
+            false
+        };
+        if !lift_having
+            && let SetExpr::Select(select) = query.body.as_mut()
+            && should_merge_having_to_where(select)
+        {
+            merge_having_into_where(select);
+        }
+        let lift_order = if let Some(order) = &query.order_by
             && let OrderByKind::Expressions(expressions) = &order.kind
             && let SetExpr::Select(select) = query.body.as_ref()
-            && should_lift_shadowed_order(select, &scope, &output, expressions)
         {
-            lift_shadowed_order(query, &output);
+            should_lift_shadowed_order(select, &scope, &output, expressions)
+        } else {
+            false
+        };
+        if lift_having || lift_order {
+            if lift_having {
+                rewrite_order_by_to_select_outputs(query, &output);
+            }
+            lift_shadowed_order(query, &output, lift_having);
         }
         Ok(output)
     }
@@ -920,6 +942,241 @@ fn flow_result(flow: ControlFlow<Error>) -> Result<()> {
 
 const ORDER_OUTPUT_ALIAS: &str = "__ferrolap_order_out";
 
+/// 没有 GROUP BY、也没有聚合，且 HAVING 引用了同名遮蔽别名时，外提到投影后过滤。
+fn should_lift_having_as_filter(select: &Select, scope: &Scope, output: &[Ident]) -> bool {
+    if !having_without_group_or_aggregates(select) {
+        return false;
+    }
+    having_references_shadowed_alias(select, scope, output)
+}
+
+/// 没有同名遮蔽别名时，把无 GROUP BY 的 HAVING 并进 WHERE，仍按源列过滤。
+fn should_merge_having_to_where(select: &Select) -> bool {
+    having_without_group_or_aggregates(select)
+}
+
+fn having_without_group_or_aggregates(select: &Select) -> bool {
+    if select.having.is_none() {
+        return false;
+    }
+    match &select.group_by {
+        sqlparser::ast::GroupByExpr::Expressions(exprs, _) if exprs.is_empty() => {}
+        _ => return false,
+    }
+    !select_has_aggregates(select)
+}
+
+fn shadowed_output_flags(select: &Select, scope: &Scope, output: &[Ident]) -> Option<Vec<bool>> {
+    if output.len() != select.projection.len() || !output_names_unique(output) {
+        return None;
+    }
+    let mut shadow = vec![false; output.len()];
+    for (index, item) in select.projection.iter().enumerate() {
+        match item {
+            SelectItem::UnnamedExpr(_) => {}
+            SelectItem::ExprWithAlias { expr, alias } => {
+                if input_name_is_visible(scope, alias) && !expr_is_column(expr, alias) {
+                    shadow[index] = true;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(shadow)
+}
+
+fn having_references_shadowed_alias(select: &Select, scope: &Scope, output: &[Ident]) -> bool {
+    let Some(having) = &select.having else {
+        return false;
+    };
+    let Some(shadow) = shadowed_output_flags(select, scope, output) else {
+        return false;
+    };
+    if !shadow.iter().any(|flag| *flag) {
+        return false;
+    }
+    expr_hits_shadowed_output(having, output, &shadow)
+}
+
+fn expr_hits_shadowed_output(expr: &Expr, output: &[Ident], shadow: &[bool]) -> bool {
+    match expr {
+        Expr::Identifier(name) => output
+            .iter()
+            .zip(shadow)
+            .any(|(column, shadowed)| *shadowed && matches(name, column)),
+        Expr::InList { expr, list, .. } => {
+            expr_hits_shadowed_output(expr, output, shadow)
+                || list
+                    .iter()
+                    .any(|item| expr_hits_shadowed_output(item, output, shadow))
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr) => expr_hits_shadowed_output(expr, output, shadow),
+        Expr::BinaryOp { left, right, .. } => {
+            expr_hits_shadowed_output(left, output, shadow)
+                || expr_hits_shadowed_output(right, output, shadow)
+        }
+        Expr::Cast { expr, .. } => expr_hits_shadowed_output(expr, output, shadow),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|expr| expr_hits_shadowed_output(expr, output, shadow))
+                || conditions.iter().any(|condition| {
+                    expr_hits_shadowed_output(&condition.condition, output, shadow)
+                        || expr_hits_shadowed_output(&condition.result, output, shadow)
+                })
+                || else_result
+                    .as_ref()
+                    .is_some_and(|expr| expr_hits_shadowed_output(expr, output, shadow))
+        }
+        Expr::Function(function) => match &function.args {
+            FunctionArguments::List(list) => list.args.iter().any(|arg| {
+                let expr = match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+                    FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(expr),
+                        ..
+                    } => Some(expr),
+                    _ => None,
+                };
+                expr.is_some_and(|expr| expr_hits_shadowed_output(expr, output, shadow))
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn merge_having_into_where(select: &mut Select) {
+    let Some(having) = select.having.take() else {
+        return;
+    };
+    select.selection = Some(match select.selection.take() {
+        Some(where_expr) => binary(where_expr, BinaryOperator::And, having),
+        None => having,
+    });
+}
+
+fn select_has_aggregates(select: &Select) -> bool {
+    struct Aggregates(bool);
+    impl Visitor for Aggregates {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Expr::Function(function) = expr
+                && function.over.is_none()
+                && is_aggregate_function(function)
+            {
+                self.0 = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut visitor = Aggregates(false);
+    for item in &select.projection {
+        let _ = item.visit(&mut visitor);
+        if visitor.0 {
+            return true;
+        }
+    }
+    if let Some(having) = &select.having {
+        let _ = having.visit(&mut visitor);
+    }
+    visitor.0
+}
+
+fn is_aggregate_function(function: &Function) -> bool {
+    let Some(name) = function.name.0.last().and_then(ObjectNamePart::as_ident) else {
+        return false;
+    };
+    [
+        "avg",
+        "bit_and",
+        "bit_or",
+        "bit_xor",
+        "count",
+        "group_concat",
+        "json_arrayagg",
+        "json_objectagg",
+        "max",
+        "min",
+        "std",
+        "stddev",
+        "stddev_pop",
+        "stddev_samp",
+        "sum",
+        "var_pop",
+        "var_samp",
+        "variance",
+    ]
+    .iter()
+    .any(|agg| name.value.eq_ignore_ascii_case(agg))
+}
+
+/// JDBC getTables 的 ORDER BY TABLE_SCHEMA 在源列被别名为 TABLE_CAT 时，
+/// 外提后外层只有输出名。把能对应到投影表达式的排序键改成输出别名。
+fn rewrite_order_by_to_select_outputs(query: &mut Query, output: &[Ident]) {
+    let Some(order) = query.order_by.as_mut() else {
+        return;
+    };
+    let OrderByKind::Expressions(expressions) = &mut order.kind else {
+        return;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return;
+    };
+    if output.len() != select.projection.len() {
+        return;
+    }
+    for item in expressions.iter_mut() {
+        rewrite_order_expr_to_output(&mut item.expr, select, output);
+    }
+}
+
+fn rewrite_order_expr_to_output(expr: &mut Expr, select: &Select, output: &[Ident]) {
+    match expr {
+        Expr::Identifier(name) => {
+            if output.iter().any(|column| matches(name, column)) {
+                return;
+            }
+            for (index, item) in select.projection.iter().enumerate() {
+                let source = match item {
+                    SelectItem::UnnamedExpr(expr) => column_ident(expr),
+                    SelectItem::ExprWithAlias { expr, .. } => column_ident(expr),
+                    _ => None,
+                };
+                if source.is_some_and(|column| matches(name, column)) {
+                    *name = output[index].clone();
+                    return;
+                }
+            }
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => rewrite_order_expr_to_output(expr, select, output),
+        Expr::BinaryOp { left, right, .. } => {
+            rewrite_order_expr_to_output(left, select, output);
+            rewrite_order_expr_to_output(right, select, output);
+        }
+        Expr::Cast { expr, .. } => rewrite_order_expr_to_output(expr, select, output),
+        _ => {}
+    }
+}
+
 /// 选择列表里有别名复用了输入列名，且 `ORDER BY` 只引用输出列时，把排序抬到外层。
 ///
 /// 不返回错误。未限定名在 `JOIN` 两侧各有一列时，`Scope::column` 会报歧义；
@@ -1033,19 +1290,24 @@ fn order_expr_hits_shadow(expr: &Expr, output: &[Ident], shadow: &[bool]) -> boo
     }
 }
 
-fn lift_shadowed_order(query: &mut Query, output: &[Ident]) {
+fn lift_shadowed_order(query: &mut Query, output: &[Ident], move_having: bool) {
     use sqlparser::ast::{
         GroupByExpr, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
     };
 
-    let SetExpr::Select(select) = query.body.as_ref() else {
+    let SetExpr::Select(select) = query.body.as_mut() else {
         return;
+    };
+    let having = if move_having {
+        select.having.take()
+    } else {
+        None
     };
     let mut wrapper = select.as_ref().clone();
     let alias = Ident::new(ORDER_OUTPUT_ALIAS);
     let inner = Query {
         with: query.with.take(),
-        body: query.body.clone(),
+        body: Box::new(SetExpr::Select(Box::new(select.as_ref().clone()))),
         order_by: None,
         limit_clause: None,
         fetch: None,
@@ -1087,7 +1349,8 @@ fn lift_shadowed_order(query: &mut Query, output: &[Ident]) {
     }];
     wrapper.lateral_views.clear();
     wrapper.prewhere = None;
-    wrapper.selection = None;
+    // 无 GROUP BY 的 HAVING 落到投影之后的 WHERE，按输出别名过滤。
+    wrapper.selection = having;
     wrapper.connect_by.clear();
     wrapper.group_by = GroupByExpr::Expressions(Vec::new(), Vec::new());
     wrapper.cluster_by.clear();

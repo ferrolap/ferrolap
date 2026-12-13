@@ -368,6 +368,7 @@ impl DataFusionExecutor {
         mysql_functions::register(&session, database, variables.session_id);
         session.register_variable(VarType::System, Arc::new(variables));
         mysql_functions::rewrite_intervals(query)?;
+        mysql_functions::rewrite_collate(query)?;
         self.bind_storage_root(&source)?;
         // Boxed: binding may plan views, which keeps the caller's future small.
         let (mut schemas, snapshots) = Box::pin(catalog::bind_tables(
