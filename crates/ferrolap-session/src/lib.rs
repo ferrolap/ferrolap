@@ -1894,6 +1894,7 @@ impl EmbeddedSession<'_> {
             })
             .await?;
         let param_count = plan.param_count();
+        let columns = plan.result_schema();
         let mut cache = self.state.prepared.lock().unwrap();
         if cache.next_id == 0 {
             return Err(Error::internal("prepared statement id space exhausted"));
@@ -1905,6 +1906,7 @@ impl EmbeddedSession<'_> {
         Ok(PreparedInfo {
             id: StmtId(id),
             param_count,
+            columns,
         })
     }
 

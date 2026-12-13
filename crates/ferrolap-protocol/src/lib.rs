@@ -116,6 +116,13 @@ pub struct PreparedInfo {
     pub id: StmtId,
     /// Number of parameter slots in the statement.
     pub param_count: u16,
+    /// Arrow schema of the statement's result columns.
+    ///
+    /// Empty when the statement has no result set. For SELECT, this is taken
+    /// from the bound logical plan so PREPARE column metadata can match the
+    /// EXECUTE result schema (column count and types for non-placeholder
+    /// expressions).
+    pub columns: SchemaRef,
 }
 
 /// Scalar value bound to a prepared statement parameter.

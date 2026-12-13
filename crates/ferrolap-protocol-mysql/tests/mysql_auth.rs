@@ -515,11 +515,27 @@ async fn 驱动预处理可准备并执行() {
         .await
         .unwrap();
     let stmt = conn.prep("SELECT 1 AS one").await.unwrap();
+    assert_eq!(stmt.columns().len(), 1);
+    assert_eq!(stmt.columns()[0].name_str(), "one");
+    assert_eq!(
+        stmt.columns()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_LONGLONG
+    );
+    assert_eq!(stmt.num_params(), 0);
     let rows: Vec<mysql_async::Row> = conn.exec(&stmt, ()).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<i64, _>(0).unwrap(), 1);
 
     let stmt = conn.prep("SELECT ? AS v").await.unwrap();
+    assert_eq!(stmt.columns().len(), 1);
+    assert_eq!(stmt.columns()[0].name_str(), "v");
+    assert_eq!(stmt.num_params(), 1);
+    assert_eq!(stmt.params().len(), 1);
+    // 参数列仍是 VAR_STRING 占位。
+    assert_eq!(
+        stmt.params()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING
+    );
     let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (7i64,)).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<i64, _>(0).unwrap(), 7);
@@ -529,6 +545,72 @@ async fn 驱动预处理可准备并执行() {
     assert_eq!(ping[0].get::<i64, _>(0).unwrap(), 2);
 
     let _ = conn.close(stmt).await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn 预处理结果列与执行结果列一致() {
+    let engine = Arc::new(Engine::open());
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE Shop.t (k INT, v VARCHAR(8)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute_sql("INSERT INTO Shop.t VALUES (1, 'a'), (2, 'b')")
+        .await
+        .unwrap();
+
+    let server = start(&engine).await;
+    let mut conn =
+        mysql_async::Conn::new(opts(&server, "root", "").db_name(Some("Shop".to_owned())))
+            .await
+            .unwrap();
+
+    // 无参数 SELECT：PREPARE 应带回结果列定义。
+    let stmt = conn.prep("SELECT k, v FROM t ORDER BY k").await.unwrap();
+    assert_eq!(stmt.num_params(), 0);
+    assert_eq!(stmt.columns().len(), 2);
+    assert_eq!(stmt.columns()[0].name_str(), "k");
+    assert_eq!(
+        stmt.columns()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_LONG
+    );
+    assert_eq!(stmt.columns()[1].name_str(), "v");
+    assert_eq!(
+        stmt.columns()[1].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING
+    );
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, ()).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<i32, _>(0).unwrap(), 1);
+    assert_eq!(rows[0].get::<String, _>(1).unwrap(), "a");
+    assert_eq!(rows[1].get::<i32, _>(0).unwrap(), 2);
+    assert_eq!(rows[1].get::<String, _>(1).unwrap(), "b");
+
+    // 有参数 SELECT：结果列仍在 PREPARE 响应中；参数列保持 VAR_STRING 占位。
+    let stmt = conn
+        .prep("SELECT v FROM t WHERE k = ? ORDER BY k")
+        .await
+        .unwrap();
+    assert_eq!(stmt.num_params(), 1);
+    assert_eq!(stmt.params().len(), 1);
+    assert_eq!(
+        stmt.params()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING
+    );
+    assert_eq!(stmt.columns().len(), 1);
+    assert_eq!(stmt.columns()[0].name_str(), "v");
+    assert_eq!(
+        stmt.columns()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING
+    );
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (2i64,)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<String, _>(0).unwrap(), "b");
+
     server.shutdown().await.unwrap();
 }
 

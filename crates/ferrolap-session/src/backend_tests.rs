@@ -544,11 +544,18 @@ async fn prepare_returns_param_count_and_reuses_cache() {
         .await
         .unwrap();
     assert_eq!(first.param_count, 1);
+    assert_eq!(first.columns.fields().len(), 1);
+    assert_eq!(first.columns.field(0).name(), "v");
+    assert_eq!(
+        first.columns.field(0).data_type(),
+        &arrow::datatypes::DataType::Utf8
+    );
     let second = engine
         .prepare(&session, "SELECT v FROM t WHERE k = ? AND v = ?")
         .await
         .unwrap();
     assert_eq!(second.param_count, 2);
+    assert_eq!(second.columns.fields().len(), 1);
     assert_ne!(first.id, second.id);
 
     let again = engine

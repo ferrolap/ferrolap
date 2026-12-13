@@ -721,11 +721,16 @@ where
     match output {
         Ok(prepared) => {
             let params = placeholder_param_columns(prepared.param_count);
-            // PreparedInfo has no result-column metadata yet; send an empty
-            // column list so clients can still EXECUTE. Real columns arrive on
-            // the execute resultset. Gap: prepare-time result / typed param
-            // descriptors.
-            info.reply(prepared.id.0, &params, &[]).await?;
+            let columns = match opensrv_columns(prepared.columns.as_ref(), "") {
+                Ok(columns) => columns,
+                Err(error) => {
+                    account.settle_error(&error);
+                    return info
+                        .error(writer_error_kind(&error), wire_message(&error))
+                        .await;
+                }
+            };
+            info.reply(prepared.id.0, &params, &columns).await?;
             account.settle(QueryStatus::Ok);
             Ok(())
         }

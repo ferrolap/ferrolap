@@ -55,6 +55,17 @@ impl PreparedPlan {
     pub fn param_count(&self) -> u16 {
         self.param_count
     }
+
+    /// Result schema of the bound plan, with logical-type metadata attached.
+    ///
+    /// Uses the same `declared_columns` / `result_schema_with_logical_types`
+    /// path as execute, but reads types from the logical plan rather than the
+    /// physical stream. Placeholder expressions may still widen after bind.
+    pub fn result_schema(&self) -> SchemaRef {
+        let schema = Arc::clone(self.plan.schema().inner());
+        let declared = result_types::declared_columns(&self.plan);
+        result_schema_with_logical_types(&schema, &declared)
+    }
 }
 
 impl DataFusionExecutor {
