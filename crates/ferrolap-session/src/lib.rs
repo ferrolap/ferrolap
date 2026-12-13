@@ -1703,16 +1703,15 @@ impl EmbeddedSession<'_> {
                     name,
                     if_not_exists,
                 } = &ddl
+                    && matches_schema_name(name)
                 {
-                    if matches_schema_name(name) {
-                        if *if_not_exists {
-                            return Ok(command_complete());
-                        }
-                        return Err(Error::already_exists(
-                            AlreadyExistsTarget::Database,
-                            format!("database '{name}' already exists"),
-                        ));
+                    if *if_not_exists {
+                        return Ok(command_complete());
                     }
+                    return Err(Error::already_exists(
+                        AlreadyExistsTarget::Database,
+                        format!("database '{name}' already exists"),
+                    ));
                 }
                 if let ferrolap_catalog::Ddl::DropDatabase { name, if_exists, .. } = &ddl {
                     // Prefer the virtual schema. Drop an exact-name user database if one
