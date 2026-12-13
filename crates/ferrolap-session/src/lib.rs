@@ -35,8 +35,8 @@ use ferrolap_protocol::{
 /// 列存扫描入口（存储设计 §9.4），由组装方填入 [`EngineStorage::parquet_scan`]。
 pub use ferrolap_query::{BuildParquetExec, ParquetScan};
 use ferrolap_query::{
-    DataFusionExecutor, PreparedParam, PreparedPlan, QueryCatalog, QueryContext, QueryExecutor,
-    SystemVariables, ViewValidation,
+    DataFusionExecutor, INFORMATION_SCHEMA_NAME, PreparedParam, PreparedPlan, QueryCatalog,
+    QueryContext, QueryExecutor, SystemVariables, ViewValidation, show_table_names,
 };
 use ferrolap_sql::{ParsedStatement, parse_statements};
 use ferrolap_storage_api::{
@@ -1478,7 +1478,9 @@ impl Engine {
     }
 
     async fn select_session_database(&self, state: &SessionState, name: &str) -> Result<()> {
-        self.database(name).await?;
+        if name != INFORMATION_SCHEMA_NAME {
+            self.database(name).await?;
+        }
         *state.database.lock().unwrap() = Some(name.to_owned());
         Ok(())
     }
@@ -1716,16 +1718,18 @@ impl EmbeddedSession<'_> {
                     terse: false,
                     history: false,
                     show_options,
-                } if plain_show(&show_options) => names(
-                    "Database",
-                    engine
+                } if plain_show(&show_options) => {
+                    let mut names_list: Vec<String> = engine
                         .catalog
                         .list_databases()
                         .await?
                         .into_iter()
                         .map(|db| db.name)
-                        .collect(),
-                ),
+                        .collect();
+                    names_list.push(INFORMATION_SCHEMA_NAME.to_owned());
+                    names_list.sort();
+                    names("Database", names_list)
+                }
                 Statement::ShowTables {
                     terse: false,
                     history: false,
@@ -1737,17 +1741,24 @@ impl EmbeddedSession<'_> {
                     let current = current.ok_or_else(|| {
                         Error::new(ErrorKind::DatabaseNotFound, "no database selected")
                     })?;
-                    let db = engine.database(&current).await?;
-                    names(
-                        &format!("Tables_in_{}", db.name),
-                        engine
-                            .catalog
-                            .list_tables(db.id)
-                            .await?
-                            .into_iter()
-                            .map(|table| table.name)
-                            .collect(),
-                    )
+                    if current == INFORMATION_SCHEMA_NAME {
+                        names(
+                            &format!("Tables_in_{INFORMATION_SCHEMA_NAME}"),
+                            show_table_names(),
+                        )
+                    } else {
+                        let db = engine.database(&current).await?;
+                        names(
+                            &format!("Tables_in_{}", db.name),
+                            engine
+                                .catalog
+                                .list_tables(db.id)
+                                .await?
+                                .into_iter()
+                                .map(|table| table.name)
+                                .collect(),
+                        )
+                    }
                 }
                 Statement::ExplainTable {
                     describe_alias: DescribeAlias::Desc | DescribeAlias::Describe,
@@ -2223,6 +2234,8 @@ mod df55_correctness;
 mod files_tests;
 #[cfg(test)]
 mod float_cmp_tests;
+#[cfg(test)]
+mod information_schema_tests;
 #[cfg(test)]
 mod mysql_function_tests;
 #[cfg(test)]

@@ -32,6 +32,7 @@ use futures::TryStreamExt;
 use sqlparser::ast::{ObjectName, Query, Statement};
 
 use super::float_cmp;
+use super::information_schema;
 use super::pushdown::ScanColumns;
 use super::scan_exec::StorageScanExec;
 use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error};
@@ -50,6 +51,7 @@ pub(super) async fn bind_tables(
 
     let mut tables = BTreeMap::new();
     let mut views = BTreeMap::new();
+    let mut information_schema_tables = BTreeSet::new();
     let mut stack: Vec<(ObjectName, Vec<(String, String)>)> = references
         .into_iter()
         .map(|name| (name, Vec::new()))
@@ -61,6 +63,10 @@ pub(super) async fn bind_tables(
             return Err(view_cycle(&table_name));
         }
         if tables.contains_key(&key) || views.contains_key(&key) {
+            continue;
+        }
+        if db_name == information_schema::SCHEMA_NAME {
+            information_schema_tables.insert(table_name);
             continue;
         }
         let db = source
@@ -146,6 +152,13 @@ pub(super) async fn bind_tables(
     }
 
     register_views(session, &catalog, &mut schemas, views).await?;
+    information_schema::register(
+        &catalog,
+        source.catalog,
+        &information_schema_tables,
+        &mut schemas,
+    )
+    .await?;
     Ok((schemas, snapshots))
 }
 

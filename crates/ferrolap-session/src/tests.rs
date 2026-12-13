@@ -1446,7 +1446,7 @@ async fn insert_publish_keeps_success_when_killed_after_batch_applies() {
     assert_eq!(table_count(&session).await, 1);
 }
 
-fn text_at(result: &RecordBatch, column: usize, row: usize) -> Option<&str> {
+pub(super) fn text_at(result: &RecordBatch, column: usize, row: usize) -> Option<&str> {
     let values = result
         .column(column)
         .as_any()
