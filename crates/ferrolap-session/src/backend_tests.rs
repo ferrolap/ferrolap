@@ -711,3 +711,34 @@ async fn prepared_cache_is_session_local() {
     engine.close_session(session_a).await;
     engine.close_session(session_b).await;
 }
+
+#[tokio::test]
+async fn close_prepared_removes_cached_statement() {
+    let engine = Engine::open();
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    let session = engine
+        .open_session(root(), options(Some("Shop")))
+        .await
+        .unwrap();
+    engine
+        .execute(
+            &session,
+            "CREATE TABLE t (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    let prepared = engine
+        .prepare(&session, "SELECT k FROM t WHERE k = ?")
+        .await
+        .unwrap();
+    engine.close_prepared(&session, prepared.id).await.unwrap();
+    let missing = match engine
+        .execute_prepared(&session, prepared.id, vec![ScalarParam::Int64(1)])
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("expected unknown id after close_prepared"),
+    };
+    assert_eq!(missing.kind(), &ErrorKind::InvalidArgument);
+    engine.close_session(session).await;
+}

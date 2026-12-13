@@ -1,12 +1,12 @@
-//! Text result-set encoding.
+//! Result-set encoding for MySQL text and binary row protocols.
 //!
 //! Design: `docs/design/phase1-standalone-mvp.md` §6.4 and §6.5.
 //! These functions turn Arrow query-result schemas and batches into MySQL
-//! column metadata and text-protocol row values, one [`RecordBatch`] at a time,
-//! so a frontend never materialises a whole result set. They do not perform
-//! I/O. The §6.5 limits on table column types (for example no unsigned
-//! integer columns) still apply; unsigned integers here come from built-in
-//! functions such as `connection_id()` and from `SHOW PROCESSLIST`.
+//! column metadata and row values, one [`RecordBatch`] at a time, so a
+//! frontend never materialises a whole result set. They do not perform I/O.
+//! The §6.5 limits on table column types (for example no unsigned integer
+//! columns) still apply; unsigned integers here come from built-in functions
+//! such as `connection_id()` and from `SHOW PROCESSLIST`.
 
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::datatypes::{
@@ -427,6 +427,10 @@ fn format_datetime(micros: i64) -> String {
 }
 
 /// Howard Hinnant's `civil_from_days`.
+pub(crate) fn civil_ymd(days: i64) -> (i64, u32, u32) {
+    civil_from_days(days)
+}
+
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -438,6 +442,169 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = yoe + era * 400 + i64::from(month <= 2);
     (year, month, day)
+}
+
+/// One cell ready for `RowWriter::write_col` under either text or binary protocol.
+///
+/// Numeric and temporal variants carry native values so binary `COM_STMT_EXECUTE`
+/// results encode correctly. String / binary / decimal cells stay as bytes that
+/// both protocols accept for those column types.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MysqlCell {
+    /// SQL NULL.
+    Null,
+    /// Boolean, written as a signed tiny integer.
+    Bool(bool),
+    /// Signed 8-bit integer.
+    Int8(i8),
+    /// Signed 16-bit integer.
+    Int16(i16),
+    /// Signed 32-bit integer.
+    Int32(i32),
+    /// Signed 64-bit integer.
+    Int64(i64),
+    /// Unsigned 8-bit integer.
+    UInt8(u8),
+    /// Unsigned 16-bit integer.
+    UInt16(u16),
+    /// Unsigned 32-bit integer.
+    UInt32(u32),
+    /// Unsigned 64-bit integer.
+    UInt64(u64),
+    /// 32-bit float.
+    Float32(f32),
+    /// 64-bit float.
+    Float64(f64),
+    /// UTF-8 or binary / decimal text payload.
+    Bytes(Vec<u8>),
+    /// Calendar date (`Date32` days since 1970-01-01).
+    Date(i32),
+    /// Timestamp as microseconds since 1970-01-01 00:00:00.
+    Datetime(i64),
+}
+
+/// Encode every row of `batch` as typed cells for text or binary row writers.
+///
+/// Type coverage matches [`text_rows`]. A `Date32` outside MySQL `DATE` fails
+/// the batch with [`ferrolap_common::ErrorKind::Unsupported`].
+pub fn typed_rows(batch: &RecordBatch) -> Result<Vec<Vec<MysqlCell>>> {
+    let columns = batch
+        .columns()
+        .iter()
+        .map(TypedColumn::new)
+        .collect::<Result<Vec<_>>>()?;
+    (0..batch.num_rows())
+        .map(|row| columns.iter().map(|column| column.value(row)).collect())
+        .collect()
+}
+
+enum TypedColumn {
+    Plain(ArrayRef),
+    Dictionary {
+        keys: Vec<Option<usize>>,
+        values: Box<TypedColumn>,
+    },
+}
+
+impl TypedColumn {
+    fn new(column: &ArrayRef) -> Result<Self> {
+        text_type(column.data_type())?;
+        match column.as_any_dictionary_opt() {
+            None => Ok(Self::Plain(ArrayRef::clone(column))),
+            Some(dictionary) => {
+                let keys = if dictionary.values().is_empty() {
+                    vec![None; column.len()]
+                } else {
+                    dictionary
+                        .normalized_keys()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(row, key)| (!column.is_null(row)).then_some(key))
+                        .collect()
+                };
+                Ok(Self::Dictionary {
+                    keys,
+                    values: Box::new(TypedColumn::new(dictionary.values())?),
+                })
+            }
+        }
+    }
+
+    fn value(&self, row: usize) -> Result<MysqlCell> {
+        match self {
+            Self::Plain(column) => typed_value(column, row),
+            Self::Dictionary { keys, values } => match keys[row] {
+                None => Ok(MysqlCell::Null),
+                Some(key) => values.value(key),
+            },
+        }
+    }
+}
+
+fn typed_value(column: &ArrayRef, row: usize) -> Result<MysqlCell> {
+    if column.is_null(row) {
+        return Ok(MysqlCell::Null);
+    }
+    Ok(match column.data_type() {
+        DataType::Null => MysqlCell::Null,
+        DataType::Boolean => MysqlCell::Bool(column.as_boolean().value(row)),
+        DataType::Int8 => MysqlCell::Int8(column.as_primitive::<Int8Type>().value(row)),
+        DataType::Int16 => MysqlCell::Int16(column.as_primitive::<Int16Type>().value(row)),
+        DataType::Int32 => MysqlCell::Int32(column.as_primitive::<Int32Type>().value(row)),
+        DataType::Int64 => MysqlCell::Int64(column.as_primitive::<Int64Type>().value(row)),
+        DataType::UInt8 => MysqlCell::UInt8(column.as_primitive::<UInt8Type>().value(row)),
+        DataType::UInt16 => MysqlCell::UInt16(column.as_primitive::<UInt16Type>().value(row)),
+        DataType::UInt32 => MysqlCell::UInt32(column.as_primitive::<UInt32Type>().value(row)),
+        DataType::UInt64 => MysqlCell::UInt64(column.as_primitive::<UInt64Type>().value(row)),
+        DataType::Float32 => MysqlCell::Float32(column.as_primitive::<Float32Type>().value(row)),
+        DataType::Float64 => MysqlCell::Float64(column.as_primitive::<Float64Type>().value(row)),
+        DataType::Decimal128(..) => MysqlCell::Bytes(
+            column
+                .as_primitive::<arrow::datatypes::Decimal128Type>()
+                .value_as_string(row)
+                .into_bytes(),
+        ),
+        DataType::Date32 => {
+            let days = column.as_primitive::<Date32Type>().value(row);
+            // Reject out-of-range years early with the same Unsupported as text.
+            let _ = format_mysql_date(i64::from(days))?;
+            MysqlCell::Date(days)
+        }
+        DataType::Timestamp(unit, None) => {
+            let (value, scale) = match unit {
+                TimeUnit::Second => (
+                    column.as_primitive::<TimestampSecondType>().value(row),
+                    1_000_000,
+                ),
+                TimeUnit::Millisecond => (
+                    column.as_primitive::<TimestampMillisecondType>().value(row),
+                    1_000,
+                ),
+                TimeUnit::Microsecond => (
+                    column.as_primitive::<TimestampMicrosecondType>().value(row),
+                    1,
+                ),
+                TimeUnit::Nanosecond => return Err(unexpected(column)),
+            };
+            let micros = value.checked_mul(scale).ok_or_else(|| {
+                Error::internal(format!("timestamp {value} {unit:?} overflows microseconds"))
+            })?;
+            MysqlCell::Datetime(micros)
+        }
+        DataType::Utf8 => {
+            MysqlCell::Bytes(column.as_string::<i32>().value(row).as_bytes().to_vec())
+        }
+        DataType::LargeUtf8 => {
+            MysqlCell::Bytes(column.as_string::<i64>().value(row).as_bytes().to_vec())
+        }
+        DataType::Utf8View => {
+            MysqlCell::Bytes(column.as_string_view().value(row).as_bytes().to_vec())
+        }
+        DataType::Binary => MysqlCell::Bytes(column.as_binary::<i32>().value(row).to_vec()),
+        DataType::LargeBinary => MysqlCell::Bytes(column.as_binary::<i64>().value(row).to_vec()),
+        DataType::BinaryView => MysqlCell::Bytes(column.as_binary_view().value(row).to_vec()),
+        _ => return Err(unexpected(column)),
+    })
 }
 
 #[cfg(test)]

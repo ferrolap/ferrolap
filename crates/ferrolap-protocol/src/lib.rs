@@ -362,6 +362,13 @@ pub trait QueryBackend: Send + Sync + 'static {
         id: StmtId,
         params: Vec<ScalarParam>,
     ) -> Result<QueryOutput>;
+    /// Drop one prepared statement from the session cache.
+    ///
+    /// Default keeps the cache entry until the session closes. Protocol
+    /// frontends call this from `COM_STMT_CLOSE`.
+    async fn close_prepared(&self, _session: &SessionHandle, _id: StmtId) -> Result<()> {
+        Ok(())
+    }
     /// Close the session and release its resources.
     async fn close_session(&self, session: SessionHandle);
 }

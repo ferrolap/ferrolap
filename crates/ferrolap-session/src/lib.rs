@@ -1926,6 +1926,10 @@ impl EmbeddedSession<'_> {
             .await?;
         Ok(QueryOutput::Rows { schema, stream })
     }
+
+    fn close_prepared_sql(&self, id: StmtId) {
+        self.state.prepared.lock().unwrap().plans.remove(&id.0);
+    }
 }
 
 impl EmbeddedSession<'_> {
@@ -2190,6 +2194,18 @@ impl QueryBackend for Engine {
         }
         .execute_prepared_sql(id, params)
         .await
+    }
+
+    async fn close_prepared(&self, session: &SessionHandle, id: StmtId) -> Result<()> {
+        let state = self.protocol_session(session)?;
+        EmbeddedSession {
+            engine: self,
+            id: session.id,
+            state,
+            owns_registration: false,
+        }
+        .close_prepared_sql(id);
+        Ok(())
     }
 
     async fn close_session(&self, session: SessionHandle) {

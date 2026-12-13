@@ -29,15 +29,16 @@ use ferrolap_common::{
 };
 use ferrolap_protocol::{
     ClientInfo, ConnectionEvent, Credential, IdentifierPolicyKind, ProtocolConnection,
-    ProtocolStatement, QueryBackend, QueryBatchStream, QueryOutput, RejectReason, SessionHandle,
-    SessionOptions, ShutdownSignal, ShutdownWait, SqlDialectKind,
+    ProtocolStatement, QueryBackend, QueryBatchStream, QueryOutput, RejectReason, ScalarParam,
+    SessionHandle, SessionOptions, ShutdownSignal, ShutdownWait, SqlDialectKind, StmtId,
 };
 use ferrolap_sql::split_statements;
 use futures::StreamExt;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnFlags, ColumnType,
     DisconnectHook, InitWriter, IntermediaryOptions, ListFieldsWriter, OkResponse, ParamParser,
-    ProcessKillWriter, QueryResultWriter, StatementMetaWriter,
+    ParamValue, ProcessKillWriter, QueryResultWriter, RowWriter, StatementMetaWriter, ToMysqlValue,
+    ValueInner,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -45,7 +46,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::map_error_kind;
-use crate::resultset::{columns_for_schema, text_rows};
+use crate::resultset::{MysqlCell, columns_for_schema, text_rows, typed_rows};
 
 /// Upstream greeting scramble. `salt` must not return this fixed value.
 const UPSTREAM_FIXED_SALT: [u8; SALT_LEN] = *b";X,po_k}>o6^Wz!/kM}N";
@@ -291,32 +292,31 @@ where
 
     async fn on_prepare<'a>(
         &'a mut self,
-        _query: &'a str,
+        query: &'a str,
         info: StatementMetaWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        info.error(
-            opensrv_mysql::ErrorKind::ER_UNKNOWN_COM_ERROR,
-            &b"Unknown command"[..],
-        )
-        .await?;
-        Ok(())
+        respond(&self.state, run_prepare(&self.state, query, info)).await
     }
 
     async fn on_execute<'a>(
         &'a mut self,
-        _id: u32,
-        _params: ParamParser<'a>,
+        id: u32,
+        params: ParamParser<'a>,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        results
-            .error(
-                opensrv_mysql::ErrorKind::ER_UNKNOWN_COM_ERROR,
-                &b"Unknown command"[..],
-            )
-            .await
+        respond(&self.state, run_execute(&self.state, id, params, results)).await
     }
 
-    async fn on_close(&mut self, _stmt: u32) {}
+    async fn on_close(&mut self, stmt: u32) {
+        let session = lock_mutex(&self.state.session).as_ref().copied();
+        if let Some(session) = session {
+            let _ = self
+                .state
+                .backend
+                .close_prepared(&session, StmtId(stmt))
+                .await;
+        }
+    }
 
     async fn on_query<'a>(
         &'a mut self,
@@ -678,6 +678,416 @@ impl Drop for StatementAccount {
             self.started.elapsed(),
         );
     }
+}
+
+async fn run_prepare<W>(
+    state: &ConnectionState,
+    query: &str,
+    info: StatementMetaWriter<'_, W>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    let mut account = StatementAccount::start(state, query);
+    let mut statement = match state.begin_query(query) {
+        Ok(statement) => statement,
+        Err(error) => {
+            account.settle(QueryStatus::Cancelled);
+            return Err(error);
+        }
+    };
+    account.arm(statement.cancel().clone());
+    let session = lock_mutex(&state.session).as_ref().copied();
+    let Some(session) = session else {
+        let error = Error::internal("COM_STMT_PREPARE received before a session was opened");
+        account.settle_error(&error);
+        let _ = statement.finish();
+        return info
+            .error(writer_error_kind(&error), wire_message(&error))
+            .await;
+    };
+    let output = tokio::select! {
+        biased;
+        () = statement.cancel().cancelled() => Err(interrupted()),
+        result = state.backend.prepare(&session, query) => result,
+    };
+    if statement.finish() {
+        let error = interrupted();
+        account.settle(QueryStatus::Cancelled);
+        return info
+            .error(writer_error_kind(&error), wire_message(&error))
+            .await;
+    }
+    match output {
+        Ok(prepared) => {
+            let params = placeholder_param_columns(prepared.param_count);
+            // PreparedInfo has no result-column metadata yet; send an empty
+            // column list so clients can still EXECUTE. Real columns arrive on
+            // the execute resultset. Gap: prepare-time result / typed param
+            // descriptors.
+            info.reply(prepared.id.0, &params, &[]).await?;
+            account.settle(QueryStatus::Ok);
+            Ok(())
+        }
+        Err(error) => {
+            account.settle_error(&error);
+            info.error(writer_error_kind(&error), wire_message(&error))
+                .await
+        }
+    }
+}
+
+async fn run_execute<W>(
+    state: &ConnectionState,
+    id: u32,
+    params: ParamParser<'_>,
+    results: QueryResultWriter<'_, W>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    let sql = format!("/* COM_STMT_EXECUTE {id} */");
+    let mut account = StatementAccount::start(state, &sql);
+    let mut statement = match state.begin_query(&sql) {
+        Ok(statement) => statement,
+        Err(error) => {
+            account.settle(QueryStatus::Cancelled);
+            return Err(error);
+        }
+    };
+    account.arm(statement.cancel().clone());
+    let session = lock_mutex(&state.session).as_ref().copied();
+    let Some(session) = session else {
+        return write_statement_error(
+            results,
+            &mut statement,
+            &mut account,
+            &Error::internal("COM_STMT_EXECUTE received before a session was opened"),
+        )
+        .await;
+    };
+    let bound = match map_execute_params(params) {
+        Ok(bound) => bound,
+        Err(error) => {
+            return write_statement_error(results, &mut statement, &mut account, &error).await;
+        }
+    };
+    let output = tokio::select! {
+        biased;
+        () = statement.cancel().cancelled() => Err(interrupted()),
+        result = state.backend.execute_prepared(&session, StmtId(id), bound) => result,
+    };
+    match output {
+        Ok(output) => {
+            write_output_typed(results, output, false, &mut statement, &mut account).await?;
+            Ok(())
+        }
+        Err(error) => write_statement_error(results, &mut statement, &mut account, &error).await,
+    }
+}
+
+fn placeholder_param_columns(param_count: u16) -> Vec<Column> {
+    (0..param_count)
+        .map(|index| Column {
+            table: String::new(),
+            column: format!("?{}", index + 1),
+            collen: 0,
+            coltype: ColumnType::MYSQL_TYPE_VAR_STRING,
+            colflags: ColumnFlags::empty(),
+            charset: 45,
+            decimals: 0,
+        })
+        .collect()
+}
+
+fn map_execute_params(params: ParamParser<'_>) -> Result<Vec<ScalarParam>> {
+    let mut bound = Vec::new();
+    for param in params {
+        bound.push(map_param_value(param)?);
+    }
+    Ok(bound)
+}
+
+fn map_param_value(param: ParamValue<'_>) -> Result<ScalarParam> {
+    match param.value.into_inner() {
+        ValueInner::NULL => Ok(ScalarParam::Null),
+        ValueInner::Int(value) => Ok(ScalarParam::Int64(value)),
+        ValueInner::UInt(value) => {
+            if value > i64::MAX as u64 {
+                Err(Error::unsupported(format!(
+                    "prepared parameter unsigned value {value} exceeds Int64"
+                )))
+            } else {
+                Ok(ScalarParam::Int64(value as i64))
+            }
+        }
+        ValueInner::Bytes(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => Ok(ScalarParam::Utf8(text.to_owned())),
+            Err(_) => Err(Error::unsupported(
+                "prepared parameter binary value is not valid UTF-8",
+            )),
+        },
+        ValueInner::Double(_) => Err(Error::unsupported(
+            "prepared parameter type DOUBLE/FLOAT is not supported",
+        )),
+        ValueInner::Date(_) => Err(Error::unsupported(
+            "prepared parameter type DATE is not supported",
+        )),
+        ValueInner::Time(_) => Err(Error::unsupported(
+            "prepared parameter type TIME is not supported",
+        )),
+        ValueInner::Datetime(_) => Err(Error::unsupported(
+            "prepared parameter type DATETIME/TIMESTAMP is not supported",
+        )),
+    }
+}
+
+async fn write_output_typed<'a, W>(
+    results: QueryResultWriter<'a, W>,
+    output: QueryOutput,
+    more: bool,
+    statement: &mut ProtocolStatement<'_>,
+    account: &mut StatementAccount,
+) -> io::Result<Option<QueryResultWriter<'a, W>>>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    match output {
+        QueryOutput::Affected {
+            rows,
+            last_insert_id,
+            warnings,
+        } => {
+            let ok = OkResponse {
+                affected_rows: rows,
+                last_insert_id: last_insert_id.unwrap_or(0),
+                warnings,
+                ..OkResponse::default()
+            };
+            if statement.finish() {
+                account.settle(QueryStatus::Cancelled);
+                write_error(results, &interrupted()).await?;
+                return Ok(None);
+            }
+            if more {
+                let next = results.complete_one(ok).await?;
+                account.settle(QueryStatus::Ok);
+                Ok(Some(next))
+            } else {
+                results.completed(ok).await?;
+                account.settle(QueryStatus::Ok);
+                Ok(None)
+            }
+        }
+        QueryOutput::Rows { schema, mut stream } => {
+            let columns = match opensrv_columns(schema.as_ref(), "") {
+                Ok(columns) => columns,
+                Err(error) => {
+                    write_statement_error(results, statement, account, &error).await?;
+                    return Ok(None);
+                }
+            };
+            let mut writer =
+                write_while_streaming(results.start(&columns), statement.cancel(), &mut stream)
+                    .await?;
+            let result = loop {
+                let batch = tokio::select! {
+                    biased;
+                    () = statement.cancel().cancelled() => break Err(interrupted()),
+                    batch = stream.next() => batch,
+                };
+                let Some(batch) = batch else {
+                    break Ok(());
+                };
+                let rows = match batch.and_then(|batch| typed_rows(&batch)) {
+                    Ok(rows) => rows,
+                    Err(error) => break Err(error),
+                };
+                for row in rows {
+                    if statement.cancel().is_requested() {
+                        break;
+                    }
+                    for value in row {
+                        write_typed_col(&mut writer, value)?;
+                    }
+                    write_while_streaming(writer.end_row(), statement.cancel(), &mut stream)
+                        .await?;
+                }
+            };
+            drop(stream);
+            let result = if statement.finish() {
+                Err(interrupted())
+            } else {
+                result
+            };
+            if let Err(error) = result {
+                account.settle_error(&error);
+                let mapped = map_error_kind(error.kind());
+                writer
+                    .finish_error_with(
+                        mapped.errno,
+                        mapped.sqlstate.as_bytes(),
+                        wire_message(&error),
+                    )
+                    .await?;
+                return Ok(None);
+            }
+            if more {
+                let next = writer.finish_one().await?;
+                account.settle(QueryStatus::Ok);
+                Ok(Some(next))
+            } else {
+                writer.finish().await?;
+                account.settle(QueryStatus::Ok);
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn write_typed_col<W>(writer: &mut RowWriter<'_, '_, W>, cell: MysqlCell) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    match cell {
+        MysqlCell::Null => writer.write_col(None::<i64>),
+        MysqlCell::Bool(value) => writer.write_col(i8::from(value)),
+        MysqlCell::Int8(value) => writer.write_col(value),
+        MysqlCell::Int16(value) => writer.write_col(value),
+        MysqlCell::Int32(value) => writer.write_col(value),
+        MysqlCell::Int64(value) => writer.write_col(value),
+        MysqlCell::UInt8(value) => writer.write_col(value),
+        MysqlCell::UInt16(value) => writer.write_col(value),
+        MysqlCell::UInt32(value) => writer.write_col(value),
+        MysqlCell::UInt64(value) => writer.write_col(value),
+        MysqlCell::Float32(value) => writer.write_col(value),
+        MysqlCell::Float64(value) => writer.write_col(value),
+        MysqlCell::Bytes(value) => writer.write_col(value),
+        MysqlCell::Date(days) => writer.write_col(BinDate::from_days(days)),
+        MysqlCell::Datetime(micros) => writer.write_col(BinDateTime::from_micros(micros)),
+    }
+}
+
+/// Binary / text encoder for a MySQL `DATE` cell without pulling in chrono.
+struct BinDate {
+    year: u16,
+    month: u8,
+    day: u8,
+}
+
+impl BinDate {
+    fn from_days(days: i32) -> Self {
+        let (year, month, day) = crate::resultset::civil_ymd(i64::from(days));
+        Self {
+            year: year as u16,
+            month: month as u8,
+            day: day as u8,
+        }
+    }
+}
+
+impl ToMysqlValue for BinDate {
+    fn to_mysql_text<W: std::io::Write>(&self, w: &mut W) -> io::Result<()> {
+        let text = format!("{:04}-{:02}-{:02}", self.year, self.month, self.day);
+        write_lenenc_str(w, text.as_bytes())
+    }
+
+    fn to_mysql_bin<W: std::io::Write>(&self, w: &mut W, c: &Column) -> io::Result<()> {
+        match c.coltype {
+            ColumnType::MYSQL_TYPE_DATE => {
+                w.write_all(&[4u8])?;
+                w.write_all(&self.year.to_le_bytes())?;
+                w.write_all(&[self.month, self.day])?;
+                Ok(())
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("tried to use DATE as {:?}", c.coltype),
+            )),
+        }
+    }
+}
+
+/// Binary / text encoder for a MySQL `DATETIME` cell without pulling in chrono.
+struct BinDateTime {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    micros: u32,
+}
+
+impl BinDateTime {
+    fn from_micros(micros: i64) -> Self {
+        let days = micros.div_euclid(86_400_000_000);
+        let of_day = micros.rem_euclid(86_400_000_000);
+        let seconds = of_day / 1_000_000;
+        let fraction = (of_day % 1_000_000) as u32;
+        let (year, month, day) = crate::resultset::civil_ymd(days);
+        Self {
+            year: year as u16,
+            month: month as u8,
+            day: day as u8,
+            hour: (seconds / 3600) as u8,
+            minute: (seconds / 60 % 60) as u8,
+            second: (seconds % 60) as u8,
+            micros: fraction,
+        }
+    }
+}
+
+impl ToMysqlValue for BinDateTime {
+    fn to_mysql_text<W: std::io::Write>(&self, w: &mut W) -> io::Result<()> {
+        let mut text = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        );
+        if self.micros != 0 {
+            text.push_str(&format!(".{:06}", self.micros));
+        }
+        write_lenenc_str(w, text.as_bytes())
+    }
+
+    fn to_mysql_bin<W: std::io::Write>(&self, w: &mut W, c: &Column) -> io::Result<()> {
+        match c.coltype {
+            ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_TIMESTAMP => {
+                if self.micros != 0 {
+                    w.write_all(&[11u8])?;
+                } else {
+                    w.write_all(&[7u8])?;
+                }
+                w.write_all(&self.year.to_le_bytes())?;
+                w.write_all(&[self.month, self.day, self.hour, self.minute, self.second])?;
+                if self.micros != 0 {
+                    w.write_all(&self.micros.to_le_bytes())?;
+                }
+                Ok(())
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("tried to use DATETIME as {:?}", c.coltype),
+            )),
+        }
+    }
+}
+
+fn write_lenenc_str<W: std::io::Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
+    let len = bytes.len() as u64;
+    if len < 251 {
+        w.write_all(&[len as u8])?;
+    } else if len < 1 << 16 {
+        w.write_all(&[0xfc])?;
+        w.write_all(&(len as u16).to_le_bytes())?;
+    } else if len < 1 << 24 {
+        w.write_all(&[0xfd])?;
+        w.write_all(&(len as u32).to_le_bytes()[..3])?;
+    } else {
+        w.write_all(&[0xfe])?;
+        w.write_all(&len.to_le_bytes())?;
+    }
+    w.write_all(bytes)
 }
 
 async fn run_query<W>(

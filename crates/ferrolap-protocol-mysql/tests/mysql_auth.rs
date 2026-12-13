@@ -478,7 +478,7 @@ async fn 登录后未支持的命令返回_1047_且连接仍可用() {
     assert_eq!(answer[0], 0x00);
 
     for (name, command) in [
-        ("COM_STMT_PREPARE", &b"\x16SELECT 1"[..]),
+        // COM_STMT_PREPARE 已接线，见「驱动预处理可准备并执行」。
         // 用户名 NUL、认证应答长度 0、空库名 NUL、两字节 collation 45、插件名 NUL。
         (
             "COM_CHANGE_USER",
@@ -508,19 +508,27 @@ async fn 登录后未支持的命令返回_1047_且连接仍可用() {
 }
 
 #[tokio::test]
-async fn 驱动预处理返回_1047() {
+async fn 驱动预处理可准备并执行() {
     let engine = Arc::new(Engine::open());
     let server = start(&engine).await;
     let mut conn = mysql_async::Conn::new(opts(&server, "root", ""))
         .await
         .unwrap();
-    match conn.prep("SELECT 1").await.unwrap_err() {
-        mysql_async::Error::Server(err) => {
-            assert_eq!(err.code, 1047);
-            assert_eq!(err.state, "08S01");
-        }
-        other => panic!("预期收到服务端错误，实际收到 {other:?}"),
-    }
+    let stmt = conn.prep("SELECT 1 AS one").await.unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, ()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<i64, _>(0).unwrap(), 1);
+
+    let stmt = conn.prep("SELECT ? AS v").await.unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (7i64,)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<i64, _>(0).unwrap(), 7);
+
+    // 连接在预处理之后仍可用。
+    let ping: Vec<mysql_async::Row> = conn.query("SELECT 2").await.unwrap();
+    assert_eq!(ping[0].get::<i64, _>(0).unwrap(), 2);
+
+    let _ = conn.close(stmt).await;
     server.shutdown().await.unwrap();
 }
 
