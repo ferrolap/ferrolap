@@ -14,9 +14,10 @@ use ferrolap_protocol::{
     ClientInfo, IdentifierPolicyKind, Principal, QueryBackend, QueryOutput, SessionOptions,
     SqlDialectKind,
 };
+use ferrolap_storage_api::Committer as _;
 use ferrolap_storage_api::{
-    CommitOp, CommitOutcome, Committer, DurableLocalFileSystem, MemCommitter, MemEngine,
-    WriteOptions, WriteSource, decode_manifest, decode_snapshot, decode_table_head,
+    CommitOp, CommitOutcome, DurableLocalFileSystem, MemCommitter, MemEngine, WriteOptions,
+    WriteSource, decode_manifest, decode_snapshot, decode_table_head,
 };
 use futures::StreamExt;
 use object_store::ObjectStore;
