@@ -1,0 +1,98 @@
+driver=mysql-connector-j-9.7.0 class=com.mysql.cj.jdbc.Driver version=9.7
+url=jdbc:mysql://127.0.0.1:19041/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
+useServerPrepStmts: 连接串未设置；驱动报告的默认值=false
+sslMode=DISABLED（显式）
+connect_ok
+connection_class=com.mysql.cj.jdbc.ConnectionImpl
+effective_useServerPrepStmts=false
+setup_ok CREATE DATABASE IF NOT EXISTS m7_bi_replay
+setup_ok DROP TABLE IF EXISTS m7_bi_replay.orders
+setup_ok CREATE TABLE m7_bi_replay.orders (id INT NOT NULL COMMENT 'pk', label VARCHAR(20), amount DECIMAL(10,2)) DUPLICATE KEY (id)
+setup_ok INSERT INTO m7_bi_replay.orders VALUES (1, 'a', 1.50), (2, 'b', 2.25)
+setup_ok USE m7_bi_replay
+---- show_variables_like_autocommit: SHOW VARIABLES LIKE 'autocommit'
+columns(2)=[Variable_name, Value]
+columnTypes=[VARCHAR(12), VARCHAR(12)]
+rowCount=1
+row[0]=[autocommit | ON]
+---- show_variables_like_percent: SHOW VARIABLES LIKE '%'
+columns(2)=[Variable_name, Value]
+columnTypes=[VARCHAR(12), VARCHAR(12)]
+rowCount=26
+row[1]=[autocommit | ON]
+row[7]=[character_set_server | utf8mb4]
+row[15]=[lower_case_table_names | 0]
+row[19]=[sql_mode | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION]
+row[24]=[version_comment | Ferrolap]
+---- show_full_columns_user_table: SHOW FULL COLUMNS FROM m7_bi_replay.orders
+columns(9)=[Field, Type, Collation, Null, Key, Default, Extra, Privileges, Comment]
+columnTypes=[VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12)]
+rowCount=3
+row[0]=[id | INT | NULL | NO | MUL | NULL |  |  | pk]
+row[1]=[label | VARCHAR(20) | NULL | YES |  | NULL |  |  | ]
+row[2]=[amount | DECIMAL(10,2) | NULL | YES |  | NULL |  |  | ]
+---- show_full_columns_information_schema_columns: SHOW FULL COLUMNS FROM information_schema.columns
+columns(9)=[Field, Type, Collation, Null, Key, Default, Extra, Privileges, Comment]
+columnTypes=[VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12)]
+rowCount=22
+row[0]=[TABLE_CATALOG | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[1]=[TABLE_SCHEMA | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[2]=[TABLE_NAME | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[3]=[COLUMN_NAME | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[4]=[ORDINAL_POSITION | BIGINT | NULL | NO |  | NULL |  |  | ]
+row[5]=[COLUMN_DEFAULT | VARCHAR(1024) | NULL | YES |  | NULL |  |  | ]
+row[6]=[IS_NULLABLE | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[7]=[DATA_TYPE | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[8]=[CHARACTER_MAXIMUM_LENGTH | BIGINT | NULL | YES |  | NULL |  |  | ]
+row[9]=[CHARACTER_OCTET_LENGTH | BIGINT | NULL | YES |  | NULL |  |  | ]
+row[10]=[NUMERIC_PRECISION | BIGINT | NULL | YES |  | NULL |  |  | ]
+row[11]=[NUMERIC_SCALE | BIGINT | NULL | YES |  | NULL |  |  | ]
+row[12]=[DATETIME_PRECISION | BIGINT | NULL | YES |  | NULL |  |  | ]
+row[13]=[CHARACTER_SET_NAME | VARCHAR(1024) | NULL | YES |  | NULL |  |  | ]
+row[14]=[COLLATION_NAME | VARCHAR(1024) | NULL | YES |  | NULL |  |  | ]
+row[15]=[COLUMN_TYPE | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[16]=[COLUMN_KEY | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[17]=[EXTRA | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[18]=[PRIVILEGES | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[19]=[COLUMN_COMMENT | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[20]=[GENERATION_EXPRESSION | VARCHAR(1024) | NULL | NO |  | NULL |  |  | ]
+row[21]=[SRS_ID | BIGINT | NULL | YES |  | NULL |  |  | ]
+SET unknown_setting = 7 -> unknown_set_ok hasResultSet=false updateCount=0 jdbcWarnings=1 {1193/HY000 Unknown system variable 'unknown_setting'}
+---- show_warnings_after_unknown_set: SHOW WARNINGS
+columns(3)=[Level, Code, Message]
+columnTypes=[VARCHAR(12), INT(4), VARCHAR(12)]
+rowCount=1
+row[0]=[Warning | 1193 | Unknown system variable 'unknown_setting']
+---- select_connection_id: SELECT CONNECTION_ID()
+columns(1)=[CONNECTION_ID()]
+columnTypes=[BIGINT UNSIGNED(-5)]
+rowCount=1
+row[0]=[2]
+---- information_schema_schemata: SELECT * FROM information_schema.schemata ORDER BY SCHEMA_NAME
+columns(5)=[CATALOG_NAME, SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME, SQL_PATH]
+columnTypes=[VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12)]
+rowCount=2
+row[0]=[def | information_schema | utf8mb4 | utf8mb4_general_ci | NULL]
+row[1]=[def | m7_bi_replay | utf8mb4 | utf8mb4_general_ci | NULL]
+---- information_schema_tables: SELECT * FROM information_schema.tables WHERE TABLE_SCHEMA = 'm7_bi_replay'
+columns(21)=[TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, ENGINE, VERSION, ROW_FORMAT, TABLE_ROWS, AVG_ROW_LENGTH, DATA_LENGTH, MAX_DATA_LENGTH, INDEX_LENGTH, DATA_FREE, AUTO_INCREMENT, CREATE_TIME, UPDATE_TIME, CHECK_TIME, TABLE_COLLATION, CHECKSUM, CREATE_OPTIONS, TABLE_COMMENT]
+columnTypes=[VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), BIGINT(-5), VARCHAR(12), BIGINT(-5), BIGINT(-5), BIGINT(-5), BIGINT(-5), BIGINT(-5), BIGINT(-5), BIGINT(-5), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), BIGINT(-5), VARCHAR(12), VARCHAR(12)]
+rowCount=1
+row[0]=[def | m7_bi_replay | orders | BASE TABLE | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | ]
+---- information_schema_columns: SELECT * FROM information_schema.columns WHERE TABLE_SCHEMA = 'm7_bi_replay' AND TABLE_NAME = 'orders' ORDER BY ORDINAL_POSITION
+columns(22)=[TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, CHARACTER_OCTET_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, CHARACTER_SET_NAME, COLLATION_NAME, COLUMN_TYPE, COLUMN_KEY, EXTRA, PRIVILEGES, COLUMN_COMMENT, GENERATION_EXPRESSION, SRS_ID]
+columnTypes=[VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), BIGINT(-5), VARCHAR(12), VARCHAR(12), VARCHAR(12), BIGINT(-5), BIGINT(-5), BIGINT(-5), BIGINT(-5), BIGINT(-5), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), BIGINT(-5)]
+rowCount=3
+row[0]=[def | m7_bi_replay | orders | id | 1 | NULL | NO | int | NULL | NULL | 10 | 0 | NULL | NULL | NULL | INT | MUL |  |  | pk |  | NULL]
+row[1]=[def | m7_bi_replay | orders | label | 2 | NULL | YES | varchar | 20 | 80 | NULL | NULL | NULL | utf8mb4 | utf8mb4_general_ci | VARCHAR(20) |  |  |  |  |  | NULL]
+row[2]=[def | m7_bi_replay | orders | amount | 3 | NULL | YES | decimal | NULL | NULL | 10 | 2 | NULL | NULL | NULL | DECIMAL(10,2) |  |  |  |  |  | NULL]
+PROBE_OK show_variables_like_autocommit
+PROBE_OK show_variables_like_percent
+PROBE_OK show_full_columns_user_table
+PROBE_OK show_full_columns_information_schema_columns
+PROBE_OK show_warnings_after_unknown_set
+PROBE_OK select_connection_id
+PROBE_OK information_schema_schemata
+PROBE_OK information_schema_tables
+PROBE_OK information_schema_columns
+SUMMARY ok=9 error=0 total=9
