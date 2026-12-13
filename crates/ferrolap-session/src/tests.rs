@@ -502,7 +502,7 @@ async fn unimplemented_sql_and_parser_stage_errors_are_preserved() {
         "UPDATE t SET a = 1",
         "DELETE FROM t",
         "INSERT OVERWRITE t SELECT 1",
-        "ALTER TABLE t ADD COLUMN a INT",
+        "ALTER TABLE t RENAME TO u",
     ] {
         let expected = parse_statements(sql).unwrap_err();
         let error = session.execute_sql(sql).await.err().unwrap();

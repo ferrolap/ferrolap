@@ -2,14 +2,16 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use arrow::array::{BooleanArray, RecordBatch};
+use arrow::array::{ArrayRef, BooleanArray, RecordBatch, new_null_array};
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectStore, path::Path};
 
-use ferrolap_catalog::{KeysType, MetaStore, TableMeta};
+use ferrolap_catalog::{
+    KeysType, MetaStore, ReadOptions, TableMeta, decode_schema_history, schema_history_key,
+};
 use ferrolap_common::{Error, ErrorKind, Result, TableId, TxnId};
 
 use crate::mem_commit::{
@@ -182,9 +184,8 @@ impl TableHandle for MemHandle {
             &head.snapshot_path,
         )
         .await?;
-        if snapshot.schema_version != opts.expected_schema_version
-            || self.table.schema_version != opts.expected_schema_version
-        {
+        // 裁定：新打开的 writer 只要求 expected_schema_version 等于当前 TableMeta。
+        if self.table.schema_version != opts.expected_schema_version {
             return Err(Error::conflict(
                 "SchemaChanged: writer schema version differs from the table schema",
             ));
@@ -381,6 +382,7 @@ impl TableReader for MemReader {
             .unwrap_or(usize::MAX);
         let files = self.files(&req).cloned().collect::<Vec<_>>();
         let store = Arc::clone(&self.store);
+        let table_schema = Arc::clone(&self.schema);
         let batches: SendableBatchStream = Box::pin(
             stream::iter(files)
                 .then(move |file| {
@@ -402,13 +404,16 @@ impl TableReader for MemReader {
             (batches, limit),
             move |(mut batches, remaining)| {
                 let projection = projection.clone();
+                let table_schema = Arc::clone(&table_schema);
                 async move {
                     if remaining == 0 {
                         return Ok(None);
                     }
-                    let Some(mut batch) = batches.try_next().await? else {
+                    let Some(batch) = batches.try_next().await? else {
                         return Ok(None);
                     };
+                    // 按 field id 对齐到当前表 schema，缺列补 NULL。
+                    let mut batch = mem_project_batch_by_field_id(&batch, &table_schema)?;
                     if let Some(projection) = &projection {
                         batch = batch.project(projection).map_err(ipc_error)?;
                     }
@@ -643,6 +648,11 @@ async fn mem_compact_files(
     }
     let resolved = handle.load_snapshot(head).await?;
     let plan = plan_compaction_replace(&resolved, selected)?;
+    let mut version_table = handle.table.clone();
+    version_table.columns =
+        mem_columns_for_schema_version(handle, plan.schema_version).await?;
+    version_table.schema_version = plan.schema_version;
+    let schema = schema_of(&version_table);
     let mut batches = Vec::new();
     for file in selected {
         if file.format != SegmentFormatId::MemIpc {
@@ -653,28 +663,28 @@ async fn mem_compact_files(
         }
         let reader = ipc_reader(get_object(handle.store.as_ref(), &file.path).await?)?;
         for batch in reader {
-            let batch = crate::conform_write_batch(batch.map_err(ipc_error)?, &handle.schema)?;
+            let batch = batch.map_err(ipc_error)?;
+            let batch = mem_project_batch_by_field_id(&batch, &schema)?;
             if batch.num_rows() > 0 {
                 batches.push(batch);
             }
         }
     }
-    if !handle.table.clustering_key.is_empty() && batches.len() > 1 {
-        let combined =
-            arrow::compute::concat_batches(&handle.schema, &batches).map_err(ipc_error)?;
-        batches = vec![mem_sort_batch(&handle.schema, &handle.table, combined)?];
-    } else if !handle.table.clustering_key.is_empty() && batches.len() == 1 {
+    if !version_table.clustering_key.is_empty() && batches.len() > 1 {
+        let combined = arrow::compute::concat_batches(&schema, &batches).map_err(ipc_error)?;
+        batches = vec![mem_sort_batch(&schema, &version_table, combined)?];
+    } else if !version_table.clustering_key.is_empty() && batches.len() == 1 {
         let only = batches.pop().expect("one non-empty batch");
-        batches.push(mem_sort_batch(&handle.schema, &handle.table, only)?);
+        batches.push(mem_sort_batch(&schema, &version_table, only)?);
     }
     let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
     let new_files = write_mem_compaction_files(
         handle.store.as_ref(),
-        &handle.schema,
+        &schema,
         &prefix,
         bucket,
         selected[0].bucket_scheme_version,
-        &handle.table.clustering_key,
+        &version_table.clustering_key,
         batches,
         target_file_size,
     )
@@ -842,11 +852,75 @@ async fn write_mem_compaction_files(
     Ok(files)
 }
 
+async fn mem_columns_for_schema_version(
+    handle: &MemHandle,
+    schema_version: u32,
+) -> Result<Vec<ferrolap_catalog::ColumnMeta>> {
+    if schema_version == handle.table.schema_version {
+        return Ok(handle.table.columns.clone());
+    }
+    let meta = handle.meta.as_ref().ok_or_else(|| {
+        Error::internal("compaction requires a MetaStore to load historical schema")
+    })?;
+    let raw = meta
+        .get(
+            schema_history_key(handle.table.id, schema_version).as_slice(),
+            ReadOptions::default(),
+        )
+        .await
+        .map_err(|err| Error::internal(format!("read historical schema: {err}")))?
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "historical schema {} for table {} is missing",
+                schema_version, handle.table.id.0
+            ))
+        })?;
+    Ok(decode_schema_history(&raw)?.columns)
+}
+
+fn mem_project_batch_by_field_id(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+    const FIELD_ID: &str = "PARQUET:field_id";
+    let source = batch.schema();
+    let source_has_ids = source
+        .fields()
+        .iter()
+        .any(|field| field.metadata().contains_key(FIELD_ID));
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
+    for field in target.fields() {
+        let array = if source_has_ids {
+            if let Some(field_id) = field.metadata().get(FIELD_ID) {
+                match source.fields().iter().position(|source_field| {
+                    source_field.metadata().get(FIELD_ID) == Some(field_id)
+                }) {
+                    Some(index) => Arc::clone(batch.column(index)),
+                    None => new_null_array(field.data_type(), batch.num_rows()),
+                }
+            } else {
+                new_null_array(field.data_type(), batch.num_rows())
+            }
+        } else {
+            match source.index_of(field.name()) {
+                Ok(index) => Arc::clone(batch.column(index)),
+                Err(_) => new_null_array(field.data_type(), batch.num_rows()),
+            }
+        };
+        columns.push(array);
+    }
+    RecordBatch::try_new(Arc::clone(target), columns).map_err(ipc_error)
+}
+
 fn schema_of(table: &TableMeta) -> SchemaRef {
     let fields = table
         .columns
         .iter()
-        .map(|column| Field::new(column.name.clone(), column.arrow_type(), column.nullable))
+        .map(|column| {
+            Field::new(column.name.clone(), column.arrow_type(), column.nullable).with_metadata(
+                std::collections::HashMap::from([(
+                    "PARQUET:field_id".to_owned(),
+                    column.id.0.to_string(),
+                )]),
+            )
+        })
         .collect::<Vec<_>>();
     Arc::new(Schema::new(fields))
 }

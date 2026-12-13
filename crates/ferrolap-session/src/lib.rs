@@ -2304,6 +2304,7 @@ impl QueryBackend for Engine {
 }
 
 #[cfg(test)]
+mod alter_column_tests;
 mod backend_tests;
 #[cfg(test)]
 mod df55_correctness;

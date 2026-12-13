@@ -9,7 +9,8 @@ use bytes::Bytes;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 
 use ferrolap_catalog::{
-    BatchOutcome, MemMetaStore, MetaError, MetaStore, ReadOptions, table_head_key,
+    BatchOutcome, MemMetaStore, MetaError, MetaStore, ReadOptions, decode_table_meta, table_head_key,
+    table_key,
 };
 use ferrolap_common::{Error, ErrorKind, Result, TableId};
 
@@ -509,10 +510,34 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 &head.snapshot_path,
             )
             .await?;
-            if parent.schema_version != pending.expected_schema_version {
+            // 裁定：对照当前 TableMeta.schema_version，不再要求等于 Snapshot。
+            // pending < 当前且中间只有 ADD/DROP COLUMN 时兼容提交。
+            let table_schema_version = match self
+                .meta
+                .get(table_key(table).as_slice(), ReadOptions::default())
+                .await
+            {
+                Ok(Some(raw)) => decode_table_meta(&raw)?.schema_version,
+                Ok(None) => {
+                    return Err(Error::new(
+                        ErrorKind::TableNotFound,
+                        format!("table {} not found during commit", table.0),
+                    ));
+                }
+                Err(err) => {
+                    return Err(Error::internal(format!(
+                        "read table meta during commit: {err}"
+                    )));
+                }
+            };
+            if pending.expected_schema_version > table_schema_version {
                 return Err(Error::conflict(
-                    "SchemaChanged: commit schema version differs from the current Snapshot",
+                    "SchemaChanged: commit schema version differs from the current table schema",
                 ));
+            }
+            if pending.expected_schema_version < table_schema_version {
+                // M7 仅 ADD/DROP COLUMN 会递增 schema_version，故 pending < 当前即可兼容。
+                // Manifest 保持 writer 的 expected_schema_version（已在 pending/Manifest 中）。
             }
             let version = Version(
                 head.version

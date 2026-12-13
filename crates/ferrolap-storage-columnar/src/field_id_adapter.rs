@@ -4,14 +4,14 @@
 //! 从 MVP 写入起就在每个字段上打 [`PARQUET_FIELD_ID_META_KEY`]（值 = `ColumnId`），
 //! 因此本工厂在文件 schema 带有该元数据时，按 field id 把逻辑列解析到物理列，
 //! 并在改写后的 [`Column`] 上保留**物理列名**（Parquet 读路径会按名回查文件
-//! schema）。缺的可空列补 NULL。文件没有任何 field id 时直接走默认按列名匹配。
+//! schema）。缺的列一律补 NULL（含不可空逻辑列）。文件没有任何 field id 时直接走默认按列名匹配。
 
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, SchemaRef};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{Result, ScalarValue, exec_err};
+use datafusion::common::{Result, ScalarValue};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr_adapter::{
@@ -85,12 +85,7 @@ fn rewrite_column(
     let Some((physical_index, physical_field)) =
         resolve_physical_by_field_id(logical_field, physical)
     else {
-        if !logical_field.is_nullable() {
-            return exec_err!(
-                "Non-nullable column '{}' is missing from the physical schema",
-                column.name()
-            );
-        }
+        // 裁定：文件缺少逻辑列的 field id 时一律读成 NULL，包括不可空列。
         let null_value = ScalarValue::Null.cast_to(logical_field.data_type())?;
         return Ok(Transformed::yes(Arc::new(Literal::new_with_metadata(
             null_value,
@@ -177,6 +172,25 @@ mod tests {
         expr.downcast_ref::<CastExpr>()
             .map(|cast| Arc::clone(&cast.expr))
             .unwrap_or(expr)
+    }
+
+    #[test]
+    fn missing_non_nullable_column_rewrites_to_null_literal() {
+        let logical = Arc::new(Schema::new(vec![
+            field("id", DataType::Int64, false, Some(1)),
+            field("extra", DataType::Int64, false, Some(2)),
+        ]));
+        let physical = Arc::new(Schema::new(vec![field(
+            "id",
+            DataType::Int64,
+            false,
+            Some(1),
+        )]));
+        let adapter = FieldIdPhysicalExprAdapterFactory
+            .create(Arc::clone(&logical), Arc::clone(&physical))
+            .unwrap();
+        let rewritten = adapter.rewrite(Arc::new(Column::new("extra", 1))).unwrap();
+        assert_eq!(literal_value(&rewritten), ScalarValue::Int64(None));
     }
 
     #[test]

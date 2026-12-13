@@ -12,7 +12,9 @@ use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 
 pub use ddl::table_name;
-pub use ferrolap_catalog::{Ddl, TableDefinition, TableName};
+pub use ferrolap_catalog::{
+    AddColumnDefinition, ColumnPosition, Ddl, TableDefinition, TableName,
+};
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result, StmtKind};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};

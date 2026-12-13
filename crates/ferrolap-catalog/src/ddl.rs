@@ -54,6 +54,32 @@ impl TableDefinition {
     }
 }
 
+/// Where to place a newly added column in the current column order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColumnPosition {
+    /// Append after the last current column.
+    End,
+    /// Insert as the first column.
+    First,
+    /// Insert immediately after the named column.
+    After(String),
+}
+
+/// Validated ADD COLUMN payload. The catalog assigns `ColumnId`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AddColumnDefinition {
+    /// Column name as written by the user.
+    pub name: String,
+    /// Logical SQL type, already accepted by CREATE TABLE rules.
+    pub logical_type: ferrolap_types::LogicalType,
+    /// Must be true; NOT NULL is rejected during SQL validation.
+    pub nullable: bool,
+    /// Optional column comment.
+    pub comment: Option<String>,
+    /// Placement among current columns.
+    pub position: ColumnPosition,
+}
+
 /// Validated phase-0 DDL ready for catalog and storage execution.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ddl {
@@ -102,6 +128,24 @@ pub enum Ddl {
     AdminCompactTable {
         /// 目标表名，可带库名。
         name: TableName,
+    },
+    /// Adds one nullable column to a base table.
+    AlterTableAddColumn {
+        /// Target table name.
+        name: TableName,
+        /// Whether an existing column makes this statement a no-op.
+        if_not_exists: bool,
+        /// Column to add.
+        column: AddColumnDefinition,
+    },
+    /// Drops one column from a base table.
+    AlterTableDropColumn {
+        /// Target table name.
+        name: TableName,
+        /// Whether a missing column makes this statement a no-op.
+        if_exists: bool,
+        /// Column name to drop.
+        column: String,
     },
 }
 
