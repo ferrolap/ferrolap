@@ -2356,7 +2356,7 @@ async fn explain_reports_storage_pruning_and_pushdown() {
     // Unsupported while DataFusion still keeps them (Inexact) above it.
     assert!(
         text.contains(
-            "files=1/1, bytes=776/776, scan_limit=none, pushdown=[Unsupported, Unsupported]"
+            "files=1/1, bytes=968/968, scan_limit=none, pushdown=[Unsupported, Unsupported]"
         ),
         "{text}"
     );

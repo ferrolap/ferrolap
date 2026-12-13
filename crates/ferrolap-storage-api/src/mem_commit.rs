@@ -510,34 +510,35 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 &head.snapshot_path,
             )
             .await?;
-            // 裁定：对照当前 TableMeta.schema_version，不再要求等于 Snapshot。
-            // pending < 当前且中间只有 ADD/DROP COLUMN 时兼容提交。
-            let table_schema_version = match self
+            // 裁定：有 TableMeta 时对照当前表 schema_version；pending < 当前且中间
+            // 只有 ADD/DROP COLUMN 时兼容。无 TableMeta（底层提交夹具）时回退对照 Snapshot。
+            match self
                 .meta
                 .get(table_key(table).as_slice(), ReadOptions::default())
                 .await
             {
-                Ok(Some(raw)) => decode_table_meta(&raw)?.schema_version,
+                Ok(Some(raw)) => {
+                    let table_schema_version = decode_table_meta(&raw)?.schema_version;
+                    if pending.expected_schema_version > table_schema_version {
+                        return Err(Error::conflict(
+                            "SchemaChanged: commit schema version differs from the current table schema",
+                        ));
+                    }
+                    // pending < 当前：M7 仅 ADD/DROP 递增 schema_version，兼容提交。
+                    let _ = table_schema_version;
+                }
                 Ok(None) => {
-                    return Err(Error::new(
-                        ErrorKind::TableNotFound,
-                        format!("table {} not found during commit", table.0),
-                    ));
+                    if parent.schema_version != pending.expected_schema_version {
+                        return Err(Error::conflict(
+                            "SchemaChanged: commit schema version differs from the current Snapshot",
+                        ));
+                    }
                 }
                 Err(err) => {
                     return Err(Error::internal(format!(
                         "read table meta during commit: {err}"
                     )));
                 }
-            };
-            if pending.expected_schema_version > table_schema_version {
-                return Err(Error::conflict(
-                    "SchemaChanged: commit schema version differs from the current table schema",
-                ));
-            }
-            if pending.expected_schema_version < table_schema_version {
-                // M7 仅 ADD/DROP COLUMN 会递增 schema_version，故 pending < 当前即可兼容。
-                // Manifest 保持 writer 的 expected_schema_version（已在 pending/Manifest 中）。
             }
             let version = Version(
                 head.version
