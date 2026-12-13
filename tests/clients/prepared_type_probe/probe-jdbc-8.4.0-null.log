@@ -1,0 +1,6 @@
+driver=mysql-connector-j-8.4.0
+url=jdbc:mysql://127.0.0.1:57995/?sslMode=DISABLED&useServerPrepStmts=true&readOnlyPropagatesToServer=false&connectTimeout=10000&socketTimeout=30000
+bound setNull(INTEGER)
+NULL_ERR 0/08S01 Communications link failure
+
+The last packet successfully received from the server was 53 milliseconds ago. The last packet sent successfully to the server was 147 milliseconds ago.
