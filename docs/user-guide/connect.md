@@ -36,7 +36,7 @@ jdbc:mysql://127.0.0.1:PORT/DATABASE?sslMode=DISABLED&readOnlyPropagatesToServer
 
 PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已通过。问候包与认证 OK 包均携带 `SERVER_STATUS_AUTOCOMMIT`。#125 之前的测量中，这两包状态位为 `0x0000`，驱动据此判断服务端已关闭 autocommit，未发送初始化用的 `SET AUTOCOMMIT = 0`，而 `SELECT @@autocommit` 读到 1；该结论依赖当时的 `0x0000`，状态位修复后不再成立。确认会话变量时可执行 `SELECT @@autocommit`。事务语句的行为见下表。[issue #120](https://github.com/ferrolap/ferrolap/issues/120)
 
-其他 PyMySQL 版本、启用 TLS 的连接和服务端预处理的正常执行，本轮未测。测试版本与结果见 [M5 验收记录](../test/m5-acceptance.md)。
+其他 PyMySQL 版本和启用 TLS 的连接，本轮未测。服务端预处理见下文「服务端预处理语句」。测试版本与结果见 [M5 验收记录](../test/m5-acceptance.md)。
 
 ## 已知差异
 
@@ -45,5 +45,38 @@ PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已
 | `SELECT @@max_allowed_packet` | 精确匹配的查询由协议层拦截，固定返回 67108864。实测 Connector/J 批量变量查询也得到 67108864，批量查询走会话变量读取路径。 | [兼容性差异清单](../reference/compatibility-differences.md) |
 | FLOAT / DOUBLE 文本显示 | 使用最短十进制表示，例如 `2.0` 输出为 `2`。 | [#50](https://github.com/ferrolap/ferrolap/pull/50) |
 | 事务语句 | 接受 `BEGIN`、`COMMIT` 和 `ROLLBACK`，每条语句独立提交，回滚后已执行的写入仍可见。 | [#53](https://github.com/ferrolap/ferrolap/pull/53) |
-| `SHOW WARNINGS` | 尚未实现。未知 `SET` 的 OK 包可报告 1 条 warning，随后执行 `SHOW WARNINGS` 返回 1235 / 42000。 | [M7 记录项 PQ-M7-01](../../tests/clients/probe_queries.md) |
+| `SHOW WARNINGS` | 本地 M7 已实现（尚未推送，未合入 `main`）。MySQL 形态的未知系统变量 `SET` 仍执行成功，OK 包的 warning 数为 1；随后 `SHOW WARNINGS` 返回 `Level`、`Code`、`Message` 三列，例如一行 `Warning`、`1193`、`Unknown system variable 'unknown_setting'`。`SHOW WARNINGS` 本身不清空诊断区，可以重复执行并得到同样的结果；之后另一条成功解析并交给会话执行的语句（无论成功还是失败）会先清空诊断区，再记录该语句自己的警告；协议测试覆盖的是随后一条没有警告的成功语句。解析失败或一次请求含多条语句而被拒绝时，诊断区不会被清空。M5 验收时该语句仍返回 1235 / 42000。 | [M7 记录项 PQ-M7-01](../../tests/clients/probe_queries.md)；本地协议测试 `bi_protocol.rs` |
 | `@@session.transaction_read_only`、`@@transaction_read_only` | 查询返回整数 0 或 1，默认 0。`SET SESSION` 只改变当前会话的值，不会启用只读事务。 | [#120](https://github.com/ferrolap/ferrolap/issues/120) |
+
+## 服务端预处理语句
+
+> 本节描述本地 M7 实现，尚未推送，也未合入 `main`。
+
+本地实现已接线 MySQL 协议的 `COM_STMT_PREPARE`、`COM_STMT_EXECUTE` 和 `COM_STMT_CLOSE`：
+
+- `COM_STMT_PREPARE` 目前只接受 `SELECT`。成功时返回语句 ID、参数个数和结果列描述；仓库内的协议测试核对了 PREPARE 返回的结果列与 EXECUTE 结果集的列定义一致。参数列描述仍统一写成 `VAR_STRING`。其他语句类型返回 1235 / 42000。
+- `COM_STMT_EXECUTE` 绑定参数后执行，查询结果以二进制结果行返回。
+- `COM_STMT_CLOSE` 从当前会话移除该语句，按协议不返回响应。关闭之后再用同一语句 ID 执行，按未知语句 ID 处理。
+- 预处理语句只保存在当前会话中，其他会话看不到。
+
+仍不支持的部分：
+
+- `COM_STMT_RESET` 和 `COM_STMT_SEND_LONG_DATA` 返回 1047 / 08S01（`Unknown command`），之后连接仍可继续使用。
+- 语句 ID 未在本连接上成功 PREPARE，或已经 CLOSE 时，`COM_STMT_EXECUTE` 返回 1047 / 08S01，连接仍可继续使用。
+- 参数类型：协议层接受 NULL、整数和 UTF-8 字符串参数；DOUBLE / FLOAT、DATE、TIME、DATETIME / TIMESTAMP 参数，超出有符号 64 位整数范围的无符号整数，以及不是合法 UTF-8 的二进制参数，返回 1235 / 42000。参数个数与语句不一致时返回 1210 / HY000。
+
+以上由仓库内的协议测试和会话层测试覆盖，使用的是测试驱动和原始协议包。Go 驱动、Connector/J（`useServerPrepStmts=true`）和 DBeaver 尚未经客户端矩阵实测，本文不把它们写成已验证。
+
+## `information_schema`
+
+> 本节描述本地 M7 实现，尚未推送，也未合入 `main`。
+
+本地实现提供 `information_schema.schemata`、`information_schema.tables` 和 `information_schema.columns` 三张虚拟表，内容在查询时由 catalog 动态生成，DDL 之后的下一条语句即可看到变化。
+
+- `SHOW DATABASES` 的结果包含 `information_schema`，可以 `USE information_schema`。当前库为 `information_schema` 时，`SHOW TABLES` 列出 `columns`、`schemata`、`tables`，未限定库名的查询也可以访问这三张虚拟表。
+- `information_schema.tables` 中，这三张虚拟表自身的 `TABLE_TYPE` 为 `SYSTEM VIEW`。
+- 库名 `information_schema` 和视图名区分大小写，须写成小写。例如 `USE Information_Schema` 返回 1049 / 42000，`information_schema.TABLES` 返回 1146 / 42S02。
+- `SHOW [FULL] COLUMNS`、`DESC` 和 `DESCRIBE` 可以描述这三张虚拟表，写法可以是 `information_schema.<视图>`，当前库为 `information_schema` 时也可以只写视图名。输出的列名、类型和可空性与 `information_schema.columns` 中这三张虚拟表的记录一致；虚拟表的列没有键和注释。
+- 其他 `information_schema` 视图（例如 `views`）不可用，查询或描述时返回 1146 / 42S02。
+
+`ALTER TABLE ADD/DROP COLUMN` 仍未实现，阶段 0 的 `ALTER TABLE` 仍返回不支持（1235 / 42000）。
