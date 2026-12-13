@@ -1032,9 +1032,12 @@ async fn 预处理先绑定类型后省略类型表仍按原类型解码() {
     assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
     let (_seq, row) = read_packet(&mut stream).await;
     assert_ne!(row[0], 0xfe, "应匹配 id=7");
+    // 二进制行：0x00 + null bitmap + INT(4)。
+    assert!(row.len() >= 6, "row={row:?}");
+    assert_eq!(i32::from_le_bytes(row[2..6].try_into().unwrap()), 7);
     assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
 
-    // 2) 全 NULL 且省略类型表：不得注入 NULL 类型覆盖已绑定类型；空行。
+    // 2) 全 NULL 且省略类型表：保持原包；id = NULL 空行。
     let mut all_null = Vec::new();
     all_null.push(0x17);
     all_null.extend_from_slice(&stmt_id.to_le_bytes());
@@ -1053,9 +1056,7 @@ async fn 预处理先绑定类型后省略类型表仍按原类型解码() {
     assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
     assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
 
-    // 3) 再省略类型表并带非 NULL：不得回 1210（fixup 保持原包）。
-    // opensrv 在 new_params_bound=0 时不会跳过标志字节，值解码本身不在本断言范围；
-    // 包保持与不回 1210 由单元测试与此处错误码共同覆盖。
+    // 3) 再省略类型表并绑定非 NULL 值 1：应按先前 LONGLONG 解码，返回 id=1。
     let mut again = Vec::new();
     again.push(0x17);
     again.extend_from_slice(&stmt_id.to_le_bytes());
@@ -1068,16 +1069,20 @@ async fn 预处理先绑定类型后省略类型表仍按原类型解码() {
     let (_seq, col_count) = read_packet(&mut stream).await;
     assert_ne!(
         col_count[0], 0xff,
-        "省略类型表的非 NULL 不得回 1210: {:?}",
+        "省略类型表的非 NULL 应成功: {:?}",
         col_count
     );
-    // 消费完本轮结果集（可能因 opensrv 标志字节问题而无行）。
     let _ = read_packet(&mut stream).await;
     assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
-    let (_seq, maybe_row) = read_packet(&mut stream).await;
-    if maybe_row[0] != 0xfe {
-        assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
-    }
+    let (_seq, row) = read_packet(&mut stream).await;
+    assert_ne!(row[0], 0xfe, "应返回匹配行，row={row:?}");
+    assert!(row.len() >= 6, "row={row:?}");
+    assert_eq!(
+        i32::from_le_bytes(row[2..6].try_into().unwrap()),
+        1,
+        "第三步应按先前类型解出参数 1，row={row:?}"
+    );
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
 
     write_packet(&mut stream, 0, &[0x0e]).await;
     assert_eq!(read_packet(&mut stream).await.1[0], 0x00);

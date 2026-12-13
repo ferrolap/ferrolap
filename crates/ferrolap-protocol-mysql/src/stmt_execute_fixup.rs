@@ -9,10 +9,14 @@
 //!
 //! Only a client-supplied type table (`new_params_bound = 1`) counts as
 //! "types already bound". Injected NULL types for the all-NULL panic fix must
-//! not be recorded as client-bound, or a later omitted-type EXECUTE with
-//! non-NULL values would be decoded as NULL.
+//! not be recorded as client-bound.
+//!
+//! The pinned opensrv does not skip the `new_params_bound` byte when it is 0,
+//! so a later omitted-type EXECUTE with non-NULL values would mis-decode.
+//! When the client previously bound types, this module rewrites such packets
+//! to re-insert the saved client type table before the value bytes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
@@ -27,8 +31,8 @@ const MYSQL_TYPE_NULL: u8 = 0x06;
 #[derive(Debug, Default)]
 pub struct StmtExecuteFixup {
     param_counts: Mutex<HashMap<u32, u16>>,
-    /// Statement ids for which the client itself sent `new_params_bound = 1`.
-    had_types: Mutex<HashSet<u32>>,
+    /// Client-supplied type tables (`new_params_bound = 1`), 2 bytes per param.
+    client_types: Mutex<HashMap<u32, Vec<u8>>>,
     missing_type_error: Mutex<Option<u32>>,
 }
 
@@ -49,7 +53,7 @@ impl StmtExecuteFixup {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&stmt_id);
-        self.had_types
+        self.client_types
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&stmt_id);
@@ -83,18 +87,26 @@ impl StmtExecuteFixup {
             .copied()
     }
 
-    fn mark_had_types(&self, stmt_id: u32) {
-        self.had_types
+    fn store_client_types(&self, stmt_id: u32, types: Vec<u8>) {
+        self.client_types
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(stmt_id);
+            .insert(stmt_id, types);
     }
 
-    fn had_types(&self, stmt_id: u32) -> bool {
-        self.had_types
+    fn client_types(&self, stmt_id: u32) -> Option<Vec<u8>> {
+        self.client_types
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&stmt_id)
+            .get(&stmt_id)
+            .cloned()
+    }
+
+    fn had_client_types(&self, stmt_id: u32) -> bool {
+        self.client_types
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&stmt_id)
     }
 
     fn set_missing_type_error(&self, stmt_id: u32) {
@@ -148,13 +160,19 @@ impl StmtExecuteFixup {
             (byte & (1u8 << (index % 8))) != 0
         });
         let new_params_bound = payload[bound_flag_index];
+        let type_bytes_len = 2 * usize::from(param_count);
         if new_params_bound != 0 {
             // Only a client-supplied type table counts as bound types.
-            self.mark_had_types(stmt_id);
+            let types_start = bound_flag_index + 1;
+            let types_end = types_start + type_bytes_len;
+            if payload.len() < types_end {
+                return false;
+            }
+            self.store_client_types(stmt_id, payload[types_start..types_end].to_vec());
             return false;
         }
         if all_null {
-            if self.had_types(stmt_id) {
+            if self.had_client_types(stmt_id) {
                 // Client already bound real types; opensrv will reuse them.
                 // Do not inject MYSQL_TYPE_NULL or those types would be lost.
                 return false;
@@ -169,9 +187,15 @@ impl StmtExecuteFixup {
             }
             return true;
         }
-        if self.had_types(stmt_id) {
-            // Prior client EXECUTE already supplied types; opensrv keeps them.
-            return false;
+        if let Some(types) = self.client_types(stmt_id) {
+            // opensrv leaves the new_params_bound=0 byte in the value stream.
+            // Re-insert the saved client type table so values decode correctly.
+            let values = payload[bound_flag_index + 1..].to_vec();
+            payload.truncate(bound_flag_index);
+            payload.push(1);
+            payload.extend_from_slice(&types);
+            payload.extend_from_slice(&values);
+            return true;
         }
         // Missing types with non-NULL values: force a safe all-NULL typed
         // packet so opensrv does not panic, then surface 1210 in on_execute.
@@ -302,7 +326,7 @@ mod tests {
         );
         assert!(!fixup.take_missing_type_error(1));
         // Injected NULL types must not count as client-bound.
-        assert!(!fixup.had_types(1));
+        assert!(!fixup.had_client_types(1));
     }
 
     #[test]
@@ -322,7 +346,7 @@ mod tests {
                 0x17, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff, 0x01, 0x06, 0x00,
             ]
         );
-        assert!(!fixup.had_types(2));
+        assert!(!fixup.had_client_types(2));
     }
 
     #[test]
@@ -336,12 +360,12 @@ mod tests {
         let mut first = original.clone();
         assert!(fixup.rewrite_client_payload(&mut first));
         assert!(fixup.take_missing_type_error(5));
-        assert!(!fixup.had_types(5));
+        assert!(!fixup.had_client_types(5));
 
         let mut second = original;
         assert!(fixup.rewrite_client_payload(&mut second));
         assert!(fixup.take_missing_type_error(5));
-        assert!(!fixup.had_types(5));
+        assert!(!fixup.had_client_types(5));
         assert_eq!(
             second,
             vec![
@@ -351,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn after_client_bound_types_keeps_all_null_and_later_non_null_omitted() {
+    fn after_client_bound_types_keeps_all_null_and_reinjects_types_for_non_null() {
         let fixup = StmtExecuteFixup::new();
         fixup.record_prepare(3, 1);
         // Client binds LONGLONG once.
@@ -360,7 +384,8 @@ mod tests {
             0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
         assert!(!fixup.rewrite_client_payload(&mut first));
-        assert!(fixup.had_types(3));
+        assert!(fixup.had_client_types(3));
+        assert_eq!(fixup.client_types(3).unwrap(), vec![0x08, 0x00]);
 
         // All-NULL with types omitted: keep original so opensrv retains LONGLONG.
         let mut all_null = vec![
@@ -370,33 +395,21 @@ mod tests {
         assert!(!fixup.rewrite_client_payload(&mut all_null));
         assert_eq!(all_null, before);
         assert!(!fixup.take_missing_type_error(3));
-        assert!(fixup.had_types(3));
+        assert!(fixup.had_client_types(3));
 
-        // Later omitted-type non-NULL: also keep original; opensrv reuses LONGLONG.
+        // Later omitted-type non-NULL: reinject saved LONGLONG type table; values unchanged.
         let mut second = vec![
             0x17, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
-        let before = second.clone();
-        assert!(!fixup.rewrite_client_payload(&mut second));
-        assert_eq!(second, before);
-        assert!(!fixup.take_missing_type_error(3));
-    }
-
-    #[test]
-    fn keeps_packet_when_types_were_bound_earlier() {
-        let fixup = StmtExecuteFixup::new();
-        fixup.record_prepare(3, 1);
-        let mut first = vec![
-            0x17, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00,
-            0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        assert!(!fixup.rewrite_client_payload(&mut first));
-        let mut second = vec![
-            0x17, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        assert!(!fixup.rewrite_client_payload(&mut second));
+        assert!(fixup.rewrite_client_payload(&mut second));
+        assert_eq!(
+            second,
+            vec![
+                0x17, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00,
+                0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]
+        );
         assert!(!fixup.take_missing_type_error(3));
     }
 
@@ -407,5 +420,6 @@ mod tests {
         let mut close = vec![0x19, 0x04, 0x00, 0x00, 0x00];
         assert!(!fixup.rewrite_client_payload(&mut close));
         assert_eq!(fixup.param_count(4), None);
+        assert!(!fixup.had_client_types(4));
     }
 }
