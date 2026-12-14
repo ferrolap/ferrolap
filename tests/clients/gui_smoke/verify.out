@@ -1,0 +1,33 @@
+connected product=MySQL version=8.0.33-ferrolap driver=mysql-connector-j-8.2.0 (Revision: 06a1f724497fd81c6a659131fda822c9e5085b6c)
+SQL: SELECT id, label, amount FROM m7_gui_smoke.orders ORDER BY id
+  row: id=1 label=a amount=1.50
+  row: id=2 label=b amount=2.25
+  ok rows=2
+SQL: SELECT id, label, amount FROM m7_gui_smoke.orders ORDER BY id LIMIT 0, 200
+  ERR 1064 42000 sql parser error: Expected: end of statement, found: , at Line: 1, Column: 70
+SQL: SELECT id, label, amount FROM m7_gui_smoke.orders ORDER BY id LIMIT 200
+  row: id=1 label=a amount=1.50
+  row: id=2 label=b amount=2.25
+  ok rows=2
+SQL: SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='m7_gui_smoke' AND TABLE_NAME='orders' ORDER BY ORDINAL_POSITION
+  row: COLUMN_NAME=id COLUMN_TYPE=INT
+  row: COLUMN_NAME=label COLUMN_TYPE=VARCHAR(20)
+  row: COLUMN_NAME=amount COLUMN_TYPE=DECIMAL(10,2)
+  ok rows=3
+SQL: SHOW TABLES FROM m7_gui_smoke
+  ERR 1235 42000 statement is not implemented in the M2 session
+SQL: SHOW FULL TABLES FROM m7_gui_smoke
+  ERR 1235 42000 statement is not implemented in the M2 session
+SQL: SHOW FULL COLUMNS FROM m7_gui_smoke.orders
+  row: Field=id Type=INT Collation=null Null=NO Key=MUL Default=null Extra= Privileges= Comment=pk
+  row: Field=label Type=VARCHAR(20) Collation=null Null=YES Key= Default=null Extra= Privileges= Comment=
+  row: Field=amount Type=DECIMAL(10,2) Collation=null Null=YES Key= Default=null Extra= Privileges= Comment=
+  ok rows=3
+DatabaseMetaData.getTables(m7_gui_smoke)
+  m7_gui_smoke / null / orders / TABLE
+  ok rows=1
+DatabaseMetaData.getColumns(m7_gui_smoke, orders)
+  id INT
+  label VARCHAR
+  amount DECIMAL
+  ok rows=3
