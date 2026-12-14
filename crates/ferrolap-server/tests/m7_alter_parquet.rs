@@ -427,3 +427,165 @@ async fn alter_survives_compaction_on_parquet_columnar() {
     );
     server.close();
 }
+
+/// 删除列后不重加，再经 Compaction：被替换的输入文件须含删除前写入的 Extra
+/// 旧值；Compaction 之后 Extra 仍不可见。
+#[tokio::test(flavor = "multi_thread")]
+async fn alter_drop_without_readd_stays_hidden_across_compaction_on_parquet_columnar() {
+    // enabled 默认 false，避免后台在 ADMIN 前先合并；显式压低 min_merge_count。
+    let dir = ScratchDir::new("drop-compact");
+    let config = dir.config("[storage.compaction]\nmin_merge_count = 2\nmax_merge_count = 16\n");
+    let server = start(&config);
+    assert!(
+        server.reads_parquet_directly(),
+        "须走 ferrolapd 的 Parquet 扫描装配"
+    );
+
+    sql(&server, CREATE).await;
+    // schema_version 0 只写 1 个文件，低于 min_merge_count，不会形成可合并的更小版本分组。
+    sql(&server, "INSERT INTO T VALUES (1, 'v0')").await;
+
+    sql(&server, "ALTER TABLE T ADD COLUMN Extra INT").await;
+    let version_with_extra = table_meta(&server).await.schema_version;
+    assert_eq!(version_with_extra, 1);
+
+    // Extra 存在期间写 3 个文件，每个都带 Extra 的旧值。
+    for (id, extra) in [(2, 50), (3, 51), (4, 52)] {
+        sql(
+            &server,
+            &format!("INSERT INTO T (Id, Name, Extra) VALUES ({id}, 'x', {extra})"),
+        )
+        .await;
+    }
+    assert_eq!(
+        sql(&server, "SELECT Id, Extra FROM T ORDER BY Id").await,
+        [["1", "NULL"], ["2", "50"], ["3", "51"], ["4", "52"]],
+        "删除前须能读到 Extra 旧值"
+    );
+
+    let table = table_id(&server).await;
+    let before = data_files_with_schema_version(&server, table).await;
+    let v0: Vec<_> = before.iter().filter(|(_, v)| *v == 0).collect();
+    let extra_era: Vec<_> = before
+        .iter()
+        .filter(|(_, v)| *v == version_with_extra)
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert_eq!(v0.len(), 1, "{before:?}");
+    assert_eq!(extra_era.len(), 3, "{before:?}");
+    assert_eq!(before.len(), 4, "{before:?}");
+
+    for path in &extra_era {
+        assert_parquet_object(&server, path).await;
+    }
+    assert_parquet_object(&server, &v0[0].0).await;
+
+    // 直接读这 3 个 schema_version 1 的 Parquet 输入文件，确认文件本身保存了 Extra 旧值。
+    let mut old_values = Vec::new();
+    for path in &extra_era {
+        let values = parquet_int_column(&server, path, "Extra")
+            .await
+            .unwrap_or_else(|| panic!("Extra 存在期间写入的文件应含 Extra 列: {path}"));
+        old_values.extend(values.into_iter().flatten());
+    }
+    old_values.sort_unstable();
+    assert_eq!(old_values, [50, 51, 52]);
+
+    // 删除后不重加。
+    sql(&server, "ALTER TABLE T DROP COLUMN Extra").await;
+    let meta = table_meta(&server).await;
+    assert!(
+        meta.columns.iter().all(|c| c.name != "Extra"),
+        "DROP 后表结构不得含 Extra: {:?}",
+        meta.columns
+    );
+
+    let snap_before = snapshot(&server, table).await;
+    let num_files_before = snap_before.summary.num_files;
+    assert_eq!(num_files_before, 4);
+
+    let rows = sql(&server, "ADMIN COMPACT TABLE T").await;
+    assert_eq!(rows[0][0], "STARTED", "Compaction 必须真正启动: {rows:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let after = data_files_with_schema_version(&server, table).await;
+        let replaced = extra_era
+            .iter()
+            .all(|path| after.iter().all(|(p, _)| p != path));
+        let snap = snapshot(&server, table).await;
+        if replaced && snap.summary.num_files < num_files_before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Compaction 未在限时内替换含 Extra 旧值的输入文件: before={before:?} after={after:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let after = data_files_with_schema_version(&server, table).await;
+    for path in &extra_era {
+        assert!(
+            after.iter().all(|(p, _)| p != path),
+            "含 Extra 旧值的输入文件 {path} 应被 Compaction 替换: {after:?}"
+        );
+    }
+    assert!(
+        after.iter().any(|(p, v)| p == &v0[0].0 && *v == 0),
+        "{after:?}"
+    );
+    let outputs: Vec<_> = after
+        .iter()
+        .filter(|(p, _)| before.iter().all(|(q, _)| q != p))
+        .collect();
+    assert!(
+        !outputs.is_empty(),
+        "Compaction 应产生新的输出文件: {after:?}"
+    );
+    assert!(
+        after.len() < before.len(),
+        "Compaction 后文件数应减少: before={before:?} after={after:?}"
+    );
+    for (path, _) in &after {
+        assert_parquet_object(&server, path).await;
+    }
+
+    // Compaction 之后 SELECT * 仍不含已删除且未重加的 Extra。
+    let QueryOutput::Rows { schema, mut stream } = exec_rows(&server, "SELECT * FROM T").await
+    else {
+        panic!("expected rows");
+    };
+    while let Some(batch) = stream.next().await {
+        let _ = batch.unwrap();
+    }
+    assert_eq!(
+        schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>(),
+        ["Id", "Name"],
+        "Compaction 后 SELECT * 不得含已删除的 Extra: {schema:?}"
+    );
+    assert_eq!(
+        sql(&server, "SELECT * FROM T ORDER BY Id").await,
+        [["1", "v0"], ["2", "x"], ["3", "x"], ["4", "x"]],
+        "Compaction 后各行数据须保持"
+    );
+
+    // 直接查询已删除列应报列不存在。
+    let session = server.open_embedded_session();
+    session.execute_sql("USE M7").await.unwrap();
+    let err = session
+        .execute_sql("SELECT Extra FROM T")
+        .await
+        .err()
+        .expect("Compaction 后引用已删除且未重加的列应失败");
+    assert_eq!(
+        err.kind(),
+        &ferrolap_common::ErrorKind::ColumnNotFound,
+        "{err}"
+    );
+    server.close();
+}

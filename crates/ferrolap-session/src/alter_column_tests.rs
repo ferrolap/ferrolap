@@ -810,3 +810,171 @@ async fn alter_survives_compaction() {
         assert!(extra.is_null(i), "row {i} Extra must be NULL after re-add");
     }
 }
+
+/// 删除列后不重加，再经 Compaction：被替换的输入文件须含删除前写入的 Extra
+/// 旧值；Compaction 之后 Extra 仍不可见。
+#[tokio::test]
+async fn alter_drop_without_readd_stays_hidden_across_compaction() {
+    // enabled=false：避免后台在 ADMIN 前先合并；ADMIN COMPACT 仍可启动。
+    let engine =
+        engine_mem_compaction("[storage.compaction]\nmin_merge_count = 2\nmax_merge_count = 16\n");
+    let session = engine.open_embedded_session();
+    for sql in [
+        "CREATE DATABASE Db",
+        "USE Db",
+        "CREATE TABLE T (Id INT NOT NULL)",
+    ] {
+        session.execute_sql(sql).await.unwrap();
+    }
+    // schema_version 0 只写 1 个文件，低于 min_merge_count，不会形成可合并的更小版本分组。
+    session
+        .execute_sql("INSERT INTO T VALUES (1)")
+        .await
+        .unwrap();
+    session
+        .execute_sql("ALTER TABLE T ADD COLUMN Extra INT")
+        .await
+        .unwrap();
+    let version_with_extra = table_meta(&engine).await.schema_version;
+    assert_eq!(version_with_extra, 1);
+    // Extra 存在期间写 3 个文件，每个都带 Extra 的旧值。
+    for (id, extra) in [(2, 50), (3, 51), (4, 52)] {
+        session
+            .execute_sql(&format!("INSERT INTO T (Id, Extra) VALUES ({id}, {extra})"))
+            .await
+            .unwrap();
+    }
+
+    let before = data_files_with_schema_version(&engine).await;
+    let v0: Vec<_> = before.iter().filter(|(_, v)| *v == 0).collect();
+    let extra_era: Vec<_> = before
+        .iter()
+        .filter(|(_, v)| *v == version_with_extra)
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert_eq!(v0.len(), 1, "{before:?}");
+    assert_eq!(extra_era.len(), 3, "{before:?}");
+    assert_eq!(before.len(), 4, "{before:?}");
+
+    // 删除前直接读将被合并的输入文件，确认文件确实保存了 Extra 旧值。
+    let mut old_values = Vec::new();
+    for path in &extra_era {
+        let values = ipc_int_column(&engine, path, "Extra")
+            .await
+            .unwrap_or_else(|| panic!("Extra 存在期间写入的文件应含 Extra 列: {path}"));
+        old_values.extend(values.into_iter().flatten());
+    }
+    old_values.sort_unstable();
+    assert_eq!(old_values, [50, 51, 52]);
+
+    // 删除后不重加。
+    session
+        .execute_sql("ALTER TABLE T DROP COLUMN Extra")
+        .await
+        .unwrap();
+    let meta = table_meta(&engine).await;
+    assert!(
+        meta.columns.iter().all(|c| c.name != "Extra"),
+        "DROP 后表结构不得含 Extra: {:?}",
+        meta.columns
+    );
+
+    let (_, snap_before) = current_snapshot(&engine).await;
+    let num_files_before = snap_before.summary.num_files;
+    assert_eq!(num_files_before, 4);
+
+    let output = session.execute_sql("ADMIN COMPACT TABLE T").await.unwrap();
+    let QueryOutput::Rows { mut stream, .. } = output else {
+        panic!("expected rows");
+    };
+    let status_batch = stream.next().await.unwrap().unwrap();
+    assert!(stream.next().await.is_none());
+    let status = status_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0);
+    assert_eq!(status, "STARTED", "Compaction 必须真正启动");
+
+    let table = table_meta(&engine).await;
+    let start = std::time::Instant::now();
+    loop {
+        let occupied = engine
+            .compaction_inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&table.id);
+        let after = data_files_with_schema_version(&engine).await;
+        let replaced = extra_era
+            .iter()
+            .all(|path| after.iter().all(|(p, _)| p != path));
+        let (_, snap) = current_snapshot(&engine).await;
+        if !occupied && replaced && snap.summary.num_files < num_files_before {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            panic!(
+                "Compaction 未在限时内替换文件: inflight={occupied}, before={before:?}, after={after:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let after = data_files_with_schema_version(&engine).await;
+    // 带 Extra 旧值的 3 个输入文件必须全部被替换掉。
+    for path in &extra_era {
+        assert!(
+            after.iter().all(|(p, _)| p != path),
+            "含 Extra 旧值的输入文件 {path} 应被 Compaction 替换: {after:?}"
+        );
+    }
+    // schema_version 0 的单个文件不参与合并，仍保留。
+    assert!(
+        after.iter().any(|(p, v)| p == &v0[0].0 && *v == 0),
+        "{after:?}"
+    );
+    let outputs: Vec<_> = after
+        .iter()
+        .filter(|(p, _)| before.iter().all(|(q, _)| q != p))
+        .collect();
+    assert!(
+        !outputs.is_empty(),
+        "Compaction 应产生新的输出文件: {after:?}"
+    );
+    assert!(
+        after.len() < before.len(),
+        "Compaction 后文件数应减少: before={before:?} after={after:?}"
+    );
+
+    // Compaction 之后 SELECT * 仍不含已删除且未重加的 Extra。
+    let QueryOutput::Rows { schema, mut stream } =
+        session.execute_sql("SELECT * FROM T").await.unwrap()
+    else {
+        panic!("expected rows");
+    };
+    while let Some(batch) = stream.next().await {
+        let _ = batch.unwrap();
+    }
+    assert_eq!(
+        schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>(),
+        ["Id"],
+        "Compaction 后 SELECT * 不得含已删除的 Extra: {schema:?}"
+    );
+    assert_eq!(
+        select_ids(&session, "SELECT Id FROM T ORDER BY Id").await,
+        [Some(1), Some(2), Some(3), Some(4)]
+    );
+
+    // 直接查询已删除列应报列不存在。
+    let err = session
+        .execute_sql("SELECT Extra FROM T")
+        .await
+        .err()
+        .expect("Compaction 后引用已删除且未重加的列应失败");
+    assert_eq!(err.kind(), &ErrorKind::ColumnNotFound, "{err}");
+}
