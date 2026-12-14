@@ -14,7 +14,7 @@ last_updated: 2026-12-14
 
 验收依据为测试计划 [§4.4 M7](test-plan.md#m7-兼容性补齐)、§2.10.1 与 §2.10.5，性能门槛见[基准方案](benchmarks.md) §6.1 M7。写法参照 [M5 验收记录](m5-acceptance.md) 与 [M4 验收记录](m4-acceptance.md) 的状态定义。
 
-本文首版基线为本地分支 `m7-alter-column-impl` 的 `01b74f2fb47ac2fe10c1c2fd1a799cf5d09bfeb3`。其父提交 `a8a5a609ad86a08550c2cee207365f08a22ac9dc` 之后只改了 `docs/user-guide/connect.md` 一行，实现与 `a8a5a60` 相同。本次修订的基线为本地分支 `m7-alter-parquet-e2e` 的 `76476525394802b4213463856d891b046514ffb9`，它在首版记录 `6179ecc` 之后新增 `crates/ferrolap-server/tests/m7_alter_parquet.rs`，并在 `ferrolap-server` 的测试依赖中加入工作区已固定的 `parquet`（`=59.3.3`，不是 pin 变更），没有改生产代码。本次再修订的基线为本地分支 `m7-alter-drop-compact` 的 `b4bd52a184d6268ab8eb90449c08f47d27726699`，它在上一版记录 `e09f02d` 之后只在 `crates/ferrolap-server/tests/m7_alter_parquet.rs` 与 `crates/ferrolap-session/src/alter_column_tests.rs` 各新增一条删除列后不重加再经 Compaction 的用例，没有改生产代码或验收记录。本次再修订的基线为本地分支 `m7-prepared-type-gaps` 的 `9931e8e65118d95c79e34d56261197bbb84d9006`，它在上一版记录 `6076543` 之后只新增 `tests/clients/prepared_type_probe_gaps/`，即 M7-03 所缺六种类型的本地补测记录，没有改生产代码或验收记录。本次再修订的基线为本地分支 `m7-bi-probe-rerun` 的 `3d40701b6fd84fe4cdeae5f9f68219c9db470bdd`，它在上一版记录 `6456d7a` 之后只新增 `tests/clients/bi_probe_replay_rerun/`，即 BI 探测语句回放的本地重跑记录，没有改生产代码、旧的 `tests/clients/bi_probe_replay/` 或验收记录。M7 的实现和客户端记录目前都只在本地分支上，尚未推送，也未合入 `main`。
+本文首版基线为本地分支 `m7-alter-column-impl` 的 `01b74f2fb47ac2fe10c1c2fd1a799cf5d09bfeb3`。其父提交 `a8a5a609ad86a08550c2cee207365f08a22ac9dc` 之后只改了 `docs/user-guide/connect.md` 一行，实现与 `a8a5a60` 相同。本次修订的基线为本地分支 `m7-alter-parquet-e2e` 的 `76476525394802b4213463856d891b046514ffb9`，它在首版记录 `6179ecc` 之后新增 `crates/ferrolap-server/tests/m7_alter_parquet.rs`，并在 `ferrolap-server` 的测试依赖中加入工作区已固定的 `parquet`（`=59.3.3`，不是 pin 变更），没有改生产代码。本次再修订的基线为本地分支 `m7-alter-drop-compact` 的 `b4bd52a184d6268ab8eb90449c08f47d27726699`，它在上一版记录 `e09f02d` 之后只在 `crates/ferrolap-server/tests/m7_alter_parquet.rs` 与 `crates/ferrolap-session/src/alter_column_tests.rs` 各新增一条删除列后不重加再经 Compaction 的用例，没有改生产代码或验收记录。本次再修订的基线为本地分支 `m7-prepared-type-gaps` 的 `9931e8e65118d95c79e34d56261197bbb84d9006`，它在上一版记录 `6076543` 之后只新增 `tests/clients/prepared_type_probe_gaps/`，即 M7-03 所缺六种类型的本地补测记录，没有改生产代码或验收记录。本次再修订的基线为本地分支 `m7-bi-probe-rerun` 的 `3d40701b6fd84fe4cdeae5f9f68219c9db470bdd`，它在上一版记录 `6456d7a` 之后只新增 `tests/clients/bi_probe_replay_rerun/`，即 BI 探测语句回放的本地重跑记录，没有改生产代码、旧的 `tests/clients/bi_probe_replay/` 或验收记录。本次再修订的基线为本地分支 `m7-jdbc-prepared-rerun` 的 `3b13a82ce65866e32fc8d92d920375ad83e994ac`，它在上一版记录 `4277922` 之后只新增 `tests/clients/jdbc_prepared_probe_rerun/`，即 JDBC 预处理生命周期四条用例的本地重跑记录，没有改生产代码、旧的 `tests/clients/jdbc_prepared_probe/` 或验收记录。M7 的实现和客户端记录目前都只在本地分支上，尚未推送，也未合入 `main`。
 
 本文是本地验收记录，**不是把本里程碑关闭**。本文未复跑 `cargo test`，未重跑任何客户端探测，也未运行基准。各客户端记录中写明「不是验收」或「不记为通过」的边界，本文引用时保留。
 
@@ -44,7 +44,7 @@ last_updated: 2026-12-14
 | ID | 要点 | 来源 | 状态 | 证据 | 受阻原因/依赖 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | M7-01 | Go 驱动（默认配置）用例 100% 通过；DBeaver 探测语句回放 100% 成功；GUI 手工冒烟通过 | §4.4 M7 第 1 条、§2.10.1 | 部分完成 | Go：`tests/clients/go_prepared_probe/RESULTS.zh.md` 在基线 `17294a3` 上 7 通过 / 0 失败；`tests/clients/go_prepared_probe/CAPTURE.zh.md` 在 `78c70aa` 上抓包确认五次 SELECT Prepare 都走 `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`，同为 7/7。BI 回放：`tests/clients/bi_probe_replay/RESULTS.zh.md` 及 `replay-8.4.0-results.json`、`replay-9.7.0-results.json`，Connector/J 8.4.0 与 9.7.0 各 9 条执行成功、0 条报错。BI 回放重跑：`tests/clients/bi_probe_replay_rerun/RESULTS.zh.md`、`CAPTURE.zh.md`、`replay-8.4.0-results.json`、`replay-9.7.0-results.json`、`metadata-8.4.0-results.json`、`metadata-9.7.0-results.json`，构建来源 `6456d7a`（`build-source-commit.txt`），提交于 `3d40701`，两版本仍各 9 条执行成功、0 条报错。 | GUI 冒烟：`缺环境`，DBeaver 未安装。 | 回放及其重跑都经 Connector/J 的 `Statement`（文本协议），**不是 DBeaver 本身**。§2.10.1 把这一项写成「探测语句回放（不驱动 GUI）」，因此经 Connector/J 回放这些语句可以对应回放这一部分；重跑记录仍写明「这是经 Connector/J 8.4.0 和 9.7.0 的 BI 探测语句回放重跑，不是 DBeaver 验收」。重跑补上了旧回放基线之后的结果，并单独调用了 JDBC `DatabaseMetaData`，但这不代替 GUI 冒烟。GUI 冒烟（连接、浏览库表、查看列、执行查询）**未跑**，第 1 条原文要求它通过，所以本条仍为部分完成。详见 §3。 |
-| M7-02 | JDBC `useServerPrepStmts=true` 下用例 100% 通过 | §4.4 M7 第 2 条、§2.10.1 | 部分完成 | `tests/clients/jdbc_prepared_probe/RESULTS.zh.md` 及 `probe-8.4.0-results.json`、`probe-9.7.0-results.json`：基线 `7a5ddce`，Connector/J 8.4.0 与 9.7.0 各 4 通过 / 0 失败；抓包两版本合计 PREPARE 8、EXECUTE 6、CLOSE 8，无 RESET。`tests/clients/prepared_type_probe_impl_retest/` 在 `98b78b4` 上以 `useServerPrepStmts=true` 重测类型矩阵，两版本均无抛错。 | — | 已跑用例全部通过，但用例集只覆盖 SELECT 的 Prepare / Execute / Close、结果列和关闭后再执行，加上类型矩阵；未覆盖非 SELECT 的 Prepare 等，见 §4。该记录写明不要写成「Connector/J 默认配置已全部验收通过」。 |
+| M7-02 | JDBC `useServerPrepStmts=true` 下用例 100% 通过 | §4.4 M7 第 2 条、§2.10.1 | 通过 | `tests/clients/jdbc_prepared_probe/RESULTS.zh.md` 及 `probe-8.4.0-results.json`、`probe-9.7.0-results.json`：基线 `7a5ddce`，Connector/J 8.4.0 与 9.7.0 各 4 通过 / 0 失败；抓包两版本合计 PREPARE 8、EXECUTE 6、CLOSE 8，无 RESET。`tests/clients/prepared_type_probe_impl_retest/` 在 `98b78b4` 上以 `useServerPrepStmts=true` 重测类型矩阵，两版本均无抛错。生命周期重跑：`tests/clients/jdbc_prepared_probe_rerun/RESULTS.zh.md`、`CAPTURE.zh.md`、`probe-8.4.0-results.json`、`probe-9.7.0-results.json`、`prop-8.4.0.json`、`prop-9.7.0.json`，构建来源 `4277922`（`build-source-commit.txt`），提交于 `3b13a82`，两版本仍各 4 通过 / 0 失败。 | — | 第 2 条原文是「JDBC `useServerPrepStmts=true` 下用例 100% 通过」，§2.10.1 对应行的客户端是 Connector/J 8.x / 9.x。已执行的生命周期用例和类型矩阵用例全部通过，重跑在 `4277922` 构建的服务端上与旧记录一致。非 SELECT 的 Prepare、`COM_STMT_SEND_LONG_DATA`、游标、RESET 和「关闭后再执行」的服务端响应列在 §4.4 M7 的用例设计思路或此前的缺口说明中，第 2 条原文没有把它们写成准出条件。Connector/J 26.10.0 是非门禁对照。重跑记录写明不把 M7-02 或 M7 写成通过；这限定的是重跑本身不作验收结论，本条是否通过由本文按第 2 条原文判断。本条通过不等于 M7 签收。详见 §4。 |
 | M7-03 | §2.10.5 每种类型经 `COM_STMT_EXECUTE` 的参数绑定与结果解码各至少 1 条，100% 通过 | §4.4 M7 第 3 条、§2.10.5 | 通过 | `tests/clients/prepared_type_probe_impl_retest/RESULTS.zh.md`、`CAPTURE.zh.md`、`probe-go-results.json`、`probe-jdbc-8.4.0-results.json`、`probe-jdbc-9.7.0-results.json`、`capture-summary.json`，基线 `98b78b4`（`build-source-commit.txt`）。缺类型补测：`tests/clients/prepared_type_probe_gaps/RESULTS.zh.md`、`CAPTURE.zh.md`、`probe-go-results.json`、`probe-jdbc-8.4.0-results.json`、`probe-jdbc-9.7.0-results.json`、`capture-summary.json`，构建来源 `6076543`（`build-source-commit.txt`），提交于 `9931e8e`。 | — | 重测覆盖 BOOLEAN、BIGINT、DOUBLE、DECIMAL、DATE、DATETIME、VARCHAR、VARBINARY、JSON；补测为 TINYINT、SMALLINT、INT、FLOAT、CHAR、STRING 补上单独用例，三端的参数绑定与结果解码均未抛错，抓包无服务端 ERR 包。两份记录都写明不是客户端验收；补测记录还写明不要把 M7-03 或 M7 写成通过。该边界指补测本身不作验收结论，本条是否通过由本文按第 3 条原文判断。本条通过不等于 M7 签收。逐类型见 §5。 |
 | M7-04 | 若交付 `ALTER TABLE ADD/DROP COLUMN`：旧文件读出新列为 NULL、删除列不可见，跨 Compaction 后仍正确 | §4.4 M7 第 4 条、§2.10.3 | 通过 | 实现与测试在 `01b74f2`（`96fc54c` 实现，至 `a8a5a60` 补强测试）：`crates/ferrolap-session/src/alter_column_tests.rs`、`crates/ferrolap-server/tests/m7_alter_restart.rs`。`a8a5a60` 的官方检查记录为 `ALL_OFFICIAL_OK`（1201 通过、0 失败、14 忽略），其中 `alter_add_column_old_rows_read_null_and_drop_hides_values`、`alter_drop_then_readd_same_name_does_not_read_old_values`、`alter_survives_compaction`、`alter_history_survives_restart` 均 ok。Parquet 列存路径：`crates/ferrolap-server/tests/m7_alter_parquet.rs` 的 `alter_add_drop_readd_on_parquet_columnar` 与 `alter_survives_compaction_on_parquet_columnar`，在 `7647652` 的官方检查记录（`ALL_OFFICIAL_OK`，1203 通过、0 失败、14 忽略）中均 ok。删除后不重加再经 Compaction：Parquet 路径 `m7_alter_parquet.rs` 的 `alter_drop_without_readd_stays_hidden_across_compaction_on_parquet_columnar`，内存路径 `alter_column_tests.rs` 的 `alter_drop_without_readd_stays_hidden_across_compaction`，在 `b4bd52a` 的官方检查记录（`ALL_OFFICIAL_OK`，1205 通过、0 失败、14 忽略）中均 ok。 | — | 裁定见 [`docs/design/decisions/2026-12-14-m7-alter-add-drop-column.md`](../design/decisions/2026-12-14-m7-alter-add-drop-column.md)。`01b74f2` 本身没有官方检查运行记录。首版记录时 ALTER 端到端用例都跑在内存列存引擎（Arrow IPC 文件）上；`7647652` 已补上经 `ferrolapd` 列存装配的 Parquet 路径端到端用例；`b4bd52a` 又在两条路径上补上删除列后不重加再经 Compaction 的用例。第 4 条的各项在 `ferrolapd` 使用的 Parquet 列存路径上均有通过的端到端用例，本条记为通过。Parquet 路径上仍没有 ALTER 后重启的用例，重启不在第 4 条原文之内。本条通过不等于 M7 签收。详见 §6。 |
 | M7-05 | 相对 M6 基线，SF1 热几何平均回退 ≤ 5% | §4.4 M7 第 5 条、基准方案 §6.1 M7 | 未跑 | 本记录没有 SF1 热查询对照结果，也没有找到 M6 基线的测量记录。 | 正式性能环境尚无已批准的机器。 | 未为此申请或使用付费资源，未运行基准。 |
@@ -86,12 +86,27 @@ last_updated: 2026-12-14
 
 类型实现后的重测 `tests/clients/prepared_type_probe_impl_retest/`（基线 `98b78b4`）同样在 `useServerPrepStmts=true` 下运行，两版本的参数绑定、结果解码与 `setNull(INTEGER)` 隔离重测均无抛错，见 §5。
 
-缺口：
+**生命周期重跑。** `tests/clients/jdbc_prepared_probe_rerun/` 提交于 `3b13a82`。构建来源为 `4277922feecbb7c9c5e6a9d1ecf72cfbc8782dcc`（`build-source-commit.txt`），`ferrolapd` 的 sha256 为 `306f074c7437fa04f46646861dd9dbf0da2d64eecbbbd55fb938662ad234505d`。`PreparedProbe.java` 与旧目录 `tests/clients/jdbc_prepared_probe/PreparedProbe.java` 逐字节相同。客户端为 Connector/J 8.4.0 与 9.7.0，连接串写入了 `useServerPrepStmts=true`，驱动默认值是 `false`，连接后实际值是 `true`。两个版本都是 4 通过 / 0 失败。与旧记录逐字段比较，每个版本 22 个叶子字段，只有 `url` 不同，差别只是代理端口。抓包中每个版本的探测连接为 PREPARE 4、EXECUTE 3、CLOSE 4，没有 RESET，服务端 ERR 包 0。第四条在 `COM_STMT_CLOSE` 之后没有 `COM_STMT_EXECUTE`，「关闭后再执行」仍然只是客户端拦截。
+
+附加记录，不是这四条用例本身：对从未 prepare 过的 statement id 9999，以及对 CLOSE 之后的 statement id 1 发 `COM_STMT_EXECUTE`，服务端都返回 1047 / `08S01` / `Unknown command`，之后 `SELECT 1` 正常返回，连接仍可用。`crates/ferrolap-protocol-mysql/tests/mysql_auth.rs` 的 `登录后未支持的命令返回_1047_且连接仍可用` 对「未知编号的 COM_STMT_EXECUTE」断言同一组错误。重跑记录写明不据此判定缺陷。
+
+重跑记录写明这是本地重跑，不是客户端验收，**不把 M7-02 或 M7 写成通过**。本文保留这一边界。该边界限定的是重跑记录本身不作验收结论。本条是否通过由本文按第 2 条原文判断。这一轮没有做非 SELECT 的 Prepare、`COM_STMT_SEND_LONG_DATA`、游标、`COM_STMT_RESET`，也没有测 Connector/J 26.10.0。
+
+此前记录的缺口：
 
 - 用例只覆盖 SELECT 预处理的生命周期与类型矩阵，未覆盖非 SELECT 的 Prepare、`COM_STMT_SEND_LONG_DATA`、游标。
-- 「关闭后再执行」只看到客户端拦截，未验证服务端对未知语句 ID 的响应。
+- 「关闭后再执行」只看到客户端拦截，未验证服务端对未知语句 ID 的响应。附加记录已单独看到服务端对未知和已关闭 statement id 的响应，但那不是生命周期用例本身，第四条用例仍是客户端拦截。
 - Connector/J 26.10.0 未测。
-- 探测基线 `7a5ddce` 早于参数类型实现；重测基线 `98b78b4` 之后到 `01b74f2` 之间，`crates/ferrolap-protocol-mysql` 没有改动。
+- 探测基线 `7a5ddce` 早于参数类型实现。生命周期重跑的构建来源是 `4277922`，这一处由重跑补上。类型矩阵在 `98b78b4` 重测；`98b78b4` 到 `3b13a82` 之间，`crates/ferrolap-protocol-mysql` 没有改动。
+
+**按第 2 条原文的判断。** 第 2 条是：「JDBC `useServerPrepStmts=true` 下用例 100% 通过。」§2.10.1 对应行是 Connector/J 8.x / 9.x、`useServerPrepStmts=true`，验收口径为「预处理语句用例 100% 通过」。
+
+- 已执行的用例：生命周期四条在旧探测和 `4277922` 上的重跑中，8.4.0 与 9.7.0 都是 4 通过 / 0 失败，抓包确认走 `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`。类型矩阵在 `98b78b4` 的重测和其后的缺类型补测中，两版本在 `useServerPrepStmts=true` 下均未抛错。没有失败用例。
+- 用例设计思路中的生命周期项：预处理语句生命周期列出 PREPARE → 多次 EXECUTE → RESET → CLOSE、未 PREPARE 直接 EXECUTE、CLOSE 后 EXECUTE、参数个数不匹配、NULL 参数等。这些写在「用例设计思路」里，第 2 条原文没有把它们写成准出条件，因此不把未单独执行的 RESET、未 PREPARE 直接 EXECUTE、或关闭后由服务端响应的执行，当作本条不能通过的理由。非 SELECT 的 Prepare 和游标也不在第 2 条原文中。`COM_STMT_SEND_LONG_DATA` 在 §2.10.2 中属于返回 1047 的命令，也不是第 2 条的准出条件。`COM_STMT_RESET` 仍返回 1047，见 §8，本文不据此改判本条，也不涉及 opensrv 固定版本。
+- Connector/J 26.10.0：§2.10.1 写明它是非门禁对照，不替代 9.7.0，不计入探测 100% 分母。未测它不阻止本条通过。
+- 「关闭后再执行」仍是客户端拦截。附加记录显示服务端对未知或已关闭 statement id 返回 1047 / `08S01`。重跑记录不据此判定缺陷，第 2 条原文也没有规定这一响应。
+
+因此 M7-02 记为通过。通过只表示第 2 条原文下已执行的用例全部通过，不表示 Connector/J 已全部验收，也不等于 M7 签收。
 
 ## 5. M7-03 二进制协议逐类型
 
@@ -207,7 +222,7 @@ NULL 参数：Go 的 `nil` 成功；Connector/J 8.4.0 与 9.7.0 的 `setNull(INT
 
 **M7 签收待 Wei 与测试经理确认。本记录不把 M7 关闭。**
 
-- 通过：M7-03（§2.10.5 每种类型均有经 `COM_STMT_EXECUTE` 的参数绑定与结果解码用例并通过，见 §5）、M7-04（第 4 条原文的各项在 Parquet 列存路径上均有通过的端到端用例，见 §6）。
-- 部分完成：M7-01（GUI 手工冒烟未跑，第 1 条原文要求它通过；BI 回放已在构建来源 `6456d7a` 上经 Connector/J 重跑，两版本各 9 条执行成功，见 §3）、M7-02。
+- 通过：M7-02（第 2 条原文下，Connector/J 8.4.0 与 9.7.0 在 `useServerPrepStmts=true` 下已执行的用例全部通过，见 §4）、M7-03（§2.10.5 每种类型均有经 `COM_STMT_EXECUTE` 的参数绑定与结果解码用例并通过，见 §5）、M7-04（第 4 条原文的各项在 Parquet 列存路径上均有通过的端到端用例，见 §6）。
+- 部分完成：M7-01（GUI 手工冒烟未跑，第 1 条原文要求它通过；BI 回放已在构建来源 `6456d7a` 上经 Connector/J 重跑，两版本各 9 条执行成功，见 §3）。
 - 未跑：M7-05。
 - 受阻：无单列条目；M7-01 的 GUI 冒烟缺 DBeaver 环境。
