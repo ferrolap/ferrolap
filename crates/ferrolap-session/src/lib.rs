@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
-use arrow::array::{RecordBatch, StringArray, UInt64Array};
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, UInt64Array};
+use arrow::compute::{filter, like};
 use async_trait::async_trait;
 use ferrolap_catalog::{
     CatalogStore, CommitExtras, DatabaseMeta, MemMetaStore, MetaCatalogStore, MetaStore,
@@ -39,7 +40,7 @@ use ferrolap_query::{
     QueryContext, QueryExecutor, SystemVariables, ViewValidation, matches_schema_name,
     show_table_names,
 };
-use ferrolap_sql::{ParsedStatement, parse_statements};
+use ferrolap_sql::{ParsedStatement, ShowTableStatus, parse_statements};
 use ferrolap_storage_api::{
     CheckedCommitter, CommitOp, CommitOutcome, DdlExecutor, DdlOutcome, DurableLocalFileSystem,
     FileChanges, GcContext, MemCommitter, MemEngine, PendingCommit, StagedOrphanGcStats,
@@ -1752,6 +1753,9 @@ impl EmbeddedSession<'_> {
                 }
                 Ok(command_complete())
             }
+            ParsedStatement::ShowTableStatus(show) => {
+                list_show_table_status(engine, current.as_deref(), show).await
+            }
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
                     let name = database_name(&name)?;
@@ -1877,7 +1881,7 @@ impl EmbeddedSession<'_> {
                     ));
                 }
             },
-            ParsedStatement::Ddl(_) => {
+            ParsedStatement::Ddl(_) | ParsedStatement::ShowTableStatus(_) => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
                 ));
@@ -2138,6 +2142,82 @@ async fn list_show_tables(engine: &Engine, db_name: &str, full: bool) -> Result<
             names(&column, table_names)
         }
     }
+}
+
+async fn list_show_table_status(
+    engine: &Engine,
+    current: Option<&str>,
+    show: ShowTableStatus,
+) -> Result<QueryOutput> {
+    let db_name = match show.database {
+        Some(name) => database_name(&name)?.to_owned(),
+        None => current
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?,
+    };
+
+    let mut table_names: Vec<String> = if matches_schema_name(&db_name) {
+        show_table_names()
+    } else {
+        let db = engine.database(&db_name).await?;
+        engine
+            .catalog
+            .list_tables(db.id)
+            .await?
+            .into_iter()
+            .map(|table| table.name)
+            .collect()
+    };
+
+    if let Some(pattern) = show.like.as_deref() {
+        let names = StringArray::from(table_names.clone());
+        let keep = like(&names, &StringArray::new_scalar(pattern))
+            .map_err(|error| Error::internal(format!("SHOW TABLE STATUS LIKE: {error}")))?;
+        let filtered = filter(&names, &keep)
+            .map_err(|error| Error::internal(format!("SHOW TABLE STATUS LIKE: {error}")))?;
+        let filtered = filtered
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| Error::internal("SHOW TABLE STATUS LIKE filter type"))?;
+        table_names = filtered
+            .iter()
+            .map(|value| value.unwrap_or_default().to_owned())
+            .collect();
+    }
+
+    show_table_status_rows(table_names)
+}
+
+/// Build the MySQL `SHOW TABLE STATUS` column shape.
+///
+/// Values follow `information_schema.tables`: Engine and size fields are NULL,
+/// Comment is an empty string. Do not invent engine names or sizes.
+fn show_table_status_rows(table_names: Vec<String>) -> Result<QueryOutput> {
+    let n = table_names.len();
+    let null_i64 = Arc::new(Int64Array::from(vec![None; n])) as ArrayRef;
+    let null_str = Arc::new(StringArray::from(vec![None::<&str>; n])) as ArrayRef;
+    let empty_comment = Arc::new(StringArray::from(vec![""; n])) as ArrayRef;
+    let names = Arc::new(StringArray::from(table_names)) as ArrayRef;
+    rows(RecordBatch::try_from_iter_with_nullable([
+        ("Name", names, false),
+        ("Engine", Arc::clone(&null_str), true),
+        ("Version", Arc::clone(&null_i64), true),
+        ("Row_format", Arc::clone(&null_str), true),
+        ("Rows", Arc::clone(&null_i64), true),
+        ("Avg_row_length", Arc::clone(&null_i64), true),
+        ("Data_length", Arc::clone(&null_i64), true),
+        ("Max_data_length", Arc::clone(&null_i64), true),
+        ("Index_length", Arc::clone(&null_i64), true),
+        ("Data_free", Arc::clone(&null_i64), true),
+        ("Auto_increment", Arc::clone(&null_i64), true),
+        ("Create_time", Arc::clone(&null_str), true),
+        ("Update_time", Arc::clone(&null_str), true),
+        ("Check_time", Arc::clone(&null_str), true),
+        ("Collation", Arc::clone(&null_str), true),
+        ("Checksum", Arc::clone(&null_i64), true),
+        ("Create_options", Arc::clone(&null_str), true),
+        ("Comment", empty_comment, false),
+    ]))
 }
 
 fn names(column: &str, values: Vec<String>) -> Result<QueryOutput> {

@@ -1,4 +1,4 @@
-//! M7-01 GUI smoke fixes: LIMIT offset,count and SHOW [FULL] TABLES FROM|IN.
+//! M7-01 GUI smoke fixes: LIMIT offset,count, SHOW [FULL] TABLES FROM|IN, SHOW TABLE STATUS.
 use arrow::array::{Array, StringArray};
 use arrow::util::display::array_value_to_string;
 use ferrolap_common::ErrorKind;
@@ -196,4 +196,138 @@ async fn show_full_tables_lists_information_schema_views() {
     assert!(names.contains(&"tables".to_owned()), "{names:?}");
     assert!(names.contains(&"columns".to_owned()), "{names:?}");
     assert!(types.iter().all(|t| t == "VIEW"), "{types:?}");
+}
+
+
+#[tokio::test]
+async fn show_table_status_from_like_and_shapes() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    setup_gui_db(&session).await;
+
+    let columns = [
+        "Name",
+        "Engine",
+        "Version",
+        "Row_format",
+        "Rows",
+        "Avg_row_length",
+        "Data_length",
+        "Max_data_length",
+        "Index_length",
+        "Data_free",
+        "Auto_increment",
+        "Create_time",
+        "Update_time",
+        "Check_time",
+        "Collation",
+        "Checksum",
+        "Create_options",
+        "Comment",
+    ];
+
+    let like_orders = batch(
+        session
+            .execute_sql("SHOW TABLE STATUS FROM `m7_gui_smoke` LIKE 'orders'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(like_orders.num_columns(), 18);
+    for (index, name) in columns.iter().enumerate() {
+        assert_eq!(like_orders.schema().field(index).name(), *name, "{name}");
+    }
+    assert_eq!(like_orders.num_rows(), 1);
+    assert_eq!(name_col(&like_orders), ["orders"]);
+    assert!(like_orders.column(1).is_null(0), "Engine stays NULL");
+    assert!(like_orders.column(2).is_null(0), "Version stays NULL");
+    assert!(like_orders.column(6).is_null(0), "Data_length stays NULL");
+    assert_eq!(col_strings(&like_orders, 17), [""], "Comment empty string");
+
+    let from_db = batch(
+        session
+            .execute_sql("SHOW TABLE STATUS FROM m7_gui_smoke")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(name_col(&from_db), ["orders"]);
+
+    let current = batch(session.execute_sql("SHOW TABLE STATUS").await.unwrap()).await;
+    assert_eq!(name_col(&current), ["orders"]);
+
+    let like_none = batch(
+        session
+            .execute_sql("SHOW TABLE STATUS FROM m7_gui_smoke LIKE 'missing%'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(like_none.num_rows(), 0);
+    assert_eq!(like_none.num_columns(), 18);
+
+    // Same values as information_schema.tables for orders.
+    let info = batch(
+        session
+            .execute_sql(
+                "SELECT TABLE_NAME, ENGINE, DATA_LENGTH, TABLE_COMMENT                  FROM information_schema.tables                  WHERE TABLE_SCHEMA = 'm7_gui_smoke' AND TABLE_NAME = 'orders'",
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(col_strings(&info, 0), ["orders"]);
+    assert!(info.column(1).is_null(0));
+    assert!(info.column(2).is_null(0));
+    assert_eq!(col_strings(&info, 3), [""]);
+
+    // FROM works without a selected database.
+    let other = engine.open_embedded_session();
+    let from_other = batch(
+        other
+            .execute_sql("SHOW TABLE STATUS FROM m7_gui_smoke LIKE 'orders'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(name_col(&from_other), ["orders"]);
+
+    // Existing SHOW TABLES / FULL TABLES still work.
+    let tables = batch(
+        session
+            .execute_sql("SHOW TABLES FROM m7_gui_smoke")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(name_col(&tables), ["orders"]);
+    let full = batch(
+        session
+            .execute_sql("SHOW FULL TABLES FROM m7_gui_smoke")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(name_col(&full), ["orders"]);
+    assert_eq!(col_strings(&full, 1), ["BASE TABLE"]);
+}
+
+#[tokio::test]
+async fn show_table_status_in_alias_and_no_database() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    setup_gui_db(&session).await;
+
+    let shown = batch(
+        session
+            .execute_sql("SHOW TABLE STATUS IN m7_gui_smoke LIKE 'ord%'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(name_col(&shown), ["orders"]);
+
+    let other = engine.open_embedded_session();
+    let err = other.execute_sql("SHOW TABLE STATUS").await.err().unwrap();
+    assert_eq!(err.kind(), &ErrorKind::DatabaseNotFound);
 }
