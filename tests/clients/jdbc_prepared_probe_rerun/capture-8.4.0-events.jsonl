@@ -1,0 +1,97 @@
+{"connection": 1, "event": "open", "peer": "127.0.0.1:41454"}
+{"connection": 1, "event": "greeting", "sequence": 0, "protocol": 10, "server_version": "8.0.33-ferrolap", "connection_id": 1, "capability": 28025352, "collation": 45, "status": 2, "scramble": "0521585c66217d654802025a0b016a1c153e1c3e", "plugin": "mysql_native_password"}
+{"connection": 1, "event": "login", "sequence": 1, "user": "root", "database": null, "capability": 19571200, "plugin": "mysql_native_password"}
+{"connection": 1, "event": "ok", "sequence": 2, "command_id": 0, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 1, "code": 3, "name": "COM_QUERY", "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"}
+{"connection": 1, "event": "column", "command_id": 1, "name": "auto_increment_increment", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "character_set_client", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "character_set_connection", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "character_set_results", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "character_set_server", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "collation_server", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "collation_connection", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "init_connect", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "interactive_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "license", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "lower_case_table_names", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "max_allowed_packet", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "net_write_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "performance_schema", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "sql_mode", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "system_time_zone", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "time_zone", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "transaction_isolation", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "wait_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 1, "values": ["1", "utf8mb4", "utf8mb4", "utf8mb4", "utf8mb4", "utf8mb4_general_ci", "utf8mb4_general_ci", "", "28800", "Apache-2.0", "0", "67108864", "60", "1", "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION", "UTC", "SYSTEM", "REPEATABLE-READ", "28800"]}
+{"connection": 1, "event": "ok", "sequence": 22, "command_id": 1, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 2, "code": 3, "name": "COM_QUERY", "sql": "SET character_set_results = NULL"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 2, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 3, "code": 3, "name": "COM_QUERY", "sql": "SET autocommit=1"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 3, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 4, "code": 3, "name": "COM_QUERY", "sql": "CREATE DATABASE IF NOT EXISTS m7_jdbc_probe"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 4, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 5, "code": 3, "name": "COM_QUERY", "sql": "USE m7_jdbc_probe"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 5, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 6, "code": 3, "name": "COM_QUERY", "sql": "DROP TABLE IF EXISTS t"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 6, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 7, "code": 3, "name": "COM_QUERY", "sql": "CREATE TABLE t (id INT, name VARCHAR(32)) DUPLICATE KEY (id)"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 7, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 8, "code": 3, "name": "COM_QUERY", "sql": "INSERT INTO t VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 8, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 9, "code": 22, "name": "COM_STMT_PREPARE", "sql": null}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 9, "status": 0, "warnings": 2}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 10, "code": 23, "name": "COM_STMT_EXECUTE", "sql": null}
+{"connection": 1, "event": "ok", "sequence": 4, "command_id": 10, "status": 0, "warnings": 1280}
+{"connection": 1, "event": "ok", "sequence": 5, "command_id": 10, "status": 0, "warnings": 768}
+{"connection": 1, "event": "ok", "sequence": 6, "command_id": 10, "status": 0, "warnings": 1280}
+{"connection": 1, "event": "ok", "sequence": 7, "command_id": 10, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 11, "code": 25, "name": "COM_STMT_CLOSE", "sql": null}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 12, "code": 22, "name": "COM_STMT_PREPARE", "sql": null}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 12, "status": 0, "warnings": 2}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 13, "code": 23, "name": "COM_STMT_EXECUTE", "sql": null}
+{"connection": 1, "event": "ok", "sequence": 4, "command_id": 13, "status": 0, "warnings": 768}
+{"connection": 1, "event": "ok", "sequence": 5, "command_id": 13, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 14, "code": 25, "name": "COM_STMT_CLOSE", "sql": null}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 15, "code": 22, "name": "COM_STMT_PREPARE", "sql": null}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 15, "status": 0, "warnings": 2}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 16, "code": 23, "name": "COM_STMT_EXECUTE", "sql": null}
+{"connection": 1, "event": "ok", "sequence": 4, "command_id": 16, "status": 0, "warnings": 1280}
+{"connection": 1, "event": "ok", "sequence": 5, "command_id": 16, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 17, "code": 25, "name": "COM_STMT_CLOSE", "sql": null}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 18, "code": 22, "name": "COM_STMT_PREPARE", "sql": null}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 18, "status": 0, "warnings": 1}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 19, "code": 25, "name": "COM_STMT_CLOSE", "sql": null}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 20, "code": 1, "name": "COM_QUIT", "sql": null}
+{"connection": 1, "event": "closed"}
+{"connection": 2, "event": "open", "peer": "127.0.0.1:41462"}
+{"connection": 2, "event": "greeting", "sequence": 0, "protocol": 10, "server_version": "8.0.33-ferrolap", "connection_id": 2, "capability": 28025352, "collation": 45, "status": 2, "scramble": "742a2a141a7864580b74680647612d522d255703", "plugin": "mysql_native_password"}
+{"connection": 2, "event": "login", "sequence": 1, "user": "root", "database": null, "capability": 19571200, "plugin": "mysql_native_password"}
+{"connection": 2, "event": "ok", "sequence": 2, "command_id": 0, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 1, "code": 3, "name": "COM_QUERY", "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"}
+{"connection": 2, "event": "column", "command_id": 1, "name": "auto_increment_increment", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "character_set_client", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "character_set_connection", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "character_set_results", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "character_set_server", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "collation_server", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "collation_connection", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "init_connect", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "interactive_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "license", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "lower_case_table_names", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "max_allowed_packet", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "net_write_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "performance_schema", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "sql_mode", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "system_time_zone", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "time_zone", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "transaction_isolation", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "wait_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 1, "values": ["1", "utf8mb4", "utf8mb4", "utf8mb4", "utf8mb4", "utf8mb4_general_ci", "utf8mb4_general_ci", "", "28800", "Apache-2.0", "0", "67108864", "60", "1", "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION", "UTC", "SYSTEM", "REPEATABLE-READ", "28800"]}
+{"connection": 2, "event": "ok", "sequence": 22, "command_id": 1, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 2, "code": 3, "name": "COM_QUERY", "sql": "SET character_set_results = NULL"}
+{"connection": 2, "event": "ok", "sequence": 1, "command_id": 2, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 3, "code": 3, "name": "COM_QUERY", "sql": "SET autocommit=1"}
+{"connection": 2, "event": "ok", "sequence": 1, "command_id": 3, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 4, "code": 1, "name": "COM_QUIT", "sql": null}
+{"connection": 2, "event": "closed"}
