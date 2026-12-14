@@ -196,7 +196,6 @@ async fn assert_parquet_object(engine: &Engine, path: &str) {
     );
 }
 
-
 /// 直接读 Parquet 数据文件中某个 INT 列的值；文件没有该列时返回 None。
 async fn parquet_int_column(engine: &Engine, path: &str, column: &str) -> Option<Vec<Option<i32>>> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -233,8 +232,7 @@ async fn parquet_int_column(engine: &Engine, path: &str, column: &str) -> Option
     present.then_some(values)
 }
 
-const CREATE: &str =
-    "CREATE TABLE T (Id INT NOT NULL, Name STRING) DUPLICATE KEY (Id) DISTRIBUTED BY HASH (Id) BUCKETS 1";
+const CREATE: &str = "CREATE TABLE T (Id INT NOT NULL, Name STRING) DUPLICATE KEY (Id) DISTRIBUTED BY HASH (Id) BUCKETS 1";
 
 /// 插入旧行后 ADD / DROP / 重加同名列：读路径走 Parquet，旧行新列为 NULL，
 /// DROP 后列不可见，重加后不读出旧值。
@@ -341,12 +339,7 @@ async fn alter_survives_compaction_on_parquet_columnar() {
     }
     assert_eq!(
         sql(&server, "SELECT Id, Extra FROM T ORDER BY Id").await,
-        [
-            ["1", "NULL"],
-            ["2", "50"],
-            ["3", "51"],
-            ["4", "52"],
-        ],
+        [["1", "NULL"], ["2", "50"], ["3", "51"], ["4", "52"],],
         "删除前须能读到 Extra 旧值"
     );
 
@@ -429,12 +422,7 @@ async fn alter_survives_compaction_on_parquet_columnar() {
 
     assert_eq!(
         sql(&server, "SELECT Id, Extra FROM T ORDER BY Id").await,
-        [
-            ["1", "NULL"],
-            ["2", "NULL"],
-            ["3", "NULL"],
-            ["4", "NULL"],
-        ],
+        [["1", "NULL"], ["2", "NULL"], ["3", "NULL"], ["4", "NULL"],],
         "被替换文件中的 Extra 旧值 50/51/52 不得出现在重加的同名列"
     );
     server.close();
