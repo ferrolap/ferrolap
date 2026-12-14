@@ -198,7 +198,6 @@ async fn show_full_tables_lists_information_schema_views() {
     assert!(types.iter().all(|t| t == "VIEW"), "{types:?}");
 }
 
-
 #[tokio::test]
 async fn show_table_status_from_like_and_shapes() {
     let engine = Engine::open();

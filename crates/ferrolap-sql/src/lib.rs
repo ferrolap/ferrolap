@@ -640,10 +640,8 @@ mod tests {
 
     #[test]
     fn show_table_status_keeps_from_and_like() {
-        let statements = parse_statements(
-            r#"SHOW TABLE STATUS FROM `m7_gui_smoke` LIKE 'orders'"#,
-        )
-        .unwrap();
+        let statements =
+            parse_statements(r#"SHOW TABLE STATUS FROM `m7_gui_smoke` LIKE 'orders'"#).unwrap();
         assert_eq!(statements.len(), 1);
         let ParsedStatement::ShowTableStatus(show) = &statements[0] else {
             panic!("expected ShowTableStatus, got {:?}", statements[0]);
