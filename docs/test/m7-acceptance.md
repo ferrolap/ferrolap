@@ -14,7 +14,7 @@ last_updated: 2026-12-14
 
 验收依据为测试计划 [§4.4 M7](test-plan.md#m7-兼容性补齐)、§2.10.1 与 §2.10.5，性能门槛见[基准方案](benchmarks.md) §6.1 M7。写法参照 [M5 验收记录](m5-acceptance.md) 与 [M4 验收记录](m4-acceptance.md) 的状态定义。
 
-基线为本地分支 `m7-alter-column-impl` 的 `01b74f2fb47ac2fe10c1c2fd1a799cf5d09bfeb3`。其父提交 `a8a5a609ad86a08550c2cee207365f08a22ac9dc` 之后只改了 `docs/user-guide/connect.md` 一行，实现与 `a8a5a60` 相同。M7 的实现和客户端记录目前都只在本地分支上，尚未推送，也未合入 `main`。
+本文首版基线为本地分支 `m7-alter-column-impl` 的 `01b74f2fb47ac2fe10c1c2fd1a799cf5d09bfeb3`。其父提交 `a8a5a609ad86a08550c2cee207365f08a22ac9dc` 之后只改了 `docs/user-guide/connect.md` 一行，实现与 `a8a5a60` 相同。本次修订的基线为本地分支 `m7-alter-parquet-e2e` 的 `76476525394802b4213463856d891b046514ffb9`，它在首版记录 `6179ecc` 之后新增 `crates/ferrolap-server/tests/m7_alter_parquet.rs`，并在 `ferrolap-server` 的测试依赖中加入工作区已固定的 `parquet`（`=59.3.3`，不是 pin 变更），没有改生产代码。M7 的实现和客户端记录目前都只在本地分支上，尚未推送，也未合入 `main`。
 
 本文是本地验收记录，**不是把本里程碑关闭**。本文未复跑 `cargo test`，未重跑任何客户端探测，也未运行基准。各客户端记录中写明「不是验收」或「不记为通过」的边界，本文引用时保留。
 
@@ -46,7 +46,7 @@ last_updated: 2026-12-14
 | M7-01 | Go 驱动（默认配置）用例 100% 通过；DBeaver 探测语句回放 100% 成功；GUI 手工冒烟通过 | §4.4 M7 第 1 条、§2.10.1 | 部分完成 | Go：`tests/clients/go_prepared_probe/RESULTS.zh.md` 在基线 `17294a3` 上 7 通过 / 0 失败；`tests/clients/go_prepared_probe/CAPTURE.zh.md` 在 `78c70aa` 上抓包确认五次 SELECT Prepare 都走 `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`，同为 7/7。BI 回放：`tests/clients/bi_probe_replay/RESULTS.zh.md` 及 `replay-8.4.0-results.json`、`replay-9.7.0-results.json`，Connector/J 8.4.0 与 9.7.0 各 9 条执行成功、0 条报错。 | GUI 冒烟：`缺环境`，DBeaver 未安装。 | 回放经 Connector/J 的 `Statement`（文本协议），**不是 DBeaver 本身**，该记录写明「这不是 DBeaver 验收，DBeaver 未测，不记为通过」。GUI 冒烟（连接、浏览库表、查看列、执行查询）**未跑**。详见 §3。 |
 | M7-02 | JDBC `useServerPrepStmts=true` 下用例 100% 通过 | §4.4 M7 第 2 条、§2.10.1 | 部分完成 | `tests/clients/jdbc_prepared_probe/RESULTS.zh.md` 及 `probe-8.4.0-results.json`、`probe-9.7.0-results.json`：基线 `7a5ddce`，Connector/J 8.4.0 与 9.7.0 各 4 通过 / 0 失败；抓包两版本合计 PREPARE 8、EXECUTE 6、CLOSE 8，无 RESET。`tests/clients/prepared_type_probe_impl_retest/` 在 `98b78b4` 上以 `useServerPrepStmts=true` 重测类型矩阵，两版本均无抛错。 | — | 已跑用例全部通过，但用例集只覆盖 SELECT 的 Prepare / Execute / Close、结果列和关闭后再执行，加上类型矩阵；未覆盖非 SELECT 的 Prepare 等，见 §4。该记录写明不要写成「Connector/J 默认配置已全部验收通过」。 |
 | M7-03 | §2.10.5 每种类型经 `COM_STMT_EXECUTE` 的参数绑定与结果解码各至少 1 条，100% 通过 | §4.4 M7 第 3 条、§2.10.5 | 部分完成 | `tests/clients/prepared_type_probe_impl_retest/RESULTS.zh.md`、`CAPTURE.zh.md`、`probe-go-results.json`、`probe-jdbc-8.4.0-results.json`、`probe-jdbc-9.7.0-results.json`、`capture-summary.json`，基线 `98b78b4`（`build-source-commit.txt`）。 | — | 已探测的类型全部成功，但 TINYINT、SMALLINT、INT、FLOAT、CHAR、STRING 没有单独用例。该记录末尾写明「这不是客户端验收」。逐类型见 §5。 |
-| M7-04 | 若交付 `ALTER TABLE ADD/DROP COLUMN`：旧文件读出新列为 NULL、删除列不可见，跨 Compaction 后仍正确 | §4.4 M7 第 4 条、§2.10.3 | 部分完成 | 实现与测试在 `01b74f2`（`96fc54c` 实现，至 `a8a5a60` 补强测试）：`crates/ferrolap-session/src/alter_column_tests.rs`、`crates/ferrolap-server/tests/m7_alter_restart.rs`。`a8a5a60` 的官方检查记录为 `ALL_OFFICIAL_OK`（1201 通过、0 失败、14 忽略），其中 `alter_add_column_old_rows_read_null_and_drop_hides_values`、`alter_drop_then_readd_same_name_does_not_read_old_values`、`alter_survives_compaction`、`alter_history_survives_restart` 均 ok。 | — | 裁定见 [`docs/design/decisions/2026-12-14-m7-alter-add-drop-column.md`](../design/decisions/2026-12-14-m7-alter-add-drop-column.md)。`01b74f2` 本身没有官方检查运行记录。ALTER 端到端用例都跑在内存列存引擎（Arrow IPC 文件）上，Parquet 列存路径只有扫描适配器的单元测试。详见 §6。 |
+| M7-04 | 若交付 `ALTER TABLE ADD/DROP COLUMN`：旧文件读出新列为 NULL、删除列不可见，跨 Compaction 后仍正确 | §4.4 M7 第 4 条、§2.10.3 | 部分完成 | 实现与测试在 `01b74f2`（`96fc54c` 实现，至 `a8a5a60` 补强测试）：`crates/ferrolap-session/src/alter_column_tests.rs`、`crates/ferrolap-server/tests/m7_alter_restart.rs`。`a8a5a60` 的官方检查记录为 `ALL_OFFICIAL_OK`（1201 通过、0 失败、14 忽略），其中 `alter_add_column_old_rows_read_null_and_drop_hides_values`、`alter_drop_then_readd_same_name_does_not_read_old_values`、`alter_survives_compaction`、`alter_history_survives_restart` 均 ok。Parquet 列存路径：`crates/ferrolap-server/tests/m7_alter_parquet.rs` 的 `alter_add_drop_readd_on_parquet_columnar` 与 `alter_survives_compaction_on_parquet_columnar`，在 `7647652` 的官方检查记录（`ALL_OFFICIAL_OK`，1203 通过、0 失败、14 忽略）中均 ok。 | — | 裁定见 [`docs/design/decisions/2026-12-14-m7-alter-add-drop-column.md`](../design/decisions/2026-12-14-m7-alter-add-drop-column.md)。`01b74f2` 本身没有官方检查运行记录。首版记录时 ALTER 端到端用例都跑在内存列存引擎（Arrow IPC 文件）上；`7647652` 已补上经 `ferrolapd` 列存装配的 Parquet 路径端到端用例。详见 §6。 |
 | M7-05 | 相对 M6 基线，SF1 热几何平均回退 ≤ 5% | §4.4 M7 第 5 条、基准方案 §6.1 M7 | 未跑 | 本记录没有 SF1 热查询对照结果，也没有找到 M6 基线的测量记录。 | 正式性能环境尚无已批准的机器。 | 未为此申请或使用付费资源，未运行基准。 |
 
 ## 3. M7-01 Go 驱动与 DBeaver / BI 探测
@@ -113,14 +113,25 @@ NULL 参数：Go 的 `nil` 成功；Connector/J 8.4.0 与 9.7.0 的 `setNull(INT
 
 其他用例：`alter_add_drop_basic_and_case_insensitive_conflict`、`alter_first_after_and_if_exists`、`alter_rejects_drop_key_hash_pk_and_last_column`、`alter_concurrent_insert_still_commits`（含 PREPARE 列集合）、`alter_writes_historical_schema`、`alter_show_columns_reflects_current_schema`、`alter_rejects_unsupported_forms`；`tests/sqllogictest/unsupported/planned_phases.slt` 中 ADD/DROP COLUMN 改为成功，其余 `ALTER TABLE` 仍报不支持。
 
-**存储路径。** `alter_column_tests.rs` 的用例使用 `Engine::open()` 或内存元数据加内存对象存储，重启测试使用持久 redb 与本地对象存储，但两者的表格式都是 `MemEngine::column`，数据文件为 Arrow IPC。`ferrolapd` 装配的是 `ColumnarFormat`（Parquet）。仓库中没有在 Parquet 列存路径上执行 ALTER 的端到端用例，也没有在该路径上跨 Compaction 的 ALTER 用例。Parquet 路径的证据只有扫描适配器测试：`build_parquet_exec_fills_missing_nullable_column_with_null`、`field_id_adapter::tests::missing_non_nullable_column_rewrites_to_null_literal` 等，以及列存 Compaction 按历史 schema 和 field id 对齐的实现改动（`crates/ferrolap-storage-columnar/src/compaction.rs`）。因此本条记为部分完成。
+**存储路径。** `alter_column_tests.rs` 的用例使用 `Engine::open()` 或内存元数据加内存对象存储，重启测试使用持久 redb 与本地对象存储，但两者的表格式都是 `MemEngine::column`，数据文件为 Arrow IPC。`ferrolapd` 装配的是 `ColumnarFormat`（Parquet）。首版记录时，Parquet 路径的证据只有扫描适配器测试：`build_parquet_exec_fills_missing_nullable_column_with_null`、`field_id_adapter::tests::missing_non_nullable_column_rewrites_to_null_literal` 等，以及列存 Compaction 按历史 schema 和 field id 对齐的实现改动（`crates/ferrolap-storage-columnar/src/compaction.rs`）。
+
+**Parquet 列存路径的端到端用例。** `5b30da5` 至 `7647652` 新增 `crates/ferrolap-server/tests/m7_alter_parquet.rs`，含两个用例：
+
+- 两个用例都通过 `ferrolap_server::run_with(Some(config))` 启动，配置为 `backend = "local"` 加 `data_dir`。带配置文件时，该入口经 `assemble_persistent` 调用 `open_columnar_engine_with_ops`，使用 `ColumnarFormat`，并设置 `parquet_scan: Some(ParquetScan { build: build_parquet_exec })`（`crates/ferrolap-server/src/lib.rs`），即 `ferrolapd` 的列存生产装配，元数据为持久 redb。两个用例都断言 `server.reads_parquet_directly()`，该函数等价于 `parquet_scan.is_some()`。SQL 经内嵌会话执行，不经 MySQL 协议。
+- 数据文件断言为 Parquet：路径以 `.parquet` 结尾，前 4 字节为 `PAR1`。
+- `alter_add_drop_readd_on_parquet_columnar`：插入旧行 `(1, 'old')` 后 `ADD COLUMN Extra INT`，`SELECT Id, Extra` 得 `(1, NULL)`；再插入 `(2, 'mid', 99)`，得 `(1, NULL)`、`(2, 99)`。`DROP COLUMN Extra` 后 `SELECT *` 的 schema 不含 `Extra`。重加 `Extra` 后断言其 `ColumnId` 大于 3（不复用旧 field id），`SELECT Id, Extra` 两行的 `Extra` 均为 NULL，不读出删除前写入的 99。
+- `alter_survives_compaction_on_parquet_columnar`：`schema_version` 0 写入 1 个文件；`ADD COLUMN Extra` 后 `schema_version` 为 1，期间写入 3 个文件，`Extra` 分别为 50、51、52，删除前查询能读到这些值。随后在 DROP 之前，用 `parquet` 直接读取这 3 个 `schema_version` 1 的 Parquet 输入文件，断言其中 `Extra` 列的值合起来为 `[50, 51, 52]`。然后 `DROP COLUMN Extra`、重加 `Extra`，执行 `ADMIN COMPACT TABLE T`，断言返回 `STARTED`，等待这 3 个输入文件全部被替换；`schema_version` 0 的文件保留，合并输出 1 个文件并沿用 `schema_version` 1，Compaction 后共 2 个文件，且都是 Parquet。最后 `SELECT Id, Extra` 四行的 `Extra` 全为 NULL，旧值 50/51/52 没有出现在重加的同名列。
+
+**判定。** 测试计划 §4.4 M7 第 4 条要求：旧文件读出新列为 NULL、删除列不可见，跨 Compaction（若有）后仍正确。前两项在内存列存引擎和 Parquet 列存路径上都有通过的端到端用例。「删除列不可见」在 Parquet 路径上的断言是 `SELECT *` 的 schema 不含已删除列。跨 Compaction 的用例在两条路径上都采用「删除后重加同名列」的场景，断言重加列不读出旧值；Parquet 路径上没有删除列后不重加、再经 Compaction、确认该列仍不可见的用例。另外，Parquet 路径上的 ALTER 后重启没有用例，重启后历史 schema 的证据仍来自内存列存引擎上的 `alter_history_survives_restart`；重启不在第 4 条原文之内。因此本条仍记为部分完成，不改为通过。
 
 **官方检查。** `a8a5a60` 的本地官方检查记录为 `ALL_OFFICIAL_OK`：工作区测试 1201 通过、0 失败、14 忽略，doctest 6 通过，运行时间为 2026-12-14 04:30:59–04:46:49（北京时间，Asia/Shanghai）。`01b74f2` 相对 `a8a5a60` 只改 `docs/user-guide/connect.md` 一行；`01b74f2` 的只读复审记录写明本轮只改文档、没有重跑官方检查，沿用 `a8a5a60` 的结果。因此上述计数是 `a8a5a60` 上的运行，不是 `01b74f2` 上的运行。
+
+`7647652` 的本地官方检查记录写明 `HEAD=76476525394802b4213463856d891b046514ffb9`，结果为 `ALL_OFFICIAL_OK`：工作区测试 1203 通过、0 失败、14 忽略，doctest 6 通过，运行时间为 2026-12-14 08:05:34–09:24:12（北京时间，Asia/Shanghai）。其中 `tests/m7_alter_parquet.rs` 的 `alter_add_drop_readd_on_parquet_columnar` 与 `alter_survives_compaction_on_parquet_columnar` 均为 ok（2 通过、0 失败），`alter_history_survives_restart` 与 `登录后未支持的命令返回_1047_且连接仍可用` 也为 ok。
 
 **非阻塞遗留（照实记录）：**
 
 1. `docs/design/phase1-standalone-mvp.md` 第 807 行仍写「阶段 0 的全部 `ALTER TABLE` 均返回 1235 / 42000」，与本实现及裁定不一致。已核对属实。
-2. 缺少针对视图的 ALTER 测试。`crates/ferrolap-storage-api/src/ddl.rs` 在 ADD 与 DROP 路径上都先检查 `view_by_name`，对视图返回 `Unsupported`；`alter_column_tests.rs` 与 `m7_alter_restart.rs` 中没有 `CREATE VIEW`，`alter_rejects_unsupported_forms` 也未覆盖视图。已核对属实。
+2. 缺少针对视图的 ALTER 测试。`crates/ferrolap-storage-api/src/ddl.rs` 在 ADD 与 DROP 路径上都先检查 `view_by_name`，对视图返回 `Unsupported`；`alter_column_tests.rs`、`m7_alter_restart.rs` 与 `m7_alter_parquet.rs` 中都没有 `CREATE VIEW`，`alter_rejects_unsupported_forms` 也未覆盖视图。已核对属实。
 3. 删除最后一列的错误常被排序键的 1235 抢先返回。`crates/ferrolap-catalog/src/catalog.rs` 先检查排序键、HASH 分布列和主键并返回 `Unsupported`，之后才在只剩一列时返回 `InvalidArgument`；`alter_rejects_drop_key_hash_pk_and_last_column` 中单列表 `One (OnlyCol INT)` 的唯一列也是默认排序键，断言为 `Unsupported`（注释写明「唯一列也是默认排序键前缀 → 1235」）。`InvalidArgument` 分支没有专门用例。已核对属实。
 4. `c/sch` 历史没有清理。`catalog.rs` 的 `drop_table` 只删除表名键、`c/tb` 和表头键，并写入删除标记，不删除 `c/sch/{table_id}/...`。评审记录把这一项写成「`DROP TABLE` 不清理 `c/sch/*` 历史 schema」；DROP COLUMN 之后保留历史 schema 是按旧文件读取所需，不属于此项。已核对属实，对象是 `DROP TABLE`。
 
@@ -139,6 +150,6 @@ NULL 参数：Go 的 `nil` 成功；Connector/J 8.4.0 与 9.7.0 的 `setNull(INT
 **M7 签收待 Wei 与测试经理确认。本记录不把 M7 关闭。**
 
 - 通过：无。
-- 部分完成：M7-01（GUI 冒烟未跑，BI 回放不是 DBeaver 本身）、M7-02、M7-03（部分类型缺单独用例）、M7-04（Parquet 列存路径缺端到端 ALTER 证据）。
+- 部分完成：M7-01（GUI 冒烟未跑，BI 回放不是 DBeaver 本身）、M7-02、M7-03（部分类型缺单独用例）、M7-04（Parquet 列存路径已有端到端 ALTER 用例；跨 Compaction 的用例在两条路径上都是删除后重加同名列的场景，Parquet 路径上缺删除后不重加再经 Compaction 的用例，见 §6）。
 - 未跑：M7-05。
 - 受阻：无单列条目；M7-01 的 GUI 冒烟缺 DBeaver 环境。

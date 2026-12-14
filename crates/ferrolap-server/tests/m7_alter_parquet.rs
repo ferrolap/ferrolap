@@ -2,7 +2,7 @@
 //!
 //! `ferrolapd` 装配使用 `ColumnarFormat` + `build_parquet_exec`；数据文件是
 //! Parquet，而不是现有 `MemEngine::column` / Arrow IPC 用例。本文件只加测试，
-//! 不改生产代码、不新增依赖。
+//! 不改生产代码；为直接读取 Parquet 数据文件，在 `ferrolap-server` 的测试依赖中加入了工作区已固定的 `parquet`。
 
 use std::fs;
 use std::path::PathBuf;
