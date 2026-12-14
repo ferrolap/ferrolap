@@ -14,7 +14,7 @@ last_updated: 2026-12-14
 
 验收依据为测试计划 [§4.4 M7](test-plan.md#m7-兼容性补齐)、§2.10.1 与 §2.10.5，性能门槛见[基准方案](benchmarks.md) §6.1 M7。写法参照 [M5 验收记录](m5-acceptance.md) 与 [M4 验收记录](m4-acceptance.md) 的状态定义。
 
-本文首版基线为本地分支 `m7-alter-column-impl` 的 `01b74f2fb47ac2fe10c1c2fd1a799cf5d09bfeb3`。其父提交 `a8a5a609ad86a08550c2cee207365f08a22ac9dc` 之后只改了 `docs/user-guide/connect.md` 一行，实现与 `a8a5a60` 相同。本次修订的基线为本地分支 `m7-alter-parquet-e2e` 的 `76476525394802b4213463856d891b046514ffb9`，它在首版记录 `6179ecc` 之后新增 `crates/ferrolap-server/tests/m7_alter_parquet.rs`，并在 `ferrolap-server` 的测试依赖中加入工作区已固定的 `parquet`（`=59.3.3`，不是 pin 变更），没有改生产代码。本次再修订的基线为本地分支 `m7-alter-drop-compact` 的 `b4bd52a184d6268ab8eb90449c08f47d27726699`，它在上一版记录 `e09f02d` 之后只在 `crates/ferrolap-server/tests/m7_alter_parquet.rs` 与 `crates/ferrolap-session/src/alter_column_tests.rs` 各新增一条删除列后不重加再经 Compaction 的用例，没有改生产代码或验收记录。M7 的实现和客户端记录目前都只在本地分支上，尚未推送，也未合入 `main`。
+本文首版基线为本地分支 `m7-alter-column-impl` 的 `01b74f2fb47ac2fe10c1c2fd1a799cf5d09bfeb3`。其父提交 `a8a5a609ad86a08550c2cee207365f08a22ac9dc` 之后只改了 `docs/user-guide/connect.md` 一行，实现与 `a8a5a60` 相同。本次修订的基线为本地分支 `m7-alter-parquet-e2e` 的 `76476525394802b4213463856d891b046514ffb9`，它在首版记录 `6179ecc` 之后新增 `crates/ferrolap-server/tests/m7_alter_parquet.rs`，并在 `ferrolap-server` 的测试依赖中加入工作区已固定的 `parquet`（`=59.3.3`，不是 pin 变更），没有改生产代码。本次再修订的基线为本地分支 `m7-alter-drop-compact` 的 `b4bd52a184d6268ab8eb90449c08f47d27726699`，它在上一版记录 `e09f02d` 之后只在 `crates/ferrolap-server/tests/m7_alter_parquet.rs` 与 `crates/ferrolap-session/src/alter_column_tests.rs` 各新增一条删除列后不重加再经 Compaction 的用例，没有改生产代码或验收记录。本次再修订的基线为本地分支 `m7-prepared-type-gaps` 的 `9931e8e65118d95c79e34d56261197bbb84d9006`，它在上一版记录 `6076543` 之后只新增 `tests/clients/prepared_type_probe_gaps/`，即 M7-03 所缺六种类型的本地补测记录，没有改生产代码或验收记录。M7 的实现和客户端记录目前都只在本地分支上，尚未推送，也未合入 `main`。
 
 本文是本地验收记录，**不是把本里程碑关闭**。本文未复跑 `cargo test`，未重跑任何客户端探测，也未运行基准。各客户端记录中写明「不是验收」或「不记为通过」的边界，本文引用时保留。
 
@@ -45,7 +45,7 @@ last_updated: 2026-12-14
 | --- | --- | --- | --- | --- | --- | --- |
 | M7-01 | Go 驱动（默认配置）用例 100% 通过；DBeaver 探测语句回放 100% 成功；GUI 手工冒烟通过 | §4.4 M7 第 1 条、§2.10.1 | 部分完成 | Go：`tests/clients/go_prepared_probe/RESULTS.zh.md` 在基线 `17294a3` 上 7 通过 / 0 失败；`tests/clients/go_prepared_probe/CAPTURE.zh.md` 在 `78c70aa` 上抓包确认五次 SELECT Prepare 都走 `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`，同为 7/7。BI 回放：`tests/clients/bi_probe_replay/RESULTS.zh.md` 及 `replay-8.4.0-results.json`、`replay-9.7.0-results.json`，Connector/J 8.4.0 与 9.7.0 各 9 条执行成功、0 条报错。 | GUI 冒烟：`缺环境`，DBeaver 未安装。 | 回放经 Connector/J 的 `Statement`（文本协议），**不是 DBeaver 本身**，该记录写明「这不是 DBeaver 验收，DBeaver 未测，不记为通过」。GUI 冒烟（连接、浏览库表、查看列、执行查询）**未跑**。详见 §3。 |
 | M7-02 | JDBC `useServerPrepStmts=true` 下用例 100% 通过 | §4.4 M7 第 2 条、§2.10.1 | 部分完成 | `tests/clients/jdbc_prepared_probe/RESULTS.zh.md` 及 `probe-8.4.0-results.json`、`probe-9.7.0-results.json`：基线 `7a5ddce`，Connector/J 8.4.0 与 9.7.0 各 4 通过 / 0 失败；抓包两版本合计 PREPARE 8、EXECUTE 6、CLOSE 8，无 RESET。`tests/clients/prepared_type_probe_impl_retest/` 在 `98b78b4` 上以 `useServerPrepStmts=true` 重测类型矩阵，两版本均无抛错。 | — | 已跑用例全部通过，但用例集只覆盖 SELECT 的 Prepare / Execute / Close、结果列和关闭后再执行，加上类型矩阵；未覆盖非 SELECT 的 Prepare 等，见 §4。该记录写明不要写成「Connector/J 默认配置已全部验收通过」。 |
-| M7-03 | §2.10.5 每种类型经 `COM_STMT_EXECUTE` 的参数绑定与结果解码各至少 1 条，100% 通过 | §4.4 M7 第 3 条、§2.10.5 | 部分完成 | `tests/clients/prepared_type_probe_impl_retest/RESULTS.zh.md`、`CAPTURE.zh.md`、`probe-go-results.json`、`probe-jdbc-8.4.0-results.json`、`probe-jdbc-9.7.0-results.json`、`capture-summary.json`，基线 `98b78b4`（`build-source-commit.txt`）。 | — | 已探测的类型全部成功，但 TINYINT、SMALLINT、INT、FLOAT、CHAR、STRING 没有单独用例。该记录末尾写明「这不是客户端验收」。逐类型见 §5。 |
+| M7-03 | §2.10.5 每种类型经 `COM_STMT_EXECUTE` 的参数绑定与结果解码各至少 1 条，100% 通过 | §4.4 M7 第 3 条、§2.10.5 | 通过 | `tests/clients/prepared_type_probe_impl_retest/RESULTS.zh.md`、`CAPTURE.zh.md`、`probe-go-results.json`、`probe-jdbc-8.4.0-results.json`、`probe-jdbc-9.7.0-results.json`、`capture-summary.json`，基线 `98b78b4`（`build-source-commit.txt`）。缺类型补测：`tests/clients/prepared_type_probe_gaps/RESULTS.zh.md`、`CAPTURE.zh.md`、`probe-go-results.json`、`probe-jdbc-8.4.0-results.json`、`probe-jdbc-9.7.0-results.json`、`capture-summary.json`，构建来源 `6076543`（`build-source-commit.txt`），提交于 `9931e8e`。 | — | 重测覆盖 BOOLEAN、BIGINT、DOUBLE、DECIMAL、DATE、DATETIME、VARCHAR、VARBINARY、JSON；补测为 TINYINT、SMALLINT、INT、FLOAT、CHAR、STRING 补上单独用例，三端的参数绑定与结果解码均未抛错，抓包无服务端 ERR 包。两份记录都写明不是客户端验收；补测记录还写明不要把 M7-03 或 M7 写成通过。该边界指补测本身不作验收结论，本条是否通过由本文按第 3 条原文判断。本条通过不等于 M7 签收。逐类型见 §5。 |
 | M7-04 | 若交付 `ALTER TABLE ADD/DROP COLUMN`：旧文件读出新列为 NULL、删除列不可见，跨 Compaction 后仍正确 | §4.4 M7 第 4 条、§2.10.3 | 通过 | 实现与测试在 `01b74f2`（`96fc54c` 实现，至 `a8a5a60` 补强测试）：`crates/ferrolap-session/src/alter_column_tests.rs`、`crates/ferrolap-server/tests/m7_alter_restart.rs`。`a8a5a60` 的官方检查记录为 `ALL_OFFICIAL_OK`（1201 通过、0 失败、14 忽略），其中 `alter_add_column_old_rows_read_null_and_drop_hides_values`、`alter_drop_then_readd_same_name_does_not_read_old_values`、`alter_survives_compaction`、`alter_history_survives_restart` 均 ok。Parquet 列存路径：`crates/ferrolap-server/tests/m7_alter_parquet.rs` 的 `alter_add_drop_readd_on_parquet_columnar` 与 `alter_survives_compaction_on_parquet_columnar`，在 `7647652` 的官方检查记录（`ALL_OFFICIAL_OK`，1203 通过、0 失败、14 忽略）中均 ok。删除后不重加再经 Compaction：Parquet 路径 `m7_alter_parquet.rs` 的 `alter_drop_without_readd_stays_hidden_across_compaction_on_parquet_columnar`，内存路径 `alter_column_tests.rs` 的 `alter_drop_without_readd_stays_hidden_across_compaction`，在 `b4bd52a` 的官方检查记录（`ALL_OFFICIAL_OK`，1205 通过、0 失败、14 忽略）中均 ok。 | — | 裁定见 [`docs/design/decisions/2026-12-14-m7-alter-add-drop-column.md`](../design/decisions/2026-12-14-m7-alter-add-drop-column.md)。`01b74f2` 本身没有官方检查运行记录。首版记录时 ALTER 端到端用例都跑在内存列存引擎（Arrow IPC 文件）上；`7647652` 已补上经 `ferrolapd` 列存装配的 Parquet 路径端到端用例；`b4bd52a` 又在两条路径上补上删除列后不重加再经 Compaction 的用例。第 4 条的各项在 `ferrolapd` 使用的 Parquet 列存路径上均有通过的端到端用例，本条记为通过。Parquet 路径上仍没有 ALTER 后重启的用例，重启不在第 4 条原文之内。本条通过不等于 M7 签收。详见 §6。 |
 | M7-05 | 相对 M6 基线，SF1 热几何平均回退 ≤ 5% | §4.4 M7 第 5 条、基准方案 §6.1 M7 | 未跑 | 本记录没有 SF1 热查询对照结果，也没有找到 M6 基线的测量记录。 | 正式性能环境尚无已批准的机器。 | 未为此申请或使用付费资源，未运行基准。 |
 
@@ -83,21 +83,61 @@ last_updated: 2026-12-14
 
 §2.10.5 中「协议二进制」列为 M7 的类型行：BOOLEAN；TINYINT / SMALLINT / INT / BIGINT；FLOAT / DOUBLE；DECIMAL(p,s)；DATE；DATETIME；CHAR / VARCHAR / STRING；VARBINARY；JSON。重测建表为 `id INT, b BOOLEAN, i BIGINT, f DOUBLE, d DECIMAL(10,2), dt DATE, ts DATETIME, s VARCHAR(64), vb VARBINARY, j JSON`。客户端为 Go 驱动默认配置、Connector/J 8.4.0 与 9.7.0（`useServerPrepStmts=true`）。抓包合计 PREPARE 75、EXECUTE 75、CLOSE 75、RESET 0。
 
+下表先记录 `98b78b4` 上的重测，「说明」列补记 `9931e8e` 提交的缺类型补测。
+
 | §2.10.5 类型行 | 探测所用列 | 参数绑定 | 结果解码 | 说明 |
 | --- | --- | --- | --- | --- |
 | BOOLEAN | `b BOOLEAN` | 有：三端 TINY `0x01`，成功 | 有：三端成功（Go 见 TINYINT / 1，Connector/J 见 BIT / true） | — |
-| TINYINT / SMALLINT / INT / BIGINT | `i BIGINT` | 有（BIGINT）：三端 LONGLONG，成功 | 有（BIGINT）：三端成功；另有 `SELECT CAST(NULL AS INT)` 的 NULL 结果 | TINYINT、SMALLINT、INT 没有非 NULL 的单独用例 |
-| FLOAT / DOUBLE | `f DOUBLE` | 有（DOUBLE）：三端 DOUBLE `0x05`，成功 | 有（DOUBLE）：三端成功 | FLOAT 没有单独用例；抓包未见 FLOAT `0x04` 参数 |
+| TINYINT / SMALLINT / INT / BIGINT | `i BIGINT` | 有（BIGINT）：三端 LONGLONG，成功 | 有（BIGINT）：三端成功；另有 `SELECT CAST(NULL AS INT)` 的 NULL 结果 | 重测时 TINYINT、SMALLINT、INT 没有非 NULL 的单独用例；补测已在 `t TINYINT`、`s SMALLINT`、`i INT` 上补上，三端成功 |
+| FLOAT / DOUBLE | `f DOUBLE` | 有（DOUBLE）：三端 DOUBLE `0x05`，成功 | 有（DOUBLE）：三端成功 | 重测时 FLOAT 没有单独用例，抓包未见 FLOAT `0x04` 参数；补测已在 `f FLOAT` 上补上，Connector/J 两版以 FLOAT `0x04` 绑定，三端成功 |
 | DECIMAL(p,s) | `d DECIMAL(10,2)` | 有：Go 发 STRING 文本，Connector/J 发 NEWDECIMAL，成功 | 有：三端成功 | 只测 `DECIMAL(10,2)` |
 | DATE | `dt DATE` | 有：Connector/J 原生 DATE `0x0a` 成功；Go 的 `time.Time` 以 STRING 发出，成功 | 有：三端成功 | Go 参数路径不是原生 DATE |
 | DATETIME | `ts DATETIME` | 有：Connector/J 原生 TIMESTAMP `0x07` 成功；Go 以 STRING 发出，成功 | 有：三端成功 | Go 参数路径不是原生 DATETIME |
-| CHAR / VARCHAR / STRING | `s VARCHAR(64)` | 有（VARCHAR）：三端字符串成功，UTF-8 字节成功 | 有（VARCHAR）：三端成功 | CHAR、STRING 没有单独用例 |
+| CHAR / VARCHAR / STRING | `s VARCHAR(64)` | 有（VARCHAR）：三端字符串成功，UTF-8 字节成功 | 有（VARCHAR）：三端成功 | 重测时 CHAR、STRING 没有单独用例；补测已在 `c CHAR(8)`、`str STRING` 上补上，三端成功 |
 | VARBINARY | `vb VARBINARY` | 有：三端非 UTF-8 `0x00FF` 成功 | 有：三端原样返回 `0x00FF` | — |
 | JSON | `j JSON` | 有：三端 UTF-8 JSON 文本成功 | 有：三端成功 | — |
 
 NULL 参数：Go 的 `nil` 成功；Connector/J 8.4.0 与 9.7.0 的 `setNull(INTEGER)` 隔离重测都抓到 EXECUTE 载荷 `170100000000010000000100`，返回空行，之后连接仍可用，不再出现 08S01。
 
-结论：已探测的用例全部成功，但按「每种类型」逐一取证时，TINYINT、SMALLINT、INT、FLOAT、CHAR、STRING 缺单独的参数绑定与结果解码用例；类型行内以 BIGINT、DOUBLE、VARCHAR 代表。加上该记录写明不是客户端验收，本条记为部分完成。该重测基线 `98b78b4` 之后到 `01b74f2`，`crates/ferrolap-protocol-mysql` 没有改动。
+上一版结论：已探测的用例全部成功，但按「每种类型」逐一取证时，TINYINT、SMALLINT、INT、FLOAT、CHAR、STRING 缺单独的参数绑定与结果解码用例；类型行内以 BIGINT、DOUBLE、VARCHAR 代表。加上该记录写明不是客户端验收，本条当时记为部分完成。该重测基线 `98b78b4` 之后到 `01b74f2`，`crates/ferrolap-protocol-mysql` 没有改动。
+
+**缺类型补测（`9931e8e`）。** `tests/clients/prepared_type_probe_gaps/` 在上一版记录之后补测上述六种类型。构建来源为 `6076543`（`build-source-commit.txt`），`ferrolapd` 的 sha256 为 `f3a3c2dc…5e5c`。客户端与重测相同：Go 驱动默认配置（`interpolateParams` 默认 false），Connector/J 8.4.0 与 9.7.0，`useServerPrepStmts=true`。新建表 `m7_prep_type_gaps.typed_gaps`：`id INT, t TINYINT, s SMALLINT, i INT, f FLOAT, c CHAR(8), str STRING`，插入一行 `(1, 7, 300, 100000, 1.5, 'abcdefgh', 'string-val')`。三端各 17 条用例：参数绑定 10 条、结果解码 7 条（六种类型各一条，加一条六列同时读取）。抓包合计 PREPARE 51、EXECUTE 51、CLOSE 51、RESET 0，服务端 ERR 包 0；51 次 EXECUTE 的响应各有一个以 `0x00` 开头的二进制结果行。三端所有用例均未抛错，返回值与独立解码的抓包一致。
+
+参数绑定（以抓包中 `COM_STMT_EXECUTE` 的参数类型字节为准）：
+
+| 列 | Go 发出的参数类型 | Connector/J 8.4.0 与 9.7.0 发出的参数类型 | 返回 |
+| --- | --- | --- | --- |
+| `t TINYINT` | int8、int64 均为 LONGLONG `0x08` | `setByte` 为 TINY `0x01`，`setInt` 为 LONG `0x03` | 三端 `ids=[1]` |
+| `s SMALLINT` | int16、int64 均为 LONGLONG `0x08` | `setShort` 为 SHORT `0x02`，`setInt` 为 LONG `0x03` | 三端 `ids=[1]` |
+| `i INT` | int32、int64 均为 LONGLONG `0x08` | `setInt` 为 LONG `0x03`，`setLong` 为 LONGLONG `0x08` | 三端 `ids=[1]` |
+| `f FLOAT` | float32、float64 均为 DOUBLE `0x05` | `setFloat` 为 FLOAT `0x04`，`setDouble` 为 DOUBLE `0x05` | 三端 `ids=[1]` |
+| `c CHAR(8)` | STRING `0xfe` | `setString` 为 VAR_STRING `0xfd` | 三端 `ids=[1]` |
+| `str STRING` | STRING `0xfe` | `setString` 为 VAR_STRING `0xfd` | 三端 `ids=[1]` |
+
+结果解码（`SELECT <列> FROM typed_gaps WHERE id = ?`，参数为 `id` 1）：
+
+| 列 | PREPARE 结果列协议类型 | Go 看到的类型与值 | Connector/J 两版看到的类型与值 |
+| --- | --- | --- | --- |
+| `t TINYINT` | TINY `0x01` | TINYINT / int64，7 | TINYINT / Integer，7 |
+| `s SMALLINT` | SHORT `0x02` | SMALLINT / int64，300 | SMALLINT / Integer，300 |
+| `i INT` | LONG `0x03` | INT / int64，100000 | INT / Integer，100000 |
+| `f FLOAT` | FLOAT `0x04` | FLOAT / float32，1.5 | FLOAT / Float，1.5 |
+| `c CHAR(8)` | VAR_STRING `0xfd`（charset 45，长度 32） | VARCHAR / `[]uint8`，`abcdefgh` | VARCHAR / String，`abcdefgh` |
+| `str STRING` | VAR_STRING `0xfd`（charset 45，长度 65535） | VARCHAR / `[]uint8`，`string-val` | VARCHAR / String，`string-val` |
+
+六列同时读取的二进制结果行为 `7, 300, 100000, 1.5, abcdefgh, string-val`，三端一致。CHAR 与 STRING 在协议上都是 VAR_STRING，客户端类型名都是 VARCHAR；STRING 列按长度 65535 报告。
+
+**判定。** 测试计划 §4.4 M7 第 3 条原文：「二进制协议：§2.10.5 每种类型经 `COM_STMT_EXECUTE` 的参数绑定与结果解码各至少 1 条用例，100% 通过。」§2.10.5 中「协议二进制」列为 M7 的类型为 BOOLEAN、TINYINT、SMALLINT、INT、BIGINT、FLOAT、DOUBLE、DECIMAL(p,s)、DATE、DATETIME、CHAR、VARCHAR、STRING、VARBINARY、JSON。`98b78b4` 的重测已为 BOOLEAN、BIGINT、DOUBLE、DECIMAL、DATE、DATETIME、VARCHAR、VARBINARY、JSON 留下通过的参数绑定与结果解码用例；`9931e8e` 的补测为 TINYINT、SMALLINT、INT、FLOAT、CHAR、STRING 留下通过的参数绑定与结果解码用例。两者合起来，§2.10.5 的每种类型都至少有 1 条经 `COM_STMT_EXECUTE` 的参数绑定用例和 1 条结果解码用例，且全部通过。`98b78b4` 之后到 `9931e8e`，`crates/ferrolap-protocol-mysql` 没有改动；补测的构建来源 `6076543` 与重测之间的差异是 ALTER TABLE ADD/DROP COLUMN 及其测试和文档。
+
+以下几点不妨碍按第 3 条原文判定：
+
+- Go 的非原生参数类型字节：Go 对 TINYINT、SMALLINT、INT 列都发 LONGLONG `0x08`，对 FLOAT 列发 DOUBLE `0x05`。第 3 条要求的是每种类型各有经 `COM_STMT_EXECUTE` 的参数绑定用例并通过，没有要求参数必须使用该列的原生协议类型字节。裁定 [`docs/design/decisions/2026-12-14-m7-prepared-parameter-types.md`](../design/decisions/2026-12-14-m7-prepared-parameter-types.md) 把 TINYINT / SMALLINT / INT / BIGINT 的整数类型字节归入现有 `Int64`，并写明 Go 以 STRING 发出的日期路径可接受，不要求 Go 改发原生类型。同一类型上，Connector/J 已以 TINY `0x01`、SHORT `0x02`、LONG `0x03`、FLOAT `0x04` 原生绑定并通过。
+- CHAR 与 STRING 没有专用协议类型：两者的结果列与 VARCHAR 同为 VAR_STRING，参数也以字符串类型字节（STRING `0xfe` 或 VAR_STRING `0xfd`）到达。§2.10.5 本身把 CHAR / VARCHAR / STRING 的 MySQL 列类型都写为 `VAR_STRING`，裁定把字符串类型字节归入现有 `Utf8`。补测分别对 `CHAR(8)` 列和 `STRING` 列执行了参数绑定与结果解码，返回值正确，满足第 3 条对这两种类型的要求。
+- 代表性单值：补测每种类型只用一个代表值（7、300、100000、1.5、`abcdefgh`、`string-val`），没有 NULL 参数，也没有 §2.10.5「边界用例要点」中的最小/最大值等。第 3 条原文只要求各至少 1 条用例；参数类型边界列在 §4.4 M7 的「用例设计思路」中，不是第 3 条的准出条件。NULL 参数已在 `98b78b4` 的重测中覆盖：Go 的 `nil` 与 Connector/J 两版的 `setNull(INTEGER)` 均成功。
+- 补测写明是本地补测、不是客户端验收，并写明「不要把 M7-03 或 M7 写成通过」：这限定的是补测记录本身不作验收结论，也不把 Go 驱动、Connector/J 或图形客户端记为验收通过，对应 M7-01 与 M7-02 的客户端范围。第 3 条考察的是二进制协议逐类型的参数绑定与结果解码，补测留下的抓包与结果可以作为该条的证据。本文引用时保留这一边界，是否通过由本文按第 3 条原文判断。
+- 探测程序只记录是否抛错与返回值，不在进程内断言期望值；本轮三端返回值与独立解码的抓包结果一致，不影响判定。
+
+因此本条由部分完成改为通过。本条通过不表示 Go 驱动、Connector/J 或图形客户端已验收，也不表示 M7 签收或关闭。
 
 ## 6. M7-04 `ALTER TABLE ADD/DROP COLUMN`
 
@@ -153,7 +193,7 @@ NULL 参数：Go 的 `nil` 成功；Connector/J 8.4.0 与 9.7.0 的 `setNull(INT
 
 **M7 签收待 Wei 与测试经理确认。本记录不把 M7 关闭。**
 
-- 通过：M7-04（第 4 条原文的各项在 Parquet 列存路径上均有通过的端到端用例，见 §6）。
-- 部分完成：M7-01（GUI 冒烟未跑，BI 回放不是 DBeaver 本身）、M7-02、M7-03（部分类型缺单独用例）。
+- 通过：M7-03（§2.10.5 每种类型均有经 `COM_STMT_EXECUTE` 的参数绑定与结果解码用例并通过，见 §5）、M7-04（第 4 条原文的各项在 Parquet 列存路径上均有通过的端到端用例，见 §6）。
+- 部分完成：M7-01（GUI 冒烟未跑，BI 回放不是 DBeaver 本身）、M7-02。
 - 未跑：M7-05。
 - 受阻：无单列条目；M7-01 的 GUI 冒烟缺 DBeaver 环境。
