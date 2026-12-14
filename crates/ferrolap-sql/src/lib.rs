@@ -242,6 +242,12 @@ impl Dialect for FerrolapDialect {
         true
     }
 
+    fn supports_limit_comma(&self) -> bool {
+        // LIMIT <offset>, <count>. Design: query-engine.md — non-DDL
+        // statements follow the MySQL dialect rules.
+        true
+    }
+
     fn is_delimited_identifier_start(&self, ch: char) -> bool {
         MySqlDialect {}.is_delimited_identifier_start(ch)
     }
@@ -800,5 +806,28 @@ mod tests {
             statement_kind("SELECT 1; INSERT INTO t VALUES (1)"),
             StmtKind::Insert
         );
+    }
+
+    #[test]
+    fn parses_mysql_limit_offset_comma() {
+        let statements = parse_statements("SELECT 1 LIMIT 0, 200").unwrap();
+        assert_eq!(statements.len(), 1);
+        let ParsedStatement::Sql(statement) = &statements[0] else {
+            panic!("expected SQL statement");
+        };
+        let Statement::Query(query) = statement.as_ref() else {
+            panic!("expected Query");
+        };
+        assert!(
+            matches!(
+                query.limit_clause,
+                Some(sqlparser::ast::LimitClause::OffsetCommaLimit { .. })
+            ),
+            "expected LIMIT <offset>, <count>, got {:?}",
+            query.limit_clause
+        );
+        // Existing LIMIT forms still parse.
+        parse_statements("SELECT 1 LIMIT 200").unwrap();
+        parse_statements("SELECT 1 LIMIT 200 OFFSET 0").unwrap();
     }
 }

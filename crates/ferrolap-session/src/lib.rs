@@ -1778,31 +1778,12 @@ impl EmbeddedSession<'_> {
                     terse: false,
                     history: false,
                     extended: false,
-                    full: false,
+                    full,
                     external: false,
-                    show_options,
-                } if plain_show(&show_options) => {
-                    let current = current.ok_or_else(|| {
-                        Error::new(ErrorKind::DatabaseNotFound, "no database selected")
-                    })?;
-                    if matches_schema_name(&current) {
-                        names(
-                            &format!("Tables_in_{INFORMATION_SCHEMA_NAME}"),
-                            show_table_names(),
-                        )
-                    } else {
-                        let db = engine.database(&current).await?;
-                        names(
-                            &format!("Tables_in_{}", db.name),
-                            engine
-                                .catalog
-                                .list_tables(db.id)
-                                .await?
-                                .into_iter()
-                                .map(|table| table.name)
-                                .collect(),
-                        )
-                    }
+                    mut show_options,
+                } => {
+                    let db_name = show_tables_database(current.as_deref(), &mut show_options)?;
+                    list_show_tables(engine, &db_name, full).await
                 }
                 Statement::ExplainTable {
                     describe_alias: DescribeAlias::Desc | DescribeAlias::Describe,
@@ -2087,11 +2068,91 @@ fn command_complete() -> QueryOutput {
     }
 }
 
+fn show_tables_database(
+    current: Option<&str>,
+    options: &mut ShowStatementOptions,
+) -> Result<String> {
+    let from_db = match options.show_in.take() {
+        None => None,
+        Some(show_in) => {
+            // SHOW [FULL] TABLES FROM|IN <db>. Other parent-type forms stay
+            // unimplemented.
+            if show_in.parent_type.is_some() {
+                return Err(Error::unsupported(
+                    "statement is not implemented in the M2 session",
+                ));
+            }
+            let name = show_in.parent_name.ok_or_else(|| {
+                Error::unsupported("statement is not implemented in the M2 session")
+            })?;
+            Some(database_name(&name)?.to_owned())
+        }
+    };
+    if !plain_show(options) {
+        return Err(Error::unsupported(
+            "statement is not implemented in the M2 session",
+        ));
+    }
+    match from_db {
+        Some(name) => Ok(name),
+        None => current
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected")),
+    }
+}
+
+async fn list_show_tables(engine: &Engine, db_name: &str, full: bool) -> Result<QueryOutput> {
+    if matches_schema_name(db_name) {
+        let table_names = show_table_names();
+        let column = format!("Tables_in_{INFORMATION_SCHEMA_NAME}");
+        if full {
+            names_with_types(
+                &column,
+                table_names
+                    .into_iter()
+                    .map(|name| (name, "VIEW".to_owned()))
+                    .collect(),
+            )
+        } else {
+            names(&column, table_names)
+        }
+    } else {
+        let db = engine.database(db_name).await?;
+        let table_names: Vec<String> = engine
+            .catalog
+            .list_tables(db.id)
+            .await?
+            .into_iter()
+            .map(|table| table.name)
+            .collect();
+        let column = format!("Tables_in_{}", db.name);
+        if full {
+            names_with_types(
+                &column,
+                table_names
+                    .into_iter()
+                    .map(|name| (name, "BASE TABLE".to_owned()))
+                    .collect(),
+            )
+        } else {
+            names(&column, table_names)
+        }
+    }
+}
+
 fn names(column: &str, values: Vec<String>) -> Result<QueryOutput> {
     rows(RecordBatch::try_from_iter([(
         column,
         Arc::new(StringArray::from(values)) as _,
     )]))
+}
+
+fn names_with_types(column: &str, values: Vec<(String, String)>) -> Result<QueryOutput> {
+    let (table_names, table_types): (Vec<_>, Vec<_>) = values.into_iter().unzip();
+    rows(RecordBatch::try_from_iter([
+        (column, Arc::new(StringArray::from(table_names)) as _),
+        ("Table_type", Arc::new(StringArray::from(table_types)) as _),
+    ]))
 }
 
 fn to_prepared_param(param: ScalarParam) -> PreparedParam {
@@ -2313,6 +2374,8 @@ mod df55_correctness;
 mod files_tests;
 #[cfg(test)]
 mod float_cmp_tests;
+#[cfg(test)]
+mod gui_compat_tests;
 #[cfg(test)]
 mod information_schema_tests;
 #[cfg(test)]
