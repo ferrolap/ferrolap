@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use arrow::array::{Array, Int32Array};
 use arrow::util::display::array_value_to_string;
 use ferrolap_catalog::{CatalogStore, MetaCatalogStore, ReadOptions, table_head_key};
 use ferrolap_common::TableId;
@@ -195,6 +196,43 @@ async fn assert_parquet_object(engine: &Engine, path: &str) {
     );
 }
 
+
+/// 直接读 Parquet 数据文件中某个 INT 列的值；文件没有该列时返回 None。
+async fn parquet_int_column(engine: &Engine, path: &str, column: &str) -> Option<Vec<Option<i32>>> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let bytes = engine
+        .object_store()
+        .get(&ObjectPath::from(path))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut values = Vec::new();
+    let mut present = false;
+    for batch in reader {
+        let batch = batch.unwrap();
+        let Ok(index) = batch.schema().index_of(column) else {
+            continue;
+        };
+        present = true;
+        let col = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        for i in 0..col.len() {
+            values.push((!col.is_null(i)).then(|| col.value(i)));
+        }
+    }
+    present.then_some(values)
+}
+
 const CREATE: &str =
     "CREATE TABLE T (Id INT NOT NULL, Name STRING) DUPLICATE KEY (Id) DISTRIBUTED BY HASH (Id) BUCKETS 1";
 
@@ -328,6 +366,17 @@ async fn alter_survives_compaction_on_parquet_columnar() {
         assert_parquet_object(&server, path).await;
     }
     assert_parquet_object(&server, &v0[0].0).await;
+
+    // 直接读这 3 个 schema_version 1 的 Parquet 输入文件，确认文件本身保存了 Extra 旧值。
+    let mut old_values = Vec::new();
+    for path in &extra_era {
+        let values = parquet_int_column(&server, path, "Extra")
+            .await
+            .unwrap_or_else(|| panic!("Extra 存在期间写入的文件应含 Extra 列: {path}"));
+        old_values.extend(values.into_iter().flatten());
+    }
+    old_values.sort_unstable();
+    assert_eq!(old_values, [50, 51, 52]);
 
     sql(&server, "ALTER TABLE T DROP COLUMN Extra").await;
     sql(&server, "ALTER TABLE T ADD COLUMN Extra INT").await;

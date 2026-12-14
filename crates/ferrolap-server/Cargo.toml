@@ -34,6 +34,7 @@ ferrolap-session = { workspace = true }
 ferrolap-storage-api = { workspace = true, features = ["conformance"] }
 ferrolap-types = { workspace = true }
 futures = { workspace = true }
+parquet = { workspace = true }
 tokio = { workspace = true }
 
 [[bin]]
