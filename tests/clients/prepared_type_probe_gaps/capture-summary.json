@@ -1,0 +1,196 @@
+{
+  "proxy_port": 49799,
+  "upstream_port": 19051,
+  "connections": 37,
+  "command_counts": {
+    "COM_STMT_PREPARE": 51,
+    "COM_STMT_EXECUTE": 51,
+    "COM_STMT_CLOSE": 51,
+    "COM_STMT_RESET": 0,
+    "COM_QUERY": 157
+  },
+  "com_stmt_reset": 0,
+  "err_packets": 0,
+  "param_bind_types_chronological": [
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "type_name": "LONGLONG",
+      "type_byte": 8,
+      "raw_head_hex": "17010000000001000000000108000700000000000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "type_name": "LONGLONG",
+      "type_byte": 8,
+      "raw_head_hex": "17020000000001000000000108000700000000000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "type_name": "LONGLONG",
+      "type_byte": 8,
+      "raw_head_hex": "17030000000001000000000108002c01000000000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "type_name": "LONGLONG",
+      "type_byte": 8,
+      "raw_head_hex": "17040000000001000000000108002c01000000000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "type_name": "LONGLONG",
+      "type_byte": 8,
+      "raw_head_hex": "1705000000000100000000010800a086010000000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "type_name": "LONGLONG",
+      "type_byte": 8,
+      "raw_head_hex": "1706000000000100000000010800a086010000000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "type_name": "DOUBLE",
+      "type_byte": 5,
+      "raw_head_hex": "1707000000000100000000010500000000000000f83f"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "type_name": "DOUBLE",
+      "type_byte": 5,
+      "raw_head_hex": "1708000000000100000000010500000000000000f83f"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE c = ?",
+      "type_name": "STRING",
+      "type_byte": 254,
+      "raw_head_hex": "170900000000010000000001fe00086162636465666768"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE str = ?",
+      "type_name": "STRING",
+      "type_byte": 254,
+      "raw_head_hex": "170a00000000010000000001fe000a737472696e672d76616c"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "type_name": "TINY",
+      "type_byte": 1,
+      "raw_head_hex": "170100000000010000000001010007"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "type_name": "LONG",
+      "type_byte": 3,
+      "raw_head_hex": "170100000000010000000001030007000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "type_name": "SHORT",
+      "type_byte": 2,
+      "raw_head_hex": "17010000000001000000000102002c01"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "type_name": "LONG",
+      "type_byte": 3,
+      "raw_head_hex": "17010000000001000000000103002c010000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "type_name": "LONG",
+      "type_byte": 3,
+      "raw_head_hex": "1701000000000100000000010300a0860100"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "type_name": "LONGLONG",
+      "type_byte": 8,
+      "raw_head_hex": "1701000000000100000000010800a086010000000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "type_name": "FLOAT",
+      "type_byte": 4,
+      "raw_head_hex": "17010000000001000000000104000000c03f"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "type_name": "DOUBLE",
+      "type_byte": 5,
+      "raw_head_hex": "1701000000000100000000010500000000000000f83f"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE c = ?",
+      "type_name": "VAR_STRING",
+      "type_byte": 253,
+      "raw_head_hex": "170100000000010000000001fd00086162636465666768"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE str = ?",
+      "type_name": "VAR_STRING",
+      "type_byte": 253,
+      "raw_head_hex": "170100000000010000000001fd000a737472696e672d76616c"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "type_name": "TINY",
+      "type_byte": 1,
+      "raw_head_hex": "170100000000010000000001010007"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "type_name": "LONG",
+      "type_byte": 3,
+      "raw_head_hex": "170100000000010000000001030007000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "type_name": "SHORT",
+      "type_byte": 2,
+      "raw_head_hex": "17010000000001000000000102002c01"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "type_name": "LONG",
+      "type_byte": 3,
+      "raw_head_hex": "17010000000001000000000103002c010000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "type_name": "LONG",
+      "type_byte": 3,
+      "raw_head_hex": "1701000000000100000000010300a0860100"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "type_name": "LONGLONG",
+      "type_byte": 8,
+      "raw_head_hex": "1701000000000100000000010800a086010000000000"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "type_name": "FLOAT",
+      "type_byte": 4,
+      "raw_head_hex": "17010000000001000000000104000000c03f"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "type_name": "DOUBLE",
+      "type_byte": 5,
+      "raw_head_hex": "1701000000000100000000010500000000000000f83f"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE c = ?",
+      "type_name": "VAR_STRING",
+      "type_byte": 253,
+      "raw_head_hex": "170100000000010000000001fd00086162636465666768"
+    },
+    {
+      "sql": "SELECT id FROM typed_gaps WHERE str = ?",
+      "type_name": "VAR_STRING",
+      "type_byte": 253,
+      "raw_head_hex": "170100000000010000000001fd000a737472696e672d76616c"
+    }
+  ]
+}

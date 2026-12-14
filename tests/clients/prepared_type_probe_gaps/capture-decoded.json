@@ -1,0 +1,3262 @@
+{
+  "command_counts": {
+    "COM_STMT_PREPARE": 51,
+    "COM_STMT_EXECUTE": 51,
+    "COM_STMT_CLOSE": 51,
+    "COM_STMT_RESET": 0,
+    "COM_QUERY": 157
+  },
+  "stmt_param_counts": {
+    "1": 1,
+    "2": 1,
+    "3": 1,
+    "4": 1,
+    "5": 1,
+    "6": 1,
+    "7": 1,
+    "8": 1,
+    "9": 1,
+    "10": 1,
+    "11": 1,
+    "12": 1,
+    "13": 1,
+    "14": 1,
+    "15": 1,
+    "16": 1,
+    "17": 1
+  },
+  "commands": [
+    {
+      "idx": 3,
+      "name": "COM_PING"
+    },
+    {
+      "idx": 5,
+      "name": "COM_QUERY",
+      "sql": "CREATE DATABASE IF NOT EXISTS m7_prep_type_gaps"
+    },
+    {
+      "idx": 7,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 9,
+      "name": "COM_QUERY",
+      "sql": "DROP TABLE IF EXISTS typed_gaps"
+    },
+    {
+      "idx": 11,
+      "name": "COM_QUERY",
+      "sql": "CREATE TABLE typed_gaps (id INT, t TINYINT, s SMALLINT, i INT, f FLOAT, c CHAR(8), str STRING) DUPLICATE KEY (id)"
+    },
+    {
+      "idx": 13,
+      "name": "COM_QUERY",
+      "sql": "INSERT INTO typed_gaps VALUES (1, 7, 300, 100000, 1.5, 'abcdefgh', 'string-val')"
+    },
+    {
+      "idx": 15,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 21,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000700000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0700000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 27,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 28,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "prepare_response": {
+        "ok_hex": "000200000001000100000000",
+        "statement_id": 2,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 34,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 2,
+      "execute_params": {
+        "raw_head_hex": "17020000000001000000000108000700000000000000",
+        "stmt_id": 2,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0700000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 40,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 2
+    },
+    {
+      "idx": 41,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "prepare_response": {
+        "ok_hex": "000300000001000100000000",
+        "statement_id": 3,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 47,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 3,
+      "execute_params": {
+        "raw_head_hex": "17030000000001000000000108002c01000000000000",
+        "stmt_id": 3,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "2c01000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 53,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 3
+    },
+    {
+      "idx": 54,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "prepare_response": {
+        "ok_hex": "000400000001000100000000",
+        "statement_id": 4,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 60,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 4,
+      "execute_params": {
+        "raw_head_hex": "17040000000001000000000108002c01000000000000",
+        "stmt_id": 4,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "2c01000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 66,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 4
+    },
+    {
+      "idx": 67,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "prepare_response": {
+        "ok_hex": "000500000001000100000000",
+        "statement_id": 5,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 73,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 5,
+      "execute_params": {
+        "raw_head_hex": "1705000000000100000000010800a086010000000000",
+        "stmt_id": 5,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "a086010000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 79,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 5
+    },
+    {
+      "idx": 80,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "prepare_response": {
+        "ok_hex": "000600000001000100000000",
+        "statement_id": 6,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 86,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 6,
+      "execute_params": {
+        "raw_head_hex": "1706000000000100000000010800a086010000000000",
+        "stmt_id": 6,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "a086010000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 92,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 6
+    },
+    {
+      "idx": 93,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "prepare_response": {
+        "ok_hex": "000700000001000100000000",
+        "statement_id": 7,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 99,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 7,
+      "execute_params": {
+        "raw_head_hex": "1707000000000100000000010500000000000000f83f",
+        "stmt_id": 7,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "000000000000f83f",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 5,
+            "type_name": "DOUBLE",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 105,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 7
+    },
+    {
+      "idx": 106,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "prepare_response": {
+        "ok_hex": "000800000001000100000000",
+        "statement_id": 8,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 112,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 8,
+      "execute_params": {
+        "raw_head_hex": "1708000000000100000000010500000000000000f83f",
+        "stmt_id": 8,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "000000000000f83f",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 5,
+            "type_name": "DOUBLE",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 118,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 8
+    },
+    {
+      "idx": 119,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE c = ?",
+      "prepare_response": {
+        "ok_hex": "000900000001000100000000",
+        "statement_id": 9,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 125,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 9,
+      "execute_params": {
+        "raw_head_hex": "170900000000010000000001fe00086162636465666768",
+        "stmt_id": 9,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "086162636465666768",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 254,
+            "type_name": "STRING",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 131,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 9
+    },
+    {
+      "idx": 132,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE str = ?",
+      "prepare_response": {
+        "ok_hex": "000a00000001000100000000",
+        "statement_id": 10,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 138,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 10,
+      "execute_params": {
+        "raw_head_hex": "170a00000000010000000001fe000a737472696e672d76616c",
+        "stmt_id": 10,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0a737472696e672d76616c",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 254,
+            "type_name": "STRING",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 144,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 10
+    },
+    {
+      "idx": 145,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT t FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000b00000001000100000000",
+        "statement_id": 11,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 151,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 11,
+      "execute_params": {
+        "raw_head_hex": "170b0000000001000000000108000100000000000000",
+        "stmt_id": 11,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 157,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 11
+    },
+    {
+      "idx": 158,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT s FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000c00000001000100000000",
+        "statement_id": 12,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 164,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 12,
+      "execute_params": {
+        "raw_head_hex": "170c0000000001000000000108000100000000000000",
+        "stmt_id": 12,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 170,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 12
+    },
+    {
+      "idx": 171,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT i FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000d00000001000100000000",
+        "statement_id": 13,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 177,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 13,
+      "execute_params": {
+        "raw_head_hex": "170d0000000001000000000108000100000000000000",
+        "stmt_id": 13,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 183,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 13
+    },
+    {
+      "idx": 184,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT f FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000e00000001000100000000",
+        "statement_id": 14,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 190,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 14,
+      "execute_params": {
+        "raw_head_hex": "170e0000000001000000000108000100000000000000",
+        "stmt_id": 14,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 196,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 14
+    },
+    {
+      "idx": 197,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT c FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000f00000001000100000000",
+        "statement_id": 15,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 203,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 15,
+      "execute_params": {
+        "raw_head_hex": "170f0000000001000000000108000100000000000000",
+        "stmt_id": 15,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 209,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 15
+    },
+    {
+      "idx": 210,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT str FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "001000000001000100000000",
+        "statement_id": 16,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 216,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 16,
+      "execute_params": {
+        "raw_head_hex": "17100000000001000000000108000100000000000000",
+        "stmt_id": 16,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 222,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 16
+    },
+    {
+      "idx": 223,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT t, s, i, f, c, str FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "001100000006000100000000",
+        "statement_id": 17,
+        "column_count": 6,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 234,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 17,
+      "execute_params": {
+        "raw_head_hex": "17110000000001000000000108000100000000000000",
+        "stmt_id": 17,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "06",
+      "binary_resultset": true,
+      "result_column_count": 6
+    },
+    {
+      "idx": 245,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 17
+    },
+    {
+      "idx": 246,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 250,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 273,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 275,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 277,
+      "name": "COM_QUERY",
+      "sql": "CREATE DATABASE IF NOT EXISTS m7_prep_type_gaps"
+    },
+    {
+      "idx": 279,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 281,
+      "name": "COM_QUERY",
+      "sql": "DROP TABLE IF EXISTS typed_gaps"
+    },
+    {
+      "idx": 283,
+      "name": "COM_QUERY",
+      "sql": "CREATE TABLE typed_gaps (id INT, t TINYINT, s SMALLINT, i INT, f FLOAT, c CHAR(8), str STRING) DUPLICATE KEY (id)"
+    },
+    {
+      "idx": 285,
+      "name": "COM_QUERY",
+      "sql": "INSERT INTO typed_gaps VALUES (1, 7, 300, 100000, 1.5, 'abcdefgh', 'string-val')"
+    },
+    {
+      "idx": 287,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 291,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 314,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 316,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 318,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 320,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 324,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "170100000000010000000001010007",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "07",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 1,
+            "type_name": "TINY",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 329,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 330,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 334,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 357,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 359,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 361,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 363,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 367,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "170100000000010000000001030007000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "07000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 3,
+            "type_name": "LONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 372,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 373,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 377,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 400,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 402,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 404,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 406,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 410,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000102002c01",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "2c01",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 2,
+            "type_name": "SHORT",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 415,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 416,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 420,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 443,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 445,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 447,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 449,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 453,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000103002c010000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "2c010000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 3,
+            "type_name": "LONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 458,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 459,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 463,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 486,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 488,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 490,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 492,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 496,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "1701000000000100000000010300a0860100",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "a0860100",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 3,
+            "type_name": "LONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 501,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 502,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 506,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 529,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 531,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 533,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 535,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 539,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "1701000000000100000000010800a086010000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "a086010000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 544,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 545,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 549,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 572,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 574,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 576,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 578,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 582,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000104000000c03f",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0000c03f",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 4,
+            "type_name": "FLOAT",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 587,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 588,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 592,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 615,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 617,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 619,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 621,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 625,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "1701000000000100000000010500000000000000f83f",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "000000000000f83f",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 5,
+            "type_name": "DOUBLE",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 630,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 631,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 635,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 658,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 660,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 662,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 664,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE c = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 668,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "170100000000010000000001fd00086162636465666768",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "086162636465666768",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 253,
+            "type_name": "VAR_STRING",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 673,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 674,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 678,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 701,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 703,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 705,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 707,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE str = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 711,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "170100000000010000000001fd000a737472696e672d76616c",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0a737472696e672d76616c",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 253,
+            "type_name": "VAR_STRING",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 716,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 717,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 721,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 744,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 746,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 748,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 750,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT t FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 754,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 759,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 760,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 764,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 787,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 789,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 791,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 793,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT s FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 797,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 802,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 803,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 807,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 830,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 832,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 834,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 836,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT i FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 840,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 845,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 846,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 850,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 873,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 875,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 877,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 879,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT f FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 883,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 888,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 889,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 893,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 916,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 918,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 920,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 922,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT c FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 926,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 931,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 932,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 936,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 959,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 961,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 963,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 965,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT str FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 969,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 974,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 975,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 979,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1002,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1004,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1006,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1008,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT t, s, i, f, c, str FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000006000100000000",
+        "statement_id": 1,
+        "column_count": 6,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1017,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "06",
+      "binary_resultset": true,
+      "result_column_count": 6
+    },
+    {
+      "idx": 1027,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1028,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1032,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1055,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1057,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1059,
+      "name": "COM_QUERY",
+      "sql": "CREATE DATABASE IF NOT EXISTS m7_prep_type_gaps"
+    },
+    {
+      "idx": 1061,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1063,
+      "name": "COM_QUERY",
+      "sql": "DROP TABLE IF EXISTS typed_gaps"
+    },
+    {
+      "idx": 1065,
+      "name": "COM_QUERY",
+      "sql": "CREATE TABLE typed_gaps (id INT, t TINYINT, s SMALLINT, i INT, f FLOAT, c CHAR(8), str STRING) DUPLICATE KEY (id)"
+    },
+    {
+      "idx": 1067,
+      "name": "COM_QUERY",
+      "sql": "INSERT INTO typed_gaps VALUES (1, 7, 300, 100000, 1.5, 'abcdefgh', 'string-val')"
+    },
+    {
+      "idx": 1069,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1073,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1096,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1098,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1100,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1102,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1106,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "170100000000010000000001010007",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "07",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 1,
+            "type_name": "TINY",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1111,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1112,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1116,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1139,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1141,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1143,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1145,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1149,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "170100000000010000000001030007000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "07000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 3,
+            "type_name": "LONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1154,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1155,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1159,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1182,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1184,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1186,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1188,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1192,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000102002c01",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "2c01",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 2,
+            "type_name": "SHORT",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1197,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1198,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1202,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1225,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1227,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1229,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1231,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1235,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000103002c010000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "2c010000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 3,
+            "type_name": "LONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1240,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1241,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1245,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1268,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1270,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1272,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1274,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1278,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "1701000000000100000000010300a0860100",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "a0860100",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 3,
+            "type_name": "LONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1283,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1284,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1288,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1311,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1313,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1315,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1317,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1321,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "1701000000000100000000010800a086010000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "a086010000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1326,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1327,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1331,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1354,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1356,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1358,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1360,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1364,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000104000000c03f",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0000c03f",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 4,
+            "type_name": "FLOAT",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1369,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1370,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1374,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1397,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1399,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1401,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1403,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1407,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "1701000000000100000000010500000000000000f83f",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "000000000000f83f",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 5,
+            "type_name": "DOUBLE",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1412,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1413,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1417,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1440,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1442,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1444,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1446,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE c = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1450,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "170100000000010000000001fd00086162636465666768",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "086162636465666768",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 253,
+            "type_name": "VAR_STRING",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1455,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1456,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1460,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1483,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1485,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1487,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1489,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT id FROM typed_gaps WHERE str = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1493,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "170100000000010000000001fd000a737472696e672d76616c",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0a737472696e672d76616c",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 253,
+            "type_name": "VAR_STRING",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1498,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1499,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1503,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1526,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1528,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1530,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1532,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT t FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1536,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1541,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1542,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1546,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1569,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1571,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1573,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1575,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT s FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1579,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1584,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1585,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1589,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1612,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1614,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1616,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1618,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT i FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1622,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1627,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1628,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1632,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1655,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1657,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1659,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1661,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT f FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1665,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1670,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1671,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1675,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1698,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1700,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1702,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1704,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT c FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1708,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1713,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1714,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1718,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1741,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1743,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1745,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1747,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT str FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000001000100000000",
+        "statement_id": 1,
+        "column_count": 1,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1751,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "01",
+      "binary_resultset": true,
+      "result_column_count": 1
+    },
+    {
+      "idx": 1756,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1757,
+      "name": "COM_QUIT"
+    },
+    {
+      "idx": 1761,
+      "name": "COM_QUERY",
+      "sql": "/* mysql-connector-j-9.7.0 (Revision: 0aade1f13bcc98faf7dda5c02e782481eb291f62) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"
+    },
+    {
+      "idx": 1784,
+      "name": "COM_QUERY",
+      "sql": "SET character_set_results = NULL"
+    },
+    {
+      "idx": 1786,
+      "name": "COM_QUERY",
+      "sql": "SET autocommit=1"
+    },
+    {
+      "idx": 1788,
+      "name": "COM_QUERY",
+      "sql": "USE m7_prep_type_gaps"
+    },
+    {
+      "idx": 1790,
+      "name": "COM_STMT_PREPARE",
+      "sql": "SELECT t, s, i, f, c, str FROM typed_gaps WHERE id = ?",
+      "prepare_response": {
+        "ok_hex": "000100000006000100000000",
+        "statement_id": 1,
+        "column_count": 6,
+        "param_count": 1
+      }
+    },
+    {
+      "idx": 1799,
+      "name": "COM_STMT_EXECUTE",
+      "stmt_id": 1,
+      "execute_params": {
+        "raw_head_hex": "17010000000001000000000108000100000000000000",
+        "stmt_id": 1,
+        "flags": 0,
+        "iteration": 1,
+        "param_count_known": true,
+        "param_count": 1,
+        "null_bitmap_hex": "00",
+        "new_params_bound": 1,
+        "value_bytes_hex": "0100000000000000",
+        "params": [
+          {
+            "index": 1,
+            "type_byte": 8,
+            "type_name": "LONGLONG",
+            "flags_byte": 0,
+            "unsigned": false,
+            "null": false
+          }
+        ]
+      },
+      "execute_result_head": "06",
+      "binary_resultset": true,
+      "result_column_count": 6
+    },
+    {
+      "idx": 1809,
+      "name": "COM_STMT_CLOSE",
+      "stmt_id": 1
+    },
+    {
+      "idx": 1810,
+      "name": "COM_QUIT"
+    }
+  ]
+}

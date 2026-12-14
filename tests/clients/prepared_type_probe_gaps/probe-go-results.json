@@ -1,0 +1,203 @@
+{
+  "cases": [
+    {
+      "kind": "param_bind",
+      "name": "param_TINYINT_int8",
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "client_type": "int8",
+      "bound_value": "7",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "param_bind",
+      "name": "param_TINYINT_int64",
+      "sql": "SELECT id FROM typed_gaps WHERE t = ?",
+      "client_type": "int64",
+      "bound_value": "7",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "param_bind",
+      "name": "param_SMALLINT_int16",
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "client_type": "int16",
+      "bound_value": "300",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "param_bind",
+      "name": "param_SMALLINT_int64",
+      "sql": "SELECT id FROM typed_gaps WHERE s = ?",
+      "client_type": "int64",
+      "bound_value": "300",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "param_bind",
+      "name": "param_INT_int32",
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "client_type": "int32",
+      "bound_value": "100000",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "param_bind",
+      "name": "param_INT_int64",
+      "sql": "SELECT id FROM typed_gaps WHERE i = ?",
+      "client_type": "int64",
+      "bound_value": "100000",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "param_bind",
+      "name": "param_FLOAT_float32",
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "client_type": "float32",
+      "bound_value": "1.5",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "param_bind",
+      "name": "param_FLOAT_float64",
+      "sql": "SELECT id FROM typed_gaps WHERE f = ?",
+      "client_type": "float64",
+      "bound_value": "1.5",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "param_bind",
+      "name": "param_CHAR",
+      "sql": "SELECT id FROM typed_gaps WHERE c = ?",
+      "client_type": "string",
+      "bound_value": "abcdefgh",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "param_bind",
+      "name": "param_STRING",
+      "sql": "SELECT id FROM typed_gaps WHERE str = ?",
+      "client_type": "string",
+      "bound_value": "string-val",
+      "threw": false,
+      "returned_value": "ids=[1]",
+      "binary_row_hint": "COM_STMT_PREPARE/EXECUTE/CLOSE",
+      "detail": "参数绑定成功（实际协议类型以抓包为准）"
+    },
+    {
+      "kind": "result_decode",
+      "name": "result_TINYINT",
+      "sql": "SELECT t FROM typed_gaps WHERE id = ?",
+      "client_type": "",
+      "bound_value": "1",
+      "threw": false,
+      "returned_value": "7",
+      "seen_type": "db=[TINYINT] go=[int64]",
+      "binary_row_hint": "二进制结果行",
+      "detail": "结果解码成功"
+    },
+    {
+      "kind": "result_decode",
+      "name": "result_SMALLINT",
+      "sql": "SELECT s FROM typed_gaps WHERE id = ?",
+      "client_type": "",
+      "bound_value": "1",
+      "threw": false,
+      "returned_value": "300",
+      "seen_type": "db=[SMALLINT] go=[int64]",
+      "binary_row_hint": "二进制结果行",
+      "detail": "结果解码成功"
+    },
+    {
+      "kind": "result_decode",
+      "name": "result_INT",
+      "sql": "SELECT i FROM typed_gaps WHERE id = ?",
+      "client_type": "",
+      "bound_value": "1",
+      "threw": false,
+      "returned_value": "100000",
+      "seen_type": "db=[INT] go=[int64]",
+      "binary_row_hint": "二进制结果行",
+      "detail": "结果解码成功"
+    },
+    {
+      "kind": "result_decode",
+      "name": "result_FLOAT",
+      "sql": "SELECT f FROM typed_gaps WHERE id = ?",
+      "client_type": "",
+      "bound_value": "1",
+      "threw": false,
+      "returned_value": "1.5",
+      "seen_type": "db=[FLOAT] go=[float32]",
+      "binary_row_hint": "二进制结果行",
+      "detail": "结果解码成功"
+    },
+    {
+      "kind": "result_decode",
+      "name": "result_CHAR",
+      "sql": "SELECT c FROM typed_gaps WHERE id = ?",
+      "client_type": "",
+      "bound_value": "1",
+      "threw": false,
+      "returned_value": "bytes:6162636465666768/str:abcdefgh",
+      "seen_type": "db=[VARCHAR] go=[[]uint8]",
+      "binary_row_hint": "二进制结果行",
+      "detail": "结果解码成功"
+    },
+    {
+      "kind": "result_decode",
+      "name": "result_STRING",
+      "sql": "SELECT str FROM typed_gaps WHERE id = ?",
+      "client_type": "",
+      "bound_value": "1",
+      "threw": false,
+      "returned_value": "bytes:737472696E672D76616C/str:string-val",
+      "seen_type": "db=[VARCHAR] go=[[]uint8]",
+      "binary_row_hint": "二进制结果行",
+      "detail": "结果解码成功"
+    },
+    {
+      "kind": "result_decode",
+      "name": "result_multi_gaps",
+      "sql": "SELECT t, s, i, f, c, str FROM typed_gaps WHERE id = ?",
+      "client_type": "",
+      "bound_value": "1",
+      "threw": false,
+      "returned_value": "7 | 300 | 100000 | 1.5 | bytes:6162636465666768/str:abcdefgh | bytes:737472696E672D76616C/str:string-val",
+      "seen_type": "db=[TINYINT,SMALLINT,INT,FLOAT,VARCHAR,VARCHAR] go=[int64,int64,int64,float32,[]uint8,[]uint8]",
+      "binary_row_hint": "二进制结果行",
+      "detail": "结果解码成功"
+    }
+  ],
+  "client": "go-sql-driver/mysql@v1.9.2",
+  "dsn": "root@tcp(127.0.0.1:49799)/?timeout=10s\u0026readTimeout=30s\u0026writeTimeout=30s",
+  "interpolateParams": false,
+  "note": "本地补测，不是客户端验收；不把 M7-03/M7 写成通过",
+  "server_prep": true
+}
