@@ -1,0 +1,151 @@
+---
+title: 排障
+lang: zh
+status: draft
+owner: 运维与发布工程师
+module: ops
+doc_version: "1"
+product_version: unreleased
+milestone: M8
+last_updated: 2026-12-15
+---
+
+# 排障
+
+> 本文面向阶段 0，软件尚未发布。适用于里程碑 M8，只描述当前代码与本地 `ferrolapd` 实测中确实出现的现象。
+
+本文按场景列出常见失败：启动失败、连接与鉴权、写入与导入、查询错误码，以及与文件数上限（Segment，数据文件）相关的报错。每条给出客户端或标准错误里能看到的信息，以及处理建议。部署与安全约束见[单机部署](./deployment.md)；指标见[监控](./monitoring.md)；HTTP 细节见 [HTTP API 参考](../reference/api/http.md)。
+
+说明：
+
+- MySQL 协议错误以 **errno** 与消息为准（PyMySQL 等客户端通常把二者放在异常参数里）。
+- Stream Load 多数业务失败时 HTTP 仍为 **200**，结果在 JSON 的 `Status` / `Message`；鉴权失败为 **401**。
+- 启动失败写到标准错误，进程退出码为 **1**，前缀一般为 `ferrolapd: <kind>: <message>`。
+
+## 1. 启动失败
+
+下列情形在加载配置或占用数据目录阶段就会失败，通常**还不会**监听端口。
+
+| 现象（标准错误，实测） | 常见原因 | 处理 |
+| --- | --- | --- |
+| `ferrolapd: invalid argument: listen_host "localhost" is not an IP address; names such as "localhost" are not resolved` | `server.listen_host` 写成了主机名 | 改成 IP 字面量，例如 `127.0.0.1` 或 `::1`。主机名不会被解析。 |
+| `ferrolapd: access denied: refusing to start: user "root" has an empty password and listen_host 0.0.0.0 is not loopback` | 任一账户（含隐式 `root`）`password_sha1` 为空，且监听地址不是回环 | 保持回环监听，或为**所有**账户设置非空密码后再改 `listen_host`。此路径**不会**创建数据目录。 |
+| `ferrolapd: conflict: acquire (held by another process) <data_dir>/LOCK: operation would block` | 同一 `storage.data_dir` 上已有进程持有 `LOCK` | 确认不要对同一数据目录启动第二个 `ferrolapd`；若确认没有存活进程，再检查是否有异常残留占用（正常退出或进程被杀死后锁应释放）。 |
+| `ferrolapd: invalid argument: parse config: ...` | TOML 语法错误，或枚举值非法（例如 `storage.backend = "tape"`） | 对照示例 `conf/ferrolap.toml` 修正。`backend` 仅接受 `local` / `memory` / `s3`。 |
+| `ferrolapd: internal: read <path>: No such file or directory` | `--config` 指向的文件不存在 | 检查路径；`ferrolapd` 必须带 `--config` 才会作为服务启动。 |
+
+其它启动相关提示（不一定是失败）：
+
+- 省略 `storage.backend` 时，标准错误可能出现：`WARN ferrolapd: 省略 storage.backend，数据仅存于内存，进程退出即丢失`。
+- 空密码 + 非回环的拒绝发生在占用数据目录之前；`LOCK` 冲突发生在已能通过校验、准备打开该 `data_dir` 时。
+
+## 2. 连接与鉴权
+
+### 2.1 MySQL 协议
+
+默认 `mysql.port = 9030`，账户与 `[[auth.users]]` 一致。阶段 0 无 TLS；客户端需关闭 TLS（例如 `mysql` 的 `--ssl-mode=DISABLED`，或 PyMySQL `ssl_disabled=True`）。
+
+| 实测 errno | 消息 | 原因 | 处理 |
+| --- | --- | --- | --- |
+| **1045** | `Access denied for user 'root' (using password: YES)` | 密码错误 | 核对 `password_sha1`；示例配置里 `root` 为空密码，应使用空口令连接。 |
+| **1045** | `Access denied for user 'nobody' (using password: NO)` | 用户不存在且未提供口令 | 使用已配置账户名。 |
+
+连接成功但未 `USE` 数据库时，访问需要当前库的对象会失败，见第 4 节。
+
+### 2.2 HTTP（Stream Load 等）
+
+`GET /api/health` 与 `GET /metrics` **不鉴权**。Stream Load、错误日志下载、手动 Compaction 使用 **HTTP Basic**，与 MySQL 共用账户。
+
+| 实测 HTTP | 正文（`text/plain; charset=utf-8`） | 原因 | 处理 |
+| --- | --- | --- | --- |
+| **401** | `Access denied for user '' (using password: NO)` | 未带 `Authorization` | 使用 `-u user:password`（空密码示例：`-u root:`）。 |
+| **401** | `Access denied for user 'root' (using password: YES)` | 用户名或口令错误 | 与 MySQL 侧同一套账户核对。 |
+
+实测 401 响应**没有** `WWW-Authenticate` 头。
+
+## 3. 写入与导入失败
+
+### 3.1 SQL `INSERT` / DDL 写入
+
+| 实测 errno | 消息（摘要） | 原因 | 处理 |
+| --- | --- | --- | --- |
+| **1146** | `table '<db>.<table>' not found` | 表不存在 | 先建表或检查库名。 |
+| **1049** | `no database selected` | 未选择当前库就访问相对表名 | 先 `USE <db>`，或使用 `db.table` 限定名（若语句支持）。 |
+| **1235** | `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1` | 对主键 / 唯一键表执行 `INSERT` | 阶段 0 只用明细（Duplicate）列存表写入。建表可能成功，但写入会失败。 |
+| **1050** | `table '<name>' already exists` | 重复建表 | 换表名或先 `DROP`。 |
+| **1007** | `database '<name>' already exists` | 重复建库 | 换库名或先处理已有库。 |
+
+### 3.2 Stream Load（`PUT /api/{db}/{table}/_stream_load`）
+
+业务失败时 HTTP 多为 **200**，看 JSON：
+
+| 实测 `Status` | `Message`（摘要） | 原因 | 处理 |
+| --- | --- | --- | --- |
+| `Fail` | `table '<db>.<table>' not found` | 表不存在 | 先建明细列存表。 |
+| `Fail` | `database '<db>' not found` | 库不存在 | 先 `CREATE DATABASE`。 |
+| `Fail` | `format=parquet is not supported` | `format` 不受支持 | 使用省略或 `csv`，或 `json`（见用户指南）。 |
+| `Fail` | `stream load header 'merge_type' is not supported` | 语义性不支持头 | 去掉 `merge_type` 等阶段 0 不支持的头。 |
+| `Fail` | `two_phase_commit is not supported in this version` | 请求了两阶段提交 | 不要传 `two_phase_commit: true`。 |
+| `Fail` | `request body exceeds the stream load byte limit (10737418240)` | 声明的体超过 `http.stream_load_max_bytes`（默认 10GiB） | 减小请求或提高配置上限（仍受实现约束）。 |
+| `Fail` | `phase 0 has not implemented primary key / unique key table writes; ...` | 目标表是主键 / 唯一键表 | 换明细表。 |
+| `Label Already Exists` | `label '<label>' already used by txn ...` | 同一库内 label 幂等命中 | 换新 `label`，或确认已有导入结果是否可接受（响应可带 `ExistingJobStatus`）。 |
+
+成功时 `Status` 为 `Success`，`Message` 多为 `OK`。
+
+### 3.3 `FILES()`
+
+| 实测 errno | 消息 | 原因 | 处理 |
+| --- | --- | --- | --- |
+| **1235** | `FILES() is disabled because storage.files_allowed_dirs is empty` | 白名单为空（示例配置默认 `[]`） | 在配置中设置可读目录列表后重启。 |
+| **1210** | `FILES() arguments must be name = string` / `FILES() requires path and format` | 参数形式不符合要求 | 使用具名参数，例如 `FILES(path='...', format='csv')`。 |
+
+## 4. 查询常见错误码
+
+| 实测 errno | SQLSTATE（映射） | 消息（摘要） | 含义 / 处理 |
+| --- | --- | --- | --- |
+| **1064** | 42000 | `sql parser error: ...` | SQL 语法错误，检查语句。 |
+| **1049** | 42000 | `database '<name>' not found` | 库不存在；`USE` 目标错误。 |
+| **1049** | 42000 | `no database selected` | 未选择当前库（实现上部分路径使用与「库不存在」相同的 errno）。 |
+| **1146** | 42S02 | `table '...' not found` | 表不存在。 |
+| **1054** | 42S22 | `Schema error: No field named ...` | 列不存在；消息里可能列出合法字段。 |
+| **1235** | 42000 | `PARTITION BY is unsupported in M2 (phase 1)` | 分区语法未支持；去掉 `PARTITION BY` 或等待后续阶段。 |
+| **1235** | 42000 | `phase 0 has not implemented primary key / unique key or orientation=row table queries; ...` | 查询主键 / 唯一键或行存取向表。 |
+| **1210** | HY000 | `PRIMARY KEY column '...' of type ... must be NOT NULL` | 主键列未声明 `NOT NULL` 等参数错误（在写入未实现之前，建表参数仍会校验）。 |
+| **1045** | 28000 | Access denied ... | 见第 2 节。 |
+| **1050** / **1007** | 见上 | 对象已存在 | 见第 3 节。 |
+
+阶段 0 其它 `ErrorKind` 到 MySQL errno 的固定映射还包括（供对照，不必在每次故障里都遇到）：`InvalidArgument`→1210，`NoDatabaseSelected`→1046，`AmbiguousColumn`→1052，`ResourceExhausted` / `Conflict` / `Internal`→**1105**，`Timeout`→3024，`Cancelled`→1317，`UnknownThread`→1094。以客户端实际收到的 errno 与消息为准。
+
+## 5. GC 与文件数上限
+
+### 5.1 文件数上限（与 Segment 相关）
+
+单表当前 Snapshot 中可见 Segment（数据文件）数默认上限为 **10_000**。超过后写入失败，错误种类为资源耗尽；经 MySQL 协议映射为 errno **1105**（`HY000`）。
+
+客户端消息形态（代码中的文案，**本刀未用满 10_000 个文件做端到端实测**）：
+
+- 打开写入时：`table file limit reached: <n> files >= max_files_per_table <limit>; enable Compaction or load in larger batches`
+- 写入过程中：`table file limit exceeded: <n> files > max_files_per_table <limit>; enable Compaction or load in larger batches`
+
+处理：
+
+1. 减少单行 / 小批量高频写入，改用更大批量或 Stream Load。
+2. 手动或开启后台数据 Compaction（见[数据 Compaction](../user-guide/compaction.md)）。
+3. 用 `GET /metrics` 的 `ferrolap_table_files{table_id}` 观察是否接近上限（见[监控](./monitoring.md)）。
+
+示例配置里 `max_files_per_table` **尚未对用户配置开放**；不能指望改 TOML 调高上限。
+
+### 5.2 GC
+
+暂存 GC 与按表 GC 在后台运行，正常完成时**不会**向 MySQL / Stream Load 客户端返回错误。运维侧通过 `/metrics` 中的 `ferrolap_staging_gc_*` 与 `ferrolap_gc_*` 观察扫描、删除失败与上次成功时间。若 `ferrolap_gc_delete_failures_total` 持续增加，检查对象存储 / 本地数据目录权限与磁盘，而不是在 SQL 客户端里等一条「GC 失败」错误包。
+
+与 GC 相关的启动校验失败（例如保留期 / 宽限期配置不合法）会在启动阶段以 `ferrolapd: ...` 形式出现；请对照配置项 `storage.snapshot_retention`、`storage.orphan_grace_period`、`storage.gc_clock_skew_margin`。
+
+## 6. 相关文档
+
+- [单机部署](./deployment.md)
+- [监控](./monitoring.md)
+- [HTTP API 参考](../reference/api/http.md)
+- [用 Stream Load 导入数据](../user-guide/stream-load.md)
+- [数据 Compaction](../user-guide/compaction.md)
+- [连接与客户端](../user-guide/connect.md)
