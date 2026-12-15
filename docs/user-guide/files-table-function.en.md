@@ -87,7 +87,7 @@ When writing the result of `FILES()` into a table, permissions are the same as f
 
 ## Current limitations
 
-- Writes target Duplicate (detail) columnar tables only. An `INSERT ... FILES()` against an unimplemented unique-key or primary-key table returns `Unsupported` (protocol error **1235 / 42000**), with the message `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`. It does not append silently as a Duplicate table.
+- Writes target Duplicate (detail) columnar tables only. An `INSERT ... FILES()` against an unimplemented unique-key or primary-key table is rejected (protocol error **1235 / 42000**), with the message `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`. It does not append silently as a Duplicate table.
 - Keyed writes on primary-key / unique-key tables belong to a later phase.
 - `INSERT ... FROM FILES()` has no separate strict session variable.
 - The statement occupies both one query slot and one load slot (`max_concurrent_queries` and `max_concurrent_loads`).
