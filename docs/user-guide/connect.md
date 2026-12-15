@@ -79,4 +79,4 @@ PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已
 - `SHOW [FULL] COLUMNS`、`DESC` 和 `DESCRIBE` 可以描述这些虚拟表，写法可以是 `information_schema.<视图>`，当前库为 `information_schema` 时也可以只写视图名。输出的列名、类型和可空性与 `information_schema.columns` 中对应虚拟表的记录一致；虚拟表的列没有键和注释。
 - 其他 `information_schema` 视图（例如 `views`、`ROUTINES`、`PARAMETERS`）不可用，查询或描述时返回 1146 / 42S02。
 
-本地实现已支持 `ALTER TABLE ADD [COLUMN]`、`ADD [COLUMN] IF NOT EXISTS`、`DROP [COLUMN]` 和 `DROP [COLUMN] IF EXISTS`，以及 `FIRST` / `AFTER`，只改元数据；`DEFAULT`、`NOT NULL` 新列、改名、改类型，以及其余 `ALTER TABLE` 仍返回不支持（1235 / 42000）。
+本地实现已支持 `ALTER TABLE ADD [COLUMN]`、`ADD [COLUMN] IF NOT EXISTS`、`DROP [COLUMN]` 和 `DROP [COLUMN] IF EXISTS`，以及 `FIRST` / `AFTER`，只改元数据。`DEFAULT`、`NOT NULL` 新列、改名、改类型仍返回不支持（1235 / 42000）。分区和索引写法目前不会按不支持语句返回 1235，而是按其它规则失败：`ALTER TABLE t ADD PARTITION p1 VALUES LESS THAN (10)` 被当作 `ADD COLUMN`，返回 1210 / HY000，消息为 `column 'PARTITION' has unsupported or invalid type p1`；`ALTER TABLE t ADD INDEX idx (a)` 同样被当作 `ADD COLUMN`，返回 1210 / HY000，消息为 `column 'INDEX' has unsupported or invalid type idx(a)`；`ALTER TABLE t DROP PARTITION p1` 返回 1064 / 42000（语法错误）。
