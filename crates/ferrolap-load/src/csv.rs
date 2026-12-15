@@ -585,6 +585,56 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_quoted_fields_with_a_crlf_row_delimiter() {
+        let crlf = CsvDialect {
+            delimiter: b"\r\n".to_vec(),
+            ..quoted_tab_dialect()
+        };
+        let body: &[u8] = b"1\t\"u\"\t\"x\ty\"\t2\r\n\"a\"\t\"b\r\nc\"\t\"d\"\r\n";
+        let want = |rows: &[CsvRow]| {
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(rows.iter().all(|r| r.malformed.is_none()), "{rows:?}");
+            assert_eq!(rows[0].fields, bytes(&[b"1", b"u", b"x\ty", b"2"]));
+            assert_eq!(rows[1].fields, bytes(&[b"a", b"b\r\nc", b"d"]));
+        };
+        want(&parse(crlf.clone(), &[body]));
+        let pieces: Vec<&[u8]> = body.chunks(1).collect();
+        want(&parse(crlf, &pieces));
+    }
+
+    #[test]
+    fn adjacent_quoted_fields_with_a_multi_byte_row_delimiter() {
+        let multi = CsvDialect {
+            delimiter: b"<EOL>".to_vec(),
+            ..quoted_tab_dialect()
+        };
+        let body: &[u8] = b"1\t\"u\"\t\"x\ty\"\t2<EOL>\"a\"\t\"b<EOL>c\"\t\"d\"<EOL>";
+        let want = |rows: &[CsvRow]| {
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(rows.iter().all(|r| r.malformed.is_none()), "{rows:?}");
+            assert_eq!(rows[0].fields, bytes(&[b"1", b"u", b"x\ty", b"2"]));
+            assert_eq!(rows[1].fields, bytes(&[b"a", b"b<EOL>c", b"d"]));
+        };
+        want(&parse(multi.clone(), &[body]));
+        let pieces: Vec<&[u8]> = body.chunks(1).collect();
+        want(&parse(multi, &pieces));
+    }
+
+    #[test]
+    fn quoted_field_after_a_multi_line_quoted_field_is_unquoted() {
+        let body: &[u8] = b"\"a\nb\"\t\"c\td\"\t\"e\nf\"\n\"g\"\t\"h\"\n";
+        let want = |rows: &[CsvRow]| {
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(rows.iter().all(|r| r.malformed.is_none()), "{rows:?}");
+            assert_eq!(rows[0].fields, bytes(&[b"a\nb", b"c\td", b"e\nf"]));
+            assert_eq!(rows[1].fields, bytes(&[b"g", b"h"]));
+        };
+        want(&parse(quoted_tab_dialect(), &[body]));
+        let pieces: Vec<&[u8]> = body.chunks(1).collect();
+        want(&parse(quoted_tab_dialect(), &pieces));
+    }
+
+    #[test]
     fn skip_header_drops_physical_rows() {
         let rows = parse(
             CsvDialect {
