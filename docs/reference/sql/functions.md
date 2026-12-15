@@ -40,7 +40,7 @@ MySQL 会话中的首批清单采用 MySQL 语义。以下名字覆盖了 DataFu
 | `date_format` | `date_format(value, format)`，`to_char` 的别名，格式采用 Chrono 语法 | `to_char(value, format)` |
 | `from_unixtime` | `from_unixtime(seconds: Int64 [, timezone: Utf8])`，返回秒级时间戳 | `to_timestamp_seconds(seconds)`。如需给结果指定时区，可用 `arrow_cast(to_timestamp_seconds(seconds), 'Timestamp(Second, Some("UTC"))')`。 |
 | `ifnull` | `ifnull(value, fallback)`，`nvl` 的别名 | `nvl(value, fallback)` |
-| `length` | `length(text)`，`character_length` 的别名，按字符计数 | `character_length(text)` 或 `char_length(text)`（按字符计数）；`octet_length(text)`（按字节计数） |
+| `length` | `length(text)`，`character_length` 的别名，按字符计数 | 需要按字符计数时，使用 `character_length(text)` 或 `char_length(text)`。覆盖后的 `length` 按 UTF-8 字节计数，与 `octet_length` 相同。 |
 | `substring_index` | `substring_index(text, delimiter, count: Int64)`，`substr_index` 的别名 | `substr_index(text, delimiter, count)` |
 | `version` | `version()`，返回 DataFusion 版本及平台 | `datafusion_version()` |
 
