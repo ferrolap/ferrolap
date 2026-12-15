@@ -36,6 +36,9 @@ Related references: [DDL Reference](./ddl.en.md), [DML Reference](./dml.en.md), 
 | `substring_index(text, delimiter, count)` | String. A positive count takes the left side; a negative count takes the right side; zero or an empty delimiter returns an empty string. The delimiter is case-sensitive. Overlapping delimiters use non-overlapping matches counted from the left. |
 | `extract(field FROM value)` | Reuses DataFusion's `date_part`. Fields such as `YEAR` / `MONTH` / `DAY` / `SECOND` return a 32-bit integer; `EPOCH` returns a 64-bit float. A NULL column value returns NULL; untyped `EXTRACT(YEAR FROM NULL)` errors under DataFusion 55.3.0. Provided in M2 so TPC-H derived queries can run; not part of the first-batch set of 15 compatibility commitments. |
 | `substring(text FROM start FOR length)` | Reuses DataFusion's `substr`. `FROM` / `FOR` count by character (not byte), 1-based. Zero or negative start and negative length follow DataFusion 55.3.0 behavior (for example `FROM 0 FOR 3` takes the first 2 characters, `FROM -2` returns the whole string, and a negative length errors). Whether that matches MySQL is undecided. Provided in M2 so TPC-H derived queries can run; not part of the first-batch set of 15 compatibility commitments. |
+| `length(text)` | 32-bit integer. Counts UTF-8 bytes; a multi-byte character counts as the number of bytes it occupies, for example `length('é')` is 2 and `length('日本語')` is 9. A binary argument returns its byte count. Arguments of other types are converted to a string before counting. NULL returns NULL; an empty string returns 0. For strings the result equals `octet_length`. Added in M8 under the [counting-unit decision](../../design/decisions/2026-12-15-m8-length-counting-unit.md) (Chinese only). |
+| `char_length(text)`, `character_length(text)` | 32-bit integer. Reuses DataFusion's `character_length` and counts Unicode scalar values (characters), for example `char_length('é')` is 1 and `char_length('日本語')` is 3. NULL returns NULL; an empty string returns 0. |
+| `octet_length(text)` | 32-bit integer. Reuses DataFusion's `octet_length` and counts UTF-8 bytes. NULL returns NULL; an empty string returns 0. |
 | `database()` | Current database name; returns NULL when no database is selected. |
 | `version()` | String `8.0.0-Ferrolap-<crate version>`. |
 | `connection_id()` | Unsigned 64-bit ID of the current MySQL protocol connection. Repeated queries on the same connection return the same ID; different connections return different IDs. |
@@ -54,6 +57,7 @@ In a MySQL session, the first-batch list uses MySQL semantics. The following nam
 | `date_format` | `date_format(value, format)`, an alias of `to_char`, Chrono format syntax | `to_char(value, format)` |
 | `from_unixtime` | `from_unixtime(seconds: Int64 [, timezone: Utf8])`, returns a second-resolution timestamp | `to_timestamp_seconds(seconds)`. To attach a time zone to the result, use `arrow_cast(to_timestamp_seconds(seconds), 'Timestamp(Second, Some("UTC"))')`. |
 | `ifnull` | `ifnull(value, fallback)`, an alias of `nvl` | `nvl(value, fallback)` |
+| `length` | `length(text)`, an alias of `character_length` that counts characters | `character_length(text)` or `char_length(text)` (counts characters); `octet_length(text)` (counts bytes) |
 | `substring_index` | `substring_index(text, delimiter, count: Int64)`, an alias of `substr_index` | `substr_index(text, delimiter, count)` |
 | `version` | `version()`, returns the DataFusion version and platform | `datafusion_version()` |
 

@@ -619,6 +619,108 @@ async fn execute_prepared_binds_parameters() {
 }
 
 #[tokio::test]
+async fn length_counts_bytes_in_queries_and_prepared_statements() {
+    let engine = Engine::open();
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    let session = engine
+        .open_session(root(), options(Some("Shop")))
+        .await
+        .unwrap();
+    engine
+        .execute(
+            &session,
+            "CREATE TABLE t (k INT, v VARCHAR(8)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute(
+            &session,
+            "INSERT INTO t VALUES (1, 'abc'), (2, 'Яа'), (3, '日本語'), (4, 'é'), (5, NULL), (6, '')",
+        )
+        .await
+        .unwrap();
+    let projection = "length(v), char_length(v), character_length(v), octet_length(v)";
+    // Per column: length, char_length, character_length, octet_length, rows ordered by k.
+    let expected: [[Option<&str>; 6]; 4] = [
+        [Some("3"), Some("4"), Some("9"), Some("2"), None, Some("0")],
+        [Some("3"), Some("2"), Some("3"), Some("1"), None, Some("0")],
+        [Some("3"), Some("2"), Some("3"), Some("1"), None, Some("0")],
+        [Some("3"), Some("4"), Some("9"), Some("2"), None, Some("0")],
+    ];
+    for (column, values) in expected.iter().enumerate() {
+        let output = engine
+            .execute(&session, &format!("SELECT {projection} FROM t ORDER BY k"))
+            .await
+            .unwrap();
+        let values: Vec<_> = values
+            .iter()
+            .map(|value| value.map(str::to_owned))
+            .collect();
+        assert_eq!(
+            strings(output, column).await,
+            values,
+            "query column {column}"
+        );
+    }
+
+    let prepared = engine
+        .prepare(&session, &format!("SELECT {projection} FROM t WHERE k = ?"))
+        .await
+        .unwrap();
+    for (row, k) in (1..=6).enumerate() {
+        for (column, values) in expected.iter().enumerate() {
+            let output = engine
+                .execute_prepared(&session, prepared.id, vec![ScalarParam::Int64(k)])
+                .await
+                .unwrap();
+            assert_eq!(
+                strings(output, column).await,
+                vec![values[row].map(str::to_owned)],
+                "prepared k = {k}, column {column}"
+            );
+        }
+    }
+
+    let prepared = engine
+        .prepare(
+            &session,
+            "SELECT length(?), char_length(?), octet_length(?)",
+        )
+        .await
+        .unwrap();
+    for (text, bytes, chars) in [("日本語", "9", "3"), ("é", "2", "1"), ("", "0", "0")] {
+        let param = ScalarParam::Utf8(text.to_owned());
+        for (column, value) in [bytes, chars, bytes].into_iter().enumerate() {
+            let output = engine
+                .execute_prepared(&session, prepared.id, vec![param.clone(); 3])
+                .await
+                .unwrap();
+            assert_eq!(
+                strings(output, column).await,
+                vec![Some(value.to_owned())],
+                "prepared parameter {text:?}, column {column}"
+            );
+        }
+    }
+    let prepared = engine.prepare(&session, "SELECT length(?)").await.unwrap();
+    for (param, value) in [
+        (ScalarParam::Null, None),
+        (
+            ScalarParam::Binary(vec![0x00, 0xff, 0xc3]),
+            Some("3".to_owned()),
+        ),
+    ] {
+        let output = engine
+            .execute_prepared(&session, prepared.id, vec![param])
+            .await
+            .unwrap();
+        assert_eq!(strings(output, 0).await, vec![value]);
+    }
+    engine.close_session(session).await;
+}
+
+#[tokio::test]
 async fn execute_prepared_rejects_wrong_arity_and_unknown_id() {
     let engine = Engine::open();
     engine.execute_sql("CREATE DATABASE Shop").await.unwrap();

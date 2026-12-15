@@ -1,6 +1,11 @@
 use std::ops::ControlFlow;
 
-use datafusion::arrow::datatypes::DataType::{self, Boolean, Float64, Int32, Int64, Null, Utf8};
+use datafusion::arrow::compute::kernels::length::length as byte_length;
+use datafusion::arrow::datatypes::DataType::{
+    self, Binary, BinaryView, Boolean, Dictionary, FixedSizeBinary, Float64, Int32, Int64,
+    LargeBinary, LargeUtf8, Null, Utf8, Utf8View,
+};
+use datafusion::common::utils::take_function_args;
 use datafusion::common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion::functions::{core, datetime, regex};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -171,6 +176,9 @@ pub(super) fn register(session: &SessionContext, database: Option<&str>, session
     session.register_udf(Locate(Signature::exact(vec![Utf8, Utf8], Volatility::Immutable)).into());
     session.register_udf(MysqlUpper(Signature::user_defined(Volatility::Immutable)).into());
     session.register_udf(MysqlLower(Signature::user_defined(Volatility::Immutable)).into());
+    // Overwrites only the built-in `length` alias of `character_length`; the
+    // `character_length` and `char_length` entries keep the character count.
+    session.register_udf(MysqlLength(Signature::user_defined(Volatility::Immutable)).into());
     for (name, value) in [
         ("database", ScalarValue::Utf8(database.map(str::to_owned))),
         (
@@ -442,6 +450,70 @@ impl ScalarUDFImpl for MysqlLower {
     fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
         internal_err!("lcase should be simplified before execution")
     }
+}
+
+/// MySQL LENGTH: UTF-8 byte count of a string (same as `octet_length`), byte
+/// count of a binary value. Other argument types are cast to Utf8 first, as
+/// the built-in `character_length` coercion did.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MysqlLength(Signature);
+
+impl ScalarUDFImpl for MysqlLength {
+    fn name(&self) -> &str {
+        "length"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [kind] if counts_bytes(kind) => Ok(vec![kind.clone()]),
+            [_] => Ok(vec![Utf8]),
+            _ => plan_err!("length expects 1 argument"),
+        }
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types {
+            [kind] => byte_length_type(kind),
+            _ => plan_err!("length expects 1 argument"),
+        }
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [arg] = take_function_args(self.name(), args.args)?;
+        match arg {
+            ColumnarValue::Array(array) => Ok(ColumnarValue::Array(byte_length(array.as_ref())?)),
+            ColumnarValue::Scalar(value) => {
+                let lengths = byte_length(value.to_array()?.as_ref())?;
+                Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                    &lengths, 0,
+                )?))
+            }
+        }
+    }
+}
+
+fn counts_bytes(kind: &DataType) -> bool {
+    match kind {
+        Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView | FixedSizeBinary(_) => {
+            true
+        }
+        Dictionary(_, value) => counts_bytes(value),
+        _ => false,
+    }
+}
+
+/// Same widths as the built-in string length functions: 64-bit only for large offsets.
+fn byte_length_type(kind: &DataType) -> Result<DataType> {
+    Ok(match kind {
+        Utf8 | Utf8View | Binary | BinaryView | FixedSizeBinary(_) => Int32,
+        LargeUtf8 | LargeBinary => Int64,
+        Dictionary(key, value) => Dictionary(key.clone(), Box::new(byte_length_type(value)?)),
+        other => return plan_err!("length expects a string or binary argument, got {other}"),
+    })
 }
 
 /// MySQL two-argument LOCATE(substr, str): substring first, then haystack.

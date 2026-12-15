@@ -489,6 +489,70 @@ async fn mysql_and_datafusion_function_names() {
 }
 
 #[tokio::test]
+async fn mysql_length_counts_utf8_bytes() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for function in ["length", "LENGTH", "octet_length"] {
+        check(
+            &session,
+            &format!(
+                "{function}('abc'), {function}('Яа'), {function}('日本語'), {function}('é'), {function}(NULL), {function}('')"
+            ),
+            &[
+                (DataType::Int32, Some("3")),
+                (DataType::Int32, Some("4")),
+                (DataType::Int32, Some("9")),
+                (DataType::Int32, Some("2")),
+                (DataType::Int32, None),
+                (DataType::Int32, Some("0")),
+            ],
+        )
+        .await;
+    }
+    rejects(&session, "length('a', 'b')", "length").await;
+}
+
+#[tokio::test]
+async fn mysql_length_counts_binary_bytes() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    check(
+        &session,
+        "length(X'00FF'), length(X'C3A9'), length(X''), length(123)",
+        &[
+            (DataType::Int32, Some("2")),
+            (DataType::Int32, Some("2")),
+            (DataType::Int32, Some("0")),
+            (DataType::Int32, Some("3")),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mysql_char_length_counts_characters() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for function in ["char_length", "character_length", "CHAR_LENGTH"] {
+        check(
+            &session,
+            &format!(
+                "{function}('abc'), {function}('Яа'), {function}('日本語'), {function}('é'), {function}(NULL), {function}('')"
+            ),
+            &[
+                (DataType::Int32, Some("3")),
+                (DataType::Int32, Some("2")),
+                (DataType::Int32, Some("3")),
+                (DataType::Int32, Some("1")),
+                (DataType::Int32, None),
+                (DataType::Int32, Some("0")),
+            ],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn mysql_date_format_week_boundaries() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
