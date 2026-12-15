@@ -29,7 +29,7 @@ You can write data into **Duplicate** tables that use column storage (`orientati
 - `INSERT INTO t [(columns)] SELECT ...` (from an existing table or a query result)
 - `INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='csv'|'parquet')`: read one local file. You can also run `SELECT ... FROM FILES(...)` without writing to a table. The directory must first be listed in `storage.files_allowed_dirs`; that list defaults to empty, and an empty list rejects `FILES()`. Paths are normalized, then checked against the allowlist by directory boundary. For `format='csv'`, the default separator is a tab, and the first line is data; use `column_separator` for another single-byte separator. See [用 FILES() 从表函数导入](./files-table-function.md) (Chinese only).
 
-Writes to primary key tables, unique key tables, or tables with a non-empty `primary_key` or `orientation=row` return `Unsupported`. Over the MySQL protocol the error code is **1235 / 42000**, with the message:
+Writes to primary key tables, unique key tables, or tables with a non-empty `primary_key` or `orientation=row` are rejected. Over the MySQL protocol the error code is **1235 / 42000**, with the message:
 
 ```text
 phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1

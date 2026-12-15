@@ -153,7 +153,7 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 
 ## 表模型与两阶段提交
 
-- 只写入明细（Duplicate）、列存表。对未实现的唯一键表、主键表，必须明确报错，不得按明细表静默追加。`run_stream_load` 在开始事务前调用 `ensure_stream_load_allowed`。对应消息为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`（1235 / 42000）。
+- 只写入明细（Duplicate）、列存表。对未实现的唯一键表、主键表，必须明确报错，不得按明细表静默追加。Stream Load 实测返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`。经 MySQL 协议时，同一消息对应 **1235 / 42000**。
 - **两阶段提交不在本里程碑提供**，只预留接口。请求带 `two_phase_commit: true` 时返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `two_phase_commit is not supported in this version`。无论是否带该请求头，响应中的 `TwoPhaseCommit` **恒为** `"false"`。
 
 ## 格式、资源与错误行

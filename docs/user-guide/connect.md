@@ -45,12 +45,12 @@ PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已
 | `SELECT @@max_allowed_packet` | 精确匹配的查询由协议层拦截，固定返回 67108864。实测 Connector/J 批量变量查询也得到 67108864，批量查询走会话变量读取路径。 | [兼容性差异清单](../reference/compatibility-differences.md) |
 | FLOAT / DOUBLE 文本显示 | 使用最短十进制表示，例如 `2.0` 输出为 `2`。 | [#50](https://github.com/ferrolap/ferrolap/pull/50) |
 | 事务语句 | 接受 `BEGIN`、`COMMIT` 和 `ROLLBACK`，每条语句独立提交，回滚后已执行的写入仍可见。 | [#53](https://github.com/ferrolap/ferrolap/pull/53) |
-| `SHOW WARNINGS` | 本地 M7 已实现（尚未推送，未合入 `main`）。MySQL 形态的未知系统变量 `SET` 仍执行成功，OK 包的 warning 数为 1；随后 `SHOW WARNINGS` 返回 `Level`、`Code`、`Message` 三列，例如一行 `Warning`、`1193`、`Unknown system variable 'unknown_setting'`。`SHOW WARNINGS` 本身不清空诊断区，可以重复执行并得到同样的结果；之后另一条成功解析并交给会话执行的语句（无论成功还是失败）会先清空诊断区，再记录该语句自己的警告；协议测试覆盖的是随后一条没有警告的成功语句。解析失败或一次请求含多条语句而被拒绝时，诊断区不会被清空。M5 验收时该语句仍返回 1235 / 42000。 | [M7 记录项 PQ-M7-01](../../tests/clients/probe_queries.md)；本地协议测试 `bi_protocol.rs` |
+| `SHOW WARNINGS` | M7 已实现，相关实现已随 #161 合入 `main`。MySQL 形态的未知系统变量 `SET` 仍执行成功，OK 包的 warning 数为 1；随后 `SHOW WARNINGS` 返回 `Level`、`Code`、`Message` 三列，例如一行 `Warning`、`1193`、`Unknown system variable 'unknown_setting'`。`SHOW WARNINGS` 本身不清空诊断区，可以重复执行并得到同样的结果；之后另一条成功解析并交给会话执行的语句（无论成功还是失败）会先清空诊断区，再记录该语句自己的警告；协议测试覆盖的是随后一条没有警告的成功语句。解析失败或一次请求含多条语句而被拒绝时，诊断区不会被清空。M5 验收时该语句仍返回 1235 / 42000。 | [M7 记录项 PQ-M7-01](../../tests/clients/probe_queries.md)；本地协议测试 `bi_protocol.rs` |
 | `@@session.transaction_read_only`、`@@transaction_read_only` | 查询返回整数 0 或 1，默认 0。`SET SESSION` 只改变当前会话的值，不会启用只读事务。 | [#120](https://github.com/ferrolap/ferrolap/issues/120) |
 
 ## 服务端预处理语句
 
-> 本节描述本地 M7 实现，尚未推送，也未合入 `main`。
+> 本节描述 M7 实现，相关实现已随 #161 合入 `main`。这不等于 M7 签收。
 
 本地实现已接线 MySQL 协议的 `COM_STMT_PREPARE`、`COM_STMT_EXECUTE` 和 `COM_STMT_CLOSE`：
 
@@ -75,7 +75,7 @@ PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已
 
 ## `information_schema`
 
-> 本节描述本地 M7 实现，尚未推送，也未合入 `main`。
+> 本节描述 M7 实现，相关实现已随 #161 合入 `main`。这不等于 M7 签收。
 
 本地实现提供 `information_schema.schemata`、`information_schema.tables`、`information_schema.columns`，以及键与约束目录 `information_schema.statistics`、`information_schema.key_column_usage`、`information_schema.table_constraints`、`information_schema.referential_constraints` 共七张虚拟表，内容在查询时由 catalog 动态生成，DDL 之后的下一条语句即可看到变化。
 

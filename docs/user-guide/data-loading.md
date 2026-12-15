@@ -26,7 +26,7 @@ last_updated: 2026-12-07
 - `INSERT INTO t [(列名)] SELECT ...`（从已有表或查询结果读取）
 - `INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='csv'|'parquet')`：读一个本地文件。也可以 `SELECT ... FROM FILES(...)` 而不写入表。目录必须先写入 `storage.files_allowed_dirs`；该列表默认为空，空列表会拒绝 `FILES()`。路径先规范化，再按目录边界对照白名单。`format='csv'` 时默认分隔符是制表符，第一行是数据；需要别的单字节分隔符时写 `column_separator`。详见 [FILES() 表函数](./files-table-function.md)。
 
-主键表、唯一键表，或带非空 `primary_key`、`orientation=row` 的表，写入会返回 `Unsupported`。经协议时对应错误码 **1235 / 42000**，消息为：
+主键表、唯一键表，或带非空 `primary_key`、`orientation=row` 的表，写入会被拒绝。经 MySQL 协议时错误码为 **1235 / 42000**，消息为：
 
 ```text
 phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1
