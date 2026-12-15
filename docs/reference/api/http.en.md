@@ -245,7 +245,7 @@ Measured success body:
 Comma-separated CSV needs `column_separator: ,`. JSON object:
 
 ```bash
-curl -sS -u root: -H "label: orders_json_obj" -H "format: json" \
+curl -sS -u root: -X PUT -H "label: orders_json_obj" -H "format: json" \
   --data-binary '{"id":5,"name":"erin","amount":50.00}' \
   "http://127.0.0.1:8030/api/demo/orders/_stream_load"
 ```

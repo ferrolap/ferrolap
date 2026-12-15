@@ -244,7 +244,7 @@ curl -sS -u root: -H "Expect: 100-continue" -H "label: orders_csv_ok" -H "format
 逗号分隔 CSV 需加 `column_separator: ,`。JSON 对象：
 
 ```bash
-curl -sS -u root: -H "label: orders_json_obj" -H "format: json" \
+curl -sS -u root: -X PUT -H "label: orders_json_obj" -H "format: json" \
   --data-binary '{"id":5,"name":"erin","amount":50.00}' \
   "http://127.0.0.1:8030/api/demo/orders/_stream_load"
 ```
