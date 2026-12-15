@@ -1,3 +1,15 @@
 /target/
 /tests/generated/
 **/*.rs.bk
+
+# 基准缓存与运行时下载的查询文本、数据和转换输出不入库。
+/.cache/
+/benchmarks/cache/
+**/.ferrolap-bench-cache/
+/benchmarks/**/*.tbl
+/benchmarks/**/*.tbl.*
+/benchmarks/**/hits_*.parquet
+/benchmarks/**/queries.sql
+/benchmarks/tpch/queries/
+/benchmarks/ssb/queries/
+/benchmarks/clickbench/data/
