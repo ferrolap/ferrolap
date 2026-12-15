@@ -24,15 +24,18 @@ last_updated: 2026-12-15
 
 ## 1. 启动失败
 
-下列情形在加载配置或占用数据目录阶段就会失败，通常**还不会**监听端口。
+下列情形在加载配置或占用数据目录阶段就会失败。多数情况下还不会监听端口；数据目录 `LOCK` 冲突是例外，见表中对应行。
 
 | 现象（标准错误，实测） | 常见原因 | 处理 |
 | --- | --- | --- |
 | `ferrolapd: invalid argument: listen_host "localhost" is not an IP address; names such as "localhost" are not resolved` | `server.listen_host` 写成了主机名 | 改成 IP 字面量，例如 `127.0.0.1` 或 `::1`。主机名不会被解析。 |
 | `ferrolapd: access denied: refusing to start: user "root" has an empty password and listen_host 0.0.0.0 is not loopback` | 任一账户（含隐式 `root`）`password_sha1` 为空，且监听地址不是回环 | 保持回环监听，或为**所有**账户设置非空密码后再改 `listen_host`。此路径**不会**创建数据目录。 |
-| `ferrolapd: conflict: acquire (held by another process) <data_dir>/LOCK: operation would block` | 同一 `storage.data_dir` 上已有进程持有 `LOCK` | 确认不要对同一数据目录启动第二个 `ferrolapd`；若确认没有存活进程，再检查是否有异常残留占用（正常退出或进程被杀死后锁应释放）。 |
+| `ferrolapd: conflict: acquire (held by another process) <data_dir>/LOCK: operation would block`（标准输出会先出现 `http listening 127.0.0.1:<port>`，随后进程以退出码 1 结束） | 同一 `storage.data_dir` 上已有进程持有 `LOCK` | 确认不要对同一数据目录启动第二个 `ferrolapd`；若确认没有存活进程，再检查是否有异常残留占用（正常退出或进程被杀死后锁应释放）。 |
 | `ferrolapd: invalid argument: parse config: ...` | TOML 语法错误，或枚举值非法（例如 `storage.backend = "tape"`） | 对照示例 `conf/ferrolap.toml` 修正。`backend` 仅接受 `local` / `memory` / `s3`。 |
-| `ferrolapd: internal: read <path>: No such file or directory` | `--config` 指向的文件不存在 | 检查路径；`ferrolapd` 必须带 `--config` 才会作为服务启动。 |
+| `ferrolapd: unsupported: refusing to start: [postgres] enabled=true is not implemented in phase 0` | 配置了 `postgres.enabled = true` | 阶段 0 不支持，删除该项或设为 `false`。 |
+| `ferrolapd: invalid argument: invalid duration "soon": expected an integer followed by s, m, h, or d` | `storage.snapshot_retention`、`storage.orphan_grace_period`、`storage.gc_clock_skew_margin` 等时长写法非法（此例为 `snapshot_retention = "soon"`） | 时长写成整数加 `s` / `m` / `h` / `d`，例如 `24h`。 |
+| `ferrolapd: invalid argument: refusing to start: storage.orphan_grace_period (2100s) must be greater than max(txn_timeout, stream_load_max_timeout) + gc_clock_skew_margin (2100s)` | `storage.orphan_grace_period` 不满足约束（此例为 `35m`，其余取默认值；括号内秒数随相关配置而变） | 把 `orphan_grace_period` 调到严格大于 `max(txn_timeout, http.stream_load_max_timeout)` 加 `gc_clock_skew_margin`。 |
+| `ferrolapd: internal: read <path>: No such file or directory (os error 2)` | `--config` 指向的文件不存在 | 检查路径；`ferrolapd` 必须带 `--config` 才会作为服务启动。 |
 
 其它启动相关提示（不一定是失败）：
 
@@ -88,6 +91,7 @@ last_updated: 2026-12-15
 | `Fail` | `two_phase_commit is not supported in this version` | 请求了两阶段提交 | 不要传 `two_phase_commit: true`。 |
 | `Fail` | `request body exceeds the stream load byte limit (10737418240)` | 声明的体超过 `http.stream_load_max_bytes`（默认 10GiB） | 减小请求或提高配置上限（仍受实现约束）。 |
 | `Fail` | `phase 0 has not implemented primary key / unique key table writes; ...` | 目标表是主键 / 唯一键表 | 换明细表。 |
+| `Fail` | `table file limit reached: <n> files >= max_files_per_table <limit>; enable Compaction or load in larger batches` | 目标表已达文件数上限，见 5.1 | 先做 Compaction 或改用更大批量。 |
 | `Label Already Exists` | `label '<label>' already used by txn ...` | 同一库内 label 幂等命中 | 换新 `label`，或确认已有导入结果是否可接受（响应可带 `ExistingJobStatus`）。 |
 
 成功时 `Status` 为 `Success`，`Message` 多为 `OK`。
@@ -111,10 +115,13 @@ last_updated: 2026-12-15
 | **1235** | 42000 | `PARTITION BY is unsupported in M2 (phase 1)` | 分区语法未支持；去掉 `PARTITION BY` 或等待后续阶段。 |
 | **1235** | 42000 | `phase 0 has not implemented primary key / unique key or orientation=row table queries; ...` | 查询主键 / 唯一键或行存取向表。 |
 | **1210** | HY000 | `PRIMARY KEY column '...' of type ... must be NOT NULL` | 主键列未声明 `NOT NULL` 等参数错误（在写入未实现之前，建表参数仍会校验）。 |
+| **3024** | HY000 | `query execution timed out` | 语句执行超过 `query.query_timeout`（默认 300s）。文本协议与服务端预处理下的 `SELECT`、`INSERT ... SELECT` 均返回此码。调大 `query.query_timeout` 或缩小查询。 |
 | **1045** | 28000 | Access denied ... | 见第 2 节。 |
 | **1050** / **1007** | 见上 | 对象已存在 | 见第 3 节。 |
 
-阶段 0 还会用到以下 MySQL errno（供对照，不必在每次故障里都遇到）：参数错误 1210；未选择数据库 1046（实测多数路径返回 1049，见上表）；列名歧义 1052；资源耗尽、冲突与内部错误 **1105**；语句已取消 1317；未知连接 1094。语句超时按映射是 3024，但当前 MySQL 协议返回路径会降为 **1105**。以客户端实际收到的 errno 与消息为准。
+阶段 0 还会用到以下 MySQL errno（供对照，不必在每次故障里都遇到）：参数错误 1210；列名歧义 1052；资源耗尽、冲突与内部错误 **1105**；语句已取消 1317；未知连接 1094。语句超时为 3024，见上表。以客户端实际收到的 errno 与消息为准。
+
+未选择数据库在普通 SQL 上返回 1049 / 42000；1046 / 3D000 只出现在旧的字段列表命令（COM_FIELD_LIST）上。
 
 ## 5. GC 与文件数上限
 
@@ -122,10 +129,12 @@ last_updated: 2026-12-15
 
 单表当前 Snapshot 中可见 Segment 数默认上限为 **10_000**。超过后写入失败，错误种类为资源耗尽；经 MySQL 协议映射为 errno **1105**（`HY000`）。
 
-客户端消息形态（代码中的文案，**本刀未用满 10_000 个文件做端到端实测**）：
+客户端消息形态。同一张表连续 10000 次单行 `INSERT` 之后，再写入返回 1105，消息与下面「打开写入时」一条一致：
 
 - 打开写入时：`table file limit reached: <n> files >= max_files_per_table <limit>; enable Compaction or load in larger batches`
-- 写入过程中：`table file limit exceeded: <n> files > max_files_per_table <limit>; enable Compaction or load in larger batches`
+- 写入过程中（与并发写入竞争时才可能出现）：`table file limit exceeded: <n> files > max_files_per_table <limit>; enable Compaction or load in larger batches`
+
+Stream Load 撞上文件数上限时，HTTP 状态码为 200，`Status` 为 `Fail`，`Message` 与 SQL 相同。
 
 处理：
 
