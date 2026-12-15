@@ -113,7 +113,7 @@ CREATE TABLE orders (
   id BIGINT,
   name VARCHAR(64),
   amount DECIMAL(18, 2)
-);
+) DUPLICATE KEY (id);
 
 INSERT INTO orders
 SELECT * FROM FILES(

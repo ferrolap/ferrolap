@@ -94,7 +94,7 @@ BI 探测语句回放是经 Connector/J 的 `Statement` 执行的，不是由 DB
 | `ALTER TABLE` 中 `ADD` / `DROP COLUMN` 以外的操作（如改名、改类型） | 返回 1235 | 新建表后重新导入 |
 | 物化视图、Dynamic Table | 返回 1235 | 用普通视图或查询时聚合 |
 | 外部 Catalog | 返回 1235 | — |
-| `LARGEINT`、无符号整数列、`ARRAY` / `MAP` / `STRUCT` | 建表时报类型不支持（1210） | 大整数可用 `BIGINT` 或 `DECIMAL(38, s)` |
+| `LARGEINT`、无符号整数列、`ARRAY` / `MAP` / `STRUCT` | 建表时报类型不支持（1210） | 大整数可用 `BIGINT` 或 `DECIMAL(38, s)`（**建议**，**待确认**） |
 | 多语句事务 | 接受 `BEGIN` / `COMMIT` / `ROLLBACK`，但每条语句独立提交，`ROLLBACK` 不撤销已执行的写入 | 不要依赖回滚 |
 | MySQL 协议以外的线协议、Arrow Flight SQL | 不提供 | 使用 MySQL 协议客户端 |
 

@@ -63,9 +63,15 @@ PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已
 
 - `COM_STMT_RESET` 和 `COM_STMT_SEND_LONG_DATA` 返回 1047 / 08S01（`Unknown command`），之后连接仍可继续使用。
 - 语句 ID 未在本连接上成功 PREPARE，或已经 CLOSE 时，`COM_STMT_EXECUTE` 返回 1047 / 08S01，连接仍可继续使用。
-- 参数类型：协议层接受 NULL、整数和 UTF-8 字符串参数；DOUBLE / FLOAT、DATE、TIME、DATETIME / TIMESTAMP 参数，超出有符号 64 位整数范围的无符号整数，以及不是合法 UTF-8 的二进制参数，返回 1235 / 42000。参数个数与语句不一致时返回 1210 / HY000。
+- 参数类型：协议层接受 NULL、整数、UTF-8 字符串、DOUBLE / FLOAT、DATE、DATETIME / TIMESTAMP 参数；不是合法 UTF-8 的字节按二进制参数保留，期望类型为二进制列时可以使用。原生 TIME 参数、超出有符号 64 位整数范围的无符号整数，以及期望类型为字符类型时不是合法 UTF-8 的二进制参数，仍返回 1235 / 42000。参数个数与语句不一致时返回 1210 / HY000。
 
-以上由仓库内的协议测试和会话层测试覆盖，使用的是测试驱动和原始协议包。Go 驱动、Connector/J（`useServerPrepStmts=true`）和 DBeaver 尚未经客户端矩阵实测，本文不把它们写成已验证。
+以上由仓库内的协议测试和会话层测试覆盖（测试驱动和原始协议包），另有客户端矩阵探测记录：
+
+- Go `go-sql-driver/mysql` v1.9.2 默认配置（未设 `interpolateParams=true`）：`tests/clients/go_prepared_probe/RESULTS.zh.md` 记为 7 通过 / 0 失败。
+- Connector/J 8.4.0 与 9.7.0（`useServerPrepStmts=true`）：`tests/clients/jdbc_prepared_probe/RESULTS.zh.md` 及重跑 `tests/clients/jdbc_prepared_probe_rerun/RESULTS.zh.md` 中每个版本均为 4 通过 / 0 失败。
+- DBeaver Community 26.3.0（驱动 Connector/J 8.2.0）：图形界面手工冒烟 `tests/clients/gui_smoke_status_rerun/RESULTS.zh.md` 中连接、浏览库表、查看列、执行查询四步均成功。
+
+[M7 验收记录](../test/m7-acceptance.md) 把 M7-01、M7-02 记为通过。这不等于 M7 签收，本文也不把 M7 或 M8 写成已通过。
 
 ## `information_schema`
 

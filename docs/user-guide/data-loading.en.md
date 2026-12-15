@@ -56,7 +56,7 @@ The following capabilities are in the M6 P0 scope and are described in the overa
 
 Even if later designs mention the following, they are **not** delivered in this milestone and must not be described as released features today:
 
-- Stream Load two-phase commit (the interface is reserved only; a request with `two_phase_commit: true` returns failure with `Message` `two_phase_commit is not supported in this version`, and `TwoPhaseCommit` in the response is always `"false"`)
+- Stream Load two-phase commit (the interface is reserved only; a request with `two_phase_commit: true` returns HTTP 200 with JSON `Status` `Fail` and `Message` `two_phase_commit is not supported in this version`, and `TwoPhaseCommit` in the response is always `"false"`)
 - `FILES()` globs and object-storage paths, and external credentials / secrets
 - `FILES()` JSON / NDJSON (P-5 remains an M6 acceptance item; such calls fail today)
 - `FILES()` `skip_header`, `enclose`, and `escape`

@@ -176,11 +176,13 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid DATE AFTER amount;
 - 一条语句中的多个操作，或一条 `DROP` 列出多个列名。
 - `ALTER TABLE IF EXISTS`。
 - 改名、修改列类型、改排序键、改分布等其它形式。
-- `ALTER TABLE` 的分区和索引形式目前不会被识别为不支持的语句，而是按其它规则报错：
-  - `ALTER TABLE t ADD PARTITION p1 VALUES LESS THAN (10)` 被当作 `ADD COLUMN`，返回 1210 / HY000，消息为 `column 'PARTITION' has unsupported or invalid type p1`。
-  - `ALTER TABLE t ADD INDEX idx (a)` 同样被当作 `ADD COLUMN`，返回 1210 / HY000，消息为 `column 'INDEX' has unsupported or invalid type idx(a)`。
-  - `ALTER TABLE t DROP PARTITION p1` 返回 1064 / 42000（语法错误）。
 - 对视图执行 `ADD` / `DROP COLUMN`。
+
+`ALTER TABLE` 的分区和索引形式目前不会被识别为不支持的语句，不返回 1235 / 42000，而是按其它规则报错：
+
+- `ALTER TABLE t ADD PARTITION p1 VALUES LESS THAN (10)` 被当作 `ADD COLUMN`，返回 1210 / HY000，消息为 `column 'PARTITION' has unsupported or invalid type p1`。
+- `ALTER TABLE t ADD INDEX idx (a)` 同样被当作 `ADD COLUMN`，返回 1210 / HY000，消息为 `column 'INDEX' has unsupported or invalid type idx(a)`。
+- `ALTER TABLE t DROP PARTITION p1` 返回 1064 / 42000（语法错误），消息为 `sql parser error: Expected: end of statement, found: p1 at Line: 1, Column: 30`。
 
 表不存在时返回 1146 / 42S02。
 

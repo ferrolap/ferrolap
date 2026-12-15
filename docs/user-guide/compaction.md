@@ -37,13 +37,13 @@ last_updated: 2026-12-04
 
 ## 手动触发
 
-SQL `ADMIN COMPACT TABLE t` 已经可用，与 `Engine::start_data_compaction` 共用同一入口，**不受** `enabled` 开关限制（即使自动 Compaction 关闭，也可以手动触发）。语句立即返回，不等待合并完成，结果列为 `Status`、`TxnId`、`Message`：
+SQL `ADMIN COMPACT TABLE t` 已经可用，与 HTTP 手动 Compaction 共用同一启动入口，**不受** `enabled` 开关限制（即使自动 Compaction 关闭，也可以手动触发）。语句立即返回，不等待合并完成，结果列为 `Status`、`TxnId`、`Message`：
 
 - 已启动：`Status` 为 `STARTED`，`TxnId` 为本次登记的维护事务编号，`Message` 为 `compaction started`。
 - 同一表已有 Compaction 在运行：不再启动第二次，`Status` 为 `RUNNING`，`TxnId` 为该表进行中的维护事务编号，`Message` 为 `compaction already running on this table`。
 - 没有可合并文件：`Status` 为 `OK`，`TxnId` 为空，`Message` 为 `no compaction needed`，不登记事务。
 
-HTTP `POST /api/{db}/{table}/_compact` 调用同一个 `Engine::start_data_compaction`。鉴权同 Stream Load，也不读取 `enabled`。请求立即返回 JSON，不等待合并结束。HTTP 状态码是 200，结果在 JSON 里：
+HTTP `POST /api/{db}/{table}/_compact` 与 SQL 手动 Compaction 共用同一启动入口。鉴权同 Stream Load，也不读取 `enabled`。请求立即返回 JSON，不等待合并结束。HTTP 状态码是 200，结果在 JSON 里：
 
 | 启动结果 | `Status` | `TxnId` | `Message` |
 | --- | --- | --- | --- |

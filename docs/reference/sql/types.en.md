@@ -107,7 +107,7 @@ Only `DECIMAL(38, s)` may be used as a sort key on a Duplicate table; `p < 38` i
 ```sql
 CREATE TABLE flags (ok BOOLEAN, note VARCHAR(32)) DUPLICATE KEY (ok);
 INSERT INTO flags VALUES (true, 'a'), (0, 'b'), ('yes', 'c');
-SELECT ok FROM flags;   -- 1 / 0 / 1
+SELECT ok FROM flags;   -- 0 / 1 / 1
 ```
 
 ## 7. Strings

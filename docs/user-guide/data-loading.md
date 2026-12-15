@@ -53,7 +53,7 @@ phase 0 has not implemented primary key / unique key table writes; they take eff
 
 以下项目即使在后续设计中出现，也**不是**本里程碑已经交付的能力，当前更不应写成已发布能力：
 
-- Stream Load 两阶段提交（只预留接口；请求带 `two_phase_commit: true` 时计划返回 `Unsupported`，响应里 `TwoPhaseCommit` 恒为 `"false"`）
+- Stream Load 两阶段提交（只预留接口；请求带 `two_phase_commit: true` 时返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `two_phase_commit is not supported in this version`；响应里 `TwoPhaseCommit` 恒为 `"false"`）
 - `FILES()` 的通配、对象存储路径，以及外部凭证 / Secret
 - `FILES()` 的 JSON / NDJSON（P-5 仍是 M6 验收项，当前调用会失败）
 - `FILES()` 的 `skip_header`、`enclose`、`escape`

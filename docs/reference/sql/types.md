@@ -106,7 +106,7 @@ NUMERIC ...   -- 与 DECIMAL 相同
 ```sql
 CREATE TABLE flags (ok BOOLEAN, note VARCHAR(32)) DUPLICATE KEY (ok);
 INSERT INTO flags VALUES (true, 'a'), (0, 'b'), ('yes', 'c');
-SELECT ok FROM flags;   -- 1 / 0 / 1
+SELECT ok FROM flags;   -- 0 / 1 / 1
 ```
 
 ## 7. 字符串

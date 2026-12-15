@@ -54,13 +54,13 @@ The following headers are recognized. Names are case-insensitive. `jsonpaths` an
 | Header | Behavior |
 | --- | --- |
 | `label` | Idempotency key, unique within a database, kept for 3 days. See “Label idempotency” below. |
-| `format` | Omit or `csv` for CSV; `json` for JSON. Other values return `Status` `Fail`. |
+| `format` | Omit or `csv` for CSV; `json` for JSON. Other values return `Status` `Fail` (measured `format: parquet` → `Message`: `format=parquet is not supported`). |
 | `column_separator` | CSV column separator. Default is tab `\t`. |
 | `row_delimiter` | CSV row delimiter. Default is `\n`. `line_delimiter` is an implemented alias. Setting both to different values fails the request. |
 | `columns` | Phase 0 supports **column-name mapping** only; CSV and JSON share the same name resolution. Listed names are the subset of columns to load; unlisted columns become NULL even if the JSON object has matching keys. A missing name fails as column not found; a duplicate name fails (measured `Message`: `stream load column 'id' is listed more than once`). A value that contains `=` (an expression) fails (measured `Message`: `stream load columns expressions are not supported in this version`). The `where` header likewise fails (measured `Message`: `stream load where is not supported in this version`). Expressions and `where` are not provided. |
 | `skip_header` | Number of CSV header rows to skip. `skip_lines` is an implemented alias. Setting both to different values fails the request. |
 | `enclose` / `escape` | CSV enclose and escape characters; each must be a single byte. |
-| `strip_outer_array` | JSON array switch; default false. When true, the body is one array. When both this and `read_json_by_line=true` are set, header parsing fails before a label is reserved (measured `Message`: `strip_outer_array and read_json_by_line cannot both be true`). When `format` is omitted or `csv`, a true (or `1`) value is likewise rejected; a false value is still ignored as an unknown header and listed in `Warnings`. |
+| `strip_outer_array` | JSON array switch; default false. When true, the body is one array. When both this and `read_json_by_line=true` are set, header parsing fails before a label is reserved (measured `Message`: `strip_outer_array and read_json_by_line cannot both be true`). When `format` is omitted or `csv`, a true (or `1`) value is likewise rejected (measured `Message`: `header 'strip_outer_array' is not valid for format=csv`); a false value is still ignored as an unknown header and listed in `Warnings`. |
 | `read_json_by_line` | NDJSON switch; default false. When true, one object is read per `\n`-delimited line; a `\r` immediately before `\n` is not counted in that line’s byte length. The mutual-exclusion rules with `strip_outer_array` match the row above. |
 | `max_filter_ratio` | Filtered-row ratio cap; default **0**. Computed as `Filtered / (Filtered + Loaded)`. Exceeding the cap fails the whole load; the load can fail early when the ratio is exceeded mid-stream. The value must be a decimal in `0`–`1`; scientific notation is rejected. Digits beyond 6 decimal places are truncated toward zero to 1e-6. |
 | `strict_mode` | Default `false`. When `false`, a non-NULL value that fails type conversion into a nullable column becomes NULL and is not counted as a filtered row. When `true`, that row is counted as filtered. Column-count mismatch and oversized `VARCHAR` are always filtered, regardless of this switch. Writing NULL into a `NOT NULL` column is always filtered. |
@@ -73,7 +73,7 @@ The following headers are recognized. Names are case-insensitive. `jsonpaths` an
 - Other ordinary unknown headers are **ignored** and listed in response `Warnings` and `Message`.
 - `columns` expressions and `where` fail in this phase as described above.
 
-When `format=json` and a CSV-only header is present (`column_separator`, `row_delimiter` / `line_delimiter`, `enclose`, `escape`, `skip_header` / `skip_lines`), header parsing fails before a label is reserved.
+When `format=json` and a CSV-only header is present (`column_separator`, `row_delimiter` / `line_delimiter`, `enclose`, `escape`, `skip_header` / `skip_lines`), header parsing fails before a label is reserved (measured `column_separator` → `Message`: `header 'column_separator' is not valid for format=json`).
 
 `jsonpaths` and `json_root` are later capabilities; today they are ignored as unknown headers and listed in `Warnings`. `compress_type` is out of scope for this milestone. Alignment of `timezone` with the session time zone is not settled; this document does not describe that behavior.
 

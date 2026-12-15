@@ -15,7 +15,7 @@ last_updated: 2026-12-15
 
 > This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code.
 
-This document describes the Duplicate model in phase 0, and the syntax and default rules of `DUPLICATE KEY`, `DISTRIBUTED BY`, and `PROPERTIES` in `CREATE TABLE`. To start `ferrolapd` and connect, see [快速开始](./quick-start.md).
+This document describes the Duplicate model in phase 0, and the syntax and default rules of `DUPLICATE KEY`, `DISTRIBUTED BY`, and `PROPERTIES` in `CREATE TABLE`. To start `ferrolapd` and connect, see [Quick Start](./quick-start.en.md).
 
 ## What you will learn
 
@@ -223,6 +223,6 @@ SHOW CREATE TABLE orders;
 
 ## Related references
 
-- [快速开始](./quick-start.md)
-- [导入数据](./data-loading.md)
-- [术语表](../glossary.md)
+- [Quick Start](./quick-start.en.md)
+- [Loading Data](./data-loading.en.md)
+- [Glossary](../glossary.md) (Chinese only)
