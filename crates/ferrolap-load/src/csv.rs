@@ -185,17 +185,21 @@ impl CsvParser {
                 let sep = self.pat_match(false, eof);
                 match (delim, sep) {
                     (Match::Need, _) | (_, Match::Need) => break,
+                    // Consume the pattern before finishing the field, as the
+                    // unquoted path does. `consume_pat` marks the row as started,
+                    // and `finish_field` must clear that afterwards so an enclose
+                    // byte right after the separator opens the next field.
                     (Match::Yes, _) => {
-                        self.finish_field();
                         let len = self.dialect.delimiter.len();
                         self.consume_pat(len);
+                        self.finish_field();
                         self.strip_delimiter();
                         self.emit(&mut rows);
                     }
                     (_, Match::Yes) => {
-                        self.finish_field();
                         let len = self.dialect.separator.len();
                         self.consume_pat(len);
+                        self.finish_field();
                     }
                     (Match::No, Match::No) if eof && self.pos + 1 >= self.buf.len() => {
                         // A closed quote at the very end is a complete field.
@@ -524,6 +528,60 @@ mod tests {
                 CsvField::Bytes(b"c".to_vec()),
             ]
         );
+    }
+
+    fn quoted_tab_dialect() -> CsvDialect {
+        CsvDialect {
+            enclose: Some(b'"'),
+            ..dialect()
+        }
+    }
+
+    fn bytes(values: &[&[u8]]) -> Vec<CsvField> {
+        values.iter().map(|v| CsvField::Bytes(v.to_vec())).collect()
+    }
+
+    #[test]
+    fn quoted_field_right_after_a_quoted_field_is_unquoted() {
+        let rows = parse(quoted_tab_dialect(), &[b"1\t\"u\"\t\"x\ty\"\t2\n"]);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].malformed.is_none(), "{rows:?}");
+        assert_eq!(rows[0].fields, bytes(&[b"1", b"u", b"x\ty", b"2"]));
+    }
+
+    #[test]
+    fn quoted_field_after_an_unquoted_field_is_unquoted() {
+        let rows = parse(quoted_tab_dialect(), &[b"1\tu\t\"x\ty\"\t2\n"]);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].malformed.is_none(), "{rows:?}");
+        assert_eq!(rows[0].fields, bytes(&[b"1", b"u", b"x\ty", b"2"]));
+    }
+
+    #[test]
+    fn adjacent_quoted_fields_split_at_every_byte_and_with_a_long_separator() {
+        let body: &[u8] = b"\"a\"\t\"b\tc\"\t\"\"\t\"\\N\"\n";
+        let want = vec![
+            CsvField::Bytes(b"a".to_vec()),
+            CsvField::Bytes(b"b\tc".to_vec()),
+            CsvField::Bytes(Vec::new()),
+            CsvField::Bytes(b"\\N".to_vec()),
+        ];
+        let pieces: Vec<&[u8]> = body.chunks(1).collect();
+        let rows = parse(quoted_tab_dialect(), &pieces);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].malformed.is_none(), "{rows:?}");
+        assert_eq!(rows[0].fields, want);
+
+        let rows = parse(
+            CsvDialect {
+                separator: b"||".to_vec(),
+                ..quoted_tab_dialect()
+            },
+            &[b"\"a\"||\"b||c\"||\"\"||\"\\N\"\n"],
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].malformed.is_none(), "{rows:?}");
+        assert_eq!(rows[0].fields, bytes(&[b"a", b"b||c", b"", b"\\N"]));
     }
 
     #[test]

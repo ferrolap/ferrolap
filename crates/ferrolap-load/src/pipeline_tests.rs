@@ -1645,6 +1645,25 @@ async fn error_log_lines_count_the_header_and_keep_a_quoted_newline_in_one_recor
     assert!(text.contains("a\\nb"), "{text}");
 }
 
+#[tokio::test]
+async fn stream_load_unquotes_a_quoted_field_after_a_quoted_or_unquoted_field() {
+    let lab = Lab::open(columns()).await;
+    let response = lab
+        .load(
+            &[("label", "adjacent_quotes"), ("enclose", "\"")],
+            b"\"1\"\t\"x\ty\"\n2\t\"a\tb\"\n",
+            None,
+        )
+        .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert_eq!(response.number_loaded_rows, 2, "{}", response.message);
+    assert_eq!(response.number_filtered_rows, 0, "{}", response.message);
+    assert_eq!(
+        lab.scanned().await,
+        vec![(1, "x\ty".to_owned()), (2, "a\tb".to_owned())]
+    );
+}
+
 fn walkdir_files(root: &std::path::Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
