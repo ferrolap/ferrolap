@@ -57,7 +57,7 @@ In a MySQL session, the first-batch list uses MySQL semantics. The following nam
 | `date_format` | `date_format(value, format)`, an alias of `to_char`, Chrono format syntax | `to_char(value, format)` |
 | `from_unixtime` | `from_unixtime(seconds: Int64 [, timezone: Utf8])`, returns a second-resolution timestamp | `to_timestamp_seconds(seconds)`. To attach a time zone to the result, use `arrow_cast(to_timestamp_seconds(seconds), 'Timestamp(Second, Some("UTC"))')`. |
 | `ifnull` | `ifnull(value, fallback)`, an alias of `nvl` | `nvl(value, fallback)` |
-| `length` | `length(text)`, an alias of `character_length` that counts characters | `character_length(text)` or `char_length(text)` (counts characters); `octet_length(text)` (counts bytes) |
+| `length` | `length(text)`, an alias of `character_length` that counts characters | To count characters, use `character_length(text)` or `char_length(text)`. After the override, `length` counts UTF-8 bytes, the same as `octet_length`. |
 | `substring_index` | `substring_index(text, delimiter, count: Int64)`, an alias of `substr_index` | `substr_index(text, delimiter, count)` |
 | `version` | `version()`, returns the DataFusion version and platform | `datafusion_version()` |
 
