@@ -9,7 +9,8 @@ use bytes::Bytes;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 
 use ferrolap_catalog::{
-    BatchOutcome, MemMetaStore, MetaError, MetaStore, ReadOptions, table_head_key,
+    BatchOutcome, MemMetaStore, MetaError, MetaStore, ReadOptions, decode_table_meta,
+    table_head_key, table_key,
 };
 use ferrolap_common::{Error, ErrorKind, Result, TableId};
 
@@ -509,10 +510,35 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 &head.snapshot_path,
             )
             .await?;
-            if parent.schema_version != pending.expected_schema_version {
-                return Err(Error::conflict(
-                    "SchemaChanged: commit schema version differs from the current Snapshot",
-                ));
+            // 裁定：有 TableMeta 时对照当前表 schema_version；pending < 当前且中间
+            // 只有 ADD/DROP COLUMN 时兼容。无 TableMeta（底层提交夹具）时回退对照 Snapshot。
+            match self
+                .meta
+                .get(table_key(table).as_slice(), ReadOptions::default())
+                .await
+            {
+                Ok(Some(raw)) => {
+                    let table_schema_version = decode_table_meta(&raw)?.schema_version;
+                    if pending.expected_schema_version > table_schema_version {
+                        return Err(Error::conflict(
+                            "SchemaChanged: commit schema version differs from the current table schema",
+                        ));
+                    }
+                    // pending < 当前：M7 仅 ADD/DROP 递增 schema_version，兼容提交。
+                    let _ = table_schema_version;
+                }
+                Ok(None) => {
+                    if parent.schema_version != pending.expected_schema_version {
+                        return Err(Error::conflict(
+                            "SchemaChanged: commit schema version differs from the current Snapshot",
+                        ));
+                    }
+                }
+                Err(err) => {
+                    return Err(Error::internal(format!(
+                        "read table meta during commit: {err}"
+                    )));
+                }
             }
             let version = Version(
                 head.version

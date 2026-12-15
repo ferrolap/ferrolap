@@ -349,6 +349,60 @@ pub fn decode_table_meta(bytes: &[u8]) -> Result<TableMeta> {
     })
 }
 
+/// Historical schema stored at `c/sch/{table_id}/{schema_version}`.
+///
+/// Preserves column identity, name, type, nullability, and order for Compaction
+/// and ColumnId allocation after ALTER TABLE ADD/DROP COLUMN.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchemaHistory {
+    /// Columns in schema order at that version.
+    pub columns: Vec<crate::ColumnMeta>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaHistoryWire {
+    format_version: u32,
+    columns: Vec<ColumnWire>,
+}
+
+/// Encodes a historical schema record.
+pub fn encode_schema_history(history: &SchemaHistory) -> Result<Vec<u8>> {
+    encode(&SchemaHistoryWire {
+        format_version: FORMAT_VERSION,
+        columns: history
+            .columns
+            .iter()
+            .map(|column| ColumnWire {
+                id: column.id,
+                name: column.name.clone(),
+                logical_type: column.logical_type.clone(),
+                nullable: column.nullable,
+                comment: column.comment.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// Decodes a historical schema record.
+pub fn decode_schema_history(bytes: &[u8]) -> Result<SchemaHistory> {
+    let wire: SchemaHistoryWire = decode(bytes)?;
+    check_version(wire.format_version)?;
+    Ok(SchemaHistory {
+        columns: wire
+            .columns
+            .into_iter()
+            .map(|column| crate::ColumnMeta {
+                id: column.id,
+                name: column.name,
+                logical_type: column.logical_type,
+                nullable: column.nullable,
+                comment: column.comment,
+            })
+            .collect(),
+    })
+}
+
 /// Encodes an orphan tombstone as compact decision A JSON.
 pub fn encode_orphan_tombstone(tombstone: &OrphanTombstone) -> Result<Vec<u8>> {
     check_version(tombstone.format_version)?;

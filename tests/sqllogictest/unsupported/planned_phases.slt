@@ -16,11 +16,17 @@ DELETE FROM T
 statement error ^unsupported: INSERT OVERWRITE is unsupported in M2 \(late phase 1\)$
 INSERT OVERWRITE T SELECT 2
 
-statement error ^unsupported: ALTER TABLE is unsupported in M2 \(phase 0 unsupported; ADD/DROP COLUMN may be supported in M7\)$
+statement ok
 ALTER TABLE T ADD COLUMN note INT
 
-statement error ^unsupported: ALTER TABLE is unsupported in M2 \(phase 0 unsupported; ADD/DROP COLUMN may be supported in M7\)$
-ALTER TABLE T DROP COLUMN id
+statement ok
+ALTER TABLE T DROP COLUMN note
+
+statement error ^unsupported: ADD COLUMN DEFAULT is unsupported in M2 \(no planned phase\)$
+ALTER TABLE T ADD COLUMN x INT DEFAULT 1
+
+statement error ^unsupported: ALTER TABLE is unsupported in M2 \(phase 0 unsupported; only ADD/DROP COLUMN is supported in M7\)$
+ALTER TABLE T RENAME TO U
 
 statement error ^unsupported: AGGREGATE KEY is unsupported in M2 \(phase 1–2\)$
 CREATE TABLE Agg (id INT) AGGREGATE KEY (id)

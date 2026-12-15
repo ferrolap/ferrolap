@@ -6,6 +6,10 @@
 > **版本记录**：v1.4.5（2026-11-27，架构师对 PR #65 的 C1 定案）将分桶哈希冻结为 `BUCKET_SCHEME_V1`，并在 §9.4、S8、QE-2 写入跨类型强制转换与 colocate 的类型族规则（colocate 以 15:40 北京时间更正为准）。存储主引用改为 **r3.16**。决策记录：`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`。Q-T13 仍开放。
 > **版本记录**：v1.4.6（2026-11-28，架构师对 M4 文件级浮点裁剪定案「问 1」）把 FLOAT/DOUBLE 谓词比较冻结为与存储 r3.20 §8.6 相同的 IEEE-754 数值序，写入 §3.6 与 §11.1 D18。落地之前不得把 DataFusion / Arrow 的库行为说成已冻结的产品语义。本片不打开文件级浮点裁剪，不定 MIN/MAX 聚合语义。决策记录：`docs/design/decisions/2026-11-28-m4-float-cmp-executor.md`。Q-T13 仍开放。
 > **版本记录**：v1.4.7（2026-11-28，架构师对 M4 文件级浮点裁剪定案门禁 B+C）在执行器已按数值序对齐、且结果等价矩阵通过之后，打开文件级浮点 min/max 裁剪（保守规则见存储 r3.21 §8.6）。存储主引用改为 **r3.21**。不定 MIN/MAX 聚合语义，不打开 S10。决策记录：`docs/design/decisions/2026-11-28-m4-float-prune.md`。Q-T13 仍开放。
+> **版本记录**：2026-12-13，架构师对 M7 `information_schema` 库名和视图名大小写的裁定。写入 §3.3。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-information-schema-case.md`。
+> **版本记录**：2026-12-13，架构师对 M7 Connector/J `DatabaseMetaData` 在大小写匹配落地后暴露的两个规划失败的裁定。写入 §3.4。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-planning.md`。
+> **版本记录**：2026-12-13，架构师对 M7 规划实现后 `information_schema` 的 `getTables` 返回 0 行的裁定。写入 §3.4。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-system-view.md`。
+> **版本记录**：2026-12-13，架构师对 M7 Connector/J `DatabaseMetaData` 覆盖探测中新出现的失败的裁定。写入 §3.4。基线设计仍为草案 v1.4.7；不占用其他未合入本地裁定已使用的 v1.4.8 及之后的版本号。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-coverage.md`。
 > **范围**：SQL 前端、优化器（含统计信息与 MV 改写）、执行调度（含资源组、内存与 spill）、与 `ferrolap-storage-api` 的扫描 / 点查接口
 > **作者**：查询引擎负责人（2026-11-13）
 > **上游文档**：
@@ -217,11 +221,47 @@ phase1 草案 v5 已定：MVP 用 DataFusion 规则优化器和 DataFusion 执�
 
 PG 会话（阶段 3）用 `PgPolicy`：直接打开 `enable_ident_normalization`，不做 AST 改写。
 
+**虚拟库 `information_schema` 的名称匹配（架构师 2026-12-13 裁定，M7）**：上列库名、表名大小写敏感的规则继续适用于用户库和用户表。虚拟库名 `information_schema`，以及该库中的三张虚拟视图名 `schemata`、`tables`、`columns`，按 ASCII 大小写不敏感匹配，反引号引用与未加引号相同。`INFORMATION_SCHEMA`、`Information_Schema`、`TABLES`、`COLUMNS`、`SCHEMATA` 都解析到对应的虚拟对象。匹配成功后改写成规范小写名，再按现有精确匹配绑定和注册；会话当前库若因此选定虚拟库，也保存为规范小写 `information_schema`。视图名的大小写不敏感只在库名已经解析为虚拟库时生效。`USE`、连接时选择默认库、限定名查询、当前库为虚拟库时的未限定查询，以及 `SHOW [FULL] COLUMNS`、`DESC`、`DESCRIBE`，使用同一规则。`SHOW DATABASES` 和结果中的库名、视图名仍输出规范小写。谓词里的字符串（例如 `TABLE_SCHEMA = 'information_schema'`）不是标识符，不因本条折叠。用户库名、用户表名，以及用户库中的 `TABLES` 这类表名，仍精确匹配。未实现的虚拟视图（例如 `views`、`VIEWS`）仍返回表不存在。`CREATE DATABASE` 不得创建与 `information_schema` 仅大小写不同的用户库。本次只裁定名称匹配，不改生产代码，也不裁定 `ALTER TABLE ADD/DROP COLUMN`。决策记录：`docs/design/decisions/2026-12-13-m7-information-schema-case.md`。
+
 ### 3.4 类型与表达式的 MySQL 语义
 
 - 类型名映射在 `TypePlanner`：`DATETIME` → `Timestamp(Microsecond, None)`，`STRING` → `Utf8`；`TINYINT(1)` 仍为 `Int8`，不当作布尔（**建议**）。
 - 字符串：`ParserOptions.map_string_types_to_utf8view` 打开后得到 `Utf8View`（性能更好），协议层编码前需要 cast（phase1 §6.4 已规定）。已定：QE-1 用 TPC-H / ClickBench 对比后再定，倾向开启（D14）。
 - 运算语义差异逐条进兼容清单，例如：整数 `/` 在 MySQL 返回 DECIMAL，DataFusion 返回整数；字符串与数字比较的隐式转换；NULL 默认排序（MySQL 升序时 NULL 在前，可通过 `ParserOptions.default_null_ordering` 设置，能否完全表达**待核实**）。MVP 只处理 TPC-H / SSB / ClickBench 和常见 BI 探测会触发的差异，通过 `MySqlCoercionRule` 和 UDF 实现。
+
+**`DatabaseMetaData` 规划失败（架构师 2026-12-13 裁定，M7）**：大小写匹配落地后，`getTables` 和 `getColumns` 不再因大写 `INFORMATION_SCHEMA` 返回 1049，而是在规划阶段返回 1210 / HY000。
+
+`getTables` 的 `HAVING` 没有 `GROUP BY`。未限定的 `TABLE_TYPE` 若与 SELECT 列表中的别名同名，按该别名解释，也就是把源列 `BASE TABLE` 映射成 `TABLE` 或 `SYSTEM TABLE` 的 `CASE`，不按源列 `information_schema.tables.TABLE_TYPE` 解释。限定名仍指源列。没有 `GROUP BY`、也没有聚合时，这种 `HAVING` 作为投影之后的行过滤生效，不因缺少 `GROUP BY` 而报错。同一语句 `ORDER BY` 中未限定且与该别名同名的 `TABLE_TYPE` 也按别名解释。`WHERE` 和 `GROUP BY` 不因本条改成别名优先。`IN` 列表中的 `NULL` 不使语句失败。
+
+`getColumns` 抓包中的 `LOCATE` 都是两参数 `LOCATE(substr, str)`。本次兼容范围是这一形式：第一个参数是子串，第二个参数是被搜索的字符串；返回第一次出现的 1 起始字符位置，未找到返回 0；任一参数为 NULL 时返回 NULL；空子串在被搜索字符串非 NULL 时返回 1。函数名大小写不敏感。三参数形式不在抓包中，本次不要求实现，也不把它定为不支持。不能直接套用参数顺序相反的已有子串位置函数。
+
+同一条 `getColumns` 语句里尚未执行到的语法纳入本次裁定，范围限于抓包已经出现的写法。`IF` 已注册，保持现有三参数语义。`CONCAT` 和 `UPPER` 在当前构建中可用，这些语句要求它们能够规划并执行，不借这次扩展其他字符串函数。9.7.0 在 `IS_NULLABLE` 的等值比较和 `EXTRA` 的 `LIKE` 上写了 `COLLATE utf8mb4_general_ci`。表达式上的这一 `COLLATE` 必须被接受，不能报不支持的语法节点；该校对规则下的比较对 ASCII 字母大小写不敏感。其他校对规则名称本次不纳入。没有 `COLLATE` 的谓词字符串比较不因本条改变。
+
+虚拟视图在 `information_schema.tables` 中的 `TABLE_TYPE` 仍为 `SYSTEM VIEW`。按别名过滤后，`getTables` 对 `information_schema` 且类型列表为 `'VIEW','SYSTEM TABLE','TABLE'` 的调用，仍可能得到 0 行。本条不改这个 `TABLE_TYPE` 取值。规划成功不等于 `getTables`、`getColumns` 的结果已经符合预期。本次只写设计，不改生产代码，不裁定 `ALTER TABLE ADD/DROP COLUMN`，也不是图形客户端验收。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-planning.md`。
+
+**`information_schema` 的 `getTables` 返回 0 行（架构师 2026-12-13 裁定，M7）**：规划实现后的重测中，Connector/J 8.4.0 和 9.7.0 的六个 `DatabaseMetaData` 调用都没有抛 `SQLException`。用户库 `m7_jdbc_metadata` 的 `getTables` 返回 1 行，`TABLE_NAME=orders`，`TABLE_TYPE=TABLE`。`information_schema` 的 `getTables` 返回 0 行。两版抓包原文都是 `WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'columns' HAVING TABLE_TYPE IN ('VIEW','SYSTEM TABLE','TABLE',null,null)`。探测后的直连查询显示，`columns`、`schemata`、`tables` 的源列 `TABLE_TYPE` 都是 `SYSTEM VIEW`，套上驱动的 `CASE` 别名后仍是 `SYSTEM VIEW`，不在上述列表里。上一段保留 `SYSTEM VIEW`，是当时没有裁定这个结果；本段取代那一保留。
+
+这次 `information_schema` 的 `getTables` 必须返回 `columns`。该调用按表名 `columns` 查找，类型列表包含 `VIEW`。`columns` 是已经提供的虚拟视图，同一轮里对 `information_schema.columns` 的 `getColumns` 返回了 22 行。对象存在、列元数据可读，而按包含 `VIEW` 的类型列表列举时得到 0 行，客户端会把它当成不存在。0 行不能保留。`schemata` 和 `tables` 与 `columns` 使用同一源列取值，适用同一规则。
+
+改的是源列 `TABLE_TYPE`。三张虚拟视图在 `information_schema.tables` 中的 `TABLE_TYPE` 从 `SYSTEM VIEW` 改为 `VIEW`。不采用只改驱动别名能看到的取值：抓包中的别名是驱动发出的 `CASE`，`ELSE` 分支返回源列，服务端不能在不改源列、也不改写客户端语句的情况下单独改变别名结果。也不在 `HAVING` 里把 `SYSTEM VIEW` 当作 `VIEW` 匹配：那样即使留下这一行，返回给客户端的 `TABLE_TYPE` 仍是 `SYSTEM VIEW`，不是该调用请求的类型。用户表的源列仍为 `BASE TABLE`，用户库 `getTables` 的别名结果仍为 `TABLE`。
+
+直接查询 `information_schema.tables` 时，这三张虚拟视图的 `TABLE_TYPE` 也改为 `VIEW`，不再是 `SYSTEM VIEW`。源列和别名使用同一个生成值，不保留两套取值。用户指南 `docs/user-guide/connect.md` 中「这三张虚拟表自身的 `TABLE_TYPE` 为 `SYSTEM VIEW`」要在实现落地时改成 `VIEW`。本裁定只写设计，不改该用户指南，也不改生产代码。
+
+`getSchemas` 的 0 行来自驱动自身：8.4.0 在前后标记之间没有向服务端发 SQL；9.7.0 发出的是 `INFORMATION_SCHEMA.SCHEMATA WHERE FALSE`。这不是服务端漏返回，不纳入本条。`getColumns` 的行数只记录，尚未逐列比对。本条不把 Connector/J、Go 驱动或图形客户端写成已经验收通过，也不裁定 `ALTER TABLE ADD/DROP COLUMN`。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-system-view.md`。
+
+**`DatabaseMetaData` 覆盖探测中的新失败（架构师 2026-12-13 裁定，M7）**：更多方法探测的基线是 `258253983e7fdc5f90070cac3ef7886e6b1e0cde`，其父提交是 `448e3c8838b324fe09dd9b6b67fc690172f93c5a`。构建来源是父提交 `448e3c8`。Connector/J 8.4.0 和 9.7.0 的探测不是图形客户端验收。
+
+M7 必须补上 `information_schema.statistics`、`key_column_usage`、`table_constraints`、`referential_constraints`，使 `getPrimaryKeys`、`getIndexInfo`、`getImportedKeys`、`getExportedKeys`、`getCrossReference` 不再因 1146 失败。这四张虚拟视图名与已有三张一样，在虚拟库内按 ASCII 大小写不敏感匹配，驱动发出的大写名可以解析。`information_schema.tables` 和虚拟库的 `SHOW TABLES` 列出它们，`TABLE_TYPE` 为 `VIEW`。列、行来源和空结果见决策记录。没有主键时，`getPrimaryKeys` 返回 0 行。`DUPLICATE KEY` 的排序列不是主键，也不作为索引行列出。当前没有外键，外键类调用在视图存在后返回 0 行，不再返回 1146。阶段 0 仍不支持创建 `PRIMARY KEY`、`UNIQUE KEY` 和外键；本条只补元数据视图，不开放这些建表能力。
+
+`ROUTINES` 和 `PARAMETERS` 不纳入 M7。`getProcedures`、`getFunctions`、`getProcedureColumns`、`getFunctionColumns` 保持 1146 / 42S02。产品没有存储过程和存储函数，M7 不为此增加这两张虚拟视图。
+
+8.4.0 的 `getVersionColumns` 必须支持抓包中的单参数 `LCASE`。它是 `LOWER` 的别名：一个字符串参数，返回小写字符串，参数为 NULL 时返回 NULL，函数名大小写不敏感。抓包写法是 `LCASE(DATA_TYPE)`，并与小写字面量比较。不借这次扩展其他字符串函数。该语句的条件是 `EXTRA LIKE '%on update CURRENT_TIMESTAMP%'`，当前 `EXTRA` 为空串，规划成功后该调用应为 0 行。9.7.0 的同一调用不含 `LCASE`，已经未抛错并返回 0 行。`PARAMETERS` 语句里的 `LCASE` 在表缺失时没有执行到；本条支持 `LCASE`，但不因此把 `PARAMETERS` 纳入 M7。
+
+`getBestRowIdentifier(orders)` 的 0 行不改服务端。8.4.0 的 `SHOW COLUMNS` 已返回 3 行，0 行是驱动过滤后的结果。9.7.0 查询 `COLUMN_KEY = 'PRI'`，而 `orders` 是 `DUPLICATE KEY (id)`，排序列的 `COLUMN_KEY` 为 `MUL`，服务端 0 行符合该条件。不要把 `DUPLICATE KEY` 改成 `PRI`。
+
+整数列 JDBC `DECIMAL_DIGITS` 为 null、直连 `NUMERIC_SCALE` 为 0，不改服务端。整数的 `NUMERIC_SCALE` 保持 0。这个差别来自驱动对整数小数位数的呈现，不是服务端把小数位数写错。
+
+用户库 `getTables` 且 `tableNamePattern=col%` 返回 0 行，因为库里只有 `orders`，不改。`getTableTypes` 和 `getTypeInfo` 没有服务端 SQL。`getSchemas` 的 0 行仍是驱动自身行为。本条不把 Connector/J、Go 驱动或图形客户端写成已经验收通过，也不实现或裁定 `ALTER TABLE ADD/DROP COLUMN`。决策记录：`docs/design/decisions/2026-12-13-m7-jdbc-metadata-coverage.md`。
 
 label 预占失败时沿用元数据 §3.6.3 的 `AlreadyExists(Label { db, label, existing_txn, existing_state })`（`retryable=false`），协议层按 MVP §6.6 映射：
 

@@ -3,8 +3,13 @@
 #![deny(missing_docs)]
 
 mod catalog;
+mod information_schema;
 mod nlj_spill;
 pub use catalog::table_schema;
+pub use information_schema::{
+    SCHEMA_NAME as INFORMATION_SCHEMA_NAME, VirtualViewColumn, canonical_view_name,
+    matches_schema_name, show_table_names, virtual_view_columns,
+};
 mod files;
 mod float_cmp;
 mod identifiers;
@@ -15,8 +20,10 @@ mod scan_exec;
 mod variables;
 
 pub use metadata_cache::{CountingMetadataCache, MetadataCacheMetrics};
+pub use prepared::{PreparedParam, PreparedPlan};
 pub use variables::SystemVariables;
 mod mysql_functions;
+mod prepared;
 mod result_types;
 
 use std::sync::Arc;
@@ -348,7 +355,7 @@ impl DataFusionExecutor {
         variables: SystemVariables,
     ) -> Result<SessionContext> {
         identifiers::check_read_only(query)?;
-        let references = identifiers::resolve_tables(query)?;
+        let references = identifiers::resolve_tables(query, database)?;
 
         let mut config = SessionConfig::new()
             .with_create_default_catalog_and_schema(false)
@@ -361,6 +368,7 @@ impl DataFusionExecutor {
         mysql_functions::register(&session, database, variables.session_id);
         session.register_variable(VarType::System, Arc::new(variables));
         mysql_functions::rewrite_intervals(query)?;
+        mysql_functions::rewrite_collate(query)?;
         self.bind_storage_root(&source)?;
         // Boxed: binding may plan views, which keeps the caller's future small.
         let (mut schemas, snapshots) = Box::pin(catalog::bind_tables(

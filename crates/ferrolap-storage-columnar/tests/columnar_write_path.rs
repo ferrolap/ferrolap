@@ -73,11 +73,16 @@ fn wide_table(id: u64, scheme: BucketScheme) -> TableMeta {
 }
 
 fn schema_of(table: &TableMeta) -> SchemaRef {
+    use std::collections::HashMap;
     Arc::new(Schema::new(
         table
             .columns
             .iter()
-            .map(|c| Field::new(c.name.clone(), c.arrow_type(), c.nullable))
+            .map(|c| {
+                Field::new(c.name.clone(), c.arrow_type(), c.nullable).with_metadata(HashMap::from(
+                    [(PARQUET_FIELD_ID_META_KEY.to_owned(), c.id.0.to_string())],
+                ))
+            })
             .collect::<Vec<_>>(),
     ))
 }

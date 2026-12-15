@@ -13,6 +13,7 @@
 mod errors;
 pub mod resultset;
 mod serve;
+mod stmt_execute_fixup;
 
 #[cfg(test)]
 mod metrics_tests;

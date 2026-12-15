@@ -478,7 +478,7 @@ async fn 登录后未支持的命令返回_1047_且连接仍可用() {
     assert_eq!(answer[0], 0x00);
 
     for (name, command) in [
-        ("COM_STMT_PREPARE", &b"\x16SELECT 1"[..]),
+        // COM_STMT_PREPARE 已接线，见「驱动预处理可准备并执行」。
         // 用户名 NUL、认证应答长度 0、空库名 NUL、两字节 collation 45、插件名 NUL。
         (
             "COM_CHANGE_USER",
@@ -508,19 +508,109 @@ async fn 登录后未支持的命令返回_1047_且连接仍可用() {
 }
 
 #[tokio::test]
-async fn 驱动预处理返回_1047() {
+async fn 驱动预处理可准备并执行() {
     let engine = Arc::new(Engine::open());
     let server = start(&engine).await;
     let mut conn = mysql_async::Conn::new(opts(&server, "root", ""))
         .await
         .unwrap();
-    match conn.prep("SELECT 1").await.unwrap_err() {
-        mysql_async::Error::Server(err) => {
-            assert_eq!(err.code, 1047);
-            assert_eq!(err.state, "08S01");
-        }
-        other => panic!("预期收到服务端错误，实际收到 {other:?}"),
-    }
+    let stmt = conn.prep("SELECT 1 AS one").await.unwrap();
+    assert_eq!(stmt.columns().len(), 1);
+    assert_eq!(stmt.columns()[0].name_str(), "one");
+    assert_eq!(
+        stmt.columns()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_LONGLONG
+    );
+    assert_eq!(stmt.num_params(), 0);
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, ()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<i64, _>(0).unwrap(), 1);
+
+    let stmt = conn.prep("SELECT ? AS v").await.unwrap();
+    assert_eq!(stmt.columns().len(), 1);
+    assert_eq!(stmt.columns()[0].name_str(), "v");
+    assert_eq!(stmt.num_params(), 1);
+    assert_eq!(stmt.params().len(), 1);
+    // 参数列仍是 VAR_STRING 占位。
+    assert_eq!(
+        stmt.params()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING
+    );
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (7i64,)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<i64, _>(0).unwrap(), 7);
+
+    // 连接在预处理之后仍可用。
+    let ping: Vec<mysql_async::Row> = conn.query("SELECT 2").await.unwrap();
+    assert_eq!(ping[0].get::<i64, _>(0).unwrap(), 2);
+
+    let _ = conn.close(stmt).await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn 预处理结果列与执行结果列一致() {
+    let engine = Arc::new(Engine::open());
+    engine.execute_sql("CREATE DATABASE Shop").await.unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE Shop.t (k INT, v VARCHAR(8)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute_sql("INSERT INTO Shop.t VALUES (1, 'a'), (2, 'b')")
+        .await
+        .unwrap();
+
+    let server = start(&engine).await;
+    let mut conn =
+        mysql_async::Conn::new(opts(&server, "root", "").db_name(Some("Shop".to_owned())))
+            .await
+            .unwrap();
+
+    // 无参数 SELECT：PREPARE 应带回结果列定义。
+    let stmt = conn.prep("SELECT k, v FROM t ORDER BY k").await.unwrap();
+    assert_eq!(stmt.num_params(), 0);
+    assert_eq!(stmt.columns().len(), 2);
+    assert_eq!(stmt.columns()[0].name_str(), "k");
+    assert_eq!(
+        stmt.columns()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_LONG
+    );
+    assert_eq!(stmt.columns()[1].name_str(), "v");
+    assert_eq!(
+        stmt.columns()[1].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING
+    );
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, ()).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<i32, _>(0).unwrap(), 1);
+    assert_eq!(rows[0].get::<String, _>(1).unwrap(), "a");
+    assert_eq!(rows[1].get::<i32, _>(0).unwrap(), 2);
+    assert_eq!(rows[1].get::<String, _>(1).unwrap(), "b");
+
+    // 有参数 SELECT：结果列仍在 PREPARE 响应中；参数列保持 VAR_STRING 占位。
+    let stmt = conn
+        .prep("SELECT v FROM t WHERE k = ? ORDER BY k")
+        .await
+        .unwrap();
+    assert_eq!(stmt.num_params(), 1);
+    assert_eq!(stmt.params().len(), 1);
+    assert_eq!(
+        stmt.params()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING
+    );
+    assert_eq!(stmt.columns().len(), 1);
+    assert_eq!(stmt.columns()[0].name_str(), "v");
+    assert_eq!(
+        stmt.columns()[0].column_type(),
+        mysql_async::consts::ColumnType::MYSQL_TYPE_VAR_STRING
+    );
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (2i64,)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<String, _>(0).unwrap(), "b");
+
     server.shutdown().await.unwrap();
 }
 
@@ -628,5 +718,373 @@ async fn 握手选库成功且未知库回包后断开() {
         .expect("握手选库失败后应关闭连接")
         .unwrap();
     assert_eq!(bytes_read, 0);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn 预处理参数类型按裁定绑定() {
+    let engine = Arc::new(Engine::open());
+    engine.execute_sql("CREATE DATABASE typedb").await.unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE typedb.typed (
+                id INT,
+                b BOOLEAN,
+                i BIGINT,
+                f DOUBLE,
+                d DECIMAL(10,2),
+                dt DATE,
+                ts DATETIME,
+                s VARCHAR(64),
+                vb VARBINARY,
+                j JSON
+            ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute_sql(
+            "INSERT INTO typedb.typed VALUES (
+                1, true, 42, 3.5, 12.34, '2024-01-15', '2024-01-15 12:30:45',
+                'hello', X'00FF', '{\"a\":1}'
+            )",
+        )
+        .await
+        .unwrap();
+
+    let server = start(&engine).await;
+    let mut conn =
+        mysql_async::Conn::new(opts(&server, "root", "").db_name(Some("typedb".to_owned())))
+            .await
+            .unwrap();
+
+    // 布尔：TINY 1/0 与 BOOLEAN 列比较成功。
+    let stmt = conn.prep("SELECT id FROM typed WHERE b = ?").await.unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (true,)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<i32, _>(0).unwrap(), 1);
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (false,)).await.unwrap();
+    assert!(rows.is_empty());
+
+    // SELECT ? 的 TINY/整数保持 Int64，不当成布尔。
+    let stmt = conn.prep("SELECT ? AS v").await.unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (1i8,)).await.unwrap();
+    assert_eq!(rows[0].get::<i64, _>(0).unwrap(), 1);
+
+    // 原生 DOUBLE。
+    let stmt = conn.prep("SELECT id FROM typed WHERE f = ?").await.unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (3.5f64,)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<i32, _>(0).unwrap(), 1);
+
+    // DECIMAL：字符串路径继续成功。
+    let stmt = conn.prep("SELECT id FROM typed WHERE d = ?").await.unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, ("12.34",)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+
+    // Go 风格：日期 / 日期时间以字符串发出。
+    let stmt = conn
+        .prep("SELECT id FROM typed WHERE dt = ?")
+        .await
+        .unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, ("2024-01-15",)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let stmt = conn
+        .prep("SELECT id FROM typed WHERE ts = ?")
+        .await
+        .unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, ("2024-01-15 12:30:45",)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+
+    // 非 UTF-8 二进制与 VARBINARY 比较。
+    let stmt = conn
+        .prep("SELECT id FROM typed WHERE vb = ?")
+        .await
+        .unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (vec![0u8, 0xff],)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    // 结果解码：VARBINARY 原样返回。
+    let stmt = conn
+        .prep("SELECT vb FROM typed WHERE id = ?")
+        .await
+        .unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (1i64,)).await.unwrap();
+    assert_eq!(rows[0].get::<Vec<u8>, _>(0).unwrap(), vec![0u8, 0xff]);
+
+    // JSON 参数绑定（UTF-8 文本）与 JSON 二进制结果解码。
+    let stmt = conn.prep("SELECT id FROM typed WHERE j = ?").await.unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (r#"{"a":1}"#,)).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let stmt = conn.prep("SELECT j FROM typed WHERE id = ?").await.unwrap();
+    let rows: Vec<mysql_async::Row> = conn.exec(&stmt, (1i64,)).await.unwrap();
+    let json = rows[0].get::<String, _>(0).unwrap();
+    assert!(json.contains("\"a\""), "{json}");
+
+    // 连接在上述预处理后仍可用。
+    let ping: Vec<mysql_async::Row> = conn.query("SELECT 1").await.unwrap();
+    assert_eq!(ping[0].get::<i64, _>(0).unwrap(), 1);
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn 预处理原生日期时间与省略类型表的空参数() {
+    let engine = Arc::new(Engine::open());
+    engine.execute_sql("CREATE DATABASE typedb2").await.unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE typedb2.typed (
+                id INT,
+                dt DATE,
+                ts DATETIME
+            ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute_sql(
+            "INSERT INTO typedb2.typed VALUES (1, '2024-01-15', '2024-01-15 12:30:45.123456')",
+        )
+        .await
+        .unwrap();
+
+    let server = start(&engine).await;
+
+    // 先在新连接上重放 Connector/J 8.4.0 抓包，语句 id 为 1。
+    {
+        let (mut stream, answer) = login_via_auth_switch(&server, "root", &[]).await;
+        assert_eq!(answer[0], 0x00);
+        write_packet(&mut stream, 0, b"\x02typedb2").await;
+        assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+
+        write_packet(&mut stream, 0, b"\x16SELECT id FROM typed WHERE id = ?").await;
+        let (_seq, prepare_ok) = read_packet(&mut stream).await;
+        assert_eq!(prepare_ok[0], 0x00);
+        let stmt_id = u32::from_le_bytes(prepare_ok[1..5].try_into().unwrap());
+        assert_eq!(stmt_id, 1);
+        let num_columns = u16::from_le_bytes(prepare_ok[5..7].try_into().unwrap());
+        let _ = read_packet(&mut stream).await;
+        assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+        for _ in 0..num_columns {
+            let _ = read_packet(&mut stream).await;
+        }
+        assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+        // 抓包原文 170100000000010000000100
+        write_packet(
+            &mut stream,
+            0,
+            &[
+                0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+            ],
+        )
+        .await;
+        let (_seq, col_count) = read_packet(&mut stream).await;
+        assert_ne!(
+            col_count[0], 0xff,
+            "省略类型表的全 NULL EXECUTE 不应再 panic/报错: {:?}",
+            col_count
+        );
+        let _ = read_packet(&mut stream).await;
+        assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+        assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+        write_packet(&mut stream, 0, &[0x0e]).await;
+        assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+    }
+
+    // 再测原生 DATE / TIMESTAMP。
+    let (mut stream, answer) = login_via_auth_switch(&server, "root", &[]).await;
+    assert_eq!(answer[0], 0x00);
+    write_packet(&mut stream, 0, b"\x02typedb2").await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+
+    write_packet(&mut stream, 0, b"\x16SELECT id FROM typed WHERE dt = ?").await;
+    let (_seq, prepare_ok) = read_packet(&mut stream).await;
+    assert_eq!(prepare_ok[0], 0x00, "PREPARE 应成功");
+    let stmt_id = u32::from_le_bytes(prepare_ok[1..5].try_into().unwrap());
+    let num_columns = u16::from_le_bytes(prepare_ok[5..7].try_into().unwrap());
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    for _ in 0..num_columns {
+        let _ = read_packet(&mut stream).await;
+    }
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    let mut execute = Vec::new();
+    execute.push(0x17);
+    execute.extend_from_slice(&stmt_id.to_le_bytes());
+    execute.push(0x00);
+    execute.extend_from_slice(&1u32.to_le_bytes());
+    execute.push(0x00);
+    execute.push(0x01);
+    execute.push(0x0a);
+    execute.push(0x00);
+    execute.push(4);
+    execute.extend_from_slice(&2024u16.to_le_bytes());
+    execute.push(1);
+    execute.push(15);
+    write_packet(&mut stream, 0, &execute).await;
+    let (_seq, col_count) = read_packet(&mut stream).await;
+    assert_ne!(col_count[0], 0xff, "DATE 参数不应报错: {:?}", col_count);
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    let (_seq, row) = read_packet(&mut stream).await;
+    assert_ne!(row[0], 0xfe, "应有一行");
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    let mut close = vec![0x19];
+    close.extend_from_slice(&stmt_id.to_le_bytes());
+    write_packet(&mut stream, 0, &close).await;
+
+    write_packet(&mut stream, 0, b"\x16SELECT id FROM typed WHERE ts = ?").await;
+    let (_seq, prepare_ok) = read_packet(&mut stream).await;
+    assert_eq!(prepare_ok[0], 0x00);
+    let stmt_id = u32::from_le_bytes(prepare_ok[1..5].try_into().unwrap());
+    let num_columns = u16::from_le_bytes(prepare_ok[5..7].try_into().unwrap());
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    for _ in 0..num_columns {
+        let _ = read_packet(&mut stream).await;
+    }
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    let mut execute = Vec::new();
+    execute.push(0x17);
+    execute.extend_from_slice(&stmt_id.to_le_bytes());
+    execute.push(0x00);
+    execute.extend_from_slice(&1u32.to_le_bytes());
+    execute.push(0x00);
+    execute.push(0x01);
+    execute.push(0x07);
+    execute.push(0x00);
+    execute.push(11);
+    execute.extend_from_slice(&2024u16.to_le_bytes());
+    execute.extend_from_slice(&[1, 15, 12, 30, 45]);
+    execute.extend_from_slice(&123_456u32.to_le_bytes());
+    write_packet(&mut stream, 0, &execute).await;
+    let (_seq, col_count) = read_packet(&mut stream).await;
+    assert_ne!(
+        col_count[0], 0xff,
+        "TIMESTAMP 参数不应报错: {:?}",
+        col_count
+    );
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    let (_seq, row) = read_packet(&mut stream).await;
+    assert_ne!(row[0], 0xfe);
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    write_packet(&mut stream, 0, &[0x0e]).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn 预处理先绑定类型后省略类型表仍按原类型解码() {
+    let engine = Arc::new(Engine::open());
+    engine.execute_sql("CREATE DATABASE typedb3").await.unwrap();
+    engine
+        .execute_sql(
+            "CREATE TABLE typedb3.typed (id INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1",
+        )
+        .await
+        .unwrap();
+    engine
+        .execute_sql("INSERT INTO typedb3.typed VALUES (1), (7)")
+        .await
+        .unwrap();
+
+    let server = start(&engine).await;
+    let (mut stream, answer) = login_via_auth_switch(&server, "root", &[]).await;
+    assert_eq!(answer[0], 0x00);
+    write_packet(&mut stream, 0, b"\x02typedb3").await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
+
+    write_packet(&mut stream, 0, b"\x16SELECT id FROM typed WHERE id = ?").await;
+    let (_seq, prepare_ok) = read_packet(&mut stream).await;
+    assert_eq!(prepare_ok[0], 0x00);
+    let stmt_id = u32::from_le_bytes(prepare_ok[1..5].try_into().unwrap());
+    let num_columns = u16::from_le_bytes(prepare_ok[5..7].try_into().unwrap());
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    for _ in 0..num_columns {
+        let _ = read_packet(&mut stream).await;
+    }
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    // 1) 客户端绑定 LONGLONG，值 7。
+    let mut execute = Vec::new();
+    execute.push(0x17);
+    execute.extend_from_slice(&stmt_id.to_le_bytes());
+    execute.push(0x00);
+    execute.extend_from_slice(&1u32.to_le_bytes());
+    execute.push(0x00);
+    execute.push(0x01);
+    execute.push(0x08);
+    execute.push(0x00);
+    execute.extend_from_slice(&7i64.to_le_bytes());
+    write_packet(&mut stream, 0, &execute).await;
+    let (_seq, col_count) = read_packet(&mut stream).await;
+    assert_ne!(col_count[0], 0xff, "首次绑定应成功: {:?}", col_count);
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    let (_seq, row) = read_packet(&mut stream).await;
+    assert_ne!(row[0], 0xfe, "应匹配 id=7");
+    // 二进制行：0x00 + null bitmap + INT(4)。
+    assert!(row.len() >= 6, "row={row:?}");
+    assert_eq!(i32::from_le_bytes(row[2..6].try_into().unwrap()), 7);
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    // 2) 全 NULL 且省略类型表：保持原包；id = NULL 空行。
+    let mut all_null = Vec::new();
+    all_null.push(0x17);
+    all_null.extend_from_slice(&stmt_id.to_le_bytes());
+    all_null.push(0x00);
+    all_null.extend_from_slice(&1u32.to_le_bytes());
+    all_null.push(0x01);
+    all_null.push(0x00);
+    write_packet(&mut stream, 0, &all_null).await;
+    let (_seq, col_count) = read_packet(&mut stream).await;
+    assert_ne!(
+        col_count[0], 0xff,
+        "全 NULL 省略类型表应成功: {:?}",
+        col_count
+    );
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    // 3) 再省略类型表并绑定非 NULL 值 1：应按先前 LONGLONG 解码，返回 id=1。
+    let mut again = Vec::new();
+    again.push(0x17);
+    again.extend_from_slice(&stmt_id.to_le_bytes());
+    again.push(0x00);
+    again.extend_from_slice(&1u32.to_le_bytes());
+    again.push(0x00);
+    again.push(0x00);
+    again.extend_from_slice(&1i64.to_le_bytes());
+    write_packet(&mut stream, 0, &again).await;
+    let (_seq, col_count) = read_packet(&mut stream).await;
+    assert_ne!(
+        col_count[0], 0xff,
+        "省略类型表的非 NULL 应成功: {:?}",
+        col_count
+    );
+    let _ = read_packet(&mut stream).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+    let (_seq, row) = read_packet(&mut stream).await;
+    assert_ne!(row[0], 0xfe, "应返回匹配行，row={row:?}");
+    assert!(row.len() >= 6, "row={row:?}");
+    assert_eq!(
+        i32::from_le_bytes(row[2..6].try_into().unwrap()),
+        1,
+        "第三步应按先前类型解出参数 1，row={row:?}"
+    );
+    assert_eq!(read_packet(&mut stream).await.1[0], 0xfe);
+
+    write_packet(&mut stream, 0, &[0x0e]).await;
+    assert_eq!(read_packet(&mut stream).await.1[0], 0x00);
     server.shutdown().await.unwrap();
 }

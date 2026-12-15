@@ -116,6 +116,13 @@ pub struct PreparedInfo {
     pub id: StmtId,
     /// Number of parameter slots in the statement.
     pub param_count: u16,
+    /// Arrow schema of the statement's result columns.
+    ///
+    /// Empty when the statement has no result set. For SELECT, this is taken
+    /// from the bound logical plan so PREPARE column metadata can match the
+    /// EXECUTE result schema (column count and types for non-placeholder
+    /// expressions).
+    pub columns: SchemaRef,
 }
 
 /// Scalar value bound to a prepared statement parameter.
@@ -129,6 +136,14 @@ pub enum ScalarParam {
     Int64(i64),
     /// UTF-8 text.
     Utf8(String),
+    /// IEEE-754 binary64 float (FLOAT 按原值扩展而来).
+    Float64(f64),
+    /// Calendar date as Arrow `Date32` days since 1970-01-01.
+    Date(i32),
+    /// Timestamp as microseconds since 1970-01-01 00:00:00 (no time zone).
+    Datetime(i64),
+    /// Raw binary bytes (including non-UTF-8).
+    Binary(Vec<u8>),
 }
 
 /// Result of executing a statement.
@@ -362,6 +377,13 @@ pub trait QueryBackend: Send + Sync + 'static {
         id: StmtId,
         params: Vec<ScalarParam>,
     ) -> Result<QueryOutput>;
+    /// Drop one prepared statement from the session cache.
+    ///
+    /// Default keeps the cache entry until the session closes. Protocol
+    /// frontends call this from `COM_STMT_CLOSE`.
+    async fn close_prepared(&self, _session: &SessionHandle, _id: StmtId) -> Result<()> {
+        Ok(())
+    }
     /// Close the session and release its resources.
     async fn close_session(&self, session: SessionHandle);
 }

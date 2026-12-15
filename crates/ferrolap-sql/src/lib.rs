@@ -12,12 +12,12 @@ use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 
 pub use ddl::table_name;
-pub use ferrolap_catalog::{Ddl, TableDefinition, TableName};
+pub use ferrolap_catalog::{AddColumnDefinition, ColumnPosition, Ddl, TableDefinition, TableName};
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result, StmtKind};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
 use sqlparser::ast::{
-    DateTimeField, Expr, Ident as SqlIdent, KillType, ShowStatementFilter, Statement,
+    DateTimeField, Expr, Ident as SqlIdent, KillType, ObjectName, ShowStatementFilter, Statement,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::keywords::Keyword;
@@ -147,6 +147,7 @@ impl IdentifierPolicy for PgPolicy {
 pub struct FerrolapDialect {
     // sqlparser's hook can return only its own AST and error types.
     ddl: RefCell<Option<(usize, Result<Ddl>)>>,
+    show_table_status: RefCell<Option<(usize, ShowTableStatus)>>,
     parsing_ddl: Cell<bool>,
     tokenizing_show_like_pattern: Cell<bool>,
 }
@@ -164,6 +165,10 @@ impl Dialect for FerrolapDialect {
         &self,
         parser: &mut Parser<'_>,
     ) -> Option<std::result::Result<Statement, ParserError>> {
+        let start = parser.get_current_index();
+        if parser.parse_keywords(&[Keyword::SHOW, Keyword::TABLE, Keyword::STATUS]) {
+            return Some(parse_show_table_status(self, parser, start));
+        }
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::VARIABLES]) {
             return Some(parse_show_variables(parser, false, false));
         }
@@ -173,7 +178,6 @@ impl Dialect for FerrolapDialect {
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::GLOBAL, Keyword::VARIABLES]) {
             return Some(parse_show_variables(parser, false, true));
         }
-        let start = parser.get_current_index();
         // Reuse MySQL column and constraint parsing inside the intercepted DDL.
         let was_parsing_ddl = self.parsing_ddl.replace(true);
         let parsed = ddl::parse(parser);
@@ -242,6 +246,12 @@ impl Dialect for FerrolapDialect {
         true
     }
 
+    fn supports_limit_comma(&self) -> bool {
+        // LIMIT <offset>, <count>. Design: query-engine.md — non-DDL
+        // statements follow the MySQL dialect rules.
+        true
+    }
+
     fn is_delimited_identifier_start(&self, ch: char) -> bool {
         MySqlDialect {}.is_delimited_identifier_start(ch)
     }
@@ -269,6 +279,33 @@ fn parse_show_variables(
         filter,
         global,
         session,
+    })
+}
+
+fn parse_show_table_status(
+    dialect: &FerrolapDialect,
+    parser: &mut Parser<'_>,
+    start: usize,
+) -> std::result::Result<Statement, ParserError> {
+    let database = if parser
+        .parse_one_of_keywords(&[Keyword::FROM, Keyword::IN])
+        .is_some()
+    {
+        Some(parser.parse_object_name(false)?)
+    } else {
+        None
+    };
+    let like = if parser.parse_keyword(Keyword::LIKE) {
+        Some(parser.parse_literal_string()?)
+    } else {
+        None
+    };
+    dialect
+        .show_table_status
+        .replace(Some((start, ShowTableStatus { database, like })));
+    // Placeholder only; parse_statements replaces it with ParsedStatement::ShowTableStatus.
+    Ok(Statement::ShowVariable {
+        variable: vec![SqlIdent::new("TABLE"), SqlIdent::new("STATUS")],
     })
 }
 
@@ -330,11 +367,25 @@ fn tokenize_sql(
     }
 }
 
+/// Parsed `SHOW TABLE STATUS` (session builds the MySQL column shape).
+///
+/// sqlparser 0.62 folds this into `ShowVariable` and drops the `LIKE` string,
+/// so the dialect captures FROM/IN and LIKE here instead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShowTableStatus {
+    /// Optional database from `FROM` / `IN`. Absent means the session database.
+    pub database: Option<ObjectName>,
+    /// Optional `LIKE` pattern over table names.
+    pub like: Option<String>,
+}
+
 /// A Ferrolap DDL statement or a statement handled by the shared SQL parser.
 #[derive(Debug, PartialEq)]
 pub enum ParsedStatement {
     /// Validated catalog and storage operation.
     Ddl(Ddl),
+    /// `SHOW TABLE STATUS [FROM|IN db] [LIKE 'pattern']`.
+    ShowTableStatus(ShowTableStatus),
     /// A statement using sqlparser's standard AST.
     Sql(Box<Statement>),
 }
@@ -353,14 +404,15 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
         }
         let start = parser.get_current_index();
         let ast = parser.parse_statement();
-        let statement = match dialect.ddl.take() {
-            Some((at, ddl)) if at == start => ParsedStatement::Ddl(ddl?),
-            Some((_, Err(error))) => return Err(error),
-            Some((_, Ok(_))) => {
+        let statement = match (dialect.ddl.take(), dialect.show_table_status.take()) {
+            (Some((at, ddl)), _) if at == start => ParsedStatement::Ddl(ddl?),
+            (Some((_, Err(error))), _) => return Err(error),
+            (Some((_, Ok(_))), _) => {
                 return Err(Error::unsupported(
                     "nested Ferrolap DDL is unsupported in M2",
                 ));
             }
+            (_, Some((at, show))) if at == start => ParsedStatement::ShowTableStatus(show),
             _ => {
                 let ast = ast.map_err(|error| Error::parse(error.to_string()))?;
                 ddl::validate_sql(&ast)?;
@@ -390,6 +442,7 @@ pub fn statement_kind(sql: &str) -> StmtKind {
     };
     match statement {
         ParsedStatement::Ddl(_) => StmtKind::Ddl,
+        ParsedStatement::ShowTableStatus(_) => StmtKind::Other,
         ParsedStatement::Sql(ast) => match ast.as_ref() {
             Statement::Insert(_) => StmtKind::Insert,
             Statement::Query(_) | Statement::Explain { .. } => StmtKind::Select,
@@ -584,6 +637,40 @@ pub fn is_duplicate_column(keys: KeysType, orientation: Orientation) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_table_status_keeps_from_and_like() {
+        let statements =
+            parse_statements(r#"SHOW TABLE STATUS FROM `m7_gui_smoke` LIKE 'orders'"#).unwrap();
+        assert_eq!(statements.len(), 1);
+        let ParsedStatement::ShowTableStatus(show) = &statements[0] else {
+            panic!("expected ShowTableStatus, got {:?}", statements[0]);
+        };
+        let db = show.database.as_ref().expect("FROM database");
+        assert_eq!(db.0.len(), 1);
+        assert_eq!(db.0[0].as_ident().unwrap().value, "m7_gui_smoke");
+        assert_eq!(show.like.as_deref(), Some("orders"));
+
+        let bare = parse_statements("SHOW TABLE STATUS").unwrap();
+        let ParsedStatement::ShowTableStatus(show) = &bare[0] else {
+            panic!("expected ShowTableStatus");
+        };
+        assert!(show.database.is_none());
+        assert!(show.like.is_none());
+
+        let from_only = parse_statements("SHOW TABLE STATUS IN app").unwrap();
+        let ParsedStatement::ShowTableStatus(show) = &from_only[0] else {
+            panic!("expected ShowTableStatus");
+        };
+        assert_eq!(
+            show.database.as_ref().unwrap().0[0]
+                .as_ident()
+                .unwrap()
+                .value,
+            "app"
+        );
+        assert!(show.like.is_none());
+    }
 
     #[test]
     fn show_like_escapes_are_scoped_to_the_pattern_token() {
@@ -800,5 +887,28 @@ mod tests {
             statement_kind("SELECT 1; INSERT INTO t VALUES (1)"),
             StmtKind::Insert
         );
+    }
+
+    #[test]
+    fn parses_mysql_limit_offset_comma() {
+        let statements = parse_statements("SELECT 1 LIMIT 0, 200").unwrap();
+        assert_eq!(statements.len(), 1);
+        let ParsedStatement::Sql(statement) = &statements[0] else {
+            panic!("expected SQL statement");
+        };
+        let Statement::Query(query) = statement.as_ref() else {
+            panic!("expected Query");
+        };
+        assert!(
+            matches!(
+                query.limit_clause,
+                Some(sqlparser::ast::LimitClause::OffsetCommaLimit { .. })
+            ),
+            "expected LIMIT <offset>, <count>, got {:?}",
+            query.limit_clause
+        );
+        // Existing LIMIT forms still parse.
+        parse_statements("SELECT 1 LIMIT 200").unwrap();
+        parse_statements("SELECT 1 LIMIT 200 OFFSET 0").unwrap();
     }
 }

@@ -1,0 +1,132 @@
+driver=mysql-connector-j-9.7.0 class=com.mysql.cj.jdbc.Driver version=9.7
+url=jdbc:mysql://127.0.0.1:41397/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000
+useServerPrepStmts: 连接串未设置；驱动报告的默认值=false
+sslMode=DISABLED（显式）
+NOTE: 本程序是 Connector/J DatabaseMetaData 更多方法探测，不是 DBeaver；不把 DBeaver 记为通过。
+NOTE: 成功仅表示未抛 SQLException，未另做语义断言。
+NOTE: getSchemas 本片未重跑，引用上一片 coverage 记录（0 行按驱动自身行为）。
+NOTE: DECIMAL_DIGITS 与 NUMERIC_SCALE 差异保持上一片记录，本片不改比对结论。
+connect_ok
+connection_class=com.mysql.cj.jdbc.ConnectionImpl
+effective_useServerPrepStmts=false
+setup_ok CREATE DATABASE IF NOT EXISTS m7_jdbc_metadata
+setup_ok DROP TABLE IF EXISTS m7_jdbc_metadata.orders
+setup_ok CREATE TABLE m7_jdbc_metadata.orders (id INT NOT NULL COMMENT 'pk', label VARCHAR(20), amount DECIMAL(10,2)) DUPLICATE KEY (id)
+setup_ok INSERT INTO m7_jdbc_metadata.orders VALUES (1, 'a', 1.50), (2, 'b', 2.25)
+setup_ok USE m7_jdbc_metadata
+DatabaseMetaData_class=com.mysql.cj.jdbc.DatabaseMetaDataInformationSchema
+marker BEFORE:getTables_user_col_percent
+---- getTables_user_col_percent catalog=m7_jdbc_metadata schemaPattern=null tableNamePattern=col% types=TABLE,VIEW,SYSTEM TABLE
+columns=[TABLE_CAT, TABLE_SCHEM, TABLE_NAME, TABLE_TYPE, REMARKS, TYPE_CAT, TYPE_SCHEM, TYPE_NAME, SELF_REFERENCING_COL_NAME, REF_GENERATION]
+columnTypes=[VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12), VARCHAR(12)]
+rowCount=0
+marker AFTER:getTables_user_col_percent
+marker BEFORE:getExportedKeys_user
+---- getExportedKeys_user catalog=m7_jdbc_metadata schema=null table=orders
+ERROR 1146/42S02 table 'information_schema.KEY_COLUMN_USAGE' not found
+marker AFTER:getExportedKeys_user
+marker BEFORE:getCrossReference_user
+---- getCrossReference_user parentCatalog=m7_jdbc_metadata parentSchema=null parentTable=orders foreignCatalog=m7_jdbc_metadata foreignSchema=null foreignTable=orders
+ERROR 1146/42S02 table 'information_schema.KEY_COLUMN_USAGE' not found
+marker AFTER:getCrossReference_user
+marker BEFORE:getTableTypes
+---- getTableTypes()
+columns=[TABLE_TYPE]
+columnTypes=[VARCHAR(12)]
+rowCount=5
+row[0]=[LOCAL TEMPORARY]
+row[1]=[SYSTEM TABLE]
+row[2]=[SYSTEM VIEW]
+row[3]=[TABLE]
+row[4]=[VIEW]
+marker AFTER:getTableTypes
+marker BEFORE:getTypeInfo
+---- getTypeInfo()
+columns=[TYPE_NAME, DATA_TYPE, PRECISION, LITERAL_PREFIX, LITERAL_SUFFIX, CREATE_PARAMS, NULLABLE, CASE_SENSITIVE, SEARCHABLE, UNSIGNED_ATTRIBUTE, FIXED_PREC_SCALE, AUTO_INCREMENT, LOCAL_TYPE_NAME, MINIMUM_SCALE, MAXIMUM_SCALE, SQL_DATA_TYPE, SQL_DATETIME_SUB, NUM_PREC_RADIX]
+columnTypes=[CHAR(1), INT(4), INT(4), CHAR(1), CHAR(1), CHAR(1), SMALLINT(5), BOOLEAN(16), SMALLINT(5), BOOLEAN(16), BOOLEAN(16), BOOLEAN(16), CHAR(1), SMALLINT(5), SMALLINT(5), INT(4), INT(4), INT(4)]
+rowCount=44
+row[0]=[BIT | -7 | 1 |  |  | [(M)] | 1 | true | 3 | false | false | false | BIT | 0 | 0 | 0 | 0 | 10]
+row[1]=[TINYINT | -6 | 3 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | TINYINT | 0 | 0 | 0 | 0 | 10]
+row[2]=[TINYINT UNSIGNED | -6 | 3 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | TINYINT UNSIGNED | 0 | 0 | 0 | 0 | 10]
+row[3]=[BIGINT | -5 | 19 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | BIGINT | 0 | 0 | 0 | 0 | 10]
+row[4]=[BIGINT UNSIGNED | -5 | 20 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | BIGINT UNSIGNED | 0 | 0 | 0 | 0 | 10]
+row[5]=[LONG VARBINARY | -4 | 16777215 | ' | ' |  | 1 | true | 3 | false | false | false | MEDIUMBLOB | 0 | 0 | 0 | 0 | 10]
+row[6]=[MEDIUMBLOB | -4 | 16777215 | ' | ' |  | 1 | true | 3 | false | false | false | MEDIUMBLOB | 0 | 0 | 0 | 0 | 10]
+row[7]=[LONGBLOB | -4 | 2147483647 | ' | ' |  | 1 | true | 3 | false | false | false | LONGBLOB | 0 | 0 | 0 | 0 | 10]
+row[8]=[BLOB | -4 | 65535 | ' | ' | [(M)] | 1 | true | 3 | false | false | false | BLOB | 0 | 0 | 0 | 0 | 10]
+row[9]=[VECTOR | -4 | 65532 | ' | ' | [(M)] | 1 | true | 3 | false | false | false | VECTOR | 0 | 0 | 0 | 0 | 10]
+row[10]=[VARBINARY | -3 | 65535 | ' | ' | (M) | 1 | true | 3 | false | false | false | VARBINARY | 0 | 0 | 0 | 0 | 10]
+row[11]=[TINYBLOB | -3 | 255 | ' | ' |  | 1 | true | 3 | false | false | false | TINYBLOB | 0 | 0 | 0 | 0 | 10]
+row[12]=[BINARY | -2 | 255 | ' | ' | (M) | 1 | true | 3 | false | false | false | BINARY | 0 | 0 | 0 | 0 | 10]
+row[13]=[LONG VARCHAR | -1 | 16777215 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | MEDIUMTEXT | 0 | 0 | 0 | 0 | 10]
+row[14]=[MEDIUMTEXT | -1 | 16777215 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | MEDIUMTEXT | 0 | 0 | 0 | 0 | 10]
+row[15]=[LONGTEXT | -1 | 2147483647 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | LONGTEXT | 0 | 0 | 0 | 0 | 10]
+row[16]=[TEXT | -1 | 65535 | ' | ' | [(M)] [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | TEXT | 0 | 0 | 0 | 0 | 10]
+row[17]=[CHAR | 1 | 255 | ' | ' | [(M)] [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | CHAR | 0 | 0 | 0 | 0 | 10]
+row[18]=[ENUM | 1 | 65535 | ' | ' | ('value1','value2',...) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | ENUM | 0 | 0 | 0 | 0 | 10]
+row[19]=[SET | 1 | 64 | ' | ' | ('value1','value2',...) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | SET | 0 | 0 | 0 | 0 | 10]
+row[20]=[DECIMAL | 3 | 65 |  |  | [(M[,D])] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DECIMAL | -308 | 308 | 0 | 0 | 10]
+row[21]=[NUMERIC | 3 | 65 |  |  | [(M[,D])] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | false | DECIMAL | -308 | 308 | 0 | 0 | 10]
+row[22]=[INTEGER | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | INT | 0 | 0 | 0 | 0 | 10]
+row[23]=[INT | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | INT | 0 | 0 | 0 | 0 | 10]
+row[24]=[MEDIUMINT | 4 | 7 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | MEDIUMINT | 0 | 0 | 0 | 0 | 10]
+row[25]=[INTEGER UNSIGNED | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | INT UNSIGNED | 0 | 0 | 0 | 0 | 10]
+row[26]=[INT UNSIGNED | 4 | 10 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | INT UNSIGNED | 0 | 0 | 0 | 0 | 10]
+row[27]=[MEDIUMINT UNSIGNED | 4 | 8 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | MEDIUMINT UNSIGNED | 0 | 0 | 0 | 0 | 10]
+row[28]=[SMALLINT | 5 | 5 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | SMALLINT | 0 | 0 | 0 | 0 | 10]
+row[29]=[SMALLINT UNSIGNED | 5 | 5 |  |  | [(M)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | SMALLINT UNSIGNED | 0 | 0 | 0 | 0 | 10]
+row[30]=[FLOAT | 7 | 12 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | FLOAT | -38 | 38 | 0 | 0 | 10]
+row[31]=[DOUBLE | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | DOUBLE | -308 | 308 | 0 | 0 | 10]
+row[32]=[DOUBLE PRECISION | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | DOUBLE | -308 | 308 | 0 | 0 | 10]
+row[33]=[REAL | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | false | false | true | DOUBLE | -308 | 308 | 0 | 0 | 10]
+row[34]=[DOUBLE UNSIGNED | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | DOUBLE UNSIGNED | -308 | 308 | 0 | 0 | 10]
+row[35]=[DOUBLE PRECISION UNSIGNED | 8 | 22 |  |  | [(M,D)] [UNSIGNED] [ZEROFILL] | 1 | true | 3 | true | false | true | DOUBLE UNSIGNED | -308 | 308 | 0 | 0 | 10]
+row[36]=[VARCHAR | 12 | 65535 | ' | ' | (M) [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | VARCHAR | 0 | 0 | 0 | 0 | 10]
+row[37]=[TINYTEXT | 12 | 255 | ' | ' |  [CHARACTER SET charset_name] [COLLATE collation_name] | 1 | true | 3 | false | false | false | TINYTEXT | 0 | 0 | 0 | 0 | 10]
+row[38]=[BOOL | 16 | 3 |  |  |  | 1 | true | 3 | false | false | true | BOOLEAN | 0 | 0 | 0 | 0 | 10]
+row[39]=[DATE | 91 | 10 | ' | ' |  | 1 | true | 3 | false | false | false | DATE | 0 | 0 | 0 | 0 | 10]
+row[40]=[YEAR | 91 | 4 |  |  | [(4)] | 1 | true | 3 | false | false | false | YEAR | 0 | 0 | 0 | 0 | 10]
+row[41]=[TIME | 92 | 16 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | TIME | 0 | 0 | 0 | 0 | 10]
+row[42]=[DATETIME | 93 | 26 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | DATETIME | 0 | 0 | 0 | 0 | 10]
+row[43]=[TIMESTAMP | 93 | 26 | ' | ' | [(fsp)] | 1 | true | 3 | false | false | false | TIMESTAMP | 0 | 0 | 0 | 0 | 10]
+marker AFTER:getTypeInfo
+marker BEFORE:getBestRowIdentifier_user
+---- getBestRowIdentifier_user catalog=m7_jdbc_metadata schema=null table=orders scope=2 nullable=false
+columns=[SCOPE, COLUMN_NAME, DATA_TYPE, TYPE_NAME, COLUMN_SIZE, BUFFER_LENGTH, DECIMAL_DIGITS, PSEUDO_COLUMN]
+columnTypes=[SMALLINT(5), CHAR(1), INT(4), CHAR(1), INT(4), INT(4), SMALLINT(5), SMALLINT(5)]
+rowCount=0
+marker AFTER:getBestRowIdentifier_user
+marker BEFORE:getVersionColumns_user
+---- getVersionColumns_user catalog=m7_jdbc_metadata schema=null table=orders
+columns=[SCOPE, COLUMN_NAME, DATA_TYPE, TYPE_NAME, COLUMN_SIZE, BUFFER_LENGTH, DECIMAL_DIGITS, PSEUDO_COLUMN]
+columnTypes=[SMALLINT(5), CHAR(1), INT(4), CHAR(1), INT(4), INT(4), SMALLINT(5), SMALLINT(5)]
+rowCount=0
+marker AFTER:getVersionColumns_user
+marker BEFORE:getProcedures_user
+---- getProcedures_user catalog=m7_jdbc_metadata schemaPattern=null procedureNamePattern=%
+ERROR 1146/42S02 table 'information_schema.ROUTINES' not found
+marker AFTER:getProcedures_user
+marker BEFORE:getProcedureColumns_user
+---- getProcedureColumns_user catalog=m7_jdbc_metadata schemaPattern=null procedureNamePattern=% columnNamePattern=%
+ERROR 1146/42S02 table 'information_schema.PARAMETERS' not found
+marker AFTER:getProcedureColumns_user
+marker BEFORE:getFunctions_user
+---- getFunctions_user catalog=m7_jdbc_metadata schemaPattern=null functionNamePattern=%
+ERROR 1146/42S02 table 'information_schema.ROUTINES' not found
+marker AFTER:getFunctions_user
+marker BEFORE:getFunctionColumns_user
+---- getFunctionColumns_user catalog=m7_jdbc_metadata schemaPattern=null functionNamePattern=% columnNamePattern=%
+ERROR 1146/42S02 table 'information_schema.PARAMETERS' not found
+marker AFTER:getFunctionColumns_user
+CALL_OK getTables_user_col_percent rows=0
+CALL_ERR getExportedKeys_user rows=0 err=1146/42S02 table 'information_schema.KEY_COLUMN_USAGE' not found
+CALL_ERR getCrossReference_user rows=0 err=1146/42S02 table 'information_schema.KEY_COLUMN_USAGE' not found
+CALL_OK getTableTypes rows=5
+CALL_OK getTypeInfo rows=44
+CALL_OK getBestRowIdentifier_user rows=0
+CALL_OK getVersionColumns_user rows=0
+CALL_ERR getProcedures_user rows=0 err=1146/42S02 table 'information_schema.ROUTINES' not found
+CALL_ERR getProcedureColumns_user rows=0 err=1146/42S02 table 'information_schema.PARAMETERS' not found
+CALL_ERR getFunctions_user rows=0 err=1146/42S02 table 'information_schema.ROUTINES' not found
+CALL_ERR getFunctionColumns_user rows=0 err=1146/42S02 table 'information_schema.PARAMETERS' not found
+SUMMARY ok=5 error=6 total=11 (成功仅表示未抛错，未做语义断言)

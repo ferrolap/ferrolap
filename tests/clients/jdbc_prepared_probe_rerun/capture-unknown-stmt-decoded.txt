@@ -1,0 +1,19 @@
+[  1] conn=1 C->S seq=1 <认证应答字节，不记录>
+[  3] conn=1 C->S COM_INIT_DB
+[  5] conn=1 C->S COM_STMT_EXECUTE stmt_id=9999 flags=0 payload=170f2700000001000000
+[  6] conn=1 S->C ERR errno=1047 sqlstate=08S01 message=Unknown command
+[  7] conn=1 C->S COM_STMT_PREPARE sql=SELECT id FROM t WHERE id = ?
+[  8] conn=1 S->C PREPARE_OK stmt_id=1 column_count=1 param_count=1
+[ 13] conn=1 C->S COM_STMT_CLOSE stmt_id=1
+[ 14] conn=1 C->S COM_STMT_EXECUTE stmt_id=1 flags=0 payload=1701000000000100000001010301000000
+[ 15] conn=1 S->C ERR errno=1047 sqlstate=08S01 message=Unknown command
+[ 16] conn=1 C->S COM_QUERY sql=SELECT 1
+[ 22] conn=1 C->S COM_QUIT
+
+conn=1 COM_INIT_DB x1
+conn=1 COM_QUERY x1
+conn=1 COM_QUIT x1
+conn=1 COM_STMT_CLOSE x1
+conn=1 COM_STMT_EXECUTE x2
+conn=1 COM_STMT_PREPARE x1
+server ERR packets: 2

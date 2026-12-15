@@ -28,10 +28,12 @@ use ferrolap_storage_api::{
 };
 use ferrolap_types::{LogicalType, align_batch_to_schema, field_with_logical_type};
 use futures::TryStreamExt;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
 use sqlparser::ast::{ObjectName, Query, Statement};
 
 use super::float_cmp;
+use super::information_schema;
 use super::pushdown::ScanColumns;
 use super::scan_exec::StorageScanExec;
 use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error};
@@ -50,17 +52,28 @@ pub(super) async fn bind_tables(
 
     let mut tables = BTreeMap::new();
     let mut views = BTreeMap::new();
+    let mut information_schema_tables = BTreeSet::new();
     let mut stack: Vec<(ObjectName, Vec<(String, String)>)> = references
         .into_iter()
         .map(|name| (name, Vec::new()))
         .collect();
     while let Some((name, path)) = stack.pop() {
-        let (db_name, table_name) = resolve_names(name.clone(), database)?;
+        let (mut db_name, mut table_name) = resolve_names(name.clone(), database)?;
+        if information_schema::matches_schema_name(&db_name) {
+            db_name = information_schema::SCHEMA_NAME.to_owned();
+            if let Some(view) = information_schema::canonical_view_name(&table_name) {
+                table_name = view.to_owned();
+            }
+        }
         let key = (db_name.clone(), table_name.clone());
         if path.iter().any(|existing| existing == &key) {
             return Err(view_cycle(&table_name));
         }
         if tables.contains_key(&key) || views.contains_key(&key) {
+            continue;
+        }
+        if db_name == information_schema::SCHEMA_NAME {
+            information_schema_tables.insert(table_name);
             continue;
         }
         let db = source
@@ -146,6 +159,13 @@ pub(super) async fn bind_tables(
     }
 
     register_views(session, &catalog, &mut schemas, views).await?;
+    information_schema::register(
+        &catalog,
+        source.catalog,
+        &information_schema_tables,
+        &mut schemas,
+    )
+    .await?;
     Ok((schemas, snapshots))
 }
 
@@ -261,6 +281,7 @@ async fn register_views(
             let view = &views[&key];
             let mut query = parse_view_query(&view.query)?;
             mysql_functions::rewrite_intervals(&mut query)?;
+            mysql_functions::rewrite_collate(&mut query)?;
             let pending_dep = identifiers::resolve_view_tables(&mut query, &key.0)?
                 .into_iter()
                 .any(|name| {
@@ -323,13 +344,23 @@ fn check_read_model(table: &TableMeta) -> Result<()> {
 }
 
 /// 从目录列生成查询使用的 Arrow 模式。
+///
+/// 每个字段带 `PARQUET_FIELD_ID_META_KEY` = `ColumnId`，供列存扫描的
+/// field-id 适配器在列改名后仍按 id 对齐（O8 / S12）。
 pub fn table_schema(table: &TableMeta) -> SchemaRef {
     Arc::new(Schema::new(
         table
             .columns
             .iter()
             .map(|column| {
-                field_with_logical_type(&column.name, &column.logical_type, column.nullable)
+                let field =
+                    field_with_logical_type(&column.name, &column.logical_type, column.nullable);
+                let mut metadata = field.metadata().clone();
+                metadata.insert(
+                    PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    column.id.0.to_string(),
+                );
+                field.with_metadata(metadata)
             })
             .collect::<Vec<_>>(),
     ))

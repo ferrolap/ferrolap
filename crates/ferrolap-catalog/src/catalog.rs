@@ -8,12 +8,14 @@ use bytes::Bytes;
 use ferrolap_common::{AlreadyExistsTarget, DbId, Error, ErrorKind, Result, TableId};
 
 use crate::{
-    BatchOutcome, CommitExtras, DatabaseMeta, DatabaseState, IdSequence, KeyRange, MetaError,
-    MetaKey, MetaOp, MetaStore, MetaWrite, ReadOptions, StoredView, TableDropMarker, TableMeta,
-    database_key, database_name_key, decode_database_meta, decode_table_meta, drop_table_key,
-    encode_database_meta, encode_table_meta, orphan_table_key, table_head_key, table_key,
-    table_name_key,
+    AddColumnDefinition, BatchOutcome, BucketScheme, ColumnMeta, ColumnPosition, CommitExtras,
+    DatabaseMeta, DatabaseState, IdSequence, KeyRange, MetaError, MetaKey, MetaOp, MetaStore,
+    MetaWrite, ReadOptions, SchemaHistory, StoredView, TableDropMarker, TableMeta, database_key,
+    database_name_key, decode_database_meta, decode_schema_history, decode_table_meta,
+    drop_table_key, encode_database_meta, encode_schema_history, encode_table_meta,
+    orphan_table_key, schema_history_key, table_head_key, table_key, table_name_key,
 };
+use ferrolap_common::ColumnId;
 
 use crate::catalog_record::{
     decode_database_name, decode_table_name, encode_database_drop, encode_database_name,
@@ -80,6 +82,37 @@ pub trait CatalogStore: Send + Sync {
 
     /// Looks up a table by its normalized name within a database.
     async fn table_by_name(&self, db: DbId, name: &str) -> Result<Option<TableMeta>>;
+
+    /// Atomically applies ADD COLUMN: writes historical schema and updates `c/tb`.
+    ///
+    /// Uses the expected old `TableMeta` bytes for conditional update. Same-table
+    /// schema changes are serialized through the catalog name claim.
+    async fn alter_table_add_column(
+        &self,
+        table: TableId,
+        expected: &TableMeta,
+        column: AddColumnDefinition,
+        if_not_exists: bool,
+    ) -> Result<TableMeta>;
+
+    /// Atomically applies DROP COLUMN: writes historical schema and updates `c/tb`.
+    async fn alter_table_drop_column(
+        &self,
+        table: TableId,
+        expected: &TableMeta,
+        column_name: &str,
+        if_exists: bool,
+    ) -> Result<TableMeta>;
+
+    /// Reads a historical schema for Compaction and ColumnId allocation.
+    async fn get_schema_history(
+        &self,
+        table: TableId,
+        schema_version: u32,
+    ) -> Result<Option<SchemaHistory>> {
+        let _ = (table, schema_version);
+        Ok(None)
+    }
 
     /// Creates a process-local in-memory view. The default implementation is unsupported.
     ///
@@ -746,6 +779,254 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
             .get(&(db, normalize_table_name(name).to_owned()))
             .cloned())
     }
+
+    async fn alter_table_add_column(
+        &self,
+        table: TableId,
+        expected: &TableMeta,
+        column: AddColumnDefinition,
+        if_not_exists: bool,
+    ) -> Result<TableMeta> {
+        let _names = self.names.lock().await;
+        self.alter_table_add_column_locked(table, expected, column, if_not_exists)
+            .await
+    }
+
+    async fn alter_table_drop_column(
+        &self,
+        table: TableId,
+        expected: &TableMeta,
+        column_name: &str,
+        if_exists: bool,
+    ) -> Result<TableMeta> {
+        let _names = self.names.lock().await;
+        self.alter_table_drop_column_locked(table, expected, column_name, if_exists)
+            .await
+    }
+
+    async fn get_schema_history(
+        &self,
+        table: TableId,
+        schema_version: u32,
+    ) -> Result<Option<SchemaHistory>> {
+        self.read(&schema_history_key(table, schema_version))
+            .await?
+            .map(|raw| decode_schema_history(&raw))
+            .transpose()
+    }
+}
+
+impl<S: MetaStore + ?Sized> MetaCatalogStore<S> {
+    async fn alter_table_add_column_locked(
+        &self,
+        table: TableId,
+        expected: &TableMeta,
+        column: AddColumnDefinition,
+        if_not_exists: bool,
+    ) -> Result<TableMeta> {
+        let key = table_key(table);
+        let Some(raw) = self.read(&key).await? else {
+            return Err(Error::new(
+                ErrorKind::TableNotFound,
+                format!("table {} not found", table.0),
+            ));
+        };
+        let current = decode_table_meta(&raw)?;
+        if current != *expected {
+            return Err(Error::conflict("table schema changed during ALTER").with_retryable(true));
+        }
+        if column_name_exists(&current, &column.name) {
+            if if_not_exists {
+                return Ok(current);
+            }
+            return Err(Error::invalid_argument(format!(
+                "duplicate column '{}'",
+                column.name
+            )));
+        }
+        if !column.nullable {
+            return Err(Error::unsupported(
+                "ADD COLUMN NOT NULL is not supported; new columns must be nullable",
+            ));
+        }
+        let max_id = self.max_allocated_column_id(&current).await?;
+        let new_id = ColumnId(
+            max_id
+                .checked_add(1)
+                .ok_or_else(|| Error::internal("column id overflow"))?,
+        );
+        let position = column.position.clone();
+        let new_column = ColumnMeta {
+            id: new_id,
+            name: column.name,
+            logical_type: column.logical_type,
+            nullable: true,
+            comment: column.comment,
+        };
+        let mut updated = current.clone();
+        insert_column(&mut updated.columns, new_column, &position)?;
+        updated.schema_version = current
+            .schema_version
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("schema_version overflow"))?;
+        self.commit_schema_change(&key, &raw, &current, &updated)
+            .await?;
+        Ok(updated)
+    }
+
+    async fn alter_table_drop_column_locked(
+        &self,
+        table: TableId,
+        expected: &TableMeta,
+        column_name: &str,
+        if_exists: bool,
+    ) -> Result<TableMeta> {
+        let key = table_key(table);
+        let Some(raw) = self.read(&key).await? else {
+            return Err(Error::new(
+                ErrorKind::TableNotFound,
+                format!("table {} not found", table.0),
+            ));
+        };
+        let current = decode_table_meta(&raw)?;
+        if current != *expected {
+            return Err(Error::conflict("table schema changed during ALTER").with_retryable(true));
+        }
+        let Some(index) = find_column_index(&current, column_name) else {
+            if if_exists {
+                return Ok(current);
+            }
+            return Err(Error::new(
+                ErrorKind::ColumnNotFound,
+                format!("column '{column_name}' not found"),
+            ));
+        };
+        let column_id = current.columns[index].id;
+        let is_clustering = current.clustering_key.contains(&column_id);
+        let is_hash = matches!(
+            &current.bucket_scheme,
+            BucketScheme::Hash { columns, .. } if columns.contains(&column_id)
+        );
+        let is_primary = current.primary_key.contains(&column_id);
+        if is_clustering || is_hash || is_primary {
+            return Err(Error::unsupported(
+                "DROP COLUMN cannot remove a clustering key, HASH distribution, or primary key column",
+            ));
+        }
+        if current.columns.len() == 1 {
+            return Err(Error::invalid_argument(
+                "DROP COLUMN cannot remove the last column of a table",
+            ));
+        }
+        let mut updated = current.clone();
+        updated.columns.remove(index);
+        updated.schema_version = current
+            .schema_version
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("schema_version overflow"))?;
+        self.commit_schema_change(&key, &raw, &current, &updated)
+            .await?;
+        Ok(updated)
+    }
+
+    async fn max_allocated_column_id(&self, table: &TableMeta) -> Result<u64> {
+        let mut max_id = table
+            .columns
+            .iter()
+            .map(|column| column.id.0)
+            .max()
+            .unwrap_or(0);
+        for version in 0..table.schema_version {
+            if let Some(history) = self.get_schema_history(table.id, version).await? {
+                for column in history.columns {
+                    max_id = max_id.max(column.id.0);
+                }
+            }
+        }
+        Ok(max_id)
+    }
+
+    async fn commit_schema_change(
+        &self,
+        key: &MetaKey,
+        expected_raw: &Bytes,
+        before: &TableMeta,
+        after: &TableMeta,
+    ) -> Result<()> {
+        let history = SchemaHistory {
+            columns: before.columns.clone(),
+        };
+        let history_key = schema_history_key(before.id, before.schema_version);
+        let ops = vec![
+            MetaOp::Expect {
+                key: key.clone(),
+                expected: Some(expected_raw.clone()),
+            },
+            MetaOp::Expect {
+                key: history_key.clone(),
+                expected: None,
+            },
+            MetaOp::Put {
+                key: history_key,
+                value: Bytes::from(encode_schema_history(&history)?),
+            },
+            MetaOp::Put {
+                key: key.clone(),
+                value: Bytes::from(encode_table_meta(after)?),
+            },
+        ];
+        match self.store.write_batch(ops).await.map_err(map_meta_error)? {
+            BatchOutcome::Applied { .. } => Ok(()),
+            BatchOutcome::Conflict { .. } => {
+                Err(Error::conflict("table schema changed during ALTER").with_retryable(true))
+            }
+        }
+    }
+}
+
+fn fold_column_name(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
+fn column_name_exists(table: &TableMeta, name: &str) -> bool {
+    let folded = fold_column_name(name);
+    table
+        .columns
+        .iter()
+        .any(|column| fold_column_name(&column.name) == folded)
+}
+
+fn find_column_index(table: &TableMeta, name: &str) -> Option<usize> {
+    let folded = fold_column_name(name);
+    table
+        .columns
+        .iter()
+        .position(|column| fold_column_name(&column.name) == folded)
+}
+
+fn insert_column(
+    columns: &mut Vec<ColumnMeta>,
+    column: ColumnMeta,
+    position: &ColumnPosition,
+) -> Result<()> {
+    match position {
+        ColumnPosition::End => columns.push(column),
+        ColumnPosition::First => columns.insert(0, column),
+        ColumnPosition::After(name) => {
+            let folded = fold_column_name(name);
+            let index = columns
+                .iter()
+                .position(|existing| fold_column_name(&existing.name) == folded)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::ColumnNotFound,
+                        format!("column '{name}' not found"),
+                    )
+                })?;
+            columns.insert(index + 1, column);
+        }
+    }
+    Ok(())
 }
 
 /// Preserves the spelling of a MySQL table name, as required by MVP v5 §6.8

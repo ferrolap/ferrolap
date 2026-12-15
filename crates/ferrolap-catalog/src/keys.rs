@@ -47,6 +47,17 @@ pub fn table_name_key(db: ferrolap_common::DbId, name: &str) -> MetaKey {
     MetaKey::new(key)
 }
 
+/// Historical schema key `c/sch/{table_id}/{schema_version}`.
+///
+/// Both IDs are 8-byte big-endian (`docs/design/metadata.md` §1.8).
+pub fn schema_history_key(table: TableId, schema_version: u32) -> MetaKey {
+    let mut key = b"c/sch/".to_vec();
+    key.extend_from_slice(&table.0.to_be_bytes());
+    key.push(b'/');
+    key.extend_from_slice(&(schema_version as u64).to_be_bytes());
+    MetaKey::new(key)
+}
+
 /// Table drop marker key `g/drop/{table_id}`, using an 8-byte big-endian ID.
 pub fn drop_table_key(table: TableId) -> MetaKey {
     catalog_key(b"g/drop/", &table.0.to_be_bytes())
@@ -97,6 +108,10 @@ mod catalog_tests {
             (
                 orphan_database_key(db),
                 b"g/orphandb/\x01\x02\x03/\x05\x06\x07\x08",
+            ),
+            (
+                schema_history_key(table, 3),
+                b"c/sch/\x08\x07\x06\x05\x04\x03\x02\x01/\x00\x00\x00\x00\x00\x00\x00\x03",
             ),
         ] {
             assert_eq!(key.as_slice(), expected);

@@ -1,9 +1,14 @@
 //! 列存 size-tiered 数据 Compaction（存储设计 §6.5 (a)）。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{ArrayRef, RecordBatch, new_null_array};
 use arrow::compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take};
+use arrow::datatypes::{Field, Schema, SchemaRef};
+use ferrolap_catalog::{
+    ColumnMeta, ReadOptions, TableMeta, decode_schema_history, schema_history_key,
+};
 use ferrolap_common::{Error, Result, TxnId};
 use ferrolap_storage_api::{
     DataFileEntry, MANIFEST_FORMAT_VERSION, Manifest, ManifestKind, ManifestOrigin, ManifestRef,
@@ -11,11 +16,12 @@ use ferrolap_storage_api::{
     new_file_id, plan_compaction_replace, prefix_from_snapshot_path, replace_pending,
 };
 use object_store::ObjectStore;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::handle::{ColumnarHandle, create_age_timestamp_fallback};
 use crate::objects::{get_object, put_create};
-use crate::segment::{encode_segment, segment_schema, sort_positions, table_properties};
+use crate::segment::{encode_segment, sort_positions, table_properties};
 use crate::stats::{column_stats, covered_columns, merge_stats, sort_key_ranges};
 
 pub(crate) async fn compact_columnar_files(
@@ -34,14 +40,18 @@ pub(crate) async fn compact_columnar_files(
     }
     let resolved = handle.load_snapshot(head).await?;
     let plan = plan_compaction_replace(&resolved, selected)?;
-    let schema = handle.schema_ref();
-    let table = handle.table.clone();
+    // 按输入 Manifest 的 schema_version 取历史 schema，不得用当前句柄 schema 按位置组装。
+    let version_columns = columns_for_schema_version(handle, plan.schema_version).await?;
+    let mut version_table = handle.table.clone();
+    version_table.columns = version_columns;
+    version_table.schema_version = plan.schema_version;
+    let schema = schema_with_field_ids(&version_table);
     let store = handle.store();
-    let sort = sort_positions(&table)?;
+    let sort = sort_positions(&version_table)?;
     let config = handle.state.write_options();
-    let props = table_properties(&table, &sort, &config);
-    let segment_schema = segment_schema(&table);
-    let covered = covered_columns(&table);
+    let props = table_properties(&version_table, &sort, &config);
+    let segment_schema = Arc::clone(&schema);
+    let covered = covered_columns(&version_table);
     let mut batches = Vec::new();
     for file in selected {
         if file.format != SegmentFormatId::ParquetV0 {
@@ -57,8 +67,7 @@ pub(crate) async fn compact_columnar_files(
                 .map_err(|err| Error::internal(format!("Parquet segment: {err}")))?;
         for batch in reader {
             let batch = batch.map_err(|err| Error::internal(format!("Parquet segment: {err}")))?;
-            let batch = RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec())
-                .map_err(|err| Error::internal(format!("Parquet segment: {err}")))?;
+            let batch = project_batch_by_field_id(&batch, &schema)?;
             if batch.num_rows() > 0 {
                 batches.push(batch);
             }
@@ -77,19 +86,23 @@ pub(crate) async fn compact_columnar_files(
         &schema,
         &segment_schema,
         &props,
-        &table,
+        &version_table,
         &sort,
         &covered,
         &prefix,
         bucket,
-        table.bucket_scheme_version,
+        version_table.bucket_scheme_version,
         batches,
         target_file_size,
     )
     .await?;
     let mut files = plan.kept;
     files.extend(new_files.iter().cloned());
-    let column_ids: Vec<_> = table.columns.iter().map(|column| column.id).collect();
+    let column_ids: Vec<_> = version_table
+        .columns
+        .iter()
+        .map(|column| column.id)
+        .collect();
     let parts: Vec<crate::stats::StatsPart<'_>> = files
         .iter()
         .map(|file| crate::stats::StatsPart {
@@ -98,13 +111,13 @@ pub(crate) async fn compact_columnar_files(
         })
         .collect();
     let merged = merge_stats(&column_ids, &parts)?;
-    let column_ranges = sort_key_ranges(&table.clustering_key, &merged);
+    let column_ranges = sort_key_ranges(&version_table.clustering_key, &merged);
     let manifest_id = new_file_id();
     let manifest_path = format!("{prefix}manifest/{manifest_id}.json");
     let manifest = Manifest {
         format_version: MANIFEST_FORMAT_VERSION,
         manifest_id,
-        table_id: table.id,
+        table_id: version_table.id,
         schema_version: plan.schema_version,
         kind: ManifestKind::ColumnSegment,
         created_by: ManifestOrigin::Compaction,
@@ -152,6 +165,79 @@ pub(crate) async fn compact_columnar_files(
         vec![add],
         stats,
     ))
+}
+
+async fn columns_for_schema_version(
+    handle: &ColumnarHandle,
+    schema_version: u32,
+) -> Result<Vec<ColumnMeta>> {
+    if schema_version == handle.table.schema_version {
+        return Ok(handle.table.columns.clone());
+    }
+    let meta = handle.state.meta().ok_or_else(|| {
+        Error::internal("compaction requires a MetaStore to load historical schema")
+    })?;
+    let raw = meta
+        .get(
+            schema_history_key(handle.table.id, schema_version).as_slice(),
+            ReadOptions::default(),
+        )
+        .await
+        .map_err(|err| Error::internal(format!("read historical schema: {err}")))?
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "historical schema {} for table {} is missing",
+                schema_version, handle.table.id.0
+            ))
+        })?;
+    Ok(decode_schema_history(&raw)?.columns)
+}
+
+fn schema_with_field_ids(table: &TableMeta) -> SchemaRef {
+    let fields = table
+        .columns
+        .iter()
+        .map(|column| {
+            Field::new(column.name.clone(), column.arrow_type(), column.nullable).with_metadata(
+                HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    column.id.0.to_string(),
+                )]),
+            )
+        })
+        .collect::<Vec<_>>();
+    Arc::new(Schema::new(fields))
+}
+
+fn project_batch_by_field_id(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+    let source = batch.schema();
+    let source_has_ids = source
+        .fields()
+        .iter()
+        .any(|field| field.metadata().contains_key(PARQUET_FIELD_ID_META_KEY));
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
+    for field in target.fields() {
+        let array = if source_has_ids {
+            if let Some(field_id) = field.metadata().get(PARQUET_FIELD_ID_META_KEY) {
+                match source.fields().iter().position(|source_field| {
+                    source_field.metadata().get(PARQUET_FIELD_ID_META_KEY) == Some(field_id)
+                }) {
+                    Some(index) => Arc::clone(batch.column(index)),
+                    None => new_null_array(field.data_type(), batch.num_rows()),
+                }
+            } else {
+                new_null_array(field.data_type(), batch.num_rows())
+            }
+        } else {
+            match source.index_of(field.name()) {
+                Ok(index) => Arc::clone(batch.column(index)),
+                Err(_) => new_null_array(field.data_type(), batch.num_rows()),
+            }
+        };
+        columns.push(array);
+    }
+    RecordBatch::try_new(Arc::clone(target), columns)
+        .map_err(|err| Error::internal(format!("columnar compaction: {err}")))
 }
 
 fn sort_batch(sort: &[usize], batch: RecordBatch) -> Result<RecordBatch> {

@@ -1683,6 +1683,7 @@ dependencies = [
  "ferrolap-types",
  "futures",
  "object_store",
+ "parquet",
  "tokio",
 ]
 

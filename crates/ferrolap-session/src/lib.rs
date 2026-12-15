@@ -17,16 +17,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
-use arrow::array::{RecordBatch, StringArray, UInt64Array};
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, UInt64Array};
+use arrow::compute::{filter, like};
 use async_trait::async_trait;
 use ferrolap_catalog::{
     CatalogStore, CommitExtras, DatabaseMeta, MemMetaStore, MetaCatalogStore, MetaStore,
     MetaTxnManager, ReadOptions, TableMeta, TxnManager, TxnOwner, table_head_key,
 };
 use ferrolap_common::{
-    Config, DbId, Error, ErrorKind, LoadJob, LoadStatus, OpsMetrics, QueryStatus, Result,
-    SchedulingGroupId, StmtKind, StorageCompactionConfig, TableId, TxnId, WireProtocol,
-    parse_duration,
+    AlreadyExistsTarget, Config, DbId, Error, ErrorKind, LoadJob, LoadStatus, OpsMetrics,
+    QueryStatus, Result, SchedulingGroupId, StmtKind, StorageCompactionConfig, TableId, TxnId,
+    WireProtocol, parse_duration,
 };
 use ferrolap_protocol::{
     Credential, IdentifierPolicyKind, PreparedInfo, Principal, ProtocolConnection, QueryBackend,
@@ -35,9 +36,11 @@ use ferrolap_protocol::{
 /// 列存扫描入口（存储设计 §9.4），由组装方填入 [`EngineStorage::parquet_scan`]。
 pub use ferrolap_query::{BuildParquetExec, ParquetScan};
 use ferrolap_query::{
-    DataFusionExecutor, QueryCatalog, QueryContext, QueryExecutor, SystemVariables, ViewValidation,
+    DataFusionExecutor, INFORMATION_SCHEMA_NAME, PreparedParam, PreparedPlan, QueryCatalog,
+    QueryContext, QueryExecutor, SystemVariables, ViewValidation, matches_schema_name,
+    show_table_names,
 };
-use ferrolap_sql::{ParsedStatement, parse_statements};
+use ferrolap_sql::{ParsedStatement, ShowTableStatus, parse_statements};
 use ferrolap_storage_api::{
     CheckedCommitter, CommitOp, CommitOutcome, DdlExecutor, DdlOutcome, DurableLocalFileSystem,
     FileChanges, GcContext, MemCommitter, MemEngine, PendingCommit, StagedOrphanGcStats,
@@ -59,7 +62,7 @@ use ferrolap_types::attach_logical_type_metadata;
 pub use manifest_merge::ManifestMergeStats;
 use object_store::{ObjectStore, memory::InMemory};
 use sqlparser::ast::{
-    BeginTransactionKind, DescribeAlias, KillType, ObjectName, SetExpr, ShowCreateObject,
+    BeginTransactionKind, DescribeAlias, Ident, KillType, ObjectName, SetExpr, ShowCreateObject,
     ShowStatementOptions, Statement, Use,
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -277,6 +280,26 @@ struct SessionState {
     /// Parent token cancelled by [`Engine::close_session`]. In-flight and
     /// just-starting statements hold a child token so disconnect aborts them.
     cancel: CancellationToken,
+    /// Session-local prepared statements (QE §3.5). Not shared across sessions.
+    prepared: Mutex<PreparedCache>,
+    /// Diagnostics from the previous statement for `SHOW WARNINGS` (MVP §6.7 / M7).
+    last_warnings: Mutex<Vec<variables::SessionWarning>>,
+}
+
+/// Per-session prepared statement ids and cached logical plans.
+struct PreparedCache {
+    next_id: u32,
+    plans: HashMap<u32, PreparedPlan>,
+}
+
+impl Default for PreparedCache {
+    fn default() -> Self {
+        Self {
+            // MySQL statement ids are often treated as non-zero by clients.
+            next_id: 1,
+            plans: HashMap::new(),
+        }
+    }
 }
 
 impl SessionState {
@@ -288,6 +311,8 @@ impl SessionState {
             connection: None,
             host: String::new(),
             cancel: CancellationToken::new(),
+            prepared: Mutex::new(PreparedCache::default()),
+            last_warnings: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1458,7 +1483,12 @@ impl Engine {
     }
 
     async fn select_session_database(&self, state: &SessionState, name: &str) -> Result<()> {
-        self.database(name).await?;
+        let name = if matches_schema_name(name) {
+            INFORMATION_SCHEMA_NAME
+        } else {
+            self.database(name).await?;
+            name
+        };
         *state.database.lock().unwrap() = Some(name.to_owned());
         Ok(())
     }
@@ -1578,6 +1608,11 @@ impl EmbeddedSession<'_> {
             ));
         }
         let statement = statements.pop().unwrap();
+        // MySQL diagnostics: replace the previous statement's warnings unless this
+        // statement is SHOW WARNINGS (which only reads them).
+        if !preserves_session_warnings(&statement) {
+            self.state.last_warnings.lock().unwrap().clear();
+        }
         // Control statements remain available while all query slots are occupied.
         let statement = match statement {
             ParsedStatement::Sql(ast) => match *ast {
@@ -1665,6 +1700,38 @@ impl EmbeddedSession<'_> {
                 self.admin_compact(name).await
             }
             ParsedStatement::Ddl(ddl) => {
+                if let ferrolap_catalog::Ddl::CreateDatabase {
+                    name,
+                    if_not_exists,
+                } = &ddl
+                    && matches_schema_name(name)
+                {
+                    if *if_not_exists {
+                        return Ok(command_complete());
+                    }
+                    return Err(Error::already_exists(
+                        AlreadyExistsTarget::Database,
+                        format!("database '{name}' already exists"),
+                    ));
+                }
+                if let ferrolap_catalog::Ddl::DropDatabase {
+                    name, if_exists, ..
+                } = &ddl
+                {
+                    // Prefer the virtual schema. Drop an exact-name user database if one
+                    // exists; otherwise refuse to drop the virtual schema.
+                    if matches_schema_name(name)
+                        && engine.catalog.database_by_name(name).await?.is_none()
+                    {
+                        if *if_exists {
+                            return Ok(command_complete());
+                        }
+                        return Err(Error::new(
+                            ErrorKind::DatabaseNotFound,
+                            format!("database '{name}' not found"),
+                        ));
+                    }
+                }
                 // CREATE VIEW validates under the catalog's name claim, so an
                 // invalid CREATE OR REPLACE leaves the previous definition in place.
                 let validator = ViewValidation {
@@ -1686,6 +1753,9 @@ impl EmbeddedSession<'_> {
                 }
                 Ok(command_complete())
             }
+            ParsedStatement::ShowTableStatus(show) => {
+                list_show_table_status(engine, current.as_deref(), show).await
+            }
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
                     let name = database_name(&name)?;
@@ -1696,48 +1766,38 @@ impl EmbeddedSession<'_> {
                     terse: false,
                     history: false,
                     show_options,
-                } if plain_show(&show_options) => names(
-                    "Database",
-                    engine
+                } if plain_show(&show_options) => {
+                    let mut names_list: Vec<String> = engine
                         .catalog
                         .list_databases()
                         .await?
                         .into_iter()
                         .map(|db| db.name)
-                        .collect(),
-                ),
+                        .collect();
+                    names_list.push(INFORMATION_SCHEMA_NAME.to_owned());
+                    names_list.sort();
+                    names("Database", names_list)
+                }
                 Statement::ShowTables {
                     terse: false,
                     history: false,
                     extended: false,
-                    full: false,
+                    full,
                     external: false,
-                    show_options,
-                } if plain_show(&show_options) => {
-                    let current = current.ok_or_else(|| {
-                        Error::new(ErrorKind::DatabaseNotFound, "no database selected")
-                    })?;
-                    let db = engine.database(&current).await?;
-                    names(
-                        &format!("Tables_in_{}", db.name),
-                        engine
-                            .catalog
-                            .list_tables(db.id)
-                            .await?
-                            .into_iter()
-                            .map(|table| table.name)
-                            .collect(),
-                    )
+                    mut show_options,
+                } => {
+                    let db_name = show_tables_database(current.as_deref(), &mut show_options)?;
+                    list_show_tables(engine, &db_name, full).await
                 }
                 Statement::ExplainTable {
                     describe_alias: DescribeAlias::Desc | DescribeAlias::Describe,
                     hive_format: None,
                     has_table_keyword: false,
                     table_name,
-                } => show::columns(
-                    &engine.show_table(current.as_deref(), &table_name).await?,
-                    false,
-                ),
+                } => engine
+                    .show_columns_target(current.as_deref(), &table_name)
+                    .await?
+                    .columns(false),
                 Statement::ShowColumns {
                     extended: false,
                     full,
@@ -1752,10 +1812,10 @@ impl EmbeddedSession<'_> {
                         .ok_or_else(|| {
                             Error::unsupported("expected SHOW [FULL] COLUMNS FROM table")
                         })?;
-                    show::columns(
-                        &engine.show_table(current.as_deref(), &table_name).await?,
-                        full,
-                    )
+                    engine
+                        .show_columns_target(current.as_deref(), &table_name)
+                        .await?
+                        .columns(full)
                 }
                 Statement::ShowCreate {
                     obj_type: ShowCreateObject::Table,
@@ -1764,8 +1824,13 @@ impl EmbeddedSession<'_> {
                 Statement::ShowVariables { global, filter, .. } => {
                     variables::show(&self.state.variables.lock().unwrap(), global, filter)
                 }
+                Statement::ShowVariable { variable } if is_show_warnings(&variable) => {
+                    variables::show_warnings(&self.state.last_warnings.lock().unwrap())
+                }
                 Statement::Set(set) => {
-                    variables::set(&mut self.state.variables.lock().unwrap(), set)
+                    let mut vars = self.state.variables.lock().unwrap();
+                    let mut warnings = self.state.last_warnings.lock().unwrap();
+                    variables::set(&mut vars, set, &mut warnings)
                 }
                 statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
                     let variables = self.state.variables.lock().unwrap().clone();
@@ -1792,6 +1857,125 @@ impl EmbeddedSession<'_> {
                 )),
             },
         }
+    }
+
+    async fn prepare_sql(&self, sql: &str) -> Result<PreparedInfo> {
+        if self.engine.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
+        let mut statements = parse_statements(sql)?;
+        if statements.is_empty() {
+            return Err(Error::parse("expected a SQL statement"));
+        }
+        if statements.len() != 1 {
+            return Err(Error::unsupported(
+                "multiple SQL statements per request are not implemented in M2",
+            ));
+        }
+        let statement = match statements.pop().unwrap() {
+            ParsedStatement::Sql(ast) => match *ast {
+                statement @ Statement::Query(_) => statement,
+                _ => {
+                    return Err(Error::unsupported(
+                        "prepared statements currently accept SELECT only",
+                    ));
+                }
+            },
+            ParsedStatement::Ddl(_) | ParsedStatement::ShowTableStatus(_) => {
+                return Err(Error::unsupported(
+                    "prepared statements currently accept SELECT only",
+                ));
+            }
+        };
+        let plan = self
+            .engine
+            .run_query(self, |ctx| {
+                let current = self.state.database.lock().unwrap().clone();
+                let variables = self.state.variables.lock().unwrap().clone();
+                let engine = self.engine;
+                async move {
+                    engine
+                        .executor
+                        .prepare_sql_with_variables(
+                            statement,
+                            ctx,
+                            current.as_deref(),
+                            QueryCatalog {
+                                catalog: &engine.catalog,
+                                metadata: engine.metadata.as_ref(),
+                                format: engine.format.as_ref(),
+                                objects: engine.objects.clone(),
+                                parquet_scan: engine.parquet_scan,
+                                snapshot_pins: Some(std::sync::Arc::clone(&engine.snapshot_pins)),
+                            },
+                            variables,
+                        )
+                        .await
+                }
+            })
+            .await?;
+        let param_count = plan.param_count();
+        let columns = plan.result_schema();
+        let mut cache = self.state.prepared.lock().unwrap();
+        if cache.next_id == 0 {
+            return Err(Error::internal("prepared statement id space exhausted"));
+        }
+        let id = cache.next_id;
+        // wrapping_add: when ids wrap to 0, the next prepare hits the exhausted check.
+        cache.next_id = cache.next_id.wrapping_add(1);
+        cache.plans.insert(id, plan);
+        Ok(PreparedInfo {
+            id: StmtId(id),
+            param_count,
+            columns,
+        })
+    }
+
+    async fn execute_prepared_sql(
+        &self,
+        id: StmtId,
+        params: Vec<ScalarParam>,
+    ) -> Result<QueryOutput> {
+        if self.engine.shutting_down.load(Ordering::SeqCst) {
+            return Err(Error::internal("engine is shut down"));
+        }
+        let plan = self
+            .state
+            .prepared
+            .lock()
+            .unwrap()
+            .plans
+            .get(&id.0)
+            .cloned()
+            .ok_or_else(|| {
+                Error::invalid_argument(format!("unknown prepared statement id {}", id.0))
+            })?;
+        let prepared_params = params.into_iter().map(to_prepared_param).collect();
+        let (schema, stream) = self
+            .engine
+            .run_query(self, |ctx| {
+                let current = self.state.database.lock().unwrap().clone();
+                let variables = self.state.variables.lock().unwrap().clone();
+                let engine = self.engine;
+                async move {
+                    engine
+                        .executor
+                        .execute_prepared_with_variables(
+                            &plan,
+                            prepared_params,
+                            ctx,
+                            current.as_deref(),
+                            variables,
+                        )
+                        .await
+                }
+            })
+            .await?;
+        Ok(QueryOutput::Rows { schema, stream })
+    }
+
+    fn close_prepared_sql(&self, id: StmtId) {
+        self.state.prepared.lock().unwrap().plans.remove(&id.0);
     }
 }
 
@@ -1855,6 +2039,23 @@ fn database_name(name: &ObjectName) -> Result<&str> {
     .ok_or_else(|| Error::invalid_argument("expected a single database name"))
 }
 
+fn preserves_session_warnings(statement: &ParsedStatement) -> bool {
+    match statement {
+        ParsedStatement::Sql(ast) => match ast.as_ref() {
+            Statement::ShowVariable { variable } => is_show_warnings(variable),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_show_warnings(variable: &[Ident]) -> bool {
+    matches!(
+        variable,
+        [name] if name.value.eq_ignore_ascii_case("WARNINGS")
+    )
+}
+
 fn plain_show(options: &ShowStatementOptions) -> bool {
     options.show_in.is_none()
         && options.starts_with.is_none()
@@ -1871,11 +2072,180 @@ fn command_complete() -> QueryOutput {
     }
 }
 
+fn show_tables_database(
+    current: Option<&str>,
+    options: &mut ShowStatementOptions,
+) -> Result<String> {
+    let from_db = match options.show_in.take() {
+        None => None,
+        Some(show_in) => {
+            // SHOW [FULL] TABLES FROM|IN <db>. Other parent-type forms stay
+            // unimplemented.
+            if show_in.parent_type.is_some() {
+                return Err(Error::unsupported(
+                    "statement is not implemented in the M2 session",
+                ));
+            }
+            let name = show_in.parent_name.ok_or_else(|| {
+                Error::unsupported("statement is not implemented in the M2 session")
+            })?;
+            Some(database_name(&name)?.to_owned())
+        }
+    };
+    if !plain_show(options) {
+        return Err(Error::unsupported(
+            "statement is not implemented in the M2 session",
+        ));
+    }
+    match from_db {
+        Some(name) => Ok(name),
+        None => current
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected")),
+    }
+}
+
+async fn list_show_tables(engine: &Engine, db_name: &str, full: bool) -> Result<QueryOutput> {
+    if matches_schema_name(db_name) {
+        let table_names = show_table_names();
+        let column = format!("Tables_in_{INFORMATION_SCHEMA_NAME}");
+        if full {
+            names_with_types(
+                &column,
+                table_names
+                    .into_iter()
+                    .map(|name| (name, "VIEW".to_owned()))
+                    .collect(),
+            )
+        } else {
+            names(&column, table_names)
+        }
+    } else {
+        let db = engine.database(db_name).await?;
+        let table_names: Vec<String> = engine
+            .catalog
+            .list_tables(db.id)
+            .await?
+            .into_iter()
+            .map(|table| table.name)
+            .collect();
+        let column = format!("Tables_in_{}", db.name);
+        if full {
+            names_with_types(
+                &column,
+                table_names
+                    .into_iter()
+                    .map(|name| (name, "BASE TABLE".to_owned()))
+                    .collect(),
+            )
+        } else {
+            names(&column, table_names)
+        }
+    }
+}
+
+async fn list_show_table_status(
+    engine: &Engine,
+    current: Option<&str>,
+    show: ShowTableStatus,
+) -> Result<QueryOutput> {
+    let db_name = match show.database {
+        Some(name) => database_name(&name)?.to_owned(),
+        None => current
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?,
+    };
+
+    let mut table_names: Vec<String> = if matches_schema_name(&db_name) {
+        show_table_names()
+    } else {
+        let db = engine.database(&db_name).await?;
+        engine
+            .catalog
+            .list_tables(db.id)
+            .await?
+            .into_iter()
+            .map(|table| table.name)
+            .collect()
+    };
+
+    if let Some(pattern) = show.like.as_deref() {
+        let names = StringArray::from(table_names.clone());
+        let keep = like(&names, &StringArray::new_scalar(pattern))
+            .map_err(|error| Error::internal(format!("SHOW TABLE STATUS LIKE: {error}")))?;
+        let filtered = filter(&names, &keep)
+            .map_err(|error| Error::internal(format!("SHOW TABLE STATUS LIKE: {error}")))?;
+        let filtered = filtered
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| Error::internal("SHOW TABLE STATUS LIKE filter type"))?;
+        table_names = filtered
+            .iter()
+            .map(|value| value.unwrap_or_default().to_owned())
+            .collect();
+    }
+
+    show_table_status_rows(table_names)
+}
+
+/// Build the MySQL `SHOW TABLE STATUS` column shape.
+///
+/// Values follow `information_schema.tables`: Engine and size fields are NULL,
+/// Comment is an empty string. Do not invent engine names or sizes.
+fn show_table_status_rows(table_names: Vec<String>) -> Result<QueryOutput> {
+    let n = table_names.len();
+    let null_i64 = Arc::new(Int64Array::from(vec![None; n])) as ArrayRef;
+    let null_str = Arc::new(StringArray::from(vec![None::<&str>; n])) as ArrayRef;
+    let empty_comment = Arc::new(StringArray::from(vec![""; n])) as ArrayRef;
+    let names = Arc::new(StringArray::from(table_names)) as ArrayRef;
+    rows(RecordBatch::try_from_iter_with_nullable([
+        ("Name", names, false),
+        ("Engine", Arc::clone(&null_str), true),
+        ("Version", Arc::clone(&null_i64), true),
+        ("Row_format", Arc::clone(&null_str), true),
+        ("Rows", Arc::clone(&null_i64), true),
+        ("Avg_row_length", Arc::clone(&null_i64), true),
+        ("Data_length", Arc::clone(&null_i64), true),
+        ("Max_data_length", Arc::clone(&null_i64), true),
+        ("Index_length", Arc::clone(&null_i64), true),
+        ("Data_free", Arc::clone(&null_i64), true),
+        ("Auto_increment", Arc::clone(&null_i64), true),
+        ("Create_time", Arc::clone(&null_str), true),
+        ("Update_time", Arc::clone(&null_str), true),
+        ("Check_time", Arc::clone(&null_str), true),
+        ("Collation", Arc::clone(&null_str), true),
+        ("Checksum", Arc::clone(&null_i64), true),
+        ("Create_options", Arc::clone(&null_str), true),
+        ("Comment", empty_comment, false),
+    ]))
+}
+
 fn names(column: &str, values: Vec<String>) -> Result<QueryOutput> {
     rows(RecordBatch::try_from_iter([(
         column,
         Arc::new(StringArray::from(values)) as _,
     )]))
+}
+
+fn names_with_types(column: &str, values: Vec<(String, String)>) -> Result<QueryOutput> {
+    let (table_names, table_types): (Vec<_>, Vec<_>) = values.into_iter().unzip();
+    rows(RecordBatch::try_from_iter([
+        (column, Arc::new(StringArray::from(table_names)) as _),
+        ("Table_type", Arc::new(StringArray::from(table_types)) as _),
+    ]))
+}
+
+fn to_prepared_param(param: ScalarParam) -> PreparedParam {
+    match param {
+        ScalarParam::Null => PreparedParam::Null,
+        ScalarParam::Bool(value) => PreparedParam::Bool(value),
+        ScalarParam::Int64(value) => PreparedParam::Int64(value),
+        ScalarParam::Utf8(value) => PreparedParam::Utf8(value),
+        ScalarParam::Float64(value) => PreparedParam::Float64(value),
+        ScalarParam::Date(value) => PreparedParam::Date(value),
+        ScalarParam::Datetime(value) => PreparedParam::Datetime(value),
+        ScalarParam::Binary(value) => PreparedParam::Binary(value),
+    }
 }
 
 fn rows(batch: std::result::Result<RecordBatch, arrow::error::ArrowError>) -> Result<QueryOutput> {
@@ -1906,15 +2276,20 @@ impl Engine {
                 "only MySQL dialect and identifier rules are implemented in phase 0; PostgreSQL is planned for phase 3",
             ));
         }
-        if let Some(name) = opts.initial_db.as_deref() {
-            self.database(name).await?;
-        }
+        let initial_db = match opts.initial_db {
+            Some(name) if matches_schema_name(&name) => Some(INFORMATION_SCHEMA_NAME.to_owned()),
+            Some(name) => {
+                self.database(&name).await?;
+                Some(name)
+            }
+            None => None,
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let user = who.user;
         let function_id = connection
             .as_ref()
             .map_or(id, |connection| u64::from(connection.id()));
-        let mut state = SessionState::new(function_id, user.clone(), opts.initial_db);
+        let mut state = SessionState::new(function_id, user.clone(), initial_db);
         state.connection = connection;
         state.host = opts.client.host;
         let state = Arc::new(state);
@@ -2021,21 +2396,45 @@ impl QueryBackend for Engine {
         Ok((table.name.clone(), ferrolap_query::table_schema(&table)))
     }
 
-    async fn prepare(&self, _session: &SessionHandle, _sql: &str) -> Result<PreparedInfo> {
-        Err(Error::unsupported(
-            "prepared statements are not implemented in the phase-0 scaffold",
-        ))
+    async fn prepare(&self, session: &SessionHandle, sql: &str) -> Result<PreparedInfo> {
+        let state = self.protocol_session(session)?;
+        EmbeddedSession {
+            engine: self,
+            id: session.id,
+            state,
+            owns_registration: false,
+        }
+        .prepare_sql(sql)
+        .await
     }
 
     async fn execute_prepared(
         &self,
-        _session: &SessionHandle,
-        _id: StmtId,
-        _params: Vec<ScalarParam>,
+        session: &SessionHandle,
+        id: StmtId,
+        params: Vec<ScalarParam>,
     ) -> Result<QueryOutput> {
-        Err(Error::unsupported(
-            "prepared statements are not implemented in the phase-0 scaffold",
-        ))
+        let state = self.protocol_session(session)?;
+        EmbeddedSession {
+            engine: self,
+            id: session.id,
+            state,
+            owns_registration: false,
+        }
+        .execute_prepared_sql(id, params)
+        .await
+    }
+
+    async fn close_prepared(&self, session: &SessionHandle, id: StmtId) -> Result<()> {
+        let state = self.protocol_session(session)?;
+        EmbeddedSession {
+            engine: self,
+            id: session.id,
+            state,
+            owns_registration: false,
+        }
+        .close_prepared_sql(id);
+        Ok(())
     }
 
     async fn close_session(&self, session: SessionHandle) {
@@ -2046,6 +2445,8 @@ impl QueryBackend for Engine {
 }
 
 #[cfg(test)]
+mod alter_column_tests;
+#[cfg(test)]
 mod backend_tests;
 #[cfg(test)]
 mod df55_correctness;
@@ -2053,6 +2454,14 @@ mod df55_correctness;
 mod files_tests;
 #[cfg(test)]
 mod float_cmp_tests;
+#[cfg(test)]
+mod gui_compat_tests;
+#[cfg(test)]
+mod information_schema_tests;
+#[cfg(test)]
+mod jdbc_metadata_coverage_tests;
+#[cfg(test)]
+mod jdbc_metadata_planning_tests;
 #[cfg(test)]
 mod mysql_function_tests;
 #[cfg(test)]

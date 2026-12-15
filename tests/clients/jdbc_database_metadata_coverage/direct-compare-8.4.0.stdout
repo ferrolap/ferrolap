@@ -1,0 +1,7 @@
+is_columns_orders rows=3 cols=22
+is_columns_is_columns rows=22 cols=22
+show_full_columns_orders rows=3 cols=9
+desc_orders rows=3 cols=6
+show_full_columns_is_columns rows=22 cols=9
+desc_is_columns rows=22 cols=6
+wrote /workspace/ferrolap-m7-jdbc-database-metadata-coverage-logs/direct-compare-8.4.0.json

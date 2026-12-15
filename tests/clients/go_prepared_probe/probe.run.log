@@ -1,0 +1,25 @@
+driver=github.com/go-sql-driver/mysql@v1.9.2
+dsn=root@tcp(127.0.0.1:19030)/?timeout=10s&readTimeout=30s&writeTimeout=30s
+interpolateParams=false (默认，服务端预处理)
+ping_ok
+setup_ok CREATE DATABASE IF NOT EXISTS m7_go_probe
+setup_ok USE m7_go_probe
+setup_ok DROP TABLE IF EXISTS t
+setup_ok CREATE TABLE t (id INT, name VARCHAR(32)) DUPLICATE KEY (id)
+setup_ok INSERT INTO t VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')
+SELECT无参数_Prepare_Execute_Close ok rows=[1:alice,2:bob,3:carol]
+SELECT带参数_Prepare_Execute_Close ok id=2 name=bob
+PREPARE结果列可见 ok columns=[id/INT/nullable=true; name/VARCHAR/nullable=true]
+EXECUTE二进制结果行 ok id=3 name=carol types=[INT VARCHAR] scan_ok=true (database/sql+go-sql-driver 默认服务端预处理走二进制行)
+关闭后再执行报错 ok err=sql: statement is closed
+BI探测_SHOW_WARNINGS ok columns=[Level Code Message] rows=[Warning|1193|Unknown system variable 'unknown_setting']
+BI探测_information_schema.tables ok rows=[m7_go_probe.t:BASE TABLE]
+CASE_PASS SELECT无参数_Prepare_Execute_Close | rows=[1:alice,2:bob,3:carol]
+CASE_PASS SELECT带参数_Prepare_Execute_Close | id=2 name=bob
+CASE_PASS PREPARE结果列可见 | columns=[id/INT/nullable=true; name/VARCHAR/nullable=true]
+CASE_PASS EXECUTE二进制结果行 | id=3 name=carol types=[INT VARCHAR] scan_ok=true (database/sql+go-sql-driver 默认服务端预处理走二进制行)
+CASE_PASS 关闭后再执行报错 | err=sql: statement is closed
+CASE_PASS BI探测_SHOW_WARNINGS | columns=[Level Code Message] rows=[Warning|1193|Unknown system variable 'unknown_setting']
+CASE_PASS BI探测_information_schema.tables | rows=[m7_go_probe.t:BASE TABLE]
+SUMMARY pass=7 fail=0 total=7
+wrote /workspace/ferrolap-m7-go-prepared-probe-logs/probe-results.json

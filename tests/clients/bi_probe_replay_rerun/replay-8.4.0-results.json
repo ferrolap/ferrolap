@@ -1,0 +1,786 @@
+{
+  "driver": "mysql-connector-j-8.4.0",
+  "url": "jdbc:mysql://127.0.0.1:36955/?sslMode=DISABLED&connectTimeout=10000&socketTimeout=30000",
+  "useServerPrepStmts_in_url": "未设置",
+  "useServerPrepStmts_driver_default": "false",
+  "useServerPrepStmts_effective": "false",
+  "sslMode": "DISABLED",
+  "ok": 9,
+  "error": 0,
+  "probes": [
+    {
+      "id": "show_variables_like_autocommit",
+      "sql": "SHOW VARIABLES LIKE 'autocommit'",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "Variable_name",
+        "Value"
+      ],
+      "columnTypes": [
+        "VARCHAR(12)",
+        "VARCHAR(12)"
+      ],
+      "rowCount": 1,
+      "rows": [
+        [
+          "autocommit",
+          "ON"
+        ]
+      ],
+      "extra": ""
+    },
+    {
+      "id": "show_variables_like_percent",
+      "sql": "SHOW VARIABLES LIKE '%'",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "Variable_name",
+        "Value"
+      ],
+      "columnTypes": [
+        "VARCHAR(12)",
+        "VARCHAR(12)"
+      ],
+      "rowCount": 26,
+      "rows": [
+        [
+          "auto_increment_increment",
+          "1"
+        ],
+        [
+          "autocommit",
+          "ON"
+        ],
+        [
+          "character_set_client",
+          "utf8mb4"
+        ],
+        [
+          "character_set_connection",
+          "utf8mb4"
+        ],
+        [
+          "character_set_database",
+          "utf8mb4"
+        ],
+        [
+          "character_set_filesystem",
+          "binary"
+        ],
+        [
+          "character_set_results",
+          null
+        ],
+        [
+          "character_set_server",
+          "utf8mb4"
+        ],
+        [
+          "character_set_system",
+          "utf8mb3"
+        ],
+        [
+          "collation_connection",
+          "utf8mb4_general_ci"
+        ],
+        [
+          "collation_database",
+          "utf8mb4_general_ci"
+        ],
+        [
+          "collation_server",
+          "utf8mb4_general_ci"
+        ],
+        [
+          "init_connect",
+          ""
+        ],
+        [
+          "interactive_timeout",
+          "28800"
+        ],
+        [
+          "license",
+          "Apache-2.0"
+        ],
+        [
+          "lower_case_table_names",
+          "0"
+        ],
+        [
+          "max_allowed_packet",
+          "67108864"
+        ],
+        [
+          "net_write_timeout",
+          "60"
+        ],
+        [
+          "performance_schema",
+          "ON"
+        ],
+        [
+          "sql_mode",
+          "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
+        ],
+        [
+          "system_time_zone",
+          "UTC"
+        ],
+        [
+          "time_zone",
+          "SYSTEM"
+        ],
+        [
+          "transaction_isolation",
+          "REPEATABLE-READ"
+        ],
+        [
+          "transaction_read_only",
+          "OFF"
+        ],
+        [
+          "version_comment",
+          "Ferrolap"
+        ],
+        [
+          "wait_timeout",
+          "28800"
+        ]
+      ],
+      "extra": ""
+    },
+    {
+      "id": "show_full_columns_user_table",
+      "sql": "SHOW FULL COLUMNS FROM m7_bi_replay.orders",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "Field",
+        "Type",
+        "Collation",
+        "Null",
+        "Key",
+        "Default",
+        "Extra",
+        "Privileges",
+        "Comment"
+      ],
+      "columnTypes": [
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)"
+      ],
+      "rowCount": 3,
+      "rows": [
+        [
+          "id",
+          "INT",
+          null,
+          "NO",
+          "MUL",
+          null,
+          "",
+          "",
+          "pk"
+        ],
+        [
+          "label",
+          "VARCHAR(20)",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "amount",
+          "DECIMAL(10,2)",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ]
+      ],
+      "extra": ""
+    },
+    {
+      "id": "show_full_columns_information_schema_columns",
+      "sql": "SHOW FULL COLUMNS FROM information_schema.columns",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "Field",
+        "Type",
+        "Collation",
+        "Null",
+        "Key",
+        "Default",
+        "Extra",
+        "Privileges",
+        "Comment"
+      ],
+      "columnTypes": [
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)"
+      ],
+      "rowCount": 22,
+      "rows": [
+        [
+          "TABLE_CATALOG",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "TABLE_SCHEMA",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "TABLE_NAME",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "COLUMN_NAME",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "ORDINAL_POSITION",
+          "BIGINT",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "COLUMN_DEFAULT",
+          "VARCHAR(1024)",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "IS_NULLABLE",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "DATA_TYPE",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "CHARACTER_MAXIMUM_LENGTH",
+          "BIGINT",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "CHARACTER_OCTET_LENGTH",
+          "BIGINT",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "NUMERIC_PRECISION",
+          "BIGINT",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "NUMERIC_SCALE",
+          "BIGINT",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "DATETIME_PRECISION",
+          "BIGINT",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "CHARACTER_SET_NAME",
+          "VARCHAR(1024)",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "COLLATION_NAME",
+          "VARCHAR(1024)",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "COLUMN_TYPE",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "COLUMN_KEY",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "EXTRA",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "PRIVILEGES",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "COLUMN_COMMENT",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "GENERATION_EXPRESSION",
+          "VARCHAR(1024)",
+          null,
+          "NO",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ],
+        [
+          "SRS_ID",
+          "BIGINT",
+          null,
+          "YES",
+          "",
+          null,
+          "",
+          "",
+          ""
+        ]
+      ],
+      "extra": ""
+    },
+    {
+      "id": "show_warnings_after_unknown_set",
+      "sql": "SHOW WARNINGS",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "Level",
+        "Code",
+        "Message"
+      ],
+      "columnTypes": [
+        "VARCHAR(12)",
+        "INT(4)",
+        "VARCHAR(12)"
+      ],
+      "rowCount": 1,
+      "rows": [
+        [
+          "Warning",
+          "1193",
+          "Unknown system variable 'unknown_setting'"
+        ]
+      ],
+      "extra": "unknown_set_ok hasResultSet=false updateCount=0 jdbcWarnings=1 {1193/HY000 Unknown system variable 'unknown_setting'}"
+    },
+    {
+      "id": "select_connection_id",
+      "sql": "SELECT CONNECTION_ID()",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "CONNECTION_ID()"
+      ],
+      "columnTypes": [
+        "BIGINT UNSIGNED(-5)"
+      ],
+      "rowCount": 1,
+      "rows": [
+        [
+          "1"
+        ]
+      ],
+      "extra": ""
+    },
+    {
+      "id": "information_schema_schemata",
+      "sql": "SELECT * FROM information_schema.schemata ORDER BY SCHEMA_NAME",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "CATALOG_NAME",
+        "SCHEMA_NAME",
+        "DEFAULT_CHARACTER_SET_NAME",
+        "DEFAULT_COLLATION_NAME",
+        "SQL_PATH"
+      ],
+      "columnTypes": [
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)"
+      ],
+      "rowCount": 2,
+      "rows": [
+        [
+          "def",
+          "information_schema",
+          "utf8mb4",
+          "utf8mb4_general_ci",
+          null
+        ],
+        [
+          "def",
+          "m7_bi_replay",
+          "utf8mb4",
+          "utf8mb4_general_ci",
+          null
+        ]
+      ],
+      "extra": ""
+    },
+    {
+      "id": "information_schema_tables",
+      "sql": "SELECT * FROM information_schema.tables WHERE TABLE_SCHEMA = 'm7_bi_replay'",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "TABLE_CATALOG",
+        "TABLE_SCHEMA",
+        "TABLE_NAME",
+        "TABLE_TYPE",
+        "ENGINE",
+        "VERSION",
+        "ROW_FORMAT",
+        "TABLE_ROWS",
+        "AVG_ROW_LENGTH",
+        "DATA_LENGTH",
+        "MAX_DATA_LENGTH",
+        "INDEX_LENGTH",
+        "DATA_FREE",
+        "AUTO_INCREMENT",
+        "CREATE_TIME",
+        "UPDATE_TIME",
+        "CHECK_TIME",
+        "TABLE_COLLATION",
+        "CHECKSUM",
+        "CREATE_OPTIONS",
+        "TABLE_COMMENT"
+      ],
+      "columnTypes": [
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "BIGINT(-5)",
+        "VARCHAR(12)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "BIGINT(-5)",
+        "VARCHAR(12)",
+        "VARCHAR(12)"
+      ],
+      "rowCount": 1,
+      "rows": [
+        [
+          "def",
+          "m7_bi_replay",
+          "orders",
+          "BASE TABLE",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          ""
+        ]
+      ],
+      "extra": ""
+    },
+    {
+      "id": "information_schema_columns",
+      "sql": "SELECT * FROM information_schema.columns WHERE TABLE_SCHEMA = 'm7_bi_replay' AND TABLE_NAME = 'orders' ORDER BY ORDINAL_POSITION",
+      "ok": true,
+      "error": "",
+      "columns": [
+        "TABLE_CATALOG",
+        "TABLE_SCHEMA",
+        "TABLE_NAME",
+        "COLUMN_NAME",
+        "ORDINAL_POSITION",
+        "COLUMN_DEFAULT",
+        "IS_NULLABLE",
+        "DATA_TYPE",
+        "CHARACTER_MAXIMUM_LENGTH",
+        "CHARACTER_OCTET_LENGTH",
+        "NUMERIC_PRECISION",
+        "NUMERIC_SCALE",
+        "DATETIME_PRECISION",
+        "CHARACTER_SET_NAME",
+        "COLLATION_NAME",
+        "COLUMN_TYPE",
+        "COLUMN_KEY",
+        "EXTRA",
+        "PRIVILEGES",
+        "COLUMN_COMMENT",
+        "GENERATION_EXPRESSION",
+        "SRS_ID"
+      ],
+      "columnTypes": [
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "BIGINT(-5)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "BIGINT(-5)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "VARCHAR(12)",
+        "BIGINT(-5)"
+      ],
+      "rowCount": 3,
+      "rows": [
+        [
+          "def",
+          "m7_bi_replay",
+          "orders",
+          "id",
+          "1",
+          null,
+          "NO",
+          "int",
+          null,
+          null,
+          "10",
+          "0",
+          null,
+          null,
+          null,
+          "INT",
+          "MUL",
+          "",
+          "",
+          "pk",
+          "",
+          null
+        ],
+        [
+          "def",
+          "m7_bi_replay",
+          "orders",
+          "label",
+          "2",
+          null,
+          "YES",
+          "varchar",
+          "20",
+          "80",
+          null,
+          null,
+          null,
+          "utf8mb4",
+          "utf8mb4_general_ci",
+          "VARCHAR(20)",
+          "",
+          "",
+          "",
+          "",
+          "",
+          null
+        ],
+        [
+          "def",
+          "m7_bi_replay",
+          "orders",
+          "amount",
+          "3",
+          null,
+          "YES",
+          "decimal",
+          null,
+          null,
+          "10",
+          "2",
+          null,
+          null,
+          null,
+          "DECIMAL(10,2)",
+          "",
+          "",
+          "",
+          "",
+          "",
+          null
+        ]
+      ],
+      "extra": ""
+    }
+  ]
+}

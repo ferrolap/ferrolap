@@ -1,15 +1,16 @@
 use std::ops::ControlFlow;
 
 use ferrolap_catalog::{
-    BucketScheme, ColumnMeta, Ddl, KeysType, Orientation, TableDefinition, TableName,
-    ViewDefinition,
+    AddColumnDefinition, BucketScheme, ColumnMeta, ColumnPosition, Ddl, KeysType, Orientation,
+    TableDefinition, TableName, ViewDefinition,
 };
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
-    CharacterLength, ColumnDef, ColumnOption, CreateTableOptions, DataType, ExactNumberInfo,
-    ObjectName, ObjectType, Statement, TableConstraint, Visit, Visitor,
+    AlterTable, AlterTableOperation, CharacterLength, ColumnDef, ColumnOption, CreateTableOptions,
+    DataType, ExactNumberInfo, ObjectName, ObjectType, Statement, TableConstraint, Visit, Visitor,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -86,30 +87,29 @@ pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
 }
 
 pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
+    if words_match(parser, &["ALTER", "TABLE"]) {
+        assert!(consume_words(parser, &["ALTER", "TABLE"]));
+        return Some(alter_table(parser));
+    }
     for (words, feature, stage) in [
+        (&["CREATE", "INDEX"][..], "CREATE INDEX", "phase 2"),
         (
-            &["ALTER", "TABLE"][..],
-            "ALTER TABLE",
-            "phase 0 unsupported; ADD/DROP COLUMN may be supported in M7",
-        ),
-        (&["CREATE", "INDEX"], "CREATE INDEX", "phase 2"),
-        (
-            &["CREATE", "UNIQUE", "INDEX"],
+            &["CREATE", "UNIQUE", "INDEX"][..],
             "CREATE UNIQUE INDEX",
             SECONDARY_UNIQUE_STAGE,
         ),
         (
-            &["CREATE", "MATERIALIZED", "VIEW"],
+            &["CREATE", "MATERIALIZED", "VIEW"][..],
             "CREATE MATERIALIZED VIEW",
             "phase 4",
         ),
         (
-            &["CREATE", "DYNAMIC", "TABLE"],
+            &["CREATE", "DYNAMIC", "TABLE"][..],
             "CREATE DYNAMIC TABLE",
             "phase 4",
         ),
         (
-            &["CREATE", "EXTERNAL", "CATALOG"],
+            &["CREATE", "EXTERNAL", "CATALOG"][..],
             "CREATE EXTERNAL CATALOG",
             "optional M9 (phase 0) for read-only external catalogs",
         ),
@@ -327,6 +327,153 @@ fn truncate(parser: &mut Parser<'_>) -> ParsedDdl {
         if_exists: ast.if_exists,
     };
     Ok((Statement::Truncate(ast), ddl))
+}
+
+fn alter_table(parser: &mut Parser<'_>) -> ParsedDdl {
+    if parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]) {
+        return Err(unsupported("ALTER TABLE IF EXISTS", "no planned phase").into());
+    }
+    let name = parser.parse_object_name(false)?;
+    let table = table_name(&name)?;
+
+    if consume_words(parser, &["ADD"]) {
+        let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        let _column_keyword = parser.parse_keyword(Keyword::COLUMN);
+        // IF NOT EXISTS may also appear after COLUMN.
+        let if_not_exists =
+            if_not_exists || parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        return alter_add_column(parser, name, table, if_not_exists);
+    }
+    if consume_words(parser, &["DROP"]) {
+        let _column_keyword = parser.parse_keyword(Keyword::COLUMN);
+        let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+        return alter_drop_column(parser, name, table, if_exists);
+    }
+    Err(unsupported(
+        "ALTER TABLE",
+        "phase 0 unsupported; only ADD/DROP COLUMN is supported in M7",
+    )
+    .into())
+}
+
+fn alter_add_column(
+    parser: &mut Parser<'_>,
+    name: ObjectName,
+    table: TableName,
+    if_not_exists: bool,
+) -> ParsedDdl {
+    let def = parser.parse_column_def()?;
+    // Reject multi-column ADD: comma after column def means another operation.
+    if matches!(parser.peek_token_ref().token, Token::Comma) {
+        return Err(unsupported("ALTER TABLE with multiple operations", "no planned phase").into());
+    }
+    let position = parse_column_position(parser)?;
+    let column = validate_add_column(&def, position)?;
+    let ddl = Ddl::AlterTableAddColumn {
+        name: table,
+        if_not_exists,
+        column,
+    };
+    let ast = Statement::AlterTable(AlterTable {
+        name,
+        if_exists: false,
+        only: false,
+        operations: vec![AlterTableOperation::AddColumn {
+            column_keyword: true,
+            if_not_exists,
+            column_def: def,
+            column_position: None,
+        }],
+        location: None,
+        on_cluster: None,
+        table_type: None,
+        end_token: AttachedToken::empty(),
+    });
+    Ok((ast, ddl))
+}
+
+fn alter_drop_column(
+    parser: &mut Parser<'_>,
+    name: ObjectName,
+    table: TableName,
+    if_exists: bool,
+) -> ParsedDdl {
+    let column = parser.parse_identifier()?;
+    if matches!(parser.peek_token_ref().token, Token::Comma) {
+        return Err(
+            unsupported("ALTER TABLE DROP with multiple columns", "no planned phase").into(),
+        );
+    }
+    if consume_words(parser, &["CASCADE"]) || consume_words(parser, &["RESTRICT"]) {
+        return Err(unsupported("DROP COLUMN CASCADE/RESTRICT", "no planned phase").into());
+    }
+    let ddl = Ddl::AlterTableDropColumn {
+        name: table,
+        if_exists,
+        column: column.value.clone(),
+    };
+    let ast = Statement::AlterTable(AlterTable {
+        name,
+        if_exists: false,
+        only: false,
+        operations: vec![AlterTableOperation::DropColumn {
+            has_column_keyword: true,
+            column_names: vec![column],
+            if_exists,
+            drop_behavior: None,
+        }],
+        location: None,
+        on_cluster: None,
+        table_type: None,
+        end_token: AttachedToken::empty(),
+    });
+    Ok((ast, ddl))
+}
+
+fn parse_column_position(parser: &mut Parser<'_>) -> std::result::Result<ColumnPosition, DdlError> {
+    if parser.parse_keyword(Keyword::FIRST) {
+        return Ok(ColumnPosition::First);
+    }
+    if parser.parse_keyword(Keyword::AFTER) {
+        let ident = parser.parse_identifier()?;
+        return Ok(ColumnPosition::After(ident.value));
+    }
+    Ok(ColumnPosition::End)
+}
+
+fn validate_add_column(def: &ColumnDef, position: ColumnPosition) -> Result<AddColumnDefinition> {
+    let mut nullable = None;
+    let mut comment = None;
+    for option in &def.options {
+        match &option.option {
+            ColumnOption::Null if nullable.is_none() && option.name.is_none() => {
+                nullable = Some(true);
+            }
+            ColumnOption::NotNull if nullable.is_none() && option.name.is_none() => {
+                return Err(unsupported("ADD COLUMN NOT NULL", "no planned phase"));
+            }
+            ColumnOption::Comment(text) if comment.is_none() && option.name.is_none() => {
+                comment = Some(text.clone());
+            }
+            ColumnOption::Unique(_) => return Err(secondary_unique()),
+            ColumnOption::Default(_) => {
+                return Err(unsupported("ADD COLUMN DEFAULT", "no planned phase"));
+            }
+            other => {
+                return Err(unsupported(
+                    &format!("column option {other}"),
+                    "no planned phase",
+                ));
+            }
+        }
+    }
+    Ok(AddColumnDefinition {
+        name: def.name.value.clone(),
+        logical_type: logical_type(def)?,
+        nullable: nullable.unwrap_or(true),
+        comment,
+        position,
+    })
 }
 
 fn create_table(parser: &mut Parser<'_>) -> ParsedDdl {
@@ -976,6 +1123,75 @@ mod tests {
     }
 
     #[test]
+    fn parses_alter_add_and_drop_column() {
+        let statements = parse_statements(
+            "ALTER TABLE t ADD COLUMN b INT;              ALTER TABLE t ADD IF NOT EXISTS `C` BIGINT NULL FIRST;              ALTER TABLE t ADD d DATE AFTER b;              ALTER TABLE db.t DROP COLUMN IF EXISTS b;              ALTER TABLE t DROP a",
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 5);
+        match &statements[0] {
+            ParsedStatement::Ddl(Ddl::AlterTableAddColumn {
+                name,
+                if_not_exists: false,
+                column,
+            }) => {
+                assert_eq!(name.table, "t");
+                assert_eq!(column.name, "b");
+                assert!(column.nullable);
+                assert_eq!(column.position, ColumnPosition::End);
+            }
+            other => panic!("expected ADD COLUMN, got {other:?}"),
+        }
+        match &statements[1] {
+            ParsedStatement::Ddl(Ddl::AlterTableAddColumn {
+                if_not_exists: true,
+                column,
+                ..
+            }) => {
+                assert_eq!(column.name, "C");
+                assert_eq!(column.position, ColumnPosition::First);
+            }
+            other => panic!("expected ADD IF NOT EXISTS, got {other:?}"),
+        }
+        match &statements[2] {
+            ParsedStatement::Ddl(Ddl::AlterTableAddColumn { column, .. }) => {
+                assert_eq!(column.name, "d");
+                assert_eq!(column.position, ColumnPosition::After("b".into()));
+            }
+            other => panic!("expected ADD AFTER, got {other:?}"),
+        }
+        match &statements[3] {
+            ParsedStatement::Ddl(Ddl::AlterTableDropColumn {
+                name,
+                if_exists: true,
+                column,
+            }) => {
+                assert_eq!(name.database.as_deref(), Some("db"));
+                assert_eq!(column, "b");
+            }
+            other => panic!("expected DROP IF EXISTS, got {other:?}"),
+        }
+        match &statements[4] {
+            ParsedStatement::Ddl(Ddl::AlterTableDropColumn {
+                if_exists: false,
+                column,
+                ..
+            }) => assert_eq!(column, "a"),
+            other => panic!("expected DROP, got {other:?}"),
+        }
+
+        let err = parse_statements("ALTER TABLE t ADD COLUMN b INT NOT NULL").unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        assert!(err.message().contains("NOT NULL"), "{err}");
+        let err = parse_statements("ALTER TABLE t ADD COLUMN b INT DEFAULT NULL").unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        let err = parse_statements("ALTER TABLE t DROP COLUMN a, b").unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        let err = parse_statements("ALTER TABLE t ADD COLUMN b INT, ADD COLUMN c INT").unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+    }
+
+    #[test]
     fn unsupported_ddl_and_dml_report_planned_phases() {
         for (sql, feature, stage) in [
             (
@@ -988,8 +1204,16 @@ mod tests {
                 "AGGREGATE KEY",
                 "phase 1–2",
             ),
-            ("ALTER TABLE t ADD COLUMN b INT", "ALTER TABLE", "M7"),
-            ("ALTER TABLE t DROP COLUMN a", "ALTER TABLE", "M7"),
+            (
+                "ALTER TABLE t RENAME TO u",
+                "ALTER TABLE",
+                "phase 0 unsupported; only ADD/DROP COLUMN is supported in M7",
+            ),
+            (
+                "ALTER TABLE IF EXISTS t ADD COLUMN b INT",
+                "ALTER TABLE IF EXISTS",
+                "no planned phase",
+            ),
             ("CREATE INDEX idx ON t(a)", "CREATE INDEX", "phase 2"),
             (
                 "CREATE UNIQUE INDEX idx ON t(a)",

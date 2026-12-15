@@ -24,6 +24,7 @@ mod budget;
 mod commit;
 mod compaction;
 mod faults;
+mod field_id_adapter;
 mod handle;
 mod objects;
 mod parquet_exec;
@@ -47,6 +48,7 @@ pub use commit::ColumnarCommitter;
 pub use faults::{FaultInjector, FaultPoint};
 pub use ferrolap_storage_api::STORAGE_OBJECT_STORE_URL;
 pub use ferrolap_storage_api::{SnapshotCache, SnapshotCacheMetrics};
+pub use field_id_adapter::FieldIdPhysicalExprAdapterFactory;
 pub use parquet_exec::{build_parquet_exec, storage_object_store_url};
 pub use segment::{
     SCHEMA_VERSION_KEY, SEGMENT_FORMAT_KEY, SEGMENT_FORMAT_PARQUET_V0, TABLE_ID_KEY,

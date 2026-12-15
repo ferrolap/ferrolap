@@ -1,0 +1,77 @@
+{
+  "greeting": {
+    "plugin": "",
+    "capability": 2868905984
+  },
+  "auth_result": "OK",
+  "steps": [
+    {
+      "step": "COM_INIT_DB m7_jdbc_probe",
+      "responses": [
+        {
+          "kind": "OK",
+          "hex": "00000002000000"
+        }
+      ]
+    },
+    {
+      "step": "COM_STMT_EXECUTE 未知 statement id 9999",
+      "responses": [
+        {
+          "kind": "ERR",
+          "errno": 1047,
+          "sqlstate": "08S01",
+          "message": "Unknown command",
+          "hex": "ff1704233038533031556e6b6e6f776e20636f6d6d616e64"
+        }
+      ]
+    },
+    {
+      "step": "COM_STMT_PREPARE SELECT id FROM t WHERE id = ?",
+      "statement_id": 1,
+      "responses_hex": [
+        "000100000001000100000000",
+        "03646566000000023f31000c2d0000040000fd0000000000",
+        "fe00000200",
+        "03646566000000026964000c3f000b000000030000000000",
+        "fe00000200"
+      ]
+    },
+    {
+      "step": "COM_STMT_CLOSE statement id 1（协议规定无响应）"
+    },
+    {
+      "step": "COM_STMT_EXECUTE 已关闭的 statement id 1",
+      "responses": [
+        {
+          "kind": "ERR",
+          "errno": 1047,
+          "sqlstate": "08S01",
+          "message": "Unknown command",
+          "hex": "ff1704233038533031556e6b6e6f776e20636f6d6d616e64"
+        }
+      ]
+    },
+    {
+      "step": "COM_QUERY SELECT 1（检查连接是否仍可用）",
+      "responses": [
+        {
+          "kind": "packet",
+          "first_byte": 1,
+          "length": 1,
+          "hex": "01"
+        },
+        {
+          "kind": "packet",
+          "first_byte": 3,
+          "length": 23,
+          "hex": "036465660000000131000c3f0014000000080100000000"
+        },
+        {
+          "kind": "EOF",
+          "hex": "fe00000200"
+        }
+      ]
+    }
+  ]
+}

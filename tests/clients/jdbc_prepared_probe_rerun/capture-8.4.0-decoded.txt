@@ -1,0 +1,42 @@
+[  1] conn=1 C->S seq=1 <认证应答字节，不记录>
+[  3] conn=1 C->S COM_QUERY sql=/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb...
+[ 26] conn=1 C->S COM_QUERY sql=SET character_set_results = NULL
+[ 28] conn=1 C->S COM_QUERY sql=SET autocommit=1
+[ 30] conn=1 C->S COM_QUERY sql=CREATE DATABASE IF NOT EXISTS m7_jdbc_probe
+[ 32] conn=1 C->S COM_QUERY sql=USE m7_jdbc_probe
+[ 34] conn=1 C->S COM_QUERY sql=DROP TABLE IF EXISTS t
+[ 36] conn=1 C->S COM_QUERY sql=CREATE TABLE t (id INT, name VARCHAR(32)) DUPLICATE KEY (id)
+[ 38] conn=1 C->S COM_QUERY sql=INSERT INTO t VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')
+[ 40] conn=1 C->S COM_STMT_PREPARE sql=SELECT id, name FROM t ORDER BY id
+[ 41] conn=1 S->C PREPARE_OK stmt_id=1 column_count=2 param_count=0
+[ 44] conn=1 C->S COM_STMT_EXECUTE stmt_id=1 flags=0 payload=17010000000001000000
+[ 45] conn=1 S->C EXECUTE 结果集首包（列数）=2
+[ 52] conn=1 C->S COM_STMT_CLOSE stmt_id=1
+[ 53] conn=1 C->S COM_STMT_PREPARE sql=SELECT id, name FROM t WHERE id = ?
+[ 54] conn=1 S->C PREPARE_OK stmt_id=2 column_count=2 param_count=1
+[ 58] conn=1 C->S COM_STMT_EXECUTE stmt_id=2 flags=0 payload=170200000000010000000001030002000000
+[ 59] conn=1 S->C EXECUTE 结果集首包（列数）=2
+[ 64] conn=1 C->S COM_STMT_CLOSE stmt_id=2
+[ 65] conn=1 C->S COM_STMT_PREPARE sql=SELECT id, name FROM t WHERE id = ?
+[ 66] conn=1 S->C PREPARE_OK stmt_id=3 column_count=2 param_count=1
+[ 70] conn=1 C->S COM_STMT_EXECUTE stmt_id=3 flags=0 payload=170300000000010000000001030001000000
+[ 71] conn=1 S->C EXECUTE 结果集首包（列数）=2
+[ 76] conn=1 C->S COM_STMT_CLOSE stmt_id=3
+[ 77] conn=1 C->S COM_STMT_PREPARE sql=SELECT id FROM t WHERE id = ?
+[ 78] conn=1 S->C PREPARE_OK stmt_id=4 column_count=1 param_count=1
+[ 81] conn=1 C->S COM_STMT_CLOSE stmt_id=4
+[ 82] conn=1 C->S COM_QUIT
+[ 84] conn=2 C->S seq=1 <认证应答字节，不记录>
+[ 86] conn=2 C->S COM_QUERY sql=/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb...
+[109] conn=2 C->S COM_QUERY sql=SET character_set_results = NULL
+[111] conn=2 C->S COM_QUERY sql=SET autocommit=1
+[113] conn=2 C->S COM_QUIT
+
+conn=1 COM_QUERY x8
+conn=1 COM_QUIT x1
+conn=1 COM_STMT_CLOSE x4
+conn=1 COM_STMT_EXECUTE x3
+conn=1 COM_STMT_PREPARE x4
+conn=2 COM_QUERY x3
+conn=2 COM_QUIT x1
+server ERR packets: 0
