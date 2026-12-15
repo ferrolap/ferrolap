@@ -19,6 +19,9 @@
 | `substring_index(text, delimiter, count)` | 字符串。正数取左侧，负数取右侧，零或空分隔符返回空字符串。分隔符区分大小写。重叠分隔符使用从左开始的非重叠匹配。 |
 | `extract(field FROM value)` | 复用 DataFusion 的 `date_part`。`YEAR` / `MONTH` / `DAY` / `SECOND` 等字段返回 32 位整数，`EPOCH` 返回 64 位浮点。NULL 列值返回 NULL；无类型的 `EXTRACT(YEAR FROM NULL)` 在 DataFusion 55.3.0 下报错。M2 为让 TPC-H 派生查询能执行而提供，不列入首批 15 组兼容承诺。 |
 | `substring(text FROM start FOR length)` | 复用 DataFusion 的 `substr`。`FROM` / `FOR` 按字符（非字节）计位，从 1 起算。零或负起点、负长度沿用 DataFusion 55.3.0 行为（如 `FROM 0 FOR 3` 取前 2 个字符，`FROM -2` 返回整串，负长度报错），与 MySQL 是否一致未作结论。M2 为让 TPC-H 派生查询能执行而提供，不列入首批 15 组兼容承诺。 |
+| `length(text)` | 32 位整数。按 UTF-8 字节计数，多字节字符按它占用的字节数计算，例如 `length('é')` 为 2，`length('日本語')` 为 9。参数是二进制时返回字节数。其他类型的参数先转换为字符串再计数。NULL 返回 NULL，空字符串返回 0。对字符串的结果与 `octet_length` 相同。M8 按[计数单位裁定](../../design/decisions/2026-12-15-m8-length-counting-unit.md)补入。 |
+| `char_length(text)`、`character_length(text)` | 32 位整数。复用 DataFusion 的 `character_length`，按 Unicode 标量值（字符）计数，例如 `char_length('é')` 为 1，`char_length('日本語')` 为 3。NULL 返回 NULL，空字符串返回 0。 |
+| `octet_length(text)` | 32 位整数。复用 DataFusion 的 `octet_length`，按 UTF-8 字节计数。NULL 返回 NULL，空字符串返回 0。 |
 | `database()` | 当前库名，未选库时返回 NULL。 |
 | `version()` | 字符串 `8.0.0-Ferrolap-<crate version>`。 |
 | `connection_id()` | 当前 MySQL 协议连接的无符号 64 位 ID。同一连接上多次查询编号不变，不同连接的编号不同。 |
@@ -37,6 +40,7 @@ MySQL 会话中的首批清单采用 MySQL 语义。以下名字覆盖了 DataFu
 | `date_format` | `date_format(value, format)`，`to_char` 的别名，格式采用 Chrono 语法 | `to_char(value, format)` |
 | `from_unixtime` | `from_unixtime(seconds: Int64 [, timezone: Utf8])`，返回秒级时间戳 | `to_timestamp_seconds(seconds)`。如需给结果指定时区，可用 `arrow_cast(to_timestamp_seconds(seconds), 'Timestamp(Second, Some("UTC"))')`。 |
 | `ifnull` | `ifnull(value, fallback)`，`nvl` 的别名 | `nvl(value, fallback)` |
+| `length` | `length(text)`，`character_length` 的别名，按字符计数 | `character_length(text)` 或 `char_length(text)`（按字符计数）；`octet_length(text)`（按字节计数） |
 | `substring_index` | `substring_index(text, delimiter, count: Int64)`，`substr_index` 的别名 | `substr_index(text, delimiter, count)` |
 | `version` | `version()`，返回 DataFusion 版本及平台 | `datafusion_version()` |
 
