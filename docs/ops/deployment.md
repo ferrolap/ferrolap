@@ -42,7 +42,7 @@ last_updated: 2026-12-15
 使用仓库 `rust-toolchain.toml` 指定的工具链（Rust 1.100.0）：
 
 ```bash
-cargo build --release -p ferrolap-server --bin ferrolapd
+cargo build --release --bin ferrolapd
 ```
 
 产物为 `target/release/ferrolapd`。
