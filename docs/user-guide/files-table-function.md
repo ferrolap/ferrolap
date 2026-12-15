@@ -86,7 +86,7 @@ storage.files_allowed_dirs entries must be local directories
 
 ## 当前限制
 
-- 只写入明细（Duplicate）、列存表。对未实现的唯一键表、主键表执行 `INSERT ... FILES()` 时返回 `Unsupported`（协议错误码 1235 / 42000），消息为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`。不会按明细表静默追加。
+- 只写入明细（Duplicate）、列存表。对未实现的唯一键表、主键表执行 `INSERT ... FILES()` 时会被拒绝（协议错误码 1235 / 42000），消息为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`。不会按明细表静默追加。
 - 主键 / 唯一键表上的按键写入属于后续阶段。
 - `INSERT ... FROM FILES()` 没有单独的 strict 会话变量。
 - 该语句同时占用一个查询名额和一个导入名额（`max_concurrent_queries` 与 `max_concurrent_loads`）。
@@ -113,7 +113,7 @@ CREATE TABLE orders (
   id BIGINT,
   name VARCHAR(64),
   amount DECIMAL(18, 2)
-);
+) DUPLICATE KEY (id);
 
 INSERT INTO orders
 SELECT * FROM FILES(

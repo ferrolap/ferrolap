@@ -26,7 +26,7 @@ last_updated: 2026-12-07
 - `INSERT INTO t [(列名)] SELECT ...`（从已有表或查询结果读取）
 - `INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='csv'|'parquet')`：读一个本地文件。也可以 `SELECT ... FROM FILES(...)` 而不写入表。目录必须先写入 `storage.files_allowed_dirs`；该列表默认为空，空列表会拒绝 `FILES()`。路径先规范化，再按目录边界对照白名单。`format='csv'` 时默认分隔符是制表符，第一行是数据；需要别的单字节分隔符时写 `column_separator`。详见 [FILES() 表函数](./files-table-function.md)。
 
-主键表、唯一键表，或带非空 `primary_key`、`orientation=row` 的表，写入会返回 `Unsupported`。经协议时对应错误码 **1235 / 42000**，消息为：
+主键表、唯一键表，或带非空 `primary_key`、`orientation=row` 的表，写入会被拒绝。经 MySQL 协议时错误码为 **1235 / 42000**，消息为：
 
 ```text
 phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1
@@ -53,7 +53,7 @@ phase 0 has not implemented primary key / unique key table writes; they take eff
 
 以下项目即使在后续设计中出现，也**不是**本里程碑已经交付的能力，当前更不应写成已发布能力：
 
-- Stream Load 两阶段提交（只预留接口；请求带 `two_phase_commit: true` 时计划返回 `Unsupported`，响应里 `TwoPhaseCommit` 恒为 `"false"`）
+- Stream Load 两阶段提交（只预留接口；请求带 `two_phase_commit: true` 时返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `two_phase_commit is not supported in this version`；响应里 `TwoPhaseCommit` 恒为 `"false"`）
 - `FILES()` 的通配、对象存储路径，以及外部凭证 / Secret
 - `FILES()` 的 JSON / NDJSON（P-5 仍是 M6 验收项，当前调用会失败）
 - `FILES()` 的 `skip_header`、`enclose`、`escape`

@@ -95,7 +95,7 @@ Unsupported statements usually return 1235 / 42000, and the error message names 
 | `ALTER TABLE` operations other than `ADD` / `DROP COLUMN` (such as rename or type change) | Returns 1235 | Create a new table and load the data again |
 | Materialized views, Dynamic Table | Returns 1235 | Use regular views or aggregate at query time |
 | External Catalog | Returns 1235 | — |
-| `LARGEINT`, unsigned integer columns, `ARRAY` / `MAP` / `STRUCT` | Table creation fails with an unsupported type error (1210) | For large integers, use `BIGINT` or `DECIMAL(38, s)` |
+| `LARGEINT`, unsigned integer columns, `ARRAY` / `MAP` / `STRUCT` | Table creation fails with an unsupported type error (1210) | For large integers, `BIGINT` or `DECIMAL(38, s)` (**suggested**, **pending confirmation**) |
 | Multi-statement transactions | `BEGIN` / `COMMIT` / `ROLLBACK` are accepted, but each statement commits independently, and `ROLLBACK` does not undo writes that have been executed | Do not rely on rollback |
 | Wire protocols other than the MySQL protocol, Arrow Flight SQL | Not provided | Use a MySQL protocol client |
 

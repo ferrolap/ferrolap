@@ -177,11 +177,13 @@ The following forms return 1235 / 42000:
 - Multiple operations in one statement, or one `DROP` listing several column names.
 - `ALTER TABLE IF EXISTS`.
 - Other forms such as rename, column type change, sort key change, and distribution change.
-- Partition and index forms of `ALTER TABLE` are currently not recognized as unsupported statements and fail under other rules instead:
-  - `ALTER TABLE t ADD PARTITION p1 VALUES LESS THAN (10)` is treated as `ADD COLUMN` and returns 1210 / HY000 with the message `column 'PARTITION' has unsupported or invalid type p1`.
-  - `ALTER TABLE t ADD INDEX idx (a)` is likewise treated as `ADD COLUMN` and returns 1210 / HY000 with the message `column 'INDEX' has unsupported or invalid type idx(a)`.
-  - `ALTER TABLE t DROP PARTITION p1` returns 1064 / 42000 (syntax error).
 - `ADD` / `DROP COLUMN` on a view.
+
+Partition and index forms of `ALTER TABLE` are currently not recognized as unsupported statements. They do not return 1235 / 42000 and fail under other rules instead:
+
+- `ALTER TABLE t ADD PARTITION p1 VALUES LESS THAN (10)` is treated as `ADD COLUMN` and returns 1210 / HY000 with the message `column 'PARTITION' has unsupported or invalid type p1`.
+- `ALTER TABLE t ADD INDEX idx (a)` is likewise treated as `ADD COLUMN` and returns 1210 / HY000 with the message `column 'INDEX' has unsupported or invalid type idx(a)`.
+- `ALTER TABLE t DROP PARTITION p1` returns 1064 / 42000 (syntax error) with the message `sql parser error: Expected: end of statement, found: p1 at Line: 1, Column: 30`.
 
 If the table does not exist, the statement returns 1146 / 42S02.
 

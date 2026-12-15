@@ -30,7 +30,9 @@ PUT /api/{db}/{table}/_stream_load
 
 `ferrolapd` 监听 `http.port`，默认 **8030**。`http.enabled` 默认为 true。
 
-本里程碑只注册 **PUT**。POST 不会进入该导入路径。
+本里程碑只注册 **PUT**。POST 和 GET 返回 **405**，响应头为 `Allow: PUT`，不会进入该导入路径。curl 用 `--data-binary` 而不写 `-X PUT` 时发出的是 POST，同样得到 405。
+
+下文所说的请求「失败」，除另有说明外，客户端看到的都是 HTTP 200，响应 JSON 的 `Status` 为 `Fail`，原因写在 `Message` 中。
 
 一次 Stream Load 对应一次快照提交。
 
@@ -53,14 +55,14 @@ PUT /api/{db}/{table}/_stream_load
 | 请求头 | 行为 |
 | --- | --- |
 | `label` | 幂等键，在同一库内唯一，保留 3 天。详见下文「label 幂等」。 |
-| `format` | 省略或 `csv` 表示 CSV。`json` 表示 JSON。其他值返回 `Unsupported`。 |
+| `format` | 省略或 `csv` 表示 CSV。`json` 表示 JSON。其他值失败，`Status` 为 `Fail`，例如 `format: parquet` 的 `Message` 为 `format=parquet is not supported`。 |
 | `column_separator` | CSV 列分隔符。默认是制表符 `\t`。 |
 | `row_delimiter` | CSV 行分隔符。默认是 `\n`。`line_delimiter` 是已实现的别名。两者都写上且值不同时，请求失败。 |
-| `columns` | 阶段 0 只做**列名映射**，CSV 与 JSON 共用同一套名字解析。列出的名字是要装入的列子集；没有列出的列取 NULL，即使 JSON 里有对应的键也不读。名字不存在返回列不存在，名字重复返回 `InvalidArgument`。值中含 `=` 的表达式返回 `Unsupported`；`where` 请求头同样返回 `Unsupported`。表达式与 `where` 尚未提供。 |
+| `columns` | 阶段 0 只做**列名映射**，CSV 与 JSON 共用同一套名字解析。列出的名字是要装入的列子集；没有列出的列取 NULL，即使 JSON 里有对应的键也不读。名字不存在返回列不存在，名字重复失败（`Message`：`stream load column 'id' is listed more than once`）。值中含 `=` 的表达式失败（`Message`：`stream load columns expressions are not supported in this version`）；`where` 请求头同样失败（`Message`：`stream load where is not supported in this version`）。表达式与 `where` 尚未提供。 |
 | `skip_header` | 跳过 CSV 文件头部的行数。`skip_lines` 是已实现的别名。两者都写上且值不同时，请求失败。 |
 | `enclose` / `escape` | CSV 的包围符与转义符，均为单字节字符。 |
-| `strip_outer_array` | JSON 数组开关，默认 false。为 true 时请求体是一个数组。与 `read_json_by_line=true` 同时出现时，解析请求头即以 `InvalidArgument` 拒绝，此时还没有占 label。省略 `format` 或 `format=csv` 时，值为 true（或 `1`）同样拒绝；值为 false 时仍按未知请求头忽略，并写入 `Warnings`。 |
-| `read_json_by_line` | NDJSON 开关，默认 false。为 true 时按 `\n` 分隔的一行一个对象读取，紧挨在 `\n` 前的 `\r` 不计入该行字节数。与 `strip_outer_array=true` 同时出现时，解析请求头即以 `InvalidArgument` 拒绝，此时还没有占 label。省略 `format` 或 `format=csv` 时，值为 true（或 `1`）同样拒绝；值为 false 时仍按未知请求头忽略，并写入 `Warnings`。 |
+| `strip_outer_array` | JSON 数组开关，默认 false。为 true 时请求体是一个数组。与 `read_json_by_line=true` 同时出现时，解析请求头即失败（`Message`：`strip_outer_array and read_json_by_line cannot both be true`），此时还没有占 label。省略 `format` 或 `format=csv` 时，值为 true（或 `1`）同样失败（`Message`：`header 'strip_outer_array' is not valid for format=csv`）；值为 false 时仍按未知请求头忽略，并写入 `Warnings`。 |
+| `read_json_by_line` | NDJSON 开关，默认 false。为 true 时按 `\n` 分隔的一行一个对象读取，紧挨在 `\n` 前的 `\r` 不计入该行字节数。与 `strip_outer_array=true` 同时出现时，解析请求头即失败（消息同上一行），此时还没有占 label。省略 `format` 或 `format=csv` 时，值为 true（或 `1`）同样失败（`Message`：`header 'read_json_by_line' is not valid for format=csv`）；值为 false 时仍按未知请求头忽略，并写入 `Warnings`。 |
 | `max_filter_ratio` | 过滤行比例上限，默认 **0**。计算为 `Filtered / (Filtered + Loaded)`；超过阈值则整次导入失败，中途超限时提前失败。取值须为 `0`～`1` 的十进制小数，不接受科学计数法；超过 6 位的小数向下截断到 1e-6。 |
 | `strict_mode` | 默认 `false`。为 `false` 时，类型转换失败的非 NULL 值写入可空列会变成 NULL，且不计入过滤行；为 `true` 时，这类行计为过滤行。列数不匹配、`VARCHAR` 超长始终计为过滤行，与该开关无关。向 `NOT NULL` 列写入 NULL 也始终过滤。 |
 | `timeout` | 单位是秒。省略时使用 `http.stream_load_default_timeout`（默认 10 分钟），不是写死的 600 秒。上限是 `http.stream_load_max_timeout`（默认 30 分钟）与 `storage.txn_timeout` 中较小的一个。超过上限时按上限截断，导入继续，响应带 `Warnings`。 |
@@ -70,9 +72,9 @@ PUT /api/{db}/{table}/_stream_load
 
 - 语义性的不支持请求头（`merge_type`、`partial_columns`、`partitions`、`delete`、`sequence_col`、`hidden_columns`）**返回错误**，不会被静默忽略。
 - 其余普通的未知请求头**被忽略**，并在响应的 `Warnings` 与 `Message` 中列出。
-- `columns` 表达式与 `where` 在阶段 0 返回 `Unsupported`（见上表）。
+- `columns` 表达式与 `where` 在阶段 0 失败，`Status` 为 `Fail`（消息见上表）。
 
-`format=json` 时如果带了 CSV 专用请求头（`column_separator`、`row_delimiter` / `line_delimiter`、`enclose`、`escape`、`skip_header` / `skip_lines`），解析请求头即以 `InvalidArgument` 拒绝，此时还没有占 label。
+`format=json` 时如果带了 CSV 专用请求头（`column_separator`、`row_delimiter` / `line_delimiter`、`enclose`、`escape`、`skip_header` / `skip_lines`），解析请求头即失败，此时还没有占 label。例如带 `column_separator` 时 `Message` 为 `header 'column_separator' is not valid for format=json`。
 
 `jsonpaths`、`json_root` 是后续能力，当前仍按未知请求头忽略并写入 `Warnings`。`compress_type` 不在本里程碑范围。`timezone` 与会话时区的对齐尚未确定，本文不描述其行为。
 
@@ -151,8 +153,8 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 
 ## 表模型与两阶段提交
 
-- 只写入明细（Duplicate）、列存表。对未实现的唯一键表、主键表，必须明确报错，不得按明细表静默追加。`run_stream_load` 在开始事务前调用 `ensure_stream_load_allowed`。对应消息为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`（1235 / 42000）。
-- **两阶段提交不在本里程碑提供**，只预留接口。请求带 `two_phase_commit: true` 时返回 `Unsupported`，消息为 `two_phase_commit is not supported in this version`。无论是否带该请求头，响应中的 `TwoPhaseCommit` **恒为** `"false"`。
+- 只写入明细（Duplicate）、列存表。对未实现的唯一键表、主键表，必须明确报错，不得按明细表静默追加。Stream Load 实测返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`。经 MySQL 协议时，同一消息对应 **1235 / 42000**。
+- **两阶段提交不在本里程碑提供**，只预留接口。请求带 `two_phase_commit: true` 时返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `two_phase_commit is not supported in this version`。无论是否带该请求头，响应中的 `TwoPhaseCommit` **恒为** `"false"`。
 
 ## 格式、资源与错误行
 

@@ -98,7 +98,7 @@ Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrola
 
 ## 手动 Compaction：`POST /api/{db}/{table}/_compact`
 
-该路径调用 `Engine::start_data_compaction`，与 SQL `ADMIN COMPACT TABLE` 共用启动接口。鉴权同 Stream Load，不读取 `storage.compaction.enabled`。立即返回 JSON，不等待合并结束。HTTP 状态码是 200：
+该路径与 SQL `ADMIN COMPACT TABLE` 共用同一启动入口。鉴权同 Stream Load，不读取 `storage.compaction.enabled`。立即返回 JSON，不等待合并结束。HTTP 状态码是 200：
 
 - 已启动：`Status` 为 `Success`，`TxnId` 为新的维护事务编号，`Message` 为 `compaction started`。
 - 同一表已有任务：`Status` 为 `Success`，`TxnId` 为进行中的维护事务编号，`Message` 为 `compaction already running`。
@@ -109,7 +109,7 @@ Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrola
 
 ## 本里程碑不提供的 HTTP 路径
 
-两阶段提交相关的 `/api/transaction/*` **不在本里程碑提供**。请求头 `two_phase_commit: true` 会返回不支持，响应里 `TwoPhaseCommit` 恒为 `"false"`。不要把这些路径当作已发布接口。
+两阶段提交相关的 `/api/transaction/*` **不在本里程碑提供**。请求头 `two_phase_commit: true` 会返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `two_phase_commit is not supported in this version`；响应里 `TwoPhaseCommit` 恒为 `"false"`。不要把这些路径当作已发布接口。
 
 ## 相关参考
 
