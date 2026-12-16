@@ -609,3 +609,170 @@ fn default_compaction_config_keeps_data_compaction_off() {
     assert!(cfg.storage.compaction.manifest_merge);
     assert_eq!(cfg.storage.compaction.max_manifests, 64);
 }
+
+/// 「合并产物已写出、表头尚未发布」窗口：`merge_manifests` 已把新 Manifest
+/// 写到对象存储，但尚未走 `CommitOp::Replace`；此间表头与可见行不变，并发
+/// 查询读到合并前状态；提交成功后 Manifest 数下降。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_product_exists_before_head_publish_keeps_readers_on_old_snapshot() {
+    let engine = engine_with("[storage.compaction]\nmanifest_merge = false\n");
+    let session = prepare(&engine).await;
+    for id in 1..=4 {
+        insert_row(&session, id).await;
+    }
+    let table = first_table(&engine).await;
+    let before_head = {
+        let (head, snapshot) = current_snapshot(&engine, table).await;
+        assert!(snapshot.manifests.len() > 2, "need overflow to merge");
+        head
+    };
+    let before_count = manifest_count(&engine, table).await;
+    let before_rows = count_star(&session).await;
+
+    let (head, snapshot) = current_snapshot(&engine, table).await;
+    let selected = select_manifests_to_merge(&snapshot.manifests, 2).expect("need merge group");
+    let meta = engine.catalog.get_table(table).await.unwrap().unwrap();
+    let handle = engine.format.open(&meta, engine.objects.clone()).unwrap();
+    let txn_handle = engine
+        .transactions
+        .begin(BeginTxn {
+            db: meta.db_id,
+            tables: vec![table],
+            kind: TxnKind::ManifestMerge,
+            label: None,
+            timeout: Duration::from_secs(60),
+            ext: Default::default(),
+        })
+        .await
+        .unwrap();
+    let pending = handle
+        .merge_manifests(txn_handle.txn(), &head, &selected)
+        .await
+        .unwrap();
+    let CommitOp::Replace { add, remove, .. } = &pending.op else {
+        panic!("expected Replace");
+    };
+    let merged_path = add[0].path.clone();
+    assert!(
+        !remove.is_empty(),
+        "Replace must list the Manifests being merged away"
+    );
+    engine
+        .objects
+        .head(&ObjectPath::from(merged_path.as_str()))
+        .await
+        .expect("合并产物应已写出");
+
+    // 表头尚未发布：版本与可见行保持合并前。
+    let (mid_head, mid_snapshot) = current_snapshot(&engine, table).await;
+    assert_eq!(mid_head.version, before_head.version);
+    assert_eq!(mid_head.snapshot_path, before_head.snapshot_path);
+    assert_eq!(mid_snapshot.manifests.len(), before_count);
+    assert_eq!(count_star(&session).await, before_rows);
+    assert!(
+        mid_snapshot
+            .manifests
+            .iter()
+            .all(|item| item.path != merged_path),
+        "未发布前当前 Snapshot 不得引用合并产物"
+    );
+
+    // 并发查询仍读旧快照。
+    let probe = engine.open_embedded_session();
+    probe.execute_sql("USE Db").await.unwrap();
+    assert_eq!(count_star(&probe).await, before_rows);
+
+    match engine
+        .committer
+        .commit(
+            table,
+            pending,
+            engine.transactions.commit_extras(&txn_handle),
+        )
+        .await
+        .unwrap()
+    {
+        CommitOutcome::Committed(committed) => {
+            engine
+                .transactions
+                .on_committed(txn_handle, &(&committed).into());
+            assert!(committed.version.0 > before_head.version.0);
+        }
+        other => panic!("expected Committed, got {other:?}"),
+    }
+
+    let after_count = manifest_count(&engine, table).await;
+    assert!(
+        after_count < before_count,
+        "发布后 Manifest 数应下降: before={before_count} after={after_count}"
+    );
+    assert_eq!(count_star(&session).await, before_rows);
+    let (after_head, after_snapshot) = current_snapshot(&engine, table).await;
+    assert!(
+        after_snapshot
+            .manifests
+            .iter()
+            .any(|item| item.path == merged_path),
+        "发布后当前 Snapshot 应引用合并产物"
+    );
+    assert_ne!(after_head.snapshot_path, before_head.snapshot_path);
+}
+
+/// 同步收口入口在 `Replace` 发布前被取消：合并产物已写出，表头不动，事务被
+/// abort；产物留给 GC。`merge_due_manifests` 是测试与同步收口入口，不是对外
+/// 请求路径（#102 / #85 需确认项）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_before_replace_publish_leaves_product_and_aborts_txn() {
+    let engine = engine_with("[storage.compaction]\nmanifest_merge = false\n");
+    let session = prepare(&engine).await;
+    for id in 1..=4 {
+        insert_row(&session, id).await;
+    }
+    let table = first_table(&engine).await;
+    let (head, snapshot) = current_snapshot(&engine, table).await;
+    let before_version = head.version;
+    let selected = select_manifests_to_merge(&snapshot.manifests, 2).expect("need merge group");
+    let meta = engine.catalog.get_table(table).await.unwrap().unwrap();
+    let handle = engine.format.open(&meta, engine.objects.clone()).unwrap();
+    let txn_handle = engine
+        .transactions
+        .begin(BeginTxn {
+            db: meta.db_id,
+            tables: vec![table],
+            kind: TxnKind::ManifestMerge,
+            label: None,
+            timeout: Duration::from_secs(60),
+            ext: Default::default(),
+        })
+        .await
+        .unwrap();
+    let txn = txn_handle.txn();
+    let pending = handle.merge_manifests(txn, &head, &selected).await.unwrap();
+    let CommitOp::Replace { add, .. } = &pending.op else {
+        panic!("expected Replace");
+    };
+    let merged_path = add[0].path.clone();
+
+    // 模拟「发布等待期间被取消」：不调用 commit，直接 abort（与 MergeTxnGuard
+    // 在 Future 被丢弃时走的清理路径一致；真实交错见正文核实说明）。
+    engine
+        .transactions
+        .abort(
+            txn_handle,
+            ferrolap_catalog::AbortReason {
+                message: "manifest merge dropped".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let info = engine.transactions.get(txn).await.unwrap().unwrap();
+    assert_eq!(info.state, TxnState::Aborted);
+    let (after_head, _) = current_snapshot(&engine, table).await;
+    assert_eq!(after_head.version, before_version, "取消后表头不得前进");
+    engine
+        .objects
+        .head(&ObjectPath::from(merged_path.as_str()))
+        .await
+        .expect("取消后合并产物仍在对象存储，交给 GC");
+    assert_eq!(count_star(&session).await, 4);
+}
