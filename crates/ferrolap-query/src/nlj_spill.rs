@@ -50,10 +50,7 @@ pub(super) fn memory_limit_error() -> Error {
 
 /// 在统一对外报错之前，把原始 `ResourcesExhausted` 文本和可选的配置池上限
 /// 记入 tracing，便于排查算子、申请量和池大小。
-pub(super) fn log_exhausted_diagnostics(
-    error: &DataFusionError,
-    pool_limit_bytes: Option<usize>,
-) {
+pub(super) fn log_exhausted_diagnostics(error: &DataFusionError, pool_limit_bytes: Option<usize>) {
     let original = error.to_string();
     match pool_limit_bytes {
         Some(pool_limit_bytes) => {
@@ -453,7 +450,10 @@ mod tests {
             .expect("External should wrap ferrolap Error");
         assert_eq!(error.kind(), &ErrorKind::ResourceExhausted);
         assert_eq!(error.message(), EXHAUSTED_MESSAGE);
-        assert_eq!(error.to_string(), format!("resource exhausted: {EXHAUSTED_MESSAGE}"));
+        assert_eq!(
+            error.to_string(),
+            format!("resource exhausted: {EXHAUSTED_MESSAGE}")
+        );
         assert_eq!(events.len(), 1, "{events:?}");
         assert!(
             events[0].message.contains("original diagnostics retained"),

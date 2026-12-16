@@ -693,9 +693,7 @@ mod tests {
             "{captured:?}"
         );
         assert!(
-            captured[0]
-                .original
-                .contains("fair(pool_size: 64.0 B)"),
+            captured[0].original.contains("fair(pool_size: 64.0 B)"),
             "{captured:?}"
         );
     }
