@@ -27,6 +27,11 @@ impl MultiFormat {
     fn select_open(&self, table: &TableMeta) -> Result<&dyn TableFormat> {
         match table.orientation {
             Orientation::Column => Ok(self.column.as_ref()),
+            // S1-AB：行存只承载 PRIMARY KEY / UNIQUE KEY 表。显式
+            // `orientation=row` 的 Duplicate 等其余键模型仍由列存打开，
+            // 保持接入行存前的行为（建表照常写入 catalog，写入与查询由
+            // 既有门禁返回 Unsupported）。
+            Orientation::Row if !row_supported(table) => Ok(self.column.as_ref()),
             Orientation::Row => Ok(self.row.as_ref()),
             Orientation::Hybrid => Err(Error::unsupported(
                 "orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly",
@@ -37,10 +42,19 @@ impl MultiFormat {
     fn select_create(&self, table: &TableMeta) -> Result<&dyn TableFormat> {
         // CREATE still records hybrid metadata; open / write / query reject it.
         match table.orientation {
-            Orientation::Column => Ok(self.column.as_ref()),
-            Orientation::Row | Orientation::Hybrid => Ok(self.row.as_ref()),
+            Orientation::Column | Orientation::Hybrid => Ok(self.column.as_ref()),
+            Orientation::Row if !row_supported(table) => Ok(self.column.as_ref()),
+            Orientation::Row => Ok(self.row.as_ref()),
         }
     }
+}
+
+/// 行存是否承载该键模型：仅 PRIMARY KEY / UNIQUE KEY。
+fn row_supported(table: &TableMeta) -> bool {
+    matches!(
+        table.keys_type,
+        KeysType::PrimaryKeys | KeysType::UniqueKeys
+    )
 }
 
 #[async_trait]
