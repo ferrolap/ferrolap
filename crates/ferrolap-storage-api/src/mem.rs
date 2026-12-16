@@ -1327,10 +1327,10 @@ mod tests {
         let err = concrete.apply(TxnId(1), &keys, &keys).await.unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
         assert!(
+            err.message().contains("row_with_meta"),
+            "{}",
             err.message()
-                .contains("not implemented in the phase-0 scaffold")
         );
-        assert!(!err.message().contains("primary key"));
 
         let handle = engine.open(&table, store).unwrap();
         let opts = WriteOptions {
@@ -1344,7 +1344,11 @@ mod tests {
             Ok(_) => panic!("unique-key writer returned success"),
         };
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(err.message().contains("phase 0"));
+        assert!(
+            err.message().contains("row_with_meta"),
+            "{}",
+            err.message()
+        );
     }
 
     #[tokio::test]

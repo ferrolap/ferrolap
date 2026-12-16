@@ -7,10 +7,10 @@ USE UnsupportedDb
 statement ok
 CREATE TABLE T (id INT)
 
-statement error ^unsupported: UPDATE is unsupported in M2 \(phase 1–2\)$
+statement error ^unsupported: UPDATE is unsupported in M2 \(UPDATE requires a WHERE primary-key predicate\)$
 UPDATE T SET id = 2
 
-statement error ^unsupported: DELETE is unsupported in M2 \(phase 1 for primary-key DELETE\)$
+statement error ^unsupported: DELETE is unsupported in M2 \(DELETE requires a WHERE primary-key predicate\)$
 DELETE FROM T
 
 statement error ^unsupported: INSERT OVERWRITE is unsupported in M2 \(late phase 1\)$
