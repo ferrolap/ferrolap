@@ -33,7 +33,6 @@ pub use types::{
 };
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use datafusion::catalog::TableProvider;
@@ -73,7 +72,11 @@ pub async fn load_external_table(
     sandbox::WarehouseSandbox::check_segment("namespace", namespace)?;
     sandbox::WarehouseSandbox::check_segment("table", table)?;
 
-    let (metadata_bytes, location, warehouse) = match meta.kind {
+    // Every local read is confined to a warehouse sandbox whose root comes only
+    // from the explicitly configured `warehouse` property. For `iceberg_rest`
+    // the sandbox is built before the REST response's `metadata-location` can
+    // cause any local file read.
+    let (metadata_bytes, sandbox, table_root) = match meta.kind {
         ExternalCatalogKind::IcebergFilesystem => {
             let warehouse = meta.properties.get("warehouse").ok_or_else(|| {
                 Error::invalid_argument(format!(
@@ -103,21 +106,58 @@ pub async fn load_external_table(
                     ),
                 )
             })?;
-            (metadata_bytes, None, Some(warehouse.clone()))
+            (metadata_bytes, sandbox, table_root)
         }
         ExternalCatalogKind::IcebergRest => {
             let uri = meta.properties.get("uri").ok_or_else(|| {
                 Error::invalid_argument(format!("external catalog '{catalog_name}' is missing uri"))
             })?;
+            // Local reads through a REST catalog require an explicitly configured,
+            // non-empty warehouse; the sandbox root is never derived from the
+            // server-provided metadata location.
+            let warehouse = meta
+                .properties
+                .get("warehouse")
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    Error::invalid_argument(format!(
+                        "external catalog '{catalog_name}' of type iceberg_rest requires an explicit warehouse property for local reads"
+                    ))
+                })?;
+            let sandbox = sandbox::WarehouseSandbox::new(warehouse)?;
+            let table_root = sandbox.table_root(namespace, table)?;
+            let metadata_dir = table_root.join("metadata");
             let client = IcebergRestClient::new(uri)?;
-            let (metadata_bytes, location) = client
+            let loaded = client
                 .load_table_metadata(&[namespace.to_owned()], table)
                 .await?;
-            (
-                metadata_bytes,
-                location,
-                meta.properties.get("warehouse").cloned(),
-            )
+            let metadata_bytes = match loaded {
+                rest::RestTableMetadata::Inline { bytes, location } => {
+                    if let Some(location) = location.as_deref() {
+                        // The metadata file the REST catalog pointed at must be inside too.
+                        let _ =
+                            sandbox.resolve_existing(location, &metadata_dir, "metadata.json")?;
+                    }
+                    bytes
+                }
+                rest::RestTableMetadata::Location { location } => {
+                    // Validate the server-provided location against the configured
+                    // warehouse before reading any bytes from it.
+                    let path =
+                        sandbox.resolve_existing(&location, &metadata_dir, "metadata.json")?;
+                    std::fs::read(&path).map_err(|error| {
+                        Error::new(
+                            ErrorKind::TableNotFound,
+                            format!(
+                                "Iceberg REST metadata not found at {}: {error}",
+                                path.display()
+                            ),
+                        )
+                    })?
+                }
+            };
+            (metadata_bytes, sandbox, table_root)
         }
     };
 
@@ -126,37 +166,6 @@ pub async fn load_external_table(
         .current_snapshot()
         .ok_or_else(|| Error::invalid_argument("Iceberg table has no current snapshot"))?;
 
-    // Sandbox root: the configured warehouse, or for a REST catalog without a
-    // warehouse the table root derived from the metadata location.
-    let (sandbox, table_root) = match meta.kind {
-        ExternalCatalogKind::IcebergFilesystem => {
-            let warehouse = warehouse.as_deref().unwrap_or_default();
-            let sandbox = sandbox::WarehouseSandbox::new(warehouse)?;
-            let table_root = sandbox.table_root(namespace, table)?;
-            (sandbox, table_root)
-        }
-        ExternalCatalogKind::IcebergRest => {
-            let derived_root = location
-                .as_deref()
-                .map(metadata_parent_root)
-                .unwrap_or_else(|| strip_file_uri(&metadata.location));
-            let root_text = match warehouse.as_deref() {
-                Some(warehouse) => warehouse.to_owned(),
-                None => derived_root.to_string_lossy().into_owned(),
-            };
-            let sandbox = sandbox::WarehouseSandbox::new(&root_text)?;
-            let table_root = match warehouse.as_deref() {
-                Some(_) => sandbox.table_root(namespace, table)?,
-                None => std::fs::canonicalize(&derived_root).unwrap_or(derived_root),
-            };
-            if let Some(location) = location.as_deref() {
-                // The metadata file the REST catalog pointed at must be inside too.
-                let base = table_root.join("metadata");
-                let _ = sandbox.resolve_existing(location, &base, "metadata.json")?;
-            }
-            (sandbox, table_root)
-        }
-    };
     let metadata_dir = table_root.join("metadata");
 
     let manifest_list_path =
@@ -192,20 +201,4 @@ pub async fn load_external_table(
         sandbox,
         table_root,
     )?))
-}
-
-fn strip_file_uri(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("file://") {
-        PathBuf::from(rest)
-    } else {
-        PathBuf::from(path)
-    }
-}
-
-fn metadata_parent_root(metadata_location: &str) -> PathBuf {
-    let path = strip_file_uri(metadata_location);
-    path.parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| path.clone())
 }

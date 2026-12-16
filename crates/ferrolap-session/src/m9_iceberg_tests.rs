@@ -499,11 +499,154 @@ async fn m9_1b_rest_catalog_avro_select() {
 
     session
         .execute_sql(&format!(
-            "CREATE EXTERNAL CATALOG icer PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1')"
+            "CREATE EXTERNAL CATALOG icer PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1', 'warehouse'='{}')",
+            tmp.display()
         ))
         .await
         .unwrap();
 
     let ids = column_i64(&session, "SELECT id FROM icer.ns.t ORDER BY id", "id").await;
     assert_eq!(ids, vec![1, 2, 3]);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// REST catalog whose load-table response has no inline metadata and points
+/// `metadata-location` at `metadata_uri`.
+async fn serve_rest_location_only(metadata_uri: String) -> SocketAddr {
+    serve_rest(Arc::new(move |path: &str| {
+        if path.contains("/tables/") {
+            format!(r#"{{"metadata-location":"{metadata_uri}"}}"#)
+        } else if path.ends_with("/namespaces") {
+            r#"{"namespaces":[["ns"]]}"#.to_owned()
+        } else {
+            r#"{"identifiers":[{"namespace":["ns"],"name":"t"}]}"#.to_owned()
+        }
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn m9_1b_rest_catalog_location_only_select_inside_warehouse() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-1b-rest-loc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let warehouse = tmp.join("wh");
+    let table_root = warehouse.join("ns").join("t");
+    let live = table_root.join("data").join("live.parquet");
+    write_parquet(&live);
+    write_iceberg_table_avro(&table_root, &[(live, 3)], &[]);
+    let metadata_path = table_root.join("metadata").join("v1.metadata.json");
+    let addr = serve_rest_location_only(format!("file://{}", metadata_path.display())).await;
+
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG icerl PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1', 'warehouse'='{}')",
+            warehouse.display()
+        ))
+        .await
+        .unwrap();
+    let ids = column_i64(&session, "SELECT id FROM icerl.ns.t ORDER BY id", "id").await;
+    assert_eq!(ids, vec![1, 2, 3]);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m9_1b_rest_catalog_without_warehouse_rejects_local_reads() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-1b-rest-nowh-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let table_root = tmp.join("table");
+    let live = table_root.join("data").join("live.parquet");
+    write_parquet(&live);
+    write_iceberg_table_avro(&table_root, &[(live, 3)], &[]);
+    let metadata_path = table_root.join("metadata").join("v1.metadata.json");
+    let metadata_uri = format!("file://{}", metadata_path.display());
+    let metadata_json = fs::read_to_string(&metadata_path).unwrap();
+
+    // Case 1: inline metadata, local manifests / data files.
+    let inline_uri = metadata_uri.clone();
+    let addr_inline = serve_rest(Arc::new(move |path: &str| {
+        if path.contains("/tables/") {
+            format!(r#"{{"metadata-location":"{inline_uri}","metadata":{metadata_json}}}"#)
+        } else {
+            r#"{"identifiers":[{"namespace":["ns"],"name":"t"}]}"#.to_owned()
+        }
+    }))
+    .await;
+    // Case 2: no inline metadata, only metadata-location.
+    let addr_location = serve_rest_location_only(metadata_uri).await;
+
+    for (name, addr, extra) in [
+        ("icernw1", addr_inline, ""),
+        ("icernw2", addr_location, ""),
+        ("icernw3", addr_location, ", 'warehouse'=''"),
+    ] {
+        session
+            .execute_sql(&format!(
+                "CREATE EXTERNAL CATALOG {name} PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1'{extra})"
+            ))
+            .await
+            .unwrap();
+        let err = session
+            .execute_sql(&format!("SELECT id FROM {name}.ns.t ORDER BY id"))
+            .await;
+        let Err(err) = err else {
+            panic!("{name}: iceberg_rest without an explicit warehouse must reject local reads");
+        };
+        assert!(
+            err.to_string()
+                .contains("requires an explicit warehouse property"),
+            "{name}: {err}"
+        );
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m9_1b_rest_catalog_metadata_location_outside_warehouse_rejected_before_read() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-1b-rest-escape-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let warehouse = tmp.join("wh");
+    fs::create_dir_all(warehouse.join("ns")).unwrap();
+    // A valid table outside the configured warehouse.
+    let outside_root = tmp.join("outside").join("t");
+    let live = outside_root.join("data").join("live.parquet");
+    write_parquet(&live);
+    write_iceberg_table_avro(&outside_root, &[(live, 3)], &[]);
+    let outside_metadata = outside_root.join("metadata").join("v1.metadata.json");
+    // Unparsable file outside the warehouse: if it were read before the sandbox
+    // check, the error would be a JSON parse error instead of a sandbox rejection.
+    let garbage = tmp.join("outside").join("garbage.metadata.json");
+    fs::write(&garbage, b"this is not json").unwrap();
+
+    for (name, target) in [
+        ("iceres1", outside_metadata.clone()),
+        ("iceres2", garbage.clone()),
+    ] {
+        let addr = serve_rest_location_only(format!("file://{}", target.display())).await;
+        session
+            .execute_sql(&format!(
+                "CREATE EXTERNAL CATALOG {name} PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1', 'warehouse'='{}')",
+                warehouse.display()
+            ))
+            .await
+            .unwrap();
+        let err = session
+            .execute_sql(&format!("SELECT id FROM {name}.ns.t ORDER BY id"))
+            .await;
+        let Err(err) = err else {
+            panic!("{name}: metadata-location outside the warehouse must be rejected");
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains("outside the warehouse"),
+            "{name}: expected sandbox rejection, got: {text}"
+        );
+        assert!(!text.contains("JSON"), "{name}: {text}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
 }
