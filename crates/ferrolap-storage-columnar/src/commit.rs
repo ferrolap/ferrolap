@@ -122,6 +122,12 @@ impl CommitHooks for ColumnarHooks {
         if let Some(reason) = self.state.unavailable(table, head) {
             return Err(Error::internal(reason));
         }
+        // 服务端为行存 INSERT 族提交附加的钩子（唯一键复检）在列存检查通过后执行。
+        if let Some(extra) = ferrolap_storage_api::extra_commit_hooks()
+            && extra.after_head_read(table, head).await? == AfterHeadRead::Retry
+        {
+            return Ok(AfterHeadRead::Retry);
+        }
         match resolve_snapshot(self.store.as_ref(), table, head).await {
             Ok(_) => Ok(AfterHeadRead::Proceed),
             Err(LoadError::Recovery { error, .. }) => {

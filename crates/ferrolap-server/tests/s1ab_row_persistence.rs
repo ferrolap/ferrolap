@@ -389,3 +389,129 @@ async fn persistent_row_and_column_tables_coexist_across_restart() {
     );
     server.close();
 }
+
+/// 两会话并发 `INSERT` 同一新主键（S1-AB 评审 B1）：每轮恰好一方成功，
+/// 另一方返回 1062 / 23000；并发 UPDATE / DELETE 不受唯一键复检影响；
+/// 重启后每个主键仍只有一条记录。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_concurrent_insert_same_primary_key_rejects_loser() {
+    const ROUNDS: i64 = 40;
+    let dir = ScratchDir::new("row-concurrent-insert");
+    let config = dir.config("backend = \"local\"\n");
+    let server = start(&config);
+    let engine = server.engine_handle();
+
+    sql(
+        &engine,
+        "CREATE TABLE Race (Id INT NOT NULL, Label VARCHAR(20)) PRIMARY KEY (Id)",
+    )
+    .await;
+
+    for round in 0..ROUNDS {
+        let key = 1000 + round;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for side in ['a', 'b'] {
+            let engine = Arc::clone(&engine);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let session = engine.open_embedded_session();
+                session.execute_sql("USE S1AB").await?;
+                let statement = format!("INSERT INTO Race VALUES ({key}, '{side}')");
+                barrier.wait().await;
+                session.execute_sql(&statement).await
+            }));
+        }
+        let mut ok = 0;
+        let mut dup = 0;
+        for task in tasks {
+            match task.await.expect("insert task joins") {
+                Ok(QueryOutput::Affected { rows: 1, .. }) => ok += 1,
+                Ok(_other) => panic!("round {round}: unexpected output"),
+                Err(error) => {
+                    assert_eq!(
+                        error.kind(),
+                        &ErrorKind::AlreadyExists(AlreadyExistsTarget::UniqueKey),
+                        "round {round}: {error}"
+                    );
+                    let mapped = map_error_kind(error.kind());
+                    assert_eq!(mapped.errno, 1062, "round {round}: {mapped:?}");
+                    assert_eq!(mapped.sqlstate, "23000", "round {round}: {mapped:?}");
+                    dup += 1;
+                }
+            }
+        }
+        assert_eq!((ok, dup), (1, 1), "round {round}");
+        assert_eq!(
+            sql(
+                &engine,
+                &format!("SELECT COUNT(*) FROM Race WHERE Id = {key}")
+            )
+            .await,
+            [["1"]],
+            "round {round}"
+        );
+    }
+
+    // 并发 UPDATE 同一已存在主键：覆盖语义，双方都成功。
+    for round in 0..10 {
+        let key = 1000 + round;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for side in ['x', 'y'] {
+            let engine = Arc::clone(&engine);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let session = engine.open_embedded_session();
+                session.execute_sql("USE S1AB").await?;
+                let statement = format!("UPDATE Race SET Label = '{side}' WHERE Id = {key}");
+                barrier.wait().await;
+                session.execute_sql(&statement).await
+            }));
+        }
+        for task in tasks {
+            match task.await.expect("update task joins") {
+                Ok(QueryOutput::Affected { .. }) => {}
+                Ok(_other) => panic!("round {round}: unexpected output"),
+                Err(error) => panic!("round {round}: concurrent UPDATE failed: {error}"),
+            }
+        }
+    }
+
+    // 删除后重新 INSERT 同一主键：墓碑不算存活，允许插入。
+    assert_eq!(
+        affected(&engine, "DELETE FROM Race WHERE Id = 1000").await,
+        1
+    );
+    assert_eq!(
+        affected(&engine, "INSERT INTO Race VALUES (1000, 'reborn')").await,
+        1
+    );
+    // 顺序重复 INSERT 仍返回 1062 / 23000。
+    let dup = exec(&engine, "INSERT INTO Race VALUES (1000, 'again')")
+        .await
+        .expect_err("duplicate primary key must fail");
+    assert_eq!(map_error_kind(dup.kind()).errno, 1062, "{dup}");
+
+    let expected = sql(&engine, "SELECT Id, Label FROM Race ORDER BY Id").await;
+    assert_eq!(expected.len() as i64, ROUNDS);
+
+    server.close();
+    drop(server);
+
+    let server = start(&config);
+    let engine = server.engine_handle();
+    assert_eq!(
+        sql(&engine, "SELECT Id, Label FROM Race ORDER BY Id").await,
+        expected
+    );
+    assert_eq!(
+        sql(
+            &engine,
+            "SELECT Id FROM Race GROUP BY Id HAVING COUNT(*) > 1"
+        )
+        .await,
+        Vec::<Vec<String>>::new()
+    );
+    server.close();
+}

@@ -88,6 +88,28 @@ pub trait CommitHooks: Send + Sync {
 
 impl CommitHooks for () {}
 
+tokio::task_local! {
+    /// 当前提交任务附加的钩子（例如行存 INSERT 族的唯一键复检）。
+    static EXTRA_COMMIT_HOOKS: Arc<dyn CommitHooks>;
+}
+
+/// 在 `future` 执行期间，为当前任务内的列存提交附加钩子 `hooks`。
+///
+/// 附加钩子只对同一任务内执行的提交生效，并发提交互不影响；附加钩子在
+/// 每次 CAS 尝试读取表头之后被调用，可用于在表头冲突重试时基于最新
+/// Snapshot 复检提交条件。
+pub async fn with_extra_commit_hooks<F>(hooks: Arc<dyn CommitHooks>, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    EXTRA_COMMIT_HOOKS.scope(hooks, future).await
+}
+
+/// 返回当前任务经 [`with_extra_commit_hooks`] 附加的提交钩子。
+pub fn extra_commit_hooks() -> Option<Arc<dyn CommitHooks>> {
+    EXTRA_COMMIT_HOOKS.try_with(Arc::clone).ok()
+}
+
 /// Publishes MemEngine snapshots through conditional metadata batches.
 ///
 /// Share the metadata and object stores with the table handles. With in-memory

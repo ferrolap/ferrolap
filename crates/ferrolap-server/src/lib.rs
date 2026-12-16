@@ -45,7 +45,7 @@ use ferrolap_storage_api::{
     probe_backend,
 };
 use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions, build_parquet_exec};
-use ferrolap_storage_row::RowFormat;
+use ferrolap_storage_row::{RowFormat, RowInsertUniqueCommitter};
 use object_store::ObjectStore;
 
 thread_local! {
@@ -549,7 +549,8 @@ pub fn run_with_ops(
 /// 用调用方提供的对象存储组装服务器。
 ///
 /// 不属于产品 API；测试借此注入可观察、可阻塞对象写入的存储。注入的存储
-/// 取代按 `[storage] backend` 构造的存储，引擎仍使用列存表格式。
+/// 取代按 `[storage] backend` 构造的存储，引擎与 [`run_with`] 相同，经
+/// `MultiFormat` 同时挂载列存与行存表格式。
 #[doc(hidden)]
 pub fn run_with_objects(config: &Path, objects: Arc<dyn ObjectStore>) -> Result<Arc<Server>> {
     let loaded = Config::load_path(config)?;
@@ -643,8 +644,12 @@ fn assemble_persistent(
 /// 列存与行存共用 `metadata` 和 `objects`，并共用引擎按
 /// `[storage.cache] snapshot_cache_entries` 建的进程快照缓存；列存查询经
 /// [`build_parquet_exec`] 直接读 Parquet，行存走 `TableReader` / 点查。
-/// 写入参数用 [`ColumnarWriteOptions`] 的默认值；提交器仍为列存
-/// `ColumnarCommitter`（内部 `MemCommitter`，行存 PendingCommit 同样可发布）。
+/// 写入参数用 [`ColumnarWriteOptions`] 的默认值；提交器为列存
+/// `ColumnarCommitter`（内部 `MemCommitter`，行存 PendingCommit 同样可发布）
+/// 外包一层 [`RowInsertUniqueCommitter`]：行存表的 INSERT 族提交在每次 CAS
+/// 尝试读取表头后复检唯一键，并发 `INSERT` 同一主键时只有一方成功，另一方
+/// 返回 `AlreadyExists(UniqueKey)`（1062 / 23000）；列存表与行存
+/// UPSERT / UPDATE / DELETE 等提交不受影响。
 /// 表头冲突重试次数取 `storage.commit_max_retries`。
 /// 不做启动恢复，[`run_with`] 在组装后另行执行。
 pub fn open_columnar_engine(
@@ -674,9 +679,14 @@ fn open_columnar_engine_with_ops(
             let columnar = ColumnarFormat::with_snapshot_cache(cache)
                 .with_meta(metadata.clone())
                 .with_write_options(ColumnarWriteOptions::default());
-            let committer = columnar
+            let columnar_committer = columnar
                 .committer(objects.clone())?
                 .with_max_retries(config.storage.commit_max_retries);
+            let committer = RowInsertUniqueCommitter::new(
+                Arc::new(columnar_committer),
+                metadata.clone(),
+                objects,
+            );
             let row = RowFormat::new(metadata);
             Ok(EngineStorage {
                 format: Arc::new(MultiFormat::new(Arc::new(columnar), Arc::new(row))),
