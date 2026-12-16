@@ -1,13 +1,16 @@
 //! Process assembly.
 //!
 //! Design: `docs/design/phase1-standalone-mvp.md` §3.1 and §9 (M0).
-//! `ferrolapd` reads config, refuses a few illegal startups, builds protocol
-//! frontends as trait objects, prints its version, and exits. [`run_with`]
-//! returns as soon as that assembly finishes. 长期协议监听由 [`Server::listen`]
+//! `ferrolapd` 读取配置、拒绝若干非法启动，组装协议前端与引擎，打印版本。
+//! [`run_with`] 在组装与启动恢复完成后返回。长期协议监听由 [`Server::listen`]
 //! 在专用运行时上启动，经 [`Server::close`] 发出停止接受信号并 join。
-//! `ferrolapd` 入口仍只做组装，不把长期监听接到关闭路径。独立试用仍可用
-//! [`start_mysql`] 与 [`ferrolap_protocol_mysql::MysqlServer::shutdown`]。
-//! 开启配置项 `[postgres]` 是启动错误。
+//! 带 `data_dir` 的启动路径在恢复阶段拉起 S4 GC（staging / 按表+DROP /
+//! 无主前缀）与 S5a Manifest 合并后台循环（以及数据 Compaction，受
+//! `[storage.compaction]` 控制）；[`Server::close`] 经 [`Engine::shut_down`]
+//! 取消并 join 这些后台任务后再关对象存储与 MetaStore、释放 `LOCK`。
+//! 独立试用仍可用 [`start_mysql`] 与
+//! [`ferrolap_protocol_mysql::MysqlServer::shutdown`]。开启配置项 `[postgres]`
+//! 是启动错误。
 //!
 //! M4 Q7：带配置文件（即带 `data_dir`）启动时，引擎使用列存表格式
 //! （`ColumnarFormat`，查询经 `build_parquet_exec` 直接读 Parquet）和按
@@ -62,7 +65,7 @@ thread_local! {
 /// 协议监听由本结构持有，须跑在独立于调用方的专用运行时上（与引擎后台任务
 /// 相同，不是阶段 3 弹性）。同步 [`Self::close`] 第一步发出停止接受信号，
 /// 并 join 该运行时。禁止在监听专用运行时上调用同步 [`Self::close`]。
-/// `ferrolapd` 入口本身仍只做组装；把长期监听接到其关闭路径须经本方法汇合。
+/// `ferrolapd` 经 [`run_with`] 完成组装与恢复（含 GC / Manifest 合并后台）；协议监听经 [`Self::listen`] 接入，关闭时与后台任务一并经本方法汇合。
 ///
 /// [`Drop`] 只做兜底：只发停止信号，不 join，取消在途会话、拒绝新写入，
 /// 但不做阻塞 I/O，也不在显式 `close` 之前释放 `LOCK`。未调用 `close`
@@ -180,7 +183,10 @@ impl Server {
             .as_deref()
             .expect("server engine")
             .close_all_sessions();
+        // #102：与监听汇合后，取消并 join GC / Manifest 合并 / Compaction 等后台任务。
+        eprintln!("ferrolapd: 正在停止引擎后台任务（GC、Manifest 合并、Compaction）");
         self.engine.as_deref().expect("server engine").shut_down();
+        eprintln!("ferrolapd: 引擎后台任务已停止");
         if let Some(close) = take_mutex(&self.store_close) {
             close.close();
         }
@@ -600,6 +606,15 @@ fn assemble_persistent(
         engine.attach_staged_orphan_gc(staging);
     }
     recover(&engine)?;
+    // #102：恢复后已拉起 S4 GC 与 Manifest 合并后台（间隔与开关见配置 / 设计口径）。
+    // staging GC 仅在挂接了本地暂存清扫能力时启动；Manifest 合并受
+    // `[storage.compaction].manifest_merge` 控制；按表/无主前缀 GC 初始间隔 24h。
+    eprintln!(
+        "ferrolapd: 后台维护已启动（staging/按表/无主前缀 GC 初始间隔 24h；manifest_merge={} max_manifests={}；compaction.enabled={}）",
+        loaded.storage.compaction.manifest_merge,
+        loaded.storage.compaction.max_manifests,
+        loaded.storage.compaction.enabled
+    );
     let frontends = build_frontends(&loaded, &engine)?;
     let names = frontends
         .iter()

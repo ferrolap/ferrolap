@@ -5,15 +5,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use ferrolap_common::{AlreadyExistsTarget, DbId, Error, ErrorKind, Result, TableId};
+use ferrolap_common::{
+    AlreadyExistsTarget, DbId, Error, ErrorKind, ExternalCatalogId, Result, TableId,
+};
 
 use crate::{
     AddColumnDefinition, BatchOutcome, BucketScheme, ColumnMeta, ColumnPosition, CommitExtras,
-    DatabaseMeta, DatabaseState, IdSequence, KeyRange, MetaError, MetaKey, MetaOp, MetaStore,
-    MetaWrite, ReadOptions, SchemaHistory, StoredView, TableDropMarker, TableMeta, database_key,
-    database_name_key, decode_database_meta, decode_schema_history, decode_table_meta,
-    drop_table_key, encode_database_meta, encode_schema_history, encode_table_meta,
-    orphan_table_key, schema_history_key, table_head_key, table_key, table_name_key,
+    DatabaseMeta, DatabaseState, ExternalCatalogKind, ExternalCatalogMeta, IdSequence, KeyRange,
+    MetaError, MetaKey, MetaOp, MetaStore, MetaWrite, ReadOptions, SchemaHistory, StoredView,
+    TableDropMarker, TableMeta, database_key, database_name_key, decode_database_meta,
+    decode_external_catalog_meta, decode_external_catalog_name, decode_schema_history,
+    decode_table_meta, drop_table_key, encode_database_meta, encode_external_catalog_meta,
+    encode_external_catalog_name, encode_schema_history, encode_table_meta, external_catalog_key,
+    external_catalog_name_key, is_reserved_catalog_name, orphan_table_key, schema_history_key,
+    table_head_key, table_key, table_name_key,
 };
 use ferrolap_common::ColumnId;
 
@@ -149,6 +154,23 @@ pub trait CatalogStore: Send + Sync {
     async fn view_by_name(&self, _db: DbId, _name: &str) -> Result<Option<StoredView>> {
         Ok(None)
     }
+
+    /// Creates an external catalog and reserves its name.
+    async fn create_external_catalog(
+        &self,
+        name: &str,
+        kind: ExternalCatalogKind,
+        properties: std::collections::BTreeMap<String, String>,
+    ) -> Result<ExternalCatalogId>;
+
+    /// Drops an external catalog by name.
+    async fn drop_external_catalog(&self, name: &str, if_exists: bool) -> Result<()>;
+
+    /// Looks up an external catalog by name.
+    async fn get_external_catalog(&self, name: &str) -> Result<Option<ExternalCatalogMeta>>;
+
+    /// Lists all external catalogs.
+    async fn list_external_catalogs(&self) -> Result<Vec<ExternalCatalogMeta>>;
 }
 
 /// Checks a view definition before the catalog publishes it.
@@ -813,6 +835,112 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
             .await?
             .map(|raw| decode_schema_history(&raw))
             .transpose()
+    }
+
+    async fn create_external_catalog(
+        &self,
+        name: &str,
+        kind: ExternalCatalogKind,
+        properties: std::collections::BTreeMap<String, String>,
+    ) -> Result<ExternalCatalogId> {
+        if is_reserved_catalog_name(name) {
+            return Err(Error::invalid_argument(format!(
+                "external catalog name '{name}' conflicts with a built-in catalog"
+            )));
+        }
+        let id = ExternalCatalogId(self.allocate_id(IdSequence::ExternalCatalog).await?);
+        let created_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let meta = ExternalCatalogMeta::new(id, name, kind, properties, created_ms);
+        let name_key = external_catalog_name_key(name);
+        let ops = vec![
+            MetaOp::Expect {
+                key: name_key.clone(),
+                expected: None,
+            },
+            MetaOp::Put {
+                key: external_catalog_key(id),
+                value: Bytes::from(encode_external_catalog_meta(&meta)?),
+            },
+            MetaOp::Put {
+                key: name_key.clone(),
+                value: Bytes::from(encode_external_catalog_name(id)?),
+            },
+        ];
+        match self.store.write_batch(ops).await.map_err(map_meta_error)? {
+            BatchOutcome::Applied { .. } => Ok(id),
+            BatchOutcome::Conflict { key, .. } if key == name_key => Err(Error::already_exists(
+                AlreadyExistsTarget::Database,
+                format!("external catalog '{name}' already exists"),
+            )),
+            BatchOutcome::Conflict { .. } => {
+                Err(Error::internal("unexpected external catalog precondition"))
+            }
+        }
+    }
+
+    async fn drop_external_catalog(&self, name: &str, if_exists: bool) -> Result<()> {
+        let name_key = external_catalog_name_key(name);
+        let Some(raw) = self.read(&name_key).await? else {
+            return if if_exists {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    ErrorKind::DatabaseNotFound,
+                    format!("external catalog '{name}' not found"),
+                ))
+            };
+        };
+        let id = decode_external_catalog_name(&raw)?;
+        let id_key = external_catalog_key(id);
+        let Some(meta_raw) = self.read(&id_key).await? else {
+            return Err(Error::internal(format!(
+                "external catalog '{name}' name index is missing metadata"
+            )));
+        };
+        let ops = vec![
+            MetaOp::Expect {
+                key: name_key.clone(),
+                expected: Some(raw),
+            },
+            MetaOp::Expect {
+                key: id_key.clone(),
+                expected: Some(meta_raw),
+            },
+            MetaOp::Delete {
+                key: name_key.clone(),
+            },
+            MetaOp::Delete { key: id_key },
+        ];
+        match self.store.write_batch(ops).await.map_err(map_meta_error)? {
+            BatchOutcome::Applied { .. } => Ok(()),
+            BatchOutcome::Conflict { .. } => {
+                Err(Error::conflict("external catalog changed during DROP").with_retryable(true))
+            }
+        }
+    }
+
+    async fn get_external_catalog(&self, name: &str) -> Result<Option<ExternalCatalogMeta>> {
+        match self.read(&external_catalog_name_key(name)).await? {
+            Some(raw) => {
+                let id = decode_external_catalog_name(&raw)?;
+                self.read(&external_catalog_key(id))
+                    .await?
+                    .map(|bytes| decode_external_catalog_meta(&bytes))
+                    .transpose()
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn list_external_catalogs(&self) -> Result<Vec<ExternalCatalogMeta>> {
+        self.list_values(b"c/ecat/")
+            .await?
+            .into_iter()
+            .map(|raw| decode_external_catalog_meta(&raw))
+            .collect()
     }
 }
 

@@ -55,6 +55,8 @@ pub(super) async fn bind_tables(
     let mut tables = BTreeMap::new();
     let mut views = BTreeMap::new();
     let mut information_schema_tables = BTreeSet::new();
+    let mut external_tables: BTreeMap<(String, String, String), Arc<dyn TableProvider>> =
+        BTreeMap::new();
     let mut stack: Vec<(ObjectName, Vec<(String, String)>)> = references
         .into_iter()
         .map(|name| (name, Vec::new()))
@@ -76,6 +78,25 @@ pub(super) async fn bind_tables(
         }
         if db_name == information_schema::SCHEMA_NAME {
             information_schema_tables.insert(table_name);
+            continue;
+        }
+        if let Some((catalog_name, namespace)) = db_name.split_once(":::") {
+            let key = (
+                catalog_name.to_owned(),
+                namespace.to_owned(),
+                table_name.clone(),
+            );
+            if external_tables.contains_key(&key) {
+                continue;
+            }
+            let provider = crate::iceberg::load_filesystem_table(
+                source.catalog,
+                catalog_name,
+                namespace,
+                &table_name,
+            )
+            .await?;
+            external_tables.insert(key, provider);
             continue;
         }
         let db = source
@@ -160,6 +181,35 @@ pub(super) async fn bind_tables(
         }
     }
 
+    for ((catalog_name, namespace, table_name), provider) in external_tables {
+        let external_catalog = match session.catalog(&catalog_name) {
+            Some(existing) => existing,
+            None => {
+                let created = Arc::new(MemoryCatalogProvider::new());
+                session.register_catalog(&catalog_name, created.clone());
+                created
+            }
+        };
+        let schema = match external_catalog.schema(&namespace) {
+            Some(schema) => schema,
+            None => {
+                let schema = Arc::new(MemorySchemaProvider::new());
+                external_catalog
+                    .register_schema(&namespace, schema.clone())
+                    .map_err(query_error)?;
+                schema
+            }
+        };
+        if !schema.table_exist(&table_name) {
+            schema
+                .register_table(table_name.clone(), Arc::clone(&provider))
+                .map_err(query_error)?;
+        }
+        schemas.insert(
+            (format!("{catalog_name}.{namespace}"), table_name),
+            provider.schema(),
+        );
+    }
     register_views(session, &catalog, &mut schemas, views).await?;
     information_schema::register(
         &catalog,
@@ -173,16 +223,27 @@ pub(super) async fn bind_tables(
 
 fn resolve_names(name: ObjectName, database: Option<&str>) -> Result<(String, String)> {
     let reference = object_name_to_table_reference(name, false).map_err(query_error)?;
+    if let Some(catalog) = reference.catalog()
+        && catalog != "ferrolap"
+    {
+        let schema = reference.schema().ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "external table '{catalog}.{}' is missing a namespace",
+                    reference.table()
+                ),
+            )
+        })?;
+        return Ok((
+            format!("{catalog}:::{schema}"),
+            reference.table().to_owned(),
+        ));
+    }
     let db_name = reference
         .schema()
         .or(database)
         .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
-    if reference.catalog().is_some_and(|name| name != "ferrolap") {
-        return Err(Error::new(
-            ErrorKind::DatabaseNotFound,
-            format!("database '{db_name}' not found"),
-        ));
-    }
     Ok((db_name.to_owned(), reference.table().to_owned()))
 }
 

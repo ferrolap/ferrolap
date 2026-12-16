@@ -438,6 +438,45 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
         .map_err(|err| Error::internal(format!("decode catalog record: {err}")))
 }
 
+/// Encodes an external catalog record as compact JSON.
+pub fn encode_external_catalog_meta(meta: &crate::ExternalCatalogMeta) -> Result<Vec<u8>> {
+    check_version(meta.format_version)?;
+    encode(meta)
+}
+
+/// Decodes an external catalog record.
+pub fn decode_external_catalog_meta(bytes: &[u8]) -> Result<crate::ExternalCatalogMeta> {
+    let meta: crate::ExternalCatalogMeta = decode(bytes)?;
+    check_version(meta.format_version)?;
+    Ok(meta)
+}
+
+/// Encodes the external catalog name index value.
+pub fn encode_external_catalog_name(id: ferrolap_common::ExternalCatalogId) -> Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Wire {
+        format_version: u32,
+        id: ferrolap_common::ExternalCatalogId,
+    }
+    encode(&Wire {
+        format_version: FORMAT_VERSION,
+        id,
+    })
+}
+
+/// Decodes the external catalog name index value.
+pub fn decode_external_catalog_name(bytes: &[u8]) -> Result<ferrolap_common::ExternalCatalogId> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wire {
+        format_version: u32,
+        id: ferrolap_common::ExternalCatalogId,
+    }
+    let wire: Wire = decode(bytes)?;
+    check_version(wire.format_version)?;
+    Ok(wire.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

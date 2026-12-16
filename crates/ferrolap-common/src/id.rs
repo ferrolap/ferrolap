@@ -23,6 +23,10 @@ id_newtype!(
     TableId
 );
 id_newtype!(
+    /// Internal external catalog id.
+    ExternalCatalogId
+);
+id_newtype!(
     /// Transaction id allocated by `TxnManager`.
     TxnId
 );
@@ -33,6 +37,10 @@ id_newtype!(
 id_newtype!(
     /// Statement id inside one process.
     QueryId
+);
+id_newtype!(
+    /// Cluster node id. `MetaStore::next_id(IdSequence::Node)` allocates it.
+    NodeId
 );
 
 /// Transaction lifecycle state.

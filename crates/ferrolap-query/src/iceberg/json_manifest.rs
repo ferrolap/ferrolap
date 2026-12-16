@@ -1,0 +1,114 @@
+//! JSON manifest stubs for M9-1A tests (Avro arrives in M9-1B).
+
+use super::json::{Json, parse_json};
+
+use ferrolap_common::{Error, Result};
+
+use super::types::{
+    DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
+};
+
+fn string_or<'a>(obj: &'a Json, key: &str, default: &'a str) -> &'a str {
+    obj.get(key).and_then(Json::as_str).unwrap_or(default)
+}
+
+/// Parse a JSON manifest-list stub.
+pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> {
+    let parsed = parse_json(bytes)
+        .map_err(|error| Error::invalid_argument(format!("invalid manifest list JSON: {error}")))?;
+    let entries = parsed
+        .get("manifests")
+        .and_then(Json::as_array)
+        .ok_or_else(|| {
+            Error::invalid_argument("invalid manifest list JSON: missing manifests array")
+        })?;
+    let mut manifests = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let manifest_path = entry
+            .get("manifest_path")
+            .and_then(Json::as_str)
+            .ok_or_else(|| {
+                Error::invalid_argument("invalid manifest list JSON: missing manifest_path")
+            })?;
+        manifests.push(ManifestFileEntry {
+            manifest_path: manifest_path.to_owned(),
+            content: if string_or(entry, "content", "").eq_ignore_ascii_case("deletes") {
+                ManifestContent::Deletes
+            } else {
+                ManifestContent::Data
+            },
+            added_files_count: None,
+            existing_files_count: None,
+            deleted_files_count: None,
+        });
+    }
+    if manifests
+        .iter()
+        .any(|entry| entry.content == ManifestContent::Deletes)
+    {
+        return Err(Error::unsupported(
+            "Iceberg delete manifests are unsupported in M9-1A",
+        ));
+    }
+    Ok(manifests)
+}
+
+/// Parse a JSON manifest stub.
+pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
+    let parsed = parse_json(bytes)
+        .map_err(|error| Error::invalid_argument(format!("invalid manifest JSON: {error}")))?;
+    let entries = parsed
+        .get("files")
+        .and_then(Json::as_array)
+        .ok_or_else(|| Error::invalid_argument("invalid manifest JSON: missing files array"))?;
+    let mut files = Vec::with_capacity(entries.len());
+    for file in entries {
+        let file_path = file
+            .get("file_path")
+            .and_then(Json::as_str)
+            .ok_or_else(|| Error::invalid_argument("invalid manifest JSON: missing file_path"))?;
+        files.push(DataFileEntry {
+            content: match string_or(file, "content", "data")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "position_deletes" => DataFileContent::PositionDeletes,
+                "equality_deletes" => DataFileContent::EqualityDeletes,
+                _ => DataFileContent::Data,
+            },
+            file_path: file_path.to_owned(),
+            file_format: if string_or(file, "file_format", "parquet")
+                .eq_ignore_ascii_case("parquet")
+            {
+                IcebergFileFormat::Parquet
+            } else {
+                IcebergFileFormat::Other
+            },
+            record_count: file.get("record_count").and_then(Json::as_i64).unwrap_or(0),
+            file_size_in_bytes: file
+                .get("file_size_in_bytes")
+                .and_then(Json::as_i64)
+                .unwrap_or(0),
+            partition: Default::default(),
+            lower_bounds: Default::default(),
+            upper_bounds: Default::default(),
+        });
+    }
+    if files
+        .iter()
+        .any(|file| file.content != DataFileContent::Data)
+    {
+        return Err(Error::unsupported(
+            "Iceberg delete files are unsupported in M9-1A",
+        ));
+    }
+    if files
+        .iter()
+        .any(|file| file.file_format != IcebergFileFormat::Parquet)
+    {
+        return Err(Error::unsupported(
+            "only Parquet Iceberg data files are supported in M9-1A",
+        ));
+    }
+    Ok(files)
+}

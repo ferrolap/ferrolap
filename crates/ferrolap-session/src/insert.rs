@@ -44,8 +44,37 @@ impl EmbeddedSession<'_> {
                 Some(db.as_ident().ok_or_else(invalid_target)?.value.as_str()),
                 name,
             ),
+            [catalog, _ns, _table] => {
+                let catalog = catalog
+                    .as_ident()
+                    .map(|ident| ident.value.as_str())
+                    .unwrap_or("");
+                if engine
+                    .catalog
+                    .get_external_catalog(catalog)
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::unsupported(
+                        "INSERT INTO an external catalog table is unsupported in M9",
+                    ));
+                }
+                return Err(invalid_target());
+            }
             _ => return Err(invalid_target()),
         };
+        if let Some(db_name) = db
+            && (db_name.contains(":::")
+                || engine
+                    .catalog
+                    .get_external_catalog(db_name)
+                    .await?
+                    .is_some())
+        {
+            return Err(Error::unsupported(
+                "INSERT INTO an external catalog table is unsupported in M9",
+            ));
+        }
         let db =
             db.ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
         let name = &name.as_ident().ok_or_else(invalid_target)?.value;

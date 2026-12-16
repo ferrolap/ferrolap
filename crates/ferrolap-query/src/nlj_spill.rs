@@ -39,12 +39,34 @@ const NLJ_CONSUMER_PREFIX: &str = "NestedLoopJoin";
 
 /// 内存超限时用户看到的统一消息。嵌套循环守卫和查询错误映射（`query_error`）共用，
 /// 不带上游的预约名、字节数或算子名。对应 MySQL 错误码 1105 / HY000 不变。
+/// 原始诊断通过 [`log_exhausted_diagnostics`] 写入 tracing，不进入对外消息。
 const EXHAUSTED_MESSAGE: &str = "query memory limit exceeded";
 
 /// 统一的查询内存超限错误。上游 `ResourcesExhausted` 的原文含内部预约名和
 /// 字节数，对用户没有可操作的信息，统一成这一条。
 pub(super) fn memory_limit_error() -> Error {
     Error::new(ErrorKind::ResourceExhausted, EXHAUSTED_MESSAGE)
+}
+
+/// 在统一对外报错之前，把原始 `ResourcesExhausted` 文本和可选的配置池上限
+/// 记入 tracing，便于排查算子、申请量和池大小。
+pub(super) fn log_exhausted_diagnostics(error: &DataFusionError, pool_limit_bytes: Option<usize>) {
+    let original = error.to_string();
+    match pool_limit_bytes {
+        Some(pool_limit_bytes) => {
+            tracing::warn!(
+                original = %original,
+                pool_limit_bytes,
+                "query memory limit exceeded; original diagnostics retained"
+            );
+        }
+        None => {
+            tracing::warn!(
+                original = %original,
+                "query memory limit exceeded; original diagnostics retained"
+            );
+        }
+    }
 }
 
 fn masks_nlj_consumer(name: &str) -> bool {
@@ -57,6 +79,7 @@ fn query_memory_exhausted() -> DataFusionError {
 
 fn mask_resources_exhausted(error: DataFusionError) -> DataFusionError {
     if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
+        log_exhausted_diagnostics(&error, None);
         query_memory_exhausted()
     } else {
         error
@@ -113,6 +136,11 @@ impl MemoryPool for NljSpillGuard {
                 if masks_nlj_consumer(reservation.consumer().name())
                     && matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) =>
             {
+                let pool_limit_bytes = match self.memory_limit() {
+                    MemoryLimit::Finite(bytes) => Some(bytes),
+                    MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+                };
+                log_exhausted_diagnostics(&error, pool_limit_bytes);
                 Err(query_memory_exhausted())
             }
             other => other,
@@ -299,6 +327,12 @@ fn guard_nlj_build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use datafusion::execution::memory_pool::MemoryConsumer;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
 
     #[test]
     fn upstream_build_consumer_name_is_still_masked() {
@@ -315,5 +349,163 @@ mod tests {
             assert!(masks_nlj_consumer(name), "{name}");
         }
         assert!(!masks_nlj_consumer("HashJoinInput[0]"));
+    }
+
+    /// 捕获 tracing 事件，锁定内存超限诊断去向，不依赖 tracing-subscriber。
+    #[derive(Clone, Default)]
+    struct Capture {
+        events: Arc<Mutex<Vec<Captured>>>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct Captured {
+        message: String,
+        original: String,
+        pool_limit_bytes: Option<u64>,
+    }
+
+    #[derive(Default)]
+    struct FieldCollector {
+        captured: Captured,
+    }
+
+    impl Visit for FieldCollector {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let rendered = format!("{value:?}");
+            match field.name() {
+                "message" => self.captured.message = rendered,
+                "original" => self.captured.original = rendered,
+                _ => {}
+            }
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            match field.name() {
+                "message" => self.captured.message = value.to_owned(),
+                "original" => self.captured.original = value.to_owned(),
+                _ => {}
+            }
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            if field.name() == "pool_limit_bytes" {
+                self.captured.pool_limit_bytes = Some(value);
+            }
+        }
+
+        fn record_i64(&mut self, field: &Field, value: i64) {
+            if field.name() == "pool_limit_bytes" {
+                self.captured.pool_limit_bytes = Some(value as u64);
+            }
+        }
+    }
+
+    impl Subscriber for Capture {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut collector = FieldCollector::default();
+            event.record(&mut collector);
+            self.events
+                .lock()
+                .expect("diagnostics capture lock")
+                .push(collector.captured);
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    fn with_capture<R>(f: impl FnOnce() -> R) -> (R, Vec<Captured>) {
+        let capture = Capture::default();
+        let events = Arc::clone(&capture.events);
+        let result = tracing::subscriber::with_default(capture, f);
+        let captured = events.lock().expect("diagnostics capture lock").clone();
+        (result, captured)
+    }
+
+    #[test]
+    fn mask_resources_exhausted_logs_original_and_keeps_unified_message() {
+        let original = DataFusionError::ResourcesExhausted(
+            "Failed to allocate additional 64.0 B for NestedLoopJoinLoad[0] with 0.0 B already allocated for this reservation - 0.0 B remain available for the total memory pool: fair(pool_size: 32.0 B)".to_owned(),
+        );
+        let (masked, events) = with_capture(|| mask_resources_exhausted(original));
+        let external = match masked {
+            DataFusionError::External(source) => source,
+            other => panic!("expected External, got {other}"),
+        };
+        let error = external
+            .downcast_ref::<Error>()
+            .expect("External should wrap ferrolap Error");
+        assert_eq!(error.kind(), &ErrorKind::ResourceExhausted);
+        assert_eq!(error.message(), EXHAUSTED_MESSAGE);
+        assert_eq!(
+            error.to_string(),
+            format!("resource exhausted: {EXHAUSTED_MESSAGE}")
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].message.contains("original diagnostics retained"),
+            "{events:?}"
+        );
+        assert!(
+            events[0].original.contains("NestedLoopJoinLoad[0]"),
+            "{events:?}"
+        );
+        assert!(
+            events[0].original.contains("fair(pool_size: 32.0 B)"),
+            "{events:?}"
+        );
+        assert!(events[0].pool_limit_bytes.is_none(), "{events:?}");
+    }
+
+    #[test]
+    fn mask_resources_exhausted_ignores_non_exhausted_errors() {
+        let original = DataFusionError::Internal("not exhausted".to_owned());
+        let (masked, events) = with_capture(|| mask_resources_exhausted(original));
+        assert!(matches!(masked, DataFusionError::Internal(_)), "{masked}");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn nlj_try_grow_logs_original_with_configured_pool_limit() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(NljSpillGuard::new(64));
+        let consumer = MemoryConsumer::new("NestedLoopJoinLoad[0]");
+        let reservation = consumer.register(&pool);
+        reservation.try_grow(64).expect("fill the pool");
+        let (error, events) = with_capture(|| {
+            reservation
+                .try_grow(1)
+                .expect_err("second grow should exhaust")
+        });
+        let external = match error {
+            DataFusionError::External(source) => source,
+            other => panic!("expected External, got {other}"),
+        };
+        let masked = external
+            .downcast_ref::<Error>()
+            .expect("External should wrap ferrolap Error");
+        assert_eq!(masked.message(), EXHAUSTED_MESSAGE);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].original.contains("NestedLoopJoinLoad[0]"),
+            "{events:?}"
+        );
+        assert!(
+            events[0].original.contains("Failed to allocate"),
+            "{events:?}"
+        );
+        assert_eq!(events[0].pool_limit_bytes, Some(64), "{events:?}");
     }
 }

@@ -223,6 +223,25 @@ impl<'a> DdlExecutor<'a> {
                     "ADMIN COMPACT TABLE must be executed by the session engine",
                 ));
             }
+            Ddl::CreateExternalCatalog {
+                name,
+                if_not_exists,
+                kind,
+                properties,
+            } => match self
+                .catalog
+                .create_external_catalog(&name, kind, properties)
+                .await
+            {
+                Err(error)
+                    if if_not_exists && is_duplicate(&error, AlreadyExistsTarget::Database) => {}
+                result => {
+                    result?;
+                }
+            },
+            Ddl::DropExternalCatalog { name, if_exists } => {
+                self.catalog.drop_external_catalog(&name, if_exists).await?;
+            }
             Ddl::DropView { name, if_exists } => {
                 let database = match self.resolve_database(&name, current_database).await {
                     Err(error)

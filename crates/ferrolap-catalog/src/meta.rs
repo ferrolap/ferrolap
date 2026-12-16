@@ -180,6 +180,8 @@ pub enum IdSequence {
     Node,
     /// Snapshot pins.
     Pin,
+    /// External catalogs (M9).
+    ExternalCatalog,
 }
 
 /// Size limits enforced by the metadata store.

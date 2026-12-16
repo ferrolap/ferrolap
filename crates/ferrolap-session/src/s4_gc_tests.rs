@@ -2685,6 +2685,7 @@ async fn drop_reclaims_prefix_when_only_expired_staging_remains_in_data() {
         .unwrap();
     drop(staging_file);
 
+    let metrics_before = engine.staging_gc_metrics();
     engine
         .collect_drop_gc_at(SystemTime::now(), RETENTION, GRACE, MARGIN)
         .await
@@ -2710,6 +2711,13 @@ async fn drop_reclaims_prefix_when_only_expired_staging_remains_in_data() {
         );
         assert!(leftover.is_some(), "无清扫能力的平台应保留 DROP 墓碑");
     }
+    // #102：前缀回收清掉到期 #<n> 暂存，但不走 collect_and_record_staging_gc，
+    // 不得计入 StagingGcMetrics 轮次（scanned/deleted/last_run/skipped）。
+    assert_eq!(
+        engine.staging_gc_metrics(),
+        metrics_before,
+        "DROP 前缀回收清理 #<n> 不得计入 staging 轮次指标"
+    );
     drop(tmp);
 }
 

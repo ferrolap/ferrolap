@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use ferrolap_catalog::{
-    AddColumnDefinition, BucketScheme, ColumnMeta, ColumnPosition, Ddl, KeysType, Orientation,
-    TableDefinition, TableName, ViewDefinition,
+    AddColumnDefinition, BucketScheme, ColumnMeta, ColumnPosition, Ddl,
+    EXTERNAL_CATALOG_PROPERTY_KEYS, ExternalCatalogKind, KeysType, Orientation, TableDefinition,
+    TableName, ViewDefinition,
 };
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
@@ -223,11 +225,6 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
             "CREATE DYNAMIC TABLE",
             "phase 4",
         ),
-        (
-            &["CREATE", "EXTERNAL", "CATALOG"][..],
-            "CREATE EXTERNAL CATALOG",
-            "optional M9 (phase 0) for read-only external catalogs",
-        ),
         INSERT_OVERWRITE,
     ] {
         if words_match(parser, words) {
@@ -241,6 +238,10 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
         Some(create_view(parser))
     } else if consume_words(parser, &["CREATE", "TABLE"]) {
         Some(create_table(parser))
+    } else if consume_words(parser, &["CREATE", "EXTERNAL", "CATALOG"]) {
+        Some(create_external_catalog(parser))
+    } else if consume_words(parser, &["DROP", "EXTERNAL", "CATALOG"]) {
+        Some(drop_external_catalog(parser))
     } else if consume_words(parser, &["CREATE", "DATABASE"]) {
         Some(create_database(parser))
     } else if consume_words(parser, &["DROP", "DATABASE"]) {
@@ -955,6 +956,118 @@ fn validate_keys(
     Ok(key)
 }
 
+fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
+    let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+    let name = parser.parse_object_name(false)?;
+    let name = database_name(&name)?;
+    if !consume_words(parser, &["PROPERTIES"]) {
+        return Err(invalid("CREATE EXTERNAL CATALOG requires PROPERTIES (...)").into());
+    }
+    let properties = parse_external_catalog_properties(parser)?;
+    let type_value = properties
+        .get("type")
+        .ok_or_else(|| invalid("CREATE EXTERNAL CATALOG PROPERTIES requires type"))?;
+    let kind = ExternalCatalogKind::from_type_property(type_value).ok_or_else(|| {
+        invalid(format!(
+            "unsupported external catalog type '{type_value}'; expected iceberg_filesystem or iceberg_rest"
+        ))
+    })?;
+    match kind {
+        ExternalCatalogKind::IcebergFilesystem => {
+            if !properties.contains_key("warehouse") {
+                return Err(invalid(
+                    "iceberg_filesystem external catalog requires warehouse property",
+                )
+                .into());
+            }
+        }
+        ExternalCatalogKind::IcebergRest => {
+            if !properties.contains_key("uri") {
+                return Err(invalid("iceberg_rest external catalog requires uri property").into());
+            }
+        }
+    }
+    let ddl = Ddl::CreateExternalCatalog {
+        name,
+        if_not_exists,
+        kind,
+        properties,
+    };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
+}
+
+fn drop_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
+    let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let name = parser.parse_object_name(false)?;
+    let ddl = Ddl::DropExternalCatalog {
+        name: database_name(&name)?,
+        if_exists,
+    };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
+}
+
+fn parse_external_catalog_properties(
+    parser: &mut Parser<'_>,
+) -> std::result::Result<BTreeMap<String, String>, DdlError> {
+    parser.expect_token(&Token::LParen)?;
+    let mut properties = BTreeMap::new();
+    if parser.consume_token(&Token::RParen) {
+        return Ok(properties);
+    }
+    loop {
+        let key = parse_property_string(parser)?;
+        if !EXTERNAL_CATALOG_PROPERTY_KEYS
+            .iter()
+            .any(|allowed| *allowed == key)
+        {
+            return Err(invalid(format!("unsupported external catalog property '{key}'")).into());
+        }
+        parser.expect_token(&Token::Eq)?;
+        let value = parse_property_string(parser)?;
+        if properties.insert(key.clone(), value).is_some() {
+            return Err(invalid(format!("duplicate external catalog property '{key}'")).into());
+        }
+        if parser.consume_token(&Token::RParen) {
+            break;
+        }
+        parser.expect_token(&Token::Comma)?;
+    }
+    Ok(properties)
+}
+
+fn parse_property_string(parser: &mut Parser<'_>) -> std::result::Result<String, DdlError> {
+    match &parser.peek_token_ref().token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
+            let value = value.clone();
+            parser.next_token();
+            Ok(value)
+        }
+        Token::Word(word) if word.quote_style.is_some() => {
+            let value = word.value.clone();
+            parser.next_token();
+            Ok(value)
+        }
+        _ => Err(parser
+            .expected::<()>("string property", parser.peek_token())
+            .unwrap_err()
+            .into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ferrolap_catalog::PartitionScheme;
@@ -1343,7 +1456,6 @@ mod tests {
                 "CREATE DYNAMIC TABLE",
                 "phase 4",
             ),
-            ("CREATE EXTERNAL CATALOG c", "CREATE EXTERNAL CATALOG", "M9"),
             ("UPDATE t SET a = 1", "UPDATE", "WHERE primary-key"),
             ("DELETE FROM t", "DELETE", "WHERE primary-key"),
             ("UPDATE t SET a = 1 FROM u", "UPDATE", "no JOIN"),
@@ -1498,6 +1610,28 @@ mod tests {
                     .as_slice(),
                 [ParsedStatement::Sql(_)]
             ));
+        }
+    }
+    #[test]
+    fn parses_create_external_catalog_properties() {
+        let statements = parse_statements(
+            "CREATE EXTERNAL CATALOG IF NOT EXISTS ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='/tmp/wh')",
+        )
+        .unwrap();
+        match &statements[0] {
+            ParsedStatement::Ddl(Ddl::CreateExternalCatalog {
+                name,
+                if_not_exists: true,
+                kind: ExternalCatalogKind::IcebergFilesystem,
+                properties,
+            }) => {
+                assert_eq!(name, "ice");
+                assert_eq!(
+                    properties.get("warehouse").map(String::as_str),
+                    Some("/tmp/wh")
+                );
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 }
