@@ -34,6 +34,8 @@ use sqlparser::ast::{ObjectName, Query, Statement};
 
 use super::float_cmp;
 use super::information_schema;
+use super::pk_lookup::point_lookup_keys;
+use super::point_lookup_exec::PointLookupExec;
 use super::pushdown::ScanColumns;
 use super::scan_exec::StorageScanExec;
 use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error};
@@ -398,8 +400,26 @@ fn check_read_model(table: &TableMeta) -> Result<()> {
         {
             Ok(())
         }
+        Orientation::Row
+            if matches!(
+                table.keys_type,
+                KeysType::PrimaryKeys | KeysType::UniqueKeys
+            ) && !table.primary_key.is_empty() =>
+        {
+            Ok(())
+        }
+        Orientation::Column
+            if matches!(
+                table.keys_type,
+                KeysType::PrimaryKeys | KeysType::UniqueKeys
+            ) =>
+        {
+            Err(Error::unsupported(
+                "column orientation with primary key / unique key tables is not implemented",
+            ))
+        }
         _ => Err(Error::unsupported(
-            "phase 0 has not implemented primary key / unique key or orientation=row table queries; they take effect in phase 1",
+            "this table model is not implemented for queries",
         )),
     }
 }
@@ -428,6 +448,7 @@ pub fn table_schema(table: &TableMeta) -> SchemaRef {
 }
 
 struct SnapshotTable {
+    table: TableMeta,
     schema: SchemaRef,
     columns: Vec<ColumnId>,
     types: Vec<LogicalType>,
@@ -447,6 +468,7 @@ impl SnapshotTable {
         pin: Option<SnapshotPinGuard>,
     ) -> Self {
         Self {
+            table: table.clone(),
             schema: table_schema(table),
             columns: table.columns.iter().map(|column| column.id).collect(),
             types: table
@@ -554,6 +576,29 @@ impl TableProvider for SnapshotTable {
             Some(indices) => Arc::new(self.schema.project(indices)?),
             None => self.schema.clone(),
         };
+        let projection_indices = match projection {
+            Some(indices) => indices.clone(),
+            None => (0..self.schema.fields().len()).collect::<Vec<_>>(),
+        };
+        if let Some(keys) = point_lookup_keys(&self.table, &self.schema, filters)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+        {
+            if self.handle.point_lookup().is_none() {
+                return Err(DataFusionError::External(Box::new(Error::unsupported(
+                    "point lookup is required for primary-key equality / IN on this table",
+                ))));
+            }
+            // Point lookup consumes the PK predicates; residual filters are not allowed
+            // by point_lookup_keys, so LIMIT can apply after the lookup via DataFusion.
+            let _ = limit;
+            return Ok(Arc::new(PointLookupExec::try_new(
+                schema,
+                Arc::clone(&self.handle),
+                Arc::clone(&self.snapshot),
+                keys,
+                projection_indices,
+            )?));
+        }
         let columns = self.scan_columns();
         let predicates: Vec<_> = filters
             .iter()

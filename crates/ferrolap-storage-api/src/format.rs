@@ -119,6 +119,12 @@ pub trait TableHandle: Send + Sync {
         None
     }
 
+    /// `None` when the handle is not a row store. Used for primary-key
+    /// INSERT / UPSERT / DELETE via [`RowStore::apply`].
+    fn row_store(&self) -> Option<&dyn RowStore> {
+        None
+    }
+
     /// 将同一 `ManifestKind` 的若干 Manifest 合并为一份新 Manifest，只改写元数据。
     ///
     /// 实现必须把选出的 Manifest 文件条目拼进新对象，并以

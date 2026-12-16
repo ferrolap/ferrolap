@@ -40,13 +40,13 @@ INSERT INTO T SELECT * FROM FILES('format'='csv')
 statement ok
 CREATE TABLE U (id INT) UNIQUE KEY (id)
 
-statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+statement error ^unsupported: FILES\(\) is disabled because storage.files_allowed_dirs is empty$
 INSERT INTO U SELECT * FROM FILES('path'='/tmp/a.csv', 'format'='csv')
 
 statement ok
 CREATE TABLE K (id INT NOT NULL) PRIMARY KEY (id)
 
-statement error ^unsupported: phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1$
+statement error ^unsupported: FILES\(\) is disabled because storage.files_allowed_dirs is empty$
 INSERT INTO K SELECT * FROM FILES('path'='/tmp/a.parquet', 'format'='parquet')
 
 query I
