@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
-use apache_avro::types::{Record, Value};
-use apache_avro::{Reader, Schema, Writer};
-use ferrolap_common::{Error, Result};
-use ferrolap_storage_api::iceberg::{
+use super::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
     PartitionFieldSummary,
 };
+use apache_avro::types::{Record, Value};
+use apache_avro::{Reader, Schema, Writer};
+use ferrolap_common::{Error, Result};
 
 use super::manifest::IcebergManifestReader;
 

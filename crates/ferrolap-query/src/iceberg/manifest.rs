@@ -1,10 +1,10 @@
 //! Iceberg manifest reader trait and memory / JSON test double (M9-1A/1B).
 
-use ferrolap_common::{Error, Result};
-use ferrolap_storage_api::iceberg::{
+use super::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
     parse_manifest_json, parse_manifest_list_json,
 };
+use ferrolap_common::{Error, Result};
 
 use super::avro_manifest::{AvroManifestReader, looks_like_avro};
 

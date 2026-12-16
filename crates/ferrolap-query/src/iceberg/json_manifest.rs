@@ -1,6 +1,6 @@
 //! JSON manifest stubs for M9-1A tests (Avro arrives in M9-1B).
 
-use serde::Deserialize;
+use super::json::{Json, parse_json};
 
 use ferrolap_common::{Error, Result};
 
@@ -8,56 +8,33 @@ use super::types::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
 };
 
-#[derive(Debug, Deserialize)]
-struct ManifestListJson {
-    manifests: Vec<ManifestJson>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ManifestJson {
-    manifest_path: String,
-    #[serde(default)]
-    content: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ManifestFilesJson {
-    files: Vec<DataFileJson>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DataFileJson {
-    #[serde(default = "data_content")]
-    content: String,
-    file_path: String,
-    #[serde(default = "parquet_format")]
-    file_format: String,
-    #[serde(default)]
-    record_count: i64,
-    #[serde(default)]
-    file_size_in_bytes: i64,
-}
-
-fn data_content() -> String {
-    "data".to_owned()
-}
-
-fn parquet_format() -> String {
-    "parquet".to_owned()
+fn string_or<'a>(obj: &'a Json, key: &str, default: &'a str) -> &'a str {
+    obj.get(key).and_then(Json::as_str).unwrap_or(default)
 }
 
 /// Parse a JSON manifest-list stub.
 pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> {
-    let parsed: ManifestListJson = serde_json::from_slice(bytes)
+    let parsed = parse_json(bytes)
         .map_err(|error| Error::invalid_argument(format!("invalid manifest list JSON: {error}")))?;
-    let manifests = parsed
-        .manifests
-        .into_iter()
-        .map(|entry| ManifestFileEntry {
-            manifest_path: entry.manifest_path,
+    let entries = parsed
+        .get("manifests")
+        .and_then(Json::as_array)
+        .ok_or_else(|| {
+            Error::invalid_argument("invalid manifest list JSON: missing manifests array")
+        })?;
+    let mut manifests = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let manifest_path = entry
+            .get("manifest_path")
+            .and_then(Json::as_str)
+            .ok_or_else(|| {
+                Error::invalid_argument("invalid manifest list JSON: missing manifest_path")
+            })?;
+        manifests.push(ManifestFileEntry {
+            manifest_path: manifest_path.to_owned(),
             manifest_length: 0,
             partition_spec_id: 0,
-            content: if entry.content.eq_ignore_ascii_case("deletes") {
+            content: if string_or(entry, "content", "").eq_ignore_ascii_case("deletes") {
                 ManifestContent::Deletes
             } else {
                 ManifestContent::Data
@@ -66,8 +43,8 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
             existing_files_count: None,
             deleted_files_count: None,
             partitions: Vec::new(),
-        })
-        .collect::<Vec<_>>();
+        });
+    }
     if manifests
         .iter()
         .any(|entry| entry.content == ManifestContent::Deletes)
@@ -81,30 +58,45 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
 
 /// Parse a JSON manifest stub.
 pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
-    let parsed: ManifestFilesJson = serde_json::from_slice(bytes)
+    let parsed = parse_json(bytes)
         .map_err(|error| Error::invalid_argument(format!("invalid manifest JSON: {error}")))?;
-    let files = parsed
-        .files
-        .into_iter()
-        .map(|file| DataFileEntry {
-            content: match file.content.to_ascii_lowercase().as_str() {
+    let entries = parsed
+        .get("files")
+        .and_then(Json::as_array)
+        .ok_or_else(|| Error::invalid_argument("invalid manifest JSON: missing files array"))?;
+    let mut files = Vec::with_capacity(entries.len());
+    for file in entries {
+        let file_path = file
+            .get("file_path")
+            .and_then(Json::as_str)
+            .ok_or_else(|| Error::invalid_argument("invalid manifest JSON: missing file_path"))?;
+        files.push(DataFileEntry {
+            content: match string_or(file, "content", "data")
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "position_deletes" => DataFileContent::PositionDeletes,
                 "equality_deletes" => DataFileContent::EqualityDeletes,
                 _ => DataFileContent::Data,
             },
-            file_path: file.file_path,
-            file_format: if file.file_format.eq_ignore_ascii_case("parquet") {
+            file_path: file_path.to_owned(),
+            file_format: if string_or(file, "file_format", "parquet")
+                .eq_ignore_ascii_case("parquet")
+            {
                 IcebergFileFormat::Parquet
             } else {
                 IcebergFileFormat::Other
             },
-            record_count: file.record_count,
-            file_size_in_bytes: file.file_size_in_bytes,
+            record_count: file.get("record_count").and_then(Json::as_i64).unwrap_or(0),
+            file_size_in_bytes: file
+                .get("file_size_in_bytes")
+                .and_then(Json::as_i64)
+                .unwrap_or(0),
             partition: Default::default(),
             lower_bounds: Default::default(),
             upper_bounds: Default::default(),
-        })
-        .collect::<Vec<_>>();
+        });
+    }
     if files
         .iter()
         .any(|file| file.content != DataFileContent::Data)

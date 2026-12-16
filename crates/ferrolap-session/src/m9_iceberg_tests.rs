@@ -10,10 +10,10 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use ferrolap_common::ErrorKind;
-use ferrolap_query::iceberg::{ManifestEntryWrite, write_manifest_avro, write_manifest_list_avro};
-use ferrolap_storage_api::iceberg::{
+use ferrolap_query::iceberg::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
 };
+use ferrolap_query::iceberg::{ManifestEntryWrite, write_manifest_avro, write_manifest_list_avro};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;

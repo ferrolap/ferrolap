@@ -37,7 +37,7 @@ impl ExternalCatalogKind {
 }
 
 /// Persisted external catalog record under `c/ecat/{id}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalCatalogMeta {
     /// Catalog record encoding version.
@@ -52,6 +52,20 @@ pub struct ExternalCatalogMeta {
     pub properties: BTreeMap<String, String>,
     /// Creation time in Unix milliseconds.
     pub created_ms: u64,
+}
+
+impl std::fmt::Debug for ExternalCatalogMeta {
+    /// Prints [`Self::redacted_properties`] so `{:?}` never exposes credentials.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalCatalogMeta")
+            .field("format_version", &self.format_version)
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("properties", &self.redacted_properties())
+            .field("created_ms", &self.created_ms)
+            .finish()
+    }
 }
 
 impl ExternalCatalogMeta {
@@ -136,6 +150,41 @@ mod tests {
     use crate::{
         CatalogStore, ExternalCatalogKind, MemMetaStore, MetaCatalogStore, is_sensitive_property,
     };
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let mut properties = BTreeMap::new();
+        properties.insert("type".to_owned(), "iceberg_rest".to_owned());
+        properties.insert("uri".to_owned(), "http://127.0.0.1:8181".to_owned());
+        properties.insert("token".to_owned(), "plain-token-value".to_owned());
+        properties.insert(
+            "storage.secret_key".to_owned(),
+            "plain-secret-value".to_owned(),
+        );
+        properties.insert("credential".to_owned(), "plain-credential".to_owned());
+        let meta = crate::ExternalCatalogMeta::new(
+            ferrolap_common::ExternalCatalogId(7),
+            "ice",
+            ExternalCatalogKind::IcebergRest,
+            properties,
+            1,
+        );
+        let debug = format!("{meta:?}");
+        for secret in [
+            "plain-token-value",
+            "plain-secret-value",
+            "plain-credential",
+        ] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        assert!(debug.contains("***"));
+        assert!(debug.contains("http://127.0.0.1:8181"));
+        // The stored record itself keeps the real values.
+        assert_eq!(
+            meta.properties.get("token").map(String::as_str),
+            Some("plain-token-value")
+        );
+    }
 
     #[test]
     fn redacts_sensitive_properties() {
