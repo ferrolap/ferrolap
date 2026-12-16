@@ -199,3 +199,273 @@ async fn s1b_unique_key_row_table_and_non_pk_rejects() {
         .unwrap();
     assert_eq!(reject.kind(), &ErrorKind::Unsupported, "{reject}");
 }
+
+async fn setup_orders(db: &str) -> super::EmbeddedSession<'static> {
+    let engine = Box::leak(Box::new(Engine::open()));
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    session.execute_sql(&format!("USE {db}")).await.unwrap();
+    session
+        .execute_sql(
+            "CREATE TABLE orders (id INT NOT NULL, label VARCHAR(20), amount BIGINT) \
+             PRIMARY KEY (id) PROPERTIES ('orientation'='row')",
+        )
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO orders VALUES (1, 'a', 150), (2, 'b', 250)")
+        .await
+        .unwrap();
+    session
+}
+
+async fn row_count(session: &super::EmbeddedSession<'_>, sql: &str) -> usize {
+    use futures::StreamExt;
+    let QueryOutput::Rows { mut stream, .. } = session.execute_sql(sql).await.unwrap() else {
+        panic!("expected SQL result rows");
+    };
+    let mut rows = 0;
+    while let Some(batch) = stream.next().await {
+        rows += batch.unwrap().num_rows();
+    }
+    rows
+}
+
+#[tokio::test]
+async fn s1b_update_missing_or_deleted_key_affects_zero_rows() {
+    let session = setup_orders("s1b_upd_missing").await;
+    // B1: UPDATE of a key that never existed must not insert it.
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("UPDATE orders SET label = 'x', amount = 1 WHERE id = 99")
+                .await
+                .unwrap()
+        ),
+        0
+    );
+    assert_eq!(row_count(&session, "SELECT id FROM orders").await, 2);
+    assert_eq!(
+        row_count(&session, "SELECT id FROM orders WHERE id = 99").await,
+        0
+    );
+
+    // B1: UPDATE of a deleted key must not resurrect it.
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("DELETE FROM orders WHERE id = 2")
+                .await
+                .unwrap()
+        ),
+        1
+    );
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("UPDATE orders SET label = 'y', amount = 2 WHERE id = 2")
+                .await
+                .unwrap()
+        ),
+        0
+    );
+    assert_eq!(
+        row_count(&session, "SELECT id FROM orders WHERE id = 2").await,
+        0
+    );
+
+    // Existing key still updates and reports one row.
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("UPDATE orders SET label = 'z', amount = 3 WHERE id = 1")
+                .await
+                .unwrap()
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn s1b_delete_missing_or_deleted_key_affects_zero_rows() {
+    let session = setup_orders("s1b_del_missing").await;
+    // B2: never existed.
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("DELETE FROM orders WHERE id = 99")
+                .await
+                .unwrap()
+        ),
+        0
+    );
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("DELETE FROM orders WHERE id = 1")
+                .await
+                .unwrap()
+        ),
+        1
+    );
+    // B2: already deleted.
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("DELETE FROM orders WHERE id = 1")
+                .await
+                .unwrap()
+        ),
+        0
+    );
+    // IN list counts only visible keys, and duplicate keys once.
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("DELETE FROM orders WHERE id IN (2, 2, 1, 99)")
+                .await
+                .unwrap()
+        ),
+        1
+    );
+    assert_eq!(row_count(&session, "SELECT id FROM orders").await, 0);
+}
+
+#[tokio::test]
+async fn s1b_update_set_primary_key_is_rejected() {
+    let session = setup_orders("s1b_set_pk").await;
+    let err = session
+        .execute_sql("UPDATE orders SET id = 5, label = 'x', amount = 1 WHERE id = 1")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+    assert_eq!(
+        row_count(&session, "SELECT id FROM orders WHERE id = 1").await,
+        1
+    );
+    assert_eq!(
+        row_count(&session, "SELECT id FROM orders WHERE id = 5").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn s1b_null_primary_key_predicate_matches_nothing() {
+    let session = setup_orders("s1b_null_pk").await;
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("UPDATE orders SET label = 'n', amount = 0 WHERE id = NULL")
+                .await
+                .unwrap()
+        ),
+        0
+    );
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("DELETE FROM orders WHERE id = NULL")
+                .await
+                .unwrap()
+        ),
+        0
+    );
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("DELETE FROM orders WHERE NULL = id")
+                .await
+                .unwrap()
+        ),
+        0
+    );
+    assert_eq!(row_count(&session, "SELECT id FROM orders").await, 2);
+    assert_eq!(
+        row_count(&session, "SELECT id FROM orders WHERE id = NULL").await,
+        0
+    );
+    assert_eq!(
+        row_count(&session, "SELECT id FROM orders WHERE id IN (NULL)").await,
+        0
+    );
+    // NULL entries inside IN are ignored, the other keys still match.
+    assert_eq!(
+        row_count(&session, "SELECT id FROM orders WHERE id IN (NULL, 2)").await,
+        1
+    );
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("DELETE FROM orders WHERE id IN (NULL, 2)")
+                .await
+                .unwrap()
+        ),
+        1
+    );
+    assert_eq!(row_count(&session, "SELECT id FROM orders").await, 1);
+}
+
+#[tokio::test]
+async fn s1b_composite_primary_key_null_matches_nothing() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql("CREATE DATABASE s1b_cpk")
+        .await
+        .unwrap();
+    session.execute_sql("USE s1b_cpk").await.unwrap();
+    session
+        .execute_sql(
+            "CREATE TABLE cp (a INT NOT NULL, b INT NOT NULL, v INT) \
+             PRIMARY KEY (a, b) PROPERTIES ('orientation'='row')",
+        )
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO cp VALUES (1, 1, 10)")
+        .await
+        .unwrap();
+    assert_eq!(
+        row_count(&session, "SELECT v FROM cp WHERE a = 1 AND b = NULL").await,
+        0
+    );
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("UPDATE cp SET v = 11 WHERE a = 1 AND b = NULL")
+                .await
+                .unwrap()
+        ),
+        0
+    );
+    assert_eq!(
+        affected(
+            session
+                .execute_sql("DELETE FROM cp WHERE a = NULL AND b = 1")
+                .await
+                .unwrap()
+        ),
+        0
+    );
+    assert_eq!(
+        row_count(&session, "SELECT v FROM cp WHERE a = 1 AND b = 1").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn s1b_point_lookup_in_list_deduplicates_keys() {
+    let session = setup_orders("s1b_in_dup").await;
+    assert_eq!(
+        row_count(&session, "SELECT id FROM orders WHERE id IN (1, 1, 2)").await,
+        2
+    );
+    assert_eq!(
+        row_count(&session, "SELECT id FROM orders WHERE id IN (2, 2, 2)").await,
+        1
+    );
+}

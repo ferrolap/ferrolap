@@ -226,9 +226,14 @@ pub(super) async fn apply_mutations(
     let mut segments: Vec<(ManifestKind, DataFileEntry)> = Vec::new();
     let mut rows_written = 0_u64;
 
+    let mut deletes_applied = 0_u64;
     if deletes.num_rows() > 0 {
         let keys = project_keys(deletes)?;
         for key in encode_keys(&keys)? {
+            // Only keys visible before this delete count as affected rows.
+            if matches!(index.get(&key), Some(Some(_))) {
+                deletes_applied += 1;
+            }
             // Tombstone even when the key was absent: latest-wins still hides it.
             index.insert(key, None);
         }
@@ -316,11 +321,11 @@ pub(super) async fn apply_mutations(
 
     let bytes = manifests.iter().map(|reference| reference.bytes).sum();
     let files = manifests.len() as u32;
-    // DELETE-only reports deleted key count; upserts report written rows.
+    // DELETE-only reports keys that were visible before the delete; upserts report written rows.
     let stats_rows = if rows_written > 0 {
         rows_written
     } else {
-        deletes.num_rows() as u64
+        deletes_applied
     };
     Ok(PendingCommit {
         txn,
@@ -728,5 +733,114 @@ mod tests {
             .await
             .unwrap();
         assert!(!found.value(0));
+    }
+
+    #[tokio::test]
+    async fn s1b_delete_counts_only_previously_visible_keys() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let meta = Arc::new(MemMetaStore::new());
+        let catalog = MetaCatalogStore::new(meta.clone());
+        let db = catalog.create_database("db").await.unwrap();
+        let table_id = catalog.allocate_table_id().await.unwrap();
+        let mut table = TableMeta::duplicate_column(
+            table_id,
+            db,
+            "t",
+            ["id", "value"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| ColumnMeta {
+                    id: ColumnId(i as u64 + 1),
+                    name: name.to_owned(),
+                    logical_type: LogicalType::BigInt,
+                    nullable: false,
+                    comment: None,
+                })
+                .collect(),
+        );
+        table.keys_type = KeysType::PrimaryKeys;
+        table.orientation = Orientation::Row;
+        table.primary_key = vec![ColumnId(1)];
+        let meta_dyn: Arc<dyn MetaStore> = meta.clone();
+        let engine = MemEngine::row_with_meta(store.clone(), meta_dyn);
+        let head = engine.create(&table, store.clone()).await.unwrap();
+        catalog
+            .create_table(
+                db,
+                table.clone(),
+                initial_head_extras(table_id, &head).unwrap(),
+            )
+            .await
+            .unwrap();
+        let handle = engine.open(&table, store.clone()).unwrap();
+        let row_store = handle.row_store().expect("row store");
+        let committer = MemCommitter::new(meta.clone(), store.clone());
+
+        let rows = |ids: &[i64]| {
+            RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int64Array::from(ids.to_vec())) as Arc<dyn Array>,
+                ),
+                (
+                    "value",
+                    Arc::new(Int64Array::from(vec![1; ids.len()])) as Arc<dyn Array>,
+                ),
+            ])
+            .unwrap()
+        };
+        let empty = rows(&[]);
+        let commit = |pending| {
+            let committer = &committer;
+            async move {
+                assert!(matches!(
+                    committer
+                        .commit(table_id, pending, CommitExtras::default())
+                        .await
+                        .unwrap(),
+                    CommitOutcome::Committed(_)
+                ));
+            }
+        };
+
+        let pending = row_store
+            .apply(TxnId(1), &rows(&[1, 2]), &empty)
+            .await
+            .unwrap();
+        assert_eq!(pending.stats.rows, 2);
+        commit(pending).await;
+
+        // Never existed.
+        let pending = row_store
+            .apply(TxnId(2), &empty, &rows(&[99]))
+            .await
+            .unwrap();
+        assert_eq!(pending.stats.rows, 0);
+        commit(pending).await;
+
+        // Visible key.
+        let pending = row_store
+            .apply(TxnId(3), &empty, &rows(&[1]))
+            .await
+            .unwrap();
+        assert_eq!(pending.stats.rows, 1);
+        commit(pending).await;
+
+        // Already deleted, plus a duplicate visible key counted once.
+        let pending = row_store
+            .apply(TxnId(4), &empty, &rows(&[1, 2, 2, 99]))
+            .await
+            .unwrap();
+        assert_eq!(pending.stats.rows, 1);
+        commit(pending).await;
+
+        let (_, head) = read_head(meta.as_ref(), table_id).await.unwrap();
+        let snapshot = handle.load_snapshot(&head).await.unwrap();
+        let (_, found) = row_store
+            .point_lookup()
+            .lookup(&batch(&[1, 2]), &snapshot, &[1])
+            .await
+            .unwrap();
+        assert!(!found.value(0) && !found.value(1));
     }
 }

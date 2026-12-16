@@ -48,6 +48,7 @@ impl PointLookupExec {
         keys: RecordBatch,
         projection: Vec<usize>,
     ) -> DfResult<Self> {
+        let keys = dedup_keys(keys)?;
         let cache = Arc::new(
             PlanProperties::new(
                 EquivalenceProperties::new(schema.clone()),
@@ -158,6 +159,33 @@ impl ExecutionPlan for PointLookupExec {
             stream,
         )))
     }
+}
+
+/// Drop repeated keys so duplicate IN keys yield each matching row once.
+fn dedup_keys(keys: RecordBatch) -> DfResult<RecordBatch> {
+    use datafusion::arrow::row::{RowConverter, SortField};
+
+    if keys.num_rows() < 2 {
+        return Ok(keys);
+    }
+    let fields = keys
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| SortField::new(field.data_type().clone()))
+        .collect();
+    let converter = RowConverter::new(fields)?;
+    let rows = converter.convert_columns(keys.columns())?;
+    let mut seen = std::collections::HashSet::new();
+    let keep = BooleanArray::from(
+        (0..keys.num_rows())
+            .map(|index| seen.insert(rows.row(index).as_ref().to_vec()))
+            .collect::<Vec<_>>(),
+    );
+    if keep.true_count() == keys.num_rows() {
+        return Ok(keys);
+    }
+    Ok(filter_record_batch(&keys, &keep)?)
 }
 
 fn filter_found(batch: RecordBatch, found: &BooleanArray) -> ferrolap_common::Result<RecordBatch> {

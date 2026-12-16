@@ -65,11 +65,23 @@ pub(crate) fn point_lookup_keys(
         if pk_indices.len() != 1 || index != 0 {
             return Ok(None);
         }
-        return build_single_column_keys(schema, pk_indices[0], &values);
+        // `IN (NULL)` never matches; repeated keys name the same row once.
+        let mut unique: Vec<ScalarValue> = Vec::with_capacity(values.len());
+        for value in values {
+            if value.is_null() || unique.contains(&value) {
+                continue;
+            }
+            unique.push(value);
+        }
+        return build_single_column_keys(schema, pk_indices[0], &unique);
     }
 
     if eq.len() != pk_indices.len() {
         return Ok(None);
+    }
+    // `pk = NULL` (any key column of a composite key) is unknown: zero keys.
+    if eq.values().any(ScalarValue::is_null) {
+        return build_empty_keys(schema, &pk_indices);
     }
     let fields = pk_indices
         .iter()
@@ -90,6 +102,20 @@ pub(crate) fn point_lookup_keys(
         .map_err(|error| Error::invalid_argument(format!("point lookup keys: {error}")))
 }
 
+fn build_empty_keys(schema: &SchemaRef, pk_indices: &[usize]) -> Result<Option<RecordBatch>> {
+    let fields = pk_indices
+        .iter()
+        .map(|&index| schema.field(index).clone())
+        .collect::<Vec<_>>();
+    let columns = fields
+        .iter()
+        .map(|field| datafusion::arrow::array::new_empty_array(field.data_type()))
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .map(Some)
+        .map_err(|error| Error::invalid_argument(format!("pk keys: {error}")))
+}
+
 fn build_single_column_keys(
     schema: &SchemaRef,
     index: usize,
@@ -108,6 +134,12 @@ fn build_single_column_keys(
         .iter()
         .map(|array| array.as_ref())
         .collect::<Vec<_>>();
+    if refs.is_empty() {
+        let empty = datafusion::arrow::array::new_empty_array(field.data_type());
+        return RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![empty])
+            .map(Some)
+            .map_err(|error| Error::invalid_argument(format!("pk keys: {error}")));
+    }
     let column = datafusion::arrow::compute::concat(&refs)
         .map_err(|error| Error::invalid_argument(format!("point lookup keys: {error}")))?;
     RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column])
@@ -258,5 +290,41 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn in_list_with_duplicate_keys_is_deduplicated() {
+        let (table, schema) = pk_table();
+        let keys = point_lookup_keys(
+            &table,
+            &schema,
+            &[col("id").in_list(vec![lit(1_i64), lit(1_i64), lit(2_i64)], false)],
+        )
+        .unwrap()
+        .expect("point lookup");
+        assert_eq!(keys.num_rows(), 2);
+    }
+
+    #[test]
+    fn null_key_predicates_build_empty_key_set() {
+        use datafusion::common::ScalarValue;
+        let (table, schema) = pk_table();
+        let null = || datafusion::logical_expr::lit(ScalarValue::Int64(None));
+        let keys = point_lookup_keys(&table, &schema, &[col("id").eq(null())])
+            .unwrap()
+            .expect("point lookup");
+        assert_eq!(keys.num_rows(), 0);
+        let keys = point_lookup_keys(&table, &schema, &[col("id").in_list(vec![null()], false)])
+            .unwrap()
+            .expect("point lookup");
+        assert_eq!(keys.num_rows(), 0);
+        let keys = point_lookup_keys(
+            &table,
+            &schema,
+            &[col("id").in_list(vec![null(), lit(2_i64)], false)],
+        )
+        .unwrap()
+        .expect("point lookup");
+        assert_eq!(keys.num_rows(), 1);
     }
 }

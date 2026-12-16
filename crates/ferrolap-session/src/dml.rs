@@ -7,12 +7,13 @@ use arrow::array::{ArrayRef, RecordBatch};
 use arrow::datatypes::{Schema, SchemaRef};
 
 use ferrolap_catalog::{
-    AbortReason, BeginTxn, CatalogStore, KeysType, Orientation, TableMeta, TxnKind, TxnManager,
+    AbortReason, BeginTxn, CatalogStore, KeysType, Orientation, ReadOptions, TableMeta, TxnKind,
+    TxnManager, table_head_key,
 };
 use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_protocol::QueryOutput;
 use ferrolap_query::QueryContext;
-use ferrolap_storage_api::{CommitOutcome, WriteSource, ensure_table_write};
+use ferrolap_storage_api::{CommitOutcome, WriteSource, decode_table_head, ensure_table_write};
 use sqlparser::ast::{
     Assignment, Delete, Expr as SqlExpr, FromTable, ObjectName, TableFactor, Update, Value,
     ValueWithSpan,
@@ -63,7 +64,7 @@ impl EmbeddedSession<'_> {
         db: String,
         name: String,
         kind: TxnKind,
-        _source: WriteSource,
+        source: WriteSource,
         ctx: &mut QueryContext,
         build: impl FnOnce(&TableMeta, &SchemaRef) -> Result<(RecordBatch, RecordBatch)>,
     ) -> Result<QueryOutput> {
@@ -113,9 +114,45 @@ impl EmbeddedSession<'_> {
         let result = run_cancellable(cancel.clone(), deadline, async {
             let schema = ferrolap_query::table_schema(&table);
             let (upserts, deletes) = build(&table, &schema)?;
+            let is_update = source == WriteSource::Upsert;
+            // `WHERE pk = NULL` never matches: no keys were built, nothing changes.
+            if upserts.num_rows() == 0 && deletes.num_rows() == 0 {
+                return Ok(affected_output(0));
+            }
             let row_store = table_handle.row_store().ok_or_else(|| {
                 Error::unsupported("row store is required for primary-key UPDATE/DELETE")
             })?;
+            // UPDATE is not an UPSERT: only rewrite keys that are visible now.
+            let (upserts, update_matches) = if is_update {
+                let keys = project_pk_columns(&table, &upserts)?;
+                let raw = engine
+                    .metadata
+                    .get(table_head_key(table.id).as_slice(), ReadOptions::default())
+                    .await
+                    .map_err(|error| {
+                        Error::internal(format!("could not read table head for UPDATE: {error}"))
+                    })?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::TableNotFound,
+                            format!("table '{}' not found", table.name),
+                        )
+                    })?;
+                let head = decode_table_head(&raw)?;
+                let snapshot = table_handle.load_snapshot(&head).await?;
+                let projection = (0..keys.num_columns()).collect::<Vec<_>>();
+                let (_, found) = row_store
+                    .point_lookup()
+                    .lookup(&keys, snapshot.as_ref(), &projection)
+                    .await?;
+                let matches = (0..found.len()).filter(|&i| found.value(i)).count();
+                if matches == 0 {
+                    return Ok(affected_output(0));
+                }
+                (upserts, Some(matches as u64))
+            } else {
+                (upserts, None)
+            };
             let pending = row_store
                 .apply(
                     abort_on_drop.as_ref().expect("open DML transaction").txn(),
@@ -123,7 +160,7 @@ impl EmbeddedSession<'_> {
                     &deletes,
                 )
                 .await?;
-            let affected = pending.stats.rows;
+            let affected = update_matches.unwrap_or(pending.stats.rows);
             match engine
                 .committer
                 .commit_with_check(
@@ -152,11 +189,7 @@ impl EmbeddedSession<'_> {
                     engine
                         .transactions
                         .on_committed(handle, &(&committed).into());
-                    Ok(QueryOutput::Affected {
-                        rows: affected,
-                        last_insert_id: None,
-                        warnings: 0,
-                    })
+                    Ok(affected_output(affected))
                 }
                 CommitOutcome::PreconditionFailed { .. } => {
                     Err(Error::conflict("DML precondition failed"))
@@ -182,6 +215,39 @@ impl EmbeddedSession<'_> {
         }
         result
     }
+}
+
+fn affected_output(rows: u64) -> QueryOutput {
+    QueryOutput::Affected {
+        rows,
+        last_insert_id: None,
+        warnings: 0,
+    }
+}
+
+/// Project the primary-key columns (in key order) out of a full-schema batch.
+fn project_pk_columns(table: &TableMeta, batch: &RecordBatch) -> Result<RecordBatch> {
+    let pk_indices = table
+        .primary_key
+        .iter()
+        .map(|id| {
+            table
+                .columns
+                .iter()
+                .position(|column| column.id == *id)
+                .ok_or_else(|| Error::internal(format!("unknown primary key column {}", id.0)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let fields = pk_indices
+        .iter()
+        .map(|&index| batch.schema().field(index).clone())
+        .collect::<Vec<_>>();
+    let columns = pk_indices
+        .iter()
+        .map(|&index| Arc::clone(batch.column(index)))
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .map_err(|error| Error::internal(format!("UPDATE keys: {error}")))
 }
 
 #[derive(Clone, Debug)]
@@ -318,12 +384,29 @@ fn build_update_batches(
         .as_ref()
         .ok_or_else(|| Error::unsupported("UPDATE requires a WHERE primary-key predicate"))?;
     let keys = pk_key_batch(table, schema, selection)?;
+    if keys.num_rows() == 0 {
+        let empty = RecordBatch::new_empty(Arc::clone(schema));
+        return Ok((empty.clone(), empty));
+    }
     if keys.num_rows() != 1 {
         return Err(Error::unsupported(
             "UPDATE by primary key currently supports a single equality key",
         ));
     }
     let assignments = assignment_map(&update.assignments)?;
+    for name in assignments.keys() {
+        let touches_pk = table.primary_key.iter().any(|id| {
+            table
+                .columns
+                .iter()
+                .any(|column| column.id == *id && column.name.eq_ignore_ascii_case(name))
+        });
+        if touches_pk {
+            return Err(Error::unsupported(format!(
+                "UPDATE SET on primary-key column '{name}' is unsupported"
+            )));
+        }
+    }
     // Build one full row: PK from WHERE, other columns from SET (literal only).
     let mut columns = Vec::with_capacity(schema.fields().len());
     for (index, field) in schema.fields().iter().enumerate() {
@@ -441,14 +524,26 @@ fn pk_key_batch(table: &TableMeta, schema: &SchemaRef, selection: &SqlExpr) -> R
         }
     }
 
-    if let Some((index, values)) = in_list {
+    if let Some((index, mut values)) = in_list {
         if pk_indices.len() != 1 || index != 0 {
             return Err(unsupported_pk());
         }
-        return build_single_column_keys(schema, pk_indices[0], &values);
+        // `IN (NULL)` never matches, and repeated keys name the same row once.
+        values.retain(|value| !matches!(value, Lit::Null));
+        let mut unique: Vec<Lit> = Vec::with_capacity(values.len());
+        for value in values {
+            if !unique.iter().any(|seen| same_lit(seen, &value)) {
+                unique.push(value);
+            }
+        }
+        return build_single_column_keys(schema, pk_indices[0], &unique);
     }
     if eq.len() != pk_indices.len() {
         return Err(unsupported_pk());
+    }
+    // `pk = NULL` is unknown for every row: build an empty key set.
+    if eq.values().any(|value| matches!(value, Lit::Null)) {
+        return build_empty_keys(schema, &pk_indices);
     }
     let fields = pk_indices
         .iter()
@@ -461,6 +556,19 @@ fn pk_key_batch(table: &TableMeta, schema: &SchemaRef, selection: &SqlExpr) -> R
                 .to_array(fields[pk_ord].data_type(), 1)
         })
         .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .map_err(|error| Error::invalid_argument(format!("pk keys: {error}")))
+}
+
+fn build_empty_keys(schema: &SchemaRef, pk_indices: &[usize]) -> Result<RecordBatch> {
+    let fields = pk_indices
+        .iter()
+        .map(|&index| schema.field(index).clone())
+        .collect::<Vec<_>>();
+    let columns = fields
+        .iter()
+        .map(|field| arrow::array::new_empty_array(field.data_type()))
+        .collect::<Vec<_>>();
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
         .map_err(|error| Error::invalid_argument(format!("pk keys: {error}")))
 }
@@ -479,10 +587,25 @@ fn build_single_column_keys(
         .iter()
         .map(|array| array.as_ref())
         .collect::<Vec<_>>();
+    if refs.is_empty() {
+        let empty = arrow::array::new_empty_array(field.data_type());
+        return RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![empty])
+            .map_err(|error| Error::invalid_argument(format!("pk keys: {error}")));
+    }
     let column = arrow::compute::concat(&refs)
         .map_err(|error| Error::invalid_argument(format!("pk keys: {error}")))?;
     RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column])
         .map_err(|error| Error::invalid_argument(format!("pk keys: {error}")))
+}
+
+fn same_lit(left: &Lit, right: &Lit) -> bool {
+    match (left, right) {
+        (Lit::Int64(a), Lit::Int64(b)) => a == b,
+        (Lit::Utf8(a), Lit::Utf8(b)) => a == b,
+        (Lit::Bool(a), Lit::Bool(b)) => a == b,
+        (Lit::Null, Lit::Null) => true,
+        _ => false,
+    }
 }
 
 fn unsupported_pk() -> Error {
