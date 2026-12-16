@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use ferrolap_common::{Error, Result};
 
-use super::json::{Json, parse_json};
+use serde_json::Value;
 
 /// Parsed Iceberg table metadata (v2 subset used by M9-1A).
 #[derive(Clone, Debug)]
@@ -46,7 +46,7 @@ pub struct IcebergField {
     /// Whether the field is required.
     pub required: bool,
     /// Iceberg type JSON.
-    pub field_type: Json,
+    pub field_type: Value,
 }
 
 /// Iceberg snapshot summary used for scan planning.
@@ -62,26 +62,26 @@ pub struct IcebergSnapshot {
     pub summary: BTreeMap<String, String>,
 }
 
-fn required<'a>(obj: &'a Json, key: &str, what: &str) -> Result<&'a Json> {
+fn required<'a>(obj: &'a Value, key: &str, what: &str) -> Result<&'a Value> {
     obj.get(key)
         .ok_or_else(|| Error::invalid_argument(format!("{what} missing {key}")))
 }
 
-fn required_i64(obj: &Json, key: &str, what: &str) -> Result<i64> {
+fn required_i64(obj: &Value, key: &str, what: &str) -> Result<i64> {
     required(obj, key, what)?
         .as_i64()
         .ok_or_else(|| Error::invalid_argument(format!("{what} field {key} must be an integer")))
 }
 
-fn required_str<'a>(obj: &'a Json, key: &str, what: &str) -> Result<&'a str> {
+fn required_str<'a>(obj: &'a Value, key: &str, what: &str) -> Result<&'a str> {
     required(obj, key, what)?
         .as_str()
         .ok_or_else(|| Error::invalid_argument(format!("{what} field {key} must be a string")))
 }
 
-fn optional_str(obj: &Json, key: &str, what: &str) -> Result<Option<String>> {
+fn optional_str(obj: &Value, key: &str, what: &str) -> Result<Option<String>> {
     match obj.get(key) {
-        None | Some(Json::Null) => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_str()
             .map(|s| Some(s.to_owned()))
@@ -96,7 +96,7 @@ fn to_i32(value: i64, what: &str) -> Result<i32> {
 
 /// Parse Iceberg metadata.json bytes.
 pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
-    let file = parse_json(bytes).map_err(|error| {
+    let file = serde_json::from_slice::<Value>(bytes).map_err(|error| {
         Error::invalid_argument(format!("invalid Iceberg metadata.json: {error}"))
     })?;
     if !file.is_object() {
@@ -128,7 +128,7 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
     let mut schemas = BTreeMap::new();
     for schema in schema_list {
         let schema_id = match schema.get("schema-id") {
-            None | Some(Json::Null) => 0,
+            None | Some(Value::Null) => 0,
             Some(value) => to_i32(
                 value.as_i64().ok_or_else(|| {
                     Error::invalid_argument("Iceberg schema field schema-id must be an integer")
@@ -145,7 +145,7 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
                 let id = to_i32(required_i64(field, "id", "Iceberg field")?, "field id")?;
                 let name = required_str(field, "name", "Iceberg field")?.to_owned();
                 let required_flag = match field.get("required") {
-                    Some(Json::Bool(flag)) => *flag,
+                    Some(Value::Bool(flag)) => *flag,
                     _ => {
                         return Err(Error::invalid_argument(
                             "Iceberg field required must be a boolean",
@@ -178,7 +178,7 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
             let snapshot_id = required_i64(snapshot, "snapshot-id", what)?;
             let manifest_list = required_str(snapshot, "manifest-list", what)?.to_owned();
             let schema_id = match snapshot.get("schema-id") {
-                None | Some(Json::Null) => None,
+                None | Some(Value::Null) => None,
                 Some(value) => Some(to_i32(
                     value.as_i64().ok_or_else(|| {
                         Error::invalid_argument(
@@ -189,7 +189,7 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
                 )?),
             };
             let mut summary = BTreeMap::new();
-            if let Some(Json::Object(map)) = snapshot.get("summary") {
+            if let Some(Value::Object(map)) = snapshot.get("summary") {
                 for (key, value) in map {
                     if let Some(text) = value.as_str() {
                         summary.insert(key.clone(), text.to_owned());
@@ -208,7 +208,7 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
         }
     }
     let current_snapshot_id = match file.get("current-snapshot-id") {
-        None | Some(Json::Null) => None,
+        None | Some(Value::Null) => None,
         Some(value) => Some(value.as_i64().ok_or_else(|| {
             Error::invalid_argument("Iceberg metadata field current-snapshot-id must be an integer")
         })?),
@@ -273,9 +273,9 @@ pub fn iceberg_schema_to_arrow(schema: &IcebergSchema) -> Result<SchemaRef> {
     Ok(Arc::new(Schema::new(fields)))
 }
 
-fn iceberg_type_to_arrow(value: &Json) -> Result<DataType> {
+fn iceberg_type_to_arrow(value: &Value) -> Result<DataType> {
     match value {
-        Json::String(name) => match name.as_str() {
+        Value::String(name) => match name.as_str() {
             "boolean" => Ok(DataType::Boolean),
             "int" => Ok(DataType::Int32),
             "long" => Ok(DataType::Int64),
@@ -296,14 +296,15 @@ fn iceberg_type_to_arrow(value: &Json) -> Result<DataType> {
                 "Iceberg primitive type {other} is unsupported in M9-1A"
             ))),
         },
-        Json::Object(map) => {
-            let type_name = map.get("type").and_then(Json::as_str).ok_or_else(|| {
+        Value::Object(map) => {
+            let type_name = map.get("type").and_then(Value::as_str).ok_or_else(|| {
                 Error::invalid_argument("Iceberg complex type missing type field")
             })?;
             match type_name {
                 "decimal" => {
-                    let precision = map.get("precision").and_then(Json::as_u64).unwrap_or(38) as u8;
-                    let scale = map.get("scale").and_then(Json::as_i64).unwrap_or(0) as i8;
+                    let precision =
+                        map.get("precision").and_then(Value::as_u64).unwrap_or(38) as u8;
+                    let scale = map.get("scale").and_then(Value::as_i64).unwrap_or(0) as i8;
                     Ok(DataType::Decimal128(precision, scale))
                 }
                 "list" | "map" | "struct" => Err(Error::unsupported(format!(

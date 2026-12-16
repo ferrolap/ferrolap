@@ -1,7 +1,6 @@
 //! Iceberg query integration for M9.
 
 pub mod avro_manifest;
-pub mod json;
 pub mod json_manifest;
 pub mod manifest;
 pub mod meta;

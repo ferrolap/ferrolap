@@ -1,6 +1,6 @@
 //! JSON manifest stubs for M9-1A tests (Avro arrives in M9-1B).
 
-use super::json::{Json, parse_json};
+use serde_json::Value;
 
 use ferrolap_common::{Error, Result};
 
@@ -8,17 +8,17 @@ use super::types::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
 };
 
-fn string_or<'a>(obj: &'a Json, key: &str, default: &'a str) -> &'a str {
-    obj.get(key).and_then(Json::as_str).unwrap_or(default)
+fn string_or<'a>(obj: &'a Value, key: &str, default: &'a str) -> &'a str {
+    obj.get(key).and_then(Value::as_str).unwrap_or(default)
 }
 
 /// Parse a JSON manifest-list stub.
 pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> {
-    let parsed = parse_json(bytes)
+    let parsed = serde_json::from_slice::<Value>(bytes)
         .map_err(|error| Error::invalid_argument(format!("invalid manifest list JSON: {error}")))?;
     let entries = parsed
         .get("manifests")
-        .and_then(Json::as_array)
+        .and_then(Value::as_array)
         .ok_or_else(|| {
             Error::invalid_argument("invalid manifest list JSON: missing manifests array")
         })?;
@@ -26,7 +26,7 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
     for entry in entries {
         let manifest_path = entry
             .get("manifest_path")
-            .and_then(Json::as_str)
+            .and_then(Value::as_str)
             .ok_or_else(|| {
                 Error::invalid_argument("invalid manifest list JSON: missing manifest_path")
             })?;
@@ -58,17 +58,17 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
 
 /// Parse a JSON manifest stub.
 pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
-    let parsed = parse_json(bytes)
+    let parsed = serde_json::from_slice::<Value>(bytes)
         .map_err(|error| Error::invalid_argument(format!("invalid manifest JSON: {error}")))?;
     let entries = parsed
         .get("files")
-        .and_then(Json::as_array)
+        .and_then(Value::as_array)
         .ok_or_else(|| Error::invalid_argument("invalid manifest JSON: missing files array"))?;
     let mut files = Vec::with_capacity(entries.len());
     for file in entries {
         let file_path = file
             .get("file_path")
-            .and_then(Json::as_str)
+            .and_then(Value::as_str)
             .ok_or_else(|| Error::invalid_argument("invalid manifest JSON: missing file_path"))?;
         files.push(DataFileEntry {
             content: match string_or(file, "content", "data")
@@ -87,10 +87,13 @@ pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
             } else {
                 IcebergFileFormat::Other
             },
-            record_count: file.get("record_count").and_then(Json::as_i64).unwrap_or(0),
+            record_count: file
+                .get("record_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
             file_size_in_bytes: file
                 .get("file_size_in_bytes")
-                .and_then(Json::as_i64)
+                .and_then(Value::as_i64)
                 .unwrap_or(0),
             partition: Default::default(),
             lower_bounds: Default::default(),
