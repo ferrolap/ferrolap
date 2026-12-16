@@ -91,7 +91,7 @@
 
 | ID | 原文摘要 | 对照 | 结论 | 一致？ |
 | --- | --- | --- | --- | --- |
-| E1 | 无 TLS、无 RBAC；无 UPDATE/DELETE/分区/生产 PK·UK 写入等 | 代码与本机冒烟；`[postgres] enabled=true` 拒绝启动 | 一致 | 一致 |
+| E1 | 无 TLS、无 RBAC；无 UPDATE/DELETE/分区/生产 PK·UK 写入等 | 代码与本机冒烟；配置中预留的非 MySQL 协议开关为 true 时拒绝启动 | 一致 | 一致 |
 | E2 | 无 `COM_STMT_SEND_LONG_DATA` / `COM_CHANGE_USER` / `COM_RESET_CONNECTION`（1047）；无 `LOAD DATA LOCAL INFILE` | `docs/test/m7-acceptance.md` §8：`COM_STMT_RESET` 1047 | 与记录相符 | 一致 |
 | E3 | 自动数据 Compaction 默认关闭；不是「完全没有 Compaction」 | config 默认 `enabled: false`，`manifest_merge` 默认 true；手动 `ADMIN COMPACT` / HTTP `_compact` 文档存在 | 一致 | 一致 |
 | E4 | `@@max_allowed_packet` 固定 67108864 | `ferrolap-query/src/variables.rs`；本机查询返回 67108864 | 一致 | 一致 |
@@ -138,7 +138,7 @@
 
 | 类别 | 数量 |
 | --- | --- |
-| 判定为**一致**的核对项（A–I 表内） | **38** |
+| 判定为**一致**的核对项（A–I 表内） | **36** |
 | 判定为**不一致**（发布说明主张与代码/已有记录相反） | **0** |
 | 缺口 / 观察（J1–J3） | **3**（其中 J1 为 main 尚未收录的 #175 行为说明） |
 
@@ -153,5 +153,5 @@
 | 二进制 | `/workspace/ferrolap-m8-release-notes-walkthrough-run/target/debug/ferrolapd`（由本工作树 `0c736f0` 构建） |
 | MySQL | `127.0.0.1:19100` |
 | HTTP | `127.0.0.1:19101` |
-| 客户端 | 本机 MariaDB 客户端 15.2，使用 `--skip-ssl`（发行说明中的 Oracle `mysql` `--ssl-mode=DISABLED` 未在本机该二进制上复测） |
+| 客户端 | 本机 `mysql` 命令行客户端 15.2，使用 `--skip-ssl`。发布说明写的 `--ssl-mode=DISABLED` 未在本机这个客户端二进制上复测 |
 | 他人进程 | `127.0.0.1:19081` / `19082` / `19083` 上的 `ferrolapd` 在核对前后均在监听，未停止 |
