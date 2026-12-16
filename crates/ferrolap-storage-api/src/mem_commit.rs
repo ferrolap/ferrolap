@@ -16,10 +16,10 @@ use ferrolap_common::{Error, ErrorKind, Result, TableId};
 
 use crate::{
     CheckedCommitter, CommitExtras, CommitOp, CommitOutcome, CommitResult, Committer, FileChanges,
-    Manifest, ManifestKind, ManifestRef, MetaOp, MetaWrite, SNAPSHOT_FORMAT_VERSION, Snapshot,
-    SnapshotDiff, SnapshotOp, TableHead, TableHeadGauges, TableSummary, Version, decode_manifest,
-    decode_snapshot, decode_table_head, encode_snapshot, encode_table_head, new_file_id,
-    prefix_from_snapshot_path, table_head_expect_from_get,
+    Manifest, ManifestKind, ManifestRef, MetaOp, MetaWrite, SNAPSHOT_FORMAT_VERSION,
+    SegmentFormatId, Snapshot, SnapshotDiff, SnapshotOp, TableHead, TableHeadGauges, TableSummary,
+    Version, decode_manifest, decode_snapshot, decode_table_head, encode_snapshot,
+    encode_table_head, new_file_id, prefix_from_snapshot_path, table_head_expect_from_get,
 };
 
 /// 默认表头 CAS 冲突重试次数，与 `storage.commit_max_retries` 的默认值一致。
@@ -598,19 +598,30 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 reference
             }));
             let mut summary = summarize(&manifests, self.max_files)?;
+            // MemEngine 点查替身用 MemPkIndex；生产 PkIndexV0 走 Manifest 汇总行数，避免误读。
             if summary.num_manifests > 0
                 && !manifests
                     .iter()
                     .any(|reference| reference.kind == ManifestKind::ColumnSegment)
             {
                 let mut indexes = Vec::new();
+                let mut mem_pk_only = true;
                 for reference in manifests
                     .iter()
                     .filter(|reference| reference.kind == ManifestKind::PkIndex)
                 {
-                    indexes.push(read_manifest(self.store.as_ref(), table, reference).await?);
+                    let manifest = read_manifest(self.store.as_ref(), table, reference).await?;
+                    if manifest
+                        .files
+                        .iter()
+                        .any(|file| file.format != SegmentFormatId::MemPkIndex)
+                    {
+                        mem_pk_only = false;
+                        break;
+                    }
+                    indexes.push(manifest);
                 }
-                if !indexes.is_empty() {
+                if mem_pk_only && !indexes.is_empty() {
                     let index =
                         crate::mem_lookup::load_index(self.store.as_ref(), indexes.iter()).await?;
                     summary.num_rows =

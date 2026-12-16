@@ -8,6 +8,7 @@ members = [
     "crates/ferrolap-meta-raft",
     "crates/ferrolap-storage-api",
     "crates/ferrolap-storage-columnar",
+    "crates/ferrolap-storage-row",
     "crates/ferrolap-sql",
     "crates/ferrolap-stats",
     "crates/ferrolap-optimizer",
@@ -24,7 +25,6 @@ members = [
 # Phase 0 does not create these crates (comments only; no empty packages):
 #   ferrolap-exec              phase 1 Processor scheduler
 #   ferrolap-protocol-pg       phase 3 PostgreSQL wire; [postgres] enabled=true refuses startup
-#   ferrolap-storage-row       phase 1 row store; MemEngine in ferrolap-storage-api is the test double
 #   ferrolap-storage-opendal   later OpenDAL bridge (not an MVP dependency)
 
 # Reserved §4.2 crates stay listed here and are intentionally unreferenced so
@@ -49,6 +49,7 @@ ferrolap-meta-local = { path = "crates/ferrolap-meta-local" }
 ferrolap-meta-raft = { path = "crates/ferrolap-meta-raft" }
 ferrolap-storage-api = { path = "crates/ferrolap-storage-api" }
 ferrolap-storage-columnar = { path = "crates/ferrolap-storage-columnar" }
+ferrolap-storage-row = { path = "crates/ferrolap-storage-row" }
 ferrolap-sql = { path = "crates/ferrolap-sql" }
 ferrolap-stats = { path = "crates/ferrolap-stats" }
 ferrolap-optimizer = { path = "crates/ferrolap-optimizer" }
