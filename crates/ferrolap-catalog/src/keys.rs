@@ -71,6 +71,16 @@ pub fn external_catalog_name_key(name: &str) -> MetaKey {
     catalog_key(b"c/ecatn/", name.as_bytes())
 }
 
+/// Node registration key `n/node/{node_id}`, using an 8-byte big-endian ID.
+pub fn node_key(node: ferrolap_common::NodeId) -> MetaKey {
+    catalog_key(b"n/node/", &node.0.to_be_bytes())
+}
+
+/// Prefix of all node registration keys (`n/node/`).
+pub fn node_prefix() -> &'static [u8] {
+    b"n/node/"
+}
+
 fn catalog_key(prefix: &[u8], suffix: &[u8]) -> MetaKey {
     MetaKey::new([prefix, suffix].concat())
 }
@@ -122,7 +132,12 @@ mod tests {
                 b"c/ecat/\x00\x00\x00\x00\x00\x00\x00\x11",
             ),
             (external_catalog_name_key("ice"), b"c/ecatn/ice".as_slice()),
+            (
+                node_key(ferrolap_common::NodeId(0x0102_0304_0506_0708)),
+                b"n/node/\x01\x02\x03\x04\x05\x06\x07\x08",
+            ),
         ] {
+            assert_eq!(node_prefix(), b"n/node/");
             assert_eq!(key.as_slice(), expected);
         }
     }

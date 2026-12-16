@@ -38,6 +38,10 @@ id_newtype!(
     /// Statement id inside one process.
     QueryId
 );
+id_newtype!(
+    /// Cluster node id. `MetaStore::next_id(IdSequence::Node)` allocates it.
+    NodeId
+);
 
 /// Transaction lifecycle state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1611,6 +1611,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrolap-meta-raft"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "ferrolap-catalog",
+ "ferrolap-meta-local",
+ "redb",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ferrolap-optimizer"
 version = "0.1.0"
 
@@ -1661,6 +1675,7 @@ dependencies = [
  "sqlparser",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1777,6 +1792,23 @@ dependencies = [
  "proptest",
  "tokio",
  "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "ferrolap-storage-row"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "bytes",
+ "ferrolap-catalog",
+ "ferrolap-common",
+ "ferrolap-storage-api",
+ "ferrolap-types",
+ "futures",
+ "object_store",
+ "tokio",
  "uuid",
 ]
 

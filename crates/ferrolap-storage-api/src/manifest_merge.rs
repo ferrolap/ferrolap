@@ -274,4 +274,82 @@ mod tests {
         );
         assert_eq!(chosen.len(), 2);
     }
+
+    #[test]
+    fn when_kind_count_exceeds_limit_lower_bound_is_kind_count() {
+        // 三种 kind 各至少 2 份，总数超过上限；同 kind 合并不能压到 kind 数以下。
+        let mut manifests = Vec::new();
+        for i in 0..3 {
+            manifests.push(reference(
+                &format!("c{i}"),
+                ManifestKind::ColumnSegment,
+                10 + i,
+                1,
+            ));
+        }
+        for i in 0..2 {
+            manifests.push(reference(
+                &format!("r{i}"),
+                ManifestKind::RowSegment,
+                10 + i,
+                1,
+            ));
+            manifests.push(reference(
+                &format!("p{i}"),
+                ManifestKind::PkIndex,
+                10 + i,
+                1,
+            ));
+        }
+        // 3 + 2 + 2 = 7 > max=2；先合并份数最多的 ColumnSegment 的全部 3 份。
+        let chosen = select_manifests_to_merge(&manifests, 2).unwrap();
+        assert!(
+            chosen
+                .iter()
+                .all(|item| item.kind == ManifestKind::ColumnSegment)
+        );
+        assert_eq!(chosen.len(), 3);
+
+        // 模拟合并后：ColumnSegment 剩 1，RowSegment 2，PkIndex 2，总数 5。
+        let after_first = vec![
+            reference("c-merged", ManifestKind::ColumnSegment, 30, 3),
+            reference("r0", ManifestKind::RowSegment, 10, 1),
+            reference("r1", ManifestKind::RowSegment, 11, 1),
+            reference("p0", ManifestKind::PkIndex, 10, 1),
+            reference("p1", ManifestKind::PkIndex, 11, 1),
+        ];
+        let chosen = select_manifests_to_merge(&after_first, 2).unwrap();
+        assert_eq!(chosen.len(), 2);
+        assert!(
+            chosen
+                .iter()
+                .all(|item| item.kind == ManifestKind::RowSegment)
+                || chosen.iter().all(|item| item.kind == ManifestKind::PkIndex)
+        );
+
+        // 再合并后各 kind 剩 1 份，总数 = kind 数 = 3 > max=2，无法再同 kind 合并。
+        let at_kind_floor = vec![
+            reference("c-merged", ManifestKind::ColumnSegment, 30, 3),
+            reference("r-merged", ManifestKind::RowSegment, 21, 2),
+            reference("p-merged", ManifestKind::PkIndex, 21, 2),
+        ];
+        assert!(
+            select_manifests_to_merge(&at_kind_floor, 2).is_none(),
+            "同一快照的 kind 数超过上限时，同 kind 合并的理论下限为 kind 数"
+        );
+    }
+
+    #[test]
+    fn breaks_ties_by_bytes_then_files_then_path() {
+        let manifests = vec![
+            reference("z", ManifestKind::ColumnSegment, 10, 2),
+            reference("a", ManifestKind::ColumnSegment, 10, 2),
+            reference("m", ManifestKind::ColumnSegment, 10, 1),
+            reference("b", ManifestKind::ColumnSegment, 5, 9),
+        ];
+        // 4 > 3，k=2；先按 bytes，再 num_files，再路径。
+        let chosen = select_manifests_to_merge(&manifests, 3).unwrap();
+        let paths: Vec<_> = chosen.iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(paths, ["m", "b"]);
+    }
 }

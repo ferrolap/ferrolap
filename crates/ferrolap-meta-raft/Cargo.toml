@@ -1,0 +1,26 @@
+[package]
+name = "ferrolap-meta-raft"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raft MetaStore scaffold: command codec, redb state machine, single-node channel stub (S1-C1)."
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+ferrolap-catalog = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+ferrolap-catalog = { workspace = true, features = ["conformance", "mem-store"] }
+ferrolap-meta-local = { workspace = true }
+# S1-C1 applies through RedbMetaStore (redb 4.6.0). openraft lands in S1-C2.
+redb = { workspace = true }
+
+[lints]
+workspace = true
