@@ -1,10 +1,12 @@
-//! Iceberg manifest reader trait and memory / JSON test double (M9-1A).
+//! Iceberg manifest reader trait and memory / JSON test double (M9-1A/1B).
 
 use ferrolap_common::{Error, Result};
 use ferrolap_storage_api::iceberg::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
     parse_manifest_json, parse_manifest_list_json,
 };
+
+use super::avro_manifest::{AvroManifestReader, looks_like_avro};
 
 /// Reads Iceberg Avro manifest list / manifest bytes.
 pub trait IcebergManifestReader: Send + Sync {
@@ -14,7 +16,7 @@ pub trait IcebergManifestReader: Send + Sync {
     fn read_manifest(&self, bytes: &[u8]) -> Result<Vec<DataFileEntry>>;
 }
 
-/// In-memory / static JSON test double used until apache-avro lands in M9-1B.
+/// In-memory / static JSON test double. Avro bytes are delegated to AvroManifestReader.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryManifestReader {
     /// Manifest list returned for any input when set.
@@ -32,16 +34,19 @@ impl IcebergManifestReader for MemoryManifestReader {
                 .any(|entry| entry.content == ManifestContent::Deletes)
             {
                 return Err(Error::unsupported(
-                    "Iceberg delete manifests are unsupported in M9-1A",
+                    "Iceberg delete manifests are unsupported in M9",
                 ));
             }
             return Ok(self.manifests.clone());
         }
+        if looks_like_avro(bytes) {
+            return AvroManifestReader.read_manifest_list(bytes);
+        }
         if bytes.first().is_some_and(|b| *b == b'{' || *b == b'[') {
             return parse_manifest_list_json(bytes);
         }
-        Err(Error::unsupported(
-            "Avro Iceberg manifest list reading requires M9-1B (apache-avro)",
+        Err(Error::invalid_argument(
+            "expected Iceberg Avro or JSON manifest list bytes",
         ))
     }
 
@@ -50,12 +55,37 @@ impl IcebergManifestReader for MemoryManifestReader {
         if let Some(files) = self.files_by_manifest.get(&key).cloned() {
             return validate_data_files(files);
         }
+        if looks_like_avro(bytes) {
+            return AvroManifestReader.read_manifest(bytes);
+        }
         if bytes.first().is_some_and(|b| *b == b'{' || *b == b'[') {
             return parse_manifest_json(bytes);
         }
-        Err(Error::unsupported(
-            "Avro Iceberg manifest reading requires M9-1B (apache-avro)",
+        Err(Error::invalid_argument(
+            "expected Iceberg Avro or JSON manifest bytes",
         ))
+    }
+}
+
+/// Default reader used by external catalog load paths (Avro first, JSON fallback).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultManifestReader;
+
+impl IcebergManifestReader for DefaultManifestReader {
+    fn read_manifest_list(&self, bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> {
+        if looks_like_avro(bytes) {
+            AvroManifestReader.read_manifest_list(bytes)
+        } else {
+            MemoryManifestReader::default().read_manifest_list(bytes)
+        }
+    }
+
+    fn read_manifest(&self, bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
+        if looks_like_avro(bytes) {
+            AvroManifestReader.read_manifest(bytes)
+        } else {
+            MemoryManifestReader::default().read_manifest(bytes)
+        }
     }
 }
 
@@ -65,7 +95,7 @@ fn validate_data_files(files: Vec<DataFileEntry>) -> Result<Vec<DataFileEntry>> 
         .any(|file| file.content != DataFileContent::Data)
     {
         return Err(Error::unsupported(
-            "Iceberg delete files are unsupported in M9-1A",
+            "Iceberg delete files are unsupported in M9",
         ));
     }
     if files
@@ -73,7 +103,7 @@ fn validate_data_files(files: Vec<DataFileEntry>) -> Result<Vec<DataFileEntry>> 
         .any(|file| file.file_format != IcebergFileFormat::Parquet)
     {
         return Err(Error::unsupported(
-            "only Parquet Iceberg data files are supported in M9-1A",
+            "only Parquet Iceberg data files are supported in M9",
         ));
     }
     Ok(files)

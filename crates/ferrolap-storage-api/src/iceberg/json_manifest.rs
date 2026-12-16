@@ -55,6 +55,8 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
         .into_iter()
         .map(|entry| ManifestFileEntry {
             manifest_path: entry.manifest_path,
+            manifest_length: 0,
+            partition_spec_id: 0,
             content: if entry.content.eq_ignore_ascii_case("deletes") {
                 ManifestContent::Deletes
             } else {
@@ -63,6 +65,7 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
             added_files_count: None,
             existing_files_count: None,
             deleted_files_count: None,
+            partitions: Vec::new(),
         })
         .collect::<Vec<_>>();
     if manifests

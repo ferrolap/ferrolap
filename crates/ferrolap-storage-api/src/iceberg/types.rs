@@ -1,12 +1,29 @@
-//! Shared Iceberg manifest entry types for M9-1A.
+//! Shared Iceberg manifest entry types for M9.
 
 use std::collections::BTreeMap;
 
-/// Manifest list entry (subset).
+/// Partition field summary from a manifest list entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionFieldSummary {
+    /// True if any file has a null partition value.
+    pub contains_null: bool,
+    /// True if any file has a NaN partition value.
+    pub contains_nan: Option<bool>,
+    /// Partition lower bound for all files.
+    pub lower_bound: Option<Vec<u8>>,
+    /// Partition upper bound for all files.
+    pub upper_bound: Option<Vec<u8>>,
+}
+
+/// Manifest list entry (Iceberg v2 subset).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ManifestFileEntry {
     /// Manifest file path.
     pub manifest_path: String,
+    /// Manifest file length in bytes.
+    pub manifest_length: i64,
+    /// Partition spec id used to write the manifest.
+    pub partition_spec_id: i32,
     /// Manifest content kind.
     pub content: ManifestContent,
     /// Added files count when known.
@@ -15,6 +32,8 @@ pub struct ManifestFileEntry {
     pub existing_files_count: Option<i32>,
     /// Deleted files count when known.
     pub deleted_files_count: Option<i32>,
+    /// Partition summaries when present.
+    pub partitions: Vec<PartitionFieldSummary>,
 }
 
 /// Manifest content.

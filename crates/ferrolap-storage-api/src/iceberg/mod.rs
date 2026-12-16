@@ -1,4 +1,4 @@
-//! Iceberg read-only helpers for M9-1A (zero new dependencies).
+//! Iceberg read-only helpers for M9 (metadata, manifests, REST).
 
 pub mod json_manifest;
 pub mod meta;
@@ -13,4 +13,5 @@ pub use meta::{
 pub use rest::IcebergRestClient;
 pub use types::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
+    PartitionFieldSummary,
 };

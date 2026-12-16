@@ -1,13 +1,27 @@
-//! M9-1A Iceberg external catalog end-to-end tests.
+//! M9 Iceberg external catalog end-to-end tests (JSON stubs + Avro manifests).
 
+use std::convert::Infallible;
 use std::fs;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use bytes::Bytes;
 use ferrolap_common::ErrorKind;
+use ferrolap_query::iceberg::{ManifestEntryWrite, write_manifest_avro, write_manifest_list_avro};
+use ferrolap_storage_api::iceberg::{
+    DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
+};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
 use parquet::arrow::ArrowWriter;
+use tokio::net::TcpListener;
 
 use crate::Engine;
 
@@ -33,7 +47,7 @@ fn write_parquet(path: &std::path::Path) {
     writer.close().unwrap();
 }
 
-fn write_iceberg_table(root: &std::path::Path, data_file: &std::path::Path) {
+fn write_iceberg_table_json(root: &std::path::Path, data_file: &std::path::Path) {
     let metadata_dir = root.join("metadata");
     fs::create_dir_all(&metadata_dir).unwrap();
     let data_uri = format!("file://{}", data_file.display());
@@ -67,6 +81,75 @@ fn write_iceberg_table(root: &std::path::Path, data_file: &std::path::Path) {
     fs::write(metadata_dir.join("v1.metadata.json"), metadata).unwrap();
 }
 
+fn data_file_entry(path: &std::path::Path, record_count: i64) -> DataFileEntry {
+    let meta = fs::metadata(path).unwrap();
+    DataFileEntry {
+        content: DataFileContent::Data,
+        file_path: format!("file://{}", path.display()),
+        file_format: IcebergFileFormat::Parquet,
+        record_count,
+        file_size_in_bytes: meta.len() as i64,
+        partition: Default::default(),
+        lower_bounds: Default::default(),
+        upper_bounds: Default::default(),
+    }
+}
+
+fn write_iceberg_table_avro(
+    root: &std::path::Path,
+    live_files: &[(std::path::PathBuf, i64)],
+    deleted_files: &[(std::path::PathBuf, i64)],
+) {
+    let metadata_dir = root.join("metadata");
+    fs::create_dir_all(&metadata_dir).unwrap();
+    let mut entries = Vec::new();
+    for (path, count) in live_files {
+        entries.push(ManifestEntryWrite {
+            status: 1,
+            file: data_file_entry(path, *count),
+        });
+    }
+    for (path, count) in deleted_files {
+        entries.push(ManifestEntryWrite {
+            status: 2,
+            file: data_file_entry(path, *count),
+        });
+    }
+    let manifest_bytes = write_manifest_avro(&entries).unwrap();
+    let manifest_path = metadata_dir.join("snap-m0.avro");
+    fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let list_bytes = write_manifest_list_avro(&[ManifestFileEntry {
+        manifest_path: format!("file://{}", manifest_path.display()),
+        manifest_length: manifest_bytes.len() as i64,
+        partition_spec_id: 0,
+        content: ManifestContent::Data,
+        added_files_count: Some(live_files.len() as i32),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(deleted_files.len() as i32),
+        partitions: Vec::new(),
+    }])
+    .unwrap();
+    let list_path = metadata_dir.join("snap-m0-list.avro");
+    fs::write(&list_path, &list_bytes).unwrap();
+    let metadata = format!(
+        r#"{{
+          "format-version": 2,
+          "table-uuid": "u-avro",
+          "location": "file://{}",
+          "current-schema-id": 0,
+          "schemas": [{{"schema-id": 0, "fields": [
+            {{"id": 1, "name": "id", "required": true, "type": "long"}},
+            {{"id": 2, "name": "name", "required": false, "type": "string"}}
+          ]}}],
+          "current-snapshot-id": 10,
+          "snapshots": [{{"snapshot-id": 10, "manifest-list": "file://{}", "schema-id": 0}}]
+        }}"#,
+        root.display(),
+        list_path.display()
+    );
+    fs::write(metadata_dir.join("v1.metadata.json"), metadata).unwrap();
+}
+
 async fn column_i64(session: &crate::EmbeddedSession<'_>, sql: &str, column: &str) -> Vec<i64> {
     use ferrolap_protocol::QueryOutput;
     use futures::StreamExt;
@@ -89,6 +172,36 @@ async fn column_i64(session: &crate::EmbeddedSession<'_>, sql: &str, column: &st
     values
 }
 
+async fn serve_rest(body_for: Arc<dyn Fn(&str) -> String + Send + Sync>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let body_for = Arc::clone(&body_for);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let body_for = Arc::clone(&body_for);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let body = body_for(&path);
+                                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
 #[tokio::test]
 async fn m9_1a_external_catalog_select_insert_and_rejects() {
     let engine = Engine::open();
@@ -99,7 +212,7 @@ async fn m9_1a_external_catalog_select_insert_and_rejects() {
     let table_root = warehouse.join("ns").join("t");
     let data_file = table_root.join("data").join("part.parquet");
     write_parquet(&data_file);
-    write_iceberg_table(&table_root, &data_file);
+    write_iceberg_table_json(&table_root, &data_file);
 
     session
         .execute_sql(&format!(
@@ -189,4 +302,208 @@ async fn m9_1a_external_catalog_select_insert_and_rejects() {
         .execute_sql("DROP EXTERNAL CATALOG ice")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn m9_1b_avro_filesystem_select_insert_and_deleted_status() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-1b-avro-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let warehouse = tmp.join("wh");
+    let table_root = warehouse.join("ns").join("t");
+    let live = table_root.join("data").join("live.parquet");
+    let deleted = table_root.join("data").join("deleted.parquet");
+    write_parquet(&live);
+    write_parquet(&deleted);
+    write_iceberg_table_avro(&table_root, &[(live, 3)], &[(deleted, 3)]);
+
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG icea PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            warehouse.display()
+        ))
+        .await
+        .unwrap();
+
+    let ids = column_i64(&session, "SELECT id FROM icea.ns.t ORDER BY id", "id").await;
+    assert_eq!(ids, vec![1, 2, 3], "DELETED manifest rows must be skipped");
+
+    let filtered = column_i64(
+        &session,
+        "SELECT id FROM icea.ns.t WHERE id = 2 ORDER BY id",
+        "id",
+    )
+    .await;
+    assert_eq!(filtered, vec![2]);
+
+    let projected = column_i64(&session, "SELECT id FROM icea.ns.t ORDER BY id", "id").await;
+    assert_eq!(projected, vec![1, 2, 3]);
+
+    let counted = column_i64(&session, "SELECT COUNT(*) AS c FROM icea.ns.t", "c").await;
+    assert_eq!(counted, vec![3]);
+
+    session.execute_sql("CREATE DATABASE app").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE app.dst (id BIGINT, name VARCHAR(10))")
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO app.dst SELECT id, name FROM icea.ns.t")
+        .await
+        .unwrap();
+    let copied = column_i64(&session, "SELECT id FROM app.dst ORDER BY id", "id").await;
+    assert_eq!(copied, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-1b-del-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let warehouse = tmp.join("wh");
+
+    // Manifest list content=1 (deletes)
+    {
+        let root = warehouse.join("ns").join("del_list");
+        let data = root.join("data").join("part.parquet");
+        write_parquet(&data);
+        let metadata_dir = root.join("metadata");
+        fs::create_dir_all(&metadata_dir).unwrap();
+        let manifest_bytes = write_manifest_avro(&[ManifestEntryWrite {
+            status: 1,
+            file: data_file_entry(&data, 3),
+        }])
+        .unwrap();
+        let manifest_path = metadata_dir.join("m.avro");
+        fs::write(&manifest_path, &manifest_bytes).unwrap();
+        let list_bytes = write_manifest_list_avro(&[ManifestFileEntry {
+            manifest_path: format!("file://{}", manifest_path.display()),
+            manifest_length: manifest_bytes.len() as i64,
+            partition_spec_id: 0,
+            content: ManifestContent::Deletes,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            partitions: Vec::new(),
+        }])
+        .unwrap();
+        let list_path = metadata_dir.join("list.avro");
+        fs::write(&list_path, list_bytes).unwrap();
+        fs::write(
+            metadata_dir.join("v1.metadata.json"),
+            format!(
+                r#"{{
+                  "format-version": 2,
+                  "location": "file://{}",
+                  "current-schema-id": 0,
+                  "schemas": [{{"schema-id": 0, "fields": [{{"id": 1, "name": "id", "required": true, "type": "long"}}]}}],
+                  "current-snapshot-id": 1,
+                  "snapshots": [{{"snapshot-id": 1, "manifest-list": "file://{}", "schema-id": 0}}]
+                }}"#,
+                root.display(),
+                list_path.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    // data_file.content = position deletes
+    {
+        let root = warehouse.join("ns").join("del_pos");
+        let data = root.join("data").join("part.parquet");
+        write_parquet(&data);
+        let metadata_dir = root.join("metadata");
+        fs::create_dir_all(&metadata_dir).unwrap();
+        let mut file = data_file_entry(&data, 3);
+        file.content = DataFileContent::PositionDeletes;
+        let manifest_bytes =
+            write_manifest_avro(&[ManifestEntryWrite { status: 1, file }]).unwrap();
+        let manifest_path = metadata_dir.join("m.avro");
+        fs::write(&manifest_path, &manifest_bytes).unwrap();
+        let list_bytes = write_manifest_list_avro(&[ManifestFileEntry {
+            manifest_path: format!("file://{}", manifest_path.display()),
+            manifest_length: manifest_bytes.len() as i64,
+            partition_spec_id: 0,
+            content: ManifestContent::Data,
+            added_files_count: Some(1),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            partitions: Vec::new(),
+        }])
+        .unwrap();
+        let list_path = metadata_dir.join("list.avro");
+        fs::write(&list_path, list_bytes).unwrap();
+        fs::write(
+            metadata_dir.join("v1.metadata.json"),
+            format!(
+                r#"{{
+                  "format-version": 2,
+                  "location": "file://{}",
+                  "current-schema-id": 0,
+                  "schemas": [{{"schema-id": 0, "fields": [{{"id": 1, "name": "id", "required": true, "type": "long"}}]}}],
+                  "current-snapshot-id": 1,
+                  "snapshots": [{{"snapshot-id": 1, "manifest-list": "file://{}", "schema-id": 0}}]
+                }}"#,
+                root.display(),
+                list_path.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG iced PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            warehouse.display()
+        ))
+        .await
+        .unwrap();
+
+    for table in ["del_list", "del_pos"] {
+        match session
+            .execute_sql(&format!("SELECT * FROM iced.ns.{table}"))
+            .await
+        {
+            Ok(_) => panic!("expected Unsupported for {table}"),
+            Err(err) => assert_eq!(err.kind(), &ErrorKind::Unsupported, "{table}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn m9_1b_rest_catalog_avro_select() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-1b-rest-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let table_root = tmp.join("table");
+    let live = table_root.join("data").join("live.parquet");
+    write_parquet(&live);
+    write_iceberg_table_avro(&table_root, &[(live, 3)], &[]);
+    let metadata_path = table_root.join("metadata").join("v1.metadata.json");
+    let metadata_uri = format!("file://{}", metadata_path.display());
+    let metadata_json = fs::read_to_string(&metadata_path).unwrap();
+
+    let addr = serve_rest(Arc::new(move |path: &str| {
+        if path.contains("/tables/") {
+            format!(r#"{{"metadata-location":"{metadata_uri}","metadata":{metadata_json}}}"#)
+        } else if path.ends_with("/namespaces") {
+            r#"{"namespaces":[["ns"]]}"#.to_owned()
+        } else {
+            r#"{"identifiers":[{"namespace":["ns"],"name":"t"}]}"#.to_owned()
+        }
+    }))
+    .await;
+
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG icer PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1')"
+        ))
+        .await
+        .unwrap();
+
+    let ids = column_i64(&session, "SELECT id FROM icer.ns.t ORDER BY id", "id").await;
+    assert_eq!(ids, vec![1, 2, 3]);
 }

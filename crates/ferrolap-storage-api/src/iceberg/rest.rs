@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use ferrolap_common::{Error, Result};
+use ferrolap_common::{Error, ErrorKind, Result};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Uri};
 use hyper_util::client::legacy::Client;
@@ -74,6 +74,48 @@ impl IcebergRestClient {
             .join("%1F");
         let path = format!("/namespaces/{joined}/tables/{}", percent_encode(table));
         self.get_json(&path).await
+    }
+
+    /// Load table metadata JSON bytes and the metadata-location URI.
+    ///
+    /// Prefers the inline `metadata` object when present; otherwise reads the
+    /// `metadata-location` path from the local filesystem (`file://` or absolute).
+    pub async fn load_table_metadata(
+        &self,
+        namespace: &[String],
+        table: &str,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let loaded = self.load_table(namespace, table).await?;
+        let location = loaded
+            .get("metadata-location")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(metadata) = loaded.get("metadata").filter(|value| value.is_object()) {
+            let bytes = serde_json::to_vec(metadata).map_err(|error| {
+                Error::invalid_argument(format!("invalid REST Catalog metadata: {error}"))
+            })?;
+            return Ok((bytes, location));
+        }
+        let location = location.ok_or_else(|| {
+            Error::invalid_argument(
+                "Iceberg REST load_table response missing metadata and metadata-location",
+            )
+        })?;
+        let path = if let Some(rest) = location.strip_prefix("file://") {
+            std::path::PathBuf::from(rest)
+        } else {
+            std::path::PathBuf::from(&location)
+        };
+        let bytes = std::fs::read(&path).map_err(|error| {
+            Error::new(
+                ErrorKind::TableNotFound,
+                format!(
+                    "Iceberg REST metadata not found at {}: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+        Ok((bytes, Some(location)))
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
