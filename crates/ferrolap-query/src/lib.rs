@@ -477,7 +477,11 @@ impl QueryExecutor for DataFusionExecutor {
 fn query_error(error: DataFusionError) -> Error {
     let kind = match error.find_root() {
         // 与嵌套循环守卫共用同一条消息，用户只会看到一种内存超限文案。
-        DataFusionError::ResourcesExhausted(_) => return nlj_spill::memory_limit_error(),
+        // 原始算子/申请量/池大小写入 tracing，不进入对外消息。
+        DataFusionError::ResourcesExhausted(_) => {
+            nlj_spill::log_exhausted_diagnostics(&error, None);
+            return nlj_spill::memory_limit_error();
+        }
         DataFusionError::NotImplemented(_) => ErrorKind::Unsupported,
         DataFusionError::SchemaError(schema, ..)
             if matches!(schema.as_ref(), SchemaError::AmbiguousReference { .. }) =>
@@ -597,5 +601,102 @@ mod tests {
             executor.bind_object_store(&stores[winners[0]]).unwrap();
             assert!(executor.bind_object_store(&stores[loser]).is_err());
         }
+    }
+
+    /// 捕获 tracing 事件，锁定 `query_error` 路径上的诊断去向。
+    #[derive(Clone, Default)]
+    struct QueryErrorCapture {
+        events: std::sync::Arc<std::sync::Mutex<Vec<QueryErrorCaptured>>>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct QueryErrorCaptured {
+        message: String,
+        original: String,
+    }
+
+    #[derive(Default)]
+    struct QueryErrorFields {
+        captured: QueryErrorCaptured,
+    }
+
+    impl tracing::field::Visit for QueryErrorFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let rendered = format!("{value:?}");
+            match field.name() {
+                "message" => self.captured.message = rendered,
+                "original" => self.captured.original = rendered,
+                _ => {}
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            match field.name() {
+                "message" => self.captured.message = value.to_owned(),
+                "original" => self.captured.original = value.to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    impl tracing::Subscriber for QueryErrorCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = QueryErrorFields::default();
+            event.record(&mut collector);
+            self.events
+                .lock()
+                .expect("query_error capture lock")
+                .push(collector.captured);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn query_error_logs_original_resources_exhausted_and_keeps_unified_message() {
+        let original = datafusion::error::DataFusionError::ResourcesExhausted(
+            "Failed to allocate additional 128.0 B for HashJoinInput[0] with 0.0 B already allocated for this reservation - 0.0 B remain available for the total memory pool: fair(pool_size: 64.0 B)".to_owned(),
+        );
+        let capture = QueryErrorCapture::default();
+        let events = std::sync::Arc::clone(&capture.events);
+        let error = tracing::subscriber::with_default(capture, || query_error(original));
+        assert_eq!(error.kind(), &ErrorKind::ResourceExhausted);
+        assert_eq!(error.message(), "query memory limit exceeded");
+        assert_eq!(
+            error.to_string(),
+            "resource exhausted: query memory limit exceeded"
+        );
+        let captured = events.lock().expect("query_error capture lock").clone();
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert!(
+            captured[0]
+                .message
+                .contains("original diagnostics retained"),
+            "{captured:?}"
+        );
+        assert!(
+            captured[0].original.contains("HashJoinInput[0]"),
+            "{captured:?}"
+        );
+        assert!(
+            captured[0]
+                .original
+                .contains("fair(pool_size: 64.0 B)"),
+            "{captured:?}"
+        );
     }
 }
