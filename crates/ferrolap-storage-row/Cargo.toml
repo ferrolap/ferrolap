@@ -1,0 +1,30 @@
+[package]
+name = "ferrolap-storage-row"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Row-oriented primary-key table format: RowSegmentV0, PkIndexV0, point lookup, and tombstones."
+
+[dependencies]
+arrow = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+ferrolap-catalog = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-storage-api = { workspace = true }
+ferrolap-types = { workspace = true }
+futures = { workspace = true }
+object_store = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }
+ferrolap-catalog = { workspace = true, features = ["mem-store"] }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
