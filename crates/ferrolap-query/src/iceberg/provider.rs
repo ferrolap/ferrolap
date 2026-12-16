@@ -6,6 +6,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::{
+    DataFileContent, DataFileEntry, IcebergFileFormat, IcebergTableMetadata, parse_metadata_json,
+};
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -19,9 +22,6 @@ use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use ferrolap_catalog::ExternalCatalogMeta;
 use ferrolap_common::{Error, Result};
-use ferrolap_storage_api::iceberg::{
-    DataFileContent, DataFileEntry, IcebergFileFormat, IcebergTableMetadata, parse_metadata_json,
-};
 use futures::stream;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -66,6 +66,8 @@ pub fn plan_data_files(
 pub struct IcebergTableProvider {
     schema: SchemaRef,
     files: Vec<DataFileEntry>,
+    /// Warehouse sandbox re-checked when each Parquet file is opened.
+    sandbox: Option<(super::sandbox::WarehouseSandbox, PathBuf)>,
 }
 
 impl fmt::Debug for IcebergTableProvider {
@@ -87,7 +89,24 @@ impl IcebergTableProvider {
                 "Iceberg snapshots with delete files are unsupported in M9-1A",
             ));
         }
-        Ok(Self { schema, files })
+        Ok(Self {
+            schema,
+            files,
+            sandbox: None,
+        })
+    }
+
+    /// Build a provider whose Parquet files are confined to `sandbox`
+    /// (relative data paths resolve against `table_root`).
+    pub fn with_sandbox(
+        schema: SchemaRef,
+        files: Vec<DataFileEntry>,
+        sandbox: super::sandbox::WarehouseSandbox,
+        table_root: PathBuf,
+    ) -> Result<Self> {
+        let mut provider = Self::new(schema, files)?;
+        provider.sandbox = Some((sandbox, table_root));
+        Ok(provider)
     }
 }
 
@@ -148,9 +167,15 @@ impl TableProvider for IcebergTableProvider {
         let _ = filters;
         let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::new();
         for file in &self.files {
+            let path = match &self.sandbox {
+                Some((sandbox, table_root)) => sandbox
+                    .resolve_existing(&file.file_path, table_root, "data file")
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?,
+                None => strip_file_uri(&file.file_path),
+            };
             partitions.push(Arc::new(ParquetPartition {
                 schema: Arc::clone(&self.schema),
-                path: strip_file_uri(&file.file_path),
+                path,
             }));
         }
         if partitions.is_empty() {
