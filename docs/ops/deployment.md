@@ -55,7 +55,7 @@ cargo build --release --bin ferrolapd
 ferrolapd --config conf/ferrolap.toml
 ```
 
-不带 `--config` 运行时，`ferrolapd` 只打印版本号后退出，不监听任何端口。可用的命令行选项只有 `--config <PATH>`、`--help` 和 `--version`。
+不带 `--config` 运行时，`ferrolapd` 只打印版本号后退出，不监听任何端口。可用的命令行选项只有 `--config <PATH>`、`--help`（短选项 `-h`）和 `--version`（短选项 `-V`）。
 
 以示例配置启动成功时，标准输出依次出现：
 
