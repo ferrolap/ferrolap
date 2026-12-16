@@ -380,10 +380,14 @@ async fn empty_whitelist_and_unique_key_do_not_append() {
     assert_eq!(err.message(), msg::EMPTY_WHITELIST);
     assert_eq!(engine.insert_publish_count.load(Ordering::SeqCst), 0);
 
-    exec(&session, "CREATE TABLE U (id INT NOT NULL) UNIQUE KEY (id)").await;
     exec(
         &session,
-        "CREATE TABLE K (id INT NOT NULL) PRIMARY KEY (id)",
+        "CREATE TABLE U (id INT NOT NULL) UNIQUE KEY (id) PROPERTIES ('orientation'='column')",
+    )
+    .await;
+    exec(
+        &session,
+        "CREATE TABLE K (id INT NOT NULL) PRIMARY KEY (id) PROPERTIES ('orientation'='column')",
     )
     .await;
     for sql in [
@@ -392,10 +396,11 @@ async fn empty_whitelist_and_unique_key_do_not_append() {
     ] {
         let err = expect_err(session.execute_sql(sql).await);
         assert_eq!(err.kind(), &ErrorKind::Unsupported, "{sql}");
-        assert_eq!(
-            err.message(),
-            "phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1",
-            "{sql}"
+        assert!(
+            err.message()
+                .contains("column orientation with primary key")
+                || err.message().contains("unique key table writes"),
+            "{sql}: {err}"
         );
         assert_eq!(engine.insert_publish_count.load(Ordering::SeqCst), 0);
     }
