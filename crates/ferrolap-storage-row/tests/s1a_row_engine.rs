@@ -13,8 +13,8 @@ use ferrolap_catalog::{
 use ferrolap_common::{AlreadyExistsTarget, ColumnId, DbId, ErrorKind, TableId, TxnId};
 #[allow(unused_imports)]
 use ferrolap_storage_api::{
-    CommitOutcome, PointLookup, ScanRequest, TableFormat, TableHandle, TableHead, WriteOptions,
-    WriteSource, decode_table_head, initial_head_extras,
+    CommitOutcome, PointLookup, RowStore, ScanRequest, TableFormat, TableHandle, TableHead,
+    WriteOptions, WriteSource, decode_table_head, initial_head_extras,
 };
 use ferrolap_storage_row::{
     FIELD_ID_META_KEY, PkIndexEntry, RowFormat, decode_pk_index, decode_row_segment,
@@ -435,4 +435,85 @@ async fn row_store_apply_upsert_and_delete() {
     h.write_commit(3, WriteSource::Delete, key_batch(&[2]))
         .await;
     assert_eq!(h.scan_values().await, vec![(1, Some(100))]);
+}
+
+#[tokio::test]
+async fn row_handle_exposes_row_store() {
+    let h = Harness::new(KeysType::PrimaryKeys).await;
+    let handle = h.handle();
+    assert!(handle.row_store().is_some(), "RowHandle 必须暴露 RowStore");
+    assert!(handle.point_lookup().is_some());
+}
+
+#[tokio::test]
+async fn delete_counts_only_previously_visible_keys() {
+    let h = Harness::new(KeysType::PrimaryKeys).await;
+    h.write_commit(1, WriteSource::Insert, batch(&h.table, &[1, 2], &[10, 20]))
+        .await;
+
+    let handle = h.handle();
+    let row_store = handle.row_store().expect("row store");
+    let empty = batch(&h.table, &[], &[]);
+
+    // 从未存在的主键：受影响行数为 0。
+    let pending = row_store
+        .apply(TxnId(2), &empty, &key_batch(&[99]))
+        .await
+        .unwrap();
+    assert_eq!(pending.stats.rows, 0);
+    assert!(matches!(
+        h.format
+            .commit(
+                Arc::clone(&h.store),
+                &h.table,
+                pending,
+                WriteSource::Delete,
+                CommitExtras::default(),
+            )
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(_)
+    ));
+
+    // 可见主键：计 1。
+    let pending = row_store
+        .apply(TxnId(3), &empty, &key_batch(&[1]))
+        .await
+        .unwrap();
+    assert_eq!(pending.stats.rows, 1);
+    assert!(matches!(
+        h.format
+            .commit(
+                Arc::clone(&h.store),
+                &h.table,
+                pending,
+                WriteSource::Delete,
+                CommitExtras::default(),
+            )
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(_)
+    ));
+
+    // 已删 + 重复可见键 + 不存在：只计一次可见键。
+    let pending = row_store
+        .apply(TxnId(4), &empty, &key_batch(&[1, 2, 2, 99]))
+        .await
+        .unwrap();
+    assert_eq!(pending.stats.rows, 1);
+    assert!(matches!(
+        h.format
+            .commit(
+                Arc::clone(&h.store),
+                &h.table,
+                pending,
+                WriteSource::Delete,
+                CommitExtras::default(),
+            )
+            .await
+            .unwrap(),
+        CommitOutcome::Committed(_)
+    ));
+
+    assert!(h.scan_values().await.is_empty());
 }

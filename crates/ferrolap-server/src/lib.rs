@@ -12,8 +12,9 @@
 //! [`ferrolap_protocol_mysql::MysqlServer::shutdown`]。开启配置项 `[postgres]`
 //! 是启动错误。
 //!
-//! M4 Q7：带配置文件（即带 `data_dir`）启动时，引擎使用列存表格式
-//! （`ColumnarFormat`，查询经 `build_parquet_exec` 直接读 Parquet）和按
+//! M4 Q7 / S1-AB：带配置文件（即带 `data_dir`）启动时，引擎经 `MultiFormat`
+//! 同时挂载列存（`ColumnarFormat`，`DUPLICATE KEY` 查询经 `build_parquet_exec`
+//! 直接读 Parquet）与行存（`RowFormat`，`PRIMARY KEY` / `UNIQUE KEY`），并按
 //! `[storage] backend` 构造的对象存储。省略该键时使用 memory，
 //! [`run_with`]`(None)` 与 [`Engine::open`] 也走 memory 路径。
 //! `ferrolapd` 省略后端启动时会提示数据仅存于内存，进程退出即丢失。
@@ -38,11 +39,13 @@ use ferrolap_meta_local::{DataDirLock, RedbMetaStore};
 use ferrolap_protocol::{ProtocolFrontend, QueryBackend, ShutdownSignal};
 use ferrolap_protocol_mysql::{MysqlFrontend, MysqlServer};
 use ferrolap_session::{Engine, EngineStorage, ParquetScan};
+use ferrolap_storage_api::MultiFormat;
 use ferrolap_storage_api::{
     MetaStoreKind, ObjectStoreClose, bind_object_store, build_object_store_binding_for,
     probe_backend,
 };
 use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions, build_parquet_exec};
+use ferrolap_storage_row::RowFormat;
 use object_store::ObjectStore;
 
 thread_local! {
@@ -634,13 +637,15 @@ fn assemble_persistent(
     }))
 }
 
-/// 用列存表格式组装引擎（M4 Q7，`ferrolapd` 带 `data_dir` 时的生产路径）。
+/// 用 `MultiFormat`（列存 + 行存）组装引擎（M4 Q7 / S1-AB，`ferrolapd` 带
+/// `data_dir` 时的生产路径）。
 ///
-/// 表格式与提交器共用 `metadata` 和 `objects`，并共用引擎按
-/// `[storage.cache] snapshot_cache_entries` 建的进程快照缓存；查询经
-/// [`build_parquet_exec`] 直接读 Parquet 数据文件，Parquet 元数据缓存是执行器
-/// `RuntimeEnv` 中的那一个。写入参数用 [`ColumnarWriteOptions`] 的默认值；
-/// 提交器的表头冲突重试次数取 `storage.commit_max_retries`。
+/// 列存与行存共用 `metadata` 和 `objects`，并共用引擎按
+/// `[storage.cache] snapshot_cache_entries` 建的进程快照缓存；列存查询经
+/// [`build_parquet_exec`] 直接读 Parquet，行存走 `TableReader` / 点查。
+/// 写入参数用 [`ColumnarWriteOptions`] 的默认值；提交器仍为列存
+/// `ColumnarCommitter`（内部 `MemCommitter`，行存 PendingCommit 同样可发布）。
+/// 表头冲突重试次数取 `storage.commit_max_retries`。
 /// 不做启动恢复，[`run_with`] 在组装后另行执行。
 pub fn open_columnar_engine(
     config: &Config,
@@ -666,14 +671,15 @@ fn open_columnar_engine_with_ops(
         metadata.clone(),
         objects.clone(),
         |cache| {
-            let format = ColumnarFormat::with_snapshot_cache(cache)
-                .with_meta(metadata)
+            let columnar = ColumnarFormat::with_snapshot_cache(cache)
+                .with_meta(metadata.clone())
                 .with_write_options(ColumnarWriteOptions::default());
-            let committer = format
-                .committer(objects)?
+            let committer = columnar
+                .committer(objects.clone())?
                 .with_max_retries(config.storage.commit_max_retries);
+            let row = RowFormat::new(metadata);
             Ok(EngineStorage {
-                format: Arc::new(format),
+                format: Arc::new(MultiFormat::new(Arc::new(columnar), Arc::new(row))),
                 committer: Arc::new(committer),
                 parquet_scan: Some(ParquetScan {
                     build: build_parquet_exec,

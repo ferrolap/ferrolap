@@ -301,7 +301,13 @@ async fn finish_write(writer: RowWriter) -> Result<PendingCommit> {
         stats.files += 1;
     }
 
+    // 仅统计删除前实际可见的主键；BTreeSet 已去重，同一键只计一次。
+    // 对不存在或已墓碑化的键仍写墓碑（latest-wins），但不计入受影响行数。
+    let mut deletes_applied = 0_u64;
     for key in delete_keys {
+        if writer.index.get(&key).is_some_and(PkIndexEntry::is_live) {
+            deletes_applied += 1;
+        }
         index_entries.push(PkIndexEntry::tombstone(key, writer.head.version));
     }
     index_entries.sort_by(|a, b| a.key.cmp(&b.key));
@@ -341,6 +347,10 @@ async fn finish_write(writer: RowWriter) -> Result<PendingCommit> {
     );
     stats.bytes += index_size;
     stats.files += 1;
+    // DELETE-only：报告删除前可见的键数；有 UPSERT 时报告写出的存活行数（对齐 MemEngine）。
+    if stats.rows == 0 {
+        stats.rows = deletes_applied;
+    }
 
     Ok(PendingCommit {
         txn: writer.txn,

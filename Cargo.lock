@@ -1695,6 +1695,7 @@ dependencies = [
  "ferrolap-session",
  "ferrolap-storage-api",
  "ferrolap-storage-columnar",
+ "ferrolap-storage-row",
  "ferrolap-types",
  "futures",
  "object_store",
