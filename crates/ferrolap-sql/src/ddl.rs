@@ -66,16 +66,27 @@ pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
         type Break = Error;
 
         fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Error> {
-            let (_, feature, stage) = match statement {
-                Statement::Update(_) => UPDATE,
-                Statement::Delete(_) => DELETE,
-                Statement::Insert(insert) if insert.overwrite => INSERT_OVERWRITE,
+            match statement {
+                Statement::Update(update) => {
+                    if let Err(error) = validate_simple_update(update) {
+                        return ControlFlow::Break(error);
+                    }
+                    ControlFlow::Continue(())
+                }
+                Statement::Delete(delete) => {
+                    if let Err(error) = validate_simple_delete(delete) {
+                        return ControlFlow::Break(error);
+                    }
+                    ControlFlow::Continue(())
+                }
+                Statement::Insert(insert) if insert.overwrite => {
+                    ControlFlow::Break(unsupported(INSERT_OVERWRITE.1, INSERT_OVERWRITE.2))
+                }
                 Statement::Directory {
                     overwrite: true, ..
-                } => INSERT_OVERWRITE,
-                _ => return ControlFlow::Continue(()),
-            };
-            ControlFlow::Break(unsupported(feature, stage))
+                } => ControlFlow::Break(unsupported(INSERT_OVERWRITE.1, INSERT_OVERWRITE.2)),
+                _ => ControlFlow::Continue(()),
+            }
         }
     }
 
@@ -83,6 +94,110 @@ pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
     match statement.visit(&mut DmlValidator) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
+    }
+}
+
+fn validate_simple_update(update: &sqlparser::ast::Update) -> Result<()> {
+    if update.returning.is_some() {
+        return Err(unsupported(UPDATE.1, UPDATE.2));
+    }
+    if update.from.is_some() || !update.table.joins.is_empty() {
+        return Err(unsupported(
+            UPDATE.1,
+            "no JOIN in UPDATE; phase 1 is primary-key equality only",
+        ));
+    }
+    if update.selection.is_none() {
+        return Err(unsupported(
+            UPDATE.1,
+            "UPDATE requires a WHERE primary-key predicate",
+        ));
+    }
+    if update.limit.is_some() || !update.order_by.is_empty() {
+        return Err(unsupported(
+            UPDATE.1,
+            "no LIMIT in UPDATE; phase 1 is primary-key equality only",
+        ));
+    }
+    if selection_has_subquery(update.selection.as_ref()) {
+        return Err(unsupported(
+            UPDATE.1,
+            "no subquery in UPDATE; phase 1 is primary-key equality only",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_simple_delete(delete: &sqlparser::ast::Delete) -> Result<()> {
+    if delete.returning.is_some() {
+        return Err(unsupported(DELETE.1, DELETE.2));
+    }
+    if delete
+        .using
+        .as_ref()
+        .is_some_and(|tables| !tables.is_empty())
+        || !delete.tables.is_empty()
+    {
+        return Err(unsupported(
+            DELETE.1,
+            "no JOIN in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    if delete_from_has_join(delete) {
+        return Err(unsupported(
+            DELETE.1,
+            "no JOIN in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    if delete.selection.is_none() {
+        return Err(unsupported(
+            DELETE.1,
+            "DELETE requires a WHERE primary-key predicate",
+        ));
+    }
+    if delete.limit.is_some() || !delete.order_by.is_empty() {
+        return Err(unsupported(
+            DELETE.1,
+            "no LIMIT in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    if selection_has_subquery(delete.selection.as_ref()) {
+        return Err(unsupported(
+            DELETE.1,
+            "no subquery in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    Ok(())
+}
+
+fn delete_from_has_join(delete: &sqlparser::ast::Delete) -> bool {
+    use sqlparser::ast::FromTable;
+    let tables = match &delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    tables.len() != 1 || !tables[0].joins.is_empty()
+}
+
+fn selection_has_subquery(selection: Option<&sqlparser::ast::Expr>) -> bool {
+    use sqlparser::ast::{Expr, Visit as _};
+    struct SubqueryFinder;
+    impl Visitor for SubqueryFinder {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &sqlparser::ast::Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    match selection {
+        Some(expr) => matches!(expr.visit(&mut SubqueryFinder), ControlFlow::Break(())),
+        None => false,
     }
 }
 
@@ -113,8 +228,6 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
             "CREATE EXTERNAL CATALOG",
             "optional M9 (phase 0) for read-only external catalogs",
         ),
-        UPDATE,
-        DELETE,
         INSERT_OVERWRITE,
     ] {
         if words_match(parser, words) {
@@ -1231,8 +1344,10 @@ mod tests {
                 "phase 4",
             ),
             ("CREATE EXTERNAL CATALOG c", "CREATE EXTERNAL CATALOG", "M9"),
-            ("UPDATE t SET a = 1", "UPDATE", "phase 1–2"),
-            ("DELETE FROM t", "DELETE", "phase 1"),
+            ("UPDATE t SET a = 1", "UPDATE", "WHERE primary-key"),
+            ("DELETE FROM t", "DELETE", "WHERE primary-key"),
+            ("UPDATE t SET a = 1 FROM u", "UPDATE", "no JOIN"),
+            ("DELETE FROM t WHERE id = 1 LIMIT 1", "DELETE", "no LIMIT"),
             ("INSERT OVERWRITE t SELECT 1", "INSERT OVERWRITE", "phase 1"),
             (
                 "CREATE TABLE t (a INT) ORDER BY(a)",
@@ -1339,6 +1454,23 @@ mod tests {
             let error = parse_statements(sql).unwrap_err();
             assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}: {error}");
             assert_eq!(error.message(), plain.message(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn simple_primary_key_update_and_delete_parse() {
+        for sql in [
+            "UPDATE t SET a = 1 WHERE id = 1",
+            "UPDATE db.t SET a = 1, b = 2 WHERE id = 1",
+            "DELETE FROM t WHERE id = 1",
+            "DELETE FROM db.t WHERE id IN (1, 2, 3)",
+        ] {
+            let statements = parse_statements(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(statements.len(), 1, "{sql}");
+            match statements[0] {
+                ParsedStatement::Sql(_) => {}
+                _ => panic!("{sql}: expected Sql statement"),
+            }
         }
     }
 

@@ -43,9 +43,9 @@ use ferrolap_query::{
 use ferrolap_sql::{ParsedStatement, ShowTableStatus, parse_statements};
 use ferrolap_storage_api::{
     CheckedCommitter, CommitOp, CommitOutcome, DdlExecutor, DdlOutcome, DurableLocalFileSystem,
-    FileChanges, GcContext, MemCommitter, MemEngine, PendingCommit, StagedOrphanGcStats,
-    TableFormat, Version, collect_drop_gc, collect_table_gc, collect_unowned_prefix_gc,
-    decode_table_head,
+    FileChanges, GcContext, MemCommitter, MemEngine, MultiFormat, PendingCommit,
+    StagedOrphanGcStats, TableFormat, Version, collect_drop_gc, collect_table_gc,
+    collect_unowned_prefix_gc, decode_table_head,
 };
 
 pub use compaction::{CompactionStats, DataCompactionStart};
@@ -73,6 +73,7 @@ mod auth;
 mod background;
 mod cleanup;
 mod compaction;
+mod dml;
 mod insert;
 mod manifest_merge;
 
@@ -380,9 +381,15 @@ impl Engine {
         let commit_max_retries = config.storage.commit_max_retries;
         Self::open_with_storage(config, metadata, objects, move |_| {
             Ok(EngineStorage {
-                format: Arc::new(MemEngine::column(
-                    memory_objects.clone(),
-                    memory_metadata.clone(),
+                format: Arc::new(MultiFormat::new(
+                    Arc::new(MemEngine::column(
+                        memory_objects.clone(),
+                        memory_metadata.clone(),
+                    )),
+                    Arc::new(MemEngine::row_with_meta(
+                        memory_objects.clone(),
+                        memory_metadata.clone(),
+                    )),
                 )),
                 committer: Arc::new(
                     MemCommitter::new(memory_metadata, memory_objects)
@@ -1666,6 +1673,22 @@ impl EmbeddedSession<'_> {
                     }
                     ParsedStatement::Sql(ast)
                 }
+                Statement::Update(update) => {
+                    return self
+                        .engine
+                        .run_admitted(self, Admission::Values, |ctx| {
+                            Box::pin(self.update(update, ctx))
+                        })
+                        .await;
+                }
+                Statement::Delete(delete) => {
+                    return self
+                        .engine
+                        .run_admitted(self, Admission::Values, |ctx| {
+                            Box::pin(self.delete(delete, ctx))
+                        })
+                        .await;
+                }
                 Statement::Insert(insert) => {
                     let admission = if insert.source.as_ref().is_some_and(|query| {
                         let mut body = query.body.as_ref();
@@ -2464,6 +2487,8 @@ mod jdbc_metadata_coverage_tests;
 mod jdbc_metadata_planning_tests;
 #[cfg(test)]
 mod mysql_function_tests;
+#[cfg(test)]
+mod s1b_pk_dml_tests;
 #[cfg(test)]
 mod s4_gc_phase_tests;
 #[cfg(test)]

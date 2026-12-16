@@ -15,6 +15,8 @@ mod float_cmp;
 mod identifiers;
 mod insert;
 mod metadata_cache;
+mod pk_lookup;
+mod point_lookup_exec;
 mod pushdown;
 mod scan_exec;
 mod variables;

@@ -638,24 +638,40 @@ async fn select_rejects_unimplemented_table_models_by_phase() {
         "CREATE TABLE pk (id INT NOT NULL) PRIMARY KEY (id) PROPERTIES ('orientation'='column')",
         "CREATE TABLE uk (id INT) UNIQUE KEY (id) PROPERTIES ('orientation'='column')",
         "CREATE TABLE row_table (id INT) PROPERTIES ('orientation'='row')",
-        "CREATE TABLE hybrid_table (id INT) PROPERTIES ('orientation'='hybrid')",
     ] {
         session.execute_sql(ddl).await.unwrap();
     }
-    for name in ["pk", "uk", "row_table", "hybrid_table"] {
+    let hybrid = session
+        .execute_sql("CREATE TABLE hybrid_table (id INT) PROPERTIES ('orientation'='hybrid')")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(hybrid.kind(), &ErrorKind::Unsupported);
+    assert_eq!(
+        hybrid.message(),
+        "orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly"
+    );
+    for name in ["pk", "uk", "row_table"] {
         let error = session
             .execute_sql(&format!("SELECT * FROM {name}"))
             .await
             .err()
             .unwrap();
         assert_eq!(error.kind(), &ErrorKind::Unsupported);
-        if name == "hybrid_table" {
-            assert_eq!(
-                error.message(),
-                "orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly"
+        if name == "pk" || name == "uk" {
+            assert!(
+                error
+                    .message()
+                    .contains("column orientation with primary key")
+                    || error.message().contains("unique key"),
+                "{error}"
             );
         } else {
-            assert!(error.message().contains("phase 1"), "{error}");
+            assert!(
+                error.message().contains("not implemented for queries")
+                    || error.message().contains("phase 1"),
+                "{error}"
+            );
         }
     }
 }

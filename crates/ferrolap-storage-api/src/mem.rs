@@ -22,8 +22,8 @@ use crate::{
     Manifest, ManifestKind, ManifestOrigin, ManifestRef, PendingCommit, PlannedFile, PointLookup,
     PredicateOps, ResolvedSnapshot, RowStore, SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest,
     SegmentFormatId, SendableBatchStream, Snapshot, SnapshotOp, TableFormat, TableHandle,
-    TableHead, TableReader, TableSummary, TableWriter, Version, WriteOptions, WriteStats,
-    aggregate_manifest_refs, concat_manifest_files, encode_manifest, encode_snapshot,
+    TableHead, TableReader, TableSummary, TableWriter, Version, WriteOptions, WriteSource,
+    WriteStats, aggregate_manifest_refs, concat_manifest_files, encode_manifest, encode_snapshot,
     ensure_phase0_write, new_file_id, plan_compaction_replace, prefix_from_snapshot_path,
     replace_pending, write_merged_manifest,
 };
@@ -58,6 +58,16 @@ impl MemEngine {
             store,
             kind: EngineKind::Row,
             meta: None,
+        }
+    }
+
+    /// Creates a row-oriented test double that can publish commits through
+    /// the supplied metadata store (session / MultiFormat path).
+    pub fn row_with_meta(store: Arc<dyn ObjectStore>, meta: Arc<dyn MetaStore>) -> Self {
+        Self {
+            store,
+            kind: EngineKind::Row,
+            meta: Some(meta),
         }
     }
 
@@ -172,6 +182,37 @@ impl TableHandle for MemHandle {
     }
 
     async fn writer(&self, txn: TxnId, opts: WriteOptions) -> Result<Box<dyn TableWriter>> {
+        if self.point_lookup {
+            let meta = self
+                .meta
+                .as_ref()
+                .ok_or_else(|| Error::unsupported("row writes require MemEngine::row_with_meta"))?;
+            if !matches!(
+                self.table.keys_type,
+                KeysType::PrimaryKeys | KeysType::UniqueKeys
+            ) || self.table.primary_key.is_empty()
+            {
+                return Err(Error::unsupported(
+                    "MemEngine row writes require PRIMARY KEY or UNIQUE KEY tables",
+                ));
+            }
+            let (_, head) = read_head(meta.as_ref(), self.table.id).await?;
+            if self.table.schema_version != opts.expected_schema_version {
+                return Err(Error::conflict(
+                    "SchemaChanged: writer schema version differs from the table schema",
+                ));
+            }
+            return Ok(Box::new(MemRowWriter {
+                table: self.table.clone(),
+                schema: Arc::clone(&self.schema),
+                store: Arc::clone(&self.store),
+                head,
+                txn,
+                opts,
+                batches: Vec::new(),
+                memory_bytes: 0,
+            }));
+        }
         ensure_phase0_write(&self.table)?;
         let meta = self.meta.as_ref().ok_or_else(|| {
             Error::unsupported("Duplicate writes require the MemEngine column format")
@@ -211,6 +252,10 @@ impl TableHandle for MemHandle {
     }
 
     fn point_lookup(&self) -> Option<&dyn PointLookup> {
+        self.point_lookup.then_some(self)
+    }
+
+    fn row_store(&self) -> Option<&dyn RowStore> {
         self.point_lookup.then_some(self)
     }
 
@@ -262,13 +307,31 @@ impl PointLookup for MemHandle {
 impl RowStore for MemHandle {
     async fn apply(
         &self,
-        _txn: TxnId,
-        _upserts: &RecordBatch,
-        _deletes: &RecordBatch,
+        txn: TxnId,
+        upserts: &RecordBatch,
+        deletes: &RecordBatch,
     ) -> Result<PendingCommit> {
-        Err(Error::unsupported(
-            "MemEngine row apply is not implemented in the phase-0 scaffold",
-        ))
+        if !self.point_lookup {
+            return Err(Error::unsupported(
+                "MemEngine column format does not support row apply",
+            ));
+        }
+        let meta = self
+            .meta
+            .as_ref()
+            .ok_or_else(|| Error::unsupported("row apply requires MemEngine::row_with_meta"))?;
+        let (_, head) = read_head(meta.as_ref(), self.table.id).await?;
+        crate::mem_lookup::apply_mutations(
+            self.store.as_ref(),
+            &self.table,
+            &self.schema,
+            &head,
+            txn,
+            upserts,
+            deletes,
+            false,
+        )
+        .await
     }
 
     fn point_lookup(&self) -> &dyn PointLookup {
@@ -380,6 +443,25 @@ impl TableReader for MemReader {
             .limit
             .filter(|_| req.predicates.is_empty())
             .unwrap_or(usize::MAX);
+        if self.point_lookup {
+            let store = Arc::clone(&self.store);
+            let bound = Arc::clone(&self.bound);
+            let schema = Arc::clone(&self.schema);
+            let projection = projection.clone();
+            let batches = futures::stream::once(async move {
+                let batches = crate::mem_lookup::scan_index_rows(
+                    store.as_ref(),
+                    &schema,
+                    &bound,
+                    projection.as_deref(),
+                    limit,
+                )
+                .await?;
+                Ok::<_, Error>(stream::iter(batches.into_iter().map(Ok)))
+            })
+            .try_flatten();
+            return Ok(Box::pin(batches));
+        }
         let files = self.files(&req).cloned().collect::<Vec<_>>();
         let store = Arc::clone(&self.store);
         let table_schema = Arc::clone(&self.schema);
@@ -470,6 +552,17 @@ struct MemWriter {
     store: Arc<dyn ObjectStore>,
     head: TableHead,
     prefix: String,
+    txn: TxnId,
+    opts: WriteOptions,
+    batches: Vec<RecordBatch>,
+    memory_bytes: u64,
+}
+
+struct MemRowWriter {
+    table: TableMeta,
+    schema: SchemaRef,
+    store: Arc<dyn ObjectStore>,
+    head: TableHead,
     txn: TxnId,
     opts: WriteOptions,
     batches: Vec<RecordBatch>,
@@ -590,6 +683,77 @@ impl TableWriter for MemWriter {
             op: CommitOp::Append { manifests },
             stats,
         })
+    }
+
+    async fn abort(self: Box<Self>) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl TableWriter for MemRowWriter {
+    async fn write(&mut self, batch: RecordBatch) -> Result<()> {
+        if self
+            .opts
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Error::new(
+                ErrorKind::Timeout,
+                "MemEngine write deadline exceeded",
+            ));
+        }
+        let batch = crate::conform_write_batch(batch, &self.schema)?;
+        if batch.num_rows() > 0 {
+            let memory_bytes = self
+                .memory_bytes
+                .saturating_add(batch.get_array_memory_size() as u64);
+            if self
+                .opts
+                .memory_quota
+                .is_some_and(|quota| memory_bytes > quota)
+            {
+                return Err(Error::new(
+                    ErrorKind::ResourceExhausted,
+                    "MemEngine writer memory quota exceeded",
+                ));
+            }
+            self.memory_bytes = memory_bytes;
+            self.batches.push(batch);
+        }
+        Ok(())
+    }
+
+    async fn finish(self: Box<Self>) -> Result<PendingCommit> {
+        if self
+            .opts
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Error::new(
+                ErrorKind::Timeout,
+                "MemEngine write deadline exceeded",
+            ));
+        }
+        let upserts = if self.batches.is_empty() {
+            RecordBatch::new_empty(Arc::clone(&self.schema))
+        } else if self.batches.len() == 1 {
+            self.batches.into_iter().next().expect("one batch")
+        } else {
+            arrow::compute::concat_batches(&self.schema, &self.batches).map_err(ipc_error)?
+        };
+        let deletes = RecordBatch::new_empty(Arc::clone(&self.schema));
+        crate::mem_lookup::apply_mutations(
+            self.store.as_ref(),
+            &self.table,
+            &self.schema,
+            &self.head,
+            self.txn,
+            &upserts,
+            &deletes,
+            self.opts.source == WriteSource::Insert,
+        )
+        .await
     }
 
     async fn abort(self: Box<Self>) -> Result<()> {

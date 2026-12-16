@@ -10,7 +10,7 @@ use ferrolap_protocol::QueryOutput;
 use ferrolap_query::{QueryCatalog, QueryContext};
 use ferrolap_storage_api::{
     CheckedCommitter, CommitOutcome, PendingCommit, TableWriter, WriteOptions, WriteSource,
-    ensure_phase0_write,
+    ensure_table_write,
 };
 use futures::FutureExt;
 use sqlparser::ast::{Insert, TableObject};
@@ -65,7 +65,7 @@ impl EmbeddedSession<'_> {
                         format!("table '{db}.{name}' not found"),
                     )
                 })?;
-            ensure_phase0_write(&table)?;
+            ensure_table_write(&table)?;
             let now = Instant::now();
             let timeout = deadline
                 .saturating_duration_since(now)
