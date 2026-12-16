@@ -619,7 +619,11 @@ impl TableProvider for SnapshotTable {
             .reader(self.snapshot.clone())
             .and_then(|reader| reader.plan(&request))
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        if let Some(scan) = &self.parquet_scan {
+        // S1-AB：parquet_scan 仅服务列存表；行存全表扫描走 TableReader，避免把
+        // RowSegment 计划误交给 build_parquet_exec。
+        if self.table.orientation == Orientation::Column
+            && let Some(scan) = &self.parquet_scan
+        {
             // 列存：DataFusion 直接读 Parquet，元数据走缓存读取工厂（§7、§9.4）。
             let predicate = self.physical_predicate(state, filters)?;
             let input = (scan.build)(

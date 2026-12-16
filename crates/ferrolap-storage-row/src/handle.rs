@@ -101,6 +101,10 @@ impl TableHandle for RowHandle {
     fn point_lookup(&self) -> Option<&dyn PointLookup> {
         Some(self)
     }
+
+    fn row_store(&self) -> Option<&dyn RowStore> {
+        Some(self)
+    }
 }
 
 #[async_trait]
