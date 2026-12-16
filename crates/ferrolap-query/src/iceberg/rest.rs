@@ -1,84 +1,84 @@
-//! Iceberg REST Catalog HTTP client skeleton (M9-1A).
-//!
-//! \`ferrolap-query\` does not declare \`hyper\` / \`tokio\` as normal dependencies and
-//! M9-1A must not change dependency pins, so this client is a small read-only
-//! HTTP/1.1 GET client on \`std::net\` (http only, no TLS). It supports
-//! \`Content-Length\` and \`Transfer-Encoding: chunked\` response bodies.
+//! Iceberg REST Catalog HTTP client skeleton (M9-1A, hyper http/1.1 only).
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use bytes::Bytes;
 use ferrolap_common::{Error, Result};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::{Method, Request, Uri};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use serde_json::Value;
 
-use super::json::{Json, parse_json};
+/// Total deadline for one REST Catalog request, including reading the body.
+pub const REST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum REST Catalog response body accepted, in bytes (16 MiB).
+pub const REST_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of bytes of a non-2xx error body copied into the error message.
+pub const REST_ERROR_BODY_LIMIT: usize = 512;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Table metadata obtained from a REST Catalog load-table response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestTableMetadata {
+    /// The response carried the metadata inline.
+    Inline {
+        /// Serialized inline `metadata` object.
+        bytes: Vec<u8>,
+        /// `metadata-location`, if the response also carried one.
+        location: Option<String>,
+    },
+    /// The response only carried `metadata-location`; the caller must validate it
+    /// against the warehouse sandbox before reading the file.
+    Location {
+        /// Server-provided `metadata-location` (untrusted).
+        location: String,
+    },
+}
 
 /// Read-only Iceberg REST Catalog client (list namespaces / tables / load table).
 #[derive(Clone, Debug)]
 pub struct IcebergRestClient {
-    host: String,
-    port: u16,
-    prefix: String,
+    http: Client<HttpConnector, Full<Bytes>>,
+    base: String,
+    timeout: Duration,
+    max_body_bytes: usize,
 }
 
 impl IcebergRestClient {
     /// Create a client for an HTTP (non-TLS) REST Catalog base URI.
     pub fn new(base_uri: &str) -> Result<Self> {
-        let base = base_uri.trim_end_matches('/');
-        let Some(rest) = base.strip_prefix("http://") else {
+        // Reject CR / LF before anything else so a crafted URI cannot inject
+        // request lines or headers.
+        if base_uri.contains('\r') || base_uri.contains('\n') {
+            return Err(Error::invalid_argument(
+                "Iceberg REST Catalog URI must not contain CR or LF",
+            ));
+        }
+        let base = base_uri.trim_end_matches('/').to_owned();
+        if !base.starts_with("http://") {
             return Err(Error::invalid_argument(
                 "Iceberg REST Catalog URI must use http:// in M9-1A (HTTPS is out of scope)",
             ));
-        };
-        let (authority, path) = match rest.find('/') {
-            Some(index) => (&rest[..index], &rest[index..]),
-            None => (rest, ""),
-        };
-        if authority.is_empty() || authority.contains('@') {
-            return Err(Error::invalid_argument(format!(
-                "invalid Iceberg REST Catalog URI '{base_uri}'"
-            )));
         }
-        let (host, port) = if let Some(end) = authority
-            .strip_prefix('[')
-            .and_then(|_| authority.find(']'))
-        {
-            let host = &authority[1..end];
-            let port = match &authority[end + 1..] {
-                "" => 80,
-                tail => tail
-                    .strip_prefix(':')
-                    .and_then(|p| p.parse::<u16>().ok())
-                    .ok_or_else(|| {
-                        Error::invalid_argument(format!(
-                            "invalid Iceberg REST Catalog URI '{base_uri}'"
-                        ))
-                    })?,
-            };
-            (host.to_owned(), port)
-        } else if let Some((host, port)) = authority.rsplit_once(':') {
-            let port = port.parse::<u16>().map_err(|_| {
-                Error::invalid_argument(format!("invalid Iceberg REST Catalog URI '{base_uri}'"))
-            })?;
-            (host.to_owned(), port)
-        } else {
-            (authority.to_owned(), 80)
-        };
-        if host.is_empty() {
-            return Err(Error::invalid_argument(format!(
-                "invalid Iceberg REST Catalog URI '{base_uri}'"
-            )));
-        }
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(Duration::from_secs(5)));
+        let http = Client::builder(TokioExecutor::new()).build(connector);
         Ok(Self {
-            host,
-            port,
-            prefix: path.trim_end_matches('/').to_owned(),
+            http,
+            base,
+            timeout: REST_REQUEST_TIMEOUT,
+            max_body_bytes: REST_MAX_BODY_BYTES,
         })
+    }
+
+    /// Override the request deadline and the response body limit (tests).
+    #[cfg(test)]
+    fn with_limits(mut self, timeout: Duration, max_body_bytes: usize) -> Self {
+        self.timeout = timeout;
+        self.max_body_bytes = max_body_bytes;
+        self
     }
 
     /// GET .../namespaces
@@ -86,7 +86,7 @@ impl IcebergRestClient {
         let resp = self.get_json("/namespaces").await?;
         let namespaces = resp
             .get("namespaces")
-            .and_then(Json::as_array)
+            .and_then(Value::as_array)
             .ok_or_else(|| Error::invalid_argument("REST Catalog response missing namespaces"))?;
         namespaces
             .iter()
@@ -117,13 +117,13 @@ impl IcebergRestClient {
         let resp = self.get_json(&path).await?;
         let identifiers = resp
             .get("identifiers")
-            .and_then(Json::as_array)
+            .and_then(Value::as_array)
             .ok_or_else(|| Error::invalid_argument("REST Catalog response missing identifiers"))?;
         identifiers
             .iter()
             .map(|id| {
                 id.get("name")
-                    .and_then(Json::as_str)
+                    .and_then(Value::as_str)
                     .map(str::to_owned)
                     .ok_or_else(|| Error::invalid_argument("REST Catalog identifier missing name"))
             })
@@ -131,7 +131,7 @@ impl IcebergRestClient {
     }
 
     /// GET .../namespaces/{ns}/tables/{table}
-    pub async fn load_table(&self, namespace: &[String], table: &str) -> Result<Json> {
+    pub async fn load_table(&self, namespace: &[String], table: &str) -> Result<Value> {
         let joined = namespace
             .iter()
             .map(|part| percent_encode(part))
@@ -141,155 +141,104 @@ impl IcebergRestClient {
         self.get_json(&path).await
     }
 
-    async fn get_json(&self, path: &str) -> Result<Json> {
-        let client = self.clone();
-        let target = format!("{}{path}", self.prefix);
-        // Blocking socket I/O on the REST skeleton path; the call is bounded by
-        // connect / read / write timeouts.
-        let body = client.get(&target)?;
-        parse_json(&body)
+    /// Load the table metadata from the REST Catalog without touching the local
+    /// filesystem.
+    ///
+    /// Returns the inline `metadata` object when present; otherwise returns the
+    /// `metadata-location` so the caller can validate it against the configured
+    /// warehouse sandbox before reading it.
+    pub async fn load_table_metadata(
+        &self,
+        namespace: &[String],
+        table: &str,
+    ) -> Result<RestTableMetadata> {
+        let loaded = self.load_table(namespace, table).await?;
+        let location = loaded
+            .get("metadata-location")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(metadata) = loaded.get("metadata").filter(|value| value.is_object()) {
+            let bytes = serde_json::to_vec(metadata).map_err(|error| {
+                Error::invalid_argument(format!("invalid REST Catalog metadata: {error}"))
+            })?;
+            return Ok(RestTableMetadata::Inline { bytes, location });
+        }
+        let location = location.ok_or_else(|| {
+            Error::invalid_argument(
+                "Iceberg REST load_table response missing metadata and metadata-location",
+            )
+        })?;
+        Ok(RestTableMetadata::Location { location })
+    }
+
+    async fn get_json(&self, path: &str) -> Result<Value> {
+        // One deadline covers connect, request, response headers and body read.
+        match tokio::time::timeout(self.timeout, self.get_json_inner(path)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::internal(format!(
+                "REST Catalog request timed out after {} ms",
+                self.timeout.as_millis()
+            ))),
+        }
+    }
+
+    async fn get_json_inner(&self, path: &str) -> Result<Value> {
+        let uri: Uri = format!("{}{path}", self.base)
+            .parse()
+            .map_err(|error| Error::invalid_argument(format!("invalid REST URI: {error}")))?;
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(hyper::header::ACCEPT, "application/json")
+            .body(Full::new(Bytes::new()))
+            .map_err(|error| Error::internal(format!("build REST request: {error}")))?;
+        let response =
+            self.http.request(request).await.map_err(|error| {
+                Error::internal(format!("REST Catalog request failed: {error}"))
+            })?;
+        let status = response.status();
+        // Cap the response body so a huge or endless response cannot exhaust memory.
+        let body = Limited::new(response.into_body(), self.max_body_bytes)
+            .collect()
+            .await
+            .map_err(|error| {
+                if error.downcast_ref::<LengthLimitError>().is_some() {
+                    Error::invalid_argument(format!(
+                        "REST Catalog response body exceeds {} bytes",
+                        self.max_body_bytes
+                    ))
+                } else {
+                    Error::internal(format!("REST Catalog body: {error}"))
+                }
+            })?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(Error::internal(format!(
+                "REST Catalog HTTP {status}: {}",
+                truncate_error_body(&body)
+            )));
+        }
+        serde_json::from_slice(&body)
             .map_err(|error| Error::invalid_argument(format!("invalid REST Catalog JSON: {error}")))
     }
-
-    fn get(&self, target: &str) -> Result<Vec<u8>> {
-        let mut last_error = None;
-        let mut stream = None;
-        let addrs = (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .map_err(|error| Error::internal(format!("REST Catalog resolve failed: {error}")))?;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        let mut stream = stream.ok_or_else(|| {
-            Error::internal(format!(
-                "REST Catalog request failed: {}",
-                last_error
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "no address".to_owned())
-            ))
-        })?;
-        let map_io = |error: std::io::Error| {
-            Error::internal(format!("REST Catalog request failed: {error}"))
-        };
-        stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(map_io)?;
-        stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(map_io)?;
-        let host_header = if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
-        };
-        let request = format!(
-            "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).map_err(map_io)?;
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.len() > MAX_BODY_BYTES + MAX_HEADER_BYTES {
-                        return Err(Error::internal("REST Catalog response too large"));
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(map_io(error)),
-            }
-        }
-        parse_http_response(&raw)
-    }
 }
 
-fn find_header_end(raw: &[u8]) -> Option<usize> {
-    raw.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-/// Parse an HTTP/1.x response and return the decoded body of a 2xx response.
-fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>> {
-    let header_end = find_header_end(raw)
-        .ok_or_else(|| Error::internal("REST Catalog response has no header terminator"))?;
-    let head = std::str::from_utf8(&raw[..header_end])
-        .map_err(|_| Error::internal("REST Catalog response headers are not UTF-8"))?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let mut parts = status_line.splitn(3, ' ');
-    let version = parts.next().unwrap_or_default();
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .filter(|_| version.starts_with("HTTP/"))
-        .ok_or_else(|| Error::internal("REST Catalog response has an invalid status line"))?;
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim();
-        if name == "content-length" {
-            content_length = Some(value.parse::<usize>().map_err(|_| {
-                Error::internal("REST Catalog response has an invalid Content-Length")
-            })?);
-        } else if name == "transfer-encoding" {
-            chunked = value
-                .split(',')
-                .any(|encoding| encoding.trim().eq_ignore_ascii_case("chunked"));
-        }
+/// Render a non-2xx response body for an error message, truncated to
+/// [`REST_ERROR_BODY_LIMIT`] bytes on a UTF-8 boundary.
+fn truncate_error_body(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    if text.len() <= REST_ERROR_BODY_LIMIT {
+        return text.into_owned();
     }
-    let body_bytes = &raw[header_end + 4..];
-    let body = if chunked {
-        decode_chunked(body_bytes)?
-    } else if let Some(length) = content_length {
-        if body_bytes.len() < length {
-            return Err(Error::internal("REST Catalog response body is truncated"));
-        }
-        body_bytes[..length].to_vec()
-    } else {
-        body_bytes.to_vec()
-    };
-    if !(200..300).contains(&status) {
-        return Err(Error::internal(format!(
-            "REST Catalog HTTP {status}: {}",
-            String::from_utf8_lossy(&body)
-        )));
+    let mut end = REST_ERROR_BODY_LIMIT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
-    Ok(body)
-}
-
-fn decode_chunked(mut bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = bytes
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| Error::internal("REST Catalog chunked body is truncated"))?;
-        let size_text = std::str::from_utf8(&bytes[..line_end])
-            .map_err(|_| Error::internal("REST Catalog chunk size is invalid"))?;
-        let size_text = size_text.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| Error::internal("REST Catalog chunk size is invalid"))?;
-        bytes = &bytes[line_end + 2..];
-        if size == 0 {
-            return Ok(out);
-        }
-        if size > bytes.len() || out.len() + size > MAX_BODY_BYTES {
-            return Err(Error::internal("REST Catalog chunked body is truncated"));
-        }
-        out.extend_from_slice(&bytes[..size]);
-        bytes = &bytes[size..];
-        if !bytes.starts_with(b"\r\n") {
-            return Err(Error::internal("REST Catalog chunk is not terminated"));
-        }
-        bytes = &bytes[2..];
-    }
+    format!(
+        "{}... (truncated, {} bytes total)",
+        &text[..end],
+        body.len()
+    )
 }
 
 fn percent_encode(value: &str) -> String {
@@ -308,102 +257,61 @@ fn percent_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::convert::Infallible;
+    use std::net::SocketAddr;
     use std::sync::Arc;
 
-    #[derive(Clone, Copy)]
-    enum Framing {
-        ContentLength,
-        Chunked,
-    }
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
 
-    type MockHandler = Arc<dyn Fn(&str) -> (u16, String) + Send + Sync>;
-
-    /// Local mock REST Catalog: answers each connection with the body chosen by
-    /// \`body_for(path)\`, framed with Content-Length or chunked encoding.
-    fn serve(framing: Framing, body_for: MockHandler) -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    async fn serve(body_for: Arc<dyn Fn(&str) -> String + Send + Sync>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let body_for = Arc::clone(&body_for);
-                std::thread::spawn(move || {
-                    let mut request = Vec::new();
-                    let mut buf = [0u8; 1024];
-                    while find_header_end(&request).is_none() {
-                        match stream.read(&mut buf) {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => request.extend_from_slice(&buf[..n]),
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&request).into_owned();
-                    let path = text
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split(' ').nth(1))
-                        .unwrap_or_default()
-                        .to_owned();
-                    let (status, body) = body_for(&path);
-                    let mut response = format!("HTTP/1.1 {status} X\r\n").into_bytes();
-                    match framing {
-                        Framing::ContentLength => {
-                            response.extend_from_slice(
-                                format!(
-                                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                                    body.len()
-                                )
-                                .as_bytes(),
-                            );
-                            response.extend_from_slice(body.as_bytes());
-                        }
-                        Framing::Chunked => {
-                            response.extend_from_slice(
-                                b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-                            );
-                            let bytes = body.as_bytes();
-                            let split = bytes.len() / 2;
-                            for piece in [&bytes[..split], &bytes[split..]] {
-                                if piece.is_empty() {
-                                    continue;
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<Incoming>| {
+                                let body_for = Arc::clone(&body_for);
+                                async move {
+                                    let path = req.uri().path().to_owned();
+                                    let body = body_for(&path);
+                                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
                                 }
-                                response
-                                    .extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
-                                response.extend_from_slice(piece);
-                                response.extend_from_slice(b"\r\n");
-                            }
-                            response.extend_from_slice(b"0\r\n\r\n");
-                        }
-                    }
-                    let _ = stream.write_all(&response);
+                            }),
+                        )
+                        .await;
                 });
             }
         });
         addr
     }
 
-    fn routes(path: &str) -> (u16, String) {
-        if path.contains("/missing/") {
-            (404, r#"{"error":{"message":"no such table"}}"#.to_owned())
-        } else if path.ends_with("/namespaces") {
-            (200, r#"{"namespaces":[["ns"]]}"#.to_owned())
-        } else if path.contains("/tables/") {
-            (
-                200,
-                r#"{"metadata-location":"file:///tmp/t/metadata.json","metadata":{"format-version":2}}"#
-                    .to_owned(),
-            )
-        } else {
-            (
-                200,
-                r#"{"identifiers":[{"namespace":["ns"],"name":"t"}]}"#.to_owned(),
-            )
-        }
-    }
-
-    async fn check(framing: Framing) {
-        let addr = serve(framing, Arc::new(routes));
-        let client = IcebergRestClient::new(&format!("http://{addr}/v1/")).unwrap();
+    #[tokio::test]
+    async fn lists_namespaces_tables_and_loads_table() {
+        let addr = serve(Arc::new(|path: &str| {
+            if path.ends_with("/namespaces") {
+                r#"{"namespaces":[["ns"]]}"#.to_owned()
+            } else if path.contains("/tables/") {
+                r#"{"metadata-location":"file:///tmp/t/metadata.json","metadata":{"format-version":2}}"#.to_owned()
+            } else {
+                r#"{"identifiers":[{"namespace":["ns"],"name":"t"}]}"#.to_owned()
+            }
+        }))
+        .await;
+        let client = IcebergRestClient::new(&format!("http://{addr}/v1")).unwrap();
         assert_eq!(
             client.list_namespaces().await.unwrap(),
             vec![vec!["ns".to_owned()]]
@@ -413,34 +321,147 @@ mod tests {
             vec!["t".to_owned()]
         );
         let loaded = client.load_table(&["ns".to_owned()], "t").await.unwrap();
-        assert_eq!(
-            loaded.get("metadata-location").and_then(Json::as_str),
-            Some("file:///tmp/t/metadata.json")
-        );
-        let error = client
-            .load_table(&["missing".to_owned()], "t")
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("HTTP 404"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn lists_namespaces_tables_and_loads_table_with_content_length() {
-        check(Framing::ContentLength).await;
-    }
-
-    #[tokio::test]
-    async fn lists_namespaces_tables_and_loads_table_with_chunked_body() {
-        check(Framing::Chunked).await;
+        assert_eq!(loaded["metadata-location"], "file:///tmp/t/metadata.json");
     }
 
     #[test]
-    fn rejects_non_http_or_malformed_base_uri() {
-        assert!(IcebergRestClient::new("https://example:8181/v1").is_err());
-        assert!(IcebergRestClient::new("http:///v1").is_err());
-        assert!(IcebergRestClient::new("http://host:notaport").is_err());
-        let client = IcebergRestClient::new("http://[::1]:8181/v1").unwrap();
-        assert_eq!(client.host, "::1");
-        assert_eq!(client.port, 8181);
+    fn rejects_base_uri_with_cr_or_lf() {
+        for bad in [
+            "http://127.0.0.1:8181/v1\r",
+            "http://127.0.0.1:8181/v1\n",
+            "http://127.0.0.1:8181/\r\nv1",
+            "http://127.0.0.1:8181/v1\r\nX-Injected: 1",
+        ] {
+            let error = IcebergRestClient::new(bad).unwrap_err();
+            assert!(error.to_string().contains("CR or LF"), "{bad:?}: {error}");
+        }
+        assert!(IcebergRestClient::new("http://127.0.0.1:8181/v1").is_ok());
+    }
+    /// Minimal HTTP/1.1 server with status, body and optional delay before replying.
+    async fn serve_raw(status: u16, body: Vec<u8>, delay: std::time::Duration) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |_req: Request<Incoming>| {
+                                let body = body.clone();
+                                async move {
+                                    tokio::time::sleep(delay).await;
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn load_table_metadata_returns_location_without_reading_local_files() {
+        // The location does not exist locally: the client must not try to read it.
+        let addr = serve(Arc::new(|_path: &str| {
+            r#"{"metadata-location":"file:///nonexistent/m9-rest/v1.metadata.json"}"#.to_owned()
+        }))
+        .await;
+        let client = IcebergRestClient::new(&format!("http://{addr}/v1")).unwrap();
+        let loaded = client
+            .load_table_metadata(&["ns".to_owned()], "t")
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded,
+            RestTableMetadata::Location {
+                location: "file:///nonexistent/m9-rest/v1.metadata.json".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_response_body_over_limit() {
+        let big = format!(r#"{{"namespaces":[],"pad":"{}"}}"#, "x".repeat(4096));
+        let addr = serve_raw(200, big.into_bytes(), std::time::Duration::ZERO).await;
+        let client = IcebergRestClient::new(&format!("http://{addr}/v1"))
+            .unwrap()
+            .with_limits(Duration::from_secs(10), 1024);
+        let error = client.list_namespaces().await.unwrap_err();
+        assert!(error.to_string().contains("exceeds 1024 bytes"), "{error}");
+
+        let small = serve_raw(
+            200,
+            br#"{"namespaces":[["ns"]]}"#.to_vec(),
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let client = IcebergRestClient::new(&format!("http://{small}/v1"))
+            .unwrap()
+            .with_limits(Duration::from_secs(10), 1024);
+        assert_eq!(
+            client.list_namespaces().await.unwrap(),
+            vec![vec!["ns".to_owned()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn times_out_when_server_does_not_respond_in_time() {
+        let addr = serve_raw(
+            200,
+            br#"{"namespaces":[]}"#.to_vec(),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        let client = IcebergRestClient::new(&format!("http://{addr}/v1"))
+            .unwrap()
+            .with_limits(Duration::from_millis(200), REST_MAX_BODY_BYTES);
+        let error = client.list_namespaces().await.unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn truncates_non_success_error_body() {
+        let body = "\u{4e2d}".repeat(2000).into_bytes();
+        let total = body.len();
+        let addr = serve_raw(500, body, std::time::Duration::ZERO).await;
+        let client = IcebergRestClient::new(&format!("http://{addr}/v1")).unwrap();
+        let error = client.list_namespaces().await.unwrap_err().to_string();
+        assert!(error.contains("REST Catalog HTTP 500"), "{error}");
+        assert!(
+            error.contains(&format!("(truncated, {total} bytes total)")),
+            "{error}"
+        );
+        assert!(error.len() < REST_ERROR_BODY_LIMIT + 128, "{}", error.len());
+
+        let short = serve_raw(404, b"no such table".to_vec(), std::time::Duration::ZERO).await;
+        let client = IcebergRestClient::new(&format!("http://{short}/v1")).unwrap();
+        let error = client.list_namespaces().await.unwrap_err().to_string();
+        assert!(
+            error.contains("REST Catalog HTTP 404 Not Found: no such table"),
+            "{error}"
+        );
+        assert!(!error.contains("truncated"), "{error}");
+    }
+
+    #[test]
+    fn truncate_error_body_respects_utf8_boundaries() {
+        let text = "a".repeat(REST_ERROR_BODY_LIMIT - 1) + "\u{4e2d}\u{4e2d}";
+        let out = truncate_error_body(text.as_bytes());
+        assert!(out.starts_with(&"a".repeat(REST_ERROR_BODY_LIMIT - 1)));
+        assert!(out.contains("truncated"), "{out}");
+        assert_eq!(truncate_error_body(b"short"), "short");
     }
 }

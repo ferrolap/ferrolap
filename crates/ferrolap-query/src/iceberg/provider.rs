@@ -48,7 +48,7 @@ pub fn plan_data_files(
         .any(|file| !matches!(file.content, DataFileContent::Data))
     {
         return Err(Error::unsupported(
-            "Iceberg snapshots with delete files are unsupported in M9-1A",
+            "Iceberg snapshots with delete files are unsupported in M9",
         ));
     }
     if files
@@ -56,7 +56,7 @@ pub fn plan_data_files(
         .any(|file| file.file_format != IcebergFileFormat::Parquet)
     {
         return Err(Error::unsupported(
-            "only Parquet Iceberg data files are supported in M9-1A",
+            "only Parquet Iceberg data files are supported in M9",
         ));
     }
     Ok(files)
@@ -86,7 +86,7 @@ impl IcebergTableProvider {
             .any(|file| !matches!(file.content, DataFileContent::Data))
         {
             return Err(Error::unsupported(
-                "Iceberg snapshots with delete files are unsupported in M9-1A",
+                "Iceberg snapshots with delete files are unsupported in M9",
             ));
         }
         Ok(Self {
