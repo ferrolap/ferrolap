@@ -24,13 +24,21 @@ impl MultiFormat {
         Self { column, row }
     }
 
-    fn select(&self, table: &TableMeta) -> Result<&dyn TableFormat> {
+    fn select_open(&self, table: &TableMeta) -> Result<&dyn TableFormat> {
         match table.orientation {
             Orientation::Column => Ok(self.column.as_ref()),
             Orientation::Row => Ok(self.row.as_ref()),
             Orientation::Hybrid => Err(Error::unsupported(
                 "orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly",
             )),
+        }
+    }
+
+    fn select_create(&self, table: &TableMeta) -> Result<&dyn TableFormat> {
+        // CREATE still records hybrid metadata; open / write / query reject it.
+        match table.orientation {
+            Orientation::Column => Ok(self.column.as_ref()),
+            Orientation::Row | Orientation::Hybrid => Ok(self.row.as_ref()),
         }
     }
 }
@@ -55,10 +63,10 @@ impl TableFormat for MultiFormat {
     }
 
     fn open(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<Arc<dyn TableHandle>> {
-        self.select(table)?.open(table, store)
+        self.select_open(table)?.open(table, store)
     }
 
     async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead> {
-        self.select(table)?.create(table, store).await
+        self.select_create(table)?.create(table, store).await
     }
 }

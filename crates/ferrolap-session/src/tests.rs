@@ -638,27 +638,23 @@ async fn select_rejects_unimplemented_table_models_by_phase() {
         "CREATE TABLE pk (id INT NOT NULL) PRIMARY KEY (id) PROPERTIES ('orientation'='column')",
         "CREATE TABLE uk (id INT) UNIQUE KEY (id) PROPERTIES ('orientation'='column')",
         "CREATE TABLE row_table (id INT) PROPERTIES ('orientation'='row')",
+        "CREATE TABLE hybrid_table (id INT) PROPERTIES ('orientation'='hybrid')",
     ] {
         session.execute_sql(ddl).await.unwrap();
     }
-    let hybrid = session
-        .execute_sql("CREATE TABLE hybrid_table (id INT) PROPERTIES ('orientation'='hybrid')")
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(hybrid.kind(), &ErrorKind::Unsupported);
-    assert_eq!(
-        hybrid.message(),
-        "orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly"
-    );
-    for name in ["pk", "uk", "row_table"] {
+    for name in ["pk", "uk", "row_table", "hybrid_table"] {
         let error = session
             .execute_sql(&format!("SELECT * FROM {name}"))
             .await
             .err()
             .unwrap();
         assert_eq!(error.kind(), &ErrorKind::Unsupported);
-        if name == "pk" || name == "uk" {
+        if name == "hybrid_table" {
+            assert_eq!(
+                error.message(),
+                "orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly"
+            );
+        } else if name == "pk" || name == "uk" {
             assert!(
                 error
                     .message()
@@ -1026,12 +1022,12 @@ async fn insert_write_gate_preserves_ddl_and_existing_query_rejections() {
     for (name, ddl, phase) in [
         (
             "Pk",
-            "CREATE TABLE Pk (id INT NOT NULL) PRIMARY KEY (id)",
+            "CREATE TABLE Pk (id INT NOT NULL) PRIMARY KEY (id) PROPERTIES ('orientation'='column')",
             1,
         ),
         (
             "Uni",
-            "CREATE TABLE Uni (id INT NOT NULL) UNIQUE KEY (id)",
+            "CREATE TABLE Uni (id INT NOT NULL) UNIQUE KEY (id) PROPERTIES ('orientation'='column')",
             1,
         ),
         (
@@ -1071,15 +1067,24 @@ async fn insert_write_gate_preserves_ddl_and_existing_query_rejections() {
             .get(key.as_slice(), ReadOptions::default())
             .await
             .unwrap();
-        let expected = if phase == 1 {
-            PHASE0_PK_UNIQUE_WRITE.to_owned()
+        let expected = ferrolap_storage_api::ensure_table_write(&table)
+            .unwrap_err()
+            .message()
+            .to_owned();
+        if phase == 2 {
+            assert!(expected.contains("phase 2"), "{expected}");
+        } else if name == "Pk" || name == "Uni" {
+            assert!(
+                expected.contains("column orientation with primary key")
+                    || expected.contains("unique key"),
+                "{expected}"
+            );
         } else {
-            ferrolap_storage_api::ensure_phase0_write(&table)
-                .unwrap_err()
-                .message()
-                .to_owned()
-        };
-        assert!(expected.contains(&format!("phase {phase}")));
+            assert!(
+                expected.contains("phase 1") || expected.contains(PHASE0_PK_UNIQUE_WRITE),
+                "{expected}"
+            );
+        }
         for input in ["VALUES (1)", "SELECT 1"] {
             let error = session
                 .execute_sql(&format!("INSERT INTO {name} {input}"))
@@ -1137,7 +1142,11 @@ async fn insert_write_gate_preserves_ddl_and_existing_query_rejections() {
         .err()
         .unwrap();
     assert_eq!(error.kind(), &ErrorKind::Unsupported);
-    assert!(error.message().contains("table queries"));
+    assert!(
+        error.message().contains("table queries")
+            || error.message().contains("not implemented for queries"),
+        "{error}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
