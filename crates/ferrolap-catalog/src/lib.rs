@@ -54,6 +54,7 @@ pub use txn_manager::MetaTxnManager;
 mod catalog;
 mod catalog_record;
 mod ddl;
+mod node;
 
 pub use catalog::{
     CatalogStore, HeadPrefix, MetaCatalogStore, ViewValidator, normalize_table_name,
@@ -69,6 +70,10 @@ pub use ddl::{
     ViewDefinition,
 };
 pub use keys::{
-    database_key, database_name_key, drop_table_key, orphan_database_key, orphan_table_key,
-    schema_history_key, table_key, table_name_key,
+    database_key, database_name_key, drop_table_key, node_key, node_prefix, orphan_database_key,
+    orphan_table_key, schema_history_key, table_key, table_name_key,
+};
+pub use node::{
+    BuildInfo, DEFAULT_NODE_LEASE_TTL, NodeAddrs, NodeInfo, NodeRegistry, NodeResources, NodeState,
+    RoleSet, decode_node_info, encode_node_info,
 };

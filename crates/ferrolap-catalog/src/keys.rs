@@ -73,6 +73,16 @@ pub fn orphan_database_key(db: ferrolap_common::DbId) -> MetaKey {
     catalog_key(b"g/orphandb/", &db.0.to_be_bytes())
 }
 
+/// Node registration key `n/node/{node_id}`, using an 8-byte big-endian ID.
+pub fn node_key(node: ferrolap_common::NodeId) -> MetaKey {
+    catalog_key(b"n/node/", &node.0.to_be_bytes())
+}
+
+/// Prefix of all node registration keys (`n/node/`).
+pub fn node_prefix() -> &'static [u8] {
+    b"n/node/"
+}
+
 fn catalog_key(prefix: &[u8], suffix: &[u8]) -> MetaKey {
     MetaKey::new([prefix, suffix].concat())
 }
@@ -80,7 +90,7 @@ fn catalog_key(prefix: &[u8], suffix: &[u8]) -> MetaKey {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
-    use ferrolap_common::DbId;
+    use ferrolap_common::{DbId, NodeId};
 
     #[test]
     fn catalog_keys_use_big_endian_ids_and_raw_utf8_names() {
@@ -113,7 +123,12 @@ mod catalog_tests {
                 schema_history_key(table, 3),
                 b"c/sch/\x08\x07\x06\x05\x04\x03\x02\x01/\x00\x00\x00\x00\x00\x00\x00\x03",
             ),
+            (
+                node_key(NodeId(0x0102_0304_0506_0708)),
+                b"n/node/\x01\x02\x03\x04\x05\x06\x07\x08",
+            ),
         ] {
+            assert_eq!(node_prefix(), b"n/node/");
             assert_eq!(key.as_slice(), expected);
         }
     }
