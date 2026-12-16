@@ -27,6 +27,7 @@ mod file_codec;
 mod format;
 mod gc;
 mod head;
+pub mod iceberg;
 mod local;
 mod manifest;
 mod manifest_merge;

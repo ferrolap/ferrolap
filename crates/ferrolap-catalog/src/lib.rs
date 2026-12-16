@@ -54,21 +54,29 @@ pub use txn_manager::MetaTxnManager;
 mod catalog;
 mod catalog_record;
 mod ddl;
+mod external;
 
 pub use catalog::{
     CatalogStore, HeadPrefix, MetaCatalogStore, ViewValidator, normalize_table_name,
 };
 pub use catalog_record::{
     DatabaseMeta, DatabaseState, OrphanTombstone, SchemaHistory, TableDropMarker,
-    decode_database_meta, decode_orphan_tombstone, decode_schema_history, decode_table_drop,
-    decode_table_meta, encode_database_meta, encode_orphan_tombstone, encode_schema_history,
-    encode_table_drop, encode_table_meta, validate_storage_prefix,
+    decode_database_meta, decode_external_catalog_meta, decode_external_catalog_name,
+    decode_orphan_tombstone, decode_schema_history, decode_table_drop, decode_table_meta,
+    encode_database_meta, encode_external_catalog_meta, encode_external_catalog_name,
+    encode_orphan_tombstone, encode_schema_history, encode_table_drop, encode_table_meta,
+    validate_storage_prefix,
 };
 pub use ddl::{
     AddColumnDefinition, ColumnPosition, Ddl, StoredView, TableDefinition, TableName,
     ViewDefinition,
 };
+pub use external::{
+    EXTERNAL_CATALOG_PROPERTY_KEYS, ExternalCatalogKind, ExternalCatalogMeta,
+    RESERVED_CATALOG_NAMES, is_reserved_catalog_name, is_sensitive_property,
+};
 pub use keys::{
-    database_key, database_name_key, drop_table_key, orphan_database_key, orphan_table_key,
-    schema_history_key, table_key, table_name_key,
+    database_key, database_name_key, drop_table_key, external_catalog_key,
+    external_catalog_name_key, orphan_database_key, orphan_table_key, schema_history_key,
+    table_key, table_name_key,
 };

@@ -20,7 +20,8 @@ pub use config::{
 };
 pub use error::{AlreadyExistsTarget, Error, ErrorKind, Result};
 pub use id::{
-    ColumnId, DbId, JobKind, QueryId, SchedulingGroupId, TableId, TxnId, TxnState, Version,
+    ColumnId, DbId, ExternalCatalogId, JobKind, QueryId, SchedulingGroupId, TableId, TxnId,
+    TxnState, Version,
 };
 pub use ops_metrics::{
     CompactionKind, CompactionStatus, LoadJob, LoadPhase, LoadStatus, OpsMetrics, QueryStatus,

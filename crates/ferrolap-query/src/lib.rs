@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 mod catalog;
+pub mod iceberg;
 mod information_schema;
 mod nlj_spill;
 pub use catalog::table_schema;

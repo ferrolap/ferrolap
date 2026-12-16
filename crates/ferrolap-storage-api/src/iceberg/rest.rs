@@ -1,0 +1,193 @@
+//! Iceberg REST Catalog HTTP client skeleton (M9-1A, hyper http/1.1 only).
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrolap_common::{Error, Result};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, Uri};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Read-only Iceberg REST Catalog client (list namespaces / tables / load table).
+#[derive(Clone, Debug)]
+pub struct IcebergRestClient {
+    http: Client<HttpConnector, Full<Bytes>>,
+    base: String,
+}
+
+impl IcebergRestClient {
+    /// Create a client for an HTTP (non-TLS) REST Catalog base URI.
+    pub fn new(base_uri: &str) -> Result<Self> {
+        let base = base_uri.trim_end_matches('/').to_owned();
+        if !base.starts_with("http://") {
+            return Err(Error::invalid_argument(
+                "Iceberg REST Catalog URI must use http:// in M9-1A (HTTPS is out of scope)",
+            ));
+        }
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(Duration::from_secs(5)));
+        let http = Client::builder(TokioExecutor::new()).build(connector);
+        Ok(Self { http, base })
+    }
+
+    /// GET .../namespaces
+    pub async fn list_namespaces(&self) -> Result<Vec<Vec<String>>> {
+        #[derive(Deserialize)]
+        struct Resp {
+            namespaces: Vec<Vec<String>>,
+        }
+        let resp: Resp = self.get_json("/namespaces").await?;
+        Ok(resp.namespaces)
+    }
+
+    /// GET .../namespaces/{ns}/tables
+    pub async fn list_tables(&self, namespace: &[String]) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Identifier {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct Resp {
+            identifiers: Vec<Identifier>,
+        }
+        let joined = namespace
+            .iter()
+            .map(|part| percent_encode(part))
+            .collect::<Vec<_>>()
+            .join("%1F");
+        let path = format!("/namespaces/{joined}/tables");
+        let resp: Resp = self.get_json(&path).await?;
+        Ok(resp.identifiers.into_iter().map(|id| id.name).collect())
+    }
+
+    /// GET .../namespaces/{ns}/tables/{table}
+    pub async fn load_table(&self, namespace: &[String], table: &str) -> Result<Value> {
+        let joined = namespace
+            .iter()
+            .map(|part| percent_encode(part))
+            .collect::<Vec<_>>()
+            .join("%1F");
+        let path = format!("/namespaces/{joined}/tables/{}", percent_encode(table));
+        self.get_json(&path).await
+    }
+
+    async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+        let uri: Uri = format!("{}{path}", self.base)
+            .parse()
+            .map_err(|error| Error::invalid_argument(format!("invalid REST URI: {error}")))?;
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(hyper::header::ACCEPT, "application/json")
+            .body(Full::new(Bytes::new()))
+            .map_err(|error| Error::internal(format!("build REST request: {error}")))?;
+        let response =
+            self.http.request(request).await.map_err(|error| {
+                Error::internal(format!("REST Catalog request failed: {error}"))
+            })?;
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| Error::internal(format!("REST Catalog body: {error}")))?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(Error::internal(format!(
+                "REST Catalog HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            )));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|error| Error::invalid_argument(format!("invalid REST Catalog JSON: {error}")))
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::convert::Infallible;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    async fn serve(body_for: Arc<dyn Fn(&str) -> String + Send + Sync>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body_for = Arc::clone(&body_for);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<Incoming>| {
+                                let body_for = Arc::clone(&body_for);
+                                async move {
+                                    let path = req.uri().path().to_owned();
+                                    let body = body_for(&path);
+                                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn lists_namespaces_tables_and_loads_table() {
+        let addr = serve(Arc::new(|path: &str| {
+            if path.ends_with("/namespaces") {
+                r#"{"namespaces":[["ns"]]}"#.to_owned()
+            } else if path.contains("/tables/") {
+                r#"{"metadata-location":"file:///tmp/t/metadata.json","metadata":{"format-version":2}}"#.to_owned()
+            } else {
+                r#"{"identifiers":[{"namespace":["ns"],"name":"t"}]}"#.to_owned()
+            }
+        }))
+        .await;
+        let client = IcebergRestClient::new(&format!("http://{addr}/v1")).unwrap();
+        assert_eq!(
+            client.list_namespaces().await.unwrap(),
+            vec![vec!["ns".to_owned()]]
+        );
+        assert_eq!(
+            client.list_tables(&["ns".to_owned()]).await.unwrap(),
+            vec!["t".to_owned()]
+        );
+        let loaded = client.load_table(&["ns".to_owned()], "t").await.unwrap();
+        assert_eq!(loaded["metadata-location"], "file:///tmp/t/metadata.json");
+    }
+}

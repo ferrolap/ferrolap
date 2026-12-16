@@ -147,6 +147,24 @@ pub enum Ddl {
         /// Column name to drop.
         column: String,
     },
+    /// Creates an external catalog (M9).
+    CreateExternalCatalog {
+        /// Catalog name.
+        name: String,
+        /// Whether an existing catalog makes this statement a no-op.
+        if_not_exists: bool,
+        /// Catalog kind parsed from the type property.
+        kind: crate::ExternalCatalogKind,
+        /// Validated property map.
+        properties: std::collections::BTreeMap<String, String>,
+    },
+    /// Drops an external catalog (M9).
+    DropExternalCatalog {
+        /// Catalog name.
+        name: String,
+        /// Whether an absent catalog makes this statement a no-op.
+        if_exists: bool,
+    },
 }
 
 /// Validated schema and options for CREATE VIEW.
