@@ -103,19 +103,33 @@ impl EmbeddedSession<'_> {
         let query_id = ctx.query_id;
         let result = run_cancellable(cancel.clone(), deadline, async {
             let handle = engine.format.open(&table, engine.objects.clone())?;
-            transaction.writer = Some(
-                handle
-                    .writer(
-                        transaction.handle().txn(),
-                        WriteOptions {
-                            expected_schema_version: table.schema_version,
-                            source: WriteSource::Insert,
-                            memory_quota: None,
-                            deadline: ctx.deadline,
-                        },
-                    )
-                    .await?,
-            );
+            let writer = handle
+                .writer(
+                    transaction.handle().txn(),
+                    WriteOptions {
+                        expected_schema_version: table.schema_version,
+                        source: WriteSource::Insert,
+                        memory_quota: None,
+                        deadline: ctx.deadline,
+                    },
+                )
+                .await;
+            transaction.writer = Some(match writer {
+                Ok(writer) => writer,
+                Err(error) => {
+                    // A storage engine that still rejects primary-key writes
+                    // fails here, before the source is bound. A FILES()
+                    // source that is itself rejected keeps its own error, as
+                    // it does when the writer opens.
+                    if let Some(source) = insert.source.as_deref()
+                        && source_uses_files(source)
+                        && let Err(files_error) = engine.executor.check_insert_files(&insert)
+                    {
+                        return Err(files_error);
+                    }
+                    return Err(error);
+                }
+            });
             Box::pin(engine.executor.stage_insert_with_variables(
                 insert,
                 ctx,
@@ -437,3 +451,33 @@ impl Drop for InsertTransaction {
 #[cfg(test)]
 #[path = "insert_tests.rs"]
 mod tests;
+
+/// Whether the INSERT source reads from FILES() anywhere.
+fn source_uses_files(query: &sqlparser::ast::Query) -> bool {
+    use std::ops::ControlFlow;
+
+    use sqlparser::ast::{TableFactor, Visit, Visitor};
+
+    struct Find;
+    impl Visitor for Find {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table {
+                name,
+                args: Some(_),
+                ..
+            } = factor
+                && name
+                    .0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .is_some_and(|ident| ident.value.eq_ignore_ascii_case("files"))
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    matches!(query.visit(&mut Find), ControlFlow::Break(()))
+}

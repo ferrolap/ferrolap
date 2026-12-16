@@ -348,6 +348,15 @@ impl DataFusionExecutor {
         Ok(())
     }
 
+    /// Checks `FILES()` arguments of an `INSERT` source against
+    /// `storage.files_allowed_dirs` without binding or reading the source.
+    pub fn check_insert_files(&self, insert: &sqlparser::ast::Insert) -> Result<()> {
+        match insert.source.as_deref() {
+            Some(query) => files::check_files(query, &self.files_allowed_dirs),
+            None => Ok(()),
+        }
+    }
+
     async fn bind_query(
         &self,
         query: &mut Query,

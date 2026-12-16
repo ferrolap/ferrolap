@@ -1326,11 +1326,7 @@ mod tests {
         let keys = key_batch();
         let err = concrete.apply(TxnId(1), &keys, &keys).await.unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(
-            err.message().contains("row_with_meta"),
-            "{}",
-            err.message()
-        );
+        assert!(err.message().contains("row_with_meta"), "{}", err.message());
 
         let handle = engine.open(&table, store).unwrap();
         let opts = WriteOptions {
@@ -1344,11 +1340,7 @@ mod tests {
             Ok(_) => panic!("unique-key writer returned success"),
         };
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(
-            err.message().contains("row_with_meta"),
-            "{}",
-            err.message()
-        );
+        assert!(err.message().contains("row_with_meta"), "{}", err.message());
     }
 
     #[tokio::test]

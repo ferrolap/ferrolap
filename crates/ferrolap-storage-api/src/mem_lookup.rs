@@ -134,6 +134,7 @@ pub(super) async fn lookup(
     Ok((batch, BooleanArray::from(found)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_mutations(
     store: &dyn ObjectStore,
     table: &ferrolap_catalog::TableMeta,

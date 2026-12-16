@@ -102,6 +102,43 @@ pub(super) fn bind_files(
     Ok(())
 }
 
+/// Validate every `FILES()` argument in query without rewriting it or
+/// registering a provider. Used when the target writer rejects the table
+/// before the source is bound, so a rejected `FILES()` source still reports
+/// its own error.
+pub(crate) fn check_files(query: &Query, allowed: &[PathBuf]) -> Result<()> {
+    struct Check<'a> {
+        allowed: &'a [PathBuf],
+    }
+    impl VisitorMut for Check<'_> {
+        type Break = Error;
+
+        fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Error> {
+            let TableFactor::Table {
+                name,
+                args: Some(args),
+                with_ordinality,
+                ..
+            } = &*factor
+            else {
+                return ControlFlow::Continue(());
+            };
+            if !is_files(name) {
+                return ControlFlow::Continue(());
+            }
+            if *with_ordinality {
+                return ControlFlow::Break(Error::unsupported(ORDINALITY));
+            }
+            match prepare(args, self.allowed) {
+                Ok(_) => ControlFlow::Continue(()),
+                Err(error) => ControlFlow::Break(error),
+            }
+        }
+    }
+    let mut copy = query.clone();
+    flow(copy.visit(&mut Check { allowed }))
+}
+
 /// Open one canonical local file as a table provider.
 ///
 /// The path is opened with `File::open`. CSV is not parsed as a listing URL.
