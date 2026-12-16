@@ -213,9 +213,9 @@ impl Lit {
                 Ok(Arc::new(BooleanArray::from(vec![*flag; len])) as ArrayRef)
             }
             (Lit::Null, dt) => Ok(new_null_array(dt, len)),
-            _ => Err(Error::invalid_argument(format!(
-                "literal type mismatch for UPDATE/DELETE key or SET value"
-            ))),
+            _ => Err(Error::invalid_argument(
+                "literal type mismatch for UPDATE/DELETE key or SET value".to_string(),
+            )),
         }
     }
 }
