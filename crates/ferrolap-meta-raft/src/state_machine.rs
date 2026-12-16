@@ -27,9 +27,17 @@ pub enum ApplyOutcome {
 ///
 /// S1-C1 uses [`ferrolap_meta_local::RedbMetaStore`] (or `MemMetaStore` in tests)
 /// as the durable/apply target. S1-C2 will drive the same apply path from openraft.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct MetaStateMachine<S> {
     store: Arc<S>,
+}
+
+impl<S> Clone for MetaStateMachine<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+        }
+    }
 }
 
 impl<S: MetaStore> MetaStateMachine<S> {
