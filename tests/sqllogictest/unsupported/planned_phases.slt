@@ -55,7 +55,7 @@ CREATE MATERIALIZED VIEW Summary AS SELECT id FROM T
 statement error ^unsupported: CREATE DYNAMIC TABLE is unsupported in M2 \(phase 4\)$
 CREATE DYNAMIC TABLE Live AS SELECT id FROM T
 
-statement error ^unsupported: CREATE EXTERNAL CATALOG is unsupported in M2 \(optional M9 \(phase 0\) for read-only external catalogs\)$
+statement error ^invalid argument: CREATE EXTERNAL CATALOG requires PROPERTIES \(\.\.\.\)$
 CREATE EXTERNAL CATALOG ExternalSource
 
 statement error ^unsupported: TRUNCATE PARTITION is unsupported in M2 \(phase 1\)$

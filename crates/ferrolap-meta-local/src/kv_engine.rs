@@ -136,6 +136,7 @@ impl KvEngine {
             IdSequence::RlJob => "id/rl_job",
             IdSequence::Node => "id/node",
             IdSequence::Pin => "id/pin",
+            IdSequence::ExternalCatalog => "id/ecat",
         };
         if n == 0 {
             let txn = db.begin_read().map_err(redb_error)?;

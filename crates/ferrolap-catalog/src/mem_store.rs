@@ -150,7 +150,7 @@ struct Subscriber {
 struct State {
     entries: BTreeMap<Bytes, Entry>,
     revision: u64,
-    next_ids: [u64; 8],
+    next_ids: [u64; 9],
     last_lease_id: u64,
     leases: BTreeMap<u64, Lease>,
     history: VecDeque<(Revision, WatchEvent)>,
@@ -306,6 +306,7 @@ fn index(seq: IdSequence) -> usize {
         IdSequence::RlJob => 5,
         IdSequence::Node => 6,
         IdSequence::Pin => 7,
+        IdSequence::ExternalCatalog => 8,
     }
 }
 
@@ -358,7 +359,7 @@ impl MemMetaStore {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(State {
-                next_ids: [1; 8],
+                next_ids: [1; 9],
                 ..State::default()
             }),
             limits: MetaLimits::phase0(),

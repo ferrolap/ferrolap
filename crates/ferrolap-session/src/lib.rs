@@ -1485,6 +1485,8 @@ impl Engine {
     async fn select_session_database(&self, state: &SessionState, name: &str) -> Result<()> {
         let name = if matches_schema_name(name) {
             INFORMATION_SCHEMA_NAME
+        } else if name.contains(":::") {
+            name
         } else {
             self.database(name).await?;
             name
@@ -1756,12 +1758,66 @@ impl EmbeddedSession<'_> {
             ParsedStatement::ShowTableStatus(show) => {
                 list_show_table_status(engine, current.as_deref(), show).await
             }
+            ParsedStatement::ShowExternalCatalogs => {
+                let mut rows = engine.catalog.list_external_catalogs().await?;
+                rows.sort_by(|a, b| a.name.cmp(&b.name));
+                let names_list = rows.into_iter().map(|meta| meta.name).collect();
+                names("Catalog", names_list)
+            }
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
-                    let name = database_name(&name)?;
-                    engine.select_session_database(&self.state, name).await?;
+                    // USE database, or USE catalog.namespace for an external catalog.
+                    let selected = match name.0.as_slice() {
+                        [part] => {
+                            let name = part
+                                .as_ident()
+                                .ok_or_else(|| {
+                                    Error::invalid_argument("expected a single database name")
+                                })?
+                                .value
+                                .as_str();
+                            name.to_owned()
+                        }
+                        [catalog, namespace] => {
+                            let catalog = catalog
+                                .as_ident()
+                                .ok_or_else(|| {
+                                    Error::invalid_argument("expected an external catalog name")
+                                })?
+                                .value
+                                .clone();
+                            let namespace = namespace
+                                .as_ident()
+                                .ok_or_else(|| {
+                                    Error::invalid_argument("expected an external namespace name")
+                                })?
+                                .value
+                                .clone();
+                            if engine
+                                .catalog
+                                .get_external_catalog(&catalog)
+                                .await?
+                                .is_none()
+                            {
+                                return Err(Error::new(
+                                    ErrorKind::DatabaseNotFound,
+                                    format!("external catalog '{catalog}' not found"),
+                                ));
+                            }
+                            format!("{catalog}:::{namespace}")
+                        }
+                        _ => {
+                            return Err(Error::invalid_argument(
+                                "expected USE database or USE catalog.namespace",
+                            ));
+                        }
+                    };
+                    engine
+                        .select_session_database(&self.state, &selected)
+                        .await?;
                     Ok(command_complete())
                 }
+
                 Statement::ShowDatabases {
                     terse: false,
                     history: false,
@@ -1881,7 +1937,9 @@ impl EmbeddedSession<'_> {
                     ));
                 }
             },
-            ParsedStatement::Ddl(_) | ParsedStatement::ShowTableStatus(_) => {
+            ParsedStatement::Ddl(_)
+            | ParsedStatement::ShowTableStatus(_)
+            | ParsedStatement::ShowExternalCatalogs => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
                 ));
@@ -2462,6 +2520,8 @@ mod information_schema_tests;
 mod jdbc_metadata_coverage_tests;
 #[cfg(test)]
 mod jdbc_metadata_planning_tests;
+#[cfg(test)]
+mod m9_iceberg_tests;
 #[cfg(test)]
 mod mysql_function_tests;
 #[cfg(test)]

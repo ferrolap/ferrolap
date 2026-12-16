@@ -1,45 +1,33 @@
 use bytes::Bytes;
 
-use ferrolap_common::TableId;
+use ferrolap_common::{DbId, ExternalCatalogId, TableId};
 
 use crate::MetaKey;
 
-/// `t/head/{table_id}` with the id as 8 big-endian bytes (`docs/design/metadata.md` §1.8).
+/// t/head/{table_id} with the id as 8 big-endian bytes (docs/design/metadata.md §1.8).
 pub fn table_head_key(table: TableId) -> MetaKey {
     let mut raw = b"t/head/".to_vec();
     raw.extend_from_slice(&table.0.to_be_bytes());
     MetaKey(Bytes::from(raw))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_head_key_is_prefixed_with_big_endian_id() {
-        let key = table_head_key(TableId(0x0102));
-        assert!(key.0.starts_with(b"t/head/"));
-        assert_eq!(&key.0[b"t/head/".len()..], &0x0102u64.to_be_bytes());
-    }
-}
-
-/// Database metadata key `c/db/{db_id}`, using an 8-byte big-endian ID.
-pub fn database_key(db: ferrolap_common::DbId) -> MetaKey {
+/// Database metadata key c/db/{db_id}, using an 8-byte big-endian ID.
+pub fn database_key(db: DbId) -> MetaKey {
     catalog_key(b"c/db/", &db.0.to_be_bytes())
 }
 
-/// Database name index key `c/dbn/{name}`, using the original UTF-8 name.
+/// Database name index key c/dbn/{name}, using the original UTF-8 name.
 pub fn database_name_key(name: &str) -> MetaKey {
     catalog_key(b"c/dbn/", name.as_bytes())
 }
 
-/// Table metadata key `c/tb/{table_id}`, using an 8-byte big-endian ID.
+/// Table metadata key c/tb/{table_id}, using an 8-byte big-endian ID.
 pub fn table_key(table: TableId) -> MetaKey {
     catalog_key(b"c/tb/", &table.0.to_be_bytes())
 }
 
-/// Table name index key `c/tbn/{db_id}/{name}`, using a big-endian database ID and UTF-8 name.
-pub fn table_name_key(db: ferrolap_common::DbId, name: &str) -> MetaKey {
+/// Table name index key c/tbn/{db_id}/{name}, using a big-endian database ID and UTF-8 name.
+pub fn table_name_key(db: DbId, name: &str) -> MetaKey {
     let mut key = b"c/tbn/".to_vec();
     key.extend_from_slice(&db.0.to_be_bytes());
     key.push(b'/');
@@ -47,9 +35,9 @@ pub fn table_name_key(db: ferrolap_common::DbId, name: &str) -> MetaKey {
     MetaKey::new(key)
 }
 
-/// Historical schema key `c/sch/{table_id}/{schema_version}`.
+/// Historical schema key c/sch/{table_id}/{schema_version}.
 ///
-/// Both IDs are 8-byte big-endian (`docs/design/metadata.md` §1.8).
+/// Both IDs are 8-byte big-endian (docs/design/metadata.md §1.8).
 pub fn schema_history_key(table: TableId, schema_version: u32) -> MetaKey {
     let mut key = b"c/sch/".to_vec();
     key.extend_from_slice(&table.0.to_be_bytes());
@@ -58,19 +46,29 @@ pub fn schema_history_key(table: TableId, schema_version: u32) -> MetaKey {
     MetaKey::new(key)
 }
 
-/// Table drop marker key `g/drop/{table_id}`, using an 8-byte big-endian ID.
+/// Table drop marker key g/drop/{table_id}, using an 8-byte big-endian ID.
 pub fn drop_table_key(table: TableId) -> MetaKey {
     catalog_key(b"g/drop/", &table.0.to_be_bytes())
 }
 
-/// Orphan table tombstone key `g/orphan/{table_id}`, using an 8-byte big-endian ID.
+/// Orphan table tombstone key g/orphan/{table_id}, using an 8-byte big-endian ID.
 pub fn orphan_table_key(table: TableId) -> MetaKey {
     catalog_key(b"g/orphan/", &table.0.to_be_bytes())
 }
 
-/// Reserved orphan database tombstone key `g/orphandb/{db_id}`, using an 8-byte big-endian ID.
-pub fn orphan_database_key(db: ferrolap_common::DbId) -> MetaKey {
+/// Reserved orphan database tombstone key g/orphandb/{db_id}, using an 8-byte big-endian ID.
+pub fn orphan_database_key(db: DbId) -> MetaKey {
     catalog_key(b"g/orphandb/", &db.0.to_be_bytes())
+}
+
+/// External catalog metadata key c/ecat/{id}, using an 8-byte big-endian ID.
+pub fn external_catalog_key(id: ExternalCatalogId) -> MetaKey {
+    catalog_key(b"c/ecat/", &id.0.to_be_bytes())
+}
+
+/// External catalog name index key c/ecatn/{name}, using the original UTF-8 name.
+pub fn external_catalog_name_key(name: &str) -> MetaKey {
+    catalog_key(b"c/ecatn/", name.as_bytes())
 }
 
 /// Node registration key `n/node/{node_id}`, using an 8-byte big-endian ID.
@@ -88,9 +86,15 @@ fn catalog_key(prefix: &[u8], suffix: &[u8]) -> MetaKey {
 }
 
 #[cfg(test)]
-mod catalog_tests {
+mod tests {
     use super::*;
-    use ferrolap_common::{DbId, NodeId};
+
+    #[test]
+    fn table_head_key_is_prefixed_with_big_endian_id() {
+        let key = table_head_key(TableId(0x0102));
+        assert!(key.0.starts_with(b"t/head/"));
+        assert_eq!(&key.0[b"t/head/".len()..], &0x0102u64.to_be_bytes());
+    }
 
     #[test]
     fn catalog_keys_use_big_endian_ids_and_raw_utf8_names() {
@@ -124,7 +128,12 @@ mod catalog_tests {
                 b"c/sch/\x08\x07\x06\x05\x04\x03\x02\x01/\x00\x00\x00\x00\x00\x00\x00\x03",
             ),
             (
-                node_key(NodeId(0x0102_0304_0506_0708)),
+                external_catalog_key(ExternalCatalogId(0x11)),
+                b"c/ecat/\x00\x00\x00\x00\x00\x00\x00\x11",
+            ),
+            (external_catalog_name_key("ice"), b"c/ecatn/ice".as_slice()),
+            (
+                node_key(ferrolap_common::NodeId(0x0102_0304_0506_0708)),
                 b"n/node/\x01\x02\x03\x04\x05\x06\x07\x08",
             ),
         ] {
