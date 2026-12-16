@@ -6,6 +6,7 @@ use ferrolap_catalog::{
     BatchOutcome, KeyRange, MetaKey, MetaOp, MetaStore, ReadConsistency, ReadOptions,
 };
 use ferrolap_meta_raft::{MetaClient, MetaNode, NodeAddrs, start_three_node_cluster};
+use openraft::type_config::async_runtime::watch::WatchReceiver;
 
 fn temp_dir(label: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -113,7 +114,10 @@ async fn three_node_restart_recovers_keys() {
     let (saved_addrs, endpoints) = {
         let nodes = start_three_node_cluster(&dir).await.expect("cluster");
         let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
-        let socks: Vec<_> = nodes.iter().map(|n| n.socket_addr()).collect();
+        let socks: Vec<_> = nodes
+            .iter()
+            .map(|n| n.socket_addr().expect("bound addr"))
+            .collect();
         let client = MetaClient::new(endpoints.clone());
         match client
             .write_batch(vec![put("persist", "yes")])
@@ -246,6 +250,126 @@ async fn three_node_failover_redirects_client() {
     assert_eq!(got.as_deref(), Some(b"v2".as_slice()));
 
     for n in nodes {
+        let _ = n.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lagging_follower_catches_up_via_snapshot() {
+    use ferrolap_catalog::IdSequence;
+
+    let dir = temp_dir("snap-catchup");
+    let mut nodes: Vec<MetaNode> =
+        Vec::from(start_three_node_cluster(&dir).await.expect("cluster"));
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let client = MetaClient::new(endpoints.clone());
+
+    match client
+        .write_batch(vec![put("before/offline", "1")])
+        .await
+        .unwrap()
+    {
+        BatchOutcome::Applied { .. } => {}
+        other => panic!("unexpected {other:?}"),
+    }
+    let ids = client.next_id(IdSequence::Txn, 2).await.expect("next_id");
+    assert_eq!(ids, 1..3);
+    let lease = client
+        .lease_grant(Duration::from_secs(60))
+        .await
+        .expect("lease");
+
+    // Take follower 3 offline before further commits.
+    let follower = nodes.pop().expect("n3");
+    assert_eq!(follower.id, 3);
+    let follower_addr = follower.socket_addr().expect("addr");
+    follower.shutdown().await.expect("shutdown n3");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Leader keeps committing, then snapshots and purges so n3 must install a snapshot.
+    for i in 0..30 {
+        match client
+            .write_batch(vec![put(&format!("after/{i}"), "x")])
+            .await
+            .expect("write")
+        {
+            BatchOutcome::Applied { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let more_ids = client.next_id(IdSequence::Txn, 5).await.expect("more ids");
+    assert_eq!(more_ids, 3..8);
+
+    let leader_id = nodes[0].current_leader().await.expect("leader");
+    let leader = nodes
+        .iter()
+        .find(|n| n.id == leader_id)
+        .expect("leader node");
+    leader
+        .raft
+        .trigger()
+        .snapshot()
+        .await
+        .expect("trigger snapshot");
+
+    // Wait until leader has a snapshot covering recent logs.
+    let mut snap_index = None;
+    for _ in 0..100 {
+        let m = leader.raft.metrics().borrow_watched().clone();
+        if let Some(id) = m.snapshot
+            && id.index >= 20
+        {
+            snap_index = Some(id.index);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let snap_index = snap_index.expect("leader snapshot built");
+    leader
+        .raft
+        .trigger()
+        .purge_log(snap_index)
+        .await
+        .expect("purge");
+
+    // Give purge a moment, then bring n3 back on the same data dir (stale log/SM).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let addrs = nodes[0].addrs.clone();
+    let n3 = MetaNode::start_on(3, dir.join("n3"), addrs.clone(), Some(follower_addr))
+        .await
+        .expect("restart n3");
+    addrs.insert(3, n3.addr.clone()).await;
+
+    let lin = ReadOptions {
+        consistency: ReadConsistency::Linearizable,
+        min_revision: None,
+    };
+    let mut ok = false;
+    for _ in 0..80 {
+        match client.get(b"after/29", lin).await {
+            Ok(Some(v)) if v.as_ref() == b"x" => {
+                ok = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    assert!(ok, "lagging follower must serve post-snapshot keys");
+
+    // Sys counters from snapshot: next txn id continues past 8.
+    let peek = client
+        .next_id(IdSequence::Txn, 1)
+        .await
+        .expect("id after catchup");
+    assert!(
+        peek.start >= 8,
+        "txn ids must not reset after snapshot catch-up: {peek:?}"
+    );
+
+    let _ = lease;
+
+    for n in nodes.into_iter().chain(std::iter::once(n3)) {
         let _ = n.shutdown().await;
     }
     let _ = std::fs::remove_dir_all(&dir);

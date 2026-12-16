@@ -143,8 +143,8 @@ impl MetaNode {
     }
 
     /// Parse this node's socket address.
-    pub fn socket_addr(&self) -> SocketAddr {
-        self.addr.parse().expect("node addr is host:port")
+    pub fn socket_addr(&self) -> Result<SocketAddr, std::net::AddrParseError> {
+        self.addr.parse()
     }
 
     /// Shut down raft and the gRPC server.

@@ -104,7 +104,14 @@ impl GrpcNetwork {
             })?;
             self.client = Some(c);
         }
-        Ok(self.client.as_mut().expect("client set"))
+        match self.client.as_mut() {
+            Some(client) => Ok(client),
+            None => Err(RPCError::Unreachable(
+                Unreachable::<TypeConfig>::from_string(
+                    "raft grpc client missing after connect".to_string(),
+                ),
+            )),
+        }
     }
 }
 

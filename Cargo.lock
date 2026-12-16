@@ -1672,6 +1672,7 @@ dependencies = [
  "ferrolap-common",
  "ferrolap-types",
  "redb",
+ "serde",
  "tokio",
 ]
 
@@ -1690,6 +1691,7 @@ dependencies = [
  "redb",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tonic",

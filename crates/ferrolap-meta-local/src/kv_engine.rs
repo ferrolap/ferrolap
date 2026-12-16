@@ -17,6 +17,10 @@ use crate::leases::{
 
 pub(crate) const KV: TableDefinition<&[u8], (u64, &[u8])> = TableDefinition::new("kv");
 pub(crate) const SYS: TableDefinition<&str, u64> = TableDefinition::new("sys");
+/// Opaque Raft applied-state blobs (`last_applied` / `last_membership`).
+pub(crate) const RAFT_META: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta");
+pub(crate) const RAFT_APPLIED_KEY: &str = "last_applied";
+pub(crate) const RAFT_MEMBERSHIP_KEY: &str = "last_membership";
 const FORMAT: &str = "format_version";
 const FORMAT_VERSION: u64 = 1;
 const REVISION: &str = "revision";
@@ -46,6 +50,7 @@ impl KvEngine {
         }
         txn.open_table(LEASES).map_err(redb_error)?;
         txn.open_table(BINDINGS).map_err(redb_error)?;
+        txn.open_table(RAFT_META).map_err(redb_error)?;
         txn.commit().map_err(redb_error)
     }
 
@@ -127,16 +132,7 @@ impl KvEngine {
     }
 
     pub(crate) fn next_id(db: &Database, seq: IdSequence, n: u64) -> MetaResult<Range<u64>> {
-        let key = match seq {
-            IdSequence::Db => "id/db",
-            IdSequence::Table => "id/table",
-            IdSequence::Partition => "id/partition",
-            IdSequence::Txn => "id/txn",
-            IdSequence::Stage => "id/stage",
-            IdSequence::RlJob => "id/rl_job",
-            IdSequence::Node => "id/node",
-            IdSequence::Pin => "id/pin",
-        };
+        let key = seq_key(seq);
         if n == 0 {
             let txn = db.begin_read().map_err(redb_error)?;
             let sys = txn.open_table(SYS).map_err(redb_error)?;
@@ -145,15 +141,7 @@ impl KvEngine {
         }
 
         let txn = begin_write(db)?;
-        let ids = {
-            let mut sys = txn.open_table(SYS).map_err(redb_error)?;
-            let start = sequence_start(&sys, key)?;
-            let end = start
-                .checked_add(n)
-                .ok_or_else(|| MetaError::Internal("metadata ID overflow".into()))?;
-            sys.insert(key, end).map_err(redb_error)?;
-            start..end
-        };
+        let ids = next_id_in_txn(&txn, seq, n)?;
         txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
         Ok(ids)
     }
@@ -237,6 +225,77 @@ impl KvEngine {
             ));
         }
         Ok(page)
+    }
+}
+
+fn seq_key(seq: IdSequence) -> &'static str {
+    match seq {
+        IdSequence::Db => "id/db",
+        IdSequence::Table => "id/table",
+        IdSequence::Partition => "id/partition",
+        IdSequence::Txn => "id/txn",
+        IdSequence::Stage => "id/stage",
+        IdSequence::RlJob => "id/rl_job",
+        IdSequence::Node => "id/node",
+        IdSequence::Pin => "id/pin",
+    }
+}
+
+/// Allocate `n` ids for `seq` inside an open write transaction.
+pub(crate) fn next_id_in_txn(
+    txn: &WriteTransaction,
+    seq: IdSequence,
+    n: u64,
+) -> MetaResult<Range<u64>> {
+    let key = seq_key(seq);
+    if n == 0 {
+        let sys = txn.open_table(SYS).map_err(redb_error)?;
+        let start = sequence_start(&sys, key)?;
+        return Ok(start..start);
+    }
+    let mut sys = txn.open_table(SYS).map_err(redb_error)?;
+    let start = sequence_start(&sys, key)?;
+    let end = start
+        .checked_add(n)
+        .ok_or_else(|| MetaError::Internal("metadata ID overflow".into()))?;
+    sys.insert(key, end).map_err(redb_error)?;
+    Ok(start..end)
+}
+
+/// Persist opaque Raft applied-state blobs in the caller's write transaction.
+pub(crate) fn put_raft_meta(
+    txn: &WriteTransaction,
+    applied: &[u8],
+    membership: &[u8],
+) -> MetaResult<()> {
+    let mut table = txn.open_table(RAFT_META).map_err(redb_error)?;
+    table
+        .insert(RAFT_APPLIED_KEY, applied)
+        .map_err(redb_error)?;
+    table
+        .insert(RAFT_MEMBERSHIP_KEY, membership)
+        .map_err(redb_error)?;
+    Ok(())
+}
+
+/// Load opaque Raft applied-state blobs, if present.
+pub(crate) fn get_raft_meta(db: &Database) -> MetaResult<Option<(Vec<u8>, Vec<u8>)>> {
+    let txn = db.begin_read().map_err(redb_error)?;
+    let table = txn.open_table(RAFT_META).map_err(redb_error)?;
+    let applied = table
+        .get(RAFT_APPLIED_KEY)
+        .map_err(redb_error)?
+        .map(|v| v.value().to_vec());
+    let membership = table
+        .get(RAFT_MEMBERSHIP_KEY)
+        .map_err(redb_error)?
+        .map(|v| v.value().to_vec());
+    match (applied, membership) {
+        (Some(a), Some(m)) => Ok(Some((a, m))),
+        (None, None) => Ok(None),
+        _ => Err(MetaError::Internal(
+            "incomplete raft_meta (need both last_applied and last_membership)".into(),
+        )),
     }
 }
 
