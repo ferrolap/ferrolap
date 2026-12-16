@@ -221,22 +221,22 @@ pub(super) async fn bind_tables(
 
 fn resolve_names(name: ObjectName, database: Option<&str>) -> Result<(String, String)> {
     let reference = object_name_to_table_reference(name, false).map_err(query_error)?;
-    if let Some(catalog) = reference.catalog() {
-        if catalog != "ferrolap" {
-            let schema = reference.schema().ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidArgument,
-                    format!(
-                        "external table '{catalog}.{}' is missing a namespace",
-                        reference.table()
-                    ),
-                )
-            })?;
-            return Ok((
-                format!("{catalog}:::{schema}"),
-                reference.table().to_owned(),
-            ));
-        }
+    if let Some(catalog) = reference.catalog()
+        && catalog != "ferrolap"
+    {
+        let schema = reference.schema().ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "external table '{catalog}.{}' is missing a namespace",
+                    reference.table()
+                ),
+            )
+        })?;
+        return Ok((
+            format!("{catalog}:::{schema}"),
+            reference.table().to_owned(),
+        ));
     }
     let db_name = reference
         .schema()
