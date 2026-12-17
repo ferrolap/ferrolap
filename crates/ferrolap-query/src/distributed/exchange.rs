@@ -1,18 +1,19 @@
 //! In-process Exchange transport (S1-E2).
 //!
 //! [`LocalChannelExchange`] uses bounded `tokio::sync::mpsc` channels so producers
-//! apply back-pressure when consumers lag. No new crate dependencies.
+//! apply back-pressure when consumers lag. Channels and cancellation tokens are
+//! keyed by `query_id` so concurrent queries never share state.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
-use ferrolap_common::{Error, ErrorKind, Result};
+use ferrolap_common::{Error, ErrorKind, QueryId, Result};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::distributed::fragment::{FragmentId, InstanceId};
+use crate::distributed::fragment::InstanceId;
 
 /// One RecordBatch on an exchange channel, or an end-of-stream marker.
 #[derive(Clone, Debug)]
@@ -29,14 +30,15 @@ pub trait ExchangeTransport: Send + Sync {
     /// Opens (or returns) a bounded channel for `from -> to` on `partition`.
     async fn open_channel(
         &self,
+        query_id: QueryId,
         from: InstanceId,
         to: InstanceId,
         partition: u32,
         capacity: usize,
     ) -> Result<LocalExchangeHandle>;
 
-    /// Cancels every channel associated with `query` fragments.
-    async fn cancel_query(&self, query_fragment_ids: &[FragmentId]) -> Result<()>;
+    /// Cancels every channel associated with `query_id` only.
+    async fn cancel_query(&self, query_id: QueryId) -> Result<()>;
 }
 
 /// Handle to one side of a local exchange channel.
@@ -44,10 +46,12 @@ pub trait ExchangeTransport: Send + Sync {
 pub struct LocalExchangeHandle {
     /// Sender half.
     pub tx: mpsc::Sender<RecordBatchMessage>,
-    /// Receiver half wrapped for shared take-once semantics in tests.
+    /// Receiver half wrapped for shared take-once semantics.
     receiver: Arc<Mutex<Option<mpsc::Receiver<RecordBatchMessage>>>>,
-    /// Cancellation token shared with the query.
+    /// Per-query cancellation token.
     pub cancel: CancellationToken,
+    /// Owning query (for diagnostics).
+    pub query_id: QueryId,
 }
 
 impl LocalExchangeHandle {
@@ -60,31 +64,63 @@ impl LocalExchangeHandle {
             .ok_or_else(|| Error::internal("exchange receiver already taken"))
     }
 
-    /// Sends a batch, honouring cancellation.
+    /// Sends a batch, honouring cancellation even while blocked on back-pressure.
     pub async fn send_batch(&self, batch: RecordBatch) -> Result<()> {
         if self.cancel.is_cancelled() {
             return Err(Error::new(ErrorKind::Cancelled, "exchange cancelled"));
         }
-        self.tx
-            .send(RecordBatchMessage::Batch(batch))
-            .await
-            .map_err(|_| Error::new(ErrorKind::Cancelled, "exchange consumer dropped"))
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                Err(Error::new(ErrorKind::Cancelled, "exchange cancelled"))
+            }
+            result = self.tx.send(RecordBatchMessage::Batch(batch)) => {
+                result.map_err(|_| {
+                    Error::new(ErrorKind::Cancelled, "exchange consumer dropped")
+                })
+            }
+        }
     }
 
-    /// Signals end-of-stream.
+    /// Signals end-of-stream, honouring cancellation under back-pressure.
     pub async fn send_eos(&self) -> Result<()> {
         if self.cancel.is_cancelled() {
             return Err(Error::new(ErrorKind::Cancelled, "exchange cancelled"));
         }
-        self.tx
-            .send(RecordBatchMessage::Eos)
-            .await
-            .map_err(|_| Error::new(ErrorKind::Cancelled, "exchange consumer dropped"))
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                Err(Error::new(ErrorKind::Cancelled, "exchange cancelled"))
+            }
+            result = self.tx.send(RecordBatchMessage::Eos) => {
+                result.map_err(|_| {
+                    Error::new(ErrorKind::Cancelled, "exchange consumer dropped")
+                })
+            }
+        }
+    }
+
+    /// Receives the next message, honouring cancellation while waiting.
+    pub async fn recv_message(
+        &self,
+        rx: &mut mpsc::Receiver<RecordBatchMessage>,
+    ) -> Result<Option<RecordBatchMessage>> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::new(ErrorKind::Cancelled, "exchange cancelled"));
+        }
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                Err(Error::new(ErrorKind::Cancelled, "exchange cancelled"))
+            }
+            msg = rx.recv() => Ok(msg)
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ChannelKey {
+    query_id: u64,
     from_fragment: u32,
     from_index: u32,
     to_fragment: u32,
@@ -92,10 +128,14 @@ struct ChannelKey {
     partition: u32,
 }
 
+struct QueryExchangeState {
+    cancel: CancellationToken,
+}
+
 /// Process-local [`ExchangeTransport`] backed by bounded mpsc channels.
 pub struct LocalChannelExchange {
     channels: Mutex<HashMap<ChannelKey, LocalExchangeHandle>>,
-    cancel: CancellationToken,
+    queries: Mutex<HashMap<u64, QueryExchangeState>>,
     default_capacity: usize,
 }
 
@@ -104,14 +144,20 @@ impl LocalChannelExchange {
     pub fn new(default_capacity: usize) -> Self {
         Self {
             channels: Mutex::new(HashMap::new()),
-            cancel: CancellationToken::new(),
+            queries: Mutex::new(HashMap::new()),
             default_capacity: default_capacity.max(1),
         }
     }
 
-    /// Cancellation token shared by all channels of this exchange.
-    pub fn cancel_token(&self) -> CancellationToken {
-        self.cancel.clone()
+    async fn token_for_query(&self, query_id: QueryId) -> CancellationToken {
+        let mut guard = self.queries.lock().await;
+        guard
+            .entry(query_id.0)
+            .or_insert_with(|| QueryExchangeState {
+                cancel: CancellationToken::new(),
+            })
+            .cancel
+            .clone()
     }
 }
 
@@ -119,18 +165,27 @@ impl LocalChannelExchange {
 impl ExchangeTransport for LocalChannelExchange {
     async fn open_channel(
         &self,
+        query_id: QueryId,
         from: InstanceId,
         to: InstanceId,
         partition: u32,
         capacity: usize,
     ) -> Result<LocalExchangeHandle> {
         let key = ChannelKey {
+            query_id: query_id.0,
             from_fragment: from.fragment.0,
             from_index: from.index,
             to_fragment: to.fragment.0,
             to_index: to.index,
             partition,
         };
+        let cancel = self.token_for_query(query_id).await;
+        if cancel.is_cancelled() {
+            return Err(Error::new(
+                ErrorKind::Cancelled,
+                format!("query {} already cancelled", query_id.0),
+            ));
+        }
         let mut guard = self.channels.lock().await;
         if let Some(existing) = guard.get(&key) {
             return Ok(existing.clone());
@@ -144,16 +199,22 @@ impl ExchangeTransport for LocalChannelExchange {
         let handle = LocalExchangeHandle {
             tx,
             receiver: Arc::new(Mutex::new(Some(rx))),
-            cancel: self.cancel.child_token(),
+            cancel,
+            query_id,
         };
         guard.insert(key, handle.clone());
         Ok(handle)
     }
 
-    async fn cancel_query(&self, _query_fragment_ids: &[FragmentId]) -> Result<()> {
-        self.cancel.cancel();
-        let mut guard = self.channels.lock().await;
-        guard.clear();
+    async fn cancel_query(&self, query_id: QueryId) -> Result<()> {
+        {
+            let mut queries = self.queries.lock().await;
+            if let Some(state) = queries.remove(&query_id.0) {
+                state.cancel.cancel();
+            }
+        }
+        let mut channels = self.channels.lock().await;
+        channels.retain(|key, _| key.query_id != query_id.0);
         Ok(())
     }
 }

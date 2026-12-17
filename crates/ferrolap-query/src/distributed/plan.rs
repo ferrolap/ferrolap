@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ferrolap_common::{NodeId, QueryId, TableId, Version};
-use ferrolap_storage_api::{BucketId, PlannedFile, ScanPlan};
+use ferrolap_storage_api::{BucketId, PlannedFile, ScanPlan, SegmentFormatId};
 use ferrolap_types::BUCKET_SCHEME_V1;
 
 use crate::distributed::assigner::{AssignPolicy, Assignment, ScanAssigner, ScanUnit};
@@ -35,6 +35,40 @@ pub struct ScanFileRef {
     pub size: u64,
     /// Bucket that owns the file.
     pub bucket_id: BucketId,
+    /// On-disk segment format (Parquet / RowSegment / MemIpc / ...).
+    pub format: SegmentFormatId,
+}
+
+impl ScanFileRef {
+    /// Builds a Parquet file reference.
+    pub fn parquet(path: impl Into<String>, size: u64, bucket_id: BucketId) -> Self {
+        Self {
+            path: path.into(),
+            size,
+            bucket_id,
+            format: SegmentFormatId::ParquetV0,
+        }
+    }
+
+    /// Builds a MemIpc (in-memory engine) file reference.
+    pub fn mem_ipc(path: impl Into<String>, size: u64, bucket_id: BucketId) -> Self {
+        Self {
+            path: path.into(),
+            size,
+            bucket_id,
+            format: SegmentFormatId::MemIpc,
+        }
+    }
+
+    /// Builds a RowSegmentV0 file reference.
+    pub fn row_segment(path: impl Into<String>, size: u64, bucket_id: BucketId) -> Self {
+        Self {
+            path: path.into(),
+            size,
+            bucket_id,
+            format: SegmentFormatId::RowSegmentV0,
+        }
+    }
 }
 
 impl From<&PlannedFile> for ScanFileRef {
@@ -43,6 +77,9 @@ impl From<&PlannedFile> for ScanFileRef {
             path: file.path.to_string(),
             size: file.size,
             bucket_id: file.bucket_id,
+            // PlannedFile carries no format today; default to Parquet for
+            // columnar scan plans. Callers that know the format should set it.
+            format: SegmentFormatId::ParquetV0,
         }
     }
 }

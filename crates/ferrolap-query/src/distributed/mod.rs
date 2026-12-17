@@ -12,14 +12,19 @@ mod dispatcher;
 mod exchange;
 mod fragment;
 mod plan;
+mod shuffle;
 
 pub use assigner::{
     AssignPolicy, Assignment, BucketKey, ConsistentHashScanAssigner, ScanAssigner, ScanUnit,
-    ScanUnitAssignment,
+    ScanUnitAssignment, dedup_nodes_by_id,
 };
-pub use compute::{ComputeExecRequest, ComputeExecutor, ComputeScanResult, SharedObjectStore};
+pub use compute::{
+    ComputeExecRequest, ComputeExecutor, ComputeScanResult, ObjectStoreSegmentReader, ScanPushDown,
+    SegmentBatchReader, SharedObjectStore,
+};
 pub use dispatcher::{
-    CancelReason, FragmentDispatcher, InProcessDispatcher, InstanceAssignment, QueryHandle,
+    CancelReason, FragmentDispatcher, InProcessDispatcher, InstanceAssignment, QueryExecResult,
+    QueryHandle, merge_gathered,
 };
 pub use exchange::{
     ExchangeTransport, LocalChannelExchange, LocalExchangeHandle, RecordBatchMessage,
@@ -31,6 +36,9 @@ pub use fragment::{
 pub use plan::{
     BoundScanPlan, ScanAssignment, ScanFileRef, TableSnapshotRef, bind_scan_plan,
     group_planned_files_by_bucket,
+};
+pub use shuffle::{
+    batch_row_fingerprints, concat_batches, filter_i64_eq, hash_partition_batch, project_batch,
 };
 
 #[cfg(test)]

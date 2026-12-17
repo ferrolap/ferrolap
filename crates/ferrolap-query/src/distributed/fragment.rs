@@ -7,6 +7,7 @@
 use ferrolap_common::{NodeId, QueryId, TableId};
 use ferrolap_types::BUCKET_SCHEME_V1;
 
+use crate::distributed::compute::ScanPushDown;
 use crate::distributed::plan::{BoundScanPlan, ScanAssignment, ScanFileRef, TableSnapshotRef};
 
 /// Fragment identifier within one query.
@@ -35,6 +36,8 @@ pub enum OutputPartitioning {
         partitions: u32,
         /// Bucket scheme version (must match write-time hashing).
         hash_scheme_version: u32,
+        /// Zero-based key column indices used for the hash.
+        key_columns: Vec<usize>,
     },
     /// Forward each producer partition to the matching consumer index.
     Forward,
@@ -51,6 +54,8 @@ pub enum FragmentKind {
         files: Vec<ScanFileRef>,
         /// Bucket scheme version of the scanned files.
         bucket_scheme_version: u32,
+        /// Projection / filter carried in the fragment payload.
+        pushdown: ScanPushDown,
     },
     /// Intermediate that receives HashPartition input and forwards / re-shuffles.
     HashShuffle {
@@ -58,6 +63,8 @@ pub enum FragmentKind {
         partitions: u32,
         /// Hash scheme version.
         hash_scheme_version: u32,
+        /// Key columns for the hash.
+        key_columns: Vec<usize>,
     },
     /// Root gather executed on the coordinator / metadata node.
     GatherRoot {
@@ -94,6 +101,10 @@ pub struct FragmentSpec {
     pub parallelism: u32,
     /// Optional pinned node for this fragment (leaf scan affinity).
     pub pinned_node: Option<NodeId>,
+    /// Optional projection column indices (duplicated from ScanLeaf for serialization).
+    pub projection: Option<Vec<usize>>,
+    /// Optional Int64 equality filter `(column, literal)`.
+    pub filter_i64_eq: Option<(usize, i64)>,
 }
 
 /// Fragment DAG produced by planning-time split.
@@ -122,45 +133,40 @@ impl FragmentSpecDag {
     }
 }
 
-/// Splits a bound scan into concurrent leaf fragments + a Gather root.
-///
-/// Each [`ScanAssignment`] becomes one leaf fragment pinned to its node. The
-/// gather root consumes every leaf through a Gather exchange edge.
+/// Splits per-node scan assignments into concurrent leaves + a Gather root.
 pub fn split_scan_gather_dag(
     query_id: QueryId,
     bound: &BoundScanPlan,
     assignments: &[ScanAssignment],
+    pushdown: ScanPushDown,
 ) -> FragmentSpecDag {
     let mut fragments = Vec::new();
     let mut edges = Vec::new();
-    let gather_id = FragmentId(0);
+    let gather_id = FragmentId(assignments.len() as u32);
 
-    for (next_leaf, assignment) in (1u32..).zip(assignments.iter()) {
-        let leaf_id = FragmentId(next_leaf);
+    for (index, assignment) in assignments.iter().enumerate() {
+        let fragment_id = FragmentId(index as u32);
         fragments.push(FragmentSpec {
-            fragment_id: leaf_id,
+            fragment_id,
             query_id,
             kind: FragmentKind::ScanLeaf {
                 snapshot: assignment.snapshot.clone(),
                 files: assignment.files.clone(),
                 bucket_scheme_version: assignment.bucket_scheme_version,
+                pushdown: pushdown.clone(),
             },
             output: OutputPartitioning::Gather,
             inputs: Vec::new(),
             parallelism: 1,
             pinned_node: Some(assignment.node_id),
+            projection: pushdown.projection.clone(),
+            filter_i64_eq: pushdown.filter_i64_eq,
         });
         edges.push(ExchangeEdge {
-            from: leaf_id,
+            from: fragment_id,
             to: gather_id,
             partitioning: OutputPartitioning::Gather,
         });
-    }
-
-    // Empty assignment still yields a gather root so cancellation / empty
-    // result paths stay uniform.
-    if assignments.is_empty() {
-        let _ = bound;
     }
 
     fragments.push(FragmentSpec {
@@ -170,18 +176,11 @@ pub fn split_scan_gather_dag(
             table_id: bound.snapshot.table_id,
         },
         output: OutputPartitioning::Gather,
-        inputs: edges.iter().map(|edge| edge.from).collect(),
+        inputs: (0..assignments.len() as u32).map(FragmentId).collect(),
         parallelism: 1,
         pinned_node: None,
-    });
-
-    // Producers first, gather last already; re-order to topological: leaves then root.
-    fragments.sort_by_key(|fragment| {
-        if matches!(fragment.kind, FragmentKind::GatherRoot { .. }) {
-            1
-        } else {
-            0
-        }
+        projection: None,
+        filter_i64_eq: None,
     });
 
     FragmentSpecDag { fragments, edges }
@@ -192,41 +191,42 @@ pub fn split_scan_hash_gather_dag(
     query_id: QueryId,
     bound: &BoundScanPlan,
     assignments: &[ScanAssignment],
-    hash_partitions: u32,
+    partitions: u32,
+    key_columns: Vec<usize>,
+    pushdown: ScanPushDown,
 ) -> FragmentSpecDag {
-    let partitions = hash_partitions.max(1);
     let mut fragments = Vec::new();
     let mut edges = Vec::new();
-    let gather_id = FragmentId(0);
-    let shuffle_id = FragmentId(1);
-    let mut leaf_ids = Vec::new();
+    let shuffle_id = FragmentId(assignments.len() as u32);
+    let gather_id = FragmentId(assignments.len() as u32 + 1);
+    let hash = OutputPartitioning::HashPartition {
+        partitions,
+        hash_scheme_version: BUCKET_SCHEME_V1,
+        key_columns: key_columns.clone(),
+    };
 
-    for (next_leaf, assignment) in (2u32..).zip(assignments.iter()) {
-        let leaf_id = FragmentId(next_leaf);
-        leaf_ids.push(leaf_id);
+    for (index, assignment) in assignments.iter().enumerate() {
+        let fragment_id = FragmentId(index as u32);
         fragments.push(FragmentSpec {
-            fragment_id: leaf_id,
+            fragment_id,
             query_id,
             kind: FragmentKind::ScanLeaf {
                 snapshot: assignment.snapshot.clone(),
                 files: assignment.files.clone(),
                 bucket_scheme_version: assignment.bucket_scheme_version,
+                pushdown: pushdown.clone(),
             },
-            output: OutputPartitioning::HashPartition {
-                partitions,
-                hash_scheme_version: BUCKET_SCHEME_V1,
-            },
+            output: hash.clone(),
             inputs: Vec::new(),
             parallelism: 1,
             pinned_node: Some(assignment.node_id),
+            projection: pushdown.projection.clone(),
+            filter_i64_eq: pushdown.filter_i64_eq,
         });
         edges.push(ExchangeEdge {
-            from: leaf_id,
+            from: fragment_id,
             to: shuffle_id,
-            partitioning: OutputPartitioning::HashPartition {
-                partitions,
-                hash_scheme_version: BUCKET_SCHEME_V1,
-            },
+            partitioning: hash.clone(),
         });
     }
 
@@ -236,11 +236,14 @@ pub fn split_scan_hash_gather_dag(
         kind: FragmentKind::HashShuffle {
             partitions,
             hash_scheme_version: BUCKET_SCHEME_V1,
+            key_columns,
         },
         output: OutputPartitioning::Gather,
-        inputs: leaf_ids,
-        parallelism: partitions,
+        inputs: (0..assignments.len() as u32).map(FragmentId).collect(),
+        parallelism: partitions.max(1),
         pinned_node: None,
+        projection: None,
+        filter_i64_eq: None,
     });
     edges.push(ExchangeEdge {
         from: shuffle_id,
@@ -258,14 +261,9 @@ pub fn split_scan_hash_gather_dag(
         inputs: vec![shuffle_id],
         parallelism: 1,
         pinned_node: None,
+        projection: None,
+        filter_i64_eq: None,
     });
 
-    fragments.sort_by_key(|fragment| match fragment.kind {
-        FragmentKind::ScanLeaf { .. } => 0,
-        FragmentKind::HashShuffle { .. } => 1,
-        FragmentKind::GatherRoot { .. } => 2,
-    });
-
-    let _ = bound;
     FragmentSpecDag { fragments, edges }
 }
