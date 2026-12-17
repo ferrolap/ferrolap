@@ -108,9 +108,9 @@ pub struct FragmentSpecDag {
 impl FragmentSpecDag {
     /// Returns the gather root fragment, if present.
     pub fn gather_root(&self) -> Option<&FragmentSpec> {
-        self.fragments.iter().find(|fragment| {
-            matches!(fragment.kind, FragmentKind::GatherRoot { .. })
-        })
+        self.fragments
+            .iter()
+            .find(|fragment| matches!(fragment.kind, FragmentKind::GatherRoot { .. }))
     }
 
     /// Returns all scan-leaf fragments.

@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use ferrolap_catalog::{
-    BuildInfo, NodeAddrs, NodeInfo, NodeResources, NodeState, RoleSet,
-};
+use ferrolap_catalog::{BuildInfo, NodeAddrs, NodeInfo, NodeResources, NodeState, RoleSet};
 use ferrolap_common::{NodeId, QueryId, TableId, Version};
 use ferrolap_storage_api::{FileColumnStats, PlannedFile, Precision, PruningMetrics, ScanPlan};
 use ferrolap_types::BUCKET_SCHEME_V1;
@@ -21,16 +19,12 @@ use crate::distributed::compute::{ComputeExecRequest, ComputeExecutor};
 use crate::distributed::dispatcher::{
     CancelReason, FragmentDispatcher, InProcessDispatcher, InstanceAssignment,
 };
-use crate::distributed::exchange::{
-    ExchangeTransport, LocalChannelExchange, RecordBatchMessage,
-};
+use crate::distributed::exchange::{ExchangeTransport, LocalChannelExchange, RecordBatchMessage};
 use crate::distributed::fragment::{
     FragmentId, FragmentKind, InstanceId, OutputPartitioning, split_scan_gather_dag,
     split_scan_hash_gather_dag,
 };
-use crate::distributed::plan::{
-    TableSnapshotRef, bind_scan_plan, group_planned_files_by_bucket,
-};
+use crate::distributed::plan::{TableSnapshotRef, bind_scan_plan, group_planned_files_by_bucket};
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 
@@ -106,7 +100,11 @@ fn assign_is_deterministic_for_same_nodes_and_keys() {
     ];
     let units: Vec<_> = (0..16u32)
         .map(|bucket| {
-            ScanUnit::from_files(TableId(7), bucket, vec![planned(bucket, 10, &format!("b{bucket}"))])
+            ScanUnit::from_files(
+                TableId(7),
+                bucket,
+                vec![planned(bucket, 10, &format!("b{bucket}"))],
+            )
         })
         .collect();
     let a = assigner
@@ -129,7 +127,13 @@ fn single_node_owns_every_bucket_without_steal_candidates() {
         .map(|bucket| ScanUnit::from_files(TableId(1), bucket, vec![planned(bucket, 1, "x")]))
         .collect();
     let assignment = ConsistentHashScanAssigner
-        .assign(units, &nodes, AssignPolicy { steal_candidates: 3 })
+        .assign(
+            units,
+            &nodes,
+            AssignPolicy {
+                steal_candidates: 3,
+            },
+        )
         .unwrap();
     for unit in assignment.units {
         assert_eq!(unit.primary, NodeId(9));
@@ -174,7 +178,11 @@ fn only_ineligible_nodes_errors() {
     ];
     let err = ConsistentHashScanAssigner
         .assign(
-            vec![ScanUnit::from_files(TableId(1), 0, vec![planned(0, 1, "a")])],
+            vec![ScanUnit::from_files(
+                TableId(1),
+                0,
+                vec![planned(0, 1, "a")],
+            )],
             &nodes,
             AssignPolicy::default(),
         )
@@ -204,7 +212,11 @@ fn node_add_migrates_only_minimal_fraction() {
     after_nodes.push(node_info(4, NodeState::Active, true));
     let units: Vec<_> = (0..256u32)
         .map(|bucket| {
-            ScanUnit::from_files(TableId(11), bucket, vec![planned(bucket, 1, &format!("{bucket}"))])
+            ScanUnit::from_files(
+                TableId(11),
+                bucket,
+                vec![planned(bucket, 1, &format!("{bucket}"))],
+            )
         })
         .collect();
     let before = ConsistentHashScanAssigner
@@ -268,7 +280,13 @@ fn steal_candidates_follow_descending_weight() {
     ];
     let unit = ScanUnit::from_files(TableId(99), 7, vec![planned(7, 1, "s")]);
     let assignment = ConsistentHashScanAssigner
-        .assign(vec![unit.clone()], &nodes, AssignPolicy { steal_candidates: 3 })
+        .assign(
+            vec![unit.clone()],
+            &nodes,
+            AssignPolicy {
+                steal_candidates: 3,
+            },
+        )
         .unwrap();
     let chosen = &assignment.units[0];
     let weights: BTreeMap<_, _> = nodes
@@ -312,7 +330,10 @@ fn bind_scan_plan_groups_by_bucket_and_assigns() {
     assert!(!assignments.is_empty());
     let mut all_paths = BTreeSet::new();
     for assignment in &assignments {
-        assert_eq!(assignment.snapshot.snapshot_path, bound.snapshot.snapshot_path);
+        assert_eq!(
+            assignment.snapshot.snapshot_path,
+            bound.snapshot.snapshot_path
+        );
         for file in &assignment.files {
             assert!(all_paths.insert(file.path.clone()));
         }
@@ -337,7 +358,12 @@ fn split_scan_gather_dag_builds_leaves_and_root() {
         node_info(2, NodeState::Active, true),
     ];
     let assignments = bound
-        .assign_to_nodes(QueryId(7), &ConsistentHashScanAssigner, &nodes, AssignPolicy::default())
+        .assign_to_nodes(
+            QueryId(7),
+            &ConsistentHashScanAssigner,
+            &nodes,
+            AssignPolicy::default(),
+        )
         .unwrap();
     let dag = split_scan_gather_dag(QueryId(7), &bound, &assignments);
     assert_eq!(dag.scan_leaves().len(), assignments.len());
@@ -358,14 +384,18 @@ fn split_scan_hash_gather_dag_inserts_shuffle() {
     );
     let nodes = vec![node_info(1, NodeState::Active, true)];
     let assignments = bound
-        .assign_to_nodes(QueryId(8), &ConsistentHashScanAssigner, &nodes, AssignPolicy::default())
+        .assign_to_nodes(
+            QueryId(8),
+            &ConsistentHashScanAssigner,
+            &nodes,
+            AssignPolicy::default(),
+        )
         .unwrap();
     let dag = split_scan_hash_gather_dag(QueryId(8), &bound, &assignments, 4);
-    assert!(
-        dag.fragments
-            .iter()
-            .any(|fragment| matches!(fragment.kind, FragmentKind::HashShuffle { partitions: 4, .. }))
-    );
+    assert!(dag.fragments.iter().any(|fragment| matches!(
+        fragment.kind,
+        FragmentKind::HashShuffle { partitions: 4, .. }
+    )));
     assert!(dag.gather_root().is_some());
     assert!(!dag.scan_leaves().is_empty());
 }
@@ -398,7 +428,10 @@ async fn local_exchange_applies_backpressure_and_cancel() {
         other => panic!("unexpected {other:?}"),
     }
 
-    exchange.cancel_query(&[FragmentId(0), FragmentId(1)]).await.unwrap();
+    exchange
+        .cancel_query(&[FragmentId(0), FragmentId(1)])
+        .await
+        .unwrap();
     let err = handle.send_eos().await.unwrap_err();
     assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Cancelled);
 }
@@ -410,7 +443,10 @@ async fn in_process_multi_compute_shared_store_scan_and_gather() {
     for (bucket, name) in [(0u32, "seg-0"), (1u32, "seg-1"), (2u32, "seg-2")] {
         let path = Path::from(format!("t/{name}"));
         store
-            .put(&path, PutPayload::from(format!("payload-{bucket}").into_bytes()))
+            .put(
+                &path,
+                PutPayload::from(format!("payload-{bucket}").into_bytes()),
+            )
             .await
             .unwrap();
     }
@@ -442,7 +478,10 @@ async fn in_process_multi_compute_shared_store_scan_and_gather() {
     for node in &nodes {
         executors.insert(
             node.node_id,
-            Arc::new(ComputeExecutor::new(format!("n{}", node.node_id.0), Arc::clone(&store))),
+            Arc::new(ComputeExecutor::new(
+                format!("n{}", node.node_id.0),
+                Arc::clone(&store),
+            )),
         );
     }
     let exchange = Arc::new(LocalChannelExchange::new(8));
@@ -510,13 +549,21 @@ async fn fragment_failure_cancels_siblings() {
         node_info(2, NodeState::Active, true),
     ];
     let assignments = bound
-        .assign_to_nodes(QueryId(99), &ConsistentHashScanAssigner, &nodes, AssignPolicy::default())
+        .assign_to_nodes(
+            QueryId(99),
+            &ConsistentHashScanAssigner,
+            &nodes,
+            AssignPolicy::default(),
+        )
         .unwrap();
     let mut executors = HashMap::new();
     for node in &nodes {
         executors.insert(
             node.node_id,
-            Arc::new(ComputeExecutor::new(format!("n{}", node.node_id.0), Arc::clone(&store))),
+            Arc::new(ComputeExecutor::new(
+                format!("n{}", node.node_id.0),
+                Arc::clone(&store),
+            )),
         );
     }
     let exchange = Arc::new(LocalChannelExchange::new(4));
@@ -586,7 +633,6 @@ fn precision_unused_marker_keeps_scan_plan_stats_type_linked() {
     // against storage-api without warnings if defaults change.
     let _ = Precision::<u64>::Exact(0);
 }
-
 
 #[tokio::test]
 async fn compute_write_then_metadata_cas_commit_on_shared_store() {

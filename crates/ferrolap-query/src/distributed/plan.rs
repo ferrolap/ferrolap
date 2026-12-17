@@ -109,9 +109,7 @@ impl BoundScanPlan {
 }
 
 /// Groups planned files by `bucket_id`, preserving encounter order within a bucket.
-pub fn group_planned_files_by_bucket(
-    plan: &ScanPlan,
-) -> BTreeMap<BucketId, Vec<PlannedFile>> {
+pub fn group_planned_files_by_bucket(plan: &ScanPlan) -> BTreeMap<BucketId, Vec<PlannedFile>> {
     let mut out: BTreeMap<BucketId, Vec<PlannedFile>> = BTreeMap::new();
     for group in &plan.file_groups {
         for file in group {
@@ -140,20 +138,23 @@ fn materialize_scan_assignments(
 ) -> Vec<ScanAssignment> {
     let mut by_node: BTreeMap<NodeId, ScanAssignment> = BTreeMap::new();
     for unit_assign in &assignment.units {
-        let entry = by_node.entry(unit_assign.primary).or_insert_with(|| ScanAssignment {
-            query_id,
-            node_id: unit_assign.primary,
-            snapshot: snapshot.clone(),
-            bucket_scheme_version,
-            files: Vec::new(),
-            steal_candidates_by_bucket: BTreeMap::new(),
-        });
+        let entry = by_node
+            .entry(unit_assign.primary)
+            .or_insert_with(|| ScanAssignment {
+                query_id,
+                node_id: unit_assign.primary,
+                snapshot: snapshot.clone(),
+                bucket_scheme_version,
+                files: Vec::new(),
+                steal_candidates_by_bucket: BTreeMap::new(),
+            });
         for file in &unit_assign.unit.files {
             entry.files.push(ScanFileRef::from(file));
         }
-        entry
-            .steal_candidates_by_bucket
-            .insert(unit_assign.unit.key.bucket_id, unit_assign.steal_candidates.clone());
+        entry.steal_candidates_by_bucket.insert(
+            unit_assign.unit.key.bucket_id,
+            unit_assign.steal_candidates.clone(),
+        );
     }
     by_node.into_values().collect()
 }

@@ -60,10 +60,9 @@ impl QueryHandle {
         self.cancel.cancel();
         match self.join.await {
             Ok(result) => result,
-            Err(err) if err.is_cancelled() => Err(Error::new(
-                ErrorKind::Cancelled,
-                "query cancelled",
-            )),
+            Err(err) if err.is_cancelled() => {
+                Err(Error::new(ErrorKind::Cancelled, "query cancelled"))
+            }
             Err(err) => Err(Error::internal(format!("query join failed: {err}"))),
         }
     }
@@ -169,9 +168,7 @@ impl FragmentDispatcher for InProcessDispatcher {
                 // Prefer assignment files when present; fall back to fragment payload.
                 let assigned_files = assignments
                     .iter()
-                    .find(|item| {
-                        item.instance.fragment == leaf.fragment_id && item.node == node
-                    })
+                    .find(|item| item.instance.fragment == leaf.fragment_id && item.node == node)
                     .map(|item| item.files.clone())
                     .unwrap_or_else(|| files.clone());
 
@@ -206,9 +203,7 @@ impl FragmentDispatcher for InProcessDispatcher {
                         fragment: root.fragment_id,
                         index: 0,
                     };
-                    let _ = exchange
-                        .open_channel(from, to, index as u32, 8)
-                        .await?;
+                    let _ = exchange.open_channel(from, to, index as u32, 8).await?;
                 }
             }
 
@@ -226,9 +221,8 @@ impl FragmentDispatcher for InProcessDispatcher {
                     Err(join_err) => {
                         cancel_for_task.cancel();
                         if first_error.is_none() {
-                            first_error = Some(Error::internal(format!(
-                                "fragment task join: {join_err}"
-                            )));
+                            first_error =
+                                Some(Error::internal(format!("fragment task join: {join_err}")));
                         }
                     }
                 }
