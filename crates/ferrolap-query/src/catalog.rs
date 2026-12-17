@@ -34,6 +34,8 @@ use sqlparser::ast::{ObjectName, Query, Statement};
 
 use super::float_cmp;
 use super::information_schema;
+use super::pk_lookup::point_lookup_keys;
+use super::point_lookup_exec::PointLookupExec;
 use super::pushdown::ScanColumns;
 use super::scan_exec::StorageScanExec;
 use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error};
@@ -53,6 +55,8 @@ pub(super) async fn bind_tables(
     let mut tables = BTreeMap::new();
     let mut views = BTreeMap::new();
     let mut information_schema_tables = BTreeSet::new();
+    let mut external_tables: BTreeMap<(String, String, String), Arc<dyn TableProvider>> =
+        BTreeMap::new();
     let mut stack: Vec<(ObjectName, Vec<(String, String)>)> = references
         .into_iter()
         .map(|name| (name, Vec::new()))
@@ -74,6 +78,25 @@ pub(super) async fn bind_tables(
         }
         if db_name == information_schema::SCHEMA_NAME {
             information_schema_tables.insert(table_name);
+            continue;
+        }
+        if let Some((catalog_name, namespace)) = db_name.split_once(":::") {
+            let key = (
+                catalog_name.to_owned(),
+                namespace.to_owned(),
+                table_name.clone(),
+            );
+            if external_tables.contains_key(&key) {
+                continue;
+            }
+            let provider = crate::iceberg::load_filesystem_table(
+                source.catalog,
+                catalog_name,
+                namespace,
+                &table_name,
+            )
+            .await?;
+            external_tables.insert(key, provider);
             continue;
         }
         let db = source
@@ -158,6 +181,35 @@ pub(super) async fn bind_tables(
         }
     }
 
+    for ((catalog_name, namespace, table_name), provider) in external_tables {
+        let external_catalog = match session.catalog(&catalog_name) {
+            Some(existing) => existing,
+            None => {
+                let created = Arc::new(MemoryCatalogProvider::new());
+                session.register_catalog(&catalog_name, created.clone());
+                created
+            }
+        };
+        let schema = match external_catalog.schema(&namespace) {
+            Some(schema) => schema,
+            None => {
+                let schema = Arc::new(MemorySchemaProvider::new());
+                external_catalog
+                    .register_schema(&namespace, schema.clone())
+                    .map_err(query_error)?;
+                schema
+            }
+        };
+        if !schema.table_exist(&table_name) {
+            schema
+                .register_table(table_name.clone(), Arc::clone(&provider))
+                .map_err(query_error)?;
+        }
+        schemas.insert(
+            (format!("{catalog_name}.{namespace}"), table_name),
+            provider.schema(),
+        );
+    }
     register_views(session, &catalog, &mut schemas, views).await?;
     information_schema::register(
         &catalog,
@@ -171,16 +223,27 @@ pub(super) async fn bind_tables(
 
 fn resolve_names(name: ObjectName, database: Option<&str>) -> Result<(String, String)> {
     let reference = object_name_to_table_reference(name, false).map_err(query_error)?;
+    if let Some(catalog) = reference.catalog()
+        && catalog != "ferrolap"
+    {
+        let schema = reference.schema().ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "external table '{catalog}.{}' is missing a namespace",
+                    reference.table()
+                ),
+            )
+        })?;
+        return Ok((
+            format!("{catalog}:::{schema}"),
+            reference.table().to_owned(),
+        ));
+    }
     let db_name = reference
         .schema()
         .or(database)
         .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
-    if reference.catalog().is_some_and(|name| name != "ferrolap") {
-        return Err(Error::new(
-            ErrorKind::DatabaseNotFound,
-            format!("database '{db_name}' not found"),
-        ));
-    }
     Ok((db_name.to_owned(), reference.table().to_owned()))
 }
 
@@ -337,8 +400,26 @@ fn check_read_model(table: &TableMeta) -> Result<()> {
         {
             Ok(())
         }
+        Orientation::Row
+            if matches!(
+                table.keys_type,
+                KeysType::PrimaryKeys | KeysType::UniqueKeys
+            ) && !table.primary_key.is_empty() =>
+        {
+            Ok(())
+        }
+        Orientation::Column
+            if matches!(
+                table.keys_type,
+                KeysType::PrimaryKeys | KeysType::UniqueKeys
+            ) =>
+        {
+            Err(Error::unsupported(
+                "column orientation with primary key / unique key tables is not implemented",
+            ))
+        }
         _ => Err(Error::unsupported(
-            "phase 0 has not implemented primary key / unique key or orientation=row table queries; they take effect in phase 1",
+            "this table model is not implemented for queries",
         )),
     }
 }
@@ -367,6 +448,7 @@ pub fn table_schema(table: &TableMeta) -> SchemaRef {
 }
 
 struct SnapshotTable {
+    table: TableMeta,
     schema: SchemaRef,
     columns: Vec<ColumnId>,
     types: Vec<LogicalType>,
@@ -386,6 +468,7 @@ impl SnapshotTable {
         pin: Option<SnapshotPinGuard>,
     ) -> Self {
         Self {
+            table: table.clone(),
             schema: table_schema(table),
             columns: table.columns.iter().map(|column| column.id).collect(),
             types: table
@@ -493,6 +576,29 @@ impl TableProvider for SnapshotTable {
             Some(indices) => Arc::new(self.schema.project(indices)?),
             None => self.schema.clone(),
         };
+        let projection_indices = match projection {
+            Some(indices) => indices.clone(),
+            None => (0..self.schema.fields().len()).collect::<Vec<_>>(),
+        };
+        if let Some(keys) = point_lookup_keys(&self.table, &self.schema, filters)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+        {
+            if self.handle.point_lookup().is_none() {
+                return Err(DataFusionError::External(Box::new(Error::unsupported(
+                    "point lookup is required for primary-key equality / IN on this table",
+                ))));
+            }
+            // Point lookup consumes the PK predicates; residual filters are not allowed
+            // by point_lookup_keys, so LIMIT can apply after the lookup via DataFusion.
+            let _ = limit;
+            return Ok(Arc::new(PointLookupExec::try_new(
+                schema,
+                Arc::clone(&self.handle),
+                Arc::clone(&self.snapshot),
+                keys,
+                projection_indices,
+            )?));
+        }
         let columns = self.scan_columns();
         let predicates: Vec<_> = filters
             .iter()
@@ -513,7 +619,11 @@ impl TableProvider for SnapshotTable {
             .reader(self.snapshot.clone())
             .and_then(|reader| reader.plan(&request))
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        if let Some(scan) = &self.parquet_scan {
+        // S1-AB：parquet_scan 仅服务列存表；行存全表扫描走 TableReader，避免把
+        // RowSegment 计划误交给 build_parquet_exec。
+        if self.table.orientation == Orientation::Column
+            && let Some(scan) = &self.parquet_scan
+        {
             // 列存：DataFusion 直接读 Parquet，元数据走缓存读取工厂（§7、§9.4）。
             let predicate = self.physical_predicate(state, filters)?;
             let input = (scan.build)(

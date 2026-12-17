@@ -33,6 +33,7 @@ mod manifest_merge;
 mod mem;
 mod mem_commit;
 mod mem_lookup;
+mod multi_format;
 mod phase0;
 mod predicate;
 mod prune;
@@ -90,8 +91,11 @@ pub use manifest_merge::{
 };
 
 pub use mem::MemEngine;
-pub use mem_commit::{AfterHeadRead, CommitHooks, MemCommitter};
-pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write};
+pub use mem_commit::{
+    AfterHeadRead, CommitHooks, MemCommitter, extra_commit_hooks, with_extra_commit_hooks,
+};
+pub use multi_format::MultiFormat;
+pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write, ensure_table_write};
 pub use predicate::{
     AggPushdown, AggPushdownResult, BucketId, BucketSet, CmpOp, FileColumnStats, PlannedFile,
     Precision, PruningMetrics, PushdownKind, RuntimeFilterHandle, STORAGE_OBJECT_STORE_URL, Scalar,

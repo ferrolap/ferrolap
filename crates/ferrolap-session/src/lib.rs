@@ -43,9 +43,9 @@ use ferrolap_query::{
 use ferrolap_sql::{ParsedStatement, ShowTableStatus, parse_statements};
 use ferrolap_storage_api::{
     CheckedCommitter, CommitOp, CommitOutcome, DdlExecutor, DdlOutcome, DurableLocalFileSystem,
-    FileChanges, GcContext, MemCommitter, MemEngine, PendingCommit, StagedOrphanGcStats,
-    TableFormat, Version, collect_drop_gc, collect_table_gc, collect_unowned_prefix_gc,
-    decode_table_head,
+    FileChanges, GcContext, MemCommitter, MemEngine, MultiFormat, PendingCommit,
+    StagedOrphanGcStats, TableFormat, Version, collect_drop_gc, collect_table_gc,
+    collect_unowned_prefix_gc, decode_table_head,
 };
 
 pub use compaction::{CompactionStats, DataCompactionStart};
@@ -73,6 +73,7 @@ mod auth;
 mod background;
 mod cleanup;
 mod compaction;
+mod dml;
 mod insert;
 mod manifest_merge;
 
@@ -380,9 +381,15 @@ impl Engine {
         let commit_max_retries = config.storage.commit_max_retries;
         Self::open_with_storage(config, metadata, objects, move |_| {
             Ok(EngineStorage {
-                format: Arc::new(MemEngine::column(
-                    memory_objects.clone(),
-                    memory_metadata.clone(),
+                format: Arc::new(MultiFormat::new(
+                    Arc::new(MemEngine::column(
+                        memory_objects.clone(),
+                        memory_metadata.clone(),
+                    )),
+                    Arc::new(MemEngine::row_with_meta(
+                        memory_objects.clone(),
+                        memory_metadata.clone(),
+                    )),
                 )),
                 committer: Arc::new(
                     MemCommitter::new(memory_metadata, memory_objects)
@@ -1485,6 +1492,8 @@ impl Engine {
     async fn select_session_database(&self, state: &SessionState, name: &str) -> Result<()> {
         let name = if matches_schema_name(name) {
             INFORMATION_SCHEMA_NAME
+        } else if name.contains(":::") {
+            name
         } else {
             self.database(name).await?;
             name
@@ -1666,6 +1675,22 @@ impl EmbeddedSession<'_> {
                     }
                     ParsedStatement::Sql(ast)
                 }
+                Statement::Update(update) => {
+                    return self
+                        .engine
+                        .run_admitted(self, Admission::Values, |ctx| {
+                            Box::pin(self.update(update, ctx))
+                        })
+                        .await;
+                }
+                Statement::Delete(delete) => {
+                    return self
+                        .engine
+                        .run_admitted(self, Admission::Values, |ctx| {
+                            Box::pin(self.delete(delete, ctx))
+                        })
+                        .await;
+                }
                 Statement::Insert(insert) => {
                     let admission = if insert.source.as_ref().is_some_and(|query| {
                         let mut body = query.body.as_ref();
@@ -1756,12 +1781,66 @@ impl EmbeddedSession<'_> {
             ParsedStatement::ShowTableStatus(show) => {
                 list_show_table_status(engine, current.as_deref(), show).await
             }
+            ParsedStatement::ShowExternalCatalogs => {
+                let mut rows = engine.catalog.list_external_catalogs().await?;
+                rows.sort_by(|a, b| a.name.cmp(&b.name));
+                let names_list = rows.into_iter().map(|meta| meta.name).collect();
+                names("Catalog", names_list)
+            }
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
-                    let name = database_name(&name)?;
-                    engine.select_session_database(&self.state, name).await?;
+                    // USE database, or USE catalog.namespace for an external catalog.
+                    let selected = match name.0.as_slice() {
+                        [part] => {
+                            let name = part
+                                .as_ident()
+                                .ok_or_else(|| {
+                                    Error::invalid_argument("expected a single database name")
+                                })?
+                                .value
+                                .as_str();
+                            name.to_owned()
+                        }
+                        [catalog, namespace] => {
+                            let catalog = catalog
+                                .as_ident()
+                                .ok_or_else(|| {
+                                    Error::invalid_argument("expected an external catalog name")
+                                })?
+                                .value
+                                .clone();
+                            let namespace = namespace
+                                .as_ident()
+                                .ok_or_else(|| {
+                                    Error::invalid_argument("expected an external namespace name")
+                                })?
+                                .value
+                                .clone();
+                            if engine
+                                .catalog
+                                .get_external_catalog(&catalog)
+                                .await?
+                                .is_none()
+                            {
+                                return Err(Error::new(
+                                    ErrorKind::DatabaseNotFound,
+                                    format!("external catalog '{catalog}' not found"),
+                                ));
+                            }
+                            format!("{catalog}:::{namespace}")
+                        }
+                        _ => {
+                            return Err(Error::invalid_argument(
+                                "expected USE database or USE catalog.namespace",
+                            ));
+                        }
+                    };
+                    engine
+                        .select_session_database(&self.state, &selected)
+                        .await?;
                     Ok(command_complete())
                 }
+
                 Statement::ShowDatabases {
                     terse: false,
                     history: false,
@@ -1881,7 +1960,9 @@ impl EmbeddedSession<'_> {
                     ));
                 }
             },
-            ParsedStatement::Ddl(_) | ParsedStatement::ShowTableStatus(_) => {
+            ParsedStatement::Ddl(_)
+            | ParsedStatement::ShowTableStatus(_)
+            | ParsedStatement::ShowExternalCatalogs => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
                 ));
@@ -2463,7 +2544,11 @@ mod jdbc_metadata_coverage_tests;
 #[cfg(test)]
 mod jdbc_metadata_planning_tests;
 #[cfg(test)]
+mod m9_iceberg_tests;
+#[cfg(test)]
 mod mysql_function_tests;
+#[cfg(test)]
+mod s1b_pk_dml_tests;
 #[cfg(test)]
 mod s4_gc_phase_tests;
 #[cfg(test)]

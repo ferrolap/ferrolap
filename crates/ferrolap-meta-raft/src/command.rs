@@ -102,6 +102,8 @@ pub enum IdSequenceWire {
     Node,
     /// Snapshot pins.
     Pin,
+    /// External catalogs (M9).
+    ExternalCatalog,
 }
 
 impl From<IdSequence> for IdSequenceWire {
@@ -115,6 +117,7 @@ impl From<IdSequence> for IdSequenceWire {
             IdSequence::RlJob => Self::RlJob,
             IdSequence::Node => Self::Node,
             IdSequence::Pin => Self::Pin,
+            IdSequence::ExternalCatalog => Self::ExternalCatalog,
         }
     }
 }
@@ -130,6 +133,7 @@ impl From<IdSequenceWire> for IdSequence {
             IdSequenceWire::RlJob => Self::RlJob,
             IdSequenceWire::Node => Self::Node,
             IdSequenceWire::Pin => Self::Pin,
+            IdSequenceWire::ExternalCatalog => Self::ExternalCatalog,
         }
     }
 }

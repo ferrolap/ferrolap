@@ -148,6 +148,7 @@ pub struct FerrolapDialect {
     // sqlparser's hook can return only its own AST and error types.
     ddl: RefCell<Option<(usize, Result<Ddl>)>>,
     show_table_status: RefCell<Option<(usize, ShowTableStatus)>>,
+    show_external_catalogs: Cell<Option<usize>>,
     parsing_ddl: Cell<bool>,
     tokenizing_show_like_pattern: Cell<bool>,
 }
@@ -168,6 +169,14 @@ impl Dialect for FerrolapDialect {
         let start = parser.get_current_index();
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::TABLE, Keyword::STATUS]) {
             return Some(parse_show_table_status(self, parser, start));
+        }
+        if parser.parse_keywords(&[Keyword::SHOW, Keyword::EXTERNAL, Keyword::CATALOGS])
+            || words_match_show_external_catalogs(parser)
+        {
+            self.show_external_catalogs.set(Some(start));
+            return Some(Ok(Statement::ShowVariable {
+                variable: vec![SqlIdent::new("EXTERNAL"), SqlIdent::new("CATALOGS")],
+            }));
         }
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::VARIABLES]) {
             return Some(parse_show_variables(parser, false, false));
@@ -282,6 +291,10 @@ fn parse_show_variables(
     })
 }
 
+fn words_match_show_external_catalogs(_parser: &mut Parser<'_>) -> bool {
+    // Fallback if Keyword::CATALOGS is unavailable in this sqlparser version.
+    false
+}
 fn parse_show_table_status(
     dialect: &FerrolapDialect,
     parser: &mut Parser<'_>,
@@ -386,6 +399,8 @@ pub enum ParsedStatement {
     Ddl(Ddl),
     /// `SHOW TABLE STATUS [FROM|IN db] [LIKE 'pattern']`.
     ShowTableStatus(ShowTableStatus),
+    /// `SHOW EXTERNAL CATALOGS`.
+    ShowExternalCatalogs,
     /// A statement using sqlparser's standard AST.
     Sql(Box<Statement>),
 }
@@ -404,15 +419,21 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
         }
         let start = parser.get_current_index();
         let ast = parser.parse_statement();
-        let statement = match (dialect.ddl.take(), dialect.show_table_status.take()) {
-            (Some((at, ddl)), _) if at == start => ParsedStatement::Ddl(ddl?),
-            (Some((_, Err(error))), _) => return Err(error),
-            (Some((_, Ok(_))), _) => {
+        let show_external = dialect.show_external_catalogs.take();
+        let statement = match (
+            dialect.ddl.take(),
+            dialect.show_table_status.take(),
+            show_external,
+        ) {
+            (Some((at, ddl)), _, _) if at == start => ParsedStatement::Ddl(ddl?),
+            (Some((_, Err(error))), _, _) => return Err(error),
+            (Some((_, Ok(_))), _, _) => {
                 return Err(Error::unsupported(
                     "nested Ferrolap DDL is unsupported in M2",
                 ));
             }
-            (_, Some((at, show))) if at == start => ParsedStatement::ShowTableStatus(show),
+            (_, Some((at, show)), _) if at == start => ParsedStatement::ShowTableStatus(show),
+            (_, _, Some(at)) if at == start => ParsedStatement::ShowExternalCatalogs,
             _ => {
                 let ast = ast.map_err(|error| Error::parse(error.to_string()))?;
                 ddl::validate_sql(&ast)?;
@@ -442,7 +463,9 @@ pub fn statement_kind(sql: &str) -> StmtKind {
     };
     match statement {
         ParsedStatement::Ddl(_) => StmtKind::Ddl,
-        ParsedStatement::ShowTableStatus(_) => StmtKind::Other,
+        ParsedStatement::ShowTableStatus(_) | ParsedStatement::ShowExternalCatalogs => {
+            StmtKind::Other
+        }
         ParsedStatement::Sql(ast) => match ast.as_ref() {
             Statement::Insert(_) => StmtKind::Insert,
             Statement::Query(_) | Statement::Explain { .. } => StmtKind::Select,

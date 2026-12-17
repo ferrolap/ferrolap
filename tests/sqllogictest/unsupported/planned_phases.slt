@@ -7,10 +7,10 @@ USE UnsupportedDb
 statement ok
 CREATE TABLE T (id INT)
 
-statement error ^unsupported: UPDATE is unsupported in M2 \(phase 1–2\)$
+statement error ^unsupported: UPDATE is unsupported in M2 \(UPDATE requires a WHERE primary-key predicate\)$
 UPDATE T SET id = 2
 
-statement error ^unsupported: DELETE is unsupported in M2 \(phase 1 for primary-key DELETE\)$
+statement error ^unsupported: DELETE is unsupported in M2 \(DELETE requires a WHERE primary-key predicate\)$
 DELETE FROM T
 
 statement error ^unsupported: INSERT OVERWRITE is unsupported in M2 \(late phase 1\)$
@@ -55,7 +55,7 @@ CREATE MATERIALIZED VIEW Summary AS SELECT id FROM T
 statement error ^unsupported: CREATE DYNAMIC TABLE is unsupported in M2 \(phase 4\)$
 CREATE DYNAMIC TABLE Live AS SELECT id FROM T
 
-statement error ^unsupported: CREATE EXTERNAL CATALOG is unsupported in M2 \(optional M9 \(phase 0\) for read-only external catalogs\)$
+statement error ^invalid argument: CREATE EXTERNAL CATALOG requires PROPERTIES \(\.\.\.\)$
 CREATE EXTERNAL CATALOG ExternalSource
 
 statement error ^unsupported: TRUNCATE PARTITION is unsupported in M2 \(phase 1\)$

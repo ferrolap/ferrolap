@@ -238,6 +238,7 @@ fn seq_key(seq: IdSequence) -> &'static str {
         IdSequence::RlJob => "id/rl_job",
         IdSequence::Node => "id/node",
         IdSequence::Pin => "id/pin",
+        IdSequence::ExternalCatalog => "id/ecat",
     }
 }
 

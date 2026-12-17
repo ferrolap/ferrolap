@@ -14,6 +14,7 @@
 
 #![deny(missing_docs)]
 
+mod commit;
 mod crc32;
 mod handle;
 mod keys;
@@ -40,6 +41,7 @@ use crate::handle::RowHandle;
 use crate::objects::put_create;
 use crate::writer::InsertUniqueHooks;
 
+pub use commit::RowInsertUniqueCommitter;
 pub use keys::FIELD_ID_META_KEY;
 pub use pk_index::{
     FLAG_LIVE, FLAG_TOMBSTONE, PkIndex, PkIndexEntry, decode_pk_index, encode_pk_index,

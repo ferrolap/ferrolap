@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use ferrolap_catalog::{
-    AddColumnDefinition, BucketScheme, ColumnMeta, ColumnPosition, Ddl, KeysType, Orientation,
-    TableDefinition, TableName, ViewDefinition,
+    AddColumnDefinition, BucketScheme, ColumnMeta, ColumnPosition, Ddl,
+    EXTERNAL_CATALOG_PROPERTY_KEYS, ExternalCatalogKind, KeysType, Orientation, TableDefinition,
+    TableName, ViewDefinition,
 };
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
@@ -66,16 +68,27 @@ pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
         type Break = Error;
 
         fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Error> {
-            let (_, feature, stage) = match statement {
-                Statement::Update(_) => UPDATE,
-                Statement::Delete(_) => DELETE,
-                Statement::Insert(insert) if insert.overwrite => INSERT_OVERWRITE,
+            match statement {
+                Statement::Update(update) => {
+                    if let Err(error) = validate_simple_update(update) {
+                        return ControlFlow::Break(error);
+                    }
+                    ControlFlow::Continue(())
+                }
+                Statement::Delete(delete) => {
+                    if let Err(error) = validate_simple_delete(delete) {
+                        return ControlFlow::Break(error);
+                    }
+                    ControlFlow::Continue(())
+                }
+                Statement::Insert(insert) if insert.overwrite => {
+                    ControlFlow::Break(unsupported(INSERT_OVERWRITE.1, INSERT_OVERWRITE.2))
+                }
                 Statement::Directory {
                     overwrite: true, ..
-                } => INSERT_OVERWRITE,
-                _ => return ControlFlow::Continue(()),
-            };
-            ControlFlow::Break(unsupported(feature, stage))
+                } => ControlFlow::Break(unsupported(INSERT_OVERWRITE.1, INSERT_OVERWRITE.2)),
+                _ => ControlFlow::Continue(()),
+            }
         }
     }
 
@@ -83,6 +96,110 @@ pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
     match statement.visit(&mut DmlValidator) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
+    }
+}
+
+fn validate_simple_update(update: &sqlparser::ast::Update) -> Result<()> {
+    if update.returning.is_some() {
+        return Err(unsupported(UPDATE.1, UPDATE.2));
+    }
+    if update.from.is_some() || !update.table.joins.is_empty() {
+        return Err(unsupported(
+            UPDATE.1,
+            "no JOIN in UPDATE; phase 1 is primary-key equality only",
+        ));
+    }
+    if update.selection.is_none() {
+        return Err(unsupported(
+            UPDATE.1,
+            "UPDATE requires a WHERE primary-key predicate",
+        ));
+    }
+    if update.limit.is_some() || !update.order_by.is_empty() {
+        return Err(unsupported(
+            UPDATE.1,
+            "no LIMIT in UPDATE; phase 1 is primary-key equality only",
+        ));
+    }
+    if selection_has_subquery(update.selection.as_ref()) {
+        return Err(unsupported(
+            UPDATE.1,
+            "no subquery in UPDATE; phase 1 is primary-key equality only",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_simple_delete(delete: &sqlparser::ast::Delete) -> Result<()> {
+    if delete.returning.is_some() {
+        return Err(unsupported(DELETE.1, DELETE.2));
+    }
+    if delete
+        .using
+        .as_ref()
+        .is_some_and(|tables| !tables.is_empty())
+        || !delete.tables.is_empty()
+    {
+        return Err(unsupported(
+            DELETE.1,
+            "no JOIN in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    if delete_from_has_join(delete) {
+        return Err(unsupported(
+            DELETE.1,
+            "no JOIN in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    if delete.selection.is_none() {
+        return Err(unsupported(
+            DELETE.1,
+            "DELETE requires a WHERE primary-key predicate",
+        ));
+    }
+    if delete.limit.is_some() || !delete.order_by.is_empty() {
+        return Err(unsupported(
+            DELETE.1,
+            "no LIMIT in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    if selection_has_subquery(delete.selection.as_ref()) {
+        return Err(unsupported(
+            DELETE.1,
+            "no subquery in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    Ok(())
+}
+
+fn delete_from_has_join(delete: &sqlparser::ast::Delete) -> bool {
+    use sqlparser::ast::FromTable;
+    let tables = match &delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    tables.len() != 1 || !tables[0].joins.is_empty()
+}
+
+fn selection_has_subquery(selection: Option<&sqlparser::ast::Expr>) -> bool {
+    use sqlparser::ast::{Expr, Visit as _};
+    struct SubqueryFinder;
+    impl Visitor for SubqueryFinder {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &sqlparser::ast::Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    match selection {
+        Some(expr) => matches!(expr.visit(&mut SubqueryFinder), ControlFlow::Break(())),
+        None => false,
     }
 }
 
@@ -108,13 +225,6 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
             "CREATE DYNAMIC TABLE",
             "phase 4",
         ),
-        (
-            &["CREATE", "EXTERNAL", "CATALOG"][..],
-            "CREATE EXTERNAL CATALOG",
-            "optional M9 (phase 0) for read-only external catalogs",
-        ),
-        UPDATE,
-        DELETE,
         INSERT_OVERWRITE,
     ] {
         if words_match(parser, words) {
@@ -128,6 +238,10 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
         Some(create_view(parser))
     } else if consume_words(parser, &["CREATE", "TABLE"]) {
         Some(create_table(parser))
+    } else if consume_words(parser, &["CREATE", "EXTERNAL", "CATALOG"]) {
+        Some(create_external_catalog(parser))
+    } else if consume_words(parser, &["DROP", "EXTERNAL", "CATALOG"]) {
+        Some(drop_external_catalog(parser))
     } else if consume_words(parser, &["CREATE", "DATABASE"]) {
         Some(create_database(parser))
     } else if consume_words(parser, &["DROP", "DATABASE"]) {
@@ -842,6 +956,118 @@ fn validate_keys(
     Ok(key)
 }
 
+fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
+    let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+    let name = parser.parse_object_name(false)?;
+    let name = database_name(&name)?;
+    if !consume_words(parser, &["PROPERTIES"]) {
+        return Err(invalid("CREATE EXTERNAL CATALOG requires PROPERTIES (...)").into());
+    }
+    let properties = parse_external_catalog_properties(parser)?;
+    let type_value = properties
+        .get("type")
+        .ok_or_else(|| invalid("CREATE EXTERNAL CATALOG PROPERTIES requires type"))?;
+    let kind = ExternalCatalogKind::from_type_property(type_value).ok_or_else(|| {
+        invalid(format!(
+            "unsupported external catalog type '{type_value}'; expected iceberg_filesystem or iceberg_rest"
+        ))
+    })?;
+    match kind {
+        ExternalCatalogKind::IcebergFilesystem => {
+            if !properties.contains_key("warehouse") {
+                return Err(invalid(
+                    "iceberg_filesystem external catalog requires warehouse property",
+                )
+                .into());
+            }
+        }
+        ExternalCatalogKind::IcebergRest => {
+            if !properties.contains_key("uri") {
+                return Err(invalid("iceberg_rest external catalog requires uri property").into());
+            }
+        }
+    }
+    let ddl = Ddl::CreateExternalCatalog {
+        name,
+        if_not_exists,
+        kind,
+        properties,
+    };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
+}
+
+fn drop_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
+    let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let name = parser.parse_object_name(false)?;
+    let ddl = Ddl::DropExternalCatalog {
+        name: database_name(&name)?,
+        if_exists,
+    };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
+}
+
+fn parse_external_catalog_properties(
+    parser: &mut Parser<'_>,
+) -> std::result::Result<BTreeMap<String, String>, DdlError> {
+    parser.expect_token(&Token::LParen)?;
+    let mut properties = BTreeMap::new();
+    if parser.consume_token(&Token::RParen) {
+        return Ok(properties);
+    }
+    loop {
+        let key = parse_property_string(parser)?;
+        if !EXTERNAL_CATALOG_PROPERTY_KEYS
+            .iter()
+            .any(|allowed| *allowed == key)
+        {
+            return Err(invalid(format!("unsupported external catalog property '{key}'")).into());
+        }
+        parser.expect_token(&Token::Eq)?;
+        let value = parse_property_string(parser)?;
+        if properties.insert(key.clone(), value).is_some() {
+            return Err(invalid(format!("duplicate external catalog property '{key}'")).into());
+        }
+        if parser.consume_token(&Token::RParen) {
+            break;
+        }
+        parser.expect_token(&Token::Comma)?;
+    }
+    Ok(properties)
+}
+
+fn parse_property_string(parser: &mut Parser<'_>) -> std::result::Result<String, DdlError> {
+    match &parser.peek_token_ref().token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
+            let value = value.clone();
+            parser.next_token();
+            Ok(value)
+        }
+        Token::Word(word) if word.quote_style.is_some() => {
+            let value = word.value.clone();
+            parser.next_token();
+            Ok(value)
+        }
+        _ => Err(parser
+            .expected::<()>("string property", parser.peek_token())
+            .unwrap_err()
+            .into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ferrolap_catalog::PartitionScheme;
@@ -1230,9 +1456,10 @@ mod tests {
                 "CREATE DYNAMIC TABLE",
                 "phase 4",
             ),
-            ("CREATE EXTERNAL CATALOG c", "CREATE EXTERNAL CATALOG", "M9"),
-            ("UPDATE t SET a = 1", "UPDATE", "phase 1–2"),
-            ("DELETE FROM t", "DELETE", "phase 1"),
+            ("UPDATE t SET a = 1", "UPDATE", "WHERE primary-key"),
+            ("DELETE FROM t", "DELETE", "WHERE primary-key"),
+            ("UPDATE t SET a = 1 FROM u", "UPDATE", "no JOIN"),
+            ("DELETE FROM t WHERE id = 1 LIMIT 1", "DELETE", "no LIMIT"),
             ("INSERT OVERWRITE t SELECT 1", "INSERT OVERWRITE", "phase 1"),
             (
                 "CREATE TABLE t (a INT) ORDER BY(a)",
@@ -1343,6 +1570,23 @@ mod tests {
     }
 
     #[test]
+    fn simple_primary_key_update_and_delete_parse() {
+        for sql in [
+            "UPDATE t SET a = 1 WHERE id = 1",
+            "UPDATE db.t SET a = 1, b = 2 WHERE id = 1",
+            "DELETE FROM t WHERE id = 1",
+            "DELETE FROM db.t WHERE id IN (1, 2, 3)",
+        ] {
+            let statements = parse_statements(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(statements.len(), 1, "{sql}");
+            match statements[0] {
+                ParsedStatement::Sql(_) => {}
+                _ => panic!("{sql}: expected Sql statement"),
+            }
+        }
+    }
+
+    #[test]
     fn nested_queries_allow_supported_statements() {
         for sql in [
             "(SELECT 1)",
@@ -1366,6 +1610,28 @@ mod tests {
                     .as_slice(),
                 [ParsedStatement::Sql(_)]
             ));
+        }
+    }
+    #[test]
+    fn parses_create_external_catalog_properties() {
+        let statements = parse_statements(
+            "CREATE EXTERNAL CATALOG IF NOT EXISTS ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='/tmp/wh')",
+        )
+        .unwrap();
+        match &statements[0] {
+            ParsedStatement::Ddl(Ddl::CreateExternalCatalog {
+                name,
+                if_not_exists: true,
+                kind: ExternalCatalogKind::IcebergFilesystem,
+                properties,
+            }) => {
+                assert_eq!(name, "ice");
+                assert_eq!(
+                    properties.get("warehouse").map(String::as_str),
+                    Some("/tmp/wh")
+                );
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 }

@@ -10,6 +10,61 @@ pub const PHASE0_PK_UNIQUE_WRITE: &str = "phase 0 has not implemented primary ke
 /// A non-empty `primary_key`, a non-duplicate key model, `orientation=row`, or
 /// `orientation=hybrid` returns `ErrorKind::Unsupported`. The function does not
 /// return a unique-key conflict and it does not report success.
+/// Accepts Duplicate+column (phase 0) and PRIMARY/UNIQUE KEY + row (S1-B).
+///
+/// Unsupported combinations such as column+primary key or hybrid still return
+/// `ErrorKind::Unsupported` and never a unique-key conflict.
+pub fn ensure_table_write(table: &TableMeta) -> Result<()> {
+    if table.keys_type == KeysType::DupKeys
+        && table.primary_key.is_empty()
+        && table.orientation == Orientation::Column
+    {
+        return Ok(());
+    }
+    if table.orientation == Orientation::Hybrid {
+        return Err(Error::unsupported(
+            "orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly",
+        ));
+    }
+    if table.orientation == Orientation::Row
+        && matches!(
+            table.keys_type,
+            KeysType::PrimaryKeys | KeysType::UniqueKeys
+        )
+        && !table.primary_key.is_empty()
+    {
+        return Ok(());
+    }
+    if table.orientation == Orientation::Column
+        && matches!(
+            table.keys_type,
+            KeysType::PrimaryKeys | KeysType::UniqueKeys
+        )
+    {
+        return Err(Error::unsupported(
+            "column orientation with primary key / unique key table writes is not implemented",
+        ));
+    }
+    if !table.primary_key.is_empty()
+        || matches!(
+            table.keys_type,
+            KeysType::PrimaryKeys | KeysType::UniqueKeys
+        )
+        || table.orientation == Orientation::Row
+    {
+        return Err(Error::unsupported(PHASE0_PK_UNIQUE_WRITE));
+    }
+    Err(Error::unsupported(
+        "this table model is not implemented for writes",
+    ))
+}
+
+/// Phase 0 accepts a write only for a Duplicate table with no primary key and
+/// `orientation=column`.
+///
+/// A non-empty `primary_key`, a non-duplicate key model, `orientation=row`, or
+/// `orientation=hybrid` returns `ErrorKind::Unsupported`. The function does not
+/// return a unique-key conflict and it does not report success.
 pub fn ensure_phase0_write(table: &TableMeta) -> Result<()> {
     if table.keys_type == KeysType::DupKeys
         && table.primary_key.is_empty()

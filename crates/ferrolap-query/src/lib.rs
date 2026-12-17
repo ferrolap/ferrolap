@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 mod catalog;
+pub mod iceberg;
 mod information_schema;
 mod nlj_spill;
 pub use catalog::table_schema;
@@ -15,6 +16,8 @@ mod float_cmp;
 mod identifiers;
 mod insert;
 mod metadata_cache;
+mod pk_lookup;
+mod point_lookup_exec;
 mod pushdown;
 mod scan_exec;
 mod variables;
@@ -344,6 +347,15 @@ impl DataFusionExecutor {
         ))
         .await?;
         Ok(())
+    }
+
+    /// Checks `FILES()` arguments of an `INSERT` source against
+    /// `storage.files_allowed_dirs` without binding or reading the source.
+    pub fn check_insert_files(&self, insert: &sqlparser::ast::Insert) -> Result<()> {
+        match insert.source.as_deref() {
+            Some(query) => files::check_files(query, &self.files_allowed_dirs),
+            None => Ok(()),
+        }
     }
 
     async fn bind_query(

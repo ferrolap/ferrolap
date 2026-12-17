@@ -19,6 +19,7 @@ ferrolap-protocol-mysql = { workspace = true }
 ferrolap-session = { workspace = true }
 ferrolap-storage-api = { workspace = true }
 ferrolap-storage-columnar = { workspace = true }
+ferrolap-storage-row = { workspace = true }
 object_store = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 

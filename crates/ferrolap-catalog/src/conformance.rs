@@ -382,6 +382,7 @@ pub async fn next_id_is_monotonic_and_unique<S: MetaStore>(store: &S) {
         IdSequence::RlJob,
         IdSequence::Node,
         IdSequence::Pin,
+        IdSequence::ExternalCatalog,
     ];
     for seq in sequences {
         assert_eq!(
