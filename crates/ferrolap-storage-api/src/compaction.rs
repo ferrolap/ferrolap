@@ -160,6 +160,46 @@ pub fn columnar_data_files(resolved: &ResolvedSnapshot) -> Vec<CompactionCandida
         .collect()
 }
 
+/// 活跃 RowSegment 数达到该阈值时触发行存 Compaction（模块内常量，不新增配置键）。
+pub const ROW_COMPACTION_MIN_SEGMENTS: usize = 2;
+/// 活跃 PkIndex 文件数达到该阈值时触发行存 Compaction（覆盖墓碑增量段）。
+pub const ROW_COMPACTION_MIN_PK_INDEXES: usize = 2;
+
+/// 收集 Snapshot 中全部 \`RowSegment\` 文件（按 Manifest 顺序）。
+pub fn row_segment_files(resolved: &ResolvedSnapshot) -> Vec<DataFileEntry> {
+    resolved
+        .manifests
+        .iter()
+        .filter(|manifest| manifest.kind == ManifestKind::RowSegment)
+        .flat_map(|manifest| manifest.files.iter().cloned())
+        .collect()
+}
+
+/// 收集 Snapshot 中全部 \`PkIndex\` 文件（按 Manifest 顺序）。
+pub fn pk_index_files(resolved: &ResolvedSnapshot) -> Vec<DataFileEntry> {
+    resolved
+        .manifests
+        .iter()
+        .filter(|manifest| manifest.kind == ManifestKind::PkIndex)
+        .flat_map(|manifest| manifest.files.iter().cloned())
+        .collect()
+}
+
+/// 行存 Compaction 输入选择：段数或 PkIndex 数达到阈值时返回全部 RowSegment + PkIndex。
+///
+/// 手工 \`_compact\` / \`ADMIN COMPACT TABLE\` 与后台维护共用此选择；未达阈值返回 \`None\`。
+pub fn select_row_compaction_files(resolved: &ResolvedSnapshot) -> Option<Vec<DataFileEntry>> {
+    let segments = row_segment_files(resolved);
+    let indexes = pk_index_files(resolved);
+    if segments.len() < ROW_COMPACTION_MIN_SEGMENTS && indexes.len() < ROW_COMPACTION_MIN_PK_INDEXES
+    {
+        return None;
+    }
+    let mut files = segments;
+    files.extend(indexes);
+    Some(files)
+}
+
 /// 一份 Compaction 提交要替换的旧 Manifest 与需要保留的文件条目。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactionReplacePlan {

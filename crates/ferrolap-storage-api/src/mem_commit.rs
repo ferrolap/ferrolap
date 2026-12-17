@@ -576,6 +576,29 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                     head.data_epoch,
                 ),
                 CommitOp::Replace { remove, add } => {
+                    // 行存 Replace（含 RowCompaction）：强制 head.version == base_version。
+                    // 否则旧版 PkIndex 追加在清单末尾会覆盖并发 UPSERT/DELETE（丢失更新 / 行复活）。
+                    // 列存 ColumnSegment Replace / ManifestMerge 不受影响。
+                    // 注意：必须立即返回 Conflict，不得在 CAS 循环中用同一 pending 重试。
+                    let remove_paths: HashSet<&str> =
+                        remove.iter().map(|path| path.as_str()).collect();
+                    let touches_row = add.iter().any(|reference| {
+                        matches!(
+                            reference.kind,
+                            ManifestKind::RowSegment | ManifestKind::PkIndex
+                        )
+                    }) || manifests.iter().any(|reference| {
+                        remove_paths.contains(reference.path.as_str())
+                            && matches!(
+                                reference.kind,
+                                ManifestKind::RowSegment | ManifestKind::PkIndex
+                            )
+                    });
+                    if touches_row && pending.base_version != head.version {
+                        return Err(Error::conflict(
+                            "row Replace requires exact head.version == pending.base_version",
+                        ));
+                    }
                     let paths: HashSet<_> = remove.iter().collect();
                     let old_len = manifests.len();
                     manifests.retain(|reference| !paths.contains(&reference.path));

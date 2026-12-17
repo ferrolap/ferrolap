@@ -54,7 +54,9 @@ pub use commit::{
 };
 pub use compaction::{
     CompactionCandidate, CompactionGroup, CompactionParams, CompactionReplacePlan,
-    columnar_data_files, plan_compaction_replace, select_compaction_group, size_tier,
+    ROW_COMPACTION_MIN_PK_INDEXES, ROW_COMPACTION_MIN_SEGMENTS, columnar_data_files,
+    pk_index_files, plan_compaction_replace, row_segment_files, select_compaction_group,
+    select_row_compaction_files, size_tier,
 };
 pub use create::{check_create_age, initial_head_extras, prefix_from_snapshot_path, snapshot_path};
 pub use ddl::{DdlExecutor, DdlOutcome};
