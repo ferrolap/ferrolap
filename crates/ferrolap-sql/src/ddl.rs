@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use ferrolap_catalog::{
     AddColumnDefinition, BucketScheme, ColumnMeta, ColumnPosition, Ddl,
     EXTERNAL_CATALOG_PROPERTY_KEYS, ExternalCatalogKind, KeysType, Orientation, TableDefinition,
-    TableName, ViewDefinition,
+    TableName, ViewDefinition, validate_external_catalog_properties,
 };
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
@@ -972,21 +972,8 @@ fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
             "unsupported external catalog type '{type_value}'; expected iceberg_filesystem or iceberg_rest"
         ))
     })?;
-    match kind {
-        ExternalCatalogKind::IcebergFilesystem => {
-            if !properties.contains_key("warehouse") {
-                return Err(invalid(
-                    "iceberg_filesystem external catalog requires warehouse property",
-                )
-                .into());
-            }
-        }
-        ExternalCatalogKind::IcebergRest => {
-            if !properties.contains_key("uri") {
-                return Err(invalid("iceberg_rest external catalog requires uri property").into());
-            }
-        }
-    }
+    // M9-2C §4.1: static checks at parse time so illegal catalogs never reach MetaStore.
+    validate_external_catalog_properties(kind, &properties)?;
     let ddl = Ddl::CreateExternalCatalog {
         name,
         if_not_exists,
@@ -1633,5 +1620,37 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_illegal_external_catalog_properties_at_parse() {
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='https://127.0.0.1/v1', 'warehouse'='/tmp/wh')",
+            &["http://"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://user:pass@127.0.0.1/v1', 'warehouse'='/tmp/wh')",
+            &["userinfo"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://127.0.0.1/v1')",
+            &["warehouse"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://127.0.0.1/v1', 'warehouse'='')",
+            &["warehouse"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://127.0.0.1/v1', 'warehouse'='s3://bkt/wh')",
+            &["storage.endpoint"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://127.0.0.1/v1', 'warehouse'='/tmp/wh', 'token'='a', 'credential'='b')",
+            &["token", "credential"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='s3://bkt/wh')",
+            &["storage.endpoint"],
+        );
     }
 }

@@ -848,6 +848,7 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
                 "external catalog name '{name}' conflicts with a built-in catalog"
             )));
         }
+        crate::validate_external_catalog_properties(kind, &properties)?;
         let id = ExternalCatalogId(self.allocate_id(IdSequence::ExternalCatalog).await?);
         let created_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)

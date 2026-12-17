@@ -595,28 +595,21 @@ async fn m9_1b_rest_catalog_without_warehouse_rejects_local_reads() {
     // Case 2: no inline metadata, only metadata-location.
     let addr_location = serve_rest_location_only(metadata_uri).await;
 
+    // M9-2C §4.1: missing / empty warehouse is rejected at CREATE time.
     for (name, addr, extra) in [
         ("icernw1", addr_inline, ""),
         ("icernw2", addr_location, ""),
         ("icernw3", addr_location, ", 'warehouse'=''"),
     ] {
-        session
+        let err = session
             .execute_sql(&format!(
                 "CREATE EXTERNAL CATALOG {name} PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1'{extra})"
             ))
-            .await
-            .unwrap();
-        let err = session
-            .execute_sql(&format!("SELECT id FROM {name}.ns.t ORDER BY id"))
             .await;
         let Err(err) = err else {
-            panic!("{name}: iceberg_rest without an explicit warehouse must reject local reads");
+            panic!("{name}: iceberg_rest without warehouse must fail CREATE EXTERNAL CATALOG");
         };
-        assert!(
-            err.to_string()
-                .contains("requires an explicit warehouse property"),
-            "{name}: {err}"
-        );
+        assert!(err.to_string().contains("warehouse"), "{name}: {err}");
     }
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -665,5 +658,115 @@ async fn m9_1b_rest_catalog_metadata_location_outside_warehouse_rejected_before_
         );
         assert!(!text.contains("JSON"), "{name}: {text}");
     }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m9_2c_rest_cache_hit_ttl_and_sql_drop() {
+    use ferrolap_query::iceberg::{global_cache, invalidate_catalog};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let catalog_name = "m92c_sess_cache";
+    invalidate_catalog(catalog_name);
+    global_cache().stats.reset();
+
+    let tmp = std::env::temp_dir().join(format!("m9-2c-sess-cache-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let warehouse = tmp.join("wh");
+    let table_root = warehouse.join("ns").join("t");
+    let data_file = table_root.join("data").join("part.parquet");
+    write_parquet(&data_file);
+    write_iceberg_table_json(&table_root, &data_file);
+    let meta_uri = format!(
+        "file://{}",
+        table_root
+            .join("metadata")
+            .join("v1.metadata.json")
+            .display()
+    );
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let body_for = Arc::new(move |path: &str| {
+        if path.contains("/tables/") {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            format!(r#"{{"metadata-location":"{meta_uri}"}}"#)
+        } else {
+            r#"{"identifiers":[{"namespace":["ns"],"name":"t"}]}"#.to_owned()
+        }
+    });
+    let addr = serve_rest(body_for).await;
+
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG {catalog_name} PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1', 'warehouse'='{}')",
+            warehouse.display()
+        ))
+        .await
+        .unwrap();
+
+    let ids1 = column_i64(
+        &session,
+        &format!("SELECT id FROM {catalog_name}.ns.t ORDER BY id"),
+        "id",
+    )
+    .await;
+    assert_eq!(ids1, vec![1, 2, 3]);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let ids2 = column_i64(
+        &session,
+        &format!("SELECT id FROM {catalog_name}.ns.t ORDER BY id"),
+        "id",
+    )
+    .await;
+    assert_eq!(ids2, vec![1, 2, 3]);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "second SELECT must hit table-location cache"
+    );
+
+    global_cache().test_expire_table_locations_for_catalog(catalog_name);
+    let ids3 = column_i64(
+        &session,
+        &format!("SELECT id FROM {catalog_name}.ns.t ORDER BY id"),
+        "id",
+    )
+    .await;
+    assert_eq!(ids3, vec![1, 2, 3]);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "TTL expiry must re-issue REST loadTable"
+    );
+
+    session
+        .execute_sql(&format!("DROP EXTERNAL CATALOG {catalog_name}"))
+        .await
+        .unwrap();
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG {catalog_name} PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1', 'warehouse'='{}')",
+            warehouse.display()
+        ))
+        .await
+        .unwrap();
+    let ids4 = column_i64(
+        &session,
+        &format!("SELECT id FROM {catalog_name}.ns.t ORDER BY id"),
+        "id",
+    )
+    .await;
+    assert_eq!(ids4, vec![1, 2, 3]);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "SQL DROP EXTERNAL CATALOG must clear cache so recreate reloads"
+    );
+
+    invalidate_catalog(catalog_name);
     let _ = fs::remove_dir_all(&tmp);
 }

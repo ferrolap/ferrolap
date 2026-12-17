@@ -37,17 +37,37 @@ pub enum RestTableMetadata {
 }
 
 /// Read-only Iceberg REST Catalog client (list namespaces / tables / load table).
-#[derive(Clone, Debug)]
 pub struct IcebergRestClient {
     http: Client<HttpConnector, Full<Bytes>>,
     base: String,
+    /// Bearer token; never printed via Debug.
+    token: Option<String>,
     timeout: Duration,
     max_body_bytes: usize,
+}
+
+impl std::fmt::Debug for IcebergRestClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcebergRestClient")
+            .field("base", &self.base)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("timeout", &self.timeout)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl IcebergRestClient {
     /// Create a client for an HTTP (non-TLS) REST Catalog base URI.
     pub fn new(base_uri: &str) -> Result<Self> {
+        Self::new_with_token(base_uri, None)
+    }
+
+    /// Create a client with an optional Bearer token (M9-2C §4.1).
+    ///
+    /// `token` must not contain CR/LF. The value is never written into error
+    /// messages or `Debug` output.
+    pub fn new_with_token(base_uri: &str, token: Option<&str>) -> Result<Self> {
         // Reject CR / LF before anything else so a crafted URI cannot inject
         // request lines or headers.
         if base_uri.contains('\r') || base_uri.contains('\n') {
@@ -55,12 +75,24 @@ impl IcebergRestClient {
                 "Iceberg REST Catalog URI must not contain CR or LF",
             ));
         }
+        ferrolap_catalog::validate_iceberg_rest_uri(base_uri)?;
+        let token = match token {
+            None => None,
+            Some(value) => {
+                if value.contains('\r') || value.contains('\n') {
+                    return Err(Error::invalid_argument(
+                        "Iceberg REST Catalog token must not contain CR or LF",
+                    ));
+                }
+                if value.trim().is_empty() {
+                    return Err(Error::invalid_argument(
+                        "Iceberg REST Catalog token must not be empty",
+                    ));
+                }
+                Some(value.to_owned())
+            }
+        };
         let base = base_uri.trim_end_matches('/').to_owned();
-        if !base.starts_with("http://") {
-            return Err(Error::invalid_argument(
-                "Iceberg REST Catalog URI must use http:// in M9-1A (HTTPS is out of scope)",
-            ));
-        }
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(5)));
@@ -68,9 +100,15 @@ impl IcebergRestClient {
         Ok(Self {
             http,
             base,
+            token,
             timeout: REST_REQUEST_TIMEOUT,
             max_body_bytes: REST_MAX_BODY_BYTES,
         })
+    }
+
+    /// Configured base URI without a trailing slash.
+    pub fn base_uri(&self) -> &str {
+        &self.base
     }
 
     /// Override the request deadline and the response body limit (tests).
@@ -186,10 +224,15 @@ impl IcebergRestClient {
         let uri: Uri = format!("{}{path}", self.base)
             .parse()
             .map_err(|error| Error::invalid_argument(format!("invalid REST URI: {error}")))?;
-        let request = Request::builder()
+        let mut builder = Request::builder()
             .method(Method::GET)
             .uri(uri)
-            .header(hyper::header::ACCEPT, "application/json")
+            .header(hyper::header::ACCEPT, "application/json");
+        if let Some(token) = self.token.as_deref() {
+            // Bearer value was validated to exclude CR/LF at construction.
+            builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = builder
             .body(Full::new(Bytes::new()))
             .map_err(|error| Error::internal(format!("build REST request: {error}")))?;
         let response =
@@ -463,5 +506,57 @@ mod tests {
         assert!(out.starts_with(&"a".repeat(REST_ERROR_BODY_LIMIT - 1)));
         assert!(out.contains("truncated"), "{out}");
         assert_eq!(truncate_error_body(b"short"), "short");
+    }
+
+    #[tokio::test]
+    async fn bearer_token_is_sent_and_redacted_in_debug() {
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_header = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = hyper_util::rt::TokioIo::new(stream);
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    io,
+                    hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let seen_header = Arc::clone(&seen_header);
+                            async move {
+                                let auth = req
+                                    .headers()
+                                    .get(hyper::header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                *seen_header.lock().unwrap() = auth;
+                                let body =
+                                    http_body_util::Full::new(Bytes::from(r#"{"namespaces":[]}"#));
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(body))
+                            }
+                        },
+                    ),
+                )
+                .await
+                .ok();
+        });
+        let secret = "super-secret-token-value";
+        let client =
+            IcebergRestClient::new_with_token(&format!("http://{addr}/v1"), Some(secret)).unwrap();
+        let debug = format!("{client:?}");
+        assert!(!debug.contains(secret), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
+        client.list_namespaces().await.unwrap();
+        let auth = seen.lock().unwrap().clone();
+        assert_eq!(auth.as_deref(), Some("Bearer super-secret-token-value"));
+    }
+
+    #[test]
+    fn rejects_token_with_cr_or_lf() {
+        let err = IcebergRestClient::new_with_token("http://127.0.0.1:9/v1", Some("bad\rtoken"))
+            .unwrap_err();
+        assert!(err.to_string().contains("CR or LF"), "{err}");
+        assert!(!err.to_string().contains("bad"), "{err}");
     }
 }
