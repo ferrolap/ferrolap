@@ -646,11 +646,8 @@ async fn m9_1b_rest_catalog_metadata_location_outside_warehouse_rejected_before_
 
 #[tokio::test]
 async fn m9_2c_rest_cache_hit_ttl_and_sql_drop() {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = CACHE_TEST_LOCK.lock().unwrap();
     use ferrolap_query::iceberg::{global_cache, invalidate_catalog};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let engine = Engine::open();
     let session = engine.open_embedded_session();
