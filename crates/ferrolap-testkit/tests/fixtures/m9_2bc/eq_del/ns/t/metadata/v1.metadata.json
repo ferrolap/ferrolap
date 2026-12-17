@@ -1,0 +1,17 @@
+{
+          "format-version": 2,
+          "location": "file:///opt/ferrolap/tmp/m92bc-fixtures-dump/eq_del/ns/t",
+          "current-schema-id": 0,
+          "schemas": [{"schema-id": 0, "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"},
+            {"id": 2, "name": "region", "required": true, "type": "string"},
+            {"id": 3, "name": "score", "required": false, "type": "double"}
+          ]}],
+          "default-spec-id": 0,
+          "partition-specs": [{
+            "spec-id": 0,
+            "fields": [{"source-id": 2, "field-id": 1000, "name": "region", "transform": "identity"}
+          ]}],
+          "current-snapshot-id": 10,
+          "snapshots": [{"snapshot-id": 10, "manifest-list": "file:///opt/ferrolap/tmp/m92bc-fixtures-dump/eq_del/ns/t/metadata/list.avro", "schema-id": 0}]
+        }
