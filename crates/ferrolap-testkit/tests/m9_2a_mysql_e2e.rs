@@ -96,12 +96,19 @@ async fn connect(addr: SocketAddr) -> Conn {
     Conn::new(opts(addr)).await.expect("mysql connect")
 }
 
-fn expect_server_error(err: MysqlError, errno: u16, sqlstate: &str) {
+fn expect_server_error(err: MysqlError, errno: u16, sqlstate: &str, msg_needles: &[&str]) {
     match err {
         MysqlError::Server(server) => {
             assert_eq!(server.code, errno, "{server:?}");
             assert_eq!(server.state, sqlstate, "{server:?}");
             assert_no_secrets(&server.message);
+            for needle in msg_needles {
+                assert!(
+                    server.message.contains(needle),
+                    "expected error message to contain {needle:?}, got: {}",
+                    server.message
+                );
+            }
         }
         other => panic!("expected server error {errno}/{sqlstate}, got {other:?}"),
     }
@@ -243,10 +250,18 @@ fn fixture_bytes(name: &str) -> Vec<u8> {
 }
 
 fn seed_s3_table(fake: &FakeS3, bucket: &str, table_prefix: &str, with_deleted: bool) {
+    let put = |key: &str, body: Vec<u8>| {
+        fake.put_object_in_bucket(bucket, key, body.clone());
+        let primary = fake.primary_bucket();
+        if bucket != primary {
+            // ObjectStore always talks to storage.bucket; mirror so sandbox bypass reads succeed.
+            fake.put_object_in_bucket(&primary, key, body);
+        }
+    };
     let live = fixture_bytes("live.parquet");
     let live_key = format!("{table_prefix}/data/live.parquet");
     let live_uri = format!("s3://{bucket}/{live_key}");
-    fake.put_object(&live_key, live.clone());
+    put(&live_key, live.clone());
 
     let mut entries: Vec<(i64, String, i64, i64)> =
         vec![(1, live_uri.clone(), live.len() as i64, 3)];
@@ -254,7 +269,7 @@ fn seed_s3_table(fake: &FakeS3, bucket: &str, table_prefix: &str, with_deleted: 
         let deleted = fixture_bytes("deleted.parquet");
         let deleted_key = format!("{table_prefix}/data/deleted.parquet");
         let deleted_uri = format!("s3://{bucket}/{deleted_key}");
-        fake.put_object(&deleted_key, deleted.clone());
+        put(&deleted_key, deleted.clone());
         entries.push((2, deleted_uri, deleted.len() as i64, 3));
     }
     let view: Vec<(i64, &str, i64, i64)> = entries
@@ -264,11 +279,11 @@ fn seed_s3_table(fake: &FakeS3, bucket: &str, table_prefix: &str, with_deleted: 
     let manifest = manifest_avro_uri(&view);
     let manifest_key = format!("{table_prefix}/metadata/snap-m0.avro");
     let manifest_uri = format!("s3://{bucket}/{manifest_key}");
-    fake.put_object(&manifest_key, manifest.clone());
+    put(&manifest_key, manifest.clone());
     let list = manifest_list_avro_uri(&manifest_uri, manifest.len(), 1, i64::from(with_deleted));
     let list_key = format!("{table_prefix}/metadata/snap-m0-list.avro");
     let list_uri = format!("s3://{bucket}/{list_key}");
-    fake.put_object(&list_key, list);
+    put(&list_key, list);
     let metadata = format!(
         r#"{{
           "format-version": 2,
@@ -283,14 +298,39 @@ fn seed_s3_table(fake: &FakeS3, bucket: &str, table_prefix: &str, with_deleted: 
           "snapshots": [{{"snapshot-id": 10, "manifest-list": "{list_uri}", "schema-id": 0}}]
         }}"#
     );
-    fake.put_object(
+    put(
         &format!("{table_prefix}/metadata/v1.metadata.json"),
         metadata.into_bytes(),
     );
 }
 
+fn parse_s3_uri_key(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("s3://")?;
+    let (bucket, key) = rest.split_once('/')?;
+    if bucket.is_empty() || key.is_empty() {
+        return None;
+    }
+    Some((bucket.to_owned(), key.to_owned()))
+}
+
+/// Place a readable object at the evil URI target (and mirror into the FakeS3 primary
+/// bucket when the URI names another bucket). ObjectStore is bound to storage.bucket,
+/// so the primary-bucket mirror is what a sandbox bypass would actually fetch.
+fn plant_readable_evil_target(fake: &FakeS3, evil_uri: &str, body: &[u8]) {
+    let Some((bucket, key)) = parse_s3_uri_key(evil_uri) else {
+        return;
+    };
+    fake.put_object_in_bucket(&bucket, &key, body.to_vec());
+    let primary = fake.primary_bucket();
+    if bucket != primary {
+        fake.put_object_in_bucket(&primary, &key, body.to_vec());
+    }
+}
+
 fn seed_s3_table_evil_file(fake: &FakeS3, bucket: &str, table_prefix: &str, evil_uri: &str) {
     let live = fixture_bytes("live.parquet");
+    // Readable object at the escape target: sandbox bypass must return rows, not 404.
+    plant_readable_evil_target(fake, evil_uri, &live);
     let decoy_key = format!("{table_prefix}/data/decoy.parquet");
     fake.put_object(&decoy_key, live.clone());
     let entries = [(1_i64, evil_uri, live.len() as i64, 3_i64)];
@@ -324,8 +364,10 @@ fn seed_s3_table_evil_file(fake: &FakeS3, bucket: &str, table_prefix: &str, evil
 
 #[derive(Clone, Default)]
 struct FakeS3State {
+    /// Primary bucket announced at startup (catalog storage.bucket).
     bucket: String,
-    objects: BTreeMap<String, Vec<u8>>,
+    /// Objects keyed by (bucket, object_key) so cross-bucket evil targets are readable.
+    objects: BTreeMap<(String, String), Vec<u8>>,
 }
 
 /// 进程内 path-style S3 替身（无签名校验），绑定 `127.0.0.1:0`。
@@ -368,12 +410,21 @@ impl FakeS3 {
         format!("http://{}", self.addr)
     }
 
+    fn primary_bucket(&self) -> String {
+        self.state.lock().unwrap().bucket.clone()
+    }
+
     fn put_object(&self, key: &str, body: impl Into<Vec<u8>>) {
+        let bucket = self.primary_bucket();
+        self.put_object_in_bucket(&bucket, key, body);
+    }
+
+    fn put_object_in_bucket(&self, bucket: &str, key: &str, body: impl Into<Vec<u8>>) {
         self.state
             .lock()
             .unwrap()
             .objects
-            .insert(key.to_owned(), body.into());
+            .insert((bucket.to_owned(), key.to_owned()), body.into());
     }
 }
 
@@ -463,20 +514,25 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 fn build_s3_response(state: &Mutex<FakeS3State>, req: &HttpReq) -> Vec<u8> {
     let guard = state.lock().unwrap();
-    let bucket = guard.bucket.clone();
-    let prefix = format!("/{bucket}/");
-    let key = if let Some(rest) = req.path.strip_prefix(&prefix) {
-        percent_decode(rest)
-    } else if req.path == format!("/{bucket}") {
-        String::new()
-    } else {
+    // Path-style: /{bucket} or /{bucket}/{key...}. Serve any bucket that has objects.
+    let path = req.path.as_str();
+    if path == "/" || path.is_empty() {
         return xml_error(404, "NoSuchBucket");
+    }
+    let rest = path.trim_start_matches('/');
+    let (bucket, key) = match rest.split_once('/') {
+        Some((bucket, key)) => (bucket.to_owned(), percent_decode(key)),
+        None => (rest.to_owned(), String::new()),
     };
-
-    if req.query.contains("list-type=2") {
-        return list_objects_v2(&guard, &req.query);
+    if bucket.is_empty() {
+        return xml_error(404, "NoSuchBucket");
     }
 
+    if req.query.contains("list-type=2") {
+        return list_objects_v2(&guard, &bucket, &req.query);
+    }
+
+    let obj_key = (bucket.clone(), key.clone());
     match req.method.as_str() {
         "PUT" => {
             drop(guard);
@@ -484,10 +540,10 @@ fn build_s3_response(state: &Mutex<FakeS3State>, req: &HttpReq) -> Vec<u8> {
                 .lock()
                 .unwrap()
                 .objects
-                .insert(key, req.body.clone());
+                .insert(obj_key, req.body.clone());
             http_response(200, "application/octet-stream", b"")
         }
-        "HEAD" => match guard.objects.get(&key) {
+        "HEAD" => match guard.objects.get(&obj_key) {
             Some(bytes) => format!(
                 "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"fake\"\r\nconnection: keep-alive\r\n\r\n",
                 bytes.len()
@@ -495,13 +551,13 @@ fn build_s3_response(state: &Mutex<FakeS3State>, req: &HttpReq) -> Vec<u8> {
             .into_bytes(),
             None => xml_error(404, "NoSuchKey"),
         },
-        "GET" => match guard.objects.get(&key) {
+        "GET" => match guard.objects.get(&obj_key) {
             Some(bytes) => http_response(200, "application/octet-stream", bytes),
             None => xml_error(404, "NoSuchKey"),
         },
         "DELETE" => {
             drop(guard);
-            state.lock().unwrap().objects.remove(&key);
+            state.lock().unwrap().objects.remove(&obj_key);
             "HTTP/1.1 204 No Content\r\nconnection: keep-alive\r\n\r\n"
                 .to_owned()
                 .into_bytes()
@@ -510,7 +566,7 @@ fn build_s3_response(state: &Mutex<FakeS3State>, req: &HttpReq) -> Vec<u8> {
     }
 }
 
-fn list_objects_v2(state: &FakeS3State, query: &str) -> Vec<u8> {
+fn list_objects_v2(state: &FakeS3State, bucket: &str, query: &str) -> Vec<u8> {
     let mut prefix = String::new();
     let mut delimiter = String::new();
     for part in query.split('&') {
@@ -523,7 +579,10 @@ fn list_objects_v2(state: &FakeS3State, query: &str) -> Vec<u8> {
     let mut contents = String::new();
     let mut common = String::new();
     let mut seen_common = BTreeSet::new();
-    for (key, body) in &state.objects {
+    for ((obj_bucket, key), body) in &state.objects {
+        if obj_bucket != bucket {
+            continue;
+        }
         if !key.starts_with(&prefix) {
             continue;
         }
@@ -545,8 +604,7 @@ fn list_objects_v2(state: &FakeS3State, query: &str) -> Vec<u8> {
         ));
     }
     let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>{}</Name><Prefix>{prefix}</Prefix><Delimiter>{delimiter}</Delimiter><IsTruncated>false</IsTruncated>{contents}{common}</ListBucketResult>"#,
-        state.bucket
+        r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>{bucket}</Name><Prefix>{prefix}</Prefix><Delimiter>{delimiter}</Delimiter><IsTruncated>false</IsTruncated>{contents}{common}</ListBucketResult>"#
     );
     http_response(200, "application/xml", xml.as_bytes())
 }
@@ -720,21 +778,25 @@ async fn m9_2a_mysql_wire_s3_lifecycle_select_insert_reject_restart_drop() {
         exec_err(&mut conn, "INSERT INTO ices3.ns.t SELECT 1, 'x'").await,
         1235,
         "42000",
+        &[],
     );
     expect_server_error(
         exec_err(&mut conn, "UPDATE ices3.ns.t SET name = 'z' WHERE id = 1").await,
         1210,
         "HY000",
+        &[],
     );
     expect_server_error(
         exec_err(&mut conn, "DELETE FROM ices3.ns.t WHERE id = 1").await,
         1210,
         "HY000",
+        &[],
     );
     expect_server_error(
         exec_err(&mut conn, "DROP TABLE ices3.ns.t").await,
         1210,
         "HY000",
+        &[],
     );
 
     conn.disconnect().await.ok();
@@ -772,6 +834,7 @@ async fn m9_2a_mysql_wire_s3_lifecycle_select_insert_reject_restart_drop() {
         exec_err(&mut conn, "SELECT id FROM ices3.ns.t").await,
         1049,
         "42000",
+        &[],
     );
 
     conn.disconnect().await.ok();
@@ -830,12 +893,12 @@ async fn m9_2a_mysql_wire_s3_sandbox_escape_and_rest_cross_prefix() {
         &format!("s3://{bucket}/wh-evil/ns/t/data/x.parquet"),
     );
 
-    let evil_meta_key = "wh2/ns/t/metadata/v1.metadata.json";
-    let evil_meta_uri = format!("s3://{bucket}/{evil_meta_key}");
-    fake.put_object(
-        evil_meta_key,
-        br#"{"format-version":2,"table-uuid":"u-x","location":"s3://b/wh2/ns/t","current-schema-id":0,"schemas":[{"schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"}]}],"current-snapshot-id":1,"snapshots":[]}"#.to_vec(),
-    );
+    // Complete readable tables at REST escape targets. Sandbox bypass must SELECT rows,
+    // not fail on empty snapshots / missing objects.
+    seed_s3_table(&fake, bucket, "wh2/ns/t", false);
+    let evil_meta_uri = format!("s3://{bucket}/wh2/ns/t/metadata/v1.metadata.json");
+    seed_s3_table(&fake, "other-bucket", "wh/ns/t", false);
+    let cross_meta_uri = "s3://other-bucket/wh/ns/t/metadata/v1.metadata.json".to_owned();
 
     let config_path = dir.config_path();
     let server = start_server(&config_path);
@@ -848,11 +911,20 @@ async fn m9_2a_mysql_wire_s3_sandbox_escape_and_rest_cross_prefix() {
     )
     .await;
 
-    for table in [
-        "xbucket", "dotdot", "pct", "pct2", "pctslash", "sibling", "sibevil",
-    ] {
+    // Assert sandbox rejection text (not merely errno): a missing-object 404 maps to
+    // the same 1210/HY000, so errno alone cannot prove the sandbox fired.
+    let escape_cases: &[(&str, &str)] = &[
+        ("xbucket", "outside the warehouse bucket"),
+        ("dotdot", "contains '..'"),
+        ("pct", "percent-encoded"),
+        ("pct2", "percent-encoded"),
+        ("pctslash", "percent-encoded"),
+        ("sibling", "escapes the warehouse prefix"),
+        ("sibevil", "escapes the warehouse prefix"),
+    ];
+    for &(table, needle) in escape_cases {
         let sql = format!("SELECT id FROM icescape.ns.{table}");
-        expect_server_error(exec_err(&mut conn, &sql).await, 1210, "HY000");
+        expect_server_error(exec_err(&mut conn, &sql).await, 1210, "HY000", &[needle]);
     }
 
     let meta_uri = evil_meta_uri.clone();
@@ -885,17 +957,18 @@ async fn m9_2a_mysql_wire_s3_sandbox_escape_and_rest_cross_prefix() {
     )
     .await;
 
-    // REST 包装为 TableNotFound（1146/42S02），消息仍含 sandbox 拒绝原因且不含凭据
+    // REST 包装为 TableNotFound（1146/42S02）；消息必须含 sandbox 拒绝特征（非单纯 404）
     expect_server_error(
         exec_err(&mut conn, "SELECT id FROM icerest.ns.t").await,
         1146,
         "42S02",
+        &["escapes the warehouse prefix"],
     );
 
+    let cross_meta = cross_meta_uri.clone();
     let (rest_addr2, stop_rest2) = serve_rest_mock(Arc::new(move |path: &str| {
         if path.contains("/namespaces/ns/tables/t") {
-            r#"{"metadata-location":"s3://other-bucket/wh/ns/t/metadata/v1.metadata.json"}"#
-                .to_owned()
+            format!(r#"{{"metadata-location":"{cross_meta}"}}"#)
         } else if path.contains("/namespaces") && !path.contains("/tables") {
             r#"{"namespaces":[["ns"]]}"#.to_owned()
         } else {
@@ -926,6 +999,7 @@ async fn m9_2a_mysql_wire_s3_sandbox_escape_and_rest_cross_prefix() {
         exec_err(&mut conn, "SELECT id FROM icecross.ns.t").await,
         1146,
         "42S02",
+        &["outside the warehouse bucket"],
     );
 
     let catalogs = query_rows(&mut conn, "SHOW EXTERNAL CATALOGS").await;
