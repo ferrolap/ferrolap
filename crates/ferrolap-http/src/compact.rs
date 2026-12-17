@@ -149,14 +149,12 @@ mod tests {
         wait_settled(&ops, 3).await;
         assert_eq!(in_flight(&ops), 0, "{}", ops.render());
 
-        let rejected = post(addr, "/api/d/pk/_compact");
-        assert_eq!(rejected["Status"], "Fail", "{rejected}");
-        assert!(rejected["TxnId"].is_null(), "{rejected}");
-        assert!(
-            rejected["Message"].as_str().unwrap().contains("phase 0"),
-            "{rejected}"
-        );
-        assert_eq!(count(&ops, "fail"), 1, "{}", ops.render());
+        // S1-D1：行存 PRIMARY KEY 表已接入 Compaction；空表无可合并文件时返回 OK。
+        let row_idle = post(addr, "/api/d/pk/_compact");
+        assert_eq!(row_idle["Status"], "OK", "{row_idle}");
+        assert!(row_idle["TxnId"].is_null(), "{row_idle}");
+        assert_eq!(row_idle["Message"], "no compaction needed", "{row_idle}");
+        assert_eq!(count(&ops, "fail"), 0, "{}", ops.render());
         assert_eq!(in_flight(&ops), 0);
     }
 
