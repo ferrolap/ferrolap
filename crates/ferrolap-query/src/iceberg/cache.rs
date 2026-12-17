@@ -3,6 +3,7 @@
 //! Fixed constants only — no new configuration keys.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,9 +22,9 @@ pub const IMMUTABLE_OBJECT_MAX_ENTRIES: usize = 256;
 /// Key for table location / snapshot pointer entries.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TableCacheKey {
-    /// External catalog name (DROP clears by name).
+    /// External catalog name.
     pub catalog_name: String,
-    /// Allocated catalog id when known (informational).
+    /// Optional catalog id when known at load time.
     pub catalog_id: Option<ExternalCatalogId>,
     /// Iceberg namespace.
     pub namespace: String,
@@ -34,35 +35,68 @@ pub struct TableCacheKey {
 /// Cached table location / metadata pointer.
 #[derive(Clone, Debug)]
 pub struct TableLocationEntry {
-    /// Resolved metadata location URI / path when known.
+    /// Sandbox-validated metadata location when known.
     pub metadata_location: Option<String>,
-    /// Inline metadata JSON bytes when the REST response carried them.
+    /// Cached metadata.json bytes (avoids REST / listing on hit).
     pub metadata_bytes: Option<Bytes>,
-    /// Insertion / refresh time.
+    /// Instant the entry was inserted (for TTL checks).
     pub loaded_at: Instant,
 }
 
 impl TableLocationEntry {
-    /// True when the entry is still within [`TABLE_LOCATION_TTL`].
-    pub fn alive(&self, now: Instant) -> bool {
-        now.duration_since(self.loaded_at) < TABLE_LOCATION_TTL
+    /// True when the entry is still within [`TABLE_LOCATION_TTL`] at `now`.
+    pub fn alive_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.loaded_at) < TABLE_LOCATION_TTL
     }
 }
 
-/// Key for immutable object parse results (`metadata.json` / manifests).
+/// Key for immutable object bytes (`metadata.json` / Manifest List / Manifest).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ImmutableObjectKey {
-    /// Catalog name that loaded the object (for DROP invalidation).
+    /// External catalog name that owns this object.
     pub catalog_name: String,
-    /// Immutable object location (URI / path), optionally including snapshot id.
+    /// Sandbox-validated immutable location (path or URI; may embed snapshot id).
     pub location: String,
 }
 
-/// Cached immutable object payload.
+/// Cached immutable object payload (bytes after a successful sandboxed read).
 #[derive(Clone, Debug)]
 pub struct ImmutableObjectEntry {
-    /// Raw object bytes.
+    /// Object bytes after a successful sandboxed read.
     pub bytes: Bytes,
+}
+
+/// Process-visible hit / miss counters (for §4.3 acceptance tests).
+#[derive(Debug, Default)]
+pub struct CacheStats {
+    /// Table-location cache hits.
+    pub table_hits: AtomicU64,
+    /// Table-location cache misses (including TTL expiry).
+    pub table_misses: AtomicU64,
+    /// Immutable-object cache hits.
+    pub immutable_hits: AtomicU64,
+    /// Immutable-object cache misses.
+    pub immutable_misses: AtomicU64,
+}
+
+impl CacheStats {
+    /// Snapshot (table_hits, table_misses, immutable_hits, immutable_misses).
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.table_hits.load(Ordering::Relaxed),
+            self.table_misses.load(Ordering::Relaxed),
+            self.immutable_hits.load(Ordering::Relaxed),
+            self.immutable_misses.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Zero all counters (tests).
+    pub fn reset(&self) {
+        self.table_hits.store(0, Ordering::Relaxed);
+        self.table_misses.store(0, Ordering::Relaxed);
+        self.immutable_hits.store(0, Ordering::Relaxed);
+        self.immutable_misses.store(0, Ordering::Relaxed);
+    }
 }
 
 struct CacheInner {
@@ -70,8 +104,9 @@ struct CacheInner {
     table_order: VecDeque<TableCacheKey>,
     immutable: HashMap<ImmutableObjectKey, ImmutableObjectEntry>,
     immutable_order: VecDeque<ImmutableObjectKey>,
-    /// Reused REST clients keyed by catalog name.
     rest_clients: HashMap<String, Arc<IcebergRestClient>>,
+    /// Test-only clock override (`None` → `Instant::now`).
+    test_now: Option<Instant>,
 }
 
 impl CacheInner {
@@ -82,40 +117,63 @@ impl CacheInner {
             immutable: HashMap::new(),
             immutable_order: VecDeque::new(),
             rest_clients: HashMap::new(),
+            test_now: None,
         }
+    }
+
+    fn now(&self) -> Instant {
+        self.test_now.unwrap_or_else(Instant::now)
     }
 }
 
 /// Process-wide Iceberg metadata cache.
 pub struct IcebergMetadataCache {
     inner: Mutex<CacheInner>,
+    /// Process-visible hit / miss counters.
+    pub stats: CacheStats,
 }
 
 impl IcebergMetadataCache {
     fn new() -> Self {
         Self {
             inner: Mutex::new(CacheInner::new()),
+            stats: CacheStats::default(),
         }
     }
 
-    /// Look up a live table-location entry.
+    /// Override the cache clock (tests). `None` restores wall clock.
+    pub fn set_test_now(&self, now: Option<Instant>) {
+        self.inner.lock().unwrap().test_now = now;
+    }
+
+    /// Advance the test clock by `delta` (no-op if wall clock is in use).
+    pub fn advance_test_now(&self, delta: Duration) {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(now) = guard.test_now {
+            guard.test_now = Some(now + delta);
+        }
+    }
+
+    /// Return a live table-location entry, or None on miss / TTL expiry.
     pub fn get_table_location(&self, key: &TableCacheKey) -> Option<TableLocationEntry> {
         let mut guard = self.inner.lock().unwrap();
-        let now = Instant::now();
+        let now = guard.now();
         if let Some(entry) = guard.table_locations.get(key) {
-            if entry.alive(now) {
+            if entry.alive_at(now) {
+                self.stats.table_hits.fetch_add(1, Ordering::Relaxed);
                 return Some(entry.clone());
             }
-            // Expired: drop it.
             guard.table_locations.remove(key);
             guard.table_order.retain(|k| k != key);
         }
+        self.stats.table_misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
-    /// Insert / refresh a table-location entry (FIFO eviction at cap).
-    pub fn put_table_location(&self, key: TableCacheKey, entry: TableLocationEntry) {
+    /// Insert or refresh a table-location entry (FIFO eviction at cap).
+    pub fn put_table_location(&self, key: TableCacheKey, mut entry: TableLocationEntry) {
         let mut guard = self.inner.lock().unwrap();
+        entry.loaded_at = guard.now();
         if guard.table_locations.contains_key(&key) {
             guard.table_order.retain(|k| k != &key);
         }
@@ -130,13 +188,18 @@ impl IcebergMetadataCache {
         }
     }
 
-    /// Look up an immutable object entry.
+    /// Look up cached immutable object bytes.
     pub fn get_immutable(&self, key: &ImmutableObjectKey) -> Option<ImmutableObjectEntry> {
         let guard = self.inner.lock().unwrap();
-        guard.immutable.get(key).cloned()
+        if let Some(entry) = guard.immutable.get(key) {
+            self.stats.immutable_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(entry.clone());
+        }
+        self.stats.immutable_misses.fetch_add(1, Ordering::Relaxed);
+        None
     }
 
-    /// Insert an immutable object entry (FIFO eviction at cap).
+    /// Store immutable object bytes (FIFO eviction at cap).
     pub fn put_immutable(&self, key: ImmutableObjectKey, entry: ImmutableObjectEntry) {
         let mut guard = self.inner.lock().unwrap();
         if guard.immutable.contains_key(&key) {
@@ -153,7 +216,26 @@ impl IcebergMetadataCache {
         }
     }
 
-    /// Reuse or create an [`IcebergRestClient`] for `catalog_name`.
+    /// Look up immutable bytes; on miss call `fetch` then store.
+    pub fn get_or_insert_immutable<E>(
+        &self,
+        key: ImmutableObjectKey,
+        fetch: impl FnOnce() -> Result<Bytes, E>,
+    ) -> Result<Bytes, E> {
+        if let Some(entry) = self.get_immutable(&key) {
+            return Ok(entry.bytes);
+        }
+        let bytes = fetch()?;
+        self.put_immutable(
+            key,
+            ImmutableObjectEntry {
+                bytes: bytes.clone(),
+            },
+        );
+        Ok(bytes)
+    }
+
+    /// Reuse or create a REST client for catalog_name.
     pub fn rest_client_for(
         &self,
         catalog_name: &str,
@@ -162,8 +244,6 @@ impl IcebergMetadataCache {
     ) -> ferrolap_common::Result<Arc<IcebergRestClient>> {
         let mut guard = self.inner.lock().unwrap();
         if let Some(existing) = guard.rest_clients.get(catalog_name) {
-            // Same base URI: reuse. Token / URI changes after CREATE are rare;
-            // DROP clears the entry, so a recreated catalog rebuilds the client.
             if existing.base_uri() == uri.trim_end_matches('/') {
                 return Ok(Arc::clone(existing));
             }
@@ -175,7 +255,7 @@ impl IcebergMetadataCache {
         Ok(client)
     }
 
-    /// Drop every cache entry belonging to `catalog_name` (DROP EXTERNAL CATALOG).
+    /// Drop every cache entry (table, immutable, REST client) for catalog_name.
     pub fn invalidate_catalog(&self, catalog_name: &str) {
         let mut guard = self.inner.lock().unwrap();
         guard
@@ -191,15 +271,15 @@ impl IcebergMetadataCache {
         guard.rest_clients.remove(catalog_name);
     }
 
-    /// Test helper: number of live table-location entries.
+    /// Live table-location entry count (tests; drops expired first).
     #[cfg(test)]
     pub fn table_location_len(&self) -> usize {
         let mut guard = self.inner.lock().unwrap();
-        let now = Instant::now();
+        let now = guard.now();
         let expired: Vec<_> = guard
             .table_locations
             .iter()
-            .filter(|(_, e)| !e.alive(now))
+            .filter(|(_, e)| !e.alive_at(now))
             .map(|(k, _)| k.clone())
             .collect();
         for key in &expired {
@@ -209,10 +289,23 @@ impl IcebergMetadataCache {
         guard.table_locations.len()
     }
 
-    /// Test helper: number of immutable entries.
+    /// Immutable-object entry count (tests).
     #[cfg(test)]
     pub fn immutable_len(&self) -> usize {
         self.inner.lock().unwrap().immutable.len()
+    }
+
+    /// Mark every table-location entry as past TTL (acceptance / unit tests).
+    pub fn test_expire_all_table_locations(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        let past = Instant::now()
+            .checked_sub(TABLE_LOCATION_TTL + Duration::from_secs(1))
+            .expect("clock must allow subtracting table TTL");
+        for entry in guard.table_locations.values_mut() {
+            entry.loaded_at = past;
+        }
+        // Ensure subsequent lookups use wall clock, not a leftover test_now.
+        guard.test_now = None;
     }
 }
 
@@ -222,19 +315,19 @@ impl Default for IcebergMetadataCache {
     }
 }
 
-/// Process-global cache used by `load_external_table` and DROP hooks.
+/// Process-wide Iceberg metadata cache.
 pub fn global_cache() -> &'static IcebergMetadataCache {
     use std::sync::OnceLock;
     static CACHE: OnceLock<IcebergMetadataCache> = OnceLock::new();
     CACHE.get_or_init(IcebergMetadataCache::new)
 }
 
-/// Clear all cached state for `catalog_name` (called on DROP EXTERNAL CATALOG).
+/// Invalidate the process cache for one external catalog name.
 pub fn invalidate_catalog(catalog_name: &str) {
     global_cache().invalidate_catalog(catalog_name);
 }
 
-/// Convenience: build a table cache key.
+/// Build a TableCacheKey for (catalog, namespace, table).
 pub fn table_key(
     catalog_name: &str,
     catalog_id: Option<ExternalCatalogId>,
@@ -256,6 +349,8 @@ mod tests {
     #[test]
     fn table_location_ttl_and_fifo_cap() {
         let cache = IcebergMetadataCache::new();
+        let start = Instant::now();
+        cache.set_test_now(Some(start));
         for i in 0..TABLE_LOCATION_MAX_ENTRIES + 5 {
             let key = table_key("c", None, "ns", &format!("t{i}"));
             cache.put_table_location(
@@ -263,12 +358,11 @@ mod tests {
                 TableLocationEntry {
                     metadata_location: Some(format!("loc-{i}")),
                     metadata_bytes: None,
-                    loaded_at: Instant::now(),
+                    loaded_at: start,
                 },
             );
         }
         assert_eq!(cache.table_location_len(), TABLE_LOCATION_MAX_ENTRIES);
-        // Oldest keys should be gone.
         assert!(
             cache
                 .get_table_location(&table_key("c", None, "ns", "t0"))
@@ -283,6 +377,17 @@ mod tests {
                     &format!("t{}", TABLE_LOCATION_MAX_ENTRIES + 4)
                 ))
                 .is_some()
+        );
+        cache.advance_test_now(TABLE_LOCATION_TTL + Duration::from_secs(1));
+        assert!(
+            cache
+                .get_table_location(&table_key(
+                    "c",
+                    None,
+                    "ns",
+                    &format!("t{}", TABLE_LOCATION_MAX_ENTRIES + 4)
+                ))
+                .is_none()
         );
     }
 
@@ -336,5 +441,32 @@ mod tests {
                 .get_table_location(&table_key("b", None, "ns", "t"))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn get_or_insert_immutable_counts_hit_miss() {
+        let cache = IcebergMetadataCache::new();
+        let key = ImmutableObjectKey {
+            catalog_name: "c".into(),
+            location: "/wh/m.json".into(),
+        };
+        let mut fetches = 0u32;
+        let b1 = cache
+            .get_or_insert_immutable(key.clone(), || {
+                fetches += 1;
+                Ok::<_, ()>(Bytes::from_static(b"abc"))
+            })
+            .unwrap();
+        let b2 = cache
+            .get_or_insert_immutable(key, || {
+                fetches += 1;
+                Ok::<_, ()>(Bytes::from_static(b"zzz"))
+            })
+            .unwrap();
+        assert_eq!(fetches, 1);
+        assert_eq!(b1, b2);
+        let (_th, _tm, ih, im) = cache.stats.snapshot();
+        assert_eq!(ih, 1);
+        assert_eq!(im, 1);
     }
 }

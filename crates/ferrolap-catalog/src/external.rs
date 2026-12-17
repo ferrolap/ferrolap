@@ -386,6 +386,19 @@ fn validate_token_credential(properties: &BTreeMap<String, String>) -> Result<()
     let has_token = properties.contains_key("token");
     let has_credential = properties.contains_key("credential");
     if has_token && has_credential {
+        let token_empty = properties
+            .get("token")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+        let credential_empty = properties
+            .get("credential")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+        if token_empty && credential_empty {
+            return Err(Error::invalid_argument(
+                "iceberg_rest external catalog token and credential must not both be empty strings",
+            ));
+        }
         return Err(Error::invalid_argument(
             "iceberg_rest external catalog must not set both token and credential",
         ));
@@ -493,6 +506,18 @@ mod tests {
         let err = validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &props)
             .unwrap_err();
         assert!(err.to_string().contains("warehouse"), "{err}");
+    }
+
+    #[test]
+    fn rejects_token_and_credential_both_empty_strings() {
+        let mut props = BTreeMap::new();
+        props.insert("uri".to_owned(), "http://127.0.0.1:9/v1".to_owned());
+        props.insert("warehouse".to_owned(), "/tmp/wh".to_owned());
+        props.insert("token".to_owned(), "".to_owned());
+        props.insert("credential".to_owned(), "  ".to_owned());
+        let err = validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &props)
+            .unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
     }
 
     #[test]
