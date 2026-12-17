@@ -89,9 +89,7 @@ impl IcebergObjectReader {
         // endpoint/bucket only.
         let store = S3Store::new(&settings, credentials).map_err(|error| {
             // Re-wrap without echoing any property bag that might contain secrets.
-            Error::invalid_argument(format!(
-                "invalid Iceberg S3 storage configuration: {error}"
-            ))
+            Error::invalid_argument(format!("invalid Iceberg S3 storage configuration: {error}"))
         })?;
         Ok(Self::S3 {
             sandbox,
@@ -126,9 +124,9 @@ impl IcebergObjectReader {
             Self::Local { sandbox } => Ok(ResolvedLocation::Local(
                 sandbox.table_root(namespace, table)?,
             )),
-            Self::S3 { sandbox, .. } => Ok(ResolvedLocation::S3(
-                sandbox.table_root(namespace, table)?,
-            )),
+            Self::S3 { sandbox, .. } => {
+                Ok(ResolvedLocation::S3(sandbox.table_root(namespace, table)?))
+            }
         }
     }
 
@@ -149,9 +147,9 @@ impl IcebergObjectReader {
                         )));
                     }
                 };
-                Ok(ResolvedLocation::Local(sandbox.resolve_existing(
-                    location, base_path, what,
-                )?))
+                Ok(ResolvedLocation::Local(
+                    sandbox.resolve_existing(location, base_path, what)?,
+                ))
             }
             Self::S3 { sandbox, .. } => {
                 // Relative keys are resolved against the S3 table/base prefix.
@@ -259,7 +257,8 @@ impl IcebergObjectReader {
             }
             (Self::S3 { store, sandbox, .. }, ResolvedLocation::S3(loc)) => {
                 let _ = sandbox.resolve(&loc.to_uri(), "list prefix")?;
-                let relative = key_relative_to_prefix(loc, sandbox.prefix_segments(), "list prefix")?;
+                let relative =
+                    key_relative_to_prefix(loc, sandbox.prefix_segments(), "list prefix")?;
                 let path = if relative.is_empty() {
                     None
                 } else {
@@ -269,12 +268,15 @@ impl IcebergObjectReader {
                         ))
                     })?)
                 };
-                let list = store.list_with_delimiter(path.as_ref()).await.map_err(|error| {
-                    Error::invalid_argument(format!(
-                        "cannot list Iceberg prefix {}: {error}",
-                        loc.to_uri()
-                    ))
-                })?;
+                let list = store
+                    .list_with_delimiter(path.as_ref())
+                    .await
+                    .map_err(|error| {
+                        Error::invalid_argument(format!(
+                            "cannot list Iceberg prefix {}: {error}",
+                            loc.to_uri()
+                        ))
+                    })?;
                 let mut names = Vec::new();
                 for meta in list.objects {
                     names.push(meta.location.to_string());
@@ -315,7 +317,9 @@ pub fn s3_config_from_properties(
 ) -> Result<(S3WarehouseSandbox, S3Settings, Credentials)> {
     if let Some(backend) = properties.get("storage.backend") {
         let backend = backend.trim();
-        if !backend.is_empty() && !backend.eq_ignore_ascii_case("s3") && !backend.eq_ignore_ascii_case("local")
+        if !backend.is_empty()
+            && !backend.eq_ignore_ascii_case("s3")
+            && !backend.eq_ignore_ascii_case("local")
         {
             return Err(Error::invalid_argument(format!(
                 "unsupported storage.backend '{backend}'; expected local or s3"
@@ -357,10 +361,7 @@ pub fn s3_config_from_properties(
     Ok((sandbox, settings, credentials))
 }
 
-fn required_nonsecret<'a>(
-    properties: &'a BTreeMap<String, String>,
-    key: &str,
-) -> Result<&'a str> {
+fn required_nonsecret<'a>(properties: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str> {
     properties
         .get(key)
         .map(|v| v.trim())
@@ -412,11 +413,7 @@ fn join_s3_relative(base: &ResolvedLocation, relative: &str, what: &str) -> Resu
     }
 }
 
-fn key_relative_to_prefix(
-    loc: &S3Location,
-    prefix: &[String],
-    what: &str,
-) -> Result<String> {
+fn key_relative_to_prefix(loc: &S3Location, prefix: &[String], what: &str) -> Result<String> {
     if loc.key_segments.len() < prefix.len()
         || !loc
             .key_segments

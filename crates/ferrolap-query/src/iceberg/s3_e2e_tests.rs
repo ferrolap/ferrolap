@@ -11,12 +11,12 @@ use ferrolap_catalog::{CatalogStore, ExternalCatalogKind, MemMetaStore, MetaCata
 use parquet::arrow::ArrowWriter;
 
 use super::fake_s3::FakeS3;
-use super::{
-    DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
-    ManifestEntryWrite, load_external_table, write_manifest_avro, write_manifest_list_avro,
-};
 use super::s3_sandbox::S3WarehouseSandbox;
 use super::store::{IcebergObjectReader, wants_s3_backend};
+use super::{
+    DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestEntryWrite,
+    ManifestFileEntry, load_external_table, write_manifest_avro, write_manifest_list_avro,
+};
 
 fn parquet_bytes() -> bytes::Bytes {
     let schema = Arc::new(Schema::new(vec![
@@ -100,11 +100,7 @@ fn seed_iceberg_table(fake: &FakeS3, bucket: &str, warehouse_prefix: &str) -> St
     format!("s3://{bucket}/{warehouse_prefix}")
 }
 
-async fn catalog_s3(
-    warehouse: &str,
-    endpoint: &str,
-    bucket: &str,
-) -> Arc<dyn CatalogStore> {
+async fn catalog_s3(warehouse: &str, endpoint: &str, bucket: &str) -> Arc<dyn CatalogStore> {
     let catalog: Arc<dyn CatalogStore> =
         Arc::new(MetaCatalogStore::new(Arc::new(MemMetaStore::new())));
     let mut properties = BTreeMap::new();
@@ -114,7 +110,10 @@ async fn catalog_s3(
     properties.insert("storage.endpoint".to_owned(), endpoint.to_owned());
     properties.insert("storage.bucket".to_owned(), bucket.to_owned());
     properties.insert("storage.access_key".to_owned(), "AKIDTEST".to_owned());
-    properties.insert("storage.secret_key".to_owned(), "test-secret-key-not-real".to_owned());
+    properties.insert(
+        "storage.secret_key".to_owned(),
+        "test-secret-key-not-real".to_owned(),
+    );
     catalog
         .create_external_catalog("ice", ExternalCatalogKind::IcebergFilesystem, properties)
         .await
@@ -201,7 +200,10 @@ async fn m9_2a_rejects_cross_bucket_and_sibling_prefix_before_read() {
     props.insert("storage.endpoint".into(), fake.endpoint());
     props.insert("storage.bucket".into(), bucket.to_owned());
     props.insert("storage.access_key".into(), "AKIDTEST".into());
-    props.insert("storage.secret_key".into(), "test-secret-key-not-real".into());
+    props.insert(
+        "storage.secret_key".into(),
+        "test-secret-key-not-real".into(),
+    );
     let reader = IcebergObjectReader::s3_from_properties(&props).unwrap();
     let base = reader.table_root("ns", "t").unwrap();
 
@@ -217,11 +219,7 @@ async fn m9_2a_rejects_cross_bucket_and_sibling_prefix_before_read() {
     );
     assert!(
         reader
-            .read_bytes(
-                "s3://other/wh/ice/ns/t/data/x.parquet",
-                &base,
-                "data file"
-            )
+            .read_bytes("s3://other/wh/ice/ns/t/data/x.parquet", &base, "data file")
             .await
             .is_err()
     );
@@ -240,13 +238,13 @@ async fn m9_2a_rejects_cross_bucket_and_sibling_prefix_before_read() {
 
 #[tokio::test]
 async fn m9_2a_rest_s3_metadata_location_sandboxed_before_read() {
-    use std::convert::Infallible;
     use http_body_util::Full;
     use hyper::body::Incoming;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper::{Request, Response};
     use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
     use tokio::net::TcpListener;
 
     let bucket = "ferrolap-test";
@@ -256,11 +254,8 @@ async fn m9_2a_rest_s3_metadata_location_sandboxed_before_read() {
     fake.put_object("evil/passwd.json", br#"{"pwned":1}"#.as_slice());
 
     let evil_location = format!("s3://{bucket}/evil/passwd.json");
-    let body_for = Arc::new(move |_path: &str| {
-        format!(
-            r#"{{"metadata-location":"{evil_location}"}}"#
-        )
-    });
+    let body_for =
+        Arc::new(move |_path: &str| format!(r#"{{"metadata-location":"{evil_location}"}}"#));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -338,8 +333,14 @@ fn m9_2a_redacted_properties_and_debug_hide_secrets() {
         1,
     );
     let redacted = meta.redacted_properties();
-    assert_eq!(redacted.get("storage.access_key").map(String::as_str), Some("***"));
-    assert_eq!(redacted.get("storage.secret_key").map(String::as_str), Some("***"));
+    assert_eq!(
+        redacted.get("storage.access_key").map(String::as_str),
+        Some("***")
+    );
+    assert_eq!(
+        redacted.get("storage.secret_key").map(String::as_str),
+        Some("***")
+    );
     let dbg = format!("{meta:?}");
     assert!(!dbg.contains("AKIA_PLAIN"));
     assert!(!dbg.contains("SECRET_PLAIN"));

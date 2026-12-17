@@ -370,10 +370,7 @@ mod tests {
             "/tmp/x",
             "wh/x",
         ] {
-            assert!(
-                parse_s3_location(bad, "data file").is_err(),
-                "{bad}"
-            );
+            assert!(parse_s3_location(bad, "data file").is_err(), "{bad}");
         }
     }
 

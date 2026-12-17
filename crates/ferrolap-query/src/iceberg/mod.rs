@@ -13,9 +13,9 @@ pub mod store;
 #[cfg(test)]
 mod fake_s3;
 #[cfg(test)]
-mod sandbox_tests;
-#[cfg(test)]
 mod s3_e2e_tests;
+#[cfg(test)]
+mod sandbox_tests;
 pub mod types;
 
 pub use avro_manifest::{
@@ -285,7 +285,8 @@ async fn load_external_table_s3(
             match loaded {
                 rest::RestTableMetadata::Inline { bytes, location } => {
                     if let Some(location) = location.as_deref() {
-                        let _ = reader.resolve_in_sandbox(location, &metadata_dir, "metadata.json")?;
+                        let _ =
+                            reader.resolve_in_sandbox(location, &metadata_dir, "metadata.json")?;
                     }
                     bytes.into()
                 }

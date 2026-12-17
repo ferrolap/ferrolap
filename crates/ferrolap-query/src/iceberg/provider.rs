@@ -6,10 +6,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::store::{IcebergObjectReader, ResolvedLocation};
 use super::{
     DataFileContent, DataFileEntry, IcebergFileFormat, IcebergTableMetadata, parse_metadata_json,
 };
-use super::store::{IcebergObjectReader, ResolvedLocation};
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
@@ -134,10 +134,7 @@ impl IcebergTableProvider {
         table_root: ResolvedLocation,
     ) -> Result<Self> {
         let mut provider = Self::new(schema, files)?;
-        provider.backend = Some(ScanBackend::Object {
-            reader,
-            table_root,
-        });
+        provider.backend = Some(ScanBackend::Object { reader, table_root });
         Ok(provider)
     }
 }
@@ -230,10 +227,7 @@ impl TableProvider for IcebergTableProvider {
                     }));
                 }
             }
-            Some(ScanBackend::Object {
-                reader,
-                table_root,
-            }) => {
+            Some(ScanBackend::Object { reader, table_root }) => {
                 for file in &self.files {
                     let bytes = reader
                         .read_bytes(&file.file_path, table_root, "data file")
