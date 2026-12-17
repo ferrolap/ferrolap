@@ -441,7 +441,7 @@ async fn write_manifest(
     })
 }
 
-fn uuid_v7_millis(id: Uuid) -> i64 {
+pub(crate) fn uuid_v7_millis(id: Uuid) -> i64 {
     // UUIDv7：前 48 bit 为 Unix 毫秒时间戳。
     let bytes = id.as_bytes();
     let ts = (u64::from(bytes[0]) << 40)

@@ -105,6 +105,16 @@ impl TableHandle for RowHandle {
     fn row_store(&self) -> Option<&dyn RowStore> {
         Some(self)
     }
+
+    async fn compact_files(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[DataFileEntry],
+        target_file_size: u64,
+    ) -> Result<PendingCommit> {
+        crate::compaction::compact_row_files(self, txn, head, selected, target_file_size).await
+    }
 }
 
 #[async_trait]

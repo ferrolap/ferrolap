@@ -9,12 +9,13 @@
 //! 1062 / 23000）、按主键墓碑 DELETE、PointLookup 与全表快照扫描。
 //! 与列存共用 t/head 提交点（MemCommitter）。
 //!
-//! 不做：列存 DelVector、Hybrid、行存 Compaction 调优、多表 2PC（Issue 110）。
-//! 不改：ferrolap-storage-columnar、默认 Engine::open()、session 注册（由 S1-B 接入）。
+//! 行存 Compaction / 墓碑回收见 compaction 模块（S1-D1）；不做列存 DelVector、Hybrid、多表 2PC（Issue 110）。
+//! 不改：ferrolap-storage-columnar、根 Cargo 依赖门禁。
 
 #![deny(missing_docs)]
 
 mod commit;
+mod compaction;
 mod crc32;
 mod handle;
 mod keys;
@@ -42,6 +43,7 @@ use crate::objects::put_create;
 use crate::writer::InsertUniqueHooks;
 
 pub use commit::RowInsertUniqueCommitter;
+pub use compaction::{ROW_COMPACTION_MIN_PK_INDEXES, ROW_COMPACTION_MIN_SEGMENTS};
 pub use keys::FIELD_ID_META_KEY;
 pub use pk_index::{
     FLAG_LIVE, FLAG_TOMBSTONE, PkIndex, PkIndexEntry, decode_pk_index, encode_pk_index,

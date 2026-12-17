@@ -6,15 +6,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ferrolap_catalog::{
-    AbortReason, BeginTxn, CatalogStore, MemMetaStore, MetaCatalogStore, MetaStore, MetaTxnManager,
-    ReadOptions, TableMeta, TxnHandle, TxnKind, TxnManager, table_head_key,
+    AbortReason, BeginTxn, CatalogStore, KeysType, MemMetaStore, MetaCatalogStore, MetaStore,
+    MetaTxnManager, Orientation, ReadOptions, TableMeta, TxnHandle, TxnKind, TxnManager,
+    table_head_key,
 };
 use ferrolap_common::{
     CompactionKind, CompactionStatus, DbId, Error, ErrorKind, OpsMetrics, Result, TableId, TxnId,
 };
 use ferrolap_storage_api::{
     CheckedCommitter, CommitOutcome, CompactionParams, DataFileEntry, TableFormat, WriteStats,
-    columnar_data_files, decode_table_head, ensure_phase0_write, select_compaction_group,
+    columnar_data_files, decode_table_head, ensure_table_write, select_compaction_group,
+    select_row_compaction_files,
 };
 use futures::FutureExt;
 use object_store::ObjectStore;
@@ -336,7 +338,7 @@ impl Engine {
                     format!("table '{}' not found", table.name),
                 ));
             }
-            ensure_phase0_write(table)?;
+            ensure_table_write(table)?;
             if let Some(txn_id) = peek_inflight(&self.compaction_inflight, table.id) {
                 return Ok(DataCompactionStart::AlreadyRunning { txn_id });
             }
@@ -352,13 +354,13 @@ impl Engine {
             let head = decode_table_head(&raw)?;
             let handle = self.format.open(table, self.objects.clone())?;
             let resolved = handle.load_snapshot(&head).await?;
-            if select_compaction_group(&columnar_data_files(&resolved), &params).is_none() {
+            if select_data_compaction_files(table, &resolved, &params).is_none() {
                 return Ok(DataCompactionStart::NotNeeded);
             }
             let request = BeginTxn {
                 db: table.db_id,
                 tables: vec![table.id],
-                kind: TxnKind::Compaction,
+                kind: compaction_txn_kind(table),
                 label: None,
                 timeout: self.txn_timeout,
                 ext: Default::default(),
@@ -557,11 +559,12 @@ async fn begin_compaction_txn(
     db: DbId,
     table: TableId,
     txn_timeout: Duration,
+    kind: TxnKind,
 ) -> Result<CompactTxnGuard> {
     let request = BeginTxn {
         db,
         tables: vec![table],
-        kind: TxnKind::Compaction,
+        kind,
         label: None,
         timeout: txn_timeout,
         ext: Default::default(),
@@ -718,6 +721,35 @@ async fn abort_compact_txn(
 
 const MAX_INPUT_CONFLICT_REREADS: u32 = 8;
 
+fn is_row_pk_table(table: &TableMeta) -> bool {
+    table.orientation == Orientation::Row
+        && matches!(
+            table.keys_type,
+            KeysType::PrimaryKeys | KeysType::UniqueKeys
+        )
+        && !table.primary_key.is_empty()
+}
+
+fn compaction_txn_kind(table: &TableMeta) -> TxnKind {
+    if is_row_pk_table(table) {
+        TxnKind::RowCompaction
+    } else {
+        TxnKind::Compaction
+    }
+}
+
+fn select_data_compaction_files(
+    table: &TableMeta,
+    resolved: &ferrolap_storage_api::ResolvedSnapshot,
+    params: &CompactionParams,
+) -> Option<Vec<DataFileEntry>> {
+    if is_row_pk_table(table) {
+        select_row_compaction_files(resolved)
+    } else {
+        select_compaction_group(&columnar_data_files(resolved), params).map(|group| group.files)
+    }
+}
+
 async fn compact_table_until_idle<'a, C>(
     catalog: &C,
     env: &CompactEnv<'a>,
@@ -758,7 +790,7 @@ where
             .await;
             return Ok(stats);
         };
-        if let Err(error) = ensure_phase0_write(&meta) {
+        if let Err(error) = ensure_table_write(&meta) {
             abort_pending_compact_txn(transactions, first.take(), error.message().to_owned()).await;
             if error.kind() == &ErrorKind::Unsupported {
                 return Ok(stats);
@@ -777,8 +809,7 @@ where
         let head = decode_table_head(&raw)?;
         let handle = format.open(&meta, objects.clone())?;
         let resolved = handle.load_snapshot(&head).await?;
-        let Some(selected) = select_compaction_group(&columnar_data_files(&resolved), &params)
-        else {
+        let Some(selected_files) = select_data_compaction_files(&meta, &resolved, &params) else {
             if let Some(mut txn) = first.take() {
                 abort_compact_txn(
                     transactions,
@@ -795,7 +826,7 @@ where
             let request = BeginTxn {
                 db: meta.db_id,
                 tables: vec![table],
-                kind: TxnKind::Compaction,
+                kind: compaction_txn_kind(&meta),
                 label: None,
                 timeout: txn_timeout,
                 ext: Default::default(),
@@ -854,7 +885,7 @@ where
         }
         let pending = match timeout(
             remaining_until_deadline(deadline_ms),
-            handle.compact_files(txn.txn(), &head, &selected.files, params.target_file_size),
+            handle.compact_files(txn.txn(), &head, &selected_files, params.target_file_size),
         )
         .await
         {
@@ -877,7 +908,7 @@ where
         // 若本轮有进展、还会继续，先登记下一笔并更新占用编号，再提交本轮。
         // 这样提交把本轮事务标为结束后，inflight 已经是仍在进行中的下一笔，
         // 不会在 begin 等待期间把已结束的编号交给 AlreadyRunning。
-        let will_continue = compaction_made_progress(&selected.files, &pending.stats);
+        let will_continue = compaction_made_progress(&selected_files, &pending.stats);
         let mut next = None;
         if will_continue {
             let upcoming = begin_compaction_txn(
@@ -887,6 +918,7 @@ where
                 meta.db_id,
                 table,
                 txn_timeout,
+                compaction_txn_kind(&meta),
             )
             .await?;
             set_inflight(inflight, table, upcoming.txn());
@@ -951,6 +983,7 @@ where
                     meta.db_id,
                     table,
                     txn_timeout,
+                    compaction_txn_kind(&meta),
                 )
                 .await?;
                 set_inflight(inflight, table, retry.txn());
