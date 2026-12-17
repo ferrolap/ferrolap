@@ -30,7 +30,7 @@ fn version_hint_and_max_version_selection() {
 
 #[test]
 fn drop_external_catalog_clears_global_cache() {
-    let key = table_key("m92c-drop", None, "ns", "t");
+    let key = table_key("m92c-drop", None, "", "ns", "t");
     global_cache().put_table_location(
         key.clone(),
         TableLocationEntry {

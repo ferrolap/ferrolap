@@ -27,11 +27,6 @@ use tokio::net::TcpListener;
 use super::cache::global_cache;
 use super::load_external_table;
 
-use std::sync::Mutex;
-
-/// Serialize tests that touch the process-wide cache clock / counters.
-static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
-
 fn write_parquet(path: &Path) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -158,7 +153,6 @@ async fn catalog_rest_local(name: &str, uri: &str, warehouse: &Path) -> Arc<dyn 
 
 #[tokio::test]
 async fn rest_load_without_warehouse_rejected_before_metadata_location() {
-    let _guard = CACHE_TEST_LOCK.lock().unwrap();
     use ferrolap_catalog::{
         ExternalCatalogMeta, MetaOp, encode_external_catalog_meta, encode_external_catalog_name,
         external_catalog_key, external_catalog_name_key,
@@ -197,7 +191,6 @@ async fn rest_load_without_warehouse_rejected_before_metadata_location() {
 
 #[tokio::test]
 async fn rest_table_cache_second_load_does_not_repeat_load_table() {
-    let _guard = CACHE_TEST_LOCK.lock().unwrap();
     let catalog_name = "m92c_cache_hit";
     global_cache().invalidate_catalog(catalog_name);
     global_cache().stats.reset();
@@ -244,7 +237,6 @@ async fn rest_table_cache_second_load_does_not_repeat_load_table() {
 
 #[tokio::test]
 async fn rest_table_cache_ttl_expiry_reloads_from_rest() {
-    let _guard = CACHE_TEST_LOCK.lock().unwrap();
     let catalog_name = "m92c_cache_ttl";
     global_cache().invalidate_catalog(catalog_name);
     global_cache().stats.reset();
@@ -283,7 +275,6 @@ async fn rest_table_cache_ttl_expiry_reloads_from_rest() {
 
 #[tokio::test]
 async fn drop_external_catalog_forces_rest_reload() {
-    let _guard = CACHE_TEST_LOCK.lock().unwrap();
     let catalog_name = "m92c_cache_drop";
     global_cache().invalidate_catalog(catalog_name);
     global_cache().stats.reset();

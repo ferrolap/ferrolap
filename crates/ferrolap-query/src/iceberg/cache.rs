@@ -26,6 +26,8 @@ pub struct TableCacheKey {
     pub catalog_name: String,
     /// Optional catalog id when known at load time.
     pub catalog_id: Option<ExternalCatalogId>,
+    /// Configured warehouse root (isolates concurrent test MetaStores sharing ids).
+    pub warehouse: String,
     /// Iceberg namespace.
     pub namespace: String,
     /// Iceberg table name.
@@ -243,10 +245,10 @@ impl IcebergMetadataCache {
         token: Option<&str>,
     ) -> ferrolap_common::Result<Arc<IcebergRestClient>> {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(existing) = guard.rest_clients.get(catalog_name) {
-            if existing.base_uri() == uri.trim_end_matches('/') {
-                return Ok(Arc::clone(existing));
-            }
+        if let Some(existing) = guard.rest_clients.get(catalog_name)
+            && existing.base_uri() == uri.trim_end_matches('/')
+        {
+            return Ok(Arc::clone(existing));
         }
         let client = Arc::new(IcebergRestClient::new_with_token(uri, token)?);
         guard
@@ -327,16 +329,18 @@ pub fn invalidate_catalog(catalog_name: &str) {
     global_cache().invalidate_catalog(catalog_name);
 }
 
-/// Build a TableCacheKey for (catalog, namespace, table).
+/// Build a [`TableCacheKey`] for `(catalog, warehouse, namespace, table)`.
 pub fn table_key(
     catalog_name: &str,
     catalog_id: Option<ExternalCatalogId>,
+    warehouse: &str,
     namespace: &str,
     table: &str,
 ) -> TableCacheKey {
     TableCacheKey {
         catalog_name: catalog_name.to_owned(),
         catalog_id,
+        warehouse: warehouse.to_owned(),
         namespace: namespace.to_owned(),
         table: table.to_owned(),
     }
@@ -352,7 +356,7 @@ mod tests {
         let start = Instant::now();
         cache.set_test_now(Some(start));
         for i in 0..TABLE_LOCATION_MAX_ENTRIES + 5 {
-            let key = table_key("c", None, "ns", &format!("t{i}"));
+            let key = table_key("c", None, "", "ns", &format!("t{i}"));
             cache.put_table_location(
                 key,
                 TableLocationEntry {
@@ -365,7 +369,7 @@ mod tests {
         assert_eq!(cache.table_location_len(), TABLE_LOCATION_MAX_ENTRIES);
         assert!(
             cache
-                .get_table_location(&table_key("c", None, "ns", "t0"))
+                .get_table_location(&table_key("c", None, "", "ns", "t0"))
                 .is_none()
         );
         assert!(
@@ -373,6 +377,7 @@ mod tests {
                 .get_table_location(&table_key(
                     "c",
                     None,
+                    "",
                     "ns",
                     &format!("t{}", TABLE_LOCATION_MAX_ENTRIES + 4)
                 ))
@@ -384,6 +389,7 @@ mod tests {
                 .get_table_location(&table_key(
                     "c",
                     None,
+                    "",
                     "ns",
                     &format!("t{}", TABLE_LOCATION_MAX_ENTRIES + 4)
                 ))
@@ -415,7 +421,7 @@ mod tests {
     fn drop_only_clears_matching_catalog() {
         let cache = IcebergMetadataCache::new();
         cache.put_table_location(
-            table_key("a", None, "ns", "t"),
+            table_key("a", None, "", "ns", "t"),
             TableLocationEntry {
                 metadata_location: Some("x".into()),
                 metadata_bytes: None,
@@ -423,7 +429,7 @@ mod tests {
             },
         );
         cache.put_table_location(
-            table_key("b", None, "ns", "t"),
+            table_key("b", None, "", "ns", "t"),
             TableLocationEntry {
                 metadata_location: Some("y".into()),
                 metadata_bytes: None,
@@ -433,12 +439,12 @@ mod tests {
         cache.invalidate_catalog("a");
         assert!(
             cache
-                .get_table_location(&table_key("a", None, "ns", "t"))
+                .get_table_location(&table_key("a", None, "", "ns", "t"))
                 .is_none()
         );
         assert!(
             cache
-                .get_table_location(&table_key("b", None, "ns", "t"))
+                .get_table_location(&table_key("b", None, "", "ns", "t"))
                 .is_some()
         );
     }

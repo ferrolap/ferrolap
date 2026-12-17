@@ -123,7 +123,7 @@ async fn load_external_table_local(
             let sandbox = sandbox::WarehouseSandbox::new(warehouse)?;
             let table_root = sandbox.table_root(namespace, table)?;
             let metadata_dir = table_root.join("metadata");
-            let tk = table_key(catalog_name, Some(meta.id), namespace, table);
+            let tk = table_key(catalog_name, Some(meta.id), warehouse, namespace, table);
             let metadata_bytes = if let Some(cached) = cache::global_cache().get_table_location(&tk)
             {
                 cached
@@ -150,6 +150,7 @@ async fn load_external_table_local(
                 remember_table_location(
                     catalog_name,
                     Some(meta.id),
+                    warehouse,
                     namespace,
                     table,
                     Some(loc),
@@ -176,7 +177,7 @@ async fn load_external_table_local(
             let sandbox = sandbox::WarehouseSandbox::new(warehouse)?;
             let table_root = sandbox.table_root(namespace, table)?;
             let metadata_dir = table_root.join("metadata");
-            let tk = table_key(catalog_name, Some(meta.id), namespace, table);
+            let tk = table_key(catalog_name, Some(meta.id), warehouse, namespace, table);
             let metadata_bytes = if let Some(bytes) = cache::global_cache()
                 .get_table_location(&tk)
                 .and_then(|entry| entry.metadata_bytes)
@@ -223,6 +224,7 @@ async fn load_external_table_local(
                 remember_table_location(
                     catalog_name,
                     Some(meta.id),
+                    warehouse,
                     namespace,
                     table,
                     meta_loc,
@@ -291,7 +293,6 @@ async fn load_external_table_s3(
                 "external catalog '{catalog_name}' requires an explicit warehouse property for S3 reads"
             ))
         })?;
-    let _ = warehouse; // validated again inside s3_from_properties
     let reader = IcebergObjectReader::s3_from_properties(&meta.properties)?;
     let table_root = reader.table_root(namespace, table)?;
     let metadata_dir = match &table_root {
@@ -310,7 +311,7 @@ async fn load_external_table_s3(
         }
     };
 
-    let tk = table_key(catalog_name, Some(meta.id), namespace, table);
+    let tk = table_key(catalog_name, Some(meta.id), warehouse, namespace, table);
     let metadata_bytes = if let Some(bytes) = cache::global_cache()
         .get_table_location(&tk)
         .and_then(|entry| entry.metadata_bytes)
@@ -396,6 +397,7 @@ async fn load_external_table_s3(
         remember_table_location(
             catalog_name,
             Some(meta.id),
+            warehouse,
             namespace,
             table,
             meta_loc,
@@ -462,13 +464,14 @@ fn rest_client(
 fn remember_table_location(
     catalog_name: &str,
     catalog_id: Option<ferrolap_common::ExternalCatalogId>,
+    warehouse: &str,
     namespace: &str,
     table: &str,
     metadata_location: Option<String>,
     metadata_bytes: Option<Bytes>,
 ) {
     cache::global_cache().put_table_location(
-        table_key(catalog_name, catalog_id, namespace, table),
+        table_key(catalog_name, catalog_id, warehouse, namespace, table),
         TableLocationEntry {
             metadata_location,
             metadata_bytes,
