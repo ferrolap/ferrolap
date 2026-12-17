@@ -33,6 +33,7 @@ use ferrolap_protocol::{
     Credential, IdentifierPolicyKind, PreparedInfo, Principal, ProtocolConnection, QueryBackend,
     QueryOutput, ScalarParam, SessionHandle, SessionOptions, SqlDialectKind, StmtId,
 };
+pub use ferrolap_query::distributed;
 /// 列存扫描入口（存储设计 §9.4），由组装方填入 [`EngineStorage::parquet_scan`]。
 pub use ferrolap_query::{BuildParquetExec, ParquetScan};
 use ferrolap_query::{
@@ -2559,6 +2560,8 @@ mod m9_iceberg_tests;
 mod mysql_function_tests;
 #[cfg(test)]
 mod s1b_pk_dml_tests;
+#[cfg(test)]
+mod s1e_distributed_tests;
 #[cfg(test)]
 mod s4_gc_phase_tests;
 #[cfg(test)]

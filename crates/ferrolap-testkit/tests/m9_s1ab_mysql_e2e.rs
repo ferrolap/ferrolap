@@ -321,7 +321,7 @@ async fn m9_1a_1b_mysql_wire_filesystem_rest_deleted_insert_drop_restart() {
     let fs_wh_path = wh_root.join("fs_wh");
     write_iceberg_table(&fs_wh_path.join("ns").join("t"), true);
     let rest_wh_path = wh_root.join("rest_wh");
-    let metadata_path = write_iceberg_table(&rest_wh_path.join("table"), false);
+    let metadata_path = write_iceberg_table(&rest_wh_path.join("table"), true);
     let config_path = dir.config_path();
     let server = start_server(&config_path);
     let addr = server.listen(&listen_cfg(&config_path)).expect("listen");
@@ -398,9 +398,11 @@ async fn m9_1a_1b_mysql_wire_filesystem_rest_deleted_insert_drop_restart() {
     );
     assert_eq!(
         query_rows(&mut conn, "SELECT id FROM icerest.ns.t ORDER BY id").await,
-        [["1"], ["2"], ["3"]]
+        [["1"], ["2"], ["3"]],
+        "REST DELETED manifest rows must be skipped"
     );
 
+    // 外部表拒写：INSERT / UPDATE / DELETE / DROP TABLE
     expect_server_error(
         exec_err(&mut conn, "INSERT INTO icefs.ns.t SELECT 1, 'x'").await,
         1235,
@@ -410,6 +412,42 @@ async fn m9_1a_1b_mysql_wire_filesystem_rest_deleted_insert_drop_restart() {
         exec_err(&mut conn, "INSERT INTO icerest.ns.t SELECT 1, 'x'").await,
         1235,
         "42000",
+    );
+    // 三部名称在 UPDATE/DELETE/DROP 解析侧直接拒绝（InvalidArgument → 1210/HY000）
+    expect_server_error(
+        exec_err(&mut conn, "UPDATE icefs.ns.t SET name = 'z' WHERE id = 1").await,
+        1210,
+        "HY000",
+    );
+    expect_server_error(
+        exec_err(&mut conn, "DELETE FROM icefs.ns.t WHERE id = 1").await,
+        1210,
+        "HY000",
+    );
+    expect_server_error(
+        exec_err(&mut conn, "DROP TABLE icefs.ns.t").await,
+        1210,
+        "HY000",
+    );
+
+    // INSERT INTO 内部表 SELECT ... FROM 外部表
+    exec_ok(&mut conn, "CREATE DATABASE m9app").await;
+    exec_ok(
+        &mut conn,
+        "CREATE TABLE m9app.dst (id BIGINT, name VARCHAR(16))",
+    )
+    .await;
+    assert_eq!(
+        exec_ok(
+            &mut conn,
+            "INSERT INTO m9app.dst SELECT id, name FROM icefs.ns.t"
+        )
+        .await,
+        3
+    );
+    assert_eq!(
+        query_rows(&mut conn, "SELECT id, name FROM m9app.dst ORDER BY id").await,
+        [["1", "a"], ["2", "b"], ["3", "c"]]
     );
 
     exec_ok(&mut conn, "DROP EXTERNAL CATALOG icedrop").await;
@@ -516,6 +554,18 @@ async fn s1_ab_mysql_wire_pk_dml_point_lookup_restart_and_column_coexist() {
         plan_text.contains("PointLookupExec"),
         "expected PointLookupExec, got {plan_text}"
     );
+    for forbidden in [
+        "StorageScanExec",
+        "DataSourceExec",
+        "ParquetExec",
+        "MemoryExec",
+        "RowTableScan",
+    ] {
+        assert!(
+            !plan_text.contains(forbidden),
+            "point lookup must not contain full-table scan operator {forbidden}: {plan_text}"
+        );
+    }
 
     // point lookup + IN dedup + = NULL empty
     assert_eq!(
@@ -621,6 +671,10 @@ async fn s1_ab_mysql_wire_pk_dml_point_lookup_restart_and_column_coexist() {
     assert_eq!(
         exec_ok(&mut conn, "INSERT INTO Orders VALUES (2, 'reborn', 200)").await,
         1
+    );
+    assert_eq!(
+        query_rows(&mut conn, "SELECT Label, Amount FROM Orders WHERE Id = 2").await,
+        [["reborn", "200"]]
     );
     assert_eq!(
         query_rows(&mut conn, "SELECT Id, Tag FROM Events ORDER BY Id").await,

@@ -1,0 +1,239 @@
+//! Distributed operator helpers executed on compute fragments (S1-E2).
+//!
+//! These are not test-only utilities: leaf fragments run [`partial_group_sum_i64`]
+//! / filters before shuffle; hash-partition consumers run [`merge_group_sums_i64`]
+//! or [`hash_join_i64`] after receiving their partition.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use ferrolap_common::{Error, ErrorKind, Result};
+
+use crate::distributed::shuffle::hash_partition_batch;
+
+/// Schema of a partial / final group-sum batch: `grp`, `sum`, `cnt`.
+pub fn group_sum_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int64, true),
+        Field::new("sum", DataType::Int64, true),
+        Field::new("cnt", DataType::Int64, false),
+    ]))
+}
+
+/// Local (leaf-side) GROUP BY `group_col` + SUM(`sum_col`) over Int64 columns.
+pub fn partial_group_sum_i64(
+    batch: &RecordBatch,
+    group_col: usize,
+    sum_col: usize,
+) -> Result<RecordBatch> {
+    if group_col >= batch.num_columns() || sum_col >= batch.num_columns() {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "group/sum column out of range",
+        ));
+    }
+    let groups = batch
+        .column(group_col)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "group col must be Int64"))?;
+    let values = batch
+        .column(sum_col)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "sum col must be Int64"))?;
+
+    let mut acc: BTreeMap<Option<i64>, (i64, i64)> = BTreeMap::new();
+    for i in 0..batch.num_rows() {
+        let key = if groups.is_null(i) {
+            None
+        } else {
+            Some(groups.value(i))
+        };
+        if values.is_null(i) {
+            continue;
+        }
+        let entry = acc.entry(key).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(values.value(i));
+        entry.1 = entry.1.saturating_add(1);
+    }
+    group_sum_batch_from_map(&acc)
+}
+
+fn group_sum_batch_from_map(acc: &BTreeMap<Option<i64>, (i64, i64)>) -> Result<RecordBatch> {
+    let mut grps = Vec::with_capacity(acc.len());
+    let mut sums = Vec::with_capacity(acc.len());
+    let mut cnts = Vec::with_capacity(acc.len());
+    for (k, (sum, cnt)) in acc {
+        grps.push(*k);
+        sums.push(Some(*sum));
+        cnts.push(*cnt);
+    }
+    RecordBatch::try_new(
+        group_sum_schema(),
+        vec![
+            Arc::new(Int64Array::from(grps)),
+            Arc::new(Int64Array::from(sums)),
+            Arc::new(Int64Array::from(cnts)),
+        ],
+    )
+    .map_err(|err| Error::internal(format!("build group-sum batch: {err}")))
+}
+
+/// Final merge of partial group-sum batches (same schema as [`group_sum_schema`]).
+pub fn merge_group_sums_i64(batches: &[RecordBatch]) -> Result<RecordBatch> {
+    let mut acc: BTreeMap<Option<i64>, (i64, i64)> = BTreeMap::new();
+    for batch in batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| Error::internal("partial grp col"))?;
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| Error::internal("partial sum col"))?;
+        let cnts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| Error::internal("partial cnt col"))?;
+        for i in 0..batch.num_rows() {
+            let key = if groups.is_null(i) {
+                None
+            } else {
+                Some(groups.value(i))
+            };
+            let sum = if sums.is_null(i) { 0 } else { sums.value(i) };
+            let cnt = cnts.value(i);
+            let entry = acc.entry(key).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(sum);
+            entry.1 = entry.1.saturating_add(cnt);
+        }
+    }
+    group_sum_batch_from_map(&acc)
+}
+
+/// Apply partial group-sum to every batch, concatenating empty-safe.
+pub fn partial_group_sum_batches(
+    batches: &[RecordBatch],
+    group_col: usize,
+    sum_col: usize,
+) -> Result<Vec<RecordBatch>> {
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        out.push(partial_group_sum_i64(batch, group_col, sum_col)?);
+    }
+    Ok(out)
+}
+
+/// Equi-join on Int64 key columns; output schema = left cols + right cols
+/// (right key column omitted to avoid duplicate).
+pub fn hash_join_i64(
+    left: &RecordBatch,
+    right: &RecordBatch,
+    left_key: usize,
+    right_key: usize,
+) -> Result<RecordBatch> {
+    if left_key >= left.num_columns() || right_key >= right.num_columns() {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "join key out of range",
+        ));
+    }
+    let lkeys = left
+        .column(left_key)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "left key must be Int64"))?;
+    let rkeys = right
+        .column(right_key)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "right key must be Int64"))?;
+
+    let mut index: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for i in 0..right.num_rows() {
+        if rkeys.is_null(i) {
+            continue;
+        }
+        index.entry(rkeys.value(i)).or_default().push(i);
+    }
+
+    let mut out_fields = left.schema().fields().iter().cloned().collect::<Vec<_>>();
+    for (i, field) in right.schema().fields().iter().enumerate() {
+        if i == right_key {
+            continue;
+        }
+        out_fields.push(field.clone());
+    }
+    let out_schema = Arc::new(Schema::new(out_fields));
+
+    if left.num_rows() == 0 || right.num_rows() == 0 {
+        return Ok(RecordBatch::new_empty(out_schema));
+    }
+
+    // Build row indices for take.
+    let mut left_rows: Vec<u32> = Vec::new();
+    let mut right_rows: Vec<u32> = Vec::new();
+    for li in 0..left.num_rows() {
+        if lkeys.is_null(li) {
+            continue;
+        }
+        if let Some(matches) = index.get(&lkeys.value(li)) {
+            for &ri in matches {
+                left_rows.push(li as u32);
+                right_rows.push(ri as u32);
+            }
+        }
+    }
+    if left_rows.is_empty() {
+        return Ok(RecordBatch::new_empty(out_schema));
+    }
+
+    let left_idx = datafusion::arrow::array::UInt32Array::from(left_rows);
+    let right_idx = datafusion::arrow::array::UInt32Array::from(right_rows);
+    let mut columns = Vec::new();
+    for col in left.columns() {
+        columns.push(
+            datafusion::arrow::compute::take(col.as_ref(), &left_idx, None)
+                .map_err(|err| Error::internal(format!("join take left: {err}")))?,
+        );
+    }
+    for (i, col) in right.columns().iter().enumerate() {
+        if i == right_key {
+            continue;
+        }
+        columns.push(
+            datafusion::arrow::compute::take(col.as_ref(), &right_idx, None)
+                .map_err(|err| Error::internal(format!("join take right: {err}")))?,
+        );
+    }
+    RecordBatch::try_new(out_schema, columns)
+        .map_err(|err| Error::internal(format!("join batch: {err}")))
+}
+
+/// Hash-partition each batch and return `partitions` lists of batches.
+pub fn partition_batches(
+    batches: &[RecordBatch],
+    key_columns: &[usize],
+    partitions: u32,
+    scheme: u32,
+) -> Result<Vec<Vec<RecordBatch>>> {
+    let mut out: Vec<Vec<RecordBatch>> = (0..partitions as usize).map(|_| Vec::new()).collect();
+    for batch in batches {
+        let parts = hash_partition_batch(batch, key_columns, partitions, scheme)?;
+        for (p, part) in parts.into_iter().enumerate() {
+            if part.num_rows() > 0 {
+                out[p].push(part);
+            }
+        }
+    }
+    Ok(out)
+}

@@ -35,7 +35,7 @@ impl IcebergManifestReader for AvroManifestReader {
             let entry = parse_manifest_file_entry(value)?;
             if entry.content == ManifestContent::Deletes {
                 return Err(Error::unsupported(
-                    "Iceberg delete manifests are unsupported in M9-1B",
+                    "Iceberg delete manifests are unsupported in M9",
                 ));
             }
             manifests.push(entry);
@@ -55,12 +55,12 @@ impl IcebergManifestReader for AvroManifestReader {
             if let Some(file) = parse_manifest_entry(value)? {
                 if file.content != DataFileContent::Data {
                     return Err(Error::unsupported(
-                        "Iceberg delete files are unsupported in M9-1B",
+                        "Iceberg delete files are unsupported in M9",
                     ));
                 }
                 if file.file_format != IcebergFileFormat::Parquet {
                     return Err(Error::unsupported(
-                        "only Parquet Iceberg data files are supported in M9-1B",
+                        "only Parquet Iceberg data files are supported in M9",
                     ));
                 }
                 files.push(file);
@@ -86,6 +86,8 @@ fn parse_manifest_file_entry(value: Value) -> Result<ManifestFileEntry> {
         manifest_length: required_i64(&fields, "manifest_length").unwrap_or(0),
         partition_spec_id: required_i32(&fields, "partition_spec_id").unwrap_or(0),
         content,
+        sequence_number: required_i64(&fields, "sequence_number").unwrap_or(0),
+        min_sequence_number: required_i64(&fields, "min_sequence_number").unwrap_or(0),
         added_files_count: optional_i32(&fields, "added_files_count"),
         existing_files_count: optional_i32(&fields, "existing_files_count"),
         deleted_files_count: optional_i32(&fields, "deleted_files_count"),
@@ -105,12 +107,22 @@ fn parse_manifest_entry(value: Value) -> Result<Option<DataFileEntry>> {
             "unsupported Iceberg manifest entry status {status}"
         )));
     }
+    // Entry-level sequence_number; None means inherit from the manifest list entry
+    // (filled later by apply_inherited_sequence_numbers).
+    let entry_sequence = optional_i64(&fields, "sequence_number");
     let data_file = fields
         .iter()
         .find(|(name, _)| name == "data_file")
         .map(|(_, value)| value.clone())
         .ok_or_else(|| Error::invalid_argument("Iceberg manifest entry missing data_file"))?;
-    Ok(Some(parse_data_file(data_file)?))
+    let mut file = parse_data_file(data_file)?;
+    if let Some(seq) = entry_sequence {
+        file.sequence_number = seq;
+    } else {
+        // Sentinel: will be replaced by the manifest list entry sequence_number.
+        file.sequence_number = i64::MIN;
+    }
+    Ok(Some(file))
 }
 
 fn parse_data_file(value: Value) -> Result<DataFileEntry> {
@@ -137,9 +149,13 @@ fn parse_data_file(value: Value) -> Result<DataFileEntry> {
         file_format,
         record_count: required_i64(&fields, "record_count").unwrap_or(0),
         file_size_in_bytes: required_i64(&fields, "file_size_in_bytes").unwrap_or(0),
+        sequence_number: 0,
+        equality_ids: parse_i32_array(optional_value(&fields, "equality_ids")),
         partition: parse_partition(optional_value(&fields, "partition")),
         lower_bounds: parse_bound_map(optional_value(&fields, "lower_bounds")),
         upper_bounds: parse_bound_map(optional_value(&fields, "upper_bounds")),
+        value_counts: parse_i64_map(optional_value(&fields, "value_counts")),
+        null_value_counts: parse_i64_map(optional_value(&fields, "null_value_counts")),
     })
 }
 
@@ -186,7 +202,7 @@ fn parse_partition(value: Option<Value>) -> BTreeMap<String, String> {
     out
 }
 
-fn parse_bound_map(value: Option<Value>) -> BTreeMap<i32, String> {
+fn parse_bound_map(value: Option<Value>) -> BTreeMap<i32, Vec<u8>> {
     let Some(value) = value
         .map(unwrap_union)
         .filter(|v| !matches!(v, Value::Null))
@@ -201,8 +217,11 @@ fn parse_bound_map(value: Option<Value>) -> BTreeMap<i32, String> {
                 .into_iter()
                 .filter_map(|(key, val)| {
                     let id = key.parse::<i32>().ok()?;
-                    let text = value_as_display_string(unwrap_union(val))?;
-                    Some((id, text))
+                    let bytes = match unwrap_union(val) {
+                        Value::Bytes(bytes) | Value::Fixed(_, bytes) => bytes,
+                        _ => return None,
+                    };
+                    Some((id, bytes))
                 })
                 .collect();
         }
@@ -217,10 +236,70 @@ fn parse_bound_map(value: Option<Value>) -> BTreeMap<i32, String> {
             continue;
         };
         if let Some(bytes) = optional_bytes(&fields, "value") {
-            out.insert(id, bytes_to_display(&bytes));
+            out.insert(id, bytes);
         }
     }
     out
+}
+
+fn parse_i64_map(value: Option<Value>) -> BTreeMap<i32, i64> {
+    let Some(value) = value
+        .map(unwrap_union)
+        .filter(|v| !matches!(v, Value::Null))
+    else {
+        return BTreeMap::new();
+    };
+    let items = match value {
+        Value::Array(items) => items,
+        Value::Map(map) => {
+            return map
+                .into_iter()
+                .filter_map(|(key, val)| {
+                    let id = key.parse::<i32>().ok()?;
+                    let n = match unwrap_union(val) {
+                        Value::Long(v) => v,
+                        Value::Int(v) => i64::from(v),
+                        _ => return None,
+                    };
+                    Some((id, n))
+                })
+                .collect();
+        }
+        _ => return BTreeMap::new(),
+    };
+    let mut out = BTreeMap::new();
+    for item in items {
+        let Ok(fields) = record_fields(item, "count") else {
+            continue;
+        };
+        let Some(id) = required_i32(&fields, "key") else {
+            continue;
+        };
+        if let Some(n) = required_i64(&fields, "value") {
+            out.insert(id, n);
+        }
+    }
+    out
+}
+
+fn parse_i32_array(value: Option<Value>) -> Vec<i32> {
+    let Some(value) = value
+        .map(unwrap_union)
+        .filter(|v| !matches!(v, Value::Null))
+    else {
+        return Vec::new();
+    };
+    let Value::Array(items) = value else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| match unwrap_union(item) {
+            Value::Int(v) => Some(v),
+            Value::Long(v) => i32::try_from(v).ok(),
+            _ => None,
+        })
+        .collect()
 }
 
 fn record_fields(value: Value, label: &str) -> Result<Vec<(String, Value)>> {
@@ -278,6 +357,15 @@ fn optional_i32(fields: &[(String, Value)], name: &str) -> Option<i32> {
         Some(Value::Null) | None => None,
         Some(Value::Int(v)) => Some(v),
         Some(Value::Long(v)) => i32::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+fn optional_i64(fields: &[(String, Value)], name: &str) -> Option<i64> {
+    match field(fields, name).cloned().map(unwrap_union) {
+        Some(Value::Null) | None => None,
+        Some(Value::Long(v)) => Some(v),
+        Some(Value::Int(v)) => Some(i64::from(v)),
         _ => None,
     }
 }
@@ -383,10 +471,7 @@ pub fn manifest_list_schema_v2() -> Schema {
     .expect("valid Iceberg v2 manifest list schema")
 }
 
-/// Iceberg v2 manifest Avro schema with an empty partition struct (unpartitioned table).
-pub fn manifest_schema_v2_unpartitioned() -> Schema {
-    Schema::parse_str(
-        r#"
+const MANIFEST_SCHEMA_V2_UNPARTITIONED_JSON: &str = r#"
         {
           "type": "record",
           "name": "manifest_entry",
@@ -551,9 +636,12 @@ pub fn manifest_schema_v2_unpartitioned() -> Schema {
             }
           ]
         }
-        "#,
-    )
-    .expect("valid Iceberg v2 manifest schema")
+        "#;
+
+/// Iceberg v2 manifest Avro schema with an empty partition struct (unpartitioned table).
+pub fn manifest_schema_v2_unpartitioned() -> Schema {
+    Schema::parse_str(MANIFEST_SCHEMA_V2_UNPARTITIONED_JSON)
+        .expect("valid Iceberg v2 manifest schema")
 }
 
 /// Write one Iceberg v2 manifest-list Avro file.
@@ -574,8 +662,8 @@ pub fn write_manifest_list_avro(entries: &[ManifestFileEntry]) -> Result<Vec<u8>
                 ManifestContent::Deletes => 1i32,
             },
         );
-        record.put("sequence_number", 0i64);
-        record.put("min_sequence_number", 0i64);
+        record.put("sequence_number", entry.sequence_number);
+        record.put("min_sequence_number", entry.min_sequence_number);
         record.put("added_snapshot_id", 1i64);
         record.put("added_files_count", entry.added_files_count.unwrap_or(0));
         record.put(
@@ -641,24 +729,66 @@ pub fn write_manifest_list_avro(entries: &[ManifestFileEntry]) -> Result<Vec<u8>
 pub struct ManifestEntryWrite {
     /// 0=EXISTING, 1=ADDED, 2=DELETED.
     pub status: i32,
+    /// Entry-level sequence number; `None` writes Avro null (inherit on read).
+    pub sequence_number: Option<i64>,
     /// Data file fields.
     pub file: DataFileEntry,
 }
 
+/// Iceberg v2 manifest Avro schema whose `data_file.partition` struct has one
+/// optional string field `region` and one optional int field `bucket`
+/// (test helper for partition-value pruning).
+pub fn manifest_schema_v2_partitioned_region() -> Schema {
+    Schema::parse_str(
+        &MANIFEST_SCHEMA_V2_UNPARTITIONED_JSON.replace(
+            r#""name": "partition",
+                    "type": {"type": "record", "name": "r102", "fields": []},"#,
+            r#""name": "partition",
+                    "type": {"type": "record", "name": "r102", "fields": [
+                      {"name": "region", "type": ["null", "string"], "default": null, "field-id": 1000},
+                      {"name": "bucket", "type": ["null", "int"], "default": null, "field-id": 1001}
+                    ]},"#,
+        ),
+    )
+    .expect("valid partitioned Iceberg v2 manifest schema")
+}
+
 /// Write one Iceberg v2 manifest Avro file (unpartitioned data_file.partition).
 pub fn write_manifest_avro(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
-    let schema = manifest_schema_v2_unpartitioned();
-    let mut writer = Writer::new(&schema, Vec::new()).map_err(avro_write_err)?;
+    write_manifest_avro_with_schema(entries, &manifest_schema_v2_unpartitioned(), false)
+}
+
+/// Write a manifest whose partition struct carries `region` / `bucket` values
+/// taken from `DataFileEntry::partition` (test helper).
+pub fn write_manifest_avro_partitioned(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
+    write_manifest_avro_with_schema(entries, &manifest_schema_v2_partitioned_region(), true)
+}
+
+fn write_manifest_avro_with_schema(
+    entries: &[ManifestEntryWrite],
+    schema: &Schema,
+    partitioned: bool,
+) -> Result<Vec<u8>> {
+    let mut writer = Writer::new(schema, Vec::new()).map_err(avro_write_err)?;
     for entry in entries {
         let mut record = Record::new(writer.schema()).ok_or_else(|| {
             Error::internal("cannot create Avro record for Iceberg manifest entry")
         })?;
         record.put("status", entry.status);
         record.put("snapshot_id", Value::Union(1, Box::new(Value::Long(1))));
-        record.put("sequence_number", Value::Union(1, Box::new(Value::Long(0))));
+        record.put(
+            "sequence_number",
+            match entry.sequence_number {
+                Some(seq) => Value::Union(1, Box::new(Value::Long(seq))),
+                None => Value::Union(0, Box::new(Value::Null)),
+            },
+        );
         record.put(
             "file_sequence_number",
-            Value::Union(1, Box::new(Value::Long(0))),
+            match entry.sequence_number {
+                Some(seq) => Value::Union(1, Box::new(Value::Long(seq))),
+                None => Value::Union(0, Box::new(Value::Null)),
+            },
         );
 
         let content = match entry.file.content {
@@ -674,10 +804,10 @@ pub fn write_manifest_avro(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
             .file
             .lower_bounds
             .iter()
-            .map(|(id, text)| {
+            .map(|(id, bytes)| {
                 Value::Record(vec![
                     ("key".to_owned(), Value::Int(*id)),
-                    ("value".to_owned(), Value::Bytes(text.as_bytes().to_vec())),
+                    ("value".to_owned(), Value::Bytes(bytes.clone())),
                 ])
             })
             .collect::<Vec<_>>();
@@ -685,12 +815,40 @@ pub fn write_manifest_avro(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
             .file
             .upper_bounds
             .iter()
-            .map(|(id, text)| {
+            .map(|(id, bytes)| {
                 Value::Record(vec![
                     ("key".to_owned(), Value::Int(*id)),
-                    ("value".to_owned(), Value::Bytes(text.as_bytes().to_vec())),
+                    ("value".to_owned(), Value::Bytes(bytes.clone())),
                 ])
             })
+            .collect::<Vec<_>>();
+        let value_counts = entry
+            .file
+            .value_counts
+            .iter()
+            .map(|(id, n)| {
+                Value::Record(vec![
+                    ("key".to_owned(), Value::Int(*id)),
+                    ("value".to_owned(), Value::Long(*n)),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let null_value_counts = entry
+            .file
+            .null_value_counts
+            .iter()
+            .map(|(id, n)| {
+                Value::Record(vec![
+                    ("key".to_owned(), Value::Int(*id)),
+                    ("value".to_owned(), Value::Long(*n)),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let equality_ids = entry
+            .file
+            .equality_ids
+            .iter()
+            .map(|id| Value::Int(*id))
             .collect::<Vec<_>>();
         let data_file = Value::Record(vec![
             ("content".to_owned(), Value::Int(content)),
@@ -699,7 +857,26 @@ pub fn write_manifest_avro(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
                 Value::String(entry.file.file_path.clone()),
             ),
             ("file_format".to_owned(), Value::String(format.to_owned())),
-            ("partition".to_owned(), Value::Record(Vec::new())),
+            (
+                "partition".to_owned(),
+                if partitioned {
+                    let region = match entry.file.partition.get("region") {
+                        Some(v) => Value::Union(1, Box::new(Value::String(v.clone()))),
+                        None => Value::Union(0, Box::new(Value::Null)),
+                    };
+                    let bucket = match entry.file.partition.get("bucket").map(|v| v.parse::<i32>())
+                    {
+                        Some(Ok(v)) => Value::Union(1, Box::new(Value::Int(v))),
+                        _ => Value::Union(0, Box::new(Value::Null)),
+                    };
+                    Value::Record(vec![
+                        ("region".to_owned(), region),
+                        ("bucket".to_owned(), bucket),
+                    ])
+                } else {
+                    Value::Record(Vec::new())
+                },
+            ),
             (
                 "record_count".to_owned(),
                 Value::Long(entry.file.record_count),
@@ -714,11 +891,19 @@ pub fn write_manifest_avro(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
             ),
             (
                 "value_counts".to_owned(),
-                Value::Union(0, Box::new(Value::Null)),
+                if value_counts.is_empty() {
+                    Value::Union(0, Box::new(Value::Null))
+                } else {
+                    Value::Union(1, Box::new(Value::Array(value_counts)))
+                },
             ),
             (
                 "null_value_counts".to_owned(),
-                Value::Union(0, Box::new(Value::Null)),
+                if null_value_counts.is_empty() {
+                    Value::Union(0, Box::new(Value::Null))
+                } else {
+                    Value::Union(1, Box::new(Value::Array(null_value_counts)))
+                },
             ),
             (
                 "nan_value_counts".to_owned(),
@@ -750,7 +935,11 @@ pub fn write_manifest_avro(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
             ),
             (
                 "equality_ids".to_owned(),
-                Value::Union(0, Box::new(Value::Null)),
+                if equality_ids.is_empty() {
+                    Value::Union(0, Box::new(Value::Null))
+                } else {
+                    Value::Union(1, Box::new(Value::Array(equality_ids)))
+                },
             ),
             (
                 "sort_order_id".to_owned(),
@@ -779,9 +968,13 @@ mod tests {
             file_format: IcebergFileFormat::Parquet,
             record_count: 3,
             file_size_in_bytes: 128,
+            sequence_number: 0,
+            equality_ids: Vec::new(),
             partition: BTreeMap::new(),
-            lower_bounds: BTreeMap::from([(1, "1".to_owned())]),
-            upper_bounds: BTreeMap::from([(1, "3".to_owned())]),
+            lower_bounds: BTreeMap::from([(1, 1i64.to_le_bytes().to_vec())]),
+            upper_bounds: BTreeMap::from([(1, 3i64.to_le_bytes().to_vec())]),
+            value_counts: BTreeMap::new(),
+            null_value_counts: BTreeMap::new(),
         }
     }
 
@@ -790,14 +983,17 @@ mod tests {
         let manifest_bytes = write_manifest_avro(&[
             ManifestEntryWrite {
                 status: 1,
+                sequence_number: Some(0),
                 file: sample_data_file("file:///tmp/a.parquet"),
             },
             ManifestEntryWrite {
                 status: 2,
+                sequence_number: Some(0),
                 file: sample_data_file("file:///tmp/deleted.parquet"),
             },
             ManifestEntryWrite {
                 status: 0,
+                sequence_number: Some(0),
                 file: sample_data_file("file:///tmp/b.parquet"),
             },
         ])
@@ -809,13 +1005,18 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].file_path, "file:///tmp/a.parquet");
         assert_eq!(files[1].file_path, "file:///tmp/b.parquet");
-        assert_eq!(files[0].lower_bounds.get(&1).map(String::as_str), Some("1"));
+        assert_eq!(
+            files[0].lower_bounds.get(&1).map(Vec::as_slice),
+            Some(1i64.to_le_bytes().as_slice())
+        );
 
         let list_bytes = write_manifest_list_avro(&[ManifestFileEntry {
             manifest_path: "file:///tmp/snap.avro".to_owned(),
             manifest_length: manifest_bytes.len() as i64,
             partition_spec_id: 0,
             content: ManifestContent::Data,
+            sequence_number: 0,
+            min_sequence_number: 0,
             added_files_count: Some(1),
             existing_files_count: Some(1),
             deleted_files_count: Some(1),
@@ -845,6 +1046,8 @@ mod tests {
             manifest_length: 1,
             partition_spec_id: 0,
             content: ManifestContent::Deletes,
+            sequence_number: 3,
+            min_sequence_number: 3,
             added_files_count: Some(1),
             existing_files_count: Some(0),
             deleted_files_count: Some(0),
@@ -859,7 +1062,27 @@ mod tests {
     fn rejects_position_delete_data_file() {
         let mut file = sample_data_file("file:///tmp/pos.parquet");
         file.content = DataFileContent::PositionDeletes;
-        let bytes = write_manifest_avro(&[ManifestEntryWrite { status: 1, file }]).unwrap();
+        let bytes = write_manifest_avro(&[ManifestEntryWrite {
+            status: 1,
+            sequence_number: None,
+            file,
+        }])
+        .unwrap();
+        let error = AvroManifestReader.read_manifest(&bytes).unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn rejects_equality_delete_data_file() {
+        let mut file = sample_data_file("file:///tmp/eq.parquet");
+        file.content = DataFileContent::EqualityDeletes;
+        file.equality_ids = vec![1];
+        let bytes = write_manifest_avro(&[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(1),
+            file,
+        }])
+        .unwrap();
         let error = AvroManifestReader.read_manifest(&bytes).unwrap_err();
         assert_eq!(error.kind(), &ErrorKind::Unsupported);
     }
@@ -868,7 +1091,12 @@ mod tests {
     fn rejects_non_parquet_format() {
         let mut file = sample_data_file("file:///tmp/x.avro");
         file.file_format = IcebergFileFormat::Other;
-        let bytes = write_manifest_avro(&[ManifestEntryWrite { status: 1, file }]).unwrap();
+        let bytes = write_manifest_avro(&[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(0),
+            file,
+        }])
+        .unwrap();
         let error = AvroManifestReader.read_manifest(&bytes).unwrap_err();
         assert_eq!(error.kind(), &ErrorKind::Unsupported);
     }

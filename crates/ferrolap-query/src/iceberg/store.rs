@@ -18,6 +18,9 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use super::s3_sandbox::{S3Location, S3WarehouseSandbox};
 use super::sandbox::WarehouseSandbox;
 
+/// Maximum bytes allowed for metadata.json / Manifest List / Manifest objects (16 MiB).
+pub const MAX_METADATA_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Resolved location inside a warehouse sandbox (local path or S3 object).
 #[derive(Clone, Debug)]
 pub enum ResolvedLocation {
@@ -169,8 +172,29 @@ impl IcebergObjectReader {
         base: &ResolvedLocation,
         what: &str,
     ) -> Result<Bytes> {
+        self.read_bytes_limited(location, base, what, None).await
+    }
+
+    /// Read bytes with an optional size cap. Metadata / Manifest callers should
+    /// pass [`MAX_METADATA_OBJECT_BYTES`].
+    pub async fn read_bytes_limited(
+        &self,
+        location: &str,
+        base: &ResolvedLocation,
+        what: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Bytes> {
         let resolved = self.resolve_in_sandbox(location, base, what)?;
-        self.read_resolved(&resolved, what).await
+        let bytes = self.read_resolved(&resolved, what).await?;
+        if let Some(limit) = max_bytes
+            && bytes.len() > limit
+        {
+            return Err(Error::invalid_argument(format!(
+                "Iceberg {what} at {} exceeds size limit ({limit} bytes)",
+                resolved.display()
+            )));
+        }
+        Ok(bytes)
     }
 
     /// Read bytes for an already-resolved location.
@@ -487,5 +511,36 @@ mod tests {
         assert!(!text.contains("super-secret-value"));
         assert!(!text.contains("AKIA_TEST_KEY"));
         assert!(text.contains("s3://bkt/wh"));
+    }
+
+    #[test]
+    fn rejects_oversized_local_metadata_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrolap-iceberg-size-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.meta");
+        std::fs::write(&path, vec![b'x'; MAX_METADATA_OBJECT_BYTES + 8]).unwrap();
+        let reader = IcebergObjectReader::local(dir.to_str().unwrap()).unwrap();
+        let base = ResolvedLocation::Local(dir.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(reader.read_bytes_limited(
+                &path.to_string_lossy(),
+                &base,
+                "metadata.json",
+                Some(MAX_METADATA_OBJECT_BYTES),
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds size limit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

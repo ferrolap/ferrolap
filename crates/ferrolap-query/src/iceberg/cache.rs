@@ -297,7 +297,24 @@ impl IcebergMetadataCache {
         self.inner.lock().unwrap().immutable.len()
     }
 
-    /// Mark every table-location entry as past TTL (acceptance / unit tests).
+    /// Mark table-location entries of one catalog as past TTL (acceptance / unit tests).
+    ///
+    /// Scoped to `catalog_name` so tests running in parallel do not expire each
+    /// other's entries. Public because session-crate unit tests call it.
+    pub fn test_expire_table_locations_for_catalog(&self, catalog_name: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        let past = Instant::now()
+            .checked_sub(TABLE_LOCATION_TTL + Duration::from_secs(1))
+            .expect("clock must allow subtracting table TTL");
+        for (key, entry) in guard.table_locations.iter_mut() {
+            if key.catalog_name == catalog_name {
+                entry.loaded_at = past;
+            }
+        }
+    }
+
+    /// Mark every table-location entry as past TTL (unit tests).
+    #[cfg(test)]
     pub fn test_expire_all_table_locations(&self) {
         let mut guard = self.inner.lock().unwrap();
         let past = Instant::now()

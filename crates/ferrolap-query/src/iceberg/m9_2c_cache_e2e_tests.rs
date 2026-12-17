@@ -259,7 +259,7 @@ async fn rest_table_cache_ttl_expiry_reloads_from_rest() {
         .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    global_cache().test_expire_all_table_locations();
+    global_cache().test_expire_table_locations_for_catalog(catalog_name);
     load_external_table(catalog.as_ref(), catalog_name, "ns", "t")
         .await
         .unwrap();

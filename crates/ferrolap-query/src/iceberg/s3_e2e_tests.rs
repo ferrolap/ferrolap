@@ -50,15 +50,20 @@ fn seed_iceberg_table(fake: &FakeS3, bucket: &str, warehouse_prefix: &str) -> St
 
     let entry = ManifestEntryWrite {
         status: 1,
+        sequence_number: Some(0),
         file: DataFileEntry {
             content: DataFileContent::Data,
             file_path: data_uri.clone(),
             file_format: IcebergFileFormat::Parquet,
             record_count: 3,
             file_size_in_bytes: parquet.len() as i64,
+            sequence_number: 0,
+            equality_ids: Vec::new(),
             partition: Default::default(),
             lower_bounds: Default::default(),
             upper_bounds: Default::default(),
+            value_counts: Default::default(),
+            null_value_counts: Default::default(),
         },
     };
     let manifest_bytes = write_manifest_avro(&[entry]).unwrap();
@@ -71,6 +76,8 @@ fn seed_iceberg_table(fake: &FakeS3, bucket: &str, warehouse_prefix: &str) -> St
         manifest_length: manifest_bytes.len() as i64,
         partition_spec_id: 0,
         content: ManifestContent::Data,
+        sequence_number: 0,
+        min_sequence_number: 0,
         added_files_count: Some(1),
         existing_files_count: Some(0),
         deleted_files_count: Some(0),

@@ -9,11 +9,14 @@ pub mod provider;
 pub mod rest;
 pub mod s3_sandbox;
 pub mod sandbox;
+pub mod stats;
 pub mod store;
 pub mod version;
 
 #[cfg(test)]
 mod fake_s3;
+#[cfg(test)]
+mod m9_2b_tests;
 #[cfg(test)]
 mod m9_2c_cache_e2e_tests;
 #[cfg(test)]
@@ -26,28 +29,33 @@ pub mod types;
 
 pub use avro_manifest::{
     AvroManifestReader, ManifestEntryWrite, looks_like_avro, write_manifest_avro,
-    write_manifest_list_avro,
+    write_manifest_avro_partitioned, write_manifest_list_avro,
 };
 pub use cache::{
     IcebergMetadataCache, TABLE_LOCATION_MAX_ENTRIES, TABLE_LOCATION_TTL, global_cache,
     invalidate_catalog,
 };
 pub use json_manifest::{parse_manifest_json, parse_manifest_list_json};
+pub use manifest::apply_inherited_sequence_numbers;
 pub use manifest::{DefaultManifestReader, IcebergManifestReader, MemoryManifestReader};
 pub use meta::{
-    IcebergField, IcebergSchema, IcebergSnapshot, IcebergTableMetadata, iceberg_schema_to_arrow,
-    parse_metadata_json,
+    IcebergField, IcebergPartitionField, IcebergPartitionSpec, IcebergSchema, IcebergSnapshot,
+    IcebergTableMetadata, iceberg_schema_to_arrow, parse_metadata_json,
 };
 pub use provider::{
-    ExternalIcebergCatalogProvider, IcebergTableProvider, memory_table_provider, plan_data_files,
+    ExternalIcebergCatalogProvider, IcebergTableProvider, PlannedIcebergFiles,
+    memory_table_provider, plan_data_files, plan_scan_files,
 };
 pub use rest::IcebergRestClient;
 pub use s3_sandbox::{S3Location, S3WarehouseSandbox};
 pub use sandbox::WarehouseSandbox;
-pub use store::{IcebergObjectReader, ResolvedLocation, wants_s3_backend};
+pub use stats::{PrunedFiles, decode_bound, encode_bound_i64, encode_bound_string, prune_files};
+pub use store::{
+    IcebergObjectReader, MAX_METADATA_OBJECT_BYTES, ResolvedLocation, wants_s3_backend,
+};
 pub use types::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
-    PartitionFieldSummary,
+    PartitionFieldSummary, PruneMetrics,
 };
 pub use version::{parse_metadata_version, pick_metadata_filename};
 
@@ -257,20 +265,19 @@ async fn load_external_table_local(
         let bytes = cached_local_bytes(catalog_name, &loc, &path, "manifest")?;
         manifest_bytes.insert(manifest.manifest_path.clone(), bytes);
     }
-    let files = plan_data_files(&metadata, &reader, &manifest_list_bytes, &manifest_bytes)?;
-    let files = files
-        .into_iter()
-        .map(|mut file| {
+    let mut planned = plan_scan_files(&metadata, &reader, &manifest_list_bytes, &manifest_bytes)?;
+    for file in planned.data_files.iter_mut() {
+        let resolved = sandbox.resolve_existing(&file.file_path, &table_root, "data file")?;
+        file.file_path = resolved.to_string_lossy().into_owned();
+    }
+    for files in planned.files_by_manifest.values_mut() {
+        for file in files.iter_mut() {
             let resolved = sandbox.resolve_existing(&file.file_path, &table_root, "data file")?;
             file.file_path = resolved.to_string_lossy().into_owned();
-            Ok(file)
-        })
-        .collect::<Result<Vec<_>>>()?;
+        }
+    }
     Ok(Arc::new(IcebergTableProvider::with_sandbox(
-        metadata.arrow_schema()?,
-        files,
-        sandbox,
-        table_root,
+        metadata, planned, sandbox, table_root,
     )?))
 }
 
@@ -433,23 +440,24 @@ async fn load_external_table_s3(
         .await?;
         manifest_bytes.insert(manifest.manifest_path.clone(), bytes.to_vec());
     }
-    let files = plan_data_files(
+    let mut planned = plan_scan_files(
         &metadata,
         &list_reader,
         &manifest_list_bytes,
         &manifest_bytes,
     )?;
-    let mut resolved_files = Vec::with_capacity(files.len());
-    for mut file in files {
+    for file in planned.data_files.iter_mut() {
         let resolved = reader.resolve_in_sandbox(&file.file_path, &table_root, "data file")?;
         file.file_path = resolved.display();
-        resolved_files.push(file);
+    }
+    for files in planned.files_by_manifest.values_mut() {
+        for file in files.iter_mut() {
+            let resolved = reader.resolve_in_sandbox(&file.file_path, &table_root, "data file")?;
+            file.file_path = resolved.display();
+        }
     }
     Ok(Arc::new(IcebergTableProvider::with_object_reader(
-        metadata.arrow_schema()?,
-        resolved_files,
-        reader,
-        table_root,
+        metadata, planned, reader, table_root,
     )?))
 }
 
@@ -518,7 +526,10 @@ async fn cached_object_bytes_async(
     if let Some(entry) = cache::global_cache().get_immutable(&key) {
         return Ok(entry.bytes);
     }
-    let bytes = reader.read_resolved(&resolved, what).await?;
+    // Miss path keeps main's 16 MiB metadata/manifest size cap.
+    let bytes = reader
+        .read_bytes_limited(location, base, what, Some(MAX_METADATA_OBJECT_BYTES))
+        .await?;
     cache::global_cache().put_immutable(
         key,
         cache::ImmutableObjectEntry {

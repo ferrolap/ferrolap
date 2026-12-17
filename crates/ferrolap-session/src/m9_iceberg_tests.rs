@@ -89,9 +89,13 @@ fn data_file_entry(path: &std::path::Path, record_count: i64) -> DataFileEntry {
         file_format: IcebergFileFormat::Parquet,
         record_count,
         file_size_in_bytes: meta.len() as i64,
+        sequence_number: 0,
+        equality_ids: Vec::new(),
         partition: Default::default(),
         lower_bounds: Default::default(),
         upper_bounds: Default::default(),
+        value_counts: Default::default(),
+        null_value_counts: Default::default(),
     }
 }
 
@@ -106,12 +110,14 @@ fn write_iceberg_table_avro(
     for (path, count) in live_files {
         entries.push(ManifestEntryWrite {
             status: 1,
+            sequence_number: Some(0),
             file: data_file_entry(path, *count),
         });
     }
     for (path, count) in deleted_files {
         entries.push(ManifestEntryWrite {
             status: 2,
+            sequence_number: Some(0),
             file: data_file_entry(path, *count),
         });
     }
@@ -123,6 +129,8 @@ fn write_iceberg_table_avro(
         manifest_length: manifest_bytes.len() as i64,
         partition_spec_id: 0,
         content: ManifestContent::Data,
+        sequence_number: 0,
+        min_sequence_number: 0,
         added_files_count: Some(live_files.len() as i32),
         existing_files_count: Some(0),
         deleted_files_count: Some(deleted_files.len() as i32),
@@ -373,6 +381,7 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
         fs::create_dir_all(&metadata_dir).unwrap();
         let manifest_bytes = write_manifest_avro(&[ManifestEntryWrite {
             status: 1,
+            sequence_number: Some(0),
             file: data_file_entry(&data, 3),
         }])
         .unwrap();
@@ -383,6 +392,8 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
             manifest_length: manifest_bytes.len() as i64,
             partition_spec_id: 0,
             content: ManifestContent::Deletes,
+            sequence_number: 0,
+            min_sequence_number: 0,
             added_files_count: Some(1),
             existing_files_count: Some(0),
             deleted_files_count: Some(0),
@@ -418,8 +429,12 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
         fs::create_dir_all(&metadata_dir).unwrap();
         let mut file = data_file_entry(&data, 3);
         file.content = DataFileContent::PositionDeletes;
-        let manifest_bytes =
-            write_manifest_avro(&[ManifestEntryWrite { status: 1, file }]).unwrap();
+        let manifest_bytes = write_manifest_avro(&[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(0),
+            file,
+        }])
+        .unwrap();
         let manifest_path = metadata_dir.join("m.avro");
         fs::write(&manifest_path, &manifest_bytes).unwrap();
         let list_bytes = write_manifest_list_avro(&[ManifestFileEntry {
@@ -427,6 +442,8 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
             manifest_length: manifest_bytes.len() as i64,
             partition_spec_id: 0,
             content: ManifestContent::Data,
+            sequence_number: 0,
+            min_sequence_number: 0,
             added_files_count: Some(1),
             existing_files_count: Some(0),
             deleted_files_count: Some(0),
@@ -712,7 +729,7 @@ async fn m9_2c_rest_cache_hit_ttl_and_sql_drop() {
         "second SELECT must hit table-location cache"
     );
 
-    global_cache().test_expire_all_table_locations();
+    global_cache().test_expire_table_locations_for_catalog(catalog_name);
     let ids3 = column_i64(
         &session,
         &format!("SELECT id FROM {catalog_name}.ns.t ORDER BY id"),

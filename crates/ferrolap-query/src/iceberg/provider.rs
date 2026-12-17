@@ -1,14 +1,23 @@
-//! Iceberg TableProvider mounted on DataFusion (M9-1A / M9-2A).
+//! Iceberg TableProvider with partition / stats pruning (M9-2B).
+//!
+//! Iceberg delete files (position / equality deletes) are out of scope for the
+//! second slice: snapshots that reference them are rejected with `Unsupported`.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use super::manifest::{
+    IcebergManifestReader, MemoryManifestReader, apply_inherited_sequence_numbers,
+};
+use super::meta::IcebergTableMetadata;
+use super::stats::prune_files;
 use super::store::{IcebergObjectReader, ResolvedLocation};
-use super::{
-    DataFileContent, DataFileEntry, IcebergFileFormat, IcebergTableMetadata, parse_metadata_json,
+use super::types::{
+    DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
+    PruneMetrics,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -27,41 +36,81 @@ use ferrolap_common::{Error, Result};
 use futures::stream;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-use super::manifest::{IcebergManifestReader, MemoryManifestReader};
+/// Planned Iceberg snapshot files after sequence inheritance.
+#[derive(Clone, Debug)]
+pub struct PlannedIcebergFiles {
+    /// Manifest list entries (with sequence numbers).
+    pub manifests: Vec<ManifestFileEntry>,
+    /// Files keyed by manifest path (sequence numbers inherited).
+    pub files_by_manifest: BTreeMap<String, Vec<DataFileEntry>>,
+    /// Flattened data files.
+    pub data_files: Vec<DataFileEntry>,
+}
 
 /// Resolve data files for a table using metadata + manifest reader.
-pub fn plan_data_files(
+///
+/// Delete manifests (`content = 1`) and position / equality delete files
+/// (`content = 1` / `2`) are rejected with `Unsupported`.
+pub fn plan_scan_files(
     _metadata: &IcebergTableMetadata,
     reader: &dyn IcebergManifestReader,
     manifest_list_bytes: &[u8],
     manifest_bytes_by_path: &BTreeMap<String, Vec<u8>>,
-) -> Result<Vec<DataFileEntry>> {
+) -> Result<PlannedIcebergFiles> {
     let manifests = reader.read_manifest_list(manifest_list_bytes)?;
-    let mut files = Vec::new();
-    for manifest in manifests {
+    if manifests
+        .iter()
+        .any(|manifest| manifest.content == ManifestContent::Deletes)
+    {
+        return Err(Error::unsupported(
+            "Iceberg delete manifests are unsupported in M9",
+        ));
+    }
+    let mut files_by_manifest = BTreeMap::new();
+    let mut data_files = Vec::new();
+    for manifest in &manifests {
         let bytes = manifest_bytes_by_path
             .get(&manifest.manifest_path)
             .map(|bytes| bytes.as_slice())
             .unwrap_or(manifest.manifest_path.as_bytes());
-        files.extend(reader.read_manifest(bytes)?);
+        let mut files = reader.read_manifest(bytes)?;
+        apply_inherited_sequence_numbers(manifest, &mut files);
+        for file in &files {
+            if file.content != DataFileContent::Data {
+                return Err(Error::unsupported(
+                    "Iceberg delete files are unsupported in M9",
+                ));
+            }
+            if file.file_format != IcebergFileFormat::Parquet {
+                return Err(Error::unsupported(
+                    "only Parquet Iceberg data files are supported in M9",
+                ));
+            }
+            data_files.push(file.clone());
+        }
+        files_by_manifest.insert(manifest.manifest_path.clone(), files);
     }
-    if files
-        .iter()
-        .any(|file| !matches!(file.content, DataFileContent::Data))
-    {
-        return Err(Error::unsupported(
-            "Iceberg snapshots with delete files are unsupported in M9",
-        ));
-    }
-    if files
-        .iter()
-        .any(|file| file.file_format != IcebergFileFormat::Parquet)
-    {
-        return Err(Error::unsupported(
-            "only Parquet Iceberg data files are supported in M9",
-        ));
-    }
-    Ok(files)
+    Ok(PlannedIcebergFiles {
+        manifests,
+        files_by_manifest,
+        data_files,
+    })
+}
+
+/// Plan data files only (errors with `Unsupported` if deletes are present).
+pub fn plan_data_files(
+    metadata: &IcebergTableMetadata,
+    reader: &dyn IcebergManifestReader,
+    manifest_list_bytes: &[u8],
+    manifest_bytes_by_path: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<DataFileEntry>> {
+    let planned = plan_scan_files(
+        metadata,
+        reader,
+        manifest_list_bytes,
+        manifest_bytes_by_path,
+    )?;
+    Ok(planned.data_files)
 }
 
 enum ScanBackend {
@@ -70,7 +119,7 @@ enum ScanBackend {
         sandbox: super::sandbox::WarehouseSandbox,
         table_root: PathBuf,
     },
-    /// S3/MinIO objects; bytes are fetched during \`scan\`.
+    /// S3/MinIO objects; bytes are fetched during `scan`.
     Object {
         reader: IcebergObjectReader,
         table_root: ResolvedLocation,
@@ -80,20 +129,42 @@ enum ScanBackend {
 /// Iceberg table as a DataFusion TableProvider.
 pub struct IcebergTableProvider {
     schema: SchemaRef,
-    files: Vec<DataFileEntry>,
+    metadata: Option<IcebergTableMetadata>,
+    manifests: Vec<ManifestFileEntry>,
+    files_by_manifest: BTreeMap<String, Vec<DataFileEntry>>,
+    data_files: Vec<DataFileEntry>,
     backend: Option<ScanBackend>,
+    /// Last prune metrics observed by `scan` (for tests).
+    last_prune: Mutex<PruneMetrics>,
 }
 
 impl fmt::Debug for IcebergTableProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IcebergTableProvider")
-            .field("files", &self.files.len())
+            .field("data_files", &self.data_files.len())
             .finish_non_exhaustive()
     }
 }
 
 impl IcebergTableProvider {
-    /// Build from an Arrow schema and planned data files.
+    /// Build from planned files (no sandbox / object backend).
+    pub fn from_planned(
+        metadata: IcebergTableMetadata,
+        planned: PlannedIcebergFiles,
+    ) -> Result<Self> {
+        let schema = metadata.arrow_schema()?;
+        Ok(Self {
+            schema,
+            metadata: Some(metadata),
+            manifests: planned.manifests,
+            files_by_manifest: planned.files_by_manifest,
+            data_files: planned.data_files,
+            backend: None,
+            last_prune: Mutex::new(PruneMetrics::default()),
+        })
+    }
+
+    /// Build from an Arrow schema and planned data files (tests / legacy).
     pub fn new(schema: SchemaRef, files: Vec<DataFileEntry>) -> Result<Self> {
         if files
             .iter()
@@ -105,20 +176,23 @@ impl IcebergTableProvider {
         }
         Ok(Self {
             schema,
-            files,
+            metadata: None,
+            manifests: Vec::new(),
+            files_by_manifest: BTreeMap::new(),
+            data_files: files,
             backend: None,
+            last_prune: Mutex::new(PruneMetrics::default()),
         })
     }
 
-    /// Build a provider whose Parquet files are confined to \`sandbox\`
-    /// (relative data paths resolve against \`table_root\`).
+    /// Build a provider whose Parquet files are confined to `sandbox`.
     pub fn with_sandbox(
-        schema: SchemaRef,
-        files: Vec<DataFileEntry>,
+        metadata: IcebergTableMetadata,
+        planned: PlannedIcebergFiles,
         sandbox: super::sandbox::WarehouseSandbox,
         table_root: PathBuf,
     ) -> Result<Self> {
-        let mut provider = Self::new(schema, files)?;
+        let mut provider = Self::from_planned(metadata, planned)?;
         provider.backend = Some(ScanBackend::Local {
             sandbox,
             table_root,
@@ -126,16 +200,21 @@ impl IcebergTableProvider {
         Ok(provider)
     }
 
-    /// Build a provider that reads Parquet via \`IcebergObjectReader\` (S3/MinIO).
+    /// Build a provider that reads Parquet via `IcebergObjectReader` (S3/MinIO).
     pub fn with_object_reader(
-        schema: SchemaRef,
-        files: Vec<DataFileEntry>,
+        metadata: IcebergTableMetadata,
+        planned: PlannedIcebergFiles,
         reader: IcebergObjectReader,
         table_root: ResolvedLocation,
     ) -> Result<Self> {
-        let mut provider = Self::new(schema, files)?;
+        let mut provider = Self::from_planned(metadata, planned)?;
         provider.backend = Some(ScanBackend::Object { reader, table_root });
         Ok(provider)
+    }
+
+    /// Last prune metrics from the most recent `scan` call.
+    pub fn last_prune_metrics(&self) -> PruneMetrics {
+        *self.last_prune.lock().unwrap()
     }
 }
 
@@ -210,14 +289,34 @@ impl TableProvider for IcebergTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let _ = filters;
+        // Partition / stats pruning when we have full manifest metadata.
+        let (data_files, metrics) = match &self.metadata {
+            Some(metadata) if !self.manifests.is_empty() => {
+                let pruned =
+                    prune_files(metadata, &self.manifests, &self.files_by_manifest, filters)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                (pruned.data_files, pruned.metrics)
+            }
+            _ => (
+                self.data_files.clone(),
+                PruneMetrics {
+                    manifests_total: 0,
+                    manifests_pruned: 0,
+                    files_total: self.data_files.len(),
+                    files_pruned: 0,
+                },
+            ),
+        };
+        *self.last_prune.lock().unwrap() = metrics;
+
+        // Column projection stays with StreamingTableExec, as before M9-2B.
         let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::new();
         match &self.backend {
             Some(ScanBackend::Local {
                 sandbox,
                 table_root,
             }) => {
-                for file in &self.files {
+                for file in &data_files {
                     let path = sandbox
                         .resolve_existing(&file.file_path, table_root, "data file")
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -228,7 +327,7 @@ impl TableProvider for IcebergTableProvider {
                 }
             }
             Some(ScanBackend::Object { reader, table_root }) => {
-                for file in &self.files {
+                for file in &data_files {
                     let bytes = reader
                         .read_bytes(&file.file_path, table_root, "data file")
                         .await
@@ -241,7 +340,7 @@ impl TableProvider for IcebergTableProvider {
                 }
             }
             None => {
-                for file in &self.files {
+                for file in &data_files {
                     partitions.push(Arc::new(ParquetFilePartition {
                         schema: Arc::clone(&self.schema),
                         path: strip_file_uri(&file.file_path),
@@ -352,15 +451,14 @@ pub fn memory_table_provider(
     manifest_reader: &MemoryManifestReader,
     manifest_list_bytes: &[u8],
 ) -> Result<Arc<dyn TableProvider>> {
-    let metadata = parse_metadata_json(metadata_json)?;
-    let files = plan_data_files(
+    let metadata = super::parse_metadata_json(metadata_json)?;
+    let planned = plan_scan_files(
         &metadata,
         manifest_reader,
         manifest_list_bytes,
         &BTreeMap::new(),
     )?;
-    Ok(Arc::new(IcebergTableProvider::new(
-        metadata.arrow_schema()?,
-        files,
+    Ok(Arc::new(IcebergTableProvider::from_planned(
+        metadata, planned,
     )?))
 }

@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 mod catalog;
+pub mod distributed;
 pub mod iceberg;
 mod information_schema;
 mod nlj_spill;
