@@ -308,26 +308,26 @@ pub fn merge_read_columns(
             .collect(),
     };
     for id in equality_field_ids {
-        if let Some(name) = id_to_name.get(id) {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.clone());
-            }
+        if let Some(name) = id_to_name.get(id)
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.clone());
         }
     }
     // Always include all projected + equality columns; if still empty (COUNT
     // with no equality deletes), read a single dummy column if available so
     // row counts survive, else empty schema with row count from metadata.
-    if names.is_empty() {
-        if let Some(field) = table_schema.fields().first() {
-            names.push(field.name().clone());
-        }
+    if names.is_empty()
+        && let Some(field) = table_schema.fields().first()
+    {
+        names.push(field.name().clone());
     }
     let fields: Vec<Field> = names
         .iter()
         .map(|name| {
             table_schema
                 .field_with_name(name)
-                .map(|f| f.clone())
+                .cloned()
                 .map_err(|e| Error::invalid_argument(e.to_string()))
         })
         .collect::<Result<Vec<_>>>()?;

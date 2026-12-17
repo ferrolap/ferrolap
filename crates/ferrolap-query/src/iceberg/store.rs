@@ -186,13 +186,13 @@ impl IcebergObjectReader {
     ) -> Result<Bytes> {
         let resolved = self.resolve_in_sandbox(location, base, what)?;
         let bytes = self.read_resolved(&resolved, what).await?;
-        if let Some(limit) = max_bytes {
-            if bytes.len() > limit {
-                return Err(Error::invalid_argument(format!(
-                    "Iceberg {what} at {} exceeds size limit ({limit} bytes)",
-                    resolved.display()
-                )));
-            }
+        if let Some(limit) = max_bytes
+            && bytes.len() > limit
+        {
+            return Err(Error::invalid_argument(format!(
+                "Iceberg {what} at {} exceeds size limit ({limit} bytes)",
+                resolved.display()
+            )));
         }
         Ok(bytes)
     }

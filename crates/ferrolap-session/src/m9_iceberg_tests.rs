@@ -675,3 +675,311 @@ async fn m9_1b_rest_catalog_metadata_location_outside_warehouse_rejected_before_
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn write_parquet_rows(
+    path: &std::path::Path,
+    fields: Vec<Field>,
+    columns: Vec<Arc<dyn arrow::array::Array>>,
+) -> i64 {
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let file = fs::File::create(path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    fs::metadata(path).unwrap().len() as i64
+}
+
+fn local_entry(
+    path: &std::path::Path,
+    content: DataFileContent,
+    records: i64,
+    seq: i64,
+    equality_ids: Vec<i32>,
+    region: Option<&str>,
+) -> DataFileEntry {
+    let size = fs::metadata(path).unwrap().len() as i64;
+    let mut lower = std::collections::BTreeMap::new();
+    let mut upper = std::collections::BTreeMap::new();
+    if let Some(region) = region {
+        lower.insert(2, region.as_bytes().to_vec());
+        upper.insert(2, region.as_bytes().to_vec());
+    }
+    DataFileEntry {
+        content,
+        file_path: format!("file://{}", path.display()),
+        file_format: IcebergFileFormat::Parquet,
+        record_count: records,
+        file_size_in_bytes: size,
+        sequence_number: seq,
+        equality_ids,
+        partition: Default::default(),
+        lower_bounds: lower,
+        upper_bounds: upper,
+        value_counts: Default::default(),
+        null_value_counts: Default::default(),
+    }
+}
+
+fn pos_schema() -> Vec<Field> {
+    vec![
+        Field::new("file_path", DataType::Utf8, false),
+        Field::new("pos", DataType::Int64, false),
+    ]
+}
+
+fn data_fields() -> Vec<Field> {
+    vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("name", DataType::Utf8, true),
+    ]
+}
+
+fn write_pos(path: &std::path::Path, file_path: &str, pos: i64) {
+    write_parquet_rows(
+        path,
+        pos_schema(),
+        vec![
+            Arc::new(StringArray::from(vec![file_path])),
+            Arc::new(Int64Array::from(vec![pos])),
+        ],
+    );
+}
+
+fn write_local_delete_table(root: &std::path::Path) -> std::path::PathBuf {
+    let east = root.join("data").join("east.parquet");
+    let west = root.join("data").join("west.parquet");
+    write_parquet_rows(
+        &east,
+        data_fields(),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["east", "east"])),
+            Arc::new(StringArray::from(vec!["a", "b"])),
+        ],
+    );
+    write_parquet_rows(
+        &west,
+        data_fields(),
+        vec![
+            Arc::new(Int64Array::from(vec![3, 4])),
+            Arc::new(StringArray::from(vec!["west", "west"])),
+            Arc::new(StringArray::from(vec!["c", "d"])),
+        ],
+    );
+    let east_uri = format!("file://{}", east.display());
+    let west_uri = format!("file://{}", west.display());
+
+    let pos = root.join("data").join("pos.parquet");
+    write_pos(&pos, &east_uri, 0);
+    let stale = root.join("data").join("pos-stale.parquet");
+    write_pos(&stale, &west_uri, 0);
+    let other = root.join("data").join("pos-other.parquet");
+    write_pos(&other, "file:///no/such/other.parquet", 1);
+
+    let eq = root.join("data").join("eq.parquet");
+    write_parquet_rows(
+        &eq,
+        vec![Field::new("id", DataType::Int64, false)],
+        vec![Arc::new(Int64Array::from(vec![4i64]))],
+    );
+    let eq_same = root.join("data").join("eq-same.parquet");
+    write_parquet_rows(
+        &eq_same,
+        vec![Field::new("id", DataType::Int64, false)],
+        vec![Arc::new(Int64Array::from(vec![3i64]))],
+    );
+    let eq_multi = root.join("data").join("eq-multi.parquet");
+    write_parquet_rows(
+        &eq_multi,
+        vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ],
+        vec![
+            Arc::new(Int64Array::from(vec![2i64])),
+            Arc::new(StringArray::from(vec!["zzz"])),
+        ],
+    );
+
+    let metadata_dir = root.join("metadata");
+    fs::create_dir_all(&metadata_dir).unwrap();
+    let data_manifest = write_manifest_avro(&[
+        ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(1),
+            file: local_entry(&east, DataFileContent::Data, 2, 1, vec![], Some("east")),
+        },
+        ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(1),
+            file: local_entry(&west, DataFileContent::Data, 2, 1, vec![], Some("west")),
+        },
+    ])
+    .unwrap();
+    let data_manifest_path = metadata_dir.join("data.avro");
+    fs::write(&data_manifest_path, &data_manifest).unwrap();
+
+    let del_manifest = write_manifest_avro(&[
+        ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(2),
+            file: local_entry(&pos, DataFileContent::PositionDeletes, 1, 2, vec![], None),
+        },
+        ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(0),
+            file: local_entry(&stale, DataFileContent::PositionDeletes, 1, 0, vec![], None),
+        },
+        ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(2),
+            file: local_entry(&other, DataFileContent::PositionDeletes, 1, 2, vec![], None),
+        },
+        ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(2),
+            file: local_entry(&eq, DataFileContent::EqualityDeletes, 1, 2, vec![1], None),
+        },
+        ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(1),
+            file: local_entry(
+                &eq_same,
+                DataFileContent::EqualityDeletes,
+                1,
+                1,
+                vec![1],
+                None,
+            ),
+        },
+        ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(2),
+            file: local_entry(
+                &eq_multi,
+                DataFileContent::EqualityDeletes,
+                1,
+                2,
+                vec![1, 3],
+                None,
+            ),
+        },
+    ])
+    .unwrap();
+    let del_manifest_path = metadata_dir.join("del.avro");
+    fs::write(&del_manifest_path, &del_manifest).unwrap();
+
+    let list = write_manifest_list_avro(&[
+        ManifestFileEntry {
+            manifest_path: format!("file://{}", data_manifest_path.display()),
+            manifest_length: data_manifest.len() as i64,
+            partition_spec_id: 0,
+            content: ManifestContent::Data,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_files_count: Some(2),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            partitions: Vec::new(),
+        },
+        ManifestFileEntry {
+            manifest_path: format!("file://{}", del_manifest_path.display()),
+            manifest_length: del_manifest.len() as i64,
+            partition_spec_id: 0,
+            content: ManifestContent::Deletes,
+            sequence_number: 2,
+            min_sequence_number: 0,
+            added_files_count: Some(6),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            partitions: Vec::new(),
+        },
+    ])
+    .unwrap();
+    let list_path = metadata_dir.join("list.avro");
+    fs::write(&list_path, list).unwrap();
+    fs::write(
+        metadata_dir.join("v1.metadata.json"),
+        format!(
+            r#"{{
+              "format-version": 2,
+              "location": "file://{}",
+              "current-schema-id": 0,
+              "schemas": [{{"schema-id": 0, "fields": [
+                {{"id": 1, "name": "id", "required": true, "type": "long"}},
+                {{"id": 2, "name": "region", "required": true, "type": "string"}},
+                {{"id": 3, "name": "name", "required": false, "type": "string"}}
+              ]}}],
+              "default-spec-id": 0,
+              "partition-specs": [{{
+                "spec-id": 0,
+                "fields": [{{"source-id": 2, "field-id": 1000, "name": "region", "transform": "identity"}}]
+              }}],
+              "current-snapshot-id": 10,
+              "snapshots": [{{"snapshot-id": 10, "manifest-list": "file://{}", "schema-id": 0}}]
+            }}"#,
+            root.display(),
+            list_path.display()
+        ),
+    )
+    .unwrap();
+    west
+}
+
+#[tokio::test]
+async fn m9_2b_local_filesystem_deletes_and_pruning() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-2b-local-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let warehouse = tmp.join("wh");
+    let root = warehouse.join("ns").join("t");
+    let west = write_local_delete_table(&root);
+
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG icelocal PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            warehouse.display()
+        ))
+        .await
+        .unwrap();
+
+    let ids = column_i64(&session, "SELECT id FROM icelocal.ns.t ORDER BY id", "id").await;
+    // id=1 removed by position delete; id=4 removed by equality delete;
+    // id=3 kept: stale position delete and same-seq equality delete do not apply;
+    // id=2 kept: multi-column equality key (2, zzz) does not match (2, b);
+    // position delete for another file_path does not remove rows.
+    assert_eq!(ids, vec![2, 3]);
+
+    let counted = column_i64(&session, "SELECT COUNT(*) AS c FROM icelocal.ns.t", "c").await;
+    assert_eq!(counted, vec![2]);
+
+    // Corrupt west data. A pruned scan for region=east must still succeed,
+    // proving the west parquet was not read.
+    fs::write(&west, b"not-a-parquet-file").unwrap();
+    let east_ids = column_i64(
+        &session,
+        "SELECT id FROM icelocal.ns.t WHERE region = 'east' ORDER BY id",
+        "id",
+    )
+    .await;
+    assert_eq!(east_ids, vec![2]);
+
+    match session
+        .execute_sql("SELECT id FROM icelocal.ns.t ORDER BY id")
+        .await
+    {
+        Ok(_) => panic!("unpruned scan should read the corrupted west file"),
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(msg.contains("parquet") || msg.contains("invalid"), "{msg}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
