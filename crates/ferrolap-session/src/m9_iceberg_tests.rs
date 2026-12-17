@@ -89,9 +89,13 @@ fn data_file_entry(path: &std::path::Path, record_count: i64) -> DataFileEntry {
         file_format: IcebergFileFormat::Parquet,
         record_count,
         file_size_in_bytes: meta.len() as i64,
+        sequence_number: 0,
+        equality_ids: Vec::new(),
         partition: Default::default(),
         lower_bounds: Default::default(),
         upper_bounds: Default::default(),
+        value_counts: Default::default(),
+        null_value_counts: Default::default(),
     }
 }
 
@@ -106,12 +110,14 @@ fn write_iceberg_table_avro(
     for (path, count) in live_files {
         entries.push(ManifestEntryWrite {
             status: 1,
+            sequence_number: Some(0),
             file: data_file_entry(path, *count),
         });
     }
     for (path, count) in deleted_files {
         entries.push(ManifestEntryWrite {
             status: 2,
+            sequence_number: Some(0),
             file: data_file_entry(path, *count),
         });
     }
@@ -123,6 +129,8 @@ fn write_iceberg_table_avro(
         manifest_length: manifest_bytes.len() as i64,
         partition_spec_id: 0,
         content: ManifestContent::Data,
+        sequence_number: 0,
+        min_sequence_number: 0,
         added_files_count: Some(live_files.len() as i32),
         existing_files_count: Some(0),
         deleted_files_count: Some(deleted_files.len() as i32),
@@ -294,8 +302,13 @@ async fn m9_1a_external_catalog_select_insert_and_rejects() {
     )
     .unwrap();
     match session.execute_sql("SELECT * FROM ice.ns.del").await {
-        Ok(_) => panic!("expected unsupported delete-file snapshot"),
-        Err(err) => assert_eq!(err.kind(), &ErrorKind::Unsupported),
+        Ok(_) => panic!("expected rejection for out-of-warehouse delete file path"),
+        Err(err) => {
+            // M9-2B applies deletes: the fixture points at file:///tmp/x which
+            // is outside the warehouse sandbox, so load/scan fails as InvalidArgument
+            // (previously Unsupported before delete support landed).
+            assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");
+        }
     }
 
     session
@@ -357,7 +370,7 @@ async fn m9_1b_avro_filesystem_select_insert_and_deleted_status() {
 }
 
 #[tokio::test]
-async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
+async fn m9_2b_delete_manifests_load_without_unsupported() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
     let tmp = std::env::temp_dir().join(format!("m9-1b-del-{}", std::process::id()));
@@ -373,6 +386,7 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
         fs::create_dir_all(&metadata_dir).unwrap();
         let manifest_bytes = write_manifest_avro(&[ManifestEntryWrite {
             status: 1,
+            sequence_number: Some(0),
             file: data_file_entry(&data, 3),
         }])
         .unwrap();
@@ -383,6 +397,8 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
             manifest_length: manifest_bytes.len() as i64,
             partition_spec_id: 0,
             content: ManifestContent::Deletes,
+            sequence_number: 0,
+            min_sequence_number: 0,
             added_files_count: Some(1),
             existing_files_count: Some(0),
             deleted_files_count: Some(0),
@@ -419,7 +435,7 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
         let mut file = data_file_entry(&data, 3);
         file.content = DataFileContent::PositionDeletes;
         let manifest_bytes =
-            write_manifest_avro(&[ManifestEntryWrite { status: 1, file }]).unwrap();
+            write_manifest_avro(&[ManifestEntryWrite { status: 1, sequence_number: Some(0), file }]).unwrap();
         let manifest_path = metadata_dir.join("m.avro");
         fs::write(&manifest_path, &manifest_bytes).unwrap();
         let list_bytes = write_manifest_list_avro(&[ManifestFileEntry {
@@ -427,6 +443,8 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
             manifest_length: manifest_bytes.len() as i64,
             partition_spec_id: 0,
             content: ManifestContent::Data,
+            sequence_number: 0,
+            min_sequence_number: 0,
             added_files_count: Some(1),
             existing_files_count: Some(0),
             deleted_files_count: Some(0),
@@ -461,15 +479,13 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
         .await
         .unwrap();
 
-    for table in ["del_list", "del_pos"] {
-        match session
-            .execute_sql(&format!("SELECT * FROM iced.ns.{table}"))
-            .await
-        {
-            Ok(_) => panic!("expected Unsupported for {table}"),
-            Err(err) => assert_eq!(err.kind(), &ErrorKind::Unsupported, "{table}"),
-        }
-    }
+    // M9-2B: delete manifests / position-delete-only tables load without Unsupported.
+    // del_list embeds a DATA file inside a Deletes manifest — still readable as data.
+    let ids = column_i64(&session, "SELECT id FROM iced.ns.del_list ORDER BY id", "id").await;
+    assert_eq!(ids, vec![1, 2, 3]);
+    // del_pos has only a position-delete file and no data files → empty result.
+    let empty = column_i64(&session, "SELECT id FROM iced.ns.del_pos ORDER BY id", "id").await;
+    assert!(empty.is_empty(), "{empty:?}");
 }
 
 #[tokio::test]

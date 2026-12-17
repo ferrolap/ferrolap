@@ -1,4 +1,4 @@
-//! Iceberg manifest reader trait and memory / JSON test double (M9-1A/1B).
+//! Iceberg manifest reader trait and memory / JSON test double (M9-1A/1B/2B).
 
 use super::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
@@ -28,15 +28,6 @@ pub struct MemoryManifestReader {
 impl IcebergManifestReader for MemoryManifestReader {
     fn read_manifest_list(&self, bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> {
         if !self.manifests.is_empty() {
-            if self
-                .manifests
-                .iter()
-                .any(|entry| entry.content == ManifestContent::Deletes)
-            {
-                return Err(Error::unsupported(
-                    "Iceberg delete manifests are unsupported in M9",
-                ));
-            }
             return Ok(self.manifests.clone());
         }
         if looks_like_avro(bytes) {
@@ -92,19 +83,26 @@ impl IcebergManifestReader for DefaultManifestReader {
 fn validate_data_files(files: Vec<DataFileEntry>) -> Result<Vec<DataFileEntry>> {
     if files
         .iter()
-        .any(|file| file.content != DataFileContent::Data)
-    {
-        return Err(Error::unsupported(
-            "Iceberg delete files are unsupported in M9",
-        ));
-    }
-    if files
-        .iter()
         .any(|file| file.file_format != IcebergFileFormat::Parquet)
     {
         return Err(Error::unsupported(
             "only Parquet Iceberg data files are supported in M9",
         ));
     }
+    let _ = DataFileContent::Data; // keep import used for docs / match sites
+    let _ = ManifestContent::Data;
     Ok(files)
+}
+
+/// Apply Iceberg v2 sequence_number inheritance: entry-level `i64::MIN` sentinel
+/// (Avro null) is replaced by the owning ManifestFileEntry.sequence_number.
+pub fn apply_inherited_sequence_numbers(
+    manifest: &ManifestFileEntry,
+    files: &mut [DataFileEntry],
+) {
+    for file in files {
+        if file.sequence_number == i64::MIN {
+            file.sequence_number = manifest.sequence_number;
+        }
+    }
 }

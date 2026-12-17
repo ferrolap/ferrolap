@@ -21,6 +21,10 @@ pub struct IcebergTableMetadata {
     pub current_schema_id: i32,
     /// Schemas keyed by schema-id.
     pub schemas: BTreeMap<i32, IcebergSchema>,
+    /// Default partition spec id.
+    pub default_spec_id: i32,
+    /// Partition specs keyed by spec-id.
+    pub partition_specs: BTreeMap<i32, IcebergPartitionSpec>,
     /// Current snapshot id.
     pub current_snapshot_id: Option<i64>,
     /// Snapshots keyed by snapshot-id.
@@ -60,6 +64,28 @@ pub struct IcebergSnapshot {
     pub schema_id: Option<i32>,
     /// Summary properties.
     pub summary: BTreeMap<String, String>,
+}
+
+/// One field in an Iceberg partition spec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergPartitionField {
+    /// Source schema field id.
+    pub source_id: i32,
+    /// Partition field id.
+    pub field_id: i32,
+    /// Partition column name.
+    pub name: String,
+    /// Transform name (identity, bucket[N], truncate[N], year, ...).
+    pub transform: String,
+}
+
+/// Iceberg partition spec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergPartitionSpec {
+    /// Spec id.
+    pub spec_id: i32,
+    /// Partition fields.
+    pub fields: Vec<IcebergPartitionField>,
 }
 
 fn required<'a>(obj: &'a Value, key: &str, what: &str) -> Result<&'a Value> {
@@ -207,6 +233,74 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
             );
         }
     }
+    let default_spec_id = match file.get("default-spec-id") {
+        None | Some(Value::Null) => 0,
+        Some(value) => to_i32(
+            value.as_i64().ok_or_else(|| {
+                Error::invalid_argument(
+                    "Iceberg metadata field default-spec-id must be an integer",
+                )
+            })?,
+            "default-spec-id",
+        )?,
+    };
+    let mut partition_specs = BTreeMap::new();
+    if let Some(list) = file.get("partition-specs") {
+        let list = list.as_array().ok_or_else(|| {
+            Error::invalid_argument("Iceberg metadata field partition-specs must be an array")
+        })?;
+        for spec in list {
+            let spec_id = match spec.get("spec-id") {
+                None | Some(Value::Null) => 0,
+                Some(value) => to_i32(
+                    value.as_i64().ok_or_else(|| {
+                        Error::invalid_argument(
+                            "Iceberg partition-spec field spec-id must be an integer",
+                        )
+                    })?,
+                    "spec-id",
+                )?,
+            };
+            let mut fields = Vec::new();
+            if let Some(field_list) = spec.get("fields") {
+                let field_list = field_list.as_array().ok_or_else(|| {
+                    Error::invalid_argument(
+                        "Iceberg partition-spec field fields must be an array",
+                    )
+                })?;
+                for field in field_list {
+                    let source_id = to_i32(
+                        required_i64(field, "source-id", "Iceberg partition field")?,
+                        "source-id",
+                    )?;
+                    let field_id = to_i32(
+                        required_i64(field, "field-id", "Iceberg partition field")?,
+                        "field-id",
+                    )?;
+                    let name = required_str(field, "name", "Iceberg partition field")?.to_owned();
+                    let transform =
+                        required_str(field, "transform", "Iceberg partition field")?.to_owned();
+                    fields.push(IcebergPartitionField {
+                        source_id,
+                        field_id,
+                        name,
+                        transform,
+                    });
+                }
+            }
+            partition_specs.insert(spec_id, IcebergPartitionSpec { spec_id, fields });
+        }
+    }
+    if !partition_specs.contains_key(&default_spec_id) {
+        // Unpartitioned tables omit partition-specs; synthesise an empty default.
+        partition_specs
+            .entry(default_spec_id)
+            .or_insert_with(|| IcebergPartitionSpec {
+                spec_id: default_spec_id,
+                fields: Vec::new(),
+            });
+    }
+
     let current_snapshot_id = match file.get("current-snapshot-id") {
         None | Some(Value::Null) => None,
         Some(value) => Some(value.as_i64().ok_or_else(|| {
@@ -227,6 +321,8 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
         location,
         current_schema_id,
         schemas,
+        default_spec_id,
+        partition_specs,
         current_snapshot_id: current_snapshot_id.filter(|&id| id != -1),
         snapshots,
     })
@@ -255,6 +351,40 @@ impl IcebergTableMetadata {
     /// Map the current schema to Arrow.
     pub fn arrow_schema(&self) -> Result<SchemaRef> {
         iceberg_schema_to_arrow(self.current_schema()?)
+    }
+
+    /// Default partition spec.
+    pub fn default_partition_spec(&self) -> &IcebergPartitionSpec {
+        self.partition_specs
+            .get(&self.default_spec_id)
+            .expect("default partition spec always present after parse")
+    }
+
+    /// Look up a field by Iceberg field id in the current schema.
+    pub fn field_by_id(&self, field_id: i32) -> Option<&IcebergField> {
+        self.current_schema()
+            .ok()
+            .and_then(|schema| schema.fields.iter().find(|f| f.id == field_id))
+    }
+
+    /// Map field id -> Iceberg type JSON for the current schema.
+    pub fn field_types_by_id(&self) -> Result<BTreeMap<i32, Value>> {
+        let schema = self.current_schema()?;
+        Ok(schema
+            .fields
+            .iter()
+            .map(|f| (f.id, f.field_type.clone()))
+            .collect())
+    }
+
+    /// Map field id -> column name for the current schema.
+    pub fn field_names_by_id(&self) -> Result<BTreeMap<i32, String>> {
+        let schema = self.current_schema()?;
+        Ok(schema
+            .fields
+            .iter()
+            .map(|f| (f.id, f.name.clone()))
+            .collect())
     }
 }
 
@@ -387,11 +517,50 @@ mod tests {
             location: "file:///tmp/t".to_owned(),
             current_schema_id: 7,
             schemas: BTreeMap::new(),
+            default_spec_id: 0,
+            partition_specs: BTreeMap::from([(
+                0,
+                IcebergPartitionSpec {
+                    spec_id: 0,
+                    fields: Vec::new(),
+                },
+            )]),
             current_snapshot_id: None,
             snapshots: BTreeMap::new(),
         };
         let error = meta.current_schema().unwrap_err();
         assert!(error.to_string().contains("current-schema-id 7"));
         assert!(meta.arrow_schema().is_err());
+    }
+
+    #[test]
+    fn parses_partition_specs_and_default_spec_id() {
+        let json = br#"{
+          "format-version": 2,
+          "location": "file:///tmp/t",
+          "current-schema-id": 0,
+          "schemas": [{"schema-id": 0, "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"},
+            {"id": 2, "name": "region", "required": true, "type": "string"}
+          ]}],
+          "default-spec-id": 1,
+          "partition-specs": [{
+            "spec-id": 1,
+            "fields": [{
+              "source-id": 2,
+              "field-id": 1000,
+              "name": "region",
+              "transform": "identity"
+            }]
+          }]
+        }"#;
+        let meta = parse_metadata_json(json).unwrap();
+        assert_eq!(meta.default_spec_id, 1);
+        let spec = meta.default_partition_spec();
+        assert_eq!(spec.fields.len(), 1);
+        assert_eq!(spec.fields[0].source_id, 2);
+        assert_eq!(spec.fields[0].field_id, 1000);
+        assert_eq!(spec.fields[0].name, "region");
+        assert_eq!(spec.fields[0].transform, "identity");
     }
 }

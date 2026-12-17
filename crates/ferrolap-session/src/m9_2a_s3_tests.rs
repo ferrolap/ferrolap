@@ -231,15 +231,20 @@ fn seed_table(fake: &FakeS3, bucket: &str, warehouse_prefix: &str) {
     fake.put_object(&data_key, parquet.clone());
     let entry = ManifestEntryWrite {
         status: 1,
+        sequence_number: Some(0),
         file: DataFileEntry {
             content: DataFileContent::Data,
-            file_path: data_uri,
+            file_path: data_uri.clone(),
             file_format: IcebergFileFormat::Parquet,
             record_count: 3,
             file_size_in_bytes: parquet.len() as i64,
+            sequence_number: 0,
+            equality_ids: Vec::new(),
             partition: Default::default(),
             lower_bounds: Default::default(),
             upper_bounds: Default::default(),
+            value_counts: Default::default(),
+            null_value_counts: Default::default(),
         },
     };
     let manifest_bytes = write_manifest_avro(&[entry]).unwrap();
@@ -251,6 +256,8 @@ fn seed_table(fake: &FakeS3, bucket: &str, warehouse_prefix: &str) {
         manifest_length: manifest_bytes.len() as i64,
         partition_spec_id: 0,
         content: ManifestContent::Data,
+        sequence_number: 0,
+        min_sequence_number: 0,
         added_files_count: Some(1),
         existing_files_count: Some(0),
         deleted_files_count: Some(0),
@@ -278,6 +285,30 @@ fn seed_table(fake: &FakeS3, bucket: &str, warehouse_prefix: &str) {
         &format!("{table_prefix}/metadata/v1.metadata.json"),
         metadata.into_bytes(),
     );
+}
+
+
+async fn column_utf8(session: &crate::EmbeddedSession<'_>, sql: &str, column: &str) -> Vec<String> {
+    // StringArray already imported at module scope
+    use ferrolap_protocol::QueryOutput;
+    use futures::StreamExt;
+
+    let output = session.execute_sql(sql).await.unwrap();
+    let QueryOutput::Rows { mut stream, .. } = output else {
+        panic!("expected rows");
+    };
+    let mut values = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        let idx = batch.schema().index_of(column).unwrap();
+        let array = batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        values.extend(array.iter().map(|v| v.unwrap_or("").to_owned()));
+    }
+    values
 }
 
 async fn column_i64(session: &crate::EmbeddedSession<'_>, sql: &str, column: &str) -> Vec<i64> {
@@ -328,9 +359,18 @@ async fn m9_2a_s3_external_catalog_select_insert_show_and_rejects() {
         .await
         .unwrap();
 
-    // SHOW EXTERNAL CATALOGS returns names only (no property dump). Credential
-    // redaction of ExternalCatalogMeta is covered in ferrolap-catalog / query tests.
-    let _ = session.execute_sql("SHOW EXTERNAL CATALOGS").await.unwrap();
+    // SHOW EXTERNAL CATALOGS returns catalog names only and must not leak
+    // credential plaintext in the returned name cells.
+    let catalog_names = column_utf8(&session, "SHOW EXTERNAL CATALOGS", "Catalog").await;
+    assert!(catalog_names.iter().any(|n| n == "ices3"), "{catalog_names:?}");
+    let joined = catalog_names.join("|");
+    assert!(
+        !joined.contains("AKIDTEST")
+            && !joined.contains("test-secret-key-not-real")
+            && !joined.contains("storage.secret_key")
+            && !joined.contains("secret"),
+        "SHOW EXTERNAL CATALOGS leaked credentials: {joined}"
+    );
 
     let ids = column_i64(&session, "SELECT id FROM ices3.ns.t ORDER BY id", "id").await;
     assert_eq!(ids, vec![1, 2, 3]);

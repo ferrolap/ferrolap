@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -21,6 +22,8 @@ use tokio::net::TcpListener;
 struct State {
     bucket: String,
     objects: BTreeMap<String, Bytes>,
+    get_count: Arc<AtomicU64>,
+    get_keys: Arc<Mutex<Vec<String>>>,
 }
 
 /// In-process S3-compatible HTTP server for tests.
@@ -38,6 +41,8 @@ impl FakeS3 {
         let state = Arc::new(Mutex::new(State {
             bucket: bucket.to_owned(),
             objects: BTreeMap::new(),
+            get_count: Arc::new(AtomicU64::new(0)),
+            get_keys: Arc::new(Mutex::new(Vec::new())),
         }));
         let fake = Self {
             addr,
@@ -81,6 +86,23 @@ impl FakeS3 {
     /// Return a cloned object body when present.
     pub fn get_object(&self, key: &str) -> Option<Bytes> {
         self.state.lock().unwrap().objects.get(key).cloned()
+    }
+
+    /// Number of HTTP GET object reads served so far.
+    pub fn get_count(&self) -> u64 {
+        self.state.lock().unwrap().get_count.load(Ordering::SeqCst)
+    }
+
+    /// Keys fetched via HTTP GET (in order).
+    pub fn get_keys(&self) -> Vec<String> {
+        self.state.lock().unwrap().get_keys.lock().unwrap().clone()
+    }
+
+    /// Reset GET counters.
+    pub fn reset_get_counters(&self) {
+        let state = self.state.lock().unwrap();
+        state.get_count.store(0, Ordering::SeqCst);
+        state.get_keys.lock().unwrap().clear();
     }
 
     async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -130,12 +152,16 @@ impl FakeS3 {
             Method::GET => {
                 let objects = self.state.lock().unwrap();
                 match objects.objects.get(&key) {
-                    Some(bytes) => Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-length", bytes.len().to_string())
-                        .header("etag", "\"fake\"")
-                        .body(Full::new(bytes.clone()))
-                        .unwrap(),
+                    Some(bytes) => {
+                        objects.get_count.fetch_add(1, Ordering::SeqCst);
+                        objects.get_keys.lock().unwrap().push(key.clone());
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-length", bytes.len().to_string())
+                            .header("etag", "\"fake\"")
+                            .body(Full::new(bytes.clone()))
+                            .unwrap()
+                    },
                     None => error(StatusCode::NOT_FOUND, "NoSuchKey"),
                 }
             }
