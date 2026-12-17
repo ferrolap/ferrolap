@@ -75,6 +75,7 @@ pub use ddl::{
 pub use external::{
     EXTERNAL_CATALOG_PROPERTY_KEYS, ExternalCatalogKind, ExternalCatalogMeta,
     RESERVED_CATALOG_NAMES, is_reserved_catalog_name, is_sensitive_property,
+    validate_external_catalog_properties, validate_iceberg_rest_uri, validate_storage_endpoint,
 };
 pub use keys::{
     database_key, database_name_key, drop_table_key, external_catalog_key,

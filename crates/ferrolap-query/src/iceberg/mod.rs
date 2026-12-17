@@ -1,6 +1,7 @@
 //! Iceberg query integration for M9.
 
 pub mod avro_manifest;
+pub mod cache;
 pub mod json_manifest;
 pub mod manifest;
 pub mod meta;
@@ -9,9 +10,12 @@ pub mod rest;
 pub mod s3_sandbox;
 pub mod sandbox;
 pub mod store;
+pub mod version;
 
 #[cfg(test)]
 mod fake_s3;
+#[cfg(test)]
+mod m9_2c_tests;
 #[cfg(test)]
 mod s3_e2e_tests;
 #[cfg(test)]
@@ -21,6 +25,10 @@ pub mod types;
 pub use avro_manifest::{
     AvroManifestReader, ManifestEntryWrite, looks_like_avro, write_manifest_avro,
     write_manifest_list_avro,
+};
+pub use cache::{
+    IcebergMetadataCache, TABLE_LOCATION_MAX_ENTRIES, TABLE_LOCATION_TTL, global_cache,
+    invalidate_catalog,
 };
 pub use json_manifest::{parse_manifest_json, parse_manifest_list_json};
 pub use manifest::{DefaultManifestReader, IcebergManifestReader, MemoryManifestReader};
@@ -39,13 +47,18 @@ pub use types::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
     PartitionFieldSummary,
 };
+pub use version::{parse_metadata_version, pick_metadata_filename};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
+use bytes::Bytes;
 use datafusion::catalog::TableProvider;
 use ferrolap_catalog::{CatalogStore, ExternalCatalogKind};
 use ferrolap_common::{Error, ErrorKind, Result};
+
+use cache::{ImmutableObjectEntry, ImmutableObjectKey, TableLocationEntry, table_key};
 
 /// Load an Iceberg table from an external catalog (filesystem or REST).
 pub async fn load_filesystem_table(
@@ -108,17 +121,8 @@ async fn load_external_table_local(
             let sandbox = sandbox::WarehouseSandbox::new(warehouse)?;
             let table_root = sandbox.table_root(namespace, table)?;
             let metadata_dir = table_root.join("metadata");
-            let metadata_path = metadata_dir.join("v1.metadata.json");
-            let metadata_read_path = if metadata_path.exists() {
-                sandbox.resolve_existing(
-                    &metadata_path.to_string_lossy(),
-                    &metadata_dir,
-                    "metadata.json",
-                )?
-            } else {
-                metadata_path.clone()
-            };
-            let metadata_bytes = std::fs::read(&metadata_read_path).map_err(|error| {
+            let metadata_path = resolve_local_metadata_path(&sandbox, &metadata_dir)?;
+            let metadata_bytes = std::fs::read(&metadata_path).map_err(|error| {
                 Error::new(
                     ErrorKind::TableNotFound,
                     format!(
@@ -127,6 +131,12 @@ async fn load_external_table_local(
                     ),
                 )
             })?;
+            // Cache immutable metadata bytes by resolved path.
+            cache_immutable(
+                catalog_name,
+                &metadata_path.to_string_lossy(),
+                &metadata_bytes,
+            );
             (metadata_bytes, sandbox, table_root)
         }
         ExternalCatalogKind::IcebergRest => {
@@ -146,31 +156,52 @@ async fn load_external_table_local(
             let sandbox = sandbox::WarehouseSandbox::new(warehouse)?;
             let table_root = sandbox.table_root(namespace, table)?;
             let metadata_dir = table_root.join("metadata");
-            let client = IcebergRestClient::new(uri)?;
-            let loaded = client
-                .load_table_metadata(&[namespace.to_owned()], table)
-                .await?;
-            let metadata_bytes = match loaded {
-                rest::RestTableMetadata::Inline { bytes, location } => {
-                    if let Some(location) = location.as_deref() {
-                        let _ =
-                            sandbox.resolve_existing(location, &metadata_dir, "metadata.json")?;
+            // M9-2C: reuse live table-location cache before hitting REST again.
+            let cached_bytes = cache::global_cache()
+                .get_table_location(&table_key(catalog_name, Some(meta.id), namespace, table))
+                .and_then(|entry| entry.metadata_bytes);
+            let metadata_bytes = if let Some(bytes) = cached_bytes {
+                bytes.to_vec()
+            } else {
+                let token = meta.properties.get("token").map(String::as_str);
+                let client = rest_client(catalog_name, uri, token)?;
+                let loaded = client
+                    .load_table_metadata(&[namespace.to_owned()], table)
+                    .await?;
+                let metadata_bytes = match loaded {
+                    rest::RestTableMetadata::Inline { bytes, location } => {
+                        if let Some(location) = location.as_deref() {
+                            let _ = sandbox.resolve_existing(
+                                location,
+                                &metadata_dir,
+                                "metadata.json",
+                            )?;
+                        }
+                        bytes
                     }
-                    bytes
-                }
-                rest::RestTableMetadata::Location { location } => {
-                    let path =
-                        sandbox.resolve_existing(&location, &metadata_dir, "metadata.json")?;
-                    std::fs::read(&path).map_err(|error| {
-                        Error::new(
-                            ErrorKind::TableNotFound,
-                            format!(
-                                "Iceberg REST metadata not found at {}: {error}",
-                                path.display()
-                            ),
-                        )
-                    })?
-                }
+                    rest::RestTableMetadata::Location { location } => {
+                        let path =
+                            sandbox.resolve_existing(&location, &metadata_dir, "metadata.json")?;
+                        std::fs::read(&path).map_err(|error| {
+                            Error::new(
+                                ErrorKind::TableNotFound,
+                                format!(
+                                    "Iceberg REST metadata not found at {}: {error}",
+                                    path.display()
+                                ),
+                            )
+                        })?
+                    }
+                };
+                remember_table_location(
+                    catalog_name,
+                    Some(meta.id),
+                    namespace,
+                    table,
+                    None,
+                    Some(Bytes::copy_from_slice(&metadata_bytes)),
+                );
+                metadata_bytes
             };
             (metadata_bytes, sandbox, table_root)
         }
@@ -258,10 +289,7 @@ async fn load_external_table_s3(
 
     let metadata_bytes = match meta.kind {
         ExternalCatalogKind::IcebergFilesystem => {
-            let metadata_uri = match &metadata_dir {
-                ResolvedLocation::S3(loc) => format!("{}/v1.metadata.json", loc.to_uri()),
-                ResolvedLocation::Local(_) => unreachable!(),
-            };
+            let metadata_uri = resolve_object_metadata_uri(&reader, &metadata_dir).await?;
             reader
                 .read_bytes(&metadata_uri, &metadata_dir, "metadata.json")
                 .await
@@ -278,7 +306,8 @@ async fn load_external_table_s3(
             let uri = meta.properties.get("uri").ok_or_else(|| {
                 Error::invalid_argument(format!("external catalog '{catalog_name}' is missing uri"))
             })?;
-            let client = IcebergRestClient::new(uri)?;
+            let token = meta.properties.get("token").map(String::as_str);
+            let client = rest_client(catalog_name, uri, token)?;
             let loaded = client
                 .load_table_metadata(&[namespace.to_owned()], table)
                 .await?;
@@ -306,6 +335,15 @@ async fn load_external_table_s3(
             }
         }
     };
+
+    remember_table_location(
+        catalog_name,
+        Some(meta.id),
+        namespace,
+        table,
+        None,
+        Some(metadata_bytes.clone()),
+    );
 
     let metadata = parse_metadata_json(&metadata_bytes)?;
     let snapshot = metadata
@@ -342,4 +380,113 @@ async fn load_external_table_s3(
         reader,
         table_root,
     )?))
+}
+
+fn rest_client(
+    catalog_name: &str,
+    uri: &str,
+    token: Option<&str>,
+) -> Result<Arc<IcebergRestClient>> {
+    cache::global_cache().rest_client_for(catalog_name, uri, token)
+}
+
+fn cache_immutable(catalog_name: &str, location: &str, bytes: &[u8]) {
+    cache::global_cache().put_immutable(
+        ImmutableObjectKey {
+            catalog_name: catalog_name.to_owned(),
+            location: location.to_owned(),
+        },
+        ImmutableObjectEntry {
+            bytes: Bytes::copy_from_slice(bytes),
+        },
+    );
+}
+
+fn remember_table_location(
+    catalog_name: &str,
+    catalog_id: Option<ferrolap_common::ExternalCatalogId>,
+    namespace: &str,
+    table: &str,
+    metadata_location: Option<String>,
+    metadata_bytes: Option<Bytes>,
+) {
+    cache::global_cache().put_table_location(
+        table_key(catalog_name, catalog_id, namespace, table),
+        TableLocationEntry {
+            metadata_location,
+            metadata_bytes,
+            loaded_at: Instant::now(),
+        },
+    );
+}
+
+/// Resolve `metadata/v<N>.metadata.json` for a local warehouse (hint then max version).
+fn resolve_local_metadata_path(
+    sandbox: &sandbox::WarehouseSandbox,
+    metadata_dir: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let hint = std::fs::read_to_string(metadata_dir.join("version-hint.text")).ok();
+    let mut names = Vec::new();
+    if metadata_dir.is_dir() {
+        for entry in std::fs::read_dir(metadata_dir).map_err(|error| {
+            Error::invalid_argument(format!(
+                "cannot list Iceberg metadata dir {}: {error}",
+                metadata_dir.display()
+            ))
+        })? {
+            let entry = entry.map_err(|error| {
+                Error::invalid_argument(format!("cannot list Iceberg metadata dir: {error}"))
+            })?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let file_name = pick_metadata_filename(hint.as_deref(), &names).or_else(|_| {
+        // Compatibility: if the directory listing failed to see files yet, still
+        // try the historical fixed name so missing-table errors stay familiar.
+        if metadata_dir.join("v1.metadata.json").exists() {
+            Ok("v1.metadata.json".to_owned())
+        } else {
+            Err(Error::invalid_argument(
+                "Iceberg metadata directory has no v<N>.metadata.json and no usable version-hint.text",
+            ))
+        }
+    })?;
+    let metadata_path = metadata_dir.join(&file_name);
+    sandbox.resolve_existing(
+        &metadata_path.to_string_lossy(),
+        metadata_dir,
+        "metadata.json",
+    )
+}
+
+/// Resolve metadata object URI under an S3 (or object) metadata directory.
+async fn resolve_object_metadata_uri(
+    reader: &IcebergObjectReader,
+    metadata_dir: &ResolvedLocation,
+) -> Result<String> {
+    let hint_uri = match metadata_dir {
+        ResolvedLocation::S3(loc) => format!("{}/version-hint.text", loc.to_uri()),
+        ResolvedLocation::Local(path) => path
+            .join("version-hint.text")
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let hint = match reader
+        .read_bytes(&hint_uri, metadata_dir, "version-hint.text")
+        .await
+    {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(_) => None,
+    };
+    let names = reader.list_prefix(metadata_dir).await.unwrap_or_default();
+    // list_prefix may return full keys; reduce to file names.
+    let file_names: Vec<String> = names
+        .into_iter()
+        .map(|name| name.rsplit('/').next().unwrap_or(name.as_str()).to_owned())
+        .collect();
+    let file_name = pick_metadata_filename(hint.as_deref(), &file_names)?;
+    Ok(match metadata_dir {
+        ResolvedLocation::S3(loc) => format!("{}/{file_name}", loc.to_uri()),
+        ResolvedLocation::Local(path) => path.join(file_name).to_string_lossy().into_owned(),
+    })
 }

@@ -1770,11 +1770,19 @@ impl EmbeddedSession<'_> {
                         snapshot_pins: Some(std::sync::Arc::clone(&engine.snapshot_pins)),
                     },
                 };
+                let drop_external = match &ddl {
+                    ferrolap_catalog::Ddl::DropExternalCatalog { name, .. } => Some(name.clone()),
+                    _ => None,
+                };
                 let executor = engine.ddl_executor().with_view_validator(&validator);
                 if let DdlOutcome::TruncateTarget(Some(id)) =
                     executor.execute(ddl, current.as_deref()).await?
                 {
                     engine.truncate(id, TxnId(ctx.query_id)).await?;
+                }
+                // M9-2C §4.2: DROP EXTERNAL CATALOG immediately clears that catalog's cache.
+                if let Some(name) = drop_external {
+                    ferrolap_query::iceberg::invalidate_catalog(&name);
                 }
                 Ok(command_complete())
             }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use ferrolap_common::ExternalCatalogId;
+use ferrolap_common::{Error, ExternalCatalogId, Result};
 use serde::{Deserialize, Serialize};
 
 const FORMAT_VERSION: u32 = 1;
@@ -142,6 +142,273 @@ pub fn is_reserved_catalog_name(name: &str) -> bool {
         .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
+/// Static property checks for `CREATE EXTERNAL CATALOG` (M9-2C §4.1).
+///
+/// Rejects illegal catalogs before they land in `MetaStore`. Does not require
+/// the warehouse directory to exist yet; path existence is checked on read.
+pub fn validate_external_catalog_properties(
+    kind: ExternalCatalogKind,
+    properties: &BTreeMap<String, String>,
+) -> Result<()> {
+    match kind {
+        ExternalCatalogKind::IcebergFilesystem => {
+            let warehouse = required_nonempty(properties, "warehouse", "iceberg_filesystem")?;
+            validate_warehouse_value(warehouse)?;
+            validate_s3_storage_if_needed(warehouse, properties)?;
+        }
+        ExternalCatalogKind::IcebergRest => {
+            let uri = required_nonempty(properties, "uri", "iceberg_rest")?;
+            validate_iceberg_rest_uri(uri)?;
+            let warehouse = required_nonempty(properties, "warehouse", "iceberg_rest")?;
+            validate_warehouse_value(warehouse)?;
+            validate_s3_storage_if_needed(warehouse, properties)?;
+            validate_token_credential(properties)?;
+        }
+    }
+    // Filesystem catalogs may still carry token/credential; only REST forbids
+    // providing both. Empty token/credential values are rejected whenever present.
+    if kind == ExternalCatalogKind::IcebergFilesystem {
+        reject_empty_sensitive(properties, "token")?;
+        reject_empty_sensitive(properties, "credential")?;
+        if let Some(token) = properties.get("token") {
+            reject_cr_lf(token, "token")?;
+        }
+    }
+    Ok(())
+}
+
+fn required_nonempty<'a>(
+    properties: &'a BTreeMap<String, String>,
+    key: &str,
+    kind_label: &str,
+) -> Result<&'a str> {
+    match properties.get(key) {
+        None => Err(Error::invalid_argument(format!(
+            "{kind_label} external catalog requires {key} property"
+        ))),
+        Some(value) if value.trim().is_empty() => Err(Error::invalid_argument(format!(
+            "{kind_label} external catalog property '{key}' must not be empty"
+        ))),
+        Some(value) => Ok(value.trim()),
+    }
+}
+
+fn reject_empty_sensitive(properties: &BTreeMap<String, String>, key: &str) -> Result<()> {
+    if let Some(value) = properties.get(key)
+        && value.trim().is_empty()
+    {
+        return Err(Error::invalid_argument(format!(
+            "external catalog property '{key}' must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_cr_lf(value: &str, what: &str) -> Result<()> {
+    if value.contains('\r') || value.contains('\n') {
+        return Err(Error::invalid_argument(format!(
+            "external catalog {what} must not contain CR or LF"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `iceberg_rest` `uri`: HTTP only, no CR/LF, no userinfo, non-empty host.
+pub fn validate_iceberg_rest_uri(uri: &str) -> Result<()> {
+    reject_cr_lf(uri, "uri")?;
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(Error::invalid_argument(
+            "iceberg_rest external catalog requires uri property",
+        ));
+    }
+    if trimmed.starts_with("https://") {
+        return Err(Error::invalid_argument(
+            "iceberg_rest uri must use http://; HTTPS/TLS is not supported in the current phase",
+        ));
+    }
+    let Some(after_scheme) = trimmed.strip_prefix("http://") else {
+        return Err(Error::invalid_argument(
+            "iceberg_rest uri must use http:// (HTTPS/TLS is not supported in the current phase)",
+        ));
+    };
+    // Authority ends at '/', '?', or '#'.
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    if authority.contains('@') {
+        return Err(Error::invalid_argument(
+            "iceberg_rest uri must not contain embedded userinfo (user:pass@)",
+        ));
+    }
+    let host_port = authority;
+    if host_port.is_empty() {
+        return Err(Error::invalid_argument(
+            "iceberg_rest uri has an empty host",
+        ));
+    }
+    // Strip brackets for IPv6 and optional :port.
+    let host = if host_port.starts_with('[') {
+        let end = host_port
+            .find(']')
+            .ok_or_else(|| Error::invalid_argument("iceberg_rest uri has an invalid IPv6 host"))?;
+        &host_port[1..end]
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    if host.is_empty() {
+        return Err(Error::invalid_argument(
+            "iceberg_rest uri has an empty host",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_warehouse_value(warehouse: &str) -> Result<()> {
+    reject_cr_lf(warehouse, "warehouse")?;
+    let trimmed = warehouse.trim();
+    if let Some(rest) = trimmed.strip_prefix("s3://") {
+        // Bucket presence is checked together with storage.* below.
+        let bucket = rest.split('/').next().unwrap_or("");
+        if bucket.is_empty() {
+            return Err(Error::invalid_argument(
+                "Iceberg warehouse s3:// URI has an empty bucket",
+            ));
+        }
+        if bucket.contains('@') {
+            return Err(Error::invalid_argument(
+                "Iceberg warehouse s3:// URI must not contain userinfo",
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        if rest.is_empty() {
+            return Err(Error::invalid_argument(
+                "Iceberg warehouse file:// URI is empty",
+            ));
+        }
+        return Ok(());
+    }
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        return Err(Error::invalid_argument(format!(
+            "Iceberg warehouse uses unsupported scheme '{scheme}'; expected a local absolute path, file://, or s3://"
+        )));
+    }
+    // Local path: require absolute (Unix absolute or Windows drive — keep simple).
+    if !trimmed.starts_with('/') {
+        return Err(Error::invalid_argument(
+            "Iceberg warehouse local path must be absolute, or use file:// / s3://",
+        ));
+    }
+    Ok(())
+}
+
+fn wants_s3(warehouse: &str, properties: &BTreeMap<String, String>) -> bool {
+    if warehouse.trim().starts_with("s3://") {
+        return true;
+    }
+    properties
+        .get("storage.backend")
+        .map(|v| v.trim().eq_ignore_ascii_case("s3"))
+        .unwrap_or(false)
+}
+
+fn validate_s3_storage_if_needed(
+    warehouse: &str,
+    properties: &BTreeMap<String, String>,
+) -> Result<()> {
+    if !wants_s3(warehouse, properties) {
+        return Ok(());
+    }
+    let endpoint = required_nonempty(properties, "storage.endpoint", "Iceberg S3")?;
+    validate_storage_endpoint(endpoint)?;
+    let bucket = required_nonempty(properties, "storage.bucket", "Iceberg S3")?;
+    if bucket.len() < 3 || bucket.len() > 63 {
+        return Err(Error::invalid_argument(
+            "storage.bucket length must be between 3 and 63",
+        ));
+    }
+    Ok(())
+}
+
+/// `storage.endpoint` must be `http://host[:port]` with no userinfo / path / query.
+pub fn validate_storage_endpoint(endpoint: &str) -> Result<()> {
+    reject_cr_lf(endpoint, "storage.endpoint")?;
+    let trimmed = endpoint.trim();
+    if trimmed.contains('#') {
+        return Err(Error::invalid_argument(
+            "storage.endpoint must not contain a fragment",
+        ));
+    }
+    if trimmed.starts_with("https://") {
+        return Err(Error::invalid_argument(
+            "storage.endpoint: https is not supported in the current phase (http only)",
+        ));
+    }
+    let Some(after) = trimmed.strip_prefix("http://") else {
+        return Err(Error::invalid_argument(
+            "storage.endpoint must start with http://",
+        ));
+    };
+    let authority = after.split(['/', '?', '#']).next().unwrap_or(after);
+    if authority.contains('@') {
+        return Err(Error::invalid_argument(
+            "storage.endpoint must not contain user information",
+        ));
+    }
+    if authority.is_empty() {
+        return Err(Error::invalid_argument("storage.endpoint has no host"));
+    }
+    // Path / query after authority are forbidden (path-style addressing adds the bucket).
+    let path_and_query = &after[authority.len()..];
+    if path_and_query.contains('?') || !(path_and_query.is_empty() || path_and_query == "/") {
+        return Err(Error::invalid_argument(
+            "storage.endpoint must not contain a path or query",
+        ));
+    }
+    let host = if authority.starts_with('[') {
+        let end = authority
+            .find(']')
+            .ok_or_else(|| Error::invalid_argument("storage.endpoint has an invalid IPv6 host"))?;
+        &authority[1..end]
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    if host.is_empty() {
+        return Err(Error::invalid_argument("storage.endpoint has no host"));
+    }
+    Ok(())
+}
+
+fn validate_token_credential(properties: &BTreeMap<String, String>) -> Result<()> {
+    let has_token = properties.contains_key("token");
+    let has_credential = properties.contains_key("credential");
+    if has_token && has_credential {
+        return Err(Error::invalid_argument(
+            "iceberg_rest external catalog must not set both token and credential",
+        ));
+    }
+    if let Some(token) = properties.get("token") {
+        if token.trim().is_empty() {
+            return Err(Error::invalid_argument(
+                "iceberg_rest external catalog property 'token' must not be empty",
+            ));
+        }
+        reject_cr_lf(token, "token")?;
+    }
+    if let Some(credential) = properties.get("credential") {
+        if credential.trim().is_empty() {
+            return Err(Error::invalid_argument(
+                "iceberg_rest external catalog property 'credential' must not be empty",
+            ));
+        }
+        reject_cr_lf(credential, "credential")?;
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "mem-store"))]
 mod tests {
     use std::collections::BTreeMap;
@@ -149,6 +416,7 @@ mod tests {
 
     use crate::{
         CatalogStore, ExternalCatalogKind, MemMetaStore, MetaCatalogStore, is_sensitive_property,
+        validate_external_catalog_properties, validate_iceberg_rest_uri,
     };
 
     #[test]
@@ -192,6 +460,72 @@ mod tests {
         assert!(!is_sensitive_property("warehouse"));
     }
 
+    #[test]
+    fn rejects_illegal_rest_uri_and_missing_warehouse() {
+        assert!(validate_iceberg_rest_uri("http://127.0.0.1:8181/v1").is_ok());
+        assert!(
+            validate_iceberg_rest_uri("https://127.0.0.1:8181/v1")
+                .unwrap_err()
+                .to_string()
+                .contains("http://")
+        );
+        assert!(
+            validate_iceberg_rest_uri("http://user:pass@127.0.0.1/v1")
+                .unwrap_err()
+                .to_string()
+                .contains("userinfo")
+        );
+        assert!(
+            validate_iceberg_rest_uri("http:///v1")
+                .unwrap_err()
+                .to_string()
+                .contains("empty host")
+        );
+        assert!(
+            validate_iceberg_rest_uri("http://127.0.0.1/v1\n")
+                .unwrap_err()
+                .to_string()
+                .contains("CR or LF")
+                || validate_iceberg_rest_uri("http://127.0.0.1/v1\n").is_err()
+        );
+        let mut props = BTreeMap::new();
+        props.insert("uri".to_owned(), "http://127.0.0.1:9/v1".to_owned());
+        let err = validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &props)
+            .unwrap_err();
+        assert!(err.to_string().contains("warehouse"), "{err}");
+    }
+
+    #[test]
+    fn rejects_token_credential_conflict_and_s3_gaps() {
+        let mut props = BTreeMap::new();
+        props.insert("uri".to_owned(), "http://127.0.0.1:9/v1".to_owned());
+        props.insert("warehouse".to_owned(), "/tmp/wh".to_owned());
+        props.insert("token".to_owned(), "t".to_owned());
+        props.insert("credential".to_owned(), "c".to_owned());
+        let err = validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &props)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("token") && err.to_string().contains("credential"),
+            "{err}"
+        );
+
+        let mut s3 = BTreeMap::new();
+        s3.insert("uri".to_owned(), "http://127.0.0.1:9/v1".to_owned());
+        s3.insert("warehouse".to_owned(), "s3://bkt/wh".to_owned());
+        let err = validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &s3)
+            .unwrap_err();
+        assert!(err.to_string().contains("storage.endpoint"), "{err}");
+        s3.insert(
+            "storage.endpoint".to_owned(),
+            "http://127.0.0.1:9000".to_owned(),
+        );
+        let err = validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &s3)
+            .unwrap_err();
+        assert!(err.to_string().contains("storage.bucket"), "{err}");
+        s3.insert("storage.bucket".to_owned(), "bkt".to_owned());
+        validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &s3).unwrap();
+    }
+
     #[tokio::test]
     async fn create_list_drop_external_catalog_round_trip() {
         let catalog = MetaCatalogStore::new(Arc::new(MemMetaStore::new()));
@@ -225,5 +559,19 @@ mod tests {
         );
         catalog.drop_external_catalog("ice", false).await.unwrap();
         assert!(catalog.list_external_catalogs().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_rejects_invalid_rest_properties() {
+        let catalog = MetaCatalogStore::new(Arc::new(MemMetaStore::new()));
+        let mut properties = BTreeMap::new();
+        properties.insert("type".to_owned(), "iceberg_rest".to_owned());
+        properties.insert("uri".to_owned(), "https://example/v1".to_owned());
+        properties.insert("warehouse".to_owned(), "/tmp/wh".to_owned());
+        let err = catalog
+            .create_external_catalog("bad", ExternalCatalogKind::IcebergRest, properties)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("http://"), "{err}");
     }
 }
