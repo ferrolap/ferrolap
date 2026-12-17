@@ -29,7 +29,7 @@ last_updated: 2026-12-17
 3. **仅 Iceberg v2**：`parse_metadata_json` 在 `format_version != 2` 时返回 `Unsupported`（`meta.rs`，单测 `rejects_v1_metadata`）。
 4. **HTTPS/TLS 仍拒绝**：`validate_iceberg_rest_uri` / `storage.endpoint`（`ferrolap-catalog/src/external.rs`）对 `https://` 明确拒绝并提示当前阶段仅 `http://`；第二切片待审批的 `hyper-rustls` + `rustls` **仍未批准**，本批不得写入依赖 pin。
 5. **非 identity 分区裁剪仍保守保留**：`stats.rs` 的 `identity_partition_field` 对非 `identity` transform（`bucket` / `truncate` / `year` / `month` / `day` / `hour`）直接 `keep`，与 M9-2B「第二切片保守不裁剪」一致，属明确遗留扩展点。
-6. **嵌套类型仍拒绝**：`iceberg_type_to_arrow` 对 `list` / `map` / `struct` 返回 `Unsupported`（`meta.rs`）；本批不将其排为立即开工项（见 §1.1 与开放问题）。
+6. **嵌套类型仍拒绝**：`iceberg_type_to_arrow` 对 `list` / `map` / `struct` 返回 `Unsupported`（`meta.rs`）；本批不纳入且不排期（见 §1.1 与 §6 延后说明）。
 
 第二切片已交付且本批可依赖的能力：本地 / S3 warehouse 沙箱与 `IcebergObjectReader`（M9-2A）、`partition-specs` + bounds 原始 `Vec<u8>` + 两级裁剪（M9-2B）、`iceberg_rest` 强制非空 `warehouse`、建目录静态校验、有界 TTL 缓存与多版本定位（M9-2C）。
 
@@ -44,7 +44,7 @@ last_updated: 2026-12-17
 | **Iceberg v1 兼容** | **不纳入** | `meta.rs` 明确只接受 v2；v1 Manifest / 序列号语义与 v2 双路径会显著扩大 `avro_manifest` / `plan_scan_files` 分支，且 M9 第一刀起即以 v2 为只读目标。当前无代码或评审要求强制 v1。 | 待产品明确需要兼容存量 v1 warehouse 后再单独立项；在此之前继续对 v1 返回 `Unsupported`。 |
 | **HTTPS/TLS** | **不纳入实现切片** | `external.rs` 已拒绝 `https://`；`hyper-rustls` / `rustls`（及根证书 crate）在第二切片 §5.2 起即为**待审批**，本批仍未批准。任何声称「零新依赖」的切片都不得实现 TLS。 | Wei 审批通过 TLS 相关依赖 pin 并过 `cargo deny` 后，另开切片；本文件 §5 仅保留待审批表。 |
 
-另：**外部表写入**、**复杂嵌套类型读路径**、**增量导入**继续排除（与 M9-1 §1.2 一致）；嵌套类型见文末开放问题。
+另：**外部表写入**、**复杂嵌套类型读路径**、**增量导入**继续排除（与 M9-1 §1.2 一致）；嵌套类型见文末 §6 延后说明。
 
 ---
 
@@ -77,6 +77,7 @@ last_updated: 2026-12-17
 
 - 含 **仅 positional deletes** 的 Iceberg v2 表：`SELECT` / `INSERT INTO <内部表> SELECT ...` 结果与「物理去掉被删行后的期望集」逐行一致；不再返回 delete-related `Unsupported`。
 - 含 **equality deletes**（标量 `equality_ids`）的表：同上；`equality_ids` 指向不支持类型时返回明确 `Unsupported`。
+- **投影缺列时内部补读（架构裁定）**：当查询投影不含某个 `equality_ids` 列时，equality delete 合并必须在内部补读这些列完成匹配，并在返回前丢弃这些补读列，最终输出列集合与请求投影完全一致；覆盖 `SELECT` 投影缺一个 / 缺全部 `equality_ids` 列、`SELECT *` 以及 `INSERT INTO <内部表> SELECT <投影>` 的用例，结果逐行一致且无多余列。
 - 同时存在 data + delete manifest、跨多个 data file 的删除、序列号晚于 data 的 delete 生效、早于 data 的 delete 不误删。
 - 既有「无 delete 文件」用例零回归；裁剪诊断计数在仅 data 谓词下仍可用。
 - `Cargo.toml` / `Cargo.lock` / `deny.toml` / `.github/` 零改动。
@@ -89,12 +90,19 @@ last_updated: 2026-12-17
 
 - **主责模块**：
   - `crates/ferrolap-query/src/iceberg/meta.rs`：为 `IcebergSnapshot` 增补 `timestamp_ms: Option<i64>`（及可选 `parent_snapshot_id`）；解析 `snapshot-log`（`timestamp-ms` + `snapshot-id` 有序列表）与可选 `refs`（至少 `main` / 具名分支的 `snapshot-id`）；提供 `snapshot_as_of_version(id)` / `snapshot_as_of_timestamp_ms(ts)`（`SYSTEM_TIME`：选取 `timestamp-ms <= ts` 的最新 snapshot-log 项；精确 `VERSION`：按 snapshot-id 查找）。
-  - `crates/ferrolap-sql`：`FerrolapDialect` 实现 `supports_table_versioning() -> true`，使 `sqlparser` 产出 `TableVersion::{ForSystemTimeAsOf, VersionAsOf, ...}`；会话侧将版本子句绑定到外部 Iceberg 表加载路径（`load_external_table` / provider 构造），**内部表**若尚未定义时间旅行语义则对带版本子句的内部表引用返回明确 `Unsupported`（本切片不发明内部表时间旅行）。
+  - `crates/ferrolap-sql`：`FerrolapDialect` 实现 `supports_table_versioning() -> true`，使 `sqlparser 0.62` 的 `maybe_parse_table_version` 产出 `TableVersion::{ForSystemTimeAsOf, TimestampAsOf, VersionAsOf, Function, Changes}`；会话侧将版本子句绑定到外部 Iceberg 表加载路径（`load_external_table` / provider 构造），**内部表**若尚未定义时间旅行语义则对带版本子句的内部表引用返回明确 `Unsupported`（本切片不发明内部表时间旅行）。
+  - **语法子集（架构裁定）**：
+    - 接受 `FOR SYSTEM_TIME AS OF <时间戳字面量>` 与 `VERSION AS OF <snapshot_id>`。
+    - `TIMESTAMP AS OF` 作为 `FOR SYSTEM_TIME AS OF` 的别名接受，语义完全相同（同一时间戳选快照规则：`timestamp-ms <= ts` 的最新 snapshot-log 项）。
+    - `AT(...)` / `BEFORE(...)` 函数形式与 `CHANGES` 显式返回 `Unsupported`。
+    - 非字面量时间戳表达式仅在可常量折叠为字面量或字面量 cast 时求值；否则返回明确错误（不静默按 current snapshot 执行）。
   - `crates/ferrolap-session`：在 `execute_sql_inner` 规划路径消费版本子句，外部目录三段名解析时传入目标 snapshot，而不是无条件使用 `current_snapshot_id`。
 - **非目标**：
   - 不实现 `CHANGES` / 增量读 API。
   - 不实现写时创建分支 / tag（`refs` 只读解析）。
-  - 不引入新配置键；TTL 缓存键须纳入 `snapshot_id`（M9-2C 缓存已按 location / 表键——实现时若缓存按表键未区分版本，须在本切片修正为「表键 + snapshot_id」或按不可变 metadata location 键控，避免 AS OF 命中错误快照）。
+  - 不引入新配置键。
+  - **与 M9-2C 缓存的关系（按实际结构）**：`crates/ferrolap-query/src/iceberg/cache.rs` 中 `TableCacheKey` 由 catalog_name + catalog_id + warehouse + namespace + table 组成，对应条目 `TableLocationEntry` 缓存该表**当前**的 `metadata_location` 与 `metadata_bytes`（带 TTL 的当前 metadata 指针），与请求的快照无关；因此 AS OF 查询可以安全复用该条目，快照选择在 metadata 加载完成**之后**进行。不可变对象（`metadata.json`、Manifest List、Manifest）以 `ImmutableObjectKey`（catalog_name + 经沙箱校验的不可变 location）键控，不同快照读取各自不同的不可变对象，天然互不串味。
+  - **缓存约束（架构裁定）**：M9-3B **不得**把依赖具体快照的已解析扫描计划缓存在仅含表键（`TableCacheKey`）的条目下；若新增任何依赖快照的缓存条目，其键必须包含 `snapshot_id`。
   - 不实现 HTTPS。
 
 ### 3.2 依赖其他子切片
@@ -108,10 +116,13 @@ last_updated: 2026-12-17
 
 ### 3.4 验收标准（M9-3B）
 
-- `SELECT ... FROM <ext>.<ns>.<t> VERSION AS OF <snapshot_id>` 读到指定快照行集；`FOR SYSTEM_TIME AS OF <timestamp>` 按 snapshot-log 规则选快照；结果与直接指向该 `manifest-list` 的基线一致。
+- `SELECT ... FROM <ext>.<ns>.<t> VERSION AS OF <snapshot_id>` 读到指定快照行集；`FOR SYSTEM_TIME AS OF <时间戳字面量>` 按 snapshot-log 规则选快照；结果与直接指向该 `manifest-list` 的基线一致。
+- `TIMESTAMP AS OF <时间戳字面量>` 与同一时间戳的 `FOR SYSTEM_TIME AS OF` 结果逐行一致（别名，同一选快照规则）。
+- `AT(...)` / `BEFORE(...)` 函数形式与 `CHANGES` 返回明确 `Unsupported`。
+- 非字面量时间戳表达式：可常量折叠为字面量或字面量 cast 的（如字面量 cast、字面量常量表达式）按折叠后的时间戳处理；不可常量折叠的返回明确错误。
 - 缺失 snapshot-id、时间早于任何 snapshot-log 项、或 metadata 缺 `timestamp-ms` / snapshot-log 导致无法定位时，返回明确错误（非空结果冒充）。
 - 内部表带版本子句 → `Unsupported`（本切片约定）。
-- 连续 AS OF 不同版本不因缓存串味；`DROP EXTERNAL CATALOG` 仍清空缓存。
+- 缓存不串味：先执行 current snapshot 查询填充 `TableCacheKey` 条目后，再对不同 `snapshot_id` / 时间戳执行 AS OF 查询，以及反向顺序（先 AS OF、后 current），各自结果只反映所请求的快照；不同快照的 Manifest List / Manifest 经 `ImmutableObjectKey` 分别命中各自 location。若实现新增了依赖快照的缓存条目，测试断言其键包含 `snapshot_id`；`DROP EXTERNAL CATALOG` 仍清空缓存。
 - 零新依赖；既有 current-snapshot 查询零回归。
 
 ---
@@ -165,8 +176,9 @@ M9-3A / M9-3B / M9-3C **全部无需改动 `Cargo.toml` / `Cargo.lock` / `deny.t
 
 ---
 
-## 6. 开放问题（供架构师确认，本文不臆造结论）
+## 6. 架构裁定与延后说明
 
-1. **嵌套类型（`list` / `map` / `struct`）**：`meta.rs` 仍 `Unsupported`。是否在 M9-3 之后单列 M9-4，以及是否只读投影嵌套子字段，待产品优先级确认。
-2. **时间旅行语法子集**：`sqlparser` 还支持 `TIMESTAMP AS OF` / `Function` / `Changes` 等变体。本切片验收以 `FOR SYSTEM_TIME AS OF` 与 `VERSION AS OF` 为准；其余变体是一并接受还是显式 `Unsupported`，实现前请架构师拍板。
-3. **Equality delete 与列投影**：当查询投影不含全部 `equality_ids` 列时，读时合并是否强制补读隐藏列——建议强制补读，写入验收；若有异议请在评审中裁定。
+1. **嵌套类型延后（不阻塞本批）**：`list` / `map` / `struct` 继续排除在本批之外，不排入任何 M9-3 子切片，继续返回 `Unsupported`；待产品优先级确定后再重新评估。
+2. **时间旅行语法子集（已裁定）**：M9-3B 接受 `FOR SYSTEM_TIME AS OF <时间戳字面量>` 与 `VERSION AS OF <snapshot_id>`；`TIMESTAMP AS OF` 作为 `FOR SYSTEM_TIME AS OF` 的别名，语义完全相同；`AT(...)` / `BEFORE(...)` 函数形式与 `CHANGES` 显式返回 `Unsupported`；非字面量时间戳表达式仅在可常量折叠为字面量或字面量 cast 时求值，否则返回明确错误。已写入 §3.1 与 §3.4。
+3. **Equality delete 与列投影（已裁定）**：是。当查询投影不含某个 `equality_ids` 列时，equality delete 合并必须在内部补读这些列，并在返回投影前丢弃它们。已写入 §2.4。
+4. **内部表时间旅行（延后）**：本批不为内部表定义时间旅行语义，内部表带版本子句返回 `Unsupported`；与外部表语法的一致性留待后续里程碑对齐。
