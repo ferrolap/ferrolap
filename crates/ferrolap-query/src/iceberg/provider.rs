@@ -1,4 +1,4 @@
-//! Iceberg TableProvider mounted on DataFusion (M9-1A).
+//! Iceberg TableProvider mounted on DataFusion (M9-1A / M9-2A).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,7 +9,9 @@ use std::sync::Arc;
 use super::{
     DataFileContent, DataFileEntry, IcebergFileFormat, IcebergTableMetadata, parse_metadata_json,
 };
+use super::store::{IcebergObjectReader, ResolvedLocation};
 use async_trait::async_trait;
+use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::memory::MemorySchemaProvider;
@@ -62,12 +64,24 @@ pub fn plan_data_files(
     Ok(files)
 }
 
+enum ScanBackend {
+    /// Local filesystem paths, re-checked against the warehouse sandbox.
+    Local {
+        sandbox: super::sandbox::WarehouseSandbox,
+        table_root: PathBuf,
+    },
+    /// S3/MinIO objects; bytes are fetched during \`scan\`.
+    Object {
+        reader: IcebergObjectReader,
+        table_root: ResolvedLocation,
+    },
+}
+
 /// Iceberg table as a DataFusion TableProvider.
 pub struct IcebergTableProvider {
     schema: SchemaRef,
     files: Vec<DataFileEntry>,
-    /// Warehouse sandbox re-checked when each Parquet file is opened.
-    sandbox: Option<(super::sandbox::WarehouseSandbox, PathBuf)>,
+    backend: Option<ScanBackend>,
 }
 
 impl fmt::Debug for IcebergTableProvider {
@@ -92,12 +106,12 @@ impl IcebergTableProvider {
         Ok(Self {
             schema,
             files,
-            sandbox: None,
+            backend: None,
         })
     }
 
-    /// Build a provider whose Parquet files are confined to `sandbox`
-    /// (relative data paths resolve against `table_root`).
+    /// Build a provider whose Parquet files are confined to \`sandbox\`
+    /// (relative data paths resolve against \`table_root\`).
     pub fn with_sandbox(
         schema: SchemaRef,
         files: Vec<DataFileEntry>,
@@ -105,7 +119,25 @@ impl IcebergTableProvider {
         table_root: PathBuf,
     ) -> Result<Self> {
         let mut provider = Self::new(schema, files)?;
-        provider.sandbox = Some((sandbox, table_root));
+        provider.backend = Some(ScanBackend::Local {
+            sandbox,
+            table_root,
+        });
+        Ok(provider)
+    }
+
+    /// Build a provider that reads Parquet via \`IcebergObjectReader\` (S3/MinIO).
+    pub fn with_object_reader(
+        schema: SchemaRef,
+        files: Vec<DataFileEntry>,
+        reader: IcebergObjectReader,
+        table_root: ResolvedLocation,
+    ) -> Result<Self> {
+        let mut provider = Self::new(schema, files)?;
+        provider.backend = Some(ScanBackend::Object {
+            reader,
+            table_root,
+        });
         Ok(provider)
     }
 }
@@ -118,7 +150,7 @@ fn strip_file_uri(path: &str) -> PathBuf {
     }
 }
 
-fn read_parquet(path: &Path) -> Vec<DfResult<RecordBatch>> {
+fn read_parquet_file(path: &Path) -> Vec<DfResult<RecordBatch>> {
     let Ok(file) = File::open(path) else {
         return vec![Err(DataFusionError::External(Box::new(
             Error::invalid_argument(format!("cannot open {}", path.display())),
@@ -129,6 +161,23 @@ fn read_parquet(path: &Path) -> Vec<DfResult<RecordBatch>> {
     else {
         return vec![Err(DataFusionError::External(Box::new(
             Error::invalid_argument(format!("invalid parquet {}", path.display())),
+        )))];
+    };
+    reader
+        .map(|batch| {
+            batch.map_err(|error| {
+                DataFusionError::External(Box::new(Error::invalid_argument(error.to_string())))
+            })
+        })
+        .collect()
+}
+
+fn read_parquet_bytes(bytes: Bytes, label: &str) -> Vec<DfResult<RecordBatch>> {
+    let Ok(reader) = ParquetRecordBatchReaderBuilder::try_new(bytes)
+        .and_then(|builder| builder.with_batch_size(8192).build())
+    else {
+        return vec![Err(DataFusionError::External(Box::new(
+            Error::invalid_argument(format!("invalid parquet {label}")),
         )))];
     };
     reader
@@ -166,20 +215,48 @@ impl TableProvider for IcebergTableProvider {
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let _ = filters;
         let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::new();
-        for file in &self.files {
-            let path = match &self.sandbox {
-                Some((sandbox, table_root)) => sandbox
-                    .resolve_existing(&file.file_path, table_root, "data file")
-                    .map_err(|error| DataFusionError::External(Box::new(error)))?,
-                None => strip_file_uri(&file.file_path),
-            };
-            partitions.push(Arc::new(ParquetPartition {
-                schema: Arc::clone(&self.schema),
-                path,
-            }));
+        match &self.backend {
+            Some(ScanBackend::Local {
+                sandbox,
+                table_root,
+            }) => {
+                for file in &self.files {
+                    let path = sandbox
+                        .resolve_existing(&file.file_path, table_root, "data file")
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                    partitions.push(Arc::new(ParquetFilePartition {
+                        schema: Arc::clone(&self.schema),
+                        path,
+                    }));
+                }
+            }
+            Some(ScanBackend::Object {
+                reader,
+                table_root,
+            }) => {
+                for file in &self.files {
+                    let bytes = reader
+                        .read_bytes(&file.file_path, table_root, "data file")
+                        .await
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                    partitions.push(Arc::new(ParquetBytesPartition {
+                        schema: Arc::clone(&self.schema),
+                        bytes,
+                        label: file.file_path.clone(),
+                    }));
+                }
+            }
+            None => {
+                for file in &self.files {
+                    partitions.push(Arc::new(ParquetFilePartition {
+                        schema: Arc::clone(&self.schema),
+                        path: strip_file_uri(&file.file_path),
+                    }));
+                }
+            }
         }
         if partitions.is_empty() {
-            partitions.push(Arc::new(ParquetPartition {
+            partitions.push(Arc::new(ParquetFilePartition {
                 schema: Arc::clone(&self.schema),
                 path: PathBuf::from("/dev/null"),
             }));
@@ -196,12 +273,12 @@ impl TableProvider for IcebergTableProvider {
 }
 
 #[derive(Debug)]
-struct ParquetPartition {
+struct ParquetFilePartition {
     schema: SchemaRef,
     path: PathBuf,
 }
 
-impl PartitionStream for ParquetPartition {
+impl PartitionStream for ParquetFilePartition {
     fn schema(&self) -> &SchemaRef {
         &self.schema
     }
@@ -211,8 +288,27 @@ impl PartitionStream for ParquetPartition {
         let batches = if self.path.as_os_str() == "/dev/null" {
             Vec::new()
         } else {
-            read_parquet(&self.path)
+            read_parquet_file(&self.path)
         };
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)))
+    }
+}
+
+#[derive(Debug)]
+struct ParquetBytesPartition {
+    schema: SchemaRef,
+    bytes: Bytes,
+    label: String,
+}
+
+impl PartitionStream for ParquetBytesPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let schema = Arc::clone(&self.schema);
+        let batches = read_parquet_bytes(self.bytes.clone(), &self.label);
         Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)))
     }
 }
