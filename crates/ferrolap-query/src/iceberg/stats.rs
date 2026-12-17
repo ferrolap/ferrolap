@@ -515,6 +515,7 @@ fn range_contradicts(
         }
         Operator::NotEq => {
             // Only when lower == upper == lit and no nulls.
+            // (`contains_null` is passed as true when null counts are unknown.)
             if contains_null {
                 return false;
             }
@@ -567,7 +568,13 @@ fn range_contradicts(
 fn partition_value_contradicts(
     conjunct: &FilterConjunct,
     partition: &BTreeMap<String, String>,
+    spec: Option<&IcebergPartitionSpec>,
 ) -> bool {
+    // Partition values are only compared for `identity` transforms whose
+    // partition field keeps the source column name; anything else is kept.
+    let Some(spec) = spec else {
+        return false;
+    };
     let (column, _) = match conjunct {
         FilterConjunct::Compare { column, .. }
         | FilterConjunct::InList { column, .. }
@@ -575,6 +582,9 @@ fn partition_value_contradicts(
         | FilterConjunct::Between { column, .. } => (column.as_str(), ()),
         FilterConjunct::Unknown => return false,
     };
+    if identity_partition_field(spec, column).is_none() {
+        return false;
+    }
     let Some(raw) = partition.get(column) else {
         // Missing partition value: keep.
         return false;
@@ -700,7 +710,8 @@ fn file_stats_contradicts(
                 .upper_bounds
                 .get(&field_id)
                 .and_then(|b| decode_bound(b, ty));
-            let nulls = file.null_value_counts.get(&field_id).copied().unwrap_or(0) > 0;
+            // Missing null counts are unknown: treat as "may contain nulls".
+            let nulls = file.null_value_counts.get(&field_id).is_none_or(|&n| n > 0);
             range_contradicts(*op, literal, lower.as_ref(), upper.as_ref(), nulls)
         }
         FilterConjunct::Between {
@@ -753,8 +764,6 @@ fn file_stats_contradicts(
 pub struct PrunedFiles {
     /// Surviving data files.
     pub data_files: Vec<DataFileEntry>,
-    /// All delete files (not pruned by partition here; applied per data file).
-    pub delete_files: Vec<DataFileEntry>,
     /// Diagnostic counters.
     pub metrics: PruneMetrics,
 }
@@ -771,7 +780,6 @@ pub fn prune_files(
     let field_names = metadata.field_names_by_id()?;
     let mut metrics = PruneMetrics::default();
     let mut data_files = Vec::new();
-    let mut delete_files = Vec::new();
 
     metrics.manifests_total = manifests.len();
     for manifest in manifests {
@@ -807,7 +815,7 @@ pub fn prune_files(
                     let prune_file = !conjuncts.is_empty()
                         && conjuncts.iter().any(|c| {
                             // Prefer exact partition-value pruning for identity cols.
-                            let by_part = partition_value_contradicts(c, &file.partition);
+                            let by_part = partition_value_contradicts(c, &file.partition, spec);
                             let by_stats =
                                 file_stats_contradicts(c, file, &field_types, &field_names);
                             by_part || by_stats
@@ -818,16 +826,15 @@ pub fn prune_files(
                         data_files.push(file.clone());
                     }
                 }
+                // Delete files never reach pruning: planning rejects them
+                // with `Unsupported` (design section 1.1).
                 super::types::DataFileContent::PositionDeletes
-                | super::types::DataFileContent::EqualityDeletes => {
-                    delete_files.push(file.clone());
-                }
+                | super::types::DataFileContent::EqualityDeletes => {}
             }
         }
     }
     Ok(PrunedFiles {
         data_files,
-        delete_files,
         metrics,
     })
 }

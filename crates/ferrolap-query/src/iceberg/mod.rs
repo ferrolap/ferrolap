@@ -1,7 +1,6 @@
 //! Iceberg query integration for M9.
 
 pub mod avro_manifest;
-pub mod deletes;
 pub mod json_manifest;
 pub mod manifest;
 pub mod meta;
@@ -24,9 +23,8 @@ pub mod types;
 
 pub use avro_manifest::{
     AvroManifestReader, ManifestEntryWrite, looks_like_avro, write_manifest_avro,
-    write_manifest_list_avro,
+    write_manifest_avro_partitioned, write_manifest_list_avro,
 };
-pub use deletes::{DeletePlan, delete_applies};
 pub use json_manifest::{parse_manifest_json, parse_manifest_list_json};
 pub use manifest::apply_inherited_sequence_numbers;
 pub use manifest::{DefaultManifestReader, IcebergManifestReader, MemoryManifestReader};
@@ -212,11 +210,7 @@ async fn load_external_table_local(
         manifest_bytes.insert(manifest.manifest_path.clone(), bytes);
     }
     let mut planned = plan_scan_files(&metadata, &reader, &manifest_list_bytes, &manifest_bytes)?;
-    for file in planned
-        .data_files
-        .iter_mut()
-        .chain(planned.delete_files.iter_mut())
-    {
+    for file in planned.data_files.iter_mut() {
         let resolved = sandbox.resolve_existing(&file.file_path, &table_root, "data file")?;
         file.file_path = resolved.to_string_lossy().into_owned();
     }
@@ -358,11 +352,7 @@ async fn load_external_table_s3(
         &manifest_list_bytes,
         &manifest_bytes,
     )?;
-    for file in planned
-        .data_files
-        .iter_mut()
-        .chain(planned.delete_files.iter_mut())
-    {
+    for file in planned.data_files.iter_mut() {
         let resolved = reader.resolve_in_sandbox(&file.file_path, &table_root, "data file")?;
         file.file_path = resolved.display();
     }

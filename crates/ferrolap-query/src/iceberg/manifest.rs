@@ -28,6 +28,15 @@ pub struct MemoryManifestReader {
 impl IcebergManifestReader for MemoryManifestReader {
     fn read_manifest_list(&self, bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> {
         if !self.manifests.is_empty() {
+            if self
+                .manifests
+                .iter()
+                .any(|entry| entry.content == ManifestContent::Deletes)
+            {
+                return Err(Error::unsupported(
+                    "Iceberg delete manifests are unsupported in M9",
+                ));
+            }
             return Ok(self.manifests.clone());
         }
         if looks_like_avro(bytes) {
@@ -83,14 +92,20 @@ impl IcebergManifestReader for DefaultManifestReader {
 fn validate_data_files(files: Vec<DataFileEntry>) -> Result<Vec<DataFileEntry>> {
     if files
         .iter()
+        .any(|file| file.content != DataFileContent::Data)
+    {
+        return Err(Error::unsupported(
+            "Iceberg delete files are unsupported in M9",
+        ));
+    }
+    if files
+        .iter()
         .any(|file| file.file_format != IcebergFileFormat::Parquet)
     {
         return Err(Error::unsupported(
             "only Parquet Iceberg data files are supported in M9",
         ));
     }
-    let _ = DataFileContent::Data; // keep import used for docs / match sites
-    let _ = ManifestContent::Data;
     Ok(files)
 }
 

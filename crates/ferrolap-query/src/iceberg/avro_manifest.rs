@@ -33,6 +33,11 @@ impl IcebergManifestReader for AvroManifestReader {
                 Error::invalid_argument(format!("corrupt Iceberg Avro manifest list row: {error}"))
             })?;
             let entry = parse_manifest_file_entry(value)?;
+            if entry.content == ManifestContent::Deletes {
+                return Err(Error::unsupported(
+                    "Iceberg delete manifests are unsupported in M9",
+                ));
+            }
             manifests.push(entry);
         }
         Ok(manifests)
@@ -48,9 +53,14 @@ impl IcebergManifestReader for AvroManifestReader {
                 Error::invalid_argument(format!("corrupt Iceberg Avro manifest row: {error}"))
             })?;
             if let Some(file) = parse_manifest_entry(value)? {
+                if file.content != DataFileContent::Data {
+                    return Err(Error::unsupported(
+                        "Iceberg delete files are unsupported in M9",
+                    ));
+                }
                 if file.file_format != IcebergFileFormat::Parquet {
                     return Err(Error::unsupported(
-                        "only Parquet Iceberg data/delete files are supported in M9-2B",
+                        "only Parquet Iceberg data files are supported in M9",
                     ));
                 }
                 files.push(file);
@@ -461,10 +471,7 @@ pub fn manifest_list_schema_v2() -> Schema {
     .expect("valid Iceberg v2 manifest list schema")
 }
 
-/// Iceberg v2 manifest Avro schema with an empty partition struct (unpartitioned table).
-pub fn manifest_schema_v2_unpartitioned() -> Schema {
-    Schema::parse_str(
-        r#"
+const MANIFEST_SCHEMA_V2_UNPARTITIONED_JSON: &str = r#"
         {
           "type": "record",
           "name": "manifest_entry",
@@ -629,9 +636,12 @@ pub fn manifest_schema_v2_unpartitioned() -> Schema {
             }
           ]
         }
-        "#,
-    )
-    .expect("valid Iceberg v2 manifest schema")
+        "#;
+
+/// Iceberg v2 manifest Avro schema with an empty partition struct (unpartitioned table).
+pub fn manifest_schema_v2_unpartitioned() -> Schema {
+    Schema::parse_str(MANIFEST_SCHEMA_V2_UNPARTITIONED_JSON)
+        .expect("valid Iceberg v2 manifest schema")
 }
 
 /// Write one Iceberg v2 manifest-list Avro file.
@@ -725,10 +735,41 @@ pub struct ManifestEntryWrite {
     pub file: DataFileEntry,
 }
 
+/// Iceberg v2 manifest Avro schema whose `data_file.partition` struct has one
+/// optional string field `region` and one optional int field `bucket`
+/// (test helper for partition-value pruning).
+pub fn manifest_schema_v2_partitioned_region() -> Schema {
+    Schema::parse_str(
+        &MANIFEST_SCHEMA_V2_UNPARTITIONED_JSON.replace(
+            r#""name": "partition",
+                    "type": {"type": "record", "name": "r102", "fields": []},"#,
+            r#""name": "partition",
+                    "type": {"type": "record", "name": "r102", "fields": [
+                      {"name": "region", "type": ["null", "string"], "default": null, "field-id": 1000},
+                      {"name": "bucket", "type": ["null", "int"], "default": null, "field-id": 1001}
+                    ]},"#,
+        ),
+    )
+    .expect("valid partitioned Iceberg v2 manifest schema")
+}
+
 /// Write one Iceberg v2 manifest Avro file (unpartitioned data_file.partition).
 pub fn write_manifest_avro(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
-    let schema = manifest_schema_v2_unpartitioned();
-    let mut writer = Writer::new(&schema, Vec::new()).map_err(avro_write_err)?;
+    write_manifest_avro_with_schema(entries, &manifest_schema_v2_unpartitioned(), false)
+}
+
+/// Write a manifest whose partition struct carries `region` / `bucket` values
+/// taken from `DataFileEntry::partition` (test helper).
+pub fn write_manifest_avro_partitioned(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
+    write_manifest_avro_with_schema(entries, &manifest_schema_v2_partitioned_region(), true)
+}
+
+fn write_manifest_avro_with_schema(
+    entries: &[ManifestEntryWrite],
+    schema: &Schema,
+    partitioned: bool,
+) -> Result<Vec<u8>> {
+    let mut writer = Writer::new(schema, Vec::new()).map_err(avro_write_err)?;
     for entry in entries {
         let mut record = Record::new(writer.schema()).ok_or_else(|| {
             Error::internal("cannot create Avro record for Iceberg manifest entry")
@@ -816,7 +857,26 @@ pub fn write_manifest_avro(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
                 Value::String(entry.file.file_path.clone()),
             ),
             ("file_format".to_owned(), Value::String(format.to_owned())),
-            ("partition".to_owned(), Value::Record(Vec::new())),
+            (
+                "partition".to_owned(),
+                if partitioned {
+                    let region = match entry.file.partition.get("region") {
+                        Some(v) => Value::Union(1, Box::new(Value::String(v.clone()))),
+                        None => Value::Union(0, Box::new(Value::Null)),
+                    };
+                    let bucket = match entry.file.partition.get("bucket").map(|v| v.parse::<i32>())
+                    {
+                        Some(Ok(v)) => Value::Union(1, Box::new(Value::Int(v))),
+                        _ => Value::Union(0, Box::new(Value::Null)),
+                    };
+                    Value::Record(vec![
+                        ("region".to_owned(), region),
+                        ("bucket".to_owned(), bucket),
+                    ])
+                } else {
+                    Value::Record(Vec::new())
+                },
+            ),
             (
                 "record_count".to_owned(),
                 Value::Long(entry.file.record_count),
@@ -980,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_delete_manifest_list_content() {
+    fn rejects_delete_manifest_list_content() {
         let bytes = write_manifest_list_avro(&[ManifestFileEntry {
             manifest_path: "file:///tmp/del.avro".to_owned(),
             manifest_length: 1,
@@ -994,14 +1054,12 @@ mod tests {
             partitions: Vec::new(),
         }])
         .unwrap();
-        let manifests = AvroManifestReader.read_manifest_list(&bytes).unwrap();
-        assert_eq!(manifests.len(), 1);
-        assert_eq!(manifests[0].content, ManifestContent::Deletes);
-        assert_eq!(manifests[0].sequence_number, 3);
+        let error = AvroManifestReader.read_manifest_list(&bytes).unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Unsupported);
     }
 
     #[test]
-    fn accepts_position_delete_data_file_and_inherits_null_sequence() {
+    fn rejects_position_delete_data_file() {
         let mut file = sample_data_file("file:///tmp/pos.parquet");
         file.content = DataFileContent::PositionDeletes;
         let bytes = write_manifest_avro(&[ManifestEntryWrite {
@@ -1010,10 +1068,23 @@ mod tests {
             file,
         }])
         .unwrap();
-        let files = AvroManifestReader.read_manifest(&bytes).unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].content, DataFileContent::PositionDeletes);
-        assert_eq!(files[0].sequence_number, i64::MIN);
+        let error = AvroManifestReader.read_manifest(&bytes).unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn rejects_equality_delete_data_file() {
+        let mut file = sample_data_file("file:///tmp/eq.parquet");
+        file.content = DataFileContent::EqualityDeletes;
+        file.equality_ids = vec![1];
+        let bytes = write_manifest_avro(&[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(1),
+            file,
+        }])
+        .unwrap();
+        let error = AvroManifestReader.read_manifest(&bytes).unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Unsupported);
     }
 
     #[test]
