@@ -11,6 +11,7 @@ mod compute;
 mod dispatcher;
 mod exchange;
 mod fragment;
+mod ops;
 mod plan;
 mod shuffle;
 
@@ -24,7 +25,7 @@ pub use compute::{
 };
 pub use dispatcher::{
     CancelReason, FragmentDispatcher, InProcessDispatcher, InstanceAssignment, QueryExecResult,
-    QueryHandle, merge_gathered,
+    QueryHandle, Stage2Op, merge_gathered,
 };
 pub use exchange::{
     ExchangeTransport, LocalChannelExchange, LocalExchangeHandle, RecordBatchMessage,
@@ -33,6 +34,10 @@ pub use fragment::{
     ExchangeEdge, FragmentId, FragmentKind, FragmentSpec, FragmentSpecDag, InstanceId,
     OutputPartitioning, split_scan_gather_dag, split_scan_hash_gather_dag,
 };
+pub use ops::{
+    group_sum_schema, hash_join_i64, merge_group_sums_i64, partial_group_sum_batches,
+    partial_group_sum_i64, partition_batches,
+};
 pub use plan::{
     BoundScanPlan, ScanAssignment, ScanFileRef, TableSnapshotRef, bind_scan_plan,
     group_planned_files_by_bucket,
@@ -40,6 +45,8 @@ pub use plan::{
 pub use shuffle::{
     batch_row_fingerprints, concat_batches, filter_i64_eq, hash_partition_batch, project_batch,
 };
+/// Re-exported so integration crates can build ComputeExecRequest without a direct tokio-util dep.
+pub use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

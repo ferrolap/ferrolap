@@ -20,6 +20,7 @@ use crate::distributed::exchange::{
 use crate::distributed::fragment::{
     FragmentId, FragmentKind, FragmentSpec, FragmentSpecDag, InstanceId, OutputPartitioning,
 };
+use crate::distributed::ops::{hash_join_i64, merge_group_sums_i64, partial_group_sum_batches};
 use crate::distributed::plan::ScanFileRef;
 use crate::distributed::shuffle::{concat_batches, hash_partition_batch};
 
@@ -45,13 +46,32 @@ pub struct InstanceAssignment {
     pub files: Vec<ScanFileRef>,
 }
 
+/// Second-stage operator applied after HashPartition (or directly after Gather).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stage2Op {
+    /// Identity: just gather / forward batches.
+    Identity,
+    /// Merge partial group-sums that used `group` as the hash key.
+    FinalGroupSum,
+    /// Partition-local equi-join; left/right arrive on alternating producer tags.
+    /// Not used by the default single-scan DAG; see [`InProcessDispatcher::exec_hash_join`].
+    HashJoinI64 {
+        /// Left key column index within the left schema.
+        left_key: usize,
+        /// Right key column index within the right schema.
+        right_key: usize,
+    },
+}
+
 /// Aggregated outcome of a distributed query.
 #[derive(Clone, Debug)]
 pub struct QueryExecResult {
     /// Per-leaf scan results (diagnostics + batches before shuffle).
     pub leaf_results: Vec<ComputeScanResult>,
-    /// Batches gathered at the root after optional HashPartition shuffle.
+    /// Batches gathered at the root (union of all partitions, order not significant).
     pub gathered: Vec<RecordBatch>,
+    /// When HashPartition was used: per-partition batches after stage-2 (length = partitions).
+    pub partitions: Vec<Vec<RecordBatch>>,
 }
 
 /// Handle returned by [`FragmentDispatcher::exec`].
@@ -109,7 +129,7 @@ impl QueryHandle {
 /// Dispatches fragment instances to compute executors.
 #[async_trait]
 pub trait FragmentDispatcher: Send + Sync {
-    /// Executes the DAG under `assignments`.
+    /// Executes the DAG under `assignments` with identity stage-2.
     async fn exec(
         &self,
         query_id: QueryId,
@@ -135,6 +155,28 @@ struct PreparedLeaf {
     pushdown: ScanPushDown,
 }
 
+/// Hash shuffle wiring: leaf -> per-partition channels -> stage-2 consumers -> gather.
+struct HashShufflePlan {
+    partitions: u32,
+    hash_scheme_version: u32,
+    key_columns: Vec<usize>,
+    /// leaf_fragment -> Vec[partition] -> handle
+    leaf_part_channels: HashMap<FragmentId, Vec<LocalExchangeHandle>>,
+    stage2: Stage2Op,
+}
+
+/// Gather-only wiring: one channel per leaf into the root.
+struct GatherPlan {
+    /// leaf_fragment -> handle
+    leaf_channels: HashMap<FragmentId, LocalExchangeHandle>,
+}
+
+enum ExchangePlan {
+    Gather(GatherPlan),
+    Hash(HashShufflePlan),
+    None,
+}
+
 /// In-process dispatcher that runs scan leaves on registered [`ComputeExecutor`]s.
 pub struct InProcessDispatcher {
     executors: HashMap<NodeId, Arc<ComputeExecutor>>,
@@ -154,15 +196,41 @@ impl InProcessDispatcher {
             running: Arc::new(Mutex::new(HashMap::new())),
         }
     }
-}
 
-#[async_trait]
-impl FragmentDispatcher for InProcessDispatcher {
-    async fn exec(
+    /// Like [`FragmentDispatcher::exec`] but runs leaf-side partial group-sum and
+    /// final merge after HashPartition (distributed GROUP BY + SUM).
+    pub async fn exec_group_sum(
         &self,
         query_id: QueryId,
         dag: &FragmentSpecDag,
         assignments: &[InstanceAssignment],
+        group_col: usize,
+        sum_col: usize,
+    ) -> Result<QueryHandle> {
+        self.exec_with_stage2(
+            query_id,
+            dag,
+            assignments,
+            Stage2Op::FinalGroupSum,
+            Some((group_col, sum_col)),
+        )
+        .await
+    }
+
+    /// Distributed equi-join: `left` and `right` leaf assignments are scanned,
+    /// hash-partitioned on the join keys, joined per partition, then gathered.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_hash_join(
+        &self,
+        query_id: QueryId,
+        left_dag: &FragmentSpecDag,
+        left_assignments: &[InstanceAssignment],
+        right_dag: &FragmentSpecDag,
+        right_assignments: &[InstanceAssignment],
+        left_key: usize,
+        right_key: usize,
+        partitions: u32,
+        hash_scheme_version: u32,
     ) -> Result<QueryHandle> {
         let cancel = CancellationToken::new();
         {
@@ -175,28 +243,28 @@ impl FragmentDispatcher for InProcessDispatcher {
             );
         }
 
-        // ---- Phase 1: validate leaves + open channels BEFORE any spawn ----
-        let prepared = match prepare_leaves(dag, assignments, &self.executors) {
-            Ok(prepared) => prepared,
+        let left_prepared = match prepare_leaves(left_dag, left_assignments, &self.executors) {
+            Ok(v) => v,
+            Err(err) => {
+                self.running.lock().await.remove(&query_id.0);
+                return Err(err);
+            }
+        };
+        let right_prepared = match prepare_leaves(right_dag, right_assignments, &self.executors) {
+            Ok(v) => v,
             Err(err) => {
                 self.running.lock().await.remove(&query_id.0);
                 return Err(err);
             }
         };
 
-        let gather = dag.gather_root().cloned();
-        let hash_edge = dag.edges.iter().find_map(|edge| match &edge.partitioning {
-            OutputPartitioning::HashPartition {
-                partitions,
-                hash_scheme_version,
-                key_columns,
-            } => Some((*partitions, *hash_scheme_version, key_columns.clone())),
-            _ => None,
-        });
-
-        let mut gather_channels: Vec<(FragmentId, LocalExchangeHandle)> = Vec::new();
-        if let Some(root) = gather.as_ref() {
-            for (index, leaf) in prepared.iter().enumerate() {
+        // Open per-partition channels for left and right into a synthetic shuffle root.
+        let shuffle_frag = FragmentId(10_000);
+        let mut left_channels: HashMap<FragmentId, Vec<LocalExchangeHandle>> = HashMap::new();
+        let mut right_channels: HashMap<FragmentId, Vec<LocalExchangeHandle>> = HashMap::new();
+        for leaf in &left_prepared {
+            let mut handles = Vec::with_capacity(partitions as usize);
+            for p in 0..partitions {
                 let from = InstanceId {
                     query: query_id,
                     fragment: leaf.fragment.fragment_id,
@@ -204,15 +272,11 @@ impl FragmentDispatcher for InProcessDispatcher {
                 };
                 let to = InstanceId {
                     query: query_id,
-                    fragment: root.fragment_id,
-                    index: 0,
+                    fragment: shuffle_frag,
+                    index: p,
                 };
-                match self
-                    .exchange
-                    .open_channel(query_id, from, to, index as u32, 16)
-                    .await
-                {
-                    Ok(handle) => gather_channels.push((leaf.fragment.fragment_id, handle)),
+                match self.exchange.open_channel(query_id, from, to, p, 16).await {
+                    Ok(h) => handles.push(h),
                     Err(err) => {
                         let _ = self.exchange.cancel_query(query_id).await;
                         self.running.lock().await.remove(&query_id.0);
@@ -220,26 +284,53 @@ impl FragmentDispatcher for InProcessDispatcher {
                     }
                 }
             }
+            left_channels.insert(leaf.fragment.fragment_id, handles);
+        }
+        // Right side uses a distinct to-fragment so ChannelKeys never collide.
+        let shuffle_frag_right = FragmentId(10_001);
+        for leaf in &right_prepared {
+            let mut handles = Vec::with_capacity(partitions as usize);
+            for p in 0..partitions {
+                let from = InstanceId {
+                    query: query_id,
+                    fragment: leaf.fragment.fragment_id,
+                    index: 0,
+                };
+                let to = InstanceId {
+                    query: query_id,
+                    fragment: shuffle_frag_right,
+                    index: p,
+                };
+                match self.exchange.open_channel(query_id, from, to, p, 16).await {
+                    Ok(h) => handles.push(h),
+                    Err(err) => {
+                        let _ = self.exchange.cancel_query(query_id).await;
+                        self.running.lock().await.remove(&query_id.0);
+                        return Err(err);
+                    }
+                }
+            }
+            right_channels.insert(leaf.fragment.fragment_id, handles);
         }
 
-        // ---- Phase 2: spawn only after preparation succeeded ----
         let exchange = Arc::clone(&self.exchange);
         let cancel_for_task = cancel.clone();
         let running_map = Arc::clone(&self.running);
-
         let join = tokio::spawn(async move {
-            let outcome = run_prepared_query(
+            let outcome = run_hash_join_query(
                 query_id,
-                prepared,
-                gather_channels,
-                hash_edge,
+                left_prepared,
+                right_prepared,
+                left_channels,
+                right_channels,
+                partitions,
+                hash_scheme_version,
+                left_key,
+                right_key,
                 cancel_for_task,
             )
             .await;
-            // Ensure exchange state for this query is released on success too.
             let _ = exchange.cancel_query(query_id).await;
-            // running map is cleared by QueryHandle::finish_cleanup; keep a
-            // belt-and-suspenders remove if the handle is dropped without join.
             let _ = running_map;
             outcome
         });
@@ -250,6 +341,81 @@ impl FragmentDispatcher for InProcessDispatcher {
             join,
             cleanup: Some(Arc::clone(&self.running)),
         })
+    }
+
+    async fn exec_with_stage2(
+        &self,
+        query_id: QueryId,
+        dag: &FragmentSpecDag,
+        assignments: &[InstanceAssignment],
+        stage2: Stage2Op,
+        partial_group_sum: Option<(usize, usize)>,
+    ) -> Result<QueryHandle> {
+        let cancel = CancellationToken::new();
+        {
+            let mut running = self.running.lock().await;
+            running.insert(
+                query_id.0,
+                RunningQuery {
+                    cancel: cancel.clone(),
+                },
+            );
+        }
+
+        let prepared = match prepare_leaves(dag, assignments, &self.executors) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.running.lock().await.remove(&query_id.0);
+                return Err(err);
+            }
+        };
+
+        let exchange_plan =
+            match build_exchange_plan(query_id, dag, &prepared, &self.exchange, stage2).await {
+                Ok(plan) => plan,
+                Err(err) => {
+                    let _ = self.exchange.cancel_query(query_id).await;
+                    self.running.lock().await.remove(&query_id.0);
+                    return Err(err);
+                }
+            };
+
+        let exchange = Arc::clone(&self.exchange);
+        let cancel_for_task = cancel.clone();
+        let running_map = Arc::clone(&self.running);
+        let join = tokio::spawn(async move {
+            let outcome = run_prepared_query(
+                query_id,
+                prepared,
+                exchange_plan,
+                partial_group_sum,
+                cancel_for_task,
+            )
+            .await;
+            let _ = exchange.cancel_query(query_id).await;
+            let _ = running_map;
+            outcome
+        });
+
+        Ok(QueryHandle {
+            query_id,
+            cancel,
+            join,
+            cleanup: Some(Arc::clone(&self.running)),
+        })
+    }
+}
+
+#[async_trait]
+impl FragmentDispatcher for InProcessDispatcher {
+    async fn exec(
+        &self,
+        query_id: QueryId,
+        dag: &FragmentSpecDag,
+        assignments: &[InstanceAssignment],
+    ) -> Result<QueryHandle> {
+        self.exec_with_stage2(query_id, dag, assignments, Stage2Op::Identity, None)
+            .await
     }
 
     async fn cancel(&self, query_id: QueryId, _reason: CancelReason) -> Result<()> {
@@ -310,48 +476,187 @@ fn prepare_leaves(
     Ok(prepared)
 }
 
+async fn build_exchange_plan(
+    query_id: QueryId,
+    dag: &FragmentSpecDag,
+    prepared: &[PreparedLeaf],
+    exchange: &LocalChannelExchange,
+    stage2: Stage2Op,
+) -> Result<ExchangePlan> {
+    let hash = dag.edges.iter().find_map(|edge| match &edge.partitioning {
+        OutputPartitioning::HashPartition {
+            partitions,
+            hash_scheme_version,
+            key_columns,
+        } => Some((*partitions, *hash_scheme_version, key_columns.clone())),
+        _ => None,
+    });
+
+    if let Some((partitions, hash_scheme_version, key_columns)) = hash {
+        let shuffle = dag
+            .fragments
+            .iter()
+            .find(|f| matches!(f.kind, FragmentKind::HashShuffle { .. }))
+            .ok_or_else(|| Error::internal("HashPartition edge without HashShuffle fragment"))?;
+        let mut leaf_part_channels: HashMap<FragmentId, Vec<LocalExchangeHandle>> = HashMap::new();
+        for leaf in prepared {
+            let mut handles = Vec::with_capacity(partitions as usize);
+            for p in 0..partitions {
+                let from = InstanceId {
+                    query: query_id,
+                    fragment: leaf.fragment.fragment_id,
+                    index: 0,
+                };
+                let to = InstanceId {
+                    query: query_id,
+                    fragment: shuffle.fragment_id,
+                    index: p,
+                };
+                handles.push(exchange.open_channel(query_id, from, to, p, 16).await?);
+            }
+            leaf_part_channels.insert(leaf.fragment.fragment_id, handles);
+        }
+        return Ok(ExchangePlan::Hash(HashShufflePlan {
+            partitions,
+            hash_scheme_version,
+            key_columns,
+            leaf_part_channels,
+            stage2,
+        }));
+    }
+
+    if let Some(root) = dag.gather_root() {
+        let mut leaf_channels = HashMap::new();
+        for (index, leaf) in prepared.iter().enumerate() {
+            let from = InstanceId {
+                query: query_id,
+                fragment: leaf.fragment.fragment_id,
+                index: 0,
+            };
+            let to = InstanceId {
+                query: query_id,
+                fragment: root.fragment_id,
+                index: 0,
+            };
+            let handle = exchange
+                .open_channel(query_id, from, to, index as u32, 16)
+                .await?;
+            leaf_channels.insert(leaf.fragment.fragment_id, handle);
+        }
+        return Ok(ExchangePlan::Gather(GatherPlan { leaf_channels }));
+    }
+
+    Ok(ExchangePlan::None)
+}
+
 async fn run_prepared_query(
     query_id: QueryId,
     prepared: Vec<PreparedLeaf>,
-    gather_channels: Vec<(FragmentId, LocalExchangeHandle)>,
-    hash_edge: Option<(u32, u32, Vec<usize>)>,
+    exchange_plan: ExchangePlan,
+    partial_group_sum: Option<(usize, usize)>,
     cancel: CancellationToken,
 ) -> Result<QueryExecResult> {
-    let channel_by_frag: HashMap<FragmentId, LocalExchangeHandle> =
-        gather_channels.into_iter().collect();
-    let use_exchange = !channel_by_frag.is_empty();
-
-    // Start gather consumers BEFORE producers so bounded channels cannot deadlock
-    // when producers fill the buffer faster than a late consumer drains it.
-    let mut consumer_tasks = Vec::new();
-    if use_exchange {
-        let mut keys: Vec<_> = channel_by_frag.keys().copied().collect();
-        keys.sort_by_key(|id| id.0);
-        for key in keys {
-            let handle = channel_by_frag
-                .get(&key)
-                .cloned()
-                .expect("channel key from map");
-            let child_cancel = cancel.clone();
-            consumer_tasks.push(tokio::spawn(async move {
-                let mut rx = handle.take_receiver().await?;
-                let mut batches = Vec::new();
-                loop {
-                    if child_cancel.is_cancelled() {
-                        return Err(Error::new(ErrorKind::Cancelled, "gather cancelled"));
+    match exchange_plan {
+        ExchangePlan::None => {
+            let leaf_results =
+                run_leaf_producers(query_id, prepared, None, partial_group_sum, cancel.clone())
+                    .await?;
+            if cancel.is_cancelled() {
+                return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
+            }
+            Ok(QueryExecResult {
+                gathered: flatten_leaf_batches(&leaf_results),
+                leaf_results,
+                partitions: Vec::new(),
+            })
+        }
+        ExchangePlan::Gather(plan) => {
+            // Consumers first.
+            let mut consumer_tasks = Vec::new();
+            let mut keys: Vec<_> = plan.leaf_channels.keys().copied().collect();
+            keys.sort_by_key(|id| id.0);
+            for key in keys {
+                let handle = plan.leaf_channels.get(&key).cloned().expect("channel");
+                let child = cancel.clone();
+                consumer_tasks.push(tokio::spawn(
+                    async move { drain_channel(&handle, child).await },
+                ));
+            }
+            let leaf_results = run_leaf_producers(
+                query_id,
+                prepared,
+                Some(ProducerShip::Gather(plan.leaf_channels.clone())),
+                partial_group_sum,
+                cancel.clone(),
+            )
+            .await;
+            let mut gathered = Vec::new();
+            let mut first_error: Option<Error> = None;
+            match leaf_results {
+                Ok(results) => {
+                    for task in consumer_tasks {
+                        match task.await {
+                            Ok(Ok(batches)) => gathered.extend(batches),
+                            Ok(Err(err)) => {
+                                if first_error.is_none()
+                                    && !matches!(err.kind(), &ErrorKind::Cancelled)
+                                {
+                                    first_error = Some(err);
+                                }
+                            }
+                            Err(join_err) => {
+                                if first_error.is_none() {
+                                    first_error =
+                                        Some(Error::internal(format!("gather join: {join_err}")));
+                                }
+                            }
+                        }
                     }
-                    match handle.recv_message(&mut rx).await? {
-                        None => break,
-                        Some(RecordBatchMessage::Eos) => break,
-                        Some(RecordBatchMessage::Batch(batch)) => batches.push(batch),
+                    if let Some(err) = first_error {
+                        return Err(err);
                     }
+                    if cancel.is_cancelled() {
+                        return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
+                    }
+                    Ok(QueryExecResult {
+                        leaf_results: results,
+                        gathered,
+                        partitions: Vec::new(),
+                    })
                 }
-                Ok(batches)
-            }));
+                Err(err) => {
+                    cancel.cancel();
+                    for task in consumer_tasks {
+                        let _ = task.await;
+                    }
+                    Err(err)
+                }
+            }
+        }
+        ExchangePlan::Hash(plan) => {
+            run_hash_shuffle_query(query_id, prepared, plan, partial_group_sum, cancel).await
         }
     }
+}
 
-    let mut producer_tasks = Vec::with_capacity(prepared.len());
+enum ProducerShip {
+    Gather(HashMap<FragmentId, LocalExchangeHandle>),
+    Hash {
+        leaf_part_channels: HashMap<FragmentId, Vec<LocalExchangeHandle>>,
+        partitions: u32,
+        hash_scheme_version: u32,
+        key_columns: Vec<usize>,
+    },
+}
+
+async fn run_leaf_producers(
+    query_id: QueryId,
+    prepared: Vec<PreparedLeaf>,
+    ship: Option<ProducerShip>,
+    partial_group_sum: Option<(usize, usize)>,
+    cancel: CancellationToken,
+) -> Result<Vec<ComputeScanResult>> {
+    let mut tasks = Vec::with_capacity(prepared.len());
     for leaf in prepared {
         let request = ComputeExecRequest {
             query_id,
@@ -363,16 +668,41 @@ async fn run_prepared_query(
             cancel: cancel.clone(),
         };
         let exec = leaf.executor;
-        let child_cancel = cancel.clone();
-        let channel = channel_by_frag.get(&leaf.fragment.fragment_id).cloned();
-        let hash = hash_edge.clone();
-        producer_tasks.push(tokio::spawn(async move {
-            if child_cancel.is_cancelled() {
+        let child = cancel.clone();
+        let frag_id = leaf.fragment.fragment_id;
+        let ship = ship.as_ref().map(|s| match s {
+            ProducerShip::Gather(map) => ProducerShip::Gather(
+                map.iter()
+                    .filter(|(k, _)| **k == frag_id)
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect(),
+            ),
+            ProducerShip::Hash {
+                leaf_part_channels,
+                partitions,
+                hash_scheme_version,
+                key_columns,
+            } => ProducerShip::Hash {
+                leaf_part_channels: leaf_part_channels
+                    .iter()
+                    .filter(|(k, _)| **k == frag_id)
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect(),
+                partitions: *partitions,
+                hash_scheme_version: *hash_scheme_version,
+                key_columns: key_columns.clone(),
+            },
+        });
+        tasks.push(tokio::spawn(async move {
+            if child.is_cancelled() {
                 return Err(Error::new(ErrorKind::Cancelled, "fragment cancelled"));
             }
-            let result = exec.execute_scan(request).await?;
-            if let Some(handle) = channel {
-                ship_leaf_batches(&handle, &result.batches, hash).await?;
+            let mut result = exec.execute_scan(request).await?;
+            if let Some((g, s)) = partial_group_sum {
+                result.batches = partial_group_sum_batches(&result.batches, g, s)?;
+            }
+            if let Some(ship) = ship {
+                ship_leaf_result(frag_id, &result.batches, &ship).await?;
             }
             Ok(result)
         }));
@@ -380,7 +710,7 @@ async fn run_prepared_query(
 
     let mut leaf_results = Vec::new();
     let mut first_error: Option<Error> = None;
-    for task in producer_tasks {
+    for task in tasks {
         match task.await {
             Ok(Ok(result)) => leaf_results.push(result),
             Ok(Err(err)) => {
@@ -392,17 +722,265 @@ async fn run_prepared_query(
             Err(join_err) => {
                 cancel.cancel();
                 if first_error.is_none() {
-                    first_error = Some(Error::internal(format!("fragment task join: {join_err}")));
+                    first_error = Some(Error::internal(format!("leaf join: {join_err}")));
                 }
             }
         }
     }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(leaf_results)
+}
 
-    // Always join consumers so they cannot outlive the query; cancel unblocks them.
-    let mut gathered = Vec::new();
-    for task in consumer_tasks {
+async fn ship_leaf_result(
+    frag_id: FragmentId,
+    batches: &[RecordBatch],
+    ship: &ProducerShip,
+) -> Result<()> {
+    match ship {
+        ProducerShip::Gather(map) => {
+            let handle = map.get(&frag_id).ok_or_else(|| {
+                Error::internal(format!("missing gather channel for leaf {}", frag_id.0))
+            })?;
+            for batch in batches {
+                handle.send_batch(batch.clone()).await?;
+            }
+            handle.send_eos().await?;
+        }
+        ProducerShip::Hash {
+            leaf_part_channels,
+            partitions,
+            hash_scheme_version,
+            key_columns,
+        } => {
+            let handles = leaf_part_channels.get(&frag_id).ok_or_else(|| {
+                Error::internal(format!("missing hash channels for leaf {}", frag_id.0))
+            })?;
+            if handles.len() != *partitions as usize {
+                return Err(Error::internal("hash channel count mismatch"));
+            }
+            // For each input batch, split by hash and send part[p] ONLY to channel p.
+            for batch in batches {
+                let parts =
+                    hash_partition_batch(batch, key_columns, *partitions, *hash_scheme_version)?;
+                for (p, part) in parts.into_iter().enumerate() {
+                    if part.num_rows() > 0 {
+                        handles[p].send_batch(part).await?;
+                    }
+                }
+            }
+            for handle in handles {
+                handle.send_eos().await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn drain_channel(
+    handle: &LocalExchangeHandle,
+    cancel: CancellationToken,
+) -> Result<Vec<RecordBatch>> {
+    let mut rx = handle.take_receiver().await?;
+    let mut batches = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::new(ErrorKind::Cancelled, "channel drain cancelled"));
+        }
+        match handle.recv_message(&mut rx).await? {
+            None => break,
+            Some(RecordBatchMessage::Eos) => break,
+            Some(RecordBatchMessage::Batch(batch)) => batches.push(batch),
+        }
+    }
+    Ok(batches)
+}
+
+async fn run_hash_shuffle_query(
+    query_id: QueryId,
+    prepared: Vec<PreparedLeaf>,
+    plan: HashShufflePlan,
+    partial_group_sum: Option<(usize, usize)>,
+    cancel: CancellationToken,
+) -> Result<QueryExecResult> {
+    let partitions = plan.partitions as usize;
+
+    // For each partition p: one consumer that drains EVERY leaf's channel[p].
+    // Start consumers BEFORE producers.
+    let mut partition_tasks = Vec::with_capacity(partitions);
+    for p in 0..partitions {
+        let mut handles = Vec::new();
+        for handles_for_leaf in plan.leaf_part_channels.values() {
+            handles.push(handles_for_leaf[p].clone());
+        }
+        let child = cancel.clone();
+        let stage2 = plan.stage2.clone();
+        partition_tasks.push(tokio::spawn(async move {
+            let mut batches = Vec::new();
+            for handle in &handles {
+                let part = drain_channel(handle, child.clone()).await?;
+                batches.extend(part);
+            }
+            let out = match stage2 {
+                Stage2Op::Identity | Stage2Op::HashJoinI64 { .. } => batches,
+                Stage2Op::FinalGroupSum => {
+                    if batches.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![merge_group_sums_i64(&batches)?]
+                    }
+                }
+            };
+            Ok::<_, Error>((p, out))
+        }));
+    }
+
+    let leaf_results = run_leaf_producers(
+        query_id,
+        prepared,
+        Some(ProducerShip::Hash {
+            leaf_part_channels: plan.leaf_part_channels.clone(),
+            partitions: plan.partitions,
+            hash_scheme_version: plan.hash_scheme_version,
+            key_columns: plan.key_columns.clone(),
+        }),
+        partial_group_sum,
+        cancel.clone(),
+    )
+    .await;
+
+    let mut per_partition: Vec<Vec<RecordBatch>> = (0..partitions).map(|_| Vec::new()).collect();
+    let mut first_error: Option<Error> = None;
+    match leaf_results {
+        Ok(results) => {
+            for task in partition_tasks {
+                match task.await {
+                    Ok(Ok((p, batches))) => per_partition[p] = batches,
+                    Ok(Err(err)) => {
+                        if first_error.is_none() && !matches!(err.kind(), &ErrorKind::Cancelled) {
+                            first_error = Some(err);
+                        }
+                    }
+                    Err(join_err) => {
+                        if first_error.is_none() {
+                            first_error =
+                                Some(Error::internal(format!("partition join: {join_err}")));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            if cancel.is_cancelled() {
+                return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
+            }
+            let gathered: Vec<RecordBatch> = per_partition.iter().flatten().cloned().collect();
+            Ok(QueryExecResult {
+                leaf_results: results,
+                gathered,
+                partitions: per_partition,
+            })
+        }
+        Err(err) => {
+            cancel.cancel();
+            for task in partition_tasks {
+                let _ = task.await;
+            }
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_hash_join_query(
+    query_id: QueryId,
+    left: Vec<PreparedLeaf>,
+    right: Vec<PreparedLeaf>,
+    left_channels: HashMap<FragmentId, Vec<LocalExchangeHandle>>,
+    right_channels: HashMap<FragmentId, Vec<LocalExchangeHandle>>,
+    partitions: u32,
+    hash_scheme_version: u32,
+    left_key: usize,
+    right_key: usize,
+    cancel: CancellationToken,
+) -> Result<QueryExecResult> {
+    let n = partitions as usize;
+    // Consumers first: for each partition, drain all left channels[p] and right channels[p], then join.
+    let mut part_tasks = Vec::with_capacity(n);
+    for p in 0..n {
+        let left_handles: Vec<_> = left_channels.values().map(|v| v[p].clone()).collect();
+        let right_handles: Vec<_> = right_channels.values().map(|v| v[p].clone()).collect();
+        let child = cancel.clone();
+        part_tasks.push(tokio::spawn(async move {
+            let mut left_batches = Vec::new();
+            for h in &left_handles {
+                left_batches.extend(drain_channel(h, child.clone()).await?);
+            }
+            let mut right_batches = Vec::new();
+            for h in &right_handles {
+                right_batches.extend(drain_channel(h, child.clone()).await?);
+            }
+            if left_batches.is_empty() || right_batches.is_empty() {
+                return Ok::<_, Error>((p, Vec::new()));
+            }
+            let left_schema = left_batches[0].schema();
+            let right_schema = right_batches[0].schema();
+            let left_merged = concat_batches(left_schema, &left_batches)?;
+            let right_merged = concat_batches(right_schema, &right_batches)?;
+            let joined = hash_join_i64(&left_merged, &right_merged, left_key, right_key)?;
+            Ok((
+                p,
+                if joined.num_rows() == 0 {
+                    Vec::new()
+                } else {
+                    vec![joined]
+                },
+            ))
+        }));
+    }
+
+    let left_ship = ProducerShip::Hash {
+        leaf_part_channels: left_channels,
+        partitions,
+        hash_scheme_version,
+        key_columns: vec![left_key],
+    };
+    let right_ship = ProducerShip::Hash {
+        leaf_part_channels: right_channels,
+        partitions,
+        hash_scheme_version,
+        key_columns: vec![right_key],
+    };
+
+    let left_fut = run_leaf_producers(query_id, left, Some(left_ship), None, cancel.clone());
+    let right_fut = run_leaf_producers(query_id, right, Some(right_ship), None, cancel.clone());
+    let (left_res, right_res) = tokio::join!(left_fut, right_fut);
+
+    let mut first_error: Option<Error> = None;
+    let mut leaf_results = Vec::new();
+    match left_res {
+        Ok(v) => leaf_results.extend(v),
+        Err(err) => {
+            cancel.cancel();
+            first_error = Some(err);
+        }
+    }
+    match right_res {
+        Ok(v) => leaf_results.extend(v),
+        Err(err) => {
+            cancel.cancel();
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+        }
+    }
+
+    let mut per_partition: Vec<Vec<RecordBatch>> = (0..n).map(|_| Vec::new()).collect();
+    for task in part_tasks {
         match task.await {
-            Ok(Ok(batches)) => gathered.extend(batches),
+            Ok(Ok((p, batches))) => per_partition[p] = batches,
             Ok(Err(err)) => {
                 if first_error.is_none() && !matches!(err.kind(), &ErrorKind::Cancelled) {
                     first_error = Some(err);
@@ -410,57 +988,23 @@ async fn run_prepared_query(
             }
             Err(join_err) => {
                 if first_error.is_none() {
-                    first_error = Some(Error::internal(format!("gather task join: {join_err}")));
+                    first_error = Some(Error::internal(format!("join partition: {join_err}")));
                 }
             }
         }
     }
-
     if let Some(err) = first_error {
         return Err(err);
     }
     if cancel.is_cancelled() {
         return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
     }
-
-    if !use_exchange {
-        gathered = flatten_leaf_batches(&leaf_results);
-    }
-    let _ = hash_edge; // producer-side hash already applied when shipping
+    let gathered: Vec<RecordBatch> = per_partition.iter().flatten().cloned().collect();
     Ok(QueryExecResult {
         leaf_results,
         gathered,
+        partitions: per_partition,
     })
-}
-
-async fn ship_leaf_batches(
-    handle: &LocalExchangeHandle,
-    batches: &[RecordBatch],
-    hash: Option<(u32, u32, Vec<usize>)>,
-) -> Result<()> {
-    match hash {
-        None => {
-            for batch in batches {
-                handle.send_batch(batch.clone()).await?;
-            }
-            handle.send_eos().await?;
-        }
-        Some((partitions, scheme, key_columns)) => {
-            // Producer-side HashPartition: split each batch and send one message
-            // per non-empty partition (tagged by sending sequentially; gather
-            // concatenates). Empty partitions are skipped to save channel slots.
-            for batch in batches {
-                let parts = hash_partition_batch(batch, &key_columns, partitions, scheme)?;
-                for part in parts {
-                    if part.num_rows() > 0 {
-                        handle.send_batch(part).await?;
-                    }
-                }
-            }
-            handle.send_eos().await?;
-        }
-    }
-    Ok(())
 }
 
 fn flatten_leaf_batches(leaf_results: &[ComputeScanResult]) -> Vec<RecordBatch> {

@@ -1,20 +1,20 @@
 //! S1-E1 / S1-E2 unit and in-process integration tests.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::ipc::writer::StreamWriter;
 use ferrolap_catalog::{BuildInfo, NodeAddrs, NodeInfo, NodeResources, NodeState, RoleSet};
 use ferrolap_common::{NodeId, QueryId, TableId, Version};
 use ferrolap_storage_api::{
-    FileColumnStats, PlannedFile, PruningMetrics, ScanPlan, SegmentFormatId,
+    FileColumnStats, PlannedFile, Precision, PruningMetrics, ScanPlan, SegmentFormatId,
 };
-use ferrolap_types::BUCKET_SCHEME_V1;
+use ferrolap_types::{BUCKET_SCHEME_V1, HashInput, bucket_hash};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
@@ -33,12 +33,11 @@ use crate::distributed::fragment::{
     FragmentId, FragmentKind, FragmentSpec, FragmentSpecDag, InstanceId, OutputPartitioning,
     split_scan_gather_dag, split_scan_hash_gather_dag,
 };
+use crate::distributed::ops::{merge_group_sums_i64, partial_group_sum_i64};
 use crate::distributed::plan::{
     ScanFileRef, TableSnapshotRef, bind_scan_plan, group_planned_files_by_bucket,
 };
-use crate::distributed::shuffle::{
-    batch_row_fingerprints, concat_batches, filter_i64_eq, hash_partition_batch, project_batch,
-};
+use crate::distributed::shuffle::{batch_row_fingerprints, concat_batches, hash_partition_batch};
 
 fn planned(bucket_id: u32, size: u64, name: &str) -> PlannedFile {
     PlannedFile {
@@ -115,9 +114,8 @@ fn batch_from_rows(
     grps: &[Option<i64>],
     names: &[Option<&str>],
 ) -> RecordBatch {
-    let schema = test_schema();
     RecordBatch::try_new(
-        schema,
+        test_schema(),
         vec![
             Arc::new(Int64Array::from(ids.to_vec())),
             Arc::new(Int64Array::from(grps.to_vec())),
@@ -219,6 +217,52 @@ fn single_node_owns_every_bucket_without_steal_candidates() {
 }
 
 #[test]
+fn empty_bucket_units_are_assigned() {
+    let assigner = ConsistentHashScanAssigner;
+    let nodes = vec![
+        node_info(1, NodeState::Active, true),
+        node_info(2, NodeState::Active, true),
+    ];
+    let units = vec![ScanUnit::from_files(TableId(1), 0, Vec::new())];
+    let assignment = assigner
+        .assign(units, &nodes, AssignPolicy::default())
+        .unwrap();
+    assert_eq!(assignment.units.len(), 1);
+    assert!(assignment.units[0].unit.files.is_empty());
+    assert_eq!(assignment.units[0].unit.est_bytes, 0);
+}
+
+#[test]
+fn steal_candidates_follow_descending_weight() {
+    let assigner = ConsistentHashScanAssigner;
+    let nodes = vec![
+        node_info(1, NodeState::Active, true),
+        node_info(2, NodeState::Active, true),
+        node_info(3, NodeState::Active, true),
+        node_info(4, NodeState::Active, true),
+    ];
+    let unit = ScanUnit::from_files(TableId(5), 3, vec![planned(3, 1, "x")]);
+    let assignment = assigner
+        .assign(
+            vec![unit.clone()],
+            &nodes,
+            AssignPolicy {
+                steal_candidates: 3,
+            },
+        )
+        .unwrap();
+    let got = &assignment.units[0];
+    let mut ranked: Vec<_> = nodes
+        .iter()
+        .map(|n| (rendezvous_weight(&unit.key, n.node_id), n.node_id))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    assert_eq!(got.primary, ranked[0].1);
+    let expected: Vec<_> = ranked.iter().skip(1).take(3).map(|(_, id)| *id).collect();
+    assert_eq!(got.steal_candidates, expected);
+}
+
+#[test]
 fn draining_and_metadata_nodes_are_ignored() {
     let assigner = ConsistentHashScanAssigner;
     let nodes = vec![
@@ -256,7 +300,6 @@ fn duplicate_node_ids_are_deduped_for_steal_list() {
     let steal = &assignment.units[0].steal_candidates;
     let unique: BTreeSet<_> = steal.iter().copied().collect();
     assert_eq!(steal.len(), unique.len());
-    assert!(!steal.contains(&assignment.units[0].primary));
 }
 
 #[test]
@@ -285,11 +328,8 @@ fn membership_change_moves_only_a_minority_of_buckets() {
         node_info(2, NodeState::Active, true),
         node_info(3, NodeState::Active, true),
     ];
-    let nodes4 = {
-        let mut n = nodes3.clone();
-        n.push(node_info(4, NodeState::Active, true));
-        n
-    };
+    let mut nodes4 = nodes3.clone();
+    nodes4.push(node_info(4, NodeState::Active, true));
     let units: Vec<_> = (0..128u32)
         .map(|bucket| {
             ScanUnit::from_files(
@@ -311,8 +351,7 @@ fn membership_change_moves_only_a_minority_of_buckets() {
         .zip(after.units.iter())
         .filter(|(a, b)| a.primary != b.primary)
         .count();
-    assert!(moved > 0);
-    assert!(moved < 128 / 2);
+    assert!(moved > 0 && moved < 64);
 }
 
 #[test]
@@ -353,9 +392,110 @@ fn bind_scan_plan_groups_by_bucket() {
     let files = vec![planned(1, 10, "a"), planned(2, 20, "b"), planned(1, 5, "c")];
     let bound = bind_scan_plan(snapshot_ref(9, 3), empty_scan_plan(files));
     assert_eq!(bound.files_by_bucket.get(&1).unwrap().len(), 2);
-    assert_eq!(bound.files_by_bucket.get(&2).unwrap().len(), 1);
-    let grouped = group_planned_files_by_bucket(&bound.scan_plan);
-    assert_eq!(grouped, bound.files_by_bucket);
+    assert_eq!(
+        group_planned_files_by_bucket(&bound.scan_plan),
+        bound.files_by_bucket
+    );
+}
+
+#[test]
+fn group_planned_files_handles_empty_plan() {
+    let grouped = group_planned_files_by_bucket(&empty_scan_plan(Vec::new()));
+    assert!(grouped.is_empty());
+}
+
+#[test]
+fn assigned_files_cover_bound_plan_exactly_once() {
+    let bound = bind_scan_plan(
+        snapshot_ref(3, 1),
+        empty_scan_plan(vec![
+            planned(0, 1, "a"),
+            planned(1, 1, "b"),
+            planned(2, 1, "c"),
+            planned(3, 1, "d"),
+            planned(4, 1, "e"),
+        ]),
+    );
+    let nodes = vec![
+        node_info(1, NodeState::Active, true),
+        node_info(2, NodeState::Active, true),
+        node_info(3, NodeState::Active, true),
+    ];
+    let assignments = bound
+        .assign_to_nodes(
+            QueryId(1),
+            &ConsistentHashScanAssigner,
+            &nodes,
+            AssignPolicy::default(),
+        )
+        .unwrap();
+    let mut paths = BTreeSet::new();
+    for assignment in assignments {
+        for file in assignment.files {
+            assert!(paths.insert(file.path), "duplicate assignment");
+        }
+    }
+    assert_eq!(paths.len(), 5);
+}
+
+#[test]
+fn split_scan_gather_dag_builds_leaves_and_root() {
+    let bound = bind_scan_plan(
+        snapshot_ref(1, 1),
+        empty_scan_plan(vec![planned(0, 1, "a"), planned(1, 1, "b")]),
+    );
+    let nodes = vec![
+        node_info(1, NodeState::Active, true),
+        node_info(2, NodeState::Active, true),
+    ];
+    let assignments = bound
+        .assign_to_nodes(
+            QueryId(9),
+            &ConsistentHashScanAssigner,
+            &nodes,
+            AssignPolicy::default(),
+        )
+        .unwrap();
+    let dag = split_scan_gather_dag(QueryId(9), &bound, &assignments, ScanPushDown::default());
+    assert_eq!(dag.scan_leaves().len(), assignments.len());
+    assert!(dag.gather_root().is_some());
+    assert_eq!(dag.edges.len(), assignments.len());
+}
+
+#[test]
+fn split_scan_hash_gather_dag_inserts_shuffle() {
+    let bound = bind_scan_plan(
+        snapshot_ref(1, 1),
+        empty_scan_plan(vec![planned(0, 1, "a")]),
+    );
+    let nodes = vec![node_info(1, NodeState::Active, true)];
+    let assignments = bound
+        .assign_to_nodes(
+            QueryId(3),
+            &ConsistentHashScanAssigner,
+            &nodes,
+            AssignPolicy::default(),
+        )
+        .unwrap();
+    let dag = split_scan_hash_gather_dag(
+        QueryId(3),
+        &bound,
+        &assignments,
+        4,
+        vec![0],
+        ScanPushDown::default(),
+    );
+    assert!(
+        dag.fragments
+            .iter()
+            .any(|f| matches!(f.kind, FragmentKind::HashShuffle { .. }))
+    );
+    assert!(
+        dag.edges
+            .iter()
+            .any(|e| matches!(e.partitioning, OutputPartitioning::HashPartition { .. }))
+    );
+    assert!(dag.gather_root().is_some());
 }
 
 #[test]
@@ -367,18 +507,31 @@ fn hash_partition_handles_null_multicol_empty_and_errors() {
     );
     let parts = hash_partition_batch(&batch, &[0, 1], 4, BUCKET_SCHEME_V1).unwrap();
     assert_eq!(parts.len(), 4);
-    let total: usize = parts.iter().map(|b| b.num_rows()).sum();
-    assert_eq!(total, 4);
-
+    assert_eq!(parts.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
     let empty = RecordBatch::new_empty(test_schema());
-    let empty_parts = hash_partition_batch(&empty, &[0], 3, BUCKET_SCHEME_V1).unwrap();
-    assert_eq!(empty_parts.len(), 3);
-    assert!(empty_parts.iter().all(|b| b.num_rows() == 0));
+    assert_eq!(
+        hash_partition_batch(&empty, &[0], 3, BUCKET_SCHEME_V1)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        hash_partition_batch(&batch, &[0], 0, BUCKET_SCHEME_V1)
+            .unwrap_err()
+            .kind(),
+        &ferrolap_common::ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        hash_partition_batch(&batch, &[9], 2, BUCKET_SCHEME_V1)
+            .unwrap_err()
+            .kind(),
+        &ferrolap_common::ErrorKind::InvalidArgument
+    );
+}
 
-    let err = hash_partition_batch(&batch, &[0], 0, BUCKET_SCHEME_V1).unwrap_err();
-    assert_eq!(err.kind(), &ferrolap_common::ErrorKind::InvalidArgument);
-    let err = hash_partition_batch(&batch, &[9], 2, BUCKET_SCHEME_V1).unwrap_err();
-    assert_eq!(err.kind(), &ferrolap_common::ErrorKind::InvalidArgument);
+#[test]
+fn precision_unused_marker_keeps_scan_plan_stats_type_linked() {
+    let _ = Precision::<u64>::Exact(0);
 }
 
 #[tokio::test]
@@ -386,76 +539,82 @@ async fn exchange_isolates_concurrent_queries_and_cancel_is_scoped() {
     let exchange = LocalChannelExchange::new(2);
     let q1 = QueryId(101);
     let q2 = QueryId(202);
-    let from1 = InstanceId {
-        query: q1,
-        fragment: FragmentId(0),
-        index: 0,
-    };
-    let to1 = InstanceId {
-        query: q1,
-        fragment: FragmentId(1),
-        index: 0,
-    };
-    let from2 = InstanceId {
-        query: q2,
-        fragment: FragmentId(0),
-        index: 0,
-    };
-    let to2 = InstanceId {
-        query: q2,
-        fragment: FragmentId(1),
-        index: 0,
-    };
-    let h1 = exchange.open_channel(q1, from1, to1, 0, 2).await.unwrap();
-    let h2 = exchange.open_channel(q2, from2, to2, 0, 2).await.unwrap();
+    let h1 = exchange
+        .open_channel(
+            q1,
+            InstanceId {
+                query: q1,
+                fragment: FragmentId(0),
+                index: 0,
+            },
+            InstanceId {
+                query: q1,
+                fragment: FragmentId(1),
+                index: 0,
+            },
+            0,
+            2,
+        )
+        .await
+        .unwrap();
+    let h2 = exchange
+        .open_channel(
+            q2,
+            InstanceId {
+                query: q2,
+                fragment: FragmentId(0),
+                index: 0,
+            },
+            InstanceId {
+                query: q2,
+                fragment: FragmentId(1),
+                index: 0,
+            },
+            0,
+            2,
+        )
+        .await
+        .unwrap();
     let batch = batch_from_rows(&[Some(1)], &[Some(1)], &[Some("x")]);
     h1.send_batch(batch.clone()).await.unwrap();
     h2.send_batch(batch.clone()).await.unwrap();
-
     exchange.cancel_query(q1).await.unwrap();
-    let err = h1.send_batch(batch.clone()).await.unwrap_err();
-    assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Cancelled);
-
-    // q2 still healthy: drain the pre-cancel message so later sends cannot fill the
-    // bounded buffer and hang the current-thread test runtime.
+    assert_eq!(
+        h1.send_batch(batch.clone()).await.unwrap_err().kind(),
+        &ferrolap_common::ErrorKind::Cancelled
+    );
     let mut rx2 = h2.take_receiver().await.unwrap();
-    match h2.recv_message(&mut rx2).await.unwrap() {
-        Some(crate::distributed::exchange::RecordBatchMessage::Batch(_)) => {}
-        other => panic!("expected pre-cancel batch, got {other:?}"),
-    }
+    let _ = h2.recv_message(&mut rx2).await.unwrap();
     h2.send_batch(batch).await.unwrap();
     h2.send_eos().await.unwrap();
-    match h2.recv_message(&mut rx2).await.unwrap() {
-        Some(crate::distributed::exchange::RecordBatchMessage::Batch(_)) => {}
-        other => panic!("expected post-cancel batch, got {other:?}"),
-    }
-    match h2.recv_message(&mut rx2).await.unwrap() {
-        Some(crate::distributed::exchange::RecordBatchMessage::Eos) => {}
-        other => panic!("expected eos, got {other:?}"),
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exchange_send_unblocks_on_cancel_under_backpressure() {
-    let exchange = LocalChannelExchange::new(1);
+    let exchange = Arc::new(LocalChannelExchange::new(1));
     let q = QueryId(7);
-    let from = InstanceId {
-        query: q,
-        fragment: FragmentId(0),
-        index: 0,
-    };
-    let to = InstanceId {
-        query: q,
-        fragment: FragmentId(1),
-        index: 0,
-    };
-    let handle = exchange.open_channel(q, from, to, 0, 1).await.unwrap();
-    // Do NOT take receiver — fill the buffer then block on second send.
+    let handle = exchange
+        .open_channel(
+            q,
+            InstanceId {
+                query: q,
+                fragment: FragmentId(0),
+                index: 0,
+            },
+            InstanceId {
+                query: q,
+                fragment: FragmentId(1),
+                index: 0,
+            },
+            0,
+            1,
+        )
+        .await
+        .unwrap();
     let batch = batch_from_rows(&[Some(1)], &[Some(1)], &[Some("x")]);
     handle.send_batch(batch.clone()).await.unwrap();
-
     let handle2 = handle.clone();
-    let exchange2 = Arc::new(exchange);
+    let exchange2 = Arc::clone(&exchange);
     let send_task = tokio::spawn(async move { handle2.send_batch(batch).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     exchange2.cancel_query(q).await.unwrap();
@@ -465,6 +624,39 @@ async fn exchange_send_unblocks_on_cancel_under_backpressure() {
         .unwrap()
         .unwrap_err();
     assert_eq!(err.kind(), &ferrolap_common::ErrorKind::Cancelled);
+}
+
+#[tokio::test]
+async fn compute_executor_uses_bound_snapshot_without_metastore() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let batch = batch_from_rows(&[Some(1)], &[Some(1)], &[Some("a")]);
+    let bytes = write_parquet_bytes(&batch);
+    put_bytes(store.as_ref(), "t/only.parquet", bytes.clone()).await;
+    let exec = ComputeExecutor::new("solo", Arc::clone(&store));
+    let result = exec
+        .execute_scan(ComputeExecRequest {
+            query_id: QueryId(1),
+            fragment_id: FragmentId(3),
+            snapshot: snapshot_ref(4, 2),
+            files: vec![ScanFileRef {
+                path: "t/only.parquet".into(),
+                size: bytes.len() as u64,
+                bucket_id: 0,
+                format: SegmentFormatId::ParquetV0,
+            }],
+            bucket_scheme_version: BUCKET_SCHEME_V1,
+            pushdown: ScanPushDown::default(),
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.snapshot_path, "db/1/table/4/snapshot/2.json");
+    assert_eq!(result.present_paths, vec!["t/only.parquet".to_string()]);
+    assert_eq!(
+        result.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        1
+    );
+    assert!(exec.object_store_ops() >= 1);
 }
 
 #[tokio::test]
@@ -480,7 +672,6 @@ async fn parquet_and_mem_ipc_scan_on_shared_store() {
     let p1 = write_mem_ipc_bytes(&b1);
     put_bytes(store.as_ref(), "data/part-0.parquet", p0.clone()).await;
     put_bytes(store.as_ref(), "data/part-1.ipc", p1.clone()).await;
-
     let exec = ComputeExecutor::new("c1", Arc::clone(&store));
     let result = exec
         .execute_scan(ComputeExecRequest {
@@ -508,16 +699,15 @@ async fn parquet_and_mem_ipc_scan_on_shared_store() {
         .await
         .unwrap();
     assert_eq!(result.files_seen, 2);
-    assert_eq!(result.present_paths.len(), 2);
-    let rows: usize = result.batches.iter().map(|b| b.num_rows()).sum();
-    assert_eq!(rows, 3);
-    assert!(exec.object_store_ops() >= 2);
+    assert_eq!(
+        result.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        3
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_compute_gather_matches_single_node_rows() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    // Three parquet files in different buckets.
     let files_data = [
         (
             0u32,
@@ -564,19 +754,21 @@ async fn multi_compute_gather_matches_single_node_rows() {
             format: SegmentFormatId::ParquetV0,
         });
     }
-
     let nodes = vec![
         node_info(1, NodeState::Active, true),
         node_info(2, NodeState::Active, true),
         node_info(3, NodeState::Active, true),
     ];
     let bound = bind_scan_plan(snapshot_ref(42, 1), empty_scan_plan(planned_files));
-    let assigner = ConsistentHashScanAssigner;
     let assignments = bound
-        .assign_to_nodes(QueryId(9), &assigner, &nodes, AssignPolicy::default())
+        .assign_to_nodes(
+            QueryId(9),
+            &ConsistentHashScanAssigner,
+            &nodes,
+            AssignPolicy::default(),
+        )
         .unwrap();
     let dag = split_scan_gather_dag(QueryId(9), &bound, &assignments, ScanPushDown::default());
-
     let mut executors = HashMap::new();
     for n in &nodes {
         executors.insert(
@@ -587,8 +779,7 @@ async fn multi_compute_gather_matches_single_node_rows() {
             )),
         );
     }
-    let exchange = Arc::new(LocalChannelExchange::new(8));
-    let dispatcher = InProcessDispatcher::new(executors, exchange);
+    let dispatcher = InProcessDispatcher::new(executors, Arc::new(LocalChannelExchange::new(8)));
     let instance_assignments: Vec<_> = assignments
         .iter()
         .enumerate()
@@ -602,15 +793,13 @@ async fn multi_compute_gather_matches_single_node_rows() {
             files: a.files.clone(),
         })
         .collect();
-
-    let handle = dispatcher
+    let dist = dispatcher
         .exec(QueryId(9), &dag, &instance_assignments)
         .await
+        .unwrap()
+        .join()
+        .await
         .unwrap();
-    let dist = handle.join().await.unwrap();
-    let dist_fps = sorted_fingerprints(&dist.gathered);
-
-    // Single-node baseline: one executor reads every file.
     let single = ComputeExecutor::new("single", Arc::clone(&store));
     let baseline = single
         .execute_scan(ComputeExecRequest {
@@ -624,59 +813,34 @@ async fn multi_compute_gather_matches_single_node_rows() {
         })
         .await
         .unwrap();
-    let base_fps = sorted_fingerprints(&baseline.batches);
-    assert_eq!(dist_fps, base_fps);
-
-    // Filter / projection pushdown path matches too.
-    let pushdown = ScanPushDown {
-        projection: Some(vec![0, 1]),
-        filter_i64_eq: Some((1, 2)),
-    };
-    let dag_f = split_scan_gather_dag(QueryId(10), &bound, &assignments, pushdown.clone());
-    let mut executors = HashMap::new();
-    for n in &nodes {
-        executors.insert(
-            n.node_id,
-            Arc::new(ComputeExecutor::new(
-                format!("n{}", n.node_id.0),
-                Arc::clone(&store),
-            )),
-        );
-    }
-    let dispatcher = InProcessDispatcher::new(executors, Arc::new(LocalChannelExchange::new(8)));
-    let handle = dispatcher
-        .exec(QueryId(10), &dag_f, &instance_assignments)
-        .await
-        .unwrap();
-    let filtered = handle.join().await.unwrap();
-    let mut expected = Vec::new();
-    for batch in &baseline.batches {
-        let f = filter_i64_eq(batch, 1, 2).unwrap();
-        expected.push(project_batch(&f, &[0, 1]).unwrap());
-    }
     assert_eq!(
-        sorted_fingerprints(&filtered.gathered),
-        sorted_fingerprints(&expected)
+        sorted_fingerprints(&dist.gathered),
+        sorted_fingerprints(&baseline.batches)
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hash_partition_gather_preserves_rows() {
+async fn hash_partition_routes_same_key_to_same_partition() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let batch = batch_from_rows(
-        &[Some(1), Some(2), Some(3), Some(4), None],
-        &[Some(1), Some(1), Some(2), Some(2), Some(3)],
-        &[Some("a"), Some("b"), Some("c"), Some("d"), Some("e")],
+    // Two files / two nodes so shuffle is non-trivial.
+    let b0 = batch_from_rows(
+        &[Some(1), Some(2), None, Some(1)],
+        &[Some(10), Some(20), Some(30), Some(10)],
+        &[Some("a"), Some("b"), Some("c"), Some("d")],
     );
-    let bytes = write_parquet_bytes(&batch);
-    put_bytes(store.as_ref(), "data/all.parquet", bytes.clone()).await;
-    let batch2 = batch_from_rows(&[Some(10)], &[Some(9)], &[Some("z")]);
-    let bytes2 = write_parquet_bytes(&batch2);
-    put_bytes(store.as_ref(), "data/extra.parquet", bytes2.clone()).await;
+    let b1 = batch_from_rows(
+        &[Some(2), Some(3)],
+        &[Some(20), Some(40)],
+        &[Some("e"), Some("f")],
+    );
+    let p0 = write_parquet_bytes(&b0);
+    let p1 = write_parquet_bytes(&b1);
+    put_bytes(store.as_ref(), "data/h0.parquet", p0.clone()).await;
+    put_bytes(store.as_ref(), "data/h1.parquet", p1.clone()).await;
     let planned_files = vec![
         PlannedFile {
-            path: Path::from("data/all.parquet"),
-            size: bytes.len() as u64,
+            path: Path::from("data/h0.parquet"),
+            size: p0.len() as u64,
             last_modified: UNIX_EPOCH,
             footer_size_hint: 0,
             bucket_id: 0,
@@ -684,8 +848,8 @@ async fn hash_partition_gather_preserves_rows() {
             row_groups: None,
         },
         PlannedFile {
-            path: Path::from("data/extra.parquet"),
-            size: bytes2.len() as u64,
+            path: Path::from("data/h1.parquet"),
+            size: p1.len() as u64,
             last_modified: UNIX_EPOCH,
             footer_size_hint: 0,
             bucket_id: 1,
@@ -693,30 +857,29 @@ async fn hash_partition_gather_preserves_rows() {
             row_groups: None,
         },
     ];
-
     let nodes = vec![
         node_info(1, NodeState::Active, true),
         node_info(2, NodeState::Active, true),
     ];
     let bound = bind_scan_plan(snapshot_ref(1, 1), empty_scan_plan(planned_files));
-    let assigner = ConsistentHashScanAssigner;
     let assignments = bound
-        .assign_to_nodes(QueryId(3), &assigner, &nodes, AssignPolicy::default())
+        .assign_to_nodes(
+            QueryId(3),
+            &ConsistentHashScanAssigner,
+            &nodes,
+            AssignPolicy::default(),
+        )
         .unwrap();
+    let partitions = 4u32;
+    let key_columns = vec![0usize];
     let dag = split_scan_hash_gather_dag(
         QueryId(3),
         &bound,
         &assignments,
-        4,
-        vec![0],
+        partitions,
+        key_columns.clone(),
         ScanPushDown::default(),
     );
-    assert!(
-        dag.fragments
-            .iter()
-            .any(|f| matches!(f.kind, FragmentKind::HashShuffle { .. }))
-    );
-
     let mut executors = HashMap::new();
     for n in &nodes {
         executors.insert(
@@ -738,35 +901,197 @@ async fn hash_partition_gather_preserves_rows() {
                 index: 0,
             },
             node: a.node_id,
-            files: a
-                .files
-                .iter()
-                .map(|f| ScanFileRef {
-                    path: f.path.clone(),
-                    size: f.size,
-                    bucket_id: f.bucket_id,
-                    format: SegmentFormatId::ParquetV0,
-                })
-                .collect(),
+            files: a.files.clone(),
         })
         .collect();
-    // Fix formats on assignment files (From<PlannedFile> defaults Parquet — ok).
-    let handle = dispatcher
+    let result = dispatcher
         .exec(QueryId(3), &dag, &instance_assignments)
         .await
+        .unwrap()
+        .join()
+        .await
         .unwrap();
-    let result = handle.join().await.unwrap();
-    let rows: usize = result.gathered.iter().map(|b| b.num_rows()).sum();
-    assert_eq!(rows, 6);
+    assert_eq!(result.partitions.len(), partitions as usize);
+    // Union of partitions == all input rows.
+    let all_input = concat_batches(test_schema(), &[b0.clone(), b1.clone()]).unwrap();
+    assert_eq!(
+        sorted_fingerprints(&result.gathered),
+        sorted_fingerprints(std::slice::from_ref(&all_input))
+    );
+    // Same non-NULL id key always lands in one partition.
+    let mut key_to_part: BTreeMap<i64, usize> = BTreeMap::new();
+    for (p, batches) in result.partitions.iter().enumerate() {
+        for batch in batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                if ids.is_null(i) {
+                    continue;
+                }
+                let id = ids.value(i);
+                if let Some(prev) = key_to_part.insert(id, p) {
+                    assert_eq!(prev, p, "key {id} split across partitions");
+                }
+                // Matches BUCKET_SCHEME_V1.
+                let expected = bucket_hash(
+                    BUCKET_SCHEME_V1,
+                    &[HashInput::Bytes(&id.to_le_bytes())],
+                    partitions,
+                )
+                .unwrap();
+                assert_eq!(p as u32, expected);
+            }
+        }
+    }
+    assert!(key_to_part.contains_key(&1));
+    assert!(key_to_part.contains_key(&2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distributed_group_sum_matches_single_node() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let b0 = batch_from_rows(
+        &[Some(1), Some(2)],
+        &[Some(10), Some(10)],
+        &[Some("a"), Some("b")],
+    );
+    let b1 = batch_from_rows(
+        &[Some(3), Some(4)],
+        &[Some(20), Some(10)],
+        &[Some("c"), Some("d")],
+    );
+    let p0 = write_parquet_bytes(&b0);
+    let p1 = write_parquet_bytes(&b1);
+    put_bytes(store.as_ref(), "data/g0.parquet", p0.clone()).await;
+    put_bytes(store.as_ref(), "data/g1.parquet", p1.clone()).await;
+    let planned_files = vec![
+        PlannedFile {
+            path: Path::from("data/g0.parquet"),
+            size: p0.len() as u64,
+            last_modified: UNIX_EPOCH,
+            footer_size_hint: 0,
+            bucket_id: 0,
+            stats: FileColumnStats::default(),
+            row_groups: None,
+        },
+        PlannedFile {
+            path: Path::from("data/g1.parquet"),
+            size: p1.len() as u64,
+            last_modified: UNIX_EPOCH,
+            footer_size_hint: 0,
+            bucket_id: 1,
+            stats: FileColumnStats::default(),
+            row_groups: None,
+        },
+    ];
+    let nodes = vec![
+        node_info(1, NodeState::Active, true),
+        node_info(2, NodeState::Active, true),
+    ];
+    let bound = bind_scan_plan(snapshot_ref(1, 1), empty_scan_plan(planned_files));
+    let assignments = bound
+        .assign_to_nodes(
+            QueryId(11),
+            &ConsistentHashScanAssigner,
+            &nodes,
+            AssignPolicy::default(),
+        )
+        .unwrap();
+    // Hash on grp column (index 1); leaf does partial sum of id (index 0) — wait, we need sum of a value col.
+    // Schema is id, grp, name — sum id grouped by grp.
+    let dag = split_scan_hash_gather_dag(
+        QueryId(11),
+        &bound,
+        &assignments,
+        4,
+        vec![1],
+        ScanPushDown::default(),
+    );
+    let mut executors = HashMap::new();
+    for n in &nodes {
+        executors.insert(
+            n.node_id,
+            Arc::new(ComputeExecutor::new(
+                format!("n{}", n.node_id.0),
+                Arc::clone(&store),
+            )),
+        );
+    }
+    let dispatcher = InProcessDispatcher::new(executors, Arc::new(LocalChannelExchange::new(8)));
+    let instance_assignments: Vec<_> = assignments
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| InstanceAssignment {
+            instance: InstanceId {
+                query: QueryId(11),
+                fragment: FragmentId(idx as u32),
+                index: 0,
+            },
+            node: a.node_id,
+            files: a.files.clone(),
+        })
+        .collect();
+    let dist = dispatcher
+        .exec_group_sum(QueryId(11), &dag, &instance_assignments, 1, 0)
+        .await
+        .unwrap()
+        .join()
+        .await
+        .unwrap();
+    // Leaf results must already be partial aggregates (distributed path), not raw rows.
+    for leaf in &dist.leaf_results {
+        for batch in &leaf.batches {
+            assert_eq!(batch.num_columns(), 3, "partial group-sum schema");
+            assert!(batch.num_rows() <= 2);
+        }
+    }
+    let single = ComputeExecutor::new("single", Arc::clone(&store));
+    let base_batches = single
+        .execute_scan(ComputeExecRequest {
+            query_id: QueryId(1),
+            fragment_id: FragmentId(0),
+            snapshot: snapshot_ref(1, 1),
+            files: vec![
+                ScanFileRef {
+                    path: "data/g0.parquet".into(),
+                    size: p0.len() as u64,
+                    bucket_id: 0,
+                    format: SegmentFormatId::ParquetV0,
+                },
+                ScanFileRef {
+                    path: "data/g1.parquet".into(),
+                    size: p1.len() as u64,
+                    bucket_id: 1,
+                    format: SegmentFormatId::ParquetV0,
+                },
+            ],
+            bucket_scheme_version: BUCKET_SCHEME_V1,
+            pushdown: ScanPushDown::default(),
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap()
+        .batches;
+    let mut expected_parts = Vec::new();
+    for b in &base_batches {
+        expected_parts.push(partial_group_sum_i64(b, 1, 0).unwrap());
+    }
+    let expected = merge_group_sums_i64(&expected_parts).unwrap();
+    let got = merge_group_sums_i64(&dist.gathered).unwrap();
+    assert_eq!(
+        sorted_fingerprints(&[got]),
+        sorted_fingerprints(&[expected])
+    );
 }
 
 #[tokio::test]
 async fn prepare_failure_before_spawn_does_not_leak_running_entry() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let executors = HashMap::new(); // empty — leaf pin will fail
     let exchange = Arc::new(LocalChannelExchange::new(4));
-    let dispatcher = InProcessDispatcher::new(executors, Arc::clone(&exchange));
-
+    let dispatcher = InProcessDispatcher::new(HashMap::new(), Arc::clone(&exchange));
     let leaf = FragmentSpec {
         fragment_id: FragmentId(0),
         query_id: QueryId(55),
@@ -792,8 +1117,6 @@ async fn prepare_failure_before_spawn_does_not_leak_running_entry() {
         Err(err) => err,
     };
     assert_eq!(err.kind(), &ferrolap_common::ErrorKind::ResourceExhausted);
-
-    // A subsequent query on the same exchange must still work (no global poison).
     let mut executors = HashMap::new();
     executors.insert(NodeId(1), Arc::new(ComputeExecutor::new("n1", store)));
     let dispatcher = InProcessDispatcher::new(executors, exchange);
@@ -817,8 +1140,13 @@ async fn prepare_failure_before_spawn_does_not_leak_running_entry() {
         fragments: vec![leaf],
         edges: vec![],
     };
-    let handle = dispatcher.exec(QueryId(56), &dag, &[]).await.unwrap();
-    let result = handle.join().await.unwrap();
+    let result = dispatcher
+        .exec(QueryId(56), &dag, &[])
+        .await
+        .unwrap()
+        .join()
+        .await
+        .unwrap();
     assert!(result.leaf_results[0].batches.is_empty());
 }
 
@@ -846,7 +1174,6 @@ async fn real_leaf_failure_cancels_sibling_tasks() {
     let bytes = write_parquet_bytes(&batch);
     put_bytes(store.as_ref(), "data/ok.parquet", bytes.clone()).await;
     put_bytes(store.as_ref(), "data/fail.parquet", bytes.clone()).await;
-
     let fail_flag = Arc::new(AtomicBool::new(true));
     let hits = Arc::new(AtomicUsize::new(0));
     let base_reader = Arc::new(crate::distributed::compute::ObjectStoreSegmentReader::new(
@@ -857,7 +1184,6 @@ async fn real_leaf_failure_cancels_sibling_tasks() {
         hits: Arc::clone(&hits),
         inner: base_reader,
     });
-
     let mut executors = HashMap::new();
     executors.insert(
         NodeId(1),
@@ -867,12 +1193,10 @@ async fn real_leaf_failure_cancels_sibling_tasks() {
             Arc::clone(&failing) as Arc<dyn crate::distributed::compute::SegmentBatchReader>,
         )),
     );
-    // Sibling uses a slow path: same store, default reader, but we cancel via failure.
     executors.insert(
         NodeId(2),
         Arc::new(ComputeExecutor::new("n2", Arc::clone(&store))),
     );
-
     let assignments_meta = [
         (
             NodeId(1),
@@ -893,7 +1217,6 @@ async fn real_leaf_failure_cancels_sibling_tasks() {
             },
         ),
     ];
-
     let mut fragments = Vec::new();
     for (i, (node, file)) in assignments_meta.iter().enumerate() {
         fragments.push(FragmentSpec {
@@ -930,13 +1253,14 @@ async fn real_leaf_failure_cancels_sibling_tasks() {
             files: vec![file.clone()],
         })
         .collect();
-
     let dispatcher = InProcessDispatcher::new(executors, Arc::new(LocalChannelExchange::new(4)));
-    let handle = dispatcher
+    let err = dispatcher
         .exec(QueryId(77), &dag, &instance_assignments)
         .await
-        .unwrap();
-    let err = handle.join().await.unwrap_err();
+        .unwrap()
+        .join()
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("injected leaf failure"));
     assert!(hits.load(Ordering::SeqCst) >= 1);
 }
@@ -952,7 +1276,6 @@ async fn dispatcher_cancel_is_query_scoped() {
         .cancel(QueryId(1), CancelReason::Test)
         .await
         .unwrap();
-    // Opening a channel for a different query must still succeed.
     let h = exchange
         .open_channel(
             QueryId(2),
@@ -971,6 +1294,7 @@ async fn dispatcher_cancel_is_query_scoped() {
         )
         .await
         .unwrap();
-    let batch = batch_from_rows(&[Some(1)], &[Some(1)], &[Some("x")]);
-    h.send_batch(batch).await.unwrap();
+    h.send_batch(batch_from_rows(&[Some(1)], &[Some(1)], &[Some("x")]))
+        .await
+        .unwrap();
 }

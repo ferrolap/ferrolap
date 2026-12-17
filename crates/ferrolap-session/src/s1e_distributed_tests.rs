@@ -1,8 +1,10 @@
-//! S1-E2：进程内多计算节点 + 真实 MemMetaStore `t/head/{table_id}` CAS 可见性。
+//! S1-E2：进程内多计算节点 + 真实 Snapshot/Manifest + MetaStore CAS + 分布式算子。
 //!
-//! `ComputeExecutor` 本身仍零 MetaStore 依赖；本模块只在规划 / 提交侧使用
-//! [`MemMetaStore`]，验证 CAS 提交后的新快照文件列表可被各计算节点扫描到，
-//! 且过滤 / 聚合 / GROUP BY / JOIN 结果与单机逐行一致。
+//! - 计算侧写出 Segment / Manifest / Snapshot 到共享 ObjectStore
+//! - 元数据侧对 `t/head/{table_id}` 做 CAS（无 2PC）
+//! - 规划侧从 CAS 后的表头解析 snapshot/manifest 得到文件清单并绑定 BoundScanPlan
+//! - 过滤在 leaf 侧执行；GROUP BY / JOIN 经 HashPartition 分区汇聚
+//! - `ComputeExecutor` 执行期零 MetaStore 依赖
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -15,23 +17,27 @@ use ferrolap_catalog::{
     BatchOutcome, BuildInfo, MemMetaStore, MetaOp, MetaStore, NodeAddrs, NodeInfo, NodeResources,
     NodeState, ReadOptions, RoleSet, table_head_key,
 };
-use ferrolap_common::{NodeId, QueryId, TableId, Version};
+use ferrolap_common::{NodeId, QueryId, TableId, TxnId, Version};
 use ferrolap_query::distributed::{
-    AssignPolicy, CancelReason, ComputeExecRequest, ComputeExecutor, ConsistentHashScanAssigner,
-    FragmentDispatcher, FragmentId, InProcessDispatcher, InstanceAssignment, InstanceId,
-    LocalChannelExchange, ScanFileRef, ScanPushDown, TableSnapshotRef, batch_row_fingerprints,
-    bind_scan_plan, concat_batches, filter_i64_eq, split_scan_gather_dag,
+    AssignPolicy, CancelReason, CancellationToken, ComputeExecRequest, ComputeExecutor,
+    ConsistentHashScanAssigner, FragmentDispatcher, FragmentId, InProcessDispatcher,
+    InstanceAssignment, InstanceId, LocalChannelExchange, ScanFileRef, ScanPushDown,
+    TableSnapshotRef, batch_row_fingerprints, bind_scan_plan, concat_batches, filter_i64_eq,
+    hash_join_i64, merge_group_sums_i64, partial_group_sum_i64, split_scan_gather_dag,
+    split_scan_hash_gather_dag,
 };
 use ferrolap_storage_api::{
-    FileColumnStats, PlannedFile, PruningMetrics, ScanPlan, SegmentFormatId, TableHead,
-    encode_table_head,
+    DataFileEntry, FileColumnStats, MANIFEST_FORMAT_VERSION, Manifest, ManifestKind,
+    ManifestOrigin, ManifestRef, PlannedFile, PruningMetrics, SNAPSHOT_FORMAT_VERSION, ScanPlan,
+    SegmentFormatId, Snapshot, SnapshotOp, TableHead, TableSummary, decode_manifest,
+    decode_snapshot, decode_table_head, encode_manifest, encode_snapshot, encode_table_head,
+    new_file_id,
 };
 use ferrolap_types::BUCKET_SCHEME_V1;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
-use tokio_util::sync::CancellationToken;
 
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
@@ -110,128 +116,220 @@ fn sorted_fps(batches: &[RecordBatch]) -> Vec<Vec<u8>> {
     fps
 }
 
-fn group_sum(batches: &[RecordBatch]) -> BTreeMap<i64, i64> {
-    let mut out = BTreeMap::new();
-    for batch in batches {
-        let grp = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let val = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        for i in 0..batch.num_rows() {
-            if grp.is_null(i) || val.is_null(i) {
-                continue;
-            }
-            *out.entry(grp.value(i)).or_insert(0) += val.value(i);
-        }
-    }
-    out
-}
-
-fn equi_join_ids(left: &[RecordBatch], right: &[RecordBatch]) -> Vec<(i64, i64, i64)> {
-    let mut right_index: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-    for batch in right {
-        let ids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let vals = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        for i in 0..batch.num_rows() {
-            if ids.is_null(i) || vals.is_null(i) {
-                continue;
-            }
-            right_index
-                .entry(ids.value(i))
-                .or_default()
-                .push(vals.value(i));
-        }
-    }
-    let mut rows = Vec::new();
-    for batch in left {
-        let ids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let vals = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        for i in 0..batch.num_rows() {
-            if ids.is_null(i) || vals.is_null(i) {
-                continue;
-            }
-            if let Some(matches) = right_index.get(&ids.value(i)) {
-                for &rv in matches {
-                    rows.push((ids.value(i), vals.value(i), rv));
-                }
-            }
-        }
-    }
-    rows.sort();
-    rows
-}
-
-async fn cas_put_head(
-    meta: &MemMetaStore,
-    table: TableId,
-    expected: Option<Bytes>,
-    head: &TableHead,
-) {
+async fn cas_head(meta: &MemMetaStore, table: TableId, expected: Option<Bytes>, head: &TableHead) {
     let key = table_head_key(table);
     let value = Bytes::from(encode_table_head(head).unwrap());
-    let mut ops = Vec::new();
-    ops.push(MetaOp::Expect {
-        key: key.clone(),
-        expected,
-    });
-    ops.push(MetaOp::Put { key, value });
-    match meta.write_batch(ops).await.unwrap() {
+    match meta
+        .write_batch(vec![
+            MetaOp::Expect {
+                key: key.clone(),
+                expected,
+            },
+            MetaOp::Put { key, value },
+        ])
+        .await
+        .unwrap()
+    {
         BatchOutcome::Applied { .. } => {}
-        BatchOutcome::Conflict { .. } => panic!("unexpected head CAS conflict"),
+        BatchOutcome::Conflict { .. } => panic!("head CAS conflict"),
     }
+}
+
+/// Compute-side write: segments + manifest + snapshot onto the shared store.
+async fn compute_commit_snapshot(
+    store: &dyn object_store::ObjectStore,
+    table: TableId,
+    version: Version,
+    parent: Option<(Version, String)>,
+    files: Vec<(String, u32, Bytes, u64)>,
+) -> String {
+    let mut entries = Vec::new();
+    let mut buckets = Vec::new();
+    let mut num_rows = 0u64;
+    let mut bytes_total = 0u64;
+    for (path, bucket, payload, rows) in &files {
+        store
+            .put(
+                &Path::from(path.as_str()),
+                PutPayload::from(payload.clone()),
+            )
+            .await
+            .unwrap();
+        entries.push(DataFileEntry {
+            path: path.clone(),
+            format: SegmentFormatId::ParquetV0,
+            bucket_id: *bucket,
+            bucket_scheme_version: BUCKET_SCHEME_V1,
+            partition_id: None,
+            num_rows: *rows,
+            file_size: payload.len() as u64,
+            footer_size: 0,
+            created_ms: 1,
+            columns: vec![],
+            sort_key: vec![],
+            deletion_vector: None,
+        });
+        buckets.push(*bucket);
+        num_rows += rows;
+        bytes_total += payload.len() as u64;
+    }
+    let kind = ManifestKind::ColumnSegment;
+    let manifest = Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        manifest_id: new_file_id(),
+        table_id: table,
+        schema_version: 1,
+        kind,
+        created_by: ManifestOrigin::Commit { txn: TxnId(1) },
+        files: entries,
+    };
+    let manifest_path = format!("db_1/tbl_{}/manifest/{}.json", table.0, version.0);
+    store
+        .put(
+            &Path::from(manifest_path.as_str()),
+            PutPayload::from(Bytes::from(encode_manifest(&manifest).unwrap())),
+        )
+        .await
+        .unwrap();
+
+    let snapshot_id = new_file_id();
+    let snapshot_path = format!(
+        "db_1/tbl_{}/snapshot/{:020}_{snapshot_id}.json",
+        table.0, version.0
+    );
+    let snapshot = Snapshot {
+        format_version: SNAPSHOT_FORMAT_VERSION,
+        snapshot_id,
+        table_id: table,
+        version,
+        parent_version: parent.as_ref().map(|(v, _)| *v),
+        parent_path: parent.map(|(_, p)| p),
+        schema_version: 1,
+        timestamp_ms: version.0 as i64,
+        operation: if version.0 == 1 {
+            SnapshotOp::Create
+        } else {
+            SnapshotOp::Append {
+                txn: TxnId(version.0),
+            }
+        },
+        manifests: vec![ManifestRef {
+            path: manifest_path,
+            kind,
+            added_in_version: version,
+            num_files: files.len() as u32,
+            num_rows,
+            bytes: bytes_total,
+            buckets,
+            column_ranges: vec![],
+            columns: vec![],
+        }],
+        summary: TableSummary {
+            num_rows,
+            bytes: bytes_total,
+            num_files: files.len() as u32,
+            num_manifests: 1,
+            columns: vec![],
+        },
+        properties: BTreeMap::new(),
+    };
+    store
+        .put(
+            &Path::from(snapshot_path.as_str()),
+            PutPayload::from(Bytes::from(encode_snapshot(&snapshot).unwrap())),
+        )
+        .await
+        .unwrap();
+    snapshot_path
+}
+
+/// Planning side: MetaStore head -> snapshot -> manifests -> PlannedFile / ScanFileRef.
+async fn planned_files_from_head(
+    meta: &MemMetaStore,
+    store: &dyn object_store::ObjectStore,
+    table: TableId,
+) -> (TableHead, Vec<PlannedFile>, Vec<ScanFileRef>) {
+    let raw = meta
+        .get(table_head_key(table).as_slice(), ReadOptions::default())
+        .await
+        .unwrap()
+        .expect("table head");
+    let head = decode_table_head(&raw).unwrap();
+    let snap_bytes = store
+        .get(&Path::from(head.snapshot_path.as_str()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let snapshot = decode_snapshot(&head.snapshot_path, &snap_bytes).unwrap();
+    let mut planned = Vec::new();
+    let mut refs = Vec::new();
+    for mref in &snapshot.manifests {
+        let bytes = store
+            .get(&Path::from(mref.path.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let manifest = decode_manifest(&mref.path, &bytes).unwrap();
+        for file in manifest.files {
+            planned.push(PlannedFile {
+                path: Path::from(file.path.as_str()),
+                size: file.file_size,
+                last_modified: UNIX_EPOCH,
+                footer_size_hint: file.footer_size as usize,
+                bucket_id: file.bucket_id,
+                stats: FileColumnStats::default(),
+                row_groups: None,
+            });
+            refs.push(ScanFileRef {
+                path: file.path,
+                size: file.file_size,
+                bucket_id: file.bucket_id,
+                format: file.format,
+            });
+        }
+    }
+    (head, planned, refs)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s1e_metastore_cas_visibility_and_query_parity() {
+async fn s1e_metastore_cas_visibility_and_distributed_ops() {
     let meta = Arc::new(MemMetaStore::new());
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let table = TableId(7);
+    let nodes = vec![node(1), node(2), node(3)];
 
-    // v1 snapshot files
+    // ---- v1: compute writes parquet segments + snapshot; metadata CAS ----
     let b1 = batch(&[1, 2], &[10, 10], &[100, 200]);
     let b2 = batch(&[3], &[20], &[300]);
     let p1 = parquet_bytes(&b1);
     let p2 = parquet_bytes(&b2);
-    store
-        .put(&Path::from("t/v1-a.parquet"), PutPayload::from(p1.clone()))
-        .await
-        .unwrap();
-    store
-        .put(&Path::from("t/v1-b.parquet"), PutPayload::from(p2.clone()))
-        .await
-        .unwrap();
-
-    let head_v1 = TableHead::new(
+    let snap_v1 = compute_commit_snapshot(
+        store.as_ref(),
+        table,
         Version(1),
-        "db_1/tbl_7/snapshot/00000000000000000001_v1.json",
-        0,
-    );
-    cas_put_head(&meta, table, None, &head_v1).await;
+        None,
+        vec![
+            ("db_1/tbl_7/data/v1-a.parquet".into(), 0, p1.clone(), 2),
+            ("db_1/tbl_7/data/v1-b.parquet".into(), 1, p2.clone(), 1),
+        ],
+    )
+    .await;
+    cas_head(
+        &meta,
+        table,
+        None,
+        &TableHead::new(Version(1), snap_v1.clone(), 0),
+    )
+    .await;
 
-    // 1 meta + 3 compute nodes share the object store; compute has no MetaStore.
-    let nodes = vec![node(1), node(2), node(3)];
+    let (head1, planned_v1, refs_v1) = planned_files_from_head(&meta, store.as_ref(), table).await;
+    assert_eq!(head1.version, Version(1));
+    assert_eq!(planned_v1.len(), 2);
+
     let mut executors = HashMap::new();
     for n in &nodes {
         executors.insert(
@@ -243,40 +341,21 @@ async fn s1e_metastore_cas_visibility_and_query_parity() {
         );
     }
     let dispatcher = InProcessDispatcher::new(executors, Arc::new(LocalChannelExchange::new(16)));
-
-    let files_v1 = vec![
-        PlannedFile {
-            path: Path::from("t/v1-a.parquet"),
-            size: p1.len() as u64,
-            last_modified: UNIX_EPOCH,
-            footer_size_hint: 0,
-            bucket_id: 0,
-            stats: FileColumnStats::default(),
-            row_groups: None,
-        },
-        PlannedFile {
-            path: Path::from("t/v1-b.parquet"),
-            size: p2.len() as u64,
-            last_modified: UNIX_EPOCH,
-            footer_size_hint: 0,
-            bucket_id: 1,
-            stats: FileColumnStats::default(),
-            row_groups: None,
-        },
-    ];
-    let snap_v1 = TableSnapshotRef {
-        table_id: table,
-        version: Version(1),
-        snapshot_path: head_v1.snapshot_path.clone(),
-        schema_version: 1,
-    };
-    let bound = bind_scan_plan(snap_v1.clone(), empty_plan(files_v1.clone()));
     let assigner = ConsistentHashScanAssigner;
-    let assignments = bound
+
+    let bound_v1 = bind_scan_plan(
+        TableSnapshotRef {
+            table_id: table,
+            version: head1.version,
+            snapshot_path: head1.snapshot_path.clone(),
+            schema_version: 1,
+        },
+        empty_plan(planned_v1.clone()),
+    );
+    let assignments = bound_v1
         .assign_to_nodes(QueryId(1), &assigner, &nodes, AssignPolicy::default())
         .unwrap();
-    let dag = split_scan_gather_dag(QueryId(1), &bound, &assignments, ScanPushDown::default());
-    let instance_assignments: Vec<_> = assignments
+    let instances: Vec<_> = assignments
         .iter()
         .enumerate()
         .map(|(idx, a)| InstanceAssignment {
@@ -290,145 +369,69 @@ async fn s1e_metastore_cas_visibility_and_query_parity() {
         })
         .collect();
 
-    let dist = dispatcher
-        .exec(QueryId(1), &dag, &instance_assignments)
+    // Leaf-side filter (distributed), compared to single-node with same pushdown.
+    let pushdown = ScanPushDown {
+        projection: None,
+        filter_i64_eq: Some((1, 10)),
+    };
+    let dag_filter = split_scan_gather_dag(QueryId(1), &bound_v1, &assignments, pushdown.clone());
+    let filtered = dispatcher
+        .exec(QueryId(1), &dag_filter, &instances)
         .await
         .unwrap()
         .join()
         .await
         .unwrap();
-
-    // Single-node baseline over the same files.
+    for leaf in &filtered.leaf_results {
+        for batch in &leaf.batches {
+            let grps = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                assert!(!grps.is_null(i));
+                assert_eq!(grps.value(i), 10);
+            }
+        }
+    }
     let single = ComputeExecutor::new("single", Arc::clone(&store));
-    let baseline = single
+    let base_all = single
         .execute_scan(ComputeExecRequest {
             query_id: QueryId(99),
             fragment_id: FragmentId(0),
-            snapshot: snap_v1.clone(),
-            files: files_v1
-                .iter()
-                .map(|f| ScanFileRef {
-                    path: f.path.to_string(),
-                    size: f.size,
-                    bucket_id: f.bucket_id,
-                    format: SegmentFormatId::ParquetV0,
-                })
-                .collect(),
+            snapshot: TableSnapshotRef {
+                table_id: table,
+                version: Version(1),
+                snapshot_path: head1.snapshot_path.clone(),
+                schema_version: 1,
+            },
+            files: refs_v1.clone(),
             bucket_scheme_version: BUCKET_SCHEME_V1,
             pushdown: ScanPushDown::default(),
             cancel: CancellationToken::new(),
         })
         .await
         .unwrap();
-    assert_eq!(sorted_fps(&dist.gathered), sorted_fps(&baseline.batches));
-
-    // Filter parity
-    let mut filtered_dist = Vec::new();
-    for b in &dist.gathered {
-        filtered_dist.push(filter_i64_eq(b, 1, 10).unwrap());
+    let mut expected_filtered = Vec::new();
+    for b in &base_all.batches {
+        expected_filtered.push(filter_i64_eq(b, 1, 10).unwrap());
     }
-    let mut filtered_base = Vec::new();
-    for b in &baseline.batches {
-        filtered_base.push(filter_i64_eq(b, 1, 10).unwrap());
-    }
-    assert_eq!(sorted_fps(&filtered_dist), sorted_fps(&filtered_base));
-
-    // Aggregation / GROUP BY parity
-    assert_eq!(group_sum(&dist.gathered), group_sum(&baseline.batches));
-
-    // JOIN parity against a second relation scanned the same way
-    let right = batch(&[2, 3, 9], &[0, 0, 0], &[7, 8, 9]);
-    let right_bytes = parquet_bytes(&right);
-    store
-        .put(
-            &Path::from("t/right.parquet"),
-            PutPayload::from(right_bytes.clone()),
-        )
-        .await
-        .unwrap();
-    let right_files = vec![ScanFileRef {
-        path: "t/right.parquet".into(),
-        size: right_bytes.len() as u64,
-        bucket_id: 0,
-        format: SegmentFormatId::ParquetV0,
-    }];
-    let right_scan = single
-        .execute_scan(ComputeExecRequest {
-            query_id: QueryId(98),
-            fragment_id: FragmentId(0),
-            snapshot: snap_v1.clone(),
-            files: right_files,
-            bucket_scheme_version: BUCKET_SCHEME_V1,
-            pushdown: ScanPushDown::default(),
-            cancel: CancellationToken::new(),
-        })
-        .await
-        .unwrap();
     assert_eq!(
-        equi_join_ids(&dist.gathered, &right_scan.batches),
-        equi_join_ids(&baseline.batches, &right_scan.batches)
+        sorted_fps(&filtered.gathered),
+        sorted_fps(&expected_filtered)
     );
 
-    // CAS to v2 with a new file; compute nodes must see it only via the new BoundScanPlan.
-    let b3 = batch(&[4], &[30], &[400]);
-    let p3 = parquet_bytes(&b3);
-    store
-        .put(&Path::from("t/v2-c.parquet"), PutPayload::from(p3.clone()))
-        .await
-        .unwrap();
-    let raw_v1 = meta
-        .get(table_head_key(table).as_slice(), ReadOptions::default())
-        .await
-        .unwrap()
-        .unwrap();
-    let head_v2 = TableHead::new(
-        Version(2),
-        "db_1/tbl_7/snapshot/00000000000000000002_v2.json",
-        0,
+    // Distributed GROUP BY via HashPartition + FinalGroupSum.
+    let dag_agg = split_scan_hash_gather_dag(
+        QueryId(2),
+        &bound_v1,
+        &assignments,
+        4,
+        vec![1],
+        ScanPushDown::default(),
     );
-    cas_put_head(&meta, table, Some(raw_v1), &head_v2).await;
-
-    let files_v2 = vec![
-        PlannedFile {
-            path: Path::from("t/v1-a.parquet"),
-            size: p1.len() as u64,
-            last_modified: UNIX_EPOCH,
-            footer_size_hint: 0,
-            bucket_id: 0,
-            stats: FileColumnStats::default(),
-            row_groups: None,
-        },
-        PlannedFile {
-            path: Path::from("t/v1-b.parquet"),
-            size: p2.len() as u64,
-            last_modified: UNIX_EPOCH,
-            footer_size_hint: 0,
-            bucket_id: 1,
-            stats: FileColumnStats::default(),
-            row_groups: None,
-        },
-        PlannedFile {
-            path: Path::from("t/v2-c.parquet"),
-            size: p3.len() as u64,
-            last_modified: UNIX_EPOCH,
-            footer_size_hint: 0,
-            bucket_id: 2,
-            stats: FileColumnStats::default(),
-            row_groups: None,
-        },
-    ];
-    let snap_v2 = TableSnapshotRef {
-        table_id: table,
-        version: Version(2),
-        snapshot_path: head_v2.snapshot_path.clone(),
-        schema_version: 1,
-    };
-    let bound2 = bind_scan_plan(snap_v2.clone(), empty_plan(files_v2));
-    let assignments2 = bound2
-        .assign_to_nodes(QueryId(2), &assigner, &nodes, AssignPolicy::default())
-        .unwrap();
-    let dag2 = split_scan_gather_dag(QueryId(2), &bound2, &assignments2, ScanPushDown::default());
-    let instance2: Vec<_> = assignments2
+    let instances2: Vec<_> = assignments
         .iter()
         .enumerate()
         .map(|(idx, a)| InstanceAssignment {
@@ -441,8 +444,207 @@ async fn s1e_metastore_cas_visibility_and_query_parity() {
             files: a.files.clone(),
         })
         .collect();
+    let agg = dispatcher
+        .exec_group_sum(QueryId(2), &dag_agg, &instances2, 1, 2)
+        .await
+        .unwrap()
+        .join()
+        .await
+        .unwrap();
+    let mut parts = Vec::new();
+    for b in &base_all.batches {
+        parts.push(partial_group_sum_i64(b, 1, 2).unwrap());
+    }
+    let expected_agg = merge_group_sums_i64(&parts).unwrap();
+    let got_agg = merge_group_sums_i64(&agg.gathered).unwrap();
+    assert_eq!(sorted_fps(&[got_agg]), sorted_fps(&[expected_agg]));
+
+    // Distributed hash join (HashPartition shuffle of left + right).
+    let right = batch(&[2, 3, 9], &[0, 0, 0], &[7, 8, 9]);
+    let right_bytes = parquet_bytes(&right);
+    store
+        .put(
+            &Path::from("db_1/tbl_7/data/right.parquet"),
+            PutPayload::from(right_bytes.clone()),
+        )
+        .await
+        .unwrap();
+    let right_planned = vec![PlannedFile {
+        path: Path::from("db_1/tbl_7/data/right.parquet"),
+        size: right_bytes.len() as u64,
+        last_modified: UNIX_EPOCH,
+        footer_size_hint: 0,
+        bucket_id: 0,
+        stats: FileColumnStats::default(),
+        row_groups: None,
+    }];
+    let right_bound = bind_scan_plan(
+        TableSnapshotRef {
+            table_id: TableId(99),
+            version: Version(1),
+            snapshot_path: "right-snap".into(),
+            schema_version: 1,
+        },
+        empty_plan(right_planned),
+    );
+    let right_assign = right_bound
+        .assign_to_nodes(QueryId(3), &assigner, &nodes, AssignPolicy::default())
+        .unwrap();
+    let left_dag =
+        split_scan_gather_dag(QueryId(3), &bound_v1, &assignments, ScanPushDown::default());
+    let right_dag = split_scan_gather_dag(
+        QueryId(3),
+        &right_bound,
+        &right_assign,
+        ScanPushDown::default(),
+    );
+    let left_inst: Vec<_> = assignments
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| InstanceAssignment {
+            instance: InstanceId {
+                query: QueryId(3),
+                fragment: FragmentId(idx as u32),
+                index: 0,
+            },
+            node: a.node_id,
+            files: a.files.clone(),
+        })
+        .collect();
+    let right_inst: Vec<_> = right_assign
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| InstanceAssignment {
+            instance: InstanceId {
+                query: QueryId(3),
+                fragment: FragmentId(idx as u32),
+                index: 0,
+            },
+            node: a.node_id,
+            files: a.files.clone(),
+        })
+        .collect();
+    let join = dispatcher
+        .exec_hash_join(
+            QueryId(3),
+            &left_dag,
+            &left_inst,
+            &right_dag,
+            &right_inst,
+            0,
+            0,
+            4,
+            BUCKET_SCHEME_V1,
+        )
+        .await
+        .unwrap()
+        .join()
+        .await
+        .unwrap();
+    let right_scan = single
+        .execute_scan(ComputeExecRequest {
+            query_id: QueryId(98),
+            fragment_id: FragmentId(0),
+            snapshot: TableSnapshotRef {
+                table_id: TableId(99),
+                version: Version(1),
+                snapshot_path: "right-snap".into(),
+                schema_version: 1,
+            },
+            files: vec![ScanFileRef {
+                path: "db_1/tbl_7/data/right.parquet".into(),
+                size: right_bytes.len() as u64,
+                bucket_id: 0,
+                format: SegmentFormatId::ParquetV0,
+            }],
+            bucket_scheme_version: BUCKET_SCHEME_V1,
+            pushdown: ScanPushDown::default(),
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    let left_merged = concat_batches(schema(), &base_all.batches).unwrap();
+    let right_merged = concat_batches(schema(), &right_scan.batches).unwrap();
+    let expected_join = hash_join_i64(&left_merged, &right_merged, 0, 0).unwrap();
+    assert_eq!(sorted_fps(&join.gathered), sorted_fps(&[expected_join]));
+
+    // ---- v2 CAS: old bound still sees v1; new head parse sees new file ----
+    let b3 = batch(&[4], &[30], &[400]);
+    let p3 = parquet_bytes(&b3);
+    let snap_v2 = compute_commit_snapshot(
+        store.as_ref(),
+        table,
+        Version(2),
+        Some((Version(1), snap_v1.clone())),
+        vec![
+            ("db_1/tbl_7/data/v1-a.parquet".into(), 0, p1.clone(), 2),
+            ("db_1/tbl_7/data/v1-b.parquet".into(), 1, p2.clone(), 1),
+            ("db_1/tbl_7/data/v2-c.parquet".into(), 2, p3.clone(), 1),
+        ],
+    )
+    .await;
+    let raw_v1 = meta
+        .get(table_head_key(table).as_slice(), ReadOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
+    cas_head(
+        &meta,
+        table,
+        Some(raw_v1),
+        &TableHead::new(Version(2), snap_v2.clone(), 0),
+    )
+    .await;
+
+    // Old bound (v1) still only has 3 rows.
+    let dag_old =
+        split_scan_gather_dag(QueryId(4), &bound_v1, &assignments, ScanPushDown::default());
+    let old_scan = dispatcher
+        .exec(QueryId(4), &dag_old, &instances)
+        .await
+        .unwrap()
+        .join()
+        .await
+        .unwrap();
+    let old_rows: usize = old_scan.gathered.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(old_rows, 3);
+
+    let (head2, planned_v2, _) = planned_files_from_head(&meta, store.as_ref(), table).await;
+    assert_eq!(head2.version, Version(2));
+    assert_eq!(planned_v2.len(), 3);
+    let bound_v2 = bind_scan_plan(
+        TableSnapshotRef {
+            table_id: table,
+            version: head2.version,
+            snapshot_path: head2.snapshot_path.clone(),
+            schema_version: 1,
+        },
+        empty_plan(planned_v2),
+    );
+    let assignments2 = bound_v2
+        .assign_to_nodes(QueryId(5), &assigner, &nodes, AssignPolicy::default())
+        .unwrap();
+    let dag2 = split_scan_gather_dag(
+        QueryId(5),
+        &bound_v2,
+        &assignments2,
+        ScanPushDown::default(),
+    );
+    let instance2: Vec<_> = assignments2
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| InstanceAssignment {
+            instance: InstanceId {
+                query: QueryId(5),
+                fragment: FragmentId(idx as u32),
+                index: 0,
+            },
+            node: a.node_id,
+            files: a.files.clone(),
+        })
+        .collect();
     let dist2 = dispatcher
-        .exec(QueryId(2), &dag2, &instance2)
+        .exec(QueryId(5), &dag2, &instance2)
         .await
         .unwrap()
         .join()
@@ -454,12 +656,11 @@ async fn s1e_metastore_cas_visibility_and_query_parity() {
         dist2
             .leaf_results
             .iter()
-            .any(|leaf| leaf.snapshot_path.contains("v2"))
+            .any(|leaf| leaf.snapshot_path == head2.snapshot_path)
     );
 
-    // ComputeExecutor never received a MetaStore handle; cancelling an idle query is fine.
     dispatcher
-        .cancel(QueryId(3), CancelReason::Test)
+        .cancel(QueryId(6), CancelReason::Test)
         .await
         .unwrap();
 }
