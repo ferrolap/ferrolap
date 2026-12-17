@@ -5,8 +5,8 @@
 //! - docs/design/storage-layer.md HSAP-5 / HSAP-9
 //!
 //! 全量归并（覆盖当前 Snapshot 全部 RowSegment + PkIndex）时物理丢弃
-//! `FLAG_TOMBSTONE`；部分归并保留墓碑以遮蔽更旧段中的历史值。提交经
-//! `CommitOp::Replace` + `ManifestOrigin::RowCompaction`。
+//! `FLAG_TOMBSTONE`。S1-D1 仅支持全量归并；非全量 selected 返回 `Unsupported`。
+//! 提交经 `CommitOp::Replace` + `ManifestOrigin::RowCompaction`。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -71,28 +71,24 @@ pub(crate) async fn compact_row_files(
     let selected_paths: HashSet<&str> = selected.iter().map(|f| f.path.as_str()).collect();
     let full_merge = all_row_paths.iter().all(|p| selected_paths.contains(p))
         && all_pk_paths.iter().all(|p| selected_paths.contains(p));
+    // S1-D1 仅支持全量归并：部分 selected 会跳过落在未选段中的存活键，若其
+    // PkIndex 被移除则丢键。完整部分归并落地前直接拒绝非全量输入。
+    if !full_merge {
+        return Err(Error::unsupported(
+            "row compaction currently supports full merge only; partial selection is not supported",
+        ));
+    }
 
     let indexes = load_pk_indexes(handle.store.as_ref(), &resolved.manifests).await?;
     let merged = merge_indexes(&indexes);
     let segment_paths = row_segment_paths(&resolved.manifests)?;
-    let selected_row_ids: HashSet<Uuid> = selected
-        .iter()
-        .filter(|f| f.format == SegmentFormatId::RowSegmentV0)
-        .filter_map(|f| file_id_from_row_path(&f.path).ok())
-        .collect();
 
     let mut live_rows: Vec<(Vec<u8>, RecordBatch)> = Vec::new();
-    let mut tombstones: Vec<PkIndexEntry> = Vec::new();
     let mut page_cache: HashMap<(Uuid, u32), RecordBatch> = HashMap::new();
 
     for (key, entry) in &merged {
         if entry.is_tombstone() {
-            if !full_merge {
-                tombstones.push(PkIndexEntry::tombstone(key.clone(), entry.added_in_version));
-            }
-            continue;
-        }
-        if !full_merge && !selected_row_ids.contains(&entry.file_id) {
+            // 全量归并：物理丢弃墓碑。
             continue;
         }
         let path = segment_paths.get(&entry.file_id).ok_or_else(|| {
@@ -120,20 +116,7 @@ pub(crate) async fn compact_row_files(
     let schema = Arc::clone(&handle.schema);
     let mut stats = WriteStats::default();
 
-    let kept_row: Vec<DataFileEntry> = plan
-        .kept
-        .iter()
-        .filter(|f| f.format == SegmentFormatId::RowSegmentV0)
-        .cloned()
-        .collect();
-    let kept_pk: Vec<DataFileEntry> = plan
-        .kept
-        .iter()
-        .filter(|f| f.format == SegmentFormatId::PkIndexV0)
-        .cloned()
-        .collect();
-
-    let mut new_row_files = if full_merge { Vec::new() } else { kept_row };
+    let mut new_row_files = Vec::new();
     let mut index_entries: Vec<PkIndexEntry> = Vec::new();
 
     if !live_rows.is_empty() {
@@ -191,14 +174,11 @@ pub(crate) async fn compact_row_files(
         stats.files = stats.files.saturating_add(1);
     }
 
-    index_entries.extend(tombstones);
     index_entries.sort_by(|a, b| a.key.cmp(&b.key));
 
-    let mut new_pk_files = if full_merge { Vec::new() } else { kept_pk };
     // 全量归并：写出新 PkIndex base（可为 0 条），替换全部旧索引。
-    // 部分归并：有重写条目时追加新索引文件；否则仅回写 kept。
-    let write_new_pk = full_merge || !index_entries.is_empty();
-    if write_new_pk {
+    let mut new_pk_files = Vec::new();
+    {
         let pk_ids = handle.table.primary_key.clone();
         let index_bytes = encode_pk_index(&pk_ids, &index_entries)?;
         let index_id = new_file_id();
@@ -261,17 +241,6 @@ pub(crate) async fn compact_row_files(
         add,
         stats,
     ))
-}
-
-fn file_id_from_row_path(path: &str) -> Result<Uuid> {
-    let name = path
-        .rsplit('/')
-        .next()
-        .ok_or_else(|| Error::internal(format!("无法解析段路径: {path}")))?;
-    let stem = name
-        .strip_suffix(".row")
-        .ok_or_else(|| Error::internal(format!("行存段扩展名错误: {path}")))?;
-    Uuid::parse_str(stem).map_err(|err| Error::internal(format!("解析段 UUID 失败 {path}: {err}")))
 }
 
 async fn write_compaction_manifest(

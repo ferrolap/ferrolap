@@ -207,6 +207,46 @@ async fn row_file_counts(engine: &Engine, table: TableId) -> (usize, usize, u64)
     (segments, indexes, snapshot.summary.num_rows)
 }
 
+async fn live_row_paths(engine: &Engine, table: TableId) -> Vec<String> {
+    let raw = engine
+        .metadata_store()
+        .get(table_head_key(table).as_slice(), ReadOptions::default())
+        .await
+        .unwrap()
+        .expect("head");
+    let head = decode_table_head(&raw).unwrap();
+    let bytes = engine
+        .object_store()
+        .get(&ObjectPath::from(head.snapshot_path.as_str()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let snapshot = decode_snapshot(&head.snapshot_path, &bytes).unwrap();
+    let mut out = Vec::new();
+    for reference in &snapshot.manifests {
+        let mb = engine
+            .object_store()
+            .get(&ObjectPath::from(reference.path.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let manifest = ferrolap_storage_api::decode_manifest(&reference.path, &mb).unwrap();
+        if matches!(
+            manifest.kind,
+            ManifestKind::RowSegment | ManifestKind::PkIndex
+        ) {
+            for file in &manifest.files {
+                out.push(file.path.clone());
+            }
+        }
+    }
+    out
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn persistent_row_compaction_tombstone_gc_and_restart() {
     let dir = ScratchDir::new("compact-gc");
@@ -269,6 +309,13 @@ async fn persistent_row_compaction_tombstone_gc_and_restart() {
     assert_eq!(seg_after, 1, "RowSegment 应收敛为 1");
     assert_eq!(pk_after, 1, "PkIndex 应收敛为 1");
     assert_eq!(num_rows, 4);
+    let objects_after_compact = local_objects(&dir.data());
+    let rows_after_compact = count_suffix(&objects_after_compact, ".row");
+    let pkidx_after_compact = count_suffix(&objects_after_compact, ".pkidx");
+    assert!(
+        rows_after_compact >= 1 && pkidx_after_compact >= 1,
+        "compact 后应有活跃 .row/.pkidx: row={rows_after_compact} pkidx={pkidx_after_compact}"
+    );
 
     let rows = sql(&engine, "SELECT Id, Label, Amount FROM Orders ORDER BY Id").await;
     assert_eq!(
@@ -337,6 +384,26 @@ async fn persistent_row_compaction_tombstone_gc_and_restart() {
         .await
         .unwrap();
 
+    let objects_after_gc = local_objects(&dir.data());
+    let rows_after_gc = count_suffix(&objects_after_gc, ".row");
+    let pkidx_after_gc = count_suffix(&objects_after_gc, ".pkidx");
+    assert!(
+        rows_after_gc < rows_after_compact || pkidx_after_gc < pkidx_after_compact,
+        "释放 pin 并二次 GC 后物理 .row/.pkidx 应减少: before_row={rows_after_compact} after_row={rows_after_gc} before_pk={pkidx_after_compact} after_pk={pkidx_after_gc}"
+    );
+    // 当前活跃文件仍完好可读
+    let live = live_row_paths(&engine, table).await;
+    for path in &live {
+        assert!(
+            engine
+                .object_store()
+                .head(&ObjectPath::from(path.as_str()))
+                .await
+                .is_ok(),
+            "活跃文件必须保留: {path}"
+        );
+    }
+
     assert_eq!(
         sql(&engine, "SELECT Id FROM Orders ORDER BY Id").await,
         [["1"], ["2"], ["4"], ["6"], ["7"]]
@@ -379,4 +446,170 @@ async fn persistent_row_compaction_not_needed_for_single_clean_segment() {
     assert_eq!(pk, 1);
     let again = sql(&engine, "ADMIN COMPACT TABLE T").await;
     assert_eq!(again[0][0], "OK", "{again:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persistent_row_compaction_concurrent_writes_preserve_updates() {
+    let dir = ScratchDir::new("compact-race");
+    let config = dir.config("backend = \"local\"\n");
+    let server = start(&config);
+    let engine = server.engine_handle();
+
+    sql(
+        &engine,
+        "CREATE TABLE Race (Id INT NOT NULL, V INT) PRIMARY KEY (Id) PROPERTIES ('orientation'='row')",
+    )
+    .await;
+    for i in 1..=8 {
+        assert_eq!(
+            affected(&engine, &format!("INSERT INTO Race VALUES ({i}, {i}0)")).await,
+            1
+        );
+    }
+    // 额外 UPDATE/DELETE 制造墓碑增量，确保可触发 Compaction。
+    assert_eq!(
+        affected(&engine, "UPDATE Race SET V = 200 WHERE Id = 2").await,
+        1
+    );
+    assert_eq!(affected(&engine, "DELETE FROM Race WHERE Id = 3").await, 1);
+
+    let table = table_id(&engine, "Race").await;
+    let started = sql(&engine, "ADMIN COMPACT TABLE Race").await;
+    assert_eq!(started[0][0], "STARTED", "{started:?}");
+
+    // 与 Compaction 交错的在线 UPDATE / INSERT / DELETE。
+    assert_eq!(
+        affected(&engine, "INSERT INTO Race VALUES (9, 90)").await,
+        1
+    );
+    assert_eq!(
+        affected(&engine, "UPDATE Race SET V = 400 WHERE Id = 4").await,
+        1
+    );
+    assert_eq!(affected(&engine, "DELETE FROM Race WHERE Id = 5").await, 1);
+    assert_eq!(
+        affected(&engine, "UPDATE Race SET V = 999 WHERE Id = 2").await,
+        1
+    );
+
+    wait_compact_idle(&engine, table).await;
+
+    let rows = sql(&engine, "SELECT Id, V FROM Race ORDER BY Id").await;
+    // 3、5 已删不得复活；2/4 最终值来自在线写入；9 为新增。
+    let map: std::collections::BTreeMap<i32, i32> = rows
+        .iter()
+        .map(|row| (row[0].parse().unwrap(), row[1].parse().unwrap()))
+        .collect();
+    assert!(
+        !map.contains_key(&3),
+        "deleted Id=3 must not resurrect: {map:?}"
+    );
+    assert!(
+        !map.contains_key(&5),
+        "deleted Id=5 must not resurrect: {map:?}"
+    );
+    assert_eq!(
+        map.get(&2),
+        Some(&999),
+        "UPDATE of Id=2 must not be lost: {map:?}"
+    );
+    assert_eq!(
+        map.get(&4),
+        Some(&400),
+        "UPDATE of Id=4 must not be lost: {map:?}"
+    );
+    assert_eq!(
+        map.get(&9),
+        Some(&90),
+        "INSERT of Id=9 must not be lost: {map:?}"
+    );
+    assert_eq!(map.get(&1), Some(&10));
+    assert_eq!(map.get(&6), Some(&60));
+    assert_eq!(map.get(&7), Some(&70));
+    assert_eq!(map.get(&8), Some(&80));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persistent_row_compaction_orphan_files_collected_after_grace() {
+    use ferrolap_storage_api::{new_file_id, prefix_from_snapshot_path};
+    use object_store::{PutMode, PutPayload};
+
+    let dir = ScratchDir::new("orphan-gc");
+    let config = dir.config("backend = \"local\"\n");
+    let server = start(&config);
+    let engine = server.engine_handle();
+
+    sql(
+        &engine,
+        "CREATE TABLE Orphans (Id INT NOT NULL, V INT) PRIMARY KEY (Id) PROPERTIES ('orientation'='row')",
+    )
+    .await;
+    for i in 1..=3 {
+        assert_eq!(
+            affected(&engine, &format!("INSERT INTO Orphans VALUES ({i}, {i}0)")).await,
+            1
+        );
+    }
+    let table = table_id(&engine, "Orphans").await;
+    let started = sql(&engine, "ADMIN COMPACT TABLE Orphans").await;
+    assert_eq!(started[0][0], "STARTED", "{started:?}");
+    wait_compact_idle(&engine, table).await;
+
+    let raw = engine
+        .metadata_store()
+        .get(table_head_key(table).as_slice(), ReadOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let head = decode_table_head(&raw).unwrap();
+    let prefix = prefix_from_snapshot_path(&head.snapshot_path).unwrap();
+    let orphan_id = new_file_id();
+    let orphan_row = format!("{prefix}data/{orphan_id}.row");
+    let orphan_pk = format!("{prefix}data/{orphan_id}.pkidx");
+    let orphan_manifest = format!("{prefix}manifest/{orphan_id}.json");
+
+    let store = engine.object_store();
+    for (path, body) in [
+        (orphan_row.as_str(), b"orphan-row-body".as_slice()),
+        (orphan_pk.as_str(), b"orphan-pkidx-body".as_slice()),
+        (orphan_manifest.as_str(), b"{\"orphan\":true}".as_slice()),
+    ] {
+        store
+            .put_opts(
+                &ObjectPath::from(path),
+                PutPayload::from(body.to_vec()),
+                PutMode::Create.into(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("plant orphan {path}: {err}"));
+    }
+
+    let live_before = live_row_paths(&engine, table).await;
+    assert!(!live_before.is_empty());
+
+    let retention = Duration::from_secs(1);
+    let grace = Duration::from_secs(1);
+    let margin = Duration::from_secs(1);
+    let future = SystemTime::now() + retention + grace + margin + Duration::from_secs(5);
+    engine
+        .collect_table_gc_at(future, retention, grace, margin)
+        .await
+        .unwrap();
+
+    for path in [&orphan_row, &orphan_pk, &orphan_manifest] {
+        assert!(
+            store.head(&ObjectPath::from(path.as_str())).await.is_err(),
+            "orphan must be collected after grace: {path}"
+        );
+    }
+    for path in &live_before {
+        assert!(
+            store.head(&ObjectPath::from(path.as_str())).await.is_ok(),
+            "live file must survive orphan GC: {path}"
+        );
+    }
+    assert_eq!(
+        sql(&engine, "SELECT Id, V FROM Orphans ORDER BY Id").await,
+        [["1", "10"], ["2", "20"], ["3", "30"]]
+    );
 }

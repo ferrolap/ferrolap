@@ -684,3 +684,140 @@ async fn row_compaction_all_deleted_yields_empty_snapshot() {
     assert_eq!(resolved.snapshot.summary.num_rows, 0);
     assert!(h.scan_values().await.is_empty());
 }
+
+#[tokio::test]
+async fn row_compaction_stale_replace_conflicts_with_concurrent_writes() {
+    use ferrolap_storage_api::{CommitOp, ManifestKind, select_row_compaction_files};
+
+    let h = Harness::new(KeysType::PrimaryKeys).await;
+    h.write_commit(1, WriteSource::Insert, batch(&h.table, &[1], &[10]))
+        .await;
+    h.write_commit(2, WriteSource::Insert, batch(&h.table, &[2], &[20]))
+        .await;
+    h.write_commit(3, WriteSource::Insert, batch(&h.table, &[3], &[30]))
+        .await;
+    h.write_commit(4, WriteSource::Insert, batch(&h.table, &[4], &[40]))
+        .await;
+
+    let handle = h.handle();
+    let head_v = h.head().await;
+    let resolved = handle.load_snapshot(&head_v).await.unwrap();
+    let selected = select_row_compaction_files(&resolved).expect("need compact inputs");
+    let pending = handle
+        .compact_files(TxnId(200), &head_v, &selected, 64 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(pending.base_version, head_v.version);
+    assert!(matches!(pending.op, CommitOp::Replace { .. }));
+
+    // 并发在线 UPSERT / DELETE：推进表头版本，制造与旧 Compaction pending 的交错。
+    h.write_commit(5, WriteSource::Upsert, batch(&h.table, &[2], &[222]))
+        .await;
+    h.write_commit(6, WriteSource::Delete, key_batch(&[3]))
+        .await;
+    let head_after = h.head().await;
+    assert!(
+        head_after.version.0 > head_v.version.0,
+        "online writes must advance head version"
+    );
+
+    let outcome = h
+        .format
+        .commit(
+            Arc::clone(&h.store),
+            &h.table,
+            pending.clone(),
+            WriteSource::RowCompaction,
+            CommitExtras::default(),
+        )
+        .await;
+    let err = outcome.expect_err("stale row Replace must conflict");
+    assert_eq!(err.kind(), &ErrorKind::Conflict, "{err}");
+    assert!(
+        err.message().contains("exact head.version") || err.message().contains("base_version"),
+        "unexpected conflict message: {}",
+        err.message()
+    );
+
+    // 数据完整：更新未丢、已删行未复活。
+    let mut values = h.scan_values().await;
+    values.sort_by_key(|row| row.0);
+    assert_eq!(
+        values,
+        vec![(1, Some(10)), (2, Some(222)), (4, Some(40))],
+        "stale compaction must not clobber online writes"
+    );
+
+    // 基于最新快照重跑 Compaction 可正常提交。
+    let handle = h.handle();
+    let head = h.head().await;
+    let resolved = handle.load_snapshot(&head).await.unwrap();
+    let selected = select_row_compaction_files(&resolved).expect("still needs compact");
+    let fresh = handle
+        .compact_files(TxnId(201), &head, &selected, 64 * 1024 * 1024)
+        .await
+        .unwrap();
+    let outcome = h
+        .format
+        .commit(
+            Arc::clone(&h.store),
+            &h.table,
+            fresh,
+            WriteSource::RowCompaction,
+            CommitExtras::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+
+    let head = h.head().await;
+    let resolved = handle.load_snapshot(&head).await.unwrap();
+    let segments = resolved
+        .manifests
+        .iter()
+        .filter(|m| m.kind == ManifestKind::RowSegment)
+        .map(|m| m.files.len())
+        .sum::<usize>();
+    let indexes = resolved
+        .manifests
+        .iter()
+        .filter(|m| m.kind == ManifestKind::PkIndex)
+        .map(|m| m.files.len())
+        .sum::<usize>();
+    assert_eq!(segments, 1);
+    assert_eq!(indexes, 1);
+    assert_eq!(resolved.snapshot.summary.num_rows, 3);
+    let mut values = h.scan_values().await;
+    values.sort_by_key(|row| row.0);
+    assert_eq!(values, vec![(1, Some(10)), (2, Some(222)), (4, Some(40))]);
+}
+
+#[tokio::test]
+async fn row_compaction_rejects_partial_selection() {
+    use ferrolap_storage_api::select_row_compaction_files;
+
+    let h = Harness::new(KeysType::PrimaryKeys).await;
+    h.write_commit(1, WriteSource::Insert, batch(&h.table, &[1], &[10]))
+        .await;
+    h.write_commit(2, WriteSource::Insert, batch(&h.table, &[2], &[20]))
+        .await;
+
+    let handle = h.handle();
+    let head = h.head().await;
+    let resolved = handle.load_snapshot(&head).await.unwrap();
+    let mut selected = select_row_compaction_files(&resolved).expect("need compact inputs");
+    assert!(selected.len() >= 2, "selected={selected:?}");
+    // 故意丢掉一个文件，构成非全量 selected。
+    selected.pop();
+
+    let err = handle
+        .compact_files(TxnId(300), &head, &selected, 64 * 1024 * 1024)
+        .await
+        .expect_err("partial selection must be rejected");
+    assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+    assert!(
+        err.message().contains("full merge only"),
+        "{}",
+        err.message()
+    );
+}
