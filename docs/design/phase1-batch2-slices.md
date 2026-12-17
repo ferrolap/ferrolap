@@ -31,14 +31,14 @@ last_updated: 2026-12-17
 - **行存全链路已合入（#196 / #198 / #200）**：`ferrolap-storage-row` 已实现 `RowSegment`（`.row`）、`PkIndex`（`.pkidx`）、`PkIndexEntry`（`FLAG_LIVE = 1` / `FLAG_TOMBSTONE = 2`）、`merge_indexes`、`RowInsertUniqueCommitter`，并通过 `MultiFormat` 接入 `ferrolapd`。`ManifestKind::{RowSegment, PkIndex}`、`TxnKind::RowCompaction`、`ManifestOrigin::RowCompaction` 均已预留。
   - **缺口**：`ferrolap-storage-row` 尚无 compaction 入口；`ferrolap-session/src/compaction.rs` 的 `start_data_compaction_inner` 被 `ensure_phase0_write` 拦截且 `columnar_data_files` 只选 `ManifestKind::ColumnSegment`；`gc.rs` 按路径分类已将 `.row`/`.pkidx` 归入 `ObjectKind::Data` 且 `collect_live_set` 不区分 `ManifestKind`，但缺少行存专项 GC 与重启恢复验证。
 - **节点注册与元数据脚手架已合入（#193）**：`ferrolap-catalog` 已有 `NodeRegistry<S>`（`n/node/{node_id}`、`NodeInfo`、`RoleSet`、`NodeState`、`list_active_compute_nodes`、`DEFAULT_NODE_LEASE_TTL = 10s`），`ferrolap-meta-raft` 已有命令/状态机脚手架与内存桩；`ferrolap-types` 已有 `BUCKET_SCHEME_V1`。
-  - **缺口**：尚无 `ScanAssigner`、快照绑定 `ScanPlan`、`FragmentSpec` DAG 切分、分布式调度与跨节点 Exchange。
+  - **缺口**：尚无 `ScanAssigner`、快照绑定 `BoundScanPlan`、`FragmentSpec` DAG 切分、分布式调度与跨节点 Exchange。
 
 | 切片 | 主责角色 | 是否依赖 S1-C2 | 依赖 pin 要求 | 可否立即并行开工 |
 | --- | --- | --- | --- | --- |
 | **S1-D1**：行存多段合并、墓碑回收与 PkIndex 重建 | 存储引擎工程师 | 否 | **零新依赖** | **可立即开工** |
 | **S1-D2**：行存 GC 端到端验证与重启恢复加固 | 存储引擎工程师 / 测试开发 | 否 | **零新依赖** | 可与 S1-D1 紧邻推进 |
 | **S1-E1**：分桶路由与 `ScanAssigner` 一致性哈希 | 分布式元数据工程师 | 否 | **零新依赖** | **可立即开工** |
-| **S1-E2**：快照绑定 `ScanPlan`、`FragmentSpec` DAG 与进程内多节点共享存储验证 | 查询引擎工程师 | 否 | **零新依赖** | **可立即开工** |
+| **S1-E2**：快照绑定 `BoundScanPlan`、`FragmentSpec` DAG 与进程内多节点共享存储验证 | 查询引擎工程师 | 否 | **零新依赖** | **可立即开工** |
 | **S1-E3**：跨进程多计算节点接入与控制面 `FragmentDispatcher`（gRPC） | 分布式元数据 + 查询引擎 | **是（依赖 S1-C2）** | 复用 S1-C2 待批 `openraft` + `tonic`/`prost` | 待 S1-C2 合入后接续 |
 | **S1-E4**：跨节点数据面 Exchange（Arrow Flight 推送流控） | 查询引擎工程师 | **是（依赖 S1-E3）** | 需另批 `arrow-flight` | 待 S1-E3 与依赖审批后接续 |
 
@@ -52,13 +52,16 @@ S1-D 严格对齐 `docs/design/storage-layer.md` 的 HSAP-5 与 HSAP-9，不改�
 
 - **模块边界**：
   - `crates/ferrolap-storage-row/src/compaction.rs`（新增）：实现行存 Compaction 计划选择、多段归并、墓碑回收与 `PkIndex` base 重建。
+  - **经 `TableHandle::compact_files` 接缝接入**：`ferrolap-session` 现有数据 Compaction 通过 `ferrolap-storage-api` 中 `TableHandle` trait 的 `compact_files` 方法（签名 `async fn compact_files(&self, txn: TxnId, head: &TableHead, selected: &[DataFileEntry], target_file_size: u64) -> Result<PendingCommit>`）调用具体格式实现。行存 Compaction 同样由 `ferrolap-storage-row` 的 `RowHandle` 实现 `TableHandle::compact_files`（该 trait 默认实现返回 `Unsupported`；`RowHandle` 当前未覆写），`ferrolap-session` 只经此 trait 接缝分发，**不直接依赖 `ferrolap-storage-row` crate**。
   - `crates/ferrolap-session/src/compaction.rs`：按 `TableMeta.orientation` 分发 Compaction——`Column` + `DupKeys` 继续走现有 size-tiered 列存路径；`Row` + `PrimaryKeys`/`UniqueKeys` 走新行存 Compaction 路径，解除此处对行存表的 `ensure_phase0_write` 拦截；`Hybrid` 或未支持组合继续返回 `Unsupported`。
-  - `crates/ferrolap-http/src/compact.rs`：无须改路由签名，`POST /api/{db}/{table}/_compact` 自动覆盖行存表，并与后台维护循环共用每表互斥锁（同一表已有 Compaction 运行时不重复启动）。
+  - **防重入**：复用现有 `compaction_inflight`（`ferrolap-session/src/lib.rs` 中类型为 `Arc<Mutex<HashMap<TableId, TxnId>>>`）及 `compaction.rs` 的 `peek_inflight` / `try_occupy` 守卫；同一表已有 Compaction 运行时（`peek_inflight` 返回 `Some`）不重复启动，手工 `_compact` / `ADMIN COMPACT TABLE` 与后台维护循环共用该防重入标记。
+  - `crates/ferrolap-http/src/compact.rs`：无须改路由签名，`POST /api/{db}/{table}/_compact` 自动覆盖行存表，并与后台维护循环共用上述 `compaction_inflight` 防重入守卫。
 - **合并与墓碑回收规则**：
   1. **分组约束**：严格按同一 `schema_version` 且不跨 `ManifestKind` 收集待合并范围（`RowSegment` 与 `PkIndex` 成对参与一次原子 `Replace`，绝不跨 kind 拼接单个 Manifest）。
   2. **触发条件**：当活跃 `RowSegment` 数量或 `PkIndex` 增量段数量达到阈值（使用模块内常量，不新增配置键），或手工调用 `_compact` / `ADMIN COMPACT TABLE` 且存在 ≥ 2 个行存段或含墓碑段时触发。
   3. **按主键归并与墓碑物理回收**：复用并扩展 `pk_index::merge_indexes`，按主键仅保留最新提交的一条记录。当本次合并为**全量归并**（覆盖当前 Snapshot 全部活跃行存段与全部 `PkIndex` base + delta）时，物理丢弃 `FLAG_TOMBSTONE` 墓碑条目及其对应死行，只把存活行按页（`DEFAULT_PAGE_ROWS = 8192`）写出新的不可变 `RowSegment`（`.row`）与单一新 `PkIndex` base（`.pkidx`）；若为部分归并，必须保留墓碑以遮蔽更旧段中的历史值。
-  4. **原子提交与冲突处理**：登记 `TxnKind::RowCompaction`，先将新 `.row`、新 `.pkidx` 与新 Manifest（`ManifestOrigin::RowCompaction`）写完落盘，再通过 `CommitOp::Replace` 原子推进 `t/head/{table_id}`（同步更新 `TableSummary`：`num_rows` 为可见存活行数、不含墓碑；`bytes` 与 `num_files` 计入可达 `.row` + `.pkidx`）。若期间并发 `INSERT`/`UPSERT`/`DELETE` 导致表头 CAS 冲突，放弃本次提交并中止事务，未发布的新文件留给 GC 回收，绝不阻断在线写入。
+  4. **墓碑物理回收的可见性边界与保护**：墓碑能否从新写出的文件中物理丢弃，只取决于**当前 Snapshot 的清单（manifest 级）**：全量归并把当前 Snapshot 引用的全部行存段合并为一个新 base 后，当前 Snapshot 内不再存在需要被墓碑遮蔽的更旧段，因此新文件可不含墓碑。旧 Snapshot 的可见性由其自身 Manifest 引用的旧 `.row` / `.pkidx` 决定，不读取新文件，因此新文件丢弃墓碑不会改变任何保留快照或活跃查询所见的数据。被替换的旧文件（含其中的墓碑）受 GC 保护：仍处于 `snapshot_retention` 保留期内的快照、`SnapshotPinRegistry` 固定（pin）的快照所引用的旧 `.row` / `.pkidx` 纳入活跃集合，新产生的孤儿文件在 `orphan_grace_period` 宽限期（含 `gc_clock_skew_margin`）内不删除；在任一保留快照、活跃 pin 或宽限期仍需要这些旧文件之前，不得物理删除它们，从而保证保留快照仍能看到删除前的历史值。
+  5. **原子提交与冲突处理**：登记 `TxnKind::RowCompaction`，先将新 `.row`、新 `.pkidx` 与新 Manifest（`ManifestOrigin::RowCompaction`）写完落盘，再通过 `CommitOp::Replace` 原子推进 `t/head/{table_id}`（同步更新 `TableSummary`：`num_rows` 为可见存活行数、不含墓碑；`bytes` 与 `num_files` 计入可达 `.row` + `.pkidx`）。若期间并发 `INSERT`/`UPSERT`/`DELETE` 导致表头 CAS 冲突，放弃本次提交并中止事务，未发布的新文件留给 GC 回收，绝不阻断在线写入。
 
 ### 2.2 子切片 S1-D2：行存 GC 端到端验证与重启恢复
 
@@ -85,7 +88,7 @@ S1-D 严格对齐 `docs/design/storage-layer.md` 的 HSAP-5 与 HSAP-9，不改�
 
 #### 子切片 S1-E1：分桶路由与 `ScanAssigner` 一致性哈希
 
-- **模块边界**：在 `crates/ferrolap-catalog` 或新建零外部依赖的调度模块（位于 `crates/ferrolap-query/src/distributed/`，待 S1-E3 时再视需要独立为预留的 `ferrolap-exec`），消费 `#193` 已合入的 `NodeRegistry::list_active_compute_nodes()` 与 `ferrolap-types` 的 `BUCKET_SCHEME_V1`。
+- **模块边界**：`ScanAssigner` 固定落在 `crates/ferrolap-query/src/distributed/`（新增模块），**不放入 `crates/ferrolap-catalog`**，以保持 `ferrolap-catalog` 不依赖 `ferrolap-storage-api` 的架构约束（`ferrolap-query` 已依赖 `ferrolap-catalog`，可直接读取 `NodeRegistry`）；待 S1-E3 时再视需要独立为预留的 `ferrolap-exec`。消费 `#193` 已合入的 `NodeRegistry::list_active_compute_nodes()` 与 `ferrolap-types` 的 `BUCKET_SCHEME_V1`。
 - **核心设计**：
   - 定义 `BucketKey { table_id, partition_id, bucket_id }` 与 `ScanAssigner` trait：
     - 输入：活跃计算节点列表（仅 `NodeState::Active` 且 `roles.compute == true`）与待扫描的 `BucketKey` / 文件列表。
@@ -96,11 +99,11 @@ S1-D 严格对齐 `docs/design/storage-layer.md` 的 HSAP-5 与 HSAP-9，不改�
     - `Draining` / `Decommissioned` / 租约过期节点不会获得新分片；零活跃计算节点时返回明确不可用错误。
     - 仅依赖 `MemMetaStore` / `ferrolap-meta-local` 即可完成全套单测，零新依赖。
 
-#### 子切片 S1-E2：快照绑定 `ScanPlan`、`FragmentSpec` DAG 与进程内多计算节点验证
+#### 子切片 S1-E2：快照绑定 `BoundScanPlan`、`FragmentSpec` DAG 与进程内多计算节点验证
 
 - **模块边界**：`crates/ferrolap-query/src/distributed/` 与 `crates/ferrolap-session`，复用 `ferrolap-storage-api::StorageBackend`（`Local` 共享目录 / `S3` MinIO）。
 - **核心设计**：
-  - **快照绑定（QE-12）**：元数据节点在规划阶段读取目标表最新 `Snapshot`、`schema_version` 与裁剪后的文件清单（按 `bucket_id` 分组），序列化为自包含的 `ScanAssignment` 与 `FragmentSpec`（含 `query_id`、`fragment_id`、`instance_id`、输入文件列表、输出目标、投影与过滤条件）。计算节点执行 `FragmentSpec` 时**只读对象存储与本地只读句柄，零 `MetaStore` 调用**。
+  - **快照绑定（QE-12）**：定义分布式规划期类型 `BoundScanPlan`（位于 `ferrolap-query/src/distributed/`），记录绑定的 `Snapshot`、`schema_version` 与按 `bucket_id` 分组的文件清单；它**包装/引用**既有 `ferrolap-storage-api::ScanPlan` 的裁剪结果（`file_groups`、`pruning` 等），不与之重名，也不修改 `ScanPlan` 定义。元数据节点在规划阶段读取目标表最新 `Snapshot`、`schema_version` 与裁剪后的文件清单（按 `bucket_id` 分组）生成 `BoundScanPlan`，再序列化为自包含的 `ScanAssignment` 与 `FragmentSpec`（含 `query_id`、`fragment_id`、`instance_id`、输入文件列表、输出目标、投影与过滤条件）。计算节点执行 `FragmentSpec` 时**只读对象存储与本地只读句柄，零 `MetaStore` 调用**。
   - **Fragment DAG 切分与进程内调度**：
     - 在 `Exchange` 边界（第一批先覆盖两类必需形态：按 `BUCKET_SCHEME_V1` 分发扫描的并发 leaf fragment + 汇聚到 coordinator 的 `Gather` root fragment，以及同构哈希分桶 `HashPartition` 内存 Shuffle）将计划切分为 `FragmentSpec` DAG。
     - 定义 `FragmentDispatcher` trait 与 `ExchangeTransport` trait，本切片提供零新依赖的 `InProcessDispatcher` 与 `LocalChannelExchange`（基于已有 `tokio::sync::mpsc` 通道与有界缓冲反压）。
@@ -157,8 +160,8 @@ S1-D 严格对齐 `docs/design/storage-layer.md` 的 HSAP-5 与 HSAP-9，不改�
 ```text
 立即并行开工（完全零新依赖，互不阻塞）：
   ├─ S1-D1 + S1-D2（存储）：ferrolap-storage-row Compaction（多段合并/墓碑回收/PkIndex 重建）+ 行存 GC 与重启恢复
-  ├─ S1-E1（元数据）：分桶路由与 ScanAssigner 一致性哈希（消费 #193 NodeRegistry）
-  └─ S1-E2（查询）：快照绑定 ScanPlan + FragmentSpec DAG + 进程内多计算节点共享对象存储读写验证
+  ├─ S1-E1（查询）：分桶路由与 ScanAssigner 一致性哈希（消费 #193 NodeRegistry）
+  └─ S1-E2（查询）：快照绑定 BoundScanPlan + FragmentSpec DAG + 进程内多计算节点共享对象存储读写验证
 
 S1-C2（openraft + tonic/prost 审批通过并合入）之后：
   └─ S1-E3（元数据 + 查询）：多进程计算节点接入 + gRPC FragmentDispatcher 控制面
