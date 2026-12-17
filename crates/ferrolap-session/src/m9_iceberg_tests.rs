@@ -434,8 +434,12 @@ async fn m9_2b_delete_manifests_load_without_unsupported() {
         fs::create_dir_all(&metadata_dir).unwrap();
         let mut file = data_file_entry(&data, 3);
         file.content = DataFileContent::PositionDeletes;
-        let manifest_bytes =
-            write_manifest_avro(&[ManifestEntryWrite { status: 1, sequence_number: Some(0), file }]).unwrap();
+        let manifest_bytes = write_manifest_avro(&[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(0),
+            file,
+        }])
+        .unwrap();
         let manifest_path = metadata_dir.join("m.avro");
         fs::write(&manifest_path, &manifest_bytes).unwrap();
         let list_bytes = write_manifest_list_avro(&[ManifestFileEntry {
@@ -481,7 +485,12 @@ async fn m9_2b_delete_manifests_load_without_unsupported() {
 
     // M9-2B: delete manifests / position-delete-only tables load without Unsupported.
     // del_list embeds a DATA file inside a Deletes manifest — still readable as data.
-    let ids = column_i64(&session, "SELECT id FROM iced.ns.del_list ORDER BY id", "id").await;
+    let ids = column_i64(
+        &session,
+        "SELECT id FROM iced.ns.del_list ORDER BY id",
+        "id",
+    )
+    .await;
     assert_eq!(ids, vec![1, 2, 3]);
     // del_pos has only a position-delete file and no data files → empty result.
     let empty = column_i64(&session, "SELECT id FROM iced.ns.del_pos ORDER BY id", "id").await;

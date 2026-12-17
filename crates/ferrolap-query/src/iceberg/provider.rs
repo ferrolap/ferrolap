@@ -10,7 +10,9 @@ use super::deletes::{
     DeletePlan, apply_deletes_to_batch, build_equality_index, build_position_index,
     merge_read_columns, project_batch, relevant_delete_files,
 };
-use super::manifest::{IcebergManifestReader, MemoryManifestReader, apply_inherited_sequence_numbers};
+use super::manifest::{
+    IcebergManifestReader, MemoryManifestReader, apply_inherited_sequence_numbers,
+};
 use super::meta::IcebergTableMetadata;
 use super::stats::prune_files;
 use super::store::{IcebergObjectReader, ResolvedLocation};
@@ -32,8 +34,8 @@ use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use ferrolap_catalog::ExternalCatalogMeta;
 use ferrolap_common::{Error, Result};
 use futures::stream;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 /// Planned Iceberg snapshot files (data + deletes) after sequence inheritance.
 #[derive(Clone, Debug)]
@@ -335,8 +337,7 @@ async fn load_delete_plan(
                 sandbox,
                 table_root,
             }) => {
-                let path =
-                    sandbox.resolve_existing(&del.file_path, table_root, "delete file")?;
+                let path = sandbox.resolve_existing(&del.file_path, table_root, "delete file")?;
                 read_parquet_file_projected(&path, None)
                     .into_iter()
                     .collect::<DfResult<Vec<_>>>()
@@ -425,10 +426,7 @@ impl TableProvider for IcebergTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let id_to_name = self
-            .metadata
-            .field_names_by_id()
-            .unwrap_or_default();
+        let id_to_name = self.metadata.field_names_by_id().unwrap_or_default();
 
         // Partition / stats pruning when we have full manifest metadata.
         let (data_files, delete_files, metrics) = if !self.manifests.is_empty() {
@@ -468,21 +466,14 @@ impl TableProvider for IcebergTableProvider {
                 Arc::new(datafusion::arrow::datatypes::Schema::empty())
             }
             Some(idxs) => {
-                let fields: Vec<_> = idxs
-                    .iter()
-                    .map(|&i| self.schema.field(i).clone())
-                    .collect();
+                let fields: Vec<_> = idxs.iter().map(|&i| self.schema.field(i).clone()).collect();
                 Arc::new(datafusion::arrow::datatypes::Schema::new(fields))
             }
         };
 
-        let (read_schema, read_names) = merge_read_columns(
-            &self.schema,
-            projection,
-            &equality_ids,
-            &id_to_name,
-        )
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let (read_schema, read_names) =
+            merge_read_columns(&self.schema, projection, &equality_ids, &id_to_name)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let _ = read_schema;
 
         let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::new();
@@ -513,8 +504,7 @@ impl TableProvider for IcebergTableProvider {
                     read_parquet_file_projected(&path, Some(&read_names))
                 }
             };
-            let batches =
-                apply_plan_to_batches(raw_batches, &plan, &id_to_name, &output_schema);
+            let batches = apply_plan_to_batches(raw_batches, &plan, &id_to_name, &output_schema);
             let (ok_batches, error) = split_batches(batches);
             partitions.push(Arc::new(PreparedBatchesPartition {
                 schema: Arc::clone(&output_schema),
@@ -539,7 +529,6 @@ impl TableProvider for IcebergTableProvider {
         )?))
     }
 }
-
 
 fn split_batches(batches: Vec<DfResult<RecordBatch>>) -> (Vec<RecordBatch>, Option<String>) {
     let mut ok = Vec::new();

@@ -237,9 +237,7 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
         None | Some(Value::Null) => 0,
         Some(value) => to_i32(
             value.as_i64().ok_or_else(|| {
-                Error::invalid_argument(
-                    "Iceberg metadata field default-spec-id must be an integer",
-                )
+                Error::invalid_argument("Iceberg metadata field default-spec-id must be an integer")
             })?,
             "default-spec-id",
         )?,
@@ -264,9 +262,7 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
             let mut fields = Vec::new();
             if let Some(field_list) = spec.get("fields") {
                 let field_list = field_list.as_array().ok_or_else(|| {
-                    Error::invalid_argument(
-                        "Iceberg partition-spec field fields must be an array",
-                    )
+                    Error::invalid_argument("Iceberg partition-spec field fields must be an array")
                 })?;
                 for field in field_list {
                     let source_id = to_i32(

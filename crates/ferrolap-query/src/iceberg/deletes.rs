@@ -100,14 +100,11 @@ pub fn build_equality_index(
     let names: Vec<String> = equality_ids
         .iter()
         .map(|id| {
-            id_to_name
-                .get(id)
-                .cloned()
-                .ok_or_else(|| {
-                    Error::invalid_argument(format!(
-                        "equality delete field id {id} is missing from the table schema"
-                    ))
-                })
+            id_to_name.get(id).cloned().ok_or_else(|| {
+                Error::invalid_argument(format!(
+                    "equality delete field id {id} is missing from the table schema"
+                ))
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     let mut keys = HashSet::new();
@@ -115,12 +112,9 @@ pub fn build_equality_index(
         for row in 0..batch.num_rows() {
             let mut values = Vec::with_capacity(names.len());
             for name in &names {
-                let idx = batch
-                    .schema()
-                    .index_of(name)
-                    .map_err(|_| Error::invalid_argument(format!(
-                        "equality delete file missing column '{name}'"
-                    )))?;
+                let idx = batch.schema().index_of(name).map_err(|_| {
+                    Error::invalid_argument(format!("equality delete file missing column '{name}'"))
+                })?;
                 values.push(array_value_key(batch.column(idx).as_ref(), row));
             }
             keys.insert(EqualityKey { values });
@@ -153,9 +147,7 @@ fn column_as_string<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a String
         .as_any()
         .downcast_ref::<StringArray>()
         .ok_or_else(|| {
-            Error::invalid_argument(format!(
-                "position delete column '{name}' must be Utf8"
-            ))
+            Error::invalid_argument(format!("position delete column '{name}' must be Utf8"))
         })
 }
 
@@ -168,9 +160,7 @@ fn column_as_i64<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Arra
         .as_any()
         .downcast_ref::<Int64Array>()
         .ok_or_else(|| {
-            Error::invalid_argument(format!(
-                "position delete column '{name}' must be Int64"
-            ))
+            Error::invalid_argument(format!("position delete column '{name}' must be Int64"))
         })
 }
 
@@ -303,19 +293,18 @@ pub fn merge_read_columns(
     id_to_name: &BTreeMap<i32, String>,
 ) -> Result<(SchemaRef, Vec<String>)> {
     let mut names: Vec<String> = match projection {
-        None => table_schema.fields().iter().map(|f| f.name().clone()).collect(),
+        None => table_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect(),
         Some(idxs) if idxs.is_empty() => {
             // COUNT(*): still need equality columns for delete filtering.
             Vec::new()
         }
         Some(idxs) => idxs
             .iter()
-            .map(|&i| {
-                table_schema
-                    .field(i)
-                    .name()
-                    .clone()
-            })
+            .map(|&i| table_schema.field(i).name().clone())
             .collect(),
     };
     for id in equality_field_ids {
@@ -366,35 +355,11 @@ mod tests {
 
     #[test]
     fn sequence_number_rules() {
-        assert!(delete_applies(
-            DataFileContent::PositionDeletes,
-            5,
-            5
-        ));
-        assert!(delete_applies(
-            DataFileContent::PositionDeletes,
-            5,
-            6
-        ));
-        assert!(!delete_applies(
-            DataFileContent::PositionDeletes,
-            5,
-            4
-        ));
-        assert!(!delete_applies(
-            DataFileContent::EqualityDeletes,
-            5,
-            5
-        ));
-        assert!(delete_applies(
-            DataFileContent::EqualityDeletes,
-            5,
-            6
-        ));
-        assert!(!delete_applies(
-            DataFileContent::EqualityDeletes,
-            5,
-            4
-        ));
+        assert!(delete_applies(DataFileContent::PositionDeletes, 5, 5));
+        assert!(delete_applies(DataFileContent::PositionDeletes, 5, 6));
+        assert!(!delete_applies(DataFileContent::PositionDeletes, 5, 4));
+        assert!(!delete_applies(DataFileContent::EqualityDeletes, 5, 5));
+        assert!(delete_applies(DataFileContent::EqualityDeletes, 5, 6));
+        assert!(!delete_applies(DataFileContent::EqualityDeletes, 5, 4));
     }
 }

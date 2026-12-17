@@ -945,7 +945,10 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].file_path, "file:///tmp/a.parquet");
         assert_eq!(files[1].file_path, "file:///tmp/b.parquet");
-        assert_eq!(files[0].lower_bounds.get(&1).map(Vec::as_slice), Some(1i64.to_le_bytes().as_slice()));
+        assert_eq!(
+            files[0].lower_bounds.get(&1).map(Vec::as_slice),
+            Some(1i64.to_le_bytes().as_slice())
+        );
 
         let list_bytes = write_manifest_list_avro(&[ManifestFileEntry {
             manifest_path: "file:///tmp/snap.avro".to_owned(),
@@ -976,7 +979,7 @@ mod tests {
         );
     }
 
-        #[test]
+    #[test]
     fn accepts_delete_manifest_list_content() {
         let bytes = write_manifest_list_avro(&[ManifestFileEntry {
             manifest_path: "file:///tmp/del.avro".to_owned(),
@@ -1021,7 +1024,8 @@ mod tests {
             status: 1,
             sequence_number: Some(0),
             file,
-        }]).unwrap();
+        }])
+        .unwrap();
         let error = AvroManifestReader.read_manifest(&bytes).unwrap_err();
         assert_eq!(error.kind(), &ErrorKind::Unsupported);
     }

@@ -161,7 +161,7 @@ impl FakeS3 {
                             .header("etag", "\"fake\"")
                             .body(Full::new(bytes.clone()))
                             .unwrap()
-                    },
+                    }
                     None => error(StatusCode::NOT_FOUND, "NoSuchKey"),
                 }
             }

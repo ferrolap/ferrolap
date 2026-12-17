@@ -13,12 +13,15 @@ use parquet::arrow::ArrowWriter;
 use super::fake_s3::FakeS3;
 use super::stats::{encode_bound_i64, encode_bound_string};
 use super::{
-    DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent,
-    ManifestEntryWrite, ManifestFileEntry, PartitionFieldSummary, load_external_table,
-    write_manifest_avro, write_manifest_list_avro,
+    DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestEntryWrite,
+    ManifestFileEntry, PartitionFieldSummary, load_external_table, write_manifest_avro,
+    write_manifest_list_avro,
 };
 
-fn write_parquet(schema: Arc<Schema>, columns: Vec<Arc<dyn datafusion::arrow::array::Array>>) -> bytes::Bytes {
+fn write_parquet(
+    schema: Arc<Schema>,
+    columns: Vec<Arc<dyn datafusion::arrow::array::Array>>,
+) -> bytes::Bytes {
     let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
     let mut buffer = Vec::new();
     {
@@ -48,13 +51,7 @@ fn eq_delete_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
 }
 
-fn data_entry(
-    path: &str,
-    records: i64,
-    size: i64,
-    seq: i64,
-    region: &str,
-) -> DataFileEntry {
+fn data_entry(path: &str, records: i64, size: i64, seq: i64, region: &str) -> DataFileEntry {
     DataFileEntry {
         content: DataFileContent::Data,
         file_path: path.to_owned(),
@@ -241,14 +238,12 @@ fn seed_partitioned_with_deletes(fake: &FakeS3, bucket: &str, prefix: &str) {
             added_files_count: Some(2),
             existing_files_count: Some(0),
             deleted_files_count: Some(0),
-            partitions: vec![
-                PartitionFieldSummary {
-                    contains_null: false,
-                    contains_nan: Some(false),
-                    lower_bound: Some(encode_bound_string("east")),
-                    upper_bound: Some(encode_bound_string("west")),
-                },
-            ],
+            partitions: vec![PartitionFieldSummary {
+                contains_null: false,
+                contains_nan: Some(false),
+                lower_bound: Some(encode_bound_string("east")),
+                upper_bound: Some(encode_bound_string("west")),
+            }],
         },
         ManifestFileEntry {
             manifest_path: del_m_uri,
@@ -466,7 +461,10 @@ async fn m9_2b_rejects_delete_file_outside_warehouse_before_read() {
     assert!(err.is_some(), "expected sandbox rejection");
     let msg = err.unwrap().to_string();
     assert!(
-        msg.contains("outside") || msg.contains("warehouse") || msg.contains("sandbox") || msg.contains("not under"),
+        msg.contains("outside")
+            || msg.contains("warehouse")
+            || msg.contains("sandbox")
+            || msg.contains("not under"),
         "{msg}"
     );
 }

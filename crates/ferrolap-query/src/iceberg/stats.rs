@@ -93,7 +93,8 @@ pub fn decode_bound(bytes: &[u8], iceberg_type: &Value) -> Option<ScalarValue> {
             match type_name {
                 "decimal" => {
                     // Iceberg stores unscaled value as big-endian two's complement.
-                    let precision = map.get("precision").and_then(Value::as_u64).unwrap_or(38) as u8;
+                    let precision =
+                        map.get("precision").and_then(Value::as_u64).unwrap_or(38) as u8;
                     let scale = map.get("scale").and_then(Value::as_i64).unwrap_or(0) as i8;
                     let unscaled = big_endian_i128(bytes)?;
                     Some(ScalarValue::Decimal128(Some(unscaled), precision, scale))
@@ -342,9 +343,9 @@ fn identity_partition_field<'a>(
     spec: &'a IcebergPartitionSpec,
     column: &str,
 ) -> Option<&'a super::meta::IcebergPartitionField> {
-    spec.fields.iter().find(|f| {
-        f.transform == "identity" && (f.name == column)
-    })
+    spec.fields
+        .iter()
+        .find(|f| f.transform == "identity" && (f.name == column))
 }
 
 /// True when the conjunct cannot possibly match this partition summary.
@@ -366,7 +367,10 @@ fn manifest_summary_contradicts(
         return false; // non-identity or unknown column: keep
     };
     // PartitionFieldSummary order matches partition-spec fields order.
-    let idx = spec.fields.iter().position(|f| f.field_id == field.field_id);
+    let idx = spec
+        .fields
+        .iter()
+        .position(|f| f.field_id == field.field_id);
     let Some(idx) = idx else {
         return false;
     };
@@ -398,13 +402,16 @@ fn manifest_summary_contradicts(
                 .upper_bound
                 .as_deref()
                 .and_then(|b| decode_bound(b, ty));
-            range_contradicts(*op, literal, lower.as_ref(), upper.as_ref(), summary.contains_null)
+            range_contradicts(
+                *op,
+                literal,
+                lower.as_ref(),
+                upper.as_ref(),
+                summary.contains_null,
+            )
         }
         FilterConjunct::Between {
-            low,
-            high,
-            negated,
-            ..
+            low, high, negated, ..
         } => {
             if *negated || summary.contains_nan == Some(true) {
                 return false;
@@ -421,19 +428,22 @@ fn manifest_summary_contradicts(
                 .as_deref()
                 .and_then(|b| decode_bound(b, ty));
             // BETWEEN low AND high <=> col >= low AND col <= high
-            range_contradicts(Operator::GtEq, low, lower.as_ref(), upper.as_ref(), summary.contains_null)
-                || range_contradicts(
-                    Operator::LtEq,
-                    high,
-                    lower.as_ref(),
-                    upper.as_ref(),
-                    summary.contains_null,
-                )
+            range_contradicts(
+                Operator::GtEq,
+                low,
+                lower.as_ref(),
+                upper.as_ref(),
+                summary.contains_null,
+            ) || range_contradicts(
+                Operator::LtEq,
+                high,
+                lower.as_ref(),
+                upper.as_ref(),
+                summary.contains_null,
+            )
         }
         FilterConjunct::InList {
-            literals,
-            negated,
-            ..
+            literals, negated, ..
         } => {
             if *negated || summary.contains_nan == Some(true) || literals.is_empty() {
                 return false;
@@ -600,9 +610,7 @@ fn partition_value_contradicts(
             }
         }
         FilterConjunct::InList {
-            literals,
-            negated,
-            ..
+            literals, negated, ..
         } => {
             if *negated {
                 return false;
@@ -614,10 +622,7 @@ fn partition_value_contradicts(
             !set.iter().any(|s| s == raw)
         }
         FilterConjunct::Between {
-            low,
-            high,
-            negated,
-            ..
+            low, high, negated, ..
         } => {
             if *negated {
                 return false;
@@ -695,19 +700,11 @@ fn file_stats_contradicts(
                 .upper_bounds
                 .get(&field_id)
                 .and_then(|b| decode_bound(b, ty));
-            let nulls = file
-                .null_value_counts
-                .get(&field_id)
-                .copied()
-                .unwrap_or(0)
-                > 0;
+            let nulls = file.null_value_counts.get(&field_id).copied().unwrap_or(0) > 0;
             range_contradicts(*op, literal, lower.as_ref(), upper.as_ref(), nulls)
         }
         FilterConjunct::Between {
-            low,
-            high,
-            negated,
-            ..
+            low, high, negated, ..
         } => {
             if *negated {
                 return false;
@@ -727,9 +724,7 @@ fn file_stats_contradicts(
                 || range_contradicts(Operator::LtEq, high, lower.as_ref(), upper.as_ref(), false)
         }
         FilterConjunct::InList {
-            literals,
-            negated,
-            ..
+            literals, negated, ..
         } => {
             if *negated || literals.is_empty() {
                 return false;

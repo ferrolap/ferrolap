@@ -96,10 +96,7 @@ fn validate_data_files(files: Vec<DataFileEntry>) -> Result<Vec<DataFileEntry>> 
 
 /// Apply Iceberg v2 sequence_number inheritance: entry-level `i64::MIN` sentinel
 /// (Avro null) is replaced by the owning ManifestFileEntry.sequence_number.
-pub fn apply_inherited_sequence_numbers(
-    manifest: &ManifestFileEntry,
-    files: &mut [DataFileEntry],
-) {
+pub fn apply_inherited_sequence_numbers(manifest: &ManifestFileEntry, files: &mut [DataFileEntry]) {
     for file in files {
         if file.sequence_number == i64::MIN {
             file.sequence_number = manifest.sequence_number;

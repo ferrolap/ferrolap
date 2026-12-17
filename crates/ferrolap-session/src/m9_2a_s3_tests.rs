@@ -287,7 +287,6 @@ fn seed_table(fake: &FakeS3, bucket: &str, warehouse_prefix: &str) {
     );
 }
 
-
 async fn column_utf8(session: &crate::EmbeddedSession<'_>, sql: &str, column: &str) -> Vec<String> {
     // StringArray already imported at module scope
     use ferrolap_protocol::QueryOutput;
@@ -362,7 +361,10 @@ async fn m9_2a_s3_external_catalog_select_insert_show_and_rejects() {
     // SHOW EXTERNAL CATALOGS returns catalog names only and must not leak
     // credential plaintext in the returned name cells.
     let catalog_names = column_utf8(&session, "SHOW EXTERNAL CATALOGS", "Catalog").await;
-    assert!(catalog_names.iter().any(|n| n == "ices3"), "{catalog_names:?}");
+    assert!(
+        catalog_names.iter().any(|n| n == "ices3"),
+        "{catalog_names:?}"
+    );
     let joined = catalog_names.join("|");
     assert!(
         !joined.contains("AKIDTEST")

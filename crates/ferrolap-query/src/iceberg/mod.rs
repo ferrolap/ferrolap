@@ -26,10 +26,10 @@ pub use avro_manifest::{
     AvroManifestReader, ManifestEntryWrite, looks_like_avro, write_manifest_avro,
     write_manifest_list_avro,
 };
-pub use json_manifest::{parse_manifest_json, parse_manifest_list_json};
-pub use manifest::{DefaultManifestReader, IcebergManifestReader, MemoryManifestReader};
 pub use deletes::{DeletePlan, delete_applies};
+pub use json_manifest::{parse_manifest_json, parse_manifest_list_json};
 pub use manifest::apply_inherited_sequence_numbers;
+pub use manifest::{DefaultManifestReader, IcebergManifestReader, MemoryManifestReader};
 pub use meta::{
     IcebergField, IcebergPartitionField, IcebergPartitionSpec, IcebergSchema, IcebergSnapshot,
     IcebergTableMetadata, iceberg_schema_to_arrow, parse_metadata_json,
@@ -38,11 +38,13 @@ pub use provider::{
     ExternalIcebergCatalogProvider, IcebergTableProvider, PlannedIcebergFiles,
     memory_table_provider, plan_data_files, plan_scan_files,
 };
-pub use stats::{PrunedFiles, decode_bound, encode_bound_i64, encode_bound_string, prune_files};
 pub use rest::IcebergRestClient;
 pub use s3_sandbox::{S3Location, S3WarehouseSandbox};
 pub use sandbox::WarehouseSandbox;
-pub use store::{IcebergObjectReader, MAX_METADATA_OBJECT_BYTES, ResolvedLocation, wants_s3_backend};
+pub use stats::{PrunedFiles, decode_bound, encode_bound_i64, encode_bound_string, prune_files};
+pub use store::{
+    IcebergObjectReader, MAX_METADATA_OBJECT_BYTES, ResolvedLocation, wants_s3_backend,
+};
 pub use types::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
     PartitionFieldSummary, PruneMetrics,
@@ -225,10 +227,7 @@ async fn load_external_table_local(
         }
     }
     Ok(Arc::new(IcebergTableProvider::with_sandbox(
-        metadata,
-        planned,
-        sandbox,
-        table_root,
+        metadata, planned, sandbox, table_root,
     )?))
 }
 
@@ -374,9 +373,6 @@ async fn load_external_table_s3(
         }
     }
     Ok(Arc::new(IcebergTableProvider::with_object_reader(
-        metadata,
-        planned,
-        reader,
-        table_root,
+        metadata, planned, reader, table_root,
     )?))
 }
