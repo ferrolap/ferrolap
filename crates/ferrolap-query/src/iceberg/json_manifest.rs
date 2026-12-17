@@ -1,4 +1,4 @@
-//! JSON manifest stubs for M9-1A tests (Avro arrives in M9-1B).
+//! JSON manifest stubs for M9 tests (Avro is preferred; JSON remains for fixtures).
 
 use serde_json::Value;
 
@@ -39,6 +39,14 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
             } else {
                 ManifestContent::Data
             },
+            sequence_number: entry
+                .get("sequence_number")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            min_sequence_number: entry
+                .get("min_sequence_number")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
             added_files_count: None,
             existing_files_count: None,
             deleted_files_count: None,
@@ -50,7 +58,7 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
         .any(|entry| entry.content == ManifestContent::Deletes)
     {
         return Err(Error::unsupported(
-            "Iceberg delete manifests are unsupported in M9-1A",
+            "Iceberg delete manifests are unsupported in M9",
         ));
     }
     Ok(manifests)
@@ -70,6 +78,15 @@ pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
             .get("file_path")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::invalid_argument("invalid manifest JSON: missing file_path"))?;
+        let equality_ids = file
+            .get("equality_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         files.push(DataFileEntry {
             content: match string_or(file, "content", "data")
                 .to_ascii_lowercase()
@@ -95,9 +112,16 @@ pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
                 .get("file_size_in_bytes")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
+            sequence_number: file
+                .get("sequence_number")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            equality_ids,
             partition: Default::default(),
             lower_bounds: Default::default(),
             upper_bounds: Default::default(),
+            value_counts: Default::default(),
+            null_value_counts: Default::default(),
         });
     }
     if files
@@ -105,7 +129,7 @@ pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
         .any(|file| file.content != DataFileContent::Data)
     {
         return Err(Error::unsupported(
-            "Iceberg delete files are unsupported in M9-1A",
+            "Iceberg delete files are unsupported in M9",
         ));
     }
     if files
@@ -113,7 +137,7 @@ pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
         .any(|file| file.file_format != IcebergFileFormat::Parquet)
     {
         return Err(Error::unsupported(
-            "only Parquet Iceberg data files are supported in M9-1A",
+            "only Parquet Iceberg data files are supported in M9",
         ));
     }
     Ok(files)

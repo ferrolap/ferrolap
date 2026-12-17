@@ -26,6 +26,10 @@ pub struct ManifestFileEntry {
     pub partition_spec_id: i32,
     /// Manifest content kind.
     pub content: ManifestContent,
+    /// Sequence number assigned when this manifest was added (v2).
+    pub sequence_number: i64,
+    /// Minimum data sequence number of live data files in this manifest (v2).
+    pub min_sequence_number: i64,
     /// Added files count when known.
     pub added_files_count: Option<i32>,
     /// Existing files count when known.
@@ -58,12 +62,20 @@ pub struct DataFileEntry {
     pub record_count: i64,
     /// File size in bytes.
     pub file_size_in_bytes: i64,
+    /// Sequence number (inherited from the manifest list entry when missing).
+    pub sequence_number: i64,
+    /// Equality delete field ids (only for equality deletes).
+    pub equality_ids: Vec<i32>,
     /// Partition values by field name.
     pub partition: BTreeMap<String, String>,
-    /// Lower bounds by field id.
-    pub lower_bounds: BTreeMap<i32, String>,
-    /// Upper bounds by field id.
-    pub upper_bounds: BTreeMap<i32, String>,
+    /// Lower bounds by field id (raw Iceberg single-value bytes).
+    pub lower_bounds: BTreeMap<i32, Vec<u8>>,
+    /// Upper bounds by field id (raw Iceberg single-value bytes).
+    pub upper_bounds: BTreeMap<i32, Vec<u8>>,
+    /// Non-null value counts by field id.
+    pub value_counts: BTreeMap<i32, i64>,
+    /// Null value counts by field id.
+    pub null_value_counts: BTreeMap<i32, i64>,
 }
 
 /// Data file content.
@@ -84,4 +96,17 @@ pub enum IcebergFileFormat {
     Parquet,
     /// Other unsupported format.
     Other,
+}
+
+/// Diagnostic counters for partition / stats pruning (M9-2B).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneMetrics {
+    /// Manifest list entries considered.
+    pub manifests_total: usize,
+    /// Manifest list entries skipped by partition summaries.
+    pub manifests_pruned: usize,
+    /// Data files considered after manifest pruning.
+    pub files_total: usize,
+    /// Data files skipped by partition value / column stats.
+    pub files_pruned: usize,
 }
