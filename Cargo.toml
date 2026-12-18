@@ -80,7 +80,7 @@ object_store = { version = "=0.13.2", default-features = false }
 # bcff920 在问候与认证 OK 及库写出的 OK/EOF 包中默认带 SERVER_STATUS_AUTOCOMMIT。
 # 详见 fork 的 FERROLAP_FORK.md。
 opensrv-mysql = { git = "https://github.com/ferrolap/opensrv.git", rev = "bcff92008b098d06714ae6331ced64fc9ce16fa5", default-features = false }
-tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util", "net"] }
 axum = { version = "=0.8.9" }
 redb = { version = "=4.6.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -98,7 +98,11 @@ object_store_opendal = { version = "=0.58.0" }
 opendal = { version = "=0.58.0" }
 roaring = { version = "=0.12.0" }
 pgwire = { version = "=0.42.2" }
-openraft = { version = "=0.10.0" }
+openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
+openraft-rt-tokio = { version = "=0.10.2" }
+tonic = { version = "=0.14.11", default-features = false, features = ["transport", "router", "codegen"] }
+tonic-prost = { version = "=0.14.11" }
+prost = { version = "=0.14.6" }
 aes-gcm = { version = "=0.11.1" }
 rdkafka = { version = "=0.39.0" }
 iceberg = { version = "=0.11.0" }
@@ -120,7 +124,7 @@ apache-avro = { version = "=0.23.0" }
 # M4-04 S3 后端（存储设计 r3.24 §4.2）：自研最小 S3 客户端，不启用 object_store 的
 # aws 特性。hyper / hyper-util / http-body-util / sha2 已在锁文件中（经 axum 等），
 # 版本与锁文件一致；新增直接依赖包只有 hmac 与 roxmltree（锁文件另随之新增 subtle、try-lock、want）。只做 http，不带 TLS。
-hyper = { version = "=1.12.0" }
+hyper = { version = "=1.13.1" }
 hyper-util = { version = "=0.1.21" }
 http-body-util = { version = "=0.1.5" }
 sha2 = { version = "=0.10.9" }

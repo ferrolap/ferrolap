@@ -31,6 +31,7 @@ mod m9_5a_tests;
 mod s3_e2e_tests;
 #[cfg(test)]
 mod sandbox_tests;
+mod schema_evolution;
 pub mod types;
 
 pub use avro_manifest::{
@@ -39,7 +40,7 @@ pub use avro_manifest::{
 };
 pub use browse::{
     CREDENTIAL_ONLY_MESSAGE, check_rest_auth, external_table_schema, is_credential_only_rest,
-    list_external_catalog_tables, list_external_tables,
+    list_external_catalog_tables, list_external_namespaces, list_external_tables,
 };
 pub use cache::{
     IcebergMetadataCache, TABLE_LOCATION_MAX_ENTRIES, TABLE_LOCATION_TTL, global_cache,
@@ -308,9 +309,9 @@ async fn load_external_table_local(
             file.file_path = resolved.to_string_lossy().into_owned();
         }
     }
-    Ok(Arc::new(IcebergTableProvider::with_sandbox(
-        metadata, planned, sandbox, table_root,
-    )?))
+    let mut provider = IcebergTableProvider::with_sandbox(metadata, planned, sandbox, table_root)?;
+    provider.set_table_label(format!("{catalog_name}.{namespace}.{table}"));
+    Ok(Arc::new(provider))
 }
 
 async fn load_external_table_s3(
@@ -489,9 +490,10 @@ async fn load_external_table_s3(
             file.file_path = resolved.display();
         }
     }
-    Ok(Arc::new(IcebergTableProvider::with_object_reader(
-        metadata, planned, reader, table_root,
-    )?))
+    let mut provider =
+        IcebergTableProvider::with_object_reader(metadata, planned, reader, table_root)?;
+    provider.set_table_label(format!("{catalog_name}.{namespace}.{table}"));
+    Ok(Arc::new(provider))
 }
 
 pub(crate) fn rest_client(

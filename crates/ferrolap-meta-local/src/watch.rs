@@ -33,6 +33,21 @@ impl Watches {
         }
     }
 
+    /// Drop watch history after a Raft snapshot install and mark everything
+    /// through `revision` as compacted (subscribers observe Compacted).
+    pub(crate) fn reset(&self, revision: Revision) -> MetaResult<()> {
+        let publication = lock(&self.publication)?;
+        {
+            let mut history = lock(&self.history)?;
+            history.events.clear();
+            history.first_offset = 0;
+            history.compacted_through = revision;
+        }
+        drop(publication);
+        let _ = self.changes.send(());
+        Ok(())
+    }
+
     pub(crate) fn write<T>(
         &self,
         operation: impl FnOnce(&mut Vec<WatchEvent>) -> MetaResult<T>,

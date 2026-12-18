@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use datafusion::arrow::array::{Int64Array, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use ferrolap_catalog::{
     CatalogStore, ExternalCatalogKind, MemMetaStore, MetaCatalogStore, MetaStore,
@@ -29,8 +29,8 @@ use super::load_external_table;
 
 fn write_parquet(path: &Path) {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, true),
+        fid("id", DataType::Int64, false, 1),
+        fid("name", DataType::Utf8, true, 2),
     ]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -324,4 +324,16 @@ async fn drop_external_catalog_forces_rest_reload() {
 
     global_cache().invalidate_catalog(catalog_name);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+/// 测试夹具：构造带 `PARQUET:field_id` 的字段（M9-4A 起不带 field id 且无 name mapping 的文件返回 Unsupported）。
+fn fid(
+    name: &str,
+    dt: datafusion::arrow::datatypes::DataType,
+    nullable: bool,
+    id: i32,
+) -> datafusion::arrow::datatypes::Field {
+    let mut meta = std::collections::HashMap::new();
+    meta.insert("PARQUET:field_id".to_owned(), id.to_string());
+    datafusion::arrow::datatypes::Field::new(name, dt, nullable).with_metadata(meta)
 }
