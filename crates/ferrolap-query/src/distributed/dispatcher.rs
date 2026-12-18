@@ -1,7 +1,7 @@
 //! Fragment dispatcher: trait + in-process implementation (S1-E2).
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
@@ -177,11 +177,33 @@ enum ExchangePlan {
     None,
 }
 
+/// [`InProcessDispatcher::cancel_detached`] 未能立即完成的部分（对应异步锁当时被占用）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DetachedCancel {
+    /// running 项尚未移除，需要在 runtime 内再调用一次 `cancel`。
+    pub running: bool,
+    /// exchange 状态 / channel 尚未清理，需要在 runtime 内再调用一次 `cancel`。
+    pub exchange: bool,
+}
+
+impl DetachedCancel {
+    /// 是否仍有部分需要异步补做。
+    pub fn is_pending(&self) -> bool {
+        self.running || self.exchange
+    }
+}
+
+/// runtime 外丢弃清理记录的最大保留数量；query_id 单调递增，旧记录可淘汰。
+const DETACHED_CANCELLED_CAP: usize = 1024;
+
 /// In-process dispatcher that runs scan leaves on registered [`ComputeExecutor`]s.
 pub struct InProcessDispatcher {
     executors: HashMap<NodeId, Arc<ComputeExecutor>>,
     exchange: Arc<LocalChannelExchange>,
     running: Arc<Mutex<HashMap<u64, RunningQuery>>>,
+    /// 在 runtime 之外被丢弃清理过的 query_id（有界）。exec 登记 running 或打开 channel
+    /// 若晚于清理发生，据此拒绝登记 / 打开，避免清理之后又留下残留。
+    detached_cancelled: StdMutex<VecDeque<u64>>,
 }
 
 impl InProcessDispatcher {
@@ -194,7 +216,77 @@ impl InProcessDispatcher {
             executors,
             exchange,
             running: Arc::new(Mutex::new(HashMap::new())),
+            detached_cancelled: StdMutex::new(VecDeque::new()),
         }
+    }
+
+    /// 不依赖 Tokio runtime 的取消清理，供分布式查询 future 在 runtime 之外被丢弃时调用。
+    ///
+    /// 与 [`FragmentDispatcher::cancel`] 等价：取消并移除该 query 的 running 项，取消并移除
+    /// 其 exchange 状态与 channel。running / exchange 使用 Tokio 异步锁，这里只用
+    /// `try_lock`；锁被占用时把对应部分记入 `pending`，由调用方在 runtime 内补做异步取消。
+    /// 不阻塞、不 panic、不使用 unsafe。
+    pub fn cancel_detached(&self, query_id: QueryId) -> DetachedCancel {
+        {
+            let mut set = self
+                .detached_cancelled
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !set.contains(&query_id.0) {
+                if set.len() >= DETACHED_CANCELLED_CAP {
+                    set.pop_front();
+                }
+                set.push_back(query_id.0);
+            }
+        }
+        let mut pending = DetachedCancel::default();
+        match self.running.try_lock() {
+            Ok(mut running) => {
+                if let Some(query) = running.remove(&query_id.0) {
+                    query.cancel.cancel();
+                }
+            }
+            Err(_) => pending.running = true,
+        }
+        if !self.exchange.cancel_query_detached(query_id) {
+            pending.exchange = true;
+        }
+        pending
+    }
+
+    fn detached_cancelled(&self, query_id: QueryId) -> bool {
+        self.detached_cancelled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&query_id.0)
+    }
+
+    /// 登记 running；若该 query 已被 runtime 外的丢弃清理，则不登记并返回 false。
+    async fn register_running(&self, query_id: QueryId, cancel: &CancellationToken) -> bool {
+        let mut running = self.running.lock().await;
+        if self.detached_cancelled(query_id) {
+            cancel.cancel();
+            return false;
+        }
+        running.insert(
+            query_id.0,
+            RunningQuery {
+                cancel: cancel.clone(),
+            },
+        );
+        true
+    }
+
+    /// 当前 running 中的 query 数（测试观察清理结果用）。
+    #[doc(hidden)]
+    pub async fn running_query_count(&self) -> usize {
+        self.running.lock().await.len()
+    }
+
+    /// 当前 exchange 中登记的 channel 数（测试观察清理结果用）。
+    #[doc(hidden)]
+    pub fn exchange_channel_count(&self) -> usize {
+        self.exchange.channel_count()
     }
 
     /// Like [`FragmentDispatcher::exec`] but runs leaf-side partial group-sum and
@@ -233,14 +325,8 @@ impl InProcessDispatcher {
         hash_scheme_version: u32,
     ) -> Result<QueryHandle> {
         let cancel = CancellationToken::new();
-        {
-            let mut running = self.running.lock().await;
-            running.insert(
-                query_id.0,
-                RunningQuery {
-                    cancel: cancel.clone(),
-                },
-            );
+        if !self.register_running(query_id, &cancel).await {
+            return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
         }
 
         let left_prepared = match prepare_leaves(left_dag, left_assignments, &self.executors) {
@@ -352,14 +438,8 @@ impl InProcessDispatcher {
         partial_group_sum: Option<(usize, usize)>,
     ) -> Result<QueryHandle> {
         let cancel = CancellationToken::new();
-        {
-            let mut running = self.running.lock().await;
-            running.insert(
-                query_id.0,
-                RunningQuery {
-                    cancel: cancel.clone(),
-                },
-            );
+        if !self.register_running(query_id, &cancel).await {
+            return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
         }
 
         let prepared = match prepare_leaves(dag, assignments, &self.executors) {
@@ -698,8 +778,15 @@ async fn run_leaf_producers(
                 return Err(Error::new(ErrorKind::Cancelled, "fragment cancelled"));
             }
             let mut result = exec.execute_scan(request).await?;
+            let mut ship = ship;
             if let Some((g, s)) = partial_group_sum {
                 result.batches = partial_group_sum_batches(&result.batches, g, s)?;
+                // partial 输出 schema 固定为 (grp, sum, cnt)，分组键位于第 0 列；原表中的
+                // 分组列下标在 partial 之后不再适用。若仍按原下标哈希，同一分组的不同
+                // partial 可能被送到不同分区、各自合并，导致同一分组输出多行。
+                if let Some(ProducerShip::Hash { key_columns, .. }) = ship.as_mut() {
+                    *key_columns = vec![0];
+                }
             }
             if let Some(ship) = ship {
                 ship_leaf_result(frag_id, &result.batches, &ship).await?;
@@ -788,7 +875,18 @@ async fn drain_channel(
         if cancel.is_cancelled() {
             return Err(Error::new(ErrorKind::Cancelled, "channel drain cancelled"));
         }
-        match handle.recv_message(&mut rx).await? {
+        // Must watch the *query* cancel while blocked in recv: leaf failure only
+        // cancels that token; exchange.cancel_query runs after join returns, so a
+        // recv that only watches the exchange token deadlocks Gather cleanup
+        // (RowSegment missing-injection Used to surface as query Timeout).
+        let msg = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(Error::new(ErrorKind::Cancelled, "channel drain cancelled"));
+            }
+            msg = handle.recv_message(&mut rx) => msg?,
+        };
+        match msg {
             None => break,
             Some(RecordBatchMessage::Eos) => break,
             Some(RecordBatchMessage::Batch(batch)) => batches.push(batch),
