@@ -392,3 +392,36 @@ async fn s1l2_path_rules_and_column_separator() {
     .await;
     assert_eq!(data, vec!["1|x"]);
 }
+
+#[tokio::test]
+async fn s1l2_empty_object_records_keep_row_count_with_zero_columns() {
+    let dir = TempDir::new();
+    let engine = engine_allowing(std::slice::from_ref(&dir.0));
+    let session = engine.open_embedded_session();
+    let cases: &[(&str, &str, &str, usize)] = &[
+        ("obj.json", "json", "{}", 1),
+        ("arr.json", "json", "[{}, {}]", 2),
+        ("lines.ndjson", "ndjson", "{}\n\n{}\n{}\n", 3),
+        ("empty.json", "json", "[]", 0),
+        ("empty.ndjson", "ndjson", "", 0),
+        ("blank.ndjson", "ndjson", "\n  \n", 0),
+    ];
+    for (name, format, body, expected) in cases {
+        let path = dir.write(name, body);
+        let source = files(&path, format, "");
+        let batches = rows(&session, &format!("SELECT * FROM {source}")).await;
+        let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, *expected, "{name}");
+        for batch in &batches {
+            assert_eq!(batch.num_columns(), 0, "{name}");
+        }
+        let counted = rows(&session, &format!("SELECT count(*) FROM {source}")).await;
+        let count = counted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count as usize, *expected, "{name} count(*)");
+    }
+}

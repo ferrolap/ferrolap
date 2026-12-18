@@ -404,7 +404,11 @@ fn read_json(
                     as datafusion::arrow::array::ArrayRef
             })
             .collect::<Vec<_>>();
-        match RecordBatch::try_new(Arc::clone(&schema), arrays) {
+        // 显式给出行数：所有对象都没有键时 schema 为 0 列，
+        // try_new 在没有列时无法推断行数。
+        let options =
+            datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(chunk.len()));
+        match RecordBatch::try_new_with_options(Arc::clone(&schema), arrays, &options) {
             Ok(batch) => batches.push(Ok(batch)),
             Err(error) => batches.push(Err(DataFusionError::ArrowError(Box::new(error), None))),
         }
