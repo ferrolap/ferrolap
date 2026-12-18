@@ -1356,3 +1356,512 @@ fn fid(
     meta.insert("PARQUET:field_id".to_owned(), id.to_string());
     arrow::datatypes::Field::new(name, dt, nullable).with_metadata(meta)
 }
+
+// ---------------------------------------------------------------- M9-6B
+
+/// M9-6B 演化表：旧文件 id(1,int)、nm(2,string)、score(4,float)；
+/// 当前 schema 经历列改名 nm→name、类型提升 int→long / float→double、
+/// 新增带 initial-default 的列 extra(3)。
+const M9_6B_SCHEMAS: &str = r#"[
+  {"schema-id": 0, "fields": [
+    {"id": 1, "name": "id", "required": true, "type": "int"},
+    {"id": 2, "name": "nm", "required": false, "type": "string"},
+    {"id": 4, "name": "score", "required": false, "type": "float"}]},
+  {"schema-id": 1, "fields": [
+    {"id": 1, "name": "id", "required": true, "type": "long"},
+    {"id": 2, "name": "name", "required": false, "type": "string"},
+    {"id": 4, "name": "score", "required": false, "type": "double"},
+    {"id": 3, "name": "extra", "required": false, "type": "string", "initial-default": "dflt"}]}
+]"#;
+
+fn m9_6b_parquet() -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![
+        fid("id", DataType::Int32, false, 1),
+        fid("nm", DataType::Utf8, true, 2),
+        fid("score", DataType::Float32, true, 4),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(arrow::array::Int32Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])),
+            Arc::new(arrow::array::Float32Array::from(vec![
+                Some(1.5f32),
+                None,
+                Some(-2.25),
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut buffer = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buffer, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    buffer
+}
+
+fn m9_6b_entry(file_path: String, size: usize) -> ManifestEntryWrite {
+    ManifestEntryWrite {
+        status: 1,
+        sequence_number: Some(0),
+        file: DataFileEntry {
+            content: DataFileContent::Data,
+            file_path,
+            file_format: IcebergFileFormat::Parquet,
+            record_count: 3,
+            file_size_in_bytes: size as i64,
+            sequence_number: 0,
+            equality_ids: Vec::new(),
+            partition: Default::default(),
+            lower_bounds: Default::default(),
+            upper_bounds: Default::default(),
+            value_counts: Default::default(),
+            null_value_counts: Default::default(),
+        },
+    }
+}
+
+fn m9_6b_list_entry(manifest_path: String, len: usize) -> ManifestFileEntry {
+    ManifestFileEntry {
+        manifest_path,
+        manifest_length: len as i64,
+        partition_spec_id: 0,
+        content: ManifestContent::Data,
+        sequence_number: 0,
+        min_sequence_number: 0,
+        added_files_count: Some(1),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
+        partitions: Vec::new(),
+    }
+}
+
+fn m9_6b_metadata(location: &str, list: &str) -> String {
+    format!(
+        r#"{{
+          "format-version": 2,
+          "table-uuid": "u-m9-6b",
+          "location": "{location}",
+          "current-schema-id": 1,
+          "schemas": {M9_6B_SCHEMAS},
+          "current-snapshot-id": 10,
+          "snapshots": [{{"snapshot-id": 10, "manifest-list": "{list}", "schema-id": 0}}]
+        }}"#
+    )
+}
+
+/// 在本地 `<warehouse>/ns/evo` 写演化表，返回表根目录。
+fn m9_6b_write_local(warehouse: &Path) -> PathBuf {
+    let root = warehouse.join("ns").join("evo");
+    let data = root.join("data").join("old.parquet");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    let parquet = m9_6b_parquet();
+    fs::write(&data, &parquet).unwrap();
+    let metadata_dir = root.join("metadata");
+    fs::create_dir_all(&metadata_dir).unwrap();
+    let manifest = write_manifest_avro(&[m9_6b_entry(
+        format!("file://{}", data.display()),
+        parquet.len(),
+    )])
+    .unwrap();
+    let manifest_path = metadata_dir.join("snap-m0.avro");
+    fs::write(&manifest_path, &manifest).unwrap();
+    let list = write_manifest_list_avro(&[m9_6b_list_entry(
+        format!("file://{}", manifest_path.display()),
+        manifest.len(),
+    )])
+    .unwrap();
+    let list_path = metadata_dir.join("snap-m0-list.avro");
+    fs::write(&list_path, &list).unwrap();
+    fs::write(
+        metadata_dir.join("v1.metadata.json"),
+        m9_6b_metadata(
+            &format!("file://{}", root.display()),
+            &format!("file://{}", list_path.display()),
+        ),
+    )
+    .unwrap();
+    root
+}
+
+/// 在 S3 `<prefix>/ns/evo` 放同一张演化表。
+fn m9_6b_seed_s3(fake: &FakeS3, bucket: &str, prefix: &str) {
+    let table_prefix = format!("{prefix}/ns/evo");
+    let data_key = format!("{table_prefix}/data/old.parquet");
+    let parquet = m9_6b_parquet();
+    fake.put(&data_key, parquet.clone());
+    let manifest = write_manifest_avro(&[m9_6b_entry(
+        format!("s3://{bucket}/{data_key}"),
+        parquet.len(),
+    )])
+    .unwrap();
+    let manifest_key = format!("{table_prefix}/metadata/snap-m0.avro");
+    fake.put(&manifest_key, manifest.clone());
+    let list = write_manifest_list_avro(&[m9_6b_list_entry(
+        format!("s3://{bucket}/{manifest_key}"),
+        manifest.len(),
+    )])
+    .unwrap();
+    let list_key = format!("{table_prefix}/metadata/snap-m0-list.avro");
+    fake.put(&list_key, list);
+    fake.put(
+        &format!("{table_prefix}/metadata/v1.metadata.json"),
+        m9_6b_metadata(
+            &format!("s3://{bucket}/{table_prefix}"),
+            &format!("s3://{bucket}/{list_key}"),
+        )
+        .into_bytes(),
+    );
+}
+
+type Triple = (String, String, String);
+
+fn m9_6b_expected() -> Vec<Triple> {
+    vec![
+        ("id".to_owned(), "BIGINT".to_owned(), "NO".to_owned()),
+        ("name".to_owned(), "STRING".to_owned(), "YES".to_owned()),
+        ("score".to_owned(), "DOUBLE".to_owned(), "YES".to_owned()),
+        ("extra".to_owned(), "STRING".to_owned(), "YES".to_owned()),
+    ]
+}
+
+/// `SELECT *` 结果 schema 的 (列名, 类型, 可空)。
+async fn m9_6b_select_star_triples(session: &EmbeddedSession<'_>, table: &str) -> Vec<Triple> {
+    let output = session
+        .execute_sql(&format!("SELECT * FROM {table} ORDER BY id"))
+        .await
+        .unwrap();
+    let QueryOutput::Rows { schema, mut stream } = output else {
+        panic!("rows");
+    };
+    while let Some(batch) = stream.next().await {
+        batch.unwrap();
+    }
+    schema
+        .fields()
+        .iter()
+        .map(|f| {
+            (
+                f.name().clone(),
+                ferrolap_query::external_column_type(f.data_type()),
+                if f.is_nullable() { "YES" } else { "NO" }.to_owned(),
+            )
+        })
+        .collect()
+}
+
+async fn m9_6b_info_columns(session: &EmbeddedSession<'_>, schema: &str) -> Vec<Triple> {
+    rows_of(
+        session,
+        &format!(
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE FROM information_schema.columns WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = 'evo' ORDER BY ORDINAL_POSITION"
+        ),
+    )
+    .await
+    .1
+    .into_iter()
+    .map(|r| {
+        (
+            r[0].clone().unwrap(),
+            r[1].clone().unwrap(),
+            r[2].clone().unwrap(),
+        )
+    })
+    .collect()
+}
+
+/// 全部结果行，单元格用 Arrow 文本格式（NULL 记为 "NULL"）。
+async fn m9_6b_text_rows(session: &EmbeddedSession<'_>, sql: &str) -> Vec<String> {
+    use arrow::util::display::{ArrayFormatter, FormatOptions};
+    let output = session
+        .execute_sql(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let QueryOutput::Rows { mut stream, .. } = output else {
+        panic!("expected rows for {sql}");
+    };
+    let mut out = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let opts = FormatOptions::default().with_null("NULL");
+        let fmts: Vec<ArrayFormatter> = batch
+            .columns()
+            .iter()
+            .map(|c| ArrayFormatter::try_new(c.as_ref(), &opts).unwrap())
+            .collect();
+        for r in 0..batch.num_rows() {
+            let cells: Vec<String> = fmts.iter().map(|f| f.value(r).to_string()).collect();
+            out.push(cells.join("|"));
+        }
+    }
+    out
+}
+
+/// 校验演化表在 `catalog.ns.evo` 上 DESC / DESCRIBE / SHOW COLUMNS /
+/// information_schema.columns 与 SELECT * 的列名、类型、可空性一致，并校验数据。
+async fn m9_6b_assert_consistent(session: &EmbeddedSession<'_>, catalog: &str) {
+    let table = format!("{catalog}.ns.evo");
+    let expected = m9_6b_expected();
+    for sql in [
+        format!("DESC {table}"),
+        format!("DESCRIBE {table}"),
+        format!("SHOW COLUMNS FROM {table}"),
+    ] {
+        assert_eq!(desc_triples(session, &sql).await, expected, "{sql}");
+    }
+    session
+        .execute_sql(&format!("USE {catalog}.ns"))
+        .await
+        .unwrap();
+    assert_eq!(desc_triples(session, "DESC evo").await, expected);
+    assert_eq!(
+        desc_triples(session, "SHOW COLUMNS FROM evo").await,
+        expected
+    );
+    let info = m9_6b_info_columns(session, &format!("{catalog}.ns")).await;
+    assert_eq!(info, expected);
+    let select = m9_6b_select_star_triples(session, &table).await;
+    assert_eq!(select, expected);
+    assert_eq!(
+        m9_6b_text_rows(session, &format!("SELECT * FROM {table} ORDER BY id")).await,
+        vec!["1|a|1.5|dflt", "2|b|NULL|dflt", "3|NULL|-2.25|dflt"]
+    );
+}
+
+#[tokio::test]
+async fn m9_6b_local_evolved_desc_information_schema_and_select_star_agree() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = scratch("m9-6b-local");
+    let wh = tmp.join("wh");
+    m9_6b_write_local(&wh);
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice6b PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            wh.display()
+        ))
+        .await
+        .unwrap();
+    m9_6b_assert_consistent(&session, "ice6b").await;
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m9_6b_s3_evolved_desc_information_schema_and_select_star_agree() {
+    let bucket = "ferrolap-m96b";
+    let fake = FakeS3::start(bucket).await;
+    let prefix = "m9-6b/wh";
+    m9_6b_seed_s3(&fake, bucket, prefix);
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice6bs3 PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='s3://{bucket}/{prefix}', 'storage.backend'='s3', 'storage.endpoint'='{}', 'storage.bucket'='{bucket}', 'storage.access_key'='AKIDTEST', 'storage.secret_key'='test-secret')",
+            fake.endpoint()
+        ))
+        .await
+        .unwrap();
+    m9_6b_assert_consistent(&session, "ice6bs3").await;
+}
+
+#[tokio::test]
+async fn m9_6b_rest_evolved_desc_information_schema_and_select_star_agree() {
+    let tmp = scratch("m9-6b-rest");
+    let wh = tmp.join("wh");
+    let root = m9_6b_write_local(&wh);
+    let metadata_uri = format!("file://{}/metadata/v1.metadata.json", root.display());
+    let addr = serve_rest_m9_6b(metadata_uri).await;
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice6br PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1', 'warehouse'='{}')",
+            wh.display()
+        ))
+        .await
+        .unwrap();
+    m9_6b_assert_consistent(&session, "ice6br").await;
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// REST 目录模拟：loadTable 只返回 warehouse 内的 `metadata-location`。
+async fn serve_rest_m9_6b(metadata_uri: String) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let metadata_uri = metadata_uri.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let metadata_uri = metadata_uri.clone();
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let body = if path.contains("/tables/") {
+                            format!(r#"{{"metadata-location":"{metadata_uri}"}}"#)
+                        } else if path.ends_with("/namespaces") {
+                            r#"{"namespaces":[["ns"]]}"#.to_owned()
+                        } else {
+                            r#"{"identifiers":[{"namespace":["ns"],"name":"evo"}]}"#.to_owned()
+                        };
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn m9_6b_insert_select_from_evolved_external_table() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = scratch("m9-6b-insert");
+    let wh = tmp.join("wh");
+    m9_6b_write_local(&wh);
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice6bi PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            wh.display()
+        ))
+        .await
+        .unwrap();
+    let expected = vec!["1|a|1.5|dflt", "2|b|NULL|dflt", "3|NULL|-2.25|dflt"];
+    session.execute_sql("CREATE DATABASE app6b").await.unwrap();
+    // 内部 Duplicate 列存表。
+    session
+        .execute_sql(
+            "CREATE TABLE app6b.dup (id BIGINT, name VARCHAR(20), score DOUBLE, extra VARCHAR(20)) DUPLICATE KEY (id)",
+        )
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO app6b.dup SELECT * FROM ice6bi.ns.evo")
+        .await
+        .unwrap();
+    assert_eq!(
+        m9_6b_text_rows(&session, "SELECT * FROM app6b.dup ORDER BY id").await,
+        expected
+    );
+    // 内部 PRIMARY KEY 行表。
+    session
+        .execute_sql(
+            "CREATE TABLE app6b.pk (id BIGINT NOT NULL, name VARCHAR(20), score DOUBLE, extra VARCHAR(20)) PRIMARY KEY (id) PROPERTIES ('orientation'='row')",
+        )
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO app6b.pk SELECT * FROM ice6bi.ns.evo")
+        .await
+        .unwrap();
+    assert_eq!(
+        m9_6b_text_rows(&session, "SELECT * FROM app6b.pk ORDER BY id").await,
+        expected
+    );
+    // 重复主键导入仍按 AlreadyExists(UniqueKey) 拒绝。
+    let (kind, msg) = err_of(&session, "INSERT INTO app6b.pk SELECT * FROM ice6bi.ns.evo").await;
+    assert_eq!(
+        kind,
+        ErrorKind::AlreadyExists(ferrolap_common::AlreadyExistsTarget::UniqueKey),
+        "{msg}"
+    );
+    assert_eq!(
+        m9_6b_text_rows(&session, "SELECT * FROM app6b.pk ORDER BY id").await,
+        expected
+    );
+    // 写入外部表仍 Unsupported。
+    assert_eq!(
+        err_of(
+            &session,
+            "INSERT INTO ice6bi.ns.evo SELECT * FROM ice6bi.ns.evo"
+        )
+        .await
+        .0,
+        ErrorKind::Unsupported
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn m9_6b_metric(text: &str, name: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("missing {name} in:\n{text}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn m9_6b_iceberg_metrics_follow_prune_and_cache_behavior() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = scratch("m9-6b-metrics");
+    let wh = tmp.join("wh");
+    m9_6b_write_local(&wh);
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice6bm PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            wh.display()
+        ))
+        .await
+        .unwrap();
+    let names = [
+        "ferrolap_iceberg_manifests_total",
+        "ferrolap_iceberg_manifests_pruned_total",
+        "ferrolap_iceberg_files_total",
+        "ferrolap_iceberg_files_pruned_total",
+        "ferrolap_iceberg_cache_hits_total",
+        "ferrolap_iceberg_cache_misses_total",
+        "ferrolap_iceberg_cache_evictions_total",
+    ];
+    let before = engine.ops_metrics().render();
+    for n in names {
+        assert!(before.contains(&format!("# TYPE {n} counter")), "{n}");
+        assert_eq!(m9_6b_metric(&before, n), 0, "{n}");
+    }
+    // 带过滤条件的外部表查询。
+    assert_eq!(
+        m9_6b_text_rows(
+            &session,
+            "SELECT id, name FROM ice6bm.ns.evo WHERE id >= 2 ORDER BY id"
+        )
+        .await,
+        vec!["2|b", "3|NULL"]
+    );
+    let first = engine.ops_metrics().render();
+    let snap1: Vec<u64> = names.iter().map(|n| m9_6b_metric(&first, n)).collect();
+    assert_eq!(snap1[0], 1, "manifests_total: {snap1:?}");
+    assert_eq!(snap1[1], 0, "manifests_pruned: {snap1:?}");
+    assert_eq!(snap1[2], 1, "files_total: {snap1:?}");
+    assert_eq!(snap1[3], 0, "files_pruned: {snap1:?}");
+    assert!(snap1[5] > 0, "first load must miss cache: {snap1:?}");
+
+    // 二次相同查询：命中数递增，未命中数不变；裁剪计数按每次扫描累加。
+    session
+        .execute_sql("SELECT id, name FROM ice6bm.ns.evo WHERE id >= 2 ORDER BY id")
+        .await
+        .unwrap();
+    let second = engine.ops_metrics().render();
+    let snap2: Vec<u64> = names.iter().map(|n| m9_6b_metric(&second, n)).collect();
+    assert!(snap2[4] > snap1[4], "hits: {snap1:?} -> {snap2:?}");
+    assert_eq!(snap2[5], snap1[5], "misses: {snap1:?} -> {snap2:?}");
+    assert_eq!(snap2[0], 2);
+    assert_eq!(snap2[2], 2);
+    assert_eq!(snap2[6], snap1[6]);
+    assert_eq!(
+        engine.ops_metrics().iceberg_snapshot().to_vec(),
+        snap2,
+        "snapshot must match rendered text"
+    );
+
+    // 另一个 Engine 的计数互不串扰。
+    let other = Engine::open();
+    assert_eq!(other.ops_metrics().iceberg_snapshot(), [0; 7]);
+    let _ = fs::remove_dir_all(&tmp);
+}
