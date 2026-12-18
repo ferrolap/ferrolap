@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use arrow::array::{Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use ferrolap_common::ErrorKind;
@@ -27,8 +27,8 @@ use crate::Engine;
 
 fn write_parquet(path: &std::path::Path) {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, true),
+        fid("id", DataType::Int64, false, 1),
+        fid("name", DataType::Utf8, true, 2),
     ]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -83,8 +83,8 @@ fn write_iceberg_table_json(root: &std::path::Path, data_file: &std::path::Path)
 
 fn write_position_delete_parquet(path: &std::path::Path, data_uri: &str, positions: &[i64]) {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("file_path", DataType::Utf8, false),
-        Field::new("pos", DataType::Int64, false),
+        fid("file_path", DataType::Utf8, false, 2147483546),
+        fid("pos", DataType::Int64, false, 2147483545),
     ]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -885,4 +885,16 @@ async fn m9_2c_rest_cache_hit_ttl_and_sql_drop() {
 
     invalidate_catalog(catalog_name);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+/// 测试夹具：构造带 `PARQUET:field_id` 的字段（M9-4A 起不带 field id 且无 name mapping 的文件返回 Unsupported）。
+fn fid(
+    name: &str,
+    dt: arrow::datatypes::DataType,
+    nullable: bool,
+    id: i32,
+) -> arrow::datatypes::Field {
+    let mut meta = std::collections::HashMap::new();
+    meta.insert("PARQUET:field_id".to_owned(), id.to_string());
+    arrow::datatypes::Field::new(name, dt, nullable).with_metadata(meta)
 }

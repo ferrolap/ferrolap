@@ -139,6 +139,8 @@ pub struct IcebergTableProvider {
     last_prune: Mutex<PruneMetrics>,
     /// 当前 schema 的对齐信息（M9-4A）；无元数据构造时为 `None`，不做对齐。
     read_schema: Option<super::schema_evolution::ReadSchema>,
+    /// 数据文件路径 → 其 manifest 记录的 partition-spec-id（M9-4A）。
+    file_spec_ids: BTreeMap<String, i32>,
 }
 
 impl fmt::Debug for IcebergTableProvider {
@@ -159,6 +161,16 @@ impl IcebergTableProvider {
         let schema = metadata.arrow_schema()?;
         validate_equality_delete_fields(&metadata, &planned.delete_files)?;
         let read_schema = super::schema_evolution::ReadSchema::from_metadata(&metadata)?;
+        let mut file_spec_ids = BTreeMap::new();
+        for manifest in &planned.manifests {
+            if let Some(files) = planned.files_by_manifest.get(&manifest.manifest_path) {
+                for file in files {
+                    file_spec_ids
+                        .entry(file.file_path.clone())
+                        .or_insert(manifest.partition_spec_id);
+                }
+            }
+        }
         Ok(Self {
             schema,
             metadata: Some(metadata),
@@ -169,6 +181,7 @@ impl IcebergTableProvider {
             backend: None,
             last_prune: Mutex::new(PruneMetrics::default()),
             read_schema: Some(read_schema),
+            file_spec_ids,
         })
     }
 
@@ -194,6 +207,7 @@ impl IcebergTableProvider {
             backend: None,
             last_prune: Mutex::new(PruneMetrics::default()),
             read_schema: None,
+            file_spec_ids: BTreeMap::new(),
         })
     }
 
@@ -224,6 +238,10 @@ impl IcebergTableProvider {
         Ok(provider)
     }
 
+    fn spec_id_of(&self, file: &DataFileEntry) -> Option<i32> {
+        self.file_spec_ids.get(&file.file_path).copied()
+    }
+
     /// 设置错误信息中使用的表标识（M9-4A），例如 `<catalog>.<namespace>.<table>`。
     pub fn set_table_label(&mut self, label: String) {
         if let Some(read_schema) = self.read_schema.as_mut() {
@@ -245,36 +263,62 @@ fn strip_file_uri(path: &str) -> PathBuf {
     }
 }
 
-fn read_parquet_file(path: &Path) -> Vec<DfResult<RecordBatch>> {
+fn read_parquet_file(path: &Path) -> (Option<SchemaRef>, Vec<DfResult<RecordBatch>>) {
     let Ok(file) = File::open(path) else {
-        return vec![Err(DataFusionError::External(Box::new(
-            Error::invalid_argument(format!("cannot open {}", path.display())),
-        )))];
+        return (
+            None,
+            vec![Err(DataFusionError::External(Box::new(
+                Error::invalid_argument(format!("cannot open {}", path.display())),
+            )))],
+        );
     };
-    let Ok(reader) = ParquetRecordBatchReaderBuilder::try_new(file)
-        .and_then(|builder| builder.with_batch_size(8192).build())
-    else {
-        return vec![Err(DataFusionError::External(Box::new(
-            Error::invalid_argument(format!("invalid parquet {}", path.display())),
-        )))];
+    let Ok(builder) = ParquetRecordBatchReaderBuilder::try_new(file) else {
+        return (
+            None,
+            vec![Err(DataFusionError::External(Box::new(
+                Error::invalid_argument(format!("invalid parquet {}", path.display())),
+            )))],
+        );
     };
-    reader
-        .map(|batch| {
-            batch.map_err(|error| {
-                DataFusionError::External(Box::new(Error::invalid_argument(error.to_string())))
-            })
-        })
-        .collect()
+    let schema = Arc::clone(builder.schema());
+    let Ok(reader) = builder.with_batch_size(8192).build() else {
+        return (
+            Some(schema),
+            vec![Err(DataFusionError::External(Box::new(
+                Error::invalid_argument(format!("invalid parquet {}", path.display())),
+            )))],
+        );
+    };
+    (Some(schema), collect_parquet_batches(reader))
 }
 
-fn read_parquet_bytes(bytes: Bytes, label: &str) -> Vec<DfResult<RecordBatch>> {
-    let Ok(reader) = ParquetRecordBatchReaderBuilder::try_new(bytes)
-        .and_then(|builder| builder.with_batch_size(8192).build())
-    else {
-        return vec![Err(DataFusionError::External(Box::new(
-            Error::invalid_argument(format!("invalid parquet {label}")),
-        )))];
+fn read_parquet_bytes(
+    bytes: Bytes,
+    label: &str,
+) -> (Option<SchemaRef>, Vec<DfResult<RecordBatch>>) {
+    let Ok(builder) = ParquetRecordBatchReaderBuilder::try_new(bytes) else {
+        return (
+            None,
+            vec![Err(DataFusionError::External(Box::new(
+                Error::invalid_argument(format!("invalid parquet {label}")),
+            )))],
+        );
     };
+    let schema = Arc::clone(builder.schema());
+    let Ok(reader) = builder.with_batch_size(8192).build() else {
+        return (
+            Some(schema),
+            vec![Err(DataFusionError::External(Box::new(
+                Error::invalid_argument(format!("invalid parquet {label}")),
+            )))],
+        );
+    };
+    (Some(schema), collect_parquet_batches(reader))
+}
+
+fn collect_parquet_batches(
+    reader: parquet::arrow::arrow_reader::ParquetRecordBatchReader,
+) -> Vec<DfResult<RecordBatch>> {
     reader
         .map(|batch| {
             batch.map_err(|error| {
@@ -298,13 +342,33 @@ fn align_batches(
     batches: Vec<RecordBatch>,
     read_schema: Option<&super::schema_evolution::ReadSchema>,
     file_path: &str,
+    partition: &BTreeMap<String, String>,
+    spec_id: Option<i32>,
+    file_schema: Option<SchemaRef>,
 ) -> Result<Vec<RecordBatch>> {
     let Some(read_schema) = read_schema else {
         return Ok(batches);
     };
+    // 0 行文件可能不产出任何批次：用文件 schema 构造空批次做同样的对齐校验，
+    // 使缺失 required 列、部分 field id 等错误与非空文件一致。
+    if batches.is_empty()
+        && let Some(schema) = file_schema
+    {
+        let empty = RecordBatch::new_empty(schema);
+        super::schema_evolution::align_data_batch(
+            &empty,
+            read_schema,
+            file_path,
+            partition,
+            spec_id,
+        )?;
+        return Ok(batches);
+    }
     batches
         .iter()
-        .map(|b| super::schema_evolution::align_data_batch(b, read_schema, file_path))
+        .map(|b| {
+            super::schema_evolution::align_data_batch(b, read_schema, file_path, partition, spec_id)
+        })
         .collect()
 }
 
@@ -358,22 +422,23 @@ async fn build_delete_index(
             }) => {
                 let path =
                     sandbox.resolve_existing(&delete.file_path, table_root, "delete file")?;
-                batches_or_err(read_parquet_file(&path))?
+                batches_or_err(read_parquet_file(&path).1)?
             }
             Some(ScanBackend::Object { reader, table_root }) => {
                 let bytes = reader
                     .read_bytes(&delete.file_path, table_root, "delete file")
                     .await?;
-                batches_or_err(read_parquet_bytes(bytes, &delete.file_path))?
+                batches_or_err(read_parquet_bytes(bytes, &delete.file_path).1)?
             }
             None => {
                 let path = strip_file_uri(&delete.file_path);
-                batches_or_err(read_parquet_file(&path))?
+                batches_or_err(read_parquet_file(&path).1)?
             }
         };
         match delete.content {
             DataFileContent::PositionDeletes => {
-                ingest_position_delete_batches(&mut index, &batches, delete, data_files)?;
+                let label = read_schema.map(|r| r.table_label.as_str()).unwrap_or("");
+                ingest_position_delete_batches(&mut index, &batches, delete, data_files, label)?;
             }
             DataFileContent::EqualityDeletes => {
                 let metadata = metadata.ok_or_else(|| {
@@ -461,10 +526,18 @@ impl TableProvider for IcebergTableProvider {
                     let path = sandbox
                         .resolve_existing(&file.file_path, table_root, "data file")
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                    let raw = batches_or_err(read_parquet_file(&path))
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let raw = align_batches(raw, self.read_schema.as_ref(), &file.file_path)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let (file_schema, raw) = read_parquet_file(&path);
+                    let raw =
+                        batches_or_err(raw).map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let raw = align_batches(
+                        raw,
+                        self.read_schema.as_ref(),
+                        &file.file_path,
+                        &file.partition,
+                        self.spec_id_of(file),
+                        file_schema,
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let filtered = apply_index_to_data_batches(raw, file, &index)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     partitions.push(Arc::new(BatchPartition {
@@ -479,10 +552,18 @@ impl TableProvider for IcebergTableProvider {
                         .read_bytes(&file.file_path, table_root, "data file")
                         .await
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                    let raw = batches_or_err(read_parquet_bytes(bytes, &file.file_path))
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let raw = align_batches(raw, self.read_schema.as_ref(), &file.file_path)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let (file_schema, raw) = read_parquet_bytes(bytes, &file.file_path);
+                    let raw =
+                        batches_or_err(raw).map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let raw = align_batches(
+                        raw,
+                        self.read_schema.as_ref(),
+                        &file.file_path,
+                        &file.partition,
+                        self.spec_id_of(file),
+                        file_schema,
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let filtered = apply_index_to_data_batches(raw, file, &index)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     partitions.push(Arc::new(BatchPartition {
@@ -494,10 +575,18 @@ impl TableProvider for IcebergTableProvider {
             None => {
                 for file in &data_files {
                     let path = strip_file_uri(&file.file_path);
-                    let raw = batches_or_err(read_parquet_file(&path))
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let raw = align_batches(raw, self.read_schema.as_ref(), &file.file_path)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let (file_schema, raw) = read_parquet_file(&path);
+                    let raw =
+                        batches_or_err(raw).map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let raw = align_batches(
+                        raw,
+                        self.read_schema.as_ref(),
+                        &file.file_path,
+                        &file.partition,
+                        self.spec_id_of(file),
+                        file_schema,
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let filtered = apply_index_to_data_batches(raw, file, &index)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     partitions.push(Arc::new(BatchPartition {

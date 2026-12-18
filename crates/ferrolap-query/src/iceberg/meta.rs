@@ -33,6 +33,9 @@ pub struct IcebergTableMetadata {
     pub snapshot_log: Vec<IcebergSnapshotLogEntry>,
     /// Optional named refs (branch / tag) keyed by ref name.
     pub refs: BTreeMap<String, IcebergRef>,
+    /// 表属性 `schema.name-mapping.default` 的原始值（M9-4A）。只在读取不带
+    /// field id 的文件时解析与校验；全部列带 field id 的文件完全忽略它。
+    pub name_mapping_raw: Option<Value>,
 }
 
 /// Iceberg schema.
@@ -390,6 +393,12 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
         }
     }
 
+    let name_mapping_raw = file
+        .get("properties")
+        .and_then(Value::as_object)
+        .and_then(|props| props.get("schema.name-mapping.default"))
+        .cloned();
+
     let mut refs = BTreeMap::new();
     if let Some(Value::Object(map)) = file.get("refs") {
         for (name, value) in map {
@@ -418,7 +427,90 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
         snapshots,
         snapshot_log,
         refs,
+        name_mapping_raw,
     })
+}
+
+/// 解析表属性 `schema.name-mapping.default`（Iceberg 名称映射 JSON 列表）。
+///
+/// 返回顶层名称 → field id。没有 `field-id` 的映射项（文件中存在但 schema 中不存在的列）
+/// 不产生映射；嵌套 `fields` 只做格式校验，M9 不支持嵌套类型。
+/// 解析并校验名称映射原始值，返回顶层名称 → field id。格式非法或同一名称映射到
+/// 多个 field id 时返回 `InvalidArgument`。
+pub fn parse_name_mapping(raw: &Value) -> Result<BTreeMap<String, i32>> {
+    let raw = raw.as_str().ok_or_else(|| {
+        Error::invalid_argument(
+            "Iceberg table property schema.name-mapping.default must be a JSON string",
+        )
+    })?;
+    let list: Value = serde_json::from_str(raw).map_err(|e| {
+        Error::invalid_argument(format!(
+            "invalid Iceberg table property schema.name-mapping.default: {e}"
+        ))
+    })?;
+    let list = list.as_array().ok_or_else(|| {
+        Error::invalid_argument(
+            "Iceberg table property schema.name-mapping.default must be a JSON list",
+        )
+    })?;
+    let mut map = BTreeMap::new();
+    parse_mapped_fields(list, Some(&mut map))?;
+    Ok(map)
+}
+
+fn parse_mapped_fields(list: &[Value], mut top: Option<&mut BTreeMap<String, i32>>) -> Result<()> {
+    let mut seen_ids: Vec<i32> = Vec::new();
+    let mut level_names: Vec<&str> = Vec::new();
+    let bad = |why: &str| {
+        Error::invalid_argument(format!(
+            "invalid Iceberg table property schema.name-mapping.default: {why}"
+        ))
+    };
+    for entry in list {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| bad("each field mapping must be an object"))?;
+        let names = obj
+            .get("names")
+            .and_then(Value::as_array)
+            .ok_or_else(|| bad("field mapping names must be a list"))?;
+        let field_id = match obj.get("field-id") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(to_i32(
+                v.as_i64()
+                    .ok_or_else(|| bad("field mapping field-id must be an integer"))?,
+                "field-id",
+            )?),
+        };
+        if let Some(id) = field_id {
+            // 同一层级同一 id 出现在多个映射项中判为非法。
+            if seen_ids.contains(&id) {
+                return Err(bad("a field id appears in multiple field mappings"));
+            }
+            seen_ids.push(id);
+        }
+        for name in names {
+            let name = name
+                .as_str()
+                .ok_or_else(|| bad("field mapping names must be strings"))?;
+            // 同一层级名称必须唯一：同一名称出现多次（含省略 field-id 的映射项）即非法。
+            if level_names.contains(&name) {
+                return Err(bad("a name appears in multiple field mappings"));
+            }
+            level_names.push(name);
+            if let (Some(id), Some(map)) = (field_id, top.as_deref_mut()) {
+                map.insert(name.to_owned(), id);
+            }
+            // 省略 field-id 的映射项：其名称不映射到任何 id，匹配到的文件列丢弃。
+        }
+        if let Some(children) = obj.get("fields") {
+            let children = children
+                .as_array()
+                .ok_or_else(|| bad("field mapping fields must be a list"))?;
+            parse_mapped_fields(children, None)?;
+        }
+    }
+    Ok(())
 }
 
 impl IcebergTableMetadata {
@@ -653,6 +745,7 @@ mod tests {
     #[test]
     fn current_schema_missing_returns_error_instead_of_panicking() {
         let meta = IcebergTableMetadata {
+            name_mapping_raw: None,
             format_version: 2,
             table_uuid: None,
             location: "file:///tmp/t".to_owned(),

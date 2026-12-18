@@ -1,15 +1,17 @@
 //! M9-4A：按 Iceberg field id 把数据文件 / 删除文件的批次对齐到当前 schema。
 //!
 //! 规则（docs/design/m9-iceberg-slice-4.md §2.1）：
-//! - 文件列带 `PARQUET:field_id` 时按 field id 映射；文件不带 field id 时退回按列名
-//!   匹配，且仅当当前 schema 的每一列都能按名找到时生效，否则返回 `Unsupported`。
-//! - 文件中缺失的列：有 `initial-default` 用默认值，否则补 `NULL`；`required` 且无
-//!   默认值时报错。
+//! - 文件所有列带 PARQUET:field_id 时按 field id 映射；文件不带 field id 时，有
+//!   schema.name-mapping.default 则按映射解析，否则返回 Unsupported；部分列带
+//!   id 返回 Unsupported；field id 元数据无法解析为整数返回 InvalidArgument。
+//! - 文件中缺失的列：先取文件自身 partition spec 的 identity 分区值，再取
+//!   initial-default，否则补 NULL；required 且无默认值、也不是该 spec 的
+//!   identity 分区源列时报错。
 //! - 文件中存在、当前 schema 已不含的列丢弃；输出列顺序与当前 schema 一致。
 //! - 类型提升只接受 `int`→`long`、`float`→`double`、`decimal(P,S)`→`decimal(P',S)`
 //!   （`P' > P`）；其他不一致返回 `Unsupported`。
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, new_null_array};
@@ -32,30 +34,57 @@ pub struct ReadSchema {
     pub arrow: SchemaRef,
     /// 与 `arrow` 列一一对应的当前 schema 字段。
     pub fields: Vec<IcebergField>,
-    /// 历史 schema 中出现过的 field id → 名称（equality delete 文件不带 field id
-    /// 且键列被改名时，按历史名称定位）。
-    pub historical_names: HashMap<i32, Vec<String>>,
+    /// `schema.name-mapping.default` 原始值；仅在文件不带 field id 时解析。
+    pub name_mapping_raw: Option<Value>,
+    /// partition spec id → 该 spec 中 identity transform 的 (source id, 分区字段名)。
+    pub identity_partitions: BTreeMap<i32, Vec<(i32, String)>>,
 }
 
 impl ReadSchema {
     pub fn from_metadata(metadata: &IcebergTableMetadata) -> Result<Self> {
         let current = metadata.current_schema()?;
-        let mut historical_names: HashMap<i32, Vec<String>> = HashMap::new();
-        for schema in metadata.schemas.values() {
-            for field in &schema.fields {
-                let names = historical_names.entry(field.id).or_default();
-                if !names.contains(&field.name) {
-                    names.push(field.name.clone());
-                }
-            }
-        }
         Ok(Self {
             table_label: metadata.location.clone(),
             arrow: metadata.arrow_schema()?,
             fields: current.fields.clone(),
-            historical_names,
+            name_mapping_raw: metadata.name_mapping_raw.clone(),
+            identity_partitions: metadata
+                .partition_specs
+                .iter()
+                .map(|(spec_id, spec)| {
+                    (
+                        *spec_id,
+                        spec.fields
+                            .iter()
+                            .filter(|f| f.transform == "identity")
+                            .map(|f| (f.source_id, f.name.clone()))
+                            .collect(),
+                    )
+                })
+                .collect(),
         })
     }
+}
+
+/// 文件列的 `PARQUET:field_id` 元数据存在但无法解析为整数时，文件非法：
+/// 返回 `InvalidArgument`（含表名、文件路径与列名），不把该列当作缺失列补 NULL。
+fn check_field_id_metadata(
+    schema: &Schema,
+    table_label: &str,
+    file_kind: &str,
+    file_path: &str,
+) -> Result<()> {
+    for f in schema.fields() {
+        if let Some(raw) = f.metadata().get(PARQUET_FIELD_ID_META_KEY)
+            && raw.trim().parse::<i32>().is_err()
+        {
+            return Err(Error::invalid_argument(format!(
+                "Iceberg table '{table_label}': {file_kind} '{file_path}' column '{}' has invalid PARQUET:field_id metadata {raw:?}; expected an integer field id",
+                f.name()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn field_id_of(field: &Field) -> Option<i32> {
@@ -65,58 +94,150 @@ fn field_id_of(field: &Field) -> Option<i32> {
         .and_then(|v| v.trim().parse::<i32>().ok())
 }
 
-/// 文件是否带 field id：任一顶层列带 `PARQUET:field_id` 即视为带。
-fn file_has_field_ids(schema: &Schema) -> bool {
-    schema.fields().iter().any(|f| field_id_of(f).is_some())
+/// 文件 field id 完整性。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldIdPresence {
+    /// 所有顶层列都带 field id（空 schema 也归入此类）。
+    All,
+    /// 所有顶层列都不带 field id。
+    None,
+}
+
+/// 判定文件 field id 是否完整。部分列带 id 时整份文件返回 `Unsupported`
+/// （架构裁定 §6.5），错误信息含表名、文件路径与不带 id 的列名。
+fn field_id_presence(
+    schema: &Schema,
+    table_label: &str,
+    file_kind: &str,
+    file_path: &str,
+) -> Result<FieldIdPresence> {
+    check_field_id_metadata(schema, table_label, file_kind, file_path)?;
+    let with_id = schema
+        .fields()
+        .iter()
+        .filter(|f| field_id_of(f).is_some())
+        .count();
+    if with_id == 0 {
+        return Ok(FieldIdPresence::None);
+    }
+    if with_id == schema.fields().len() {
+        return Ok(FieldIdPresence::All);
+    }
+    let missing: Vec<&str> = schema
+        .fields()
+        .iter()
+        .filter(|f| field_id_of(f).is_none())
+        .map(|f| f.name().as_str())
+        .collect();
+    Err(unsupported(format!(
+        "Iceberg table '{table_label}': {file_kind} '{file_path}' has field ids on only some columns; columns without field id: {missing:?}"
+    )))
+}
+
+/// 校验 delete 文件的 field id 完整性（部分列带 id → `Unsupported`）。
+pub fn check_delete_file_field_ids(
+    schema: &Schema,
+    table_label: &str,
+    file_path: &str,
+) -> Result<()> {
+    field_id_presence(schema, table_label, "delete file", file_path).map(|_| ())
 }
 
 fn unsupported(msg: String) -> Error {
     Error::unsupported(msg)
 }
 
+/// 文件列的 field id 解析方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdSource {
+    /// 文件列自带 `PARQUET:field_id`。
+    Embedded,
+    /// 不带 field id，经 `schema.name-mapping.default` 解析。
+    NameMapping,
+}
+
+fn no_name_mapping(read: &ReadSchema, file_kind: &str, file_path: &str) -> Error {
+    unsupported(format!(
+        "Iceberg table '{}': {file_kind} '{file_path}' has no field ids and the table has no schema.name-mapping.default; configure the name mapping (schema.name-mapping.default) to read files without field ids",
+        read.table_label
+    ))
+}
+
+/// 文件不带 field id 时解析名称映射；未配置时返回 `Unsupported`，格式非法返回 `InvalidArgument`。
+fn idless_mapping(
+    read: &ReadSchema,
+    file_kind: &str,
+    file_path: &str,
+) -> Result<BTreeMap<String, i32>> {
+    match &read.name_mapping_raw {
+        Some(raw) => super::meta::parse_name_mapping(raw),
+        None => Err(no_name_mapping(read, file_kind, file_path)),
+    }
+}
+
+/// 为文件的每个顶层列解析 field id（`None` 表示该列不对应任何 id，读取时丢弃）。
+fn file_column_ids(
+    read: &ReadSchema,
+    file_schema: &Schema,
+    file_kind: &str,
+    file_path: &str,
+) -> Result<(IdSource, Vec<Option<i32>>)> {
+    check_field_id_metadata(file_schema, &read.table_label, file_kind, file_path)?;
+    let presence = field_id_presence(file_schema, &read.table_label, file_kind, file_path)?;
+    if presence == FieldIdPresence::All {
+        return Ok((
+            IdSource::Embedded,
+            file_schema
+                .fields()
+                .iter()
+                .map(|f| field_id_of(f))
+                .collect(),
+        ));
+    }
+    let mapping = idless_mapping(read, file_kind, file_path).map_err(|e| {
+        // 映射非法：错误信息补充表名。
+        if e.kind() == &ferrolap_common::ErrorKind::InvalidArgument {
+            Error::invalid_argument(format!("Iceberg table '{}': {e}", read.table_label))
+        } else {
+            e
+        }
+    })?;
+    let ids = file_schema
+        .fields()
+        .iter()
+        .map(|f| mapping.get(f.name()).copied())
+        .collect();
+    Ok((IdSource::NameMapping, ids))
+}
+
 /// 为当前 schema 的每一列找到文件中的列下标（`None` 表示文件缺失该列）。
-///
 fn resolve_columns(
     read: &ReadSchema,
     file_schema: &Schema,
     file_path: &str,
-) -> Result<Vec<Option<usize>>> {
-    let by_id = file_has_field_ids(file_schema);
+) -> Result<(IdSource, Vec<Option<usize>>)> {
+    check_field_id_metadata(file_schema, &read.table_label, "data file", file_path)?;
+    let (source, ids) = file_column_ids(read, file_schema, "data file", file_path)?;
     let mut out = Vec::with_capacity(read.arrow.fields().len());
-    let mut unmatched = Vec::new();
     for (target_idx, target) in read.arrow.fields().iter().enumerate() {
-        let found = if by_id {
-            let target_id = read.fields.get(target_idx).map(|f| f.id);
-            let mut hit = None;
-            for (i, f) in file_schema.fields().iter().enumerate() {
-                if target_id.is_some() && field_id_of(f) == target_id {
-                    if hit.is_some() {
-                        return Err(unsupported(format!(
-                            "Iceberg table '{}': data file '{file_path}' has duplicate field id {:?} for column '{}'",
-                            read.table_label,
-                            target_id,
-                            target.name()
-                        )));
-                    }
-                    hit = Some(i);
+        let target_id = read.fields.get(target_idx).map(|f| f.id);
+        let mut hit = None;
+        for (i, id) in ids.iter().enumerate() {
+            if target_id.is_some() && *id == target_id {
+                if hit.is_some() {
+                    return Err(unsupported(format!(
+                        "Iceberg table '{}': data file '{file_path}' has duplicate field id {:?} for column '{}'",
+                        read.table_label,
+                        target_id,
+                        target.name()
+                    )));
                 }
+                hit = Some(i);
             }
-            hit
-        } else {
-            file_schema.index_of(target.name()).ok()
-        };
-        if found.is_none() && !by_id {
-            unmatched.push(target.name().clone());
         }
-        out.push(found);
+        out.push(hit);
     }
-    if !by_id && !unmatched.is_empty() {
-        return Err(unsupported(format!(
-            "Iceberg table '{}': data file '{file_path}' has no field ids and columns {:?} of the current schema cannot be matched by name; cannot distinguish renamed from added columns",
-            read.table_label, unmatched
-        )));
-    }
-    Ok(out)
+    Ok((source, out))
 }
 
 fn is_allowed_promotion(from: &DataType, to: &DataType) -> bool {
@@ -225,6 +346,7 @@ fn default_scalar(
             let text = value
                 .as_str()
                 .ok_or_else(|| bad("must be a decimal string".into()))?;
+            check_decimal_scale(text, *s).map_err(bad)?;
             let parsed = ScalarValue::Utf8(Some(text.to_owned()))
                 .cast_to(dt)
                 .map_err(|e| bad(format!("is not a valid decimal: {e}")))?;
@@ -257,6 +379,26 @@ fn default_scalar(
     Ok(scalar)
 }
 
+/// decimal 文本的小数位不得超过列的 scale；超出时字符串转换会静默舍入，这里直接报错。
+fn check_decimal_scale(text: &str, scale: i8) -> std::result::Result<(), String> {
+    let t = text.trim();
+    let (mantissa, exp) = match t.find(['e', 'E']) {
+        Some(i) => (&t[..i], t[i + 1..].parse::<i32>().unwrap_or(0)),
+        None => (t, 0),
+    };
+    let frac_len = mantissa
+        .split_once('.')
+        .map(|(_, frac)| frac.trim_end_matches('0').len())
+        .unwrap_or(0) as i32;
+    // 有效小数位 = 小数部分长度 - 指数。
+    if frac_len - exp > i32::from(scale) {
+        return Err(format!(
+            "{text:?} has more fractional digits than the column scale {scale}; rounding is not allowed"
+        ));
+    }
+    Ok(())
+}
+
 fn json_f64(value: &Value) -> Option<f64> {
     if let Some(v) = value.as_f64() {
         return Some(v);
@@ -279,27 +421,63 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// 缺失列的 identity 分区值：该列是某个 identity 分区字段的源列，且文件分区元组中
+/// 记录了该分区字段的值。
+fn identity_partition_value<'a>(
+    read: &ReadSchema,
+    target_idx: usize,
+    partition: &'a BTreeMap<String, String>,
+    spec_id: Option<i32>,
+) -> Option<&'a str> {
+    let id = read.fields.get(target_idx)?.id;
+    // 只使用文件自身 partition spec 中的 identity 分区字段。
+    read.identity_partitions
+        .get(&spec_id?)?
+        .iter()
+        .filter(|(source, _)| *source == id)
+        .find_map(|(_, name)| partition.get(name).map(String::as_str))
+}
+
 fn missing_column(
     rows: usize,
     target_idx: usize,
     read: &ReadSchema,
     file_path: &str,
+    partition: &BTreeMap<String, String>,
+    spec_id: Option<i32>,
 ) -> Result<ArrayRef> {
     let target = read.arrow.field(target_idx);
     let field = read.fields.get(target_idx);
-    if let Some(default) = field.and_then(|f| f.initial_default.as_ref()) {
-        let scalar = default_scalar(default, target, read, file_path)?;
+    let scalar = if let Some(raw) = identity_partition_value(read, target_idx, partition, spec_id) {
+        Some(text_scalar(
+            raw,
+            target,
+            read,
+            file_path,
+            "identity partition value",
+        )?)
+    } else if let Some(default) = field.and_then(|f| f.initial_default.as_ref()) {
+        Some(default_scalar(default, target, read, file_path)?)
+    } else {
+        None
+    };
+    if let Some(scalar) = scalar {
         return scalar.to_array_of_size(rows).map_err(|e| {
             Error::invalid_argument(format!(
-                "Iceberg table '{}': data file '{file_path}': cannot materialize initial-default of column '{}': {e}",
+                "Iceberg table '{}': data file '{file_path}': cannot materialize fill value of column '{}': {e}",
                 read.table_label,
                 target.name()
             ))
         });
     }
-    if field.is_some_and(|f| f.required) {
+    let is_identity_source = read.fields.get(target_idx).is_some_and(|f| {
+        spec_id
+            .and_then(|s| read.identity_partitions.get(&s))
+            .is_some_and(|v| v.iter().any(|(source, _)| *source == f.id))
+    });
+    if field.is_some_and(|f| f.required) && !is_identity_source {
         return Err(Error::invalid_argument(format!(
-            "Iceberg table '{}': data file '{file_path}' is missing required column '{}' (field id {}) which has no initial-default",
+            "Iceberg table '{}': data file '{file_path}' is missing required column '{}' (field id {}) which has no initial-default and no identity partition value; table metadata and data file are inconsistent",
             read.table_label,
             target.name(),
             field.map(|f| f.id).unwrap_or_default()
@@ -308,21 +486,94 @@ fn missing_column(
     Ok(new_null_array(target.data_type(), rows))
 }
 
+/// 把分区元组中的文本值转换为目标列类型的标量。
+fn text_scalar(
+    raw: &str,
+    target: &Field,
+    read: &ReadSchema,
+    file_path: &str,
+    what: &str,
+) -> Result<ScalarValue> {
+    let bad = |why: String| {
+        Error::invalid_argument(format!(
+            "Iceberg table '{}': data file '{file_path}': {what} of column '{}' {why}",
+            read.table_label,
+            target.name()
+        ))
+    };
+    let scalar = match target.data_type() {
+        DataType::Boolean => ScalarValue::Boolean(Some(
+            raw.parse::<bool>()
+                .map_err(|_| bad("must be a boolean".into()))?,
+        )),
+        DataType::Int32 => ScalarValue::Int32(Some(
+            raw.parse::<i32>()
+                .map_err(|_| bad("must be an int".into()))?,
+        )),
+        DataType::Int64 => ScalarValue::Int64(Some(
+            raw.parse::<i64>()
+                .map_err(|_| bad("must be a long".into()))?,
+        )),
+        DataType::Float32 => ScalarValue::Float32(Some(
+            raw.parse::<f32>()
+                .map_err(|_| bad("must be a float".into()))?,
+        )),
+        DataType::Float64 => ScalarValue::Float64(Some(
+            raw.parse::<f64>()
+                .map_err(|_| bad("must be a double".into()))?,
+        )),
+        DataType::Utf8 => ScalarValue::Utf8(Some(raw.to_owned())),
+        DataType::Binary => ScalarValue::Binary(Some(
+            decode_hex(raw).ok_or_else(|| bad("must be hex".into()))?,
+        )),
+        dt @ (DataType::Decimal128(_, _)
+        | DataType::Date32
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)) => {
+            let text = raw.strip_suffix("+00:00").unwrap_or(raw).to_owned();
+            let parsed = ScalarValue::Utf8(Some(text))
+                .cast_to(dt)
+                .map_err(|e| bad(format!("cannot be parsed: {e}")))?;
+            if parsed.is_null() {
+                return Err(bad("cannot be parsed".into()));
+            }
+            parsed
+        }
+        other => {
+            return Err(unsupported(format!(
+                "Iceberg table '{}': {what} for column '{}' of type {other:?} is unsupported",
+                read.table_label,
+                target.name()
+            )));
+        }
+    };
+    Ok(scalar)
+}
+
 /// 把一个数据文件批次对齐到当前 schema。
 pub fn align_data_batch(
     batch: &RecordBatch,
     read: &ReadSchema,
     file_path: &str,
+    partition: &BTreeMap<String, String>,
+    spec_id: Option<i32>,
 ) -> Result<RecordBatch> {
     let file_schema = batch.schema();
-    let mapping = resolve_columns(read, &file_schema, file_path)?;
+    let (source, mapping) = resolve_columns(read, &file_schema, file_path)?;
     let rows = batch.num_rows();
     let mut columns = Vec::with_capacity(mapping.len());
     for (target_idx, src) in mapping.iter().enumerate() {
         let target = read.arrow.field(target_idx);
+        // 不带 field id 的文件：identity 分区值优先于文件中的同 id 列。
+        let partition_override = source == IdSource::NameMapping
+            && identity_partition_value(read, target_idx, partition, spec_id).is_some();
         match src {
-            Some(i) => columns.push(cast_column(batch.column(*i), target, read, file_path)?),
-            None => columns.push(missing_column(rows, target_idx, read, file_path)?),
+            Some(i) if !partition_override => {
+                columns.push(cast_column(batch.column(*i), target, read, file_path)?)
+            }
+            _ => columns.push(missing_column(
+                rows, target_idx, read, file_path, partition, spec_id,
+            )?),
         }
     }
     RecordBatch::try_new(Arc::clone(&read.arrow), columns).map_err(|e| {
@@ -333,28 +584,24 @@ pub fn align_data_batch(
     })
 }
 
-/// 在 equality delete 文件批次中定位某个 equality 键列。
-///
-/// 优先按 field id；文件不带 field id 时按当前名称，再按该 id 在历史 schema 中的名称。
+/// 在 equality delete 文件批次中定位某个 equality 键列，规则与数据文件一致：
+/// 全部列带 field id 时按 id；不带 id 时按 `schema.name-mapping.default` 解析；
+/// 不带 id 且无映射、或部分列带 id 时返回 `Unsupported`。
 pub fn equality_delete_column_index(
     file_schema: &Schema,
     field_id: i32,
-    current_name: &str,
     read: Option<&ReadSchema>,
-) -> Option<usize> {
-    if file_has_field_ids(file_schema) {
-        return file_schema
+    file_path: &str,
+) -> Result<Option<usize>> {
+    let Some(read) = read else {
+        // 无元数据的 provider 不支持 equality delete（调用方已拒绝）。
+        return Ok(file_schema
             .fields()
             .iter()
-            .position(|f| field_id_of(f) == Some(field_id));
-    }
-    if let Ok(i) = file_schema.index_of(current_name) {
-        return Some(i);
-    }
-    let read = read?;
-    read.historical_names
-        .get(&field_id)
-        .and_then(|names| names.iter().find_map(|n| file_schema.index_of(n).ok()))
+            .position(|f| field_id_of(f) == Some(field_id)));
+    };
+    let (_, ids) = file_column_ids(read, file_schema, "equality delete file", file_path)?;
+    Ok(ids.iter().position(|id| *id == Some(field_id)))
 }
 
 /// 在 position delete 文件批次中定位保留列：先按保留 field id，再按名称。

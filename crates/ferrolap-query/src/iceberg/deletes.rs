@@ -152,6 +152,7 @@ pub fn ingest_position_delete_batches(
     batches: &[RecordBatch],
     delete_file: &DataFileEntry,
     data_files: &[DataFileEntry],
+    table_label: &str,
 ) -> Result<()> {
     // Only keep positions for data files this delete applies to.
     let applicable: HashSet<String> = data_files
@@ -164,6 +165,12 @@ pub fn ingest_position_delete_batches(
     }
 
     for batch in batches {
+        // 架构裁定：部分列带 field id 的 delete 文件整份返回 Unsupported。
+        super::schema_evolution::check_delete_file_field_ids(
+            &batch.schema(),
+            table_label,
+            &delete_file.file_path,
+        )?;
         // M9-4A：保留列先按保留 field id（file_path=2147483546，pos=2147483545）定位，再按名称。
         let batch_schema = batch.schema();
         let path_idx = super::schema_evolution::position_delete_column_index(
@@ -236,16 +243,26 @@ pub fn ingest_equality_delete_batches(
     let mut num_rows = 0usize;
     for batch in batches {
         let batch_schema = batch.schema();
+        // 架构裁定：部分列带 field id 的 delete 文件整份返回 Unsupported。
+        let label = read_schema
+            .map(|r| r.table_label.as_str())
+            .unwrap_or(metadata.location.as_str());
+        super::schema_evolution::check_delete_file_field_ids(
+            &batch_schema,
+            label,
+            &delete_file.file_path,
+        )?;
         for (i, name) in column_names.iter().enumerate() {
             // M9-4A：equality delete 文件的键列按 field id 定位（改名后文件仍是旧列名）。
             let idx = super::schema_evolution::equality_delete_column_index(
                 &batch_schema,
                 key_ids[i],
-                name,
                 read_schema,
-            )
+                &delete_file.file_path,
+            )?
             .ok_or_else(|| {
-                Error::invalid_argument(format!(
+                // 解析后仍找不到 equality 键列：返回 Unsupported。
+                Error::unsupported(format!(
                     "equality delete file '{}' missing column '{name}' (field id {})",
                     delete_file.file_path, key_ids[i]
                 ))
