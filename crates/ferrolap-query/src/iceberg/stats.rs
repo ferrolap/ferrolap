@@ -361,21 +361,21 @@ fn parse_transform(raw: &str) -> ParsedTransform {
         "day" => ParsedTransform::Day,
         "hour" => ParsedTransform::Hour,
         other => {
-            if let Some(inner) = other.strip_prefix("bucket[") {
-                if let Some(n) = inner.strip_suffix(']') {
-                    return match n.parse::<u32>() {
-                        Ok(v) if v > 0 => ParsedTransform::Bucket(v),
-                        _ => ParsedTransform::Unsupported,
-                    };
-                }
+            if let Some(inner) = other.strip_prefix("bucket[")
+                && let Some(n) = inner.strip_suffix(']')
+            {
+                return match n.parse::<u32>() {
+                    Ok(v) if v > 0 => ParsedTransform::Bucket(v),
+                    _ => ParsedTransform::Unsupported,
+                };
             }
-            if let Some(inner) = other.strip_prefix("truncate[") {
-                if let Some(n) = inner.strip_suffix(']') {
-                    return match n.parse::<u32>() {
-                        Ok(v) if v > 0 => ParsedTransform::Truncate(v),
-                        _ => ParsedTransform::Unsupported,
-                    };
-                }
+            if let Some(inner) = other.strip_prefix("truncate[")
+                && let Some(n) = inner.strip_suffix(']')
+            {
+                return match n.parse::<u32>() {
+                    Ok(v) if v > 0 => ParsedTransform::Truncate(v),
+                    _ => ParsedTransform::Unsupported,
+                };
             }
             ParsedTransform::Unsupported
         }

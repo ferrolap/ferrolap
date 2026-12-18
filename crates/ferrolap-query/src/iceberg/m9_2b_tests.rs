@@ -1096,7 +1096,7 @@ fn m9_3c_truncate_and_bucket_eq_in_prune_with_full_baseline() {
     ]);
     let meta = metadata_json_source("truncate[3]", "region_trunc", 2, "");
     let filter = col("region").eq(lit("east"));
-    let (kept, metrics) = kept_custom(&meta, &manifests, &files, &[filter.clone()]);
+    let (kept, metrics) = kept_custom(&meta, &manifests, &files, std::slice::from_ref(&filter));
     assert!(
         metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
         "{metrics:?}"
@@ -1105,7 +1105,7 @@ fn m9_3c_truncate_and_bucket_eq_in_prune_with_full_baseline() {
 
     // Independent full-scan baseline: apply truncate predicate to all files' rows.
     // Files carry synthetic rows via id bounds; region values come from partition mapping.
-    let all_rows = vec![
+    let all_rows = [
         ("eas-a", "east", 1i64),
         ("eas-a", "east", 2),
         ("wes-a", "west", 10),
@@ -1126,7 +1126,7 @@ fn m9_3c_truncate_and_bucket_eq_in_prune_with_full_baseline() {
 
     // Unparseable truncate width keeps everything.
     let bad = metadata_json_source("truncate[abc]", "region_trunc", 2, "");
-    let (kept_bad, m_bad) = kept_custom(&bad, &manifests, &files, &[filter.clone()]);
+    let (kept_bad, m_bad) = kept_custom(&bad, &manifests, &files, std::slice::from_ref(&filter));
     assert_eq!(m_bad.manifests_pruned, 0);
     assert_eq!(m_bad.files_pruned, 0);
     assert_eq!(kept_bad.len(), 2);
@@ -1227,7 +1227,7 @@ fn m9_3c_year_month_day_hour_interval_prune_matches_baseline() {
     assert_eq!(kept, vec!["day0"]);
 
     // Baseline: rows tagged with their partition day.
-    let all_rows = vec![
+    let all_rows = [
         (d0, "day0", 1i64),
         (d0, "day0", 2),
         (d1, "day1", 10),
@@ -1341,7 +1341,7 @@ fn m9_3c_year_month_day_hour_interval_prune_matches_baseline() {
         ),
     ]);
     let meta = metadata_json_source("hour", "event_ts_hour", 6, "");
-    let us = 1i64 * 3_600 * 1_000_000 + 1; // inside hour 1
+    let us = 3_600 * 1_000_000 + 1; // inside hour 1
     let lit = datafusion::common::ScalarValue::TimestampMicrosecond(Some(us), None);
     let (kept, metrics) = kept_custom(
         &meta,
