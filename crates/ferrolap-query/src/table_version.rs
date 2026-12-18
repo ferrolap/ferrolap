@@ -56,6 +56,25 @@ fn fold_timestamp_ms(expr: &Expr) -> Result<i64> {
             ensure_timestamp_type(data_type)?;
             fold_timestamp_ms(expr)
         }
+        Expr::Nested(inner) => fold_timestamp_ms(inner),
+        Expr::BinaryOp { left, op, right } => {
+            // 字面量常量表达式：仅支持整数毫秒的加减。
+            use sqlparser::ast::BinaryOperator;
+            let l = fold_timestamp_ms(left)?;
+            let r = fold_timestamp_ms(right)?;
+            match op {
+                BinaryOperator::Plus => l.checked_add(r),
+                BinaryOperator::Minus => l.checked_sub(r),
+                _ => {
+                    return Err(Error::invalid_argument(
+                        "unsupported operator in timestamp version constant expression",
+                    ));
+                }
+            }
+            .ok_or_else(|| {
+                Error::invalid_argument("timestamp version constant expression overflows")
+            })
+        }
         Expr::UnaryOp { op, expr } => {
             // Allow unary +/- on numeric millisecond literals only.
             use sqlparser::ast::UnaryOperator;
@@ -151,22 +170,10 @@ fn parse_timestamp_literal_to_ms(raw: &str) -> Result<i64> {
     if s.is_empty() {
         return Err(Error::invalid_argument("empty timestamp literal"));
     }
-    // Integer-looking strings are treated as epoch milliseconds.
-    if s.chars().all(|c| c.is_ascii_digit() || c == '-')
-        && s.contains('-')
-        && !s.contains(':')
-        && s.len() > 10
-    {
-        // fall through to date parse below
-    } else if s
-        .chars()
-        .all(|c| c.is_ascii_digit() || (c == '-' && s.starts_with('-')))
-        && !s.contains('-')
-        || (s.starts_with('-') && s[1..].chars().all(|c| c.is_ascii_digit()))
-    {
-        if !s.contains('-') || (s.starts_with('-') && s[1..].chars().all(|c| c.is_ascii_digit())) {
-            return parse_i64(s);
-        }
+    // 纯整数（可带前导负号）按 Unix 纪元毫秒处理。
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        return parse_i64(s);
     }
 
     let (date, time) = if let Some(idx) = s.find('T') {

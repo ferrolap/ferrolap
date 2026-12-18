@@ -42,6 +42,13 @@ use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error
 
 pub(super) type Schemas = BTreeMap<(String, String), SchemaRef>;
 
+/// 绑定栈元素：(表名, 版本子句选出的快照选择器, 视图展开路径)。
+type PendingTable = (
+    ObjectName,
+    crate::iceberg::SnapshotSelector,
+    Vec<(String, String)>,
+);
+
 pub(super) async fn bind_tables(
     session: &SessionContext,
     database: Option<&str>,
@@ -57,11 +64,8 @@ pub(super) async fn bind_tables(
     let mut information_schema_tables = BTreeSet::new();
     let mut external_tables: BTreeMap<(String, String, String), Arc<dyn TableProvider>> =
         BTreeMap::new();
-    let mut stack: Vec<(
-        ObjectName,
-        crate::iceberg::SnapshotSelector,
-        Vec<(String, String)>,
-    )> = references
+    // (表名, 版本子句选出的快照选择器, 视图展开路径)
+    let mut stack: Vec<PendingTable> = references
         .into_iter()
         .map(|(name, selector)| (name, selector, Vec::new()))
         .collect();

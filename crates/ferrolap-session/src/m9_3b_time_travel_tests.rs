@@ -11,7 +11,6 @@ use ferrolap_query::iceberg::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestEntryWrite,
     ManifestFileEntry, write_manifest_avro, write_manifest_list_avro,
 };
-use ferrolap_query::iceberg::{global_cache, invalidate_catalog};
 use parquet::arrow::ArrowWriter;
 
 use crate::Engine;
@@ -257,6 +256,17 @@ async fn m9_3b_version_and_system_time_as_of() {
     .await;
     assert_eq!(by_str, vec![1]);
 
+    // 可常量折叠的时间戳表达式：字面量 cast、类型化字面量、括号与整数常量表达式。
+    for sql in [
+        "SELECT id FROM ice3b.ns.t FOR SYSTEM_TIME AS OF CAST('1970-01-01 00:00:01.500' AS TIMESTAMP) ORDER BY id",
+        "SELECT id FROM ice3b.ns.t FOR SYSTEM_TIME AS OF TIMESTAMP '1970-01-01 00:00:01.500' ORDER BY id",
+        "SELECT id FROM ice3b.ns.t TIMESTAMP AS OF (1500) ORDER BY id",
+        "SELECT id FROM ice3b.ns.t FOR SYSTEM_TIME AS OF 1000 + 500 ORDER BY id",
+        "SELECT id FROM ice3b.ns.t VERSION AS OF 10 ORDER BY id",
+    ] {
+        assert_eq!(column_i64(&session, sql, "id").await, vec![1], "{sql}");
+    }
+
     session
         .execute_sql("DROP EXTERNAL CATALOG ice3b")
         .await
@@ -275,52 +285,54 @@ async fn m9_3b_cache_does_not_mix_snapshots() {
 
     session
         .execute_sql(&format!(
-            "CREATE EXTERNAL CATALOG ice3c PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            "CREATE EXTERNAL CATALOG ice3bcache PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
             warehouse.display()
         ))
         .await
         .unwrap();
 
-    // Warm TableCacheKey with current, then AS OF must still see historical rows.
-    let current = column_i64(&session, "SELECT id FROM ice3c.ns.t ORDER BY id", "id").await;
+    // 先 current 填充 TableCacheKey 条目，再 AS OF：各自只反映所请求的快照。
+    let current = column_i64(&session, "SELECT id FROM ice3bcache.ns.t ORDER BY id", "id").await;
     assert_eq!(current, vec![1, 2]);
     let as_of = column_i64(
         &session,
-        "SELECT id FROM ice3c.ns.t VERSION AS OF 10 ORDER BY id",
+        "SELECT id FROM ice3bcache.ns.t VERSION AS OF 10 ORDER BY id",
         "id",
     )
     .await;
     assert_eq!(as_of, vec![1]);
+    let by_time = column_i64(
+        &session,
+        "SELECT id FROM ice3bcache.ns.t FOR SYSTEM_TIME AS OF 1500 ORDER BY id",
+        "id",
+    )
+    .await;
+    assert_eq!(by_time, vec![1]);
+    let current_again =
+        column_i64(&session, "SELECT id FROM ice3bcache.ns.t ORDER BY id", "id").await;
+    assert_eq!(current_again, vec![1, 2]);
 
-    // Reverse order in a fresh catalog name so cache key differs by catalog.
-    session
-        .execute_sql("DROP EXTERNAL CATALOG ice3c")
-        .await
-        .unwrap();
-    // DROP must clear iceberg metadata cache for this catalog.
-    invalidate_catalog("ice3c");
-    let _ = global_cache();
-
-    session
-        .execute_sql(&format!(
-            "CREATE EXTERNAL CATALOG ice3d PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
-            warehouse.display()
-        ))
-        .await
-        .unwrap();
-
+    // 反向顺序：同一 catalog 上先 AS OF，再 current，不经过 DROP。
     let as_of_first = column_i64(
         &session,
-        "SELECT id FROM ice3d.ns.t VERSION AS OF 10 ORDER BY id",
+        "SELECT id FROM ice3bcache.ns.t VERSION AS OF 10 ORDER BY id",
         "id",
     )
     .await;
     assert_eq!(as_of_first, vec![1]);
-    let current_after = column_i64(&session, "SELECT id FROM ice3d.ns.t ORDER BY id", "id").await;
+    let current_after =
+        column_i64(&session, "SELECT id FROM ice3bcache.ns.t ORDER BY id", "id").await;
     assert_eq!(current_after, vec![1, 2]);
+    let alias_after = column_i64(
+        &session,
+        "SELECT id FROM ice3bcache.ns.t TIMESTAMP AS OF 1500 ORDER BY id",
+        "id",
+    )
+    .await;
+    assert_eq!(alias_after, vec![1]);
 
     session
-        .execute_sql("DROP EXTERNAL CATALOG ice3d")
+        .execute_sql("DROP EXTERNAL CATALOG ice3bcache")
         .await
         .unwrap();
 }
@@ -400,7 +412,7 @@ async fn m9_3b_unsupported_and_error_paths() {
 }
 
 #[tokio::test]
-async fn m9_3b_function_form_unsupported_at_parse_or_bind() {
+async fn m9_3b_function_form_and_changes_unsupported() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
     let tmp = std::env::temp_dir().join(format!("m9-3b-fn-{}", std::process::id()));
@@ -415,21 +427,13 @@ async fn m9_3b_function_form_unsupported_at_parse_or_bind() {
         .await
         .unwrap();
 
-    // AT(TIMESTAMP => ...) function form → Unsupported (sqlparser TableVersion::Function).
-    match session
-        .execute_sql("SELECT id FROM ice3f.ns.t AT(TIMESTAMP => '1970-01-01')")
-        .await
-    {
-        Ok(_) => panic!("expected unsupported AT(...)"),
-        Err(err) => {
-            assert!(
-                matches!(
-                    err.kind(),
-                    ErrorKind::Unsupported | ErrorKind::Parse | ErrorKind::InvalidArgument
-                ),
-                "{err:?}"
-            );
-        }
+    for sql in [
+        "SELECT id FROM ice3f.ns.t AT(TIMESTAMP => '1970-01-01 00:00:01.500')",
+        "SELECT id FROM ice3f.ns.t BEFORE(STATEMENT => 's1')",
+        "SELECT id FROM ice3f.ns.t CHANGES(INFORMATION => DEFAULT) AT(TIMESTAMP => '1970-01-01')",
+    ] {
+        let msg = expect_err_kind(&session, sql, ErrorKind::Unsupported).await;
+        assert!(msg.to_lowercase().contains("unsupported"), "{sql}: {msg}");
     }
 
     session
