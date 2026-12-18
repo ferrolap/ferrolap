@@ -15,7 +15,7 @@ last_updated: 2026-12-18
 > **状态**：草案，待评审
 > **日期**：2026-12-18
 > **负责人**：架构师（整理：Wayne Zhang <zhangweiwhim@gmail.com>）
-> **基线**：`origin/main` 提交 `ec3669ae6bb0182d56b97eb364fcdb8c96372572`（已合入 #212 M9-3C、#213 M9-3A、#214 M9-3B）
+> **基线**：`origin/main` 提交 `ec3669ae6bb0182d56b97eb364fcdb8c96372572`（已合入 #212 M9-3C、#213 M9-3A、#214 M9-3B）；M9-4A 裁定修订基于 `7e62cf152d5dd71851121e2bd9f56ddad3c1e5e2`（另已合入 #215 本文初版、#216 S1-E6）
 > **范围**：在第三切片落地后核对真实缺口，定义第四切片中可独立开发、独立评审、独立合入的子切片；对前三切片遗留 / 排除项给出是否纳入本批的裁定与依据。全部**立即开工**子切片零新外部依赖，不改动 `.github/`、`Cargo.toml`、`Cargo.lock`、`deny.toml`。
 > **硬约束**：严格排除 Issue #110（多表 / 目录 2PC）；不新增配置键；外部目录与外部表继续只读。
 
@@ -73,14 +73,19 @@ last_updated: 2026-12-18
 
 - **主责模块**：`crates/ferrolap-query/src/iceberg/{provider,meta,deletes}.rs`，必要时 `iceberg/mod.rs`；新增测试模块。
 - **范围**：
-  1. **按 id 对齐**：读取每个数据文件的 Parquet Arrow schema，优先按 `PARQUET:field_id` 把文件列映射到读取所用 schema 的列；文件列没有 field id 时退回按列名匹配。按名回退只在当前 schema 的每一列都能在文件中按名找到时生效（文件多出的列丢弃）；文件没有 field id 且有任一当前列按名匹配不上时，无法区分改名与新增列，返回明确 `Unsupported`，错误信息包含表名、数据文件路径与匹配不上的列名，不猜测补 `NULL`，不返回 `Internal`，不 panic。**部分列带 field id（架构裁定）**：一个数据文件中只要有列带 `PARQUET:field_id`、又有列不带，即视为文件 schema 不完整，整份文件返回明确 `Unsupported`（错误信息含表名、文件路径与不带 id 的列名）；不按 id 对齐后把不带 id 的列当缺失补值，也不按列混合 id 与名字匹配。
+  1. **按 id 对齐**：读取每个数据文件的 Parquet Arrow schema，按 `PARQUET:field_id` 把文件列映射到读取所用 schema 的列。**不带 field id 的文件（架构裁定，与 Iceberg 规范 Column Projection 一致）**：
+     - 表属性 `schema.name-mapping.default` 存在时，解析该 name mapping（JSON，用现有 `serde_json`），按其中为每个 field id 列出的名称（可含历史名称与别名）把文件列解析为 field id，之后完全按 id 对齐；文件中不在映射里的列丢弃，映射命中但当前 schema 已不含的 id 按删除列处理。name mapping 格式非法时返回明确 `InvalidArgument`。
+     - 没有 name mapping 时采用保守规则：仅当 metadata 中保留的全部 schema 里，每个 field id 的名称从未变化、且没有任何名称先后对应过不同 field id（即从未改名、从未复用名称）时，才允许按当前名匹配；否则整份文件返回明确 `Unsupported`，错误信息包含表名、文件路径，并提示配置 `schema.name-mapping.default`。不得在发生过改名的表上按当前名匹配，以免列名复用时悄悄错位（例：id 2 由 `b` 改名为 `c`，之后 id 1 由 `a` 改名为 `b`，旧文件中的 `b` 实为 id 2 的数据）。
+     - 解析出 field id 后，文件中缺失的 id 依次按 identity 分区值（来自 manifest 中该文件的分区元组）、`initial-default`、`NULL` 补值，见第 4 条。
+     - 不返回 `Internal`，不 panic。
+     **部分列带 field id（架构裁定）**：一个文件中只要有列带 `PARQUET:field_id`、又有列不带，整份文件返回明确 `Unsupported`（错误信息含表名、文件路径与不带 id 的列名）；不把不带 id 的列当缺失补值，也不混合 id 与名字匹配。依据：Iceberg 规范附录 A（Parquet 映射）要求写入的每一列都带 field id，部分带 id 的文件不符合格式，读路径不猜测。
   2. **读取所用 schema（架构裁定）**：当前快照查询与 `AS OF` 查询一律以**当前 schema**为输出 schema，按 field id 对齐；不切换到快照自身的 `schema_id`，保证同一张表无论是否带版本子句，输出列集合一致。
   3. **列改名**：输出列名取当前 schema 名称。
-  4. **新增列**：文件中不存在的列按下列规则补值：该列有 `initial-default` 时使用默认值；否则补 `NULL`。`meta.rs` 需解析 `initial-default`。**补值只用 `initial-default`（架构裁定）**：`write-default` 只供写入方在未提供该列值时写入文件，读路径不使用；按格式规则，加列之后写入的文件不得省略已知列，因此读取时遇到缺列一律按“加列之前写入”处理，使用 `initial-default`。读路径不尝试判断文件写入时间与加列时间的先后。若文件缺失的列在当前 schema 中为 `required` 且无默认值，返回明确错误（元数据与文件不一致），不静默补 `NULL`。
+  4. **新增列**：文件中不存在的列按下列规则补值：该列有 `initial-default` 时使用默认值；否则补 `NULL`。`meta.rs` 需解析 `initial-default`。**补值只用 `initial-default`（架构裁定）**：`write-default` 只供写入方在未提供该列值时写入文件，读路径不使用；按格式规则，加列之后写入的文件不得省略已知列，因此读取时遇到缺列一律按“加列之前写入”处理，使用 `initial-default`。读路径不尝试判断文件写入时间与加列时间的先后。若文件缺失的列在当前 schema 中为 `required` 且无默认值（也不是 identity 分区列），返回 `InvalidArgument`（错误信息说明元数据与数据文件不一致，含表名、文件路径与列名），不静默补 `NULL`。
   5. **删除列**：文件中存在、但当前 schema 已不含的 field id 直接丢弃。
   6. **列顺序**：输出批次列顺序与读取所用 schema 一致。
   7. **类型提升**：只接受 Iceberg 规范允许的提升：`int` → `long`、`float` → `double`、`decimal(P, S)` → `decimal(P', S)`（`P' > P`，scale 不变）。其他类型不一致返回明确 `Unsupported`，不得 panic。
-  8. **equality delete 按 id 匹配**：`deletes.rs` 中 equality 键定位改为按 field id 找到数据批次中的列；delete 文件自身的列同样按 field id 对齐。**delete 文件与数据文件规则对称（架构裁定）**：delete 文件不带 field id 时，只按当前 schema 中该 field id 的当前名匹配；匹配不上（例如键列已改名）返回明确 `Unsupported`，不按该 field id 历史上用过的名字查找；部分列带 id 的 delete 文件同样返回 `Unsupported`。投影缺少 equality 键列时的内部补读（M9-3A 裁定）保持不变。
+  8. **equality delete 按 id 匹配**：`deletes.rs` 中 equality 键定位改为按 field id 找到数据批次中的列；delete 文件自身的列同样按 field id 对齐。**delete 文件与数据文件规则对称（架构裁定）**：delete 文件按第 1 条同一套规则解析 field id，即带 id 按 id；不带 id 时有 name mapping 则按映射，无映射则仅在从未改名时按当前名，否则 `Unsupported`；部分列带 id 同样 `Unsupported`。规则之外不按历史名称自行查找。解析后仍找不到 equality 键列时返回 `Unsupported`（替换 `deletes.rs` 现有的 `InvalidArgument`）。投影缺少 equality 键列时的内部补读（M9-3A 裁定）保持不变。
   9. **position delete**：`file_path` / `pos` 为保留字段，按其保留 field id（2147483546 / 2147483545）或既有名称定位，不因数据列演化受影响。
   10. **错误口径**：上述任何无法对齐的情况返回明确错误，不再出现 schema 不匹配的 `Internal` 或执行任务 panic。
 - **非目标**：
@@ -101,15 +106,19 @@ last_updated: 2026-12-18
 ### 2.4 验收标准（M9-4A）
 
 - 列改名：`SELECT *`、`SELECT <新名>`、`WHERE <新名> ...` 结果正确，输出列名为新名。
-- 新增列：旧文件行在新列上为 `NULL`；有 `initial-default` 时为默认值；`required` 且无默认值时报明确错误。
+- 新增列：旧文件行在新列上为 `NULL`；有 `initial-default` 时为默认值；`required` 且无默认值时返回 `InvalidArgument`。
 - 列顺序变化：`SELECT *` 与显式列清单结果与按当前 schema 顺序一致。
 - 类型提升：`int` → `long`、`float` → `double`、decimal 精度提升结果正确，过滤谓词不 panic；不允许的类型变化返回明确 `Unsupported`。
 - 删除列：旧文件中的已删列不出现在结果中。
-- 数据文件没有 field id：列名全部匹配时结果正确；有当前列按名匹配不上时返回明确 `Unsupported`（含表名、文件路径与列名），不返回 `Internal`，不 panic。
+- 数据文件没有 field id、表从未改名且无 name mapping：按当前名匹配，结果正确。
+- 数据文件没有 field id、表发生过改名且无 name mapping：返回明确 `Unsupported`（含表名、文件路径，提示配置 name mapping），不返回 `Internal`，不 panic。
+- **旧名被其他列复用**（id 2 由 `b` 改为 `c`，之后 id 1 由 `a` 改为 `b`，旧文件不带 id）：配置 name mapping 且映射命中时，旧文件中的 `b` 按映射解析为 id 2，输出在 `c` 列，结果正确；未配置 name mapping 时返回 `Unsupported`，不错位。数据文件与 equality delete 文件各覆盖一例。
+- `schema.name-mapping.default` 格式非法：返回 `InvalidArgument`。
+- 不带 field id 的文件缺少 identity 分区源列：按该文件的分区值补值。
 - 同一张表的多个数据文件分别处于不同演化阶段时，合并结果正确。
-- 含 equality delete 且 equality 键列被改名的表，删除结果正确。
+- 含 equality delete 且 equality 键列被改名的表（delete 文件带 field id），删除结果正确。
 - 部分列带 field id 的数据文件或 delete 文件：返回明确 `Unsupported`（含表名、文件路径与列名）。
-- 不带 field id 的 delete 文件、键列已改名：返回明确 `Unsupported`，不按历史列名匹配。
+- 不带 field id 的 delete 文件、键列已改名：有 name mapping 且命中时删除结果正确；无 name mapping 时返回明确 `Unsupported`。解析后找不到键列返回 `Unsupported`（不再是 `InvalidArgument`）。
 - 加列后缺该列的文件：补 `initial-default`（未设置时为 `NULL`），不使用 `write-default`。
 - `VERSION AS OF` / `FOR SYSTEM_TIME AS OF` 指向数据文件 schema 与当前不同的历史快照时，输出列为当前 schema，按 field id 对齐。
 - `INSERT INTO <内部表> SELECT ... FROM <演化后的外部表>` 结果与 `SELECT` 一致。
@@ -143,7 +152,7 @@ last_updated: 2026-12-18
 ### 3.2 依赖其他子切片
 
 - **不依赖** M9-4A。两者若同时修改 `iceberg/mod.rs`，合入时需注意同一文件的并行修改。
-- **与 S1-E6 的关系**：S1-E6 在评审中，改动 `ferrolap-session/src/lib.rs` 的 `Statement::Query` 分支；本切片改动 `SHOW` / `DESC` 分支。两者分支不同，冲突面小，但同文件合入时需按先后顺序解决文本冲突。
+- **与 S1-E6 的关系**：S1-E6 已合入（#216，`7e62cf1`），改动 `ferrolap-session/src/lib.rs` 的 `Statement::Query` 分支；本切片改动 `SHOW` / `DESC` 分支。两者分支不同，冲突面小，M9-4B 需基于包含 #216 的 `main` 开发。
 
 ### 3.3 零新依赖
 
@@ -194,4 +203,4 @@ last_updated: 2026-12-18
 3. **`information_schema` 外部目录失败（已裁定）**：单目录失败降级为警告，不影响整体结果。
 4. **`credential` 单独使用（已裁定）**：在 TLS / OAuth2 立项前，只提供 `credential` 的 `iceberg_rest` 目录一律明确报错，不允许静默匿名访问；由 M9-4B 实现，见 §3.1 第 6 条。
 5. **部分列带 field id（已裁定）**：数据文件或 delete 文件中 id 不完整时，整份文件返回 `Unsupported`，不混合匹配。
-6. **delete 文件名称匹配（已裁定）**：与数据文件对称，不带 id 时只按当前名匹配，不使用历史列名。
+6. **不带 field id 的文件（已裁定）**：数据文件与 delete 文件同一规则：有 `schema.name-mapping.default` 时按映射解析 id；无映射时仅在表从未改名、从未复用名称时按当前名匹配，否则 `Unsupported`；缺失 id 依次按 identity 分区值、`initial-default`、`NULL` 补值。
