@@ -2205,3 +2205,232 @@ async fn m9_3c_local_day_year_month_hour_pruned_matches_full_scan() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Regression: bucket[N] on a uuid source column must not hash the Utf8
+/// literal's string bytes (uuid hashes its 16 big-endian bytes), so both
+/// `=` and `IN` keep every file and manifest.
+#[tokio::test]
+async fn m9_3c_local_bucket_uuid_source_keeps_files_and_manifests() {
+    let tmp = tmp_root("bucket-uuid");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let root = tmp.join("ns").join("t");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let uri = |name: &str| format!("file://{}", data.join(name).display());
+
+    // Spec vector f79c3e09-677c-4bbd-a479-3f349cb785e7: uuid-byte hash ->
+    // bucket[4] = 0; UTF-8 string hash -> bucket[4] = 3.
+    const UID: &str = "f79c3e09-677c-4bbd-a479-3f349cb785e7";
+    let a = built_region_part(
+        "uuid-a.parquet",
+        uri("uuid-a.parquet"),
+        &[1, 2],
+        UID,
+        &[Some(1.0), Some(2.0)],
+        BTreeMap::from([("bucket".to_owned(), "0".to_owned())]),
+    );
+    let b = built_region_part(
+        "uuid-b.parquet",
+        uri("uuid-b.parquet"),
+        &[10, 11],
+        UID,
+        &[Some(3.0), Some(4.0)],
+        BTreeMap::from([("bucket".to_owned(), "0".to_owned())]),
+    );
+    let schema_fields = r#"{"id": 1, "name": "id", "required": true, "type": "long"},
+            {"id": 2, "name": "region", "required": true, "type": "uuid"},
+            {"id": 3, "name": "score", "required": false, "type": "double"}"#;
+    // Two manifests, both in partition 0.
+    write_groups_table(
+        &root,
+        "bucket[4]",
+        "bucket",
+        2,
+        schema_fields,
+        &[
+            (PartSummary::I32(0), vec![a]),
+            (PartSummary::I32(0), vec![b]),
+        ],
+    );
+
+    let catalog = local_catalog(&tmp, "ice").await;
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let all = collect_i64_col(Arc::clone(&provider), "SELECT id FROM t ORDER BY id").await;
+    assert_eq!(all, vec![1, 2, 10, 11]);
+
+    // Independent baseline: unpruned full scan filtered in-process.
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let baseline: Vec<i64> = collect_rows_id_region(Arc::clone(&provider))
+        .await
+        .iter()
+        .filter(|(_, r)| r == UID)
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(baseline, vec![1, 2, 10, 11]);
+
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let got = collect_i64_col(
+        Arc::clone(&provider),
+        &format!("SELECT id FROM t WHERE region = '{UID}' ORDER BY id"),
+    )
+    .await;
+    assert_eq!(got, baseline);
+    let m = iceberg_provider(&provider).last_prune_metrics();
+    assert_eq!(m.manifests_pruned, 0, "{m:?}");
+    assert_eq!(m.files_pruned, 0, "{m:?}");
+
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let got = collect_i64_col(
+        Arc::clone(&provider),
+        &format!("SELECT id FROM t WHERE region IN ('{UID}') ORDER BY id"),
+    )
+    .await;
+    assert_eq!(got, baseline);
+    let m = iceberg_provider(&provider).last_prune_metrics();
+    assert_eq!(m.manifests_pruned, 0, "{m:?}");
+    assert_eq!(m.files_pruned, 0, "{m:?}");
+
+    // Direct scan filters: Utf8 equality and IN list.
+    for filter in [
+        col("region").eq(lit(UID)),
+        col("region").in_list(vec![lit(UID)], false),
+    ] {
+        let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::clone(&provider)).unwrap();
+        let state = ctx.state();
+        let _ = provider.scan(&state, None, &[filter], None).await.unwrap();
+        let m = iceberg_provider(&provider).last_prune_metrics();
+        assert_eq!(m.manifests_pruned, 0, "{m:?}");
+        assert_eq!(m.files_pruned, 0, "{m:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn parquet_decimal(ids: &[i64], unscaled: i128) -> Vec<u8> {
+    use datafusion::arrow::array::Decimal128Array;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Decimal128(10, 0), false),
+        Field::new("score", DataType::Float64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(
+                Decimal128Array::from(vec![unscaled; ids.len()])
+                    .with_precision_and_scale(10, 0)
+                    .unwrap(),
+            ),
+            Arc::new(Float64Array::from(vec![Some(1.0); ids.len()])),
+        ],
+    )
+    .unwrap();
+    let mut buffer = Vec::new();
+    {
+        let mut writer = ArrowWriter::try_new(&mut buffer, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    buffer
+}
+
+/// Regression: bucket[N] on a decimal source column. An Int64 literal arriving
+/// through `TableProvider::scan` must not be hashed as long, and a Decimal128
+/// literal is kept too until the canonical decimal hash is implemented.
+#[tokio::test]
+async fn m9_3c_local_bucket_decimal_source_keeps_files_and_manifests() {
+    let tmp = tmp_root("bucket-decimal");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let root = tmp.join("ns").join("t");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let uri = |name: &str| format!("file://{}", data.join(name).display());
+
+    // decimal(10,0) value 1 -> bucket[4] = 3; hashing 1 as long -> bucket[4] = 0.
+    let mut files = Vec::new();
+    for (name, ids) in [("dec-a.parquet", [1i64, 2]), ("dec-b.parquet", [10, 11])] {
+        let mut f = built(name, uri(name), &ids, "1", &[Some(1.0), Some(1.0)]);
+        f.bytes = parquet_decimal(&ids, 1);
+        f.entry.file_size_in_bytes = f.bytes.len() as i64;
+        f.entry.partition = BTreeMap::from([("bucket".to_owned(), "3".to_owned())]);
+        // Column stats must use the decimal bound encoding (big-endian
+        // unscaled value), otherwise stats pruning would drop the files.
+        f.entry.lower_bounds.insert(REGION, vec![1]);
+        f.entry.upper_bounds.insert(REGION, vec![1]);
+        files.push(f);
+    }
+    let b = files.pop().unwrap();
+    let a = files.pop().unwrap();
+    let schema_fields = r#"{"id": 1, "name": "id", "required": true, "type": "long"},
+            {"id": 2, "name": "region", "required": true, "type": {"type": "decimal", "precision": 10, "scale": 0}},
+            {"id": 3, "name": "score", "required": false, "type": "double"}"#;
+    write_groups_table(
+        &root,
+        "bucket[4]",
+        "bucket",
+        2,
+        schema_fields,
+        &[
+            (PartSummary::I32(3), vec![a]),
+            (PartSummary::I32(3), vec![b]),
+        ],
+    );
+
+    let catalog = local_catalog(&tmp, "ice").await;
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let all = collect_i64_col(Arc::clone(&provider), "SELECT id FROM t ORDER BY id").await;
+    assert_eq!(all, vec![1, 2, 10, 11]);
+
+    use datafusion::common::ScalarValue;
+    let dec = ScalarValue::Decimal128(Some(1), 10, 0);
+    let filters = [
+        col("region").eq(lit(1i64)),
+        col("region").eq(lit(1i32)),
+        col("region").in_list(vec![lit(1i64)], false),
+        col("region").eq(lit(dec.clone())),
+        col("region").in_list(vec![lit(dec.clone())], false),
+    ];
+    for filter in filters {
+        let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::clone(&provider)).unwrap();
+        let state = ctx.state();
+        let _ = provider
+            .scan(&state, None, std::slice::from_ref(&filter), None)
+            .await
+            .unwrap();
+        let m = iceberg_provider(&provider).last_prune_metrics();
+        assert_eq!(m.manifests_pruned, 0, "{filter:?} {m:?}");
+        assert_eq!(m.files_pruned, 0, "{filter:?} {m:?}");
+    }
+
+    // SQL path result stays correct (planned as Decimal128).
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let got = collect_i64_col(
+        Arc::clone(&provider),
+        "SELECT id FROM t WHERE region = 1 ORDER BY id",
+    )
+    .await;
+    assert_eq!(got, vec![1, 2, 10, 11]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

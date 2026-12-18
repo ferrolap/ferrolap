@@ -610,6 +610,14 @@ fn transform_literal(
 
 fn hash_scalar(literal: &ScalarValue, source_ty: Option<&Value>) -> Option<i32> {
     let type_name = source_ty.and_then(source_type_name);
+    // uuid is hashed over its 16 big-endian bytes and decimal over the minimal
+    // big-endian two's complement of its unscaled value. Neither encoding is
+    // implemented here, and literals may arrive in another physical form
+    // (uuid as Utf8, decimal as Int64), so bucket predicates on these source
+    // columns cannot be evaluated safely: keep files and manifests.
+    if matches!(type_name, Some("uuid") | Some("decimal")) {
+        return None;
+    }
     match literal {
         ScalarValue::Int32(Some(v)) => match type_name {
             // Reject int literals against string/binary sources (type mismatch → keep).
