@@ -892,3 +892,248 @@ async fn m9_4b_rest_credential_only_is_rejected_without_anonymous_request() {
     assert!(requests.is_empty(), "{requests:?}");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+// ---------------------------------------------------------------- M9-5C
+
+async fn names_and_column(session: &EmbeddedSession<'_>, sql: &str) -> (Vec<String>, Vec<String>) {
+    let (cols, rows) = rows_of(session, sql).await;
+    (
+        cols,
+        rows.into_iter()
+            .map(|r| r[0].clone().unwrap_or_default())
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn m9_5c_local_filesystem_show_databases_from_catalog_and_schemata() {
+    let tmp = scratch("m95c-local");
+    let wh = tmp.join("wh");
+    write_local_table(&wh, "zeta", "t1");
+    write_local_table(&wh, "alpha", "t1");
+    write_local_table(&wh, "alpha", "t2");
+    // 没有任何表目录的子目录不是命名空间（沿用 M9-4B 规则）。
+    fs::create_dir_all(wh.join("empty_ns")).unwrap();
+    let outside = tmp.join("outside");
+    write_local_table(&outside, "ns", "secret");
+    std::os::unix::fs::symlink(outside.join("ns"), wh.join("linked_ns")).unwrap();
+
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE app").await.unwrap();
+    let before = first_col(&session, "SHOW DATABASES").await;
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            wh.display()
+        ))
+        .await
+        .unwrap();
+
+    for sql in [
+        "SHOW DATABASES FROM ice",
+        "SHOW DATABASES IN ice",
+        "SHOW SCHEMAS FROM ice",
+        "SHOW SCHEMAS IN ice",
+    ] {
+        let (cols, listed) = names_and_column(&session, sql).await;
+        assert_eq!(cols, vec!["Database".to_owned()], "{sql}");
+        assert_eq!(listed, vec!["alpha".to_owned(), "zeta".to_owned()], "{sql}");
+    }
+
+    // 无 FROM 的 SHOW DATABASES 不追加外部命名空间。
+    assert_eq!(first_col(&session, "SHOW DATABASES").await, before);
+
+    // 内部库、LIKE 形式保持 Unsupported。
+    for sql in [
+        "SHOW DATABASES FROM app",
+        "SHOW DATABASES FROM information_schema",
+        "SHOW DATABASES LIKE 'a%'",
+        "SHOW DATABASES FROM ice LIKE 'a%'",
+    ] {
+        assert_eq!(
+            err_of(&session, sql).await.0,
+            ErrorKind::Unsupported,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        err_of(&session, "SHOW DATABASES FROM nope").await.0,
+        ErrorKind::DatabaseNotFound
+    );
+
+    let listed = first_col(
+        &session,
+        "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME LIKE 'ice.%' ORDER BY SCHEMA_NAME",
+    )
+    .await;
+    assert_eq!(listed, vec!["ice.alpha".to_owned(), "ice.zeta".to_owned()]);
+    let catalogs = first_col(
+        &session,
+        "SELECT DISTINCT CATALOG_NAME FROM information_schema.schemata WHERE SCHEMA_NAME LIKE 'ice.%'",
+    )
+    .await;
+    let internal = first_col(
+        &session,
+        "SELECT DISTINCT CATALOG_NAME FROM information_schema.schemata WHERE SCHEMA_NAME = 'app'",
+    )
+    .await;
+    assert_eq!(catalogs, internal);
+    // 内部行仍在。
+    assert!(
+        first_col(
+            &session,
+            "SELECT SCHEMA_NAME FROM information_schema.schemata"
+        )
+        .await
+        .contains(&"app".to_owned())
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m9_5c_s3_filesystem_namespaces_skip_empty_and_list_sorted() {
+    let bucket = "ferrolap-m95c";
+    let fake = FakeS3::start(bucket).await;
+    let prefix = "m9-5c/wh";
+    seed_s3_table(&fake, bucket, prefix, "nsb", "t1");
+    seed_s3_table(&fake, bucket, prefix, "nsa", "t1");
+    // 没有表目录的前缀：空命名空间不列出。
+    fake.put(&format!("{prefix}/empty_ns/readme.txt"), "x");
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ices3 PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='s3://{bucket}/{prefix}', 'storage.backend'='s3', 'storage.endpoint'='{}', 'storage.bucket'='{bucket}', 'storage.access_key'='AKIDTEST', 'storage.secret_key'='test-secret')",
+            fake.endpoint()
+        ))
+        .await
+        .unwrap();
+    for sql in ["SHOW DATABASES FROM ices3", "SHOW SCHEMAS IN ices3"] {
+        let (cols, listed) = names_and_column(&session, sql).await;
+        assert_eq!(cols, vec!["Database".to_owned()]);
+        assert_eq!(listed, vec!["nsa".to_owned(), "nsb".to_owned()], "{sql}");
+    }
+    let listed = first_col(
+        &session,
+        "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME LIKE 'ices3.%' ORDER BY SCHEMA_NAME",
+    )
+    .await;
+    assert_eq!(listed, vec!["ices3.nsa".to_owned(), "ices3.nsb".to_owned()]);
+}
+
+#[tokio::test]
+async fn m9_5c_rest_namespaces_multi_level_unreachable_and_credential_only() {
+    let log = RestLog::default();
+    *log.namespaces.lock().unwrap() = r#"{"namespaces":[["nsb"],["nsa"]]}"#.to_owned();
+    let addr = serve_rest(log.clone()).await;
+    let tmp = scratch("m95c-rest");
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE app").await.unwrap();
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG icer PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1', 'warehouse'='{}')",
+            tmp.display()
+        ))
+        .await
+        .unwrap();
+    for sql in [
+        "SHOW DATABASES FROM icer",
+        "SHOW DATABASES IN icer",
+        "SHOW SCHEMAS FROM icer",
+    ] {
+        let (cols, listed) = names_and_column(&session, sql).await;
+        assert_eq!(cols, vec!["Database".to_owned()]);
+        assert_eq!(listed, vec!["nsa".to_owned(), "nsb".to_owned()], "{sql}");
+    }
+
+    // 多级命名空间：SHOW 明确 Unsupported；schemata 中该目录缺席并警告。
+    *log.namespaces.lock().unwrap() = r#"{"namespaces":[["nsa"],["a","b"]]}"#.to_owned();
+    let (kind, msg) = err_of(&session, "SHOW DATABASES FROM icer").await;
+    assert_eq!(kind, ErrorKind::Unsupported, "{msg}");
+    assert!(msg.contains("multi-level namespaces"), "{msg}");
+    let listed = first_col(
+        &session,
+        "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME LIKE 'icer.%'",
+    )
+    .await;
+    assert!(listed.is_empty(), "{listed:?}");
+    let w = warnings(&session).await;
+    assert!(w.iter().any(|m| m.contains("multi-level")), "{w:?}");
+
+    // 不可达 REST 目录：schemata 其余行照常返回并警告。
+    *log.namespaces.lock().unwrap() = r#"{"namespaces":[["nsa"]]}"#.to_owned();
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG icedown PROPERTIES ('type'='iceberg_rest', 'uri'='http://{dead_addr}/v1', 'warehouse'='{}')",
+            tmp.display()
+        ))
+        .await
+        .unwrap();
+    let listed = first_col(
+        &session,
+        "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME IN ('app', 'icer.nsa', 'information_schema') ORDER BY SCHEMA_NAME",
+    )
+    .await;
+    assert_eq!(
+        listed,
+        vec![
+            "app".to_owned(),
+            "icer.nsa".to_owned(),
+            "information_schema".to_owned()
+        ]
+    );
+    let w = warnings(&session).await;
+    assert!(w.iter().any(|m| m.contains("icedown")), "{w:?}");
+
+    // 已持久化的只含 credential 的目录：请求发出前拒绝，错误不含凭据。
+    let mut props = BTreeMap::new();
+    props.insert("type".to_owned(), "iceberg_rest".to_owned());
+    props.insert("uri".to_owned(), format!("http://{addr}/v1"));
+    props.insert("warehouse".to_owned(), tmp.display().to_string());
+    props.insert("credential".to_owned(), "cred-id:cred-secret".to_owned());
+    engine
+        .catalog
+        .create_external_catalog("persisted", ExternalCatalogKind::IcebergRest, props)
+        .await
+        .unwrap();
+    // 其他 REST 目录会在 schemata 列举时访问 mock，先移除，便于核对没有请求发出。
+    session
+        .execute_sql("DROP EXTERNAL CATALOG icer")
+        .await
+        .unwrap();
+    session
+        .execute_sql("DROP EXTERNAL CATALOG icedown")
+        .await
+        .unwrap();
+    let before = log.requests.lock().unwrap().len();
+    for sql in ["SHOW DATABASES FROM persisted", "SHOW SCHEMAS IN persisted"] {
+        let (kind, msg) = err_of(&session, sql).await;
+        assert_eq!(kind, ErrorKind::Unsupported, "{sql}: {msg}");
+        assert!(msg.contains("credential"), "{msg}");
+        assert!(
+            !msg.contains("cred-secret") && !msg.contains("cred-id"),
+            "{msg}"
+        );
+    }
+    assert_eq!(
+        log.requests.lock().unwrap().len(),
+        before,
+        "no request before rejection"
+    );
+    let listed = first_col(
+        &session,
+        "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME LIKE 'persisted.%'",
+    )
+    .await;
+    assert!(listed.is_empty());
+    let w = warnings(&session).await;
+    assert!(w.iter().any(|m| m.contains("persisted")), "{w:?}");
+    assert!(w.iter().all(|m| !m.contains("cred-secret")), "{w:?}");
+    assert_eq!(log.requests.lock().unwrap().len(), before);
+    let _ = fs::remove_dir_all(&tmp);
+}

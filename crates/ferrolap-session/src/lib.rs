@@ -1896,6 +1896,42 @@ impl EmbeddedSession<'_> {
                     names_list.sort();
                     names("Database", names_list)
                 }
+                // M9-5C：`SHOW {DATABASES | SCHEMAS} {FROM | IN} <catalog>` 列出外部目录的单级命名空间。
+                Statement::ShowDatabases {
+                    terse: false,
+                    history: false,
+                    show_options,
+                }
+                | Statement::ShowSchemas {
+                    terse: false,
+                    history: false,
+                    show_options,
+                } if external_show_databases_catalog(&show_options).is_some() => {
+                    let catalog =
+                        external_show_databases_catalog(&show_options).expect("guard checked Some");
+                    // 内部库与 information_schema 保持现有 Unsupported 行为。
+                    let external = engine.catalog.get_external_catalog(&catalog).await?;
+                    if external.is_none() {
+                        let internal = catalog.eq_ignore_ascii_case(INFORMATION_SCHEMA_NAME)
+                            || engine
+                                .catalog
+                                .list_databases()
+                                .await?
+                                .iter()
+                                .any(|db| db.name == catalog);
+                        if internal {
+                            return Err(Error::unsupported(
+                                "statement is not implemented in the M2 session",
+                            ));
+                        }
+                    }
+                    let namespaces = ferrolap_query::iceberg::list_external_namespaces(
+                        &engine.catalog,
+                        &catalog,
+                    )
+                    .await?;
+                    names("Database", namespaces)
+                }
                 Statement::ShowTables {
                     terse: false,
                     history: false,
@@ -2254,6 +2290,27 @@ fn command_complete() -> QueryOutput {
         last_insert_id: None,
         warnings: 0,
     }
+}
+
+/// M9-5C：`SHOW {DATABASES | SCHEMAS} {FROM | IN} <catalog>` 中的单个目录名。
+///
+/// 带 `LIKE` / `WHERE` 等其他选项、带父类型限定或多段名时返回 `None`，交给既有分支，
+/// 保持现有行为。
+fn external_show_databases_catalog(options: &ShowStatementOptions) -> Option<String> {
+    let show_in = options.show_in.as_ref()?;
+    if show_in.parent_type.is_some()
+        || options.starts_with.is_some()
+        || options.limit.is_some()
+        || options.limit_from.is_some()
+        || options.filter_position.is_some()
+    {
+        return None;
+    }
+    let name = show_in.parent_name.as_ref()?;
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    part.as_ident().map(|ident| ident.value.clone())
 }
 
 /// `SHOW TABLES` 的目标：内部库，或外部目录的命名空间（M9-4B）。
