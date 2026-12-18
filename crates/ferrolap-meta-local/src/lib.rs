@@ -7,10 +7,12 @@
 mod kv_engine;
 mod leases;
 mod lock;
+mod raft_snap;
 mod watch;
 
 pub use kv_engine::KvEngine;
 pub use lock::{DataDirLock, DataDirLockError};
+pub use raft_snap::MetaSnapshotData;
 
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
@@ -129,6 +131,24 @@ impl RedbMetaStore {
         Database::builder().create_with_backend(FileBackend::new(file)?)
     }
 
+    /// Run `operation` under the same fence as async helpers, on the calling thread.
+    fn with_db_sync<T>(
+        &self,
+        operation: impl FnOnce(&redb::Database) -> MetaResult<T>,
+    ) -> MetaResult<T> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(MetaError::Unavailable);
+        }
+        let guard = self.db.read().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(MetaError::Unavailable);
+        }
+        match guard.as_ref() {
+            Some(db) => operation(db),
+            None => Err(MetaError::Unavailable),
+        }
+    }
+
     async fn blocking<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&redb::Database) -> MetaResult<T> + Send + 'static,
@@ -186,6 +206,163 @@ impl RedbMetaStore {
                 }
                 Ok(result)
             })
+        })
+        .await
+    }
+}
+
+/// State-machine side effect applied together with Raft applied-meta persistence.
+#[derive(Debug)]
+pub enum RaftApplyOp {
+    /// Blank or membership-only entry (no MetaStore mutation).
+    None,
+    /// `write_batch`.
+    WriteBatch(Vec<MetaOp>),
+    /// `lease_grant`.
+    LeaseGrant {
+        /// Lease TTL.
+        ttl: Duration,
+    },
+    /// `lease_keep_alive`.
+    LeaseKeepAlive {
+        /// Lease id.
+        id: LeaseId,
+    },
+    /// `lease_revoke`.
+    LeaseRevoke {
+        /// Lease id.
+        id: LeaseId,
+    },
+    /// `next_id`.
+    NextId {
+        /// Sequence namespace.
+        seq: IdSequence,
+        /// How many ids to allocate.
+        n: u64,
+    },
+}
+
+/// Result of [`RedbMetaStore::apply_with_raft_meta`].
+#[derive(Debug)]
+pub enum RaftApplyResult {
+    /// No MetaStore mutation (blank / membership).
+    None,
+    /// Batch outcome (Applied or Conflict).
+    Batch(BatchOutcome),
+    /// Lease grant / keep-alive.
+    Lease(LeaseInfo),
+    /// Lease revoke completed.
+    Revoked,
+    /// Allocated id range.
+    Ids(Range<u64>),
+    /// Application-level error from the op; Raft applied-meta was still committed.
+    MetaErr(MetaError),
+}
+
+impl RedbMetaStore {
+    /// Load opaque Raft `last_applied` / `last_membership` blobs, if any.
+    pub async fn load_raft_meta(&self) -> MetaResult<Option<(Vec<u8>, Vec<u8>)>> {
+        self.blocking(kv_engine::get_raft_meta).await
+    }
+
+    /// Synchronous variant of [`Self::load_raft_meta`] for store `open` paths.
+    pub fn load_raft_meta_sync(&self) -> MetaResult<Option<(Vec<u8>, Vec<u8>)>> {
+        self.with_db_sync(kv_engine::get_raft_meta)
+    }
+
+    /// Apply a Raft command side effect and persist applied-meta in the **same**
+    /// redb write transaction (crash-safe with `NextId` / leases).
+    ///
+    /// On `BatchOutcome::Conflict` the batch mutations are not applied, but the
+    /// Raft meta (and any lease reap performed while checking) is still committed
+    /// so `last_applied` stays aligned with the Raft log.
+    pub async fn apply_with_raft_meta(
+        &self,
+        op: RaftApplyOp,
+        applied: Vec<u8>,
+        membership: Vec<u8>,
+    ) -> MetaResult<RaftApplyResult> {
+        let watches = Arc::clone(&self.watches);
+        self.blocking(move |db| {
+            watches.write(|committed| {
+                let mut txn = begin_write(db)?;
+                let now = leases::now_ms();
+                let mut events = Vec::new();
+                if leases::reap(&txn, now, &mut events)? {
+                    txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
+                    committed.append(&mut events);
+                    txn = begin_write(db)?;
+                }
+
+                kv_engine::put_raft_meta(&txn, &applied, &membership)?;
+                let result = match op {
+                    RaftApplyOp::None => RaftApplyResult::None,
+                    RaftApplyOp::WriteBatch(ops) => {
+                        match KvEngine::apply_at(&txn, &ops, now, &mut events) {
+                            Ok(outcome) => RaftApplyResult::Batch(outcome),
+                            Err(err) => RaftApplyResult::MetaErr(err),
+                        }
+                    }
+                    RaftApplyOp::LeaseGrant { ttl } => match leases::grant(&txn, ttl, now) {
+                        Ok(info) => RaftApplyResult::Lease(info),
+                        Err(err) => RaftApplyResult::MetaErr(err),
+                    },
+                    RaftApplyOp::LeaseKeepAlive { id } => match leases::keep_alive(&txn, id, now) {
+                        Ok(info) => RaftApplyResult::Lease(info),
+                        Err(err) => RaftApplyResult::MetaErr(err),
+                    },
+                    RaftApplyOp::LeaseRevoke { id } => {
+                        match leases::revoke(&txn, id, now, &mut events) {
+                            Ok(()) => RaftApplyResult::Revoked,
+                            Err(err) => RaftApplyResult::MetaErr(err),
+                        }
+                    }
+                    RaftApplyOp::NextId { seq, n } => {
+                        match kv_engine::next_id_in_txn(&txn, seq, n) {
+                            Ok(range) => RaftApplyResult::Ids(range),
+                            Err(err) => RaftApplyResult::MetaErr(err),
+                        }
+                    }
+                };
+
+                // Conflict: drop batch mutations by aborting and rewriting only raft meta
+                // (+ any prior committed reap). Applied/other outcomes commit in place.
+                if matches!(
+                    &result,
+                    RaftApplyResult::Batch(BatchOutcome::Conflict { .. })
+                ) {
+                    txn.abort().map_err(kv_engine::redb_error)?;
+                    let txn = begin_write(db)?;
+                    kv_engine::put_raft_meta(&txn, &applied, &membership)?;
+                    txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
+                    return Ok(result);
+                }
+
+                let hook = WRITE_IN_FLIGHT_HOOK.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                txn.commit().map_err(|_| MetaError::OutcomeUnknown)?;
+                committed.extend(events);
+                Ok(result)
+            })
+        })
+        .await
+    }
+
+    /// Export all durable tables for a Raft snapshot (metadata.md §2.5).
+    pub async fn export_meta_snapshot(&self) -> MetaResult<MetaSnapshotData> {
+        self.blocking(raft_snap::export_snapshot).await
+    }
+
+    /// Atomically replace all durable tables from a snapshot and rebuild the
+    /// watch buffer (subscribers observe compaction through the new revision).
+    pub async fn install_meta_snapshot(&self, data: MetaSnapshotData) -> MetaResult<()> {
+        let watches = Arc::clone(&self.watches);
+        self.blocking(move |db| {
+            let revision = raft_snap::install_snapshot(db, &data)?;
+            watches.reset(revision)?;
+            Ok(())
         })
         .await
     }

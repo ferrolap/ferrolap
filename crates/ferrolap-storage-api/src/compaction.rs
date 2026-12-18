@@ -185,14 +185,26 @@ pub fn pk_index_files(resolved: &ResolvedSnapshot) -> Vec<DataFileEntry> {
         .collect()
 }
 
-/// 行存 Compaction 输入选择：段数或 PkIndex 数达到阈值时返回全部 RowSegment + PkIndex。
+/// 行存 Compaction 输入选择：某个 bucket 内的 RowSegment 数或 PkIndex 数达到阈值时
+/// 返回全部 RowSegment + PkIndex。
 ///
-/// 手工 \`_compact\` / \`ADMIN COMPACT TABLE\` 与后台维护共用此选择；未达阈值返回 \`None\`。
+/// S1-F2 起行存按 bucket 切分 RowSegment，Compaction 按 bucket 分别归并，每个 bucket
+/// 输出一份 RowSegment。若仍按全表段数判断，分桶后一次 Compaction 结束时往往仍有多个
+/// bucket 的段，选择器会一直认为需要 Compaction，维护任务无法收敛（`start_data_compaction`
+/// 不再返回 NotNeeded）。因此段数阈值改为按 bucket 统计：同一 `bucket_id` 下的段数达到
+/// `ROW_COMPACTION_MIN_SEGMENTS` 才触发。手工 `_compact` / `ADMIN COMPACT TABLE` 与后台
+/// 维护共用此选择；未达阈值返回 `None`。
 pub fn select_row_compaction_files(resolved: &ResolvedSnapshot) -> Option<Vec<DataFileEntry>> {
     let segments = row_segment_files(resolved);
     let indexes = pk_index_files(resolved);
-    if segments.len() < ROW_COMPACTION_MIN_SEGMENTS && indexes.len() < ROW_COMPACTION_MIN_PK_INDEXES
-    {
+    let mut per_bucket: BTreeMap<u32, usize> = BTreeMap::new();
+    for file in &segments {
+        *per_bucket.entry(file.bucket_id).or_default() += 1;
+    }
+    let bucket_needs_merge = per_bucket
+        .values()
+        .any(|&count| count >= ROW_COMPACTION_MIN_SEGMENTS);
+    if !bucket_needs_merge && indexes.len() < ROW_COMPACTION_MIN_PK_INDEXES {
         return None;
     }
     let mut files = segments;

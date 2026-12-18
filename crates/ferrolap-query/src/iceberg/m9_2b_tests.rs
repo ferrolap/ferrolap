@@ -9,7 +9,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Date32Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::logical_expr::{Expr, col, lit};
 use datafusion::prelude::SessionContext;
@@ -421,9 +421,9 @@ struct BuiltFile {
 
 fn data_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("region", DataType::Utf8, false),
-        Field::new("score", DataType::Float64, true),
+        fid("id", DataType::Int64, false, 1),
+        fid("region", DataType::Utf8, false, 2),
+        fid("score", DataType::Float64, true, 3),
     ]))
 }
 
@@ -1584,10 +1584,10 @@ fn ts_schema_fields() -> &'static str {
 
 fn parquet_with_date(ids: &[i64], region: &str, dates: &[i32]) -> Vec<u8> {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("region", DataType::Utf8, false),
-        Field::new("score", DataType::Float64, true),
-        Field::new("event_date", DataType::Date32, false),
+        fid("id", DataType::Int64, false, 1),
+        fid("region", DataType::Utf8, false, 2),
+        fid("score", DataType::Float64, true, 3),
+        fid("event_date", DataType::Date32, false, 5),
     ]));
     let scores: Vec<Option<f64>> = ids.iter().map(|_| Some(1.0)).collect();
     let batch = RecordBatch::try_new(
@@ -1611,13 +1611,14 @@ fn parquet_with_date(ids: &[i64], region: &str, dates: &[i32]) -> Vec<u8> {
 
 fn parquet_with_ts(ids: &[i64], region: &str, ts: &[i64]) -> Vec<u8> {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("region", DataType::Utf8, false),
-        Field::new("score", DataType::Float64, true),
-        Field::new(
+        fid("id", DataType::Int64, false, 1),
+        fid("region", DataType::Utf8, false, 2),
+        fid("score", DataType::Float64, true, 3),
+        fid(
             "event_ts",
             DataType::Timestamp(TimeUnit::Microsecond, None),
             false,
+            6,
         ),
     ]));
     let scores: Vec<Option<f64>> = ids.iter().map(|_| Some(1.0)).collect();
@@ -2324,9 +2325,9 @@ async fn m9_3c_local_bucket_uuid_source_keeps_files_and_manifests() {
 fn parquet_decimal(ids: &[i64], unscaled: i128) -> Vec<u8> {
     use datafusion::arrow::array::Decimal128Array;
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("region", DataType::Decimal128(10, 0), false),
-        Field::new("score", DataType::Float64, true),
+        fid("id", DataType::Int64, false, 1),
+        fid("region", DataType::Decimal128(10, 0), false, 2),
+        fid("score", DataType::Float64, true, 3),
     ]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -2436,4 +2437,16 @@ async fn m9_3c_local_bucket_decimal_source_keeps_files_and_manifests() {
     assert_eq!(got, vec![1, 2, 10, 11]);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 测试夹具：构造带 `PARQUET:field_id` 的字段（M9-4A 起不带 field id 且无 name mapping 的文件返回 Unsupported）。
+fn fid(
+    name: &str,
+    dt: datafusion::arrow::datatypes::DataType,
+    nullable: bool,
+    id: i32,
+) -> datafusion::arrow::datatypes::Field {
+    let mut meta = std::collections::HashMap::new();
+    meta.insert("PARQUET:field_id".to_owned(), id.to_string());
+    datafusion::arrow::datatypes::Field::new(name, dt, nullable).with_metadata(meta)
 }
