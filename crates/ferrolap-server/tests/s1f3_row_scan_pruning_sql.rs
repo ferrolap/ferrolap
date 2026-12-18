@@ -111,10 +111,10 @@ async fn sql_explain_bucket_pruning_pk_pushdown_and_limit_e2e() {
     let dir = ScratchDir::new("e2e");
     let config = dir.config();
     let server = start(&config);
-    let engine = server.engine();
+    let engine = server.engine_handle();
 
     sql(
-        engine,
+        &engine,
         "CREATE TABLE PkBucketT (pk BIGINT NOT NULL, tenant BIGINT NOT NULL, val BIGINT NOT NULL)          PRIMARY KEY (pk) DISTRIBUTED BY HASH (tenant) BUCKETS 4",
     )
     .await;
@@ -122,22 +122,22 @@ async fn sql_explain_bucket_pruning_pk_pushdown_and_limit_e2e() {
     let rep = sample_values_per_bucket(4);
     // 写入覆盖 4 个 bucket 的数据，每个 bucket 产生一个独立 RowSegment。
     let mut values_sql = Vec::new();
-    for b in 0..4usize {
+    for (b, &tenant) in rep.iter().enumerate() {
         for j in 0..5i64 {
             let pk = (b as i64) * 100 + j;
             let val = if b == 3 && j >= 2 { 99 } else { pk };
-            values_sql.push(format!("({pk}, {}, {val})", rep[b]));
+            values_sql.push(format!("({pk}, {tenant}, {val})"));
         }
     }
     sql(
-        engine,
+        &engine,
         &format!("INSERT INTO PkBucketT VALUES {}", values_sql.join(", ")),
     )
     .await;
 
     // 1) EXPLAIN 分桶裁剪：WHERE tenant = rep[2] 应把 4 个段裁剪为 2 个（保留 bucket 0 与 bucket 2）。
     let explain_bucket = sql(
-        engine,
+        &engine,
         &format!(
             "EXPLAIN SELECT pk, val FROM PkBucketT WHERE tenant = {}",
             rep[2]
@@ -159,7 +159,7 @@ async fn sql_explain_bucket_pruning_pk_pushdown_and_limit_e2e() {
 {explain_bucket}"
     );
     let rows_b2 = sql(
-        engine,
+        &engine,
         &format!(
             "SELECT pk, val FROM PkBucketT WHERE tenant = {} ORDER BY pk",
             rep[2]
@@ -179,7 +179,7 @@ async fn sql_explain_bucket_pruning_pk_pushdown_and_limit_e2e() {
 
     // 2) EXPLAIN 单列主键范围下推：应回报 pushdown=[Inexact, Inexact] 并返回准确结果。
     let explain_pk = sql(
-        engine,
+        &engine,
         "EXPLAIN SELECT pk, val FROM PkBucketT WHERE pk >= 100 AND pk <= 102",
     )
     .await
@@ -194,7 +194,7 @@ async fn sql_explain_bucket_pruning_pk_pushdown_and_limit_e2e() {
 {explain_pk}"
     );
     let rows_pk = sql(
-        engine,
+        &engine,
         "SELECT pk, val FROM PkBucketT WHERE pk >= 100 AND pk <= 102 ORDER BY pk",
     )
     .await;
@@ -204,11 +204,11 @@ async fn sql_explain_bucket_pruning_pk_pushdown_and_limit_e2e() {
     );
 
     // 3) 无谓词 LIMIT 3 与带非主键 WHERE val = 99 LIMIT 3 均返回正确行数。
-    let lim_no_where = sql(engine, "SELECT pk FROM PkBucketT LIMIT 3").await;
+    let lim_no_where = sql(&engine, "SELECT pk FROM PkBucketT LIMIT 3").await;
     assert_eq!(lim_no_where.len(), 3);
 
     let lim_with_where = sql(
-        engine,
+        &engine,
         "SELECT pk, val FROM PkBucketT WHERE val = 99 ORDER BY pk LIMIT 3",
     )
     .await;
