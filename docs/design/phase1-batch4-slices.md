@@ -185,7 +185,7 @@ S1-E6 评审分支相对 `bfc6684` 改动的文件：`crates/ferrolap-session/sr
 
 | 所属项 | 候选 crate | 建议 pin | 许可证 | 用途 | 当前状态 |
 | --- | --- | --- | --- | --- | --- |
-| S1-E3（继承 S1-C2） | `openraft`、`openraft-rt-tokio` | `=0.10.0`（workspace 已预留；`hyper` 版本待 Wei 决定） | MIT OR Apache-2.0 | Raft 共识内核 | 已批准、待版本决定，未合入 |
+| S1-E3（继承 S1-C2） | `openraft`、`openraft-rt-tokio` | `=0.10.0`（workspace 已预留；`hyper` 版本待 Wei 决定） | MIT OR Apache-2.0 | Raft 共识内核 | **未批准**；随 S1-C2 评审，`hyper` 版本由 Wei 决定；workspace 已预留、未进 `Cargo.lock` |
 | S1-E3（继承 S1-C2） | `tonic`、`tonic-prost`、`prost` | `=0.14.11` / `=0.14.11` / `=0.14.6` | MIT / MIT / Apache-2.0 | gRPC 控制面 | 随 S1-C2 |
 | S1-E4 | `arrow-flight` | `=59.3.3`（与 `arrow` 精确同版本） | Apache-2.0 | 跨节点数据面 | **未批准** |
 | `FILES()` 读 S3 | `aes-gcm` | `=0.11.1`（workspace 已预留，未进 `Cargo.lock`） | Apache-2.0 OR MIT | Secret 信封加密 | **未批准** |
@@ -210,10 +210,10 @@ S1-C2 合入之后：S1-E3；S1-E3 合入且 arrow-flight 获批之后：S1-E4
 
 **建议立刻开工**：存储引擎工程师先做 `S1-F1`，再做 `S1-F2`；数据接入工程师做 `S1-L1`（如同时承担 M9-4B，可并行推进，两者文件交集小）。
 
-## 8. 架构裁定与待确认项
+## 8. 架构裁定
 
 1. **Stream Load 主键表语义（已裁定）**：与 SQL `INSERT` 一致，`InsertOnly`，重复键失败并映射 1062 / 23000；不引入覆盖写开关。
 2. **PkIndex 不分桶（已裁定）**：唯一键是表级约束，索引保持全局；只有 RowSegment 按 bucket 切分。
 3. **Compaction 按 bucket 归并（已裁定）**：避免合并回 bucket 0。
 4. **缓存容量（已裁定）**：使用内部常量，不新增配置键。
-5. **待确认**：`FILES()` 写入主键表按代码判断可用，但本机因白名单为空未实测，需在 S1-L1 回归中确认。
+5. **`FILES()` 写入主键表（已裁定）**：语义与 SQL `INSERT` 一致（`InsertOnly`，重复键 1062 / 23000）。代码路径判断已可用，S1-L1 必须在测试中配置 `storage.files_allowed_dirs` 白名单目录补一条端到端回归；若回归失败，修复纳入 S1-L1 范围。

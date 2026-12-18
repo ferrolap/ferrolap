@@ -60,7 +60,7 @@ last_updated: 2026-12-18
 | **嵌套类型** `list` / `map` / `struct` | **不纳入** | 第三切片 §6 已裁定“待产品优先级确定后再重新评估”，目前没有新的产品要求；嵌套类型会牵动投影、过滤与 equality delete 匹配。 | 产品明确优先级后单独立项；此前继续返回 `Unsupported`。 |
 | **Iceberg v1 兼容** | **不纳入** | 沿用第三切片 §1.1 裁定：v1 Manifest / 序列号语义引入双路径，当前无代码或评审要求强制 v1。 | 产品明确需要兼容存量 v1 warehouse 后单独立项。 |
 | **HTTPS/TLS** | **不纳入实现切片** | TLS 依赖仍未批准；任何声称零新依赖的切片不得实现 TLS。 | Wei 审批 TLS 依赖 pin 并过 `cargo deny` 后另开切片。 |
-| **`credential` OAuth2 客户端凭证流** | **不纳入** | 需要令牌端点交互与令牌刷新，且生产 REST 目录通常同时要求 HTTPS；与 TLS 一并评估更稳妥。是否先对“只提供 `credential`”的目录改为明确报错，见 §6 待确认项。 | TLS 与凭证方案确定后立项。 |
+| **`credential` OAuth2 客户端凭证流** | **不纳入** | 需要令牌端点交互与令牌刷新，且生产 REST 目录通常同时要求 HTTPS；与 TLS 一并评估更稳妥。在此之前，只提供 `credential` 的目录改为明确报错，由 `M9-4B` 承担，见 §6 第 4 条裁定。 | TLS 与凭证方案确定后立项。 |
 | **外部表写入、Iceberg 增量导入** | **不纳入** | 与 M9-1 §1.2 一致；增量导入按 P-12 不进阶段 0/1/2 必达范围。 | 后续里程碑。 |
 
 ---
@@ -130,6 +130,7 @@ last_updated: 2026-12-18
      - 多级命名空间（REST 返回多段 namespace）在 `SHOW TABLES` 中不展开，返回明确 `Unsupported`；不静默漏列。
   4. `information_schema.tables` / `information_schema.columns` 追加外部表行：`TABLE_SCHEMA` 取 `<catalog>.<namespace>`，`TABLE_TYPE` 为 `BASE TABLE`。外部目录列举失败时该目录的行缺席并产生警告，不影响内部表结果（架构裁定：`information_schema` 查询不应因单个外部目录不可达而整体失败）。
   5. `SHOW CREATE TABLE` 指向外部表返回明确 `Unsupported`（外部表没有 Ferrolap 建表语句）。
+  6. **`credential` 不再静默匿名访问**：`CREATE EXTERNAL CATALOG` 对 `iceberg_rest` 只提供 `credential`、未提供 `token` 时返回明确 `Unsupported`（说明 OAuth2 客户端凭证流尚未支持）；同时提供 `token` 与 `credential` 时只使用 `token`，并对 `credential` 给出警告。已持久化的只含 `credential` 的目录在首次访问时返回同一错误，不做匿名请求。
 - **非目标**：
   - 不新增任何写操作。
   - 不缓存列举结果（每次实时列举；如需缓存另议）。
@@ -151,6 +152,7 @@ last_updated: 2026-12-18
 - `information_schema.tables` / `columns` 含外部表行；外部目录不可达时内部表结果不受影响。
 - 不存在的外部目录 / 命名空间 / 表返回与现有错误类别一致的错误。
 - 列举路径不能越出 warehouse 沙箱。
+- 只提供 `credential` 的 `iceberg_rest` 目录：建目录返回 `Unsupported`；已持久化目录首次访问返回同一错误，且抓包 / mock 服务端确认未发出匿名请求。
 - 内部库的 `SHOW TABLES` / `DESC` 行为零回归；MySQL 线协议端到端回归覆盖上述语句。
 - 零新依赖。
 
@@ -180,9 +182,9 @@ last_updated: 2026-12-18
 - 嵌套类型、Iceberg v1、HTTPS/TLS、`credential` OAuth2、外部表写入、增量导入：见 §1.1。
 - 数据文件流式读取与投影 / 行组下推、裁剪与缓存指标对外暴露：性能与可观测性项，待正确性与可用性问题收敛后再评估。
 
-## 6. 架构裁定与待确认项
+## 6. 架构裁定
 
 1. **读取 schema（已裁定）**：`AS OF` 查询也输出当前 schema，按 field id 对齐。
 2. **新增列默认值（已裁定）**：优先 `initial-default`，否则 `NULL`；`required` 且无默认值的缺失列报错。
 3. **`information_schema` 外部目录失败（已裁定）**：单目录失败降级为警告，不影响整体结果。
-4. **待确认**：只提供 `credential` 的 `iceberg_rest` 目录当前会匿名访问，是否在 TLS / OAuth2 立项前先改为建目录时明确报错，请评审确认。
+4. **`credential` 单独使用（已裁定）**：在 TLS / OAuth2 立项前，只提供 `credential` 的 `iceberg_rest` 目录一律明确报错，不允许静默匿名访问；由 M9-4B 实现，见 §3.1 第 6 条。
