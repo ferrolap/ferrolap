@@ -92,9 +92,7 @@ async fn seed_tables(session: &crate::EmbeddedSession<'_>) {
         .await
         .unwrap();
     session
-        .execute_sql(
-            "INSERT INTO t VALUES (1,10,100),(2,10,200),(3,20,300),(4,20,400),(5,10,50)",
-        )
+        .execute_sql("INSERT INTO t VALUES (1,10,100),(2,10,200),(3,20,300),(4,20,400),(5,10,50)")
         .await
         .unwrap();
     session
@@ -179,12 +177,18 @@ async fn s1e6_execute_sql_filter_agg_join_match_single_node() {
 
     let before_agg = stats.distributed_ok();
     let agg_dist = collect_rows(session.execute_sql(agg_sql).await.unwrap()).await;
-    assert!(stats.distributed_ok() > before_agg, "agg should be distributed");
+    assert!(
+        stats.distributed_ok() > before_agg,
+        "agg should be distributed"
+    );
     assert_eq!(sorted_fps(&agg_base.1), sorted_fps(&agg_dist.1));
 
     let before_join = stats.distributed_ok();
     let join_dist = collect_rows(session.execute_sql(join_sql).await.unwrap()).await;
-    assert!(stats.distributed_ok() > before_join, "join should be distributed");
+    assert!(
+        stats.distributed_ok() > before_join,
+        "join should be distributed"
+    );
     assert_eq!(sorted_fps(&join_base.1), sorted_fps(&join_dist.1));
 
     engine.disable_in_process_distributed_sql();
@@ -258,8 +262,7 @@ fn enable_distributed_gated(
     });
     let nodes: Vec<_> = node_ids.iter().copied().map(active_node).collect();
     let reader: Arc<dyn SegmentBatchReader> = Arc::clone(&gate) as _;
-    let runtime =
-        DistributedSqlRuntime::new_with_shared_store(store, nodes, Some(reader));
+    let runtime = DistributedSqlRuntime::new_with_shared_store(store, nodes, Some(reader));
     let stats = Arc::clone(&runtime.path_stats);
     engine.enable_in_process_distributed_sql(runtime);
     (stats, gate)
@@ -289,17 +292,13 @@ async fn s1e6_session_cancel_cleans_distributed_fragments() {
     // 1) 预取消令牌仍须立刻 Abort。
     let pre = CancellationToken::new();
     pre.cancel();
-    let err = match crate::distributed_sql::try_distributed_query(
-        &engine,
-        &statement,
-        Some("db"),
-        pre,
-    )
-    .await
-    {
-        Err(err) => err,
-        Ok(_) => panic!("pre-cancelled token must abort distributed exec"),
-    };
+    let err =
+        match crate::distributed_sql::try_distributed_query(&engine, &statement, Some("db"), pre)
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("pre-cancelled token must abort distributed exec"),
+        };
     assert_eq!(err.kind(), &ErrorKind::Cancelled);
 
     // 2) 扫描已进入 read_file（in-flight）时取消：须打断 fragment 并清理。
@@ -449,12 +448,10 @@ async fn s1e6_resource_exhausted_missing_executor_is_not_silent_fallback() {
 
     let nodes = vec![active_node(1), active_node(2)];
     // 空 executor map + 非空 nodes
-    let dispatcher = Arc::new(
-        ferrolap_query::distributed::InProcessDispatcher::new(
-            std::collections::HashMap::new(),
-            Arc::new(ferrolap_query::distributed::LocalChannelExchange::new(8)),
-        ),
-    );
+    let dispatcher = Arc::new(ferrolap_query::distributed::InProcessDispatcher::new(
+        std::collections::HashMap::new(),
+        Arc::new(ferrolap_query::distributed::LocalChannelExchange::new(8)),
+    ));
     let runtime = DistributedSqlRuntime::new(dispatcher, nodes);
     let stats = Arc::clone(&runtime.path_stats);
     engine.enable_in_process_distributed_sql(runtime);

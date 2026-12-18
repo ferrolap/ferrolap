@@ -243,8 +243,7 @@ pub(crate) async fn try_distributed_query(
     }
 
     let query_id = QueryId(engine.next_id.fetch_add(1, Ordering::Relaxed));
-    let output = match execute_dist_plan(engine, &runtime, &plan, &active, query_id, cancel).await
-    {
+    let output = match execute_dist_plan(engine, &runtime, &plan, &active, query_id, cancel).await {
         Ok(out) => out,
         // 仅分配器「无活跃计算节点」回退单机；其它 ResourceExhausted（如缺 executor）原样上抛。
         Err(err)
@@ -558,10 +557,7 @@ async fn execute_dist_plan(
             };
             let dag = split_scan_gather_dag(query_id, &bound, &assignments, pushdown);
             let instances = instance_assignments(query_id, &assignments);
-            let handle = runtime
-                .dispatcher
-                .exec(query_id, &dag, &instances)
-                .await?;
+            let handle = runtime.dispatcher.exec(query_id, &dag, &instances).await?;
             let result =
                 await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref()).await?;
             batches_to_output(&result.gathered)

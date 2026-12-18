@@ -9,15 +9,15 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
+use ferrolap_catalog::{BatchOutcome, MetaOp, ReadOptions};
 use ferrolap_catalog::{
     BuildInfo, NodeAddrs, NodeInfo, NodeResources, NodeState, RoleSet, table_head_key,
 };
-use ferrolap_catalog::{BatchOutcome, MetaOp, ReadOptions};
+use ferrolap_common::Config;
 use ferrolap_common::{ErrorKind, NodeId, Result, TableId, TxnId, Version};
 use ferrolap_session::distributed::{
     ObjectStoreSegmentReader, ScanFileRef, SegmentBatchReader, SharedObjectStore,
 };
-use ferrolap_common::Config;
 use ferrolap_session::{DistributedSqlRuntime, Engine};
 use ferrolap_storage_api::{
     DataFileEntry, MANIFEST_FORMAT_VERSION, Manifest, ManifestKind, ManifestOrigin, ManifestRef,
@@ -64,7 +64,9 @@ struct RowSegmentReader {
 impl SegmentBatchReader for RowSegmentReader {
     async fn read_file(&self, file: &ScanFileRef) -> Result<Vec<RecordBatch>> {
         match file.format {
-            SegmentFormatId::ParquetV0 | SegmentFormatId::MemIpc => self.inner.read_file(file).await,
+            SegmentFormatId::ParquetV0 | SegmentFormatId::MemIpc => {
+                self.inner.read_file(file).await
+            }
             SegmentFormatId::RowSegmentV0 => {
                 let data = self
                     .store
@@ -106,7 +108,10 @@ async fn plant_rowsegment_head(engine: &Engine, table: TableId) -> String {
     let payload = row_bytes(&b);
     let path = format!("db_1/tbl_{}/data/seg.row", table.0);
     store
-        .put(&Path::from(path.as_str()), PutPayload::from(payload.clone()))
+        .put(
+            &Path::from(path.as_str()),
+            PutPayload::from(payload.clone()),
+        )
         .await
         .unwrap();
     let entry = DataFileEntry {
