@@ -1,7 +1,8 @@
-//! Iceberg TableProvider with partition / stats pruning (M9-2B).
+//! Iceberg TableProvider with partition / stats pruning (M9-2B) and
+//! delete-file read-time merge (M9-3A).
 //!
-//! Iceberg delete files (position / equality deletes) are out of scope for the
-//! second slice: snapshots that reference them are rejected with `Unsupported`.
+//! Position and equality delete files are planned with data files and applied
+//! while scanning Parquet data. Non-Parquet data / delete files stay rejected.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,6 +10,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use super::deletes::{
+    DeleteIndex, apply_deletes_to_batch, ingest_equality_delete_batches,
+    ingest_position_delete_batches, validate_equality_delete_fields,
+};
 use super::manifest::{
     IcebergManifestReader, MemoryManifestReader, apply_inherited_sequence_numbers,
 };
@@ -16,8 +21,7 @@ use super::meta::IcebergTableMetadata;
 use super::stats::prune_files;
 use super::store::{IcebergObjectReader, ResolvedLocation};
 use super::types::{
-    DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
-    PruneMetrics,
+    DataFileContent, DataFileEntry, IcebergFileFormat, ManifestFileEntry, PruneMetrics,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -45,12 +49,14 @@ pub struct PlannedIcebergFiles {
     pub files_by_manifest: BTreeMap<String, Vec<DataFileEntry>>,
     /// Flattened data files.
     pub data_files: Vec<DataFileEntry>,
+    /// Flattened delete files (position + equality).
+    pub delete_files: Vec<DataFileEntry>,
 }
 
-/// Resolve data files for a table using metadata + manifest reader.
+/// Resolve data and delete files for a table using metadata + manifest reader.
 ///
-/// Delete manifests (`content = 1`) and position / equality delete files
-/// (`content = 1` / `2`) are rejected with `Unsupported`.
+/// Delete manifests and position / equality delete files are accepted. Non-Parquet
+/// data or delete files are still rejected with `Unsupported`.
 pub fn plan_scan_files(
     _metadata: &IcebergTableMetadata,
     reader: &dyn IcebergManifestReader,
@@ -58,16 +64,9 @@ pub fn plan_scan_files(
     manifest_bytes_by_path: &BTreeMap<String, Vec<u8>>,
 ) -> Result<PlannedIcebergFiles> {
     let manifests = reader.read_manifest_list(manifest_list_bytes)?;
-    if manifests
-        .iter()
-        .any(|manifest| manifest.content == ManifestContent::Deletes)
-    {
-        return Err(Error::unsupported(
-            "Iceberg delete manifests are unsupported in M9",
-        ));
-    }
     let mut files_by_manifest = BTreeMap::new();
     let mut data_files = Vec::new();
+    let mut delete_files = Vec::new();
     for manifest in &manifests {
         let bytes = manifest_bytes_by_path
             .get(&manifest.manifest_path)
@@ -76,17 +75,17 @@ pub fn plan_scan_files(
         let mut files = reader.read_manifest(bytes)?;
         apply_inherited_sequence_numbers(manifest, &mut files);
         for file in &files {
-            if file.content != DataFileContent::Data {
-                return Err(Error::unsupported(
-                    "Iceberg delete files are unsupported in M9",
-                ));
-            }
             if file.file_format != IcebergFileFormat::Parquet {
                 return Err(Error::unsupported(
                     "only Parquet Iceberg data files are supported in M9",
                 ));
             }
-            data_files.push(file.clone());
+            match file.content {
+                DataFileContent::Data => data_files.push(file.clone()),
+                DataFileContent::PositionDeletes | DataFileContent::EqualityDeletes => {
+                    delete_files.push(file.clone());
+                }
+            }
         }
         files_by_manifest.insert(manifest.manifest_path.clone(), files);
     }
@@ -94,10 +93,11 @@ pub fn plan_scan_files(
         manifests,
         files_by_manifest,
         data_files,
+        delete_files,
     })
 }
 
-/// Plan data files only (errors with `Unsupported` if deletes are present).
+/// Plan data files only (delete files are planned but omitted from the return).
 pub fn plan_data_files(
     metadata: &IcebergTableMetadata,
     reader: &dyn IcebergManifestReader,
@@ -133,6 +133,7 @@ pub struct IcebergTableProvider {
     manifests: Vec<ManifestFileEntry>,
     files_by_manifest: BTreeMap<String, Vec<DataFileEntry>>,
     data_files: Vec<DataFileEntry>,
+    delete_files: Vec<DataFileEntry>,
     backend: Option<ScanBackend>,
     /// Last prune metrics observed by `scan` (for tests).
     last_prune: Mutex<PruneMetrics>,
@@ -142,6 +143,7 @@ impl fmt::Debug for IcebergTableProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IcebergTableProvider")
             .field("data_files", &self.data_files.len())
+            .field("delete_files", &self.delete_files.len())
             .finish_non_exhaustive()
     }
 }
@@ -153,33 +155,38 @@ impl IcebergTableProvider {
         planned: PlannedIcebergFiles,
     ) -> Result<Self> {
         let schema = metadata.arrow_schema()?;
+        validate_equality_delete_fields(&metadata, &planned.delete_files)?;
         Ok(Self {
             schema,
             metadata: Some(metadata),
             manifests: planned.manifests,
             files_by_manifest: planned.files_by_manifest,
             data_files: planned.data_files,
+            delete_files: planned.delete_files,
             backend: None,
             last_prune: Mutex::new(PruneMetrics::default()),
         })
     }
 
-    /// Build from an Arrow schema and planned data files (tests / legacy).
+    /// Build from an Arrow schema and planned files (tests / legacy).
     pub fn new(schema: SchemaRef, files: Vec<DataFileEntry>) -> Result<Self> {
-        if files
-            .iter()
-            .any(|file| !matches!(file.content, DataFileContent::Data))
-        {
-            return Err(Error::unsupported(
-                "Iceberg snapshots with delete files are unsupported in M9",
-            ));
+        let mut data_files = Vec::new();
+        let mut delete_files = Vec::new();
+        for file in files {
+            match file.content {
+                DataFileContent::Data => data_files.push(file),
+                DataFileContent::PositionDeletes | DataFileContent::EqualityDeletes => {
+                    delete_files.push(file);
+                }
+            }
         }
         Ok(Self {
             schema,
             metadata: None,
             manifests: Vec::new(),
             files_by_manifest: BTreeMap::new(),
-            data_files: files,
+            data_files,
+            delete_files,
             backend: None,
             last_prune: Mutex::new(PruneMetrics::default()),
         })
@@ -265,6 +272,92 @@ fn read_parquet_bytes(bytes: Bytes, label: &str) -> Vec<DfResult<RecordBatch>> {
         .collect()
 }
 
+fn batches_or_err(batches: Vec<DfResult<RecordBatch>>) -> Result<Vec<RecordBatch>> {
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        out.push(batch.map_err(|e| Error::invalid_argument(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn apply_index_to_data_batches(
+    batches: Vec<RecordBatch>,
+    data_file: &DataFileEntry,
+    index: &DeleteIndex,
+) -> Result<Vec<RecordBatch>> {
+    if index.position_by_path.is_empty() && index.equality_groups.is_empty() {
+        return Ok(batches);
+    }
+    let mut offset = 0i64;
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let n = batch.num_rows() as i64;
+        let filtered = apply_deletes_to_batch(&batch, data_file, index, offset)?;
+        offset += n;
+        if filtered.num_rows() > 0 {
+            out.push(filtered);
+        }
+    }
+    Ok(out)
+}
+
+async fn build_delete_index(
+    delete_files: &[DataFileEntry],
+    data_files: &[DataFileEntry],
+    metadata: Option<&IcebergTableMetadata>,
+    backend: &Option<ScanBackend>,
+) -> Result<DeleteIndex> {
+    let mut index = DeleteIndex::default();
+    if delete_files.is_empty() {
+        return Ok(index);
+    }
+    let has_equality = delete_files
+        .iter()
+        .any(|f| f.content == DataFileContent::EqualityDeletes);
+    if has_equality {
+        let metadata = metadata.ok_or_else(|| {
+            Error::unsupported("Iceberg equality delete merge requires table metadata")
+        })?;
+        validate_equality_delete_fields(metadata, delete_files)?;
+    }
+
+    for delete in delete_files {
+        let batches = match backend {
+            Some(ScanBackend::Local {
+                sandbox,
+                table_root,
+            }) => {
+                let path =
+                    sandbox.resolve_existing(&delete.file_path, table_root, "delete file")?;
+                batches_or_err(read_parquet_file(&path))?
+            }
+            Some(ScanBackend::Object { reader, table_root }) => {
+                let bytes = reader
+                    .read_bytes(&delete.file_path, table_root, "delete file")
+                    .await?;
+                batches_or_err(read_parquet_bytes(bytes, &delete.file_path))?
+            }
+            None => {
+                let path = strip_file_uri(&delete.file_path);
+                batches_or_err(read_parquet_file(&path))?
+            }
+        };
+        match delete.content {
+            DataFileContent::PositionDeletes => {
+                ingest_position_delete_batches(&mut index, &batches, delete, data_files)?;
+            }
+            DataFileContent::EqualityDeletes => {
+                let metadata = metadata.ok_or_else(|| {
+                    Error::unsupported("Iceberg equality delete merge requires table metadata")
+                })?;
+                ingest_equality_delete_batches(&mut index, &batches, delete, metadata)?;
+            }
+            DataFileContent::Data => {}
+        }
+    }
+    Ok(index)
+}
+
 #[async_trait]
 impl TableProvider for IcebergTableProvider {
     fn schema(&self) -> SchemaRef {
@@ -290,15 +383,16 @@ impl TableProvider for IcebergTableProvider {
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         // Partition / stats pruning when we have full manifest metadata.
-        let (data_files, metrics) = match &self.metadata {
+        let (data_files, delete_files, metrics) = match &self.metadata {
             Some(metadata) if !self.manifests.is_empty() => {
                 let pruned =
                     prune_files(metadata, &self.manifests, &self.files_by_manifest, filters)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                (pruned.data_files, pruned.metrics)
+                (pruned.data_files, pruned.delete_files, pruned.metrics)
             }
             _ => (
                 self.data_files.clone(),
+                self.delete_files.clone(),
                 PruneMetrics {
                     manifests_total: 0,
                     manifests_pruned: 0,
@@ -309,7 +403,18 @@ impl TableProvider for IcebergTableProvider {
         };
         *self.last_prune.lock().unwrap() = metrics;
 
-        // Column projection stays with StreamingTableExec, as before M9-2B.
+        let index = build_delete_index(
+            &delete_files,
+            &data_files,
+            self.metadata.as_ref(),
+            &self.backend,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        // Read each data file, apply deletes, and emit pre-filtered batches.
+        // StreamingTableExec still owns column projection so SELECT lists that
+        // omit equality_ids columns stay correct after internal merge.
         let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::new();
         match &self.backend {
             Some(ScanBackend::Local {
@@ -320,9 +425,13 @@ impl TableProvider for IcebergTableProvider {
                     let path = sandbox
                         .resolve_existing(&file.file_path, table_root, "data file")
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                    partitions.push(Arc::new(ParquetFilePartition {
+                    let raw = batches_or_err(read_parquet_file(&path))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let filtered = apply_index_to_data_batches(raw, file, &index)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    partitions.push(Arc::new(BatchPartition {
                         schema: Arc::clone(&self.schema),
-                        path,
+                        batches: filtered,
                     }));
                 }
             }
@@ -332,26 +441,34 @@ impl TableProvider for IcebergTableProvider {
                         .read_bytes(&file.file_path, table_root, "data file")
                         .await
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                    partitions.push(Arc::new(ParquetBytesPartition {
+                    let raw = batches_or_err(read_parquet_bytes(bytes, &file.file_path))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let filtered = apply_index_to_data_batches(raw, file, &index)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    partitions.push(Arc::new(BatchPartition {
                         schema: Arc::clone(&self.schema),
-                        bytes,
-                        label: file.file_path.clone(),
+                        batches: filtered,
                     }));
                 }
             }
             None => {
                 for file in &data_files {
-                    partitions.push(Arc::new(ParquetFilePartition {
+                    let path = strip_file_uri(&file.file_path);
+                    let raw = batches_or_err(read_parquet_file(&path))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let filtered = apply_index_to_data_batches(raw, file, &index)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    partitions.push(Arc::new(BatchPartition {
                         schema: Arc::clone(&self.schema),
-                        path: strip_file_uri(&file.file_path),
+                        batches: filtered,
                     }));
                 }
             }
         }
         if partitions.is_empty() {
-            partitions.push(Arc::new(ParquetFilePartition {
+            partitions.push(Arc::new(BatchPartition {
                 schema: Arc::clone(&self.schema),
-                path: PathBuf::from("/dev/null"),
+                batches: Vec::new(),
             }));
         }
         Ok(Arc::new(StreamingTableExec::try_new(
@@ -366,42 +483,19 @@ impl TableProvider for IcebergTableProvider {
 }
 
 #[derive(Debug)]
-struct ParquetFilePartition {
+struct BatchPartition {
     schema: SchemaRef,
-    path: PathBuf,
+    batches: Vec<RecordBatch>,
 }
 
-impl PartitionStream for ParquetFilePartition {
+impl PartitionStream for BatchPartition {
     fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
-        let batches = if self.path.as_os_str() == "/dev/null" {
-            Vec::new()
-        } else {
-            read_parquet_file(&self.path)
-        };
-        Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)))
-    }
-}
-
-#[derive(Debug)]
-struct ParquetBytesPartition {
-    schema: SchemaRef,
-    bytes: Bytes,
-    label: String,
-}
-
-impl PartitionStream for ParquetBytesPartition {
-    fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let schema = Arc::clone(&self.schema);
-        let batches = read_parquet_bytes(self.bytes.clone(), &self.label);
+        let batches: Vec<DfResult<RecordBatch>> = self.batches.iter().cloned().map(Ok).collect();
         Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)))
     }
 }

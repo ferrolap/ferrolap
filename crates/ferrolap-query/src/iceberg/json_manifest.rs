@@ -53,14 +53,6 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
             partitions: Vec::new(),
         });
     }
-    if manifests
-        .iter()
-        .any(|entry| entry.content == ManifestContent::Deletes)
-    {
-        return Err(Error::unsupported(
-            "Iceberg delete manifests are unsupported in M9",
-        ));
-    }
     Ok(manifests)
 }
 
@@ -123,14 +115,6 @@ pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
             value_counts: Default::default(),
             null_value_counts: Default::default(),
         });
-    }
-    if files
-        .iter()
-        .any(|file| file.content != DataFileContent::Data)
-    {
-        return Err(Error::unsupported(
-            "Iceberg delete files are unsupported in M9",
-        ));
     }
     if files
         .iter()
