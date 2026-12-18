@@ -116,14 +116,39 @@ pub(super) async fn bind_tables(
                 }
                 continue;
             }
-            let provider = crate::iceberg::load_external_table_at(
-                source.catalog,
-                catalog_name,
-                namespace,
-                &table_name,
-                selector,
-            )
-            .await?;
+            // M9-5B：外部表上的 `$snapshots` / `$refs` 后缀（大小写不敏感）表示元数据表。
+            // 内部表不识别该后缀（上面的分支不会走到这里）。
+            let provider = if let Some((base_table, kind)) =
+                crate::iceberg::split_metadata_table_suffix(&table_name)
+            {
+                if selector != crate::iceberg::SnapshotSelector::Current {
+                    return Err(Error::unsupported(format!(
+                        "table version clause on metadata table '{catalog_name}.{namespace}.{table_name}' (${}) is unsupported",
+                        kind.suffix()
+                    )));
+                }
+                let metadata = crate::iceberg::load_external_table_metadata(
+                    source.catalog,
+                    catalog_name,
+                    namespace,
+                    base_table,
+                )
+                .await?;
+                crate::iceberg::metadata_tables::metadata_table(
+                    kind,
+                    &format!("{catalog_name}.{namespace}.{base_table}"),
+                    &metadata,
+                )?
+            } else {
+                crate::iceberg::load_external_table_at(
+                    source.catalog,
+                    catalog_name,
+                    namespace,
+                    &table_name,
+                    selector,
+                )
+                .await?
+            };
             external_tables.insert(key, (selector, provider));
             continue;
         }
@@ -215,6 +240,7 @@ pub(super) async fn bind_tables(
     }
 
     for ((catalog_name, namespace, table_name), (_selector, provider)) in external_tables {
+        let table_name_for_session = table_name.clone();
         let external_catalog = match session.catalog(&catalog_name) {
             Some(existing) => existing,
             None => {
@@ -239,9 +265,26 @@ pub(super) async fn bind_tables(
                 .map_err(query_error)?;
         }
         schemas.insert(
-            (format!("{catalog_name}.{namespace}"), table_name),
+            (format!("{catalog_name}.{namespace}"), table_name.clone()),
             provider.schema(),
         );
+        // `USE <catalog>.<namespace>` 把当前库记为 `<catalog>:::<namespace>`，
+        // 单段表名按默认 catalog `ferrolap` 下的该 schema 解析。把外部表同时登记到
+        // 这里，使 `USE` 之后的单段引用（含 M9-5B 的 `<table>$snapshots` / `<table>$refs`）
+        // 能找到已绑定的 provider。
+        let session_schema_name = format!("{catalog_name}:::{namespace}");
+        if database == Some(session_schema_name.as_str()) {
+            register_provider(
+                &catalog,
+                &session_schema_name,
+                table_name_for_session.clone(),
+                Arc::clone(&provider),
+            )?;
+            schemas.insert(
+                (session_schema_name, table_name_for_session),
+                provider.schema(),
+            );
+        }
     }
     register_views(session, &catalog, &mut schemas, views).await?;
     information_schema::register(
