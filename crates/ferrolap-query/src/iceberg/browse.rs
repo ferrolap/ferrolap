@@ -205,13 +205,17 @@ fn list_local_tables(
             continue;
         }
         // 跟随符号链接后仍须位于 warehouse 内，否则不视为表。
-        let Ok(child) = std::fs::canonicalize(entry.path()) else {
+        // 不存在（含悬空符号链接）按原规则跳过；权限不足等其他失败不能当作“不是表”，
+        // 向上返回错误：SHOW TABLES 直接报错，information_schema 按单个目录失败降级为警告。
+        let Some(child) = resolve_listing_path(&entry.path(), "table directory")? else {
             continue;
         };
         if !child.starts_with(sandbox.root()) || !child.is_dir() {
             continue;
         }
-        let Ok(metadata_dir) = std::fs::canonicalize(child.join("metadata")) else {
+        let Some(metadata_dir) =
+            resolve_listing_path(&child.join("metadata"), "metadata directory")?
+        else {
             continue;
         };
         if metadata_dir.starts_with(sandbox.root()) && metadata_dir.is_dir() {
@@ -219,6 +223,29 @@ fn list_local_tables(
         }
     }
     Ok(tables)
+}
+
+/// 解析本地列举条目的真实路径。
+///
+/// 路径不存在（`NotFound`，含悬空符号链接）或路径中有非目录成分（`NotADirectory`）时
+/// 返回 `Ok(None)`，调用方按“不是表”跳过；权限不足等其他 I/O 失败返回错误，
+/// 避免静默漏掉表。指向 warehouse 之外的符号链接能正常解析，由调用方按沙箱规则排除。
+fn resolve_listing_path(path: &std::path::Path, what: &str) -> Result<Option<std::path::PathBuf>> {
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(Error::invalid_argument(format!(
+            "cannot access Iceberg {what} {}: {error}",
+            path.display()
+        ))),
+    }
 }
 
 /// 取列举结果中的最后一段名字（S3 返回完整 key 或前缀）。

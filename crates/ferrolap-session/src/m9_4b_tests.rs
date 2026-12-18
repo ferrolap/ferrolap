@@ -1006,3 +1006,91 @@ async fn m9_4b_followup_s3_child_listing_failure_is_not_silently_omitted() {
     let w = warnings(&session).await;
     assert!(w.iter().any(|m| m.contains("ices3")), "{w:?}");
 }
+
+/// 评审非阻塞意见 2：表目录无法访问（权限 000）时，不能静默漏掉该表；
+/// 不存在的 metadata、悬空符号链接、指向 warehouse 外的符号链接仍按原规则跳过。
+#[tokio::test]
+async fn m9_4b_followup_unreadable_table_dir_is_not_silently_omitted() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = scratch("unreadable-table");
+    let wh = tmp.join("wh");
+    let outside = tmp.join("outside");
+    write_local_table(&wh, "ns", "t1");
+    write_local_table(&wh, "ns", "locked_t");
+    write_local_table(&outside, "ns", "secret");
+    // 没有 metadata 目录的普通目录：不是表。
+    fs::create_dir_all(wh.join("ns").join("not_a_table")).unwrap();
+    // 悬空符号链接：不是表。
+    std::os::unix::fs::symlink(wh.join("missing"), wh.join("ns").join("dangling")).unwrap();
+    // 指向 warehouse 外的表符号链接：按沙箱规则排除。
+    std::os::unix::fs::symlink(
+        outside.join("ns").join("secret"),
+        wh.join("ns").join("linked_t"),
+    )
+    .unwrap();
+    // metadata 是指向 warehouse 外的符号链接：按沙箱规则排除。
+    write_local_table(&wh, "ns", "meta_out");
+    let meta_out = wh.join("ns").join("meta_out").join("metadata");
+    fs::remove_dir_all(&meta_out).unwrap();
+    std::os::unix::fs::symlink(
+        outside.join("ns").join("secret").join("metadata"),
+        &meta_out,
+    )
+    .unwrap();
+
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            wh.display()
+        ))
+        .await
+        .unwrap();
+    session.execute_sql("CREATE DATABASE app").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE app.inner_t (id BIGINT)")
+        .await
+        .unwrap();
+
+    // 基线：locked_t 与 t1，其余条目按原规则跳过。
+    assert_eq!(
+        first_col(&session, "SHOW TABLES FROM ice.ns").await,
+        vec!["locked_t", "t1"]
+    );
+
+    let locked = wh.join("ns").join("locked_t");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let direct = session.execute_sql("SHOW TABLES FROM ice.ns").await;
+    let listed = first_col(
+        &session,
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA LIKE 'ice.%' OR TABLE_SCHEMA = 'app'",
+    )
+    .await;
+    let w = warnings(&session).await;
+    let codes = rows_of(&session, "SHOW WARNINGS")
+        .await
+        .1
+        .into_iter()
+        .map(|r| r[1].clone().unwrap_or_default())
+        .collect::<Vec<_>>();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        direct.is_err(),
+        "unreadable table directory must fail SHOW TABLES instead of omitting the table"
+    );
+    assert_eq!(listed, vec!["inner_t"]);
+    assert!(w.iter().any(|m| m.contains("'ice'")), "{w:?}");
+    assert!(
+        !codes.is_empty() && codes.iter().all(|c| c == "1105"),
+        "{codes:?}"
+    );
+
+    // 恢复权限后，locked_t 与 t1 都列出，其余条目仍被跳过。
+    assert_eq!(
+        first_col(&session, "SHOW TABLES FROM ice.ns").await,
+        vec!["locked_t", "t1"]
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}

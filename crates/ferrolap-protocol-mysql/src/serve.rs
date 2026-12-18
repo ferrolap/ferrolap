@@ -154,6 +154,8 @@ struct ConnectionState {
     /// Tracks prepared parameter counts and rewrites all-NULL EXECUTE frames.
     stmt_fixup: Arc<StmtExecuteFixup>,
     /// 当前语句诊断区的警告数，写入结果集结束包（M9-4B 评审意见 1）。
+    /// 每个命令开始时清零，只有 COM_QUERY / COM_STMT_EXECUTE 在执行后重新记录，
+    /// 因此 PREPARE、FIELD_LIST、INIT_DB、PING 等命令的结束包不会带上一条语句的警告数。
     warning_count: AtomicU16,
 }
 
@@ -182,6 +184,11 @@ impl ConnectionState {
             warning_count: AtomicU16::new(0),
         }
     }
+    /// 命令开始：连接级警告数只属于本次命令，先清零。
+    fn begin_command(&self) {
+        self.warning_count.store(0, Ordering::Relaxed);
+    }
+
     fn begin_query(&self, sql: &str) -> io::Result<ProtocolStatement<'_>> {
         let statement = self.connection.begin(sql).ok_or_else(connection_killed)?;
         *lock_mutex(&self.write_cancel) = Some(statement.cancel().cancelled());
@@ -302,6 +309,7 @@ where
         query: &'a str,
         info: StatementMetaWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        self.state.begin_command();
         respond(&self.state, run_prepare(&self.state, query, info)).await
     }
 
@@ -311,10 +319,12 @@ where
         params: ParamParser<'a>,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        self.state.begin_command();
         respond(&self.state, run_execute(&self.state, id, params, results)).await
     }
 
     async fn on_close(&mut self, stmt: u32) {
+        self.state.begin_command();
         self.state.stmt_fixup.forget(stmt);
         let session = lock_mutex(&self.state.session).as_ref().copied();
         if let Some(session) = session {
@@ -331,6 +341,7 @@ where
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        self.state.begin_command();
         respond(&self.state, run_query(&self.state, query, results)).await
     }
 
@@ -338,6 +349,7 @@ where
         &'a mut self,
         results: QueryResultWriter<'a, W>,
     ) -> io::Result<()> {
+        // on_query 会清零警告数。
         self.on_query("SHOW PROCESSLIST", results).await
     }
 
@@ -346,6 +358,7 @@ where
         id: u32,
         writer: ProcessKillWriter<'a, W>,
     ) -> io::Result<()> {
+        self.state.begin_command();
         respond(&self.state, run_process_kill(&self.state, id, writer)).await
     }
 
@@ -355,6 +368,7 @@ where
         wildcard: &'a str,
         writer: ListFieldsWriter<'a, W>,
     ) -> io::Result<()> {
+        self.state.begin_command();
         match list_fields(&self.state, table, wildcard).await {
             Ok(columns) => writer.finish(&columns).await,
             Err(error) => {
@@ -370,6 +384,7 @@ where
         schema: &'a str,
         writer: InitWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        self.state.begin_command();
         respond(&self.state, run_init_db(&self.state, schema, writer)).await
     }
 }
@@ -1576,6 +1591,10 @@ struct QueryWrite<W> {
     /// 正在拼装的包。
     assembling: Vec<u8>,
     assemble_need: usize,
+    /// 延迟路径：包边界上只收到部分包头（不足 4 字节）时暂存的字节，凑齐后再解析长度。
+    header_prefix: Vec<u8>,
+    /// 直写路径：包边界处已直写但不足 4 字节的包头字节。
+    direct_header: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
@@ -1618,10 +1637,31 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let writer = self.get_mut();
-        if !writer.held.is_empty() || !writer.pending.is_empty() || !writer.assembling.is_empty() {
+        if !writer.held.is_empty()
+            || !writer.pending.is_empty()
+            || !writer.assembling.is_empty()
+            || !writer.header_prefix.is_empty()
+        {
             // 命令结束时 opensrv flush：此时暂存的最后一个包就是响应的最后一个包。
             ready!(writer.poll_drain_pending(cx))?;
-            writer.release_held();
+            // 若仍有未拼完的包（不完整的包头或负载），它排在暂存包之后，暂存包不是最后一个包，
+            // 不能按结束包回填。
+            let incomplete = !writer.assembling.is_empty() || !writer.header_prefix.is_empty();
+            if incomplete {
+                writer.release_held_unpatched();
+            } else {
+                writer.release_held();
+            }
+            // 未拼完的字节按原样写出，不丢弃；后续字节继续属于同一个包。
+            if !writer.header_prefix.is_empty() {
+                let prefix = std::mem::take(&mut writer.header_prefix);
+                writer.pending.extend_from_slice(&prefix);
+            }
+            if !writer.assembling.is_empty() {
+                let partial = std::mem::take(&mut writer.assembling);
+                writer.pending.extend_from_slice(&partial);
+                writer.assemble_need = 0;
+            }
             ready!(writer.poll_drain_pending(cx))?;
             ready!(writer.poll_drain_pending(cx))?;
         }
@@ -1646,6 +1686,7 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
             || !self.held.is_empty()
             || !self.pending.is_empty()
             || !self.assembling.is_empty()
+            || !self.header_prefix.is_empty()
     }
 
     fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1671,6 +1712,15 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
         let warnings = self.state.warning_count.load(Ordering::Relaxed);
         if warnings != 0 && !self.state.handshake_pending.load(Ordering::Relaxed) {
             patch_terminator_warnings(&mut self.held, warnings);
+        }
+        self.pending.extend_from_slice(&self.held);
+        self.held.clear();
+    }
+
+    /// 放出暂存包但不回填警告数。
+    fn release_held_unpatched(&mut self) {
+        if self.held.is_empty() {
+            return;
         }
         self.pending.extend_from_slice(&self.held);
         self.held.clear();
@@ -1730,40 +1780,54 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
                 )));
             }
         }
-        if cancelled && self.remaining == 0 && !self.continuation {
+        if cancelled
+            && self.remaining == 0
+            && !self.continuation
+            && self.header_prefix.is_empty()
+            && buf.len() >= 4
+        {
             return self.poll_interrupted_delayed(cx, buf);
         }
 
         // 与直写路径相同的包边界跟踪。
         if self.remaining == 0 {
-            if buf.len() < 4 {
-                // 包头被拆开写出时无法判断边界，退化为直写：先放出暂存包。
-                ready!(self.poll_drain_pending(cx))?;
-                self.release_held();
-                ready!(self.poll_drain_pending(cx))?;
-                let written = ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
-                return Poll::Ready(Ok(written));
+            // 包头可能被拆开写出：先暂存不足 4 字节的部分，凑齐后再解析长度，
+            // 不直写，避免后续字节被当成新包头。
+            let prefix = self.header_prefix.len();
+            if prefix + buf.len() < 4 {
+                self.header_prefix.extend_from_slice(buf);
+                return Poll::Ready(Ok(buf.len()));
             }
-            let len = u32::from_le_bytes([buf[0], buf[1], buf[2], 0]) as usize;
-            self.remaining = len + 4;
+            let mut header = [0u8; 4];
+            header[..prefix].copy_from_slice(&self.header_prefix);
+            header[prefix..].copy_from_slice(&buf[..4 - prefix]);
+            self.header_prefix.clear();
+            let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
             self.continuation = len == opensrv_mysql::U24_MAX;
             self.assemble_need = len + 4;
+            self.assembling.extend_from_slice(&header);
+            let rest = &buf[4 - prefix..];
+            let take = rest.len().min(len);
+            self.assembling.extend_from_slice(&rest[..take]);
+            self.remaining = len - take;
+            self.finish_assembled_packet();
+            return Poll::Ready(Ok(4 - prefix + take));
         }
         let take = buf.len().min(self.remaining);
         self.assembling.extend_from_slice(&buf[..take]);
         self.remaining -= take;
+        self.finish_assembled_packet();
+        Poll::Ready(Ok(take))
+    }
+
+    /// 当前物理包写完时，若逻辑消息也结束，则上一个暂存包后面还有包，放出它，
+    /// 并把本包暂存为新的“最后一个包”。满长块之后还有续块，逻辑消息未结束，保持拼装。
+    fn finish_assembled_packet(&mut self) {
         if self.remaining == 0 && !self.continuation {
-            // 一个完整逻辑包结束：上一个暂存包后面还有包，可以放出。
             self.release_held();
             self.held = std::mem::take(&mut self.assembling);
             self.assemble_need = 0;
-        } else if self.remaining == 0 && self.continuation {
-            // 满长块之后还有续块，逻辑消息未结束。
         }
-        if self.remaining == 0 && self.continuation {
-            // 续块开始前无法知道是否结束，保持拼装。
-        }
-        Poll::Ready(Ok(take))
     }
 
     fn poll_packet(
@@ -1790,7 +1854,12 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
                 )));
             }
         }
-        if cancelled && self.remaining == 0 && !self.continuation {
+        if cancelled
+            && self.remaining == 0
+            && !self.continuation
+            && self.direct_header.is_empty()
+            && header.len() >= 4
+        {
             // 仅在逻辑消息边界用尚未写出的包的序号发送 ERR。
             // 满长块后由 opensrv 继续写同一消息，直到短包或空续包收尾。
             let (packet, offset) = self
@@ -1811,11 +1880,23 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
         let written = ready!(write(&mut self.inner, cx))?;
         if written != 0 {
             if self.remaining == 0 {
-                let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
-                self.remaining = len + 4;
-                self.continuation = len == opensrv_mysql::U24_MAX;
+                // `header` 是本次写出内容的开头，即包边界上的包头（或其剩余部分）。
+                // 包头可能被拆开写出：累计已写出的包头字节，凑齐 4 字节后再解析长度，
+                // 避免把后续字节当成新包头。
+                let prefix = self.direct_header.len();
+                if prefix + written >= 4 && header.len() >= 4 - prefix {
+                    let mut bytes = std::mem::take(&mut self.direct_header);
+                    bytes.extend_from_slice(&header[..4 - prefix]);
+                    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]) as usize;
+                    self.continuation = len == opensrv_mysql::U24_MAX;
+                    self.remaining = (len + 4).saturating_sub(prefix + written);
+                } else {
+                    let end = header.len().min(written);
+                    self.direct_header.extend_from_slice(&header[..end]);
+                }
+            } else {
+                self.remaining = self.remaining.saturating_sub(written);
             }
-            self.remaining -= written;
         }
         Poll::Ready(Ok(written))
     }
@@ -1906,6 +1987,8 @@ async fn drive_connection(
                 held: Vec::new(),
                 assembling: Vec::new(),
                 assemble_need: 0,
+                header_prefix: Vec::new(),
+                direct_header: Vec::new(),
             },
             &IntermediaryOptions {
                 process_use_statement_on_query: true,
@@ -2752,6 +2835,8 @@ mod tests {
             held: Vec::new(),
             assembling: Vec::new(),
             assemble_need: 0,
+            header_prefix: Vec::new(),
+            direct_header: Vec::new(),
         };
         let row = [8, 0, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8];
         let next_header = [5, 0, 0, 3];
@@ -2815,6 +2900,8 @@ mod tests {
             held: Vec::new(),
             assembling: Vec::new(),
             assemble_need: 0,
+            header_prefix: Vec::new(),
+            direct_header: Vec::new(),
         };
         let mut full = vec![b'x'; opensrv_mysql::U24_MAX + 4];
         full[..4].copy_from_slice(&[255, 255, 255, 255]);
@@ -2869,6 +2956,8 @@ mod tests {
             held: Vec::new(),
             assembling: Vec::new(),
             assemble_need: 0,
+            header_prefix: Vec::new(),
+            direct_header: Vec::new(),
         };
         // 完整的旧包恰好填满缓冲，后续 1317 连首字节也无法写出。
         writer.write_all(&[4, 0, 0, 1, 0, 0, 0, 0]).await.unwrap();
@@ -3318,6 +3407,62 @@ mod tests {
         let cleanups = CleanupRegistry::new();
         stop_connections(&shutdown, vec![task], &cleanups).await;
         assert!(finished.load(Ordering::SeqCst));
+    }
+
+    /// 评审非阻塞意见 4：延迟路径上包头被拆成不足 4 字节写出时，后续字节仍按正确的包边界解析，
+    /// 结束包照常回填警告数；flush 时未拼完的字节不会被丢弃。
+    #[tokio::test]
+    async fn followup_split_packet_header_keeps_boundaries() {
+        use tokio::io::AsyncWriteExt;
+        let (inner, mut client) = tokio::io::duplex(4096);
+        let state = Arc::new(test_state(
+            Arc::new(RecordingBackend::allowing()),
+            CleanupRegistry::new(),
+        ));
+        state.warning_count.store(3, Ordering::Relaxed);
+        let mut writer = QueryWrite {
+            inner,
+            state: Arc::clone(&state),
+            remaining: 0,
+            continuation: false,
+            interruption: None,
+            interruption_deadline: None,
+            pending: Vec::new(),
+            pending_offset: 0,
+            held: Vec::new(),
+            assembling: Vec::new(),
+            assemble_need: 0,
+            header_prefix: Vec::new(),
+            direct_header: Vec::new(),
+        };
+        let row = [3u8, 0, 0, 1, b'\x01', b'a', b'b'];
+        let eof = [5u8, 0, 0, 2, 0xfe, 0, 0, 2, 0];
+        // 行包的包头拆成 1 + 3 字节写出。
+        writer.write_all(&row[..1]).await.unwrap();
+        writer.write_all(&row[1..]).await.unwrap();
+        // EOF 包头拆成 2 + 2 字节，负载再拆开。
+        writer.write_all(&eof[..2]).await.unwrap();
+        writer.write_all(&eof[2..6]).await.unwrap();
+        writer.write_all(&eof[6..]).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut got = vec![0u8; row.len() + eof.len()];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..row.len()], &row);
+        let mut expected_eof = eof;
+        expected_eof[5] = 3;
+        assert_eq!(&got[row.len()..], &expected_eof);
+
+        // flush 发生在只收到部分包头时：已收到的字节原样写出，不丢弃。
+        writer.write_all(&row[..2]).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut partial = vec![0u8; 2];
+        client.read_exact(&mut partial).await.unwrap();
+        assert_eq!(partial, row[..2]);
+        writer.write_all(&row[2..]).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut rest = vec![0u8; row.len() - 2];
+        client.read_exact(&mut rest).await.unwrap();
+        assert_eq!(rest, row[2..]);
     }
 
     #[test]
