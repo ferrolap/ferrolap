@@ -84,10 +84,17 @@ pub(super) async fn register(
         tables.extend(store.list_tables(db.id).await?);
     }
 
+    // M9-4B：tables / columns 追加外部表行。
+    let external = if canonical.contains("tables") || canonical.contains("columns") {
+        external_rows(store).await
+    } else {
+        Vec::new()
+    };
+
     let providers = [
         ("schemata", schemata_table(&databases)?),
-        ("tables", tables_table(&databases, &tables)?),
-        ("columns", columns_table(&databases, &tables)?),
+        ("tables", tables_table(&databases, &tables, &external)?),
+        ("columns", columns_table(&databases, &tables, &external)?),
         ("statistics", statistics_table(&databases, &tables)?),
         (
             "key_column_usage",
@@ -168,6 +175,7 @@ fn schemata_table(databases: &[ferrolap_catalog::DatabaseMeta]) -> Result<Arc<dy
 fn tables_table(
     databases: &[ferrolap_catalog::DatabaseMeta],
     tables: &[TableMeta],
+    external: &[ExternalTableRow],
 ) -> Result<Arc<dyn TableProvider>> {
     let mut schema_col = Vec::new();
     let mut name_col = Vec::new();
@@ -184,6 +192,11 @@ fn tables_table(
         };
         schema_col.push(db.name.clone());
         name_col.push(table.name.clone());
+        type_col.push("BASE TABLE".to_owned());
+    }
+    for table in external {
+        schema_col.push(table.schema.clone());
+        name_col.push(table.table.clone());
         type_col.push("BASE TABLE".to_owned());
     }
 
@@ -241,6 +254,7 @@ fn tables_table(
 fn columns_table(
     databases: &[ferrolap_catalog::DatabaseMeta],
     tables: &[TableMeta],
+    external: &[ExternalTableRow],
 ) -> Result<Arc<dyn TableProvider>> {
     let mut rows = Vec::new();
     push_virtual_columns(&mut rows);
@@ -260,6 +274,49 @@ fn columns_table(
                 ""
             };
             rows.push(user_column_row(&db.name, &table.name, index, column, key));
+        }
+    }
+    for table in external {
+        for (index, field) in table.columns.iter().enumerate() {
+            let logical = arrow_to_logical(field.data_type());
+            let (
+                data_type,
+                char_max,
+                char_octet,
+                numeric_precision,
+                numeric_scale,
+                datetime_precision,
+            ) = match &logical {
+                Some(logical) => type_attributes(logical),
+                None => ("", None, None, None, None, None),
+            };
+            let (charset, collation) = match &logical {
+                Some(
+                    LogicalType::Char { .. }
+                    | LogicalType::Varchar { .. }
+                    | LogicalType::String
+                    | LogicalType::Json,
+                ) => (Some(CHARSET.to_owned()), Some(COLLATION.to_owned())),
+                _ => (None, None),
+            };
+            rows.push(ColumnRow {
+                schema: table.schema.clone(),
+                table: table.table.clone(),
+                name: field.name().clone(),
+                position: (index + 1) as i64,
+                nullable: if field.is_nullable() { "YES" } else { "NO" }.to_owned(),
+                data_type: data_type.to_owned(),
+                char_max,
+                char_octet,
+                numeric_precision,
+                numeric_scale,
+                datetime_precision,
+                charset,
+                collation,
+                column_type: external_column_type(field.data_type()),
+                column_key: String::new(),
+                comment: String::new(),
+            });
         }
     }
     build_columns_batch(rows)
@@ -953,6 +1010,90 @@ fn i64_col(values: Vec<Option<i64>>) -> ArrayRef {
 
 fn null_i64_col(n: usize) -> ArrayRef {
     Arc::new(Int64Array::from(vec![None; n]))
+}
+
+/// 外部表在 `information_schema` 中的一行（含当前 schema 的列）。
+struct ExternalTableRow {
+    /// `<catalog>.<namespace>`。
+    schema: String,
+    table: String,
+    columns: Vec<datafusion::arrow::datatypes::FieldRef>,
+}
+
+/// 列举全部外部目录的表。单个目录失败时该目录的行缺席并记录警告，
+/// 不影响内部表结果（M9-4B 架构裁定）。
+async fn external_rows(store: &dyn CatalogStore) -> Vec<ExternalTableRow> {
+    let catalogs = match store.list_external_catalogs().await {
+        Ok(catalogs) => catalogs,
+        Err(error) => {
+            crate::push_statement_warning(format!(
+                "cannot list external catalogs for information_schema: {error}"
+            ));
+            return Vec::new();
+        }
+    };
+    let mut rows = Vec::new();
+    for meta in catalogs {
+        let listed = crate::iceberg::list_external_catalog_tables(&meta.name, &meta).await;
+        let listed = match listed {
+            Ok(listed) => listed,
+            Err(error) => {
+                crate::push_statement_warning(format!(
+                    "external catalog '{}' omitted from information_schema: {error}",
+                    meta.name
+                ));
+                continue;
+            }
+        };
+        for (namespace, table) in listed {
+            match crate::iceberg::external_table_schema(store, &meta.name, &namespace, &table).await
+            {
+                Ok(schema) => rows.push(ExternalTableRow {
+                    schema: format!("{}.{}", meta.name, namespace),
+                    table,
+                    columns: schema.fields().iter().cloned().collect(),
+                }),
+                Err(error) => {
+                    crate::push_statement_warning(format!(
+                        "external table '{}.{}.{}' omitted from information_schema: {error}",
+                        meta.name, namespace, table
+                    ));
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// 外部表 Arrow 类型对应的内部逻辑类型（与 `SHOW COLUMNS` 类型文本一致）。
+pub(crate) fn arrow_to_logical(
+    data_type: &datafusion::arrow::datatypes::DataType,
+) -> Option<LogicalType> {
+    use datafusion::arrow::datatypes::{DataType, TimeUnit};
+    Some(match data_type {
+        DataType::Boolean => LogicalType::Boolean,
+        DataType::Int32 => LogicalType::Int,
+        DataType::Int64 => LogicalType::BigInt,
+        DataType::Float32 => LogicalType::Float32,
+        DataType::Float64 => LogicalType::Float64,
+        DataType::Decimal128(precision, scale) => LogicalType::Decimal {
+            precision: *precision,
+            scale: *scale,
+        },
+        DataType::Date32 => LogicalType::Date,
+        DataType::Timestamp(TimeUnit::Microsecond, _) => LogicalType::Datetime,
+        DataType::Utf8 => LogicalType::String,
+        DataType::Binary => LogicalType::Varbinary,
+        _ => return None,
+    })
+}
+
+/// 外部表列在 `SHOW COLUMNS` / `information_schema.columns` 中的类型文本。
+pub fn external_column_type(data_type: &datafusion::arrow::datatypes::DataType) -> String {
+    match arrow_to_logical(data_type) {
+        Some(logical) => logical.to_string(),
+        None => data_type.to_string(),
+    }
 }
 
 #[cfg(test)]

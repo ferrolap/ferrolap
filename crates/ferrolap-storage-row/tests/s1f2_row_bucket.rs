@@ -930,3 +930,195 @@ async fn row_store_apply_routes_upserts_by_bucket() {
     }
     assert_eq!(seen, 16);
 }
+
+async fn lookup_k_values(h: &Harness, ids: &[i64]) -> Vec<(bool, Option<i64>)> {
+    let handle = h.handle();
+    let head = h.head().await;
+    let snap = handle.load_snapshot(&head).await.unwrap();
+    let (rows, found) = handle
+        .point_lookup()
+        .unwrap()
+        .lookup(&key_batch(ids), snap.as_ref(), &[1])
+        .await
+        .unwrap();
+    let ks = rows
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    (0..ids.len())
+        .map(|i| {
+            (
+                found.value(i),
+                if found.value(i) {
+                    Some(ks.value(i))
+                } else {
+                    None
+                },
+            )
+        })
+        .collect()
+}
+
+/// S1-F1 缓存与 S1-F2 分桶同时存在：多个 bucket 的 RowSegment 被反复点查与扫描时，
+/// 各 bucket 的段命中各自的页缓存（页缓存键为文件 id + 页号，各 bucket 的段是不同文件），
+/// 结果正确；Compaction 按 bucket 归并后，新段同样被正确缓存与读取。
+#[tokio::test]
+async fn serving_cache_keeps_bucketed_segments_separate_and_correct() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+
+    /// 计数型对象存储：统计 .row 文件的 GET 次数。
+    #[derive(Debug)]
+    struct RowGetCounter {
+        inner: Arc<dyn ObjectStore>,
+        row_gets: AtomicUsize,
+    }
+
+    impl std::fmt::Display for RowGetCounter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("RowGetCounter")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RowGetCounter {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if location.as_ref().ends_with(".row") {
+                self.row_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> object_store::Result<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+    use object_store::RenameOptions;
+
+    const N: u32 = 4;
+    let meta: Arc<dyn MetaStore> = Arc::new(MemMetaStore::new());
+    let format = RowFormat::new(Arc::clone(&meta));
+    let counter = Arc::new(RowGetCounter {
+        inner: Arc::new(InMemory::new()),
+        row_gets: AtomicUsize::new(0),
+    });
+    let store: Arc<dyn ObjectStore> = Arc::clone(&counter) as Arc<dyn ObjectStore>;
+    let table = pk_table(
+        78,
+        BucketScheme::Hash {
+            columns: vec![ColumnId(2)],
+            buckets: N,
+        },
+    );
+    let head = format.create(&table, Arc::clone(&store)).await.unwrap();
+    publish_head(meta.as_ref(), table.id, &head).await;
+    let h = Harness {
+        meta,
+        format,
+        store,
+        table,
+    };
+
+    // 多次写入，同一 bucket 在不同提交中各有一段。
+    for txn in 1..=3u64 {
+        let ids: Vec<i64> = ((txn as i64 - 1) * 12..txn as i64 * 12).collect();
+        h.write_commit(txn, WriteSource::Insert, id_batch(&h.table, &ids))
+            .await;
+    }
+    let segments = h.files(ManifestKind::RowSegment).await;
+    let buckets = sorted_buckets(&segments);
+    assert!(buckets.len() > 1, "应分布到多个 bucket");
+    let paths: BTreeSet<&str> = segments.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths.len(), segments.len(), "各 bucket 的段是不同文件");
+
+    let ids: Vec<i64> = (0..36).collect();
+    let expect: Vec<(bool, Option<i64>)> = ids.iter().map(|i| (true, Some(*i))).collect();
+    let first = lookup_k_values(&h, &ids).await;
+    assert_eq!(first, expect);
+    let after_first = counter.row_gets.load(Ordering::SeqCst);
+    assert!(
+        after_first >= buckets.len(),
+        "首次点查应读取各 bucket 的段: {after_first}"
+    );
+    for _ in 0..3 {
+        assert_eq!(lookup_k_values(&h, &ids).await, expect);
+    }
+    assert_eq!(
+        counter.row_gets.load(Ordering::SeqCst),
+        after_first,
+        "重复点查应命中各 bucket 段自己的页缓存"
+    );
+    let cache = h.format.serving_cache();
+    assert!(cache.page_len_for_test() >= segments.len());
+
+    // Compaction 按 bucket 归并后，新段被正确读取并缓存。
+    let scan_before = h.scan_rows(&h.handle()).await;
+    h.compact(100).await;
+    let after = h.files(ManifestKind::RowSegment).await;
+    assert_eq!(after.len(), sorted_buckets(&after).len());
+    assert_eq!(sorted_buckets(&after), buckets);
+    let gets_before = counter.row_gets.load(Ordering::SeqCst);
+    assert_eq!(lookup_k_values(&h, &ids).await, expect);
+    let gets_loaded = counter.row_gets.load(Ordering::SeqCst);
+    assert!(gets_loaded > gets_before, "Compaction 输出的新段首次读取");
+    assert_eq!(lookup_k_values(&h, &ids).await, expect);
+    assert_eq!(counter.row_gets.load(Ordering::SeqCst), gets_loaded);
+    assert_eq!(h.scan_rows(&h.handle()).await, scan_before);
+    for (bucket, row) in h.segment_rows().await {
+        assert_eq!(bucket, expect_bigint_bucket(row.k, N));
+    }
+}

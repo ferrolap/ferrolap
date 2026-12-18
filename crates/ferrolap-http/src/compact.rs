@@ -197,7 +197,11 @@ mod tests {
                 assert_eq!(started["Status"], "Success", "{pair:?}");
                 assert_eq!(running["Status"], "Success", "{pair:?}");
                 let txn = started["TxnId"].as_u64().expect("started txn");
-                assert_eq!(running["TxnId"].as_u64(), Some(txn), "{pair:?}");
+                // 后台任务多轮归并时会先登记下一轮事务再提交本轮；AlreadyRunning
+                // 返回的是该表当前进行中的维护事务编号，可能是 Started 之后的
+                // 接替事务，因此只要求它不早于 Started 返回的编号。
+                let running_txn = running["TxnId"].as_u64().expect("already running txn");
+                assert!(running_txn >= txn, "{pair:?}");
                 saw = Some(txn);
                 break;
             }

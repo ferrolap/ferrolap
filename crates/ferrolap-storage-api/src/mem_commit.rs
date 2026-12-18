@@ -517,6 +517,12 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 AfterHeadRead::Proceed => {}
                 AfterHeadRead::Retry => continue,
             }
+            // 嵌入式引擎为 MemEngine 行存 INSERT 族提交附加的钩子（唯一键复检）。
+            if let Some(extra) = extra_commit_hooks()
+                && extra.after_head_read(table, &head).await? == AfterHeadRead::Retry
+            {
+                continue;
+            }
             if head.data_epoch != pending.expected_data_epoch {
                 return Err(Error::conflict("data_epoch changed since writer bind"));
             }

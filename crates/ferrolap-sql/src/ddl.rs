@@ -956,6 +956,44 @@ fn validate_keys(
     Ok(key)
 }
 
+/// M9-4B：`SHOW` / `DESC` 的表名，允许三段名 `<catalog>.<namespace>.<table>`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShowTableName {
+    /// 未限定或一段库名限定的内部表名（沿用 [`table_name`] 规则）。
+    Internal(TableName),
+    /// 三段名指向的外部表。
+    External {
+        /// 外部目录名。
+        catalog: String,
+        /// 命名空间。
+        namespace: String,
+        /// 表名。
+        table: String,
+    },
+}
+
+/// 解析 `DESC` / `SHOW COLUMNS` / `SHOW CREATE TABLE` 的表名：一、二段名沿用
+/// [`table_name`]；三段名解析为外部表。其他语句不使用本函数。
+pub fn show_table_name(name: &ObjectName) -> Result<ShowTableName> {
+    if let [catalog, namespace, table] = name.0.as_slice() {
+        let part = |p: &sqlparser::ast::ObjectNamePart, what: &str| -> Result<String> {
+            p.as_ident()
+                .map(|ident| ident.value.clone())
+                .ok_or_else(|| invalid(format!("expected a {what} identifier")))
+        };
+        return Ok(ShowTableName::External {
+            catalog: part(catalog, "catalog")?,
+            namespace: part(namespace, "namespace")?,
+            table: part(table, "table")?,
+        });
+    }
+    table_name(name).map(ShowTableName::Internal)
+}
+
+/// M9-4B §3.1 第 6 条：`iceberg_rest` 只提供 `credential`、未提供 `token` 时，
+/// `CREATE EXTERNAL CATALOG` 返回 `Unsupported`。
+const REST_CREDENTIAL_ONLY_MESSAGE: &str = "iceberg_rest external catalog with only 'credential' is unsupported: OAuth2 client credentials flow is not supported yet; provide 'token' instead";
+
 fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
     let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
     let name = parser.parse_object_name(false)?;
@@ -974,6 +1012,12 @@ fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
     })?;
     // M9-2C §4.1: static checks at parse time so illegal catalogs never reach MetaStore.
     validate_external_catalog_properties(kind, &properties)?;
+    if kind == ExternalCatalogKind::IcebergRest
+        && properties.contains_key("credential")
+        && !properties.contains_key("token")
+    {
+        return Err(Error::unsupported(REST_CREDENTIAL_ONLY_MESSAGE).into());
+    }
     let ddl = Ddl::CreateExternalCatalog {
         name,
         if_not_exists,
