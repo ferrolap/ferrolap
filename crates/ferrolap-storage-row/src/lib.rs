@@ -9,11 +9,16 @@
 //! 1062 / 23000）、按主键墓碑 DELETE、PointLookup 与全表快照扫描。
 //! 与列存共用 t/head 提交点（MemCommitter）。
 //!
+//! 行存写入与 Compaction 按 `BUCKET_SCHEME_V1` 分桶见 bucket 模块（S1-F2）：只有 RowSegment
+//! 按 bucket 切分，PkIndex 保持全局。存量约定：S1-F2 之前写入的行表文件均为 `bucket_id = 0`，
+//! Compaction 前继续按 bucket 0 参与扫描分配；Compaction 后 HASH 分布按分布列重新分桶，
+//! RANDOM 分布沿用来源段的 bucket（存量 RANDOM 文件仍为 bucket 0）。
 //! 行存 Compaction / 墓碑回收见 compaction 模块（S1-D1）；不做列存 DelVector、Hybrid、多表 2PC（Issue 110）。
 //! 不改：ferrolap-storage-columnar、根 Cargo 依赖门禁。
 
 #![deny(missing_docs)]
 
+mod bucket;
 mod commit;
 mod compaction;
 mod crc32;

@@ -7,12 +7,18 @@
 //! 全量归并（覆盖当前 Snapshot 全部 RowSegment + PkIndex）时物理丢弃
 //! `FLAG_TOMBSTONE`。S1-D1 仅支持全量归并；非全量 selected 返回 `Unsupported`。
 //! 提交经 `CommitOp::Replace` + `ManifestOrigin::RowCompaction`。
+//!
+//! S1-F2（docs/design/phase1-batch4-slices.md §3.1、§8 裁定 3）：按 bucket 分别归并，
+//! 每个 bucket 输出一份新 RowSegment 并保留其 `bucket_id`，PkIndex 仍全量重建为
+//! 一份新 base。HASH 分布按分布列用 `BUCKET_SCHEME_V1` 重新计算每行的 bucket，
+//! 因此本切片之前写入、`bucket_id = 0` 的存量文件会在 Compaction 后重新分桶；
+//! RANDOM 分布的 bucket 由写入批次轮转决定，无法由行内容还原，沿用存活行当前
+//! 所在 RowSegment 记录的 `bucket_id`（存量 RANDOM 文件保持 bucket 0）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::array::{RecordBatch, RecordBatchOptions, new_null_array};
-use arrow::datatypes::SchemaRef;
+use arrow::array::RecordBatch;
 use ferrolap_common::{Error, Result, TableId, TxnId, Version};
 use ferrolap_storage_api::{
     DataFileEntry, MANIFEST_FORMAT_VERSION, Manifest, ManifestKind, ManifestOrigin, ManifestRef,
@@ -22,12 +28,13 @@ use ferrolap_storage_api::{
 use object_store::ObjectStore;
 use uuid::Uuid;
 
+use crate::bucket::{BucketRouter, manifest_buckets};
 use crate::handle::RowHandle;
 use crate::objects::{get_object, put_create};
 use crate::pk_index::{PkIndexEntry, encode_pk_index, merge_indexes};
-use crate::segment::{DEFAULT_PAGE_ROWS, decode_row_segment, encode_row_segment};
+use crate::segment::decode_row_segment;
 use crate::snapshot::{load_pk_indexes, load_resolved, row_segment_paths};
-use crate::writer::uuid_v7_millis;
+use crate::writer::{uuid_v7_millis, write_bucket_segment};
 
 /// 活跃 RowSegment 数达到该阈值时触发行存 Compaction（模块内常量，不新增配置键）。
 pub const ROW_COMPACTION_MIN_SEGMENTS: usize = 2;
@@ -82,8 +89,11 @@ pub(crate) async fn compact_row_files(
     let indexes = load_pk_indexes(handle.store.as_ref(), &resolved.manifests).await?;
     let merged = merge_indexes(&indexes);
     let segment_paths = row_segment_paths(&resolved.manifests)?;
+    let segment_buckets = row_segment_buckets(&resolved.manifests);
+    let router = BucketRouter::new(&handle.table, txn)?;
 
-    let mut live_rows: Vec<(Vec<u8>, RecordBatch)> = Vec::new();
+    // (主键, 单行批次, 来源 RowSegment 的 bucket_id)
+    let mut live_rows: Vec<(Vec<u8>, RecordBatch, u32)> = Vec::new();
     let mut page_cache: HashMap<(Uuid, u32), RecordBatch> = HashMap::new();
 
     for (key, entry) in &merged {
@@ -109,7 +119,12 @@ pub(crate) async fn compact_row_files(
                 entry.page, entry.row
             )));
         }
-        live_rows.push((key.clone(), page.slice(entry.row as usize, 1)));
+        let source_bucket = segment_buckets.get(&entry.file_id).copied().unwrap_or(0);
+        live_rows.push((
+            key.clone(),
+            page.slice(entry.row as usize, 1),
+            source_bucket,
+        ));
     }
 
     let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
@@ -121,57 +136,34 @@ pub(crate) async fn compact_row_files(
 
     if !live_rows.is_empty() {
         live_rows.sort_by(|a, b| a.0.cmp(&b.0));
-        let batches: Vec<RecordBatch> = live_rows.iter().map(|(_, b)| b.clone()).collect();
-        let merged_batch = concat_batches(&schema, &batches)?;
-        let page_rows = DEFAULT_PAGE_ROWS;
-        let encoded_keys: Vec<Vec<u8>> = live_rows.iter().map(|(k, _)| k.clone()).collect();
-        let file_id = new_file_id();
-        let mut page_keys = Vec::new();
-        let mut page_row_base = 0usize;
-        while page_row_base < merged_batch.num_rows() {
-            let end = (page_row_base + page_rows).min(merged_batch.num_rows());
-            page_keys.push((
-                encoded_keys[page_row_base].clone(),
-                encoded_keys[end - 1].clone(),
-            ));
-            let page_index = (page_keys.len() - 1) as u32;
-            for (row_in_page, key) in encoded_keys[page_row_base..end].iter().enumerate() {
-                index_entries.push(PkIndexEntry::live(
-                    key.clone(),
-                    file_id,
-                    page_index,
-                    row_in_page as u32,
-                    head.version,
-                ));
-            }
-            page_row_base = end;
+        // S1-F2：按 bucket 分组归并。HASH 按行重新计算 bucket；RANDOM 沿用来源段的 bucket。
+        let mut by_bucket: BTreeMap<u32, Vec<(Vec<u8>, RecordBatch)>> = BTreeMap::new();
+        for (key, row, source_bucket) in live_rows {
+            let bucket = if router.is_hash() {
+                router.hash_bucket_of_row(&row, 0)?
+            } else {
+                source_bucket
+            };
+            by_bucket.entry(bucket).or_default().push((key, row));
         }
-        let bytes = encode_row_segment(
-            &schema,
-            std::slice::from_ref(&merged_batch),
-            page_rows,
-            &page_keys,
-        )?;
-        let path = format!("{prefix}data/{file_id}.row");
-        let file_size = bytes.len() as u64;
-        put_create(handle.store.as_ref(), &path, bytes).await?;
-        new_row_files.push(DataFileEntry {
-            path,
-            format: SegmentFormatId::RowSegmentV0,
-            bucket_id: 0,
-            bucket_scheme_version: ferrolap_types::BUCKET_SCHEME_V1,
-            partition_id: None,
-            num_rows: merged_batch.num_rows() as u64,
-            file_size,
-            footer_size: 0,
-            created_ms: uuid_v7_millis(file_id),
-            columns: Vec::new(),
-            sort_key: handle.table.primary_key.clone(),
-            deletion_vector: None,
-        });
-        stats.rows = merged_batch.num_rows() as u64;
-        stats.bytes = stats.bytes.saturating_add(file_size);
-        stats.files = stats.files.saturating_add(1);
+        for (bucket, rows) in by_bucket {
+            let (entry, mut bucket_index) = write_bucket_segment(
+                handle.store.as_ref(),
+                &prefix,
+                &schema,
+                rows,
+                bucket,
+                router.scheme_version(),
+                handle.table.primary_key.clone(),
+                head.version,
+            )
+            .await?;
+            stats.rows += entry.num_rows;
+            stats.bytes = stats.bytes.saturating_add(entry.file_size);
+            stats.files = stats.files.saturating_add(1);
+            new_row_files.push(entry);
+            index_entries.append(&mut bucket_index);
+        }
     }
 
     index_entries.sort_by(|a, b| a.key.cmp(&b.key));
@@ -189,7 +181,7 @@ pub(crate) async fn compact_row_files(
             path: index_path,
             format: SegmentFormatId::PkIndexV0,
             bucket_id: 0,
-            bucket_scheme_version: ferrolap_types::BUCKET_SCHEME_V1,
+            bucket_scheme_version: router.scheme_version(),
             partition_id: None,
             num_rows: index_entries.iter().filter(|e| e.is_live()).count() as u64,
             file_size: index_size,
@@ -274,28 +266,26 @@ async fn write_compaction_manifest(
         num_files,
         num_rows,
         bytes,
-        buckets: vec![0],
+        buckets: manifest_buckets(&manifest.files),
         column_ranges: Vec::new(),
         columns: Vec::new(),
     })
 }
 
-fn concat_batches(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<RecordBatch> {
-    if batches.is_empty() {
-        let options = RecordBatchOptions::new().with_row_count(Some(0));
-        return RecordBatch::try_new_with_options(
-            Arc::clone(schema),
-            schema
-                .fields()
-                .iter()
-                .map(|field| new_null_array(field.data_type(), 0))
-                .collect(),
-            &options,
-        )
-        .map_err(|err| Error::internal(format!("empty batch: {err}")));
+/// 构建 `file_id → RowSegment 条目 bucket_id` 映射（RANDOM 分布 Compaction 沿用来源段 bucket）。
+fn row_segment_buckets(manifests: &[Manifest]) -> HashMap<Uuid, u32> {
+    let mut map = HashMap::new();
+    for manifest in manifests
+        .iter()
+        .filter(|m| m.kind == ManifestKind::RowSegment)
+    {
+        for file in &manifest.files {
+            if let Ok(id) = crate::snapshot::file_id_from_path(&file.path) {
+                map.insert(id, file.bucket_id);
+            }
+        }
     }
-    arrow::compute::concat_batches(schema, batches)
-        .map_err(|err| Error::internal(format!("row compaction concat: {err}")))
+    map
 }
 
 #[cfg(test)]
