@@ -7,11 +7,13 @@ pub mod distributed;
 pub mod iceberg;
 mod information_schema;
 mod nlj_spill;
+mod warnings;
 pub use catalog::table_schema;
 pub use information_schema::{
     SCHEMA_NAME as INFORMATION_SCHEMA_NAME, VirtualViewColumn, canonical_view_name,
-    matches_schema_name, show_table_names, virtual_view_columns,
+    external_column_type, matches_schema_name, show_table_names, virtual_view_columns,
 };
+pub use warnings::{collect_statement_warnings, push_statement_warning};
 mod files;
 mod float_cmp;
 mod identifiers;

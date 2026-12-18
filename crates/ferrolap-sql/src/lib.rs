@@ -11,7 +11,7 @@ mod ddl;
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 
-pub use ddl::table_name;
+pub use ddl::{ShowTableName, show_table_name, table_name};
 pub use ferrolap_catalog::{AddColumnDefinition, ColumnPosition, Ddl, TableDefinition, TableName};
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result, StmtKind};
