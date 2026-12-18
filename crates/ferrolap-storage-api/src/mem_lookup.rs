@@ -17,7 +17,7 @@ use crate::{Manifest, ManifestKind, ResolvedSnapshot, SegmentFormatId};
 // older versions of the same key. Only the test fixture produces these deltas.
 pub(super) type IndexDelta = BTreeMap<String, Option<String>>;
 
-fn encode_keys(keys: &RecordBatch) -> Result<Vec<String>> {
+pub(super) fn encode_keys(keys: &RecordBatch) -> Result<Vec<String>> {
     let fields = keys
         .schema()
         .fields()
@@ -213,11 +213,20 @@ pub(super) async fn apply_mutations(
 
     if insert_only && upserts.num_rows() > 0 {
         let keys = project_keys(upserts)?;
+        let mut seen = std::collections::BTreeSet::new();
         for key in encode_keys(&keys)? {
             if matches!(index.get(&key), Some(Some(_))) {
                 return Err(Error::already_exists(
                     AlreadyExistsTarget::UniqueKey,
                     "Duplicate entry for key 'PRIMARY'",
+                ));
+            }
+            // 与行存一致：同一次写入内重复出现的键使整个写入失败，
+            // 不能让后出现的行覆盖先出现的行。
+            if !seen.insert(key) {
+                return Err(Error::already_exists(
+                    AlreadyExistsTarget::UniqueKey,
+                    "Duplicate entry for key within the same statement",
                 ));
             }
         }

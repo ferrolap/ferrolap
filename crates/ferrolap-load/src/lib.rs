@@ -62,8 +62,8 @@ pub fn ensure_stream_load_allowed(table: &TableMeta) -> Result<()> {
 
 /// 已废弃，请调用 [`run_stream_load`]。
 ///
-/// 签名保持不变。主键表和唯一键表仍然先返回 Unsupported，其余表返回
-/// 阶段 0 脚手架错误。不要加 `deprecated` 属性：现有调用方在
+/// 签名保持不变。先按阶段 1 的准入规则检查表模型（`orientation=hybrid`、
+/// 列存主键表等返回 Unsupported），通过后返回脚手架错误。不要加 `deprecated` 属性：现有调用方在
 /// `clippy -D warnings` 下仍要能编译。
 pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
     ensure_stream_load_allowed(table)?;

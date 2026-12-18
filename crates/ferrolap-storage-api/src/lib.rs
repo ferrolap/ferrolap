@@ -92,10 +92,13 @@ pub use manifest_merge::{
     write_merged_manifest,
 };
 
+mod mem_unique;
+
 pub use mem::MemEngine;
 pub use mem_commit::{
     AfterHeadRead, CommitHooks, MemCommitter, extra_commit_hooks, with_extra_commit_hooks,
 };
+pub use mem_unique::MemInsertUniqueCommitter;
 pub use multi_format::MultiFormat;
 pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write, ensure_table_write};
 pub use predicate::{

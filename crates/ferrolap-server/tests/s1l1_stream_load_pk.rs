@@ -1,7 +1,10 @@
 //! S1-L1：Stream Load 写入 PRIMARY KEY / UNIQUE KEY 行表，语义与 SQL INSERT 一致。
 //!
 //! 通过 `ferrolapd` 子进程（HTTP Stream Load + MySQL 协议）做端到端验证，
-//! 分别覆盖持久化行存（`backend = "local"`）与内存行存（`backend = "memory"`）。
+//! 分别覆盖 `backend = "local"` 与 `backend = "memory"`。两者都通过带 `data_dir`
+//! 的配置启动 `ferrolapd`，走的都是生产行存，只是对象存储分别落盘或在内存中；
+//! 嵌入式 `Engine::open()` 的 MemEngine 由 `ferrolap-http` 中的
+//! `s1l1_mem_tests` 覆盖。
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -508,12 +511,12 @@ fn s1l1_persistent_unique_key_stream_load_matches_insert() {
 }
 
 #[test]
-fn s1l1_memory_primary_key_stream_load_matches_insert() {
+fn s1l1_memory_backend_primary_key_stream_load_matches_insert() {
     exercise_key_model("memory", "PRIMARY KEY");
 }
 
 #[test]
-fn s1l1_memory_unique_key_stream_load_matches_insert() {
+fn s1l1_memory_backend_unique_key_stream_load_matches_insert() {
     exercise_key_model("memory", "UNIQUE KEY");
 }
 
@@ -523,7 +526,7 @@ fn s1l1_persistent_rejected_models_and_duplicate_regression() {
 }
 
 #[test]
-fn s1l1_memory_rejected_models_and_duplicate_regression() {
+fn s1l1_memory_backend_rejected_models_and_duplicate_regression() {
     exercise_rejected_models("memory");
 }
 
@@ -591,6 +594,6 @@ fn s1l1_persistent_files_insert_into_key_tables() {
 }
 
 #[test]
-fn s1l1_memory_files_insert_into_key_tables() {
+fn s1l1_memory_backend_files_insert_into_key_tables() {
     exercise_files("memory");
 }

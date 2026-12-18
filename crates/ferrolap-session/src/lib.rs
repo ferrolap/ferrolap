@@ -392,10 +392,16 @@ impl Engine {
                         memory_metadata.clone(),
                     )),
                 )),
-                committer: Arc::new(
-                    MemCommitter::new(memory_metadata, memory_objects)
-                        .with_max_retries(commit_max_retries),
-                ),
+                // MemEngine 行表的 INSERT 族提交外包一层唯一键复检，
+                // 与生产路径的 RowInsertUniqueCommitter 保持一致。
+                committer: Arc::new(ferrolap_storage_api::MemInsertUniqueCommitter::new(
+                    Arc::new(
+                        MemCommitter::new(Arc::clone(&memory_metadata), memory_objects.clone())
+                            .with_max_retries(commit_max_retries),
+                    ),
+                    Arc::clone(&memory_metadata),
+                    memory_objects.clone() as Arc<dyn object_store::ObjectStore>,
+                )),
                 parquet_scan: None,
             })
         })
