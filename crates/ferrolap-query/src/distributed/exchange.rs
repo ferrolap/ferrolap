@@ -4,7 +4,7 @@
 //! apply back-pressure when consumers lag. Channels and cancellation tokens are
 //! keyed by `query_id` so concurrent queries never share state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -137,6 +137,8 @@ pub struct LocalChannelExchange {
     channels: Mutex<HashMap<ChannelKey, LocalExchangeHandle>>,
     queries: Mutex<HashMap<u64, QueryExchangeState>>,
     default_capacity: usize,
+    /// runtime 外丢弃清理过的 query_id（有界），用于拒绝之后才发生的 open_channel。
+    detached_cancelled: std::sync::Mutex<(HashSet<u64>, VecDeque<u64>)>,
 }
 
 impl LocalChannelExchange {
@@ -146,7 +148,62 @@ impl LocalChannelExchange {
             channels: Mutex::new(HashMap::new()),
             queries: Mutex::new(HashMap::new()),
             default_capacity: default_capacity.max(1),
+            detached_cancelled: std::sync::Mutex::new((HashSet::new(), VecDeque::new())),
         }
+    }
+
+    fn mark_detached_cancelled(&self, query_id: QueryId) {
+        let mut guard = self
+            .detached_cancelled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let (set, order) = &mut *guard;
+        if set.insert(query_id.0) {
+            order.push_back(query_id.0);
+            if order.len() > 1024
+                && let Some(old) = order.pop_front()
+            {
+                set.remove(&old);
+            }
+        }
+    }
+
+    fn is_detached_cancelled(&self, query_id: QueryId) -> bool {
+        self.detached_cancelled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .0
+            .contains(&query_id.0)
+    }
+
+    /// 不依赖 runtime 的 `cancel_query`：只用 `try_lock`，全部完成返回 true。
+    pub(crate) fn cancel_query_detached(&self, query_id: QueryId) -> bool {
+        self.mark_detached_cancelled(query_id);
+        let queries_done = match self.queries.try_lock() {
+            Ok(mut queries) => {
+                if let Some(state) = queries.remove(&query_id.0) {
+                    state.cancel.cancel();
+                }
+                true
+            }
+            Err(_) => false,
+        };
+        let channels_done = match self.channels.try_lock() {
+            Ok(mut channels) => {
+                channels.retain(|key, _| key.query_id != query_id.0);
+                true
+            }
+            Err(_) => false,
+        };
+        queries_done && channels_done
+    }
+
+    /// 当前登记的 channel 数（测试观察清理结果用）。
+    pub(crate) fn channel_count(&self) -> usize {
+        self.channels
+            .try_lock()
+            .map(|c| c.len())
+            .unwrap_or(usize::MAX)
     }
 
     async fn token_for_query(&self, query_id: QueryId) -> CancellationToken {
@@ -179,6 +236,12 @@ impl ExchangeTransport for LocalChannelExchange {
             to_index: to.index,
             partition,
         };
+        if self.is_detached_cancelled(query_id) {
+            return Err(Error::new(
+                ErrorKind::Cancelled,
+                format!("query {} already cancelled", query_id.0),
+            ));
+        }
         let cancel = self.token_for_query(query_id).await;
         if cancel.is_cancelled() {
             return Err(Error::new(
@@ -203,6 +266,15 @@ impl ExchangeTransport for LocalChannelExchange {
             query_id,
         };
         guard.insert(key, handle.clone());
+        // 与 runtime 外丢弃清理并发时，清理可能发生在上面的检查之后；插入后复查，
+        // 若已清理则移除该 query 的 channel，避免清理之后又留下残留。
+        if self.is_detached_cancelled(query_id) {
+            guard.retain(|key, _| key.query_id != query_id.0);
+            return Err(Error::new(
+                ErrorKind::Cancelled,
+                format!("query {} already cancelled", query_id.0),
+            ));
+        }
         Ok(handle)
     }
 

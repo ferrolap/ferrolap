@@ -969,3 +969,279 @@ async fn s1e6_real_row_pk_table_with_injected_reader_matches_single_node_after_d
         assert_eq!(stats.distributed_ok(), 0, "{phase}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 复审 72d1c98 的阻塞项 1–4 与 runtime 外丢弃兜底
+// ---------------------------------------------------------------------------
+
+/// 默认单机会话取基线，再打开内部开关（2 个活跃节点）逐条比较结果或错误。
+///
+/// `run_outcome` 比较列名、类型、可空性以及排序后的行指纹多重集。
+/// `expect_distributed` 为 true 时断言该查询计入 `distributed_ok`，否则断言计入
+/// `fallback_unsupported` 且 `distributed_ok` 不增加。
+async fn assert_switch_on_matches_single_node(
+    engine: &Engine,
+    session: &crate::EmbeddedSession<'_>,
+    cases: &[(&str, bool)],
+) {
+    engine.disable_in_process_distributed_sql();
+    let mut baseline = Vec::new();
+    for (sql, _) in cases {
+        baseline.push(run_outcome(session, sql).await);
+    }
+    let stats = enable_distributed(engine, &[1, 2]);
+    for ((sql, expect_distributed), base) in cases.iter().zip(baseline.iter()) {
+        let ok_before = stats.distributed_ok();
+        let fb_before = stats.fallback_unsupported();
+        let got = run_outcome(session, sql).await;
+        assert_eq!(
+            &got, base,
+            "{sql}: switch-on result/schema must match single node"
+        );
+        if *expect_distributed {
+            assert_eq!(
+                stats.distributed_ok(),
+                ok_before + 1,
+                "{sql}: should run on the distributed path"
+            );
+            assert_eq!(stats.fallback_unsupported(), fb_before, "{sql}");
+        } else {
+            assert_eq!(
+                stats.fallback_unsupported(),
+                fb_before + 1,
+                "{sql}: must be counted as unsupported fallback"
+            );
+            assert_eq!(
+                stats.distributed_ok(),
+                ok_before,
+                "{sql}: must not count as distributed success"
+            );
+        }
+    }
+    assert_eq!(stats.fallback_no_nodes(), 0);
+    engine.disable_in_process_distributed_sql();
+}
+
+/// 阻塞项 1：分组内 SUM 全为 NULL 时保留该组且 SUM 为 NULL；SUM 输出列名沿用 SQL 原文。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_group_sum_all_null_group_and_column_name_match_single_node() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_tables(&session).await;
+    for s in [
+        "CREATE TABLE n (id BIGINT, grp BIGINT, val BIGINT)",
+        "INSERT INTO n VALUES (1, NULL, 5), (2, 10, NULL), (3, 20, 1), (4, 20, NULL), (5, 30, NULL), (6, 30, NULL)",
+        "CREATE TABLE nn (id BIGINT NOT NULL, grp BIGINT NOT NULL, val BIGINT NOT NULL)",
+        "INSERT INTO nn VALUES (1, 10, 5), (2, 20, 7)",
+        "CREATE TABLE e (id BIGINT, grp BIGINT, val BIGINT)",
+    ] {
+        session.execute_sql(s).await.unwrap();
+    }
+
+    let repro = run_outcome(&session, "SELECT n.grp, SUM(n.val) FROM n GROUP BY n.grp").await;
+    assert!(
+        matches!(&repro, QueryOutcome::Rows { columns, row_count, .. }
+            if *row_count == 4 && columns[1].0 == "SUM(n.val)"),
+        "baseline must keep the all-NULL groups: {repro:?}"
+    );
+
+    let cases = [
+        // 全 NULL 组（grp=10、grp=30）与 NULL 分组键
+        ("SELECT n.grp, SUM(n.val) FROM n GROUP BY n.grp", true),
+        ("SELECT grp, SUM(val) FROM n GROUP BY grp", true),
+        // 部分 NULL（grp=20）
+        ("SELECT grp, sum(val) FROM n GROUP BY grp", true),
+        ("SELECT grp, SUM(`VAL`) FROM n GROUP BY grp", true),
+        (
+            "SELECT n.grp AS g, SUM(n.val) AS s FROM n GROUP BY n.grp",
+            true,
+        ),
+        ("SELECT t.grp, SUM(t.val) FROM t GROUP BY t.grp", true),
+        ("SELECT grp, SUM(val) AS total FROM t GROUP BY grp", true),
+        ("SELECT GRP, SUM(VAL) FROM t GROUP BY grp", true),
+        // NOT NULL 分组列：输出可空性为 false
+        ("SELECT grp, SUM(val) FROM nn GROUP BY grp", true),
+        // 空表上的 GROUP BY
+        ("SELECT grp, SUM(val) FROM e GROUP BY grp", true),
+        // 重复输出表达式名：单机报错，回退单机
+        ("SELECT grp, SUM(val) AS grp FROM t GROUP BY grp", false),
+        ("SELECT grp AS s, SUM(val) AS s FROM t GROUP BY grp", false),
+    ];
+    assert_switch_on_matches_single_node(&engine, &session, &cases).await;
+}
+
+/// 阻塞项 2：空表（从未写入、TRUNCATE 后的主键行表）的 SELECT * 也要带与单机一致的 schema。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_empty_table_select_star_schema_matches_single_node() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_tables(&session).await;
+    for s in [
+        "CREATE TABLE e (id BIGINT, grp BIGINT, val BIGINT)",
+        "CREATE TABLE en (id BIGINT NOT NULL, grp BIGINT NOT NULL, val BIGINT)",
+        "CREATE TABLE pe (id BIGINT NOT NULL, grp BIGINT, val BIGINT) PRIMARY KEY (id) PROPERTIES ('orientation'='row')",
+        "CREATE TABLE pt (id BIGINT NOT NULL, grp BIGINT, val BIGINT) PRIMARY KEY (id) PROPERTIES ('orientation'='row')",
+        "INSERT INTO pt VALUES (1, 10, 5), (2, 20, 6)",
+        "TRUNCATE TABLE pt",
+    ] {
+        session.execute_sql(s).await.unwrap();
+    }
+    let kinds = snapshot_manifest_kinds(&engine, "db", "pt").await;
+    assert!(
+        !kinds.iter().any(|k| k == "PkIndex"),
+        "truncated PK row table should have no PkIndex manifest, got {kinds:?}"
+    );
+
+    let cases = [
+        ("SELECT * FROM e", true),
+        ("SELECT * FROM e WHERE grp = 1", true),
+        ("SELECT * FROM en", true),
+        ("SELECT * FROM pe", true),
+        ("SELECT * FROM pt", true),
+        ("SELECT * FROM pt WHERE grp = 1", true),
+        ("SELECT grp, SUM(val) FROM pt GROUP BY grp", true),
+    ];
+    assert_switch_on_matches_single_node(&engine, &session, &cases).await;
+}
+
+/// 阻塞项 3：限定符大小写与单机一致；单机报错的形态回退单机。列名本身不区分大小写。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_qualifier_case_matches_single_node() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_tables(&session).await;
+    for s in [
+        "CREATE TABLE n (id BIGINT, grp BIGINT, val BIGINT)",
+        "INSERT INTO n VALUES (1, NULL, 5), (2, 10, NULL), (3, 20, 1), (4, 20, NULL)",
+    ] {
+        session.execute_sql(s).await.unwrap();
+    }
+
+    let base = run_outcome(&session, "SELECT U.ID FROM t JOIN u ON t.id = u.id").await;
+    assert!(
+        matches!(&base, QueryOutcome::Err { kind, .. } if kind == "ColumnNotFound"),
+        "baseline must reject U.ID: {base:?}"
+    );
+
+    let cases = [
+        ("SELECT U.ID FROM t JOIN u ON t.id = u.id", false),
+        ("SELECT u.id, U.val FROM t JOIN u ON t.id = u.id", false),
+        ("SELECT u.id FROM t JOIN u ON t.id = U.id", false),
+        ("SELECT u.id FROM t JOIN u ON T.id = u.id", false),
+        ("SELECT T.id, u.val FROM t JOIN u ON t.id = u.id", false),
+        ("SELECT `U`.id FROM t JOIN u ON t.id = u.id", false),
+        // 列名不区分大小写，单机成功
+        ("SELECT u.ID FROM t JOIN u ON t.id = u.id", true),
+        ("SELECT u.id FROM t JOIN u ON t.ID = u.id", true),
+        // 别名限定符不区分大小写；有别名时表名被遮蔽
+        ("SELECT x.id, u.val FROM t AS x JOIN u ON x.id = u.id", true),
+        ("SELECT X.id, u.val FROM t AS x JOIN u ON x.id = u.id", true),
+        (
+            "SELECT x.id, u.val FROM t AS x JOIN u ON t.id = u.id",
+            false,
+        ),
+        ("SELECT X.grp, SUM(x.val) FROM n AS x GROUP BY x.grp", true),
+        ("SELECT n.grp, SUM(n.val) FROM n AS x GROUP BY n.grp", false),
+        // 单表查询中的限定符
+        ("SELECT N.grp, SUM(n.val) FROM n GROUP BY n.grp", false),
+        ("SELECT n.grp, SUM(N.val) FROM n GROUP BY n.grp", false),
+        ("SELECT n.grp, SUM(n.val) FROM n GROUP BY N.grp", false),
+        ("SELECT * FROM n WHERE N.grp = 1", false),
+        ("SELECT * FROM n WHERE n.GRP = 20", true),
+        ("SELECT n.grp, SUM(n.val) FROM n GROUP BY n.grp", true),
+    ];
+    assert_switch_on_matches_single_node(&engine, &session, &cases).await;
+}
+
+/// 阻塞项 4：重复输出列名单机报错，开关打开后回退单机给出同样错误。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_duplicate_output_names_fall_back_to_single_node() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_tables(&session).await;
+
+    let base = run_outcome(&session, "SELECT u.id, u.id FROM t JOIN u ON u.id = t.id").await;
+    assert!(
+        matches!(&base, QueryOutcome::Err { message, .. } if message.contains("Projections require unique expression names")),
+        "baseline must reject duplicate projection names: {base:?}"
+    );
+
+    let cases = [
+        ("SELECT u.id, u.id FROM t JOIN u ON u.id = t.id", false),
+        ("SELECT t.id, t.id FROM t JOIN u ON t.id = u.id", false),
+        (
+            "SELECT t.id AS x, u.id AS x FROM t JOIN u ON t.id = u.id",
+            false,
+        ),
+        (
+            "SELECT u.id, u.id AS id FROM t JOIN u ON t.id = u.id",
+            false,
+        ),
+        // 输出列名相同但表达式名不同，单机允许
+        ("SELECT t.id, u.id FROM t JOIN u ON t.id = u.id", true),
+        (
+            "SELECT u.id AS id, u.val FROM t JOIN u ON t.id = u.id",
+            true,
+        ),
+        (
+            "SELECT u.id AS x, u.id AS X FROM t JOIN u ON t.id = u.id",
+            true,
+        ),
+        ("SELECT u.id, u.ID FROM t JOIN u ON t.id = u.id", true),
+    ];
+    assert_switch_on_matches_single_node(&engine, &session, &cases).await;
+}
+
+/// 建议兜底：分布式查询 future 在 runtime 之外被丢弃时，dispatcher running 与 exchange
+/// channel 也要被清理。
+#[test]
+fn s1e6_drop_outside_runtime_clears_dispatcher_running_and_channels() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    rt.block_on(seed_tables(&session));
+    let hang = enable_distributed_hanging(&engine, &[1, 2]);
+    let dispatcher = Arc::clone(
+        &engine
+            .distributed_sql_runtime()
+            .expect("distributed enabled")
+            .dispatcher,
+    );
+
+    let mut fut = Box::pin(session.execute_sql(HANG_JOIN_SQL));
+    rt.block_on(async {
+        tokio::select! {
+            _ = wait_entered(&hang, 2) => {}
+            _ = &mut fut => panic!("query finished unexpectedly"),
+        }
+    });
+    assert_eq!(
+        rt.block_on(dispatcher.running_query_count()),
+        1,
+        "in-flight JOIN must be registered as running"
+    );
+    assert!(dispatcher.exchange_channel_count() > 0);
+
+    // 在任何 runtime 之外丢弃 future。
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    drop(fut);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let running = rt.block_on(dispatcher.running_query_count());
+        let channels = dispatcher.exchange_channel_count();
+        if running == 0 && channels == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "drop outside runtime left running={running} channels={channels}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rt.block_on(assert_reads_dropped(&hang, "drop outside runtime"));
+}

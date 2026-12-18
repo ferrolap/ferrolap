@@ -45,30 +45,34 @@ pub fn partial_group_sum_i64(
         .downcast_ref::<Int64Array>()
         .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "sum col must be Int64"))?;
 
-    let mut acc: BTreeMap<Option<i64>, (i64, i64)> = BTreeMap::new();
+    // SQL SUM 语义：NULL 值不计入求和，但该行仍属于所在分组。分组内 SUM 列全为
+    // NULL 时，分组保留且 SUM 输出 NULL（sum 为 None），不能丢弃该分组。
+    let mut acc: BTreeMap<Option<i64>, (Option<i64>, i64)> = BTreeMap::new();
     for i in 0..batch.num_rows() {
         let key = if groups.is_null(i) {
             None
         } else {
             Some(groups.value(i))
         };
+        let entry = acc.entry(key).or_insert((None, 0));
         if values.is_null(i) {
             continue;
         }
-        let entry = acc.entry(key).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(values.value(i));
+        entry.0 = Some(entry.0.unwrap_or(0).saturating_add(values.value(i)));
         entry.1 = entry.1.saturating_add(1);
     }
     group_sum_batch_from_map(&acc)
 }
 
-fn group_sum_batch_from_map(acc: &BTreeMap<Option<i64>, (i64, i64)>) -> Result<RecordBatch> {
+fn group_sum_batch_from_map(
+    acc: &BTreeMap<Option<i64>, (Option<i64>, i64)>,
+) -> Result<RecordBatch> {
     let mut grps = Vec::with_capacity(acc.len());
     let mut sums = Vec::with_capacity(acc.len());
     let mut cnts = Vec::with_capacity(acc.len());
     for (k, (sum, cnt)) in acc {
         grps.push(*k);
-        sums.push(Some(*sum));
+        sums.push(*sum);
         cnts.push(*cnt);
     }
     RecordBatch::try_new(
@@ -84,7 +88,7 @@ fn group_sum_batch_from_map(acc: &BTreeMap<Option<i64>, (i64, i64)>) -> Result<R
 
 /// Final merge of partial group-sum batches (same schema as [`group_sum_schema`]).
 pub fn merge_group_sums_i64(batches: &[RecordBatch]) -> Result<RecordBatch> {
-    let mut acc: BTreeMap<Option<i64>, (i64, i64)> = BTreeMap::new();
+    let mut acc: BTreeMap<Option<i64>, (Option<i64>, i64)> = BTreeMap::new();
     for batch in batches {
         if batch.num_rows() == 0 {
             continue;
@@ -110,10 +114,13 @@ pub fn merge_group_sums_i64(batches: &[RecordBatch]) -> Result<RecordBatch> {
             } else {
                 Some(groups.value(i))
             };
-            let sum = if sums.is_null(i) { 0 } else { sums.value(i) };
             let cnt = cnts.value(i);
-            let entry = acc.entry(key).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(sum);
+            let entry = acc.entry(key).or_insert((None, 0));
+            // partial 的 sum 为 NULL 表示该分片内此分组没有非 NULL 值；只有出现非 NULL
+            // 的 partial 时合并结果才非 NULL。
+            if !sums.is_null(i) {
+                entry.0 = Some(entry.0.unwrap_or(0).saturating_add(sums.value(i)));
+            }
             entry.1 = entry.1.saturating_add(cnt);
         }
     }

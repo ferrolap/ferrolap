@@ -24,8 +24,8 @@ pub use compute::{
     SegmentBatchReader, SharedObjectStore,
 };
 pub use dispatcher::{
-    CancelReason, FragmentDispatcher, InProcessDispatcher, InstanceAssignment, QueryExecResult,
-    QueryHandle, Stage2Op, merge_gathered,
+    CancelReason, DetachedCancel, FragmentDispatcher, InProcessDispatcher, InstanceAssignment,
+    QueryExecResult, QueryHandle, Stage2Op, merge_gathered,
 };
 pub use exchange::{
     ExchangeTransport, LocalChannelExchange, LocalExchangeHandle, RecordBatchMessage,

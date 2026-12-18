@@ -141,6 +141,8 @@ enum DistPlan {
         sum_col: usize,
         group_name: String,
         sum_alias: String,
+        /// 分组列在目录中的可空性；单机 GROUP BY 输出沿用该可空性。
+        group_nullable: bool,
     },
     /// 显式投影的等值 JOIN。
     EquiJoin {
@@ -343,21 +345,30 @@ async fn classify_distributed_select(
     let Some(table) = resolve_internal_table(engine, table_name, current_db).await else {
         return Ok(None);
     };
+    let alias = table_alias(&select.from[0].relation);
+    let relation = SingleRelation {
+        qualifier: alias.clone().unwrap_or_else(|| table.name.clone()),
+        has_alias: alias.is_some(),
+    };
 
     match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty() => {
-            classify_scan(select, table)
+            classify_scan(select, table, &relation)
         }
         GroupByExpr::Expressions(exprs, modifiers)
             if exprs.len() == 1 && modifiers.is_empty() && select.selection.is_none() =>
         {
-            classify_group_sum(select, table, &exprs[0])
+            classify_group_sum(select, table, &exprs[0], &relation)
         }
         _ => Ok(None),
     }
 }
 
-fn classify_scan(select: &Select, table: TableMeta) -> Result<Option<DistPlan>> {
+fn classify_scan(
+    select: &Select,
+    table: TableMeta,
+    relation: &SingleRelation,
+) -> Result<Option<DistPlan>> {
     if select.projection.len() != 1 || !matches!(&select.projection[0], SelectItem::Wildcard(_)) {
         return Ok(None);
     }
@@ -367,6 +378,10 @@ fn classify_scan(select: &Select, table: TableMeta) -> Result<Option<DistPlan>> 
             filter: None,
         })),
         Some(expr) => {
+            // WHERE 中限定符大小写不符（如 N.grp）时单机会报 ColumnNotFound，回退单机。
+            if !filter_qualifiers_match(expr, relation, &table) {
+                return Ok(None);
+            }
             let Some((col_name, lit)) = parse_i64_eq(expr) else {
                 return Ok(None);
             };
@@ -385,8 +400,12 @@ fn classify_group_sum(
     select: &Select,
     table: TableMeta,
     group_expr: &SqlExpr,
+    relation: &SingleRelation,
 ) -> Result<Option<DistPlan>> {
     if select.projection.len() != 2 {
+        return Ok(None);
+    }
+    if !column_qualifier_matches(group_expr, relation, &table) {
         return Ok(None);
     }
     let Some(group_name) = expr_column_name(group_expr) else {
@@ -396,41 +415,61 @@ fn classify_group_sum(
         return Ok(None);
     };
 
+    // 单机输出的表达式名（用于重复名检查）；输出列名另取。
+    let mut unique_keys = Vec::with_capacity(2);
+
     // projection[0] = group col (optionally aliased)
     let (proj_group, _) = match &select.projection[0] {
         SelectItem::UnnamedExpr(expr) => {
+            if !column_qualifier_matches(expr, relation, &table) {
+                return Ok(None);
+            }
             let Some(name) = expr_column_name(expr) else {
                 return Ok(None);
             };
             if !name.eq_ignore_ascii_case(&group_name) {
                 return Ok(None);
             }
+            unique_keys.push(column_schema_name(expr));
             (name, group_name.clone())
         }
         SelectItem::ExprWithAlias { expr, alias } => {
+            if !column_qualifier_matches(expr, relation, &table) {
+                return Ok(None);
+            }
             let Some(name) = expr_column_name(expr) else {
                 return Ok(None);
             };
             if !name.eq_ignore_ascii_case(&group_name) {
                 return Ok(None);
             }
+            unique_keys.push(aliased_schema_name(expr, &alias.value));
             (alias.value.clone(), name)
         }
         _ => return Ok(None),
     };
 
     // projection[1] = SUM(col) [AS alias]
+    // 输出列名沿用单机规则：未起别名时为 SQL 原文（如 SUM(n.val)、sum(val)、SUM(`VAL`)）。
     let (sum_col_name, sum_alias) = match &select.projection[1] {
         SelectItem::UnnamedExpr(expr) => {
             let Some(col) = parse_sum_arg(expr) else {
                 return Ok(None);
             };
-            (col.clone(), format!("SUM({col})"))
+            if !sum_arg_qualifier_matches(expr, relation, &table) {
+                return Ok(None);
+            }
+            unique_keys.push(expr.to_string());
+            (col, expr.to_string())
         }
         SelectItem::ExprWithAlias { expr, alias } => {
             let Some(col) = parse_sum_arg(expr) else {
                 return Ok(None);
             };
+            if !sum_arg_qualifier_matches(expr, relation, &table) {
+                return Ok(None);
+            }
+            unique_keys.push(alias.value.clone());
             (col, alias.value.clone())
         }
         _ => return Ok(None),
@@ -438,12 +477,22 @@ fn classify_group_sum(
     let Some(sum_col) = column_index_i64(&table, &sum_col_name) else {
         return Ok(None);
     };
+    // 重复输出表达式名时单机报错，回退单机给出原错误。
+    if unique_keys.len() == 2 && unique_keys[0] == unique_keys[1] {
+        return Ok(None);
+    }
+    let group_nullable = table
+        .columns
+        .get(group_col)
+        .map(|c| c.nullable)
+        .unwrap_or(true);
     Ok(Some(DistPlan::GroupSum {
         table,
         group_col,
         sum_col,
         group_name: proj_group,
         sum_alias,
+        group_nullable,
     }))
 }
 
@@ -492,8 +541,10 @@ async fn classify_equi_join(
     let Some((lk, rk)) = parse_join_eq(
         on_expr,
         left_alias.as_deref().unwrap_or(left.name.as_str()),
+        left_alias.is_some(),
         &left,
         right_alias.as_deref().unwrap_or(right.name.as_str()),
+        right_alias.is_some(),
         &right,
     ) else {
         return Ok(None);
@@ -506,6 +557,8 @@ async fn classify_equi_join(
 
     let mut projection = Vec::new();
     let mut out_names = Vec::new();
+    // 单机按表达式名（而非输出列名）检查投影是否重名。
+    let mut unique_keys: Vec<String> = Vec::new();
     for item in &select.projection {
         let (qualifier, col, out_name) = match item {
             SelectItem::UnnamedExpr(expr) => {
@@ -513,12 +566,14 @@ async fn classify_equi_join(
                     return Ok(None);
                 };
                 let out = c.clone();
+                unique_keys.push(column_schema_name(expr));
                 (q, c, out)
             }
             SelectItem::ExprWithAlias { expr, alias } => {
                 let Some((q, c)) = compound_or_simple_column(expr) else {
                     return Ok(None);
                 };
+                unique_keys.push(aliased_schema_name(expr, &alias.value));
                 (q, c, alias.value.clone())
             }
             _ => return Ok(None),
@@ -526,7 +581,7 @@ async fn classify_equi_join(
         let left_q = left_alias.as_deref().unwrap_or(left.name.as_str());
         let right_q = right_alias.as_deref().unwrap_or(right.name.as_str());
         if let Some(q) = qualifier {
-            if q.eq_ignore_ascii_case(left_q) || q.eq_ignore_ascii_case(&left.name) {
+            if qualifier_matches_relation(&q, left_q, left_alias.is_some(), &left) {
                 let Some(idx) =
                     column_index_i64(&left, &col).or_else(|| column_index_any(&left, &col))
                 else {
@@ -538,7 +593,7 @@ async fn classify_equi_join(
                 }
                 projection.push(JoinOutCol::Left(idx));
                 out_names.push(out_name);
-            } else if q.eq_ignore_ascii_case(right_q) || q.eq_ignore_ascii_case(&right.name) {
+            } else if qualifier_matches_relation(&q, right_q, right_alias.is_some(), &right) {
                 let Some(idx) =
                     column_index_i64(&right, &col).or_else(|| column_index_any(&right, &col))
                 else {
@@ -553,6 +608,14 @@ async fn classify_equi_join(
                 return Ok(None);
             }
         } else {
+            return Ok(None);
+        }
+    }
+
+    // 重复输出列名（如 u.id, u.id 或 t.id AS x, u.id AS x）：单机报
+    // “Projections require unique expression names”，回退单机给出原错误。
+    for (i, key) in unique_keys.iter().enumerate() {
+        if unique_keys[..i].contains(key) {
             return Ok(None);
         }
     }
@@ -591,7 +654,8 @@ async fn execute_dist_plan(
             let result =
                 await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref(), guard)
                     .await?;
-            batches_to_output(&result.gathered)
+            // 空表（从未写入或 TRUNCATE 后）没有任何 batch，仍须返回与单机一致的表 schema。
+            batches_to_output(&result.gathered, || table_scan_schema(table))
         }
         DistPlan::GroupSum {
             table,
@@ -599,6 +663,7 @@ async fn execute_dist_plan(
             sum_col,
             group_name,
             sum_alias,
+            group_nullable,
         } => {
             let (bound, assignments) =
                 bind_and_assign(engine, table, query_id, &assigner, nodes).await?;
@@ -619,8 +684,11 @@ async fn execute_dist_plan(
             let result =
                 await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref(), guard)
                     .await?;
-            let projected = project_group_sum(&result.gathered, group_name, sum_alias)?;
-            batches_to_output(&projected)
+            let projected =
+                project_group_sum(&result.gathered, group_name, sum_alias, *group_nullable)?;
+            batches_to_output(&projected, || {
+                group_sum_output_schema(group_name, sum_alias, *group_nullable)
+            })
         }
         DistPlan::EquiJoin {
             left,
@@ -681,7 +749,9 @@ async fn execute_dist_plan(
                 projection,
                 out_names,
             )?;
-            batches_to_output(&projected)
+            batches_to_output(&projected, || {
+                join_output_schema(left, right, projection, out_names)
+            })
         }
     }
 }
@@ -716,12 +786,41 @@ impl Drop for DistQueryDropGuard {
         }
         let dispatcher = Arc::clone(&self.dispatcher);
         let query_id = self.query_id;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = dispatcher.cancel(query_id, CancelReason::Client).await;
-            });
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    let _ = dispatcher.cancel(query_id, CancelReason::Client).await;
+                });
+            }
+            Err(_) => {
+                // runtime 之外被丢弃：无法 spawn。先用不依赖 runtime、不阻塞的 try_lock
+                // 清理；锁被占用的部分交给独立线程新建的临时 runtime 补做异步取消。
+                let pending = dispatcher.cancel_detached(query_id);
+                if pending.is_pending() {
+                    spawn_detached_cancel_fallback(dispatcher, query_id);
+                }
+            }
         }
     }
+}
+
+/// 在独立线程上用临时 runtime 执行 dispatcher.cancel。
+///
+/// 仅当 runtime 外丢弃且 try_lock 遇到锁竞争时使用。线程创建失败时放弃补做，不影响
+/// 调用方；不等待线程结束。
+fn spawn_detached_cancel_fallback(dispatcher: Arc<InProcessDispatcher>, query_id: QueryId) {
+    let _ = std::thread::Builder::new()
+        .name("ferrolap-dist-cancel".into())
+        .spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(async move {
+                    let _ = dispatcher.cancel(query_id, CancelReason::Client).await;
+                });
+            }
+        });
 }
 
 /// 将会话取消接到分布式 QueryHandle：取消 fragment 并等待清理，行为不弱于 #205。
@@ -975,9 +1074,13 @@ fn instance_assignments(
         .collect()
 }
 
-fn batches_to_output(batches: &[RecordBatch]) -> Result<QueryOutput> {
+fn batches_to_output(
+    batches: &[RecordBatch],
+    empty_schema: impl FnOnce() -> SchemaRef,
+) -> Result<QueryOutput> {
     if batches.is_empty() {
-        let schema = Arc::new(Schema::empty());
+        // 没有任何 batch 时不能返回零列 schema，按计划推导与单机一致的输出 schema。
+        let schema = empty_schema();
         return Ok(QueryOutput::Rows {
             schema,
             stream: Box::pin(futures::stream::iter(
@@ -993,16 +1096,33 @@ fn batches_to_output(batches: &[RecordBatch]) -> Result<QueryOutput> {
     })
 }
 
+/// `SELECT `*`` 的输出 schema：按目录列顺序给出列名、类型与可空性。
+fn table_scan_schema(table: &TableMeta) -> SchemaRef {
+    Arc::new(Schema::new(
+        table
+            .columns
+            .iter()
+            .map(|c| Field::new(&c.name, c.arrow_type(), c.nullable))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// GROUP BY 输出 schema：分组列沿用目录可空性，SUM 恒为可空 Int64。
+fn group_sum_output_schema(group_name: &str, sum_alias: &str, group_nullable: bool) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(group_name, DataType::Int64, group_nullable),
+        Field::new(sum_alias, DataType::Int64, true),
+    ]))
+}
+
 fn project_group_sum(
     batches: &[RecordBatch],
     group_name: &str,
     sum_alias: &str,
+    group_nullable: bool,
 ) -> Result<Vec<RecordBatch>> {
     if batches.is_empty() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(group_name, DataType::Int64, true),
-            Field::new(sum_alias, DataType::Int64, true),
-        ]));
+        let schema = group_sum_output_schema(group_name, sum_alias, group_nullable);
         return Ok(vec![RecordBatch::new_empty(schema)]);
     }
     let mut out = Vec::with_capacity(batches.len());
@@ -1010,10 +1130,7 @@ fn project_group_sum(
         if batch.num_columns() < 2 {
             return Err(Error::internal("group-sum batch missing columns"));
         }
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(group_name, DataType::Int64, true),
-            Field::new(sum_alias, DataType::Int64, true),
-        ]));
+        let schema = group_sum_output_schema(group_name, sum_alias, group_nullable);
         out.push(
             RecordBatch::try_new(
                 schema,
@@ -1023,6 +1140,29 @@ fn project_group_sum(
         );
     }
     Ok(out)
+}
+
+/// JOIN 投影输出 schema：内连接不补 NULL，输出列沿用源列的目录可空性。
+fn join_output_schema(
+    left: &TableMeta,
+    right: &TableMeta,
+    projection: &[JoinOutCol],
+    out_names: &[String],
+) -> SchemaRef {
+    let fields: Vec<Field> = projection
+        .iter()
+        .zip(out_names.iter())
+        .map(|(col, name)| {
+            let (dt, nullable) = match col {
+                JoinOutCol::Left(i) => (left.columns[*i].arrow_type(), left.columns[*i].nullable),
+                JoinOutCol::Right(i) => {
+                    (right.columns[*i].arrow_type(), right.columns[*i].nullable)
+                }
+            };
+            Field::new(name, dt, nullable)
+        })
+        .collect();
+    Arc::new(Schema::new(fields))
 }
 
 fn project_join_output(
@@ -1048,18 +1188,7 @@ fn project_join_output(
         }
     };
 
-    let fields: Vec<Field> = projection
-        .iter()
-        .zip(out_names.iter())
-        .map(|(col, name)| {
-            let dt = match col {
-                JoinOutCol::Left(i) => left.columns[*i].arrow_type(),
-                JoinOutCol::Right(i) => right.columns[*i].arrow_type(),
-            };
-            Field::new(name, dt, true)
-        })
-        .collect();
-    let schema: SchemaRef = Arc::new(Schema::new(fields));
+    let schema = join_output_schema(left, right, projection, out_names);
 
     if batches.is_empty() {
         return Ok(vec![RecordBatch::new_empty(Arc::clone(&schema))]);
@@ -1129,6 +1258,102 @@ fn simple_table_name(factor: &TableFactor) -> Option<&ObjectName> {
             ..
         } if with_hints.is_empty() && partitions.is_empty() && index_hints.is_empty() => Some(name),
         _ => None,
+    }
+}
+
+/// 单表查询中可用于限定列名的关系名。
+///
+/// 有别名时只能用别名限定，别名会遮蔽表名；无别名时用表名。单机对限定符区分
+/// 大小写（`N.grp` 报 ColumnNotFound），但别名限定符不区分大小写。
+struct SingleRelation {
+    qualifier: String,
+    has_alias: bool,
+}
+
+impl SingleRelation {
+    fn matches(&self, q: &str, table: &TableMeta) -> bool {
+        qualifier_matches_relation(q, &self.qualifier, self.has_alias, table)
+    }
+}
+
+/// 限定符是否指向该关系。
+///
+/// - 别名：不区分大小写；
+/// - 表名：区分大小写；
+/// - 有别名时表名被遮蔽，不再接受表名限定。
+fn qualifier_matches_relation(q: &str, relation: &str, has_alias: bool, table: &TableMeta) -> bool {
+    if has_alias {
+        q.eq_ignore_ascii_case(relation)
+    } else {
+        q == table.name
+    }
+}
+
+/// 列引用的限定符是否可解析到单表关系；未限定视为可解析。
+///
+/// 限定为 `db.table` 等其它形态时返回 false，回退单机由单机判定。
+fn column_qualifier_matches(expr: &SqlExpr, relation: &SingleRelation, table: &TableMeta) -> bool {
+    match expr {
+        SqlExpr::Identifier(_) => true,
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 1 => true,
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            relation.matches(&parts[0].value, table)
+        }
+        SqlExpr::Nested(inner) => column_qualifier_matches(inner, relation, table),
+        _ => false,
+    }
+}
+
+/// `WHERE col = N` 两侧列引用的限定符检查。无法识别的形态交给 parse_i64_eq 判为不支持。
+fn filter_qualifiers_match(expr: &SqlExpr, relation: &SingleRelation, table: &TableMeta) -> bool {
+    let SqlExpr::BinaryOp { left, right, .. } = expr else {
+        return true;
+    };
+    [left.as_ref(), right.as_ref()].iter().all(|e| {
+        matches!(e, SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_))
+            .then(|| column_qualifier_matches(e, relation, table))
+            .unwrap_or(true)
+    })
+}
+
+/// SUM(col) 参数列的限定符检查。
+fn sum_arg_qualifier_matches(expr: &SqlExpr, relation: &SingleRelation, table: &TableMeta) -> bool {
+    let SqlExpr::Function(func) = expr else {
+        return false;
+    };
+    let FunctionArguments::List(list) = &func.args else {
+        return false;
+    };
+    match list.args.first() {
+        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))) => {
+            column_qualifier_matches(inner, relation, table)
+        }
+        _ => false,
+    }
+}
+
+/// 列引用按书写形式组成的表达式名（`u.id` 或 `id`），与单机重复名检查一致。
+fn column_schema_name(expr: &SqlExpr) -> String {
+    match expr {
+        SqlExpr::Identifier(ident) => ident.value.clone(),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            format!("{}.{}", parts[0].value, parts[1].value)
+        }
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 1 => parts[0].value.clone(),
+        SqlExpr::Nested(inner) => column_schema_name(inner),
+        other => other.to_string(),
+    }
+}
+
+/// 带别名投影的表达式名。
+///
+/// 单机在别名与列名完全相同时不添加别名（例如 `u.id AS id` 的表达式名仍是 `u.id`），
+/// 因此 `u.id, u.id AS id` 会被判为重名。
+fn aliased_schema_name(expr: &SqlExpr, alias: &str) -> String {
+    if expr_column_name(expr).as_deref() == Some(alias) {
+        column_schema_name(expr)
+    } else {
+        alias.to_string()
     }
 }
 
@@ -1231,8 +1456,10 @@ fn parse_sum_arg(expr: &SqlExpr) -> Option<String> {
 fn parse_join_eq(
     expr: &SqlExpr,
     left_q: &str,
+    left_has_alias: bool,
     left: &TableMeta,
     right_q: &str,
+    right_has_alias: bool,
     right: &TableMeta,
 ) -> Option<(usize, usize)> {
     let SqlExpr::BinaryOp {
@@ -1250,11 +1477,11 @@ fn parse_join_eq(
         let (aq, an) = compound_or_simple_column(a)?;
         let (bq, bn) = compound_or_simple_column(b)?;
         let a_is_left = match aq.as_deref() {
-            Some(q) => q.eq_ignore_ascii_case(left_q) || q.eq_ignore_ascii_case(&left.name),
+            Some(q) => qualifier_matches_relation(q, left_q, left_has_alias, left),
             None => column_index_i64(left, &an).is_some(),
         };
         let b_is_right = match bq.as_deref() {
-            Some(q) => q.eq_ignore_ascii_case(right_q) || q.eq_ignore_ascii_case(&right.name),
+            Some(q) => qualifier_matches_relation(q, right_q, right_has_alias, right),
             None => column_index_i64(right, &bn).is_some(),
         };
         if a_is_left && b_is_right {
