@@ -81,6 +81,28 @@ fn write_iceberg_table_json(root: &std::path::Path, data_file: &std::path::Path)
     fs::write(metadata_dir.join("v1.metadata.json"), metadata).unwrap();
 }
 
+fn write_position_delete_parquet(path: &std::path::Path, data_uri: &str, positions: &[i64]) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("file_path", DataType::Utf8, false),
+        Field::new("pos", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec![data_uri; positions.len()])),
+            Arc::new(Int64Array::from(positions.to_vec())),
+        ],
+    )
+    .unwrap();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let file = fs::File::create(path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
 fn data_file_entry(path: &std::path::Path, record_count: i64) -> DataFileEntry {
     let meta = fs::metadata(path).unwrap();
     DataFileEntry {
@@ -267,20 +289,31 @@ async fn m9_1a_external_catalog_select_insert_and_rejects() {
         Err(err) => assert_eq!(err.kind(), &ErrorKind::Unsupported),
     }
 
+    // M9-3A: position deletes merge on SELECT (no longer blanket Unsupported).
     let delete_root = warehouse.join("ns").join("del");
-    write_parquet(&delete_root.join("data").join("part.parquet"));
+    let data_path = delete_root.join("data").join("part.parquet");
+    write_parquet(&data_path);
+    let data_uri = format!("file://{}", data_path.display());
+    let pos_path = delete_root.join("data").join("pos.parquet");
+    write_position_delete_parquet(&pos_path, &data_uri, &[1, 2]);
     let metadata_dir = delete_root.join("metadata");
     fs::create_dir_all(&metadata_dir).unwrap();
     fs::write(
         metadata_dir.join("snap.manifest.json"),
-        r#"{"files":[{"content":"position_deletes","file_path":"file:///tmp/x","file_format":"parquet"}]}"#,
+        format!(
+            r#"{{"files":[
+              {{"content":"data","file_path":"{data_uri}","file_format":"parquet","record_count":3,"file_size_in_bytes":1,"sequence_number":1}},
+              {{"content":"position_deletes","file_path":"file://{}","file_format":"parquet","record_count":2,"file_size_in_bytes":1,"sequence_number":2}}
+            ]}}"#,
+            pos_path.display()
+        ),
     )
     .unwrap();
     let mlist = metadata_dir.join("snap.manifest-list.json");
     fs::write(
         &mlist,
         format!(
-            r#"{{"manifests":[{{"manifest_path":"file://{}","content":"data"}}]}}"#,
+            r#"{{"manifests":[{{"manifest_path":"file://{}","content":"data","sequence_number":1}}]}}"#,
             metadata_dir.join("snap.manifest.json").display()
         ),
     )
@@ -292,7 +325,10 @@ async fn m9_1a_external_catalog_select_insert_and_rejects() {
               "format-version": 2,
               "location": "file://{}",
               "current-schema-id": 0,
-              "schemas": [{{"schema-id": 0, "fields": [{{"id": 1, "name": "id", "required": true, "type": "long"}}]}}],
+              "schemas": [{{"schema-id": 0, "fields": [
+                {{"id": 1, "name": "id", "required": true, "type": "long"}},
+                {{"id": 2, "name": "name", "required": false, "type": "string"}}
+              ]}}],
               "current-snapshot-id": 1,
               "snapshots": [{{"snapshot-id": 1, "manifest-list": "file://{}", "schema-id": 0}}]
             }}"#,
@@ -301,8 +337,50 @@ async fn m9_1a_external_catalog_select_insert_and_rejects() {
         ),
     )
     .unwrap();
-    match session.execute_sql("SELECT * FROM ice.ns.del").await {
-        Ok(_) => panic!("expected unsupported delete-file snapshot"),
+    let merged = column_i64(&session, "SELECT id FROM ice.ns.del ORDER BY id", "id").await;
+    assert_eq!(
+        merged,
+        vec![1],
+        "position deletes must filter rows at session layer"
+    );
+
+    // Non-Parquet delete file remains Unsupported.
+    let bad_root = warehouse.join("ns").join("bad");
+    write_parquet(&bad_root.join("data").join("part.parquet"));
+    let bad_meta = bad_root.join("metadata");
+    fs::create_dir_all(&bad_meta).unwrap();
+    fs::write(
+        bad_meta.join("snap.manifest.json"),
+        r#"{"files":[{"content":"position_deletes","file_path":"file:///tmp/x.avro","file_format":"avro"}]}"#,
+    )
+    .unwrap();
+    let bad_list = bad_meta.join("snap.manifest-list.json");
+    fs::write(
+        &bad_list,
+        format!(
+            r#"{{"manifests":[{{"manifest_path":"file://{}","content":"data"}}]}}"#,
+            bad_meta.join("snap.manifest.json").display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        bad_meta.join("v1.metadata.json"),
+        format!(
+            r#"{{
+              "format-version": 2,
+              "location": "file://{}",
+              "current-schema-id": 0,
+              "schemas": [{{"schema-id": 0, "fields": [{{"id": 1, "name": "id", "required": true, "type": "long"}}]}}],
+              "current-snapshot-id": 1,
+              "snapshots": [{{"snapshot-id": 1, "manifest-list": "file://{}", "schema-id": 0}}]
+            }}"#,
+            bad_root.display(),
+            bad_list.display()
+        ),
+    )
+    .unwrap();
+    match session.execute_sql("SELECT * FROM ice.ns.bad").await {
+        Ok(_) => panic!("expected unsupported non-parquet delete file"),
         Err(err) => assert_eq!(err.kind(), &ErrorKind::Unsupported),
     }
 
@@ -365,24 +443,109 @@ async fn m9_1b_avro_filesystem_select_insert_and_deleted_status() {
 }
 
 #[tokio::test]
-async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
+async fn m9_1b_avro_delete_manifest_merges_and_rejects_non_parquet() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
     let tmp = std::env::temp_dir().join(format!("m9-1b-del-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let warehouse = tmp.join("wh");
 
-    // Manifest list content=1 (deletes)
     {
         let root = warehouse.join("ns").join("del_list");
         let data = root.join("data").join("part.parquet");
         write_parquet(&data);
+        let data_uri = format!("file://{}", data.display());
+        let pos = root.join("data").join("pos.parquet");
+        write_position_delete_parquet(&pos, &data_uri, &[0, 2]);
         let metadata_dir = root.join("metadata");
         fs::create_dir_all(&metadata_dir).unwrap();
+
+        let mut data_entry = data_file_entry(&data, 3);
+        data_entry.sequence_number = 1;
+        let data_manifest = write_manifest_avro(&[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(1),
+            file: data_entry,
+        }])
+        .unwrap();
+        let data_manifest_path = metadata_dir.join("data.avro");
+        fs::write(&data_manifest_path, &data_manifest).unwrap();
+
+        let mut del_file = data_file_entry(&pos, 2);
+        del_file.content = DataFileContent::PositionDeletes;
+        del_file.sequence_number = 2;
+        let del_manifest = write_manifest_avro(&[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(2),
+            file: del_file,
+        }])
+        .unwrap();
+        let del_manifest_path = metadata_dir.join("deletes.avro");
+        fs::write(&del_manifest_path, &del_manifest).unwrap();
+
+        let list_bytes = write_manifest_list_avro(&[
+            ManifestFileEntry {
+                manifest_path: format!("file://{}", data_manifest_path.display()),
+                manifest_length: data_manifest.len() as i64,
+                partition_spec_id: 0,
+                content: ManifestContent::Data,
+                sequence_number: 1,
+                min_sequence_number: 1,
+                added_files_count: Some(1),
+                existing_files_count: Some(0),
+                deleted_files_count: Some(0),
+                partitions: Vec::new(),
+            },
+            ManifestFileEntry {
+                manifest_path: format!("file://{}", del_manifest_path.display()),
+                manifest_length: del_manifest.len() as i64,
+                partition_spec_id: 0,
+                content: ManifestContent::Deletes,
+                sequence_number: 2,
+                min_sequence_number: 2,
+                added_files_count: Some(1),
+                existing_files_count: Some(0),
+                deleted_files_count: Some(0),
+                partitions: Vec::new(),
+            },
+        ])
+        .unwrap();
+        let list_path = metadata_dir.join("list.avro");
+        fs::write(&list_path, list_bytes).unwrap();
+        fs::write(
+            metadata_dir.join("v1.metadata.json"),
+            format!(
+                r#"{{
+                  "format-version": 2,
+                  "location": "file://{}",
+                  "current-schema-id": 0,
+                  "schemas": [{{"schema-id": 0, "fields": [
+                    {{"id": 1, "name": "id", "required": true, "type": "long"}},
+                    {{"id": 2, "name": "name", "required": false, "type": "string"}}
+                  ]}}],
+                  "current-snapshot-id": 1,
+                  "snapshots": [{{"snapshot-id": 1, "manifest-list": "file://{}", "schema-id": 0}}]
+                }}"#,
+                root.display(),
+                list_path.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    {
+        let root = warehouse.join("ns").join("del_bad");
+        let data = root.join("data").join("part.parquet");
+        write_parquet(&data);
+        let metadata_dir = root.join("metadata");
+        fs::create_dir_all(&metadata_dir).unwrap();
+        let mut file = data_file_entry(&data, 3);
+        file.content = DataFileContent::PositionDeletes;
+        file.file_format = IcebergFileFormat::Other;
         let manifest_bytes = write_manifest_avro(&[ManifestEntryWrite {
             status: 1,
             sequence_number: Some(0),
-            file: data_file_entry(&data, 3),
+            file,
         }])
         .unwrap();
         let manifest_path = metadata_dir.join("m.avro");
@@ -420,56 +583,6 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
         .unwrap();
     }
 
-    // data_file.content = position deletes
-    {
-        let root = warehouse.join("ns").join("del_pos");
-        let data = root.join("data").join("part.parquet");
-        write_parquet(&data);
-        let metadata_dir = root.join("metadata");
-        fs::create_dir_all(&metadata_dir).unwrap();
-        let mut file = data_file_entry(&data, 3);
-        file.content = DataFileContent::PositionDeletes;
-        let manifest_bytes = write_manifest_avro(&[ManifestEntryWrite {
-            status: 1,
-            sequence_number: Some(0),
-            file,
-        }])
-        .unwrap();
-        let manifest_path = metadata_dir.join("m.avro");
-        fs::write(&manifest_path, &manifest_bytes).unwrap();
-        let list_bytes = write_manifest_list_avro(&[ManifestFileEntry {
-            manifest_path: format!("file://{}", manifest_path.display()),
-            manifest_length: manifest_bytes.len() as i64,
-            partition_spec_id: 0,
-            content: ManifestContent::Data,
-            sequence_number: 0,
-            min_sequence_number: 0,
-            added_files_count: Some(1),
-            existing_files_count: Some(0),
-            deleted_files_count: Some(0),
-            partitions: Vec::new(),
-        }])
-        .unwrap();
-        let list_path = metadata_dir.join("list.avro");
-        fs::write(&list_path, list_bytes).unwrap();
-        fs::write(
-            metadata_dir.join("v1.metadata.json"),
-            format!(
-                r#"{{
-                  "format-version": 2,
-                  "location": "file://{}",
-                  "current-schema-id": 0,
-                  "schemas": [{{"schema-id": 0, "fields": [{{"id": 1, "name": "id", "required": true, "type": "long"}}]}}],
-                  "current-snapshot-id": 1,
-                  "snapshots": [{{"snapshot-id": 1, "manifest-list": "file://{}", "schema-id": 0}}]
-                }}"#,
-                root.display(),
-                list_path.display()
-            ),
-        )
-        .unwrap();
-    }
-
     session
         .execute_sql(&format!(
             "CREATE EXTERNAL CATALOG iced PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
@@ -478,14 +591,17 @@ async fn m9_1b_avro_rejects_delete_manifest_and_delete_files() {
         .await
         .unwrap();
 
-    for table in ["del_list", "del_pos"] {
-        match session
-            .execute_sql(&format!("SELECT * FROM iced.ns.{table}"))
-            .await
-        {
-            Ok(_) => panic!("expected Unsupported for {table}"),
-            Err(err) => assert_eq!(err.kind(), &ErrorKind::Unsupported, "{table}"),
-        }
+    let ids = column_i64(
+        &session,
+        "SELECT id FROM iced.ns.del_list ORDER BY id",
+        "id",
+    )
+    .await;
+    assert_eq!(ids, vec![2], "delete manifest must merge position deletes");
+
+    match session.execute_sql("SELECT * FROM iced.ns.del_bad").await {
+        Ok(_) => panic!("expected Unsupported for non-parquet delete"),
+        Err(err) => assert_eq!(err.kind(), &ErrorKind::Unsupported),
     }
 }
 
