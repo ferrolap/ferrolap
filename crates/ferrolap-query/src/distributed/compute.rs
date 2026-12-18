@@ -19,7 +19,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tokio_util::sync::CancellationToken;
 
 use crate::distributed::fragment::FragmentId;
-use crate::distributed::plan::{ScanFileRef, TableSnapshotRef};
+use crate::distributed::plan::{RowVisibilityContext, ScanFileRef, TableSnapshotRef};
 use crate::distributed::shuffle::{filter_i64_eq, project_batch};
 
 /// Shared object-store handle used by every in-process compute node.
@@ -34,6 +34,33 @@ pub type SharedObjectStore = Arc<dyn ObjectStore>;
 pub trait SegmentBatchReader: Send + Sync {
     /// Reads `file` into record batches.
     async fn read_file(&self, file: &ScanFileRef) -> Result<Vec<RecordBatch>>;
+
+    /// Whether this reader supports snapshot-level primary-key / unique-key row
+    /// visibility scans via [`Self::read_visible_files`] (S1-E8).
+    ///
+    /// Defaults to `false`: readers that only implement [`Self::read_file`] are
+    /// treated as not supporting visibility filtering, so the session layer falls
+    /// back to standalone execution instead of exposing tombstones or stale rows.
+    fn supports_row_visibility(&self) -> bool {
+        false
+    }
+
+    /// Reads only live rows belonging to `files` under `visibility` (S1-E8).
+    ///
+    /// Implementations merge `visibility.pk_index_files` in manifest order (older
+    /// to newer) and emit only live rows whose `file_id` belongs to `files`,
+    /// skipping tombstones, stale versions, and segments owned by other nodes.
+    async fn read_visible_files(
+        &self,
+        files: &[ScanFileRef],
+        visibility: &RowVisibilityContext,
+    ) -> Result<Vec<RecordBatch>> {
+        let _ = (files, visibility);
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "SegmentBatchReader does not support row visibility scans",
+        ))
+    }
 }
 
 /// Default reader: ParquetV0 via the `parquet` crate and MemIpc via Arrow IPC.
@@ -125,6 +152,8 @@ pub struct ComputeExecRequest {
     pub bucket_scheme_version: u32,
     /// Optional projection / filter push-down.
     pub pushdown: ScanPushDown,
+    /// Optional snapshot-level visibility context for PK/UK row tables (S1-E8).
+    pub row_visibility: Option<RowVisibilityContext>,
     /// Cancellation token.
     pub cancel: CancellationToken,
 }
@@ -186,6 +215,11 @@ impl ComputeExecutor {
         Arc::clone(&self.store)
     }
 
+    /// Whether this executor's [`SegmentBatchReader`] supports row visibility scans.
+    pub fn supports_row_visibility(&self) -> bool {
+        self.reader.supports_row_visibility()
+    }
+
     /// Number of object-store operations performed by this executor.
     pub fn object_store_ops(&self) -> u64 {
         self.object_store_ops.load(Ordering::Relaxed)
@@ -205,50 +239,110 @@ impl ComputeExecutor {
         let mut seen_paths = BTreeSet::new();
         let mut batches = Vec::new();
 
-        for file in &request.files {
-            if request.cancel.is_cancelled() {
-                return Err(Error::new(ErrorKind::Cancelled, "compute scan cancelled"));
+        if let Some(visibility) = request.row_visibility.as_ref() {
+            if !self.reader.supports_row_visibility() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "SegmentBatchReader does not support row visibility scans",
+                ));
             }
-            if !seen_paths.insert(file.path.clone()) {
-                continue;
-            }
-            bytes_seen = bytes_seen.saturating_add(file.size);
-            let path = object_store::path::Path::from(file.path.as_str());
-            self.object_store_ops.fetch_add(1, Ordering::Relaxed);
-            match self.store.head(&path).await {
-                Ok(_) => {
-                    self.object_store_ops.fetch_add(1, Ordering::Relaxed);
-                    // read_file 可能阻塞（慢对象存储 / 测试门闩）；与 cancel 竞速，避免取消后挂死。
-                    let mut file_batches = tokio::select! {
-                        biased;
-                        _ = request.cancel.cancelled() => {
-                            return Err(Error::new(ErrorKind::Cancelled, "compute scan cancelled"));
-                        }
-                        result = self.reader.read_file(file) => result?,
-                    };
-                    if let Some((col, lit)) = request.pushdown.filter_i64_eq {
-                        let mut filtered = Vec::with_capacity(file_batches.len());
-                        for batch in file_batches {
-                            filtered.push(filter_i64_eq(&batch, col, lit)?);
-                        }
-                        file_batches = filtered;
-                    }
-                    if let Some(projection) = request.pushdown.projection.as_ref() {
-                        let mut projected = Vec::with_capacity(file_batches.len());
-                        for batch in file_batches {
-                            projected.push(project_batch(&batch, projection)?);
-                        }
-                        file_batches = projected;
-                    }
-                    batches.extend(file_batches);
-                    present.push(file.path.clone());
+            let mut present_files = Vec::new();
+            for file in &request.files {
+                if request.cancel.is_cancelled() {
+                    return Err(Error::new(ErrorKind::Cancelled, "compute scan cancelled"));
                 }
-                Err(object_store::Error::NotFound { .. }) => missing.push(file.path.clone()),
-                Err(err) => {
-                    return Err(Error::internal(format!(
-                        "compute node {} object store head {}: {err}",
-                        self.node_label, file.path
-                    )));
+                if !seen_paths.insert(file.path.clone()) {
+                    continue;
+                }
+                bytes_seen = bytes_seen.saturating_add(file.size);
+                let path = object_store::path::Path::from(file.path.as_str());
+                self.object_store_ops.fetch_add(1, Ordering::Relaxed);
+                match self.store.head(&path).await {
+                    Ok(_) => {
+                        present.push(file.path.clone());
+                        present_files.push(file.clone());
+                    }
+                    Err(object_store::Error::NotFound { .. }) => missing.push(file.path.clone()),
+                    Err(err) => {
+                        return Err(Error::internal(format!(
+                            "compute node {} object store head {}: {err}",
+                            self.node_label, file.path
+                        )));
+                    }
+                }
+            }
+            if !present_files.is_empty() {
+                let read_ops = (present_files.len() + visibility.pk_index_files.len()) as u64;
+                self.object_store_ops.fetch_add(read_ops, Ordering::Relaxed);
+                let mut visible_batches = tokio::select! {
+                    biased;
+                    _ = request.cancel.cancelled() => {
+                        return Err(Error::new(ErrorKind::Cancelled, "compute scan cancelled"));
+                    }
+                    result = self.reader.read_visible_files(&present_files, visibility) => result?,
+                };
+                if let Some((col, lit)) = request.pushdown.filter_i64_eq {
+                    let mut filtered = Vec::with_capacity(visible_batches.len());
+                    for batch in visible_batches {
+                        filtered.push(filter_i64_eq(&batch, col, lit)?);
+                    }
+                    visible_batches = filtered;
+                }
+                if let Some(projection) = request.pushdown.projection.as_ref() {
+                    let mut projected = Vec::with_capacity(visible_batches.len());
+                    for batch in visible_batches {
+                        projected.push(project_batch(&batch, projection)?);
+                    }
+                    visible_batches = projected;
+                }
+                batches.extend(visible_batches);
+            }
+        } else {
+            for file in &request.files {
+                if request.cancel.is_cancelled() {
+                    return Err(Error::new(ErrorKind::Cancelled, "compute scan cancelled"));
+                }
+                if !seen_paths.insert(file.path.clone()) {
+                    continue;
+                }
+                bytes_seen = bytes_seen.saturating_add(file.size);
+                let path = object_store::path::Path::from(file.path.as_str());
+                self.object_store_ops.fetch_add(1, Ordering::Relaxed);
+                match self.store.head(&path).await {
+                    Ok(_) => {
+                        self.object_store_ops.fetch_add(1, Ordering::Relaxed);
+                        // read_file 可能阻塞（慢对象存储 / 测试门闩）；与 cancel 竞速，避免取消后挂死。
+                        let mut file_batches = tokio::select! {
+                            biased;
+                            _ = request.cancel.cancelled() => {
+                                return Err(Error::new(ErrorKind::Cancelled, "compute scan cancelled"));
+                            }
+                            result = self.reader.read_file(file) => result?,
+                        };
+                        if let Some((col, lit)) = request.pushdown.filter_i64_eq {
+                            let mut filtered = Vec::with_capacity(file_batches.len());
+                            for batch in file_batches {
+                                filtered.push(filter_i64_eq(&batch, col, lit)?);
+                            }
+                            file_batches = filtered;
+                        }
+                        if let Some(projection) = request.pushdown.projection.as_ref() {
+                            let mut projected = Vec::with_capacity(file_batches.len());
+                            for batch in file_batches {
+                                projected.push(project_batch(&batch, projection)?);
+                            }
+                            file_batches = projected;
+                        }
+                        batches.extend(file_batches);
+                        present.push(file.path.clone());
+                    }
+                    Err(object_store::Error::NotFound { .. }) => missing.push(file.path.clone()),
+                    Err(err) => {
+                        return Err(Error::internal(format!(
+                            "compute node {} object store head {}: {err}",
+                            self.node_label, file.path
+                        )));
+                    }
                 }
             }
         }

@@ -52,6 +52,7 @@ pub use cache::{ROW_PAGE_CACHE_ENTRIES, ROW_PK_INDEX_CACHE_ENTRIES, RowServingCa
 pub use commit::RowInsertUniqueCommitter;
 pub use compaction::{ROW_COMPACTION_MIN_PK_INDEXES, ROW_COMPACTION_MIN_SEGMENTS};
 pub use ferrolap_storage_api::SnapshotCacheMetrics;
+pub use handle::scan_visible_row_segments;
 pub use keys::FIELD_ID_META_KEY;
 pub use pk_index::{
     FLAG_LIVE, FLAG_TOMBSTONE, PkIndex, PkIndexEntry, decode_pk_index, encode_pk_index,

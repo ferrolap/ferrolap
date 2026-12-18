@@ -21,7 +21,7 @@ use crate::distributed::fragment::{
     FragmentId, FragmentKind, FragmentSpec, FragmentSpecDag, InstanceId, OutputPartitioning,
 };
 use crate::distributed::ops::{hash_join_i64, merge_group_sums_i64, partial_group_sum_batches};
-use crate::distributed::plan::ScanFileRef;
+use crate::distributed::plan::{RowVisibilityContext, ScanFileRef};
 use crate::distributed::shuffle::{concat_batches, hash_partition_batch};
 
 /// Why a running query is being cancelled.
@@ -44,6 +44,8 @@ pub struct InstanceAssignment {
     pub node: NodeId,
     /// Files to scan when the fragment is a scan leaf.
     pub files: Vec<ScanFileRef>,
+    /// Optional snapshot-level visibility context for PK/UK row tables (S1-E8).
+    pub row_visibility: Option<RowVisibilityContext>,
 }
 
 /// Second-stage operator applied after HashPartition (or directly after Gather).
@@ -153,6 +155,7 @@ struct PreparedLeaf {
     snapshot: crate::distributed::plan::TableSnapshotRef,
     bucket_scheme_version: u32,
     pushdown: ScanPushDown,
+    row_visibility: Option<RowVisibilityContext>,
 }
 
 /// Hash shuffle wiring: leaf -> per-partition channels -> stage-2 consumers -> gather.
@@ -218,6 +221,16 @@ impl InProcessDispatcher {
             running: Arc::new(Mutex::new(HashMap::new())),
             detached_cancelled: StdMutex::new(VecDeque::new()),
         }
+    }
+
+    /// Returns `true` iff at least one compute executor is registered and every
+    /// registered executor's [`crate::distributed::SegmentBatchReader`] supports row visibility scans.
+    pub fn supports_row_visibility(&self) -> bool {
+        !self.executors.is_empty()
+            && self
+                .executors
+                .values()
+                .all(|executor| executor.supports_row_visibility())
     }
 
     /// 不依赖 Tokio runtime 的取消清理，供分布式查询 future 在 runtime 之外被丢弃时调用。
@@ -538,11 +551,13 @@ fn prepare_leaves(
                 format!("no compute executor for node {}", node.0),
             )
         })?;
-        let assigned_files = assignments
+        let matching_assignment = assignments
             .iter()
-            .find(|item| item.instance.fragment == fragment.fragment_id && item.node == node)
+            .find(|item| item.instance.fragment == fragment.fragment_id && item.node == node);
+        let assigned_files = matching_assignment
             .map(|item| item.files.clone())
             .unwrap_or_else(|| files.clone());
+        let row_visibility = matching_assignment.and_then(|item| item.row_visibility.clone());
         prepared.push(PreparedLeaf {
             fragment: fragment.clone(),
             _node: node,
@@ -551,6 +566,7 @@ fn prepare_leaves(
             snapshot: snapshot.clone(),
             bucket_scheme_version: *bucket_scheme_version,
             pushdown: pushdown.clone(),
+            row_visibility,
         });
     }
     Ok(prepared)
@@ -745,6 +761,7 @@ async fn run_leaf_producers(
             files: leaf.files,
             bucket_scheme_version: leaf.bucket_scheme_version,
             pushdown: leaf.pushdown,
+            row_visibility: leaf.row_visibility,
             cancel: cancel.clone(),
         };
         let exec = leaf.executor;
