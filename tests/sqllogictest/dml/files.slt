@@ -19,10 +19,10 @@ SELECT * FROM FILES('path'='http://example/a.csv', 'format'='parquet')
 statement error ^unsupported: FILES\(\) does not support glob patterns$
 INSERT INTO T SELECT * FROM FILES('path'='/tmp/*.csv', 'format'='csv')
 
-statement error ^unsupported: FILES\(\) format 'json' is not supported$
+statement error ^unsupported: FILES\(\) is disabled because storage.files_allowed_dirs is empty$
 INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.json', 'format'='json')
 
-statement error ^unsupported: FILES\(\) format 'ndjson' is not supported$
+statement error ^unsupported: FILES\(\) is disabled because storage.files_allowed_dirs is empty$
 INSERT INTO T SELECT * FROM FILES('path'='/tmp/a.ndjson', 'format'='ndjson')
 
 statement error ^invalid argument: FILES\(\) column_separator must be exactly one byte$

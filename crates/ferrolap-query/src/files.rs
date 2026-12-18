@@ -748,12 +748,23 @@ mod tests {
     }
 
     #[test]
-    fn json_format_is_unsupported_and_not_a_syntax_error() {
-        let err = parse_format("json", None).unwrap_err();
+    fn json_and_ndjson_formats_are_accepted_case_insensitively() {
+        assert_eq!(
+            parse_format("json", None).unwrap(),
+            FilesFormat::Json(ferrolap_load::FilesJsonFormat::Document)
+        );
+        assert_eq!(
+            parse_format("NDJSON", None).unwrap(),
+            FilesFormat::Json(ferrolap_load::FilesJsonFormat::Lines)
+        );
+        let err = parse_format("jsonl", None).unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert_eq!(err.message(), msg::unsupported_format("json"));
-        let err = parse_format("ndjson", None).unwrap_err();
-        assert_eq!(err.message(), msg::unsupported_format("ndjson"));
+        assert_eq!(err.message(), msg::unsupported_format("jsonl"));
+        for format in ["json", "ndjson"] {
+            let err = parse_format(format, Some(",")).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::Unsupported);
+            assert_eq!(err.message(), msg::unsupported_argument("column_separator"));
+        }
     }
 
     #[test]
