@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::array::{Date32Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::logical_expr::{Expr, col, lit};
 use datafusion::prelude::SessionContext;
@@ -15,6 +15,7 @@ use ferrolap_common::ErrorKind;
 use parquet::arrow::ArrowWriter;
 
 use super::fake_s3::FakeS3;
+use super::provider::IcebergTableProvider;
 use super::stats::{
     decode_bound, encode_bound_i64, encode_bound_string, extract_conjuncts, prune_files,
 };
@@ -1078,7 +1079,7 @@ fn part_file(
 }
 
 #[test]
-fn m9_3c_truncate_and_bucket_eq_in_prune_with_full_baseline() {
+fn m9_3c_truncate_and_bucket_eq_in_prunes_and_keeps_conservative() {
     // truncate[3] on region: partitions "eas" and "wes".
     let manifests = vec![
         manifest("m-eas", Some(("eas", "eas")), false),
@@ -1102,27 +1103,6 @@ fn m9_3c_truncate_and_bucket_eq_in_prune_with_full_baseline() {
         "{metrics:?}"
     );
     assert_eq!(kept, vec!["eas-a"]);
-
-    // Independent full-scan baseline: apply truncate predicate to all files' rows.
-    // Files carry synthetic rows via id bounds; region values come from partition mapping.
-    let all_rows = [
-        ("eas-a", "east", 1i64),
-        ("eas-a", "east", 2),
-        ("wes-a", "west", 10),
-        ("wes-a", "west", 11),
-    ];
-    let baseline: Vec<i64> = all_rows
-        .iter()
-        .filter(|(_, region, _)| *region == "east")
-        .map(|(_, _, id)| *id)
-        .collect();
-    let pruned_ids: Vec<i64> = all_rows
-        .iter()
-        .filter(|(path, _, _)| kept.iter().any(|k| k == path))
-        .filter(|(_, region, _)| *region == "east")
-        .map(|(_, _, id)| *id)
-        .collect();
-    assert_eq!(pruned_ids, baseline);
 
     // Unparseable truncate width keeps everything.
     let bad = metadata_json_source("truncate[abc]", "region_trunc", 2, "");
@@ -1195,7 +1175,7 @@ fn m9_3c_truncate_and_bucket_eq_in_prune_with_full_baseline() {
 }
 
 #[test]
-fn m9_3c_year_month_day_hour_interval_prune_matches_baseline() {
+fn m9_3c_year_month_day_hour_interval_prunes() {
     // day transform on event_date: two partitions.
     // 2020-01-15 = 18276 days from epoch; 2021-06-01 = 18779
     let d0 = 18276i32;
@@ -1225,26 +1205,6 @@ fn m9_3c_year_month_day_hour_interval_prune_matches_baseline() {
         "{metrics:?}"
     );
     assert_eq!(kept, vec!["day0"]);
-
-    // Baseline: rows tagged with their partition day.
-    let all_rows = [
-        (d0, "day0", 1i64),
-        (d0, "day0", 2),
-        (d1, "day1", 10),
-        (d1, "day1", 11),
-    ];
-    let baseline: Vec<i64> = all_rows
-        .iter()
-        .filter(|(d, _, _)| *d == d0)
-        .map(|(_, _, id)| *id)
-        .collect();
-    let pruned_ids: Vec<i64> = all_rows
-        .iter()
-        .filter(|(_, path, _)| kept.iter().any(|k| k == *path))
-        .filter(|(d, _, _)| *d == d0)
-        .map(|(_, _, id)| *id)
-        .collect();
-    assert_eq!(pruned_ids, baseline);
 
     // year transform: 2020 -> 50, 2021 -> 51
     let y2020 = 50i32;
@@ -1354,4 +1314,900 @@ fn m9_3c_year_month_day_hour_interval_prune_matches_baseline() {
         "{metrics:?}"
     );
     assert_eq!(kept, vec!["h1"]);
+}
+
+// ---------------------------------------------------------------------------
+// M9-3C e2e: independent unpruned full-scan baseline vs pruned query rows.
+// ---------------------------------------------------------------------------
+
+const EVENT_DATE: i32 = 5;
+const EVENT_TS: i32 = 6;
+
+fn tmp_root(label: &str) -> std::path::PathBuf {
+    let base = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("m9-3c-{label}-{}", std::process::id()))
+}
+
+fn iceberg_provider(
+    provider: &Arc<dyn datafusion::catalog::TableProvider>,
+) -> &IcebergTableProvider {
+    provider
+        .downcast_ref::<IcebergTableProvider>()
+        .expect("IcebergTableProvider")
+}
+
+async fn collect_i64_col(
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+    sql: &str,
+) -> Vec<i64> {
+    ids_of(provider, sql).await
+}
+
+async fn collect_rows_id_region(
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Vec<(i64, String)> {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", provider).unwrap();
+    let batches = ctx
+        .sql("SELECT id, region FROM t ORDER BY id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let regions = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            rows.push((ids.value(i), regions.value(i).to_owned()));
+        }
+    }
+    rows
+}
+
+async fn collect_rows_id_date(
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Vec<(i64, i32)> {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", provider).unwrap();
+    let batches = ctx
+        .sql("SELECT id, event_date FROM t ORDER BY id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let dates = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            rows.push((ids.value(i), dates.value(i)));
+        }
+    }
+    rows
+}
+
+async fn collect_rows_id_ts(
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Vec<(i64, i64)> {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", provider).unwrap();
+    let batches = ctx
+        .sql("SELECT id, event_ts FROM t ORDER BY id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let ts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            rows.push((ids.value(i), ts.value(i)));
+        }
+    }
+    rows
+}
+
+async fn query_ids_with_filter(
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+    filter: Expr,
+) -> Vec<i64> {
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(&provider)).unwrap();
+    let batches = ctx
+        .table("t")
+        .await
+        .unwrap()
+        .filter(filter)
+        .unwrap()
+        .select(vec![col("id")])
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for batch in batches {
+        let array = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        ids.extend(array.iter().map(|v| v.unwrap()));
+    }
+    ids.sort_unstable();
+    ids
+}
+
+#[derive(Clone, Copy)]
+enum PartSummary {
+    Str(&'static str),
+    I32(i32),
+}
+
+fn write_groups_table(
+    root: &std::path::Path,
+    transform: &str,
+    partition_name: &str,
+    source_id: i32,
+    schema_json_fields: &str,
+    groups: &[(PartSummary, Vec<BuiltFile>)],
+) {
+    let data_dir = root.join("data");
+    let metadata_dir = root.join("metadata");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&metadata_dir).unwrap();
+
+    let mut manifests = Vec::new();
+    for (i, (summary, files)) in groups.iter().enumerate() {
+        for f in files {
+            std::fs::write(data_dir.join(&f.name), &f.bytes).unwrap();
+        }
+        let bytes = manifest_bytes(files, DeleteKind::None);
+        let path = metadata_dir.join(format!("m{i}.avro"));
+        std::fs::write(&path, &bytes).unwrap();
+        let (lo, hi) = match summary {
+            PartSummary::Str(s) => (
+                encode_bound_string(s),
+                encode_bound_string(s),
+            ),
+            PartSummary::I32(v) => (encode_bound_i32(*v), encode_bound_i32(*v)),
+        };
+        manifests.push(super::ManifestFileEntry {
+            manifest_path: format!("file://{}", path.display()),
+            manifest_length: bytes.len() as i64,
+            partition_spec_id: 0,
+            content: super::ManifestContent::Data,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_files_count: Some(files.len() as i32),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            partitions: vec![super::PartitionFieldSummary {
+                contains_null: false,
+                contains_nan: Some(false),
+                lower_bound: Some(lo),
+                upper_bound: Some(hi),
+            }],
+        });
+        // keep bytes only for length already recorded
+        let _ = bytes;
+    }
+    let list = super::write_manifest_list_avro(&manifests).unwrap();
+    let list_path = metadata_dir.join("list.avro");
+    std::fs::write(&list_path, list).unwrap();
+    let meta = format!(
+        r#"{{
+          "format-version": 2,
+          "location": "file://{}",
+          "current-schema-id": 0,
+          "schemas": [{{"schema-id": 0, "fields": [
+            {schema_json_fields}
+          ]}}],
+          "default-spec-id": 0,
+          "partition-specs": [{{
+            "spec-id": 0,
+            "fields": [{{"source-id": {source_id}, "field-id": 1000, "name": "{partition_name}", "transform": "{transform}"}}]
+          }}],
+          "current-snapshot-id": 10,
+          "snapshots": [{{"snapshot-id": 10, "manifest-list": "file://{}", "schema-id": 0}}]
+        }}"#,
+        root.display(),
+        list_path.display()
+    );
+    std::fs::write(metadata_dir.join("v1.metadata.json"), meta).unwrap();
+}
+
+fn built_region_part(
+    name: &str,
+    uri: String,
+    ids: &[i64],
+    region: &str,
+    scores: &[Option<f64>],
+    part: BTreeMap<String, String>,
+) -> BuiltFile {
+    let mut f = built(name, uri, ids, region, scores);
+    f.entry.partition = part;
+    f
+}
+
+fn region_schema_fields() -> &'static str {
+    r#"{"id": 1, "name": "id", "required": true, "type": "long"},
+            {"id": 2, "name": "region", "required": true, "type": "string"},
+            {"id": 3, "name": "score", "required": false, "type": "double"}"#
+}
+
+fn date_schema_fields() -> &'static str {
+    r#"{"id": 1, "name": "id", "required": true, "type": "long"},
+            {"id": 2, "name": "region", "required": true, "type": "string"},
+            {"id": 3, "name": "score", "required": false, "type": "double"},
+            {"id": 5, "name": "event_date", "required": true, "type": "date"}"#
+}
+
+fn ts_schema_fields() -> &'static str {
+    r#"{"id": 1, "name": "id", "required": true, "type": "long"},
+            {"id": 2, "name": "region", "required": true, "type": "string"},
+            {"id": 3, "name": "score", "required": false, "type": "double"},
+            {"id": 6, "name": "event_ts", "required": true, "type": "timestamp"}"#
+}
+
+fn parquet_with_date(ids: &[i64], region: &str, dates: &[i32]) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("score", DataType::Float64, true),
+        Field::new("event_date", DataType::Date32, false),
+    ]));
+    let scores: Vec<Option<f64>> = ids.iter().map(|_| Some(1.0)).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(vec![region; ids.len()])),
+            Arc::new(Float64Array::from(scores)),
+            Arc::new(Date32Array::from(dates.to_vec())),
+        ],
+    )
+    .unwrap();
+    let mut buffer = Vec::new();
+    {
+        let mut writer = ArrowWriter::try_new(&mut buffer, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    buffer
+}
+
+fn parquet_with_ts(ids: &[i64], region: &str, ts: &[i64]) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("score", DataType::Float64, true),
+        Field::new(
+            "event_ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        ),
+    ]));
+    let scores: Vec<Option<f64>> = ids.iter().map(|_| Some(1.0)).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(vec![region; ids.len()])),
+            Arc::new(Float64Array::from(scores)),
+            Arc::new(TimestampMicrosecondArray::from(ts.to_vec())),
+        ],
+    )
+    .unwrap();
+    let mut buffer = Vec::new();
+    {
+        let mut writer = ArrowWriter::try_new(&mut buffer, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    buffer
+}
+
+fn built_date_part(
+    name: &str,
+    uri: String,
+    ids: &[i64],
+    region: &str,
+    dates: &[i32],
+    part: BTreeMap<String, String>,
+) -> BuiltFile {
+    let bytes = parquet_with_date(ids, region, dates);
+    let lo = *ids.iter().min().unwrap();
+    let hi = *ids.iter().max().unwrap();
+    let dlo = *dates.iter().min().unwrap();
+    let dhi = *dates.iter().max().unwrap();
+    let mut lower = BTreeMap::new();
+    let mut upper = BTreeMap::new();
+    lower.insert(ID, encode_bound_i64(lo));
+    upper.insert(ID, encode_bound_i64(hi));
+    lower.insert(REGION, encode_bound_string(region));
+    upper.insert(REGION, encode_bound_string(region));
+    lower.insert(EVENT_DATE, encode_bound_i32(dlo));
+    upper.insert(EVENT_DATE, encode_bound_i32(dhi));
+    BuiltFile {
+        name: name.to_owned(),
+        bytes: bytes.clone(),
+        entry: DataFileEntry {
+            content: DataFileContent::Data,
+            file_path: uri,
+            file_format: IcebergFileFormat::Parquet,
+            record_count: ids.len() as i64,
+            file_size_in_bytes: bytes.len() as i64,
+            sequence_number: 1,
+            equality_ids: Vec::new(),
+            partition: part,
+            lower_bounds: lower,
+            upper_bounds: upper,
+            value_counts: BTreeMap::new(),
+            null_value_counts: BTreeMap::new(),
+        },
+    }
+}
+
+fn built_ts_part(
+    name: &str,
+    uri: String,
+    ids: &[i64],
+    region: &str,
+    ts: &[i64],
+    part: BTreeMap<String, String>,
+) -> BuiltFile {
+    let bytes = parquet_with_ts(ids, region, ts);
+    let lo = *ids.iter().min().unwrap();
+    let hi = *ids.iter().max().unwrap();
+    let tlo = *ts.iter().min().unwrap();
+    let thi = *ts.iter().max().unwrap();
+    let mut lower = BTreeMap::new();
+    let mut upper = BTreeMap::new();
+    lower.insert(ID, encode_bound_i64(lo));
+    upper.insert(ID, encode_bound_i64(hi));
+    lower.insert(REGION, encode_bound_string(region));
+    upper.insert(REGION, encode_bound_string(region));
+    lower.insert(EVENT_TS, tlo.to_le_bytes().to_vec());
+    upper.insert(EVENT_TS, thi.to_le_bytes().to_vec());
+    BuiltFile {
+        name: name.to_owned(),
+        bytes: bytes.clone(),
+        entry: DataFileEntry {
+            content: DataFileContent::Data,
+            file_path: uri,
+            file_format: IcebergFileFormat::Parquet,
+            record_count: ids.len() as i64,
+            file_size_in_bytes: bytes.len() as i64,
+            sequence_number: 1,
+            equality_ids: Vec::new(),
+            partition: part,
+            lower_bounds: lower,
+            upper_bounds: upper,
+            value_counts: BTreeMap::new(),
+            null_value_counts: BTreeMap::new(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn m9_3c_local_truncate_pruned_matches_independent_full_scan() {
+    let tmp = tmp_root("trunc");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let root = tmp.join("ns").join("t");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let uri = |name: &str| format!("file://{}", data.join(name).display());
+
+    // Parquet keeps full region values; partition values are truncate[3].
+    let east = built_region_part(
+        "east-a.parquet",
+        uri("east-a.parquet"),
+        &[1, 2],
+        "east",
+        &[Some(1.0), Some(2.0)],
+        BTreeMap::from([("region".to_owned(), "eas".to_owned())]),
+    );
+    let west = built_region_part(
+        "west-a.parquet",
+        uri("west-a.parquet"),
+        &[10, 11],
+        "west",
+        &[Some(3.0), Some(4.0)],
+        BTreeMap::from([("region".to_owned(), "wes".to_owned())]),
+    );
+    write_groups_table(
+        &root,
+        "truncate[3]",
+        "region",
+        2,
+        region_schema_fields(),
+        &[
+            (PartSummary::Str("eas"), vec![east]),
+            (PartSummary::Str("wes"), vec![west]),
+        ],
+    );
+
+    let catalog = local_catalog(&tmp, "ice").await;
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+
+    // Independent unpruned full scan, then apply the same predicate in-process.
+    let all = collect_rows_id_region(Arc::clone(&provider)).await;
+    assert_eq!(all.len(), 4, "{all:?}");
+    let baseline: Vec<i64> = all
+        .iter()
+        .filter(|(_, r)| r == "east")
+        .map(|(id, _)| *id)
+        .collect();
+
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let pruned = collect_i64_col(
+        Arc::clone(&provider),
+        "SELECT id FROM t WHERE region = 'east' ORDER BY id",
+    )
+    .await;
+    assert_eq!(pruned, baseline);
+    let metrics = iceberg_provider(&provider).last_prune_metrics();
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+
+    // Unparseable truncate must not prune (separate table).
+    let tmp2 = tmp_root("trunc-bad");
+    let _ = std::fs::remove_dir_all(&tmp2);
+    let root2 = tmp2.join("ns").join("t");
+    let data2 = root2.join("data");
+    std::fs::create_dir_all(&data2).unwrap();
+    let uri2 = |name: &str| format!("file://{}", data2.join(name).display());
+    let mut east = built_region_part(
+        "east-a.parquet",
+        uri2("east-a.parquet"),
+        &[1, 2],
+        "east",
+        &[Some(1.0), Some(2.0)],
+        BTreeMap::from([("region".to_owned(), "eas".to_owned())]),
+    );
+    let mut west = built_region_part(
+        "west-a.parquet",
+        uri2("west-a.parquet"),
+        &[10, 11],
+        "west",
+        &[Some(3.0), Some(4.0)],
+        BTreeMap::from([("region".to_owned(), "wes".to_owned())]),
+    );
+    // Drop source-column bounds so file-stats pruning cannot mask transform keep.
+    east.entry.lower_bounds.remove(&REGION);
+    east.entry.upper_bounds.remove(&REGION);
+    west.entry.lower_bounds.remove(&REGION);
+    west.entry.upper_bounds.remove(&REGION);
+    write_groups_table(
+        &root2,
+        "truncate[abc]",
+        "region",
+        2,
+        region_schema_fields(),
+        &[
+            (PartSummary::Str("eas"), vec![east]),
+            (PartSummary::Str("wes"), vec![west]),
+        ],
+    );
+    let catalog2 = local_catalog(&tmp2, "ice2").await;
+    let provider2 = super::load_external_table(catalog2.as_ref(), "ice2", "ns", "t")
+        .await
+        .unwrap();
+    let _ = collect_i64_col(
+        Arc::clone(&provider2),
+        "SELECT id FROM t WHERE region = 'east' ORDER BY id",
+    )
+    .await;
+    let m2 = iceberg_provider(&provider2).last_prune_metrics();
+    assert_eq!(m2.manifests_pruned, 0, "{m2:?}");
+    assert_eq!(m2.files_pruned, 0, "{m2:?}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[tokio::test]
+async fn m9_3c_local_bucket_eq_pruned_matches_full_scan_range_keeps() {
+    let tmp = tmp_root("bucket");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let root = tmp.join("ns").join("t");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let uri = |name: &str| format!("file://{}", data.join(name).display());
+
+    // east -> bucket 1; north -> bucket 0 (Iceberg murmur3).
+    let east_b = 1i32;
+    let north_b = 0i32;
+    let east = built_region_part(
+        "east-a.parquet",
+        uri("east-a.parquet"),
+        &[1, 2],
+        "east",
+        &[Some(1.0), Some(2.0)],
+        BTreeMap::from([("bucket".to_owned(), east_b.to_string())]),
+    );
+    let north = built_region_part(
+        "north-a.parquet",
+        uri("north-a.parquet"),
+        &[10, 11],
+        "north",
+        &[Some(3.0), Some(4.0)],
+        BTreeMap::from([("bucket".to_owned(), north_b.to_string())]),
+    );
+    write_groups_table(
+        &root,
+        "bucket[4]",
+        "bucket",
+        2,
+        region_schema_fields(),
+        &[
+            (PartSummary::I32(east_b), vec![east]),
+            (PartSummary::I32(north_b), vec![north]),
+        ],
+    );
+
+    let catalog = local_catalog(&tmp, "ice").await;
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let all = collect_rows_id_region(Arc::clone(&provider)).await;
+    let baseline: Vec<i64> = all
+        .iter()
+        .filter(|(_, r)| r == "east")
+        .map(|(id, _)| *id)
+        .collect();
+
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let pruned = collect_i64_col(
+        Arc::clone(&provider),
+        "SELECT id FROM t WHERE region = 'east' ORDER BY id",
+    )
+    .await;
+    assert_eq!(pruned, baseline);
+    let metrics = iceberg_provider(&provider).last_prune_metrics();
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+
+    // bucket range predicate: must not prune; rows still match independent filter.
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let all = collect_rows_id_region(Arc::clone(&provider)).await;
+    let baseline_range: Vec<i64> = all
+        .iter()
+        .filter(|(_, r)| r.as_str() > "a")
+        .map(|(id, _)| *id)
+        .collect();
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let got = collect_i64_col(
+        Arc::clone(&provider),
+        "SELECT id FROM t WHERE region > 'a' ORDER BY id",
+    )
+    .await;
+    assert_eq!(got, baseline_range);
+    let m = iceberg_provider(&provider).last_prune_metrics();
+    assert_eq!(m.manifests_pruned, 0, "{m:?}");
+    assert_eq!(m.files_pruned, 0, "{m:?}");
+
+    // Type mismatch on bucket source: int lit on string column keeps all files.
+    // Exercise prune via scan only — collecting would fail Arrow cast at execution.
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::clone(&provider)).unwrap();
+    let state = ctx.state();
+    let _ = provider
+        .scan(
+            &state,
+            None,
+            &[col("region").eq(lit(1i64))],
+            None,
+        )
+        .await
+        .unwrap();
+    let m = iceberg_provider(&provider).last_prune_metrics();
+    assert_eq!(m.manifests_pruned, 0, "{m:?}");
+    assert_eq!(m.files_pruned, 0, "{m:?}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m9_3c_local_day_year_month_hour_pruned_matches_full_scan() {
+    // --- day ---
+    let tmp = tmp_root("day");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let root = tmp.join("ns").join("t");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let uri = |name: &str| format!("file://{}", data.join(name).display());
+    let d0 = 18276i32; // 2020-01-15
+    let d1 = 18779i32; // 2021-06-01
+    let f0 = built_date_part(
+        "d0.parquet",
+        uri("d0.parquet"),
+        &[1, 2],
+        "east",
+        &[d0, d0],
+        BTreeMap::from([("day".to_owned(), d0.to_string())]),
+    );
+    let f1 = built_date_part(
+        "d1.parquet",
+        uri("d1.parquet"),
+        &[10, 11],
+        "west",
+        &[d1, d1],
+        BTreeMap::from([("day".to_owned(), d1.to_string())]),
+    );
+    write_groups_table(
+        &root,
+        "day",
+        "day",
+        5,
+        date_schema_fields(),
+        &[
+            (PartSummary::I32(d0), vec![f0]),
+            (PartSummary::I32(d1), vec![f1]),
+        ],
+    );
+    let catalog = local_catalog(&tmp, "iced").await;
+    let provider = super::load_external_table(catalog.as_ref(), "iced", "ns", "t")
+        .await
+        .unwrap();
+    let all = collect_rows_id_date(Arc::clone(&provider)).await;
+    let baseline: Vec<i64> = all
+        .iter()
+        .filter(|(_, d)| *d == d0)
+        .map(|(id, _)| *id)
+        .collect();
+    let provider = super::load_external_table(catalog.as_ref(), "iced", "ns", "t")
+        .await
+        .unwrap();
+    let pruned = query_ids_with_filter(
+        Arc::clone(&provider),
+        col("event_date").eq(lit(datafusion::common::ScalarValue::Date32(Some(d0)))),
+    )
+    .await;
+    assert_eq!(pruned, baseline);
+    let metrics = iceberg_provider(&provider).last_prune_metrics();
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // --- year ---
+    let tmp = tmp_root("year");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let root = tmp.join("ns").join("t");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let uri = |name: &str| format!("file://{}", data.join(name).display());
+    let y2020 = 50i32;
+    let y2021 = 51i32;
+    let f0 = built_date_part(
+        "y0.parquet",
+        uri("y0.parquet"),
+        &[1, 2],
+        "east",
+        &[d0, d0],
+        BTreeMap::from([("year".to_owned(), y2020.to_string())]),
+    );
+    let f1 = built_date_part(
+        "y1.parquet",
+        uri("y1.parquet"),
+        &[10, 11],
+        "west",
+        &[d1, d1],
+        BTreeMap::from([("year".to_owned(), y2021.to_string())]),
+    );
+    write_groups_table(
+        &root,
+        "year",
+        "year",
+        5,
+        date_schema_fields(),
+        &[
+            (PartSummary::I32(y2020), vec![f0]),
+            (PartSummary::I32(y2021), vec![f1]),
+        ],
+    );
+    let catalog = local_catalog(&tmp, "icey").await;
+    let provider = super::load_external_table(catalog.as_ref(), "icey", "ns", "t")
+        .await
+        .unwrap();
+    let all = collect_rows_id_date(Arc::clone(&provider)).await;
+    let baseline: Vec<i64> = all
+        .iter()
+        .filter(|(_, d)| *d >= 18628) // 2021-01-01
+        .map(|(id, _)| *id)
+        .collect();
+    let provider = super::load_external_table(catalog.as_ref(), "icey", "ns", "t")
+        .await
+        .unwrap();
+    let pruned = query_ids_with_filter(
+        Arc::clone(&provider),
+        col("event_date").gt_eq(lit(datafusion::common::ScalarValue::Date32(Some(18628)))),
+    )
+    .await;
+    assert_eq!(pruned, baseline);
+    let metrics = iceberg_provider(&provider).last_prune_metrics();
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // --- month ---
+    let tmp = tmp_root("month");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let root = tmp.join("ns").join("t");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let uri = |name: &str| format!("file://{}", data.join(name).display());
+    let m0 = 600i32; // 2020-01
+    let m1 = 617i32; // 2021-06
+    let f0 = built_date_part(
+        "mo0.parquet",
+        uri("mo0.parquet"),
+        &[1, 2],
+        "east",
+        &[d0, d0],
+        BTreeMap::from([("month".to_owned(), m0.to_string())]),
+    );
+    let f1 = built_date_part(
+        "mo1.parquet",
+        uri("mo1.parquet"),
+        &[10, 11],
+        "west",
+        &[d1, d1],
+        BTreeMap::from([("month".to_owned(), m1.to_string())]),
+    );
+    write_groups_table(
+        &root,
+        "month",
+        "month",
+        5,
+        date_schema_fields(),
+        &[
+            (PartSummary::I32(m0), vec![f0]),
+            (PartSummary::I32(m1), vec![f1]),
+        ],
+    );
+    let catalog = local_catalog(&tmp, "icem").await;
+    let provider = super::load_external_table(catalog.as_ref(), "icem", "ns", "t")
+        .await
+        .unwrap();
+    let all = collect_rows_id_date(Arc::clone(&provider)).await;
+    let baseline: Vec<i64> = all
+        .iter()
+        .filter(|(_, d)| *d == d1)
+        .map(|(id, _)| *id)
+        .collect();
+    let provider = super::load_external_table(catalog.as_ref(), "icem", "ns", "t")
+        .await
+        .unwrap();
+    let pruned = query_ids_with_filter(
+        Arc::clone(&provider),
+        col("event_date").eq(lit(datafusion::common::ScalarValue::Date32(Some(d1)))),
+    )
+    .await;
+    assert_eq!(pruned, baseline);
+    let metrics = iceberg_provider(&provider).last_prune_metrics();
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // --- hour ---
+    let tmp = tmp_root("hour");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let root = tmp.join("ns").join("t");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let uri = |name: &str| format!("file://{}", data.join(name).display());
+    let h1 = 1i32;
+    let h2 = 2i32;
+    let us1 = 3_600 * 1_000_000 + 1;
+    let us2 = 2 * 3_600 * 1_000_000 + 1;
+    let f0 = built_ts_part(
+        "h1.parquet",
+        uri("h1.parquet"),
+        &[1, 2],
+        "east",
+        &[us1, us1],
+        BTreeMap::from([("hour".to_owned(), h1.to_string())]),
+    );
+    let f1 = built_ts_part(
+        "h2.parquet",
+        uri("h2.parquet"),
+        &[10, 11],
+        "west",
+        &[us2, us2],
+        BTreeMap::from([("hour".to_owned(), h2.to_string())]),
+    );
+    write_groups_table(
+        &root,
+        "hour",
+        "hour",
+        6,
+        ts_schema_fields(),
+        &[
+            (PartSummary::I32(h1), vec![f0]),
+            (PartSummary::I32(h2), vec![f1]),
+        ],
+    );
+    let catalog = local_catalog(&tmp, "iceh").await;
+    let provider = super::load_external_table(catalog.as_ref(), "iceh", "ns", "t")
+        .await
+        .unwrap();
+    let all = collect_rows_id_ts(Arc::clone(&provider)).await;
+    let baseline: Vec<i64> = all
+        .iter()
+        .filter(|(_, ts)| *ts == us1)
+        .map(|(id, _)| *id)
+        .collect();
+    let provider = super::load_external_table(catalog.as_ref(), "iceh", "ns", "t")
+        .await
+        .unwrap();
+    let pruned = query_ids_with_filter(
+        Arc::clone(&provider),
+        col("event_ts").eq(lit(datafusion::common::ScalarValue::TimestampMicrosecond(
+            Some(us1),
+            None,
+        ))),
+    )
+    .await;
+    assert_eq!(pruned, baseline);
+    let metrics = iceberg_provider(&provider).last_prune_metrics();
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }

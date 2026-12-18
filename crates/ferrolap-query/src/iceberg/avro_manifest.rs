@@ -746,7 +746,11 @@ pub fn manifest_schema_v2_partitioned_region() -> Schema {
             r#""name": "partition",
                     "type": {"type": "record", "name": "r102", "fields": [
                       {"name": "region", "type": ["null", "string"], "default": null, "field-id": 1000},
-                      {"name": "bucket", "type": ["null", "int"], "default": null, "field-id": 1001}
+                      {"name": "bucket", "type": ["null", "int"], "default": null, "field-id": 1001},
+                      {"name": "day", "type": ["null", "int"], "default": null, "field-id": 1002},
+                      {"name": "year", "type": ["null", "int"], "default": null, "field-id": 1003},
+                      {"name": "month", "type": ["null", "int"], "default": null, "field-id": 1004},
+                      {"name": "hour", "type": ["null", "int"], "default": null, "field-id": 1005}
                     ]},"#,
         ),
     )
@@ -758,8 +762,9 @@ pub fn write_manifest_avro(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
     write_manifest_avro_with_schema(entries, &manifest_schema_v2_unpartitioned(), false)
 }
 
-/// Write a manifest whose partition struct carries `region` / `bucket` values
-/// taken from `DataFileEntry::partition` (test helper).
+/// Write a manifest whose partition struct carries `region` / `bucket` /
+/// `day` / `year` / `month` / `hour` values from `DataFileEntry::partition`
+/// (test helper).
 pub fn write_manifest_avro_partitioned(entries: &[ManifestEntryWrite]) -> Result<Vec<u8>> {
     write_manifest_avro_with_schema(entries, &manifest_schema_v2_partitioned_region(), true)
 }
@@ -864,14 +869,22 @@ fn write_manifest_avro_with_schema(
                         Some(v) => Value::Union(1, Box::new(Value::String(v.clone()))),
                         None => Value::Union(0, Box::new(Value::Null)),
                     };
-                    let bucket = match entry.file.partition.get("bucket").map(|v| v.parse::<i32>())
+                    let int_part = |name: &str| match entry
+                        .file
+                        .partition
+                        .get(name)
+                        .map(|v| v.parse::<i32>())
                     {
                         Some(Ok(v)) => Value::Union(1, Box::new(Value::Int(v))),
                         _ => Value::Union(0, Box::new(Value::Null)),
                     };
                     Value::Record(vec![
                         ("region".to_owned(), region),
-                        ("bucket".to_owned(), bucket),
+                        ("bucket".to_owned(), int_part("bucket")),
+                        ("day".to_owned(), int_part("day")),
+                        ("year".to_owned(), int_part("year")),
+                        ("month".to_owned(), int_part("month")),
+                        ("hour".to_owned(), int_part("hour")),
                     ])
                 } else {
                     Value::Record(Vec::new())

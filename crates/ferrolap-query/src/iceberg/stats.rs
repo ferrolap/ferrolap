@@ -608,16 +608,38 @@ fn transform_literal(
     }
 }
 
-fn hash_scalar(literal: &ScalarValue, _source_ty: Option<&Value>) -> Option<i32> {
+fn hash_scalar(literal: &ScalarValue, source_ty: Option<&Value>) -> Option<i32> {
+    let type_name = source_ty.and_then(source_type_name);
     match literal {
-        ScalarValue::Int32(Some(v)) => Some(hash_long(i64::from(*v))),
-        ScalarValue::Int64(Some(v)) => Some(hash_long(*v)),
-        ScalarValue::Date32(Some(v)) => Some(hash_long(i64::from(*v))),
-        ScalarValue::TimestampMicrosecond(Some(v), _) => Some(hash_long(*v)),
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
-            Some(hash_bytes(s.as_bytes()))
-        }
-        ScalarValue::Binary(Some(b)) => Some(hash_bytes(b)),
+        ScalarValue::Int32(Some(v)) => match type_name {
+            // Reject int literals against string/binary sources (type mismatch → keep).
+            Some("string") | Some("binary") | Some("date") | Some("timestamp")
+            | Some("timestamptz") => None,
+            _ => Some(hash_long(i64::from(*v))),
+        },
+        ScalarValue::Int64(Some(v)) => match type_name {
+            Some("string") | Some("binary") | Some("date") | Some("timestamp")
+            | Some("timestamptz") => None,
+            _ => Some(hash_long(*v)),
+        },
+        ScalarValue::Date32(Some(v)) => match type_name {
+            Some("string") | Some("binary") | Some("int") | Some("long") => None,
+            _ => Some(hash_long(i64::from(*v))),
+        },
+        ScalarValue::TimestampMicrosecond(Some(v), _) => match type_name {
+            Some("string") | Some("binary") | Some("int") | Some("long") | Some("date") => None,
+            _ => Some(hash_long(*v)),
+        },
+        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => match type_name {
+            Some("int") | Some("long") | Some("date") | Some("timestamp") | Some("timestamptz")
+            | Some("decimal") => None,
+            _ => Some(hash_bytes(s.as_bytes())),
+        },
+        ScalarValue::Binary(Some(b)) => match type_name {
+            Some("int") | Some("long") | Some("date") | Some("timestamp") | Some("timestamptz")
+            | Some("string") | Some("decimal") => None,
+            _ => Some(hash_bytes(b)),
+        },
         _ => None,
     }
 }
