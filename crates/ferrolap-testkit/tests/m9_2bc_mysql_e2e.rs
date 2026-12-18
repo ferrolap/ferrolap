@@ -1,7 +1,7 @@
 //! M9-2B / M9-2C 经真实 MySQL 线协议的端到端回归。
 //!
-//! - M9-2B：分区裁剪与统计谓词下推后的查询结果；delete manifest /
-//!   position delete / equality delete 仍返回 Unsupported（1235 / 42000）。
+//! - M9-2B：分区裁剪与统计谓词下推后的查询结果。
+//! - M9-3A：delete manifest / position delete / equality delete 读时合并后的查询结果。
 //! - M9-2C：`iceberg_rest` 建目录静态拒绝；缓存命中 / TTL 过期 /
 //!   DROP EXTERNAL CATALOG 后重新加载（以 mock REST 请求计数观测）。
 //!
@@ -577,16 +577,17 @@ async fn m9_2b_mysql_wire_partition_prune_and_stats_predicates() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn m9_2b_mysql_wire_delete_files_and_manifests_unsupported() {
+async fn m9_2b_mysql_wire_delete_files_and_manifests_merge() {
+    // M9-3A：Parquet position / equality delete 与 delete manifest 在读时合并，
+    // 结果应等于物理去掉被删行后的集合（fixture 数据：east-a 1,2；east-b 5,6；west-a 10,11）。
     let dir = ScratchDir::new("del");
-    let cases: &[(&str, &str, &[&str])] = &[
-        ("pos_del", "icepos", &["delete files", "unsupported"]),
-        ("eq_del", "iceeq", &["delete files", "unsupported"]),
-        (
-            "del_manifest",
-            "iceman",
-            &["delete manifests", "unsupported"],
-        ),
+    let cases: &[(&str, &str, &[i64])] = &[
+        // east manifest 内的 position delete：删 east-a pos 0（id 1）、east-b pos 1（id 6）。
+        ("pos_del", "icepos", &[2, 5, 10, 11]),
+        // delete manifest 内的 equality delete（equality_ids=[1]）：删 id 2、10。
+        ("eq_del", "iceeq", &[1, 5, 6, 11]),
+        // delete manifest 内的 position delete：删 west-a pos 1（id 11）。
+        ("del_manifest", "iceman", &[1, 2, 5, 6, 10]),
     ];
 
     let config_path = dir.config_path();
@@ -594,7 +595,7 @@ async fn m9_2b_mysql_wire_delete_files_and_manifests_unsupported() {
     let addr = server.listen(&listen_cfg(&config_path)).expect("listen");
     let mut conn = connect(addr).await;
 
-    for (kind, catalog, needles) in cases {
+    for (kind, catalog, expected) in cases {
         let (warehouse, _table) = materialize_partitioned_table(kind, &dir.0);
         let wh = warehouse.display();
         exec_ok(
@@ -604,8 +605,23 @@ async fn m9_2b_mysql_wire_delete_files_and_manifests_unsupported() {
             ),
         )
         .await;
-        let err = exec_err(&mut conn, &format!("SELECT id FROM {catalog}.ns.t")).await;
-        expect_server_error(err, 1235, "42000", needles);
+        let rows = query_rows(
+            &mut conn,
+            &format!("SELECT id FROM {catalog}.ns.t ORDER BY id"),
+        )
+        .await;
+        assert_eq!(&ids_from_rows(&rows), expected, "{kind}");
+        // 投影不含等值列时也要完成合并。
+        let projected = query_rows(
+            &mut conn,
+            &format!("SELECT region FROM {catalog}.ns.t WHERE id > 1 ORDER BY region, id"),
+        )
+        .await;
+        assert_eq!(
+            projected.len(),
+            expected.iter().filter(|id| **id > 1).count(),
+            "{kind}"
+        );
         exec_ok(&mut conn, &format!("DROP EXTERNAL CATALOG {catalog}")).await;
     }
 

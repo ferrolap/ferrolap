@@ -2,6 +2,7 @@
 
 pub mod avro_manifest;
 pub mod cache;
+mod deletes;
 pub mod json_manifest;
 pub mod manifest;
 pub mod meta;
@@ -21,6 +22,8 @@ mod m9_2b_tests;
 mod m9_2c_cache_e2e_tests;
 #[cfg(test)]
 mod m9_2c_tests;
+#[cfg(test)]
+mod m9_3a_tests;
 #[cfg(test)]
 mod s3_e2e_tests;
 #[cfg(test)]

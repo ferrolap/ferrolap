@@ -33,11 +33,6 @@ impl IcebergManifestReader for AvroManifestReader {
                 Error::invalid_argument(format!("corrupt Iceberg Avro manifest list row: {error}"))
             })?;
             let entry = parse_manifest_file_entry(value)?;
-            if entry.content == ManifestContent::Deletes {
-                return Err(Error::unsupported(
-                    "Iceberg delete manifests are unsupported in M9",
-                ));
-            }
             manifests.push(entry);
         }
         Ok(manifests)
@@ -53,11 +48,6 @@ impl IcebergManifestReader for AvroManifestReader {
                 Error::invalid_argument(format!("corrupt Iceberg Avro manifest row: {error}"))
             })?;
             if let Some(file) = parse_manifest_entry(value)? {
-                if file.content != DataFileContent::Data {
-                    return Err(Error::unsupported(
-                        "Iceberg delete files are unsupported in M9",
-                    ));
-                }
                 if file.file_format != IcebergFileFormat::Parquet {
                     return Err(Error::unsupported(
                         "only Parquet Iceberg data files are supported in M9",
@@ -1050,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_delete_manifest_list_content() {
+    fn accepts_delete_manifest_list_content() {
         let bytes = write_manifest_list_avro(&[ManifestFileEntry {
             manifest_path: "file:///tmp/del.avro".to_owned(),
             manifest_length: 1,
@@ -1064,12 +1054,14 @@ mod tests {
             partitions: Vec::new(),
         }])
         .unwrap();
-        let error = AvroManifestReader.read_manifest_list(&bytes).unwrap_err();
-        assert_eq!(error.kind(), &ErrorKind::Unsupported);
+        let manifests = AvroManifestReader.read_manifest_list(&bytes).unwrap();
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].content, ManifestContent::Deletes);
+        assert_eq!(manifests[0].sequence_number, 3);
     }
 
     #[test]
-    fn rejects_position_delete_data_file() {
+    fn accepts_position_delete_data_file() {
         let mut file = sample_data_file("file:///tmp/pos.parquet");
         file.content = DataFileContent::PositionDeletes;
         let bytes = write_manifest_avro(&[ManifestEntryWrite {
@@ -1078,12 +1070,14 @@ mod tests {
             file,
         }])
         .unwrap();
-        let error = AvroManifestReader.read_manifest(&bytes).unwrap_err();
-        assert_eq!(error.kind(), &ErrorKind::Unsupported);
+        let files = AvroManifestReader.read_manifest(&bytes).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].content, DataFileContent::PositionDeletes);
+        assert_eq!(files[0].file_path, "file:///tmp/pos.parquet");
     }
 
     #[test]
-    fn rejects_equality_delete_data_file() {
+    fn accepts_equality_delete_data_file() {
         let mut file = sample_data_file("file:///tmp/eq.parquet");
         file.content = DataFileContent::EqualityDeletes;
         file.equality_ids = vec![1];
@@ -1093,8 +1087,11 @@ mod tests {
             file,
         }])
         .unwrap();
-        let error = AvroManifestReader.read_manifest(&bytes).unwrap_err();
-        assert_eq!(error.kind(), &ErrorKind::Unsupported);
+        let files = AvroManifestReader.read_manifest(&bytes).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].content, DataFileContent::EqualityDeletes);
+        assert_eq!(files[0].equality_ids, vec![1]);
+        assert_eq!(files[0].sequence_number, 1);
     }
 
     #[test]

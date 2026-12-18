@@ -1,6 +1,7 @@
 //! M9-2B: partition pruning and stats predicate pushdown tests (local + FakeS3).
 //!
-//! Iceberg delete files stay rejected with `Unsupported` (design section 1.1).
+//! Delete-file merge lives in M9-3A; these tests keep pruning coverage and
+//! assert delete snapshots are loadable (no longer blanket Unsupported).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,7 +14,6 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::logical_expr::{Expr, col, lit};
 use datafusion::prelude::SessionContext;
 use ferrolap_catalog::{CatalogStore, ExternalCatalogKind, MemMetaStore, MetaCatalogStore};
-use ferrolap_common::ErrorKind;
 use parquet::arrow::ArrowWriter;
 
 use super::fake_s3::FakeS3;
@@ -793,7 +793,10 @@ async fn m9_2b_local_filesystem_pruning_matches_full_scan() {
 }
 
 #[tokio::test]
-async fn m9_2b_local_filesystem_rejects_delete_files_as_unsupported() {
+async fn m9_2b_local_filesystem_loads_snapshots_with_delete_manifests() {
+    // Planning must accept delete manifests / delete file entries (M9-3A).
+    // Full merge correctness is covered in m9_3a_tests; here we only assert
+    // load no longer returns blanket Unsupported for delete-bearing snapshots.
     for (i, delete) in [
         DeleteKind::ManifestList,
         DeleteKind::PositionFile,
@@ -808,10 +811,10 @@ async fn m9_2b_local_filesystem_rejects_delete_files_as_unsupported() {
         write_local_table(&root, delete, "identity");
         let name = format!("iced{i}");
         let catalog = local_catalog(&tmp, &name).await;
-        let err = super::load_external_table(catalog.as_ref(), &name, "ns", "t")
+        let provider = super::load_external_table(catalog.as_ref(), &name, "ns", "t")
             .await
-            .expect_err("delete files must be rejected");
-        assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+            .expect("delete-bearing snapshot must load after M9-3A");
+        assert!(!provider.schema().fields().is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
@@ -929,7 +932,7 @@ async fn m9_2b_fakes3_pruning_matches_full_scan_and_skips_unread_parquet() {
 }
 
 #[tokio::test]
-async fn m9_2b_fakes3_rejects_delete_files_as_unsupported() {
+async fn m9_2b_fakes3_loads_snapshots_with_delete_manifests() {
     let bucket = "ferrolap-test";
     for (i, delete) in [
         DeleteKind::ManifestList,
@@ -944,10 +947,10 @@ async fn m9_2b_fakes3_rejects_delete_files_as_unsupported() {
         seed_s3(&fake, bucket, &prefix, delete);
         let warehouse = format!("s3://{bucket}/{prefix}");
         let catalog = catalog_s3(&warehouse, &fake.endpoint(), bucket).await;
-        let err = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
             .await
-            .expect_err("delete files must be rejected");
-        assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+            .expect("delete-bearing snapshot must load after M9-3A");
+        assert!(!provider.schema().fields().is_empty());
     }
 }
 

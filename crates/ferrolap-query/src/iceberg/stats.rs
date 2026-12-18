@@ -9,7 +9,7 @@ use ferrolap_common::Result;
 use serde_json::Value;
 
 use super::meta::{IcebergPartitionSpec, IcebergTableMetadata};
-use super::types::{DataFileEntry, ManifestFileEntry, PruneMetrics};
+use super::types::{DataFileEntry, ManifestContent, ManifestFileEntry, PruneMetrics};
 
 /// Decode one Iceberg single-value binary bound into a comparable scalar.
 ///
@@ -1484,6 +1484,8 @@ fn file_stats_contradicts(
 pub struct PrunedFiles {
     /// Surviving data files.
     pub data_files: Vec<DataFileEntry>,
+    /// Delete files retained for read-time merge (never partition-pruned).
+    pub delete_files: Vec<DataFileEntry>,
     /// Diagnostic counters.
     pub metrics: PruneMetrics,
 }
@@ -1500,14 +1502,20 @@ pub fn prune_files(
     let field_names = metadata.field_names_by_id()?;
     let mut metrics = PruneMetrics::default();
     let mut data_files = Vec::new();
+    let mut delete_files = Vec::new();
 
     metrics.manifests_total = manifests.len();
     for manifest in manifests {
+        let is_delete_manifest = manifest.content == ManifestContent::Deletes;
         let spec = metadata
             .partition_specs
             .get(&manifest.partition_spec_id)
             .or_else(|| metadata.partition_specs.get(&metadata.default_spec_id));
-        let prune_manifest = if let Some(spec) = spec {
+        // Delete manifests must not be partition-pruned: that would drop deletes
+        // and produce wrong (under-deleted) scan results.
+        let prune_manifest = if is_delete_manifest {
+            false
+        } else if let Some(spec) = spec {
             !conjuncts.is_empty()
                 && conjuncts.iter().any(|c| {
                     manifest_summary_contradicts(
@@ -1552,15 +1560,17 @@ pub fn prune_files(
                         data_files.push(file.clone());
                     }
                 }
-                // Delete files never reach pruning: planning rejects them
-                // with `Unsupported` (design section 1.1).
+                // Keep all delete files for read-time merge (M9-3A).
                 super::types::DataFileContent::PositionDeletes
-                | super::types::DataFileContent::EqualityDeletes => {}
+                | super::types::DataFileContent::EqualityDeletes => {
+                    delete_files.push(file.clone());
+                }
             }
         }
     }
     Ok(PrunedFiles {
         data_files,
+        delete_files,
         metrics,
     })
 }
