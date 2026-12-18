@@ -90,9 +90,18 @@ pub(super) async fn register(
     } else {
         Vec::new()
     };
+    // M9-5C：schemata 追加外部目录的单级命名空间行。
+    let external_namespaces = if canonical.contains("schemata") {
+        external_namespace_rows(store).await
+    } else {
+        Vec::new()
+    };
 
     let providers = [
-        ("schemata", schemata_table(&databases)?),
+        (
+            "schemata",
+            schemata_table(&databases, &external_namespaces)?,
+        ),
         ("tables", tables_table(&databases, &tables, &external)?),
         ("columns", columns_table(&databases, &tables, &external)?),
         ("statistics", statistics_table(&databases, &tables)?),
@@ -139,7 +148,10 @@ pub fn show_table_names() -> Vec<String> {
         .collect()
 }
 
-fn schemata_table(databases: &[ferrolap_catalog::DatabaseMeta]) -> Result<Arc<dyn TableProvider>> {
+fn schemata_table(
+    databases: &[ferrolap_catalog::DatabaseMeta],
+    external_namespaces: &[String],
+) -> Result<Arc<dyn TableProvider>> {
     let mut catalog_names = vec![CATALOG_NAME.to_owned()];
     let mut schema_names = vec![SCHEMA_NAME.to_owned()];
     let mut charsets = vec![CHARSET.to_owned()];
@@ -149,6 +161,13 @@ fn schemata_table(databases: &[ferrolap_catalog::DatabaseMeta]) -> Result<Arc<dy
     for db in databases {
         catalog_names.push(CATALOG_NAME.to_owned());
         schema_names.push(db.name.clone());
+        charsets.push(CHARSET.to_owned());
+        collations.push(COLLATION.to_owned());
+        sql_paths.push(None);
+    }
+    for name in external_namespaces {
+        catalog_names.push(CATALOG_NAME.to_owned());
+        schema_names.push(name.clone());
         charsets.push(CHARSET.to_owned());
         collations.push(COLLATION.to_owned());
         sql_paths.push(None);
@@ -1018,6 +1037,41 @@ struct ExternalTableRow {
     schema: String,
     table: String,
     columns: Vec<datafusion::arrow::datatypes::FieldRef>,
+}
+
+/// 列举全部外部目录的单级命名空间，返回 `<catalog>.<namespace>`（M9-5C）。
+///
+/// 单个目录失败（含不可达、多级命名空间、只提供 `credential`）时该目录的行缺席
+/// 并记录警告，不影响其他行，与 `external_rows` 的裁定一致。
+async fn external_namespace_rows(store: &dyn CatalogStore) -> Vec<String> {
+    let catalogs = match store.list_external_catalogs().await {
+        Ok(catalogs) => catalogs,
+        Err(error) => {
+            crate::push_statement_warning(format!(
+                "cannot list external catalogs for information_schema: {error}"
+            ));
+            return Vec::new();
+        }
+    };
+    let mut rows = Vec::new();
+    for meta in catalogs {
+        match crate::iceberg::list_external_namespaces(store, &meta.name).await {
+            Ok(namespaces) => {
+                rows.extend(
+                    namespaces
+                        .into_iter()
+                        .map(|namespace| format!("{}.{}", meta.name, namespace)),
+                );
+            }
+            Err(error) => {
+                crate::push_statement_warning(format!(
+                    "external catalog '{}' omitted from information_schema.schemata: {error}",
+                    meta.name
+                ));
+            }
+        }
+    }
+    rows
 }
 
 /// 列举全部外部目录的表。单个目录失败时该目录的行缺席并记录警告，

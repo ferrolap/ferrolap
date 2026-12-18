@@ -14,7 +14,7 @@ last_updated: 2026-12-18
 
 > **状态**：草案，待评审
 > **日期**：2026-12-18
-> **负责人**：架构师（整理：Wayne Zhang <zhangweiwhim`gmail.com>）
+> **负责人**：架构师（整理：Wayne Zhang <zhangweiwhim@gmail.com>）
 > **基线**：设计基于 `origin/main` 提交 `36f6af2f9ee9485769771051d502c97f6d11d3bd`（已合入 #215 第四批设计、#216 S1-E6、#217 M9-4A 设计裁定）；状态已核对到 `origin/main` `544d504`（#218 M9-4B 外部表目录浏览）。M9-4B 已合入 `main`；M9-4A 实现**尚未合入** `main`
 > **范围**：在第四切片设计（`docs/design/m9-iceberg-slice-4.md`）的 §1.1、§5 所列遗留 / 延后项中，挑出前置条件在 `544d504` 上已满足、零新依赖、且不必等第四批实现合入即可开工的子切片，并对其余项给出暂缓原因与前置条件。
 > **硬约束**：严格排除 Issue #110（多表 / 目录 2PC）；不涉及 DphypJoinReorder；不涉及 S1-C2 中等待 `hyper` 版本决定的部分；不新增配置键；外部目录与外部表继续只读；Iceberg v1 继续不支持；嵌套类型继续暂缓；HTTPS/TLS 依赖继续未批准；只提供 `credential` 的 `iceberg_rest` 目录继续按第四切片裁定报错。

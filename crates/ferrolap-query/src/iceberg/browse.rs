@@ -336,6 +336,34 @@ pub async fn list_filesystem_namespaces(
     Ok(namespaces)
 }
 
+/// 列出外部目录的单级命名空间（已排序），供 `SHOW {DATABASES | SCHEMAS} FROM <catalog>`
+/// 与 `information_schema.schemata` 使用（M9-5C）。
+///
+/// 目录名不是外部目录时返回 `DatabaseNotFound`。只提供 `credential` 的 REST 目录在
+/// 发出任何请求之前返回 `Unsupported`。REST 目录含多级命名空间时返回 `Unsupported`，
+/// 不静默只列单级。filesystem 列举限制在 warehouse 沙箱内，只列至少含一个表目录的子目录。
+pub async fn list_external_namespaces(
+    catalog: &dyn CatalogStore,
+    catalog_name: &str,
+) -> Result<Vec<String>> {
+    let meta = catalog_meta(catalog, catalog_name).await?;
+    check_rest_auth(&meta)?;
+    match meta.kind {
+        ExternalCatalogKind::IcebergRest => {
+            let (single, multi) = list_rest_namespaces(catalog_name, &meta).await?;
+            if multi {
+                return Err(Error::unsupported(format!(
+                    "external catalog '{catalog_name}' has multi-level namespaces, which are unsupported"
+                )));
+            }
+            Ok(single)
+        }
+        ExternalCatalogKind::IcebergFilesystem => {
+            list_filesystem_namespaces(catalog_name, &meta).await
+        }
+    }
+}
+
 /// 外部目录的全部 `(命名空间, 表)`，供 `information_schema` 使用。
 ///
 /// 多级命名空间无法表示为 `<catalog>.<namespace>`，返回 `Unsupported`，
