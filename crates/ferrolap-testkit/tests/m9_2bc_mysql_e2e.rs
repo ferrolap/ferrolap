@@ -334,10 +334,10 @@ fn cleanup_materialized(scratch: &Path) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("cleanup-") {
-                if let Ok(root) = fs::read_to_string(entry.path()) {
-                    let _ = fs::remove_dir_all(root.trim());
-                }
+            if name.starts_with("cleanup-")
+                && let Ok(root) = fs::read_to_string(entry.path())
+            {
+                let _ = fs::remove_dir_all(root.trim());
             }
         }
     }
