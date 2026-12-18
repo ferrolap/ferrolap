@@ -162,9 +162,14 @@ fn parse_i64(raw: &str) -> Result<i64> {
 
 /// Parse a timestamp / date literal into Unix epoch milliseconds (UTC).
 ///
-/// Accepted forms (fractional seconds optional, `Z` optional):
+/// Accepted forms (fractional seconds optional):
 /// - `YYYY-MM-DD`
-/// - `YYYY-MM-DD[ T]HH:MM:SS[.fff[fff]]`
+/// - `YYYY-MM-DD[ T]HH:MM[:SS][.fff...]`
+///
+/// 时间部分末尾可带可选时区后缀：`Z`/`z`，或数值偏移 `±HH`、`±HHMM`、`±HH:MM`、
+/// `±HHMMSS`、`±HH:MM:SS`。没有时区后缀的字面量按 UTC 解释；带数值偏移的字面量
+/// 按偏移换算成 UTC 毫秒（UTC = 墙钟 - 偏移），不会静默丢掉偏移。
+/// 非法或超出范围的偏移返回明确错误。
 fn parse_timestamp_literal_to_ms(raw: &str) -> Result<i64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -204,19 +209,11 @@ fn parse_timestamp_literal_to_ms(raw: &str) -> Result<i64> {
     let mut minute = 0u32;
     let mut second = 0u32;
     let mut millis = 0u32;
-    if let Some(mut time) = time {
-        if let Some(stripped) = time.strip_suffix('Z').or_else(|| time.strip_suffix('z')) {
-            time = stripped;
-        }
-        // Drop trailing timezone offsets like +00:00 / -08:00 for M9-3B literals.
-        if let Some(plus) = time.find('+') {
-            time = &time[..plus];
-        } else if let Some(minus) = time.rfind('-') {
-            // only treat as offset if after HH:MM:SS
-            if minus > 0 {
-                time = &time[..minus];
-            }
-        }
+    let mut offset_ms = 0i64;
+    if let Some(time) = time {
+        let time = time.trim();
+        let (time, offset) = split_timezone_suffix(time, raw)?;
+        offset_ms = offset;
         let (hms, frac) = match time.split_once('.') {
             Some((hms, frac)) => (hms, Some(frac)),
             None => (time, None),
@@ -258,7 +255,81 @@ fn parse_timestamp_literal_to_ms(raw: &str) -> Result<i64> {
         + i64::from(hour) * 3_600
         + i64::from(minute) * 60
         + i64::from(second);
-    Ok(secs * 1_000 + i64::from(millis))
+    // 墙钟按字面量自身时区解释，换算为 UTC：UTC = 墙钟 - 偏移。
+    secs.checked_mul(1_000)
+        .and_then(|ms| ms.checked_add(i64::from(millis)))
+        .and_then(|ms| ms.checked_sub(offset_ms))
+        .ok_or_else(|| {
+            Error::invalid_argument(format!("timestamp literal '{raw}' is out of range"))
+        })
+}
+
+fn invalid_offset(raw: &str, suffix: &str) -> Error {
+    Error::invalid_argument(format!(
+        "invalid timezone offset '{suffix}' in timestamp literal '{raw}'"
+    ))
+}
+
+fn two_digits(part: &str) -> Option<i64> {
+    if part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()) {
+        part.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// 拆出时间部分末尾的时区后缀。
+///
+/// 返回（不含后缀的时间部分，相对 UTC 的偏移毫秒，东为正）。
+/// 没有后缀时偏移为 0；后缀存在但格式非法时返回错误，绝不截掉后缀。
+fn split_timezone_suffix<'a>(time: &'a str, raw: &str) -> Result<(&'a str, i64)> {
+    if let Some(body) = time.strip_suffix('Z').or_else(|| time.strip_suffix('z')) {
+        if body.contains(['+', '-']) {
+            return Err(invalid_offset(raw, time));
+        }
+        return Ok((body.trim_end(), 0));
+    }
+    let Some(idx) = time.rfind(['+', '-']) else {
+        return Ok((time, 0));
+    };
+    let sign: i64 = if time.as_bytes()[idx] == b'-' { -1 } else { 1 };
+    let body = time[..idx].trim_end();
+    let suffix = &time[idx..];
+    let offset = &time[idx + 1..];
+    let (hours, minutes, seconds) = if offset.contains(':') {
+        let parts: Vec<&str> = offset.split(':').collect();
+        match parts.as_slice() {
+            [h, m] => (two_digits(h), two_digits(m), Some(0)),
+            [h, m, sec] => (two_digits(h), two_digits(m), two_digits(sec)),
+            _ => (None, None, None),
+        }
+    } else {
+        match offset.len() {
+            2 => (two_digits(offset), Some(0), Some(0)),
+            4 => (
+                offset.get(..2).and_then(two_digits),
+                offset.get(2..).and_then(two_digits),
+                Some(0),
+            ),
+            6 => (
+                offset.get(..2).and_then(two_digits),
+                offset.get(2..4).and_then(two_digits),
+                offset.get(4..).and_then(two_digits),
+            ),
+            _ => (None, None, None),
+        }
+    };
+    let (Some(hours), Some(minutes), Some(seconds)) = (hours, minutes, seconds) else {
+        return Err(invalid_offset(raw, suffix));
+    };
+    // 偏移不超过 ±23:59:59；分钟与秒必须小于 60。
+    if body.is_empty() || hours > 23 || minutes > 59 || seconds > 59 {
+        return Err(invalid_offset(raw, suffix));
+    }
+    Ok((
+        body,
+        sign * (hours * 3_600 + minutes * 60 + seconds) * 1_000,
+    ))
 }
 
 /// Civil date to days since Unix epoch (1970-01-01), Howard Hinnant algorithm.
@@ -334,5 +405,81 @@ mod tests {
         let expr = Expr::CompoundIdentifier(vec![Ident::new("t"), Ident::new("ts")]);
         let err = table_version_to_selector(&TableVersion::TimestampAsOf(expr)).unwrap_err();
         assert!(err.to_string().contains("constant-folded") || err.to_string().contains("literal"));
+    }
+
+    #[test]
+    fn timezone_offsets_are_converted_to_utc() {
+        // 无偏移、Z、+00:00 都按 UTC。
+        assert_eq!(
+            parse_timestamp_literal_to_ms("1970-01-01 00:00:01.500").unwrap(),
+            1_500
+        );
+        assert_eq!(
+            parse_timestamp_literal_to_ms("1970-01-01 00:00:01.500Z").unwrap(),
+            1_500
+        );
+        assert_eq!(
+            parse_timestamp_literal_to_ms("1970-01-01 00:00:01.500+00:00").unwrap(),
+            1_500
+        );
+        // 评审复现：+08:00 的墙钟 00:00:01.500 对应 UTC 前一天 16:00:01.500。
+        assert_eq!(
+            parse_timestamp_literal_to_ms("1970-01-01 00:00:01.500+08:00").unwrap(),
+            1_500 - 8 * 3_600_000
+        );
+        assert_eq!(
+            parse_timestamp_literal_to_ms("1970-01-01 08:00:01.500+08:00").unwrap(),
+            1_500
+        );
+        // 评审复现：-08:00 的墙钟 00:00:01.500 对应 UTC 08:00:01.500。
+        assert_eq!(
+            parse_timestamp_literal_to_ms("1970-01-01 00:00:01.500-08:00").unwrap(),
+            1_500 + 8 * 3_600_000
+        );
+        // 其他偏移写法：+0800、+08、-08、+05:30、带空格、T 分隔、带偏移秒。
+        for (literal, expected) in [
+            ("1970-01-01 08:00:01.500+0800", 1_500),
+            ("1970-01-01 08:00:01.500+08", 1_500),
+            ("1970-01-01T08:00:01.5+08:00", 1_500),
+            ("1970-01-01 08:00:01.500 +08:00", 1_500),
+            ("1970-01-01 00:00:01.500-0800", 1_500 + 8 * 3_600_000),
+            ("1970-01-01 00:00:01.500-08", 1_500 + 8 * 3_600_000),
+            ("1970-01-01 05:30:01.500+05:30", 1_500),
+            ("1970-01-01 08:00:01.500+080000", 1_500),
+            ("1970-01-01 08:00:01.500+08:00:00", 1_500),
+        ] {
+            assert_eq!(
+                parse_timestamp_literal_to_ms(literal).unwrap(),
+                expected,
+                "{literal}"
+            );
+        }
+        // 带偏移的结果不得与同墙钟的无偏移字面量相同。
+        assert_ne!(
+            parse_timestamp_literal_to_ms("1970-01-01 00:00:01.500+08:00").unwrap(),
+            parse_timestamp_literal_to_ms("1970-01-01 00:00:01.500").unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_timezone_offsets_error() {
+        for literal in [
+            "1970-01-01 00:00:01.500+8",
+            "1970-01-01 00:00:01.500+080",
+            "1970-01-01 00:00:01.500+08:0",
+            "1970-01-01 00:00:01.500+24:00",
+            "1970-01-01 00:00:01.500+08:60",
+            "1970-01-01 00:00:01.500+",
+            "1970-01-01 00:00:01.500+08:00Z",
+            "1970-01-01 00:00:01.500+08:aa",
+            "1970-01-01 00:00:01.500 UTC",
+        ] {
+            let err = parse_timestamp_literal_to_ms(literal).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &ferrolap_common::ErrorKind::InvalidArgument,
+                "{literal}: {err}"
+            );
+        }
     }
 }

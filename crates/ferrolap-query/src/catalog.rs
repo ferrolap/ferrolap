@@ -42,6 +42,11 @@ use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error
 
 pub(super) type Schemas = BTreeMap<(String, String), SchemaRef>;
 
+/// 已加载的外部表：键为解析后的物理表 (catalog, namespace, table)，
+/// 值为加载时使用的快照选择器与 provider。
+type ExternalTables =
+    BTreeMap<(String, String, String), (crate::iceberg::SnapshotSelector, Arc<dyn TableProvider>)>;
+
 /// 绑定栈元素：(表名, 版本子句选出的快照选择器, 视图展开路径)。
 type PendingTable = (
     ObjectName,
@@ -62,8 +67,9 @@ pub(super) async fn bind_tables(
     let mut tables = BTreeMap::new();
     let mut views = BTreeMap::new();
     let mut information_schema_tables = BTreeSet::new();
-    let mut external_tables: BTreeMap<(String, String, String), Arc<dyn TableProvider>> =
-        BTreeMap::new();
+    // 键是解析后的物理表 (catalog, namespace, table)，与引号写法无关；
+    // 值同时记录加载该表时使用的快照选择器，用于发现同一物理表的冲突版本子句。
+    let mut external_tables: ExternalTables = BTreeMap::new();
     // (表名, 版本子句选出的快照选择器, 视图展开路径)
     let mut stack: Vec<PendingTable> = references
         .into_iter()
@@ -99,7 +105,15 @@ pub(super) async fn bind_tables(
                 namespace.to_owned(),
                 table_name.clone(),
             );
-            if external_tables.contains_key(&key) {
+            if let Some((loaded_selector, _)) = external_tables.get(&key) {
+                // 同一物理表再次出现：选择器相同可复用已加载的 provider；
+                // 选择器不同（含不同引号写法、无版本子句与版本子句混用）必须报错，
+                // 否则其中一个引用会静默读到另一个引用的快照。
+                if *loaded_selector != selector {
+                    return Err(Error::invalid_argument(format!(
+                        "table '{catalog_name}.{namespace}.{table_name}' is referenced with conflicting version clauses in one statement"
+                    )));
+                }
                 continue;
             }
             let provider = crate::iceberg::load_external_table_at(
@@ -110,7 +124,7 @@ pub(super) async fn bind_tables(
                 selector,
             )
             .await?;
-            external_tables.insert(key, provider);
+            external_tables.insert(key, (selector, provider));
             continue;
         }
         if selector != crate::iceberg::SnapshotSelector::Current {
@@ -200,7 +214,7 @@ pub(super) async fn bind_tables(
         }
     }
 
-    for ((catalog_name, namespace, table_name), provider) in external_tables {
+    for ((catalog_name, namespace, table_name), (_selector, provider)) in external_tables {
         let external_catalog = match session.catalog(&catalog_name) {
             Some(existing) => existing,
             None => {

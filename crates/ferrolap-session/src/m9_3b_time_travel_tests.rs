@@ -441,3 +441,189 @@ async fn m9_3b_function_form_and_changes_unsupported() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn m9_3b_timezone_offset_literals_converted_to_utc() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-3b-tz-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let warehouse = tmp.join("wh");
+    write_two_snapshot_table(&warehouse.join("ns").join("t"));
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice3tz PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            warehouse.display()
+        ))
+        .await
+        .unwrap();
+
+    // 对照：同墙钟无偏移、Z、+00:00 都选 snapshot 10，返回 [1]。
+    for sql in [
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 00:00:01.500' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 00:00:01.500Z' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 00:00:01.500+00:00' ORDER BY id",
+    ] {
+        assert_eq!(column_i64(&session, sql, "id").await, vec![1], "{sql}");
+    }
+
+    // 评审复现 1：UTC 为 1969-12-31T16:00:01.500Z，早于任何 snapshot-log，应报错。
+    for sql in [
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 00:00:01.500+08:00' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF TIMESTAMP '1970-01-01 00:00:01.500+08:00' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t TIMESTAMP AS OF '1970-01-01 00:00:01.500+08:00' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF CAST('1970-01-01 00:00:01.500+08:00' AS TIMESTAMP) ORDER BY id",
+    ] {
+        let msg = expect_err_kind(&session, sql, ErrorKind::InvalidArgument).await;
+        assert!(
+            msg.contains("timestamp-ms") || msg.contains("snapshot-log"),
+            "{sql}: {msg}"
+        );
+    }
+
+    // 评审复现 2：UTC 为 1970-01-01T00:00:01.500Z，选 snapshot 10，返回 [1]；
+    // 同墙钟无偏移 '1970-01-01 08:00:01.500' 则选 snapshot 20，返回 [1, 2]。
+    for sql in [
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 08:00:01.500+08:00' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF TIMESTAMP '1970-01-01 08:00:01.500+08:00' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t TIMESTAMP AS OF '1970-01-01 08:00:01.500+0800' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01T08:00:01.5+08' ORDER BY id",
+    ] {
+        assert_eq!(column_i64(&session, sql, "id").await, vec![1], "{sql}");
+    }
+    assert_eq!(
+        column_i64(
+            &session,
+            "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 08:00:01.500' ORDER BY id",
+            "id",
+        )
+        .await,
+        vec![1, 2]
+    );
+
+    // 评审复现 3：UTC 为 1970-01-01T08:00:01.500Z，选 snapshot 20，返回 [1, 2]；
+    // 同墙钟无偏移只返回 [1]。
+    for sql in [
+        "SELECT id FROM ice3tz.ns.t TIMESTAMP AS OF '1970-01-01 00:00:01.500-08:00' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t TIMESTAMP AS OF TIMESTAMP '1970-01-01 00:00:01.500-08:00' ORDER BY id",
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 00:00:01.500-0800' ORDER BY id",
+    ] {
+        assert_eq!(column_i64(&session, sql, "id").await, vec![1, 2], "{sql}");
+    }
+
+    // 非法偏移必须报错，不能截掉后按 UTC 解释。
+    for sql in [
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 00:00:01.500+8'",
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 00:00:01.500+24:00'",
+        "SELECT id FROM ice3tz.ns.t FOR SYSTEM_TIME AS OF TIMESTAMP '1970-01-01 00:00:01.500+08:60'",
+    ] {
+        let msg = expect_err_kind(&session, sql, ErrorKind::InvalidArgument).await;
+        assert!(msg.contains("timezone offset"), "{sql}: {msg}");
+    }
+
+    session
+        .execute_sql("DROP EXTERNAL CATALOG ice3tz")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn m9_3b_conflicting_versions_across_quoted_spellings() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-3b-quote-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let warehouse = tmp.join("wh");
+    write_two_snapshot_table(&warehouse.join("ns").join("t"));
+    write_two_snapshot_table(&warehouse.join("ns").join("u"));
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice3q PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            warehouse.display()
+        ))
+        .await
+        .unwrap();
+
+    // 评审复现：不同引号写法 + 不同版本子句，必须报 conflicting version clauses。
+    for sql in [
+        // 同一拼写的对照。
+        "SELECT id FROM ice3q.ns.t VERSION AS OF 10 UNION ALL SELECT id FROM ice3q.ns.t VERSION AS OF 20",
+        // 未加引号 与 全部反引号，两种顺序。
+        "SELECT id FROM ice3q.ns.t VERSION AS OF 10 UNION ALL SELECT id FROM `ice3q`.`ns`.`t` VERSION AS OF 20",
+        "SELECT id FROM `ice3q`.`ns`.`t` VERSION AS OF 20 UNION ALL SELECT id FROM ice3q.ns.t VERSION AS OF 10",
+        // 只给表名加引号，两种顺序。
+        "SELECT id FROM ice3q.ns.t VERSION AS OF 10 UNION ALL SELECT id FROM ice3q.ns.`t` VERSION AS OF 20",
+        "SELECT id FROM ice3q.ns.`t` VERSION AS OF 20 UNION ALL SELECT id FROM ice3q.ns.t VERSION AS OF 10",
+        // JOIN 两侧不同写法。
+        "SELECT a.id FROM ice3q.ns.t VERSION AS OF 10 a JOIN `ice3q`.`ns`.`t` VERSION AS OF 20 b ON a.id = b.id ORDER BY a.id",
+        "SELECT a.id FROM `ice3q`.`ns`.`t` VERSION AS OF 20 a JOIN ice3q.ns.`t` VERSION AS OF 10 b ON a.id = b.id ORDER BY a.id",
+        // 无版本子句（当前快照）与 VERSION AS OF 混用，两种顺序与写法。
+        "SELECT id FROM ice3q.ns.t UNION ALL SELECT id FROM `ice3q`.`ns`.`t` VERSION AS OF 10",
+        "SELECT id FROM `ice3q`.`ns`.`t` VERSION AS OF 10 UNION ALL SELECT id FROM ice3q.ns.t",
+        "SELECT id FROM ice3q.ns.`t` UNION ALL SELECT id FROM ice3q.ns.t VERSION AS OF 10",
+        "SELECT id FROM ice3q.ns.t VERSION AS OF 10 UNION ALL SELECT id FROM ice3q.ns.`t`",
+        // 无版本子句与 SYSTEM_TIME 混用。
+        "SELECT id FROM ice3q.ns.t UNION ALL SELECT id FROM `ice3q`.`ns`.`t` FOR SYSTEM_TIME AS OF 1500",
+        // 子查询中的不同写法。
+        "SELECT id FROM ice3q.ns.t VERSION AS OF 10 UNION ALL SELECT id FROM (SELECT id FROM `ice3q`.`ns`.`t` VERSION AS OF 20) x",
+    ] {
+        let msg = expect_err_kind(&session, sql, ErrorKind::InvalidArgument).await;
+        assert!(msg.contains("conflicting version clauses"), "{sql}: {msg}");
+    }
+
+    // 不同写法但选择器相同：允许，且读到所请求的快照。
+    assert_eq!(
+        column_i64(
+            &session,
+            "SELECT id FROM ice3q.ns.t VERSION AS OF 10 UNION ALL SELECT id FROM `ice3q`.`ns`.`t` VERSION AS OF 10 ORDER BY id",
+            "id",
+        )
+        .await,
+        vec![1, 1]
+    );
+    assert_eq!(
+        column_i64(
+            &session,
+            "SELECT id FROM ice3q.ns.t UNION ALL SELECT id FROM `ice3q`.`ns`.`t` ORDER BY id",
+            "id",
+        )
+        .await,
+        vec![1, 1, 2, 2]
+    );
+
+    // 不同物理表（t 与 u）即使写法与版本子句不同，也不算冲突。
+    assert_eq!(
+        column_i64(
+            &session,
+            "SELECT id FROM ice3q.ns.t VERSION AS OF 10 UNION ALL SELECT id FROM `ice3q`.`ns`.`u` VERSION AS OF 20 ORDER BY id",
+            "id",
+        )
+        .await,
+        vec![1, 1, 2]
+    );
+
+    // 冲突报错后，后续单独查询仍各自读到正确快照。
+    assert_eq!(
+        column_i64(
+            &session,
+            "SELECT id FROM ice3q.ns.t VERSION AS OF 10 ORDER BY id",
+            "id"
+        )
+        .await,
+        vec![1]
+    );
+    assert_eq!(
+        column_i64(
+            &session,
+            "SELECT id FROM `ice3q`.`ns`.`t` ORDER BY id",
+            "id"
+        )
+        .await,
+        vec![1, 2]
+    );
+
+    session
+        .execute_sql("DROP EXTERNAL CATALOG ice3q")
+        .await
+        .unwrap();
+}
