@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Decimal128Array, Int64Array, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
 use datafusion::datasource::MemTable;
@@ -36,8 +36,8 @@ fn write_parquet(path: &Path, batch: &RecordBatch) {
 
 fn data_batch(ids: &[i64], names: &[&str]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, true),
+        fid("id", DataType::Int64, false, 1),
+        fid("name", DataType::Utf8, true, 2),
     ]));
     RecordBatch::try_new(
         schema,
@@ -51,8 +51,8 @@ fn data_batch(ids: &[i64], names: &[&str]) -> RecordBatch {
 
 fn position_delete_batch(paths_and_pos: &[(&str, i64)]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("file_path", DataType::Utf8, false),
-        Field::new("pos", DataType::Int64, false),
+        fid("file_path", DataType::Utf8, false, 2147483546),
+        fid("pos", DataType::Int64, false, 2147483545),
     ]));
     RecordBatch::try_new(
         schema,
@@ -69,7 +69,7 @@ fn position_delete_batch(paths_and_pos: &[(&str, i64)]) -> RecordBatch {
 }
 
 fn equality_delete_batch(ids: &[i64]) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let schema = Arc::new(Schema::new(vec![fid("id", DataType::Int64, false, 1)]));
     RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ids.to_vec()))]).unwrap()
 }
 
@@ -409,7 +409,7 @@ async fn m9_3a_insert_into_internal_select_projection() {
 
     let ctx = SessionContext::new();
     ctx.register_table("ice_t", provider).unwrap();
-    let dest_schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true)]));
+    let dest_schema = Arc::new(Schema::new(vec![fid("name", DataType::Utf8, true, 2)]));
     let dest = MemTable::try_new(dest_schema, vec![vec![]]).unwrap();
     ctx.register_table("dest", Arc::new(dest)).unwrap();
     ctx.sql("INSERT INTO dest SELECT name FROM ice_t")
@@ -733,8 +733,8 @@ async fn m9_3a_positional_deletes_insert_into_internal_select() {
     let ctx = SessionContext::new();
     ctx.register_table("ice_t", provider).unwrap();
     let dest_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, true),
-        Field::new("name", DataType::Utf8, true),
+        fid("id", DataType::Int64, true, 1),
+        fid("name", DataType::Utf8, true, 2),
     ]));
     let dest = MemTable::try_new(Arc::clone(&dest_schema), vec![vec![]]).unwrap();
     ctx.register_table("dest", Arc::new(dest)).unwrap();
@@ -791,8 +791,8 @@ fn decimal_metadata_json(location: &str, manifest_list: &str) -> String {
 
 fn decimal_batch(ids: &[i64], amounts: &[i128]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("amount", DataType::Decimal128(10, 2), true),
+        fid("id", DataType::Int64, false, 1),
+        fid("amount", DataType::Decimal128(10, 2), true, 2),
     ]));
     let amount = Decimal128Array::from(amounts.to_vec())
         .with_precision_and_scale(10, 2)
@@ -805,10 +805,11 @@ fn decimal_batch(ids: &[i64], amounts: &[i128]) -> RecordBatch {
 }
 
 fn decimal_equality_delete_batch(amounts: &[i128]) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![Field::new(
+    let schema = Arc::new(Schema::new(vec![fid(
         "amount",
         DataType::Decimal128(10, 2),
         true,
+        2,
     )]));
     let amount = Decimal128Array::from(amounts.to_vec())
         .with_precision_and_scale(10, 2)
@@ -863,4 +864,16 @@ async fn m9_3a_decimal_equality_delete_filters_rows() {
         ids_of(provider, "SELECT id FROM t WHERE id > 0 ORDER BY id").await,
         vec![1]
     );
+}
+
+/// 测试夹具：构造带 `PARQUET:field_id` 的字段（M9-4A 起不带 field id 且无 name mapping 的文件返回 Unsupported）。
+fn fid(
+    name: &str,
+    dt: datafusion::arrow::datatypes::DataType,
+    nullable: bool,
+    id: i32,
+) -> datafusion::arrow::datatypes::Field {
+    let mut meta = std::collections::HashMap::new();
+    meta.insert("PARQUET:field_id".to_owned(), id.to_string());
+    datafusion::arrow::datatypes::Field::new(name, dt, nullable).with_metadata(meta)
 }

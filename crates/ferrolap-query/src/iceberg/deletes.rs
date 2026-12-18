@@ -141,12 +141,18 @@ pub fn partitions_match(delete: &DataFileEntry, data: &DataFileEntry) -> bool {
     delete.partition == data.partition
 }
 
+/// Iceberg reserved field id of `file_path` in position delete files.
+const POSITION_DELETE_FILE_PATH_ID: i32 = 2_147_483_546;
+/// Iceberg reserved field id of `pos` in position delete files.
+const POSITION_DELETE_POS_ID: i32 = 2_147_483_545;
+
 /// Ingest position-delete Parquet batches (`file_path`, `pos`) into the index.
 pub fn ingest_position_delete_batches(
     index: &mut DeleteIndex,
     batches: &[RecordBatch],
     delete_file: &DataFileEntry,
     data_files: &[DataFileEntry],
+    table_label: &str,
 ) -> Result<()> {
     // Only keep positions for data files this delete applies to.
     let applicable: HashSet<String> = data_files
@@ -159,14 +165,26 @@ pub fn ingest_position_delete_batches(
     }
 
     for batch in batches {
-        let path_idx = batch
-            .schema()
-            .index_of("file_path")
-            .map_err(|_| Error::invalid_argument("position delete missing file_path column"))?;
-        let pos_idx = batch
-            .schema()
-            .index_of("pos")
-            .map_err(|_| Error::invalid_argument("position delete missing pos column"))?;
+        // 架构裁定：部分列带 field id 的 delete 文件整份返回 Unsupported。
+        super::schema_evolution::check_delete_file_field_ids(
+            &batch.schema(),
+            table_label,
+            &delete_file.file_path,
+        )?;
+        // M9-4A：保留列先按保留 field id（file_path=2147483546，pos=2147483545）定位，再按名称。
+        let batch_schema = batch.schema();
+        let path_idx = super::schema_evolution::position_delete_column_index(
+            &batch_schema,
+            POSITION_DELETE_FILE_PATH_ID,
+            "file_path",
+        )
+        .ok_or_else(|| Error::invalid_argument("position delete missing file_path column"))?;
+        let pos_idx = super::schema_evolution::position_delete_column_index(
+            &batch_schema,
+            POSITION_DELETE_POS_ID,
+            "pos",
+        )
+        .ok_or_else(|| Error::invalid_argument("position delete missing pos column"))?;
         let paths = batch
             .column(path_idx)
             .as_any()
@@ -203,6 +221,7 @@ pub fn ingest_equality_delete_batches(
     batches: &[RecordBatch],
     delete_file: &DataFileEntry,
     metadata: &IcebergTableMetadata,
+    read_schema: Option<&super::schema_evolution::ReadSchema>,
 ) -> Result<()> {
     if batches.is_empty() {
         // Still record an empty group so sequence/partition rules stay visible.
@@ -218,15 +237,55 @@ pub fn ingest_equality_delete_batches(
     }
 
     let column_names = equality_column_names(metadata, delete_file)?;
+    let key_ids = delete_file.equality_ids.clone();
     // Concatenate all batches into one set of key columns.
     let mut key_builders: Vec<Vec<ArrayRef>> = column_names.iter().map(|_| Vec::new()).collect();
     let mut num_rows = 0usize;
     for batch in batches {
+        let batch_schema = batch.schema();
+        // 架构裁定：部分列带 field id 的 delete 文件整份返回 Unsupported。
+        let label = read_schema
+            .map(|r| r.table_label.as_str())
+            .unwrap_or(metadata.location.as_str());
+        super::schema_evolution::check_delete_file_field_ids(
+            &batch_schema,
+            label,
+            &delete_file.file_path,
+        )?;
         for (i, name) in column_names.iter().enumerate() {
-            let idx = batch.schema().index_of(name).map_err(|_| {
-                Error::invalid_argument(format!("equality delete file missing column '{name}'"))
+            // M9-4A：equality delete 文件的键列按 field id 定位（改名后文件仍是旧列名）。
+            let idx = super::schema_evolution::equality_delete_column_index(
+                &batch_schema,
+                key_ids[i],
+                read_schema,
+                &delete_file.file_path,
+            )?
+            .ok_or_else(|| {
+                // 解析后仍找不到 equality 键列：返回 Unsupported。
+                Error::unsupported(format!(
+                    "equality delete file '{}' missing column '{name}' (field id {})",
+                    delete_file.file_path, key_ids[i]
+                ))
             })?;
-            key_builders[i].push(Arc::clone(batch.column(idx)));
+            let column = Arc::clone(batch.column(idx));
+            let column = match (read_schema, metadata.arrow_schema()) {
+                (Some(read), Ok(arrow)) => {
+                    let target = arrow
+                        .fields()
+                        .iter()
+                        .zip(read.fields.iter())
+                        .find(|(_, f)| f.id == key_ids[i])
+                        .map(|(af, _)| af.data_type().clone());
+                    match target {
+                        Some(target) => super::schema_evolution::promote_delete_key(
+                            &column, &target, name, read,
+                        )?,
+                        None => column,
+                    }
+                }
+                _ => column,
+            };
+            key_builders[i].push(column);
         }
         num_rows += batch.num_rows();
     }

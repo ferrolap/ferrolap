@@ -751,7 +751,16 @@ impl TableWriter for MemRowWriter {
             self.txn,
             &upserts,
             &deletes,
-            self.opts.source == WriteSource::Insert,
+            // 与行存 writer 一致：INSERT 族（SQL INSERT、Stream Load、FILES、
+            // COPY、Routine Load）按 InsertOnly 处理，重复键失败；UPSERT 覆盖。
+            matches!(
+                self.opts.source,
+                WriteSource::Insert
+                    | WriteSource::StreamLoad
+                    | WriteSource::Files
+                    | WriteSource::Copy
+                    | WriteSource::RoutineLoad
+            ),
         )
         .await
     }

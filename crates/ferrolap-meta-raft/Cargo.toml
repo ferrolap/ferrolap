@@ -6,21 +6,31 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Raft MetaStore scaffold: command codec, redb state machine, single-node channel stub (S1-C1)."
+description = "Raft MetaStore: openraft log/state machine, tonic RaftService/KvApi, MetaClient (S1-C2)."
 
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }
 ferrolap-catalog = { workspace = true }
+ferrolap-meta-local = { workspace = true }
+futures = { workspace = true }
+openraft = { workspace = true }
+openraft-rt-tokio = { workspace = true }
+prost = { workspace = true }
+redb = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 ferrolap-catalog = { workspace = true, features = ["conformance", "mem-store"] }
-ferrolap-meta-local = { workspace = true }
-# S1-C1 applies through RedbMetaStore (redb 4.6.0). openraft lands in S1-C2.
-redb = { workspace = true }
+openraft = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

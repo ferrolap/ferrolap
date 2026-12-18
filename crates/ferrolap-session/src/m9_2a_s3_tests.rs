@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use ferrolap_common::ErrorKind;
@@ -203,8 +203,8 @@ fn percent_decode(text: &str) -> String {
 
 fn parquet_bytes() -> Bytes {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, true),
+        fid("id", DataType::Int64, false, 1),
+        fid("name", DataType::Utf8, true, 2),
     ]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -412,4 +412,16 @@ async fn m9_2a_s3_external_catalog_select_insert_show_and_rejects() {
         .execute_sql("DROP EXTERNAL CATALOG ices3")
         .await
         .unwrap();
+}
+
+/// 测试夹具：构造带 `PARQUET:field_id` 的字段（M9-4A 起不带 field id 且无 name mapping 的文件返回 Unsupported）。
+fn fid(
+    name: &str,
+    dt: arrow::datatypes::DataType,
+    nullable: bool,
+    id: i32,
+) -> arrow::datatypes::Field {
+    let mut meta = std::collections::HashMap::new();
+    meta.insert("PARQUET:field_id".to_owned(), id.to_string());
+    arrow::datatypes::Field::new(name, dt, nullable).with_metadata(meta)
 }

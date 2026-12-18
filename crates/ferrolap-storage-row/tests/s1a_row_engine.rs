@@ -588,7 +588,15 @@ async fn row_compaction_full_merge_drops_tombstones_and_converges() {
         .filter(|m| m.kind == ManifestKind::PkIndex)
         .flat_map(|m| m.files.iter())
         .collect();
-    assert_eq!(segments.len(), 1, "应收敛为单个 RowSegment");
+    // S1-F2：默认分布为 RANDOM BUCKETS n，Compaction 按 bucket 分别归并，
+    // 每个 bucket 至多一份 RowSegment（不再收敛为单个文件）。
+    let buckets: std::collections::BTreeSet<u32> = segments.iter().map(|f| f.bucket_id).collect();
+    assert_eq!(
+        segments.len(),
+        buckets.len(),
+        "每个 bucket 至多一份 RowSegment"
+    );
+    assert!(!segments.is_empty(), "应保留存活行的 RowSegment");
     assert_eq!(indexes.len(), 1, "应收敛为单个 PkIndex base");
     assert_eq!(segments[0].format, SegmentFormatId::RowSegmentV0);
     assert_eq!(indexes[0].format, SegmentFormatId::PkIndexV0);
@@ -635,9 +643,46 @@ async fn row_compaction_full_merge_drops_tombstones_and_converges() {
     assert_eq!(ids.value(0), 1);
     assert_eq!(ids.value(1), 2);
 
-    // 再次 compact：无可合并输入
+    // 再次 compact：默认 RANDOM 分布按 bucket 输出后可能仍有多个 RowSegment，
+    // 选择器仍可能选中；此时再次归并不得改变每个 bucket 的文件数与查询结果（已收敛）。
     let after = handle.load_snapshot(&h.head().await).await.unwrap();
-    assert!(select_row_compaction_files(after.as_ref()).is_none());
+    let segments_before = after
+        .manifests
+        .iter()
+        .filter(|m| m.kind == ManifestKind::RowSegment)
+        .map(|m| m.files.len())
+        .sum::<usize>();
+    if let Some(selected) = select_row_compaction_files(after.as_ref()) {
+        let head = h.head().await;
+        let pending = handle
+            .compact_files(TxnId(101), &head, &selected, 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(matches!(
+            h.format
+                .commit(
+                    Arc::clone(&h.store),
+                    &h.table,
+                    pending,
+                    WriteSource::RowCompaction,
+                    CommitExtras::default(),
+                )
+                .await
+                .unwrap(),
+            CommitOutcome::Committed(_)
+        ));
+        let again = handle.load_snapshot(&h.head().await).await.unwrap();
+        let segments_after = again
+            .manifests
+            .iter()
+            .filter(|m| m.kind == ManifestKind::RowSegment)
+            .map(|m| m.files.len())
+            .sum::<usize>();
+        assert_eq!(segments_after, segments_before, "再次归并后已收敛");
+    }
+    let mut values = h.scan_values().await;
+    values.sort_by_key(|row| row.0);
+    assert_eq!(values, vec![(1, Some(10)), (2, Some(200))]);
 }
 
 #[tokio::test]
@@ -784,7 +829,16 @@ async fn row_compaction_stale_replace_conflicts_with_concurrent_writes() {
         .filter(|m| m.kind == ManifestKind::PkIndex)
         .map(|m| m.files.len())
         .sum::<usize>();
-    assert_eq!(segments, 1);
+    // S1-F2：默认 RANDOM 分布下 Compaction 按 bucket 输出，段数等于占用的 bucket 数。
+    let bucket_count = resolved
+        .manifests
+        .iter()
+        .filter(|m| m.kind == ManifestKind::RowSegment)
+        .flat_map(|m| m.files.iter().map(|f| f.bucket_id))
+        .collect::<std::collections::BTreeSet<u32>>()
+        .len();
+    assert_eq!(segments, bucket_count);
+    assert!(segments >= 1);
     assert_eq!(indexes, 1);
     assert_eq!(resolved.snapshot.summary.num_rows, 3);
     let mut values = h.scan_values().await;

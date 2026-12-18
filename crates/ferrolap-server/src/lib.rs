@@ -676,18 +676,21 @@ fn open_columnar_engine_with_ops(
         metadata.clone(),
         objects.clone(),
         |cache| {
-            let columnar = ColumnarFormat::with_snapshot_cache(cache)
+            let columnar = ColumnarFormat::with_snapshot_cache(Arc::clone(&cache))
                 .with_meta(metadata.clone())
                 .with_write_options(ColumnarWriteOptions::default());
             let columnar_committer = columnar
                 .committer(objects.clone())?
                 .with_max_retries(config.storage.commit_max_retries);
-            let committer = RowInsertUniqueCommitter::new(
+            // S1-F1：行存接入同一进程快照缓存，并与行存 INSERT 唯一键复检
+            // 共用 serving 缓存（仅复用已解码的不可变 PkIndex 文件）。
+            let row = RowFormat::with_snapshot_cache(metadata.clone(), Arc::clone(&cache));
+            let committer = RowInsertUniqueCommitter::with_serving_cache(
                 Arc::new(columnar_committer),
-                metadata.clone(),
+                metadata,
                 objects,
+                row.serving_cache(),
             );
-            let row = RowFormat::new(metadata);
             Ok(EngineStorage {
                 format: Arc::new(MultiFormat::new(Arc::new(columnar), Arc::new(row))),
                 committer: Arc::new(committer),

@@ -26,7 +26,7 @@ use ferrolap_catalog::TableMeta;
 use ferrolap_common::files_messages::COLUMN_SEPARATOR_ONE_BYTE;
 use ferrolap_common::{Error, Result};
 use ferrolap_sql::{Ident, IdentifierPolicy, MySqlPolicy};
-use ferrolap_storage_api::ensure_phase0_write;
+use ferrolap_storage_api::ensure_table_write;
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
 
 /// Return the number of fields in the projected input schema.
@@ -50,14 +50,20 @@ pub fn check_loaded_varchar(value: &str, limit: usize) -> VarcharCheck {
 }
 
 /// Check whether Stream Load supports the table's key model.
+///
+/// 阶段 1 与 SQL `INSERT` 使用同一准入规则 [`ensure_table_write`]：接受
+/// Duplicate + `orientation=column`，以及 `PRIMARY KEY` / `UNIQUE KEY` +
+/// `orientation=row`。`orientation=hybrid`、列存主键表等其余组合继续返回
+/// `Unsupported`。主键 / 唯一键行表按 `InsertOnly` 写入：重复键使整个导入
+/// 失败（`AlreadyExists(UniqueKey)`，协议层映射 1062 / 23000），不做覆盖写。
 pub fn ensure_stream_load_allowed(table: &TableMeta) -> Result<()> {
-    ensure_phase0_write(table)
+    ensure_table_write(table)
 }
 
 /// 已废弃，请调用 [`run_stream_load`]。
 ///
-/// 签名保持不变。主键表和唯一键表仍然先返回 Unsupported，其余表返回
-/// 阶段 0 脚手架错误。不要加 `deprecated` 属性：现有调用方在
+/// 签名保持不变。先按阶段 1 的准入规则检查表模型（`orientation=hybrid`、
+/// 列存主键表等返回 Unsupported），通过后返回脚手架错误。不要加 `deprecated` 属性：现有调用方在
 /// `clippy -D warnings` 下仍要能编译。
 pub fn execute_stream_load(table: &TableMeta) -> Result<()> {
     ensure_stream_load_allowed(table)?;
@@ -137,6 +143,9 @@ mod tests {
         );
         table.keys_type = keys;
         table.orientation = orientation;
+        if matches!(keys, KeysType::PrimaryKeys | KeysType::UniqueKeys) {
+            table.primary_key = vec![ColumnId(1)];
+        }
         table
     }
 
@@ -149,13 +158,35 @@ mod tests {
 
     #[test]
     fn pk_load_is_unsupported_and_not_success() {
-        let err = execute_stream_load(&table(KeysType::PrimaryKeys, Orientation::Row)).unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(err.message().contains("phase 0"));
-        assert!(!matches!(err.kind(), ErrorKind::AlreadyExists(_)));
-        let err =
-            execute_stream_load(&table(KeysType::UniqueKeys, Orientation::Column)).unwrap_err();
-        assert!(err.message().contains("phase 0"));
+        // 阶段 1：PRIMARY KEY / UNIQUE KEY 行表通过 Stream Load 准入，
+        // 与 SQL INSERT 相同；脚手架入口随后返回“未实现执行”的错误。
+        for keys in [KeysType::PrimaryKeys, KeysType::UniqueKeys] {
+            ensure_stream_load_allowed(&table(keys, Orientation::Row)).unwrap();
+            let err = execute_stream_load(&table(keys, Orientation::Row)).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::Unsupported);
+            assert!(err.message().contains("scaffold"), "{}", err.message());
+            assert!(!err.message().contains("phase 0"), "{}", err.message());
+        }
+        ensure_stream_load_allowed(&table(KeysType::DupKeys, Orientation::Column)).unwrap();
+
+        // 其余组合继续 Unsupported，且不报告唯一键冲突。
+        for (keys, orientation) in [
+            (KeysType::UniqueKeys, Orientation::Column),
+            (KeysType::PrimaryKeys, Orientation::Column),
+            (KeysType::PrimaryKeys, Orientation::Hybrid),
+            (KeysType::DupKeys, Orientation::Hybrid),
+            (KeysType::DupKeys, Orientation::Row),
+        ] {
+            let err = ensure_stream_load_allowed(&table(keys, orientation)).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &ErrorKind::Unsupported,
+                "{keys:?} {orientation:?}"
+            );
+            assert!(!matches!(err.kind(), ErrorKind::AlreadyExists(_)));
+            let err = execute_stream_load(&table(keys, orientation)).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        }
         let duplicate =
             execute_stream_load(&table(KeysType::DupKeys, Orientation::Column)).unwrap_err();
         assert!(
