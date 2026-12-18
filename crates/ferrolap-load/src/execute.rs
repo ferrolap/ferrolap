@@ -119,7 +119,9 @@ pub fn stream_load_job_from_headers(
 pub struct StreamLoadJob {
     /// Database that owns the label namespace.
     pub db: DbId,
-    /// Target table. Primary-key and unique-key tables are rejected.
+    /// Target table. Duplicate column tables and `PRIMARY KEY` / `UNIQUE KEY`
+    /// row tables are accepted; other key model and orientation combinations
+    /// are rejected before a transaction begins.
     pub table: ferrolap_catalog::TableMeta,
     /// Authenticated user stored in the transaction extension.
     pub user: String,
@@ -313,8 +315,9 @@ impl Stats {
 /// Run one Stream Load to a single commit.
 ///
 /// The body is not polled until authentication has already succeeded and this
-/// function has reserved the label. Unique and primary-key tables return
-/// [`LoadStatus::Fail`] without beginning a transaction.
+/// function has reserved the label. Tables rejected by
+/// [`crate::ensure_stream_load_allowed`] return [`LoadStatus::Fail`] without
+/// beginning a transaction.
 pub async fn run_stream_load<S, E>(
     transactions: &dyn TxnManager,
     table_handle: Arc<dyn TableHandle>,
