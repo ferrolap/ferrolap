@@ -519,7 +519,33 @@ async fn programmatic_trigger_matches_sql_status() {
         (
             DataCompactionStart::Started { txn_id },
             DataCompactionStart::AlreadyRunning { txn_id: running },
-        ) => assert_eq!(txn_id, running),
+        ) => {
+            // 多轮归并交接时，会先登记下一轮维护事务并更新该表进行中的事务编号，
+            // 然后才提交本轮。第二次调用若落在交接之后，AlreadyRunning 按约定返回
+            // 该表当前进行中的维护事务编号，也就是接替事务的编号，不早于 Started
+            // 返回的编号，因此只要求编号存在且不早于 Started 的编号。
+            assert!(
+                running >= txn_id,
+                "AlreadyRunning 的事务编号 {running:?} 早于 Started 的 {txn_id:?}"
+            );
+            // 两个编号都必须是本表的 Compaction 事务记录；不检查事务状态。
+            let meta = table_meta(&engine).await;
+            for id in [txn_id, running] {
+                let info = engine
+                    .txn_manager()
+                    .get(id)
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("事务记录不存在：{id:?}"));
+                assert_eq!(
+                    info.kind,
+                    ferrolap_catalog::TxnKind::Compaction,
+                    "{id:?} 不是 Compaction 事务"
+                );
+                assert_eq!(info.db_id, meta.db_id, "{id:?} 不属于本库");
+                assert!(info.tables.contains(&meta.id), "{id:?} 不属于本表");
+            }
+        }
         // 第一次若已很快跑完，第二次可能是 NotNeeded，或仍有可合并组而再次 Started。
         (DataCompactionStart::Started { .. }, DataCompactionStart::NotNeeded) => {}
         (DataCompactionStart::Started { .. }, DataCompactionStart::Started { .. }) => {}
