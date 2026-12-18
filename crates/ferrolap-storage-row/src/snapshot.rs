@@ -43,9 +43,15 @@ pub async fn load_resolved(
 }
 
 /// 按 Snapshot 中 Manifest 顺序加载全部 `PkIndexV0`（先旧后新）。
-pub async fn load_pk_indexes(
+///
+/// 提供 `cache` 时，按不可变文件路径复用已解码的索引；未命中才读取对象存储
+/// 并写入缓存。返回的索引集合**只**由传入的 `manifests` 决定，即调用方当前
+/// 绑定（或提交复检时重新绑定）的 Snapshot 所引用的索引文件集合，缓存不会
+/// 引入该 Snapshot 之外的索引文件。
+pub(crate) async fn load_pk_indexes_cached(
     store: &dyn ObjectStore,
     manifests: &[Manifest],
+    cache: Option<&crate::cache::RowServingCache>,
 ) -> Result<Vec<PkIndex>> {
     let mut indexes = Vec::new();
     for manifest in manifests.iter().filter(|m| m.kind == ManifestKind::PkIndex) {
@@ -56,8 +62,16 @@ pub async fn load_pk_indexes(
                     file.format
                 )));
             }
+            if let Some(hit) = cache.and_then(|c| c.get_pk_index(&file.path)) {
+                indexes.push((*hit).clone());
+                continue;
+            }
             let bytes = get_object(store, &file.path).await?;
-            indexes.push(decode_pk_index(&bytes)?);
+            let index = decode_pk_index(&bytes)?;
+            if let Some(cache) = cache {
+                cache.insert_pk_index(&file.path, std::sync::Arc::new(index.clone()));
+            }
+            indexes.push(index);
         }
     }
     Ok(indexes)

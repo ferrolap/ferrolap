@@ -19,12 +19,11 @@ use futures::stream;
 use object_store::ObjectStore;
 use object_store::path::Path;
 
+use crate::cache::RowServingCache;
 use crate::keys::encode_key_batch;
-use crate::objects::get_object;
 use crate::pk_index::{PkIndexEntry, merge_indexes};
 use crate::schema::schema_of;
-use crate::segment::decode_row_segment;
-use crate::snapshot::{load_pk_indexes, load_resolved, row_segment_paths};
+use crate::snapshot::{load_pk_indexes_cached, load_resolved, row_segment_paths};
 use crate::writer::RowWriter;
 
 /// 行存表句柄。
@@ -33,6 +32,7 @@ pub struct RowHandle {
     pub(crate) schema: SchemaRef,
     pub(crate) store: Arc<dyn ObjectStore>,
     pub(crate) meta: Arc<dyn MetaStore>,
+    pub(crate) cache: Arc<RowServingCache>,
 }
 
 impl RowHandle {
@@ -40,6 +40,7 @@ impl RowHandle {
         table: TableMeta,
         store: Arc<dyn ObjectStore>,
         meta: Arc<dyn MetaStore>,
+        cache: Arc<RowServingCache>,
     ) -> Self {
         let schema = schema_of(&table);
         Self {
@@ -47,6 +48,7 @@ impl RowHandle {
             schema,
             store,
             meta,
+            cache,
         }
     }
 
@@ -67,9 +69,19 @@ impl RowHandle {
 #[async_trait]
 impl TableHandle for RowHandle {
     async fn load_snapshot(&self, head: &TableHead) -> Result<Arc<ResolvedSnapshot>> {
-        Ok(Arc::new(
-            load_resolved(self.store.as_ref(), &self.table, head).await?,
-        ))
+        // 快照缓存键为表 + 已发布 Snapshot 路径。Snapshot 路径含版本号与
+        // UUIDv7，每次提交（含 TRUNCATE / Compaction）都生成新路径，因此命中
+        // 的条目必然对应该表头指向的 Snapshot。额外比较 data_epoch，防止
+        // 同一路径在不同数据世代下被复用。
+        let snapshots = &self.cache.snapshots;
+        if let Some(hit) = snapshots.get(self.table.id, head)
+            && hit.data_epoch == head.data_epoch
+        {
+            return Ok(hit);
+        }
+        let resolved = Arc::new(load_resolved(self.store.as_ref(), &self.table, head).await?);
+        snapshots.insert(self.table.id, Arc::clone(&resolved));
+        Ok(resolved)
     }
 
     fn reader(&self, snapshot: Arc<ResolvedSnapshot>) -> Result<Box<dyn TableReader>> {
@@ -81,6 +93,7 @@ impl TableHandle for RowHandle {
             store: Arc::clone(&self.store),
             bound: snapshot,
             table: self.table.clone(),
+            cache: Arc::clone(&self.cache),
         }))
     }
 
@@ -93,6 +106,7 @@ impl TableHandle for RowHandle {
             head,
             txn,
             opts,
+            Some(Arc::clone(&self.cache)),
         )
         .await?;
         Ok(Box::new(writer))
@@ -134,6 +148,7 @@ impl PointLookup for RowHandle {
             keys,
             snapshot,
             projection,
+            &self.cache,
         )
         .await
     }
@@ -160,6 +175,7 @@ impl RowStore for RowHandle {
                 memory_quota: None,
                 deadline: None,
             },
+            Some(Arc::clone(&self.cache)),
         )
         .await?;
         if upserts.num_rows() > 0 {
@@ -181,6 +197,7 @@ struct RowReader {
     schema: SchemaRef,
     store: Arc<dyn ObjectStore>,
     bound: Arc<ResolvedSnapshot>,
+    cache: Arc<RowServingCache>,
 }
 
 impl TableReader for RowReader {
@@ -233,8 +250,17 @@ impl TableReader for RowReader {
         let schema = Arc::clone(&self.schema);
         let bound = Arc::clone(&self.bound);
         let table = self.table.clone();
+        let cache = Arc::clone(&self.cache);
         let stream = stream::once(async move {
-            scan_snapshot(store.as_ref(), &table, &schema, bound.as_ref(), &projection).await
+            scan_snapshot(
+                store.as_ref(),
+                &table,
+                &schema,
+                bound.as_ref(),
+                &projection,
+                &cache,
+            )
+            .await
         });
         Ok(Box::pin(stream))
     }
@@ -274,8 +300,9 @@ async fn scan_snapshot(
     schema: &SchemaRef,
     snapshot: &ResolvedSnapshot,
     projection: &[usize],
+    cache: &RowServingCache,
 ) -> Result<RecordBatch> {
-    let indexes = load_pk_indexes(store, &snapshot.manifests).await?;
+    let indexes = load_pk_indexes_cached(store, &snapshot.manifests, Some(cache)).await?;
     let merged = merge_indexes(&indexes);
     let paths = row_segment_paths(&snapshot.manifests)?;
     let mut live: Vec<(Vec<u8>, PkIndexEntry)> = merged
@@ -288,20 +315,21 @@ async fn scan_snapshot(
         return empty_projected(schema, projection, 0);
     }
 
-    let mut cache: HashMap<(UuidKey, u32), RecordBatch> = HashMap::new();
+    let mut local: HashMap<(UuidKey, u32), RecordBatch> = HashMap::new();
     let mut rows: Vec<RecordBatch> = Vec::with_capacity(live.len());
     for (_, entry) in &live {
         let path = paths
             .get(&entry.file_id)
             .ok_or_else(|| Error::internal(format!("PkIndex 引用了未知段 {}", entry.file_id)))?;
         let key = (UuidKey(entry.file_id), entry.page);
-        let page = if let Some(page) = cache.get(&key) {
-            page
-        } else {
-            let bytes = get_object(store, path).await?;
-            let segment = decode_row_segment(&bytes)?;
-            let page = segment.read_page(entry.page as usize)?;
-            cache.entry(key).or_insert(page)
+        if let std::collections::hash_map::Entry::Vacant(slot) = local.entry(key) {
+            let page = cache
+                .load_page(store, entry.file_id, path, entry.page)
+                .await?;
+            slot.insert(page);
+        }
+        let Some(page) = local.get(&key) else {
+            return Err(Error::internal("扫描页缓存缺失"));
         };
         if entry.row as usize >= page.num_rows() {
             return Err(Error::internal("PkIndex 行号超出页范围"));
@@ -318,6 +346,7 @@ async fn lookup_keys(
     keys: &RecordBatch,
     snapshot: &ResolvedSnapshot,
     projection: &[usize],
+    cache: &RowServingCache,
 ) -> Result<(RecordBatch, BooleanArray)> {
     let out_schema = projected_schema(schema, projection)?;
     let count = keys.num_rows();
@@ -325,14 +354,14 @@ async fn lookup_keys(
         let batch = empty_projected(schema, projection, 0)?;
         return Ok((batch, BooleanArray::from(Vec::<bool>::new())));
     }
-    let indexes = load_pk_indexes(store, &snapshot.manifests).await?;
+    let indexes = load_pk_indexes_cached(store, &snapshot.manifests, Some(cache)).await?;
     let merged = merge_indexes(&indexes);
     let paths = row_segment_paths(&snapshot.manifests)?;
     let encoded = encode_key_batch(keys)?;
 
     let mut found = Vec::with_capacity(count);
     let mut rows: Vec<Vec<ArrayRef>> = Vec::with_capacity(count);
-    let mut cache: HashMap<(UuidKey, u32), RecordBatch> = HashMap::new();
+    let mut local: HashMap<(UuidKey, u32), RecordBatch> = HashMap::new();
 
     for key in encoded {
         match merged.get(&key) {
@@ -341,14 +370,18 @@ async fn lookup_keys(
                     Error::internal(format!("PkIndex 引用了未知段 {}", entry.file_id))
                 })?;
                 let cache_key = (UuidKey(entry.file_id), entry.page);
-                let page = if let Some(page) = cache.get(&cache_key) {
-                    page
-                } else {
-                    let bytes = get_object(store, path).await?;
-                    let segment = decode_row_segment(&bytes)?;
-                    let page = segment.read_page(entry.page as usize)?;
-                    cache.entry(cache_key).or_insert(page)
+                if let std::collections::hash_map::Entry::Vacant(slot) = local.entry(cache_key) {
+                    let page = cache
+                        .load_page(store, entry.file_id, path, entry.page)
+                        .await?;
+                    slot.insert(page);
+                }
+                let Some(page) = local.get(&cache_key) else {
+                    return Err(Error::internal("点查页缓存缺失"));
                 };
+                if entry.row as usize >= page.num_rows() {
+                    return Err(Error::internal("PkIndex 行号超出页范围"));
+                }
                 let one = page.slice(entry.row as usize, 1);
                 let projected = one
                     .project(projection)
