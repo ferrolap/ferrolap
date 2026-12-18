@@ -19,6 +19,7 @@ use ferrolap_storage_api::{
 use object_store::ObjectStore;
 use uuid::Uuid;
 
+use crate::bucket::{BucketRouter, manifest_buckets};
 use crate::cache::RowServingCache;
 use crate::keys::{
     encode_key_batch, encode_pk_rows, pk_converter, pk_indices, reject_null_primary_keys,
@@ -40,6 +41,9 @@ pub struct RowWriter {
     pk_indices: Vec<usize>,
     converter: RowConverter,
     upserts: Vec<RecordBatch>,
+    /// 与 `upserts` 一一对应：该写入批次各行的 bucket（S1-F2）。
+    upsert_buckets: Vec<Vec<u32>>,
+    router: BucketRouter,
     deletes: Vec<RecordBatch>,
     index: BTreeMap<Vec<u8>, PkIndexEntry>,
 }
@@ -74,6 +78,7 @@ impl RowWriter {
         let indexes =
             load_pk_indexes_cached(store.as_ref(), &resolved.manifests, cache.as_deref()).await?;
         let index = merge_indexes(&indexes);
+        let router = BucketRouter::new(&table, txn)?;
         Ok(Self {
             table,
             schema,
@@ -85,6 +90,8 @@ impl RowWriter {
             pk_indices,
             converter,
             upserts: Vec::new(),
+            upsert_buckets: Vec::new(),
+            router,
             deletes: Vec::new(),
             index,
         })
@@ -111,7 +118,9 @@ impl RowWriter {
         if self.table.keys_type == KeysType::PrimaryKeys {
             reject_null_primary_keys(&batch, &self.pk_indices)?;
         }
+        let buckets = self.router.route_batch(&batch)?;
         self.upserts.push(batch);
+        self.upsert_buckets.push(buckets);
         Ok(())
     }
 
@@ -157,7 +166,9 @@ impl TableWriter for RowWriter {
                 if self.table.keys_type == KeysType::PrimaryKeys {
                     reject_null_primary_keys(&batch, &self.pk_indices)?;
                 }
+                let buckets = self.router.route_batch(&batch)?;
                 self.upserts.push(batch);
+                self.upsert_buckets.push(buckets);
             }
         }
         Ok(())
@@ -226,66 +237,47 @@ async fn finish_write(writer: RowWriter) -> Result<PendingCommit> {
         });
     }
 
-    let mut live_rows: Vec<(Vec<u8>, RecordBatch)> = Vec::new();
+    // (主键, 单行批次, bucket)。UPSERT 同键后写覆盖时，bucket 取最后一次写入所在批次。
+    let mut live_rows: Vec<(Vec<u8>, RecordBatch, u32)> = Vec::new();
     for (key, (batch_index, row)) in &upsert_rows {
         let one = writer.upserts[*batch_index].slice(*row, 1);
-        live_rows.push((key.clone(), one));
+        let bucket = *writer.upsert_buckets[*batch_index]
+            .get(*row)
+            .ok_or_else(|| Error::internal("写入批次的 bucket 记录缺失"))?;
+        live_rows.push((key.clone(), one, bucket));
     }
     live_rows.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut manifests = Vec::new();
     let mut stats = WriteStats::default();
-    let file_id = new_file_id();
     let mut index_entries: Vec<PkIndexEntry> = Vec::new();
 
     if !live_rows.is_empty() {
-        let batches: Vec<RecordBatch> = live_rows.iter().map(|(_, batch)| batch.clone()).collect();
-        let merged = concat_batches(&writer.schema, &batches)?;
-        let page_rows = DEFAULT_PAGE_ROWS;
-        let mut page_keys = Vec::new();
-        let encoded_keys: Vec<Vec<u8>> = live_rows.iter().map(|(key, _)| key.clone()).collect();
-        let mut page_row_base = 0usize;
-        while page_row_base < merged.num_rows() {
-            let end = (page_row_base + page_rows).min(merged.num_rows());
-            page_keys.push((
-                encoded_keys[page_row_base].clone(),
-                encoded_keys[end - 1].clone(),
-            ));
-            let page_index = (page_keys.len() - 1) as u32;
-            for (row_in_page, key) in encoded_keys[page_row_base..end].iter().enumerate() {
-                index_entries.push(PkIndexEntry::live(
-                    key.clone(),
-                    file_id,
-                    page_index,
-                    row_in_page as u32,
-                    writer.head.version,
-                ));
-            }
-            page_row_base = end;
+        // S1-F2：按 bucket 切分，每个 bucket 写一份 RowSegment，条目记录对应 bucket_id。
+        let mut by_bucket: BTreeMap<u32, Vec<(Vec<u8>, RecordBatch)>> = BTreeMap::new();
+        for (key, one, bucket) in live_rows {
+            by_bucket.entry(bucket).or_default().push((key, one));
         }
-        let bytes = encode_row_segment(
-            &writer.schema,
-            std::slice::from_ref(&merged),
-            page_rows,
-            &page_keys,
-        )?;
-        let path = format!("{}data/{file_id}.row", writer.prefix);
-        let file_size = bytes.len() as u64;
-        put_create(writer.store.as_ref(), &path, bytes).await?;
-        let entry = DataFileEntry {
-            path,
-            format: SegmentFormatId::RowSegmentV0,
-            bucket_id: 0,
-            bucket_scheme_version: ferrolap_types::BUCKET_SCHEME_V1,
-            partition_id: None,
-            num_rows: merged.num_rows() as u64,
-            file_size,
-            footer_size: 0,
-            created_ms: uuid_v7_millis(file_id),
-            columns: Vec::new(),
-            sort_key: writer.table.primary_key.clone(),
-            deletion_vector: None,
-        };
+        let scheme_version = writer.router.scheme_version();
+        let mut entries = Vec::with_capacity(by_bucket.len());
+        for (bucket, rows) in by_bucket {
+            let (entry, mut bucket_index) = write_bucket_segment(
+                writer.store.as_ref(),
+                &writer.prefix,
+                &writer.schema,
+                rows,
+                bucket,
+                scheme_version,
+                writer.table.primary_key.clone(),
+                writer.head.version,
+            )
+            .await?;
+            stats.rows += entry.num_rows;
+            stats.bytes += entry.file_size;
+            stats.files += 1;
+            entries.push(entry);
+            index_entries.append(&mut bucket_index);
+        }
         manifests.push(
             write_manifest(
                 writer.store.as_ref(),
@@ -295,13 +287,10 @@ async fn finish_write(writer: RowWriter) -> Result<PendingCommit> {
                 ManifestKind::RowSegment,
                 writer.txn,
                 writer.head.version,
-                vec![entry],
+                entries,
             )
             .await?,
         );
-        stats.rows += merged.num_rows() as u64;
-        stats.bytes += file_size;
-        stats.files += 1;
     }
 
     // 仅统计删除前实际可见的主键；BTreeSet 已去重，同一键只计一次。
@@ -324,8 +313,9 @@ async fn finish_write(writer: RowWriter) -> Result<PendingCommit> {
     let index_entry = DataFileEntry {
         path: index_path,
         format: SegmentFormatId::PkIndexV0,
+        // 架构裁定：PkIndex 保持全局，不分桶。
         bucket_id: 0,
-        bucket_scheme_version: ferrolap_types::BUCKET_SCHEME_V1,
+        bucket_scheme_version: writer.router.scheme_version(),
         partition_id: None,
         num_rows: index_entries.iter().filter(|e| e.is_live()).count() as u64,
         file_size: index_size,
@@ -438,10 +428,70 @@ async fn write_manifest(
         num_files,
         num_rows,
         bytes,
-        buckets: vec![0],
+        buckets: manifest_buckets(&manifest.files),
         column_ranges: Vec::new(),
         columns: Vec::new(),
     })
+}
+
+/// 把同一 bucket 的存活行（已按主键有序）写成一份 RowSegment，
+/// 返回文件条目与指向该文件的 PkIndex 存活条目。写入与 Compaction 共用。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_bucket_segment(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    schema: &SchemaRef,
+    rows: Vec<(Vec<u8>, RecordBatch)>,
+    bucket: u32,
+    scheme_version: u32,
+    sort_key: Vec<ferrolap_common::ColumnId>,
+    version: Version,
+) -> Result<(DataFileEntry, Vec<PkIndexEntry>)> {
+    let batches: Vec<RecordBatch> = rows.iter().map(|(_, batch)| batch.clone()).collect();
+    let merged = concat_batches(schema, &batches)?;
+    let page_rows = DEFAULT_PAGE_ROWS;
+    let encoded_keys: Vec<Vec<u8>> = rows.into_iter().map(|(key, _)| key).collect();
+    let file_id = new_file_id();
+    let mut index_entries = Vec::with_capacity(encoded_keys.len());
+    let mut page_keys = Vec::new();
+    let mut page_row_base = 0usize;
+    while page_row_base < merged.num_rows() {
+        let end = (page_row_base + page_rows).min(merged.num_rows());
+        page_keys.push((
+            encoded_keys[page_row_base].clone(),
+            encoded_keys[end - 1].clone(),
+        ));
+        let page_index = (page_keys.len() - 1) as u32;
+        for (row_in_page, key) in encoded_keys[page_row_base..end].iter().enumerate() {
+            index_entries.push(PkIndexEntry::live(
+                key.clone(),
+                file_id,
+                page_index,
+                row_in_page as u32,
+                version,
+            ));
+        }
+        page_row_base = end;
+    }
+    let bytes = encode_row_segment(schema, std::slice::from_ref(&merged), page_rows, &page_keys)?;
+    let path = format!("{prefix}data/{file_id}.row");
+    let file_size = bytes.len() as u64;
+    put_create(store, &path, bytes).await?;
+    let entry = DataFileEntry {
+        path,
+        format: SegmentFormatId::RowSegmentV0,
+        bucket_id: bucket,
+        bucket_scheme_version: scheme_version,
+        partition_id: None,
+        num_rows: merged.num_rows() as u64,
+        file_size,
+        footer_size: 0,
+        created_ms: uuid_v7_millis(file_id),
+        columns: Vec::new(),
+        sort_key,
+        deletion_vector: None,
+    };
+    Ok((entry, index_entries))
 }
 
 pub(crate) fn uuid_v7_millis(id: Uuid) -> i64 {

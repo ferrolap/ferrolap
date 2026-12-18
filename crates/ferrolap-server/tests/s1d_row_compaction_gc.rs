@@ -306,7 +306,12 @@ async fn persistent_row_compaction_tombstone_gc_and_restart() {
     wait_compact_idle(&engine, table).await;
 
     let (seg_after, pk_after, num_rows) = row_file_counts(&engine, table).await;
-    assert_eq!(seg_after, 1, "RowSegment 应收敛为 1");
+    // S1-F2：默认 RANDOM 分布按 bucket 切分，Compaction 按 bucket 分别归并，
+    // 每个 bucket 至多一份 RowSegment，因此不再要求收敛为单个文件。
+    assert!(
+        (1..=seg_before.max(1)).contains(&seg_after),
+        "RowSegment 应收敛为每个 bucket 至多一份: before={seg_before} after={seg_after}"
+    );
     assert_eq!(pk_after, 1, "PkIndex 应收敛为 1");
     assert_eq!(num_rows, 4);
     let objects_after_compact = local_objects(&dir.data());
