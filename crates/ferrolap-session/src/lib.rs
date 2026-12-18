@@ -2796,6 +2796,8 @@ mod m9_4a_schema_evolution_tests;
 #[cfg(test)]
 mod m9_4b_tests;
 #[cfg(test)]
+mod m9_5b_tests;
+#[cfg(test)]
 mod m9_iceberg_tests;
 #[cfg(test)]
 mod mysql_function_tests;
