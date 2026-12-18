@@ -778,8 +778,15 @@ async fn run_leaf_producers(
                 return Err(Error::new(ErrorKind::Cancelled, "fragment cancelled"));
             }
             let mut result = exec.execute_scan(request).await?;
+            let mut ship = ship;
             if let Some((g, s)) = partial_group_sum {
                 result.batches = partial_group_sum_batches(&result.batches, g, s)?;
+                // partial 输出 schema 固定为 (grp, sum, cnt)，分组键位于第 0 列；原表中的
+                // 分组列下标在 partial 之后不再适用。若仍按原下标哈希，同一分组的不同
+                // partial 可能被送到不同分区、各自合并，导致同一分组输出多行。
+                if let Some(ProducerShip::Hash { key_columns, .. }) = ship.as_mut() {
+                    *key_columns = vec![0];
+                }
             }
             if let Some(ship) = ship {
                 ship_leaf_result(frag_id, &result.batches, &ship).await?;

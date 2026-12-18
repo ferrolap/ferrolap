@@ -1245,3 +1245,199 @@ fn s1e6_drop_outside_runtime_clears_dispatcher_running_and_channels() {
     }
     rt.block_on(assert_reads_dropped(&hang, "drop outside runtime"));
 }
+
+// ---------------------------------------------------------------------------
+// 复审 f2e7314 的阻塞项：GROUP BY + SUM 溢出语义
+// ---------------------------------------------------------------------------
+
+/// 把查询结果渲染成按行排序的 `grp,sum` 文本，便于直接核对回绕后的数值。
+async fn sorted_text_rows(session: &crate::EmbeddedSession<'_>, sql: &str) -> Vec<String> {
+    use arrow::array::Int64Array;
+    let output = session.execute_sql(sql).await.expect("query must succeed");
+    let (_, batches) = collect_rows(output).await;
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let g = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("grp Int64");
+        let s = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum Int64");
+        for i in 0..batch.num_rows() {
+            let gv = if g.is_null(i) {
+                "NULL".to_string()
+            } else {
+                g.value(i).to_string()
+            };
+            let sv = if s.is_null(i) {
+                "NULL".to_string()
+            } else {
+                s.value(i).to_string()
+            };
+            rows.push(format!("{gv},{sv}"));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// 表 snapshot 中各数据文件的 (bucket_id, 行数)。
+async fn snapshot_file_buckets(engine: &Engine, db: &str, table: &str) -> Vec<(u32, u64)> {
+    use object_store::ObjectStoreExt;
+    let meta = engine.load_target(db, table).await.unwrap();
+    let raw = engine
+        .metadata_store()
+        .get(
+            ferrolap_catalog::table_head_key(meta.id).as_slice(),
+            ferrolap_catalog::ReadOptions::default(),
+        )
+        .await
+        .unwrap()
+        .expect("table head");
+    let head = ferrolap_storage_api::decode_table_head(&raw).unwrap();
+    let store = engine.shared_object_store();
+    let bytes = store
+        .get(&object_store::path::Path::from(head.snapshot_path.as_str()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let snapshot = ferrolap_storage_api::decode_snapshot(&head.snapshot_path, &bytes).unwrap();
+    let mut out = Vec::new();
+    for mref in &snapshot.manifests {
+        let mb = store
+            .get(&object_store::path::Path::from(mref.path.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let manifest = ferrolap_storage_api::decode_manifest(&mref.path, &mb).unwrap();
+        for f in &manifest.files {
+            out.push((f.bucket_id, f.num_rows));
+        }
+    }
+    out
+}
+
+/// 阻塞项：SUM 溢出时单机按二补码回绕；分布式 partial 与 merge 都必须回绕。
+///
+/// - `big`：评审复现，4 行一次写入同一 segment，溢出发生在 partial 内；
+/// - `split`：每行单独写入一个 segment，同一分组的各行分散在不同文件（按 HASH(id)
+///   分桶后分布到不同 bucket，从而分配到不同节点），每个 partial 自身不溢出，
+///   溢出只发生在 merge；另含一个全 NULL 分组，确认 NULL 语义不变。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_group_sum_overflow_wraps_like_single_node_with_one_and_three_nodes() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE db").await.unwrap();
+    session.execute_sql("USE db").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE big (id BIGINT, grp BIGINT, val BIGINT)")
+        .await
+        .unwrap();
+    session
+        .execute_sql(
+            "INSERT INTO big VALUES (1,1,9223372036854775807),(2,1,10),(3,2,-9223372036854775808),(4,2,-10)",
+        )
+        .await
+        .unwrap();
+    session
+        .execute_sql(
+            "CREATE TABLE split (id BIGINT, grp BIGINT, val BIGINT) DISTRIBUTED BY HASH (id) BUCKETS 8",
+        )
+        .await
+        .unwrap();
+    for s in [
+        "INSERT INTO split VALUES (1, 1, 9223372036854775807)",
+        "INSERT INTO split VALUES (2, 1, 4)",
+        "INSERT INTO split VALUES (3, 1, 6)",
+        "INSERT INTO split VALUES (4, 2, -9223372036854775808)",
+        "INSERT INTO split VALUES (5, 2, -4)",
+        "INSERT INTO split VALUES (6, 2, -6)",
+        "INSERT INTO split VALUES (7, 3, 9223372036854775807)",
+        "INSERT INTO split VALUES (8, 3, 9223372036854775807)",
+        "INSERT INTO split VALUES (9, 4, NULL)",
+        "INSERT INTO split VALUES (10, 4, NULL)",
+    ] {
+        session.execute_sql(s).await.unwrap();
+    }
+
+    let split_files = snapshot_file_buckets(&engine, "db", "split").await;
+    let mut split_buckets: Vec<u32> = split_files.iter().map(|(b, _)| *b).collect();
+    split_buckets.sort_unstable();
+    split_buckets.dedup();
+    println!("split files (bucket, rows) = {split_files:?}, distinct buckets = {split_buckets:?}");
+    assert_eq!(
+        split_files.len(),
+        10,
+        "each INSERT must write its own segment"
+    );
+
+    let queries = [
+        "SELECT grp, SUM(val) FROM big GROUP BY grp",
+        "SELECT big.grp, SUM(big.val) AS total FROM big GROUP BY big.grp",
+        "SELECT grp, SUM(val) FROM split GROUP BY grp",
+        "SELECT split.grp, SUM(split.val) FROM split GROUP BY split.grp",
+    ];
+
+    // 1. 单机基线
+    engine.disable_in_process_distributed_sql();
+    let mut baseline = Vec::new();
+    let mut baseline_text = Vec::new();
+    for sql in queries {
+        baseline.push(run_outcome(&session, sql).await);
+        baseline_text.push(sorted_text_rows(&session, sql).await);
+    }
+    println!("baseline = {baseline_text:?}");
+    assert_eq!(
+        baseline_text[0],
+        vec![
+            "1,-9223372036854775799".to_string(),
+            "2,9223372036854775798".to_string()
+        ],
+        "single-node SUM must wrap on i64 overflow"
+    );
+    assert_eq!(
+        baseline_text[2],
+        vec![
+            "1,-9223372036854775799".to_string(),
+            "2,9223372036854775798".to_string(),
+            "3,-2".to_string(),
+            "4,NULL".to_string(),
+        ]
+    );
+
+    // 2. 打开内部开关，分别用 1 个和 3 个活跃节点比较
+    for nodes in [&[1u64][..], &[1u64, 2, 3][..]] {
+        let stats = enable_distributed(&engine, nodes);
+        for ((sql, base), text) in queries
+            .iter()
+            .zip(baseline.iter())
+            .zip(baseline_text.iter())
+        {
+            let ok_before = stats.distributed_ok();
+            let got = run_outcome(&session, sql).await;
+            let got_text = sorted_text_rows(&session, sql).await;
+            println!("nodes={} {sql}: {got_text:?}", nodes.len());
+            assert_eq!(
+                &got, base,
+                "nodes={nodes:?} {sql}: rows/column names/types/nullability must match single node"
+            );
+            assert_eq!(&got_text, text, "nodes={nodes:?} {sql}");
+            assert_eq!(
+                stats.distributed_ok(),
+                ok_before + 2,
+                "nodes={nodes:?} {sql}: both executions must run on the distributed path"
+            );
+        }
+        assert_eq!(stats.fallback_unsupported(), 0, "nodes={nodes:?}");
+        assert_eq!(stats.fallback_no_nodes(), 0, "nodes={nodes:?}");
+        engine.disable_in_process_distributed_sql();
+    }
+}
