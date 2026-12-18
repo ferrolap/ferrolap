@@ -19,13 +19,14 @@ use ferrolap_storage_api::{
 use object_store::ObjectStore;
 use uuid::Uuid;
 
+use crate::cache::RowServingCache;
 use crate::keys::{
     encode_key_batch, encode_pk_rows, pk_converter, pk_indices, reject_null_primary_keys,
 };
 use crate::objects::{get_object, put_create};
 use crate::pk_index::{PkIndexEntry, encode_pk_index, merge_indexes};
 use crate::segment::{DEFAULT_PAGE_ROWS, encode_row_segment};
-use crate::snapshot::{load_pk_indexes, load_resolved};
+use crate::snapshot::{load_pk_indexes_cached, load_resolved};
 
 /// 行存写入器：绑定表头快照，写出 RowSegment + PkIndex delta。
 pub struct RowWriter {
@@ -51,6 +52,7 @@ impl RowWriter {
         head: TableHead,
         txn: TxnId,
         opts: WriteOptions,
+        cache: Option<Arc<RowServingCache>>,
     ) -> Result<Self> {
         match table.keys_type {
             KeysType::PrimaryKeys | KeysType::UniqueKeys => {}
@@ -69,7 +71,8 @@ impl RowWriter {
         let converter = pk_converter(&table, &schema)?;
         let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
         let resolved = load_resolved(store.as_ref(), &table, &head).await?;
-        let indexes = load_pk_indexes(store.as_ref(), &resolved.manifests).await?;
+        let indexes =
+            load_pk_indexes_cached(store.as_ref(), &resolved.manifests, cache.as_deref()).await?;
         let index = merge_indexes(&indexes);
         Ok(Self {
             table,
@@ -458,6 +461,8 @@ pub struct InsertUniqueHooks {
     store: Arc<dyn ObjectStore>,
     table: TableMeta,
     keys: Vec<Vec<u8>>,
+    /// 可选的 serving 缓存，仅用于复用已解码的不可变 PkIndex 文件。
+    cache: Option<Arc<RowServingCache>>,
 }
 
 impl InsertUniqueHooks {
@@ -466,6 +471,19 @@ impl InsertUniqueHooks {
         store: Arc<dyn ObjectStore>,
         table: TableMeta,
         pending: &PendingCommit,
+    ) -> Result<Option<Arc<Self>>> {
+        Self::from_pending_cached(store, table, pending, None).await
+    }
+
+    /// 同 from_pending，并复用 cache 中已解码的 PkIndex 文件。
+    ///
+    /// 复检时仍以该次读取的最新表头所指向的 Snapshot 的 Manifest 列表为准
+    /// 加载索引文件集合，缓存只按文件路径提供已解码内容，不改变复检依据。
+    pub async fn from_pending_cached(
+        store: Arc<dyn ObjectStore>,
+        table: TableMeta,
+        pending: &PendingCommit,
+        cache: Option<Arc<RowServingCache>>,
     ) -> Result<Option<Arc<Self>>> {
         let manifests = match &pending.op {
             CommitOp::Append { manifests } => manifests.as_slice(),
@@ -480,8 +498,17 @@ impl InsertUniqueHooks {
                 if file.format != SegmentFormatId::PkIndexV0 {
                     continue;
                 }
-                let index_bytes = get_object(store.as_ref(), &file.path).await?;
-                let index = crate::pk_index::decode_pk_index(&index_bytes)?;
+                let index = match cache.as_deref().and_then(|c| c.get_pk_index(&file.path)) {
+                    Some(hit) => (*hit).clone(),
+                    None => {
+                        let index_bytes = get_object(store.as_ref(), &file.path).await?;
+                        let index = crate::pk_index::decode_pk_index(&index_bytes)?;
+                        if let Some(cache) = cache.as_deref() {
+                            cache.insert_pk_index(&file.path, Arc::new(index.clone()));
+                        }
+                        index
+                    }
+                };
                 for entry in index.entries {
                     if entry.is_live() {
                         keys.push(entry.key);
@@ -492,7 +519,12 @@ impl InsertUniqueHooks {
         if keys.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Arc::new(Self { store, table, keys })))
+        Ok(Some(Arc::new(Self {
+            store,
+            table,
+            keys,
+            cache,
+        })))
     }
 }
 
@@ -500,7 +532,12 @@ impl InsertUniqueHooks {
 impl CommitHooks for InsertUniqueHooks {
     async fn after_head_read(&self, _table: TableId, head: &TableHead) -> Result<AfterHeadRead> {
         let resolved = load_resolved(self.store.as_ref(), &self.table, head).await?;
-        let indexes = load_pk_indexes(self.store.as_ref(), &resolved.manifests).await?;
+        let indexes = load_pk_indexes_cached(
+            self.store.as_ref(),
+            &resolved.manifests,
+            self.cache.as_deref(),
+        )
+        .await?;
         let index = merge_indexes(&indexes);
         for key in &self.keys {
             if index.get(key).is_some_and(PkIndexEntry::is_live) {

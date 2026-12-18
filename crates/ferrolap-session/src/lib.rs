@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime};
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, UInt64Array};
 use arrow::compute::{filter, like};
 use async_trait::async_trait;
+pub use distributed_sql::{DistributedPathStats, DistributedSqlRuntime};
 use ferrolap_catalog::{
     CatalogStore, CommitExtras, DatabaseMeta, MemMetaStore, MetaCatalogStore, MetaStore,
     MetaTxnManager, ReadOptions, TableMeta, TxnManager, TxnOwner, table_head_key,
@@ -74,6 +75,7 @@ mod auth;
 mod background;
 mod cleanup;
 mod compaction;
+mod distributed_sql;
 mod dml;
 mod insert;
 mod manifest_merge;
@@ -185,6 +187,8 @@ pub struct Engine {
     snapshot_cache: Arc<SnapshotCache>,
     /// 置位后拒绝新的协议会话；由 [`Engine::close_all_sessions`] 设置。
     shutting_down: AtomicBool,
+    /// S1-E6 内部、用户不可见的进程内分布式 SQL 开关。
+    distributed_sql: distributed_sql::DistributedSqlSlot,
     /// `[storage] orphan_grace_period`，用于 §5.7 `#<n>` 残留收集。
     orphan_grace_period: Duration,
     /// `[storage] gc_clock_skew_margin`。
@@ -571,6 +575,7 @@ impl Engine {
             cleanup: cleanup::Cleanup::default(),
             background: background::Background::default(),
             shutting_down: AtomicBool::new(false),
+            distributed_sql: Mutex::new(None),
             orphan_grace_period,
             gc_clock_skew_margin,
             snapshot_retention,
@@ -1713,9 +1718,27 @@ impl EmbeddedSession<'_> {
             },
             ddl => ddl,
         };
-        self.engine
-            .run_query(self, |ctx| self.dispatch(statement, ctx))
-            .await
+        // Box 避免把 dispatch 的大 future 再嵌入收集器的 future，导致测试线程栈溢出。
+        let (result, warnings) = ferrolap_query::collect_statement_warnings(Box::pin(
+            self.engine
+                .run_query(self, |ctx| self.dispatch(statement, ctx)),
+        ))
+        .await;
+        if result.is_ok() && !warnings.is_empty() {
+            // M9-4B：查询期间产生的警告（如 information_schema 跳过不可达外部目录）
+            // 写入会话诊断区，供 SHOW WARNINGS 读取。
+            let mut last = self.state.last_warnings.lock().unwrap();
+            last.extend(
+                warnings
+                    .into_iter()
+                    .map(|message| variables::SessionWarning {
+                        level: "Warning".to_owned(),
+                        code: 1235,
+                        message,
+                    }),
+            );
+        }
+        result
     }
 
     async fn dispatch(&self, statement: ParsedStatement, ctx: QueryContext) -> Result<QueryOutput> {
@@ -1825,17 +1848,18 @@ impl EmbeddedSession<'_> {
                                 })?
                                 .value
                                 .clone();
-                            if engine
+                            let meta = engine
                                 .catalog
                                 .get_external_catalog(&catalog)
                                 .await?
-                                .is_none()
-                            {
-                                return Err(Error::new(
-                                    ErrorKind::DatabaseNotFound,
-                                    format!("external catalog '{catalog}' not found"),
-                                ));
-                            }
+                                .ok_or_else(|| {
+                                    Error::new(
+                                        ErrorKind::DatabaseNotFound,
+                                        format!("external catalog '{catalog}' not found"),
+                                    )
+                                })?;
+                            // M9-4B：只含 credential 的 REST 目录在访问时报同一错误。
+                            ferrolap_query::iceberg::check_rest_auth(&meta)?;
                             format!("{catalog}:::{namespace}")
                         }
                         _ => {
@@ -1873,19 +1897,50 @@ impl EmbeddedSession<'_> {
                     full,
                     external: false,
                     mut show_options,
-                } => {
-                    let db_name = show_tables_database(current.as_deref(), &mut show_options)?;
-                    list_show_tables(engine, &db_name, full).await
-                }
+                } => match show_tables_target(current.as_deref(), &mut show_options)? {
+                    ShowTablesTarget::Internal(db_name) => {
+                        list_show_tables(engine, &db_name, full).await
+                    }
+                    ShowTablesTarget::External { catalog, namespace } => {
+                        let mut tables = ferrolap_query::iceberg::list_external_tables(
+                            &engine.catalog,
+                            &catalog,
+                            &namespace,
+                        )
+                        .await?;
+                        tables.sort();
+                        let column = format!("Tables_in_{catalog}.{namespace}");
+                        if full {
+                            names_with_types(
+                                &column,
+                                tables
+                                    .into_iter()
+                                    .map(|name| (name, "BASE TABLE".to_owned()))
+                                    .collect(),
+                            )
+                        } else {
+                            names(&column, tables)
+                        }
+                    }
+                },
                 Statement::ExplainTable {
                     describe_alias: DescribeAlias::Desc | DescribeAlias::Describe,
                     hive_format: None,
                     has_table_keyword: false,
                     table_name,
-                } => engine
-                    .show_columns_target(current.as_deref(), &table_name)
-                    .await?
-                    .columns(false),
+                } => {
+                    if let Some(schema) = engine
+                        .external_show_schema(current.as_deref(), &table_name)
+                        .await?
+                    {
+                        show::external_columns(&schema, false)
+                    } else {
+                        engine
+                            .show_columns_target(current.as_deref(), &table_name)
+                            .await?
+                            .columns(false)
+                    }
+                }
                 Statement::ShowColumns {
                     extended: false,
                     full,
@@ -1900,15 +1955,33 @@ impl EmbeddedSession<'_> {
                         .ok_or_else(|| {
                             Error::unsupported("expected SHOW [FULL] COLUMNS FROM table")
                         })?;
-                    engine
-                        .show_columns_target(current.as_deref(), &table_name)
+                    if let Some(schema) = engine
+                        .external_show_schema(current.as_deref(), &table_name)
                         .await?
-                        .columns(full)
+                    {
+                        show::external_columns(&schema, full)
+                    } else {
+                        engine
+                            .show_columns_target(current.as_deref(), &table_name)
+                            .await?
+                            .columns(full)
+                    }
                 }
                 Statement::ShowCreate {
                     obj_type: ShowCreateObject::Table,
                     obj_name,
-                } => show::create_table(&engine.show_table(current.as_deref(), &obj_name).await?),
+                } => {
+                    if engine
+                        .external_show_schema(current.as_deref(), &obj_name)
+                        .await?
+                        .is_some()
+                    {
+                        return Err(Error::unsupported(
+                            "SHOW CREATE TABLE for an external table is unsupported",
+                        ));
+                    }
+                    show::create_table(&engine.show_table(current.as_deref(), &obj_name).await?)
+                }
                 Statement::ShowVariables { global, filter, .. } => {
                     variables::show(&self.state.variables.lock().unwrap(), global, filter)
                 }
@@ -1921,6 +1994,21 @@ impl EmbeddedSession<'_> {
                     variables::set(&mut vars, set, &mut warnings)
                 }
                 statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
+                    // S1-E6：仅在内部开关启用时尝试分布式路径；默认分支保持原样（并行 M9-3B 友好）。
+                    // 取消令牌必须用本语句的 ctx.cancel（与 kill_query / run_admitted 同一枚），
+                    // 不能另开 session 子 token，否则 KILL QUERY 取消不到分布式 fragment。
+                    if let Statement::Query(_) = &statement
+                        && engine.distributed_sql_runtime().is_some()
+                        && let Some(output) = distributed_sql::try_distributed_query(
+                            engine,
+                            &statement,
+                            current.as_deref(),
+                            ctx.cancel.clone(),
+                        )
+                        .await?
+                    {
+                        return Ok(output);
+                    }
                     let variables = self.state.variables.lock().unwrap().clone();
                     // Boxed so the dispatch future does not inline the whole planner.
                     let (schema, stream) = Box::pin(engine.executor.execute_sql_with_variables(
@@ -2160,6 +2248,50 @@ fn command_complete() -> QueryOutput {
         last_insert_id: None,
         warnings: 0,
     }
+}
+
+/// `SHOW TABLES` 的目标：内部库，或外部目录的命名空间（M9-4B）。
+enum ShowTablesTarget {
+    Internal(String),
+    External { catalog: String, namespace: String },
+}
+
+/// 解析 `SHOW TABLES [{FROM | IN} ...]`：`FROM <catalog>.<namespace>` 指向外部
+/// 命名空间；无 `FROM` 且会话经 `USE <catalog>.<namespace>` 选中外部命名空间时同理。
+fn show_tables_target(
+    current: Option<&str>,
+    options: &mut ShowStatementOptions,
+) -> Result<ShowTablesTarget> {
+    if let Some(show_in) = options.show_in.as_ref()
+        && show_in.parent_type.is_none()
+        && let Some(name) = show_in.parent_name.as_ref()
+        && let [catalog, namespace] = name.0.as_slice()
+    {
+        let part = |p: &sqlparser::ast::ObjectNamePart| -> Result<String> {
+            p.as_ident()
+                .map(|ident| ident.value.clone())
+                .ok_or_else(|| Error::invalid_argument("expected a single database name"))
+        };
+        let target = ShowTablesTarget::External {
+            catalog: part(catalog)?,
+            namespace: part(namespace)?,
+        };
+        options.show_in.take();
+        if !plain_show(options) {
+            return Err(Error::unsupported(
+                "statement is not implemented in the M2 session",
+            ));
+        }
+        return Ok(target);
+    }
+    let db_name = show_tables_database(current, options)?;
+    if let Some((catalog, namespace)) = db_name.split_once(":::") {
+        return Ok(ShowTablesTarget::External {
+            catalog: catalog.to_owned(),
+            namespace: namespace.to_owned(),
+        });
+    }
+    Ok(ShowTablesTarget::Internal(db_name))
 }
 
 fn show_tables_database(
@@ -2559,11 +2691,15 @@ mod m9_3b_time_travel_tests;
 #[cfg(test)]
 mod m9_4a_schema_evolution_tests;
 #[cfg(test)]
+mod m9_4b_tests;
+#[cfg(test)]
 mod m9_iceberg_tests;
 #[cfg(test)]
 mod mysql_function_tests;
 #[cfg(test)]
 mod s1b_pk_dml_tests;
+#[cfg(test)]
+mod s1e6_session_distributed_tests;
 #[cfg(test)]
 mod s1e_distributed_tests;
 #[cfg(test)]

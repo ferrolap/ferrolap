@@ -39,6 +39,8 @@ pub struct RowInsertUniqueCommitter {
     catalog: MetaCatalogStore<dyn MetaStore>,
     txns: MetaTxnManager<dyn MetaStore>,
     objects: Arc<dyn ObjectStore>,
+    /// 可选的行存 serving 缓存，仅复用已解码的不可变 PkIndex 文件。
+    cache: Option<Arc<crate::cache::RowServingCache>>,
 }
 
 impl RowInsertUniqueCommitter {
@@ -47,6 +49,28 @@ impl RowInsertUniqueCommitter {
         inner: Arc<dyn CheckedCommitter>,
         meta: Arc<dyn MetaStore>,
         objects: Arc<dyn ObjectStore>,
+    ) -> Self {
+        Self::with_optional_cache(inner, meta, objects, None)
+    }
+
+    /// 同 [`Self::new`]，唯一键复检时复用 `cache` 中已解码的 PkIndex 文件。
+    ///
+    /// 复检仍基于每次 CAS 尝试读到的最新表头所指向 Snapshot 引用的索引文件
+    /// 集合；缓存按不可变文件路径命中，不改变复检结果。
+    pub fn with_serving_cache(
+        inner: Arc<dyn CheckedCommitter>,
+        meta: Arc<dyn MetaStore>,
+        objects: Arc<dyn ObjectStore>,
+        cache: Arc<crate::cache::RowServingCache>,
+    ) -> Self {
+        Self::with_optional_cache(inner, meta, objects, Some(cache))
+    }
+
+    fn with_optional_cache(
+        inner: Arc<dyn CheckedCommitter>,
+        meta: Arc<dyn MetaStore>,
+        objects: Arc<dyn ObjectStore>,
+        cache: Option<Arc<crate::cache::RowServingCache>>,
     ) -> Self {
         Self {
             inner,
@@ -62,6 +86,7 @@ impl RowInsertUniqueCommitter {
                 Duration::ZERO,
             ),
             objects,
+            cache,
         }
     }
 
@@ -83,7 +108,13 @@ impl RowInsertUniqueCommitter {
         if !is_insert_family(txn.kind) {
             return Ok(None);
         }
-        InsertUniqueHooks::from_pending(Arc::clone(&self.objects), meta, pending).await
+        InsertUniqueHooks::from_pending_cached(
+            Arc::clone(&self.objects),
+            meta,
+            pending,
+            self.cache.clone(),
+        )
+        .await
     }
 }
 
