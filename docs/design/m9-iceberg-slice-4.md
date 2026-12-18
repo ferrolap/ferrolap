@@ -73,7 +73,7 @@ last_updated: 2026-12-18
 
 - **主责模块**：`crates/ferrolap-query/src/iceberg/{provider,meta,deletes}.rs`，必要时 `iceberg/mod.rs`；新增测试模块。
 - **范围**：
-  1. **按 id 对齐**：读取每个数据文件的 Parquet Arrow schema，优先按 `PARQUET:field_id` 把文件列映射到读取所用 schema 的列；文件列没有 field id 时退回按列名匹配（与当前行为一致）。
+  1. **按 id 对齐**：读取每个数据文件的 Parquet Arrow schema，优先按 `PARQUET:field_id` 把文件列映射到读取所用 schema 的列；文件列没有 field id 时退回按列名匹配。按名回退只在当前 schema 的每一列都能在文件中按名找到时生效（文件多出的列丢弃）；文件没有 field id 且有任一当前列按名匹配不上时，无法区分改名与新增列，返回明确 `Unsupported`，错误信息包含表名、数据文件路径与匹配不上的列名，不猜测补 `NULL`，不返回 `Internal`，不 panic。
   2. **读取所用 schema（架构裁定）**：当前快照查询与 `AS OF` 查询一律以**当前 schema**为输出 schema，按 field id 对齐；不切换到快照自身的 `schema_id`，保证同一张表无论是否带版本子句，输出列集合一致。
   3. **列改名**：输出列名取当前 schema 名称。
   4. **新增列**：文件中不存在的列按下列规则补值：该列有 `initial-default` 时使用默认值；否则补 `NULL`。`meta.rs` 需解析 `initial-default`。若文件缺失的列在当前 schema 中为 `required` 且无默认值，返回明确错误（元数据与文件不一致），不静默补 `NULL`。
@@ -105,6 +105,7 @@ last_updated: 2026-12-18
 - 列顺序变化：`SELECT *` 与显式列清单结果与按当前 schema 顺序一致。
 - 类型提升：`int` → `long`、`float` → `double`、decimal 精度提升结果正确，过滤谓词不 panic；不允许的类型变化返回明确 `Unsupported`。
 - 删除列：旧文件中的已删列不出现在结果中。
+- 数据文件没有 field id：列名全部匹配时结果正确；有当前列按名匹配不上时返回明确 `Unsupported`（含表名、文件路径与列名），不返回 `Internal`，不 panic。
 - 同一张表的多个数据文件分别处于不同演化阶段时，合并结果正确。
 - 含 equality delete 且 equality 键列被改名的表，删除结果正确。
 - `VERSION AS OF` / `FOR SYSTEM_TIME AS OF` 指向数据文件 schema 与当前不同的历史快照时，输出列为当前 schema，按 field id 对齐。
@@ -120,7 +121,7 @@ last_updated: 2026-12-18
 
 ### 3.1 模块边界与范围
 
-- **主责模块**：`crates/ferrolap-session/src/{lib,show}.rs`、`crates/ferrolap-sql/src/ddl.rs`（仅放宽 `SHOW` / `DESC` 的限定名段数，不改其他语句）、`crates/ferrolap-query/src/iceberg/{mod,rest}.rs`（列举入口）、`crates/ferrolap-query/src/information_schema.rs`。
+- **主责模块**：`crates/ferrolap-session/src/{lib,show}.rs`、`crates/ferrolap-sql/src/ddl.rs`（仅放宽 `SHOW` / `DESC` 的限定名段数，不改其他语句）、`crates/ferrolap-query/src/iceberg/{mod,rest}.rs`（列举入口）、`crates/ferrolap-query/src/information_schema.rs`、`crates/ferrolap-catalog/src/external.rs`（仅 `iceberg_rest` 的 `credential` 校验，见第 6 条）。
 - **范围**：
   1. `SHOW TABLES [{FROM | IN} <catalog>.<namespace>]`：在 `USE <catalog>.<namespace>` 之后的 `SHOW TABLES` 同样列出该外部命名空间下的表。
   2. `DESC` / `DESCRIBE` / `SHOW [FULL] COLUMNS {FROM | IN}` 接受三段名 `<catalog>.<namespace>.<table>`，或在 `USE <catalog>.<namespace>` 后接受一段 / 两段名；列信息来自当前 schema，类型显示与内部表 `SHOW COLUMNS` 的类型文本规则一致。
@@ -130,7 +131,7 @@ last_updated: 2026-12-18
      - 多级命名空间（REST 返回多段 namespace）在 `SHOW TABLES` 中不展开，返回明确 `Unsupported`；不静默漏列。
   4. `information_schema.tables` / `information_schema.columns` 追加外部表行：`TABLE_SCHEMA` 取 `<catalog>.<namespace>`，`TABLE_TYPE` 为 `BASE TABLE`。外部目录列举失败时该目录的行缺席并产生警告，不影响内部表结果（架构裁定：`information_schema` 查询不应因单个外部目录不可达而整体失败）。
   5. `SHOW CREATE TABLE` 指向外部表返回明确 `Unsupported`（外部表没有 Ferrolap 建表语句）。
-  6. **`credential` 不再静默匿名访问**：`CREATE EXTERNAL CATALOG` 对 `iceberg_rest` 只提供 `credential`、未提供 `token` 时返回明确 `Unsupported`（说明 OAuth2 客户端凭证流尚未支持）；同时提供 `token` 与 `credential` 时只使用 `token`，并对 `credential` 给出警告。已持久化的只含 `credential` 的目录在首次访问时返回同一错误，不做匿名请求。
+  6. **`credential` 不再静默匿名访问**：`CREATE EXTERNAL CATALOG` 对 `iceberg_rest` 只提供 `credential`、未提供 `token` 时返回明确 `Unsupported`（说明 OAuth2 客户端凭证流尚未支持）；同时提供 `token` 与 `credential` 时保持 `main` 现有行为，继续以 `InvalidArgument` 拒绝（`validate_token_credential`，`crates/ferrolap-catalog/src/external.rs`；与第二切片的裁定一致），本切片不放宽。已持久化的只含 `credential` 的目录在首次访问时返回同一错误，不做匿名请求。
 - **非目标**：
   - 不新增任何写操作。
   - 不缓存列举结果（每次实时列举；如需缓存另议）。
@@ -148,10 +149,11 @@ last_updated: 2026-12-18
 ### 3.4 验收标准（M9-4B）
 
 - 本地 filesystem、S3 filesystem、REST 三类外部目录上，`SHOW TABLES FROM <catalog>.<namespace>` 与 `USE` 后的 `SHOW TABLES` 列出全部表，且不列出非表目录。
-- `DESC <catalog>.<namespace>.<table>` 与 `SHOW COLUMNS` 输出列名、类型、可空性与 `SELECT *` 的结果 schema 一致；演化后的表显示当前 schema。
+- `DESC <catalog>.<namespace>.<table>` 与 `SHOW COLUMNS` 输出列名、类型、可空性与 `SELECT *` 的结果 schema 一致。M9-4A 合入前，本条只对未发生 schema 演化的表验收，M9-4B 可独立合入；M9-4A 合入后补充演化后的表显示当前 schema 的验收。
 - `information_schema.tables` / `columns` 含外部表行；外部目录不可达时内部表结果不受影响。
 - 不存在的外部目录 / 命名空间 / 表返回与现有错误类别一致的错误。
 - 列举路径不能越出 warehouse 沙箱。
+- 同时提供 `token` 与 `credential` 的 `iceberg_rest` 目录：建目录仍返回 `InvalidArgument`，行为与 `main` 一致。
 - 只提供 `credential` 的 `iceberg_rest` 目录：建目录返回 `Unsupported`；已持久化目录首次访问返回同一错误，且抓包 / mock 服务端确认未发出匿名请求。
 - 内部库的 `SHOW TABLES` / `DESC` 行为零回归；MySQL 线协议端到端回归覆盖上述语句。
 - 零新依赖。

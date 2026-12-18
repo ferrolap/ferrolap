@@ -46,7 +46,7 @@ last_updated: 2026-12-18
 
 ### 1.1 与 S1-E6 的触点
 
-S1-E6 评审分支相对 `bfc6684` 改动的文件：`crates/ferrolap-session/src/lib.rs`、`crates/ferrolap-session/src/distributed_sql.rs`（新增）、`crates/ferrolap-session/src/s1e6_session_distributed_tests.rs`（新增）、`crates/ferrolap-query/src/distributed/{compute,dispatcher,exchange,mod,ops}.rs`、`crates/ferrolap-query/tests/s1e6_session_rowsegment.rs`（新增）。
+S1-E6 评审分支相对 `bfc6684` 改动的文件：`crates/ferrolap-session/src/lib.rs`、`crates/ferrolap-session/src/distributed_sql.rs`（新增）、`crates/ferrolap-session/src/s1e6_session_distributed_tests.rs`（新增）、`crates/ferrolap-query/src/distributed/{compute,dispatcher,exchange,mod,ops}.rs`、`crates/ferrolap-server/tests/s1e6_session_rowsegment.rs`（新增）。
 
 本批三个切片均**不修改**上述文件：
 
@@ -181,12 +181,12 @@ S1-E6 评审分支相对 `bfc6684` 改动的文件：`crates/ferrolap-session/sr
 
 ---
 
-## 6. 待审批依赖表（均未批准，本批不使用）
+## 6. 后续依赖表（本批不使用）
 
 | 所属项 | 候选 crate | 建议 pin | 许可证 | 用途 | 当前状态 |
 | --- | --- | --- | --- | --- | --- |
-| S1-E3（继承 S1-C2） | `openraft`、`openraft-rt-tokio` | `=0.10.0`（workspace 已预留；`hyper` 版本待 Wei 决定） | MIT OR Apache-2.0 | Raft 共识内核 | **未批准**；随 S1-C2 评审，`hyper` 版本由 Wei 决定；workspace 已预留、未进 `Cargo.lock` |
-| S1-E3（继承 S1-C2） | `tonic`、`tonic-prost`、`prost` | `=0.14.11` / `=0.14.11` / `=0.14.6` | MIT / MIT / Apache-2.0 | gRPC 控制面 | 随 S1-C2 |
+| S1-E3（继承 S1-C2） | `openraft`、`openraft-rt-tokio` | `=0.10.2`（workspace 当前预留 `=0.10.0`） | MIT OR Apache-2.0 | Raft 共识内核 | 随 S1-C2，S1-C2 分支已采用 `=0.10.2`，尚未合入 `main`；S1-C2 合入待 Wei 决定 `hyper` 是否由 `=1.12.0` 升至 `=1.13.1` |
+| S1-E3（继承 S1-C2） | `tonic`、`tonic-prost`、`prost` | `=0.14.11` / `=0.14.11` / `=0.14.6` | MIT / MIT / Apache-2.0 | gRPC 控制面 | 随 S1-C2，S1-C2 分支已采用上述 pin，尚未合入 `main` |
 | S1-E4 | `arrow-flight` | `=59.3.3`（与 `arrow` 精确同版本） | Apache-2.0 | 跨节点数据面 | **未批准** |
 | `FILES()` 读 S3 | `aes-gcm` | `=0.11.1`（workspace 已预留，未进 `Cargo.lock`） | Apache-2.0 OR MIT | Secret 信封加密 | **未批准** |
 | Routine Load | `rdkafka` | `=0.39.0`（workspace 已预留，未进 `Cargo.lock`） | MIT | Kafka 客户端（可选 feature） | **未批准** |
