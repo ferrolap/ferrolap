@@ -76,8 +76,10 @@ pub fn validate_equality_delete_fields(
                 )));
             }
             // Nested Iceberg types never reach arrow_schema (rejected earlier),
-            // but guard on JSON type name for clarity.
-            if field.field_type.is_object() {
+            // but guard on the JSON type name for clarity. A decimal is also a
+            // JSON object ({"type": "decimal", ...}) yet maps to the scalar
+            // Decimal128, so it stays supported.
+            if is_nested_iceberg_type(&field.field_type) {
                 return Err(Error::unsupported(format!(
                     "Iceberg equality delete nested key '{}' is unsupported",
                     field.name
@@ -88,10 +90,20 @@ pub fn validate_equality_delete_fields(
     Ok(())
 }
 
+/// True for Iceberg nested types (list / map / struct) encoded as JSON objects.
+fn is_nested_iceberg_type(field_type: &serde_json::Value) -> bool {
+    field_type
+        .as_object()
+        .and_then(|map| map.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| matches!(name, "list" | "map" | "struct"))
+}
+
 fn is_supported_equality_type(dt: &DataType) -> bool {
     matches!(
         dt,
-        DataType::Boolean
+        DataType::Decimal128(_, _)
+            | DataType::Boolean
             | DataType::Int32
             | DataType::Int64
             | DataType::Float32

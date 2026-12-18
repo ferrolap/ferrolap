@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Int64Array, StringArray};
+use datafusion::arrow::array::{Decimal128Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
@@ -695,4 +695,172 @@ async fn m9_3a_rejects_non_parquet_delete_file() {
         .await
         .expect_err("non-parquet delete must be rejected");
     assert_eq!(err.kind(), &ErrorKind::Unsupported);
+}
+
+#[tokio::test]
+async fn m9_3a_positional_deletes_insert_into_internal_select() {
+    let fx = TableFixture::new("pos-insert");
+    let data_path = fx.path("data/part-0.parquet");
+    write_parquet(&data_path, &data_batch(&[1, 2, 3], &["a", "b", "c"]));
+    let data_uri = uri(&data_path);
+    let pos_path = fx.path("data/pos-del.parquet");
+    write_parquet(
+        &pos_path,
+        &position_delete_batch(&[(&data_uri, 1), (&data_uri, 2)]),
+    );
+
+    finish_table(
+        &fx,
+        &[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(1),
+            file: data_entry(&data_uri, 3, 1),
+        }],
+        &[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(2),
+            file: pos_entry(&uri(&pos_path), 2),
+        }],
+        1,
+        2,
+    );
+
+    let catalog = catalog_for(&fx.tmp, "ice").await;
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .unwrap();
+
+    let ctx = SessionContext::new();
+    ctx.register_table("ice_t", provider).unwrap();
+    let dest_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let dest = MemTable::try_new(Arc::clone(&dest_schema), vec![vec![]]).unwrap();
+    ctx.register_table("dest", Arc::new(dest)).unwrap();
+    ctx.sql("INSERT INTO dest SELECT id, name FROM ice_t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let batches = ctx
+        .sql("SELECT id, name FROM dest ORDER BY id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].num_columns(), 2);
+    let ids = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let names = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(ids.iter().map(|v| v.unwrap()).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(
+        names.iter().map(|v| v.unwrap()).collect::<Vec<_>>(),
+        vec!["a"]
+    );
+    let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total, 1);
+}
+
+fn decimal_metadata_json(location: &str, manifest_list: &str) -> String {
+    format!(
+        r#"{{
+          "format-version": 2,
+          "location": "{location}",
+          "current-schema-id": 0,
+          "schemas": [{{"schema-id": 0, "fields": [
+            {{"id": 1, "name": "id", "required": true, "type": "long"}},
+            {{"id": 2, "name": "amount", "required": false, "type": {{"type": "decimal", "precision": 10, "scale": 2}}}}
+          ]}}],
+          "default-spec-id": 0,
+          "partition-specs": [{{"spec-id": 0, "fields": []}}],
+          "current-snapshot-id": 10,
+          "snapshots": [{{"snapshot-id": 10, "manifest-list": "{manifest_list}", "schema-id": 0}}]
+        }}"#
+    )
+}
+
+fn decimal_batch(ids: &[i64], amounts: &[i128]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("amount", DataType::Decimal128(10, 2), true),
+    ]));
+    let amount = Decimal128Array::from(amounts.to_vec())
+        .with_precision_and_scale(10, 2)
+        .unwrap();
+    RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int64Array::from(ids.to_vec())), Arc::new(amount)],
+    )
+    .unwrap()
+}
+
+fn decimal_equality_delete_batch(amounts: &[i128]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "amount",
+        DataType::Decimal128(10, 2),
+        true,
+    )]));
+    let amount = Decimal128Array::from(amounts.to_vec())
+        .with_precision_and_scale(10, 2)
+        .unwrap();
+    RecordBatch::try_new(schema, vec![Arc::new(amount)]).unwrap()
+}
+
+#[tokio::test]
+async fn m9_3a_decimal_equality_delete_filters_rows() {
+    let fx = TableFixture::new("eq-decimal");
+    // amount values: 10.00, 20.50, -3.25, 20.50
+    let data_path = fx.path("data/part-0.parquet");
+    write_parquet(
+        &data_path,
+        &decimal_batch(&[1, 2, 3, 4], &[1000, 2050, -325, 2050]),
+    );
+    let eq_path = fx.path("data/eq-del.parquet");
+    write_parquet(&eq_path, &decimal_equality_delete_batch(&[2050, -325]));
+
+    finish_table(
+        &fx,
+        &[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(1),
+            file: data_entry(&uri(&data_path), 4, 1),
+        }],
+        &[ManifestEntryWrite {
+            status: 1,
+            sequence_number: Some(2),
+            file: eq_entry(&uri(&eq_path), 2, vec![2]),
+        }],
+        1,
+        2,
+    );
+    // Replace metadata with the decimal schema.
+    fs::write(
+        fx.path("metadata/v1.metadata.json"),
+        decimal_metadata_json(&uri(&fx.root), &uri(&fx.path("metadata/snap-list.avro"))),
+    )
+    .unwrap();
+
+    let catalog = catalog_for(&fx.tmp, "ice").await;
+    let provider = super::load_external_table(catalog.as_ref(), "ice", "ns", "t")
+        .await
+        .expect("decimal equality delete must be supported");
+    assert_eq!(
+        ids_of(Arc::clone(&provider), "SELECT id FROM t ORDER BY id").await,
+        vec![1]
+    );
+    // Projection that omits the decimal equality column still merges.
+    assert_eq!(
+        ids_of(provider, "SELECT id FROM t WHERE id > 0 ORDER BY id").await,
+        vec![1]
+    );
 }
