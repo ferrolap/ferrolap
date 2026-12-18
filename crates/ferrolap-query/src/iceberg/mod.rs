@@ -26,6 +26,8 @@ mod m9_2c_tests;
 #[cfg(test)]
 mod m9_3a_tests;
 #[cfg(test)]
+mod m9_5a_tests;
+#[cfg(test)]
 mod s3_e2e_tests;
 #[cfg(test)]
 mod sandbox_tests;
