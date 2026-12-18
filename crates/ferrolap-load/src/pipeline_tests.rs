@@ -387,10 +387,10 @@ async fn headers_timeout_pk_and_byte_limit() {
         futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"1\n"))]),
     )
     .await;
-    assert_eq!(pk_response.status, LoadStatus::Fail);
-    assert_eq!(pk_response.txn_id, 0);
+    // 阶段 1：主键行表不再在准入阶段被拒绝，事务已经开始。
+    assert_ne!(pk_response.txn_id, 0, "{}", pk_response.message);
     assert!(
-        pk_response.message.contains("phase 0"),
+        !pk_response.message.contains("phase 0"),
         "{}",
         pk_response.message
     );

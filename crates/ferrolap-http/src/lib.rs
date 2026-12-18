@@ -627,3 +627,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod s1l1_mem_tests;
