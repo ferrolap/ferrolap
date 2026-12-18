@@ -460,7 +460,7 @@ fn malformed(line: u64, reason: &'static str, raw: Vec<u8>) -> CsvRow {
     }
 }
 
-fn keys_collide<'b>(keys: impl Iterator<Item = &'b str>) -> bool {
+pub(crate) fn keys_collide<'b>(keys: impl Iterator<Item = &'b str>) -> bool {
     let mut seen = HashSet::new();
     for key in keys {
         if !seen.insert(column_name_key(key)) {
@@ -470,7 +470,7 @@ fn keys_collide<'b>(keys: impl Iterator<Item = &'b str>) -> bool {
     false
 }
 
-fn value_to_field(raw: &[u8]) -> Result<CsvField, ()> {
+pub(crate) fn value_to_field(raw: &[u8]) -> Result<CsvField, ()> {
     let text = std::str::from_utf8(raw).map_err(|_| ())?;
     match text.as_bytes().first().copied() {
         Some(b'"') => {
@@ -492,7 +492,9 @@ fn value_to_field(raw: &[u8]) -> Result<CsvField, ()> {
     }
 }
 
-fn object_pairs(bytes: &[u8]) -> Result<Vec<(String, std::ops::Range<usize>)>, &'static str> {
+pub(crate) fn object_pairs(
+    bytes: &[u8],
+) -> Result<Vec<(String, std::ops::Range<usize>)>, &'static str> {
     let mut index = skip_ws(bytes, 0)?;
     if bytes.get(index) != Some(&b'{') {
         return Err("not an object");
@@ -545,7 +547,7 @@ fn object_pairs(bytes: &[u8]) -> Result<Vec<(String, std::ops::Range<usize>)>, &
 /// Containers sit on a heap stack. The walk itself does not recurse, so a
 /// 10,000-level value under the record cap does not overflow the call stack
 /// and is not rejected by serde_json's 128-level `Value` limit.
-fn end_of_value(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
+pub(crate) fn end_of_value(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
     let mut index = start;
     let mut stack: Vec<Container> = Vec::new();
     let mut expect = Expect::Value;
