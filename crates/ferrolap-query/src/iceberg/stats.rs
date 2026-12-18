@@ -1,4 +1,4 @@
-//! Iceberg v2 single-value binary decoding and partition / stats pruning (M9-2B).
+//! Iceberg v2 single-value binary decoding and partition / stats pruning (M9-2B / M9-3C).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -339,13 +339,434 @@ fn classify_conjunct(expr: &Expr) -> FilterConjunct {
     }
 }
 
-fn identity_partition_field<'a>(
+/// Parsed Iceberg partition transform (M9-3C).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedTransform {
+    Identity,
+    Bucket(u32),
+    Truncate(u32),
+    Year,
+    Month,
+    Day,
+    Hour,
+    /// Unknown / unparseable — never prune.
+    Unsupported,
+}
+
+fn parse_transform(raw: &str) -> ParsedTransform {
+    match raw {
+        "identity" => ParsedTransform::Identity,
+        "year" => ParsedTransform::Year,
+        "month" => ParsedTransform::Month,
+        "day" => ParsedTransform::Day,
+        "hour" => ParsedTransform::Hour,
+        other => {
+            if let Some(inner) = other.strip_prefix("bucket[") {
+                if let Some(n) = inner.strip_suffix(']') {
+                    return match n.parse::<u32>() {
+                        Ok(v) if v > 0 => ParsedTransform::Bucket(v),
+                        _ => ParsedTransform::Unsupported,
+                    };
+                }
+            }
+            if let Some(inner) = other.strip_prefix("truncate[") {
+                if let Some(n) = inner.strip_suffix(']') {
+                    return match n.parse::<u32>() {
+                        Ok(v) if v > 0 => ParsedTransform::Truncate(v),
+                        _ => ParsedTransform::Unsupported,
+                    };
+                }
+            }
+            ParsedTransform::Unsupported
+        }
+    }
+}
+
+/// Find the partition field whose source column matches the filter column.
+fn partition_field_for_column<'a>(
     spec: &'a IcebergPartitionSpec,
     column: &str,
+    field_names: &BTreeMap<i32, String>,
 ) -> Option<&'a super::meta::IcebergPartitionField> {
+    if let Some(field) = spec
+        .fields
+        .iter()
+        .find(|f| field_names.get(&f.source_id).map(String::as_str) == Some(column))
+    {
+        return Some(field);
+    }
+    // Legacy identity fixtures name the partition field after the source column.
     spec.fields
         .iter()
-        .find(|f| f.transform == "identity" && (f.name == column))
+        .find(|f| f.transform == "identity" && f.name == column)
+}
+
+const MICROS_PER_DAY: i64 = 86_400 * 1_000_000;
+const MICROS_PER_HOUR: i64 = 3_600 * 1_000_000;
+
+/// MurmurHash3 x86_32, seed 0 (Iceberg Appendix B).
+fn murmur3_x86_32(data: &[u8]) -> i32 {
+    const C1: u32 = 0xcc9e2d51;
+    const C2: u32 = 0x1b873593;
+    let mut h1: u32 = 0;
+    let len = data.len();
+    let nblocks = len / 4;
+    for i in 0..nblocks {
+        let mut k1 = u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+        k1 = k1.wrapping_mul(C1);
+        k1 = k1.rotate_left(15);
+        k1 = k1.wrapping_mul(C2);
+        h1 ^= k1;
+        h1 = h1.rotate_left(13);
+        h1 = h1.wrapping_mul(5).wrapping_add(0xe6546b64);
+    }
+    let tail = &data[nblocks * 4..];
+    let mut k1: u32 = 0;
+    if tail.len() >= 3 {
+        k1 ^= (tail[2] as u32) << 16;
+    }
+    if tail.len() >= 2 {
+        k1 ^= (tail[1] as u32) << 8;
+    }
+    if !tail.is_empty() {
+        k1 ^= tail[0] as u32;
+        k1 = k1.wrapping_mul(C1);
+        k1 = k1.rotate_left(15);
+        k1 = k1.wrapping_mul(C2);
+        h1 ^= k1;
+    }
+    h1 ^= len as u32;
+    h1 ^= h1 >> 16;
+    h1 = h1.wrapping_mul(0x85ebca6b);
+    h1 ^= h1 >> 13;
+    h1 = h1.wrapping_mul(0xc2b2ae35);
+    h1 ^= h1 >> 16;
+    h1 as i32
+}
+
+fn hash_bytes(data: &[u8]) -> i32 {
+    murmur3_x86_32(data)
+}
+fn hash_long(v: i64) -> i32 {
+    hash_bytes(&v.to_le_bytes())
+}
+fn bucket_n(hash: i32, n: u32) -> i32 {
+    ((hash as u32) & 0x7fff_ffff) as i32 % (n as i32)
+}
+
+fn truncate_i64(v: i64, width: u32) -> i64 {
+    let w = i64::from(width);
+    v - (((v % w) + w) % w)
+}
+
+fn truncate_string(v: &str, width: u32) -> String {
+    let w = width as usize;
+    if v.chars().count() <= w {
+        v.to_owned()
+    } else {
+        v.chars().take(w).collect()
+    }
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m as u32, d as u32)
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 {
+        (m - 3) as u64
+    } else {
+        (m + 9) as u64
+    };
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    i64::from(era) * 146_097 + doe as i64 - 719_468
+}
+
+fn years_from_epoch_days(days: i64) -> i32 {
+    let (y, _, _) = civil_from_days(days);
+    y - 1970
+}
+fn months_from_epoch_days(days: i64) -> i32 {
+    let (y, m, _) = civil_from_days(days);
+    (y - 1970) * 12 + (m as i32 - 1)
+}
+
+fn source_type_name(ty: &Value) -> Option<&str> {
+    match ty {
+        Value::String(s) => Some(s.as_str()),
+        Value::Object(map) => map.get("type").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PartKey {
+    Int(i32),
+    Long(i64),
+    Str(String),
+}
+
+impl PartKey {
+    fn as_scalar(&self) -> ScalarValue {
+        match self {
+            Self::Int(v) => ScalarValue::Int32(Some(*v)),
+            Self::Long(v) => ScalarValue::Int64(Some(*v)),
+            Self::Str(s) => ScalarValue::Utf8(Some(s.clone())),
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Self::Int(v) => v.to_string(),
+            Self::Long(v) => v.to_string(),
+            Self::Str(s) => s.clone(),
+        }
+    }
+}
+
+fn parse_part_key(raw: &str, transform: &ParsedTransform) -> Option<PartKey> {
+    if raw.is_empty() || raw == "null" {
+        return None;
+    }
+    match transform {
+        ParsedTransform::Identity => {
+            if let Ok(v) = raw.parse::<i64>() {
+                Some(PartKey::Long(v))
+            } else {
+                Some(PartKey::Str(raw.to_owned()))
+            }
+        }
+        ParsedTransform::Bucket(_)
+        | ParsedTransform::Year
+        | ParsedTransform::Month
+        | ParsedTransform::Day
+        | ParsedTransform::Hour => raw.parse::<i32>().ok().map(PartKey::Int),
+        ParsedTransform::Truncate(_) => {
+            if let Ok(v) = raw.parse::<i64>() {
+                Some(PartKey::Long(v))
+            } else {
+                Some(PartKey::Str(raw.to_owned()))
+            }
+        }
+        ParsedTransform::Unsupported => None,
+    }
+}
+
+fn transform_result_type(transform: &ParsedTransform, source_ty: &Value) -> Value {
+    match transform {
+        ParsedTransform::Identity | ParsedTransform::Truncate(_) => source_ty.clone(),
+        ParsedTransform::Bucket(_)
+        | ParsedTransform::Year
+        | ParsedTransform::Month
+        | ParsedTransform::Hour => Value::String("int".into()),
+        ParsedTransform::Day => Value::String("int".into()),
+        ParsedTransform::Unsupported => source_ty.clone(),
+    }
+}
+
+fn transform_literal(
+    transform: &ParsedTransform,
+    literal: &ScalarValue,
+    source_ty: Option<&Value>,
+) -> Option<PartKey> {
+    match transform {
+        ParsedTransform::Identity => BoundLiteral::Scalar(literal.clone())
+            .as_display_string()
+            .map(|s| {
+                if let Ok(v) = s.parse::<i64>() {
+                    PartKey::Long(v)
+                } else {
+                    PartKey::Str(s)
+                }
+            }),
+        ParsedTransform::Bucket(n) => {
+            let hash = hash_scalar(literal, source_ty)?;
+            Some(PartKey::Int(bucket_n(hash, *n)))
+        }
+        ParsedTransform::Truncate(w) => truncate_literal(literal, *w, source_ty),
+        ParsedTransform::Year => temporal_component(literal, TemporalComp::Year).map(PartKey::Int),
+        ParsedTransform::Month => {
+            temporal_component(literal, TemporalComp::Month).map(PartKey::Int)
+        }
+        ParsedTransform::Day => temporal_component(literal, TemporalComp::Day).map(PartKey::Int),
+        ParsedTransform::Hour => temporal_component(literal, TemporalComp::Hour).map(PartKey::Int),
+        ParsedTransform::Unsupported => None,
+    }
+}
+
+fn hash_scalar(literal: &ScalarValue, _source_ty: Option<&Value>) -> Option<i32> {
+    match literal {
+        ScalarValue::Int32(Some(v)) => Some(hash_long(i64::from(*v))),
+        ScalarValue::Int64(Some(v)) => Some(hash_long(*v)),
+        ScalarValue::Date32(Some(v)) => Some(hash_long(i64::from(*v))),
+        ScalarValue::TimestampMicrosecond(Some(v), _) => Some(hash_long(*v)),
+        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
+            Some(hash_bytes(s.as_bytes()))
+        }
+        ScalarValue::Binary(Some(b)) => Some(hash_bytes(b)),
+        _ => None,
+    }
+}
+
+fn truncate_literal(
+    literal: &ScalarValue,
+    width: u32,
+    source_ty: Option<&Value>,
+) -> Option<PartKey> {
+    let type_name = source_ty.and_then(source_type_name);
+    match literal {
+        ScalarValue::Int32(Some(v)) => match type_name {
+            Some("string") | Some("binary") => None,
+            _ => Some(PartKey::Long(truncate_i64(i64::from(*v), width))),
+        },
+        ScalarValue::Int64(Some(v)) => match type_name {
+            Some("string") | Some("binary") => None,
+            _ => Some(PartKey::Long(truncate_i64(*v, width))),
+        },
+        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => match type_name {
+            Some("int") | Some("long") | Some("decimal") => None,
+            _ => Some(PartKey::Str(truncate_string(s, width))),
+        },
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TemporalComp {
+    Year,
+    Month,
+    Day,
+    Hour,
+}
+
+fn temporal_component(literal: &ScalarValue, comp: TemporalComp) -> Option<i32> {
+    match literal {
+        ScalarValue::Date32(Some(d)) => {
+            let days = i64::from(*d);
+            match comp {
+                TemporalComp::Hour => None,
+                TemporalComp::Year => Some(years_from_epoch_days(days)),
+                TemporalComp::Month => Some(months_from_epoch_days(days)),
+                TemporalComp::Day => Some(*d),
+            }
+        }
+        ScalarValue::TimestampMicrosecond(Some(us), _) => match comp {
+            TemporalComp::Year => Some(years_from_epoch_days(us.div_euclid(MICROS_PER_DAY))),
+            TemporalComp::Month => Some(months_from_epoch_days(us.div_euclid(MICROS_PER_DAY))),
+            TemporalComp::Day => Some(us.div_euclid(MICROS_PER_DAY) as i32),
+            TemporalComp::Hour => Some(us.div_euclid(MICROS_PER_HOUR) as i32),
+        },
+        _ => None,
+    }
+}
+
+fn temporal_source_range(
+    transform: &ParsedTransform,
+    part: i32,
+    timestamp: bool,
+) -> Option<(i64, i64)> {
+    match transform {
+        ParsedTransform::Year => {
+            let y = 1970 + part;
+            let lo_days = days_from_civil(y, 1, 1);
+            let hi_days = days_from_civil(y + 1, 1, 1);
+            if timestamp {
+                Some((lo_days * MICROS_PER_DAY, hi_days * MICROS_PER_DAY))
+            } else {
+                Some((lo_days, hi_days))
+            }
+        }
+        ParsedTransform::Month => {
+            let y = 1970 + part.div_euclid(12);
+            let m = (part.rem_euclid(12) as u32) + 1;
+            let lo_days = days_from_civil(y, m, 1);
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            let hi_days = days_from_civil(ny, nm, 1);
+            if timestamp {
+                Some((lo_days * MICROS_PER_DAY, hi_days * MICROS_PER_DAY))
+            } else {
+                Some((lo_days, hi_days))
+            }
+        }
+        ParsedTransform::Day => {
+            let lo = i64::from(part);
+            let hi = lo + 1;
+            if timestamp {
+                Some((lo * MICROS_PER_DAY, hi * MICROS_PER_DAY))
+            } else {
+                Some((lo, hi))
+            }
+        }
+        ParsedTransform::Hour => {
+            if !timestamp {
+                return None;
+            }
+            let lo = i64::from(part) * MICROS_PER_HOUR;
+            Some((lo, lo + MICROS_PER_HOUR))
+        }
+        _ => None,
+    }
+}
+
+fn source_is_timestamp(ty: Option<&Value>) -> bool {
+    matches!(
+        ty.and_then(source_type_name),
+        Some("timestamp") | Some("timestamptz")
+    )
+}
+
+fn literal_as_source_i64(literal: &ScalarValue, timestamp: bool) -> Option<i64> {
+    match literal {
+        ScalarValue::Date32(Some(d)) if !timestamp => Some(i64::from(*d)),
+        ScalarValue::Date32(Some(d)) if timestamp => Some(i64::from(*d) * MICROS_PER_DAY),
+        ScalarValue::TimestampMicrosecond(Some(us), _) if timestamp => Some(*us),
+        ScalarValue::TimestampMicrosecond(Some(us), _) if !timestamp => {
+            Some(us.div_euclid(MICROS_PER_DAY))
+        }
+        _ => None,
+    }
+}
+
+fn half_open_contradicts(op: Operator, lit: i64, lo: i64, hi: i64) -> bool {
+    if lo >= hi {
+        return false;
+    }
+    let max = hi - 1;
+    match op {
+        Operator::Eq => lit < lo || lit >= hi,
+        Operator::NotEq => false,
+        Operator::Lt => lo >= lit,
+        Operator::LtEq => lo > lit,
+        Operator::Gt => max <= lit,
+        Operator::GtEq => max < lit,
+        _ => false,
+    }
+}
+
+fn part_keys_equal(a: &PartKey, b: &PartKey) -> bool {
+    match (a, b) {
+        (PartKey::Int(x), PartKey::Int(y)) => x == y,
+        (PartKey::Long(x), PartKey::Long(y)) => x == y,
+        (PartKey::Str(x), PartKey::Str(y)) => x == y,
+        (PartKey::Int(x), PartKey::Long(y)) | (PartKey::Long(y), PartKey::Int(x)) => {
+            i64::from(*x) == *y
+        }
+        _ => a.display() == b.display(),
+    }
 }
 
 /// True when the conjunct cannot possibly match this partition summary.
@@ -354,19 +775,22 @@ fn manifest_summary_contradicts(
     spec: &IcebergPartitionSpec,
     summaries: &[super::types::PartitionFieldSummary],
     field_types: &BTreeMap<i32, Value>,
-    _field_names: &BTreeMap<i32, String>,
+    field_names: &BTreeMap<i32, String>,
 ) -> bool {
-    let (column, _) = match conjunct {
+    let column = match conjunct {
         FilterConjunct::Compare { column, .. }
         | FilterConjunct::InList { column, .. }
         | FilterConjunct::IsNull { column, .. }
-        | FilterConjunct::Between { column, .. } => (column.as_str(), ()),
+        | FilterConjunct::Between { column, .. } => column.as_str(),
         FilterConjunct::Unknown => return false,
     };
-    let Some(field) = identity_partition_field(spec, column) else {
-        return false; // non-identity or unknown column: keep
+    let Some(field) = partition_field_for_column(spec, column, field_names) else {
+        return false;
     };
-    // PartitionFieldSummary order matches partition-spec fields order.
+    let transform = parse_transform(&field.transform);
+    if matches!(transform, ParsedTransform::Unsupported) {
+        return false;
+    }
     let idx = spec
         .fields
         .iter()
@@ -378,10 +802,13 @@ fn manifest_summary_contradicts(
         return false;
     };
     let source_type = field_types.get(&field.source_id);
+    let result_ty = source_type
+        .map(|ty| transform_result_type(&transform, ty))
+        .unwrap_or_else(|| Value::String("int".into()));
+
     match conjunct {
         FilterConjunct::IsNull { is_null: true, .. } => !summary.contains_null,
         FilterConjunct::IsNull { is_null: false, .. } => {
-            // Only prune when clearly all-null: no bounds and contains_null.
             summary.lower_bound.is_none()
                 && summary.upper_bound.is_none()
                 && summary.contains_null
@@ -391,24 +818,88 @@ fn manifest_summary_contradicts(
             if summary.contains_nan == Some(true) {
                 return false;
             }
-            let Some(ty) = source_type else {
-                return false;
-            };
-            let lower = summary
-                .lower_bound
-                .as_deref()
-                .and_then(|b| decode_bound(b, ty));
-            let upper = summary
-                .upper_bound
-                .as_deref()
-                .and_then(|b| decode_bound(b, ty));
-            range_contradicts(
-                *op,
-                literal,
-                lower.as_ref(),
-                upper.as_ref(),
-                summary.contains_null,
-            )
+            match &transform {
+                ParsedTransform::Identity => {
+                    let lower = summary
+                        .lower_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    let upper = summary
+                        .upper_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    range_contradicts(
+                        *op,
+                        literal,
+                        lower.as_ref(),
+                        upper.as_ref(),
+                        summary.contains_null,
+                    )
+                }
+                ParsedTransform::Bucket(_) => {
+                    // Range predicates on bucket always keep.
+                    if !matches!(*op, Operator::Eq | Operator::NotEq) {
+                        return false;
+                    }
+                    if matches!(*op, Operator::NotEq) {
+                        return false;
+                    }
+                    let Some(key) = transform_literal(&transform, literal, source_type) else {
+                        return false;
+                    };
+                    let lower = summary
+                        .lower_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    let upper = summary
+                        .upper_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    range_contradicts(
+                        Operator::Eq,
+                        &key.as_scalar(),
+                        lower.as_ref(),
+                        upper.as_ref(),
+                        false,
+                    )
+                }
+                ParsedTransform::Truncate(_) => {
+                    // Only = / IN for truncate (IN handled below). Ranges keep.
+                    if !matches!(*op, Operator::Eq) {
+                        return false;
+                    }
+                    let Some(key) = transform_literal(&transform, literal, source_type) else {
+                        return false;
+                    };
+                    let lower = summary
+                        .lower_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    let upper = summary
+                        .upper_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    range_contradicts(
+                        Operator::Eq,
+                        &key.as_scalar(),
+                        lower.as_ref(),
+                        upper.as_ref(),
+                        false,
+                    )
+                }
+                ParsedTransform::Year
+                | ParsedTransform::Month
+                | ParsedTransform::Day
+                | ParsedTransform::Hour => temporal_summary_contradicts(
+                    &transform,
+                    *op,
+                    literal,
+                    summary,
+                    source_type,
+                    &result_ty,
+                ),
+                ParsedTransform::Unsupported => false,
+            }
         }
         FilterConjunct::Between {
             low, high, negated, ..
@@ -416,31 +907,53 @@ fn manifest_summary_contradicts(
             if *negated || summary.contains_nan == Some(true) {
                 return false;
             }
-            let Some(ty) = source_type else {
-                return false;
-            };
-            let lower = summary
-                .lower_bound
-                .as_deref()
-                .and_then(|b| decode_bound(b, ty));
-            let upper = summary
-                .upper_bound
-                .as_deref()
-                .and_then(|b| decode_bound(b, ty));
-            // BETWEEN low AND high <=> col >= low AND col <= high
-            range_contradicts(
-                Operator::GtEq,
-                low,
-                lower.as_ref(),
-                upper.as_ref(),
-                summary.contains_null,
-            ) || range_contradicts(
-                Operator::LtEq,
-                high,
-                lower.as_ref(),
-                upper.as_ref(),
-                summary.contains_null,
-            )
+            match &transform {
+                ParsedTransform::Identity => {
+                    let lower = summary
+                        .lower_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    let upper = summary
+                        .upper_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    range_contradicts(
+                        Operator::GtEq,
+                        low,
+                        lower.as_ref(),
+                        upper.as_ref(),
+                        summary.contains_null,
+                    ) || range_contradicts(
+                        Operator::LtEq,
+                        high,
+                        lower.as_ref(),
+                        upper.as_ref(),
+                        summary.contains_null,
+                    )
+                }
+                ParsedTransform::Year
+                | ParsedTransform::Month
+                | ParsedTransform::Day
+                | ParsedTransform::Hour => {
+                    temporal_summary_contradicts(
+                        &transform,
+                        Operator::GtEq,
+                        low,
+                        summary,
+                        source_type,
+                        &result_ty,
+                    ) || temporal_summary_contradicts(
+                        &transform,
+                        Operator::LtEq,
+                        high,
+                        summary,
+                        source_type,
+                        &result_ty,
+                    )
+                }
+                // bucket / truncate: range-like Between keeps
+                _ => false,
+            }
         }
         FilterConjunct::InList {
             literals, negated, ..
@@ -448,23 +961,304 @@ fn manifest_summary_contradicts(
             if *negated || summary.contains_nan == Some(true) || literals.is_empty() {
                 return false;
             }
-            let Some(ty) = source_type else {
-                return false;
-            };
-            let lower = summary
-                .lower_bound
-                .as_deref()
-                .and_then(|b| decode_bound(b, ty));
-            let upper = summary
-                .upper_bound
-                .as_deref()
-                .and_then(|b| decode_bound(b, ty));
-            // Prune only when every literal is outside [lower, upper].
-            literals.iter().all(|lit| {
-                range_contradicts(Operator::Eq, lit, lower.as_ref(), upper.as_ref(), false)
-            })
+            match &transform {
+                ParsedTransform::Identity => {
+                    let lower = summary
+                        .lower_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    let upper = summary
+                        .upper_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    literals.iter().all(|lit| {
+                        range_contradicts(Operator::Eq, lit, lower.as_ref(), upper.as_ref(), false)
+                    })
+                }
+                ParsedTransform::Bucket(_) | ParsedTransform::Truncate(_) => {
+                    let lower = summary
+                        .lower_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    let upper = summary
+                        .upper_bound
+                        .as_deref()
+                        .and_then(|b| decode_bound(b, &result_ty));
+                    literals.iter().all(|lit| {
+                        let Some(key) = transform_literal(&transform, lit, source_type) else {
+                            return false; // undecodable lit → do not claim all outside
+                        };
+                        range_contradicts(
+                            Operator::Eq,
+                            &key.as_scalar(),
+                            lower.as_ref(),
+                            upper.as_ref(),
+                            false,
+                        )
+                    })
+                }
+                ParsedTransform::Year
+                | ParsedTransform::Month
+                | ParsedTransform::Day
+                | ParsedTransform::Hour => literals.iter().all(|lit| {
+                    temporal_summary_contradicts(
+                        &transform,
+                        Operator::Eq,
+                        lit,
+                        summary,
+                        source_type,
+                        &result_ty,
+                    )
+                }),
+                ParsedTransform::Unsupported => false,
+            }
         }
         FilterConjunct::Unknown => false,
+    }
+}
+
+fn temporal_summary_contradicts(
+    transform: &ParsedTransform,
+    op: Operator,
+    literal: &ScalarValue,
+    summary: &super::types::PartitionFieldSummary,
+    source_type: Option<&Value>,
+    result_ty: &Value,
+) -> bool {
+    let timestamp = source_is_timestamp(source_type);
+    let Some(lit_src) = literal_as_source_i64(literal, timestamp) else {
+        return false;
+    };
+    let lower = summary
+        .lower_bound
+        .as_deref()
+        .and_then(|b| decode_bound(b, result_ty))
+        .and_then(|s| match s {
+            ScalarValue::Int32(Some(v)) => Some(v),
+            ScalarValue::Int64(Some(v)) => i32::try_from(v).ok(),
+            ScalarValue::Date32(Some(v)) => Some(v),
+            _ => None,
+        });
+    let upper = summary
+        .upper_bound
+        .as_deref()
+        .and_then(|b| decode_bound(b, result_ty))
+        .and_then(|s| match s {
+            ScalarValue::Int32(Some(v)) => Some(v),
+            ScalarValue::Int64(Some(v)) => i32::try_from(v).ok(),
+            ScalarValue::Date32(Some(v)) => Some(v),
+            _ => None,
+        });
+    // Expand [lower_part, upper_part] to source-space union of covers.
+    let (Some(lp), Some(up)) = (lower, upper) else {
+        return false;
+    };
+    if lp > up {
+        return false;
+    }
+    let Some((src_lo, _)) = temporal_source_range(transform, lp, timestamp) else {
+        return false;
+    };
+    let Some((_, src_hi)) = temporal_source_range(transform, up, timestamp) else {
+        return false;
+    };
+    half_open_contradicts(op, lit_src, src_lo, src_hi)
+}
+
+fn partition_value_contradicts(
+    conjunct: &FilterConjunct,
+    partition: &BTreeMap<String, String>,
+    spec: Option<&IcebergPartitionSpec>,
+    field_types: &BTreeMap<i32, Value>,
+    field_names: &BTreeMap<i32, String>,
+) -> bool {
+    let Some(spec) = spec else {
+        return false;
+    };
+    let column = match conjunct {
+        FilterConjunct::Compare { column, .. }
+        | FilterConjunct::InList { column, .. }
+        | FilterConjunct::IsNull { column, .. }
+        | FilterConjunct::Between { column, .. } => column.as_str(),
+        FilterConjunct::Unknown => return false,
+    };
+    let Some(field) = partition_field_for_column(spec, column, field_names) else {
+        return false;
+    };
+    let transform = parse_transform(&field.transform);
+    if matches!(transform, ParsedTransform::Unsupported) {
+        return false;
+    }
+    let Some(raw) = partition.get(&field.name) else {
+        return false;
+    };
+    let source_type = field_types.get(&field.source_id);
+
+    match conjunct {
+        FilterConjunct::IsNull { is_null: true, .. } => !raw.is_empty() && raw != "null",
+        FilterConjunct::IsNull { is_null: false, .. } => raw.is_empty() || raw == "null",
+        FilterConjunct::Compare { op, literal, .. } => match &transform {
+            ParsedTransform::Identity => identity_partition_compare(raw, *op, literal),
+            ParsedTransform::Bucket(_) => {
+                if !matches!(*op, Operator::Eq) {
+                    return false; // ranges / != keep
+                }
+                let Some(part) = parse_part_key(raw, &transform) else {
+                    return false;
+                };
+                let Some(key) = transform_literal(&transform, literal, source_type) else {
+                    return false;
+                };
+                !part_keys_equal(&part, &key)
+            }
+            ParsedTransform::Truncate(_) => {
+                if !matches!(*op, Operator::Eq) {
+                    return false;
+                }
+                let Some(part) = parse_part_key(raw, &transform) else {
+                    return false;
+                };
+                let Some(key) = transform_literal(&transform, literal, source_type) else {
+                    return false;
+                };
+                !part_keys_equal(&part, &key)
+            }
+            ParsedTransform::Year
+            | ParsedTransform::Month
+            | ParsedTransform::Day
+            | ParsedTransform::Hour => {
+                let Some(PartKey::Int(part)) = parse_part_key(raw, &transform) else {
+                    return false;
+                };
+                let timestamp = source_is_timestamp(source_type);
+                let Some(lit_src) = literal_as_source_i64(literal, timestamp) else {
+                    return false;
+                };
+                let Some((lo, hi)) = temporal_source_range(&transform, part, timestamp) else {
+                    return false;
+                };
+                half_open_contradicts(*op, lit_src, lo, hi)
+            }
+            ParsedTransform::Unsupported => false,
+        },
+        FilterConjunct::InList {
+            literals, negated, ..
+        } => {
+            if *negated {
+                return false;
+            }
+            match &transform {
+                ParsedTransform::Identity => {
+                    let set: Vec<String> = literals
+                        .iter()
+                        .filter_map(|l| BoundLiteral::Scalar(l.clone()).as_display_string())
+                        .collect();
+                    !set.iter().any(|s| s == raw)
+                }
+                ParsedTransform::Bucket(_) | ParsedTransform::Truncate(_) => {
+                    let Some(part) = parse_part_key(raw, &transform) else {
+                        return false;
+                    };
+                    // Keep if any literal fails to transform (uncertain).
+                    let mut keys = Vec::new();
+                    for lit in literals {
+                        match transform_literal(&transform, lit, source_type) {
+                            Some(k) => keys.push(k),
+                            None => return false,
+                        }
+                    }
+                    !keys.iter().any(|k| part_keys_equal(&part, k))
+                }
+                ParsedTransform::Year
+                | ParsedTransform::Month
+                | ParsedTransform::Day
+                | ParsedTransform::Hour => {
+                    let Some(PartKey::Int(part)) = parse_part_key(raw, &transform) else {
+                        return false;
+                    };
+                    let timestamp = source_is_timestamp(source_type);
+                    let Some((lo, hi)) = temporal_source_range(&transform, part, timestamp) else {
+                        return false;
+                    };
+                    literals
+                        .iter()
+                        .all(|lit| match literal_as_source_i64(lit, timestamp) {
+                            Some(v) => half_open_contradicts(Operator::Eq, v, lo, hi),
+                            None => false,
+                        })
+                }
+                ParsedTransform::Unsupported => false,
+            }
+        }
+        FilterConjunct::Between {
+            low, high, negated, ..
+        } => {
+            if *negated {
+                return false;
+            }
+            match &transform {
+                ParsedTransform::Identity => {
+                    let Some(lo) = BoundLiteral::Scalar(low.clone()).as_display_string() else {
+                        return false;
+                    };
+                    let Some(hi) = BoundLiteral::Scalar(high.clone()).as_display_string() else {
+                        return false;
+                    };
+                    let below = compare_partition_strings(raw, &lo)
+                        .map(|o| matches!(o, std::cmp::Ordering::Less))
+                        .unwrap_or(false);
+                    let above = compare_partition_strings(raw, &hi)
+                        .map(|o| matches!(o, std::cmp::Ordering::Greater))
+                        .unwrap_or(false);
+                    below || above
+                }
+                ParsedTransform::Year
+                | ParsedTransform::Month
+                | ParsedTransform::Day
+                | ParsedTransform::Hour => {
+                    let Some(PartKey::Int(part)) = parse_part_key(raw, &transform) else {
+                        return false;
+                    };
+                    let timestamp = source_is_timestamp(source_type);
+                    let Some((lo, hi)) = temporal_source_range(&transform, part, timestamp) else {
+                        return false;
+                    };
+                    let Some(low_v) = literal_as_source_i64(low, timestamp) else {
+                        return false;
+                    };
+                    let Some(high_v) = literal_as_source_i64(high, timestamp) else {
+                        return false;
+                    };
+                    // Empty intersection of [lo,hi) with [low_v, high_v].
+                    hi <= low_v || lo > high_v
+                }
+                _ => false,
+            }
+        }
+        FilterConjunct::Unknown => false,
+    }
+}
+
+fn identity_partition_compare(raw: &str, op: Operator, literal: &ScalarValue) -> bool {
+    let Some(lit_s) = BoundLiteral::Scalar(literal.clone()).as_display_string() else {
+        return false;
+    };
+    match op {
+        Operator::Eq => raw != lit_s,
+        Operator::NotEq => raw == lit_s,
+        Operator::Lt => compare_partition_strings(raw, &lit_s)
+            .map(|o| !matches!(o, std::cmp::Ordering::Less))
+            .unwrap_or(false),
+        Operator::LtEq => compare_partition_strings(raw, &lit_s)
+            .map(|o| matches!(o, std::cmp::Ordering::Greater))
+            .unwrap_or(false),
+        Operator::Gt => compare_partition_strings(raw, &lit_s)
+            .map(|o| !matches!(o, std::cmp::Ordering::Greater))
+            .unwrap_or(false),
+        Operator::GtEq => compare_partition_strings(raw, &lit_s)
+            .map(|o| matches!(o, std::cmp::Ordering::Less))
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
@@ -515,7 +1309,6 @@ fn range_contradicts(
         }
         Operator::NotEq => {
             // Only when lower == upper == lit and no nulls.
-            // (`contains_null` is passed as true when null counts are unknown.)
             if contains_null {
                 return false;
             }
@@ -527,134 +1320,31 @@ fn range_contradicts(
                 _ => false,
             }
         }
-        Operator::Lt => {
-            // col < lit impossible when lower >= lit
-            match lower {
-                Some(lo) => matches!(
-                    cmp_scalars(lo, lit),
-                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-                ),
-                None => false,
-            }
-        }
-        Operator::LtEq => {
-            // col <= lit impossible when lower > lit
-            match lower {
-                Some(lo) => cmp_scalars(lo, lit) == Some(std::cmp::Ordering::Greater),
-                None => false,
-            }
-        }
-        Operator::Gt => {
-            // col > lit impossible when upper <= lit
-            match upper {
-                Some(hi) => matches!(
-                    cmp_scalars(hi, lit),
-                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-                ),
-                None => false,
-            }
-        }
-        Operator::GtEq => {
-            // col >= lit impossible when upper < lit
-            match upper {
-                Some(hi) => cmp_scalars(hi, lit) == Some(std::cmp::Ordering::Less),
-                None => false,
-            }
-        }
+        Operator::Lt => match lower {
+            Some(lo) => matches!(
+                cmp_scalars(lo, lit),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            ),
+            None => false,
+        },
+        Operator::LtEq => match lower {
+            Some(lo) => cmp_scalars(lo, lit) == Some(std::cmp::Ordering::Greater),
+            None => false,
+        },
+        Operator::Gt => match upper {
+            Some(hi) => matches!(
+                cmp_scalars(hi, lit),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            ),
+            None => false,
+        },
+        Operator::GtEq => match upper {
+            Some(hi) => cmp_scalars(hi, lit) == Some(std::cmp::Ordering::Less),
+            None => false,
+        },
         _ => false,
     }
 }
-
-fn partition_value_contradicts(
-    conjunct: &FilterConjunct,
-    partition: &BTreeMap<String, String>,
-    spec: Option<&IcebergPartitionSpec>,
-) -> bool {
-    // Partition values are only compared for `identity` transforms whose
-    // partition field keeps the source column name; anything else is kept.
-    let Some(spec) = spec else {
-        return false;
-    };
-    let (column, _) = match conjunct {
-        FilterConjunct::Compare { column, .. }
-        | FilterConjunct::InList { column, .. }
-        | FilterConjunct::IsNull { column, .. }
-        | FilterConjunct::Between { column, .. } => (column.as_str(), ()),
-        FilterConjunct::Unknown => return false,
-    };
-    if identity_partition_field(spec, column).is_none() {
-        return false;
-    }
-    let Some(raw) = partition.get(column) else {
-        // Missing partition value: keep.
-        return false;
-    };
-    // Partition map stores display strings; compare via string form of literals.
-    match conjunct {
-        FilterConjunct::IsNull { is_null: true, .. } => !raw.is_empty() && raw != "null",
-        FilterConjunct::IsNull { is_null: false, .. } => raw.is_empty() || raw == "null",
-        FilterConjunct::Compare { op, literal, .. } => {
-            let Some(lit_s) = BoundLiteral::Scalar(literal.clone()).as_display_string() else {
-                return false;
-            };
-            match op {
-                Operator::Eq => raw != &lit_s,
-                Operator::NotEq => raw == &lit_s,
-                Operator::Lt => {
-                    // Lexicographic / numeric string compare is best-effort for identity
-                    // partitions written as display strings; prefer numeric when both parse.
-                    compare_partition_strings(raw, &lit_s)
-                        .map(|o| !matches!(o, std::cmp::Ordering::Less))
-                        .unwrap_or(false)
-                }
-                Operator::LtEq => compare_partition_strings(raw, &lit_s)
-                    .map(|o| matches!(o, std::cmp::Ordering::Greater))
-                    .unwrap_or(false),
-                Operator::Gt => compare_partition_strings(raw, &lit_s)
-                    .map(|o| !matches!(o, std::cmp::Ordering::Greater))
-                    .unwrap_or(false),
-                Operator::GtEq => compare_partition_strings(raw, &lit_s)
-                    .map(|o| matches!(o, std::cmp::Ordering::Less))
-                    .unwrap_or(false),
-                _ => false,
-            }
-        }
-        FilterConjunct::InList {
-            literals, negated, ..
-        } => {
-            if *negated {
-                return false;
-            }
-            let set: Vec<String> = literals
-                .iter()
-                .filter_map(|l| BoundLiteral::Scalar(l.clone()).as_display_string())
-                .collect();
-            !set.iter().any(|s| s == raw)
-        }
-        FilterConjunct::Between {
-            low, high, negated, ..
-        } => {
-            if *negated {
-                return false;
-            }
-            let Some(lo) = BoundLiteral::Scalar(low.clone()).as_display_string() else {
-                return false;
-            };
-            let Some(hi) = BoundLiteral::Scalar(high.clone()).as_display_string() else {
-                return false;
-            };
-            let below = compare_partition_strings(raw, &lo)
-                .map(|o| matches!(o, std::cmp::Ordering::Less))
-                .unwrap_or(false);
-            let above = compare_partition_strings(raw, &hi)
-                .map(|o| matches!(o, std::cmp::Ordering::Greater))
-                .unwrap_or(false);
-            below || above
-        }
-        FilterConjunct::Unknown => false,
-    }
-}
-
 fn compare_partition_strings(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     if let (Ok(ai), Ok(bi)) = (a.parse::<i64>(), b.parse::<i64>()) {
         return Some(ai.cmp(&bi));
@@ -815,7 +1505,13 @@ pub fn prune_files(
                     let prune_file = !conjuncts.is_empty()
                         && conjuncts.iter().any(|c| {
                             // Prefer exact partition-value pruning for identity cols.
-                            let by_part = partition_value_contradicts(c, &file.partition, spec);
+                            let by_part = partition_value_contradicts(
+                                c,
+                                &file.partition,
+                                spec,
+                                &field_types,
+                                &field_names,
+                            );
                             let by_stats =
                                 file_stats_contradicts(c, file, &field_types, &field_names);
                             by_part || by_stats
@@ -882,5 +1578,22 @@ mod tests {
             Some(&hi),
             false
         ));
+    }
+
+    #[test]
+    fn murmur3_matches_iceberg_appendix_b_vectors() {
+        assert_eq!(murmur3_x86_32(b"iceberg"), 1_210_000_089);
+        assert_eq!(hash_long(34), 2_017_239_379);
+        assert_eq!(bucket_n(hash_bytes(b"east"), 4), 1);
+        assert_eq!(truncate_i64(1, 10), 0);
+        assert_eq!(truncate_i64(-1, 10), -10);
+        assert_eq!(truncate_string("iceberg", 3), "ice");
+        assert_eq!(years_from_epoch_days(18_276), 50); // 2020-01-15
+        assert_eq!(months_from_epoch_days(18_779), 617); // 2021-06-01
+        assert_eq!(
+            parse_transform("truncate[abc]"),
+            ParsedTransform::Unsupported
+        );
+        assert_eq!(parse_transform("bucket[0]"), ParsedTransform::Unsupported);
     }
 }

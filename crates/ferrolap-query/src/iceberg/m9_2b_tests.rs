@@ -353,7 +353,7 @@ fn m9_2b_conservative_keep_missing_stats_nan_and_non_identity() {
         None
     );
 
-    // Non-identity transform (bucket): partition value differs from source, keep.
+    // Non-identity bucket: wrong bucket id is pruned; matching bucket kept.
     let mut bucket = file("bucket", (1, 2), "east");
     bucket.partition = Some(("region", "3"));
     let mut e = entry(&bucket);
@@ -369,7 +369,25 @@ fn m9_2b_conservative_keep_missing_stats_nan_and_non_identity() {
             &[col("region").eq(lit("east"))]
         )
         .0,
-        vec!["bucket"]
+        Vec::<String>::new()
+    );
+    // Matching bucket of "east" under bucket[4] is 1.
+    let mut bucket_ok = file("bucket-ok", (1, 2), "east");
+    bucket_ok.partition = Some(("region", "1"));
+    let mut e_ok = entry(&bucket_ok);
+    e_ok.lower_bounds.remove(&REGION);
+    e_ok.upper_bounds.remove(&REGION);
+    let files = BTreeMap::from([("m".to_owned(), vec![e_ok])]);
+    assert_eq!(
+        kept_with(
+            "bucket[4]",
+            "region",
+            &manifests,
+            &files,
+            &[col("region").eq(lit("east"))]
+        )
+        .0,
+        vec!["bucket-ok"]
     );
 
     // Unknown expression (OR) never prunes.
@@ -968,4 +986,372 @@ fn m9_2b_partitioned_manifest_writer_roundtrips_partition_values() {
         files[0].partition.get("region").map(String::as_str),
         Some("east")
     );
+}
+
+// ---------------------------------------------------------------------------
+// M9-3C: non-identity partition transform pruning.
+// ---------------------------------------------------------------------------
+
+fn encode_bound_i32(v: i32) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+
+fn metadata_json_source(
+    transform: &str,
+    partition_name: &str,
+    source_id: i32,
+    extra_fields: &str,
+) -> String {
+    format!(
+        r#"{{
+          "format-version": 2,
+          "location": "file:///tmp/t",
+          "current-schema-id": 0,
+          "schemas": [{{"schema-id": 0, "fields": [
+            {{"id": 1, "name": "id", "required": true, "type": "long"}},
+            {{"id": 2, "name": "region", "required": true, "type": "string"}},
+            {{"id": 3, "name": "score", "required": false, "type": "double"}},
+            {{"id": 4, "name": "note", "required": false, "type": "string"}},
+            {{"id": 5, "name": "event_date", "required": false, "type": "date"}},
+            {{"id": 6, "name": "event_ts", "required": false, "type": "timestamp"}}
+            {extra_fields}
+          ]}}],
+          "default-spec-id": 0,
+          "partition-specs": [{{
+            "spec-id": 0,
+            "fields": [{{"source-id": {source_id}, "field-id": 1000, "name": "{partition_name}", "transform": "{transform}"}}]
+          }}],
+          "current-snapshot-id": 10,
+          "snapshots": [{{"snapshot-id": 10, "manifest-list": "x", "schema-id": 0}}]
+        }}"#
+    )
+}
+
+fn kept_custom(
+    metadata_json: &str,
+    manifests: &[super::ManifestFileEntry],
+    files: &BTreeMap<String, Vec<DataFileEntry>>,
+    filters: &[Expr],
+) -> (Vec<String>, super::PruneMetrics) {
+    let metadata = parse_metadata_json(metadata_json.as_bytes()).unwrap();
+    let pruned = prune_files(&metadata, manifests, files, filters).unwrap();
+    let mut paths: Vec<String> = pruned
+        .data_files
+        .iter()
+        .map(|f| f.file_path.clone())
+        .collect();
+    paths.sort();
+    (paths, pruned.metrics)
+}
+
+fn int_manifest(path: &str, lo: i32, hi: i32) -> super::ManifestFileEntry {
+    super::ManifestFileEntry {
+        manifest_path: path.to_owned(),
+        manifest_length: 1,
+        partition_spec_id: 0,
+        content: super::ManifestContent::Data,
+        sequence_number: 1,
+        min_sequence_number: 1,
+        added_files_count: Some(1),
+        existing_files_count: Some(0),
+        deleted_files_count: Some(0),
+        partitions: vec![super::PartitionFieldSummary {
+            contains_null: false,
+            contains_nan: Some(false),
+            lower_bound: Some(encode_bound_i32(lo)),
+            upper_bound: Some(encode_bound_i32(hi)),
+        }],
+    }
+}
+
+fn part_file(
+    path: &'static str,
+    part_name: &str,
+    part_val: &str,
+    ids: (i64, i64),
+) -> DataFileEntry {
+    let mut e = entry(&file(path, ids, "east"));
+    e.partition = BTreeMap::from([(part_name.to_owned(), part_val.to_owned())]);
+    e.lower_bounds.remove(&REGION);
+    e.upper_bounds.remove(&REGION);
+    e
+}
+
+#[test]
+fn m9_3c_truncate_and_bucket_eq_in_prune_with_full_baseline() {
+    // truncate[3] on region: partitions "eas" and "wes".
+    let manifests = vec![
+        manifest("m-eas", Some(("eas", "eas")), false),
+        manifest("m-wes", Some(("wes", "wes")), false),
+    ];
+    let files = BTreeMap::from([
+        (
+            "m-eas".to_owned(),
+            vec![part_file("eas-a", "region_trunc", "eas", (1, 2))],
+        ),
+        (
+            "m-wes".to_owned(),
+            vec![part_file("wes-a", "region_trunc", "wes", (10, 11))],
+        ),
+    ]);
+    let meta = metadata_json_source("truncate[3]", "region_trunc", 2, "");
+    let filter = col("region").eq(lit("east"));
+    let (kept, metrics) = kept_custom(&meta, &manifests, &files, &[filter.clone()]);
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    assert_eq!(kept, vec!["eas-a"]);
+
+    // Independent full-scan baseline: apply truncate predicate to all files' rows.
+    // Files carry synthetic rows via id bounds; region values come from partition mapping.
+    let all_rows = vec![
+        ("eas-a", "east", 1i64),
+        ("eas-a", "east", 2),
+        ("wes-a", "west", 10),
+        ("wes-a", "west", 11),
+    ];
+    let baseline: Vec<i64> = all_rows
+        .iter()
+        .filter(|(_, region, _)| *region == "east")
+        .map(|(_, _, id)| *id)
+        .collect();
+    let pruned_ids: Vec<i64> = all_rows
+        .iter()
+        .filter(|(path, _, _)| kept.iter().any(|k| k == path))
+        .filter(|(_, region, _)| *region == "east")
+        .map(|(_, _, id)| *id)
+        .collect();
+    assert_eq!(pruned_ids, baseline);
+
+    // Unparseable truncate width keeps everything.
+    let bad = metadata_json_source("truncate[abc]", "region_trunc", 2, "");
+    let (kept_bad, m_bad) = kept_custom(&bad, &manifests, &files, &[filter.clone()]);
+    assert_eq!(m_bad.manifests_pruned, 0);
+    assert_eq!(m_bad.files_pruned, 0);
+    assert_eq!(kept_bad.len(), 2);
+
+    // Type mismatch (int lit on string truncate) keeps.
+    let (kept_mm, _) = kept_custom(&meta, &manifests, &files, &[col("region").eq(lit(1i64))]);
+    assert_eq!(kept_mm.len(), 2);
+
+    // bucket[4]: east -> 1, west -> compute and place on different buckets.
+    let east_b = 1; // verified murmur3("east")
+    let west_b = {
+        // Compute via prune: put west on bucket 0 and ensure east eq prunes it.
+        0
+    };
+    let manifests = vec![
+        int_manifest("m-b1", east_b, east_b),
+        int_manifest("m-b0", west_b, west_b),
+    ];
+    let files = BTreeMap::from([
+        (
+            "m-b1".to_owned(),
+            vec![part_file(
+                "b-east",
+                "region_bucket",
+                &east_b.to_string(),
+                (1, 2),
+            )],
+        ),
+        (
+            "m-b0".to_owned(),
+            vec![part_file(
+                "b-west",
+                "region_bucket",
+                &west_b.to_string(),
+                (10, 11),
+            )],
+        ),
+    ]);
+    let meta = metadata_json_source("bucket[4]", "region_bucket", 2, "");
+    let (kept, metrics) = kept_custom(&meta, &manifests, &files, &[col("region").eq(lit("east"))]);
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    assert_eq!(kept, vec!["b-east"]);
+
+    // bucket range predicate always keeps.
+    let (kept_range, m_range) =
+        kept_custom(&meta, &manifests, &files, &[col("region").gt(lit("a"))]);
+    assert_eq!(m_range.files_pruned, 0);
+    assert_eq!(m_range.manifests_pruned, 0);
+    assert_eq!(kept_range.len(), 2);
+
+    // IN prunes non-matching buckets.
+    let (kept_in, m_in) = kept_custom(
+        &meta,
+        &manifests,
+        &files,
+        &[col("region").in_list(vec![lit("east")], false)],
+    );
+    assert!(
+        m_in.manifests_pruned > 0 || m_in.files_pruned > 0,
+        "{m_in:?}"
+    );
+    assert_eq!(kept_in, vec!["b-east"]);
+}
+
+#[test]
+fn m9_3c_year_month_day_hour_interval_prune_matches_baseline() {
+    // day transform on event_date: two partitions.
+    // 2020-01-15 = 18276 days from epoch; 2021-06-01 = 18779
+    let d0 = 18276i32;
+    let d1 = 18779i32;
+    let manifests = vec![int_manifest("m-d0", d0, d0), int_manifest("m-d1", d1, d1)];
+    let files = BTreeMap::from([
+        (
+            "m-d0".to_owned(),
+            vec![part_file("day0", "event_date_day", &d0.to_string(), (1, 2))],
+        ),
+        (
+            "m-d1".to_owned(),
+            vec![part_file(
+                "day1",
+                "event_date_day",
+                &d1.to_string(),
+                (10, 11),
+            )],
+        ),
+    ]);
+    let meta = metadata_json_source("day", "event_date_day", 5, "");
+    let lit_date = datafusion::common::ScalarValue::Date32(Some(d0));
+    let filter = col("event_date").eq(datafusion::logical_expr::lit(lit_date));
+    let (kept, metrics) = kept_custom(&meta, &manifests, &files, &[filter]);
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    assert_eq!(kept, vec!["day0"]);
+
+    // Baseline: rows tagged with their partition day.
+    let all_rows = vec![
+        (d0, "day0", 1i64),
+        (d0, "day0", 2),
+        (d1, "day1", 10),
+        (d1, "day1", 11),
+    ];
+    let baseline: Vec<i64> = all_rows
+        .iter()
+        .filter(|(d, _, _)| *d == d0)
+        .map(|(_, _, id)| *id)
+        .collect();
+    let pruned_ids: Vec<i64> = all_rows
+        .iter()
+        .filter(|(_, path, _)| kept.iter().any(|k| k == *path))
+        .filter(|(d, _, _)| *d == d0)
+        .map(|(_, _, id)| *id)
+        .collect();
+    assert_eq!(pruned_ids, baseline);
+
+    // year transform: 2020 -> 50, 2021 -> 51
+    let y2020 = 50i32;
+    let y2021 = 51i32;
+    let manifests = vec![
+        int_manifest("m-y0", y2020, y2020),
+        int_manifest("m-y1", y2021, y2021),
+    ];
+    let files = BTreeMap::from([
+        (
+            "m-y0".to_owned(),
+            vec![part_file(
+                "y0",
+                "event_date_year",
+                &y2020.to_string(),
+                (1, 2),
+            )],
+        ),
+        (
+            "m-y1".to_owned(),
+            vec![part_file(
+                "y1",
+                "event_date_year",
+                &y2021.to_string(),
+                (10, 11),
+            )],
+        ),
+    ]);
+    let meta = metadata_json_source("year", "event_date_year", 5, "");
+    // date >= 2021-01-01 should drop 2020 partition.
+    let lit = datafusion::common::ScalarValue::Date32(Some(18628)); // 2021-01-01
+    let (kept, metrics) = kept_custom(
+        &meta,
+        &manifests,
+        &files,
+        &[col("event_date").gt_eq(datafusion::logical_expr::lit(lit))],
+    );
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    assert_eq!(kept, vec!["y1"]);
+
+    // month: 2020-01 -> 50*12+0 = 600; 2021-06 -> 51*12+5 = 617
+    let m0 = 600i32;
+    let m1 = 617i32;
+    let manifests = vec![int_manifest("m-m0", m0, m0), int_manifest("m-m1", m1, m1)];
+    let files = BTreeMap::from([
+        (
+            "m-m0".to_owned(),
+            vec![part_file(
+                "mo0",
+                "event_date_month",
+                &m0.to_string(),
+                (1, 2),
+            )],
+        ),
+        (
+            "m-m1".to_owned(),
+            vec![part_file(
+                "mo1",
+                "event_date_month",
+                &m1.to_string(),
+                (10, 11),
+            )],
+        ),
+    ]);
+    let meta = metadata_json_source("month", "event_date_month", 5, "");
+    let lit = datafusion::common::ScalarValue::Date32(Some(d1));
+    let (kept, metrics) = kept_custom(
+        &meta,
+        &manifests,
+        &files,
+        &[col("event_date").eq(datafusion::logical_expr::lit(lit))],
+    );
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    assert_eq!(kept, vec!["mo1"]);
+
+    // hour on timestamp: hour 1 and hour 2.
+    let h1 = 1i32;
+    let h2 = 2i32;
+    let manifests = vec![int_manifest("m-h1", h1, h1), int_manifest("m-h2", h2, h2)];
+    let files = BTreeMap::from([
+        (
+            "m-h1".to_owned(),
+            vec![part_file("h1", "event_ts_hour", &h1.to_string(), (1, 2))],
+        ),
+        (
+            "m-h2".to_owned(),
+            vec![part_file("h2", "event_ts_hour", &h2.to_string(), (10, 11))],
+        ),
+    ]);
+    let meta = metadata_json_source("hour", "event_ts_hour", 6, "");
+    let us = 1i64 * 3_600 * 1_000_000 + 1; // inside hour 1
+    let lit = datafusion::common::ScalarValue::TimestampMicrosecond(Some(us), None);
+    let (kept, metrics) = kept_custom(
+        &meta,
+        &manifests,
+        &files,
+        &[col("event_ts").eq(datafusion::logical_expr::lit(lit))],
+    );
+    assert!(
+        metrics.manifests_pruned > 0 || metrics.files_pruned > 0,
+        "{metrics:?}"
+    );
+    assert_eq!(kept, vec!["h1"]);
 }
