@@ -137,6 +137,8 @@ pub struct IcebergTableProvider {
     backend: Option<ScanBackend>,
     /// Last prune metrics observed by `scan` (for tests).
     last_prune: Mutex<PruneMetrics>,
+    /// 当前 schema 的对齐信息（M9-4A）；无元数据构造时为 `None`，不做对齐。
+    read_schema: Option<super::schema_evolution::ReadSchema>,
 }
 
 impl fmt::Debug for IcebergTableProvider {
@@ -156,6 +158,7 @@ impl IcebergTableProvider {
     ) -> Result<Self> {
         let schema = metadata.arrow_schema()?;
         validate_equality_delete_fields(&metadata, &planned.delete_files)?;
+        let read_schema = super::schema_evolution::ReadSchema::from_metadata(&metadata)?;
         Ok(Self {
             schema,
             metadata: Some(metadata),
@@ -165,6 +168,7 @@ impl IcebergTableProvider {
             delete_files: planned.delete_files,
             backend: None,
             last_prune: Mutex::new(PruneMetrics::default()),
+            read_schema: Some(read_schema),
         })
     }
 
@@ -189,6 +193,7 @@ impl IcebergTableProvider {
             delete_files,
             backend: None,
             last_prune: Mutex::new(PruneMetrics::default()),
+            read_schema: None,
         })
     }
 
@@ -217,6 +222,13 @@ impl IcebergTableProvider {
         let mut provider = Self::from_planned(metadata, planned)?;
         provider.backend = Some(ScanBackend::Object { reader, table_root });
         Ok(provider)
+    }
+
+    /// 设置错误信息中使用的表标识（M9-4A），例如 `<catalog>.<namespace>.<table>`。
+    pub fn set_table_label(&mut self, label: String) {
+        if let Some(read_schema) = self.read_schema.as_mut() {
+            read_schema.table_label = label;
+        }
     }
 
     /// Last prune metrics from the most recent `scan` call.
@@ -280,6 +292,22 @@ fn batches_or_err(batches: Vec<DfResult<RecordBatch>>) -> Result<Vec<RecordBatch
     Ok(out)
 }
 
+/// M9-4A：把数据文件批次按 field id 对齐到当前 schema（删除合并之前执行，
+/// 使 equality delete 能按当前列名 / 类型匹配）。
+fn align_batches(
+    batches: Vec<RecordBatch>,
+    read_schema: Option<&super::schema_evolution::ReadSchema>,
+    file_path: &str,
+) -> Result<Vec<RecordBatch>> {
+    let Some(read_schema) = read_schema else {
+        return Ok(batches);
+    };
+    batches
+        .iter()
+        .map(|b| super::schema_evolution::align_data_batch(b, read_schema, file_path))
+        .collect()
+}
+
 fn apply_index_to_data_batches(
     batches: Vec<RecordBatch>,
     data_file: &DataFileEntry,
@@ -306,6 +334,7 @@ async fn build_delete_index(
     data_files: &[DataFileEntry],
     metadata: Option<&IcebergTableMetadata>,
     backend: &Option<ScanBackend>,
+    read_schema: Option<&super::schema_evolution::ReadSchema>,
 ) -> Result<DeleteIndex> {
     let mut index = DeleteIndex::default();
     if delete_files.is_empty() {
@@ -350,7 +379,13 @@ async fn build_delete_index(
                 let metadata = metadata.ok_or_else(|| {
                     Error::unsupported("Iceberg equality delete merge requires table metadata")
                 })?;
-                ingest_equality_delete_batches(&mut index, &batches, delete, metadata)?;
+                ingest_equality_delete_batches(
+                    &mut index,
+                    &batches,
+                    delete,
+                    metadata,
+                    read_schema,
+                )?;
             }
             DataFileContent::Data => {}
         }
@@ -408,6 +443,7 @@ impl TableProvider for IcebergTableProvider {
             &data_files,
             self.metadata.as_ref(),
             &self.backend,
+            self.read_schema.as_ref(),
         )
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -427,6 +463,8 @@ impl TableProvider for IcebergTableProvider {
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
                     let raw = batches_or_err(read_parquet_file(&path))
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let raw = align_batches(raw, self.read_schema.as_ref(), &file.file_path)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let filtered = apply_index_to_data_batches(raw, file, &index)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     partitions.push(Arc::new(BatchPartition {
@@ -443,6 +481,8 @@ impl TableProvider for IcebergTableProvider {
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
                     let raw = batches_or_err(read_parquet_bytes(bytes, &file.file_path))
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let raw = align_batches(raw, self.read_schema.as_ref(), &file.file_path)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let filtered = apply_index_to_data_batches(raw, file, &index)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     partitions.push(Arc::new(BatchPartition {
@@ -455,6 +495,8 @@ impl TableProvider for IcebergTableProvider {
                 for file in &data_files {
                     let path = strip_file_uri(&file.file_path);
                     let raw = batches_or_err(read_parquet_file(&path))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let raw = align_batches(raw, self.read_schema.as_ref(), &file.file_path)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let filtered = apply_index_to_data_batches(raw, file, &index)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;

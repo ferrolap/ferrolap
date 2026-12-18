@@ -55,6 +55,9 @@ pub struct IcebergField {
     pub required: bool,
     /// Iceberg type JSON.
     pub field_type: Value,
+    /// `initial-default`（M9-4A）：字段加入 schema 之前写入的记录在该列上的取值。
+    /// 缺失或 JSON `null` 记为 `None`。
+    pub initial_default: Option<Value>,
 }
 
 /// Iceberg snapshot summary used for scan planning.
@@ -216,11 +219,16 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
                     }
                 };
                 let field_type = required(field, "type", "Iceberg field")?.clone();
+                let initial_default = match field.get("initial-default") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.clone()),
+                };
                 fields.push(IcebergField {
                     id,
                     name,
                     required: required_flag,
                     field_type,
+                    initial_default,
                 });
             }
         }

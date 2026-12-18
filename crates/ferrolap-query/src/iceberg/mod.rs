@@ -28,6 +28,7 @@ mod m9_3a_tests;
 mod s3_e2e_tests;
 #[cfg(test)]
 mod sandbox_tests;
+mod schema_evolution;
 pub mod types;
 
 pub use avro_manifest::{
@@ -299,9 +300,9 @@ async fn load_external_table_local(
             file.file_path = resolved.to_string_lossy().into_owned();
         }
     }
-    Ok(Arc::new(IcebergTableProvider::with_sandbox(
-        metadata, planned, sandbox, table_root,
-    )?))
+    let mut provider = IcebergTableProvider::with_sandbox(metadata, planned, sandbox, table_root)?;
+    provider.set_table_label(format!("{catalog_name}.{namespace}.{table}"));
+    Ok(Arc::new(provider))
 }
 
 async fn load_external_table_s3(
@@ -480,9 +481,10 @@ async fn load_external_table_s3(
             file.file_path = resolved.display();
         }
     }
-    Ok(Arc::new(IcebergTableProvider::with_object_reader(
-        metadata, planned, reader, table_root,
-    )?))
+    let mut provider =
+        IcebergTableProvider::with_object_reader(metadata, planned, reader, table_root)?;
+    provider.set_table_label(format!("{catalog_name}.{namespace}.{table}"));
+    Ok(Arc::new(provider))
 }
 
 fn rest_client(
