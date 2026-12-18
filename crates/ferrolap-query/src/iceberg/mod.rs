@@ -42,8 +42,9 @@ pub use json_manifest::{parse_manifest_json, parse_manifest_list_json};
 pub use manifest::apply_inherited_sequence_numbers;
 pub use manifest::{DefaultManifestReader, IcebergManifestReader, MemoryManifestReader};
 pub use meta::{
-    IcebergField, IcebergPartitionField, IcebergPartitionSpec, IcebergSchema, IcebergSnapshot,
-    IcebergTableMetadata, iceberg_schema_to_arrow, parse_metadata_json,
+    IcebergField, IcebergPartitionField, IcebergPartitionSpec, IcebergRef, IcebergSchema,
+    IcebergSnapshot, IcebergSnapshotLogEntry, IcebergTableMetadata, SnapshotSelector,
+    iceberg_schema_to_arrow, parse_metadata_json,
 };
 pub use provider::{
     ExternalIcebergCatalogProvider, IcebergTableProvider, PlannedIcebergFiles,
@@ -93,6 +94,24 @@ pub async fn load_external_table(
     namespace: &str,
     table: &str,
 ) -> Result<Arc<dyn TableProvider>> {
+    load_external_table_at(
+        catalog,
+        catalog_name,
+        namespace,
+        table,
+        SnapshotSelector::Current,
+    )
+    .await
+}
+
+/// Load an Iceberg external table at a specific snapshot (M9-3B).
+pub async fn load_external_table_at(
+    catalog: &dyn CatalogStore,
+    catalog_name: &str,
+    namespace: &str,
+    table: &str,
+    selector: SnapshotSelector,
+) -> Result<Arc<dyn TableProvider>> {
     let meta = catalog
         .get_external_catalog(catalog_name)
         .await?
@@ -108,9 +127,9 @@ pub async fn load_external_table(
 
     let use_s3 = wants_s3_backend(&meta.properties);
     if use_s3 {
-        load_external_table_s3(catalog_name, namespace, table, &meta).await
+        load_external_table_s3(catalog_name, namespace, table, &meta, selector).await
     } else {
-        load_external_table_local(catalog_name, namespace, table, &meta).await
+        load_external_table_local(catalog_name, namespace, table, &meta, selector).await
     }
 }
 
@@ -119,6 +138,7 @@ async fn load_external_table_local(
     namespace: &str,
     table: &str,
     meta: &ferrolap_catalog::ExternalCatalogMeta,
+    selector: SnapshotSelector,
 ) -> Result<Arc<dyn TableProvider>> {
     // Every local read is confined to a warehouse sandbox whose root comes only
     // from the explicitly configured `warehouse` property. For `iceberg_rest`
@@ -248,9 +268,9 @@ async fn load_external_table_local(
     };
 
     let metadata = parse_metadata_json(&metadata_bytes)?;
-    let snapshot = metadata
-        .current_snapshot()
-        .ok_or_else(|| Error::invalid_argument("Iceberg table has no current snapshot"))?;
+    // Snapshot selection happens after metadata load/cache so TableCacheKey stays
+    // snapshot-agnostic (M9-3B): AS OF reuses the cached metadata pointer.
+    let snapshot = metadata.select_snapshot(selector)?;
 
     let metadata_dir = table_root.join("metadata");
 
@@ -289,6 +309,7 @@ async fn load_external_table_s3(
     namespace: &str,
     table: &str,
     meta: &ferrolap_catalog::ExternalCatalogMeta,
+    selector: SnapshotSelector,
 ) -> Result<Arc<dyn TableProvider>> {
     // S3 warehouse always requires an explicit warehouse (+ storage.*). For
     // iceberg_rest the sandbox is built before any server-provided location is
@@ -417,9 +438,9 @@ async fn load_external_table_s3(
     };
 
     let metadata = parse_metadata_json(&metadata_bytes)?;
-    let snapshot = metadata
-        .current_snapshot()
-        .ok_or_else(|| Error::invalid_argument("Iceberg table has no current snapshot"))?;
+    // Snapshot selection happens after metadata load/cache so TableCacheKey stays
+    // snapshot-agnostic (M9-3B): AS OF reuses the cached metadata pointer.
+    let snapshot = metadata.select_snapshot(selector)?;
 
     let manifest_list_bytes = cached_object_bytes_async(
         catalog_name,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use datafusion::catalog::TableFunctionArgs;
@@ -15,6 +15,9 @@ use sqlparser::ast::{
     OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
     TableAlias, TableFactor, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut, With,
 };
+
+use crate::iceberg::SnapshotSelector;
+use crate::table_version::table_version_to_selector;
 
 use super::information_schema;
 use super::{catalog::Schemas, query_error};
@@ -71,26 +74,27 @@ pub(super) fn check_read_only(query: &Query) -> Result<()> {
     flow_result(query.visit(&mut ReadOnly))
 }
 
+/// Table name plus optional snapshot selector from a version clause (M9-3B).
+pub(super) type TableRefs = BTreeMap<ObjectName, SnapshotSelector>;
+
 // Resolve CTE aliases before DataFusion's exact-name lookup. Collect only
 // catalog tables, so table-valued function names never become snapshot lookups.
 //
 // When `database` is the virtual `information_schema` (any ASCII case), rewrite
 // unqualified virtual view names to canonical lowercase. Qualified virtual
 // schema/view names are always rewritten to canonical form.
-pub(super) fn resolve_tables(
-    query: &mut Query,
-    database: Option<&str>,
-) -> Result<BTreeSet<ObjectName>> {
+//
+// Version clauses are folded into SnapshotSelector and stripped from the AST
+// before DataFusion planning. Conflicting selectors for the same table name in
+// one statement are rejected.
+pub(super) fn resolve_tables(query: &mut Query, database: Option<&str>) -> Result<TableRefs> {
     collect_tables(query, None, database)
 }
 
 // Like `resolve_tables`, but also qualifies every unqualified catalog table with
 // the view's own database, so a view binds and plans the same way no matter
 // which database (if any) the caller has selected. CTE names keep their scope.
-pub(super) fn resolve_view_tables(
-    query: &mut Query,
-    database: &str,
-) -> Result<BTreeSet<ObjectName>> {
+pub(super) fn resolve_view_tables(query: &mut Query, database: &str) -> Result<TableRefs> {
     collect_tables(query, Some(Ident::new(database)), None)
 }
 
@@ -122,11 +126,11 @@ fn collect_tables(
     query: &mut Query,
     qualify: Option<Ident>,
     current_db: Option<&str>,
-) -> Result<BTreeSet<ObjectName>> {
+) -> Result<TableRefs> {
     struct Names<'a> {
         ctes: Vec<Ident>,
         frames: Vec<(usize, Option<With>)>,
-        tables: BTreeSet<ObjectName>,
+        tables: TableRefs,
         qualify: Option<Ident>,
         current_db: Option<&'a str>,
     }
@@ -167,23 +171,51 @@ fn collect_tables(
         }
 
         fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Error> {
-            if let TableFactor::Table {
-                name, args: None, ..
+            let TableFactor::Table {
+                name,
+                args: None,
+                version,
+                ..
             } = factor
+            else {
+                return ControlFlow::Continue(());
+            };
+
+            // Fold and strip the version clause before DataFusion sees the AST.
+            let selector = match version.take() {
+                None => SnapshotSelector::Current,
+                Some(v) => match table_version_to_selector(&v) {
+                    Ok(sel) => sel,
+                    Err(error) => return ControlFlow::Break(error),
+                },
+            };
+
+            if let [ObjectNamePart::Identifier(ident)] = name.0.as_mut_slice()
+                && let Some(cte) = self.ctes.iter().rev().find(|cte| matches(ident, cte))
             {
-                if let [ObjectNamePart::Identifier(ident)] = name.0.as_mut_slice()
-                    && let Some(cte) = self.ctes.iter().rev().find(|cte| matches(ident, cte))
+                *ident = cte.clone();
+                // CTE references cannot carry a version clause.
+                if selector != SnapshotSelector::Current {
+                    return ControlFlow::Break(Error::unsupported(
+                        "table version clause on a CTE reference is unsupported",
+                    ));
+                }
+            } else {
+                if let Some(database) = &self.qualify
+                    && name.0.len() == 1
                 {
-                    *ident = cte.clone();
-                } else {
-                    if let Some(database) = &self.qualify
-                        && name.0.len() == 1
-                    {
-                        name.0
-                            .insert(0, ObjectNamePart::Identifier(database.clone()));
+                    name.0
+                        .insert(0, ObjectNamePart::Identifier(database.clone()));
+                }
+                canonicalize_information_schema_name(name, self.current_db);
+                if let Some(existing) = self.tables.get(name) {
+                    if *existing != selector {
+                        return ControlFlow::Break(Error::invalid_argument(format!(
+                            "table '{name}' is referenced with conflicting version clauses in one statement"
+                        )));
                     }
-                    canonicalize_information_schema_name(name, self.current_db);
-                    self.tables.insert(name.clone());
+                } else {
+                    self.tables.insert(name.clone(), selector);
                 }
             }
             ControlFlow::Continue(())
@@ -192,7 +224,7 @@ fn collect_tables(
     let mut names = Names {
         ctes: Vec::new(),
         frames: Vec::new(),
-        tables: BTreeSet::new(),
+        tables: BTreeMap::new(),
         qualify,
         current_db,
     };

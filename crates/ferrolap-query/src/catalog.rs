@@ -42,11 +42,23 @@ use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error
 
 pub(super) type Schemas = BTreeMap<(String, String), SchemaRef>;
 
+/// 已加载的外部表：键为解析后的物理表 (catalog, namespace, table)，
+/// 值为加载时使用的快照选择器与 provider。
+type ExternalTables =
+    BTreeMap<(String, String, String), (crate::iceberg::SnapshotSelector, Arc<dyn TableProvider>)>;
+
+/// 绑定栈元素：(表名, 版本子句选出的快照选择器, 视图展开路径)。
+type PendingTable = (
+    ObjectName,
+    crate::iceberg::SnapshotSelector,
+    Vec<(String, String)>,
+);
+
 pub(super) async fn bind_tables(
     session: &SessionContext,
     database: Option<&str>,
     source: QueryCatalog<'_>,
-    references: BTreeSet<ObjectName>,
+    references: crate::identifiers::TableRefs,
     candidate: Option<&CandidateView>,
 ) -> Result<(Schemas, SnapshotSet)> {
     let catalog = Arc::new(MemoryCatalogProvider::new());
@@ -55,13 +67,15 @@ pub(super) async fn bind_tables(
     let mut tables = BTreeMap::new();
     let mut views = BTreeMap::new();
     let mut information_schema_tables = BTreeSet::new();
-    let mut external_tables: BTreeMap<(String, String, String), Arc<dyn TableProvider>> =
-        BTreeMap::new();
-    let mut stack: Vec<(ObjectName, Vec<(String, String)>)> = references
+    // 键是解析后的物理表 (catalog, namespace, table)，与引号写法无关；
+    // 值同时记录加载该表时使用的快照选择器，用于发现同一物理表的冲突版本子句。
+    let mut external_tables: ExternalTables = BTreeMap::new();
+    // (表名, 版本子句选出的快照选择器, 视图展开路径)
+    let mut stack: Vec<PendingTable> = references
         .into_iter()
-        .map(|name| (name, Vec::new()))
+        .map(|(name, selector)| (name, selector, Vec::new()))
         .collect();
-    while let Some((name, path)) = stack.pop() {
+    while let Some((name, selector, path)) = stack.pop() {
         let (mut db_name, mut table_name) = resolve_names(name.clone(), database)?;
         if information_schema::matches_schema_name(&db_name) {
             db_name = information_schema::SCHEMA_NAME.to_owned();
@@ -77,6 +91,11 @@ pub(super) async fn bind_tables(
             continue;
         }
         if db_name == information_schema::SCHEMA_NAME {
+            if selector != crate::iceberg::SnapshotSelector::Current {
+                return Err(Error::unsupported(
+                    "table version clause on information_schema is unsupported",
+                ));
+            }
             information_schema_tables.insert(table_name);
             continue;
         }
@@ -86,18 +105,32 @@ pub(super) async fn bind_tables(
                 namespace.to_owned(),
                 table_name.clone(),
             );
-            if external_tables.contains_key(&key) {
+            if let Some((loaded_selector, _)) = external_tables.get(&key) {
+                // 同一物理表再次出现：选择器相同可复用已加载的 provider；
+                // 选择器不同（含不同引号写法、无版本子句与版本子句混用）必须报错，
+                // 否则其中一个引用会静默读到另一个引用的快照。
+                if *loaded_selector != selector {
+                    return Err(Error::invalid_argument(format!(
+                        "table '{catalog_name}.{namespace}.{table_name}' is referenced with conflicting version clauses in one statement"
+                    )));
+                }
                 continue;
             }
-            let provider = crate::iceberg::load_filesystem_table(
+            let provider = crate::iceberg::load_external_table_at(
                 source.catalog,
                 catalog_name,
                 namespace,
                 &table_name,
+                selector,
             )
             .await?;
-            external_tables.insert(key, provider);
+            external_tables.insert(key, (selector, provider));
             continue;
+        }
+        if selector != crate::iceberg::SnapshotSelector::Current {
+            return Err(Error::unsupported(
+                "table version clause on an internal table is unsupported",
+            ));
         }
         let db = source
             .catalog
@@ -133,8 +166,8 @@ pub(super) async fn bind_tables(
         next_path.push(key.clone());
         let mut query = parse_view_query(&view.query)?;
         // Unqualified names in a view belong to the view's database, not the caller's.
-        for dep in identifiers::resolve_view_tables(&mut query, &db_name)? {
-            stack.push((dep, next_path.clone()));
+        for (dep, dep_selector) in identifiers::resolve_view_tables(&mut query, &db_name)? {
+            stack.push((dep, dep_selector, next_path.clone()));
         }
         views.insert(key, view);
     }
@@ -181,7 +214,7 @@ pub(super) async fn bind_tables(
         }
     }
 
-    for ((catalog_name, namespace, table_name), provider) in external_tables {
+    for ((catalog_name, namespace, table_name), (_selector, provider)) in external_tables {
         let external_catalog = match session.catalog(&catalog_name) {
             Some(existing) => existing,
             None => {
@@ -347,7 +380,7 @@ async fn register_views(
             mysql_functions::rewrite_collate(&mut query)?;
             let pending_dep = identifiers::resolve_view_tables(&mut query, &key.0)?
                 .into_iter()
-                .any(|name| {
+                .any(|(name, _selector)| {
                     resolve_names(name, Some(&key.0))
                         .is_ok_and(|dep| views.contains_key(&dep) && dep != key)
                 });

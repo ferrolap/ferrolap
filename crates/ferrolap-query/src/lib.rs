@@ -21,6 +21,7 @@ mod pk_lookup;
 mod point_lookup_exec;
 mod pushdown;
 mod scan_exec;
+mod table_version;
 mod variables;
 
 pub use metadata_cache::{CountingMetadataCache, MetadataCacheMetrics};
@@ -339,11 +340,13 @@ impl DataFusionExecutor {
             view,
         };
         self.bind_storage_root(&source)?;
+        let mut refs = crate::identifiers::TableRefs::new();
+        refs.insert(name, crate::iceberg::SnapshotSelector::Current);
         Box::pin(catalog::bind_tables(
             &session,
             Some(database),
             source,
-            [name].into(),
+            refs,
             Some(&candidate),
         ))
         .await?;

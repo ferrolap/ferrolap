@@ -29,6 +29,10 @@ pub struct IcebergTableMetadata {
     pub current_snapshot_id: Option<i64>,
     /// Snapshots keyed by snapshot-id.
     pub snapshots: BTreeMap<i64, IcebergSnapshot>,
+    /// Ordered snapshot-log entries (timestamp-ms + snapshot-id) for SYSTEM_TIME.
+    pub snapshot_log: Vec<IcebergSnapshotLogEntry>,
+    /// Optional named refs (branch / tag) keyed by ref name.
+    pub refs: BTreeMap<String, IcebergRef>,
 }
 
 /// Iceberg schema.
@@ -62,8 +66,30 @@ pub struct IcebergSnapshot {
     pub manifest_list: String,
     /// Optional schema id for this snapshot.
     pub schema_id: Option<i32>,
+    /// Snapshot commit timestamp in milliseconds since Unix epoch, when present.
+    pub timestamp_ms: Option<i64>,
+    /// Parent snapshot id, when present.
+    pub parent_snapshot_id: Option<i64>,
     /// Summary properties.
     pub summary: BTreeMap<String, String>,
+}
+
+/// One entry in Iceberg metadata snapshot-log (M9-3B).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergSnapshotLogEntry {
+    /// Commit timestamp in milliseconds since Unix epoch.
+    pub timestamp_ms: i64,
+    /// Snapshot id recorded at that timestamp.
+    pub snapshot_id: i64,
+}
+
+/// A named Iceberg ref (refs.<name>), branch or tag (M9-3B read-only parse).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergRef {
+    /// Snapshot id this ref points to.
+    pub snapshot_id: i64,
+    /// Optional ref type (branch / tag).
+    pub ref_type: Option<String>,
 }
 
 /// One field in an Iceberg partition spec.
@@ -118,6 +144,17 @@ fn optional_str(obj: &Value, key: &str, what: &str) -> Result<Option<String>> {
 fn to_i32(value: i64, what: &str) -> Result<i32> {
     i32::try_from(value)
         .map_err(|_| Error::invalid_argument(format!("{what} value {value} is out of range")))
+}
+
+/// How an Iceberg scan picks its snapshot (M9-3B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SnapshotSelector {
+    /// Use current-snapshot-id.
+    Current,
+    /// Exact snapshot-id (VERSION AS OF).
+    ById(i64),
+    /// Latest snapshot-log entry with timestamp-ms <= this value.
+    AsOfTimestampMs(i64),
 }
 
 /// Parse Iceberg metadata.json bytes.
@@ -222,12 +259,30 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
                     }
                 }
             }
+            let timestamp_ms = match snapshot.get("timestamp-ms") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_i64().ok_or_else(|| {
+                    Error::invalid_argument(
+                        "Iceberg snapshot field timestamp-ms must be an integer",
+                    )
+                })?),
+            };
+            let parent_snapshot_id = match snapshot.get("parent-snapshot-id") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_i64().ok_or_else(|| {
+                    Error::invalid_argument(
+                        "Iceberg snapshot field parent-snapshot-id must be an integer",
+                    )
+                })?),
+            };
             snapshots.insert(
                 snapshot_id,
                 IcebergSnapshot {
                     snapshot_id,
                     manifest_list,
                     schema_id,
+                    timestamp_ms,
+                    parent_snapshot_id,
                     summary,
                 },
             );
@@ -311,6 +366,38 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
             "Iceberg metadata current-snapshot-id {current} is missing"
         )));
     }
+    let mut snapshot_log = Vec::new();
+    if let Some(list) = file.get("snapshot-log") {
+        let list = list.as_array().ok_or_else(|| {
+            Error::invalid_argument("Iceberg metadata field snapshot-log must be an array")
+        })?;
+        for entry in list {
+            let what = "Iceberg snapshot-log entry";
+            let timestamp_ms = required_i64(entry, "timestamp-ms", what)?;
+            let snapshot_id = required_i64(entry, "snapshot-id", what)?;
+            snapshot_log.push(IcebergSnapshotLogEntry {
+                timestamp_ms,
+                snapshot_id,
+            });
+        }
+    }
+
+    let mut refs = BTreeMap::new();
+    if let Some(Value::Object(map)) = file.get("refs") {
+        for (name, value) in map {
+            let what = "Iceberg ref";
+            let snapshot_id = required_i64(value, "snapshot-id", what)?;
+            let ref_type = optional_str(value, "type", what)?;
+            refs.insert(
+                name.clone(),
+                IcebergRef {
+                    snapshot_id,
+                    ref_type,
+                },
+            );
+        }
+    }
+
     Ok(IcebergTableMetadata {
         format_version,
         table_uuid,
@@ -321,6 +408,8 @@ pub fn parse_metadata_json(bytes: &[u8]) -> Result<IcebergTableMetadata> {
         partition_specs,
         current_snapshot_id: current_snapshot_id.filter(|&id| id != -1),
         snapshots,
+        snapshot_log,
+        refs,
     })
 }
 
@@ -342,6 +431,54 @@ impl IcebergTableMetadata {
     pub fn current_snapshot(&self) -> Option<&IcebergSnapshot> {
         self.current_snapshot_id
             .and_then(|id| self.snapshots.get(&id))
+    }
+
+    /// Select a snapshot by exact snapshot-id (VERSION AS OF).
+    pub fn snapshot_as_of_version(&self, snapshot_id: i64) -> Result<&IcebergSnapshot> {
+        self.snapshots.get(&snapshot_id).ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "Iceberg snapshot-id {snapshot_id} not found in table metadata"
+            ))
+        })
+    }
+
+    /// Select a snapshot for FOR SYSTEM_TIME AS OF / TIMESTAMP AS OF.
+    ///
+    /// Picks the latest snapshot-log entry whose timestamp-ms <= ts, then
+    /// resolves that snapshot-id. Missing log, no matching entry, or a dangling
+    /// snapshot-id are hard errors (never silently fall back to current).
+    pub fn snapshot_as_of_timestamp_ms(&self, ts: i64) -> Result<&IcebergSnapshot> {
+        if self.snapshot_log.is_empty() {
+            return Err(Error::invalid_argument(
+                "Iceberg metadata has no snapshot-log; cannot select snapshot by timestamp",
+            ));
+        }
+        let mut chosen: Option<&IcebergSnapshotLogEntry> = None;
+        for entry in &self.snapshot_log {
+            if entry.timestamp_ms <= ts {
+                chosen = Some(match chosen {
+                    Some(prev) if entry.timestamp_ms < prev.timestamp_ms => prev,
+                    _ => entry,
+                });
+            }
+        }
+        let entry = chosen.ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "no Iceberg snapshot-log entry with timestamp-ms <= {ts}"
+            ))
+        })?;
+        self.snapshot_as_of_version(entry.snapshot_id)
+    }
+
+    /// Resolve a SnapshotSelector to a concrete snapshot.
+    pub fn select_snapshot(&self, selector: SnapshotSelector) -> Result<&IcebergSnapshot> {
+        match selector {
+            SnapshotSelector::Current => self
+                .current_snapshot()
+                .ok_or_else(|| Error::invalid_argument("Iceberg table has no current snapshot")),
+            SnapshotSelector::ById(id) => self.snapshot_as_of_version(id),
+            SnapshotSelector::AsOfTimestampMs(ts) => self.snapshot_as_of_timestamp_ms(ts),
+        }
     }
 
     /// Map the current schema to Arrow.
@@ -523,6 +660,8 @@ mod tests {
             )]),
             current_snapshot_id: None,
             snapshots: BTreeMap::new(),
+            snapshot_log: Vec::new(),
+            refs: BTreeMap::new(),
         };
         let error = meta.current_schema().unwrap_err();
         assert!(error.to_string().contains("current-schema-id 7"));
@@ -558,5 +697,88 @@ mod tests {
         assert_eq!(spec.fields[0].field_id, 1000);
         assert_eq!(spec.fields[0].name, "region");
         assert_eq!(spec.fields[0].transform, "identity");
+    }
+
+    #[test]
+    fn snapshot_as_of_version_and_timestamp_ms() {
+        let json = br#"{
+          "format-version": 2,
+          "location": "file:///tmp/t",
+          "current-schema-id": 0,
+          "schemas": [{"schema-id": 0, "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"}
+          ]}],
+          "current-snapshot-id": 20,
+          "snapshots": [
+            {"snapshot-id": 10, "timestamp-ms": 1000, "manifest-list": "file:///tmp/t/m10.avro", "schema-id": 0},
+            {"snapshot-id": 20, "timestamp-ms": 2000, "parent-snapshot-id": 10, "manifest-list": "file:///tmp/t/m20.avro", "schema-id": 0}
+          ],
+          "snapshot-log": [
+            {"timestamp-ms": 1000, "snapshot-id": 10},
+            {"timestamp-ms": 2000, "snapshot-id": 20}
+          ],
+          "refs": {
+            "main": {"snapshot-id": 20, "type": "branch"},
+            "old": {"snapshot-id": 10, "type": "tag"}
+          }
+        }"#;
+        let meta = parse_metadata_json(json).unwrap();
+        assert_eq!(meta.snapshots.get(&10).unwrap().timestamp_ms, Some(1000));
+        assert_eq!(
+            meta.snapshots.get(&20).unwrap().parent_snapshot_id,
+            Some(10)
+        );
+        assert_eq!(meta.snapshot_log.len(), 2);
+        assert_eq!(meta.refs.get("main").unwrap().snapshot_id, 20);
+        assert_eq!(meta.snapshot_as_of_version(10).unwrap().snapshot_id, 10);
+        assert_eq!(
+            meta.snapshot_as_of_timestamp_ms(1000).unwrap().snapshot_id,
+            10
+        );
+        assert_eq!(
+            meta.snapshot_as_of_timestamp_ms(1500).unwrap().snapshot_id,
+            10
+        );
+        assert_eq!(
+            meta.snapshot_as_of_timestamp_ms(2000).unwrap().snapshot_id,
+            20
+        );
+        assert_eq!(
+            meta.snapshot_as_of_timestamp_ms(9999).unwrap().snapshot_id,
+            20
+        );
+        assert!(meta.snapshot_as_of_timestamp_ms(999).is_err());
+        assert!(meta.snapshot_as_of_version(99).is_err());
+        assert_eq!(
+            meta.select_snapshot(SnapshotSelector::ById(10))
+                .unwrap()
+                .snapshot_id,
+            10
+        );
+        assert_eq!(
+            meta.select_snapshot(SnapshotSelector::Current)
+                .unwrap()
+                .snapshot_id,
+            20
+        );
+    }
+
+    #[test]
+    fn snapshot_as_of_timestamp_requires_snapshot_log() {
+        let json = br#"{
+          "format-version": 2,
+          "location": "file:///tmp/t",
+          "current-schema-id": 0,
+          "schemas": [{"schema-id": 0, "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"}
+          ]}],
+          "current-snapshot-id": 10,
+          "snapshots": [
+            {"snapshot-id": 10, "timestamp-ms": 1000, "manifest-list": "file:///tmp/t/m.avro", "schema-id": 0}
+          ]
+        }"#;
+        let meta = parse_metadata_json(json).unwrap();
+        let err = meta.snapshot_as_of_timestamp_ms(1000).unwrap_err();
+        assert!(err.to_string().contains("snapshot-log"));
     }
 }

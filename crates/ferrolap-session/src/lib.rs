@@ -2555,6 +2555,8 @@ mod jdbc_metadata_planning_tests;
 #[cfg(test)]
 mod m9_2a_s3_tests;
 #[cfg(test)]
+mod m9_3b_time_travel_tests;
+#[cfg(test)]
 mod m9_iceberg_tests;
 #[cfg(test)]
 mod mysql_function_tests;
