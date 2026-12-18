@@ -23,10 +23,10 @@ use object_store::ObjectStore;
 use uuid::Uuid;
 
 use crate::handle::RowHandle;
-use crate::objects::{get_object, put_create};
+use crate::objects::put_create;
 use crate::pk_index::{PkIndexEntry, encode_pk_index, merge_indexes};
-use crate::segment::{DEFAULT_PAGE_ROWS, decode_row_segment, encode_row_segment};
-use crate::snapshot::{load_pk_indexes, load_resolved, row_segment_paths};
+use crate::segment::{DEFAULT_PAGE_ROWS, encode_row_segment};
+use crate::snapshot::{load_pk_indexes_cached, load_resolved, row_segment_paths};
 use crate::writer::uuid_v7_millis;
 
 /// 活跃 RowSegment 数达到该阈值时触发行存 Compaction（模块内常量，不新增配置键）。
@@ -79,7 +79,12 @@ pub(crate) async fn compact_row_files(
         ));
     }
 
-    let indexes = load_pk_indexes(handle.store.as_ref(), &resolved.manifests).await?;
+    let indexes = load_pk_indexes_cached(
+        handle.store.as_ref(),
+        &resolved.manifests,
+        Some(&handle.cache),
+    )
+    .await?;
     let merged = merge_indexes(&indexes);
     let segment_paths = row_segment_paths(&resolved.manifests)?;
 
@@ -95,13 +100,15 @@ pub(crate) async fn compact_row_files(
             Error::internal(format!("PkIndex 指向缺失的 RowSegment: {}", entry.file_id))
         })?;
         let cache_key = (entry.file_id, entry.page);
-        let page = if let Some(page) = page_cache.get(&cache_key) {
-            page
-        } else {
-            let bytes = get_object(handle.store.as_ref(), path).await?;
-            let segment = decode_row_segment(&bytes)?;
-            let page = segment.read_page(entry.page as usize)?;
-            page_cache.entry(cache_key).or_insert(page)
+        if let std::collections::hash_map::Entry::Vacant(slot) = page_cache.entry(cache_key) {
+            let page = handle
+                .cache
+                .load_page(handle.store.as_ref(), entry.file_id, path, entry.page)
+                .await?;
+            slot.insert(page);
+        }
+        let Some(page) = page_cache.get(&cache_key) else {
+            return Err(Error::internal("Compaction 页缓存缺失"));
         };
         if entry.row as usize >= page.num_rows() {
             return Err(Error::internal(format!(
