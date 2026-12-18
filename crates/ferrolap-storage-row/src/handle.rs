@@ -11,7 +11,7 @@ use ferrolap_catalog::{MetaStore, ReadOptions, TableMeta, table_head_key};
 use ferrolap_common::{ColumnId, Error, Result, TxnId};
 use ferrolap_storage_api::{
     DataFileEntry, FileColumnStats, Manifest, ManifestKind, PendingCommit, PlannedFile,
-    PointLookup, Precision, PruningMetrics, PushdownKind, ResolvedSnapshot, RowStore, ScanPlan,
+    PointLookup, Precision, PruningMetrics, ResolvedSnapshot, RowStore, ScanPlan, ScanPredicate,
     ScanRequest, SendableBatchStream, TableHandle, TableHead, TableReader, TableScanStats,
     TableWriter, WriteOptions, WriteSource, decode_table_head,
 };
@@ -22,8 +22,14 @@ use object_store::path::Path;
 use crate::cache::RowServingCache;
 use crate::keys::encode_key_batch;
 use crate::pk_index::{PkIndexEntry, merge_indexes};
+use crate::prune::{
+    classify_pushdown, derive_target_buckets, extract_pk_ranges, keep_segment_bucket,
+    prune_live_indices, prune_row_segments,
+};
 use crate::schema::schema_of;
-use crate::snapshot::{load_pk_indexes_cached, load_resolved, row_segment_paths};
+use crate::snapshot::{
+    load_pk_indexes_cached, load_resolved, row_segment_entries, row_segment_paths,
+};
 use crate::writer::RowWriter;
 
 /// 行存表句柄。
@@ -202,12 +208,15 @@ struct RowReader {
 
 impl TableReader for RowReader {
     fn plan(&self, req: &ScanRequest) -> Result<ScanPlan> {
-        let files = row_data_files(&self.bound.manifests);
-        let bytes: u64 = files.iter().map(|file| file.file_size).sum();
-        let rows: u64 = files.iter().map(|file| file.num_rows).sum();
-        let count = files.len().min(req.target_partitions.max(1)).max(1);
+        let all_files = row_data_files(&self.bound.manifests);
+        let bytes_before: u64 = all_files.iter().map(|file| file.file_size).sum();
+        let target_buckets = derive_target_buckets(&self.table, &req.predicates);
+        let kept_files = prune_row_segments(&all_files, target_buckets.as_ref());
+        let bytes_after: u64 = kept_files.iter().map(|file| file.file_size).sum();
+        let rows_after: u64 = kept_files.iter().map(|file| file.num_rows).sum();
+        let count = kept_files.len().min(req.target_partitions.max(1)).max(1);
         let mut file_groups = vec![Vec::new(); count];
-        for (index, file) in files.iter().enumerate() {
+        for (index, file) in kept_files.iter().enumerate() {
             file_groups[index % count].push(PlannedFile {
                 path: Path::from(file.path.as_str()),
                 size: file.file_size,
@@ -222,21 +231,21 @@ impl TableReader for RowReader {
                 row_groups: None,
             });
         }
-        let _ = &self.table;
+        let pushdown = classify_pushdown(&self.table, &req.predicates);
         Ok(ScanPlan {
             file_groups,
-            pushdown: vec![PushdownKind::Unsupported; req.predicates.len()],
+            pushdown,
             pruning: PruningMetrics {
                 manifests_before: self.bound.manifests.len() as u32,
                 manifests_after: self.bound.manifests.len() as u32,
-                files_before: files.len() as u32,
-                files_after: files.len() as u32,
-                bytes_before: bytes,
-                bytes_after: bytes,
+                files_before: all_files.len() as u32,
+                files_after: kept_files.len() as u32,
+                bytes_before,
+                bytes_after,
             },
             statistics: TableScanStats {
-                est_rows: Precision::Exact(rows),
-                bytes: Precision::Exact(bytes),
+                est_rows: Precision::Exact(rows_after),
+                bytes: Precision::Exact(bytes_after),
                 columns: Vec::new(),
             },
             output_order: None,
@@ -251,6 +260,8 @@ impl TableReader for RowReader {
         let bound = Arc::clone(&self.bound);
         let table = self.table.clone();
         let cache = Arc::clone(&self.cache);
+        let predicates = req.predicates;
+        let limit = req.limit;
         let stream = stream::once(async move {
             scan_snapshot(
                 store.as_ref(),
@@ -258,6 +269,8 @@ impl TableReader for RowReader {
                 &schema,
                 bound.as_ref(),
                 &projection,
+                &predicates,
+                limit,
                 &cache,
             )
             .await
@@ -294,17 +307,32 @@ fn row_data_files(manifests: &[Manifest]) -> Vec<&DataFileEntry> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scan_snapshot(
     store: &dyn ObjectStore,
-    _table: &TableMeta,
+    table: &TableMeta,
     schema: &SchemaRef,
     snapshot: &ResolvedSnapshot,
     projection: &[usize],
+    predicates: &[ScanPredicate],
+    limit: Option<usize>,
     cache: &RowServingCache,
 ) -> Result<RecordBatch> {
+    // 仅在无谓词时启用扫描层 LIMIT 早停；存在谓词时交由上层 FilterExec 过滤后再截断。
+    let early_limit = if predicates.is_empty() { limit } else { None };
+    if early_limit == Some(0) {
+        return empty_projected(schema, projection, 0);
+    }
+
+    let pk_ranges = extract_pk_ranges(table, schema, predicates)?;
+    if matches!(&pk_ranges, Some(ranges) if ranges.is_empty()) {
+        return empty_projected(schema, projection, 0);
+    }
+
+    let target_buckets = derive_target_buckets(table, predicates);
     let indexes = load_pk_indexes_cached(store, &snapshot.manifests, Some(cache)).await?;
     let merged = merge_indexes(&indexes);
-    let paths = row_segment_paths(&snapshot.manifests)?;
+    let segments = row_segment_entries(&snapshot.manifests)?;
     let mut live: Vec<(Vec<u8>, PkIndexEntry)> = merged
         .into_iter()
         .filter(|(_, entry)| entry.is_live())
@@ -315,26 +343,49 @@ async fn scan_snapshot(
         return empty_projected(schema, projection, 0);
     }
 
+    let matched_slices = match &pk_ranges {
+        None => vec![0..live.len()],
+        Some(ranges) => prune_live_indices(&live, ranges),
+    };
+    if matched_slices.is_empty() {
+        return empty_projected(schema, projection, 0);
+    }
+
     let mut local: HashMap<(UuidKey, u32), RecordBatch> = HashMap::new();
-    let mut rows: Vec<RecordBatch> = Vec::with_capacity(live.len());
-    for (_, entry) in &live {
-        let path = paths
-            .get(&entry.file_id)
-            .ok_or_else(|| Error::internal(format!("PkIndex 引用了未知段 {}", entry.file_id)))?;
-        let key = (UuidKey(entry.file_id), entry.page);
-        if let std::collections::hash_map::Entry::Vacant(slot) = local.entry(key) {
-            let page = cache
-                .load_page(store, entry.file_id, path, entry.page)
-                .await?;
-            slot.insert(page);
+    let mut rows: Vec<RecordBatch> = Vec::new();
+    'outer: for slice in matched_slices {
+        for (_, entry) in &live[slice] {
+            if let Some(max_rows) = early_limit
+                && rows.len() >= max_rows
+            {
+                break 'outer;
+            }
+            let seg = segments
+                .get(&entry.file_id)
+                .ok_or_else(|| Error::internal(format!("PkIndex 引用了未知段 {}", entry.file_id)))?;
+            // 分桶裁剪落点：在加载页之前跳过 bucket_id > 0 且不在目标集合中的段，
+            // 存量 bucket_id == 0 段永远保留。
+            if !keep_segment_bucket(seg.bucket_id, target_buckets.as_ref()) {
+                continue;
+            }
+            let key = (UuidKey(entry.file_id), entry.page);
+            if let std::collections::hash_map::Entry::Vacant(slot) = local.entry(key) {
+                let page = cache
+                    .load_page(store, entry.file_id, &seg.path, entry.page)
+                    .await?;
+                slot.insert(page);
+            }
+            let Some(page) = local.get(&key) else {
+                return Err(Error::internal("扫描页缓存缺失"));
+            };
+            if entry.row as usize >= page.num_rows() {
+                return Err(Error::internal("PkIndex 行号超出页范围"));
+            }
+            rows.push(page.slice(entry.row as usize, 1));
         }
-        let Some(page) = local.get(&key) else {
-            return Err(Error::internal("扫描页缓存缺失"));
-        };
-        if entry.row as usize >= page.num_rows() {
-            return Err(Error::internal("PkIndex 行号超出页范围"));
-        }
-        rows.push(page.slice(entry.row as usize, 1));
+    }
+    if rows.is_empty() {
+        return empty_projected(schema, projection, 0);
     }
     let full = concat_row_batches(schema, &rows)?;
     project_batch(&full, schema, projection)
