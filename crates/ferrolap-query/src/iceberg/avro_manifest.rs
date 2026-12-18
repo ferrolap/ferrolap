@@ -869,15 +869,12 @@ fn write_manifest_avro_with_schema(
                         Some(v) => Value::Union(1, Box::new(Value::String(v.clone()))),
                         None => Value::Union(0, Box::new(Value::Null)),
                     };
-                    let int_part = |name: &str| match entry
-                        .file
-                        .partition
-                        .get(name)
-                        .map(|v| v.parse::<i32>())
-                    {
-                        Some(Ok(v)) => Value::Union(1, Box::new(Value::Int(v))),
-                        _ => Value::Union(0, Box::new(Value::Null)),
-                    };
+                    let int_part =
+                        |name: &str| match entry.file.partition.get(name).map(|v| v.parse::<i32>())
+                        {
+                            Some(Ok(v)) => Value::Union(1, Box::new(Value::Int(v))),
+                            _ => Value::Union(0, Box::new(Value::Null)),
+                        };
                     Value::Record(vec![
                         ("region".to_owned(), region),
                         ("bucket".to_owned(), int_part("bucket")),

@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Date32Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray};
+use datafusion::arrow::array::{
+    Date32Array, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::logical_expr::{Expr, col, lit};
@@ -1496,10 +1498,7 @@ fn write_groups_table(
         let path = metadata_dir.join(format!("m{i}.avro"));
         std::fs::write(&path, &bytes).unwrap();
         let (lo, hi) = match summary {
-            PartSummary::Str(s) => (
-                encode_bound_string(s),
-                encode_bound_string(s),
-            ),
+            PartSummary::Str(s) => (encode_bound_string(s), encode_bound_string(s)),
             PartSummary::I32(v) => (encode_bound_i32(*v), encode_bound_i32(*v)),
         };
         manifests.push(super::ManifestFileEntry {
@@ -1941,12 +1940,7 @@ async fn m9_3c_local_bucket_eq_pruned_matches_full_scan_range_keeps() {
     ctx.register_table("t", Arc::clone(&provider)).unwrap();
     let state = ctx.state();
     let _ = provider
-        .scan(
-            &state,
-            None,
-            &[col("region").eq(lit(1i64))],
-            None,
-        )
+        .scan(&state, None, &[col("region").eq(lit(1i64))], None)
         .await
         .unwrap();
     let m = iceberg_provider(&provider).last_prune_metrics();
