@@ -934,8 +934,10 @@ mod tests {
             let SetExpr::Select(select) = body.as_ref() else {
                 panic!("expected select");
             };
-            let TableFactor::Table { version: Some(version), .. } =
-                &select.from[0].relation
+            let TableFactor::Table {
+                version: Some(version),
+                ..
+            } = &select.from[0].relation
             else {
                 panic!("expected table version clause");
             };

@@ -15,13 +15,13 @@ pub use information_schema::{
 mod files;
 mod float_cmp;
 mod identifiers;
-mod table_version;
 mod insert;
 mod metadata_cache;
 mod pk_lookup;
 mod point_lookup_exec;
 mod pushdown;
 mod scan_exec;
+mod table_version;
 mod variables;
 
 pub use metadata_cache::{CountingMetadataCache, MetadataCacheMetrics};

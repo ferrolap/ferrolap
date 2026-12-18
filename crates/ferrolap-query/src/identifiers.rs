@@ -87,20 +87,14 @@ pub(super) type TableRefs = BTreeMap<ObjectName, SnapshotSelector>;
 // Version clauses are folded into SnapshotSelector and stripped from the AST
 // before DataFusion planning. Conflicting selectors for the same table name in
 // one statement are rejected.
-pub(super) fn resolve_tables(
-    query: &mut Query,
-    database: Option<&str>,
-) -> Result<TableRefs> {
+pub(super) fn resolve_tables(query: &mut Query, database: Option<&str>) -> Result<TableRefs> {
     collect_tables(query, None, database)
 }
 
 // Like `resolve_tables`, but also qualifies every unqualified catalog table with
 // the view's own database, so a view binds and plans the same way no matter
 // which database (if any) the caller has selected. CTE names keep their scope.
-pub(super) fn resolve_view_tables(
-    query: &mut Query,
-    database: &str,
-) -> Result<TableRefs> {
+pub(super) fn resolve_view_tables(query: &mut Query, database: &str) -> Result<TableRefs> {
     collect_tables(query, Some(Ident::new(database)), None)
 }
 

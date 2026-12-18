@@ -473,9 +473,9 @@ impl IcebergTableMetadata {
     /// Resolve a SnapshotSelector to a concrete snapshot.
     pub fn select_snapshot(&self, selector: SnapshotSelector) -> Result<&IcebergSnapshot> {
         match selector {
-            SnapshotSelector::Current => self.current_snapshot().ok_or_else(|| {
-                Error::invalid_argument("Iceberg table has no current snapshot")
-            }),
+            SnapshotSelector::Current => self
+                .current_snapshot()
+                .ok_or_else(|| Error::invalid_argument("Iceberg table has no current snapshot")),
             SnapshotSelector::ById(id) => self.snapshot_as_of_version(id),
             SnapshotSelector::AsOfTimestampMs(ts) => self.snapshot_as_of_timestamp_ms(ts),
         }
@@ -724,14 +724,29 @@ mod tests {
         }"#;
         let meta = parse_metadata_json(json).unwrap();
         assert_eq!(meta.snapshots.get(&10).unwrap().timestamp_ms, Some(1000));
-        assert_eq!(meta.snapshots.get(&20).unwrap().parent_snapshot_id, Some(10));
+        assert_eq!(
+            meta.snapshots.get(&20).unwrap().parent_snapshot_id,
+            Some(10)
+        );
         assert_eq!(meta.snapshot_log.len(), 2);
         assert_eq!(meta.refs.get("main").unwrap().snapshot_id, 20);
         assert_eq!(meta.snapshot_as_of_version(10).unwrap().snapshot_id, 10);
-        assert_eq!(meta.snapshot_as_of_timestamp_ms(1000).unwrap().snapshot_id, 10);
-        assert_eq!(meta.snapshot_as_of_timestamp_ms(1500).unwrap().snapshot_id, 10);
-        assert_eq!(meta.snapshot_as_of_timestamp_ms(2000).unwrap().snapshot_id, 20);
-        assert_eq!(meta.snapshot_as_of_timestamp_ms(9999).unwrap().snapshot_id, 20);
+        assert_eq!(
+            meta.snapshot_as_of_timestamp_ms(1000).unwrap().snapshot_id,
+            10
+        );
+        assert_eq!(
+            meta.snapshot_as_of_timestamp_ms(1500).unwrap().snapshot_id,
+            10
+        );
+        assert_eq!(
+            meta.snapshot_as_of_timestamp_ms(2000).unwrap().snapshot_id,
+            20
+        );
+        assert_eq!(
+            meta.snapshot_as_of_timestamp_ms(9999).unwrap().snapshot_id,
+            20
+        );
         assert!(meta.snapshot_as_of_timestamp_ms(999).is_err());
         assert!(meta.snapshot_as_of_version(99).is_err());
         assert_eq!(

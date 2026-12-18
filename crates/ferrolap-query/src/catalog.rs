@@ -57,11 +57,14 @@ pub(super) async fn bind_tables(
     let mut information_schema_tables = BTreeSet::new();
     let mut external_tables: BTreeMap<(String, String, String), Arc<dyn TableProvider>> =
         BTreeMap::new();
-    let mut stack: Vec<(ObjectName, crate::iceberg::SnapshotSelector, Vec<(String, String)>)> =
-        references
-            .into_iter()
-            .map(|(name, selector)| (name, selector, Vec::new()))
-            .collect();
+    let mut stack: Vec<(
+        ObjectName,
+        crate::iceberg::SnapshotSelector,
+        Vec<(String, String)>,
+    )> = references
+        .into_iter()
+        .map(|(name, selector)| (name, selector, Vec::new()))
+        .collect();
     while let Some((name, selector, path)) = stack.pop() {
         let (mut db_name, mut table_name) = resolve_names(name.clone(), database)?;
         if information_schema::matches_schema_name(&db_name) {

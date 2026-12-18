@@ -51,9 +51,7 @@ fn fold_timestamp_ms(expr: &Expr) -> Result<i64> {
             parse_timestamp_literal_to_ms(&s)
         }
         Expr::Cast {
-            expr,
-            data_type,
-            ..
+            expr, data_type, ..
         } => {
             ensure_timestamp_type(data_type)?;
             fold_timestamp_ms(expr)
@@ -80,9 +78,7 @@ fn fold_i64_literal(expr: &Expr) -> Result<i64> {
     match expr {
         Expr::Value(ValueWithSpan { value, .. }) => match value {
             Value::Number(raw, _) => parse_i64(raw),
-            _ => Err(Error::invalid_argument(
-                "expected an integer literal",
-            )),
+            _ => Err(Error::invalid_argument("expected an integer literal")),
         },
         Expr::UnaryOp { op, expr } => {
             use sqlparser::ast::UnaryOperator;
@@ -95,7 +91,9 @@ fn fold_i64_literal(expr: &Expr) -> Result<i64> {
                 )),
             }
         }
-        Expr::Cast { expr, data_type, .. } => {
+        Expr::Cast {
+            expr, data_type, ..
+        } => {
             // Allow CAST(n AS BIGINT) style folds.
             match data_type {
                 SqlDataType::Int(_)
@@ -139,9 +137,8 @@ fn value_as_string(value: &Value) -> Result<String> {
 }
 
 fn parse_i64(raw: &str) -> Result<i64> {
-    raw.parse::<i64>().map_err(|_| {
-        Error::invalid_argument(format!("invalid integer literal '{raw}'"))
-    })
+    raw.parse::<i64>()
+        .map_err(|_| Error::invalid_argument(format!("invalid integer literal '{raw}'")))
 }
 
 /// Parse a timestamp / date literal into Unix epoch milliseconds (UTC).
@@ -161,7 +158,9 @@ fn parse_timestamp_literal_to_ms(raw: &str) -> Result<i64> {
         && s.len() > 10
     {
         // fall through to date parse below
-    } else if s.chars().all(|c| c.is_ascii_digit() || (c == '-' && s.starts_with('-')))
+    } else if s
+        .chars()
+        .all(|c| c.is_ascii_digit() || (c == '-' && s.starts_with('-')))
         && !s.contains('-')
         || (s.starts_with('-') && s[1..].chars().all(|c| c.is_ascii_digit()))
     {
@@ -244,7 +243,9 @@ fn parse_timestamp_literal_to_ms(raw: &str) -> Result<i64> {
     }
 
     let days = days_from_civil(year, month, day).ok_or_else(|| {
-        Error::invalid_argument(format!("invalid calendar date in timestamp literal '{raw}'"))
+        Error::invalid_argument(format!(
+            "invalid calendar date in timestamp literal '{raw}'"
+        ))
     })?;
     let secs = i64::from(days) * 86_400
         + i64::from(hour) * 3_600
@@ -277,10 +278,7 @@ mod tests {
 
     #[test]
     fn parses_date_and_timestamp_literals() {
-        assert_eq!(
-            parse_timestamp_literal_to_ms("1970-01-01").unwrap(),
-            0
-        );
+        assert_eq!(parse_timestamp_literal_to_ms("1970-01-01").unwrap(), 0);
         assert_eq!(
             parse_timestamp_literal_to_ms("1970-01-01 00:00:01").unwrap(),
             1_000
@@ -330,5 +328,4 @@ mod tests {
         let err = table_version_to_selector(&TableVersion::TimestampAsOf(expr)).unwrap_err();
         assert!(err.to_string().contains("constant-folded") || err.to_string().contains("literal"));
     }
-
-    }
+}

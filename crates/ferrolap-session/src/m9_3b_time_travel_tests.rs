@@ -11,7 +11,7 @@ use ferrolap_query::iceberg::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestEntryWrite,
     ManifestFileEntry, write_manifest_avro, write_manifest_list_avro,
 };
-use ferrolap_query::iceberg::{invalidate_catalog, global_cache};
+use ferrolap_query::iceberg::{global_cache, invalidate_catalog};
 use parquet::arrow::ArrowWriter;
 
 use crate::Engine;
@@ -169,7 +169,11 @@ async fn column_i64(session: &crate::EmbeddedSession<'_>, sql: &str, column: &st
     values
 }
 
-async fn expect_err_kind(session: &crate::EmbeddedSession<'_>, sql: &str, kind: ErrorKind) -> String {
+async fn expect_err_kind(
+    session: &crate::EmbeddedSession<'_>,
+    sql: &str,
+    kind: ErrorKind,
+) -> String {
     match session.execute_sql(sql).await {
         Ok(_) => panic!("expected error for {sql}"),
         Err(err) => {
@@ -355,7 +359,10 @@ async fn m9_3b_unsupported_and_error_paths() {
         ErrorKind::InvalidArgument,
     )
     .await;
-    assert!(msg.contains("timestamp-ms") || msg.contains("snapshot-log"), "{msg}");
+    assert!(
+        msg.contains("timestamp-ms") || msg.contains("snapshot-log"),
+        "{msg}"
+    );
 
     // Non-literal timestamp.
     let msg = expect_err_kind(
@@ -381,7 +388,10 @@ async fn m9_3b_unsupported_and_error_paths() {
         ErrorKind::Unsupported,
     )
     .await;
-    assert!(msg.contains("internal") || msg.contains("Unsupported") || msg.contains("unsupported"), "{msg}");
+    assert!(
+        msg.contains("internal") || msg.contains("Unsupported") || msg.contains("unsupported"),
+        "{msg}"
+    );
 
     session
         .execute_sql("DROP EXTERNAL CATALOG ice3e")
@@ -413,7 +423,10 @@ async fn m9_3b_function_form_unsupported_at_parse_or_bind() {
         Ok(_) => panic!("expected unsupported AT(...)"),
         Err(err) => {
             assert!(
-                matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::Parse | ErrorKind::InvalidArgument),
+                matches!(
+                    err.kind(),
+                    ErrorKind::Unsupported | ErrorKind::Parse | ErrorKind::InvalidArgument
+                ),
                 "{err:?}"
             );
         }
