@@ -169,7 +169,8 @@ fn parse_i64(raw: &str) -> Result<i64> {
 /// 时间部分末尾可带可选时区后缀：`Z`/`z`，或数值偏移 `±HH`、`±HHMM`、`±HH:MM`、
 /// `±HHMMSS`、`±HH:MM:SS`。没有时区后缀的字面量按 UTC 解释；带数值偏移的字面量
 /// 按偏移换算成 UTC 毫秒（UTC = 墙钟 - 偏移），不会静默丢掉偏移。
-/// 非法或超出范围的偏移返回明确错误。
+/// 非法或超出范围的偏移返回明确错误。命名时区与非 ASCII 的正负号不受支持，
+/// 无论是否带小数秒，都返回明确错误。
 fn parse_timestamp_literal_to_ms(raw: &str) -> Result<i64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -236,6 +237,14 @@ fn parse_timestamp_literal_to_ms(raw: &str) -> Result<i64> {
             })?;
         }
         if let Some(frac) = frac {
+            // 小数秒必须是非空的纯 ASCII 数字；数字之后的任何内容（命名时区、
+            // 非 ASCII 正负号、其他尾随字符）都返回明确错误，不能截掉。
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::invalid_argument(format!(
+                    "invalid fractional seconds in timestamp literal '{raw}'"
+                )));
+            }
+            // 超过 3 位的纯数字小数秒按毫秒截断。
             let digits: String = frac.chars().take(3).collect();
             let padded = format!("{:0<3}", digits);
             millis = padded.parse().map_err(|_| {
@@ -479,6 +488,52 @@ mod tests {
                 err.kind(),
                 &ferrolap_common::ErrorKind::InvalidArgument,
                 "{literal}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_seconds_trailing_content_errors() {
+        // 小数秒有 3 位及以上数字时，后面的命名时区、Unicode 减号、全角加号
+        // 以及其他非数字内容都必须报错，不能被截掉。
+        for literal in [
+            "1970-01-01 08:00:01.500 Asia/Shanghai",
+            "1970-01-01T08:00:01.500 Asia/Shanghai",
+            "1970-01-01 08:00:01.500123 Asia/Shanghai",
+            "1970-01-01 00:00:01.500\u{2212}08:00",
+            "1970-01-01 00:00:01.500\u{ff0b}08:00",
+            "1970-01-01 00:00:01.500 \u{2212}08:00",
+            "1970-01-01 08:00:01.500abc",
+            "1970-01-01 08:00:01.500 [Asia/Shanghai]",
+            "1970-01-01 08:00:01.500.",
+            "1970-01-01 08:00:01.500123abc",
+            "1970-01-01 08:00:01.500Zx",
+            "1970-01-01 08:00:01.",
+            // 对照：没有小数秒、小数不足 3 位时，命名时区同样报错。
+            "1970-01-01 08:00:01 Asia/Shanghai",
+            "1970-01-01 08:00:01.5 Asia/Shanghai",
+            "1970-01-01 00:00:01\u{2212}08:00",
+            "1970-01-01 00:00:01.5\u{ff0b}08:00",
+        ] {
+            let err = parse_timestamp_literal_to_ms(literal).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &ferrolap_common::ErrorKind::InvalidArgument,
+                "{literal}: {err}"
+            );
+        }
+
+        // 超过 3 位的纯数字小数秒仍按毫秒截断，成功解析。
+        for (literal, expected) in [
+            ("1970-01-01 00:00:01.500999", 1_500),
+            ("1970-01-01 00:00:01.5009999Z", 1_500),
+            ("1970-01-01 08:00:01.500999+08:00", 1_500),
+            ("1970-01-01 00:00:01.5", 1_500),
+        ] {
+            assert_eq!(
+                parse_timestamp_literal_to_ms(literal).unwrap(),
+                expected,
+                "{literal}"
             );
         }
     }

@@ -627,3 +627,71 @@ async fn m9_3b_conflicting_versions_across_quoted_spellings() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn m9_3b_fractional_seconds_trailing_content_errors() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let tmp = std::env::temp_dir().join(format!("m9-3b-frac-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let warehouse = tmp.join("wh");
+    write_two_snapshot_table(&warehouse.join("ns").join("t"));
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice3fr PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            warehouse.display()
+        ))
+        .await
+        .unwrap();
+
+    // 复审复现：小数秒有 3 位及以上数字时，后面的命名时区、Unicode 减号、
+    // 全角加号以及其他非数字内容都不能被截掉，必须明确报错。
+    // 普通字符串、TIMESTAMP '...' 与 CAST('...' AS TIMESTAMP) 三种写法都覆盖。
+    for literal in [
+        "1970-01-01 08:00:01.500 Asia/Shanghai",
+        "1970-01-01 08:00:01.500123 Asia/Shanghai",
+        "1970-01-01 00:00:01.500\u{2212}08:00",
+        "1970-01-01 00:00:01.500\u{ff0b}08:00",
+        "1970-01-01 08:00:01.500abc",
+        "1970-01-01 08:00:01.500 [Asia/Shanghai]",
+        "1970-01-01 08:00:01.500.",
+        // 对照：没有小数秒、小数不足 3 位时，命名时区同样报错。
+        "1970-01-01 08:00:01 Asia/Shanghai",
+        "1970-01-01 08:00:01.5 Asia/Shanghai",
+    ] {
+        for expr in [
+            format!("'{literal}'"),
+            format!("TIMESTAMP '{literal}'"),
+            format!("CAST('{literal}' AS TIMESTAMP)"),
+        ] {
+            for clause in ["FOR SYSTEM_TIME AS OF", "TIMESTAMP AS OF"] {
+                let sql = format!("SELECT id FROM ice3fr.ns.t {clause} {expr} ORDER BY id");
+                expect_err_kind(&session, &sql, ErrorKind::InvalidArgument).await;
+            }
+        }
+    }
+
+    // 超过 3 位的纯数字小数秒仍按毫秒截断，成功选到快照。
+    for sql in [
+        "SELECT id FROM ice3fr.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 00:00:01.500999' ORDER BY id",
+        "SELECT id FROM ice3fr.ns.t FOR SYSTEM_TIME AS OF TIMESTAMP '1970-01-01 00:00:01.500999' ORDER BY id",
+        "SELECT id FROM ice3fr.ns.t FOR SYSTEM_TIME AS OF CAST('1970-01-01 00:00:01.500999' AS TIMESTAMP) ORDER BY id",
+        "SELECT id FROM ice3fr.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 08:00:01.500999+08:00' ORDER BY id",
+    ] {
+        assert_eq!(column_i64(&session, sql, "id").await, vec![1], "{sql}");
+    }
+    assert_eq!(
+        column_i64(
+            &session,
+            "SELECT id FROM ice3fr.ns.t FOR SYSTEM_TIME AS OF '1970-01-01 00:00:02.000999' ORDER BY id",
+            "id",
+        )
+        .await,
+        vec![1, 2]
+    );
+
+    session
+        .execute_sql("DROP EXTERNAL CATALOG ice3fr")
+        .await
+        .unwrap();
+}
