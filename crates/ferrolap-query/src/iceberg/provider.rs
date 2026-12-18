@@ -502,6 +502,15 @@ impl TableProvider for IcebergTableProvider {
             ),
         };
         *self.last_prune.lock().unwrap() = metrics;
+        // M9-6B：同步上报到当前语句所属 Engine 的 OpsMetrics（未注入时静默）。
+        if let Some(ops) = super::cache::current_ops_metrics() {
+            ops.record_iceberg_prune(
+                metrics.manifests_total as u64,
+                metrics.manifests_pruned as u64,
+                metrics.files_total as u64,
+                metrics.files_pruned as u64,
+            );
+        }
 
         let index = build_delete_index(
             &delete_files,
