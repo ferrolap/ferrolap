@@ -1441,3 +1441,372 @@ async fn s1e6_group_sum_overflow_wraps_like_single_node_with_one_and_three_nodes
         engine.disable_in_process_distributed_sql();
     }
 }
+
+// ---------------------------------------------------------------------------
+// S1-E7：分布式单表扫描支持显式列投影
+// ---------------------------------------------------------------------------
+
+async fn seed_s1e7_tables(session: &crate::EmbeddedSession<'_>) {
+    seed_tables(session).await;
+    for s in [
+        // a 含 NULL；b 为过滤列
+        "CREATE TABLE m (id BIGINT, a BIGINT, b BIGINT, s VARCHAR(10), nn BIGINT NOT NULL)",
+        "INSERT INTO m VALUES (1, 10, 1, 'x', 5), (2, 20, 2, 'y', 6), (3, NULL, 2, NULL, 7), (4, 40, 3, 'z', 8), (5, 20, 2, 'w', 9)",
+        // 目录列名为大写 `A`
+        "CREATE TABLE q (`A` BIGINT, b BIGINT)",
+        "INSERT INTO q VALUES (1, 2), (3, 2), (4, 5)",
+        // 空表
+        "CREATE TABLE e7 (a BIGINT, b BIGINT)",
+    ] {
+        session.execute_sql(s).await.unwrap();
+    }
+}
+
+/// 与 `assert_switch_on_matches_single_node` 相同，但使用指定的计算节点集合。
+async fn assert_switch_on_matches_single_node_with(
+    engine: &Engine,
+    session: &crate::EmbeddedSession<'_>,
+    nodes: &[u64],
+    cases: &[(&str, bool)],
+) {
+    engine.disable_in_process_distributed_sql();
+    let mut baseline = Vec::new();
+    for (sql, _) in cases {
+        baseline.push(run_outcome(session, sql).await);
+    }
+    let stats = enable_distributed(engine, nodes);
+    for ((sql, expect_distributed), base) in cases.iter().zip(baseline.iter()) {
+        let ok_before = stats.distributed_ok();
+        let fb_before = stats.fallback_unsupported();
+        let got = run_outcome(session, sql).await;
+        assert_eq!(
+            &got, base,
+            "{sql} (nodes={nodes:?}): switch-on result/schema must match single node"
+        );
+        if *expect_distributed {
+            assert_eq!(
+                stats.distributed_ok(),
+                ok_before + 1,
+                "{sql} (nodes={nodes:?}): should run on the distributed path"
+            );
+            assert_eq!(stats.fallback_unsupported(), fb_before, "{sql}");
+        } else {
+            assert_eq!(
+                stats.fallback_unsupported(),
+                fb_before + 1,
+                "{sql} (nodes={nodes:?}): must be counted as unsupported fallback"
+            );
+            assert_eq!(
+                stats.distributed_ok(),
+                ok_before,
+                "{sql} (nodes={nodes:?}): must not count as distributed success"
+            );
+        }
+    }
+    assert_eq!(stats.fallback_no_nodes(), 0);
+    engine.disable_in_process_distributed_sql();
+}
+
+fn outcome_columns(outcome: &QueryOutcome) -> Vec<String> {
+    match outcome {
+        QueryOutcome::Rows { columns, .. } => columns.iter().map(|c| c.0.clone()).collect(),
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+/// §3.4：显式列投影（换序、别名、同列多别名、限定列名）走分布式路径，列顺序、列名与单机一致；
+/// 1 个计算节点与 3 个计算节点结果一致。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e7_explicit_projection_matches_single_node() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_s1e7_tables(&session).await;
+
+    let cases = [
+        ("SELECT b, a FROM m", true),
+        ("SELECT a AS x FROM m WHERE b = 2", true),
+        ("SELECT a, b AS y FROM m", true),
+        ("SELECT a FROM m WHERE a = 20", true),
+        ("SELECT a FROM m", true),
+        ("SELECT b, a FROM m WHERE b = 2", true),
+        ("SELECT a x FROM m", true),
+        ("SELECT a AS `X`, b y FROM m", true),
+        ("SELECT a AS x, a AS y FROM m", true),
+        ("SELECT a AS x, a AS y FROM m WHERE b = 2", true),
+        ("SELECT a, a AS x FROM m", true),
+        ("SELECT b, a, b AS c FROM m", true),
+        ("SELECT nn, a FROM m", true),
+        // 书写大小写保留在输出列名中
+        ("SELECT A FROM m", true),
+        ("SELECT `A` FROM m", true),
+        ("SELECT a, A FROM m", true),
+        ("SELECT a AS x, a AS X FROM m", true),
+        ("SELECT a AS X, b AS x FROM m", true),
+        ("SELECT a AS A, a FROM m", true),
+        // 限定列名与表别名
+        ("SELECT m.b, m.a FROM m", true),
+        ("SELECT z.b, a FROM m AS z WHERE z.b = 2", true),
+        ("SELECT Z.a AS x FROM m AS z", true),
+        ("SELECT b, a FROM db.m", true),
+        // 负数字面量与反向比较
+        ("SELECT b, a FROM m WHERE b = -2", true),
+        ("SELECT a, b FROM m WHERE -2 = b", true),
+        // 目录列为大写
+        ("SELECT a, b FROM q", true),
+        ("SELECT A, a FROM q", true),
+        ("SELECT a AS A, a FROM q", true),
+        ("SELECT A AS `A`, a FROM q", true),
+        ("SELECT q.A, a FROM q WHERE b = 2", true),
+        // 空表：输出 schema 仍与单机一致
+        ("SELECT b, a FROM e7", true),
+        ("SELECT a AS x FROM e7 WHERE b = 2", true),
+    ];
+    assert_switch_on_matches_single_node_with(&engine, &session, &[1, 2, 3], &cases).await;
+    assert_switch_on_matches_single_node_with(&engine, &session, &[7], &cases).await;
+
+    // 输出列名与顺序的直接断言。
+    let stats = enable_distributed(&engine, &[1, 2]);
+    let got = run_outcome(&session, "SELECT b, a FROM m").await;
+    assert_eq!(outcome_columns(&got), vec!["b", "a"]);
+    let got = run_outcome(&session, "SELECT a AS x, a AS y FROM m WHERE b = 2").await;
+    assert_eq!(outcome_columns(&got), vec!["x", "y"]);
+    assert!(
+        matches!(&got, QueryOutcome::Rows { row_count: 3, .. }),
+        "{got:?}"
+    );
+    assert_eq!(stats.distributed_ok(), 2);
+}
+
+/// §3.4：过滤列不在输出列中时走分布式路径，只返回 b = 2 的行，输出不含 b 列。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e7_filter_column_not_in_output_matches_single_node() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_s1e7_tables(&session).await;
+
+    let cases = [
+        ("SELECT a FROM m WHERE b = 2", true),
+        ("SELECT a AS x FROM m WHERE b = 2", true),
+        ("SELECT id, a FROM m WHERE b = 2", true),
+        ("SELECT a, id FROM m WHERE 2 = b", true),
+        ("SELECT a AS x, a AS y FROM m WHERE b = 2", true),
+        ("SELECT nn FROM m WHERE b = 2", true),
+        ("SELECT a FROM m WHERE b = 7", true),
+        ("SELECT `A` FROM q WHERE b = 2", true),
+        ("SELECT a FROM e7 WHERE b = 2", true),
+    ];
+    assert_switch_on_matches_single_node_with(&engine, &session, &[1, 2, 3], &cases).await;
+    assert_switch_on_matches_single_node_with(&engine, &session, &[7], &cases).await;
+
+    let stats = enable_distributed(&engine, &[1, 2, 3]);
+    for (sql, name) in [
+        ("SELECT a FROM m WHERE b = 2", "a"),
+        ("SELECT a AS x FROM m WHERE b = 2", "x"),
+    ] {
+        let before = stats.distributed_ok();
+        let (schema, batches) = collect_rows(session.execute_sql(sql).await.unwrap()).await;
+        assert_eq!(stats.distributed_ok(), before + 1, "{sql}");
+        assert_eq!(
+            schema.fields().len(),
+            1,
+            "{sql}: filter column must not be output"
+        );
+        assert_eq!(schema.field(0).name(), name, "{sql}");
+        let merged = concat_batches(schema.clone(), &batches).unwrap();
+        let values = merged
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .unwrap();
+        let mut got: Vec<Option<i64>> = (0..values.len())
+            .map(|i| values.is_valid(i).then(|| values.value(i)))
+            .collect();
+        got.sort();
+        // b = 2 的行：id=2 (a=20)、id=3 (a=NULL)、id=5 (a=20)
+        assert_eq!(got, vec![None, Some(20), Some(20)], "{sql}");
+    }
+}
+
+/// §3.4：输出表达式名重复时回退单机，由单机给出错误；单机允许的同名输出列仍走分布式。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e7_duplicate_output_names_fall_back_to_single_node() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_s1e7_tables(&session).await;
+
+    let base = run_outcome(&session, "SELECT a, a FROM m").await;
+    assert!(
+        matches!(&base, QueryOutcome::Err { message, .. } if message.contains("Projections require unique expression names")),
+        "baseline must reject duplicate projection names: {base:?}"
+    );
+
+    let cases = [
+        ("SELECT a, a FROM m", false),
+        ("SELECT a AS x, b AS x FROM m", false),
+        ("SELECT m.a, a FROM m", false),
+        ("SELECT a, a AS a FROM m", false),
+        ("SELECT A AS a, a FROM m", false),
+        ("SELECT a, z.a FROM m AS z", false),
+        ("SELECT A, `A` FROM q", false),
+        ("SELECT a AS A, A FROM q", false),
+        ("SELECT A AS a, a FROM q", false),
+        ("SELECT q.a, a FROM q", false),
+        ("SELECT a, a FROM m WHERE b = 2", false),
+        // `*` 与显式列混用
+        ("SELECT *, a FROM m", false),
+        ("SELECT a, * FROM m", false),
+        // 输出列名相同但表达式名不同，单机允许
+        ("SELECT a AS x, a AS y FROM m", true),
+    ];
+    assert_switch_on_matches_single_node_with(&engine, &session, &[1, 2], &cases).await;
+}
+
+/// §3.4：表达式、非 Int64 列、ORDER BY、LIMIT、DISTINCT、聚合、其它过滤形式回退单机。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e7_unsupported_explicit_projection_falls_back() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_s1e7_tables(&session).await;
+
+    let cases = [
+        ("SELECT a + 1 FROM m", false),
+        ("SELECT a + 1, b FROM m", false),
+        ("SELECT s FROM m", false),
+        ("SELECT a, s FROM m", false),
+        ("SELECT s FROM m WHERE b = 2", false),
+        ("SELECT a FROM m WHERE s = 'x'", false),
+        ("SELECT a FROM m ORDER BY a", false),
+        ("SELECT a FROM m LIMIT 1", false),
+        ("SELECT DISTINCT a FROM m", false),
+        ("SELECT SUM(a) FROM m", false),
+        ("SELECT COUNT(*) FROM m", false),
+        ("SELECT (a) FROM m", false),
+        ("SELECT 1 FROM m", false),
+        ("SELECT a FROM m WHERE b = 2 AND a = 20", false),
+        ("SELECT a FROM m WHERE b <> 2", false),
+        ("SELECT missing FROM m", false),
+        ("SELECT M.a FROM m", false),
+        ("SELECT m.a FROM m AS z", false),
+        ("SELECT a FROM m WHERE M.b = 2", false),
+        ("SELECT m.* FROM m", false),
+    ];
+    assert_switch_on_matches_single_node_with(&engine, &session, &[1, 2], &cases).await;
+}
+
+/// §3.4：主键行表的显式列查询仍整体回退单机。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e7_primary_key_row_table_explicit_projection_falls_back() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE db").await.unwrap();
+    session.execute_sql("USE db").await.unwrap();
+    session
+        .execute_sql(
+            "CREATE TABLE r (id BIGINT NOT NULL, grp BIGINT, val BIGINT) PRIMARY KEY (id) PROPERTIES ('orientation'='row')",
+        )
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO r VALUES (1,10,100),(2,10,200),(3,20,300)")
+        .await
+        .unwrap();
+    session
+        .execute_sql("DELETE FROM r WHERE id = 2")
+        .await
+        .unwrap();
+    let kinds = snapshot_manifest_kinds(&engine, "db", "r").await;
+    assert!(kinds.iter().any(|k| k == "PkIndex"), "{kinds:?}");
+
+    let cases = [
+        ("SELECT grp, val FROM r", false),
+        ("SELECT val FROM r WHERE grp = 10", false),
+        ("SELECT val AS v FROM r WHERE grp = 10", false),
+        ("SELECT id FROM r WHERE val = 100", false),
+    ];
+    assert_switch_on_matches_single_node_with(&engine, &session, &[1, 2], &cases).await;
+}
+
+/// §3.4：未启用内部开关的默认会话行为不变（即使 NodeRegistry 已有活跃计算节点）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e7_default_session_explicit_projection_unchanged() {
+    let meta = Arc::new(MemMetaStore::new());
+    let engine = Engine::open_with_config_and_store(&Config::default(), meta.clone()).unwrap();
+    let session = engine.open_embedded_session();
+    seed_s1e7_tables(&session).await;
+
+    let queries = [
+        "SELECT b, a FROM m",
+        "SELECT a AS x FROM m WHERE b = 2",
+        "SELECT a FROM m WHERE b = 2",
+        "SELECT a, a FROM m",
+    ];
+    let mut baseline = Vec::new();
+    for sql in queries {
+        baseline.push(run_outcome(&session, sql).await);
+    }
+
+    let registry = NodeRegistry::new(meta);
+    for id in [101, 102] {
+        let lease = registry
+            .register(joining_node(id), Duration::from_secs(60))
+            .await
+            .unwrap();
+        registry
+            .mark_active(NodeId(id), 1_000 + id, lease.id)
+            .await
+            .unwrap();
+    }
+    assert!(registry.list_active_compute_nodes().await.unwrap().len() >= 2);
+
+    for (sql, base) in queries.iter().zip(baseline.iter()) {
+        let got = run_outcome(&session, sql).await;
+        assert_eq!(&got, base, "{sql}");
+    }
+    assert!(engine.distributed_sql_path_stats().is_none());
+
+    // 打开开关后关闭，显式列查询恢复默认路径且结果不变。
+    let stats = enable_distributed(&engine, &[1, 2]);
+    let _ = run_outcome(&session, "SELECT b, a FROM m").await;
+    assert_eq!(stats.distributed_ok(), 1);
+    engine.disable_in_process_distributed_sql();
+    assert!(engine.distributed_sql_path_stats().is_none());
+    for (sql, base) in queries.iter().zip(baseline.iter()) {
+        let got = run_outcome(&session, sql).await;
+        assert_eq!(&got, base, "{sql}");
+    }
+}
+
+/// 别名与另一输出列同名但一个保留关系限定、一个不保留时，单机报 AmbiguousColumn，回退单机。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e7_qualified_unqualified_name_conflict_falls_back() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_s1e7_tables(&session).await;
+
+    let base = run_outcome(&session, "SELECT a AS b, b FROM m").await;
+    assert!(
+        matches!(&base, QueryOutcome::Err { kind, .. } if kind == "AmbiguousColumn"),
+        "baseline must reject qualified/unqualified conflict: {base:?}"
+    );
+
+    let cases = [
+        ("SELECT a AS b, b FROM m", false),
+        ("SELECT b, a AS b FROM m", false),
+        ("SELECT A AS b, b FROM m", false),
+        ("SELECT a AS b, `b` FROM m", false),
+        ("SELECT a AS b, b AS b FROM m", false),
+        ("SELECT a AS b, id, b FROM m", false),
+        ("SELECT a AS b, b FROM m AS z", false),
+        ("SELECT b AS A, A FROM q", false),
+        ("SELECT a AS b, b FROM q", false),
+        ("SELECT a AS b, b FROM m WHERE b = 2", false),
+        // 大小写不同不冲突；另一列已起别名时不保留限定
+        ("SELECT a AS B, b FROM m", true),
+        ("SELECT a AS b, B FROM m", true),
+        ("SELECT a AS b, b AS c FROM m", true),
+        ("SELECT a AS b FROM m", true),
+        ("SELECT a AS b, a FROM m", true),
+        ("SELECT b AS a, A FROM q", true),
+    ];
+    assert_switch_on_matches_single_node_with(&engine, &session, &[1, 2], &cases).await;
+}

@@ -10,6 +10,13 @@
 //! - `SELECT * FROM t` 或 `SELECT * FROM t WHERE col = N`（`col` 为 Arrow Int64 / BIGINT）
 //! - `SELECT g, SUM(v) AS alias FROM t GROUP BY g`（`g`/`v` 均为 Int64）
 //! - `SELECT <显式列> FROM l JOIN r ON l.k = r.k`（等值键为 Int64；`SELECT *` JOIN 回退）
+//! - S1-E7：`SELECT <列> [, <列> ...] FROM t [WHERE col = N]`（投影项为列引用或列引用加别名，
+//!   列类型为 Int64；输出列表达式名重复时回退单机）
+//!
+//! S1-E7 扫描投影与过滤顺序（`docs/design/phase1-batch5-slices.md` §3、§8 裁定 5）：
+//! 扫描投影取输出列与过滤列的去重并集（按表列序）；计算节点先按 `filter_i64_eq` 过滤，
+//! 再投影到扫描投影；汇总后在协调侧按请求的顺序与别名投影到输出列。过滤列不在输出列中时，
+//! 扫描投影仍包含过滤列，输出投影在过滤之后进行，输出中不含过滤列。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -129,10 +136,14 @@ pub(crate) type DistributedSqlSlot = Mutex<Option<Arc<DistributedSqlRuntime>>>;
 
 /// 分布式子集内的只读计划（与 `distributed/ops.rs` 能力对齐）。
 enum DistPlan {
-    /// `SELECT * FROM t [WHERE col = lit]`（过滤列须为 Int64；无 WHERE 时 `filter` 为 None）。
+    /// `SELECT * FROM t [WHERE col = lit]`（过滤列须为 Int64；无 WHERE 时 `filter` 为 None），
+    /// 或 S1-E7 显式列投影 `SELECT <列> [, <列> ...] FROM t [WHERE col = lit]`。
     Scan {
         table: TableMeta,
         filter: Option<(usize, i64)>,
+        /// 显式输出列：`(表列下标, 输出列名)`，按请求顺序，可重复引用同一列（别名不同）。
+        /// `None` 表示 `SELECT *`。
+        projection: Option<Vec<(usize, String)>>,
     },
     /// `SELECT g, SUM(v) AS alias FROM t GROUP BY g`。
     GroupSum {
@@ -369,13 +380,21 @@ fn classify_scan(
     table: TableMeta,
     relation: &SingleRelation,
 ) -> Result<Option<DistPlan>> {
-    if select.projection.len() != 1 || !matches!(&select.projection[0], SelectItem::Wildcard(_)) {
-        return Ok(None);
-    }
+    let is_star =
+        select.projection.len() == 1 && matches!(&select.projection[0], SelectItem::Wildcard(_));
+    let projection = if is_star {
+        None
+    } else {
+        match classify_scan_projection(select, &table, relation) {
+            Some(items) => Some(items),
+            None => return Ok(None),
+        }
+    };
     match &select.selection {
         None => Ok(Some(DistPlan::Scan {
             table,
             filter: None,
+            projection,
         })),
         Some(expr) => {
             // WHERE 中限定符大小写不符（如 N.grp）时单机会报 ColumnNotFound，回退单机。
@@ -391,8 +410,94 @@ fn classify_scan(
             Ok(Some(DistPlan::Scan {
                 table,
                 filter: Some((col, lit)),
+                projection,
             }))
         }
+    }
+}
+
+/// S1-E7：解析单表显式列投影。
+///
+/// 每个投影项须为列引用（`col`、`t.col`）或列引用加别名（`col AS alias` / `col alias`），
+/// 且列类型为 Int64。`*`、限定通配符、表达式、非 Int64 列、无法解析的列或限定符，以及
+/// 输出表达式名重复（单机报 “Projections require unique expression names”）时返回 None，
+/// 回退单机，由单机给出结果或错误。
+fn classify_scan_projection(
+    select: &Select,
+    table: &TableMeta,
+    relation: &SingleRelation,
+) -> Option<Vec<(usize, String)>> {
+    if select.projection.is_empty() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(select.projection.len());
+    // 单机按表达式名（而非输出列名）检查投影是否重名。
+    let mut unique_keys: Vec<String> = Vec::with_capacity(select.projection.len());
+    // 每个输出字段 `(是否保留限定, 输出列名)`，用于检查限定 / 非限定同名冲突。
+    let mut fields: Vec<(bool, String)> = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let (expr, alias) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+            _ => return None,
+        };
+        if !column_qualifier_matches(expr, relation, table) {
+            return None;
+        }
+        let written = column_ident(expr)?;
+        let idx = column_index_i64(table, &written.value)?;
+        let catalog_name = table.columns.get(idx)?.name.as_str();
+        // 单机输出列名：有别名时为别名；否则为书写的列名（保留大小写与引号形式）。
+        let out_name = match alias {
+            Some(alias) => alias.value.clone(),
+            None => written.value.clone(),
+        };
+        // 单机重复名检查用的表达式名（schema_name）：
+        // - 有别名：别名与目录列名完全相同时不添加别名，表达式名仍为限定列名；否则为别名本身；
+        // - 无别名：书写列名与目录列名不同时，标识符解析会补上以书写列名为名的别名，表达式名
+        //   即书写列名；否则为限定列名（如 `m.a`）。
+        // 标识符规范化已关闭，别名与列名均按原样比较。
+        let qualified = format!("{}.{catalog_name}", relation.qualifier);
+        let key = match alias {
+            Some(alias) if alias.value == catalog_name => qualified,
+            Some(alias) => alias.value.clone(),
+            None if written.value != catalog_name => written.value.clone(),
+            None => qualified,
+        };
+        unique_keys.push(key);
+        // 输出字段是否保留关系限定：表达式仍为列引用（未加别名）时保留，加了别名时不保留。
+        let qualified_field = match alias {
+            Some(alias) => alias.value == catalog_name,
+            None => written.value == catalog_name,
+        };
+        fields.push((qualified_field, out_name.clone()));
+        items.push((idx, out_name));
+    }
+    for (i, key) in unique_keys.iter().enumerate() {
+        if unique_keys[..i].contains(key) {
+            return None;
+        }
+    }
+    // 同一输出名既作为限定字段（如 `m.b`）又作为非限定字段（如别名 `b`）出现时，单机在构造
+    // 输出 schema 时报 AmbiguousColumn；回退单机给出同样错误。
+    for (qualified, name) in &fields {
+        if *qualified
+            && fields
+                .iter()
+                .any(|(other_qualified, other)| !other_qualified && other == name)
+        {
+            return None;
+        }
+    }
+    Some(items)
+}
+
+/// 列引用书写的列标识符（不含限定符）；非列引用返回 None。
+fn column_ident(expr: &SqlExpr) -> Option<&sqlparser::ast::Ident> {
+    match expr {
+        SqlExpr::Identifier(ident) => Some(ident),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 1 || parts.len() == 2 => parts.last(),
+        _ => None,
     }
 }
 
@@ -641,11 +746,26 @@ async fn execute_dist_plan(
 ) -> Result<QueryOutput> {
     let assigner = ConsistentHashScanAssigner;
     match plan {
-        DistPlan::Scan { table, filter } => {
+        DistPlan::Scan {
+            table,
+            filter,
+            projection,
+        } => {
             let (bound, assignments) =
                 bind_and_assign(engine, table, query_id, &assigner, nodes).await?;
+            // 扫描投影 = 输出列 ∪ 过滤列（去重、按表列序）。过滤列不在输出列中时也必须保留，
+            // 因为计算节点在扫描投影之前按原表列下标执行 filter_i64_eq。
+            let scan_projection = projection.as_ref().map(|items| {
+                let mut cols: Vec<usize> = items.iter().map(|(idx, _)| *idx).collect();
+                if let Some((col, _)) = filter {
+                    cols.push(*col);
+                }
+                cols.sort_unstable();
+                cols.dedup();
+                cols
+            });
             let pushdown = ScanPushDown {
-                projection: None,
+                projection: scan_projection.clone(),
                 filter_i64_eq: *filter,
             };
             let dag = split_scan_gather_dag(query_id, &bound, &assignments, pushdown);
@@ -654,8 +774,16 @@ async fn execute_dist_plan(
             let result =
                 await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref(), guard)
                     .await?;
-            // 空表（从未写入或 TRUNCATE 后）没有任何 batch，仍须返回与单机一致的表 schema。
-            batches_to_output(&result.gathered, || table_scan_schema(table))
+            match (projection, scan_projection) {
+                (Some(items), Some(scan_cols)) => {
+                    // 输出投影在过滤与扫描投影之后进行：按请求顺序与别名取输出列。
+                    let projected =
+                        project_scan_output(&result.gathered, table, &scan_cols, items)?;
+                    batches_to_output(&projected, || scan_output_schema(table, items))
+                }
+                // 空表（从未写入或 TRUNCATE 后）没有任何 batch，仍须返回与单机一致的表 schema。
+                _ => batches_to_output(&result.gathered, || table_scan_schema(table)),
+            }
         }
         DistPlan::GroupSum {
             table,
@@ -1105,6 +1233,57 @@ fn table_scan_schema(table: &TableMeta) -> SchemaRef {
             .map(|c| Field::new(&c.name, c.arrow_type(), c.nullable))
             .collect::<Vec<_>>(),
     ))
+}
+
+/// S1-E7 显式列投影的输出 schema：列名按请求（书写形式或别名），类型与可空性沿用目录列。
+fn scan_output_schema(table: &TableMeta, items: &[(usize, String)]) -> SchemaRef {
+    Arc::new(Schema::new(
+        items
+            .iter()
+            .map(|(idx, name)| {
+                let col = &table.columns[*idx];
+                Field::new(name, col.arrow_type(), col.nullable)
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// S1-E7：把过滤并按 `scan_cols` 扫描投影后的 batch 投影到输出列。
+///
+/// `scan_cols[j]` 是扫描输出第 j 列对应的表列下标；输出第 k 列取 `items[k].0` 在
+/// `scan_cols` 中的位置，并命名为 `items[k].1`。同一列可被多次输出（别名不同）。
+fn project_scan_output(
+    batches: &[RecordBatch],
+    table: &TableMeta,
+    scan_cols: &[usize],
+    items: &[(usize, String)],
+) -> Result<Vec<RecordBatch>> {
+    let mut positions = Vec::with_capacity(items.len());
+    for (idx, _) in items {
+        let Some(pos) = scan_cols.iter().position(|c| c == idx) else {
+            return Err(Error::internal("scan projection missing output column"));
+        };
+        positions.push(pos);
+    }
+    let schema = scan_output_schema(table, items);
+    if batches.is_empty() {
+        return Ok(vec![RecordBatch::new_empty(schema)]);
+    }
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(positions.len());
+        for &pos in &positions {
+            if pos >= batch.num_columns() {
+                return Err(Error::internal("scan projection out of range"));
+            }
+            cols.push(Arc::clone(batch.column(pos)));
+        }
+        out.push(
+            RecordBatch::try_new(Arc::clone(&schema), cols)
+                .map_err(|err| Error::internal(format!("scan project: {err}")))?,
+        );
+    }
+    Ok(out)
 }
 
 /// GROUP BY 输出 schema：分组列沿用目录可空性，SUM 恒为可空 Int64。
