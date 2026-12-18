@@ -7,6 +7,7 @@
 //! MetaStore.
 
 mod assigner;
+pub mod codec;
 mod compute;
 mod dispatcher;
 mod exchange;
