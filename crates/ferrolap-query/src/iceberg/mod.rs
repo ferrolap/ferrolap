@@ -1,6 +1,7 @@
 //! Iceberg query integration for M9.
 
 pub mod avro_manifest;
+pub mod browse;
 pub mod cache;
 mod deletes;
 pub mod json_manifest;
@@ -33,6 +34,10 @@ pub mod types;
 pub use avro_manifest::{
     AvroManifestReader, ManifestEntryWrite, looks_like_avro, write_manifest_avro,
     write_manifest_avro_partitioned, write_manifest_list_avro,
+};
+pub(crate) use browse::{
+    CREDENTIAL_ONLY_MESSAGE, check_rest_auth, external_table_schema, is_credential_only_rest,
+    list_external_catalog_tables, list_external_tables,
 };
 pub use cache::{
     IcebergMetadataCache, TABLE_LOCATION_MAX_ENTRIES, TABLE_LOCATION_TTL, global_cache,
@@ -124,6 +129,8 @@ pub async fn load_external_table_at(
     // Namespace / table names must be single safe path segments for every kind.
     sandbox::WarehouseSandbox::check_segment("namespace", namespace)?;
     sandbox::WarehouseSandbox::check_segment("table", table)?;
+    // M9-4B §3.1 第 6 条：已持久化的只含 credential 的 REST 目录在访问时报错，不做匿名请求。
+    browse::check_rest_auth(&meta)?;
 
     let use_s3 = wants_s3_backend(&meta.properties);
     if use_s3 {
@@ -485,7 +492,7 @@ async fn load_external_table_s3(
     )?))
 }
 
-fn rest_client(
+pub(crate) fn rest_client(
     catalog_name: &str,
     uri: &str,
     token: Option<&str>,
