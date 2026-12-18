@@ -86,6 +86,20 @@ pub struct QueryHandle {
 }
 
 impl QueryHandle {
+    /// Builds a handle from a spawned execution task without an in-process running-map hook.
+    pub(crate) fn from_join(
+        query_id: QueryId,
+        cancel: CancellationToken,
+        join: JoinHandle<Result<QueryExecResult>>,
+    ) -> Self {
+        Self {
+            query_id,
+            cancel,
+            join,
+            cleanup: None,
+        }
+    }
+
     /// Waits for all fragments to finish and returns the exec result.
     pub async fn join(self) -> Result<QueryExecResult> {
         let QueryHandle {

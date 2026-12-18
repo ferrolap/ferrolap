@@ -29,6 +29,9 @@ futures = { workspace = true }
 object_store = { workspace = true }
 sqlparser = { workspace = true }
 tokio-util = { workspace = true }
+prost = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
 tracing = { workspace = true }
 
 [lints]

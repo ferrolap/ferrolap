@@ -21,6 +21,8 @@
 
 #![deny(missing_docs)]
 
+pub mod cluster;
+
 use std::cell::Cell;
 use std::error::Error as _;
 use std::fmt;
