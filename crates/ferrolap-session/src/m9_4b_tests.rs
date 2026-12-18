@@ -1115,6 +1115,11 @@ async fn m9_5c_rest_namespaces_multi_level_unreachable_and_credential_only() {
         let (kind, msg) = err_of(&session, sql).await;
         assert_eq!(kind, ErrorKind::Unsupported, "{sql}: {msg}");
         assert!(msg.contains("credential"), "{msg}");
+        // 验收：错误文本为 CREDENTIAL_ONLY_MESSAGE。
+        assert!(
+            msg.ends_with(ferrolap_query::iceberg::CREDENTIAL_ONLY_MESSAGE),
+            "{msg}"
+        );
         assert!(
             !msg.contains("cred-secret") && !msg.contains("cred-id"),
             "{msg}"
