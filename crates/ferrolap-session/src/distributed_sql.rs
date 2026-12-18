@@ -27,8 +27,8 @@ use ferrolap_query::distributed::{
     TableSnapshotRef, bind_scan_plan, split_scan_gather_dag, split_scan_hash_gather_dag,
 };
 use ferrolap_storage_api::{
-    PlannedFile, PruningMetrics, ScanPlan, SegmentFormatId, decode_manifest, decode_snapshot,
-    decode_table_head,
+    ManifestKind, PlannedFile, PruningMetrics, ScanPlan, SegmentFormatId, decode_manifest,
+    decode_snapshot, decode_table_head,
 };
 use ferrolap_types::{BUCKET_SCHEME_V1, LogicalType};
 use object_store::path::Path;
@@ -228,6 +228,16 @@ pub(crate) async fn try_distributed_query(
         Err(err) => return Err(err),
     };
 
+    // 主键 / 唯一键表的 snapshot 含 PkIndex：分布式扫描不按 PkIndex 过滤墓碑与旧版本，
+    // DELETE / UPDATE 后无法保证与单机逐行一致，整体回退单机（不只是跳过 pkidx 文件）。
+    if plan_needs_pk_visibility(engine, &plan).await {
+        runtime
+            .path_stats
+            .fallback_unsupported
+            .fetch_add(1, Ordering::SeqCst);
+        return Ok(None);
+    }
+
     let active: Vec<NodeInfo> = runtime
         .nodes
         .iter()
@@ -243,7 +253,20 @@ pub(crate) async fn try_distributed_query(
     }
 
     let query_id = QueryId(engine.next_id.fetch_add(1, Ordering::Relaxed));
-    let output = match execute_dist_plan(engine, &runtime, &plan, &active, query_id, cancel).await {
+    // 外层 run_cancellable 在 KILL QUERY / 超时 / 调用方丢弃 future 时会直接丢弃本 future，
+    // await_dist_handle 的清理分支不会再被轮询。守卫在被丢弃时同步取消 query token，
+    // 并 spawn dispatcher.cancel 清理 running 与 exchange channel。
+    let mut guard = DistQueryDropGuard {
+        armed: true,
+        query_id,
+        dispatcher: Arc::clone(&runtime.dispatcher),
+        query_cancel: None,
+    };
+    let output = match execute_dist_plan(
+        engine, &runtime, &plan, &active, query_id, cancel, &mut guard,
+    )
+    .await
+    {
         Ok(out) => out,
         // 仅分配器「无活跃计算节点」回退单机；其它 ResourceExhausted（如缺 executor）原样上抛。
         Err(err)
@@ -317,7 +340,9 @@ async fn classify_distributed_select(
     let Some(table_name) = simple_table_name(&select.from[0].relation) else {
         return Ok(None);
     };
-    let table = resolve_table(engine, table_name, current_db).await?;
+    let Some(table) = resolve_internal_table(engine, table_name, current_db).await else {
+        return Ok(None);
+    };
 
     match &select.group_by {
         GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty() => {
@@ -457,8 +482,12 @@ async fn classify_equi_join(
     };
     let left_alias = table_alias(&from.relation);
     let right_alias = table_alias(&join.relation);
-    let left = resolve_table(engine, left_name, current_db).await?;
-    let right = resolve_table(engine, right_name, current_db).await?;
+    let Some(left) = resolve_internal_table(engine, left_name, current_db).await else {
+        return Ok(None);
+    };
+    let Some(right) = resolve_internal_table(engine, right_name, current_db).await else {
+        return Ok(None);
+    };
 
     let Some((lk, rk)) = parse_join_eq(
         on_expr,
@@ -545,6 +574,7 @@ async fn execute_dist_plan(
     nodes: &[NodeInfo],
     query_id: QueryId,
     session_cancel: CancellationToken,
+    guard: &mut DistQueryDropGuard,
 ) -> Result<QueryOutput> {
     let assigner = ConsistentHashScanAssigner;
     match plan {
@@ -559,7 +589,8 @@ async fn execute_dist_plan(
             let instances = instance_assignments(query_id, &assignments);
             let handle = runtime.dispatcher.exec(query_id, &dag, &instances).await?;
             let result =
-                await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref()).await?;
+                await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref(), guard)
+                    .await?;
             batches_to_output(&result.gathered)
         }
         DistPlan::GroupSum {
@@ -586,7 +617,8 @@ async fn execute_dist_plan(
                 .exec_group_sum(query_id, &dag, &instances, *group_col, *sum_col)
                 .await?;
             let result =
-                await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref()).await?;
+                await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref(), guard)
+                    .await?;
             let projected = project_group_sum(&result.gathered, group_name, sum_alias)?;
             batches_to_output(&projected)
         }
@@ -638,11 +670,13 @@ async fn execute_dist_plan(
                 )
                 .await?;
             let result =
-                await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref()).await?;
+                await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref(), guard)
+                    .await?;
             let projected = project_join_output(
                 &result.gathered,
                 left,
                 right,
+                *left_key,
                 *right_key,
                 projection,
                 out_names,
@@ -652,23 +686,64 @@ async fn execute_dist_plan(
     }
 }
 
+/// 分布式查询的丢弃清理守卫。
+///
+/// 正常结束（成功、错误或 await_dist_handle 自行处理取消）后解除。若分布式分支的
+/// future 在结束前被整体丢弃（外层 run_cancellable 的取消 / 超时分支，或调用方丢弃
+/// execute_sql future），Drop 同步取消 query token，使进行中的 read_file 被打断并丢弃；
+/// 再 spawn dispatcher.cancel 移除 running 项并清理该 query 的 exchange channel。
+/// 尚未拿到 handle 时（exec 进行中被丢弃），也由 spawn 的 dispatcher.cancel 兜底。
+struct DistQueryDropGuard {
+    armed: bool,
+    query_id: QueryId,
+    dispatcher: Arc<InProcessDispatcher>,
+    query_cancel: Option<CancellationToken>,
+}
+
+impl DistQueryDropGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DistQueryDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(token) = &self.query_cancel {
+            token.cancel();
+        }
+        let dispatcher = Arc::clone(&self.dispatcher);
+        let query_id = self.query_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = dispatcher.cancel(query_id, CancelReason::Client).await;
+            });
+        }
+    }
+}
+
 /// 将会话取消接到分布式 QueryHandle：取消 fragment 并等待清理，行为不弱于 #205。
 async fn await_dist_handle(
     handle: QueryHandle,
     session_cancel: CancellationToken,
     dispatcher: &InProcessDispatcher,
+    guard: &mut DistQueryDropGuard,
 ) -> Result<QueryExecResult> {
     let query_cancel = handle.cancel.clone();
+    guard.query_cancel = Some(query_cancel.clone());
     let query_id = handle.query_id;
     if session_cancel.is_cancelled() {
         query_cancel.cancel();
         let _ = dispatcher.cancel(query_id, CancelReason::Client).await;
         let _ = handle.cancel().await;
+        guard.disarm();
         return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
     }
     let join_fut = handle.join();
     tokio::pin!(join_fut);
-    tokio::select! {
+    let result = tokio::select! {
         // 优先响应会话 / KILL 取消，避免与极快完成的 join 竞态漏取消。
         biased;
         _ = session_cancel.cancelled() => {
@@ -678,7 +753,9 @@ async fn await_dist_handle(
             Err(Error::new(ErrorKind::Cancelled, "query cancelled"))
         }
         result = &mut join_fut => result,
-    }
+    };
+    guard.disarm();
+    result
 }
 
 async fn bind_and_assign(
@@ -722,6 +799,77 @@ fn resolve_segment_format(
     Err(Error::internal(format!(
         "segment format missing for scan file {path}; refusing default Parquet"
     )))
+}
+
+/// 计划涉及的表中是否有依赖 PkIndex 可见性的表。
+///
+/// 读取 snapshot 失败时保守地视为需要回退，由单机路径给出结果或错误。
+async fn plan_needs_pk_visibility(engine: &Engine, plan: &DistPlan) -> bool {
+    let tables: Vec<&TableMeta> = match plan {
+        DistPlan::Scan { table, .. } | DistPlan::GroupSum { table, .. } => vec![table],
+        DistPlan::EquiJoin { left, right, .. } => vec![left, right],
+    };
+    for table in tables {
+        if matches!(
+            table.keys_type,
+            ferrolap_catalog::KeysType::PrimaryKeys | ferrolap_catalog::KeysType::UniqueKeys
+        ) && snapshot_has_pk_index(engine, table.id)
+            .await
+            .unwrap_or(true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn snapshot_has_pk_index(engine: &Engine, table: TableId) -> Result<bool> {
+    let meta = engine.metadata_store();
+    let Some(raw) = meta
+        .get(table_head_key(table).as_slice(), ReadOptions::default())
+        .await
+        .map_err(|err| Error::internal(format!("read table head: {err}")))?
+    else {
+        return Ok(false);
+    };
+    let head = decode_table_head(&raw)?;
+    let store = engine.shared_object_store();
+    let snap_bytes = store
+        .get(&Path::from(head.snapshot_path.as_str()))
+        .await
+        .map_err(|err| Error::internal(format!("get snapshot: {err}")))?
+        .bytes()
+        .await
+        .map_err(|err| Error::internal(format!("snapshot bytes: {err}")))?;
+    let snapshot = decode_snapshot(&head.snapshot_path, &snap_bytes)?;
+    if snapshot
+        .manifests
+        .iter()
+        .any(|m| m.kind == ManifestKind::PkIndex)
+    {
+        return Ok(true);
+    }
+    for mref in &snapshot.manifests {
+        let bytes = store
+            .get(&Path::from(mref.path.as_str()))
+            .await
+            .map_err(|err| Error::internal(format!("get manifest: {err}")))?
+            .bytes()
+            .await
+            .map_err(|err| Error::internal(format!("manifest bytes: {err}")))?;
+        let manifest = decode_manifest(&mref.path, &bytes)?;
+        if manifest.kind == ManifestKind::PkIndex
+            || manifest.files.iter().any(|f| {
+                matches!(
+                    f.format,
+                    SegmentFormatId::PkIndexV0 | SegmentFormatId::MemPkIndex
+                )
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn planned_files_from_table(
@@ -881,6 +1029,7 @@ fn project_join_output(
     batches: &[RecordBatch],
     left: &TableMeta,
     right: &TableMeta,
+    left_key: usize,
     right_key: usize,
     projection: &[JoinOutCol],
     out_names: &[String],
@@ -889,9 +1038,8 @@ fn project_join_output(
     let left_cols = left.columns.len();
     let map_right = |ri: usize| -> Result<usize> {
         if ri == right_key {
-            return Err(Error::internal(
-                "join projection requested omitted right key; use left key column",
-            ));
+            // 右侧键列不在 join 输出中；等值内连接的匹配行左右键相等，取左侧键列。
+            return Ok(left_key);
         }
         if ri < right_key {
             Ok(left_cols + ri)
@@ -936,6 +1084,20 @@ fn project_join_output(
         );
     }
     Ok(out)
+}
+
+/// 分类阶段解析分布式内部表。
+///
+/// 名字无法解析为内部目录表（视图、information_schema、三段式外部目录名、
+/// 不存在的库 / 表等）时返回 None，由分类视为「不在分布式子集」并回退单机，
+/// 不把分类阶段的解析错误返回给调用方。回退后由原单机路径给出结果或错误。
+/// 仅用于分类阶段；执行阶段的错误处理不受影响。
+async fn resolve_internal_table(
+    engine: &Engine,
+    name: &ObjectName,
+    current_db: Option<&str>,
+) -> Option<TableMeta> {
+    resolve_table(engine, name, current_db).await.ok()
 }
 
 async fn resolve_table(

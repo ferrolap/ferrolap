@@ -469,3 +469,503 @@ async fn s1e6_resource_exhausted_missing_executor_is_not_silent_fallback() {
     assert_eq!(stats.fallback_no_nodes(), 0);
     assert_eq!(stats.distributed_ok(), 0);
 }
+
+/// 一次查询的可比较结果：成功时为列定义 + 行指纹多重集，失败时为错误种类 + 消息。
+#[derive(Debug, PartialEq)]
+enum QueryOutcome {
+    Rows {
+        columns: Vec<(String, String, bool)>,
+        rows: Vec<Vec<u8>>,
+        row_count: usize,
+    },
+    Err {
+        kind: String,
+        message: String,
+    },
+}
+
+async fn run_outcome(session: &crate::EmbeddedSession<'_>, sql: &str) -> QueryOutcome {
+    match session.execute_sql(sql).await {
+        Ok(output) => {
+            let (schema, batches) = collect_rows(output).await;
+            let row_count = batches.iter().map(|b| b.num_rows()).sum();
+            let rows = if batches.is_empty() {
+                Vec::new()
+            } else {
+                let merged = concat_batches(batches[0].schema(), &batches).unwrap();
+                batch_row_fingerprints(&merged).unwrap()
+            };
+            // 只比较列名、类型和可空性；字段 metadata 中键的顺序不稳定，不参与比较。
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    (
+                        f.name().clone(),
+                        format!("{:?}", f.data_type()),
+                        f.is_nullable(),
+                    )
+                })
+                .collect();
+            let mut rows = rows;
+            // 单机路径的输出行序在多次执行间不保证稳定，按行指纹排序后比较多重集。
+            rows.sort();
+            QueryOutcome::Rows {
+                columns,
+                rows,
+                row_count,
+            }
+        }
+        Err(err) => QueryOutcome::Err {
+            kind: format!("{:?}", err.kind()),
+            message: err.message().to_string(),
+        },
+    }
+}
+
+/// 评审阻塞项：开关打开且有活跃节点时，视图、information_schema、三段式外部目录名
+/// 等无法解析为分布式内部表的查询必须静默回退单机，结果或错误与默认会话一致。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_switch_on_view_infoschema_external_catalog_fallback_matches_single_node() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_tables(&session).await;
+    session
+        .execute_sql("CREATE VIEW v AS SELECT id, val FROM t WHERE grp = 10")
+        .await
+        .unwrap();
+
+    let cases = [
+        "SELECT * FROM v",
+        "SELECT * FROM db.v",
+        "SELECT * FROM information_schema.tables",
+        "SELECT * FROM ice.ns.t",
+        "SELECT id FROM ice.ns.t",
+        "SELECT * FROM missing_table_xyz",
+    ];
+
+    // 默认单机会话基线。
+    let mut baseline = Vec::new();
+    for sql in cases {
+        baseline.push(run_outcome(&session, sql).await);
+    }
+    match &baseline[0] {
+        QueryOutcome::Rows { row_count, .. } => {
+            assert_eq!(*row_count, 3, "view must return rows on the default path")
+        }
+        other => panic!("view should succeed by default, got {other:?}"),
+    }
+    assert!(
+        matches!(&baseline[2], QueryOutcome::Rows { row_count, .. } if *row_count > 0),
+        "information_schema.tables should succeed by default, got {:?}",
+        baseline[2]
+    );
+    assert!(
+        matches!(&baseline[3], QueryOutcome::Err { .. }),
+        "unregistered external catalog should error by default, got {:?}",
+        baseline[3]
+    );
+    assert!(engine.distributed_sql_path_stats().is_none());
+
+    // 开关打开 + 2 个活跃节点。
+    let stats = enable_distributed(&engine, &[1, 2]);
+    for (sql, base) in cases.iter().zip(baseline.iter()) {
+        let fb_before = stats.fallback_unsupported();
+        let ok_before = stats.distributed_ok();
+        let got = run_outcome(&session, sql).await;
+        assert_eq!(&got, base, "{sql}: switch-on result must match single node");
+        assert_eq!(
+            stats.fallback_unsupported(),
+            fb_before + 1,
+            "{sql}: must be counted as unsupported fallback"
+        );
+        assert_eq!(
+            stats.distributed_ok(),
+            ok_before,
+            "{sql}: must not count as distributed success"
+        );
+    }
+    assert_eq!(stats.fallback_no_nodes(), 0);
+
+    // 回退后分布式子集内的查询仍走分布式路径。
+    let ok_before = stats.distributed_ok();
+    let _ = collect_rows(
+        session
+            .execute_sql("SELECT * FROM t WHERE grp = 10")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(stats.distributed_ok(), ok_before + 1);
+}
+
+/// JOIN 一侧是视图或三段式外部名时，同样按不支持回退单机。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_switch_on_join_with_view_or_external_name_falls_back() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_tables(&session).await;
+    session
+        .execute_sql("CREATE VIEW v AS SELECT id, val FROM t WHERE grp = 10")
+        .await
+        .unwrap();
+
+    let cases = [
+        "SELECT t.id, t.val, v.val FROM t JOIN v ON t.id = v.id",
+        "SELECT v.id, v.val, t.val FROM v JOIN t ON v.id = t.id",
+        "SELECT t.id, t.val, x.id FROM t JOIN ice.ns.t AS x ON t.id = x.id",
+        "SELECT * FROM t JOIN v ON t.id = v.id",
+    ];
+    let mut baseline = Vec::new();
+    for sql in cases {
+        baseline.push(run_outcome(&session, sql).await);
+    }
+    assert!(
+        matches!(&baseline[0], QueryOutcome::Rows { row_count, .. } if *row_count > 0),
+        "join with view should succeed by default, got {:?}",
+        baseline[0]
+    );
+
+    let stats = enable_distributed(&engine, &[1, 2]);
+    for (sql, base) in cases.iter().zip(baseline.iter()) {
+        let fb_before = stats.fallback_unsupported();
+        let ok_before = stats.distributed_ok();
+        let got = run_outcome(&session, sql).await;
+        assert_eq!(&got, base, "{sql}: switch-on result must match single node");
+        assert_eq!(
+            stats.fallback_unsupported(),
+            fb_before + 1,
+            "{sql}: must be counted as unsupported fallback"
+        );
+        assert_eq!(stats.distributed_ok(), ok_before, "{sql}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 评审更正后的阻塞项 2 / 3 / 4
+// ---------------------------------------------------------------------------
+
+/// read_file future 被丢弃（含正常返回）时计数。
+struct DropCounter(Arc<AtomicUsize>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// 永不返回的 reader；记录进入次数与其 future 被丢弃次数。
+struct HangReader {
+    entered: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+#[async_trait]
+impl SegmentBatchReader for HangReader {
+    async fn read_file(&self, _file: &ScanFileRef) -> Result<Vec<RecordBatch>> {
+        let _counter = DropCounter(Arc::clone(&self.dropped));
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
+struct HangStats {
+    entered: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+fn enable_distributed_hanging(engine: &Engine, node_ids: &[u64]) -> HangStats {
+    let stats = HangStats {
+        entered: Arc::new(AtomicUsize::new(0)),
+        dropped: Arc::new(AtomicUsize::new(0)),
+        notify: Arc::new(Notify::new()),
+    };
+    let reader: Arc<dyn SegmentBatchReader> = Arc::new(HangReader {
+        entered: Arc::clone(&stats.entered),
+        dropped: Arc::clone(&stats.dropped),
+        notify: Arc::clone(&stats.notify),
+    });
+    let nodes: Vec<_> = node_ids.iter().copied().map(active_node).collect();
+    let runtime = DistributedSqlRuntime::new_with_shared_store(
+        engine.shared_object_store(),
+        nodes,
+        Some(reader),
+    );
+    engine.enable_in_process_distributed_sql(runtime);
+    stats
+}
+
+async fn wait_entered(stats: &HangStats, n: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if stats.entered.load(Ordering::SeqCst) >= n {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "scan not entered in time (entered={})",
+                stats.entered.load(Ordering::SeqCst)
+            );
+        }
+        tokio::select! {
+            _ = stats.notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+}
+
+/// 500ms 后所有已进入的 read_file future 都应已被丢弃。
+async fn assert_reads_dropped(stats: &HangStats, case: &str) {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let entered = stats.entered.load(Ordering::SeqCst);
+    let dropped = stats.dropped.load(Ordering::SeqCst);
+    assert!(entered >= 1, "{case}: scan must have entered read_file");
+    assert_eq!(
+        dropped, entered,
+        "{case}: in-flight distributed reads must be dropped after cancel"
+    );
+}
+
+async fn running_query_id(control: &crate::EmbeddedSession<'_>) -> u64 {
+    let processes = collect_rows(control.execute_sql("SHOW PROCESSLIST").await.unwrap()).await;
+    let batch = processes.1.first().expect("processlist batch");
+    let query_ids = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .expect("query id col");
+    let states = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("state col");
+    for i in 0..query_ids.len() {
+        if query_ids.is_valid(i) && states.value(i) == "Running" {
+            return query_ids.value(i);
+        }
+    }
+    panic!("running distributed query must appear in PROCESSLIST");
+}
+
+const HANG_JOIN_SQL: &str = "SELECT t.id, t.val, u.val FROM t JOIN u ON t.id = u.id";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_execute_sql_future_drop_cancels_distributed_reads() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_tables(&session).await;
+    let stats = enable_distributed_hanging(&engine, &[1, 2]);
+
+    let mut fut = Box::pin(session.execute_sql(HANG_JOIN_SQL));
+    tokio::select! {
+        _ = wait_entered(&stats, 2) => {}
+        _ = &mut fut => panic!("query finished unexpectedly"),
+    }
+    drop(fut);
+    assert_reads_dropped(&stats, "drop execute_sql future").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_execute_sql_kill_query_cancels_distributed_reads() {
+    let engine = Engine::open();
+    let worker = engine.open_embedded_session();
+    seed_tables(&worker).await;
+    let stats = enable_distributed_hanging(&engine, &[1, 2]);
+
+    let mut running = Box::pin(worker.execute_sql(HANG_JOIN_SQL));
+    tokio::select! {
+        _ = wait_entered(&stats, 2) => {}
+        _ = &mut running => panic!("JOIN finished unexpectedly"),
+    }
+    let control = engine.open_embedded_session();
+    let qid = running_query_id(&control).await;
+    control
+        .execute_sql(&format!("KILL QUERY {qid}"))
+        .await
+        .unwrap();
+    let err = match running.await {
+        Err(err) => err,
+        Ok(_) => panic!("KILL QUERY must cancel in-flight distributed JOIN"),
+    };
+    assert_eq!(err.kind(), &ErrorKind::Cancelled);
+    assert_reads_dropped(&stats, "KILL QUERY").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_execute_sql_timeout_cancels_distributed_reads() {
+    let mut config = Config::default();
+    config.query.query_timeout = "1s".into();
+    let engine = Engine::open_with_config(&config).unwrap();
+    let session = engine.open_embedded_session();
+    seed_tables(&session).await;
+    let stats = enable_distributed_hanging(&engine, &[1, 2]);
+
+    let err = match session.execute_sql("SELECT * FROM t WHERE grp = 10").await {
+        Err(err) => err,
+        Ok(_) => panic!("hanging distributed scan must time out"),
+    };
+    assert_eq!(err.kind(), &ErrorKind::Timeout, "{}", err.message());
+    assert_reads_dropped(&stats, "query_timeout").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_join_projecting_right_key_matches_single_node() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    seed_tables(&session).await;
+
+    let cases = [
+        "SELECT t.id, u.id FROM t JOIN u ON t.id = u.id",
+        "SELECT u.id FROM t JOIN u ON t.id = u.id",
+        "SELECT u.id, t.val, u.val FROM t JOIN u ON t.id = u.id",
+        "SELECT t.id, t.val, u.val FROM t JOIN u ON t.id = u.id",
+    ];
+    let mut baseline = Vec::new();
+    for sql in cases {
+        let base = run_outcome(&session, sql).await;
+        assert!(
+            matches!(&base, QueryOutcome::Rows { row_count, .. } if *row_count == 2),
+            "{sql}: default path should return 2 rows, got {base:?}"
+        );
+        baseline.push(base);
+    }
+
+    let stats = enable_distributed(&engine, &[1, 2]);
+    for (sql, base) in cases.iter().zip(baseline.iter()) {
+        let ok_before = stats.distributed_ok();
+        let got = run_outcome(&session, sql).await;
+        assert_eq!(
+            &got, base,
+            "{sql}: distributed result must match single node"
+        );
+        assert_eq!(
+            stats.distributed_ok(),
+            ok_before + 1,
+            "{sql}: should run on the distributed path"
+        );
+    }
+}
+
+/// 真实 INSERT 后表 snapshot 中的 manifest 种类。
+async fn snapshot_manifest_kinds(engine: &Engine, db: &str, table: &str) -> Vec<String> {
+    use ferrolap_catalog::{ReadOptions, table_head_key};
+    use object_store::ObjectStoreExt;
+    let meta = engine.load_target(db, table).await.unwrap();
+    let raw = engine
+        .metadata_store()
+        .get(table_head_key(meta.id).as_slice(), ReadOptions::default())
+        .await
+        .unwrap()
+        .expect("table head");
+    let head = ferrolap_storage_api::decode_table_head(&raw).unwrap();
+    let store = engine.shared_object_store();
+    let bytes = store
+        .get(&object_store::path::Path::from(head.snapshot_path.as_str()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let snapshot = ferrolap_storage_api::decode_snapshot(&head.snapshot_path, &bytes).unwrap();
+    snapshot
+        .manifests
+        .iter()
+        .map(|m| format!("{:?}", m.kind))
+        .collect()
+}
+
+fn enable_distributed_runtime(engine: &Engine) -> Arc<DistributedSqlRuntime> {
+    let store = engine.shared_object_store();
+    let reader: Arc<dyn SegmentBatchReader> =
+        Arc::new(ObjectStoreSegmentReader::new(Arc::clone(&store)));
+    let nodes = vec![active_node(1), active_node(2)];
+    let runtime = DistributedSqlRuntime::new_with_shared_store(store, nodes, Some(reader));
+    engine.enable_in_process_distributed_sql(Arc::clone(&runtime));
+    runtime
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1e6_real_row_pk_table_with_injected_reader_matches_single_node_after_delete() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE db").await.unwrap();
+    session.execute_sql("USE db").await.unwrap();
+    session
+        .execute_sql(
+            "CREATE TABLE r (id BIGINT NOT NULL, grp BIGINT, val BIGINT) PRIMARY KEY (id) PROPERTIES ('orientation'='row')",
+        )
+        .await
+        .unwrap();
+    session
+        .execute_sql("INSERT INTO r VALUES (1,10,100),(2,10,200),(3,20,300)")
+        .await
+        .unwrap();
+    let kinds = snapshot_manifest_kinds(&engine, "db", "r").await;
+    assert!(
+        kinds.iter().any(|k| k == "PkIndex"),
+        "real row PK INSERT must write a PkIndex manifest, got {kinds:?}"
+    );
+
+    let queries = [
+        "SELECT * FROM r",
+        "SELECT * FROM r WHERE grp = 10",
+        "SELECT grp, SUM(val) AS total FROM r GROUP BY grp",
+    ];
+
+    // 依次：INSERT 后、DELETE 后、UPDATE 后。
+    for phase in ["after insert", "after delete", "after update"] {
+        match phase {
+            "after delete" => {
+                session
+                    .execute_sql("DELETE FROM r WHERE id = 2")
+                    .await
+                    .unwrap();
+            }
+            "after update" => {
+                session
+                    .execute_sql("UPDATE r SET grp = 30, val = 999 WHERE id = 1")
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        engine.disable_in_process_distributed_sql();
+        let mut baseline = Vec::new();
+        for sql in queries {
+            let base = run_outcome(&session, sql).await;
+            assert!(
+                matches!(&base, QueryOutcome::Rows { .. }),
+                "{phase} {sql}: default path failed: {base:?}"
+            );
+            baseline.push(base);
+        }
+        let expected_rows = if phase == "after insert" { 3 } else { 2 };
+        assert!(
+            matches!(&baseline[0], QueryOutcome::Rows { row_count, .. } if *row_count == expected_rows),
+            "{phase}: {:?}",
+            baseline[0]
+        );
+
+        // 注入 reader：即使注入，含 PkIndex 的主键行表也整体回退单机。
+        let runtime = enable_distributed_runtime(&engine);
+        let stats = Arc::clone(&runtime.path_stats);
+        for (sql, base) in queries.iter().zip(baseline.iter()) {
+            let fb_before = stats.fallback_unsupported();
+            let got = run_outcome(&session, sql).await;
+            assert_eq!(
+                &got, base,
+                "{phase} {sql}: switch-on result must match single node"
+            );
+            assert_eq!(
+                stats.fallback_unsupported(),
+                fb_before + 1,
+                "{phase} {sql}: must fall back"
+            );
+        }
+        assert_eq!(stats.distributed_ok(), 0, "{phase}");
+    }
+}
