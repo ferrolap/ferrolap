@@ -788,7 +788,18 @@ async fn drain_channel(
         if cancel.is_cancelled() {
             return Err(Error::new(ErrorKind::Cancelled, "channel drain cancelled"));
         }
-        match handle.recv_message(&mut rx).await? {
+        // Must watch the *query* cancel while blocked in recv: leaf failure only
+        // cancels that token; exchange.cancel_query runs after join returns, so a
+        // recv that only watches the exchange token deadlocks Gather cleanup
+        // (RowSegment missing-injection Used to surface as query Timeout).
+        let msg = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(Error::new(ErrorKind::Cancelled, "channel drain cancelled"));
+            }
+            msg = handle.recv_message(&mut rx) => msg?,
+        };
+        match msg {
             None => break,
             Some(RecordBatchMessage::Eos) => break,
             Some(RecordBatchMessage::Batch(batch)) => batches.push(batch),

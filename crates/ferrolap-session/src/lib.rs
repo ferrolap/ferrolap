@@ -1927,13 +1927,15 @@ impl EmbeddedSession<'_> {
                 }
                 statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
                     // S1-E6：仅在内部开关启用时尝试分布式路径；默认分支保持原样（并行 M9-3B 友好）。
+                    // 取消令牌必须用本语句的 ctx.cancel（与 kill_query / run_admitted 同一枚），
+                    // 不能另开 session 子 token，否则 KILL QUERY 取消不到分布式 fragment。
                     if let Statement::Query(_) = &statement
                         && engine.distributed_sql_runtime().is_some()
                         && let Some(output) = distributed_sql::try_distributed_query(
                             engine,
                             &statement,
                             current.as_deref(),
-                            self.state.cancel.child_token(),
+                            ctx.cancel.clone(),
                         )
                         .await?
                     {

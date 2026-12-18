@@ -1,33 +1,32 @@
-//! S1-E6：行存表经注入的 SegmentBatchReader 走会话 execute_sql 分布式路径；
-//! 未注入时错误明确（ObjectStoreSegmentReader 拒绝 RowSegmentV0）。
+//! S1-E6：行存表经注入的 SegmentBatchReader 走会话 `execute_sql` 分布式路径；
+//! 未注入时错误明确。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
-use ferrolap_catalog::{BuildInfo, NodeAddrs, NodeInfo, NodeResources, NodeState, RoleSet};
-use ferrolap_common::{NodeId, QueryId, Result, TableId, TxnId, Version};
-use ferrolap_session::distributed::{
-    AssignPolicy, ComputeExecutor, ConsistentHashScanAssigner, FragmentDispatcher, FragmentId,
-    InProcessDispatcher, InstanceAssignment, InstanceId, LocalChannelExchange,
-    ObjectStoreSegmentReader, ScanFileRef, ScanPushDown, SegmentBatchReader, SharedObjectStore,
-    TableSnapshotRef, bind_scan_plan, split_scan_gather_dag,
+use ferrolap_catalog::{
+    BuildInfo, NodeAddrs, NodeInfo, NodeResources, NodeState, RoleSet, table_head_key,
 };
+use ferrolap_catalog::{BatchOutcome, MetaOp, ReadOptions};
+use ferrolap_common::{ErrorKind, NodeId, Result, TableId, TxnId, Version};
+use ferrolap_session::distributed::{
+    ObjectStoreSegmentReader, ScanFileRef, SegmentBatchReader, SharedObjectStore,
+};
+use ferrolap_common::Config;
 use ferrolap_session::{DistributedSqlRuntime, Engine};
 use ferrolap_storage_api::{
     DataFileEntry, MANIFEST_FORMAT_VERSION, Manifest, ManifestKind, ManifestOrigin, ManifestRef,
-    PlannedFile, PruningMetrics, SNAPSHOT_FORMAT_VERSION, ScanPlan, SegmentFormatId, Snapshot,
-    SnapshotOp, TableSummary, encode_manifest, encode_snapshot, new_file_id,
+    SNAPSHOT_FORMAT_VERSION, SegmentFormatId, Snapshot, SnapshotOp, TableHead, TableSummary,
+    decode_table_head, encode_manifest, encode_snapshot, encode_table_head, new_file_id,
 };
 use ferrolap_storage_row::{decode_row_segment, encode_row_segment};
 use ferrolap_types::BUCKET_SCHEME_V1;
 use futures::StreamExt;
-use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStoreExt, PutPayload};
 
@@ -65,9 +64,7 @@ struct RowSegmentReader {
 impl SegmentBatchReader for RowSegmentReader {
     async fn read_file(&self, file: &ScanFileRef) -> Result<Vec<RecordBatch>> {
         match file.format {
-            SegmentFormatId::ParquetV0 | SegmentFormatId::MemIpc => {
-                self.inner.read_file(file).await
-            }
+            SegmentFormatId::ParquetV0 | SegmentFormatId::MemIpc => self.inner.read_file(file).await,
             SegmentFormatId::RowSegmentV0 => {
                 let data = self
                     .store
@@ -101,40 +98,15 @@ fn node(id: u64) -> NodeInfo {
     }
 }
 
-fn empty_plan(files: Vec<PlannedFile>) -> ScanPlan {
-    ScanPlan {
-        file_groups: if files.is_empty() {
-            Vec::new()
-        } else {
-            vec![files]
-        },
-        statistics: Default::default(),
-        pruning: PruningMetrics {
-            manifests_before: 0,
-            manifests_after: 0,
-            files_before: 0,
-            files_after: 0,
-            bytes_before: 0,
-            bytes_after: 0,
-        },
-        pushdown: Vec::new(),
-        agg_result: None,
-        output_order: None,
-    }
-}
-
-async fn put_row_snapshot(
-    store: &SharedObjectStore,
-    table: TableId,
-) -> (String, Vec<PlannedFile>, Vec<ScanFileRef>) {
+/// 在引擎已有表上改写 head 为 RowSegment 快照（MemEngine INSERT 只写 MemIpc）。
+async fn plant_rowsegment_head(engine: &Engine, table: TableId) -> String {
+    let store = engine.shared_object_store();
+    let meta = engine.metadata_store();
     let b = batch(&[1, 2, 3], &[10, 10, 20], &[100, 200, 300]);
     let payload = row_bytes(&b);
     let path = format!("db_1/tbl_{}/data/seg.row", table.0);
     store
-        .put(
-            &Path::from(path.as_str()),
-            PutPayload::from(payload.clone()),
-        )
+        .put(&Path::from(path.as_str()), PutPayload::from(payload.clone()))
         .await
         .unwrap();
     let entry = DataFileEntry {
@@ -158,7 +130,7 @@ async fn put_row_snapshot(
         schema_version: 1,
         kind: ManifestKind::RowSegment,
         created_by: ManifestOrigin::Commit { txn: TxnId(1) },
-        files: vec![entry.clone()],
+        files: vec![entry],
     };
     let manifest_path = format!("db_1/tbl_{}/manifest/m.json", table.0);
     store
@@ -210,172 +182,82 @@ async fn put_row_snapshot(
         )
         .await
         .unwrap();
-    let planned = vec![PlannedFile {
-        path: Path::from(path.as_str()),
-        size: payload.len() as u64,
-        last_modified: UNIX_EPOCH,
-        footer_size_hint: 0,
-        bucket_id: 0,
-        stats: Default::default(),
-        row_groups: None,
-    }];
-    let refs = vec![ScanFileRef {
-        path,
-        size: payload.len() as u64,
-        bucket_id: 0,
-        format: SegmentFormatId::RowSegmentV0,
-    }];
-    (snapshot_path, planned, refs)
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s1e6_rowsegment_requires_injection_and_works_when_injected() {
-    let store: SharedObjectStore = Arc::new(InMemory::new());
-    let table = TableId(42);
-    let (snapshot_path, planned, refs) = put_row_snapshot(&store, table).await;
-
-    // 未注入：错误明确
-    let bare = ComputeExecutor::new("bare", Arc::clone(&store));
-    let err = bare
-        .execute_scan(ferrolap_session::distributed::ComputeExecRequest {
-            query_id: QueryId(1),
-            fragment_id: FragmentId(0),
-            snapshot: TableSnapshotRef {
-                table_id: table,
-                version: Version(1),
-                snapshot_path: snapshot_path.clone(),
-                schema_version: 1,
-            },
-            files: refs.clone(),
-            bucket_scheme_version: BUCKET_SCHEME_V1,
-            pushdown: ScanPushDown::default(),
-            cancel: ferrolap_session::distributed::CancellationToken::new(),
-        })
+    let key = table_head_key(table);
+    let prev = meta
+        .get(key.as_slice(), ReadOptions::default())
         .await
-        .expect_err("RowSegment without injection must fail");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("inject a SegmentBatchReader") || msg.contains("RowSegment"),
-        "unexpected error: {msg}"
-    );
-
-    // 注入后可读
-    let reader: Arc<dyn SegmentBatchReader> = Arc::new(RowSegmentReader {
-        inner: ObjectStoreSegmentReader::new(Arc::clone(&store)),
-        store: Arc::clone(&store),
-    });
-    let mut executors = HashMap::new();
-    let nodes = vec![node(1), node(2)];
-    for n in &nodes {
-        executors.insert(
-            n.node_id,
-            Arc::new(ComputeExecutor::with_reader(
-                format!("c{}", n.node_id.0),
-                Arc::clone(&store),
-                Arc::clone(&reader),
-            )),
-        );
-    }
-    let dispatcher = InProcessDispatcher::new(executors, Arc::new(LocalChannelExchange::new(8)));
-    let bound = bind_scan_plan(
-        TableSnapshotRef {
-            table_id: table,
-            version: Version(1),
-            snapshot_path,
-            schema_version: 1,
-        },
-        empty_plan(planned),
-    );
-    let mut assignments = bound
-        .assign_to_nodes(
-            QueryId(2),
-            &ConsistentHashScanAssigner,
-            &nodes,
-            AssignPolicy::default(),
-        )
         .unwrap();
-    for a in &mut assignments {
-        for f in &mut a.files {
-            f.format = SegmentFormatId::RowSegmentV0;
-        }
-    }
-    let instances: Vec<_> = assignments
-        .iter()
-        .enumerate()
-        .map(|(idx, a)| InstanceAssignment {
-            instance: InstanceId {
-                query: QueryId(2),
-                fragment: FragmentId(idx as u32),
-                index: 0,
+    let head = if let Some(raw) = &prev {
+        let mut h = decode_table_head(raw).unwrap();
+        h.version = Version(h.version.0.saturating_add(1).max(1));
+        h.snapshot_path = snapshot_path.clone();
+        h
+    } else {
+        TableHead::new(Version(1), snapshot_path.clone(), 0)
+    };
+    let value = Bytes::from(encode_table_head(&head).unwrap());
+    match meta
+        .write_batch(vec![
+            MetaOp::Expect {
+                key: key.clone(),
+                expected: prev,
             },
-            node: a.node_id,
-            files: a.files.clone(),
-        })
-        .collect();
-    let dag = split_scan_gather_dag(
-        QueryId(2),
-        &bound,
-        &assignments,
-        ScanPushDown {
-            projection: None,
-            filter_i64_eq: Some((1, 10)),
-        },
-    );
-    let result = dispatcher
-        .exec(QueryId(2), &dag, &instances)
+            MetaOp::Put { key, value },
+        ])
         .await
         .unwrap()
-        .join()
-        .await
-        .unwrap();
-    let mut rows = 0usize;
-    for b in &result.gathered {
-        rows += b.num_rows();
+    {
+        BatchOutcome::Applied { .. } => {}
+        BatchOutcome::Conflict { .. } => panic!("head CAS conflict"),
     }
-    assert_eq!(rows, 2, "filter grp=10 should keep two rows");
+    snapshot_path
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s1e6_session_sql_with_injected_reader_over_shared_store() {
-    // 会话路径：Engine 与计算节点共享 ObjectStore；行存解码在计算侧注入。
-    // 数据仍用 MemIpc（SQL INSERT）；本用例验证开关 + execute_sql 接线在 server 依赖图下可用。
-    let engine = Engine::open();
+async fn s1e6_execute_sql_rowsegment_requires_injection() {
+    let mut config = Config::default();
+    config.query.query_timeout = "5s".into();
+    let engine = Engine::open_with_config(&config).unwrap();
     let session = engine.open_embedded_session();
     session.execute_sql("CREATE DATABASE db").await.unwrap();
     session.execute_sql("USE db").await.unwrap();
+    // 行表：PRIMARY KEY + orientation=row（验收口径）。
     session
-        .execute_sql("CREATE TABLE t (id BIGINT, grp BIGINT, val BIGINT)")
+        .execute_sql(
+            "CREATE TABLE t (id BIGINT NOT NULL, grp BIGINT, val BIGINT)              PRIMARY KEY (id) PROPERTIES ('orientation'='row')",
+        )
         .await
         .unwrap();
-    session
-        .execute_sql("INSERT INTO t VALUES (1,10,100),(2,10,200),(3,20,300)")
-        .await
-        .unwrap();
+    let table = engine.load_target("db", "t").await.unwrap();
+    let _ = plant_rowsegment_head(&engine, table.id).await;
 
     let store = engine.shared_object_store();
+    let nodes = vec![node(1), node(2)];
+
+    // 未注入：execute_sql 分布式路径须给出明确错误（不能静默当成功）。
+    let runtime_bare =
+        DistributedSqlRuntime::new_with_shared_store(Arc::clone(&store), nodes.clone(), None);
+    engine.enable_in_process_distributed_sql(runtime_bare);
+    let err = match session.execute_sql("SELECT * FROM t WHERE grp = 10").await {
+        Err(err) => err,
+        Ok(_) => panic!("RowSegment without injection must fail via execute_sql"),
+    };
+    let msg = err.message().to_string();
+    assert!(
+        msg.contains("inject a SegmentBatchReader")
+            || msg.contains("RowSegment")
+            || *err.kind() == ErrorKind::Unsupported,
+        "unexpected error: {msg} ({:?})",
+        err.kind()
+    );
+
+    // 注入后：同一 SQL 经 execute_sql 走分布式成功。
     let reader: Arc<dyn SegmentBatchReader> = Arc::new(RowSegmentReader {
         inner: ObjectStoreSegmentReader::new(Arc::clone(&store)),
         store: Arc::clone(&store),
     });
-    let mut executors = HashMap::new();
-    let nodes = vec![node(1), node(2), node(3)];
-    for n in &nodes {
-        executors.insert(
-            n.node_id,
-            Arc::new(ComputeExecutor::with_reader(
-                format!("c{}", n.node_id.0),
-                Arc::clone(&store),
-                Arc::clone(&reader),
-            )),
-        );
-    }
-    let runtime = DistributedSqlRuntime::new(
-        Arc::new(InProcessDispatcher::new(
-            executors,
-            Arc::new(LocalChannelExchange::new(16)),
-        )),
-        nodes,
-    );
+    let runtime = DistributedSqlRuntime::new_with_shared_store(store, nodes, Some(reader));
     let stats = Arc::clone(&runtime.path_stats);
     engine.enable_in_process_distributed_sql(runtime);
 
@@ -390,6 +272,6 @@ async fn s1e6_session_sql_with_injected_reader_over_shared_store() {
     while let Some(b) = stream.next().await {
         n += b.unwrap().num_rows();
     }
-    assert_eq!(n, 2);
+    assert_eq!(n, 2, "filter grp=10 should keep two rows");
     assert!(stats.distributed_ok() >= 1);
 }

@@ -218,7 +218,14 @@ impl ComputeExecutor {
             match self.store.head(&path).await {
                 Ok(_) => {
                     self.object_store_ops.fetch_add(1, Ordering::Relaxed);
-                    let mut file_batches = self.reader.read_file(file).await?;
+                    // read_file 可能阻塞（慢对象存储 / 测试门闩）；与 cancel 竞速，避免取消后挂死。
+                    let mut file_batches = tokio::select! {
+                        biased;
+                        _ = request.cancel.cancelled() => {
+                            return Err(Error::new(ErrorKind::Cancelled, "compute scan cancelled"));
+                        }
+                        result = self.reader.read_file(file) => result?,
+                    };
                     if let Some((col, lit)) = request.pushdown.filter_i64_eq {
                         let mut filtered = Vec::with_capacity(file_batches.len());
                         for batch in file_batches {

@@ -21,9 +21,10 @@ use ferrolap_catalog::{NodeInfo, NodeState, ReadOptions, TableMeta, table_head_k
 use ferrolap_common::{Error, ErrorKind, QueryId, Result, TableId};
 use ferrolap_protocol::QueryOutput;
 use ferrolap_query::distributed::{
-    AssignPolicy, ConsistentHashScanAssigner, FragmentDispatcher, FragmentId, InProcessDispatcher,
-    InstanceAssignment, InstanceId, ScanPushDown, TableSnapshotRef, bind_scan_plan,
-    split_scan_gather_dag, split_scan_hash_gather_dag,
+    AssignPolicy, CancelReason, ComputeExecutor, ConsistentHashScanAssigner, FragmentDispatcher,
+    FragmentId, InProcessDispatcher, InstanceAssignment, InstanceId, LocalChannelExchange,
+    QueryExecResult, QueryHandle, ScanPushDown, SegmentBatchReader, SharedObjectStore,
+    TableSnapshotRef, bind_scan_plan, split_scan_gather_dag, split_scan_hash_gather_dag,
 };
 use ferrolap_storage_api::{
     PlannedFile, PruningMetrics, ScanPlan, SegmentFormatId, decode_manifest, decode_snapshot,
@@ -92,6 +93,34 @@ impl DistributedSqlRuntime {
             nodes,
             path_stats: Arc::new(DistributedPathStats::new()),
         })
+    }
+
+    /// 在共享 ObjectStore 上为 `nodes` 构造进程内调度器。
+    ///
+    /// `reader` 为 `Some` 时注入到每个 [`ComputeExecutor`]（行存 RowSegment 等）；
+    /// `None` 时使用默认 [`ObjectStoreSegmentReader`]（仅 Parquet / MemIpc）。
+    pub fn new_with_shared_store(
+        store: SharedObjectStore,
+        nodes: Vec<NodeInfo>,
+        reader: Option<Arc<dyn SegmentBatchReader>>,
+    ) -> Arc<Self> {
+        let mut executors = std::collections::HashMap::new();
+        for node in &nodes {
+            let executor = match &reader {
+                Some(r) => ComputeExecutor::with_reader(
+                    format!("c{}", node.node_id.0),
+                    Arc::clone(&store),
+                    Arc::clone(r),
+                ),
+                None => ComputeExecutor::new(format!("c{}", node.node_id.0), Arc::clone(&store)),
+            };
+            executors.insert(node.node_id, Arc::new(executor));
+        }
+        let dispatcher = Arc::new(InProcessDispatcher::new(
+            executors,
+            Arc::new(LocalChannelExchange::new(16)),
+        ));
+        Self::new(dispatcher, nodes)
     }
 }
 
@@ -178,7 +207,7 @@ pub(crate) async fn try_distributed_query(
     engine: &Engine,
     statement: &Statement,
     current_db: Option<&str>,
-    _cancel: CancellationToken,
+    cancel: CancellationToken,
 ) -> Result<Option<QueryOutput>> {
     let Some(runtime) = engine.distributed_sql_runtime() else {
         return Ok(None);
@@ -214,9 +243,16 @@ pub(crate) async fn try_distributed_query(
     }
 
     let query_id = QueryId(engine.next_id.fetch_add(1, Ordering::Relaxed));
-    let output = match execute_dist_plan(engine, &runtime, &plan, &active, query_id).await {
+    let output = match execute_dist_plan(engine, &runtime, &plan, &active, query_id, cancel).await
+    {
         Ok(out) => out,
-        Err(err) if *err.kind() == ErrorKind::ResourceExhausted => {
+        // 仅分配器「无活跃计算节点」回退单机；其它 ResourceExhausted（如缺 executor）原样上抛。
+        Err(err)
+            if *err.kind() == ErrorKind::ResourceExhausted
+                && err
+                    .message()
+                    .contains("no active compute nodes available for scan assignment") =>
+        {
             runtime
                 .path_stats
                 .fallback_no_nodes
@@ -509,6 +545,7 @@ async fn execute_dist_plan(
     plan: &DistPlan,
     nodes: &[NodeInfo],
     query_id: QueryId,
+    session_cancel: CancellationToken,
 ) -> Result<QueryOutput> {
     let assigner = ConsistentHashScanAssigner;
     match plan {
@@ -521,8 +558,12 @@ async fn execute_dist_plan(
             };
             let dag = split_scan_gather_dag(query_id, &bound, &assignments, pushdown);
             let instances = instance_assignments(query_id, &assignments);
-            let handle = runtime.dispatcher.exec(query_id, &dag, &instances).await?;
-            let result = handle.join().await?;
+            let handle = runtime
+                .dispatcher
+                .exec(query_id, &dag, &instances)
+                .await?;
+            let result =
+                await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref()).await?;
             batches_to_output(&result.gathered)
         }
         DistPlan::GroupSum {
@@ -548,8 +589,8 @@ async fn execute_dist_plan(
                 .dispatcher
                 .exec_group_sum(query_id, &dag, &instances, *group_col, *sum_col)
                 .await?;
-            let result = handle.join().await?;
-            // merge 输出为 grp/sum/cnt；投影为 SQL 别名两列以对齐单机。
+            let result =
+                await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref()).await?;
             let projected = project_group_sum(&result.gathered, group_name, sum_alias)?;
             batches_to_output(&projected)
         }
@@ -561,11 +602,12 @@ async fn execute_dist_plan(
             projection,
             out_names,
         } => {
+            // 左右叶共用同一 query_id，保证 session cancel → dispatcher.cancel(query_id)
+            // 能清掉两侧 fragment / exchange channel（与 #205 一致）。
             let (left_bound, left_assign) =
                 bind_and_assign(engine, left, query_id, &assigner, nodes).await?;
-            let right_qid = QueryId(query_id.0.wrapping_add(1 << 32));
             let (right_bound, right_assign) =
-                bind_and_assign(engine, right, right_qid, &assigner, nodes).await?;
+                bind_and_assign(engine, right, query_id, &assigner, nodes).await?;
             let partitions = nodes.len().max(1) as u32;
             let left_dag = split_scan_hash_gather_dag(
                 query_id,
@@ -576,7 +618,7 @@ async fn execute_dist_plan(
                 ScanPushDown::default(),
             );
             let right_dag = split_scan_hash_gather_dag(
-                right_qid,
+                query_id,
                 &right_bound,
                 &right_assign,
                 partitions,
@@ -584,7 +626,7 @@ async fn execute_dist_plan(
                 ScanPushDown::default(),
             );
             let left_instances = instance_assignments(query_id, &left_assign);
-            let right_instances = instance_assignments(right_qid, &right_assign);
+            let right_instances = instance_assignments(query_id, &right_assign);
             let handle = runtime
                 .dispatcher
                 .exec_hash_join(
@@ -599,7 +641,8 @@ async fn execute_dist_plan(
                     BUCKET_SCHEME_V1,
                 )
                 .await?;
-            let result = handle.join().await?;
+            let result =
+                await_dist_handle(handle, session_cancel, runtime.dispatcher.as_ref()).await?;
             let projected = project_join_output(
                 &result.gathered,
                 left,
@@ -610,6 +653,35 @@ async fn execute_dist_plan(
             )?;
             batches_to_output(&projected)
         }
+    }
+}
+
+/// 将会话取消接到分布式 QueryHandle：取消 fragment 并等待清理，行为不弱于 #205。
+async fn await_dist_handle(
+    handle: QueryHandle,
+    session_cancel: CancellationToken,
+    dispatcher: &InProcessDispatcher,
+) -> Result<QueryExecResult> {
+    let query_cancel = handle.cancel.clone();
+    let query_id = handle.query_id;
+    if session_cancel.is_cancelled() {
+        query_cancel.cancel();
+        let _ = dispatcher.cancel(query_id, CancelReason::Client).await;
+        let _ = handle.cancel().await;
+        return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
+    }
+    let join_fut = handle.join();
+    tokio::pin!(join_fut);
+    tokio::select! {
+        // 优先响应会话 / KILL 取消，避免与极快完成的 join 竞态漏取消。
+        biased;
+        _ = session_cancel.cancelled() => {
+            query_cancel.cancel();
+            let _ = dispatcher.cancel(query_id, CancelReason::Client).await;
+            let _ = join_fut.await;
+            Err(Error::new(ErrorKind::Cancelled, "query cancelled"))
+        }
+        result = &mut join_fut => result,
     }
 }
 
@@ -627,15 +699,33 @@ async fn bind_and_assign(
     let bound = bind_scan_plan(snapshot, empty_scan_plan(planned));
     let mut assignments =
         bound.assign_to_nodes(query_id, assigner, nodes, AssignPolicy::default())?;
-    // PlannedFile 不携带 format；从 manifest 映射补回，避免 MemIpc 被误标为 Parquet。
+    // PlannedFile 不携带 format；必须从 manifest 映射补回。
+    // 找不到时显式报错，绝不能留下 ScanFileRef::from 的默认 ParquetV0（会把 RowSegment
+    // 当 Parquet 解导致挂起）。
     for assignment in &mut assignments {
         for file in &mut assignment.files {
-            if let Some(fmt) = formats.get(&file.path) {
-                file.format = *fmt;
-            }
+            file.format = resolve_segment_format(&formats, &file.path)?;
         }
     }
     Ok((bound, assignments))
+}
+
+fn resolve_segment_format(
+    formats: &std::collections::HashMap<String, SegmentFormatId>,
+    path: &str,
+) -> Result<SegmentFormatId> {
+    if let Some(fmt) = formats.get(path) {
+        return Ok(*fmt);
+    }
+    let as_path = Path::from(path);
+    for (k, fmt) in formats {
+        if Path::from(k.as_str()) == as_path || k == path {
+            return Ok(*fmt);
+        }
+    }
+    Err(Error::internal(format!(
+        "segment format missing for scan file {path}; refusing default Parquet"
+    )))
 }
 
 async fn planned_files_from_table(
