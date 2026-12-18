@@ -35,7 +35,7 @@ pub use avro_manifest::{
     AvroManifestReader, ManifestEntryWrite, looks_like_avro, write_manifest_avro,
     write_manifest_avro_partitioned, write_manifest_list_avro,
 };
-pub(crate) use browse::{
+pub use browse::{
     CREDENTIAL_ONLY_MESSAGE, check_rest_auth, external_table_schema, is_credential_only_rest,
     list_external_catalog_tables, list_external_tables,
 };
