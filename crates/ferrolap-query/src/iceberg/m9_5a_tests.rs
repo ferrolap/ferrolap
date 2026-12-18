@@ -714,10 +714,27 @@ fn write_table(sink: &dyn Sink, table: &E2eTable) {
     sink.put("metadata/v1.metadata.json", meta.into_bytes());
 }
 
+/// 测试夹具：构造带 `PARQUET:field_id` 的字段（M9-4A 起不带 field id 且无 name mapping 的文件返回 Unsupported）。
+fn fid(name: &str, dt: datafusion::arrow::datatypes::DataType, nullable: bool, id: i32) -> Field {
+    let mut meta = std::collections::HashMap::new();
+    meta.insert("PARQUET:field_id".to_owned(), id.to_string());
+    Field::new(name, dt, nullable).with_metadata(meta)
+}
+
+/// 端到端夹具各表 schema 中的列名到 field id：id = 1，b / region = 2，c / d = 3。
+fn e2e_field_id(name: &str) -> i32 {
+    match name {
+        "id" => 1,
+        "b" | "region" => 2,
+        "c" | "d" => 3,
+        other => panic!("unknown e2e column {other}"),
+    }
+}
+
 fn parquet_cols(cols: Vec<(&str, Arc<dyn Array>)>) -> Vec<u8> {
     let fields: Vec<Field> = cols
         .iter()
-        .map(|(n, a)| Field::new(*n, a.data_type().clone(), true))
+        .map(|(n, a)| fid(n, a.data_type().clone(), true, e2e_field_id(n)))
         .collect();
     let schema = Arc::new(Schema::new(fields));
     let batch = RecordBatch::try_new(
