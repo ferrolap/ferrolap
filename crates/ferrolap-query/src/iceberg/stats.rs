@@ -382,23 +382,29 @@ fn parse_transform(raw: &str) -> ParsedTransform {
     }
 }
 
-/// Find the partition field whose source column matches the filter column.
+/// Find the partition field whose source column matches the filter column (M9-5A).
+///
+/// Matching is only by source_id looked up in the current schema. A partition
+/// field keeps the name it had when the partition was created, so matching by
+/// partition field name could bind the filter column to another source column
+/// after renames / name reuse. There is deliberately no fallback by partition
+/// field name.
+///
+/// When several partition fields share one source column, the first field in
+/// spec order whose transform is not void is used (a single field is enough to
+/// prove a contradiction, which is conservative). If the source column was
+/// dropped from the current schema, or every matching field is void, no
+/// partition field is returned and the conjunct does not prune by partition.
+/// Manifest-level summary pruning and file-level partition-value pruning share
+/// this rule.
 fn partition_field_for_column<'a>(
     spec: &'a IcebergPartitionSpec,
     column: &str,
     field_names: &BTreeMap<i32, String>,
 ) -> Option<&'a super::meta::IcebergPartitionField> {
-    if let Some(field) = spec
-        .fields
-        .iter()
-        .find(|f| field_names.get(&f.source_id).map(String::as_str) == Some(column))
-    {
-        return Some(field);
-    }
-    // Legacy identity fixtures name the partition field after the source column.
-    spec.fields
-        .iter()
-        .find(|f| f.transform == "identity" && f.name == column)
+    spec.fields.iter().find(|f| {
+        f.transform != "void" && field_names.get(&f.source_id).map(String::as_str) == Some(column)
+    })
 }
 
 const MICROS_PER_DAY: i64 = 86_400 * 1_000_000;
@@ -1507,10 +1513,13 @@ pub fn prune_files(
     metrics.manifests_total = manifests.len();
     for manifest in manifests {
         let is_delete_manifest = manifest.content == ManifestContent::Deletes;
-        let spec = metadata
-            .partition_specs
-            .get(&manifest.partition_spec_id)
-            .or_else(|| metadata.partition_specs.get(&metadata.default_spec_id));
+        // M9-5A: interpret each manifest with its own partition spec only. A
+        // manifest list entry without partition-spec-id parses as 0, which is
+        // the format default and is used when spec 0 exists. When the spec id is
+        // absent from partition-specs, the spec is missing: summaries and
+        // partition values are not used for pruning (no fallback to the default
+        // spec, whose field order may differ). File-level column stats still apply.
+        let spec = metadata.partition_specs.get(&manifest.partition_spec_id);
         // Delete manifests must not be partition-pruned: that would drop deletes
         // and produce wrong (under-deleted) scan results.
         let prune_manifest = if is_delete_manifest {
