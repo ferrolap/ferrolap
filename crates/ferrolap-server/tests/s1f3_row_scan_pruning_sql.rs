@@ -40,18 +40,11 @@ impl ScratchDir {
 
     fn config(&self) -> PathBuf {
         let path = self.0.join("ferrolap.toml");
-        fs::write(
-            &path,
-            format!(
-                "[server]
-listen_host = "127.0.0.1"
-[storage]
-data_dir = "{}"
-",
-                self.data().display()
-            ),
-        )
-        .unwrap();
+        let body = format!(
+            "[server]\nlisten_host = \"127.0.0.1\"\n[storage]\ndata_dir = \"{}\"\n",
+            self.data().display()
+        );
+        fs::write(&path, body).unwrap();
         path
     }
 }
@@ -145,13 +138,21 @@ async fn sql_explain_bucket_pruning_pk_pushdown_and_limit_e2e() {
     // 1) EXPLAIN 分桶裁剪：WHERE tenant = rep[2] 应把 4 个段裁剪为 2 个（保留 bucket 0 与 bucket 2）。
     let explain_bucket = sql(
         engine,
-        &format!("EXPLAIN SELECT pk, val FROM PkBucketT WHERE tenant = {}", rep[2]),
+        &format!(
+            "EXPLAIN SELECT pk, val FROM PkBucketT WHERE tenant = {}",
+            rep[2]
+        ),
     )
     .await
     .concat()
-    .join("
-");
-    assert!(explain_bucket.contains("StorageScanExec"), "{explain_bucket}");
+    .join(
+        "
+",
+    );
+    assert!(
+        explain_bucket.contains("StorageScanExec"),
+        "{explain_bucket}"
+    );
     assert!(
         explain_bucket.contains("files=2/4"),
         "期望 EXPLAIN 显示 files=2/4（保留 bucket 0 与目标 bucket 2），实际:
@@ -183,8 +184,10 @@ async fn sql_explain_bucket_pruning_pk_pushdown_and_limit_e2e() {
     )
     .await
     .concat()
-    .join("
-");
+    .join(
+        "
+",
+    );
     assert!(
         explain_pk.contains("Inexact"),
         "期望单列主键范围谓词回报 Inexact，实际:

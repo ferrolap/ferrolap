@@ -24,9 +24,7 @@ use ferrolap_storage_api::{
     TableFormat, TableHead, WriteOptions, WriteSource, decode_manifest, decode_snapshot,
     decode_table_head, encode_manifest, encode_snapshot, initial_head_extras,
 };
-use ferrolap_storage_row::{
-    DEFAULT_PAGE_ROWS, FIELD_ID_META_KEY, RowFormat, RowServingCache,
-};
+use ferrolap_storage_row::{DEFAULT_PAGE_ROWS, FIELD_ID_META_KEY, RowFormat, RowServingCache};
 use ferrolap_types::{BUCKET_SCHEME_V1, BucketValue, LogicalType, bucket_id};
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
@@ -34,8 +32,8 @@ use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as ObjResult,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result as ObjResult,
 };
 
 /// 计数型对象存储：统计 `.row` 读取次数并记录被读取过的段路径集合。
@@ -239,7 +237,10 @@ impl Env {
     async fn head(&self) -> TableHead {
         let raw = self
             .meta
-            .get(table_head_key(self.table.id).as_slice(), ReadOptions::default())
+            .get(
+                table_head_key(self.table.id).as_slice(),
+                ReadOptions::default(),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -468,7 +469,9 @@ async fn single_pk_pruning_skips_unmatched_pages_with_tombstones_and_overwrites(
         Arc::clone(&schema),
         vec![
             Arc::new(Int64Array::from((0..mid).collect::<Vec<_>>())),
-            Arc::new(Int64Array::from((0..mid).map(|v| v * 10).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(
+                (0..mid).map(|v| v * 10).collect::<Vec<_>>(),
+            )),
         ],
     )
     .unwrap();
@@ -909,7 +912,10 @@ async fn hash_bucket_pruning_skips_non_target_segments_and_matches_plan() {
     let full_rows = collect_i64_triples(&full_batches);
     let total_files = full_plan.pruning.files_before as usize;
     assert_eq!(total_files, full_segs.len());
-    assert!(total_files >= 5, "期望每个 bucket 至少一个段 + 更新段，实际 {total_files}");
+    assert!(
+        total_files >= 5,
+        "期望每个 bucket 至少一个段 + 更新段，实际 {total_files}"
+    );
 
     // 查询 tenant = rep[2]（目标 bucket = 2）：应保留 bucket 0 与 bucket 2，跳过 bucket 1 与 bucket 3。
     let (plan, batches, _, _, read_segs) = env
@@ -959,7 +965,11 @@ async fn hash_bucket_pruning_skips_non_target_segments_and_matches_plan() {
         .filter(|(_, t, _)| *t == rep[2])
         .collect();
     assert_eq!(got_filtered, expected);
-    assert!(got_filtered.iter().any(|&(pk, _, val)| pk == 1000 && val == 9999));
+    assert!(
+        got_filtered
+            .iter()
+            .any(|&(pk, _, val)| pk == 1000 && val == 9999)
+    );
     assert!(!got_filtered.iter().any(|&(pk, _, _)| pk == 2001));
 }
 
@@ -1149,8 +1159,5 @@ async fn limit_early_stop_without_predicates_and_no_truncation_with_predicates()
     let rows = collect_i64_pairs(&batches);
     assert_eq!(rows.len(), (total - 2) as usize);
     let matched: Vec<_> = rows.into_iter().filter(|(_, v)| *v == 99).collect();
-    assert_eq!(
-        matched,
-        vec![(19997, 99), (19998, 99), (19999, 99)]
-    );
+    assert_eq!(matched, vec![(19997, 99), (19998, 99), (19999, 99)]);
 }

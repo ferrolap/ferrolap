@@ -343,9 +343,14 @@ async fn scan_snapshot(
         return empty_projected(schema, projection, 0);
     }
 
-    let matched_slices = match &pk_ranges {
-        None => vec![0..live.len()],
-        Some(ranges) => prune_live_indices(&live, ranges),
+    let full_slice = 0..live.len();
+    let pruned_slices;
+    let matched_slices: &[std::ops::Range<usize>] = match &pk_ranges {
+        None => std::slice::from_ref(&full_slice),
+        Some(ranges) => {
+            pruned_slices = prune_live_indices(&live, ranges);
+            &pruned_slices
+        }
     };
     if matched_slices.is_empty() {
         return empty_projected(schema, projection, 0);
@@ -354,15 +359,15 @@ async fn scan_snapshot(
     let mut local: HashMap<(UuidKey, u32), RecordBatch> = HashMap::new();
     let mut rows: Vec<RecordBatch> = Vec::new();
     'outer: for slice in matched_slices {
-        for (_, entry) in &live[slice] {
+        for (_, entry) in &live[slice.clone()] {
             if let Some(max_rows) = early_limit
                 && rows.len() >= max_rows
             {
                 break 'outer;
             }
-            let seg = segments
-                .get(&entry.file_id)
-                .ok_or_else(|| Error::internal(format!("PkIndex 引用了未知段 {}", entry.file_id)))?;
+            let seg = segments.get(&entry.file_id).ok_or_else(|| {
+                Error::internal(format!("PkIndex 引用了未知段 {}", entry.file_id))
+            })?;
             // 分桶裁剪落点：在加载页之前跳过 bucket_id > 0 且不在目标集合中的段，
             // 存量 bucket_id == 0 段永远保留。
             if !keep_segment_bucket(seg.bucket_id, target_buckets.as_ref()) {

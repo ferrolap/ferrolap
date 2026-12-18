@@ -146,9 +146,10 @@ impl KeyValue {
             (Self::Int32(v), DataType::Int32) => Some(Arc::new(Int32Array::from(vec![*v]))),
             (Self::Int64(v), DataType::Int64) => Some(Arc::new(Int64Array::from(vec![*v]))),
             (Self::Date32(v), DataType::Date32) => Some(Arc::new(Date32Array::from(vec![*v]))),
-            (Self::TimestampMicros(v), DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None)) => {
-                Some(Arc::new(TimestampMicrosecondArray::from(vec![*v])))
-            }
+            (
+                Self::TimestampMicros(v),
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
+            ) => Some(Arc::new(TimestampMicrosecondArray::from(vec![*v]))),
             (Self::Decimal128(v), DataType::Decimal128(p, s)) => Decimal128Array::from(vec![*v])
                 .with_precision_and_scale(*p, *s)
                 .ok()
@@ -209,10 +210,7 @@ pub(crate) fn derive_target_buckets(
 ///
 /// 存量兼容保护：S1-F2 之前写入的存量段统一为 `bucket_id == 0`，因此永远保留
 /// `bucket_id == 0` 的段，仅跳过 `bucket_id > 0` 且不在目标集合中的段。
-pub(crate) fn keep_segment_bucket(
-    bucket_id: u32,
-    target_buckets: Option<&BTreeSet<u32>>,
-) -> bool {
+pub(crate) fn keep_segment_bucket(bucket_id: u32, target_buckets: Option<&BTreeSet<u32>>) -> bool {
     match target_buckets {
         None => true,
         Some(targets) => bucket_id == 0 || targets.contains(&bucket_id),
@@ -264,11 +262,7 @@ pub(crate) fn classify_pushdown(
         .collect()
 }
 
-fn is_single_pk_absorbed(
-    pred: &ScanPredicate,
-    pk_col: ColumnId,
-    logical: &LogicalType,
-) -> bool {
+fn is_single_pk_absorbed(pred: &ScanPredicate, pk_col: ColumnId, logical: &LogicalType) -> bool {
     match pred {
         ScanPredicate::Compare { col, op, value } if *col == pk_col => {
             matches!(
@@ -283,11 +277,9 @@ fn is_single_pk_absorbed(
             col,
             values,
             negated: false,
-        } if *col == pk_col && !values.is_empty() && values.len() <= MAX_IN_LIST_VALUES => {
-            values
-                .iter()
-                .all(|value| KeyValue::convert(logical, value).is_some())
-        }
+        } if *col == pk_col && !values.is_empty() && values.len() <= MAX_IN_LIST_VALUES => values
+            .iter()
+            .all(|value| KeyValue::convert(logical, value).is_some()),
         ScanPredicate::And(children) if !children.is_empty() => children
             .iter()
             .all(|child| is_single_pk_absorbed(child, pk_col, logical)),
@@ -517,13 +509,21 @@ pub(crate) fn prune_live_indices(
     for range in ranges {
         let start = match &range.lower {
             Bound::Unbounded => 0,
-            Bound::Included(bound) => live.partition_point(|(k, _)| k.as_slice() < bound.as_slice()),
-            Bound::Excluded(bound) => live.partition_point(|(k, _)| k.as_slice() <= bound.as_slice()),
+            Bound::Included(bound) => {
+                live.partition_point(|(k, _)| k.as_slice() < bound.as_slice())
+            }
+            Bound::Excluded(bound) => {
+                live.partition_point(|(k, _)| k.as_slice() <= bound.as_slice())
+            }
         };
         let end = match &range.upper {
             Bound::Unbounded => live.len(),
-            Bound::Included(bound) => live.partition_point(|(k, _)| k.as_slice() <= bound.as_slice()),
-            Bound::Excluded(bound) => live.partition_point(|(k, _)| k.as_slice() < bound.as_slice()),
+            Bound::Included(bound) => {
+                live.partition_point(|(k, _)| k.as_slice() <= bound.as_slice())
+            }
+            Bound::Excluded(bound) => {
+                live.partition_point(|(k, _)| k.as_slice() < bound.as_slice())
+            }
         };
         if start < end {
             slices.push(start..end);
@@ -1082,12 +1082,18 @@ mod tests {
                 negated: false,
             },
         ];
-        let expected_a =
-            bucket_id(BUCKET_SCHEME_V1, &[BucketValue::Int64(42), BucketValue::Utf8("a")], 4)
-                .unwrap();
-        let expected_b =
-            bucket_id(BUCKET_SCHEME_V1, &[BucketValue::Int64(42), BucketValue::Utf8("b")], 4)
-                .unwrap();
+        let expected_a = bucket_id(
+            BUCKET_SCHEME_V1,
+            &[BucketValue::Int64(42), BucketValue::Utf8("a")],
+            4,
+        )
+        .unwrap();
+        let expected_b = bucket_id(
+            BUCKET_SCHEME_V1,
+            &[BucketValue::Int64(42), BucketValue::Utf8("b")],
+            4,
+        )
+        .unwrap();
         assert_eq!(
             derive_target_buckets(&table, &full),
             Some(BTreeSet::from([expected_a, expected_b]))
