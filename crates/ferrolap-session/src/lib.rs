@@ -1739,7 +1739,9 @@ impl EmbeddedSession<'_> {
                     .into_iter()
                     .map(|message| variables::SessionWarning {
                         level: "Warning".to_owned(),
-                        code: 1235,
+                        // 外部目录不可达或列举失败属于执行期一般性失败，不是“尚不支持”，
+                        // 使用 1105（ER_UNKNOWN_ERROR，HY000）而不是 1235。
+                        code: 1105,
                         message,
                     }),
             );
@@ -2720,6 +2722,19 @@ impl QueryBackend for Engine {
         }
         .close_prepared_sql(id);
         Ok(())
+    }
+
+    fn session_warning_count(&self, session: &SessionHandle) -> u16 {
+        self.protocol_session(session)
+            .map(|state| {
+                state
+                    .last_warnings
+                    .lock()
+                    .unwrap()
+                    .len()
+                    .min(u16::MAX as usize) as u16
+            })
+            .unwrap_or(0)
     }
 
     async fn close_session(&self, session: SessionHandle) {

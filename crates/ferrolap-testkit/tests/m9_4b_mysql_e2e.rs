@@ -386,3 +386,340 @@ async fn m9_4b_mysql_wire_external_show_desc_information_schema_and_credential()
     drop(conn);
     drop(server);
 }
+
+/// 评审意见 1、3：外部目录产生警告时，结果集结束包的 warning count 大于 0，
+/// 且 SHOW WARNINGS 的警告码为 1105。
+#[tokio::test]
+async fn m9_4b_followup_mysql_wire_external_warning_count_in_terminator() {
+    let dir = ScratchDir::new("warncount");
+    let wh = dir.0.join("wh");
+    write_table(&wh.join("ns").join("t1"));
+    let config_path = dir.config_path();
+    let server = start_server(&config_path);
+    let addr = server.listen(&listen_cfg(&config_path)).expect("listen");
+    let mut conn = connect(addr).await;
+
+    exec_ok(
+        &mut conn,
+        &format!(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            wh.display()
+        ),
+    )
+    .await;
+    exec_ok(&mut conn, "CREATE DATABASE app").await;
+    exec_ok(&mut conn, "CREATE TABLE app.inner_t (id BIGINT)").await;
+
+    // 没有警告的结果集：结束包 warning count 为 0。
+    let rows = query_rows(
+        &mut conn,
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'ice.ns'",
+    )
+    .await;
+    assert_eq!(rows, vec![vec!["t1".to_owned()]]);
+    assert_eq!(conn.get_warnings(), 0);
+
+    // 让 warehouse 不可列举：外部目录失败降级为警告。
+    fs::remove_dir_all(&wh).unwrap();
+    let rows = query_rows(
+        &mut conn,
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'app'",
+    )
+    .await;
+    assert_eq!(rows, vec![vec!["inner_t".to_owned()]]);
+    let warnings = query_rows(&mut conn, "SHOW WARNINGS").await;
+    assert!(!warnings.is_empty(), "expected warnings");
+    assert!(warnings.iter().all(|r| r[1] == "1105"), "{warnings:?}");
+    assert!(
+        conn.get_warnings() > 0,
+        "SHOW WARNINGS terminator warning count must be > 0"
+    );
+
+    // 再次执行产生警告的查询，检查该结果集自身的结束包。
+    let _ = query_rows(
+        &mut conn,
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'app'",
+    )
+    .await;
+    assert!(
+        conn.get_warnings() > 0,
+        "result set terminator warning count must be > 0"
+    );
+
+    // 预编译语句路径同样回填。
+    let stmt = conn
+        .prep("SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'app'")
+        .await
+        .unwrap();
+    let _: Vec<mysql_async::Row> = conn.exec(&stmt, ()).await.unwrap();
+    assert!(conn.get_warnings() > 0, "prepared result terminator");
+
+    // 随后的无警告语句清空诊断区，结束包 warning count 回到 0。
+    let _ = query_rows(&mut conn, "SELECT 1").await;
+    assert_eq!(conn.get_warnings(), 0);
+
+    drop(conn);
+    drop(server);
+}
+
+// ---- 原始字节客户端：检查 PREPARE / FIELD_LIST / INIT_DB / PING 结束包的警告数 ----
+
+const CLIENT_LONG_PASSWORD: u32 = 1 << 0;
+const CLIENT_PROTOCOL_41: u32 = 1 << 9;
+const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
+const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
+const CLIENT_DEPRECATE_EOF: u32 = 1 << 24;
+
+async fn raw_read_packet(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await.unwrap();
+    let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.unwrap();
+    payload
+}
+
+async fn raw_write_packet(stream: &mut tokio::net::TcpStream, seq: u8, payload: &[u8]) {
+    let mut header = (payload.len() as u32).to_le_bytes();
+    header[3] = seq;
+    stream.write_all(&header).await.unwrap();
+    stream.write_all(payload).await.unwrap();
+}
+
+async fn raw_login(addr: SocketAddr, deprecate_eof: bool) -> tokio::net::TcpStream {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _greeting = raw_read_packet(&mut stream).await;
+    let mut caps =
+        CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+    if deprecate_eof {
+        caps |= CLIENT_DEPRECATE_EOF;
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&caps.to_le_bytes());
+    body.extend_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    body.push(33);
+    body.extend_from_slice(&[0u8; 23]);
+    body.extend_from_slice(b"root\0");
+    body.push(0);
+    body.extend_from_slice(b"mysql_native_password\0");
+    raw_write_packet(&mut stream, 1, &body).await;
+    let ok = raw_read_packet(&mut stream).await;
+    assert_eq!(ok[0], 0x00, "login: {ok:?}");
+    stream
+}
+
+async fn raw_command(stream: &mut tokio::net::TcpStream, command: u8, arg: &[u8]) {
+    let mut body = vec![command];
+    body.extend_from_slice(arg);
+    raw_write_packet(stream, 0, &body).await;
+}
+
+fn is_classic_eof(p: &[u8]) -> bool {
+    p.len() == 5 && p[0] == 0xfe
+}
+
+fn is_deprecated_eof_ok(p: &[u8]) -> bool {
+    (p.len() == 7 || (p.len() == 8 && p[7] == 0)) && p[0] == 0xfe && p[1] == 0 && p[2] == 0
+}
+
+/// 结束包中的 warning count。
+fn terminator_warnings(p: &[u8], deprecate_eof: bool) -> u16 {
+    if deprecate_eof {
+        assert!(is_deprecated_eof_ok(p), "expected end OK, got {p:?}");
+        u16::from_le_bytes([p[5], p[6]])
+    } else {
+        assert!(is_classic_eof(p), "expected EOF, got {p:?}");
+        u16::from_le_bytes([p[1], p[2]])
+    }
+}
+
+/// 读取一个 COM_QUERY 结果集，返回其结束包（非结果集响应返回该 OK / ERR 包）。
+async fn raw_query(stream: &mut tokio::net::TcpStream, sql: &str, deprecate_eof: bool) -> Vec<u8> {
+    raw_command(stream, 0x03, sql.as_bytes()).await;
+    let first = raw_read_packet(stream).await;
+    if first[0] == 0x00 || first[0] == 0xff {
+        return first;
+    }
+    let columns = first[0] as usize;
+    for _ in 0..columns {
+        raw_read_packet(stream).await;
+    }
+    if !deprecate_eof {
+        let eof = raw_read_packet(stream).await;
+        assert!(is_classic_eof(&eof), "{eof:?}");
+    }
+    loop {
+        let p = raw_read_packet(stream).await;
+        if p[0] == 0xff {
+            return p;
+        }
+        if (!deprecate_eof && is_classic_eof(&p)) || (deprecate_eof && is_deprecated_eof_ok(&p)) {
+            return p;
+        }
+    }
+}
+
+/// COM_STMT_PREPARE 响应的全部包。
+async fn raw_prepare(
+    stream: &mut tokio::net::TcpStream,
+    sql: &str,
+    deprecate_eof: bool,
+) -> Vec<Vec<u8>> {
+    raw_command(stream, 0x16, sql.as_bytes()).await;
+    let ok = raw_read_packet(stream).await;
+    assert_eq!(ok[0], 0x00, "prepare: {ok:?}");
+    let columns = u16::from_le_bytes([ok[5], ok[6]]) as usize;
+    let params = u16::from_le_bytes([ok[7], ok[8]]) as usize;
+    let mut packets = vec![ok];
+    for count in [params, columns] {
+        if count == 0 {
+            continue;
+        }
+        for _ in 0..count {
+            packets.push(raw_read_packet(stream).await);
+        }
+        if !deprecate_eof {
+            packets.push(raw_read_packet(stream).await);
+        }
+    }
+    packets
+}
+
+/// COM_FIELD_LIST 响应的全部包。
+async fn raw_field_list(
+    stream: &mut tokio::net::TcpStream,
+    table: &str,
+    deprecate_eof: bool,
+) -> Vec<Vec<u8>> {
+    let mut arg = table.as_bytes().to_vec();
+    arg.push(0);
+    raw_command(stream, 0x04, &arg).await;
+    let mut packets = Vec::new();
+    loop {
+        let p = raw_read_packet(stream).await;
+        let done = p[0] == 0xff
+            || (!deprecate_eof && is_classic_eof(&p))
+            || (deprecate_eof && is_deprecated_eof_ok(&p));
+        packets.push(p);
+        if done {
+            return packets;
+        }
+    }
+}
+
+/// 评审阻塞项：产生警告的语句之后，同一连接上的 PREPARE、FIELD_LIST、INIT_DB、PING
+/// 的结束包不能带上一条语句的警告数。
+#[tokio::test(flavor = "multi_thread")]
+async fn m9_4b_followup_mysql_wire_warning_count_does_not_leak_to_prepare_and_field_list() {
+    let dir = ScratchDir::new("warnleak");
+    let wh = dir.0.join("wh");
+    write_table(&wh.join("ns").join("t1"));
+    let config_path = dir.config_path();
+    let server = start_server(&config_path);
+    let addr = server.listen(&listen_cfg(&config_path)).expect("listen");
+    let mut setup = connect(addr).await;
+    exec_ok(
+        &mut setup,
+        &format!(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            wh.display()
+        ),
+    )
+    .await;
+    exec_ok(&mut setup, "CREATE DATABASE app").await;
+    exec_ok(&mut setup, "CREATE TABLE app.inner_t (id BIGINT)").await;
+    drop(setup);
+    fs::remove_dir_all(&wh).unwrap();
+
+    let warn_sql = "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'app'";
+    for deprecate_eof in [false, true] {
+        let mut s = raw_login(addr, deprecate_eof).await;
+        let used = raw_query(&mut s, "USE app", deprecate_eof).await;
+        assert_eq!(used[0], 0x00, "{used:?}");
+        // 先执行产生警告的查询，其结束包警告数大于 0（保留原有断言）。
+        let end = raw_query(&mut s, warn_sql, deprecate_eof).await;
+        assert!(
+            terminator_warnings(&end, deprecate_eof) > 0,
+            "deprecate_eof={deprecate_eof}: warning query terminator {end:?}"
+        );
+
+        // 有参数的 PREPARE。
+        let packets = raw_prepare(
+            &mut s,
+            "SELECT id FROM app.inner_t WHERE id = ?",
+            deprecate_eof,
+        )
+        .await;
+        assert_eq!(u16::from_le_bytes([packets[0][10], packets[0][11]]), 0);
+        if !deprecate_eof {
+            let eofs: Vec<_> = packets.iter().filter(|p| is_classic_eof(p)).collect();
+            assert_eq!(eofs.len(), 2, "{packets:?}");
+            for eof in eofs {
+                assert_eq!(
+                    terminator_warnings(eof, false),
+                    0,
+                    "deprecate_eof={deprecate_eof}: PREPARE with params EOF {eof:?}"
+                );
+            }
+        }
+
+        // 再次产生警告，然后无参数的 PREPARE。
+        let end = raw_query(&mut s, warn_sql, deprecate_eof).await;
+        assert!(terminator_warnings(&end, deprecate_eof) > 0);
+        let packets = raw_prepare(&mut s, "SELECT id FROM app.inner_t", deprecate_eof).await;
+        if !deprecate_eof {
+            let eof = packets.last().unwrap();
+            assert_eq!(
+                terminator_warnings(eof, false),
+                0,
+                "PREPARE without params EOF {eof:?}"
+            );
+        }
+
+        // 再次产生警告，然后 FIELD_LIST。
+        let end = raw_query(&mut s, warn_sql, deprecate_eof).await;
+        assert!(terminator_warnings(&end, deprecate_eof) > 0);
+        let packets = raw_field_list(&mut s, "inner_t", deprecate_eof).await;
+        let end = packets.last().unwrap();
+        assert_eq!(
+            terminator_warnings(end, deprecate_eof),
+            0,
+            "deprecate_eof={deprecate_eof}: FIELD_LIST terminator {end:?}"
+        );
+
+        // 再次产生警告，然后 COM_INIT_DB 与 COM_PING（OK 包自带警告数字段）。
+        let end = raw_query(&mut s, warn_sql, deprecate_eof).await;
+        assert!(terminator_warnings(&end, deprecate_eof) > 0);
+        raw_command(&mut s, 0x02, b"app").await;
+        let ok = raw_read_packet(&mut s).await;
+        assert_eq!(ok[0], 0x00, "init db: {ok:?}");
+        raw_command(&mut s, 0x0e, b"").await;
+        let ok = raw_read_packet(&mut s).await;
+        assert_eq!(ok[0], 0x00, "ping: {ok:?}");
+
+        // INIT_DB / PING 之后再 PREPARE 与 FIELD_LIST，结束包仍为 0。
+        let packets = raw_prepare(
+            &mut s,
+            "SELECT id FROM app.inner_t WHERE id = ?",
+            deprecate_eof,
+        )
+        .await;
+        if !deprecate_eof {
+            assert_eq!(terminator_warnings(packets.last().unwrap(), false), 0);
+        }
+        let packets = raw_field_list(&mut s, "inner_t", deprecate_eof).await;
+        assert_eq!(
+            terminator_warnings(packets.last().unwrap(), deprecate_eof),
+            0
+        );
+
+        // 之后的 EXECUTE / 查询仍按本次语句回填：产生警告的查询结束包大于 0。
+        let end = raw_query(&mut s, warn_sql, deprecate_eof).await;
+        assert!(terminator_warnings(&end, deprecate_eof) > 0);
+        // 无警告语句后回到 0。
+        let end = raw_query(&mut s, "SELECT 1", deprecate_eof).await;
+        assert_eq!(terminator_warnings(&end, deprecate_eof), 0);
+    }
+
+    drop(server);
+}

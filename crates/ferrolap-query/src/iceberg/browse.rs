@@ -205,13 +205,17 @@ fn list_local_tables(
             continue;
         }
         // 跟随符号链接后仍须位于 warehouse 内，否则不视为表。
-        let Ok(child) = std::fs::canonicalize(entry.path()) else {
+        // 不存在（含悬空符号链接）按原规则跳过；权限不足等其他失败不能当作“不是表”，
+        // 向上返回错误：SHOW TABLES 直接报错，information_schema 按单个目录失败降级为警告。
+        let Some(child) = resolve_listing_path(&entry.path(), "table directory")? else {
             continue;
         };
         if !child.starts_with(sandbox.root()) || !child.is_dir() {
             continue;
         }
-        let Ok(metadata_dir) = std::fs::canonicalize(child.join("metadata")) else {
+        let Some(metadata_dir) =
+            resolve_listing_path(&child.join("metadata"), "metadata directory")?
+        else {
             continue;
         };
         if metadata_dir.starts_with(sandbox.root()) && metadata_dir.is_dir() {
@@ -219,6 +223,29 @@ fn list_local_tables(
         }
     }
     Ok(tables)
+}
+
+/// 解析本地列举条目的真实路径。
+///
+/// 路径不存在（`NotFound`，含悬空符号链接）或路径中有非目录成分（`NotADirectory`）时
+/// 返回 `Ok(None)`，调用方按“不是表”跳过；权限不足等其他 I/O 失败返回错误，
+/// 避免静默漏掉表。指向 warehouse 之外的符号链接能正常解析，由调用方按沙箱规则排除。
+fn resolve_listing_path(path: &std::path::Path, what: &str) -> Result<Option<std::path::PathBuf>> {
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(Error::invalid_argument(format!(
+            "cannot access Iceberg {what} {}: {error}",
+            path.display()
+        ))),
+    }
 }
 
 /// 取列举结果中的最后一段名字（S3 返回完整 key 或前缀）。
@@ -268,10 +295,9 @@ async fn list_s3_tables(
             continue;
         }
         let table_loc = s3_child(&namespace_loc, &name);
-        let grandchildren = reader
-            .list_prefix(&ResolvedLocation::S3(table_loc))
-            .await
-            .unwrap_or_default();
+        // 子目录列举失败不能当作“不是表”静默漏掉，向上返回错误：
+        // SHOW TABLES 直接报错，information_schema 按单个目录失败降级为警告。
+        let grandchildren = reader.list_prefix(&ResolvedLocation::S3(table_loc)).await?;
         if grandchildren
             .iter()
             .any(|entry| last_segment(entry) == "metadata")
@@ -299,16 +325,29 @@ pub async fn list_filesystem_namespaces(
                     sandbox.root().display()
                 ))
             })? {
-                let Ok(entry) = entry else { continue };
+                let entry = entry.map_err(|error| {
+                    Error::invalid_argument(format!(
+                        "cannot list Iceberg warehouse {}: {error}",
+                        sandbox.root().display()
+                    ))
+                })?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if WarehouseSandbox::check_segment("namespace", &name).is_err() {
                     continue;
                 }
-                if !list_local_tables(sandbox, catalog_name, &name)
-                    .unwrap_or_default()
-                    .is_empty()
+                // 指向 warehouse 之外的符号链接按沙箱规则排除，不是列举失败。
+                if let Ok(resolved) = std::fs::canonicalize(entry.path())
+                    && !resolved.starts_with(sandbox.root())
                 {
-                    namespaces.push(name);
+                    continue;
+                }
+                // 不是目录（或已不存在）的条目不是命名空间，跳过；其余列举失败向上返回，
+                // 避免静默漏掉命名空间。
+                match list_local_tables(sandbox, catalog_name, &name) {
+                    Ok(tables) if !tables.is_empty() => namespaces.push(name),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == &ErrorKind::DatabaseNotFound => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -321,12 +360,12 @@ pub async fn list_filesystem_namespaces(
                 if WarehouseSandbox::check_segment("namespace", &name).is_err() {
                     continue;
                 }
-                if !list_s3_tables(&reader, catalog_name, &name)
-                    .await
-                    .unwrap_or_default()
-                    .is_empty()
-                {
-                    namespaces.push(name);
+                // 列举为空（对象或非命名空间前缀）不是命名空间，跳过；列举失败向上返回。
+                match list_s3_tables(&reader, catalog_name, &name).await {
+                    Ok(tables) if !tables.is_empty() => namespaces.push(name),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == &ErrorKind::DatabaseNotFound => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
