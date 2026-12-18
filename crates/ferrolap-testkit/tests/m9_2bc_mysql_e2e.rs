@@ -143,9 +143,7 @@ async fn query_rows(conn: &mut Conn, sql: &str) -> Vec<Vec<String>> {
             (0..row.len())
                 .map(|i| match row.as_ref(i) {
                     None | Some(mysql_async::Value::NULL) => "NULL".to_owned(),
-                    Some(mysql_async::Value::Bytes(b)) => {
-                        String::from_utf8_lossy(b).into_owned()
-                    }
+                    Some(mysql_async::Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
                     Some(mysql_async::Value::Int(v)) => v.to_string(),
                     Some(mysql_async::Value::UInt(v)) => v.to_string(),
                     Some(mysql_async::Value::Float(v)) => v.to_string(),
@@ -245,14 +243,28 @@ fn materialize_partitioned_table(kind: &str, scratch: &Path) -> (PathBuf, PathBu
 
     let new_uri = format!("file://{}", table_root.display());
     assert_eq!(new_uri.len(), baked_uri.len());
-    rewrite_tree_paths_raw(table_root.as_path(), baked_uri.as_bytes(), new_uri.as_bytes());
+    rewrite_tree_paths_raw(
+        table_root.as_path(),
+        baked_uri.as_bytes(),
+        new_uri.as_bytes(),
+    );
 
     // warehouse is parent of ns
     let warehouse = table_root.parent().unwrap().parent().unwrap().to_path_buf();
     // track for cleanup via scratch sidecar
     let _ = scratch;
     let marker = scratch.join(format!("cleanup-{kind}"));
-    fs::write(&marker, table_root.parent().unwrap().parent().unwrap().display().to_string()).unwrap();
+    fs::write(
+        &marker,
+        table_root
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .display()
+            .to_string(),
+    )
+    .unwrap();
     (warehouse, table_root)
 }
 
@@ -568,16 +580,8 @@ async fn m9_2b_mysql_wire_partition_prune_and_stats_predicates() {
 async fn m9_2b_mysql_wire_delete_files_and_manifests_unsupported() {
     let dir = ScratchDir::new("del");
     let cases: &[(&str, &str, &[&str])] = &[
-        (
-            "pos_del",
-            "icepos",
-            &["delete files", "unsupported"],
-        ),
-        (
-            "eq_del",
-            "iceeq",
-            &["delete files", "unsupported"],
-        ),
+        ("pos_del", "icepos", &["delete files", "unsupported"]),
+        ("eq_del", "iceeq", &["delete files", "unsupported"]),
         (
             "del_manifest",
             "iceman",
@@ -687,9 +691,7 @@ async fn m9_2c_mysql_wire_rest_cache_hit_ttl_drop_reload() {
     let meta_uri = format!("file://{}", meta_path.display());
 
     let load_hits = Arc::new(AtomicUsize::new(0));
-    let body = Arc::new(move |_path: &str| {
-        format!(r#"{{"metadata-location":"{meta_uri}"}}"#)
-    });
+    let body = Arc::new(move |_path: &str| format!(r#"{{"metadata-location":"{meta_uri}"}}"#));
     let (rest_addr, stop_rest) = serve_counting_rest_mock(Arc::clone(&load_hits), body).await;
 
     let config_path = dir.config_path();
