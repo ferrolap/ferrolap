@@ -2707,6 +2707,8 @@ mod s1e6_session_distributed_tests;
 #[cfg(test)]
 mod s1e_distributed_tests;
 #[cfg(test)]
+mod s1l2_files_json_tests;
+#[cfg(test)]
 mod s4_gc_phase_tests;
 #[cfg(test)]
 mod s4_gc_tests;

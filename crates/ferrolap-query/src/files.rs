@@ -1,4 +1,4 @@
-//! `FILES()` for one local CSV or Parquet file.
+//! `FILES()` for one local CSV, Parquet, JSON, or NDJSON file.
 //!
 //! Named arguments are resolved here, before DataFusion plans the statement.
 //! DataFusion folds `'path' = '...'` to a boolean before a table function sees
@@ -17,9 +17,9 @@
 //! only in `ferrolap-storage-columnar`. `ferrolap-load` does not decode CSV or
 //! Parquet yet (`execute_stream_load` is still the phase-0 scaffold), so this
 //! reader is not shared with Stream Load. When that crate grows a decoder,
-//! `open_listing` should call it. JSON and NDJSON are rejected as unsupported
-//! formats; the format argument stays a string so those arms can be added
-//! without a new syntax. The binder rewrites `FILES()` into a registered table
+//! `open_listing` should call it. JSON and NDJSON are decoded by
+//! `ferrolap_load::decode_files_json`, which reuses the Stream Load JSON
+//! decoder; every column is nullable Utf8 text. The binder rewrites `FILES()` into a registered table
 //! before planning, because named `'path' = '...'` arguments are folded before
 //! a table function would see them.
 
@@ -64,6 +64,8 @@ enum FilesFormat {
         delimiter: u8,
     },
     Parquet,
+    /// JSON document or NDJSON. All columns are nullable Utf8.
+    Json(ferrolap_load::FilesJsonFormat),
 }
 
 struct ResolvedFile {
@@ -146,6 +148,7 @@ fn open_listing(file: &ResolvedFile) -> Result<Arc<dyn TableProvider>> {
     match file.format {
         FilesFormat::Csv { delimiter } => open_csv(&file.path, delimiter),
         FilesFormat::Parquet => open_parquet(&file.path),
+        FilesFormat::Json(_) => open_json(&file.path, file.format),
     }
 }
 
@@ -273,6 +276,7 @@ impl PartitionStream for LocalPartition {
                 read_csv(&self.path, Arc::clone(&self.schema), delimiter)
             }
             FilesFormat::Parquet => read_parquet(&self.path),
+            FilesFormat::Json(_) => read_json(&self.path, Arc::clone(&self.schema), self.kind),
         };
         Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)))
     }
@@ -317,6 +321,95 @@ fn read_parquet(path: &Path) -> Vec<datafusion::common::Result<RecordBatch>> {
     reader
         .map(|batch| batch.map_err(|_| read_failed()))
         .collect()
+}
+
+fn json_error(path: &Path, message: &str) -> Error {
+    Error::invalid_argument(format!(
+        "FILES() cannot read JSON file '{}': {message}",
+        path.display()
+    ))
+}
+
+fn decode_json_file(path: &Path, kind: FilesFormat) -> Result<ferrolap_load::FilesJsonTable> {
+    let FilesFormat::Json(format) = kind else {
+        return Err(Error::internal(
+            "FILES() JSON reader called for another format",
+        ));
+    };
+    let bytes = std::fs::read(path).map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+    ferrolap_load::decode_files_json(&bytes, format)
+        .map_err(|error| json_error(path, error.message()))
+}
+
+/// JSON / NDJSON schema: union of object keys in first-seen order, every
+/// column nullable Utf8, like the CSV rule that source columns are text.
+fn open_json(path: &Path, kind: FilesFormat) -> Result<Arc<dyn TableProvider>> {
+    let table = decode_json_file(path, kind)?;
+    let fields = table
+        .columns
+        .iter()
+        .map(|name| {
+            datafusion::arrow::datatypes::Field::new(
+                name,
+                datafusion::arrow::datatypes::DataType::Utf8,
+                true,
+            )
+        })
+        .collect::<Vec<_>>();
+    let schema: SchemaRef = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+    Ok(Arc::new(LocalFile {
+        path: path.to_owned(),
+        schema,
+        kind,
+    }))
+}
+
+fn read_json(
+    path: &Path,
+    schema: SchemaRef,
+    kind: FilesFormat,
+) -> Vec<datafusion::common::Result<RecordBatch>> {
+    let table = match decode_json_file(path, kind) {
+        Ok(table) => table,
+        Err(error) => return vec![Err(DataFusionError::External(Box::new(error)))],
+    };
+    // The file may change between binding and scanning. The bound schema wins:
+    // columns are matched by folded name, missing keys are NULL.
+    let positions = table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (ferrolap_load::column_name_key(name), index))
+        .collect::<std::collections::HashMap<_, _>>();
+    let sources = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            positions
+                .get(&ferrolap_load::column_name_key(field.name()))
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    let mut batches = Vec::new();
+    for chunk in table.rows.chunks(8192) {
+        let arrays = sources
+            .iter()
+            .map(|source| {
+                let values = chunk.iter().map(|row| {
+                    source
+                        .and_then(|index| row.get(index))
+                        .and_then(|value| value.as_deref())
+                });
+                Arc::new(datafusion::arrow::array::StringArray::from_iter(values))
+                    as datafusion::arrow::array::ArrayRef
+            })
+            .collect::<Vec<_>>();
+        match RecordBatch::try_new(Arc::clone(&schema), arrays) {
+            Ok(batch) => batches.push(Ok(batch)),
+            Err(error) => batches.push(Err(DataFusionError::ArrowError(Box::new(error), None))),
+        }
+    }
+    batches
 }
 
 fn register_provider(
@@ -527,6 +620,11 @@ fn parse_format(format: &str, separator: Option<&str>) -> Result<FilesFormat> {
             Err(Error::unsupported(unsupported_argument("column_separator")))
         }
         "parquet" => Ok(FilesFormat::Parquet),
+        "json" | "ndjson" if separator.is_some() => {
+            Err(Error::unsupported(unsupported_argument("column_separator")))
+        }
+        "json" => Ok(FilesFormat::Json(ferrolap_load::FilesJsonFormat::Document)),
+        "ndjson" => Ok(FilesFormat::Json(ferrolap_load::FilesJsonFormat::Lines)),
         _ => Err(Error::unsupported(unsupported_format(shown))),
     }
 }
