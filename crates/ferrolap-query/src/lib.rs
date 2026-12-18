@@ -15,6 +15,7 @@ pub use information_schema::{
 mod files;
 mod float_cmp;
 mod identifiers;
+mod table_version;
 mod insert;
 mod metadata_cache;
 mod pk_lookup;
@@ -339,11 +340,13 @@ impl DataFusionExecutor {
             view,
         };
         self.bind_storage_root(&source)?;
+        let mut refs = crate::identifiers::TableRefs::new();
+        refs.insert(name, crate::iceberg::SnapshotSelector::Current);
         Box::pin(catalog::bind_tables(
             &session,
             Some(database),
             source,
-            [name].into(),
+            refs,
             Some(&candidate),
         ))
         .await?;

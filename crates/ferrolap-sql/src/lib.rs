@@ -261,6 +261,11 @@ impl Dialect for FerrolapDialect {
         true
     }
 
+    fn supports_table_versioning(&self) -> bool {
+        // M9-3B: FOR SYSTEM_TIME AS OF / TIMESTAMP AS OF / VERSION AS OF.
+        true
+    }
+
     fn is_delimited_identifier_start(&self, ch: char) -> bool {
         MySqlDialect {}.is_delimited_identifier_start(ch)
     }
@@ -910,6 +915,45 @@ mod tests {
             statement_kind("SELECT 1; INSERT INTO t VALUES (1)"),
             StmtKind::Insert
         );
+    }
+
+    #[test]
+    fn parses_table_version_clauses() {
+        use sqlparser::ast::{Query, SetExpr, Statement, TableFactor, TableVersion};
+
+        fn table_version(sql: &str) -> TableVersion {
+            let statements = parse_statements(sql).unwrap();
+            assert_eq!(statements.len(), 1);
+            let ParsedStatement::Sql(stmt) = &statements[0] else {
+                panic!("expected SQL statement");
+            };
+            let Statement::Query(query) = stmt.as_ref() else {
+                panic!("expected query");
+            };
+            let Query { body, .. } = query.as_ref();
+            let SetExpr::Select(select) = body.as_ref() else {
+                panic!("expected select");
+            };
+            let TableFactor::Table { version: Some(version), .. } =
+                &select.from[0].relation
+            else {
+                panic!("expected table version clause");
+            };
+            version.clone()
+        }
+
+        assert!(matches!(
+            table_version("SELECT * FROM t VERSION AS OF 10"),
+            TableVersion::VersionAsOf(_)
+        ));
+        assert!(matches!(
+            table_version("SELECT * FROM t FOR SYSTEM_TIME AS OF 1000"),
+            TableVersion::ForSystemTimeAsOf(_)
+        ));
+        assert!(matches!(
+            table_version("SELECT * FROM t TIMESTAMP AS OF 1000"),
+            TableVersion::TimestampAsOf(_)
+        ));
     }
 
     #[test]

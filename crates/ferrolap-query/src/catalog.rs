@@ -46,7 +46,7 @@ pub(super) async fn bind_tables(
     session: &SessionContext,
     database: Option<&str>,
     source: QueryCatalog<'_>,
-    references: BTreeSet<ObjectName>,
+    references: crate::identifiers::TableRefs,
     candidate: Option<&CandidateView>,
 ) -> Result<(Schemas, SnapshotSet)> {
     let catalog = Arc::new(MemoryCatalogProvider::new());
@@ -57,11 +57,12 @@ pub(super) async fn bind_tables(
     let mut information_schema_tables = BTreeSet::new();
     let mut external_tables: BTreeMap<(String, String, String), Arc<dyn TableProvider>> =
         BTreeMap::new();
-    let mut stack: Vec<(ObjectName, Vec<(String, String)>)> = references
-        .into_iter()
-        .map(|name| (name, Vec::new()))
-        .collect();
-    while let Some((name, path)) = stack.pop() {
+    let mut stack: Vec<(ObjectName, crate::iceberg::SnapshotSelector, Vec<(String, String)>)> =
+        references
+            .into_iter()
+            .map(|(name, selector)| (name, selector, Vec::new()))
+            .collect();
+    while let Some((name, selector, path)) = stack.pop() {
         let (mut db_name, mut table_name) = resolve_names(name.clone(), database)?;
         if information_schema::matches_schema_name(&db_name) {
             db_name = information_schema::SCHEMA_NAME.to_owned();
@@ -77,6 +78,11 @@ pub(super) async fn bind_tables(
             continue;
         }
         if db_name == information_schema::SCHEMA_NAME {
+            if selector != crate::iceberg::SnapshotSelector::Current {
+                return Err(Error::unsupported(
+                    "table version clause on information_schema is unsupported",
+                ));
+            }
             information_schema_tables.insert(table_name);
             continue;
         }
@@ -89,15 +95,21 @@ pub(super) async fn bind_tables(
             if external_tables.contains_key(&key) {
                 continue;
             }
-            let provider = crate::iceberg::load_filesystem_table(
+            let provider = crate::iceberg::load_external_table_at(
                 source.catalog,
                 catalog_name,
                 namespace,
                 &table_name,
+                selector,
             )
             .await?;
             external_tables.insert(key, provider);
             continue;
+        }
+        if selector != crate::iceberg::SnapshotSelector::Current {
+            return Err(Error::unsupported(
+                "table version clause on an internal table is unsupported",
+            ));
         }
         let db = source
             .catalog
@@ -133,8 +145,8 @@ pub(super) async fn bind_tables(
         next_path.push(key.clone());
         let mut query = parse_view_query(&view.query)?;
         // Unqualified names in a view belong to the view's database, not the caller's.
-        for dep in identifiers::resolve_view_tables(&mut query, &db_name)? {
-            stack.push((dep, next_path.clone()));
+        for (dep, dep_selector) in identifiers::resolve_view_tables(&mut query, &db_name)? {
+            stack.push((dep, dep_selector, next_path.clone()));
         }
         views.insert(key, view);
     }
@@ -347,7 +359,7 @@ async fn register_views(
             mysql_functions::rewrite_collate(&mut query)?;
             let pending_dep = identifiers::resolve_view_tables(&mut query, &key.0)?
                 .into_iter()
-                .any(|name| {
+                .any(|(name, _selector)| {
                     resolve_names(name, Some(&key.0))
                         .is_ok_and(|dep| views.contains_key(&dep) && dep != key)
                 });
