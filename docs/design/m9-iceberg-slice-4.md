@@ -73,14 +73,14 @@ last_updated: 2026-12-18
 
 - **主责模块**：`crates/ferrolap-query/src/iceberg/{provider,meta,deletes}.rs`，必要时 `iceberg/mod.rs`；新增测试模块。
 - **范围**：
-  1. **按 id 对齐**：读取每个数据文件的 Parquet Arrow schema，优先按 `PARQUET:field_id` 把文件列映射到读取所用 schema 的列；文件列没有 field id 时退回按列名匹配。按名回退只在当前 schema 的每一列都能在文件中按名找到时生效（文件多出的列丢弃）；文件没有 field id 且有任一当前列按名匹配不上时，无法区分改名与新增列，返回明确 `Unsupported`，错误信息包含表名、数据文件路径与匹配不上的列名，不猜测补 `NULL`，不返回 `Internal`，不 panic。
+  1. **按 id 对齐**：读取每个数据文件的 Parquet Arrow schema，优先按 `PARQUET:field_id` 把文件列映射到读取所用 schema 的列；文件列没有 field id 时退回按列名匹配。按名回退只在当前 schema 的每一列都能在文件中按名找到时生效（文件多出的列丢弃）；文件没有 field id 且有任一当前列按名匹配不上时，无法区分改名与新增列，返回明确 `Unsupported`，错误信息包含表名、数据文件路径与匹配不上的列名，不猜测补 `NULL`，不返回 `Internal`，不 panic。**部分列带 field id（架构裁定）**：一个数据文件中只要有列带 `PARQUET:field_id`、又有列不带，即视为文件 schema 不完整，整份文件返回明确 `Unsupported`（错误信息含表名、文件路径与不带 id 的列名）；不按 id 对齐后把不带 id 的列当缺失补值，也不按列混合 id 与名字匹配。
   2. **读取所用 schema（架构裁定）**：当前快照查询与 `AS OF` 查询一律以**当前 schema**为输出 schema，按 field id 对齐；不切换到快照自身的 `schema_id`，保证同一张表无论是否带版本子句，输出列集合一致。
   3. **列改名**：输出列名取当前 schema 名称。
-  4. **新增列**：文件中不存在的列按下列规则补值：该列有 `initial-default` 时使用默认值；否则补 `NULL`。`meta.rs` 需解析 `initial-default`。若文件缺失的列在当前 schema 中为 `required` 且无默认值，返回明确错误（元数据与文件不一致），不静默补 `NULL`。
+  4. **新增列**：文件中不存在的列按下列规则补值：该列有 `initial-default` 时使用默认值；否则补 `NULL`。`meta.rs` 需解析 `initial-default`。**补值只用 `initial-default`（架构裁定）**：`write-default` 只供写入方在未提供该列值时写入文件，读路径不使用；按格式规则，加列之后写入的文件不得省略已知列，因此读取时遇到缺列一律按“加列之前写入”处理，使用 `initial-default`。读路径不尝试判断文件写入时间与加列时间的先后。若文件缺失的列在当前 schema 中为 `required` 且无默认值，返回明确错误（元数据与文件不一致），不静默补 `NULL`。
   5. **删除列**：文件中存在、但当前 schema 已不含的 field id 直接丢弃。
   6. **列顺序**：输出批次列顺序与读取所用 schema 一致。
   7. **类型提升**：只接受 Iceberg 规范允许的提升：`int` → `long`、`float` → `double`、`decimal(P, S)` → `decimal(P', S)`（`P' > P`，scale 不变）。其他类型不一致返回明确 `Unsupported`，不得 panic。
-  8. **equality delete 按 id 匹配**：`deletes.rs` 中 equality 键定位改为按 field id 找到数据批次中的列；delete 文件自身的列同样按 field id 对齐。投影缺少 equality 键列时的内部补读（M9-3A 裁定）保持不变。
+  8. **equality delete 按 id 匹配**：`deletes.rs` 中 equality 键定位改为按 field id 找到数据批次中的列；delete 文件自身的列同样按 field id 对齐。**delete 文件与数据文件规则对称（架构裁定）**：delete 文件不带 field id 时，只按当前 schema 中该 field id 的当前名匹配；匹配不上（例如键列已改名）返回明确 `Unsupported`，不按该 field id 历史上用过的名字查找；部分列带 id 的 delete 文件同样返回 `Unsupported`。投影缺少 equality 键列时的内部补读（M9-3A 裁定）保持不变。
   9. **position delete**：`file_path` / `pos` 为保留字段，按其保留 field id（2147483546 / 2147483545）或既有名称定位，不因数据列演化受影响。
   10. **错误口径**：上述任何无法对齐的情况返回明确错误，不再出现 schema 不匹配的 `Internal` 或执行任务 panic。
 - **非目标**：
@@ -108,6 +108,9 @@ last_updated: 2026-12-18
 - 数据文件没有 field id：列名全部匹配时结果正确；有当前列按名匹配不上时返回明确 `Unsupported`（含表名、文件路径与列名），不返回 `Internal`，不 panic。
 - 同一张表的多个数据文件分别处于不同演化阶段时，合并结果正确。
 - 含 equality delete 且 equality 键列被改名的表，删除结果正确。
+- 部分列带 field id 的数据文件或 delete 文件：返回明确 `Unsupported`（含表名、文件路径与列名）。
+- 不带 field id 的 delete 文件、键列已改名：返回明确 `Unsupported`，不按历史列名匹配。
+- 加列后缺该列的文件：补 `initial-default`（未设置时为 `NULL`），不使用 `write-default`。
 - `VERSION AS OF` / `FOR SYSTEM_TIME AS OF` 指向数据文件 schema 与当前不同的历史快照时，输出列为当前 schema，按 field id 对齐。
 - `INSERT INTO <内部表> SELECT ... FROM <演化后的外部表>` 结果与 `SELECT` 一致。
 - 本地与 S3 warehouse 路径行为一致；既有 M9 测试零回归。
@@ -187,6 +190,8 @@ last_updated: 2026-12-18
 ## 6. 架构裁定
 
 1. **读取 schema（已裁定）**：`AS OF` 查询也输出当前 schema，按 field id 对齐。
-2. **新增列默认值（已裁定）**：优先 `initial-default`，否则 `NULL`；`required` 且无默认值的缺失列报错。
+2. **新增列默认值（已裁定）**：优先 `initial-default`，否则 `NULL`；`required` 且无默认值的缺失列报错。读路径不使用 `write-default`。
 3. **`information_schema` 外部目录失败（已裁定）**：单目录失败降级为警告，不影响整体结果。
 4. **`credential` 单独使用（已裁定）**：在 TLS / OAuth2 立项前，只提供 `credential` 的 `iceberg_rest` 目录一律明确报错，不允许静默匿名访问；由 M9-4B 实现，见 §3.1 第 6 条。
+5. **部分列带 field id（已裁定）**：数据文件或 delete 文件中 id 不完整时，整份文件返回 `Unsupported`，不混合匹配。
+6. **delete 文件名称匹配（已裁定）**：与数据文件对称，不带 id 时只按当前名匹配，不使用历史列名。
