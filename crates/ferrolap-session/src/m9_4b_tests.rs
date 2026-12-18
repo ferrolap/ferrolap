@@ -156,6 +156,8 @@ async fn rows_of(
                     row.push(Some(a.value(r).to_owned()));
                 } else if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
                     row.push(Some(a.value(r).to_string()));
+                } else if let Some(a) = col.as_any().downcast_ref::<arrow::array::Int32Array>() {
+                    row.push(Some(a.value(r).to_string()));
                 } else {
                     row.push(Some(format!("{:?}", col.data_type())));
                 }
@@ -264,6 +266,8 @@ async fn serve_rest(log: RestLog) -> SocketAddr {
 struct S3State {
     bucket: String,
     objects: BTreeMap<String, Bytes>,
+    /// 以此前缀开头的列举请求返回 403，用于模拟子目录列举失败。
+    deny_list_prefix: Option<String>,
 }
 
 #[derive(Clone)]
@@ -279,6 +283,7 @@ impl FakeS3 {
         let state = Arc::new(Mutex::new(S3State {
             bucket: bucket.to_owned(),
             objects: BTreeMap::new(),
+            deny_list_prefix: None,
         }));
         let fake = Self {
             addr,
@@ -334,6 +339,21 @@ impl FakeS3 {
                 .map(|(k, v)| (k.to_owned(), percent_decode(v)))
                 .collect::<BTreeMap<_, _>>();
             let prefix = params.get("prefix").cloned().unwrap_or_default();
+            let denied = self
+                .state
+                .lock()
+                .unwrap()
+                .deny_list_prefix
+                .clone()
+                .is_some_and(|deny| prefix.starts_with(&deny));
+            if denied {
+                return Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(Full::new(Bytes::from(
+                        "<Error><Code>AccessDenied</Code></Error>",
+                    )))
+                    .unwrap();
+            }
             let delimiter = params.get("delimiter").cloned();
             let objects = self.state.lock().unwrap().objects.clone();
             let mut contents = Vec::new();
@@ -891,4 +911,98 @@ async fn m9_4b_rest_credential_only_is_rejected_without_anonymous_request() {
     let requests = log.requests.lock().unwrap().clone();
     assert!(requests.is_empty(), "{requests:?}");
     let _ = fs::remove_dir_all(&tmp);
+}
+
+/// 评审意见 2：本地命名空间目录无法列举时，不能静默漏掉命名空间或表。
+#[tokio::test]
+async fn m9_4b_followup_local_unreadable_namespace_is_not_silently_omitted() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = scratch("unreadable");
+    let wh = tmp.join("wh");
+    write_local_table(&wh, "ns", "t1");
+    write_local_table(&wh, "locked", "t9");
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+            wh.display()
+        ))
+        .await
+        .unwrap();
+    session.execute_sql("CREATE DATABASE app").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE app.inner_t (id BIGINT)")
+        .await
+        .unwrap();
+    let locked = wh.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // 直接列举该命名空间：报错，而不是返回空结果。
+    let direct = session.execute_sql("SHOW TABLES FROM ice.locked").await;
+    // information_schema：该目录按“单个外部目录失败”降级为警告，内部表不受影响。
+    let listed = first_col(
+        &session,
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA LIKE 'ice.%' OR TABLE_SCHEMA = 'app'",
+    )
+    .await;
+    let w = warnings(&session).await;
+    let codes = rows_of(&session, "SHOW WARNINGS")
+        .await
+        .1
+        .into_iter()
+        .map(|r| r[1].clone().unwrap_or_default())
+        .collect::<Vec<_>>();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        direct.is_err(),
+        "unreadable namespace must fail SHOW TABLES"
+    );
+    assert_eq!(listed, vec!["inner_t"]);
+    assert!(w.iter().any(|m| m.contains("'ice'")), "{w:?}");
+    // 评审意见 3：外部目录警告码为 1105。
+    assert!(codes.iter().all(|c| c == "1105"), "{codes:?}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// 评审意见 2：S3 子目录列举失败时，SHOW TABLES 报错，information_schema 降级为警告。
+#[tokio::test]
+async fn m9_4b_followup_s3_child_listing_failure_is_not_silently_omitted() {
+    let bucket = "ferrolap-m94b-deny";
+    let fake = FakeS3::start(bucket).await;
+    let prefix = "m9-4b/wh";
+    seed_s3_table(&fake, bucket, prefix, "ns", "t1");
+    seed_s3_table(&fake, bucket, prefix, "ns", "t2");
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session
+        .execute_sql(&format!(
+            "CREATE EXTERNAL CATALOG ices3 PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='s3://{bucket}/{prefix}', 'storage.backend'='s3', 'storage.endpoint'='{}', 'storage.bucket'='{bucket}', 'storage.access_key'='AKIDTEST', 'storage.secret_key'='test-secret')",
+            fake.endpoint()
+        ))
+        .await
+        .unwrap();
+    session.execute_sql("CREATE DATABASE app").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE app.inner_t (id BIGINT)")
+        .await
+        .unwrap();
+    fake.state.lock().unwrap().deny_list_prefix = Some(format!("{prefix}/ns/t2"));
+
+    assert!(
+        session
+            .execute_sql("SHOW TABLES FROM ices3.ns")
+            .await
+            .is_err(),
+        "child listing failure must fail SHOW TABLES"
+    );
+    let listed = first_col(
+        &session,
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA LIKE 'ices3.%' OR TABLE_SCHEMA = 'app'",
+    )
+    .await;
+    assert_eq!(listed, vec!["inner_t"]);
+    let w = warnings(&session).await;
+    assert!(w.iter().any(|m| m.contains("ices3")), "{w:?}");
 }

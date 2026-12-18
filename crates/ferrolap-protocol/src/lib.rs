@@ -384,6 +384,12 @@ pub trait QueryBackend: Send + Sync + 'static {
     async fn close_prepared(&self, _session: &SessionHandle, _id: StmtId) -> Result<()> {
         Ok(())
     }
+    /// 指定会话诊断区当前的警告数，用于结果集结束包（EOF 或 OK）的 warning count。
+    ///
+    /// 默认返回 0；不提供警告的后端保持原有行为。
+    fn session_warning_count(&self, _session: &SessionHandle) -> u16 {
+        0
+    }
     /// Close the session and release its resources.
     async fn close_session(&self, session: SessionHandle);
 }

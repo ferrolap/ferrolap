@@ -18,7 +18,7 @@ use std::future::Future;
 use std::io::{self, IoSlice, Read};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -153,6 +153,8 @@ struct ConnectionState {
     disconnect: CancellationToken,
     /// Tracks prepared parameter counts and rewrites all-NULL EXECUTE frames.
     stmt_fixup: Arc<StmtExecuteFixup>,
+    /// 当前语句诊断区的警告数，写入结果集结束包（M9-4B 评审意见 1）。
+    warning_count: AtomicU16,
 }
 
 impl ConnectionState {
@@ -177,6 +179,7 @@ impl ConnectionState {
             peer_host,
             disconnect: CancellationToken::new(),
             stmt_fixup: StmtExecuteFixup::new(),
+            warning_count: AtomicU16::new(0),
         }
     }
     fn begin_query(&self, sql: &str) -> io::Result<ProtocolStatement<'_>> {
@@ -801,6 +804,7 @@ where
         () = statement.cancel().cancelled() => Err(interrupted()),
         result = state.backend.execute_prepared(&session, StmtId(id), bound) => result,
     };
+    record_warning_count(state, &session);
     match output {
         Ok(output) => {
             write_output_typed(results, output, false, &mut statement, &mut account).await?;
@@ -1280,6 +1284,7 @@ where
             () = statement.cancel().cancelled() => Err(interrupted()),
             result = state.backend.execute(&session, sql) => result,
         };
+        record_warning_count(state, &session);
         let more = more && !state.connection.closing().is_requested();
         match output {
             Ok(output) => {
@@ -1550,6 +1555,12 @@ impl std::fmt::Display for InterruptedReply {
 impl std::error::Error for InterruptedReply {}
 
 /// 在无缓冲的连接写端检查取消，覆盖列头、行、结束包和错误包。
+/// 记录语句执行后的会话警告数，供结束包回填。
+fn record_warning_count(state: &ConnectionState, session: &SessionHandle) {
+    let count = state.backend.session_warning_count(session);
+    state.warning_count.store(count, Ordering::Relaxed);
+}
+
 struct QueryWrite<W> {
     inner: W,
     state: Arc<ConnectionState>,
@@ -1557,6 +1568,14 @@ struct QueryWrite<W> {
     continuation: bool,
     interruption: Option<(Vec<u8>, usize)>,
     interruption_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// 已决定写出、尚未写完的字节。
+    pending: Vec<u8>,
+    pending_offset: usize,
+    /// 暂存的最后一个完整包：可能是结束包，等下一个包或 flush 时再决定是否回填警告数。
+    held: Vec<u8>,
+    /// 正在拼装的包。
+    assembling: Vec<u8>,
+    assemble_need: usize,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
@@ -1568,8 +1587,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        self.get_mut()
-            .poll_packet(cx, buf, |inner, cx| Pin::new(inner).poll_write(cx, buf))
+        let this = self.get_mut();
+        if this.delaying() {
+            return this.poll_write_delayed(cx, buf);
+        }
+        this.poll_packet(cx, buf, |inner, cx| Pin::new(inner).poll_write(cx, buf))
     }
 
     fn poll_write_vectored(
@@ -1580,7 +1602,12 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
         let Some(header) = bufs.iter().find(|buf| !buf.is_empty()) else {
             return Poll::Ready(Ok(0));
         };
-        self.get_mut().poll_packet(cx, header, |inner, cx| {
+        let this = self.get_mut();
+        if this.delaying() {
+            let flat: Vec<u8> = bufs.iter().flat_map(|buf| buf.iter().copied()).collect();
+            return this.poll_write_delayed(cx, &flat);
+        }
+        this.poll_packet(cx, header, |inner, cx| {
             Pin::new(inner).poll_write_vectored(cx, bufs)
         })
     }
@@ -1591,6 +1618,13 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let writer = self.get_mut();
+        if !writer.held.is_empty() || !writer.pending.is_empty() || !writer.assembling.is_empty() {
+            // 命令结束时 opensrv flush：此时暂存的最后一个包就是响应的最后一个包。
+            ready!(writer.poll_drain_pending(cx))?;
+            writer.release_held();
+            ready!(writer.poll_drain_pending(cx))?;
+            ready!(writer.poll_drain_pending(cx))?;
+        }
         ready!(Pin::new(&mut writer.inner).poll_flush(cx))?;
         // opensrv 在认证应答发出后 flush，随后才进入命令循环。
         writer
@@ -1606,6 +1640,132 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
 }
 
 impl<W: AsyncWrite + Unpin> QueryWrite<W> {
+    /// 有警告，或仍有暂存数据时，走延迟一个包的写出路径。
+    fn delaying(&self) -> bool {
+        self.state.warning_count.load(Ordering::Relaxed) != 0
+            || !self.held.is_empty()
+            || !self.pending.is_empty()
+            || !self.assembling.is_empty()
+    }
+
+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pending_offset < self.pending.len() {
+            let written = ready!(
+                Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_offset..])
+            )?;
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.pending_offset += written;
+        }
+        self.pending.clear();
+        self.pending_offset = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    /// 暂存的包已确定不是“尚未结束的最后一个包”，回填警告数后排入待写队列。
+    fn release_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let warnings = self.state.warning_count.load(Ordering::Relaxed);
+        if warnings != 0 && !self.state.handshake_pending.load(Ordering::Relaxed) {
+            patch_terminator_warnings(&mut self.held, warnings);
+        }
+        self.pending.extend_from_slice(&self.held);
+        self.held.clear();
+    }
+
+    /// 取消发生在逻辑消息边界时，先把暂存的完整包按取消响应的序号之前写出。
+    fn poll_interrupted_delayed(
+        &mut self,
+        cx: &mut Context<'_>,
+        header: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let deadline = self
+            .interruption_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(INTERRUPTED_WRITE_TIMEOUT)));
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "发送查询取消响应超时",
+            )));
+        }
+        ready!(self.poll_drain_pending(cx))?;
+        self.release_held();
+        ready!(self.poll_drain_pending(cx))?;
+        let (packet, offset) = self
+            .interruption
+            .get_or_insert_with(|| interrupted_packet(header[3]));
+        while *offset < packet.len() {
+            let written = ready!(Pin::new(&mut self.inner).poll_write(cx, &packet[*offset..]))?;
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            *offset += written;
+        }
+        self.interruption = None;
+        self.interruption_deadline = None;
+        Poll::Ready(Err(io::Error::other(InterruptedReply)))
+    }
+
+    fn poll_write_delayed(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        // 先尽量写出已排队的字节；写不出去时把背压传回调用方。
+        if self.pending_offset < self.pending.len() {
+            ready!(self.poll_drain_pending(cx))?;
+        }
+        let cancelled = lock_mutex(&self.state.write_cancel)
+            .as_mut()
+            .is_some_and(|wait| {
+                self.interruption_deadline.is_some() || Pin::new(wait).poll(cx).is_ready()
+            });
+        if cancelled {
+            let deadline = self
+                .interruption_deadline
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(INTERRUPTED_WRITE_TIMEOUT)));
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "发送查询取消响应超时",
+                )));
+            }
+        }
+        if cancelled && self.remaining == 0 && !self.continuation {
+            return self.poll_interrupted_delayed(cx, buf);
+        }
+
+        // 与直写路径相同的包边界跟踪。
+        if self.remaining == 0 {
+            if buf.len() < 4 {
+                // 包头被拆开写出时无法判断边界，退化为直写：先放出暂存包。
+                ready!(self.poll_drain_pending(cx))?;
+                self.release_held();
+                ready!(self.poll_drain_pending(cx))?;
+                let written = ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
+                return Poll::Ready(Ok(written));
+            }
+            let len = u32::from_le_bytes([buf[0], buf[1], buf[2], 0]) as usize;
+            self.remaining = len + 4;
+            self.continuation = len == opensrv_mysql::U24_MAX;
+            self.assemble_need = len + 4;
+        }
+        let take = buf.len().min(self.remaining);
+        self.assembling.extend_from_slice(&buf[..take]);
+        self.remaining -= take;
+        if self.remaining == 0 && !self.continuation {
+            // 一个完整逻辑包结束：上一个暂存包后面还有包，可以放出。
+            self.release_held();
+            self.held = std::mem::take(&mut self.assembling);
+            self.assemble_need = 0;
+        } else if self.remaining == 0 && self.continuation {
+            // 满长块之后还有续块，逻辑消息未结束。
+        }
+        if self.remaining == 0 && self.continuation {
+            // 续块开始前无法知道是否结束，保持拼装。
+        }
+        Poll::Ready(Ok(take))
+    }
+
     fn poll_packet(
         &mut self,
         cx: &mut Context<'_>,
@@ -1661,6 +1821,37 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
     }
 }
 
+/// 若 `packet` 是结果集结束包，把其中的 warning count 改为 `warnings`。
+///
+/// - 经典 EOF 包：负载恰为 5 字节 `FE warnings(2) status(2)`。文本行以 `FE` 开头
+///   只可能是 8 字节长度编码（至少 9 字节负载），二进制行以 `00` 开头，因此不会误判。
+/// - `CLIENT_DEPRECATE_EOF` 下的结束 OK 包：负载 `FE 00 00 status(2) warnings(2)`，
+///   可带一个长度编码的 info。以 `FE` 开头的文本行若用 8 字节长度编码，负载至少 9 字节，
+///   且长度不小于 2^24，因此第 2、3 字节同时为 0 且负载不超过 8 字节的情况只可能是结束包。
+fn patch_terminator_warnings(packet: &mut [u8], warnings: u16) {
+    if packet.len() < 9 {
+        return;
+    }
+    let len = u32::from_le_bytes([packet[0], packet[1], packet[2], 0]) as usize;
+    if len == opensrv_mysql::U24_MAX || packet.len() != len + 4 {
+        return;
+    }
+    let payload = &packet[4..];
+    let bytes = warnings.to_le_bytes();
+    if payload.len() == 5 && payload[0] == 0xfe {
+        packet[5] = bytes[0];
+        packet[6] = bytes[1];
+    } else if (7..=8).contains(&payload.len())
+        && payload[0] == 0xfe
+        && payload[1] == 0x00
+        && payload[2] == 0x00
+        && (payload.len() == 7 || payload[7] == 0x00)
+    {
+        packet[9] = bytes[0];
+        packet[10] = bytes[1];
+    }
+}
+
 fn interrupted_packet(seq: u8) -> (Vec<u8>, usize) {
     let mapped = map_error_kind(&ErrorKind::Cancelled);
     let len = (9 + INTERRUPTED.len()) as u8;
@@ -1710,6 +1901,11 @@ async fn drive_connection(
                 continuation: false,
                 interruption: None,
                 interruption_deadline: None,
+                pending: Vec::new(),
+                pending_offset: 0,
+                held: Vec::new(),
+                assembling: Vec::new(),
+                assemble_need: 0,
             },
             &IntermediaryOptions {
                 process_use_statement_on_query: true,
@@ -2551,6 +2747,11 @@ mod tests {
             continuation: false,
             interruption: None,
             interruption_deadline: None,
+            pending: Vec::new(),
+            pending_offset: 0,
+            held: Vec::new(),
+            assembling: Vec::new(),
+            assemble_need: 0,
         };
         let row = [8, 0, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8];
         let next_header = [5, 0, 0, 3];
@@ -2609,6 +2810,11 @@ mod tests {
             continuation: false,
             interruption: None,
             interruption_deadline: None,
+            pending: Vec::new(),
+            pending_offset: 0,
+            held: Vec::new(),
+            assembling: Vec::new(),
+            assemble_need: 0,
         };
         let mut full = vec![b'x'; opensrv_mysql::U24_MAX + 4];
         full[..4].copy_from_slice(&[255, 255, 255, 255]);
@@ -2658,6 +2864,11 @@ mod tests {
             continuation: false,
             interruption: None,
             interruption_deadline: None,
+            pending: Vec::new(),
+            pending_offset: 0,
+            held: Vec::new(),
+            assembling: Vec::new(),
+            assemble_need: 0,
         };
         // 完整的旧包恰好填满缓冲，后续 1317 连首字节也无法写出。
         writer.write_all(&[4, 0, 0, 1, 0, 0, 0, 0]).await.unwrap();
@@ -3107,5 +3318,38 @@ mod tests {
         let cleanups = CleanupRegistry::new();
         stop_connections(&shutdown, vec![task], &cleanups).await;
         assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn followup_patches_result_terminators_only() {
+        // 经典 EOF：FE 00 00 02 00
+        let mut eof = vec![5, 0, 0, 7, 0xfe, 0, 0, 2, 0];
+        patch_terminator_warnings(&mut eof, 3);
+        assert_eq!(&eof[5..7], &[3, 0]);
+        // DEPRECATE_EOF 结束 OK：FE 00 00 02 00 00 00
+        let mut ok = vec![7, 0, 0, 9, 0xfe, 0, 0, 2, 0, 0, 0];
+        patch_terminator_warnings(&mut ok, 2);
+        assert_eq!(&ok[9..11], &[2, 0]);
+        // 带空 info 的结束 OK（8 字节负载）
+        let mut ok_info = vec![8, 0, 0, 9, 0xfe, 0, 0, 2, 0, 0, 0, 0];
+        patch_terminator_warnings(&mut ok_info, 1);
+        assert_eq!(&ok_info[9..11], &[1, 0]);
+        // 普通 OK（00 开头）不动
+        let mut plain = vec![7, 0, 0, 1, 0x00, 0, 0, 2, 0, 0, 0];
+        let before = plain.clone();
+        patch_terminator_warnings(&mut plain, 5);
+        assert_eq!(plain, before);
+        // 以 FE 开头的长字符串行（8 字节长度编码）不动
+        let mut row = vec![12, 0, 0, 3, 0xfe, 0, 0, 0, 1, 0, 0, 0, 0, b'a', b'b', b'c'];
+        let before = row.clone();
+        patch_terminator_warnings(&mut row, 5);
+        assert_eq!(row, before);
+        // ERR 包不动
+        let mut err = vec![
+            9, 0, 0, 2, 0xff, 0xd3, 0x04, b'#', b'4', b'2', b'0', b'0', b'0',
+        ];
+        let before = err.clone();
+        patch_terminator_warnings(&mut err, 5);
+        assert_eq!(err, before);
     }
 }
