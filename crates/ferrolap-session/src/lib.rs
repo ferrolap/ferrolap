@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime};
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, UInt64Array};
 use arrow::compute::{filter, like};
 use async_trait::async_trait;
+pub use distributed_sql::{DistributedPathStats, DistributedSqlRuntime};
 use ferrolap_catalog::{
     CatalogStore, CommitExtras, DatabaseMeta, MemMetaStore, MetaCatalogStore, MetaStore,
     MetaTxnManager, ReadOptions, TableMeta, TxnManager, TxnOwner, table_head_key,
@@ -74,6 +75,7 @@ mod auth;
 mod background;
 mod cleanup;
 mod compaction;
+mod distributed_sql;
 mod dml;
 mod insert;
 mod manifest_merge;
@@ -185,6 +187,8 @@ pub struct Engine {
     snapshot_cache: Arc<SnapshotCache>,
     /// 置位后拒绝新的协议会话；由 [`Engine::close_all_sessions`] 设置。
     shutting_down: AtomicBool,
+    /// S1-E6 内部、用户不可见的进程内分布式 SQL 开关。
+    distributed_sql: distributed_sql::DistributedSqlSlot,
     /// `[storage] orphan_grace_period`，用于 §5.7 `#<n>` 残留收集。
     orphan_grace_period: Duration,
     /// `[storage] gc_clock_skew_margin`。
@@ -571,6 +575,7 @@ impl Engine {
             cleanup: cleanup::Cleanup::default(),
             background: background::Background::default(),
             shutting_down: AtomicBool::new(false),
+            distributed_sql: Mutex::new(None),
             orphan_grace_period,
             gc_clock_skew_margin,
             snapshot_retention,
@@ -1921,6 +1926,19 @@ impl EmbeddedSession<'_> {
                     variables::set(&mut vars, set, &mut warnings)
                 }
                 statement @ (Statement::Query(_) | Statement::Explain { .. }) => {
+                    // S1-E6：仅在内部开关启用时尝试分布式路径；默认分支保持原样（并行 M9-3B 友好）。
+                    if let Statement::Query(_) = &statement
+                        && engine.distributed_sql_runtime().is_some()
+                        && let Some(output) = distributed_sql::try_distributed_query(
+                            engine,
+                            &statement,
+                            current.as_deref(),
+                            self.state.cancel.child_token(),
+                        )
+                        .await?
+                    {
+                        return Ok(output);
+                    }
                     let variables = self.state.variables.lock().unwrap().clone();
                     // Boxed so the dispatch future does not inline the whole planner.
                     let (schema, stream) = Box::pin(engine.executor.execute_sql_with_variables(
@@ -2560,6 +2578,8 @@ mod m9_iceberg_tests;
 mod mysql_function_tests;
 #[cfg(test)]
 mod s1b_pk_dml_tests;
+#[cfg(test)]
+mod s1e6_session_distributed_tests;
 #[cfg(test)]
 mod s1e_distributed_tests;
 #[cfg(test)]

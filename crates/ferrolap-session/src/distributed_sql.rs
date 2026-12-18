@@ -1,0 +1,1020 @@
+//! S1-E6：经内部开关把会话 SQL 接到进程内分布式规划与调度。
+//!
+//! 设计：`docs/design/phase1-batch3-slices.md` §3。
+//! - 默认会话始终走单机 DataFusion；仅内部、用户不可见开关启用分布式路径。
+//! - 不新增配置键 / SQL 语法 / 会话变量；不因 NodeRegistry 有条目而自动切换。
+//! - 活跃计算节点为空或不支持的算子：静默回退单机，并用路径计数器区分。
+//! - `ScanPushDown` 仍仅 `projection` + `filter_i64_eq`；本模块文档化子集边界。
+//!
+//! ## 分布式 SQL 子集（其余静默回退单机）
+//! - `SELECT * FROM t` 或 `SELECT * FROM t WHERE col = N`（`col` 为 Arrow Int64 / BIGINT）
+//! - `SELECT g, SUM(v) AS alias FROM t GROUP BY g`（`g`/`v` 均为 Int64）
+//! - `SELECT <显式列> FROM l JOIN r ON l.k = r.k`（等值键为 Int64；`SELECT *` JOIN 回退）
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+use arrow::array::{ArrayRef, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use ferrolap_catalog::{NodeInfo, NodeState, ReadOptions, TableMeta, table_head_key};
+use ferrolap_common::{Error, ErrorKind, QueryId, Result, TableId};
+use ferrolap_protocol::QueryOutput;
+use ferrolap_query::distributed::{
+    AssignPolicy, ConsistentHashScanAssigner, FragmentDispatcher, FragmentId, InProcessDispatcher,
+    InstanceAssignment, InstanceId, ScanPushDown, TableSnapshotRef, bind_scan_plan,
+    split_scan_gather_dag, split_scan_hash_gather_dag,
+};
+use ferrolap_storage_api::{
+    PlannedFile, PruningMetrics, ScanPlan, SegmentFormatId, decode_manifest, decode_snapshot,
+    decode_table_head,
+};
+use ferrolap_types::{BUCKET_SCHEME_V1, LogicalType};
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use sqlparser::ast::{
+    BinaryOperator, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, Statement,
+    TableFactor, Value, ValueWithSpan,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::Engine;
+
+/// 内部路径标记：区分分布式执行与各类回退（§3.2 / §7.1）。
+#[derive(Debug, Default)]
+pub struct DistributedPathStats {
+    /// 实际走完进程内分布式路径的 SELECT 次数。
+    pub distributed_ok: AtomicU64,
+    /// 因 SQL 不在分布式子集而回退单机。
+    pub fallback_unsupported: AtomicU64,
+    /// 内部开关已开但无活跃计算节点，回退单机（不向用户抛 ResourceExhausted）。
+    pub fallback_no_nodes: AtomicU64,
+}
+
+impl DistributedPathStats {
+    /// 新建全零计数器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 分布式成功次数。
+    pub fn distributed_ok(&self) -> u64 {
+        self.distributed_ok.load(Ordering::SeqCst)
+    }
+
+    /// 不支持算子回退次数。
+    pub fn fallback_unsupported(&self) -> u64 {
+        self.fallback_unsupported.load(Ordering::SeqCst)
+    }
+
+    /// 无活跃节点回退次数。
+    pub fn fallback_no_nodes(&self) -> u64 {
+        self.fallback_no_nodes.load(Ordering::SeqCst)
+    }
+}
+
+/// 进程内分布式 SQL 运行时（仅由内部开关注入，非用户配置）。
+pub struct DistributedSqlRuntime {
+    /// 已注册计算节点上的调度器。
+    pub dispatcher: Arc<InProcessDispatcher>,
+    /// 与 dispatcher 对应的活跃计算节点列表（分配用；亦可为空以测回退）。
+    pub nodes: Vec<NodeInfo>,
+    /// 路径标记。
+    pub path_stats: Arc<DistributedPathStats>,
+}
+
+impl DistributedSqlRuntime {
+    /// 由调度器与节点列表构造。
+    pub fn new(dispatcher: Arc<InProcessDispatcher>, nodes: Vec<NodeInfo>) -> Arc<Self> {
+        Arc::new(Self {
+            dispatcher,
+            nodes,
+            path_stats: Arc::new(DistributedPathStats::new()),
+        })
+    }
+}
+
+/// Engine 上的内部开关槽位。
+pub(crate) type DistributedSqlSlot = Mutex<Option<Arc<DistributedSqlRuntime>>>;
+
+/// 分布式子集内的只读计划（与 `distributed/ops.rs` 能力对齐）。
+enum DistPlan {
+    /// `SELECT * FROM t [WHERE col = lit]`（过滤列须为 Int64；无 WHERE 时 `filter` 为 None）。
+    Scan {
+        table: TableMeta,
+        filter: Option<(usize, i64)>,
+    },
+    /// `SELECT g, SUM(v) AS alias FROM t GROUP BY g`。
+    GroupSum {
+        table: TableMeta,
+        group_col: usize,
+        sum_col: usize,
+        group_name: String,
+        sum_alias: String,
+    },
+    /// 显式投影的等值 JOIN。
+    EquiJoin {
+        left: TableMeta,
+        right: TableMeta,
+        left_key: usize,
+        right_key: usize,
+        projection: Vec<JoinOutCol>,
+        out_names: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum JoinOutCol {
+    Left(usize),
+    Right(usize),
+}
+
+impl Engine {
+    /// S1-E6 内部开关：启用进程内分布式 SELECT。非配置键、非会话变量。
+    #[doc(hidden)]
+    pub fn enable_in_process_distributed_sql(&self, runtime: Arc<DistributedSqlRuntime>) {
+        *self
+            .distributed_sql
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(runtime);
+    }
+
+    /// 关闭内部分布式开关，恢复默认单机路径。
+    #[doc(hidden)]
+    pub fn disable_in_process_distributed_sql(&self) {
+        *self
+            .distributed_sql
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// 读取路径计数器（测试用）。
+    #[doc(hidden)]
+    pub fn distributed_sql_path_stats(&self) -> Option<Arc<DistributedPathStats>> {
+        self.distributed_sql
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|rt| Arc::clone(&rt.path_stats))
+    }
+
+    /// 本引擎共享的对象存储（测试注入计算节点时复用）。
+    #[doc(hidden)]
+    pub fn shared_object_store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.objects)
+    }
+
+    pub(crate) fn distributed_sql_runtime(&self) -> Option<Arc<DistributedSqlRuntime>> {
+        self.distributed_sql
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+/// 若内部开关已启用，尝试分布式执行；`Ok(None)` 表示应回退单机。
+pub(crate) async fn try_distributed_query(
+    engine: &Engine,
+    statement: &Statement,
+    current_db: Option<&str>,
+    _cancel: CancellationToken,
+) -> Result<Option<QueryOutput>> {
+    let Some(runtime) = engine.distributed_sql_runtime() else {
+        return Ok(None);
+    };
+    let Statement::Query(query) = statement else {
+        return Ok(None);
+    };
+
+    let plan = match classify_distributed_select(engine, query.as_ref(), current_db).await {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            runtime
+                .path_stats
+                .fallback_unsupported
+                .fetch_add(1, Ordering::SeqCst);
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let active: Vec<NodeInfo> = runtime
+        .nodes
+        .iter()
+        .filter(|n| n.state == NodeState::Active)
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        runtime
+            .path_stats
+            .fallback_no_nodes
+            .fetch_add(1, Ordering::SeqCst);
+        return Ok(None);
+    }
+
+    let query_id = QueryId(engine.next_id.fetch_add(1, Ordering::Relaxed));
+    let output = match execute_dist_plan(engine, &runtime, &plan, &active, query_id).await {
+        Ok(out) => out,
+        Err(err) if *err.kind() == ErrorKind::ResourceExhausted => {
+            runtime
+                .path_stats
+                .fallback_no_nodes
+                .fetch_add(1, Ordering::SeqCst);
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    runtime
+        .path_stats
+        .distributed_ok
+        .fetch_add(1, Ordering::SeqCst);
+    Ok(Some(output))
+}
+
+async fn classify_distributed_select(
+    engine: &Engine,
+    query: &Query,
+    current_db: Option<&str>,
+) -> Result<Option<DistPlan>> {
+    if query.with.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || query.fetch.is_some()
+        || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || query.settings.is_some()
+        || query.format_clause.is_some()
+        || !query.pipe_operators.is_empty()
+    {
+        return Ok(None);
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(None);
+    };
+    if select.distinct.is_some()
+        || select.top.is_some()
+        || select.into.is_some()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || !select.lateral_views.is_empty()
+        || select.prewhere.is_some()
+        || !select.named_window.is_empty()
+        || !select.connect_by.is_empty()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+        || select.exclude.is_some()
+        || select.value_table_mode.is_some()
+        || select.select_modifiers.is_some()
+        || !select.optimizer_hints.is_empty()
+    {
+        return Ok(None);
+    }
+
+    if select.from.len() == 1 && !select.from[0].joins.is_empty() {
+        return classify_equi_join(engine, select, current_db).await;
+    }
+
+    if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+        return Ok(None);
+    }
+    let Some(table_name) = simple_table_name(&select.from[0].relation) else {
+        return Ok(None);
+    };
+    let table = resolve_table(engine, table_name, current_db).await?;
+
+    match &select.group_by {
+        GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty() => {
+            classify_scan(select, table)
+        }
+        GroupByExpr::Expressions(exprs, modifiers)
+            if exprs.len() == 1 && modifiers.is_empty() && select.selection.is_none() =>
+        {
+            classify_group_sum(select, table, &exprs[0])
+        }
+        _ => Ok(None),
+    }
+}
+
+fn classify_scan(select: &Select, table: TableMeta) -> Result<Option<DistPlan>> {
+    if select.projection.len() != 1 || !matches!(&select.projection[0], SelectItem::Wildcard(_)) {
+        return Ok(None);
+    }
+    match &select.selection {
+        None => Ok(Some(DistPlan::Scan {
+            table,
+            filter: None,
+        })),
+        Some(expr) => {
+            let Some((col_name, lit)) = parse_i64_eq(expr) else {
+                return Ok(None);
+            };
+            let Some(col) = column_index_i64(&table, &col_name) else {
+                return Ok(None);
+            };
+            Ok(Some(DistPlan::Scan {
+                table,
+                filter: Some((col, lit)),
+            }))
+        }
+    }
+}
+
+fn classify_group_sum(
+    select: &Select,
+    table: TableMeta,
+    group_expr: &SqlExpr,
+) -> Result<Option<DistPlan>> {
+    if select.projection.len() != 2 {
+        return Ok(None);
+    }
+    let Some(group_name) = expr_column_name(group_expr) else {
+        return Ok(None);
+    };
+    let Some(group_col) = column_index_i64(&table, &group_name) else {
+        return Ok(None);
+    };
+
+    // projection[0] = group col (optionally aliased)
+    let (proj_group, _) = match &select.projection[0] {
+        SelectItem::UnnamedExpr(expr) => {
+            let Some(name) = expr_column_name(expr) else {
+                return Ok(None);
+            };
+            if !name.eq_ignore_ascii_case(&group_name) {
+                return Ok(None);
+            }
+            (name, group_name.clone())
+        }
+        SelectItem::ExprWithAlias { expr, alias } => {
+            let Some(name) = expr_column_name(expr) else {
+                return Ok(None);
+            };
+            if !name.eq_ignore_ascii_case(&group_name) {
+                return Ok(None);
+            }
+            (alias.value.clone(), name)
+        }
+        _ => return Ok(None),
+    };
+
+    // projection[1] = SUM(col) [AS alias]
+    let (sum_col_name, sum_alias) = match &select.projection[1] {
+        SelectItem::UnnamedExpr(expr) => {
+            let Some(col) = parse_sum_arg(expr) else {
+                return Ok(None);
+            };
+            (col.clone(), format!("SUM({col})"))
+        }
+        SelectItem::ExprWithAlias { expr, alias } => {
+            let Some(col) = parse_sum_arg(expr) else {
+                return Ok(None);
+            };
+            (col, alias.value.clone())
+        }
+        _ => return Ok(None),
+    };
+    let Some(sum_col) = column_index_i64(&table, &sum_col_name) else {
+        return Ok(None);
+    };
+    Ok(Some(DistPlan::GroupSum {
+        table,
+        group_col,
+        sum_col,
+        group_name: proj_group,
+        sum_alias,
+    }))
+}
+
+async fn classify_equi_join(
+    engine: &Engine,
+    select: &Select,
+    current_db: Option<&str>,
+) -> Result<Option<DistPlan>> {
+    if select.selection.is_some() {
+        return Ok(None);
+    }
+    if !matches!(
+        &select.group_by,
+        GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty()
+    ) {
+        return Ok(None);
+    }
+    let from = &select.from[0];
+    if from.joins.len() != 1 {
+        return Ok(None);
+    }
+    let join = &from.joins[0];
+    let constraint = match &join.join_operator {
+        JoinOperator::Join(c) | JoinOperator::Inner(c) => c,
+        _ => return Ok(None),
+    };
+    let JoinConstraint::On(on_expr) = constraint else {
+        return Ok(None);
+    };
+
+    let Some(left_name) = simple_table_name(&from.relation) else {
+        return Ok(None);
+    };
+    let Some(right_name) = simple_table_name(&join.relation) else {
+        return Ok(None);
+    };
+    let left_alias = table_alias(&from.relation);
+    let right_alias = table_alias(&join.relation);
+    let left = resolve_table(engine, left_name, current_db).await?;
+    let right = resolve_table(engine, right_name, current_db).await?;
+
+    let Some((lk, rk)) = parse_join_eq(
+        on_expr,
+        left_alias.as_deref().unwrap_or(left.name.as_str()),
+        &left,
+        right_alias.as_deref().unwrap_or(right.name.as_str()),
+        &right,
+    ) else {
+        return Ok(None);
+    };
+
+    // SELECT * JOIN：与 DataFusion 列布局（含右侧键）不一致，静默回退。
+    if select.projection.len() == 1 && matches!(&select.projection[0], SelectItem::Wildcard(_)) {
+        return Ok(None);
+    }
+
+    let mut projection = Vec::new();
+    let mut out_names = Vec::new();
+    for item in &select.projection {
+        let (qualifier, col, out_name) = match item {
+            SelectItem::UnnamedExpr(expr) => {
+                let Some((q, c)) = compound_or_simple_column(expr) else {
+                    return Ok(None);
+                };
+                let out = c.clone();
+                (q, c, out)
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                let Some((q, c)) = compound_or_simple_column(expr) else {
+                    return Ok(None);
+                };
+                (q, c, alias.value.clone())
+            }
+            _ => return Ok(None),
+        };
+        let left_q = left_alias.as_deref().unwrap_or(left.name.as_str());
+        let right_q = right_alias.as_deref().unwrap_or(right.name.as_str());
+        if let Some(q) = qualifier {
+            if q.eq_ignore_ascii_case(left_q) || q.eq_ignore_ascii_case(&left.name) {
+                let Some(idx) =
+                    column_index_i64(&left, &col).or_else(|| column_index_any(&left, &col))
+                else {
+                    return Ok(None);
+                };
+                // JOIN 输出列仍要求最终能从 Int64 join 结果投影；非 Int64 列回退。
+                if left.columns.get(idx).map(|c| c.arrow_type()) != Some(DataType::Int64) {
+                    return Ok(None);
+                }
+                projection.push(JoinOutCol::Left(idx));
+                out_names.push(out_name);
+            } else if q.eq_ignore_ascii_case(right_q) || q.eq_ignore_ascii_case(&right.name) {
+                let Some(idx) =
+                    column_index_i64(&right, &col).or_else(|| column_index_any(&right, &col))
+                else {
+                    return Ok(None);
+                };
+                if right.columns.get(idx).map(|c| c.arrow_type()) != Some(DataType::Int64) {
+                    return Ok(None);
+                }
+                projection.push(JoinOutCol::Right(idx));
+                out_names.push(out_name);
+            } else {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(DistPlan::EquiJoin {
+        left,
+        right,
+        left_key: lk,
+        right_key: rk,
+        projection,
+        out_names,
+    }))
+}
+
+async fn execute_dist_plan(
+    engine: &Engine,
+    runtime: &DistributedSqlRuntime,
+    plan: &DistPlan,
+    nodes: &[NodeInfo],
+    query_id: QueryId,
+) -> Result<QueryOutput> {
+    let assigner = ConsistentHashScanAssigner;
+    match plan {
+        DistPlan::Scan { table, filter } => {
+            let (bound, assignments) =
+                bind_and_assign(engine, table, query_id, &assigner, nodes).await?;
+            let pushdown = ScanPushDown {
+                projection: None,
+                filter_i64_eq: *filter,
+            };
+            let dag = split_scan_gather_dag(query_id, &bound, &assignments, pushdown);
+            let instances = instance_assignments(query_id, &assignments);
+            let handle = runtime.dispatcher.exec(query_id, &dag, &instances).await?;
+            let result = handle.join().await?;
+            batches_to_output(&result.gathered)
+        }
+        DistPlan::GroupSum {
+            table,
+            group_col,
+            sum_col,
+            group_name,
+            sum_alias,
+        } => {
+            let (bound, assignments) =
+                bind_and_assign(engine, table, query_id, &assigner, nodes).await?;
+            let partitions = nodes.len().max(1) as u32;
+            let dag = split_scan_hash_gather_dag(
+                query_id,
+                &bound,
+                &assignments,
+                partitions,
+                vec![*group_col],
+                ScanPushDown::default(),
+            );
+            let instances = instance_assignments(query_id, &assignments);
+            let handle = runtime
+                .dispatcher
+                .exec_group_sum(query_id, &dag, &instances, *group_col, *sum_col)
+                .await?;
+            let result = handle.join().await?;
+            // merge 输出为 grp/sum/cnt；投影为 SQL 别名两列以对齐单机。
+            let projected = project_group_sum(&result.gathered, group_name, sum_alias)?;
+            batches_to_output(&projected)
+        }
+        DistPlan::EquiJoin {
+            left,
+            right,
+            left_key,
+            right_key,
+            projection,
+            out_names,
+        } => {
+            let (left_bound, left_assign) =
+                bind_and_assign(engine, left, query_id, &assigner, nodes).await?;
+            let right_qid = QueryId(query_id.0.wrapping_add(1 << 32));
+            let (right_bound, right_assign) =
+                bind_and_assign(engine, right, right_qid, &assigner, nodes).await?;
+            let partitions = nodes.len().max(1) as u32;
+            let left_dag = split_scan_hash_gather_dag(
+                query_id,
+                &left_bound,
+                &left_assign,
+                partitions,
+                vec![*left_key],
+                ScanPushDown::default(),
+            );
+            let right_dag = split_scan_hash_gather_dag(
+                right_qid,
+                &right_bound,
+                &right_assign,
+                partitions,
+                vec![*right_key],
+                ScanPushDown::default(),
+            );
+            let left_instances = instance_assignments(query_id, &left_assign);
+            let right_instances = instance_assignments(right_qid, &right_assign);
+            let handle = runtime
+                .dispatcher
+                .exec_hash_join(
+                    query_id,
+                    &left_dag,
+                    &left_instances,
+                    &right_dag,
+                    &right_instances,
+                    *left_key,
+                    *right_key,
+                    partitions,
+                    BUCKET_SCHEME_V1,
+                )
+                .await?;
+            let result = handle.join().await?;
+            let projected = project_join_output(
+                &result.gathered,
+                left,
+                right,
+                *right_key,
+                projection,
+                out_names,
+            )?;
+            batches_to_output(&projected)
+        }
+    }
+}
+
+async fn bind_and_assign(
+    engine: &Engine,
+    table: &TableMeta,
+    query_id: QueryId,
+    assigner: &ConsistentHashScanAssigner,
+    nodes: &[NodeInfo],
+) -> Result<(
+    ferrolap_query::distributed::BoundScanPlan,
+    Vec<ferrolap_query::distributed::ScanAssignment>,
+)> {
+    let (snapshot, planned, formats) = planned_files_from_table(engine, table.id).await?;
+    let bound = bind_scan_plan(snapshot, empty_scan_plan(planned));
+    let mut assignments =
+        bound.assign_to_nodes(query_id, assigner, nodes, AssignPolicy::default())?;
+    // PlannedFile 不携带 format；从 manifest 映射补回，避免 MemIpc 被误标为 Parquet。
+    for assignment in &mut assignments {
+        for file in &mut assignment.files {
+            if let Some(fmt) = formats.get(&file.path) {
+                file.format = *fmt;
+            }
+        }
+    }
+    Ok((bound, assignments))
+}
+
+async fn planned_files_from_table(
+    engine: &Engine,
+    table: TableId,
+) -> Result<(
+    TableSnapshotRef,
+    Vec<PlannedFile>,
+    std::collections::HashMap<String, SegmentFormatId>,
+)> {
+    let meta = engine.metadata_store();
+    let raw = meta
+        .get(table_head_key(table).as_slice(), ReadOptions::default())
+        .await
+        .map_err(|err| Error::internal(format!("read table head: {err}")))?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::TableNotFound,
+                format!("table {} has no head", table.0),
+            )
+        })?;
+    let head = decode_table_head(&raw)?;
+    let store = engine.shared_object_store();
+    let snap_bytes = store
+        .get(&Path::from(head.snapshot_path.as_str()))
+        .await
+        .map_err(|err| Error::internal(format!("get snapshot: {err}")))?
+        .bytes()
+        .await
+        .map_err(|err| Error::internal(format!("snapshot bytes: {err}")))?;
+    let snapshot = decode_snapshot(&head.snapshot_path, &snap_bytes)?;
+    let mut planned = Vec::new();
+    let mut formats = std::collections::HashMap::new();
+    for mref in &snapshot.manifests {
+        let bytes = store
+            .get(&Path::from(mref.path.as_str()))
+            .await
+            .map_err(|err| Error::internal(format!("get manifest: {err}")))?
+            .bytes()
+            .await
+            .map_err(|err| Error::internal(format!("manifest bytes: {err}")))?;
+        let manifest = decode_manifest(&mref.path, &bytes)?;
+        for file in manifest.files {
+            formats.insert(file.path.clone(), file.format);
+            planned.push(PlannedFile {
+                path: Path::from(file.path.as_str()),
+                size: file.file_size,
+                last_modified: UNIX_EPOCH,
+                footer_size_hint: file.footer_size as usize,
+                bucket_id: file.bucket_id,
+                stats: Default::default(),
+                row_groups: None,
+            });
+        }
+    }
+    let snap_ref = TableSnapshotRef {
+        table_id: table,
+        version: head.version,
+        snapshot_path: head.snapshot_path,
+        schema_version: snapshot.schema_version,
+    };
+    Ok((snap_ref, planned, formats))
+}
+
+fn empty_scan_plan(files: Vec<PlannedFile>) -> ScanPlan {
+    ScanPlan {
+        file_groups: if files.is_empty() {
+            Vec::new()
+        } else {
+            vec![files]
+        },
+        statistics: Default::default(),
+        pruning: PruningMetrics {
+            manifests_before: 0,
+            manifests_after: 0,
+            files_before: 0,
+            files_after: 0,
+            bytes_before: 0,
+            bytes_after: 0,
+        },
+        pushdown: Vec::new(),
+        agg_result: None,
+        output_order: None,
+    }
+}
+
+fn instance_assignments(
+    query_id: QueryId,
+    assignments: &[ferrolap_query::distributed::ScanAssignment],
+) -> Vec<InstanceAssignment> {
+    assignments
+        .iter()
+        .enumerate()
+        .map(|(idx, a)| InstanceAssignment {
+            instance: InstanceId {
+                query: query_id,
+                fragment: FragmentId(idx as u32),
+                index: 0,
+            },
+            node: a.node_id,
+            files: a.files.clone(),
+        })
+        .collect()
+}
+
+fn batches_to_output(batches: &[RecordBatch]) -> Result<QueryOutput> {
+    if batches.is_empty() {
+        let schema = Arc::new(Schema::empty());
+        return Ok(QueryOutput::Rows {
+            schema,
+            stream: Box::pin(futures::stream::iter(
+                std::iter::empty::<Result<RecordBatch>>(),
+            )),
+        });
+    }
+    let schema = batches[0].schema();
+    let owned: Vec<Result<RecordBatch>> = batches.iter().cloned().map(Ok).collect();
+    Ok(QueryOutput::Rows {
+        schema,
+        stream: Box::pin(futures::stream::iter(owned)),
+    })
+}
+
+fn project_group_sum(
+    batches: &[RecordBatch],
+    group_name: &str,
+    sum_alias: &str,
+) -> Result<Vec<RecordBatch>> {
+    if batches.is_empty() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(group_name, DataType::Int64, true),
+            Field::new(sum_alias, DataType::Int64, true),
+        ]));
+        return Ok(vec![RecordBatch::new_empty(schema)]);
+    }
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if batch.num_columns() < 2 {
+            return Err(Error::internal("group-sum batch missing columns"));
+        }
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(group_name, DataType::Int64, true),
+            Field::new(sum_alias, DataType::Int64, true),
+        ]));
+        out.push(
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::clone(batch.column(0)), Arc::clone(batch.column(1))],
+            )
+            .map_err(|err| Error::internal(format!("project group-sum: {err}")))?,
+        );
+    }
+    Ok(out)
+}
+
+fn project_join_output(
+    batches: &[RecordBatch],
+    left: &TableMeta,
+    right: &TableMeta,
+    right_key: usize,
+    projection: &[JoinOutCol],
+    out_names: &[String],
+) -> Result<Vec<RecordBatch>> {
+    // hash_join_i64 输出 = left 全列 + right 去掉 right_key 后的列。
+    let left_cols = left.columns.len();
+    let map_right = |ri: usize| -> Result<usize> {
+        if ri == right_key {
+            return Err(Error::internal(
+                "join projection requested omitted right key; use left key column",
+            ));
+        }
+        if ri < right_key {
+            Ok(left_cols + ri)
+        } else {
+            Ok(left_cols + ri - 1)
+        }
+    };
+
+    let fields: Vec<Field> = projection
+        .iter()
+        .zip(out_names.iter())
+        .map(|(col, name)| {
+            let dt = match col {
+                JoinOutCol::Left(i) => left.columns[*i].arrow_type(),
+                JoinOutCol::Right(i) => right.columns[*i].arrow_type(),
+            };
+            Field::new(name, dt, true)
+        })
+        .collect();
+    let schema: SchemaRef = Arc::new(Schema::new(fields));
+
+    if batches.is_empty() {
+        return Ok(vec![RecordBatch::new_empty(Arc::clone(&schema))]);
+    }
+
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(projection.len());
+        for col in projection {
+            let idx = match col {
+                JoinOutCol::Left(i) => *i,
+                JoinOutCol::Right(i) => map_right(*i)?,
+            };
+            if idx >= batch.num_columns() {
+                return Err(Error::internal("join projection out of range"));
+            }
+            cols.push(Arc::clone(batch.column(idx)));
+        }
+        out.push(
+            RecordBatch::try_new(Arc::clone(&schema), cols)
+                .map_err(|err| Error::internal(format!("join project: {err}")))?,
+        );
+    }
+    Ok(out)
+}
+
+async fn resolve_table(
+    engine: &Engine,
+    name: &ObjectName,
+    current_db: Option<&str>,
+) -> Result<TableMeta> {
+    let parsed = ferrolap_sql::table_name(name)?;
+    let database = parsed
+        .database
+        .as_deref()
+        .or(current_db)
+        .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
+    engine.load_target(database, &parsed.table).await
+}
+
+fn simple_table_name(factor: &TableFactor) -> Option<&ObjectName> {
+    match factor {
+        TableFactor::Table {
+            name,
+            args: None,
+            with_hints,
+            version: None,
+            with_ordinality: false,
+            partitions,
+            json_path: None,
+            sample: None,
+            index_hints,
+            ..
+        } if with_hints.is_empty() && partitions.is_empty() && index_hints.is_empty() => Some(name),
+        _ => None,
+    }
+}
+
+fn table_alias(factor: &TableFactor) -> Option<String> {
+    match factor {
+        TableFactor::Table { alias: Some(a), .. } => Some(a.name.value.clone()),
+        _ => None,
+    }
+}
+
+fn column_index_i64(table: &TableMeta, name: &str) -> Option<usize> {
+    table.columns.iter().position(|c| {
+        c.name.eq_ignore_ascii_case(name) && matches!(c.logical_type, LogicalType::BigInt)
+    })
+}
+
+fn column_index_any(table: &TableMeta, name: &str) -> Option<usize> {
+    table
+        .columns
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(name))
+}
+
+fn expr_column_name(expr: &SqlExpr) -> Option<String> {
+    match expr {
+        SqlExpr::Identifier(ident) => Some(ident.value.clone()),
+        SqlExpr::CompoundIdentifier(parts) if !parts.is_empty() => {
+            Some(parts.last().unwrap().value.clone())
+        }
+        _ => None,
+    }
+}
+
+fn compound_or_simple_column(expr: &SqlExpr) -> Option<(Option<String>, String)> {
+    match expr {
+        SqlExpr::Identifier(ident) => Some((None, ident.value.clone())),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            Some((Some(parts[0].value.clone()), parts[1].value.clone()))
+        }
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 1 => {
+            Some((None, parts[0].value.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn parse_i64_eq(expr: &SqlExpr) -> Option<(String, i64)> {
+    let SqlExpr::BinaryOp { left, op, right } = expr else {
+        return None;
+    };
+    if *op != BinaryOperator::Eq {
+        return None;
+    }
+    if let (Some(name), Some(lit)) = (expr_column_name(left), parse_i64_lit(right)) {
+        return Some((name, lit));
+    }
+    if let (Some(lit), Some(name)) = (parse_i64_lit(left), expr_column_name(right)) {
+        return Some((name, lit));
+    }
+    None
+}
+
+fn parse_i64_lit(expr: &SqlExpr) -> Option<i64> {
+    match expr {
+        SqlExpr::Value(ValueWithSpan {
+            value: Value::Number(text, _),
+            ..
+        }) => text.parse().ok(),
+        SqlExpr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Minus,
+            expr,
+        } => parse_i64_lit(expr).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn parse_sum_arg(expr: &SqlExpr) -> Option<String> {
+    let SqlExpr::Function(func) = expr else {
+        return None;
+    };
+    let name = func.name.0.last()?.as_ident()?.value.as_str();
+    if !name.eq_ignore_ascii_case("sum") {
+        return None;
+    }
+    if func.filter.is_some() || func.over.is_some() || !func.within_group.is_empty() {
+        return None;
+    }
+    let FunctionArguments::List(list) = &func.args else {
+        return None;
+    };
+    if list.args.len() != 1 || list.duplicate_treatment.is_some() {
+        return None;
+    }
+    match &list.args[0] {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(inner)) => expr_column_name(inner),
+        _ => None,
+    }
+}
+
+fn parse_join_eq(
+    expr: &SqlExpr,
+    left_q: &str,
+    left: &TableMeta,
+    right_q: &str,
+    right: &TableMeta,
+) -> Option<(usize, usize)> {
+    let SqlExpr::BinaryOp {
+        left: l,
+        op,
+        right: r,
+    } = expr
+    else {
+        return None;
+    };
+    if *op != BinaryOperator::Eq {
+        return None;
+    }
+    let try_pair = |a: &SqlExpr, b: &SqlExpr| -> Option<(usize, usize)> {
+        let (aq, an) = compound_or_simple_column(a)?;
+        let (bq, bn) = compound_or_simple_column(b)?;
+        let a_is_left = match aq.as_deref() {
+            Some(q) => q.eq_ignore_ascii_case(left_q) || q.eq_ignore_ascii_case(&left.name),
+            None => column_index_i64(left, &an).is_some(),
+        };
+        let b_is_right = match bq.as_deref() {
+            Some(q) => q.eq_ignore_ascii_case(right_q) || q.eq_ignore_ascii_case(&right.name),
+            None => column_index_i64(right, &bn).is_some(),
+        };
+        if a_is_left && b_is_right {
+            let li = column_index_i64(left, &an)?;
+            let ri = column_index_i64(right, &bn)?;
+            return Some((li, ri));
+        }
+        None
+    };
+    try_pair(l, r).or_else(|| try_pair(r, l).map(|(a, b)| (b, a)))
+}
