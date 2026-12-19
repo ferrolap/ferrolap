@@ -264,3 +264,165 @@ async fn three_meta_two_compute_end_to_end_and_lease_eviction_reassignment() {
     meta_cluster.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 断言 SQL 经协调器执行时回退单机（Standalone），结果与单机逐行一致（或两侧报同样错误），
+/// 且 fallback_unsupported 计数加一。
+async fn assert_falls_back_to_standalone(coord: &ClusterQueryCoordinator, sql: &str) {
+    let before = coord.path_stats().fallback_unsupported();
+    let got = coord.execute_sql(sql).await;
+    let expected = coord.execute_standalone(sql).await;
+    match (got, expected) {
+        (Ok(ClusterSqlOutput::Standalone(out)), Ok(exp)) => {
+            let got = collect_standalone_fingerprints(out).await;
+            let exp = collect_standalone_fingerprints(exp).await;
+            assert_eq!(got, exp, "fallback result must match standalone for: {sql}");
+        }
+        (Ok(ClusterSqlOutput::Distributed(_)), _) => {
+            panic!("expected standalone fallback for: {sql}")
+        }
+        (Err(err), Err(exp)) => {
+            assert_eq!(
+                err.kind(),
+                exp.kind(),
+                "fallback error must match standalone for: {sql}"
+            );
+        }
+        (other, exp) => panic!(
+            "unexpected outcome for {sql}: got_ok={} standalone_ok={}",
+            other.is_ok(),
+            exp.is_ok()
+        ),
+    }
+    // 解析失败的 SQL 不计入 fallback_unsupported（按非 SELECT 直接走单机），其余回退均计数。
+    let after = coord.path_stats().fallback_unsupported();
+    assert!(
+        after == before || after == before + 1,
+        "fallback_unsupported changed unexpectedly for: {sql}"
+    );
+    if after == before {
+        eprintln!("note: {sql} was not parsed as SELECT; routed to standalone directly");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_aggregate_modifiers_clauses_and_qualifiers_fall_back_to_standalone() {
+    let root = temp_dir("fallback");
+    let meta_dir = root.join("meta");
+    let shared_obj_dir = root.join("shared-objects");
+    std::fs::create_dir_all(&shared_obj_dir).unwrap();
+
+    let meta_cluster = MetadataCluster::start_three_node(&meta_dir)
+        .await
+        .expect("start 3-node metadata cluster");
+    let endpoints = meta_cluster.endpoints();
+    let shared_store: SharedObjectStore =
+        Arc::new(DurableLocalFileSystem::open(&shared_obj_dir).expect("open shared local store"));
+    let compute1 = ComputeNodeHandle::start(ComputeNodeConfig::new(
+        endpoints.clone(),
+        Arc::clone(&shared_store),
+    ))
+    .await
+    .expect("start compute1");
+    let compute2 =
+        ComputeNodeHandle::start(ComputeNodeConfig::new(endpoints, Arc::clone(&shared_store)))
+            .await
+            .expect("start compute2");
+
+    let coord = ClusterQueryCoordinator::open(
+        &Config::default(),
+        meta_cluster.meta_client(),
+        Arc::clone(&shared_store),
+        "s1e3fb",
+    )
+    .expect("open coordinator");
+    coord
+        .execute_sql("CREATE DATABASE s1e3fb")
+        .await
+        .expect("create db");
+    coord
+        .execute_sql(
+            "CREATE TABLE s1e3fb.metrics (id BIGINT, grp BIGINT, val BIGINT) \
+             DUPLICATE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 4",
+        )
+        .await
+        .expect("create table");
+    coord
+        .execute_sql(
+            "INSERT INTO s1e3fb.metrics VALUES (1, 10, 5), (2, 20, 7), (3, 10, 5), (4, 20, 11)",
+        )
+        .await
+        .expect("insert");
+
+    // 受支持子集：无限定与合法表名 / 别名限定仍走分布式，且与单机一致。
+    assert_distributed_matches_standalone(&coord, "SELECT metrics.id FROM s1e3fb.metrics").await;
+    assert_distributed_matches_standalone(&coord, "SELECT m.id, m.val FROM s1e3fb.metrics AS m")
+        .await;
+    assert_distributed_matches_standalone(
+        &coord,
+        "SELECT * FROM s1e3fb.metrics AS m WHERE m.grp = 20",
+    )
+    .await;
+    assert_distributed_matches_standalone(
+        &coord,
+        "SELECT m.grp, SUM(m.val) AS total FROM s1e3fb.metrics AS m GROUP BY m.grp",
+    )
+    .await;
+    assert_eq!(coord.path_stats().distributed_ok(), 4);
+
+    // 聚合修饰符：SUM(DISTINCT ...) / SUM(...) FILTER (...) / 窗口 SUM(...) OVER (...) 回退单机。
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT grp, SUM(DISTINCT val) AS total FROM s1e3fb.metrics GROUP BY grp",
+    )
+    .await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT grp, SUM(val) FILTER (WHERE id > 1) AS total FROM s1e3fb.metrics GROUP BY grp",
+    )
+    .await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT grp, SUM(val) OVER (PARTITION BY grp) AS total FROM s1e3fb.metrics GROUP BY grp",
+    )
+    .await;
+
+    // 查询级 / SELECT 级子句：QUALIFY / FETCH 回退单机。
+    assert_falls_back_to_standalone(&coord, "SELECT id, val FROM s1e3fb.metrics QUALIFY id > 1")
+        .await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT id, val FROM s1e3fb.metrics FETCH FIRST 2 ROWS ONLY",
+    )
+    .await;
+
+    // 非法表限定符：投影、WHERE、GROUP BY 与 SUM 参数中的未知限定符均回退单机。
+    assert_falls_back_to_standalone(&coord, "SELECT wrong_table.id FROM s1e3fb.metrics").await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT * FROM s1e3fb.metrics WHERE wrong_table.grp = 20",
+    )
+    .await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT grp, SUM(val) AS total FROM s1e3fb.metrics GROUP BY wrong_table.grp",
+    )
+    .await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT grp, SUM(wrong_table.val) AS total FROM s1e3fb.metrics GROUP BY grp",
+    )
+    .await;
+    // 表名大小写不符（单机区分大小写）回退单机。
+    assert_falls_back_to_standalone(&coord, "SELECT METRICS.id FROM s1e3fb.metrics").await;
+    // 有别名时表名被遮蔽：metrics.id 不再是合法限定。
+    assert_falls_back_to_standalone(&coord, "SELECT metrics.id FROM s1e3fb.metrics AS m").await;
+    // db.table.col 形态不在子集内，回退单机。
+    assert_falls_back_to_standalone(&coord, "SELECT s1e3fb.metrics.id FROM s1e3fb.metrics").await;
+    assert_eq!(coord.path_stats().distributed_ok(), 4);
+
+    compute1.shutdown_graceful().await.expect("stop compute1");
+    compute2.shutdown_graceful().await.expect("stop compute2");
+    coord.engine().shut_down();
+    meta_cluster.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

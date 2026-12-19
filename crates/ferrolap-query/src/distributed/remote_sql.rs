@@ -373,28 +373,61 @@ async fn plan_query<S: MetaStore>(
     default_db: &str,
     catalog: &MetaCatalogStore<S>,
 ) -> Result<Option<RemotePlan>> {
+    // 查询级 / SELECT 级子句守卫与 distributed_sql.rs 的 classify_distributed_select 对齐：
+    // 任一不在子集内的子句都返回 Ok(None)，由调用方回退单机。
     if query.with.is_some()
         || query.order_by.is_some()
         || query.limit_clause.is_some()
+        || query.fetch.is_some()
         || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || query.settings.is_some()
+        || query.format_clause.is_some()
+        || !query.pipe_operators.is_empty()
     {
         return Ok(None);
     }
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Ok(None);
     };
-    if select.distinct.is_some() || select.having.is_some() || select.from.len() != 1 {
+    if select.distinct.is_some()
+        || select.top.is_some()
+        || select.into.is_some()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || !select.lateral_views.is_empty()
+        || select.prewhere.is_some()
+        || !select.named_window.is_empty()
+        || !select.connect_by.is_empty()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+        || select.exclude.is_some()
+        || select.value_table_mode.is_some()
+        || select.select_modifiers.is_some()
+        || !select.optimizer_hints.is_empty()
+    {
+        return Ok(None);
+    }
+    if select.from.len() != 1 {
         return Ok(None);
     }
     let from = &select.from[0];
     if !from.joins.is_empty() {
         return Ok(None);
     }
-    let TableFactor::Table { name, .. } = &from.relation else {
+    let TableFactor::Table { name, alias, .. } = &from.relation else {
         return Ok(None);
     };
     let Some(table) = resolve_table(name, default_db, catalog).await? else {
         return Ok(None);
+    };
+    // 有别名时只能用别名限定列名（别名遮蔽表名）；无别名时用表名。
+    let relation = SingleRelation {
+        qualifier: alias
+            .as_ref()
+            .map_or_else(|| table.name.clone(), |a| a.name.value.clone()),
+        has_alias: alias.is_some(),
     };
     // 仅列存 DUPLICATE KEY 表走默认 ObjectStoreSegmentReader（主键行表留给单机 / S1-E8）。
     if table.keys_type != KeysType::DupKeys {
@@ -407,12 +440,12 @@ async fn plan_query<S: MetaStore>(
     };
 
     if !group_exprs.is_empty() {
-        return Ok(plan_group_sum(select, group_exprs, table));
+        return Ok(plan_group_sum(select, group_exprs, table, &relation));
     }
 
     let filter = match &select.selection {
         None => None,
-        Some(expr) => match parse_i64_eq_filter(expr, &table) {
+        Some(expr) => match parse_i64_eq_filter(expr, &table, &relation) {
             Some(f) => Some(f),
             None => return Ok(None),
         },
@@ -434,7 +467,7 @@ async fn plan_query<S: MetaStore>(
             SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
             _ => return Ok(None),
         };
-        let Some(col_name) = extract_ident(expr) else {
+        let Some(col_name) = extract_ident(expr, &relation, &table) else {
             return Ok(None);
         };
         let Some((idx, col)) = find_i64_column(&table, &col_name) else {
@@ -460,11 +493,12 @@ fn plan_group_sum(
     select: &Select,
     group_exprs: &[SqlExpr],
     table: TableMeta,
+    relation: &SingleRelation,
 ) -> Option<RemotePlan> {
     if select.selection.is_some() || group_exprs.len() != 1 || select.projection.len() != 2 {
         return None;
     }
-    let grp_ident = extract_ident(&group_exprs[0])?;
+    let grp_ident = extract_ident(&group_exprs[0], relation, &table)?;
     let (group_col, grp_meta) = find_i64_column(&table, &grp_ident)?;
 
     let (p0_expr, p0_alias) = match &select.projection[0] {
@@ -472,7 +506,7 @@ fn plan_group_sum(
         SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
         _ => return None,
     };
-    if !extract_ident(p0_expr)?.eq_ignore_ascii_case(&grp_meta.name) {
+    if !extract_ident(p0_expr, relation, &table)?.eq_ignore_ascii_case(&grp_meta.name) {
         return None;
     }
     let group_name = p0_alias.unwrap_or_else(|| grp_meta.name.clone());
@@ -488,16 +522,24 @@ fn plan_group_sum(
     if !func.name.to_string().eq_ignore_ascii_case("sum") {
         return None;
     }
+    // 聚合修饰符与 distributed_sql.rs 的 parse_sum_arg 对齐：SUM(DISTINCT ...)、FILTER、窗口、
+    // WITHIN GROUP、参数子句都会改变语义，一律回退单机，避免被当作普通 SUM 静默计算。
+    if func.filter.is_some() || func.over.is_some() || !func.within_group.is_empty() {
+        return None;
+    }
     let FunctionArguments::List(arg_list) = &func.args else {
         return None;
     };
-    if arg_list.args.len() != 1 {
+    if arg_list.args.len() != 1
+        || arg_list.duplicate_treatment.is_some()
+        || !arg_list.clauses.is_empty()
+    {
         return None;
     }
     let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg_expr)) = &arg_list.args[0] else {
         return None;
     };
-    let val_ident = extract_ident(arg_expr)?;
+    let val_ident = extract_ident(arg_expr, relation, &table)?;
     let (value_col, val_meta) = find_i64_column(&table, &val_ident)?;
     let sum_alias = p1_alias.unwrap_or_else(|| format!("sum({})", val_meta.name));
     Some(RemotePlan::GroupSum {
@@ -530,10 +572,33 @@ async fn resolve_table<S: MetaStore>(
     catalog.table_by_name(db.id, &tbl_name).await
 }
 
-fn extract_ident(expr: &SqlExpr) -> Option<String> {
+/// 单表查询中可用于限定列名的关系名（语义同 distributed_sql.rs 的 SingleRelation）。
+struct SingleRelation {
+    qualifier: String,
+    has_alias: bool,
+}
+
+impl SingleRelation {
+    /// 限定符是否指向该关系：别名不区分大小写；表名区分大小写；有别名时表名被遮蔽。
+    fn matches(&self, q: &str, table: &TableMeta) -> bool {
+        if self.has_alias {
+            q.eq_ignore_ascii_case(&self.qualifier)
+        } else {
+            q == table.name
+        }
+    }
+}
+
+/// 解析列引用并返回列名；限定符无法解析到 FROM 关系（如 WRONG.col、db.table.col）
+/// 或非列引用时返回 None，调用方回退单机。
+fn extract_ident(expr: &SqlExpr, relation: &SingleRelation, table: &TableMeta) -> Option<String> {
     match expr {
         SqlExpr::Identifier(id) => Some(id.value.clone()),
-        SqlExpr::CompoundIdentifier(parts) => parts.last().map(|id| id.value.clone()),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 1 => Some(parts[0].value.clone()),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => relation
+            .matches(&parts[0].value, table)
+            .then(|| parts[1].value.clone()),
+        SqlExpr::Nested(inner) => extract_ident(inner, relation, table),
         _ => None,
     }
 }
@@ -544,17 +609,21 @@ fn find_i64_column<'a>(table: &'a TableMeta, name: &str) -> Option<(usize, &'a C
     })
 }
 
-fn parse_i64_eq_filter(expr: &SqlExpr, table: &TableMeta) -> Option<(usize, i64)> {
+fn parse_i64_eq_filter(
+    expr: &SqlExpr,
+    table: &TableMeta,
+    relation: &SingleRelation,
+) -> Option<(usize, i64)> {
     let SqlExpr::BinaryOp { left, op, right } = expr else {
         return None;
     };
     if *op != BinaryOperator::Eq {
         return None;
     }
-    if let (Some(col), Some(lit)) = (extract_ident(left), parse_i64_lit(right)) {
+    if let (Some(col), Some(lit)) = (extract_ident(left, relation, table), parse_i64_lit(right)) {
         return find_i64_column(table, &col).map(|(idx, _)| (idx, lit));
     }
-    if let (Some(lit), Some(col)) = (parse_i64_lit(left), extract_ident(right)) {
+    if let (Some(lit), Some(col)) = (parse_i64_lit(left), extract_ident(right, relation, table)) {
         return find_i64_column(table, &col).map(|(idx, _)| (idx, lit));
     }
     None
@@ -584,4 +653,156 @@ fn projected_schema(table: &TableMeta, cols: &[(usize, String)]) -> SchemaRef {
             })
             .collect::<Vec<_>>(),
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use ferrolap_catalog::ColumnMeta;
+    use ferrolap_common::{ColumnId, DbId, TableId};
+    use sqlparser::dialect::GenericDialect;
+
+    use super::*;
+
+    fn metrics_table() -> TableMeta {
+        let col = |id: u64, name: &str| ColumnMeta {
+            id: ColumnId(id),
+            name: name.into(),
+            logical_type: LogicalType::BigInt,
+            nullable: true,
+            comment: None,
+        };
+        TableMeta::duplicate_column(
+            TableId(1),
+            DbId(1),
+            "metrics",
+            vec![col(1, "id"), col(2, "grp"), col(3, "val")],
+        )
+    }
+
+    /// 用 GenericDialect 解析（MySQL 方言不接受 FILTER / QUALIFY 等语法），返回单条查询。
+    fn parse_query(sql: &str) -> Query {
+        let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+        assert_eq!(stmts.len(), 1);
+        match stmts.pop().unwrap() {
+            Statement::Query(q) => *q,
+            other => panic!("expected query, got {other:?}"),
+        }
+    }
+
+    fn select_of(query: &Query) -> &Select {
+        match query.body.as_ref() {
+            SetExpr::Select(select) => select,
+            other => panic!("expected select, got {other:?}"),
+        }
+    }
+
+    fn relation(alias: Option<&str>) -> SingleRelation {
+        SingleRelation {
+            qualifier: alias.unwrap_or("metrics").to_string(),
+            has_alias: alias.is_some(),
+        }
+    }
+
+    fn group_sum_plan(sql: &str) -> Option<RemotePlan> {
+        let query = parse_query(sql);
+        let select = select_of(&query);
+        let group_exprs = match &select.group_by {
+            GroupByExpr::Expressions(exprs, _) => exprs.clone(),
+            _ => panic!("expected group by expressions"),
+        };
+        plan_group_sum(select, &group_exprs, metrics_table(), &relation(None))
+    }
+
+    #[test]
+    fn plain_group_sum_is_supported() {
+        assert!(matches!(
+            group_sum_plan("SELECT grp, SUM(val) AS total FROM metrics GROUP BY grp"),
+            Some(RemotePlan::GroupSum { .. })
+        ));
+    }
+
+    #[test]
+    fn sum_distinct_is_rejected_for_standalone_fallback() {
+        assert!(
+            group_sum_plan("SELECT grp, SUM(DISTINCT val) AS total FROM metrics GROUP BY grp")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sum_filter_clause_is_rejected_for_standalone_fallback() {
+        assert!(
+            group_sum_plan(
+                "SELECT grp, SUM(val) FILTER (WHERE id > 1) AS total FROM metrics GROUP BY grp"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn sum_over_window_is_rejected_for_standalone_fallback() {
+        assert!(
+            group_sum_plan(
+                "SELECT grp, SUM(val) OVER (PARTITION BY grp) AS total FROM metrics GROUP BY grp"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn qualify_and_fetch_clauses_are_detected_for_standalone_fallback() {
+        let qualify = parse_query("SELECT id, val FROM metrics QUALIFY id > 1");
+        assert!(select_of(&qualify).qualify.is_some());
+        let fetch = parse_query("SELECT id, val FROM metrics FETCH FIRST 2 ROWS ONLY");
+        assert!(fetch.fetch.is_some());
+    }
+
+    #[test]
+    fn column_qualifiers_must_resolve_to_from_relation() {
+        let table = metrics_table();
+        let ident = |sql: &str| -> SqlExpr {
+            let q = parse_query(sql);
+            match &select_of(&q).projection[0] {
+                SelectItem::UnnamedExpr(e) => e.clone(),
+                other => panic!("expected expr, got {other:?}"),
+            }
+        };
+        let plain = relation(None);
+        assert_eq!(
+            extract_ident(&ident("SELECT id FROM metrics"), &plain, &table).as_deref(),
+            Some("id")
+        );
+        assert_eq!(
+            extract_ident(&ident("SELECT metrics.id FROM metrics"), &plain, &table).as_deref(),
+            Some("id")
+        );
+        assert_eq!(
+            extract_ident(&ident("SELECT wrong_table.id FROM metrics"), &plain, &table),
+            None
+        );
+        assert_eq!(
+            extract_ident(&ident("SELECT METRICS.id FROM metrics"), &plain, &table),
+            None
+        );
+        assert_eq!(
+            extract_ident(&ident("SELECT db.metrics.id FROM metrics"), &plain, &table),
+            None
+        );
+
+        let aliased = relation(Some("m"));
+        assert_eq!(
+            extract_ident(&ident("SELECT m.id FROM metrics m"), &aliased, &table).as_deref(),
+            Some("id")
+        );
+        assert_eq!(
+            extract_ident(&ident("SELECT M.id FROM metrics m"), &aliased, &table).as_deref(),
+            Some("id")
+        );
+        // 有别名时表名被遮蔽。
+        assert_eq!(
+            extract_ident(&ident("SELECT metrics.id FROM metrics m"), &aliased, &table),
+            None
+        );
+    }
 }
