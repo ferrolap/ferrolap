@@ -141,6 +141,7 @@ fn multi_snapshot_files(loc: &dyn Fn(&str) -> String) -> Vec<(String, Vec<u8>)> 
             content: ManifestContent::Data,
             sequence_number: 0,
             min_sequence_number: 0,
+            added_snapshot_id: None,
             added_files_count: Some(1),
             existing_files_count: Some(0),
             deleted_files_count: Some(0),
@@ -454,7 +455,7 @@ async fn m9_5b_local_snapshots_and_refs_match_metadata() {
     }
 
     // 其他元数据表后缀不识别：按普通表名处理。
-    let files = err_of(&session, "SELECT * FROM ice5b.ns.t$files").await;
+    let files = err_of(&session, "SELECT * FROM ice5b.ns.t$entries").await;
     let missing = err_of(&session, "SELECT * FROM ice5b.ns.no_such_table").await;
     assert_eq!(files.0, missing.0, "{} vs {}", files.1, missing.1);
 
