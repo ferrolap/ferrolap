@@ -16,7 +16,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+
+use ferrolap_common::OpsMetrics;
 
 use arrow::record_batch::RecordBatch;
 use ferrolap_storage_api::SnapshotCache;
@@ -91,6 +94,40 @@ pub struct RowServingCache {
     pub(crate) snapshots: Arc<SnapshotCache>,
     pk_indexes: Mutex<LruCache<String, Arc<PkIndex>>>,
     pages: Mutex<LruCache<(Uuid, u32), RecordBatch>>,
+    pk_index_capacity: usize,
+    page_capacity: usize,
+    counters: CacheCounters,
+    ops: Option<Arc<OpsMetrics>>,
+}
+
+/// 行存缓存本地计数（S1-F4）。
+#[derive(Debug, Default)]
+struct CacheCounters {
+    pk_index_hits: AtomicU64,
+    pk_index_misses: AtomicU64,
+    page_hits: AtomicU64,
+    page_misses: AtomicU64,
+}
+
+/// 行存 serving 缓存指标快照（S1-F4）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowCacheMetrics {
+    /// PkIndex 解码缓存命中次数。
+    pub pk_index_hits: u64,
+    /// PkIndex 解码缓存未命中次数。
+    pub pk_index_misses: u64,
+    /// 当前缓存的 PkIndex 文件数。
+    pub pk_index_entries: u64,
+    /// PkIndex 解码缓存容量（按文件数）。
+    pub pk_index_capacity: u64,
+    /// RowSegment 页缓存命中次数。
+    pub page_hits: u64,
+    /// RowSegment 页缓存未命中次数（每次未命中对应一次整段读取）。
+    pub page_misses: u64,
+    /// 当前缓存的页数。
+    pub page_entries: u64,
+    /// RowSegment 页缓存容量（按页数）。
+    pub page_capacity: u64,
 }
 
 impl RowServingCache {
@@ -113,6 +150,55 @@ impl RowServingCache {
             snapshots,
             pk_indexes: Mutex::new(LruCache::new(pk_index_entries)),
             pages: Mutex::new(LruCache::new(page_entries)),
+            pk_index_capacity: pk_index_entries,
+            page_capacity: page_entries,
+            counters: CacheCounters::default(),
+            ops: None,
+        }
+    }
+
+    /// 接入进程运维计数，使行存缓存指标随 `/metrics` 输出（S1-F4）。
+    ///
+    /// 未接入时仅更新本地计数。接入时同步当前条目数与容量 gauge。
+    #[must_use]
+    pub fn with_ops_metrics(mut self, ops: Arc<OpsMetrics>) -> Self {
+        self.ops = Some(ops);
+        self.sync_gauges();
+        self
+    }
+
+    /// 行存缓存指标快照（本地计数，与是否接入 `OpsMetrics` 无关）。
+    pub fn metrics(&self) -> RowCacheMetrics {
+        RowCacheMetrics {
+            pk_index_hits: self.counters.pk_index_hits.load(Ordering::Relaxed),
+            pk_index_misses: self.counters.pk_index_misses.load(Ordering::Relaxed),
+            pk_index_entries: self.pk_index_len_for_test() as u64,
+            pk_index_capacity: self.pk_index_capacity as u64,
+            page_hits: self.counters.page_hits.load(Ordering::Relaxed),
+            page_misses: self.counters.page_misses.load(Ordering::Relaxed),
+            page_entries: self.page_len_for_test() as u64,
+            page_capacity: self.page_capacity as u64,
+        }
+    }
+
+    fn sync_gauges(&self) {
+        if let Some(ops) = &self.ops {
+            let pk_entries = self
+                .pk_indexes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            let page_entries = self
+                .pages
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            ops.set_row_cache_gauges(
+                pk_entries as u64,
+                self.pk_index_capacity as u64,
+                page_entries as u64,
+                self.page_capacity as u64,
+            );
         }
     }
 
@@ -122,17 +208,48 @@ impl RowServingCache {
     }
 
     pub(crate) fn get_pk_index(&self, path: &str) -> Option<Arc<PkIndex>> {
-        self.pk_indexes
+        let hit = self
+            .pk_indexes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&path.to_owned())
+            .get(&path.to_owned());
+        if hit.is_some() {
+            self.counters.pk_index_hits.fetch_add(1, Ordering::Relaxed);
+            if let Some(ops) = &self.ops {
+                ops.record_row_pk_index_cache_hit();
+            }
+        } else {
+            self.counters
+                .pk_index_misses
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(ops) = &self.ops {
+                ops.record_row_pk_index_cache_miss();
+            }
+        }
+        hit
     }
 
     pub(crate) fn insert_pk_index(&self, path: &str, index: Arc<PkIndex>) {
-        self.pk_indexes
+        let mut cache = self
+            .pk_indexes
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(path.to_owned(), index);
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.insert(path.to_owned(), index);
+        let pk_len = cache.len();
+        drop(cache);
+        if let Some(ops) = &self.ops {
+            let page_entries = self
+                .pages
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            ops.set_row_cache_gauges(
+                pk_len as u64,
+                self.pk_index_capacity as u64,
+                page_entries as u64,
+                self.page_capacity as u64,
+            );
+        }
     }
 
     pub(crate) fn get_page(&self, file_id: Uuid, page: u32) -> Option<RecordBatch> {
@@ -142,14 +259,11 @@ impl RowServingCache {
             .get(&(file_id, page))
     }
 
-    pub(crate) fn insert_page(&self, file_id: Uuid, page: u32, batch: RecordBatch) {
-        self.pages
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((file_id, page), batch);
-    }
-
     /// 读取并缓存一个 RowSegment 页：命中时不访问对象存储。
+    ///
+    /// S1-F4：未命中时一次读取并解码整段，校验请求页下标后，把同段其他页
+    /// 一并写入页缓存（单次填充总数不超过页缓存容量），最后写入请求页，
+    /// 使其位于 LRU 最热端。这样冷段的后续页读取直接命中缓存。
     pub(crate) async fn load_page(
         &self,
         store: &dyn object_store::ObjectStore,
@@ -158,13 +272,88 @@ impl RowServingCache {
         page: u32,
     ) -> ferrolap_common::Result<RecordBatch> {
         if let Some(batch) = self.get_page(file_id, page) {
+            self.counters.page_hits.fetch_add(1, Ordering::Relaxed);
+            if let Some(ops) = &self.ops {
+                ops.record_row_page_cache_hit();
+            }
             return Ok(batch);
+        }
+        self.counters.page_misses.fetch_add(1, Ordering::Relaxed);
+        if let Some(ops) = &self.ops {
+            ops.record_row_page_cache_miss();
         }
         let bytes = crate::objects::get_object(store, path).await?;
         let segment = crate::segment::decode_row_segment(&bytes)?;
-        let batch = segment.read_page(page as usize)?;
-        self.insert_page(file_id, page, batch.clone());
+        let index = page as usize;
+        let batch = segment.read_page(index)?;
+        if self.page_capacity > 0 {
+            let pages = segment.pages.len();
+            // 选取包含请求页、优先向后（顺序扫描方向）的至多 cap 页窗口。
+            let cap = self.page_capacity;
+            let mut start = index;
+            let mut end = index.saturating_add(cap).min(pages);
+            if end - start < cap {
+                start = start.saturating_sub(cap - (end - start));
+            }
+            end = end.min(pages);
+            let mut decoded = Vec::with_capacity(end.saturating_sub(start));
+            for other in start..end {
+                if other == index {
+                    continue;
+                }
+                // 其他页解码失败不影响本次请求，只是不预填该页。
+                if let Ok(other_batch) = segment.read_page(other) {
+                    decoded.push((other as u32, other_batch));
+                }
+            }
+            let mut cache = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+            for (other, other_batch) in decoded {
+                cache.insert((file_id, other), other_batch);
+            }
+            // 请求页最后写入，位于 LRU 最热端。
+            cache.insert((file_id, page), batch.clone());
+            let page_len = cache.len();
+            drop(cache);
+            if let Some(ops) = &self.ops {
+                let pk_entries = self
+                    .pk_indexes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len();
+                ops.set_row_cache_gauges(
+                    pk_entries as u64,
+                    self.pk_index_capacity as u64,
+                    page_len as u64,
+                    self.page_capacity as u64,
+                );
+            }
+        }
         Ok(batch)
+    }
+
+    /// 测试用：直接调用页读取路径。
+    #[doc(hidden)]
+    pub async fn load_page_for_test(
+        &self,
+        store: &dyn object_store::ObjectStore,
+        file_id: Uuid,
+        path: &str,
+        page: u32,
+    ) -> ferrolap_common::Result<RecordBatch> {
+        self.load_page(store, file_id, path, page).await
+    }
+
+    /// 测试用：查询 PkIndex 解码缓存。
+    #[doc(hidden)]
+    pub fn get_pk_index_for_test(&self, path: &str) -> bool {
+        self.get_pk_index(path).is_some()
+    }
+
+    /// 测试用：写入 PkIndex 解码缓存。需要一个已解码索引，这里以空索引代替，
+    /// 仅用于缓存计数与容量验收。
+    #[doc(hidden)]
+    pub fn insert_pk_index_for_test(&self, path: &str, index: Arc<PkIndex>) {
+        self.insert_pk_index(path, index);
     }
 
     /// 当前缓存的 PkIndex 文件数（测试用）。
