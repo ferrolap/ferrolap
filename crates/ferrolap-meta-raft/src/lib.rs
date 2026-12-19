@@ -31,7 +31,7 @@ pub use grpc::kv_svc::{KvApiClient, KvApiServer, LeaderHint, map_client_write_er
 pub use grpc::raft_svc::{MetaRaft, RaftServiceClient, RaftServiceServer};
 pub use log_store::RedbLogStore;
 pub use network::{GrpcNetworkFactory, NodeAddrs};
-pub use node::{MetaNode, start_three_node_cluster};
+pub use node::{MembershipError, MetaNode, RaftClusterStatus, RaftRole, start_three_node_cluster};
 pub use raft_sm::RedbRaftStateMachine;
 pub use state_machine::{ApplyOutcome, MetaStateMachine};
 pub use type_config::{AppResponse, TypeConfig};
