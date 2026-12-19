@@ -112,3 +112,41 @@ pub fn file_id_from_path(path: &str) -> Result<uuid::Uuid> {
     uuid::Uuid::parse_str(stem)
         .map_err(|err| Error::internal(format!("解析段 UUID 失败 {path}: {err}")))
 }
+
+/// Manifest 中 RowSegment 条目的路径与分桶信息。
+#[derive(Clone, Debug)]
+pub struct RowSegmentRef {
+    /// 对象存储路径。
+    pub path: String,
+    /// 分桶编号（S1-F2 之前的存量段为 0）。
+    pub bucket_id: u32,
+}
+
+/// 构建 `file_id → RowSegmentRef`（路径与 `bucket_id`）映射。
+pub fn row_segment_entries(
+    manifests: &[Manifest],
+) -> Result<std::collections::HashMap<uuid::Uuid, RowSegmentRef>> {
+    let mut map = std::collections::HashMap::new();
+    for manifest in manifests
+        .iter()
+        .filter(|m| m.kind == ManifestKind::RowSegment)
+    {
+        for file in &manifest.files {
+            if file.format != SegmentFormatId::RowSegmentV0 {
+                return Err(Error::internal(format!(
+                    "期望 RowSegmentV0，实际 {:?}",
+                    file.format
+                )));
+            }
+            let id = file_id_from_path(&file.path)?;
+            map.insert(
+                id,
+                RowSegmentRef {
+                    path: file.path.clone(),
+                    bucket_id: file.bucket_id,
+                },
+            );
+        }
+    }
+    Ok(map)
+}
