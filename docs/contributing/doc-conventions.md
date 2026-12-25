@@ -37,7 +37,7 @@ docs/
 └── adr/
 ```
 
-仓库根另设 `website/`（Docusaurus 3 脚手架）与 `.github/workflows/docs-build.yml`（只构建、不部署）。不要把 `docs/design` 搬进网站目录。
+仓库根另设 `website/`（Docusaurus 3 脚手架）与 `.github/workflows/docs-build.yml`（只构建、不部署；按[项目约定](../process/project-conventions.md)，当前不启用 CI，不改 `.github/`）。不要把 `docs/design` 搬进网站目录。
 
 ### 1.1 按目录的 owner（已确认）
 
@@ -259,3 +259,53 @@ last_updated: YYYY-MM-DD
 - 不要在用户文档里讨论 crate 名或未发布的内部 trait，除非是贡献者文档。用户文档不要出现 Tablet（内部逻辑视图）。
 - 外部事实写明读取日期与来源。
 - 许可证：不要把 CC BY-NC-SA 的 ClickBench 查询/数据拷进仓库。
+
+---
+
+## 8. 与项目约定的关系
+
+提交、分支、合入前检查、构建环境、依赖、支出与 CI 以 [Ferrolap 项目约定](../process/project-conventions.md) 为准。本文只约定文档目录与写作。两者不一致时，以项目约定为准。
+
+### 8.1 提交与分支
+
+- Ferrolap 仓库的提交信息、代码注释和 PR（标题与正文）都用中文。其他仓库用英文。
+- 提交、注释和 PR 中不出现生成工具的名称、署名或共同作者行（例如 `Co-authored-by`）。
+- 修复只追加新提交，不 amend、不 rebase、不 force-push。
+- 分支与 `main` 冲突时，把 `main` 合并进分支，同样只追加新提交。
+- PR 用 squash 合入 `main`，合入前先通过只读评审。评审结论只有「通过」和「需修改」。
+
+### 8.2 构建环境
+
+全特性构建需要 C++ 编译器（g++）和 make，因为 Kafka 特性会编译 librdkafka。
+
+Rust 工具链版本以仓库根目录的 `rust-toolchain.toml` 为准。从源码构建 `ferrolapd` 的命令见[快速开始](../user-guide/quick-start.md)：
+
+```bash
+cargo build --release --bin ferrolapd
+```
+
+### 8.3 合入前检查
+
+完整检查的项目与仓库内可查到的命令见项目约定 §3.1。本地常用命令如下：
+
+```bash
+cargo fmt --check
+cargo test --workspace --locked --offline --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --all-features
+cargo deny check
+scripts/check-deps.sh
+scripts/check-license.sh
+```
+
+`scripts/check-deps.sh` 检查默认与全特性两套依赖图。`scripts/check-license.sh` 是许可证守卫。
+
+cargo-deny 只因 `serde_json` 1.0.154 的 RUSTSEC-2026-0649、RUSTSEC-2026-0650、RUSTSEC-2026-0659 失败，并且 bans、licenses、sources 都 ok 时，算通过。暂不升级 `serde_json`，也不改 `deny.toml`。
+
+原提交已经通过完整检查、之后只合并了 `main` 的分支，只需跑受影响模块的快速检查。只要之后有新的非合并提交，就必须重跑完整检查。纯文档 PR 不跑合入后检查。
+
+### 8.4 依赖、支出与文档
+
+- 新增或升级依赖都要先经 Wei 批准。依赖许可证必须与 Apache-2.0 兼容。
+- 任何付费机器、服务、账号或 CI，都要先经 Wei 批准。当前不启用 CI，不改 `.github/`。
+- 文档不提及、也不对比其他数据库产品。MySQL 协议、客户端兼容性和依赖库可以写名字。
