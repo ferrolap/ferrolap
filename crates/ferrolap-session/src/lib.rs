@@ -2794,6 +2794,8 @@ mod gui_compat_tests;
 #[cfg(test)]
 mod information_schema_tests;
 #[cfg(test)]
+mod issue268_row_dml_literal_tests;
+#[cfg(test)]
 mod jdbc_metadata_coverage_tests;
 #[cfg(test)]
 mod jdbc_metadata_planning_tests;
