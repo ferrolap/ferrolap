@@ -298,6 +298,81 @@ async fn exactly_once_fault_injection_after_write_before_commit_and_restart() {
 }
 
 #[tokio::test]
+async fn committed_batch_label_does_not_conflict_after_scheduler_restart() {
+    let lab = TestLab::open().await;
+    let job = lab
+        .create_job(
+            "rl_restart_visible",
+            "events_restart",
+            RoutineLoadFormat::Csv,
+        )
+        .await;
+    let consumer = MockKafkaConsumer::new("events_restart");
+    consumer.append(0, b"1,alpha".to_vec());
+
+    // First scheduler commits one batch successfully, so its label points to a VISIBLE txn.
+    let scheduler1 = RoutineLoadScheduler::new(4);
+    let outcome1 = scheduler1
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
+        .await
+        .unwrap();
+    match outcome1 {
+        TaskOutcome::Committed {
+            loaded_rows,
+            committed_next_offsets,
+            ..
+        } => {
+            assert_eq!(loaded_rows, 1);
+            assert_eq!(committed_next_offsets.get(&0), Some(&1));
+        }
+        other => panic!("expected Committed, got {other:?}"),
+    }
+
+    // Simulate a process restart: a brand new scheduler must commit the next batch
+    // without colliding with the VISIBLE label of the committed batch.
+    let scheduler2 = RoutineLoadScheduler::new(4);
+    consumer.append(0, b"2,beta".to_vec());
+    let outcome2 = scheduler2
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
+        .await
+        .expect("batch after scheduler restart must commit");
+    match outcome2 {
+        TaskOutcome::Committed {
+            loaded_rows,
+            committed_next_offsets,
+            ..
+        } => {
+            assert_eq!(loaded_rows, 1);
+            assert_eq!(committed_next_offsets.get(&0), Some(&2));
+        }
+        other => panic!("expected Committed, got {other:?}"),
+    }
+
+    // A second restart keeps advancing.
+    let scheduler3 = RoutineLoadScheduler::new(4);
+    consumer.append(0, b"3,gamma".to_vec());
+    scheduler3
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
+        .await
+        .expect("batch after second scheduler restart must commit");
+
+    assert_eq!(
+        lab.read_rows().await,
+        vec![
+            (1, Some("alpha".to_owned())),
+            (2, Some("beta".to_owned())),
+            (3, Some("gamma".to_owned())),
+        ]
+    );
+    let prog = list_routine_load_progress(lab.meta.as_ref(), job.job_id)
+        .await
+        .unwrap();
+    assert_eq!(prog.len(), 1);
+    assert_eq!(prog[&0].next_offset, 3);
+    assert_eq!(prog[&0].last_end_offset, 2);
+}
+
+#[tokio::test]
 async fn transactional_aborted_messages_and_offset_gaps() {
     let lab = TestLab::open().await;
     let job = lab

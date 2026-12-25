@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -96,7 +95,6 @@ pub struct RoutineLoadTaskEnv<'a> {
 pub struct RoutineLoadScheduler {
     slots: Arc<Semaphore>,
     max_concurrent: usize,
-    task_seq: AtomicU64,
 }
 
 impl RoutineLoadScheduler {
@@ -106,7 +104,6 @@ impl RoutineLoadScheduler {
         Self {
             slots: Arc::new(Semaphore::new(cap)),
             max_concurrent: cap,
-            task_seq: AtomicU64::new(1),
         }
     }
 
@@ -115,7 +112,6 @@ impl RoutineLoadScheduler {
         Self {
             slots,
             max_concurrent,
-            task_seq: AtomicU64::new(1),
         }
     }
 
@@ -145,16 +141,11 @@ impl RoutineLoadScheduler {
             ));
         };
 
-        let seq = self.task_seq.fetch_add(1, Ordering::Relaxed);
-        run_task_inner(job_id, seq, env).await
+        run_task_inner(job_id, env).await
     }
 }
 
-async fn run_task_inner(
-    job_id: u64,
-    seq: u64,
-    env: &RoutineLoadTaskEnv<'_>,
-) -> Result<TaskOutcome> {
+async fn run_task_inner(job_id: u64, env: &RoutineLoadTaskEnv<'_>) -> Result<TaskOutcome> {
     ensure_stream_load_allowed(env.table)?;
 
     let Some((job, job_raw)) = load_routine_load_job_raw(env.meta, job_id).await? else {
@@ -250,7 +241,30 @@ async fn run_task_inner(
             .or_insert(rec.offset);
     }
 
-    let label = format!("rl_{}_{}_{}", job.job_id, job.epoch, seq);
+    // Decode and convert before opening a transaction, so a decode/convert
+    // error cannot leave an un-aborted transaction behind.
+    let (decoded_rows, parse_errors) = decode_kafka_records(&job, env.table, &binding, &records)?;
+    let mut rows = decoded_rows;
+    let chunk = convert_chunk(
+        &mut rows,
+        env.table,
+        &binding,
+        job.strict_mode,
+        job.max_filter_ratio_ppm,
+        parse_errors,
+        0,
+        16,
+    )?;
+
+    // The label suffix must be unique across scheduler instances and process
+    // restarts: an in-memory counter restarts at 1 and would collide with the
+    // VISIBLE transaction label of an already committed batch.
+    let label = format!(
+        "rl_{}_{}_{}",
+        job.job_id,
+        job.epoch,
+        uuid::Uuid::new_v4().simple()
+    );
     let mut ext = LoadTxnExt::begin("routine_load", "", "", Vec::new());
     ext.job_id = job.job_id;
     ext.job_epoch = job.epoch;
@@ -267,18 +281,6 @@ async fn run_task_inner(
         })
         .await?;
 
-    let (decoded_rows, parse_errors) = decode_kafka_records(&job, env.table, &binding, &records)?;
-    let mut rows = decoded_rows;
-    let chunk = convert_chunk(
-        &mut rows,
-        env.table,
-        &binding,
-        job.strict_mode,
-        job.max_filter_ratio_ppm,
-        parse_errors,
-        0,
-        16,
-    )?;
     let loaded_rows = chunk.loaded;
     let filtered_rows = parse_errors.saturating_add(chunk.filtered);
     let total_rows = loaded_rows.saturating_add(filtered_rows);
@@ -441,9 +443,24 @@ async fn run_task_inner(
         });
         let next_prog = RoutineLoadProgress::committed(end_offset, ts);
         committed_next_offsets.insert(partition, next_prog.next_offset);
+        let value = match next_prog.encode() {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = env
+                    .transactions
+                    .abort(
+                        handle,
+                        AbortReason {
+                            message: "internal".to_owned(),
+                        },
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
         extras.writes.push(MetaWrite::Put {
             key: prog_key,
-            value: next_prog.encode()?,
+            value,
         });
     }
 

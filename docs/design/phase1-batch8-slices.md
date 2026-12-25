@@ -236,12 +236,12 @@
 | 构建模式 | feature 配置 | 所需本机工具 | 说明 |
 | --- | --- | --- | --- |
 | **默认构建（推荐默认）** | 不开启 `kafka` feature | 无额外工具（纯 Rust） | `rdkafka` 不参与编译，默认构建与测试零 C 依赖 |
-| **Bundled 静态构建（推荐开启 `kafka` 时使用）** | `--features ferrolap-load/kafka`（`default-features = false, features = ["tokio"]`） | `gcc`/`cc` + `make` + POSIX `sh` | 关闭 `libz` 后 `build.rs` 自动传 `--disable-zlib --disable-ssl --disable-gssapi --disable-curl --disable-zstd --disable-lz4-ext`，仅执行 `./configure && make` 静态编译 `librdkafka`；**无需 `cmake`、`pkg-config`、`zlib-dev` 或 `g++`** |
+| **Bundled 静态构建（推荐开启 `kafka` 时使用）** | `--features ferrolap-load/kafka`（`default-features = false, features = ["tokio"]`） | `gcc`/`cc` + C++ 编译器（`g++`/`c++`）+ `make` + POSIX `sh` | 关闭 `libz` 后 `build.rs` 自动传 `--disable-zlib --disable-ssl --disable-gssapi --disable-curl --disable-zstd --disable-lz4-ext`，仅执行 `./configure && make` 静态编译 `librdkafka`；无需 `cmake`、`pkg-config` 或 `zlib-dev`，但 `librdkafka 2.16.0` 的 `configure` 会检查 C++ 编译器，因此需要 C++ 编译器（`g++`/`c++`）和 `make` |
 | **系统动态链接（备选）** | `dynamic-linking` | `pkg-config` + 系统 `librdkafka-dev` | 通过 `pkg-config` 探测并动态链接系统库 |
 | **CMake 构建（不采用）** | `cmake-build` | `cmake` + `make`/`ninja` + C/C++ | 引入额外 `cmake` crate 与本机构建工具，本批不启用 |
 
 - **开发机免费补齐方式**：
-  - Debian / Ubuntu：`sudo apt-get install -y make`（即可启用 bundled 静态构建）；若偏好系统动态库，则装 `sudo apt-get install -y pkg-config librdkafka-dev`。
+  - Debian / Ubuntu：`sudo apt-get install -y make g++`（即可启用 bundled 静态构建）；若偏好系统动态库，则装 `sudo apt-get install -y pkg-config librdkafka-dev`。
   - macOS：Xcode Command Line Tools 自带 `cc` 与 `make`，零额外安装。
 - **测试零外部服务约束**：
   - 所有 CI 与默认 `cargo test` 均使用进程内 `MockKafkaConsumer` 覆盖调度、提交、容错与边界条件；
