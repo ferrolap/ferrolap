@@ -132,7 +132,7 @@ SET NAMES utf8mb4;
 ### 4.4 SHOW WARNINGS
 
 - 未知变量的 `SET` 产生的警告写入会话诊断区，可以用 `SHOW WARNINGS` 读取，返回 `Level`、`Code`、`Message` 三列。
-- `SHOW WARNINGS` 本身不清空诊断区。之后另一条语句（`SHOW WARNINGS` 除外）会先清空诊断区。
+- `SHOW WARNINGS` 本身不清空诊断区。之后另一条成功解析并交给会话执行的语句（无论成功还是失败，`SHOW WARNINGS` 除外）会先清空诊断区，再记录该语句自己的警告。解析失败（1064）或一次请求含多条语句而被拒绝（1235）时，诊断区不会被清空。
 - 失败的 `SET`（如 `SET datafusion.execution.batch_size = 1`）不写入 `SHOW WARNINGS`。
 - 详见[连接 Ferrolap](../../user-guide/connect.md#已知差异)。
 

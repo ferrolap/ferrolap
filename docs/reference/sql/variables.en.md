@@ -133,7 +133,7 @@ The value must be a literal. An expression such as `SET autocommit = 1 + 1` retu
 ### 4.4 SHOW WARNINGS
 
 - The warning from `SET` of an unknown variable is written to the session diagnostics area and can be read with `SHOW WARNINGS`, which returns the columns `Level`, `Code`, and `Message`.
-- `SHOW WARNINGS` itself does not clear the diagnostics area. The next statement other than `SHOW WARNINGS` clears it first.
+- `SHOW WARNINGS` itself does not clear the diagnostics area. Afterwards, another statement other than `SHOW WARNINGS` that is successfully parsed and handed to the session (whether it succeeds or fails) clears the diagnostics area first and then records that statement's own warnings. When parsing fails (1064), or when one request contains multiple statements and is rejected (1235), the diagnostics area is not cleared.
 - A failed `SET` (such as `SET datafusion.execution.batch_size = 1`) does not write to `SHOW WARNINGS`.
 - For details, see [Connecting to Ferrolap](../../user-guide/connect.en.md#known-differences).
 
