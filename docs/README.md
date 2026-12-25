@@ -37,10 +37,10 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 - [Ferrolap 架构决策与路线图](architecture/architecture-decisions.md)：各模块取舍、已定决策、分阶段路线图与关键风险。
 - [Ferrolap 用户文档站点方案](adr/0002-docs-site-docusaurus.md)（ADR 0002）
 - [Ferrolap 第一阶段技术方案：单机 MVP](design/phase1-standalone-mvp.md)：单机 MVP（草案 v5）。
-- [Ferrolap 存储层详细设计](design/storage-layer.md)：草案 r3.15。
-- [Ferrolap 查询引擎详细设计](design/query-engine.md)：草案 v1.4.4。
-- [Ferrolap 分布式与元数据详细设计](design/metadata.md)：草案 r2.8。
-- [Ferrolap 数据导入模块详细设计](design/data-ingestion.md)：草案 r6.4。
+- [Ferrolap 存储层详细设计](design/storage-layer.md)：草案 r3.30。
+- [Ferrolap 查询引擎详细设计](design/query-engine.md)：草案 v1.4.7。
+- [Ferrolap 分布式与元数据详细设计](design/metadata.md)：草案 r2.13。
+- [Ferrolap 数据导入模块详细设计](design/data-ingestion.md)：草案 r6.9。
 - [阶段 3 PostgreSQL 协议设计](design/phase3-postgresql-protocol.md)：草案。
 - 设计评审（`design/reviews/`）：
   - [分布式与元数据详细设计评审](design/reviews/distributed-metadata-design-review.md)
@@ -53,13 +53,13 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 ## 测试
 
 - [测试索引](test/README.md)：测试计划、基准测试方案、各里程碑验收记录与 M8 核对记录。
-- [阶段 0 测试策略与测试计划](test/test-plan.md)：doc_version 4。
-- [Ferrolap 基准测试方案](test/benchmarks.md)：v4.1。
+- [阶段 0 测试策略与测试计划](test/test-plan.md)：doc_version 5.5。
+- [Ferrolap 基准测试方案](test/benchmarks.md)：v4.3。
 - [M5 协议 v1 验收](test/m5-acceptance.md)
 
 ## 流程
 
-- [Ferrolap 产品需求文档（PRD）](prd/prd.md)：PRD doc_version 6。
+- [Ferrolap 产品需求文档（PRD）](prd/prd.md)：PRD doc_version 7。
 - [Ferrolap 文档目录与写作约定](contributing/doc-conventions.md)
 - [Ferrolap 项目约定](process/project-conventions.md)：与 Wei 约定的提交、评审、合入检查、依赖、支出与 CI、文档规则，以及暂缓与待决定事项。
 - [Ferrolap Logo（定稿：v4 B「负形 F」）](brand/README.md)：定稿 Logo、色值与使用说明。
