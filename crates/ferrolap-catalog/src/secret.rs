@@ -161,9 +161,9 @@ impl SecretPayload {
         match raw_type.trim().to_ascii_lowercase().as_str() {
             "s3" => parse_s3_properties(properties),
             "kafka" => parse_kafka_properties(properties),
-            other => Err(Error::invalid_argument(format!(
-                "unsupported secret type '{other}'; expected 's3' or 'kafka'"
-            ))),
+            _ => Err(Error::invalid_argument(
+                "unsupported secret type; expected 's3' or 'kafka'",
+            )),
         }
     }
 }
@@ -231,7 +231,7 @@ fn parse_kafka_properties(properties: &BTreeMap<String, String>) -> Result<Secre
     let sasl_mechanism = raw_mech.trim().to_ascii_uppercase();
     if !ALLOWED_MECHANISMS.contains(&sasl_mechanism.as_str()) {
         return Err(Error::invalid_argument(format!(
-            "unsupported kafka sasl_mechanism '{raw_mech}'; expected one of PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER, GSSAPI"
+            "unsupported kafka sasl_mechanism; expected one of PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER, GSSAPI"
         )));
     }
     let sasl_username = require_non_empty(properties, "sasl_username", "kafka")?;
@@ -242,7 +242,7 @@ fn parse_kafka_properties(properties: &BTreeMap<String, String>) -> Result<Secre
             let lower = raw.trim().to_ascii_lowercase();
             if !ALLOWED_PROTOCOLS.contains(&lower.as_str()) {
                 return Err(Error::invalid_argument(format!(
-                    "unsupported kafka security_protocol '{raw}'; expected plaintext, ssl, sasl_plaintext, or sasl_ssl"
+                    "unsupported kafka security_protocol; expected plaintext, ssl, sasl_plaintext, or sasl_ssl"
                 )));
             }
             Some(lower)
@@ -318,6 +318,20 @@ impl MasterKey {
     pub fn key_id(&self) -> &str {
         &self.key_id
     }
+}
+
+impl Drop for MasterKey {
+    fn drop(&mut self) {
+        // 尽力而为：覆写本对象持有的主密钥字节，降低释放后残留在内存中的机会。
+        // 编译器或密码库仍可能留下副本，这里不能保证所有副本都被清掉。
+        wipe_secret_bytes(&mut self.bytes);
+    }
+}
+
+/// 尽力而为地覆写密钥字节。先写成 0，再用 black_box 降低被优化掉的可能。
+fn wipe_secret_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
 }
 
 impl fmt::Debug for MasterKey {
@@ -503,7 +517,7 @@ impl EnvelopeCipher {
         let kind = payload.kind();
         let aad = Self::build_aad(name, kind, SECRET_FORMAT_VERSION);
 
-        let dek = <Key<Aes256Gcm> as Generate>::try_generate().map_err(|_| {
+        let mut dek = <Key<Aes256Gcm> as Generate>::try_generate().map_err(|_| {
             Error::new(
                 ErrorKind::Internal,
                 "failed to generate random data encryption key",
@@ -514,7 +528,7 @@ impl EnvelopeCipher {
         let payload_nonce = <Nonce<Aes256Gcm> as Generate>::try_generate()
             .map_err(|_| Error::new(ErrorKind::Internal, "failed to generate random nonce"))?;
 
-        let kek = Key::<Aes256Gcm>::from(master_key.bytes);
+        let mut kek = Key::<Aes256Gcm>::from(master_key.bytes);
         let kek_cipher = Aes256Gcm::new(&kek);
         let encrypted_dek_ct = kek_cipher
             .encrypt(
@@ -546,6 +560,10 @@ impl EnvelopeCipher {
         let mut payload_blob = Vec::with_capacity(NONCE_LEN + payload_ct.len());
         payload_blob.extend_from_slice(payload_nonce.as_slice());
         payload_blob.extend_from_slice(&payload_ct);
+
+        // 尽力而为：加密结束后覆写本次使用的 DEK 和主密钥副本。
+        wipe_secret_bytes(dek.as_mut_slice());
+        wipe_secret_bytes(kek.as_mut_slice());
 
         Ok(SecretRecord {
             format_version: SECRET_FORMAT_VERSION,
@@ -596,9 +614,9 @@ impl EnvelopeCipher {
             .try_into()
             .map_err(|_| Error::new(ErrorKind::Internal, "corrupted secret nonce"))?;
         let dek_nonce = Nonce::<Aes256Gcm>::from(dek_nonce_arr);
-        let kek = Key::<Aes256Gcm>::from(master_key.bytes);
+        let mut kek = Key::<Aes256Gcm>::from(master_key.bytes);
         let kek_cipher = Aes256Gcm::new(&kek);
-        let dek_bytes = kek_cipher
+        let mut dek_bytes = kek_cipher
             .decrypt(
                 &dek_nonce,
                 Payload {
@@ -607,15 +625,35 @@ impl EnvelopeCipher {
                 },
             )
             .map_err(|_| Error::new(ErrorKind::Internal, "failed to decrypt secret data key"))?;
-        let dek_arr: [u8; DEK_LEN] = dek_bytes
-            .try_into()
-            .map_err(|_| Error::new(ErrorKind::Internal, "invalid decrypted secret data key"))?;
-        let dek = Key::<Aes256Gcm>::from(dek_arr);
+        let mut dek_arr: [u8; DEK_LEN] = match dek_bytes.as_slice().try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                wipe_secret_bytes(&mut dek_bytes);
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "invalid decrypted secret data key",
+                ));
+            }
+        };
+        wipe_secret_bytes(&mut dek_bytes);
+        let mut dek = Key::<Aes256Gcm>::from(dek_arr);
 
-        let payload_blob = BASE64_STANDARD
-            .decode(&record.ciphertext)
-            .map_err(|_| Error::new(ErrorKind::Internal, "corrupted secret ciphertext"))?;
+        let payload_blob = match BASE64_STANDARD.decode(&record.ciphertext) {
+            Ok(blob) => blob,
+            Err(_) => {
+                wipe_secret_bytes(dek.as_mut_slice());
+                wipe_secret_bytes(kek.as_mut_slice());
+                wipe_secret_bytes(&mut dek_arr);
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "corrupted secret ciphertext",
+                ));
+            }
+        };
         if payload_blob.len() < NONCE_LEN + GCM_TAG_LEN {
+            wipe_secret_bytes(dek.as_mut_slice());
+            wipe_secret_bytes(kek.as_mut_slice());
+            wipe_secret_bytes(&mut dek_arr);
             return Err(Error::new(
                 ErrorKind::Internal,
                 "corrupted secret ciphertext",
@@ -634,10 +672,30 @@ impl EnvelopeCipher {
                     aad: &aad,
                 },
             )
-            .map_err(|_| Error::new(ErrorKind::Internal, "failed to decrypt secret payload"))?;
+            .map_err(|_| {
+                wipe_secret_bytes(dek.as_mut_slice());
+                wipe_secret_bytes(kek.as_mut_slice());
+                wipe_secret_bytes(&mut dek_arr);
+                Error::new(ErrorKind::Internal, "failed to decrypt secret payload")
+            })?;
 
-        let payload: SecretPayload = serde_json::from_slice(&plaintext)
-            .map_err(|_| Error::new(ErrorKind::Internal, "corrupted secret payload json"))?;
+        let payload: SecretPayload = match serde_json::from_slice(&plaintext) {
+            Ok(payload) => payload,
+            Err(_) => {
+                wipe_secret_bytes(dek.as_mut_slice());
+                wipe_secret_bytes(kek.as_mut_slice());
+                wipe_secret_bytes(&mut dek_arr);
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "corrupted secret payload json",
+                ));
+            }
+        };
+
+        // 尽力而为：解密结束后覆写 DEK、主密钥副本和解出的 DEK 字节。
+        wipe_secret_bytes(dek.as_mut_slice());
+        wipe_secret_bytes(kek.as_mut_slice());
+        wipe_secret_bytes(&mut dek_arr);
         if payload.kind() != record.kind {
             return Err(Error::new(
                 ErrorKind::Internal,

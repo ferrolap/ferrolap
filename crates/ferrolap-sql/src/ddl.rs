@@ -244,9 +244,9 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
     } else if consume_words(parser, &["DROP", "EXTERNAL", "CATALOG"]) {
         Some(drop_external_catalog(parser))
     } else if consume_words(parser, &["CREATE", "SECRET"]) {
-        Some(create_secret(parser))
+        Some(sanitize_secret_syntax(create_secret(parser)))
     } else if consume_words(parser, &["DROP", "SECRET"]) {
-        Some(drop_secret(parser))
+        Some(sanitize_secret_syntax(drop_secret(parser)))
     } else if consume_words(parser, &["CREATE", "DATABASE"]) {
         Some(create_database(parser))
     } else if consume_words(parser, &["DROP", "DATABASE"]) {
@@ -1027,6 +1027,42 @@ fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
         },
         ddl,
     ))
+}
+
+/// 把 CREATE SECRET / DROP SECRET 的语法错误换成固定消息。
+///
+/// sqlparser 的 expected 会把当前 token 原文写进错误。属性值漏写引号时，
+/// 这个 token 可能是明文凭证，因此这里丢掉原文，只保留行号和列号。
+fn sanitize_secret_syntax(result: ParsedDdl) -> ParsedDdl {
+    match result {
+        Err(DdlError::Syntax(error)) => Err(DdlError::Syntax(ParserError::ParserError(
+            secret_syntax_message(&error.to_string()),
+        ))),
+        other => other,
+    }
+}
+
+pub(crate) fn secret_syntax_message(text: &str) -> String {
+    let mut message = String::from("invalid CREATE SECRET or DROP SECRET syntax");
+    if let Some(location) = secret_syntax_location(text) {
+        message.push_str(location);
+    }
+    message
+}
+
+fn secret_syntax_location(text: &str) -> Option<&str> {
+    let start = text.rfind(" at Line: ")?;
+    let location = &text[start..];
+    let rest = location.strip_prefix(" at Line: ")?;
+    let (line, column) = rest.split_once(", Column: ")?;
+    if line.is_empty()
+        || column.is_empty()
+        || !line.bytes().all(|b| b.is_ascii_digit())
+        || !column.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(location)
 }
 
 fn create_secret(parser: &mut Parser<'_>) -> ParsedDdl {
@@ -1826,6 +1862,28 @@ mod tests {
         ] {
             let err = crate::parse_statements(bad).unwrap_err();
             assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{bad}");
+        }
+    }
+
+    #[test]
+    fn secret_syntax_errors_do_not_echo_unquoted_property_values() {
+        for sql in [
+            "CREATE SECRET s1 ('type' = 's3', 'access_key' = 'AKOK', 'secret_key' = LEAKVALUE_UNQUOTED)",
+            "CREATE SECRET s1 ('type' = 's3', 'access_key' = 'AKOK', 'secret_key' = 'x' LEAKVALUE_UNQUOTED)",
+            "DROP SECRET s1 LEAKVALUE_UNQUOTED",
+            "CREATE SECRET s1 (LEAKVALUE_UNQUOTED = 's3')",
+        ] {
+            let err = parse_statements(sql).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::Parse, "{sql}: {err}");
+            assert!(
+                !err.message().contains("LEAKVALUE_UNQUOTED"),
+                "{sql}: {err}"
+            );
+            assert!(
+                err.message()
+                    .contains("invalid CREATE SECRET or DROP SECRET syntax"),
+                "{sql}: {err}"
+            );
         }
     }
 }

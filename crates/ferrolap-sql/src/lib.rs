@@ -493,11 +493,18 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
                 ParsedStatement::Sql(Box::new(ast))
             }
         };
+        let secret_statement = matches!(
+            &statement,
+            ParsedStatement::Ddl(Ddl::CreateSecret { .. } | Ddl::DropSecret { .. })
+        );
         statements.push(statement);
         if !matches!(parser.peek_token_ref().token, Token::SemiColon | Token::EOF) {
             let error = parser
                 .expected::<()>("end of statement", parser.peek_token())
                 .unwrap_err();
+            if secret_statement {
+                return Err(Error::parse(ddl::secret_syntax_message(&error.to_string())));
+            }
             return Err(Error::parse(error.to_string()));
         }
     }

@@ -588,3 +588,24 @@ async fn files_s3_end_to_end_formats_wildcard_insert_and_credentials() {
     );
     assert_eq!(too_many.kind(), &ErrorKind::ResourceExhausted);
 }
+
+#[tokio::test]
+async fn create_secret_unquoted_value_is_not_echoed_by_session() {
+    let engine = engine_with_test_key();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "CREATE SECRET s1 ('type' = 's3', 'access_key' = 'AKOK', 'secret_key' = LEAKVALUE_UNQUOTED)",
+        "DROP SECRET s1 LEAKVALUE_UNQUOTED",
+    ] {
+        let err = expect_err(session.execute_sql(sql).await);
+        assert!(
+            !err.message().contains("LEAKVALUE_UNQUOTED"),
+            "{sql}: {err}"
+        );
+        assert!(
+            err.message()
+                .contains("invalid CREATE SECRET or DROP SECRET syntax"),
+            "{sql}: {err}"
+        );
+    }
+}

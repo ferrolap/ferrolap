@@ -962,7 +962,10 @@ fn decode_s3_objects(
                         })?;
                     tables.push(table);
                 }
-                let columns = tables[0].columns;
+                let Some(first) = tables.first() else {
+                    return Err(Error::invalid_argument(CANNOT_READ));
+                };
+                let columns = first.columns;
                 if columns == 0 {
                     return Err(Error::invalid_argument(CANNOT_READ));
                 }
