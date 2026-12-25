@@ -82,7 +82,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | 层级 | 目标 | 状态 |
 | --- | --- | --- |
 | 阶段 0（v0.1.0） | 单机单进程可用：MySQL 客户端可连、OLAP 方言 DDL 子集、完整 `SELECT`、INSERT / Stream Load / `FILES()` 导入、重启不丢数据；TPC-H 派生测试、SSB、ClickBench 正确并产出性能基线 | 来自 MVP §2.1、§9；截至 2026-12-25 核心能力与文档草稿已合入 `main`，但 M8 未签收、SF10 正式基线尚未产出、v0.1.0 未发布 |
-| 阶段 1（存算分离） | **已决策**：HSAP v1（Unique/主键表、单点等值与批量 IN 点查、按主键的 UPSERT/DELETE）；多节点必须配对象存储、计算节点无状态、可多计算节点。规划（建议）：openraft 元数据服务（元数据可多副本）、分区分桶（**不做数据多副本**）、自研 Processor 图调度、Aggregate 模型、Routine Load、服务端攒批 | HSAP 见第 4.8 节；存算分离基本形态见第 4.9 节。截至 2026-12-25，HSAP v1 核心路径、openraft 集群、多计算节点控制面与 Arrow Flight 数据面阶段 A 等已合入 `main`（详见第 4.4 节）。弹性伸缩不在本阶段，见阶段 3 |
+| 阶段 1（存算分离） | **已决策**：HSAP v1（Unique/主键表、单点等值与批量 IN 点查、按主键的 UPSERT/DELETE）；多节点必须配对象存储、计算节点无状态、可多计算节点。规划（建议）：openraft 元数据服务（元数据可多副本）、分区分桶（**不做数据多副本**）、自研 Processor 图调度、Aggregate 模型、Routine Load、服务端攒批 | HSAP 见第 4.8 节；存算分离基本形态见第 4.9 节。截至 2026-12-26（`c059368`），HSAP v1 核心路径、openraft 集群、多计算节点控制面、Arrow Flight 数据面阶段 A 与阶段 B（#294）、Routine Load（#288）等已合入 `main`，状态为「main 上已合入，尚未发布」（详见第 4.4 节）。弹性伸缩不在本阶段，见阶段 3 |
 | 阶段 2 | **已决策**：HSAP v2 行列混存（同一 Snapshot 下，行存服务点查、列存服务分析）。规划（建议）：Segment v1 与索引、自研 Cascades CBO + DPhyp、`COPY INTO` / Stage | HSAP v2 来自正式排期（第 4.8 节）；其余来自架构决策路线图（建议性） |
 | 阶段 3 | 弹性与默认对象存储：S3 等成为默认后端、缓存、Resource Group、计算组（Compute Group）与弹性伸缩、第二种线协议（阶段 3 计划）。无状态计算与多计算节点属于阶段 1 范围（R1-13），已合入多计算节点控制面（#247）、Arrow Flight 数据面阶段 A（#250）与阶段 B 接线（#294），状态为「main 上已合入，尚未发布」；`ferrolapd` 多节点启动装配与 `[cluster]` 配置尚未完成 | 弹性能力留在本阶段，不从阶段 3 前移（项目经理 2026-11-13 确认） |
 | 阶段 4 | 物化视图与湖仓增强：SPJG 改写、Dynamic Table、湖格式与 Unified Catalog、Arrow Flight SQL、Time Travel / Clone | 同上 |
@@ -258,9 +258,9 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | --- | --- | --- | --- | --- | --- |
 | `INSERT` | 必须兼容（M2，已实现） | ← | ← | ← | |
 | Stream Load（`PUT /api/{db}/{table}/_stream_load`，端口 8030） | 部分兼容（M6，已实现）：HTTP Basic；header `label`（幂等，保存约 3 天）、`format`（csv/json）、`column_separator`、`row_delimiter`/`line_delimiter`、`columns`（M6 为列名映射）、`skip_header`/`skip_lines`、`enclose`/`escape`、`strip_outer_array`、`read_json_by_line`、`max_filter_ratio`、`strict_mode`、`timeout`；`Expect: 100-continue`；响应字段沿用通行的 Stream Load 格式（含 `ErrorURL` #156）；请求体默认上限 10GB | 已在 `main` 合入：主键/唯一键行表写入（#222）、`Content-Encoding` 编码校验与导入指标（#242）、`columns` 表达式与 `where` 过滤（#254）。**2PC（#110）暂缓（W-1 待决定）**；**gzip/zstd 解压库待决定（W-3）** | ← | ← | 语义性不支持头（如 `merge_type`、`partial_columns` 等）返回失败，其余未知头忽略并记入 `Warnings`（见 `docs/reference/api/http.md`） |
-| `FILES()` 表函数 | 部分兼容（M6，已实现：本地白名单路径，parquet/csv） | 已在 `main` 合入：JSON/NDJSON（#233）、CSV `skip_header`/`enclose`/`escape`（#246） | ← | 建议支持对象存储路径（待确认） | |
+| `FILES()` 表函数 | 部分兼容（M6，已实现：本地白名单路径，parquet/csv） | 已在 `main` 合入：JSON/NDJSON（#233）、CSV `skip_header`/`enclose`/`escape`（#246）、`s3://` 对象读取与 Secret 凭据（S1-L6，#289），状态为「main 上已合入，尚未发布」 | ← | `s3://` 已支持（#289）；其他对象存储路径待确认 | |
 | 服务端攒批 | 不支持（以 `max_files_per_table` 文件数上限保护） | 暂缓至后续批次 | ← | ← | 取决于 MVP 待决策 P9；`phase1-batch9-slices.md` §9 |
-| Routine Load（Kafka） | 不支持 | 计划（`rdkafka =0.39.0` 已获批准 pin，特性尚未实现） | ← | ← | 见 [项目约定](../process/project-conventions.md) §6.1 |
+| Routine Load（Kafka） | 不支持 | main 上已合入，尚未发布（S1-L7，#288）：默认构建不含 Kafka 后端，`CREATE ROUTINE LOAD` 返回 1235 / 42000；启用 `ferrolap-load/kafka` 特性时链接 `rdkafka =0.39.0` 与内置 librdkafka（仅明文连接，Kafka 凭据尚未接入 Secret） | ← | ← | 见 [项目约定](../process/project-conventions.md) §6.1、R1-08 |
 | `COPY INTO` / Stage | 不支持 | — | 计划 | ← | 不写进快速开始 |
 | Broker Load | 不支持 | 待确认 | 待确认 | 待确认 | MVP §2.2 未给阶段 |
 | `LOAD DATA LOCAL INFILE` | 不支持 | 待确认 | ← | ← | 替代：Stream Load |
@@ -525,7 +525,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | opensrv-mysql（`ferrolap/opensrv` 固定提交 `bcff9200`，`default-features = false`） | R0-15、R0-19 | 已入库（#68、#118、#125）；该版本不识别 `COM_STMT_RESET`（已暂缓） |
 | redb `=4.6.0` | R0-11 | 已入库（#42、#93） |
 | openraft `=0.10.2` / tonic `=0.14.11` / prost `=0.14.6` / hyper `=1.13.1` / hyper-rustls `=0.27.11` / apache-avro `=0.23.0` | R1-01、R1-04、R0-31（M9） | 已批准并入库（`project-conventions.md` §6.1；#91、#199、#225、#249） |
-| `rdkafka =0.39.0`（可选 `kafka` 特性） | R1-08 | 已批准 pin 并写入工作区 `Cargo.toml`，`ferrolap-load` 的 `kafka` 特性尚为空（`project-conventions.md` §6.1） |
+| `rdkafka =0.39.0`（可选 `kafka` 特性） | R1-08 | 已批准 pin 并写入工作区 `Cargo.toml`；S1-L7（#288）已接入可选 `kafka` 特性，main 上已合入，尚未发布（`project-conventions.md` §6.1） |
 | `serde_json =1.0.154`、Stream Load gzip/zstd 解压库 | R0-23、Stream Load 压缩 | 尚未批准变更：`serde_json` 升级为 **W-4 待决定**，gzip/zstd 解压库为 **W-3 待决定**（`project-conventions.md` §4、§6.2） |
 | 固定机型的性能回归 runner 与对比机（#101、#121） | R0-22、R1-12 正式 SLO、第 5 节性能指标 | **暂缓 / W-2 待决定**；涉及付费机器，当前不启用 CI（`project-conventions.md` §7、§10） |
 | MinIO 容器（本地验收 / 每日 CI） | R0-04 | 本地 MinIO 验收已通过（#95、#97）；每日 CI 暂缓 |
