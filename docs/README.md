@@ -58,13 +58,13 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 ## 测试
 
 - [测试索引](test/README.md)：测试计划、基准测试方案、各里程碑验收记录与 M8 核对记录。
-- [阶段 0 测试策略与测试计划](test/test-plan.md)：doc_version 5.9。
+- [阶段 0 测试策略与测试计划](test/test-plan.md)：doc_version 5.10。
 - [Ferrolap 基准测试方案](test/benchmarks.md)：v4.3。
 - [M5 协议 v1 验收](test/m5-acceptance.md)
 
 ## 流程
 
-- [Ferrolap 产品需求文档（PRD）](prd/prd.md)：PRD doc_version 8.1。
+- [Ferrolap 产品需求文档（PRD）](prd/prd.md)：PRD doc_version 8.2。
 - [Ferrolap 文档目录与写作约定](contributing/doc-conventions.md)
 - [Ferrolap 开发者上手说明](contributing/developer-guide.md)：仓库结构、构建要求、测试与检查、提交与评审流程（另有[英文版](contributing/developer-guide.en.md)）。
 - [Ferrolap 项目约定](process/project-conventions.md)：与 Wei 约定的提交、评审、合入检查、依赖、支出与 CI、文档规则，以及暂缓与待决定事项。

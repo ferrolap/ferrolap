@@ -79,7 +79,7 @@ storage.files_allowed_dirs entries must be local directories
 
 语句里的路径按下面的顺序处理：
 
-1. 拒绝 URL，以及 SQL 路径文本中的通配符。
+1. 拒绝非 `s3://` 的 URL 协议，以及 SQL 路径文本中的通配符。
 2. 规范化路径，解析 `..` 和符号链接。
 3. 规范化后的文件必须落在某个已规范化的白名单目录里面，按目录边界比较。`/allowed-evil` 不算在 `/allowed` 里面。指向白名单外的符号链接会被拒绝。
 
@@ -87,7 +87,7 @@ storage.files_allowed_dirs entries must be local directories
 
 规范化之后，按这一个文件打开。文件名本身含有 `*`、`?` 或 `[` 时，只读该文件，不会把父目录里的其它文件列出来。安全文件名的符号链接若指向这样的文件，也只读该目标文件。
 
-**读取对象存储路径，以及外部凭证 / Secret，为规划中。**
+读取 `s3://` 对象存储路径与 S3 Secret 凭据（`CREATE SECRET` + `credential` 参数）状态为「main 上已合入，尚未发布」（#289）；`s3://` 路径不受本地 `storage.files_allowed_dirs` 白名单限制。
 
 把 `FILES()` 的结果写入表时，权限与其它 `INSERT` 相同。
 

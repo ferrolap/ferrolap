@@ -80,7 +80,7 @@ storage.files_allowed_dirs entries must be local directories
 
 A path in the statement is handled in this order:
 
-1. Reject URLs and glob metacharacters in the SQL path text.
+1. Reject URL schemes other than `s3://` and glob metacharacters in the SQL path text.
 2. Normalize the path, resolving `..` and symbolic links.
 3. The normalized file must fall inside one of the normalized allowlist directories, compared by directory boundary. `/allowed-evil` is not considered inside `/allowed`. A symbolic link that points outside the allowlist is rejected.
 
@@ -88,7 +88,7 @@ When the file does not exist, the message is `FILES() path not found`. When the 
 
 After normalization, that single file is opened. If the file name itself contains `*`, `?`, or `[`, only that file is read; other files in the parent directory are not listed. A symbolic link with a safe name that points to such a file likewise reads only that target file.
 
-**Reading object-storage paths, and external credentials / secrets, are planned.**
+Reading `s3://` object-storage paths with S3 Secret credentials (`CREATE SECRET` + `credential` argument) has the status "Merged to main, not yet released" (#289); `s3://` paths are not restricted by the local `storage.files_allowed_dirs` allowlist.
 
 When writing the result of `FILES()` into a table, permissions are the same as for other `INSERT` statements.
 
