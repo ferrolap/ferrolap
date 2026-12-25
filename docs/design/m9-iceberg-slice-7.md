@@ -19,6 +19,15 @@ last_updated: 2026-12-19
 > **范围**：在 M9-5B（#232）已合入的元数据表路由基础之上，补齐 `docs/design/m9-iceberg-slice-6.md` §4 暂缓的其余三张核心只读元数据表：`<table>$history`、`<table>$manifests` 与 `<table>$files`。
 > **硬约束**：零新增第三方 crate；不改根 `Cargo.toml`、`Cargo.lock`、`deny.toml` 与 `.github/`；不新增配置键；不涉 Iceberg v1、嵌套类型、外部表写入与 HTTPS/TLS。
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+>
+> 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
+>
+> | 切片 / 事项 | 当前状态 |
+> | --- | --- |
+> | M9-7A 只读元数据表 `$history`、`$manifests` 与 `$files` | 已完成：#240（`93502bd`） |
+> | `$partitions` 与元数据表 `DESC` / `SHOW COLUMNS`（本文列为暂缓） | 未合入：已排入第九切片 M9-9A，M9-9A 在途 |
+
 ---
 
 ## 1. 基线现状与缺口核对

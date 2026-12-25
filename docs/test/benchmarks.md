@@ -438,7 +438,7 @@ load → 关闭结果缓存 / query cache
 | M6 导入 | 可导入 TPC-H 派生 SF10（MVP 文档），行数 100% 一致 | ① 记录 Stream Load 导入速度与存储总量，建立基线；② 10 GB CSV 导入时 RSS 不随文件大小线性增长（MVP 文档），峰值 ≤ 4 GiB；SSB 转换脚本就绪 | mysql/http | — |
 | M7 兼容性补齐 | 无新增 | 相对 M6 基线，SF1 热几何平均回退 ≤ 5% | mysql | — |
 | M8 基准与发布 | TPC-H 派生 SF10、SSB SF10、ClickBench 43 条全部正确并产出基线（MVP 文档） | ① 相对性能门槛在 M4 复评时另定；② 性能回归任务连续 7 天稳定（MVP 文档），A/A 测试下 CV ≤ 5% | mysql | **SF100 探索性运行一次**：通过率 ≥ 20/22，数字仅记录 |
-| M9（可选）Iceberg 只读 | 若启用：SF1 Iceberg 表 22/22 | 仅记录 | mysql | 前提见 MVP 文档 §9 |
+| M9（可选）Iceberg 只读 | 若启用：SF1 Iceberg 表 22/22 | 仅记录 | mysql | 已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md` |
 
 ### 6.2 阶段 1~4（方向性，初始值，M4 复评）
 
@@ -464,6 +464,9 @@ load → 关闭结果缓存 / query cache
 | PRD（`docs/prd/prd.md`） | 产品需求 | HSAP 排期以草案 v5 / 存储设计 r3.15 为准。 |
 
 **仍待设计补全、但不影响本条已确认门槛本身的内容**：serving 缓存的具体层次（只行缓存、只块缓存，还是二者都有）与失效规则；暖机 API / 命中率指标是否在阶段 1 提供；Prepared Statement 在阶段 1 是否为点查必达（本门槛的测量路径按启用 Prepared Statement 计）；IN 批量按一次 `lookup(keys)` 计时（接口形状支持前者）。部署形态已确认，见 §6.3.2。
+
+状态更新（2026-12-26）：上述内容相关的实现已在 main 上合入：行存 serving 缓存，由 #220 合入；行存缓存指标接入 `/metrics`，由 #244 合入；HSAP v1 热缓存点查基准与回归套件，由 #253 合入。三者当前状态均为「main 上已合入，尚未发布」。设计文档本身仍待补全。
+状态更新（2026-12-26）：Prepared Statement 计时与 IN 批量计时：#253 的存储层回归 `crates/ferrolap-storage-row/tests/s1f5_point_lookup_hot_cache_slo.rs` 直接调用 `PointLookup::lookup`，对单点、IN 100 与 IN 1000 请求逐次计时，IN 批量按一次 `lookup(keys)` 计时已实现，「main 上已合入，尚未发布」。Prepared Statement 计时未实现：#253 的 SQL 端到端回归 `crates/ferrolap-session/tests/s1f5_hsap_point_lookup_e2e.rs` 经 `execute_sql` 执行文本 SQL，main 上没有经 Prepared Statement 测量点查延迟的基准，「规划中」。
 
 #### 6.3.2 适用条件（门槛必须同时满足）
 

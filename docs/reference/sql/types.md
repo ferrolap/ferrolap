@@ -7,14 +7,14 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # 类型参考
 
-> 本文面向阶段 0，软件尚未发布。适用于里程碑 M8，只描述当前代码中确实存在的行为。
+> 本文描述的能力状态为「main 上已合入，尚未发布」。只描述 main 上的代码中确实存在的行为。
 
-本文列出阶段 0 列类型的支持项与不支持项、取值范围与别名、排序键限制、写入时的转换行为，以及出错时经 MySQL 协议返回的错误码。错误码写成「错误码 / SQLSTATE」。
+本文列出 main 上列类型的支持项与不支持项、取值范围与别名、排序键限制、写入时的转换行为，以及出错时经 MySQL 协议返回的错误码。错误码写成「错误码 / SQLSTATE」。
 
 建表语法见 [DDL 参考](./ddl.md)。写入与类型转换见 [DML 参考](./dml.md)。排序键与明细模型见[建表与表模型](../../user-guide/tables.md)。
 
@@ -189,7 +189,7 @@ CREATE TABLE t (a MAP<INT, INT>);           -- 1064
 
 不允许时返回 1210 / HY000，消息形如 `column 'amount' of type DECIMAL(18,2) cannot be used in DUPLICATE KEY`。
 
-`PRIMARY KEY` 中 `DECIMAL` 即使 `p = 38` 也不允许；主键列还必须 `NOT NULL`。阶段 0 主键表不能写入或查询，见 [DDL 参考](./ddl.md)。
+`PRIMARY KEY` 中 `DECIMAL` 即使 `p = 38` 也不允许；主键列还必须 `NOT NULL`。主键 / 唯一键的行存表可以写入和查询，状态为「main 上已合入，尚未发布」（#198、#200），见 [DDL 参考](./ddl.md)第 3.3 节。
 
 ```sql
 -- 默认排序键含 amount，DECIMAL(18,2) 不允许 → 1210

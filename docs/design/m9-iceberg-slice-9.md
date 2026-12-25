@@ -6,14 +6,24 @@
 - **依赖审批状态**：**零新增第三方 crate**，不修改 `Cargo.toml`、`Cargo.lock`、`deny.toml` 与 `.github/`，不新增全局配置键。
 - **硬约束**：严格排除 Iceberg v1、嵌套类型（`list` / `map` / `struct`）与外部表写入；所有自动化测试在进程内或本地 mock 完成，零成本、零外部网络依赖。
 
+**实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+
+下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
+
+| 切片 / 事项 | 当前状态 |
+| --- | --- |
+| M9-9A REST `/v1/config` 前缀发现、规范字面量类型、`$partitions` 与元数据表 `DESC` | 在途，未合入：本地分支 `feat/m9-9a-rest-config`（`67a0857`）为暂停的未完成改动；`main` 上 `MetadataTableKind` 仍无 `Partitions` |
+| 前置 M9-8A | 已完成：#249（`c975e3c`） |
+| Iceberg v1、嵌套类型、外部表写入 | 严格排除（既有 M9 裁定） |
+
 ---
 
 ## 1. 背景与 M9 剩余项盘点
 
 截至 `dec8c7e`（计入在途的 M9-8A HTTPS/TLS 与 OAuth2），M9 已完成文件系统目录、S3 沙箱、REST 目录、时间旅行、v2 delete 读时合并、按 field id 的 schema 演化、流式 Parquet 投影与行组下推、目录浏览与命名空间列举、指标接入以及 5 张只读元数据表（`$snapshots` / `$refs` / `$history` / `$manifests` / `$files`）。在不纳入 Iceberg v1、嵌套类型与外部表写入的前提下，核实代码仍存在以下 4 项零成本可交付缺口：
 
-1. **REST 目录缺少 `/v1/config` 前缀发现与显式 `prefix` 支持**：`crates/ferrolap-query/src/iceberg/rest.rs:224` 以 `format!("{}{path}", self.base)` 拼接请求，调用处传入的路径是 `/namespaces`（`:124`）、`/namespaces/{ns}/tables`（`:154`）与 `/namespaces/{ns}/tables/{tbl}`；`/v1` 来自 `base_uri` 本身（构造时只去掉末尾 `/`，`:95`；现有测试的 `base_uri` 均以 `/v1` 结尾，如 `:357`、`:381`）。客户端未按 Iceberg REST 规范请求 `GET /v1/config` 获取服务端下发的 `overrides.prefix` / `defaults.prefix`，也未在客户端路径中拼入前缀。遇到要求带前缀路由的 REST 目录服务时会全部 404。
-2. **Iceberg v2 规范字符串形态的 `decimal(P,S)` 与 `fixed[L]` 解析缺失**：`crates/ferrolap-query/src/iceberg/meta.rs:647-676` 的 `iceberg_type_to_arrow` 仅支持 JSON 对象形态 `{"type":"decimal","precision":P,"scale":S}` 与字面量 `"fixed"`，而 Iceberg v2 规范 JSON schema 标准编码为字符串 `"decimal(10, 2)"` 与 `"fixed[16]"`。当前代码会将这两种合法基本类型误判为 `ErrorKind::Unsupported`。
+1. **REST 目录缺少 `/v1/config` 前缀发现与显式 `prefix` 支持**：`crates/ferrolap-query/src/iceberg/rest.rs:600` 以 `format!("{}{path}", self.base)` 拼接请求，调用处传入的路径是 `/namespaces`（`:464`）、`/namespaces/{ns}/tables`（`:494`）与 `/namespaces/{ns}/tables/{tbl}`；`/v1` 来自 `base_uri` 本身（构造时只去掉末尾 `/`，`:398`；现有测试的 `base_uri` 均以 `/v1` 结尾，如 `:822`、`:846`）。客户端未按 Iceberg REST 规范请求 `GET /v1/config` 获取服务端下发的 `overrides.prefix` / `defaults.prefix`，也未在客户端路径中拼入前缀。遇到要求带前缀路由的 REST 目录服务时会全部 404。
+2. **Iceberg v2 规范字符串形态的 `decimal(P,S)` 与 `fixed[L]` 解析缺失**：`crates/ferrolap-query/src/iceberg/meta.rs:639` 起的 `iceberg_type_to_arrow` 仅支持 JSON 对象形态 `{"type":"decimal","precision":P,"scale":S}` 与字面量 `"fixed"`，而 Iceberg v2 规范 JSON schema 标准编码为字符串 `"decimal(10, 2)"` 与 `"fixed[16]"`。当前代码会将这两种合法基本类型误判为 `ErrorKind::Unsupported`。
 3. **虚拟元数据表不支持 `DESC` / `SHOW COLUMNS`**：`docs/design/m9-iceberg-slice-7.md:50` 暂缓了元数据表的列描述，目前 `DESC cat.ns.`tbl$snapshots`` 无法返回元数据表自身列定义。
 4. **缺少 `$partitions` 只读元数据表**：`crates/ferrolap-query/src/iceberg/metadata_tables.rs:26` 已覆盖 `$snapshots` / `$refs` / `$history` / `$manifests` / `$files`，但按分区汇总活跃数据文件行数、文件数与字节数的 `$partitions` 尚未实现（`m9-iceberg-slice-7.md:49`）。
 
@@ -79,7 +89,7 @@
 ### 2.3 不触碰项（非目标）
 
 - 不实现 Iceberg v1 格式支持、嵌套类型（`list` / `map` / `struct`）与外部表写入。
-- 不实现 REST 多级命名空间（保持 `browse.rs:382` 的 `ErrorKind::Unsupported` 规则）。
+- 不实现 REST 多级命名空间（保持 `browse.rs:389` 的 `ErrorKind::Unsupported` 规则）。
 - 不实现 `$entries`、`$all_data_files`、`$all_manifests` 元数据表。
 - 不新增全局配置键，不修改 `Cargo.toml` / `Cargo.lock` / `deny.toml` / `.github/`。
 

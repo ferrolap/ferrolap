@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 mod auth;
+mod cluster;
 mod compact;
 mod error_log;
 mod health;
@@ -375,6 +376,7 @@ pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(health::health))
         .route(METRICS_PATH, get(metrics))
+        .route(cluster::CLUSTER_STATUS_PATH, get(cluster::cluster_status))
         .route(
             "/api/{db}/{table}/_stream_load",
             axum::routing::put(stream::stream_load),
@@ -632,3 +634,5 @@ mod tests {
 mod s1l1_mem_tests;
 #[cfg(test)]
 mod s1l3_files_csv_tests;
+#[cfg(test)]
+mod s1l5_expr_where_tests;

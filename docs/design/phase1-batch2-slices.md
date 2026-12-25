@@ -22,6 +22,18 @@ last_updated: 2026-12-17
 > - 不改动 `.github/`、`Cargo.toml`、`Cargo.lock`、`deny.toml`。
 > - 未来如需新增依赖 pin，仅在文末待审批表单独列出，不写死为已批准。
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+>
+> 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
+>
+> | 切片 / 事项 | 当前状态 |
+> | --- | --- |
+> | S1-D1 / S1-D2 行存 Compaction 与 GC | 已完成：#204（`e785c15`） |
+> | S1-E1 / S1-E2 一致性哈希 `ScanAssigner` 与进程内分布式规划调度 | 已完成：#205（`753c37b`） |
+> | S1-E3 跨进程多计算节点与控制面 `FragmentDispatcher` | 已完成：#247（`09d28a8`） |
+> | S1-E4 跨节点 Arrow Flight 数据面 Exchange | 部分完成：阶段 A 已合入 #250（`3e3cdaa`）；阶段 B（接线到 `grpc_dispatcher.rs` 与 `ferrolap-server/src/cluster.rs`）尚未开始，`main` 上 `cluster.rs` 仍写入 `flight: String::new()` |
+> | S1-C2（本批前置） | 已完成：#225（`f11b417`） |
+
 ---
 
 ## 1. 基线现状与并行总览
