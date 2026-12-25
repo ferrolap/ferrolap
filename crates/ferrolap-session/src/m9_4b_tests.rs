@@ -895,10 +895,8 @@ async fn m9_4b_rest_credential_only_is_rejected_without_anonymous_request() {
         "SELECT * FROM persisted.ns.t",
     ] {
         let (kind, msg) = err_of(&session, sql).await;
-        assert!(
-            matches!(kind, ErrorKind::AccessDenied | ErrorKind::Internal),
-            "{sql}: {kind:?} {msg}"
-        );
+        // mock 对 /v1/oauth/tokens 返回 200 与 `{}`（无 access_token），按设计 §2.3 映射为 AccessDenied。
+        assert_eq!(kind, ErrorKind::AccessDenied, "{sql}: {msg}");
         assert!(!msg.contains("secret"), "{sql}: {msg}");
     }
     // information_schema：该目录行缺席并警告。
@@ -1319,12 +1317,12 @@ async fn m9_5c_rest_namespaces_multi_level_unreachable_and_credential_only() {
         .execute_sql("DROP EXTERNAL CATALOG icedown")
         .await
         .unwrap();
+    // 此前 icer 的匿名 /namespaces 请求属于正常列举；此后只允许 credential 目录的令牌请求。
+    let before = log.requests.lock().unwrap().len();
     for sql in ["SHOW DATABASES FROM persisted", "SHOW SCHEMAS IN persisted"] {
         let (kind, msg) = err_of(&session, sql).await;
-        assert!(
-            matches!(kind, ErrorKind::AccessDenied | ErrorKind::Internal),
-            "{sql}: {kind:?} {msg}"
-        );
+        // mock 对 /v1/oauth/tokens 返回 200 与 `{}`（无 access_token），按设计 §2.3 映射为 AccessDenied。
+        assert_eq!(kind, ErrorKind::AccessDenied, "{sql}: {msg}");
         assert!(
             !msg.contains("cred-secret") && !msg.contains("cred-id"),
             "{msg}"
@@ -1339,12 +1337,12 @@ async fn m9_5c_rest_namespaces_multi_level_unreachable_and_credential_only() {
     let w = warnings(&session).await;
     assert!(w.iter().any(|m| m.contains("persisted")), "{w:?}");
     assert!(w.iter().all(|m| !m.contains("cred-secret")), "{w:?}");
+    let requests = log.requests.lock().unwrap().clone();
+    let after = &requests[before..];
+    assert!(!after.is_empty(), "expected OAuth2 token requests");
     assert!(
-        log.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|r| r.0.contains("/oauth/tokens") || r.0.contains("/namespaces"))
+        after.iter().all(|r| r.0.contains("/oauth/tokens")),
+        "expected only oauth token requests after credential-only access, got {after:?}"
     );
     let _ = fs::remove_dir_all(&tmp);
 }
