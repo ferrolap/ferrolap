@@ -9,7 +9,7 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 - [用户指南索引](user-guide/README.md)：快速开始、连接、建表、导入、HTTP 入口与 Compaction，含英文配对页。
 - [快速开始](user-guide/quick-start.md)（英文：[Quick Start](user-guide/quick-start.en.md)）
 
-阶段 0 说明。除连接页外，下列五篇为 M6 中文初稿：写明当前 `main` 已有行为与计划中尚未落地的能力，不要把未实现的接口当作已可用。
+阶段 0 用户指南：各篇写明当前 `main` 已有行为，并单独注明计划中尚未落地的能力，不要把未实现的接口当作已可用。
 
 - [连接 Ferrolap](user-guide/connect.md)
 - [导入数据](user-guide/data-loading.md)
