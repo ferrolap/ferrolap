@@ -16,8 +16,8 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use ferrolap_common::LoadJob;
 use ferrolap_common::LoadStatus as MetricStatus;
+use ferrolap_common::{LoadJob, LoadPhase};
 use ferrolap_load::{
     LoadHeaderInput, LoadResponse, LoadStatus, TimeoutLimits, run_stream_load,
     stream_load_job_from_headers,
@@ -58,6 +58,15 @@ pub(crate) async fn stream_load(
     let user = authenticate_basic(&engine, &headers)
         .await
         .map_err(|error| (StatusCode::UNAUTHORIZED, error.message().to_owned()))?;
+    // Compressed bodies are not decoded. Reject them before the label, the
+    // transaction, or a concurrency slot is touched, instead of silently
+    // handing compressed bytes to the CSV / JSON decoder.
+    if let Some(value) = unsupported_content_encoding(&headers) {
+        let response =
+            LoadResponse::not_started("", format!("Content-Encoding '{value}' is not supported"));
+        record(&state.ops(), &response);
+        return Ok(json_response(response));
+    }
     let table = match engine.load_target(&database, &table_name).await {
         Ok(table) => table,
         Err(error) => {
@@ -177,6 +186,7 @@ pub(crate) async fn stream_load(
         )
         .await;
         record(&ops, &response);
+        record_load_metrics(&ops, &response);
         response
     });
     let response = match task.await {
@@ -193,6 +203,53 @@ fn record(ops: &ferrolap_common::OpsMetrics, response: &LoadResponse) {
         LoadStatus::LabelAlreadyExists => MetricStatus::LabelExists,
     };
     ops.record_load_request(LoadJob::StreamLoad, status);
+}
+
+/// Report Stream Load phase timings and volume to the existing `OpsMetrics`
+/// series (`ferrolap_load_duration_seconds` and `ferrolap_load_*_total`, both
+/// labelled `job_kind`). Only attempts that began a transaction report phase
+/// timings; rows and bytes are counted only for `Success`.
+fn record_load_metrics(ops: &ferrolap_common::OpsMetrics, response: &LoadResponse) {
+    let phases = response.phases;
+    if !phases.transaction_started {
+        return;
+    }
+    ops.record_load_phase(LoadJob::StreamLoad, LoadPhase::Read, phases.read);
+    ops.record_load_phase(LoadJob::StreamLoad, LoadPhase::Write, phases.write);
+    ops.record_load_phase(LoadJob::StreamLoad, LoadPhase::Commit, phases.commit);
+    if response.status == LoadStatus::Success {
+        ops.add_load_volume(
+            LoadJob::StreamLoad,
+            response.number_loaded_rows,
+            response.number_filtered_rows,
+            0,
+            response.load_bytes,
+        );
+    }
+}
+
+/// Return the offending `Content-Encoding` value when the request asks for
+/// anything other than `identity`.
+///
+/// A missing header, an empty value, and values whose comma-separated codings
+/// are all `identity` (ASCII case-insensitive, surrounding whitespace ignored)
+/// are accepted. A value that is not visible ASCII text is rejected.
+fn unsupported_content_encoding(headers: &HeaderMap) -> Option<String> {
+    let mut rejected = None;
+    for value in headers.get_all(header::CONTENT_ENCODING) {
+        let Ok(text) = value.to_str() else {
+            rejected.get_or_insert_with(|| String::from_utf8_lossy(value.as_bytes()).into_owned());
+            continue;
+        };
+        for coding in text.split(',') {
+            let coding = coding.trim();
+            if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            rejected.get_or_insert_with(|| text.trim().to_owned());
+        }
+    }
+    rejected
 }
 
 fn json_response(response: LoadResponse) -> Response {
@@ -270,9 +327,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use axum::http::{HeaderMap, header};
     use ferrolap_catalog::{AbortReason, BeginTxn, TxnKind, TxnState};
     use ferrolap_load::BeforeCommitHook;
     use ferrolap_session::Engine;
+
+    use super::unsupported_content_encoding;
 
     #[tokio::test]
     async fn http_stream_load_uses_load_response() {
@@ -739,5 +799,243 @@ mod tests {
                 "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {token}\r\n{rest}"
             ),
         )
+    }
+
+    async fn serve_table() -> (Arc<Engine>, crate::ServingHttp) {
+        let engine = Arc::new(Engine::open());
+        let session = engine.open_embedded_session();
+        session.execute_sql("CREATE DATABASE d").await.unwrap();
+        session.execute_sql("USE d").await.unwrap();
+        session
+            .execute_sql("CREATE TABLE t (id BIGINT, name VARCHAR(16))")
+            .await
+            .unwrap();
+        let state =
+            crate::AppState::assemble(false, engine.ops_metrics(), crate::HttpLimits::default());
+        state.readiness.set_metastore_open();
+        state.attach_engine(&engine);
+        let http =
+            crate::ServingHttp::serve(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), state)
+                .unwrap();
+        drop(session);
+        (engine, http)
+    }
+
+    fn metrics_text(addr: std::net::SocketAddr) -> String {
+        let response = exchange(
+            addr,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        response
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_owned())
+            .unwrap_or(response)
+    }
+
+    fn sample(text: &str, prefix: &str) -> u64 {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix}\n{text}"));
+        line[prefix.len()..].trim().parse().unwrap()
+    }
+
+    #[test]
+    fn content_encoding_accepts_only_identity() {
+        let check = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(
+                    header::CONTENT_ENCODING,
+                    axum::http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+                );
+            }
+            unsupported_content_encoding(&headers)
+        };
+        assert_eq!(check(&[]), None);
+        assert_eq!(check(&[""]), None);
+        assert_eq!(check(&["identity"]), None);
+        assert_eq!(check(&["IDENTITY"]), None);
+        assert_eq!(check(&[" identity , identity"]), None);
+        assert_eq!(check(&["gzip"]), Some("gzip".to_owned()));
+        assert_eq!(check(&["br"]), Some("br".to_owned()));
+        assert_eq!(
+            check(&["gzip, identity"]),
+            Some("gzip, identity".to_owned())
+        );
+        assert_eq!(check(&["identity", "zstd"]), Some("zstd".to_owned()));
+        assert_eq!(check(&["deflate"]), Some("deflate".to_owned()));
+        assert!(check(&["\u{e9}"]).is_some());
+    }
+
+    #[tokio::test]
+    async fn unsupported_content_encoding_fails_without_reserving_the_label() {
+        let (engine, http) = serve_table().await;
+        let addr = http.local_addr();
+        let table = engine.load_target("d", "t").await.unwrap();
+        for (index, encoding) in ["gzip", "br", "gzip, identity"].iter().enumerate() {
+            let label = format!("enc-{index}");
+            let response = authed(
+                addr,
+                "1\talice\n",
+                &format!("label: {label}\r\nContent-Encoding: {encoding}\r\n"),
+            );
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let json = json_body(&response);
+            assert_eq!(json["Status"], "Fail", "{response}");
+            assert_eq!(
+                json["Message"],
+                format!("Content-Encoding '{encoding}' is not supported"),
+                "{response}"
+            );
+            assert!(
+                engine
+                    .txn_manager()
+                    .by_label(table.db_id, &label)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "label {label} was reserved"
+            );
+            // The same label succeeds once the body is sent as identity.
+            let retry = authed(
+                addr,
+                "1\talice\n",
+                &format!("label: {label}\r\nContent-Encoding: identity\r\n"),
+            );
+            assert_eq!(json_body(&retry)["Status"], "Success", "{retry}");
+        }
+        let session = engine.open_embedded_session();
+        session.execute_sql("USE d").await.unwrap();
+        use futures::StreamExt;
+        let rows = session.execute_sql("SELECT COUNT(*) FROM t").await.unwrap();
+        let ferrolap_protocol::QueryOutput::Rows { mut stream, .. } = rows else {
+            panic!("expected rows");
+        };
+        let batch = stream.next().await.unwrap().unwrap();
+        assert!(format!("{batch:?}").contains('3'), "{batch:?}");
+
+        for encoding in ["", "IDENTITY"] {
+            let response = authed(
+                addr,
+                "2\tbob\n",
+                &format!("Content-Encoding: {encoding}\r\n"),
+            );
+            assert_eq!(json_body(&response)["Status"], "Success", "{response}");
+        }
+        let plain = authed(addr, "3\tcid\n", "");
+        assert_eq!(json_body(&plain)["Status"], "Success", "{plain}");
+    }
+
+    #[tokio::test]
+    async fn enclose_equal_to_column_separator_fails_without_reserving_the_label() {
+        let (engine, http) = serve_table().await;
+        let addr = http.local_addr();
+        let table = engine.load_target("d", "t").await.unwrap();
+        for (label, extra) in [
+            ("enc-comma", "enclose: ,\r\ncolumn_separator: ,\r\n"),
+            ("enc-tab", "enclose: \\t\r\n"),
+        ] {
+            let response = authed(addr, "1,alice\n", &format!("label: {label}\r\n{extra}"));
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let json = json_body(&response);
+            assert_eq!(json["Status"], "Fail", "{response}");
+            assert!(
+                json["Message"].as_str().unwrap().contains("enclose"),
+                "{response}"
+            );
+            assert!(
+                engine
+                    .txn_manager()
+                    .by_label(table.db_id, label)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "label {label} was reserved"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_stream_load_reports_existing_load_metrics() {
+        let (_engine, http) = serve_table().await;
+        let addr = http.local_addr();
+        let before = metrics_text(addr);
+        let rows_key = "ferrolap_load_rows_total{job_kind=\"stream_load\"} ";
+        let filtered_key = "ferrolap_load_filtered_rows_total{job_kind=\"stream_load\"} ";
+        let bytes_key = "ferrolap_load_bytes_total{job_kind=\"stream_load\"} ";
+        let body = "1\talice\n2\t3\textra\n4\tdave\n";
+        let response = authed(addr, body, "label: metrics\r\nmax_filter_ratio: 0.5\r\n");
+        let json = json_body(&response);
+        assert_eq!(json["Status"], "Success", "{response}");
+        assert_eq!(json["NumberLoadedRows"], 2, "{response}");
+        assert_eq!(json["NumberFilteredRows"], 1, "{response}");
+        assert_eq!(json["LoadBytes"], body.len(), "{response}");
+        for key in json.as_object().unwrap().keys() {
+            assert!(!key.to_ascii_lowercase().contains("duration"), "{response}");
+        }
+        let after = metrics_text(addr);
+        for phase in ["read", "write", "commit"] {
+            let key = format!(
+                "ferrolap_load_duration_seconds_count{{job_kind=\"stream_load\",phase=\"{phase}\"}} "
+            );
+            assert!(sample(&after, &key) >= 1, "{phase}\n{after}");
+        }
+        assert_eq!(
+            sample(&after, rows_key) - sample(&before, rows_key),
+            json["NumberLoadedRows"].as_u64().unwrap()
+        );
+        assert_eq!(
+            sample(&after, filtered_key) - sample(&before, filtered_key),
+            json["NumberFilteredRows"].as_u64().unwrap()
+        );
+        assert_eq!(
+            sample(&after, bytes_key) - sample(&before, bytes_key),
+            json["LoadBytes"].as_u64().unwrap()
+        );
+
+        // A repeated label and a rejected encoding do not add volume.
+        let repeated = authed(addr, body, "label: metrics\r\nmax_filter_ratio: 0.5\r\n");
+        assert_eq!(
+            json_body(&repeated)["Status"],
+            "Label Already Exists",
+            "{repeated}"
+        );
+        let encoded = authed(
+            addr,
+            body,
+            "label: metrics-gz\r\nContent-Encoding: gzip\r\n",
+        );
+        assert_eq!(json_body(&encoded)["Status"], "Fail", "{encoded}");
+        let later = metrics_text(addr);
+        assert_eq!(sample(&later, rows_key), sample(&after, rows_key));
+        assert_eq!(sample(&later, filtered_key), sample(&after, filtered_key));
+        assert_eq!(sample(&later, bytes_key), sample(&after, bytes_key));
+
+        assert!(
+            !later.contains("ferrolap_load_rows_loaded_total"),
+            "{later}"
+        );
+        assert!(
+            !later.contains("ferrolap_load_rows_filtered_total"),
+            "{later}"
+        );
+        assert!(!later.contains("job=\""), "{later}");
+        for name in [
+            "ferrolap_load_rows_total",
+            "ferrolap_load_filtered_rows_total",
+            "ferrolap_load_bytes_total",
+            "ferrolap_load_duration_seconds",
+        ] {
+            let declared = format!("# TYPE {name} ");
+            assert_eq!(
+                later
+                    .lines()
+                    .filter(|line| line.starts_with(&declared))
+                    .count(),
+                1,
+                "{name}\n{later}"
+            );
+        }
     }
 }

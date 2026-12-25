@@ -331,7 +331,8 @@ async fn information_schema_use_and_unqualified_select() {
             "schemata".to_owned(),
             "statistics".to_owned(),
             "table_constraints".to_owned(),
-            "tables".to_owned()
+            "tables".to_owned(),
+            "views".to_owned()
         ]
     );
     let schemas = column_strings(
@@ -348,7 +349,7 @@ async fn information_schema_unknown_table_and_wrong_case_name() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
     let err = session
-        .execute_sql("SELECT * FROM information_schema.views")
+        .execute_sql("SELECT * FROM information_schema.routines")
         .await
         .err()
         .unwrap();
@@ -370,7 +371,8 @@ async fn information_schema_unknown_table_and_wrong_case_name() {
             "schemata".to_owned(),
             "statistics".to_owned(),
             "table_constraints".to_owned(),
-            "tables".to_owned()
+            "tables".to_owned(),
+            "views".to_owned()
         ]
     );
 
@@ -386,7 +388,8 @@ async fn information_schema_unknown_table_and_wrong_case_name() {
             "schemata".to_owned(),
             "statistics".to_owned(),
             "table_constraints".to_owned(),
-            "tables".to_owned()
+            "tables".to_owned(),
+            "views".to_owned()
         ]
     );
     let schemas = column_strings(
@@ -607,10 +610,10 @@ async fn show_columns_unknown_information_schema_view_is_table_not_found() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
     for sql in [
-        "SHOW COLUMNS FROM information_schema.views",
-        "SHOW FULL COLUMNS FROM information_schema.views",
-        "DESC information_schema.views",
-        "DESCRIBE information_schema.views",
+        "SHOW COLUMNS FROM information_schema.routines",
+        "SHOW FULL COLUMNS FROM information_schema.routines",
+        "DESC information_schema.routines",
+        "DESCRIBE information_schema.routines",
     ] {
         assert_eq!(
             session.execute_sql(sql).await.err().unwrap().kind(),
@@ -635,7 +638,7 @@ async fn show_columns_unknown_information_schema_view_is_table_not_found() {
     }
 
     session.execute_sql("USE information_schema").await.unwrap();
-    for sql in ["SHOW COLUMNS FROM views", "DESC views"] {
+    for sql in ["SHOW COLUMNS FROM routines", "DESC routines"] {
         assert_eq!(
             session.execute_sql(sql).await.err().unwrap().kind(),
             &ErrorKind::TableNotFound,
@@ -786,7 +789,8 @@ async fn information_schema_accepts_uppercase_qualified_names() {
             "schemata".to_owned(),
             "statistics".to_owned(),
             "table_constraints".to_owned(),
-            "tables".to_owned()
+            "tables".to_owned(),
+            "views".to_owned()
         ]
     );
     let schemas = column_strings(
@@ -906,7 +910,8 @@ async fn connection_initial_db_accepts_information_schema_case_variants() {
                 "schemata".to_owned(),
                 "statistics".to_owned(),
                 "table_constraints".to_owned(),
-                "tables".to_owned()
+                "tables".to_owned(),
+                "views".to_owned()
             ],
             "{name}"
         );
@@ -955,7 +960,8 @@ async fn prepared_select_accepts_information_schema_case_variants() {
             Some("schemata".to_owned()),
             Some("statistics".to_owned()),
             Some("table_constraints".to_owned()),
-            Some("tables".to_owned())
+            Some("tables".to_owned()),
+            Some("views".to_owned())
         ]
     );
     engine.close_session(session).await;
@@ -984,4 +990,305 @@ async fn backend_column_strings(output: QueryOutput, column: usize) -> Vec<Optio
         .iter()
         .map(|value| value.map(str::to_owned))
         .collect()
+}
+
+// ---- S1-P1：information_schema.views ----
+
+async fn all_rows(
+    session: &EmbeddedSession<'_>,
+    sql: &str,
+) -> (SchemaRef, Vec<Vec<Option<String>>>) {
+    let output = session.execute_sql(sql).await.unwrap();
+    let schema = match &output {
+        QueryOutput::Rows { schema, .. } => schema.clone(),
+        _other => panic!("expected rows for {sql}, got non-rows output"),
+    };
+    let result = batch(output).await;
+    let rows = (0..result.num_rows())
+        .map(|row| {
+            (0..result.num_columns())
+                .map(|column| text_at(&result, column, row).map(str::to_owned))
+                .collect()
+        })
+        .collect();
+    (schema, rows)
+}
+
+const VIEWS_COLUMN_NAMES: [&str; 10] = [
+    "TABLE_CATALOG",
+    "TABLE_SCHEMA",
+    "TABLE_NAME",
+    "VIEW_DEFINITION",
+    "CHECK_OPTION",
+    "IS_UPDATABLE",
+    "DEFINER",
+    "SECURITY_TYPE",
+    "CHARACTER_SET_CLIENT",
+    "COLLATION_CONNECTION",
+];
+
+fn views_row(schema: &str, name: &str, definition: &str) -> Vec<Option<String>> {
+    [
+        "def",
+        schema,
+        name,
+        definition,
+        "NONE",
+        "NO",
+        "",
+        "DEFINER",
+        "utf8mb4",
+        "utf8mb4_general_ci",
+    ]
+    .iter()
+    .map(|value| Some((*value).to_owned()))
+    .collect()
+}
+
+#[tokio::test]
+async fn s1p1_information_schema_views_empty_has_ten_column_schema() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE App").await.unwrap();
+    session.execute_sql("USE App").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE t (id INT)")
+        .await
+        .unwrap();
+    for sql in [
+        "SELECT * FROM information_schema.views",
+        "SELECT * FROM INFORMATION_SCHEMA.VIEWS",
+        "SELECT * FROM Information_Schema.Views",
+    ] {
+        let (schema, rows) = all_rows(&session, sql).await;
+        let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, VIEWS_COLUMN_NAMES, "{sql}");
+        for field in schema.fields() {
+            assert_eq!(
+                field.data_type(),
+                &arrow::datatypes::DataType::Utf8,
+                "{sql} {}",
+                field.name()
+            );
+            assert!(!field.is_nullable(), "{sql} {}", field.name());
+        }
+        assert!(rows.is_empty(), "{sql}: {rows:?}");
+    }
+}
+
+#[tokio::test]
+async fn s1p1_user_views_listed_in_views_and_tables_until_dropped() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    session.execute_sql("CREATE DATABASE App").await.unwrap();
+    session.execute_sql("CREATE DATABASE Other").await.unwrap();
+    session.execute_sql("USE App").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE t (id INT, v INT)")
+        .await
+        .unwrap();
+    session
+        .execute_sql("CREATE VIEW v1 AS SELECT id FROM t WHERE v > 1")
+        .await
+        .unwrap();
+    session.execute_sql("USE Other").await.unwrap();
+    session
+        .execute_sql("CREATE TABLE u (id INT)")
+        .await
+        .unwrap();
+    session
+        .execute_sql("CREATE VIEW Beta AS SELECT id FROM u")
+        .await
+        .unwrap();
+    session
+        .execute_sql("CREATE VIEW alpha AS SELECT id FROM u")
+        .await
+        .unwrap();
+
+    let app = engine
+        .catalog
+        .database_by_name("App")
+        .await
+        .unwrap()
+        .unwrap();
+    let other = engine
+        .catalog
+        .database_by_name("Other")
+        .await
+        .unwrap()
+        .unwrap();
+    let v1 = engine
+        .catalog
+        .list_views(app.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|view| view.name == "v1")
+        .unwrap();
+    let other_views = engine.catalog.list_views(other.id).await.unwrap();
+    let names: Vec<&str> = other_views.iter().map(|view| view.name.as_str()).collect();
+    assert_eq!(names, ["alpha", "Beta"]);
+    let def = |name: &str| {
+        other_views
+            .iter()
+            .find(|view| view.name == name)
+            .unwrap()
+            .query
+            .clone()
+    };
+
+    let (_, rows) = all_rows(&session, "SELECT * FROM information_schema.views").await;
+    assert_eq!(
+        rows,
+        vec![
+            views_row("App", "v1", &v1.query),
+            views_row("Other", "Beta", &def("Beta")),
+            views_row("Other", "alpha", &def("alpha")),
+        ]
+    );
+    assert!(v1.query.contains("WHERE"), "{}", v1.query);
+
+    let (_, projected) = all_rows(
+        &session,
+        "SELECT table_schema, table_name, view_definition, is_updatable FROM information_schema.views WHERE table_name = 'v1'",
+    )
+    .await;
+    assert_eq!(
+        projected,
+        vec![vec![
+            Some("App".to_owned()),
+            Some("v1".to_owned()),
+            Some(v1.query.clone()),
+            Some("NO".to_owned()),
+        ]]
+    );
+
+    let (_, listed) = all_rows(
+        &session,
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_NAME IN ('v1', 'alpha', 'Beta') ORDER BY TABLE_SCHEMA, TABLE_NAME",
+    )
+    .await;
+    assert_eq!(
+        listed,
+        vec![
+            vec![text("App"), text("v1"), text("VIEW")],
+            vec![text("Other"), text("Beta"), text("VIEW")],
+            vec![text("Other"), text("alpha"), text("VIEW")],
+        ]
+    );
+    let (_, base) = all_rows(
+        &session,
+        "SELECT TABLE_TYPE FROM information_schema.tables WHERE TABLE_SCHEMA = 'App' AND TABLE_NAME = 't'",
+    )
+    .await;
+    assert_eq!(base, vec![vec![text("BASE TABLE")]]);
+
+    // 用户库 SHOW [FULL] TABLES 仍只列基表。
+    for db in ["App", "Other"] {
+        let shown = column_strings(
+            &session,
+            &format!("SHOW TABLES FROM {db}"),
+            &format!("Tables_in_{db}"),
+        )
+        .await;
+        let expected = if db == "App" { "t" } else { "u" };
+        assert_eq!(shown, vec![expected.to_owned()], "{db}");
+        let (_, full) = all_rows(&session, &format!("SHOW FULL TABLES FROM {db}")).await;
+        assert_eq!(full, vec![vec![text(expected), text("BASE TABLE")]], "{db}");
+    }
+
+    session.execute_sql("USE App").await.unwrap();
+    session.execute_sql("DROP VIEW v1").await.unwrap();
+    let gone = column_strings(
+        &session,
+        "SELECT TABLE_NAME FROM information_schema.views",
+        "TABLE_NAME",
+    )
+    .await;
+    assert_eq!(gone, vec!["Beta".to_owned(), "alpha".to_owned()]);
+    let gone_tables = column_strings(
+        &session,
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'App'",
+        "TABLE_NAME",
+    )
+    .await;
+    assert_eq!(gone_tables, vec!["t".to_owned()]);
+
+    session
+        .execute_sql("DROP DATABASE Other FORCE")
+        .await
+        .unwrap();
+    let remaining = column_strings(
+        &session,
+        "SELECT TABLE_NAME FROM information_schema.views",
+        "TABLE_NAME",
+    )
+    .await;
+    assert!(remaining.is_empty(), "{remaining:?}");
+    assert!(
+        engine
+            .catalog
+            .list_views(other.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let other_tables = column_strings(
+        &session,
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'Other'",
+        "TABLE_NAME",
+    )
+    .await;
+    assert!(other_tables.is_empty(), "{other_tables:?}");
+}
+
+#[tokio::test]
+async fn s1p1_views_columns_match_desc_and_show_columns() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let shown = column_strings(
+        &session,
+        "SHOW TABLES FROM information_schema",
+        "Tables_in_information_schema",
+    )
+    .await;
+    assert!(shown.contains(&"views".to_owned()), "{shown:?}");
+    let (_, full) = all_rows(&session, "SHOW FULL TABLES FROM information_schema").await;
+    assert!(
+        full.contains(&vec![text("views"), text("VIEW")]),
+        "{full:?}"
+    );
+    let listed = column_strings(
+        &session,
+        "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_TYPE = 'VIEW' ORDER BY TABLE_NAME",
+        "TABLE_NAME",
+    )
+    .await;
+    assert_eq!(listed, shown);
+
+    let expected = virtual_column_descriptions(&session, "views").await;
+    let names: Vec<&str> = expected.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert_eq!(names, VIEWS_COLUMN_NAMES);
+    for sql in [
+        "DESC information_schema.views",
+        "SHOW FULL COLUMNS FROM information_schema.views",
+        "SHOW COLUMNS FROM information_schema.VIEWS",
+    ] {
+        let (_, rows) = described_rows(&session, sql).await;
+        assert_eq!(rows.len(), expected.len(), "{sql}");
+        // SHOW FULL COLUMNS 在 Type 之后多一列 Collation。
+        let null_index = if sql.starts_with("SHOW FULL") { 3 } else { 2 };
+        for (row, (name, column_type, nullable)) in rows.iter().zip(&expected) {
+            assert_eq!(row[0].as_deref(), Some(name.as_str()), "{sql}");
+            assert_eq!(row[1].as_deref(), Some(column_type.as_str()), "{sql}");
+            assert_eq!(row[null_index].as_deref(), Some(nullable.as_str()), "{sql}");
+        }
+    }
+    let from_columns = column_strings(
+        &session,
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'information_schema' AND table_name = 'views' ORDER BY ordinal_position",
+        "column_name",
+    )
+    .await;
+    assert_eq!(from_columns, VIEWS_COLUMN_NAMES.map(str::to_owned).to_vec());
 }
