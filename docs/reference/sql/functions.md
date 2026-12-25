@@ -1,4 +1,16 @@
-# M2 MySQL 兼容函数
+---
+title: MySQL 兼容函数
+lang: zh
+status: draft
+owner: 技术文档工程师
+module: query
+doc_version: "1"
+product_version: unreleased
+milestone: M8
+last_updated: 2026-12-25
+---
+
+# MySQL 兼容函数
 
 本页按测试计划 §2.10.4 维护首批函数清单（MVP §7.1 与查询引擎设计均指向本页，取代早先写的 `docs/compat/functions.md`）。清单之外的 MySQL 函数没有兼容性承诺。查询使用未知函数时，错误会包含函数名。
 
