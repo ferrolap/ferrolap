@@ -236,17 +236,17 @@
 | 构建模式 | feature 配置 | 所需本机工具 | 说明 |
 | --- | --- | --- | --- |
 | **默认构建（推荐默认）** | 不开启 `kafka` feature | 无额外工具（纯 Rust） | `rdkafka` 不参与编译，默认构建与测试零 C 依赖 |
-| **Bundled 静态构建（推荐开启 `kafka` 时使用）** | `--features ferrolap-load/kafka`（`default-features = false, features = ["tokio"]`） | `gcc`/`cc` + `make` + POSIX `sh` | 关闭 `libz` 后 `build.rs` 自动传 `--disable-zlib --disable-ssl --disable-gssapi --disable-curl --disable-zstd --disable-lz4-ext`，仅执行 `./configure && make` 静态编译 `librdkafka`；**无需 `cmake`、`pkg-config`、`zlib-dev` 或 `g++`** |
+| **Bundled 静态构建（推荐开启 `kafka` 时使用）** | `--features ferrolap-load/kafka`（`default-features = false, features = ["tokio"]`） | `g++` + `make` + POSIX `sh` | 关闭 `libz` 后 `build.rs` 自动传 `--disable-zlib --disable-ssl --disable-gssapi --disable-curl --disable-zstd --disable-lz4-ext`，执行 `./configure && make` 静态编译 `librdkafka`；全特性构建需要 `g++` 和 `make`（`kafka` 特性会编译 `librdkafka`），无需 `cmake`、`pkg-config` 或 `zlib-dev` |
 | **系统动态链接（备选）** | `dynamic-linking` | `pkg-config` + 系统 `librdkafka-dev` | 通过 `pkg-config` 探测并动态链接系统库 |
 | **CMake 构建（不采用）** | `cmake-build` | `cmake` + `make`/`ninja` + C/C++ | 引入额外 `cmake` crate 与本机构建工具，本批不启用 |
 
 - **开发机免费补齐方式**：
-  - Debian / Ubuntu：`sudo apt-get install -y make`（即可启用 bundled 静态构建）；若偏好系统动态库，则装 `sudo apt-get install -y pkg-config librdkafka-dev`。
+  - Debian / Ubuntu：`sudo apt-get install -y g++ make`（即可启用 bundled 静态构建与全特性构建）；若偏好系统动态库，则装 `sudo apt-get install -y pkg-config librdkafka-dev`。
   - macOS：Xcode Command Line Tools 自带 `cc` 与 `make`，零额外安装。
 - **测试零外部服务约束**：
   - 所有 CI 与默认 `cargo test` 均使用进程内 `MockKafkaConsumer` 覆盖调度、提交、容错与边界条件；
   - 真实 Kafka 集成测试（连接本地 `127.0.0.1:9092`）统一标注 `#[cfg(feature = "kafka")]` 与 `#[ignore]`，仅由开发者本地手动运行。
-- **`--all-features` 与 `make`（已裁定）**：`--all-features` 会启用 `ferrolap-load/kafka`，因此任何**编译**步骤（`cargo build --all-features`、`cargo test --all-features`、`cargo clippy --all-features`）都需要 `make`；没有 `make` 的机器上这类命令会在 `rdkafka-sys` 构建脚本处失败，这属于工具缺失，不是代码缺陷。只做依赖解析、不编译的检查不受影响：`scripts/check-deps.sh`（内部调用 `cargo metadata` 与 `cargo tree --locked`）与 `cargo deny check` 在默认和 `--all-features` 下都不需要 `make`，本批门禁验收以这两项为准。需要编译 `--all-features` 时，先按上文免费安装 `make`。
+- **`--all-features` 与 `g++` / `make`（已裁定）**：`--all-features` 会启用 `ferrolap-load/kafka`，会编译 `librdkafka`，因此全特性构建及任何编译步骤（`cargo build --all-features`、`cargo test --all-features`、`cargo clippy --all-features`）都需要 `g++` 和 `make`；缺少 `g++` 或 `make` 时这类命令会在 `rdkafka-sys` 构建脚本处失败，这属于工具缺失，不是代码缺陷。只做依赖解析、不编译的检查不受影响：`scripts/check-deps.sh`（内部调用 `cargo metadata` 与 `cargo tree --locked`）与 `cargo deny check` 在默认和 `--all-features` 下都不需要 `g++` 或 `make`，本批门禁验收以这两项为准。需要编译 `--all-features` 时，先按上文免费安装 `g++` 和 `make`。
 
 ### 5.2 架构接口与 Exactly-Once 提交
 

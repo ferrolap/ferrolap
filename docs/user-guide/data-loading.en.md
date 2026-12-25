@@ -8,62 +8,62 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
 # Loading Data
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code. This is a draft and does not mean that any milestone has been signed off.
+> This document describes behavior that is merged on `main` and not yet released. The software has not been released. This is a draft and does not mean that any milestone has been signed off.
 
-Capabilities that are planned in design but are not yet available in the process are marked as “not provided” or “not provided in this milestone.” Do not treat them as released features.
+Capabilities that are planned in design but are not yet implemented on the current `main` are marked as **planned**. Do not treat them as released features.
 
 ## What you will learn
 
-Which ways you can write data into Ferrolap today, and the phase-0 scope of Stream Load, `FILES()`, the related HTTP endpoints, and data compaction.
+Which ways you can write data into Ferrolap today, and the scope of Stream Load, `FILES()`, the related HTTP endpoints, and data compaction.
 
 ## Available now
 
-You can write data into **Duplicate** tables that use column storage (`orientation=column`) with SQL:
+You can write data into **Duplicate** tables that use column storage (`orientation=column`), and into **PRIMARY KEY / UNIQUE KEY** tables that use row storage (`orientation=row`, the default for both). Writes to primary-key / unique-key row tables are merged on `main` and not yet released (#198, #200). Use SQL:
 
 - `INSERT INTO t [(columns)] VALUES ...`
 - `INSERT INTO t [(columns)] SELECT ...` (from an existing table or a query result)
-- `INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='csv'|'parquet')`: read one local file. You can also run `SELECT ... FROM FILES(...)` without writing to a table. The directory must first be listed in `storage.files_allowed_dirs`; that list defaults to empty, and an empty list rejects `FILES()`. Paths are normalized, then checked against the allowlist by directory boundary. For `format='csv'`, the default separator is a tab, and the first line is data; use `column_separator` for another single-byte separator. See [用 FILES() 从表函数导入](./files-table-function.md) (Chinese only).
+- `INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='csv'|'parquet'|'json'|'ndjson')`: read one local file. You can also run `SELECT ... FROM FILES(...)` without writing to a table. The directory must first be listed in `storage.files_allowed_dirs`; that list defaults to empty, and an empty list rejects `FILES()`. Paths are normalized, then checked against the allowlist by directory boundary. For `format='csv'`, the default separator is a tab, and the first line is data unless `skip_header` is set; use `column_separator` for another single-byte separator. JSON / NDJSON (#233) and the CSV options `skip_header` / `enclose` / `escape` (#246) are merged on `main` and not yet released. See [Loading Data with FILES()](./files-table-function.en.md).
 
-Writes to primary key tables, unique key tables, or tables with a non-empty `primary_key` or `orientation=row` are rejected. Over the MySQL protocol the error code is **1235 / 42000**, with the message:
+The following writes are still rejected. Over the MySQL protocol the error code is **1235 / 42000**:
 
-```text
-phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1
-```
+- A Duplicate table with `orientation=row`: `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`.
+- A primary-key / unique-key table with `orientation=column`: `column orientation with primary key / unique key table writes is not implemented`.
+- `orientation=hybrid`: `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly`.
 
-`UPDATE`, `DELETE`, and `INSERT OVERWRITE` are not provided. `INSERT ... WITH LABEL` is **not provided**. `BEGIN` / `COMMIT` / `ROLLBACK` are accepted, but each statement still commits independently.
+On primary-key / unique-key row tables, `UPDATE` and `DELETE` with a full primary-key equality predicate are merged on `main` and not yet released (#198). `UPDATE` supports a single equality key only; `DELETE` also supports `IN` on a single-column primary key. `UPDATE` must assign every non-primary-key column in `SET`, and cannot change a primary-key column; `UPDATE` rewrites only keys that are currently visible and does not insert a new row. `REPLACE INTO ... VALUES` inserts or replaces the whole row by primary key, and is merged on `main` and not yet released (#248); `REPLACE INTO ... SELECT` is not supported. Partial-column `UPDATE` is **pending decision** (W-5); when `SET` does not list every non-primary-key column, the statement still returns unsupported.
+
+`INSERT OVERWRITE` is **planned**. `INSERT ... WITH LABEL` is **planned**. `BEGIN` / `COMMIT` / `ROLLBACK` are accepted, but each statement still commits independently.
 
 How to connect to the process is in [Connecting to Ferrolap](./connect.en.md).
 
 `[storage.compaction] enabled` defaults to `false`: background automatic data compaction does not run; set it to `true` to start the background task. Manifest merge remains on by default. SQL `ADMIN COMPACT TABLE` and HTTP `POST /api/{db}/{table}/_compact` are both available, ignore `enabled`, return immediately, and do not wait for the merge to finish. When there are no files to merge, the HTTP `Status` is `OK`, `TxnId` is `null`, and `Message` is `no compaction needed`.
 
-## Planned for this milestone; not all landed yet
+## Load methods and current status
 
-The following capabilities are in the M6 P0 scope and are described in the overall design §§7 / 9 and the settled data-ingestion terms. In the table below, local single-file `FILES()`, the HTTP Stream Load CSV path, and SQL / HTTP manual compaction are already available:
+The table below lists the load-related entry points and their status on the current `main`:
 
 | Method | Intended use | Current status |
 | --- | --- | --- |
 | [用 Stream Load 导入数据](./stream-load.md) (Chinese only) | `PUT /api/{db}/{table}/_stream_load`, load CSV or JSON | `ferrolapd` listens on HTTP (default 8030). After Basic authentication it runs the load and returns a JSON `LoadResponse`. When `timeout` is omitted, `http.stream_load_default_timeout` is used. Concurrency is limited by `max_concurrent_loads`. Omitting `format` is treated as CSV. When there are filtered rows and the error detail file is written successfully, the response includes a relative `ErrorURL` |
-| [用 FILES() 从表函数导入](./files-table-function.md) (Chinese only) | Local single-file CSV / Parquet via `INSERT ... SELECT` or a plain `SELECT` | **Available**, but `storage.files_allowed_dirs` must be configured. That list defaults to empty, and an empty list rejects `FILES()`. `column_separator` is available and defaults to a tab. Globs, URL / object-storage paths, `skip_header` / `enclose` / `escape`, and JSON / NDJSON are not provided. JSON / NDJSON remain an M6 P-5 acceptance item and are not implemented here |
+| [Loading Data with FILES()](./files-table-function.en.md) | Local single-file CSV / Parquet / JSON / NDJSON via `INSERT ... SELECT` or a plain `SELECT` | `storage.files_allowed_dirs` must be configured. That list defaults to empty, and an empty list rejects `FILES()`. `column_separator` defaults to a tab. JSON / NDJSON are merged on `main` and not yet released (#233). The CSV options `skip_header` / `enclose` / `escape` are merged on `main` and not yet released (#246). Globs and URL / object-storage paths are **planned** |
 | [与导入相关的 HTTP 入口](./http-interfaces.md) (Chinese only); see also [HTTP API Reference](../reference/api/http.en.md) | `GET /api/health`, `GET /metrics` (default port 8030) | Exposed by the process. Health is a three-state JSON response; metrics include connection, query, and `stream_load` counters |
 | [数据 Compaction](./compaction.md) (Chinese only) | Off by default; can be triggered manually with SQL or HTTP | The config switch is wired and defaults to off; `enabled = true` starts background automatic compaction. SQL `ADMIN COMPACT TABLE` and HTTP `POST /api/{db}/{table}/_compact` are available, return immediately, and do not wait for the merge to finish |
 
-## Not provided in this milestone
+## Planned and deferred
 
-Even if later designs mention the following, they are **not** delivered in this milestone and must not be described as released features today:
+The following capabilities are not implemented on the current `main` and must not be described as released features:
 
-- Stream Load two-phase commit (the interface is reserved only; a request with `two_phase_commit: true` returns HTTP 200 with JSON `Status` `Fail` and `Message` `two_phase_commit is not supported in this version`, and `TwoPhaseCommit` in the response is always `"false"`)
-- `FILES()` globs and object-storage paths, and external credentials / secrets
-- `FILES()` JSON / NDJSON (P-5 remains an M6 acceptance item; such calls fail today)
-- `FILES()` `skip_header`, `enclose`, and `escape`
-- Continuous streaming ingest, `COPY INTO` / Stage, and multi-table atomic loads
-- Automatic data compaction enabled by default
-- Row-store compaction and primary key table compaction
-- Load-history `SHOW` statements / system tables
+- Stream Load two-phase commit: **deferred** (#110; the boundary between Stream Load 2PC and #110 is pending decision W-1). The interface is reserved only; a request with `two_phase_commit: true` returns HTTP 200 with JSON `Status` `Fail` and `Message` `two_phase_commit is not supported in this version`, and `TwoPhaseCommit` in the response is always `"false"`.
+- `FILES()` globs and object-storage paths, and external credentials / secrets: **planned**.
+- Continuous streaming ingest (Routine Load), `COPY INTO` / Stage, and multi-table atomic loads: **planned**.
+- Load-history `SHOW` statements / system tables: **planned**.
+
+Automatic data compaction is implemented, but it is **off by default**. Set `enabled = true`, or use the SQL / HTTP manual trigger. Compaction of row-store primary-key / unique-key tables is merged on `main` and not yet released (#204).
 
 ## Related references
 

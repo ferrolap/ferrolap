@@ -8,12 +8,12 @@ module: ops
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
 # Quick Start
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code.
+> This document describes behavior that is merged on `main` and not yet released. The software has not been released.
 
 This guide walks you through building Ferrolap from source, starting a single `ferrolapd` process, connecting with the `mysql` client, then creating a Duplicate table, loading a small amount of data, and running queries.
 
@@ -32,7 +32,7 @@ This guide walks you through building Ferrolap from source, starting a single `f
 - The `mysql` command-line client and `curl`.
 - The software has not been released, and there are no downloadable packages or prebuilt binaries yet, so this guide builds from source.
 
-> **Security note:** Phase 0 does not provide TLS. The `root` account in the sample configuration has no password, and `ferrolapd` listens only on the loopback address `127.0.0.1` by default. Do not expose the service to untrusted networks. See [单机部署](../ops/deployment.md) (Chinese only).
+> **Security note:** TLS is not provided now. The `root` account in the sample configuration has no password, and `ferrolapd` listens only on the loopback address `127.0.0.1` by default. Do not expose the service to untrusted networks. See [单机部署](../ops/deployment.md) (Chinese only).
 
 ## 1. Build
 
@@ -96,7 +96,7 @@ In another terminal, run:
 mysql -h127.0.0.1 -P9030 -uroot
 ```
 
-Phase 0 does not provide TLS. If your client tries TLS by default and the connection fails, disable TLS and force TCP:
+TLS is not provided now. If your client tries TLS by default and the connection fails, disable TLS and force TCP:
 
 ```bash
 mysql --protocol=TCP -h127.0.0.1 -P9030 -uroot --ssl-mode=DISABLED

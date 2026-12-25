@@ -1,4 +1,16 @@
-# M2 MySQL 兼容函数
+---
+title: MySQL 兼容函数
+lang: zh
+status: draft
+owner: 技术文档工程师
+module: query
+doc_version: "1"
+product_version: unreleased
+milestone: M8
+last_updated: 2026-12-25
+---
+
+# MySQL 兼容函数
 
 > 本文描述的能力状态为「main 上已合入，尚未发布」。
 

@@ -8,10 +8,10 @@ module: query
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
-# M2 MySQL-Compatible Functions
+# MySQL-Compatible Functions
 
 > The capabilities described in this document have the status "Merged on main, not yet released". The body below is the English translation of the controlled Chinese list in `functions.md` (an M2 first-batch inventory). Historical wording such as "at the time of M2" is preserved as historical, not rewritten as a claim about today's behavior.
 
