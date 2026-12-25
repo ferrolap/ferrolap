@@ -6,6 +6,8 @@
 >
 > 文中标“建议”的是判断，阶段划分和顺序可随团队规模调整。
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**：阶段 0 单机 MVP 的 M0–M8 已完成。阶段 1 已落地：HSAP v1 行存与主键表（S1-A #196、S1-B #198、S1-AB #200 及后续行存切片）、按 PK 的 `UPDATE` / `DELETE`（#198）与 `REPLACE INTO` 真 UPSERT（S1-E9 #248）、openraft 元数据服务（S1-C1 #193、S1-C2 #225、S1-C3 #238）、多计算节点控制面（S1-E3 #247）。跨节点 Arrow Flight Exchange 阶段 A 已合入 #250，阶段 B 接线尚未开始。`FILES()` 读 S3（S1-L6）与 Routine Load（S1-L7）在途，未合入。Stream Load 两阶段提交待 Wei 决定（第九批 §10 W-1），所依赖的 #110 暂缓。Aggregate 模型、服务端攒批与自研 Processor 图调度器（`ferrolap-exec`）尚未交付。Iceberg 只读已以自研读取路径落地（M9-1A #197 至 M9-8A #249），未直接依赖 `iceberg` crate。本文的决策与路线图保持原文，不因本核对改变。
+
 ## 目录
 
 - [结论速览](#结论速览)
