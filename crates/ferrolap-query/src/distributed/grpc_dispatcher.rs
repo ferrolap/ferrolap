@@ -659,6 +659,8 @@ impl FragmentControlService {
             files,
             bucket_scheme_version,
             pushdown,
+            // 多进程控制面仅服务列存 DUPLICATE KEY 扫描；主键/唯一键行表的可见性扫描仍走单机。
+            row_visibility: None,
             cancel: token.clone(),
         };
 
@@ -1621,6 +1623,7 @@ mod tests {
                 files,
                 bucket_scheme_version: BUCKET_SCHEME_V1,
                 steal_candidates_by_bucket: BTreeMap::new(),
+                row_visibility: None,
             });
         }
         let bound = bind_scan_plan(
@@ -1646,6 +1649,7 @@ mod tests {
                 },
                 node: a.node_id,
                 files: a.files.clone(),
+                row_visibility: a.row_visibility.clone(),
             })
             .collect();
         (dag, instances)
@@ -1668,6 +1672,7 @@ mod tests {
                 files,
                 bucket_scheme_version: BUCKET_SCHEME_V1,
                 steal_candidates_by_bucket: BTreeMap::new(),
+                row_visibility: None,
             });
         }
         let bound = bind_scan_plan(
@@ -1700,6 +1705,7 @@ mod tests {
                 },
                 node: a.node_id,
                 files: a.files.clone(),
+                row_visibility: a.row_visibility.clone(),
             })
             .collect();
         (dag, instances)

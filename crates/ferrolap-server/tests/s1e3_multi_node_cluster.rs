@@ -526,3 +526,182 @@ async fn table_factor_modifiers_fall_back_to_standalone() {
     meta_cluster.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 行存 / hybrid DUPLICATE KEY、重复输出名、未起别名列名与分组列可空性：与单机 Schema / 错误一致。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orientation_duplicate_names_and_schema_match_standalone() {
+    let root = temp_dir("schema");
+    let meta_dir = root.join("meta");
+    let shared_obj_dir = root.join("shared-objects");
+    std::fs::create_dir_all(&shared_obj_dir).unwrap();
+
+    let meta_cluster = MetadataCluster::start_three_node(&meta_dir)
+        .await
+        .expect("start 3-node metadata cluster");
+    let endpoints = meta_cluster.endpoints();
+    let shared_store: SharedObjectStore =
+        Arc::new(DurableLocalFileSystem::open(&shared_obj_dir).expect("open shared local store"));
+    let compute1 = ComputeNodeHandle::start(ComputeNodeConfig::new(
+        endpoints.clone(),
+        Arc::clone(&shared_store),
+    ))
+    .await
+    .expect("start compute1");
+    let compute2 =
+        ComputeNodeHandle::start(ComputeNodeConfig::new(endpoints, Arc::clone(&shared_store)))
+            .await
+            .expect("start compute2");
+
+    let coord = ClusterQueryCoordinator::open(
+        &Config::default(),
+        meta_cluster.meta_client(),
+        Arc::clone(&shared_store),
+        "s1e3sc",
+    )
+    .expect("open coordinator");
+    coord
+        .execute_sql("CREATE DATABASE s1e3sc")
+        .await
+        .expect("create db");
+    coord
+        .execute_sql(
+            "CREATE TABLE s1e3sc.metrics (id BIGINT, grp BIGINT, val BIGINT) \
+             DUPLICATE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 4",
+        )
+        .await
+        .expect("create metrics");
+    coord
+        .execute_sql(
+            "INSERT INTO s1e3sc.metrics VALUES (1, 10, 5), (2, 20, 7), (3, 10, 5), (4, 20, 11)",
+        )
+        .await
+        .expect("insert metrics");
+    coord
+        .execute_sql(
+            "CREATE TABLE s1e3sc.nn_t (id BIGINT, grp BIGINT NOT NULL, val BIGINT) \
+             DUPLICATE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 4",
+        )
+        .await
+        .expect("create nn_t");
+    coord
+        .execute_sql("INSERT INTO s1e3sc.nn_t VALUES (1, 10, 5), (2, 20, 7)")
+        .await
+        .expect("insert nn_t");
+    coord
+        .execute_sql(
+            "CREATE TABLE s1e3sc.dup_row (id BIGINT, grp BIGINT, val BIGINT) \
+             DUPLICATE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 4 \
+             PROPERTIES ('orientation'='row')",
+        )
+        .await
+        .expect("create dup_row");
+    coord
+        .execute_sql(
+            "CREATE TABLE s1e3sc.hyb (id BIGINT, grp BIGINT, val BIGINT) \
+             DUPLICATE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 4 \
+             PROPERTIES ('orientation'='hybrid')",
+        )
+        .await
+        .expect("create hyb");
+
+    // 对照：列存 DUPLICATE KEY 仍走分布式。
+    assert_distributed_matches_standalone(&coord, "SELECT * FROM s1e3sc.metrics").await;
+    assert_eq!(coord.path_stats().distributed_ok(), 1);
+
+    // 阻塞项 2：行存 / hybrid DUPLICATE KEY 回退单机。
+    assert_falls_back_to_standalone(&coord, "SELECT * FROM s1e3sc.dup_row").await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT grp, SUM(val) FROM s1e3sc.dup_row GROUP BY grp",
+    )
+    .await;
+    assert_falls_back_to_standalone(&coord, "SELECT * FROM s1e3sc.hyb").await;
+    assert_falls_back_to_standalone(&coord, "SELECT grp, SUM(val) FROM s1e3sc.hyb GROUP BY grp")
+        .await;
+
+    // 阻塞项 3：重复输出名回退单机。
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT grp, SUM(val) AS grp FROM s1e3sc.metrics GROUP BY grp",
+    )
+    .await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT grp AS total, SUM(val) AS total FROM s1e3sc.metrics GROUP BY grp",
+    )
+    .await;
+
+    // 阻塞项 4 / 5：未起别名 SUM / 投影列名与分组列可空性与单机 Schema 一致。
+    assert_distributed_schema_matches_standalone(
+        &coord,
+        "SELECT grp, SUM(val) FROM s1e3sc.metrics GROUP BY grp",
+    )
+    .await;
+    assert_distributed_schema_matches_standalone(
+        &coord,
+        "SELECT grp, SUM(m.val) FROM s1e3sc.metrics AS m GROUP BY grp",
+    )
+    .await;
+    assert_distributed_schema_matches_standalone(&coord, "SELECT ID FROM s1e3sc.metrics").await;
+    assert_distributed_schema_matches_standalone(
+        &coord,
+        "SELECT grp, SUM(val) AS total FROM s1e3sc.nn_t GROUP BY grp",
+    )
+    .await;
+
+    assert!(coord.path_stats().distributed_ok() >= 5);
+
+    compute1.shutdown_graceful().await.expect("stop compute1");
+    compute2.shutdown_graceful().await.expect("stop compute2");
+    coord.engine().shut_down();
+    meta_cluster.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+async fn assert_distributed_schema_matches_standalone(coord: &ClusterQueryCoordinator, sql: &str) {
+    let dist_out = coord.execute_sql(sql).await.expect("distributed sql");
+    match dist_out {
+        ClusterSqlOutput::Distributed(res) => {
+            let fps = collect_batches_fingerprints(&res.batches);
+            let standalone = coord.execute_standalone(sql).await.expect("standalone sql");
+            let (standalone_schema, standalone_fps) =
+                collect_standalone_schema_and_fingerprints(standalone).await;
+            assert_eq!(
+                fps, standalone_fps,
+                "distributed rows must match standalone for: {sql}"
+            );
+            let dist_fields: Vec<(String, bool)> = res
+                .schema
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.is_nullable()))
+                .collect();
+            assert_eq!(
+                dist_fields, standalone_schema,
+                "distributed schema must match standalone for: {sql}"
+            );
+        }
+        ClusterSqlOutput::Standalone(_) => panic!("expected distributed path for: {sql}"),
+    }
+}
+
+async fn collect_standalone_schema_and_fingerprints(
+    out: QueryOutput,
+) -> (Vec<(String, bool)>, Vec<Vec<u8>>) {
+    match out {
+        QueryOutput::Rows { schema, stream } => {
+            let fields: Vec<(String, bool)> = schema
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.is_nullable()))
+                .collect();
+            let mut batches = Vec::new();
+            let mut stream = stream;
+            while let Some(batch) = stream.next().await {
+                batches.push(batch.expect("standalone batch"));
+            }
+            (fields, collect_batches_fingerprints(&batches))
+        }
+        QueryOutput::Affected { .. } => panic!("expected rows output"),
+    }
+}

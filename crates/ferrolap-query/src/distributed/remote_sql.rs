@@ -11,8 +11,8 @@ use std::time::UNIX_EPOCH;
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use ferrolap_catalog::{
-    CatalogStore, ColumnMeta, KeysType, MetaCatalogStore, MetaStore, NodeInfo, ReadOptions,
-    TableMeta, table_head_key,
+    CatalogStore, ColumnMeta, KeysType, MetaCatalogStore, MetaStore, NodeInfo, Orientation,
+    ReadOptions, TableMeta, table_head_key,
 };
 use ferrolap_common::{Error, QueryId, Result};
 use ferrolap_storage_api::{
@@ -63,6 +63,7 @@ enum RemotePlan {
         value_col: usize,
         group_name: String,
         sum_alias: String,
+        group_nullable: bool,
     },
 }
 
@@ -201,6 +202,7 @@ pub async fn execute_distributed_sql_on_nodes<S: MetaStore + 'static>(
             value_col,
             group_name,
             sum_alias,
+            group_nullable,
         } => {
             let (bound, file_formats) = load_bound_scan_plan(&table, meta, store).await?;
             let assigner = ConsistentHashScanAssigner;
@@ -211,7 +213,7 @@ pub async fn execute_distributed_sql_on_nodes<S: MetaStore + 'static>(
                 AssignPolicy::default(),
             )?;
             let out_schema = Arc::new(Schema::new(vec![
-                Field::new(group_name, DataType::Int64, true),
+                Field::new(group_name, DataType::Int64, group_nullable),
                 Field::new(sum_alias, DataType::Int64, true),
             ]));
             if assignments.is_empty() {
@@ -272,6 +274,7 @@ fn to_instance_assignments(
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: a.row_visibility.clone(),
         })
         .collect()
 }
@@ -429,8 +432,9 @@ async fn plan_query<S: MetaStore>(
             .map_or_else(|| table.name.clone(), |a| a.name.value.clone()),
         has_alias: alias.is_some(),
     };
-    // 仅列存 DUPLICATE KEY 表走默认 ObjectStoreSegmentReader（主键行表留给单机 / S1-E8）。
-    if table.keys_type != KeysType::DupKeys {
+    // 与 check_read_model 对齐：仅列存 DUPLICATE KEY 表走多进程分布式路径；
+    // 行存 / hybrid 的 DUPLICATE KEY、以及主键/唯一键行表（含 S1-E8 可见性扫描）一律回退单机。
+    if table.orientation != Orientation::Column || table.keys_type != KeysType::DupKeys {
         return Ok(None);
     }
 
@@ -459,26 +463,9 @@ async fn plan_query<S: MetaStore>(
         }));
     }
 
-    let mut cols = Vec::with_capacity(select.projection.len());
-    let mut seen_names = std::collections::HashSet::new();
-    for item in &select.projection {
-        let (expr, alias) = match item {
-            SelectItem::UnnamedExpr(e) => (e, None),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
-            _ => return Ok(None),
-        };
-        let Some(col_name) = extract_ident(expr, &relation, &table) else {
-            return Ok(None);
-        };
-        let Some((idx, col)) = find_i64_column(&table, &col_name) else {
-            return Ok(None);
-        };
-        let out_name = alias.unwrap_or_else(|| col.name.clone());
-        if !seen_names.insert(out_name.to_ascii_lowercase()) {
-            return Ok(None);
-        }
-        cols.push((idx, out_name));
-    }
+    let Some(cols) = classify_scan_projection(select, &table, &relation) else {
+        return Ok(None);
+    };
     if cols.is_empty() {
         return Ok(None);
     }
@@ -501,19 +488,40 @@ fn plan_group_sum(
     let grp_ident = extract_ident(&group_exprs[0], relation, &table)?;
     let (group_col, grp_meta) = find_i64_column(&table, &grp_ident)?;
 
-    let (p0_expr, p0_alias) = match &select.projection[0] {
-        SelectItem::UnnamedExpr(e) => (e, None),
-        SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+    // 输出表达式名（用于重复名检查）与 distributed_sql.rs 的 classify_group_sum 对齐。
+    let mut unique_keys = Vec::with_capacity(2);
+
+    let group_name = match &select.projection[0] {
+        SelectItem::UnnamedExpr(expr) => {
+            let written = extract_ident(expr, relation, &table)?;
+            if !written.eq_ignore_ascii_case(&grp_meta.name) {
+                return None;
+            }
+            unique_keys.push(column_schema_name(expr));
+            // 未起别名时输出列名沿用书写形式（保留大小写）。
+            column_ident(expr)?.value.clone()
+        }
+        SelectItem::ExprWithAlias { expr, alias } => {
+            let written = extract_ident(expr, relation, &table)?;
+            if !written.eq_ignore_ascii_case(&grp_meta.name) {
+                return None;
+            }
+            unique_keys.push(aliased_schema_name(expr, &alias.value));
+            alias.value.clone()
+        }
         _ => return None,
     };
-    if !extract_ident(p0_expr, relation, &table)?.eq_ignore_ascii_case(&grp_meta.name) {
-        return None;
-    }
-    let group_name = p0_alias.unwrap_or_else(|| grp_meta.name.clone());
 
-    let (p1_expr, p1_alias) = match &select.projection[1] {
-        SelectItem::UnnamedExpr(e) => (e, None),
-        SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+    let (p1_expr, sum_alias) = match &select.projection[1] {
+        SelectItem::UnnamedExpr(expr) => {
+            unique_keys.push(expr.to_string());
+            // 未起别名时沿用 SQL 原文（如 SUM(val)、SUM(m.val)），与单机一致。
+            (expr, expr.to_string())
+        }
+        SelectItem::ExprWithAlias { expr, alias } => {
+            unique_keys.push(alias.value.clone());
+            (expr, alias.value.clone())
+        }
         _ => return None,
     };
     let SqlExpr::Function(func) = p1_expr else {
@@ -540,15 +548,118 @@ fn plan_group_sum(
         return None;
     };
     let val_ident = extract_ident(arg_expr, relation, &table)?;
-    let (value_col, val_meta) = find_i64_column(&table, &val_ident)?;
-    let sum_alias = p1_alias.unwrap_or_else(|| format!("sum({})", val_meta.name));
+    let (value_col, _) = find_i64_column(&table, &val_ident)?;
+    // 重复输出表达式名时单机报错，回退单机给出原错误。
+    if unique_keys.len() == 2 && unique_keys[0] == unique_keys[1] {
+        return None;
+    }
+    let group_nullable = grp_meta.nullable;
     Some(RemotePlan::GroupSum {
         table,
         group_col,
         value_col,
         group_name,
         sum_alias,
+        group_nullable,
     })
+}
+
+/// 显式列投影规划，口径与 distributed_sql.rs 的 classify_scan_projection 对齐：
+/// 输出列名未起别名时保留书写形式；按表达式名做重复检查；限定字段与非限定字段同名时回退单机。
+fn classify_scan_projection(
+    select: &Select,
+    table: &TableMeta,
+    relation: &SingleRelation,
+) -> Option<Vec<(usize, String)>> {
+    if select.projection.is_empty() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(select.projection.len());
+    let mut unique_keys: Vec<String> = Vec::with_capacity(select.projection.len());
+    let mut fields: Vec<(bool, String)> = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let (expr, alias) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+            _ => return None,
+        };
+        let written = column_ident(expr)?;
+        let col_name = extract_ident(expr, relation, table)?;
+        let (idx, col) = find_i64_column(table, &col_name)?;
+        let catalog_name = col.name.as_str();
+        let out_name = match alias {
+            Some(alias) => alias.value.clone(),
+            None => written.value.clone(),
+        };
+        let qualified = format!("{}.{catalog_name}", relation.qualifier);
+        let key = match alias {
+            Some(alias) if alias.value == catalog_name => qualified,
+            Some(alias) => alias.value.clone(),
+            None if written.value != catalog_name => written.value.clone(),
+            None => qualified,
+        };
+        unique_keys.push(key);
+        let qualified_field = match alias {
+            Some(alias) => alias.value == catalog_name,
+            None => written.value == catalog_name,
+        };
+        fields.push((qualified_field, out_name.clone()));
+        items.push((idx, out_name));
+    }
+    for (i, key) in unique_keys.iter().enumerate() {
+        if unique_keys[..i].contains(key) {
+            return None;
+        }
+    }
+    for (qualified, name) in &fields {
+        if *qualified
+            && fields
+                .iter()
+                .any(|(other_qualified, other)| !other_qualified && other == name)
+        {
+            return None;
+        }
+    }
+    Some(items)
+}
+
+fn column_ident(expr: &SqlExpr) -> Option<&sqlparser::ast::Ident> {
+    match expr {
+        SqlExpr::Identifier(ident) => Some(ident),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 1 || parts.len() == 2 => parts.last(),
+        SqlExpr::Nested(inner) => column_ident(inner),
+        _ => None,
+    }
+}
+
+fn column_schema_name(expr: &SqlExpr) -> String {
+    match expr {
+        SqlExpr::Identifier(ident) => ident.value.clone(),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            format!("{}.{}", parts[0].value, parts[1].value)
+        }
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 1 => parts[0].value.clone(),
+        SqlExpr::Nested(inner) => column_schema_name(inner),
+        other => other.to_string(),
+    }
+}
+
+fn aliased_schema_name(expr: &SqlExpr, alias: &str) -> String {
+    match extract_ident_unqualified(expr) {
+        Some(name) if name == alias => column_schema_name(expr),
+        _ => alias.to_string(),
+    }
+}
+
+fn extract_ident_unqualified(expr: &SqlExpr) -> Option<String> {
+    match expr {
+        SqlExpr::Identifier(id) => Some(id.value.clone()),
+        SqlExpr::CompoundIdentifier(parts) if !parts.is_empty() => {
+            Some(parts.last()?.value.clone())
+        }
+        SqlExpr::Nested(inner) => extract_ident_unqualified(inner),
+        _ => None,
+    }
 }
 
 /// 受支持的单表 FROM 因子，口径与 distributed_sql.rs 的 simple_table_name 对齐并额外检查别名：
@@ -933,5 +1044,84 @@ mod tests {
             }
         }
         assert!(rejected > 0, "no table factor modifier case was parsed");
+    }
+
+    #[test]
+    fn duplicate_group_sum_output_names_are_rejected_for_standalone_fallback() {
+        assert!(group_sum_plan("SELECT grp, SUM(val) AS grp FROM metrics GROUP BY grp").is_none());
+        assert!(
+            group_sum_plan("SELECT grp AS total, SUM(val) AS total FROM metrics GROUP BY grp")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unaliased_sum_output_name_uses_sql_source_text() {
+        match group_sum_plan("SELECT grp, SUM(val) FROM metrics GROUP BY grp") {
+            Some(RemotePlan::GroupSum { sum_alias, .. }) => {
+                assert_eq!(sum_alias, "SUM(val)");
+            }
+            _ => panic!("expected GroupSum"),
+        }
+        let query = parse_query("SELECT grp, SUM(m.val) FROM metrics AS m GROUP BY grp");
+        let select = select_of(&query);
+        let group_exprs = match &select.group_by {
+            GroupByExpr::Expressions(exprs, _) => exprs.clone(),
+            _ => panic!("expected group by"),
+        };
+        let plan = plan_group_sum(select, &group_exprs, metrics_table(), &relation(Some("m")));
+        match plan {
+            Some(RemotePlan::GroupSum {
+                sum_alias,
+                group_name,
+                ..
+            }) => {
+                assert_eq!(group_name, "grp");
+                assert_eq!(sum_alias, "SUM(m.val)");
+            }
+            _ => panic!("expected GroupSum with alias relation"),
+        }
+    }
+
+    #[test]
+    fn unaliased_projection_and_group_names_preserve_written_case() {
+        let table = metrics_table();
+        let query = parse_query("SELECT ID FROM metrics");
+        let select = select_of(&query);
+        let cols = classify_scan_projection(select, &table, &relation(None)).expect("projection");
+        assert_eq!(cols, vec![(0, "ID".to_string())]);
+
+        match group_sum_plan("SELECT GRP, SUM(val) AS total FROM metrics GROUP BY grp") {
+            Some(RemotePlan::GroupSum { group_name, .. }) => {
+                assert_eq!(group_name, "GRP");
+            }
+            _ => panic!("expected GroupSum"),
+        }
+    }
+
+    #[test]
+    fn group_sum_preserves_catalog_nullability() {
+        let mut table = metrics_table();
+        table.columns[1].nullable = false;
+        let query = parse_query("SELECT grp, SUM(val) AS total FROM metrics GROUP BY grp");
+        let select = select_of(&query);
+        let group_exprs = match &select.group_by {
+            GroupByExpr::Expressions(exprs, _) => exprs.clone(),
+            _ => panic!("expected group by"),
+        };
+        match plan_group_sum(select, &group_exprs, table, &relation(None)) {
+            Some(RemotePlan::GroupSum { group_nullable, .. }) => {
+                assert!(!group_nullable);
+            }
+            _ => panic!("expected GroupSum"),
+        }
+    }
+
+    #[test]
+    fn duplicate_scan_projection_names_are_rejected_for_standalone_fallback() {
+        let table = metrics_table();
+        let query = parse_query("SELECT id AS x, grp AS x FROM metrics");
+        let select = select_of(&query);
+        assert!(classify_scan_projection(select, &table, &relation(None)).is_none());
     }
 }
