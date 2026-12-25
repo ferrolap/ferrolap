@@ -416,7 +416,7 @@ async fn plan_query<S: MetaStore>(
     if !from.joins.is_empty() {
         return Ok(None);
     }
-    let TableFactor::Table { name, alias, .. } = &from.relation else {
+    let Some((name, alias)) = plain_table_factor(&from.relation) else {
         return Ok(None);
     };
     let Some(table) = resolve_table(name, default_db, catalog).await? else {
@@ -549,6 +549,38 @@ fn plan_group_sum(
         group_name,
         sum_alias,
     })
+}
+
+/// 受支持的单表 FROM 因子，口径与 distributed_sql.rs 的 simple_table_name 对齐并额外检查别名：
+/// 表函数参数、WITH 提示、版本（时间旅行）、WITH ORDINALITY、PARTITION 分区选择、JSON 路径、
+/// TABLESAMPLE、索引提示任一出现，或别名带列清单 / AT 索引别名时返回 None，调用方回退单机。
+/// 不使用 `..`，以便解析库新增字段时在此显式决定是否支持。
+fn plain_table_factor(
+    factor: &TableFactor,
+) -> Option<(&ObjectName, &Option<sqlparser::ast::TableAlias>)> {
+    match factor {
+        TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            with_hints,
+            version: None,
+            with_ordinality: false,
+            partitions,
+            json_path: None,
+            sample: None,
+            index_hints,
+        } if with_hints.is_empty()
+            && partitions.is_empty()
+            && index_hints.is_empty()
+            && alias
+                .as_ref()
+                .is_none_or(|a| a.columns.is_empty() && a.at.is_none()) =>
+        {
+            Some((name, alias))
+        }
+        _ => None,
+    }
 }
 
 async fn resolve_table<S: MetaStore>(
@@ -804,5 +836,102 @@ mod tests {
             extract_ident(&ident("SELECT metrics.id FROM metrics m"), &aliased, &table),
             None
         );
+    }
+
+    /// 解析 SQL 并返回 FROM 的唯一表因子是否被判定为普通单表。
+    fn plain_factor_supported(
+        sql: &str,
+        dialect: &dyn sqlparser::dialect::Dialect,
+    ) -> Option<bool> {
+        let mut stmts = Parser::parse_sql(dialect, sql).ok()?;
+        if stmts.len() != 1 {
+            return None;
+        }
+        let Statement::Query(q) = stmts.pop()? else {
+            return None;
+        };
+        let SetExpr::Select(select) = q.body.as_ref() else {
+            return None;
+        };
+        Some(plain_table_factor(&select.from.first()?.relation).is_some())
+    }
+
+    #[test]
+    fn plain_table_factors_are_supported() {
+        for sql in [
+            "SELECT * FROM metrics",
+            "SELECT * FROM s1e3fb.metrics",
+            "SELECT * FROM metrics AS m",
+            "SELECT * FROM metrics m",
+        ] {
+            assert_eq!(
+                plain_factor_supported(sql, &GenericDialect {}),
+                Some(true),
+                "{sql}"
+            );
+            assert_eq!(
+                plain_factor_supported(sql, &MySqlDialect {}),
+                Some(true),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_column_lists_are_rejected_for_standalone_fallback() {
+        for sql in [
+            "SELECT * FROM metrics AS m (a, b, c)",
+            "SELECT * FROM metrics AS m (a, b)",
+            "SELECT * FROM metrics m (a, b, c)",
+        ] {
+            assert_eq!(
+                plain_factor_supported(sql, &GenericDialect {}),
+                Some(false),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn partition_selection_and_index_hints_are_rejected_for_standalone_fallback() {
+        for sql in [
+            "SELECT * FROM metrics PARTITION (p0)",
+            "SELECT * FROM metrics PARTITION (p0, p1)",
+            "SELECT * FROM metrics USE INDEX (idx)",
+            "SELECT * FROM metrics FORCE INDEX (idx)",
+            "SELECT * FROM metrics IGNORE INDEX (idx)",
+        ] {
+            assert_eq!(
+                plain_factor_supported(sql, &MySqlDialect {}),
+                Some(false),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_table_factor_modifiers_are_rejected_for_standalone_fallback() {
+        // 能被解析且带表因子修饰的形态必须判为不支持；解析失败的形态由调用方按非 SELECT 走单机。
+        let cases = [
+            "SELECT * FROM metrics TABLESAMPLE BERNOULLI(10)",
+            "SELECT * FROM metrics TABLESAMPLE SYSTEM (10 PERCENT)",
+            "SELECT * FROM metrics WITH (NOLOCK)",
+            "SELECT * FROM metrics(1)",
+            "SELECT * FROM generate_series(1, 10) WITH ORDINALITY",
+            "SELECT * FROM metrics FOR SYSTEM_TIME AS OF '2020-01-01'",
+        ];
+        let mut rejected = 0;
+        for sql in cases {
+            for dialect in [
+                &GenericDialect {} as &dyn sqlparser::dialect::Dialect,
+                &MySqlDialect {},
+            ] {
+                if let Some(supported) = plain_factor_supported(sql, dialect) {
+                    assert!(!supported, "{sql}");
+                    rejected += 1;
+                }
+            }
+        }
+        assert!(rejected > 0, "no table factor modifier case was parsed");
     }
 }

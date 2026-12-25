@@ -426,3 +426,103 @@ async fn unsupported_aggregate_modifiers_clauses_and_qualifiers_fall_back_to_sta
     meta_cluster.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// FROM 表因子带别名列清单、PARTITION 分区选择或索引提示时，经协调器回退单机，
+/// 结果（含输出列名）或错误类别与单机一致；普通表名与普通别名仍走分布式。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn table_factor_modifiers_fall_back_to_standalone() {
+    let root = temp_dir("tablefactor");
+    let meta_dir = root.join("meta");
+    let shared_obj_dir = root.join("shared-objects");
+    std::fs::create_dir_all(&shared_obj_dir).unwrap();
+
+    let meta_cluster = MetadataCluster::start_three_node(&meta_dir)
+        .await
+        .expect("start 3-node metadata cluster");
+    let endpoints = meta_cluster.endpoints();
+    let shared_store: SharedObjectStore =
+        Arc::new(DurableLocalFileSystem::open(&shared_obj_dir).expect("open shared local store"));
+    let compute1 = ComputeNodeHandle::start(ComputeNodeConfig::new(
+        endpoints.clone(),
+        Arc::clone(&shared_store),
+    ))
+    .await
+    .expect("start compute1");
+    let compute2 =
+        ComputeNodeHandle::start(ComputeNodeConfig::new(endpoints, Arc::clone(&shared_store)))
+            .await
+            .expect("start compute2");
+
+    let coord = ClusterQueryCoordinator::open(
+        &Config::default(),
+        meta_cluster.meta_client(),
+        Arc::clone(&shared_store),
+        "s1e3tf",
+    )
+    .expect("open coordinator");
+    coord
+        .execute_sql("CREATE DATABASE s1e3tf")
+        .await
+        .expect("create db");
+    coord
+        .execute_sql(
+            "CREATE TABLE s1e3tf.metrics (id BIGINT, grp BIGINT, val BIGINT) \
+             DUPLICATE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 4",
+        )
+        .await
+        .expect("create table");
+    coord
+        .execute_sql(
+            "INSERT INTO s1e3tf.metrics VALUES (1, 10, 5), (2, 20, 7), (3, 10, 5), (4, 20, 11)",
+        )
+        .await
+        .expect("insert");
+
+    assert_distributed_matches_standalone(&coord, "SELECT * FROM s1e3tf.metrics").await;
+    assert_distributed_matches_standalone(&coord, "SELECT * FROM s1e3tf.metrics AS m").await;
+    assert_eq!(coord.path_stats().distributed_ok(), 2);
+
+    // 评审探针：别名列清单（列名不一致 / 列数不符）、PARTITION、索引提示。
+    for sql in [
+        "SELECT * FROM s1e3tf.metrics AS m (a, b, c)",
+        "SELECT * FROM s1e3tf.metrics AS m (a, b)",
+        "SELECT * FROM s1e3tf.metrics PARTITION (p0)",
+        "SELECT * FROM s1e3tf.metrics USE INDEX (idx)",
+        "SELECT * FROM s1e3tf.metrics FORCE INDEX (idx)",
+        "SELECT * FROM s1e3tf.metrics IGNORE INDEX (idx)",
+        "SELECT * FROM s1e3tf.metrics TABLESAMPLE BERNOULLI(10)",
+    ] {
+        assert_falls_back_to_standalone(&coord, sql).await;
+    }
+    assert_eq!(coord.path_stats().distributed_ok(), 2);
+
+    // 别名列清单回退单机后，输出列名必须是别名列名，而不是原表列名。
+    let out = coord
+        .execute_sql("SELECT * FROM s1e3tf.metrics AS m (a, b, c)")
+        .await
+        .expect("alias column list falls back");
+    match out {
+        ClusterSqlOutput::Standalone(QueryOutput::Rows { schema, .. }) => {
+            let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+            assert_eq!(names, vec!["a", "b", "c"]);
+        }
+        ClusterSqlOutput::Standalone(_) => {}
+        ClusterSqlOutput::Distributed(_) => {
+            panic!("alias column list must fall back to standalone")
+        }
+    }
+    // 列数不符的别名列清单回退单机后必须与单机一样报错。
+    assert!(
+        coord
+            .execute_sql("SELECT * FROM s1e3tf.metrics AS m (a, b)")
+            .await
+            .is_err(),
+        "alias column count mismatch must fail like standalone"
+    );
+
+    compute1.shutdown_graceful().await.expect("stop compute1");
+    compute2.shutdown_graceful().await.expect("stop compute2");
+    coord.engine().shut_down();
+    meta_cluster.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
