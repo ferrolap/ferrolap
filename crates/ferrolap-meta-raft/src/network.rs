@@ -44,6 +44,11 @@ impl NodeAddrs {
         self.0.lock().await.get(&id).cloned()
     }
 
+    /// Remove an address entry for `id`.
+    pub async fn remove(&self, id: u64) {
+        self.0.lock().await.remove(&id);
+    }
+
     /// Snapshot of all known addresses.
     pub async fn all(&self) -> BTreeMap<u64, String> {
         self.0.lock().await.clone()

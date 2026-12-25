@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ferrolap_common::ExternalCatalogId;
+use ferrolap_common::{ExternalCatalogId, OpsMetrics};
 
 use super::rest::IcebergRestClient;
 
@@ -163,12 +163,14 @@ impl IcebergMetadataCache {
         if let Some(entry) = guard.table_locations.get(key) {
             if entry.alive_at(now) {
                 self.stats.table_hits.fetch_add(1, Ordering::Relaxed);
+                note_cache_hit();
                 return Some(entry.clone());
             }
             guard.table_locations.remove(key);
             guard.table_order.retain(|k| k != key);
         }
         self.stats.table_misses.fetch_add(1, Ordering::Relaxed);
+        note_cache_miss();
         None
     }
 
@@ -181,13 +183,18 @@ impl IcebergMetadataCache {
         }
         guard.table_order.push_back(key.clone());
         guard.table_locations.insert(key, entry);
+        let mut evicted = 0u64;
         while guard.table_locations.len() > TABLE_LOCATION_MAX_ENTRIES {
             if let Some(old) = guard.table_order.pop_front() {
-                guard.table_locations.remove(&old);
+                if guard.table_locations.remove(&old).is_some() {
+                    evicted += 1;
+                }
             } else {
                 break;
             }
         }
+        drop(guard);
+        note_cache_evictions(evicted);
     }
 
     /// Look up cached immutable object bytes.
@@ -195,9 +202,11 @@ impl IcebergMetadataCache {
         let guard = self.inner.lock().unwrap();
         if let Some(entry) = guard.immutable.get(key) {
             self.stats.immutable_hits.fetch_add(1, Ordering::Relaxed);
+            note_cache_hit();
             return Some(entry.clone());
         }
         self.stats.immutable_misses.fetch_add(1, Ordering::Relaxed);
+        note_cache_miss();
         None
     }
 
@@ -209,13 +218,18 @@ impl IcebergMetadataCache {
         }
         guard.immutable_order.push_back(key.clone());
         guard.immutable.insert(key, entry);
+        let mut evicted = 0u64;
         while guard.immutable.len() > IMMUTABLE_OBJECT_MAX_ENTRIES {
             if let Some(old) = guard.immutable_order.pop_front() {
-                guard.immutable.remove(&old);
+                if guard.immutable.remove(&old).is_some() {
+                    evicted += 1;
+                }
             } else {
                 break;
             }
         }
+        drop(guard);
+        note_cache_evictions(evicted);
     }
 
     /// Look up immutable bytes; on miss call `fetch` then store.
@@ -331,6 +345,47 @@ impl IcebergMetadataCache {
 impl Default for IcebergMetadataCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+tokio::task_local! {
+    /// 当前语句所属 `Engine` 的运维计数（M9-6B）。未设置时 Iceberg 指标保持静默。
+    static CURRENT_OPS: Arc<OpsMetrics>;
+}
+
+/// 在 `ops` 作为当前语句运维计数的作用域内执行 `future`（M9-6B）。
+///
+/// 会话层在执行语句时调用；作用域内的 Iceberg 元数据缓存访问与外部表扫描
+/// 裁剪计数会同步累加到 `ops`，因此不同 `Engine` 之间互不串扰。
+pub async fn with_ops_metrics<F: std::future::Future>(
+    ops: Arc<OpsMetrics>,
+    future: F,
+) -> F::Output {
+    CURRENT_OPS.scope(ops, future).await
+}
+
+/// 当前语句的运维计数；不在 [`with_ops_metrics`] 作用域内时为 `None`。
+pub(crate) fn current_ops_metrics() -> Option<Arc<OpsMetrics>> {
+    CURRENT_OPS.try_with(Arc::clone).ok()
+}
+
+fn note_cache_hit() {
+    if let Some(ops) = current_ops_metrics() {
+        ops.record_iceberg_cache_hit();
+    }
+}
+
+fn note_cache_miss() {
+    if let Some(ops) = current_ops_metrics() {
+        ops.record_iceberg_cache_miss();
+    }
+}
+
+fn note_cache_evictions(count: u64) {
+    if count > 0
+        && let Some(ops) = current_ops_metrics()
+    {
+        ops.add_iceberg_cache_evictions(count);
     }
 }
 
@@ -491,5 +546,75 @@ mod tests {
         let (_th, _tm, ih, im) = cache.stats.snapshot();
         assert_eq!(ih, 1);
         assert_eq!(im, 1);
+    }
+}
+
+#[cfg(test)]
+mod m9_6b_ops_tests {
+    use super::*;
+    use ferrolap_common::OpsMetrics;
+
+    fn put_table(cache: &IcebergMetadataCache, i: usize) {
+        cache.put_table_location(
+            table_key("c6b", None, "", "ns", &format!("t{i}")),
+            TableLocationEntry {
+                metadata_location: Some(format!("loc-{i}")),
+                metadata_bytes: None,
+                loaded_at: Instant::now(),
+            },
+        );
+    }
+
+    fn put_immutable(cache: &IcebergMetadataCache, i: usize) {
+        cache.put_immutable(
+            ImmutableObjectKey {
+                catalog_name: "c6b".into(),
+                location: format!("/wh/m{i}.json"),
+            },
+            ImmutableObjectEntry {
+                bytes: Bytes::from_static(b"x"),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn ops_metrics_count_hits_misses_ttl_expiry_and_capacity_evictions() {
+        let cache = IcebergMetadataCache::new();
+        let ops = Arc::new(OpsMetrics::new());
+        let key = table_key("c6b", None, "", "ns", "t0");
+        with_ops_metrics(Arc::clone(&ops), async {
+            assert!(cache.get_table_location(&key).is_none());
+            put_table(&cache, 0);
+            assert!(cache.get_table_location(&key).is_some());
+            // TTL 过期计入未命中，不计淘汰。
+            cache.test_expire_all_table_locations();
+            assert!(cache.get_table_location(&key).is_none());
+            // 表位置缓存容量淘汰。
+            for i in 0..TABLE_LOCATION_MAX_ENTRIES + 2 {
+                put_table(&cache, i);
+            }
+            // 不可变对象缓存：未命中、命中、容量淘汰。
+            let ikey = ImmutableObjectKey {
+                catalog_name: "c6b".into(),
+                location: "/wh/m0.json".into(),
+            };
+            assert!(cache.get_immutable(&ikey).is_none());
+            put_immutable(&cache, 0);
+            assert!(cache.get_immutable(&ikey).is_some());
+            for i in 0..IMMUTABLE_OBJECT_MAX_ENTRIES + 3 {
+                put_immutable(&cache, i);
+            }
+            // 显式失效不计淘汰。
+            cache.invalidate_catalog("c6b");
+        })
+        .await;
+        // [manifests.., files.., hits, misses, evictions]
+        assert_eq!(ops.iceberg_snapshot(), [0, 0, 0, 0, 2, 3, 5]);
+        // 既有 CacheStats 测试接口保持不变。
+        assert_eq!(cache.stats.snapshot(), (1, 2, 1, 1));
+
+        // 作用域之外保持静默，不影响任何 OpsMetrics。
+        assert!(cache.get_table_location(&key).is_none());
+        assert_eq!(ops.iceberg_snapshot(), [0, 0, 0, 0, 2, 3, 5]);
     }
 }

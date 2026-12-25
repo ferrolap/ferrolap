@@ -136,7 +136,7 @@ async fn information_schema_virtual_views_have_source_table_type_view() {
         "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_SCHEMA = 'information_schema'",
     )
     .await;
-    assert_eq!(direct.num_rows(), 7);
+    assert_eq!(direct.num_rows(), 8);
     let mut names = str_column(&direct, "TABLE_NAME");
     names.sort();
     assert_eq!(
@@ -149,6 +149,7 @@ async fn information_schema_virtual_views_have_source_table_type_view() {
             "statistics",
             "table_constraints",
             "tables",
+            "views",
         ]
     );
     for (i, schema) in str_column(&direct, "TABLE_SCHEMA").iter().enumerate() {
@@ -161,7 +162,7 @@ async fn information_schema_virtual_views_have_source_table_type_view() {
         "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_TYPE = 'VIEW'",
     )
     .await;
-    assert_eq!(views.num_rows(), 7);
+    assert_eq!(views.num_rows(), 8);
     let mut view_names = str_column(&views, "TABLE_NAME");
     view_names.sort();
     assert_eq!(
@@ -174,6 +175,7 @@ async fn information_schema_virtual_views_have_source_table_type_view() {
             "statistics",
             "table_constraints",
             "tables",
+            "views",
         ]
     );
     for schema in str_column(&views, "TABLE_SCHEMA") {

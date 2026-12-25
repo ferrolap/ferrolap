@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::SchemaRef;
 use ferrolap_common::{NodeId, QueryId, TableId, Version};
 use ferrolap_storage_api::{BucketId, PlannedFile, ScanPlan, SegmentFormatId};
 use ferrolap_types::BUCKET_SCHEME_V1;
@@ -84,6 +85,19 @@ impl From<&PlannedFile> for ScanFileRef {
     }
 }
 
+/// Snapshot-level visibility context for primary-key / unique-key row tables (S1-E8).
+///
+/// Carries the bound snapshot's ordered `PkIndex` file references (older to newer,
+/// matching manifest order) and the table's Arrow schema without depending on any
+/// concrete row-store crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowVisibilityContext {
+    /// Table Arrow schema for the scanned table.
+    pub schema: SchemaRef,
+    /// Ordered `PkIndex` file references from the bound snapshot (older to newer).
+    pub pk_index_files: Vec<ScanFileRef>,
+}
+
 /// Self-contained per-node scan work derived from a [`BoundScanPlan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanAssignment {
@@ -99,6 +113,8 @@ pub struct ScanAssignment {
     pub files: Vec<ScanFileRef>,
     /// Ordered steal candidates for each primary bucket on this node.
     pub steal_candidates_by_bucket: BTreeMap<BucketId, Vec<NodeId>>,
+    /// Optional snapshot-level visibility context for PK/UK row tables (S1-E8).
+    pub row_visibility: Option<RowVisibilityContext>,
 }
 
 /// Planning-time scan plan: snapshot + pruned [`ScanPlan`] + bucket grouping.
@@ -114,9 +130,17 @@ pub struct BoundScanPlan {
     pub scan_plan: Arc<ScanPlan>,
     /// Files grouped by `bucket_id` (flattened from `scan_plan.file_groups`).
     pub files_by_bucket: BTreeMap<BucketId, Vec<PlannedFile>>,
+    /// Optional snapshot-level visibility context for PK/UK row tables (S1-E8).
+    pub row_visibility: Option<RowVisibilityContext>,
 }
 
 impl BoundScanPlan {
+    /// Attaches a snapshot-level [`RowVisibilityContext`] to this bound plan.
+    pub fn with_row_visibility(mut self, row_visibility: RowVisibilityContext) -> Self {
+        self.row_visibility = Some(row_visibility);
+        self
+    }
+
     /// Builds scan units suitable for [`ScanAssigner`].
     pub fn scan_units(&self) -> Vec<ScanUnit> {
         self.files_by_bucket
@@ -141,6 +165,7 @@ impl BoundScanPlan {
             &self.snapshot,
             self.bucket_scheme_version,
             &assignment,
+            self.row_visibility.as_ref(),
         ))
     }
 }
@@ -164,6 +189,7 @@ pub fn bind_scan_plan(snapshot: TableSnapshotRef, scan_plan: ScanPlan) -> BoundS
         bucket_scheme_version: BUCKET_SCHEME_V1,
         scan_plan: Arc::new(scan_plan),
         files_by_bucket,
+        row_visibility: None,
     }
 }
 
@@ -172,6 +198,7 @@ fn materialize_scan_assignments(
     snapshot: &TableSnapshotRef,
     bucket_scheme_version: u32,
     assignment: &Assignment,
+    row_visibility: Option<&RowVisibilityContext>,
 ) -> Vec<ScanAssignment> {
     let mut by_node: BTreeMap<NodeId, ScanAssignment> = BTreeMap::new();
     for unit_assign in &assignment.units {
@@ -184,6 +211,7 @@ fn materialize_scan_assignments(
                 bucket_scheme_version,
                 files: Vec::new(),
                 steal_candidates_by_bucket: BTreeMap::new(),
+                row_visibility: row_visibility.cloned(),
             });
         for file in &unit_assign.unit.files {
             entry.files.push(ScanFileRef::from(file));

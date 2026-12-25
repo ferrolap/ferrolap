@@ -27,6 +27,7 @@ def is_forbidden_impl(name):
         "ferrolap-storage-columnar",
         "ferrolap-storage-row",
         "ferrolap-meta-local",
+        "ferrolap-meta-raft",
         "opensrv-mysql",
         "redb",
     }

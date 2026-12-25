@@ -366,6 +366,7 @@ async fn s1e_metastore_cas_visibility_and_distributed_ops() {
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: None,
         })
         .collect();
 
@@ -409,6 +410,7 @@ async fn s1e_metastore_cas_visibility_and_distributed_ops() {
             files: refs_v1.clone(),
             bucket_scheme_version: BUCKET_SCHEME_V1,
             pushdown: ScanPushDown::default(),
+            row_visibility: None,
             cancel: CancellationToken::new(),
         })
         .await
@@ -442,6 +444,7 @@ async fn s1e_metastore_cas_visibility_and_distributed_ops() {
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: None,
         })
         .collect();
     let agg = dispatcher
@@ -509,6 +512,7 @@ async fn s1e_metastore_cas_visibility_and_distributed_ops() {
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: None,
         })
         .collect();
     let right_inst: Vec<_> = right_assign
@@ -522,6 +526,7 @@ async fn s1e_metastore_cas_visibility_and_distributed_ops() {
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: None,
         })
         .collect();
     let join = dispatcher
@@ -559,6 +564,7 @@ async fn s1e_metastore_cas_visibility_and_distributed_ops() {
             }],
             bucket_scheme_version: BUCKET_SCHEME_V1,
             pushdown: ScanPushDown::default(),
+            row_visibility: None,
             cancel: CancellationToken::new(),
         })
         .await
@@ -641,6 +647,7 @@ async fn s1e_metastore_cas_visibility_and_distributed_ops() {
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: None,
         })
         .collect();
     let dist2 = dispatcher

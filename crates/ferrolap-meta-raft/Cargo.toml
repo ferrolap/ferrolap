@@ -12,6 +12,7 @@ description = "Raft MetaStore: openraft log/state machine, tonic RaftService/KvA
 async-trait = { workspace = true }
 bytes = { workspace = true }
 ferrolap-catalog = { workspace = true }
+ferrolap-common = { workspace = true }
 ferrolap-meta-local = { workspace = true }
 futures = { workspace = true }
 openraft = { workspace = true }

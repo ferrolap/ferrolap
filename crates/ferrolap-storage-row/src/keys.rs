@@ -17,6 +17,23 @@ pub fn pk_converter(table: &TableMeta, schema: &SchemaRef) -> Result<RowConverte
     RowConverter::new(fields).map_err(|err| Error::internal(format!("主键 RowConverter: {err}")))
 }
 
+/// 为表的主键前 `prefix_len` 列建立 `RowConverter`（用于复合主键前缀裁剪）。
+pub fn pk_prefix_converter(
+    table: &TableMeta,
+    schema: &SchemaRef,
+    prefix_len: usize,
+) -> Result<RowConverter> {
+    let fields = pk_sort_fields(table, schema)?;
+    if prefix_len == 0 || prefix_len > fields.len() {
+        return Err(Error::internal(format!(
+            "非法主键前缀长度 {prefix_len}（主键共 {} 列）",
+            fields.len()
+        )));
+    }
+    RowConverter::new(fields.into_iter().take(prefix_len).collect())
+        .map_err(|err| Error::internal(format!("主键前缀 RowConverter: {err}")))
+}
+
 /// 主键列在表 schema 中的下标（按 `primary_key` 顺序）。
 pub fn pk_indices(table: &TableMeta, schema: &SchemaRef) -> Result<Vec<usize>> {
     let mut indices = Vec::with_capacity(table.primary_key.len());
