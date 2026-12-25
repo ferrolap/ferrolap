@@ -125,7 +125,7 @@ Stream Load 两阶段提交**待 Wei 决定**，其所依赖的 #110 暂缓；St
 
 | 部件 | `main` 上的状态 |
 | --- | --- |
-| `ferrolap-meta-raft` | 已合入：openraft 日志与状态机、tonic 服务、`MetaClient`（S1-C1 #193、S1-C2 #225），动态成员变更与集群状态导出（S1-C3 #238）。Raft 元数据指标与 `MetaClient::watch` 切主自动续订（S1-C4 #275） |
+| `ferrolap-meta-raft` | 已合入：openraft 日志与状态机、tonic 服务、`MetaClient`（S1-C1 #193、S1-C2 #225），动态成员变更与集群状态导出（S1-C3 #238）。Raft 元数据指标与 `MetaClient::watch` 切主自动续订已合入（S1-C4 #275） |
 | 节点注册 | 已合入：`ferrolap-catalog` 的 `NodeRegistry` 维护节点信息与租约，节点状态为 `Joining`、`Active`、`Draining`、`Decommissioned`（S1-C1、S1-E3 #247） |
 | 分布式规划与调度 | 已合入：`ferrolap-query` 的 `distributed` 模块负责扫描分配、绑定 Snapshot 的计划、进程内 Exchange 与 Hash 分区 / Gather（S1-E1 / S1-E2 #205 及后续切片）；会话 SQL 经内部开关接入分布式路径（S1-E6 #216），支持的子集之外静默回退单机 |
 | 跨进程控制面 | 已合入：gRPC `FragmentControl` 服务（`SubmitFragment`、`CancelFragment`、`ReportStatus`），跨进程小结果经控制面响应携带 Arrow IPC 批次（S1-E3 #247） |
@@ -141,7 +141,7 @@ Stream Load 两阶段提交**待 Wei 决定**，其所依赖的 #110 暂缓；St
 - **层次**：表的每个版本由一个不可变 Snapshot 表示，Snapshot 引用若干 Manifest，Manifest 列出 Segment。读请求钉在某个 Snapshot 上，得到快照隔离。提交通过 `MetaStore` 一次带 `Expect` 前置条件的批量写更新表头指针。
 - **列存**：`ferrolap-storage-columnar`，Segment 为 Parquet 文件，支持明细模型。
 - **行存（HSAP v1）**：`ferrolap-storage-row`，用于主键 / 唯一键表（默认 `orientation=row`），包含 RowSegment、PkIndex、点查与墓碑删除，支持按主键的 `UPDATE` / `DELETE` 与 `REPLACE INTO`。
-- **行列混存**（`orientation=hybrid`）：建表时拒绝，**规划中**（阶段 2）。
+- **行列混存**（`orientation=hybrid`）：建表可以成功并记录元数据，查询和写入时返回 `Unsupported`（读路径见 `ferrolap-query/src/catalog.rs` 的 `check_read_model`，写路径见 `ferrolap-storage-api/src/phase0.rs`）。**规划中**（阶段 2）。
 - **分布单位**：bucket（分桶）。
 - **缓存**：快照缓存（`SnapshotCache`）、Parquet 元数据缓存（`[storage.cache] metadata_cache_size`）、行存 serving 缓存（PkIndex 解码缓存与 RowSegment 页缓存）、Iceberg 元数据缓存。列存数据块缓存**规划中**（阶段 3）。
 

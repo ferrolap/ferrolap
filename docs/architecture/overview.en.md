@@ -126,7 +126,7 @@ Without `--config`, the process only prints its version and exits.
 
 | Component | Status on `main` |
 | --- | --- |
-| `ferrolap-meta-raft` | Merged: openraft log and state machine, tonic services, `MetaClient` (S1-C1 #193, S1-C2 #225), dynamic membership changes and cluster state export (S1-C3 #238). Raft metadata metrics and automatic `MetaClient::watch` resubscription after a leader change (S1-C4 #275) |
+| `ferrolap-meta-raft` | Merged: openraft log and state machine, tonic services, `MetaClient` (S1-C1 #193, S1-C2 #225), dynamic membership changes and cluster state export (S1-C3 #238). Raft metadata metrics and automatic `MetaClient::watch` resubscription after a leader change are merged (S1-C4 #275) |
 | Node registration | Merged: `NodeRegistry` in `ferrolap-catalog` keeps node information and leases. Node states are `Joining`, `Active`, `Draining`, and `Decommissioned` (S1-C1, S1-E3 #247) |
 | Distributed planning and scheduling | Merged: the `distributed` module of `ferrolap-query` handles scan assignment, Snapshot-bound plans, in-process Exchange, and Hash partition / Gather (S1-E1 / S1-E2 #205 and later slices). Session SQL reaches the distributed path through an internal switch (S1-E6 #216); statements outside the supported subset silently fall back to standalone execution |
 | Cross-process control plane | Merged: the gRPC `FragmentControl` service (`SubmitFragment`, `CancelFragment`, `ReportStatus`). Small cross-process results are carried as Arrow IPC batches in control-plane responses (S1-E3 #247) |
@@ -142,7 +142,7 @@ So `main` cannot yet start a multi-node cluster that serves clients through `fer
 - **Layers**: each table version is represented by an immutable Snapshot. A Snapshot references Manifests, and a Manifest lists Segments. A read is pinned to one Snapshot, which gives snapshot isolation. A commit updates the table head pointer with a single `MetaStore` batch write that carries `Expect` preconditions.
 - **Column store**: `ferrolap-storage-columnar`. Segments are Parquet files. Supports the Duplicate model.
 - **Row store (HSAP v1)**: `ferrolap-storage-row`, used by Primary Key / Unique Key tables (default `orientation=row`). It includes RowSegment, PkIndex, point lookup, and tombstone deletion, and supports `UPDATE` / `DELETE` by primary key and `REPLACE INTO`.
-- **Hybrid row-column storage** (`orientation=hybrid`): rejected at table creation. **Planned** (phase 2).
+- **Hybrid row-column storage** (`orientation=hybrid`): `CREATE TABLE` succeeds and the metadata is recorded, but queries and writes return `Unsupported` (read path: `check_read_model` in `ferrolap-query/src/catalog.rs`; write path: `ferrolap-storage-api/src/phase0.rs`). **Planned** (phase 2).
 - **Distribution unit**: bucket.
 - **Caches**: snapshot cache (`SnapshotCache`), Parquet metadata cache (`[storage.cache] metadata_cache_size`), row-store serving cache (decoded PkIndex cache and RowSegment page cache), and Iceberg metadata cache. The column-store data block cache is **Planned** (phase 3).
 
