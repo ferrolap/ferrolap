@@ -2812,6 +2812,8 @@ mod s1e_distributed_tests;
 #[cfg(test)]
 mod s1l2_files_json_tests;
 #[cfg(test)]
+mod s1l3_files_csv_tests;
+#[cfg(test)]
 mod s4_gc_phase_tests;
 #[cfg(test)]
 mod s4_gc_tests;
