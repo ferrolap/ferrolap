@@ -28,7 +28,7 @@ last_updated: 2026-12-25
 - 修复只追加新提交，不 amend、不 rebase、不 force-push。
 - 分支与 `main` 冲突时，通过把 `main` 合并进分支来解决，同样只追加新提交。
 - PR 用 squash 合入 `main`。
-- 每个 PR 都要先通过只读评审。评审结论只有「通过」和「需修改」两种。
+- 每个 PR 都要先通过只读评审。评审结论只有「通过」和「需修改」两种，结论须附问题清单。
 
 ## 3. 合入前检查
 
@@ -53,13 +53,13 @@ last_updated: 2026-12-25
 
 ### 3.2 只合并了 main 的分支
 
-- 原提交已经通过完整检查、之后只合并了 `main` 的分支，只需跑受影响模块的快速检查；合入后再对 `main` 跑一次完整检查兜底。
+- 原提交已经通过完整检查、之后只合并了 `main` 的分支，只需跑受影响模块的快速检查；快速检查日志须包含 `MODE=QUICK` 和 `PASSED_FULL=<原提交>`，并用 `git show --remerge-diff` 核对合并提交。合入后再对 `main` 跑一次完整检查兜底。
 - 只要分支在原提交之后有任何新的非合并提交，就必须重跑完整检查。
-- 纯文档 PR 不跑合入后检查。
+- 纯文档 PR 不跑合入后检查（仓库内目前未另行规定纯文档 PR 的合入前检查清单）。
 
 ## 4. 已知例外：cargo-deny 与 serde_json
 
-cargo-deny 只因 `serde_json` 1.0.154 的 RUSTSEC-2026-0649、RUSTSEC-2026-0650、RUSTSEC-2026-0659 失败，并且 bans、licenses、sources 都 ok 时，算通过。
+cargo-deny（默认检查及全特性 cargo-deny / DENYALL 均适用）只因 `serde_json` 1.0.154 的 RUSTSEC-2026-0649、RUSTSEC-2026-0650、RUSTSEC-2026-0659 失败，并且 bans、licenses、sources 都 ok 时，算通过。该例外在 Wei 有新决定前有效；其他任何失败一律阻塞。
 
 暂不升级 `serde_json`，也不改 `deny.toml`。
 
@@ -75,9 +75,9 @@ cargo-deny 只因 `serde_json` 1.0.154 的 RUSTSEC-2026-0649、RUSTSEC-2026-0650
 
 ### 6.1 已批准的依赖 pin
 
-| 依赖 | 已批准的 pin | `main` 上当前情况（`c975e3c`） |
+| 依赖 | 已批准的 pin | `main` 上当前情况（`ed20160`） |
 | --- | --- | --- |
-| `arrow-flight` | `=59.3.3` | `main` 的 `Cargo.toml` 与 `Cargo.lock` 中尚无 `arrow-flight` |
+| `arrow-flight` | `=59.3.3` | `main`（`3e3cdaa`，#250）上已有；`main` 上当前为 `=59.3.3` |
 | `datafusion`（由 `ferrolap-load` 引入） | `=55.3.0` | 工作区 `Cargo.toml` 当前为 `=55.3.0`；`ferrolap-load` 当前未直接依赖 `datafusion` |
 | `aes-gcm` | `=0.11.1` | 工作区 `Cargo.toml` 当前为 `=0.11.1` |
 | `rdkafka`（可选的 `kafka` 特性） | `=0.39.0` | 工作区 `Cargo.toml` 当前为 `=0.39.0`；`ferrolap-load` 的 `kafka` 特性当前为空，`Cargo.lock` 中尚无 `rdkafka` |
@@ -118,7 +118,7 @@ cargo-deny 只因 `serde_json` 1.0.154 的 RUSTSEC-2026-0649、RUSTSEC-2026-0650
 - `COM_STMT_RESET`
 - `DphypJoinReorder`
 
-[第九批设计 §9](../design/phase1-batch9-slices.md) 把 #110、`COM_STMT_RESET`、`DphypJoinReorder` 的分类写为「严格排除」，把 #101 与 #121 写为「显式排除」（涉及付费机器资源）。
+以上各项统一以「暂缓」为准；[第九批设计 §9](../design/phase1-batch9-slices.md) 的原分类（把 #110、`COM_STMT_RESET`、`DphypJoinReorder` 写为「严格排除」，把 #101 与 #121 写为「显式排除」，涉及付费机器资源）只作参考。
 
 ### 10.2 待决定（W-1 到 W-5）
 
