@@ -203,6 +203,42 @@ pub struct LoadResponse {
     /// should publish it. Omitted for `Label Already Exists` at begin, when
     /// there are no filtered rows, and when the write did not succeed.
     pub error_url: Option<String>,
+    /// Phase timings for `/metrics`. Internal only; never serialized.
+    pub phases: LoadPhaseDurations,
+}
+
+/// Wall time of the three Stream Load phases, kept inside the process for
+/// `OpsMetrics`. It is not part of the HTTP JSON body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadPhaseDurations {
+    /// Reading the request body and decoding rows.
+    pub read: Duration,
+    /// Writing segments and flushing them to object storage.
+    pub write: Duration,
+    /// Committing and publishing the transaction.
+    pub commit: Duration,
+    /// True once this attempt has begun a transaction. Attempts rejected
+    /// before `begin` leave it false.
+    pub transaction_started: bool,
+}
+
+#[derive(Default)]
+struct PhaseClock {
+    read: Duration,
+    write: Duration,
+    commit: Duration,
+    transaction_started: bool,
+}
+
+impl PhaseClock {
+    fn snapshot(&self) -> LoadPhaseDurations {
+        LoadPhaseDurations {
+            read: self.read,
+            write: self.write,
+            commit: self.commit,
+            transaction_started: self.transaction_started,
+        }
+    }
 }
 
 impl LoadResponse {
@@ -225,6 +261,7 @@ impl LoadResponse {
             existing_job_status: None,
             warnings: Vec::new(),
             error_url: None,
+            phases: LoadPhaseDurations::default(),
         }
     }
 
@@ -329,6 +366,22 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send,
     E: std::fmt::Display,
 {
+    let mut clock = PhaseClock::default();
+    run_stream_load_timed(transactions, table_handle, committer, job, body, &mut clock).await
+}
+
+async fn run_stream_load_timed<S, E>(
+    transactions: &dyn TxnManager,
+    table_handle: Arc<dyn TableHandle>,
+    committer: &dyn Committer,
+    job: StreamLoadJob,
+    body: S,
+    clock: &mut PhaseClock,
+) -> LoadResponse
+where
+    S: Stream<Item = Result<Bytes, E>> + Send,
+    E: std::fmt::Display,
+{
     let started = Instant::now();
     let label = job.options.label.clone().unwrap_or_else(generated_label);
     let mut warnings = job.options.warnings.clone();
@@ -359,6 +412,7 @@ where
             None,
             started,
             None,
+            clock,
         );
     }
 
@@ -397,6 +451,7 @@ where
                     Some(existing_job_status(state).to_owned()),
                     started,
                     None,
+                    clock,
                 );
             }
             return finish(
@@ -414,9 +469,11 @@ where
                 None,
                 started,
                 None,
+                clock,
             );
         }
     };
+    clock.transaction_started = true;
 
     let deadline = Instant::now()
         .checked_add(job.options.timeout)
@@ -445,7 +502,8 @@ where
         put_delay,
         put_error: put_error.as_deref(),
     };
-    let mut writer = match table_handle
+    let open_started = Instant::now();
+    let opened = table_handle
         .writer(
             handle.txn(),
             WriteOptions {
@@ -455,8 +513,9 @@ where
                 deadline: Some(deadline),
             },
         )
-        .await
-    {
+        .await;
+    clock.write += open_started.elapsed();
+    let mut writer = match opened {
         Ok(writer) => Some(writer),
         Err(error) => {
             return abort_response(
@@ -475,6 +534,7 @@ where
                 None,
                 started,
                 &mut logs,
+                clock,
             )
             .await;
         }
@@ -486,7 +546,7 @@ where
         bytes: 0,
         errors: Vec::new(),
     };
-    let decoded = decode_and_write(&job, &mut writer, &mut stats, logs.log, body).await;
+    let decoded = decode_and_write(&job, &mut writer, &mut stats, logs.log, body, clock).await;
     if let Err(message) = decoded {
         let _ = abort_writer(&mut writer).await;
         return abort_response(
@@ -500,6 +560,7 @@ where
             None,
             started,
             &mut logs,
+            clock,
         )
         .await;
     }
@@ -516,10 +577,14 @@ where
             None,
             started,
             &mut logs,
+            clock,
         )
         .await;
     };
-    let pending = match writer.finish().await {
+    let finish_started = Instant::now();
+    let finished = writer.finish().await;
+    clock.write += finish_started.elapsed();
+    let pending = match finished {
         Ok(pending) => pending,
         Err(error) => {
             return abort_response(
@@ -533,14 +598,17 @@ where
                 None,
                 started,
                 &mut logs,
+                clock,
             )
             .await;
         }
     };
 
+    let commit_started = Instant::now();
     if let Some(hook) = &job.before_commit
         && let Err(error) = hook(handle.clone()).await
     {
+        clock.commit += commit_started.elapsed();
         return abort_response(
             transactions,
             handle,
@@ -552,14 +620,18 @@ where
             None,
             started,
             &mut logs,
+            clock,
         )
         .await;
     }
 
+    let save_started = Instant::now();
     let outcome = logs.save().await;
+    clock.write += save_started.elapsed();
     fill_ext(&mut ext, &stats, logs.warnings, &outcome.error_log_ref);
     // #141: a missing transaction put is non-retryable Internal. The load is
     // still PREPARE here, so abort it and return Fail.
+    let commit_started = Instant::now();
     let extras = match transactions.commit_extras_with_ext(&handle, ext.encode()) {
         Ok(extras) => extras,
         Err(error) => {
@@ -574,11 +646,14 @@ where
                 None,
                 started,
                 &mut logs,
+                clock,
             )
             .await;
         }
     };
-    match committer.commit(job.table.id, pending, extras).await {
+    let committed = committer.commit(job.table.id, pending, extras).await;
+    clock.commit += commit_started.elapsed();
+    match committed {
         Ok(CommitOutcome::Committed(result)) => {
             let txn_id = handle.txn().0;
             transactions.on_committed(handle, &CommittedVersion::from(&result));
@@ -592,6 +667,7 @@ where
                 None,
                 started,
                 outcome.url.clone(),
+                clock,
             )
         }
         Ok(CommitOutcome::PreconditionFailed { key, actual }) => {
@@ -609,6 +685,7 @@ where
                     None,
                     started,
                     outcome.url.clone(),
+                    clock,
                 ),
                 TxnConflict::LabelTaken => {
                     abort_response(
@@ -622,6 +699,7 @@ where
                         None,
                         started,
                         &mut logs,
+                        clock,
                     )
                     .await
                 }
@@ -637,6 +715,7 @@ where
                         None,
                         started,
                         &mut logs,
+                        clock,
                     )
                     .await
                 }
@@ -654,6 +733,7 @@ where
                 None,
                 started,
                 &mut logs,
+                clock,
             )
             .await
         }
@@ -666,6 +746,7 @@ async fn decode_and_write<S, E>(
     stats: &mut Stats,
     log: &mut ErrorLog,
     body: S,
+    clock: &mut PhaseClock,
 ) -> Result<(), String>
 where
     S: Stream<Item = Result<Bytes, E>> + Send,
@@ -673,35 +754,102 @@ where
 {
     match &job.options.format {
         LoadFormat::Csv(dialect) => {
-            let mut parser = CsvParser::new(dialect.clone()).map_err(|error| error.to_string())?;
+            let parse_started = Instant::now();
+            let parser = CsvParser::new(dialect.clone());
+            clock.read += parse_started.elapsed();
+            let mut parser = parser.map_err(|error| error.to_string())?;
             let mut body = std::pin::pin!(body);
             let mut batch = Vec::new();
             let mut batch_bytes = 0usize;
-            while let Some(chunk) = body.next().await {
+            loop {
+                let read_started = Instant::now();
+                let chunk = body.next().await;
+                clock.read += read_started.elapsed();
+                let Some(chunk) = chunk else {
+                    break;
+                };
                 let chunk = read_chunk(job, stats, chunk)?;
+                let parse_started = Instant::now();
                 let rows = parser.push(&chunk);
-                push_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows)
-                    .await?;
+                clock.read += parse_started.elapsed();
+                push_decoded_batch(
+                    job,
+                    writer,
+                    stats,
+                    log,
+                    &mut batch,
+                    &mut batch_bytes,
+                    rows,
+                    clock,
+                )
+                .await?;
             }
+            let parse_started = Instant::now();
             let rows = parser.finish();
-            push_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows).await?;
-            flush_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes).await?;
+            clock.read += parse_started.elapsed();
+            push_decoded_batch(
+                job,
+                writer,
+                stats,
+                log,
+                &mut batch,
+                &mut batch_bytes,
+                rows,
+                clock,
+            )
+            .await?;
+            flush_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, clock)
+                .await?;
             Ok(())
         }
         LoadFormat::Json(mode) => {
+            let parse_started = Instant::now();
             let mut parser = JsonParser::new(*mode, &job.table, &job.options.binding);
+            clock.read += parse_started.elapsed();
             let mut body = std::pin::pin!(body);
             let mut batch = Vec::new();
             let mut batch_bytes = 0usize;
-            while let Some(chunk) = body.next().await {
+            loop {
+                let read_started = Instant::now();
+                let chunk = body.next().await;
+                clock.read += read_started.elapsed();
+                let Some(chunk) = chunk else {
+                    break;
+                };
                 let chunk = read_chunk(job, stats, chunk)?;
-                let rows = parser.push(&chunk)?;
-                push_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows)
-                    .await?;
+                let parse_started = Instant::now();
+                let rows = parser.push(&chunk);
+                clock.read += parse_started.elapsed();
+                let rows = rows?;
+                push_decoded_batch(
+                    job,
+                    writer,
+                    stats,
+                    log,
+                    &mut batch,
+                    &mut batch_bytes,
+                    rows,
+                    clock,
+                )
+                .await?;
             }
-            let rows = parser.finish()?;
-            push_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, rows).await?;
-            flush_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes).await?;
+            let parse_started = Instant::now();
+            let rows = parser.finish();
+            clock.read += parse_started.elapsed();
+            let rows = rows?;
+            push_decoded_batch(
+                job,
+                writer,
+                stats,
+                log,
+                &mut batch,
+                &mut batch_bytes,
+                rows,
+                clock,
+            )
+            .await?;
+            flush_decoded_batch(job, writer, stats, log, &mut batch, &mut batch_bytes, clock)
+                .await?;
             Ok(())
         }
     }
@@ -726,6 +874,7 @@ fn read_chunk<E: std::fmt::Display>(
     Ok(chunk)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn push_decoded_batch(
     job: &StreamLoadJob,
     writer: &mut Option<Box<dyn TableWriter>>,
@@ -734,6 +883,7 @@ async fn push_decoded_batch(
     batch: &mut Vec<CsvRow>,
     batch_bytes: &mut usize,
     rows: Vec<CsvRow>,
+    clock: &mut PhaseClock,
 ) -> Result<(), String> {
     for row in rows {
         *batch_bytes = batch_bytes.saturating_add(row_payload(&row));
@@ -747,7 +897,7 @@ async fn push_decoded_batch(
         // counts: `convert_chunk` applies the filter ratio in row order and
         // stops at the same row either way.
         if batch.len() >= BATCH_ROWS || *batch_bytes >= MAX_RECORD_BYTES {
-            flush_decoded_batch(job, writer, stats, log, batch, batch_bytes).await?;
+            flush_decoded_batch(job, writer, stats, log, batch, batch_bytes, clock).await?;
         }
     }
     Ok(())
@@ -760,13 +910,14 @@ async fn flush_decoded_batch(
     log: &mut ErrorLog,
     batch: &mut Vec<CsvRow>,
     batch_bytes: &mut usize,
+    clock: &mut PhaseClock,
 ) -> Result<(), String> {
     if batch.is_empty() {
         return Ok(());
     }
     #[cfg(test)]
     note_flushed_batch(batch.len(), *batch_bytes);
-    write_rows(job, writer, stats, log, batch).await?;
+    write_rows(job, writer, stats, log, batch, clock).await?;
     *batch_bytes = 0;
     Ok(())
 }
@@ -793,9 +944,11 @@ async fn write_rows(
     stats: &mut Stats,
     log: &mut ErrorLog,
     rows: &mut Vec<crate::csv::CsvRow>,
+    clock: &mut PhaseClock,
 ) -> Result<(), String> {
     let mut chunk = std::mem::take(rows);
-    let outcome = convert_chunk(
+    let convert_started = Instant::now();
+    let converted = convert_chunk(
         &mut chunk,
         &job.table,
         &job.options.binding,
@@ -805,7 +958,9 @@ async fn write_rows(
         stats.loaded,
         10usize.saturating_sub(stats.errors.len()),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string());
+    clock.read += convert_started.elapsed();
+    let outcome = converted?;
     stats.filtered = stats.filtered.saturating_add(outcome.filtered);
     stats.loaded = stats.loaded.saturating_add(outcome.loaded);
     let room = 10usize.saturating_sub(stats.errors.len());
@@ -824,10 +979,10 @@ async fn write_rows(
         let Some(writer) = writer.as_mut() else {
             return Err("stream load writer is closed".to_owned());
         };
-        writer
-            .write(batch)
-            .await
-            .map_err(|error| error.to_string())?;
+        let write_started = Instant::now();
+        let written = writer.write(batch).await;
+        clock.write += write_started.elapsed();
+        written.map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -935,6 +1090,7 @@ fn finish(
     existing_job_status: Option<String>,
     started: Instant,
     error_url: Option<String>,
+    clock: &PhaseClock,
 ) -> LoadResponse {
     LoadResponse {
         txn_id,
@@ -951,6 +1107,7 @@ fn finish(
         existing_job_status,
         warnings: warnings.to_vec(),
         error_url,
+        phases: clock.snapshot(),
     }
 }
 
@@ -975,8 +1132,11 @@ async fn abort_response(
     existing_job_status: Option<String>,
     started: Instant,
     logs: &mut LogSession<'_>,
+    clock: &mut PhaseClock,
 ) -> LoadResponse {
+    let save_started = Instant::now();
     let outcome = logs.save().await;
+    clock.write += save_started.elapsed();
     let txn_id = handle.txn().0;
     fill_ext(ext, stats, logs.warnings, &outcome.error_log_ref);
     let mut message = join_message(reason, logs.warnings, &stats.errors);
@@ -1012,6 +1172,7 @@ async fn abort_response(
         existing_job_status,
         started,
         outcome.url,
+        clock,
     )
 }
 
@@ -1062,6 +1223,7 @@ mod tests {
             existing_job_status: None,
             warnings: Vec::new(),
             error_url: None,
+            phases: LoadPhaseDurations::default(),
         };
         let json: serde_json::Value = serde_json::from_str(&response.to_json()).unwrap();
         assert_eq!(json["Status"], "Label Already Exists");
@@ -1132,6 +1294,7 @@ mod tests {
             put_delay: Duration::ZERO,
             put_error: None,
         };
+        let mut clock = PhaseClock::default();
         let response = abort_response(
             &manager,
             handle,
@@ -1143,6 +1306,7 @@ mod tests {
             None,
             Instant::now(),
             &mut logs,
+            &mut clock,
         )
         .await;
         assert_eq!(response.status, LoadStatus::Fail);
