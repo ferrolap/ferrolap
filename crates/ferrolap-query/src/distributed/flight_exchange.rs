@@ -405,6 +405,10 @@ pub struct FlightExchangeService {
     registry: Arc<Mutex<ChannelRegistry>>,
     target_batch_bytes: usize,
     default_capacity: usize,
+    /// 已接受（ticket 有效且通道已注册）的 `do_put` 次数。
+    do_put_streams: Arc<std::sync::atomic::AtomicU64>,
+    /// 已接受（ticket 有效且通道已注册）的 `do_get` 次数。
+    do_get_streams: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for FlightExchangeService {
@@ -421,6 +425,8 @@ impl FlightExchangeService {
             registry: Arc::new(Mutex::new(ChannelRegistry::default())),
             target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
             default_capacity: DEFAULT_EXCHANGE_CHANNEL_CAPACITY,
+            do_put_streams: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            do_get_streams: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -478,27 +484,16 @@ impl FlightExchangeService {
         reg.cancel_query(query_id);
     }
 
-    /// Takes the sending half of a registered channel for in-process publication.
-    ///
-    /// Stage B: a compute node that produced batches locally (scan / partial
-    /// aggregate) writes them straight into its own `FlightExchangeService`
-    /// channel, and the coordinator (or a downstream node) pulls them with
-    /// `do_get`. Returns `ErrorKind::InvalidArgument` when the channel is
-    /// unknown, `ErrorKind::Cancelled` when it was cancelled, and
-    /// `ErrorKind::Conflict` when a sender is already attached.
-    pub async fn take_local_sender(
-        &self,
-        query_id: QueryId,
-        fragment_id: FragmentId,
-        partition_id: u32,
-    ) -> Result<(mpsc::Sender<Result<RecordBatch>>, CancellationToken)> {
-        let key = ExchangeChannelKey {
-            query_id,
-            fragment_id,
-            partition_id,
-        };
-        let mut reg = self.registry.lock().await;
-        reg.take_sender(key).map_err(status_to_error)
+    /// Number of `do_put` streams accepted by this service (diagnostics / acceptance tests).
+    pub fn do_put_stream_count(&self) -> u64 {
+        self.do_put_streams
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Number of `do_get` streams accepted by this service (diagnostics / acceptance tests).
+    pub fn do_get_stream_count(&self) -> u64 {
+        self.do_get_streams
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Returns the number of currently pending channel entries in the registry.
@@ -633,6 +628,8 @@ impl FlightService for FlightExchangeService {
             let mut reg = self.registry.lock().await;
             reg.take_receiver(key)?
         };
+        self.do_get_streams
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = StreamFinishGuard::new(self.registry.clone(), key, cancel.clone());
         let batch_stream = stream::unfold(
             (rx, cancel, Some(guard)),
@@ -712,6 +709,8 @@ impl FlightService for FlightExchangeService {
             let mut reg = self.registry.lock().await;
             reg.take_sender(key)?
         };
+        self.do_put_streams
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = StreamFinishGuard::new(self.registry.clone(), key, cancel.clone());
 
         let result_stream = stream::once(async move {

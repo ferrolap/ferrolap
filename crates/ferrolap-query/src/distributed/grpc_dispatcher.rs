@@ -40,14 +40,14 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Code, Request as TonicRequest, Response as TonicResponse, Status};
 use tonic_prost::ProstCodec;
 
-use crate::distributed::flight_exchange::{
-    DEFAULT_EXCHANGE_CHANNEL_CAPACITY, ExchangeTicket, FlightExchangeClient,
-    FlightExchangeService, build_flight_addr_map,
-};
 use crate::distributed::codec::{FORMAT_VERSION, decode_fragment_spec, encode_fragment_spec};
 use crate::distributed::compute::{ComputeExecRequest, ComputeExecutor, ComputeScanResult};
 use crate::distributed::dispatcher::{
     CancelReason, FragmentDispatcher, InstanceAssignment, QueryExecResult, QueryHandle, Stage2Op,
+};
+use crate::distributed::flight_exchange::{
+    DEFAULT_EXCHANGE_CHANNEL_CAPACITY, ExchangeTicket, FlightExchangeBridge, FlightExchangeClient,
+    FlightExchangeService, build_flight_addr_map,
 };
 use crate::distributed::fragment::{
     FragmentId, FragmentKind, FragmentSpec, FragmentSpecDag, OutputPartitioning,
@@ -119,7 +119,9 @@ impl FlightPublishPlan {
     }
 
     fn decode_header(s: &str) -> std::result::Result<Self, Status> {
-        let bad = |what: &str| Status::invalid_argument(format!("invalid flight exchange header: {what}"));
+        let bad = |what: &str| {
+            Status::invalid_argument(format!("invalid flight exchange header: {what}"))
+        };
         let parts: Vec<&str> = s.split(';').collect();
         if parts.len() != 8 || parts[0] != "v1" {
             return Err(bad("expected 8 ';'-separated fields starting with v1"));
@@ -141,7 +143,9 @@ impl FlightPublishPlan {
         }
         let sender_node = parts[5].parse::<u64>().map_err(|_| bad("sender node"))?;
         let epoch = parts[6].parse::<u64>().map_err(|_| bad("epoch"))?;
-        let channel_fragment = parts[7].parse::<u32>().map_err(|_| bad("channel fragment"))?;
+        let channel_fragment = parts[7]
+            .parse::<u32>()
+            .map_err(|_| bad("channel fragment"))?;
         Ok(Self {
             flight_addr,
             partitions,
@@ -838,7 +842,10 @@ impl FragmentControlService {
 
         if let Some(plan) = flight_plan {
             // S1-E4 阶段 B：结果发布到本节点 Flight 数据面，控制面响应只带元数据。
-            if let Err(err) = self.publish_result_over_flight(&query_id_for_flight, &plan, &scan_result, &token).await {
+            if let Err(err) = self
+                .publish_result_over_flight(&query_id_for_flight, &plan, &scan_result, &token)
+                .await
+            {
                 let is_cancelled = *err.kind() == ErrorKind::Cancelled || token.is_cancelled();
                 let final_state = if is_cancelled {
                     FragmentExecState::Cancelled
@@ -901,7 +908,8 @@ impl FragmentControlService {
         let query_id = *query_id;
         let fragment_id = FragmentId(plan.channel_fragment);
         let partitions = plan.partitions as usize;
-        let per_partition: Vec<Vec<RecordBatch>> = if plan.key_columns.is_empty() || partitions == 1 {
+        let per_partition: Vec<Vec<RecordBatch>> = if plan.key_columns.is_empty() || partitions == 1
+        {
             let mut parts: Vec<Vec<RecordBatch>> = (0..partitions).map(|_| Vec::new()).collect();
             parts[0] = result
                 .batches
@@ -940,39 +948,61 @@ impl FragmentControlService {
                 .await?;
         }
 
-        let mut senders = Vec::with_capacity(partitions);
-        for p in 0..partitions {
-            senders.push(
-                flight
-                    .take_local_sender(query_id, fragment_id, p as u32)
-                    .await?,
+        // 发送侧：生产者实例经 `FlightExchangeBridge::open_remote_sender` 取得本地有界句柄，
+        // 后台任务用 `FlightExchangeClient::push` 通过 `do_put` 推送到计划中的目标 Flight 地址
+        // （本 leaf 的 `InstanceAssignment.node` 对应节点登记的 `NodeAddrs::flight`）。
+        let bridge = FlightExchangeBridge::new(FlightExchangeClient::new());
+        let mut tasks = Vec::with_capacity(partitions);
+        for (p, batches) in per_partition.into_iter().enumerate() {
+            let ticket = ExchangeTicket::new(
+                query_id,
+                fragment_id,
+                p as u32,
+                NodeId(plan.sender_node),
+                plan.epoch,
             );
-        }
-
-        let publish_cancel = token.clone();
-        let task = tokio::spawn(async move {
-            for ((tx, chan_cancel), batches) in senders.into_iter().zip(per_partition) {
+            let bridged = bridge.open_remote_sender(
+                query_id,
+                plan.flight_addr.clone(),
+                ticket,
+                DEFAULT_EXCHANGE_CHANNEL_CAPACITY,
+                token.child_token(),
+            );
+            let producer_cancel = token.clone();
+            let flight_for_task = flight.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut failed = false;
                 for batch in batches {
-                    if publish_cancel.is_cancelled() || chan_cancel.is_cancelled() {
-                        return;
+                    if producer_cancel.is_cancelled() {
+                        failed = true;
+                        break;
                     }
-                    tokio::select! {
-                        biased;
-                        _ = publish_cancel.cancelled() => return,
-                        _ = chan_cancel.cancelled() => return,
-                        sent = tx.send(Ok(batch)) => {
-                            if sent.is_err() {
-                                break;
-                            }
-                        }
+                    if bridged.handle.send_batch(batch).await.is_err() {
+                        failed = true;
+                        break;
                     }
                 }
-                // Dropping `tx` ends this partition stream for the `do_get` reader.
-            }
-        });
-        let mut pubs = self.publishers.lock().unwrap_or_else(PoisonError::into_inner);
+                if !failed {
+                    let _ = bridged.handle.send_eos().await;
+                }
+                // 释放本地发送端，使 push 在出错路径上也能结束请求流。
+                drop(bridged.handle);
+                if let Err(err) = bridged.task.await.unwrap_or_else(|e| {
+                    Err(Error::internal(format!("flight push task failed: {e}")))
+                }) {
+                    // 推送失败：取消该查询在本节点的 Flight 通道，使协调端 `do_get` 以错误结束而不是悬挂。
+                    if *err.kind() != ErrorKind::Cancelled {
+                        flight_for_task.cancel_query(query_id).await;
+                    }
+                }
+            }));
+        }
+        let mut pubs = self
+            .publishers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         pubs.retain(|h| !h.is_finished());
-        pubs.push(task);
+        pubs.extend(tasks);
         Ok(())
     }
 
@@ -1397,7 +1427,8 @@ impl FragmentControlClient {
                 .map_err(|err| {
                     Error::invalid_argument(format!("invalid flight exchange header: {err}"))
                 })?;
-            req.metadata_mut().insert(HEADER_FLIGHT_EXCHANGE, header_val);
+            req.metadata_mut()
+                .insert(HEADER_FLIGHT_EXCHANGE, header_val);
         }
         let codec = ProstCodec::<BytesMsg, BytesMsg>::default();
         let resp: TonicResponse<BytesMsg> = self
@@ -1513,6 +1544,14 @@ impl GrpcFragmentDispatcher {
         dispatcher
     }
 
+    /// 登记 / 覆盖某个计算节点的 Flight 数据面地址（测试与内部编排使用）。
+    pub fn set_flight_addr(&self, node: NodeId, flight_addr: impl Into<String>) {
+        self.flight_addrs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(node, flight_addr.into());
+    }
+
     /// 经 Flight 数据面成功拉取的分区流数量。
     pub fn flight_stream_count(&self) -> u64 {
         self.flight_streams
@@ -1622,7 +1661,9 @@ impl GrpcFragmentDispatcher {
         let estimated: u64 = prepared
             .iter()
             .flat_map(|leaf| match &leaf.spec.kind {
-                FragmentKind::ScanLeaf { files, .. } => files.iter().map(|f| f.size).collect::<Vec<_>>(),
+                FragmentKind::ScanLeaf { files, .. } => {
+                    files.iter().map(|f| f.size).collect::<Vec<_>>()
+                }
                 _ => Vec::new(),
             })
             .sum();
@@ -1919,7 +1960,8 @@ async fn submit_and_pull_leaf(
         pulls.push(tokio::spawn(async move {
             let (tx, mut rx) = tokio::sync::mpsc::channel(DEFAULT_EXCHANGE_CHANNEL_CAPACITY);
             let pull_cancel = cancel_p.clone();
-            let pull = tokio::spawn(async move { client.pull(&addr, &ticket, tx, pull_cancel).await });
+            let pull =
+                tokio::spawn(async move { client.pull(&addr, &ticket, tx, pull_cancel).await });
             let mut batches = Vec::new();
             while let Some(msg) = rx.recv().await {
                 match msg {
@@ -2038,7 +2080,11 @@ async fn run_remote_hash_join(
     for handle in handles {
         match handle.await {
             Ok(Ok((side, res))) => {
-                let target = if side == 0 { &mut left_parts } else { &mut right_parts };
+                let target = if side == 0 {
+                    &mut left_parts
+                } else {
+                    &mut right_parts
+                };
                 for (p, batches) in res.partitions.into_iter().enumerate() {
                     if p < n {
                         target[p].extend(batches);
@@ -2061,7 +2107,13 @@ async fn run_remote_hash_join(
         }
     }
     if let Some(err) = first_err {
-        cancel_remote_nodes(query_id, &unique_addrs, &clients, CancelReason::FragmentFailed).await;
+        cancel_remote_nodes(
+            query_id,
+            &unique_addrs,
+            &clients,
+            CancelReason::FragmentFailed,
+        )
+        .await;
         return Err(err);
     }
     if cancel.is_cancelled() {
@@ -2094,6 +2146,7 @@ async fn run_remote_hash_join(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_remote_query(
     query_id: QueryId,
     prepared: Vec<PreparedRemoteLeaf>,
@@ -2170,7 +2223,13 @@ async fn run_remote_query(
     }
 
     if let Some(err) = first_err {
-        cancel_remote_nodes(query_id, &unique_addrs, &clients, CancelReason::FragmentFailed).await;
+        cancel_remote_nodes(
+            query_id,
+            &unique_addrs,
+            &clients,
+            CancelReason::FragmentFailed,
+        )
+        .await;
         return Err(err);
     }
     if cancel.is_cancelled() {
@@ -2581,11 +2640,22 @@ mod tests {
         assert!((file.size as usize) < MAX_CONTROL_RESULT_BYTES);
 
         let executor = Arc::new(ComputeExecutor::new("c1", Arc::clone(&store)));
-        let handle = FragmentControlServerHandle::start_on(executor, None)
-            .await
-            .unwrap();
+        // S1-E4 阶段 B：估算结果超过 1 MiB 内联阈值，改经 Flight 数据面传输。
+        let flight = crate::distributed::flight_exchange::FlightExchangeServerHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let handle = FragmentControlServerHandle::start_on_with_flight(
+            executor,
+            None,
+            Some((flight.service().clone(), flight.endpoint())),
+        )
+        .await
+        .unwrap();
         let dispatcher =
             GrpcFragmentDispatcher::new(HashMap::from([(NodeId(1), handle.addr().to_string())]));
+        dispatcher.set_flight_addr(NodeId(1), flight.endpoint());
 
         let snapshot = TableSnapshotRef {
             table_id: TableId(1),
@@ -2617,8 +2687,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn oversized_result_above_16mib_returns_resource_exhausted_at_app_layer() {
-        // 构造约 17 MiB 的单批 Arrow IPC 结果，验证应用层在编码前判定并返回 ResourceExhausted。
+    async fn oversized_result_above_16mib_is_returned_over_flight() {
+        // 构造约 17 MiB 的单批 Arrow IPC 结果，验证阶段 B 经 Flight 数据面返回完整结果。
         let store: SharedObjectStore = Arc::new(InMemory::new());
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -2640,11 +2710,22 @@ mod tests {
         assert!(file.size as usize > MAX_CONTROL_RESULT_BYTES);
 
         let executor = Arc::new(ComputeExecutor::new("c1", Arc::clone(&store)));
-        let handle = FragmentControlServerHandle::start_on(executor, None)
-            .await
-            .unwrap();
+        // S1-E4 阶段 B：估算结果超过 1 MiB 内联阈值，改经 Flight 数据面传输。
+        let flight = crate::distributed::flight_exchange::FlightExchangeServerHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let handle = FragmentControlServerHandle::start_on_with_flight(
+            executor,
+            None,
+            Some((flight.service().clone(), flight.endpoint())),
+        )
+        .await
+        .unwrap();
         let dispatcher =
             GrpcFragmentDispatcher::new(HashMap::from([(NodeId(1), handle.addr().to_string())]));
+        dispatcher.set_flight_addr(NodeId(1), flight.endpoint());
 
         let snapshot = TableSnapshotRef {
             table_id: TableId(1),
@@ -2658,19 +2739,21 @@ mod tests {
             vec![(NodeId(1), vec![file])],
             ScanPushDown::default(),
         );
-        let err = dispatcher
+        // S1-E4 阶段 B：超过 16 MiB 的结果不再受控制面内联上限约束，经 Flight 数据面完整返回。
+        let res = dispatcher
             .exec(QueryId(43), &dag, &assignments)
             .await
             .unwrap()
             .join()
             .await
-            .unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::ResourceExhausted);
-        assert!(
-            err.message().contains("MAX_CONTROL_RESULT_BYTES"),
-            "expected application-layer limit error, got: {}",
-            err.message()
+            .unwrap();
+        assert_eq!(res.gathered.len(), 1);
+        assert_eq!(res.gathered[0].num_rows(), rows);
+        assert_eq!(
+            batch_row_fingerprints(&res.gathered[0]).unwrap(),
+            batch_row_fingerprints(&batch).unwrap()
         );
+        assert!(dispatcher.flight_stream_count() > 0);
 
         handle.shutdown().await;
     }
@@ -2829,15 +2912,28 @@ mod tests {
         let f1 = put_mem_ipc(&store, "data/p1.ipc", &b1).await;
         let f2 = put_mem_ipc(&store, "data/p2.ipc", &b2).await;
 
-        let s1 = FragmentControlServerHandle::start_on(
-            Arc::new(ComputeExecutor::new("c1", Arc::clone(&store))),
-            None,
+        // S1-E4 阶段 B：hash shuffle 结果经各节点 Flight 数据面传输。
+        let f1s = crate::distributed::flight_exchange::FlightExchangeServerHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
         )
         .await
         .unwrap();
-        let s2 = FragmentControlServerHandle::start_on(
+        let f2s = crate::distributed::flight_exchange::FlightExchangeServerHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let s1 = FragmentControlServerHandle::start_on_with_flight(
+            Arc::new(ComputeExecutor::new("c1", Arc::clone(&store))),
+            None,
+            Some((f1s.service().clone(), f1s.endpoint())),
+        )
+        .await
+        .unwrap();
+        let s2 = FragmentControlServerHandle::start_on_with_flight(
             Arc::new(ComputeExecutor::new("c2", Arc::clone(&store))),
             None,
+            Some((f2s.service().clone(), f2s.endpoint())),
         )
         .await
         .unwrap();
@@ -2846,6 +2942,8 @@ mod tests {
             (NodeId(1), s1.addr().to_string()),
             (NodeId(2), s2.addr().to_string()),
         ]));
+        dispatcher.set_flight_addr(NodeId(1), f1s.endpoint());
+        dispatcher.set_flight_addr(NodeId(2), f2s.endpoint());
 
         let snapshot = TableSnapshotRef {
             table_id: TableId(7),

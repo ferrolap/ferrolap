@@ -289,10 +289,10 @@ impl ComputeNodeHandle {
     }
 
     /// 本节点 Flight 数据面服务（用于诊断注册表状态）。
-    pub fn flight_service(
-        &self,
-    ) -> Option<&ferrolap_session::distributed::FlightExchangeService> {
-        self.flight_server.as_ref().map(FlightExchangeServerHandle::service)
+    pub fn flight_service(&self) -> Option<&ferrolap_session::distributed::FlightExchangeService> {
+        self.flight_server
+            .as_ref()
+            .map(FlightExchangeServerHandle::service)
     }
 
     /// 控制面 gRPC 监听地址（`host:port`）。

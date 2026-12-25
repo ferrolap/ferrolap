@@ -856,7 +856,9 @@ pub async fn execute_distributed_hash_join_on_nodes<S: MetaStore + 'static>(
     query_id: QueryId,
 ) -> Result<RemoteJoinResult> {
     if active_nodes.is_empty() {
-        return Err(Error::unsupported("no active compute nodes for distributed hash join"));
+        return Err(Error::unsupported(
+            "no active compute nodes for distributed hash join",
+        ));
     }
     let catalog = MetaCatalogStore::new(Arc::clone(meta));
     let left = resolve_table_by_name(left_table, default_db, &catalog).await?;
@@ -873,7 +875,9 @@ pub async fn execute_distributed_hash_join_on_nodes<S: MetaStore + 'static>(
         Error::unsupported(format!("left join key {left_key} must be a BIGINT column"))
     })?;
     let (rk, _) = find_i64_column(&right, right_key).ok_or_else(|| {
-        Error::unsupported(format!("right join key {right_key} must be a BIGINT column"))
+        Error::unsupported(format!(
+            "right join key {right_key} must be a BIGINT column"
+        ))
     })?;
 
     let assigner = ConsistentHashScanAssigner;
