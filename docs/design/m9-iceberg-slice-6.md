@@ -19,6 +19,15 @@ last_updated: 2026-12-19
 > **范围**：在第五切片设计（`docs/design/m9-iceberg-slice-5.md`）§5 所列暂缓项中，挑出前置条件已全部满足、零新依赖且可与未合入第五批切片并行的子切片，并对仍暂缓项给出原因与前置条件。
 > **硬约束**：严格排除 Issue #110（多表 / 目录 2PC）；不涉及 DphypJoinReorder；不新增配置键（优先使用内部常量）；不修改 `Cargo.toml` / `Cargo.lock` / `deny.toml` / `.github/`；外部目录与外部表继续只读；Iceberg v1 继续不支持；嵌套类型继续暂缓；HTTPS/TLS 依赖继续未批准；只提供 `credential` 的 `iceberg_rest` 目录继续返回 `Unsupported`，同时提供 `token` 与 `credential` 继续返回 `InvalidArgument`。
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+>
+> 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
+>
+> | 切片 / 事项 | 当前状态 |
+> | --- | --- |
+> | M9-6A 惰性流式读取与 Parquet 投影和行组统计下推 | 已完成：#235（`e5aadea`） |
+> | M9-6B 演化外部表目录浏览一致性验收与 Iceberg 指标接入 | 已完成：#234（`c10a95a`） |
+
 ---
 
 ## 1. 基线现状与第六切片目标
