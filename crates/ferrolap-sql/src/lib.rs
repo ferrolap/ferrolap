@@ -153,6 +153,7 @@ pub struct FerrolapDialect {
     ddl: RefCell<Option<(usize, Result<Ddl>)>>,
     show_table_status: RefCell<Option<(usize, ShowTableStatus)>>,
     show_external_catalogs: Cell<Option<usize>>,
+    show_secrets: Cell<Option<usize>>,
     show_compute_nodes: Cell<Option<usize>>,
     parsing_ddl: Cell<bool>,
     tokenizing_show_like_pattern: Cell<bool>,
@@ -199,6 +200,12 @@ impl Dialect for FerrolapDialect {
             self.show_external_catalogs.set(Some(start));
             return Some(Ok(Statement::ShowVariable {
                 variable: vec![SqlIdent::new("EXTERNAL"), SqlIdent::new("CATALOGS")],
+            }));
+        }
+        if words_match_show_secrets(parser) {
+            self.show_secrets.set(Some(start));
+            return Some(Ok(Statement::ShowVariable {
+                variable: vec![SqlIdent::new("SECRETS")],
             }));
         }
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::VARIABLES]) {
@@ -327,6 +334,20 @@ fn parse_show_variables(
         global,
         session,
     })
+}
+
+fn words_match_show_secrets(parser: &mut Parser<'_>) -> bool {
+    let is_show = matches!(&parser.peek_nth_token_ref(0).token,
+        Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("SHOW"));
+    let is_secrets = matches!(&parser.peek_nth_token_ref(1).token,
+        Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("SECRETS"));
+    if is_show && is_secrets {
+        parser.next_token();
+        parser.next_token();
+        true
+    } else {
+        false
+    }
 }
 
 fn words_match_show_compute_nodes(parser: &mut Parser<'_>) -> bool {
@@ -461,6 +482,8 @@ pub enum ParsedStatement {
     ShowTableStatus(ShowTableStatus),
     /// `SHOW EXTERNAL CATALOGS`.
     ShowExternalCatalogs,
+    /// `SHOW SECRETS`.
+    ShowSecrets,
     /// Routine Load DDL or SHOW statement.
     RoutineLoad(RoutineLoadStmt),
     /// `SHOW COMPUTE NODES`.
@@ -494,34 +517,44 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
         }
         let ast = parser.parse_statement();
         let show_external = dialect.show_external_catalogs.take();
+        let show_secrets = dialect.show_secrets.take();
         let show_compute = dialect.show_compute_nodes.take();
         let statement = match (
             dialect.ddl.take(),
             dialect.show_table_status.take(),
             show_external,
+            show_secrets,
             show_compute,
         ) {
-            (Some((at, ddl)), _, _, _) if at == start => ParsedStatement::Ddl(ddl?),
-            (Some((_, Err(error))), _, _, _) => return Err(error),
-            (Some((_, Ok(_))), _, _, _) => {
+            (Some((at, ddl)), _, _, _, _) if at == start => ParsedStatement::Ddl(ddl?),
+            (Some((_, Err(error))), _, _, _, _) => return Err(error),
+            (Some((_, Ok(_))), _, _, _, _) => {
                 return Err(Error::unsupported(
                     "nested Ferrolap DDL is unsupported in M2",
                 ));
             }
-            (_, Some((at, show)), _, _) if at == start => ParsedStatement::ShowTableStatus(show),
-            (_, _, Some(at), _) if at == start => ParsedStatement::ShowExternalCatalogs,
-            (_, _, _, Some(at)) if at == start => ParsedStatement::ShowComputeNodes,
+            (_, Some((at, show)), _, _, _) if at == start => ParsedStatement::ShowTableStatus(show),
+            (_, _, Some(at), _, _) if at == start => ParsedStatement::ShowExternalCatalogs,
+            (_, _, _, Some(at), _) if at == start => ParsedStatement::ShowSecrets,
+            (_, _, _, _, Some(at)) if at == start => ParsedStatement::ShowComputeNodes,
             _ => {
                 let ast = ast.map_err(|error| Error::parse(error.to_string()))?;
                 ddl::validate_sql(&ast)?;
                 ParsedStatement::Sql(Box::new(ast))
             }
         };
+        let secret_statement = matches!(
+            &statement,
+            ParsedStatement::Ddl(Ddl::CreateSecret { .. } | Ddl::DropSecret { .. })
+        );
         statements.push(statement);
         if !matches!(parser.peek_token_ref().token, Token::SemiColon | Token::EOF) {
             let error = parser
                 .expected::<()>("end of statement", parser.peek_token())
                 .unwrap_err();
+            if secret_statement {
+                return Err(Error::parse(ddl::secret_syntax_message(&error.to_string())));
+            }
             return Err(Error::parse(error.to_string()));
         }
     }
@@ -544,6 +577,7 @@ pub fn statement_kind(sql: &str) -> StmtKind {
         ParsedStatement::RoutineLoad(_) => StmtKind::Ddl,
         ParsedStatement::ShowTableStatus(_)
         | ParsedStatement::ShowExternalCatalogs
+        | ParsedStatement::ShowSecrets
         | ParsedStatement::ShowComputeNodes => StmtKind::Other,
         ParsedStatement::Sql(ast) => match ast.as_ref() {
             Statement::Insert(_) => StmtKind::Insert,
