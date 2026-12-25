@@ -491,7 +491,9 @@ fn plan_group_sum(
     // 输出表达式名（用于重复名检查）与 distributed_sql.rs 的 classify_group_sum 对齐。
     let mut unique_keys = Vec::with_capacity(2);
 
-    let group_name = match &select.projection[0] {
+    // 分组列输出是否保留关系限定：与 classify_scan_projection 相同，
+    // 未起别名且书写列名与目录列名相同，或别名与目录列名相同，则保留限定。
+    let (group_name, group_qualified) = match &select.projection[0] {
         SelectItem::UnnamedExpr(expr) => {
             let written = extract_ident(expr, relation, &table)?;
             if !written.eq_ignore_ascii_case(&grp_meta.name) {
@@ -499,7 +501,9 @@ fn plan_group_sum(
             }
             unique_keys.push(column_schema_name(expr));
             // 未起别名时输出列名沿用书写形式（保留大小写）。
-            column_ident(expr)?.value.clone()
+            let out = column_ident(expr)?.value.clone();
+            let qualified = out == grp_meta.name;
+            (out, qualified)
         }
         SelectItem::ExprWithAlias { expr, alias } => {
             let written = extract_ident(expr, relation, &table)?;
@@ -507,7 +511,8 @@ fn plan_group_sum(
                 return None;
             }
             unique_keys.push(aliased_schema_name(expr, &alias.value));
-            alias.value.clone()
+            let qualified = alias.value == grp_meta.name;
+            (alias.value.clone(), qualified)
         }
         _ => return None,
     };
@@ -551,6 +556,11 @@ fn plan_group_sum(
     let (value_col, _) = find_i64_column(&table, &val_ident)?;
     // 重复输出表达式名时单机报错，回退单机给出原错误。
     if unique_keys.len() == 2 && unique_keys[0] == unique_keys[1] {
+        return None;
+    }
+    // 分组列输出保留限定（如 m.grp）而 SUM 输出为非限定同名（如 SUM(val) AS grp）时，
+    // 单机构造输出 Schema 报 AmbiguousColumn；回退单机给出同样错误。SUM 输出从不保留限定。
+    if group_qualified && group_name == sum_alias {
         return None;
     }
     let group_nullable = grp_meta.nullable;
@@ -1123,5 +1133,73 @@ mod tests {
         let query = parse_query("SELECT id AS x, grp AS x FROM metrics");
         let select = select_of(&query);
         assert!(classify_scan_projection(select, &table, &relation(None)).is_none());
+    }
+
+    #[test]
+    fn qualified_group_column_with_same_unqualified_sum_alias_is_rejected() {
+        let plan = |sql: &str, alias: Option<&str>| {
+            let query = parse_query(sql);
+            let select = select_of(&query);
+            let group_exprs = match &select.group_by {
+                GroupByExpr::Expressions(exprs, _) => exprs.clone(),
+                _ => panic!("expected group by expressions"),
+            };
+            plan_group_sum(select, &group_exprs, metrics_table(), &relation(alias))
+        };
+        // 评审探针：m.grp 保留限定，SUM 别名 grp 非限定，同名歧义。
+        assert!(
+            plan(
+                "SELECT m.grp, SUM(val) AS grp FROM metrics AS m GROUP BY m.grp",
+                Some("m")
+            )
+            .is_none()
+        );
+        assert!(
+            plan(
+                "SELECT m.grp, SUM(m.val) AS grp FROM metrics AS m GROUP BY m.grp",
+                Some("m")
+            )
+            .is_none()
+        );
+        // 表名限定同样保留限定。
+        assert!(
+            plan(
+                "SELECT metrics.grp, SUM(val) AS grp FROM metrics GROUP BY metrics.grp",
+                None
+            )
+            .is_none()
+        );
+        // 别名与目录列名相同：输出仍保留限定。
+        assert!(
+            plan(
+                "SELECT m.grp AS grp, SUM(val) AS grp FROM metrics AS m GROUP BY m.grp",
+                Some("m")
+            )
+            .is_none()
+        );
+        // 分组列别名不同于目录列名：输出非限定，两个非限定同名由表达式名重复检查拦截。
+        assert!(
+            plan(
+                "SELECT m.grp AS g, SUM(val) AS g FROM metrics AS m GROUP BY m.grp",
+                Some("m")
+            )
+            .is_none()
+        );
+        // 限定分组列与不同名 SUM 别名仍受支持。
+        assert!(matches!(
+            plan(
+                "SELECT m.grp, SUM(val) AS total FROM metrics AS m GROUP BY m.grp",
+                Some("m")
+            ),
+            Some(RemotePlan::GroupSum { .. })
+        ));
+        // 书写大小写与目录列名不同：输出不保留限定，列名 GRP 与 grp 不同，不受歧义检查影响。
+        assert!(matches!(
+            plan(
+                "SELECT m.GRP, SUM(val) AS grp FROM metrics AS m GROUP BY m.grp",
+                Some("m")
+            ),
+            Some(RemotePlan::GroupSum { .. })
+        ));
     }
 }

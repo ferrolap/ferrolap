@@ -630,6 +630,28 @@ async fn orientation_duplicate_names_and_schema_match_standalone() {
         "SELECT grp AS total, SUM(val) AS total FROM s1e3sc.metrics GROUP BY grp",
     )
     .await;
+    // 第四轮阻塞项：分组列带限定符时，限定字段与非限定 SUM 别名同名的歧义回退单机。
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT m.grp, SUM(val) AS grp FROM s1e3sc.metrics AS m GROUP BY m.grp",
+    )
+    .await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT metrics.grp, SUM(val) AS grp FROM s1e3sc.metrics GROUP BY metrics.grp",
+    )
+    .await;
+    assert_falls_back_to_standalone(
+        &coord,
+        "SELECT m.grp AS grp, SUM(val) AS grp FROM s1e3sc.metrics AS m GROUP BY m.grp",
+    )
+    .await;
+    // 限定分组列配不同名 SUM 别名仍走分布式，且 Schema 与单机一致。
+    assert_distributed_schema_matches_standalone(
+        &coord,
+        "SELECT m.grp, SUM(val) AS total FROM s1e3sc.metrics AS m GROUP BY m.grp",
+    )
+    .await;
 
     // 阻塞项 4 / 5：未起别名 SUM / 投影列名与分组列可空性与单机 Schema 一致。
     assert_distributed_schema_matches_standalone(
