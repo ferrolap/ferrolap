@@ -78,13 +78,13 @@ The following capabilities have the status "Merged on main, not yet released":
 
 | Capability | Current behavior | Details |
 | --- | --- | --- |
-| Primary Key / Unique Key row-store tables | Can be created, written, and queried; `INSERT` of a duplicate key returns 1062 / 23000 | Section 3.3 of the [DDL Reference](./sql/ddl.en.md), section 5 of the [DML Reference](./sql/dml.en.md) |
-| Primary-key `UPDATE`, `DELETE` | On Primary Key / Unique Key row-store tables, updates or deletes rows located by a complete primary-key equality predicate; `DELETE` can also use `IN` on a single-column primary key, while `UPDATE` currently supports a single equality key | Section 7 of the [DML Reference](./sql/dml.en.md) |
-| `REPLACE INTO` | True primary-key UPSERT; only `VALUES` is supported | Section 6 of the [DML Reference](./sql/dml.en.md) |
-| JSON / NDJSON in `FILES()` | `format='json'` or `format='ndjson'` | Section 4 of the [DML Reference](./sql/dml.en.md) |
-| `skip_header`, `enclose`, `escape` for CSV in `FILES()` | Can be used with `format='csv'` | Section 4 of the [DML Reference](./sql/dml.en.md) |
+| Primary Key / Unique Key row-store tables (#198, #200) | Can be created, written, and queried; `INSERT` of a duplicate key returns 1062 / 23000 | Section 3.3 of the [DDL Reference](./sql/ddl.en.md), section 5 of the [DML Reference](./sql/dml.en.md) |
+| Primary-key `UPDATE`, `DELETE` (#198) | On Primary Key / Unique Key row-store tables, updates or deletes rows located by a complete primary-key equality predicate; `DELETE` can also use `IN` on a single-column primary key, while `UPDATE` currently supports a single equality key | Section 7 of the [DML Reference](./sql/dml.en.md) |
+| `REPLACE INTO` (#248) | True primary-key UPSERT; only `VALUES` is supported | Section 6 of the [DML Reference](./sql/dml.en.md) |
+| JSON / NDJSON in `FILES()` (#233) | `format='json'` or `format='ndjson'` | Section 4 of the [DML Reference](./sql/dml.en.md) |
+| `skip_header`, `enclose`, `escape` for CSV in `FILES()` (#246) | Can be used with `format='csv'` | Section 4 of the [DML Reference](./sql/dml.en.md) |
 | External Catalog | `CREATE EXTERNAL CATALOG` / `DROP EXTERNAL CATALOG`, `SHOW EXTERNAL CATALOGS`, read-only queries of external tables, time travel, and metadata tables; REST catalogs support HTTPS and OAuth2 `client_credentials` | Section 9 of the [DDL Reference](./sql/ddl.en.md) |
-| `information_schema.views` | One row per user view, ordered by (`TABLE_SCHEMA`, `TABLE_NAME`); `information_schema.tables` lists user views with `TABLE_TYPE = 'VIEW'` | — |
+| `information_schema.views` (#241) | One row per user view, ordered by (`TABLE_SCHEMA`, `TABLE_NAME`); `information_schema.tables` lists user views with `TABLE_TYPE = 'VIEW'` | Section 6 of the [DDL Reference](./sql/ddl.en.md) |
 
 ## 6. Unsupported features and alternatives
 

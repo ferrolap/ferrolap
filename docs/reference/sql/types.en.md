@@ -190,7 +190,7 @@ The sort key of a Duplicate table is set by `DUPLICATE KEY`, or by the default r
 
 When a type is not allowed, the statement returns 1210 / HY000 with a message such as `column 'amount' of type DECIMAL(18,2) cannot be used in DUPLICATE KEY`.
 
-`DECIMAL` is not allowed in a `PRIMARY KEY` even when `p = 38`; primary key columns must also be `NOT NULL`. Primary Key / Unique Key row-store tables can be written and queried; see section 3.3 of the [DDL Reference](./ddl.en.md).
+`DECIMAL` is not allowed in a `PRIMARY KEY` even when `p = 38`; primary key columns must also be `NOT NULL`. Primary Key / Unique Key row-store tables can be written and queried; the status is "Merged on main, not yet released" (#198, #200); see section 3.3 of the [DDL Reference](./ddl.en.md).
 
 ```sql
 -- The default sort key includes amount; DECIMAL(18,2) is not allowed → 1210

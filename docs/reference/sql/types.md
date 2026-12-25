@@ -189,7 +189,7 @@ CREATE TABLE t (a MAP<INT, INT>);           -- 1064
 
 不允许时返回 1210 / HY000，消息形如 `column 'amount' of type DECIMAL(18,2) cannot be used in DUPLICATE KEY`。
 
-`PRIMARY KEY` 中 `DECIMAL` 即使 `p = 38` 也不允许；主键列还必须 `NOT NULL`。主键 / 唯一键的行存表可以写入和查询，见 [DDL 参考](./ddl.md)第 3.3 节。
+`PRIMARY KEY` 中 `DECIMAL` 即使 `p = 38` 也不允许；主键列还必须 `NOT NULL`。主键 / 唯一键的行存表可以写入和查询，状态为「main 上已合入，尚未发布」（#198、#200），见 [DDL 参考](./ddl.md)第 3.3 节。
 
 ```sql
 -- 默认排序键含 amount，DECIMAL(18,2) 不允许 → 1210
