@@ -134,8 +134,8 @@ INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'f
 - `FILES()` 只读取本地文件，格式为 `csv`、`parquet`、`json` 或 `ndjson`（不区分大小写）。`jsonl` 不支持。文件所在目录必须写入配置项 `storage.files_allowed_dirs`。该列表默认为空，为空时 `FILES()` 被拒绝。
 - `format='csv'` 时默认分隔符是制表符，第一行是数据。
 - CSV 的结果列名为 `column_1`、`column_2` 等。
-- `format='json'` 读取一个 JSON 对象或 JSON 对象数组；`format='ndjson'` 每行读取一个 JSON 对象。结果列名是 JSON 对象的键，按首次出现的顺序排列；某一行缺少的键读出为 NULL。
-- CSV 可以另写 `skip_header`、`enclose` 和 `escape`：
+- `format='json'` 读取一个 JSON 对象或 JSON 对象数组；`format='ndjson'` 每行读取一个 JSON 对象。结果列名是 JSON 对象的键，按首次出现的顺序排列；某一行缺少的键读出为 NULL。JSON / NDJSON 的状态为「main 上已合入，尚未发布」（#233）。
+- CSV 可以另写 `skip_header`、`enclose` 和 `escape`（状态为「main 上已合入，尚未发布」，#246）：
   - `skip_header` 跳过文件开头的若干行，必须是非负整数，默认为 0。
   - `enclose` 指定字段包围符，`escape` 指定转义符。两者都必须恰好是一个字节，支持 `\t`、`\n`、`\r`、`\\`、`\xNN` 转义。
   - 这三个参数一个都不写时，按原有的默认 CSV 读取方式处理，默认以双引号作为引号字符。写了其中任意一个（包括 `skip_header='0'`）时，改按 CSV 方言解析；此时未指定 `enclose` 时，双引号是普通字符。
@@ -168,7 +168,7 @@ SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.ndjson', 'format'='ndjson')
 
 ## 5. 主键表、唯一键表与不能写入的表
 
-`PRIMARY KEY` 和 `UNIQUE KEY` 的行存表（省略 `orientation` 或写 `orientation=row`）可以写入，状态为「main 上已合入，尚未发布」。向这类表 `INSERT` 已存在的主键或唯一键时，语句失败，返回 1062 / 23000，消息为 `Duplicate entry for key`；同一条语句内出现重复键时，消息为 `Duplicate entry for key within the same statement`。需要覆盖已有键时，使用 `REPLACE INTO`，见第 6 节。
+`PRIMARY KEY` 和 `UNIQUE KEY` 的行存表（省略 `orientation` 或写 `orientation=row`）可以写入，状态为「main 上已合入，尚未发布」（#198、#200）。向这类表 `INSERT` 已存在的主键或唯一键时，语句失败，返回 1062 / 23000，消息为 `Duplicate entry for key`；同一条语句内出现重复键时，消息为 `Duplicate entry for key within the same statement`。需要覆盖已有键时，使用 `REPLACE INTO`，见第 6 节。
 
 下列表可以建表，但不能写入：
 
@@ -182,7 +182,7 @@ SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.ndjson', 'format'='ndjson')
 
 ## 6. REPLACE INTO
 
-状态：「main 上已合入，尚未发布」。
+状态：「main 上已合入，尚未发布」（#248）。
 
 ```sql
 REPLACE INTO [库名.]表名 [(列名 [, ...])] VALUES (值 [, ...]) [, (值 [, ...]) ...];
@@ -214,7 +214,7 @@ REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- 覆盖 id = 1 的整行
 
 ## 7. UPDATE 与 DELETE
 
-状态：「main 上已合入，尚未发布」。
+状态：「main 上已合入，尚未发布」（#198）。
 
 ```sql
 UPDATE [库名.]表名 SET 列名 = 字面量 [, ...] WHERE 主键谓词;

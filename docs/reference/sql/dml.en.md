@@ -135,8 +135,8 @@ INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'f
 - `FILES()` reads only local files, in `csv`, `parquet`, `json`, or `ndjson` format (case-insensitive). `jsonl` is not supported. The directory that contains the file must be listed in the configuration option `storage.files_allowed_dirs`. This list is empty by default, and `FILES()` is rejected while it is empty.
 - With `format='csv'`, the default separator is a tab, and the first line is data.
 - The result columns of CSV are named `column_1`, `column_2`, and so on.
-- `format='json'` reads one JSON object or an array of JSON objects; `format='ndjson'` reads one JSON object per line. The result column names are the keys of the JSON objects, in order of first appearance; a key missing from a row is read as NULL.
-- CSV can additionally specify `skip_header`, `enclose`, and `escape`:
+- `format='json'` reads one JSON object or an array of JSON objects; `format='ndjson'` reads one JSON object per line. The result column names are the keys of the JSON objects, in order of first appearance; a key missing from a row is read as NULL. JSON / NDJSON have the status "Merged on main, not yet released" (#233).
+- CSV can additionally specify `skip_header`, `enclose`, and `escape` (status: "Merged on main, not yet released", #246):
   - `skip_header` skips that many lines at the start of the file. It must be a non-negative integer and defaults to 0.
   - `enclose` sets the field enclosing character, and `escape` sets the escape character. Each must be exactly one byte; the escapes `\t`, `\n`, `\r`, `\\`, and `\xNN` are supported.
   - When none of these three arguments is given, the original default CSV reading is used, which treats the double quote as the quote character by default. When any one of them is given (including `skip_header='0'`), the file is parsed with the CSV dialect instead; in that case, if `enclose` is not specified, a double quote is an ordinary character.
@@ -169,7 +169,7 @@ For other loading methods, see [导入数据](../../user-guide/data-loading.md) 
 
 ## 5. Primary key tables, unique key tables, and tables that cannot be written
 
-`PRIMARY KEY` and `UNIQUE KEY` row-store tables (`orientation` omitted or set to `orientation=row`) can be written; the status is "Merged on main, not yet released". An `INSERT` of an existing primary or unique key into such a table fails and returns 1062 / 23000 with the message `Duplicate entry for key`; when the same statement contains a duplicate key, the message is `Duplicate entry for key within the same statement`. To overwrite an existing key, use `REPLACE INTO`; see section 6.
+`PRIMARY KEY` and `UNIQUE KEY` row-store tables (`orientation` omitted or set to `orientation=row`) can be written; the status is "Merged on main, not yet released" (#198, #200). An `INSERT` of an existing primary or unique key into such a table fails and returns 1062 / 23000 with the message `Duplicate entry for key`; when the same statement contains a duplicate key, the message is `Duplicate entry for key within the same statement`. To overwrite an existing key, use `REPLACE INTO`; see section 6.
 
 The following tables can be created but cannot be written:
 
@@ -183,7 +183,7 @@ The following tables can be created but cannot be written:
 
 ## 6. REPLACE INTO
 
-Status: "Merged on main, not yet released".
+Status: "Merged on main, not yet released" (#248).
 
 ```sql
 REPLACE INTO [database_name.]table_name [(column_name [, ...])] VALUES (value [, ...]) [, (value [, ...]) ...];
@@ -215,7 +215,7 @@ REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- overwrites the whole row with 
 
 ## 7. UPDATE and DELETE
 
-Status: "Merged on main, not yet released".
+Status: "Merged on main, not yet released" (#198).
 
 ```sql
 UPDATE [database_name.]table_name SET column_name = literal [, ...] WHERE primary_key_predicate;
