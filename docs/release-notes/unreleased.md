@@ -14,7 +14,7 @@ last_updated: 2026-12-26
 
 > 本文列出 v0.1.0 发布说明（草稿）所定阶段 0 范围之后、已合入 `main` 的功能。这些功能在 **main 上已合入，尚未发布**。软件尚未发布。本文不表示 M8 通过，也不表示软件已发布。
 >
-> 阶段 0 的范围见 [Ferrolap v0.1.0 发布说明（草稿）](./v0.1.0.md)，本文不改变该范围。下列 PR 均已确认合入 `main`（截至 `origin/main` 的 `4999759`）。只列功能实现；设计、文档、测试记录类 PR 不列。
+> 阶段 0 的范围见 [Ferrolap v0.1.0 发布说明（草稿）](./v0.1.0.md)，本文不改变该范围。下列 PR 均已确认合入 `main`（截至 `origin/main` 的 `4ec76ee`）。只列功能实现；设计、文档、测试记录类 PR 不列。
 
 ## 1. 主键 / 唯一键行存表
 
@@ -85,6 +85,9 @@ Stream Load 两阶段提交暂缓（#110）。
 | 主键与唯一键行存表接入分布式查询路径 | main 上已合入，尚未发布 | #239 |
 | 跨进程多计算节点注册、租约摘除与控制面分发 | main 上已合入，尚未发布 | #247 |
 | 跨节点数据面交换（阶段 A） | main 上已合入，尚未发布 | #250 |
+| `SHOW COMPUTE NODES` 与 `GET /api/cluster/status` | main 上已合入，尚未发布 | #269 |
+
+`SHOW COMPUTE NODES` 列出已注册节点，按 `node_id` 升序，列为 `NodeId`、`State`、`Roles`、`RpcAddr`、`FlightAddr`、`MysqlAddr`、`HttpAddr`、`CpuCores`、`MemoryBytes`；单机未注册节点时返回 0 行，列结构不变。`GET /api/cluster/status` 返回 JSON，包含 `status`、`active_compute_nodes`、`total_nodes`、`distributed_sql_enabled` 和 `nodes` 列表；单机未注册节点时各项计数为 0，引擎尚未就绪时返回 503。
 
 ## 6. 存储后台与诊断
 
