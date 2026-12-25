@@ -740,6 +740,9 @@ pub fn placeholder_array(field: &Field, rows: usize) -> Result<ArrayRef> {
         DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(String::new())),
         DataType::Binary => ScalarValue::Binary(Some(Vec::new())),
         DataType::LargeBinary => ScalarValue::LargeBinary(Some(Vec::new())),
+        DataType::FixedSizeBinary(n) => {
+            ScalarValue::FixedSizeBinary(*n, Some(vec![0u8; (*n).max(0) as usize]))
+        }
         DataType::Date32 => ScalarValue::Date32(Some(0)),
         DataType::Date64 => ScalarValue::Date64(Some(0)),
         DataType::Time64(TimeUnit::Microsecond) => ScalarValue::Time64Microsecond(Some(0)),

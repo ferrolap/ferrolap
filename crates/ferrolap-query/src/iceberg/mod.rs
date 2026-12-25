@@ -44,8 +44,9 @@ pub use avro_manifest::{
     write_manifest_avro_partitioned, write_manifest_list_avro,
 };
 pub use browse::{
-    CREDENTIAL_ONLY_MESSAGE, check_rest_auth, external_table_schema, is_credential_only_rest,
-    list_external_catalog_tables, list_external_namespaces, list_external_tables,
+    CREDENTIAL_ONLY_MESSAGE, check_rest_auth, external_metadata_table_schema, external_table_schema,
+    is_credential_only_rest, list_external_catalog_tables, list_external_namespaces,
+    list_external_tables,
 };
 pub use cache::{
     IcebergMetadataCache, TABLE_LOCATION_MAX_ENTRIES, TABLE_LOCATION_TTL, global_cache,
@@ -59,7 +60,7 @@ pub use meta::{
     IcebergSnapshot, IcebergSnapshotLogEntry, IcebergTableMetadata, SnapshotSelector,
     iceberg_schema_to_arrow, parse_metadata_json,
 };
-pub use metadata_tables::{MetadataTableKind, split_metadata_table_suffix};
+pub use metadata_tables::{MetadataTableKind, metadata_table_schema, split_metadata_table_suffix};
 pub use provider::{
     ExternalIcebergCatalogProvider, IcebergTableProvider, PlannedIcebergFiles,
     memory_table_provider, plan_data_files, plan_scan_files,
@@ -542,11 +543,11 @@ async fn load_external_table_s3(
     Ok(Arc::new(provider))
 }
 
-/// 加载外部表只读元数据表（M9-5B / M9-7A：`$snapshots` / `$refs` / `$history` / `$manifests` / `$files`）。
+/// 加载外部表只读元数据表（M9-5B / M9-7A / M9-9A：`$snapshots` / `$refs` / `$history` / `$manifests` / `$files` / `$partitions`）。
 ///
 /// 复用既有目录查找、名称段校验、REST 鉴权检查、本地 / S3 沙箱与 `IcebergCache`；
 /// `$snapshots` / `$refs` / `$history` 仅读 `metadata.json`；
-/// `$manifests` / `$files` 读取当前快照的 manifest list / manifest 清单，绝不读取 Parquet 数据或 delete 文件。
+/// `$manifests` / `$files` / `$partitions` 读取当前快照的 manifest list / manifest 清单，绝不读取 Parquet 数据或 delete 文件。
 pub async fn load_external_metadata_table(
     catalog: &dyn CatalogStore,
     catalog_name: &str,
@@ -576,7 +577,7 @@ pub async fn load_external_metadata_table(
             MetadataTableKind::Snapshots | MetadataTableKind::Refs | MetadataTableKind::History => {
                 metadata_tables::metadata_table(kind, &table_label, &metadata)
             }
-            MetadataTableKind::Manifests | MetadataTableKind::Files => {
+            MetadataTableKind::Manifests | MetadataTableKind::Files | MetadataTableKind::Partitions => {
                 let Some(snapshot_id) = metadata.current_snapshot_id else {
                     return empty_manifest_metadata_table(kind);
                 };
@@ -632,7 +633,11 @@ pub async fn load_external_metadata_table(
                         rows.push((manifest.partition_spec_id, file));
                     }
                 }
-                metadata_tables::files_table(&rows)
+                if kind == MetadataTableKind::Files {
+                    metadata_tables::files_table(&rows)
+                } else {
+                    metadata_tables::partitions_table(&rows)
+                }
             }
         }
     } else {
@@ -643,7 +648,7 @@ pub async fn load_external_metadata_table(
             MetadataTableKind::Snapshots | MetadataTableKind::Refs | MetadataTableKind::History => {
                 metadata_tables::metadata_table(kind, &table_label, &metadata)
             }
-            MetadataTableKind::Manifests | MetadataTableKind::Files => {
+            MetadataTableKind::Manifests | MetadataTableKind::Files | MetadataTableKind::Partitions => {
                 let Some(snapshot_id) = metadata.current_snapshot_id else {
                     return empty_manifest_metadata_table(kind);
                 };
@@ -688,7 +693,11 @@ pub async fn load_external_metadata_table(
                         rows.push((manifest.partition_spec_id, file));
                     }
                 }
-                metadata_tables::files_table(&rows)
+                if kind == MetadataTableKind::Files {
+                    metadata_tables::files_table(&rows)
+                } else {
+                    metadata_tables::partitions_table(&rows)
+                }
             }
         }
     }
@@ -698,6 +707,7 @@ fn empty_manifest_metadata_table(kind: MetadataTableKind) -> Result<Arc<dyn Tabl
     match kind {
         MetadataTableKind::Manifests => metadata_tables::manifests_table(&[]),
         MetadataTableKind::Files => metadata_tables::files_table(&[]),
+        MetadataTableKind::Partitions => metadata_tables::partitions_table(&[]),
         _ => Err(Error::internal("unexpected metadata table kind")),
     }
 }

@@ -453,6 +453,25 @@ pub async fn list_external_catalog_tables(
     Ok(out)
 }
 
+/// 外部元数据表的静态 schema（M9-9A：`DESC` / `SHOW COLUMNS`）。
+///
+/// 先校验目录与基础表存在（读取 metadata.json，不读 manifest / 数据文件），
+/// 再返回 `MetadataTableKind` 的静态 Arrow Schema。非元数据表后缀返回 `Ok(None)`。
+pub async fn external_metadata_table_schema(
+    catalog: &dyn CatalogStore,
+    catalog_name: &str,
+    namespace: &str,
+    table: &str,
+) -> Result<Option<SchemaRef>> {
+    let Some((base_table, kind)) = super::split_metadata_table_suffix(table) else {
+        return Ok(None);
+    };
+    // 校验基础表存在：只读 metadata.json。
+    let _ = super::load_external_table_metadata(catalog, catalog_name, namespace, base_table).await?;
+    Ok(Some(super::metadata_table_schema(kind)))
+}
+
+
 /// 外部表当前 schema（与不带版本子句的 `SELECT *` 输出 schema 一致）。
 pub async fn external_table_schema(
     catalog: &dyn CatalogStore,
