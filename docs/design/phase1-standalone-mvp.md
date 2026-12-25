@@ -26,6 +26,8 @@
 | M0–M8 | 已完成并有验收记录（`docs/test/` 下的各里程碑验收记录）。M4-01 已按 #100 裁定改为通过（#126，`a20424a`）。#101、#121 所需的正式机型复测暂缓 |
 | M9（可选）Iceberg 只读 | 已以自研读取路径落地，未直接依赖 `iceberg` / `iceberg-datafusion` crate：M9-1A #197、M9-1B #199（引入 `apache-avro =0.23.0`），其后 M9-2A 至 M9-8A 陆续合入，最近一项为 M9-8A #249（`c975e3c`）。M9-9A 在途未合入。详见 `docs/design/m9-iceberg-slice-1.md` 至 `m9-iceberg-slice-9.md` |
 
+**M9 依赖方式与正文的差异**：正文 §4.2 依赖表与 §9 里程碑表把 M9 写作“基于 iceberg-rust 的只读外部 Catalog”，并以 iceberg-rust 与 arrow/parquet、DataFusion 版本对齐为前提。实际落地与此不同：M9 采用自研读取路径（`crates/ferrolap-query/src/iceberg/`），自行解析表元数据、manifest list 与 manifest，再复用既有 Parquet 读取；为读取 Avro 格式的 manifest，只新增了 `apache-avro =0.23.0`（M9-1B #199，由 `ferrolap-query` 依赖）。根 `Cargo.toml` 的 `[workspace.dependencies]` 中虽仍声明 `iceberg =0.11.0` 与 `iceberg-datafusion =0.11.0`，但没有任何成员 crate 引用，构建时不会引入。正文的原有表述保留不改，当前状态以本节为准。
+
 ### 阶段 1 能力
 
 | 能力 | 当前状态 |
