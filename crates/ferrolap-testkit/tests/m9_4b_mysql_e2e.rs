@@ -355,8 +355,8 @@ async fn m9_4b_mysql_wire_external_show_desc_information_schema_and_credential()
         vec!["rt"]
     );
 
-    // 只提供 credential：CREATE 返回 1235。
-    let (code, state, msg) = exec_err(
+    // M9-8A：只提供 credential 的 REST 目录允许创建（通过 OAuth2 client_credentials 认证）。
+    exec_ok(
         &mut conn,
         &format!(
             "CREATE EXTERNAL CATALOG credonly PROPERTIES ('type'='iceberg_rest', 'uri'='http://{rest_addr}/v1', 'warehouse'='{}', 'credential'='id:secret')",
@@ -364,10 +364,8 @@ async fn m9_4b_mysql_wire_external_show_desc_information_schema_and_credential()
         ),
     )
     .await;
-    assert_eq!((code, state.as_str()), (1235, "42000"), "{msg}");
-    assert!(msg.contains("credential"), "{msg}");
     assert!(
-        !first_col(&mut conn, "SHOW EXTERNAL CATALOGS")
+        first_col(&mut conn, "SHOW EXTERNAL CATALOGS")
             .await
             .contains(&"credonly".to_owned())
     );

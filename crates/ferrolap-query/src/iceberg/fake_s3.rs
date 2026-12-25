@@ -70,8 +70,69 @@ impl FakeS3 {
     }
 
     /// \`http://127.0.0.1:port\` endpoint.
+    /// Bind a loopback TLS listener with pre-generated PEM cert/key and serve requests in the background.
+    pub async fn start_https(bucket: &str, cert_pem: &[u8], key_pem: &[u8]) -> Self {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key_pem).unwrap();
+        #[allow(deprecated)] // M9-8A mandates ring backend without aws-lc-rs.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(State {
+            bucket: bucket.to_owned(),
+            objects: BTreeMap::new(),
+            get_count: Arc::new(AtomicU64::new(0)),
+            get_keys: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let fake = Self {
+            addr,
+            state: Arc::clone(&state),
+        };
+        let server = fake.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let server = server.clone();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let service = service_fn(move |req| {
+                        let server = server.clone();
+                        async move { Ok::<_, Infallible>(server.handle(req).await) }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls_stream), service)
+                        .await;
+                });
+            }
+        });
+        fake
+    }
+
     pub fn endpoint(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// https://127.0.0.1:port endpoint.
+    pub fn https_endpoint(&self) -> String {
+        format!("https://{}", self.addr)
     }
 
     /// Insert an object without going through HTTP.

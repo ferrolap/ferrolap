@@ -1,15 +1,23 @@
-//! Iceberg REST Catalog HTTP client skeleton (M9-1A, hyper http/1.1 only).
+//! Iceberg REST Catalog HTTP/HTTPS client with Bearer token and OAuth2 `client_credentials` support (M9-1A / M9-8A).
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::error::Error as StdError;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ferrolap_common::{Error, Result};
+use ferrolap_common::{Error, ErrorKind, Result};
+use ferrolap_storage_api::s3::tls::build_https_connector_h1_h2;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::{Method, Request, Uri};
+use hyper::{Method, Request, StatusCode, Uri};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
+use tokio::sync::Mutex;
 
 /// Total deadline for one REST Catalog request, including reading the body.
 pub const REST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -17,6 +25,12 @@ pub const REST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REST_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of bytes of a non-2xx error body copied into the error message.
 pub const REST_ERROR_BODY_LIMIT: usize = 512;
+/// Default OAuth2 token lifetime when the token endpoint omits `expires_in` (seconds).
+const DEFAULT_OAUTH2_EXPIRES_IN_SECS: u64 = 300;
+/// Maximum OAuth2 token refresh margin before expiry (seconds).
+const MAX_OAUTH2_REFRESH_MARGIN_SECS: u64 = 60;
+/// Default OAuth2 scope per Iceberg REST specification.
+const DEFAULT_OAUTH2_SCOPE: &str = "catalog";
 
 /// Table metadata obtained from a REST Catalog load-table response.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,12 +50,279 @@ pub enum RestTableMetadata {
     },
 }
 
+struct CachedToken {
+    access_token: String,
+    expires_at: Instant,
+    refresh_margin: Duration,
+}
+
+impl CachedToken {
+    fn is_valid(&self, now: Instant) -> bool {
+        now + self.refresh_margin < self.expires_at
+    }
+}
+
+/// Manages OAuth2 `client_credentials` token acquisition, caching, and single-flight refresh.
+pub struct OAuth2TokenManager {
+    http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    token_uri: String,
+    client_id: Option<String>,
+    client_secret: String,
+    scope: String,
+    timeout: Duration,
+    max_body_bytes: usize,
+    cache: Mutex<Option<CachedToken>>,
+}
+
+impl std::fmt::Debug for OAuth2TokenManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuth2TokenManager")
+            .field("token_uri", &self.token_uri)
+            .field("client_id", &self.client_id.as_ref().map(|_| "***"))
+            .field("client_secret", &"***")
+            .field("scope", &self.scope)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OAuth2TokenManager {
+    fn new(
+        http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+        base_uri: &str,
+        credential: &str,
+        oauth2_server_uri: Option<&str>,
+        scope: Option<&str>,
+        timeout: Duration,
+        max_body_bytes: usize,
+    ) -> Result<Self> {
+        let (client_id, client_secret) = parse_credential(credential)?;
+        let token_uri = match oauth2_server_uri {
+            Some(uri) => {
+                if uri.contains('\r') || uri.contains('\n') {
+                    return Err(Error::invalid_argument(
+                        "Iceberg REST Catalog oauth2-server-uri must not contain CR or LF",
+                    ));
+                }
+                ferrolap_catalog::validate_iceberg_rest_uri(uri)?;
+                uri.trim().to_owned()
+            }
+            None => default_oauth2_token_uri(base_uri),
+        };
+        let scope = match scope {
+            Some(value) => {
+                if value.contains('\r') || value.contains('\n') {
+                    return Err(Error::invalid_argument(
+                        "Iceberg REST Catalog scope must not contain CR or LF",
+                    ));
+                }
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(Error::invalid_argument(
+                        "Iceberg REST Catalog scope must not be empty",
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => DEFAULT_OAUTH2_SCOPE.to_owned(),
+        };
+        Ok(Self {
+            http,
+            token_uri,
+            client_id,
+            client_secret,
+            scope,
+            timeout,
+            max_body_bytes,
+            cache: Mutex::new(None),
+        })
+    }
+
+    async fn get_token(&self) -> Result<String> {
+        let mut guard = self.cache.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.is_valid(Instant::now())
+        {
+            return Ok(cached.access_token.clone());
+        }
+        self.fetch_and_store_locked(&mut guard).await
+    }
+
+    /// Invalidate `failed_token` (if still current) and fetch a fresh token once.
+    async fn force_refresh(&self, failed_token: &str) -> Result<String> {
+        let mut guard = self.cache.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.access_token != failed_token
+            && cached.is_valid(Instant::now())
+        {
+            return Ok(cached.access_token.clone());
+        }
+        *guard = None;
+        self.fetch_and_store_locked(&mut guard).await
+    }
+
+    async fn fetch_and_store_locked(&self, guard: &mut Option<CachedToken>) -> Result<String> {
+        let form_body =
+            build_oauth2_form_body(self.client_id.as_deref(), &self.client_secret, &self.scope);
+        let uri: Uri = self.token_uri.parse().map_err(|error| {
+            Error::invalid_argument(format!("invalid OAuth2 server URI: {error}"))
+        })?;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(
+                hyper::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(hyper::header::ACCEPT, "application/json")
+            .body(Full::new(Bytes::from(form_body)))
+            .map_err(|error| Error::internal(format!("build OAuth2 token request: {error}")))?;
+
+        let response = match tokio::time::timeout(self.timeout, self.http.request(request)).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(error)) => {
+                return Err(Error::internal(format!(
+                    "REST Catalog OAuth2 token request failed (TLS/transport): {}",
+                    format_error_chain(&error)
+                )));
+            }
+            Err(_) => {
+                return Err(Error::new(
+                    ErrorKind::Timeout,
+                    format!(
+                        "REST Catalog OAuth2 token request timed out after {} ms",
+                        self.timeout.as_millis()
+                    ),
+                ));
+            }
+        };
+
+        let status = response.status();
+        let body = match tokio::time::timeout(
+            self.timeout,
+            Limited::new(response.into_body(), self.max_body_bytes).collect(),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(error)) => {
+                if error.downcast_ref::<LengthLimitError>().is_some() {
+                    return Err(Error::invalid_argument(format!(
+                        "REST Catalog OAuth2 response body exceeds {} bytes",
+                        self.max_body_bytes
+                    )));
+                }
+                return Err(Error::internal(format!(
+                    "REST Catalog OAuth2 response body failed: {error}"
+                )));
+            }
+            Err(_) => {
+                return Err(Error::new(
+                    ErrorKind::Timeout,
+                    format!(
+                        "REST Catalog OAuth2 response body timed out after {} ms",
+                        self.timeout.as_millis()
+                    ),
+                ));
+            }
+        };
+
+        if matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            // Never echo response body or secrets into AccessDenied error messages.
+            return Err(Error::new(
+                ErrorKind::AccessDenied,
+                format!("REST Catalog OAuth2 token request rejected with HTTP {status}"),
+            ));
+        }
+        if !status.is_success() {
+            return Err(Error::internal(format!(
+                "REST Catalog OAuth2 token endpoint returned HTTP {status}"
+            )));
+        }
+
+        let json: Value = serde_json::from_slice(&body).map_err(|error| {
+            Error::internal(format!(
+                "invalid REST Catalog OAuth2 token response JSON: {error}"
+            ))
+        })?;
+        let access_token = json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::AccessDenied,
+                    "REST Catalog OAuth2 token response missing non-empty access_token",
+                )
+            })?;
+        if access_token.contains('\r') || access_token.contains('\n') {
+            return Err(Error::new(
+                ErrorKind::AccessDenied,
+                "REST Catalog OAuth2 access_token contains invalid CR or LF characters",
+            ));
+        }
+        let token_type = json
+            .get("token_type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::AccessDenied,
+                    "REST Catalog OAuth2 token response missing token_type",
+                )
+            })?;
+        if !token_type.eq_ignore_ascii_case("bearer") {
+            return Err(Error::new(
+                ErrorKind::AccessDenied,
+                format!("REST Catalog OAuth2 unsupported token_type '{token_type}'"),
+            ));
+        }
+        let expires_in_secs = match json.get("expires_in") {
+            None | Some(Value::Null) => DEFAULT_OAUTH2_EXPIRES_IN_SECS,
+            Some(v) => v.as_u64().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::AccessDenied,
+                    "REST Catalog OAuth2 token response has invalid expires_in",
+                )
+            })?,
+        };
+        let refresh_margin =
+            Duration::from_secs((expires_in_secs / 5).min(MAX_OAUTH2_REFRESH_MARGIN_SECS));
+        let expires_at = Instant::now() + Duration::from_secs(expires_in_secs);
+        let token_owned = access_token.to_owned();
+        *guard = Some(CachedToken {
+            access_token: token_owned.clone(),
+            expires_at,
+            refresh_margin,
+        });
+        Ok(token_owned)
+    }
+}
+
+enum RestAuth {
+    None,
+    StaticToken(String),
+    OAuth2(Arc<OAuth2TokenManager>),
+}
+
+impl std::fmt::Debug for RestAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "None"),
+            Self::StaticToken(_) => write!(f, "StaticToken(\"***\")"),
+            Self::OAuth2(mgr) => f.debug_tuple("OAuth2").field(mgr).finish(),
+        }
+    }
+}
+
 /// Read-only Iceberg REST Catalog client (list namespaces / tables / load table).
 pub struct IcebergRestClient {
-    http: Client<HttpConnector, Full<Bytes>>,
+    http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     base: String,
-    /// Bearer token; never printed via Debug.
-    token: Option<String>,
+    auth: RestAuth,
+    auth_fingerprint: u64,
     timeout: Duration,
     max_body_bytes: usize,
 }
@@ -50,7 +331,7 @@ impl std::fmt::Debug for IcebergRestClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IcebergRestClient")
             .field("base", &self.base)
-            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("auth", &self.auth)
             .field("timeout", &self.timeout)
             .field("max_body_bytes", &self.max_body_bytes)
             .finish_non_exhaustive()
@@ -58,16 +339,45 @@ impl std::fmt::Debug for IcebergRestClient {
 }
 
 impl IcebergRestClient {
-    /// Create a client for an HTTP (non-TLS) REST Catalog base URI.
+    /// Create a client for an HTTP or HTTPS REST Catalog base URI.
     pub fn new(base_uri: &str) -> Result<Self> {
         Self::new_with_token(base_uri, None)
     }
 
-    /// Create a client with an optional Bearer token (M9-2C §4.1).
+    /// Create a client with an optional static Bearer token (M9-2C §4.1).
     ///
     /// `token` must not contain CR/LF. The value is never written into error
     /// messages or `Debug` output.
     pub fn new_with_token(base_uri: &str, token: Option<&str>) -> Result<Self> {
+        let mut props = BTreeMap::new();
+        props.insert("uri".to_owned(), base_uri.to_owned());
+        if let Some(t) = token {
+            props.insert("token".to_owned(), t.to_owned());
+        }
+        Self::from_properties_with_extra_ca_pem(&props, None)
+    }
+
+    /// Build a REST client from external-catalog properties (`uri`, optional `token`,
+    /// `credential`, `oauth2-server-uri`, `scope`).
+    pub fn from_properties(properties: &BTreeMap<String, String>) -> Result<Self> {
+        #[cfg(test)]
+        let extra_ca = super::current_test_ca_pem();
+        #[cfg(not(test))]
+        let extra_ca: Option<Vec<u8>> = None;
+        Self::from_properties_with_extra_ca_pem(properties, extra_ca.as_deref())
+    }
+
+    /// Build a REST client from external-catalog properties with an optional extra
+    /// PEM CA bundle (used by in-process HTTPS tests; certificate verification is
+    /// always enforced).
+    pub fn from_properties_with_extra_ca_pem(
+        properties: &BTreeMap<String, String>,
+        extra_ca_pem: Option<&[u8]>,
+    ) -> Result<Self> {
+        let base_uri = properties
+            .get("uri")
+            .map(String::as_str)
+            .ok_or_else(|| Error::invalid_argument("Iceberg REST Catalog requires uri property"))?;
         // Reject CR / LF before anything else so a crafted URI cannot inject
         // request lines or headers.
         if base_uri.contains('\r') || base_uri.contains('\n') {
@@ -76,31 +386,56 @@ impl IcebergRestClient {
             ));
         }
         ferrolap_catalog::validate_iceberg_rest_uri(base_uri)?;
-        let token = match token {
-            None => None,
-            Some(value) => {
-                if value.contains('\r') || value.contains('\n') {
-                    return Err(Error::invalid_argument(
-                        "Iceberg REST Catalog token must not contain CR or LF",
-                    ));
-                }
-                if value.trim().is_empty() {
-                    return Err(Error::invalid_argument(
-                        "Iceberg REST Catalog token must not be empty",
-                    ));
-                }
-                Some(value.to_owned())
-            }
-        };
-        let base = base_uri.trim_end_matches('/').to_owned();
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(Duration::from_secs(5)));
+
+        let token = properties.get("token").map(String::as_str);
+        let credential = properties.get("credential").map(String::as_str);
+        if token.is_some() && credential.is_some() {
+            return Err(Error::invalid_argument(
+                "iceberg_rest external catalog must not set both token and credential",
+            ));
+        }
+
+        let base = base_uri.trim().trim_end_matches('/').to_owned();
+        let mut http_connector = HttpConnector::new();
+        http_connector.set_nodelay(true);
+        http_connector.set_connect_timeout(Some(Duration::from_secs(5)));
+        let connector = build_https_connector_h1_h2(http_connector, extra_ca_pem)?;
         let http = Client::builder(TokioExecutor::new()).build(connector);
+
+        let auth = if let Some(value) = token {
+            if value.contains('\r') || value.contains('\n') {
+                return Err(Error::invalid_argument(
+                    "Iceberg REST Catalog token must not contain CR or LF",
+                ));
+            }
+            if value.trim().is_empty() {
+                return Err(Error::invalid_argument(
+                    "Iceberg REST Catalog token must not be empty",
+                ));
+            }
+            RestAuth::StaticToken(value.to_owned())
+        } else if let Some(cred) = credential {
+            let mgr = OAuth2TokenManager::new(
+                http.clone(),
+                &base,
+                cred,
+                properties.get("oauth2-server-uri").map(String::as_str),
+                properties.get("scope").map(String::as_str),
+                REST_REQUEST_TIMEOUT,
+                REST_MAX_BODY_BYTES,
+            )?;
+            RestAuth::OAuth2(Arc::new(mgr))
+        } else {
+            RestAuth::None
+        };
+
+        let auth_fingerprint = compute_auth_fingerprint(properties, extra_ca_pem);
+
         Ok(Self {
             http,
             base,
-            token,
+            auth,
+            auth_fingerprint,
             timeout: REST_REQUEST_TIMEOUT,
             max_body_bytes: REST_MAX_BODY_BYTES,
         })
@@ -111,9 +446,14 @@ impl IcebergRestClient {
         &self.base
     }
 
+    /// Fingerprint of auth + TLS properties for cache reuse checks.
+    pub(crate) fn auth_fingerprint(&self) -> u64 {
+        self.auth_fingerprint
+    }
+
     /// Override the request deadline and the response body limit (tests).
     #[cfg(test)]
-    fn with_limits(mut self, timeout: Duration, max_body_bytes: usize) -> Self {
+    pub(crate) fn with_limits(mut self, timeout: Duration, max_body_bytes: usize) -> Self {
         self.timeout = timeout;
         self.max_body_bytes = max_body_bytes;
         self
@@ -210,17 +550,53 @@ impl IcebergRestClient {
     }
 
     async fn get_json(&self, path: &str) -> Result<Value> {
-        // One deadline covers connect, request, response headers and body read.
-        match tokio::time::timeout(self.timeout, self.get_json_inner(path)).await {
-            Ok(result) => result,
-            Err(_) => Err(Error::internal(format!(
-                "REST Catalog request timed out after {} ms",
-                self.timeout.as_millis()
-            ))),
+        match &self.auth {
+            RestAuth::None => self.get_json_once(path, None).await,
+            RestAuth::StaticToken(token) => self.get_json_once(path, Some(token.as_str())).await,
+            RestAuth::OAuth2(mgr) => {
+                let token = mgr.get_token().await?;
+                match self.get_json_once_status(path, Some(&token)).await? {
+                    GetOutcome::Ok(val) => Ok(val),
+                    GetOutcome::Unauthorized => {
+                        let refreshed = mgr.force_refresh(&token).await?;
+                        match self.get_json_once_status(path, Some(&refreshed)).await? {
+                            GetOutcome::Ok(val) => Ok(val),
+                            GetOutcome::Unauthorized => Err(Error::new(
+                                ErrorKind::AccessDenied,
+                                "REST Catalog HTTP 401 Unauthorized after OAuth2 token refresh",
+                            )),
+                        }
+                    }
+                }
+            }
         }
     }
 
-    async fn get_json_inner(&self, path: &str) -> Result<Value> {
+    async fn get_json_once(&self, path: &str, bearer: Option<&str>) -> Result<Value> {
+        match self.get_json_once_status(path, bearer).await? {
+            GetOutcome::Ok(val) => Ok(val),
+            GetOutcome::Unauthorized => Err(Error::new(
+                ErrorKind::AccessDenied,
+                "REST Catalog HTTP 401 Unauthorized",
+            )),
+        }
+    }
+
+    async fn get_json_once_status(&self, path: &str, bearer: Option<&str>) -> Result<GetOutcome> {
+        // One deadline covers connect, request, response headers and body read.
+        match tokio::time::timeout(self.timeout, self.get_json_inner(path, bearer)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::new(
+                ErrorKind::Timeout,
+                format!(
+                    "REST Catalog request timed out after {} ms",
+                    self.timeout.as_millis()
+                ),
+            )),
+        }
+    }
+
+    async fn get_json_inner(&self, path: &str, bearer: Option<&str>) -> Result<GetOutcome> {
         let uri: Uri = format!("{}{path}", self.base)
             .parse()
             .map_err(|error| Error::invalid_argument(format!("invalid REST URI: {error}")))?;
@@ -228,17 +604,19 @@ impl IcebergRestClient {
             .method(Method::GET)
             .uri(uri)
             .header(hyper::header::ACCEPT, "application/json");
-        if let Some(token) = self.token.as_deref() {
-            // Bearer value was validated to exclude CR/LF at construction.
+        if let Some(token) = bearer {
+            // Bearer value was validated to exclude CR/LF.
             builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
         }
         let request = builder
             .body(Full::new(Bytes::new()))
             .map_err(|error| Error::internal(format!("build REST request: {error}")))?;
-        let response =
-            self.http.request(request).await.map_err(|error| {
-                Error::internal(format!("REST Catalog request failed: {error}"))
-            })?;
+        let response = self.http.request(request).await.map_err(|error| {
+            Error::internal(format!(
+                "REST Catalog request failed (TLS/transport): {}",
+                format_error_chain(&error)
+            ))
+        })?;
         let status = response.status();
         // Cap the response body so a huge or endless response cannot exhaust memory.
         let body = Limited::new(response.into_body(), self.max_body_bytes)
@@ -255,15 +633,102 @@ impl IcebergRestClient {
                 }
             })?
             .to_bytes();
+        if status == StatusCode::UNAUTHORIZED {
+            return Ok(GetOutcome::Unauthorized);
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(Error::new(
+                ErrorKind::AccessDenied,
+                "REST Catalog HTTP 403 Forbidden",
+            ));
+        }
         if !status.is_success() {
             return Err(Error::internal(format!(
                 "REST Catalog HTTP {status}: {}",
                 truncate_error_body(&body)
             )));
         }
-        serde_json::from_slice(&body)
-            .map_err(|error| Error::invalid_argument(format!("invalid REST Catalog JSON: {error}")))
+        let value = serde_json::from_slice(&body).map_err(|error| {
+            Error::invalid_argument(format!("invalid REST Catalog JSON: {error}"))
+        })?;
+        Ok(GetOutcome::Ok(value))
     }
+}
+
+enum GetOutcome {
+    Ok(Value),
+    Unauthorized,
+}
+
+/// Compute a deterministic fingerprint of REST client auth & TLS config so the
+/// cache does not reuse a client whose properties changed.
+pub(crate) fn compute_auth_fingerprint(
+    properties: &BTreeMap<String, String>,
+    extra_ca_pem: Option<&[u8]>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for key in ["uri", "token", "credential", "oauth2-server-uri", "scope"] {
+        key.hash(&mut hasher);
+        properties.get(key).hash(&mut hasher);
+    }
+    extra_ca_pem.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn default_oauth2_token_uri(base_uri: &str) -> String {
+    let trimmed = base_uri.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        format!("{trimmed}/oauth/tokens")
+    } else {
+        format!("{trimmed}/v1/oauth/tokens")
+    }
+}
+
+fn parse_credential(credential: &str) -> Result<(Option<String>, String)> {
+    if credential.contains('\r') || credential.contains('\n') {
+        return Err(Error::invalid_argument(
+            "Iceberg REST Catalog credential must not contain CR or LF",
+        ));
+    }
+    if credential.trim().is_empty() {
+        return Err(Error::invalid_argument(
+            "Iceberg REST Catalog credential must not be empty",
+        ));
+    }
+    if let Some((client_id, client_secret)) = credential.split_once(':') {
+        if client_id.is_empty() || client_secret.is_empty() {
+            return Err(Error::invalid_argument(
+                "Iceberg REST Catalog credential must have non-empty client_id and client_secret",
+            ));
+        }
+        Ok((Some(client_id.to_owned()), client_secret.to_owned()))
+    } else {
+        Ok((None, credential.to_owned()))
+    }
+}
+
+fn build_oauth2_form_body(client_id: Option<&str>, client_secret: &str, scope: &str) -> String {
+    let mut body = String::from("grant_type=client_credentials");
+    if let Some(id) = client_id {
+        body.push_str("&client_id=");
+        body.push_str(&percent_encode(id));
+    }
+    body.push_str("&client_secret=");
+    body.push_str(&percent_encode(client_secret));
+    body.push_str("&scope=");
+    body.push_str(&percent_encode(scope));
+    body
+}
+
+fn format_error_chain(err: &dyn StdError) -> String {
+    let mut out = err.to_string();
+    let mut cur = err.source();
+    while let Some(next) = cur {
+        out.push_str(": ");
+        out.push_str(&next.to_string());
+        cur = next.source();
+    }
+    out
 }
 
 /// Render a non-2xx response body for an error message, truncated to
@@ -379,7 +844,9 @@ mod tests {
             assert!(error.to_string().contains("CR or LF"), "{bad:?}: {error}");
         }
         assert!(IcebergRestClient::new("http://127.0.0.1:8181/v1").is_ok());
+        assert!(IcebergRestClient::new("https://127.0.0.1:8181/v1").is_ok());
     }
+
     /// Minimal HTTP/1.1 server with status, body and optional delay before replying.
     async fn serve_raw(status: u16, body: Vec<u8>, delay: std::time::Duration) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -472,6 +939,7 @@ mod tests {
             .unwrap()
             .with_limits(Duration::from_millis(200), REST_MAX_BODY_BYTES);
         let error = client.list_namespaces().await.unwrap_err();
+        assert_eq!(error.kind(), &ErrorKind::Timeout);
         assert!(error.to_string().contains("timed out"), "{error}");
     }
 

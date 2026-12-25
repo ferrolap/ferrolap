@@ -171,6 +171,18 @@ impl Dialect for FerrolapDialect {
         parser: &mut Parser<'_>,
     ) -> Option<std::result::Result<Statement, ParserError>> {
         let start = parser.get_current_index();
+        // S1-E9: intercept REPLACE INTO without switching to MySqlDialect.
+        if is_replace_into(parser) {
+            let replace_token = parser.next_token();
+            return Some(match parser.parse_insert(replace_token) {
+                Ok(Statement::Insert(mut insert)) => {
+                    insert.replace_into = true;
+                    Ok(Statement::Insert(insert))
+                }
+                Ok(other) => Ok(other),
+                Err(error) => Err(error),
+            });
+        }
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::TABLE, Keyword::STATUS]) {
             return Some(parse_show_table_status(self, parser, start));
         }
@@ -281,6 +293,16 @@ impl Dialect for FerrolapDialect {
     fn is_identifier_part(&self, ch: char) -> bool {
         MySqlDialect {}.is_identifier_part(ch)
     }
+}
+
+fn is_replace_into(parser: &Parser<'_>) -> bool {
+    matches!(
+        &parser.peek_token_ref().token,
+        Token::Word(word) if word.keyword == Keyword::REPLACE
+    ) && matches!(
+        &parser.peek_nth_token_ref(1).token,
+        Token::Word(word) if word.keyword == Keyword::INTO
+    )
 }
 
 fn parse_show_variables(
@@ -997,5 +1019,32 @@ mod tests {
         // Existing LIMIT forms still parse.
         parse_statements("SELECT 1 LIMIT 200").unwrap();
         parse_statements("SELECT 1 LIMIT 200 OFFSET 0").unwrap();
+    }
+
+    #[test]
+    fn replace_into_parses_with_replace_into_flag() {
+        let mut statements = parse_statements("REPLACE INTO t VALUES (1, 'a')").unwrap();
+        assert_eq!(statements.len(), 1);
+        let ParsedStatement::Sql(ast) = statements.pop().unwrap() else {
+            panic!("expected SQL statement");
+        };
+        match ast.as_ref() {
+            Statement::Insert(insert) => assert!(insert.replace_into, "{insert:?}"),
+            other => panic!("expected Insert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn insert_ignore_and_bare_replace_still_fail_to_parse() {
+        let err = parse_statements("INSERT IGNORE INTO t VALUES (1)").unwrap_err();
+        assert!(
+            matches!(err.kind(), ferrolap_common::ErrorKind::Parse),
+            "{err}"
+        );
+        let err = parse_statements("REPLACE t VALUES (1)").unwrap_err();
+        assert!(
+            matches!(err.kind(), ferrolap_common::ErrorKind::Parse),
+            "{err}"
+        );
     }
 }

@@ -710,17 +710,20 @@ fn s3_section_rejects_unknown_keys_without_echoing_them() {
 }
 
 #[test]
-fn s3_backend_refuses_https_with_nonzero_exit() {
-    // 阶段 0 只支持 http：https endpoint 返回 Unsupported，拒绝启动；与凭据是否齐全无关。
+fn s3_backend_accepts_https_endpoint_and_validates_credentials_and_probe() {
+    // M9-8A 已支持 https：不再因 scheme 报 https is not supported；
+    // 缺凭据或探测不可达仍以非零退出码拒绝启动。
     let section = "[storage.s3]\nendpoint = \"https://127.0.0.1:9\"\nbucket = \"ferrolap-test\"\n";
-    for credentials in [true, false] {
-        let (code, stderr) = run_s3("s3-https", section, credentials);
-        assert_eq!(code, Some(1));
-        assert!(
-            stderr.contains("unsupported: storage.s3.endpoint: https is not supported"),
-            "{stderr}"
-        );
-    }
+    let (code, stderr) = run_s3("s3-https-nocred", section, false);
+    assert_eq!(code, Some(1));
+    assert!(
+        !stderr.contains("https is not supported"),
+        "M9-8A should accept https endpoint: {stderr}"
+    );
+    assert!(
+        stderr.contains("AWS_ACCESS_KEY_ID"),
+        "expected missing credentials error: {stderr}"
+    );
 }
 
 #[test]

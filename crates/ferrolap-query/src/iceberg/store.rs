@@ -90,7 +90,15 @@ impl IcebergObjectReader {
         let (sandbox, settings, credentials) = s3_config_from_properties(properties)?;
         // Never put credential values into error messages; S3Store::new validates
         // endpoint/bucket only.
-        let store = S3Store::new(&settings, credentials).map_err(|error| {
+        #[cfg(test)]
+        let extra_ca = super::current_test_ca_pem();
+        #[cfg(not(test))]
+        let extra_ca: Option<Vec<u8>> = None;
+        let store = match extra_ca.as_deref() {
+            Some(pem) => S3Store::with_extra_ca_pem(&settings, credentials, pem),
+            None => S3Store::new(&settings, credentials),
+        }
+        .map_err(|error| {
             // Re-wrap without echoing any property bag that might contain secrets.
             Error::invalid_argument(format!("invalid Iceberg S3 storage configuration: {error}"))
         })?;
