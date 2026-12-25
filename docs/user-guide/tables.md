@@ -7,38 +7,39 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # 建表与表模型
 
-> 本文面向阶段 0，软件尚未发布。适用于里程碑 M8，只描述当前代码中确实存在的行为。
+> 本文描述当前 `main` 上已合入、尚未发布的行为。软件尚未发布。
 
-本文说明阶段 0 的明细模型，以及 `CREATE TABLE` 中 `DUPLICATE KEY`、`DISTRIBUTED BY` 和 `PROPERTIES` 的写法与默认规则。如何启动 `ferrolapd` 并连接，见[快速开始](./quick-start.md)。
+本文说明明细模型、主键 / 唯一键行存表，以及 `CREATE TABLE` 中 `DUPLICATE KEY`、`DISTRIBUTED BY` 和 `PROPERTIES` 的写法与默认规则。如何启动 `ferrolapd` 并连接，见[快速开始](./quick-start.md)。
 
 ## 你将完成什么
 
-- 了解阶段 0 可以读写哪种表。
+- 了解当前 `main` 可以读写哪种表。
 - 正确写出 `DUPLICATE KEY`，避免因默认排序键包含不支持的类型而建表失败。
 - 了解 `DISTRIBUTED BY` 的默认分桶方式和 `PROPERTIES` 中 `orientation` 的取值。
 
 ## 1. 明细模型
 
-阶段 0 只有**明细模型（Duplicate）**的表可以写入和查询，并且表必须是列存（`orientation=column`）。明细表保留写入的每一行，相同的行不会被合并或去重。
+当前 `main` 可以读写**明细模型（Duplicate）且列存（`orientation=column`）**的表，以及**主键（PRIMARY KEY）/ 唯一键（UNIQUE KEY）且行存（`orientation=row`）**的表。主键 / 唯一键行表的读写在 main 上已合入，尚未发布（#198、#200）。明细表保留写入的每一行，相同的行不会被合并或去重。
 
 明细表的排序键由 `DUPLICATE KEY` 指定，也可以省略而使用默认规则，见第 3 节。
 
-其它表模型可以建表，但阶段 0 不能读写：
+其它组合可以建表，但当前不能读写：
 
 | 建表写法 | 建表 | 写入 | 查询 |
 | --- | --- | --- | --- |
 | 明细表，`orientation=column`（默认） | 可以 | 可以 | 可以 |
-| `PRIMARY KEY (...)` | 可以，默认 `orientation=row` | 返回 1235 / 42000 | 返回 1235 / 42000 |
-| `UNIQUE KEY (...)` | 可以，默认 `orientation=row` | 返回 1235 / 42000 | 返回 1235 / 42000 |
+| `PRIMARY KEY (...)` | 可以，默认 `orientation=row` | 可以 | 可以 |
+| `UNIQUE KEY (...)` | 可以，默认 `orientation=row` | 可以 | 可以 |
 | 明细表，`PROPERTIES ("orientation"="row")` | 可以 | 返回 1235 / 42000 | 返回 1235 / 42000 |
+| 主键 / 唯一键表，`PROPERTIES ("orientation"="column")` | 可以 | 返回 1235 / 42000 | 返回 1235 / 42000 |
 | `PROPERTIES ("orientation"="hybrid")` | 可以 | 返回 1235 / 42000 | 返回 1235 / 42000 |
 
-写入被拒绝时，主键表、唯一键表和 `orientation=row` 的消息为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`；查询被拒绝时消息为 `phase 0 has not implemented primary key / unique key or orientation=row table queries; they take effect in phase 1`。`orientation=hybrid` 的消息为 `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly`。
+写入被拒绝时，明细表且 `orientation=row` 的消息为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`；主键 / 唯一键表且 `orientation=column` 的消息为 `column orientation with primary key / unique key table writes is not implemented`。查询被拒绝时，明细表且 `orientation=row` 的消息为 `this table model is not implemented for queries`；主键 / 唯一键表且 `orientation=column` 的消息为 `column orientation with primary key / unique key tables is not implemented`。`orientation=hybrid` 的消息为 `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly`。
 
 `AGGREGATE KEY` 和 `PARTITION BY` 在建表时即返回 1235 / 42000。
 
@@ -60,7 +61,7 @@ CREATE TABLE [IF NOT EXISTS] 表名 (
 
 ### 列类型
 
-阶段 0 支持的列类型：`BOOLEAN`、`TINYINT`、`SMALLINT`、`INT`、`BIGINT`、`FLOAT`、`DOUBLE`、`DECIMAL(p, s)`（`p` 为 1 到 38）、`DATE`、`DATETIME`、`CHAR(n)`、`VARCHAR(n)`、`STRING`、`VARBINARY`、`JSON`。
+当前支持的列类型：`BOOLEAN`、`TINYINT`、`SMALLINT`、`INT`、`BIGINT`、`FLOAT`、`DOUBLE`、`DECIMAL(p, s)`（`p` 为 1 到 38）、`DATE`、`DATETIME`、`CHAR(n)`、`VARCHAR(n)`、`STRING`、`VARBINARY`、`JSON`。
 
 ## 3. DUPLICATE KEY 与默认排序键
 
@@ -179,12 +180,12 @@ CREATE TABLE d_buckets (a INT) BUCKETS 3;
 
 ## 5. PROPERTIES
 
-阶段 0 的 `PROPERTIES` 只识别 `orientation` 一个属性，取值不区分大小写：
+当前 `PROPERTIES` 只识别 `orientation` 一个属性，取值不区分大小写：
 
-| 取值 | 含义 | 阶段 0 的读写 |
+| 取值 | 含义 | 当前读写 |
 | --- | --- | --- |
-| `"column"` | 列存 | 明细表可以读写 |
-| `"row"` | 行存 | 不能读写 |
+| `"column"` | 列存 | 明细表可以读写；主键 / 唯一键表不能读写 |
+| `"row"` | 行存 | 主键 / 唯一键表可以读写；明细表不能读写 |
 | `"hybrid"` | 行列混存 | 不能读写 |
 
 - 省略 `PROPERTIES` 时，明细表默认为 `column`；`PRIMARY KEY` 和 `UNIQUE KEY` 表默认为 `row`。
@@ -218,7 +219,7 @@ SHOW CREATE TABLE orders;
 - **建表报 `... cannot be used in DUPLICATE KEY`：** 默认排序键的前几列中有不能用作排序键的类型。显式写出 `DUPLICATE KEY`，只列出前面类型允许的列，或调整列的顺序，把这类列放到第 4 列之后。
 - **建表报 `DUPLICATE KEY must match the first K columns in definition order`：** 显式列出的排序键不是按定义顺序排列的前 K 列。
 - **建表报 `no database selected`：** 先执行 `USE 库名`，或写成 `库名.表名`。
-- **写入或查询报 1235：** 表不是明细列存表，见第 1 节的表。
+- **写入或查询报 1235：** 表不是明细列存表，也不是主键 / 唯一键行存表，见第 1 节的表。
 
 ## 相关参考
 

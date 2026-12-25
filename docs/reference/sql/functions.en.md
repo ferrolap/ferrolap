@@ -8,10 +8,10 @@ module: query
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
-# M2 MySQL-Compatible Functions
+# MySQL-Compatible Functions
 
 > This document is for phase 0. The software has not been released. It applies to milestone M8. The body below is the English translation of the controlled Chinese list in `functions.md` (an M2 first-batch inventory). Historical wording such as "at the time of M2" is preserved as historical, not rewritten as a claim about today's behavior.
 

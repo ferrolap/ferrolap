@@ -26,6 +26,8 @@
 | **r6.8** | **2026-12-11** | 按 PR #154 评审修改 #143 设计（决策记录 `docs/design/decisions/2026-12-11-stream-load-errorurl.md` 同步）：① B1：改为先写明细、再写终态批次。行处理结束（含中途失败）后、进入 VISIBLE / ABORTED 的终态批次之前写明细；写成功则终态批次的 `ext` 记 `error_log_ref` = txn_id，写失败则不记 ref，响应省略 `ErrorURL` 并加警告（§4.6.3、§5.4、§8.5.4）。终态批次失败或结果不明时可能留下没有 ref 的文件，由保留期清理删除；下载按文件存在且未到期判断，不读 `error_log_ref`。② B2：超过 1 MiB 的 CSV 行与 NDJSON 行在明细中记录行号和原因，原文列写实际保留的前缀（最多 1 KiB）加截断标记，不增加缓冲（§8.5.2；§7.1、§7.2.6、§8.1 补指向）。③ 清理改为存储 GC 的按表 GC 后台循环：启动后首轮及此后每 24 小时删除 `load_error_log/` 下到期的 `.log`；遗留 `#<n>` 沿用存储 GC 的 `#<n>` 清理（§8.5.5）。④ 明细缓冲计入本次导入内存；下载流式返回；成功响应加 `X-Content-Type-Options: nosniff`。⑤ 原因列同样转义；补 CSV 行号定义；两条警告统一只放 `Warnings` 并按 U9 追加到 `Message`，截断警告同时写入文件末尾；§15 补测试项；§16.1 的 #143 行同步。 |
 | **r6.9** | **2026-12-11** | 按 PR #154 第二轮评审修改 #143 设计（决策记录同步）：① N1：明细写入受本次导入的事务 deadline 约束，时限为 min(deadline 剩余时间，30 秒)；超时按明细写入失败处理（ref 为空、省略 `ErrorURL`、`Warnings` 与 `Message` 给出 `error log not saved: timeout`，导入结果不变）；deadline 已过时不写明细，按既有超时规则失败（§5.4、§8.5.4）；§15 补写入超时与 deadline 已过两个用例。② 明细缓冲计入本次导入用量与用户导入合计 30%，用于记账与准入余量，但本身不会触发 `ResourceExhausted`，§4.5 / §5.5 的拒绝判定只看写缓冲（§5.5、§8.5.3）。③ 写明细之后、终态批次之前崩溃：事务停在 PREPARE，由启动恢复置 ABORTED（§3.6），客户端收不到响应；文件无 ref，保留期内可按 txn_id 下载，到期由清理删除（§8.5.4）。④ 超 1 MiB 行是否截断以原因列为准，原因列末尾写 `; retained <n> of > 1 MiB bytes`；原文列只放保留前缀，不再追加标记（§8.5.2）。⑤ 明确明细缓冲包括从过滤到写入期间保留的过滤行原文；现行代码只保留 200 字节预览，实现需保留原文（§8.5.3）。⑥ §16.1 注明重放路径（`AlreadyVisible`）与下载中断留给实现 PR。 |
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**： 阶段 0 的 Stream Load 与本地 `FILES()` 已落地（M6），错误明细 ErrorURL 见 #156。阶段 1 已落地：Stream Load 写入主键 / 唯一键行表 S1-L1 #222、`FILES()` JSON / NDJSON S1-L2 #233、Stream Load 编码校验与导入指标 S1-L4 #242、`FILES()` CSV 方言选项 S1-L3 #246、Stream Load `columns` 表达式与 `where` 过滤 S1-L5 #254。在途未合入：S1-L6（Secret 信封加密与 `FILES()` 读 S3）、S1-L7（Kafka Routine Load）。未开始：S1-L8（`INSERT ... WITH LABEL` 与 `SHOW LOAD`）。Stream Load 两阶段提交待 Wei 决定（第九批 §10 W-1），所依赖的 #110 暂缓；gzip / zstd 解压库待 Wei 决定（W-3）。下文正文保留本文各版的原有表述。
+
 ---
 
 ## 0. 依据、版本与约定
@@ -67,7 +69,7 @@
 
 | 本文用词 | 含义 / 说明 | r0 中被替换的写法 |
 | --- | --- | --- |
-| Snapshot → Manifest → 数据文件（Segment） | Segment **只**指数据文件；文件清单称 Manifest | （r0 已一致） |
+| Snapshot → Manifest → Segment（数据文件） | Segment **只**指数据文件；文件清单称 Manifest | （r0 已一致） |
 | **提交批次** | `MetaStore::write_batch` 的一次带 `Expect` 前置条件的批量写；**表头的比较并更新（CAS）发生在这次写入内部**，没有单独的 `compare_and_swap` | “CAS 表头指针”“表头 CAS”“`table_head` CAS” |
 | 表头指针（`table_head`） | `MetaStore` 中唯一的可变表状态 | — |
 | 元数据节点 / 计算节点 | Ferrolap 节点角色；不用 FE/BE | “FE→BE 重定向”“BE” |
@@ -443,7 +445,7 @@ pub struct WriteOptions {
     pub memory_quota: Option<u64>,     // 单事务写缓冲上限；None = storage.load_memory_quota（S4）
     pub deadline: Option<Instant>,     // 由 TxnManager 给出；write/finish 超时停止写文件
 }
-pub enum WriteSource { Insert, StreamLoad, Files, Copy, RoutineLoad, Compaction, ManifestMerge }
+pub enum WriteSource { Insert, StreamLoad, Files, Copy, RoutineLoad, Compaction, ManifestMerge, Upsert, Delete, RowCompaction }
 ```
 
 合并多个 `PendingCommit`（S11）：要求 `txn`、`expected_schema_version`、`expected_data_epoch` 相同，`base_version` 取最小值（Append 不靠它做冲突判断，只用于诊断）。`commit` 按值消费 `PendingCommit`，返回 `Conflict` / `PreconditionFailed` / `Err` 后不得再次提交同一份 pending；按 §4.6.1 处理重放和 abort。
@@ -1291,7 +1293,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | SASL / TLS | 全部（PLAIN、SCRAM、GSSAPI、OAUTHBEARER；TLS） | SASL PLAIN、SCRAM-SHA-2、OAUTHBEARER；TLS（rustls）；无 GSSAPI | TLS；未见 SASL |
 | async | futures，默认 tokio 集成 | 原生 tokio | 同步 |
 | MSRV | 1.74 | 0.6.0 为 1.85；main 分支 1.95（未发布） | master 1.85 |
-| 生产使用 | 广泛 | README：最初用于 InfluxDB 3.0，“but no longer is” | — |
+| 生产使用 | 广泛 | README：上游已独立演进，不再绑定最初的单一产品（“but no longer is”） | — |
 
 ### 12.2 与本项目约束的对照
 

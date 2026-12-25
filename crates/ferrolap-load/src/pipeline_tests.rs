@@ -1682,3 +1682,599 @@ fn walkdir_files(root: &std::path::Path) -> Vec<String> {
     }
     out
 }
+
+// --- S1-L5: Stream Load columns expressions and where filtering ---
+
+fn s1l5_columns() -> Vec<ColumnMeta> {
+    vec![
+        ColumnMeta {
+            id: ColumnId(1),
+            name: "id".to_owned(),
+            logical_type: LogicalType::BigInt,
+            nullable: false,
+            comment: None,
+        },
+        ColumnMeta {
+            id: ColumnId(2),
+            name: "total".to_owned(),
+            logical_type: LogicalType::BigInt,
+            nullable: true,
+            comment: None,
+        },
+        ColumnMeta {
+            id: ColumnId(3),
+            name: "tag".to_owned(),
+            logical_type: LogicalType::Varchar { chars: 32 },
+            nullable: true,
+            comment: None,
+        },
+    ]
+}
+
+async fn read_s1l5_rows(lab: &Lab) -> Vec<(i64, Option<i64>, Option<String>)> {
+    let raw = lab
+        .meta
+        .get(
+            table_head_key(lab.table.id).as_slice(),
+            ReadOptions::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let head = decode_table_head(&raw).unwrap();
+    let snapshot = lab.handle.load_snapshot(&head).await.unwrap();
+    let reader = lab.handle.reader(snapshot).unwrap();
+    let mut stream = reader
+        .scan(ScanRequest {
+            projection: None,
+            predicates: Vec::new(),
+            limit: None,
+            buckets: None,
+            target_partitions: 1,
+        })
+        .unwrap();
+    let mut out = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let totals = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let tags = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            out.push((
+                ids.value(i),
+                if totals.is_null(i) {
+                    None
+                } else {
+                    Some(totals.value(i))
+                },
+                if tags.is_null(i) {
+                    None
+                } else {
+                    Some(tags.value(i).to_owned())
+                },
+            ));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn s1l5_csv_columns_expressions_and_temp_columns() {
+    let lab = Lab::open(s1l5_columns()).await;
+    let job = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-csv-expr"),
+            ("column_separator", ","),
+            (
+                "columns",
+                "raw_a, raw_b, raw_c, id = CAST(raw_a AS BIGINT), total = CAST(raw_b AS BIGINT) * 2, tag = UPPER(COALESCE(raw_c, 'none'))",
+            ),
+        ],
+        lab.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    assert!(job.options.transform.is_some());
+
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"1,5,alpha\n2,10,\\N\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert_eq!(response.number_total_rows, 2);
+    assert_eq!(response.number_loaded_rows, 2);
+    assert_eq!(response.number_filtered_rows, 0);
+    assert_eq!(response.number_unselected_rows, 0);
+    assert_eq!(
+        read_s1l5_rows(&lab).await,
+        vec![
+            (1, Some(10), Some("ALPHA".to_owned())),
+            (2, Some(20), Some("NONE".to_owned())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn s1l5_chained_temp_derived_columns_and_underscore_skip() {
+    let lab = Lab::open(s1l5_columns()).await;
+    let job = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-chained"),
+            ("column_separator", ","),
+            (
+                "columns",
+                "_, raw_a, _, tmp = CAST(raw_a AS BIGINT), id = tmp + 1, total = tmp * 3, tag = CONCAT('v', ',', raw_a)",
+            ),
+            ("where", "tmp >= 2"),
+        ],
+        lab.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    let response = crate::run_stream_load(
+        lab.manager.as_ref(),
+        Arc::clone(&lab.handle),
+        lab.committer.as_ref(),
+        job,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"skip1,1,skip2\nskip3,2,skip4\nskip5,5,skip6\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(response.status, LoadStatus::Success, "{}", response.message);
+    assert_eq!(response.number_total_rows, 3);
+    assert_eq!(response.number_loaded_rows, 2);
+    assert_eq!(response.number_unselected_rows, 1);
+    assert_eq!(response.number_filtered_rows, 0);
+    assert_eq!(
+        read_s1l5_rows(&lab).await,
+        vec![
+            (3, Some(6), Some("v,2".to_owned())),
+            (6, Some(15), Some("v,5".to_owned())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn s1l5_json_all_three_modes_with_expr_and_where_unselected() {
+    // Mode 1: Object (unselected because where is NULL)
+    let lab_obj = Lab::open(s1l5_columns()).await;
+    let job_obj = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-json-obj"),
+            ("format", "json"),
+            ("max_filter_ratio", "0"),
+            (
+                "columns",
+                "raw_id, raw_v, id = CAST(raw_id AS BIGINT), total = CAST(raw_v AS BIGINT) * 2",
+            ),
+            ("where", "total > 10"),
+        ],
+        lab_obj.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    let resp_obj = crate::run_stream_load(
+        lab_obj.manager.as_ref(),
+        Arc::clone(&lab_obj.handle),
+        lab_obj.committer.as_ref(),
+        job_obj,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            br#"{"raw_id": 1, "raw_v": null}"#,
+        ))]),
+    )
+    .await;
+    assert_eq!(resp_obj.status, LoadStatus::Success, "{}", resp_obj.message);
+    assert_eq!(resp_obj.number_total_rows, 1);
+    assert_eq!(resp_obj.number_loaded_rows, 0);
+    assert_eq!(resp_obj.number_filtered_rows, 0);
+    assert_eq!(resp_obj.number_unselected_rows, 1);
+    assert!(resp_obj.error_url.is_none());
+
+    // Mode 2: Array (strip_outer_array: true)
+    let lab_arr = Lab::open(s1l5_columns()).await;
+    let mut job_arr = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-json-arr"),
+            ("format", "json"),
+            ("strip_outer_array", "true"),
+            ("max_filter_ratio", "0"),
+            (
+                "columns",
+                "raw_id, raw_v, id = CAST(raw_id AS BIGINT), total = CAST(raw_v AS BIGINT) * 2",
+            ),
+            ("where", "total > 10"),
+        ],
+        lab_arr.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job_arr.objects = Some(Arc::clone(&lab_arr.store));
+    let resp_arr = crate::run_stream_load(
+        lab_arr.manager.as_ref(),
+        Arc::clone(&lab_arr.handle),
+        lab_arr.committer.as_ref(),
+        job_arr,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            br#"[{"raw_id": 1, "raw_v": 4}, {"raw_id": 2, "raw_v": null}, {"raw_id": 3, "raw_v": 6}]"#,
+        ))]),
+    )
+    .await;
+    assert_eq!(resp_arr.status, LoadStatus::Success, "{}", resp_arr.message);
+    assert_eq!(resp_arr.number_total_rows, 3);
+    assert_eq!(resp_arr.number_loaded_rows, 1);
+    assert_eq!(resp_arr.number_filtered_rows, 0);
+    assert_eq!(resp_arr.number_unselected_rows, 2);
+    assert!(resp_arr.error_url.is_none());
+    assert_eq!(read_s1l5_rows(&lab_arr).await, vec![(3, Some(12), None)]);
+
+    // Mode 3: Lines (read_json_by_line: true), where without columns (numeric 9 > 10 is false!)
+    let lab_lines = Lab::open(s1l5_columns()).await;
+    let job_lines = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-json-lines"),
+            ("format", "json"),
+            ("read_json_by_line", "true"),
+            ("max_filter_ratio", "0"),
+            ("where", "total > 10"),
+        ],
+        lab_lines.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    let resp_lines = crate::run_stream_load(
+        lab_lines.manager.as_ref(),
+        Arc::clone(&lab_lines.handle),
+        lab_lines.committer.as_ref(),
+        job_lines,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"{\"id\": 1, \"total\": 9}\n{\"id\": 2, \"total\": null}\n{\"id\": 3, \"total\": 20, \"tag\": \"ok\"}\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(
+        resp_lines.status,
+        LoadStatus::Success,
+        "{}",
+        resp_lines.message
+    );
+    assert_eq!(resp_lines.number_total_rows, 3);
+    assert_eq!(resp_lines.number_loaded_rows, 1);
+    assert_eq!(resp_lines.number_filtered_rows, 0);
+    assert_eq!(resp_lines.number_unselected_rows, 2);
+    assert_eq!(
+        read_s1l5_rows(&lab_lines).await,
+        vec![(3, Some(20), Some("ok".to_owned()))]
+    );
+}
+
+#[tokio::test]
+async fn s1l5_expr_runtime_errors_respect_strict_mode_and_filter_ratio() {
+    // 1) strict_mode = true, max_filter_ratio = 0 -> Fail with error detail
+    let lab_fail = Lab::open(s1l5_columns()).await;
+    let mut job_fail = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-err-fail"),
+            ("column_separator", ","),
+            ("strict_mode", "true"),
+            ("max_filter_ratio", "0"),
+            (
+                "columns",
+                "raw_a, raw_b, id = CAST(raw_a AS BIGINT), total = CAST(raw_b AS BIGINT)",
+            ),
+        ],
+        lab_fail.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job_fail.objects = Some(Arc::clone(&lab_fail.store));
+    let resp_fail = crate::run_stream_load(
+        lab_fail.manager.as_ref(),
+        Arc::clone(&lab_fail.handle),
+        lab_fail.committer.as_ref(),
+        job_fail,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"1,10\n2,abc\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(resp_fail.status, LoadStatus::Fail);
+    assert_eq!(resp_fail.number_filtered_rows, 1);
+    assert_eq!(resp_fail.number_unselected_rows, 0);
+    assert!(resp_fail.error_url.is_some());
+    let log_text = error_log_text(lab_fail.store.as_ref(), resp_fail.txn_id)
+        .await
+        .expect("error log saved");
+    assert!(log_text.contains("2,abc"), "{log_text}");
+
+    // 2) strict_mode = true, max_filter_ratio = 0.5 -> Success, 1 loaded, 1 filtered + error log
+    let lab_ok = Lab::open(s1l5_columns()).await;
+    let mut job_ok = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-err-ok"),
+            ("column_separator", ","),
+            ("strict_mode", "true"),
+            ("max_filter_ratio", "0.5"),
+            (
+                "columns",
+                "raw_a, raw_b, id = CAST(raw_a AS BIGINT), total = CAST(raw_b AS BIGINT)",
+            ),
+        ],
+        lab_ok.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job_ok.objects = Some(Arc::clone(&lab_ok.store));
+    let resp_ok = crate::run_stream_load(
+        lab_ok.manager.as_ref(),
+        Arc::clone(&lab_ok.handle),
+        lab_ok.committer.as_ref(),
+        job_ok,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"1,10\n2,abc\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(resp_ok.status, LoadStatus::Success, "{}", resp_ok.message);
+    assert_eq!(resp_ok.number_loaded_rows, 1);
+    assert_eq!(resp_ok.number_filtered_rows, 1);
+    assert_eq!(resp_ok.number_unselected_rows, 0);
+    assert!(resp_ok.error_url.is_some());
+    assert_eq!(read_s1l5_rows(&lab_ok).await, vec![(1, Some(10), None)]);
+
+    // 3) strict_mode = false on nullable total -> NULL stored, 0 filtered
+    let lab_lenient = Lab::open(s1l5_columns()).await;
+    let job_lenient = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-err-lenient"),
+            ("column_separator", ","),
+            ("strict_mode", "false"),
+            ("max_filter_ratio", "0"),
+            (
+                "columns",
+                "raw_a, raw_b, id = CAST(raw_a AS BIGINT), total = CAST(raw_b AS BIGINT)",
+            ),
+        ],
+        lab_lenient.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    let resp_lenient = crate::run_stream_load(
+        lab_lenient.manager.as_ref(),
+        Arc::clone(&lab_lenient.handle),
+        lab_lenient.committer.as_ref(),
+        job_lenient,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"1,10\n2,abc\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(
+        resp_lenient.status,
+        LoadStatus::Success,
+        "{}",
+        resp_lenient.message
+    );
+    assert_eq!(resp_lenient.number_loaded_rows, 2);
+    assert_eq!(resp_lenient.number_filtered_rows, 0);
+    assert_eq!(
+        read_s1l5_rows(&lab_lenient).await,
+        vec![(1, Some(10), None), (2, None, None)]
+    );
+}
+
+#[tokio::test]
+async fn s1l5_static_whitelist_and_parse_errors_reject_before_label() {
+    let lab = Lab::open(s1l5_columns()).await;
+    let invalid_cases: &[(&[(&str, &str)], ErrorKind)] = &[
+        (&[("where", "id IN (SELECT 1)")], ErrorKind::InvalidArgument),
+        (
+            &[("where", "EXISTS (SELECT 1)")],
+            ErrorKind::InvalidArgument,
+        ),
+        (
+            &[("columns", "raw_a, id = (SELECT 1)")],
+            ErrorKind::InvalidArgument,
+        ),
+        (&[("where", "SUM(id) > 0")], ErrorKind::InvalidArgument),
+        (
+            &[("columns", "id, total = SUM(id)")],
+            ErrorKind::InvalidArgument,
+        ),
+        (
+            &[("columns", "id, total = ROW_NUMBER() OVER ()")],
+            ErrorKind::InvalidArgument,
+        ),
+        (
+            &[("columns", "id, total = unknown_col + 1")],
+            ErrorKind::InvalidArgument,
+        ),
+        (&[("where", "other_tbl.id > 0")], ErrorKind::InvalidArgument),
+        (&[("where", "id + 1")], ErrorKind::InvalidArgument),
+        (&[("where", "id >")], ErrorKind::Parse),
+        (&[("columns", "id = (1 +")], ErrorKind::Parse),
+    ];
+
+    for (headers, expected_kind) in invalid_cases {
+        let err = stream_load_job_from_headers(headers, lab.input(Duration::from_secs(60)))
+            .err()
+            .unwrap_or_else(|| panic!("expected error for {headers:?}"));
+        assert_eq!(
+            err.kind(),
+            expected_kind,
+            "headers={headers:?} msg={}",
+            err.message()
+        );
+    }
+
+    // Pure column mapping keeps transform == None (fast path).
+    let fast = stream_load_job_from_headers(
+        &[("columns", "id, total")],
+        lab.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    assert!(fast.options.transform.is_none());
+}
+
+#[tokio::test]
+async fn s1l5_direct_mapping_conversion_failure_before_where_is_filtered() {
+    // Control: without where, a bad direct mapping is a filtered row and the load fails.
+    let lab_plain = Lab::open(s1l5_columns()).await;
+    let mut job_plain = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-direct-plain"),
+            ("column_separator", ","),
+            ("max_filter_ratio", "0"),
+        ],
+        lab_plain.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job_plain.objects = Some(Arc::clone(&lab_plain.store));
+    let resp_plain = crate::run_stream_load(
+        lab_plain.manager.as_ref(),
+        Arc::clone(&lab_plain.handle),
+        lab_plain.committer.as_ref(),
+        job_plain,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"abc,1,x\n2,2,y\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(
+        resp_plain.status,
+        LoadStatus::Fail,
+        "{}",
+        resp_plain.message
+    );
+    assert_eq!(resp_plain.number_filtered_rows, 1);
+    assert_eq!(resp_plain.number_unselected_rows, 0);
+    assert!(
+        resp_plain
+            .message
+            .contains("conversion failed for column 'id'"),
+        "{}",
+        resp_plain.message
+    );
+
+    // where references the failed direct column. The failed conversion must
+    // stay a filtered row, so strict_mode and max_filter_ratio = 0 reject the load.
+    let lab_where = Lab::open(s1l5_columns()).await;
+    let mut job_where = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-direct-where-ref"),
+            ("column_separator", ","),
+            ("strict_mode", "true"),
+            ("max_filter_ratio", "0"),
+            ("where", "id > 0"),
+        ],
+        lab_where.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    assert!(job_where.options.transform.is_some());
+    job_where.objects = Some(Arc::clone(&lab_where.store));
+    let resp_where = crate::run_stream_load(
+        lab_where.manager.as_ref(),
+        Arc::clone(&lab_where.handle),
+        lab_where.committer.as_ref(),
+        job_where,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"abc,1,x\n2,2,y\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(
+        resp_where.status,
+        LoadStatus::Fail,
+        "{}",
+        resp_where.message
+    );
+    assert_eq!(resp_where.number_filtered_rows, 1);
+    assert_eq!(resp_where.number_unselected_rows, 0);
+    assert!(
+        resp_where
+            .message
+            .contains("conversion failed for column 'id'"),
+        "{}",
+        resp_where.message
+    );
+    assert!(resp_where.error_url.is_some(), "{}", resp_where.message);
+    let log_text = error_log_text(lab_where.store.as_ref(), resp_where.txn_id)
+        .await
+        .expect("error log saved");
+    assert!(log_text.contains("abc,1,x"), "{log_text}");
+
+    // where does not reference the failed column: still a filtered row.
+    let lab_other = Lab::open(s1l5_columns()).await;
+    let mut job_other = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-direct-where-other"),
+            ("column_separator", ","),
+            ("strict_mode", "true"),
+            ("max_filter_ratio", "0"),
+            ("where", "total > 0"),
+        ],
+        lab_other.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job_other.objects = Some(Arc::clone(&lab_other.store));
+    let resp_other = crate::run_stream_load(
+        lab_other.manager.as_ref(),
+        Arc::clone(&lab_other.handle),
+        lab_other.committer.as_ref(),
+        job_other,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"abc,1,x\n2,2,y\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(
+        resp_other.status,
+        LoadStatus::Fail,
+        "{}",
+        resp_other.message
+    );
+    assert_eq!(resp_other.number_filtered_rows, 1);
+    assert_eq!(resp_other.number_unselected_rows, 0);
+
+    // A valid row rejected by where, including a NULL predicate, stays unselected.
+    let lab_ok = Lab::open(s1l5_columns()).await;
+    let job_ok = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-where-unselected-ok"),
+            ("column_separator", ","),
+            ("strict_mode", "true"),
+            ("max_filter_ratio", "0"),
+            ("where", "total > 10"),
+        ],
+        lab_ok.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    let resp_ok = crate::run_stream_load(
+        lab_ok.manager.as_ref(),
+        Arc::clone(&lab_ok.handle),
+        lab_ok.committer.as_ref(),
+        job_ok,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"1,4,a\n2,\\N,b\n3,20,c\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(resp_ok.status, LoadStatus::Success, "{}", resp_ok.message);
+    assert_eq!(resp_ok.number_loaded_rows, 1);
+    assert_eq!(resp_ok.number_filtered_rows, 0);
+    assert_eq!(resp_ok.number_unselected_rows, 2);
+    assert_eq!(
+        read_s1l5_rows(&lab_ok).await,
+        vec![(3, Some(20), Some("c".to_owned()))]
+    );
+}
