@@ -451,6 +451,7 @@ struct WatchTestFaultState {
     corrupt_next: bool,
     stream_error_next: bool,
     rewrite_next_put_key: bool,
+    rewrite_next_put_revision: bool,
     watch_opened: usize,
     watch_addrs: Vec<String>,
     list_calls: usize,
@@ -491,6 +492,11 @@ impl WatchTestFault {
     /// 把下一条读到的快照或增量 `Put` 的键改掉，用来制造续订比对不一致。
     pub fn rewrite_next_put_key(&self) {
         self.lock().rewrite_next_put_key = true;
+    }
+
+    /// 把下一条读到的 `Put` 的修订号加 1，用来制造修订号 `R` 的重放事件不足。
+    pub fn rewrite_next_put_revision(&self) {
+        self.lock().rewrite_next_put_revision = true;
     }
 
     /// 每次成功打开 watch 流时记录的端点，按打开顺序。
@@ -694,6 +700,9 @@ async fn loop_step(session: &mut WatchSession) {
                     } else if state.rewrite_next_put_key {
                         state.rewrite_next_put_key = false;
                         msg = rewrite_put_key(&msg);
+                    } else if state.rewrite_next_put_revision {
+                        state.rewrite_next_put_revision = false;
+                        msg = rewrite_put_revision(&msg);
                     }
                 }
                 match decode_watch_msg(&msg) {
@@ -935,6 +944,23 @@ fn rewrite_put_key(msg: &BytesMsg) -> BytesMsg {
     };
     if let WireWatchEvent::Put { key, .. } = &mut wire {
         *key = b"s1c4/mismatch/rewritten".to_vec();
+    }
+    let resp = KvResponse::Ok {
+        body: serde_json::to_vec(&wire).unwrap_or_default(),
+    };
+    BytesMsg::encode_json(&resp).unwrap_or_else(|_| msg.clone())
+}
+
+/// 测试注入：把一条 `Put` 的修订号加 1，键保持不变。
+fn rewrite_put_revision(msg: &BytesMsg) -> BytesMsg {
+    let Ok(KvResponse::Ok { body }) = msg.decode_json::<KvResponse>() else {
+        return msg.clone();
+    };
+    let Ok(mut wire) = serde_json::from_slice::<WireWatchEvent>(&body) else {
+        return msg.clone();
+    };
+    if let WireWatchEvent::Put { revision, .. } = &mut wire {
+        *revision = revision.saturating_add(1);
     }
     let resp = KvResponse::Ok {
         body: serde_json::to_vec(&wire).unwrap_or_default(),

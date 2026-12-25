@@ -1087,3 +1087,67 @@ async fn repeated_disconnect_during_same_revision_skip_loses_nothing() {
     drop(stream);
     stop_nodes(nodes, &dir).await;
 }
+
+/// 增量续订时，修订号 R 的重放事件不足已交付的 n 个，则合成 Compacted { R + 1 } 并结束流。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_replay_short_delivers_synthesized_compacted() {
+    let (dir, nodes) = start_cluster("short-replay").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(endpoints)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+    let writer = MetaClient::new(nodes.iter().map(|n| n.addr.clone()).collect());
+
+    let seed = apply(&writer, "s1c4/short/seed").await;
+    let mut stream = client
+        .watch(
+            KeyRange::prefix(b"s1c4/short/"),
+            WatchStart::FromRevision(Revision(seed.0 + 1)),
+        )
+        .await
+        .expect("watch");
+    let batch = writer
+        .write_batch(vec![
+            put("s1c4/short/a", "a"),
+            put("s1c4/short/b", "b"),
+            put("s1c4/short/c", "c"),
+        ])
+        .await
+        .expect("batch");
+    let BatchOutcome::Applied { revision: r, .. } = batch else {
+        panic!("batch not applied: {batch:?}");
+    };
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+            assert_eq!(revision, r);
+            assert_eq!(key_of(&event), b"s1c4/short/a");
+        }
+        other => panic!("expected first batch event, got {other:?}"),
+    }
+    fault.cut_after(fault.messages_read());
+    // 续订后的第一条重放事件修订号被改大，修订号 R 的重放因此不足。
+    fault.rewrite_next_put_revision();
+
+    match next_event(&mut stream, Duration::from_secs(20)).await {
+        Some(Ok(WatchEvent::Compacted { oldest_available })) => {
+            assert_eq!(oldest_available, Revision(r.0 + 1));
+        }
+        other => panic!("expected synthesized compacted, got {other:?}"),
+    }
+    assert_eq!(stream.next().await, None, "stream ends after compacted");
+    assert_eq!(fault.watch_opened(), 2);
+    let reconnects = metrics.meta_raft_watch_reconnects();
+    assert!(
+        reconnects >= 1,
+        "the replay itself requires a successful resubscribe"
+    );
+    assert_eq!(
+        metrics.meta_raft_watch_reconnects(),
+        reconnects,
+        "synthesized compacted must not reconnect again"
+    );
+
+    stop_nodes(nodes, &dir).await;
+}
