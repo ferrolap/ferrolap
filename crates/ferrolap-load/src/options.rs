@@ -11,6 +11,7 @@ use ferrolap_common::{Error, ErrorKind, Result};
 
 use crate::column_name_matches;
 use crate::csv::CsvDialect;
+use crate::transform::{ColumnItem, LoadTransform, normalize_plain_ident, parse_columns_items};
 
 /// JSON body shape selected by `strip_outer_array` and `read_json_by_line`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,8 +58,10 @@ pub struct LoadOptions {
     pub label: Option<String>,
     /// CSV dialect or JSON shape.
     pub format: LoadFormat,
-    /// Column mapping.
+    /// Column mapping for the pure-mapping fast path.
     pub binding: ColumnBinding,
+    /// Compiled expression and `where` filter plan. `None` on the pure-mapping fast path.
+    pub transform: Option<LoadTransform>,
     /// `strict_mode`. Default false.
     pub strict_mode: bool,
     /// `max_filter_ratio` in parts per million.
@@ -83,9 +86,10 @@ const SEMANTIC_UNSUPPORTED: &[&str] = &[
 /// `headers` are `(name, value)` pairs. Names are compared case-insensitively.
 /// A recognized header that appears twice with different values is rejected.
 /// An unknown header is ignored and listed in [`LoadOptions::warnings`], even
-/// when the same name is repeated with a different value. `where`, a `columns`
-/// list containing `=`, `two_phase_commit: true`, and formats other than `csv`
-/// and `json` return [`ErrorKind::Unsupported`]. `strip_outer_array` and
+/// when the same name is repeated with a different value. `two_phase_commit: true`
+/// and formats other than `csv` and `json` return [`ErrorKind::Unsupported`].
+/// `columns` expressions and `where` are validated before a label is reserved.
+/// `strip_outer_array` and
 /// `read_json_by_line` both true, or a header that belongs to the other format,
 /// return [`ErrorKind::InvalidArgument`] before a label is reserved.
 pub fn parse_load_headers(
@@ -129,11 +133,6 @@ pub fn parse_load_headers(
             )));
         }
     }
-    if map.contains_key("where") {
-        return Err(Error::unsupported(
-            "stream load where is not supported in this version",
-        ));
-    }
     if let Some(value) = map.get("two_phase_commit")
         && truth(value)?
     {
@@ -144,7 +143,11 @@ pub fn parse_load_headers(
     let format_name = map
         .get("format")
         .map(|value| value.trim().to_ascii_lowercase());
-    let binding = bind_columns(map.get("columns").map(String::as_str), table)?;
+    let (binding, transform) = bind_columns_and_transform(
+        map.get("columns").map(String::as_str),
+        map.get("where").map(String::as_str),
+        table,
+    )?;
     let strict_mode = match map.get("strict_mode") {
         Some(value) => truth(value)?,
         None => false,
@@ -257,6 +260,7 @@ pub fn parse_load_headers(
         label,
         format,
         binding,
+        transform,
         strict_mode,
         max_filter_ratio_ppm,
         timeout,
@@ -342,27 +346,66 @@ fn resolve_skip(map: &BTreeMap<String, String>) -> Result<u64> {
     }
 }
 
-fn bind_columns(columns: Option<&str>, table: &TableMeta) -> Result<ColumnBinding> {
-    let Some(columns) = columns else {
+fn bind_columns_and_transform(
+    columns: Option<&str>,
+    where_sql: Option<&str>,
+    table: &TableMeta,
+) -> Result<(ColumnBinding, Option<LoadTransform>)> {
+    let parsed_items = match columns {
+        Some(raw) => Some(parse_columns_items(raw)?),
+        None => None,
+    };
+    let has_expr = parsed_items.as_ref().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| matches!(item, ColumnItem::Assign { .. }))
+    });
+
+    // Pure column mapping fast path: no '=' assignments and no 'where'.
+    if !has_expr && where_sql.is_none() {
+        let binding = bind_plain_columns(parsed_items.as_deref(), table)?;
+        return Ok((binding, None));
+    }
+
+    // Expression or `where` path: normalize plain identifiers and compile plan.
+    let normalized_items = match parsed_items {
+        Some(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    ColumnItem::Plain(raw) => {
+                        out.push(ColumnItem::Plain(normalize_plain_ident(&raw)?));
+                    }
+                    assign @ ColumnItem::Assign { .. } => out.push(assign),
+                }
+            }
+            Some(out)
+        }
+        None => None,
+    };
+    let transform = LoadTransform::prepare(normalized_items.as_deref(), where_sql, table)?;
+    let binding = ColumnBinding {
+        sources: vec![None; table.columns.len()],
+        expected_fields: transform.expected_fields(),
+    };
+    Ok((binding, Some(transform)))
+}
+
+fn bind_plain_columns(items: Option<&[ColumnItem]>, table: &TableMeta) -> Result<ColumnBinding> {
+    let Some(items) = items else {
         return Ok(ColumnBinding {
             sources: (0..table.columns.len()).map(Some).collect(),
             expected_fields: table.columns.len(),
         });
     };
-    if columns.split(',').any(|part| part.contains('=')) {
-        return Err(Error::unsupported(
-            "stream load columns expressions are not supported in this version",
-        ));
-    }
     let mut sources = vec![None; table.columns.len()];
     let mut expected = 0usize;
-    for (index, part) in columns.split(',').enumerate() {
-        let name = part.trim();
-        if name.is_empty() {
-            return Err(Error::invalid_argument(
-                "stream load columns contains an empty name",
+    for (index, item) in items.iter().enumerate() {
+        let ColumnItem::Plain(name) = item else {
+            return Err(Error::internal(
+                "stream load plain column binding received an assignment",
             ));
-        }
+        };
         let mut found = None;
         for (column_index, column) in table.columns.iter().enumerate() {
             if column_name_matches(name, &column.name) {
@@ -633,9 +676,17 @@ mod tests {
         assert_eq!(err.binding.sources, vec![Some(0), None]);
         let missing = parse_load_headers(&[("columns", "nope")], &table(), limits()).unwrap_err();
         assert_eq!(missing.kind(), &ErrorKind::ColumnNotFound);
-        let expr = parse_load_headers(&[("columns", "id,name=upper(name)")], &table(), limits())
+        assert!(options.transform.is_none());
+        let expr = parse_load_headers(
+            &[("columns", "id, raw_name, name = upper(raw_name)")],
+            &table(),
+            limits(),
+        )
+        .unwrap();
+        assert!(expr.transform.is_some());
+        let unknown = parse_load_headers(&[("columns", "id,name=upper(name)")], &table(), limits())
             .unwrap_err();
-        assert_eq!(expr.kind(), &ErrorKind::Unsupported);
+        assert_eq!(unknown.kind(), &ErrorKind::InvalidArgument);
     }
 
     #[test]
@@ -649,8 +700,8 @@ mod tests {
         assert_eq!(err.kind(), &ErrorKind::InvalidArgument);
         let err = parse_load_headers(&[("delete", "true")], &table(), limits()).unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        let err = parse_load_headers(&[("where", "id > 0")], &table(), limits()).unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        let with_where = parse_load_headers(&[("where", "id > 0")], &table(), limits()).unwrap();
+        assert!(with_where.transform.is_some());
         let err = parse_load_headers(&[("format", "parquet")], &table(), limits()).unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
         let err =
