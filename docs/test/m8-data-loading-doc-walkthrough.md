@@ -59,7 +59,7 @@
 | DL15 | `BEGIN` / `COMMIT` / `ROLLBACK` 会被接受，但每条语句仍独立提交 | `BEGIN; INSERT ...; ROLLBACK;` 后该行仍在（计数 2→3）；再 `BEGIN; INSERT; COMMIT` 正常。说明回滚未撤销已执行语句 | 一致 |
 
 状态更新（2026-12-26）：DL12 所记的主键 / 唯一键行表（`orientation=row`）写入，由 #198、#200 合入，当前状态为「main 上已合入，尚未发布」；`orientation=row` 的明细（Duplicate）表写入与列存主键 / 唯一键表写入在 main 上仍被拒绝。
-状态更新（2026-12-26）：DL13 所记的 `UPDATE` / `DELETE`，在主键 / 唯一键行表上按完整主键等值或 IN 条件执行时，由 #198 合入，当前状态为「main 上已合入，尚未发布」；`INSERT OVERWRITE` 在 main 上仍被拒绝，当前状态为「规划中」。
+状态更新（2026-12-26）：DL13 所记的 `UPDATE` / `DELETE`，在主键 / 唯一键行表上执行时，`UPDATE` 要求单个完整主键等值条件，`DELETE` 另外接受完整主键的 `IN` 条件。满足这些条件的 `UPDATE` / `DELETE` 由 #198 合入，当前状态为「main 上已合入，尚未发布」；`INSERT OVERWRITE` 在 main 上仍被拒绝，当前状态为「规划中」。
 
 ### 2.4 Compaction 与 HTTP 相关（「当前可用」段）
 

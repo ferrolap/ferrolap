@@ -67,7 +67,7 @@
 | C8 | `SELECT` JOIN/聚合/窗口/子查询/CTE；`EXPLAIN [ANALYZE]`；`information_schema`；第一批兼容函数清单见 `functions.md` | `docs/test/m8-tpch-query-validation.md`、`m8-ssb-query-validation.md`、`m8-clickbench-*.md`；`docs/reference/sql/functions.md` 存在 | 查询与函数面有代码与验证记录支撑；发布说明未把基准正确性写成性能基线 | 一致 |
 
 状态更新（2026-12-26）：C6 所记的 `orientation=row` 查询，对主键 / 唯一键行表由 #198 合入（持久化行存由 #200 接入 `ferrolapd`），当前状态为「main 上已合入，尚未发布」；`orientation=hybrid` 的查询与 `orientation=row` 的明细表查询在 main 上仍返回 `Unsupported`。
-状态更新（2026-12-26）：C7 所记的 `UPDATE` / `DELETE`，在主键 / 唯一键行表上按完整主键等值或 IN 条件执行时，由 #198 合入，当前状态为「main 上已合入，尚未发布」；`INSERT OVERWRITE` 与 `INSERT ... WITH LABEL` 在 main 上仍不可用。
+状态更新（2026-12-26）：C7 所记的 `UPDATE` / `DELETE`，在主键 / 唯一键行表上执行时，`UPDATE` 要求单个完整主键等值条件，`DELETE` 另外接受完整主键的 `IN` 条件。满足这些条件的 `UPDATE` / `DELETE` 由 #198 合入，当前状态为「main 上已合入，尚未发布」；`INSERT OVERWRITE` 与 `INSERT ... WITH LABEL` 在 main 上仍不可用。
 
 #### C.3 类型 / 导入 / 表模型（§2.5–2.7）
 
