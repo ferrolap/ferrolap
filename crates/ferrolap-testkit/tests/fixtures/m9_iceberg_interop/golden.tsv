@@ -1,0 +1,102 @@
+META	baked_warehouse	/opt/ferrolap/tmp/iceberg-interop-wh
+SNAP	unpart	snap1	2095475311313807979	1798218021967
+SECTION	unpart.snap1	id,name,amount,active
+ROW	1	alice	10.5	true
+ROW	2	bob	20	false
+ROW	3	carol	30.25	true
+SNAP	unpart	snap2	1320350364418312619	1798218022108
+SECTION	unpart.snap2	id,name,amount,active
+ROW	1	alice	10.5	true
+ROW	2	bob	20	false
+ROW	3	carol	30.25	true
+ROW	4	dave	40	false
+ROW	5	NULL	50.5	true
+SNAP	unpart	snap3_current	9159091032227182461	1798218022428
+SECTION	unpart.snap3_current	id,name,amount,active
+ROW	1	alice	10.5	true
+ROW	3	carol	30.25	true
+ROW	4	dave	40	false
+ROW	5	NULL	50.5	true
+ROW	6	frank	60.75	true
+SECTION	part_identity.full	id,region,val
+ROW	1	east	10
+ROW	2	east	20
+ROW	3	west	15
+ROW	4	west	25
+ROW	5	north	30
+ROW	6	north	35
+SECTION	part_identity.filter_region_east	id,region,val
+ROW	1	east	10
+ROW	2	east	20
+SECTION	part_identity.filter_west_gt_15	id,region,val
+ROW	4	west	25
+SECTION	part_bucket.full	id,user_id,tag
+ROW	1	101	a
+ROW	2	102	b
+ROW	3	103	c
+ROW	4	104	d
+ROW	5	105	e
+ROW	6	106	f
+ROW	7	101	g
+ROW	8	104	h
+SECTION	part_bucket.filter_user_101	id,user_id,tag
+ROW	1	101	a
+ROW	7	101	g
+SECTION	part_bucket.filter_user_in_101_104	id,user_id,tag
+ROW	1	101	a
+ROW	4	104	d
+ROW	7	101	g
+ROW	8	104	h
+SECTION	part_day.full	id,event_date,metric
+ROW	1	2026-01-01	100
+ROW	2	2026-01-01	110
+ROW	3	2026-01-02	200
+ROW	4	2026-01-02	210
+ROW	5	2026-01-03	300
+ROW	6	2026-01-03	310
+SECTION	part_day.filter_day_2026_01_02	id,event_date,metric
+ROW	3	2026-01-02	200
+ROW	4	2026-01-02	210
+SECTION	part_day.filter_day_ge_2026_01_02	id,event_date,metric
+ROW	3	2026-01-02	200
+ROW	4	2026-01-02	210
+ROW	5	2026-01-03	300
+ROW	6	2026-01-03	310
+SNAP	schema_evo	snap1	3029086696518098510	0
+SNAP	schema_evo	snap2	4538670541446492041	0
+SECTION	schema_evo.snap1	id,label,qty,score
+ROW	1	old_a	10	1.5
+ROW	2	old_b	20	2.25
+SECTION	schema_evo.current	id,title,qty,score,note
+ROW	1	old_a	10	1.5	NULL
+ROW	2	old_b	20	2.25	NULL
+ROW	3	new_c	5000000000	3.125	evolved_3
+ROW	4	new_d	6000000000	4.75	NULL
+SNAP	pos_delete	base	5912964032156298777	0
+SNAP	pos_delete	delete	5912964032156299777	0
+SECTION	pos_delete.base	id,name
+ROW	1	r1
+ROW	2	r2
+ROW	3	r3
+ROW	4	r4
+ROW	5	r5
+ROW	6	r6
+SECTION	pos_delete.current	id,name
+ROW	1	r1
+ROW	3	r3
+ROW	5	r5
+ROW	6	r6
+SNAP	eq_delete	base	4379452103760599845	0
+SNAP	eq_delete	delete	4379452103760600845	0
+SECTION	eq_delete.base	id,name
+ROW	1	e1
+ROW	2	e2
+ROW	3	e3
+ROW	4	e4
+ROW	5	e5
+ROW	6	e6
+SECTION	eq_delete.current	id,name
+ROW	1	e1
+ROW	3	e3
+ROW	4	e4
+ROW	6	e6
