@@ -202,7 +202,15 @@ mysql --protocol=TCP --host=127.0.0.1 --port=9030 --user=root --ssl-mode=DISABLE
 printf '%s' 'your-password' | openssl dgst -sha1 -binary | openssl dgst -sha1 | awk '{print toupper($NF)}'
 ```
 
-### 3.7 示例配置中当前不生效的键
+### 3.7 `[postgres]`
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 预留的配置键。设为 `true` 时服务拒绝启动，错误消息为 `refusing to start: [postgres] enabled=true is not implemented in phase 0` |
+
+示例配置 `conf/ferrolap.toml` 中该段的注释为 `reserved, phase 3`。保持默认值 `false` 或不写该段时，不影响启动。
+
+### 3.8 示例配置中当前不生效的键
 
 `conf/ferrolap.toml` 中还写有以下键和段。当前版本不读取它们，修改这些值不会改变服务行为：
 
