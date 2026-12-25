@@ -1,4 +1,4 @@
-//! Primary-key UPDATE / DELETE for row tables (S1-B).
+//! Primary-key UPDATE / DELETE / REPLACE INTO for row tables (S1-B / S1-E9).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,8 +15,8 @@ use ferrolap_protocol::QueryOutput;
 use ferrolap_query::QueryContext;
 use ferrolap_storage_api::{CommitOutcome, WriteSource, decode_table_head, ensure_table_write};
 use sqlparser::ast::{
-    Assignment, Delete, Expr as SqlExpr, FromTable, ObjectName, TableFactor, Update, Value,
-    ValueWithSpan,
+    Assignment, Delete, Expr as SqlExpr, FromTable, Insert, ObjectName, ObjectNamePart, SetExpr,
+    TableFactor, TableObject, Update, Value, ValueWithSpan,
 };
 use tokio::time::Instant;
 
@@ -35,8 +35,29 @@ impl EmbeddedSession<'_> {
             name,
             TxnKind::Upsert,
             WriteSource::Upsert,
+            true,
             &mut ctx,
             |table, schema| build_update_batches(table, schema, &update),
+        )
+        .await
+    }
+
+    /// S1-E9: `REPLACE INTO` true UPSERT for primary-key / unique-key row tables.
+    pub(super) async fn replace_into(
+        &self,
+        insert: Insert,
+        mut ctx: QueryContext,
+    ) -> Result<QueryOutput> {
+        let current = self.state.database.lock().unwrap().clone();
+        let (db, name) = resolve_replace_target(&insert, current.as_deref())?;
+        self.mutate_by_pk(
+            db,
+            name,
+            TxnKind::Upsert,
+            WriteSource::Upsert,
+            false,
+            &mut ctx,
+            |table, schema| build_replace_batches(table, schema, &insert),
         )
         .await
     }
@@ -53,6 +74,7 @@ impl EmbeddedSession<'_> {
             name,
             TxnKind::Delete,
             WriteSource::Delete,
+            false,
             &mut ctx,
             |table, schema| build_delete_batches(table, schema, &delete),
         )
@@ -65,6 +87,7 @@ impl EmbeddedSession<'_> {
         name: String,
         kind: TxnKind,
         source: WriteSource,
+        existing_only: bool,
         ctx: &mut QueryContext,
         build: impl FnOnce(&TableMeta, &SchemaRef) -> Result<(RecordBatch, RecordBatch)>,
     ) -> Result<QueryOutput> {
@@ -114,16 +137,17 @@ impl EmbeddedSession<'_> {
         let result = run_cancellable(cancel.clone(), deadline, async {
             let schema = ferrolap_query::table_schema(&table);
             let (upserts, deletes) = build(&table, &schema)?;
-            let is_update = source == WriteSource::Upsert;
+            let _ = source;
             // `WHERE pk = NULL` never matches: no keys were built, nothing changes.
             if upserts.num_rows() == 0 && deletes.num_rows() == 0 {
                 return Ok(affected_output(0));
             }
             let row_store = table_handle.row_store().ok_or_else(|| {
-                Error::unsupported("row store is required for primary-key UPDATE/DELETE")
+                Error::unsupported("row store is required for primary-key UPDATE/DELETE/REPLACE")
             })?;
             // UPDATE is not an UPSERT: only rewrite keys that are visible now.
-            let (upserts, update_matches) = if is_update {
+            // REPLACE INTO keeps existing_only=false so missing keys are inserted.
+            let (upserts, update_matches) = if existing_only {
                 let keys = project_pk_columns(&table, &upserts)?;
                 let raw = engine
                     .metadata
@@ -286,10 +310,276 @@ impl Lit {
     }
 }
 
+fn resolve_replace_target(insert: &Insert, current: Option<&str>) -> Result<(String, String)> {
+    let TableObject::TableName(name) = &insert.table else {
+        return Err(Error::unsupported(
+            "REPLACE INTO requires a named target table",
+        ));
+    };
+    resolve_name(name, current)
+}
+
+fn build_replace_batches(
+    table: &TableMeta,
+    schema: &SchemaRef,
+    insert: &Insert,
+) -> Result<(RecordBatch, RecordBatch)> {
+    ensure_pk_dml_table(table)?;
+    if insert.source.as_ref().is_some_and(|query| {
+        let mut body = query.body.as_ref();
+        while let SetExpr::Query(inner) = body {
+            body = inner.body.as_ref();
+        }
+        !matches!(body, SetExpr::Values(_))
+    }) {
+        return Err(Error::unsupported(
+            "REPLACE INTO ... SELECT is unsupported in this slice",
+        ));
+    }
+    let Some(query) = insert.source.as_ref() else {
+        return Err(Error::unsupported(
+            "REPLACE INTO requires VALUES in this slice",
+        ));
+    };
+    let mut body = query.body.as_ref();
+    while let SetExpr::Query(inner) = body {
+        body = inner.body.as_ref();
+    }
+    let SetExpr::Values(values) = body else {
+        return Err(Error::unsupported(
+            "REPLACE INTO requires VALUES in this slice",
+        ));
+    };
+    if values.rows.is_empty() {
+        let empty = RecordBatch::new_empty(Arc::clone(schema));
+        return Ok((empty.clone(), empty));
+    }
+
+    let col_indices = replace_column_indices(table, &insert.columns)?;
+    let mut row_lits: Vec<Vec<Lit>> = Vec::with_capacity(values.rows.len());
+    for row in &values.rows {
+        if row.len() != col_indices.len() {
+            return Err(Error::invalid_argument(format!(
+                "REPLACE INTO expected {} value(s) per row, got {}",
+                col_indices.len(),
+                row.len()
+            )));
+        }
+        let mut full = vec![None; table.columns.len()];
+        for (supplied, &col_idx) in row.iter().zip(col_indices.iter()) {
+            let lit = sql_literal(supplied).ok_or_else(|| {
+                Error::invalid_argument("REPLACE INTO VALUES supports literals only".to_string())
+            })?;
+            full[col_idx] = Some(lit);
+        }
+        let mut materialized = Vec::with_capacity(table.columns.len());
+        for (idx, column) in table.columns.iter().enumerate() {
+            match &full[idx] {
+                Some(lit) => {
+                    if matches!(lit, Lit::Null) && !column.nullable {
+                        return Err(Error::invalid_argument(format!(
+                            "REPLACE INTO requires a value for NOT NULL column '{}'",
+                            column.name
+                        )));
+                    }
+                    materialized.push(lit.clone());
+                }
+                None => {
+                    if table.primary_key.contains(&column.id) {
+                        return Err(Error::invalid_argument(format!(
+                            "REPLACE INTO requires primary-key column '{}'",
+                            column.name
+                        )));
+                    }
+                    if !column.nullable {
+                        return Err(Error::invalid_argument(format!(
+                            "REPLACE INTO requires a value for NOT NULL column '{}'",
+                            column.name
+                        )));
+                    }
+                    materialized.push(Lit::Null);
+                }
+            }
+        }
+        row_lits.push(materialized);
+    }
+
+    // Same-statement duplicate primary keys: keep the last row.
+    let pk_ords: Vec<usize> = table
+        .primary_key
+        .iter()
+        .map(|id| {
+            table
+                .columns
+                .iter()
+                .position(|column| column.id == *id)
+                .ok_or_else(|| Error::internal(format!("unknown primary key column {}", id.0)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut deduped: Vec<Vec<Lit>> = Vec::new();
+    let mut seen: BTreeMap<Vec<LitKey>, usize> = BTreeMap::new();
+    for row in row_lits {
+        let key: Vec<LitKey> = pk_ords.iter().map(|&i| LitKey::from(&row[i])).collect();
+        if let Some(prev) = seen.get(&key).copied() {
+            deduped[prev] = row;
+        } else {
+            seen.insert(key, deduped.len());
+            deduped.push(row);
+        }
+    }
+
+    let n = deduped.len();
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for (col_idx, field) in schema.fields().iter().enumerate() {
+        let lits: Vec<&Lit> = deduped.iter().map(|row| &row[col_idx]).collect();
+        columns.push(lits_to_array(&lits, field.data_type(), n)?);
+    }
+    let upserts = RecordBatch::try_new(Arc::clone(schema), columns)
+        .map_err(|error| Error::invalid_argument(format!("REPLACE INTO row: {error}")))?;
+    let deletes = RecordBatch::new_empty(Arc::clone(schema));
+    Ok((upserts, deletes))
+}
+
+fn replace_column_indices(table: &TableMeta, columns: &[ObjectName]) -> Result<Vec<usize>> {
+    if columns.is_empty() {
+        return Ok((0..table.columns.len()).collect());
+    }
+    let mut supplied = vec![false; table.columns.len()];
+    let mut indices = Vec::with_capacity(columns.len());
+    for name in columns {
+        let ident = match name.0.as_slice() {
+            [ObjectNamePart::Identifier(ident)] => ident,
+            _ => {
+                return Err(Error::invalid_argument(
+                    "expected an unqualified REPLACE INTO column name",
+                ));
+            }
+        };
+        let (index, column) = table
+            .columns
+            .iter()
+            .enumerate()
+            .find(|(_, column)| column.name.eq_ignore_ascii_case(ident.value.as_str()))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::ColumnNotFound,
+                    format!("REPLACE INTO column '{}' not found", ident.value),
+                )
+            })?;
+        if std::mem::replace(&mut supplied[index], true) {
+            return Err(Error::invalid_argument(format!(
+                "duplicate REPLACE INTO column '{}'",
+                column.name
+            )));
+        }
+        indices.push(index);
+    }
+    Ok(indices)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LitKey {
+    Int64(i64),
+    Utf8(String),
+    Bool(bool),
+    Null,
+}
+
+impl LitKey {
+    fn from(lit: &Lit) -> Self {
+        match lit {
+            Lit::Int64(v) => Self::Int64(*v),
+            Lit::Utf8(v) => Self::Utf8(v.clone()),
+            Lit::Bool(v) => Self::Bool(*v),
+            Lit::Null => Self::Null,
+        }
+    }
+}
+
+fn lits_to_array(
+    lits: &[&Lit],
+    data_type: &arrow::datatypes::DataType,
+    len: usize,
+) -> Result<ArrayRef> {
+    use arrow::array::{BooleanBuilder, Int32Builder, Int64Builder, StringBuilder};
+    use arrow::datatypes::DataType;
+    assert_eq!(lits.len(), len);
+    match data_type {
+        DataType::Int64 => {
+            let mut builder = Int64Builder::with_capacity(len);
+            for lit in lits {
+                match lit {
+                    Lit::Int64(v) => builder.append_value(*v),
+                    Lit::Null => builder.append_null(),
+                    _ => {
+                        return Err(Error::invalid_argument(
+                            "literal type mismatch for REPLACE INTO value".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()) as ArrayRef)
+        }
+        DataType::Int32 => {
+            let mut builder = Int32Builder::with_capacity(len);
+            for lit in lits {
+                match lit {
+                    Lit::Int64(v) => {
+                        let narrowed = i32::try_from(*v).map_err(|_| {
+                            Error::invalid_argument(format!("integer literal {v} does not fit INT"))
+                        })?;
+                        builder.append_value(narrowed);
+                    }
+                    Lit::Null => builder.append_null(),
+                    _ => {
+                        return Err(Error::invalid_argument(
+                            "literal type mismatch for REPLACE INTO value".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()) as ArrayRef)
+        }
+        DataType::Utf8 => {
+            let mut builder = StringBuilder::with_capacity(len, len * 8);
+            for lit in lits {
+                match lit {
+                    Lit::Utf8(text) => builder.append_value(text.as_str()),
+                    Lit::Null => builder.append_null(),
+                    _ => {
+                        return Err(Error::invalid_argument(
+                            "literal type mismatch for REPLACE INTO value".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()) as ArrayRef)
+        }
+        DataType::Boolean => {
+            let mut builder = BooleanBuilder::with_capacity(len);
+            for lit in lits {
+                match lit {
+                    Lit::Bool(flag) => builder.append_value(*flag),
+                    Lit::Null => builder.append_null(),
+                    _ => {
+                        return Err(Error::invalid_argument(
+                            "literal type mismatch for REPLACE INTO value".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()) as ArrayRef)
+        }
+        other => Err(Error::invalid_argument(format!(
+            "REPLACE INTO unsupported column type {other:?}"
+        ))),
+    }
+}
+
 fn ensure_pk_dml_table(table: &TableMeta) -> Result<()> {
     if table.orientation != Orientation::Row {
         return Err(Error::unsupported(
-            "UPDATE/DELETE by primary key requires orientation=row",
+            "UPDATE/DELETE/REPLACE by primary key requires orientation=row",
         ));
     }
     if !matches!(
@@ -298,7 +588,7 @@ fn ensure_pk_dml_table(table: &TableMeta) -> Result<()> {
     ) || table.primary_key.is_empty()
     {
         return Err(Error::unsupported(
-            "UPDATE/DELETE requires a PRIMARY KEY or UNIQUE KEY table",
+            "UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table",
         ));
     }
     Ok(())

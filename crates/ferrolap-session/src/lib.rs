@@ -1709,6 +1709,14 @@ impl EmbeddedSession<'_> {
                         .await;
                 }
                 Statement::Insert(insert) => {
+                    if insert.replace_into {
+                        return self
+                            .engine
+                            .run_admitted(self, Admission::Values, |ctx| {
+                                Box::pin(self.replace_into(insert, ctx))
+                            })
+                            .await;
+                    }
                     let admission = if insert.source.as_ref().is_some_and(|query| {
                         let mut body = query.body.as_ref();
                         while let SetExpr::Query(query) = body {
@@ -2807,6 +2815,8 @@ mod mysql_function_tests;
 mod s1b_pk_dml_tests;
 #[cfg(test)]
 mod s1e6_session_distributed_tests;
+#[cfg(test)]
+mod s1e9_hsap_upsert_lookup_tests;
 #[cfg(test)]
 mod s1e_distributed_tests;
 #[cfg(test)]
