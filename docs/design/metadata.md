@@ -38,6 +38,8 @@
 | **r2.12** | 2026-11-27（UTC+8） | 回写架构师对 PR #65 的 C1 定案（`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`）：S13 / QE-2 将分桶哈希冻结为 `BUCKET_SCHEME_V1`；写入跨类型强制转换与 colocate 的类型族规则（以 15:40 北京时间更正为准）。存储基线改为 r3.16。Q-T13 仍开放。 |
 | **r2.13** | 2026-12-11（UTC+8） | 回写 #103：`OutcomeUnknown` 的判定分阶段。阶段 0 Committer 只认识表头，结果不明时回读 `t/head` 判定（存储 r3.29 §5.5）；重读 `x/txn/{id}` 保留为事务层与集群形态的规则。改动位置：§1.4 G9 补一句；§3.6.4「结果未知」改写、「Committer 只认识表头」补一句；§8.3 表第三行与 §8.5「表提交」行补阶段 0 说明。不新增键空间、配置键或错误码，不改 `MetaStore` 接口。 |
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**： 单机 `MetaStore`（redb）的租约与 watch 已在 M3 交付。阶段 1 的 `ferrolap-meta-raft` 已落地：S1-C1 #193（`NodeRegistry` 与脚手架）、S1-C2 #225（openraft 与 tonic gRPC 元数据集群）、S1-C3 #238（动态成员变更与集群状态导出）；S1-E3 #247 在 `ferrolap-server` 内新增内部 `cluster` 模块装配 Raft 元数据集群。S1-C4（Raft 指标接入与 `MetaClient::watch` 切主自动续订）在途，未合入。用户可见的 `cluster` 配置段尚未新增。Issue #110（2PC）暂缓。下文正文保留本文各版的原有表述。
+
 ---
 
 ## 目录
@@ -316,6 +318,7 @@ pub enum MetaError {
 2. **`list`**：`limit = 0` 返回 `Internal`。成功返回的一页仍满足 G4。
 3. **`ReadOptions.min_revision`**：三种读模式（`Linearizable`、`LeaseRead`、`Local`）都必须满足此 revision 下限。当前 revision 未达下限时，单机实现立即返回 `Unavailable`；集群实现可立即返回 `Unavailable`，也可有界等待，到期仍未达标则返回 `Unavailable`。成功读取仍满足 G4、G6。
 4. **`WatchStart::FromRevision(r)`**：每个提供 watch 的实现都从 revision `r` 开始，**包含 `r`**。历史不足时按 G7 返回 `Compacted`。M3 单机 redb 交付进程内 watch，同样按此执行（决策记录 2026-11-27）。
+   - **客户端合成的 `Compacted`**（阶段 1 S1-C4，2026-12-26 补充）：集群客户端 `MetaClient::watch` 在断流后无法无损续订时（初始快照尚未收完即断流，或续订后同一修订号的事件比对不一致），也会自行合成 `Compacted` 交付给调用方并结束流，详见 `phase1-batch9-slices.md` §3。此时 `oldest_available` 只是诊断信息，**不一定**是服务端仍能重放的最旧修订号。调用方收到任何 `Compacted`（服务端发出或客户端合成）后，都必须丢弃按该流维护的状态，重新以 `WatchStart::InitialSnapshot` 订阅（或全量重读后再订阅），不得把 `oldest_available` 当作 `FromRevision` 的续订起点。
 5. **`KeyRange`**：严格按半开区间 `[start, end)` 解释，空 `end` 表示空区间。`KeyRange::all()`、空前缀和全 `0xFF` 前缀都以 1025 个 `0xFF` 字节（`KEY_SPACE_END_LEN`）为有限上界。该上界只在 `max_key_bytes <= 1024` 时精确，因此每个实现接受的键长必须 ≤ 1024。配置超过 1024 时，构造器（含参考实现 `MemMetaStore::with_limits`）通过 `ferrolap_common::Result` 返回 `Error`（`ErrorKind::InvalidArgument`），不 panic。运行期超限返回 `MetaError::TooLarge`。
 
 ---

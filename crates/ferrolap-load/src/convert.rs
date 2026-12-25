@@ -39,6 +39,8 @@ pub struct ChunkOutcome {
     pub loaded: u64,
     /// Rows rejected from this chunk, including those after the ratio tripped.
     pub filtered: u64,
+    /// Rows unselected by `where`.
+    pub unselected: u64,
     /// Samples, capped by the caller's remaining budget.
     pub errors: Vec<RowError>,
     /// Every filtered row in this chunk, with the original bytes kept for the
@@ -161,6 +163,7 @@ pub fn convert_chunk(
         batch,
         loaded,
         filtered,
+        unselected: 0,
         errors,
         details,
         ratio_exceeded: exceeded,
@@ -173,14 +176,21 @@ enum RowVerdict {
 }
 
 fn structural_reason(row: &CsvRow, binding: &ColumnBinding) -> Option<String> {
+    structural_reason_for_expected(row, binding.expected_fields)
+}
+
+pub(crate) fn structural_reason_for_expected(
+    row: &CsvRow,
+    expected_fields: usize,
+) -> Option<String> {
     if let Some(reason) = row.malformed {
         return Some(format!("malformed row ({reason})"));
     }
-    if row.fields.len() != binding.expected_fields {
+    if row.fields.len() != expected_fields {
         return Some(format!(
             "column count mismatch ({} != {})",
             row.fields.len(),
-            binding.expected_fields
+            expected_fields
         ));
     }
     None
@@ -195,21 +205,21 @@ pub fn ratio_exceeded(filtered: u64, loaded: u64, ppm: u64) -> bool {
     u128::from(filtered) * 1_000_000 > u128::from(ppm) * denom
 }
 
-struct PreparedColumn {
-    values: ArrayRef,
+pub(crate) struct PreparedColumn {
+    pub(crate) values: ArrayRef,
     /// Source was `\N` or the column was not mapped.
-    source_null: BooleanArray,
+    pub(crate) source_null: BooleanArray,
     /// Non-NULL source that did not convert, before `strict_mode`.
-    conversion_failed: Vec<bool>,
+    pub(crate) conversion_failed: Vec<bool>,
     /// UTF-8 character length exceeded the declared CHAR/VARCHAR limit.
-    too_long: Vec<Option<(usize, usize)>>,
+    pub(crate) too_long: Vec<Option<(usize, usize)>>,
     /// Source was a JSON object or array. A failed cast into a non-JSON column
     /// filters the row even when `strict_mode` is false.
-    structured: Vec<bool>,
+    pub(crate) structured: Vec<bool>,
     /// Object or array rejected before it can be written, including a JSON
     /// column nested deeper than [`crate::json::JSON_COLUMN_MAX_DEPTH`].
     /// The row is filtered and the value is not stored as NULL.
-    structured_reject: Vec<Option<&'static str>>,
+    pub(crate) structured_reject: Vec<Option<&'static str>>,
 }
 
 fn prepare_columns(
@@ -224,7 +234,7 @@ fn prepare_columns(
     Ok(prepared)
 }
 
-fn prepare_column(
+pub(crate) fn prepare_column(
     rows: &[&CsvRow],
     column: &ColumnMeta,
     source: Option<usize>,
@@ -361,14 +371,14 @@ fn field_at(row: &CsvRow, source: Option<usize>) -> Option<&CsvField> {
     source.and_then(|index| row.fields.get(index))
 }
 
-fn char_limit(logical: &LogicalType) -> Option<usize> {
+pub(crate) fn char_limit(logical: &LogicalType) -> Option<usize> {
     match logical {
         LogicalType::Char { chars } | LogicalType::Varchar { chars } => Some(*chars as usize),
         _ => None,
     }
 }
 
-fn reject_reason(
+pub(crate) fn reject_reason(
     index: usize,
     _row: &CsvRow,
     table: &TableMeta,
@@ -415,7 +425,7 @@ fn reject_reason(
     None
 }
 
-fn project_batch(
+pub(crate) fn project_batch(
     table: &TableMeta,
     prepared: &[PreparedColumn],
     keep: &[u32],

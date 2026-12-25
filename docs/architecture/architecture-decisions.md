@@ -6,6 +6,8 @@
 >
 > 文中标“建议”的是判断，阶段划分和顺序可随团队规模调整。
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**：阶段 0 单机 MVP 的 M0–M8 已完成。阶段 1 已落地：HSAP v1 行存与主键表（S1-A #196、S1-B #198、S1-AB #200 及后续行存切片）、按 PK 的 `UPDATE` / `DELETE`（#198）与 `REPLACE INTO` 真 UPSERT（S1-E9 #248）、openraft 元数据服务（S1-C1 #193、S1-C2 #225、S1-C3 #238）、多计算节点控制面（S1-E3 #247）。跨节点 Arrow Flight Exchange 阶段 A 已合入 #250，阶段 B 接线尚未开始。`FILES()` 读 S3（S1-L6）与 Routine Load（S1-L7）在途，未合入。Stream Load 两阶段提交待 Wei 决定（第九批 §10 W-1），所依赖的 #110 暂缓。Aggregate 模型、服务端攒批与自研 Processor 图调度器（`ferrolap-exec`）尚未交付。Iceberg 只读已以自研读取路径落地（M9-1A #197 至 M9-8A #249），未直接依赖 `iceberg` crate。本文的决策与路线图保持原文，不因本核对改变。
+
 ## 目录
 
 - [结论速览](#结论速览)
@@ -28,7 +30,7 @@
 | 7. 数据导入 | INSERT、Stream Load、`FILES()`；服务端攒批；后续 COPY INTO / Stage | arrow-rs、object_store、axum |
 | 8. 实时更新与主键 | Delete + Insert + DelVector；WAL + MemTable 即写即见；`INSERT ON CONFLICT`；点查快速路径 | roaring（位图） |
 | 9. 物化视图与增量计算 | SPJG 改写 + 声明 freshness 的增量刷新 | 自研 |
-| 10. 数据湖与外部 Catalog | 三级 Connector + 统一 Catalog | iceberg-rust、paimon-rust、delta-rs、object_store |
+| 10. 数据湖与外部 Catalog | 三级 Connector + 统一 Catalog | Iceberg 只读已以自研只读路径落地（原因见 `docs/design/m9-iceberg-slice-1.md`），未采用 iceberg-rust；paimon-rust、delta-rs、object_store |
 | 11. 存算分离 | 对象存储优先、不可变文件 + 元数据快照 | object_store（阶段 0）、opendal（后续）、openraft |
 | 12. 缓存 | 一致性哈希分配文件、行缓存、结果缓存 | foyer |
 | 13. 高可用与副本 | 元数据多数派；数据可靠性交给对象存储；内存级副本；失败查询透明重试 | openraft |
@@ -117,9 +119,9 @@
 
 ### 10. 数据湖与外部 Catalog
 
-- **取舍**：建议：Catalog 抽象采用三级 Connector + 统一 Catalog。iceberg-rust 路线可行，但上游功能可能不够，需要预留打补丁的成本。
-- **Rust 方案**：iceberg-rust、paimon-rust、hudi-rs、delta-rs + parquet，文件访问走存储 trait（阶段 0 为 object_store；opendal 为后续可选后端）。Iceberg 只读不进入阶段 0，作为可选项推迟（对齐 MVP 里程碑 M9）：`iceberg` 0.11.0 将 arrow/parquet 钉在 `^58.4`，与 DataFusion 55.2 的 arrow `^59.2` 冲突，且 MSRV 为 1.95。不直接依赖自维护的 iceberg-rust 分支（决策 4）。
-- **相关 crate**：iceberg-rust、paimon-rust、hudi-rs、delta-rs、object_store
+- **取舍**：建议：Catalog 抽象采用三级 Connector + 统一 Catalog。iceberg-rust 路线可行，但上游功能可能不够，需要预留打补丁的成本。实际落地时，Iceberg 只读已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`。
+- **Rust 方案**：原方案为 iceberg-rust、paimon-rust、hudi-rs、delta-rs + parquet，文件访问走存储 trait（阶段 0 为 object_store；opendal 为后续可选后端）。Iceberg 只读原计划不进入阶段 0，作为可选项推迟（对齐 MVP 里程碑 M9），因为 `iceberg` 0.11.0 将 arrow/parquet 钉在 `^58.4`，与 DataFusion 55.2 的 arrow `^59.2` 冲突，且 MSRV 为 1.95；实际已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`。后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md`。不直接依赖自维护的 iceberg-rust 分支（决策 4）。
+- **相关 crate**：Iceberg 只读为自研只读路径（Iceberg 读取新增 `apache-avro`；M9-8A 为 HTTPS 新增 `hyper-rustls`、`rustls`、`webpki-roots` 与测试用 `tokio-rustls`；未采用 iceberg-rust）；paimon-rust、hudi-rs、delta-rs、object_store
 
 ### 11. 存算分离
 
@@ -167,7 +169,7 @@
 3. **阶段 2：实时更新与自研存储**：Segment v1（**granule 稀疏主键索引**、ZoneMap、Bloom，**tantivy 倒排**）；**列存删除向量（DelVector，roaring 0.12.x）**；**HSAP v2 必达**（显式 `orientation = hybrid`：同一 Snapshot 下，行存服务点查、列存服务分析）；自研 Cascades 切默认 + **DPhyp**、ANALYZE；**`COPY INTO` / Stage**；**多表原子导入（可选）**。
 4. **阶段 3：弹性与隔离**（不是「引入存算分离」——存算分离在阶段 1 已经成立：多节点必须配对象存储、计算节点无状态、可多计算节点）：本阶段只补齐 **一致性哈希文件分配 + file stealing**、foyer 通用块缓存、**结果缓存**、资源组（Resource Group）、**共享数据的多计算组 + 自动扩缩**、**PostgreSQL 协议（pgwire）**。这些弹性能力不前移到阶段 1。opendal 在存储 trait 之后作为可选后端，需先与 object_store 版本对齐。HSAP 行存已在阶段 1 / 2 正式交付，本阶段不再作为可选项挂靠。
 5. **阶段 4：物化视图与湖仓增强**：SPJG 透明改写；**Dynamic Table 式增量刷新（freshness、状态表、级联）**；Paimon/Hudi/Delta 与 Unified Catalog；Iceberg 回写；**Arrow Flight SQL（本阶段交付，不与阶段 0 同时提供）**；**Time Travel / Clone**；HBO；**沙箱 UDF（参考 arrow-udf-runtime）**。
-6. **可选 / 推迟（对齐单机 MVP 里程碑 M9）**：Iceberg 只读。`iceberg` 0.11.0 将 arrow/parquet 钉在 `^58.4`，与 DataFusion 55.2 的 arrow `^59.2` 冲突，且 MSRV 为 1.95。依赖对齐之前不进入阶段 0；不直接依赖自维护的 iceberg-rust 分支。
+6. **可选（对齐单机 MVP 里程碑 M9）**：Iceberg 只读，已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`。原计划因 `iceberg` 0.11.0 将 arrow/parquet 钉在 `^58.4`、与 DataFusion 55.2 的 arrow `^59.2` 冲突且 MSRV 为 1.95，在依赖对齐之前不进入阶段 0。后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md`。不直接依赖自维护的 iceberg-rust 分支。
 
 ## 关键风险
 

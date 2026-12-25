@@ -8,38 +8,39 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
 # Creating Tables and Table Models
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code.
+> This document describes behavior that is merged on `main` and not yet released. The software has not been released.
 
-This document describes the Duplicate model in phase 0, and the syntax and default rules of `DUPLICATE KEY`, `DISTRIBUTED BY`, and `PROPERTIES` in `CREATE TABLE`. To start `ferrolapd` and connect, see [Quick Start](./quick-start.en.md).
+This document describes the Duplicate model, primary-key / unique-key row tables, and the syntax and default rules of `DUPLICATE KEY`, `DISTRIBUTED BY`, and `PROPERTIES` in `CREATE TABLE`. To start `ferrolapd` and connect, see [Quick Start](./quick-start.en.md).
 
 ## What you will learn
 
-- Which kind of table can be written and queried in phase 0.
+- Which kinds of tables can be written and queried on the current `main`.
 - How to write `DUPLICATE KEY` correctly, so that table creation does not fail because the default sort key includes an unsupported type.
 - The default distribution and bucket count of `DISTRIBUTED BY`, and the values of `orientation` in `PROPERTIES`.
 
 ## 1. The Duplicate model
 
-In phase 0, only tables of the **Duplicate model** can be written and queried, and the table must use column storage (`orientation=column`). A Duplicate table keeps every row that is written; identical rows are not merged or deduplicated.
+The current `main` can write and query **Duplicate** tables that use column storage (`orientation=column`), and **PRIMARY KEY / UNIQUE KEY** tables that use row storage (`orientation=row`). Reads and writes of primary-key / unique-key row tables are merged on `main` and not yet released (#198, #200). A Duplicate table keeps every row that is written; identical rows are not merged or deduplicated.
 
 The sort key of a Duplicate table is specified by `DUPLICATE KEY`, or determined by the default rules when it is omitted. See section 3.
 
-Other table models can be created, but cannot be written or queried in phase 0:
+Other combinations can be created, but cannot be written or queried today:
 
 | CREATE TABLE form | Create | Write | Query |
 | --- | --- | --- | --- |
 | Duplicate table, `orientation=column` (default) | Yes | Yes | Yes |
-| `PRIMARY KEY (...)` | Yes, `orientation=row` by default | Returns 1235 / 42000 | Returns 1235 / 42000 |
-| `UNIQUE KEY (...)` | Yes, `orientation=row` by default | Returns 1235 / 42000 | Returns 1235 / 42000 |
+| `PRIMARY KEY (...)` | Yes, `orientation=row` by default | Yes | Yes |
+| `UNIQUE KEY (...)` | Yes, `orientation=row` by default | Yes | Yes |
 | Duplicate table, `PROPERTIES ("orientation"="row")` | Yes | Returns 1235 / 42000 | Returns 1235 / 42000 |
+| Primary-key / unique-key table, `PROPERTIES ("orientation"="column")` | Yes | Returns 1235 / 42000 | Returns 1235 / 42000 |
 | `PROPERTIES ("orientation"="hybrid")` | Yes | Returns 1235 / 42000 | Returns 1235 / 42000 |
 
-When a write is rejected, the message for primary key tables, unique key tables, and `orientation=row` is `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`. When a query is rejected, the message is `phase 0 has not implemented primary key / unique key or orientation=row table queries; they take effect in phase 1`. For `orientation=hybrid`, the message is `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly`.
+When a write is rejected, a Duplicate table with `orientation=row` returns `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`; a primary-key / unique-key table with `orientation=column` returns `column orientation with primary key / unique key table writes is not implemented`. When a query is rejected, a Duplicate table with `orientation=row` returns `this table model is not implemented for queries`; a primary-key / unique-key table with `orientation=column` returns `column orientation with primary key / unique key tables is not implemented`. For `orientation=hybrid`, the message is `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly`.
 
 `AGGREGATE KEY` and `PARTITION BY` return 1235 / 42000 when the table is created.
 
@@ -61,7 +62,7 @@ CREATE TABLE [IF NOT EXISTS] table_name (
 
 ### Column types
 
-Column types supported in phase 0: `BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)` (`p` from 1 to 38), `DATE`, `DATETIME`, `CHAR(n)`, `VARCHAR(n)`, `STRING`, `VARBINARY`, `JSON`.
+Column types supported now: `BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)` (`p` from 1 to 38), `DATE`, `DATETIME`, `CHAR(n)`, `VARCHAR(n)`, `STRING`, `VARBINARY`, `JSON`.
 
 ## 3. DUPLICATE KEY and the default sort key
 
@@ -180,12 +181,12 @@ CREATE TABLE d_buckets (a INT) BUCKETS 3;
 
 ## 5. PROPERTIES
 
-In phase 0, `PROPERTIES` recognizes only one property, `orientation`. Its value is case-insensitive:
+`PROPERTIES` recognizes only one property, `orientation`. Its value is case-insensitive:
 
-| Value | Meaning | Reads and writes in phase 0 |
+| Value | Meaning | Reads and writes now |
 | --- | --- | --- |
-| `"column"` | Column storage | A Duplicate table can be written and queried |
-| `"row"` | Row storage | Cannot be written or queried |
+| `"column"` | Column storage | A Duplicate table can be written and queried; a primary-key / unique-key table cannot |
+| `"row"` | Row storage | A primary-key / unique-key table can be written and queried; a Duplicate table cannot |
 | `"hybrid"` | Hybrid row and column storage | Cannot be written or queried |
 
 - When `PROPERTIES` is omitted, a Duplicate table defaults to `column`; `PRIMARY KEY` and `UNIQUE KEY` tables default to `row`.
@@ -219,7 +220,7 @@ SHOW CREATE TABLE orders;
 - **Creating a table fails with `... cannot be used in DUPLICATE KEY`:** One of the leading columns of the default sort key has a type that cannot be used as a sort key. Write `DUPLICATE KEY` explicitly and list only the leading columns whose types are allowed, or reorder the columns so that such columns come after the third column.
 - **Creating a table fails with `DUPLICATE KEY must match the first K columns in definition order`:** The explicitly listed sort key is not the first K columns in definition order.
 - **Creating a table fails with `no database selected`:** Run `USE database_name` first, or write `database.table`.
-- **A write or query returns 1235:** The table is not a Duplicate column-storage table. See the table in section 1.
+- **A write or query returns 1235:** The table is neither a Duplicate column-storage table nor a primary-key / unique-key row-storage table. See the table in section 1.
 
 ## Related references
 

@@ -11,6 +11,19 @@
   - 遵循零成本与零外部服务依赖原则：所有自动化测试均在进程内或本地 mock 完成。
   - 并行冲突统一规则：任意两分支触及同一文件时，**后合入的一方把 `main` merge 进自己的分支解决冲突，只追加新提交**。
 
+**实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+
+下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
+
+| 切片 / 事项 | 当前状态 |
+| --- | --- |
+| S1-E4 跨节点 Arrow Flight 数据面 Exchange | 部分完成：阶段 A 已合入 #250（`3e3cdaa`），`arrow-flight =59.3.3` 已进入 `main`；阶段 B 接线尚未开始 |
+| S1-L5 Stream Load `columns` 表达式与 `where` 过滤 | 已完成：#254（`ab8bca7`） |
+| S1-L6 Secret 信封加密与 `FILES()` 读 S3 | 在途，未合入：本地分支 `feat/s1-l6-secret-s3`（`41ff72a`），`main` 上尚无 `ferrolap-catalog/src/secret.rs` |
+| S1-L7 Kafka Routine Load | 在途，未合入：本地分支 `feat/s1-l7-routine-load-kafka`（`8eaf888`），`main` 上 `ferrolap-load` 的 `kafka` 特性仍为空 |
+| M9-8A Iceberg 外部目录 HTTPS/TLS 与 REST OAuth2 | 已完成：#249（`c975e3c`） |
+| S1-E3（本批在途前置） | 已完成：#247（`09d28a8`） |
+
 ---
 
 ## 1. 切片总览与角色分配
@@ -236,17 +249,17 @@
 | 构建模式 | feature 配置 | 所需本机工具 | 说明 |
 | --- | --- | --- | --- |
 | **默认构建（推荐默认）** | 不开启 `kafka` feature | 无额外工具（纯 Rust） | `rdkafka` 不参与编译，默认构建与测试零 C 依赖 |
-| **Bundled 静态构建（推荐开启 `kafka` 时使用）** | `--features ferrolap-load/kafka`（`default-features = false, features = ["tokio"]`） | `gcc`/`cc` + C++ 编译器（`g++`/`c++`）+ `make` + POSIX `sh` | 关闭 `libz` 后 `build.rs` 自动传 `--disable-zlib --disable-ssl --disable-gssapi --disable-curl --disable-zstd --disable-lz4-ext`，仅执行 `./configure && make` 静态编译 `librdkafka`；无需 `cmake`、`pkg-config` 或 `zlib-dev`，但 `librdkafka 2.16.0` 的 `configure` 会检查 C++ 编译器，因此需要 C++ 编译器（`g++`/`c++`）和 `make` |
+| **Bundled 静态构建（推荐开启 `kafka` 时使用）** | `--features ferrolap-load/kafka`（`default-features = false, features = ["tokio"]`） | `g++` + `make` + POSIX `sh` | 关闭 `libz` 后 `build.rs` 自动传 `--disable-zlib --disable-ssl --disable-gssapi --disable-curl --disable-zstd --disable-lz4-ext`，执行 `./configure && make` 静态编译 `librdkafka`；全特性构建需要 `g++` 和 `make`（`kafka` 特性会编译 `librdkafka`），无需 `cmake`、`pkg-config` 或 `zlib-dev` |
 | **系统动态链接（备选）** | `dynamic-linking` | `pkg-config` + 系统 `librdkafka-dev` | 通过 `pkg-config` 探测并动态链接系统库 |
 | **CMake 构建（不采用）** | `cmake-build` | `cmake` + `make`/`ninja` + C/C++ | 引入额外 `cmake` crate 与本机构建工具，本批不启用 |
 
 - **开发机免费补齐方式**：
-  - Debian / Ubuntu：`sudo apt-get install -y make g++`（即可启用 bundled 静态构建）；若偏好系统动态库，则装 `sudo apt-get install -y pkg-config librdkafka-dev`。
+  - Debian / Ubuntu：`sudo apt-get install -y g++ make`（即可启用 bundled 静态构建与全特性构建）；若偏好系统动态库，则装 `sudo apt-get install -y pkg-config librdkafka-dev`。
   - macOS：Xcode Command Line Tools 自带 `cc` 与 `make`，零额外安装。
 - **测试零外部服务约束**：
   - 所有 CI 与默认 `cargo test` 均使用进程内 `MockKafkaConsumer` 覆盖调度、提交、容错与边界条件；
   - 真实 Kafka 集成测试（连接本地 `127.0.0.1:9092`）统一标注 `#[cfg(feature = "kafka")]` 与 `#[ignore]`，仅由开发者本地手动运行。
-- **`--all-features` 与 `make`（已裁定）**：`--all-features` 会启用 `ferrolap-load/kafka`，因此任何**编译**步骤（`cargo build --all-features`、`cargo test --all-features`、`cargo clippy --all-features`）都需要 `make`；没有 `make` 的机器上这类命令会在 `rdkafka-sys` 构建脚本处失败，这属于工具缺失，不是代码缺陷。只做依赖解析、不编译的检查不受影响：`scripts/check-deps.sh`（内部调用 `cargo metadata` 与 `cargo tree --locked`）与 `cargo deny check` 在默认和 `--all-features` 下都不需要 `make`，本批门禁验收以这两项为准。需要编译 `--all-features` 时，先按上文免费安装 `make`。
+- **`--all-features` 与 `g++` / `make`（已裁定）**：`--all-features` 会启用 `ferrolap-load/kafka`，会编译 `librdkafka`，因此全特性构建及任何编译步骤（`cargo build --all-features`、`cargo test --all-features`、`cargo clippy --all-features`）都需要 `g++` 和 `make`；缺少 `g++` 或 `make` 时这类命令会在 `rdkafka-sys` 构建脚本处失败，这属于工具缺失，不是代码缺陷。只做依赖解析、不编译的检查不受影响：`scripts/check-deps.sh`（内部调用 `cargo metadata` 与 `cargo tree --locked`）与 `cargo deny check` 在默认和 `--all-features` 下都不需要 `g++` 或 `make`，本批门禁验收以这两项为准。需要编译 `--all-features` 时，先按上文免费安装 `g++` 和 `make`。
 
 ### 5.2 架构接口与 Exactly-Once 提交
 

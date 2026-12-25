@@ -17,6 +17,7 @@ mod files_json;
 mod json;
 mod options;
 pub mod routine_load;
+mod transform;
 
 #[cfg(test)]
 mod pipeline_tests;

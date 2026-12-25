@@ -8,12 +8,12 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
 # Data Compaction (Off by Default; Manual Trigger)
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code. This is a draft and does not mean that any milestone has been signed off.
+> This document describes behavior that is merged on `main` and not yet released. The software has not been released. This is a draft and does not mean that any milestone has been signed off.
 
 ## What you will learn
 
@@ -76,17 +76,17 @@ curl -u "$FERROLAP_USER:$FERROLAP_PASSWORD" \
   "http://127.0.0.1:8030/api/demo/orders/_compact"
 ```
 
-## Scope covered in this milestone
+## Scope
 
-This milestone covers size-tiered data Compaction for **column-store Duplicate tables** only. When automatic Compaction is off, behavior matches M4: writes do not cause background merges of data files; Manifest merge still follows the defaults above.
+Column-store Duplicate tables use size-tiered data Compaction. When automatic Compaction is off, writes do not cause background merges of data files; Manifest merge still follows the defaults above.
 
-After `enabled = true`, the background task merges data files by size-tiered rules. This milestone uses continuous single-row `INSERT` to cover the acceptance case “do not hit `max_files_per_table` while the file-count limit is not exceeded.” A Stream Load request itself does not wake automatic data Compaction.
+After `enabled = true`, the background task merges data files by size-tiered rules. A Stream Load request itself does not wake automatic data Compaction.
 
-## Not provided in this milestone
+Compaction of row-store primary-key / unique-key tables is merged on `main` and not yet released (#204). SQL `ADMIN COMPACT TABLE` and HTTP `POST /api/{db}/{table}/_compact` can trigger it manually; it merges row segments and physically reclaims tombstones. The automatic task remains off by default.
 
-- Automatic data Compaction **enabled by default** (the automatic task remains off by default; set `enabled = true`, or use SQL / HTTP manual trigger)
-- Row-store merge
-- Primary-key table Compaction
+## Default behavior
+
+- Automatic data Compaction is **off by default**. The automatic task remains off by default; set `enabled = true`, or use the SQL / HTTP manual trigger. This is the default setting, not an unimplemented capability.
 
 ## Related references
 

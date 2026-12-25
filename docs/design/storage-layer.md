@@ -14,6 +14,8 @@
 >
 > 依赖与 API 均于 2026-11-13 在 crates.io 下载的源码中核实：object_store 0.13.2、datafusion 55.2.0（含 `datafusion-datasource-parquet`、`datafusion-execution`、`datafusion-common` 55.2.0）、parquet ≥59.2.0（API 于 59.2.0 核实；workspace 钉 59.3.3，与 MVP §4.2 一致，同一 59.x 系列，本文用到的 API 未变）、roaring 0.12.0。标“建议”的是判断。本文没有任何自测的性能数字，需要实测的参数一律标为“初始值，待基准验证”。
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**：阶段 0 列存表格式、提交、GC 与存储后端已落地（M4）。阶段 1 行存 `ferrolap-storage-row` 已落地：S1-A #196、S1-AB #200、行存 Compaction 与 GC #204、serving 缓存 #220 与 #244、按 `BUCKET_SCHEME_V1` 分桶 #223、扫描裁剪 #237、热缓存点查本地回归套件 S1-F5 #253。按 PK 的 `UPDATE` / `DELETE` 见 #198，`REPLACE INTO` 真 UPSERT 见 S1-E9 #248。部分列 `UPDATE` 待 Wei 决定（第九批 §10 W-5）。列存删除向量（DelVector）与 HSAP v2 行列混存仍属阶段 2。下文正文保留本文各版的原有表述。
+
 ---
 
 ## 目录
@@ -1297,7 +1299,7 @@ metadata_cache_size = "512MB"      # 写入 datafusion.runtime.metadata_cache_li
 
 ### 7.1 不可变对象与缓存键（架构师 M4 Q6b 定案第 1 条）
 
-- **对象不可变，禁止同路径替换。** 适用于 Parquet 数据文件（Segment）和 Snapshot / Manifest 文件。表的当前版本只由 MetaStore 中的 `TableHead` 决定，对象本身发布后不再变化。
+- **对象不可变，禁止同路径替换。** 适用于 Parquet Segment 和 Snapshot / Manifest 文件。表的当前版本只由 MetaStore 中的 `TableHead` 决定，对象本身发布后不再变化。
 - **写入一律仅创建。** 用 `PutMode::Create`，路径带唯一 id（UUIDv7）且不复用。GC 只删除，不在原路径重写。路径已存在时返回 `Internal`；唯一例外见 §4.5「Create 的重试陷阱」（只属于 S3 后端）。现状（M4 Q7）：列存写 Parquet 段、Manifest 和初始 Snapshot 用的 `put_create`，以及提交器第 4 步写新 Snapshot 用的 `put_object`，遇到已存在一律返回 `Internal`（字节相同也一样），原对象不变。S3 例外的触发条件按 §4.5（r3.24）：仅在同一次调用中此前有结果不明的尝试、重试得到 412 时才读回比较，首次即 412 仍为 `AlreadyExists`；memory 与 local 后端都不走例外。
 - **缓存键不加 ETag 或版本号。** 快照缓存按 `(表, Snapshot 路径)` 做键；Parquet 元数据缓存按对象路径做键，`ObjectMeta` 直接取自 Manifest 的同一条记录（`e_tag`、`version` 为空），DataFusion 按大小与修改时间做的条目校验在当前格式下不会失败。因此两个缓存都不需要失效机制。
 - **以后如需原地替换**（例如外表直接读用户自己的桶），届时再给缓存键加 ETag 或版本号，M4 不做。

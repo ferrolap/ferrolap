@@ -17,11 +17,19 @@ use crate::column_name_key;
 use crate::csv::{CsvField, CsvRow, MAX_RECORD_BYTES, preview_of};
 use crate::options::{ColumnBinding, JsonMode};
 
+#[derive(Clone, Copy)]
+enum JsonTarget<'a> {
+    Table {
+        table: &'a TableMeta,
+        binding: &'a ColumnBinding,
+    },
+    InputKeys(&'a [String]),
+}
+
 /// Incremental JSON parser.
 pub(crate) struct JsonParser<'a> {
     mode: JsonMode,
-    table: &'a TableMeta,
-    binding: &'a ColumnBinding,
+    target: JsonTarget<'a>,
     phase: Phase,
     line: u64,
     element: u64,
@@ -32,6 +40,15 @@ pub(crate) struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     /// Parser for `mode`. Record size uses [`MAX_RECORD_BYTES`].
     pub(crate) fn new(mode: JsonMode, table: &'a TableMeta, binding: &'a ColumnBinding) -> Self {
+        Self::with_target(mode, JsonTarget::Table { table, binding })
+    }
+
+    /// Parser for `mode` extracting explicit folded input keys in slot order.
+    pub(crate) fn with_input_columns(mode: JsonMode, keys: &'a [String]) -> Self {
+        Self::with_target(mode, JsonTarget::InputKeys(keys))
+    }
+
+    fn with_target(mode: JsonMode, target: JsonTarget<'a>) -> Self {
         let phase = match mode {
             JsonMode::Object => Phase::ObjLead,
             JsonMode::Array => Phase::ArrLead,
@@ -39,8 +56,7 @@ impl<'a> JsonParser<'a> {
         };
         Self {
             mode,
-            table,
-            binding,
+            target,
             phase,
             line: 0,
             element: 0,
@@ -251,8 +267,7 @@ impl<'a> JsonParser<'a> {
                 invalid_fatal: object_required || self.mode == JsonMode::Array,
                 non_object_fatal: object_required,
             },
-            self.table,
-            self.binding,
+            self.target,
         )?;
         rows.push(row);
         Ok(())
@@ -363,8 +378,7 @@ impl LineBuf {
                 invalid_fatal: false,
                 non_object_fatal: false,
             },
-            parser.table,
-            parser.binding,
+            parser.target,
         )?;
         rows.push(row);
         Ok(())
@@ -380,8 +394,7 @@ fn interpret(
     raw: Vec<u8>,
     line: u64,
     policy: Policy,
-    table: &TableMeta,
-    binding: &ColumnBinding,
+    target: JsonTarget<'_>,
 ) -> Result<CsvRow, String> {
     let text = match std::str::from_utf8(&raw) {
         Ok(text) => text,
@@ -415,19 +428,37 @@ fn interpret(
     for (key, range) in pairs {
         by_fold.insert(column_name_key(&key), range);
     }
-    let mut fields = vec![CsvField::Null; binding.expected_fields];
-    for (index, column) in table.columns.iter().enumerate() {
-        let Some(slot) = binding.sources[index] else {
-            continue;
-        };
-        let Some(range) = by_fold.get(&column_name_key(&column.name)) else {
-            continue;
-        };
-        match value_to_field(&bytes[range.clone()]) {
-            Ok(field) => fields[slot] = field,
-            Err(()) => return bad(policy.invalid_fatal, "invalid json", raw, line),
+    let fields = match target {
+        JsonTarget::Table { table, binding } => {
+            let mut fields = vec![CsvField::Null; binding.expected_fields];
+            for (index, column) in table.columns.iter().enumerate() {
+                let Some(slot) = binding.sources[index] else {
+                    continue;
+                };
+                let Some(range) = by_fold.get(&column_name_key(&column.name)) else {
+                    continue;
+                };
+                match value_to_field(&bytes[range.clone()]) {
+                    Ok(field) => fields[slot] = field,
+                    Err(()) => return bad(policy.invalid_fatal, "invalid json", raw, line),
+                }
+            }
+            fields
         }
-    }
+        JsonTarget::InputKeys(keys) => {
+            let mut fields = vec![CsvField::Null; keys.len()];
+            for (slot, folded_key) in keys.iter().enumerate() {
+                let Some(range) = by_fold.get(folded_key) else {
+                    continue;
+                };
+                match value_to_field(&bytes[range.clone()]) {
+                    Ok(field) => fields[slot] = field,
+                    Err(()) => return bad(policy.invalid_fatal, "invalid json", raw, line),
+                }
+            }
+            fields
+        }
+    };
     Ok(CsvRow {
         line,
         fields,
