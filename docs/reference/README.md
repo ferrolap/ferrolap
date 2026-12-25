@@ -18,6 +18,7 @@ last_updated: 2026-12-25
 - [M2 MySQL 兼容函数](sql/functions.md)（英文：[MySQL-Compatible Functions](sql/functions.en.md)）
 - [类型参考](sql/types.md)（英文：[Data Types Reference](sql/types.en.md)）
 - [会话变量与 SET 参考](sql/variables.md)（英文：[Session Variables and SET Reference](sql/variables.en.md)）
+- [EXPLAIN 参考](sql/explain.md)（英文：[EXPLAIN Reference](sql/explain.en.md)）
 
 ## HTTP API
 
