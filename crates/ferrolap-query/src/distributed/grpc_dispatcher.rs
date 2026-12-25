@@ -970,7 +970,17 @@ impl FragmentControlService {
             );
             let producer_cancel = token.clone();
             let flight_for_task = flight.clone();
+            #[cfg(test)]
+            let start_gate = PUBLISH_START_GATE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&query_id.0)
+                .cloned();
             tasks.push(tokio::spawn(async move {
+                #[cfg(test)]
+                if let Some(gate) = start_gate {
+                    gate.notified().await;
+                }
                 let mut failed = false;
                 for batch in batches {
                     if producer_cancel.is_cancelled() {
@@ -992,7 +1002,7 @@ impl FragmentControlService {
                 if let Err(err) = bridged.task.await.unwrap_or_else(|e| {
                     Err(Error::internal(format!("flight push task failed: {e}")))
                 }) {
-                    // 推送失败：取消该查询在本节点的 Flight 通道，使协调端 `do_get` 以错误结束而不是悬挂。
+                    // 推送失败：用 fail_query 把该查询在本节点尚未正常结束的 Flight 通道记为失败并关闭发送端，使协调端 `do_get` 以错误结束而不是悬挂。
                     if *err.kind() != ErrorKind::Cancelled {
                         flight_for_task.fail_query(query_id, &err).await;
                     }
@@ -2362,6 +2372,10 @@ impl FragmentDispatcher for GrpcFragmentDispatcher {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+static PUBLISH_START_GATE: std::sync::LazyLock<StdMutex<HashMap<u64, Arc<tokio::sync::Notify>>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::time::Duration;
@@ -3235,5 +3249,323 @@ mod tests {
 
         handle.shutdown().await;
         let _ = flight.shutdown().await;
+    }
+
+    fn batch_with_schema(
+        schema: Arc<Schema>,
+        ids: &[i64],
+        grps: &[i64],
+        vals: &[i64],
+    ) -> RecordBatch {
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(grps.to_vec())),
+                Arc::new(Int64Array::from(vals.to_vec())),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// 多文件 leaf：两个文件的 schema 只在 metadata 与 nullable 上不同，结果超过 1 MiB 走 Flight。
+    /// schema 兼容规则与内联 IPC 一致，查询应成功并与输入逐行一致。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flight_multi_file_leaf_with_metadata_and_nullable_differences_succeeds() {
+        let store: SharedObjectStore = Arc::new(InMemory::new());
+        let rows = 120_000i64;
+        let ids: Vec<i64> = (0..rows).collect();
+        let grps: Vec<i64> = ids.iter().map(|i| i % 7).collect();
+        let vals: Vec<i64> = ids.iter().map(|i| i * 3).collect();
+        let schema_a = Arc::new(
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("grp", DataType::Int64, false),
+                Field::new("val", DataType::Int64, false),
+            ])
+            .with_metadata(std::collections::HashMap::from([(
+                "writer".to_string(),
+                "v1".to_string(),
+            )])),
+        );
+        let schema_b = Arc::new(
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new("grp", DataType::Int64, true).with_metadata(
+                    std::collections::HashMap::from([("unit".to_string(), "x".to_string())]),
+                ),
+                Field::new("val", DataType::Int64, true),
+            ])
+            .with_metadata(std::collections::HashMap::from([(
+                "writer".to_string(),
+                "v2".to_string(),
+            )])),
+        );
+        let half = (rows / 2) as usize;
+        let a = batch_with_schema(schema_a, &ids[..half], &grps[..half], &vals[..half]);
+        let b = batch_with_schema(schema_b, &ids[half..], &grps[half..], &vals[half..]);
+        let fa = put_mem_ipc(&store, "data/multi-a.ipc", &a).await;
+        let fb = put_mem_ipc(&store, "data/multi-b.ipc", &b).await;
+        assert!(fa.size + fb.size > CONTROL_INLINE_THRESHOLD_BYTES);
+
+        let executor = Arc::new(ComputeExecutor::new("c1", Arc::clone(&store)));
+        let flight = crate::distributed::flight_exchange::FlightExchangeServerHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let handle = FragmentControlServerHandle::start_on_with_flight(
+            executor,
+            None,
+            Some((flight.service().clone(), flight.endpoint())),
+        )
+        .await
+        .unwrap();
+        let dispatcher =
+            GrpcFragmentDispatcher::new(HashMap::from([(NodeId(1), handle.addr().to_string())]));
+        dispatcher.set_flight_addr(NodeId(1), flight.endpoint());
+        let snapshot = TableSnapshotRef {
+            table_id: TableId(1),
+            version: Version(1),
+            snapshot_path: "snap/1".into(),
+            schema_version: 1,
+        };
+        let (dag, assignments) = build_gather(
+            QueryId(30_001),
+            snapshot,
+            vec![(NodeId(1), vec![fa, fb])],
+            ScanPushDown::default(),
+        );
+        let res = dispatcher
+            .exec(QueryId(30_001), &dag, &assignments)
+            .await
+            .unwrap()
+            .join()
+            .await
+            .expect("metadata/nullable differences must not fail the Flight path");
+        assert!(
+            flight.service().do_put_stream_count() >= 1,
+            "result must have gone through Flight"
+        );
+        let mut got = Vec::new();
+        for batch in &res.gathered {
+            got.extend(batch_row_fingerprints(batch).unwrap());
+        }
+        let mut want = batch_row_fingerprints(&i64_batch(&ids, &grps, &vals)).unwrap();
+        got.sort();
+        want.sort();
+        assert_eq!(got.len(), rows as usize);
+        assert_eq!(got, want);
+
+        handle.shutdown().await;
+        let _ = flight.shutdown().await;
+    }
+
+    /// hash 路径上的 schema 不一致：重复执行，错误形态必须一致，且都带原始 schema mismatch 信息。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flight_hash_path_schema_mismatch_reports_consistent_original_error() {
+        let store: SharedObjectStore = Arc::new(InMemory::new());
+        let normal = i64_batch(&[1, 2, 3, 4], &[1, 1, 2, 2], &[10, 20, 30, 40]);
+        // 分区键列 grp 保持 Int64 且取值与正常批次相同，保证不一致的批次落入同一分区。
+        let other_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("grp", DataType::Int64, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let odd = RecordBatch::try_new(
+            other_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![5i64, 6])),
+                Arc::new(Int64Array::from(vec![1i64, 2])),
+                Arc::new(datafusion::arrow::array::StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+        let reader = Arc::new(MismatchedSchemaReader {
+            first: normal,
+            second: odd,
+        });
+        let executor = Arc::new(ComputeExecutor::with_reader(
+            "c1",
+            Arc::clone(&store),
+            reader,
+        ));
+        let flight = crate::distributed::flight_exchange::FlightExchangeServerHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let handle = FragmentControlServerHandle::start_on_with_flight(
+            executor,
+            None,
+            Some((flight.service().clone(), flight.endpoint())),
+        )
+        .await
+        .unwrap();
+        let dispatcher =
+            GrpcFragmentDispatcher::new(HashMap::from([(NodeId(1), handle.addr().to_string())]));
+        dispatcher.set_flight_addr(NodeId(1), flight.endpoint());
+        let snapshot = TableSnapshotRef {
+            table_id: TableId(1),
+            version: Version(1),
+            snapshot_path: "snap/1".into(),
+            schema_version: 1,
+        };
+        let file = put_mem_ipc(
+            &store,
+            "data/hash-mismatch.ipc",
+            &i64_batch(&[1], &[1], &[1]),
+        )
+        .await;
+        let mut messages = std::collections::BTreeSet::new();
+        for i in 0..25u64 {
+            let qid = QueryId(31_000 + i);
+            let (dag, assignments) = build_hash_gather(
+                qid,
+                snapshot.clone(),
+                vec![(NodeId(1), vec![file.clone()])],
+                4,
+                vec![1],
+                ScanPushDown::default(),
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+                match dispatcher.exec(qid, &dag, &assignments).await {
+                    Ok(h) => h.join().await,
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("iteration {i}: query hung"));
+            match outcome {
+                Err(err) => {
+                    assert_eq!(err.kind(), &ErrorKind::Internal, "iteration {i}: {err:?}");
+                    assert!(
+                        err.message().contains("flight exchange schema mismatch"),
+                        "iteration {i}: {}",
+                        err.message()
+                    );
+                    assert!(
+                        !err.message()
+                            .contains("sender failed before completing its stream"),
+                        "iteration {i}: error must not be wrapped: {}",
+                        err.message()
+                    );
+                    messages.insert(err.message().to_string());
+                }
+                Ok(res) => {
+                    let rows: usize = res.gathered.iter().map(|b| b.num_rows()).sum();
+                    panic!("iteration {i}: hash schema mismatch returned Ok with {rows} rows");
+                }
+            }
+        }
+        assert_eq!(
+            messages.len(),
+            1,
+            "error message must be consistent: {messages:?}"
+        );
+        handle.shutdown().await;
+        let _ = flight.shutdown().await;
+    }
+
+    /// 发布任务在发出任何批次之前被中止（模拟控制面关闭时 abort_publishers）：
+    /// 发送端被丢弃且没有 Eos，协调端必须得到错误，而不是把分区当作空分区。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aborted_publish_task_before_first_batch_makes_query_fail() {
+        for i in 0..10u64 {
+            let store: SharedObjectStore = Arc::new(InMemory::new());
+            let payload = vec![0xABu8; 64 * 1024];
+            let rows = 24usize;
+            let big_schema = Arc::new(Schema::new(vec![Field::new(
+                "blob",
+                DataType::Binary,
+                false,
+            )]));
+            let big = RecordBatch::try_new(
+                big_schema,
+                vec![Arc::new(BinaryArray::from_vec(vec![
+                    payload.as_slice();
+                    rows
+                ]))],
+            )
+            .unwrap();
+            let file = put_mem_ipc(&store, "data/abort.ipc", &big).await;
+            assert!(file.size > CONTROL_INLINE_THRESHOLD_BYTES);
+            let executor = Arc::new(ComputeExecutor::new("c1", Arc::clone(&store)));
+            let flight = crate::distributed::flight_exchange::FlightExchangeServerHandle::bind(
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            let handle = FragmentControlServerHandle::start_on_with_flight(
+                executor,
+                None,
+                Some((flight.service().clone(), flight.endpoint())),
+            )
+            .await
+            .unwrap();
+            let dispatcher = GrpcFragmentDispatcher::new(HashMap::from([(
+                NodeId(1),
+                handle.addr().to_string(),
+            )]));
+            dispatcher.set_flight_addr(NodeId(1), flight.endpoint());
+            let snapshot = TableSnapshotRef {
+                table_id: TableId(1),
+                version: Version(1),
+                snapshot_path: "snap/1".into(),
+                schema_version: 1,
+            };
+            let qid = QueryId(32_000 + i);
+            let (dag, assignments) = build_gather(
+                qid,
+                snapshot,
+                vec![(NodeId(1), vec![file])],
+                ScanPushDown::default(),
+            );
+            let gate = Arc::new(tokio::sync::Notify::new());
+            PUBLISH_START_GATE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(qid.0, Arc::clone(&gate));
+            let qh = dispatcher.exec(qid, &dag, &assignments).await.unwrap();
+            // 等发布任务登记并停在门闩处（尚未发送任何批次）。
+            loop {
+                let registered = handle
+                    .publishers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len();
+                if registered > 0 && flight.service().pending_channel_count().await > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(flight.service().do_put_stream_count(), 0);
+            // 与控制面关闭相同的动作：中止全部发布任务；Flight 服务保持运行。
+            handle.abort_publishers();
+            let outcome = tokio::time::timeout(Duration::from_secs(30), qh.join())
+                .await
+                .unwrap_or_else(|_| panic!("iteration {i}: query hung"));
+            PUBLISH_START_GATE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&qid.0);
+            match outcome {
+                Err(err) => {
+                    assert_eq!(err.kind(), &ErrorKind::Internal, "iteration {i}: {err:?}");
+                    assert!(
+                        err.message()
+                            .contains("sender dropped before sending any batch or Eos"),
+                        "iteration {i}: {}",
+                        err.message()
+                    );
+                }
+                Ok(res) => {
+                    let rows: usize = res.gathered.iter().map(|b| b.num_rows()).sum();
+                    panic!("iteration {i}: aborted publish returned Ok with {rows} rows");
+                }
+            }
+            handle.shutdown().await;
+            let _ = flight.shutdown().await;
+        }
     }
 }

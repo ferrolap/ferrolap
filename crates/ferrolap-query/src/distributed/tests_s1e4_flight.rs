@@ -1286,3 +1286,48 @@ async fn explicit_eos_without_batches_is_a_normal_empty_stream() {
     assert!(batches.iter().all(|b| b.num_rows() == 0));
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn do_get_after_fail_query_returns_recorded_failure() {
+    // 发布侧推送失败后调用 fail_query，之后协调端才发起 do_get：
+    // 必须得到 fail_query 记录的原始错误，而不是 unknown channel 或空结果。
+    for i in 0..20u64 {
+        let server = FlightExchangeServerHandle::bind(loopback_addr())
+            .await
+            .unwrap();
+        let bridge = FlightExchangeBridge::new(FlightExchangeClient::new());
+        let query_id = QueryId(900 + i);
+        let fragment_id = FragmentId(1);
+        server
+            .service()
+            .register_channel_default(query_id, fragment_id, 0, CancellationToken::new())
+            .await
+            .unwrap();
+        let ticket = ExchangeTicket::new(query_id, fragment_id, 0, NodeId(1), 1);
+        let cause = ferrolap_common::Error::internal(
+            "connect flight endpoint 127.0.0.1:1 transport error (test)",
+        );
+        server.service().fail_query(query_id, &cause).await;
+        let (batches, outcome) = tokio::time::timeout(
+            Duration::from_secs(10),
+            drain_remote_receiver(
+                &bridge,
+                &server.endpoint(),
+                query_id,
+                ticket,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("do_get must not hang");
+        let err = outcome.expect_err("do_get after fail_query must fail");
+        assert_eq!(err.kind(), &ErrorKind::Internal, "iteration {i}: {err:?}");
+        assert!(
+            err.message().contains(cause.message()),
+            "iteration {i}: {}",
+            err.message()
+        );
+        assert!(batches.is_empty());
+        server.shutdown().await.unwrap();
+    }
+}

@@ -25,6 +25,7 @@ use arrow_flight::{
 };
 use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use ferrolap_catalog::{MetaStore, NodeInfo, NodeRegistry, NodeState};
 use ferrolap_common::{Error, ErrorKind, NodeId, QueryId, Result};
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
@@ -851,6 +852,32 @@ impl FlightService for FlightExchangeService {
     }
 }
 
+/// 判断同一条 Flight 流内后续批次的 schema 是否与首个批次兼容，规则与控制面内联 IPC 写入一致：
+/// - 忽略 schema 与字段的 metadata、字段 nullable；
+/// - 按位置比较字段名与数据类型，字段顺序不同视为不兼容；
+/// - 首个批次某列为字典类型、后续批次同位置为该字典的值类型时兼容
+///   （内联 IPC 会把后续普通数组按字典编码）；反过来首个为普通类型、后续为字典类型时不兼容。
+fn flight_schema_compatible(stream: &Schema, batch: &Schema) -> bool {
+    if stream.fields().len() != batch.fields().len() {
+        return false;
+    }
+    stream
+        .fields()
+        .iter()
+        .zip(batch.fields().iter())
+        .all(|(a, b)| a.name() == b.name() && flight_type_compatible(a.data_type(), b.data_type()))
+}
+
+fn flight_type_compatible(stream: &DataType, batch: &DataType) -> bool {
+    if stream == batch {
+        return true;
+    }
+    match stream {
+        DataType::Dictionary(_, value) => value.as_ref() == batch,
+        _ => false,
+    }
+}
+
 /// 发送侧在出站流末尾附加的结束标记：app_metadata 取下列常量、不带 IPC 负载。
 /// 只有收到 FLIGHT_PUT_EOS_OK 的流才算正常结束；收到 FLIGHT_PUT_EOS_ERR
 /// 表示发送侧编码失败；两者都没有就结束的流视为提前结束。
@@ -899,9 +926,8 @@ fn sender_failed_error(message: &str) -> Error {
     if message.is_empty() {
         Error::internal("flight exchange sender failed before completing its stream")
     } else {
-        Error::internal(format!(
-            "flight exchange sender failed before completing its stream: {message}"
-        ))
+        // 直接透出原始错误信息，使协调端看到的错误形态与 fail_query 记录的一致。
+        Error::internal(message.to_string())
     }
 }
 
@@ -1647,7 +1673,7 @@ fn build_push_stream(
                                 Some(RecordBatchMessage::Batch(batch)) => {
                                     // 同一条流内 schema 必须一致。编码器会沿用第一个批次的 schema，
                                     // 不一致的后续批次可能被静默改写或丢列，因此在编码前显式报错。
-                                    if batch.schema() != stream_schema {
+                                    if !flight_schema_compatible(&stream_schema, &batch.schema()) {
                                         let err = Error::internal(format!(
                                             "flight exchange schema mismatch: batch schema {:?} differs from stream schema {:?}",
                                             batch.schema(),
