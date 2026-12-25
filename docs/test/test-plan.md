@@ -4,7 +4,7 @@ lang: zh
 status: review
 owner: 测试经理
 module: testing
-doc_version: "5.6"
+doc_version: "5.7"
 product_version: unreleased
 milestone: phase-0
 last_updated: 2026-12-25
@@ -21,6 +21,7 @@ last_updated: 2026-12-25
 > **修订（2026-12-15，doc_version 5.4）**：按已合入的基准方案 v4.3 §2.2，同步 TPC-H Q8 DECIMAL 除法舍入裁定到 §2.4 / §2.5。仍是精确比较，不放宽容差。非 `avg` 的 DECIMAL 除法，以及结果为 DECIMAL 的 `avg`，先把参考的精确值向零截断到该结果列的实际 scale，再与 Ferrolap 返回的 DECIMAL 字面量精确相等。结果为 DOUBLE 的 `avg` 走 DOUBLE 容差。其余 DECIMAL 仍先四舍五入量化到该结果列的实际 scale，再精确相等。上一则修订所写「本查询（q8）不受影响」只对应向零截断与四舍五入结果相同的规模。本修订不表示 M8 通过。
 > **修订（2026-12-25，doc_version 5.5）**：按 issue #100 的有条件接受裁定（见 [issue #100 评论](https://github.com/ferrolap/ferrolap/issues/100#issuecomment-7385032533)，zhangweiwhim 于 2026-12-04 00:33:08 北京时间发布），回写 §2.7「redb 事务提交中」：不 fork redb、不向 `txn.commit()` 内部插桩；替代覆盖为 MetaStore 边界注入与提交第 1–6 步（含 `txn.commit()` 调用前钩子）的进程级 kill，内部窗口委托所钉 redb 在 `Durability::Immediate` 下的文档保证。不把「进程杀在 redb 自行 commit/fsync 之中」写成已由上述用例直接覆盖。
 > **修订（2026-12-25，doc_version 5.6）**：按 main（`ab8bca7`）上已合入的能力，在 §1.3、§1.5、§2.10.2、§2.10.3、§2.10.7、§2.11 与 §4.4 的前瞻性状态描述后追加合入状态，统一写为「main 上已合入，尚未发布」或「规划中」。阶段 0 的验收条文、各里程碑准出条件与既有修订记录原文不改。本次修订不表示任何里程碑签收，也不表示软件已发布。
+> **修订（2026-12-26，doc_version 5.7）**：按评审意见消除 5.6 追加状态后同一行内的矛盾。对已标为「main 上已合入，尚未发布」的项，把行首的 ⛔、◐ 等原标记与原状态写法改为删除线保留，并在其后写明当前合入状态；同一行内既有已合入部分又有未合入部分的，分别写明。§4.4 的用例设计思路与里程碑准出条件原文不改，合入状态只放在其后追加的说明里。按 #225、#238、#247 的 PR 说明、所改文件与对应设计文档，并核对 #205、#216、#250，重写 §1.3 中「分布式」「多节点」的合入状态，逐部分列出已合入与未合入。本次修订不表示任何里程碑签收，也不表示软件已发布。
 > **修订（2026-11-27，doc_version 5.1）**：以仓库 main `#57` / `a8cad511d0ceab2c5c2fc2d866fd206276734cf4` 的 doc_version 5 为基底，仅叠加探测清单修订相关的克制补丁，不改写第 5 版已回写的 M5 协议定案正文。探测清单与版本草案分别为 `tests/clients/probe_queries.md`、`tests/clients/versions.md`（协议与工程基础工程师 2026-11-27 确认可按现口径落地；YAML 保持 draft）。此处「P9」在与真实客户端探测、版本冻结连用时，指 M5 工作包 P9，不是 MVP §10.2 的 Compaction 待决策项。
 >
 > **上游依据**（2026-11-13 读取，Asia/Shanghai）：
@@ -78,8 +79,19 @@ last_updated: 2026-12-25
 上述非范围各项在 main 上的合入状态（只记状态，不改变本节阶段 0 的测试范围）：
 
 - Unique / Primary Key 的实现、点查（等值/IN）、按 PK 的 UPSERT/DELETE：「main 上已合入，尚未发布」。`PRIMARY KEY` / `UNIQUE KEY` 且 `orientation=row` 的行表现已可写（`ensure_table_write`）；按 PK 的 `UPDATE` / `DELETE` 见 S1-B（#198），`REPLACE INTO` 真 UPSERT 见 S1-E9（#248），行存见 S1-A（#196）、S1-AB（#200）。
-- 多节点、openraft 元数据服务、跨节点 Exchange：「main 上已合入，尚未发布」，其中跨节点 Exchange 目前为阶段 A（S1-C2 #225、S1-C3 #238、S1-E3 #247、S1-E4 阶段 A #250）。
-- 分布式：会话 SQL 已接入进程内分布式规划，跨进程分发已合入（S1-E1/E2 #205、S1-E6 #216、S1-E3 #247），「main 上已合入，尚未发布」。
+- 分布式与多节点，按部分列出（依据各 PR 的说明、所改文件与对应设计文档，并已在 main 上核对代码）：
+  - 已合入，「main 上已合入，尚未发布」：
+    - openraft 元数据集群：Raft 日志与状态机、`RaftService` / `KvApi` gRPC、`MetaClient`，以及三节点集群与 leader 切换（S1-C2，#225；设计见 `docs/design/phase1-batch1-slices.md`）。
+    - 元数据集群动态成员变更与集群状态导出（S1-C3，#238；设计见 `docs/design/phase1-batch7-slices.md` §3）。
+    - `NodeRegistry` 与 `ferrolap-meta-raft` 脚手架（S1-C1，#193）。
+    - 进程内分布式规划与调度：一致性哈希 `ScanAssigner`、`FragmentSpec` DAG、进程内 `LocalChannelExchange`（S1-E1/E2，#205）；`FragmentSpec` 版本化二进制编解码（S1-E5，#210）。
+    - 会话 SQL 接入进程内分布式规划：只在内部开关启用时走分布式路径，默认会话仍走单机（S1-E6，#216）；显式列投影与别名（S1-E7，#229）；主键 / 唯一键行表接入分布式查询路径（S1-E8，#239）。
+    - 跨进程多计算节点：独立元数据节点与计算节点的内部编排入口、计算节点注册与租约摘除、控制面 gRPC `SubmitFragment` / `CancelFragment` / `ReportStatus`（S1-E3，#247；设计见 `docs/design/phase1-batch6-slices.md` §3）。跨进程小结果经控制面响应携带 Arrow IPC 批次，单次上限 16 MiB。单机默认 `ferrolapd --config` 路径不变。
+    - 跨节点 Arrow Flight 数据面 Exchange 的阶段 A：独立的 Flight 服务端、客户端与测试（#250）。该模块尚未接入分布式执行。
+  - 未合入，「规划中」：
+    - S1-E4 阶段 B：把 Flight 数据面接入 `grpc_dispatcher.rs` 与 `cluster.rs`，用于跨节点 Shuffle（`docs/design/phase1-batch8-slices.md` §2）。main 上 `flight_exchange` 仍是未导出的内部模块，`cluster.rs` 注册的 `flight` 地址为空。
+    - `ferrolapd` 进程级多节点启动装配与 `[cluster]` 配置（`docs/design/phase1-batch9-slices.md`）。main 上 `ferrolapd` 的启动入口没有集群装配。
+    - 数据副本：main 上未见数据副本实现。
 - 副本、Processor 图调度器、调度组间公平调度、Aggregate 模型、`INSERT OVERWRITE`、服务端攒批写入、自研 Segment v1、删除向量（DelVector）实现：本次未在 main 上确认，「规划中」。
 - 行列混存：「规划中」。main 上 `orientation=hybrid` 的写入仍返回 `Unsupported`。
 - 自研 Segment v1、granule 稀疏索引、自研 ZoneMap/Bloom、倒排/Bitmap 索引、删除向量（DelVector）实现。阶段 0 只测 Manifest 中 `deletion_vector` 字段预留且当前实现恒为空（与阶段 1 主键实现的关系以架构师修订为准）。
@@ -272,7 +284,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | 错误密码 / 未知用户 | §6.6 | ✅ 1045 / 28000，文案不得泄露用户是否存在。P4 认证恒失败时可以暂时是上游 1698，必须登记；P5 起且 `authenticate` 可返回 Ok 之前必须改为 1045 | M5 | 客户端 |
 | `COM_QUERY` + 多语句 | §6.3 | ✅ 协议层拆分（P6）：多次 `execute`、按序多个结果集；中途失败则已成功结果仍发出随后跟 ERR。客户端未声明 `MULTI_STATEMENTS` 却发来多语句：拒绝并报错。P4 会话层对整段返回 Unsupported，可接受 | M5（多语句在 P6） | 客户端 |
 | `COM_INIT_DB` / `COM_PING` / `COM_QUIT` / `COM_FIELD_LIST` | §6.3 | ✅ `COM_INIT_DB` 已实现，覆盖握手初始库、会话选库及不存在的库（1049 / 42000）。`COM_FIELD_LIST` 线上包测试覆盖列定义、LIKE 过滤、空结果、查表错误及两种结束包 | M5 | 客户端 |
-| `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET`（二进制行协议） | §6.3、Q5.6、PQ-CM-06 | 已实现 `PREPARE`、`RESET` 和可达的 `EXECUTE` 回调返回 1047 / 08S01，保持到 M7。`CLOSE` 按协议无响应。未知语句 ID 的 `EXECUTE` 同样返回 1047 / 08S01，连接仍可继续使用。M7 已交付服务端预处理：`PREPARE` / `EXECUTE`「main 上已合入，尚未发布」（#161）。`COM_STMT_RESET` 在 main 上仍返回 1047 / 08S01，按项目约定暂缓，「规划中」 | M7 | 客户端 |
+| `COM_STMT_PREPARE/EXECUTE/CLOSE/RESET`（二进制行协议） | §6.3、Q5.6、PQ-CM-06 | ~~已实现 `PREPARE`、`RESET` 和可达的 `EXECUTE` 回调返回 1047 / 08S01，保持到 M7。~~ 服务端预处理 `PREPARE` / `EXECUTE`：✅「main 上已合入，尚未发布」（#161）。`COM_STMT_RESET`：仍返回 1047 / 08S01，按项目约定暂缓，「规划中」。`CLOSE` 按协议无响应。未知语句 ID 的 `EXECUTE` 同样返回 1047 / 08S01，连接仍可继续使用 | M7 | 客户端 |
 | `COM_STMT_SEND_LONG_DATA`、`COM_CHANGE_USER`、`COM_RESET_CONNECTION` | §6.3、Q5.6、PQ-CM-06 | 均返回 1047 / 08S01，包括未知语句 ID 的 `COM_STMT_SEND_LONG_DATA`，连接仍可继续使用 | M5 | 客户端 |
 | `COM_PROCESS_INFO` / `COM_PROCESS_KILL` | §6.3、Q13、PQ-CM-07 | 已分别复用普通 `SHOW PROCESSLIST` 和 `KILL CONNECTION`。覆盖结果集一致、未知或已关闭的连接返回 1094 / HY000、错误后连接可复用、终止其他连接及终止自身先回 OK | M5 | 协议集成 |
 | `LOAD DATA LOCAL INFILE` | §6.3 | ⛔ | M5 | 客户端 |
@@ -300,14 +312,14 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | `INSERT INTO t SELECT * FROM FILES('path'=..., 'format'='parquet\|csv')` | ✅ | M6 | — |
 | DataFusion `SELECT` 全集（JOIN、聚合、窗口、子查询、CTE）、`EXPLAIN [ANALYZE]` | ✅ | M2 | 独立参考引擎 |
 | `AGGREGATE KEY`、`PARTITION BY`、`ALTER TABLE`、`CREATE INDEX`、`CREATE MATERIALIZED VIEW`、`CREATE DYNAMIC TABLE`、`CREATE EXTERNAL CATALOG` | ⛔ `Unsupported`（1235 / 42000），错误信息注明计划阶段。`UNIQUE KEY` / `PRIMARY KEY` **不在本行**：未实现写入按本节 Q-T18 写入门禁验收，不把「建表语法本身一律 Unsupported」当作阶段 0 出口 | M2 | — |
-| `ALTER TABLE ADD/DROP COLUMN` | ◐ 可选（只改元数据，读旧文件补 NULL）。合入状态：「main 上已合入，尚未发布」（#161） | M7（若做） | — |
-| `UPDATE`、`DELETE`、`INSERT OVERWRITE` | ⛔。合入状态：主键 / 唯一键行表上按 PK 的 `UPDATE` / `DELETE`「main 上已合入，尚未发布」（#198）；`INSERT OVERWRITE` 仍被拒绝，「规划中」 | M2 | — |
+| `ALTER TABLE ADD/DROP COLUMN` | ~~◐ 可选~~ ✅（只改元数据，读旧文件补 NULL）。「main 上已合入，尚未发布」（#161） | ~~M7（若做）~~ M7 | — |
+| `UPDATE`、`DELETE`、`INSERT OVERWRITE` | ~~⛔~~ 主键 / 唯一键行表上按 PK 的 `UPDATE` / `DELETE`：✅「main 上已合入，尚未发布」（#198）；`INSERT OVERWRITE`：⛔ 仍被拒绝，「规划中」 | M2 | — |
 | `KILL QUERY` | ✅ 取消运行中查询 | M2 会话层 + M5 协议层（G-13 / Q-T11，已请架构师写入 v3） | MySQL |
 | 标识符：库表名大小写敏感、列名/别名不敏感且输出保留定义写法、反引号引用、建表列名大小写不敏感查重 | ✅ | M2 | MySQL `lower_case_table_names=0` |
 
 **Q-T18 写入门禁**：M2 在写入开始处用目标表的 `TableMeta` 调用现有 `ensure_phase0_write`。仅 `keys_type=DupKeys`、`primary_key` 为空且 `orientation=column` 可写。PK / UNIQUE / 非空 `primary_key` / `orientation=row` 使用现有阶段 1 措辞，`orientation=hybrid` 使用现有阶段 2 措辞。
 
-`CREATE` / `SELECT` / `SHOW` / `DROP` / `TRUNCATE` 不走这道写入门禁。`UPDATE` / `DELETE` / `INSERT OVERWRITE` 在阶段 0 对所有表均返回 `Unsupported`，不计入 M2 门禁语句清单。Stream Load / `FILES()` 仍在 M6，同样调用 `ensure_phase0_write`。`FILES()` 若仅为 `INSERT ... SELECT` 的数据源，M2 SQL 门禁已覆盖目标表；M6 重点验收不走 SQL INSERT 的 Stream Load HTTP 路径。
+`CREATE` / `SELECT` / `SHOW` / `DROP` / `TRUNCATE` 不走这道写入门禁。`UPDATE` / `DELETE` / `INSERT OVERWRITE` 在阶段 0 对所有表均返回 `Unsupported`，不计入 M2 门禁语句清单。Stream Load / `FILES()` 仍在 M6，~~同样调用 `ensure_phase0_write`~~（当前写入准入见下一段）。`FILES()` 若仅为 `INSERT ... SELECT` 的数据源，M2 SQL 门禁已覆盖目标表；M6 重点验收不走 SQL INSERT 的 Stream Load HTTP 路径。
 
 合入状态：main 上 SQL `INSERT` 与 Stream Load 的写入准入已改用 `ensure_table_write`，`PRIMARY KEY` / `UNIQUE KEY` 且 `orientation=row` 的行表可以写入，「main 上已合入，尚未发布」（#198、#200、#222）。上文 M2 写入门禁的阶段 0 条文不改。
 
@@ -364,7 +376,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | Stream Load header 子集与响应字段（`TxnId`、`Label`、`Status`、`Message`、`NumberTotalRows`、`NumberLoadedRows`、`NumberFilteredRows`、`LoadBytes`、`LoadTimeMs`） | 字段名与语义按上述列表 | curl 对照脚本 | M6 |
 | label 重复 | `Label Already Exists` | 同上 | M6 |
 | `max_filter_ratio` 超限 | 整体失败，不可见 | 同上 | M6 |
-| `columns` header | **只做列名映射**；表达式被拒（已知差异）。合入状态：`columns` 表达式与 `where` 过滤「main 上已合入，尚未发布」（S1-L5，#254） | 同上 | M6 |
+| `columns` header | ~~**只做列名映射**；表达式被拒（已知差异）~~ `columns` 表达式与 `where` 过滤：✅「main 上已合入，尚未发布」（S1-L5，#254） | 同上 | M6 |
 | 系统变量与探测语句返回值 | 客户端可用即可；数值差异登记 | 探测回放 | M5 / M7 |
 | 事务语句 | 接受但每条独立提交（已知差异） | `.slt` | M5 |
 | `information_schema.schemata/tables/columns` | 列集合满足 BI 探测 | 结果对比工具 | M7 |
@@ -421,7 +433,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | F42 | 数据 Compaction（默认关闭，M6 交付；可用 `ADMIN COMPACT TABLE` / `POST /api/{db}/{table}/_compact` 手动触发，G-01） | M6 | M7 | SC、F、L | 测开 | PR 功能 + 每日 |
 | F43 | `COM_STMT_*` 与二进制协议 | M7 | M8 | C、U | 测开 | 每日 |
 | F44 | `information_schema`（M7 验收，M2 起可先做部分）、BI 探测 | M7（M2 起 ◐） | M8 | S、C、D | 测开 | PR |
-| F45 | `ALTER TABLE ADD/DROP COLUMN`（可选；「main 上已合入，尚未发布」，#161） | M7（若做） | — | S、SC | 测开 | PR |
+| F45 | `ALTER TABLE ADD/DROP COLUMN`（~~可选~~「main 上已合入，尚未发布」，#161） | ~~M7（若做）~~ M7 | — | S、SC | 测开 | PR |
 | F46 | 基准脚本、ClickBench 运行时下载、许可证守卫 | M8 | — | B、G | 基准 / 测开 | 每日 |
 | F47 | SF10 / SSB SF10 / ClickBench 43 条正确性与基线 | M8 | — | B | 基准 | 每周 / 发版 |
 | F48 | 每日性能回归连续 7 天稳定 | M8 | — | R | 基准 | 每日 |
@@ -663,13 +675,15 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **用例设计思路**：
   - 等价类：CSV / JSON（对象数组 + `strip_outer_array`、逐行 JSON）；分隔符为多字符 / 特殊字符 / 与数据冲突；`skip_header` 0/1/大于行数。
   - 边界：空请求体；只有表头；单行；最后一行无换行；`max_filter_ratio` = 0、恰好等于、略超（精度 1 ppm：多于 6 位小数向下截断，小于 0、大于 1 或科学计数法为 1210 / HY000，见接入 §8.3）；请求体等于 / 超过 `stream_load_max_bytes`；`timeout` 极小值。
-  - 错误路径：库 / 表不存在；HTTP Basic 认证失败；类型不可转换的行（计入 `NumberFilteredRows`）；列数不匹配；非 UTF-8 字节；`columns` 含表达式（期望拒绝）；未知 header。合入状态：`columns` 表达式与 `where` 过滤「main 上已合入，尚未发布」（S1-L5，#254）；`FILES()` 的 JSON / NDJSON 与 CSV `skip_header` / `enclose` / `escape`「main 上已合入，尚未发布」（S1-L2 #233、S1-L3 #246）。
+  - 错误路径：库 / 表不存在；HTTP Basic 认证失败；类型不可转换的行（计入 `NumberFilteredRows`）；列数不匹配；非 UTF-8 字节；`columns` 含表达式（期望拒绝）；未知 header。
   - 协议细节：`Expect: 100-continue` 有 / 无；chunked 传输；客户端中途断开（不可见、不占 label）。
   - 并发与 GC：长导入超过 `orphan_grace_period` 时文件不被 GC 误删。两道保护并存（G-07）：超时与启动检查，以及 GC 不删除晚于进行中事务最早开始时间的文件。导入与查询、TRUNCATE、手动 Compaction 并发。
   - label：保存 3 天后过期可复用（用可注入时钟验证，I-07）；跨重启去重仍有效。
   - `FILES()`：`files_allowed_dirs` 为空时全部拒绝；白名单内 / 外；`..` 路径穿越、符号链接指向白名单外、绝对 / 相对路径；parquet / csv；文件不存在；schema 不匹配。
   - `/api/health`：启动中 / 就绪 / 关闭中的状态；`/metrics`：连接数、QPS、查询耗时、导入量、文件数、GC 统计等指标存在且随操作变化。
   - 数据 Compaction：默认关闭时的行为与 M4 一致；手动触发立即返回、不重复启动同一表已在运行的任务；开启自动 Compaction 后的小文件收敛见上面第 8 条。
+
+  合入状态（单独注明，不改上面的用例设计思路原文）：`columns` 表达式与 `where` 过滤「main 上已合入，尚未发布」（S1-L5，#254）；`FILES()` 的 JSON / NDJSON 与 CSV `skip_header` / `enclose` / `escape`「main 上已合入，尚未发布」（S1-L2 #233、S1-L3 #246）。
 
 #### M7 兼容性补齐
 
