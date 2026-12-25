@@ -7,16 +7,16 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # DML 参考
 
-> 本文面向阶段 0，软件尚未发布。适用于里程碑 M8，只描述当前代码中确实存在的行为。
+> 本文描述的能力状态为「main 上已合入，尚未发布」，另有说明的除外。只描述 main 上的代码中确实存在的行为。
 
-本文列出阶段 0 支持和不支持的数据操作语句（DML），以及事务语句和 `KILL`，并给出出错时经 MySQL 协议返回的错误码。错误码写成「错误码 / SQLSTATE」。
+本文列出 main 上支持和不支持的数据操作语句（DML），以及事务语句和 `KILL`，并给出出错时经 MySQL 协议返回的错误码。错误码写成「错误码 / SQLSTATE」。
 
-阶段 0 只能向**明细（Duplicate）且列存（`orientation=column`）**的表追加写入。`UPDATE`、`DELETE` 和覆盖写入都不支持。需要修正数据时，重新建表并重新导入；需要替换整张表的数据时，先 `TRUNCATE TABLE`，再 `INSERT` 或导入。
+可以写入**明细模型（Duplicate）且列存（`orientation=column`）**的表，以及**主键 / 唯一键的行存表**（`PRIMARY KEY` 或 `UNIQUE KEY`，`orientation=row`）。主键 / 唯一键的行存表还支持按主键的 `UPDATE`、`DELETE` 和 `REPLACE INTO`，见第 6、7 节。`INSERT OVERWRITE` 不支持。
 
 本文示例使用下面的库和表：
 
@@ -32,13 +32,14 @@ CREATE TABLE orders (id BIGINT, name VARCHAR(64), amount DECIMAL(18, 2)) DUPLICA
 
 | 错误码 / SQLSTATE | 含义 | 常见情形 |
 | --- | --- | --- |
-| 1064 / 42000 | 语法错误 | 语句无法解析，例如 `REPLACE INTO`、`INSERT IGNORE`、`INSERT INTO t SET ...`、`LOAD DATA LOCAL INFILE` |
+| 1064 / 42000 | 语法错误 | 语句无法解析，例如 `INSERT IGNORE`、`INSERT INTO t SET ...`、`LOAD DATA LOCAL INFILE` |
 | 1210 / HY000 | 参数不合法 | 值的个数与列数不一致、重复指定同一列、`NOT NULL` 列没有值、部分不支持的 `INSERT` 子句、`FILES()` 路径或参数问题 |
 | 1049 / 42000 | 库不存在，或没有选择库 | 没有选择库时向未写库名的表写入；写入时指定的库不存在 |
 | 1146 / 42S02 | 表不存在 | 目标表不存在；目标是视图 |
 | 1054 / 42S22 | 列不存在 | 列清单中的列不存在 |
 | 1105 / HY000 | 内部错误 | 值无法转换为列的类型 |
-| 1235 / 42000 | 不支持 | `UPDATE`、`DELETE`、`INSERT OVERWRITE`、写入主键表等 |
+| 1235 / 42000 | 不支持 | `INSERT OVERWRITE`、不满足条件的 `UPDATE` / `DELETE` / `REPLACE INTO`、写入不支持的表模型等 |
+| 1062 / 23000 | 主键或唯一键重复 | 向主键 / 唯一键的行存表 `INSERT` 已存在的键 |
 | 1094 / HY000 | 连接不存在 | `KILL` 指定的连接不存在 |
 | 1317 / 70100 | 查询被中断 | 正在执行的语句被 `KILL QUERY` 或 `KILL` 中断 |
 
@@ -130,11 +131,23 @@ INSERT INTO orders SELECT * FROM orders;
 INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'format'='csv');
 ```
 
-- `FILES()` 只读取本地文件，格式为 `csv` 或 `parquet`。文件所在目录必须写入配置项 `storage.files_allowed_dirs`。该列表默认为空，为空时 `FILES()` 被拒绝。
+- `FILES()` 只读取本地文件，格式为 `csv`、`parquet`、`json` 或 `ndjson`（不区分大小写）。`jsonl` 不支持。文件所在目录必须写入配置项 `storage.files_allowed_dirs`。该列表默认为空，为空时 `FILES()` 被拒绝。
 - `format='csv'` 时默认分隔符是制表符，第一行是数据。
-- `FILES()` 的结果列名为 `column_1`、`column_2` 等。
+- CSV 的结果列名为 `column_1`、`column_2` 等。
+- `format='json'` 读取一个 JSON 对象或 JSON 对象数组；`format='ndjson'` 每行读取一个 JSON 对象。结果列名是 JSON 对象的键，按首次出现的顺序排列；某一行缺少的键读出为 NULL。JSON / NDJSON 的状态为「main 上已合入，尚未发布」（#233）。
+- CSV 可以另写 `skip_header`、`enclose` 和 `escape`（状态为「main 上已合入，尚未发布」，#246）：
+  - `skip_header` 跳过文件开头的若干行，必须是非负整数，默认为 0。
+  - `enclose` 指定字段包围符，`escape` 指定转义符。两者都必须恰好是一个字节，支持 `\t`、`\n`、`\r`、`\\`、`\xNN` 转义。
+  - 这三个参数一个都不写时，按原有的默认 CSV 读取方式处理，默认以双引号作为引号字符。写了其中任意一个（包括 `skip_header='0'`）时，改按 CSV 方言解析；此时未指定 `enclose` 时，双引号是普通字符。
+  - `enclose` 与字段分隔符相同时返回 1210 / HY000，消息为 `FILES() enclose must differ from column_separator`。
+  - `skip_header`、`enclose`、`escape` 和 `column_separator` 只能用于 `format='csv'`，用于其它格式时返回 1235 / 42000。
 
-上面的语句在把 `/tmp/ferrolap-dml` 写入 `storage.files_allowed_dirs` 后成功，写入 2 行。
+```sql
+INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'format'='csv', 'skip_header'='1', 'enclose'='"');
+SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.ndjson', 'format'='ndjson');
+```
+
+把 `/tmp/ferrolap-dml` 写入 `storage.files_allowed_dirs` 后，上面的 `INSERT` 成功，写入 2 行；第二条 `SELECT` 只读取文件，不写入。
 
 | 情形 | 错误码 | 消息 |
 | --- | --- | --- |
@@ -146,35 +159,110 @@ INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'f
 | `column_separator` 不是一个字节 | 1210 / HY000 | `FILES() column_separator must be exactly one byte` |
 | URL 或对象存储路径 | 1235 / 42000 | `FILES() does not support URL schemes` |
 | 通配符 | 1235 / 42000 | `FILES() does not support glob patterns` |
-| `format='json'` | 1235 / 42000 | `FILES() format 'json' is not supported` |
-| `skip_header` 等参数 | 1235 / 42000 | `FILES() argument 'skip_header' is not supported` |
+| 不支持的格式，如 `format='jsonl'` | 1235 / 42000 | `FILES() format 'jsonl' is not supported` |
+| 不支持的参数，如 `skip_lines` | 1235 / 42000 | `FILES() argument 'skip_lines' is not supported` |
+| `skip_header` 不是非负整数 | 1210 / HY000 | `FILES() skip_header must be a non-negative integer` |
+| `enclose` 或 `escape` 不是一个字节 | 1210 / HY000 | `FILES() enclose must be exactly one byte` |
 
 其它导入方式见[导入数据](../../user-guide/data-loading.md)。
 
-## 5. 不能写入的表
+## 5. 主键表、唯一键表与不能写入的表
+
+`PRIMARY KEY` 和 `UNIQUE KEY` 的行存表（省略 `orientation` 或写 `orientation=row`）可以写入，状态为「main 上已合入，尚未发布」（#198、#200）。向这类表 `INSERT` 已存在的主键或唯一键时，语句失败，返回 1062 / 23000，消息为 `Duplicate entry for key`；同一条语句内出现重复键时，消息为 `Duplicate entry for key within the same statement`。需要覆盖已有键时，使用 `REPLACE INTO`，见第 6 节。
+
+下列表可以建表，但不能写入：
 
 | 目标表 | 错误码 | 消息 |
 | --- | --- | --- |
-| `PRIMARY KEY` 表 | 1235 / 42000 | `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1` |
-| `UNIQUE KEY` 表 | 1235 / 42000 | 同上 |
-| `PROPERTIES ("orientation"="row")` 的表 | 1235 / 42000 | 同上 |
+| 显式写 `PROPERTIES ("orientation"="column")` 的 `PRIMARY KEY` 或 `UNIQUE KEY` 表 | 1235 / 42000 | `column orientation with primary key / unique key table writes is not implemented` |
+| 明细模型且 `PROPERTIES ("orientation"="row")` 的表 | 1235 / 42000 | `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1` |
 | `PROPERTIES ("orientation"="hybrid")` 的表 | 1235 / 42000 | `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly` |
 
-`INSERT ... VALUES`、`INSERT ... SELECT` 和经 `FILES()` 的写入都受此限制。这类表可以建表，但不能写入。
+`INSERT ... VALUES`、`INSERT ... SELECT` 和经 `FILES()` 的写入都受此限制。外部 Catalog 中的表只读，向外部表 `INSERT` 返回 1235 / 42000，见 [DDL 参考](./ddl.md)第 9 节。
 
-## 6. 不支持的写入语句
+## 6. REPLACE INTO
 
-### 6.1 UPDATE、DELETE 与 INSERT OVERWRITE
+状态：「main 上已合入，尚未发布」（#248）。
+
+```sql
+REPLACE INTO [库名.]表名 [(列名 [, ...])] VALUES (值 [, ...]) [, (值 [, ...]) ...];
+```
+
+`REPLACE INTO` 是按主键的真 UPSERT：主键已存在时整行覆盖，不存在时插入。
+
+- 只支持主键 / 唯一键的行存表（`PRIMARY KEY` 或 `UNIQUE KEY`，`orientation=row`）。对其它表执行时返回 1235 / 42000，消息为 `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`，或 `UPDATE/DELETE/REPLACE by primary key requires orientation=row`。
+- 必须写 `INTO`，并且只支持 `VALUES`。`REPLACE INTO ... SELECT` 返回 1235 / 42000，消息为 `REPLACE INTO ... SELECT is unsupported in this slice`。不写 `INTO` 的 `REPLACE 表名 ...` 无法解析，返回 1064 / 42000。
+- `VALUES` 中只支持字面量：整数、字符串、布尔值和 NULL。
+- 列类型限制：表中的每一列都必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`。`REPLACE INTO` 会按表的全部列构造写入的行，因此只要有一列是其它类型（`TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME`、`VARBINARY`），语句就返回 1210 / HY000，消息形如 `REPLACE INTO unsupported column type Decimal128(10, 2)`。这一限制与该列是否出现在列清单中、写入的值是否为 NULL 无关。
+- 省略列清单时，每一行按列定义顺序给出全部列。写了列清单时，必须列出全部主键列；没有列出的其它可空列写入 NULL。
+- 同一条语句中出现重复主键时，保留最后一行。
+- 成功时返回写入的行数。同一条语句中重复的主键只计一次。
+
+```sql
+CREATE TABLE pk_orders (id INT NOT NULL, label VARCHAR(20), amount BIGINT) PRIMARY KEY (id) PROPERTIES ('orientation'='row');
+REPLACE INTO pk_orders VALUES (1, 'a', 10), (2, 'b', 20);
+REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- 覆盖 id = 1 的整行
+```
+
+| 情形 | 错误码 | 消息 |
+| --- | --- | --- |
+| 每一行的值的个数与列数不一致 | 1210 / HY000 | `REPLACE INTO expected 3 value(s) per row, got 2` |
+| 列清单中的列不存在 | 1054 / 42S22 | `REPLACE INTO column 'nope' not found` |
+| 列清单中同一列出现多次 | 1210 / HY000 | `duplicate REPLACE INTO column 'id'` |
+| 列清单没有列出主键列 | 1210 / HY000 | `REPLACE INTO requires primary-key column 'id'` |
+| `NOT NULL` 列没有值 | 1210 / HY000 | `REPLACE INTO requires a value for NOT NULL column '...'` |
+| 值不是字面量 | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| 值是小数字面量（如 `1.5`）或日期字面量等其它形式 | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+
+## 7. UPDATE 与 DELETE
+
+状态：「main 上已合入，尚未发布」（#198）。
+
+```sql
+UPDATE [库名.]表名 SET 列名 = 字面量 [, ...] WHERE 主键谓词;
+DELETE FROM [库名.]表名 WHERE 主键谓词;
+```
+
+`UPDATE` 和 `DELETE` 只支持主键 / 唯一键的行存表，并且只能按主键定位行。
+
+- 目标表不是 `orientation=row` 的 `PRIMARY KEY` 或 `UNIQUE KEY` 表时返回 1235 / 42000，消息为 `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`，或 `UPDATE/DELETE/REPLACE by primary key requires orientation=row`。明细表上的 `UPDATE` 和 `DELETE` 因此返回 1235 / 42000。
+- `WHERE` 必须是完整的主键谓词：每个主键列都有一个与字面量的等值比较，各条件用 `AND` 连接；单列主键还可以写 `主键列 IN (字面量 [, ...])`，但 `IN` 只适用于 `DELETE`；`UPDATE` 只支持单个完整主键的等值条件，见第 7.1 节。其它谓词返回 1235 / 42000，消息为 `UPDATE/DELETE requires a complete primary-key equality or IN predicate`。
+- 没有 `WHERE` 时返回 1235 / 42000，消息为 `UPDATE requires a WHERE primary-key predicate` 或 `DELETE requires a WHERE primary-key predicate`。
+- 带 `JOIN`、子查询、`LIMIT`、`ORDER BY` 或 `RETURNING` 的形式返回 1235 / 42000。
+- 主键谓词中出现 NULL（如 `id = NULL`、`id IN (NULL)`）时不匹配任何行，语句成功，影响 0 行。
+- 主键不存在或已被删除时，语句成功，影响 0 行。
+- 列类型限制：`UPDATE` 会按主键列和 `SET` 涉及的全部非主键列（即表的全部列）构造新行，`DELETE` 只按主键列构造要删除的键。涉及的列必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`；涉及的列是其它类型（`TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME`、`VARBINARY`）时，返回 1210 / HY000，消息为 `literal type mismatch for UPDATE/DELETE key or SET value`。例外：写入该列的值或主键条件中的值为 NULL 时不报这个错误；主键谓词不匹配任何键（如 `id = NULL`）时，`UPDATE` 在处理 `SET` 之前就返回，影响 0 行。因此，`DELETE` 只受主键列类型的限制，非主键列的类型不影响 `DELETE`。
+- 成功时返回影响的行数。
+
+### 7.1 UPDATE
+
+- `SET` 必须列出全部非主键列，每个值必须是字面量。
+- `SET` 不能修改主键列，否则返回 1235 / 42000，消息形如 `UPDATE SET on primary-key column 'id' is unsupported`。
+- `UPDATE` 只修改当前可见的行，不会插入新行。
+- `UPDATE` 目前只支持单个等值主键，单列主键写成 `WHERE 主键列 IN (...)` 时，`IN` 列表去重并去掉 NULL 后如果多于一个键，返回 1235 / 42000，消息为 `UPDATE by primary key currently supports a single equality key`。去重并去掉 NULL 后只剩一个键时（如 `IN (1, 1)`、`IN (1, NULL)`）按这一个键执行；一个键也不剩时（如 `IN (NULL)`）语句成功，影响 0 行。
+- **部分列 `UPDATE`：状态「待决定」（W-5，部分列 `UPDATE` 是否纳入阶段 1）。** 列全非主键列的 `SET` 已合入；`SET` 未列全非主键列时返回 1235 / 42000，消息形如 `UPDATE must assign column 'amount'; phase 1 literal SET only covers assigned columns and primary key`。
+
+```sql
+UPDATE pk_orders SET label = 'ax', amount = 325 WHERE id = 1;
+DELETE FROM pk_orders WHERE id = 2;
+DELETE FROM pk_orders WHERE id IN (3, 4);
+```
+
+## 8. 不支持的写入语句
+
+### 8.1 INSERT OVERWRITE
 
 | 语句 | 错误码 | 消息 | 替代做法 |
 | --- | --- | --- | --- |
-| `UPDATE orders SET amount = 0` | 1235 / 42000 | `UPDATE is unsupported in M2 (phase 1–2)` | 重新建表并重新导入 |
-| `DELETE FROM orders` | 1235 / 42000 | `DELETE is unsupported in M2 (phase 1 for primary-key DELETE)` | 重新建表并重新导入；清空整张表可用 `TRUNCATE TABLE` |
 | `INSERT OVERWRITE orders SELECT ...` | 1235 / 42000 | `INSERT OVERWRITE is unsupported in M2 (late phase 1)` | 先 `TRUNCATE TABLE`，再 `INSERT` 或导入 |
 
-`DELETE t2 FROM t2` 和 `INSERT OVERWRITE TABLE t3 SELECT ...` 同样返回 1235 / 42000。
+`INSERT OVERWRITE TABLE t3 SELECT ...` 同样返回 1235 / 42000。
 
-### 6.2 其它 INSERT 形式
+### 8.2 不支持的 UPDATE 与 DELETE 形式
+
+见第 7 节。`DELETE t2 FROM t2` 返回 1235 / 42000。
+
+### 8.3 其它 INSERT 形式
 
 | 语句 | 错误码 | 消息 |
 | --- | --- | --- |
@@ -182,7 +270,7 @@ INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'f
 | `INSERT INTO orders VALUES (...) ON CONFLICT DO NOTHING` | 1210 / HY000 | `Error during planning: Insert-on clause not supported` |
 | `INSERT INTO orders VALUES (...) RETURNING id` | 1210 / HY000 | `Error during planning: Insert-returning clause not supported` |
 | `INSERT INTO orders PARTITION (p1) VALUES (...)` | 1210 / HY000 | `Error during planning: Partitioned inserts not yet supported` |
-| `REPLACE INTO orders VALUES (...)` | 1064 / 42000 | `sql parser error: Unsupported statement REPLACE ...` |
+| `REPLACE orders VALUES (...)`（不写 `INTO`） | 1064 / 42000 | 语法错误 |
 | `INSERT IGNORE INTO orders VALUES (...)` | 1064 / 42000 | 语法错误 |
 | `INSERT INTO orders SET id = 1, name = 's'` | 1064 / 42000 | 语法错误 |
 | `INSERT INTO orders WITH LABEL l1 VALUES (...)` | 1064 / 42000 | `sql parser error: Expected: AS, found: l1 ...` |
@@ -196,7 +284,7 @@ INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'f
 
 `INSERT INTO TABLE orders VALUES (...)` 与 `INSERT INTO orders VALUES (...)` 相同，实测成功。
 
-## 7. 事务语句
+## 9. 事务语句
 
 `BEGIN`、`START TRANSACTION`、`COMMIT` 和 `ROLLBACK` 会被接受并成功返回，但**每条语句独立提交**。`ROLLBACK` 不撤销之前已执行的写入。
 
@@ -217,7 +305,7 @@ SELECT COUNT(*) FROM orders WHERE id = 3001;   -- 返回 1
 
 `SET TRANSACTION READ ONLY` 返回 1235 / 42000。
 
-## 8. KILL
+## 10. KILL
 
 ```text
 KILL [CONNECTION | QUERY] 连接号

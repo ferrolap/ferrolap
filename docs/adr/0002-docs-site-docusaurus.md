@@ -4,6 +4,8 @@
 > **状态**：**已采纳 Docusaurus 3**。2026-12-04 Wei 决定从主仓库用 GitHub Pages 发布，目标地址为 `https://ferrolap.github.io/ferrolap/`（`url` 为 `https://ferrolap.github.io`，`baseUrl` 为 `/ferrolap/`）。构建产物由人工推送到 `gh-pages` 分支；目前不加 CI 部署 job。该决定确定的是发布路径与方式，并不表示站点当时已经上线。不使用付费服务。
 > **位置**：`docs/adr/0002-docs-site-docusaurus.md`（adr owner：架构师；本稿由技术文档工程师撰写）。
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**：`website/docusaurus.config.ts` 的 `url` 为 `https://ferrolap.github.io`、`baseUrl` 为 `/ferrolap/`，默认 locale 为 `zh-Hans`，`blog: false`；`.github/workflows/docs-build.yml` 只在 `workflow_dispatch` 时运行，只构建、不部署；远端存在 `gh-pages` 分支。§3 提到的同步来源 `docs/migration` 目前在仓库中不存在。
+
 ## 修订记录
 
 | 日期（UTC+8） | 说明 |
