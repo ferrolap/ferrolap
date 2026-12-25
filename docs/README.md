@@ -38,6 +38,7 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 ## 设计
 
 - [设计索引](design/README.md)：详细设计、切片设计、决策记录与设计评审。
+- [Ferrolap 架构概览](architecture/overview.md)：模块与 crate 划分、请求路径、单机与集群形态、存储与元数据（另有[英文版](architecture/overview.en.md)）。
 - [Ferrolap 架构决策与路线图](architecture/architecture-decisions.md)：各模块取舍、已定决策、分阶段路线图与关键风险。
 - [Ferrolap 用户文档站点方案](adr/0002-docs-site-docusaurus.md)（ADR 0002）
 - [Ferrolap 第一阶段技术方案：单机 MVP](design/phase1-standalone-mvp.md)：单机 MVP（草案 v5）。
@@ -65,6 +66,7 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 
 - [Ferrolap 产品需求文档（PRD）](prd/prd.md)：PRD doc_version 8.1。
 - [Ferrolap 文档目录与写作约定](contributing/doc-conventions.md)
+- [Ferrolap 开发者上手说明](contributing/developer-guide.md)：仓库结构、构建要求、测试与检查、提交与评审流程（另有[英文版](contributing/developer-guide.en.md)）。
 - [Ferrolap 项目约定](process/project-conventions.md)：与 Wei 约定的提交、评审、合入检查、依赖、支出与 CI、文档规则，以及暂缓与待决定事项。
 - [Ferrolap Logo（定稿：v4 B「负形 F」）](brand/README.md)：定稿 Logo、色值与使用说明。
 - [Ferrolap 品牌规范（简版，配合 Logo 定稿 v4 B）](brand/BRAND.md)
