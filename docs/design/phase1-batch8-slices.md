@@ -36,7 +36,7 @@
   - **阶段 A（S1-E3 合入前即可独立开发）**：
     - `crates/ferrolap-query/src/distributed/flight_exchange.rs`（新文件：`FlightExchangeService`、`FlightExchangeServerHandle`、`FlightExchangeClient`、`ExchangeTicket`）
     - `crates/ferrolap-query/src/distributed/tests_s1e4_flight.rs`（新文件：进程内双端口 Flight 双向流式收发、背压、取消与大载荷分片单测）
-    - `crates/ferrolap-query/src/distributed/exchange.rs`（阶段 A 仅为 `LocalExchangeHandle` 增加一个 `pub(crate)` 构造函数，见 `2.2 第 3 条）
+    - `crates/ferrolap-query/src/distributed/exchange.rs`（阶段 A 仅为 `LocalExchangeHandle` 增加一个 `pub(crate)` 构造函数，见 §2.2 第 3 条）
     - `crates/ferrolap-query/src/distributed/mod.rs`（阶段 A 即追加 `mod flight_exchange;` 与 `#[cfg(test)] mod tests_s1e4_flight;` 两行模块声明，使新文件参与编译；只追加声明，不改既有 `mod` / `pub use` 行。当前 `mod.rs` 第 9-17 行为模块声明，第 52-54 行为 `#[cfg(test)] mod tests_s1e;`）
   - **阶段 B（S1-E3 合入 `main` 后 merge `main` 接线）**：
     - `crates/ferrolap-query/src/distributed/mod.rs`（追加 Flight 数据面类型的 `pub use` 导出）
@@ -53,7 +53,7 @@
 
 核实 `/workspace/ferrolap-phase1-s1-e3`（分支 `phase1/s1-e3-multi-node-control-plane`，HEAD `05dbf22`，已提交 3 轮实现与评审修复）：S1-E3 已在 `ferrolap-query` 中引入 `tonic`/`prost` 并在 `grpc_dispatcher.rs`（2143 行）和 `ferrolap-server/src/cluster.rs`（454 行）落地了控制面 `FragmentDispatcher` 与多节点集群句柄；当前仍在等待复审合入。为避免等待空转且杜绝提前复制 S1-E3 代码导致合并冲突：
 
-1. **阶段 A（立即开工，基于 `main` `38ef5ed`）**：新增 `flight_exchange.rs` 与 `tests_s1e4_flight.rs`，并在 `distributed/mod.rs` 追加两行模块声明；只依赖 `main` 上已有的 `FragmentId` / `QueryId`、`InstanceId`、`RecordBatchMessage` 与 `CancellationToken`，**完全不碰 `grpc_dispatcher.rs` 与 `cluster.rs`**（二者在 S1-E3 合入前也不在 `main` 上）。
+1. **阶段 A（立即开工，基于 `main` `38ef5ed`）**：新增 `flight_exchange.rs` 与 `tests_s1e4_flight.rs`，在 `distributed/mod.rs` 追加两行模块声明，并在 `distributed/exchange.rs` 为 `LocalExchangeHandle` 增加一个 `pub(crate)` 构造函数（不改 `ExchangeTransport` 与 `LocalChannelExchange`）；只依赖 `main` 上已有的 `FragmentId` / `QueryId`、`InstanceId`、`RecordBatchMessage` 与 `CancellationToken`，**完全不碰 `grpc_dispatcher.rs` 与 `cluster.rs`**（二者在 S1-E3 合入前也不在 `main` 上）。
 2. **阶段 B（S1-E3 合入 `main` 后）**：将最新 `main` merge 进 S1-E4 分支，在 `grpc_dispatcher.rs` 与 `cluster.rs` 完成 3 处接线：
    - 计算节点启动时绑定 `127.0.0.1:0`（或配置地址）的 `FlightExchangeServerHandle`，把实际地址注册到 `NodeAddrs { rpc, flight, .. }`；
    - `GrpcFragmentDispatcher` 对包含跨节点 shuffle（`OutputPartitioning::Hash` / `Broadcast`）或结果估算超过控制面内联阈值（默认 `1 MiB`）的 fragment，下发携带目标 `flight` 地址与 `ExchangeTicket` 的执行计划；
@@ -255,13 +255,13 @@
      - `async fn fetch_metadata(&self, topic: &str) -> Result<Vec<PartitionWatermark>>`（返回每个分区的 `low_offset` / `high_offset`）；
      - `async fn assign_and_poll(&self, assignments: &[(i32, i64)], max_rows: usize, max_bytes: usize, max_wait: Duration) -> Result<Vec<KafkaRecord>>`（按指定分区与起始 offset 拉取，`isolation.level = read_committed`，跳过已中止事务与控制批次）。
    - `MockKafkaConsumer`（默认编译）：进程内可编程分区日志，支持注入事务中止消息、offset 跳跃、retention 裁剪（`next_offset < low_offset`）与瞬态网络故障。
-   - `RdkafkaConsumerSource`（`#[cfg(feature = "kafka")]`）：封装 `rdkafka::consumer::StreamConsumer`，硬编码 `enable.auto.commit = false` 与 `isolation.level = read_committed`；若作业引用了 `Kafka` Secret，经 `SecretStore` 解密注入凭据且全程脱敏。
-   - **与 S1-L6 的依赖与先后（已裁定）**：`SecretStore` 与 `SecretKind::Kafka` 由 S1-L6 在 `ferrolap-catalog` 新增。S1-L7 可以与 S1-L6 并行开发调度、位点与提交逻辑（基于 `MockKafkaConsumer`，不引用 Secret）；但**引用 `Kafka` Secret 的接线必须在 S1-L6 合入后完成**。若 S1-L6 尚未合入而 S1-L7 已具备可合入状态，则带 `secret` 属性的 `CREATE ROUTINE LOAD` 返回 `ErrorKind::Unsupported`（提示 Secret 尚未可用），不带 Secret 的作业照常创建；S1-L6 合入后由 S1-L7 把 `main` merge 进自己的分支并追加 Secret 接线提交。
+   - `RdkafkaConsumerSource`（`#[cfg(feature = "kafka")]`）：封装 `rdkafka::consumer::StreamConsumer`，硬编码 `enable.auto.commit = false`、`isolation.level = read_committed` 与 `security.protocol = plaintext`；本批 `Kafka` Secret 不参与连接，不解密、不注入任何凭据（见下方 SASL / SSL 范围裁定）。
+   - **与 S1-L6 的依赖与先后（已裁定）**：`SecretStore` 与 `SecretKind::Kafka` 由 S1-L6 在 `ferrolap-catalog` 新增。S1-L7 可以与 S1-L6 并行开发调度、位点与提交逻辑（基于 `MockKafkaConsumer`，不引用 Secret）；但**`Kafka` Secret 引用校验与保存必须在 S1-L6 合入后完成**。S1-L6 合入前，带 `secret` 属性的 `CREATE ROUTINE LOAD` 返回 `ErrorKind::Unsupported`（提示 Secret 尚未可用），不带 Secret 的作业照常创建。S1-L6 合入后由 S1-L7 把 `main` merge 进自己的分支，追加“Secret 引用校验与保存”提交：带 `secret` 属性的语句只校验该 Secret 存在且 `SecretKind` 为 `Kafka`，然后把 Secret 引用（名称）保存在作业元数据中，连接仍走 `plaintext`，不解密、不注入凭据；Secret 不存在或类型不符都返回 `ErrorKind::InvalidArgument`（`ErrorKind` 没有通用的 NotFound 变体，不为此新增），错误信息分别写明 Secret 名称和原因；同时出现任何 `property.sasl.*`，或 `property.security.protocol` 非 `plaintext` 时，仍按下条返回 `ErrorKind::Unsupported`。
    - **SASL / SSL 支持范围（已裁定）**：本批 `rdkafka` 配置为 `default-features = false, features = ["tokio"]`，未启用 `ssl`、`ssl-vendored`、`sasl`、`gssapi`；`rdkafka-sys` 构建脚本据此向 librdkafka 传 `--disable-ssl --disable-gssapi`。librdkafka 中 SCRAM-SHA-256 / SCRAM-SHA-512 与 OAUTHBEARER 受 `WITH_SSL` 保护（`rdkafka_sasl_scram.c` 在无 `WITH_SSL` 时报错），GSSAPI 依赖 libsasl2，`ssl` / `sasl_ssl` 传输同样依赖 OpenSSL。因此：
      - 本批只支持 `security.protocol = plaintext` 的无认证连接；
      - `ssl`、`sasl_ssl`、`sasl_plaintext`，以及 SASL 机制 PLAIN、SCRAM-SHA-256、SCRAM-SHA-512、OAUTHBEARER、GSSAPI 全部不支持：`CREATE ROUTINE LOAD` 的 `property.security.protocol` 非 `plaintext`，或出现任何 `property.sasl.*` 属性时，在写入作业之前返回 `ErrorKind::Unsupported`，错误信息写明本构建未启用 Kafka TLS / SASL；
      - PLAIN 虽不依赖 OpenSSL，但在没有 TLS 的 `sasl_plaintext` 上会明文传输口令，因此本批同样不开放；
-     - `Kafka` Secret 在本批只保存将来启用认证时所需的凭据结构，不参与连接；
+     - `Kafka` Secret 在本批只保存将来启用认证时所需的凭据结构，作业只保存对它的引用，不参与连接，不解密、不注入凭据；
      - 以后支持的前置条件：另行评估并批准 `rdkafka` 的 `ssl` 或 `ssl-vendored` feature（引入 OpenSSL，需要额外的 C 构建工具或系统库），确认其 Lock 增量与 `cargo-deny` 结果，并补齐 TLS 证书校验与 SASL 凭据脱敏的验收；在此之前不改变本批 feature 配置。
 2. **作业状态机与原子提交（`scheduler.rs`）**：
    - `RoutineLoadJob` 存入 `MetaStore` 键 `l/rl/job/{job_id}`，包含 `job_id`、`db_id`、`table_id`、`topic`、`brokers`、`format`、`strict_mode`、`max_filter_ratio_ppm`、`max_error_number`、`max_batch_rows`、`max_batch_bytes`、`max_batch_interval`、`state`（`Running` / `Paused` / `Stopped`）、`epoch: u64`、`secret_name: Option<String>`。
@@ -283,7 +283,7 @@
 5. **默认构建隔离**：不带 `--features kafka` 时 `cargo test --workspace` 全绿，无需 `make` / `cmake`；执行 `CREATE ROUTINE LOAD` 返回 `ErrorKind::Unsupported`。
 6. **门禁验证**：`cargo deny check bans licenses sources`、`cargo deny --all-features check bans licenses sources` 与更新后的 `scripts/check-deps.sh` 均通过。
 7. **安全属性拒绝**：`CREATE ROUTINE LOAD` 带 `property.security.protocol = 'sasl_plaintext'` / `'ssl'` / `'sasl_ssl'`，或带 `property.sasl.mechanism`、`property.sasl.username` 等任一 `property.sasl.*` 属性时返回 `ErrorKind::Unsupported`，且不写入 `l/rl/job/`。
-8. **Secret 前置**：S1-L6 已合入时，引用不存在的 `Kafka` Secret 返回明确错误；若 S1-L6 尚未合入，带 `secret` 属性的 `CREATE ROUTINE LOAD` 返回 `ErrorKind::Unsupported`。
+8. **Secret 引用校验与保存**：S1-L6 合入前，带 `secret` 属性的 `CREATE ROUTINE LOAD` 返回 `ErrorKind::Unsupported`。S1-L6 合入后：引用存在且类型为 `Kafka` 的 Secret 时作业创建成功，作业元数据中保存 Secret 名称，且 mock 消费者收到的连接配置中 `security.protocol = plaintext`、不含任何 `sasl.*` 或口令字段；引用不存在的 Secret，或引用类型不是 `Kafka` 的 Secret，都返回 `ErrorKind::InvalidArgument`；带 `secret` 的同时出现 `property.sasl.*` 或非 `plaintext` 的 `property.security.protocol`，返回 `ErrorKind::Unsupported`；以上失败情况都不写入 `l/rl/job/`。
 
 ---
 
@@ -292,10 +292,10 @@
 | 角色 | 本批切片 | 文档位置 | 新增直接依赖 | 与其他分支触点 | 建议开工与合入顺序 |
 | --- | --- | --- | --- | --- | --- |
 | **查询引擎工程师** | **M9-8A**（外部目录 HTTPS/TLS 与 REST OAuth2） | `m9-iceberg-slice-8.md` | `hyper-rustls`、`rustls`、`webpki-roots` | 根 `Cargo.toml` / `Cargo.lock`（其余全在 `s3/tls.rs`、`s3/client.rs`、`s3/mod.rs`、`external.rs`、`iceberg/rest.rs`） | **立即开工**，可率先合入 |
-| **存储引擎工程师** | **S1-L6**（Secret 信封加密与 `FILES()` 读 S3） | 本文 §4 | `aes-gcm` | 根 `Cargo.toml` / `Cargo.lock`、`scripts/check-deps.sh`、`config.rs`、`keys.rs` | S1-F4 收尾后**立即开工**，独立合入；S1-L7 的 Secret 接线依赖本切片 |
+| **存储引擎工程师** | **S1-L6**（Secret 信封加密与 `FILES()` 读 S3） | 本文 §4 | `aes-gcm` | 根 `Cargo.toml` / `Cargo.lock`、`scripts/check-deps.sh`、`config.rs`、`keys.rs` | S1-F4 收尾后**立即开工**，独立合入；S1-L7 的 Secret 引用校验与保存依赖本切片 |
 | **数据接入工程师** | **S1-L5**（Stream Load `columns` 表达式与 `where`） | 本文 §3 | `ferrolap-load` + `datafusion`（+0 lock） | `ferrolap-load/Cargo.toml`；S1-L4 已合入的 `options.rs`、`execute.rs`、`stream.rs` | 基于含 S1-L4 的 `38ef5ed` **立即开工**，先于 S1-L7 合入 |
-| **数据接入工程师** | **S1-L7**（Kafka Routine Load） | 本文 §5 | `rdkafka`（可选 `kafka` feature） | `ferrolap-load/Cargo.toml`、`scripts/check-deps.sh`、`config.rs`、`keys.rs`；Secret 接线依赖 S1-L6 的 `SecretStore` | S1-L5 完成后开工（或并行，后合入方 merge `main`）；Secret 接线在 S1-L6 合入后完成 |
-| **分布式元数据工程师** | **S1-E4**（跨节点 Arrow Flight Exchange） | 本文 §2 | `arrow-flight` | 阶段 A 仅在 `distributed/mod.rs` 追加模块声明；阶段 B 触及 S1-E3 的 `grpc_dispatcher.rs` 与 `cluster.rs` | **阶段 A 立即开工**；S1-E3 合入后 merge `main` 完成阶段 B 并合入 |
+| **数据接入工程师** | **S1-L7**（Kafka Routine Load） | 本文 §5 | `rdkafka`（可选 `kafka` feature） | `ferrolap-load/Cargo.toml`、`scripts/check-deps.sh`、`config.rs`、`keys.rs`；Secret 引用校验与保存依赖 S1-L6 的 `SecretStore` | S1-L5 完成后开工（或并行，后合入方 merge `main`）；Secret 引用校验与保存在 S1-L6 合入后完成 |
+| **分布式元数据工程师** | **S1-E4**（跨节点 Arrow Flight Exchange） | 本文 §2 | `arrow-flight` | 阶段 A 仅在 `distributed/mod.rs` 追加模块声明，并在 `distributed/exchange.rs` 为 `LocalExchangeHandle` 增加 `pub(crate)` 构造函数；阶段 B 触及 S1-E3 的 `grpc_dispatcher.rs` 与 `cluster.rs` | **阶段 A 立即开工**；S1-E3 合入后 merge `main` 完成阶段 B 并合入 |
 
 冲突解决统一规则：任意两分支触及同一文件（如根 `Cargo.toml`、`Cargo.lock`、`scripts/check-deps.sh`、`keys.rs`、`config.rs`）时，**后合入的一方把 `main` merge 进自己的分支解决冲突，只追加新提交**。
 
@@ -303,7 +303,7 @@
 
 ## 7. 依赖清单总表（全部经临时工作树实测）
 
-所有数据均在基于 `93502bd` 的 `/tmp` 独立临时工作树中通过 `cargo metadata --all-features`、`cargo deny check bans licenses sources` 与 `scripts/check-deps.sh` 实测获得（实验完成后已清理）。基线 `Cargo.lock` 共 **423** 个包；5 项全部接入后共 **460** 个包（净增 **+37**，5 项增量互不重叠）。
+所有数据均在基于 `38ef5ed` 的依赖基线上成立（`93502bd` 与 `38ef5ed` 之间 `Cargo.toml`、`Cargo.lock`、`deny.toml` 与各 crate 清单均无变化，仅 `scripts/check-deps.sh` 增加 1 行），在 `/tmp` 独立临时工作树中通过 `cargo metadata --all-features`、`cargo deny check bans licenses sources` 与 `scripts/check-deps.sh` 实测获得（实验完成后已清理）。基线 `Cargo.lock` 共 **423** 个包；5 项全部接入后共 **460** 个包（净增 **+37**，5 项增量互不重叠）。
 
 | 切片 | crate 与精确 pin | 许可证 | 引入 crate | `Cargo.lock` 增量（实测） | `cargo-deny`（实测，不改 `deny.toml`） | `scripts/check-deps.sh` | 批准状态 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -313,7 +313,7 @@
 | **S1-L7** | `rdkafka = "=0.39.0"`（`default-features = false, features = ["tokio"]`, optional） | MIT（内嵌 `librdkafka` 为 BSD-2-Clause） | `ferrolap-load`（可选 `kafka` feature） | **+4**（`rdkafka`、`rdkafka-sys`、`num_enum`、`num_enum_derive`） | 默认与 `--all-features` 均 `bans ok, licenses ok, sources ok` | 从 `banned` 移除，默认禁止解析、`--all-features` 限定仅 `ferrolap-load` | 已批准（Wei 批准，项目经理于 2026-12-25 转达） |
 | **M9-8A** | `hyper-rustls = "=0.27.11"` + `rustls = "=0.23.49"` + `webpki-roots = "=1.0.12"`（`ring` 后端）；测试另在 `[dev-dependencies]` 声明 `tokio-rustls = "=0.26.6"` | Apache-2.0 OR ISC OR MIT；`webpki-roots` 为 CDLA-Permissive-2.0；`tokio-rustls` 为 MIT OR Apache-2.0 | `ferrolap-storage-api`、`ferrolap-query` | **+19**（`hyper-rustls`、`rustls`、`tokio-rustls`、`rustls-webpki`、`rustls-pki-types`、`webpki-roots`、`ring`、`untrusted`、`zeroize` + 10 个 `windows-*`）；`tokio-rustls` dev 依赖边 **+0** | `bans ok, licenses ok, sources ok`（新增 `windows-sys` 重复版本警告，见下注） | 无需修改 | 已批准（Wei 批准，项目经理于 2026-12-25 转达） |
 
-注：接入 M9-8A 依赖后，`cargo deny check bans` 会新增一条 `windows-sys` 重复版本警告（`0.52.0` 与既有 `0.61.2`），只涉及 Windows 目标包；`deny.toml` 中 `multiple-versions = "warn"`，不影响 `bans ok` 结论，也不修改 `deny.toml`。`tokio-rustls = "=0.26.6"` 作为 dev 依赖的来源与实测见 `m9-iceberg-slice-8.md` `2.5。
+注：接入 M9-8A 依赖后，`cargo deny check bans` 会新增一条 `windows-sys` 重复版本警告（`0.52.0` 与既有 `0.61.2`），只涉及 Windows 目标包；`deny.toml` 中 `multiple-versions = "warn"`，不影响 `bans ok` 结论，也不修改 `deny.toml`。`tokio-rustls = "=0.26.6"` 作为 dev 依赖的来源与实测见 `m9-iceberg-slice-8.md` §2.5。
 
 ---
 
@@ -355,5 +355,5 @@ Kafka broker 列表、topic、批阈值等均属于 `CREATE ROUTINE LOAD` 作业
 4. **S1-L6 信封加密归属（已裁定）**：`aes-gcm = "=0.11.1"` 收敛在 `ferrolap-catalog` 内实现，Secret 键空间为 `c/sec/{name}`，采用随机 32 字节 DEK + 随机 96-bit nonce + AAD 绑定，随机值经 `aes_gcm::aead::Generate` 的 `generate()` / `try_generate()` 生成，全链路脱敏；`FILES()` 读 S3 复用 `S3Store` 同步路径，不做异步作业队列。
 5. **S1-L7 `rdkafka` 隔离与零成本测试（已裁定）**：`rdkafka = "=0.39.0"` 仅挂在 `ferrolap-load` 的可选 `kafka` feature 下，关闭默认 `libz` 特性（`features = ["tokio"]`）；默认构建不编译 C 代码，所有常规自动化测试基于 `KafkaConsumerSource` trait + 进程内 `MockKafkaConsumer` 完成，真实 Kafka 测试标注 `#[cfg(feature = "kafka")]` + `#[ignore]`。`--all-features` 的编译步骤需要 `make`，而 `scripts/check-deps.sh` 与 `cargo deny` 只解析依赖，不需要 `make`。
 6. **无需 Wei 额外决策的未决项（已裁定）**：5 项已批准依赖均在现有 `deny.toml` 下实测通过 `cargo deny check bans licenses sources`，无需放宽任何许可证或 bans 规则，本批不存在需要 Wei 额外决定的阻塞项。
-7. **S1-L7 安全范围与 Secret 前置（已裁定）**：本批 Routine Load 只支持 `plaintext` 无认证连接；TLS 与全部 SASL 机制返回 `ErrorKind::Unsupported`。引用 `Kafka` Secret 的接线依赖 S1-L6 的 `SecretStore`，在 S1-L6 合入后完成。
+7. **S1-L7 安全范围与 Secret 前置（已裁定）**：本批 Routine Load 只支持 `plaintext` 无认证连接；TLS 与全部 SASL 机制返回 `ErrorKind::Unsupported`。本批 `Kafka` Secret 不参与连接、不解密、不注入凭据；S1-L6 合入前带 `secret` 属性的语句返回 `ErrorKind::Unsupported`，合入后只做 Secret 引用校验（存在且类型为 `Kafka`）与保存，连接仍走 `plaintext`。
 8. **S1-L5 `sqlparser` 来源（已裁定）**：经 `datafusion::sql::sqlparser` 重导出使用，不新增直接依赖边，`Cargo.lock` 不增包；S1-L5 基于已合入 S1-L4 的 `38ef5ed` 开发。
