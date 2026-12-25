@@ -31,13 +31,13 @@ last_updated: 2026-12-26
 | `PUT` | `/api/{db}/{table}/_stream_load` | HTTP Basic | main 上已合入，尚未发布 | Stream Load；成功或失败时 HTTP 多为 200，结果在 JSON `Status` |
 | `GET` | `/api/_load_error_log?file={txn_id}` | HTTP Basic | main 上已合入，尚未发布 | 下载某次 Stream Load 的过滤行明细（`ErrorURL` 指向此处） |
 | `POST` | `/api/{db}/{table}/_compact` | HTTP Basic | main 上已合入，尚未发布 | 手动触发数据 Compaction；立即返回 JSON，不等待合并结束 |
-| `GET` | `/api/cluster/status` | — | 规划中 | `main` 上尚未注册该路由 |
+| `GET` | `/api/cluster/status` | 无 | main 上已合入，尚未发布 | 只读集群节点状态；JSON，不含凭据或 Secret（#269） |
 
 错误方法返回 **405 Method Not Allowed**，并带 `Allow` 头：
 
 | 路径 | `Allow` |
 | --- | --- |
-| `/api/health`、`/metrics`、`/api/_load_error_log` | `GET,HEAD` |
+| `/api/health`、`/metrics`、`/api/_load_error_log`、`/api/cluster/status` | `GET,HEAD` |
 | `/api/{db}/{table}/_stream_load` | `PUT` |
 | `/api/{db}/{table}/_compact` | `POST` |
 
@@ -45,7 +45,7 @@ last_updated: 2026-12-26
 
 ## 2. 鉴权
 
-`/api/health` 与 `/metrics` **不要求**鉴权。
+`/api/health`、`/metrics` 与 `/api/cluster/status` **不要求**鉴权。
 
 Stream Load、错误明细下载与手动 Compaction 使用 **HTTP Basic**，账户与 MySQL 协议共用 `[[auth.users]]`。`Authorization` 的方案名只接受 `Basic ` 与 `basic `（后面带一个空格）；其他写法（例如 `BASIC`）按认证失败处理，返回 401。
 
@@ -359,10 +359,32 @@ POST /api/{db}/{table}/_compact
 curl -sS -u root: -X POST "http://127.0.0.1:8030/api/demo/orders/_compact"
 ```
 
-## 8. 暂缓或规划中的路径
+## 8. 集群状态：`GET /api/cluster/status`
+
+状态：main 上已合入，尚未发布（#269）。
+
+只读返回集群中已注册节点的状态，不含凭据或 Secret，不要求鉴权。只支持 `GET`（以及 `HEAD`），其它方法返回 405，`Allow` 为 `GET,HEAD`。
+
+| 情形 | HTTP 状态 | 响应体 |
+| --- | --- | --- |
+| 成功 | 200 | `status` 为 `ok`，并含 `active_compute_nodes`、`total_nodes`、`distributed_sql_enabled`、`nodes` |
+| 引擎尚未挂上 | 503 | `{"status":"error","message":"server is not ready"}` |
+| 读取元数据失败且可重试 | 503 | `status` 为 `error`，`message` 为错误原因 |
+| 读取元数据失败且不可重试 | 500 | `status` 为 `error`，`message` 为错误原因 |
+
+- `active_compute_nodes`：状态为 `Active` 且带 compute 角色的节点数。
+- `total_nodes`：已注册节点总数。单机未注册节点时为 0，`nodes` 为空数组。
+- `nodes` 中每个节点含 `node_id`、`state`（`Joining`、`Active`、`Draining` 或 `Decommissioned`）、`roles`（`metadata`、`compute` 两个布尔值）、`addrs`（`rpc`、`flight`、`mysql`、`http`）和 `resources`（`cpu_cores`、`memory_bytes`、`cache_bytes`）。
+
+```bash
+curl -sS "http://127.0.0.1:8030/api/cluster/status"
+```
+
+SQL 侧的等价查询见 [DDL 参考](../sql/ddl.md)第 7 节的 `SHOW COMPUTE NODES`。
+
+## 9. 暂缓的路径
 
 - `/api/transaction/*`：**暂缓**，`main` 上尚未注册。
-- `GET /api/cluster/status`：**规划中**，`main` 上尚未注册。
 
 ## 相关参考
 
