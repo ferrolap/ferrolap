@@ -13,7 +13,7 @@ last_updated: 2026-12-26
 
 # Compatibility and Known Limitations
 
-> The capabilities described in this document have the status "Merged on main, not yet released", unless stated otherwise. This is a draft and does not mean that any milestone has been signed off.
+> The capabilities described in this document have the status "Merged to main, not yet released", unless stated otherwise. This is a draft and does not mean that any milestone has been signed off.
 
 This document summarizes the compatibility scope on main: the clients and versions supported by existing test records, ports and client configuration, and unsupported features with alternatives. For more detailed semantic differences, see [兼容性差异清单](./compatibility-differences.md) (Chinese only).
 
@@ -74,7 +74,7 @@ The BI probe statement replay was executed through Connector/J `Statement`, not 
 
 ## 5. Merged capabilities
 
-The following capabilities have the status "Merged on main, not yet released":
+The following capabilities have the status "Merged to main, not yet released":
 
 | Capability | Current behavior | Details |
 | --- | --- | --- |
