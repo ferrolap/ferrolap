@@ -2125,3 +2125,156 @@ async fn s1l5_static_whitelist_and_parse_errors_reject_before_label() {
     .unwrap();
     assert!(fast.options.transform.is_none());
 }
+
+#[tokio::test]
+async fn s1l5_direct_mapping_conversion_failure_before_where_is_filtered() {
+    // Control: without where, a bad direct mapping is a filtered row and the load fails.
+    let lab_plain = Lab::open(s1l5_columns()).await;
+    let mut job_plain = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-direct-plain"),
+            ("column_separator", ","),
+            ("max_filter_ratio", "0"),
+        ],
+        lab_plain.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job_plain.objects = Some(Arc::clone(&lab_plain.store));
+    let resp_plain = crate::run_stream_load(
+        lab_plain.manager.as_ref(),
+        Arc::clone(&lab_plain.handle),
+        lab_plain.committer.as_ref(),
+        job_plain,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"abc,1,x\n2,2,y\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(
+        resp_plain.status,
+        LoadStatus::Fail,
+        "{}",
+        resp_plain.message
+    );
+    assert_eq!(resp_plain.number_filtered_rows, 1);
+    assert_eq!(resp_plain.number_unselected_rows, 0);
+    assert!(
+        resp_plain
+            .message
+            .contains("conversion failed for column 'id'"),
+        "{}",
+        resp_plain.message
+    );
+
+    // where references the failed direct column. The failed conversion must
+    // stay a filtered row, so strict_mode and max_filter_ratio = 0 reject the load.
+    let lab_where = Lab::open(s1l5_columns()).await;
+    let mut job_where = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-direct-where-ref"),
+            ("column_separator", ","),
+            ("strict_mode", "true"),
+            ("max_filter_ratio", "0"),
+            ("where", "id > 0"),
+        ],
+        lab_where.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    assert!(job_where.options.transform.is_some());
+    job_where.objects = Some(Arc::clone(&lab_where.store));
+    let resp_where = crate::run_stream_load(
+        lab_where.manager.as_ref(),
+        Arc::clone(&lab_where.handle),
+        lab_where.committer.as_ref(),
+        job_where,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"abc,1,x\n2,2,y\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(
+        resp_where.status,
+        LoadStatus::Fail,
+        "{}",
+        resp_where.message
+    );
+    assert_eq!(resp_where.number_filtered_rows, 1);
+    assert_eq!(resp_where.number_unselected_rows, 0);
+    assert!(
+        resp_where
+            .message
+            .contains("conversion failed for column 'id'"),
+        "{}",
+        resp_where.message
+    );
+    assert!(resp_where.error_url.is_some(), "{}", resp_where.message);
+    let log_text = error_log_text(lab_where.store.as_ref(), resp_where.txn_id)
+        .await
+        .expect("error log saved");
+    assert!(log_text.contains("abc,1,x"), "{log_text}");
+
+    // where does not reference the failed column: still a filtered row.
+    let lab_other = Lab::open(s1l5_columns()).await;
+    let mut job_other = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-direct-where-other"),
+            ("column_separator", ","),
+            ("strict_mode", "true"),
+            ("max_filter_ratio", "0"),
+            ("where", "total > 0"),
+        ],
+        lab_other.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    job_other.objects = Some(Arc::clone(&lab_other.store));
+    let resp_other = crate::run_stream_load(
+        lab_other.manager.as_ref(),
+        Arc::clone(&lab_other.handle),
+        lab_other.committer.as_ref(),
+        job_other,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"abc,1,x\n2,2,y\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(
+        resp_other.status,
+        LoadStatus::Fail,
+        "{}",
+        resp_other.message
+    );
+    assert_eq!(resp_other.number_filtered_rows, 1);
+    assert_eq!(resp_other.number_unselected_rows, 0);
+
+    // A valid row rejected by where, including a NULL predicate, stays unselected.
+    let lab_ok = Lab::open(s1l5_columns()).await;
+    let job_ok = stream_load_job_from_headers(
+        &[
+            ("label", "s1l5-where-unselected-ok"),
+            ("column_separator", ","),
+            ("strict_mode", "true"),
+            ("max_filter_ratio", "0"),
+            ("where", "total > 10"),
+        ],
+        lab_ok.input(Duration::from_secs(60)),
+    )
+    .unwrap();
+    let resp_ok = crate::run_stream_load(
+        lab_ok.manager.as_ref(),
+        Arc::clone(&lab_ok.handle),
+        lab_ok.committer.as_ref(),
+        job_ok,
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"1,4,a\n2,\\N,b\n3,20,c\n",
+        ))]),
+    )
+    .await;
+    assert_eq!(resp_ok.status, LoadStatus::Success, "{}", resp_ok.message);
+    assert_eq!(resp_ok.number_loaded_rows, 1);
+    assert_eq!(resp_ok.number_filtered_rows, 0);
+    assert_eq!(resp_ok.number_unselected_rows, 2);
+    assert_eq!(
+        read_s1l5_rows(&lab_ok).await,
+        vec![(3, Some(20), Some("c".to_owned()))]
+    );
+}

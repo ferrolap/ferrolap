@@ -402,7 +402,9 @@ fn bind_plain_columns(items: Option<&[ColumnItem]>, table: &TableMeta) -> Result
     let mut expected = 0usize;
     for (index, item) in items.iter().enumerate() {
         let ColumnItem::Plain(name) = item else {
-            unreachable!("bind_plain_columns called only without assignments");
+            return Err(Error::internal(
+                "stream load plain column binding received an assignment",
+            ));
         };
         let mut found = None;
         for (column_index, column) in table.columns.iter().enumerate() {

@@ -365,7 +365,20 @@ impl LoadTransform {
                     stem: reason.clone(),
                 });
             } else if !eval.selected[convertible_index] {
-                verdicts.push(TransformVerdict::Unselected { index });
+                // Direct mappings are converted before `where` runs, so a bad
+                // value is already NULL while the predicate is evaluated. If
+                // that conversion failure would be filtered by `convert.rs`,
+                // count the row as filtered instead of unselected.
+                if let Some(stem) = self.direct_conversion_reject(
+                    convertible_index,
+                    table,
+                    strict_mode,
+                    &eval.prepared_targets,
+                ) {
+                    verdicts.push(TransformVerdict::Filter { index, stem });
+                } else {
+                    verdicts.push(TransformVerdict::Unselected { index });
+                }
             } else if let Some(stem) = reject_reason(
                 convertible_index,
                 &rows[index],
@@ -453,6 +466,40 @@ impl LoadTransform {
             details,
             ratio_exceeded: exceeded,
         })
+    }
+
+    /// Conversion failures on directly mapped target columns that `convert.rs`
+    /// would reject. Checked before a row that `where` did not select is
+    /// counted as unselected. A source NULL, a length failure, and a nullable
+    /// conversion failure under `strict_mode = false` are not included.
+    fn direct_conversion_reject(
+        &self,
+        index: usize,
+        table: &TableMeta,
+        strict_mode: bool,
+        prepared: &[PreparedColumn],
+    ) -> Option<String> {
+        for (col_idx, (column, prepared)) in table.columns.iter().zip(prepared).enumerate() {
+            if !matches!(self.target_sources[col_idx], TargetSource::DirectRaw { .. }) {
+                continue;
+            }
+            if let Some(reason) = prepared.structured_reject[index] {
+                return Some(format!("{reason} into column '{}'", column.name));
+            }
+            if prepared.structured[index]
+                && prepared.conversion_failed[index]
+                && !matches!(column.logical_type, LogicalType::Json)
+            {
+                return Some(format!(
+                    "json object or array does not convert into column '{}'",
+                    column.name
+                ));
+            }
+            if prepared.conversion_failed[index] && (strict_mode || !column.nullable) {
+                return Some(format!("conversion failed for column '{}'", column.name));
+            }
+        }
+        None
     }
 
     fn evaluate_convertible(
