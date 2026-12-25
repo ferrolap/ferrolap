@@ -30,6 +30,7 @@ ferrolap-types = { workspace = true }
 futures = { workspace = true }
 object_store = { workspace = true }
 sqlparser = { workspace = true }
+arrow-flight = { workspace = true }
 tokio-util = { workspace = true }
 prost = { workspace = true }
 tonic = { workspace = true }

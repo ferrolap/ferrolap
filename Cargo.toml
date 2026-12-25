@@ -69,6 +69,7 @@ ferrolap-testkit = { path = "crates/ferrolap-testkit" }
 # mysql_async 仅用于协议集成测试和 SLT 协议跑法。
 datafusion = { version = "=55.3.0", default-features = false, features = ["sql", "datetime_expressions", "unicode_expressions"] }
 arrow = { version = "=59.3.3" }
+arrow-flight = { version = "=59.3.3" }
 parquet = { version = "=59.3.3" }
 sqlparser = { version = "=0.62.0", default-features = false, features = ["std", "visitor"] }
 object_store = { version = "=0.13.2", default-features = false }
