@@ -7,12 +7,20 @@
 //! plan and, for `INSERT ... SELECT`, the existing insert sink.
 //!
 //! Decoding seam: [`open_listing`]. Both formats open the canonical path with
-//! `File::open` and read that file only. CSV is decoded with
-//! `ferrolap_load::decode_files_csv`, which reuses the Stream Load CSV
-//! decoder and dialect (`skip_header`, `enclose`, `escape`); every column is
-//! nullable Utf8 text. The delimiter defaults to a tab; `column_separator`
-//! may override it with one byte. The first row is data unless `skip_header`
-//! skips it. The path is not passed to
+//! `File::open` and read that file only. CSV has two decoding paths, chosen
+//! by the statement's arguments:
+//!
+//! - When none of `skip_header`, `enclose`, and `escape` is given, CSV is
+//!   decoded with arrow-csv exactly as before these options existed: the
+//!   default double quote, CRLF handling, inferred column types, empty fields
+//!   as NULL, skipped blank lines, and BOM removal all stay unchanged.
+//! - When any of `skip_header`, `enclose`, or `escape` is given, CSV is
+//!   decoded with `ferrolap_load::decode_files_csv`, which reuses the Stream
+//!   Load CSV decoder and dialect; every column is nullable Utf8 text.
+//!
+//! The delimiter defaults to a tab; `column_separator` may override it with
+//! one byte on both paths. The first row is data unless `skip_header` skips
+//! it. The path is not passed to
 //! `ListingTableUrl`, which treats `*`, `?`, and `[` as a glob and would list
 //! the parent directory. Parquet uses the `parquet` crate's Arrow batch reader
 //! (`ArrayReader` is `Send`). `ferrolap-query` does not enable DataFusion's
@@ -60,8 +68,13 @@ use super::query_error;
 /// Format selected by the `format` argument. CSV and Parquet are this slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilesFormat {
-    /// Tab by default. The dialect follows the Stream Load CSV dialect.
-    Csv(ferrolap_load::FilesCsvDialect),
+    /// Tab by default. `dialect` is `None` when none of `skip_header`,
+    /// `enclose`, and `escape` was given; then the arrow-csv default path is
+    /// used. `Some` selects the Stream Load dialect decoder.
+    Csv {
+        delimiter: u8,
+        dialect: Option<ferrolap_load::FilesCsvDialect>,
+    },
     Parquet,
     /// JSON document or NDJSON. All columns are nullable Utf8.
     Json(ferrolap_load::FilesJsonFormat),
@@ -145,7 +158,7 @@ pub(crate) fn check_files(query: &Query, allowed: &[PathBuf]) -> Result<()> {
 /// The path is opened with `File::open`. CSV is not parsed as a listing URL.
 fn open_listing(file: &ResolvedFile) -> Result<Arc<dyn TableProvider>> {
     match file.format {
-        FilesFormat::Csv(dialect) => open_csv(&file.path, dialect),
+        FilesFormat::Csv { delimiter, dialect } => open_csv(&file.path, delimiter, dialect),
         FilesFormat::Parquet => open_parquet(&file.path),
         FilesFormat::Json(_) => open_json(&file.path, file.format),
     }
@@ -170,30 +183,56 @@ fn decode_csv_file(
         .map_err(|error| csv_error(path, error.message()))
 }
 
-/// CSV schema: the field count of the first physical row, columns named
-/// `column_1`, `column_2`, ..., every column nullable Utf8.
+/// CSV with no header row. `delimiter` defaults to tab when the statement
+/// omits `column_separator`. Used only by the default arrow-csv path.
+fn csv_format(delimiter: u8) -> datafusion::arrow::csv::reader::Format {
+    datafusion::arrow::csv::reader::Format::default()
+        .with_header(false)
+        .with_delimiter(delimiter)
+}
+
+/// CSV schema. Without any dialect option the schema is inferred by
+/// arrow-csv, as before. With a dialect option the columns are named
+/// `column_1`, `column_2`, ... by the field count of the first physical row,
+/// and every column is nullable Utf8.
 fn open_csv(
     path: &Path,
-    dialect: ferrolap_load::FilesCsvDialect,
+    delimiter: u8,
+    dialect: Option<ferrolap_load::FilesCsvDialect>,
 ) -> Result<Arc<dyn TableProvider>> {
-    let table = decode_csv_file(path, dialect)?;
-    if table.columns == 0 {
+    let schema = match dialect {
+        None => {
+            let file =
+                std::fs::File::open(path).map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+            let (schema, _) = csv_format(delimiter)
+                .infer_schema(file, Some(1024))
+                .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+            Arc::new(schema)
+        }
+        Some(dialect) => {
+            let table = decode_csv_file(path, dialect)?;
+            if table.columns == 0 {
+                return Err(Error::invalid_argument(CANNOT_READ));
+            }
+            let fields = (0..table.columns)
+                .map(|index| {
+                    datafusion::arrow::datatypes::Field::new(
+                        format!("column_{}", index + 1),
+                        datafusion::arrow::datatypes::DataType::Utf8,
+                        true,
+                    )
+                })
+                .collect::<Vec<_>>();
+            Arc::new(datafusion::arrow::datatypes::Schema::new(fields))
+        }
+    };
+    if schema.fields().is_empty() {
         return Err(Error::invalid_argument(CANNOT_READ));
     }
-    let fields = (0..table.columns)
-        .map(|index| {
-            datafusion::arrow::datatypes::Field::new(
-                format!("column_{}", index + 1),
-                datafusion::arrow::datatypes::DataType::Utf8,
-                true,
-            )
-        })
-        .collect::<Vec<_>>();
-    let schema: SchemaRef = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
     Ok(Arc::new(LocalFile {
         path: path.to_owned(),
         schema,
-        kind: FilesFormat::Csv(dialect),
+        kind: FilesFormat::Csv { delimiter, dialect },
     }))
 }
 
@@ -293,7 +332,9 @@ impl PartitionStream for LocalPartition {
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
         let batches = match self.kind {
-            FilesFormat::Csv(dialect) => read_csv(&self.path, Arc::clone(&self.schema), dialect),
+            FilesFormat::Csv { delimiter, dialect } => {
+                read_csv(&self.path, Arc::clone(&self.schema), delimiter, dialect)
+            }
             FilesFormat::Parquet => read_parquet(&self.path),
             FilesFormat::Json(_) => read_json(&self.path, Arc::clone(&self.schema), self.kind),
         };
@@ -310,8 +351,12 @@ fn read_failed() -> DataFusionError {
 fn read_csv(
     path: &Path,
     schema: SchemaRef,
-    dialect: ferrolap_load::FilesCsvDialect,
+    delimiter: u8,
+    dialect: Option<ferrolap_load::FilesCsvDialect>,
 ) -> Vec<datafusion::common::Result<RecordBatch>> {
+    let Some(dialect) = dialect else {
+        return read_csv_default(path, schema, delimiter);
+    };
     let table = match decode_csv_file(path, dialect) {
         Ok(table) => table,
         Err(error) => return vec![Err(DataFusionError::External(Box::new(error)))],
@@ -336,6 +381,29 @@ fn read_csv(
         }
     }
     batches
+}
+
+/// Default CSV path (no `skip_header`, `enclose`, or `escape`): the original
+/// arrow-csv reader with its original defaults.
+fn read_csv_default(
+    path: &Path,
+    schema: SchemaRef,
+    delimiter: u8,
+) -> Vec<datafusion::common::Result<RecordBatch>> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return vec![Err(read_failed())];
+    };
+    let Ok(reader) = datafusion::arrow::csv::ReaderBuilder::new(schema)
+        .with_header(false)
+        .with_delimiter(delimiter)
+        .with_batch_size(8192)
+        .build(file)
+    else {
+        return vec![Err(read_failed())];
+    };
+    reader
+        .map(|batch| batch.map_err(|_| read_failed()))
+        .collect()
 }
 
 fn read_parquet(path: &Path) -> Vec<datafusion::common::Result<RecordBatch>> {
@@ -696,12 +764,20 @@ fn parse_format(raw: &RawArgs) -> Result<FilesFormat> {
             if enclose == Some(delimiter) {
                 return Err(Error::invalid_argument(ENCLOSE_EQUALS_SEPARATOR));
             }
-            Ok(FilesFormat::Csv(ferrolap_load::FilesCsvDialect {
-                separator: delimiter,
-                enclose,
-                escape,
-                skip_header,
-            }))
+            // 路径选择：三个新参数一个都没传时走原 arrow-csv 默认路径；
+            // 传了任意一个（包括 skip_header='0'）才走 Stream Load 方言解码。
+            let dialect =
+                if raw.skip_header.is_none() && raw.enclose.is_none() && raw.escape.is_none() {
+                    None
+                } else {
+                    Some(ferrolap_load::FilesCsvDialect {
+                        separator: delimiter,
+                        enclose,
+                        escape,
+                        skip_header,
+                    })
+                };
+            Ok(FilesFormat::Csv { delimiter, dialect })
         }
         other @ ("parquet" | "json" | "ndjson") => {
             if let Some((name, _)) = csv_only.iter().find(|(_, value)| value.is_some()) {
@@ -831,12 +907,10 @@ mod tests {
         assert_eq!(raw.separator, None);
         assert_eq!(
             parse_format(&raw).unwrap(),
-            FilesFormat::Csv(ferrolap_load::FilesCsvDialect {
-                separator: b'\t',
-                enclose: None,
-                escape: None,
-                skip_header: 0,
-            })
+            FilesFormat::Csv {
+                delimiter: b'\t',
+                dialect: None,
+            }
         );
     }
 
@@ -886,12 +960,15 @@ mod tests {
                 ..raw("csv")
             })
             .unwrap(),
-            FilesFormat::Csv(ferrolap_load::FilesCsvDialect {
-                separator: b',',
-                enclose: Some(b'"'),
-                escape: Some(b'\\'),
-                skip_header: 1,
-            })
+            FilesFormat::Csv {
+                delimiter: b',',
+                dialect: Some(ferrolap_load::FilesCsvDialect {
+                    separator: b',',
+                    enclose: Some(b'"'),
+                    escape: Some(b'\\'),
+                    skip_header: 1,
+                }),
+            }
         );
         for bad in ["-1", "abc"] {
             let err = parse_format(&RawArgs {

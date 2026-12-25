@@ -81,13 +81,6 @@ fn ints(batch: &RecordBatch, column: usize) -> Vec<i64> {
     if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
         return values.values().to_vec();
     }
-    // S1-L3：CSV 源列统一为可空 Utf8 文本。
-    if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
-        return values
-            .iter()
-            .map(|value| value.unwrap().parse::<i64>().unwrap())
-            .collect();
-    }
     panic!("column {column} is {:?}", array.data_type());
 }
 
@@ -473,6 +466,6 @@ async fn csv_default_is_tab_and_keeps_the_first_row() {
         ),
     )
     .await;
-    assert_eq!(ints(&batch, 0), vec![8]);
+    assert_eq!(texts(&batch, 0), vec!["8"]);
     assert_eq!(texts(&batch, 1), vec!["comma"]);
 }

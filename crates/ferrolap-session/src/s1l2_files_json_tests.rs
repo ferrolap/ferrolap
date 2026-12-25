@@ -202,13 +202,11 @@ async fn s1l2_insert_json_matches_csv_and_missing_keys_are_null() {
     }
     let q = |t: &str| format!("SELECT id, note, doc FROM {t} ORDER BY id");
     let (_, base) = grid(&session, &q("t_csv")).await;
-    // S1-L3：CSV 与 Stream Load 方言一致，空字段是空串而不是 NULL；
-    // JSON 缺失的键仍是 NULL。
-    assert_eq!(base, vec!["1|alpha|{\"a\":1}", "2||[1,2]"]);
-    let (_, expected) = grid(&session, &q("t_nd")).await;
-    assert_eq!(expected, vec!["1|alpha|{\"a\":1}", "2|NULL|[1,2]"]);
-    let (_, got) = grid(&session, &q("t_js")).await;
-    assert_eq!(got, expected, "t_js");
+    assert_eq!(base, vec!["1|alpha|{\"a\":1}", "2|NULL|[1,2]"]);
+    for t in ["t_nd", "t_js"] {
+        let (_, got) = grid(&session, &q(t)).await;
+        assert_eq!(got, base, "{t}");
+    }
 }
 
 #[tokio::test]
