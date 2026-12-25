@@ -236,6 +236,7 @@ DELETE FROM [库名.]表名 WHERE 主键谓词;
 ### 7.1 UPDATE
 
 - `SET` 必须列出全部非主键列，每个值必须是字面量。
+- `SET` 的值是小数字面量（如 `1.5`）或非字面量表达式时，返回 1235 / 42000，消息为 `UPDATE SET currently supports literals only`。这一检查在列类型检查之前，与列类型无关。这与 `REPLACE INTO` 不同：`REPLACE INTO` 写小数字面量返回 1210 / HY000（见第 6 节）。
 - `SET` 不能修改主键列，否则返回 1235 / 42000，消息形如 `UPDATE SET on primary-key column 'id' is unsupported`。
 - `UPDATE` 只修改当前可见的行，不会插入新行。
 - `UPDATE` 目前只支持单个等值主键，单列主键写成 `WHERE 主键列 IN (...)` 时，`IN` 列表去重并去掉 NULL 后如果多于一个键，返回 1235 / 42000，消息为 `UPDATE by primary key currently supports a single equality key`。去重并去掉 NULL 后只剩一个键时（如 `IN (1, 1)`、`IN (1, NULL)`）按这一个键执行；一个键也不剩时（如 `IN (NULL)`）语句成功，影响 0 行。

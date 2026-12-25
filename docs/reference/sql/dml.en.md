@@ -237,6 +237,7 @@ DELETE FROM [database_name.]table_name WHERE primary_key_predicate;
 ### 7.1 UPDATE
 
 - `SET` must list every non-primary-key column, and every value must be a literal.
+- When a `SET` value is a decimal literal (such as `1.5`) or a non-literal expression, the statement returns 1235 / 42000 with the message `UPDATE SET currently supports literals only`. This check happens before the column type check and does not depend on the column type. This differs from `REPLACE INTO`, which returns 1210 / HY000 for a decimal literal (see section 6).
 - `SET` cannot change a primary-key column; otherwise the statement returns 1235 / 42000 with a message like `UPDATE SET on primary-key column 'id' is unsupported`.
 - `UPDATE` changes only rows that are currently visible; it does not insert new rows.
 - `UPDATE` currently supports a single equality key; when a single-column primary key is written as `WHERE primary_key_column IN (...)` and the `IN` list, after removing duplicates and NULLs, contains more than one key, the statement returns 1235 / 42000 with the message `UPDATE by primary key currently supports a single equality key`. If exactly one key remains after removing duplicates and NULLs (such as `IN (1, 1)` or `IN (1, NULL)`), the statement uses that one key; if no key remains (such as `IN (NULL)`), the statement succeeds and affects 0 rows.
