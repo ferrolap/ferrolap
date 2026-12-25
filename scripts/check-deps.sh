@@ -199,13 +199,51 @@ def check_metadata(meta, label):
 
     load = next(pkg for pkg in by_name["ferrolap-load"] if pkg.get("source") is None)
     kafka = load.get("features", {}).get("kafka", [])
-    if any("rdkafka" in item for item in kafka):
-        errors.append(f"{label}: ferrolap-load feature kafka must not enable rdkafka")
+    if "dep:rdkafka" not in kafka:
+        errors.append(f"{label}: ferrolap-load feature kafka must enable dep:rdkafka")
+    rdkafka_dep = next(
+        (dep for dep in load.get("dependencies", []) if dep.get("name") == "rdkafka"),
+        None,
+    )
+    if rdkafka_dep is None:
+        errors.append(f"{label}: ferrolap-load Cargo.toml is missing optional rdkafka dependency")
+    else:
+        if not rdkafka_dep.get("optional", False):
+            errors.append(f"{label}: ferrolap-load rdkafka dependency must be optional")
+        if rdkafka_dep.get("uses_default_features", True):
+            errors.append(f"{label}: ferrolap-load rdkafka must set default-features = false")
+
+    if label == "default":
+        if any(packages[pkg_id]["name"] == "rdkafka" for pkg_id in nodes):
+            errors.append(f"{label}: rdkafka must not appear in default feature resolve")
+        else:
+            print(f"{label}: rdkafka absent from default resolve")
+    else:
+        rdkafka_users = []
+        rdkafka_in_load = False
+        for node in meta["resolve"]["nodes"]:
+            user = packages[node["id"]]
+            if user.get("source") is not None:
+                continue
+            for dep in node.get("deps", []):
+                dep_pkg = packages[dep["pkg"]]
+                if dep_pkg["name"] != "rdkafka":
+                    continue
+                if user["name"] != "ferrolap-load":
+                    rdkafka_users.append(user["name"])
+                elif "normal" in kinds_of(dep):
+                    rdkafka_in_load = True
+        if rdkafka_users:
+            errors.append(
+                f"{label}: rdkafka is only allowed in ferrolap-load, found via {', '.join(sorted(set(rdkafka_users)))}"
+            )
+        if not rdkafka_in_load:
+            errors.append(f"{label}: ferrolap-load must enable rdkafka under --all-features")
+        else:
+            print(f"{label}: rdkafka allowed only in ferrolap-load")
 
     banned = {
-        "rdkafka",
         "roaring",
-        "aes-gcm",
         "iceberg",
         "iceberg-datafusion",
         "opendal",
@@ -219,6 +257,30 @@ def check_metadata(meta, label):
     present = sorted(banned & {packages[pkg_id]["name"] for pkg_id in nodes})
     if present:
         errors.append(f"{label}: reserved or banned crates are in the resolve: {', '.join(present)}")
+
+    # aes-gcm may appear only as a normal dependency of ferrolap-catalog (S1-L6).
+    aes_users = []
+    aes_normal = False
+    for node in meta["resolve"]["nodes"]:
+        user = packages[node["id"]]
+        if user.get("source") is not None:
+            continue
+        for dep in node.get("deps", []):
+            dep_pkg = packages[dep["pkg"]]
+            if dep_pkg["name"] != "aes-gcm":
+                continue
+            if user["name"] != "ferrolap-catalog":
+                aes_users.append(user["name"])
+            elif "normal" in kinds_of(dep):
+                aes_normal = True
+    if aes_users:
+        errors.append(
+            f"{label}: aes-gcm is only allowed in ferrolap-catalog, found via {', '.join(sorted(set(aes_users)))}"
+        )
+    if not aes_normal:
+        errors.append(f"{label}: ferrolap-catalog must depend on aes-gcm normally")
+    else:
+        print(f"{label}: aes-gcm allowed only in ferrolap-catalog")
 
     # openraft / openraft-rt-tokio may appear only as normal deps of ferrolap-meta-raft
     # (docs/design/phase1-batch1-slices.md:150).

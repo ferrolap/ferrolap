@@ -342,7 +342,7 @@ async fn s1l2_path_rules_and_column_separator() {
     );
     assert_eq!(err.message(), msg::OUTSIDE);
 
-    for scheme in ["s3://bucket/a.json", "http://example/a.ndjson"] {
+    for scheme in ["http://example/a.ndjson", "https://example/a.json"] {
         let err = expect_err(
             session
                 .execute_sql(&format!(

@@ -22,8 +22,9 @@ use arrow::compute::{filter, like};
 use async_trait::async_trait;
 pub use distributed_sql::{DistributedPathStats, DistributedSqlRuntime};
 use ferrolap_catalog::{
-    CatalogStore, CommitExtras, DatabaseMeta, MemMetaStore, MetaCatalogStore, MetaStore,
-    MetaTxnManager, ReadOptions, TableMeta, TxnManager, TxnOwner, table_head_key,
+    CatalogStore, CommitExtras, DatabaseMeta, EnvAndFileMasterKeyProvider, MasterKeyProvider,
+    MemMetaStore, MetaCatalogStore, MetaStore, MetaTxnManager, ReadOptions, SecretStore, TableMeta,
+    TxnManager, TxnOwner, table_head_key,
 };
 use ferrolap_common::{
     AlreadyExistsTarget, Config, DbId, Error, ErrorKind, LoadJob, LoadStatus, OpsMetrics,
@@ -79,6 +80,7 @@ mod distributed_sql;
 mod dml;
 mod insert;
 mod manifest_merge;
+mod routine_load;
 
 #[derive(Clone, Copy)]
 enum Admission {
@@ -116,6 +118,7 @@ pub struct Engine {
     executor: DataFusionExecutor,
     catalog: MetaCatalogStore<dyn MetaStore>,
     metadata: Arc<dyn MetaStore>,
+    master_key_provider: Arc<dyn MasterKeyProvider>,
     format: Arc<dyn TableFormat>,
     committer: Arc<dyn CheckedCommitter>,
     /// `Some` 时查询经 DataFusion 直接读 Parquet 数据文件（列存生产路径）；
@@ -174,6 +177,7 @@ pub struct Engine {
     ops: Arc<OpsMetrics>,
     query_slots: Semaphore,
     load_slots: Arc<Semaphore>,
+    background_load_slots: Arc<Semaphore>,
     max_concurrent_queries: usize,
     queue_timeout: Duration,
     query_timeout: Duration,
@@ -457,6 +461,12 @@ impl Engine {
                 "server.max_concurrent_loads exceeds the semaphore limit",
             ));
         }
+        let background_loads = config.server.max_concurrent_background_loads;
+        if background_loads > Semaphore::MAX_PERMITS {
+            return Err(Error::invalid_argument(
+                "server.max_concurrent_background_loads exceeds the semaphore limit",
+            ));
+        }
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
         let orphan_grace_period = parse_duration(&config.storage.orphan_grace_period)?;
         let gc_clock_skew_margin = parse_duration(&config.storage.gc_clock_skew_margin)?;
@@ -482,6 +492,14 @@ impl Engine {
         let table_gc = Arc::new(TableGcMetrics::new());
         committer.attach_table_head_gauges(Arc::clone(&table_head_gauges));
         let catalog = MetaCatalogStore::new(metadata.clone());
+        let master_key_provider: Arc<dyn MasterKeyProvider> =
+            Arc::new(EnvAndFileMasterKeyProvider::new(
+                config
+                    .security
+                    .master_key_file
+                    .as_deref()
+                    .map(std::path::PathBuf::from),
+            ));
         {
             let gauges = Arc::clone(&table_head_gauges);
             let table_gc = Arc::clone(&table_gc);
@@ -498,6 +516,7 @@ impl Engine {
             table_gc,
             snapshot_pins: Arc::new(SnapshotPinRegistry::new()),
             catalog,
+            master_key_provider: Arc::clone(&master_key_provider),
             executor: DataFusionExecutor::with_memory_percent_and_metadata_cache(
                 memory_limit_percent,
                 metadata_cache,
@@ -509,7 +528,8 @@ impl Engine {
                     .iter()
                     .map(std::path::PathBuf::from)
                     .collect(),
-            ),
+            )
+            .with_master_key_provider(Arc::clone(&master_key_provider)),
             format,
             committer,
             parquet_scan,
@@ -574,6 +594,7 @@ impl Engine {
             ops,
             query_slots: Semaphore::new(concurrency),
             load_slots: Arc::new(Semaphore::new(loads)),
+            background_load_slots: Arc::new(Semaphore::new(background_loads)),
             max_concurrent_queries: concurrency,
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
@@ -659,6 +680,24 @@ impl Engine {
                 "server.max_concurrent_loads is full",
             )
         })
+    }
+
+    /// 占用一个后台导入（Routine Load）名额，与同步 `max_concurrent_loads` 隔离。
+    pub fn try_acquire_background_load_slot(&self) -> Result<OwnedSemaphorePermit> {
+        self.background_load_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                Error::new(
+                    ErrorKind::ResourceExhausted,
+                    "server.max_concurrent_background_loads is full",
+                )
+            })
+    }
+
+    /// 返回后台导入并发信号量供 Routine Load 调度器共享。
+    pub fn background_load_slots(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.background_load_slots)
     }
 
     /// 非阻塞地拒绝新的后台任务和清理提交，不 join 工作线程。
@@ -1289,6 +1328,19 @@ impl Engine {
         TableMeta::duplicate_column(id, db_id, name, Vec::new())
     }
 
+    /// 返回绑定到本引擎元数据存储与主密钥提供方的 [`SecretStore`]。
+    pub fn secret_store(&self) -> SecretStore<'_> {
+        SecretStore::new(self.metadata.as_ref(), self.master_key_provider.as_ref())
+    }
+
+    /// 替换引擎及查询执行器的主密钥提供方（供单测注入固定密钥，避免修改环境变量）。
+    #[cfg(test)]
+    pub(crate) fn with_master_key_provider(mut self, provider: Arc<dyn MasterKeyProvider>) -> Self {
+        self.master_key_provider = Arc::clone(&provider);
+        self.executor.set_master_key_provider(provider);
+        self
+    }
+
     /// Open a trusted process-local session. Dropping it removes it from the process list.
     pub fn open_embedded_session(&self) -> EmbeddedSession<'_> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -1717,24 +1769,25 @@ impl EmbeddedSession<'_> {
                             })
                             .await;
                     }
-                    let admission = if insert.source.as_ref().is_some_and(|query| {
-                        let mut body = query.body.as_ref();
-                        while let SetExpr::Query(query) = body {
-                            body = query.body.as_ref();
-                        }
-                        matches!(body, SetExpr::Values(_))
-                    }) {
-                        Admission::Values
-                    } else {
-                        Admission::InsertSelect
-                    };
+                    let admission = insert_admission(&insert);
                     return self
                         .engine
-                        .run_admitted(self, admission, |ctx| Box::pin(self.insert(insert, ctx)))
+                        .run_admitted(self, admission, |ctx| {
+                            Box::pin(self.insert(insert, None, ctx))
+                        })
                         .await;
                 }
                 _ => ParsedStatement::Sql(ast),
             },
+            ParsedStatement::InsertWithLabel { insert, label } => {
+                let admission = insert_admission(&insert);
+                return self
+                    .engine
+                    .run_admitted(self, admission, |ctx| {
+                        Box::pin(self.insert(*insert, Some(label), ctx))
+                    })
+                    .await;
+            }
             ddl => ddl,
         };
         // Box 避免把 dispatch 的大 future 再嵌入收集器的 future，导致测试线程栈溢出。
@@ -1768,6 +1821,21 @@ impl EmbeddedSession<'_> {
         match statement {
             ParsedStatement::Ddl(ferrolap_catalog::Ddl::AdminCompactTable { name }) => {
                 self.admin_compact(name).await
+            }
+            ParsedStatement::Ddl(ferrolap_catalog::Ddl::CreateSecret {
+                name,
+                if_not_exists,
+                payload,
+            }) => {
+                engine
+                    .secret_store()
+                    .create_secret(&name, &payload, if_not_exists)
+                    .await?;
+                Ok(command_complete())
+            }
+            ParsedStatement::Ddl(ferrolap_catalog::Ddl::DropSecret { name, if_exists }) => {
+                engine.secret_store().drop_secret(&name, if_exists).await?;
+                Ok(command_complete())
             }
             ParsedStatement::Ddl(ddl) => {
                 if let ferrolap_catalog::Ddl::CreateDatabase {
@@ -1839,6 +1907,32 @@ impl EmbeddedSession<'_> {
                 rows.sort_by(|a, b| a.name.cmp(&b.name));
                 let names_list = rows.into_iter().map(|meta| meta.name).collect();
                 names("Catalog", names_list)
+            }
+            ParsedStatement::ShowLoad(show) => {
+                show::show_load(engine, current.as_deref(), show).await
+            }
+            ParsedStatement::InsertWithLabel { .. } => {
+                unreachable!("INSERT WITH LABEL is dispatched before run_query")
+            }
+            ParsedStatement::ShowSecrets => {
+                let secrets = engine.secret_store().list_secrets().await?;
+                let names_col: Vec<String> = secrets.iter().map(|s| s.name.clone()).collect();
+                let kinds_col: Vec<String> = secrets.iter().map(|s| s.kind.to_string()).collect();
+                let created_col: Vec<i64> =
+                    secrets.iter().map(|s| s.created_at_ms as i64).collect();
+                let key_ids_col: Vec<String> = secrets.iter().map(|s| s.key_id.clone()).collect();
+                rows(RecordBatch::try_from_iter([
+                    ("name", Arc::new(StringArray::from(names_col)) as _),
+                    ("kind", Arc::new(StringArray::from(kinds_col)) as _),
+                    (
+                        "created_at",
+                        Arc::new(arrow::array::Int64Array::from(created_col)) as _,
+                    ),
+                    ("key_id", Arc::new(StringArray::from(key_ids_col)) as _),
+                ]))
+            }
+            ParsedStatement::RoutineLoad(stmt) => {
+                routine_load::execute_routine_load(engine, current.as_deref(), stmt).await
             }
             ParsedStatement::ShowComputeNodes => show::show_compute_nodes(engine).await,
             ParsedStatement::Sql(ast) => match *ast {
@@ -2126,6 +2220,10 @@ impl EmbeddedSession<'_> {
             ParsedStatement::Ddl(_)
             | ParsedStatement::ShowTableStatus(_)
             | ParsedStatement::ShowExternalCatalogs
+            | ParsedStatement::ShowLoad(_)
+            | ParsedStatement::InsertWithLabel { .. }
+            | ParsedStatement::ShowSecrets
+            | ParsedStatement::RoutineLoad(_)
             | ParsedStatement::ShowComputeNodes => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
@@ -2285,6 +2383,20 @@ impl EmbeddedSession<'_> {
                 Arc::new(arrow::array::StringArray::from(vec![message.as_str()])) as _,
             ),
         ]))
+    }
+}
+
+fn insert_admission(insert: &sqlparser::ast::Insert) -> Admission {
+    if insert.source.as_ref().is_some_and(|query| {
+        let mut body = query.body.as_ref();
+        while let SetExpr::Query(query) = body {
+            body = query.body.as_ref();
+        }
+        matches!(body, SetExpr::Values(_))
+    }) {
+        Admission::Values
+    } else {
+        Admission::InsertSelect
     }
 }
 
@@ -2831,6 +2943,8 @@ mod s1e_distributed_tests;
 mod s1l2_files_json_tests;
 #[cfg(test)]
 mod s1l3_files_csv_tests;
+#[cfg(test)]
+mod s1l6_files_s3_tests;
 #[cfg(test)]
 mod s4_gc_phase_tests;
 #[cfg(test)]

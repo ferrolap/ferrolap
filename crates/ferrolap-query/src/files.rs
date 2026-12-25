@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
@@ -48,13 +49,16 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::prelude::SessionContext;
+use ferrolap_catalog::{MasterKeyProvider, MetaStore, SecretStore};
 use ferrolap_common::files_messages::{
     ARGUMENTS_MUST_BE_NAME_EQ_STRING, CANNOT_READ, EMPTY_WHITELIST, GLOB, NOT_A_FILE, NOT_FOUND,
     ORDINALITY, OUTSIDE, PATH_EMPTY, PATH_NUL, REQUIRES_PATH_AND_FORMAT, SETTINGS, URL_SCHEME,
     duplicate_argument, has_glob, has_url_scheme, unsupported_argument, unsupported_format,
 };
-use ferrolap_common::{Error, Result};
-use futures::stream;
+use ferrolap_common::{Error, ErrorKind, Result};
+use ferrolap_storage_api::s3::{Credentials, S3Settings, S3Store};
+use futures::{TryStreamExt, stream};
+use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArgOperator, Ident, ObjectName,
@@ -80,9 +84,32 @@ enum FilesFormat {
     Json(ferrolap_load::FilesJsonFormat),
 }
 
-struct ResolvedFile {
-    path: PathBuf,
+/// 单次 `FILES()` 通配最多读取的 S3 对象数（S1-L6）。
+const S3_MAX_OBJECTS: usize = 1000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum S3KeyPattern {
+    Exact(String),
+    Wildcard {
+        dir_prefix: String,
+        name_prefix: String,
+        name_suffix: String,
+    },
+}
+
+struct S3FilesSpec {
+    bucket: String,
+    pattern: S3KeyPattern,
     format: FilesFormat,
+    credential: Option<String>,
+    endpoint: Option<String>,
+    region: Option<String>,
+    allow_http: Option<bool>,
+}
+
+enum ResolvedFile {
+    Local { path: PathBuf, format: FilesFormat },
+    S3(S3FilesSpec),
 }
 
 struct Job {
@@ -90,17 +117,25 @@ struct Job {
     file: ResolvedFile,
 }
 
+/// `FILES()` 绑定上下文：携带本地白名单与 S3 Secret/凭据解析依赖。
+pub(super) struct FilesBindContext<'a> {
+    pub allowed: &'a [PathBuf],
+    pub metadata: &'a dyn MetaStore,
+    pub master_key_provider: &'a dyn MasterKeyProvider,
+    pub default_s3_credentials: Option<&'a Credentials>,
+}
+
 /// Resolve every `FILES()` in `query` and register a table for it.
-pub(super) fn bind_files(
+pub(super) async fn bind_files(
     query: &mut Query,
     session: &SessionContext,
     database: Option<&str>,
-    allowed: &[PathBuf],
+    bind_ctx: &FilesBindContext<'_>,
     schemas: &mut Schemas,
 ) -> Result<()> {
     let database = database.unwrap_or("");
     let mut found = Found {
-        allowed,
+        allowed: bind_ctx.allowed,
         database,
         schemas,
         next: 0,
@@ -108,7 +143,18 @@ pub(super) fn bind_files(
     };
     flow(query.visit(&mut found))?;
     for job in found.jobs {
-        let provider = open_listing(&job.file)?;
+        let provider = match &job.file {
+            ResolvedFile::Local { path, format } => open_listing(path, *format)?,
+            ResolvedFile::S3(spec) => {
+                open_s3_listing(
+                    spec,
+                    bind_ctx.metadata,
+                    bind_ctx.master_key_provider,
+                    bind_ctx.default_s3_credentials,
+                )
+                .await?
+            }
+        };
         let schema = provider.schema();
         register_provider(session, database, job.name.clone(), provider)?;
         schemas.insert((database.to_owned(), job.name), schema);
@@ -156,11 +202,11 @@ pub(crate) fn check_files(query: &Query, allowed: &[PathBuf]) -> Result<()> {
 /// Open one canonical local file as a table provider.
 ///
 /// The path is opened with `File::open`. CSV is not parsed as a listing URL.
-fn open_listing(file: &ResolvedFile) -> Result<Arc<dyn TableProvider>> {
-    match file.format {
-        FilesFormat::Csv { delimiter, dialect } => open_csv(&file.path, delimiter, dialect),
-        FilesFormat::Parquet => open_parquet(&file.path),
-        FilesFormat::Json(_) => open_json(&file.path, file.format),
+fn open_listing(path: &Path, format: FilesFormat) -> Result<Arc<dyn TableProvider>> {
+    match format {
+        FilesFormat::Csv { delimiter, dialect } => open_csv(path, delimiter, dialect),
+        FilesFormat::Parquet => open_parquet(path),
+        FilesFormat::Json(_) => open_json(path, format),
     }
 }
 
@@ -608,8 +654,30 @@ fn fresh_name(next: &mut u32, database: &str, schemas: &Schemas) -> String {
 fn prepare(args: &TableFunctionArgs, allowed: &[PathBuf]) -> Result<ResolvedFile> {
     let raw = path_and_format(args)?;
     let format = parse_format(&raw)?;
+    if raw.path.starts_with("s3://") {
+        let (bucket, pattern) = parse_s3_location(&raw.path)?;
+        return Ok(ResolvedFile::S3(S3FilesSpec {
+            bucket,
+            pattern,
+            format,
+            credential: raw.credential,
+            endpoint: raw.endpoint,
+            region: raw.region,
+            allow_http: raw.allow_http,
+        }));
+    }
+    for (present, name) in [
+        (raw.credential.is_some(), "credential"),
+        (raw.endpoint.is_some(), "endpoint"),
+        (raw.region.is_some(), "region"),
+        (raw.allow_http.is_some(), "allow_http"),
+    ] {
+        if present {
+            return Err(Error::unsupported(unsupported_argument(name)));
+        }
+    }
     let path = resolve_local_file(&raw.path, allowed)?;
-    Ok(ResolvedFile { path, format })
+    Ok(ResolvedFile::Local { path, format })
 }
 
 /// Raw named arguments of one `FILES()` call.
@@ -620,6 +688,10 @@ struct RawArgs {
     skip_header: Option<String>,
     enclose: Option<String>,
     escape: Option<String>,
+    credential: Option<String>,
+    endpoint: Option<String>,
+    region: Option<String>,
+    allow_http: Option<bool>,
 }
 
 fn path_and_format(args: &TableFunctionArgs) -> Result<RawArgs> {
@@ -632,6 +704,10 @@ fn path_and_format(args: &TableFunctionArgs) -> Result<RawArgs> {
     let mut skip_header = None;
     let mut enclose = None;
     let mut escape = None;
+    let mut credential = None;
+    let mut endpoint = None;
+    let mut region = None;
+    let mut allow_http = None;
     for arg in &args.args {
         let (key, value) = named_argument(arg)?;
         let shown = key.trim();
@@ -642,11 +718,27 @@ fn path_and_format(args: &TableFunctionArgs) -> Result<RawArgs> {
             "skip_header" => assign(&mut skip_header, "skip_header", value)?,
             "enclose" => assign(&mut enclose, "enclose", value)?,
             "escape" => assign(&mut escape, "escape", value)?,
+            "credential" => assign(&mut credential, "credential", value)?,
+            "endpoint" => assign(&mut endpoint, "endpoint", value)?,
+            "region" => assign(&mut region, "region", value)?,
+            "allow_http" => assign(&mut allow_http, "allow_http", value)?,
             _ => return Err(Error::unsupported(unsupported_argument(shown))),
         }
     }
     let path = path.ok_or_else(|| Error::invalid_argument(REQUIRES_PATH_AND_FORMAT))?;
     let format = format.ok_or_else(|| Error::invalid_argument(REQUIRES_PATH_AND_FORMAT))?;
+    let allow_http = match allow_http {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => {
+                return Err(Error::invalid_argument(
+                    "FILES() allow_http must be 'true' or 'false'",
+                ));
+            }
+        },
+    };
     Ok(RawArgs {
         path,
         format,
@@ -654,7 +746,463 @@ fn path_and_format(args: &TableFunctionArgs) -> Result<RawArgs> {
         skip_header,
         enclose,
         escape,
+        credential,
+        endpoint,
+        region,
+        allow_http,
     })
+}
+
+/// 解析 `s3://<bucket>/<key_or_wildcard>`，拒绝空桶/空键、`..` 路径穿越与非法通配。
+fn parse_s3_location(path: &str) -> Result<(String, S3KeyPattern)> {
+    if path.contains('\0') {
+        return Err(Error::invalid_argument(PATH_NUL));
+    }
+    let rest = path
+        .strip_prefix("s3://")
+        .ok_or_else(|| Error::invalid_argument("FILES() S3 path must start with s3://"))?;
+    let Some((bucket, raw_key)) = rest.split_once('/') else {
+        return Err(Error::invalid_argument(
+            "FILES() S3 path must be s3://<bucket>/<key>",
+        ));
+    };
+    if bucket.is_empty() || bucket.chars().any(char::is_whitespace) {
+        return Err(Error::invalid_argument(
+            "FILES() S3 bucket must not be empty",
+        ));
+    }
+    let key = raw_key.trim_start_matches('/');
+    if key.is_empty() {
+        return Err(Error::invalid_argument("FILES() S3 key must not be empty"));
+    }
+    if key.split('/').any(|seg| seg == "..") {
+        return Err(Error::invalid_argument(
+            "FILES() S3 key must not contain '..' segments",
+        ));
+    }
+    if key.contains('?') || key.contains('[') {
+        return Err(Error::invalid_argument(
+            "FILES() S3 path only supports single-level '*' wildcard",
+        ));
+    }
+    let star_count = key.bytes().filter(|&b| b == b'*').count();
+    if star_count == 0 {
+        return Ok((bucket.to_owned(), S3KeyPattern::Exact(key.to_owned())));
+    }
+    if star_count > 1 {
+        return Err(Error::invalid_argument(
+            "FILES() S3 path supports at most one '*' wildcard",
+        ));
+    }
+    let (dir_prefix, leaf) = match key.rsplit_once('/') {
+        Some((dir, leaf)) => (format!("{dir}/"), leaf),
+        None => (String::new(), key),
+    };
+    if dir_prefix.contains('*') {
+        return Err(Error::invalid_argument(
+            "FILES() S3 wildcard '*' is only allowed in the final path segment",
+        ));
+    }
+    let (name_prefix, name_suffix) = leaf
+        .split_once('*')
+        .ok_or_else(|| Error::invalid_argument("invalid S3 wildcard pattern"))?;
+    Ok((
+        bucket.to_owned(),
+        S3KeyPattern::Wildcard {
+            dir_prefix,
+            name_prefix: name_prefix.to_owned(),
+            name_suffix: name_suffix.to_owned(),
+        },
+    ))
+}
+
+/// 通过既有 `S3Store` 读取单对象或单层前缀通配对象，并复用 CSV/Parquet/JSON 解码器。
+async fn open_s3_listing(
+    spec: &S3FilesSpec,
+    metadata: &dyn MetaStore,
+    master_key_provider: &dyn MasterKeyProvider,
+    default_s3_credentials: Option<&Credentials>,
+) -> Result<Arc<dyn TableProvider>> {
+    let (credentials, endpoint, region, allow_http) = if let Some(secret_name) = &spec.credential {
+        let s3 = SecretStore::new(metadata, master_key_provider)
+            .get_s3_secret(secret_name)
+            .await?;
+        let credentials = Credentials::new(s3.access_key, s3.secret_key);
+        let endpoint = spec.endpoint.clone().or(s3.endpoint).ok_or_else(|| {
+            Error::invalid_argument("FILES() S3 requires 'endpoint' in arguments or secret")
+        })?;
+        let region = spec
+            .region
+            .clone()
+            .or(s3.region)
+            .unwrap_or_else(|| "us-east-1".to_owned());
+        let allow_http = spec.allow_http.or(s3.allow_http).unwrap_or(false);
+        (credentials, endpoint, region, allow_http)
+    } else {
+        let credentials = default_s3_credentials.cloned().or_else(Credentials::from_env).ok_or_else(|| {
+            Error::new(
+                ErrorKind::AccessDenied,
+                "FILES() S3 requires 'credential' secret or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY",
+            )
+        })?;
+        let endpoint = spec
+            .endpoint
+            .clone()
+            .or_else(|| {
+                std::env::var("AWS_ENDPOINT_URL")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            })
+            .ok_or_else(|| {
+                Error::invalid_argument(
+                    "FILES() S3 requires 'endpoint' argument or AWS_ENDPOINT_URL",
+                )
+            })?;
+        let region = spec
+            .region
+            .clone()
+            .or_else(|| std::env::var("AWS_REGION").ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| "us-east-1".to_owned());
+        let allow_http = spec.allow_http.unwrap_or(false);
+        (credentials, endpoint, region, allow_http)
+    };
+
+    let settings = S3Settings {
+        endpoint,
+        bucket: spec.bucket.clone(),
+        prefix: String::new(),
+        region,
+        allow_http,
+    };
+    let store = S3Store::new(&settings, credentials)?;
+
+    let keys = match &spec.pattern {
+        S3KeyPattern::Exact(key) => vec![key.clone()],
+        S3KeyPattern::Wildcard {
+            dir_prefix,
+            name_prefix,
+            name_suffix,
+        } => {
+            let list_prefix = if dir_prefix.is_empty() {
+                None
+            } else {
+                Some(object_store::path::Path::from(
+                    dir_prefix.trim_end_matches('/'),
+                ))
+            };
+            let mut stream = store.list(list_prefix.as_ref());
+            let mut matched = Vec::new();
+            while let Some(meta) = stream.try_next().await.map_err(map_s3_error)? {
+                let full_key = meta.location.as_ref();
+                let Some(rest) = full_key.strip_prefix(dir_prefix.as_str()) else {
+                    continue;
+                };
+                if rest.contains('/') {
+                    continue;
+                }
+                if rest.starts_with(name_prefix.as_str())
+                    && rest.ends_with(name_suffix.as_str())
+                    && rest.len() >= name_prefix.len() + name_suffix.len()
+                {
+                    matched.push(full_key.to_owned());
+                    if matched.len() > S3_MAX_OBJECTS {
+                        return Err(Error::new(
+                            ErrorKind::ResourceExhausted,
+                            "FILES() S3 wildcard matched more than 1000 objects",
+                        ));
+                    }
+                }
+            }
+            matched.sort();
+            if matched.is_empty() {
+                return Err(Error::invalid_argument(NOT_FOUND));
+            }
+            matched
+        }
+    };
+
+    let mut payloads = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let loc = object_store::path::Path::from(key.as_str());
+        let get = store.get(&loc).await.map_err(map_s3_error)?;
+        let bytes = get.bytes().await.map_err(map_s3_error)?;
+        payloads.push(bytes);
+    }
+
+    let (schema, batches) = decode_s3_objects(&payloads, spec.format)?;
+    Ok(Arc::new(S3MemoryTable { schema, batches }))
+}
+
+fn map_s3_error(err: object_store::Error) -> Error {
+    match err {
+        object_store::Error::NotFound { .. } => Error::invalid_argument(NOT_FOUND),
+        object_store::Error::PermissionDenied { .. }
+        | object_store::Error::Unauthenticated { .. } => {
+            Error::new(ErrorKind::AccessDenied, "FILES() S3 access denied")
+        }
+        _ => Error::invalid_argument(CANNOT_READ),
+    }
+}
+
+fn decode_s3_objects(
+    objects: &[Bytes],
+    format: FilesFormat,
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    match format {
+        FilesFormat::Csv { delimiter, dialect } => {
+            if let Some(dialect) = dialect {
+                let mut tables = Vec::with_capacity(objects.len());
+                for obj in objects {
+                    let table =
+                        ferrolap_load::decode_files_csv(obj, &dialect).map_err(|error| {
+                            Error::invalid_argument(format!(
+                                "FILES() cannot read S3 CSV: {}",
+                                error.message()
+                            ))
+                        })?;
+                    tables.push(table);
+                }
+                let Some(first) = tables.first() else {
+                    return Err(Error::invalid_argument(CANNOT_READ));
+                };
+                let columns = first.columns;
+                if columns == 0 {
+                    return Err(Error::invalid_argument(CANNOT_READ));
+                }
+                if tables.iter().any(|table| table.columns != columns) {
+                    return Err(Error::invalid_argument(
+                        "FILES() S3 CSV objects have incompatible schemas",
+                    ));
+                }
+                let fields = (0..columns)
+                    .map(|index| {
+                        datafusion::arrow::datatypes::Field::new(
+                            format!("column_{}", index + 1),
+                            datafusion::arrow::datatypes::DataType::Utf8,
+                            true,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let schema: SchemaRef = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+                let mut batches = Vec::new();
+                for table in &tables {
+                    for chunk in table.rows.chunks(8192) {
+                        let arrays = (0..columns)
+                            .map(|column| {
+                                let values = chunk
+                                    .iter()
+                                    .map(|row| row.get(column).and_then(|value| value.as_deref()));
+                                Arc::new(datafusion::arrow::array::StringArray::from_iter(values))
+                                    as datafusion::arrow::array::ArrayRef
+                            })
+                            .collect::<Vec<_>>();
+                        let options = datafusion::arrow::array::RecordBatchOptions::new()
+                            .with_row_count(Some(chunk.len()));
+                        let batch = RecordBatch::try_new_with_options(
+                            Arc::clone(&schema),
+                            arrays,
+                            &options,
+                        )
+                        .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+                        batches.push(batch);
+                    }
+                }
+                return Ok((schema, batches));
+            }
+            let (schema, _) = csv_format(delimiter)
+                .infer_schema(std::io::Cursor::new(&objects[0]), None)
+                .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+            let schema = Arc::new(schema);
+            let mut batches = Vec::new();
+            for obj in objects {
+                let reader = datafusion::arrow::csv::ReaderBuilder::new(Arc::clone(&schema))
+                    .with_header(false)
+                    .with_delimiter(delimiter)
+                    .with_batch_size(8192)
+                    .build(std::io::Cursor::new(obj))
+                    .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+                for batch in reader {
+                    batches.push(batch.map_err(|_| Error::invalid_argument(CANNOT_READ))?);
+                }
+            }
+            Ok((schema, batches))
+        }
+        FilesFormat::Parquet => {
+            let first = ParquetRecordBatchReaderBuilder::try_new(objects[0].clone())
+                .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+            let schema = Arc::clone(first.schema());
+            let mut batches = Vec::new();
+            for obj in objects {
+                let builder = ParquetRecordBatchReaderBuilder::try_new(obj.clone())
+                    .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+                if builder.schema() != &schema {
+                    return Err(Error::invalid_argument(
+                        "FILES() S3 parquet objects have incompatible schemas",
+                    ));
+                }
+                let reader = builder
+                    .with_batch_size(8192)
+                    .build()
+                    .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+                for batch in reader {
+                    batches.push(batch.map_err(|_| Error::invalid_argument(CANNOT_READ))?);
+                }
+            }
+            Ok((schema, batches))
+        }
+        FilesFormat::Json(kind) => {
+            let mut decoded_tables = Vec::with_capacity(objects.len());
+            let mut merged_cols: Vec<String> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for obj in objects {
+                let table = ferrolap_load::decode_files_json(obj, kind).map_err(|err| {
+                    Error::invalid_argument(format!(
+                        "FILES() cannot read S3 JSON: {}",
+                        err.message()
+                    ))
+                })?;
+                for col in &table.columns {
+                    let key = ferrolap_load::column_name_key(col);
+                    if seen.insert(key) {
+                        merged_cols.push(col.clone());
+                    }
+                }
+                decoded_tables.push(table);
+            }
+            let fields = merged_cols
+                .iter()
+                .map(|name| {
+                    datafusion::arrow::datatypes::Field::new(
+                        name,
+                        datafusion::arrow::datatypes::DataType::Utf8,
+                        true,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let schema: SchemaRef = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+            let mut batches = Vec::new();
+            for table in decoded_tables {
+                let positions = table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, name)| (ferrolap_load::column_name_key(name), idx))
+                    .collect::<std::collections::HashMap<_, _>>();
+                let sources = schema
+                    .fields()
+                    .iter()
+                    .map(|field| {
+                        positions
+                            .get(&ferrolap_load::column_name_key(field.name()))
+                            .copied()
+                    })
+                    .collect::<Vec<_>>();
+                for chunk in table.rows.chunks(8192) {
+                    let arrays = sources
+                        .iter()
+                        .map(|source| {
+                            let values = chunk.iter().map(|row| {
+                                source
+                                    .and_then(|idx| row.get(idx))
+                                    .and_then(|val| val.as_deref())
+                            });
+                            Arc::new(datafusion::arrow::array::StringArray::from_iter(values))
+                                as datafusion::arrow::array::ArrayRef
+                        })
+                        .collect::<Vec<_>>();
+                    let options = datafusion::arrow::array::RecordBatchOptions::new()
+                        .with_row_count(Some(chunk.len()));
+                    let batch =
+                        RecordBatch::try_new_with_options(Arc::clone(&schema), arrays, &options)
+                            .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+                    batches.push(batch);
+                }
+            }
+            Ok((schema, batches))
+        }
+    }
+}
+
+struct S3MemoryTable {
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+}
+
+impl std::fmt::Debug for S3MemoryTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3MemoryTable")
+            .field("batches", &self.batches.len())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl TableProvider for S3MemoryTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&DfExpr],
+    ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![
+            TableProviderFilterPushDown::Unsupported;
+            filters.len()
+        ])
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[DfExpr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let partition: Arc<dyn PartitionStream> = Arc::new(S3Partition {
+            schema: Arc::clone(&self.schema),
+            batches: self.batches.clone(),
+        });
+        let exec = StreamingTableExec::try_new(
+            Arc::clone(&self.schema),
+            vec![partition],
+            projection,
+            vec![],
+            false,
+            limit,
+        )?;
+        Ok(Arc::new(exec))
+    }
+}
+
+struct S3Partition {
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+}
+
+impl std::fmt::Debug for S3Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Partition")
+            .field("batches", &self.batches.len())
+            .finish()
+    }
+}
+
+impl PartitionStream for S3Partition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let schema = Arc::clone(&self.schema);
+        let batches: Vec<datafusion::common::Result<RecordBatch>> =
+            self.batches.iter().cloned().map(Ok).collect();
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)))
+    }
 }
 
 fn assign(slot: &mut Option<String>, name: &str, value: String) -> Result<()> {
@@ -923,6 +1471,10 @@ mod tests {
             skip_header: None,
             enclose: None,
             escape: None,
+            credential: None,
+            endpoint: None,
+            region: None,
+            allow_http: None,
         }
     }
 
@@ -1079,5 +1631,43 @@ mod tests {
                 .message(),
             CONFIG_DIRS
         );
+    }
+
+    #[test]
+    fn s3_path_parsing_handles_exact_wildcard_and_rejects_traversal() {
+        assert_eq!(
+            parse_s3_location("s3://bkt/dir/a.parquet").unwrap(),
+            (
+                "bkt".to_owned(),
+                S3KeyPattern::Exact("dir/a.parquet".to_owned())
+            )
+        );
+        assert_eq!(
+            parse_s3_location("s3://bkt/dir/*.parquet").unwrap(),
+            (
+                "bkt".to_owned(),
+                S3KeyPattern::Wildcard {
+                    dir_prefix: "dir/".to_owned(),
+                    name_prefix: String::new(),
+                    name_suffix: ".parquet".to_owned(),
+                }
+            )
+        );
+        for bad in [
+            "s3://",
+            "s3://bkt",
+            "s3://bkt/",
+            "s3:///key.csv",
+            "s3://bkt/dir/../secret.csv",
+            "s3://bkt/*/a.parquet",
+            "s3://bkt/a*b*c.parquet",
+            "s3://bkt/a?.parquet",
+        ] {
+            assert_eq!(
+                parse_s3_location(bad).unwrap_err().kind(),
+                &ErrorKind::InvalidArgument,
+                "{bad}"
+            );
+        }
     }
 }

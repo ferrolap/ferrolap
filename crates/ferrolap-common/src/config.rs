@@ -32,6 +32,9 @@ pub struct Config {
     /// Authentication configuration.
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Security and Secret encryption configuration.
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 /// Process listener settings.
@@ -46,6 +49,8 @@ pub struct ServerConfig {
     pub queue_timeout: String,
     /// Maximum number of concurrent synchronous loads.
     pub max_concurrent_loads: usize,
+    /// Maximum number of concurrent background loads (Routine Load).
+    pub max_concurrent_background_loads: usize,
 }
 
 /// Query execution limits.
@@ -419,6 +424,16 @@ pub enum StorageBackend {
     S3,
 }
 
+/// 安全与凭据加密配置（`[security]`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// 可选主密钥文件路径（UTF-8，内容为 64 位十六进制或 Base64 编码的 32 字节密钥）。
+    /// 优先级低于环境变量 `FERROLAP_MASTER_KEY`；两者均未配置时服务可正常启动，
+    /// 仅在操作 Secret 时报错提示配置。
+    pub master_key_file: Option<String>,
+}
+
 /// Configured authentication accounts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct AuthConfig {
@@ -548,6 +563,7 @@ impl Default for ServerConfig {
             max_concurrent_queries: 64,
             queue_timeout: "30s".to_owned(),
             max_concurrent_loads: 16,
+            max_concurrent_background_loads: 4,
         }
     }
 }
@@ -764,7 +780,10 @@ impl Config {
                 "storage.cache.snapshot_cache_entries must be positive",
             ));
         }
-        if self.server.max_concurrent_queries == 0 || self.server.max_concurrent_loads == 0 {
+        if self.server.max_concurrent_queries == 0
+            || self.server.max_concurrent_loads == 0
+            || self.server.max_concurrent_background_loads == 0
+        {
             return Err(Error::invalid_argument(
                 "server concurrency limits must be positive",
             ));
@@ -1320,6 +1339,7 @@ mod tests {
             cfg.validate().unwrap();
             assert_eq!(cfg.server.max_concurrent_queries, 64);
             assert_eq!(cfg.server.max_concurrent_loads, 16);
+            assert_eq!(cfg.server.max_concurrent_background_loads, 4);
             assert_eq!(cfg.server.queue_timeout, "30s");
             assert_eq!(cfg.query.query_timeout, "300s");
             assert_eq!(cfg.query.memory_limit, "70%");
@@ -1332,6 +1352,7 @@ mod tests {
         for toml in [
             "[server]\nmax_concurrent_queries = 0",
             "[server]\nmax_concurrent_loads = 0",
+            "[server]\nmax_concurrent_background_loads = 0",
             "[server]\nqueue_timeout = '0s'",
             "[server]\nqueue_timeout = '30ms'",
             "[query]\nquery_timeout = 'soon'",

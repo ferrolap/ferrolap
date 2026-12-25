@@ -309,9 +309,15 @@ async fn s1l3_csv_options_reject_bad_values_and_other_formats() {
     assert_eq!(err.kind(), &ErrorKind::InvalidArgument);
     assert_eq!(err.message(), msg::duplicate_argument("skip_header"));
 
-    // 白名单、URL scheme 与通配符仍按既有错误拒绝。
+    // 通配符仍按既有错误拒绝。s3:// 在 S1-L6 已支持；未给 credential
+    // 且没有 AWS 环境凭据时返回 AccessDenied，而不是 URL scheme 错误。
+    // skip_header 在进入 S3 读取前已被接受，因此这里不会报参数不支持。
     for (path, kind, message) in [
-        ("s3://bucket/a.csv", ErrorKind::Unsupported, msg::URL_SCHEME),
+        (
+            "s3://bucket/a.csv",
+            ErrorKind::AccessDenied,
+            "FILES() S3 requires 'credential' secret or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY",
+        ),
         ("/tmp/*.csv", ErrorKind::Unsupported, msg::GLOB),
     ] {
         let err = expect_err(

@@ -10,7 +10,7 @@ CREATE TABLE T (id INT, note VARCHAR(20))
 statement error ^unsupported: FILES\(\) is disabled because storage.files_allowed_dirs is empty$
 INSERT INTO T SELECT * FROM FILES('path'='/tmp/ferrolap-files.csv', 'format'='csv')
 
-statement error ^unsupported: FILES\(\) does not support URL schemes$
+statement error ^access denied: FILES\(\) S3 requires 'credential' secret or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY$
 INSERT INTO T SELECT * FROM FILES('path'='s3://bucket/a.csv', 'format'='csv')
 
 statement error ^unsupported: FILES\(\) does not support URL schemes$
