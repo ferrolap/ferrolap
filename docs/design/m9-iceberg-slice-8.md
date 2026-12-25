@@ -1,6 +1,6 @@
 # M9 Iceberg 第八切片设计：外部目录 HTTPS/TLS 与 REST `credential` OAuth2
 
-- **基线提交**：`origin/main` `93502bd`（含 #235 M9-6A、#240 M9-7A）
+- **基线提交**：`origin/main` `38ef5ed`（含 #235 M9-6A、#240 M9-7A、#241 S1-P1、#242 S1-L4）
 - **关联总览**：`docs/design/phase1-batch8-slices.md`
 - **依赖审批状态**：`hyper-rustls = "=0.27.11"`、`rustls = "=0.23.49"`、`webpki-roots = "=1.0.12"` — **已批准（Wei 批准，项目经理于 2026-12-25 转达）**
 - **硬约束**：不修改 `deny.toml` 与 `.github/`；不引入 Iceberg v1、嵌套类型与外部表写入；保持零成本本机构建与零外部网络依赖的自动化测试。
@@ -9,7 +9,7 @@
 
 ## 1. 背景与目标
 
-截至 `93502bd`，M9 外部目录已完成文件系统目录、S3 沙箱、REST 目录、时间旅行、schema 演化与只读元数据表（`$snapshots` / `$refs` / `$history` / `$manifests` / `$files`），但仍有两项生产接入缺口：
+截至 `38ef5ed`，M9 外部目录已完成文件系统目录、S3 沙箱、REST 目录、时间旅行、schema 演化与只读元数据表（`$snapshots` / `$refs` / `$history` / `$manifests` / `$files`），但仍有两项生产接入缺口：
 
 1. **HTTPS/TLS 通道缺失**：`ferrolap-catalog/src/external.rs`（`validate_iceberg_rest_uri` 与 `validate_storage_endpoint`）、`ferrolap-storage-api/src/s3/mod.rs`（`S3Store`）与 `ferrolap-query/src/iceberg/rest.rs`（`IcebergRestClient`）均仅接受明文 `http://`，遇到 `https://` 返回 `ErrorKind::Unsupported`。
 2. **REST `credential` OAuth2 未实现**：按 M9-4B 裁定，`CREATE EXTERNAL CATALOG` 仅配置 `credential` 时目录注册成功，但在构建 `IcebergRestClient` 时返回 `ErrorKind::Unsupported`，无法向 REST 目录换取 bearer token。
@@ -27,6 +27,7 @@
   - `crates/ferrolap-catalog/src/external.rs`（放开 `https://` URI/endpoint 校验，补充 `oauth2-server-uri` 与 `scope` 校验，保持 `token`/`credential` 互斥）
   - `crates/ferrolap-query/Cargo.toml`、`crates/ferrolap-query/src/iceberg/rest.rs`、`crates/ferrolap-query/src/iceberg/mod.rs`、`crates/ferrolap-query/src/iceberg/s3_sandbox.rs`
   - 测试：`crates/ferrolap-storage-api/src/s3/tests.rs`、`crates/ferrolap-query/src/iceberg/m9_8a_tls_oauth_tests.rs`（新文件）
+  - 测试依赖：`ferrolap-query` 与 `ferrolap-storage-api` 的 `[dev-dependencies]` 声明 `tokio-rustls = { workspace = true }`，根 `Cargo.toml` 增加 `tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }`；预生成测试证书与私钥以 PEM 文件内嵌在测试目录（如 `crates/ferrolap-query/src/iceberg/testdata/`）
 - **不触碰项（非目标）**：
   - 不修改 `deny.toml` 与 `.github/`。
   - 不实现客户端双向 mTLS 证书、PKCS#11 或自定义 OS 证书库加载（后续里程碑评估）。
@@ -99,7 +100,7 @@
 
 ### 2.5 测试验收标准（M9-8A）
 
-1. **进程内 HTTPS REST 目录端到端**：使用 `tokio-rustls`（已随 `hyper-rustls` 进入 `Cargo.lock`）与静态自签测试证书在 `127.0.0.1:0` 启动进程内 HTTPS REST 服务，配置受信任测试 CA 后，通过 `CREATE EXTERNAL CATALOG`（`uri = 'https://127.0.0.1:<port>/v1'`）完成 `SHOW TABLES`、`DESC`、`SELECT` 与 `$snapshots` 查询。
+1. **进程内 HTTPS REST 目录端到端**：使用 `tokio-rustls` 与**预先生成并内嵌**的测试证书、私钥在 `127.0.0.1:0` 启动进程内 HTTPS REST 服务，配置受信任测试 CA 后，通过 `CREATE EXTERNAL CATALOG`（`uri = 'https://127.0.0.1:<port>/v1'`）完成 `SHOW TABLES`、`DESC`、`SELECT` 与 `$snapshots` 查询。
 2. **证书校验严格性**：连接上述进程内 HTTPS 服务但不注入测试 CA（或证书域名不匹配）时，连接失败并报错，确认未跳过证书校验。
 3. **进程内 HTTPS S3 外部表端到端**：在 `127.0.0.1:0` 启动进程内 HTTPS Fake S3，外部表数据文件与 manifest 均经 `https://` 读取，`SELECT` 行数与内容正确；`https://` 端点在 `allow_http = false` 时正常放行，明文 `http://` 非 loopback 端点在 `allow_http = false` 时仍被拒绝。
 4. **OAuth2 `client_credentials` 全流程**：
@@ -108,7 +109,12 @@
    - 服务端模拟令牌过期返回 401 时，客户端自动刷新令牌并单次重试成功；持续 401 时返回 `ErrorKind::AccessDenied`。
    - 配置自定义 `oauth2-server-uri` 与 `scope` 时请求打到指定地址与 scope；同时配置 `token` 与 `credential` 仍返回 `ErrorKind::InvalidArgument`。
 5. **凭证脱敏**：OAuth2 失败错误消息、`Debug` 输出与 `SHOW` 结果中均不包含 `secret_b` 或 `access_token` 原文。
-6. **门禁验证**：`cargo deny check bans licenses sources` 与 `scripts/check-deps.sh` 均通过，且 `deny.toml` 与 `.github/` 零改动。
+6. **门禁验证**：`cargo deny check bans licenses sources` 与 `scripts/check-deps.sh` 均通过，且 `deny.toml` 与 `.github/` 零改动；`cargo deny check bans` 允许出现 `windows-sys` 重复版本警告（`0.52.0` 与 `0.61.2`，仅 Windows 目标包）。
+
+**测试依赖与测试证书（已裁定）**：
+- `tokio-rustls` 的来源：`38ef5ed` 的 `Cargo.lock` 中没有 `tokio-rustls`。在基于 `38ef5ed` 的临时工作树中按 `2.1 接入 `hyper-rustls`、`rustls`、`webpki-roots` 后，`Cargo.lock` 从 423 增至 442（+19），其中包含 `tokio-rustls 0.26.6`；`cargo tree -i tokio-rustls` 显示它只由 `hyper-rustls 0.27.11` 引入（`hyper-rustls` 的依赖声明为 `tokio-rustls` `0.26`，`default-features = false`）。再把 `tokio-rustls = "=0.26.6"` 加入 `ferrolap-query` 与 `ferrolap-storage-api` 的 `[dev-dependencies]` 后，包数仍为 442，`Cargo.lock` 只在这两个 workspace 包的依赖列表中多出 `tokio-rustls` 一项，没有新增第三方包；`cargo deny --all-features check bans licenses sources` 仍为 ok。传递依赖不能在测试代码中直接引用，所以需要这条新增的直接依赖边，但它不引入新包，也不超出已批准的 TLS 依赖范围。
+- 精确 pin：`tokio-rustls = "=0.26.6"`，`default-features = false`，`features = ["ring", "tls12"]`，与 `hyper-rustls` 引入的版本和 `ring` 后端一致。
+- 测试证书：CA 证书、服务端证书与私钥一律使用预先生成好的 PEM 文件，通过 `include_bytes!` / `include_str!` 内嵌进测试；测试运行时不生成证书，也不引入证书生成库（不在已批准依赖范围内）。PEM 解析使用 `rustls` 重导出的 `rustls::pki_types::pem::PemObject`（`from_pem_slice` / `pem_slice_iter`），不新增 `rustls-pemfile`。测试证书只用于 `127.0.0.1` 的进程内服务，不含任何真实凭据。
 
 ---
 
@@ -118,3 +124,4 @@
 2. **禁止跳过证书校验（已裁定）**：生产代码不提供 `insecure_skip_verify` 或关闭 TLS 校验的属性；进程内自签证书测试通过显式注入测试 CA PEM 完成严格校验。
 3. **`S3Store` 与 REST 共享 TLS 构造（已裁定）**：TLS connector 构造沉淀在 `ferrolap-storage-api::s3::tls`，供 `S3Store` 与 `IcebergRestClient` 共用，避免重复配置与行为漂移。
 4. **OAuth2 认证边界（已裁定）**：仅支持 Iceberg REST 规范的 `client_credentials` 授权类型与 `bearer` 令牌；`token` 与 `credential` 保持互斥（同传返回 `ErrorKind::InvalidArgument`）；401 最多自动刷新重试 1 次。
+5. **测试依赖与证书（已裁定）**：进程内 HTTPS 测试服务端使用 `tokio-rustls = "=0.26.6"`（`default-features = false`，`features = ["ring", "tls12"]`）作为 dev 依赖，它是 `hyper-rustls` 的传递依赖，加入 dev 依赖后 `Cargo.lock` 不增包；测试证书与私钥为预先生成并内嵌的 PEM，不在运行时生成。
