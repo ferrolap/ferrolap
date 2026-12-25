@@ -121,7 +121,7 @@
 
 - **取舍**：建议：Catalog 抽象采用三级 Connector + 统一 Catalog。iceberg-rust 路线可行，但上游功能可能不够，需要预留打补丁的成本。实际落地时，Iceberg 只读已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`。
 - **Rust 方案**：原方案为 iceberg-rust、paimon-rust、hudi-rs、delta-rs + parquet，文件访问走存储 trait（阶段 0 为 object_store；opendal 为后续可选后端）。Iceberg 只读原计划不进入阶段 0，作为可选项推迟（对齐 MVP 里程碑 M9），因为 `iceberg` 0.11.0 将 arrow/parquet 钉在 `^58.4`，与 DataFusion 55.2 的 arrow `^59.2` 冲突，且 MSRV 为 1.95；实际已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`。后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md`。不直接依赖自维护的 iceberg-rust 分支（决策 4）。
-- **相关 crate**：Iceberg 只读为自研只读路径（新增 `apache-avro`，未采用 iceberg-rust）；paimon-rust、hudi-rs、delta-rs、object_store
+- **相关 crate**：Iceberg 只读为自研只读路径（Iceberg 读取新增 `apache-avro`；M9-8A 为 HTTPS 新增 `hyper-rustls`、`rustls`、`webpki-roots` 与测试用 `tokio-rustls`；未采用 iceberg-rust）；paimon-rust、hudi-rs、delta-rs、object_store
 
 ### 11. 存算分离
 

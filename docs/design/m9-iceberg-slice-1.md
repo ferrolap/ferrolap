@@ -161,7 +161,7 @@ ferrolap-query         ExternalCatalogProvider → IcebergSchemaProvider → Ice
 
 ## 6. 已知风险
 
-- 现有 M9 测试使用的 Iceberg 表，其 `metadata.json`、manifest list 与 manifest 都由仓库内的测试辅助代码生成（例如 `crates/ferrolap-query/src/iceberg/avro_manifest.rs` 中的 `write_manifest_list_avro` / `write_manifest_avro`，以及各测试文件中的 `write_*table*` 辅助函数）；`crates/ferrolap-testkit/tests/fixtures/m9_iceberg/` 下只有 Parquet 数据文件。目前还没有用其他工具写出的真实 Iceberg 表做过互通验证。
+- 现有 M9 测试使用的 Iceberg 表，其 `metadata.json`、manifest list 与 manifest 都由仓库内的测试辅助代码生成（例如 `crates/ferrolap-query/src/iceberg/avro_manifest.rs` 中的 `write_manifest_list_avro` / `write_manifest_avro`，以及各测试文件中的 `write_*table*` 辅助函数）；`crates/ferrolap-testkit/tests/fixtures/` 下的 Iceberg 夹具只有 Parquet 数据文件（`m9_iceberg/` 2 个、`m9_2bc/` 15 个，共 17 个），均由本仓库使用的 parquet-rs 写出。目前还没有用其他工具写出的真实 Iceberg 表做过互通验证。
 - 计划用 pyiceberg 生成 Iceberg 表，与本项目读取结果做逐行对比。该项零成本，目前待排期，尚未批准或排入具体批次。
 
 ## 7. 后续计划

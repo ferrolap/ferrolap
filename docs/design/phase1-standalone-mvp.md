@@ -26,7 +26,7 @@
 | M0–M8 | 已完成并有验收记录（`docs/test/` 下的各里程碑验收记录）。M4-01 已按 #100 裁定改为通过（#126，`a20424a`）。#101、#121 所需的正式机型复测暂缓 |
 | M9（可选）Iceberg 只读 | 已以自研读取路径落地，未直接依赖 `iceberg` / `iceberg-datafusion` crate：M9-1A #197、M9-1B #199（引入 `apache-avro =0.23.0`），其后 M9-2A 至 M9-8A 陆续合入，最近一项为 M9-8A #249（`c975e3c`）。M9-9A 在途未合入。详见 `docs/design/m9-iceberg-slice-1.md` 至 `m9-iceberg-slice-9.md` |
 
-**M9 依赖方式**：M9 采用自研读取路径（`crates/ferrolap-query/src/iceberg/`），只新增了 `apache-avro =0.23.0`（M9-1B #199）；正文 §4.2 依赖表与 §9 里程碑表已按此改写，自研原因与后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md`。
+**M9 依赖方式**：M9 采用自研读取路径（`crates/ferrolap-query/src/iceberg/`），Iceberg 读取本身只新增了 `apache-avro =0.23.0`（M9-1B #199），M9-8A（#249）另为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`；正文 §4.2 依赖表与 §9 里程碑表已按此改写，自研原因与后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md`。
 
 ### 阶段 1 能力
 
@@ -1039,7 +1039,7 @@ dir = "./log"
 | **M6 导入与数据 Compaction** | `ferrolap-load`（解码、列映射与 `where`、`strict_mode`、最小错误日志、导入准入与三层内存上限；调用 catalog 的 `TxnManager`；2PC 只预留接口）；`ferrolap-optimizer` 的 `DphypJoinReorder`（D3）；hash join 内存不足改 SMJ 重试（D9）；`ferrolap-http`（health、metrics、Stream Load、`_compact`）；`FILES()` 表函数（本地文件）；**size-tiered 数据 Compaction（默认关闭）**、`ADMIN COMPACT TABLE` 手动触发、`[storage.compaction]` 配置 | curl 示例可用；label 重复时返回 `Label Already Exists`；`timeout` 超过上限时被截断并返回 `Warnings`；导入 10GB CSV 时 RSS 不随文件大小线性增长；可导入 TPC-H 派生 SF10；进行中导入遇 `TRUNCATE` 时提交返回 `Conflict` 且表仍为空；开启 Compaction 后，连续多轮单行 Stream Load（每轮不超过文件数上限）不触发 `max_files_per_table`；关闭时行为与 M4 相同；手动触发与导入、查询并发时结果正确 |
 | **M7 兼容性补齐** | `COM_STMT_*` 和二进制协议；`information_schema`、BI 探测语句；可选 `ALTER TABLE ADD/DROP COLUMN`（只改元数据，读旧文件时补 NULL） | Go 驱动（默认配置）和 DBeaver 可用；JDBC 在 `useServerPrepStmts=true` 下测试通过 |
 | **M8 基准与发布** | benchmarks/ 脚本、自写的 TPC-H/SSB 建表语句与 SSB 转换脚本；TPC-H、SSB、ClickBench 的查询文本，以及 ClickBench hits 建表语句和数据集，都在运行时获取或生成，不入库；每日性能回归、部署文档、v0.1.0 发布说明 | TPC-H 派生 SF10、SSB SF10、ClickBench 43 条查询结果正确并产出基线；性能回归任务连续 7 天稳定 |
-| **M9（可选）Iceberg 只读** | 自研只读路径的外部 Catalog | 已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`。原定**前提**是 iceberg-rust 发布支持 arrow/parquet 59.x 且 `iceberg-datafusion` 支持 DataFusion 55.x 的版本（0.11.0 仍为 arrow `^58.4`、datafusion `^54`），同时 MSRV 从 1.94 提高到至少 1.95（0.11.0 要求 1.95）；实际未采用 `iceberg` / `iceberg-datafusion`，唯一新增三方依赖为 `apache-avro =0.23.0`。M9 仍为可选项，不自动纳入阶段 1（阶段 1 已含 HSAP v1）。不依赖自维护的 iceberg-rust 分支。后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md` |
+| **M9（可选）Iceberg 只读** | 自研只读路径的外部 Catalog | 已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`。原定**前提**是 iceberg-rust 发布支持 arrow/parquet 59.x 且 `iceberg-datafusion` 支持 DataFusion 55.x 的版本（0.11.0 仍为 arrow `^58.4`、datafusion `^54`），同时 MSRV 从 1.94 提高到至少 1.95（0.11.0 要求 1.95）；实际未采用 `iceberg` / `iceberg-datafusion`，Iceberg 读取本身只新增 `apache-avro =0.23.0`，M9-8A（#249）另为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`。M9 仍为可选项，不自动纳入阶段 1（阶段 1 已含 HSAP v1）。不依赖自维护的 iceberg-rust 分支。后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md` |
 
 依赖关系：M0 → M1 → M2 → {M3 → M4} 与 {M5} 并行 → M6（依赖 M4）→ M7（依赖 M5）→ M8。按 2~3 名全职 Rust 工程师估算，约需 12~16 周。
 
