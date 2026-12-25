@@ -156,3 +156,20 @@ ferrolap-query         ExternalCatalogProvider → IcebergSchemaProvider → Ice
 
 - **交付内容**：实现基于 `apache-avro` 的 `AvroManifestReader` 并接入 `IcebergTableProvider`，补齐本地文件系统与 S3（MinIO）上真实 Iceberg v2 表（真实 Avro Manifest List / Manifest + Parquet）的只读集成测试，以及 REST Catalog HTTP 只读集成测试。
 - **验收口径**：真实 Iceberg v2 样本表（无 delete file）的 `SELECT` 与 `INSERT ... SELECT` 结果与逐行校验一致；含 delete file 的表明确拒绝；`cargo deny check` 与现有全部测试零回归。
+
+---
+
+## 6. 已知风险
+
+- 现有 M9 测试使用的 Iceberg 表，其 `metadata.json`、manifest list 与 manifest 都由仓库内的测试辅助代码生成（例如 `crates/ferrolap-query/src/iceberg/avro_manifest.rs` 中的 `write_manifest_list_avro` / `write_manifest_avro`，以及各测试文件中的 `write_*table*` 辅助函数）；`crates/ferrolap-testkit/tests/fixtures/` 下的 Iceberg 夹具只有 Parquet 数据文件（`m9_iceberg/` 2 个、`m9_2bc/` 15 个，共 17 个），均由本仓库使用的 parquet-rs 写出。目前还没有用其他工具写出的真实 Iceberg 表做过互通验证。
+- 计划用 pyiceberg 生成 Iceberg 表，与本项目读取结果做逐行对比。该项零成本，目前待排期，尚未批准或排入具体批次。
+
+## 7. 后续计划
+
+- 等上游 `iceberg` / `iceberg-datafusion` 发布支持 arrow/parquet 59、DataFusion 55，且 MSRV 不高于本项目当前 MSRV（`Cargo.toml` 中 `rust-version = "1.94"`）的版本后，评估把自研只读路径换成官方库。
+- 换库条件：以下全部满足才换。
+  - 通过 cargo-deny 的多版本检查；
+  - 现有 M9 测试全部通过；
+  - pyiceberg 互通测试全部通过；
+  - 功能不倒退。
+- 根 `Cargo.toml` 的 `[workspace.dependencies]` 中预留的 `iceberg = { version = "=0.11.0" }` 与 `iceberg-datafusion = { version = "=0.11.0" }` 两行，就是为这一步评估保留的，目前没有任何成员 crate 引用。
