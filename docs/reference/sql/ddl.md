@@ -225,7 +225,7 @@ DROP VIEW [IF EXISTS] [库名.]视图名;
 
 支持 `SHOW DATABASES`、`SHOW TABLES [FROM 库名]`、`SHOW CREATE TABLE`、`SHOW [FULL] COLUMNS`、`DESC` / `DESCRIBE`、`SHOW VARIABLES`、`SHOW PROCESSLIST`、`SHOW TABLE STATUS` 和 `SHOW WARNINGS`。`SHOW FULL TABLES` 会列出对象类型。
 
-`SHOW COMPUTE NODES` 列出集群中已注册的节点，状态为「main 上已合入，尚未发布」（#269）。返回固定列 `NodeId`、`State`、`Roles`、`RpcAddr`、`FlightAddr`、`MysqlAddr`、`HttpAddr`、`CpuCores`、`MemoryBytes`，按 `NodeId` 升序。`State` 为 `Joining`、`Active`、`Draining` 或 `Decommissioned`；`Roles` 为 `metadata,compute`、`metadata` 或 `compute`。单机未注册节点时返回 0 行，列结构不变。HTTP 侧的等价接口见 [HTTP API 参考](../api/http.md)第 8 节。
+`SHOW COMPUTE NODES` 列出集群中已注册的节点，状态为「main 上已合入，尚未发布」（#269）。返回固定列 `NodeId`、`State`、`Roles`、`RpcAddr`、`FlightAddr`、`MysqlAddr`、`HttpAddr`、`CpuCores`、`MemoryBytes`，按 `NodeId` 升序。`State` 为 `Joining`、`Active`、`Draining` 或 `Decommissioned`；`Roles` 为 `metadata,compute`、`metadata` 或 `compute`；节点的两个角色都是 false 时，`Roles` 输出空字符串。`SHOW COMPUTE NODES` 不支持 `LIKE` / `WHERE`，后面带其它内容时返回 1064 / 42000（语法错误），消息形如 `sql parser error: Expected: end of statement, found: LIKE at Line: 1, Column: 20`（带 `WHERE` 时为 `found: WHERE`）。单机未注册节点时返回 0 行，列结构不变。HTTP 侧的等价接口见 [HTTP API 参考](../api/http.md)第 8 节。
 
 外部 Catalog 相关的 `SHOW`、`DESC` 和 `USE` 见第 9 节。
 
