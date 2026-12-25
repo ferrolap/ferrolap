@@ -67,7 +67,7 @@
 
 | 本文用词 | 含义 / 说明 | r0 中被替换的写法 |
 | --- | --- | --- |
-| Snapshot → Manifest → 数据文件（Segment） | Segment **只**指数据文件；文件清单称 Manifest | （r0 已一致） |
+| Snapshot → Manifest → Segment（数据文件） | Segment **只**指数据文件；文件清单称 Manifest | （r0 已一致） |
 | **提交批次** | `MetaStore::write_batch` 的一次带 `Expect` 前置条件的批量写；**表头的比较并更新（CAS）发生在这次写入内部**，没有单独的 `compare_and_swap` | “CAS 表头指针”“表头 CAS”“`table_head` CAS” |
 | 表头指针（`table_head`） | `MetaStore` 中唯一的可变表状态 | — |
 | 元数据节点 / 计算节点 | Ferrolap 节点角色；不用 FE/BE | “FE→BE 重定向”“BE” |

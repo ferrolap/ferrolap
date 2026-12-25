@@ -6,8 +6,8 @@ owner: 技术文档工程师
 module: ingestion
 doc_version: "1"
 product_version: unreleased
-milestone: M6
-last_updated: 2026-12-04
+milestone: M8
+last_updated: 2026-12-25
 ---
 
 # 用 FILES() 从表函数导入

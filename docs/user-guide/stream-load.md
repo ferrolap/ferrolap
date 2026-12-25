@@ -6,8 +6,8 @@ owner: 技术文档工程师
 module: ingestion
 doc_version: "1"
 product_version: unreleased
-milestone: M6
-last_updated: 2026-12-11
+milestone: M8
+last_updated: 2026-12-25
 ---
 
 # 用 Stream Load 导入数据

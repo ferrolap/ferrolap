@@ -1,3 +1,15 @@
+---
+title: 连接 Ferrolap
+lang: zh
+status: draft
+owner: 技术文档工程师
+module: protocol
+doc_version: "1"
+product_version: unreleased
+milestone: M8
+last_updated: 2026-12-25
+---
+
 # 连接 Ferrolap
 
 本机实测使用 TCP 回环地址 `127.0.0.1`，关闭 TLS。连接时使用服务端配置的端口、用户名和口令。Ferrolap 在握手中声明的默认认证插件为 `mysql_native_password`。
