@@ -112,7 +112,7 @@ CREATE TABLE orders (id BIGINT, name VARCHAR(64), amount DECIMAL(18, 2)) DUPLICA
 
 `PRIMARY KEY` 和 `UNIQUE KEY` 表可以建表，`SHOW CREATE TABLE` 也会还原写下的键子句。
 
-- 省略 `orientation` 时，`PRIMARY KEY` 和 `UNIQUE KEY` 表默认为 `row`。这类主键 / 唯一键行存表可以写入和查询，按主键的 `UPDATE`、`DELETE` 和 `REPLACE INTO` 见 [DML 参考](./dml.md)。
+- 省略 `orientation` 时，`PRIMARY KEY` 和 `UNIQUE KEY` 表默认为 `row`。这类主键 / 唯一键行存表可以写入和查询，状态为「main 上已合入，尚未发布」（#198、#200）。按主键的 `UPDATE`、`DELETE` 和 `REPLACE INTO` 见 [DML 参考](./dml.md)。
 - 显式写 `PROPERTIES ("orientation"="column")` 的 `PRIMARY KEY` 或 `UNIQUE KEY` 表可以建表，但查询返回 1235 / 42000，消息为 `column orientation with primary key / unique key tables is not implemented`；写入也返回 1235 / 42000，消息为 `column orientation with primary key / unique key table writes is not implemented`。
 - `PRIMARY KEY` 列必须写 `NOT NULL`，否则返回 1210 / HY000，消息形如 `PRIMARY KEY column 'id' of type INT must be NOT NULL`。
 - 主键列的类型限制见[类型参考](./types.md)第 11 节。
@@ -219,6 +219,7 @@ DROP VIEW [IF EXISTS] [库名.]视图名;
 - `DROP VIEW` 的目标不存在且没有 `IF EXISTS` 时返回 1146 / 42S02；目标是表时返回 1210 / HY000。
 - `SHOW TABLES` 不列出视图。`DESC` 和 `SHOW CREATE TABLE` 对视图返回 1146 / 42S02。`SHOW CREATE VIEW` 返回 1235 / 42000。
 - `OR REPLACE` 与 `IF NOT EXISTS` 不能同时使用，否则返回 1210 / HY000。视图的其它选项不被接受，返回 1235 / 42000 或解析错误 1064 / 42000。
+- 用户视图会出现在 `information_schema.views` 中：每个用户视图一行，按（`TABLE_SCHEMA`、`TABLE_NAME`）排序。`information_schema.views` 的状态为「main 上已合入，尚未发布」（#241）。`information_schema.tables` 以 `TABLE_TYPE = 'VIEW'` 列出用户视图。`information_schema` 的其它说明见[连接 Ferrolap](../../user-guide/connect.md#information_schema)。
 
 ## 7. SHOW 与 DESC
 

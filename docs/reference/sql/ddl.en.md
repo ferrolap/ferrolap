@@ -113,7 +113,7 @@ For details, see [建表与表模型](../../user-guide/tables.md).
 
 `PRIMARY KEY` and `UNIQUE KEY` tables can be created, and `SHOW CREATE TABLE` reproduces the key clause that was written.
 
-- When `orientation` is omitted, `PRIMARY KEY` and `UNIQUE KEY` tables default to `row`. Such Primary Key / Unique Key row-store tables can be written and queried. For primary-key `UPDATE`, `DELETE`, and `REPLACE INTO`, see the [DML Reference](./dml.en.md).
+- When `orientation` is omitted, `PRIMARY KEY` and `UNIQUE KEY` tables default to `row`. Such Primary Key / Unique Key row-store tables can be written and queried; the status is "Merged on main, not yet released" (#198, #200). For primary-key `UPDATE`, `DELETE`, and `REPLACE INTO`, see the [DML Reference](./dml.en.md).
 - A `PRIMARY KEY` or `UNIQUE KEY` table created with an explicit `PROPERTIES ("orientation"="column")` can be created, but queries return 1235 / 42000 with the message `column orientation with primary key / unique key tables is not implemented`, and writes also return 1235 / 42000 with the message `column orientation with primary key / unique key table writes is not implemented`.
 - `PRIMARY KEY` columns must be declared `NOT NULL`; otherwise the statement returns 1210 / HY000 with a message like `PRIMARY KEY column 'id' of type INT must be NOT NULL`.
 - For type restrictions on key columns, see section 11 of the [Data Types Reference](./types.en.md).
@@ -220,6 +220,7 @@ DROP VIEW [IF EXISTS] [database_name.]view_name;
 - If the target of `DROP VIEW` does not exist and `IF EXISTS` is not used, the statement returns 1146 / 42S02; if the target is a table, it returns 1210 / HY000.
 - `SHOW TABLES` does not list views. `DESC` and `SHOW CREATE TABLE` on a view return 1146 / 42S02. `SHOW CREATE VIEW` returns 1235 / 42000.
 - `OR REPLACE` and `IF NOT EXISTS` cannot be used together; otherwise the statement returns 1210 / HY000. Other view options are not accepted and return 1235 / 42000 or a parse error 1064 / 42000.
+- User views appear in `information_schema.views`: one row per user view, ordered by (`TABLE_SCHEMA`, `TABLE_NAME`). `information_schema.views` has the status "Merged on main, not yet released" (#241). `information_schema.tables` lists user views with `TABLE_TYPE = 'VIEW'`. For other notes on `information_schema`, see [连接 Ferrolap](../../user-guide/connect.en.md#information_schema).
 
 ## 7. SHOW and DESC
 
