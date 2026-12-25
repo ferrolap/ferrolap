@@ -157,13 +157,20 @@
        - `Incremental { revision, delivered_at_revision }`：最后交付的增量 `Put` / `Delete` 的修订号，以及该修订号下已交付的事件个数。交付修订号相同的下一个事件时计数加 1，修订号变大时重置为 1。
        - 理由：一个写批次和一次多键租约过期都会在**同一修订号**下产生多个事件（`ferrolap-meta-local/src/kv_engine.rs:99-129`、`leases.rs:159-164`），只记录修订号不足以定位断点；快照 `Put` 的修订号是注册时刻的当前修订号（`ferrolap-meta-local/src/watch.rs:100-107`），重新注册后会变化，不能用来对已交付项去重。
      - **`WatchStart::Now` 的首次注册**：调用方传入 `Now` 时，客户端在首次注册前先以线性一致读执行一次 `list(range, limit = 1)`，取返回的 `revision` 记为 `R0`，改用 `WatchStart::FromRevision(R0 + 1)` 注册。这样 `NotStarted` 状态下断流也能无遗漏续订；`R0` 之后、注册之前提交的变更属于调用 `watch` 之后发生的变更，交付给调用方符合 `Now` 的语义。
+       - **`list` 失败的处理（2026-12-26 补充）**：该 `list` 视为首次注册的一部分，失败时与首次调用 `KvApi::watch` 失败同样处理，不得退回直接以 `WatchStart::Now` 注册（那样会重新引入 `NotStarted` 断流丢事件的问题）。`Err(MetaError::Unavailable)` 与 `Err(MetaError::Timeout)`（如暂无 Leader、所连节点不可达）按本节的退避参数（起始 `50 ms`，倍增至 `500 ms`，最多 `16` 次）轮换端点重试；重试耗尽后 `watch` 直接返回该错误（`MetaResult<WatchStream>` 的 `Err`），不返回流。其他错误（如 `MetaError::Internal`）不重试，直接返回。`list` 成功之后才注册 watch，因此失败时调用方不会收到任何事件，也不递增 `ferrolap_meta_raft_watch_reconnects_total`。
      - 当底层 `tonic::Streaming` 返回传输错误或异常 EOF 时，按状态处理：
        - `NotStarted`：按调用方初始起点重新注册（`Now` 已在首次注册时换成 `FromRevision(R0 + 1)`；`InitialSnapshot` 重新注册不会产生重复，因为尚未交付任何快照项）。
        - `Synced { snapshot_revision: S }`：以 `WatchStart::FromRevision(S + 1)` 续订。快照已覆盖修订号 `S` 及之前的全部状态。
-       - `Incremental { revision: R, delivered_at_revision: n }`：以 `WatchStart::FromRevision(R)`（**包含 `R`**，见 `metadata.md` §1 第 4 条）续订，丢弃新流中前 `n` 个修订号为 `R` 的事件，再继续交付。同一修订号内的事件顺序由状态机按批次内顺序确定性地写入每个副本的事件历史，因此各端点一致。丢弃时逐个比对事件种类与键；若与已交付的不一致，按下面的“需重新同步”处理，不得静默交付。
+       - `Incremental { revision: R, delivered_at_revision: n }`：以 `WatchStart::FromRevision(R)`（**包含 `R`**，见 `metadata.md` §1 第 4 条）续订，丢弃新流中前 `n` 个修订号为 `R` 的事件，再继续交付。同一修订号内的事件顺序由状态机按批次内顺序确定性地写入每个副本的事件历史，因此各端点一致。丢弃时逐个比对事件种类与键；若与已交付的不一致，按下面的“需重新同步”处理，不得静默交付，此时交付 `Ok(WatchEvent::Compacted { oldest_available: Revision(R + 1) })` 后结束流。
        - `Snapshotting { snapshot_revision: S }`：**不续订，返回“需重新同步”**。客户端向调用方交付 `Ok(WatchEvent::Compacted { oldest_available: Revision(S + 1) })`，然后结束流，不重连，也不递增 `ferrolap_meta_raft_watch_reconnects_total`。调用方必须丢弃已收到的部分快照，重新调用 `watch(range, WatchStart::InitialSnapshot)` 或全量重读。
      - **为何用 `Compacted` 表示“需重新同步”，而不在客户端补发 `Delete`**：`metadata.md` 已把 `Compacted` 定义为“事件历史不足，调用方须全量重读”，G7 规定做不到不丢时返回 `Compacted`、不静默跳过，现有调用方都已处理该事件。快照中途断流正是“无法从当前位置无损续上”的情形，复用 `Compacted` 不新增 `WatchEvent` 变体，不改 `ferrolap-catalog` 公共类型和 gRPC 线格式。补发 `Delete` 的方案需要客户端缓存已交付快照的键与值，并与新快照逐键比对；补发的 `Delete` 也没有真实的删除修订号，会破坏“事件按修订号递增”的约定，因此不采用。快照阶段通常很短，重新同步的代价可以接受。
        - 本条为架构师裁定，属于 S1-C4 详细设计的实现语义修正，不涉及新依赖、新配置键或阶段范围变更。
+     - **客户端合成 `Compacted` 时 `oldest_available` 的取值（2026-12-26 补充）**：统一取“已交付给调用方的最大修订号 + 1”。
+       - `Snapshotting { snapshot_revision: S }`：取 `S + 1`。
+       - `Incremental { revision: R, .. }` 比对不一致：取 `R + 1`。这同样适用于以 `FromRevision` 或 `Now` 起点、从未有快照 `S` 的流，因为客户端只会在 `Incremental` 状态下发现比对不一致。
+       - `NotStarted` 与 `Synced` 状态下断流只会重新注册或以 `FromRevision(S + 1)` 续订，不跳过任何已交付事件，因此不会合成 `Compacted`。
+       - 续订后的新流里由服务端发出的 `Compacted` 按原值透传，不改写。
+       - 合成值只是诊断信息，不一定是服务端仍能重放的最旧修订号。调用方收到任何 `Compacted` 都必须重新以 `WatchStart::InitialSnapshot` 订阅或全量重读，不得把 `oldest_available` 当作续订起点（见 `metadata.md` §1 第 4 条）。
      - **解码错误不重试**：`decode_watch_msg` 解码失败说明服务端发出了客户端无法理解的消息，重连后大概率重复出现。此类错误不进入续订，直接作为 `Err(MetaError::Internal)` 交付并结束流。只有传输错误和异常 EOF 进入退避续订。
      - 退避参数不变：起始 `50 ms`，指数倍增至上限 `500 ms`，单次断流最多重试 `16` 次，轮换其他可用端点重新调用 `KvApi::watch`。`WatchStart`（`crates/ferrolap-catalog/src/meta.rs:251-258`）只有 `Now`、`FromRevision`、`InitialSnapshot` 三个变体。
      - **压缩以流内事件送达，不是错误**：当 `WatchStart::FromRevision(r)` 的 `r` 不大于已压缩修订号时，服务端在流中发送 `Ok(WatchEvent::Compacted { oldest_available })`（`meta.rs:284-288`；`ferrolap-meta-raft/src/grpc/kv_svc.rs:377` 编码为线格式 `Compacted`，客户端 `decode_watch_msg` 还原为 `WatchEvent::Compacted`），随后结束该流。`MetaError`（`meta.rs:293-320`）没有 `Compacted`，也没有 `InvalidArgument`。
@@ -173,6 +180,8 @@
 - **错误类别（`ErrorKind` / `MetaError`）**：
   - 游标已压缩：不是 `MetaError`，而是流内事件 `Ok(WatchEvent::Compacted { oldest_available })`；客户端交付该事件后结束流，不重试。
   - 快照中途断流：客户端合成 `Ok(WatchEvent::Compacted { oldest_available: Revision(S + 1) })` 后结束流，不重试。
+  - 增量续订比对不一致：客户端合成 `Ok(WatchEvent::Compacted { oldest_available: Revision(R + 1) })` 后结束流，不重试。
+  - `Now` 起点首次注册前的线性一致 `list` 失败：`Unavailable` / `Timeout` 按退避重试，耗尽后 `watch` 返回该错误；其他错误直接返回。
   - 解码失败：`Err(MetaError::Internal)` 后结束流，不重试。
   - 全部端点耗尽重试上限仍不可达：`Err(MetaError::Unavailable)` 或 `Err(MetaError::Internal)`（含末次传输错误上下文，上层映射 `ErrorKind::Unavailable` / `ErrorKind::Internal`）。
 - **不触碰项（非目标）**：
@@ -191,6 +200,7 @@
   7. **`Synced` 之后断流**：以 `InitialSnapshot` 订阅并读到 `Synced { revision: S }` 后切断代理，期间写入 2 条；续订后恰好收到这 2 条，修订号均大于 `S`。
   8. **`Now` 起点未交付即断流**：以 `WatchStart::Now` 订阅，在收到任何事件前切断代理，期间写入 2 条；续订后收到这 2 条，无遗漏。
   9. **解码失败**：服务端（或测试替身）发出无法解码的消息时，调用方收到 `Err(MetaError::Internal)`，流结束，`ferrolap_meta_raft_watch_reconnects_total` 不递增。
+  10. **`Now` 起点 `list` 失败**：全部端点不可达时以 `WatchStart::Now` 调用 `watch`，在有界重试后返回 `Err(MetaError::Unavailable)`（或 `Timeout`），不返回流，也不退回直接以 `Now` 注册。
 
 ---
 
