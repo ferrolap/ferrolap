@@ -66,6 +66,9 @@
 | C7 | `INSERT VALUES` / `INSERT SELECT`；不支持 `UPDATE`/`DELETE`/`INSERT OVERWRITE`/`INSERT ... WITH LABEL` | 本机 INSERT 成功；`UPDATE`/`DELETE` 为 1235/42000 | 一致 | 一致 |
 | C8 | `SELECT` JOIN/聚合/窗口/子查询/CTE；`EXPLAIN [ANALYZE]`；`information_schema`；第一批兼容函数清单见 `functions.md` | `docs/test/m8-tpch-query-validation.md`、`m8-ssb-query-validation.md`、`m8-clickbench-*.md`；`docs/reference/sql/functions.md` 存在 | 查询与函数面有代码与验证记录支撑；发布说明未把基准正确性写成性能基线 | 一致 |
 
+状态更新（2026-12-26）：C6 所记的 `orientation=row` 查询，对主键 / 唯一键行表由 #198 合入（持久化行存由 #200 接入 `ferrolapd`），当前状态为「main 上已合入，尚未发布」；`orientation=hybrid` 的查询与 `orientation=row` 的明细表查询在 main 上仍返回 `Unsupported`。
+状态更新（2026-12-26）：C7 所记的 `UPDATE` / `DELETE`，在主键 / 唯一键行表上按完整主键等值或 IN 条件执行时，由 #198 合入，当前状态为「main 上已合入，尚未发布」；`INSERT OVERWRITE` 与 `INSERT ... WITH LABEL` 在 main 上仍不可用。
+
 #### C.3 类型 / 导入 / 表模型（§2.5–2.7）
 
 | ID | 原文摘要 | 对照 | 结论 | 一致？ |
@@ -76,6 +79,8 @@
 | C12 | `FILES()` 本地 csv/parquet；默认空 `files_allowed_dirs` 拒绝 | `files_messages.rs` `EMPTY_WHITELIST`；本机 1235：`FILES() is disabled because storage.files_allowed_dirs is empty` | 一致 | 一致 |
 | C13 | 仅明细列存可写；主键/唯一键写入明确报错；Segment **v0 = Parquet**；Compaction `enabled` 默认关闭，可手动触发 | `PHASE0_PK_UNIQUE_WRITE`；本机 PK/UK `INSERT` 1235；`SEGMENT_FORMAT_PARQUET_V0`；`StorageCompactionConfig::default().enabled == false` | 一致 | 一致 |
 | C14 | `GET /api/health`、`GET /metrics` | 本机 health JSON `ready:true`；metrics 为 Prometheus 文本 | 一致 | 一致 |
+
+状态更新（2026-12-26）：C13 所记的主键 / 唯一键写入，对行存主键 / 唯一键表由 #198、#200 合入，当前状态为「main 上已合入，尚未发布」；列存主键 / 唯一键表写入在 main 上仍被拒绝。
 
 ### D. §3 客户端矩阵
 
@@ -95,6 +100,8 @@
 | E2 | 无 `COM_STMT_SEND_LONG_DATA` / `COM_CHANGE_USER` / `COM_RESET_CONNECTION`（1047）；无 `LOAD DATA LOCAL INFILE` | `docs/test/m7-acceptance.md` §8：`COM_STMT_RESET` 1047 | 与记录相符 | 一致 |
 | E3 | 自动数据 Compaction 默认关闭；不是「完全没有 Compaction」 | config 默认 `enabled: false`，`manifest_merge` 默认 true；手动 `ADMIN COMPACT` / HTTP `_compact` 文档存在 | 一致 | 一致 |
 | E4 | `@@max_allowed_packet` 固定 67108864 | `ferrolap-query/src/variables.rs`；本机查询返回 67108864 | 一致 | 一致 |
+
+状态更新（2026-12-26）：E1 所记的 `UPDATE` / `DELETE` 与生产主键 / 唯一键写入，对主键 / 唯一键行表由 #198、#200 合入，当前状态为「main 上已合入，尚未发布」；E1 所列的 TLS、RBAC 与分区不在此说明范围内。
 
 ### F. §5 安全提示
 

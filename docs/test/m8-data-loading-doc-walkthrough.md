@@ -58,6 +58,9 @@
 | DL14 | `INSERT ... WITH LABEL` **尚未提供** | `INSERT INTO orders WITH LABEL 'lab1' VALUES (...)` → `ERROR 1064` 解析失败（Expected: AS）。仍不可用，与「尚未提供」一致 | 一致 |
 | DL15 | `BEGIN` / `COMMIT` / `ROLLBACK` 会被接受，但每条语句仍独立提交 | `BEGIN; INSERT ...; ROLLBACK;` 后该行仍在（计数 2→3）；再 `BEGIN; INSERT; COMMIT` 正常。说明回滚未撤销已执行语句 | 一致 |
 
+状态更新（2026-12-26）：DL12 所记的主键 / 唯一键行表（`orientation=row`）写入，由 #198、#200 合入，当前状态为「main 上已合入，尚未发布」；`orientation=row` 的明细（Duplicate）表写入与列存主键 / 唯一键表写入在 main 上仍被拒绝。
+状态更新（2026-12-26）：DL13 所记的 `UPDATE` / `DELETE`，在主键 / 唯一键行表上按完整主键等值或 IN 条件执行时，由 #198 合入，当前状态为「main 上已合入，尚未发布」；`INSERT OVERWRITE` 在 main 上仍被拒绝，当前状态为「规划中」。
+
 ### 2.4 Compaction 与 HTTP 相关（「当前可用」段）
 
 | ID | 文档原文（摘要） | 实测结果 | 判定 |
@@ -78,6 +81,8 @@
 | DL24 | 健康检查与指标：`GET /api/health`、`GET /metrics`（默认 8030）；健康检查三态 JSON；指标含连接、查询和 `stream_load` 导入计数 | `/api/health` 返回含 `status`/`live`/`ready` 的 JSON；`/metrics` 含 `ferrolap_connections*`、`ferrolap_query_*`、`ferrolap_load_requests_total{job_kind="stream_load",...}` | 一致 |
 | DL25 | 数据 Compaction：默认关闭；可用 SQL 或 HTTP 手动触发；`enabled=true` 启动后台自动归并 | 与 DL16–DL20、DL17 一致；表内状态描述与正文一致 | 一致 |
 
+状态更新（2026-12-26）：DL23 所记的 `FILES()` JSON / NDJSON，由 #233 合入，当前状态为「main 上已合入，尚未发布」；DL23 所记的 `FILES()` CSV `skip_header` / `enclose` / `escape`，由 #246 合入，当前状态为「main 上已合入，尚未发布」。
+
 ### 2.6 「本里程碑不提供」
 
 | ID | 文档原文（摘要） | 实测结果 | 判定 |
@@ -90,6 +95,10 @@
 | DL31 | 默认开启的自动数据 Compaction | 默认 `enabled=false`（DL16）。「不提供默认开启」成立 | 一致 |
 | DL32 | 行存归并与主键表 Compaction | 对 `PRIMARY KEY` 表与 `orientation=row` 表执行 `ADMIN COMPACT` / HTTP `_compact`，返回与写入门禁相同的 `phase 0 has not implemented primary key / unique key table writes...`（HTTP `Status=Fail`）。不可用 → 与原文一致 | 一致 |
 | DL33 | 导入历史类 `SHOW` / 系统表 | `SHOW LOAD` / `SHOW LOAD FROM demo` → `statement is not implemented`；`information_schema.loads` → table not found。仍不可用 → 与原文一致 | 一致 |
+
+状态更新（2026-12-26）：DL28 所记的 `FILES()` JSON / NDJSON，由 #233 合入，当前状态为「main 上已合入，尚未发布」。
+状态更新（2026-12-26）：DL29 所记的 `FILES()` CSV `skip_header` / `enclose` / `escape`，由 #246 合入，当前状态为「main 上已合入，尚未发布」。
+状态更新（2026-12-26）：DL32 所记的行存归并与主键表 Compaction，由 #204 合入，当前状态为「main 上已合入，尚未发布」。#204 交付行存多段 Compaction、墓碑物理回收与旧文件 GC 联调，并把行存主键 / 唯一键表接入 `ADMIN COMPACT TABLE` 与 HTTP `_compact`，其测试覆盖 `PRIMARY KEY` 且 `orientation=row` 的表；非全量选择的行存 Compaction 仍返回 `Unsupported`。
 
 ### 2.7 相关参考与英文对照
 
