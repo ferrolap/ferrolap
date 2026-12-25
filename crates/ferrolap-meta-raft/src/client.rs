@@ -47,7 +47,7 @@ const MAX_REDIRECTS: usize = 8;
 
 /// MetaStore client with leader endpoint cache.
 pub struct MetaClient {
-    endpoints: Vec<String>,
+    endpoints: Mutex<Vec<String>>,
     leader: Mutex<Option<String>>,
     limits: MetaLimits,
 }
@@ -56,7 +56,7 @@ impl MetaClient {
     /// Create a client that may contact any of `endpoints` (`host:port`).
     pub fn new(endpoints: Vec<String>) -> Self {
         Self {
-            endpoints,
+            endpoints: Mutex::new(endpoints),
             leader: Mutex::new(None),
             limits: MetaLimits::phase0(),
         }
@@ -67,14 +67,48 @@ impl MetaClient {
         Arc::new(Self::new(endpoints))
     }
 
+    /// Snapshot of currently known endpoints.
+    pub async fn endpoints(&self) -> Vec<String> {
+        self.endpoints.lock().await.clone()
+    }
+
+    /// Replace the known endpoint list.
+    ///
+    /// Rejects an empty list (or blank addresses) with `ErrorKind::InvalidArgument`
+    /// while leaving the existing endpoints intact.
+    pub async fn set_endpoints(&self, endpoints: Vec<String>) -> ferrolap_common::Result<()> {
+        if endpoints.is_empty() || endpoints.iter().any(|ep| ep.trim().is_empty()) {
+            return Err(ferrolap_common::Error::invalid_argument(
+                "meta client endpoints must be non-empty",
+            ));
+        }
+        let mut deduped = Vec::with_capacity(endpoints.len());
+        for ep in endpoints {
+            if !deduped.iter().any(|existing| existing == &ep) {
+                deduped.push(ep);
+            }
+        }
+        {
+            let mut leader = self.leader.lock().await;
+            if let Some(cur) = leader.as_ref()
+                && !deduped.iter().any(|ep| ep == cur)
+            {
+                *leader = None;
+            }
+        }
+        *self.endpoints.lock().await = deduped;
+        Ok(())
+    }
+
     async fn preferred_addrs(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(leader) = self.leader.lock().await.clone() {
             out.push(leader);
         }
-        for ep in &self.endpoints {
-            if !out.iter().any(|a| a == ep) {
-                out.push(ep.clone());
+        let eps = self.endpoints.lock().await.clone();
+        for ep in eps {
+            if !out.iter().any(|a| a == &ep) {
+                out.push(ep);
             }
         }
         out
@@ -82,7 +116,16 @@ impl MetaClient {
 
     async fn remember_leader(&self, hint: &LeaderHint) {
         if let Some(addr) = &hint.addr {
-            *self.leader.lock().await = Some(addr.clone());
+            if addr.trim().is_empty() {
+                return;
+            }
+            {
+                *self.leader.lock().await = Some(addr.clone());
+            }
+            let mut eps = self.endpoints.lock().await;
+            if !eps.iter().any(|ep| ep == addr) {
+                eps.push(addr.clone());
+            }
         }
     }
 
@@ -91,7 +134,7 @@ impl MetaClient {
         let mut addrs = self.preferred_addrs().await;
         for _ in 0..MAX_REDIRECTS {
             if addrs.is_empty() {
-                addrs = self.endpoints.clone();
+                addrs = self.endpoints.lock().await.clone();
             }
             let Some(addr) = addrs.first().cloned() else {
                 return Err(MetaError::Unavailable);

@@ -27,6 +27,7 @@ mod handle;
 mod keys;
 mod objects;
 mod pk_index;
+mod prune;
 mod schema;
 mod segment;
 mod snapshot;

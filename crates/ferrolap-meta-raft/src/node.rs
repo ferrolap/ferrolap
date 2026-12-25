@@ -1,6 +1,7 @@
 //! Single Raft metadata node: openraft + tonic RaftService/KvApi.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,6 +10,11 @@ use std::time::Duration;
 use openraft::BasicNode;
 use openraft::Config;
 use openraft::Raft;
+use openraft::ServerState;
+use openraft::error::ChangeMembershipError;
+use openraft::error::ClientWriteError;
+use openraft::error::RaftError;
+use openraft::type_config::async_runtime::watch::WatchReceiver;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tonic::transport::Server;
@@ -16,12 +22,66 @@ use tonic::transport::server::TcpIncoming;
 
 use crate::grpc::KvApiServer;
 use crate::grpc::RaftServiceServer;
+use crate::grpc::kv_svc::LeaderHint;
 use crate::grpc::raft_svc::MetaRaft;
 use crate::log_store::RedbLogStore;
 use crate::network::GrpcNetworkFactory;
 use crate::network::NodeAddrs;
 use crate::raft_sm::RedbRaftStateMachine;
 use crate::type_config::TypeConfig;
+
+/// Errors returned by dynamic Raft membership operations.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum MembershipError {
+    /// This node is not the current Raft leader.
+    #[error("not raft leader (leader_id={:?}, addr={:?})", .0.leader_id, .0.addr)]
+    NotLeader(LeaderHint),
+    /// Invalid membership operation argument.
+    #[error("invalid membership argument: {0}")]
+    InvalidArgument(String),
+    /// Raft node is shut down or currently unable to complete membership change.
+    #[error("raft membership unavailable: {0}")]
+    Unavailable(String),
+    /// Unexpected internal Raft membership error.
+    #[error("raft membership internal error: {0}")]
+    Internal(String),
+}
+
+/// Local Raft role of a metadata node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaftRole {
+    /// Current cluster leader.
+    Leader,
+    /// Active follower in the cluster membership.
+    Follower,
+    /// Campaigning for leadership.
+    Candidate,
+    /// Non-voting learner (or uninitialized / removed passive node).
+    Learner,
+    /// Raft node has shut down.
+    Shutdown,
+}
+
+/// Read-only snapshot of a Raft node's cluster status and metrics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RaftClusterStatus {
+    /// Local node id.
+    pub node_id: u64,
+    /// Current local Raft role.
+    pub role: RaftRole,
+    /// Current Raft term.
+    pub current_term: u64,
+    /// Known leader id, if any.
+    pub current_leader: Option<u64>,
+    /// Index of the last log entry appended locally, if any.
+    pub last_log_index: Option<u64>,
+    /// Index of the last log entry applied to the local state machine, if any.
+    pub last_applied_index: Option<u64>,
+    /// Voter node ids in ascending order.
+    pub voters: Vec<u64>,
+    /// Learner node ids in ascending order.
+    pub learners: Vec<u64>,
+}
 
 /// Running Raft + gRPC metadata node.
 pub struct MetaNode {
@@ -140,6 +200,193 @@ impl MetaNode {
     /// Current leader id known by this node, if any.
     pub async fn current_leader(&self) -> Option<u64> {
         self.raft.current_leader().await
+    }
+
+    /// Read-only snapshot of this node's Raft cluster status and metrics.
+    ///
+    /// Reads directly from OpenRaft's watch channel without blocking write paths.
+    pub fn cluster_status(&self) -> RaftClusterStatus {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let role = if metrics.running_state.is_err() {
+            RaftRole::Shutdown
+        } else {
+            match metrics.state {
+                ServerState::Leader => RaftRole::Leader,
+                ServerState::Follower => RaftRole::Follower,
+                ServerState::Candidate => RaftRole::Candidate,
+                ServerState::Learner => RaftRole::Learner,
+                ServerState::Shutdown => RaftRole::Shutdown,
+            }
+        };
+
+        let voters: Vec<u64> = metrics.membership_config.voter_ids().collect();
+        let voter_set: BTreeSet<u64> = voters.iter().copied().collect();
+        let mut learners: Vec<u64> = metrics
+            .membership_config
+            .nodes()
+            .map(|(id, _)| *id)
+            .filter(|id| !voter_set.contains(id))
+            .collect();
+        learners.sort_unstable();
+        learners.dedup();
+
+        RaftClusterStatus {
+            node_id: metrics.id,
+            role,
+            current_term: metrics.current_term,
+            current_leader: metrics.current_leader,
+            last_log_index: metrics.last_log_index,
+            last_applied_index: metrics.last_applied.map(|log_id| log_id.index),
+            voters,
+            learners,
+        }
+    }
+
+    /// Add a non-voting learner node to the cluster.
+    ///
+    /// Records `(id, addr)` in `self.addrs` before invoking OpenRaft so replication
+    /// can connect immediately, and rolls back the address book on failure unless
+    /// `id` has already become a cluster member in local metrics.
+    pub async fn add_learner(
+        &self,
+        id: u64,
+        addr: String,
+        blocking: bool,
+    ) -> Result<(), MembershipError> {
+        if addr.trim().is_empty() {
+            return Err(MembershipError::InvalidArgument(
+                "learner address must not be empty".into(),
+            ));
+        }
+
+        let prev_status = self.cluster_status();
+        let was_member = prev_status.voters.contains(&id) || prev_status.learners.contains(&id);
+        let prev_addr = self.addrs.get(id).await;
+
+        self.addrs.insert(id, addr.clone()).await;
+        match self
+            .raft
+            .add_learner(id, BasicNode { addr }, blocking)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let mapped = self.map_membership_error(err).await;
+                let cur_status = self.cluster_status();
+                let is_member =
+                    cur_status.voters.contains(&id) || cur_status.learners.contains(&id);
+                if !is_member {
+                    match prev_addr {
+                        Some(old) => self.addrs.insert(id, old).await,
+                        None => self.addrs.remove(id).await,
+                    }
+                } else if was_member && let Some(old) = prev_addr {
+                    self.addrs.insert(id, old).await;
+                }
+                Err(mapped)
+            }
+        }
+    }
+
+    /// Change the cluster voter set.
+    ///
+    /// Rejects an empty voter set with `MembershipError::InvalidArgument`.
+    /// When `retain == false`, removes addresses of nodes no longer in the voter
+    /// or learner sets from `self.addrs` after the change commits.
+    pub async fn change_membership(
+        &self,
+        voters: BTreeSet<u64>,
+        retain: bool,
+    ) -> Result<(), MembershipError> {
+        if voters.is_empty() {
+            return Err(MembershipError::InvalidArgument(
+                "voter set must not be empty".into(),
+            ));
+        }
+
+        if let Err(err) = self.raft.change_membership(voters, retain).await {
+            return Err(self.map_membership_error(err).await);
+        }
+
+        if !retain {
+            let status = self.cluster_status();
+            let mut keep: BTreeSet<u64> = status.voters.into_iter().collect();
+            keep.extend(status.learners);
+            for known_id in self.addrs.all().await.into_keys() {
+                if !keep.contains(&known_id) {
+                    self.addrs.remove(known_id).await;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Safely add a node as a learner, wait for catch-up, then promote it to voter.
+    pub async fn promote_or_add_voter(&self, id: u64, addr: String) -> Result<(), MembershipError> {
+        self.add_learner(id, addr, true).await?;
+        let mut voters: BTreeSet<u64> = self.cluster_status().voters.into_iter().collect();
+        voters.insert(id);
+        self.change_membership(voters, false).await
+    }
+
+    /// Remove a voter from the cluster, rejecting removal of the last remaining voter.
+    pub async fn remove_voter(&self, id: u64) -> Result<(), MembershipError> {
+        let mut voters: BTreeSet<u64> = self.cluster_status().voters.into_iter().collect();
+        voters.remove(&id);
+        if voters.is_empty() {
+            return Err(MembershipError::InvalidArgument(format!(
+                "cannot remove last voter {id}"
+            )));
+        }
+        self.change_membership(voters, false).await
+    }
+
+    async fn map_membership_error(
+        &self,
+        err: RaftError<TypeConfig, ClientWriteError<TypeConfig>>,
+    ) -> MembershipError {
+        match err {
+            RaftError::Fatal(fatal) => MembershipError::Unavailable(format!("raft fatal: {fatal}")),
+            RaftError::APIError(api_err) => match api_err {
+                ClientWriteError::ForwardToLeader(fwd) => {
+                    let mut hint = LeaderHint {
+                        leader_id: fwd.leader_id,
+                        addr: fwd.leader_node.as_ref().map(|n| n.addr.clone()),
+                    };
+                    if hint.addr.is_none()
+                        && let Some(leader_id) = hint.leader_id
+                    {
+                        hint.addr = self.addrs.get(leader_id).await;
+                    }
+                    MembershipError::NotLeader(hint)
+                }
+                ClientWriteError::ChangeMembershipError(e) => match e {
+                    ChangeMembershipError::EmptyMembership(_)
+                    | ChangeMembershipError::LearnerNotFound(_)
+                    | ChangeMembershipError::UnsupportedMembershipTransition(_)
+                    | ChangeMembershipError::NodeMetadataChanged(_)
+                    | ChangeMembershipError::UnprovenReadWriteIntersection(_)
+                    | ChangeMembershipError::WriteVoterWithoutReceiveLogs(_) => {
+                        MembershipError::InvalidArgument(e.to_string())
+                    }
+                    ChangeMembershipError::InProgress(_)
+                    | ChangeMembershipError::UncommittedLeaderLog(_) => {
+                        MembershipError::Unavailable(e.to_string())
+                    }
+                    ChangeMembershipError::UserDefined(_) => {
+                        MembershipError::Internal(e.to_string())
+                    }
+                },
+                ClientWriteError::LogEntryDiscarded(fwd) => MembershipError::Unavailable(format!(
+                    "membership log entry discarded (leader_id={:?})",
+                    fwd.leader_id
+                )),
+                ClientWriteError::PreconditionFailed(e) => {
+                    MembershipError::Internal(format!("membership precondition failed: {e}"))
+                }
+            },
+        }
     }
 
     /// Parse this node's socket address.
