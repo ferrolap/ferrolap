@@ -81,6 +81,16 @@ pub fn node_prefix() -> &'static [u8] {
     b"n/node/"
 }
 
+/// Secret 元数据键 `c/sec/{name}`。
+pub fn secret_key(name: &str) -> MetaKey {
+    catalog_key(b"c/sec/", name.as_bytes())
+}
+
+/// 全部 Secret 元数据键前缀（`c/sec/`）。
+pub fn secret_prefix() -> &'static [u8] {
+    b"c/sec/"
+}
+
 /// Routine Load job metadata key `l/rl/job/{job_id}`, using an 8-byte big-endian ID.
 pub fn routine_load_job_key(job_id: u64) -> MetaKey {
     catalog_key(b"l/rl/job/", &job_id.to_be_bytes())
@@ -196,6 +206,8 @@ mod tests {
             ),
         ] {
             assert_eq!(node_prefix(), b"n/node/");
+            assert_eq!(secret_prefix(), b"c/sec/");
+            assert_eq!(secret_key("s3_prod").as_slice(), b"c/sec/s3_prod");
             assert_eq!(routine_load_job_prefix(), b"l/rl/job/");
             assert_eq!(
                 routine_load_job_name_prefix(db),

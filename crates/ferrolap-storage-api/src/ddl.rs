@@ -223,6 +223,11 @@ impl<'a> DdlExecutor<'a> {
                     "ADMIN COMPACT TABLE must be executed by the session engine",
                 ));
             }
+            Ddl::CreateSecret { .. } | Ddl::DropSecret { .. } => {
+                return Err(Error::internal(
+                    "CREATE/DROP SECRET must be executed by the session engine",
+                ));
+            }
             Ddl::CreateExternalCatalog {
                 name,
                 if_not_exists,

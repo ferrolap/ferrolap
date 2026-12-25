@@ -50,7 +50,10 @@ use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, execut
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::variable::VarType;
-use ferrolap_catalog::{CatalogStore, DatabaseMeta, MetaStore, StoredView, ViewValidator};
+use ferrolap_catalog::{
+    CatalogStore, DatabaseMeta, EnvAndFileMasterKeyProvider, MasterKeyProvider, MetaStore,
+    StoredView, ViewValidator,
+};
 use ferrolap_common::{Error, ErrorKind, Result, SchedulingGroupId};
 use ferrolap_storage_api::{ScanPlan, SnapshotSet, TableFormat};
 use ferrolap_types::{align_batch_to_schema, result_schema_with_logical_types};
@@ -110,6 +113,14 @@ pub trait QueryExecutor: Send + Sync {
     ) -> Result<SendableRecordBatchStream>;
 }
 
+struct MasterKeyHolder(Arc<dyn MasterKeyProvider>);
+
+impl std::fmt::Debug for MasterKeyHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MasterKeyProvider([REDACTED])")
+    }
+}
+
 /// DataFusion executor with a memory pool shared by its statements.
 #[derive(Debug)]
 pub struct DataFusionExecutor {
@@ -117,8 +128,12 @@ pub struct DataFusionExecutor {
     metadata_cache: Arc<CountingMetadataCache>,
     /// 串行化存储根的检查与注册（见 [`ParquetScan`]）。
     storage_root: std::sync::Mutex<()>,
-    /// `storage.files_allowed_dirs`。空列表表示拒绝 `FILES()`。
+    /// `storage.files_allowed_dirs`。空列表表示拒绝本地 `FILES()`。
     files_allowed_dirs: std::sync::Arc<[std::path::PathBuf]>,
+    /// 主密钥提供方（供 `FILES()` 解析 S3 Secret 凭据）。
+    master_key_provider: MasterKeyHolder,
+    /// 测试注入的默认 S3 凭据（未显式传 `credential` 时替代进程环境变量，避免并行测试改 env）。
+    default_s3_credentials: Option<ferrolap_storage_api::s3::Credentials>,
     /// 覆盖 DataFusion `target_partitions`。`None` 时沿用其默认值（进程并行度）。
     target_partitions: Option<usize>,
 }
@@ -174,6 +189,8 @@ impl DataFusionExecutor {
             metadata_cache: counting,
             storage_root: std::sync::Mutex::new(()),
             files_allowed_dirs: std::sync::Arc::from([]),
+            master_key_provider: MasterKeyHolder(Arc::new(EnvAndFileMasterKeyProvider::new(None))),
+            default_s3_credentials: None,
             target_partitions: None,
         }
     }
@@ -195,6 +212,36 @@ impl DataFusionExecutor {
     pub fn with_files_allowed_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
         self.files_allowed_dirs = dirs.into();
         self
+    }
+
+    /// 设置 `FILES()` 读取 S3 Secret 时使用的主密钥提供方。
+    pub fn with_master_key_provider(mut self, provider: Arc<dyn MasterKeyProvider>) -> Self {
+        self.master_key_provider = MasterKeyHolder(provider);
+        self
+    }
+
+    /// 原地替换 `FILES()` 读取 S3 Secret 时使用的主密钥提供方。
+    pub fn set_master_key_provider(&mut self, provider: Arc<dyn MasterKeyProvider>) {
+        self.master_key_provider = MasterKeyHolder(provider);
+    }
+
+    /// 测试辅助：为未指定 `credential` 的 `FILES('path'='s3://...')` 注入默认 S3 凭据。
+    #[doc(hidden)]
+    pub fn with_default_s3_credentials(
+        mut self,
+        credentials: ferrolap_storage_api::s3::Credentials,
+    ) -> Self {
+        self.default_s3_credentials = Some(credentials);
+        self
+    }
+
+    /// 测试辅助：原地注入未指定 `credential` 时的默认 S3 凭据。
+    #[doc(hidden)]
+    pub fn set_default_s3_credentials(
+        &mut self,
+        credentials: ferrolap_storage_api::s3::Credentials,
+    ) {
+        self.default_s3_credentials = Some(credentials);
     }
 
     /// 走 [`ParquetScan`] 时，把 `source.objects` 绑定到共享 `RuntimeEnv` 的存储根。
@@ -388,18 +435,19 @@ impl DataFusionExecutor {
         mysql_functions::rewrite_intervals(query)?;
         mysql_functions::rewrite_collate(query)?;
         self.bind_storage_root(&source)?;
+        let metadata = source.metadata;
         // Boxed: binding may plan views, which keeps the caller's future small.
         let (mut schemas, snapshots) = Box::pin(catalog::bind_tables(
             &session, database, source, references, None,
         ))
         .await?;
-        files::bind_files(
-            query,
-            &session,
-            database,
-            &self.files_allowed_dirs,
-            &mut schemas,
-        )?;
+        let bind_ctx = files::FilesBindContext {
+            allowed: &self.files_allowed_dirs,
+            metadata,
+            master_key_provider: self.master_key_provider.0.as_ref(),
+            default_s3_credentials: self.default_s3_credentials.as_ref(),
+        };
+        files::bind_files(query, &session, database, &bind_ctx, &mut schemas).await?;
         ctx.snapshots = Arc::new(snapshots);
         identifiers::rewrite(query, database, &schemas, &session.state())?;
         Ok(session)

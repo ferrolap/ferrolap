@@ -56,6 +56,7 @@ mod catalog_record;
 mod ddl;
 mod external;
 mod node;
+mod secret;
 
 pub use catalog::{
     CatalogStore, HeadPrefix, MetaCatalogStore, ViewValidator, normalize_table_name,
@@ -82,9 +83,14 @@ pub use keys::{
     external_catalog_name_key, node_key, node_prefix, orphan_database_key, orphan_table_key,
     routine_load_job_key, routine_load_job_name_key, routine_load_job_name_prefix,
     routine_load_job_prefix, routine_load_progress_key, routine_load_progress_prefix,
-    schema_history_key, table_key, table_name_key,
+    schema_history_key, secret_key, secret_prefix, table_key, table_name_key,
 };
 pub use node::{
     BuildInfo, DEFAULT_NODE_LEASE_TTL, NodeAddrs, NodeInfo, NodeRegistry, NodeResources, NodeState,
     RoleSet, decode_node_info, encode_node_info,
+};
+pub use secret::{
+    EnvAndFileMasterKeyProvider, EnvelopeCipher, KafkaSecretPayload, MASTER_KEY_ENV, MasterKey,
+    MasterKeyProvider, S3SecretPayload, SECRET_FORMAT_VERSION, SecretKind, SecretMeta,
+    SecretPayload, SecretRecord, SecretStore, StaticMasterKeyProvider, validate_secret_name,
 };
