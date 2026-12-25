@@ -869,3 +869,130 @@ async fn fix_284_decimal_identity_partition_filters_and_metadata_display() {
     drop(conn);
     drop(server);
 }
+
+/// #284：读取服务端 Iceberg 裁剪计数（manifests_total, manifests_pruned, files_total, files_pruned）。
+fn fix_284_prune_counters(server: &Server) -> [u64; 4] {
+    let snap = server.engine_handle().ops_metrics().iceberg_snapshot();
+    [snap[0], snap[1], snap[2], snap[3]]
+}
+
+fn fix_284_delta(before: [u64; 4], after: [u64; 4]) -> [u64; 4] {
+    [
+        after[0] - before[0],
+        after[1] - before[1],
+        after[2] - before[2],
+        after[3] - before[3],
+    ]
+}
+
+/// #284：decimal identity 分区（manifest 分区字段不带 decimal 逻辑类型，按 fixed 存储）
+/// 过滤结果正确，且裁剪计数符合预期；同时覆盖 NOT / OR / IS NULL 组合谓词。
+#[tokio::test]
+async fn fix_284_decimal_partition_fixed_without_logical_type_and_pruning_counts() {
+    let scratch = ScratchDir::new("decfix");
+    let cfg_path = scratch.config_path();
+    let server = start_server(&cfg_path);
+    let addr = server.listen(&listen_cfg(&cfg_path)).expect("listen");
+    let mut conn = connect(addr).await;
+
+    let wh = MaterializedWarehouse::new(true);
+    conn.query_drop(format!(
+        "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+        wh.path_str()
+    ))
+    .await
+    .expect("create ice");
+
+    // (谓词, 期望 id, 期望被排除的文件数)
+    // 每个数据文件单独一个 manifest，因此被排除文件数 = manifests_pruned + files_pruned。
+    let cases: &[(&str, &[&str], u64)] = &[
+        ("amount = 12.34", &["1"], 3),
+        ("amount = -12.34", &["2"], 3),
+        ("amount = 50.00", &["3"], 3),
+        ("amount = 0.00", &["4"], 3),
+        ("amount = 99.99", &[], 4),
+        ("amount < 0", &["2"], 3),
+        ("amount <= 0", &["2", "4"], 2),
+        ("amount > 0", &["1", "3"], 2),
+        ("amount >= 12.34", &["1", "3"], 2),
+        ("amount <> 0", &["1", "2", "3"], 1),
+        ("amount BETWEEN -12.34 AND 12.34", &["1", "2", "4"], 1),
+        // IN 列表含负数字面量（一元负号表达式）时不识别为 IN 合取项，保守不裁剪。
+        ("amount IN (-12.34, 50.00)", &["2", "3"], 0),
+        // 实测：有匹配值的 IN 在 manifest 摘要与文件级均未裁剪（保守，结果仍正确）。
+        ("amount IN (12.34, 50.00)", &["1", "3"], 0),
+        ("amount IN (7.77, 8.88)", &[], 4),
+        // NOT 被改写为反向比较，可以裁剪；OR 不拆为合取项，不裁剪。
+        ("NOT (amount = 12.34)", &["2", "3", "4"], 1),
+        ("amount = 12.34 OR amount = -12.34", &["1", "2"], 0),
+        ("NOT (amount < 0)", &["1", "3", "4"], 1),
+        ("NOT (amount > 0)", &["2", "4"], 2),
+        // 所有分区值非 NULL。
+        ("amount IS NULL", &[], 4),
+        ("amount IS NOT NULL", &["1", "2", "3", "4"], 0),
+        ("amount IS NOT NULL AND amount < 0", &["2"], 3),
+        ("amount IS NULL OR amount = 50.00", &["3"], 0),
+    ];
+
+    for table in ["dec_part", "dec_part_fixed"] {
+        let full = query_rows(
+            &mut conn,
+            &format!("SELECT id, amount FROM ice.ns.{table} ORDER BY id"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{table} full scan failed: {e:?}"));
+        assert_eq!(
+            full,
+            vec![
+                vec!["1".to_owned(), "12.34".to_owned()],
+                vec!["2".to_owned(), "-12.34".to_owned()],
+                vec!["3".to_owned(), "50.00".to_owned()],
+                vec!["4".to_owned(), "0.00".to_owned()],
+            ],
+            "{table} full scan"
+        );
+
+        for (pred, want, want_excluded) in cases {
+            let sql = format!("SELECT id FROM ice.ns.{table} WHERE {pred} ORDER BY id");
+            let before = fix_284_prune_counters(&server);
+            let rows = query_rows(&mut conn, &sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql} failed: {e:?}"));
+            let delta = fix_284_delta(before, fix_284_prune_counters(&server));
+            let ids: Vec<String> = rows.into_iter().map(|r| r[0].clone()).collect();
+            let want_ids: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(ids, want_ids, "{sql}");
+            let excluded = delta[1] + delta[3];
+            assert_eq!(
+                excluded, *want_excluded,
+                "{sql}: excluded files (manifests_pruned + files_pruned), counters delta {delta:?}"
+            );
+            assert_eq!(
+                delta[0], 4,
+                "{sql}: manifests_total delta, counters delta {delta:?}"
+            );
+        }
+
+        for meta in ["$partitions", "$files"] {
+            let rows = query_rows(
+                &mut conn,
+                &format!("SELECT partition FROM ice.ns.{table}{meta}"),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{table}{meta} failed: {e:?}"));
+            let mut parts: Vec<String> = rows.into_iter().map(|r| r[0].clone()).collect();
+            parts.sort();
+            let mut want = vec![
+                "{\"amount\":\"12.34\"}".to_owned(),
+                "{\"amount\":\"-12.34\"}".to_owned(),
+                "{\"amount\":\"50.00\"}".to_owned(),
+                "{\"amount\":\"0.00\"}".to_owned(),
+            ];
+            want.sort();
+            assert_eq!(parts, want, "{table}{meta} decimal text");
+        }
+    }
+
+    drop(conn);
+    drop(server);
+}

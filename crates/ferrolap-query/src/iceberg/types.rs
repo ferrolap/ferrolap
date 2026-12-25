@@ -100,6 +100,12 @@ pub enum IcebergFileFormat {
     Other,
 }
 
+/// Prefix marking a raw binary partition value (bytes / fixed, or a decimal
+/// whose scale is unknown) whose bytes are kept as hex until the table metadata
+/// tells whether the partition field is decimal (#284). The marker starts with a
+/// control character, so it never collides with a displayed partition value.
+pub(crate) const RAW_PARTITION_PREFIX: &str = "\u{1e}raw:";
+
 /// Diagnostic counters for partition / stats pruning (M9-2B).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PruneMetrics {

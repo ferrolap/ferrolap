@@ -9,7 +9,9 @@ use ferrolap_common::Result;
 use serde_json::Value;
 
 use super::meta::{IcebergPartitionSpec, IcebergTableMetadata};
-use super::types::{DataFileEntry, ManifestContent, ManifestFileEntry, PruneMetrics};
+use super::types::{
+    DataFileEntry, ManifestContent, ManifestFileEntry, PruneMetrics, RAW_PARTITION_PREFIX,
+};
 
 /// Decode one Iceberg single-value binary bound into a comparable scalar.
 ///
@@ -1137,6 +1139,10 @@ fn partition_value_contradicts(
     let Some(raw) = partition.get(&field.name) else {
         return false;
     };
+    if raw.starts_with(RAW_PARTITION_PREFIX) {
+        // #284: undecoded binary partition value; unknown, never prune.
+        return false;
+    }
     let source_type = field_types.get(&field.source_id);
 
     match conjunct {
@@ -1302,10 +1308,6 @@ fn partition_value_contradicts(
 // ---------------------------------------------------------------------------
 // #284: decimal partition values
 // ---------------------------------------------------------------------------
-
-/// Prefix written by the Avro manifest reader for binary partition values
-/// (bytes / fixed) whose meaning depends on the partition field type.
-const RAW_PARTITION_PREFIX: &str = "\u{1e}raw:";
 
 /// A decimal number as an unscaled integer with its scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1582,8 +1584,8 @@ pub fn normalize_partition_values(
                 continue;
             };
             let Some(bytes) = hex_decode(hex) else {
-                // Malformed marker: drop the value so pruning stays conservative.
-                *value = String::new();
+                // Malformed marker: the value is unknown. Keep the marker so
+                // pruning never treats it as NULL or as a comparable value.
                 continue;
             };
             let decimal = spec.and_then(|spec| {
@@ -1591,8 +1593,11 @@ pub fn normalize_partition_values(
                 source_decimal_params(field, &field_types)
             });
             *value = match decimal {
-                Some((_, scale)) => format_decimal_partition_bytes(&bytes, scale)
-                    .unwrap_or_else(|| legacy_bytes_display(&bytes)),
+                Some((_, scale)) => match format_decimal_partition_bytes(&bytes, scale) {
+                    Some(text) => text,
+                    // Undecodable decimal bytes: keep the marker (unknown).
+                    None => continue,
+                },
                 None => legacy_bytes_display(&bytes),
             };
         }
@@ -2121,6 +2126,102 @@ mod tests {
         assert_eq!(
             decode_bound(&[0xfb, 0x2e], &json!("decimal(10,2)")),
             Some(ScalarValue::Decimal128(Some(-1234), 10, 2))
+        );
+    }
+
+    #[test]
+    fn fix_284_undecodable_marked_partition_value_is_never_pruned() {
+        use datafusion::logical_expr::{col, lit};
+        let metadata = super::super::parse_metadata_json(
+            br#"{
+              "format-version": 2,
+              "location": "file:///tmp/t",
+              "current-schema-id": 0,
+              "schemas": [{"schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": false, "type": "long"},
+                {"id": 2, "name": "amount", "required": false, "type": "decimal(10, 2)"}
+              ]}],
+              "default-spec-id": 0,
+              "partition-specs": [{"spec-id": 0, "fields": [
+                {"source-id": 2, "field-id": 1000, "name": "amount", "transform": "identity"}
+              ]}],
+              "current-snapshot-id": 10,
+              "snapshots": [{"snapshot-id": 10, "manifest-list": "x", "schema-id": 0}]
+            }"#,
+        )
+        .unwrap();
+        let file = |path: &str, value: &str| super::super::types::DataFileEntry {
+            content: super::super::types::DataFileContent::Data,
+            file_path: path.to_owned(),
+            file_format: super::super::types::IcebergFileFormat::Parquet,
+            record_count: 1,
+            file_size_in_bytes: 1,
+            sequence_number: 1,
+            equality_ids: Vec::new(),
+            partition: BTreeMap::from([("amount".to_owned(), value.to_owned())]),
+            lower_bounds: BTreeMap::new(),
+            upper_bounds: BTreeMap::new(),
+            value_counts: BTreeMap::new(),
+            null_value_counts: BTreeMap::new(),
+        };
+        let manifest = super::super::types::ManifestFileEntry {
+            manifest_path: "m".to_owned(),
+            manifest_length: 1,
+            partition_spec_id: 0,
+            content: super::super::types::ManifestContent::Data,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: None,
+            added_files_count: Some(3),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            partitions: Vec::new(),
+        };
+        // 标记后的十六进制非法；17 字节超出 decimal 解码上限。
+        let too_long = format!("{RAW_PARTITION_PREFIX}{}", "01".repeat(17));
+        let bad_hex = format!("{RAW_PARTITION_PREFIX}zz");
+        let mut files = vec![
+            file("bad-hex.parquet", &bad_hex),
+            file("too-long.parquet", &too_long),
+            file("ok.parquet", &format!("{RAW_PARTITION_PREFIX}04d2")),
+        ];
+        normalize_partition_values(&metadata, 0, &mut files);
+        assert_eq!(files[0].partition["amount"], bad_hex);
+        assert_eq!(files[1].partition["amount"], too_long);
+        assert_eq!(files[2].partition["amount"], "12.34");
+
+        let map = BTreeMap::from([("m".to_owned(), files)]);
+        let kept = |filters: &[Expr]| -> Vec<String> {
+            let mut paths: Vec<String> =
+                prune_files(&metadata, std::slice::from_ref(&manifest), &map, filters)
+                    .unwrap()
+                    .data_files
+                    .iter()
+                    .map(|f| f.file_path.clone())
+                    .collect();
+            paths.sort();
+            paths
+        };
+        let all = vec![
+            "bad-hex.parquet".to_owned(),
+            "ok.parquet".to_owned(),
+            "too-long.parquet".to_owned(),
+        ];
+        // IS NOT NULL：未知值不能被当作 NULL 裁掉；已解码的非 NULL 值保留。
+        assert_eq!(kept(&[col("amount").is_not_null()]), all);
+        // IS NULL：未知值必须保留；已解码的非 NULL 值 12.34 可以裁掉。
+        assert_eq!(
+            kept(&[col("amount").is_null()]),
+            vec!["bad-hex.parquet".to_owned(), "too-long.parquet".to_owned()]
+        );
+        // 等值：正常值 12.34 的文件保留，未知值文件也保留。
+        let eq = ScalarValue::Decimal128(Some(1234), 10, 2);
+        assert_eq!(kept(&[col("amount").eq(lit(eq.clone()))]), all);
+        // 等值 99.99 不匹配已解码的 12.34：该文件被裁掉，未知值文件仍保留。
+        let other = ScalarValue::Decimal128(Some(9999), 10, 2);
+        assert_eq!(
+            kept(&[col("amount").eq(lit(other))]),
+            vec!["bad-hex.parquet".to_owned(), "too-long.parquet".to_owned()]
         );
     }
 }

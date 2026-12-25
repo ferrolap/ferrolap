@@ -12,6 +12,7 @@ use apache_avro::{Reader, Schema, Writer};
 use ferrolap_common::{Error, Result};
 
 use super::manifest::IcebergManifestReader;
+use super::types::RAW_PARTITION_PREFIX;
 
 /// Avro Object Container File magic used by Iceberg manifests.
 pub fn looks_like_avro(bytes: &[u8]) -> bool {
@@ -178,12 +179,6 @@ fn parse_partitions(value: Option<Value>) -> Vec<PartitionFieldSummary> {
         })
         .collect()
 }
-
-/// Prefix marking a raw binary partition value (bytes / fixed without a decimal
-/// logical type) whose bytes are kept as hex until the table metadata tells
-/// whether the partition field is decimal (#284). The marker is a control
-/// character, so it never collides with a displayed partition value.
-pub(crate) const RAW_PARTITION_PREFIX: &str = "\u{1e}raw:";
 
 /// Scale of every `data_file.partition` field whose Avro type is a decimal
 /// logical type, keyed by partition field name.
