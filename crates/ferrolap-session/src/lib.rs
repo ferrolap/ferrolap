@@ -79,6 +79,7 @@ mod distributed_sql;
 mod dml;
 mod insert;
 mod manifest_merge;
+mod routine_load;
 
 #[derive(Clone, Copy)]
 enum Admission {
@@ -174,6 +175,7 @@ pub struct Engine {
     ops: Arc<OpsMetrics>,
     query_slots: Semaphore,
     load_slots: Arc<Semaphore>,
+    background_load_slots: Arc<Semaphore>,
     max_concurrent_queries: usize,
     queue_timeout: Duration,
     query_timeout: Duration,
@@ -457,6 +459,12 @@ impl Engine {
                 "server.max_concurrent_loads exceeds the semaphore limit",
             ));
         }
+        let background_loads = config.server.max_concurrent_background_loads;
+        if background_loads > Semaphore::MAX_PERMITS {
+            return Err(Error::invalid_argument(
+                "server.max_concurrent_background_loads exceeds the semaphore limit",
+            ));
+        }
         let txn_timeout = parse_duration(&config.storage.txn_timeout)?;
         let orphan_grace_period = parse_duration(&config.storage.orphan_grace_period)?;
         let gc_clock_skew_margin = parse_duration(&config.storage.gc_clock_skew_margin)?;
@@ -574,6 +582,7 @@ impl Engine {
             ops,
             query_slots: Semaphore::new(concurrency),
             load_slots: Arc::new(Semaphore::new(loads)),
+            background_load_slots: Arc::new(Semaphore::new(background_loads)),
             max_concurrent_queries: concurrency,
             queue_timeout: parse_duration(&config.server.queue_timeout)?,
             query_timeout: parse_duration(&config.query.query_timeout)?,
@@ -659,6 +668,24 @@ impl Engine {
                 "server.max_concurrent_loads is full",
             )
         })
+    }
+
+    /// 占用一个后台导入（Routine Load）名额，与同步 `max_concurrent_loads` 隔离。
+    pub fn try_acquire_background_load_slot(&self) -> Result<OwnedSemaphorePermit> {
+        self.background_load_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                Error::new(
+                    ErrorKind::ResourceExhausted,
+                    "server.max_concurrent_background_loads is full",
+                )
+            })
+    }
+
+    /// 返回后台导入并发信号量供 Routine Load 调度器共享。
+    pub fn background_load_slots(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.background_load_slots)
     }
 
     /// 非阻塞地拒绝新的后台任务和清理提交，不 join 工作线程。
@@ -1840,6 +1867,9 @@ impl EmbeddedSession<'_> {
                 let names_list = rows.into_iter().map(|meta| meta.name).collect();
                 names("Catalog", names_list)
             }
+            ParsedStatement::RoutineLoad(stmt) => {
+                routine_load::execute_routine_load(engine, current.as_deref(), stmt).await
+            }
             ParsedStatement::ShowComputeNodes => show::show_compute_nodes(engine).await,
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
@@ -2126,6 +2156,7 @@ impl EmbeddedSession<'_> {
             ParsedStatement::Ddl(_)
             | ParsedStatement::ShowTableStatus(_)
             | ParsedStatement::ShowExternalCatalogs
+            | ParsedStatement::RoutineLoad(_)
             | ParsedStatement::ShowComputeNodes => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
