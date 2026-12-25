@@ -2794,6 +2794,8 @@ mod gui_compat_tests;
 #[cfg(test)]
 mod information_schema_tests;
 #[cfg(test)]
+mod issue268_row_dml_literal_tests;
+#[cfg(test)]
 mod issue_274_tests;
 #[cfg(test)]
 mod jdbc_metadata_coverage_tests;
@@ -2811,6 +2813,8 @@ mod m9_4b_tests;
 mod m9_5b_tests;
 #[cfg(test)]
 mod m9_7a_tests;
+#[cfg(test)]
+mod m9_9a_tests;
 #[cfg(test)]
 mod m9_iceberg_tests;
 #[cfg(test)]

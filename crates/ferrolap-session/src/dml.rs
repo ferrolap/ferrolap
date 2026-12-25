@@ -269,39 +269,71 @@ fn project_pk_columns(table: &TableMeta, batch: &RecordBatch) -> Result<RecordBa
         .map_err(|error| Error::internal(format!("UPDATE keys: {error}")))
 }
 
+/// A SQL literal accepted by primary-key UPDATE / DELETE / REPLACE INTO.
+///
+/// Numbers keep the type the INSERT planner gives them: integers that fit
+/// `i64` are `Int64`, larger unsigned integers are `UInt64`, and every other
+/// numeric literal (decimals, exponents) is `Float64`. Conversion to the
+/// column type then uses the same Arrow cast as INSERT (see [`lit_to_array`]).
 #[derive(Clone, Debug)]
 enum Lit {
     Int64(i64),
+    UInt64(u64),
+    Float64(f64),
     Utf8(String),
+    Binary(Vec<u8>),
     Bool(bool),
     Null,
 }
 
+/// Convert one literal to `len` copies of the column type.
+///
+/// The literal is first materialised in its own Arrow type and then cast to
+/// the column type with `safe = false`, which is what the INSERT planner does
+/// when it casts VALUES columns to the target table schema. Values INSERT
+/// rejects (out-of-range integers, invalid dates, incompatible types) are
+/// therefore rejected here as well, with `InvalidArgument` (1210).
+fn lit_to_array(lit: &Lit, data_type: &arrow::datatypes::DataType, len: usize) -> Result<ArrayRef> {
+    use arrow::array::{
+        BinaryArray, BooleanArray, Float64Array, Int64Array, StringArray, UInt64Array,
+        new_null_array,
+    };
+    use arrow::compute::CastOptions;
+    use arrow::datatypes::DataType;
+    let source: ArrayRef = match lit {
+        Lit::Null => return Ok(new_null_array(data_type, len)),
+        Lit::Int64(v) => Arc::new(Int64Array::from(vec![*v; len])),
+        Lit::UInt64(v) => Arc::new(UInt64Array::from(vec![*v; len])),
+        Lit::Float64(v) => Arc::new(Float64Array::from(vec![*v; len])),
+        Lit::Utf8(text) => Arc::new(StringArray::from(vec![text.as_str(); len])),
+        Lit::Binary(bytes) => Arc::new(BinaryArray::from(vec![bytes.as_slice(); len])),
+        Lit::Bool(flag) => Arc::new(BooleanArray::from(vec![*flag; len])),
+    };
+    if source.data_type() == data_type {
+        return Ok(source);
+    }
+    // Keep the previous message for integers that do not fit INT.
+    if let (Lit::Int64(v), DataType::Int32) = (lit, data_type)
+        && i32::try_from(*v).is_err()
+    {
+        return Err(Error::invalid_argument(format!(
+            "integer literal {v} does not fit INT"
+        )));
+    }
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    arrow::compute::cast_with_options(source.as_ref(), data_type, &options).map_err(|error| {
+        Error::invalid_argument(format!(
+            "cannot convert literal to column type {data_type:?}: {error}"
+        ))
+    })
+}
+
 impl Lit {
     fn to_array(&self, data_type: &arrow::datatypes::DataType, len: usize) -> Result<ArrayRef> {
-        use arrow::array::{BooleanArray, Int32Array, Int64Array, StringArray, new_null_array};
-        use arrow::datatypes::DataType;
-        match (self, data_type) {
-            (Lit::Int64(v), DataType::Int64) => {
-                Ok(Arc::new(Int64Array::from(vec![*v; len])) as ArrayRef)
-            }
-            (Lit::Int64(v), DataType::Int32) => {
-                let narrowed = i32::try_from(*v).map_err(|_| {
-                    Error::invalid_argument(format!("integer literal {v} does not fit INT"))
-                })?;
-                Ok(Arc::new(Int32Array::from(vec![narrowed; len])) as ArrayRef)
-            }
-            (Lit::Utf8(text), DataType::Utf8) => {
-                Ok(Arc::new(StringArray::from(vec![text.as_str(); len])) as ArrayRef)
-            }
-            (Lit::Bool(flag), DataType::Boolean) => {
-                Ok(Arc::new(BooleanArray::from(vec![*flag; len])) as ArrayRef)
-            }
-            (Lit::Null, dt) => Ok(new_null_array(dt, len)),
-            _ => Err(Error::invalid_argument(
-                "literal type mismatch for UPDATE/DELETE key or SET value".to_string(),
-            )),
-        }
+        lit_to_array(self, data_type, len)
     }
 }
 
@@ -399,38 +431,17 @@ fn build_replace_batches(
         row_lits.push(materialized);
     }
 
-    // Same-statement duplicate primary keys: keep the last row.
-    let pk_ords: Vec<usize> = table
-        .primary_key
-        .iter()
-        .map(|id| {
-            table
-                .columns
-                .iter()
-                .position(|column| column.id == *id)
-                .ok_or_else(|| Error::internal(format!("unknown primary key column {}", id.0)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut deduped: Vec<Vec<Lit>> = Vec::new();
-    let mut seen: BTreeMap<Vec<LitKey>, usize> = BTreeMap::new();
-    for row in row_lits {
-        let key: Vec<LitKey> = pk_ords.iter().map(|&i| LitKey::from(&row[i])).collect();
-        if let Some(prev) = seen.get(&key).copied() {
-            deduped[prev] = row;
-        } else {
-            seen.insert(key, deduped.len());
-            deduped.push(row);
-        }
-    }
-
-    let n = deduped.len();
+    let n = row_lits.len();
     let mut columns = Vec::with_capacity(schema.fields().len());
     for (col_idx, field) in schema.fields().iter().enumerate() {
-        let lits: Vec<&Lit> = deduped.iter().map(|row| &row[col_idx]).collect();
+        let lits: Vec<&Lit> = row_lits.iter().map(|row| &row[col_idx]).collect();
         columns.push(lits_to_array(&lits, field.data_type(), n)?);
     }
-    let upserts = RecordBatch::try_new(Arc::clone(schema), columns)
+    let rows = RecordBatch::try_new(Arc::clone(schema), columns)
         .map_err(|error| Error::invalid_argument(format!("REPLACE INTO row: {error}")))?;
+    // Same-statement duplicate primary keys: keep the last row, compared on the
+    // converted key values so that e.g. `1` and `'1'` name the same INT key.
+    let upserts = dedup_replace_rows(table, rows)?;
     let deletes = RecordBatch::new_empty(Arc::clone(schema));
     Ok((upserts, deletes))
 }
@@ -472,23 +483,50 @@ fn replace_column_indices(table: &TableMeta, columns: &[ObjectName]) -> Result<V
     Ok(indices)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum LitKey {
-    Int64(i64),
-    Utf8(String),
-    Bool(bool),
-    Null,
-}
-
-impl LitKey {
-    fn from(lit: &Lit) -> Self {
-        match lit {
-            Lit::Int64(v) => Self::Int64(*v),
-            Lit::Utf8(v) => Self::Utf8(v.clone()),
-            Lit::Bool(v) => Self::Bool(*v),
-            Lit::Null => Self::Null,
+/// Keep the last row for each primary key inside one REPLACE INTO statement.
+fn dedup_replace_rows(table: &TableMeta, batch: RecordBatch) -> Result<RecordBatch> {
+    use arrow::array::UInt32Array;
+    use arrow::row::{RowConverter, SortField};
+    if batch.num_rows() <= 1 {
+        return Ok(batch);
+    }
+    let keys = project_pk_columns(table, &batch)?;
+    let converter = RowConverter::new(
+        keys.schema()
+            .fields()
+            .iter()
+            .map(|field| SortField::new(field.data_type().clone()))
+            .collect(),
+    )
+    .map_err(|error| Error::internal(format!("REPLACE INTO keys: {error}")))?;
+    let encoded = converter
+        .convert_columns(keys.columns())
+        .map_err(|error| Error::internal(format!("REPLACE INTO keys: {error}")))?;
+    let mut order: Vec<u32> = Vec::with_capacity(batch.num_rows());
+    let mut seen: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    for index in 0..batch.num_rows() {
+        let key = encoded.row(index).as_ref().to_vec();
+        if let Some(&position) = seen.get(&key) {
+            order[position] = index as u32;
+        } else {
+            seen.insert(key, order.len());
+            order.push(index as u32);
         }
     }
+    if order.len() == batch.num_rows() {
+        return Ok(batch);
+    }
+    let indices = UInt32Array::from(order);
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            arrow::compute::take(column.as_ref(), &indices, None)
+                .map_err(|error| Error::internal(format!("REPLACE INTO rows: {error}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new(batch.schema(), columns)
+        .map_err(|error| Error::internal(format!("REPLACE INTO rows: {error}")))
 }
 
 fn lits_to_array(
@@ -496,79 +534,20 @@ fn lits_to_array(
     data_type: &arrow::datatypes::DataType,
     len: usize,
 ) -> Result<ArrayRef> {
-    use arrow::array::{BooleanBuilder, Int32Builder, Int64Builder, StringBuilder};
-    use arrow::datatypes::DataType;
     assert_eq!(lits.len(), len);
-    match data_type {
-        DataType::Int64 => {
-            let mut builder = Int64Builder::with_capacity(len);
-            for lit in lits {
-                match lit {
-                    Lit::Int64(v) => builder.append_value(*v),
-                    Lit::Null => builder.append_null(),
-                    _ => {
-                        return Err(Error::invalid_argument(
-                            "literal type mismatch for REPLACE INTO value".to_string(),
-                        ));
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()) as ArrayRef)
-        }
-        DataType::Int32 => {
-            let mut builder = Int32Builder::with_capacity(len);
-            for lit in lits {
-                match lit {
-                    Lit::Int64(v) => {
-                        let narrowed = i32::try_from(*v).map_err(|_| {
-                            Error::invalid_argument(format!("integer literal {v} does not fit INT"))
-                        })?;
-                        builder.append_value(narrowed);
-                    }
-                    Lit::Null => builder.append_null(),
-                    _ => {
-                        return Err(Error::invalid_argument(
-                            "literal type mismatch for REPLACE INTO value".to_string(),
-                        ));
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()) as ArrayRef)
-        }
-        DataType::Utf8 => {
-            let mut builder = StringBuilder::with_capacity(len, len * 8);
-            for lit in lits {
-                match lit {
-                    Lit::Utf8(text) => builder.append_value(text.as_str()),
-                    Lit::Null => builder.append_null(),
-                    _ => {
-                        return Err(Error::invalid_argument(
-                            "literal type mismatch for REPLACE INTO value".to_string(),
-                        ));
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()) as ArrayRef)
-        }
-        DataType::Boolean => {
-            let mut builder = BooleanBuilder::with_capacity(len);
-            for lit in lits {
-                match lit {
-                    Lit::Bool(flag) => builder.append_value(*flag),
-                    Lit::Null => builder.append_null(),
-                    _ => {
-                        return Err(Error::invalid_argument(
-                            "literal type mismatch for REPLACE INTO value".to_string(),
-                        ));
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()) as ArrayRef)
-        }
-        other => Err(Error::invalid_argument(format!(
-            "REPLACE INTO unsupported column type {other:?}"
-        ))),
+    if lits.is_empty() {
+        return Ok(arrow::array::new_empty_array(data_type));
     }
+    let arrays = lits
+        .iter()
+        .map(|lit| lit_to_array(lit, data_type, 1))
+        .collect::<Result<Vec<_>>>()?;
+    let refs = arrays
+        .iter()
+        .map(|array| array.as_ref())
+        .collect::<Vec<_>>();
+    arrow::compute::concat(&refs)
+        .map_err(|error| Error::invalid_argument(format!("REPLACE INTO row: {error}")))
 }
 
 fn ensure_pk_dml_table(table: &TableMeta) -> Result<()> {
@@ -886,7 +865,10 @@ fn build_single_column_keys(
 fn same_lit(left: &Lit, right: &Lit) -> bool {
     match (left, right) {
         (Lit::Int64(a), Lit::Int64(b)) => a == b,
+        (Lit::UInt64(a), Lit::UInt64(b)) => a == b,
+        (Lit::Float64(a), Lit::Float64(b)) => a == b,
         (Lit::Utf8(a), Lit::Utf8(b)) => a == b,
+        (Lit::Binary(a), Lit::Binary(b)) => a == b,
         (Lit::Bool(a), Lit::Bool(b)) => a == b,
         (Lit::Null, Lit::Null) => true,
         _ => false,
@@ -971,10 +953,11 @@ fn sql_column(expr: &SqlExpr, pk_names: &[&str]) -> Option<usize> {
 fn sql_literal(expr: &SqlExpr) -> Option<Lit> {
     match expr {
         SqlExpr::Value(ValueWithSpan { value, .. }) => match value {
-            Value::Number(text, _) => text.parse::<i64>().ok().map(Lit::Int64),
+            Value::Number(text, _) => parse_number_literal(text, false),
             Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
                 Some(Lit::Utf8(text.clone()))
             }
+            Value::HexStringLiteral(text) => decode_hex_literal(text).map(Lit::Binary),
             Value::Null => Some(Lit::Null),
             Value::Boolean(flag) => Some(Lit::Bool(*flag)),
             _ => None,
@@ -982,10 +965,49 @@ fn sql_literal(expr: &SqlExpr) -> Option<Lit> {
         SqlExpr::UnaryOp {
             op: sqlparser::ast::UnaryOperator::Minus,
             expr,
-        } => match sql_literal(expr)? {
-            Lit::Int64(v) => Some(Lit::Int64(-v)),
-            other => Some(other),
+        } => match expr.as_ref() {
+            SqlExpr::Value(ValueWithSpan {
+                value: Value::Number(text, _),
+                ..
+            }) => parse_number_literal(text, true),
+            // Unchanged from before: `-` in front of a non-number literal is ignored.
+            _ => sql_literal(expr),
         },
         _ => None,
     }
+}
+
+/// Parse a numeric literal the way the INSERT planner does: `i64` first, then
+/// `u64` (non-negative only), then `f64`.
+fn parse_number_literal(text: &str, negative: bool) -> Option<Lit> {
+    let signed = if negative {
+        format!("-{text}")
+    } else {
+        text.to_owned()
+    };
+    if let Ok(value) = signed.parse::<i64>() {
+        return Some(Lit::Int64(value));
+    }
+    if !negative && let Ok(value) = text.parse::<u64>() {
+        return Some(Lit::UInt64(value));
+    }
+    signed.parse::<f64>().ok().map(Lit::Float64)
+}
+
+/// Decode a `X'..'` literal; an odd leading digit forms the first byte alone.
+fn decode_hex_literal(text: &str) -> Option<Vec<u8>> {
+    let digits = text.as_bytes();
+    let mut out = Vec::with_capacity(digits.len().div_ceil(2));
+    let mut index = 0;
+    if digits.len() % 2 == 1 {
+        out.push((digits[0] as char).to_digit(16)? as u8);
+        index = 1;
+    }
+    while index < digits.len() {
+        let high = (digits[index] as char).to_digit(16)?;
+        let low = (digits[index + 1] as char).to_digit(16)?;
+        out.push(((high << 4) | low) as u8);
+        index += 2;
+    }
+    Some(out)
 }

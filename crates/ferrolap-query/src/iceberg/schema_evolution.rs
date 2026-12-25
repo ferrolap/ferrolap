@@ -342,6 +342,16 @@ fn default_scalar(
                 decode_hex(hex).ok_or_else(|| bad("must be a hex string".into()))?,
             ))
         }
+        DataType::FixedSizeBinary(n) => {
+            let hex = value
+                .as_str()
+                .ok_or_else(|| bad("must be a hex string".into()))?;
+            let bytes = decode_hex(hex).ok_or_else(|| bad("must be a hex string".into()))?;
+            if bytes.len() != (*n).max(0) as usize {
+                return Err(bad(format!("must have exactly {n} bytes")));
+            }
+            ScalarValue::FixedSizeBinary(*n, Some(bytes))
+        }
         DataType::Decimal128(p, s) => {
             let text = value
                 .as_str()
@@ -526,6 +536,13 @@ fn text_scalar(
         DataType::Binary => ScalarValue::Binary(Some(
             decode_hex(raw).ok_or_else(|| bad("must be hex".into()))?,
         )),
+        DataType::FixedSizeBinary(n) => {
+            let bytes = decode_hex(raw).ok_or_else(|| bad("must be hex".into()))?;
+            if bytes.len() != (*n).max(0) as usize {
+                return Err(bad(format!("must have exactly {n} bytes")));
+            }
+            ScalarValue::FixedSizeBinary(*n, Some(bytes))
+        }
         dt @ (DataType::Decimal128(_, _)
         | DataType::Date32
         | DataType::Time64(_)
@@ -740,6 +757,9 @@ pub fn placeholder_array(field: &Field, rows: usize) -> Result<ArrayRef> {
         DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(String::new())),
         DataType::Binary => ScalarValue::Binary(Some(Vec::new())),
         DataType::LargeBinary => ScalarValue::LargeBinary(Some(Vec::new())),
+        DataType::FixedSizeBinary(n) => {
+            ScalarValue::FixedSizeBinary(*n, Some(vec![0u8; (*n).max(0) as usize]))
+        }
         DataType::Date32 => ScalarValue::Date32(Some(0)),
         DataType::Date64 => ScalarValue::Date64(Some(0)),
         DataType::Time64(TimeUnit::Microsecond) => ScalarValue::Time64Microsecond(Some(0)),

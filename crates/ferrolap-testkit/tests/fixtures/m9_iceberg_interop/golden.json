@@ -1,0 +1,468 @@
+{
+  "baked_warehouse": "/opt/ferrolap/tmp/iceberg-interop-wh",
+  "pyarrow_version": "27.0.0",
+  "pyiceberg_version": "0.12.0",
+  "tables": {
+    "eq_delete": {
+      "base_rows": [
+        {
+          "id": 1,
+          "name": "e1"
+        },
+        {
+          "id": 2,
+          "name": "e2"
+        },
+        {
+          "id": 3,
+          "name": "e3"
+        },
+        {
+          "id": 4,
+          "name": "e4"
+        },
+        {
+          "id": 5,
+          "name": "e5"
+        },
+        {
+          "id": 6,
+          "name": "e6"
+        }
+      ],
+      "base_snapshot_id": 4379452103760599845,
+      "current_rows": [
+        {
+          "id": 1,
+          "name": "e1"
+        },
+        {
+          "id": 3,
+          "name": "e3"
+        },
+        {
+          "id": 4,
+          "name": "e4"
+        },
+        {
+          "id": 6,
+          "name": "e6"
+        }
+      ],
+      "delete_snapshot_id": 4379452103760600845,
+      "generation": "data_native_pyiceberg__delete_parquet_pyarrow__manifest_pyiceberg_api__inspect_verified_by_pyiceberg",
+      "metadata_file": "00003-b7b41acc-6209-4d67-b5ab-430c2b511800.metadata.json",
+      "pyiceberg_read_note": "pyiceberg 0.12.0 DataScan raises ValueError for EQUALITY_DELETES; golden derived from pyiceberg base snapshot minus equality delete keys {2, 5}"
+    },
+    "part_bucket": {
+      "filter_user_101": [
+        {
+          "id": 1,
+          "tag": "a",
+          "user_id": 101
+        },
+        {
+          "id": 7,
+          "tag": "g",
+          "user_id": 101
+        }
+      ],
+      "filter_user_in_101_104": [
+        {
+          "id": 1,
+          "tag": "a",
+          "user_id": 101
+        },
+        {
+          "id": 4,
+          "tag": "d",
+          "user_id": 104
+        },
+        {
+          "id": 7,
+          "tag": "g",
+          "user_id": 101
+        },
+        {
+          "id": 8,
+          "tag": "h",
+          "user_id": 104
+        }
+      ],
+      "full": [
+        {
+          "id": 1,
+          "tag": "a",
+          "user_id": 101
+        },
+        {
+          "id": 2,
+          "tag": "b",
+          "user_id": 102
+        },
+        {
+          "id": 3,
+          "tag": "c",
+          "user_id": 103
+        },
+        {
+          "id": 4,
+          "tag": "d",
+          "user_id": 104
+        },
+        {
+          "id": 5,
+          "tag": "e",
+          "user_id": 105
+        },
+        {
+          "id": 6,
+          "tag": "f",
+          "user_id": 106
+        },
+        {
+          "id": 7,
+          "tag": "g",
+          "user_id": 101
+        },
+        {
+          "id": 8,
+          "tag": "h",
+          "user_id": 104
+        }
+      ],
+      "generation": "native_pyiceberg",
+      "metadata_file": "00001-fe25a626-061a-49c2-8a10-513fc3a581cd.metadata.json"
+    },
+    "part_day": {
+      "filter_day_2026_01_02": [
+        {
+          "event_date": "2026-01-02",
+          "id": 3,
+          "metric": 200
+        },
+        {
+          "event_date": "2026-01-02",
+          "id": 4,
+          "metric": 210
+        }
+      ],
+      "filter_day_ge_2026_01_02": [
+        {
+          "event_date": "2026-01-02",
+          "id": 3,
+          "metric": 200
+        },
+        {
+          "event_date": "2026-01-02",
+          "id": 4,
+          "metric": 210
+        },
+        {
+          "event_date": "2026-01-03",
+          "id": 5,
+          "metric": 300
+        },
+        {
+          "event_date": "2026-01-03",
+          "id": 6,
+          "metric": 310
+        }
+      ],
+      "full": [
+        {
+          "event_date": "2026-01-01",
+          "id": 1,
+          "metric": 100
+        },
+        {
+          "event_date": "2026-01-01",
+          "id": 2,
+          "metric": 110
+        },
+        {
+          "event_date": "2026-01-02",
+          "id": 3,
+          "metric": 200
+        },
+        {
+          "event_date": "2026-01-02",
+          "id": 4,
+          "metric": 210
+        },
+        {
+          "event_date": "2026-01-03",
+          "id": 5,
+          "metric": 300
+        },
+        {
+          "event_date": "2026-01-03",
+          "id": 6,
+          "metric": 310
+        }
+      ],
+      "generation": "native_pyiceberg",
+      "metadata_file": "00001-8e67362a-095f-457c-b5ac-dfb99f820941.metadata.json"
+    },
+    "part_identity": {
+      "filter_region_east": [
+        {
+          "id": 1,
+          "region": "east",
+          "val": 10
+        },
+        {
+          "id": 2,
+          "region": "east",
+          "val": 20
+        }
+      ],
+      "filter_west_gt_15": [
+        {
+          "id": 4,
+          "region": "west",
+          "val": 25
+        }
+      ],
+      "full": [
+        {
+          "id": 1,
+          "region": "east",
+          "val": 10
+        },
+        {
+          "id": 2,
+          "region": "east",
+          "val": 20
+        },
+        {
+          "id": 3,
+          "region": "west",
+          "val": 15
+        },
+        {
+          "id": 4,
+          "region": "west",
+          "val": 25
+        },
+        {
+          "id": 5,
+          "region": "north",
+          "val": 30
+        },
+        {
+          "id": 6,
+          "region": "north",
+          "val": 35
+        }
+      ],
+      "generation": "native_pyiceberg",
+      "metadata_file": "00001-efaedfac-df2e-4624-9724-8cd83f5fb063.metadata.json"
+    },
+    "pos_delete": {
+      "base_rows": [
+        {
+          "id": 1,
+          "name": "r1"
+        },
+        {
+          "id": 2,
+          "name": "r2"
+        },
+        {
+          "id": 3,
+          "name": "r3"
+        },
+        {
+          "id": 4,
+          "name": "r4"
+        },
+        {
+          "id": 5,
+          "name": "r5"
+        },
+        {
+          "id": 6,
+          "name": "r6"
+        }
+      ],
+      "base_snapshot_id": 5912964032156298777,
+      "current_rows": [
+        {
+          "id": 1,
+          "name": "r1"
+        },
+        {
+          "id": 3,
+          "name": "r3"
+        },
+        {
+          "id": 5,
+          "name": "r5"
+        },
+        {
+          "id": 6,
+          "name": "r6"
+        }
+      ],
+      "delete_snapshot_id": 5912964032156299777,
+      "generation": "data_native_pyiceberg__delete_parquet_pyarrow__manifest_pyiceberg_api__golden_verified_by_pyiceberg_scan",
+      "metadata_file": "00003-a4b7b032-dc13-4a4f-96b6-150eb8cf68c1.metadata.json"
+    },
+    "schema_evo": {
+      "current_rows": [
+        {
+          "id": 1,
+          "note": null,
+          "qty": 10,
+          "score": 1.5,
+          "title": "old_a"
+        },
+        {
+          "id": 2,
+          "note": null,
+          "qty": 20,
+          "score": 2.25,
+          "title": "old_b"
+        },
+        {
+          "id": 3,
+          "note": "evolved_3",
+          "qty": 5000000000,
+          "score": 3.125,
+          "title": "new_c"
+        },
+        {
+          "id": 4,
+          "note": null,
+          "qty": 6000000000,
+          "score": 4.75,
+          "title": "new_d"
+        }
+      ],
+      "generation": "native_pyiceberg",
+      "metadata_file": "00003-9420a527-4975-47e2-9c0f-4841546d66fc.metadata.json",
+      "snap1_id": 3029086696518098510,
+      "snap1_rows": [
+        {
+          "id": 1,
+          "label": "old_a",
+          "qty": 10,
+          "score": 1.5
+        },
+        {
+          "id": 2,
+          "label": "old_b",
+          "qty": 20,
+          "score": 2.25
+        }
+      ],
+      "snap2_id": 4538670541446492041
+    },
+    "unpart": {
+      "generation": "native_pyiceberg",
+      "metadata_file": "00004-d003f49e-1848-44a2-ba85-6cad7fcfa2f8.metadata.json",
+      "snapshots": [
+        {
+          "label": "snap1",
+          "rows": [
+            {
+              "active": true,
+              "amount": 10.5,
+              "id": 1,
+              "name": "alice"
+            },
+            {
+              "active": false,
+              "amount": 20.0,
+              "id": 2,
+              "name": "bob"
+            },
+            {
+              "active": true,
+              "amount": 30.25,
+              "id": 3,
+              "name": "carol"
+            }
+          ],
+          "snapshot_id": 2095475311313807979,
+          "timestamp_ms": 1798218021967
+        },
+        {
+          "label": "snap2",
+          "rows": [
+            {
+              "active": true,
+              "amount": 10.5,
+              "id": 1,
+              "name": "alice"
+            },
+            {
+              "active": false,
+              "amount": 20.0,
+              "id": 2,
+              "name": "bob"
+            },
+            {
+              "active": true,
+              "amount": 30.25,
+              "id": 3,
+              "name": "carol"
+            },
+            {
+              "active": false,
+              "amount": 40.0,
+              "id": 4,
+              "name": "dave"
+            },
+            {
+              "active": true,
+              "amount": 50.5,
+              "id": 5,
+              "name": null
+            }
+          ],
+          "snapshot_id": 1320350364418312619,
+          "timestamp_ms": 1798218022108
+        },
+        {
+          "label": "snap3_current",
+          "rows": [
+            {
+              "active": true,
+              "amount": 10.5,
+              "id": 1,
+              "name": "alice"
+            },
+            {
+              "active": true,
+              "amount": 30.25,
+              "id": 3,
+              "name": "carol"
+            },
+            {
+              "active": false,
+              "amount": 40.0,
+              "id": 4,
+              "name": "dave"
+            },
+            {
+              "active": true,
+              "amount": 50.5,
+              "id": 5,
+              "name": null
+            },
+            {
+              "active": true,
+              "amount": 60.75,
+              "id": 6,
+              "name": "frank"
+            }
+          ],
+          "snapshot_id": 9159091032227182461,
+          "timestamp_ms": 1798218022428
+        }
+      ]
+    }
+  }
+}

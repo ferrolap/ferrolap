@@ -262,10 +262,15 @@ impl IcebergMetadataCache {
         #[cfg(not(test))]
         let extra_ca: Option<Vec<u8>> = None;
         let uri = properties.get("uri").map(String::as_str).unwrap_or("");
+        let warehouse = properties
+            .get("warehouse")
+            .map(String::as_str)
+            .filter(|v| !v.is_empty());
         let fp = super::rest::compute_auth_fingerprint(properties, extra_ca.as_deref());
         let mut guard = self.inner.lock().unwrap();
         if let Some(existing) = guard.rest_clients.get(catalog_name)
             && existing.base_uri() == uri.trim().trim_end_matches('/')
+            && existing.warehouse() == warehouse
             && existing.auth_fingerprint() == fp
         {
             return Ok(Arc::clone(existing));
