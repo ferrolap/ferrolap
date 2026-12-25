@@ -12,13 +12,13 @@ last_updated: 2026-12-25
 
 # 用 Stream Load 导入数据
 
-本文面向阶段 0，软件尚未发布。
+本文描述当前 `main` 上已合入、尚未发布的行为。软件尚未发布。
 
 > `ferrolapd --config` 会监听 HTTP，并提供 `PUT /api/{db}/{table}/_stream_load`。CSV 与 JSON 导入在 Basic 认证成功后执行，响应是 JSON `LoadResponse`。有过滤行且错误明细写入成功时，响应带相对路径 `ErrorURL`。
 
 ## 你将完成什么
 
-用 curl 把 CSV 或 JSON 导入一张明细列存表，并了解认证、label、超时和并发限制。
+用 curl 把 CSV 或 JSON 导入一张明细列存表，或主键 / 唯一键行存表，并了解认证、label、超时和并发限制。
 
 ## 接口
 
@@ -48,9 +48,9 @@ PUT /api/{db}/{table}/_stream_load
 
 支持 CSV 和 JSON。省略 `format` 与 `format=csv` 相同。其他 `format` 值返回失败。
 
-### 本阶段支持的请求头
+### 当前支持的请求头
 
-下列请求头会被识别。名称不区分大小写。`jsonpaths` 与 `json_root` 仍是后续能力，见下表之后的说明。
+下列请求头会被识别。名称不区分大小写。`jsonpaths` 与 `json_root` 为规划中，见下表之后的说明。
 
 | 请求头 | 行为 |
 | --- | --- |
@@ -58,9 +58,10 @@ PUT /api/{db}/{table}/_stream_load
 | `format` | 省略或 `csv` 表示 CSV。`json` 表示 JSON。其他值失败，`Status` 为 `Fail`，例如 `format: parquet` 的 `Message` 为 `format=parquet is not supported`。 |
 | `column_separator` | CSV 列分隔符。默认是制表符 `\t`。 |
 | `row_delimiter` | CSV 行分隔符。默认是 `\n`。`line_delimiter` 是已实现的别名。两者都写上且值不同时，请求失败。 |
-| `columns` | 阶段 0 只做**列名映射**，CSV 与 JSON 共用同一套名字解析。列出的名字是要装入的列子集；没有列出的列取 NULL，即使 JSON 里有对应的键也不读。名字不存在返回列不存在，名字重复失败（`Message`：`stream load column 'id' is listed more than once`）。值中含 `=` 的表达式失败（`Message`：`stream load columns expressions are not supported in this version`）；`where` 请求头同样失败（`Message`：`stream load where is not supported in this version`）。表达式与 `where` 尚未提供。 |
+| `columns` | 支持**列名映射**，以及 `目标列 = 表达式` 的表达式映射。CSV 与 JSON 共用同一套名字解析。只做列名映射时，列出的名字是要装入的列子集；没有列出的列取 NULL，即使 JSON 里有对应的键也不读。名字不存在返回列不存在，名字重复失败（`Message`：`stream load column 'id' is listed more than once`）。表达式映射与 `where` 在 main 上已合入，尚未发布（#254）。表达式中的子查询、聚合函数和窗口函数会在预留 label 之前失败。 |
+| `where` | 按表达式过滤行。不满足条件的行计入 `NumberUnselectedRows`，不计入过滤行。在 main 上已合入，尚未发布（#254）。 |
 | `skip_header` | 跳过 CSV 文件头部的行数。`skip_lines` 是已实现的别名。两者都写上且值不同时，请求失败。 |
-| `enclose` / `escape` | CSV 的包围符与转义符，均为单字节字符。 |
+| `enclose` / `escape` | CSV 的包围符与转义符，均为单字节字符。`enclose` 与列分隔符相同（包括默认的 `\t`）时失败，`Message` 为 `header 'enclose' must not be the same as 'column_separator'`，且发生在预留 label 之前。该校验在 main 上已合入，尚未发布（#242）。 |
 | `strip_outer_array` | JSON 数组开关，默认 false。为 true 时请求体是一个数组。与 `read_json_by_line=true` 同时出现时，解析请求头即失败（`Message`：`strip_outer_array and read_json_by_line cannot both be true`），此时还没有占 label。省略 `format` 或 `format=csv` 时，值为 true（或 `1`）同样失败（`Message`：`header 'strip_outer_array' is not valid for format=csv`）；值为 false 时仍按未知请求头忽略，并写入 `Warnings`。 |
 | `read_json_by_line` | NDJSON 开关，默认 false。为 true 时按 `\n` 分隔的一行一个对象读取，紧挨在 `\n` 前的 `\r` 不计入该行字节数。与 `strip_outer_array=true` 同时出现时，解析请求头即失败（消息同上一行），此时还没有占 label。省略 `format` 或 `format=csv` 时，值为 true（或 `1`）同样失败（`Message`：`header 'read_json_by_line' is not valid for format=csv`）；值为 false 时仍按未知请求头忽略，并写入 `Warnings`。 |
 | `max_filter_ratio` | 过滤行比例上限，默认 **0**。计算为 `Filtered / (Filtered + Loaded)`；超过阈值则整次导入失败，中途超限时提前失败。取值须为 `0`～`1` 的十进制小数，不接受科学计数法；超过 6 位的小数向下截断到 1e-6。 |
@@ -72,11 +73,11 @@ PUT /api/{db}/{table}/_stream_load
 
 - 语义性的不支持请求头（`merge_type`、`partial_columns`、`partitions`、`delete`、`sequence_col`、`hidden_columns`）**返回错误**，不会被静默忽略。
 - 其余普通的未知请求头**被忽略**，并在响应的 `Warnings` 与 `Message` 中列出。
-- `columns` 表达式与 `where` 在阶段 0 失败，`Status` 为 `Fail`（消息见上表）。
+- `columns` 表达式与 `where` 已可用（#254）。其中的子查询、聚合函数和窗口函数失败，`Status` 为 `Fail`。
 
 `format=json` 时如果带了 CSV 专用请求头（`column_separator`、`row_delimiter` / `line_delimiter`、`enclose`、`escape`、`skip_header` / `skip_lines`），解析请求头即失败，此时还没有占 label。例如带 `column_separator` 时 `Message` 为 `header 'column_separator' is not valid for format=json`。
 
-`jsonpaths`、`json_root` 是后续能力，当前仍按未知请求头忽略并写入 `Warnings`。`compress_type` 不在本里程碑范围。`timezone` 与会话时区的对齐尚未确定，本文不描述其行为。
+`jsonpaths`、`json_root` 为**规划中**，当前仍按未知请求头忽略并写入 `Warnings`。`compress_type` 为**规划中**。请求头 `Content-Encoding` 只接受缺失、空值或 `identity`；其他取值（例如 `gzip`、`zstd`）在预留 label 和开启事务之前返回 HTTP 200、`Status` 为 `Fail`，`Message` 为 `Content-Encoding '<value>' is not supported`。该校验在 main 上已合入，尚未发布（#242）。`timezone` 与会话时区的对齐尚未确定，本文不描述其行为。
 
 ### 响应
 
@@ -93,7 +94,7 @@ PUT /api/{db}/{table}/_stream_load
 | `NumberTotalRows` | 总行数 |
 | `NumberLoadedRows` | 成功写入的行数 |
 | `NumberFilteredRows` | 过滤行数 |
-| `NumberUnselectedRows` | 已写出。本版本不使用 `where`，值为 0 |
+| `NumberUnselectedRows` | 被 `where` 排除的行数。未使用 `where` 时为 0 |
 | `LoadBytes` | 读取的字节数 |
 | `LoadTimeMs` | 耗时（毫秒） |
 | `ErrorURL` | 明细写入成功且本次有过滤行时出现，值为相对路径 `/api/_load_error_log?file=<txn_id>`。没有过滤行、begin 时 label 已被占用、明细写入失败或行处理结束时事务已经超时，则省略该字段 |
@@ -101,7 +102,7 @@ PUT /api/{db}/{table}/_stream_load
 | `Warnings` | 字符串数组；出现超时截断等提示时才出现。有警告时不改变 `Status`（仍可为 `Success`）。 |
 | `TwoPhaseCommit` | 本里程碑**恒为** `"false"`。 |
 
-分阶段耗时尚未提供。
+响应 JSON 不包含分阶段耗时字段，该字段为**规划中**。分阶段耗时已写入 `/metrics` 的 `ferrolap_load_duration_seconds{job_kind,phase}`，在 main 上已合入，尚未发布（#242）。
 
 示例对应当前 JSON。该请求加载 1,000,000 行，请求头显式设置了 `max_filter_ratio: 0.001` 与 `timeout: 7200`。`max_filter_ratio` 默认为 0，若不显式放宽，存在过滤行时整次导入会失败；示例中有 1 行被过滤，过滤率为 1e-6，未超过 0.001，所以仍是 `Success`。`timeout: 7200` 超过 30 分钟上限，被截断并产生 `Warnings`。这 1 行过滤行的明细已写入，所以响应带 `ErrorURL`。`Message` 不另加指向该地址的提示。按 U3（数据接入设计 §8.3，已定），过滤率中途超限就提前失败（不必等请求体读完）；本示例假定这 1 行过滤行是最后一行，过滤率在中途和结束时都未超限，因此导入没有提前失败，最终 `Status` 为 `Success`。
 
@@ -134,7 +135,7 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 | 不存在，或指向已 `ABORTED` 的事务 | 预占成功，开始导入 | 正常 |
 | `PREPARE` | begin 拒绝 | `Status` 为 `Label Already Exists`，`ExistingJobStatus` 为 `"RUNNING"` |
 | `VISIBLE` | begin 拒绝 | `Status` 为 `Label Already Exists`，`ExistingJobStatus` 为 `"FINISHED"` |
-| `PREPARED` | 本里程碑不作为成功路径；若出现则 begin 拒绝 | `Status` 为 `Label Already Exists`，`ExistingJobStatus` 为 `"PREPARED"`（两阶段提交不在本里程碑，该状态不是正式成功路径） |
+| `PREPARED` | 不作为成功路径；若出现则 begin 拒绝 | `Status` 为 `Label Already Exists`，`ExistingJobStatus` 为 `"PREPARED"`（两阶段提交为暂缓，该状态不是正式成功路径） |
 
 **提交期冲突**（议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)，已裁定，必须写入本里程碑）：
 
@@ -153,8 +154,9 @@ begin 时预占 label，事务记为 `PREPARE`。同一 label 的并发请求在
 
 ## 表模型与两阶段提交
 
-- 只写入明细（Duplicate）、列存表。对未实现的唯一键表、主键表，必须明确报错，不得按明细表静默追加。Stream Load 实测返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`。经 MySQL 协议时，同一消息对应 **1235 / 42000**。
-- **两阶段提交不在本里程碑提供**，只预留接口。请求带 `two_phase_commit: true` 时返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `two_phase_commit is not supported in this version`。无论是否带该请求头，响应中的 `TwoPhaseCommit` **恒为** `"false"`。
+- 可以写入明细（Duplicate）列存表，以及主键 / 唯一键行存表。主键 / 唯一键行表按 InsertOnly 写入：与已有键或同一导入内的重复键冲突时整个导入失败，不做覆盖写。该写入在 main 上已合入，尚未发布（#222）。
+- `orientation=hybrid`、列存主键 / 唯一键表，以及明细行存表仍返回失败，不会按明细表静默追加。明细行存表的 `Message` 为 `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`；列存主键 / 唯一键表的 `Message` 为 `column orientation with primary key / unique key table writes is not implemented`。
+- **两阶段提交为暂缓**（#110），只预留接口。请求带 `two_phase_commit: true` 时返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `two_phase_commit is not supported in this version`。无论是否带该请求头，响应中的 `TwoPhaseCommit` **恒为** `"false"`。
 
 ## 格式、资源与错误行
 
@@ -213,9 +215,9 @@ curl --location-trusted -X PUT \
 ## 当前限制
 
 - 客户端中途断开，或请求体空闲超过本次 `timeout`，已保留的 label 会被中止，不会一直挂着。
-- 主键表和唯一键表仍返回失败，不会按明细表写入。
+- 主键 / 唯一键行存表可以写入；`orientation=hybrid` 和列存主键 / 唯一键表仍返回失败，不会按明细表写入。
 - 有过滤行时，失败响应的 `Message` 仍可附带最多 10 条样本；明细写入成功时同时带 `ErrorURL`。
-- `jsonpaths` 与 `json_root` 尚未提供。
+- `jsonpaths` 与 `json_root` 为**规划中**。
 
 SQL `INSERT` 仍然可用，说明见 [导入数据](./data-loading.md)。
 

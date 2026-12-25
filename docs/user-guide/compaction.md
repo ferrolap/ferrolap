@@ -12,7 +12,7 @@ last_updated: 2026-12-25
 
 # 数据 Compaction（默认关闭与手动触发）
 
-本文面向阶段 0，软件尚未发布。说明以本仓库当前已落地行为为准。
+本文描述当前 `main` 上已合入、尚未发布的行为。软件尚未发布。
 
 ## 你将完成什么
 
@@ -75,17 +75,17 @@ curl -u "$FERROLAP_USER:$FERROLAP_PASSWORD" \
   "http://127.0.0.1:8030/api/demo/orders/_compact"
 ```
 
-## 本里程碑覆盖范围
+## 覆盖范围
 
-本里程碑只覆盖**列存明细表**的 size-tiered 数据 Compaction。关闭自动 Compaction 时，行为与 M4 相同：不会因为写入而在后台归并数据文件；Manifest 合并仍按上面的默认配置工作。
+列存明细表使用 size-tiered 数据 Compaction。关闭自动 Compaction 时，不会因为写入而在后台归并数据文件；Manifest 合并仍按上面的默认配置工作。
 
-开启 `enabled = true` 之后，后台会按 size-tiered 归并数据文件。本里程碑用连续单行 `INSERT` 覆盖「不超过文件数上限时不触发 `max_files_per_table`」的验收；Stream Load 请求本身不会唤醒自动数据 Compaction。
+开启 `enabled = true` 之后，后台会按 size-tiered 归并数据文件。Stream Load 请求本身不会唤醒自动数据 Compaction。
 
-## 本里程碑不提供
+行存主键 / 唯一键表的 Compaction 在 main 上已合入，尚未发布（#204）。SQL `ADMIN COMPACT TABLE` 与 HTTP `POST /api/{db}/{table}/_compact` 可以手动触发，合并行存段并物理回收墓碑。自动任务默认仍关闭。
 
-- **默认开启**的自动数据 Compaction（自动任务默认仍为关闭，需显式配置 `enabled = true`，或使用 SQL / HTTP 手动触发）
-- 行存归并
-- 主键表 Compaction
+## 默认行为
+
+- 自动数据 Compaction **默认关闭**。自动任务默认仍为关闭，需显式配置 `enabled = true`，或使用 SQL / HTTP 手动触发。这是默认配置，不是未实现的能力。
 
 ## 相关参考
 
