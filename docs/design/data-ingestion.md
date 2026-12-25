@@ -1291,7 +1291,7 @@ SASL（PLAIN、SCRAM、GSSAPI/Kerberos）、TLS——依赖客户端能力（§1
 | SASL / TLS | 全部（PLAIN、SCRAM、GSSAPI、OAUTHBEARER；TLS） | SASL PLAIN、SCRAM-SHA-2、OAUTHBEARER；TLS（rustls）；无 GSSAPI | TLS；未见 SASL |
 | async | futures，默认 tokio 集成 | 原生 tokio | 同步 |
 | MSRV | 1.74 | 0.6.0 为 1.85；main 分支 1.95（未发布） | master 1.85 |
-| 生产使用 | 广泛 | README：最初用于 InfluxDB 3.0，“but no longer is” | — |
+| 生产使用 | 广泛 | README：上游已独立演进，不再绑定最初的单一产品（“but no longer is”） | — |
 
 ### 12.2 与本项目约束的对照
 
