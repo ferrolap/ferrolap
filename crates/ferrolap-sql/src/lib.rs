@@ -21,12 +21,13 @@ pub use routine_load::{
     CreateRoutineLoadStmt, RoutineLoadName, RoutineLoadStmt, ShowRoutineLoadStmt,
 };
 use sqlparser::ast::{
-    DateTimeField, Expr, Ident as SqlIdent, KillType, ObjectName, ShowStatementFilter, Statement,
+    BinaryOperator, DateTimeField, Expr, Ident as SqlIdent, Insert, KillType, ObjectName,
+    ShowStatementFilter, Statement, Value,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, TokenizerError};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, TokenizerError};
 
 /// A SQL identifier with its original spelling and quoting information.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,8 +151,10 @@ impl IdentifierPolicy for PgPolicy {
 #[derive(Debug, Default)]
 pub struct FerrolapDialect {
     // sqlparser's hook can return only its own AST and error types.
-    ddl: RefCell<Option<(usize, Result<Ddl>)>>,
+    // #274: the source location of the DDL's first token, not a parser index.
+    ddl: RefCell<Option<(Location, Result<Ddl>)>>,
     show_table_status: RefCell<Option<(usize, ShowTableStatus)>>,
+    show_load: RefCell<Option<(usize, Result<ShowLoad>)>>,
     show_external_catalogs: Cell<Option<usize>>,
     show_secrets: Cell<Option<usize>>,
     show_compute_nodes: Cell<Option<usize>>,
@@ -188,6 +191,11 @@ impl Dialect for FerrolapDialect {
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::TABLE, Keyword::STATUS]) {
             return Some(parse_show_table_status(self, parser, start));
         }
+        if is_show_load(parser) {
+            parser.next_token();
+            parser.next_token();
+            return Some(parse_show_load(self, parser, start));
+        }
         if words_match_show_compute_nodes(parser) {
             self.show_compute_nodes.set(Some(start));
             return Some(Ok(Statement::ShowVariable {
@@ -217,19 +225,24 @@ impl Dialect for FerrolapDialect {
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::GLOBAL, Keyword::VARIABLES]) {
             return Some(parse_show_variables(parser, false, true));
         }
+        // #274: get_current_index() names the previously consumed token, so a
+        // DDL right after EXPLAIN reports the same index as the statement
+        // start. The location of the DDL keyword itself tells top-level DDL
+        // apart from DDL nested behind EXPLAIN, DESC or DESCRIBE.
+        let ddl_location = parser.peek_token_ref().span.start;
         // Reuse MySQL column and constraint parsing inside the intercepted DDL.
         let was_parsing_ddl = self.parsing_ddl.replace(true);
         let parsed = ddl::parse(parser);
         self.parsing_ddl.set(was_parsing_ddl);
         Some(match parsed? {
             Ok((ast, ddl)) => {
-                self.ddl.replace(Some((start, Ok(ddl))));
+                self.ddl.replace(Some((ddl_location, Ok(ddl))));
                 Ok(ast)
             }
             Err(ddl::DdlError::Syntax(error)) => Err(error),
             Err(ddl::DdlError::Validation(error)) => {
                 let parser_error = ParserError::ParserError(error.message().to_owned());
-                self.ddl.replace(Some((start, Err(error))));
+                self.ddl.replace(Some((ddl_location, Err(error))));
                 Err(parser_error)
             }
         })
@@ -376,6 +389,256 @@ fn words_match_show_external_catalogs(_parser: &mut Parser<'_>) -> bool {
     // Fallback if Keyword::CATALOGS is unavailable in this sqlparser version.
     false
 }
+fn is_show_load(parser: &Parser<'_>) -> bool {
+    matches!(
+        &parser.peek_token_ref().token,
+        Token::Word(word) if word.keyword == Keyword::SHOW
+    ) && matches!(
+        &parser.peek_nth_token_ref(1).token,
+        Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("LOAD")
+    )
+}
+
+fn parse_show_load(
+    dialect: &FerrolapDialect,
+    parser: &mut Parser<'_>,
+    start: usize,
+) -> std::result::Result<Statement, ParserError> {
+    let database = if parser
+        .parse_one_of_keywords(&[Keyword::FROM, Keyword::IN])
+        .is_some()
+    {
+        Some(parser.parse_object_name(false)?)
+    } else {
+        None
+    };
+    let label = if parser.parse_keyword(Keyword::WHERE) {
+        let expr = parser.parse_expr()?;
+        match extract_show_load_label(expr) {
+            Ok(label) => Some(label),
+            Err(error) => {
+                let parser_error = ParserError::ParserError(error.message().to_owned());
+                dialect.show_load.replace(Some((start, Err(error))));
+                return Err(parser_error);
+            }
+        }
+    } else if parser.parse_keyword(Keyword::LIKE) {
+        let error = Error::unsupported("SHOW LOAD only supports WHERE LABEL = '<label>'");
+        let parser_error = ParserError::ParserError(error.message().to_owned());
+        dialect.show_load.replace(Some((start, Err(error))));
+        return Err(parser_error);
+    } else {
+        None
+    };
+    dialect
+        .show_load
+        .replace(Some((start, Ok(ShowLoad { database, label }))));
+    // Placeholder only; parse_statements replaces it with ParsedStatement::ShowLoad.
+    Ok(Statement::ShowVariable {
+        variable: vec![SqlIdent::new("LOAD")],
+    })
+}
+
+fn extract_show_load_label(expr: Expr) -> Result<String> {
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = expr
+    else {
+        return Err(Error::unsupported(
+            "SHOW LOAD only supports WHERE LABEL = '<label>'",
+        ));
+    };
+    let Expr::Identifier(ident) = *left else {
+        return Err(Error::unsupported(
+            "SHOW LOAD only supports WHERE LABEL = '<label>'",
+        ));
+    };
+    if !ident.value.eq_ignore_ascii_case("label") {
+        return Err(Error::unsupported(
+            "SHOW LOAD only supports WHERE LABEL = '<label>'",
+        ));
+    }
+    match *right {
+        Expr::Value(value) => match value.value {
+            Value::SingleQuotedString(label) | Value::DoubleQuotedString(label) => Ok(label),
+            _ => Err(Error::unsupported(
+                "SHOW LOAD only supports WHERE LABEL = '<label>'",
+            )),
+        },
+        _ => Err(Error::unsupported(
+            "SHOW LOAD only supports WHERE LABEL = '<label>'",
+        )),
+    }
+}
+
+/// Maximum byte length of an `INSERT ... WITH LABEL` transaction label.
+pub const MAX_INSERT_LABEL_LEN: usize = 128;
+
+/// Validates a label supplied to `INSERT INTO ... WITH LABEL`.
+///
+/// Labels must be non-empty, at most 128 bytes long, and contain only ASCII
+/// letters, digits, `_`, `-`, or `.`.
+pub fn validate_insert_label(label: &str) -> Result<()> {
+    if label.is_empty() {
+        return Err(Error::invalid_argument("INSERT label must not be empty"));
+    }
+    if label.len() > MAX_INSERT_LABEL_LEN {
+        return Err(Error::invalid_argument(format!(
+            "INSERT label exceeds maximum length of {MAX_INSERT_LABEL_LEN} bytes"
+        )));
+    }
+    if !label
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(Error::invalid_argument(
+            "INSERT label may contain only ASCII letters, digits, '_', '-', and '.'",
+        ));
+    }
+    Ok(())
+}
+
+type StrippedInsertLabels = (Vec<TokenWithSpan>, Vec<(usize, String)>);
+
+fn strip_insert_labels(tokens: Vec<TokenWithSpan>) -> Result<StrippedInsertLabels> {
+    let mut non_ws: Vec<usize> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if !matches!(tok.token, Token::Whitespace(_)) {
+            non_ws.push(idx);
+        }
+    }
+
+    let mut remove_indices = Vec::new();
+    let mut labels = Vec::new();
+    let mut stmt_index = 0usize;
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+
+    while pos < non_ws.len() {
+        let first_tok = &tokens[non_ws[pos]].token;
+        if matches!(first_tok, Token::SemiColon | Token::EOF) {
+            pos += 1;
+            continue;
+        }
+        // Check whether this statement begins with:
+        // INSERT INTO <object_name> WITH LABEL <ident_or_string>
+        if matches!(
+            first_tok,
+            Token::Word(w) if w.keyword == Keyword::INSERT
+        ) && pos + 1 < non_ws.len()
+            && matches!(
+                &tokens[non_ws[pos + 1]].token,
+                Token::Word(w) if w.keyword == Keyword::INTO
+            )
+        {
+            let mut cur = pos + 2;
+            if cur < non_ws.len() && matches!(&tokens[non_ws[cur]].token, Token::Word(_)) {
+                cur += 1;
+                while cur + 1 < non_ws.len()
+                    && matches!(&tokens[non_ws[cur]].token, Token::Period)
+                    && matches!(&tokens[non_ws[cur + 1]].token, Token::Word(_))
+                {
+                    cur += 2;
+                }
+                if cur + 1 < non_ws.len()
+                    && matches!(
+                        &tokens[non_ws[cur]].token,
+                        Token::Word(w) if w.keyword == Keyword::WITH
+                    )
+                    && matches!(
+                        &tokens[non_ws[cur + 1]].token,
+                        Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("LABEL")
+                    )
+                {
+                    // Avoid misclassifying a CTE literally named `label`:
+                    // `INSERT INTO t WITH label AS (...) SELECT ...`
+                    let is_cte = cur + 2 < non_ws.len()
+                        && matches!(
+                            &tokens[non_ws[cur + 2]].token,
+                            Token::Word(w) if w.keyword == Keyword::AS
+                        );
+                    if !is_cte {
+                        if cur + 2 >= non_ws.len() {
+                            return Err(Error::parse(
+                                "expected label identifier or string after WITH LABEL",
+                            ));
+                        }
+                        let label = match &tokens[non_ws[cur + 2]].token {
+                            Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => {
+                                s.clone()
+                            }
+                            Token::Word(w)
+                                if !(w.quote_style.is_none()
+                                    && matches!(
+                                        w.keyword,
+                                        Keyword::VALUES
+                                            | Keyword::SELECT
+                                            | Keyword::WITH
+                                            | Keyword::DEFAULT
+                                            | Keyword::INTO
+                                            | Keyword::FROM
+                                    )) =>
+                            {
+                                w.value.clone()
+                            }
+                            other => {
+                                return Err(Error::parse(format!(
+                                    "expected label identifier or string after WITH LABEL, found {other}"
+                                )));
+                            }
+                        };
+                        validate_insert_label(&label)?;
+                        remove_indices.push(non_ws[cur]);
+                        remove_indices.push(non_ws[cur + 1]);
+                        remove_indices.push(non_ws[cur + 2]);
+                        labels.push((stmt_index, label));
+                    }
+                }
+            }
+        }
+
+        // Advance to the next top-level semicolon or EOF.
+        while pos < non_ws.len() {
+            match &tokens[non_ws[pos]].token {
+                Token::LParen => depth = depth.saturating_add(1),
+                Token::RParen => depth = depth.saturating_sub(1),
+                Token::SemiColon if depth == 0 => {
+                    pos += 1;
+                    break;
+                }
+                Token::EOF => {
+                    pos += 1;
+                    break;
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        stmt_index += 1;
+    }
+
+    if remove_indices.is_empty() {
+        return Ok((tokens, labels));
+    }
+
+    let mut drop_iter = remove_indices.into_iter().peekable();
+    let filtered = tokens
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, tok)| {
+            if drop_iter.peek() == Some(&idx) {
+                drop_iter.next();
+                None
+            } else {
+                Some(tok)
+            }
+        })
+        .collect();
+    Ok((filtered, labels))
+}
+
 fn parse_show_table_status(
     dialect: &FerrolapDialect,
     parser: &mut Parser<'_>,
@@ -473,6 +736,15 @@ pub struct ShowTableStatus {
     pub like: Option<String>,
 }
 
+/// Parsed `SHOW LOAD [FROM|IN db] [WHERE LABEL = '<label>']`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShowLoad {
+    /// Optional database from `FROM` / `IN`. Absent means the session database.
+    pub database: Option<ObjectName>,
+    /// Optional exact label filter from `WHERE LABEL = '<label>'`.
+    pub label: Option<String>,
+}
+
 /// A Ferrolap DDL statement or a statement handled by the shared SQL parser.
 #[derive(Debug, PartialEq)]
 pub enum ParsedStatement {
@@ -482,6 +754,15 @@ pub enum ParsedStatement {
     ShowTableStatus(ShowTableStatus),
     /// `SHOW EXTERNAL CATALOGS`.
     ShowExternalCatalogs,
+    /// `SHOW LOAD [FROM|IN db] [WHERE LABEL = '<label>']`.
+    ShowLoad(ShowLoad),
+    /// `INSERT INTO ... WITH LABEL <label> ...`.
+    InsertWithLabel {
+        /// Parsed `INSERT` AST.
+        insert: Box<Insert>,
+        /// Validated transaction label.
+        label: String,
+    },
     /// `SHOW SECRETS`.
     ShowSecrets,
     /// Routine Load DDL or SHOW statement.
@@ -497,6 +778,8 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
     let dialect = FerrolapDialect::default();
     let tokens = tokenize_sql(&dialect, sql)
         .map_err(|error| Error::parse(ParserError::from(error).to_string()))?;
+    let (tokens, insert_labels) = strip_insert_labels(tokens)?;
+    let mut label_iter = insert_labels.into_iter().peekable();
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
     let mut statements = Vec::new();
     loop {
@@ -504,7 +787,24 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
         if parser.peek_token_ref().token == Token::EOF {
             return Ok(statements);
         }
+        let stmt_idx = statements.len();
+        let insert_label = if label_iter.peek().is_some_and(|(idx, _)| *idx == stmt_idx) {
+            label_iter.next().map(|(_, label)| label)
+        } else {
+            None
+        };
         let start = parser.get_current_index();
+        let start_location = parser.peek_token_ref().span.start;
+        // #274 defense in depth: EXPLAIN, DESC and DESCRIBE never run DDL.
+        let explain_prefix = matches!(
+            &parser.peek_token_ref().token,
+            Token::Word(word)
+                if word.quote_style.is_none()
+                    && matches!(
+                        word.keyword,
+                        Keyword::EXPLAIN | Keyword::DESC | Keyword::DESCRIBE
+                    )
+        );
         if let Some(rl) = routine_load::try_parse_routine_load(&mut parser)? {
             statements.push(ParsedStatement::RoutineLoad(rl));
             if !matches!(parser.peek_token_ref().token, Token::SemiColon | Token::EOF) {
@@ -517,30 +817,50 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
         }
         let ast = parser.parse_statement();
         let show_external = dialect.show_external_catalogs.take();
+        let show_load = dialect.show_load.take();
         let show_secrets = dialect.show_secrets.take();
         let show_compute = dialect.show_compute_nodes.take();
         let statement = match (
             dialect.ddl.take(),
             dialect.show_table_status.take(),
             show_external,
+            show_load,
             show_secrets,
             show_compute,
         ) {
-            (Some((at, ddl)), _, _, _, _) if at == start => ParsedStatement::Ddl(ddl?),
-            (Some((_, Err(error))), _, _, _, _) => return Err(error),
-            (Some((_, Ok(_))), _, _, _, _) => {
+            (Some((at, ddl)), _, _, _, _, _) if at == start_location && !explain_prefix => {
+                ParsedStatement::Ddl(ddl?)
+            }
+            (Some((_, Err(error))), _, _, _, _, _) => return Err(error),
+            (Some((_, Ok(_))), _, _, _, _, _) => {
                 return Err(Error::unsupported(
                     "nested Ferrolap DDL is unsupported in M2",
                 ));
             }
-            (_, Some((at, show)), _, _, _) if at == start => ParsedStatement::ShowTableStatus(show),
-            (_, _, Some(at), _, _) if at == start => ParsedStatement::ShowExternalCatalogs,
-            (_, _, _, Some(at), _) if at == start => ParsedStatement::ShowSecrets,
-            (_, _, _, _, Some(at)) if at == start => ParsedStatement::ShowComputeNodes,
+            (_, Some((at, show)), _, _, _, _) if at == start => {
+                ParsedStatement::ShowTableStatus(show)
+            }
+            (_, _, Some(at), _, _, _) if at == start => ParsedStatement::ShowExternalCatalogs,
+            (_, _, _, Some((at, show)), _, _) if at == start => ParsedStatement::ShowLoad(show?),
+            (_, _, _, Some((_, Err(error))), _, _) => return Err(error),
+            (_, _, _, _, Some(at), _) if at == start => ParsedStatement::ShowSecrets,
+            (_, _, _, _, _, Some(at)) if at == start => ParsedStatement::ShowComputeNodes,
             _ => {
                 let ast = ast.map_err(|error| Error::parse(error.to_string()))?;
                 ddl::validate_sql(&ast)?;
-                ParsedStatement::Sql(Box::new(ast))
+                if let Some(label) = insert_label {
+                    let Statement::Insert(insert) = ast else {
+                        return Err(Error::parse(
+                            "WITH LABEL is only valid on INSERT INTO statements",
+                        ));
+                    };
+                    ParsedStatement::InsertWithLabel {
+                        insert: Box::new(insert),
+                        label,
+                    }
+                } else {
+                    ParsedStatement::Sql(Box::new(ast))
+                }
             }
         };
         let secret_statement = matches!(
@@ -577,8 +897,10 @@ pub fn statement_kind(sql: &str) -> StmtKind {
         ParsedStatement::RoutineLoad(_) => StmtKind::Ddl,
         ParsedStatement::ShowTableStatus(_)
         | ParsedStatement::ShowExternalCatalogs
+        | ParsedStatement::ShowLoad(_)
         | ParsedStatement::ShowSecrets
         | ParsedStatement::ShowComputeNodes => StmtKind::Other,
+        ParsedStatement::InsertWithLabel { .. } => StmtKind::Insert,
         ParsedStatement::Sql(ast) => match ast.as_ref() {
             Statement::Insert(_) => StmtKind::Insert,
             Statement::Query(_) | Statement::Explain { .. } => StmtKind::Select,
@@ -1114,5 +1436,114 @@ mod tests {
             matches!(err.kind(), ferrolap_common::ErrorKind::Parse),
             "{err}"
         );
+    }
+
+    #[test]
+    fn parses_insert_with_label_variants() {
+        let stmts =
+            parse_statements("INSERT INTO d.t WITH LABEL batch_001 VALUES (1, 'a')").unwrap();
+        assert_eq!(stmts.len(), 1);
+        match &stmts[0] {
+            ParsedStatement::InsertWithLabel { insert, label } => {
+                assert_eq!(label, "batch_001");
+                assert!(insert.columns.is_empty());
+                assert!(insert.source.is_some());
+            }
+            other => panic!("expected InsertWithLabel, got {other:?}"),
+        }
+        assert_eq!(
+            statement_kind("INSERT INTO d.t WITH LABEL batch_001 VALUES (1, 'a')"),
+            StmtKind::Insert
+        );
+
+        let stmts =
+            parse_statements("INSERT INTO t WITH LABEL 'batch-001.v2' (id, name) SELECT 1, 'a'")
+                .unwrap();
+        match &stmts[0] {
+            ParsedStatement::InsertWithLabel { insert, label } => {
+                assert_eq!(label, "batch-001.v2");
+                assert_eq!(insert.columns.len(), 2);
+            }
+            other => panic!("expected InsertWithLabel, got {other:?}"),
+        }
+
+        // CTE named `label` is not misparsed as WITH LABEL.
+        let stmts =
+            parse_statements("INSERT INTO t WITH label AS (SELECT 1 AS id) SELECT id FROM label")
+                .unwrap();
+        assert!(matches!(stmts[0], ParsedStatement::Sql(_)));
+    }
+
+    #[test]
+    fn validates_insert_with_label_rules() {
+        for bad in [
+            "INSERT INTO t WITH LABEL '' VALUES (1)",
+            "INSERT INTO t WITH LABEL 'bad label' VALUES (1)",
+            "INSERT INTO t WITH LABEL 'a/b' VALUES (1)",
+            "INSERT INTO t WITH LABEL '中文' VALUES (1)",
+        ] {
+            let err = parse_statements(bad).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &ferrolap_common::ErrorKind::InvalidArgument,
+                "{bad}: {err}"
+            );
+        }
+        let max_ok = "a".repeat(MAX_INSERT_LABEL_LEN);
+        assert!(
+            parse_statements(&format!("INSERT INTO t WITH LABEL '{max_ok}' VALUES (1)")).is_ok()
+        );
+        let too_long = "a".repeat(MAX_INSERT_LABEL_LEN + 1);
+        let err = parse_statements(&format!("INSERT INTO t WITH LABEL '{too_long}' VALUES (1)"))
+            .unwrap_err();
+        assert_eq!(err.kind(), &ferrolap_common::ErrorKind::InvalidArgument);
+
+        let missing = parse_statements("INSERT INTO t WITH LABEL VALUES (1)").unwrap_err();
+        assert_eq!(missing.kind(), &ferrolap_common::ErrorKind::Parse);
+    }
+
+    #[test]
+    fn parses_show_load_and_rejects_unsupported_where() {
+        let stmts = parse_statements("SHOW LOAD").unwrap();
+        assert_eq!(
+            stmts,
+            vec![ParsedStatement::ShowLoad(ShowLoad {
+                database: None,
+                label: None,
+            })]
+        );
+        assert_eq!(statement_kind("SHOW LOAD"), StmtKind::Other);
+
+        let stmts = parse_statements("SHOW LOAD FROM d WHERE LABEL = 'batch_001'").unwrap();
+        match &stmts[0] {
+            ParsedStatement::ShowLoad(show) => {
+                assert_eq!(show.database.as_ref().unwrap().to_string(), "d");
+                assert_eq!(show.label.as_deref(), Some("batch_001"));
+            }
+            other => panic!("expected ShowLoad, got {other:?}"),
+        }
+
+        let stmts = parse_statements("show load in my_db where label = 'b-1.2'").unwrap();
+        match &stmts[0] {
+            ParsedStatement::ShowLoad(show) => {
+                assert_eq!(show.database.as_ref().unwrap().to_string(), "my_db");
+                assert_eq!(show.label.as_deref(), Some("b-1.2"));
+            }
+            other => panic!("expected ShowLoad, got {other:?}"),
+        }
+
+        for unsupported in [
+            "SHOW LOAD FROM d WHERE LABEL LIKE 'batch%'",
+            "SHOW LOAD FROM d WHERE LABEL = 'a' AND STATE = 'VISIBLE'",
+            "SHOW LOAD FROM d WHERE STATE = 'VISIBLE'",
+            "SHOW LOAD LIKE 'batch%'",
+        ] {
+            let err = parse_statements(unsupported).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                &ferrolap_common::ErrorKind::Unsupported,
+                "{unsupported}: {err}"
+            );
+        }
     }
 }

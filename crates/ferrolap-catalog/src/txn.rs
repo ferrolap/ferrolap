@@ -154,6 +154,25 @@ pub enum TxnKind {
     Internal,
 }
 
+impl TxnKind {
+    /// Returns the canonical lowercase string name for this transaction kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::StreamLoad => "stream_load",
+            Self::Files => "files",
+            Self::Copy => "copy",
+            Self::RoutineLoad => "routine_load",
+            Self::Compaction => "compaction",
+            Self::ManifestMerge => "manifest_merge",
+            Self::Upsert => "upsert",
+            Self::Delete => "delete",
+            Self::RowCompaction => "row_compaction",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 /// Request to begin a transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BeginTxn {

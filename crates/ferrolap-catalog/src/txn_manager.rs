@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +57,45 @@ impl<S: MetaStore + ?Sized> MetaTxnManager<S> {
             clock,
             txn_timeout,
         }
+    }
+
+    /// Lists up to `limit` transactions in `db` whose kind is in `kinds`,
+    /// ordered by descending transaction ID.
+    pub async fn list_db_txns(
+        &self,
+        db: DbId,
+        kinds: &[TxnKind],
+        limit: usize,
+    ) -> Result<Vec<TxnInfo>> {
+        if limit == 0 || kinds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let range = KeyRange::prefix(TXN_PREFIX);
+        let mut cursor = None;
+        let mut recent = VecDeque::with_capacity(limit);
+        loop {
+            let page = self
+                .store
+                .list(range.clone(), PAGE_SIZE, cursor, ReadOptions::default())
+                .await
+                .map_err(store_error)?;
+            for (_, raw) in page.pairs {
+                let record = decode_txn_record(&raw)?;
+                if record.db_id == db && kinds.contains(&record.kind) {
+                    if recent.len() == limit {
+                        recent.pop_front();
+                    }
+                    recent.push_back(TxnInfo::from(record));
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let mut rows: Vec<TxnInfo> = recent.into_iter().collect();
+        rows.sort_by_key(|a| std::cmp::Reverse(a.txn_id.0));
+        Ok(rows)
     }
 
     async fn read(&self, key: &MetaKey) -> Result<Option<Bytes>> {
