@@ -79,12 +79,15 @@ The following capabilities have the status "Merged to main, not yet released":
 | Capability | Current behavior | Details |
 | --- | --- | --- |
 | Primary Key / Unique Key row-store tables (#198, #200) | Can be created, written, and queried; `INSERT` of a duplicate key returns 1062 / 23000 | Section 3.3 of the [DDL Reference](./sql/ddl.en.md), section 5 of the [DML Reference](./sql/dml.en.md) |
-| Primary-key `UPDATE`, `DELETE` (#198) | On Primary Key / Unique Key row-store tables, updates or deletes rows located by a complete primary-key equality predicate; `DELETE` can also use `IN` on a single-column primary key, while `UPDATE` currently supports a single equality key. The columns involved support only `INT`, `BIGINT`, `CHAR`, `VARCHAR`, `STRING`, `JSON`, and `BOOLEAN`: `UPDATE` involves all columns of the table, while `DELETE` involves only the primary-key columns; other types return 1210 / HY000 (for exceptions such as NULL values, see the DML Reference) | Section 7 of the [DML Reference](./sql/dml.en.md) |
-| `REPLACE INTO` (#248) | True primary-key UPSERT; only `VALUES` is supported. All columns of the table support only `INT`, `BIGINT`, `CHAR`, `VARCHAR`, `STRING`, `JSON`, and `BOOLEAN`; if any column has another type, the statement returns 1210 / HY000 | Section 6 of the [DML Reference](./sql/dml.en.md) |
+| Primary-key `UPDATE`, `DELETE` (#198, #280) | On Primary Key / Unique Key row-store tables, updates or deletes rows located by a complete primary-key equality predicate; `DELETE` can also use `IN` on a single-column primary key, while `UPDATE` currently supports a single equality key. Supports literals for all column types (#280) | Section 7 of the [DML Reference](./sql/dml.en.md) |
+| `REPLACE INTO` (#248, #280) | True primary-key UPSERT; only `VALUES` is supported; supports literals for all column types (#280) | Section 6 of the [DML Reference](./sql/dml.en.md) |
 | JSON / NDJSON in `FILES()` (#233) | `format='json'` or `format='ndjson'` | Section 4 of the [DML Reference](./sql/dml.en.md) |
 | `skip_header`, `enclose`, `escape` for CSV in `FILES()` (#246) | Can be used with `format='csv'` | Section 4 of the [DML Reference](./sql/dml.en.md) |
-| External Catalog | `CREATE EXTERNAL CATALOG` / `DROP EXTERNAL CATALOG`, `SHOW EXTERNAL CATALOGS`, read-only queries of external tables, time travel, and metadata tables; REST catalogs support HTTPS and OAuth2 `client_credentials` | Section 9 of the [DDL Reference](./sql/ddl.en.md) |
+| External Catalog (#279, #293) | `CREATE EXTERNAL CATALOG` / `DROP EXTERNAL CATALOG`, `SHOW EXTERNAL CATALOGS`, read-only queries of external tables, time travel, metadata tables (including `$partitions` and `DESC` on metadata tables), REST `/v1/config` prefix discovery, `decimal` / `fixed` mapping, and decimal notation for `decimal` partition values | Section 9 of the [DDL Reference](./sql/ddl.en.md) |
 | `information_schema.views` (#241) | One row per user view, ordered by (`TABLE_SCHEMA`, `TABLE_NAME`); `information_schema.tables` lists user views with `TABLE_TYPE = 'VIEW'` | Section 6 of the [DDL Reference](./sql/ddl.en.md) |
+| `INSERT INTO ... WITH LABEL` and `SHOW LOAD` (#290) | Idempotent writes deduplicated per database and load transaction inspection | Section 8.4 of the [DML Reference](./sql/dml.en.md) |
+| Secret management and `FILES()` S3 reads (#289) | `CREATE / DROP / SHOW SECRETS` (AES-GCM envelope encryption) and `FILES()` reading `s3://` objects via `secret`; Routine Load Kafka credentials are not yet wired to Secret | Section 11 of the [DDL Reference](./sql/ddl.en.md); [Reading Files with FILES()](../user-guide/files-table-function.en.md) |
+| Kafka Routine Load (#288) | Default builds omit the Kafka backend (`CREATE ROUTINE LOAD` returns 1235 / 42000); enabling `ferrolap-load/kafka` links `rdkafka 0.39.0` and bundled `librdkafka` (plaintext only) | Section 12 of the [DDL Reference](./sql/ddl.en.md); [Loading Data](../user-guide/data-loading.en.md) |
 
 ## 6. Unsupported features and alternatives
 
@@ -96,9 +99,8 @@ Unsupported statements usually return 1235 / 42000, and the error message names 
 | User and privilege statements (`CREATE USER`, `GRANT`, and so on), role-based access control | Returns 1235 | Configure accounts in `[[auth.users]]` in the configuration file |
 | `UPDATE`, `DELETE` on a Duplicate table, and `UPDATE`, `DELETE` that do not locate rows by a complete primary-key predicate | Returns 1235 | Use primary-key `UPDATE` or `DELETE` on a Primary Key / Unique Key row-store table; see section 7 of the [DML Reference](./sql/dml.en.md) |
 | `INSERT OVERWRITE` | Returns 1235 | Run `TRUNCATE TABLE` first, then `INSERT` or load |
-| `INSERT ... WITH LABEL` | Parse failure | When label idempotency is needed, use the `label` header of Stream Load |
 | `LOAD DATA LOCAL INFILE` | Parse failure | Use [Stream Load](../user-guide/stream-load.en.md) or [`INSERT ... SELECT ... FROM FILES()`](../user-guide/files-table-function.en.md) |
-| Wildcards and URL / object storage paths in `FILES()` | Fails | Read one local CSV, Parquet, JSON, or NDJSON file at a time |
+| Wildcards and non-`s3://` URL schemes in `FILES()` | Fails | Read one local file or one `s3://` object per call (CSV, Parquet, JSON, or NDJSON; #289) |
 | Stream Load two-phase commit (status: "Deferred", #110) | The `two_phase_commit: true` header returns unsupported | Use the normal single commit |
 | `PARTITION BY`, `TRUNCATE ... PARTITION` | Returns 1235 | Create tables without partitions |
 | `AGGREGATE KEY` | Returns 1235 | Use a Duplicate table and aggregate with `GROUP BY` at query time |

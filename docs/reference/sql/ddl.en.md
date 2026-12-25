@@ -258,7 +258,7 @@ DROP EXTERNAL CATALOG [IF EXISTS] catalog_name;
 - When `warehouse` is `s3://` or `storage.backend` is `s3`, `storage.endpoint` and `storage.bucket` are required.
 - `uri`, `storage.endpoint`, and `oauth2-server-uri` can use `http://` or `https://`. `https://` connections verify the server certificate.
 - `storage.endpoint` is written as `http(s)://host[:port]` only, without user information, a path, or query parameters.
-- REST catalog authentication: `token` is a static Bearer token; `credential` is used for OAuth2 `client_credentials` and is usually written as `client_id:client_secret`. The two cannot be set together; otherwise the statement returns 1210 / HY000. `oauth2-server-uri` sets the address used to obtain tokens, and `scope` sets the OAuth2 scope. When neither is set, requests are sent without authentication.
+- REST catalog authentication and prefix discovery: `token` is a static Bearer token; `credential` is used for OAuth2 `client_credentials` and is usually written as `client_id:client_secret`. The two cannot be set together; otherwise the statement returns 1210 / HY000. `oauth2-server-uri` sets the address used to obtain tokens, and `scope` sets the OAuth2 scope. When neither is set, requests are sent without authentication. Connecting to a REST catalog automatically queries `GET /v1/config` to discover the server-provided `prefix` for subsequent API requests (#279).
 - The catalog names `ferrolap` and `information_schema` are built-in catalog names and cannot be used as an external Catalog name (case-insensitive); this returns 1210 / HY000 with a message like `external catalog name '...' conflicts with a built-in catalog`.
 - If an external Catalog with the same name exists and `IF NOT EXISTS` is not used, the statement returns 1007 / HY000 with a message like `external catalog '...' already exists`. With `IF NOT EXISTS`, the statement succeeds and the existing catalog is unchanged.
 - If the target of `DROP EXTERNAL CATALOG` does not exist and `IF EXISTS` is not used, the statement returns 1049 / 42000 with a message like `external catalog '...' not found`.
@@ -288,7 +288,7 @@ SELECT ... FROM catalog_name.namespace.table_name;
 
 ### 9.3 DESC and SHOW COLUMNS on external tables
 
-`DESC` / `DESCRIBE` and `SHOW [FULL] COLUMNS` support external tables. The table name can be the three-part name `catalog_name.namespace.table_name`; when the namespace has been selected with `USE catalog_name.namespace`, the table name alone can be used.
+`DESC` / `DESCRIBE` and `SHOW [FULL] COLUMNS` support external tables as well as Iceberg metadata tables (such as `DESC ice.ns.t$partitions`, #279). The table name can be the three-part name `catalog_name.namespace.table_name`; when the namespace has been selected with `USE catalog_name.namespace`, the table name alone can be used. Iceberg `decimal(p, s)` and `fixed[L]` types are mapped and queryable (#279).
 
 `SHOW CREATE TABLE` on an external table returns 1235 / 42000 with the message `SHOW CREATE TABLE for an external table is unsupported`.
 
@@ -311,13 +311,17 @@ Appending a suffix to an external table name allows read-only queries of that ta
 | `table_name$history` | `made_current_at`, `snapshot_id`, `parent_id`, `is_current_ancestor` |
 | `table_name$manifests` | `content`, `path`, `length`, `partition_spec_id`, `added_snapshot_id`, `added_data_files_count`, `existing_data_files_count`, `deleted_data_files_count`, `sequence_number`, `min_sequence_number` |
 | `table_name$files` | `content`, `file_path`, `file_format`, `spec_id`, `partition`, `record_count`, `file_size_in_bytes`, `sequence_number`, `equality_ids` |
+| `table_name$partitions` | `partition`, `spec_id`, `record_count`, `file_count`, `total_data_file_size_in_bytes`, `position_delete_record_count`, `position_delete_file_count`, `equality_delete_record_count`, `equality_delete_file_count` |
 
 ```sql
 SELECT * FROM ice.ns.t$snapshots;
+SELECT * FROM ice.ns.t$partitions;
+DESC ice.ns.t$partitions;
 ```
 
-- The suffix is case-insensitive.
-- Other suffixes such as `$partitions` are not recognized as metadata tables and are treated as ordinary table names.
+- The suffix is case-insensitive. `$partitions` and `DESC` on metadata tables are supported (#279).
+- In the `partition` column of `$partitions` and `$files`, `decimal` identity partition values are displayed in decimal notation (#293, fixing #284).
+- Other unknown suffixes are not recognized as metadata tables and are treated as ordinary table names.
 - `VERSION AS OF` or `FOR SYSTEM_TIME AS OF` on a metadata table returns 1235 / 42000.
 - On internal tables, suffixes such as `$snapshots` have no special meaning. An internal table can be named `` `t$snapshots` `` with backticks and is read and written as an ordinary table.
 
@@ -342,6 +346,38 @@ Manually triggers Compaction of the table. The statement returns immediately and
 | `OK` | `no compaction needed` | The current Snapshot has no file group that can be merged |
 
 If the table does not exist, the statement returns 1146 / 42S02.
+
+## 11. Secret management
+
+Status: "Merged to main, not yet released" (#289).
+
+```sql
+CREATE SECRET [IF NOT EXISTS] secret_name ('type' = 's3', 'access_key' = '<key>', 'secret_key' = '<secret>' [, 'region' = '...', 'endpoint' = '...', 'allow_http' = 'true']);
+DROP SECRET [IF EXISTS] secret_name;
+SHOW SECRETS;
+```
+
+- Secrets are stored in metadata using AES-GCM envelope encryption. The master key is supplied via the `FERROLAP_MASTER_KEY` environment variable or `[security] master_key_file` in the config file. If no master key is configured, the engine still starts, but `CREATE SECRET` returns 1210 / HY000.
+- `SHOW SECRETS` returns four columns (`name`, `kind`, `created_at`, `key_id`) and never exposes plaintext credentials.
+- S3 secrets (`type = 's3'`) can be referenced in `FILES()` via `'secret' = 'secret_name'` to read `s3://` objects (see [Reading Files with FILES()](../../user-guide/files-table-function.en.md)). Kafka secrets (`type = 'kafka'`) can be created and validated, but Routine Load Kafka credentials are not yet wired to Secret.
+
+## 12. Routine Load
+
+Status: "Merged to main, not yet released" (#288).
+
+```sql
+CREATE ROUTINE LOAD [database_name.]job_name ON table_name
+  [COLUMNS (...)]
+  [PROPERTIES ('format' = 'csv' | 'json', ...)]
+  FROM KAFKA ('kafka_broker_list' = 'host:port', 'kafka_topic' = 'topic' [, ...]);
+PAUSE ROUTINE LOAD FOR [database_name.]job_name;
+RESUME ROUTINE LOAD FOR [database_name.]job_name;
+STOP ROUTINE LOAD FOR [database_name.]job_name;
+SHOW ROUTINE LOAD [FOR [database_name.]job_name];
+```
+
+- **Default builds do not include the Kafka consumer backend**: without the `ferrolap-load/kafka` feature, `CREATE ROUTINE LOAD` returns 1235 / 42000 before writing metadata, with the message `Kafka Routine Load consumer is not enabled in the default build; rebuild with --features ferrolap-load/kafka`.
+- Building with `--features ferrolap-load/kafka` links `rdkafka 0.39.0` and bundled `librdkafka`. Only plaintext connections (`security.protocol = plaintext`) are currently supported; non-plaintext `property.security.protocol`, any `property.sasl.*` / `property.ssl.*`, or the `secret` property return 1235 / 42000 (Routine Load Kafka credentials are not yet wired to Secret).
 
 ## Related references
 

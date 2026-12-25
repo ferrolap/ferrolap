@@ -192,8 +192,8 @@ REPLACE INTO [库名.]表名 [(列名 [, ...])] VALUES (值 [, ...]) [, (值 [, 
 
 - 只支持主键 / 唯一键的行存表（`PRIMARY KEY` 或 `UNIQUE KEY`，`orientation=row`）。对其它表执行时返回 1235 / 42000，消息为 `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`，或 `UPDATE/DELETE/REPLACE by primary key requires orientation=row`。
 - 必须写 `INTO`，并且只支持 `VALUES`。`REPLACE INTO ... SELECT` 返回 1235 / 42000，消息为 `REPLACE INTO ... SELECT is unsupported in this slice`。不写 `INTO` 的 `REPLACE 表名 ...` 无法解析，返回 1064 / 42000。
-- `VALUES` 中只支持字面量：整数、字符串、布尔值和 NULL。
-- 列类型限制：表中的每一列都必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`。`REPLACE INTO` 会按表的全部列构造写入的行，因此只要有一列是其它类型（`TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME`、`VARBINARY`），语句就返回 1210 / HY000，消息形如 `REPLACE INTO unsupported column type Decimal128(10, 2)`。这一限制与该列是否出现在列清单中、写入的值是否为 NULL 无关。
+- `VALUES` 中只支持字面量（包括整数、小数、字符串、十六进制 `X'...'`、布尔值和 NULL），支持表的全部列类型（#280，修复 #268），类型转换与范围校验规则与 `INSERT` 一致。超出范围或类型不兼容的字面量返回 1210 / HY000。
+- 非数值字面量前加一元负号（如 `-'1'`、`-TRUE`）返回 1210 / HY000，消息为 `Unary operator '-' only supports signed numeric, interval and timestamp types`（#292，修复 #286）。
 - 省略列清单时，每一行按列定义顺序给出全部列。写了列清单时，必须列出全部主键列；没有列出的其它可空列写入 NULL。
 - 同一条语句中出现重复主键时，保留最后一行。
 - 成功时返回写入的行数。同一条语句中重复的主键只计一次。
@@ -211,7 +211,9 @@ REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- 覆盖 id = 1 的整行
 | 列清单中同一列出现多次 | 1210 / HY000 | `duplicate REPLACE INTO column 'id'` |
 | 列清单没有列出主键列 | 1210 / HY000 | `REPLACE INTO requires primary-key column 'id'` |
 | `NOT NULL` 列没有值 | 1210 / HY000 | `REPLACE INTO requires a value for NOT NULL column '...'` |
-| 值不是字面量，或是小数字面量（如 `1.5`）、日期字面量等其它形式 | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| 值不是字面量 | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| 非数值字面量前加一元负号（如 `-'1'`、`-TRUE`） | 1210 / HY000 | `Unary operator '-' only supports signed numeric, interval and timestamp types` |
+| 字面量超出列类型范围或无法转换 | 1210 / HY000 | `cannot convert literal to column type ...` 或 `integer literal ... does not fit INT` |
 
 ## 7. UPDATE 与 DELETE
 
@@ -229,14 +231,14 @@ DELETE FROM [库名.]表名 WHERE 主键谓词;
 - 没有 `WHERE` 时返回 1235 / 42000，消息为 `UPDATE requires a WHERE primary-key predicate` 或 `DELETE requires a WHERE primary-key predicate`。
 - 带 `JOIN`、子查询、`LIMIT`、`ORDER BY` 或 `RETURNING` 的形式返回 1235 / 42000。
 - 主键谓词中出现 NULL（如 `id = NULL`、`id IN (NULL)`）时不匹配任何行，语句成功，影响 0 行。
-- 主键不存在或已被删除时，语句成功，影响 0 行。例外：列类型检查发生在按主键查找之前，所以 `UPDATE` 的 `SET` 涉及下面所列的受限列类型、值不是 NULL 且不是小数字面量，或 `UPDATE` / `DELETE` 的主键列是受限类型且条件值不是 NULL 时，即使主键不存在，也返回 1210 / HY000（见下一条）。`UPDATE` 的 `SET` 写小数字面量时不适用这个例外：小数字面量的检查在列类型检查之前，返回 1235 / 42000，消息为 `UPDATE SET currently supports literals only`（见第 7.1 节）。
-- 列类型限制：`UPDATE` 会按主键列和 `SET` 涉及的全部非主键列（即表的全部列）构造新行，`DELETE` 只按主键列构造要删除的键。涉及的列必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`；涉及的列是其它类型（`TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME`、`VARBINARY`）时，返回 1210 / HY000，消息为 `literal type mismatch for UPDATE/DELETE key or SET value`。例外：写入该列的值或主键条件中的值为 NULL 时不报这个错误；主键谓词不匹配任何键（如 `id = NULL`）时，`UPDATE` 在处理 `SET` 之前就返回，影响 0 行。因此，`DELETE` 只受主键列类型的限制，非主键列的类型不影响 `DELETE`。
+- `UPDATE` 和 `DELETE` 支持全部列类型的字面量（包括整数、小数、字符串、十六进制 `X'...'`、布尔值和 NULL，#280，修复 #268），类型转换与范围校验规则与 `INSERT` 一致。超出范围或类型不兼容的字面量返回 1210 / HY000；非数值字面量前加一元负号（如 `-'1'`、`-TRUE`）同样返回 1210 / HY000，消息为 `Unary operator '-' only supports signed numeric, interval and timestamp types`（#292，修复 #286）。
+- 主键不存在或已被删除时，语句成功，影响 0 行。由于 `SET` 字面量的校验发生在按主键查找之前，`SET` 中存在无法转换或超出范围的字面量时，即使主键不存在也返回 1210 / HY000。主键谓词不匹配任何键（如 `id = NULL`）时直接返回，影响 0 行。
 - 成功时返回影响的行数。
 
 ### 7.1 UPDATE
 
 - `SET` 必须列出全部非主键列，每个值必须是字面量。
-- `SET` 的值是小数字面量（如 `1.5`）或非字面量表达式时，返回 1235 / 42000，消息为 `UPDATE SET currently supports literals only`。这一检查在列类型检查之前，与列类型无关。这与 `REPLACE INTO` 不同：`REPLACE INTO` 写小数字面量返回 1210 / HY000（见第 6 节）。
+- `SET` 的值不是字面量（例如列引用或算术表达式）时，返回 1235 / 42000，消息为 `UPDATE SET currently supports literals only`。小数字面量（如 `1.5`）已支持（#280）。
 - `SET` 不能修改主键列，否则返回 1235 / 42000，消息形如 `UPDATE SET on primary-key column 'id' is unsupported`。
 - `UPDATE` 只修改当前可见的行，不会插入新行。
 - `UPDATE` 目前只支持单个等值主键，单列主键写成 `WHERE 主键列 IN (...)` 时，`IN` 列表去重并去掉 NULL 后如果多于一个键，返回 1235 / 42000，消息为 `UPDATE by primary key currently supports a single equality key`。去重并去掉 NULL 后只剩一个键时（如 `IN (1, 1)`、`IN (1, NULL)`）按这一个键执行；一个键也不剩时（如 `IN (NULL)`）语句成功，影响 0 行。
@@ -273,14 +275,26 @@ DELETE FROM pk_orders WHERE id IN (3, 4);
 | `REPLACE orders VALUES (...)`（不写 `INTO`） | 1064 / 42000 | 语法错误 |
 | `INSERT IGNORE INTO orders VALUES (...)` | 1064 / 42000 | 语法错误 |
 | `INSERT INTO orders SET id = 1, name = 's'` | 1064 / 42000 | 语法错误 |
-| `INSERT INTO orders WITH LABEL l1 VALUES (...)` | 1064 / 42000 | `sql parser error: Expected: AS, found: l1 ...` |
 | `INSERT LOW_PRIORITY INTO`、`INSERT DELAYED INTO` | 1064 / 42000 | 语法错误 |
 | `INSERT INTO orders (id) VALUES (DEFAULT)` | 1054 / 42S22 | `Schema error: No field named "DEFAULT".` |
 | `INSERT INTO orders VALUES ()` | 1064 / 42000 | 语法错误 |
 | `LOAD DATA LOCAL INFILE '/tmp/x.csv' INTO TABLE orders` | 1064 / 42000 | 语法错误 |
 | `EXPLAIN INSERT INTO ...` | 1235 / 42000 | `EXPLAIN supports SELECT in M2` |
 
-需要 label 幂等时，使用 Stream Load 的 `label` 请求头。需要从文件导入时，使用 Stream Load 或 `INSERT ... SELECT ... FROM FILES()`。
+需要 label 幂等时，可以使用 `INSERT INTO ... WITH LABEL`（见第 8.4 节）或 Stream Load 的 `label` 请求头。需要从文件导入时，使用 Stream Load 或 `INSERT ... SELECT ... FROM FILES()`。
+
+### 8.4 INSERT INTO ... WITH LABEL 与 SHOW LOAD
+
+状态：「main 上已合入，尚未发布」（#290）。
+
+```sql
+INSERT INTO [库名.]表名 WITH LABEL 标签名 [(列名 [, ...])] VALUES (...);
+INSERT INTO [库名.]表名 WITH LABEL 标签名 [(列名 [, ...])] SELECT ...;
+SHOW LOAD [FROM 库名] [WHERE LABEL = '标签名'];
+```
+
+- `WITH LABEL` 提供按数据库作用域去重的幂等写入：同一数据库内已提交的 `label` 重复提交时返回冲突错误，不重复写入；此前已中止（`ABORTED`）的 `label` 可以重试。标签名可以是标识符或单引号字符串（如 `'batch-002.v1'`）。
+- `SHOW LOAD` 返回当前库（或指定库）最近的导入事务记录（最多 200 行，涵盖 `INSERT`、`StreamLoad` 与 `FILES()`），固定 7 列：`TxnId`、`Label`、`State`、`Kind`、`TableId`、`Message`、`CreatedAtMs`。
 
 `INSERT INTO TABLE orders VALUES (...)` 与 `INSERT INTO orders VALUES (...)` 相同，实测成功。
 

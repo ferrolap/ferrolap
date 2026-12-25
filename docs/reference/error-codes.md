@@ -123,7 +123,6 @@ label 已被占用不返回 1062，而是 1105 / HY000，见 1105 一节。
 | `ALTER TABLE t DROP PARTITION p1` | `sql parser error: Expected: end of statement, found: p1 at Line: 1, Column: 30` | [DDL 参考](sql/ddl.md)第 4.3 节 |
 | `SHOW COMPUTE NODES` 后面带 `LIKE` / `WHERE` 等其它内容 | `sql parser error: Expected: end of statement, found: LIKE at Line: 1, Column: 20` | [DDL 参考](sql/ddl.md)第 7 节 |
 | `INSERT IGNORE`、`INSERT INTO t SET ...`、`LOAD DATA LOCAL INFILE`、`INSERT INTO orders VALUES ()`、不写 `INTO` 的 `REPLACE` | 语法错误 | [DML 参考](sql/dml.md)第 1 节、第 6 节、第 8.3 节 |
-| `INSERT INTO orders WITH LABEL l1 VALUES (...)` | `sql parser error: Expected: AS, found: l1 ...` | [DML 参考](sql/dml.md)第 8.3 节 |
 | 类型写法无法解析，例如 `MAP<...>`、`STRUCT<...>`、`INT ARRAY` | 解析错误 | [类型参考](sql/types.md)第 1 节、第 10 节 |
 | `SET CHARACTER SET utf8mb4` | `sql parser error: Expected: equals sign or TO, found: SET ...` | [会话变量与 SET 参考](sql/variables.md)第 4.3 节 |
 
@@ -170,10 +169,10 @@ label 已被占用不返回 1062，而是 1105 / HY000，见 1105 一节。
 | `NOT NULL` 列没有值 | `INSERT requires a value for NOT NULL column 'id'` | [DML 参考](sql/dml.md)第 2.1 节、[类型参考](sql/types.md)第 12 节 |
 | `INSERT ... ON DUPLICATE KEY UPDATE`、`ON CONFLICT`、`RETURNING`、`INSERT ... PARTITION (...)` | `Error during planning: Insert-on clause not supported` 等 | [DML 参考](sql/dml.md)第 8.3 节 |
 | `FILES()` 路径在白名单之外、文件不存在、无法读取、缺少 `path` 或 `format`、参数取值不合法 | `FILES() path is outside storage.files_allowed_dirs`、`FILES() path not found`、`FILES() cannot read the file`、`FILES() requires path and format`、`FILES() column_separator must be exactly one byte` 等 | [DML 参考](sql/dml.md)第 4 节 |
-| `REPLACE INTO` 的表中有受限类型的列（`TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME`、`VARBINARY`），写入 NULL 时同样报错 | `REPLACE INTO unsupported column type Decimal128(10, 2)` | [DML 参考](sql/dml.md)第 6 节、[兼容性与已知限制](compatibility.md)第 5 节 |
-| `REPLACE INTO` 的值是小数字面量（如 `1.5`）或非字面量 | `REPLACE INTO VALUES supports literals only` | [DML 参考](sql/dml.md)第 6 节 |
+| `REPLACE INTO` 的值不是字面量 | `REPLACE INTO VALUES supports literals only` | [DML 参考](sql/dml.md)第 6 节 |
 | `REPLACE INTO` 值的个数不一致、列重复、没有列出主键列、`NOT NULL` 列没有值 | `REPLACE INTO expected 3 value(s) per row, got 2`、`duplicate REPLACE INTO column 'id'`、`REPLACE INTO requires primary-key column 'id'`、`REPLACE INTO requires a value for NOT NULL column '...'` | [DML 参考](sql/dml.md)第 6 节 |
-| `UPDATE` / `DELETE` 涉及受限类型的列，且写入该列的值或主键条件中的值不是 NULL。主键不存在时也返回 1210；`UPDATE` 的 `SET` 写小数字面量时除外，返回 1235（见 1235 一节）。只有 `pk = NULL` / `IN (NULL)` 时语句成功，影响 0 行 | `literal type mismatch for UPDATE/DELETE key or SET value` | [DML 参考](sql/dml.md)第 7 节、[兼容性与已知限制](compatibility.md)第 5 节 |
+| `REPLACE INTO` / `UPDATE` / `DELETE` 字面量超出列类型范围、无法转换，或非数值字面量前加一元负号（如 `-'1'`、`-TRUE`）；`UPDATE` 的 `SET` 字面量校验在查找主键前执行，主键不存在时也返回 1210 | `cannot convert literal to column type ...`、`integer literal ... does not fit INT`、`Unary operator '-' only supports signed numeric, interval and timestamp types` | [DML 参考](sql/dml.md)第 6 节、第 7 节 |
+| 未配置主密钥时执行 `CREATE SECRET` | 包含 `FERROLAP_MASTER_KEY` 的提示 | [DDL 参考](sql/ddl.md)第 11 节 |
 | 不支持或非法的列类型，`DECIMAL` 精度 / 标度不合法，`VARCHAR` 未写长度，`CHAR(0)` | `column 'a' has unsupported or invalid type LARGEINT`、`column 'x' has unsupported or invalid type DECIMAL(39,0)` | [类型参考](sql/types.md)第 1 节、第 5 节、第 7 节、第 10 节、[DDL 参考](sql/ddl.md)第 3.1 节、[兼容性与已知限制](compatibility.md)第 6 节 |
 | 排序键类型不允许；`DUPLICATE KEY` 不是定义顺序的前 K 列 | `column 'amount' of type DECIMAL(18,2) cannot be used in DUPLICATE KEY`；`DUPLICATE KEY must match the first K columns in definition order` | [类型参考](sql/types.md)第 11 节、[DDL 参考](sql/ddl.md)第 3.2 节、[建表与表模型](../user-guide/tables.md)第 3 节、[兼容性差异清单](compatibility-differences.md) |
 | 同一张表中列名重复；`ADD COLUMN` 的列已存在且没有 `IF NOT EXISTS`；删除后表没有任何列 | `duplicate column 'c1'` | [DDL 参考](sql/ddl.md)第 3 节、第 4.1 节、第 4.2 节 |
@@ -198,9 +197,10 @@ label 已被占用不返回 1062，而是 1105 / HY000，见 1105 一节。
 | `REPLACE INTO`、`UPDATE`、`DELETE` 的目标不是主键 / 唯一键的行存表 | `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`、`UPDATE/DELETE/REPLACE by primary key requires orientation=row` | [DML 参考](sql/dml.md)第 6 节、第 7 节 |
 | `REPLACE INTO ... SELECT` | `REPLACE INTO ... SELECT is unsupported in this slice` | [DML 参考](sql/dml.md)第 6 节 |
 | `UPDATE` / `DELETE` 的 `WHERE` 不是完整主键谓词，或没有 `WHERE` | `UPDATE/DELETE requires a complete primary-key equality or IN predicate`、`UPDATE requires a WHERE primary-key predicate` | [DML 参考](sql/dml.md)第 7 节 |
-| `UPDATE` 的 `SET` 写小数字面量（如 `1.5`）或非字面量表达式，与列类型无关；这一检查在列类型检查之前 | `UPDATE SET currently supports literals only` | [DML 参考](sql/dml.md)第 7 节、第 7.1 节 |
+| `UPDATE` 的 `SET` 写非字面量表达式（如列引用或算术表达式）；小数字面量已支持（#280） | `UPDATE SET currently supports literals only` | [DML 参考](sql/dml.md)第 7 节、第 7.1 节 |
 | `UPDATE` 修改主键列；部分列 `UPDATE`（状态「待决定」，W-5）；`UPDATE ... IN` 多于一个键 | `UPDATE SET on primary-key column 'id' is unsupported`、`UPDATE must assign column 'amount'; ...`、`UPDATE by primary key currently supports a single equality key` | [DML 参考](sql/dml.md)第 7.1 节 |
-| `EXPLAIN INSERT` | `EXPLAIN supports SELECT in M2` | [DML 参考](sql/dml.md)第 8.3 节 |
+| `EXPLAIN INSERT` 及 `EXPLAIN` / `DESC` / `DESCRIBE` 后接 DDL（不执行，#291） | `EXPLAIN supports SELECT in M2`、`nested Ferrolap DDL is unsupported in M2` | [DML 参考](sql/dml.md)第 8.3 节、[EXPLAIN 参考](sql/explain.md)第 4 节 |
+| 默认构建执行 `CREATE ROUTINE LOAD`；或设置非 plaintext `security.protocol` / `sasl.*` / `ssl.*` / `secret` 属性（#288） | `Kafka Routine Load consumer is not enabled in the default build; rebuild with --features ferrolap-load/kafka` | [DDL 参考](sql/ddl.md)第 12 节 |
 | `SET TRANSACTION READ ONLY` | — | [DML 参考](sql/dml.md)第 9 节 |
 | 向外部表 `INSERT`；对外部表执行 `SHOW CREATE TABLE`；对元数据表使用时间旅行 | `INSERT INTO an external catalog table is unsupported in M9`、`SHOW CREATE TABLE for an external table is unsupported` | [DDL 参考](sql/ddl.md)第 9 节 |
 | 结果集中 `DATE` 年份超出 `1000`–`9999`；`CAST(... AS DATETIME)` | `DATE year 999 is outside the MySQL DATE range 1000-01-01 through 9999-12-31`、`This feature is not implemented: Unsupported SQL type DATETIME` | [类型参考](sql/types.md)第 1 节、第 8 节 |

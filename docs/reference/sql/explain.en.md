@@ -5,7 +5,7 @@ source: explain.md
 status: draft
 owner: 技术文档工程师
 module: query
-doc_version: "1"
+doc_version: "2"
 product_version: unreleased
 milestone: M8
 last_updated: 2026-12-26
@@ -71,20 +71,9 @@ In the physical plan, `StorageScanExec` shows how many manifests and data files 
 | `EXPLAIN EXPLAIN SELECT ...` | 1064 / 42000 | `sql parser error: Explain must be root of the plan` |
 | The table in `EXPLAIN SELECT` does not exist | 1146 / 42S02 | `table 'd.nope' not found` |
 
-## 4. Known defect: DDL after EXPLAIN is executed
+## 4. DDL after EXPLAIN
 
-When `EXPLAIN` is directly followed by DDL, `EXPLAIN` has no effect: the DDL that follows is actually executed, and the statement returns the same success result as ordinary DDL, without returning a plan or an error. This is a known defect; see [#274](https://github.com/ferrolap/ferrolap/issues/274). `EXPLAIN` should not have any side effects.
-
-- `EXPLAIN CREATE TABLE u (a INT)` creates the table `u`.
-- `EXPLAIN DROP TABLE t` drops the table `t`, and the data in the table is lost.
-- `EXPLAIN TRUNCATE TABLE t` clears the data in the table `t`.
-- `EXPLAIN ALTER TABLE ...`, `EXPLAIN CREATE DATABASE ...`, `EXPLAIN DROP DATABASE ...`, `EXPLAIN CREATE VIEW ...`, `EXPLAIN DROP VIEW ...`, `EXPLAIN CREATE EXTERNAL CATALOG ...`, `EXPLAIN DROP EXTERNAL CATALOG ...`, and `EXPLAIN ADMIN COMPACT TABLE ...` likewise execute the DDL that follows.
-- The lowercase form `explain drop table t`, and a comment between `EXPLAIN` and the DDL (such as `EXPLAIN /* c */ DROP TABLE t`), are executed as well.
-- With `ANALYZE` or `VERBOSE`, the DDL is not executed; the statement returns 1235 / 42000 with the message `nested Ferrolap DDL is unsupported in M2`, for example `EXPLAIN ANALYZE CREATE TABLE v (a INT)`.
-
-Therefore, until the defect is fixed, do not use `EXPLAIN` to inspect DDL, to avoid changing data or schema by mistake.
-
-After the defect is fixed, `EXPLAIN` followed by DDL will return 1235 / 42000 and will not execute the DDL.
+When `EXPLAIN` (including lowercase `explain`, leading or inline comments, and `EXPLAIN ANALYZE` / `EXPLAIN VERBOSE`) or `DESC` / `DESCRIBE` is directly followed by DDL, the statement returns 1235 / 42000 and **does not execute** the DDL, with no side effects (#291, fixing #274).
 
 ## Related references
 

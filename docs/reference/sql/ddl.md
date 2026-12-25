@@ -257,7 +257,7 @@ DROP EXTERNAL CATALOG [IF EXISTS] 目录名;
 - `warehouse` 为 `s3://` 或 `storage.backend` 为 `s3` 时，必须提供 `storage.endpoint` 和 `storage.bucket`。
 - `uri`、`storage.endpoint` 和 `oauth2-server-uri` 可以使用 `http://` 或 `https://`。`https://` 连接会校验服务端证书。
 - `storage.endpoint` 只写 `http(s)://主机[:端口]`，不能带用户信息、路径或查询参数。
-- REST 目录的认证：`token` 是静态 Bearer 令牌；`credential` 用于 OAuth2 `client_credentials`，通常写成 `client_id:client_secret`。两者不能同时设置，否则返回 1210 / HY000。`oauth2-server-uri` 指定获取令牌的地址，`scope` 指定 OAuth2 scope。两者都不设置时不带认证访问。
+- REST 目录的认证与前缀发现：`token` 是静态 Bearer 令牌；`credential` 用于 OAuth2 `client_credentials`，通常写成 `client_id:client_secret`。两者不能同时设置，否则返回 1210 / HY000。`oauth2-server-uri` 指定获取令牌的地址，`scope` 指定 OAuth2 scope。两者都不设置时不带认证访问。连接 REST 目录时会自动请求 `GET /v1/config` 发现服务端下发的 `prefix` 并用于后续 API 路径（#279）。
 - 目录名 `ferrolap` 和 `information_schema` 是内置目录名，不能用作外部 Catalog 名（大小写不敏感），返回 1210 / HY000，消息形如 `external catalog name '...' conflicts with a built-in catalog`。
 - 同名外部 Catalog 已存在且没有 `IF NOT EXISTS` 时返回 1007 / HY000，消息形如 `external catalog '...' already exists`。带 `IF NOT EXISTS` 时语句成功，已有目录不变。
 - `DROP EXTERNAL CATALOG` 的目标不存在且没有 `IF EXISTS` 时返回 1049 / 42000，消息形如 `external catalog '...' not found`。
@@ -287,7 +287,7 @@ SELECT ... FROM 目录名.命名空间.表名;
 
 ### 9.3 外部表的 DESC 与 SHOW COLUMNS
 
-`DESC` / `DESCRIBE`、`SHOW [FULL] COLUMNS` 支持外部表，表名可以写成三段名 `目录名.命名空间.表名`；已用 `USE 目录名.命名空间` 选中命名空间时，也可以只写表名。
+`DESC` / `DESCRIBE`、`SHOW [FULL] COLUMNS` 支持外部表及外部表的元数据表（如 `DESC ice.ns.t$partitions`，#279），表名可以写成三段名 `目录名.命名空间.表名`；已用 `USE 目录名.命名空间` 选中命名空间时，也可以只写表名。Iceberg 的 `decimal(p, s)` 与 `fixed[L]` 类型已支持映射与查询（#279）。
 
 对外部表执行 `SHOW CREATE TABLE` 返回 1235 / 42000，消息为 `SHOW CREATE TABLE for an external table is unsupported`。
 
@@ -310,13 +310,17 @@ SELECT ... FROM 目录名.命名空间.表名 TIMESTAMP AS OF 时间戳;
 | `表名$history` | `made_current_at`、`snapshot_id`、`parent_id`、`is_current_ancestor` |
 | `表名$manifests` | `content`、`path`、`length`、`partition_spec_id`、`added_snapshot_id`、`added_data_files_count`、`existing_data_files_count`、`deleted_data_files_count`、`sequence_number`、`min_sequence_number` |
 | `表名$files` | `content`、`file_path`、`file_format`、`spec_id`、`partition`、`record_count`、`file_size_in_bytes`、`sequence_number`、`equality_ids` |
+| `表名$partitions` | `partition`、`spec_id`、`record_count`、`file_count`、`total_data_file_size_in_bytes`、`position_delete_record_count`、`position_delete_file_count`、`equality_delete_record_count`、`equality_delete_file_count` |
 
 ```sql
 SELECT * FROM ice.ns.t$snapshots;
+SELECT * FROM ice.ns.t$partitions;
+DESC ice.ns.t$partitions;
 ```
 
-- 后缀大小写不敏感。
-- `$partitions` 等其它后缀不被识别为元数据表，按普通表名处理。
+- 后缀大小写不敏感。`$partitions` 与元数据表 `DESC` 已支持（#279）。
+- `$partitions` 和 `$files` 的 `partition` 列中，`decimal` identity 分区值以十进制形式显示（#293，修复 #284）。
+- 其它未知后缀不被识别为元数据表，按普通表名处理。
 - 对元数据表使用 `VERSION AS OF` 或 `FOR SYSTEM_TIME AS OF` 返回 1235 / 42000。
 - 内部表名中的 `$snapshots` 等后缀没有特殊含义。内部表可以用反引号命名为 `` `t$snapshots` ``，按普通表读写。
 
@@ -341,6 +345,38 @@ ADMIN COMPACT TABLE [库名.]表名;
 | `OK` | `no compaction needed` | 当前 Snapshot 没有可合并的文件组 |
 
 表不存在时返回 1146 / 42S02。
+
+## 11. Secret 管理
+
+状态：「main 上已合入，尚未发布」（#289）。
+
+```sql
+CREATE SECRET [IF NOT EXISTS] 名称 ('type' = 's3', 'access_key' = '<key>', 'secret_key' = '<secret>' [, 'region' = '...', 'endpoint' = '...', 'allow_http' = 'true']);
+DROP SECRET [IF EXISTS] 名称;
+SHOW SECRETS;
+```
+
+- Secret 使用 AES-GCM 信封加密存储于元数据中；主密钥通过环境变量 `FERROLAP_MASTER_KEY` 或配置文件 `[security] master_key_file` 提供。未配置主密钥时引擎仍可启动，但 `CREATE SECRET` 返回 1210 / HY000。
+- `SHOW SECRETS` 返回四列：`name`、`kind`、`created_at`、`key_id`，不返回任何明文凭据。
+- `type = 's3'` 的 Secret 可在 `FILES()` 中通过 `'secret' = '名称'` 读取 `s3://` 对象存储（见[用 FILES() 读取文件](../../user-guide/files-table-function.md)）。`type = 'kafka'` 的 Secret 已支持创建与校验，但 Routine Load 的 Kafka 凭据尚未接入 Secret。
+
+## 12. Routine Load
+
+状态：「main 上已合入，尚未发布」（#288）。
+
+```sql
+CREATE ROUTINE LOAD [库名.]任务名 ON 表名
+  [COLUMNS (...)]
+  [PROPERTIES ('format' = 'csv' | 'json', ...)]
+  FROM KAFKA ('kafka_broker_list' = 'host:port', 'kafka_topic' = 'topic' [, ...]);
+PAUSE ROUTINE LOAD FOR [库名.]任务名;
+RESUME ROUTINE LOAD FOR [库名.]任务名;
+STOP ROUTINE LOAD FOR [库名.]任务名;
+SHOW ROUTINE LOAD [FOR [库名.]任务名];
+```
+
+- **默认构建不含 Kafka 消费后端**：在未启用 `ferrolap-load/kafka` 特性时，`CREATE ROUTINE LOAD` 在写入元数据前即返回 1235 / 42000，消息为 `Kafka Routine Load consumer is not enabled in the default build; rebuild with --features ferrolap-load/kafka`。
+- 启用 `ferrolap-load/kafka` 特性构建后，链接 `rdkafka 0.39.0` 与内置 `librdkafka`，当前仅支持明文连接（`security.protocol = plaintext`）。设置非明文 `property.security.protocol`、任意 `property.sasl.*` / `property.ssl.*`，或在 Routine Load 中使用 `secret` 属性，均返回 1235 / 42000（Routine Load 的 Kafka 凭据尚未接入 Secret）。
 
 ## 相关参考
 
