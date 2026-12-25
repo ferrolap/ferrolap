@@ -211,6 +211,16 @@ pub fn parse_load_headers(
                 skip_rows,
             };
             dialect.validate()?;
+            // A single-byte column separator equal to `enclose` makes field
+            // boundaries ambiguous, so reject it before a label is reserved.
+            // Multi-byte separators cannot equal the single `enclose` byte.
+            if let Some(enclose) = dialect.enclose
+                && dialect.separator.as_slice() == [enclose]
+            {
+                return Err(Error::invalid_argument(
+                    "header 'enclose' must not be the same as 'column_separator'",
+                ));
+            }
             LoadFormat::Csv(dialect)
         }
         Some("json") => {
@@ -774,5 +784,38 @@ mod tests {
             "{:?}",
             repeated_false.warnings
         );
+    }
+
+    #[test]
+    fn enclose_equal_to_single_byte_column_separator_is_rejected() {
+        for headers in [
+            vec![("enclose", ","), ("column_separator", ",")],
+            vec![("enclose", "\\t")],
+            vec![("enclose", "\\x09"), ("column_separator", "\\t")],
+            vec![("enclose", "|"), ("column_separator", "|")],
+        ] {
+            let error = parse_load_headers(&headers, &table(), limits()).unwrap_err();
+            assert_eq!(error.kind(), &ErrorKind::InvalidArgument, "{headers:?}");
+            assert!(error.message().contains("enclose"), "{}", error.message());
+            assert!(
+                error.message().contains("column_separator"),
+                "{}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn enclose_different_from_column_separator_is_accepted() {
+        for headers in [
+            vec![("enclose", "\"")],
+            vec![("enclose", "\""), ("column_separator", ",")],
+            // Multi-byte separators are never a single enclose byte.
+            vec![("enclose", "|"), ("column_separator", "||")],
+            vec![("enclose", "\\t"), ("column_separator", "\\t|")],
+        ] {
+            let options = parse_load_headers(&headers, &table(), limits()).unwrap();
+            assert!(matches!(options.format, LoadFormat::Csv(_)), "{headers:?}");
+        }
     }
 }
