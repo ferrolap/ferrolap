@@ -7,18 +7,18 @@ module: protocol
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # 兼容性与已知限制
 
-> 本文面向阶段 0，软件尚未发布。适用于里程碑 M8。本文是草稿，不表示任何里程碑已经签收。
+> 本文描述的能力状态为「main 上已合入，尚未发布」，另有说明的除外。本文是草稿，不表示任何里程碑已经签收。
 
-本文汇总阶段 0 的兼容范围：已有测试记录支持的客户端与版本、端口与客户端配置、不支持的功能及替代做法。更细的语义差异见[兼容性差异清单](./compatibility-differences.md)。
+本文汇总 main 上的兼容范围：已有测试记录支持的客户端与版本、端口与客户端配置、不支持的功能及替代做法。更细的语义差异见[兼容性差异清单](./compatibility-differences.md)。
 
 ## 1. 协议与端口
 
-| 项 | 阶段 0 的行为 |
+| 项 | 当前行为 |
 | --- | --- |
 | 线协议 | 只提供 MySQL 协议。其它线协议不提供；启用预留的其它协议配置时，`ferrolapd` 拒绝启动 |
 | MySQL 协议端口 | `mysql.port`，默认 **9030** |
@@ -58,7 +58,7 @@ BI 探测语句回放是经 Connector/J 的 `Statement` 执行的，不是由 DB
 
 ## 3. 客户端配置要点
 
-- **关闭 TLS。** 阶段 0 不提供 TLS。`mysql` 命令行客户端使用 `--ssl-mode=DISABLED`，Connector/J 使用 `sslMode=DISABLED`，PyMySQL 使用 `ssl_disabled=True`，mysqlclient 使用 `ssl_mode="DISABLED"`。
+- **关闭 TLS。** MySQL 协议连接不提供 TLS。`mysql` 命令行客户端使用 `--ssl-mode=DISABLED`，Connector/J 使用 `sslMode=DISABLED`，PyMySQL 使用 `ssl_disabled=True`，mysqlclient 使用 `ssl_mode="DISABLED"`。
 - **使用 TCP。** `mysql` 命令行客户端建议加 `--protocol=TCP`，避免走本地套接字。
 - **9.x 命令行客户端和链接 9.x 客户端库的 mysqlclient** 需要能加载 `mysql_native_password` 插件，见上表。
 - **端口。** 默认连接 `127.0.0.1:9030`。服务端修改了 `mysql.port` 时，客户端使用相同端口。
@@ -71,7 +71,21 @@ BI 探测语句回放是经 Connector/J 的 `Statement` 执行的，不是由 DB
 - `COM_CHANGE_USER`、`COM_RESET_CONNECTION` 返回 1047 / 08S01。
 - 参数类型的限制见[连接 Ferrolap](../user-guide/connect.md#服务端预处理语句)。
 
-## 5. 不支持的功能与替代做法
+## 5. 已合入的能力
+
+下列能力的状态为「main 上已合入，尚未发布」：
+
+| 能力 | 当前行为 | 详见 |
+| --- | --- | --- |
+| 主键模型 / 唯一键模型的行存表 | 可以建表、写入和查询；`INSERT` 重复键返回 1062 / 23000 | [DDL 参考](./sql/ddl.md)第 3.3 节、[DML 参考](./sql/dml.md)第 5 节 |
+| 按主键的 `UPDATE`、`DELETE` | 在主键模型 / 唯一键模型的行存表上，按完整的主键等值谓词修改或删除；`DELETE` 在单列主键上还可以用 `IN`，`UPDATE` 目前只支持单个等值主键 | [DML 参考](./sql/dml.md)第 7 节 |
+| `REPLACE INTO` | 按主键的真 UPSERT，只支持 `VALUES` | [DML 参考](./sql/dml.md)第 6 节 |
+| `FILES()` 的 JSON / NDJSON | `format='json'` 或 `format='ndjson'` | [DML 参考](./sql/dml.md)第 4 节 |
+| `FILES()` CSV 的 `skip_header`、`enclose`、`escape` | 可用于 `format='csv'` | [DML 参考](./sql/dml.md)第 4 节 |
+| 外部 Catalog | `CREATE EXTERNAL CATALOG` / `DROP EXTERNAL CATALOG`、`SHOW EXTERNAL CATALOGS`、外部表只读查询、时间旅行和元数据表；REST 目录支持 HTTPS 与 OAuth2 `client_credentials` | [DDL 参考](./sql/ddl.md)第 9 节 |
+| `information_schema.views` | 每个用户视图一行，按（`TABLE_SCHEMA`、`TABLE_NAME`）排序；`information_schema.tables` 以 `TABLE_TYPE = 'VIEW'` 列出用户视图 | — |
+
+## 6. 不支持的功能与替代做法
 
 不支持的语句通常返回 1235 / 42000，错误消息中注明计划阶段或「不计划」。
 
@@ -79,26 +93,26 @@ BI 探测语句回放是经 Connector/J 的 `Statement` 执行的，不是由 DB
 | --- | --- | --- |
 | TLS | 不提供 | 客户端关闭 TLS，只在可信网络中使用，见[单机部署](../ops/deployment.md) |
 | 用户与权限语句（`CREATE USER`、`GRANT` 等）、基于角色的权限控制 | 返回 1235 | 在配置文件的 `[[auth.users]]` 中配置账户 |
-| `UPDATE`、`DELETE` | 返回 1235 | 阶段 0 只能追加写入。需要修正数据时，重新建表并重新导入 |
+| 明细表上的 `UPDATE`、`DELETE`，以及不按完整主键谓词定位的 `UPDATE`、`DELETE` | 返回 1235 | 在主键模型 / 唯一键模型的行存表上按主键 `UPDATE` 或 `DELETE`，见 [DML 参考](./sql/dml.md)第 7 节 |
 | `INSERT OVERWRITE` | 返回 1235 | 先 `TRUNCATE TABLE`，再 `INSERT` 或导入 |
 | `INSERT ... WITH LABEL` | 解析失败 | 需要 label 幂等时使用 Stream Load 的 `label` 请求头 |
 | `LOAD DATA LOCAL INFILE` | 解析失败 | 使用 [Stream Load](../user-guide/stream-load.md)，或 [`INSERT ... SELECT ... FROM FILES()`](../user-guide/files-table-function.md) |
-| `FILES()` 的通配、URL / 对象存储路径、JSON / NDJSON | 失败 | 每次读取一个本地 CSV 或 Parquet 文件；JSON 可用 Stream Load 导入 |
-| Stream Load 两阶段提交 | 请求头 `two_phase_commit: true` 返回不支持 | 使用普通的一次提交 |
+| `FILES()` 的通配、URL / 对象存储路径 | 失败 | 每次读取一个本地 CSV、Parquet、JSON 或 NDJSON 文件 |
+| Stream Load 两阶段提交（状态：「暂缓」，#110） | 请求头 `two_phase_commit: true` 返回不支持 | 使用普通的一次提交 |
 | `PARTITION BY`、`TRUNCATE ... PARTITION` | 返回 1235 | 不分区建表 |
 | `AGGREGATE KEY` | 返回 1235 | 使用明细表，在查询时用 `GROUP BY` 聚合 |
-| `PRIMARY KEY` / `UNIQUE KEY` 表 | 可以建表，写入和查询返回 1235 | 使用明细表，见[建表与表模型](../user-guide/tables.md) |
-| `PROPERTIES ("orientation"="row")` 或 `PROPERTIES ("orientation"="hybrid")` | 可以建表，读写返回 1235 | 使用默认的 `column` |
+| 显式写 `PROPERTIES ("orientation"="column")` 的 `PRIMARY KEY` / `UNIQUE KEY` 表 | 可以建表，写入和查询返回 1235 | 使用默认的 `row`，见 [DDL 参考](./sql/ddl.md)第 3.3 节 |
+| 部分列 `UPDATE`（状态：「待决定」，W-5） | `SET` 未列全非主键列时返回 1235 | 在 `SET` 中列出全部非主键列 |
+| 明细表的 `PROPERTIES ("orientation"="row")`，以及 `PROPERTIES ("orientation"="hybrid")` | 可以建表，读写返回 1235 | 明细表使用默认的 `column` |
 | 二级 `UNIQUE` 约束、一张表多个键子句 | 返回 1235 | — |
 | `CREATE INDEX`、`CREATE UNIQUE INDEX` | 返回 1235 | 用 `DUPLICATE KEY` 指定排序键，便于裁剪 |
 | `ALTER TABLE` 中 `ADD` / `DROP COLUMN` 以外的操作（如改名、改类型） | 返回 1235 | 新建表后重新导入 |
 | 物化视图、Dynamic Table | 返回 1235 | 用普通视图或查询时聚合 |
-| 外部 Catalog | 返回 1235 | — |
 | `LARGEINT`、无符号整数列、`ARRAY` / `MAP` / `STRUCT` | 建表时报类型不支持（1210） | 大整数可用 `BIGINT` 或 `DECIMAL(38, s)`（**建议**，**待确认**） |
 | 多语句事务 | 接受 `BEGIN` / `COMMIT` / `ROLLBACK`，但每条语句独立提交，`ROLLBACK` 不撤销已执行的写入 | 不要依赖回滚 |
 | MySQL 协议以外的线协议、Arrow Flight SQL | 不提供 | 使用 MySQL 协议客户端 |
 
-## 6. 已知语义差异
+## 7. 已知语义差异
 
 以下是用户较常遇到的差异，完整清单见[兼容性差异清单](./compatibility-differences.md)。
 

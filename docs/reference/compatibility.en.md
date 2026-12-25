@@ -8,18 +8,18 @@ module: protocol
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # Compatibility and Known Limitations
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8. This is a draft and does not mean that any milestone has been signed off.
+> The capabilities described in this document have the status "Merged on main, not yet released", unless stated otherwise. This is a draft and does not mean that any milestone has been signed off.
 
-This document summarizes the compatibility scope of phase 0: the clients and versions supported by existing test records, ports and client configuration, and unsupported features with alternatives. For more detailed semantic differences, see [兼容性差异清单](./compatibility-differences.md) (Chinese only).
+This document summarizes the compatibility scope on main: the clients and versions supported by existing test records, ports and client configuration, and unsupported features with alternatives. For more detailed semantic differences, see [兼容性差异清单](./compatibility-differences.md) (Chinese only).
 
 ## 1. Protocol and ports
 
-| Item | Behavior in phase 0 |
+| Item | Current behavior |
 | --- | --- |
 | Wire protocol | Only the MySQL protocol is provided. Other wire protocols are not provided; if a reserved configuration for another protocol is enabled, `ferrolapd` refuses to start |
 | MySQL protocol port | `mysql.port`, default **9030** |
@@ -59,7 +59,7 @@ The BI probe statement replay was executed through Connector/J `Statement`, not 
 
 ## 3. Client configuration notes
 
-- **Disable TLS.** Phase 0 does not provide TLS. Use `--ssl-mode=DISABLED` with the `mysql` command-line client, `sslMode=DISABLED` with Connector/J, `ssl_disabled=True` with PyMySQL, and `ssl_mode="DISABLED"` with mysqlclient.
+- **Disable TLS.** TLS is not provided for MySQL protocol connections. Use `--ssl-mode=DISABLED` with the `mysql` command-line client, `sslMode=DISABLED` with Connector/J, `ssl_disabled=True` with PyMySQL, and `ssl_mode="DISABLED"` with mysqlclient.
 - **Use TCP.** Adding `--protocol=TCP` to the `mysql` command-line client is recommended, to avoid a local socket.
 - **9.x command-line clients and mysqlclient linked against a 9.x client library** must be able to load the `mysql_native_password` plugin; see the table above.
 - **Port.** Connect to `127.0.0.1:9030` by default. If the server changes `mysql.port`, use the same port on the client.
@@ -72,7 +72,21 @@ The BI probe statement replay was executed through Connector/J `Statement`, not 
 - `COM_CHANGE_USER` and `COM_RESET_CONNECTION` return 1047 / 08S01.
 - For parameter type limitations, see [连接 Ferrolap](../user-guide/connect.md#服务端预处理语句) (Chinese only).
 
-## 5. Unsupported features and alternatives
+## 5. Merged capabilities
+
+The following capabilities have the status "Merged on main, not yet released":
+
+| Capability | Current behavior | Details |
+| --- | --- | --- |
+| Primary Key / Unique Key row-store tables | Can be created, written, and queried; `INSERT` of a duplicate key returns 1062 / 23000 | Section 3.3 of the [DDL Reference](./sql/ddl.en.md), section 5 of the [DML Reference](./sql/dml.en.md) |
+| Primary-key `UPDATE`, `DELETE` | On Primary Key / Unique Key row-store tables, updates or deletes rows located by a complete primary-key equality predicate; `DELETE` can also use `IN` on a single-column primary key, while `UPDATE` currently supports a single equality key | Section 7 of the [DML Reference](./sql/dml.en.md) |
+| `REPLACE INTO` | True primary-key UPSERT; only `VALUES` is supported | Section 6 of the [DML Reference](./sql/dml.en.md) |
+| JSON / NDJSON in `FILES()` | `format='json'` or `format='ndjson'` | Section 4 of the [DML Reference](./sql/dml.en.md) |
+| `skip_header`, `enclose`, `escape` for CSV in `FILES()` | Can be used with `format='csv'` | Section 4 of the [DML Reference](./sql/dml.en.md) |
+| External Catalog | `CREATE EXTERNAL CATALOG` / `DROP EXTERNAL CATALOG`, `SHOW EXTERNAL CATALOGS`, read-only queries of external tables, time travel, and metadata tables; REST catalogs support HTTPS and OAuth2 `client_credentials` | Section 9 of the [DDL Reference](./sql/ddl.en.md) |
+| `information_schema.views` | One row per user view, ordered by (`TABLE_SCHEMA`, `TABLE_NAME`); `information_schema.tables` lists user views with `TABLE_TYPE = 'VIEW'` | — |
+
+## 6. Unsupported features and alternatives
 
 Unsupported statements usually return 1235 / 42000, and the error message names the planned phase or says that it is not planned.
 
@@ -80,26 +94,26 @@ Unsupported statements usually return 1235 / 42000, and the error message names 
 | --- | --- | --- |
 | TLS | Not provided | Disable TLS on the client, and use the service only on trusted networks; see [单机部署](../ops/deployment.md) (Chinese only) |
 | User and privilege statements (`CREATE USER`, `GRANT`, and so on), role-based access control | Returns 1235 | Configure accounts in `[[auth.users]]` in the configuration file |
-| `UPDATE`, `DELETE` | Returns 1235 | Phase 0 supports append-only writes. To correct data, recreate the table and load it again |
+| `UPDATE`, `DELETE` on a Duplicate table, and `UPDATE`, `DELETE` that do not locate rows by a complete primary-key predicate | Returns 1235 | Use primary-key `UPDATE` or `DELETE` on a Primary Key / Unique Key row-store table; see section 7 of the [DML Reference](./sql/dml.en.md) |
 | `INSERT OVERWRITE` | Returns 1235 | Run `TRUNCATE TABLE` first, then `INSERT` or load |
 | `INSERT ... WITH LABEL` | Parse failure | When label idempotency is needed, use the `label` header of Stream Load |
 | `LOAD DATA LOCAL INFILE` | Parse failure | Use [Stream Load](../user-guide/stream-load.md) or [`INSERT ... SELECT ... FROM FILES()`](../user-guide/files-table-function.md) (both Chinese only) |
-| Wildcards, URL / object storage paths, and JSON / NDJSON in `FILES()` | Fails | Read one local CSV or Parquet file at a time; JSON can be loaded with Stream Load |
-| Stream Load two-phase commit | The `two_phase_commit: true` header returns unsupported | Use the normal single commit |
+| Wildcards and URL / object storage paths in `FILES()` | Fails | Read one local CSV, Parquet, JSON, or NDJSON file at a time |
+| Stream Load two-phase commit (status: "Deferred", #110) | The `two_phase_commit: true` header returns unsupported | Use the normal single commit |
 | `PARTITION BY`, `TRUNCATE ... PARTITION` | Returns 1235 | Create tables without partitions |
 | `AGGREGATE KEY` | Returns 1235 | Use a Duplicate table and aggregate with `GROUP BY` at query time |
-| `PRIMARY KEY` / `UNIQUE KEY` tables | Can be created; writes and queries return 1235 | Use a Duplicate table; see [建表与表模型](../user-guide/tables.md) |
-| `PROPERTIES ("orientation"="row")` or `PROPERTIES ("orientation"="hybrid")` | Can be created; reads and writes return 1235 | Use the default `column` |
+| `PRIMARY KEY` / `UNIQUE KEY` tables with an explicit `PROPERTIES ("orientation"="column")` | Can be created; writes and queries return 1235 | Use the default `row`; see section 3.3 of the [DDL Reference](./sql/ddl.en.md) |
+| Partial-column `UPDATE` (status: "Pending decision", W-5) | Returns 1235 when `SET` does not list every non-primary-key column | List every non-primary-key column in `SET` |
+| `PROPERTIES ("orientation"="row")` on a Duplicate table, and `PROPERTIES ("orientation"="hybrid")` | Can be created; reads and writes return 1235 | Use the default `column` for Duplicate tables |
 | Secondary `UNIQUE` constraints, multiple key clauses on one table | Returns 1235 | — |
 | `CREATE INDEX`, `CREATE UNIQUE INDEX` | Returns 1235 | Specify a sort key with `DUPLICATE KEY` to help pruning |
 | `ALTER TABLE` operations other than `ADD` / `DROP COLUMN` (such as rename or type change) | Returns 1235 | Create a new table and load the data again |
 | Materialized views, Dynamic Table | Returns 1235 | Use regular views or aggregate at query time |
-| External Catalog | Returns 1235 | — |
 | `LARGEINT`, unsigned integer columns, `ARRAY` / `MAP` / `STRUCT` | Table creation fails with an unsupported type error (1210) | For large integers, `BIGINT` or `DECIMAL(38, s)` (**suggested**, **pending confirmation**) |
 | Multi-statement transactions | `BEGIN` / `COMMIT` / `ROLLBACK` are accepted, but each statement commits independently, and `ROLLBACK` does not undo writes that have been executed | Do not rely on rollback |
 | Wire protocols other than the MySQL protocol, Arrow Flight SQL | Not provided | Use a MySQL protocol client |
 
-## 6. Known semantic differences
+## 7. Known semantic differences
 
 The following are differences that users encounter more often. For the full list, see [兼容性差异清单](./compatibility-differences.md) (Chinese only).
 
