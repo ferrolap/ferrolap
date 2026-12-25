@@ -12,6 +12,7 @@ mod csv;
 mod error_log;
 mod execute;
 mod ext;
+mod files_csv;
 mod files_json;
 mod json;
 mod options;
@@ -111,6 +112,9 @@ pub use execute::{
     existing_job_status, run_stream_load, stream_load_job_from_headers,
 };
 pub use ext::LoadTxnExt;
+pub use files_csv::{
+    FilesCsvDialect, FilesCsvTable, decode_files_csv, parse_files_csv_byte, parse_files_skip_header,
+};
 pub use files_json::{FilesJsonFormat, FilesJsonTable, decode_files_json};
 pub use options::{LoadOptions, TimeoutLimits, parse_load_headers};
 

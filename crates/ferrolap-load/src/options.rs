@@ -461,6 +461,11 @@ fn truth(value: &str) -> Result<bool> {
     }
 }
 
+/// Parse `skip_header` with the Stream Load rule, for `FILES()`.
+pub(crate) fn parse_skip_header(value: &str) -> Result<u64> {
+    parse_u64(value, "skip_header")
+}
+
 fn parse_u64(value: &str, name: &str) -> Result<u64> {
     let value = value.trim();
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -557,7 +562,7 @@ fn parse_seconds(raw: &str) -> Result<Duration> {
 }
 
 /// Decode `\t`, `\n`, `\r`, `\\`, and `\xHH` into bytes.
-pub fn unescape(input: &str) -> Result<Vec<u8>> {
+pub(crate) fn unescape(input: &str) -> Result<Vec<u8>> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

@@ -1870,10 +1870,13 @@ dependencies = [
  "hyper-util",
  "object_store",
  "parquet",
+ "prost",
  "serde_json",
  "sqlparser",
  "tokio",
  "tokio-util",
+ "tonic",
+ "tonic-prost",
  "tracing",
 ]
 
@@ -1889,6 +1892,7 @@ dependencies = [
  "ferrolap-common",
  "ferrolap-http",
  "ferrolap-meta-local",
+ "ferrolap-meta-raft",
  "ferrolap-protocol",
  "ferrolap-protocol-mysql",
  "ferrolap-session",
