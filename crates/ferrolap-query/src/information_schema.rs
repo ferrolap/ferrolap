@@ -13,7 +13,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::memory::{MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::catalog::{CatalogProvider, TableProvider};
 use datafusion::datasource::MemTable;
-use ferrolap_catalog::{CatalogStore, ColumnMeta, KeysType, TableMeta};
+use ferrolap_catalog::{CatalogStore, ColumnMeta, KeysType, StoredView, TableMeta};
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
 
@@ -35,6 +35,7 @@ const VIRTUAL_VIEW_NAMES: &[&str] = &[
     "statistics",
     "table_constraints",
     "tables",
+    "views",
 ];
 
 /// Returns true when `name` is the virtual schema under ASCII case-folding.
@@ -45,7 +46,7 @@ pub fn matches_schema_name(name: &str) -> bool {
 /// Canonical lowercase view name when `name` is one of the virtual views.
 ///
 /// Only meaningful after the database has already been resolved as the virtual
-/// schema. Unknown names such as `views` / `VIEWS` return `None`.
+/// schema. Unknown names such as `routines` / `ROUTINES` return `None`.
 pub fn canonical_view_name(name: &str) -> Option<&'static str> {
     VIRTUAL_VIEW_NAMES
         .iter()
@@ -84,6 +85,18 @@ pub(super) async fn register(
         tables.extend(store.list_tables(db.id).await?);
     }
 
+    // S1-P1：information_schema.views 与 information_schema.tables 列出用户视图。
+    let mut user_views: Vec<(String, StoredView)> = Vec::new();
+    if canonical.contains("views") || canonical.contains("tables") {
+        for db in &databases {
+            for view in store.list_views(db.id).await? {
+                user_views.push((db.name.clone(), view));
+            }
+        }
+        user_views
+            .sort_by(|(a_schema, a), (b_schema, b)| (a_schema, &a.name).cmp(&(b_schema, &b.name)));
+    }
+
     // M9-4B：tables / columns 追加外部表行。
     let external = if canonical.contains("tables") || canonical.contains("columns") {
         external_rows(store).await
@@ -102,7 +115,10 @@ pub(super) async fn register(
             "schemata",
             schemata_table(&databases, &external_namespaces)?,
         ),
-        ("tables", tables_table(&databases, &tables, &external)?),
+        (
+            "tables",
+            tables_table(&databases, &tables, &external, &user_views)?,
+        ),
         ("columns", columns_table(&databases, &tables, &external)?),
         ("statistics", statistics_table(&databases, &tables)?),
         (
@@ -114,6 +130,7 @@ pub(super) async fn register(
             table_constraints_table(&databases, &tables)?,
         ),
         ("referential_constraints", referential_constraints_table()?),
+        ("views", views_table(&user_views)?),
     ];
 
     let schema_provider = match catalog.schema(SCHEMA_NAME) {
@@ -195,6 +212,7 @@ fn tables_table(
     databases: &[ferrolap_catalog::DatabaseMeta],
     tables: &[TableMeta],
     external: &[ExternalTableRow],
+    user_views: &[(String, StoredView)],
 ) -> Result<Arc<dyn TableProvider>> {
     let mut schema_col = Vec::new();
     let mut name_col = Vec::new();
@@ -217,6 +235,12 @@ fn tables_table(
         schema_col.push(table.schema.clone());
         name_col.push(table.table.clone());
         type_col.push("BASE TABLE".to_owned());
+    }
+    // S1-P1：用户视图列入 information_schema.tables，TABLE_TYPE = 'VIEW'。
+    for (schema, view) in user_views {
+        schema_col.push(schema.clone());
+        name_col.push(view.name.clone());
+        type_col.push("VIEW".to_owned());
     }
 
     let n = schema_col.len();
@@ -266,6 +290,59 @@ fn tables_table(
             null_i64_col(n),
             opt_str_col(vec![None; n]),
             owned_str_col(vec![String::new(); n]),
+        ],
+    )
+}
+
+const VIEWS_COLUMNS: &[VirtualColumnDef] = &[
+    varchar_column("TABLE_CATALOG", false),
+    varchar_column("TABLE_SCHEMA", false),
+    varchar_column("TABLE_NAME", false),
+    varchar_column("VIEW_DEFINITION", false),
+    varchar_column("CHECK_OPTION", false),
+    varchar_column("IS_UPDATABLE", false),
+    varchar_column("DEFINER", false),
+    varchar_column("SECURITY_TYPE", false),
+    varchar_column("CHARACTER_SET_CLIENT", false),
+    varchar_column("COLLATION_CONNECTION", false),
+];
+
+/// `information_schema.views`: one row per user view, ordered by
+/// (`table_schema`, `table_name`).
+fn views_table(user_views: &[(String, StoredView)]) -> Result<Arc<dyn TableProvider>> {
+    let n = user_views.len();
+    let fixed = |value: &str| owned_str_col(vec![value.to_owned(); n]);
+    mem_table(
+        VIEWS_COLUMNS
+            .iter()
+            .map(|def| Field::new(def.name, DataType::Utf8, def.nullable))
+            .collect(),
+        vec![
+            fixed(CATALOG_NAME),
+            owned_str_col(
+                user_views
+                    .iter()
+                    .map(|(schema, _)| schema.clone())
+                    .collect(),
+            ),
+            owned_str_col(
+                user_views
+                    .iter()
+                    .map(|(_, view)| view.name.clone())
+                    .collect(),
+            ),
+            owned_str_col(
+                user_views
+                    .iter()
+                    .map(|(_, view)| view.query.clone())
+                    .collect(),
+            ),
+            fixed("NONE"),
+            fixed("NO"),
+            fixed(""),
+            fixed("DEFINER"),
+            fixed(CHARSET),
+            fixed(COLLATION),
         ],
     )
 }
@@ -575,6 +652,7 @@ pub fn virtual_view_columns(view: &str) -> Option<Vec<VirtualViewColumn>> {
         "key_column_usage" => KEY_COLUMN_USAGE_COLUMNS,
         "table_constraints" => TABLE_CONSTRAINTS_COLUMNS,
         "referential_constraints" => REFERENTIAL_CONSTRAINTS_COLUMNS,
+        "views" => VIEWS_COLUMNS,
         _ => return None,
     };
     Some(
@@ -597,6 +675,7 @@ fn push_virtual_columns(rows: &mut Vec<ColumnRow>) {
         ("key_column_usage", KEY_COLUMN_USAGE_COLUMNS),
         ("table_constraints", TABLE_CONSTRAINTS_COLUMNS),
         ("referential_constraints", REFERENTIAL_CONSTRAINTS_COLUMNS),
+        ("views", VIEWS_COLUMNS),
     ] {
         for (index, def) in defs.iter().enumerate() {
             rows.push(virtual_typed_column(
@@ -1188,14 +1267,18 @@ mod tests {
             Some("referential_constraints")
         );
         assert_eq!(canonical_view_name("tables"), Some("tables"));
-        assert_eq!(canonical_view_name("views"), None);
-        assert_eq!(canonical_view_name("VIEWS"), None);
+        assert_eq!(canonical_view_name("views"), Some("views"));
+        assert_eq!(canonical_view_name("VIEWS"), Some("views"));
         assert_eq!(canonical_view_name("ROUTINES"), None);
         assert_eq!(canonical_view_name("PARAMETERS"), None);
         assert!(virtual_view_columns("TABLES").is_some());
         assert!(virtual_view_columns("STATISTICS").is_some());
-        assert!(virtual_view_columns("VIEWS").is_none());
-        assert_eq!(VIRTUAL_VIEW_NAMES.len(), 7);
+        let views = virtual_view_columns("VIEWS").unwrap();
+        assert_eq!(views.len(), 10);
+        assert_eq!(views[3].name, "VIEW_DEFINITION");
+        assert!(views.iter().all(|column| !column.nullable));
+        assert_eq!(VIRTUAL_VIEW_NAMES.len(), 8);
+        assert!(VIRTUAL_VIEW_NAMES.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     fn sample_table(keys_type: KeysType, key: Vec<ColumnId>) -> TableMeta {

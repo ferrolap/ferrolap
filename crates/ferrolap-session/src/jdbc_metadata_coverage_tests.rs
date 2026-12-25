@@ -210,6 +210,7 @@ async fn new_key_constraint_views_exist_and_orders_has_no_statistics() {
             "statistics".to_owned(),
             "table_constraints".to_owned(),
             "tables".to_owned(),
+            "views".to_owned(),
         ]
     );
 
@@ -218,7 +219,7 @@ async fn new_key_constraint_views_exist_and_orders_has_no_statistics() {
         "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.tables WHERE TABLE_SCHEMA = 'information_schema' ORDER BY TABLE_NAME",
     )
     .await;
-    assert_eq!(listed.num_rows(), 7);
+    assert_eq!(listed.num_rows(), 8);
     for row in 0..listed.num_rows() {
         assert_eq!(str_value(&listed, "TABLE_TYPE", row), "VIEW");
     }
