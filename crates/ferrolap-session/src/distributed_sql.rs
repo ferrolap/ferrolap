@@ -30,8 +30,9 @@ use ferrolap_protocol::QueryOutput;
 use ferrolap_query::distributed::{
     AssignPolicy, CancelReason, ComputeExecutor, ConsistentHashScanAssigner, FragmentDispatcher,
     FragmentId, InProcessDispatcher, InstanceAssignment, InstanceId, LocalChannelExchange,
-    QueryExecResult, QueryHandle, ScanPushDown, SegmentBatchReader, SharedObjectStore,
-    TableSnapshotRef, bind_scan_plan, split_scan_gather_dag, split_scan_hash_gather_dag,
+    QueryExecResult, QueryHandle, RowVisibilityContext, ScanFileRef, ScanPushDown,
+    SegmentBatchReader, SharedObjectStore, TableSnapshotRef, bind_scan_plan, split_scan_gather_dag,
+    split_scan_hash_gather_dag,
 };
 use ferrolap_storage_api::{
     ManifestKind, PlannedFile, PruningMetrics, ScanPlan, SegmentFormatId, decode_manifest,
@@ -90,15 +91,19 @@ pub struct DistributedSqlRuntime {
     pub nodes: Vec<NodeInfo>,
     /// 路径标记。
     pub path_stats: Arc<DistributedPathStats>,
+    /// 注入的 [`SegmentBatchReader`] 是否声明支持主键 / 唯一键行表可见性扫描（S1-E8）。
+    row_visibility_supported: bool,
 }
 
 impl DistributedSqlRuntime {
     /// 由调度器与节点列表构造。
     pub fn new(dispatcher: Arc<InProcessDispatcher>, nodes: Vec<NodeInfo>) -> Arc<Self> {
+        let row_visibility_supported = dispatcher.supports_row_visibility();
         Arc::new(Self {
             dispatcher,
             nodes,
             path_stats: Arc::new(DistributedPathStats::new()),
+            row_visibility_supported,
         })
     }
 
@@ -111,6 +116,7 @@ impl DistributedSqlRuntime {
         nodes: Vec<NodeInfo>,
         reader: Option<Arc<dyn SegmentBatchReader>>,
     ) -> Arc<Self> {
+        let row_visibility_supported = reader.as_ref().is_some_and(|r| r.supports_row_visibility());
         let mut executors = std::collections::HashMap::new();
         for node in &nodes {
             let executor = match &reader {
@@ -127,7 +133,17 @@ impl DistributedSqlRuntime {
             executors,
             Arc::new(LocalChannelExchange::new(16)),
         ));
-        Self::new(dispatcher, nodes)
+        Arc::new(Self {
+            dispatcher,
+            nodes,
+            path_stats: Arc::new(DistributedPathStats::new()),
+            row_visibility_supported,
+        })
+    }
+
+    /// 是否已注入支持主键 / 唯一键行表可见性扫描的读取器（S1-E8）。
+    pub fn supports_row_visibility(&self) -> bool {
+        self.row_visibility_supported
     }
 }
 
@@ -241,14 +257,19 @@ pub(crate) async fn try_distributed_query(
         Err(err) => return Err(err),
     };
 
-    // 主键 / 唯一键表的 snapshot 含 PkIndex：分布式扫描不按 PkIndex 过滤墓碑与旧版本，
-    // DELETE / UPDATE 后无法保证与单机逐行一致，整体回退单机（不只是跳过 pkidx 文件）。
-    if plan_needs_pk_visibility(engine, &plan).await {
-        runtime
-            .path_stats
-            .fallback_unsupported
-            .fetch_add(1, Ordering::SeqCst);
-        return Ok(None);
+    // S1-E8：主键 / 唯一键表含 PkIndex 时，仅当已注入声明支持可见性扫描的
+    // SegmentBatchReader 且快照为 RowSegmentV0 + PkIndexV0 时放行分布式路径；
+    // 未注入或不支持（含 MemPkIndex / 读取快照失败）时一律静默回退单机。
+    match plan_pk_visibility_mode(engine, &plan).await {
+        PkVisibilityMode::None => {}
+        PkVisibilityMode::RowPkIndex if runtime.supports_row_visibility() => {}
+        PkVisibilityMode::RowPkIndex | PkVisibilityMode::Unsupported => {
+            runtime
+                .path_stats
+                .fallback_unsupported
+                .fetch_add(1, Ordering::SeqCst);
+            return Ok(None);
+        }
     }
 
     let active: Vec<NodeInfo> = runtime
@@ -995,8 +1016,15 @@ async fn bind_and_assign(
     ferrolap_query::distributed::BoundScanPlan,
     Vec<ferrolap_query::distributed::ScanAssignment>,
 )> {
-    let (snapshot, planned, formats) = planned_files_from_table(engine, table.id).await?;
-    let bound = bind_scan_plan(snapshot, empty_scan_plan(planned));
+    let (snapshot, planned, formats, pk_index_files) =
+        planned_files_from_table(engine, table.id).await?;
+    let mut bound = bind_scan_plan(snapshot, empty_scan_plan(planned));
+    if !pk_index_files.is_empty() {
+        bound = bound.with_row_visibility(RowVisibilityContext {
+            schema: table_scan_schema(table),
+            pk_index_files,
+        });
+    }
     let mut assignments =
         bound.assign_to_nodes(query_id, assigner, nodes, AssignPolicy::default())?;
     // PlannedFile 不携带 format；必须从 manifest 映射补回。
@@ -1028,36 +1056,55 @@ fn resolve_segment_format(
     )))
 }
 
-/// 计划涉及的表中是否有依赖 PkIndex 可见性的表。
+/// 计划对 PkIndex 可见性扫描的需求分类（S1-E8）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PkVisibilityMode {
+    /// 不涉及含 PkIndex 的主键 / 唯一键表。
+    None,
+    /// 涉及含 `PkIndexV0` + `RowSegmentV0` 的主键 / 唯一键行表，需注入支持可见性的 reader。
+    RowPkIndex,
+    /// 涉及不可通过行存可见性扫描处理的 PkIndex（如 `MemPkIndex` 或快照读取失败），一律回退单机。
+    Unsupported,
+}
+
+/// 检查计划涉及的表中是否有依赖 PkIndex 可见性的表。
 ///
-/// 读取 snapshot 失败时保守地视为需要回退，由单机路径给出结果或错误。
-async fn plan_needs_pk_visibility(engine: &Engine, plan: &DistPlan) -> bool {
+/// 读取 snapshot 失败时保守地返回 `Unsupported`，由单机路径给出结果或错误。
+async fn plan_pk_visibility_mode(engine: &Engine, plan: &DistPlan) -> PkVisibilityMode {
     let tables: Vec<&TableMeta> = match plan {
         DistPlan::Scan { table, .. } | DistPlan::GroupSum { table, .. } => vec![table],
         DistPlan::EquiJoin { left, right, .. } => vec![left, right],
     };
+    let mut needs_row_visibility = false;
     for table in tables {
         if matches!(
             table.keys_type,
             ferrolap_catalog::KeysType::PrimaryKeys | ferrolap_catalog::KeysType::UniqueKeys
-        ) && snapshot_has_pk_index(engine, table.id)
-            .await
-            .unwrap_or(true)
-        {
-            return true;
+        ) {
+            match snapshot_pk_index_mode(engine, table.id).await {
+                Ok(PkVisibilityMode::None) => {}
+                Ok(PkVisibilityMode::RowPkIndex) => needs_row_visibility = true,
+                Ok(PkVisibilityMode::Unsupported) | Err(_) => {
+                    return PkVisibilityMode::Unsupported;
+                }
+            }
         }
     }
-    false
+    if needs_row_visibility {
+        PkVisibilityMode::RowPkIndex
+    } else {
+        PkVisibilityMode::None
+    }
 }
 
-async fn snapshot_has_pk_index(engine: &Engine, table: TableId) -> Result<bool> {
+async fn snapshot_pk_index_mode(engine: &Engine, table: TableId) -> Result<PkVisibilityMode> {
     let meta = engine.metadata_store();
     let Some(raw) = meta
         .get(table_head_key(table).as_slice(), ReadOptions::default())
         .await
         .map_err(|err| Error::internal(format!("read table head: {err}")))?
     else {
-        return Ok(false);
+        return Ok(PkVisibilityMode::None);
     };
     let head = decode_table_head(&raw)?;
     let store = engine.shared_object_store();
@@ -1069,13 +1116,9 @@ async fn snapshot_has_pk_index(engine: &Engine, table: TableId) -> Result<bool> 
         .await
         .map_err(|err| Error::internal(format!("snapshot bytes: {err}")))?;
     let snapshot = decode_snapshot(&head.snapshot_path, &snap_bytes)?;
-    if snapshot
-        .manifests
-        .iter()
-        .any(|m| m.kind == ManifestKind::PkIndex)
-    {
-        return Ok(true);
-    }
+    let mut has_pk_index = false;
+    let mut all_pk_v0 = true;
+    let mut all_data_row_v0 = true;
     for mref in &snapshot.manifests {
         let bytes = store
             .get(&Path::from(mref.path.as_str()))
@@ -1085,18 +1128,37 @@ async fn snapshot_has_pk_index(engine: &Engine, table: TableId) -> Result<bool> 
             .await
             .map_err(|err| Error::internal(format!("manifest bytes: {err}")))?;
         let manifest = decode_manifest(&mref.path, &bytes)?;
-        if manifest.kind == ManifestKind::PkIndex
-            || manifest.files.iter().any(|f| {
-                matches!(
+        if manifest.kind == ManifestKind::PkIndex {
+            has_pk_index = true;
+            for f in &manifest.files {
+                if f.format != SegmentFormatId::PkIndexV0 {
+                    all_pk_v0 = false;
+                }
+            }
+        } else {
+            for f in &manifest.files {
+                if matches!(
                     f.format,
                     SegmentFormatId::PkIndexV0 | SegmentFormatId::MemPkIndex
-                )
-            })
-        {
-            return Ok(true);
+                ) {
+                    has_pk_index = true;
+                    if f.format != SegmentFormatId::PkIndexV0 {
+                        all_pk_v0 = false;
+                    }
+                } else if f.format != SegmentFormatId::RowSegmentV0 {
+                    all_data_row_v0 = false;
+                }
+            }
         }
     }
-    Ok(false)
+    if !has_pk_index {
+        return Ok(PkVisibilityMode::None);
+    }
+    if all_pk_v0 && all_data_row_v0 {
+        Ok(PkVisibilityMode::RowPkIndex)
+    } else {
+        Ok(PkVisibilityMode::Unsupported)
+    }
 }
 
 async fn planned_files_from_table(
@@ -1106,6 +1168,7 @@ async fn planned_files_from_table(
     TableSnapshotRef,
     Vec<PlannedFile>,
     std::collections::HashMap<String, SegmentFormatId>,
+    Vec<ScanFileRef>,
 )> {
     let meta = engine.metadata_store();
     let raw = meta
@@ -1130,6 +1193,7 @@ async fn planned_files_from_table(
     let snapshot = decode_snapshot(&head.snapshot_path, &snap_bytes)?;
     let mut planned = Vec::new();
     let mut formats = std::collections::HashMap::new();
+    let mut pk_index_files = Vec::new();
     for mref in &snapshot.manifests {
         let bytes = store
             .get(&Path::from(mref.path.as_str()))
@@ -1139,7 +1203,22 @@ async fn planned_files_from_table(
             .await
             .map_err(|err| Error::internal(format!("manifest bytes: {err}")))?;
         let manifest = decode_manifest(&mref.path, &bytes)?;
+        let is_pk_manifest = manifest.kind == ManifestKind::PkIndex;
         for file in manifest.files {
+            if is_pk_manifest
+                || matches!(
+                    file.format,
+                    SegmentFormatId::PkIndexV0 | SegmentFormatId::MemPkIndex
+                )
+            {
+                pk_index_files.push(ScanFileRef {
+                    path: file.path,
+                    size: file.file_size,
+                    bucket_id: file.bucket_id,
+                    format: file.format,
+                });
+                continue;
+            }
             formats.insert(file.path.clone(), file.format);
             planned.push(PlannedFile {
                 path: Path::from(file.path.as_str()),
@@ -1158,7 +1237,7 @@ async fn planned_files_from_table(
         snapshot_path: head.snapshot_path,
         schema_version: snapshot.schema_version,
     };
-    Ok((snap_ref, planned, formats))
+    Ok((snap_ref, planned, formats, pk_index_files))
 }
 
 fn empty_scan_plan(files: Vec<PlannedFile>) -> ScanPlan {
@@ -1198,6 +1277,7 @@ fn instance_assignments(
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: a.row_visibility.clone(),
         })
         .collect()
 }

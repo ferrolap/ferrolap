@@ -435,7 +435,7 @@ async fn 协议_show_columns_与_desc_描述_information_schema_虚拟表() {
 
     // 不存在的虚拟视图仍按找不到表处理（1146）。
     let error = conn
-        .query_drop("SHOW COLUMNS FROM information_schema.views")
+        .query_drop("SHOW COLUMNS FROM information_schema.routines")
         .await
         .unwrap_err();
     match error {

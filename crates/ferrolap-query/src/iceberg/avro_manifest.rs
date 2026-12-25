@@ -78,6 +78,7 @@ fn parse_manifest_file_entry(value: Value) -> Result<ManifestFileEntry> {
         content,
         sequence_number: required_i64(&fields, "sequence_number").unwrap_or(0),
         min_sequence_number: required_i64(&fields, "min_sequence_number").unwrap_or(0),
+        added_snapshot_id: optional_i64(&fields, "added_snapshot_id"),
         added_files_count: optional_i32(&fields, "added_files_count"),
         existing_files_count: optional_i32(&fields, "existing_files_count"),
         deleted_files_count: optional_i32(&fields, "deleted_files_count"),
@@ -654,7 +655,7 @@ pub fn write_manifest_list_avro(entries: &[ManifestFileEntry]) -> Result<Vec<u8>
         );
         record.put("sequence_number", entry.sequence_number);
         record.put("min_sequence_number", entry.min_sequence_number);
-        record.put("added_snapshot_id", 1i64);
+        record.put("added_snapshot_id", entry.added_snapshot_id.unwrap_or(1i64));
         record.put("added_files_count", entry.added_files_count.unwrap_or(0));
         record.put(
             "existing_files_count",
@@ -1017,6 +1018,7 @@ mod tests {
             content: ManifestContent::Data,
             sequence_number: 0,
             min_sequence_number: 0,
+            added_snapshot_id: Some(1),
             added_files_count: Some(1),
             existing_files_count: Some(1),
             deleted_files_count: Some(1),
@@ -1048,6 +1050,7 @@ mod tests {
             content: ManifestContent::Deletes,
             sequence_number: 3,
             min_sequence_number: 3,
+            added_snapshot_id: Some(1),
             added_files_count: Some(1),
             existing_files_count: Some(0),
             deleted_files_count: Some(0),

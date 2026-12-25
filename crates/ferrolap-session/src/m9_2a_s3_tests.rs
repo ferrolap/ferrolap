@@ -258,6 +258,7 @@ fn seed_table(fake: &FakeS3, bucket: &str, warehouse_prefix: &str) {
         content: ManifestContent::Data,
         sequence_number: 0,
         min_sequence_number: 0,
+        added_snapshot_id: None,
         added_files_count: Some(1),
         existing_files_count: Some(0),
         deleted_files_count: Some(0),

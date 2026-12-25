@@ -7,6 +7,7 @@ mod deletes;
 pub mod json_manifest;
 pub mod manifest;
 pub mod meta;
+pub mod metadata_tables;
 pub mod provider;
 pub mod rest;
 pub mod s3_sandbox;
@@ -27,6 +28,8 @@ mod m9_2c_tests;
 mod m9_3a_tests;
 #[cfg(test)]
 mod m9_5a_tests;
+#[cfg(test)]
+mod m9_6a_tests;
 #[cfg(test)]
 mod s3_e2e_tests;
 #[cfg(test)]
@@ -54,6 +57,7 @@ pub use meta::{
     IcebergSnapshot, IcebergSnapshotLogEntry, IcebergTableMetadata, SnapshotSelector,
     iceberg_schema_to_arrow, parse_metadata_json,
 };
+pub use metadata_tables::{MetadataTableKind, split_metadata_table_suffix};
 pub use provider::{
     ExternalIcebergCatalogProvider, IcebergTableProvider, PlannedIcebergFiles,
     memory_table_provider, plan_data_files, plan_scan_files,
@@ -143,13 +147,15 @@ pub async fn load_external_table_at(
     }
 }
 
-async fn load_external_table_local(
+/// 本地（或本地 warehouse 的 REST）路径：读取当前 metadata.json 字节，并返回沙箱与表根目录。
+///
+/// 与普通外部表加载共用同一套 warehouse 沙箱、REST 访问与缓存规则。
+async fn load_external_metadata_local(
     catalog_name: &str,
     namespace: &str,
     table: &str,
     meta: &ferrolap_catalog::ExternalCatalogMeta,
-    selector: SnapshotSelector,
-) -> Result<Arc<dyn TableProvider>> {
+) -> Result<(Vec<u8>, sandbox::WarehouseSandbox, std::path::PathBuf)> {
     // Every local read is confined to a warehouse sandbox whose root comes only
     // from the explicitly configured `warehouse` property. For `iceberg_rest`
     // the sandbox is built before the REST response's `metadata-location` can
@@ -276,6 +282,18 @@ async fn load_external_table_local(
             (metadata_bytes, sandbox, table_root)
         }
     };
+    Ok((metadata_bytes, sandbox, table_root))
+}
+
+async fn load_external_table_local(
+    catalog_name: &str,
+    namespace: &str,
+    table: &str,
+    meta: &ferrolap_catalog::ExternalCatalogMeta,
+    selector: SnapshotSelector,
+) -> Result<Arc<dyn TableProvider>> {
+    let (metadata_bytes, sandbox, table_root) =
+        load_external_metadata_local(catalog_name, namespace, table, meta).await?;
 
     let metadata = parse_metadata_json(&metadata_bytes)?;
     // Snapshot selection happens after metadata load/cache so TableCacheKey stays
@@ -314,13 +332,13 @@ async fn load_external_table_local(
     Ok(Arc::new(provider))
 }
 
-async fn load_external_table_s3(
+/// S3 warehouse 路径：读取当前 metadata.json 字节，并返回对象读取器与表根目录。
+async fn load_external_metadata_s3(
     catalog_name: &str,
     namespace: &str,
     table: &str,
     meta: &ferrolap_catalog::ExternalCatalogMeta,
-    selector: SnapshotSelector,
-) -> Result<Arc<dyn TableProvider>> {
+) -> Result<(Bytes, IcebergObjectReader, ResolvedLocation)> {
     // S3 warehouse always requires an explicit warehouse (+ storage.*). For
     // iceberg_rest the sandbox is built before any server-provided location is
     // read, matching the M9-1B B1/B2 local-path guarantees.
@@ -446,6 +464,33 @@ async fn load_external_table_s3(
         );
         metadata_bytes
     };
+    Ok((metadata_bytes, reader, table_root))
+}
+
+async fn load_external_table_s3(
+    catalog_name: &str,
+    namespace: &str,
+    table: &str,
+    meta: &ferrolap_catalog::ExternalCatalogMeta,
+    selector: SnapshotSelector,
+) -> Result<Arc<dyn TableProvider>> {
+    let (metadata_bytes, reader, table_root) =
+        load_external_metadata_s3(catalog_name, namespace, table, meta).await?;
+    let metadata_dir = match &table_root {
+        ResolvedLocation::S3(loc) => {
+            let mut segs = loc.key_segments.clone();
+            segs.push("metadata".to_owned());
+            ResolvedLocation::S3(S3Location {
+                bucket: loc.bucket.clone(),
+                key_segments: segs,
+            })
+        }
+        ResolvedLocation::Local(_) => {
+            return Err(Error::invalid_argument(
+                "internal error: S3 catalog produced a local table root",
+            ));
+        }
+    };
 
     let metadata = parse_metadata_json(&metadata_bytes)?;
     // Snapshot selection happens after metadata load/cache so TableCacheKey stays
@@ -494,6 +539,202 @@ async fn load_external_table_s3(
         IcebergTableProvider::with_object_reader(metadata, planned, reader, table_root)?;
     provider.set_table_label(format!("{catalog_name}.{namespace}.{table}"));
     Ok(Arc::new(provider))
+}
+
+/// 加载外部表只读元数据表（M9-5B / M9-7A：`$snapshots` / `$refs` / `$history` / `$manifests` / `$files`）。
+///
+/// 复用既有目录查找、名称段校验、REST 鉴权检查、本地 / S3 沙箱与 `IcebergCache`；
+/// `$snapshots` / `$refs` / `$history` 仅读 `metadata.json`；
+/// `$manifests` / `$files` 读取当前快照的 manifest list / manifest 清单，绝不读取 Parquet 数据或 delete 文件。
+pub async fn load_external_metadata_table(
+    catalog: &dyn CatalogStore,
+    catalog_name: &str,
+    namespace: &str,
+    table: &str,
+    kind: MetadataTableKind,
+) -> Result<Arc<dyn TableProvider>> {
+    let meta = catalog
+        .get_external_catalog(catalog_name)
+        .await?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::DatabaseNotFound,
+                format!("external catalog '{catalog_name}' not found"),
+            )
+        })?;
+    sandbox::WarehouseSandbox::check_segment("namespace", namespace)?;
+    sandbox::WarehouseSandbox::check_segment("table", table)?;
+    browse::check_rest_auth(&meta)?;
+
+    let table_label = format!("{catalog_name}.{namespace}.{table}");
+    if wants_s3_backend(&meta.properties) {
+        let (metadata_bytes, reader, table_root) =
+            load_external_metadata_s3(catalog_name, namespace, table, &meta).await?;
+        let metadata = parse_metadata_json(&metadata_bytes)?;
+        match kind {
+            MetadataTableKind::Snapshots | MetadataTableKind::Refs | MetadataTableKind::History => {
+                metadata_tables::metadata_table(kind, &table_label, &metadata)
+            }
+            MetadataTableKind::Manifests | MetadataTableKind::Files => {
+                let Some(snapshot_id) = metadata.current_snapshot_id else {
+                    return empty_manifest_metadata_table(kind);
+                };
+                let snapshot = metadata.snapshots.get(&snapshot_id).ok_or_else(|| {
+                    Error::invalid_argument(format!(
+                        "Iceberg table '{table_label}' current-snapshot-id {snapshot_id} not found in snapshots"
+                    ))
+                })?;
+                if snapshot.manifest_list.is_empty() {
+                    return empty_manifest_metadata_table(kind);
+                }
+                let metadata_dir = match &table_root {
+                    ResolvedLocation::S3(loc) => {
+                        let mut segs = loc.key_segments.clone();
+                        segs.push("metadata".to_owned());
+                        ResolvedLocation::S3(S3Location {
+                            bucket: loc.bucket.clone(),
+                            key_segments: segs,
+                        })
+                    }
+                    ResolvedLocation::Local(_) => {
+                        return Err(Error::invalid_argument(
+                            "internal error: S3 catalog produced a local table root",
+                        ));
+                    }
+                };
+                let manifest_list_bytes = cached_object_bytes_async(
+                    catalog_name,
+                    &reader,
+                    &snapshot.manifest_list,
+                    &metadata_dir,
+                    "manifest list",
+                )
+                .await?;
+                let list_reader = DefaultManifestReader;
+                let manifests = list_reader.read_manifest_list(&manifest_list_bytes)?;
+                if kind == MetadataTableKind::Manifests {
+                    return metadata_tables::manifests_table(&manifests);
+                }
+                let mut rows = Vec::new();
+                for manifest in &manifests {
+                    let bytes = cached_object_bytes_async(
+                        catalog_name,
+                        &reader,
+                        &manifest.manifest_path,
+                        &metadata_dir,
+                        "manifest",
+                    )
+                    .await?;
+                    let mut entries = list_reader.read_manifest(&bytes)?;
+                    apply_inherited_sequence_numbers(manifest, &mut entries);
+                    for file in entries {
+                        rows.push((manifest.partition_spec_id, file));
+                    }
+                }
+                metadata_tables::files_table(&rows)
+            }
+        }
+    } else {
+        let (metadata_bytes, sandbox, table_root) =
+            load_external_metadata_local(catalog_name, namespace, table, &meta).await?;
+        let metadata = parse_metadata_json(&metadata_bytes)?;
+        match kind {
+            MetadataTableKind::Snapshots | MetadataTableKind::Refs | MetadataTableKind::History => {
+                metadata_tables::metadata_table(kind, &table_label, &metadata)
+            }
+            MetadataTableKind::Manifests | MetadataTableKind::Files => {
+                let Some(snapshot_id) = metadata.current_snapshot_id else {
+                    return empty_manifest_metadata_table(kind);
+                };
+                let snapshot = metadata.snapshots.get(&snapshot_id).ok_or_else(|| {
+                    Error::invalid_argument(format!(
+                        "Iceberg table '{table_label}' current-snapshot-id {snapshot_id} not found in snapshots"
+                    ))
+                })?;
+                if snapshot.manifest_list.is_empty() {
+                    return empty_manifest_metadata_table(kind);
+                }
+                let metadata_dir = table_root.join("metadata");
+                let manifest_list_path = sandbox.resolve_existing(
+                    &snapshot.manifest_list,
+                    &metadata_dir,
+                    "manifest list",
+                )?;
+                let ml_loc = manifest_list_path.to_string_lossy().into_owned();
+                let manifest_list_bytes = cached_local_bytes(
+                    catalog_name,
+                    &ml_loc,
+                    &manifest_list_path,
+                    "manifest list",
+                )?;
+                let reader = DefaultManifestReader;
+                let manifests = reader.read_manifest_list(&manifest_list_bytes)?;
+                if kind == MetadataTableKind::Manifests {
+                    return metadata_tables::manifests_table(&manifests);
+                }
+                let mut rows = Vec::new();
+                for manifest in &manifests {
+                    let path = sandbox.resolve_existing(
+                        &manifest.manifest_path,
+                        &metadata_dir,
+                        "manifest",
+                    )?;
+                    let loc = path.to_string_lossy().into_owned();
+                    let bytes = cached_local_bytes(catalog_name, &loc, &path, "manifest")?;
+                    let mut entries = reader.read_manifest(&bytes)?;
+                    apply_inherited_sequence_numbers(manifest, &mut entries);
+                    for file in entries {
+                        rows.push((manifest.partition_spec_id, file));
+                    }
+                }
+                metadata_tables::files_table(&rows)
+            }
+        }
+    }
+}
+
+fn empty_manifest_metadata_table(kind: MetadataTableKind) -> Result<Arc<dyn TableProvider>> {
+    match kind {
+        MetadataTableKind::Manifests => metadata_tables::manifests_table(&[]),
+        MetadataTableKind::Files => metadata_tables::files_table(&[]),
+        _ => Err(Error::internal("unexpected metadata table kind")),
+    }
+}
+
+/// 读取外部表当前 metadata（M9-5B 元数据表）。
+///
+/// 沿用 [`load_external_table_at`] 的目录查找、名称段校验、REST 访问规则、
+/// warehouse 沙箱与缓存；只读取当前 metadata.json，不读取 manifest list、
+/// manifest 或数据文件，也不做快照选择。
+pub async fn load_external_table_metadata(
+    catalog: &dyn CatalogStore,
+    catalog_name: &str,
+    namespace: &str,
+    table: &str,
+) -> Result<IcebergTableMetadata> {
+    let meta = catalog
+        .get_external_catalog(catalog_name)
+        .await?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::DatabaseNotFound,
+                format!("external catalog '{catalog_name}' not found"),
+            )
+        })?;
+    sandbox::WarehouseSandbox::check_segment("namespace", namespace)?;
+    sandbox::WarehouseSandbox::check_segment("table", table)?;
+    browse::check_rest_auth(&meta)?;
+    let metadata_bytes = if wants_s3_backend(&meta.properties) {
+        load_external_metadata_s3(catalog_name, namespace, table, &meta)
+            .await?
+            .0
+            .to_vec()
+    } else {
+        load_external_metadata_local(catalog_name, namespace, table, &meta)
+            .await?
+            .0
+    };
+    parse_metadata_json(&metadata_bytes)
 }
 
 pub(crate) fn rest_client(

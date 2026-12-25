@@ -155,6 +155,12 @@ pub trait CatalogStore: Send + Sync {
         Ok(None)
     }
 
+    /// Lists process-local in-memory views in a database. The default implementation
+    /// returns no views, so existing catalogs stay compatible.
+    async fn list_views(&self, _db: DbId) -> Result<Vec<StoredView>> {
+        Ok(Vec::new())
+    }
+
     /// Creates an external catalog and reserves its name.
     async fn create_external_catalog(
         &self,
@@ -800,6 +806,22 @@ impl<S: MetaStore + ?Sized> CatalogStore for MetaCatalogStore<S> {
             .views()
             .get(&(db, normalize_table_name(name).to_owned()))
             .cloned())
+    }
+
+    async fn list_views(&self, db: DbId) -> Result<Vec<StoredView>> {
+        if !matches!(self.get_database(db).await?, Some(meta) if meta.state == DatabaseState::Normal)
+        {
+            return Ok(Vec::new());
+        }
+        let mut views: Vec<StoredView> = self
+            .views()
+            .iter()
+            .filter(|((view_db, _), _)| *view_db == db)
+            .map(|(_, view)| view.clone())
+            .collect();
+        // ASCII case-insensitive name order, stable for names that differ only by case.
+        views.sort_by_key(|view| view.name.to_ascii_lowercase());
+        Ok(views)
     }
 
     async fn alter_table_add_column(

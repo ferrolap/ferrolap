@@ -1602,7 +1602,12 @@ impl EmbeddedSession<'_> {
     /// 查询计数由 MySQL 协议在语句终态写入。这里不记 `ferrolap_queries_total`，
     /// 嵌入式调用因此不会被标成 `protocol=mysql`。`INSERT` 的导入计数仍在语句返回时写入。
     pub async fn execute_sql(&self, sql: &str) -> Result<QueryOutput> {
-        let result = self.execute_sql_inner(sql).await;
+        // M9-6B：本语句内的 Iceberg 缓存 / 裁剪计数归入本 Engine 的 OpsMetrics。
+        let result = ferrolap_query::iceberg::cache::with_ops_metrics(
+            Arc::clone(&self.engine.ops),
+            self.execute_sql_inner(sql),
+        )
+        .await;
         if ferrolap_sql::statement_kind(sql) == StmtKind::Insert {
             let load_status = match &result {
                 Ok(_) => LoadStatus::Success,
@@ -2080,6 +2085,14 @@ impl EmbeddedSession<'_> {
     }
 
     async fn prepare_sql(&self, sql: &str) -> Result<PreparedInfo> {
+        ferrolap_query::iceberg::cache::with_ops_metrics(
+            Arc::clone(&self.engine.ops),
+            self.prepare_sql_inner(sql),
+        )
+        .await
+    }
+
+    async fn prepare_sql_inner(&self, sql: &str) -> Result<PreparedInfo> {
         if self.engine.shutting_down.load(Ordering::SeqCst) {
             return Err(Error::internal("engine is shut down"));
         }
@@ -2154,6 +2167,18 @@ impl EmbeddedSession<'_> {
     }
 
     async fn execute_prepared_sql(
+        &self,
+        id: StmtId,
+        params: Vec<ScalarParam>,
+    ) -> Result<QueryOutput> {
+        ferrolap_query::iceberg::cache::with_ops_metrics(
+            Arc::clone(&self.engine.ops),
+            self.execute_prepared_sql_inner(id, params),
+        )
+        .await
+    }
+
+    async fn execute_prepared_sql_inner(
         &self,
         id: StmtId,
         params: Vec<ScalarParam>,
@@ -2771,6 +2796,10 @@ mod m9_4a_schema_evolution_tests;
 #[cfg(test)]
 mod m9_4b_tests;
 #[cfg(test)]
+mod m9_5b_tests;
+#[cfg(test)]
+mod m9_7a_tests;
+#[cfg(test)]
 mod m9_iceberg_tests;
 #[cfg(test)]
 mod mysql_function_tests;
@@ -2780,6 +2809,8 @@ mod s1b_pk_dml_tests;
 mod s1e6_session_distributed_tests;
 #[cfg(test)]
 mod s1e_distributed_tests;
+#[cfg(test)]
+mod s1l2_files_json_tests;
 #[cfg(test)]
 mod s4_gc_phase_tests;
 #[cfg(test)]

@@ -550,40 +550,6 @@ fn text_scalar(
     Ok(scalar)
 }
 
-/// 把一个数据文件批次对齐到当前 schema。
-pub fn align_data_batch(
-    batch: &RecordBatch,
-    read: &ReadSchema,
-    file_path: &str,
-    partition: &BTreeMap<String, String>,
-    spec_id: Option<i32>,
-) -> Result<RecordBatch> {
-    let file_schema = batch.schema();
-    let (source, mapping) = resolve_columns(read, &file_schema, file_path)?;
-    let rows = batch.num_rows();
-    let mut columns = Vec::with_capacity(mapping.len());
-    for (target_idx, src) in mapping.iter().enumerate() {
-        let target = read.arrow.field(target_idx);
-        // 不带 field id 的文件：identity 分区值优先于文件中的同 id 列。
-        let partition_override = source == IdSource::NameMapping
-            && identity_partition_value(read, target_idx, partition, spec_id).is_some();
-        match src {
-            Some(i) if !partition_override => {
-                columns.push(cast_column(batch.column(*i), target, read, file_path)?)
-            }
-            _ => columns.push(missing_column(
-                rows, target_idx, read, file_path, partition, spec_id,
-            )?),
-        }
-    }
-    RecordBatch::try_new(Arc::clone(&read.arrow), columns).map_err(|e| {
-        Error::invalid_argument(format!(
-            "Iceberg table '{}': data file '{file_path}' cannot be aligned to the current schema: {e}",
-            read.table_label
-        ))
-    })
-}
-
 /// 在 equality delete 文件批次中定位某个 equality 键列，规则与数据文件一致：
 /// 全部列带 field id 时按 id；不带 id 时按 `schema.name-mapping.default` 解析；
 /// 不带 id 且无映射、或部分列带 id 时返回 `Unsupported`。
@@ -632,4 +598,241 @@ pub fn promote_delete_key(
     }
     let target = Field::new(name, target_type.clone(), true);
     cast_column(array, &target, read, "<equality delete file>")
+}
+
+/// 数据文件的列映射与投影计划（M9-6A）。
+///
+/// 在构造阶段即对文件的**完整** Arrow schema 执行 M9-4A 合规校验（包括 field id
+/// 完整性、`schema.name-mapping.default`、重复 field id、类型提升合法性及缺失
+/// required 列），确保投影裁剪与行组裁剪均不会绕过既有校验。
+#[derive(Clone, Debug)]
+pub struct FileColumnPlan {
+    /// 表列下标 → 文件完整 schema 中的顶层列下标（`None` 表示文件缺失该列）。
+    table_to_file: Vec<Option<usize>>,
+    /// 表列下标 → 是否因 `NameMapping` + identity 分区值而跳过文件物理列。
+    partition_overrides: Vec<bool>,
+    /// 表列下标 → 本次扫描是否需要真实物化（请求投影列 ∪ 适用 equality-delete 键列）。
+    needed_table_cols: Vec<bool>,
+    /// 实际需要从 Parquet 解码的物理根列下标（升序去重）。
+    physical_indices: Vec<usize>,
+    /// 文件完整 schema 列下标 → 投影后 `RecordBatch` 中的列下标。
+    file_to_projected: BTreeMap<usize, usize>,
+    /// 文件完整 Arrow schema（供行组裁剪检查物理列类型）。
+    full_file_schema: SchemaRef,
+}
+
+impl FileColumnPlan {
+    /// 基于文件完整 schema 与本次扫描需要的表列掩码构建投影计划并完成 M9-4A 校验。
+    pub fn build(
+        read: &ReadSchema,
+        full_file_schema: SchemaRef,
+        file_path: &str,
+        partition: &BTreeMap<String, String>,
+        spec_id: Option<i32>,
+        needed_table_cols: Vec<bool>,
+    ) -> Result<Self> {
+        let (source, table_to_file) = resolve_columns(read, &full_file_schema, file_path)?;
+        let num_table_cols = read.arrow.fields().len();
+        let mut partition_overrides = Vec::with_capacity(num_table_cols);
+        let mut physical_indices = Vec::new();
+
+        for (target_idx, src) in table_to_file.iter().enumerate() {
+            let target = read.arrow.field(target_idx);
+            let partition_override = source == IdSource::NameMapping
+                && identity_partition_value(read, target_idx, partition, spec_id).is_some();
+            partition_overrides.push(partition_override);
+
+            match src {
+                Some(file_idx) if !partition_override => {
+                    // 基于文件完整 schema 检查类型提升合法性，即使列未被投影也不绕过。
+                    let from = full_file_schema.field(*file_idx).data_type();
+                    let to = target.data_type();
+                    if from != to && !is_allowed_promotion(from, to) {
+                        return Err(unsupported(format!(
+                            "Iceberg table '{}': data file '{file_path}' column for '{}' has type {from:?}, which cannot be read as current type {to:?} (only int->long, float->double and decimal precision widening are supported)",
+                            read.table_label,
+                            target.name()
+                        )));
+                    }
+                    if needed_table_cols.get(target_idx).copied().unwrap_or(true) {
+                        physical_indices.push(*file_idx);
+                    }
+                }
+                _ => {
+                    // 缺失列（或分区值覆盖列）以 0 行做前置校验，保持与既有 0 行文件校验一致。
+                    missing_column(0, target_idx, read, file_path, partition, spec_id)?;
+                }
+            }
+        }
+
+        physical_indices.sort_unstable();
+        physical_indices.dedup();
+        let file_to_projected: BTreeMap<usize, usize> = physical_indices
+            .iter()
+            .enumerate()
+            .map(|(proj_idx, &file_idx)| (file_idx, proj_idx))
+            .collect();
+
+        Ok(Self {
+            table_to_file,
+            partition_overrides,
+            needed_table_cols,
+            physical_indices,
+            file_to_projected,
+            full_file_schema,
+        })
+    }
+
+    /// 需要从 Parquet 解码的物理根列下标（升序去重）。
+    pub fn physical_indices(&self) -> &[usize] {
+        &self.physical_indices
+    }
+
+    /// 返回表列 `table_col_idx` 在文件完整 schema 中的物理根列下标与物理 Arrow 类型。
+    ///
+    /// 若该列缺失于文件或由 identity 分区值覆盖，返回 `None`（行组裁剪保守保留）。
+    pub fn physical_column_for_table_col(
+        &self,
+        table_col_idx: usize,
+    ) -> Option<(usize, &DataType)> {
+        if self
+            .partition_overrides
+            .get(table_col_idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let file_idx = self.table_to_file.get(table_col_idx).copied().flatten()?;
+        let dt = self.full_file_schema.field(file_idx).data_type();
+        Some((file_idx, dt))
+    }
+
+    /// 行组统计裁剪允许的物理类型与表当前类型关系（M9-6A §6 裁定 3）：
+    /// 仅精确一致或无损 `int -> long` 提升允许裁剪；`float -> double`、decimal 精度提升等保守保留。
+    pub fn is_rg_pruning_type_compatible(file_dt: &DataType, table_dt: &DataType) -> bool {
+        file_dt == table_dt || matches!((file_dt, table_dt), (DataType::Int32, DataType::Int64))
+    }
+}
+
+/// 为未投影的表列生成廉价占位数组，使分区流仍输出完整表 schema 交由 `StreamingTableExec` 投影。
+///
+/// - 可空列直接返回 `new_null_array`；
+/// - 非空列返回同长度非空零值占位数组，避免 `RecordBatch::try_new` 因非空约束报错。
+pub fn placeholder_array(field: &Field, rows: usize) -> Result<ArrayRef> {
+    if field.is_nullable() {
+        return Ok(new_null_array(field.data_type(), rows));
+    }
+    use datafusion::arrow::datatypes::TimeUnit;
+    let scalar = match field.data_type() {
+        DataType::Boolean => ScalarValue::Boolean(Some(false)),
+        DataType::Int8 => ScalarValue::Int8(Some(0)),
+        DataType::Int16 => ScalarValue::Int16(Some(0)),
+        DataType::Int32 => ScalarValue::Int32(Some(0)),
+        DataType::Int64 => ScalarValue::Int64(Some(0)),
+        DataType::UInt8 => ScalarValue::UInt8(Some(0)),
+        DataType::UInt16 => ScalarValue::UInt16(Some(0)),
+        DataType::UInt32 => ScalarValue::UInt32(Some(0)),
+        DataType::UInt64 => ScalarValue::UInt64(Some(0)),
+        DataType::Float32 => ScalarValue::Float32(Some(0.0)),
+        DataType::Float64 => ScalarValue::Float64(Some(0.0)),
+        DataType::Utf8 => ScalarValue::Utf8(Some(String::new())),
+        DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(String::new())),
+        DataType::Binary => ScalarValue::Binary(Some(Vec::new())),
+        DataType::LargeBinary => ScalarValue::LargeBinary(Some(Vec::new())),
+        DataType::Date32 => ScalarValue::Date32(Some(0)),
+        DataType::Date64 => ScalarValue::Date64(Some(0)),
+        DataType::Time64(TimeUnit::Microsecond) => ScalarValue::Time64Microsecond(Some(0)),
+        DataType::Time64(TimeUnit::Nanosecond) => ScalarValue::Time64Nanosecond(Some(0)),
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            ScalarValue::TimestampSecond(Some(0), tz.clone())
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            ScalarValue::TimestampMillisecond(Some(0), tz.clone())
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            ScalarValue::TimestampMicrosecond(Some(0), tz.clone())
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            ScalarValue::TimestampNanosecond(Some(0), tz.clone())
+        }
+        DataType::Decimal128(p, s) => ScalarValue::Decimal128(Some(0), *p, *s),
+        other => {
+            return Err(unsupported(format!(
+                "cannot construct non-null placeholder array for column '{}' of type {other:?}",
+                field.name()
+            )));
+        }
+    };
+    scalar.to_array_of_size(rows).map_err(|e| {
+        Error::invalid_argument(format!(
+            "cannot materialize placeholder array for column '{}': {e}",
+            field.name()
+        ))
+    })
+}
+
+/// 把按 `FileColumnPlan` 投影解码后的 Parquet 批次对齐到当前完整表 schema（M9-6A）。
+///
+/// - 需要的列：按文件完整 schema 映射结果做类型提升或缺失列补值；
+/// - 未投影且非 equality-delete 键列：生成廉价占位数组（不误当作文件缺失列补默认值），
+///   由上层 `StreamingTableExec` 按 `projection` 裁掉。
+pub fn align_projected_batch(
+    batch: &RecordBatch,
+    plan: &FileColumnPlan,
+    read: &ReadSchema,
+    file_path: &str,
+    partition: &BTreeMap<String, String>,
+    spec_id: Option<i32>,
+) -> Result<RecordBatch> {
+    let rows = batch.num_rows();
+    let num_table_cols = read.arrow.fields().len();
+    let mut columns = Vec::with_capacity(num_table_cols);
+
+    for target_idx in 0..num_table_cols {
+        let target = read.arrow.field(target_idx);
+        let needed = plan
+            .needed_table_cols
+            .get(target_idx)
+            .copied()
+            .unwrap_or(true);
+        if !needed {
+            columns.push(placeholder_array(target, rows)?);
+            continue;
+        }
+        let partition_override = plan
+            .partition_overrides
+            .get(target_idx)
+            .copied()
+            .unwrap_or(false);
+        match plan.table_to_file.get(target_idx).copied().flatten() {
+            Some(file_idx) if !partition_override => {
+                let proj_idx = *plan.file_to_projected.get(&file_idx).ok_or_else(|| {
+                    Error::invalid_argument(format!(
+                        "Iceberg table '{}': internal projection plan missing physical column {file_idx} for '{}'",
+                        read.table_label,
+                        target.name()
+                    ))
+                })?;
+                columns.push(cast_column(
+                    batch.column(proj_idx),
+                    target,
+                    read,
+                    file_path,
+                )?);
+            }
+            _ => {
+                columns.push(missing_column(
+                    rows, target_idx, read, file_path, partition, spec_id,
+                )?);
+            }
+        }
+    }
+
+    RecordBatch::try_new(Arc::clone(&read.arrow), columns).map_err(|e| {
+        Error::invalid_argument(format!(
+            "Iceberg table '{}': data file '{file_path}' cannot be aligned to the current schema: {e}",
+            read.table_label
+        ))
+    })
 }

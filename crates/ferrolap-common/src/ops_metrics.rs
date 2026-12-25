@@ -252,6 +252,18 @@ pub struct OpsMetrics {
     timeout_clamped: AtomicU64,
     compaction_requests: [[AtomicU64; COMPACTION_STATUSES.len()]; COMPACTION_KINDS.len()],
     compaction_in_flight: [AtomicU64; COMPACTION_KINDS.len()],
+    /// M9-6B：Iceberg manifest 级裁剪计数（manifests_total, manifests_pruned）。
+    iceberg_manifests: [AtomicU64; 2],
+    /// M9-6B：Iceberg 数据文件级裁剪计数（files_total, files_pruned）。
+    iceberg_files: [AtomicU64; 2],
+    /// M9-6B：Iceberg 元数据缓存计数（hits, misses, evictions）。
+    iceberg_cache: [AtomicU64; 3],
+    /// S1-F4：行存 PkIndex 解码缓存命中 / 未命中计数。
+    row_pk_index_cache: [AtomicU64; 2],
+    /// S1-F4：行存 RowSegment 页缓存命中 / 未命中计数。
+    row_page_cache: [AtomicU64; 2],
+    /// S1-F4：行存缓存 gauge（pk_entries, pk_capacity, page_entries, page_capacity）。
+    row_cache_gauges: [AtomicU64; 4],
 }
 
 impl OpsMetrics {
@@ -273,6 +285,12 @@ impl OpsMetrics {
             timeout_clamped: AtomicU64::new(0),
             compaction_requests: std::array::from_fn(|_| zeros()),
             compaction_in_flight: zeros(),
+            iceberg_manifests: zeros(),
+            iceberg_files: zeros(),
+            iceberg_cache: zeros(),
+            row_pk_index_cache: zeros(),
+            row_page_cache: zeros(),
+            row_cache_gauges: zeros(),
         }
     }
 
@@ -368,6 +386,101 @@ impl OpsMetrics {
     /// Compaction 或 Manifest 合并结束。
     pub fn compaction_finished(&self, kind: CompactionKind) {
         saturating_dec(&self.compaction_in_flight[kind.index()]);
+    }
+
+    /// M9-6B：累加一次 Iceberg 外部表扫描的 manifest / 文件级裁剪计数。
+    pub fn record_iceberg_prune(
+        &self,
+        manifests_total: u64,
+        manifests_pruned: u64,
+        files_total: u64,
+        files_pruned: u64,
+    ) {
+        self.iceberg_manifests[0].fetch_add(manifests_total, Ordering::Relaxed);
+        self.iceberg_manifests[1].fetch_add(manifests_pruned, Ordering::Relaxed);
+        self.iceberg_files[0].fetch_add(files_total, Ordering::Relaxed);
+        self.iceberg_files[1].fetch_add(files_pruned, Ordering::Relaxed);
+    }
+
+    /// M9-6B：记一次 Iceberg 元数据缓存命中。
+    pub fn record_iceberg_cache_hit(&self) {
+        self.iceberg_cache[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// M9-6B：记一次 Iceberg 元数据缓存未命中（含表位置缓存 TTL 过期）。
+    pub fn record_iceberg_cache_miss(&self) {
+        self.iceberg_cache[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// M9-6B：累加 Iceberg 元数据缓存因容量上限被淘汰的条目数。
+    pub fn add_iceberg_cache_evictions(&self, count: u64) {
+        self.iceberg_cache[2].fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// M9-6B：Iceberg 指标快照，依次为 manifests_total、manifests_pruned、
+    /// files_total、files_pruned、cache_hits、cache_misses、cache_evictions。
+    pub fn iceberg_snapshot(&self) -> [u64; 7] {
+        [
+            self.iceberg_manifests[0].load(Ordering::Relaxed),
+            self.iceberg_manifests[1].load(Ordering::Relaxed),
+            self.iceberg_files[0].load(Ordering::Relaxed),
+            self.iceberg_files[1].load(Ordering::Relaxed),
+            self.iceberg_cache[0].load(Ordering::Relaxed),
+            self.iceberg_cache[1].load(Ordering::Relaxed),
+            self.iceberg_cache[2].load(Ordering::Relaxed),
+        ]
+    }
+
+    /// S1-F4：记一次行存 PkIndex 解码缓存命中。
+    pub fn record_row_pk_index_cache_hit(&self) {
+        self.row_pk_index_cache[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S1-F4：记一次行存 PkIndex 解码缓存未命中。
+    pub fn record_row_pk_index_cache_miss(&self) {
+        self.row_pk_index_cache[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S1-F4：记一次行存 RowSegment 页缓存命中。
+    pub fn record_row_page_cache_hit(&self) {
+        self.row_page_cache[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S1-F4：记一次行存 RowSegment 页缓存未命中。
+    pub fn record_row_page_cache_miss(&self) {
+        self.row_page_cache[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S1-F4：设置行存缓存条目数与容量 gauge。
+    pub fn set_row_cache_gauges(
+        &self,
+        pk_entries: u64,
+        pk_capacity: u64,
+        page_entries: u64,
+        page_capacity: u64,
+    ) {
+        for (slot, value) in
+            self.row_cache_gauges
+                .iter()
+                .zip([pk_entries, pk_capacity, page_entries, page_capacity])
+        {
+            slot.store(value, Ordering::Relaxed);
+        }
+    }
+
+    /// S1-F4：行存缓存指标快照，依次为 PkIndex 命中、未命中、条目数、容量，
+    /// 页命中、未命中、条目数、容量。
+    pub fn row_cache_snapshot(&self) -> [u64; 8] {
+        [
+            self.row_pk_index_cache[0].load(Ordering::Relaxed),
+            self.row_pk_index_cache[1].load(Ordering::Relaxed),
+            self.row_cache_gauges[0].load(Ordering::Relaxed),
+            self.row_cache_gauges[1].load(Ordering::Relaxed),
+            self.row_page_cache[0].load(Ordering::Relaxed),
+            self.row_page_cache[1].load(Ordering::Relaxed),
+            self.row_cache_gauges[2].load(Ordering::Relaxed),
+            self.row_cache_gauges[3].load(Ordering::Relaxed),
+        ]
     }
 
     /// Prometheus 文本。不改存储系列。
@@ -509,6 +622,39 @@ impl OpsMetrics {
                 &format!("kind=\"{}\"", kind.as_str()),
                 self.compaction_in_flight[kind.index()].load(Ordering::Relaxed),
             );
+        }
+        let iceberg = self.iceberg_snapshot();
+        for (name, value) in [
+            "ferrolap_iceberg_manifests_total",
+            "ferrolap_iceberg_manifests_pruned_total",
+            "ferrolap_iceberg_files_total",
+            "ferrolap_iceberg_files_pruned_total",
+            "ferrolap_iceberg_cache_hits_total",
+            "ferrolap_iceberg_cache_misses_total",
+            "ferrolap_iceberg_cache_evictions_total",
+        ]
+        .into_iter()
+        .zip(iceberg)
+        {
+            push_type(&mut text, name, "counter");
+            push_sample(&mut text, name, value);
+        }
+        let row = self.row_cache_snapshot();
+        for ((name, ty), value) in [
+            ("ferrolap_row_pk_index_cache_hits_total", "counter"),
+            ("ferrolap_row_pk_index_cache_misses_total", "counter"),
+            ("ferrolap_row_pk_index_cache_entries", "gauge"),
+            ("ferrolap_row_pk_index_cache_capacity", "gauge"),
+            ("ferrolap_row_page_cache_hits_total", "counter"),
+            ("ferrolap_row_page_cache_misses_total", "counter"),
+            ("ferrolap_row_page_cache_entries", "gauge"),
+            ("ferrolap_row_page_cache_capacity", "gauge"),
+        ]
+        .into_iter()
+        .zip(row)
+        {
+            push_type(&mut text, name, ty);
+            push_sample(&mut text, name, value);
         }
         text
     }
