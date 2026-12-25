@@ -272,7 +272,7 @@ last_updated: YYYY-MM-DD
 - 提交、注释和 PR 中不出现生成工具的名称、署名或共同作者行（例如 `Co-authored-by`）。
 - 修复只追加新提交，不 amend、不 rebase、不 force-push。
 - 分支与 `main` 冲突时，把 `main` 合并进分支，同样只追加新提交。
-- PR 用 squash 合入 `main`，合入前先通过只读评审。评审结论只有「通过」和「需修改」。
+- PR 用 squash 合入 `main`，合入前先通过只读评审。评审结论只有「通过」和「需修改」两种，结论须附问题清单。
 
 ### 8.2 构建环境
 
@@ -300,9 +300,9 @@ scripts/check-license.sh
 
 `scripts/check-deps.sh` 检查默认与全特性两套依赖图。`scripts/check-license.sh` 是许可证守卫。
 
-cargo-deny 只因 `serde_json` 1.0.154 的 RUSTSEC-2026-0649、RUSTSEC-2026-0650、RUSTSEC-2026-0659 失败，并且 bans、licenses、sources 都 ok 时，算通过。暂不升级 `serde_json`，也不改 `deny.toml`。
+cargo-deny（默认检查及全特性 cargo-deny / DENYALL 均适用）只因 `serde_json` 1.0.154 的 RUSTSEC-2026-0649、RUSTSEC-2026-0650、RUSTSEC-2026-0659 失败，并且 bans、licenses、sources 都 ok 时，算通过。该例外在 Wei 有新决定前有效；其他任何失败一律阻塞。暂不升级 `serde_json`，也不改 `deny.toml`。
 
-原提交已经通过完整检查、之后只合并了 `main` 的分支，只需跑受影响模块的快速检查。只要之后有新的非合并提交，就必须重跑完整检查。纯文档 PR 不跑合入后检查。
+原提交已经通过完整检查、之后只合并了 `main` 的分支，只需跑受影响模块的快速检查；快速检查日志须包含 `MODE=QUICK` 和 `PASSED_FULL=<原提交>`，并用 `git show --remerge-diff` 核对合并提交。只要之后有新的非合并提交，就必须重跑完整检查。合入后再对 `main` 跑一次完整检查兜底。纯文档 PR 不跑合入后检查。
 
 ### 8.4 依赖、支出与文档
 
