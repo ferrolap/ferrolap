@@ -1910,7 +1910,7 @@ impl MetaStore for ObservedStore {
 
 #[tokio::test]
 async fn s1p1_list_views_orders_filters_and_default_impl_is_empty() {
-    let (store, catalog, db) = setup().await;
+    let (_store, catalog, db) = setup().await;
     assert!(catalog.list_views(db).await.unwrap().is_empty());
     for name in ["zeta", "Alpha", "beta", "Mid"] {
         catalog
