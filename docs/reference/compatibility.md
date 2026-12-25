@@ -78,8 +78,8 @@ BI 探测语句回放是经 Connector/J 的 `Statement` 执行的，不是由 DB
 | 能力 | 当前行为 | 详见 |
 | --- | --- | --- |
 | 主键 / 唯一键的行存表（#198、#200） | 可以建表、写入和查询；`INSERT` 重复键返回 1062 / 23000 | [DDL 参考](./sql/ddl.md)第 3.3 节、[DML 参考](./sql/dml.md)第 5 节 |
-| 按主键的 `UPDATE`、`DELETE`（#198） | 在主键 / 唯一键的行存表上，按完整的主键等值谓词修改或删除；`DELETE` 在单列主键上还可以用 `IN`，`UPDATE` 目前只支持单个等值主键 | [DML 参考](./sql/dml.md)第 7 节 |
-| `REPLACE INTO`（#248） | 按主键的真 UPSERT，只支持 `VALUES` | [DML 参考](./sql/dml.md)第 6 节 |
+| 按主键的 `UPDATE`、`DELETE`（#198） | 在主键 / 唯一键的行存表上，按完整的主键等值谓词修改或删除；`DELETE` 在单列主键上还可以用 `IN`，`UPDATE` 目前只支持单个等值主键。涉及的列只支持 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON`、`BOOLEAN`：`UPDATE` 涉及表的全部列，`DELETE` 只涉及主键列，其它类型返回 1210 / HY000（值为 NULL 等例外见 DML 参考） | [DML 参考](./sql/dml.md)第 7 节 |
+| `REPLACE INTO`（#248） | 按主键的真 UPSERT，只支持 `VALUES`。表的全部列都只支持 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON`、`BOOLEAN`，有其它类型的列时返回 1210 / HY000 | [DML 参考](./sql/dml.md)第 6 节 |
 | `FILES()` 的 JSON / NDJSON（#233） | `format='json'` 或 `format='ndjson'` | [DML 参考](./sql/dml.md)第 4 节 |
 | `FILES()` CSV 的 `skip_header`、`enclose`、`escape`（#246） | 可用于 `format='csv'` | [DML 参考](./sql/dml.md)第 4 节 |
 | 外部 Catalog | `CREATE EXTERNAL CATALOG` / `DROP EXTERNAL CATALOG`、`SHOW EXTERNAL CATALOGS`、外部表只读查询、时间旅行和元数据表；REST 目录支持 HTTPS 与 OAuth2 `client_credentials` | [DDL 参考](./sql/ddl.md)第 9 节 |

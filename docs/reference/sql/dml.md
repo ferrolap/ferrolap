@@ -193,6 +193,7 @@ REPLACE INTO [库名.]表名 [(列名 [, ...])] VALUES (值 [, ...]) [, (值 [, 
 - 只支持主键 / 唯一键的行存表（`PRIMARY KEY` 或 `UNIQUE KEY`，`orientation=row`）。对其它表执行时返回 1235 / 42000，消息为 `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`，或 `UPDATE/DELETE/REPLACE by primary key requires orientation=row`。
 - 必须写 `INTO`，并且只支持 `VALUES`。`REPLACE INTO ... SELECT` 返回 1235 / 42000，消息为 `REPLACE INTO ... SELECT is unsupported in this slice`。不写 `INTO` 的 `REPLACE 表名 ...` 无法解析，返回 1064 / 42000。
 - `VALUES` 中只支持字面量：整数、字符串、布尔值和 NULL。
+- 列类型限制：表中的每一列都必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`。`REPLACE INTO` 会按表的全部列构造写入的行，因此只要有一列是其它类型（`TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME`、`VARBINARY`），语句就返回 1210 / HY000，消息形如 `REPLACE INTO unsupported column type Decimal128(10, 2)`。这一限制与该列是否出现在列清单中、写入的值是否为 NULL 无关。
 - 省略列清单时，每一行按列定义顺序给出全部列。写了列清单时，必须列出全部主键列；没有列出的其它可空列写入 NULL。
 - 同一条语句中出现重复主键时，保留最后一行。
 - 成功时返回写入的行数。同一条语句中重复的主键只计一次。
@@ -229,6 +230,7 @@ DELETE FROM [库名.]表名 WHERE 主键谓词;
 - 带 `JOIN`、子查询、`LIMIT`、`ORDER BY` 或 `RETURNING` 的形式返回 1235 / 42000。
 - 主键谓词中出现 NULL（如 `id = NULL`、`id IN (NULL)`）时不匹配任何行，语句成功，影响 0 行。
 - 主键不存在或已被删除时，语句成功，影响 0 行。
+- 列类型限制：`UPDATE` 会按主键列和 `SET` 涉及的全部非主键列（即表的全部列）构造新行，`DELETE` 只按主键列构造要删除的键。涉及的列必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`；涉及的列是其它类型（`TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME`、`VARBINARY`）时，返回 1210 / HY000，消息为 `literal type mismatch for UPDATE/DELETE key or SET value`。例外：写入该列的值或主键条件中的值为 NULL 时不报这个错误；主键谓词不匹配任何键（如 `id = NULL`）时，`UPDATE` 在处理 `SET` 之前就返回，影响 0 行。因此，`DELETE` 只受主键列类型的限制，非主键列的类型不影响 `DELETE`。
 - 成功时返回影响的行数。
 
 ### 7.1 UPDATE
