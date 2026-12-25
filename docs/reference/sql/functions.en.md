@@ -13,7 +13,7 @@ last_updated: 2026-12-15
 
 # M2 MySQL-Compatible Functions
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8. The body below is the English translation of the controlled Chinese list in `functions.md` (an M2 first-batch inventory). Historical wording such as "at the time of M2" is preserved as historical, not rewritten as a claim about today's behavior.
+> The capabilities described in this document have the status "Merged on main, not yet released". The body below is the English translation of the controlled Chinese list in `functions.md` (an M2 first-batch inventory). Historical wording such as "at the time of M2" is preserved as historical, not rewritten as a claim about today's behavior.
 
 This page maintains the first-batch function list from test plan §2.10.4 (MVP §7.1 and the query-engine design both point here; it replaces the earlier `docs/compat/functions.md`). MySQL functions outside this list have no compatibility commitment. When a query uses an unknown function, the error includes the function name.
 
@@ -34,6 +34,9 @@ Related references: [DDL Reference](./ddl.en.md), [DML Reference](./dml.en.md), 
 | `date_sub(date, INTERVAL n unit)` | Subtracts an interval from a date; return-type rules match `date_add`. |
 | `concat_ws(separator, value, ...)` | Reuses DataFusion. Skips NULL values and keeps empty strings; a NULL separator returns NULL. |
 | `substring_index(text, delimiter, count)` | String. A positive count takes the left side; a negative count takes the right side; zero or an empty delimiter returns an empty string. The delimiter is case-sensitive. Overlapping delimiters use non-overlapping matches counted from the left. |
+| `locate(substr, str)` | 32-bit integer. Returns the position of the first occurrence of `substr` in `str`, 1-based and counted in characters (not bytes); returns 0 when not found. Returns 1 when `substr` is an empty string. Returns NULL when either argument is NULL. Only the two-argument form is supported. |
+| `upper(text)` | String. Converts the argument to a string first, then to uppercase. |
+| `lcase(text)` | String. Converts the argument to a string first, then to lowercase. NULL returns NULL. |
 | `extract(field FROM value)` | Reuses DataFusion's `date_part`. Fields such as `YEAR` / `MONTH` / `DAY` / `SECOND` return a 32-bit integer; `EPOCH` returns a 64-bit float. A NULL column value returns NULL; untyped `EXTRACT(YEAR FROM NULL)` errors under DataFusion 55.3.0. Provided in M2 so TPC-H derived queries can run; not part of the first-batch set of 15 compatibility commitments. |
 | `substring(text FROM start FOR length)` | Reuses DataFusion's `substr`. `FROM` / `FOR` count by character (not byte), 1-based. Zero or negative start and negative length follow DataFusion 55.3.0 behavior (for example `FROM 0 FOR 3` takes the first 2 characters, `FROM -2` returns the whole string, and a negative length errors). Whether that matches MySQL is undecided. Provided in M2 so TPC-H derived queries can run; not part of the first-batch set of 15 compatibility commitments. |
 | `length(text)` | 32-bit integer. Counts UTF-8 bytes; a multi-byte character counts as the number of bytes it occupies, for example `length('é')` is 2 and `length('日本語')` is 9. A binary argument returns its byte count. Arguments of other types are converted to a string before counting. NULL returns NULL; an empty string returns 0. For strings the result equals `octet_length`. Added in M8 under the [counting-unit decision](../../design/decisions/2026-12-15-m8-length-counting-unit.md) (Chinese only). |
