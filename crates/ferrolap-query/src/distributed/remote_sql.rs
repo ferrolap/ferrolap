@@ -809,6 +809,8 @@ fn projected_schema(table: &TableMeta, cols: &[(usize, String)]) -> SchemaRef {
 }
 
 /// 跨节点 Hash Join 的执行结果（S1-E4 阶段 B）。
+///
+/// 仅供 S1-E4 阶段 B 验收测试使用，不属于对外稳定接口，生产查询路径不会调用。
 #[derive(Clone, Debug)]
 pub struct RemoteJoinResult {
     /// Join 输出批次（左表全部列 + 右表去掉 Join 键后的列）。
@@ -842,6 +844,8 @@ async fn resolve_table_by_name<S: MetaStore>(
 /// 协调端按分区经 `do_get` 拉取后执行分区内 Join。仅支持列存 DUPLICATE KEY 表与 BIGINT 键列，
 /// 其它情况返回 `ErrorKind::Unsupported`。本函数不改变远程 SQL 子集判定：SQL 文本中的 JOIN
 /// 仍由调用方回退单机执行。
+///
+/// 仅供 S1-E4 阶段 B 验收测试使用，不属于对外稳定接口，生产查询路径不会调用。
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_distributed_hash_join_on_nodes<S: MetaStore + 'static>(
     left_table: &str,

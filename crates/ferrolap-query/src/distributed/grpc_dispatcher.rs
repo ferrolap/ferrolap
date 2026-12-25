@@ -985,6 +985,8 @@ impl FragmentControlService {
                 if !failed {
                     let _ = bridged.handle.send_eos().await;
                 }
+                // 失败时不发送 Eos：push 在出站流末尾附加错误结束标记，
+                // 目标节点的 do_put 把该流记为失败，协调端 do_get 以错误结束。
                 // 释放本地发送端，使 push 在出错路径上也能结束请求流。
                 drop(bridged.handle);
                 if let Err(err) = bridged.task.await.unwrap_or_else(|e| {
@@ -2997,5 +2999,122 @@ mod tests {
 
         s1.shutdown().await;
         s2.shutdown().await;
+    }
+
+    /// 自定义读取器：返回 3 行正常批次，随后返回一个 schema 不同的批次，
+    /// 使 Flight 出站 IPC 编码在第二批失败。
+    struct MismatchedSchemaReader {
+        first: RecordBatch,
+        second: RecordBatch,
+    }
+
+    #[async_trait]
+    impl SegmentBatchReader for MismatchedSchemaReader {
+        async fn read_file(&self, _file: &ScanFileRef) -> Result<Vec<RecordBatch>> {
+            Ok(vec![self.first.clone(), self.second.clone()])
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flight_publish_encoding_failure_returns_error_not_partial_rows() {
+        // 评审场景：gather 且估算结果超过 1 MiB 内联阈值，走 Flight。
+        // 先 3 行正常批次，再一个 schema 不同的批次；重复 25 次，每次都必须返回错误。
+        let store: SharedObjectStore = Arc::new(InMemory::new());
+        let first = i64_batch(&[1, 2, 3], &[1, 1, 2], &[10, 20, 30]);
+        let other_schema = Arc::new(Schema::new(vec![Field::new(
+            "other",
+            DataType::Int64,
+            false,
+        )]));
+        let second =
+            RecordBatch::try_new(other_schema, vec![Arc::new(Int64Array::from(vec![7i64]))])
+                .unwrap();
+        // 文件本身是合法的大 IPC，只用于让估算大小超过内联阈值。
+        let payload = vec![0xABu8; 64 * 1024];
+        let rows = 24usize;
+        let big_schema = Arc::new(Schema::new(vec![Field::new(
+            "blob",
+            DataType::Binary,
+            false,
+        )]));
+        let big = RecordBatch::try_new(
+            big_schema,
+            vec![Arc::new(BinaryArray::from_vec(vec![
+                payload.as_slice();
+                rows
+            ]))],
+        )
+        .unwrap();
+        let file = put_mem_ipc(&store, "data/mismatch.ipc", &big).await;
+        assert!(file.size > CONTROL_INLINE_THRESHOLD_BYTES);
+
+        let reader = Arc::new(MismatchedSchemaReader { first, second });
+        let executor = Arc::new(ComputeExecutor::with_reader(
+            "c1",
+            Arc::clone(&store),
+            reader,
+        ));
+        let flight = crate::distributed::flight_exchange::FlightExchangeServerHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let handle = FragmentControlServerHandle::start_on_with_flight(
+            executor,
+            None,
+            Some((flight.service().clone(), flight.endpoint())),
+        )
+        .await
+        .unwrap();
+        let dispatcher =
+            GrpcFragmentDispatcher::new(HashMap::from([(NodeId(1), handle.addr().to_string())]));
+        dispatcher.set_flight_addr(NodeId(1), flight.endpoint());
+
+        let snapshot = TableSnapshotRef {
+            table_id: TableId(1),
+            version: Version(1),
+            snapshot_path: "snap/1".into(),
+            schema_version: 1,
+        };
+        let repeats = 25u64;
+        for i in 0..repeats {
+            let qid = QueryId(10_000 + i);
+            let (dag, assignments) = build_gather(
+                qid,
+                snapshot.clone(),
+                vec![(NodeId(1), vec![file.clone()])],
+                ScanPushDown::default(),
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+                match dispatcher.exec(qid, &dag, &assignments).await {
+                    Ok(h) => h.join().await,
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("iteration {i}: query hung"));
+            match outcome {
+                Err(_) => {}
+                Ok(res) => {
+                    let rows: usize = res.gathered.iter().map(|b| b.num_rows()).sum();
+                    panic!("iteration {i}: encoding failure returned Ok with {rows} rows");
+                }
+            }
+        }
+        assert!(
+            flight.service().do_put_stream_count() >= repeats,
+            "results must have gone through Flight do_put"
+        );
+        // 失败的通道不应残留在注册表中。
+        for _ in 0..100 {
+            if flight.service().pending_channel_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(flight.service().pending_channel_count().await, 0);
+
+        handle.shutdown().await;
+        let _ = flight.shutdown().await;
     }
 }
