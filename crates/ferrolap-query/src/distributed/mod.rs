@@ -11,6 +11,7 @@ pub mod codec;
 mod compute;
 mod dispatcher;
 mod exchange;
+mod flight_exchange;
 mod fragment;
 mod ops;
 mod plan;
@@ -52,3 +53,6 @@ pub use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests_s1e;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests_s1e4_flight;
