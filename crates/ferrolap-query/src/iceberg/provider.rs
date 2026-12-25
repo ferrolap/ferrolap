@@ -134,6 +134,7 @@ pub fn plan_scan_files(
             .unwrap_or(manifest.manifest_path.as_bytes());
         let mut files = reader.read_manifest(bytes)?;
         apply_inherited_sequence_numbers(manifest, &mut files);
+        super::stats::normalize_partition_values(_metadata, manifest.partition_spec_id, &mut files);
         for file in &files {
             if file.file_format != IcebergFileFormat::Parquet {
                 return Err(Error::unsupported(

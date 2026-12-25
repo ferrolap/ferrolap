@@ -631,6 +631,11 @@ pub async fn load_external_metadata_table(
                     .await?;
                     let mut entries = list_reader.read_manifest(&bytes)?;
                     apply_inherited_sequence_numbers(manifest, &mut entries);
+                    stats::normalize_partition_values(
+                        &metadata,
+                        manifest.partition_spec_id,
+                        &mut entries,
+                    );
                     for file in entries {
                         rows.push((manifest.partition_spec_id, file));
                     }
@@ -693,6 +698,11 @@ pub async fn load_external_metadata_table(
                     let bytes = cached_local_bytes(catalog_name, &loc, &path, "manifest")?;
                     let mut entries = reader.read_manifest(&bytes)?;
                     apply_inherited_sequence_numbers(manifest, &mut entries);
+                    stats::normalize_partition_values(
+                        &metadata,
+                        manifest.partition_spec_id,
+                        &mut entries,
+                    );
                     for file in entries {
                         rows.push((manifest.partition_spec_id, file));
                     }

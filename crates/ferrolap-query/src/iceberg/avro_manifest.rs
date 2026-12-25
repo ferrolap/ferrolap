@@ -42,12 +42,14 @@ impl IcebergManifestReader for AvroManifestReader {
         let reader = Reader::new(Cursor::new(bytes)).map_err(|error| {
             Error::invalid_argument(format!("invalid Iceberg Avro manifest: {error}"))
         })?;
+        // #284: decimal partition fields carry their scale in the Avro logical type.
+        let decimal_scales = partition_decimal_scales(reader.writer_schema());
         let mut files = Vec::new();
         for value in reader {
             let value = value.map_err(|error| {
                 Error::invalid_argument(format!("corrupt Iceberg Avro manifest row: {error}"))
             })?;
-            if let Some(file) = parse_manifest_entry(value)? {
+            if let Some(file) = parse_manifest_entry(value, &decimal_scales)? {
                 if file.file_format != IcebergFileFormat::Parquet {
                     return Err(Error::unsupported(
                         "only Parquet Iceberg data files are supported in M9",
@@ -86,7 +88,10 @@ fn parse_manifest_file_entry(value: Value) -> Result<ManifestFileEntry> {
     })
 }
 
-fn parse_manifest_entry(value: Value) -> Result<Option<DataFileEntry>> {
+fn parse_manifest_entry(
+    value: Value,
+    decimal_scales: &BTreeMap<String, u32>,
+) -> Result<Option<DataFileEntry>> {
     let fields = record_fields(value, "manifest_entry")?;
     let status = required_i32(&fields, "status").unwrap_or(0);
     // 0=EXISTING, 1=ADDED, 2=DELETED — drop DELETED rows.
@@ -106,7 +111,7 @@ fn parse_manifest_entry(value: Value) -> Result<Option<DataFileEntry>> {
         .find(|(name, _)| name == "data_file")
         .map(|(_, value)| value.clone())
         .ok_or_else(|| Error::invalid_argument("Iceberg manifest entry missing data_file"))?;
-    let mut file = parse_data_file(data_file)?;
+    let mut file = parse_data_file(data_file, decimal_scales)?;
     if let Some(seq) = entry_sequence {
         file.sequence_number = seq;
     } else {
@@ -116,7 +121,7 @@ fn parse_manifest_entry(value: Value) -> Result<Option<DataFileEntry>> {
     Ok(Some(file))
 }
 
-fn parse_data_file(value: Value) -> Result<DataFileEntry> {
+fn parse_data_file(value: Value, decimal_scales: &BTreeMap<String, u32>) -> Result<DataFileEntry> {
     let fields = record_fields(value, "data_file")?;
     let content = match required_i32(&fields, "content").unwrap_or(0) {
         0 => DataFileContent::Data,
@@ -142,7 +147,7 @@ fn parse_data_file(value: Value) -> Result<DataFileEntry> {
         file_size_in_bytes: required_i64(&fields, "file_size_in_bytes").unwrap_or(0),
         sequence_number: 0,
         equality_ids: parse_i32_array(optional_value(&fields, "equality_ids")),
-        partition: parse_partition(optional_value(&fields, "partition")),
+        partition: parse_partition(optional_value(&fields, "partition"), decimal_scales),
         lower_bounds: parse_bound_map(optional_value(&fields, "lower_bounds")),
         upper_bounds: parse_bound_map(optional_value(&fields, "upper_bounds")),
         value_counts: parse_i64_map(optional_value(&fields, "value_counts")),
@@ -174,7 +179,68 @@ fn parse_partitions(value: Option<Value>) -> Vec<PartitionFieldSummary> {
         .collect()
 }
 
-fn parse_partition(value: Option<Value>) -> BTreeMap<String, String> {
+/// Prefix marking a raw binary partition value (bytes / fixed without a decimal
+/// logical type) whose bytes are kept as hex until the table metadata tells
+/// whether the partition field is decimal (#284). The marker is a control
+/// character, so it never collides with a displayed partition value.
+pub(crate) const RAW_PARTITION_PREFIX: &str = "\u{1e}raw:";
+
+/// Scale of every `data_file.partition` field whose Avro type is a decimal
+/// logical type, keyed by partition field name.
+fn partition_decimal_scales(schema: &Schema) -> BTreeMap<String, u32> {
+    let mut out = BTreeMap::new();
+    let Some(entry) = record_schema_field(schema, "data_file") else {
+        return out;
+    };
+    let Some(partition) = record_schema_field(entry, "partition") else {
+        return out;
+    };
+    let Some(fields) = record_schema_fields(partition) else {
+        return out;
+    };
+    for field in fields {
+        if let Some(scale) = decimal_scale_of(&field.schema) {
+            out.insert(field.name.clone(), scale);
+        }
+    }
+    out
+}
+
+fn record_schema_fields(schema: &Schema) -> Option<&[apache_avro::schema::RecordField]> {
+    match schema {
+        Schema::Record(record) => Some(&record.fields),
+        Schema::Union(union) => union.variants().iter().find_map(record_schema_fields),
+        _ => None,
+    }
+}
+
+fn record_schema_field<'a>(schema: &'a Schema, name: &str) -> Option<&'a Schema> {
+    record_schema_fields(schema)?
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| &field.schema)
+}
+
+fn decimal_scale_of(schema: &Schema) -> Option<u32> {
+    match schema {
+        Schema::Decimal(decimal) => u32::try_from(decimal.scale).ok(),
+        Schema::Union(union) => union.variants().iter().find_map(decimal_scale_of),
+        _ => None,
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn parse_partition(
+    value: Option<Value>,
+    decimal_scales: &BTreeMap<String, u32>,
+) -> BTreeMap<String, String> {
     let Some(value) = value
         .map(unwrap_union)
         .filter(|v| !matches!(v, Value::Null))
@@ -186,7 +252,37 @@ fn parse_partition(value: Option<Value>) -> BTreeMap<String, String> {
     };
     let mut out = BTreeMap::new();
     for (name, field) in fields {
-        if let Some(text) = value_as_display_string(unwrap_union(field)) {
+        let field = unwrap_union(field);
+        // #284: decimal partition values are big-endian two's complement
+        // unscaled integers. apache-avro yields them as `Value::Decimal` when
+        // the field has the decimal logical type.
+        if let Value::Decimal(decimal) = &field {
+            let text = <Vec<u8>>::try_from(decimal).ok().and_then(|bytes| {
+                let scale = decimal_scales.get(&name).copied()?;
+                super::stats::format_decimal_partition_bytes(&bytes, scale)
+            });
+            match text {
+                Some(text) => {
+                    out.insert(name, text);
+                }
+                None => {
+                    // Undecodable: keep the raw bytes marked so pruning stays
+                    // conservative and the display falls back later.
+                    if let Ok(bytes) = <Vec<u8>>::try_from(decimal) {
+                        out.insert(
+                            name,
+                            format!("{RAW_PARTITION_PREFIX}{}", hex_encode(&bytes)),
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        if let Value::Bytes(bytes) | Value::Fixed(_, bytes) = &field {
+            out.insert(name, format!("{RAW_PARTITION_PREFIX}{}", hex_encode(bytes)));
+            continue;
+        }
+        if let Some(text) = value_as_display_string(field) {
             out.insert(name, text);
         }
     }

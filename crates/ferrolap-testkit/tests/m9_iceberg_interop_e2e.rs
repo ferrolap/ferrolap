@@ -739,3 +739,133 @@ async fn m9_interop_position_and_equality_deletes() {
     drop(conn);
     drop(server);
 }
+
+/// #284：decimal identity 分区表按分区列过滤时不得错误裁剪，且 `$partitions` / `$files`
+/// 的 decimal 分区值显示为十进制文本。
+#[tokio::test]
+async fn fix_284_decimal_identity_partition_filters_and_metadata_display() {
+    let scratch = ScratchDir::new("dec");
+    let cfg_path = scratch.config_path();
+    let server = start_server(&cfg_path);
+    let addr = server.listen(&listen_cfg(&cfg_path)).expect("listen");
+    let mut conn = connect(addr).await;
+
+    let wh = MaterializedWarehouse::new(true);
+    conn.query_drop(format!(
+        "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='{}')",
+        wh.path_str()
+    ))
+    .await
+    .expect("create ice");
+
+    let full = query_rows(
+        &mut conn,
+        "SELECT id, amount FROM ice.ns.dec_part ORDER BY id",
+    )
+    .await
+    .expect("dec_part full scan");
+    assert_eq!(
+        full,
+        vec![
+            vec!["1".to_owned(), "12.34".to_owned()],
+            vec!["2".to_owned(), "-12.34".to_owned()],
+            vec!["3".to_owned(), "50.00".to_owned()],
+            vec!["4".to_owned(), "0.00".to_owned()],
+        ]
+    );
+
+    // (谓词, 期望 id 列表)
+    let cases: &[(&str, &[&str])] = &[
+        ("amount = 12.34", &["1"]),
+        ("amount = -12.34", &["2"]),
+        ("amount = 50.00", &["3"]),
+        ("amount = 0.00", &["4"]),
+        ("amount = 12.340", &["1"]),
+        ("amount = 12", &[]),
+        ("amount = 99.99", &[]),
+        ("amount < 0", &["2"]),
+        ("amount <= 0", &["2", "4"]),
+        ("amount > 0", &["1", "3"]),
+        ("amount >= 12.34", &["1", "3"]),
+        ("amount < 12.34", &["2", "4"]),
+        ("amount > -12.34", &["1", "3", "4"]),
+        ("amount <> 0", &["1", "2", "3"]),
+        ("amount BETWEEN -12.34 AND 12.34", &["1", "2", "4"]),
+        ("amount BETWEEN 0 AND 50", &["1", "3", "4"]),
+        ("amount IN (-12.34, 50.00)", &["2", "3"]),
+        ("amount IN (0.00, 7.77)", &["4"]),
+        ("amount IN (7.77, 8.88)", &[]),
+    ];
+
+    for (pred, want) in cases {
+        let part_sql = format!("SELECT id FROM ice.ns.dec_part WHERE {pred} ORDER BY id");
+        let unpart_sql = format!("SELECT id FROM ice.ns.dec_unpart WHERE {pred} ORDER BY id");
+        let part = query_rows(&mut conn, &part_sql)
+            .await
+            .unwrap_or_else(|e| panic!("{part_sql} failed: {e:?}"));
+        let unpart = query_rows(&mut conn, &unpart_sql)
+            .await
+            .unwrap_or_else(|e| panic!("{unpart_sql} failed: {e:?}"));
+        let part_ids: Vec<String> = part.into_iter().map(|r| r[0].clone()).collect();
+        let unpart_ids: Vec<String> = unpart.into_iter().map(|r| r[0].clone()).collect();
+        let want_ids: Vec<String> = want.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(part_ids, want_ids, "partitioned: {part_sql}");
+        assert_eq!(unpart_ids, want_ids, "unpartitioned: {unpart_sql}");
+    }
+
+    let partitions = query_rows(
+        &mut conn,
+        "SELECT partition FROM ice.ns.dec_part$partitions ORDER BY partition",
+    )
+    .await
+    .expect("dec_part $partitions");
+    let mut parts: Vec<String> = partitions.into_iter().map(|r| r[0].clone()).collect();
+    parts.sort();
+    let mut want_parts = vec![
+        "{\"amount\":\"12.34\"}".to_owned(),
+        "{\"amount\":\"-12.34\"}".to_owned(),
+        "{\"amount\":\"50.00\"}".to_owned(),
+        "{\"amount\":\"0.00\"}".to_owned(),
+    ];
+    want_parts.sort();
+    assert_eq!(parts, want_parts, "$partitions decimal text");
+
+    let files = query_rows(
+        &mut conn,
+        "SELECT file_path, partition FROM ice.ns.dec_part$files",
+    )
+    .await
+    .expect("dec_part $files");
+    assert_eq!(files.len(), 4);
+    for row in &files {
+        let path = &row[0];
+        let part = &row[1];
+        let value = ["-12.34", "12.34", "50.00", "0.00"]
+            .into_iter()
+            .find(|v| path.contains(&format!("amount={v}/")))
+            .unwrap_or_else(|| panic!("unexpected path {path}"));
+        assert_eq!(
+            part,
+            &format!("{{\"amount\":\"{value}\"}}"),
+            "$files {path}"
+        );
+    }
+
+    // 其他类型的分区显示保持不变。
+    let ident = query_rows(
+        &mut conn,
+        "SELECT partition FROM ice.ns.part_identity$files ORDER BY file_path",
+    )
+    .await
+    .expect("part_identity $files");
+    for row in &ident {
+        assert!(
+            row[0].starts_with("{\"region\":\""),
+            "string partition display changed: {}",
+            row[0]
+        );
+    }
+
+    drop(conn);
+    drop(server);
+}
