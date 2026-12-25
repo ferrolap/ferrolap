@@ -21,7 +21,7 @@ When `http.enabled = true` (the default), `ferrolapd --config` listens on `http.
 
 For operational Stream Load guidance, see [用 Stream Load 导入数据](../../user-guide/stream-load.md) (Chinese only). For table DDL examples, see the [DDL Reference](../sql/ddl.en.md).
 
-Feature state uses only two labels: **Merged to main, not yet released**, or **Planned**.
+Feature state labels: **Merged to main, not yet released**, **Planned**; a deferred capability is marked **Deferred**.
 
 ## 1. Paths
 
@@ -42,7 +42,7 @@ Wrong methods return **405 Method Not Allowed** with an `Allow` header:
 | `/api/{db}/{table}/_stream_load` | `PUT` |
 | `/api/{db}/{table}/_compact` | `POST` |
 
-Two-phase-commit paths under `/api/transaction/*` are **not provided**.
+Two-phase-commit paths under `/api/transaction/*`: **Deferred**; these routes are not registered on `main`.
 
 ## 2. Authentication
 
@@ -172,7 +172,7 @@ PUT /api/{db}/{table}/_stream_load
 
 Only **PUT** is registered. `POST` / `GET` return 405 with `Allow: PUT`.
 
-One Stream Load is one Snapshot commit. The target table may be a **Duplicate columnar table**, or a **`PRIMARY KEY` / `UNIQUE KEY` row table**. Primary-key and unique-key row tables are written as insert-only: a duplicate key fails the whole load and does not overwrite. Other combinations, such as `orientation=hybrid` or a columnar primary-key / unique-key table, fail and are not silently appended as Duplicate tables.
+One Stream Load is one Snapshot commit. The target table may be a **Duplicate columnar table**, or a **`PRIMARY KEY` / `UNIQUE KEY` row table** (#222, Merged to main, not yet released). Primary-key and unique-key row tables are written as insert-only: a duplicate key fails the whole load and does not overwrite. Other combinations, such as `orientation=hybrid` or a columnar primary-key / unique-key table, fail and are not silently appended as Duplicate tables.
 
 ### 5.1 Authentication and Expect
 
@@ -206,8 +206,8 @@ Names are case-insensitive.
 | `format` | Omit or `csv`; `json`; other values fail (`format=parquet` → `Message`: `format=parquet is not supported`) |
 | `column_separator` | CSV column separator; default tab `\t` |
 | `row_delimiter` / `line_delimiter` | CSV row delimiter; default `\n`; both set to different values fails |
-| `columns` | Column-name mapping, shared by CSV and JSON. It may include assignments of the form `target_column = expression`; expressions are validated before a label is reserved |
-| `where` | Row filter predicate. Rows that do not match are not written and are counted in `NumberUnselectedRows`. Unsupported forms such as subqueries, aggregates, and window functions fail before a label is reserved |
+| `columns` | Column-name mapping, shared by CSV and JSON. It may include assignments of the form `target_column = expression`; expressions are validated before a label is reserved. `columns` expressions: Merged to main, not yet released (#254) |
+| `where` | Row filter predicate. Rows that do not match are not written and are counted in `NumberUnselectedRows`. Unsupported forms such as subqueries, aggregates, and window functions fail before a label is reserved. `where`: Merged to main, not yet released (#254) |
 | `skip_header` / `skip_lines` | CSV header rows to skip |
 | `enclose` / `escape` | CSV enclose and escape (single byte). A single-byte `column_separator` equal to `enclose` fails |
 | `strip_outer_array` | JSON array switch |
@@ -360,9 +360,9 @@ The handler returns JSON immediately and does not wait for the merge to finish. 
 curl -sS -u root: -X POST "http://127.0.0.1:8030/api/demo/orders/_compact"
 ```
 
-## 8. Paths not provided or planned
+## 8. Deferred or planned paths
 
-- `/api/transaction/*`: **not provided**.
+- `/api/transaction/*`: **Deferred**; not registered on `main`.
 - `GET /api/cluster/status`: **Planned**; not registered on `main`.
 
 ## Related references

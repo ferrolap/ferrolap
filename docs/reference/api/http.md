@@ -20,7 +20,7 @@ last_updated: 2026-12-26
 
 导入操作说明见[用 Stream Load 导入数据](../../user-guide/stream-load.md)。建表示例见 [DDL 参考](../sql/ddl.md)。
 
-功能状态只用两种标注：**main 上已合入，尚未发布**，或 **规划中**。
+功能状态标注：**main 上已合入，尚未发布**、**规划中**；暂缓的能力标为 **暂缓**。
 
 ## 1. 路径一览
 
@@ -41,7 +41,7 @@ last_updated: 2026-12-26
 | `/api/{db}/{table}/_stream_load` | `PUT` |
 | `/api/{db}/{table}/_compact` | `POST` |
 
-两阶段提交相关的 `/api/transaction/*` **不提供**。
+两阶段提交相关的 `/api/transaction/*`：**暂缓**，`main` 上尚未注册该路由。
 
 ## 2. 鉴权
 
@@ -171,7 +171,7 @@ PUT /api/{db}/{table}/_stream_load
 
 只注册 **PUT**。`POST` / `GET` 返回 405，`Allow: PUT`。
 
-一次 Stream Load 对应一次快照提交。目标表可以是**明细（Duplicate）列存表**，也可以是 **`PRIMARY KEY` / `UNIQUE KEY` 行存表**。主键 / 唯一键行存表按只插入写入：出现重复键时整次导入失败，不做覆盖写。`orientation=hybrid`、列存主键 / 唯一键表等其余组合返回失败，不会按明细表静默追加。
+一次 Stream Load 对应一次快照提交。目标表可以是**明细（Duplicate）列存表**，也可以是 **`PRIMARY KEY` / `UNIQUE KEY` 行存表**（#222，main 上已合入，尚未发布）。主键 / 唯一键行存表按只插入写入：出现重复键时整次导入失败，不做覆盖写。`orientation=hybrid`、列存主键 / 唯一键表等其余组合返回失败，不会按明细表静默追加。
 
 ### 5.1 认证与 Expect
 
@@ -205,8 +205,8 @@ PUT /api/{db}/{table}/_stream_load
 | `format` | 省略或 `csv`；`json`；其他值失败（`format=parquet` → `Message`：`format=parquet is not supported`） |
 | `column_separator` | CSV 列分隔符，默认制表符 `\t` |
 | `row_delimiter` / `line_delimiter` | CSV 行分隔符，默认 `\n`；两者都写且值不同则失败 |
-| `columns` | 列名映射，CSV 与 JSON 共用。可以包含 `目标列 = 表达式` 形式的赋值；表达式在预占 label 之前校验 |
-| `where` | 行过滤谓词。不满足条件的行不写入，计入 `NumberUnselectedRows`。子查询、聚合、窗口函数等不支持的写法在预占 label 之前失败 |
+| `columns` | 列名映射，CSV 与 JSON 共用。可以包含 `目标列 = 表达式` 形式的赋值；表达式在预占 label 之前校验。`columns` 表达式：main 上已合入，尚未发布（#254） |
+| `where` | 行过滤谓词。不满足条件的行不写入，计入 `NumberUnselectedRows`。子查询、聚合、窗口函数等不支持的写法在预占 label 之前失败。`where`：main 上已合入，尚未发布（#254） |
 | `skip_header` / `skip_lines` | 跳过 CSV 表头行数 |
 | `enclose` / `escape` | CSV 包围符与转义符（单字节）。单字节 `column_separator` 与 `enclose` 相同时失败 |
 | `strip_outer_array` | JSON 数组开关 |
@@ -359,9 +359,9 @@ POST /api/{db}/{table}/_compact
 curl -sS -u root: -X POST "http://127.0.0.1:8030/api/demo/orders/_compact"
 ```
 
-## 8. 未提供或规划中的路径
+## 8. 暂缓或规划中的路径
 
-- `/api/transaction/*`：**不提供**。
+- `/api/transaction/*`：**暂缓**，`main` 上尚未注册。
 - `GET /api/cluster/status`：**规划中**，`main` 上尚未注册。
 
 ## 相关参考
