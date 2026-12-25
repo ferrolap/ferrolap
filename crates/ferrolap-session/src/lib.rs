@@ -1832,6 +1832,7 @@ impl EmbeddedSession<'_> {
                 let names_list = rows.into_iter().map(|meta| meta.name).collect();
                 names("Catalog", names_list)
             }
+            ParsedStatement::ShowComputeNodes => show::show_compute_nodes(engine).await,
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
                     // USE database, or USE catalog.namespace for an external catalog.
@@ -2116,7 +2117,8 @@ impl EmbeddedSession<'_> {
             },
             ParsedStatement::Ddl(_)
             | ParsedStatement::ShowTableStatus(_)
-            | ParsedStatement::ShowExternalCatalogs => {
+            | ParsedStatement::ShowExternalCatalogs
+            | ParsedStatement::ShowComputeNodes => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
                 ));
