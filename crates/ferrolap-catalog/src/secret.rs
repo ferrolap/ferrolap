@@ -230,9 +230,9 @@ fn parse_kafka_properties(properties: &BTreeMap<String, String>) -> Result<Secre
     let raw_mech = require_non_empty(properties, "sasl_mechanism", "kafka")?;
     let sasl_mechanism = raw_mech.trim().to_ascii_uppercase();
     if !ALLOWED_MECHANISMS.contains(&sasl_mechanism.as_str()) {
-        return Err(Error::invalid_argument(format!(
-            "unsupported kafka sasl_mechanism; expected one of PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER, GSSAPI"
-        )));
+        return Err(Error::invalid_argument(
+            "unsupported kafka sasl_mechanism; expected one of PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER, GSSAPI",
+        ));
     }
     let sasl_username = require_non_empty(properties, "sasl_username", "kafka")?;
     let sasl_password = require_non_empty(properties, "sasl_password", "kafka")?;
@@ -241,9 +241,9 @@ fn parse_kafka_properties(properties: &BTreeMap<String, String>) -> Result<Secre
         Some(raw) => {
             let lower = raw.trim().to_ascii_lowercase();
             if !ALLOWED_PROTOCOLS.contains(&lower.as_str()) {
-                return Err(Error::invalid_argument(format!(
-                    "unsupported kafka security_protocol; expected plaintext, ssl, sasl_plaintext, or sasl_ssl"
-                )));
+                return Err(Error::invalid_argument(
+                    "unsupported kafka security_protocol; expected plaintext, ssl, sasl_plaintext, or sasl_ssl",
+                ));
             }
             Some(lower)
         }
