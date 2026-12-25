@@ -49,7 +49,9 @@ use crate::handle::RowHandle;
 use crate::objects::put_create;
 use crate::writer::InsertUniqueHooks;
 
-pub use cache::{ROW_PAGE_CACHE_ENTRIES, ROW_PK_INDEX_CACHE_ENTRIES, RowServingCache};
+pub use cache::{
+    ROW_PAGE_CACHE_ENTRIES, ROW_PK_INDEX_CACHE_ENTRIES, RowCacheMetrics, RowServingCache,
+};
 pub use commit::RowInsertUniqueCommitter;
 pub use compaction::{ROW_COMPACTION_MIN_PK_INDEXES, ROW_COMPACTION_MIN_SEGMENTS};
 pub use ferrolap_storage_api::SnapshotCacheMetrics;
