@@ -2908,6 +2908,8 @@ mod information_schema_tests;
 #[cfg(test)]
 mod issue268_row_dml_literal_tests;
 #[cfg(test)]
+mod issue286_unary_minus_tests;
+#[cfg(test)]
 mod issue_274_tests;
 #[cfg(test)]
 mod jdbc_metadata_coverage_tests;

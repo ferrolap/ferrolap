@@ -394,7 +394,7 @@ fn build_replace_batches(
         }
         let mut full = vec![None; table.columns.len()];
         for (supplied, &col_idx) in row.iter().zip(col_indices.iter()) {
-            let lit = sql_literal(supplied).ok_or_else(|| {
+            let lit = sql_literal(supplied)?.ok_or_else(|| {
                 Error::invalid_argument("REPLACE INTO VALUES supports literals only".to_string())
             })?;
             full[col_idx] = Some(lit);
@@ -741,7 +741,7 @@ fn assignment_map(assignments: &[Assignment]) -> Result<BTreeMap<String, Lit>> {
                 ));
             }
         };
-        let value = sql_literal(&assignment.value)
+        let value = sql_literal(&assignment.value)?
             .ok_or_else(|| Error::unsupported("UPDATE SET currently supports literals only"))?;
         if map.insert(name.clone(), value).is_some() {
             return Err(Error::invalid_argument(format!(
@@ -906,10 +906,10 @@ fn classify_pk_pred(expr: &SqlExpr, pk_names: &[&str]) -> Result<Option<PkPred>>
             op: sqlparser::ast::BinaryOperator::Eq,
             right,
         } => {
-            if let (Some(index), Some(value)) = (sql_column(left, pk_names), sql_literal(right)) {
+            if let (Some(index), Some(value)) = (sql_column(left, pk_names), sql_literal(right)?) {
                 return Ok(Some(PkPred::Eq { index, value }));
             }
-            if let (Some(value), Some(index)) = (sql_literal(left), sql_column(right, pk_names)) {
+            if let (Some(value), Some(index)) = (sql_literal(left)?, sql_column(right, pk_names)) {
                 return Ok(Some(PkPred::Eq { index, value }));
             }
             Ok(None)
@@ -924,7 +924,7 @@ fn classify_pk_pred(expr: &SqlExpr, pk_names: &[&str]) -> Result<Option<PkPred>>
             };
             let mut values = Vec::with_capacity(list.len());
             for item in list {
-                let Some(value) = sql_literal(item) else {
+                let Some(value) = sql_literal(item)? else {
                     return Ok(None);
                 };
                 values.push(value);
@@ -950,9 +950,15 @@ fn sql_column(expr: &SqlExpr, pk_names: &[&str]) -> Option<usize> {
     }
 }
 
-fn sql_literal(expr: &SqlExpr) -> Option<Lit> {
+/// Parse a DML literal. `Ok(None)` means the expression is not a literal.
+///
+/// A unary `-` is only applied to numeric literals (and to `NULL`, which stays
+/// `NULL`, as in INSERT). In front of any other literal it is an error
+/// (`InvalidArgument`, 1210), matching the INSERT planner instead of silently
+/// dropping the sign.
+fn sql_literal(expr: &SqlExpr) -> Result<Option<Lit>> {
     match expr {
-        SqlExpr::Value(ValueWithSpan { value, .. }) => match value {
+        SqlExpr::Value(ValueWithSpan { value, .. }) => Ok(match value {
             Value::Number(text, _) => parse_number_literal(text, false),
             Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
                 Some(Lit::Utf8(text.clone()))
@@ -961,7 +967,7 @@ fn sql_literal(expr: &SqlExpr) -> Option<Lit> {
             Value::Null => Some(Lit::Null),
             Value::Boolean(flag) => Some(Lit::Bool(*flag)),
             _ => None,
-        },
+        }),
         SqlExpr::UnaryOp {
             op: sqlparser::ast::UnaryOperator::Minus,
             expr,
@@ -969,11 +975,50 @@ fn sql_literal(expr: &SqlExpr) -> Option<Lit> {
             SqlExpr::Value(ValueWithSpan {
                 value: Value::Number(text, _),
                 ..
-            }) => parse_number_literal(text, true),
-            // Unchanged from before: `-` in front of a non-number literal is ignored.
-            _ => sql_literal(expr),
+            }) => Ok(parse_number_literal(text, true)),
+            SqlExpr::Value(ValueWithSpan {
+                value: Value::Null, ..
+            }) => Ok(Some(Lit::Null)),
+            // `- -1` parses as a unary minus whose operand is another unary
+            // minus; INSERT evaluates it to the positive value.
+            operand @ SqlExpr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::Minus,
+                ..
+            } => match sql_literal(operand)? {
+                Some(lit) => negate_lit(lit).map(Some),
+                None => Ok(None),
+            },
+            operand => match sql_literal(operand)? {
+                Some(_) => Err(Error::invalid_argument(
+                    "Unary operator '-' only supports signed numeric, interval and timestamp types"
+                        .to_string(),
+                )),
+                None => Ok(None),
+            },
         },
-        _ => None,
+        _ => Ok(None),
+    }
+}
+
+/// Apply a unary `-` to an already evaluated numeric literal (or `NULL`).
+fn negate_lit(lit: Lit) -> Result<Lit> {
+    match lit {
+        Lit::Int64(value) => value.checked_neg().map(Lit::Int64).ok_or_else(|| {
+            Error::invalid_argument(format!("unary minus overflow for literal {value}"))
+        }),
+        Lit::UInt64(value) => i64::try_from(value)
+            .ok()
+            .and_then(i64::checked_neg)
+            .map(Lit::Int64)
+            .ok_or_else(|| {
+                Error::invalid_argument(format!("unary minus overflow for literal {value}"))
+            }),
+        Lit::Float64(value) => Ok(Lit::Float64(-value)),
+        Lit::Null => Ok(Lit::Null),
+        _ => Err(Error::invalid_argument(
+            "Unary operator '-' only supports signed numeric, interval and timestamp types"
+                .to_string(),
+        )),
     }
 }
 
