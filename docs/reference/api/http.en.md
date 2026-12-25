@@ -48,7 +48,7 @@ Two-phase-commit paths under `/api/transaction/*`: **Deferred**; these routes ar
 
 `/api/health` and `/metrics` require **no** authentication.
 
-Stream Load, the error-log download, and manual Compaction use **HTTP Basic**. Accounts are the same `[[auth.users]]` list used by the MySQL protocol. The `Basic` scheme name in `Authorization` is case-insensitive.
+Stream Load, the error-log download, and manual Compaction use **HTTP Basic**. Accounts are the same `[[auth.users]]` list used by the MySQL protocol. The `Authorization` scheme accepts only `Basic ` and `basic ` (followed by one space); any other spelling, such as `BASIC`, is treated as an authentication failure and returns 401.
 
 Behavior:
 
@@ -367,14 +367,14 @@ curl -sS -u root: -X POST "http://127.0.0.1:8030/api/demo/orders/_compact"
 
 ## Related references
 
-- [用 Stream Load 导入数据](../../user-guide/stream-load.md) (Chinese only)
-- [与导入相关的 HTTP 入口](../../user-guide/http-interfaces.md) (Chinese only)
-- [导入数据](../../user-guide/data-loading.md) (Chinese only)
+- [Loading Data with Stream Load](../../user-guide/stream-load.en.md)
+- [HTTP Endpoints for Loading and Compaction](../../user-guide/http-interfaces.en.md)
+- [Loading Data](../../user-guide/data-loading.en.md)
 - [Quick Start](../../user-guide/quick-start.en.md)
-- [连接与客户端](../../user-guide/connect.md) (Chinese only)
+- [Connecting to Ferrolap](../../user-guide/connect.en.md)
 - [DDL Reference](../sql/ddl.en.md)
 - [DML Reference](../sql/dml.en.md)
 - [Data Types Reference](../sql/types.en.md)
-- [Tables and Table Models](../../user-guide/tables.en.md)
+- [Creating Tables and Table Models](../../user-guide/tables.en.md)
 - [Compatibility and Known Limitations](../compatibility.en.md)
-- [术语表](../../glossary.md) (Chinese only)
+- [术语表](../../glossary.md) (Chinese and English glossary)

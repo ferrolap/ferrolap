@@ -47,7 +47,7 @@ last_updated: 2026-12-26
 
 `/api/health` 与 `/metrics` **不要求**鉴权。
 
-Stream Load、错误明细下载与手动 Compaction 使用 **HTTP Basic**，账户与 MySQL 协议共用 `[[auth.users]]`。`Authorization` 的方案名 `Basic` 不区分大小写。
+Stream Load、错误明细下载与手动 Compaction 使用 **HTTP Basic**，账户与 MySQL 协议共用 `[[auth.users]]`。`Authorization` 的方案名只接受 `Basic ` 与 `basic `（后面带一个空格）；其他写法（例如 `BASIC`）按认证失败处理，返回 401。
 
 行为：
 
@@ -374,5 +374,6 @@ curl -sS -u root: -X POST "http://127.0.0.1:8030/api/demo/orders/_compact"
 - [DDL 参考](../sql/ddl.md)
 - [DML 参考](../sql/dml.md)
 - [类型参考](../sql/types.md)
+- [建表与表模型](../../user-guide/tables.md)
 - [兼容性与已知限制](../compatibility.md)
 - [术语表](../../glossary.md)
