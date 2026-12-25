@@ -65,7 +65,7 @@ QPS 用 `rate(ferrolap_queries_total[...])` 计算，**没有**单独的 QPS gau
 | 系列 | 类型 | 标签 | 含义 |
 | --- | --- | --- | --- |
 | `ferrolap_load_requests_total` | counter | `job_kind`=`stream_load` / `insert` / `files`，`status`=`success` / `fail` / `label_exists` / `resource_exhausted` | 导入请求终态 |
-| `ferrolap_load_rows_total` / `_filtered_rows_total` / `_null_converted_rows_total` / `_bytes_total` | counter | `job_kind` | 行数与字节累计（会输出）。Stream Load 成功时按本次 `NumberLoadedRows`、`NumberFilteredRows` 与 `LoadBytes` 累加 `job_kind="stream_load"` 的行数、过滤行数与字节数；SQL `INSERT` 后 `job_kind="insert"` 的行数 / 字节仍为 0 |
+| `ferrolap_load_rows_total` / `_filtered_rows_total` / `_null_converted_rows_total` / `_bytes_total` | counter | `job_kind` | 行数与字节累计（会输出）。Stream Load 成功时按本次 `NumberLoadedRows`、`NumberFilteredRows` 与 `LoadBytes` 累加 `job_kind="stream_load"` 的行数、过滤行数与字节数；SQL `INSERT` 后 `job_kind="insert"` 的行数 / 字节仍为 0。Stream Load 成功时写入 `ferrolap_load_null_converted_rows_total` 的值固定为 0 |
 | `ferrolap_load_in_flight` | gauge | `job_kind` | 进行中的导入 |
 | `ferrolap_load_duration_seconds` | histogram | `job_kind`，`phase`=`read` / `write` / `commit` | 导入分阶段耗时 |
 | `ferrolap_load_timeout_clamped_total` | counter | 无 | Stream Load 的 `timeout` 被截断的次数 |
