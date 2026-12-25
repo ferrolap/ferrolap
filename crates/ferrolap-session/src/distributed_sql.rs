@@ -434,6 +434,10 @@ fn classify_scan(
             let Some(col) = column_index_i64(&table, &col_name) else {
                 return Ok(None);
             };
+            // S1-E9：完整单列 Int64 主键等值交给单机 PointLookupExec，避免分布式全扫描。
+            if is_full_single_int64_primary_key_eq(&table, col) {
+                return Ok(None);
+            }
             Ok(Some(DistPlan::Scan {
                 table,
                 filter: Some((col, lit)),
@@ -441,6 +445,24 @@ fn classify_scan(
             }))
         }
     }
+}
+
+/// 单列 Int64 主键 / 唯一键行表上，`WHERE pk = ?` 是否构成完整主键等值（S1-E9）。
+fn is_full_single_int64_primary_key_eq(table: &TableMeta, col: usize) -> bool {
+    if table.orientation != ferrolap_catalog::Orientation::Row {
+        return false;
+    }
+    if !matches!(
+        table.keys_type,
+        ferrolap_catalog::KeysType::PrimaryKeys | ferrolap_catalog::KeysType::UniqueKeys
+    ) {
+        return false;
+    }
+    table.primary_key.len() == 1
+        && table
+            .columns
+            .get(col)
+            .is_some_and(|column| column.id == table.primary_key[0])
 }
 
 /// S1-E7：解析单表显式列投影。

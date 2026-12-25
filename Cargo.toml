@@ -69,6 +69,7 @@ ferrolap-testkit = { path = "crates/ferrolap-testkit" }
 # mysql_async 仅用于协议集成测试和 SLT 协议跑法。
 datafusion = { version = "=55.3.0", default-features = false, features = ["sql", "datetime_expressions", "unicode_expressions"] }
 arrow = { version = "=59.3.3" }
+arrow-flight = { version = "=59.3.3" }
 parquet = { version = "=59.3.3" }
 sqlparser = { version = "=0.62.0", default-features = false, features = ["std", "visitor"] }
 object_store = { version = "=0.13.2", default-features = false }
@@ -130,3 +131,9 @@ http-body-util = { version = "=0.1.5" }
 sha2 = { version = "=0.10.9" }
 hmac = { version = "=0.12.1" }
 roxmltree = { version = "=0.20.0" }
+
+# M9-8A: 外部目录 HTTPS/TLS 与 REST OAuth2（Wei 批准，ring 后端，零 aws-lc-rs / openssl）
+hyper-rustls = { version = "=0.27.11", default-features = false, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "=1.0.12" }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }

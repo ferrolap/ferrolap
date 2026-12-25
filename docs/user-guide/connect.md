@@ -1,3 +1,15 @@
+---
+title: 连接 Ferrolap
+lang: zh
+status: draft
+owner: 技术文档工程师
+module: protocol
+doc_version: "1"
+product_version: unreleased
+milestone: M8
+last_updated: 2026-12-25
+---
+
 # 连接 Ferrolap
 
 本机实测使用 TCP 回环地址 `127.0.0.1`，关闭 TLS。连接时使用服务端配置的端口、用户名和口令。Ferrolap 在握手中声明的默认认证插件为 `mysql_native_password`。
@@ -77,12 +89,12 @@ PyMySQL 1.2.4 使用 `ssl_disabled=True` 可连接，字符集初始化探测已
 
 > 本节描述 M7 实现，相关实现已随 #161 合入 `main`。这不等于 M7 签收。
 
-本地实现提供 `information_schema.schemata`、`information_schema.tables`、`information_schema.columns`，以及键与约束目录 `information_schema.statistics`、`information_schema.key_column_usage`、`information_schema.table_constraints`、`information_schema.referential_constraints` 共七张虚拟表，内容在查询时由 catalog 动态生成，DDL 之后的下一条语句即可看到变化。
+本地实现提供 `information_schema.schemata`、`information_schema.tables`、`information_schema.columns`、`information_schema.views`，以及键与约束目录 `information_schema.statistics`、`information_schema.key_column_usage`、`information_schema.table_constraints`、`information_schema.referential_constraints` 共八张虚拟表，内容在查询时由 catalog 动态生成，DDL 之后的下一条语句即可看到变化。`information_schema.views` 在 main 上已合入，尚未发布（#241）。
 
-- `SHOW DATABASES` 的结果包含 `information_schema`，可以 `USE information_schema`。当前库为 `information_schema` 时，`SHOW TABLES` 列出 `columns`、`key_column_usage`、`referential_constraints`、`schemata`、`statistics`、`table_constraints`、`tables`，未限定库名的查询也可以访问这些虚拟表。
+- `SHOW DATABASES` 的结果包含 `information_schema`，可以 `USE information_schema`。当前库为 `information_schema` 时，`SHOW TABLES` 列出 `columns`、`key_column_usage`、`referential_constraints`、`schemata`、`statistics`、`table_constraints`、`tables`、`views`，未限定库名的查询也可以访问这些虚拟表。
 - `information_schema.tables` 中，这些虚拟表自身的 `TABLE_TYPE` 为 `VIEW`。
-- 库名 `information_schema` 和上述七张虚拟视图名按 ASCII 大小写不敏感匹配，反引号引用相同。`USE Information_Schema`、`INFORMATION_SCHEMA.TABLES`、`information_schema.COLUMNS`、`INFORMATION_SCHEMA.STATISTICS` 都可以访问对应虚拟对象。结果和 `SHOW DATABASES` / `SHOW TABLES` 仍输出小写规范名。用户库名和用户表名仍区分大小写。
+- 库名 `information_schema` 和上述八张虚拟视图名按 ASCII 大小写不敏感匹配，反引号引用相同。`USE Information_Schema`、`INFORMATION_SCHEMA.TABLES`、`information_schema.COLUMNS`、`INFORMATION_SCHEMA.STATISTICS` 都可以访问对应虚拟对象。结果和 `SHOW DATABASES` / `SHOW TABLES` 仍输出小写规范名。用户库名和用户表名仍区分大小写。
 - `SHOW [FULL] COLUMNS`、`DESC` 和 `DESCRIBE` 可以描述这些虚拟表，写法可以是 `information_schema.<视图>`，当前库为 `information_schema` 时也可以只写视图名。输出的列名、类型和可空性与 `information_schema.columns` 中对应虚拟表的记录一致；虚拟表的列没有键和注释。
-- 其他 `information_schema` 视图（例如 `views`、`ROUTINES`、`PARAMETERS`）不可用，查询或描述时返回 1146 / 42S02。
+- 其他 `information_schema` 视图（例如 `ROUTINES`、`PARAMETERS`）不可用，查询或描述时返回 1146 / 42S02。
 
 本地实现已支持 `ALTER TABLE ADD [COLUMN]`、`ADD [COLUMN] IF NOT EXISTS`、`DROP [COLUMN]` 和 `DROP [COLUMN] IF EXISTS`，以及 `FIRST` / `AFTER`，只改元数据。`DEFAULT`、`NOT NULL` 新列、改名、改类型仍返回不支持（1235 / 42000）。分区和索引写法目前不会按不支持语句返回 1235，而是按其它规则失败：`ALTER TABLE t ADD PARTITION p1 VALUES LESS THAN (10)` 被当作 `ADD COLUMN`，返回 1210 / HY000，消息为 `column 'PARTITION' has unsupported or invalid type p1`；`ALTER TABLE t ADD INDEX idx (a)` 同样被当作 `ADD COLUMN`，返回 1210 / HY000，消息为 `column 'INDEX' has unsupported or invalid type idx(a)`；`ALTER TABLE t DROP PARTITION p1` 返回 1064 / 42000（语法错误）。

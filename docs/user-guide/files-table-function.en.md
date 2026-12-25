@@ -8,22 +8,24 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
 # Loading Data with FILES()
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code. This is a draft and does not mean that any milestone has been signed off.
+> This document describes behavior that is merged on `main` and not yet released. The software has not been released. Capabilities that are not implemented and are planned are marked as **planned**. This is a draft and does not mean that any milestone has been signed off.
 
 ## What you will learn
 
-How to write one local CSV or Parquet file into a table with a single `INSERT ... SELECT`, and how to `SELECT` from that file without writing to a table.
+How to write one local CSV, Parquet, JSON, or NDJSON file into a table with a single `INSERT ... SELECT`, and how to `SELECT` from that file without writing to a table.
 
 ## Current syntax
 
 ```sql
 INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='csv');
 INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='parquet');
+INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='json');
+INSERT INTO t SELECT * FROM FILES('path'='...', 'format'='ndjson');
 ```
 
 `format` is case-insensitive. Both `path` and `format` are required; their order does not matter. You can also select rows from the file first:
@@ -35,7 +37,7 @@ FROM FILES('path'='/var/lib/ferrolap/inbox/orders.csv', 'format'='csv');
 
 One `INSERT ... SELECT ... FROM FILES(...)` is one load and one commit. It uses the existing `INSERT ... SELECT` path. `INSERT ... VALUES` and `INSERT ... SELECT` that do not go through `FILES()` remain available; see [Loading Data](./data-loading.en.md).
 
-`INSERT ... WITH LABEL` is **not provided**.
+`INSERT ... WITH LABEL` is **planned**.
 
 ## Current parameters
 
@@ -44,17 +46,20 @@ One `INSERT ... SELECT ... FROM FILES(...)` is one load and one commit. It uses 
 | Parameter | Current behavior |
 | --- | --- |
 | `path` | One local file. The path is checked first, then normalized (resolving `..` and symbolic links), then compared against the allowlist. |
-| `format` | `csv` or `parquet`. Other values (including `json` and `ndjson`) fail. |
+| `format` | `csv`, `parquet`, `json`, or `ndjson`. Other values fail with `FILES() format '<format>' is not supported`. JSON / NDJSON are merged on `main` and not yet released (#233). |
+| `skip_header` | CSV only. Number of leading rows to skip, with the same rule as the Stream Load header of the same name: after trimming, it must be a non-negative integer. Merged on `main` and not yet released (#246). |
+| `enclose` | CSV only. Enclosing character, one byte. If it equals `column_separator`, the call fails with `FILES() enclose must differ from column_separator`. Merged on `main` and not yet released (#246). |
+| `escape` | CSV only. Escape character, one byte. Merged on `main` and not yet released (#246). |
 | `column_separator` | Only for `format='csv'`. When omitted, the separator is a tab `\t`. When set explicitly, a single literal byte, `\t`, or `\xNN` (two hex digits) each denote one byte. If the result is not exactly one byte, the call fails with the message `FILES() column_separator must be exactly one byte`. |
 
-For `format='csv'`, the first line is data and is not skipped as a header. When there is no header, column names are `column_1`, `column_2`, and so on.
+For `format='csv'` without `skip_header`, the first line is data and is not skipped as a header. When there is no header, column names are `column_1`, `column_2`, and so on. When any of `skip_header`, `enclose`, or `escape` is given, CSV is decoded with the Stream Load dialect, and every column is nullable text.
 
-The capabilities below are **not provided**. Putting them in the statement does not ignore them: an unknown parameter returns `FILES() argument '<name>' is not supported`.
+JSON / NDJSON column names are the union of object keys, in first-seen order, and every column is nullable text.
 
-- Globs: `*`, `?`, or `[` in the SQL path return `FILES() does not support glob patterns`. This slice does not expand a directory by glob.
+The capabilities below are **planned**. Putting them in the statement does not ignore them: an unknown parameter returns `FILES() argument '<name>' is not supported`.
+
+- Globs: `*`, `?`, or `[` in the SQL path return `FILES() does not support glob patterns`. A directory is not expanded by glob today.
 - URL and object-storage paths (for example `s3://` or `http://`) return `FILES() does not support URL schemes`.
-- `skip_header`, `enclose`, and `escape`.
-- JSON / NDJSON. `format='json'` and `format='ndjson'` return `FILES() format '<format>' is not supported`. Data-ingestion P-5 still lists JSON / NDJSON as an M6 acceptance item; this slice has not implemented them, so do not treat them as loadable yet.
 - `read_json_by_line` and `INSERT ... WITH LABEL`.
 
 ## Paths and allowlist
@@ -81,14 +86,14 @@ When the file does not exist, the message is `FILES() path not found`. When the 
 
 After normalization, that single file is opened. If the file name itself contains `*`, `?`, or `[`, only that file is read; other files in the parent directory are not listed. A symbolic link with a safe name that points to such a file likewise reads only that target file.
 
-**Reading object-storage paths, and external credentials / secrets, are not provided.**
+**Reading object-storage paths, and external credentials / secrets, are planned.**
 
 When writing the result of `FILES()` into a table, permissions are the same as for other `INSERT` statements.
 
 ## Current limitations
 
-- Writes target Duplicate (detail) columnar tables only. An `INSERT ... FILES()` against an unimplemented unique-key or primary-key table is rejected (protocol error **1235 / 42000**), with the message `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`. It does not append silently as a Duplicate table.
-- Keyed writes on primary-key / unique-key tables belong to a later phase.
+- Writes can target Duplicate columnar tables and primary-key / unique-key row tables. Writes to primary-key / unique-key row tables are merged on `main` and not yet released (#198, #200, #222).
+- Writes to a Duplicate table with `orientation=row`, a primary-key / unique-key table with `orientation=column`, or a table with `orientation=hybrid` are rejected (protocol error **1235 / 42000**). They do not append silently as a Duplicate table.
 - `INSERT ... FROM FILES()` has no separate strict session variable.
 - The statement occupies both one query slot and one load slot (`max_concurrent_queries` and `max_concurrent_loads`).
 - Parquet is loaded only through `FILES()`, not through Stream Load.
@@ -157,20 +162,11 @@ SELECT * FROM FILES(
 );
 ```
 
-Do not write the following. These statements currently fail:
+Do not write the following. This statement currently fails:
 
 ```sql
--- Globs, skip_header, and JSON are not provided
+-- Globs are planned; the statement below fails
 SELECT * FROM FILES('path'='/var/lib/ferrolap/inbox/*.csv', 'format'='csv');
-SELECT * FROM FILES(
-  'path'='/var/lib/ferrolap/inbox/orders.csv',
-  'format'='csv',
-  'skip_header'='1'
-);
-SELECT * FROM FILES(
-  'path'='/var/lib/ferrolap/inbox/orders.ndjson',
-  'format'='ndjson'
-);
 ```
 
 ## Related references

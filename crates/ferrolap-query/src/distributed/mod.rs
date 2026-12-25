@@ -11,9 +11,12 @@ pub mod codec;
 mod compute;
 mod dispatcher;
 mod exchange;
+mod flight_exchange;
 mod fragment;
+mod grpc_dispatcher;
 mod ops;
 mod plan;
+mod remote_sql;
 mod shuffle;
 
 pub use assigner::{
@@ -35,6 +38,11 @@ pub use fragment::{
     ExchangeEdge, FragmentId, FragmentKind, FragmentSpec, FragmentSpecDag, InstanceId,
     OutputPartitioning, split_scan_gather_dag, split_scan_hash_gather_dag,
 };
+pub use grpc_dispatcher::{
+    BytesMsg, FragmentControlClient, FragmentControlServerHandle, FragmentControlService,
+    FragmentExecState, FragmentStatusEntry, GrpcFragmentDispatcher, MAX_CONTROL_MESSAGE_BYTES,
+    MAX_CONTROL_RESULT_BYTES,
+};
 pub use ops::{
     group_sum_schema, hash_join_i64, merge_group_sums_i64, partial_group_sum_batches,
     partial_group_sum_i64, partition_batches,
@@ -43,6 +51,7 @@ pub use plan::{
     BoundScanPlan, RowVisibilityContext, ScanAssignment, ScanFileRef, TableSnapshotRef,
     bind_scan_plan, group_planned_files_by_bucket,
 };
+pub use remote_sql::{RemoteSqlResult, execute_distributed_sql_on_nodes, is_select_sql};
 pub use shuffle::{
     batch_row_fingerprints, concat_batches, filter_i64_eq, hash_partition_batch, project_batch,
 };
@@ -52,3 +61,6 @@ pub use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests_s1e;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests_s1e4_flight;

@@ -8,18 +8,18 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
 # Loading Data with Stream Load
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code. This is a draft and does not mean that any milestone has been signed off.
+> This document describes behavior that is merged on `main` and not yet released. The software has not been released. This is a draft and does not mean that any milestone has been signed off.
 
 `ferrolapd --config` listens on HTTP and exposes `PUT /api/{db}/{table}/_stream_load`. After Basic authentication succeeds, CSV and JSON loads run and return a JSON response body. When there are filtered rows and the error detail file is written successfully, the response includes a relative `ErrorURL`.
 
 ## What you will learn
 
-How to load CSV or JSON into a Duplicate columnar table with curl, and how authentication, labels, timeouts, and concurrency limits work.
+How to load CSV or JSON into a Duplicate columnar table, or a primary-key / unique-key row table, with curl, and how authentication, labels, timeouts, and concurrency limits work.
 
 ## Endpoint
 
@@ -47,9 +47,9 @@ The request may send `Content-Length` or `Transfer-Encoding: chunked`. The body 
 
 CSV and JSON are supported. Omitting `format` is the same as `format=csv`. Other `format` values fail with JSON `Status` `Fail` (measured `format=parquet` → `Message`: `format=parquet is not supported`).
 
-### Headers supported in this phase
+### Headers supported now
 
-The following headers are recognized. Names are case-insensitive. `jsonpaths` and `json_root` remain later capabilities; see the note after the table.
+The following headers are recognized. Names are case-insensitive. `jsonpaths` and `json_root` are planned; see the note after the table.
 
 | Header | Behavior |
 | --- | --- |
@@ -57,9 +57,10 @@ The following headers are recognized. Names are case-insensitive. `jsonpaths` an
 | `format` | Omit or `csv` for CSV; `json` for JSON. Other values return `Status` `Fail` (measured `format: parquet` → `Message`: `format=parquet is not supported`). |
 | `column_separator` | CSV column separator. Default is tab `\t`. |
 | `row_delimiter` | CSV row delimiter. Default is `\n`. `line_delimiter` is an implemented alias. Setting both to different values fails the request. |
-| `columns` | Phase 0 supports **column-name mapping** only; CSV and JSON share the same name resolution. Listed names are the subset of columns to load; unlisted columns become NULL even if the JSON object has matching keys. A missing name fails as column not found; a duplicate name fails (measured `Message`: `stream load column 'id' is listed more than once`). A value that contains `=` (an expression) fails (measured `Message`: `stream load columns expressions are not supported in this version`). The `where` header likewise fails (measured `Message`: `stream load where is not supported in this version`). Expressions and `where` are not provided. |
+| `columns` | Supports **column-name mapping**, and expression mapping of the form `target = expression`. CSV and JSON share the same name resolution. With column-name mapping only, listed names are the subset of columns to load; unlisted columns become NULL even if the JSON object has matching keys. A missing name fails as column not found; a duplicate name fails (measured `Message`: `stream load column 'id' is listed more than once`). Expression mapping and `where` are merged on `main` and not yet released (#254). Subqueries, aggregate functions, and window functions in an expression fail before a label is reserved. |
+| `where` | Filters rows by an expression. Rows that do not match are counted in `NumberUnselectedRows`, not as filtered rows. Merged on `main` and not yet released (#254). |
 | `skip_header` | Number of CSV header rows to skip. `skip_lines` is an implemented alias. Setting both to different values fails the request. |
-| `enclose` / `escape` | CSV enclose and escape characters; each must be a single byte. |
+| `enclose` / `escape` | CSV enclose and escape characters; each must be a single byte. If `enclose` equals the column separator (including the default `\t`), the request fails with `Message` `header 'enclose' must not be the same as 'column_separator'`, before a label is reserved. This check is merged on `main` and not yet released (#242). |
 | `strip_outer_array` | JSON array switch; default false. When true, the body is one array. When both this and `read_json_by_line=true` are set, header parsing fails before a label is reserved (measured `Message`: `strip_outer_array and read_json_by_line cannot both be true`). When `format` is omitted or `csv`, a true (or `1`) value is likewise rejected (measured `Message`: `header 'strip_outer_array' is not valid for format=csv`); a false value is still ignored as an unknown header and listed in `Warnings`. |
 | `read_json_by_line` | NDJSON switch; default false. When true, one object is read per `\n`-delimited line; a `\r` immediately before `\n` is not counted in that line’s byte length. The mutual-exclusion rules with `strip_outer_array` match the row above. |
 | `max_filter_ratio` | Filtered-row ratio cap; default **0**. Computed as `Filtered / (Filtered + Loaded)`. Exceeding the cap fails the whole load; the load can fail early when the ratio is exceeded mid-stream. The value must be a decimal in `0`–`1`; scientific notation is rejected. Digits beyond 6 decimal places are truncated toward zero to 1e-6. |
@@ -71,11 +72,11 @@ The following headers are recognized. Names are case-insensitive. `jsonpaths` an
 
 - Unsupported semantic headers (`merge_type`, `partial_columns`, `partitions`, `delete`, `sequence_col`, `hidden_columns`) **fail** and are not silently ignored (measured `merge_type: APPEND` → `Message`: `stream load header 'merge_type' is not supported`).
 - Other ordinary unknown headers are **ignored** and listed in response `Warnings` and `Message`.
-- `columns` expressions and `where` fail in this phase as described above.
+- `columns` expressions and `where` are available (#254). Subqueries, aggregate functions, and window functions in them fail with `Status` `Fail`.
 
 When `format=json` and a CSV-only header is present (`column_separator`, `row_delimiter` / `line_delimiter`, `enclose`, `escape`, `skip_header` / `skip_lines`), header parsing fails before a label is reserved (measured `column_separator` → `Message`: `header 'column_separator' is not valid for format=json`).
 
-`jsonpaths` and `json_root` are later capabilities; today they are ignored as unknown headers and listed in `Warnings`. `compress_type` is out of scope for this milestone. Alignment of `timezone` with the session time zone is not settled; this document does not describe that behavior.
+`jsonpaths` and `json_root` are **planned**; today they are ignored as unknown headers and listed in `Warnings`. `compress_type` is **planned**. The `Content-Encoding` header accepts only a missing value, an empty value, or `identity`; any other value (for example `gzip` or `zstd`) returns HTTP 200 with `Status` `Fail` and `Message` `Content-Encoding '<value>' is not supported`, before a label is reserved or a transaction starts. This check is merged on `main` and not yet released (#242). Alignment of `timezone` with the session time zone is not settled; this document does not describe that behavior.
 
 ### Response
 
@@ -92,7 +93,7 @@ Settled JSON fields:
 | `NumberTotalRows` | Total rows |
 | `NumberLoadedRows` | Rows written successfully |
 | `NumberFilteredRows` | Filtered rows |
-| `NumberUnselectedRows` | Present. This version does not use `where`, so the value is 0 |
+| `NumberUnselectedRows` | Rows excluded by `where`. The value is 0 when `where` is not used |
 | `LoadBytes` | Bytes read |
 | `LoadTimeMs` | Elapsed time in milliseconds |
 | `ErrorURL` | Present when filtered-row details were written successfully; relative path `/api/_load_error_log?file=<txn_id>`. Omitted when there are no filtered rows, when begin rejects because the label is already taken, when detail write fails, or when the transaction has already timed out at the end of row processing |
@@ -100,7 +101,7 @@ Settled JSON fields:
 | `Warnings` | String array; present for hints such as timeout clamping. Warnings do not change `Status` (it may still be `Success`). |
 | `TwoPhaseCommit` | Always `"false"` in this milestone. |
 
-Per-stage timing fields are not provided.
+The response JSON does not include per-stage timing fields; those fields are **planned**. Per-stage timings are written to `ferrolap_load_duration_seconds{job_kind,phase}` on `/metrics`, which is merged on `main` and not yet released (#242).
 
 The following example matches the current JSON shape. The request loaded 1,000,000 rows and set `max_filter_ratio: 0.001` and `timeout: 7200` explicitly. `max_filter_ratio` defaults to 0; without raising it, any filtered row fails the whole load. In the example one row was filtered (ratio 1e-6), which stays under 0.001, so `Status` is still `Success`. `timeout: 7200` exceeds the 30-minute cap, is clamped, and produces `Warnings`. The filtered-row detail file was written, so the response includes `ErrorURL`. `Message` does not add a separate pointer to that URL. By U3 (data-ingestion design §8.3, settled), the load fails early when the filter ratio is exceeded mid-stream; this example assumes the filtered row is the last row, so the ratio never exceeded the cap mid-stream or at the end, and the final `Status` is `Success`.
 
@@ -133,7 +134,7 @@ At begin, the label is reserved and the transaction is recorded as `PREPARE`. Co
 | Missing, or points at an `ABORTED` transaction | Reservation succeeds; load starts | Normal |
 | `PREPARE` | Begin rejects | `Status` `Label Already Exists`, `ExistingJobStatus` `"RUNNING"` |
 | `VISIBLE` | Begin rejects | `Status` `Label Already Exists`, `ExistingJobStatus` `"FINISHED"` |
-| `PREPARED` | Not a success path in this milestone; if it appears, begin rejects | `Status` `Label Already Exists`, `ExistingJobStatus` `"PREPARED"` (two-phase commit is not in this milestone; this state is not an official success path) |
+| `PREPARED` | Not a success path; if it appears, begin rejects | `Status` `Label Already Exists`, `ExistingJobStatus` `"PREPARED"` (two-phase commit is deferred; this state is not an official success path) |
 
 **Commit-time conflict** (issue [#111](https://github.com/ferrolap/ferrolap/issues/111), settled, required for this milestone):
 
@@ -152,8 +153,9 @@ An in-flight Stream Load and a `TRUNCATE` on the same table do not have a separa
 
 ## Table models and two-phase commit
 
-- Writes target Duplicate (detail) columnar tables only. Unimplemented unique-key and primary-key tables must fail explicitly and must not append silently as Duplicate tables. Measured Stream Load `Message`: `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`, with JSON `Status` `Fail`. Over the MySQL protocol the same message uses **1235 / 42000**.
-- **Two-phase commit is not provided in this milestone**; only the interface is reserved. A request with `two_phase_commit: true` returns HTTP 200 with JSON `Status` `Fail` and `Message` `two_phase_commit is not supported in this version`. `TwoPhaseCommit` in the response is always `"false"`, whether or not that header is present.
+- Writes can target Duplicate columnar tables and primary-key / unique-key row tables. Primary-key / unique-key row tables are written as InsertOnly: a conflict with an existing key, or a duplicate key inside the same load, fails the whole load and does not overwrite. This write path is merged on `main` and not yet released (#222).
+- `orientation=hybrid`, columnar primary-key / unique-key tables, and Duplicate row tables still fail, and are not written as Duplicate columnar tables. A Duplicate row table returns `Message` `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`; a columnar primary-key / unique-key table returns `Message` `column orientation with primary key / unique key table writes is not implemented`.
+- **Two-phase commit is deferred** (#110); only the interface is reserved. A request with `two_phase_commit: true` returns HTTP 200 with JSON `Status` `Fail` and `Message` `two_phase_commit is not supported in this version`. `TwoPhaseCommit` in the response is always `"false"`, whether or not that header is present.
 
 ## Formats, resources, and error rows
 
@@ -212,9 +214,9 @@ curl --location-trusted -X PUT \
 ## Current limits
 
 - If the client disconnects mid-request, or the body is idle longer than this request’s `timeout`, a reserved label is aborted and does not remain stuck.
-- Primary-key and unique-key tables still fail; they are not written as Duplicate tables.
+- Primary-key / unique-key row tables can be written; `orientation=hybrid` and columnar primary-key / unique-key tables still fail and are not written as Duplicate tables.
 - When there are filtered rows, a failure `Message` may still attach up to 10 samples; when detail write succeeds, `ErrorURL` is present as well.
-- `jsonpaths` and `json_root` are not provided.
+- `jsonpaths` and `json_root` are **planned**.
 
 SQL `INSERT` remains available; see [Loading Data](./data-loading.en.md).
 

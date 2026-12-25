@@ -6,13 +6,13 @@ owner: 技术文档工程师
 module: ingestion
 doc_version: "1"
 product_version: unreleased
-milestone: M6
-last_updated: 2026-12-07
+milestone: M8
+last_updated: 2026-12-25
 ---
 
 # 与导入相关的 HTTP 入口
 
-本文面向阶段 0，软件尚未发布。只列出用户在导入与 Compaction 场景中会用到的 HTTP 路径，以及 `ferrolapd --config` 启动之后的真实行为。不枚举内部实现细节。
+本文描述当前 `main` 上已合入、尚未发布的行为。软件尚未发布。只列出用户在导入与 Compaction 场景中会用到的 HTTP 路径，以及 `ferrolapd --config` 启动之后的真实行为。不枚举内部实现细节。
 
 `ferrolapd --config` 会监听 HTTP。`http.enabled` 默认为 true，`http.port` 默认为 8030，两项都已进入 `HttpConfig`，启动时生效。`http.enabled = false` 时不绑定 HTTP；MySQL 仍按 `mysql.enabled`（默认 true）在 `mysql.port`（默认 9030）监听，进程保持运行，并在 SIGTERM / SIGINT 之后关闭。
 
@@ -66,11 +66,13 @@ Prometheus 文本。刮取不为了填指标去加载 Snapshot。没有 `process
 
 QPS 用 `rate(ferrolap_queries_total[...])` 计算，没有单独的 QPS gauge。MySQL 协议在每条语句到达终态时计入一次，终态为成功、失败、超时或取消，耗时包含结果流执行完的时间。嵌入式调用不计入。`protocol="http"` 的查询计数保持 0。
 
-导入系列会输出。SQL `INSERT` 计入 `ferrolap_load_requests_total{job_kind="insert",status}`。HTTP Stream Load 计入 `job_kind="stream_load"`。`job_kind="files"` 以及行数、字节、阶段耗时目前仍保持 0。`ferrolap_load_timeout_clamped_total` 会在 Stream Load 的 `timeout` 被截断时增加。
+导入系列会输出。SQL `INSERT` 计入 `ferrolap_load_requests_total{job_kind="insert",status}`。HTTP Stream Load 计入 `job_kind="stream_load"`。成功的 Stream Load 会累加 `ferrolap_load_rows_total`、`ferrolap_load_filtered_rows_total` 与 `ferrolap_load_bytes_total`，已开启事务的尝试会记录 `ferrolap_load_duration_seconds{job_kind,phase}` 的 `read` / `write` / `commit` 阶段耗时。这些导入指标在 main 上已合入，尚未发布（#242）。SQL `INSERT` 与 `job_kind="files"` 的行数、字节和阶段耗时目前仍可为 0。`ferrolap_load_timeout_clamped_total` 会在 Stream Load 的 `timeout` 被截断时增加。
+
+行存缓存指标 `ferrolap_row_pk_index_cache_*` 与 `ferrolap_row_page_cache_*` 在 main 上已合入，尚未发布（#244）。Iceberg 指标 `ferrolap_iceberg_*` 在 main 上已合入，尚未发布（#234）。
 
 Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrolap_compaction_in_flight{kind}` 会输出。`kind` 为 `data` 或 `manifest_merge`。手动触发的数据 Compaction 使用 `kind="data"`。立即结果的 `status` 为 `started`、`already_running`、`success`（没有可合并文件）或 `fail`（启动失败）。已启动的任务使 `ferrolap_compaction_in_flight{kind="data"}` 加 1，结束时减 1，并再记一次 `success` 或 `fail`。
 
-没有单独的导入作业查询 HTTP 接口。导入历史类 `SHOW` / 系统表 **不在本里程碑提供**。
+没有单独的导入作业查询 HTTP 接口。导入历史类 `SHOW` / 系统表为**规划中**。
 
 ## Stream Load：`PUT /api/{db}/{table}/_stream_load`
 
@@ -103,13 +105,13 @@ Compaction 系列 `ferrolap_compaction_requests_total{kind,status}` 和 `ferrola
 - 已启动：`Status` 为 `Success`，`TxnId` 为新的维护事务编号，`Message` 为 `compaction started`。
 - 同一表已有任务：`Status` 为 `Success`，`TxnId` 为进行中的维护事务编号，`Message` 为 `compaction already running`。
 - 没有可合并文件：`Status` 为 `OK`，`TxnId` 为 `null`，`Message` 为 `no compaction needed`，不登记事务。
-- 启动接口返回错误（例如主键表）：`Status` 为 `Fail`，`TxnId` 为 `null`，`Message` 为错误原因。
+- 启动接口返回错误（例如 `orientation=hybrid` 的表）：`Status` 为 `Fail`，`TxnId` 为 `null`，`Message` 为错误原因。行存主键 / 唯一键表的手动 Compaction 在 main 上已合入，尚未发布（#204）。
 
 库或表不存在时同样返回 `Fail`，此时还没有调用启动接口。认证失败返回 401。说明见 [数据 Compaction](./compaction.md)。
 
-## 本里程碑不提供的 HTTP 路径
+## 暂缓的 HTTP 路径
 
-两阶段提交相关的 `/api/transaction/*` **不在本里程碑提供**。请求头 `two_phase_commit: true` 会返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `two_phase_commit is not supported in this version`；响应里 `TwoPhaseCommit` 恒为 `"false"`。不要把这些路径当作已发布接口。
+两阶段提交相关的 `/api/transaction/*` 为**暂缓**（#110）。请求头 `two_phase_commit: true` 会返回 HTTP 200，JSON `Status` 为 `Fail`，`Message` 为 `two_phase_commit is not supported in this version`；响应里 `TwoPhaseCommit` 恒为 `"false"`。不要把这些路径当作已发布接口。
 
 ## 相关参考
 

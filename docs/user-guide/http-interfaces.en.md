@@ -8,12 +8,12 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
 # HTTP Endpoints for Loading and Compaction
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code. This is a draft and does not mean that any milestone has been signed off.
+> This document describes behavior that is merged on `main` and not yet released. The software has not been released. This is a draft and does not mean that any milestone has been signed off.
 
 This page lists only the HTTP paths users need for loading and Compaction after `ferrolapd --config` starts, and the behavior those paths show today. It does not enumerate internal implementation details.
 
@@ -71,11 +71,13 @@ Series that are wired and change with connections and statements:
 
 Compute QPS with `rate(ferrolap_queries_total[...])`; there is no separate QPS gauge. Over the MySQL protocol, each statement is counted once when it reaches a terminal state—success, failure, timeout, or cancel—and duration includes finishing the result stream. Embedded calls are not counted. Query counters with `protocol="http"` stay at 0.
 
-Load series are emitted. SQL `INSERT` increments `ferrolap_load_requests_total{job_kind="insert",status}`. HTTP Stream Load increments `job_kind="stream_load"`. `job_kind="files"` and the row, byte, and stage-duration series remain 0 today. `ferrolap_load_timeout_clamped_total` increases when a Stream Load `timeout` is clamped.
+Load series are emitted. SQL `INSERT` increments `ferrolap_load_requests_total{job_kind="insert",status}`. HTTP Stream Load increments `job_kind="stream_load"`. A successful Stream Load adds to `ferrolap_load_rows_total`, `ferrolap_load_filtered_rows_total`, and `ferrolap_load_bytes_total`, and an attempt that began a transaction records the `read` / `write` / `commit` phases of `ferrolap_load_duration_seconds{job_kind,phase}`. These load metrics are merged on `main` and not yet released (#242). Row, byte, and stage-duration series for SQL `INSERT` and `job_kind="files"` can still be 0. `ferrolap_load_timeout_clamped_total` increases when a Stream Load `timeout` is clamped.
+
+Row-store cache metrics `ferrolap_row_pk_index_cache_*` and `ferrolap_row_page_cache_*` are merged on `main` and not yet released (#244). Iceberg metrics `ferrolap_iceberg_*` are merged on `main` and not yet released (#234).
 
 Compaction series `ferrolap_compaction_requests_total{kind,status}` and `ferrolap_compaction_in_flight{kind}` are emitted. `kind` is `data` or `manifest_merge`. Manually triggered data Compaction uses `kind="data"`. Immediate `status` values are `started`, `already_running`, `success` (nothing to merge), or `fail` (start failed). A started job increments `ferrolap_compaction_in_flight{kind="data"}`, decrements it when the job ends, and records another `success` or `fail`.
 
-There is no separate HTTP API for querying load jobs. Load-history `SHOW` statements and system tables are **not provided in this milestone**.
+There is no separate HTTP API for querying load jobs. Load-history `SHOW` statements and system tables are **planned**.
 
 `POST` / `PUT` on `/metrics` return **405** with `Allow: GET,HEAD`.
 
@@ -123,7 +125,7 @@ This path calls the same start entry as SQL `ADMIN COMPACT TABLE`. Authenticatio
 - Started: `Status` is `Success`, `TxnId` is the new maintenance transaction id, `Message` is `compaction started`.
 - Another job is already running on the same table: `Status` is `Success`, `TxnId` is the in-flight maintenance transaction id, `Message` is `compaction already running`.
 - Nothing to merge: `Status` is `OK`, `TxnId` is `null`, `Message` is `no compaction needed`, and no transaction is registered.
-- The start entry returns an error (for example a primary-key table): `Status` is `Fail`, `TxnId` is `null`, `Message` is the error reason.
+- The start entry returns an error (for example a table with `orientation=hybrid`): `Status` is `Fail`, `TxnId` is `null`, `Message` is the error reason. Manual compaction of row-store primary-key / unique-key tables is merged on `main` and not yet released (#204).
 
 A missing database or table also returns `Fail`, before the start entry is called. Authentication failure returns **401**. See [数据 Compaction](./compaction.md) (Chinese only).
 
@@ -133,9 +135,9 @@ curl -u "$FERROLAP_USER:$FERROLAP_PASSWORD" \
   "http://127.0.0.1:8030/api/demo/orders/_compact"
 ```
 
-## HTTP paths not provided in this milestone
+## Deferred HTTP paths
 
-Two-phase-commit paths under `/api/transaction/*` are **not provided in this milestone**. A Stream Load request with `two_phase_commit: true` returns HTTP **200** with JSON `Status` `Fail` and `Message` `two_phase_commit is not supported in this version`. `TwoPhaseCommit` in the response is always `"false"`. Do not treat those transaction paths as released interfaces.
+Two-phase-commit paths under `/api/transaction/*` are **deferred** (#110). A Stream Load request with `two_phase_commit: true` returns HTTP **200** with JSON `Status` `Fail` and `Message` `two_phase_commit is not supported in this version`. `TwoPhaseCommit` in the response is always `"false"`. Do not treat those transaction paths as released interfaces.
 
 ## Related references
 

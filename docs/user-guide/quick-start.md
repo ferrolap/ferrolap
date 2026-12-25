@@ -7,12 +7,12 @@ module: ops
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
 # 快速开始
 
-> 本文面向阶段 0，软件尚未发布。适用于里程碑 M8，只描述当前代码中确实存在的行为。
+> 本文描述当前 `main` 上已合入、尚未发布的行为。软件尚未发布。
 
 本文带你从源码构建 Ferrolap，启动单个 `ferrolapd` 进程，用 `mysql` 客户端连接，然后建一张明细表、导入少量数据并查询。
 
@@ -31,7 +31,7 @@ last_updated: 2026-12-15
 - `mysql` 命令行客户端和 `curl`。
 - 软件尚未发布，目前没有可下载的安装包或预编译二进制，因此本文从源码构建。
 
-> **安全提示：** 阶段 0 不提供 TLS。示例配置中的 `root` 账户没有密码，`ferrolapd` 默认只监听回环地址 `127.0.0.1`。不要把服务暴露到不可信网络。详见[单机部署](../ops/deployment.md)。
+> **安全提示：** 当前不提供 TLS。示例配置中的 `root` 账户没有密码，`ferrolapd` 默认只监听回环地址 `127.0.0.1`。不要把服务暴露到不可信网络。详见[单机部署](../ops/deployment.md)。
 
 ## 1. 构建
 
@@ -95,7 +95,7 @@ curl -i http://127.0.0.1:8030/api/health
 mysql -h127.0.0.1 -P9030 -uroot
 ```
 
-阶段 0 不提供 TLS。如果客户端默认尝试 TLS 而连接失败，请关闭 TLS 并强制使用 TCP：
+当前不提供 TLS。如果客户端默认尝试 TLS 而连接失败，请关闭 TLS 并强制使用 TCP：
 
 ```bash
 mysql --protocol=TCP -h127.0.0.1 -P9030 -uroot --ssl-mode=DISABLED
