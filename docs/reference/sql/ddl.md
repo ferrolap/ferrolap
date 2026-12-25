@@ -358,7 +358,7 @@ SHOW SECRETS;
 
 - Secret 使用 AES-GCM 信封加密存储于元数据中；主密钥通过环境变量 `FERROLAP_MASTER_KEY` 或配置文件 `[security] master_key_file` 提供。未配置主密钥时引擎仍可启动，但 `CREATE SECRET` 返回 1210 / HY000。
 - `SHOW SECRETS` 返回四列：`name`、`kind`、`created_at`、`key_id`，不返回任何明文凭据。
-- `type = 's3'` 的 Secret 可在 `FILES()` 中通过 `'secret' = '名称'` 读取 `s3://` 对象存储（见[用 FILES() 读取文件](../../user-guide/files-table-function.md)）。`type = 'kafka'` 的 Secret 已支持创建与校验，但 Routine Load 的 Kafka 凭据尚未接入 Secret。
+- `type = 's3'` 的 Secret 可在 `FILES()` 中通过 `'credential' = '名称'` 读取 `s3://` 对象存储（见[用 FILES() 读取文件](../../user-guide/files-table-function.md)）。`type = 'kafka'` 的 Secret 已支持创建与校验，但 Routine Load 的 Kafka 凭据尚未接入 Secret。
 
 ## 12. Routine Load
 

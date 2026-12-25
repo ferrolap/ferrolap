@@ -7,7 +7,7 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-25
+last_updated: 2026-12-26
 ---
 
 # 用 FILES() 从表函数导入
@@ -36,7 +36,7 @@ FROM FILES('path'='/var/lib/ferrolap/inbox/orders.csv', 'format'='csv');
 
 一条 `INSERT ... SELECT ... FROM FILES(...)` 是一次导入、一次提交，走现有的 `INSERT ... SELECT`。不经过 `FILES()` 的 `INSERT ... VALUES` 与 `INSERT ... SELECT` 仍然可用，见 [导入数据](./data-loading.md)。
 
-`INSERT ... WITH LABEL` 为**规划中**。
+`INSERT INTO ... WITH LABEL` 与 `SHOW LOAD` 状态为「main 上已合入，尚未发布」（#290，见 [DML 参考](../reference/sql/dml.md)第 8.4 节）。
 
 ## 当前参数
 
@@ -44,12 +44,14 @@ FROM FILES('path'='/var/lib/ferrolap/inbox/orders.csv', 'format'='csv');
 
 | 参数 | 当前行为 |
 | --- | --- |
-| `path` | 一个本地文件。先做路径检查，再规范化（解析 `..` 与符号链接），然后对照白名单。 |
+| `path` | 一个本地文件或单个 `s3://bucket/key` 对象路径（#289）。本地文件先做路径检查并规范化，再对照 `storage.files_allowed_dirs` 白名单。 |
 | `format` | `csv`、`parquet`、`json` 或 `ndjson`。其它值会失败，消息为 `FILES() format '<format>' is not supported`。JSON / NDJSON 在 main 上已合入，尚未发布（#233）。 |
 | `skip_header` | 仅 CSV。跳过文件开头的行数，规则与 Stream Load 同名请求头一致：去掉首尾空白后必须是非负整数。在 main 上已合入，尚未发布（#246）。 |
 | `enclose` | 仅 CSV。包围符，单字节。与 `column_separator` 相同时失败，消息为 `FILES() enclose must differ from column_separator`。在 main 上已合入，尚未发布（#246）。 |
 | `escape` | 仅 CSV。转义符，单字节。在 main 上已合入，尚未发布（#246）。 |
 | `column_separator` | 仅 `format='csv'`。省略时分隔符是制表符 `\t`。显式传入时，一个字面字节、`\t`，或 `\xNN`（两个十六进制数字）各表示一个字节。结果不是恰好一个字节时失败，消息为 `FILES() column_separator must be exactly one byte`。 |
+| `credential` | 仅 `s3://` 路径。引用经 `CREATE SECRET` 创建的 S3 Secret 名称（状态：「main 上已合入，尚未发布」，#289）。详见 [DDL 参考](../reference/sql/ddl.md)第 11 节。 |
+| `endpoint`、`region`、`allow_http` | 仅 `s3://` 路径。可选覆盖 S3 端点、区域及是否允许明文 HTTP（#289）。 |
 
 `format='csv'` 且未传 `skip_header` 时，第一行是数据，不会被当成表头跳过。未写表头时，列名为 `column_1`、`column_2`，依此类推。传入 `skip_header`、`enclose` 或 `escape` 中任意一个时，CSV 按 Stream Load 方言解码，各列均为可空文本。
 
@@ -58,8 +60,8 @@ JSON / NDJSON 的列名是对象键的并集，按首次出现的顺序排列，
 下列能力为**规划中**。写进语句里不会被忽略：未知参数返回 `FILES() argument '<name>' is not supported`。
 
 - 通配：SQL 路径里的 `*`、`?`、`[` 返回 `FILES() does not support glob patterns`。当前不按通配展开目录。
-- URL 与对象存储路径（例如 `s3://`、`http://`）返回 `FILES() does not support URL schemes`。
-- `read_json_by_line` 与 `INSERT ... WITH LABEL`。
+- 非 `s3://` 的其它 URL 协议（例如 `http://`）返回 `FILES() does not support URL schemes`（`s3://` 状态为「main 上已合入，尚未发布」，#289）。
+- `read_json_by_line`（`INSERT INTO ... WITH LABEL` 状态为「main 上已合入，尚未发布」，#290）。
 
 ## 路径与白名单
 

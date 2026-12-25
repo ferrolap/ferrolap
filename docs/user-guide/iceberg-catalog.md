@@ -91,7 +91,7 @@ DESC ice.ns.t;
 - `SHOW DATABASES FROM 目录名` 和 `SHOW SCHEMAS FROM 目录名` 列出外部 Catalog 的单级命名空间。
 - `SHOW TABLES FROM 目录名.命名空间` 列出该命名空间中的表。
 - 外部表用三段名 `目录名.命名空间.表名` 查询。`USE 目录名.命名空间` 选中外部命名空间后，可以只写表名。
-- `DESC` / `DESCRIBE` 和 `SHOW [FULL] COLUMNS` 支持外部表。
+- `DESC` / `DESCRIBE` 和 `SHOW [FULL] COLUMNS` 支持外部表以及外部表的元数据表（如 `DESC ice.ns.t$partitions`，#279）。REST 目录连接时会自动请求 `GET /v1/config` 发现服务端前缀，Iceberg 的 `decimal(p, s)` 与 `fixed[L]` 类型已支持映射与查询（#279）。
 
 ### 2.1 时间旅行
 
@@ -103,15 +103,18 @@ SELECT * FROM ice.ns.t TIMESTAMP AS OF '2026-01-01 00:00:00';
 
 ### 2.2 元数据表
 
-在外部表名后加后缀，可以只读查询该表的元数据：`$snapshots`、`$refs`、`$history`、`$manifests`、`$files`。后缀大小写不敏感。
+在外部表名后加后缀，可以只读查询该表的元数据：`$snapshots`、`$refs`、`$history`、`$manifests`、`$files`、`$partitions`（#279）。后缀大小写不敏感。
 
 ```sql
 SELECT * FROM ice.ns.t$snapshots;
 SELECT * FROM ice.ns.t$files;
+SELECT * FROM ice.ns.t$partitions;
+DESC ice.ns.t$partitions;
 ```
 
-- `$partitions` 等其它后缀不被识别为元数据表，按普通表名处理。
-- 对元数据表使用 `DESC` 或 `SHOW COLUMNS` 时，后缀按普通表名处理，通常因找不到对应的表而失败。
+- 元数据表支持 `DESC` / `DESCRIBE` 与 `SHOW [FULL] COLUMNS`（#279）。
+- `$partitions` 和 `$files` 的 `partition` 列中，`decimal` identity 分区值以十进制形式显示（#293，修复 #284）。
+- 其它未知后缀不被识别为元数据表，按普通表名处理。
 - 对元数据表使用 `VERSION AS OF` 或 `FOR SYSTEM_TIME AS OF` 返回 1235 / 42000，消息形如 `table version clause on metadata table 'ice.ns.t$snapshots' ($snapshots) is unsupported`。
 
 各元数据表的列见 [DDL 参考](../reference/sql/ddl.md)第 9.5 节。

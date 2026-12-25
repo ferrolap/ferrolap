@@ -359,7 +359,7 @@ SHOW SECRETS;
 
 - Secrets are stored in metadata using AES-GCM envelope encryption. The master key is supplied via the `FERROLAP_MASTER_KEY` environment variable or `[security] master_key_file` in the config file. If no master key is configured, the engine still starts, but `CREATE SECRET` returns 1210 / HY000.
 - `SHOW SECRETS` returns four columns (`name`, `kind`, `created_at`, `key_id`) and never exposes plaintext credentials.
-- S3 secrets (`type = 's3'`) can be referenced in `FILES()` via `'secret' = 'secret_name'` to read `s3://` objects (see [Reading Files with FILES()](../../user-guide/files-table-function.en.md)). Kafka secrets (`type = 'kafka'`) can be created and validated, but Routine Load Kafka credentials are not yet wired to Secret.
+- S3 secrets (`type = 's3'`) can be referenced in `FILES()` via `'credential' = 'secret_name'` to read `s3://` objects (see [Reading Files with FILES()](../../user-guide/files-table-function.en.md)). Kafka secrets (`type = 'kafka'`) can be created and validated, but Routine Load Kafka credentials are not yet wired to Secret.
 
 ## 12. Routine Load
 
