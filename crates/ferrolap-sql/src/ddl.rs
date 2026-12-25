@@ -1658,9 +1658,18 @@ mod tests {
 
     #[test]
     fn rejects_illegal_external_catalog_properties_at_parse() {
-        invalid_sql(
+        // M9-8A §2.3：iceberg_rest uri 接受 https://；其他 scheme 仍为 InvalidArgument。
+        let https_ok = parse_statements(
             "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='https://127.0.0.1/v1', 'warehouse'='/tmp/wh')",
-            &["http://"],
+        )
+        .unwrap();
+        assert!(matches!(
+            https_ok.as_slice(),
+            [ParsedStatement::Ddl(Ddl::CreateExternalCatalog { .. })]
+        ));
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='ftp://127.0.0.1/v1', 'warehouse'='/tmp/wh')",
+            &["http:// or https://"],
         );
         invalid_sql(
             "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://user:pass@127.0.0.1/v1', 'warehouse'='/tmp/wh')",
