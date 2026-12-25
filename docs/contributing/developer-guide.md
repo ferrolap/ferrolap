@@ -51,7 +51,7 @@ last_updated: 2026-12-26
 
 - **Rust**：`rust-toolchain.toml` 固定 `channel = "1.100.0"`，并包含 `rustfmt` 与 `clippy` 组件；安装了 `rustup` 时会自动使用该版本。`Cargo.toml` 的 `rust-version` 为 `1.94`，即声明的最低支持版本。
 - **C 编译器**：需要。依赖图中的 `ring`、`zstd-sys`、`libz-sys` 通过 `cc` 编译本地代码，链接也经 C 编译器驱动完成。
-- **g++ 与 make**：项目约定与文档约定写明，全特性构建需要 g++ 和 make，因为 Kafka 特性会编译 librdkafka。当前 `main` 上 `ferrolap-load` 的 `kafka` 特性为空，`Cargo.lock` 中没有 `rdkafka`；Routine Load（S1-L7）把 `rdkafka` 接入该特性后，`--all-features` 的编译步骤才需要 g++ 和 make。只解析依赖、不编译的检查（`scripts/check-deps.sh`、`cargo deny`）不需要它们。
+- **说明**：当前 `main` 上 `ferrolap-load` 的 `kafka` 特性为空，`Cargo.lock` 中没有 `rdkafka`，默认构建和 `--all-features` 构建都只需要 C 编译器（`cc` / `gcc`）及其驱动的链接器。接入 Kafka 导入（Routine Load）后，本节另行更新。
 - **Python 3**：`scripts/check-deps.sh` 与 `scripts/check-license.sh` 内嵌 Python 脚本。
 - **cargo-deny**：`cargo deny check` 需要安装 cargo-deny。
 

@@ -52,7 +52,7 @@ For crate responsibilities and dependency direction, see [Architecture overview 
 
 - **Rust**: `rust-toolchain.toml` pins `channel = "1.100.0"` and includes the `rustfmt` and `clippy` components; with `rustup` installed, that version is used automatically. `rust-version` in `Cargo.toml` is `1.94`, the declared minimum supported version.
 - **C compiler**: required. `ring`, `zstd-sys`, and `libz-sys` in the dependency graph compile native code through `cc`, and linking is driven by the C compiler.
-- **g++ and make**: the project and documentation conventions state that all-features builds need g++ and make, because the Kafka feature compiles librdkafka. On current `main`, the `kafka` feature of `ferrolap-load` is empty and `Cargo.lock` contains no `rdkafka`. Only after Routine Load (S1-L7) attaches `rdkafka` to that feature will `--all-features` compile steps need g++ and make. Checks that only resolve dependencies without compiling (`scripts/check-deps.sh`, `cargo deny`) do not need them.
+- **Note**: on current `main`, the `kafka` feature of `ferrolap-load` is empty and `Cargo.lock` contains no `rdkafka`. Both the default build and the `--all-features` build need only a C compiler (`cc` / `gcc`) and the linker it drives. This section will be updated once Kafka ingestion (Routine Load) is wired in.
 - **Python 3**: `scripts/check-deps.sh` and `scripts/check-license.sh` embed Python scripts.
 - **cargo-deny**: `cargo deny check` requires cargo-deny to be installed.
 
