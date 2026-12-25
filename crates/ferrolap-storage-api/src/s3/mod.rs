@@ -18,6 +18,7 @@ mod client;
 mod multipart;
 mod sigv4;
 mod time;
+pub mod tls;
 mod xml;
 
 #[cfg(test)]
@@ -63,8 +64,8 @@ pub struct S3Settings {
     pub allow_http: bool,
 }
 
-/// 校验 endpoint：只接受 `http://host[:port]`；`https` 返回 Unsupported；
-/// 非回环地址须 `allow_http`。
+/// 校验 endpoint：接受 `http://host[:port]` 与 `https://host[:port]`；
+/// 明文 `http://` 的非回环地址须 `allow_http = true`；`https://` 不受 `allow_http` 限制。
 fn validate_endpoint(settings: &S3Settings) -> Result<Uri> {
     // 按原始输入拒绝 fragment（解析后会被丢弃）。
     if settings.endpoint.contains('#') {
@@ -76,19 +77,15 @@ fn validate_endpoint(settings: &S3Settings) -> Result<Uri> {
         .endpoint
         .parse()
         .map_err(|e| Error::invalid_argument(format!("storage.s3.endpoint is not a URL: {e}")))?;
-    match uri.scheme_str() {
-        Some("http") => {}
-        Some("https") => {
-            return Err(Error::unsupported(
-                "storage.s3.endpoint: https is not supported in the current phase (http only)",
-            ));
-        }
+    let is_http = match uri.scheme_str() {
+        Some("http") => true,
+        Some("https") => false,
         _ => {
             return Err(Error::invalid_argument(
-                "storage.s3.endpoint must start with http://",
+                "storage.s3.endpoint must start with http:// or https://",
             ));
         }
-    }
+    };
     if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
         return Err(Error::invalid_argument(
             "storage.s3.endpoint must not contain user information",
@@ -102,13 +99,15 @@ fn validate_endpoint(settings: &S3Settings) -> Result<Uri> {
             "storage.s3.endpoint must not contain a path or query (path-style addressing adds the bucket)",
         ));
     }
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = bare.eq_ignore_ascii_case("localhost")
-        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if !loopback && !settings.allow_http {
-        return Err(Error::invalid_argument(format!(
-            "storage.s3.endpoint host {host} is not a loopback address; plain http requires storage.s3.allow_http = true"
-        )));
+    if is_http {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let loopback = bare.eq_ignore_ascii_case("localhost")
+            || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !loopback && !settings.allow_http {
+            return Err(Error::invalid_argument(format!(
+                "storage.s3.endpoint host {host} is not a loopback address; plain http requires storage.s3.allow_http = true"
+            )));
+        }
     }
     Ok(uri)
 }
@@ -219,13 +218,33 @@ impl S3Store {
 
     /// 校验参数并构造；不发请求。
     pub fn new(settings: &S3Settings, credentials: Credentials) -> Result<Self> {
-        Self::with_policy(settings, credentials, RetryPolicy::default())
+        Self::with_policy_and_ca(settings, credentials, RetryPolicy::default(), None)
     }
 
+    /// 校验参数并构造，额外信任指定 PEM 格式 CA 根证书（供进程内自签 HTTPS 测试使用，
+    /// 始终执行完整 TLS 证书与主机名校验）。
+    pub fn with_extra_ca_pem(
+        settings: &S3Settings,
+        credentials: Credentials,
+        ca_pem: &[u8],
+    ) -> Result<Self> {
+        Self::with_policy_and_ca(settings, credentials, RetryPolicy::default(), Some(ca_pem))
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_policy(
         settings: &S3Settings,
         credentials: Credentials,
         policy: RetryPolicy,
+    ) -> Result<Self> {
+        Self::with_policy_and_ca(settings, credentials, policy, None)
+    }
+
+    pub(crate) fn with_policy_and_ca(
+        settings: &S3Settings,
+        credentials: Credentials,
+        policy: RetryPolicy,
+        extra_ca_pem: Option<&[u8]>,
     ) -> Result<Self> {
         let endpoint = validate_endpoint(settings)?;
         validate_names(settings)?;
@@ -238,7 +257,8 @@ impl S3Store {
                     settings.region.clone(),
                     credentials,
                     policy,
-                ),
+                    extra_ca_pem,
+                )?,
                 prefix,
             }),
         })

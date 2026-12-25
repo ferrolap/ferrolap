@@ -2291,8 +2291,9 @@ fn endpoint_validation() {
         allow_http,
     };
     let creds = || Credentials::new(ACCESS, SECRET);
-    let err = S3Store::new(&settings("https://127.0.0.1:9000", true), creds()).unwrap_err();
-    assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+    // M9-8A: https:// 始终放行（含非回环地址与 allow_http = false）；明文 http 非回环仍需 allow_http = true。
+    S3Store::new(&settings("https://127.0.0.1:9000", false), creds()).unwrap();
+    S3Store::new(&settings("https://10.0.0.5:9000", false), creds()).unwrap();
     let err = S3Store::new(&settings("http://10.0.0.5:9000", false), creds()).unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");
     S3Store::new(&settings("http://10.0.0.5:9000", true), creds()).unwrap();
@@ -3291,4 +3292,129 @@ async fn s3_minio_factory_multipart() {
     .await;
 
     assert_closed_then_cleanup(&binding, &env, &env.endpoint, &prefix, None).await;
+}
+
+#[tokio::test]
+async fn https_s3_store_put_get_and_strict_ca_check() {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    const CA_PEM: &[u8] = include_bytes!("testdata/ca.pem");
+    const CERT_PEM: &[u8] = include_bytes!("testdata/server.pem");
+    const KEY_PEM: &[u8] = include_bytes!("testdata/server-key.pem");
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(CERT_PEM)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(KEY_PEM).unwrap();
+    #[allow(deprecated)] // M9-8A mandates ring backend without aws-lc-rs.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let objects: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Bytes>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let objects_srv = Arc::clone(&objects);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let objects = Arc::clone(&objects_srv);
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let objects = Arc::clone(&objects);
+                        async move {
+                            let method = req.method().clone();
+                            let path = req.uri().path().to_owned();
+                            if method == hyper::Method::PUT {
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                objects.lock().unwrap().insert(path, body);
+                                return Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(hyper::StatusCode::OK)
+                                        .header("etag", "\"ok\"")
+                                        .body(http_body_util::Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
+                            if method == hyper::Method::GET {
+                                if let Some(data) = objects.lock().unwrap().get(&path).cloned() {
+                                    return Ok::<_, std::convert::Infallible>(
+                                        hyper::Response::builder()
+                                            .status(hyper::StatusCode::OK)
+                                            .header("etag", "\"ok\"")
+                                            .header("content-length", data.len().to_string())
+                                            .body(http_body_util::Full::new(data))
+                                            .unwrap(),
+                                    );
+                                }
+                                return Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(hyper::StatusCode::NOT_FOUND)
+                                        .body(http_body_util::Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
+                                    .body(http_body_util::Full::new(Bytes::new()))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls_stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let cfg = S3Settings {
+        endpoint: format!("https://127.0.0.1:{}", addr.port()),
+        bucket: BUCKET.to_owned(),
+        prefix: String::new(),
+        region: "us-east-1".to_owned(),
+        allow_http: false,
+    };
+    let trusted =
+        S3Store::with_extra_ca_pem(&cfg, Credentials::new(ACCESS, SECRET), CA_PEM).unwrap();
+    let key_path = Path::from("hello.txt");
+    trusted
+        .put(&key_path, PutPayload::from_static(b"https-s3-ok"))
+        .await
+        .unwrap();
+    let got = trusted.get(&key_path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(got.as_ref(), b"https-s3-ok");
+
+    let untrusted = S3Store::with_policy_and_ca(
+        &cfg,
+        Credentials::new(ACCESS, SECRET),
+        RetryPolicy {
+            max_retries: 0,
+            max_elapsed: std::time::Duration::from_secs(5),
+            initial_backoff: std::time::Duration::from_millis(1),
+            max_backoff: std::time::Duration::from_millis(1),
+            request_timeout: std::time::Duration::from_secs(5),
+            connect_timeout: std::time::Duration::from_secs(5),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(untrusted.get(&key_path).await.is_err());
 }

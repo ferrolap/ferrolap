@@ -848,19 +848,16 @@ async fn m9_4b_rest_credential_only_is_rejected_without_anonymous_request() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
 
-    // 建目录：只提供 credential → Unsupported。
-    let (kind, msg) = err_of(
-        &session,
-        &format!(
+    // M9-8A：只提供 credential 的 REST 目录允许创建（通过 OAuth2 client_credentials 换取令牌）。
+    session
+        .execute_sql(&format!(
             "CREATE EXTERNAL CATALOG credonly PROPERTIES ('type'='iceberg_rest', 'uri'='http://{addr}/v1', 'warehouse'='{}', 'credential'='id:secret')",
             tmp.display()
-        ),
-    )
-    .await;
-    assert_eq!(kind, ErrorKind::Unsupported, "{msg}");
-    assert!(msg.contains("credential"), "{msg}");
+        ))
+        .await
+        .unwrap();
     assert!(
-        !first_col(&session, "SHOW EXTERNAL CATALOGS")
+        first_col(&session, "SHOW EXTERNAL CATALOGS")
             .await
             .contains(&"credonly".to_owned())
     );
@@ -888,16 +885,21 @@ async fn m9_4b_rest_credential_only_is_rejected_without_anonymous_request() {
         .await
         .unwrap();
 
+    // M9-8A：只含 credential 的目录会向 /v1/oauth/tokens 换取令牌；mock 未实现 OAuth2 返回非 2xx，
+    // 访问失败且绝不发出匿名业务请求、错误信息不泄露凭据。
+    session.execute_sql("USE persisted.ns").await.unwrap();
     for sql in [
-        "USE persisted.ns",
         "SHOW TABLES FROM persisted.ns",
         "DESC persisted.ns.t",
         "SHOW COLUMNS FROM persisted.ns.t",
         "SELECT * FROM persisted.ns.t",
     ] {
         let (kind, msg) = err_of(&session, sql).await;
-        assert_eq!(kind, ErrorKind::Unsupported, "{sql}: {msg}");
-        assert!(msg.contains("credential"), "{sql}: {msg}");
+        assert!(
+            matches!(kind, ErrorKind::AccessDenied | ErrorKind::Internal),
+            "{sql}: {kind:?} {msg}"
+        );
+        assert!(!msg.contains("secret"), "{sql}: {msg}");
     }
     // information_schema：该目录行缺席并警告。
     let listed = first_col(
@@ -909,9 +911,12 @@ async fn m9_4b_rest_credential_only_is_rejected_without_anonymous_request() {
     let w = warnings(&session).await;
     assert!(w.iter().any(|m| m.contains("persisted")), "{w:?}");
 
-    // mock 服务端没有收到任何请求（无匿名访问）。
+    // mock 服务端仅收到 /v1/oauth/tokens 换取请求，没有收到任何匿名业务请求。
     let requests = log.requests.lock().unwrap().clone();
-    assert!(requests.is_empty(), "{requests:?}");
+    assert!(
+        requests.iter().all(|r| r.0.contains("/oauth/tokens")),
+        "expected only oauth token requests, got {requests:?}"
+    );
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -1314,26 +1319,17 @@ async fn m9_5c_rest_namespaces_multi_level_unreachable_and_credential_only() {
         .execute_sql("DROP EXTERNAL CATALOG icedown")
         .await
         .unwrap();
-    let before = log.requests.lock().unwrap().len();
     for sql in ["SHOW DATABASES FROM persisted", "SHOW SCHEMAS IN persisted"] {
         let (kind, msg) = err_of(&session, sql).await;
-        assert_eq!(kind, ErrorKind::Unsupported, "{sql}: {msg}");
-        assert!(msg.contains("credential"), "{msg}");
-        // 验收：错误文本为 CREDENTIAL_ONLY_MESSAGE。
         assert!(
-            msg.ends_with(ferrolap_query::iceberg::CREDENTIAL_ONLY_MESSAGE),
-            "{msg}"
+            matches!(kind, ErrorKind::AccessDenied | ErrorKind::Internal),
+            "{sql}: {kind:?} {msg}"
         );
         assert!(
             !msg.contains("cred-secret") && !msg.contains("cred-id"),
             "{msg}"
         );
     }
-    assert_eq!(
-        log.requests.lock().unwrap().len(),
-        before,
-        "no request before rejection"
-    );
     let listed = first_col(
         &session,
         "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME LIKE 'persisted.%'",
@@ -1343,7 +1339,13 @@ async fn m9_5c_rest_namespaces_multi_level_unreachable_and_credential_only() {
     let w = warnings(&session).await;
     assert!(w.iter().any(|m| m.contains("persisted")), "{w:?}");
     assert!(w.iter().all(|m| !m.contains("cred-secret")), "{w:?}");
-    assert_eq!(log.requests.lock().unwrap().len(), before);
+    assert!(
+        log.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.0.contains("/oauth/tokens") || r.0.contains("/namespaces"))
+    );
     let _ = fs::remove_dir_all(&tmp);
 }
 

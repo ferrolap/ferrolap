@@ -990,10 +990,6 @@ pub fn show_table_name(name: &ObjectName) -> Result<ShowTableName> {
     table_name(name).map(ShowTableName::Internal)
 }
 
-/// M9-4B §3.1 第 6 条：`iceberg_rest` 只提供 `credential`、未提供 `token` 时，
-/// `CREATE EXTERNAL CATALOG` 返回 `Unsupported`。
-const REST_CREDENTIAL_ONLY_MESSAGE: &str = "iceberg_rest external catalog with only 'credential' is unsupported: OAuth2 client credentials flow is not supported yet; provide 'token' instead";
-
 fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
     let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
     let name = parser.parse_object_name(false)?;
@@ -1010,14 +1006,8 @@ fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
             "unsupported external catalog type '{type_value}'; expected iceberg_filesystem or iceberg_rest"
         ))
     })?;
-    // M9-2C §4.1: static checks at parse time so illegal catalogs never reach MetaStore.
+    // M9-2C §4.1 / M9-8A: static checks at parse time so illegal catalogs never reach MetaStore.
     validate_external_catalog_properties(kind, &properties)?;
-    if kind == ExternalCatalogKind::IcebergRest
-        && properties.contains_key("credential")
-        && !properties.contains_key("token")
-    {
-        return Err(Error::unsupported(REST_CREDENTIAL_ONLY_MESSAGE).into());
-    }
     let ddl = Ddl::CreateExternalCatalog {
         name,
         if_not_exists,
