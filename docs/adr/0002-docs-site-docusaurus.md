@@ -1,8 +1,15 @@
 # Ferrolap 用户文档站点方案
 
-> **日期**：2026-11-13，Asia/Shanghai（UTC+8）
-> **状态**：**已采纳 Docusaurus 3**。公开可见性与上线日期由 Wei 待定（可能涉及将仓库公开，或使用付费的 GitHub Pages 特性）。**现阶段只维护 `website/` 脚手架，加上 CI 构建检查，不部署。** 不使用付费服务。
+> **日期**：2026-11-13，Asia/Shanghai（UTC+8）；2026-12-04 修订发布方式
+> **状态**：**已采纳 Docusaurus 3**。2026-12-04 Wei 决定从主仓库用 GitHub Pages 发布，目标地址为 `https://ferrolap.github.io/ferrolap/`（`url` 为 `https://ferrolap.github.io`，`baseUrl` 为 `/ferrolap/`）。构建产物由人工推送到 `gh-pages` 分支；目前不加 CI 部署 job。该决定确定的是发布路径与方式，并不表示站点当时已经上线。不使用付费服务。
 > **位置**：`docs/adr/0002-docs-site-docusaurus.md`（adr owner：架构师；本稿由技术文档工程师撰写）。
+
+## 修订记录
+
+| 日期（UTC+8） | 说明 |
+| --- | --- |
+| 2026-11-13 | 初稿。采纳 Docusaurus 3；当时公开可见性与上线日期未定，脚手架只构建、不部署。 |
+| 2026-12-04 | 2026-12-04 Wei 决定从主仓库用 GitHub Pages 发布，目标地址为 `https://ferrolap.github.io/ferrolap/`；构建产物人工推送到 `gh-pages`；目前不加 CI 部署 job。 |
 
 ---
 
@@ -14,7 +21,7 @@
 | 搜索 | `@easyops-cn/docusaurus-search-local`（MIT，含中文），不用 Algolia 等付费服务 |
 | 版本化 | 设计阶段只维护 `current`；v0.1.0 再打开官方 docs versioning |
 | 双语 | 仅对外用户文档出英文；设计 / 架构保持中文 |
-| 部署 | **现在不部署**，不做 GitHub Pages、不申请付费特性。`docs-build` 只在手动 `workflow_dispatch` 时跑 `npm run build`，不在 PR 或 `main` 上自动触发 |
+| 部署 | 从主仓库用 GitHub Pages 发布到 `https://ferrolap.github.io/ferrolap/`。构建产物由人工推送到 `gh-pages` 分支。目前不加 CI 部署 job。现有 `docs-build` 工作流目前只有 `workflow_dispatch` 触发，步骤为 `npm ci` + `npm run build`，只构建、不部署，也不改回在 PR 或 `main` 上自动触发。不申请付费特性 |
 | 源文件 | 仍以仓库 `docs/` 为唯一真相；`website/` 放站点工程与脚手架页面 |
 
 仓库里的脚手架（PR #2 已合入）：
@@ -57,14 +64,14 @@ npm run build          # CI 同样只跑这一步
 
 ---
 
-## 4. CI（只构建）
+## 4. CI（只构建，不部署）
 
-`.github/workflows/docs-build.yml` 在 PR #3 之后只接受手动 `workflow_dispatch`，不在 PR 或 `main` 上自动运行。步骤仍是 `npm ci` + `npm run build`。无 `pages` 权限、无 `deploy-pages`、无 artifact 上传到 Pages。Wei 决定公开可见性与上线日期之前，不要加部署 job，也不要改回自动触发。
+`.github/workflows/docs-build.yml` 在 PR #3 之后只接受手动 `workflow_dispatch`，不在 PR 或 `main` 上自动运行。步骤仍是 `npm ci` + `npm run build`。无 `pages` 权限、无 `deploy-pages`、无 artifact 上传到 Pages。2026-12-04 Wei 决定从主仓库用 GitHub Pages 发布：目前仍不加 CI 部署 job，也不把该 workflow 改回自动触发。发布方式是把构建产物人工推送到 `gh-pages` 分支。
 
 ---
 
 ## 5. 仍开放（站点相关）
 
-1. 文档站公开可见性与上线日期（Wei）。
+1. 上线日期是否需要另行宣布（2026-12-04 Wei 决定从主仓库用 GitHub Pages 发布，本次只定了发布路径与手工推送方式）。
 2. 设计选型长文、MVP 详细设计是否出现在站点「设计」分组。
-3. 自定义域或 `github.io` 路径，等决定公开后再定。
+3. **已定（2026-12-04 Wei 决定从主仓库用 GitHub Pages 发布）**：目标路径为 `https://ferrolap.github.io/ferrolap/`。自定义域不在本次决定范围内。

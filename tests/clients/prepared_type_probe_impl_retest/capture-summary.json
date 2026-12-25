@@ -1,0 +1,35 @@
+{
+  "proxy_port": 50629,
+  "upstream_port": 19050,
+  "connections": 53,
+  "command_counts": {
+    "COM_PING": 1,
+    "COM_QUERY": 219,
+    "COM_STMT_PREPARE": 75,
+    "COM_STMT_EXECUTE": 75,
+    "COM_STMT_CLOSE": 75,
+    "COM_QUIT": 53
+  },
+  "com_stmt_reset": 0,
+  "null_isolation": {
+    "jdbc_8_4_0": {
+      "connection": 52,
+      "prepare_sql": "SELECT id FROM typed WHERE id = ?",
+      "execute_hex": "170100000000010000000100",
+      "null_bitmap": "01",
+      "new_params_bound": 0,
+      "client_result": "NULL_OK rows=0",
+      "conn_alive": "CONN_ALIVE after_null select1=1"
+    },
+    "jdbc_9_7_0": {
+      "connection": 53,
+      "prepare_sql": "SELECT id FROM typed WHERE id = ?",
+      "execute_hex": "170100000000010000000100",
+      "null_bitmap": "01",
+      "new_params_bound": 0,
+      "client_result": "NULL_OK rows=0",
+      "conn_alive": "CONN_ALIVE after_null select1=1",
+      "note": "本次抓到 COM_STMT_PREPARE 与 COM_STMT_EXECUTE；与探测期未抓到 9.7.0 EXECUTE 不同"
+    }
+  }
+}

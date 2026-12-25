@@ -4,10 +4,10 @@ lang: zh
 status: review
 owner: 测试经理
 module: testing
-doc_version: "5.4"
+doc_version: "5.5"
 product_version: unreleased
 milestone: phase-0
-last_updated: 2026-12-02
+last_updated: 2026-12-25
 ---
 
 # 阶段 0 测试策略与测试计划
@@ -17,8 +17,9 @@ last_updated: 2026-12-02
 > **修订（2026-11-20）**：按架构师决定同步存储设计引用、二进制统计编码及 label 重复错误验收。
 > **修订（2026-11-27）**：按架构师 M5 协议定案回写协议被测面、空密码策略（收紧为任一账户）、Q6 / Q7 口径、P4 可登记的上游差额，以及断连取消 / `close_session`。单个协议 PR 以单元测试和 `mysql_async` 为准出；真实客户端探测 100% 是 M5 / P9 总验收门禁；精确版本 P9 前冻结，本次不编造数字。不重开 DataFusion 配置 `SET` 裁定。Q-T13 保持开放。详见 [M5 协议定案](../design/decisions/2026-11-27-m5-protocol.md)。
 > **修订（2026-12-01，doc_version 5.2）**：按存储设计 r3.24 回写 §2.8 对象存储 / MinIO：S3 后端为自研最小客户端（不经 object_store `AmazonS3`），`Create` 重试陷阱改为整份字节比较，删除 `Disabled` 退化路径，写明本机运行与环境变量门控。
-> **修订（2026-12-01，doc_version 5.3）**：按架构师对 M4-03 / TPC-H 派生 q8 DECIMAL 比较的裁定，回写 §2.4 / §2.5：结果类型为 DECIMAL 时仍做精确比较，不改用 DOUBLE 的 1e-9 / 1e-6 容差；「精确」指先把参考量化到该结果列的实际 scale（四舍五入），再与 Ferrolap 返回的 DECIMAL 字面量精确相等，不对 Ferrolap 一侧再量化；缓存保留主参考的原始打印，量化发生在比对时，不把某一固定小数位数冻成新的标准答案。主次交叉核对若一侧为 FLOAT/DOUBLE、一侧为 DECIMAL，同样先量化到该 DECIMAL 列的实际 scale 再精确比较，不得仅凭浮点容差宣布相符。本规则不套用到 `avg` 列（`avg` 仍按基准方案 §2.2 既有规则）。若日后结果列 scale 大到浮点主参考可能影响该位，改用 DECIMAL 主参考或精确有理数，不得自动当成引擎缺陷。DataFusion 除法向零截断；本查询（q8）不受影响；若后续查询下一位 ≥ 5 导致向零截断与四舍五入不一致，另就引擎舍入语义裁定，不得先放宽容差。本轮 q8 主参考与次参考按该规则一致，不定为 `reference_disputed`。对应基准方案修订为 v4.2。
-> **修订（2026-12-02，doc_version 5.4）**：按测试经理对 issue #100 的书面裁定，回写 §2.7「redb 事务提交中」：不 fork redb、不向 `txn.commit()` 内部插桩；替代覆盖为 MetaStore 边界注入与提交第 1–6 步（含 `txn.commit()` 调用前钩子）的进程级 kill，内部窗口委托所钉 redb 在 `Durability::Immediate` 下的文档保证。不把「进程杀在 redb 自行 commit/fsync 之中」写成已由上述用例直接覆盖。
+> **修订（2026-12-01，doc_version 5.3）**：按架构师对 M4-03 / TPC-H 派生 q8 DECIMAL 比较的裁定，回写 §2.4 / §2.5：结果类型为 DECIMAL 时仍做精确比较，不改用 DOUBLE 的 1e-9 / 1e-6 容差；「精确」指先把参考量化到该结果列的实际 scale（四舍五入），再与 Ferrolap 返回的 DECIMAL 字面量精确相等，不对 Ferrolap 一侧再量化；缓存保留主参考的原始打印，量化发生在比对时，不把某一固定小数位数冻成新的标准答案。主次交叉核对若一侧为 FLOAT/DOUBLE、一侧为 DECIMAL，同样先量化到该 DECIMAL 列的实际 scale 再精确比较，不得仅凭浮点容差宣布相符。本规则不套用到 `avg` 列（`avg` 仍按基准方案 §2.2 既有规则）。若日后结果列 scale 大到浮点主参考可能影响该位，改用 DECIMAL 主参考或精确有理数，不得自动当成引擎缺陷。DECIMAL 除法向零截断。当时所写「本查询（q8）不受影响」只对应向零截断与四舍五入结果相同的规模；其后已按引擎舍入语义裁定，见下一则修订。本轮 q8 主参考与次参考按该规则一致，不定为 `reference_disputed`。对应基准方案修订为 v4.2。
+> **修订（2026-12-15，doc_version 5.4）**：按已合入的基准方案 v4.3 §2.2，同步 TPC-H Q8 DECIMAL 除法舍入裁定到 §2.4 / §2.5。仍是精确比较，不放宽容差。非 `avg` 的 DECIMAL 除法，以及结果为 DECIMAL 的 `avg`，先把参考的精确值向零截断到该结果列的实际 scale，再与 Ferrolap 返回的 DECIMAL 字面量精确相等。结果为 DOUBLE 的 `avg` 走 DOUBLE 容差。其余 DECIMAL 仍先四舍五入量化到该结果列的实际 scale，再精确相等。上一则修订所写「本查询（q8）不受影响」只对应向零截断与四舍五入结果相同的规模。本修订不表示 M8 通过。
+> **修订（2026-12-25，doc_version 5.5）**：按 issue #100 的有条件接受裁定（见 [issue #100 评论](https://github.com/ferrolap/ferrolap/issues/100#issuecomment-7385032533)，zhangweiwhim 于 2026-12-04 00:33:08 北京时间发布），回写 §2.7「redb 事务提交中」：不 fork redb、不向 `txn.commit()` 内部插桩；替代覆盖为 MetaStore 边界注入与提交第 1–6 步（含 `txn.commit()` 调用前钩子）的进程级 kill，内部窗口委托所钉 redb 在 `Durability::Immediate` 下的文档保证。不把「进程杀在 redb 自行 commit/fsync 之中」写成已由上述用例直接覆盖。
 > **修订（2026-11-27，doc_version 5.1）**：以仓库 main `#57` / `a8cad511d0ceab2c5c2fc2d866fd206276734cf4` 的 doc_version 5 为基底，仅叠加探测清单修订相关的克制补丁，不改写第 5 版已回写的 M5 协议定案正文。探测清单与版本草案分别为 `tests/clients/probe_queries.md`、`tests/clients/versions.md`（协议与工程基础工程师 2026-11-27 确认可按现口径落地；YAML 保持 draft）。此处「P9」在与真实客户端探测、版本冻结连用时，指 M5 工作包 P9，不是 MVP §10.2 的 Compaction 待决策项。
 >
 > **上游依据**（2026-11-13 读取，Asia/Shanghai）：
@@ -170,7 +171,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **双跑法**：每个仓库内 `.slt` 必须同时在进程内与经 MySQL 协议两种模式下通过；两种模式按同一份预期逐条验证，结果不一致本身即缺陷。测试驱动统一文本显示，`SHOW PROCESSLIST` 按各自接口的列形状验收（见 §4.4 M5 和 [SQL 回归说明](../../tests/sqllogictest/README.md)）。
 - **目录约定（建议，与测试开发工程师对齐）**：`tests/sqllogictest/` 下按功能分目录：`ddl/`、`dml/`、`query/`、`functions/`、`types/`、`identifiers/`、`unsupported/`、`system/`（SHOW/DESC/变量/information_schema）、`storage/`（快照可见性、TRUNCATE、DROP）、`upstream/`（DataFusion 子集，带来源与许可证头）。运行时生成的基准 `.slt` 只出现在缓存目录。
 - **用例命名**：`<区域>/<功能>_<要点>.slt`；每个文件头注明对应的设计条目（如 `# design: MVP v5 §6.8`）与用例 ID 前缀（§4.2）。
-- **结果比较**：无 `ORDER BY` 的查询使用 `rowsort`；浮点按 §2.5 容差；DECIMAL 精确比较（含义见 §2.5 与基准方案 §2.2：结果类型为 DECIMAL 时仍做精确比较，不改用 DOUBLE 容差；「精确」指先把参考量化到该结果列的实际 scale（四舍五入），再与 Ferrolap 返回的 DECIMAL 字面量精确相等，不对 Ferrolap 一侧再量化；本规则不套用到 `avg` 列）。
+- **结果比较**：无 `ORDER BY` 的查询使用 `rowsort`；浮点按 §2.5 容差；DECIMAL 精确比较（含义见 §2.5 与基准方案 §2.2：结果类型为 DECIMAL 时仍做精确比较，不改用 DOUBLE 容差，不放宽容差。非 `avg` 的 DECIMAL 除法，以及结果为 DECIMAL 的 `avg`，先把参考的精确值向零截断到该结果列的实际 scale，再与 Ferrolap 返回的 DECIMAL 字面量精确相等，不对 Ferrolap 一侧再量化。结果为 DOUBLE 的 `avg` 走 DOUBLE 容差。其余 DECIMAL 仍先把参考量化到该结果列的实际 scale（四舍五入），再精确相等）。
 - **数据规模**：PR 内用小数据（≤ 10 万行）；SF0.01 TPC-H 派生在 M2 起每个 PR 跑。
 
 ### 2.5 结果对照（L4）
@@ -183,7 +184,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | ClickBench 上游参考结果 | ClickBench 参考结果 | 随 ClickBench 固定 commit | 结果集 | 仅基准使用 |
 
 - **判定规则**：
-  - 正确性（独立参考引擎为主）：主参考与 DataFusion 一致 → 作为参考；二者不一致 → `reference_disputed`，人工裁决，不计入门槛。比对规则沿用基准方案 §2.2：有 `ORDER BY` 按序比（并列组内排序）；结果类型为 DECIMAL 时仍做精确比较，不得改用 DOUBLE 的相对误差 ≤ 1e-9 或绝对误差 ≤ 1e-6 容差；此处「精确」指先把参考量化到该结果列的实际 scale（四舍五入），再与 Ferrolap 返回的 DECIMAL 字面量要求精确相等，不对 Ferrolap 一侧再量化或四舍五入；缓存仍保留主参考的原始打印，量化发生在比对时，不把某一固定小数位数冻成新的标准答案。主次交叉核对时，若一侧为 FLOAT/DOUBLE、另一侧为 DECIMAL，同样先把浮点一侧量化到该 DECIMAL 列的实际 scale（四舍五入）再精确比较，不得仅凭浮点容差宣布类型不一致的值相符；若日后某结果列的 scale 大到浮点主参考在该位上可能引入误差，应改用 DECIMAL 主参考或精确有理数，不得自动当成引擎缺陷。DataFusion 除法向零截断；本查询（q8）不受影响；若后续查询出现「下一位 ≥ 5、向零截断与四舍五入结果不同」的情况，另就引擎舍入语义裁定，不得先放宽容差。本规则不套用到 `avg` 类列，`avg` 仍按基准方案 §2.2 既有规则（按参考结果的小数位四舍五入后比对）。字符串去尾部空格；`LIMIT` 且无全序的查询只比行数与可判定部分。
+  - 正确性（独立参考引擎为主）：主参考与 DataFusion 一致 → 作为参考；二者不一致 → `reference_disputed`，人工裁决，不计入门槛。比对规则沿用基准方案 §2.2：有 `ORDER BY` 按序比（并列组内排序）；结果类型为 DECIMAL 时仍做精确比较，不得改用 DOUBLE 的相对误差 ≤ 1e-9 或绝对误差 ≤ 1e-6 容差，也不放宽容差。对不是 DECIMAL 除法、也不是 DECIMAL `avg` 的结果列，「精确」指先把参考量化到该结果列的实际 scale（四舍五入），再与 Ferrolap 返回的 DECIMAL 字面量要求精确相等，不对 Ferrolap 一侧再量化或四舍五入；缓存仍保留主参考的原始打印，量化发生在比对时，不把某一固定小数位数冻成新的标准答案。非 `avg` 的 DECIMAL 除法，以及结果为 DECIMAL 的 `avg`，先把参考的精确值向零截断到该结果列的实际 scale，再与 Ferrolap 返回的 DECIMAL 字面量精确相等。向零截断指去掉该 scale 之后的数位、符号不变，不是向下取整，也不是四舍五入。结果为 DOUBLE 的 `avg` 走 DOUBLE 容差。主次交叉核对时，若一侧为 FLOAT/DOUBLE、另一侧为 DECIMAL，同样先把浮点一侧量化到该 DECIMAL 列的实际 scale 再精确比较；量化方式与该 DECIMAL 列的比对方式相同：非 `avg` 的 DECIMAL 除法，以及结果为 DECIMAL 的 `avg`，用向零截断；其余 DECIMAL 用四舍五入。不得仅凭浮点容差宣布类型不一致的值相符；若日后某结果列的 scale 大到浮点主参考在该位上可能引入误差，应改用 DECIMAL 主参考或精确有理数，不得自动当成引擎缺陷。DECIMAL 除法向零截断。「本查询（q8）不受影响」只对应向零截断与四舍五入结果相同的规模。字符串去尾部空格；`LIMIT` 且无全序的查询只比行数与可判定部分。
   - 行为对照（MySQL 8.0）：每个差异归为三类之一：**一致**；**已知差异**（登记在[兼容性差异清单](../reference/compatibility-differences.md)，注明理由，例如“每条语句独立提交”）；**缺陷**（录入缺陷库）。
 - **对比语料**：自写 `.slt` 中的查询 + 兼容性语句清单（函数、SHOW、变量、错误路径）；基准查询只在运行时语料上对比，结果文件只记编号。
 - **环境**：MySQL 8.0 行为对照可用 Docker 单机镜像（不用于性能）；性能测量按基准方案 §3.2。
@@ -637,7 +638,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **范围**：`ferrolap-http`（health、metrics、Stream Load）；`FILES()` 表函数；**数据 Compaction**（默认关闭，本里程碑交付；可用 `ADMIN COMPACT TABLE` 与 `POST /api/{db}/{table}/_compact` 手动触发，不受 `enabled` 限制）。
 - **专项验收标准**：
   1. 用户文档中的 curl 示例全部可执行并得到文档所述结果。
-  2. begin 阶段发现 label 重复时返回 `Label Already Exists`，`ExistingJobStatus` 对 PREPARE 为 `RUNNING`、对 VISIBLE 为 `FINISHED`。同一 label 并发提交时**恰好一个成功**，数据只出现一次。提交期 `LabelTaken` 的 `ExistingJobStatus` 验收待架构师和接入确定（接入设计 §5.3、§16.5）。
+  2. begin 阶段发现 label 重复时返回 `Label Already Exists`，`ExistingJobStatus` 对 PREPARE 为 `RUNNING`、对 VISIBLE 为 `FINISHED`（PREPARED 的文案按接入设计 §5.3 为建议值 `"PREPARED"`，阶段 1 才会出现）。同一 label 并发提交时**恰好一个成功**，数据只出现一次。提交期 `LabelTaken`（议题 [#111](https://github.com/ferrolap/ferrolap/issues/111)，已裁定）：响应 `Status` 为 `Label Already Exists`，**不含** `ExistingJobStatus` 字段（不得出现 `"UNKNOWN"`，也不得为补该字段而重读事务）；经 MySQL 协议为 1105 / HY000，**不是 1062**（接入设计 §4.6.1、§5.3、§16.5；实现 #128；#128 只实现事务层，HTTP 映射随 M6 实现）。
   3. 导入 10GB CSV 时 RSS 不随文件大小线性增长（1GB / 5GB / 10GB 三档峰值 RSS 斜率接近 0），峰值 ≤ 4 GiB（基准方案 §6.1 M6②）。
   4. 可导入 TPC-H 派生 SF10，**行数 100% 一致**。
   5. Stream Load header 子集（`label`、`format`、`column_separator`、`row_delimiter`、`columns`、`skip_header`、`strip_outer_array`、`max_filter_ratio`、`timeout`）**每个 header 至少 3 条用例**（正常 / 边界 / 非法），响应字段与上文所列字段的差异全部归类。

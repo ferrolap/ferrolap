@@ -114,9 +114,26 @@ pub struct PostgresConfig {
 /// HTTP ingestion settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HttpConfig {
+    /// Whether to serve the HTTP listener. Defaults to true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// TCP port for health, metrics, and Stream Load. Defaults to 8030.
+    #[serde(default = "default_http_port")]
+    pub port: u16,
+    /// Maximum Stream Load body size, for example `"10GB"`.
+    #[serde(default = "default_stream_load_max_bytes")]
+    pub stream_load_max_bytes: String,
+    /// Stream Load timeout used when the request omits `timeout`.
+    #[serde(default = "default_stream_load_default_timeout")]
+    pub stream_load_default_timeout: String,
     /// Maximum Stream Load timeout as a duration string.
     #[serde(default = "default_stream_load_max_timeout")]
     pub stream_load_max_timeout: String,
+}
+
+impl HttpConfig {
+    /// Default HTTP listen port.
+    pub const DEFAULT_PORT: u16 = 8030;
 }
 
 /// Object storage and transaction settings.
@@ -163,8 +180,10 @@ pub struct StorageConfig {
     pub cache: StorageCacheConfig,
     /// `[storage.compaction]`：Manifest 合并与数据 Compaction 参数（存储设计 §6.5）。
     ///
-    /// Manifest 合并由 `manifest_merge` 控制（默认开启）。`enabled` 控制数据
-    /// Compaction，默认关闭；本片接入配置但不开启数据 Compaction（M6 / S5b）。
+    /// Manifest 合并由 `manifest_merge` 控制（默认开启）。`enabled` 控制后台
+    /// 自动数据 Compaction（size-tiered），默认关闭；也可由 `ADMIN COMPACT TABLE`
+    /// 手动触发（不受 `enabled` 限制）。HTTP `POST /api/{db}/{table}/_compact`
+    /// 由协议侧入口接线，不在本配置项中实现。
     #[serde(default)]
     pub compaction: StorageCompactionConfig,
     /// `[storage.s3]`：S3 后端的连接参数（存储设计 §4.2）。`backend = "s3"` 时必填。
@@ -172,6 +191,14 @@ pub struct StorageConfig {
     /// 凭据不在这里，只从环境变量 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` 读取。
     #[serde(default)]
     pub s3: Option<StorageS3Config>,
+    /// Directories `FILES()` may read (`storage.files_allowed_dirs`).
+    ///
+    /// Empty disables `FILES()`. Each entry is a local directory. At read time
+    /// the requested path and every entry are canonicalized, resolving `..`
+    /// and symlinks, and the file must lie inside an entry on a directory
+    /// boundary. URL schemes in an entry are rejected at startup.
+    #[serde(default)]
+    pub files_allowed_dirs: Vec<String>,
 }
 
 /// `[storage.s3]`：S3 后端的连接参数（存储设计 §4.2）。未知键报错。
@@ -216,7 +243,7 @@ pub struct StorageCacheConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageCompactionConfig {
-    /// 后台自动数据 Compaction（size-tiered）。默认 `false`；本片不启动该任务。
+    /// 后台自动数据 Compaction（size-tiered）。默认 `false`。
     #[serde(default)]
     pub enabled: bool,
     /// Manifest 合并（只改写元数据）。默认 `true`。
@@ -225,19 +252,19 @@ pub struct StorageCompactionConfig {
     /// 当前 Snapshot 的 Manifest 数超过该值时触发合并。默认 64。
     #[serde(default = "default_max_manifests")]
     pub max_manifests: u32,
-    /// 数据 Compaction 单文件目标大小。初始值 `"256MB"`，本片不使用。
+    /// 数据 Compaction 单文件目标大小。初始值 `"256MB"`。
     #[serde(default = "default_target_file_size")]
     pub target_file_size: String,
-    /// 数据 Compaction 分层起始大小。初始值 `"16MB"`，本片不使用。
+    /// 数据 Compaction 分层起始大小。初始值 `"16MB"`。
     #[serde(default = "default_tier_base_size")]
     pub tier_base_size: String,
-    /// 数据 Compaction 分层倍率。初始值 4，本片不使用。
+    /// 数据 Compaction 分层倍率。初始值 4。
     #[serde(default = "default_tier_fanout")]
     pub tier_fanout: u32,
-    /// 数据 Compaction 一层最少合并文件数。初始值 4，本片不使用。
+    /// 数据 Compaction 一层最少合并文件数。初始值 4。
     #[serde(default = "default_min_merge_count")]
     pub min_merge_count: u32,
-    /// 数据 Compaction 单次最多合并文件数。初始值 16，本片不使用。
+    /// 数据 Compaction 单次最多合并文件数。初始值 16。
     #[serde(default = "default_max_merge_count")]
     pub max_merge_count: u32,
 }
@@ -258,7 +285,8 @@ impl Default for StorageCompactionConfig {
 }
 
 impl StorageCompactionConfig {
-    /// 校验 `max_manifests` 与已解析的大小字段。数据 Compaction 参数仅做格式检查。
+    /// 校验 `max_manifests` 与已解析的大小字段。分层倍率与合并计数不另设范围，
+    /// 无法构成有效分档或分组时 size-tiered 选择不选任何文件。
     pub fn validate(&self) -> Result<()> {
         if self.max_manifests == 0 {
             return Err(Error::invalid_argument(
@@ -280,6 +308,28 @@ impl StorageCompactionConfig {
         }
         Ok(())
     }
+
+    /// `target_file_size` 的字节数（供 size-tiered 选择使用）。
+    pub fn target_file_size_bytes(&self) -> Result<u64> {
+        size_field_bytes(
+            "storage.compaction.target_file_size",
+            &self.target_file_size,
+        )
+    }
+
+    /// `tier_base_size` 的字节数（供 size-tiered 选择使用）。
+    pub fn tier_base_size_bytes(&self) -> Result<u64> {
+        size_field_bytes("storage.compaction.tier_base_size", &self.tier_base_size)
+    }
+}
+
+fn size_field_bytes(field: &str, raw: &str) -> Result<u64> {
+    let bytes = parse_size(raw).map_err(|_| {
+        Error::invalid_argument(format!(
+            "{field} must be a size such as \"256MB\", got {raw:?}"
+        ))
+    })?;
+    u64::try_from(bytes).map_err(|_| Error::invalid_argument(format!("{field} is too large")))
 }
 
 fn default_max_manifests() -> u32 {
@@ -446,6 +496,18 @@ fn default_mysql_max_connections() -> u32 {
     MysqlConfig::DEFAULT_MAX_CONNECTIONS
 }
 
+fn default_http_port() -> u16 {
+    HttpConfig::DEFAULT_PORT
+}
+
+fn default_stream_load_max_bytes() -> String {
+    "10GB".to_owned()
+}
+
+fn default_stream_load_default_timeout() -> String {
+    "10m".to_owned()
+}
+
 fn default_stream_load_max_timeout() -> String {
     "30m".to_owned()
 }
@@ -513,6 +575,10 @@ impl Default for MysqlConfig {
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
+            enabled: default_true(),
+            port: default_http_port(),
+            stream_load_max_bytes: default_stream_load_max_bytes(),
+            stream_load_default_timeout: default_stream_load_default_timeout(),
             stream_load_max_timeout: default_stream_load_max_timeout(),
         }
     }
@@ -531,13 +597,16 @@ impl Default for StorageConfig {
             cache: StorageCacheConfig::default(),
             compaction: StorageCompactionConfig::default(),
             s3: None,
+            files_allowed_dirs: Vec::new(),
         }
     }
 }
 
 /// 配置解析错误只给本地整理过的错误说明与位置（行、列），不回显出错的原文行，
-/// 也不回显配置里的值：误写进配置的凭据或口令（例如 `[storage.s3]` 下的未知键，
-/// 或填错类型的已知键）不应进入日志与 stderr。
+/// 也不回显已知键上填错的值：误写进配置的凭据或口令不应进入日志与 stderr。
+/// 例外是未知键与未知 `backend` 值（如 `backend = "tape"`）：这两类说明原样报出，
+/// 用来定位（M4 Q7 定案第 3 条的报错含所写的 backend 值）。具体替换见
+/// `redact_parse_message`。
 fn parse_error(text: &str, err: &toml::de::Error) -> Error {
     let position = err.span().map(|span| {
         let before = text.get(..span.start).unwrap_or(text);
@@ -659,6 +728,13 @@ impl Config {
         let orphan = parse_duration(&self.storage.orphan_grace_period)?;
         let txn = parse_duration(&self.storage.txn_timeout)?;
         let stream = parse_duration(&self.http.stream_load_max_timeout)?;
+        parse_duration(&self.http.stream_load_default_timeout)?;
+        parse_size(&self.http.stream_load_max_bytes).map_err(|_| {
+            Error::invalid_argument(format!(
+                "http.stream_load_max_bytes must be a size such as \"10GB\", got {:?}",
+                self.http.stream_load_max_bytes
+            ))
+        })?;
         let skew = parse_duration(&self.storage.gc_clock_skew_margin)?;
         parse_duration(&self.storage.snapshot_retention)?;
         let limit = txn.max(stream).checked_add(skew).ok_or_else(|| {
@@ -671,6 +747,7 @@ impl Config {
         }
         self.storage.cache.metadata_cache_bytes()?;
         self.storage.compaction.validate()?;
+        crate::files_messages::validate_entries(&self.storage.files_allowed_dirs)?;
         if self.storage.commit_max_retries > COMMIT_MAX_RETRIES_LIMIT {
             return Err(Error::invalid_argument(format!(
                 "storage.commit_max_retries must be between 0 and {COMMIT_MAX_RETRIES_LIMIT}, got {}",
@@ -1291,6 +1368,39 @@ mod tests {
     }
 
     #[test]
+    fn files_allowed_dirs_defaults_to_empty_and_rejects_urls() {
+        assert!(Config::default().storage.files_allowed_dirs.is_empty());
+        let sample = Config::load_str(include_str!("../../../conf/ferrolap.toml")).unwrap();
+        assert!(sample.storage.files_allowed_dirs.is_empty());
+        sample.validate().unwrap();
+
+        let cfg = Config::load_str(
+            "[storage]\nfiles_allowed_dirs = [\"./imports\", \"/var/lib/ferrolap/in\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.storage.files_allowed_dirs,
+            vec!["./imports".to_owned(), "/var/lib/ferrolap/in".to_owned()]
+        );
+        cfg.validate().unwrap();
+
+        for entry in [
+            "s3://bucket",
+            "http://example/data",
+            "",
+            "in/*.csv",
+            "in/?.csv",
+            "in/[a].csv",
+        ] {
+            let cfg = Config::load_str(&format!("[storage]\nfiles_allowed_dirs = [{entry:?}]\n"))
+                .unwrap();
+            let err = cfg.validate().unwrap_err();
+            assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument, "{entry}");
+            assert_eq!(err.message(), crate::files_messages::CONFIG_DIRS, "{entry}");
+        }
+    }
+
+    #[test]
     fn explicit_storage_data_dir_is_honored() {
         let cfg = Config::load_str("[storage]\ndata_dir = \"/var/lib/ferrolap\"\n").unwrap();
         assert_eq!(cfg.storage.data_dir, "/var/lib/ferrolap");
@@ -1352,9 +1462,23 @@ mod tests {
         assert!(cfg.storage.compaction.enabled);
         assert!(!cfg.storage.compaction.manifest_merge);
         assert_eq!(cfg.storage.compaction.max_manifests, 8);
-        // 其余键仍用默认；数据 Compaction 虽可写成 enabled，本片不会启动它。
+        // 其余键仍用默认。
         assert_eq!(cfg.storage.compaction.target_file_size, "256MB");
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn compaction_size_helpers_return_bytes() {
+        let cfg = StorageCompactionConfig::default();
+        assert_eq!(cfg.target_file_size_bytes().unwrap(), 256 * 1024 * 1024);
+        assert_eq!(cfg.tier_base_size_bytes().unwrap(), 16 * 1024 * 1024);
+        let bad = StorageCompactionConfig {
+            tier_base_size: "many".to_owned(),
+            ..StorageCompactionConfig::default()
+        };
+        let err = bad.tier_base_size_bytes().unwrap_err();
+        assert_eq!(err.kind(), &crate::ErrorKind::InvalidArgument);
+        assert!(err.message().contains("storage.compaction.tier_base_size"));
     }
 
     #[test]

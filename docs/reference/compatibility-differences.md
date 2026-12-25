@@ -38,11 +38,11 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 | 未选择数据库 | `COM_FIELD_LIST` 返回 1046 / 3D000 | — | 需要当前库的 `SHOW` 路径仍返回 1049 / 42000 |
 | 认证失败 | **P5 已修正**：未知用户与错误密码一律 1045 / 28000，文案 `Access denied for user '<user>' (using password: YES/NO)`，不区分用户是否存在 | 1045 / 28000 | fork 改动 1；P4 时为 1698 |
 | 选库 | **已实现**。握手初始库、`COM_INIT_DB` 与 SQL `USE` 更新会话当前库 | 库不存在时返回 1049 / 42000。握手失败后断开，普通命令失败后保留原库和连接 | PQ-CM-01、PQ-HS-10、PQ-CLI-02 |
-| 未支持命令 | **已实现 1047 / 08S01**，含 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_STMT_RESET`、`COM_STMT_PREPARE`、`COM_STMT_EXECUTE` 与 `COM_STMT_SEND_LONG_DATA`。`COM_STMT_CLOSE` 按协议无响应 | 未知语句 ID 的 `COM_STMT_EXECUTE` 与 `COM_STMT_SEND_LONG_DATA` 返回 1047 后可继续使用连接 | MVP §6.3、Q5.6、PQ-CM-06 |
+| 未支持命令 | **已实现 1047 / 08S01**，含 `COM_CHANGE_USER`、`COM_RESET_CONNECTION`、`COM_STMT_RESET` 与 `COM_STMT_SEND_LONG_DATA`。M7 已接线（相关实现已随 #161 合入 `main`），`COM_STMT_PREPARE`、`COM_STMT_EXECUTE` 与 `COM_STMT_CLOSE`：PREPARE 返回语句 ID、参数个数和结果列描述，EXECUTE 以二进制结果行返回，CLOSE 按协议无响应并移除该语句。`COM_STMT_CLOSE` 在 M5 即为无响应 | 未知语句 ID 的 `COM_STMT_EXECUTE`（含 CLOSE 之后的同一 ID）与 `COM_STMT_SEND_LONG_DATA` 返回 1047 后可继续使用连接。预处理目前只接受 `SELECT`；部分参数类型不支持，见[连接 Ferrolap](../user-guide/connect.md#服务端预处理语句) | MVP §6.3、Q5.6、PQ-CM-06 |
 | `SELECT @@max_allowed_packet` | 精确匹配被上游拦截，固定返回 67108864，不进入 `on_query` | 与系统变量表一致，或继续作为 compat 项 | 避免和变量表冲突时误判为查询结果 |
 | `[mysql] max_connections` | 默认 1024，超限时在握手前拒绝新连接，返回 1040 / 08004（`Too many connections`） | MVP §7.3 | 握手中的连接也计入上限 |
 
-`server_version` 可配置，默认 `8.0.33-ferrolap`，不拼接产品版本号。问候插件固定 `mysql_native_password`，AuthSwitch 规则见 MVP §6.2（2026-11-27 P5 定案）：客户端首包插件名不是 `mysql_native_password` 就切换，与首个应答是否为空无关。P5 起口令由 `Engine::authenticate` 按 `[[auth.users]]` 校验。P6 起 `COM_QUERY` 在协议层按顶层分号拆开，对 `QueryBackend` 逐条 `execute` 并按序写出多个结果集；中途失败时已成功结果仍发出，随后跟 ERR，停止后续语句。每条语句的结果（含 OK / EOF 结束包）在执行下一条之前写出；写结果失败（对端已断开）时停止后续语句，连接退出路径照常调用 `close_session`。执行中断连取消（2026-11-27 Q12 定案）：语句执行期间，fork 的命令循环对读半边预读，字节追加进 opensrv 自己的包读缓冲（不 peek；预读追加后缓冲不超过 4 KiB）；读到 EOF（FIN）、连接重置 / 中止 / 断管，或缓冲头部凑成完整的 `COM_QUIT` 包时，经通用断连回调取消该连接的 `CancellationToken`：协议层丢弃整个查询处理（正在执行的语句、结果流与因背压挂起的写一并取消），多语句剩余部分不再执行，命令循环不再 flush 或读后续命令，连接随后退出并调用 `close_session`，进程行消失。管线式提前发来的其他数据（含不完整的包）不算断连：照常缓存给下一条命令，本条语句内停止继续预读，之后只能靠写失败发现断连。写结果失败时查询处理返回错误，同样丢弃当前语句、不执行剩余语句并结束连接。客户端未声明 `CLIENT_MULTI_STATEMENTS` 却发来多语句：整段拒绝（1235 / 42000），一条也不执行。单条语句末尾的分号仍是一条语句。会话层对未经拆分的整段多语句仍返回 Unsupported。与事务语句组合时仍是每条独立提交，`ROLLBACK` 不撤销已执行语句（#53 / §6.7）。QUIT 与认证失败、shutdown、对端断开共用同一条连接退出路径。9.7.4.1 的 CLI 与链接同版本客户端库的 mysqlclient 在默认组均收到 AuthSwitch，随后客户端报 2059，服务端无认证终包。配置插件目录后，两种客户端首包即使用 `mysql_native_password` 并能连接。分组证据见 [M5 验收记录 §3](../test/m5-acceptance.md#3-s8-p5-认证分组)。
+`server_version` 可配置，默认 `8.0.33-ferrolap`，不拼接产品版本号。问候插件固定 `mysql_native_password`，AuthSwitch 规则见 MVP §6.2（2026-11-27 P5 定案）：客户端首包插件名不是 `mysql_native_password` 就切换，与首个应答是否为空无关。P5 起口令由 `Engine::authenticate` 按 `[[auth.users]]` 校验。P6 起 `COM_QUERY` 在协议层按顶层分号拆开，对 `QueryBackend` 逐条 `execute` 并按序写出多个结果集；中途失败时已成功结果仍发出，随后跟 ERR，停止后续语句。每条语句的结果（含 OK / EOF 结束包）在执行下一条之前写出；写结果失败（对端已断开）时停止后续语句，连接退出路径照常调用 `close_session`。执行中断连取消（2026-11-27 Q12 定案）：语句执行期间，fork 的命令循环对读半边预读，字节追加进 opensrv 自己的包读缓冲（不 peek；预读追加后缓冲不超过 4 KiB）；读到 EOF（FIN）、连接重置 / 中止 / 断管，或缓冲头部凑成完整的 `COM_QUIT` 包时，经通用断连回调取消该连接的 `CancellationToken`：协议层丢弃整个查询处理（正在执行的语句、结果流与因背压挂起的写一并取消），多语句剩余部分不再执行，命令循环不再 flush 或读后续命令，连接随后退出并调用 `close_session`，进程行消失。管线式提前发来的其他数据（含不完整的包）不算断连：照常缓存给下一条命令，本条语句内停止继续预读，之后只能靠写失败发现断连。写结果失败时查询处理返回错误，同样丢弃当前语句、不执行剩余语句并结束连接。客户端未声明 `CLIENT_MULTI_STATEMENTS` 却发来多语句：整段拒绝（1235 / 42000），一条也不执行。单条语句末尾的分号仍是一条语句。会话层对未经拆分的整段多语句仍返回 Unsupported。与事务语句组合时仍是每条独立提交，`ROLLBACK` 不撤销已执行语句（#53 / §6.7）。QUIT 与认证失败、shutdown、对端断开共用同一条连接退出路径。9.7.4.1 的 CLI 与链接同版本客户端库的 mysqlclient 在默认组均收到 AuthSwitch，随后客户端报 2059，服务端无认证终包。配置插件目录后，两种客户端的首个登录包即使用 `mysql_native_password` 并能连接。`authswitch` 组在提供插件目录或内置插件并强制客户端首个登录包为 `caching_sha2_password` 后，4 个客户端仅靠 AuthSwitch 连通。分组证据见 [M5 验收记录 §3](../test/m5-acceptance.md#3-s8-p5-认证分组)。
 
 ## 列存扫描已知限制
 
@@ -55,6 +55,17 @@ P4 按已 pin 的 opensrv-mysql（`de6178b2`，`default-features = false`）原�
 | --- | --- | --- | --- |
 | `EXPLAIN` 的 `pushdown` 归因 | 按列判定「有统计」：只要某个文件在该列上有 min 或 max（含只有一侧的情况），该列上的比较谓词就显示 `Inexact`，即使本次查询实际没有裁掉任何文件；分桶裁剪也按列归因，同一列上没参与选桶的其他等值谓词同样显示 `Inexact` | 只影响 `EXPLAIN` 诊断，不改变结果；残余过滤仍保留 | M4 Q6 保守处理 |
 | C5 缺一侧边界时的单侧裁剪 | **M4 Q7 起已支持**：文件某列 max 为 `None`（C5：进位后不是合法 UTF-8）时只用 min 裁剪，缺 min 时同理只用 max，缺的一侧按无界处理；截断后的字符串 min 仍作为下界使用。FLOAT / DOUBLE 在执行器已按数值序对齐后，按存储 r3.21 §8.6 的保守规则打开文件级 min/max 裁剪（同样适用单侧规则） | 单侧边界只能排除文件，不能证明整文件满足；结果不变 | 架构师 M4 Q6b 定案第 2 条与文件级浮点裁剪定案；规则见[存储设计](../design/storage-layer.md) §8.6 |
+
+## 执行计划（EXPLAIN）
+
+下面两项只影响 `EXPLAIN` 的诊断输出，不影响查询结果、结果列名和列顺序。
+
+| 项 | Ferrolap 行为 | 说明 | 决策 |
+| --- | --- | --- | --- |
+| 计划中的 `NljBuildExhaustionGuard` 算子 | 嵌套循环连接（`NestedLoopJoinExec`，非等值条件的连接、相关 `EXISTS` / `NOT EXISTS` 等会用到）的左子节点外面，物理计划里会多一层 `NljBuildExhaustionGuard`，它只传递数据，不改变分区、排序和统计 | 内存受限时，DataFusion 55.3.0 的嵌套循环连接会尝试溢写，这条路径可能多出行、少出行或 panic。这一层把左子树里的内存耗尽统一成 Ferrolap 的资源耗尽错误（MySQL 错误码 1105 / HY000，消息 `resource exhausted: query memory limit exceeded`），让查询直接失败而不是返回错误结果。内连接在内存不足时同样报错，不再溢写。`CROSS JOIN` 走交叉连接算子，不会出现这一层 | #152；上游 [apache/datafusion#27583](https://github.com/apache/datafusion/pull/27583) |
+| 计划中的 `__ferrolap_order_out` 派生表 | `ORDER BY` 只引用输出列名或序号，且输出列别名与未限定的输入列同名时（如 `SELECT price AS old_price, 12 - price AS price FROM (…) ORDER BY price`），`EXPLAIN` 里会看到查询被包进名为 `__ferrolap_order_out` 的派生表，排序发生在这层之外 | 按输出列排序，这是 SQL 的预期语义；DataFusion 55.3.0 会错按同名输入列排序。这一层派生表只在需要时才加，限定列、函数表达式、`UNION` 等情形不会出现，结果列名和顺序与原查询一致 | #152；上游 [apache/datafusion#27795](https://github.com/apache/datafusion/issues/27795) |
+
+内存超限只有一条用户可见的消息：无论超限发生在嵌套循环连接、哈希连接还是结果集缓冲，都返回 `resource exhausted: query memory limit exceeded`（1105 / HY000）。上游原文里的内部预约名和字节数不再回显。
 
 ## 标识符
 

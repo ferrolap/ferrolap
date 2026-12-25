@@ -1,0 +1,20 @@
+driver=mysql-connector-j-9.7.0
+url=jdbc:mysql://127.0.0.1:57995/?sslMode=DISABLED&useServerPrepStmts=true&readOnlyPropagatesToServer=false&connectTimeout=10000&socketTimeout=30000
+NULL_ERR 0/08S01 Communications link failure
+
+The last packet sent successfully to the server was 0 milliseconds ago. The driver has not received any packets from the server.
+config ok (mysql); listen 127.0.0.1
+mysql listening 127.0.0.1:19050
+ferrolapd ready
+
+thread 'ferrolap-listener-worker' (910118) panicked at /opt/ferrolap/cargo-home/git/checkouts/opensrv-6ff2b77c64a62c50/bcff920/mysql/src/params.rs:97:35:
+index out of bounds: the len is 0 but the index is 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+ferrolapd 0.1.0
+config ok (mysql); listen 127.0.0.1
+mysql listening 127.0.0.1:19050
+ferrolapd ready
+
+thread 'ferrolap-listener-worker' (911378) panicked at /opt/ferrolap/cargo-home/git/checkouts/opensrv-6ff2b77c64a62c50/bcff920/mysql/src/params.rs:97:35:
+index out of bounds: the len is 0 but the index is 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

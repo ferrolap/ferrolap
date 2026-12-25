@@ -17,6 +17,7 @@ use ferrolap_storage_api::{
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStore;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::ColumnarWriteOptions;
@@ -276,6 +277,15 @@ impl ColumnarHandle {
         resolve_snapshot(self.store.as_ref(), self.table.id, head).await
     }
 
+    #[allow(dead_code)] // 保留：句柄当前 schema，Compaction 改走历史 schema。
+    pub(crate) fn schema_ref(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    pub(crate) fn store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.store)
+    }
+
     async fn points_at_published_head(&self, head: &TableHead) -> bool {
         let Some(meta) = self.state.meta() else {
             return false;
@@ -363,9 +373,9 @@ impl TableHandle for ColumnarHandle {
             return Err(Error::internal(reason));
         }
         let snapshot = self.load_snapshot(&head).await?;
-        if snapshot.snapshot.schema_version != opts.expected_schema_version
-            || self.table.schema_version != opts.expected_schema_version
-        {
+        // 裁定：新打开的 writer 只要求 expected_schema_version 等于当前 TableMeta。
+        // Snapshot.schema_version 不再参与此检查。
+        if self.table.schema_version != opts.expected_schema_version {
             return Err(Error::conflict(
                 "SchemaChanged: writer schema version differs from the table schema",
             ));
@@ -443,6 +453,16 @@ impl TableHandle for ColumnarHandle {
             vec![add],
             stats,
         ))
+    }
+
+    async fn compact_files(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[ferrolap_storage_api::DataFileEntry],
+        target_file_size: u64,
+    ) -> Result<PendingCommit> {
+        crate::compaction::compact_columnar_files(self, txn, head, selected, target_file_size).await
     }
 }
 
@@ -566,7 +586,14 @@ pub(crate) fn schema_of(table: &TableMeta) -> SchemaRef {
     let fields = table
         .columns
         .iter()
-        .map(|column| Field::new(column.name.clone(), column.arrow_type(), column.nullable))
+        .map(|column| {
+            Field::new(column.name.clone(), column.arrow_type(), column.nullable).with_metadata(
+                HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    column.id.0.to_string(),
+                )]),
+            )
+        })
         .collect::<Vec<_>>();
     Arc::new(Schema::new(fields))
 }

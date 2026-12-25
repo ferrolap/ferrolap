@@ -18,24 +18,27 @@ use std::future::Future;
 use std::io::{self, IoSlice, Read};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ferrolap_common::{Error, ErrorKind, MysqlConfig, Result};
+use ferrolap_common::{
+    Error, ErrorKind, MysqlConfig, OpsMetrics, QueryStatus, Result, StmtKind, WireProtocol,
+};
 use ferrolap_protocol::{
-    ClientInfo, Credential, IdentifierPolicyKind, ProtocolConnection, ProtocolStatement,
-    QueryBackend, QueryBatchStream, QueryOutput, SessionHandle, SessionOptions, ShutdownSignal,
-    ShutdownWait, SqlDialectKind,
+    ClientInfo, ConnectionEvent, Credential, IdentifierPolicyKind, ProtocolConnection,
+    ProtocolStatement, QueryBackend, QueryBatchStream, QueryOutput, RejectReason, ScalarParam,
+    SessionHandle, SessionOptions, ShutdownSignal, ShutdownWait, SqlDialectKind, StmtId,
 };
 use ferrolap_sql::split_statements;
 use futures::StreamExt;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, AsyncMysqlShim, CapabilityFlags, Column, ColumnFlags, ColumnType,
     DisconnectHook, InitWriter, IntermediaryOptions, ListFieldsWriter, OkResponse, ParamParser,
-    ProcessKillWriter, QueryResultWriter, StatementMetaWriter,
+    ParamValue, ProcessKillWriter, QueryResultWriter, RowWriter, StatementMetaWriter, ToMysqlValue,
+    ValueInner,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -43,7 +46,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::map_error_kind;
-use crate::resultset::{columns_for_schema, text_rows};
+use crate::resultset::{MysqlCell, columns_for_schema, text_rows, typed_rows};
+use crate::stmt_execute_fixup::{FixupRead, StmtExecuteFixup};
 
 /// Upstream greeting scramble. `salt` must not return this fixed value.
 const UPSTREAM_FIXED_SALT: [u8; SALT_LEN] = *b";X,po_k}>o6^Wz!/kM}N";
@@ -147,6 +151,12 @@ struct ConnectionState {
     /// 语句执行期间检测到客户端已断开（FIN、连接重置类错误、缓冲中完整的 COM_QUIT）时，
     /// 由 opensrv 的断连回调取消（Q12）。
     disconnect: CancellationToken,
+    /// Tracks prepared parameter counts and rewrites all-NULL EXECUTE frames.
+    stmt_fixup: Arc<StmtExecuteFixup>,
+    /// 当前语句诊断区的警告数，写入结果集结束包（M9-4B 评审意见 1）。
+    /// 每个命令开始时清零，只有 COM_QUERY / COM_STMT_EXECUTE 在执行后重新记录，
+    /// 因此 PREPARE、FIELD_LIST、INIT_DB、PING 等命令的结束包不会带上一条语句的警告数。
+    warning_count: AtomicU16,
 }
 
 impl ConnectionState {
@@ -170,8 +180,15 @@ impl ConnectionState {
             version,
             peer_host,
             disconnect: CancellationToken::new(),
+            stmt_fixup: StmtExecuteFixup::new(),
+            warning_count: AtomicU16::new(0),
         }
     }
+    /// 命令开始：连接级警告数只属于本次命令，先清零。
+    fn begin_command(&self) {
+        self.warning_count.store(0, Ordering::Relaxed);
+    }
+
     fn begin_query(&self, sql: &str) -> io::Result<ProtocolStatement<'_>> {
         let statement = self.connection.begin(sql).ok_or_else(connection_killed)?;
         *lock_mutex(&self.write_cancel) = Some(statement.cancel().cancelled());
@@ -236,6 +253,9 @@ where
         auth_data: &[u8],
     ) -> bool {
         let Ok(user) = std::str::from_utf8(username) else {
+            self.state
+                .backend
+                .on_connection_event(ConnectionEvent::Rejected(RejectReason::Invalid));
             return false;
         };
         let cred = Credential {
@@ -247,6 +267,9 @@ where
             auth_data: auth_data.to_vec(),
         };
         let Ok(principal) = self.state.backend.authenticate(&cred).await else {
+            self.state
+                .backend
+                .on_connection_event(ConnectionEvent::Rejected(RejectReason::AccessDenied));
             return false;
         };
         let options = SessionOptions {
@@ -270,44 +293,55 @@ where
                 self.state.handshake_pending.store(true, Ordering::Relaxed);
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                self.state
+                    .backend
+                    .on_connection_event(ConnectionEvent::Rejected(session_open_reject_reason(
+                        &error,
+                    )));
+                false
+            }
         }
     }
 
     async fn on_prepare<'a>(
         &'a mut self,
-        _query: &'a str,
+        query: &'a str,
         info: StatementMetaWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        info.error(
-            opensrv_mysql::ErrorKind::ER_UNKNOWN_COM_ERROR,
-            &b"Unknown command"[..],
-        )
-        .await?;
-        Ok(())
+        self.state.begin_command();
+        respond(&self.state, run_prepare(&self.state, query, info)).await
     }
 
     async fn on_execute<'a>(
         &'a mut self,
-        _id: u32,
-        _params: ParamParser<'a>,
+        id: u32,
+        params: ParamParser<'a>,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        results
-            .error(
-                opensrv_mysql::ErrorKind::ER_UNKNOWN_COM_ERROR,
-                &b"Unknown command"[..],
-            )
-            .await
+        self.state.begin_command();
+        respond(&self.state, run_execute(&self.state, id, params, results)).await
     }
 
-    async fn on_close(&mut self, _stmt: u32) {}
+    async fn on_close(&mut self, stmt: u32) {
+        self.state.begin_command();
+        self.state.stmt_fixup.forget(stmt);
+        let session = lock_mutex(&self.state.session).as_ref().copied();
+        if let Some(session) = session {
+            let _ = self
+                .state
+                .backend
+                .close_prepared(&session, StmtId(stmt))
+                .await;
+        }
+    }
 
     async fn on_query<'a>(
         &'a mut self,
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        self.state.begin_command();
         respond(&self.state, run_query(&self.state, query, results)).await
     }
 
@@ -315,6 +349,7 @@ where
         &'a mut self,
         results: QueryResultWriter<'a, W>,
     ) -> io::Result<()> {
+        // on_query 会清零警告数。
         self.on_query("SHOW PROCESSLIST", results).await
     }
 
@@ -323,6 +358,7 @@ where
         id: u32,
         writer: ProcessKillWriter<'a, W>,
     ) -> io::Result<()> {
+        self.state.begin_command();
         respond(&self.state, run_process_kill(&self.state, id, writer)).await
     }
 
@@ -332,6 +368,7 @@ where
         wildcard: &'a str,
         writer: ListFieldsWriter<'a, W>,
     ) -> io::Result<()> {
+        self.state.begin_command();
         match list_fields(&self.state, table, wildcard).await {
             Ok(columns) => writer.finish(&columns).await,
             Err(error) => {
@@ -347,6 +384,7 @@ where
         schema: &'a str,
         writer: InitWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        self.state.begin_command();
         respond(&self.state, run_init_db(&self.state, schema, writer)).await
     }
 }
@@ -425,7 +463,15 @@ where
     W: AsyncWrite + Send + Unpin,
 {
     let sql = format!("KILL CONNECTION {id}");
-    let mut statement = state.begin_query(&sql)?;
+    let mut account = StatementAccount::start(state, &sql);
+    let mut statement = match state.begin_query(&sql) {
+        Ok(statement) => statement,
+        Err(error) => {
+            account.settle(QueryStatus::Cancelled);
+            return Err(error);
+        }
+    };
+    account.arm(statement.cancel().clone());
     let session = *lock_mutex(&state.session);
     let result = if let Some(session) = session {
         tokio::select! {
@@ -444,8 +490,13 @@ where
         result
     };
     match result {
-        Ok(_) => writer.ok().await,
+        Ok(_) => {
+            writer.ok().await?;
+            account.settle(QueryStatus::Ok);
+            Ok(())
+        }
         Err(error) => {
+            account.settle_error(&error);
             writer
                 .error(writer_error_kind(&error), wire_message(&error))
                 .await
@@ -585,6 +636,599 @@ fn wire_message(error: &Error) -> &[u8] {
     }
 }
 
+/// 一条语句的协议层计数守卫。析构时记一次终态，提前返回和任务被丢掉也会记账。
+struct StatementAccount {
+    backend: Arc<dyn QueryBackend>,
+    kind: StmtKind,
+    started: tokio::time::Instant,
+    status: Option<QueryStatus>,
+    disconnect: CancellationToken,
+    closing: ShutdownSignal,
+    cancel: Option<ShutdownSignal>,
+}
+
+impl StatementAccount {
+    fn start(state: &ConnectionState, sql: &str) -> Self {
+        Self {
+            backend: Arc::clone(&state.backend),
+            kind: ferrolap_sql::statement_kind(sql),
+            started: tokio::time::Instant::now(),
+            status: None,
+            disconnect: state.disconnect.clone(),
+            closing: state.connection.closing().clone(),
+            cancel: None,
+        }
+    }
+
+    /// 多语句拆开后，按这一条的文本重新分类。
+    fn retarget(&mut self, sql: &str) {
+        self.kind = ferrolap_sql::statement_kind(sql);
+    }
+
+    fn arm(&mut self, cancel: ShutdownSignal) {
+        self.cancel = Some(cancel);
+    }
+
+    fn settle(&mut self, status: QueryStatus) {
+        self.status = Some(status);
+    }
+
+    fn settle_error(&mut self, error: &Error) {
+        self.settle(OpsMetrics::query_status(error.kind()));
+    }
+
+    fn cancelled(&self) -> bool {
+        self.disconnect.is_cancelled()
+            || self.closing.is_requested()
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(ShutdownSignal::is_requested)
+    }
+}
+
+impl Drop for StatementAccount {
+    fn drop(&mut self) {
+        let status = self.status.unwrap_or(if self.cancelled() {
+            QueryStatus::Cancelled
+        } else {
+            QueryStatus::Error
+        });
+        self.backend.on_statement_finished(
+            WireProtocol::Mysql,
+            self.kind,
+            status,
+            self.started.elapsed(),
+        );
+    }
+}
+
+async fn run_prepare<W>(
+    state: &ConnectionState,
+    query: &str,
+    info: StatementMetaWriter<'_, W>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    let mut account = StatementAccount::start(state, query);
+    let mut statement = match state.begin_query(query) {
+        Ok(statement) => statement,
+        Err(error) => {
+            account.settle(QueryStatus::Cancelled);
+            return Err(error);
+        }
+    };
+    account.arm(statement.cancel().clone());
+    let session = lock_mutex(&state.session).as_ref().copied();
+    let Some(session) = session else {
+        let error = Error::internal("COM_STMT_PREPARE received before a session was opened");
+        account.settle_error(&error);
+        let _ = statement.finish();
+        return info
+            .error(writer_error_kind(&error), wire_message(&error))
+            .await;
+    };
+    let output = tokio::select! {
+        biased;
+        () = statement.cancel().cancelled() => Err(interrupted()),
+        result = state.backend.prepare(&session, query) => result,
+    };
+    if statement.finish() {
+        let error = interrupted();
+        account.settle(QueryStatus::Cancelled);
+        return info
+            .error(writer_error_kind(&error), wire_message(&error))
+            .await;
+    }
+    match output {
+        Ok(prepared) => {
+            let params = placeholder_param_columns(prepared.param_count);
+            let columns = match opensrv_columns(prepared.columns.as_ref(), "") {
+                Ok(columns) => columns,
+                Err(error) => {
+                    account.settle_error(&error);
+                    return info
+                        .error(writer_error_kind(&error), wire_message(&error))
+                        .await;
+                }
+            };
+            state
+                .stmt_fixup
+                .record_prepare(prepared.id.0, prepared.param_count);
+            info.reply(prepared.id.0, &params, &columns).await?;
+            account.settle(QueryStatus::Ok);
+            Ok(())
+        }
+        Err(error) => {
+            account.settle_error(&error);
+            info.error(writer_error_kind(&error), wire_message(&error))
+                .await
+        }
+    }
+}
+
+async fn run_execute<W>(
+    state: &ConnectionState,
+    id: u32,
+    params: ParamParser<'_>,
+    results: QueryResultWriter<'_, W>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    let sql = format!("/* COM_STMT_EXECUTE {id} */");
+    let mut account = StatementAccount::start(state, &sql);
+    let mut statement = match state.begin_query(&sql) {
+        Ok(statement) => statement,
+        Err(error) => {
+            account.settle(QueryStatus::Cancelled);
+            return Err(error);
+        }
+    };
+    account.arm(statement.cancel().clone());
+    let session = lock_mutex(&state.session).as_ref().copied();
+    let Some(session) = session else {
+        return write_statement_error(
+            results,
+            &mut statement,
+            &mut account,
+            &Error::internal("COM_STMT_EXECUTE received before a session was opened"),
+        )
+        .await;
+    };
+    if state.stmt_fixup.take_missing_type_error(id) {
+        return write_statement_error(
+            results,
+            &mut statement,
+            &mut account,
+            &Error::invalid_argument(
+                "prepared statement parameter types are required when any parameter is non-NULL",
+            ),
+        )
+        .await;
+    }
+    let bound = match map_execute_params(params) {
+        Ok(bound) => bound,
+        Err(error) => {
+            return write_statement_error(results, &mut statement, &mut account, &error).await;
+        }
+    };
+    let output = tokio::select! {
+        biased;
+        () = statement.cancel().cancelled() => Err(interrupted()),
+        result = state.backend.execute_prepared(&session, StmtId(id), bound) => result,
+    };
+    record_warning_count(state, &session);
+    match output {
+        Ok(output) => {
+            write_output_typed(results, output, false, &mut statement, &mut account).await?;
+            Ok(())
+        }
+        Err(error) => write_statement_error(results, &mut statement, &mut account, &error).await,
+    }
+}
+
+fn placeholder_param_columns(param_count: u16) -> Vec<Column> {
+    (0..param_count)
+        .map(|index| Column {
+            table: String::new(),
+            column: format!("?{}", index + 1),
+            collen: 0,
+            coltype: ColumnType::MYSQL_TYPE_VAR_STRING,
+            colflags: ColumnFlags::empty(),
+            charset: 45,
+            decimals: 0,
+        })
+        .collect()
+}
+
+fn map_execute_params(params: ParamParser<'_>) -> Result<Vec<ScalarParam>> {
+    let mut bound = Vec::new();
+    for param in params {
+        bound.push(map_param_value(param)?);
+    }
+    Ok(bound)
+}
+
+fn map_param_value(param: ParamValue<'_>) -> Result<ScalarParam> {
+    match param.value.into_inner() {
+        ValueInner::NULL => Ok(ScalarParam::Null),
+        ValueInner::Int(value) => Ok(ScalarParam::Int64(value)),
+        ValueInner::UInt(value) => {
+            if value > i64::MAX as u64 {
+                Err(Error::unsupported(format!(
+                    "prepared parameter unsigned value {value} exceeds Int64"
+                )))
+            } else {
+                Ok(ScalarParam::Int64(value as i64))
+            }
+        }
+        ValueInner::Bytes(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => Ok(ScalarParam::Utf8(text.to_owned())),
+            Err(_) => Ok(ScalarParam::Binary(bytes.to_vec())),
+        },
+        ValueInner::Double(value) => Ok(ScalarParam::Float64(value)),
+        ValueInner::Date(bytes) => Ok(ScalarParam::Date(decode_mysql_date(bytes)?)),
+        ValueInner::Time(_) => Err(Error::unsupported(
+            "prepared parameter type TIME is not supported",
+        )),
+        ValueInner::Datetime(bytes) => Ok(ScalarParam::Datetime(decode_mysql_datetime(bytes)?)),
+    }
+}
+
+const MYSQL_DATE_MIN_YEAR: i64 = 1000;
+const MYSQL_DATE_MAX_YEAR: i64 = 9999;
+
+fn decode_mysql_date(bytes: &[u8]) -> Result<i32> {
+    if bytes.is_empty() {
+        return Err(Error::unsupported(
+            "prepared parameter DATE zero date is not supported",
+        ));
+    }
+    if bytes.len() != 4 {
+        return Err(Error::invalid_argument(format!(
+            "prepared parameter DATE payload length {} is invalid",
+            bytes.len()
+        )));
+    }
+    let year = i64::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    let month = u32::from(bytes[2]);
+    let day = u32::from(bytes[3]);
+    validate_mysql_date(year, month, day)?;
+    let days = crate::resultset::days_from_civil(year, month, day);
+    i32::try_from(days).map_err(|_| {
+        Error::invalid_argument(format!(
+            "prepared parameter DATE {year:04}-{month:02}-{day:02} overflows Date32"
+        ))
+    })
+}
+
+fn decode_mysql_datetime(bytes: &[u8]) -> Result<i64> {
+    if bytes.is_empty() {
+        return Err(Error::unsupported(
+            "prepared parameter DATETIME zero value is not supported",
+        ));
+    }
+    if ![4, 7, 11].contains(&bytes.len()) {
+        return Err(Error::invalid_argument(format!(
+            "prepared parameter DATETIME/TIMESTAMP payload length {} is invalid",
+            bytes.len()
+        )));
+    }
+    let year = i64::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    let month = u32::from(bytes[2]);
+    let day = u32::from(bytes[3]);
+    validate_mysql_date(year, month, day)?;
+    let (hour, minute, second, micros) = if bytes.len() == 4 {
+        (0u32, 0u32, 0u32, 0u32)
+    } else {
+        let hour = u32::from(bytes[4]);
+        let minute = u32::from(bytes[5]);
+        let second = u32::from(bytes[6]);
+        if hour > 23 || minute > 59 || second > 59 {
+            return Err(Error::unsupported(format!(
+                "prepared parameter DATETIME/TIMESTAMP time {hour:02}:{minute:02}:{second:02} is invalid"
+            )));
+        }
+        let micros = if bytes.len() == 11 {
+            u32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]])
+        } else {
+            0
+        };
+        if micros >= 1_000_000 {
+            return Err(Error::unsupported(format!(
+                "prepared parameter DATETIME/TIMESTAMP fractional seconds {micros} are invalid"
+            )));
+        }
+        (hour, minute, second, micros)
+    };
+    let days = crate::resultset::days_from_civil(year, month, day);
+    days.checked_mul(86_400_000_000)
+        .and_then(|base| {
+            base.checked_add(
+                i64::from(hour) * 3_600_000_000
+                    + i64::from(minute) * 60_000_000
+                    + i64::from(second) * 1_000_000
+                    + i64::from(micros),
+            )
+        })
+        .ok_or_else(|| {
+            Error::invalid_argument(
+                "prepared parameter DATETIME/TIMESTAMP overflows microsecond range",
+            )
+        })
+}
+
+fn validate_mysql_date(year: i64, month: u32, day: u32) -> Result<()> {
+    if !(MYSQL_DATE_MIN_YEAR..=MYSQL_DATE_MAX_YEAR).contains(&year) {
+        return Err(Error::unsupported(format!(
+            "DATE year {year} is outside the MySQL DATE range 1000-01-01 through 9999-12-31"
+        )));
+    }
+    if !(1..=12).contains(&month) || day == 0 {
+        return Err(Error::unsupported(format!(
+            "prepared parameter DATE {year:04}-{month:02}-{day:02} is invalid"
+        )));
+    }
+    let days = crate::resultset::days_from_civil(year, month, day);
+    let (y2, m2, d2) = crate::resultset::civil_ymd(days);
+    if y2 != year || m2 != month || d2 != day {
+        return Err(Error::unsupported(format!(
+            "prepared parameter DATE {year:04}-{month:02}-{day:02} is invalid"
+        )));
+    }
+    Ok(())
+}
+
+async fn write_output_typed<'a, W>(
+    results: QueryResultWriter<'a, W>,
+    output: QueryOutput,
+    more: bool,
+    statement: &mut ProtocolStatement<'_>,
+    account: &mut StatementAccount,
+) -> io::Result<Option<QueryResultWriter<'a, W>>>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    match output {
+        QueryOutput::Affected {
+            rows,
+            last_insert_id,
+            warnings,
+        } => {
+            let ok = OkResponse {
+                affected_rows: rows,
+                last_insert_id: last_insert_id.unwrap_or(0),
+                warnings,
+                ..OkResponse::default()
+            };
+            if statement.finish() {
+                account.settle(QueryStatus::Cancelled);
+                write_error(results, &interrupted()).await?;
+                return Ok(None);
+            }
+            if more {
+                let next = results.complete_one(ok).await?;
+                account.settle(QueryStatus::Ok);
+                Ok(Some(next))
+            } else {
+                results.completed(ok).await?;
+                account.settle(QueryStatus::Ok);
+                Ok(None)
+            }
+        }
+        QueryOutput::Rows { schema, mut stream } => {
+            let columns = match opensrv_columns(schema.as_ref(), "") {
+                Ok(columns) => columns,
+                Err(error) => {
+                    write_statement_error(results, statement, account, &error).await?;
+                    return Ok(None);
+                }
+            };
+            let mut writer =
+                write_while_streaming(results.start(&columns), statement.cancel(), &mut stream)
+                    .await?;
+            let result = loop {
+                let batch = tokio::select! {
+                    biased;
+                    () = statement.cancel().cancelled() => break Err(interrupted()),
+                    batch = stream.next() => batch,
+                };
+                let Some(batch) = batch else {
+                    break Ok(());
+                };
+                let rows = match batch.and_then(|batch| typed_rows(&batch)) {
+                    Ok(rows) => rows,
+                    Err(error) => break Err(error),
+                };
+                for row in rows {
+                    if statement.cancel().is_requested() {
+                        break;
+                    }
+                    for value in row {
+                        write_typed_col(&mut writer, value)?;
+                    }
+                    write_while_streaming(writer.end_row(), statement.cancel(), &mut stream)
+                        .await?;
+                }
+            };
+            drop(stream);
+            let result = if statement.finish() {
+                Err(interrupted())
+            } else {
+                result
+            };
+            if let Err(error) = result {
+                account.settle_error(&error);
+                let mapped = map_error_kind(error.kind());
+                writer
+                    .finish_error_with(
+                        mapped.errno,
+                        mapped.sqlstate.as_bytes(),
+                        wire_message(&error),
+                    )
+                    .await?;
+                return Ok(None);
+            }
+            if more {
+                let next = writer.finish_one().await?;
+                account.settle(QueryStatus::Ok);
+                Ok(Some(next))
+            } else {
+                writer.finish().await?;
+                account.settle(QueryStatus::Ok);
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn write_typed_col<W>(writer: &mut RowWriter<'_, '_, W>, cell: MysqlCell) -> io::Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    match cell {
+        MysqlCell::Null => writer.write_col(None::<i64>),
+        MysqlCell::Bool(value) => writer.write_col(i8::from(value)),
+        MysqlCell::Int8(value) => writer.write_col(value),
+        MysqlCell::Int16(value) => writer.write_col(value),
+        MysqlCell::Int32(value) => writer.write_col(value),
+        MysqlCell::Int64(value) => writer.write_col(value),
+        MysqlCell::UInt8(value) => writer.write_col(value),
+        MysqlCell::UInt16(value) => writer.write_col(value),
+        MysqlCell::UInt32(value) => writer.write_col(value),
+        MysqlCell::UInt64(value) => writer.write_col(value),
+        MysqlCell::Float32(value) => writer.write_col(value),
+        MysqlCell::Float64(value) => writer.write_col(value),
+        MysqlCell::Bytes(value) => writer.write_col(value),
+        MysqlCell::Date(days) => writer.write_col(BinDate::from_days(days)),
+        MysqlCell::Datetime(micros) => writer.write_col(BinDateTime::from_micros(micros)),
+    }
+}
+
+/// Binary / text encoder for a MySQL `DATE` cell without pulling in chrono.
+struct BinDate {
+    year: u16,
+    month: u8,
+    day: u8,
+}
+
+impl BinDate {
+    fn from_days(days: i32) -> Self {
+        let (year, month, day) = crate::resultset::civil_ymd(i64::from(days));
+        Self {
+            year: year as u16,
+            month: month as u8,
+            day: day as u8,
+        }
+    }
+}
+
+impl ToMysqlValue for BinDate {
+    fn to_mysql_text<W: std::io::Write>(&self, w: &mut W) -> io::Result<()> {
+        let text = format!("{:04}-{:02}-{:02}", self.year, self.month, self.day);
+        write_lenenc_str(w, text.as_bytes())
+    }
+
+    fn to_mysql_bin<W: std::io::Write>(&self, w: &mut W, c: &Column) -> io::Result<()> {
+        match c.coltype {
+            ColumnType::MYSQL_TYPE_DATE => {
+                w.write_all(&[4u8])?;
+                w.write_all(&self.year.to_le_bytes())?;
+                w.write_all(&[self.month, self.day])?;
+                Ok(())
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("tried to use DATE as {:?}", c.coltype),
+            )),
+        }
+    }
+}
+
+/// Binary / text encoder for a MySQL `DATETIME` cell without pulling in chrono.
+struct BinDateTime {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    micros: u32,
+}
+
+impl BinDateTime {
+    fn from_micros(micros: i64) -> Self {
+        let days = micros.div_euclid(86_400_000_000);
+        let of_day = micros.rem_euclid(86_400_000_000);
+        let seconds = of_day / 1_000_000;
+        let fraction = (of_day % 1_000_000) as u32;
+        let (year, month, day) = crate::resultset::civil_ymd(days);
+        Self {
+            year: year as u16,
+            month: month as u8,
+            day: day as u8,
+            hour: (seconds / 3600) as u8,
+            minute: (seconds / 60 % 60) as u8,
+            second: (seconds % 60) as u8,
+            micros: fraction,
+        }
+    }
+}
+
+impl ToMysqlValue for BinDateTime {
+    fn to_mysql_text<W: std::io::Write>(&self, w: &mut W) -> io::Result<()> {
+        let mut text = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        );
+        if self.micros != 0 {
+            text.push_str(&format!(".{:06}", self.micros));
+        }
+        write_lenenc_str(w, text.as_bytes())
+    }
+
+    fn to_mysql_bin<W: std::io::Write>(&self, w: &mut W, c: &Column) -> io::Result<()> {
+        match c.coltype {
+            ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_TIMESTAMP => {
+                if self.micros != 0 {
+                    w.write_all(&[11u8])?;
+                } else {
+                    w.write_all(&[7u8])?;
+                }
+                w.write_all(&self.year.to_le_bytes())?;
+                w.write_all(&[self.month, self.day, self.hour, self.minute, self.second])?;
+                if self.micros != 0 {
+                    w.write_all(&self.micros.to_le_bytes())?;
+                }
+                Ok(())
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("tried to use DATETIME as {:?}", c.coltype),
+            )),
+        }
+    }
+}
+
+fn write_lenenc_str<W: std::io::Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
+    let len = bytes.len() as u64;
+    if len < 251 {
+        w.write_all(&[len as u8])?;
+    } else if len < 1 << 16 {
+        w.write_all(&[0xfc])?;
+        w.write_all(&(len as u16).to_le_bytes())?;
+    } else if len < 1 << 24 {
+        w.write_all(&[0xfd])?;
+        w.write_all(&(len as u32).to_le_bytes()[..3])?;
+    } else {
+        w.write_all(&[0xfe])?;
+        w.write_all(&len.to_le_bytes())?;
+    }
+    w.write_all(bytes)
+}
+
 async fn run_query<W>(
     state: &ConnectionState,
     query: &str,
@@ -593,7 +1237,15 @@ async fn run_query<W>(
 where
     W: AsyncWrite + Send + Unpin,
 {
-    let mut statement = state.begin_query(query)?;
+    let mut account = StatementAccount::start(state, query);
+    let mut statement = match state.begin_query(query) {
+        Ok(statement) => statement,
+        Err(error) => {
+            account.settle(QueryStatus::Cancelled);
+            return Err(error);
+        }
+    };
+    account.arm(statement.cancel().clone());
     let allow_multi = results
         .client_capabilities()
         .contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
@@ -602,13 +1254,14 @@ where
         let error = split
             .error
             .unwrap_or_else(|| Error::parse("expected a SQL statement"));
-        return write_statement_error(results, &mut statement, &error).await;
+        return write_statement_error(results, &mut statement, &mut account, &error).await;
     }
     let is_multi = split.statements.len() > 1 || split.error.is_some();
     if is_multi && !allow_multi {
         return write_statement_error(
             results,
             &mut statement,
+            &mut account,
             &Error::unsupported("multiple statements require CLIENT_MULTI_STATEMENTS"),
         )
         .await;
@@ -618,6 +1271,7 @@ where
         return write_statement_error(
             results,
             &mut statement,
+            &mut account,
             &Error::internal("COM_QUERY received before a session was opened"),
         )
         .await;
@@ -627,34 +1281,55 @@ where
     for (index, (sql, original)) in split.statements.iter().zip(split.originals).enumerate() {
         let more = index < last || trailing_error;
         if index > 0 {
-            statement = state.begin_query(original)?;
+            account = StatementAccount::start(state, original);
+            statement = match state.begin_query(original) {
+                Ok(statement) => statement,
+                Err(error) => {
+                    account.settle(QueryStatus::Cancelled);
+                    return Err(error);
+                }
+            };
         } else if is_multi {
             statement.set_sql(original);
+            account.retarget(original);
         }
+        account.arm(statement.cancel().clone());
         let output = tokio::select! {
             biased;
             () = statement.cancel().cancelled() => Err(interrupted()),
             result = state.backend.execute(&session, sql) => result,
         };
+        record_warning_count(state, &session);
         let more = more && !state.connection.closing().is_requested();
         match output {
-            Ok(output) => match write_output(results, output, more, &mut statement).await? {
-                Some(mut next) => {
-                    // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
-                    // 写失败即返回，剩余语句不再执行。
-                    next.flush_pending_more().await?;
-                    results = next;
+            Ok(output) => {
+                match write_output(results, output, more, &mut statement, &mut account).await? {
+                    Some(mut next) => {
+                        // 上一条的 OK / EOF 默认延后到下一个结果集才写；这里先写出，
+                        // 写失败即返回，剩余语句不再执行。
+                        next.flush_pending_more().await?;
+                        results = next;
+                    }
+                    None => return Ok(()),
                 }
-                None => return Ok(()),
-            },
+            }
             Err(error) => {
-                return write_statement_error(results, &mut statement, &error).await;
+                return write_statement_error(results, &mut statement, &mut account, &error).await;
             }
         }
     }
     if let Some(error) = split.error {
-        let mut statement = state.begin_query(split.error_sql.unwrap_or(query))?;
-        return write_statement_error(results, &mut statement, &error).await;
+        let sql = split.error_sql.unwrap_or(query);
+        account = StatementAccount::start(state, sql);
+        statement = match state.begin_query(sql) {
+            Ok(statement) => statement,
+            Err(io_error) => {
+                account.settle(QueryStatus::Cancelled);
+                return Err(io_error);
+            }
+        };
+        account.arm(statement.cancel().clone());
+        return write_statement_error(results, &mut statement, &mut account, &error).await;
     }
     Ok(())
 }
@@ -662,16 +1337,21 @@ where
 async fn write_statement_error<W>(
     results: QueryResultWriter<'_, W>,
     statement: &mut ProtocolStatement<'_>,
+    account: &mut StatementAccount,
     error: &Error,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Send + Unpin,
 {
-    if statement.finish() {
-        write_error(results, &interrupted()).await
+    let interrupted_error;
+    let reported = if statement.finish() {
+        interrupted_error = interrupted();
+        &interrupted_error
     } else {
-        write_error(results, error).await
-    }
+        error
+    };
+    account.settle_error(reported);
+    write_error(results, reported).await
 }
 
 async fn write_error<W>(results: QueryResultWriter<'_, W>, error: &Error) -> io::Result<()>
@@ -693,6 +1373,7 @@ async fn write_output<'a, W>(
     output: QueryOutput,
     more: bool,
     statement: &mut ProtocolStatement<'_>,
+    account: &mut StatementAccount,
 ) -> io::Result<Option<QueryResultWriter<'a, W>>>
 where
     W: AsyncWrite + Send + Unpin,
@@ -712,13 +1393,17 @@ where
             // 提交结束包前在活动锁内检查取消并注销。随后到达的 KILL QUERY
             // 看到的是空闲连接，即使结束包还在等待套接字可写。
             if statement.finish() {
+                account.settle(QueryStatus::Cancelled);
                 write_error(results, &interrupted()).await?;
                 return Ok(None);
             }
             if more {
-                Ok(Some(results.complete_one(ok).await?))
+                let next = results.complete_one(ok).await?;
+                account.settle(QueryStatus::Ok);
+                Ok(Some(next))
             } else {
                 results.completed(ok).await?;
+                account.settle(QueryStatus::Ok);
                 Ok(None)
             }
         }
@@ -726,7 +1411,7 @@ where
             let columns = match opensrv_columns(schema.as_ref(), "") {
                 Ok(columns) => columns,
                 Err(error) => {
-                    write_statement_error(results, statement, &error).await?;
+                    write_statement_error(results, statement, account, &error).await?;
                     return Ok(None);
                 }
             };
@@ -767,6 +1452,7 @@ where
                 result
             };
             if let Err(error) = result {
+                account.settle_error(&error);
                 let mapped = map_error_kind(error.kind());
                 writer
                     .finish_error_with(
@@ -778,9 +1464,12 @@ where
                 return Ok(None);
             }
             if more {
-                Ok(Some(writer.finish_one().await?))
+                let next = writer.finish_one().await?;
+                account.settle(QueryStatus::Ok);
+                Ok(Some(next))
             } else {
                 writer.finish().await?;
+                account.settle(QueryStatus::Ok);
                 Ok(None)
             }
         }
@@ -881,6 +1570,12 @@ impl std::fmt::Display for InterruptedReply {
 impl std::error::Error for InterruptedReply {}
 
 /// 在无缓冲的连接写端检查取消，覆盖列头、行、结束包和错误包。
+/// 记录语句执行后的会话警告数，供结束包回填。
+fn record_warning_count(state: &ConnectionState, session: &SessionHandle) {
+    let count = state.backend.session_warning_count(session);
+    state.warning_count.store(count, Ordering::Relaxed);
+}
+
 struct QueryWrite<W> {
     inner: W,
     state: Arc<ConnectionState>,
@@ -888,6 +1583,18 @@ struct QueryWrite<W> {
     continuation: bool,
     interruption: Option<(Vec<u8>, usize)>,
     interruption_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// 已决定写出、尚未写完的字节。
+    pending: Vec<u8>,
+    pending_offset: usize,
+    /// 暂存的最后一个完整包：可能是结束包，等下一个包或 flush 时再决定是否回填警告数。
+    held: Vec<u8>,
+    /// 正在拼装的包。
+    assembling: Vec<u8>,
+    assemble_need: usize,
+    /// 延迟路径：包边界上只收到部分包头（不足 4 字节）时暂存的字节，凑齐后再解析长度。
+    header_prefix: Vec<u8>,
+    /// 直写路径：包边界处已直写但不足 4 字节的包头字节。
+    direct_header: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
@@ -899,8 +1606,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        self.get_mut()
-            .poll_packet(cx, buf, |inner, cx| Pin::new(inner).poll_write(cx, buf))
+        let this = self.get_mut();
+        if this.delaying() {
+            return this.poll_write_delayed(cx, buf);
+        }
+        this.poll_packet(cx, buf, |inner, cx| Pin::new(inner).poll_write(cx, buf))
     }
 
     fn poll_write_vectored(
@@ -911,7 +1621,12 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
         let Some(header) = bufs.iter().find(|buf| !buf.is_empty()) else {
             return Poll::Ready(Ok(0));
         };
-        self.get_mut().poll_packet(cx, header, |inner, cx| {
+        let this = self.get_mut();
+        if this.delaying() {
+            let flat: Vec<u8> = bufs.iter().flat_map(|buf| buf.iter().copied()).collect();
+            return this.poll_write_delayed(cx, &flat);
+        }
+        this.poll_packet(cx, header, |inner, cx| {
             Pin::new(inner).poll_write_vectored(cx, bufs)
         })
     }
@@ -922,6 +1637,34 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let writer = self.get_mut();
+        if !writer.held.is_empty()
+            || !writer.pending.is_empty()
+            || !writer.assembling.is_empty()
+            || !writer.header_prefix.is_empty()
+        {
+            // 命令结束时 opensrv flush：此时暂存的最后一个包就是响应的最后一个包。
+            ready!(writer.poll_drain_pending(cx))?;
+            // 若仍有未拼完的包（不完整的包头或负载），它排在暂存包之后，暂存包不是最后一个包，
+            // 不能按结束包回填。
+            let incomplete = !writer.assembling.is_empty() || !writer.header_prefix.is_empty();
+            if incomplete {
+                writer.release_held_unpatched();
+            } else {
+                writer.release_held();
+            }
+            // 未拼完的字节按原样写出，不丢弃；后续字节继续属于同一个包。
+            if !writer.header_prefix.is_empty() {
+                let prefix = std::mem::take(&mut writer.header_prefix);
+                writer.pending.extend_from_slice(&prefix);
+            }
+            if !writer.assembling.is_empty() {
+                let partial = std::mem::take(&mut writer.assembling);
+                writer.pending.extend_from_slice(&partial);
+                writer.assemble_need = 0;
+            }
+            ready!(writer.poll_drain_pending(cx))?;
+            ready!(writer.poll_drain_pending(cx))?;
+        }
         ready!(Pin::new(&mut writer.inner).poll_flush(cx))?;
         // opensrv 在认证应答发出后 flush，随后才进入命令循环。
         writer
@@ -937,6 +1680,156 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for QueryWrite<W> {
 }
 
 impl<W: AsyncWrite + Unpin> QueryWrite<W> {
+    /// 有警告，或仍有暂存数据时，走延迟一个包的写出路径。
+    fn delaying(&self) -> bool {
+        self.state.warning_count.load(Ordering::Relaxed) != 0
+            || !self.held.is_empty()
+            || !self.pending.is_empty()
+            || !self.assembling.is_empty()
+            || !self.header_prefix.is_empty()
+    }
+
+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pending_offset < self.pending.len() {
+            let written = ready!(
+                Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_offset..])
+            )?;
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.pending_offset += written;
+        }
+        self.pending.clear();
+        self.pending_offset = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    /// 暂存的包已确定不是“尚未结束的最后一个包”，回填警告数后排入待写队列。
+    fn release_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let warnings = self.state.warning_count.load(Ordering::Relaxed);
+        if warnings != 0 && !self.state.handshake_pending.load(Ordering::Relaxed) {
+            patch_terminator_warnings(&mut self.held, warnings);
+        }
+        self.pending.extend_from_slice(&self.held);
+        self.held.clear();
+    }
+
+    /// 放出暂存包但不回填警告数。
+    fn release_held_unpatched(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        self.pending.extend_from_slice(&self.held);
+        self.held.clear();
+    }
+
+    /// 取消发生在逻辑消息边界时，先把暂存的完整包按取消响应的序号之前写出。
+    fn poll_interrupted_delayed(
+        &mut self,
+        cx: &mut Context<'_>,
+        header: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let deadline = self
+            .interruption_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(INTERRUPTED_WRITE_TIMEOUT)));
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "发送查询取消响应超时",
+            )));
+        }
+        ready!(self.poll_drain_pending(cx))?;
+        self.release_held();
+        ready!(self.poll_drain_pending(cx))?;
+        let (packet, offset) = self
+            .interruption
+            .get_or_insert_with(|| interrupted_packet(header[3]));
+        while *offset < packet.len() {
+            let written = ready!(Pin::new(&mut self.inner).poll_write(cx, &packet[*offset..]))?;
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            *offset += written;
+        }
+        self.interruption = None;
+        self.interruption_deadline = None;
+        Poll::Ready(Err(io::Error::other(InterruptedReply)))
+    }
+
+    fn poll_write_delayed(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        // 先尽量写出已排队的字节；写不出去时把背压传回调用方。
+        if self.pending_offset < self.pending.len() {
+            ready!(self.poll_drain_pending(cx))?;
+        }
+        let cancelled = lock_mutex(&self.state.write_cancel)
+            .as_mut()
+            .is_some_and(|wait| {
+                self.interruption_deadline.is_some() || Pin::new(wait).poll(cx).is_ready()
+            });
+        if cancelled {
+            let deadline = self
+                .interruption_deadline
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(INTERRUPTED_WRITE_TIMEOUT)));
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "发送查询取消响应超时",
+                )));
+            }
+        }
+        if cancelled
+            && self.remaining == 0
+            && !self.continuation
+            && self.header_prefix.is_empty()
+            && buf.len() >= 4
+        {
+            return self.poll_interrupted_delayed(cx, buf);
+        }
+
+        // 与直写路径相同的包边界跟踪。
+        if self.remaining == 0 {
+            // 包头可能被拆开写出：先暂存不足 4 字节的部分，凑齐后再解析长度，
+            // 不直写，避免后续字节被当成新包头。
+            let prefix = self.header_prefix.len();
+            if prefix + buf.len() < 4 {
+                self.header_prefix.extend_from_slice(buf);
+                return Poll::Ready(Ok(buf.len()));
+            }
+            let mut header = [0u8; 4];
+            header[..prefix].copy_from_slice(&self.header_prefix);
+            header[prefix..].copy_from_slice(&buf[..4 - prefix]);
+            self.header_prefix.clear();
+            let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+            self.continuation = len == opensrv_mysql::U24_MAX;
+            self.assemble_need = len + 4;
+            self.assembling.extend_from_slice(&header);
+            let rest = &buf[4 - prefix..];
+            let take = rest.len().min(len);
+            self.assembling.extend_from_slice(&rest[..take]);
+            self.remaining = len - take;
+            self.finish_assembled_packet();
+            return Poll::Ready(Ok(4 - prefix + take));
+        }
+        let take = buf.len().min(self.remaining);
+        self.assembling.extend_from_slice(&buf[..take]);
+        self.remaining -= take;
+        self.finish_assembled_packet();
+        Poll::Ready(Ok(take))
+    }
+
+    /// 当前物理包写完时，若逻辑消息也结束，则上一个暂存包后面还有包，放出它，
+    /// 并把本包暂存为新的“最后一个包”。满长块之后还有续块，逻辑消息未结束，保持拼装。
+    fn finish_assembled_packet(&mut self) {
+        if self.remaining == 0 && !self.continuation {
+            self.release_held();
+            self.held = std::mem::take(&mut self.assembling);
+            self.assemble_need = 0;
+        }
+    }
+
     fn poll_packet(
         &mut self,
         cx: &mut Context<'_>,
@@ -961,7 +1854,12 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
                 )));
             }
         }
-        if cancelled && self.remaining == 0 && !self.continuation {
+        if cancelled
+            && self.remaining == 0
+            && !self.continuation
+            && self.direct_header.is_empty()
+            && header.len() >= 4
+        {
             // 仅在逻辑消息边界用尚未写出的包的序号发送 ERR。
             // 满长块后由 opensrv 继续写同一消息，直到短包或空续包收尾。
             let (packet, offset) = self
@@ -982,13 +1880,56 @@ impl<W: AsyncWrite + Unpin> QueryWrite<W> {
         let written = ready!(write(&mut self.inner, cx))?;
         if written != 0 {
             if self.remaining == 0 {
-                let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
-                self.remaining = len + 4;
-                self.continuation = len == opensrv_mysql::U24_MAX;
+                // `header` 是本次写出内容的开头，即包边界上的包头（或其剩余部分）。
+                // 包头可能被拆开写出：累计已写出的包头字节，凑齐 4 字节后再解析长度，
+                // 避免把后续字节当成新包头。
+                let prefix = self.direct_header.len();
+                if prefix + written >= 4 && header.len() >= 4 - prefix {
+                    let mut bytes = std::mem::take(&mut self.direct_header);
+                    bytes.extend_from_slice(&header[..4 - prefix]);
+                    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]) as usize;
+                    self.continuation = len == opensrv_mysql::U24_MAX;
+                    self.remaining = (len + 4).saturating_sub(prefix + written);
+                } else {
+                    let end = header.len().min(written);
+                    self.direct_header.extend_from_slice(&header[..end]);
+                }
+            } else {
+                self.remaining = self.remaining.saturating_sub(written);
             }
-            self.remaining -= written;
         }
         Poll::Ready(Ok(written))
+    }
+}
+
+/// 若 `packet` 是结果集结束包，把其中的 warning count 改为 `warnings`。
+///
+/// - 经典 EOF 包：负载恰为 5 字节 `FE warnings(2) status(2)`。文本行以 `FE` 开头
+///   只可能是 8 字节长度编码（至少 9 字节负载），二进制行以 `00` 开头，因此不会误判。
+/// - `CLIENT_DEPRECATE_EOF` 下的结束 OK 包：负载 `FE 00 00 status(2) warnings(2)`，
+///   可带一个长度编码的 info。以 `FE` 开头的文本行若用 8 字节长度编码，负载至少 9 字节，
+///   且长度不小于 2^24，因此第 2、3 字节同时为 0 且负载不超过 8 字节的情况只可能是结束包。
+fn patch_terminator_warnings(packet: &mut [u8], warnings: u16) {
+    if packet.len() < 9 {
+        return;
+    }
+    let len = u32::from_le_bytes([packet[0], packet[1], packet[2], 0]) as usize;
+    if len == opensrv_mysql::U24_MAX || packet.len() != len + 4 {
+        return;
+    }
+    let payload = &packet[4..];
+    let bytes = warnings.to_le_bytes();
+    if payload.len() == 5 && payload[0] == 0xfe {
+        packet[5] = bytes[0];
+        packet[6] = bytes[1];
+    } else if (7..=8).contains(&payload.len())
+        && payload[0] == 0xfe
+        && payload[1] == 0x00
+        && payload[2] == 0x00
+        && (payload.len() == 7 || payload[7] == 0x00)
+    {
+        packet[9] = bytes[0];
+        packet[10] = bytes[1];
     }
 }
 
@@ -1028,6 +1969,7 @@ async fn drive_connection(
     let disconnect = state.disconnect.clone();
     let mut drive = Box::pin(async move {
         let (read, write) = tokio::io::split(stream);
+        let read = FixupRead::new(read, Arc::clone(&state_for_run.stmt_fixup));
         AsyncMysqlIntermediary::run_with_options(
             MysqlShim {
                 state: Arc::clone(&state_for_run),
@@ -1040,6 +1982,13 @@ async fn drive_connection(
                 continuation: false,
                 interruption: None,
                 interruption_deadline: None,
+                pending: Vec::new(),
+                pending_offset: 0,
+                held: Vec::new(),
+                assembling: Vec::new(),
+                assemble_need: 0,
+                header_prefix: Vec::new(),
+                direct_header: Vec::new(),
             },
             &IntermediaryOptions {
                 process_use_statement_on_query: true,
@@ -1156,6 +2105,34 @@ impl Drop for ConnectionId {
     }
 }
 
+fn session_open_reject_reason(error: &Error) -> RejectReason {
+    match error.kind() {
+        ErrorKind::AccessDenied => RejectReason::AccessDenied,
+        ErrorKind::ResourceExhausted => RejectReason::Limit,
+        ErrorKind::Cancelled => RejectReason::Closing,
+        ErrorKind::Internal if error.message() == "engine is shut down" => RejectReason::Closing,
+        _ => RejectReason::Invalid,
+    }
+}
+
+/// 连接任务持有的计数。建立时记 Accepted，Drop（含 panic 和任务被取消）记 Closed。
+struct ConnectionMetricGuard {
+    backend: Arc<dyn QueryBackend>,
+}
+
+impl ConnectionMetricGuard {
+    fn accept(backend: Arc<dyn QueryBackend>) -> Self {
+        backend.on_connection_event(ConnectionEvent::Accepted);
+        Self { backend }
+    }
+}
+
+impl Drop for ConnectionMetricGuard {
+    fn drop(&mut self) {
+        self.backend.on_connection_event(ConnectionEvent::Closed);
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     version: String,
@@ -1189,9 +2166,11 @@ async fn accept_loop(
                     break;
                 }
                 if shutdown.is_requested() {
+                    backend.on_connection_event(ConnectionEvent::Rejected(RejectReason::Closing));
                     break;
                 }
                 let Some(slot) = ConnectionSlot::try_acquire(&active, max_connections) else {
+                    backend.on_connection_event(ConnectionEvent::Rejected(RejectReason::Limit));
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => break,
@@ -1200,14 +2179,17 @@ async fn accept_loop(
                     continue;
                 };
                 let Some(connect_id) = ConnectionId::allocate() else {
+                    backend.on_connection_event(ConnectionEvent::Rejected(RejectReason::Invalid));
                     let _ = reject_connection(stream).await;
                     continue;
                 };
+                let guard = ConnectionMetricGuard::accept(Arc::clone(&backend));
                 let backend = Arc::clone(&backend);
                 let version = version.clone();
                 let shutdown = shutdown.clone();
                 let cleanups = Arc::clone(&cleanups);
                 tasks.push(tokio::spawn(async move {
+                    let _guard = guard;
                     let _slot = slot;
                     drive_connection(
                         stream,
@@ -1364,6 +2346,87 @@ mod tests {
         login.extend_from_slice(b"root\0\0mysql_native_password\0");
         send(client, 1, &login).await;
         assert_eq!(receive(client).await[0], 0);
+    }
+
+    #[test]
+    fn 列定义交给fork的charset不为零() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use ferrolap_types::{LogicalType, field_with_logical_type};
+
+        use crate::resultset::{BINARY_FLAG, UNSIGNED_FLAG};
+
+        // fork 把 charset 0 改写成 45 或 63，与 §6.5 相同，线上包分不出全传 0。
+        // 这里核对交给 Column 的值：charset 必须已经非 0，长度也按映射传递
+        // （NULL 的逻辑长度仍是 0，由 fork 在线上改写成 1024）。
+        let schema = Schema::new(vec![
+            field_with_logical_type("j", &LogicalType::Json, true),
+            field_with_logical_type("c", &LogicalType::Char { chars: 4 }, true),
+            field_with_logical_type("s", &LogicalType::String, true),
+            field_with_logical_type("v", &LogicalType::Varchar { chars: 16 }, true),
+            field_with_logical_type("b", &LogicalType::Varbinary, true),
+            field_with_logical_type("flag", &LogicalType::Boolean, true),
+            field_with_logical_type("tiny", &LogicalType::TinyInt, true),
+            field_with_logical_type("big", &LogicalType::BigInt, true),
+            field_with_logical_type("dt", &LogicalType::Date, true),
+            field_with_logical_type("stamp", &LogicalType::Datetime, true),
+            field_with_logical_type("f", &LogicalType::Float32, true),
+            field_with_logical_type("d", &LogicalType::Float64, true),
+            field_with_logical_type(
+                "n",
+                &LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                true,
+            ),
+            field_with_logical_type("id", &LogicalType::Int, true),
+            Field::new("u8", DataType::UInt8, true),
+            Field::new("u16", DataType::UInt16, true),
+            Field::new("u32", DataType::UInt32, true),
+            Field::new("u64", DataType::UInt64, true),
+            Field::new("nil", DataType::Null, true),
+        ]);
+        let columns = opensrv_columns(&schema, "").unwrap();
+        let summary: Vec<_> = columns
+            .iter()
+            .map(|column| {
+                (
+                    column.column.as_str(),
+                    column.coltype as u8,
+                    column.charset,
+                    column.collen,
+                    column.decimals,
+                    column.colflags.bits(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("j", 245, 45, 65_535, 0, 0),
+                ("c", 253, 45, 16, 0, 0),
+                ("s", 253, 45, 65_535, 0, 0),
+                ("v", 253, 45, 64, 0, 0),
+                ("b", 252, 63, 65_535, 0, BINARY_FLAG),
+                ("flag", 1, 63, 1, 0, 0),
+                ("tiny", 1, 63, 4, 0, 0),
+                ("big", 8, 63, 20, 0, 0),
+                ("dt", 10, 63, 10, 0, 0),
+                ("stamp", 12, 63, 26, 6, 0),
+                ("f", 4, 63, 12, 31, 0),
+                ("d", 5, 63, 22, 31, 0),
+                ("n", 246, 63, 10, 2, 0),
+                ("id", 3, 63, 11, 0, 0),
+                ("u8", 1, 63, 3, 0, UNSIGNED_FLAG),
+                ("u16", 2, 63, 5, 0, UNSIGNED_FLAG),
+                ("u32", 3, 63, 10, 0, UNSIGNED_FLAG),
+                ("u64", 8, 63, 20, 0, UNSIGNED_FLAG),
+                ("nil", 6, 63, 0, 0, 0),
+            ]
+        );
+        for column in &columns {
+            assert_ne!(column.charset, 0, "{}", column.column);
+        }
     }
 
     #[tokio::test]
@@ -1767,6 +2830,13 @@ mod tests {
             continuation: false,
             interruption: None,
             interruption_deadline: None,
+            pending: Vec::new(),
+            pending_offset: 0,
+            held: Vec::new(),
+            assembling: Vec::new(),
+            assemble_need: 0,
+            header_prefix: Vec::new(),
+            direct_header: Vec::new(),
         };
         let row = [8, 0, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8];
         let next_header = [5, 0, 0, 3];
@@ -1825,6 +2895,13 @@ mod tests {
             continuation: false,
             interruption: None,
             interruption_deadline: None,
+            pending: Vec::new(),
+            pending_offset: 0,
+            held: Vec::new(),
+            assembling: Vec::new(),
+            assemble_need: 0,
+            header_prefix: Vec::new(),
+            direct_header: Vec::new(),
         };
         let mut full = vec![b'x'; opensrv_mysql::U24_MAX + 4];
         full[..4].copy_from_slice(&[255, 255, 255, 255]);
@@ -1874,6 +2951,13 @@ mod tests {
             continuation: false,
             interruption: None,
             interruption_deadline: None,
+            pending: Vec::new(),
+            pending_offset: 0,
+            held: Vec::new(),
+            assembling: Vec::new(),
+            assemble_need: 0,
+            header_prefix: Vec::new(),
+            direct_header: Vec::new(),
         };
         // 完整的旧包恰好填满缓冲，后续 1317 连首字节也无法写出。
         writer.write_all(&[4, 0, 0, 1, 0, 0, 0, 0]).await.unwrap();
@@ -1951,10 +3035,12 @@ mod tests {
 
     struct RecordingBackend {
         allow: bool,
+        fail_open: bool,
         opens: AtomicUsize,
         closes: AtomicUsize,
         saw_empty_password: Mutex<bool>,
         last: Mutex<Option<Credential>>,
+        events: Mutex<Vec<&'static str>>,
     }
 
     impl RecordingBackend {
@@ -1962,13 +3048,21 @@ mod tests {
             Self::new(true)
         }
 
+        fn open_fails() -> Self {
+            let mut backend = Self::new(true);
+            backend.fail_open = true;
+            backend
+        }
+
         fn new(allow: bool) -> Self {
             Self {
                 allow,
+                fail_open: false,
                 opens: AtomicUsize::new(0),
                 closes: AtomicUsize::new(0),
                 saw_empty_password: Mutex::new(false),
                 last: Mutex::new(None),
+                events: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1992,12 +3086,27 @@ mod tests {
             }
         }
 
+        fn on_connection_event(&self, event: ConnectionEvent) {
+            let label = match event {
+                ConnectionEvent::Accepted => "accepted",
+                ConnectionEvent::Closed => "closed",
+                ConnectionEvent::Rejected(RejectReason::Closing) => "rejected-closing",
+                ConnectionEvent::Rejected(RejectReason::AccessDenied) => "rejected-denied",
+                ConnectionEvent::Rejected(RejectReason::Invalid) => "rejected-invalid",
+                ConnectionEvent::Rejected(RejectReason::Limit) => "rejected-limit",
+            };
+            self.events.lock().unwrap().push(label);
+        }
+
         async fn open_session(
             &self,
             who: Principal,
             _opts: SessionOptions,
         ) -> ferrolap_common::Result<SessionHandle> {
             assert_eq!(who.user, "root");
+            if self.fail_open {
+                return Err(Error::internal("engine is shut down"));
+            }
             let id = self.opens.fetch_add(1, Ordering::SeqCst) as u64 + 1;
             Ok(SessionHandle { id })
         }
@@ -2073,6 +3182,35 @@ mod tests {
         schedule_close(&state);
         cleanups.join_all().await;
         assert_eq!(backend.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn session_open_failure_records_the_closing_reject() {
+        let backend = Arc::new(RecordingBackend::open_fails());
+        let cleanups = CleanupRegistry::new();
+        let state = Arc::new(test_state(backend.clone(), cleanups));
+        assert!(!shim_authenticate(Arc::clone(&state), &[]).await);
+        assert_eq!(backend.opens.load(Ordering::SeqCst), 0);
+        assert!(lock_mutex(&state.session).is_none());
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            ["rejected-closing"]
+        );
+    }
+
+    #[test]
+    fn connection_guard_records_close_when_the_task_unwinds() {
+        let backend = Arc::new(RecordingBackend::allowing());
+        let guard = ConnectionMetricGuard::accept(backend.clone());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = guard;
+            panic!("connection task");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            ["accepted", "closed"]
+        );
     }
 
     #[tokio::test]
@@ -2269,5 +3407,94 @@ mod tests {
         let cleanups = CleanupRegistry::new();
         stop_connections(&shutdown, vec![task], &cleanups).await;
         assert!(finished.load(Ordering::SeqCst));
+    }
+
+    /// 评审非阻塞意见 4：延迟路径上包头被拆成不足 4 字节写出时，后续字节仍按正确的包边界解析，
+    /// 结束包照常回填警告数；flush 时未拼完的字节不会被丢弃。
+    #[tokio::test]
+    async fn followup_split_packet_header_keeps_boundaries() {
+        use tokio::io::AsyncWriteExt;
+        let (inner, mut client) = tokio::io::duplex(4096);
+        let state = Arc::new(test_state(
+            Arc::new(RecordingBackend::allowing()),
+            CleanupRegistry::new(),
+        ));
+        state.warning_count.store(3, Ordering::Relaxed);
+        let mut writer = QueryWrite {
+            inner,
+            state: Arc::clone(&state),
+            remaining: 0,
+            continuation: false,
+            interruption: None,
+            interruption_deadline: None,
+            pending: Vec::new(),
+            pending_offset: 0,
+            held: Vec::new(),
+            assembling: Vec::new(),
+            assemble_need: 0,
+            header_prefix: Vec::new(),
+            direct_header: Vec::new(),
+        };
+        let row = [3u8, 0, 0, 1, b'\x01', b'a', b'b'];
+        let eof = [5u8, 0, 0, 2, 0xfe, 0, 0, 2, 0];
+        // 行包的包头拆成 1 + 3 字节写出。
+        writer.write_all(&row[..1]).await.unwrap();
+        writer.write_all(&row[1..]).await.unwrap();
+        // EOF 包头拆成 2 + 2 字节，负载再拆开。
+        writer.write_all(&eof[..2]).await.unwrap();
+        writer.write_all(&eof[2..6]).await.unwrap();
+        writer.write_all(&eof[6..]).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut got = vec![0u8; row.len() + eof.len()];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..row.len()], &row);
+        let mut expected_eof = eof;
+        expected_eof[5] = 3;
+        assert_eq!(&got[row.len()..], &expected_eof);
+
+        // flush 发生在只收到部分包头时：已收到的字节原样写出，不丢弃。
+        writer.write_all(&row[..2]).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut partial = vec![0u8; 2];
+        client.read_exact(&mut partial).await.unwrap();
+        assert_eq!(partial, row[..2]);
+        writer.write_all(&row[2..]).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut rest = vec![0u8; row.len() - 2];
+        client.read_exact(&mut rest).await.unwrap();
+        assert_eq!(rest, row[2..]);
+    }
+
+    #[test]
+    fn followup_patches_result_terminators_only() {
+        // 经典 EOF：FE 00 00 02 00
+        let mut eof = vec![5, 0, 0, 7, 0xfe, 0, 0, 2, 0];
+        patch_terminator_warnings(&mut eof, 3);
+        assert_eq!(&eof[5..7], &[3, 0]);
+        // DEPRECATE_EOF 结束 OK：FE 00 00 02 00 00 00
+        let mut ok = vec![7, 0, 0, 9, 0xfe, 0, 0, 2, 0, 0, 0];
+        patch_terminator_warnings(&mut ok, 2);
+        assert_eq!(&ok[9..11], &[2, 0]);
+        // 带空 info 的结束 OK（8 字节负载）
+        let mut ok_info = vec![8, 0, 0, 9, 0xfe, 0, 0, 2, 0, 0, 0, 0];
+        patch_terminator_warnings(&mut ok_info, 1);
+        assert_eq!(&ok_info[9..11], &[1, 0]);
+        // 普通 OK（00 开头）不动
+        let mut plain = vec![7, 0, 0, 1, 0x00, 0, 0, 2, 0, 0, 0];
+        let before = plain.clone();
+        patch_terminator_warnings(&mut plain, 5);
+        assert_eq!(plain, before);
+        // 以 FE 开头的长字符串行（8 字节长度编码）不动
+        let mut row = vec![12, 0, 0, 3, 0xfe, 0, 0, 0, 1, 0, 0, 0, 0, b'a', b'b', b'c'];
+        let before = row.clone();
+        patch_terminator_warnings(&mut row, 5);
+        assert_eq!(row, before);
+        // ERR 包不动
+        let mut err = vec![
+            9, 0, 0, 2, 0xff, 0xd3, 0x04, b'#', b'4', b'2', b'0', b'0', b'0',
+        ];
+        let before = err.clone();
+        patch_terminator_warnings(&mut err, 5);
+        assert_eq!(err, before);
     }
 }

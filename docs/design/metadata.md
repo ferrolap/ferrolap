@@ -1,7 +1,7 @@
 # Ferrolap 分布式与元数据详细设计
 
-> **状态**：草案 **r2.12**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
-> **日期**：2026-11-27（r2.11–r2.12，UTC+8）；2026-11-21（r2.9–r2.10，UTC+8）；2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
+> **状态**：草案 **r2.13**（Draft），供项目经理 / Wei / 架构师 / 查询引擎工程师 / 存储引擎工程师 / 数据接入工程师评审
+> **日期**：2026-12-11（r2.13，UTC+8）；2026-11-27（r2.11–r2.12，UTC+8）；2026-11-21（r2.9–r2.10，UTC+8）；2026-11-20（r2.6–r2.8）；r2.5 及以前为 2026-11-13
 > **许可证**：Apache-2.0
 > **作者角色**：分布式与元数据（元数据 owner）
 > **本版依据**：
@@ -36,6 +36,7 @@
 | **r2.10** | 2026-11-21（UTC+8） | 落实 r2.9 的无 `FORCE` 空库删除与并发建表不变量。CREATE TABLE 同批 `Put` 更新后的 `c/db`（`table_epoch + 1`，`state` 仍为 `Normal`），使删库第一批的 `Expect(c/db)` 与并发建表冲突（§3.1、§3.8）。不新增键空间。 |
 | **r2.11** | 2026-11-27（UTC+8） | 按架构师 2026-11-27 裁定（`docs/design/decisions/2026-11-27-m3-leases-and-watch.md`）逐句修正过时措辞：§1.1、§1.2、§1.3 注释、§1.5、§1.10 第 4 款与 §7.1 的 MetaStore 行不再把租约、watch、`PutLeased`、`get_many` 写成「阶段 1 追加」，改为 M3 单机 redb 提供进程内语义；产品用法仍按 D4 / 阶段 1。不改语义，不新增键空间。 |
 | **r2.12** | 2026-11-27（UTC+8） | 回写架构师对 PR #65 的 C1 定案（`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`）：S13 / QE-2 将分桶哈希冻结为 `BUCKET_SCHEME_V1`；写入跨类型强制转换与 colocate 的类型族规则（以 15:40 北京时间更正为准）。存储基线改为 r3.16。Q-T13 仍开放。 |
+| **r2.13** | 2026-12-11（UTC+8） | 回写 #103：`OutcomeUnknown` 的判定分阶段。阶段 0 Committer 只认识表头，结果不明时回读 `t/head` 判定（存储 r3.29 §5.5）；重读 `x/txn/{id}` 保留为事务层与集群形态的规则。改动位置：§1.4 G9 补一句；§3.6.4「结果未知」改写、「Committer 只认识表头」补一句；§8.3 表第三行与 §8.5「表提交」行补阶段 0 说明。不新增键空间、配置键或错误码，不改 `MetaStore` 接口。 |
 
 ---
 
@@ -225,7 +226,7 @@ pub enum MetaError {
 | G6 | **revision 单调** | 同一客户端观察到的 revision 不回退 |
 | G7 | **watch 有序、不丢** | 事件按 revision 递增送达；做不到时返回 `Compacted`，不静默跳过 |
 | G8 | **租约确定性** | 租约过期判断在所有副本上结果相同（§2.7） |
-| G9 | **可判定重试** | `OutcomeUnknown` 后，调用方能通过重读判定是否已生效。手段是“**自证前置条件**”规则：每个非幂等的写批次必须包含一个 `Expect`，其本身成功会使该条件变为不成立（例如提交批次 `Expect(x/txn/{id} == Prepare 记录)`，成功后变为 Visible）。重放时得到 `Conflict`，`actual` 即可说明“已经由自己完成”。因此**不再需要 r1 的 `request_id` 去重表** |
+| G9 | **可判定重试** | `OutcomeUnknown` 后，调用方能通过重读判定是否已生效。手段是“**自证前置条件**”规则：每个非幂等的写批次必须包含一个 `Expect`，其本身成功会使该条件变为不成立（例如提交批次 `Expect(x/txn/{id} == Prepare 记录)`，成功后变为 Visible）。重放时得到 `Conflict`，`actual` 即可说明“已经由自己完成”。因此**不再需要 r1 的 `request_id` 去重表**。表提交批次同时含 `Expect(t/head/{table} == B)`，批次生效后表头不再等于 B，也满足本规则；阶段 0 Committer 据此以回读表头为准（§3.6.4） |
 
 一致性测试套件 `ferrolap-catalog::conformance` 对内存实现、redb 实现、1 节点与 3 节点 raft（含故障注入）分别运行，覆盖 G1–G4、G6–G9 和 §1.10 的适用条款，不测 G5；MVP v5 M3 验收的“`MetaStore` 一致性套件”即指此套件。
 
@@ -731,7 +732,7 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 - **label 已占用**：`begin` 返回 `AlreadyExists(Label { db, label, existing_txn, existing_state })`，`retryable=false`。MySQL 映射为 **1105 / HY000**，消息为 `label '<label>' already used by txn <id> (<state>)`。Stream Load HTTP 返回 `Label Already Exists`，`ExistingJobStatus` 按接入设计 §3.3 映射。
 - **2PC（已推迟到阶段 1）**：现有 `prepare(&TxnHandle)` 是阶段 1 占位，排除在 M1 接口冻结范围之外。阶段 1 改为 `prepare(h, pending)`，由 `pending` 携带待提交内容与 Manifest 引用，并记录 `prepared_deadline`（存储 §5.8）。
 - **label 复用 ABORTED 的条件写**：`begin` 读到 `x/lbl` 指向旧事务且旧事务为 ABORTED 时，批次为 `[Expect(x/lbl == 旧 LabelRecord 原始字节), Expect(x/txn/{旧} == 旧记录原始字节), Put(x/lbl → 新), Put(x/txn/{新} = PREPARE), Put(x/run/..)]`；旧事务记录保留到自己的过期时间。
-- **Committer 只认识表头**：label、事务状态由 `commit_extras` 提供，Committer 不再自己写 `txn` / `label` 键（已与存储 r3.15 §3.4、§5.5、§11.1 A2 / 导入侧 S2 对齐，见【S18】）。
+- **Committer 只认识表头**：label、事务状态由 `commit_extras` 提供，Committer 不再自己写 `txn` / `label` 键（已与存储 r3.15 §3.4、§5.5、§11.1 A2 / 导入侧 S2 对齐，见【S18】）。因此提交结果不明时，Committer 自己能回读判定的只有表头（见下一节「结果未知」）；`TRUNCATE` 等提交的 extras 不带事务记录，更没有 `x/txn/{id}` 可读。
 - **已发布版本**。持久的 `VISIBLE` 记录不写具体版本，`committed` 保持为空。表头和 Committer 最终返回的 `CommitResult` 是已发布版本的唯一权威。列存 Committer 在内部根据 `commit_max_retries` 处理表头冲突与 rebase（存储 §5.5）。保留 `commit_extras(&TxnHandle)`，`on_committed` 只更新内存状态和指标，其 `CommittedVersion` 来自最终的 `CommitResult`。MetaStore JSON v1 已冻结，保留 `TxnRecord.committed` 字段，读方不得依赖它。
 
 #### 3.6.4 超时、中止与恢复
@@ -740,7 +741,9 @@ pub enum MetaWrite { Put { key: MetaKey, value: Bytes }, Delete { key: MetaKey }
 - **`prepared_deadline`（存储 r3.15 A-10 / P-d）**：阶段 1 的 2PC 在 `prepare` 时写入。值为 prepare 时刻加上该事务剩余的 `txn_timeout`，且不超过从 `begin` 起算的 `stream_load_max_timeout`（30 分钟）。因此 2PC 不会把“最长事务超时”抬到超过 30 分钟，启动宽限期检查不必另加一项。
 - **`reap_expired`**（单机：本进程 `background` 调度组，间隔初始值 60 秒，与存储 r3.15 §5.8 一致；集群：持有 `sys/owner/meta-janitor` 租约的那个元数据节点）必须同时处理两类超时：已过 `deadline` 的 PREPARE，以及已过 `prepared_deadline` 的 PREPARED，均置为 `ABORTED("timeout")`。PREPARE 扫描 `x/run/`，批次为 `[Expect(x/txn == PREPARE 原始字节), Put(x/txn = ABORTED{reason}), Delete(x/run/..), Put(x/exp/..)]`；（集群）`owner` 节点已不存在 / incarnation 不同的 PREPARE 同样中止。PREPARED 不在 `x/run/`，扫描结构阶段 1 与存储对齐（例如 prepare 时写入到期索引），批次 `Expect` 为 PREPARED 原始字节。同一方法也扫描 `x/exp/` 做终态清理（§3.7）。
 - **防僵尸提交**：被中止事务的持有者稍后提交时，`Expect(x/txn == PREPARE)`（或 2PC 的 `Expect(PREPARED)`）不满足，整批不生效。
-- **结果未知**（`OutcomeUnknown`）：重读 `x/txn/{id}`：VISIBLE → 成功；PREPARE → 可以重试同一提交；PREPARED 且未过期 → 可走 2PC 提交路径；ABORTED → 失败。
+- **结果未知**（`OutcomeUnknown`）分两层判定，两层结论一致，只是依据不同：
+  - **阶段 0 Committer 以回读表头为准**（单机；存储 r3.29 §5.5「提交结果不明时的回读」）。表头与 `VISIBLE` 事务记录在同一个 `write_batch` 里写入（G1），所以表头等于本轮写入的新值即已生效，等于本轮 `Expect` 的旧值即未生效。已生效按提交成功返回；未生效返回可重试的 `Internal`，Committer 本轮不重放，由调用方 `abort` 事务（该 `abort` 同时封堵迟到的原批次，见上「防僵尸提交」）后重新发起；回读失败或表头与二者都不符返回不可重试的 `Internal`（结果不明）；表头不存在返回 `TableNotFound`。只对 `OutcomeUnknown` 回读，`Timeout` / `Unavailable` / `TooLarge` 是确定未生效，不回读。
+  - **事务层与集群形态重读 `x/txn/{id}`**（保留，不因阶段 0 的做法而取消）：VISIBLE → 成功；PREPARE → 可以重试同一提交（由调用方以同一 label 或重新发起语句完成，不在同一次 Committer 调用内重放）；PREPARED 且未过期 → 可走 2PC 提交路径；ABORTED → 失败。集群里多个提交者不共享同一把表级提交锁，回读表头可能遇到别的提交者已推进的表头，须用这条规则判定。
 
 #### 3.6.5 TxnId 的保证（回答接入 M4）
 
@@ -1316,7 +1319,7 @@ pub enum CommitOutcome {
 | --- | --- | --- |
 | Segment / Manifest 写到一半 | 未被引用的对象 | GC 按宽限期清理；事务记录 `PREPARE` 因超时或所属节点失联被 `reap_expired` 置为 `ABORTED` |
 | Snapshot 已 put，`write_batch` 未发出 | Snapshot 是孤儿 | 同上 |
-| `write_batch` 已发出，响应未收到 | 可能已提交，也可能没有（`OutcomeUnknown`） | 重读 `x/txn/{id}`：`VISIBLE` 则成功；`PREPARE` 且尚未超时则可重试同一提交；已过期则 `reap_expired` 中止；客户端用 label 重试得到确定结果 |
+| `write_batch` 已发出，响应未收到 | 可能已提交，也可能没有（`OutcomeUnknown`） | 阶段 0 Committer 以回读表头为准（等于新值 → 已提交；等于旧值 → 未提交，返回可重试错误，由调用方中止事务；二者都不是或回读失败 → 结果不明，不可重试）。事务层与集群形态重读 `x/txn/{id}`：`VISIBLE` 则成功；`PREPARE` 且尚未超时则可重试同一提交；已过期则 `reap_expired` 中止；客户端用 label 重试得到确定结果 |
 | 批次成功后、通知客户端前 | 已提交 | 客户端超时重试同一 label → `Label Already Exists` + 原事务状态 |
 
 - **防僵尸提交**：被中止事务的持有者稍后提交时，`Expect(x/txn == PREPARE)` 不满足，整批不生效（§3.6.4）。
@@ -1333,7 +1336,7 @@ pub enum CommitOutcome {
 | 层 | 机制 |
 | --- | --- |
 | MetaStore 写 | 自证前置条件（§1.4 G9）；`LogEntryDiscarded` 映射为 `OutcomeUnknown`，重读判定 |
-| 表提交 | `x/txn/{id}` + `Expect(PREPARE 原始字节)`：已 `VISIBLE` 视为成功重放 |
+| 表提交 | `x/txn/{id}` + `Expect(PREPARE 原始字节)`：已 `VISIBLE` 视为成功重放；阶段 0 Committer 另以回读表头判定（§3.6.4） |
 | 用户导入 | Stream Load label（保留 3 天）；`INSERT` 无 label，失败由用户决定是否重试 |
 | 对象写 | 文件名唯一，旧对象成为孤儿 |
 

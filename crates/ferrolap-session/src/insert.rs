@@ -10,7 +10,7 @@ use ferrolap_protocol::QueryOutput;
 use ferrolap_query::{QueryCatalog, QueryContext};
 use ferrolap_storage_api::{
     CheckedCommitter, CommitOutcome, PendingCommit, TableWriter, WriteOptions, WriteSource,
-    ensure_phase0_write,
+    ensure_table_write,
 };
 use futures::FutureExt;
 use sqlparser::ast::{Insert, TableObject};
@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::background::Background;
 use super::cleanup::CleanupSender;
-use super::manifest_merge::ManifestMergeWake;
+use super::compaction::PostCommitWake;
 use super::{EmbeddedSession, run_cancellable};
 
 impl EmbeddedSession<'_> {
@@ -44,8 +44,37 @@ impl EmbeddedSession<'_> {
                 Some(db.as_ident().ok_or_else(invalid_target)?.value.as_str()),
                 name,
             ),
+            [catalog, _ns, _table] => {
+                let catalog = catalog
+                    .as_ident()
+                    .map(|ident| ident.value.as_str())
+                    .unwrap_or("");
+                if engine
+                    .catalog
+                    .get_external_catalog(catalog)
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::unsupported(
+                        "INSERT INTO an external catalog table is unsupported in M9",
+                    ));
+                }
+                return Err(invalid_target());
+            }
             _ => return Err(invalid_target()),
         };
+        if let Some(db_name) = db
+            && (db_name.contains(":::")
+                || engine
+                    .catalog
+                    .get_external_catalog(db_name)
+                    .await?
+                    .is_some())
+        {
+            return Err(Error::unsupported(
+                "INSERT INTO an external catalog table is unsupported in M9",
+            ));
+        }
         let db =
             db.ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
         let name = &name.as_ident().ok_or_else(invalid_target)?.value;
@@ -65,7 +94,7 @@ impl EmbeddedSession<'_> {
                         format!("table '{db}.{name}' not found"),
                     )
                 })?;
-            ensure_phase0_write(&table)?;
+            ensure_table_write(&table)?;
             let now = Instant::now();
             let timeout = deadline
                 .saturating_duration_since(now)
@@ -103,19 +132,33 @@ impl EmbeddedSession<'_> {
         let query_id = ctx.query_id;
         let result = run_cancellable(cancel.clone(), deadline, async {
             let handle = engine.format.open(&table, engine.objects.clone())?;
-            transaction.writer = Some(
-                handle
-                    .writer(
-                        transaction.handle().txn(),
-                        WriteOptions {
-                            expected_schema_version: table.schema_version,
-                            source: WriteSource::Insert,
-                            memory_quota: None,
-                            deadline: ctx.deadline,
-                        },
-                    )
-                    .await?,
-            );
+            let writer = handle
+                .writer(
+                    transaction.handle().txn(),
+                    WriteOptions {
+                        expected_schema_version: table.schema_version,
+                        source: WriteSource::Insert,
+                        memory_quota: None,
+                        deadline: ctx.deadline,
+                    },
+                )
+                .await;
+            transaction.writer = Some(match writer {
+                Ok(writer) => writer,
+                Err(error) => {
+                    // A storage engine that still rejects primary-key writes
+                    // fails here, before the source is bound. A FILES()
+                    // source that is itself rejected keeps its own error, as
+                    // it does when the writer opens.
+                    if let Some(source) = insert.source.as_deref()
+                        && source_uses_files(source)
+                        && let Err(files_error) = engine.executor.check_insert_files(&insert)
+                    {
+                        return Err(files_error);
+                    }
+                    return Err(error);
+                }
+            });
             Box::pin(engine.executor.stage_insert_with_variables(
                 insert,
                 ctx,
@@ -142,6 +185,7 @@ impl EmbeddedSession<'_> {
                 // runs detached from this request and owns the transaction.
                 let gate = Arc::new(PublishGate::default());
                 engine.spawn_manifest_merge_loop();
+                engine.spawn_compaction_loop();
                 let task = engine.background.spawn(publish_detached(DetachedPublish {
                     committer: engine.committer.clone(),
                     table: table.id,
@@ -150,7 +194,7 @@ impl EmbeddedSession<'_> {
                     gate: gate.clone(),
                     cancel: cancel.clone(),
                     deadline,
-                    wake: engine.manifest_merge_wake(),
+                    wake: engine.post_commit_wake(),
                 }));
                 return await_publish(cancel, deadline, &gate, task).await;
             }
@@ -165,8 +209,13 @@ impl EmbeddedSession<'_> {
                             engine.transactions.commit_extras(transaction.handle()),
                             &|| {
                                 #[cfg(test)]
-                                if let Some(hook) = &engine.before_insert_publish {
-                                    hook(engine, query_id);
+                                {
+                                    engine
+                                        .insert_publish_count
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    if let Some(hook) = &engine.before_insert_publish {
+                                        hook(engine, query_id);
+                                    }
                                 }
                                 if Instant::now() >= deadline {
                                     return Err(Error::new(
@@ -192,6 +241,7 @@ impl EmbeddedSession<'_> {
                                 .transactions
                                 .on_committed(handle, &(&committed).into());
                             engine.schedule_manifest_merge(table.id);
+                            engine.schedule_data_compaction(table.id);
                             Ok(QueryOutput::Affected {
                                 rows: affected,
                                 last_insert_id: None,
@@ -295,7 +345,7 @@ struct DetachedPublish {
     gate: Arc<PublishGate>,
     cancel: CancellationToken,
     deadline: Instant,
-    wake: ManifestMergeWake,
+    wake: PostCommitWake,
 }
 
 async fn publish_detached(job: DetachedPublish) -> Result<QueryOutput> {
@@ -430,3 +480,33 @@ impl Drop for InsertTransaction {
 #[cfg(test)]
 #[path = "insert_tests.rs"]
 mod tests;
+
+/// Whether the INSERT source reads from FILES() anywhere.
+fn source_uses_files(query: &sqlparser::ast::Query) -> bool {
+    use std::ops::ControlFlow;
+
+    use sqlparser::ast::{TableFactor, Visit, Visitor};
+
+    struct Find;
+    impl Visitor for Find {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table {
+                name,
+                args: Some(_),
+                ..
+            } = factor
+                && name
+                    .0
+                    .last()
+                    .and_then(|part| part.as_ident())
+                    .is_some_and(|ident| ident.value.eq_ignore_ascii_case("files"))
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    matches!(query.visit(&mut Find), ControlFlow::Break(()))
+}

@@ -1,0 +1,7 @@
+is_tables_views rows=7 cols=3
+is_columns_orders_key_scale rows=3 cols=5
+show_full_columns_orders rows=3 cols=9
+desc_orders rows=3 cols=6
+is_columns_integer_scale rows=7 cols=4
+is_columns_orders_full rows=3 cols=22
+wrote /workspace/ferrolap-m7-jdbc-database-metadata-coverage-impl-retest-logs/direct-checks.json

@@ -12,14 +12,16 @@ description = "ferrolapd process. Phase 0 loads config, assembles frontends, and
 clap = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
+ferrolap-http = { workspace = true }
 ferrolap-meta-local = { workspace = true }
 ferrolap-protocol = { workspace = true }
 ferrolap-protocol-mysql = { workspace = true }
 ferrolap-session = { workspace = true }
 ferrolap-storage-api = { workspace = true }
 ferrolap-storage-columnar = { workspace = true }
+ferrolap-storage-row = { workspace = true }
 object_store = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 arrow = { workspace = true }
@@ -33,6 +35,7 @@ ferrolap-session = { workspace = true }
 ferrolap-storage-api = { workspace = true, features = ["conformance"] }
 ferrolap-types = { workspace = true }
 futures = { workspace = true }
+parquet = { workspace = true }
 tokio = { workspace = true }
 
 [[bin]]

@@ -175,7 +175,9 @@ pub(super) fn session_context(config: SessionConfig, runtime: Arc<RuntimeEnv>) -
         .with_config(config)
         .with_runtime_env(runtime)
         .with_default_features()
-        .with_optimizer_rules(rules);
+        .with_optimizer_rules(rules)
+        // 放在默认物理规则之后，避免后续规则拆掉左子节点上的守卫。
+        .with_physical_optimizer_rule(Arc::new(crate::nlj_spill::NljBuildExhaustionRule));
     // 在 TypeCoercion 之前标记原始字符串常量，避免折叠成浮点字面量后被裁剪。
     let analyzer = builder.analyzer().get_or_insert_with(Analyzer::default);
     analyzer.rules.insert(0, Arc::new(MarkStringFloatConstants));

@@ -18,6 +18,7 @@
 mod backend;
 mod codec;
 mod commit;
+mod compaction;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 mod create;
@@ -32,6 +33,7 @@ mod manifest_merge;
 mod mem;
 mod mem_commit;
 mod mem_lookup;
+mod multi_format;
 mod phase0;
 mod predicate;
 mod prune;
@@ -50,6 +52,12 @@ pub use commit::{
     CheckedCommitter, CommitOp, CommitOutcome, CommitResult, Committer, FileChanges, PendingCommit,
     RejectingCommitter, SnapshotDiff, WriteOptions, WriteSource, WriteStats,
 };
+pub use compaction::{
+    CompactionCandidate, CompactionGroup, CompactionParams, CompactionReplacePlan,
+    ROW_COMPACTION_MIN_PK_INDEXES, ROW_COMPACTION_MIN_SEGMENTS, columnar_data_files,
+    pk_index_files, plan_compaction_replace, row_segment_files, select_compaction_group,
+    select_row_compaction_files, size_tier,
+};
 pub use create::{check_create_age, initial_head_extras, prefix_from_snapshot_path, snapshot_path};
 pub use ddl::{DdlExecutor, DdlOutcome};
 pub use ferrolap_common::Version;
@@ -60,8 +68,10 @@ pub use format::{
     conform_write_batch,
 };
 pub use gc::{
-    DropGcStats, GcContext, SnapshotPinGuard, SnapshotPinRegistry, TableGcStats,
-    UnownedPrefixGcStats, collect_drop_gc, collect_table_gc, collect_unowned_prefix_gc,
+    DropGcStats, GcContext, LOAD_ERROR_LOG_DIR, LOAD_ERROR_LOG_RETENTION, SnapshotPinGuard,
+    SnapshotPinRegistry, TableGcStats, UnownedPrefixGcStats, collect_drop_gc, collect_table_gc,
+    collect_unowned_prefix_gc, delete_expired_load_error_logs, is_load_error_log_object,
+    load_error_log_expired, load_error_log_path,
 };
 pub use head::EngineKind;
 pub use local::DurableLocalFileSystem;
@@ -82,9 +92,15 @@ pub use manifest_merge::{
     write_merged_manifest,
 };
 
+mod mem_unique;
+
 pub use mem::MemEngine;
-pub use mem_commit::{AfterHeadRead, CommitHooks, MemCommitter};
-pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write};
+pub use mem_commit::{
+    AfterHeadRead, CommitHooks, MemCommitter, extra_commit_hooks, with_extra_commit_hooks,
+};
+pub use mem_unique::MemInsertUniqueCommitter;
+pub use multi_format::MultiFormat;
+pub use phase0::{PHASE0_PK_UNIQUE_WRITE, ensure_phase0_write, ensure_table_write};
 pub use predicate::{
     AggPushdown, AggPushdownResult, BucketId, BucketSet, CmpOp, FileColumnStats, PlannedFile,
     Precision, PruningMetrics, PushdownKind, RuntimeFilterHandle, STORAGE_OBJECT_STORE_URL, Scalar,

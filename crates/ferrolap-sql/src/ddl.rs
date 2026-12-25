@@ -1,15 +1,18 @@
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use ferrolap_catalog::{
-    BucketScheme, ColumnMeta, Ddl, KeysType, Orientation, TableDefinition, TableName,
-    ViewDefinition,
+    AddColumnDefinition, BucketScheme, ColumnMeta, ColumnPosition, Ddl,
+    EXTERNAL_CATALOG_PROPERTY_KEYS, ExternalCatalogKind, KeysType, Orientation, TableDefinition,
+    TableName, ViewDefinition, validate_external_catalog_properties,
 };
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
-    CharacterLength, ColumnDef, ColumnOption, CreateTableOptions, DataType, ExactNumberInfo,
-    ObjectName, ObjectType, Statement, TableConstraint, Visit, Visitor,
+    AlterTable, AlterTableOperation, CharacterLength, ColumnDef, ColumnOption, CreateTableOptions,
+    DataType, ExactNumberInfo, ObjectName, ObjectType, Statement, TableConstraint, Visit, Visitor,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -65,16 +68,27 @@ pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
         type Break = Error;
 
         fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Error> {
-            let (_, feature, stage) = match statement {
-                Statement::Update(_) => UPDATE,
-                Statement::Delete(_) => DELETE,
-                Statement::Insert(insert) if insert.overwrite => INSERT_OVERWRITE,
+            match statement {
+                Statement::Update(update) => {
+                    if let Err(error) = validate_simple_update(update) {
+                        return ControlFlow::Break(error);
+                    }
+                    ControlFlow::Continue(())
+                }
+                Statement::Delete(delete) => {
+                    if let Err(error) = validate_simple_delete(delete) {
+                        return ControlFlow::Break(error);
+                    }
+                    ControlFlow::Continue(())
+                }
+                Statement::Insert(insert) if insert.overwrite => {
+                    ControlFlow::Break(unsupported(INSERT_OVERWRITE.1, INSERT_OVERWRITE.2))
+                }
                 Statement::Directory {
                     overwrite: true, ..
-                } => INSERT_OVERWRITE,
-                _ => return ControlFlow::Continue(()),
-            };
-            ControlFlow::Break(unsupported(feature, stage))
+                } => ControlFlow::Break(unsupported(INSERT_OVERWRITE.1, INSERT_OVERWRITE.2)),
+                _ => ControlFlow::Continue(()),
+            }
         }
     }
 
@@ -85,36 +99,132 @@ pub(super) fn validate_sql(statement: &Statement) -> Result<()> {
     }
 }
 
+fn validate_simple_update(update: &sqlparser::ast::Update) -> Result<()> {
+    if update.returning.is_some() {
+        return Err(unsupported(UPDATE.1, UPDATE.2));
+    }
+    if update.from.is_some() || !update.table.joins.is_empty() {
+        return Err(unsupported(
+            UPDATE.1,
+            "no JOIN in UPDATE; phase 1 is primary-key equality only",
+        ));
+    }
+    if update.selection.is_none() {
+        return Err(unsupported(
+            UPDATE.1,
+            "UPDATE requires a WHERE primary-key predicate",
+        ));
+    }
+    if update.limit.is_some() || !update.order_by.is_empty() {
+        return Err(unsupported(
+            UPDATE.1,
+            "no LIMIT in UPDATE; phase 1 is primary-key equality only",
+        ));
+    }
+    if selection_has_subquery(update.selection.as_ref()) {
+        return Err(unsupported(
+            UPDATE.1,
+            "no subquery in UPDATE; phase 1 is primary-key equality only",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_simple_delete(delete: &sqlparser::ast::Delete) -> Result<()> {
+    if delete.returning.is_some() {
+        return Err(unsupported(DELETE.1, DELETE.2));
+    }
+    if delete
+        .using
+        .as_ref()
+        .is_some_and(|tables| !tables.is_empty())
+        || !delete.tables.is_empty()
+    {
+        return Err(unsupported(
+            DELETE.1,
+            "no JOIN in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    if delete_from_has_join(delete) {
+        return Err(unsupported(
+            DELETE.1,
+            "no JOIN in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    if delete.selection.is_none() {
+        return Err(unsupported(
+            DELETE.1,
+            "DELETE requires a WHERE primary-key predicate",
+        ));
+    }
+    if delete.limit.is_some() || !delete.order_by.is_empty() {
+        return Err(unsupported(
+            DELETE.1,
+            "no LIMIT in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    if selection_has_subquery(delete.selection.as_ref()) {
+        return Err(unsupported(
+            DELETE.1,
+            "no subquery in DELETE; phase 1 is primary-key equality only",
+        ));
+    }
+    Ok(())
+}
+
+fn delete_from_has_join(delete: &sqlparser::ast::Delete) -> bool {
+    use sqlparser::ast::FromTable;
+    let tables = match &delete.from {
+        FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+    };
+    tables.len() != 1 || !tables[0].joins.is_empty()
+}
+
+fn selection_has_subquery(selection: Option<&sqlparser::ast::Expr>) -> bool {
+    use sqlparser::ast::{Expr, Visit as _};
+    struct SubqueryFinder;
+    impl Visitor for SubqueryFinder {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &sqlparser::ast::Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    match selection {
+        Some(expr) => matches!(expr.visit(&mut SubqueryFinder), ControlFlow::Break(())),
+        None => false,
+    }
+}
+
 pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
+    if words_match(parser, &["ALTER", "TABLE"]) {
+        assert!(consume_words(parser, &["ALTER", "TABLE"]));
+        return Some(alter_table(parser));
+    }
     for (words, feature, stage) in [
+        (&["CREATE", "INDEX"][..], "CREATE INDEX", "phase 2"),
         (
-            &["ALTER", "TABLE"][..],
-            "ALTER TABLE",
-            "phase 0 unsupported; ADD/DROP COLUMN may be supported in M7",
-        ),
-        (&["CREATE", "INDEX"], "CREATE INDEX", "phase 2"),
-        (
-            &["CREATE", "UNIQUE", "INDEX"],
+            &["CREATE", "UNIQUE", "INDEX"][..],
             "CREATE UNIQUE INDEX",
             SECONDARY_UNIQUE_STAGE,
         ),
         (
-            &["CREATE", "MATERIALIZED", "VIEW"],
+            &["CREATE", "MATERIALIZED", "VIEW"][..],
             "CREATE MATERIALIZED VIEW",
             "phase 4",
         ),
         (
-            &["CREATE", "DYNAMIC", "TABLE"],
+            &["CREATE", "DYNAMIC", "TABLE"][..],
             "CREATE DYNAMIC TABLE",
             "phase 4",
         ),
-        (
-            &["CREATE", "EXTERNAL", "CATALOG"],
-            "CREATE EXTERNAL CATALOG",
-            "optional M9 (phase 0) for read-only external catalogs",
-        ),
-        UPDATE,
-        DELETE,
         INSERT_OVERWRITE,
     ] {
         if words_match(parser, words) {
@@ -128,6 +238,10 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
         Some(create_view(parser))
     } else if consume_words(parser, &["CREATE", "TABLE"]) {
         Some(create_table(parser))
+    } else if consume_words(parser, &["CREATE", "EXTERNAL", "CATALOG"]) {
+        Some(create_external_catalog(parser))
+    } else if consume_words(parser, &["DROP", "EXTERNAL", "CATALOG"]) {
+        Some(drop_external_catalog(parser))
     } else if consume_words(parser, &["CREATE", "DATABASE"]) {
         Some(create_database(parser))
     } else if consume_words(parser, &["DROP", "DATABASE"]) {
@@ -138,9 +252,26 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
         Some(drop_object(parser, ObjectType::View))
     } else if parser.parse_keyword(Keyword::TRUNCATE) {
         Some(truncate(parser))
+    } else if consume_words(parser, &["ADMIN", "COMPACT", "TABLE"]) {
+        Some(admin_compact_table(parser))
     } else {
         None
     }
+}
+
+fn admin_compact_table(parser: &mut Parser<'_>) -> ParsedDdl {
+    let name = parser.parse_object_name(false)?;
+    let ddl = Ddl::AdminCompactTable {
+        name: table_name(&name)?,
+    };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
 }
 
 fn unsupported(feature: &str, stage: &str) -> Error {
@@ -310,6 +441,153 @@ fn truncate(parser: &mut Parser<'_>) -> ParsedDdl {
         if_exists: ast.if_exists,
     };
     Ok((Statement::Truncate(ast), ddl))
+}
+
+fn alter_table(parser: &mut Parser<'_>) -> ParsedDdl {
+    if parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]) {
+        return Err(unsupported("ALTER TABLE IF EXISTS", "no planned phase").into());
+    }
+    let name = parser.parse_object_name(false)?;
+    let table = table_name(&name)?;
+
+    if consume_words(parser, &["ADD"]) {
+        let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        let _column_keyword = parser.parse_keyword(Keyword::COLUMN);
+        // IF NOT EXISTS may also appear after COLUMN.
+        let if_not_exists =
+            if_not_exists || parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+        return alter_add_column(parser, name, table, if_not_exists);
+    }
+    if consume_words(parser, &["DROP"]) {
+        let _column_keyword = parser.parse_keyword(Keyword::COLUMN);
+        let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+        return alter_drop_column(parser, name, table, if_exists);
+    }
+    Err(unsupported(
+        "ALTER TABLE",
+        "phase 0 unsupported; only ADD/DROP COLUMN is supported in M7",
+    )
+    .into())
+}
+
+fn alter_add_column(
+    parser: &mut Parser<'_>,
+    name: ObjectName,
+    table: TableName,
+    if_not_exists: bool,
+) -> ParsedDdl {
+    let def = parser.parse_column_def()?;
+    // Reject multi-column ADD: comma after column def means another operation.
+    if matches!(parser.peek_token_ref().token, Token::Comma) {
+        return Err(unsupported("ALTER TABLE with multiple operations", "no planned phase").into());
+    }
+    let position = parse_column_position(parser)?;
+    let column = validate_add_column(&def, position)?;
+    let ddl = Ddl::AlterTableAddColumn {
+        name: table,
+        if_not_exists,
+        column,
+    };
+    let ast = Statement::AlterTable(AlterTable {
+        name,
+        if_exists: false,
+        only: false,
+        operations: vec![AlterTableOperation::AddColumn {
+            column_keyword: true,
+            if_not_exists,
+            column_def: def,
+            column_position: None,
+        }],
+        location: None,
+        on_cluster: None,
+        table_type: None,
+        end_token: AttachedToken::empty(),
+    });
+    Ok((ast, ddl))
+}
+
+fn alter_drop_column(
+    parser: &mut Parser<'_>,
+    name: ObjectName,
+    table: TableName,
+    if_exists: bool,
+) -> ParsedDdl {
+    let column = parser.parse_identifier()?;
+    if matches!(parser.peek_token_ref().token, Token::Comma) {
+        return Err(
+            unsupported("ALTER TABLE DROP with multiple columns", "no planned phase").into(),
+        );
+    }
+    if consume_words(parser, &["CASCADE"]) || consume_words(parser, &["RESTRICT"]) {
+        return Err(unsupported("DROP COLUMN CASCADE/RESTRICT", "no planned phase").into());
+    }
+    let ddl = Ddl::AlterTableDropColumn {
+        name: table,
+        if_exists,
+        column: column.value.clone(),
+    };
+    let ast = Statement::AlterTable(AlterTable {
+        name,
+        if_exists: false,
+        only: false,
+        operations: vec![AlterTableOperation::DropColumn {
+            has_column_keyword: true,
+            column_names: vec![column],
+            if_exists,
+            drop_behavior: None,
+        }],
+        location: None,
+        on_cluster: None,
+        table_type: None,
+        end_token: AttachedToken::empty(),
+    });
+    Ok((ast, ddl))
+}
+
+fn parse_column_position(parser: &mut Parser<'_>) -> std::result::Result<ColumnPosition, DdlError> {
+    if parser.parse_keyword(Keyword::FIRST) {
+        return Ok(ColumnPosition::First);
+    }
+    if parser.parse_keyword(Keyword::AFTER) {
+        let ident = parser.parse_identifier()?;
+        return Ok(ColumnPosition::After(ident.value));
+    }
+    Ok(ColumnPosition::End)
+}
+
+fn validate_add_column(def: &ColumnDef, position: ColumnPosition) -> Result<AddColumnDefinition> {
+    let mut nullable = None;
+    let mut comment = None;
+    for option in &def.options {
+        match &option.option {
+            ColumnOption::Null if nullable.is_none() && option.name.is_none() => {
+                nullable = Some(true);
+            }
+            ColumnOption::NotNull if nullable.is_none() && option.name.is_none() => {
+                return Err(unsupported("ADD COLUMN NOT NULL", "no planned phase"));
+            }
+            ColumnOption::Comment(text) if comment.is_none() && option.name.is_none() => {
+                comment = Some(text.clone());
+            }
+            ColumnOption::Unique(_) => return Err(secondary_unique()),
+            ColumnOption::Default(_) => {
+                return Err(unsupported("ADD COLUMN DEFAULT", "no planned phase"));
+            }
+            other => {
+                return Err(unsupported(
+                    &format!("column option {other}"),
+                    "no planned phase",
+                ));
+            }
+        }
+    }
+    Ok(AddColumnDefinition {
+        name: def.name.value.clone(),
+        logical_type: logical_type(def)?,
+        nullable: nullable.unwrap_or(true),
+        comment,
+        position,
+    })
 }
 
 fn create_table(parser: &mut Parser<'_>) -> ParsedDdl {
@@ -678,6 +956,149 @@ fn validate_keys(
     Ok(key)
 }
 
+/// M9-4B：`SHOW` / `DESC` 的表名，允许三段名 `<catalog>.<namespace>.<table>`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShowTableName {
+    /// 未限定或一段库名限定的内部表名（沿用 [`table_name`] 规则）。
+    Internal(TableName),
+    /// 三段名指向的外部表。
+    External {
+        /// 外部目录名。
+        catalog: String,
+        /// 命名空间。
+        namespace: String,
+        /// 表名。
+        table: String,
+    },
+}
+
+/// 解析 `DESC` / `SHOW COLUMNS` / `SHOW CREATE TABLE` 的表名：一、二段名沿用
+/// [`table_name`]；三段名解析为外部表。其他语句不使用本函数。
+pub fn show_table_name(name: &ObjectName) -> Result<ShowTableName> {
+    if let [catalog, namespace, table] = name.0.as_slice() {
+        let part = |p: &sqlparser::ast::ObjectNamePart, what: &str| -> Result<String> {
+            p.as_ident()
+                .map(|ident| ident.value.clone())
+                .ok_or_else(|| invalid(format!("expected a {what} identifier")))
+        };
+        return Ok(ShowTableName::External {
+            catalog: part(catalog, "catalog")?,
+            namespace: part(namespace, "namespace")?,
+            table: part(table, "table")?,
+        });
+    }
+    table_name(name).map(ShowTableName::Internal)
+}
+
+/// M9-4B §3.1 第 6 条：`iceberg_rest` 只提供 `credential`、未提供 `token` 时，
+/// `CREATE EXTERNAL CATALOG` 返回 `Unsupported`。
+const REST_CREDENTIAL_ONLY_MESSAGE: &str = "iceberg_rest external catalog with only 'credential' is unsupported: OAuth2 client credentials flow is not supported yet; provide 'token' instead";
+
+fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
+    let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+    let name = parser.parse_object_name(false)?;
+    let name = database_name(&name)?;
+    if !consume_words(parser, &["PROPERTIES"]) {
+        return Err(invalid("CREATE EXTERNAL CATALOG requires PROPERTIES (...)").into());
+    }
+    let properties = parse_external_catalog_properties(parser)?;
+    let type_value = properties
+        .get("type")
+        .ok_or_else(|| invalid("CREATE EXTERNAL CATALOG PROPERTIES requires type"))?;
+    let kind = ExternalCatalogKind::from_type_property(type_value).ok_or_else(|| {
+        invalid(format!(
+            "unsupported external catalog type '{type_value}'; expected iceberg_filesystem or iceberg_rest"
+        ))
+    })?;
+    // M9-2C §4.1: static checks at parse time so illegal catalogs never reach MetaStore.
+    validate_external_catalog_properties(kind, &properties)?;
+    if kind == ExternalCatalogKind::IcebergRest
+        && properties.contains_key("credential")
+        && !properties.contains_key("token")
+    {
+        return Err(Error::unsupported(REST_CREDENTIAL_ONLY_MESSAGE).into());
+    }
+    let ddl = Ddl::CreateExternalCatalog {
+        name,
+        if_not_exists,
+        kind,
+        properties,
+    };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
+}
+
+fn drop_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
+    let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let name = parser.parse_object_name(false)?;
+    let ddl = Ddl::DropExternalCatalog {
+        name: database_name(&name)?,
+        if_exists,
+    };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
+}
+
+fn parse_external_catalog_properties(
+    parser: &mut Parser<'_>,
+) -> std::result::Result<BTreeMap<String, String>, DdlError> {
+    parser.expect_token(&Token::LParen)?;
+    let mut properties = BTreeMap::new();
+    if parser.consume_token(&Token::RParen) {
+        return Ok(properties);
+    }
+    loop {
+        let key = parse_property_string(parser)?;
+        if !EXTERNAL_CATALOG_PROPERTY_KEYS
+            .iter()
+            .any(|allowed| *allowed == key)
+        {
+            return Err(invalid(format!("unsupported external catalog property '{key}'")).into());
+        }
+        parser.expect_token(&Token::Eq)?;
+        let value = parse_property_string(parser)?;
+        if properties.insert(key.clone(), value).is_some() {
+            return Err(invalid(format!("duplicate external catalog property '{key}'")).into());
+        }
+        if parser.consume_token(&Token::RParen) {
+            break;
+        }
+        parser.expect_token(&Token::Comma)?;
+    }
+    Ok(properties)
+}
+
+fn parse_property_string(parser: &mut Parser<'_>) -> std::result::Result<String, DdlError> {
+    match &parser.peek_token_ref().token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
+            let value = value.clone();
+            parser.next_token();
+            Ok(value)
+        }
+        Token::Word(word) if word.quote_style.is_some() => {
+            let value = word.value.clone();
+            parser.next_token();
+            Ok(value)
+        }
+        _ => Err(parser
+            .expected::<()>("string property", parser.peek_token())
+            .unwrap_err()
+            .into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ferrolap_catalog::PartitionScheme;
@@ -902,6 +1323,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_admin_compact_table() {
+        let statements = parse_statements("ADMIN COMPACT TABLE `Db`.`T`").unwrap();
+        assert!(
+            matches!(&statements[0], ParsedStatement::Ddl(Ddl::AdminCompactTable { name }) if name.database.as_deref() == Some("Db") && name.table == "T")
+        );
+        let statements = parse_statements("admin compact table t").unwrap();
+        assert!(
+            matches!(&statements[0], ParsedStatement::Ddl(Ddl::AdminCompactTable { name }) if name.database.is_none() && name.table == "t")
+        );
+        assert_eq!(
+            parse_statements("ADMIN COMPACT t").unwrap_err().kind(),
+            &ErrorKind::Parse
+        );
+    }
+
+    #[test]
     fn parses_create_and_drop_view() {
         let statements = parse_statements(
             "CREATE VIEW receipts (vendor_no, total) AS SELECT 1, 2;              CREATE OR REPLACE VIEW `Db`.`V` AS SELECT 3;              DROP VIEW IF EXISTS `Db`.`V`;",
@@ -943,6 +1380,75 @@ mod tests {
     }
 
     #[test]
+    fn parses_alter_add_and_drop_column() {
+        let statements = parse_statements(
+            "ALTER TABLE t ADD COLUMN b INT;              ALTER TABLE t ADD IF NOT EXISTS `C` BIGINT NULL FIRST;              ALTER TABLE t ADD d DATE AFTER b;              ALTER TABLE db.t DROP COLUMN IF EXISTS b;              ALTER TABLE t DROP a",
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 5);
+        match &statements[0] {
+            ParsedStatement::Ddl(Ddl::AlterTableAddColumn {
+                name,
+                if_not_exists: false,
+                column,
+            }) => {
+                assert_eq!(name.table, "t");
+                assert_eq!(column.name, "b");
+                assert!(column.nullable);
+                assert_eq!(column.position, ColumnPosition::End);
+            }
+            other => panic!("expected ADD COLUMN, got {other:?}"),
+        }
+        match &statements[1] {
+            ParsedStatement::Ddl(Ddl::AlterTableAddColumn {
+                if_not_exists: true,
+                column,
+                ..
+            }) => {
+                assert_eq!(column.name, "C");
+                assert_eq!(column.position, ColumnPosition::First);
+            }
+            other => panic!("expected ADD IF NOT EXISTS, got {other:?}"),
+        }
+        match &statements[2] {
+            ParsedStatement::Ddl(Ddl::AlterTableAddColumn { column, .. }) => {
+                assert_eq!(column.name, "d");
+                assert_eq!(column.position, ColumnPosition::After("b".into()));
+            }
+            other => panic!("expected ADD AFTER, got {other:?}"),
+        }
+        match &statements[3] {
+            ParsedStatement::Ddl(Ddl::AlterTableDropColumn {
+                name,
+                if_exists: true,
+                column,
+            }) => {
+                assert_eq!(name.database.as_deref(), Some("db"));
+                assert_eq!(column, "b");
+            }
+            other => panic!("expected DROP IF EXISTS, got {other:?}"),
+        }
+        match &statements[4] {
+            ParsedStatement::Ddl(Ddl::AlterTableDropColumn {
+                if_exists: false,
+                column,
+                ..
+            }) => assert_eq!(column, "a"),
+            other => panic!("expected DROP, got {other:?}"),
+        }
+
+        let err = parse_statements("ALTER TABLE t ADD COLUMN b INT NOT NULL").unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        assert!(err.message().contains("NOT NULL"), "{err}");
+        let err = parse_statements("ALTER TABLE t ADD COLUMN b INT DEFAULT NULL").unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        let err = parse_statements("ALTER TABLE t DROP COLUMN a, b").unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+        let err = parse_statements("ALTER TABLE t ADD COLUMN b INT, ADD COLUMN c INT").unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::Unsupported);
+    }
+
+    #[test]
     fn unsupported_ddl_and_dml_report_planned_phases() {
         for (sql, feature, stage) in [
             (
@@ -955,8 +1461,16 @@ mod tests {
                 "AGGREGATE KEY",
                 "phase 1–2",
             ),
-            ("ALTER TABLE t ADD COLUMN b INT", "ALTER TABLE", "M7"),
-            ("ALTER TABLE t DROP COLUMN a", "ALTER TABLE", "M7"),
+            (
+                "ALTER TABLE t RENAME TO u",
+                "ALTER TABLE",
+                "phase 0 unsupported; only ADD/DROP COLUMN is supported in M7",
+            ),
+            (
+                "ALTER TABLE IF EXISTS t ADD COLUMN b INT",
+                "ALTER TABLE IF EXISTS",
+                "no planned phase",
+            ),
             ("CREATE INDEX idx ON t(a)", "CREATE INDEX", "phase 2"),
             (
                 "CREATE UNIQUE INDEX idx ON t(a)",
@@ -973,9 +1487,10 @@ mod tests {
                 "CREATE DYNAMIC TABLE",
                 "phase 4",
             ),
-            ("CREATE EXTERNAL CATALOG c", "CREATE EXTERNAL CATALOG", "M9"),
-            ("UPDATE t SET a = 1", "UPDATE", "phase 1–2"),
-            ("DELETE FROM t", "DELETE", "phase 1"),
+            ("UPDATE t SET a = 1", "UPDATE", "WHERE primary-key"),
+            ("DELETE FROM t", "DELETE", "WHERE primary-key"),
+            ("UPDATE t SET a = 1 FROM u", "UPDATE", "no JOIN"),
+            ("DELETE FROM t WHERE id = 1 LIMIT 1", "DELETE", "no LIMIT"),
             ("INSERT OVERWRITE t SELECT 1", "INSERT OVERWRITE", "phase 1"),
             (
                 "CREATE TABLE t (a INT) ORDER BY(a)",
@@ -1086,6 +1601,23 @@ mod tests {
     }
 
     #[test]
+    fn simple_primary_key_update_and_delete_parse() {
+        for sql in [
+            "UPDATE t SET a = 1 WHERE id = 1",
+            "UPDATE db.t SET a = 1, b = 2 WHERE id = 1",
+            "DELETE FROM t WHERE id = 1",
+            "DELETE FROM db.t WHERE id IN (1, 2, 3)",
+        ] {
+            let statements = parse_statements(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(statements.len(), 1, "{sql}");
+            match statements[0] {
+                ParsedStatement::Sql(_) => {}
+                _ => panic!("{sql}: expected Sql statement"),
+            }
+        }
+    }
+
+    #[test]
     fn nested_queries_allow_supported_statements() {
         for sql in [
             "(SELECT 1)",
@@ -1110,5 +1642,59 @@ mod tests {
                 [ParsedStatement::Sql(_)]
             ));
         }
+    }
+    #[test]
+    fn parses_create_external_catalog_properties() {
+        let statements = parse_statements(
+            "CREATE EXTERNAL CATALOG IF NOT EXISTS ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='/tmp/wh')",
+        )
+        .unwrap();
+        match &statements[0] {
+            ParsedStatement::Ddl(Ddl::CreateExternalCatalog {
+                name,
+                if_not_exists: true,
+                kind: ExternalCatalogKind::IcebergFilesystem,
+                properties,
+            }) => {
+                assert_eq!(name, "ice");
+                assert_eq!(
+                    properties.get("warehouse").map(String::as_str),
+                    Some("/tmp/wh")
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_illegal_external_catalog_properties_at_parse() {
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='https://127.0.0.1/v1', 'warehouse'='/tmp/wh')",
+            &["http://"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://user:pass@127.0.0.1/v1', 'warehouse'='/tmp/wh')",
+            &["userinfo"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://127.0.0.1/v1')",
+            &["warehouse"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://127.0.0.1/v1', 'warehouse'='')",
+            &["warehouse"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://127.0.0.1/v1', 'warehouse'='s3://bkt/wh')",
+            &["storage.endpoint"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_rest', 'uri'='http://127.0.0.1/v1', 'warehouse'='/tmp/wh', 'token'='a', 'credential'='b')",
+            &["token", "credential"],
+        );
+        invalid_sql(
+            "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='s3://bkt/wh')",
+            &["storage.endpoint"],
+        );
     }
 }

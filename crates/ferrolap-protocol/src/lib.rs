@@ -16,11 +16,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
-use ferrolap_common::Result;
+use ferrolap_common::{QueryStatus, Result, StmtKind, WireProtocol};
 use ferrolap_types::LogicalType;
 
 /// Asynchronous stream of Arrow result batches or execution errors.
@@ -115,6 +116,13 @@ pub struct PreparedInfo {
     pub id: StmtId,
     /// Number of parameter slots in the statement.
     pub param_count: u16,
+    /// Arrow schema of the statement's result columns.
+    ///
+    /// Empty when the statement has no result set. For SELECT, this is taken
+    /// from the bound logical plan so PREPARE column metadata can match the
+    /// EXECUTE result schema (column count and types for non-placeholder
+    /// expressions).
+    pub columns: SchemaRef,
 }
 
 /// Scalar value bound to a prepared statement parameter.
@@ -128,6 +136,14 @@ pub enum ScalarParam {
     Int64(i64),
     /// UTF-8 text.
     Utf8(String),
+    /// IEEE-754 binary64 float (FLOAT 按原值扩展而来).
+    Float64(f64),
+    /// Calendar date as Arrow `Date32` days since 1970-01-01.
+    Date(i32),
+    /// Timestamp as microseconds since 1970-01-01 00:00:00 (no time zone).
+    Datetime(i64),
+    /// Raw binary bytes (including non-UTF-8).
+    Binary(Vec<u8>),
 }
 
 /// Result of executing a statement.
@@ -282,11 +298,49 @@ impl Future for ShutdownWait {
     }
 }
 
+/// 前端观察到的一条连接事件，供 `/metrics` 计数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionEvent {
+    /// 连接已接入并开始服务。
+    Accepted,
+    /// 连接结束。
+    Closed,
+    /// 连接在建立会话前被拒绝。
+    Rejected(RejectReason),
+}
+
+/// 拒绝连接的封闭原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectReason {
+    /// 认证失败。
+    AccessDenied,
+    /// 连接数达到上限。
+    Limit,
+    /// 进程正在关闭。
+    Closing,
+    /// 握手或请求无法解析。
+    Invalid,
+}
+
 /// Authentication, session management, and execution services used by frontends.
 #[async_trait]
 pub trait QueryBackend: Send + Sync + 'static {
     /// Authenticate client credentials and return the authenticated identity.
     async fn authenticate(&self, cred: &Credential) -> Result<Principal>;
+    /// 记录连接接入、结束或拒绝。默认不做任何事。
+    fn on_connection_event(&self, _event: ConnectionEvent) {}
+    /// 一条语句在协议层到达终态时调用，每条语句一次。
+    ///
+    /// `elapsed` 从协议开始处理该语句算到终态，包含结果流的执行时间。
+    /// 默认不记账。嵌入式调用不经过协议层，因此不会被记成某种 `protocol`。
+    fn on_statement_finished(
+        &self,
+        _protocol: WireProtocol,
+        _kind: StmtKind,
+        _status: QueryStatus,
+        _elapsed: Duration,
+    ) {
+    }
     /// Open a session for an authenticated principal using the supplied options.
     async fn open_session(&self, who: Principal, opts: SessionOptions) -> Result<SessionHandle>;
     /// 使用握手连接和认证身份打开协议会话。
@@ -323,6 +377,19 @@ pub trait QueryBackend: Send + Sync + 'static {
         id: StmtId,
         params: Vec<ScalarParam>,
     ) -> Result<QueryOutput>;
+    /// Drop one prepared statement from the session cache.
+    ///
+    /// Default keeps the cache entry until the session closes. Protocol
+    /// frontends call this from `COM_STMT_CLOSE`.
+    async fn close_prepared(&self, _session: &SessionHandle, _id: StmtId) -> Result<()> {
+        Ok(())
+    }
+    /// 指定会话诊断区当前的警告数，用于结果集结束包（EOF 或 OK）的 warning count。
+    ///
+    /// 默认返回 0；不提供警告的后端保持原有行为。
+    fn session_warning_count(&self, _session: &SessionHandle) -> u16 {
+        0
+    }
     /// Close the session and release its resources.
     async fn close_session(&self, session: SessionHandle);
 }

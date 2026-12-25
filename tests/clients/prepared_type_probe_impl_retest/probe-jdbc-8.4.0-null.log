@@ -1,0 +1,9 @@
+driver=mysql-connector-j-8.4.0
+url=jdbc:mysql://127.0.0.1:50629/?sslMode=DISABLED&useServerPrepStmts=true&readOnlyPropagatesToServer=false&connectTimeout=10000&socketTimeout=30000
+null_only_start
+connect_ok
+setup_ok
+bound setNull(INTEGER)
+NULL_OK rows=0
+CONN_ALIVE after_null select1=1
+null_only_end

@@ -502,7 +502,7 @@ async fn unimplemented_sql_and_parser_stage_errors_are_preserved() {
         "UPDATE t SET a = 1",
         "DELETE FROM t",
         "INSERT OVERWRITE t SELECT 1",
-        "ALTER TABLE t ADD COLUMN a INT",
+        "ALTER TABLE t RENAME TO u",
     ] {
         let expected = parse_statements(sql).unwrap_err();
         let error = session.execute_sql(sql).await.err().unwrap();
@@ -654,8 +654,20 @@ async fn select_rejects_unimplemented_table_models_by_phase() {
                 error.message(),
                 "orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly"
             );
+        } else if name == "pk" || name == "uk" {
+            assert!(
+                error
+                    .message()
+                    .contains("column orientation with primary key")
+                    || error.message().contains("unique key"),
+                "{error}"
+            );
         } else {
-            assert!(error.message().contains("phase 1"), "{error}");
+            assert!(
+                error.message().contains("not implemented for queries")
+                    || error.message().contains("phase 1"),
+                "{error}"
+            );
         }
     }
 }
@@ -671,7 +683,8 @@ async fn select_reports_memory_pool_exhaustion() {
         .err()
         .expect("query should exhaust its memory pool");
     assert_eq!(error.kind(), &ErrorKind::ResourceExhausted, "{error}");
-    assert!(error.message().contains("fair(pool_size:"), "{error}");
+    // 统一消息，不回显内存池名和字节数。
+    assert_eq!(error.message(), "query memory limit exceeded", "{error}");
     assert_eq!(
         batch(session.execute_sql("SELECT 1").await.unwrap())
             .await
@@ -1009,12 +1022,12 @@ async fn insert_write_gate_preserves_ddl_and_existing_query_rejections() {
     for (name, ddl, phase) in [
         (
             "Pk",
-            "CREATE TABLE Pk (id INT NOT NULL) PRIMARY KEY (id)",
+            "CREATE TABLE Pk (id INT NOT NULL) PRIMARY KEY (id) PROPERTIES ('orientation'='column')",
             1,
         ),
         (
             "Uni",
-            "CREATE TABLE Uni (id INT NOT NULL) UNIQUE KEY (id)",
+            "CREATE TABLE Uni (id INT NOT NULL) UNIQUE KEY (id) PROPERTIES ('orientation'='column')",
             1,
         ),
         (
@@ -1054,15 +1067,24 @@ async fn insert_write_gate_preserves_ddl_and_existing_query_rejections() {
             .get(key.as_slice(), ReadOptions::default())
             .await
             .unwrap();
-        let expected = if phase == 1 {
-            PHASE0_PK_UNIQUE_WRITE.to_owned()
+        let expected = ferrolap_storage_api::ensure_table_write(&table)
+            .unwrap_err()
+            .message()
+            .to_owned();
+        if phase == 2 {
+            assert!(expected.contains("phase 2"), "{expected}");
+        } else if name == "Pk" || name == "Uni" {
+            assert!(
+                expected.contains("column orientation with primary key")
+                    || expected.contains("unique key"),
+                "{expected}"
+            );
         } else {
-            ferrolap_storage_api::ensure_phase0_write(&table)
-                .unwrap_err()
-                .message()
-                .to_owned()
-        };
-        assert!(expected.contains(&format!("phase {phase}")));
+            assert!(
+                expected.contains("phase 1") || expected.contains(PHASE0_PK_UNIQUE_WRITE),
+                "{expected}"
+            );
+        }
         for input in ["VALUES (1)", "SELECT 1"] {
             let error = session
                 .execute_sql(&format!("INSERT INTO {name} {input}"))
@@ -1120,7 +1142,11 @@ async fn insert_write_gate_preserves_ddl_and_existing_query_rejections() {
         .err()
         .unwrap();
     assert_eq!(error.kind(), &ErrorKind::Unsupported);
-    assert!(error.message().contains("table queries"));
+    assert!(
+        error.message().contains("table queries")
+            || error.message().contains("not implemented for queries"),
+        "{error}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1445,7 +1471,7 @@ async fn insert_publish_keeps_success_when_killed_after_batch_applies() {
     assert_eq!(table_count(&session).await, 1);
 }
 
-fn text_at(result: &RecordBatch, column: usize, row: usize) -> Option<&str> {
+pub(super) fn text_at(result: &RecordBatch, column: usize, row: usize) -> Option<&str> {
     let values = result
         .column(column)
         .as_any()
@@ -1720,6 +1746,78 @@ async fn system_variable_reads_and_show_like_use_mysql_scopes() {
 }
 
 #[tokio::test]
+async fn transaction_read_only_select_returns_typed_zero_or_one() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    for sql in [
+        "SELECT @@session.transaction_read_only",
+        "SELECT @@transaction_read_only",
+        "SELECT @@SESSION.Transaction_Read_Only",
+        "SELECT @@global.transaction_read_only",
+    ] {
+        let result = batch(session.execute_sql(sql).await.unwrap()).await;
+        assert_eq!(
+            result.schema().field(0).data_type(),
+            &arrow::datatypes::DataType::Int64,
+            "{sql}"
+        );
+        assert_eq!(result.num_rows(), 1, "{sql}");
+        assert_eq!(integer_at(&result, 0), 0, "{sql}");
+    }
+    assert!(matches!(
+        session
+            .execute_sql("SET @@session.transaction_read_only = 1")
+            .await
+            .unwrap(),
+        QueryOutput::Affected { warnings: 0, .. }
+    ));
+    let current = batch(
+        session
+            .execute_sql(
+                "SELECT @@session.transaction_read_only, @@transaction_read_only, @@global.transaction_read_only",
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    for column in 0..3 {
+        assert_eq!(
+            current.schema().field(column).data_type(),
+            &arrow::datatypes::DataType::Int64
+        );
+    }
+    assert_eq!(integer_at(&current, 0), 1);
+    assert_eq!(integer_at(&current, 1), 1);
+    assert_eq!(integer_at(&current, 2), 0);
+    let shown = batch(
+        session
+            .execute_sql("SHOW VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 0, 0), Some("transaction_read_only"));
+    assert_eq!(text_at(&shown, 1, 0), Some("ON"));
+    let global = batch(
+        session
+            .execute_sql("SHOW GLOBAL VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&global, 1, 0), Some("OFF"));
+    let other = engine.open_embedded_session();
+    let untouched = batch(
+        other
+            .execute_sql("SELECT @@transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&untouched, 0), 0);
+}
+
+#[tokio::test]
 async fn show_variables_like_decodes_backslashes_before_matching() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
@@ -1794,6 +1892,246 @@ async fn set_mysql_system_variable_names_respect_session_scope() {
 }
 
 #[tokio::test]
+async fn transaction_read_only_defaults_off_and_select_returns_int64() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+    let other = engine.open_embedded_session();
+    let current = batch(
+        session
+            .execute_sql("SELECT @@transaction_read_only, @@session.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        current.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(
+        current.schema().field(1).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&current, 0), 0);
+    assert_eq!(integer_at(&current, 1), 0);
+    let global_value = batch(
+        session
+            .execute_sql("SELECT @@global.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        global_value.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&global_value, 0), 0);
+    let shown = batch(
+        session
+            .execute_sql("SHOW VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 0, 0), Some("transaction_read_only"));
+    assert_eq!(text_at(&shown, 1, 0), Some("OFF"));
+
+    assert!(matches!(
+        session
+            .execute_sql("SET transaction_read_only = ON")
+            .await
+            .unwrap(),
+        QueryOutput::Affected { warnings: 0, .. }
+    ));
+    let current = batch(
+        session
+            .execute_sql("SELECT @@transaction_read_only, @@session.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        current.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(
+        current.schema().field(1).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&current, 0), 1);
+    assert_eq!(integer_at(&current, 1), 1);
+    let global_value = batch(
+        session
+            .execute_sql("SELECT @@global.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        global_value.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&global_value, 0), 0);
+    let untouched = batch(
+        other
+            .execute_sql("SELECT @@session.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        untouched.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&untouched, 0), 0);
+    let shown = batch(
+        session
+            .execute_sql("SHOW SESSION VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 1, 0), Some("ON"));
+    let global = batch(
+        session
+            .execute_sql("SHOW GLOBAL VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&global, 1, 0), Some("OFF"));
+
+    assert!(matches!(
+        session
+            .execute_sql("SET @@session.transaction_read_only = OFF")
+            .await
+            .unwrap(),
+        QueryOutput::Affected { warnings: 0, .. }
+    ));
+    let current = batch(
+        session
+            .execute_sql("SELECT @@session.transaction_read_only, @@transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        current.schema().field(0).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&current, 0), 0);
+    assert_eq!(integer_at(&current, 1), 0);
+    let shown = batch(
+        session
+            .execute_sql("SHOW VARIABLES LIKE 'transaction_read_only'")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(text_at(&shown, 1, 0), Some("OFF"));
+
+    for (sql, expected) in [
+        ("SET transaction_read_only = 1", 1),
+        ("SET transaction_read_only = 0", 0),
+        ("SET transaction_read_only = TRUE", 1),
+        ("SET transaction_read_only = FALSE", 0),
+    ] {
+        assert!(
+            matches!(
+                session.execute_sql(sql).await.unwrap(),
+                QueryOutput::Affected { warnings: 0, .. }
+            ),
+            "{sql}"
+        );
+        let current = batch(
+            session
+                .execute_sql("SELECT @@transaction_read_only, @@session.transaction_read_only")
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            current.schema().field(0).data_type(),
+            &arrow::datatypes::DataType::Int64,
+            "{sql}"
+        );
+        assert_eq!(
+            current.schema().field(1).data_type(),
+            &arrow::datatypes::DataType::Int64,
+            "{sql}"
+        );
+        assert_eq!(integer_at(&current, 0), expected, "{sql}");
+        assert_eq!(integer_at(&current, 1), expected, "{sql}");
+    }
+    let Err(error) = session.execute_sql("SET transaction_read_only = 2").await else {
+        panic!("invalid assignment succeeded");
+    };
+    assert_eq!(error.kind(), &ErrorKind::InvalidArgument);
+    let unchanged = batch(
+        session
+            .execute_sql("SELECT @@transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&unchanged, 0), 0);
+
+    for sql in [
+        "SET GLOBAL transaction_read_only = ON",
+        "SET @@GLOBAL.transaction_read_only = 1",
+        "SET GLOBAL @@session.transaction_read_only = 1",
+        "SET SESSION @@global.transaction_read_only = 1",
+    ] {
+        let Err(error) = session.execute_sql(sql).await else {
+            panic!("global assignment succeeded: {sql}");
+        };
+        assert_eq!(error.kind(), &ErrorKind::Unsupported, "{sql}");
+    }
+    let current = batch(
+        session
+            .execute_sql("SELECT @@transaction_read_only, @@global.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        current.schema().field(1).data_type(),
+        &arrow::datatypes::DataType::Int64
+    );
+    assert_eq!(integer_at(&current, 0), 0);
+    assert_eq!(integer_at(&current, 1), 0);
+
+    for sql in [
+        "CREATE DATABASE Db",
+        "USE Db",
+        "CREATE TABLE T (Id INT NOT NULL, Note VARCHAR(30))",
+        "SET transaction_read_only = ON",
+    ] {
+        session.execute_sql(sql).await.unwrap();
+    }
+    assert_eq!(
+        affected(&session, "INSERT INTO T VALUES (7, 'kept')").await,
+        1
+    );
+    let written = batch(
+        session
+            .execute_sql("SELECT CAST(Id AS BIGINT), Note FROM T")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&written, 0), 7);
+    assert_eq!(text_at(&written, 1, 0), Some("kept"));
+    let flag = batch(
+        session
+            .execute_sql("SELECT @@session.transaction_read_only")
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(integer_at(&flag, 0), 1);
+}
+
+#[tokio::test]
 async fn set_datafusion_config_variables_are_unsupported() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
@@ -1841,6 +2179,70 @@ async fn set_datafusion_config_variables_are_unsupported() {
     ));
     let current = batch(session.execute_sql("SELECT @@autocommit").await.unwrap()).await;
     assert_eq!(integer_at(&current, 0), 0);
+}
+
+#[tokio::test]
+async fn show_warnings_returns_rows_for_unknown_set_and_clears_after_success() {
+    let engine = Engine::open();
+    let session = engine.open_embedded_session();
+
+    // No prior warning: empty result set, not Unsupported / 1235.
+    let empty = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(empty.num_rows(), 0);
+    assert_eq!(
+        empty
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        ["Level", "Code", "Message"]
+    );
+
+    assert!(matches!(
+        session
+            .execute_sql("SET unknown_setting = 7")
+            .await
+            .unwrap(),
+        QueryOutput::Affected { warnings: 1, .. }
+    ));
+    let warned = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(warned.num_rows(), 1);
+    assert_eq!(text_at(&warned, 0, 0), Some("Warning"));
+    let code = warned
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow::array::Int32Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(code, 1193);
+    assert_eq!(
+        text_at(&warned, 2, 0),
+        Some("Unknown system variable 'unknown_setting'")
+    );
+
+    // SHOW WARNINGS itself must not clear the diagnostics area.
+    let again = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(again.num_rows(), 1);
+
+    // A following successful statement with no warning clears them.
+    assert!(matches!(
+        session.execute_sql("SET autocommit = 1").await.unwrap(),
+        QueryOutput::Affected { warnings: 0, .. }
+    ));
+    let cleared = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(cleared.num_rows(), 0);
+
+    // datafusion.* SET stays Unsupported and must not populate SHOW WARNINGS.
+    let Err(error) = session
+        .execute_sql("SET datafusion.execution.batch_size = 1")
+        .await
+    else {
+        panic!("datafusion SET succeeded");
+    };
+    assert_eq!(error.kind(), &ErrorKind::Unsupported);
+    let after_unsupported = batch(session.execute_sql("SHOW WARNINGS").await.unwrap()).await;
+    assert_eq!(after_unsupported.num_rows(), 0);
 }
 
 #[tokio::test]
@@ -1979,7 +2381,7 @@ async fn explain_reports_storage_pruning_and_pushdown() {
     // Unsupported while DataFusion still keeps them (Inexact) above it.
     assert!(
         text.contains(
-            "files=1/1, bytes=776/776, scan_limit=none, pushdown=[Unsupported, Unsupported]"
+            "files=1/1, bytes=968/968, scan_limit=none, pushdown=[Unsupported, Unsupported]"
         ),
         "{text}"
     );

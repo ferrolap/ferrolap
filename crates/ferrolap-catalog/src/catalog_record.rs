@@ -349,6 +349,60 @@ pub fn decode_table_meta(bytes: &[u8]) -> Result<TableMeta> {
     })
 }
 
+/// Historical schema stored at `c/sch/{table_id}/{schema_version}`.
+///
+/// Preserves column identity, name, type, nullability, and order for Compaction
+/// and ColumnId allocation after ALTER TABLE ADD/DROP COLUMN.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchemaHistory {
+    /// Columns in schema order at that version.
+    pub columns: Vec<crate::ColumnMeta>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaHistoryWire {
+    format_version: u32,
+    columns: Vec<ColumnWire>,
+}
+
+/// Encodes a historical schema record.
+pub fn encode_schema_history(history: &SchemaHistory) -> Result<Vec<u8>> {
+    encode(&SchemaHistoryWire {
+        format_version: FORMAT_VERSION,
+        columns: history
+            .columns
+            .iter()
+            .map(|column| ColumnWire {
+                id: column.id,
+                name: column.name.clone(),
+                logical_type: column.logical_type.clone(),
+                nullable: column.nullable,
+                comment: column.comment.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// Decodes a historical schema record.
+pub fn decode_schema_history(bytes: &[u8]) -> Result<SchemaHistory> {
+    let wire: SchemaHistoryWire = decode(bytes)?;
+    check_version(wire.format_version)?;
+    Ok(SchemaHistory {
+        columns: wire
+            .columns
+            .into_iter()
+            .map(|column| crate::ColumnMeta {
+                id: column.id,
+                name: column.name,
+                logical_type: column.logical_type,
+                nullable: column.nullable,
+                comment: column.comment,
+            })
+            .collect(),
+    })
+}
+
 /// Encodes an orphan tombstone as compact decision A JSON.
 pub fn encode_orphan_tombstone(tombstone: &OrphanTombstone) -> Result<Vec<u8>> {
     check_version(tombstone.format_version)?;
@@ -382,6 +436,45 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     }
     serde_json::from_slice(bytes)
         .map_err(|err| Error::internal(format!("decode catalog record: {err}")))
+}
+
+/// Encodes an external catalog record as compact JSON.
+pub fn encode_external_catalog_meta(meta: &crate::ExternalCatalogMeta) -> Result<Vec<u8>> {
+    check_version(meta.format_version)?;
+    encode(meta)
+}
+
+/// Decodes an external catalog record.
+pub fn decode_external_catalog_meta(bytes: &[u8]) -> Result<crate::ExternalCatalogMeta> {
+    let meta: crate::ExternalCatalogMeta = decode(bytes)?;
+    check_version(meta.format_version)?;
+    Ok(meta)
+}
+
+/// Encodes the external catalog name index value.
+pub fn encode_external_catalog_name(id: ferrolap_common::ExternalCatalogId) -> Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Wire {
+        format_version: u32,
+        id: ferrolap_common::ExternalCatalogId,
+    }
+    encode(&Wire {
+        format_version: FORMAT_VERSION,
+        id,
+    })
+}
+
+/// Decodes the external catalog name index value.
+pub fn decode_external_catalog_name(bytes: &[u8]) -> Result<ferrolap_common::ExternalCatalogId> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wire {
+        format_version: u32,
+        id: ferrolap_common::ExternalCatalogId,
+    }
+    let wire: Wire = decode(bytes)?;
+    check_version(wire.format_version)?;
+    Ok(wire.id)
 }
 
 #[cfg(test)]

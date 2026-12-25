@@ -181,6 +181,7 @@ fn seq_name(seq: IdSequence) -> &'static str {
         IdSequence::RlJob => "RlJob",
         IdSequence::Node => "Node",
         IdSequence::Pin => "Pin",
+        IdSequence::ExternalCatalog => "ExternalCatalog",
     }
 }
 
@@ -194,11 +195,12 @@ fn parse_seq(name: &str) -> IdSequence {
         "RlJob" => IdSequence::RlJob,
         "Node" => IdSequence::Node,
         "Pin" => IdSequence::Pin,
+        "ExternalCatalog" => IdSequence::ExternalCatalog,
         other => panic!("unknown sequence {other}"),
     }
 }
 
-const TRACKED_SEQS: [IdSequence; 8] = [
+const TRACKED_SEQS: [IdSequence; 9] = [
     IdSequence::Db,
     IdSequence::Table,
     IdSequence::Partition,
@@ -207,6 +209,7 @@ const TRACKED_SEQS: [IdSequence; 8] = [
     IdSequence::RlJob,
     IdSequence::Node,
     IdSequence::Pin,
+    IdSequence::ExternalCatalog,
 ];
 
 async fn sequence_cursor(store: &RedbMetaStore, seq: IdSequence) -> u64 {
@@ -1093,4 +1096,54 @@ async fn truncated_or_corrupt_redb_refuses_to_start() {
     std::fs::write(dir.db_path(), original).expect("restore");
     let store = open(&dir.db_path());
     assert_applied_round(&store, 7).await;
+}
+
+#[tokio::test]
+async fn external_catalog_survives_close_and_reopen() {
+    use ferrolap_catalog::ExternalCatalogKind;
+    use std::collections::BTreeMap;
+
+    let dir = ScratchDir::new("ecat");
+    let catalog_id;
+    {
+        let store = Arc::new(open(&dir.db_path()));
+        let catalog = MetaCatalogStore::new(store);
+        let mut properties = BTreeMap::new();
+        properties.insert("type".to_owned(), "iceberg_filesystem".to_owned());
+        properties.insert("warehouse".to_owned(), "/tmp/iceberg-wh".to_owned());
+        properties.insert("storage.secret_key".to_owned(), "plain-secret".to_owned());
+        catalog_id = catalog
+            .create_external_catalog("lake", ExternalCatalogKind::IcebergFilesystem, properties)
+            .await
+            .unwrap();
+        let created = catalog
+            .get_external_catalog("lake")
+            .await
+            .unwrap()
+            .expect("created");
+        assert_eq!(
+            created
+                .redacted_properties()
+                .get("storage.secret_key")
+                .map(String::as_str),
+            Some("***")
+        );
+    }
+    let store = Arc::new(open(&dir.db_path()));
+    let catalog = MetaCatalogStore::new(store);
+    let by_name = catalog
+        .get_external_catalog("lake")
+        .await
+        .unwrap()
+        .expect("external catalog must survive reopen");
+    assert_eq!(by_name.id, catalog_id);
+    assert_eq!(by_name.name, "lake");
+    assert_eq!(by_name.kind, ExternalCatalogKind::IcebergFilesystem);
+    assert_eq!(
+        by_name.properties.get("warehouse").map(String::as_str),
+        Some("/tmp/iceberg-wh")
+    );
+    let listed = catalog.list_external_catalogs().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, catalog_id);
 }

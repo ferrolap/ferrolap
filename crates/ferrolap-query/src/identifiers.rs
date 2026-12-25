@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use datafusion::catalog::TableFunctionArgs;
@@ -11,11 +11,15 @@ use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_sql::{Ident as PolicyIdent, IdentifierPolicy, MySqlPolicy};
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-    FunctionArguments, Ident, JoinConstraint, JoinOperator, ObjectName, OrderByKind, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, TableAlias, TableFactor,
-    TableWithJoins, Visit, VisitMut, Visitor, VisitorMut, With,
+    FunctionArguments, Ident, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart,
+    OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
+    TableAlias, TableFactor, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut, With,
 };
 
+use crate::iceberg::SnapshotSelector;
+use crate::table_version::table_version_to_selector;
+
+use super::information_schema;
 use super::{catalog::Schemas, query_error};
 type Ctes = BTreeMap<String, Vec<Ident>>;
 
@@ -70,31 +74,67 @@ pub(super) fn check_read_only(query: &Query) -> Result<()> {
     flow_result(query.visit(&mut ReadOnly))
 }
 
+/// Table name plus optional snapshot selector from a version clause (M9-3B).
+pub(super) type TableRefs = BTreeMap<ObjectName, SnapshotSelector>;
+
 // Resolve CTE aliases before DataFusion's exact-name lookup. Collect only
 // catalog tables, so table-valued function names never become snapshot lookups.
-pub(super) fn resolve_tables(query: &mut Query) -> Result<BTreeSet<ObjectName>> {
-    collect_tables(query, None)
+//
+// When `database` is the virtual `information_schema` (any ASCII case), rewrite
+// unqualified virtual view names to canonical lowercase. Qualified virtual
+// schema/view names are always rewritten to canonical form.
+//
+// Version clauses are folded into SnapshotSelector and stripped from the AST
+// before DataFusion planning. Conflicting selectors for the same table name in
+// one statement are rejected.
+pub(super) fn resolve_tables(query: &mut Query, database: Option<&str>) -> Result<TableRefs> {
+    collect_tables(query, None, database)
 }
 
 // Like `resolve_tables`, but also qualifies every unqualified catalog table with
 // the view's own database, so a view binds and plans the same way no matter
 // which database (if any) the caller has selected. CTE names keep their scope.
-pub(super) fn resolve_view_tables(
-    query: &mut Query,
-    database: &str,
-) -> Result<BTreeSet<ObjectName>> {
-    collect_tables(query, Some(Ident::new(database)))
+pub(super) fn resolve_view_tables(query: &mut Query, database: &str) -> Result<TableRefs> {
+    collect_tables(query, Some(Ident::new(database)), None)
 }
 
-fn collect_tables(query: &mut Query, qualify: Option<Ident>) -> Result<BTreeSet<ObjectName>> {
-    #[derive(Default)]
-    struct Names {
+fn canonicalize_information_schema_name(name: &mut ObjectName, current_db: Option<&str>) {
+    match name.0.as_mut_slice() {
+        [
+            ObjectNamePart::Identifier(db),
+            ObjectNamePart::Identifier(table),
+        ] => {
+            if information_schema::matches_schema_name(&db.value) {
+                db.value = information_schema::SCHEMA_NAME.to_owned();
+                if let Some(view) = information_schema::canonical_view_name(&table.value) {
+                    table.value = view.to_owned();
+                }
+            }
+        }
+        [ObjectNamePart::Identifier(table)] => {
+            if current_db.is_some_and(information_schema::matches_schema_name)
+                && let Some(view) = information_schema::canonical_view_name(&table.value)
+            {
+                table.value = view.to_owned();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_tables(
+    query: &mut Query,
+    qualify: Option<Ident>,
+    current_db: Option<&str>,
+) -> Result<TableRefs> {
+    struct Names<'a> {
         ctes: Vec<Ident>,
         frames: Vec<(usize, Option<With>)>,
-        tables: BTreeSet<ObjectName>,
+        tables: TableRefs,
         qualify: Option<Ident>,
+        current_db: Option<&'a str>,
     }
-    impl VisitorMut for Names {
+    impl<'a> VisitorMut for Names<'a> {
         type Break = Error;
 
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Error> {
@@ -131,32 +171,62 @@ fn collect_tables(query: &mut Query, qualify: Option<Ident>) -> Result<BTreeSet<
         }
 
         fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Error> {
-            if let TableFactor::Table {
-                name, args: None, ..
+            let TableFactor::Table {
+                name,
+                args: None,
+                version,
+                ..
             } = factor
+            else {
+                return ControlFlow::Continue(());
+            };
+
+            // Fold and strip the version clause before DataFusion sees the AST.
+            let selector = match version.take() {
+                None => SnapshotSelector::Current,
+                Some(v) => match table_version_to_selector(&v) {
+                    Ok(sel) => sel,
+                    Err(error) => return ControlFlow::Break(error),
+                },
+            };
+
+            if let [ObjectNamePart::Identifier(ident)] = name.0.as_mut_slice()
+                && let Some(cte) = self.ctes.iter().rev().find(|cte| matches(ident, cte))
             {
-                if let [sqlparser::ast::ObjectNamePart::Identifier(ident)] = name.0.as_mut_slice()
-                    && let Some(cte) = self.ctes.iter().rev().find(|cte| matches(ident, cte))
+                *ident = cte.clone();
+                // CTE references cannot carry a version clause.
+                if selector != SnapshotSelector::Current {
+                    return ControlFlow::Break(Error::unsupported(
+                        "table version clause on a CTE reference is unsupported",
+                    ));
+                }
+            } else {
+                if let Some(database) = &self.qualify
+                    && name.0.len() == 1
                 {
-                    *ident = cte.clone();
-                } else {
-                    if let Some(database) = &self.qualify
-                        && name.0.len() == 1
-                    {
-                        name.0.insert(
-                            0,
-                            sqlparser::ast::ObjectNamePart::Identifier(database.clone()),
-                        );
+                    name.0
+                        .insert(0, ObjectNamePart::Identifier(database.clone()));
+                }
+                canonicalize_information_schema_name(name, self.current_db);
+                if let Some(existing) = self.tables.get(name) {
+                    if *existing != selector {
+                        return ControlFlow::Break(Error::invalid_argument(format!(
+                            "table '{name}' is referenced with conflicting version clauses in one statement"
+                        )));
                     }
-                    self.tables.insert(name.clone());
+                } else {
+                    self.tables.insert(name.clone(), selector);
                 }
             }
             ControlFlow::Continue(())
         }
     }
     let mut names = Names {
+        ctes: Vec::new(),
+        frames: Vec::new(),
+        tables: BTreeMap::new(),
         qualify,
-        ..Names::default()
+        current_db,
     };
     flow_result(VisitMut::visit(query, &mut names))?;
     Ok(names.tables)
@@ -286,6 +356,40 @@ impl Binder<'_> {
         {
             let mut visitor = self.visitor(&ctes, &scope, outer, &output);
             flow_result(expressions.visit(&mut visitor))?;
+        }
+        // DataFusion 55.3.0 在未限定列名上会把 ORDER BY 输出别名改写成另一个
+        // 同名输入列（https://github.com/apache/datafusion/issues/27795 ，
+        // GROUP BY 变体 https://github.com/apache/datafusion/issues/27814）。
+        // 修复在 v57。这里在别名确实遮蔽输入列时，把排序提到只含输出列的外层查询。
+        // 判定本身不能失败：JOIN 两侧同名时未限定查找会有歧义，那只说明存在同名输入列。
+        //
+        // 没有 GROUP BY、也没有聚合时，HAVING 作为投影之后的行过滤（M7 JDBC
+        // DatabaseMetaData）。外提到只含输出列的查询后，同名 SELECT 别名按别名
+        // 表达式求值，不再绑到源列，也不再要求出现在 GROUP BY 中。
+        let lift_having = if let SetExpr::Select(select) = query.body.as_ref() {
+            should_lift_having_as_filter(select, &scope, &output)
+        } else {
+            false
+        };
+        if !lift_having
+            && let SetExpr::Select(select) = query.body.as_mut()
+            && should_merge_having_to_where(select)
+        {
+            merge_having_into_where(select);
+        }
+        let lift_order = if let Some(order) = &query.order_by
+            && let OrderByKind::Expressions(expressions) = &order.kind
+            && let SetExpr::Select(select) = query.body.as_ref()
+        {
+            should_lift_shadowed_order(select, &scope, &output, expressions)
+        } else {
+            false
+        };
+        if lift_having || lift_order {
+            if lift_having {
+                rewrite_order_by_to_select_outputs(query, &output);
+            }
+            lift_shadowed_order(query, &output, lift_having);
         }
         Ok(output)
     }
@@ -866,4 +970,427 @@ fn flow_result(flow: ControlFlow<Error>) -> Result<()> {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
     }
+}
+
+const ORDER_OUTPUT_ALIAS: &str = "__ferrolap_order_out";
+
+/// 没有 GROUP BY、也没有聚合，且 HAVING 引用了同名遮蔽别名时，外提到投影后过滤。
+fn should_lift_having_as_filter(select: &Select, scope: &Scope, output: &[Ident]) -> bool {
+    if !having_without_group_or_aggregates(select) {
+        return false;
+    }
+    having_references_shadowed_alias(select, scope, output)
+}
+
+/// 没有同名遮蔽别名时，把无 GROUP BY 的 HAVING 并进 WHERE，仍按源列过滤。
+fn should_merge_having_to_where(select: &Select) -> bool {
+    having_without_group_or_aggregates(select)
+}
+
+fn having_without_group_or_aggregates(select: &Select) -> bool {
+    if select.having.is_none() {
+        return false;
+    }
+    match &select.group_by {
+        sqlparser::ast::GroupByExpr::Expressions(exprs, _) if exprs.is_empty() => {}
+        _ => return false,
+    }
+    !select_has_aggregates(select)
+}
+
+fn shadowed_output_flags(select: &Select, scope: &Scope, output: &[Ident]) -> Option<Vec<bool>> {
+    if output.len() != select.projection.len() || !output_names_unique(output) {
+        return None;
+    }
+    let mut shadow = vec![false; output.len()];
+    for (index, item) in select.projection.iter().enumerate() {
+        match item {
+            SelectItem::UnnamedExpr(_) => {}
+            SelectItem::ExprWithAlias { expr, alias } => {
+                if input_name_is_visible(scope, alias) && !expr_is_column(expr, alias) {
+                    shadow[index] = true;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(shadow)
+}
+
+fn having_references_shadowed_alias(select: &Select, scope: &Scope, output: &[Ident]) -> bool {
+    let Some(having) = &select.having else {
+        return false;
+    };
+    let Some(shadow) = shadowed_output_flags(select, scope, output) else {
+        return false;
+    };
+    if !shadow.iter().any(|flag| *flag) {
+        return false;
+    }
+    expr_hits_shadowed_output(having, output, &shadow)
+}
+
+fn expr_hits_shadowed_output(expr: &Expr, output: &[Ident], shadow: &[bool]) -> bool {
+    match expr {
+        Expr::Identifier(name) => output
+            .iter()
+            .zip(shadow)
+            .any(|(column, shadowed)| *shadowed && matches(name, column)),
+        Expr::InList { expr, list, .. } => {
+            expr_hits_shadowed_output(expr, output, shadow)
+                || list
+                    .iter()
+                    .any(|item| expr_hits_shadowed_output(item, output, shadow))
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr) => expr_hits_shadowed_output(expr, output, shadow),
+        Expr::BinaryOp { left, right, .. } => {
+            expr_hits_shadowed_output(left, output, shadow)
+                || expr_hits_shadowed_output(right, output, shadow)
+        }
+        Expr::Cast { expr, .. } => expr_hits_shadowed_output(expr, output, shadow),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|expr| expr_hits_shadowed_output(expr, output, shadow))
+                || conditions.iter().any(|condition| {
+                    expr_hits_shadowed_output(&condition.condition, output, shadow)
+                        || expr_hits_shadowed_output(&condition.result, output, shadow)
+                })
+                || else_result
+                    .as_ref()
+                    .is_some_and(|expr| expr_hits_shadowed_output(expr, output, shadow))
+        }
+        Expr::Function(function) => match &function.args {
+            FunctionArguments::List(list) => list.args.iter().any(|arg| {
+                let expr = match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+                    FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(expr),
+                        ..
+                    } => Some(expr),
+                    _ => None,
+                };
+                expr.is_some_and(|expr| expr_hits_shadowed_output(expr, output, shadow))
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn merge_having_into_where(select: &mut Select) {
+    let Some(having) = select.having.take() else {
+        return;
+    };
+    select.selection = Some(match select.selection.take() {
+        Some(where_expr) => binary(where_expr, BinaryOperator::And, having),
+        None => having,
+    });
+}
+
+fn select_has_aggregates(select: &Select) -> bool {
+    struct Aggregates(bool);
+    impl Visitor for Aggregates {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Expr::Function(function) = expr
+                && function.over.is_none()
+                && is_aggregate_function(function)
+            {
+                self.0 = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut visitor = Aggregates(false);
+    for item in &select.projection {
+        let _ = item.visit(&mut visitor);
+        if visitor.0 {
+            return true;
+        }
+    }
+    if let Some(having) = &select.having {
+        let _ = having.visit(&mut visitor);
+    }
+    visitor.0
+}
+
+fn is_aggregate_function(function: &Function) -> bool {
+    let Some(name) = function.name.0.last().and_then(ObjectNamePart::as_ident) else {
+        return false;
+    };
+    [
+        "avg",
+        "bit_and",
+        "bit_or",
+        "bit_xor",
+        "count",
+        "group_concat",
+        "json_arrayagg",
+        "json_objectagg",
+        "max",
+        "min",
+        "std",
+        "stddev",
+        "stddev_pop",
+        "stddev_samp",
+        "sum",
+        "var_pop",
+        "var_samp",
+        "variance",
+    ]
+    .iter()
+    .any(|agg| name.value.eq_ignore_ascii_case(agg))
+}
+
+/// JDBC getTables 的 ORDER BY TABLE_SCHEMA 在源列被别名为 TABLE_CAT 时，
+/// 外提后外层只有输出名。把能对应到投影表达式的排序键改成输出别名。
+fn rewrite_order_by_to_select_outputs(query: &mut Query, output: &[Ident]) {
+    let Some(order) = query.order_by.as_mut() else {
+        return;
+    };
+    let OrderByKind::Expressions(expressions) = &mut order.kind else {
+        return;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return;
+    };
+    if output.len() != select.projection.len() {
+        return;
+    }
+    for item in expressions.iter_mut() {
+        rewrite_order_expr_to_output(&mut item.expr, select, output);
+    }
+}
+
+fn rewrite_order_expr_to_output(expr: &mut Expr, select: &Select, output: &[Ident]) {
+    match expr {
+        Expr::Identifier(name) => {
+            if output.iter().any(|column| matches(name, column)) {
+                return;
+            }
+            for (index, item) in select.projection.iter().enumerate() {
+                let source = match item {
+                    SelectItem::UnnamedExpr(expr) => column_ident(expr),
+                    SelectItem::ExprWithAlias { expr, .. } => column_ident(expr),
+                    _ => None,
+                };
+                if source.is_some_and(|column| matches(name, column)) {
+                    *name = output[index].clone();
+                    return;
+                }
+            }
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => rewrite_order_expr_to_output(expr, select, output),
+        Expr::BinaryOp { left, right, .. } => {
+            rewrite_order_expr_to_output(left, select, output);
+            rewrite_order_expr_to_output(right, select, output);
+        }
+        Expr::Cast { expr, .. } => rewrite_order_expr_to_output(expr, select, output),
+        _ => {}
+    }
+}
+
+/// 选择列表里有别名复用了输入列名，且 `ORDER BY` 只引用输出列时，把排序抬到外层。
+///
+/// 不返回错误。未限定名在 `JOIN` 两侧各有一列时，`Scope::column` 会报歧义；
+/// 这里把命中一列或多列都当成“存在同名输入列”。`ORDER BY` 只要引用了输出列
+/// 以外的表达式，就先返回，不再做这次查找。
+fn should_lift_shadowed_order(
+    select: &Select,
+    scope: &Scope,
+    output: &[Ident],
+    order: &[sqlparser::ast::OrderByExpr],
+) -> bool {
+    if output.len() != select.projection.len() || !output_names_unique(output) {
+        return false;
+    }
+    if !order
+        .iter()
+        .all(|item| order_expr_uses_only_outputs(&item.expr, output))
+    {
+        return false;
+    }
+    let mut shadow = vec![false; output.len()];
+    for (index, item) in select.projection.iter().enumerate() {
+        match item {
+            SelectItem::UnnamedExpr(_) => {}
+            SelectItem::ExprWithAlias { expr, alias } => {
+                if input_name_is_visible(scope, alias) && !expr_is_column(expr, alias) {
+                    shadow[index] = true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    shadow.iter().any(|flag| *flag)
+        && order
+            .iter()
+            .any(|item| order_expr_hits_shadow(&item.expr, output, &shadow))
+}
+
+/// 未限定名在当前可见列里出现一次或多次。多次（连接两侧同名）也算遮蔽，不报歧义。
+fn input_name_is_visible(scope: &Scope, name: &Ident) -> bool {
+    scope
+        .visible
+        .iter()
+        .any(|column| matches(name, &column.name))
+}
+
+fn output_names_unique(output: &[Ident]) -> bool {
+    output.iter().enumerate().all(|(index, name)| {
+        output
+            .iter()
+            .skip(index + 1)
+            .all(|other| !matches(name, other))
+    })
+}
+
+fn expr_is_column(expr: &Expr, name: &Ident) -> bool {
+    match expr {
+        Expr::Identifier(ident) => matches(ident, name),
+        Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|ident| matches(ident, name)),
+        _ => false,
+    }
+}
+
+fn order_position(expr: &Expr) -> Option<usize> {
+    let Expr::Value(value) = expr else {
+        return None;
+    };
+    let sqlparser::ast::Value::Number(text, false) = &value.value else {
+        return None;
+    };
+    let position: usize = text.parse().ok()?;
+    position.checked_sub(1)
+}
+
+fn order_expr_uses_only_outputs(expr: &Expr, output: &[Ident]) -> bool {
+    match expr {
+        Expr::Identifier(name) => output.iter().any(|column| matches(name, column)),
+        Expr::Value(_) => true,
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => order_expr_uses_only_outputs(expr, output),
+        Expr::BinaryOp { left, right, .. } => {
+            order_expr_uses_only_outputs(left, output)
+                && order_expr_uses_only_outputs(right, output)
+        }
+        Expr::Cast { expr, .. } => order_expr_uses_only_outputs(expr, output),
+        _ => false,
+    }
+}
+
+fn order_expr_hits_shadow(expr: &Expr, output: &[Ident], shadow: &[bool]) -> bool {
+    if let Some(index) = order_position(expr) {
+        return shadow.get(index).copied().unwrap_or(false);
+    }
+    match expr {
+        Expr::Identifier(name) => output
+            .iter()
+            .zip(shadow)
+            .any(|(column, shadowed)| *shadowed && matches(name, column)),
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => order_expr_hits_shadow(expr, output, shadow),
+        Expr::BinaryOp { left, right, .. } => {
+            order_expr_hits_shadow(left, output, shadow)
+                || order_expr_hits_shadow(right, output, shadow)
+        }
+        Expr::Cast { expr, .. } => order_expr_hits_shadow(expr, output, shadow),
+        _ => false,
+    }
+}
+
+fn lift_shadowed_order(query: &mut Query, output: &[Ident], move_having: bool) {
+    use sqlparser::ast::{
+        GroupByExpr, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins,
+    };
+
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return;
+    };
+    let having = if move_having {
+        select.having.take()
+    } else {
+        None
+    };
+    let mut wrapper = select.as_ref().clone();
+    let alias = Ident::new(ORDER_OUTPUT_ALIAS);
+    let inner = Query {
+        with: query.with.take(),
+        body: Box::new(SetExpr::Select(Box::new(select.as_ref().clone()))),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    };
+    wrapper.distinct = None;
+    wrapper.top = None;
+    wrapper.select_modifiers = None;
+    wrapper.optimizer_hints.clear();
+    wrapper.projection = output
+        .iter()
+        .map(|name| SelectItem::ExprWithAlias {
+            expr: Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]),
+            alias: name.clone(),
+        })
+        .collect();
+    wrapper.exclude = None;
+    wrapper.into = None;
+    wrapper.from = vec![TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(inner),
+            alias: Some(TableAlias {
+                explicit: true,
+                name: alias,
+                columns: output
+                    .iter()
+                    .map(|name| TableAliasColumnDef::from_name(name.value.clone()))
+                    .collect(),
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: Vec::new(),
+    }];
+    wrapper.lateral_views.clear();
+    wrapper.prewhere = None;
+    // 无 GROUP BY 的 HAVING 落到投影之后的 WHERE，按输出别名过滤。
+    wrapper.selection = having;
+    wrapper.connect_by.clear();
+    wrapper.group_by = GroupByExpr::Expressions(Vec::new(), Vec::new());
+    wrapper.cluster_by.clear();
+    wrapper.distribute_by.clear();
+    wrapper.sort_by.clear();
+    wrapper.having = None;
+    wrapper.named_window.clear();
+    wrapper.qualify = None;
+    wrapper.value_table_mode = None;
+    *query.body = SetExpr::Select(Box::new(wrapper));
 }

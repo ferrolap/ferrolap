@@ -1,0 +1,9 @@
+{
+  "driver": "mysql-connector-j-9.7.0",
+  "url": "jdbc:mysql://127.0.0.1:19073/?sslMode=DISABLED&useServerPrepStmts=true&readOnlyPropagatesToServer=false&connectTimeout=10000&socketTimeout=30000",
+  "useServerPrepStmts_in_url": true,
+  "useServerPrepStmts_getPropertyInfo_with_url": "true",
+  "useServerPrepStmts_driver_default_getPropertyInfo_without_prop": "false",
+  "useServerPrepStmts_driver_default_PropertyDefinitions": "false",
+  "useServerPrepStmts_effective": "true"
+}

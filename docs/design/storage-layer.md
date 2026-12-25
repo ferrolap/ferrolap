@@ -1,7 +1,7 @@
 # Ferrolap 存储层详细设计
 
-> **状态**：草案 r3.24（架构师已确认），回写 M4-04 S3 后端方案（自研最小 S3 客户端）、`commit_max_retries` 接入与 MetaStore 边界故障注入；r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
-> **日期**：2026-12-01
+> **状态**：草案 r3.30（架构师已确认），回写 #143 错误明细的 GC 计数与页首状态；r3.29 的提交结果不明回读、r3.28 的错误明细布局、r3.27 的 HTTP `_compact` 接线、r3.26 的 M6 P0 size-tiered 数据 Compaction 维护任务、r3.25 的选择规则裁定、r3.24 的 S3 后端方案、r3.23 的 S5a、r3.22 的 S4、r3.21 的文件级浮点裁剪定案仍有效。
+> **日期**：2026-12-11
 > **许可证**：Apache-2.0
 > **作者角色**：存储层开发
 >
@@ -36,6 +36,44 @@
 ---
 
 ## 0. 修订说明
+
+### r3.29 → r3.30（2026-12-11，#143 错误明细实现）
+
+- §5.7：按表 GC 删除到期的 `load_error_log/*.log` 已实现。删除数与失败数记在 `TableGcStats` 的 `load_error_logs_deleted` 与 `load_error_logs_delete_failures`，不计入按表对象的 `deleted` / `delete_failures`。
+- 页首状态改为 r3.30。
+
+### r3.28 → r3.29（2026-12-11，#103 提交结果不明时回读表头）
+
+- 页首状态此前仍写 r3.26（本次并入 main 前修订记录已到 r3.28），本次一并改为 r3.29。
+- §5.5：把 r3.24 写下的「改为回读表头属后续项」写成正式算法（新增 `OutcomeUnknown` 回读判定一条，见 §5.5「提交结果不明时的回读」）。判定依据只有表头：回读 `t/head/{table}`，等于本轮写入的新表头即已生效，等于本轮 `Expect` 的旧值即未生效；已生效按提交成功返回 `Committed`，未生效返回可重试的 `Internal`（本轮不再重试），回读失败或表头与二者都不符返回不可重试的 `Internal`（结果不明），表头不存在返回 `TableNotFound`。回读在表级提交锁内、批次返回之后立即进行；只对 `MetaError::OutcomeUnknown` 触发，`Timeout` / `Unavailable` 等确定未生效的错误和发布检查失败不回读。
+- §5.5 与元数据 §3.6.4 / §8.3 / G9 的分工：阶段 0 单机 Committer 以回读表头为准；重读 `x/txn/{id}` 是事务层（TxnManager）与集群形态的判定规则，保留。两者在阶段 0 的事务提交上等价（表头与 `VISIBLE` 记录在同一批次写入），但 Committer 只认识表头，且 `TRUNCATE` 等提交的 extras 不带事务记录，所以 Committer 不能依赖事务记录。
+- §3.2：错误表补两行（结果不明且回读判定未生效；结果不明且无法判定）。原 §5.5 「当前 `OutcomeUnknown` 直接转为 `Internal`」一句删去。
+- 影响面：`MemCommitter::commit_with` 是列存、Manifest 合并、数据 Compaction、Stream Load 与 `TRUNCATE` 共用的提交实现，改一处即覆盖；INSERT 的 SQL 层不加兜底。不新增配置键，不改表头、Snapshot、事务记录的编码。
+- 测试：`meta_batch_outcome_unknown_after_apply_is_not_retried` 改为锁住「已生效 → SQL 成功且可见」，并补「未生效」「回读失败」「表头不符」「表头缺失」各一条（用例清单见 §5.5）。不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。
+
+### r3.27 → r3.28（2026-12-11，#143 Stream Load 错误明细）
+
+- §5.1：布局中登记存储根下的 `load_error_log/<txn_id>.log`（Stream Load 错误行明细，见数据接入设计 §8.5）。
+- §5.7：按表 GC 的后台循环新增清理 `load_error_log/` 下到期明细文件的职责。`#<n>` 暂存清理不变。其余布局与 GC 规则不变。
+
+### r3.26 → r3.27（2026-12-04，HTTP `_compact` 接到 `start_data_compaction`）
+
+- §6.5：`POST /api/{db}/{table}/_compact` 已调用 `Engine::start_data_compaction`。没有可合并文件时 HTTP `Status` 为 `OK`、`TxnId` 为空、`Message` 为 `no compaction needed`；已启动或该表已在运行时返回事务号；错误为 `Fail`。不再把该路由写成阶段 0 的失败桩。
+
+### r3.25 → r3.26（2026-12-04，M6 P0 size-tiered 数据 Compaction 落地）
+
+- §6.5 (a)：size-tiered 数据 Compaction 维护任务已落地，选择与提交规则沿用 r3.25。默认 `storage.compaction.enabled = false`，关闭时行为与 M4 相同（Manifest 合并仍由 `storage.compaction.manifest_merge` 独立控制，默认开启）。开启后按 r3.25 的分档与选择规则归并；提交走 `CommitOp::Replace`，维护任务以 `kind = Compaction` 登记，在 `background` 运行时执行。冲突（例如 TRUNCATE）放弃本次结果，产物交给 GC。列存 Duplicate 按排序键归并，不改变可见行集合。
+- 手动触发：`ADMIN COMPACT TABLE` 与 `Engine::start_data_compaction` 共用同一入口，不受 `enabled` 门控。同一表已有 Compaction 在运行时不再启动第二次，并返回该表进行中的维护事务编号。没有可合并文件时返回 `NotNeeded`，不登记事务。HTTP `POST /api/{db}/{table}/_compact` 由协议侧接线，本片只导出启动接口与 SQL 触发。SQL 立即返回（Status / TxnId / Message），不等待完成。监听 8030、挂载 `/metrics` 与 Stream Load 鉴权仍属协议与工程基础（S0 / S2），本片不代做。
+- 不实现默认开启的自动数据 Compaction，也不实现行存 / 主键 Compaction（阶段 1，本里程碑明确不做）。`maintenance_memory_limit` 仍未进入配置，本片沿用现有写入路径的 `memory_quota: None`，不自创记账方案。§7.4 仍不预先冻结数据 Compaction 指标系列名称；文件数变化继续体现在已有的 `ferrolap_table_files` / `ferrolap_table_manifests`。
+- 不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。本文不更新 `docs/test/m4-acceptance.md`。
+
+### r3.24 → r3.25（2026-12-04，size-tiered 选择规则裁定）
+
+- §6.5 (a)：补全分层公式：`[0, base)` 为第 0 档；第 i 档（i≥1）为 `[base × fanout^(i-1), base × fanout^i)`；已达 `target_file_size` 的文件仍不参与。`base = 0` 或 `tier_fanout < 2` 时不分档。
+- §6.5 (a) 选择规则：按 `(bucket, tier, schema_version)` 分组，只在同一版本内取最旧一组；多个分组同时达标时先较低档，再较小 `bucket_id`，每次只选一组。不新增配置键，不做可调优先级。调度在提交后重新选择，或跳过进行中的 `(bucket, tier)`，以便各桶都有机会。
+- §6.5 (a) 提交规则：一次替换所触及的 Manifest 必须 `schema_version` 相同，新 Manifest 沿用该版本。选择阶段已按版本分组；计划阶段的一致性检查作为不变量保留。本条只约束数据 Compaction；Manifest 合并应对齐同一原则（选择时按版本分组，而不是拼接时才 Internal），实现另述。
+- §6.5「参数」：写明现有键合法范围（`tier_fanout ≥ 2`，`min_merge_count ≥ 2`，`max_merge_count ≥ min_merge_count`，`tier_base_size > 0`，`target_file_size > 0`）。`target_file_size` 与 `tier_base_size` 的相对大小不做硬性拒绝。默认值不变。不新增配置键；启动配置校验由后续调度 / 接入片接入。
+- 不改 `Engine::open()`，省略 `storage.backend` 时默认仍为 memory。本文不更新 `docs/test/m4-acceptance.md`。
 
 ### r3.23 → r3.24（2026-12-01，M4-04 S3 后端方案定案）
 
@@ -317,6 +355,8 @@ HSAP（含行存点查）是必做能力，不是可选项，也不再写成「�
 | 提交时表已 DROP | `TableNotFound` | §5.5 第 3 步 |
 | 提交时表已被 TRUNCATE（`data_epoch` 已变） | **`Conflict`**（不重试，避免把行写回清空后的表，P-c） | §5.5 第 3 步 |
 | 附加前置条件不满足 | **不是错误**：`Ok(CommitOutcome::PreconditionFailed)` | §5.5 第 5 步 |
+| 提交结果不明（`OutcomeUnknown`），回读表头判定批次**未生效** | `Internal`（附 `retryable = true`；不是 `Conflict`，调用方不得当作输入已变化而重放） | §5.5「提交结果不明时的回读」 |
+| 提交结果不明，回读失败或表头与本轮新旧值都不符 | `Internal`（`retryable = false`，消息含“提交结果不明”）；调用方以 label 或重读数据确认 | §5.5「提交结果不明时的回读」 |
 | 事务或查询超时 | **`Timeout`**，MySQL 3024 / HY000（`ER_QUERY_TIMEOUT`） | `WriteOptions.deadline`、`query_timeout` |
 | 被取消（`KILL QUERY` 等） | **`Cancelled`**，MySQL 1317 / 70100（`ER_QUERY_INTERRUPTED`） | 会话取消 |
 | 同步导入合计将超过 `load_memory_global_limit` | `ResourceExhausted` | §6.2 |
@@ -748,13 +788,14 @@ put_multipart_opts → complete:
 
 ```text
 <storage root>/                                  # local：<data_dir>/storage；s3：s3://bucket/prefix
-└── db_<db_id>/tbl_<table_id>/
-    ├── data/<uuidv7>.parquet                    # 列存 Segment（数据文件）
-    ├── data/<uuidv7>.row                        # 阶段 1：RowSegment（§6.7）
-    ├── data/<uuidv7>.pkidx                      # 阶段 1：PkIndex（§6.7）
-    ├── data/<uuidv7>.del                        # 预留：列存删除向量（roaring），阶段 2
-    ├── manifest/<uuidv7>.json                   # Manifest（按 kind 区分 ColumnSegment / RowSegment / PkIndex）
-    └── snapshot/<version 补零 20 位>_<uuidv7>.json  # Snapshot
+├── db_<db_id>/tbl_<table_id>/
+│   ├── data/<uuidv7>.parquet                    # 列存 Segment（数据文件）
+│   ├── data/<uuidv7>.row                        # 阶段 1：RowSegment（§6.7）
+│   ├── data/<uuidv7>.pkidx                      # 阶段 1：PkIndex（§6.7）
+│   ├── data/<uuidv7>.del                        # 预留：列存删除向量（roaring），阶段 2
+│   ├── manifest/<uuidv7>.json                   # Manifest（按 kind 区分 ColumnSegment / RowSegment / PkIndex）
+│   └── snapshot/<version 补零 20 位>_<uuidv7>.json  # Snapshot
+└── load_error_log/<txn_id>.log                # Stream Load 错误行明细（数据接入设计 §8.5）；按表 GC 循环删除到期文件
 <data_dir>/
 ├── meta/ferrolap.redb                           # MetaStore：catalog、table_head、ID、label、事务记录
 ├── LOCK
@@ -924,6 +965,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
       key == table_head[t] → 回到第 3 步（不重写数据文件和 Manifest；上一轮写出的 Snapshot 成为孤儿，交给 GC），
                               超过 storage.commit_max_retries（默认 10，范围 0–100；不含首次尝试，总尝试 n+1）返回可重试的 Conflict（1105 / HY000）
       其他 key            → 返回 Ok(PreconditionFailed{key, actual})，不重试；本轮 Snapshot 交给 GC
+    OutcomeUnknown       → 回读表头判定（下文「提交结果不明时的回读」）：已生效 → 第 6 步；未生效 → 可重试的 Internal，不重试；回读失败或表头不符 → 不可重试的 Internal；表头不存在 → TableNotFound
  6. 增量维护 Snapshot.summary（Append：与新 Manifest 汇总合并；Replace：合并剩余 ManifestRef 汇总），把新 ResolvedSnapshot 放入快照缓存，发布新版本；返回 Ok(Committed(CommitResult))
 ```
 
@@ -935,7 +977,24 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **可见性**：一次 INSERT / Stream Load 的所有 bucket、所有 writer 的 Manifest 在同一次提交中，要么整体可见要么整体不可见；INSERT 在第 6 步完成后才返回 OK，因此同会话的下一条语句一定能读到。
 - **快照隔离**：查询开始时取一次表头并固定使用该 `ResolvedSnapshot`（§9.2）。
 - **`commit_max_retries`（r3.24）**：`storage.commit_max_retries` 进入 `StorageConfig`，默认 10，合法范围 0–100，越界返回 `InvalidArgument`。语义为首次尝试之后的重试次数，总尝试次数为 n + 1；用尽返回可重试的 `Conflict`（MySQL 1105 / HY000），消息不变。
-- **元数据提交的故障注入边界（r3.24）**：redb `txn.commit()` 内部不可注入（不 fork redb）。注入点放在 MetaStore 边界：`write_batch` 包装器注入「apply 前失败」与「apply 后返回 `OutcomeUnknown`（批次实际已生效）」两类，加上现有 `set_write_in_flight_hook` 与进程级 kill 用例。当前 `OutcomeUnknown` 直接转为 `Internal`，不回读表头；改为回读表头属后续项，本片只用测试锁住现状。
+- **元数据提交的故障注入边界（r3.24）**：redb `txn.commit()` 内部不可注入（不 fork redb）。注入点放在 MetaStore 边界：`write_batch` 包装器注入「apply 前失败」与「apply 后返回 `OutcomeUnknown`（批次实际已生效）」两类，加上现有 `set_write_in_flight_hook` 与进程级 kill 用例。`OutcomeUnknown` 的处理见下一条（r3.29）。
+- **提交结果不明时的回读（r3.29，#103）**：第 4 步的 `write_batch` 返回 `MetaError::OutcomeUnknown`（调用方无法判断批次是否已生效）时，Committer 不再把它直接转成 `Internal`，而是按下列算法判定。
+  - **触发条件**：只对 `OutcomeUnknown` 回读。`Timeout`、`Unavailable`、`TooLarge` 按元数据契约是确定未生效（元数据 §1.3 `MetaError` 注释），仍按原映射返回，不回读；发布检查（`check`，取消或超时）在批次提交之前失败，也不回读。实现上 `commit_with` 的发布闭包必须把 `OutcomeUnknown` 以可区分的形式交给 `commit_with`，不得先转成 `Error`。
+  - **判定依据只有表头**。回读发生在第 4 步内部、表级提交锁仍被持有时（上面流程图注：单机按表持有提交锁，锁内只做 3~5），读取 `t/head/{table}`，`ReadOptions` 取默认（线性一致），读一次，不重试。设本轮第 3 步读到的原始字节为 B，本轮写入的新表头为 H′（版本 v+1、本轮新生成的 `snapshot_path'`、`data_epoch'`；`snapshot_path'` 含本轮新生成的 UUIDv7，不会与其他尝试混淆）：
+
+    | 回读结果 | 判定 | 返回 |
+    | --- | --- | --- |
+    | 解码后的 `version`、`snapshot_path`、`data_epoch` 与 H′ 全部相同 | **已生效** | 与第 4 步 `Applied` 完全相同的后续（第 6 步：表头 gauge、`after_meta_batch` / `before_publish` / `publish_resolved`、快照缓存），返回 `Ok(Committed(CommitResult))`，`retries` 为已用重试次数 |
+    | 原始字节等于 B | **未生效** | 可重试的 `Internal`（`Error::backend_transient`，消息写明“提交结果不明，回读表头确认批次未生效”）；本轮不再重试；本轮写出的 Snapshot 成为孤儿，由 GC 回收 |
+    | 表头不存在 | 表已被 DROP | `TableNotFound`（与第 3 步一致；DROP 与提交可以交错，此时表已不存在，批次是否生效不再有意义） |
+    | 回读本身失败（含 `Timeout` / `Unavailable`、解码失败） | 结果不明 | 不可重试的 `Internal`，消息含“提交结果不明” |
+    | 其他（既不是 H′ 也不是 B，包括版本更大或相同版本的不同路径） | 结果不明 | 不可重试的 `Internal`，消息含“提交结果不明，表头与本轮不符” |
+
+  - **为什么表头足够**：提交批次把 `Put(t/head)` 与 `extras.writes`（含 `Put(x/txn/{id} = VISIBLE)`、删 `x/run/`、写 `x/exp/`）放在同一个 `write_batch` 里（G1 批次原子，单机 redb 为同一个写事务、一次 `commit`），所以对由 `TxnManager::commit_extras` 生成 extras 的提交（INSERT、Stream Load、Manifest 合并、数据 Compaction），表头前进当且仅当事务记录为 `VISIBLE`；对 extras 不带事务记录的提交（`TRUNCATE`），表头是唯一证据。批次中的 `Expect(t/head == B)` 同时是 G9 的“自证前置条件”：批次生效后表头不再等于 B，未生效则仍等于 B，所以回读表头与重读 `x/txn/{id}` 等价。
+  - **“表头既非 H′ 也非 B”不会因并发提交者合法出现**：单机下所有写 `t/head` 的提交都经 Committer 并持同一把表级提交锁（`DROP TABLE` 只删表头，不推进；`CREATE TABLE` 写初始表头发生在表存在之前），回读在锁内，所以批次生效到回读之间表头不会被别的提交推进。出现这种情况只能是锁外的篡改或存储损坏，一律按结果不明处理，不做自愈。此规则以“回读在提交锁内”为前提；将来多个提交者不共享同一把锁（集群形态）时，须改用元数据 §3.6.4 的 `x/txn/{id}` 重读，或沿 Snapshot 的 `parent_path` 回溯到 v+1 比对路径，那是后续阶段的事，本片不做。
+  - **未生效不在本轮内重试**：`OutcomeUnknown` 说明后端刚刚出过故障，原地重放会把故障放大，也会和后端迟到的原批次竞争。调用方（INSERT、Stream Load、Manifest 合并、Compaction）收到错误后照常对事务 `abort`（`PREPARE → ABORTED` 的条件写）。该 `abort` 同时是封堵：原批次若迟到生效，其 `Expect(x/txn == PREPARE)` 不再成立，整批作废（元数据 §3.6.4 防僵尸提交）。Manifest 合并与 Compaction 只对 `Conflict` 重放，这里返回的是 `Internal`，不会被当作输入变化而重放。
+  - **调用方语义不变**：判定已生效即返回 `Committed`，调用方照常 `on_committed`；`abort` 遇到 `VISIBLE` 仍返回非重试的 `Conflict`（“transaction is already VISIBLE”），不改成成功。这个 `Conflict` 此后只会出现在回读失败或表头不符之后（批次可能已生效，调用方随后的 `abort` 发现事务已 `VISIBLE`）：此时调用方收到的是“结果不明”类错误，不得盲目重放，应以 label 或重读数据确认。
+  - **用例（`crates/ferrolap-server/tests/columnar_production.rs` 的 `FaultMeta`）**：`meta_batch_outcome_unknown_after_apply_is_not_retried` 改为「已生效 → INSERT 成功、表头前进一版、数据可见、事务记录为 `VISIBLE`、`head_batches == 1`、重开后仍可见」（建议改名 `meta_batch_outcome_unknown_after_apply_commits_visible`）；新增「apply 前返回 `OutcomeUnknown`（批次未生效）→ 可重试的 `Internal`、表头不变、事务 `ABORTED`、`head_batches == 1`、随后同一语句再执行恰好写入一次」「apply 后回读失败 → 不可重试的 `Internal`、不重放、数据可见」「apply 后表头被改成既非新值也非旧值 → 不可重试的 `Internal`」「apply 后表头被删除 → `TableNotFound`」；Committer 层对 `CommitExtras::default()`（`TRUNCATE`）补「已生效 → `Committed`」。
 
 ### 5.6 启动恢复
 
@@ -965,6 +1024,7 @@ Committer.commit(table, pending, extras = TxnManager.commit_extras(h) ⊕ 调用
 - **DROP TABLE（Issue #25，选项 2 已定）**：DDL 层读取并解码当前 `TableHead`，通过 storage-api 辅助函数（如 `prefix_from_snapshot_path`）从 `snapshot_path` 的 `<表前缀>/snapshot/<文件名>` 中取出对象实际所在的表前缀，再调用 `drop_table(db, table, storage_prefix: &str)`。表头不可读（含缺失或解码失败）、路径无法提取合法前缀或前缀校验失败时返回 `Internal`。DROP 禁止用 `PathLayout` 重算前缀。catalog 校验前缀非空且符合 §5.1 的表前缀形态，不解码表头，同批写入含 `storage_prefix` 的 `g/drop/{table_id}` 并按键删除 `c/tbn`、`c/tb`、`t/head`（元数据 §3.8）。
 - **DROP 回收**：GC 扫描 `g/drop/`，在 `snapshot_retention` 之后按记录的 `storage_prefix` 删除对象，全部删完后才删除对应的 `g/drop/{table_id}`。未清理完的项留待后续重试。
 - **指标**：接入 `/metrics`，完整契约见 §7.4。已暴露泄漏 `#`+数字暂存清理统计（进程级、无标签，不是 `Live(R)` 孤儿），以及当前表头运维 gauge `ferrolap_table_files` / `ferrolap_table_manifests`（口径为当前 `TableHead` 所指数 Snapshot 的 `TableSummary.num_files` / `num_manifests`，只在提交发布与 DROP 时维护，禁止在刮取时加载 Snapshot，不得冒充 `Live(R)`）。完整 S4 已按表导出 `ferrolap_gc_retained_snapshots`、`ferrolap_gc_live_*`、`ferrolap_gc_orphan_*`、`ferrolap_gc_last_success_timestamp_seconds`、`ferrolap_gc_delete_failures_total`（标签仅 `table_id`），不要与当前表头 gauge 或暂存 GC 系列合成一套。刮取时不得加载 Snapshot 来填这些系列。
+- **Stream Load 错误明细清理（#143）**：按表 GC 的后台循环在启动恢复返回后的首轮及此后每 24 小时一轮中，同时列举存储根下的 `load_error_log/`，删除 `last_modified` 距今已满 3 天的 `.log`（数据接入设计 §8.5.5）。该目录不属于任何表前缀，不参与可达集合、DROP 前缀回收与无主前缀回收；到期与否在下载时另行判定。`load_error_log/` 下遗留的 `#<n>` 暂存文件仍由本节已有的 `#<n>` 清理处理。
 
 ### 5.8 事务生命周期、超时与 GC 保护（P10、P11、S5、S6）
 
@@ -1084,13 +1144,14 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 
 列存有两类维护任务，都以 `CommitOp::Replace` 提交，都在 `background` 调度组执行，开始前都经 `TxnManager::begin(kind = Compaction | ManifestMerge)` 登记事务（P11，受 GC 保护，§5.8）。开关与 v3 §7.3 一致：数据 Compaction 由 `storage.compaction.enabled`（默认 `false`）控制；Manifest 合并由 `storage.compaction.manifest_merge`（默认 `true`）控制。阶段 1 的行存 Compaction 是第三类维护任务，规则见 §6.7.5，同样用 `Replace` 提交并登记事务（`kind = RowCompaction`）。
 
-**手动触发**：`ADMIN COMPACT TABLE t` 与 `POST /api/{db}/{table}/_compact`（总体方案 §7.1、§7.2）等价，不受 `storage.compaction.enabled` 限制。鉴权同 Stream Load（HTTP Basic）；同一表已有 Compaction 在运行时不重复启动；立即返回 JSON（`Status`、`TxnId`、`Message`），不等待完成；结果在 `/metrics` 与日志中可见。阶段 1 起这两条命令覆盖行存：归并 RowSegment 并重写 PkIndex（通常写出新的 base），见 §6.7.5。列存 Duplicate 仍走原 size-tiered。阶段 2 的 hybrid 表分别维护两边（列存 size-tiered 与行存归并各做各的，同一次手动触发可以先后或并行调度，但同一表仍不重复启动已在运行的任务）。
+**手动触发**：`ADMIN COMPACT TABLE t` 与 `Engine::start_data_compaction` 共用同一入口，不受 `storage.compaction.enabled` 限制。同一表已有 Compaction 在运行时不再启动第二次，并返回该表进行中的维护事务编号；没有可合并文件时返回 `NotNeeded`，不登记事务。SQL 立即返回 Status / TxnId / Message（STARTED / RUNNING / OK），不等待完成；结果在 `/metrics` 与日志中可见。HTTP `POST /api/{db}/{table}/_compact`（总体方案 §7.1、§7.2）已接到上述启动接口，鉴权同 Stream Load（HTTP Basic），不读取 `enabled`，立即返回 JSON。没有可合并文件时 `Status` 为 `OK`、`TxnId` 为空、`Message` 为 `no compaction needed`；已启动或该表已在运行时带上事务号；错误为 `Fail`。阶段 1 起 SQL 手动触发覆盖行存：归并 RowSegment 并重写 PkIndex（通常写出新的 base），见 §6.7.5。列存 Duplicate 仍走原 size-tiered。阶段 2 的 hybrid 表分别维护两边（列存 size-tiered 与行存归并各做各的，同一次手动触发可以先后或并行调度，但同一表仍不重复启动已在运行的任务）。
 
 **(a) 数据 Compaction（size-tiered）**
 
-- 按 bucket 独立进行。在当前 Snapshot 中取 `bucket_id = b` 的所有数据文件，按文件大小分层：第 i 层为 `[base × fanout^i, base × fanout^(i+1))`（初始值 `base = 16MB`、`fanout = 4`，待验证）。
-- 某层文件数 ≥ `min_merge_count`（初始值 4）时，选该层最老的一组（最多 `max_merge_count` 个，初始值 16；大小已达 `target_file_size` 的文件不参与合并，因此单次合并输入不超过 `max_merge_count × target_file_size` = 4GB，不再单设 `max_compaction_bytes`，与 v3 §7.3 一致）按排序键归并（Duplicate 只需归并排序；阶段 2 经 `MergePolicy` 应用删除向量/聚合），写出新的数据文件，单文件目标大小 `target_file_size`（初始值 256MB）。
-- 提交：受影响的旧 Manifest（含有被合并文件的那些）整体从 Snapshot 中移除；写一个新 Manifest，内容 = 这些旧 Manifest 中未被合并的文件条目 + 新文件条目。Manifest 不可变，所以“从 Manifest 里删掉几个文件”就是“写一个新 Manifest 替换它”。
+- 按 bucket 独立进行。在当前 Snapshot 中取数据文件，按文件大小分层（初始值 `base = 16MB`、`fanout = 4`，待验证）：`[0, base)` 为第 0 档；第 i 档（i≥1）为 `[base × fanout^(i-1), base × fanout^i)`。已达 `target_file_size` 的文件不参与。`base = 0` 或 `tier_fanout < 2` 时不分档（见「参数」）。
+- 选择按 `(tier, bucket_id, schema_version)` 分组（先较低档，再较小 `bucket_id`，再较小 `schema_version`），只在同一版本内比较。某一组文件数 ≥ `min_merge_count`（初始值 4）时，按 `created_ms`、其次路径取该组最旧的一组（最多 `max_merge_count` 个，初始值 16；因此单次合并输入不超过 `max_merge_count × target_file_size` = 4GB，不再单设 `max_compaction_bytes`，与 v3 §7.3 一致）。多个 bucket / 档同时达标时，先较低档，再较小 `bucket_id`；每次只选一组，不新增配置键，也不做可调优先级。调度在提交后重新选择，或跳过进行中的 `(bucket, tier)`，以便各桶都有机会（选择本身是纯函数，调度器另述）。
+- 选中后按排序键归并（Duplicate 只需归并排序；阶段 2 经 `MergePolicy` 应用删除向量/聚合），写出新的数据文件，单文件目标大小 `target_file_size`（初始值 256MB）。
+- 提交：一次替换所触及的 Manifest 必须 `schema_version` 相同，新 Manifest 沿用该版本。受影响的旧 Manifest（含有被合并文件的那些）整体从 Snapshot 中移除；写一个新 Manifest，内容 = 这些旧 Manifest 中未被合并的文件条目 + 新文件条目。Manifest 不可变，所以“从 Manifest 里删掉几个文件”就是“写一个新 Manifest 替换它”。选择阶段已按版本分组；计划阶段仍校验该不变量，被破坏时返回 Internal。本条只约束数据 Compaction；Manifest 合并应对齐同一原则（选择时按版本分组，而不是拼接时才 Internal），实现另述。
 - 冲突：提交时被替换的 Manifest 若已不在最新 Snapshot 中（例如被 TRUNCATE），放弃本次结果，产物交给 GC。
 - 版本连续性：列存 Duplicate 不要求合并“版本连续”的文件。阶段 1 行存 Compaction 按主键归并并丢掉过期版本 / 墓碑（§6.7），不是按列存 DelVector 做。若阶段 2 列存也要按 `added_in_version` 连续区间选择，选择器接口已带该字段。
 
@@ -1099,7 +1160,7 @@ Committer.commit(table, pending, TxnManager.commit_extras(h) ⊕ 来源进度)�
 - 每次 INSERT 增加一个 Manifest，Snapshot 中的 Manifest 列表随提交次数线性增长。当前 Snapshot 的 Manifest 数超过 `max_manifests`（初始值 64）时，把其中较小的若干个 Manifest 合并成一个（只改写元数据，不读写数据文件）。合并不得跨 `ManifestKind`：`ColumnSegment`、`RowSegment`、`PkIndex` 各自合并。
 - Manifest 合并默认开启（N1，v3 已写入），与数据 Compaction 开关独立。
 
-**参数**（`[storage.compaction]`，初始值待基准验证）：`enabled = false`、`manifest_merge = true`、`max_manifests = 64`、`target_file_size = "256MB"`、`tier_base_size = "16MB"`、`tier_fanout = 4`、`min_merge_count = 4` 与 v3 §7.3 完全一致；r3 只建议 v3 补一项 `max_merge_count = 16`（§12）。
+**参数**（`[storage.compaction]`，初始值待基准验证）：`enabled = false`、`manifest_merge = true`、`max_manifests = 64`、`target_file_size = "256MB"`、`tier_base_size = "16MB"`、`tier_fanout = 4`、`min_merge_count = 4` 与 v3 §7.3 完全一致；r3 只建议 v3 补一项 `max_merge_count = 16`（§12）。合法范围（不新增配置键）：`tier_fanout ≥ 2`，`min_merge_count ≥ 2`，`max_merge_count ≥ min_merge_count`，`tier_base_size > 0`，`target_file_size > 0`。`target_file_size` 与 `tier_base_size` 的相对大小不做硬性拒绝。默认值不变。选择纯函数对非法值返回「不选」，作为防御；启动配置校验（`Config::validate()`）由后续调度 / 接入片接入。
 
 **参考**：思路是 size-tiered 后台合并；Iceberg 也区分“重写数据文件”和“重写 Manifest”两类维护操作。本文在快照模型下不用 base/cumulative 两级 Compaction，而用更简单的分层规则。
 

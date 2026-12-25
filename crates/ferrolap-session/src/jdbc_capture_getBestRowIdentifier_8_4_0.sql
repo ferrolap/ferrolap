@@ -1,0 +1,1 @@
+SHOW COLUMNS FROM `orders` FROM `m7_jdbc_metadata`

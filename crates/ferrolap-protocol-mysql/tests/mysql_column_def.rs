@@ -1,4 +1,4 @@
-//! 经真实服务端路径读取 ColumnDefinition41，断言 P1 的 charset / decimals。
+//! 经真实服务端路径读取 ColumnDefinition41，断言类型码、长度、charset 与 decimals。
 
 use std::net::SocketAddr;
 
@@ -20,6 +20,25 @@ const LOGIN_CAPS: u32 = CLIENT_PROTOCOL_41
     | CLIENT_PLUGIN_AUTH
     | CLIENT_MULTI_RESULTS
     | CLIENT_DEPRECATE_EOF;
+
+const TYPE_TINY: u8 = 1;
+const TYPE_LONG: u8 = 3;
+const TYPE_FLOAT: u8 = 4;
+const TYPE_DOUBLE: u8 = 5;
+const TYPE_NULL: u8 = 6;
+const TYPE_LONGLONG: u8 = 8;
+const TYPE_DATE: u8 = 10;
+const TYPE_DATETIME: u8 = 12;
+const TYPE_JSON: u8 = 245;
+const TYPE_NEWDECIMAL: u8 = 246;
+const TYPE_BLOB: u8 = 252;
+const TYPE_VAR_STRING: u8 = 253;
+
+const NOT_NULL_FLAG: u16 = 1;
+const UNSIGNED_FLAG: u16 = 32;
+const BINARY_FLAG: u16 = 128;
+/// fork 在 `collen == 0` 时把列长度写成 1024。NULL 列的逻辑长度是 0，线上因此是这个值。
+const FORK_ZERO_LENGTH: u32 = 1024;
 
 async fn start_engine() -> MysqlServer {
     let engine = Arc::new(Engine::open());
@@ -120,6 +139,9 @@ struct ColumnDef<'a> {
     trailing: &'a [u8],
     name: String,
     charset: u16,
+    length: u32,
+    type_code: u8,
+    flags: u16,
     decimals: u8,
 }
 
@@ -138,18 +160,32 @@ fn parse_column_definition41(payload: &[u8]) -> ColumnDef<'_> {
     );
     let charset = u16::from_le_bytes([payload[index], payload[index + 1]]);
     index += 2;
-    index += 4; // 列长度
-    let _type_code = payload[index];
+    let length = u32::from_le_bytes(payload[index..index + 4].try_into().unwrap());
+    index += 4;
+    let type_code = payload[index];
     index += 1;
-    index += 2; // 列标志
+    let flags = u16::from_le_bytes([payload[index], payload[index + 1]]);
+    index += 2;
     let decimals = payload[index];
     ColumnDef {
         table,
         trailing: &payload[index + 3..],
         name: String::from_utf8(name.to_vec()).unwrap(),
         charset,
+        length,
+        type_code,
+        flags,
         decimals,
     }
+}
+
+struct ExpectedColumn {
+    name: &'static str,
+    type_code: u8,
+    charset: u16,
+    length: u32,
+    decimals: u8,
+    flags: u16,
 }
 
 #[tokio::test]
@@ -165,7 +201,14 @@ async fn column_definition41_carries_p1_charset_and_decimals() {
             f FLOAT, \
             d DOUBLE, \
             n DECIMAL(10,2), \
-            t DATETIME\
+            t DATETIME, \
+            j JSON, \
+            c CHAR(4), \
+            s STRING, \
+            dt DATE, \
+            flag BOOLEAN, \
+            tiny TINYINT, \
+            big BIGINT\
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1",
     )
     .await
@@ -174,40 +217,197 @@ async fn column_definition41_carries_p1_charset_and_decimals() {
 
     let mut stream = raw_login(server.local_addr(), LOGIN_CAPS).await;
     let mut body = vec![0x03];
-    body.extend_from_slice(b"SELECT v, b, f, d, n, t, id FROM colmeta.t");
+    body.extend_from_slice(
+        b"SELECT v, b, f, d, n, t, id, j, c, s, dt, flag, tiny, big, \
+          connection_id() AS conn, IFNULL(NULL, NULL) AS nil \
+          FROM colmeta.t",
+    );
     write_packet(&mut stream, 0, &body).await;
 
     let (_seq, count_payload) = read_packet(&mut stream).await;
     let mut index = 0;
     let count = read_lenenc_int(&count_payload, &mut index);
     assert_eq!(
-        count, 7,
-        "expected 7 columns, first payload {count_payload:?}"
+        count, 16,
+        "expected 16 columns, first payload {count_payload:?}"
     );
     assert_eq!(index, count_payload.len());
 
+    // fork 在 charset 为 0 时按列类型改写成 45 或 63，与这里的期望相同，
+    // 单靠线上 charset 分不出「全传 0」。长度除 NULL 外都不是 1024，
+    // collen 传 0 会被 fork 改写成 1024，因此过不了这些长度断言。
+    // 交给 fork 之前 charset 已经非 0，由 serve 里的列定义测试锁住。
     let expected = [
-        ("v", 45u16, 0u8),
-        ("b", 63, 0),
-        ("f", 63, 31),
-        ("d", 63, 31),
-        ("n", 63, 2),
-        ("t", 63, 6),
-        ("id", 63, 0),
+        ExpectedColumn {
+            name: "v",
+            type_code: TYPE_VAR_STRING,
+            charset: 45,
+            length: 64,
+            decimals: 0,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "b",
+            type_code: TYPE_BLOB,
+            charset: 63,
+            length: 65_535,
+            decimals: 0,
+            flags: BINARY_FLAG,
+        },
+        ExpectedColumn {
+            name: "f",
+            type_code: TYPE_FLOAT,
+            charset: 63,
+            length: 12,
+            decimals: 31,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "d",
+            type_code: TYPE_DOUBLE,
+            charset: 63,
+            length: 22,
+            decimals: 31,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "n",
+            type_code: TYPE_NEWDECIMAL,
+            charset: 63,
+            length: 10,
+            decimals: 2,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "t",
+            type_code: TYPE_DATETIME,
+            charset: 63,
+            length: 26,
+            decimals: 6,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "id",
+            type_code: TYPE_LONG,
+            charset: 63,
+            length: 11,
+            decimals: 0,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "j",
+            type_code: TYPE_JSON,
+            charset: 45,
+            length: 65_535,
+            decimals: 0,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "c",
+            type_code: TYPE_VAR_STRING,
+            charset: 45,
+            length: 16,
+            decimals: 0,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "s",
+            type_code: TYPE_VAR_STRING,
+            charset: 45,
+            length: 65_535,
+            decimals: 0,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "dt",
+            type_code: TYPE_DATE,
+            charset: 63,
+            length: 10,
+            decimals: 0,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "flag",
+            type_code: TYPE_TINY,
+            charset: 63,
+            length: 1,
+            decimals: 0,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "tiny",
+            type_code: TYPE_TINY,
+            charset: 63,
+            length: 4,
+            decimals: 0,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "big",
+            type_code: TYPE_LONGLONG,
+            charset: 63,
+            length: 20,
+            decimals: 0,
+            flags: 0,
+        },
+        ExpectedColumn {
+            name: "conn",
+            type_code: TYPE_LONGLONG,
+            charset: 63,
+            length: 20,
+            decimals: 0,
+            flags: UNSIGNED_FLAG | NOT_NULL_FLAG,
+        },
+        ExpectedColumn {
+            name: "nil",
+            type_code: TYPE_NULL,
+            charset: 63,
+            length: FORK_ZERO_LENGTH,
+            decimals: 0,
+            flags: 0,
+        },
     ];
     assert_eq!(count as usize, expected.len());
-    for (name, charset, decimals) in expected {
+    for want in expected {
         let (_seq, payload) = read_packet(&mut stream).await;
         let got = parse_column_definition41(&payload);
-        assert_eq!(got.name, name);
-        assert!(got.trailing.is_empty());
-        assert!(got.table.is_empty());
+        assert_eq!(got.name, want.name);
+        assert!(got.trailing.is_empty(), "{}", want.name);
+        assert!(got.table.is_empty(), "{}", want.name);
         assert_eq!(
-            (got.charset, got.decimals),
-            (charset, decimals),
-            "column {name}"
+            (
+                got.type_code,
+                got.charset,
+                got.length,
+                got.decimals,
+                got.flags
+            ),
+            (
+                want.type_code,
+                want.charset,
+                want.length,
+                want.decimals,
+                want.flags
+            ),
+            "column {}",
+            want.name
         );
+        if want.type_code != TYPE_NULL {
+            assert_ne!(
+                got.length, FORK_ZERO_LENGTH,
+                "{} 的长度若为 1024，可能是 collen 0 被 fork 改写",
+                want.name
+            );
+        }
     }
+
+    let (_seq, end) = read_packet(&mut stream).await;
+    assert_eq!(
+        end,
+        [0xfe, 0, 0, 2, 0, 0, 0],
+        "expected the result-set end packet"
+    );
+    server.shutdown().await.unwrap();
 }
 
 async fn request_field_list(stream: &mut TcpStream, table: &str, wildcard: &str) {

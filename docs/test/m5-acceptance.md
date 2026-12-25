@@ -7,7 +7,7 @@ module: testing
 doc_version: "1"
 product_version: unreleased
 milestone: m5
-last_updated: 2026-12-03
+last_updated: 2026-12-04
 ---
 
 # M5 协议 v1 验收
@@ -22,7 +22,7 @@ last_updated: 2026-12-03
 | --- | --- | --- | --- | --- | --- | --- |
 | M5-01 | 真实客户端探测 100% | §4.4 第 1 条、§2.10.1–2 | 部分完成 | S7 本机 32/33，唯一失败为 PyMySQL 的 PQ-PY-02。问候包与认证 OK 包的 `status=0x0000`，缺少 `SERVER_STATUS_AUTOCOMMIT`（`0x0002`）。驱动因此未发 `SET AUTOCOMMIT = 0`，`SELECT @@autocommit` 实得 1，期望 0。 | 产品问题 [#120](https://github.com/ferrolap/ferrolap/issues/120) | 版本及分母见 §2。 |
 | M5-02 | 仓库内 `.slt` 经协议全部通过，与进程内逐条对照 | §4.4 第 2 条、§2.4 | 通过 | S6 已合入 [#119](https://github.com/ferrolap/ferrolap/pull/119)。官方 `sqllogictest` 集成目标 7/7，含经协议运行仓库内用例及进程内跑法，共用预期。 | — | `mysql_async` 0.37.1。进程列表按协议 8 列、进程内 7 列验收。文本协议无法直接编码的 TIME 和纳秒时间戳原始查询在进程内验收。 |
-| M5-03 | 9.x 客户端连通性与 P5 AuthSwitch 验证 | §4.4 第 3 条、§2.10.1、MVP §10.2 P5 | 部分完成 | S8 默认组 6/6 在收到 `AuthSwitch(mysql_native_password)` 后报客户端 2059，服务端均无认证终包。配置组正确口令 3/3 连通，首包即声明 `mysql_native_password`。错误口令和未知用户 6/6 收到 1045 / 28000。 | 仅靠 AuthSwitch 连通的成功样本为 0，[#122](https://github.com/ferrolap/ferrolap/issues/122) | 分组和参数见 §3。 |
+| M5-03 | 9.x 客户端连通性与 P5 AuthSwitch 验证 | §4.4 第 3 条、§2.10.1、MVP §10.2 P5 | 通过 | 默认组 6/6 在收到 `AuthSwitch(mysql_native_password)` 后仍报客户端 2059（未提供插件目录，服务端无认证终包）。`plugin-dir` / `default-auth` 配置组正确口令 3/3 连通，客户端首个登录包即为 `mysql_native_password`。`authswitch` 组强制客户端首个登录包为 `caching_sha2_password`，同一连接内按序完成 `AuthSwitchRequest(mysql_native_password)` 与认证 OK，4 个客户端正确口令均连通：CLI 9.7.4.1、mysqlclient 2.3.2（链 9.7.4.1）、Connector/J 9.7.0、PyMySQL 1.2.4。错误口令和未知用户仍为 1045 / 28000。证据见 [#140](https://github.com/ferrolap/ferrolap/pull/140) 与 `tests/clients/authswitch_9x.py`，本机记录见运行目录 `authswitch_9x.md`。 | — | 分组和参数见 §3。[#122](https://github.com/ferrolap/ferrolap/issues/122) 的成功样本缺口已由 #140 补齐。默认组 2059 为客户端缺插件目录，不否定「仅靠 AuthSwitch 可连通」。 |
 | M5-04 | 1000 条空闲连接时进程 RSS < 200 MB | §4.4 第 4 条、§2.10.2 | 部分完成 | S9 的 E0 本地三次 VmRSS 均为 29636 KiB（30.347 MB，取最大值，不扣基线），进程列表 1000 条 `Sleep` 均匹配本轮连接。 | 缺正式机型，见 [#121](https://github.com/ferrolap/ferrolap/issues/121) | 已跑但非正式机型。正式口径为 E4/E5，`c6a.4xlarge` 级 Ubuntu 24.04。 |
 | M5-05 | 类型、错误码映射表逐行经协议验证 | §4.4 第 5 条、§2.10.5–6 | 部分完成 | 官方 `mysql_column_def` 2/2。S7 的 PQ-CM-09 至 11 三个编号通过，覆盖日期时间、浮点文本、列定义等。另有真实认证错误 1045 / 28000、选库错误 1049 / 42000 和拒绝命令 1047 / 08S01 的证据。 | 逐行协议证据待核对，包括 `Conflict`、`ResourceExhausted` 的 1105 / HY000 和运行期非法参数的 1210 / HY000。 | 列定义回归和总测试计数无法证明整个映射表逐行取证。 |
 | M5-06 | 经协议 SF1 22/22，热查询几何平均协议开销 ≤ 10% | §4.4 第 6 条、基准方案 §6.1 | 未跑 | 本轮无 SF1 协议比对计数或热查询对照耗时。 | — | — |
@@ -46,12 +46,13 @@ last_updated: 2026-12-03
 | CLI 9.7.4.1、mysqlclient 链接 9.7.4.1，默认组 | 0/2 连通 | 4/4 报客户端 2059，服务端无认证终包 |
 | CLI 加 `--plugin-dir`，mysqlclient 设置 `LIBMYSQL_PLUGIN_DIR` | 2/2 连通 | 4/4 收到服务端 1045 / 28000 |
 | CLI 同时加 `--plugin-dir` 和 `--default-auth=mysql_native_password` | 1/1 连通 | 2/2 收到服务端 1045 / 28000 |
+| `authswitch` 组：CLI `--plugin-dir` 加 `--default-auth=caching_sha2_password`，mysqlclient 设 `LIBMYSQL_PLUGIN_DIR` 与 `auth_plugin`，另试 Connector/J 9.7.0 与 PyMySQL 1.2.4 | 4/4 连通（同一连接内：客户端首个登录包 `caching_sha2_password` → `AuthSwitchRequest(mysql_native_password)` → 认证 OK） | 8/8 收到服务端 1045 / 28000 |
 
-默认组六次抓包都看到了 AuthSwitch。配置组抓包显示客户端首包已经使用 `mysql_native_password`，正确口令直接收到认证 OK。CLI 单独设置 `--default-auth` 的情况未测。原始记录见 S7 同一目录的 `authswitch_9x.md`、`authswitch_9x.tsv`。
+默认组六次抓包都看到了 AuthSwitch，但客户端随后因缺插件目录报 2059。配置组抓包显示客户端首个登录包已经使用 `mysql_native_password`，正确口令直接收到认证 OK。`authswitch` 组在提供插件目录（或内置该插件的驱动）的前提下强制客户端首个登录包为 `caching_sha2_password`，得到仅靠 AuthSwitch 连通的成功样本。原始记录见探测运行目录的 `authswitch_9x.md`、`authswitch_9x.tsv`，判定逻辑见 `tests/clients/authswitch_9x.py`。
 
 ## 4. S9 空闲连接资源记录
 
-`/opt/ferrolap/tmp/m5-s9-run3/idle_rss.md` 记录了干净工作区 `df4a233` 的 release 构建。分配器为系统 glibc malloc，`Cargo.lock` SHA-256 为 `95c7774b1c25a04e8f23c945f9ab6286e1d32b0ee906a352b37b9ba2a0568ec8`。E0 机器为 Debian 13，8 个可用逻辑核。建立 1000 条已认证连接，稳定 5 秒后每隔 1 秒采样，共三次。基线 VmRSS 为 20500 KiB，增量为 9136 KiB。采样后的独立观察连接查得 1000 条匹配的 `Sleep` 行。总 RSS 低于本地比较线 200 MB，正式机型待测。
+`/opt/ferrolap/tmp/m5-s9-run3/idle_rss.md` 记录了干净工作区 `df4a233` 的 release 构建。分配器为系统 glibc malloc，`Cargo.lock` SHA-256 为 `95c7774b1c25a04e8f23c945f9ab6286e1d32b0ee906a352b37b9ba2a0568ec8`。E0 机器为 Debian 13，8 个可用逻辑核。建立 1000 条已认证连接，稳定 5 秒后每隔 1 秒采样，共三次。基线 VmRSS 为 20500 KiB，增量为 9136 KiB。采样后的独立观察连接查得 1000 条匹配的 `Sleep` 行。总 RSS 低于本地比较线 200 MB，正式机型待测。该入口测量的是探测用 `probe_server` 示例进程，不是发布二进制 `ferrolapd`；正式签收应测量 `ferrolapd`，本次不改测量对象。
 
 ## 5. 签收
 

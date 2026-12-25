@@ -1,2 +1,17 @@
 Ferrolap
 Copyright 2026 The Ferrolap Authors
+
+This product's documentation site (website/) uses the following
+third-party component, only for in-site search, and does not modify it:
+
+  lunr-languages 1.24.0
+  (pulled in by @easyops-cn/docusaurus-search-local 0.55.3 as ^1.4.0;
+  the version locked in website/package-lock.json is 1.24.0)
+  https://github.com/MihaiValentin/lunr-languages
+  Licensed under the Mozilla Public License, Version 1.1
+  (https://www.mozilla.org/MPL/1.1/)
+
+  The lunr-languages LICENSE file is the stock Mozilla Public License
+  Version 1.1 text; Exhibit A in that file does not name a copyright
+  holder. Copyright notices in the component's source headers include
+  "Copyright 2014, Mihai Valentin" and "Copyright 2010, Oleg Mazko".

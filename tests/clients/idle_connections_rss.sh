@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $# == 1 || $# == 2 ]] || { echo "用法: $0 <outdir> [N=1000]" >&2; exit 2; }
+[[ $# == 1 || $# == 2 ]] || { echo "用法: $0 <outdir> [N=1000]" >&2; exit 64; }
 umask 077
 export PYTHONDONTWRITEBYTECODE=1
 soft=$(ulimit -Sn)

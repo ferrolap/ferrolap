@@ -119,6 +119,12 @@ pub trait TableHandle: Send + Sync {
         None
     }
 
+    /// `None` when the handle is not a row store. Used for primary-key
+    /// INSERT / UPSERT / DELETE via [`RowStore::apply`].
+    fn row_store(&self) -> Option<&dyn RowStore> {
+        None
+    }
+
     /// 将同一 `ManifestKind` 的若干 Manifest 合并为一份新 Manifest，只改写元数据。
     ///
     /// 实现必须把选出的 Manifest 文件条目拼进新对象，并以
@@ -133,6 +139,25 @@ pub trait TableHandle: Send + Sync {
         let _ = (txn, head, selected);
         Err(Error::unsupported(
             "manifest merge is not supported by this table format",
+        ))
+    }
+
+    /// 将同一 bucket 的若干数据文件按排序键归并写出，并以
+    /// `CommitOp::Replace` 返回待提交记录（存储设计 §6.5 (a)）。
+    ///
+    /// `selected` 须属于同一 `bucket_id`，且来自当前 `head` 指向的 Snapshot。
+    /// 新文件的目标大小为 `target_file_size`。默认返回 `Unsupported`；
+    /// 内存表格式与列存格式提供实现。
+    async fn compact_files(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[DataFileEntry],
+        target_file_size: u64,
+    ) -> Result<PendingCommit> {
+        let _ = (txn, head, selected, target_file_size);
+        Err(Error::unsupported(
+            "data compaction is not supported by this table format",
         ))
     }
 }

@@ -163,6 +163,85 @@ impl<'a> DdlExecutor<'a> {
                     )
                     .await?;
             }
+            Ddl::AlterTableAddColumn {
+                name,
+                if_not_exists,
+                column,
+            } => {
+                // Views are process-local; refuse ALTER on a view name.
+                let database = self.resolve_database(&name, current_database).await?;
+                if self
+                    .catalog
+                    .view_by_name(database.id, &name.table)
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::unsupported(
+                        "ALTER TABLE ADD/DROP COLUMN on a view is not supported",
+                    ));
+                }
+                let Some(table) = self.catalog.table_by_name(database.id, &name.table).await?
+                else {
+                    return Err(Error::new(
+                        ErrorKind::TableNotFound,
+                        format!("table '{}' not found", name.table),
+                    ));
+                };
+                self.catalog
+                    .alter_table_add_column(table.id, &table, column, if_not_exists)
+                    .await?;
+            }
+            Ddl::AlterTableDropColumn {
+                name,
+                if_exists,
+                column,
+            } => {
+                let database = self.resolve_database(&name, current_database).await?;
+                if self
+                    .catalog
+                    .view_by_name(database.id, &name.table)
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::unsupported(
+                        "ALTER TABLE ADD/DROP COLUMN on a view is not supported",
+                    ));
+                }
+                let Some(table) = self.catalog.table_by_name(database.id, &name.table).await?
+                else {
+                    return Err(Error::new(
+                        ErrorKind::TableNotFound,
+                        format!("table '{}' not found", name.table),
+                    ));
+                };
+                self.catalog
+                    .alter_table_drop_column(table.id, &table, &column, if_exists)
+                    .await?;
+            }
+            Ddl::AdminCompactTable { .. } => {
+                return Err(Error::internal(
+                    "ADMIN COMPACT TABLE must be executed by the session engine",
+                ));
+            }
+            Ddl::CreateExternalCatalog {
+                name,
+                if_not_exists,
+                kind,
+                properties,
+            } => match self
+                .catalog
+                .create_external_catalog(&name, kind, properties)
+                .await
+            {
+                Err(error)
+                    if if_not_exists && is_duplicate(&error, AlreadyExistsTarget::Database) => {}
+                result => {
+                    result?;
+                }
+            },
+            Ddl::DropExternalCatalog { name, if_exists } => {
+                self.catalog.drop_external_catalog(&name, if_exists).await?;
+            }
             Ddl::DropView { name, if_exists } => {
                 let database = match self.resolve_database(&name, current_database).await {
                     Err(error)

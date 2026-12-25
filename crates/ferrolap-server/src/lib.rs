@@ -1,16 +1,20 @@
 //! Process assembly.
 //!
 //! Design: `docs/design/phase1-standalone-mvp.md` §3.1 and §9 (M0).
-//! `ferrolapd` reads config, refuses a few illegal startups, builds protocol
-//! frontends as trait objects, prints its version, and exits. [`run_with`]
-//! returns as soon as that assembly finishes. 长期协议监听由 [`Server::listen`]
+//! `ferrolapd` 读取配置、拒绝若干非法启动，组装协议前端与引擎，打印版本。
+//! [`run_with`] 在组装与启动恢复完成后返回。长期协议监听由 [`Server::listen`]
 //! 在专用运行时上启动，经 [`Server::close`] 发出停止接受信号并 join。
-//! `ferrolapd` 入口仍只做组装，不把长期监听接到关闭路径。独立试用仍可用
-//! [`start_mysql`] 与 [`ferrolap_protocol_mysql::MysqlServer::shutdown`]。
-//! 开启配置项 `[postgres]` 是启动错误。
+//! 带 `data_dir` 的启动路径在恢复阶段拉起 S4 GC（staging / 按表+DROP /
+//! 无主前缀）与 S5a Manifest 合并后台循环（以及数据 Compaction，受
+//! `[storage.compaction]` 控制）；[`Server::close`] 经 [`Engine::shut_down`]
+//! 取消并 join 这些后台任务后再关对象存储与 MetaStore、释放 `LOCK`。
+//! 独立试用仍可用 [`start_mysql`] 与
+//! [`ferrolap_protocol_mysql::MysqlServer::shutdown`]。开启配置项 `[postgres]`
+//! 是启动错误。
 //!
-//! M4 Q7：带配置文件（即带 `data_dir`）启动时，引擎使用列存表格式
-//! （`ColumnarFormat`，查询经 `build_parquet_exec` 直接读 Parquet）和按
+//! M4 Q7 / S1-AB：带配置文件（即带 `data_dir`）启动时，引擎经 `MultiFormat`
+//! 同时挂载列存（`ColumnarFormat`，`DUPLICATE KEY` 查询经 `build_parquet_exec`
+//! 直接读 Parquet）与行存（`RowFormat`，`PRIMARY KEY` / `UNIQUE KEY`），并按
 //! `[storage] backend` 构造的对象存储。省略该键时使用 memory，
 //! [`run_with`]`(None)` 与 [`Engine::open`] 也走 memory 路径。
 //! `ferrolapd` 省略后端启动时会提示数据仅存于内存，进程退出即丢失。
@@ -35,11 +39,13 @@ use ferrolap_meta_local::{DataDirLock, RedbMetaStore};
 use ferrolap_protocol::{ProtocolFrontend, QueryBackend, ShutdownSignal};
 use ferrolap_protocol_mysql::{MysqlFrontend, MysqlServer};
 use ferrolap_session::{Engine, EngineStorage, ParquetScan};
+use ferrolap_storage_api::MultiFormat;
 use ferrolap_storage_api::{
     MetaStoreKind, ObjectStoreClose, bind_object_store, build_object_store_binding_for,
     probe_backend,
 };
 use ferrolap_storage_columnar::{ColumnarFormat, ColumnarWriteOptions, build_parquet_exec};
+use ferrolap_storage_row::{RowFormat, RowInsertUniqueCommitter};
 use object_store::ObjectStore;
 
 thread_local! {
@@ -62,7 +68,7 @@ thread_local! {
 /// 协议监听由本结构持有，须跑在独立于调用方的专用运行时上（与引擎后台任务
 /// 相同，不是阶段 3 弹性）。同步 [`Self::close`] 第一步发出停止接受信号，
 /// 并 join 该运行时。禁止在监听专用运行时上调用同步 [`Self::close`]。
-/// `ferrolapd` 入口本身仍只做组装；把长期监听接到其关闭路径须经本方法汇合。
+/// `ferrolapd` 经 [`run_with`] 完成组装与恢复（含 GC / Manifest 合并后台）；协议监听经 [`Self::listen`] 接入，关闭时与后台任务一并经本方法汇合。
 ///
 /// [`Drop`] 只做兜底：只发停止信号，不 join，取消在途会话、拒绝新写入，
 /// 但不做阻塞 I/O，也不在显式 `close` 之前释放 `LOCK`。未调用 `close`
@@ -180,7 +186,10 @@ impl Server {
             .as_deref()
             .expect("server engine")
             .close_all_sessions();
+        // #102：与监听汇合后，取消并 join GC / Manifest 合并 / Compaction 等后台任务。
+        eprintln!("ferrolapd: 正在停止引擎后台任务（GC、Manifest 合并、Compaction）");
         self.engine.as_deref().expect("server engine").shut_down();
+        eprintln!("ferrolapd: 引擎后台任务已停止");
         if let Some(close) = take_mutex(&self.store_close) {
             close.close();
         }
@@ -244,6 +253,15 @@ impl Server {
         self.listener_epoch.store(epoch, Ordering::SeqCst);
         drop(gate);
         Ok(local_addr)
+    }
+
+    /// 引擎的共享句柄。
+    pub fn engine_handle(&self) -> Arc<Engine> {
+        Arc::clone(
+            self.engine
+                .as_ref()
+                .expect("server engine is present until drop"),
+        )
     }
 
     /// 已附接的监听地址；尚未 [`Self::listen`] 或已关闭时为 `None`。
@@ -470,6 +488,16 @@ fn warn_implicit_memory_backend() {
 /// [`Server`] 可解引用为 [`Engine`]。持久路径请先调用 [`Server::close`]
 /// 再释放，见 [`Server`] 的关闭顺序。
 pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
+    run_with_ops(config, Arc::new(ferrolap_common::OpsMetrics::new()))
+}
+
+/// 与 [`run_with`] 相同，并让引擎使用 `ops`。
+///
+/// `ferrolapd` 在打开 MetaStore 之前就把这份注册表交给 HTTP。
+pub fn run_with_ops(
+    config: Option<&Path>,
+    ops: Arc<ferrolap_common::OpsMetrics>,
+) -> Result<Arc<Server>> {
     match config {
         None => {
             println!("ferrolapd {}", env!("CARGO_PKG_VERSION"));
@@ -509,7 +537,7 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
                 RedbMetaStore::open(meta_dir.join("ferrolap.redb"))
                     .map_err(|err| Error::internal(err.to_string()))?,
             );
-            let server = assemble_persistent(loaded, listen, lock, metadata, None)?;
+            let server = assemble_persistent(loaded, listen, lock, metadata, None, ops)?;
             if backend_omitted {
                 warn_implicit_memory_backend();
             }
@@ -521,7 +549,8 @@ pub fn run_with(config: Option<&Path>) -> Result<Arc<Server>> {
 /// 用调用方提供的对象存储组装服务器。
 ///
 /// 不属于产品 API；测试借此注入可观察、可阻塞对象写入的存储。注入的存储
-/// 取代按 `[storage] backend` 构造的存储，引擎仍使用列存表格式。
+/// 取代按 `[storage] backend` 构造的存储，引擎与 [`run_with`] 相同，经
+/// `MultiFormat` 同时挂载列存与行存表格式。
 #[doc(hidden)]
 pub fn run_with_objects(config: &Path, objects: Arc<dyn ObjectStore>) -> Result<Arc<Server>> {
     let loaded = Config::load_path(config)?;
@@ -549,7 +578,14 @@ pub fn run_with_objects(config: &Path, objects: Arc<dyn ObjectStore>) -> Result<
         RedbMetaStore::open(meta_dir.join("ferrolap.redb"))
             .map_err(|err| Error::internal(err.to_string()))?,
     );
-    assemble_persistent(loaded, listen, lock, metadata, Some(objects))
+    assemble_persistent(
+        loaded,
+        listen,
+        lock,
+        metadata,
+        Some(objects),
+        Arc::new(ferrolap_common::OpsMetrics::new()),
+    )
 }
 
 fn assemble_persistent(
@@ -558,6 +594,7 @@ fn assemble_persistent(
     lock: DataDirLock,
     metadata: Arc<RedbMetaStore>,
     objects: Option<Arc<dyn ObjectStore>>,
+    ops: Arc<ferrolap_common::OpsMetrics>,
 ) -> Result<Arc<Server>> {
     let binding = match objects {
         Some(objects) => bind_object_store(objects),
@@ -568,11 +605,20 @@ fn assemble_persistent(
             binding
         }
     };
-    let engine = open_columnar_engine(&loaded, metadata.clone(), binding.store)?;
+    let engine = open_columnar_engine_with_ops(&loaded, metadata.clone(), binding.store, ops)?;
     if let Some(staging) = binding.staging {
         engine.attach_staged_orphan_gc(staging);
     }
     recover(&engine)?;
+    // #102：恢复后已拉起 S4 GC 与 Manifest 合并后台（间隔与开关见配置 / 设计口径）。
+    // staging GC 仅在挂接了本地暂存清扫能力时启动；Manifest 合并受
+    // `[storage.compaction].manifest_merge` 控制；按表/无主前缀 GC 初始间隔 24h。
+    eprintln!(
+        "ferrolapd: 后台维护已启动（staging/按表/无主前缀 GC 初始间隔 24h；manifest_merge={} max_manifests={}；compaction.enabled={}）",
+        loaded.storage.compaction.manifest_merge,
+        loaded.storage.compaction.max_manifests,
+        loaded.storage.compaction.enabled
+    );
     let frontends = build_frontends(&loaded, &engine)?;
     let names = frontends
         .iter()
@@ -592,34 +638,73 @@ fn assemble_persistent(
     }))
 }
 
-/// 用列存表格式组装引擎（M4 Q7，`ferrolapd` 带 `data_dir` 时的生产路径）。
+/// 用 `MultiFormat`（列存 + 行存）组装引擎（M4 Q7 / S1-AB，`ferrolapd` 带
+/// `data_dir` 时的生产路径）。
 ///
-/// 表格式与提交器共用 `metadata` 和 `objects`，并共用引擎按
-/// `[storage.cache] snapshot_cache_entries` 建的进程快照缓存；查询经
-/// [`build_parquet_exec`] 直接读 Parquet 数据文件，Parquet 元数据缓存是执行器
-/// `RuntimeEnv` 中的那一个。写入参数用 [`ColumnarWriteOptions`] 的默认值；
-/// 提交器的表头冲突重试次数取 `storage.commit_max_retries`。
+/// 列存与行存共用 `metadata` 和 `objects`，并共用引擎按
+/// `[storage.cache] snapshot_cache_entries` 建的进程快照缓存；列存查询经
+/// [`build_parquet_exec`] 直接读 Parquet，行存走 `TableReader` / 点查。
+/// 写入参数用 [`ColumnarWriteOptions`] 的默认值；提交器为列存
+/// `ColumnarCommitter`（内部 `MemCommitter`，行存 PendingCommit 同样可发布）
+/// 外包一层 [`RowInsertUniqueCommitter`]：行存表的 INSERT 族提交在每次 CAS
+/// 尝试读取表头后复检唯一键，并发 `INSERT` 同一主键时只有一方成功，另一方
+/// 返回 `AlreadyExists(UniqueKey)`（1062 / 23000）；列存表与行存
+/// UPSERT / UPDATE / DELETE 等提交不受影响。
+/// 表头冲突重试次数取 `storage.commit_max_retries`。
 /// 不做启动恢复，[`run_with`] 在组装后另行执行。
 pub fn open_columnar_engine(
     config: &Config,
     metadata: Arc<dyn MetaStore>,
     objects: Arc<dyn ObjectStore>,
 ) -> Result<Engine> {
-    Engine::open_with_storage(config, metadata.clone(), objects.clone(), |cache| {
-        let format = ColumnarFormat::with_snapshot_cache(cache)
-            .with_meta(metadata)
-            .with_write_options(ColumnarWriteOptions::default());
-        let committer = format
-            .committer(objects)?
-            .with_max_retries(config.storage.commit_max_retries);
-        Ok(EngineStorage {
-            format: Arc::new(format),
-            committer: Arc::new(committer),
-            parquet_scan: Some(ParquetScan {
-                build: build_parquet_exec,
-            }),
-        })
-    })
+    open_columnar_engine_with_ops(
+        config,
+        metadata,
+        objects,
+        Arc::new(ferrolap_common::OpsMetrics::new()),
+    )
+}
+
+fn open_columnar_engine_with_ops(
+    config: &Config,
+    metadata: Arc<dyn MetaStore>,
+    objects: Arc<dyn ObjectStore>,
+    ops: Arc<ferrolap_common::OpsMetrics>,
+) -> Result<Engine> {
+    let row_ops = Arc::clone(&ops);
+    Engine::open_with_ops(
+        config,
+        metadata.clone(),
+        objects.clone(),
+        |cache| {
+            let columnar = ColumnarFormat::with_snapshot_cache(Arc::clone(&cache))
+                .with_meta(metadata.clone())
+                .with_write_options(ColumnarWriteOptions::default());
+            let columnar_committer = columnar
+                .committer(objects.clone())?
+                .with_max_retries(config.storage.commit_max_retries);
+            // S1-F1：行存接入同一进程快照缓存，并与行存 INSERT 唯一键复检
+            // 共用 serving 缓存（仅复用已解码的不可变 PkIndex 文件）。
+            // S1-F4：行存 serving 缓存接入进程运维计数，指标随 /metrics 输出。
+            let row_cache = ferrolap_storage_row::RowServingCache::new(Arc::clone(&cache))
+                .with_ops_metrics(row_ops);
+            let row = RowFormat::with_serving_cache(metadata.clone(), Arc::new(row_cache));
+            let committer = RowInsertUniqueCommitter::with_serving_cache(
+                Arc::new(columnar_committer),
+                metadata,
+                objects,
+                row.serving_cache(),
+            );
+            Ok(EngineStorage {
+                format: Arc::new(MultiFormat::new(Arc::new(columnar), Arc::new(row))),
+                committer: Arc::new(committer),
+                parquet_scan: Some(ParquetScan {
+                    build: build_parquet_exec,
+                }),
+            })
+        },
+        ops,
+    )
 }
 
 fn recover(engine: &Engine) -> Result<()> {

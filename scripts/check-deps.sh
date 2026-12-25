@@ -27,6 +27,7 @@ def is_forbidden_impl(name):
         "ferrolap-storage-columnar",
         "ferrolap-storage-row",
         "ferrolap-meta-local",
+        "ferrolap-meta-raft",
         "opensrv-mysql",
         "redb",
     }
@@ -210,7 +211,6 @@ def check_metadata(meta, label):
         "opendal",
         "object_store_opendal",
         "pgwire",
-        "openraft",
         "databend-meta",
         "apache-datasketches",
         "apache-datasketches-sys",
@@ -219,6 +219,34 @@ def check_metadata(meta, label):
     present = sorted(banned & {packages[pkg_id]["name"] for pkg_id in nodes})
     if present:
         errors.append(f"{label}: reserved or banned crates are in the resolve: {', '.join(present)}")
+
+    # openraft / openraft-rt-tokio may appear only as normal deps of ferrolap-meta-raft
+    # (docs/design/phase1-batch1-slices.md:150).
+    for raft_crate in ("openraft", "openraft-rt-tokio"):
+        raft_users = []
+        raft_normal = False
+        for node in meta["resolve"]["nodes"]:
+            user = packages[node["id"]]
+            # Only constrain workspace crates; crates.io edges (e.g. openraft ->
+            # openraft-rt-tokio) are outside this allow-list.
+            if user.get("source") is not None:
+                continue
+            for dep in node.get("deps", []):
+                dep_pkg = packages[dep["pkg"]]
+                if dep_pkg["name"] != raft_crate:
+                    continue
+                if user["name"] != "ferrolap-meta-raft":
+                    raft_users.append(user["name"])
+                elif "normal" in kinds_of(dep):
+                    raft_normal = True
+        if raft_users:
+            errors.append(
+                f"{label}: {raft_crate} is only allowed in ferrolap-meta-raft, found via {', '.join(sorted(set(raft_users)))}"
+            )
+        if not raft_normal:
+            errors.append(f"{label}: ferrolap-meta-raft must depend on {raft_crate} normally")
+        else:
+            print(f"{label}: {raft_crate} allowed only in ferrolap-meta-raft")
 
     # opensrv-mysql may appear only as a normal dependency of ferrolap-protocol-mysql.
     # is_forbidden_impl still treats it as a concrete implementation, so core crates

@@ -5,6 +5,9 @@ use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use ferrolap_catalog::{BucketScheme, CatalogStore, KeysType, Orientation, TableMeta};
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_protocol::QueryOutput;
+use ferrolap_query::{
+    INFORMATION_SCHEMA_NAME, VirtualViewColumn, matches_schema_name, virtual_view_columns,
+};
 use sqlparser::ast::{Ident, ObjectName};
 
 use crate::{Engine, rows};
@@ -24,6 +27,74 @@ impl Engine {
         self.catalog_table(database, &name.table).await
     }
 
+    /// Resolves the target of `SHOW [FULL] COLUMNS` / `DESC` / `DESCRIBE`.
+    ///
+    /// A qualified `information_schema.<view>`, or an unqualified view name when the
+    /// session database is `information_schema`, describes the virtual view. Other
+    /// names are looked up in the catalog as before.
+    pub(super) async fn show_columns_target(
+        &self,
+        current: Option<&str>,
+        name: &ObjectName,
+    ) -> Result<ColumnsTarget> {
+        let name = ferrolap_sql::table_name(name)?;
+        let database = name
+            .database
+            .as_deref()
+            .or(current)
+            .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
+        if matches_schema_name(database) {
+            return virtual_view_columns(&name.table)
+                .map(ColumnsTarget::Virtual)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::TableNotFound,
+                        format!("table '{INFORMATION_SCHEMA_NAME}.{}' not found", name.table),
+                    )
+                });
+        }
+        self.catalog_table(database, &name.table)
+            .await
+            .map(ColumnsTarget::Catalog)
+    }
+
+    /// M9-4B：若 `DESC` / `SHOW COLUMNS` / `SHOW CREATE TABLE` 的目标是外部表，
+    /// 返回其当前 schema；内部表返回 `None`。
+    ///
+    /// - 三段名 `<catalog>.<namespace>.<table>` 直接指向外部表；
+    /// - 会话经 `USE <catalog>.<namespace>` 选中外部命名空间时，一段名是该命名空间
+    ///   下的表，两段名 `<namespace>.<table>` 须与当前命名空间一致。
+    pub(super) async fn external_show_schema(
+        &self,
+        current: Option<&str>,
+        name: &ObjectName,
+    ) -> Result<Option<arrow::datatypes::SchemaRef>> {
+        let (catalog, namespace, table) = match ferrolap_sql::show_table_name(name)? {
+            ferrolap_sql::ShowTableName::External {
+                catalog,
+                namespace,
+                table,
+            } => (catalog, namespace, table),
+            ferrolap_sql::ShowTableName::Internal(internal) => {
+                let Some((catalog, namespace)) = current.and_then(|c| c.split_once(":::")) else {
+                    return Ok(None);
+                };
+                if let Some(database) = internal.database.as_deref()
+                    && database != namespace
+                {
+                    return Err(Error::new(
+                        ErrorKind::DatabaseNotFound,
+                        format!("database '{database}' not found"),
+                    ));
+                }
+                (catalog.to_owned(), namespace.to_owned(), internal.table)
+            }
+        };
+        ferrolap_query::iceberg::external_table_schema(&self.catalog, &catalog, &namespace, &table)
+            .await
+            .map(Some)
+    }
+
     pub(super) async fn catalog_table(&self, database: &str, table: &str) -> Result<TableMeta> {
         let db = self.database(database).await?;
         self.catalog
@@ -38,33 +109,113 @@ impl Engine {
     }
 }
 
+/// Target resolved for `SHOW [FULL] COLUMNS` / `DESC` / `DESCRIBE`.
+/// `SHOW COLUMNS` rows for an external Iceberg table, from its current schema.
+pub(super) fn external_columns(
+    schema: &arrow::datatypes::SchemaRef,
+    full: bool,
+) -> Result<QueryOutput> {
+    let described = schema
+        .fields()
+        .iter()
+        .map(|field| ColumnDescription {
+            name: field.name().as_str(),
+            column_type: ferrolap_query::external_column_type(field.data_type()),
+            nullable: field.is_nullable(),
+            key: "",
+            comment: "",
+        })
+        .collect::<Vec<_>>();
+    columns_output(&described, full)
+}
+
+pub(super) enum ColumnsTarget {
+    /// A user table stored in the catalog.
+    Catalog(TableMeta),
+    /// An `information_schema` virtual view.
+    Virtual(Vec<VirtualViewColumn>),
+}
+
+impl ColumnsTarget {
+    pub(super) fn columns(&self, full: bool) -> Result<QueryOutput> {
+        match self {
+            Self::Catalog(table) => columns(table, full),
+            Self::Virtual(columns) => virtual_columns(columns, full),
+        }
+    }
+}
+
+/// One row of the `SHOW COLUMNS` result, independent of where the column is defined.
+struct ColumnDescription<'a> {
+    name: &'a str,
+    column_type: String,
+    nullable: bool,
+    key: &'a str,
+    comment: &'a str,
+}
+
 pub(super) fn columns(table: &TableMeta, full: bool) -> Result<QueryOutput> {
-    let count = table.columns.len();
     let (keys, key_label) = match table.keys_type {
         KeysType::PrimaryKeys => (&table.primary_key, "PRI"),
         KeysType::UniqueKeys => (&table.primary_key, "UNI"),
         KeysType::DupKeys | KeysType::AggregateKeys => (&table.clustering_key, "MUL"),
     };
+    let described = table
+        .columns
+        .iter()
+        .map(|col| ColumnDescription {
+            name: col.name.as_str(),
+            column_type: col.logical_type.to_string(),
+            nullable: col.nullable,
+            key: if keys.contains(&col.id) {
+                key_label
+            } else {
+                ""
+            },
+            comment: col.comment.as_deref().unwrap_or(""),
+        })
+        .collect::<Vec<_>>();
+    columns_output(&described, full)
+}
+
+/// `SHOW COLUMNS` rows for an `information_schema` virtual view: name, type, and
+/// nullability follow the view's rows in `information_schema.columns`; virtual
+/// columns have no key and no comment.
+fn virtual_columns(columns: &[VirtualViewColumn], full: bool) -> Result<QueryOutput> {
+    let described = columns
+        .iter()
+        .map(|col| ColumnDescription {
+            name: col.name,
+            column_type: col.column_type.to_owned(),
+            nullable: col.nullable,
+            key: "",
+            comment: "",
+        })
+        .collect::<Vec<_>>();
+    columns_output(&described, full)
+}
+
+fn columns_output(columns: &[ColumnDescription<'_>], full: bool) -> Result<QueryOutput> {
+    let count = columns.len();
     let array = |values: Vec<&str>| Arc::new(StringArray::from(values)) as ArrayRef;
     let mut fields = vec![
         (
             "Field",
             false,
-            array(table.columns.iter().map(|col| col.name.as_str()).collect()),
+            array(columns.iter().map(|col| col.name).collect()),
         ),
         (
             "Type",
             false,
             Arc::new(StringArray::from_iter_values(
-                table.columns.iter().map(|col| col.logical_type.to_string()),
+                columns.iter().map(|col| col.column_type.as_str()),
             )) as ArrayRef,
         ),
         (
             "Null",
             false,
             array(
-                table
-                    .columns
+                columns
                     .iter()
                     .map(|col| if col.nullable { "YES" } else { "NO" })
                     .collect(),
@@ -73,19 +224,7 @@ pub(super) fn columns(table: &TableMeta, full: bool) -> Result<QueryOutput> {
         (
             "Key",
             false,
-            array(
-                table
-                    .columns
-                    .iter()
-                    .map(|col| {
-                        if keys.contains(&col.id) {
-                            key_label
-                        } else {
-                            ""
-                        }
-                    })
-                    .collect(),
-            ),
+            array(columns.iter().map(|col| col.key).collect()),
         ),
         ("Default", true, Arc::new(StringArray::new_null(count))),
         ("Extra", false, array(vec![""; count])),
@@ -100,13 +239,7 @@ pub(super) fn columns(table: &TableMeta, full: bool) -> Result<QueryOutput> {
             (
                 "Comment",
                 false,
-                array(
-                    table
-                        .columns
-                        .iter()
-                        .map(|col| col.comment.as_deref().unwrap_or(""))
-                        .collect(),
-                ),
+                array(columns.iter().map(|col| col.comment).collect()),
             ),
         ]);
     }

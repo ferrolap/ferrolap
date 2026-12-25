@@ -1,0 +1,46 @@
+driver=mysql-connector-j-8.4.0
+url=jdbc:mysql://127.0.0.1:49799/?sslMode=DISABLED&useServerPrepStmts=true&readOnlyPropagatesToServer=false&connectTimeout=10000&socketTimeout=30000
+useServerPrepStmts=true sslMode=DISABLED per_case_connection=true
+NOTE=本地补测 TINYINT/SMALLINT/INT/FLOAT/CHAR/STRING；不是客户端验收；不把 M7-03/M7 写成通过
+connect_ok setup
+setup_ok CREATE DATABASE IF NOT EXISTS m7_prep_type_gaps
+setup_ok USE m7_prep_type_gaps
+setup_ok DROP TABLE IF EXISTS typed_gaps
+setup_ok CREATE TABLE typed_gaps (id INT, t TINYINT, s SMALLINT, i INT, f FLOAT, c CHAR(8), str STRING) DUPLICATE KEY (id)
+setup_ok INSERT INTO typed_gaps VALUES (1, 7, 300, 100000, 1.5, 'abcdefgh', 'string-val')
+param_TINYINT_setByte ok ids=[1]
+param_TINYINT_setInt ok ids=[1]
+param_SMALLINT_setShort ok ids=[1]
+param_SMALLINT_setInt ok ids=[1]
+param_INT_setInt ok ids=[1]
+param_INT_setLong ok ids=[1]
+param_FLOAT_setFloat ok ids=[1]
+param_FLOAT_setDouble ok ids=[1]
+param_CHAR_setString ok ids=[1]
+param_STRING_setString ok ids=[1]
+result_TINYINT ok ret=7 seen=db=[TINYINT] java=[java.lang.Integer]
+result_SMALLINT ok ret=300 seen=db=[SMALLINT] java=[java.lang.Integer]
+result_INT ok ret=100000 seen=db=[INT] java=[java.lang.Integer]
+result_FLOAT ok ret=1.5 seen=db=[FLOAT] java=[java.lang.Float]
+result_CHAR ok ret=abcdefgh seen=db=[VARCHAR] java=[java.lang.String]
+result_STRING ok ret=string-val seen=db=[VARCHAR] java=[java.lang.String]
+result_multi_gaps ok ret=7 | 300 | 100000 | 1.5 | abcdefgh | string-val seen=db=[TINYINT,SMALLINT,INT,FLOAT,VARCHAR,VARCHAR] java=[java.lang.Integer,java.lang.Integer,java.lang.Integer,java.lang.Float,java.lang.String,java.lang.String]
+CASE_OK param_TINYINT_setByte | ret=ids=[1] seen=
+CASE_OK param_TINYINT_setInt | ret=ids=[1] seen=
+CASE_OK param_SMALLINT_setShort | ret=ids=[1] seen=
+CASE_OK param_SMALLINT_setInt | ret=ids=[1] seen=
+CASE_OK param_INT_setInt | ret=ids=[1] seen=
+CASE_OK param_INT_setLong | ret=ids=[1] seen=
+CASE_OK param_FLOAT_setFloat | ret=ids=[1] seen=
+CASE_OK param_FLOAT_setDouble | ret=ids=[1] seen=
+CASE_OK param_CHAR_setString | ret=ids=[1] seen=
+CASE_OK param_STRING_setString | ret=ids=[1] seen=
+CASE_OK result_TINYINT | ret=7 seen=db=[TINYINT] java=[java.lang.Integer]
+CASE_OK result_SMALLINT | ret=300 seen=db=[SMALLINT] java=[java.lang.Integer]
+CASE_OK result_INT | ret=100000 seen=db=[INT] java=[java.lang.Integer]
+CASE_OK result_FLOAT | ret=1.5 seen=db=[FLOAT] java=[java.lang.Float]
+CASE_OK result_CHAR | ret=abcdefgh seen=db=[VARCHAR] java=[java.lang.String]
+CASE_OK result_STRING | ret=string-val seen=db=[VARCHAR] java=[java.lang.String]
+CASE_OK result_multi_gaps | ret=7 | 300 | 100000 | 1.5 | abcdefgh | string-val seen=db=[TINYINT,SMALLINT,INT,FLOAT,VARCHAR,VARCHAR] java=[java.lang.Integer,java.lang.Integer,java.lang.Integer,java.lang.Float,java.lang.String,java.lang.String]
+SUMMARY total=17
+wrote /workspace/ferrolap-m7-prepared-type-gaps/tests/clients/prepared_type_probe_gaps/probe-jdbc-8.4.0-results.json

@@ -9,16 +9,17 @@ use bytes::Bytes;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 
 use ferrolap_catalog::{
-    BatchOutcome, MemMetaStore, MetaError, MetaStore, ReadOptions, table_head_key,
+    BatchOutcome, MemMetaStore, MetaError, MetaStore, ReadOptions, decode_table_meta,
+    table_head_key, table_key,
 };
 use ferrolap_common::{Error, ErrorKind, Result, TableId};
 
 use crate::{
     CheckedCommitter, CommitExtras, CommitOp, CommitOutcome, CommitResult, Committer, FileChanges,
-    Manifest, ManifestKind, ManifestRef, MetaOp, MetaWrite, SNAPSHOT_FORMAT_VERSION, Snapshot,
-    SnapshotDiff, SnapshotOp, TableHead, TableHeadGauges, TableSummary, Version, decode_manifest,
-    decode_snapshot, decode_table_head, encode_snapshot, encode_table_head, new_file_id,
-    prefix_from_snapshot_path, table_head_expect_from_get,
+    Manifest, ManifestKind, ManifestRef, MetaOp, MetaWrite, SNAPSHOT_FORMAT_VERSION,
+    SegmentFormatId, Snapshot, SnapshotDiff, SnapshotOp, TableHead, TableHeadGauges, TableSummary,
+    Version, decode_manifest, decode_snapshot, decode_table_head, encode_snapshot,
+    encode_table_head, new_file_id, prefix_from_snapshot_path, table_head_expect_from_get,
 };
 
 /// 默认表头 CAS 冲突重试次数，与 `storage.commit_max_retries` 的默认值一致。
@@ -86,6 +87,28 @@ pub trait CommitHooks: Send + Sync {
 }
 
 impl CommitHooks for () {}
+
+tokio::task_local! {
+    /// 当前提交任务附加的钩子（例如行存 INSERT 族的唯一键复检）。
+    static EXTRA_COMMIT_HOOKS: Arc<dyn CommitHooks>;
+}
+
+/// 在 `future` 执行期间，为当前任务内的列存提交附加钩子 `hooks`。
+///
+/// 附加钩子只对同一任务内执行的提交生效，并发提交互不影响；附加钩子在
+/// 每次 CAS 尝试读取表头之后被调用，可用于在表头冲突重试时基于最新
+/// Snapshot 复检提交条件。
+pub async fn with_extra_commit_hooks<F>(hooks: Arc<dyn CommitHooks>, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    EXTRA_COMMIT_HOOKS.scope(hooks, future).await
+}
+
+/// 返回当前任务经 [`with_extra_commit_hooks`] 附加的提交钩子。
+pub fn extra_commit_hooks() -> Option<Arc<dyn CommitHooks>> {
+    EXTRA_COMMIT_HOOKS.try_with(Arc::clone).ok()
+}
 
 /// Publishes MemEngine snapshots through conditional metadata batches.
 ///
@@ -180,8 +203,8 @@ impl MemCommitter {
 
         let check = &check;
         self.commit_with(table, pending, extras, |ops| async move {
-            check()?;
-            self.meta.write_batch(ops).await.map_err(meta_error)
+            check().map_err(PublishError::Failed)?;
+            self.meta.write_batch(ops).await.map_err(publish_error)
         })
         .await
     }
@@ -197,6 +220,24 @@ fn meta_error(error: MetaError) -> Error {
         MetaError::LeaseNotFound(_) | MetaError::OutcomeUnknown | MetaError::Internal(_) => {
             Error::internal(message)
         }
+    }
+}
+
+/// 发布闭包（第 4 步）的错误：`OutcomeUnknown` 要交给 `commit_with` 回读表头
+/// 判定（存储设计 §5.5「提交结果不明时的回读」），不能先转成 `Error`。
+enum PublishError {
+    /// `write_batch` 返回 `MetaError::OutcomeUnknown`：批次可能已生效，也可能未生效。
+    OutcomeUnknown,
+    /// 其他错误（含发布检查失败），已确定批次未生效，原样返回给调用方。
+    Failed(Error),
+}
+
+type PublishResult = std::result::Result<BatchOutcome, PublishError>;
+
+fn publish_error(error: MetaError) -> PublishError {
+    match error {
+        MetaError::OutcomeUnknown => PublishError::OutcomeUnknown,
+        other => PublishError::Failed(meta_error(other)),
     }
 }
 
@@ -315,7 +356,7 @@ impl<S: MetaStore + ?Sized> Committer for MemCommitter<S> {
         extras: CommitExtras,
     ) -> Result<CommitOutcome> {
         self.commit_with(table, pending, extras, |ops| async {
-            self.meta.write_batch(ops).await.map_err(meta_error)
+            self.meta.write_batch(ops).await.map_err(publish_error)
         })
         .await
     }
@@ -380,8 +421,10 @@ fn checked_memory_batch(
     meta: &MemMetaStore,
     ops: Vec<MetaOp>,
     check: impl Fn() -> Result<()>,
-) -> Result<BatchOutcome> {
-    meta.write_batch_checked(ops, check).map_err(meta_error)?
+) -> PublishResult {
+    meta.write_batch_checked(ops, check)
+        .map_err(publish_error)?
+        .map_err(PublishError::Failed)
 }
 
 impl<S: MetaStore + ?Sized> MemCommitter<S> {
@@ -404,7 +447,60 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
         }
     }
 
-    async fn commit_with<F: Future<Output = Result<BatchOutcome>>>(
+    /// 第 4 步批次返回 `OutcomeUnknown` 后回读表头一次，判定本轮批次是否已生效
+    /// （存储设计 §5.5「提交结果不明时的回读」）。
+    ///
+    /// `before` 是本轮第 3 步读到并用作 `Expect` 的原始表头字节，`written` 是
+    /// 本轮写入的新表头。返回 `Ok(())` 表示已生效；未生效返回可重试的
+    /// `Internal`；表头不存在返回 `TableNotFound`；回读失败、无法解码或与二者都
+    /// 不符时返回不可重试的 `Internal`。必须在表级提交锁内调用：锁保证批次生效
+    /// 到回读之间没有别的提交推进表头。
+    async fn resolve_unknown_outcome(
+        &self,
+        table: TableId,
+        before: &Bytes,
+        written: &TableHead,
+    ) -> Result<()> {
+        let raw = match self
+            .meta
+            .get(table_head_key(table).as_slice(), ReadOptions::default())
+            .await
+        {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Err(missing_head(table)),
+            Err(error) => {
+                return Err(Error::internal(format!(
+                    "提交结果不明：回读表 {} 的表头失败：{error}",
+                    table.0
+                )));
+            }
+        };
+        if raw == *before {
+            return Err(Error::backend_transient(format!(
+                "提交结果不明，回读表头确认批次未生效（表 {}）",
+                table.0
+            )));
+        }
+        match decode_table_head(&raw) {
+            Ok(head)
+                if head.version == written.version
+                    && head.snapshot_path == written.snapshot_path
+                    && head.data_epoch == written.data_epoch =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(Error::internal(format!(
+                "提交结果不明，表头与本轮不符（表 {}）",
+                table.0
+            ))),
+            Err(error) => Err(Error::internal(format!(
+                "提交结果不明：回读表 {} 的表头无法解码：{error}",
+                table.0
+            ))),
+        }
+    }
+
+    async fn commit_with<F: Future<Output = PublishResult>>(
         &self,
         table: TableId,
         pending: crate::PendingCommit,
@@ -416,10 +512,16 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
         let key = table_head_key(table);
         for retries in 0..=self.max_retries {
             let (raw, head) = read_head(self.meta.as_ref(), table).await?;
-            let expect = table_head_expect_from_get(key.clone(), Some(raw));
+            let expect = table_head_expect_from_get(key.clone(), Some(raw.clone()));
             match self.hooks.after_head_read(table, &head).await? {
                 AfterHeadRead::Proceed => {}
                 AfterHeadRead::Retry => continue,
+            }
+            // 嵌入式引擎为 MemEngine 行存 INSERT 族提交附加的钩子（唯一键复检）。
+            if let Some(extra) = extra_commit_hooks()
+                && extra.after_head_read(table, &head).await? == AfterHeadRead::Retry
+            {
+                continue;
             }
             if head.data_epoch != pending.expected_data_epoch {
                 return Err(Error::conflict("data_epoch changed since writer bind"));
@@ -436,10 +538,35 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 &head.snapshot_path,
             )
             .await?;
-            if parent.schema_version != pending.expected_schema_version {
-                return Err(Error::conflict(
-                    "SchemaChanged: commit schema version differs from the current Snapshot",
-                ));
+            // 裁定：有 TableMeta 时对照当前表 schema_version；pending < 当前且中间
+            // 只有 ADD/DROP COLUMN 时兼容。无 TableMeta（底层提交夹具）时回退对照 Snapshot。
+            match self
+                .meta
+                .get(table_key(table).as_slice(), ReadOptions::default())
+                .await
+            {
+                Ok(Some(raw)) => {
+                    let table_schema_version = decode_table_meta(&raw)?.schema_version;
+                    if pending.expected_schema_version > table_schema_version {
+                        return Err(Error::conflict(
+                            "SchemaChanged: commit schema version differs from the current table schema",
+                        ));
+                    }
+                    // pending < 当前：M7 仅 ADD/DROP 递增 schema_version，兼容提交。
+                    let _ = table_schema_version;
+                }
+                Ok(None) => {
+                    if parent.schema_version != pending.expected_schema_version {
+                        return Err(Error::conflict(
+                            "SchemaChanged: commit schema version differs from the current Snapshot",
+                        ));
+                    }
+                }
+                Err(err) => {
+                    return Err(Error::internal(format!(
+                        "read table meta during commit: {err}"
+                    )));
+                }
             }
             let version = Version(
                 head.version
@@ -455,6 +582,29 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                     head.data_epoch,
                 ),
                 CommitOp::Replace { remove, add } => {
+                    // 行存 Replace（含 RowCompaction）：强制 head.version == base_version。
+                    // 否则旧版 PkIndex 追加在清单末尾会覆盖并发 UPSERT/DELETE（丢失更新 / 行复活）。
+                    // 列存 ColumnSegment Replace / ManifestMerge 不受影响。
+                    // 注意：必须立即返回 Conflict，不得在 CAS 循环中用同一 pending 重试。
+                    let remove_paths: HashSet<&str> =
+                        remove.iter().map(|path| path.as_str()).collect();
+                    let touches_row = add.iter().any(|reference| {
+                        matches!(
+                            reference.kind,
+                            ManifestKind::RowSegment | ManifestKind::PkIndex
+                        )
+                    }) || manifests.iter().any(|reference| {
+                        remove_paths.contains(reference.path.as_str())
+                            && matches!(
+                                reference.kind,
+                                ManifestKind::RowSegment | ManifestKind::PkIndex
+                            )
+                    });
+                    if touches_row && pending.base_version != head.version {
+                        return Err(Error::conflict(
+                            "row Replace requires exact head.version == pending.base_version",
+                        ));
+                    }
                     let paths: HashSet<_> = remove.iter().collect();
                     let old_len = manifests.len();
                     manifests.retain(|reference| !paths.contains(&reference.path));
@@ -499,19 +649,30 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
                 reference
             }));
             let mut summary = summarize(&manifests, self.max_files)?;
+            // MemEngine 点查替身用 MemPkIndex；生产 PkIndexV0 走 Manifest 汇总行数，避免误读。
             if summary.num_manifests > 0
                 && !manifests
                     .iter()
                     .any(|reference| reference.kind == ManifestKind::ColumnSegment)
             {
                 let mut indexes = Vec::new();
+                let mut mem_pk_only = true;
                 for reference in manifests
                     .iter()
                     .filter(|reference| reference.kind == ManifestKind::PkIndex)
                 {
-                    indexes.push(read_manifest(self.store.as_ref(), table, reference).await?);
+                    let manifest = read_manifest(self.store.as_ref(), table, reference).await?;
+                    if manifest
+                        .files
+                        .iter()
+                        .any(|file| file.format != SegmentFormatId::MemPkIndex)
+                    {
+                        mem_pk_only = false;
+                        break;
+                    }
+                    indexes.push(manifest);
                 }
-                if !indexes.is_empty() {
+                if mem_pk_only && !indexes.is_empty() {
                     let index =
                         crate::mem_lookup::load_index(self.store.as_ref(), indexes.iter()).await?;
                     summary.num_rows =
@@ -555,42 +716,50 @@ impl<S: MetaStore + ?Sized> MemCommitter<S> {
             ];
             ops.extend(extras.iter().cloned());
             self.hooks.before_meta_batch().await?;
-            match publish(ops).await? {
-                BatchOutcome::Applied { .. } => {
-                    self.record_table_head_gauges(table, version, &snapshot.summary);
-                    self.hooks.after_meta_batch().await?;
-                    self.hooks.before_publish().await?;
-                    let published = TableHead::new(version, &snapshot_path, epoch);
-                    let _ = self.hooks.publish_resolved(table, &published).await;
-                    return Ok(CommitOutcome::Committed(CommitResult {
-                        table,
-                        version,
-                        snapshot_path,
-                        base_version: pending.base_version,
-                        retries,
-                        lock_wait: Duration::ZERO,
-                        commit_time: start.elapsed(),
-                        stats: pending.stats,
-                    }));
-                }
-                BatchOutcome::Conflict {
+            let applied = match publish(ops).await {
+                Ok(BatchOutcome::Applied { .. }) => true,
+                Ok(BatchOutcome::Conflict {
                     key: failed,
                     actual,
-                } if failed != key => {
+                }) if failed != key => {
                     return Ok(CommitOutcome::PreconditionFailed {
                         key: failed,
                         actual,
                     });
                 }
-                BatchOutcome::Conflict { actual, .. } if retries == self.max_retries => {
+                Ok(BatchOutcome::Conflict { actual, .. }) if retries == self.max_retries => {
                     let raw = actual.ok_or_else(|| missing_head(table))?;
                     if decode_table_head(&raw)?.data_epoch != pending.expected_data_epoch {
                         return Err(Error::conflict("data_epoch changed since writer bind"));
                     }
+                    false
                 }
-                BatchOutcome::Conflict { .. } => {
+                Ok(BatchOutcome::Conflict { .. }) => {
                     self.hooks.on_head_conflict(retries).await?;
+                    false
                 }
+                Err(PublishError::Failed(error)) => return Err(error),
+                Err(PublishError::OutcomeUnknown) => {
+                    // 仍在表级提交锁内（列存 Committer 持锁调用本函数），回读判定。
+                    self.resolve_unknown_outcome(table, &raw, &new_head).await?;
+                    true
+                }
+            };
+            if applied {
+                self.record_table_head_gauges(table, version, &snapshot.summary);
+                self.hooks.after_meta_batch().await?;
+                self.hooks.before_publish().await?;
+                let _ = self.hooks.publish_resolved(table, &new_head).await;
+                return Ok(CommitOutcome::Committed(CommitResult {
+                    table,
+                    version,
+                    snapshot_path,
+                    base_version: pending.base_version,
+                    retries,
+                    lock_wait: Duration::ZERO,
+                    commit_time: start.elapsed(),
+                    stats: pending.stats,
+                }));
             }
         }
         Err(Error::conflict("table head commit retry limit exceeded").with_retryable(true))

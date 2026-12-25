@@ -1,0 +1,11 @@
+JDK archive:
+dl/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz: OK
+Connector/J 8.4.0:
+dl/mysql-connector-j-8.4.0.jar: OK
+Connector/J 9.7.0:
+dl/mysql-connector-j-9.7.0.jar: OK
+8e2dc3dfcba9a9ad7640027ee8e4c4c06f5c8674a46f2e1c51297cc44eaeca28  /opt/ferrolap/tmp/ferrolap-m7-bi-probe-rerun-target/debug/ferrolapd
+6456d7ae4346171c643a2c80847933e9a0bbfdf1
+openjdk version "25.0.5.1" 2026-11-17 LTS
+OpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)
+OpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode, sharing)

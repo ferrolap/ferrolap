@@ -2,14 +2,16 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use arrow::array::{BooleanArray, RecordBatch};
+use arrow::array::{ArrayRef, BooleanArray, RecordBatch, new_null_array};
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectStore, path::Path};
 
-use ferrolap_catalog::{KeysType, MetaStore, TableMeta};
+use ferrolap_catalog::{
+    KeysType, MetaStore, ReadOptions, TableMeta, decode_schema_history, schema_history_key,
+};
 use ferrolap_common::{Error, ErrorKind, Result, TableId, TxnId};
 
 use crate::mem_commit::{
@@ -20,10 +22,10 @@ use crate::{
     Manifest, ManifestKind, ManifestOrigin, ManifestRef, PendingCommit, PlannedFile, PointLookup,
     PredicateOps, ResolvedSnapshot, RowStore, SNAPSHOT_FORMAT_VERSION, ScanPlan, ScanRequest,
     SegmentFormatId, SendableBatchStream, Snapshot, SnapshotOp, TableFormat, TableHandle,
-    TableHead, TableReader, TableSummary, TableWriter, Version, WriteOptions, WriteStats,
-    aggregate_manifest_refs, concat_manifest_files, encode_manifest, encode_snapshot,
-    ensure_phase0_write, new_file_id, prefix_from_snapshot_path, replace_pending,
-    write_merged_manifest,
+    TableHead, TableReader, TableSummary, TableWriter, Version, WriteOptions, WriteSource,
+    WriteStats, aggregate_manifest_refs, concat_manifest_files, encode_manifest, encode_snapshot,
+    ensure_phase0_write, new_file_id, plan_compaction_replace, prefix_from_snapshot_path,
+    replace_pending, write_merged_manifest,
 };
 
 const MEM_KEYS: &[KeysType] = &[
@@ -56,6 +58,16 @@ impl MemEngine {
             store,
             kind: EngineKind::Row,
             meta: None,
+        }
+    }
+
+    /// Creates a row-oriented test double that can publish commits through
+    /// the supplied metadata store (session / MultiFormat path).
+    pub fn row_with_meta(store: Arc<dyn ObjectStore>, meta: Arc<dyn MetaStore>) -> Self {
+        Self {
+            store,
+            kind: EngineKind::Row,
+            meta: Some(meta),
         }
     }
 
@@ -170,6 +182,37 @@ impl TableHandle for MemHandle {
     }
 
     async fn writer(&self, txn: TxnId, opts: WriteOptions) -> Result<Box<dyn TableWriter>> {
+        if self.point_lookup {
+            let meta = self
+                .meta
+                .as_ref()
+                .ok_or_else(|| Error::unsupported("row writes require MemEngine::row_with_meta"))?;
+            if !matches!(
+                self.table.keys_type,
+                KeysType::PrimaryKeys | KeysType::UniqueKeys
+            ) || self.table.primary_key.is_empty()
+            {
+                return Err(Error::unsupported(
+                    "MemEngine row writes require PRIMARY KEY or UNIQUE KEY tables",
+                ));
+            }
+            let (_, head) = read_head(meta.as_ref(), self.table.id).await?;
+            if self.table.schema_version != opts.expected_schema_version {
+                return Err(Error::conflict(
+                    "SchemaChanged: writer schema version differs from the table schema",
+                ));
+            }
+            return Ok(Box::new(MemRowWriter {
+                table: self.table.clone(),
+                schema: Arc::clone(&self.schema),
+                store: Arc::clone(&self.store),
+                head,
+                txn,
+                opts,
+                batches: Vec::new(),
+                memory_bytes: 0,
+            }));
+        }
         ensure_phase0_write(&self.table)?;
         let meta = self.meta.as_ref().ok_or_else(|| {
             Error::unsupported("Duplicate writes require the MemEngine column format")
@@ -182,9 +225,8 @@ impl TableHandle for MemHandle {
             &head.snapshot_path,
         )
         .await?;
-        if snapshot.schema_version != opts.expected_schema_version
-            || self.table.schema_version != opts.expected_schema_version
-        {
+        // 裁定：新打开的 writer 只要求 expected_schema_version 等于当前 TableMeta。
+        if self.table.schema_version != opts.expected_schema_version {
             return Err(Error::conflict(
                 "SchemaChanged: writer schema version differs from the table schema",
             ));
@@ -213,6 +255,10 @@ impl TableHandle for MemHandle {
         self.point_lookup.then_some(self)
     }
 
+    fn row_store(&self) -> Option<&dyn RowStore> {
+        self.point_lookup.then_some(self)
+    }
+
     async fn merge_manifests(
         &self,
         txn: TxnId,
@@ -220,6 +266,16 @@ impl TableHandle for MemHandle {
         selected: &[ManifestRef],
     ) -> Result<PendingCommit> {
         mem_merge_manifests(self.store.as_ref(), self.table.id, txn, head, selected).await
+    }
+
+    async fn compact_files(
+        &self,
+        txn: TxnId,
+        head: &TableHead,
+        selected: &[DataFileEntry],
+        target_file_size: u64,
+    ) -> Result<PendingCommit> {
+        mem_compact_files(self, txn, head, selected, target_file_size).await
     }
 }
 
@@ -251,13 +307,31 @@ impl PointLookup for MemHandle {
 impl RowStore for MemHandle {
     async fn apply(
         &self,
-        _txn: TxnId,
-        _upserts: &RecordBatch,
-        _deletes: &RecordBatch,
+        txn: TxnId,
+        upserts: &RecordBatch,
+        deletes: &RecordBatch,
     ) -> Result<PendingCommit> {
-        Err(Error::unsupported(
-            "MemEngine row apply is not implemented in the phase-0 scaffold",
-        ))
+        if !self.point_lookup {
+            return Err(Error::unsupported(
+                "MemEngine column format does not support row apply",
+            ));
+        }
+        let meta = self
+            .meta
+            .as_ref()
+            .ok_or_else(|| Error::unsupported("row apply requires MemEngine::row_with_meta"))?;
+        let (_, head) = read_head(meta.as_ref(), self.table.id).await?;
+        crate::mem_lookup::apply_mutations(
+            self.store.as_ref(),
+            &self.table,
+            &self.schema,
+            &head,
+            txn,
+            upserts,
+            deletes,
+            false,
+        )
+        .await
     }
 
     fn point_lookup(&self) -> &dyn PointLookup {
@@ -369,8 +443,28 @@ impl TableReader for MemReader {
             .limit
             .filter(|_| req.predicates.is_empty())
             .unwrap_or(usize::MAX);
+        if self.point_lookup {
+            let store = Arc::clone(&self.store);
+            let bound = Arc::clone(&self.bound);
+            let schema = Arc::clone(&self.schema);
+            let projection = projection.clone();
+            let batches = futures::stream::once(async move {
+                let batches = crate::mem_lookup::scan_index_rows(
+                    store.as_ref(),
+                    &schema,
+                    &bound,
+                    projection.as_deref(),
+                    limit,
+                )
+                .await?;
+                Ok::<_, Error>(stream::iter(batches.into_iter().map(Ok)))
+            })
+            .try_flatten();
+            return Ok(Box::pin(batches));
+        }
         let files = self.files(&req).cloned().collect::<Vec<_>>();
         let store = Arc::clone(&self.store);
+        let table_schema = Arc::clone(&self.schema);
         let batches: SendableBatchStream = Box::pin(
             stream::iter(files)
                 .then(move |file| {
@@ -392,13 +486,16 @@ impl TableReader for MemReader {
             (batches, limit),
             move |(mut batches, remaining)| {
                 let projection = projection.clone();
+                let table_schema = Arc::clone(&table_schema);
                 async move {
                     if remaining == 0 {
                         return Ok(None);
                     }
-                    let Some(mut batch) = batches.try_next().await? else {
+                    let Some(batch) = batches.try_next().await? else {
                         return Ok(None);
                     };
+                    // 按 field id 对齐到当前表 schema，缺列补 NULL。
+                    let mut batch = mem_project_batch_by_field_id(&batch, &table_schema)?;
                     if let Some(projection) = &projection {
                         batch = batch.project(projection).map_err(ipc_error)?;
                     }
@@ -455,6 +552,17 @@ struct MemWriter {
     store: Arc<dyn ObjectStore>,
     head: TableHead,
     prefix: String,
+    txn: TxnId,
+    opts: WriteOptions,
+    batches: Vec<RecordBatch>,
+    memory_bytes: u64,
+}
+
+struct MemRowWriter {
+    table: TableMeta,
+    schema: SchemaRef,
+    store: Arc<dyn ObjectStore>,
+    head: TableHead,
     txn: TxnId,
     opts: WriteOptions,
     batches: Vec<RecordBatch>,
@@ -582,6 +690,86 @@ impl TableWriter for MemWriter {
     }
 }
 
+#[async_trait]
+impl TableWriter for MemRowWriter {
+    async fn write(&mut self, batch: RecordBatch) -> Result<()> {
+        if self
+            .opts
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Error::new(
+                ErrorKind::Timeout,
+                "MemEngine write deadline exceeded",
+            ));
+        }
+        let batch = crate::conform_write_batch(batch, &self.schema)?;
+        if batch.num_rows() > 0 {
+            let memory_bytes = self
+                .memory_bytes
+                .saturating_add(batch.get_array_memory_size() as u64);
+            if self
+                .opts
+                .memory_quota
+                .is_some_and(|quota| memory_bytes > quota)
+            {
+                return Err(Error::new(
+                    ErrorKind::ResourceExhausted,
+                    "MemEngine writer memory quota exceeded",
+                ));
+            }
+            self.memory_bytes = memory_bytes;
+            self.batches.push(batch);
+        }
+        Ok(())
+    }
+
+    async fn finish(self: Box<Self>) -> Result<PendingCommit> {
+        if self
+            .opts
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Error::new(
+                ErrorKind::Timeout,
+                "MemEngine write deadline exceeded",
+            ));
+        }
+        let upserts = if self.batches.is_empty() {
+            RecordBatch::new_empty(Arc::clone(&self.schema))
+        } else if self.batches.len() == 1 {
+            self.batches.into_iter().next().expect("one batch")
+        } else {
+            arrow::compute::concat_batches(&self.schema, &self.batches).map_err(ipc_error)?
+        };
+        let deletes = RecordBatch::new_empty(Arc::clone(&self.schema));
+        crate::mem_lookup::apply_mutations(
+            self.store.as_ref(),
+            &self.table,
+            &self.schema,
+            &self.head,
+            self.txn,
+            &upserts,
+            &deletes,
+            // 与行存 writer 一致：INSERT 族（SQL INSERT、Stream Load、FILES、
+            // COPY、Routine Load）按 InsertOnly 处理，重复键失败；UPSERT 覆盖。
+            matches!(
+                self.opts.source,
+                WriteSource::Insert
+                    | WriteSource::StreamLoad
+                    | WriteSource::Files
+                    | WriteSource::Copy
+                    | WriteSource::RoutineLoad
+            ),
+        )
+        .await
+    }
+
+    async fn abort(self: Box<Self>) -> Result<()> {
+        Ok(())
+    }
+}
+
 async fn mem_merge_manifests(
     store: &dyn ObjectStore,
     table: TableId,
@@ -617,11 +805,294 @@ async fn mem_merge_manifests(
     ))
 }
 
+async fn mem_compact_files(
+    handle: &MemHandle,
+    txn: TxnId,
+    head: &TableHead,
+    selected: &[DataFileEntry],
+    target_file_size: u64,
+) -> Result<PendingCommit> {
+    if selected.is_empty() {
+        return Err(Error::internal("compaction requires at least one file"));
+    }
+    let bucket = selected[0].bucket_id;
+    if selected.iter().any(|file| file.bucket_id != bucket) {
+        return Err(Error::internal("compaction must not cross buckets"));
+    }
+    let resolved = handle.load_snapshot(head).await?;
+    let plan = plan_compaction_replace(&resolved, selected)?;
+    let mut version_table = handle.table.clone();
+    version_table.columns = mem_columns_for_schema_version(handle, plan.schema_version).await?;
+    version_table.schema_version = plan.schema_version;
+    let schema = schema_of(&version_table);
+    let mut batches = Vec::new();
+    for file in selected {
+        if file.format != SegmentFormatId::MemIpc {
+            return Err(Error::internal(format!(
+                "unsupported MemEngine segment {}",
+                file.path
+            )));
+        }
+        let reader = ipc_reader(get_object(handle.store.as_ref(), &file.path).await?)?;
+        for batch in reader {
+            let batch = batch.map_err(ipc_error)?;
+            let batch = mem_project_batch_by_field_id(&batch, &schema)?;
+            if batch.num_rows() > 0 {
+                batches.push(batch);
+            }
+        }
+    }
+    if !version_table.clustering_key.is_empty() && batches.len() > 1 {
+        let combined = arrow::compute::concat_batches(&schema, &batches).map_err(ipc_error)?;
+        batches = vec![mem_sort_batch(&schema, &version_table, combined)?];
+    } else if !version_table.clustering_key.is_empty() && batches.len() == 1 {
+        let only = batches.pop().expect("one non-empty batch");
+        batches.push(mem_sort_batch(&schema, &version_table, only)?);
+    }
+    let prefix = prefix_from_snapshot_path(&head.snapshot_path)?;
+    let new_files = write_mem_compaction_files(
+        handle.store.as_ref(),
+        &schema,
+        &prefix,
+        bucket,
+        selected[0].bucket_scheme_version,
+        &version_table.clustering_key,
+        batches,
+        target_file_size,
+    )
+    .await?;
+    let mut files = plan.kept;
+    files.extend(new_files.iter().cloned());
+    let manifest_id = new_file_id();
+    let manifest_path = format!("{prefix}manifest/{manifest_id}.json");
+    let manifest = Manifest {
+        format_version: MANIFEST_FORMAT_VERSION,
+        manifest_id,
+        table_id: handle.table.id,
+        schema_version: plan.schema_version,
+        kind: ManifestKind::ColumnSegment,
+        created_by: ManifestOrigin::Compaction,
+        files,
+    };
+    put_object(
+        handle.store.as_ref(),
+        &manifest_path,
+        encode_manifest(&manifest)?,
+    )
+    .await?;
+    let stats = WriteStats {
+        rows: new_files
+            .iter()
+            .map(|file| file.num_rows)
+            .fold(0, u64::saturating_add),
+        bytes: new_files
+            .iter()
+            .map(|file| file.file_size)
+            .fold(0, u64::saturating_add),
+        files: u32::try_from(new_files.len()).unwrap_or(u32::MAX),
+    };
+    let mut buckets: Vec<u32> = manifest.files.iter().map(|file| file.bucket_id).collect();
+    buckets.sort_unstable();
+    buckets.dedup();
+    let add = ManifestRef {
+        path: manifest_path,
+        kind: ManifestKind::ColumnSegment,
+        added_in_version: head.version,
+        num_files: u32::try_from(manifest.files.len()).unwrap_or(u32::MAX),
+        num_rows: manifest
+            .files
+            .iter()
+            .map(|file| file.num_rows)
+            .fold(0, u64::saturating_add),
+        bytes: manifest
+            .files
+            .iter()
+            .map(|file| file.file_size)
+            .fold(0, u64::saturating_add),
+        buckets,
+        column_ranges: Vec::new(),
+        columns: Vec::new(),
+    };
+    Ok(replace_pending(
+        txn,
+        head,
+        plan.schema_version,
+        plan.remove,
+        vec![add],
+        stats,
+    ))
+}
+
+fn mem_sort_batch(
+    schema: &SchemaRef,
+    table: &TableMeta,
+    batch: RecordBatch,
+) -> Result<RecordBatch> {
+    if batch.num_rows() < 2 {
+        return Ok(batch);
+    }
+    let mut keys = Vec::new();
+    for column_id in &table.clustering_key {
+        let index = table
+            .columns
+            .iter()
+            .position(|column| column.id == *column_id)
+            .ok_or_else(|| Error::internal("compaction sort key is not in the table schema"))?;
+        keys.push(arrow::compute::SortColumn {
+            values: batch.column(index).clone(),
+            options: Some(arrow::compute::SortOptions {
+                descending: false,
+                nulls_first: true,
+            }),
+        });
+    }
+    if keys.is_empty() {
+        return Ok(batch);
+    }
+    let indices = arrow::compute::lexsort_to_indices(&keys, None).map_err(ipc_error)?;
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| arrow::compute::take(column.as_ref(), &indices, None))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(ipc_error)?;
+    RecordBatch::try_new(schema.clone(), columns).map_err(ipc_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_mem_compaction_files(
+    store: &dyn ObjectStore,
+    schema: &SchemaRef,
+    prefix: &str,
+    bucket_id: u32,
+    bucket_scheme_version: u32,
+    sort_key: &[ferrolap_common::ColumnId],
+    batches: Vec<RecordBatch>,
+    target_file_size: u64,
+) -> Result<Vec<DataFileEntry>> {
+    if batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let combined = if batches.len() == 1 {
+        batches.into_iter().next().expect("one batch")
+    } else {
+        arrow::compute::concat_batches(schema, &batches).map_err(ipc_error)?
+    };
+    let total_rows = combined.num_rows();
+    if total_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    let mut start = 0usize;
+    while start < total_rows {
+        let mut low = start + 1;
+        let mut high = total_rows;
+        // 在 [start, total] 上找不超过目标大小的最长前缀；单行也始终写出。
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let slice = combined.slice(start, mid - start);
+            let bytes = encode_batches(schema, &[slice])?;
+            if (bytes.len() as u64) <= target_file_size || mid == start + 1 {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let end = low.max(start + 1);
+        let slice = combined.slice(start, end - start);
+        let data_id = new_file_id();
+        let path = format!("{prefix}data/{data_id}.arrow");
+        let payload = encode_batches(schema, std::slice::from_ref(&slice))?;
+        let file = DataFileEntry {
+            path: path.clone(),
+            format: SegmentFormatId::MemIpc,
+            bucket_id,
+            bucket_scheme_version,
+            partition_id: None,
+            num_rows: slice.num_rows() as u64,
+            file_size: payload.len() as u64,
+            footer_size: 0,
+            created_ms: crate::create::uuid_v7_millis(data_id).unwrap_or_default() as i64,
+            columns: Vec::new(),
+            sort_key: sort_key.to_vec(),
+            deletion_vector: None,
+        };
+        put_object(store, &path, payload).await?;
+        files.push(file);
+        start = end;
+    }
+    Ok(files)
+}
+
+async fn mem_columns_for_schema_version(
+    handle: &MemHandle,
+    schema_version: u32,
+) -> Result<Vec<ferrolap_catalog::ColumnMeta>> {
+    if schema_version == handle.table.schema_version {
+        return Ok(handle.table.columns.clone());
+    }
+    let meta = handle.meta.as_ref().ok_or_else(|| {
+        Error::internal("compaction requires a MetaStore to load historical schema")
+    })?;
+    let raw = meta
+        .get(
+            schema_history_key(handle.table.id, schema_version).as_slice(),
+            ReadOptions::default(),
+        )
+        .await
+        .map_err(|err| Error::internal(format!("read historical schema: {err}")))?
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "historical schema {} for table {} is missing",
+                schema_version, handle.table.id.0
+            ))
+        })?;
+    Ok(decode_schema_history(&raw)?.columns)
+}
+
+fn mem_project_batch_by_field_id(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
+    const FIELD_ID: &str = "PARQUET:field_id";
+    let source = batch.schema();
+    let source_has_ids = source
+        .fields()
+        .iter()
+        .any(|field| field.metadata().contains_key(FIELD_ID));
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
+    for field in target.fields() {
+        let array = if source_has_ids {
+            if let Some(field_id) = field.metadata().get(FIELD_ID) {
+                match source.fields().iter().position(|source_field| {
+                    source_field.metadata().get(FIELD_ID) == Some(field_id)
+                }) {
+                    Some(index) => Arc::clone(batch.column(index)),
+                    None => new_null_array(field.data_type(), batch.num_rows()),
+                }
+            } else {
+                new_null_array(field.data_type(), batch.num_rows())
+            }
+        } else {
+            match source.index_of(field.name()) {
+                Ok(index) => Arc::clone(batch.column(index)),
+                Err(_) => new_null_array(field.data_type(), batch.num_rows()),
+            }
+        };
+        columns.push(array);
+    }
+    RecordBatch::try_new(Arc::clone(target), columns).map_err(ipc_error)
+}
+
 fn schema_of(table: &TableMeta) -> SchemaRef {
     let fields = table
         .columns
         .iter()
-        .map(|column| Field::new(column.name.clone(), column.arrow_type(), column.nullable))
+        .map(|column| {
+            Field::new(column.name.clone(), column.arrow_type(), column.nullable).with_metadata(
+                std::collections::HashMap::from([(
+                    "PARQUET:field_id".to_owned(),
+                    column.id.0.to_string(),
+                )]),
+            )
+        })
         .collect::<Vec<_>>();
     Arc::new(Schema::new(fields))
 }
@@ -864,11 +1335,7 @@ mod tests {
         let keys = key_batch();
         let err = concrete.apply(TxnId(1), &keys, &keys).await.unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(
-            err.message()
-                .contains("not implemented in the phase-0 scaffold")
-        );
-        assert!(!err.message().contains("primary key"));
+        assert!(err.message().contains("row_with_meta"), "{}", err.message());
 
         let handle = engine.open(&table, store).unwrap();
         let opts = WriteOptions {
@@ -882,7 +1349,7 @@ mod tests {
             Ok(_) => panic!("unique-key writer returned success"),
         };
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
-        assert!(err.message().contains("phase 0"));
+        assert!(err.message().contains("row_with_meta"), "{}", err.message());
     }
 
     #[tokio::test]

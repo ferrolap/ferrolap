@@ -3,18 +3,34 @@
 #![deny(missing_docs)]
 
 mod catalog;
+pub mod distributed;
+pub mod iceberg;
+mod information_schema;
+mod nlj_spill;
+mod warnings;
 pub use catalog::table_schema;
+pub use information_schema::{
+    SCHEMA_NAME as INFORMATION_SCHEMA_NAME, VirtualViewColumn, canonical_view_name,
+    external_column_type, matches_schema_name, show_table_names, virtual_view_columns,
+};
+pub use warnings::{collect_statement_warnings, push_statement_warning};
+mod files;
 mod float_cmp;
 mod identifiers;
 mod insert;
 mod metadata_cache;
+mod pk_lookup;
+mod point_lookup_exec;
 mod pushdown;
 mod scan_exec;
+mod table_version;
 mod variables;
 
 pub use metadata_cache::{CountingMetadataCache, MetadataCacheMetrics};
+pub use prepared::{PreparedParam, PreparedPlan};
 pub use variables::SystemVariables;
 mod mysql_functions;
+mod prepared;
 mod result_types;
 
 use std::sync::Arc;
@@ -26,7 +42,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::DataFusionError;
 use datafusion::common::error::SchemaError;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
-use datafusion::execution::memory_pool::{FairSpillPool, MemoryConsumer};
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::physical_expr::PhysicalExpr;
@@ -101,6 +117,10 @@ pub struct DataFusionExecutor {
     metadata_cache: Arc<CountingMetadataCache>,
     /// 串行化存储根的检查与注册（见 [`ParquetScan`]）。
     storage_root: std::sync::Mutex<()>,
+    /// `storage.files_allowed_dirs`。空列表表示拒绝 `FILES()`。
+    files_allowed_dirs: std::sync::Arc<[std::path::PathBuf]>,
+    /// 覆盖 DataFusion `target_partitions`。`None` 时沿用其默认值（进程并行度）。
+    target_partitions: Option<usize>,
 }
 
 impl Default for DataFusionExecutor {
@@ -145,7 +165,7 @@ impl DataFusionExecutor {
         let counting = Arc::new(CountingMetadataCache::new(caches.metadata_cache_limit));
         caches = caches.with_file_metadata_cache(Some(counting.as_file_metadata_cache()));
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(FairSpillPool::new(bytes.max(1))))
+            .with_memory_pool(nlj_spill::pool(bytes.max(1)))
             .with_cache_manager(caches)
             .build()
             .expect("valid DataFusion runtime");
@@ -153,7 +173,28 @@ impl DataFusionExecutor {
             runtime: Arc::new(runtime),
             metadata_cache: counting,
             storage_root: std::sync::Mutex::new(()),
+            files_allowed_dirs: std::sync::Arc::from([]),
+            target_partitions: None,
         }
+    }
+
+    /// 规划时使用固定的 `target_partitions`，而不是 DataFusion 按 CPU 数取的默认值。
+    ///
+    /// 不设置时行为不变。嵌套循环探测侧是否多分区取决于这个值，测试用它把
+    /// 计划钉死，避免结果随机器核数变化。
+    #[doc(hidden)]
+    pub fn with_target_partitions(mut self, partitions: usize) -> Self {
+        self.target_partitions = Some(partitions.max(1));
+        self
+    }
+
+    /// Replace the directories `FILES()` may read.
+    ///
+    /// An empty list disables `FILES()`. Callers pass
+    /// `storage.files_allowed_dirs` from the process configuration.
+    pub fn with_files_allowed_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.files_allowed_dirs = dirs.into();
+        self
     }
 
     /// 走 [`ParquetScan`] 时，把 `source.objects` 绑定到共享 `RuntimeEnv` 的存储根。
@@ -301,15 +342,26 @@ impl DataFusionExecutor {
             view,
         };
         self.bind_storage_root(&source)?;
+        let mut refs = crate::identifiers::TableRefs::new();
+        refs.insert(name, crate::iceberg::SnapshotSelector::Current);
         Box::pin(catalog::bind_tables(
             &session,
             Some(database),
             source,
-            [name].into(),
+            refs,
             Some(&candidate),
         ))
         .await?;
         Ok(())
+    }
+
+    /// Checks `FILES()` arguments of an `INSERT` source against
+    /// `storage.files_allowed_dirs` without binding or reading the source.
+    pub fn check_insert_files(&self, insert: &sqlparser::ast::Insert) -> Result<()> {
+        match insert.source.as_deref() {
+            Some(query) => files::check_files(query, &self.files_allowed_dirs),
+            None => Ok(()),
+        }
     }
 
     async fn bind_query(
@@ -321,22 +373,33 @@ impl DataFusionExecutor {
         variables: SystemVariables,
     ) -> Result<SessionContext> {
         identifiers::check_read_only(query)?;
-        let references = identifiers::resolve_tables(query)?;
+        let references = identifiers::resolve_tables(query, database)?;
 
         let mut config = SessionConfig::new()
             .with_create_default_catalog_and_schema(false)
             .with_default_catalog_and_schema("ferrolap", database.unwrap_or(""));
+        if let Some(partitions) = self.target_partitions {
+            config = config.with_target_partitions(partitions);
+        }
         config.options_mut().sql_parser.enable_ident_normalization = false;
         let session = float_cmp::session_context(config, self.runtime.clone());
         mysql_functions::register(&session, database, variables.session_id);
         session.register_variable(VarType::System, Arc::new(variables));
         mysql_functions::rewrite_intervals(query)?;
+        mysql_functions::rewrite_collate(query)?;
         self.bind_storage_root(&source)?;
         // Boxed: binding may plan views, which keeps the caller's future small.
-        let (schemas, snapshots) = Box::pin(catalog::bind_tables(
+        let (mut schemas, snapshots) = Box::pin(catalog::bind_tables(
             &session, database, source, references, None,
         ))
         .await?;
+        files::bind_files(
+            query,
+            &session,
+            database,
+            &self.files_allowed_dirs,
+            &mut schemas,
+        )?;
         ctx.snapshots = Arc::new(snapshots);
         identifiers::rewrite(query, database, &schemas, &session.state())?;
         Ok(session)
@@ -431,7 +494,12 @@ impl QueryExecutor for DataFusionExecutor {
 
 fn query_error(error: DataFusionError) -> Error {
     let kind = match error.find_root() {
-        DataFusionError::ResourcesExhausted(_) => ErrorKind::ResourceExhausted,
+        // 与嵌套循环守卫共用同一条消息，用户只会看到一种内存超限文案。
+        // 原始算子/申请量/池大小写入 tracing，不进入对外消息。
+        DataFusionError::ResourcesExhausted(_) => {
+            nlj_spill::log_exhausted_diagnostics(&error, None);
+            return nlj_spill::memory_limit_error();
+        }
         DataFusionError::NotImplemented(_) => ErrorKind::Unsupported,
         DataFusionError::SchemaError(schema, ..)
             if matches!(schema.as_ref(), SchemaError::AmbiguousReference { .. }) =>
@@ -551,5 +619,100 @@ mod tests {
             executor.bind_object_store(&stores[winners[0]]).unwrap();
             assert!(executor.bind_object_store(&stores[loser]).is_err());
         }
+    }
+
+    /// 捕获 tracing 事件，锁定 `query_error` 路径上的诊断去向。
+    #[derive(Clone, Default)]
+    struct QueryErrorCapture {
+        events: std::sync::Arc<std::sync::Mutex<Vec<QueryErrorCaptured>>>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct QueryErrorCaptured {
+        message: String,
+        original: String,
+    }
+
+    #[derive(Default)]
+    struct QueryErrorFields {
+        captured: QueryErrorCaptured,
+    }
+
+    impl tracing::field::Visit for QueryErrorFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let rendered = format!("{value:?}");
+            match field.name() {
+                "message" => self.captured.message = rendered,
+                "original" => self.captured.original = rendered,
+                _ => {}
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            match field.name() {
+                "message" => self.captured.message = value.to_owned(),
+                "original" => self.captured.original = value.to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    impl tracing::Subscriber for QueryErrorCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = QueryErrorFields::default();
+            event.record(&mut collector);
+            self.events
+                .lock()
+                .expect("query_error capture lock")
+                .push(collector.captured);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn query_error_logs_original_resources_exhausted_and_keeps_unified_message() {
+        let original = datafusion::error::DataFusionError::ResourcesExhausted(
+            "Failed to allocate additional 128.0 B for HashJoinInput[0] with 0.0 B already allocated for this reservation - 0.0 B remain available for the total memory pool: fair(pool_size: 64.0 B)".to_owned(),
+        );
+        let capture = QueryErrorCapture::default();
+        let events = std::sync::Arc::clone(&capture.events);
+        let error = tracing::subscriber::with_default(capture, || query_error(original));
+        assert_eq!(error.kind(), &ErrorKind::ResourceExhausted);
+        assert_eq!(error.message(), "query memory limit exceeded");
+        assert_eq!(
+            error.to_string(),
+            "resource exhausted: query memory limit exceeded"
+        );
+        let captured = events.lock().expect("query_error capture lock").clone();
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert!(
+            captured[0]
+                .message
+                .contains("original diagnostics retained"),
+            "{captured:?}"
+        );
+        assert!(
+            captured[0].original.contains("HashJoinInput[0]"),
+            "{captured:?}"
+        );
+        assert!(
+            captured[0].original.contains("fair(pool_size: 64.0 B)"),
+            "{captured:?}"
+        );
     }
 }

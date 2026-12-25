@@ -1,0 +1,37 @@
+[package]
+name = "ferrolap-meta-raft"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raft MetaStore: openraft log/state machine, tonic RaftService/KvApi, MetaClient (S1-C2)."
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+ferrolap-catalog = { workspace = true }
+ferrolap-common = { workspace = true }
+ferrolap-meta-local = { workspace = true }
+futures = { workspace = true }
+openraft = { workspace = true }
+openraft-rt-tokio = { workspace = true }
+prost = { workspace = true }
+redb = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ferrolap-catalog = { workspace = true, features = ["conformance", "mem-store"] }
+openraft = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

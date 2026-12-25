@@ -1907,3 +1907,149 @@ impl MetaStore for ObservedStore {
         self.inner.watch(range, start).await
     }
 }
+
+#[tokio::test]
+async fn s1p1_list_views_orders_filters_and_default_impl_is_empty() {
+    let (_store, catalog, db) = setup().await;
+    assert!(catalog.list_views(db).await.unwrap().is_empty());
+    for name in ["zeta", "Alpha", "beta", "Mid"] {
+        catalog
+            .create_view(
+                db,
+                view_as(name, &format!("SELECT '{name}'")),
+                false,
+                false,
+                &AcceptAll,
+            )
+            .await
+            .unwrap();
+    }
+    let other = catalog.create_database("Other").await.unwrap();
+    catalog
+        .create_view(other, view("elsewhere"), false, false, &AcceptAll)
+        .await
+        .unwrap();
+    let listed = catalog.list_views(db).await.unwrap();
+    let names: Vec<&str> = listed.iter().map(|view| view.name.as_str()).collect();
+    assert_eq!(names, ["Alpha", "beta", "Mid", "zeta"]);
+    assert_eq!(listed[0].query, "SELECT 'Alpha'");
+    let names: Vec<String> = catalog
+        .list_views(other)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|view| view.name)
+        .collect();
+    assert_eq!(names, ["elsewhere"]);
+
+    catalog.drop_view(db, "beta", false).await.unwrap();
+    let names: Vec<String> = catalog
+        .list_views(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|view| view.name)
+        .collect();
+    assert_eq!(names, ["Alpha", "Mid", "zeta"]);
+
+    catalog
+        .drop_database("Db", false, true, ddl_head_prefix)
+        .await
+        .unwrap();
+    assert!(catalog.list_views(db).await.unwrap().is_empty());
+
+    // 未覆盖 list_views 的 CatalogStore 使用默认空实现。
+    let plain = DefaultOnlyCatalog;
+    assert!(plain.list_views(DbId(1)).await.unwrap().is_empty());
+}
+
+/// 只实现 CatalogStore 必需方法的测试替身，用于验证 list_views 默认实现。
+struct DefaultOnlyCatalog;
+
+#[async_trait]
+impl CatalogStore for DefaultOnlyCatalog {
+    async fn create_database(&self, _name: &str) -> Result<DbId> {
+        unreachable!()
+    }
+    async fn database_by_name(&self, _name: &str) -> Result<Option<DatabaseMeta>> {
+        unreachable!()
+    }
+    async fn list_databases(&self) -> Result<Vec<DatabaseMeta>> {
+        unreachable!()
+    }
+    async fn list_tables(&self, _db: DbId) -> Result<Vec<TableMeta>> {
+        unreachable!()
+    }
+    async fn drop_database(
+        &self,
+        _name: &str,
+        _if_exists: bool,
+        _force: bool,
+        _head_prefix: ferrolap_catalog::HeadPrefix,
+    ) -> Result<()> {
+        unreachable!()
+    }
+    async fn finish_drop_database(
+        &self,
+        _db: DbId,
+        _head_prefix: ferrolap_catalog::HeadPrefix,
+    ) -> Result<()> {
+        unreachable!()
+    }
+    async fn get_database(&self, _db: DbId) -> Result<Option<DatabaseMeta>> {
+        unreachable!()
+    }
+    async fn allocate_table_id(&self) -> Result<TableId> {
+        unreachable!()
+    }
+    async fn create_table(&self, _db: DbId, _meta: TableMeta, _head: CommitExtras) -> Result<()> {
+        unreachable!()
+    }
+    async fn drop_table(&self, _db: DbId, _table: TableId, _storage_prefix: &str) -> Result<()> {
+        unreachable!()
+    }
+    async fn get_table(&self, _table: TableId) -> Result<Option<TableMeta>> {
+        unreachable!()
+    }
+    async fn table_by_name(&self, _db: DbId, _name: &str) -> Result<Option<TableMeta>> {
+        unreachable!()
+    }
+    async fn alter_table_add_column(
+        &self,
+        _table: TableId,
+        _expected: &TableMeta,
+        _column: ferrolap_catalog::AddColumnDefinition,
+        _if_not_exists: bool,
+    ) -> Result<TableMeta> {
+        unreachable!()
+    }
+    async fn alter_table_drop_column(
+        &self,
+        _table: TableId,
+        _expected: &TableMeta,
+        _column_name: &str,
+        _if_exists: bool,
+    ) -> Result<TableMeta> {
+        unreachable!()
+    }
+    async fn create_external_catalog(
+        &self,
+        _name: &str,
+        _kind: ferrolap_catalog::ExternalCatalogKind,
+        _properties: std::collections::BTreeMap<String, String>,
+    ) -> Result<ferrolap_common::ExternalCatalogId> {
+        unreachable!()
+    }
+    async fn drop_external_catalog(&self, _name: &str, _if_exists: bool) -> Result<()> {
+        unreachable!()
+    }
+    async fn get_external_catalog(
+        &self,
+        _name: &str,
+    ) -> Result<Option<ferrolap_catalog::ExternalCatalogMeta>> {
+        unreachable!()
+    }
+    async fn list_external_catalogs(&self) -> Result<Vec<ferrolap_catalog::ExternalCatalogMeta>> {
+        unreachable!()
+    }
+}

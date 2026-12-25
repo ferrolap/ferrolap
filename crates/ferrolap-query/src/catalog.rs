@@ -28,21 +28,37 @@ use ferrolap_storage_api::{
 };
 use ferrolap_types::{LogicalType, align_batch_to_schema, field_with_logical_type};
 use futures::TryStreamExt;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
 use sqlparser::ast::{ObjectName, Query, Statement};
 
 use super::float_cmp;
+use super::information_schema;
+use super::pk_lookup::point_lookup_keys;
+use super::point_lookup_exec::PointLookupExec;
 use super::pushdown::ScanColumns;
 use super::scan_exec::StorageScanExec;
 use super::{ParquetScan, QueryCatalog, identifiers, mysql_functions, query_error};
 
 pub(super) type Schemas = BTreeMap<(String, String), SchemaRef>;
 
+/// 已加载的外部表：键为解析后的物理表 (catalog, namespace, table)，
+/// 值为加载时使用的快照选择器与 provider。
+type ExternalTables =
+    BTreeMap<(String, String, String), (crate::iceberg::SnapshotSelector, Arc<dyn TableProvider>)>;
+
+/// 绑定栈元素：(表名, 版本子句选出的快照选择器, 视图展开路径)。
+type PendingTable = (
+    ObjectName,
+    crate::iceberg::SnapshotSelector,
+    Vec<(String, String)>,
+);
+
 pub(super) async fn bind_tables(
     session: &SessionContext,
     database: Option<&str>,
     source: QueryCatalog<'_>,
-    references: BTreeSet<ObjectName>,
+    references: crate::identifiers::TableRefs,
     candidate: Option<&CandidateView>,
 ) -> Result<(Schemas, SnapshotSet)> {
     let catalog = Arc::new(MemoryCatalogProvider::new());
@@ -50,18 +66,92 @@ pub(super) async fn bind_tables(
 
     let mut tables = BTreeMap::new();
     let mut views = BTreeMap::new();
-    let mut stack: Vec<(ObjectName, Vec<(String, String)>)> = references
+    let mut information_schema_tables = BTreeSet::new();
+    // 键是解析后的物理表 (catalog, namespace, table)，与引号写法无关；
+    // 值同时记录加载该表时使用的快照选择器，用于发现同一物理表的冲突版本子句。
+    let mut external_tables: ExternalTables = BTreeMap::new();
+    // (表名, 版本子句选出的快照选择器, 视图展开路径)
+    let mut stack: Vec<PendingTable> = references
         .into_iter()
-        .map(|name| (name, Vec::new()))
+        .map(|(name, selector)| (name, selector, Vec::new()))
         .collect();
-    while let Some((name, path)) = stack.pop() {
-        let (db_name, table_name) = resolve_names(name.clone(), database)?;
+    while let Some((name, selector, path)) = stack.pop() {
+        let (mut db_name, mut table_name) = resolve_names(name.clone(), database)?;
+        if information_schema::matches_schema_name(&db_name) {
+            db_name = information_schema::SCHEMA_NAME.to_owned();
+            if let Some(view) = information_schema::canonical_view_name(&table_name) {
+                table_name = view.to_owned();
+            }
+        }
         let key = (db_name.clone(), table_name.clone());
         if path.iter().any(|existing| existing == &key) {
             return Err(view_cycle(&table_name));
         }
         if tables.contains_key(&key) || views.contains_key(&key) {
             continue;
+        }
+        if db_name == information_schema::SCHEMA_NAME {
+            if selector != crate::iceberg::SnapshotSelector::Current {
+                return Err(Error::unsupported(
+                    "table version clause on information_schema is unsupported",
+                ));
+            }
+            information_schema_tables.insert(table_name);
+            continue;
+        }
+        if let Some((catalog_name, namespace)) = db_name.split_once(":::") {
+            let key = (
+                catalog_name.to_owned(),
+                namespace.to_owned(),
+                table_name.clone(),
+            );
+            if let Some((loaded_selector, _)) = external_tables.get(&key) {
+                // 同一物理表再次出现：选择器相同可复用已加载的 provider；
+                // 选择器不同（含不同引号写法、无版本子句与版本子句混用）必须报错，
+                // 否则其中一个引用会静默读到另一个引用的快照。
+                if *loaded_selector != selector {
+                    return Err(Error::invalid_argument(format!(
+                        "table '{catalog_name}.{namespace}.{table_name}' is referenced with conflicting version clauses in one statement"
+                    )));
+                }
+                continue;
+            }
+            // M9-5B / M9-7A：外部表上的 `$snapshots` / `$refs` / `$history` / `$manifests` / `$files`
+            // 后缀（大小写不敏感）表示只读元数据表。内部表不识别该后缀（上面的分支不会走到这里）。
+            let provider = if let Some((base_table, kind)) =
+                crate::iceberg::split_metadata_table_suffix(&table_name)
+            {
+                if selector != crate::iceberg::SnapshotSelector::Current {
+                    return Err(Error::unsupported(format!(
+                        "table version clause on metadata table '{catalog_name}.{namespace}.{table_name}' (${}) is unsupported",
+                        kind.suffix()
+                    )));
+                }
+                crate::iceberg::load_external_metadata_table(
+                    source.catalog,
+                    catalog_name,
+                    namespace,
+                    base_table,
+                    kind,
+                )
+                .await?
+            } else {
+                crate::iceberg::load_external_table_at(
+                    source.catalog,
+                    catalog_name,
+                    namespace,
+                    &table_name,
+                    selector,
+                )
+                .await?
+            };
+            external_tables.insert(key, (selector, provider));
+            continue;
+        }
+        if selector != crate::iceberg::SnapshotSelector::Current {
+            return Err(Error::unsupported(
+                "table version clause on an internal table is unsupported",
+            ));
         }
         let db = source
             .catalog
@@ -97,8 +187,8 @@ pub(super) async fn bind_tables(
         next_path.push(key.clone());
         let mut query = parse_view_query(&view.query)?;
         // Unqualified names in a view belong to the view's database, not the caller's.
-        for dep in identifiers::resolve_view_tables(&mut query, &db_name)? {
-            stack.push((dep, next_path.clone()));
+        for (dep, dep_selector) in identifiers::resolve_view_tables(&mut query, &db_name)? {
+            stack.push((dep, dep_selector, next_path.clone()));
         }
         views.insert(key, view);
     }
@@ -145,22 +235,87 @@ pub(super) async fn bind_tables(
         }
     }
 
+    for ((catalog_name, namespace, table_name), (_selector, provider)) in external_tables {
+        let table_name_for_session = table_name.clone();
+        let external_catalog = match session.catalog(&catalog_name) {
+            Some(existing) => existing,
+            None => {
+                let created = Arc::new(MemoryCatalogProvider::new());
+                session.register_catalog(&catalog_name, created.clone());
+                created
+            }
+        };
+        let schema = match external_catalog.schema(&namespace) {
+            Some(schema) => schema,
+            None => {
+                let schema = Arc::new(MemorySchemaProvider::new());
+                external_catalog
+                    .register_schema(&namespace, schema.clone())
+                    .map_err(query_error)?;
+                schema
+            }
+        };
+        if !schema.table_exist(&table_name) {
+            schema
+                .register_table(table_name.clone(), Arc::clone(&provider))
+                .map_err(query_error)?;
+        }
+        schemas.insert(
+            (format!("{catalog_name}.{namespace}"), table_name.clone()),
+            provider.schema(),
+        );
+        // `USE <catalog>.<namespace>` 把当前库记为 `<catalog>:::<namespace>`，
+        // 单段表名按默认 catalog `ferrolap` 下的该 schema 解析。把外部表同时登记到
+        // 这里，使 `USE` 之后的单段引用（含 M9-5B 的 `<table>$snapshots` / `<table>$refs`）
+        // 能找到已绑定的 provider。
+        let session_schema_name = format!("{catalog_name}:::{namespace}");
+        if database == Some(session_schema_name.as_str()) {
+            register_provider(
+                &catalog,
+                &session_schema_name,
+                table_name_for_session.clone(),
+                Arc::clone(&provider),
+            )?;
+            schemas.insert(
+                (session_schema_name, table_name_for_session),
+                provider.schema(),
+            );
+        }
+    }
     register_views(session, &catalog, &mut schemas, views).await?;
+    information_schema::register(
+        &catalog,
+        source.catalog,
+        &information_schema_tables,
+        &mut schemas,
+    )
+    .await?;
     Ok((schemas, snapshots))
 }
 
 fn resolve_names(name: ObjectName, database: Option<&str>) -> Result<(String, String)> {
     let reference = object_name_to_table_reference(name, false).map_err(query_error)?;
+    if let Some(catalog) = reference.catalog()
+        && catalog != "ferrolap"
+    {
+        let schema = reference.schema().ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "external table '{catalog}.{}' is missing a namespace",
+                    reference.table()
+                ),
+            )
+        })?;
+        return Ok((
+            format!("{catalog}:::{schema}"),
+            reference.table().to_owned(),
+        ));
+    }
     let db_name = reference
         .schema()
         .or(database)
         .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?;
-    if reference.catalog().is_some_and(|name| name != "ferrolap") {
-        return Err(Error::new(
-            ErrorKind::DatabaseNotFound,
-            format!("database '{db_name}' not found"),
-        ));
-    }
     Ok((db_name.to_owned(), reference.table().to_owned()))
 }
 
@@ -261,9 +416,10 @@ async fn register_views(
             let view = &views[&key];
             let mut query = parse_view_query(&view.query)?;
             mysql_functions::rewrite_intervals(&mut query)?;
+            mysql_functions::rewrite_collate(&mut query)?;
             let pending_dep = identifiers::resolve_view_tables(&mut query, &key.0)?
                 .into_iter()
-                .any(|name| {
+                .any(|(name, _selector)| {
                     resolve_names(name, Some(&key.0))
                         .is_ok_and(|dep| views.contains_key(&dep) && dep != key)
                 });
@@ -316,26 +472,55 @@ fn check_read_model(table: &TableMeta) -> Result<()> {
         {
             Ok(())
         }
+        Orientation::Row
+            if matches!(
+                table.keys_type,
+                KeysType::PrimaryKeys | KeysType::UniqueKeys
+            ) && !table.primary_key.is_empty() =>
+        {
+            Ok(())
+        }
+        Orientation::Column
+            if matches!(
+                table.keys_type,
+                KeysType::PrimaryKeys | KeysType::UniqueKeys
+            ) =>
+        {
+            Err(Error::unsupported(
+                "column orientation with primary key / unique key tables is not implemented",
+            ))
+        }
         _ => Err(Error::unsupported(
-            "phase 0 has not implemented primary key / unique key or orientation=row table queries; they take effect in phase 1",
+            "this table model is not implemented for queries",
         )),
     }
 }
 
 /// 从目录列生成查询使用的 Arrow 模式。
+///
+/// 每个字段带 `PARQUET_FIELD_ID_META_KEY` = `ColumnId`，供列存扫描的
+/// field-id 适配器在列改名后仍按 id 对齐（O8 / S12）。
 pub fn table_schema(table: &TableMeta) -> SchemaRef {
     Arc::new(Schema::new(
         table
             .columns
             .iter()
             .map(|column| {
-                field_with_logical_type(&column.name, &column.logical_type, column.nullable)
+                let field =
+                    field_with_logical_type(&column.name, &column.logical_type, column.nullable);
+                let mut metadata = field.metadata().clone();
+                metadata.insert(
+                    PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    column.id.0.to_string(),
+                );
+                field.with_metadata(metadata)
             })
             .collect::<Vec<_>>(),
     ))
 }
 
 struct SnapshotTable {
+    table: TableMeta,
     schema: SchemaRef,
     columns: Vec<ColumnId>,
     types: Vec<LogicalType>,
@@ -355,6 +540,7 @@ impl SnapshotTable {
         pin: Option<SnapshotPinGuard>,
     ) -> Self {
         Self {
+            table: table.clone(),
             schema: table_schema(table),
             columns: table.columns.iter().map(|column| column.id).collect(),
             types: table
@@ -462,6 +648,29 @@ impl TableProvider for SnapshotTable {
             Some(indices) => Arc::new(self.schema.project(indices)?),
             None => self.schema.clone(),
         };
+        let projection_indices = match projection {
+            Some(indices) => indices.clone(),
+            None => (0..self.schema.fields().len()).collect::<Vec<_>>(),
+        };
+        if let Some(keys) = point_lookup_keys(&self.table, &self.schema, filters)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+        {
+            if self.handle.point_lookup().is_none() {
+                return Err(DataFusionError::External(Box::new(Error::unsupported(
+                    "point lookup is required for primary-key equality / IN on this table",
+                ))));
+            }
+            // Point lookup consumes the PK predicates; residual filters are not allowed
+            // by point_lookup_keys, so LIMIT can apply after the lookup via DataFusion.
+            let _ = limit;
+            return Ok(Arc::new(PointLookupExec::try_new(
+                schema,
+                Arc::clone(&self.handle),
+                Arc::clone(&self.snapshot),
+                keys,
+                projection_indices,
+            )?));
+        }
         let columns = self.scan_columns();
         let predicates: Vec<_> = filters
             .iter()
@@ -482,7 +691,11 @@ impl TableProvider for SnapshotTable {
             .reader(self.snapshot.clone())
             .and_then(|reader| reader.plan(&request))
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        if let Some(scan) = &self.parquet_scan {
+        // S1-AB：parquet_scan 仅服务列存表；行存全表扫描走 TableReader，避免把
+        // RowSegment 计划误交给 build_parquet_exec。
+        if self.table.orientation == Orientation::Column
+            && let Some(scan) = &self.parquet_scan
+        {
             // 列存：DataFusion 直接读 Parquet，元数据走缓存读取工厂（§7、§9.4）。
             let predicate = self.physical_predicate(state, filters)?;
             let input = (scan.build)(

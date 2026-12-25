@@ -5,8 +5,10 @@ members = [
     "crates/ferrolap-types",
     "crates/ferrolap-catalog",
     "crates/ferrolap-meta-local",
+    "crates/ferrolap-meta-raft",
     "crates/ferrolap-storage-api",
     "crates/ferrolap-storage-columnar",
+    "crates/ferrolap-storage-row",
     "crates/ferrolap-sql",
     "crates/ferrolap-stats",
     "crates/ferrolap-optimizer",
@@ -23,9 +25,7 @@ members = [
 # Phase 0 does not create these crates (comments only; no empty packages):
 #   ferrolap-exec              phase 1 Processor scheduler
 #   ferrolap-protocol-pg       phase 3 PostgreSQL wire; [postgres] enabled=true refuses startup
-#   ferrolap-storage-row       phase 1 row store; MemEngine in ferrolap-storage-api is the test double
 #   ferrolap-storage-opendal   later OpenDAL bridge (not an MVP dependency)
-#   ferrolap-meta-raft         phase 1 openraft MetaStore
 
 # Reserved §4.2 crates stay listed here and are intentionally unreferenced so
 # they do not enter Cargo.lock. The cargo unused-workspace-dependency lint is
@@ -46,8 +46,10 @@ ferrolap-common = { path = "crates/ferrolap-common" }
 ferrolap-types = { path = "crates/ferrolap-types" }
 ferrolap-catalog = { path = "crates/ferrolap-catalog" }
 ferrolap-meta-local = { path = "crates/ferrolap-meta-local" }
+ferrolap-meta-raft = { path = "crates/ferrolap-meta-raft" }
 ferrolap-storage-api = { path = "crates/ferrolap-storage-api" }
 ferrolap-storage-columnar = { path = "crates/ferrolap-storage-columnar" }
+ferrolap-storage-row = { path = "crates/ferrolap-storage-row" }
 ferrolap-sql = { path = "crates/ferrolap-sql" }
 ferrolap-stats = { path = "crates/ferrolap-stats" }
 ferrolap-optimizer = { path = "crates/ferrolap-optimizer" }
@@ -78,7 +80,7 @@ object_store = { version = "=0.13.2", default-features = false }
 # bcff920 在问候与认证 OK 及库写出的 OK/EOF 包中默认带 SERVER_STATUS_AUTOCOMMIT。
 # 详见 fork 的 FERROLAP_FORK.md。
 opensrv-mysql = { git = "https://github.com/ferrolap/opensrv.git", rev = "bcff92008b098d06714ae6331ced64fc9ce16fa5", default-features = false }
-tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util", "net"] }
 axum = { version = "=0.8.9" }
 redb = { version = "=4.6.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -96,7 +98,11 @@ object_store_opendal = { version = "=0.58.0" }
 opendal = { version = "=0.58.0" }
 roaring = { version = "=0.12.0" }
 pgwire = { version = "=0.42.2" }
-openraft = { version = "=0.10.0" }
+openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
+openraft-rt-tokio = { version = "=0.10.2" }
+tonic = { version = "=0.14.11", default-features = false, features = ["transport", "router", "codegen"] }
+tonic-prost = { version = "=0.14.11" }
+prost = { version = "=0.14.6" }
 aes-gcm = { version = "=0.11.1" }
 rdkafka = { version = "=0.39.0" }
 iceberg = { version = "=0.11.0" }
@@ -112,10 +118,13 @@ tokio-util = { version = "=0.7.20", features = ["rt"] }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 serde_json = { version = "=1.0.154" }
 
+# M9-1B: Iceberg v2 Avro Manifest List / Manifest reader (Wei-approved).
+apache-avro = { version = "=0.23.0" }
+
 # M4-04 S3 后端（存储设计 r3.24 §4.2）：自研最小 S3 客户端，不启用 object_store 的
 # aws 特性。hyper / hyper-util / http-body-util / sha2 已在锁文件中（经 axum 等），
 # 版本与锁文件一致；新增直接依赖包只有 hmac 与 roxmltree（锁文件另随之新增 subtle、try-lock、want）。只做 http，不带 TLS。
-hyper = { version = "=1.12.0" }
+hyper = { version = "=1.13.1" }
 hyper-util = { version = "=0.1.21" }
 http-body-util = { version = "=0.1.5" }
 sha2 = { version = "=0.10.9" }

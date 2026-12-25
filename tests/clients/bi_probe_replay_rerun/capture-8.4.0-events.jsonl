@@ -1,0 +1,435 @@
+{"connection": 1, "event": "open", "peer": "127.0.0.1:50634"}
+{"connection": 1, "event": "greeting", "sequence": 0, "protocol": 10, "server_version": "8.0.33-ferrolap", "connection_id": 1, "capability": 28025352, "collation": 45, "status": 2, "plugin": "mysql_native_password"}
+{"connection": 1, "event": "login", "sequence": 1, "user": "root", "database": null, "capability": 19571200, "plugin": "mysql_native_password"}
+{"connection": 1, "event": "ok", "sequence": 2, "command_id": 0, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 1, "code": 3, "name": "COM_QUERY", "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"}
+{"connection": 1, "event": "column", "command_id": 1, "name": "auto_increment_increment", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "character_set_client", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "character_set_connection", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "character_set_results", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "character_set_server", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "collation_server", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "collation_connection", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "init_connect", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "interactive_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "license", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "lower_case_table_names", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "max_allowed_packet", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "net_write_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "performance_schema", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "sql_mode", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "system_time_zone", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "time_zone", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "transaction_isolation", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 1, "name": "wait_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 1, "values": ["1", "utf8mb4", "utf8mb4", "utf8mb4", "utf8mb4", "utf8mb4_general_ci", "utf8mb4_general_ci", "", "28800", "Apache-2.0", "0", "67108864", "60", "1", "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION", "UTC", "SYSTEM", "REPEATABLE-READ", "28800"]}
+{"connection": 1, "event": "ok", "sequence": 22, "command_id": 1, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 2, "code": 3, "name": "COM_QUERY", "sql": "SET character_set_results = NULL"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 2, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 3, "code": 3, "name": "COM_QUERY", "sql": "SET autocommit=1"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 3, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 4, "code": 3, "name": "COM_QUERY", "sql": "SELECT @@session.transaction_read_only"}
+{"connection": 1, "event": "column", "command_id": 4, "name": "@@session.transaction_read_only", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 4, "values": ["0"]}
+{"connection": 1, "event": "ok", "sequence": 4, "command_id": 4, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 5, "code": 3, "name": "COM_QUERY", "sql": "CREATE DATABASE IF NOT EXISTS m7_bi_replay"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 5, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 6, "code": 3, "name": "COM_QUERY", "sql": "SELECT @@session.transaction_read_only"}
+{"connection": 1, "event": "column", "command_id": 6, "name": "@@session.transaction_read_only", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 6, "values": ["0"]}
+{"connection": 1, "event": "ok", "sequence": 4, "command_id": 6, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 7, "code": 3, "name": "COM_QUERY", "sql": "DROP TABLE IF EXISTS m7_bi_replay.orders"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 7, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 8, "code": 3, "name": "COM_QUERY", "sql": "SELECT @@session.transaction_read_only"}
+{"connection": 1, "event": "column", "command_id": 8, "name": "@@session.transaction_read_only", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 8, "values": ["0"]}
+{"connection": 1, "event": "ok", "sequence": 4, "command_id": 8, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 9, "code": 3, "name": "COM_QUERY", "sql": "CREATE TABLE m7_bi_replay.orders (id INT NOT NULL COMMENT 'pk', label VARCHAR(20), amount DECIMAL(10,2)) DUPLICATE KEY (id)"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 9, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 10, "code": 3, "name": "COM_QUERY", "sql": "SELECT @@session.transaction_read_only"}
+{"connection": 1, "event": "column", "command_id": 10, "name": "@@session.transaction_read_only", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 10, "values": ["0"]}
+{"connection": 1, "event": "ok", "sequence": 4, "command_id": 10, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 11, "code": 3, "name": "COM_QUERY", "sql": "INSERT INTO m7_bi_replay.orders VALUES (1, 'a', 1.50), (2, 'b', 2.25)"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 11, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 12, "code": 3, "name": "COM_QUERY", "sql": "USE m7_bi_replay"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 12, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 13, "code": 3, "name": "COM_QUERY", "sql": "SHOW VARIABLES LIKE 'autocommit'"}
+{"connection": 1, "event": "column", "command_id": 13, "name": "Variable_name", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 13, "name": "Value", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 13, "values": ["autocommit", "ON"]}
+{"connection": 1, "event": "ok", "sequence": 5, "command_id": 13, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 14, "code": 3, "name": "COM_QUERY", "sql": "SHOW VARIABLES LIKE '%'"}
+{"connection": 1, "event": "column", "command_id": 14, "name": "Variable_name", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 14, "name": "Value", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["auto_increment_increment", "1"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["autocommit", "ON"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["character_set_client", "utf8mb4"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["character_set_connection", "utf8mb4"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["character_set_database", "utf8mb4"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["character_set_filesystem", "binary"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["character_set_results", null]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["character_set_server", "utf8mb4"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["character_set_system", "utf8mb3"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["collation_connection", "utf8mb4_general_ci"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["collation_database", "utf8mb4_general_ci"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["collation_server", "utf8mb4_general_ci"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["init_connect", ""]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["interactive_timeout", "28800"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["license", "Apache-2.0"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["lower_case_table_names", "0"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["max_allowed_packet", "67108864"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["net_write_timeout", "60"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["performance_schema", "ON"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["sql_mode", "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["system_time_zone", "UTC"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["time_zone", "SYSTEM"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["transaction_isolation", "REPEATABLE-READ"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["transaction_read_only", "OFF"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["version_comment", "Ferrolap"]}
+{"connection": 1, "event": "row", "command_id": 14, "values": ["wait_timeout", "28800"]}
+{"connection": 1, "event": "ok", "sequence": 30, "command_id": 14, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 15, "code": 3, "name": "COM_QUERY", "sql": "SHOW FULL COLUMNS FROM m7_bi_replay.orders"}
+{"connection": 1, "event": "column", "command_id": 15, "name": "Field", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 15, "name": "Type", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 15, "name": "Collation", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 15, "name": "Null", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 15, "name": "Key", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 15, "name": "Default", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 15, "name": "Extra", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 15, "name": "Privileges", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 15, "name": "Comment", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 15, "values": ["id", "INT", null, "NO", "MUL", null, "", "", "pk"]}
+{"connection": 1, "event": "row", "command_id": 15, "values": ["label", "VARCHAR(20)", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 15, "values": ["amount", "DECIMAL(10,2)", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "ok", "sequence": 14, "command_id": 15, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 16, "code": 3, "name": "COM_QUERY", "sql": "SHOW FULL COLUMNS FROM information_schema.columns"}
+{"connection": 1, "event": "column", "command_id": 16, "name": "Field", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 16, "name": "Type", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 16, "name": "Collation", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 16, "name": "Null", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 16, "name": "Key", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 16, "name": "Default", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 16, "name": "Extra", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 16, "name": "Privileges", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 16, "name": "Comment", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["TABLE_CATALOG", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["TABLE_SCHEMA", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["TABLE_NAME", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["COLUMN_NAME", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["ORDINAL_POSITION", "BIGINT", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["COLUMN_DEFAULT", "VARCHAR(1024)", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["IS_NULLABLE", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["DATA_TYPE", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["CHARACTER_MAXIMUM_LENGTH", "BIGINT", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["CHARACTER_OCTET_LENGTH", "BIGINT", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["NUMERIC_PRECISION", "BIGINT", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["NUMERIC_SCALE", "BIGINT", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["DATETIME_PRECISION", "BIGINT", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["CHARACTER_SET_NAME", "VARCHAR(1024)", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["COLLATION_NAME", "VARCHAR(1024)", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["COLUMN_TYPE", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["COLUMN_KEY", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["EXTRA", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["PRIVILEGES", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["COLUMN_COMMENT", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["GENERATION_EXPRESSION", "VARCHAR(1024)", null, "NO", "", null, "", "", ""]}
+{"connection": 1, "event": "row", "command_id": 16, "values": ["SRS_ID", "BIGINT", null, "YES", "", null, "", "", ""]}
+{"connection": 1, "event": "ok", "sequence": 33, "command_id": 16, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 17, "code": 3, "name": "COM_QUERY", "sql": "SET unknown_setting = 7"}
+{"connection": 1, "event": "ok", "sequence": 1, "command_id": 17, "status": 2, "warnings": 1}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 18, "code": 3, "name": "COM_QUERY", "sql": "SHOW WARNINGS"}
+{"connection": 1, "event": "column", "command_id": 18, "name": "Level", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 18, "name": "Code", "charset": 63, "type": 3, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 18, "name": "Message", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 18, "values": ["Warning", "1193", "Unknown system variable 'unknown_setting'"]}
+{"connection": 1, "event": "ok", "sequence": 6, "command_id": 18, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 19, "code": 3, "name": "COM_QUERY", "sql": "SHOW WARNINGS"}
+{"connection": 1, "event": "column", "command_id": 19, "name": "Level", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 19, "name": "Code", "charset": 63, "type": 3, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 19, "name": "Message", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 19, "values": ["Warning", "1193", "Unknown system variable 'unknown_setting'"]}
+{"connection": 1, "event": "ok", "sequence": 6, "command_id": 19, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 20, "code": 3, "name": "COM_QUERY", "sql": "SELECT CONNECTION_ID()"}
+{"connection": 1, "event": "column", "command_id": 20, "name": "CONNECTION_ID()", "charset": 63, "type": 8, "flags": 33, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 20, "values": ["1"]}
+{"connection": 1, "event": "ok", "sequence": 4, "command_id": 20, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 21, "code": 3, "name": "COM_QUERY", "sql": "SELECT * FROM information_schema.schemata ORDER BY SCHEMA_NAME"}
+{"connection": 1, "event": "column", "command_id": 21, "name": "CATALOG_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 21, "name": "SCHEMA_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 21, "name": "DEFAULT_CHARACTER_SET_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 21, "name": "DEFAULT_COLLATION_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 21, "name": "SQL_PATH", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 21, "values": ["def", "information_schema", "utf8mb4", "utf8mb4_general_ci", null]}
+{"connection": 1, "event": "row", "command_id": 21, "values": ["def", "m7_bi_replay", "utf8mb4", "utf8mb4_general_ci", null]}
+{"connection": 1, "event": "ok", "sequence": 9, "command_id": 21, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 22, "code": 3, "name": "COM_QUERY", "sql": "SELECT * FROM information_schema.tables WHERE TABLE_SCHEMA = 'm7_bi_replay'"}
+{"connection": 1, "event": "column", "command_id": 22, "name": "TABLE_CATALOG", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "TABLE_SCHEMA", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "TABLE_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "TABLE_TYPE", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "ENGINE", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "VERSION", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "ROW_FORMAT", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "TABLE_ROWS", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "AVG_ROW_LENGTH", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "DATA_LENGTH", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "MAX_DATA_LENGTH", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "INDEX_LENGTH", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "DATA_FREE", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "AUTO_INCREMENT", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "CREATE_TIME", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "UPDATE_TIME", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "CHECK_TIME", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "TABLE_COLLATION", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "CHECKSUM", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "CREATE_OPTIONS", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 22, "name": "TABLE_COMMENT", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 22, "values": ["def", "m7_bi_replay", "orders", "BASE TABLE", null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, ""]}
+{"connection": 1, "event": "ok", "sequence": 24, "command_id": 22, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 23, "code": 3, "name": "COM_QUERY", "sql": "SELECT * FROM information_schema.columns WHERE TABLE_SCHEMA = 'm7_bi_replay' AND TABLE_NAME = 'orders' ORDER BY ORDINAL_POSITION"}
+{"connection": 1, "event": "column", "command_id": 23, "name": "TABLE_CATALOG", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "TABLE_SCHEMA", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "TABLE_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "COLUMN_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "ORDINAL_POSITION", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "COLUMN_DEFAULT", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "IS_NULLABLE", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "DATA_TYPE", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "CHARACTER_MAXIMUM_LENGTH", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "CHARACTER_OCTET_LENGTH", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "NUMERIC_PRECISION", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "NUMERIC_SCALE", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "DATETIME_PRECISION", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "CHARACTER_SET_NAME", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "COLLATION_NAME", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "COLUMN_TYPE", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "COLUMN_KEY", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "EXTRA", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "PRIVILEGES", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "COLUMN_COMMENT", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "GENERATION_EXPRESSION", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 1, "event": "column", "command_id": 23, "name": "SRS_ID", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 1, "event": "row", "command_id": 23, "values": ["def", "m7_bi_replay", "orders", "id", "1", null, "NO", "int", null, null, "10", "0", null, null, null, "INT", "MUL", "", "", "pk", "", null]}
+{"connection": 1, "event": "row", "command_id": 23, "values": ["def", "m7_bi_replay", "orders", "label", "2", null, "YES", "varchar", "20", "80", null, null, null, "utf8mb4", "utf8mb4_general_ci", "VARCHAR(20)", "", "", "", "", "", null]}
+{"connection": 1, "event": "row", "command_id": 23, "values": ["def", "m7_bi_replay", "orders", "amount", "3", null, "YES", "decimal", null, null, "10", "2", null, null, null, "DECIMAL(10,2)", "", "", "", "", "", null]}
+{"connection": 1, "event": "ok", "sequence": 27, "command_id": 23, "status": 2, "warnings": 0}
+{"connection": 1, "event": "command", "sequence": 0, "command_id": 24, "code": 1, "name": "COM_QUIT", "sql": null}
+{"connection": 1, "event": "closed"}
+{"connection": 2, "event": "open", "peer": "127.0.0.1:50648"}
+{"connection": 2, "event": "greeting", "sequence": 0, "protocol": 10, "server_version": "8.0.33-ferrolap", "connection_id": 2, "capability": 28025352, "collation": 45, "status": 2, "plugin": "mysql_native_password"}
+{"connection": 2, "event": "login", "sequence": 1, "user": "root", "database": null, "capability": 19571200, "plugin": "mysql_native_password"}
+{"connection": 2, "event": "ok", "sequence": 2, "command_id": 0, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 1, "code": 3, "name": "COM_QUERY", "sql": "/* mysql-connector-j-8.4.0 (Revision: 1c3f5c149e0bfe31c7fbeb24e2d260cd890972c4) */SELECT  @@session.auto_increment_increment AS auto_increment_increment, @@character_set_client AS character_set_client, @@character_set_connection AS character_set_connection, @@character_set_results AS character_set_results, @@character_set_server AS character_set_server, @@collation_server AS collation_server, @@collation_connection AS collation_connection, @@init_connect AS init_connect, @@interactive_timeout AS interactive_timeout, @@license AS license, @@lower_case_table_names AS lower_case_table_names, @@max_allowed_packet AS max_allowed_packet, @@net_write_timeout AS net_write_timeout, @@performance_schema AS performance_schema, @@sql_mode AS sql_mode, @@system_time_zone AS system_time_zone, @@time_zone AS time_zone, @@transaction_isolation AS transaction_isolation, @@wait_timeout AS wait_timeout"}
+{"connection": 2, "event": "column", "command_id": 1, "name": "auto_increment_increment", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "character_set_client", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "character_set_connection", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "character_set_results", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "character_set_server", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "collation_server", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "collation_connection", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "init_connect", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "interactive_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "license", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "lower_case_table_names", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "max_allowed_packet", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "net_write_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "performance_schema", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "sql_mode", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "system_time_zone", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "time_zone", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "transaction_isolation", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 1, "name": "wait_timeout", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 1, "values": ["1", "utf8mb4", "utf8mb4", "utf8mb4", "utf8mb4", "utf8mb4_general_ci", "utf8mb4_general_ci", "", "28800", "Apache-2.0", "0", "67108864", "60", "1", "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION", "UTC", "SYSTEM", "REPEATABLE-READ", "28800"]}
+{"connection": 2, "event": "ok", "sequence": 22, "command_id": 1, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 2, "code": 3, "name": "COM_QUERY", "sql": "SET character_set_results = NULL"}
+{"connection": 2, "event": "ok", "sequence": 1, "command_id": 2, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 3, "code": 3, "name": "COM_QUERY", "sql": "SET autocommit=1"}
+{"connection": 2, "event": "ok", "sequence": 1, "command_id": 3, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 4, "code": 3, "name": "COM_QUERY", "sql": "USE m7_bi_replay"}
+{"connection": 2, "event": "ok", "sequence": 1, "command_id": 4, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 5, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'BEFORE:getSchemas' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 5, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 5, "values": ["BEFORE:getSchemas"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 5, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 6, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'AFTER:getSchemas' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 6, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 6, "values": ["AFTER:getSchemas"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 6, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 7, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'BEFORE:getCatalogs' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 7, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 7, "values": ["BEFORE:getCatalogs"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 7, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 8, "code": 3, "name": "COM_QUERY", "sql": "SHOW DATABASES"}
+{"connection": 2, "event": "column", "command_id": 8, "name": "Database", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 8, "values": ["information_schema"]}
+{"connection": 2, "event": "row", "command_id": 8, "values": ["m7_bi_replay"]}
+{"connection": 2, "event": "ok", "sequence": 5, "command_id": 8, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 9, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'AFTER:getCatalogs' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 9, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 9, "values": ["AFTER:getCatalogs"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 9, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 10, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'BEFORE:getTables_user' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 10, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 10, "values": ["BEFORE:getTables_user"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 10, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 11, "code": 3, "name": "COM_QUERY", "sql": "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE='BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE='TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'm7_bi_replay' AND TABLE_NAME LIKE '%' HAVING TABLE_TYPE IN ('TABLE',null,null,null,null) ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME"}
+{"connection": 2, "event": "column", "command_id": 11, "name": "TABLE_CAT", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 11, "name": "TABLE_SCHEM", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 11, "name": "TABLE_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 11, "name": "TABLE_TYPE", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 11, "name": "REMARKS", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 11, "name": "TYPE_CAT", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 11, "name": "TYPE_SCHEM", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 11, "name": "TYPE_NAME", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 11, "name": "SELF_REFERENCING_COL_NAME", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 11, "name": "REF_GENERATION", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 11, "values": ["m7_bi_replay", null, "orders", "TABLE", "", null, null, null, null, null]}
+{"connection": 2, "event": "ok", "sequence": 13, "command_id": 11, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 12, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'AFTER:getTables_user' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 12, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 12, "values": ["AFTER:getTables_user"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 12, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 13, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'BEFORE:getTables_user_all_types' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 13, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 13, "values": ["BEFORE:getTables_user_all_types"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 13, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 14, "code": 3, "name": "COM_QUERY", "sql": "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE='BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE='TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'm7_bi_replay' AND TABLE_NAME LIKE '%' ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME"}
+{"connection": 2, "event": "column", "command_id": 14, "name": "TABLE_CAT", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 14, "name": "TABLE_SCHEM", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 14, "name": "TABLE_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 14, "name": "TABLE_TYPE", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 14, "name": "REMARKS", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 14, "name": "TYPE_CAT", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 14, "name": "TYPE_SCHEM", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 14, "name": "TYPE_NAME", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 14, "name": "SELF_REFERENCING_COL_NAME", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 14, "name": "REF_GENERATION", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 14, "values": ["m7_bi_replay", null, "orders", "TABLE", "", null, null, null, null, null]}
+{"connection": 2, "event": "ok", "sequence": 13, "command_id": 14, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 15, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'AFTER:getTables_user_all_types' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 15, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 15, "values": ["AFTER:getTables_user_all_types"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 15, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 16, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'BEFORE:getTables_information_schema' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 16, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 16, "values": ["BEFORE:getTables_information_schema"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 16, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 17, "code": 3, "name": "COM_QUERY", "sql": "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE='BASE TABLE' THEN CASE WHEN TABLE_SCHEMA = 'mysql' OR TABLE_SCHEMA = 'performance_schema' THEN 'SYSTEM TABLE' ELSE 'TABLE' END WHEN TABLE_TYPE='TEMPORARY' THEN 'LOCAL_TEMPORARY' ELSE TABLE_TYPE END AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME LIKE '%' HAVING TABLE_TYPE IN ('VIEW','SYSTEM TABLE','TABLE',null,null) ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME"}
+{"connection": 2, "event": "column", "command_id": 17, "name": "TABLE_CAT", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 17, "name": "TABLE_SCHEM", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 17, "name": "TABLE_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 17, "name": "TABLE_TYPE", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 17, "name": "REMARKS", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 17, "name": "TYPE_CAT", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 17, "name": "TYPE_SCHEM", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 17, "name": "TYPE_NAME", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 17, "name": "SELF_REFERENCING_COL_NAME", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 17, "name": "REF_GENERATION", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 17, "values": ["information_schema", null, "columns", "VIEW", "", null, null, null, null, null]}
+{"connection": 2, "event": "row", "command_id": 17, "values": ["information_schema", null, "key_column_usage", "VIEW", "", null, null, null, null, null]}
+{"connection": 2, "event": "row", "command_id": 17, "values": ["information_schema", null, "referential_constraints", "VIEW", "", null, null, null, null, null]}
+{"connection": 2, "event": "row", "command_id": 17, "values": ["information_schema", null, "schemata", "VIEW", "", null, null, null, null, null]}
+{"connection": 2, "event": "row", "command_id": 17, "values": ["information_schema", null, "statistics", "VIEW", "", null, null, null, null, null]}
+{"connection": 2, "event": "row", "command_id": 17, "values": ["information_schema", null, "table_constraints", "VIEW", "", null, null, null, null, null]}
+{"connection": 2, "event": "row", "command_id": 17, "values": ["information_schema", null, "tables", "VIEW", "", null, null, null, null, null]}
+{"connection": 2, "event": "ok", "sequence": 19, "command_id": 17, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 18, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'AFTER:getTables_information_schema' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 18, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 18, "values": ["AFTER:getTables_information_schema"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 18, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 19, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'BEFORE:getColumns_user' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 19, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 19, "values": ["BEFORE:getColumns_user"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 19, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 20, "code": 3, "name": "COM_QUERY", "sql": "SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME,CASE  WHEN UPPER(DATA_TYPE)='DECIMAL' THEN 3 WHEN UPPER(DATA_TYPE)='DECIMAL UNSIGNED' THEN 3 WHEN UPPER(DATA_TYPE)='TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN -7 ELSE -6 END  WHEN UPPER(DATA_TYPE)='TINYINT UNSIGNED' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN -7 ELSE -6 END  WHEN UPPER(DATA_TYPE)='BOOLEAN' THEN 16 WHEN UPPER(DATA_TYPE)='SMALLINT' THEN 5 WHEN UPPER(DATA_TYPE)='SMALLINT UNSIGNED' THEN 5 WHEN UPPER(DATA_TYPE)='INT' THEN 4 WHEN UPPER(DATA_TYPE)='INT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE)='FLOAT' THEN 7 WHEN UPPER(DATA_TYPE)='FLOAT UNSIGNED' THEN 7 WHEN UPPER(DATA_TYPE)='DOUBLE' THEN 8 WHEN UPPER(DATA_TYPE)='DOUBLE UNSIGNED' THEN 8 WHEN UPPER(DATA_TYPE)='NULL' THEN 0 WHEN UPPER(DATA_TYPE)='TIMESTAMP' THEN 93 WHEN UPPER(DATA_TYPE)='BIGINT' THEN -5 WHEN UPPER(DATA_TYPE)='BIGINT UNSIGNED' THEN -5 WHEN UPPER(DATA_TYPE)='MEDIUMINT' THEN 4 WHEN UPPER(DATA_TYPE)='MEDIUMINT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE)='DATE' THEN 91 WHEN UPPER(DATA_TYPE)='TIME' THEN 92 WHEN UPPER(DATA_TYPE)='DATETIME' THEN 93 WHEN UPPER(DATA_TYPE)='YEAR' THEN 91 WHEN UPPER(DATA_TYPE)='VARCHAR' THEN 12 WHEN UPPER(DATA_TYPE)='VARBINARY' THEN -3 WHEN UPPER(DATA_TYPE)='BIT' THEN -7 WHEN UPPER(DATA_TYPE)='JSON' THEN -1 WHEN UPPER(DATA_TYPE)='ENUM' THEN 1 WHEN UPPER(DATA_TYPE)='SET' THEN 1 WHEN UPPER(DATA_TYPE)='TINYBLOB' THEN -3 WHEN UPPER(DATA_TYPE)='TINYTEXT' THEN 12 WHEN UPPER(DATA_TYPE)='MEDIUMBLOB' THEN -4 WHEN UPPER(DATA_TYPE)='MEDIUMTEXT' THEN -1 WHEN UPPER(DATA_TYPE)='LONGBLOB' THEN -4 WHEN UPPER(DATA_TYPE)='LONGTEXT' THEN -1 WHEN UPPER(DATA_TYPE)='BLOB' THEN -4 WHEN UPPER(DATA_TYPE)='TEXT' THEN -1 WHEN UPPER(DATA_TYPE)='CHAR' THEN 1 WHEN UPPER(DATA_TYPE)='BINARY' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMETRY' THEN -2 WHEN UPPER(DATA_TYPE)='VECTOR' THEN -4 WHEN UPPER(DATA_TYPE)='UNKNOWN' THEN 1111 WHEN UPPER(DATA_TYPE)='POINT' THEN -2 WHEN UPPER(DATA_TYPE)='LINESTRING' THEN -2 WHEN UPPER(DATA_TYPE)='POLYGON' THEN -2 WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN -2 WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN -2 WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN -2 ELSE 1111 END  AS DATA_TYPE, UPPER(CASE WHEN UPPER(DATA_TYPE)='TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 'BIT' WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 THEN 'TINYINT UNSIGNED' ELSE DATA_TYPE END  WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 AND LOCATE('SET', UPPER(DATA_TYPE)) <> 1 AND LOCATE('ENUM', UPPER(DATA_TYPE)) <> 1 THEN CONCAT(DATA_TYPE, ' UNSIGNED') WHEN UPPER(DATA_TYPE)='POINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='LINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='POLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN 'GEOMETRY' ELSE UPPER(DATA_TYPE) END) AS TYPE_NAME,UPPER(CASE WHEN UPPER(DATA_TYPE)='DATE' THEN 10 WHEN UPPER(DATA_TYPE)='TIME'  THEN 8+(CASE WHEN DATETIME_PRECISION>0 THEN DATETIME_PRECISION+1 ELSE DATETIME_PRECISION END) WHEN UPPER(DATA_TYPE)='DATETIME' OR  UPPER(DATA_TYPE)='TIMESTAMP'  THEN 19+(CASE WHEN DATETIME_PRECISION>0 THEN DATETIME_PRECISION+1 ELSE DATETIME_PRECISION END) WHEN UPPER(DATA_TYPE)='YEAR' THEN 4 WHEN UPPER(DATA_TYPE)='TINYINT' AND LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 1 WHEN UPPER(DATA_TYPE)='MEDIUMINT' AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 THEN 8 WHEN UPPER(DATA_TYPE)='JSON' THEN 1073741824 WHEN UPPER(DATA_TYPE)='GEOMETRY' THEN 65535 WHEN UPPER(DATA_TYPE)='POINT' THEN 65535 WHEN UPPER(DATA_TYPE)='LINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE)='POLYGON' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN 65535 WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN 65535 WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN 65535 WHEN CHARACTER_MAXIMUM_LENGTH IS NULL THEN NUMERIC_PRECISION WHEN CHARACTER_MAXIMUM_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_MAXIMUM_LENGTH END) AS COLUMN_SIZE,65535 AS BUFFER_LENGTH,UPPER(CASE WHEN UPPER(DATA_TYPE)='DECIMAL' THEN NUMERIC_SCALE WHEN UPPER(DATA_TYPE)='FLOAT' OR UPPER(DATA_TYPE)='DOUBLE' THEN CASE WHEN NUMERIC_SCALE IS NULL THEN 0 ELSE NUMERIC_SCALE END ELSE NULL END) AS DECIMAL_DIGITS,10 AS NUM_PREC_RADIX,CASE WHEN IS_NULLABLE='NO' THEN 0 ELSE CASE WHEN IS_NULLABLE='YES' THEN 1 ELSE 2 END END AS NULLABLE,COLUMN_COMMENT AS REMARKS,COLUMN_DEFAULT AS COLUMN_DEF,0 AS SQL_DATA_TYPE,0 AS SQL_DATETIME_SUB,CASE WHEN CHARACTER_OCTET_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_OCTET_LENGTH END AS CHAR_OCTET_LENGTH,ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE,IF (EXTRA LIKE '%auto_increment%','YES','NO') AS IS_AUTOINCREMENT, IF (EXTRA LIKE '%GENERATED%','YES','NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'm7_bi_replay' AND TABLE_NAME = 'orders' AND COLUMN_NAME LIKE '%' ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"}
+{"connection": 2, "event": "column", "command_id": 20, "name": "TABLE_SCHEMA", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "NULL", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "TABLE_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "COLUMN_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "DATA_TYPE", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "TYPE_NAME", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "COLUMN_SIZE", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "BUFFER_LENGTH", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "DECIMAL_DIGITS", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "NUM_PREC_RADIX", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "NULLABLE", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "REMARKS", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "COLUMN_DEF", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "SQL_DATA_TYPE", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "SQL_DATETIME_SUB", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "CHAR_OCTET_LENGTH", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "ORDINAL_POSITION", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "IS_NULLABLE", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "SCOPE_CATALOG", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "SCOPE_SCHEMA", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "SCOPE_TABLE", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "SOURCE_DATA_TYPE", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "IS_AUTOINCREMENT", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 20, "name": "IS_GENERATEDCOLUMN", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 20, "values": ["m7_bi_replay", null, "orders", "id", "4", "INT", "10", "65535", null, "10", "0", "pk", null, "0", "0", null, "1", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 20, "values": ["m7_bi_replay", null, "orders", "label", "12", "VARCHAR", "20", "65535", null, "10", "1", "", null, "0", "0", "80", "2", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 20, "values": ["m7_bi_replay", null, "orders", "amount", "3", "DECIMAL", "10", "65535", "2", "10", "1", "", null, "0", "0", null, "3", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "ok", "sequence": 29, "command_id": 20, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 21, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'AFTER:getColumns_user' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 21, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 21, "values": ["AFTER:getColumns_user"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 21, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 22, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'BEFORE:getColumns_information_schema' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 22, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 22, "values": ["BEFORE:getColumns_information_schema"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 22, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 23, "code": 3, "name": "COM_QUERY", "sql": "SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME,CASE  WHEN UPPER(DATA_TYPE)='DECIMAL' THEN 3 WHEN UPPER(DATA_TYPE)='DECIMAL UNSIGNED' THEN 3 WHEN UPPER(DATA_TYPE)='TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN -7 ELSE -6 END  WHEN UPPER(DATA_TYPE)='TINYINT UNSIGNED' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN -7 ELSE -6 END  WHEN UPPER(DATA_TYPE)='BOOLEAN' THEN 16 WHEN UPPER(DATA_TYPE)='SMALLINT' THEN 5 WHEN UPPER(DATA_TYPE)='SMALLINT UNSIGNED' THEN 5 WHEN UPPER(DATA_TYPE)='INT' THEN 4 WHEN UPPER(DATA_TYPE)='INT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE)='FLOAT' THEN 7 WHEN UPPER(DATA_TYPE)='FLOAT UNSIGNED' THEN 7 WHEN UPPER(DATA_TYPE)='DOUBLE' THEN 8 WHEN UPPER(DATA_TYPE)='DOUBLE UNSIGNED' THEN 8 WHEN UPPER(DATA_TYPE)='NULL' THEN 0 WHEN UPPER(DATA_TYPE)='TIMESTAMP' THEN 93 WHEN UPPER(DATA_TYPE)='BIGINT' THEN -5 WHEN UPPER(DATA_TYPE)='BIGINT UNSIGNED' THEN -5 WHEN UPPER(DATA_TYPE)='MEDIUMINT' THEN 4 WHEN UPPER(DATA_TYPE)='MEDIUMINT UNSIGNED' THEN 4 WHEN UPPER(DATA_TYPE)='DATE' THEN 91 WHEN UPPER(DATA_TYPE)='TIME' THEN 92 WHEN UPPER(DATA_TYPE)='DATETIME' THEN 93 WHEN UPPER(DATA_TYPE)='YEAR' THEN 91 WHEN UPPER(DATA_TYPE)='VARCHAR' THEN 12 WHEN UPPER(DATA_TYPE)='VARBINARY' THEN -3 WHEN UPPER(DATA_TYPE)='BIT' THEN -7 WHEN UPPER(DATA_TYPE)='JSON' THEN -1 WHEN UPPER(DATA_TYPE)='ENUM' THEN 1 WHEN UPPER(DATA_TYPE)='SET' THEN 1 WHEN UPPER(DATA_TYPE)='TINYBLOB' THEN -3 WHEN UPPER(DATA_TYPE)='TINYTEXT' THEN 12 WHEN UPPER(DATA_TYPE)='MEDIUMBLOB' THEN -4 WHEN UPPER(DATA_TYPE)='MEDIUMTEXT' THEN -1 WHEN UPPER(DATA_TYPE)='LONGBLOB' THEN -4 WHEN UPPER(DATA_TYPE)='LONGTEXT' THEN -1 WHEN UPPER(DATA_TYPE)='BLOB' THEN -4 WHEN UPPER(DATA_TYPE)='TEXT' THEN -1 WHEN UPPER(DATA_TYPE)='CHAR' THEN 1 WHEN UPPER(DATA_TYPE)='BINARY' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMETRY' THEN -2 WHEN UPPER(DATA_TYPE)='VECTOR' THEN -4 WHEN UPPER(DATA_TYPE)='UNKNOWN' THEN 1111 WHEN UPPER(DATA_TYPE)='POINT' THEN -2 WHEN UPPER(DATA_TYPE)='LINESTRING' THEN -2 WHEN UPPER(DATA_TYPE)='POLYGON' THEN -2 WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN -2 WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN -2 WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN -2 WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN -2 ELSE 1111 END  AS DATA_TYPE, UPPER(CASE WHEN UPPER(DATA_TYPE)='TINYINT' THEN CASE WHEN LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 'BIT' WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 THEN 'TINYINT UNSIGNED' ELSE DATA_TYPE END  WHEN LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 AND LOCATE('UNSIGNED', UPPER(DATA_TYPE)) = 0 AND LOCATE('SET', UPPER(DATA_TYPE)) <> 1 AND LOCATE('ENUM', UPPER(DATA_TYPE)) <> 1 THEN CONCAT(DATA_TYPE, ' UNSIGNED') WHEN UPPER(DATA_TYPE)='POINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='LINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='POLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN 'GEOMETRY' WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN 'GEOMETRY' ELSE UPPER(DATA_TYPE) END) AS TYPE_NAME,UPPER(CASE WHEN UPPER(DATA_TYPE)='DATE' THEN 10 WHEN UPPER(DATA_TYPE)='TIME'  THEN 8+(CASE WHEN DATETIME_PRECISION>0 THEN DATETIME_PRECISION+1 ELSE DATETIME_PRECISION END) WHEN UPPER(DATA_TYPE)='DATETIME' OR  UPPER(DATA_TYPE)='TIMESTAMP'  THEN 19+(CASE WHEN DATETIME_PRECISION>0 THEN DATETIME_PRECISION+1 ELSE DATETIME_PRECISION END) WHEN UPPER(DATA_TYPE)='YEAR' THEN 4 WHEN UPPER(DATA_TYPE)='TINYINT' AND LOCATE('ZEROFILL', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) = 0 AND LOCATE('(1)', COLUMN_TYPE) != 0 THEN 1 WHEN UPPER(DATA_TYPE)='MEDIUMINT' AND LOCATE('UNSIGNED', UPPER(COLUMN_TYPE)) != 0 THEN 8 WHEN UPPER(DATA_TYPE)='JSON' THEN 1073741824 WHEN UPPER(DATA_TYPE)='GEOMETRY' THEN 65535 WHEN UPPER(DATA_TYPE)='POINT' THEN 65535 WHEN UPPER(DATA_TYPE)='LINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE)='POLYGON' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTIPOINT' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTILINESTRING' THEN 65535 WHEN UPPER(DATA_TYPE)='MULTIPOLYGON' THEN 65535 WHEN UPPER(DATA_TYPE)='GEOMETRYCOLLECTION' THEN 65535 WHEN UPPER(DATA_TYPE)='GEOMCOLLECTION' THEN 65535 WHEN CHARACTER_MAXIMUM_LENGTH IS NULL THEN NUMERIC_PRECISION WHEN CHARACTER_MAXIMUM_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_MAXIMUM_LENGTH END) AS COLUMN_SIZE,65535 AS BUFFER_LENGTH,UPPER(CASE WHEN UPPER(DATA_TYPE)='DECIMAL' THEN NUMERIC_SCALE WHEN UPPER(DATA_TYPE)='FLOAT' OR UPPER(DATA_TYPE)='DOUBLE' THEN CASE WHEN NUMERIC_SCALE IS NULL THEN 0 ELSE NUMERIC_SCALE END ELSE NULL END) AS DECIMAL_DIGITS,10 AS NUM_PREC_RADIX,CASE WHEN IS_NULLABLE='NO' THEN 0 ELSE CASE WHEN IS_NULLABLE='YES' THEN 1 ELSE 2 END END AS NULLABLE,COLUMN_COMMENT AS REMARKS,COLUMN_DEFAULT AS COLUMN_DEF,0 AS SQL_DATA_TYPE,0 AS SQL_DATETIME_SUB,CASE WHEN CHARACTER_OCTET_LENGTH > 2147483647 THEN 2147483647 ELSE CHARACTER_OCTET_LENGTH END AS CHAR_OCTET_LENGTH,ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE,IF (EXTRA LIKE '%auto_increment%','YES','NO') AS IS_AUTOINCREMENT, IF (EXTRA LIKE '%GENERATED%','YES','NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'columns' AND COLUMN_NAME LIKE '%' ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"}
+{"connection": 2, "event": "column", "command_id": 23, "name": "TABLE_SCHEMA", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "NULL", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "TABLE_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "COLUMN_NAME", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "DATA_TYPE", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "TYPE_NAME", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "COLUMN_SIZE", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "BUFFER_LENGTH", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "DECIMAL_DIGITS", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "NUM_PREC_RADIX", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "NULLABLE", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "REMARKS", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "COLUMN_DEF", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "SQL_DATA_TYPE", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "SQL_DATETIME_SUB", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "CHAR_OCTET_LENGTH", "charset": 63, "type": 8, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "ORDINAL_POSITION", "charset": 63, "type": 8, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "IS_NULLABLE", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "SCOPE_CATALOG", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "SCOPE_SCHEMA", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "SCOPE_TABLE", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "SOURCE_DATA_TYPE", "charset": 63, "type": 6, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "IS_AUTOINCREMENT", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "column", "command_id": 23, "name": "IS_GENERATEDCOLUMN", "charset": 45, "type": 253, "flags": 1, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "TABLE_CATALOG", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "1", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "TABLE_SCHEMA", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "2", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "TABLE_NAME", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "3", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "COLUMN_NAME", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "4", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "ORDINAL_POSITION", "-5", "BIGINT", "19", "65535", null, "10", "0", "", null, "0", "0", null, "5", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "COLUMN_DEFAULT", "12", "VARCHAR", "1024", "65535", null, "10", "1", "", null, "0", "0", "4096", "6", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "IS_NULLABLE", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "7", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "DATA_TYPE", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "8", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "CHARACTER_MAXIMUM_LENGTH", "-5", "BIGINT", "19", "65535", null, "10", "1", "", null, "0", "0", null, "9", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "CHARACTER_OCTET_LENGTH", "-5", "BIGINT", "19", "65535", null, "10", "1", "", null, "0", "0", null, "10", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "NUMERIC_PRECISION", "-5", "BIGINT", "19", "65535", null, "10", "1", "", null, "0", "0", null, "11", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "NUMERIC_SCALE", "-5", "BIGINT", "19", "65535", null, "10", "1", "", null, "0", "0", null, "12", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "DATETIME_PRECISION", "-5", "BIGINT", "19", "65535", null, "10", "1", "", null, "0", "0", null, "13", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "CHARACTER_SET_NAME", "12", "VARCHAR", "1024", "65535", null, "10", "1", "", null, "0", "0", "4096", "14", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "COLLATION_NAME", "12", "VARCHAR", "1024", "65535", null, "10", "1", "", null, "0", "0", "4096", "15", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "COLUMN_TYPE", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "16", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "COLUMN_KEY", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "17", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "EXTRA", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "18", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "PRIVILEGES", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "19", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "COLUMN_COMMENT", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "20", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "GENERATION_EXPRESSION", "12", "VARCHAR", "1024", "65535", null, "10", "0", "", null, "0", "0", "4096", "21", "NO", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "row", "command_id": 23, "values": ["information_schema", null, "columns", "SRS_ID", "-5", "BIGINT", "19", "65535", null, "10", "1", "", null, "0", "0", null, "22", "YES", null, null, null, null, "NO", "NO"]}
+{"connection": 2, "event": "ok", "sequence": 48, "command_id": 23, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 24, "code": 3, "name": "COM_QUERY", "sql": "SELECT 'AFTER:getColumns_information_schema' AS m7_bi_rerun_md_marker"}
+{"connection": 2, "event": "column", "command_id": 24, "name": "m7_bi_rerun_md_marker", "charset": 45, "type": 253, "flags": 0, "decimals": 0}
+{"connection": 2, "event": "row", "command_id": 24, "values": ["AFTER:getColumns_information_schema"]}
+{"connection": 2, "event": "ok", "sequence": 4, "command_id": 24, "status": 2, "warnings": 0}
+{"connection": 2, "event": "command", "sequence": 0, "command_id": 25, "code": 1, "name": "COM_QUIT", "sql": null}
+{"connection": 2, "event": "closed"}

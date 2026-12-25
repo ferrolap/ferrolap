@@ -1,0 +1,45 @@
+driver=github.com/go-sql-driver/mysql@v1.9.2
+dsn=root@tcp(127.0.0.1:49799)/?timeout=10s&readTimeout=30s&writeTimeout=30s
+interpolateParams=false (默认，服务端预处理)
+NOTE=本地补测 TINYINT/SMALLINT/INT/FLOAT/CHAR/STRING；不是客户端验收
+ping_ok
+setup_ok CREATE DATABASE IF NOT EXISTS m7_prep_type_gaps
+setup_ok USE m7_prep_type_gaps
+setup_ok DROP TABLE IF EXISTS typed_gaps
+setup_ok CREATE TABLE typed_gaps (id INT, t TINYINT, s SMALLINT, i INT, f FLOAT, c CHAR(8), str STRING) DUPLICATE KEY (id)
+setup_ok INSERT INTO typed_gaps VALUES (1, 7, 300, 100000, 1.5, 'abcdefgh', 'string-val')
+param_TINYINT_int8 ok ids=[1]
+param_TINYINT_int64 ok ids=[1]
+param_SMALLINT_int16 ok ids=[1]
+param_SMALLINT_int64 ok ids=[1]
+param_INT_int32 ok ids=[1]
+param_INT_int64 ok ids=[1]
+param_FLOAT_float32 ok ids=[1]
+param_FLOAT_float64 ok ids=[1]
+param_CHAR ok ids=[1]
+param_STRING ok ids=[1]
+result_TINYINT ok ret=7 seen=db=[TINYINT] go=[int64]
+result_SMALLINT ok ret=300 seen=db=[SMALLINT] go=[int64]
+result_INT ok ret=100000 seen=db=[INT] go=[int64]
+result_FLOAT ok ret=1.5 seen=db=[FLOAT] go=[float32]
+result_CHAR ok ret=bytes:6162636465666768/str:abcdefgh seen=db=[VARCHAR] go=[[]uint8]
+result_STRING ok ret=bytes:737472696E672D76616C/str:string-val seen=db=[VARCHAR] go=[[]uint8]
+result_multi_gaps ok ret=7 | 300 | 100000 | 1.5 | bytes:6162636465666768/str:abcdefgh | bytes:737472696E672D76616C/str:string-val seen=db=[TINYINT,SMALLINT,INT,FLOAT,VARCHAR,VARCHAR] go=[int64,int64,int64,float32,[]uint8,[]uint8]
+wrote /workspace/ferrolap-m7-prepared-type-gaps/tests/clients/prepared_type_probe_gaps/probe-go-results.json cases=17
+CASE_OK param_TINYINT_int8 | ret=ids=[1] seen=
+CASE_OK param_TINYINT_int64 | ret=ids=[1] seen=
+CASE_OK param_SMALLINT_int16 | ret=ids=[1] seen=
+CASE_OK param_SMALLINT_int64 | ret=ids=[1] seen=
+CASE_OK param_INT_int32 | ret=ids=[1] seen=
+CASE_OK param_INT_int64 | ret=ids=[1] seen=
+CASE_OK param_FLOAT_float32 | ret=ids=[1] seen=
+CASE_OK param_FLOAT_float64 | ret=ids=[1] seen=
+CASE_OK param_CHAR | ret=ids=[1] seen=
+CASE_OK param_STRING | ret=ids=[1] seen=
+CASE_OK result_TINYINT | ret=7 seen=db=[TINYINT] go=[int64]
+CASE_OK result_SMALLINT | ret=300 seen=db=[SMALLINT] go=[int64]
+CASE_OK result_INT | ret=100000 seen=db=[INT] go=[int64]
+CASE_OK result_FLOAT | ret=1.5 seen=db=[FLOAT] go=[float32]
+CASE_OK result_CHAR | ret=bytes:6162636465666768/str:abcdefgh seen=db=[VARCHAR] go=[[]uint8]
+CASE_OK result_STRING | ret=bytes:737472696E672D76616C/str:string-val seen=db=[VARCHAR] go=[[]uint8]
+CASE_OK result_multi_gaps | ret=7 | 300 | 100000 | 1.5 | bytes:6162636465666768/str:abcdefgh | bytes:737472696E672D76616C/str:string-val seen=db=[TINYINT,SMALLINT,INT,FLOAT,VARCHAR,VARCHAR] go=[int64,int64,int64,float32,[]uint8,[]uint8]

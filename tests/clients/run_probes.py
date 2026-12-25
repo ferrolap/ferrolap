@@ -2,9 +2,12 @@
 
 import json
 import re
+import socket
 import subprocess
 import sys
+import time
 from collections import defaultdict
+from contextlib import closing
 from pathlib import Path
 
 from authswitch_9x import clients_9x, fingerprint, run_authswitch
@@ -21,6 +24,7 @@ CHARSETS = ("SELECT @@character_set_client, @@character_set_connection, "
 RESULTS = "SET character_set_results = NULL"
 AUTOCOMMIT = "SET autocommit=1"
 SERVER_STATUS_AUTOCOMMIT = 0x0002
+SERVER_MORE_RESULTS_EXISTS = 0x0008
 VAR_NAMES = """session.auto_increment_increment character_set_client character_set_connection
 character_set_results character_set_server collation_server collation_connection init_connect
 interactive_timeout license lower_case_table_names max_allowed_packet net_write_timeout
@@ -202,8 +206,166 @@ class Exchange:
         return errors[0]
 
     def expect(self, expected):
-        self.success()
-        check_response(self.values() == expected, f"期望 {expected}，实得 {self.values()}")
+        # 单语句回读须恰好一个终包，且不得带 SERVER_MORE_RESULTS_EXISTS。
+        assert_result_sets(self, [dict(rows=expected, more=False)])
+
+    def result_sets(self):
+        sets = []
+        current = []
+        for event in self.events:
+            if event["event"] == "command":
+                continue
+            current.append(event)
+            if event["event"] in ("ok", "eof", "err"):
+                sets.append(Exchange(current))
+                current = []
+        check(not current, f"结果集未以终包结束: {current}")
+        check(sets, f"没有结果集终包: {self.events}")
+        return sets
+
+
+def assert_result_sets(exchange, expected):
+    sets = exchange.result_sets()
+    check(len(sets) == len(expected),
+          f"结果集数量期望 {len(expected)}，实得 {len(sets)}: {exchange.events}")
+    for index, (actual, spec) in enumerate(zip(sets, expected), start=1):
+        if "error" in spec:
+            actual.error(*spec["error"])
+            continue
+        terminals = actual.select("ok") + actual.select("eof")
+        check_response(not actual.select("err"), f"第 {index} 个结果集收到错误: {actual.events}")
+        check(len(terminals) == 1, f"第 {index} 个结果集应恰有一个终包: {actual.events}")
+        status = terminals[0]["status"]
+        more = bool(status & SERVER_MORE_RESULTS_EXISTS)
+        check(more is spec["more"],
+              f"第 {index} 个结果集 SERVER_MORE_RESULTS_EXISTS 期望 {spec['more']}，"
+              f"实得 {more}（status={status:#06x}）")
+        rows = spec.get("rows", [])
+        check_response(actual.values() == rows,
+                       f"第 {index} 个结果集行期望 {rows}，实得 {actual.values()}")
+
+
+REPLAY_ERRORS = {
+    DATAFUSION[0]: (1235, "42000"),
+    DATAFUSION[1]: (1235, "42000"),
+    MISSING_TABLE: (1146, "42S02"),
+    MISSING_COLUMN: (1054, "42S22"),
+    INVALID_DATE: (1235, "42000"),
+    MULTI_ERR: (1146, "42S02"),
+    MULTI_REJECT: (1235, "42000"),
+}
+# SHOW WARNINGS 属于 M7 辅助项，只要求驱动消费了终包，不把成功与否计入回放门禁。
+REPLAY_OPTIONAL = {SHOW_WARNINGS}
+
+
+def assert_replay(client, run, log, queries):
+    if client.kind == "cli":
+        check(run.returncode == 0, f"客户端退出码: {run.returncode}")
+        return
+    text = log.read_text(errors="replace")
+    stmts = []
+    sql = None
+    summary = None
+    for line in text.splitlines():
+        if line.startswith("> "):
+            sql = line[2:]
+        elif line.startswith("PROBE_STMT\t"):
+            parts = line.split("\t")
+            check(len(parts) >= 2 and sql is not None, f"无法解析回放标记: {line}")
+            stmts.append((sql, parts[1], parts[2] if len(parts) > 2 else None,
+                          parts[3] if len(parts) > 3 else None))
+        elif line.startswith("PROBE_REPLAY\t"):
+            summary = line
+    check(summary and "failed=0" in summary,
+          f"回放未完整结束或存在未消费失败: {summary or '缺少 PROBE_REPLAY'}，退出码 {run.returncode}")
+    check(run.returncode == 0, f"客户端退出码: {run.returncode}，{summary}")
+    check(len(stmts) == len(queries),
+          f"PROBE_STMT 数量期望 {len(queries)}，实得 {len(stmts)}，不能只凭退出码 0 判定")
+    for index, ((sql, status, errno, state), expected_sql) in enumerate(zip(stmts, queries), start=1):
+        check(sql == expected_sql,
+              f"第 {index} 条回放语句顺序或文本不符：期望 {expected_sql}，实得 {sql}")
+        expected = REPLAY_ERRORS.get(sql)
+        if expected:
+            code = int(errno) if errno and errno.isdigit() else errno
+            check(status == "err" and code == expected[0]
+                  and (state in (expected[1], "—", None)),
+                  f"{sql} 期望驱动报告 {expected[0]} / {expected[1]}，实得 {status} {errno} {state}")
+        elif sql in REPLAY_OPTIONAL:
+            check(status in ("ok", "err"),
+                  f"{sql} 回放未消费结果: {status} {errno} {state}")
+        else:
+            check(status == "ok", f"{sql} 期望驱动成功消费结果，实得 {status} {errno} {state}")
+
+
+def processlist_ids(port, password):
+    from probes.pymysql_probe import connect
+
+    with closing(connect(port, "root", password)) as conn, conn.cursor() as cursor:
+        cursor.execute("SHOW PROCESSLIST")
+        return {row[0] for row in cursor.fetchall()}
+
+
+def wait_sessions(port, password, ids, present, message):
+    leftover = set()
+    visible = set()
+    deadline = time.monotonic() + 7
+    while time.monotonic() <= deadline:
+        visible = ids & processlist_ids(port, password)
+        leftover = ids - visible
+        if present and not leftover:
+            return
+        if not present and not visible:
+            return
+        time.sleep(0.05)
+    detail = sorted(leftover if present else visible)
+    raise AssertionError(f"{message}: {detail}")
+
+
+def drop_without_quit(conn):
+    sock = conn._sock
+    reader = getattr(conn, "_rfile", None)
+    conn._sock = None
+    conn._rfile = None
+    if reader is not None:
+        try:
+            reader.close()
+        except OSError:
+            pass
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+
+
+def assert_session_cleanup(run, port, password):
+    from probes.pymysql_probe import connect
+
+    greetings = run.select("greeting")
+    check(greetings, "缺少问候包连接 ID")
+    check(run.commands(1) and run.select("closed"), "缺少 COM_QUIT 或连接关闭记录")
+    smoke_ids = {item["connection_id"] for item in greetings}
+    wait_sessions(port, password, smoke_ids, False,
+                  "COM_QUIT 后冒烟连接仍出现在 SHOW PROCESSLIST")
+
+    conn = connect(port, "root", password)
+    quit_id = conn.thread_id()
+    wait_sessions(port, password, {quit_id}, True,
+                  "COM_QUIT 前连接未出现在 SHOW PROCESSLIST")
+    conn.close()
+    wait_sessions(port, password, {quit_id}, False,
+                  "COM_QUIT 后会话仍出现在 SHOW PROCESSLIST")
+
+    conn = connect(port, "root", password)
+    dropped = conn.thread_id()
+    wait_sessions(port, password, {dropped}, True,
+                  "对端掉线前连接未出现在 SHOW PROCESSLIST")
+    drop_without_quit(conn)
+    wait_sessions(port, password, {dropped}, False,
+                  "对端掉线后会话仍出现在 SHOW PROCESSLIST")
+    return (f"冒烟连接 {sorted(smoke_ids)} 在 COM_QUIT 后已从 SHOW PROCESSLIST 消失；"
+            f"对照连接 {quit_id} 关闭前可见、COM_QUIT 后消失；"
+            f"对照连接 {dropped} 掉线前可见、对端掉线后消失")
 
 
 def sql_input(client, queries):
@@ -287,7 +449,7 @@ def handshakes(record, run, wrong, unknown, empty, empty_wrong, missing):
             switches = exchange.select("auth_switch")
             check(len(login) == 1 and [e["plugin"] for e in switches]
                   == ([] if login[0]["plugin"] == PLUGIN else [PLUGIN]),
-                  f"AuthSwitch 与客户端首包插件不符: {login}, {switches}")
+                  f"AuthSwitch 与客户端首个登录包插件不符: {login}, {switches}")
         check(run.auth().get("event") == "ok", f"正确密码未认证: {run.auth()}")
         check(unknown.auth().get("event") == "err", "未知用户未拒绝")
 
@@ -410,9 +572,9 @@ def py_autocommit(run):
         readback.expect([["0"]])
 
 
-def common(record, client, run, db, results):
+def common(record, client, run, db, results, directory, port, password):
     def basics():
-        check(run.returncode == 0, f"客户端退出码: {run.returncode}")
+        assert_replay(client, run, directory / "smoke.log", smoke_script(client, db))
         run.query(f"CREATE DATABASE {db}").success()
         use = run.queries("USE " + db) + run.queries("USE `" + db + "`")
         check(run.commands(2) or use or run.queries("USE " + db.lower()), "没有选库命令")
@@ -423,7 +585,7 @@ def common(record, client, run, db, results):
         else:
             pings = {e["command_id"] for e in run.commands(14)}
             check(any(e["command_id"] in pings for e in run.select("ok")), "没有成功的 COM_PING")
-        check(run.commands(1) and run.select("closed"), "缺少 COM_QUIT 或连接关闭记录")
+        cleanup = assert_session_cleanup(run, port, password)
         run.query(MAX_PACKET).expect([["67108864"]])
         schema = run.queries(DATABASE)[-1]
         schema.expect([[db]])
@@ -431,6 +593,7 @@ def common(record, client, run, db, results):
         run.query(INSERT).success()
         run.query(MISSING_TABLE).error(1146, "42S02")
         run.query(MISSING_COLUMN).error(1054, "42S22")
+        return cleanup
 
     def transaction():
         require_database_setup()
@@ -505,14 +668,22 @@ def common(record, client, run, db, results):
     def multiple():
         if client.kind == "pymysql":
             check(not run.select("login")[0]["capability"] & (1 << 16), "默认连接宣告了多语句")
-            run.query(MULTI_REJECT).error(1235, "42000")
+            assert_result_sets(run.query(MULTI_REJECT), [dict(error=(1235, "42000"))])
         else:
             check(run.select("login")[0]["capability"] & (1 << 16), "默认连接未宣告多语句")
-            run.query(MULTI_OK).expect([["41"], ["42"]])
-            partial = run.query(MULTI_ERR)
-            partial.error(1146, "42S02")
-            check(partial.values() == [["43"]], f"中途失败的结果不符: {partial.values()}")
-            run.query("BEGIN; INSERT INTO smoke (id) VALUES (5); COMMIT").success()
+            assert_result_sets(run.query(MULTI_OK), [
+                dict(rows=[["41"]], more=True),
+                dict(rows=[["42"]], more=False),
+            ])
+            assert_result_sets(run.query(MULTI_ERR), [
+                dict(rows=[["43"]], more=True),
+                dict(error=(1146, "42S02")),
+            ])
+            assert_result_sets(run.query("BEGIN; INSERT INTO smoke (id) VALUES (5); COMMIT"), [
+                dict(rows=[], more=True),
+                dict(rows=[], more=True),
+                dict(rows=[], more=False),
+            ])
             run.query("SELECT id FROM smoke WHERE id = 5").expect([["5"]])
         run.query(MULTI_ROWS).expect([["0"]])
 
@@ -552,7 +723,7 @@ def run_client(client, port, password, out, index, results):
     missing = attempt(client, directory, port, "missing-db", password, database="probe_absent_db")
     handshakes(record, run, wrong, unknown, empty, empty_wrong, missing)
     client_queries(record, client, run, db, results)
-    common(record, client, run, db, results)
+    common(record, client, run, db, results, directory, port, password)
     if client.kind == "cli":
         record("CLI", 4, lambda: cli_field_list(client, port, password, directory, db))
     if client.kind == "pymysql":
