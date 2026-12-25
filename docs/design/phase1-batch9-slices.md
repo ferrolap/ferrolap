@@ -17,6 +17,25 @@
   - **严格排除**：`serde_json` 升级、gzip/zstd 解压库、Issue #101、Issue #110（`TxnManager::prepare` 2PC）、Issue #121、Issue #126（已于 2026-12-25 合入，当前 `origin/main` 为 `a20424a`，本批不重复安排）、`COM_STMT_RESET`、`DphypJoinReorder`、Iceberg v1、嵌套类型、外部表写入。
   - **冲突解决统一规则**：任意两分支触及同一文件时，**后合入的一方把 `main` merge 进自己的分支解决冲突，只追加新提交**。
 
+**实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+
+下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
+
+| 切片 / 事项 | 当前状态 |
+| --- | --- |
+| S1-F5 HSAP v1 热缓存点查本地基准与回归套件 | 已完成：#253（`4d1d2c6`） |
+| S1-E9 `REPLACE INTO` 真 UPSERT 与点查补齐 | 已完成：#248（`0f03680`）；部分列 `UPDATE` 不在其中 |
+| S1-C4 `ferrolap-meta-raft` 指标接入与 `MetaClient::watch` 切主自动续订 | 在途，未合入：本地分支 `phase1/s1-c4-raft-metrics-watch`（`441ff9e`） |
+| S1-P2 `SHOW COMPUTE NODES` 与 `GET /api/cluster/status` | 在途，未合入：本地分支 `feat/s1-p2-show-compute-nodes`（`442ff1f`） |
+| S1-L8 `INSERT ... WITH LABEL` 与 `SHOW LOAD` | 未开始：`main` 上 `ferrolap-session/src/insert.rs` 仍为 `label: None`，无 `SHOW LOAD` |
+| M9-9A（配套文档 `m9-iceberg-slice-9.md`） | 在途，未合入：本地分支 `feat/m9-9a-rest-config` 为暂停的未完成改动 |
+| 前置：S1-E3、S1-L3、S1-L5、M9-8A、S1-E4 阶段 A | 均已合入：#247、#246、#254、#249、#250 |
+| 前置：S1-L6、S1-L7 | 在途，未合入 |
+| S1-E4 阶段 B | 尚未开始；两个前置（S1-E3、S1-E4 阶段 A）现已合入 |
+| `ferrolapd` 多节点 Raft 装配 | 部分落地：#247 已让 `ferrolap-server` 依赖 `ferrolap-meta-raft` 并新增内部 `cluster` 模块；用户可见的 `[cluster]` 配置键仍未新增 |
+| 暂缓项 | #101、#121、#110（2PC）、`COM_STMT_RESET`、`DphypJoinReorder`，以 `docs/process/project-conventions.md` §10.1 为准 |
+| 待决定项 | W-1 至 W-5 均为待 Wei 决定（§10） |
+
 ---
 
 ## 1. 阶段 1 未交付能力深度盘点
@@ -306,32 +325,32 @@
 
 ## 7. 阶段 1 未交付能力盘点总表
 
-| 能力 | 出处 | 当前状态（`dec8c7e`） | 核实证据 | 处理方式 |
-| --- | --- | --- | --- | --- |
-| **S1-E3 多节点 gRPC 控制面** | 第六批设计 §3 | 在途未合入 | 工作树 `/workspace/ferrolap-phase1-s1-e3` HEAD `d4d9675`，未进 `origin/main` | 继续按第六批收尾合入 |
-| **S1-E4 跨节点 Arrow Flight 数据面（阶段 A + 阶段 B）** | 第八批设计 §2 | 阶段 A 在途；阶段 B 待 S1-E3 | 工作树 `/workspace/ferrolap-s1-e4-flight-exchange` HEAD `70cf3c4`；`flight_exchange.rs` 未接线 | 阶段 A 收尾后，待 S1-E3 合入即按第八批 §2.1 执行阶段 B |
-| **S1-L3 `FILES()` CSV 方言选项** | 第六批设计 §5 | 在途未合入 | 工作树 `/opt/ferrolap/wt/s1-l3-files-csv-options` HEAD `fa9dcc7`；`crates/ferrolap-query/src/files.rs` 仅解析 `column_separator`，无 `enclose`/`escape`/`skip_header` | 沿用第六批设计推进 |
-| **S1-L5 Stream Load `columns` 表达式与 `where`** | 第八批设计 §3 | 未合入 | `docs/design/phase1-batch8-slices.md` (#243)；`ferrolap-load/Cargo.toml` 尚未接入 `datafusion` | 沿用第八批设计推进 |
-| **S1-L6 Secret 信封加密与 `FILES()` 读 S3** | 第八批设计 §4 | 在途未合入 | 工作树 `/workspace/ferrolap-s1-l6-secret-s3` HEAD `17dd7db` | 继续按第八批收尾合入 |
-| **S1-L7 Routine Load（Kafka）** | 第八批设计 §5 | 未合入 | `docs/design/phase1-batch8-slices.md` (#243)；`ferrolap-load` 尚未接入 `rdkafka` feature | 沿用第八批设计推进 |
-| **M9-8A Iceberg HTTPS/TLS 与 REST OAuth2** | 第八批 `m9-iceberg-slice-8.md` | 在途未合入 | 工作树 `/workspace/ferrolap-m9-8a-https-oauth2` HEAD `4988500` | 继续按第八批收尾合入 |
-| **HSAP v1 点查：残余谓词、复合键 `=`+`IN`、分布式点查短路** | `phase1-standalone-mvp.md` §2.3 | 缺口 | `ferrolap-query/src/pk_lookup.rs:46-55`、`ferrolap-session/src/distributed_sql.rs:407-436` | **排入本批 S1-E9** |
-| **HSAP v1 按 PK 真 UPSERT** | `phase1-standalone-mvp.md` §2.3 / §5.6；`prd.md:215`（具体语法待详细设计） | 缺口 | `ferrolap-query/src/insert.rs:67` 拒绝 `replace_into`；`ferrolap-sql/src/lib.rs:156-163` 下 `REPLACE INTO` 解析报 `Unsupported statement REPLACE` | **排入本批 S1-E9**（建议语法 `REPLACE INTO`） |
-| **`UPDATE` 部分列更新** | 第五批 `:168`、`:219`；第六批 `:37`、`:237` | 未裁定 | `ferrolap-session/src/dml.rs:420-427` 要求全列 `SET` | **待 Wei 决定**（§10 W-5，不排入本批） |
-| **HSAP v1 热缓存点查零成本本地基准与回归套件** | `phase1-standalone-mvp.md` §5.6；`benchmarks.md` §2.6 / §6.3 | 缺口 | 无 `benches/`；`ferrolap-storage-row/tests/` 无分位数与零 GET 回归测试 | **排入本批 S1-F5** |
-| **HSAP v1 正式 `c6a.4xlarge` 1000 万行点查 SLO 验收** | `benchmarks.md` §6.3.2–§6.3.3 | 未测（缺机型） | 依赖 16 vCPU / 32 GiB 独立测试机（关联 #101 / #121） | **待 Wei 决定** |
-| **`ferrolap-meta-raft` 指标接入与 `watch` 切主重连** | `metadata.md` §2 / §4 | 缺口 | `ops_metrics.rs:239` 无 Raft 系列；`ferrolap-meta-raft/src/client.rs:308-348` 断流不重连 | **排入本批 S1-C4** |
-| **`INSERT INTO ... WITH LABEL` 与 `SHOW LOAD`** | `data-ingestion.md` §1.8 (I5 / U7)；`txn.rs:385` | 缺口 | `ferrolap-session/src/insert.rs:106` 硬编码 `label: None`；`ferrolap-sql` 无 `SHOW LOAD` | **排入本批 S1-L8** |
-| **`SHOW COMPUTE NODES` 与 `GET /api/cluster/status`** | `metadata.md:390` 只列管理命令与 `SHOW META NODES`；本切片为运维观测补充，出处引用较弱 | 缺口 | `ferrolap-http/src/lib.rs:375-388` 无集群状态路由；`ferrolap-sql` 无 `SHOW COMPUTE NODES` | **排入本批 S1-P2** |
-| **M9 REST `/v1/config` 前缀、`decimal(P,S)`/`fixed[L]`、`$partitions`、元数据表 `DESC`** | `m9-iceberg-slice-7.md:49-50`；Iceberg v2 规范 | 缺口 | `rest.rs:224` 以 `base_uri` 拼接调用处传入的 `/namespaces` 等路径，未做前缀发现；`meta.rs:647-676` 未解析规范串；`metadata_tables.rs:26` 无 `Partitions` | **排入本批 M9-9A** |
-| **Stream Load 2PC（`/api/transaction/*` 与 `two_phase_commit`）** | `phase1-standalone-mvp.md` §2.3；`data-ingestion.md` §5.6 | 阻塞于 #110 | `gh issue view 110`；`ferrolap-catalog/src/txn.rs:365,415` 强依赖 `TxnManager::prepare` | **待 Wei 决定**（不排入本批） |
-| **`ferrolapd` 多节点 Raft 启动装配与 `[cluster]` 配置** | `phase1-standalone-mvp.md` §2.2 / §7.3 | 未开始 | `ferrolap-server/Cargo.toml` 仅依赖 `ferrolap-meta-local`；待 S1-E3 / S1-E4 阶段 B 合入 | **后续批次** |
-| **分布式 SQL 扩展算子（`ORDER BY` / `LIMIT` / 外部表分布式扫描）** | `query-engine.md` | 未开始 | `ferrolap-session/src/distributed_sql.rs:331-379` 遇 `ORDER BY`/`LIMIT`/外部表回退单机 | **后续批次** |
-| **M9 REST 多级命名空间、`$entries` / `$all_data_files` / `$all_manifests`** | `m9-iceberg-slice-7.md:49`；`browse.rs:382` | 暂缓 | `browse.rs:382` 返回 `Unsupported` | **后续批次** |
-| **`INSERT OVERWRITE`、服务端攒批写入** | `phase1-standalone-mvp.md` §2.2；`ddl.rs:61` | 暂缓 | `ferrolap-sql/src/ddl.rs:61` 明确标 `late phase 1` 返回 `Unsupported` | **后续批次** |
-| **Stream Load gzip / zstd 解压** | `phase1-batch7-slices.md` §4 | 缺依赖审批 | `ferrolap-http/src/stream.rs` 拒绝非 `identity` 编码 | **待 Wei 决定** |
-| **#101 / #110 / #121 / `COM_STMT_RESET` / `DphypJoinReorder` / Iceberg v1 / 嵌套类型 / 外部表写入** | 既有硬约束 | 排除 | 第 4–8 批设计硬约束 | **排除** |
-| **#126**（测试计划文档回写） | 既有硬约束 | 已于 2026-12-25 合入 `main`（`a20424a`） | `git log origin/main` | 已完成，本批不重复安排 |
+| 能力 | 出处 | 截至 `ab8bca7` 的状态 | 当前状态（`dec8c7e`） | 核实证据 | 处理方式 |
+| --- | --- | --- | --- | --- | --- |
+| **S1-E3 多节点 gRPC 控制面** | 第六批设计 §3 | 已完成：#247（`09d28a8`） | 在途未合入 | 工作树 `/workspace/ferrolap-phase1-s1-e3` HEAD `d4d9675`，未进 `origin/main` | 继续按第六批收尾合入 |
+| **S1-E4 跨节点 Arrow Flight 数据面（阶段 A + 阶段 B）** | 第八批设计 §2 | 部分完成：阶段 A 已合入 #250（`3e3cdaa`）；阶段 B 尚未开始 | 阶段 A 在途；阶段 B 待 S1-E3 | 工作树 `/workspace/ferrolap-s1-e4-flight-exchange` HEAD `70cf3c4`；`flight_exchange.rs` 未接线 | 阶段 A 收尾后，待 S1-E3 合入即按第八批 §2.1 执行阶段 B |
+| **S1-L3 `FILES()` CSV 方言选项** | 第六批设计 §5 | 已完成：#246（`f65706c`） | 在途未合入 | 工作树 `/opt/ferrolap/wt/s1-l3-files-csv-options` HEAD `fa9dcc7`；`crates/ferrolap-query/src/files.rs` 仅解析 `column_separator`，无 `enclose`/`escape`/`skip_header` | 沿用第六批设计推进 |
+| **S1-L5 Stream Load `columns` 表达式与 `where`** | 第八批设计 §3 | 已完成：#254（`ab8bca7`）；`ferrolap-load` 已接入 `datafusion` | 未合入 | `docs/design/phase1-batch8-slices.md` (#243)；`ferrolap-load/Cargo.toml` 尚未接入 `datafusion` | 沿用第八批设计推进 |
+| **S1-L6 Secret 信封加密与 `FILES()` 读 S3** | 第八批设计 §4 | 在途，未合入（`feat/s1-l6-secret-s3`） | 在途未合入 | 工作树 `/workspace/ferrolap-s1-l6-secret-s3` HEAD `17dd7db` | 继续按第八批收尾合入 |
+| **S1-L7 Routine Load（Kafka）** | 第八批设计 §5 | 在途，未合入（`feat/s1-l7-routine-load-kafka`） | 未合入 | `docs/design/phase1-batch8-slices.md` (#243)；`ferrolap-load` 尚未接入 `rdkafka` feature | 沿用第八批设计推进 |
+| **M9-8A Iceberg HTTPS/TLS 与 REST OAuth2** | 第八批 `m9-iceberg-slice-8.md` | 已完成：#249（`c975e3c`） | 在途未合入 | 工作树 `/workspace/ferrolap-m9-8a-https-oauth2` HEAD `4988500` | 继续按第八批收尾合入 |
+| **HSAP v1 点查：残余谓词、复合键 `=`+`IN`、分布式点查短路** | `phase1-standalone-mvp.md` §2.3 | 已完成：#248（S1-E9，`0f03680`） | 缺口 | `ferrolap-query/src/pk_lookup.rs:46-55`、`ferrolap-session/src/distributed_sql.rs:407-436` | **排入本批 S1-E9** |
+| **HSAP v1 按 PK 真 UPSERT** | `phase1-standalone-mvp.md` §2.3 / §5.6；`prd.md:215`（具体语法待详细设计） | 已完成：#248（S1-E9，`0f03680`）；会话层在 `crates/ferrolap-session/src/lib.rs:1712` 拦截 `replace_into` 并交给 `dml.rs` 的 `replace_into` | 缺口 | `ferrolap-query/src/insert.rs:67` 拒绝 `replace_into`；`ferrolap-sql/src/lib.rs:156-163` 下 `REPLACE INTO` 解析报 `Unsupported statement REPLACE` | **排入本批 S1-E9**（建议语法 `REPLACE INTO`） |
+| **`UPDATE` 部分列更新** | 第五批 `:168`、`:219`；第六批 `:37`、`:237` | 待 Wei 决定（§10 W-5） | 未裁定 | `ferrolap-session/src/dml.rs:420-427` 要求全列 `SET` | **待 Wei 决定**（§10 W-5，不排入本批） |
+| **HSAP v1 热缓存点查零成本本地基准与回归套件** | `phase1-standalone-mvp.md` §5.6；`benchmarks.md` §2.6 / §6.3 | 已完成：#253（S1-F5，`4d1d2c6`） | 缺口 | 无 `benches/`；`ferrolap-storage-row/tests/` 无分位数与零 GET 回归测试 | **排入本批 S1-F5** |
+| **HSAP v1 正式 `c6a.4xlarge` 1000 万行点查 SLO 验收** | `benchmarks.md` §6.3.2–§6.3.3 | 待 Wei 决定（§10 W-2；#101 / #121 暂缓） | 未测（缺机型） | 依赖 16 vCPU / 32 GiB 独立测试机（关联 #101 / #121） | **待 Wei 决定** |
+| **`ferrolap-meta-raft` 指标接入与 `watch` 切主重连** | `metadata.md` §2 / §4 | 在途，未合入（S1-C4，`phase1/s1-c4-raft-metrics-watch`） | 缺口 | `ops_metrics.rs:239` 无 Raft 系列；`ferrolap-meta-raft/src/client.rs:308-348` 断流不重连 | **排入本批 S1-C4** |
+| **`INSERT INTO ... WITH LABEL` 与 `SHOW LOAD`** | `data-ingestion.md` §1.8 (I5 / U7)；`txn.rs:385` | 未开始（S1-L8） | 缺口 | `ferrolap-session/src/insert.rs:106` 硬编码 `label: None`；`ferrolap-sql` 无 `SHOW LOAD` | **排入本批 S1-L8** |
+| **`SHOW COMPUTE NODES` 与 `GET /api/cluster/status`** | `metadata.md:390` 只列管理命令与 `SHOW META NODES`；本切片为运维观测补充，出处引用较弱 | 在途，未合入（S1-P2，`feat/s1-p2-show-compute-nodes`） | 缺口 | `ferrolap-http/src/lib.rs:375-388` 无集群状态路由；`ferrolap-sql` 无 `SHOW COMPUTE NODES` | **排入本批 S1-P2** |
+| **M9 REST `/v1/config` 前缀、`decimal(P,S)`/`fixed[L]`、`$partitions`、元数据表 `DESC`** | `m9-iceberg-slice-7.md:49-50`；Iceberg v2 规范 | 在途，未合入（M9-9A，`feat/m9-9a-rest-config` 为暂停的未完成改动） | 缺口 | `rest.rs:224` 以 `base_uri` 拼接调用处传入的 `/namespaces` 等路径，未做前缀发现；`meta.rs:647-676` 未解析规范串；`metadata_tables.rs:26` 无 `Partitions` | **排入本批 M9-9A** |
+| **Stream Load 2PC（`/api/transaction/*` 与 `two_phase_commit`）** | `phase1-standalone-mvp.md` §2.3；`data-ingestion.md` §5.6 | 待 Wei 决定（§10 W-1；#110 暂缓） | 阻塞于 #110 | `gh issue view 110`；`ferrolap-catalog/src/txn.rs:365,415` 强依赖 `TxnManager::prepare` | **待 Wei 决定**（不排入本批） |
+| **`ferrolapd` 多节点 Raft 启动装配与 `[cluster]` 配置** | `phase1-standalone-mvp.md` §2.2 / §7.3 | 部分落地：#247 已让 `ferrolap-server` 依赖 `ferrolap-meta-raft` 并新增内部 `cluster` 模块；`[cluster]` 配置键仍未新增 | 未开始 | `ferrolap-server/Cargo.toml` 仅依赖 `ferrolap-meta-local`；待 S1-E3 / S1-E4 阶段 B 合入 | **后续批次** |
+| **分布式 SQL 扩展算子（`ORDER BY` / `LIMIT` / 外部表分布式扫描）** | `query-engine.md` | 暂缓（后续批次） | 未开始 | `ferrolap-session/src/distributed_sql.rs:331-379` 遇 `ORDER BY`/`LIMIT`/外部表回退单机 | **后续批次** |
+| **M9 REST 多级命名空间、`$entries` / `$all_data_files` / `$all_manifests`** | `m9-iceberg-slice-7.md:49`；`browse.rs:382` | 暂缓（后续批次） | 暂缓 | `browse.rs:382` 返回 `Unsupported` | **后续批次** |
+| **`INSERT OVERWRITE`、服务端攒批写入** | `phase1-standalone-mvp.md` §2.2；`ddl.rs:61` | 暂缓（后续批次） | 暂缓 | `ferrolap-sql/src/ddl.rs:61` 明确标 `late phase 1` 返回 `Unsupported` | **后续批次** |
+| **Stream Load gzip / zstd 解压** | `phase1-batch7-slices.md` §4 | 待 Wei 决定（§10 W-3） | 缺依赖审批 | `ferrolap-http/src/stream.rs` 拒绝非 `identity` 编码 | **待 Wei 决定** |
+| **#101 / #110 / #121 / `COM_STMT_RESET` / `DphypJoinReorder` / Iceberg v1 / 嵌套类型 / 外部表写入** | 既有硬约束 | 暂缓：#101、#121、#110、`COM_STMT_RESET`、`DphypJoinReorder`（`docs/process/project-conventions.md` §10.1）；Iceberg v1、嵌套类型、外部表写入为既有排除 | 排除 | 第 4–8 批设计硬约束 | **排除** |
+| **#126**（测试计划文档回写） | 既有硬约束 | 已完成：#126（`a20424a`） | 已于 2026-12-25 合入 `main`（`a20424a`） | `git log origin/main` | 已完成，本批不重复安排 |
 
 ---
 

@@ -38,6 +38,8 @@
 | **r2.12** | 2026-11-27（UTC+8） | 回写架构师对 PR #65 的 C1 定案（`docs/design/decisions/2026-11-27-m4-q5-bucket-stats.md`）：S13 / QE-2 将分桶哈希冻结为 `BUCKET_SCHEME_V1`；写入跨类型强制转换与 colocate 的类型族规则（以 15:40 北京时间更正为准）。存储基线改为 r3.16。Q-T13 仍开放。 |
 | **r2.13** | 2026-12-11（UTC+8） | 回写 #103：`OutcomeUnknown` 的判定分阶段。阶段 0 Committer 只认识表头，结果不明时回读 `t/head` 判定（存储 r3.29 §5.5）；重读 `x/txn/{id}` 保留为事务层与集群形态的规则。改动位置：§1.4 G9 补一句；§3.6.4「结果未知」改写、「Committer 只认识表头」补一句；§8.3 表第三行与 §8.5「表提交」行补阶段 0 说明。不新增键空间、配置键或错误码，不改 `MetaStore` 接口。 |
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**： 单机 `MetaStore`（redb）的租约与 watch 已在 M3 交付。阶段 1 的 `ferrolap-meta-raft` 已落地：S1-C1 #193（`NodeRegistry` 与脚手架）、S1-C2 #225（openraft 与 tonic gRPC 元数据集群）、S1-C3 #238（动态成员变更与集群状态导出）；S1-E3 #247 在 `ferrolap-server` 内新增内部 `cluster` 模块装配 Raft 元数据集群。S1-C4（Raft 指标接入与 `MetaClient::watch` 切主自动续订）在途，未合入。用户可见的 `cluster` 配置段尚未新增。Issue #110（2PC）暂缓。下文正文保留本文各版的原有表述。
+
 ---
 
 ## 目录
