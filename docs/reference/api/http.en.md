@@ -32,13 +32,13 @@ Feature state labels: **Merged to main, not yet released**, **Planned**; a defer
 | `PUT` | `/api/{db}/{table}/_stream_load` | HTTP Basic | Merged to main, not yet released | Stream Load; HTTP is usually 200 on success or failure, with the outcome in JSON `Status` |
 | `GET` | `/api/_load_error_log?file={txn_id}` | HTTP Basic | Merged to main, not yet released | Download filtered-row details for one Stream Load (`ErrorURL` points here) |
 | `POST` | `/api/{db}/{table}/_compact` | HTTP Basic | Merged to main, not yet released | Manually start data Compaction; returns JSON immediately and does not wait for the merge to finish |
-| `GET` | `/api/cluster/status` | — | Planned | This route is not registered on `main` |
+| `GET` | `/api/cluster/status` | None | Merged to main, not yet released | Read-only cluster node status; JSON, without credentials or Secrets (#269) |
 
 Wrong methods return **405 Method Not Allowed** with an `Allow` header:
 
 | Path | `Allow` |
 | --- | --- |
-| `/api/health`, `/metrics`, `/api/_load_error_log` | `GET,HEAD` |
+| `/api/health`, `/metrics`, `/api/_load_error_log`, `/api/cluster/status` | `GET,HEAD` |
 | `/api/{db}/{table}/_stream_load` | `PUT` |
 | `/api/{db}/{table}/_compact` | `POST` |
 
@@ -46,7 +46,7 @@ Two-phase-commit paths under `/api/transaction/*`: **Deferred**; these routes ar
 
 ## 2. Authentication
 
-`/api/health` and `/metrics` require **no** authentication.
+`/api/health`, `/metrics`, and `/api/cluster/status` require **no** authentication.
 
 Stream Load, the error-log download, and manual Compaction use **HTTP Basic**. Accounts are the same `[[auth.users]]` list used by the MySQL protocol. The `Authorization` scheme accepts only `Basic ` and `basic ` (followed by one space); any other spelling, such as `BASIC`, is treated as an authentication failure and returns 401.
 
@@ -360,10 +360,32 @@ The handler returns JSON immediately and does not wait for the merge to finish. 
 curl -sS -u root: -X POST "http://127.0.0.1:8030/api/demo/orders/_compact"
 ```
 
-## 8. Deferred or planned paths
+## 8. Cluster status: `GET /api/cluster/status`
+
+Status: Merged to main, not yet released (#269).
+
+Returns the status of the nodes registered in the cluster, read-only, without credentials or Secrets, and requires no authentication. Only `GET` (and `HEAD`) is supported; other methods return 405 with `Allow: GET,HEAD`.
+
+| Case | HTTP status | Response body |
+| --- | --- | --- |
+| Success | 200 | `status` is `ok`, with `active_compute_nodes`, `total_nodes`, `distributed_sql_enabled`, and `nodes` |
+| Engine not attached yet | 503 | `{"status":"error","message":"server is not ready"}` |
+| Reading metadata failed, retryable | 503 | `status` is `error`; `message` is the reason |
+| Reading metadata failed, not retryable | 500 | `status` is `error`; `message` is the reason |
+
+- `active_compute_nodes`: the number of nodes in state `Active` that have the compute role.
+- `total_nodes`: the total number of registered nodes. On a single node with no registered nodes it is 0 and `nodes` is an empty array.
+- Each entry in `nodes` has `node_id`, `state` (`Joining`, `Active`, `Draining`, or `Decommissioned`), `roles` (booleans `metadata` and `compute`), `addrs` (`rpc`, `flight`, `mysql`, `http`), and `resources` (`cpu_cores`, `memory_bytes`, `cache_bytes`).
+
+```bash
+curl -sS "http://127.0.0.1:8030/api/cluster/status"
+```
+
+For the SQL equivalent, see `SHOW COMPUTE NODES` in section 7 of the [DDL Reference](../sql/ddl.en.md).
+
+## 9. Deferred paths
 
 - `/api/transaction/*`: **Deferred**; not registered on `main`.
-- `GET /api/cluster/status`: **Planned**; not registered on `main`.
 
 ## Related references
 
