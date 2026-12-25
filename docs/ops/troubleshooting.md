@@ -7,12 +7,12 @@ module: ops
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # 排障
 
-> 本文面向阶段 0，软件尚未发布。适用于里程碑 M8，只描述当前代码与本地 `ferrolapd` 实测中确实出现的现象。
+> 本文描述当前 `main` 上已合入、尚未发布的行为。软件尚未发布。适用于里程碑 M8 及之后已合入 `main` 的相关能力，只描述当前代码与本地 `ferrolapd` 实测中确实出现的现象。本文不表示 M8 通过，也不表示软件已发布。
 
 本文按场景列出常见失败：启动失败、连接与鉴权、写入与导入、查询错误码，以及与 Segment（数据文件）文件数上限相关的报错。每条给出客户端或标准错误里能看到的信息，以及处理建议。部署与安全约束见[单机部署](./deployment.md)；指标见[监控](./monitoring.md)；HTTP 细节见 [HTTP API 参考](../reference/api/http.md)。
 
@@ -74,7 +74,10 @@ last_updated: 2026-12-15
 | --- | --- | --- | --- |
 | **1146** | `table '<db>.<table>' not found` | 表不存在 | 先建表或检查库名。 |
 | **1049** | `no database selected` | 未选择当前库就访问相对表名 | 先 `USE <db>`，或使用 `db.table` 限定名（若语句支持）。 |
-| **1235** | `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1` | 对主键 / 唯一键表执行 `INSERT` | 阶段 0 只用明细（Duplicate）列存表写入。建表可能成功，但写入会失败。 |
+| **1235** | `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1` | 对明细（Duplicate）行存表（`orientation=row`）执行 `INSERT` | 明细行存表不能写入。改用明细列存表，或主键 / 唯一键行存表。 |
+| **1235** | `column orientation with primary key / unique key table writes is not implemented` | 对列存（`orientation=column`）主键 / 唯一键表执行 `INSERT` | 列存主键 / 唯一键表不能写入。改用默认行存方向的主键 / 唯一键表。 |
+| **1235** | `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly` | 对 `orientation=hybrid` 的表执行 `INSERT` | 行列混存为规划中。 |
+| **1062** | `Duplicate entry for key` | 向主键 / 唯一键行存表 `INSERT` 已存在的键；同一语句内出现重复键时消息为 `Duplicate entry for key within the same statement` | 核对键值；需要按主键整行覆盖时用 `REPLACE INTO ... VALUES`，但受 3.4 所述列类型限制。见 3.4。 |
 | **1050** | `table '<name>' already exists` | 重复建表 | 换表名或先 `DROP`。 |
 | **1007** | `database '<name>' already exists` | 重复建库 | 换库名或先处理已有库。 |
 
@@ -90,11 +93,15 @@ last_updated: 2026-12-15
 | `Fail` | `stream load header 'merge_type' is not supported` | 语义性不支持头 | 去掉 `merge_type` 等阶段 0 不支持的头。 |
 | `Fail` | `two_phase_commit is not supported in this version` | 请求了两阶段提交 | 不要传 `two_phase_commit: true`。 |
 | `Fail` | `request body exceeds the stream load byte limit (10737418240)` | 声明的体超过 `http.stream_load_max_bytes`（默认 10GiB） | 减小请求或提高配置上限（仍受实现约束）。 |
-| `Fail` | `phase 0 has not implemented primary key / unique key table writes; ...` | 目标表是主键 / 唯一键表 | 换明细表。 |
+| `Fail` | `phase 0 has not implemented primary key / unique key table writes; ...` | 目标表是明细（Duplicate）行存表 | 换明细列存表，或主键 / 唯一键行存表。 |
+| `Fail` | `column orientation with primary key / unique key table writes is not implemented` | 目标表是列存主键 / 唯一键表 | 换默认行存方向的主键 / 唯一键表。 |
+| `Fail` | `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly` | 目标表是 `orientation=hybrid` | 行列混存为规划中。 |
 | `Fail` | `table file limit reached: <n> files >= max_files_per_table <limit>; enable Compaction or load in larger batches` | 目标表已达文件数上限，见 5.1 | 先做 Compaction 或改用更大批量。 |
 | `Label Already Exists` | `label '<label>' already used by txn ...` | 同一库内 label 幂等命中 | 换新 `label`，或确认已有导入结果是否可接受（响应可带 `ExistingJobStatus`）。 |
 
 成功时 `Status` 为 `Success`，`Message` 多为 `OK`。
+
+主键 / 唯一键行存表的 Stream Load 写入在 main 上已合入，尚未发布（#222）。这类表按只插入方式写入：与已有键或同一导入内的重复键冲突时整个导入失败，不做覆盖写。本机实测：向主键行存表 Stream Load 成功；重复导入已有键时失败。失败时响应的 HTTP 状态码为 200，`Status` 为 `Fail`，`Message` 为 `Duplicate entry for key`。`columns` 表达式映射与 `where` 行过滤在 main 上已合入，尚未发布（#254）。
 
 ### 3.3 `FILES()`
 
@@ -102,6 +109,27 @@ last_updated: 2026-12-15
 | --- | --- | --- | --- |
 | **1235** | `FILES() is disabled because storage.files_allowed_dirs is empty` | 白名单为空（示例配置默认 `[]`） | 在配置中设置可读目录列表后重启。 |
 | **1210** | `FILES() arguments must be name = string` / `FILES() requires path and format` | 参数形式不符合要求 | 使用具名参数，例如 `FILES(path='...', format='csv')`。 |
+
+`FILES()` 支持 `csv`、`parquet`、`json` 与 `ndjson`。JSON / NDJSON 在 main 上已合入，尚未发布（#233）；CSV 的 `skip_header`、`enclose`、`escape` 选项在 main 上已合入，尚未发布（#246）。本机实测：`format='json'` 与 `format='ndjson'` 可以读取白名单目录内的文件。`enclose` 与 `column_separator` 相同时失败，返回 1210 / HY000，消息为 `FILES() enclose must differ from column_separator`。
+
+### 3.4 `UPDATE` / `DELETE` / `REPLACE INTO`
+
+按主键的 `UPDATE` / `DELETE`，以及 `REPLACE INTO ... VALUES`，只作用于主键 / 唯一键行存表，在 main 上已合入，尚未发布（#198、#200、#248）。本机实测：对主键行存表执行 `UPDATE`、`DELETE`、`REPLACE INTO` 成功。
+
+| 实测 errno | 消息（摘要） | 原因 | 处理 |
+| --- | --- | --- | --- |
+| **1235** | `UPDATE/DELETE/REPLACE by primary key requires orientation=row` | 对明细列存表、列存主键 / 唯一键表或 `orientation=hybrid` 表执行 `UPDATE` / `DELETE` / `REPLACE INTO` | 这些语句只支持 `orientation=row` 的主键 / 唯一键表。 |
+| **1235** | `UPDATE by primary key currently supports a single equality key` | `UPDATE` 的 `WHERE` 用 `IN`，且去重、去掉 NULL 后多于一个键 | `UPDATE` 改用单个完整主键的等值条件。 |
+| **1235** | `UPDATE/DELETE requires a complete primary-key equality or IN predicate` | 主键条件不完整，或复合主键使用 `IN` | 写出每个主键列与字面量的等值比较，用 `AND` 连接；`IN` 只用于单列主键的 `DELETE`。 |
+| **1210** | `REPLACE INTO unsupported column type ...` | `REPLACE INTO` 的表中有不支持的列类型 | 见下面的列类型限制。 |
+| **1210** | `literal type mismatch for UPDATE/DELETE key or SET value` | `UPDATE` 涉及的列或 `DELETE` 的主键列是不支持的列类型 | 见下面的列类型限制。 |
+| **1210** | `REPLACE INTO VALUES supports literals only` | `REPLACE INTO` 的值不是整数、字符串、布尔值或 NULL，例如小数字面量 `1.5` | 只写支持的字面量。 |
+| **1235** | `UPDATE SET currently supports literals only` | `UPDATE` 的 `SET` 写入小数字面量，例如 `1.5` | 只写整数、字符串、布尔值或 NULL。 |
+| **1235** | `UPDATE is unsupported in M2 (UPDATE requires a WHERE primary-key predicate)` / `DELETE is unsupported in M2 (DELETE requires a WHERE primary-key predicate)` | `UPDATE` / `DELETE` 没有 `WHERE` 主键条件 | `UPDATE` 加上单个完整主键的等值条件；`DELETE` 加上完整主键的等值条件，单列主键时也可以用 `IN`。复合主键用 `IN`，或 `UPDATE` 用多个键，都返回 1235 / 42000。 |
+
+列类型限制（实测见 [#268](https://github.com/ferrolap/ferrolap/issues/268)）：`REPLACE INTO` 检查表的每一列，`UPDATE` 检查表的全部列，`DELETE` 只检查主键列。涉及的列必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`；是 `TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME` 或 `VARBINARY` 时返回 1210 / HY000。`REPLACE INTO` 的这一限制与该列是否出现在列清单中、写入的值是否为 NULL 无关。例外：`UPDATE` 把非主键列写成 NULL 时不报这个错误，这一例外只适用于非主键列；主键条件为 `pk = NULL` 或 `IN (NULL)` 时，`UPDATE` / `DELETE` 不检查列类型，语句成功，影响 0 行。主键不存在时仍会检查列类型：例如 `UPDATE t_dec SET c = 9 WHERE id = 999` 返回 1210，而 `UPDATE t_dec SET c = NULL WHERE id = 999` 成功，影响 0 行。小数字面量：`REPLACE INTO` 写入小数字面量（如 `1.5`）返回 1210 / HY000，消息为 `REPLACE INTO VALUES supports literals only`；`UPDATE` 的 `SET` 写入小数字面量返回 1235 / 42000，消息为 `UPDATE SET currently supports literals only`。本机实测与 #268 的实测一致：含 `DECIMAL` 列的主键表上，`REPLACE INTO ... VALUES (1, NULL)` 返回 1210，`UPDATE ... SET c = 2 WHERE id = 1` 返回 1210，`UPDATE ... SET c = NULL WHERE id = 1` 成功，`DELETE` 成功；主键为 `TINYINT` 的表上 `DELETE` 返回 1210；主键为 `DATE` 的表上 `DELETE` 返回 1210。
+
+部分列 `UPDATE` 仍不支持：`SET` 未列全非主键列时失败，本机实测消息为 `UPDATE must assign column 'b'; phase 1 literal SET only covers assigned columns and primary key`。`REPLACE INTO ... SELECT` 不支持，本机实测消息为 `REPLACE INTO ... SELECT is unsupported in this slice`。
 
 ## 4. 查询常见错误码
 
@@ -113,11 +141,15 @@ last_updated: 2026-12-15
 | **1146** | 42S02 | `table '...' not found` | 表不存在。 |
 | **1054** | 42S22 | `Schema error: No field named ...` | 列不存在；消息里可能列出合法字段。 |
 | **1235** | 42000 | `PARTITION BY is unsupported in M2 (phase 1)` | 分区语法未支持；去掉 `PARTITION BY` 或等待后续阶段。 |
-| **1235** | 42000 | `phase 0 has not implemented primary key / unique key or orientation=row table queries; ...` | 查询主键 / 唯一键或行存取向表。 |
-| **1210** | HY000 | `PRIMARY KEY column '...' of type ... must be NOT NULL` | 主键列未声明 `NOT NULL` 等参数错误（在写入未实现之前，建表参数仍会校验）。 |
+| **1235** | 42000 | `column orientation with primary key / unique key tables is not implemented` | 查询列存主键 / 唯一键表。列存主键 / 唯一键表仍不能读写。 |
+| **1235** | 42000 | `this table model is not implemented for queries` | 查询明细（Duplicate）行存表。 |
+| **1235** | 42000 | `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly` | 访问 `orientation=hybrid` 表。行列混存为规划中。 |
+| **1210** | HY000 | `PRIMARY KEY column '...' of type ... must be NOT NULL` | 主键列未声明 `NOT NULL` 等参数错误（建表参数仍会校验）。 |
 | **3024** | HY000 | `query execution timed out` | 语句执行超过 `query.query_timeout`（默认 300s）。文本协议与服务端预处理下的 `SELECT`、`INSERT ... SELECT` 均返回此码。调大 `query.query_timeout` 或缩小查询。 |
 | **1045** | 28000 | Access denied ... | 见第 2 节。 |
 | **1050** / **1007** | 见上 | 对象已存在 | 见第 3 节。 |
+
+主键 / 唯一键行存表的查询在 main 上已合入，尚未发布（#198、#200）。本机实测：主键行存表与唯一键行存表可以 `SELECT`。
 
 阶段 0 还会用到以下 MySQL errno（供对照，不必在每次故障里都遇到）：参数错误 1210；列名歧义 1052；资源耗尽、冲突与内部错误 **1105**；语句已取消 1317；未知连接 1094。语句超时为 3024，见上表。以客户端实际收到的 errno 与消息为准。
 
