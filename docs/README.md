@@ -46,6 +46,7 @@ Ferrolap 是 Apache-2.0 许可的 Rust OLAP 数据库。
 
 - [术语表](glossary.md)
 - [文档目录与写作约定](contributing/doc-conventions.md)
+- [Ferrolap 项目约定](process/project-conventions.md)：与 Wei 约定的提交、评审、合入检查、依赖、支出与 CI、文档规则，以及暂缓与待决定事项。
 - [ADR 0002：文档站点用 Docusaurus](adr/0002-docs-site-docusaurus.md)
 
 ## 品牌
