@@ -130,6 +130,8 @@ pub const EXTERNAL_CATALOG_PROPERTY_KEYS: &[&str] = &[
     "storage.secret_key",
     "credential",
     "token",
+    "oauth2-server-uri",
+    "scope",
 ];
 
 /// Reserved catalog names that must not be used for external catalogs.
@@ -163,6 +165,7 @@ pub fn validate_external_catalog_properties(
             validate_warehouse_value(warehouse)?;
             validate_s3_storage_if_needed(warehouse, properties)?;
             validate_token_credential(properties)?;
+            validate_oauth2_properties(properties)?;
         }
     }
     // Filesystem catalogs may still carry token/credential; only REST forbids
@@ -213,24 +216,26 @@ fn reject_cr_lf(value: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate `iceberg_rest` `uri`: HTTP only, no CR/LF, no userinfo, non-empty host.
+/// Validate `iceberg_rest` `uri`: HTTP or HTTPS, no CR/LF, no userinfo, non-empty host.
 pub fn validate_iceberg_rest_uri(uri: &str) -> Result<()> {
-    reject_cr_lf(uri, "uri")?;
+    validate_http_or_https_uri(uri, "uri")
+}
+
+fn validate_http_or_https_uri(uri: &str, field: &str) -> Result<()> {
+    reject_cr_lf(uri, field)?;
     let trimmed = uri.trim();
     if trimmed.is_empty() {
-        return Err(Error::invalid_argument(
-            "iceberg_rest external catalog requires uri property",
-        ));
+        return Err(Error::invalid_argument(format!(
+            "iceberg_rest external catalog {field} must not be empty"
+        )));
     }
-    if trimmed.starts_with("https://") {
-        return Err(Error::invalid_argument(
-            "iceberg_rest uri must use http://; HTTPS/TLS is not supported in the current phase",
-        ));
-    }
-    let Some(after_scheme) = trimmed.strip_prefix("http://") else {
-        return Err(Error::invalid_argument(
-            "iceberg_rest uri must use http:// (HTTPS/TLS is not supported in the current phase)",
-        ));
+    let Some(after_scheme) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return Err(Error::invalid_argument(format!(
+            "iceberg_rest {field} must use http:// or https://"
+        )));
     };
     // Authority ends at '/', '?', or '#'.
     let authority = after_scheme
@@ -238,29 +243,29 @@ pub fn validate_iceberg_rest_uri(uri: &str) -> Result<()> {
         .next()
         .unwrap_or(after_scheme);
     if authority.contains('@') {
-        return Err(Error::invalid_argument(
-            "iceberg_rest uri must not contain embedded userinfo (user:pass@)",
-        ));
+        return Err(Error::invalid_argument(format!(
+            "iceberg_rest {field} must not contain embedded userinfo (user:pass@)"
+        )));
     }
     let host_port = authority;
     if host_port.is_empty() {
-        return Err(Error::invalid_argument(
-            "iceberg_rest uri has an empty host",
-        ));
+        return Err(Error::invalid_argument(format!(
+            "iceberg_rest {field} has an empty host"
+        )));
     }
     // Strip brackets for IPv6 and optional :port.
     let host = if host_port.starts_with('[') {
-        let end = host_port
-            .find(']')
-            .ok_or_else(|| Error::invalid_argument("iceberg_rest uri has an invalid IPv6 host"))?;
+        let end = host_port.find(']').ok_or_else(|| {
+            Error::invalid_argument(format!("iceberg_rest {field} has an invalid IPv6 host"))
+        })?;
         &host_port[1..end]
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
     if host.is_empty() {
-        return Err(Error::invalid_argument(
-            "iceberg_rest uri has an empty host",
-        ));
+        return Err(Error::invalid_argument(format!(
+            "iceberg_rest {field} has an empty host"
+        )));
     }
     Ok(())
 }
@@ -333,7 +338,7 @@ fn validate_s3_storage_if_needed(
     Ok(())
 }
 
-/// `storage.endpoint` must be `http://host[:port]` with no userinfo / path / query.
+/// `storage.endpoint` must be `http://host[:port]` or `https://host[:port]` with no userinfo / path / query.
 pub fn validate_storage_endpoint(endpoint: &str) -> Result<()> {
     reject_cr_lf(endpoint, "storage.endpoint")?;
     let trimmed = endpoint.trim();
@@ -342,14 +347,12 @@ pub fn validate_storage_endpoint(endpoint: &str) -> Result<()> {
             "storage.endpoint must not contain a fragment",
         ));
     }
-    if trimmed.starts_with("https://") {
+    let Some(after) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
         return Err(Error::invalid_argument(
-            "storage.endpoint: https is not supported in the current phase (http only)",
-        ));
-    }
-    let Some(after) = trimmed.strip_prefix("http://") else {
-        return Err(Error::invalid_argument(
-            "storage.endpoint must start with http://",
+            "storage.endpoint must start with http:// or https://",
         ));
     };
     let authority = after.split(['/', '?', '#']).next().unwrap_or(after);
@@ -418,6 +421,28 @@ fn validate_token_credential(properties: &BTreeMap<String, String>) -> Result<()
             ));
         }
         reject_cr_lf(credential, "credential")?;
+        if let Some((client_id, client_secret)) = credential.split_once(':')
+            && (client_id.is_empty() || client_secret.is_empty())
+        {
+            return Err(Error::invalid_argument(
+                "iceberg_rest external catalog property 'credential' must have non-empty client_id and client_secret around ':'",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_oauth2_properties(properties: &BTreeMap<String, String>) -> Result<()> {
+    if let Some(oauth_uri) = properties.get("oauth2-server-uri") {
+        validate_http_or_https_uri(oauth_uri, "oauth2-server-uri")?;
+    }
+    if let Some(scope) = properties.get("scope") {
+        if scope.trim().is_empty() {
+            return Err(Error::invalid_argument(
+                "iceberg_rest external catalog property 'scope' must not be empty",
+            ));
+        }
+        reject_cr_lf(scope, "scope")?;
     }
     Ok(())
 }
@@ -476,11 +501,12 @@ mod tests {
     #[test]
     fn rejects_illegal_rest_uri_and_missing_warehouse() {
         assert!(validate_iceberg_rest_uri("http://127.0.0.1:8181/v1").is_ok());
+        assert!(validate_iceberg_rest_uri("https://127.0.0.1:8181/v1").is_ok());
         assert!(
-            validate_iceberg_rest_uri("https://127.0.0.1:8181/v1")
+            validate_iceberg_rest_uri("ftp://127.0.0.1:8181/v1")
                 .unwrap_err()
                 .to_string()
-                .contains("http://")
+                .contains("http:// or https://")
         );
         assert!(
             validate_iceberg_rest_uri("http://user:pass@127.0.0.1/v1")
@@ -591,12 +617,64 @@ mod tests {
         let catalog = MetaCatalogStore::new(Arc::new(MemMetaStore::new()));
         let mut properties = BTreeMap::new();
         properties.insert("type".to_owned(), "iceberg_rest".to_owned());
-        properties.insert("uri".to_owned(), "https://example/v1".to_owned());
+        properties.insert("uri".to_owned(), "ftp://example/v1".to_owned());
         properties.insert("warehouse".to_owned(), "/tmp/wh".to_owned());
         let err = catalog
             .create_external_catalog("bad", ExternalCatalogKind::IcebergRest, properties)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("http://"), "{err}");
+        assert!(err.to_string().contains("http:// or https://"), "{err}");
+    }
+
+    #[test]
+    fn validates_https_and_oauth2_properties() {
+        let mut props = BTreeMap::new();
+        props.insert("uri".to_owned(), "https://127.0.0.1:8181/v1".to_owned());
+        props.insert("warehouse".to_owned(), "s3://bkt/wh".to_owned());
+        props.insert(
+            "storage.endpoint".to_owned(),
+            "https://s3.example.test:9000".to_owned(),
+        );
+        props.insert("storage.bucket".to_owned(), "bkt".to_owned());
+        props.insert("credential".to_owned(), "client_a:secret_b".to_owned());
+        props.insert(
+            "oauth2-server-uri".to_owned(),
+            "https://auth.example.test/oauth/tokens".to_owned(),
+        );
+        props.insert("scope".to_owned(), "catalog".to_owned());
+        validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &props).unwrap();
+
+        // Invalid oauth2-server-uri scheme
+        let mut bad_oauth = props.clone();
+        bad_oauth.insert(
+            "oauth2-server-uri".to_owned(),
+            "ftp://auth.example.test/oauth".to_owned(),
+        );
+        assert!(
+            validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &bad_oauth)
+                .is_err()
+        );
+
+        // Blank scope
+        let mut bad_scope = props.clone();
+        bad_scope.insert("scope".to_owned(), "   ".to_owned());
+        assert!(
+            validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &bad_scope)
+                .is_err()
+        );
+
+        // Invalid credential format around ':'
+        for bad_cred in [":secret", "client:"] {
+            let mut bad = props.clone();
+            bad.insert("credential".to_owned(), bad_cred.to_owned());
+            assert!(
+                validate_external_catalog_properties(ExternalCatalogKind::IcebergRest, &bad)
+                    .is_err()
+            );
+        }
+
+        // oauth2-server-uri and scope are NOT redacted in SHOW
+        assert!(!is_sensitive_property("oauth2-server-uri"));
+        assert!(!is_sensitive_property("scope"));
     }
 }

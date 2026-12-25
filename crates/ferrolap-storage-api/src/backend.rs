@@ -189,10 +189,13 @@ mod tests {
         assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");
         assert!(err.message().contains("[storage.s3]"), "{err}");
 
-        // 参数先于凭据校验：https 总是 Unsupported，非回环 http 总是参数错误。
-        let err = validate_settings(&s3_settings(&s3_section("https://127.0.0.1:9000", true)))
-            .unwrap_err();
-        assert_eq!(err.kind(), &ErrorKind::Unsupported, "{err}");
+        // 参数先于凭据校验。M9-8A §2.2：https 端点放行（不受 allow_http 限制）；
+        // 非回环 http 在 allow_http = false 时仍是参数错误；其他 scheme 仍拒绝。
+        validate_settings(&s3_settings(&s3_section("https://127.0.0.1:9000", true))).unwrap();
+        validate_settings(&s3_settings(&s3_section("https://10.0.0.5:9000", false))).unwrap();
+        let err =
+            validate_settings(&s3_settings(&s3_section("ftp://127.0.0.1:9000", true))).unwrap_err();
+        assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");
         let err = validate_settings(&s3_settings(&s3_section("http://10.0.0.5:9000", false)))
             .unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{err}");

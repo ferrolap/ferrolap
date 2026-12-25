@@ -643,8 +643,9 @@ async fn m9_2c_mysql_wire_rest_static_rejects_and_no_secret_leak() {
     );
     let rejects: Vec<(&str, &[&str])> = vec![
         (
-            "CREATE EXTERNAL CATALOG badhttps PROPERTIES ('type'='iceberg_rest', 'uri'='https://127.0.0.1/v1', 'warehouse'='/tmp/wh')",
-            &["http://"],
+            // M9-8A §2.3：https:// 已放行，改用仍非法的 ftp:// 覆盖 scheme 拒绝。
+            "CREATE EXTERNAL CATALOG badscheme PROPERTIES ('type'='iceberg_rest', 'uri'='ftp://127.0.0.1/v1', 'warehouse'='/tmp/wh')",
+            &["http:// or https://"],
         ),
         (
             "CREATE EXTERNAL CATALOG baduser PROPERTIES ('type'='iceberg_rest', 'uri'='http://user:pass@127.0.0.1/v1', 'warehouse'='/tmp/wh')",
@@ -668,6 +669,14 @@ async fn m9_2c_mysql_wire_rest_static_rejects_and_no_secret_leak() {
         let err = exec_err(&mut conn, sql).await;
         expect_server_error(err, 1210, "HY000", needles);
     }
+
+    // M9-8A §2.3：https:// REST uri 允许创建。
+    exec_ok(
+        &mut conn,
+        "CREATE EXTERNAL CATALOG okhttps PROPERTIES ('type'='iceberg_rest', 'uri'='https://127.0.0.1/v1', 'warehouse'='/tmp/wh')",
+    )
+    .await;
+    exec_ok(&mut conn, "DROP EXTERNAL CATALOG okhttps").await;
 
     // 合法建目录 + token：SHOW 不得回显明文。
     let wh = dir.0.join("show-wh");
