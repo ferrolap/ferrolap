@@ -51,8 +51,8 @@ For crate responsibilities and dependency direction, see [Architecture overview 
 ## 2. Build requirements
 
 - **Rust**: `rust-toolchain.toml` pins `channel = "1.100.0"` and includes the `rustfmt` and `clippy` components; with `rustup` installed, that version is used automatically. `rust-version` in `Cargo.toml` is `1.94`, the declared minimum supported version.
-- **C compiler**: required. `ring`, `zstd-sys`, and `libz-sys` in the dependency graph compile native code through `cc`, and linking is driven by the C compiler.
-- **Note**: on current `main`, the `kafka` feature of `ferrolap-load` is empty and `Cargo.lock` contains no `rdkafka`. Both the default build and the `--all-features` build need only a C compiler (`cc` / `gcc`) and the linker it drives. This section will be updated once Kafka ingestion (Routine Load) is wired in.
+- **C compiler** (required for default builds): `ring`, `zstd-sys`, and `libz-sys` in the dependency graph compile pure C code through `cc`, and linking is driven by the C compiler. Default builds do not require `g++`, `make`, or `cmake`.
+- **C++ compiler (`g++`) and `make`** (required for `--all-features` or `--features ferrolap-load/kafka`): enabling the Kafka Routine Load backend pulls in `rdkafka 0.39.0` and `rdkafka-sys 4.11.1+2.16.0`, which statically builds the bundled `librdkafka` via `./configure` (which checks for a C++ compiler) and `make -C src librdkafka.a`. Neither `cmake` nor `pkg-config` is required.
 - **Python 3**: `scripts/check-deps.sh` and `scripts/check-license.sh` embed Python scripts.
 - **cargo-deny**: `cargo deny check` requires cargo-deny to be installed.
 

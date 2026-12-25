@@ -50,8 +50,8 @@ last_updated: 2026-12-26
 ## 2. 构建要求
 
 - **Rust**：`rust-toolchain.toml` 固定 `channel = "1.100.0"`，并包含 `rustfmt` 与 `clippy` 组件；安装了 `rustup` 时会自动使用该版本。`Cargo.toml` 的 `rust-version` 为 `1.94`，即声明的最低支持版本。
-- **C 编译器**：需要。依赖图中的 `ring`、`zstd-sys`、`libz-sys` 通过 `cc` 编译本地代码，链接也经 C 编译器驱动完成。
-- **说明**：当前 `main` 上 `ferrolap-load` 的 `kafka` 特性为空，`Cargo.lock` 中没有 `rdkafka`，默认构建和 `--all-features` 构建都只需要 C 编译器（`cc` / `gcc`）及其驱动的链接器。接入 Kafka 导入（Routine Load）后，本节另行更新。
+- **C 编译器**（默认构建必需）：依赖图中的 `ring`、`zstd-sys`、`libz-sys` 通过 `cc` 编译纯 C 代码，链接也经 C 编译器驱动完成。默认构建不需要 `g++`、`make` 或 `cmake`。
+- **C++ 编译器（`g++`）与 `make`**（`--all-features` 或 `--features ferrolap-load/kafka` 构建必需）：启用 Kafka Routine Load 后端后，会引入 `rdkafka 0.39.0` 与 `rdkafka-sys 4.11.1+2.16.0`，通过内置 `librdkafka` 的 `./configure`（检查 C++ 编译器）与 `make -C src librdkafka.a` 静态构建，不需要 `cmake` 或 `pkg-config`。
 - **Python 3**：`scripts/check-deps.sh` 与 `scripts/check-license.sh` 内嵌 Python 脚本。
 - **cargo-deny**：`cargo deny check` 需要安装 cargo-deny。
 
