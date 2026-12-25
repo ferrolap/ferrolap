@@ -107,6 +107,9 @@ struct CacheCounters {
     pk_index_misses: AtomicU64,
     page_hits: AtomicU64,
     page_misses: AtomicU64,
+    /// 测试用：load_page 被调用的次数，即扫描 / 点查实际请求的页次数。
+    /// 预填进缓存的同段其他页不计入。
+    page_requests: AtomicU64,
 }
 
 /// 行存 serving 缓存指标快照（S1-F4）。
@@ -271,6 +274,9 @@ impl RowServingCache {
         path: &str,
         page: u32,
     ) -> ferrolap_common::Result<RecordBatch> {
+        // 按请求计数：只统计调用方实际请求的页。S1-F4 预填只是把同段其他页
+        // 顺带放进缓存，不算扫描读取，因此不在这里之外累加。
+        self.counters.page_requests.fetch_add(1, Ordering::Relaxed);
         if let Some(batch) = self.get_page(file_id, page) {
             self.counters.page_hits.fetch_add(1, Ordering::Relaxed);
             if let Some(ops) = &self.ops {
@@ -363,6 +369,16 @@ impl RowServingCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// 测试用：load_page 被调用的累计次数，即扫描 / 点查实际请求的页次数。
+    ///
+    /// 预填页不算扫描读取：S1-F3 的语义是“扫描只请求命中页”，S1-F4 的整段
+    /// 预填只是把同段其他页顺带放进缓存，不改变扫描请求了哪些页。因此该计数
+    /// 与页缓存条目数（page_len_for_test）不同，后者包含预填页。
+    #[doc(hidden)]
+    pub fn page_requests_for_test(&self) -> usize {
+        self.counters.page_requests.load(Ordering::Relaxed) as usize
     }
 
     /// 当前缓存的页数（测试用）。
