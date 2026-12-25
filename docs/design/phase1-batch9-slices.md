@@ -17,6 +17,25 @@
   - **严格排除**：`serde_json` 升级、gzip/zstd 解压库、Issue #101、Issue #110（`TxnManager::prepare` 2PC）、Issue #121、Issue #126（已于 2026-12-25 合入，当前 `origin/main` 为 `a20424a`，本批不重复安排）、`COM_STMT_RESET`、`DphypJoinReorder`、Iceberg v1、嵌套类型、外部表写入。
   - **冲突解决统一规则**：任意两分支触及同一文件时，**后合入的一方把 `main` merge 进自己的分支解决冲突，只追加新提交**。
 
+**实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+
+下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
+
+| 切片 / 事项 | 当前状态 |
+| --- | --- |
+| S1-F5 HSAP v1 热缓存点查本地基准与回归套件 | 已完成：#253（`4d1d2c6`） |
+| S1-E9 `REPLACE INTO` 真 UPSERT 与点查补齐 | 已完成：#248（`0f03680`）；部分列 `UPDATE` 不在其中 |
+| S1-C4 `ferrolap-meta-raft` 指标接入与 `MetaClient::watch` 切主自动续订 | 在途，未合入：本地分支 `phase1/s1-c4-raft-metrics-watch`（`441ff9e`） |
+| S1-P2 `SHOW COMPUTE NODES` 与 `GET /api/cluster/status` | 在途，未合入：本地分支 `feat/s1-p2-show-compute-nodes`（`442ff1f`） |
+| S1-L8 `INSERT ... WITH LABEL` 与 `SHOW LOAD` | 未开始：`main` 上 `ferrolap-session/src/insert.rs` 仍为 `label: None`，无 `SHOW LOAD` |
+| M9-9A（配套文档 `m9-iceberg-slice-9.md`） | 在途，未合入：本地分支 `feat/m9-9a-rest-config` 为暂停的未完成改动 |
+| 前置：S1-E3、S1-L3、S1-L5、M9-8A、S1-E4 阶段 A | 均已合入：#247、#246、#254、#249、#250 |
+| 前置：S1-L6、S1-L7 | 在途，未合入 |
+| S1-E4 阶段 B | 尚未开始；两个前置（S1-E3、S1-E4 阶段 A）现已合入 |
+| `ferrolapd` 多节点 Raft 装配 | 部分落地：#247 已让 `ferrolap-server` 依赖 `ferrolap-meta-raft` 并新增内部 `cluster` 模块；用户可见的 `[cluster]` 配置键仍未新增 |
+| 暂缓项 | #101、#121、#110（2PC）、`COM_STMT_RESET`、`DphypJoinReorder`，以 `docs/process/project-conventions.md` §10.1 为准 |
+| 待决定项 | W-1 至 W-5 均为待 Wei 决定（§10） |
+
 ---
 
 ## 1. 阶段 1 未交付能力深度盘点
@@ -131,17 +150,30 @@
      - `ferrolap_meta_raft_watch_reconnects_total`（counter）
   2. **`MetaNode::publish_metrics(&self, metrics: &OpsMetrics)`**：读取已有 `self.cluster_status()`（S1-C3 #238）并原子写入 `OpsMetrics`，供服务端或测试按需刷新，不新增后台线程或配置键。
   3. **`MetaClient::watch` 切主与断流自动续订**：
-     - 内部维护 `last_delivered_revision: Option<u64>` 与初始 `WatchStart`。
-     - 当底层 `tonic::Streaming` 返回传输错误或异常 EOF 时，按内部常量退避（起始 `50 ms`，指数倍增至上限 `500 ms`，单次断流最多重试 `16` 次）轮换其他可用端点重新调用 `KvApi::watch`：
-       - 若已交付过事件，以 `WatchStart::FromRevision(last_delivered_revision + 1)` 续订，确保不丢事件且不重复交付（初始快照尚未收完的情形见下一条）；
-       - 若尚未交付任何事件，沿用调用方初始 `WatchStart` 重新注册。`WatchStart`（`crates/ferrolap-catalog/src/meta.rs:251-258`）只有 `Now`、`FromRevision`、`InitialSnapshot` 三个变体。
-       - 初始为 `WatchStart::InitialSnapshot` 且已交付部分快照 `Put`、但尚未交付 `WatchEvent::Synced` 时，快照内各事件共用同一快照修订号，不能用 `FromRevision(last_delivered_revision + 1)` 续订（会漏掉剩余快照项）；此时改用 `WatchStart::InitialSnapshot` 重新注册，并丢弃重放快照中与已交付项相同的 `(key, revision)`，直到收到 `Synced` 后再按增量规则续订。
+     - **续订游标（2026-12-26 修订，取代原“`last_delivered_revision + 1` 续订”与“快照重放按 `(key, revision)` 去重”两条规则）**：客户端为每个 watch 流维护以下四种状态之一，只在把事件交付给调用方之后更新：
+       - `NotStarted`：尚未交付任何事件。
+       - `Snapshotting { snapshot_revision }`：初始为 `WatchStart::InitialSnapshot`，已交付至少一个快照 `Put`，尚未交付 `WatchEvent::Synced`。
+       - `Synced { snapshot_revision }`：已交付 `Synced { revision }`，此后尚未交付增量事件。
+       - `Incremental { revision, delivered_at_revision }`：最后交付的增量 `Put` / `Delete` 的修订号，以及该修订号下已交付的事件个数。交付修订号相同的下一个事件时计数加 1，修订号变大时重置为 1。
+       - 理由：一个写批次和一次多键租约过期都会在**同一修订号**下产生多个事件（`ferrolap-meta-local/src/kv_engine.rs:99-129`、`leases.rs:159-164`），只记录修订号不足以定位断点；快照 `Put` 的修订号是注册时刻的当前修订号（`ferrolap-meta-local/src/watch.rs:100-107`），重新注册后会变化，不能用来对已交付项去重。
+     - **`WatchStart::Now` 的首次注册**：调用方传入 `Now` 时，客户端在首次注册前先以线性一致读执行一次 `list(range, limit = 1)`，取返回的 `revision` 记为 `R0`，改用 `WatchStart::FromRevision(R0 + 1)` 注册。这样 `NotStarted` 状态下断流也能无遗漏续订；`R0` 之后、注册之前提交的变更属于调用 `watch` 之后发生的变更，交付给调用方符合 `Now` 的语义。
+     - 当底层 `tonic::Streaming` 返回传输错误或异常 EOF 时，按状态处理：
+       - `NotStarted`：按调用方初始起点重新注册（`Now` 已在首次注册时换成 `FromRevision(R0 + 1)`；`InitialSnapshot` 重新注册不会产生重复，因为尚未交付任何快照项）。
+       - `Synced { snapshot_revision: S }`：以 `WatchStart::FromRevision(S + 1)` 续订。快照已覆盖修订号 `S` 及之前的全部状态。
+       - `Incremental { revision: R, delivered_at_revision: n }`：以 `WatchStart::FromRevision(R)`（**包含 `R`**，见 `metadata.md` §1 第 4 条）续订，丢弃新流中前 `n` 个修订号为 `R` 的事件，再继续交付。同一修订号内的事件顺序由状态机按批次内顺序确定性地写入每个副本的事件历史，因此各端点一致。丢弃时逐个比对事件种类与键；若与已交付的不一致，按下面的“需重新同步”处理，不得静默交付。
+       - `Snapshotting { snapshot_revision: S }`：**不续订，返回“需重新同步”**。客户端向调用方交付 `Ok(WatchEvent::Compacted { oldest_available: Revision(S + 1) })`，然后结束流，不重连，也不递增 `ferrolap_meta_raft_watch_reconnects_total`。调用方必须丢弃已收到的部分快照，重新调用 `watch(range, WatchStart::InitialSnapshot)` 或全量重读。
+     - **为何用 `Compacted` 表示“需重新同步”，而不在客户端补发 `Delete`**：`metadata.md` 已把 `Compacted` 定义为“事件历史不足，调用方须全量重读”，G7 规定做不到不丢时返回 `Compacted`、不静默跳过，现有调用方都已处理该事件。快照中途断流正是“无法从当前位置无损续上”的情形，复用 `Compacted` 不新增 `WatchEvent` 变体，不改 `ferrolap-catalog` 公共类型和 gRPC 线格式。补发 `Delete` 的方案需要客户端缓存已交付快照的键与值，并与新快照逐键比对；补发的 `Delete` 也没有真实的删除修订号，会破坏“事件按修订号递增”的约定，因此不采用。快照阶段通常很短，重新同步的代价可以接受。
+       - 本条为架构师裁定，属于 S1-C4 详细设计的实现语义修正，不涉及新依赖、新配置键或阶段范围变更。
+     - **解码错误不重试**：`decode_watch_msg` 解码失败说明服务端发出了客户端无法理解的消息，重连后大概率重复出现。此类错误不进入续订，直接作为 `Err(MetaError::Internal)` 交付并结束流。只有传输错误和异常 EOF 进入退避续订。
+     - 退避参数不变：起始 `50 ms`，指数倍增至上限 `500 ms`，单次断流最多重试 `16` 次，轮换其他可用端点重新调用 `KvApi::watch`。`WatchStart`（`crates/ferrolap-catalog/src/meta.rs:251-258`）只有 `Now`、`FromRevision`、`InitialSnapshot` 三个变体。
      - **压缩以流内事件送达，不是错误**：当 `WatchStart::FromRevision(r)` 的 `r` 不大于已压缩修订号时，服务端在流中发送 `Ok(WatchEvent::Compacted { oldest_available })`（`meta.rs:284-288`；`ferrolap-meta-raft/src/grpc/kv_svc.rs:377` 编码为线格式 `Compacted`，客户端 `decode_watch_msg` 还原为 `WatchEvent::Compacted`），随后结束该流。`MetaError`（`meta.rs:293-320`）没有 `Compacted`，也没有 `InvalidArgument`。
-     - 客户端识别方式：对流中每个 `Ok(event)` 做匹配，遇到 `WatchEvent::Compacted { oldest_available }` 时，**原样把该事件交付给调用方，然后结束返回的 `WatchStream`**，不重连、不改用 `InitialSnapshot` 静默重启，避免调用方误判修订号连续性；由调用方决定是否重新做一次全量读取。
+     - 客户端识别方式：对流中每个 `Ok(event)` 做匹配，遇到 `WatchEvent::Compacted { oldest_available }` 时，**原样把该事件交付给调用方，然后结束返回的 `WatchStream`**，不重连、不改用 `InitialSnapshot` 静默重启，避免调用方误判修订号连续性；由调用方决定是否重新做一次全量读取。快照中途断流时客户端自行合成的“需重新同步”事件也是这一形态，调用方按同一方式处理。
      - 流中的 `Err(MetaError)`（例如 `MetaError::Unavailable`、`MetaError::Internal`）按既有语义处理：属于传输层断流的按上述退避规则续订；重试耗尽后把该错误作为流的最后一个元素交付并结束。
      - 每次成功重连调用可选注入的 `OpsMetrics::record_meta_raft_watch_reconnect()`（通过 `MetaClient::with_metrics(Arc<OpsMetrics>)` 注入，保持原构造方法向后兼容）。
 - **错误类别（`ErrorKind` / `MetaError`）**：
   - 游标已压缩：不是 `MetaError`，而是流内事件 `Ok(WatchEvent::Compacted { oldest_available })`；客户端交付该事件后结束流，不重试。
+  - 快照中途断流：客户端合成 `Ok(WatchEvent::Compacted { oldest_available: Revision(S + 1) })` 后结束流，不重试。
+  - 解码失败：`Err(MetaError::Internal)` 后结束流，不重试。
   - 全部端点耗尽重试上限仍不可达：`Err(MetaError::Unavailable)` 或 `Err(MetaError::Internal)`（含末次传输错误上下文，上层映射 `ErrorKind::Unavailable` / `ErrorKind::Internal`）。
 - **不触碰项（非目标）**：
   - 不修改 `ferrolap-meta-raft` 日志格式、`RedbLogStore`、`RedbRaftStateMachine` 持久化编码或 S1-C3 动态成员变更协议。
@@ -154,6 +186,11 @@
   2. 以已被压缩的修订号调用 `WatchStart::FromRevision` 时，调用方收到流内事件 `Ok(WatchEvent::Compacted { oldest_available })`，随后流结束；`ferrolap_meta_raft_watch_reconnects_total` 不递增，不触发重连。
   3. 3 节点全部关闭后，`watch` 在有界重试次数内终止并返回错误，不无限挂起。
   4. 调用 `MetaNode::publish_metrics` 后，`OpsMetrics::render()` 输出全部 6 项 `ferrolap_meta_raft_*` 系列，Leader 与 Follower 各自的 `role`、`current_term`、`last_applied_index`、`voters`、`learners` 与 `cluster_status()` 完全一致。
+  5. **同一修订号多事件断在中间**：经测试代理 watch，另一客户端执行一次含 3 个 `Put` 的 `write_batch`（同一修订号 `R`）；读到第 1 个事件后切断代理，继续读取，确定性地依次收到其余 2 个事件，且不重复第 1 个；随后写入的事件按修订号递增送达。
+  6. **快照中途断流**：预写入至少 3 个键，以 `WatchStart::InitialSnapshot` 订阅，读到第 1 个快照 `Put` 后切断代理，并在断流期间分别做一次写入和一次删除（删除已交付的那个键）。调用方随后收到 `Ok(WatchEvent::Compacted { oldest_available: Revision(S + 1) })`（`S` 为已交付快照项的修订号），流结束，`ferrolap_meta_raft_watch_reconnects_total` 不递增；不得出现重复的快照 `Put`，也不得在没有 `Compacted` 的情况下继续交付。
+  7. **`Synced` 之后断流**：以 `InitialSnapshot` 订阅并读到 `Synced { revision: S }` 后切断代理，期间写入 2 条；续订后恰好收到这 2 条，修订号均大于 `S`。
+  8. **`Now` 起点未交付即断流**：以 `WatchStart::Now` 订阅，在收到任何事件前切断代理，期间写入 2 条；续订后收到这 2 条，无遗漏。
+  9. **解码失败**：服务端（或测试替身）发出无法解码的消息时，调用方收到 `Err(MetaError::Internal)`，流结束，`ferrolap_meta_raft_watch_reconnects_total` 不递增。
 
 ---
 
@@ -306,32 +343,32 @@
 
 ## 7. 阶段 1 未交付能力盘点总表
 
-| 能力 | 出处 | 当前状态（`dec8c7e`） | 核实证据 | 处理方式 |
-| --- | --- | --- | --- | --- |
-| **S1-E3 多节点 gRPC 控制面** | 第六批设计 §3 | 在途未合入 | 工作树 `/workspace/ferrolap-phase1-s1-e3` HEAD `d4d9675`，未进 `origin/main` | 继续按第六批收尾合入 |
-| **S1-E4 跨节点 Arrow Flight 数据面（阶段 A + 阶段 B）** | 第八批设计 §2 | 阶段 A 在途；阶段 B 待 S1-E3 | 工作树 `/workspace/ferrolap-s1-e4-flight-exchange` HEAD `70cf3c4`；`flight_exchange.rs` 未接线 | 阶段 A 收尾后，待 S1-E3 合入即按第八批 §2.1 执行阶段 B |
-| **S1-L3 `FILES()` CSV 方言选项** | 第六批设计 §5 | 在途未合入 | 工作树 `/opt/ferrolap/wt/s1-l3-files-csv-options` HEAD `fa9dcc7`；`crates/ferrolap-query/src/files.rs` 仅解析 `column_separator`，无 `enclose`/`escape`/`skip_header` | 沿用第六批设计推进 |
-| **S1-L5 Stream Load `columns` 表达式与 `where`** | 第八批设计 §3 | 未合入 | `docs/design/phase1-batch8-slices.md` (#243)；`ferrolap-load/Cargo.toml` 尚未接入 `datafusion` | 沿用第八批设计推进 |
-| **S1-L6 Secret 信封加密与 `FILES()` 读 S3** | 第八批设计 §4 | 在途未合入 | 工作树 `/workspace/ferrolap-s1-l6-secret-s3` HEAD `17dd7db` | 继续按第八批收尾合入 |
-| **S1-L7 Routine Load（Kafka）** | 第八批设计 §5 | 未合入 | `docs/design/phase1-batch8-slices.md` (#243)；`ferrolap-load` 尚未接入 `rdkafka` feature | 沿用第八批设计推进 |
-| **M9-8A Iceberg HTTPS/TLS 与 REST OAuth2** | 第八批 `m9-iceberg-slice-8.md` | 在途未合入 | 工作树 `/workspace/ferrolap-m9-8a-https-oauth2` HEAD `4988500` | 继续按第八批收尾合入 |
-| **HSAP v1 点查：残余谓词、复合键 `=`+`IN`、分布式点查短路** | `phase1-standalone-mvp.md` §2.3 | 缺口 | `ferrolap-query/src/pk_lookup.rs:46-55`、`ferrolap-session/src/distributed_sql.rs:407-436` | **排入本批 S1-E9** |
-| **HSAP v1 按 PK 真 UPSERT** | `phase1-standalone-mvp.md` §2.3 / §5.6；`prd.md:215`（具体语法待详细设计） | 缺口 | `ferrolap-query/src/insert.rs:67` 拒绝 `replace_into`；`ferrolap-sql/src/lib.rs:156-163` 下 `REPLACE INTO` 解析报 `Unsupported statement REPLACE` | **排入本批 S1-E9**（建议语法 `REPLACE INTO`） |
-| **`UPDATE` 部分列更新** | 第五批 `:168`、`:219`；第六批 `:37`、`:237` | 未裁定 | `ferrolap-session/src/dml.rs:420-427` 要求全列 `SET` | **待 Wei 决定**（§10 W-5，不排入本批） |
-| **HSAP v1 热缓存点查零成本本地基准与回归套件** | `phase1-standalone-mvp.md` §5.6；`benchmarks.md` §2.6 / §6.3 | 缺口 | 无 `benches/`；`ferrolap-storage-row/tests/` 无分位数与零 GET 回归测试 | **排入本批 S1-F5** |
-| **HSAP v1 正式 `c6a.4xlarge` 1000 万行点查 SLO 验收** | `benchmarks.md` §6.3.2–§6.3.3 | 未测（缺机型） | 依赖 16 vCPU / 32 GiB 独立测试机（关联 #101 / #121） | **待 Wei 决定** |
-| **`ferrolap-meta-raft` 指标接入与 `watch` 切主重连** | `metadata.md` §2 / §4 | 缺口 | `ops_metrics.rs:239` 无 Raft 系列；`ferrolap-meta-raft/src/client.rs:308-348` 断流不重连 | **排入本批 S1-C4** |
-| **`INSERT INTO ... WITH LABEL` 与 `SHOW LOAD`** | `data-ingestion.md` §1.8 (I5 / U7)；`txn.rs:385` | 缺口 | `ferrolap-session/src/insert.rs:106` 硬编码 `label: None`；`ferrolap-sql` 无 `SHOW LOAD` | **排入本批 S1-L8** |
-| **`SHOW COMPUTE NODES` 与 `GET /api/cluster/status`** | `metadata.md:390` 只列管理命令与 `SHOW META NODES`；本切片为运维观测补充，出处引用较弱 | 缺口 | `ferrolap-http/src/lib.rs:375-388` 无集群状态路由；`ferrolap-sql` 无 `SHOW COMPUTE NODES` | **排入本批 S1-P2** |
-| **M9 REST `/v1/config` 前缀、`decimal(P,S)`/`fixed[L]`、`$partitions`、元数据表 `DESC`** | `m9-iceberg-slice-7.md:49-50`；Iceberg v2 规范 | 缺口 | `rest.rs:224` 以 `base_uri` 拼接调用处传入的 `/namespaces` 等路径，未做前缀发现；`meta.rs:647-676` 未解析规范串；`metadata_tables.rs:26` 无 `Partitions` | **排入本批 M9-9A** |
-| **Stream Load 2PC（`/api/transaction/*` 与 `two_phase_commit`）** | `phase1-standalone-mvp.md` §2.3；`data-ingestion.md` §5.6 | 阻塞于 #110 | `gh issue view 110`；`ferrolap-catalog/src/txn.rs:365,415` 强依赖 `TxnManager::prepare` | **待 Wei 决定**（不排入本批） |
-| **`ferrolapd` 多节点 Raft 启动装配与 `[cluster]` 配置** | `phase1-standalone-mvp.md` §2.2 / §7.3 | 未开始 | `ferrolap-server/Cargo.toml` 仅依赖 `ferrolap-meta-local`；待 S1-E3 / S1-E4 阶段 B 合入 | **后续批次** |
-| **分布式 SQL 扩展算子（`ORDER BY` / `LIMIT` / 外部表分布式扫描）** | `query-engine.md` | 未开始 | `ferrolap-session/src/distributed_sql.rs:331-379` 遇 `ORDER BY`/`LIMIT`/外部表回退单机 | **后续批次** |
-| **M9 REST 多级命名空间、`$entries` / `$all_data_files` / `$all_manifests`** | `m9-iceberg-slice-7.md:49`；`browse.rs:382` | 暂缓 | `browse.rs:382` 返回 `Unsupported` | **后续批次** |
-| **`INSERT OVERWRITE`、服务端攒批写入** | `phase1-standalone-mvp.md` §2.2；`ddl.rs:61` | 暂缓 | `ferrolap-sql/src/ddl.rs:61` 明确标 `late phase 1` 返回 `Unsupported` | **后续批次** |
-| **Stream Load gzip / zstd 解压** | `phase1-batch7-slices.md` §4 | 缺依赖审批 | `ferrolap-http/src/stream.rs` 拒绝非 `identity` 编码 | **待 Wei 决定** |
-| **#101 / #110 / #121 / `COM_STMT_RESET` / `DphypJoinReorder` / Iceberg v1 / 嵌套类型 / 外部表写入** | 既有硬约束 | 排除 | 第 4–8 批设计硬约束 | **排除** |
-| **#126**（测试计划文档回写） | 既有硬约束 | 已于 2026-12-25 合入 `main`（`a20424a`） | `git log origin/main` | 已完成，本批不重复安排 |
+| 能力 | 出处 | 截至 `ab8bca7` 的状态 | 当前状态（`dec8c7e`） | 核实证据 | 处理方式 |
+| --- | --- | --- | --- | --- | --- |
+| **S1-E3 多节点 gRPC 控制面** | 第六批设计 §3 | 已完成：#247（`09d28a8`） | 在途未合入 | 工作树 `/workspace/ferrolap-phase1-s1-e3` HEAD `d4d9675`，未进 `origin/main` | 继续按第六批收尾合入 |
+| **S1-E4 跨节点 Arrow Flight 数据面（阶段 A + 阶段 B）** | 第八批设计 §2 | 部分完成：阶段 A 已合入 #250（`3e3cdaa`）；阶段 B 尚未开始 | 阶段 A 在途；阶段 B 待 S1-E3 | 工作树 `/workspace/ferrolap-s1-e4-flight-exchange` HEAD `70cf3c4`；`flight_exchange.rs` 未接线 | 阶段 A 收尾后，待 S1-E3 合入即按第八批 §2.1 执行阶段 B |
+| **S1-L3 `FILES()` CSV 方言选项** | 第六批设计 §5 | 已完成：#246（`f65706c`） | 在途未合入 | 工作树 `/opt/ferrolap/wt/s1-l3-files-csv-options` HEAD `fa9dcc7`；`crates/ferrolap-query/src/files.rs` 仅解析 `column_separator`，无 `enclose`/`escape`/`skip_header` | 沿用第六批设计推进 |
+| **S1-L5 Stream Load `columns` 表达式与 `where`** | 第八批设计 §3 | 已完成：#254（`ab8bca7`）；`ferrolap-load` 已接入 `datafusion` | 未合入 | `docs/design/phase1-batch8-slices.md` (#243)；`ferrolap-load/Cargo.toml` 尚未接入 `datafusion` | 沿用第八批设计推进 |
+| **S1-L6 Secret 信封加密与 `FILES()` 读 S3** | 第八批设计 §4 | 在途，未合入（`feat/s1-l6-secret-s3`） | 在途未合入 | 工作树 `/workspace/ferrolap-s1-l6-secret-s3` HEAD `17dd7db` | 继续按第八批收尾合入 |
+| **S1-L7 Routine Load（Kafka）** | 第八批设计 §5 | 在途，未合入（`feat/s1-l7-routine-load-kafka`） | 未合入 | `docs/design/phase1-batch8-slices.md` (#243)；`ferrolap-load` 尚未接入 `rdkafka` feature | 沿用第八批设计推进 |
+| **M9-8A Iceberg HTTPS/TLS 与 REST OAuth2** | 第八批 `m9-iceberg-slice-8.md` | 已完成：#249（`c975e3c`） | 在途未合入 | 工作树 `/workspace/ferrolap-m9-8a-https-oauth2` HEAD `4988500` | 继续按第八批收尾合入 |
+| **HSAP v1 点查：残余谓词、复合键 `=`+`IN`、分布式点查短路** | `phase1-standalone-mvp.md` §2.3 | 已完成：#248（S1-E9，`0f03680`） | 缺口 | `ferrolap-query/src/pk_lookup.rs:46-55`、`ferrolap-session/src/distributed_sql.rs:407-436` | **排入本批 S1-E9** |
+| **HSAP v1 按 PK 真 UPSERT** | `phase1-standalone-mvp.md` §2.3 / §5.6；`prd.md:215`（具体语法待详细设计） | 已完成：#248（S1-E9，`0f03680`）；会话层在 `crates/ferrolap-session/src/lib.rs:1712` 拦截 `replace_into` 并交给 `dml.rs` 的 `replace_into` | 缺口 | `ferrolap-query/src/insert.rs:67` 拒绝 `replace_into`；`ferrolap-sql/src/lib.rs:156-163` 下 `REPLACE INTO` 解析报 `Unsupported statement REPLACE` | **排入本批 S1-E9**（建议语法 `REPLACE INTO`） |
+| **`UPDATE` 部分列更新** | 第五批 `:168`、`:219`；第六批 `:37`、`:237` | 待 Wei 决定（§10 W-5） | 未裁定 | `ferrolap-session/src/dml.rs:420-427` 要求全列 `SET` | **待 Wei 决定**（§10 W-5，不排入本批） |
+| **HSAP v1 热缓存点查零成本本地基准与回归套件** | `phase1-standalone-mvp.md` §5.6；`benchmarks.md` §2.6 / §6.3 | 已完成：#253（S1-F5，`4d1d2c6`） | 缺口 | 无 `benches/`；`ferrolap-storage-row/tests/` 无分位数与零 GET 回归测试 | **排入本批 S1-F5** |
+| **HSAP v1 正式 `c6a.4xlarge` 1000 万行点查 SLO 验收** | `benchmarks.md` §6.3.2–§6.3.3 | 待 Wei 决定（§10 W-2；#101 / #121 暂缓） | 未测（缺机型） | 依赖 16 vCPU / 32 GiB 独立测试机（关联 #101 / #121） | **待 Wei 决定** |
+| **`ferrolap-meta-raft` 指标接入与 `watch` 切主重连** | `metadata.md` §2 / §4 | 在途，未合入（S1-C4，`phase1/s1-c4-raft-metrics-watch`） | 缺口 | `ops_metrics.rs:239` 无 Raft 系列；`ferrolap-meta-raft/src/client.rs:308-348` 断流不重连 | **排入本批 S1-C4** |
+| **`INSERT INTO ... WITH LABEL` 与 `SHOW LOAD`** | `data-ingestion.md` §1.8 (I5 / U7)；`txn.rs:385` | 未开始（S1-L8） | 缺口 | `ferrolap-session/src/insert.rs:106` 硬编码 `label: None`；`ferrolap-sql` 无 `SHOW LOAD` | **排入本批 S1-L8** |
+| **`SHOW COMPUTE NODES` 与 `GET /api/cluster/status`** | `metadata.md:390` 只列管理命令与 `SHOW META NODES`；本切片为运维观测补充，出处引用较弱 | 在途，未合入（S1-P2，`feat/s1-p2-show-compute-nodes`） | 缺口 | `ferrolap-http/src/lib.rs:375-388` 无集群状态路由；`ferrolap-sql` 无 `SHOW COMPUTE NODES` | **排入本批 S1-P2** |
+| **M9 REST `/v1/config` 前缀、`decimal(P,S)`/`fixed[L]`、`$partitions`、元数据表 `DESC`** | `m9-iceberg-slice-7.md:49-50`；Iceberg v2 规范 | 在途，未合入（M9-9A，`feat/m9-9a-rest-config` 为暂停的未完成改动） | 缺口 | `rest.rs:224` 以 `base_uri` 拼接调用处传入的 `/namespaces` 等路径，未做前缀发现；`meta.rs:647-676` 未解析规范串；`metadata_tables.rs:26` 无 `Partitions` | **排入本批 M9-9A** |
+| **Stream Load 2PC（`/api/transaction/*` 与 `two_phase_commit`）** | `phase1-standalone-mvp.md` §2.3；`data-ingestion.md` §5.6 | 待 Wei 决定（§10 W-1；#110 暂缓） | 阻塞于 #110 | `gh issue view 110`；`ferrolap-catalog/src/txn.rs:365,415` 强依赖 `TxnManager::prepare` | **待 Wei 决定**（不排入本批） |
+| **`ferrolapd` 多节点 Raft 启动装配与 `[cluster]` 配置** | `phase1-standalone-mvp.md` §2.2 / §7.3 | 部分落地：#247 已让 `ferrolap-server` 依赖 `ferrolap-meta-raft` 并新增内部 `cluster` 模块；`[cluster]` 配置键仍未新增 | 未开始 | `ferrolap-server/Cargo.toml` 仅依赖 `ferrolap-meta-local`；待 S1-E3 / S1-E4 阶段 B 合入 | **后续批次** |
+| **分布式 SQL 扩展算子（`ORDER BY` / `LIMIT` / 外部表分布式扫描）** | `query-engine.md` | 暂缓（后续批次） | 未开始 | `ferrolap-session/src/distributed_sql.rs:331-379` 遇 `ORDER BY`/`LIMIT`/外部表回退单机 | **后续批次** |
+| **M9 REST 多级命名空间、`$entries` / `$all_data_files` / `$all_manifests`** | `m9-iceberg-slice-7.md:49`；`browse.rs:382` | 暂缓（后续批次） | 暂缓 | `browse.rs:382` 返回 `Unsupported` | **后续批次** |
+| **`INSERT OVERWRITE`、服务端攒批写入** | `phase1-standalone-mvp.md` §2.2；`ddl.rs:61` | 暂缓（后续批次） | 暂缓 | `ferrolap-sql/src/ddl.rs:61` 明确标 `late phase 1` 返回 `Unsupported` | **后续批次** |
+| **Stream Load gzip / zstd 解压** | `phase1-batch7-slices.md` §4 | 待 Wei 决定（§10 W-3） | 缺依赖审批 | `ferrolap-http/src/stream.rs` 拒绝非 `identity` 编码 | **待 Wei 决定** |
+| **#101 / #110 / #121 / `COM_STMT_RESET` / `DphypJoinReorder` / Iceberg v1 / 嵌套类型 / 外部表写入** | 既有硬约束 | 暂缓：#101、#121、#110、`COM_STMT_RESET`、`DphypJoinReorder`（`docs/process/project-conventions.md` §10.1）；Iceberg v1、嵌套类型、外部表写入为既有排除 | 排除 | 第 4–8 批设计硬约束 | **排除** |
+| **#126**（测试计划文档回写） | 既有硬约束 | 已完成：#126（`a20424a`） | 已于 2026-12-25 合入 `main`（`a20424a`） | `git log origin/main` | 已完成，本批不重复安排 |
 
 ---
 
@@ -408,5 +445,5 @@ S1-F5 只新增测试文件，不在上表中。S1-E3（`d4d9675`）与 S1-E4 �
 4. **部分列 `UPDATE` 不纳入本批（待 Wei 决定）**：S1-E9 保持 `SET` 未列全非主键列时返回 `Unsupported` 的现状；是否纳入阶段 1 及纳入时的并发合并规则见 §10 W-5。
 5. **分布式 SQL 不劫持主键单点等值查询（已裁定）**：开启分布式模式时，主键表的完整主键等值查询必须在 `classify_scan` 中显式退回单机 `PointLookupExec` 短路，保证 HSAP 点查延迟不因分布式全扫描退化。
 6. **HSAP v1 本地 SLO 回归套件与正式硬件门槛解耦（已裁定）**：默认 CI 回归只做确定性功能/正确性/命中率 ≥ 99%/零底层 GET/`PointLookupExec` 硬断言，不把易受共享环境抖动影响的绝对毫秒数当 CI 硬门禁；绝对毫秒分位数由 `#[ignore]` 采样入口输出并在正式机器上复核。
-7. **`MetaClient::watch` 重连严格遵守不丢不重与压缩透传（已裁定）**：仅在传输层断流时基于 `last_delivered_revision + 1` 指数退避切端续订；压缩以流内 `Ok(WatchEvent::Compacted { oldest_available })` 事件送达，客户端把该事件交付给调用方后结束流，不重连、不静默重启快照流，避免调用方误判修订号连续性。
+7. **`MetaClient::watch` 重连严格遵守不丢不重与压缩透传（已裁定）**：仅在传输层断流时指数退避切端续订：增量阶段以 `FromRevision(R)` 续订并丢弃修订号 `R` 下已交付的前 `n` 个事件，`Synced` 之后以 `FromRevision(S + 1)` 续订，`Now` 首次注册即换成 `FromRevision(R0 + 1)`；快照中途断流不续订，交付 `Compacted { oldest_available: S + 1 }` 作为“需重新同步”后结束流（2026-12-26 修订，取代原 `last_delivered_revision + 1` 与快照重放去重规则）；压缩以流内 `Ok(WatchEvent::Compacted { oldest_available })` 事件送达，客户端把该事件交付给调用方后结束流，不重连、不静默重启快照流，避免调用方误判修订号连续性。
 8. **运维只读接口不引入新依赖与新配置键（已裁定）**：`SHOW COMPUTE NODES` 与 `GET /api/cluster/status` 直接复用 `ferrolap-catalog::NodeRegistry`，不让 `ferrolap-http` 依赖 `ferrolap-meta-raft`，守住 `scripts/check-deps.sh` 依赖方向硬约束。

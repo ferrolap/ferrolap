@@ -16,10 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use ferrolap_common::Result as FerrolapResult;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -280,7 +282,7 @@ pub(crate) struct TransportError {
 
 /// 已解析的 endpoint 与签名参数。
 pub(crate) struct S3Client {
-    http: Client<HttpConnector, Full<Bytes>>,
+    http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     scheme_authority: String,
     host: String,
     bucket: String,
@@ -290,34 +292,37 @@ pub(crate) struct S3Client {
 }
 
 impl S3Client {
-    /// `endpoint` 已校验为 `http://host[:port]`（无路径）。
+    /// `endpoint` 已校验为 `http://host[:port]` 或 `https://host[:port]`（无路径）。
     pub(crate) fn new(
         endpoint: &Uri,
         bucket: String,
         region: String,
         credentials: Credentials,
         policy: RetryPolicy,
-    ) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_connect_timeout(Some(policy.connect_timeout));
-        connector.set_nodelay(true);
+        extra_ca_pem: Option<&[u8]>,
+    ) -> FerrolapResult<Self> {
+        let mut http_connector = HttpConnector::new();
+        http_connector.set_connect_timeout(Some(policy.connect_timeout));
+        http_connector.set_nodelay(true);
+        let connector = super::tls::build_https_connector_with_http(http_connector, extra_ca_pem)?;
         let http = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(15))
             .retry_canceled_requests(false)
             .build(connector);
+        let scheme = endpoint.scheme_str().unwrap_or("http");
         let host = endpoint
             .authority()
             .map(|a| a.as_str().to_owned())
             .unwrap_or_default();
-        Self {
+        Ok(Self {
             http,
-            scheme_authority: format!("http://{host}"),
+            scheme_authority: format!("{scheme}://{host}"),
             host,
             bucket,
             region,
             credentials,
             policy,
-        }
+        })
     }
 
     pub(crate) fn bucket(&self) -> &str {

@@ -27,9 +27,12 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
-# S3 后端（存储设计 r3.24 §4.2）：只做 http/1.1 客户端，不带 TLS。
+# S3 后端（存储设计 r3.24 §4.2；M9-8A 升级支持 https/TLS，ring 后端）。
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
 http-body-util = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
@@ -45,6 +48,7 @@ futures = { workspace = true }
 object_store = { workspace = true, features = ["fs"] }
 proptest = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

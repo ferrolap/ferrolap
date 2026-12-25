@@ -31,6 +31,8 @@ mod m9_5a_tests;
 #[cfg(test)]
 mod m9_6a_tests;
 #[cfg(test)]
+mod m9_8a_tls_oauth_tests;
+#[cfg(test)]
 mod s3_e2e_tests;
 #[cfg(test)]
 mod sandbox_tests;
@@ -231,8 +233,8 @@ async fn load_external_metadata_local(
             {
                 bytes.to_vec()
             } else {
-                let token = meta.properties.get("token").map(String::as_str);
-                let client = rest_client(catalog_name, uri, token)?;
+                let _ = uri;
+                let client = rest_client(catalog_name, &meta.properties)?;
                 let loaded = client
                     .load_table_metadata(&[namespace.to_owned()], table)
                     .await?;
@@ -399,13 +401,12 @@ async fn load_external_metadata_s3(
                 (bytes, Some(metadata_uri))
             }
             ExternalCatalogKind::IcebergRest => {
-                let uri = meta.properties.get("uri").ok_or_else(|| {
-                    Error::invalid_argument(format!(
+                if !meta.properties.contains_key("uri") {
+                    return Err(Error::invalid_argument(format!(
                         "external catalog '{catalog_name}' is missing uri"
-                    ))
-                })?;
-                let token = meta.properties.get("token").map(String::as_str);
-                let client = rest_client(catalog_name, uri, token)?;
+                    )));
+                }
+                let client = rest_client(catalog_name, &meta.properties)?;
                 let loaded = client
                     .load_table_metadata(&[namespace.to_owned()], table)
                     .await?;
@@ -737,12 +738,26 @@ pub async fn load_external_table_metadata(
     parse_metadata_json(&metadata_bytes)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_EXTRA_CA_PEM: Vec<u8>;
+}
+
+#[cfg(test)]
+pub(crate) fn current_test_ca_pem() -> Option<Vec<u8>> {
+    TEST_EXTRA_CA_PEM.try_with(Clone::clone).ok()
+}
+
+#[cfg(test)]
+pub(crate) async fn with_test_ca_pem<F: std::future::Future>(ca_pem: &[u8], fut: F) -> F::Output {
+    TEST_EXTRA_CA_PEM.scope(ca_pem.to_vec(), fut).await
+}
+
 pub(crate) fn rest_client(
     catalog_name: &str,
-    uri: &str,
-    token: Option<&str>,
+    properties: &std::collections::BTreeMap<String, String>,
 ) -> Result<Arc<IcebergRestClient>> {
-    cache::global_cache().rest_client_for(catalog_name, uri, token)
+    cache::global_cache().rest_client_for(catalog_name, properties)
 }
 
 fn remember_table_location(

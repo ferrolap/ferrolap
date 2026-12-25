@@ -16,6 +16,7 @@ mod files_csv;
 mod files_json;
 mod json;
 mod options;
+mod transform;
 
 #[cfg(test)]
 mod pipeline_tests;

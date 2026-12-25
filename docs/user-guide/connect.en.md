@@ -8,12 +8,12 @@ module: protocol
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-25
 ---
 
 # Connecting to Ferrolap
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code. This is a draft and does not mean that any milestone has been signed off.
+> This document describes behavior that is merged on `main` and not yet released. The software has not been released. This is a draft and does not mean that any milestone has been signed off.
 
 Local probes in this document use the TCP loopback address `127.0.0.1` with TLS disabled. Connect with the port, username, and password configured on the server. In the handshake, Ferrolap declares the default authentication plugin `mysql_native_password`.
 
@@ -86,13 +86,13 @@ Coverage includes in-repo protocol and session-layer tests (test drivers and raw
 
 ## `information_schema`
 
-The current code provides seven virtual tables—`information_schema.schemata`, `information_schema.tables`, `information_schema.columns`, and the key/constraint catalogs `information_schema.statistics`, `information_schema.key_column_usage`, `information_schema.table_constraints`, and `information_schema.referential_constraints`. Their contents are generated dynamically from the catalog at query time, so the next statement after a DDL change already sees the update.
+The current code provides eight virtual tables—`information_schema.schemata`, `information_schema.tables`, `information_schema.columns`, `information_schema.views`, and the key/constraint catalogs `information_schema.statistics`, `information_schema.key_column_usage`, `information_schema.table_constraints`, and `information_schema.referential_constraints`. Their contents are generated dynamically from the catalog at query time, so the next statement after a DDL change already sees the update. `information_schema.views` is merged on `main` and not yet released (#241).
 
-- `SHOW DATABASES` includes `information_schema`, and `USE information_schema` works. When the current database is `information_schema`, `SHOW TABLES` lists `columns`, `key_column_usage`, `referential_constraints`, `schemata`, `statistics`, `table_constraints`, and `tables`; unqualified queries can also reach these virtual tables.
+- `SHOW DATABASES` includes `information_schema`, and `USE information_schema` works. When the current database is `information_schema`, `SHOW TABLES` lists `columns`, `key_column_usage`, `referential_constraints`, `schemata`, `statistics`, `table_constraints`, `tables`, and `views`; unqualified queries can also reach these virtual tables.
 - In `information_schema.tables`, these virtual tables themselves have `TABLE_TYPE` `VIEW`.
-- The database name `information_schema` and the seven virtual view names above match case-insensitively in ASCII; backtick quoting is the same. `USE Information_Schema`, `INFORMATION_SCHEMA.TABLES`, `information_schema.COLUMNS`, and `INFORMATION_SCHEMA.STATISTICS` all reach the corresponding virtual objects. Results and `SHOW DATABASES` / `SHOW TABLES` still print the lowercase canonical names. User database names and user table names remain case-sensitive.
+- The database name `information_schema` and the eight virtual view names above match case-insensitively in ASCII; backtick quoting is the same. `USE Information_Schema`, `INFORMATION_SCHEMA.TABLES`, `information_schema.COLUMNS`, and `INFORMATION_SCHEMA.STATISTICS` all reach the corresponding virtual objects. Results and `SHOW DATABASES` / `SHOW TABLES` still print the lowercase canonical names. User database names and user table names remain case-sensitive.
 - `SHOW [FULL] COLUMNS`, `DESC`, and `DESCRIBE` can describe these virtual tables, either as `information_schema.<view>` or, when the current database is `information_schema`, as the view name alone. The reported column names, types, and nullability match the corresponding rows in `information_schema.columns` for that virtual table; virtual-table columns have no keys or comments.
-- Other `information_schema` views (for example `views`, `ROUTINES`, `PARAMETERS`) are not available; querying or describing them returns 1146 / 42S02.
+- Other `information_schema` views (for example `ROUTINES`, `PARAMETERS`) are not available; querying or describing them returns 1146 / 42S02.
 
 DBeaver Community 26.3.0 (driver Connector/J 8.2.0) has a GUI manual smoke record for connecting, browsing databases and tables, viewing columns, and running a query: `tests/clients/gui_smoke_status_rerun/RESULTS.zh.md`. In that latest rerun all four steps succeeded; the connection-initialization log still recorded failures to read `information_schema.KEYWORDS` and plugin information, which did not block those four steps. BI probe statement replay through Connector/J (not sent by DBeaver itself) is in `tests/clients/bi_probe_replay_rerun/RESULTS.zh.md`. See [M7 验收记录](../test/m7-acceptance.md) (Chinese only) §3 (M7-01). Those records do not mark M7 as signed off.
 

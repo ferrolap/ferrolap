@@ -34,7 +34,7 @@ use sqlparser::ast::{ObjectName, Query, Statement};
 
 use super::float_cmp;
 use super::information_schema;
-use super::pk_lookup::point_lookup_keys;
+use super::pk_lookup::{is_point_lookup_pk_filter, point_lookup_keys};
 use super::point_lookup_exec::PointLookupExec;
 use super::pushdown::ScanColumns;
 use super::scan_exec::StorageScanExec;
@@ -628,7 +628,9 @@ impl TableProvider for SnapshotTable {
         Ok(filters
             .iter()
             .map(|filter| {
-                if columns.convert_filter(filter).is_some() {
+                if columns.convert_filter(filter).is_some()
+                    || is_point_lookup_pk_filter(&self.table, &self.schema, filter)
+                {
                     TableProviderFilterPushDown::Inexact
                 } else {
                     TableProviderFilterPushDown::Unsupported
@@ -660,8 +662,8 @@ impl TableProvider for SnapshotTable {
                     "point lookup is required for primary-key equality / IN on this table",
                 ))));
             }
-            // Point lookup consumes the PK predicates; residual filters are not allowed
-            // by point_lookup_keys, so LIMIT can apply after the lookup via DataFusion.
+            // Point lookup consumes the PK covering predicates. Residual filters stay
+            // for DataFusion FilterExec (Inexact pushdown). LIMIT still applies above.
             let _ = limit;
             return Ok(Arc::new(PointLookupExec::try_new(
                 schema,
