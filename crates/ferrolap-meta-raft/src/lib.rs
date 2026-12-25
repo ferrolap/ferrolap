@@ -24,6 +24,8 @@ mod wire;
 pub use channel_store::ChannelMetaStore;
 pub use chunk::{APPEND_CHUNK_BYTES, MAX_DECODING_MESSAGE_SIZE, truncate_append_entries_to_budget};
 pub use client::MetaClient;
+#[doc(hidden)]
+pub use client::WatchTestFault;
 pub use command::{
     IdSequenceWire, MAX_LOG_ENTRY_BYTES, MAX_LOG_ENTRY_OPS, MetaOpWire, RaftCommand,
 };

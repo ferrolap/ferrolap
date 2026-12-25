@@ -13,6 +13,7 @@ last_updated: 2026-12-25
 
 ## 架构与 ADR
 
+- [Ferrolap 架构概览](../architecture/overview.md)
 - [Ferrolap 架构决策与路线图](../architecture/architecture-decisions.md)
 - [Ferrolap 用户文档站点方案](../adr/0002-docs-site-docusaurus.md)（ADR 0002）
 
