@@ -12,7 +12,7 @@ last_updated: 2026-12-26
 
 # Ferrolap 架构概览
 
-> **基准**：本文按 `origin/main` `4ec76ee`（#269，S1-P2 已合入）的代码核对。只描述 `main` 上已有的实现；尚未交付的能力标为**规划中**，在途或暂缓的能力另行注明。
+> **基准**：本文按 `origin/main` `4ec76ee`（#269，S1-P2 已合入）的代码核对，并补记其后合入的 S1-C4（#275，`a030d86`）。只描述 `main` 上已有的实现；尚未交付的能力标为**规划中**，在途或暂缓的能力另行注明。
 > **读者**：需要了解 Ferrolap 整体结构的开发者与评审者。各模块的接口细节见链接的详细设计。
 > **相关文档**：[架构决策与路线图](architecture-decisions.md)、[第一阶段技术方案：单机 MVP](../design/phase1-standalone-mvp.md)、[术语表](../glossary.md)。
 
@@ -125,7 +125,7 @@ Stream Load 两阶段提交**待 Wei 决定**，其所依赖的 #110 暂缓；St
 
 | 部件 | `main` 上的状态 |
 | --- | --- |
-| `ferrolap-meta-raft` | 已合入：openraft 日志与状态机、tonic 服务、`MetaClient`（S1-C1 #193、S1-C2 #225），动态成员变更与集群状态导出（S1-C3 #238）。Raft 元数据指标与 `watch` 切主自动续订（S1-C4）在途，未合入 |
+| `ferrolap-meta-raft` | 已合入：openraft 日志与状态机、tonic 服务、`MetaClient`（S1-C1 #193、S1-C2 #225），动态成员变更与集群状态导出（S1-C3 #238）。Raft 元数据指标与 `MetaClient::watch` 切主自动续订（S1-C4 #275） |
 | 节点注册 | 已合入：`ferrolap-catalog` 的 `NodeRegistry` 维护节点信息与租约，节点状态为 `Joining`、`Active`、`Draining`、`Decommissioned`（S1-C1、S1-E3 #247） |
 | 分布式规划与调度 | 已合入：`ferrolap-query` 的 `distributed` 模块负责扫描分配、绑定 Snapshot 的计划、进程内 Exchange 与 Hash 分区 / Gather（S1-E1 / S1-E2 #205 及后续切片）；会话 SQL 经内部开关接入分布式路径（S1-E6 #216），支持的子集之外静默回退单机 |
 | 跨进程控制面 | 已合入：gRPC `FragmentControl` 服务（`SubmitFragment`、`CancelFragment`、`ReportStatus`），跨进程小结果经控制面响应携带 Arrow IPC 批次（S1-E3 #247） |

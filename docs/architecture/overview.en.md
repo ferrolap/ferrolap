@@ -13,7 +13,7 @@ last_updated: 2026-12-26
 
 # Ferrolap Architecture Overview
 
-> **Baseline**: checked against the code on `origin/main` `4ec76ee` (#269, S1-P2 merged). This page describes only what is implemented on `main`. Capabilities not yet delivered are marked **Planned**; in-progress or deferred ones are noted separately.
+> **Baseline**: checked against the code on `origin/main` `4ec76ee` (#269, S1-P2 merged), plus S1-C4 (#275, `a030d86`), which was merged afterwards. This page describes only what is implemented on `main`. Capabilities not yet delivered are marked **Planned**; in-progress or deferred ones are noted separately.
 > **Readers**: developers and reviewers who need the overall structure of Ferrolap. Interface details are in the linked design documents (Chinese only).
 > **Related documents**: [Architecture decisions and roadmap](architecture-decisions.md), [Phase 1 technical plan: standalone MVP](../design/phase1-standalone-mvp.md), [Glossary](../glossary.md).
 
@@ -126,7 +126,7 @@ Without `--config`, the process only prints its version and exits.
 
 | Component | Status on `main` |
 | --- | --- |
-| `ferrolap-meta-raft` | Merged: openraft log and state machine, tonic services, `MetaClient` (S1-C1 #193, S1-C2 #225), dynamic membership changes and cluster state export (S1-C3 #238). Raft metadata metrics and automatic `watch` resubscription after a leader change (S1-C4) are in progress, not merged |
+| `ferrolap-meta-raft` | Merged: openraft log and state machine, tonic services, `MetaClient` (S1-C1 #193, S1-C2 #225), dynamic membership changes and cluster state export (S1-C3 #238). Raft metadata metrics and automatic `MetaClient::watch` resubscription after a leader change (S1-C4 #275) |
 | Node registration | Merged: `NodeRegistry` in `ferrolap-catalog` keeps node information and leases. Node states are `Joining`, `Active`, `Draining`, and `Decommissioned` (S1-C1, S1-E3 #247) |
 | Distributed planning and scheduling | Merged: the `distributed` module of `ferrolap-query` handles scan assignment, Snapshot-bound plans, in-process Exchange, and Hash partition / Gather (S1-E1 / S1-E2 #205 and later slices). Session SQL reaches the distributed path through an internal switch (S1-E6 #216); statements outside the supported subset silently fall back to standalone execution |
 | Cross-process control plane | Merged: the gRPC `FragmentControl` service (`SubmitFragment`, `CancelFragment`, `ReportStatus`). Small cross-process results are carried as Arrow IPC batches in control-plane responses (S1-E3 #247) |
