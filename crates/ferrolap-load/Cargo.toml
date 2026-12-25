@@ -6,16 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Stream Load and INSERT decode path. Does not depend on ferrolap-query."
+description = "Stream Load, Routine Load, and INSERT decode path. Does not depend on ferrolap-query."
 
 [features]
 default = []
-# Phase 1 Routine Load. rdkafka 0.39.0 stays out of Cargo.lock until this
-# feature gains that optional dependency. It is empty on purpose.
-kafka = []
+# Phase 1 Routine Load with optional rdkafka backend (bundled librdkafka, no libz/ssl/sasl).
+kafka = ["dep:rdkafka"]
 
 [dependencies]
 arrow = { workspace = true }
+async-trait = { workspace = true }
 bytes = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
@@ -24,13 +24,13 @@ ferrolap-storage-api = { workspace = true }
 ferrolap-types = { workspace = true }
 futures = { workspace = true }
 object_store = { workspace = true }
+rdkafka = { workspace = true, default-features = false, features = ["tokio"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-async-trait = { workspace = true }
 ferrolap-catalog = { workspace = true, features = ["mem-store"] }
 object_store = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

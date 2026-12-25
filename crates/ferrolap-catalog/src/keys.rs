@@ -81,6 +81,52 @@ pub fn node_prefix() -> &'static [u8] {
     b"n/node/"
 }
 
+/// Routine Load job metadata key `l/rl/job/{job_id}`, using an 8-byte big-endian ID.
+pub fn routine_load_job_key(job_id: u64) -> MetaKey {
+    catalog_key(b"l/rl/job/", &job_id.to_be_bytes())
+}
+
+/// Prefix of all Routine Load job metadata keys (`l/rl/job/`).
+pub fn routine_load_job_prefix() -> &'static [u8] {
+    b"l/rl/job/"
+}
+
+/// Routine Load job name index key `l/rl/jobn/{db_id}/{name}`.
+pub fn routine_load_job_name_key(db: DbId, name: &str) -> MetaKey {
+    let mut key = b"l/rl/jobn/".to_vec();
+    key.extend_from_slice(&db.0.to_be_bytes());
+    key.push(b'/');
+    key.extend_from_slice(name.as_bytes());
+    MetaKey::new(key)
+}
+
+/// Prefix of all Routine Load job name index keys in a database (`l/rl/jobn/{db_id}/`).
+pub fn routine_load_job_name_prefix(db: DbId) -> Vec<u8> {
+    let mut prefix = b"l/rl/jobn/".to_vec();
+    prefix.extend_from_slice(&db.0.to_be_bytes());
+    prefix.push(b'/');
+    prefix
+}
+
+/// Routine Load partition progress key `l/rl/prog/{job_id}/{partition}`.
+///
+/// `job_id` is encoded as 8 big-endian bytes and `partition` as 4 big-endian bytes.
+pub fn routine_load_progress_key(job_id: u64, partition: i32) -> MetaKey {
+    let mut key = b"l/rl/prog/".to_vec();
+    key.extend_from_slice(&job_id.to_be_bytes());
+    key.push(b'/');
+    key.extend_from_slice(&partition.to_be_bytes());
+    MetaKey::new(key)
+}
+
+/// Prefix of all Routine Load partition progress keys for one job (`l/rl/prog/{job_id}/`).
+pub fn routine_load_progress_prefix(job_id: u64) -> Vec<u8> {
+    let mut prefix = b"l/rl/prog/".to_vec();
+    prefix.extend_from_slice(&job_id.to_be_bytes());
+    prefix.push(b'/');
+    prefix
+}
+
 fn catalog_key(prefix: &[u8], suffix: &[u8]) -> MetaKey {
     MetaKey::new([prefix, suffix].concat())
 }
@@ -136,8 +182,29 @@ mod tests {
                 node_key(ferrolap_common::NodeId(0x0102_0304_0506_0708)),
                 b"n/node/\x01\x02\x03\x04\x05\x06\x07\x08",
             ),
+            (
+                routine_load_job_key(0x22),
+                b"l/rl/job/\x00\x00\x00\x00\x00\x00\x00\x22",
+            ),
+            (
+                routine_load_job_name_key(db, "orders_rl"),
+                b"l/rl/jobn/\x01\x02\x03/\x05\x06\x07\x08/orders_rl",
+            ),
+            (
+                routine_load_progress_key(0x22, 3),
+                b"l/rl/prog/\x00\x00\x00\x00\x00\x00\x00\x22/\x00\x00\x00\x03",
+            ),
         ] {
             assert_eq!(node_prefix(), b"n/node/");
+            assert_eq!(routine_load_job_prefix(), b"l/rl/job/");
+            assert_eq!(
+                routine_load_job_name_prefix(db),
+                b"l/rl/jobn/\x01\x02\x03/\x05\x06\x07\x08/"
+            );
+            assert_eq!(
+                routine_load_progress_prefix(0x22),
+                b"l/rl/prog/\x00\x00\x00\x00\x00\x00\x00\x22/"
+            );
             assert_eq!(key.as_slice(), expected);
         }
     }

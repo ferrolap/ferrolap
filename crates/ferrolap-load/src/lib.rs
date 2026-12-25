@@ -3,7 +3,7 @@
 //! Design: `docs/design/data-ingestion.md` (r6.1) and
 //! `docs/design/phase1-standalone-mvp.md` §3.2 and §7.2.
 //! This crate does not depend on `ferrolap-query`, any protocol crate, redb,
-//! or the columnar format. `rdkafka` is not linked; feature `kafka` is reserved.
+//! or the columnar format. Optional `kafka` feature links `rdkafka` (disabled in default builds).
 
 #![deny(missing_docs)]
 
@@ -15,6 +15,7 @@ mod ext;
 mod files_json;
 mod json;
 mod options;
+pub mod routine_load;
 
 #[cfg(test)]
 mod pipeline_tests;
