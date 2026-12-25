@@ -4,7 +4,7 @@ lang: zh
 status: draft
 owner: 产品经理
 module: prd
-doc_version: "8.1"
+doc_version: "8.2"
 product_version: unreleased
 milestone: phase-0
 last_updated: 2026-12-26
@@ -84,7 +84,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | 阶段 0（v0.1.0） | 单机单进程可用：MySQL 客户端可连、OLAP 方言 DDL 子集、完整 `SELECT`、INSERT / Stream Load / `FILES()` 导入、重启不丢数据；TPC-H 派生测试、SSB、ClickBench 正确并产出性能基线 | 来自 MVP §2.1、§9；截至 2026-12-25 核心能力与文档草稿已合入 `main`，但 M8 未签收、SF10 正式基线尚未产出、v0.1.0 未发布 |
 | 阶段 1（存算分离） | **已决策**：HSAP v1（Unique/主键表、单点等值与批量 IN 点查、按主键的 UPSERT/DELETE）；多节点必须配对象存储、计算节点无状态、可多计算节点。规划（建议）：openraft 元数据服务（元数据可多副本）、分区分桶（**不做数据多副本**）、自研 Processor 图调度、Aggregate 模型、Routine Load、服务端攒批 | HSAP 见第 4.8 节；存算分离基本形态见第 4.9 节。截至 2026-12-25，HSAP v1 核心路径、openraft 集群、多计算节点控制面与 Arrow Flight 数据面阶段 A 等已合入 `main`（详见第 4.4 节）。弹性伸缩不在本阶段，见阶段 3 |
 | 阶段 2 | **已决策**：HSAP v2 行列混存（同一 Snapshot 下，行存服务点查、列存服务分析）。规划（建议）：Segment v1 与索引、自研 Cascades CBO + DPhyp、`COPY INTO` / Stage | HSAP v2 来自正式排期（第 4.8 节）；其余来自架构决策路线图（建议性） |
-| 阶段 3 | 弹性与默认对象存储：S3 等成为默认后端、缓存、Resource Group、计算组（Compute Group）与弹性伸缩、第二种线协议（阶段 3 计划）。无状态计算与多计算节点属于阶段 1 范围（R1-13），当前为进行中 / 部分交付：已合入多计算节点控制面（#247）与 Arrow Flight 数据面阶段 A（#250）；S1-E4 阶段 B 接线，以及 `ferrolapd` 多节点启动装配与 `[cluster]` 配置尚未完成，后者暂缓至下一批。没有阶段 1 多节点验收记录 | 弹性能力留在本阶段，不从阶段 3 前移（项目经理 2026-11-13 确认） |
+| 阶段 3 | 弹性与默认对象存储：S3 等成为默认后端、缓存、Resource Group、计算组（Compute Group）与弹性伸缩、第二种线协议（阶段 3 计划）。无状态计算与多计算节点属于阶段 1 范围（R1-13），已合入多计算节点控制面（#247）、Arrow Flight 数据面阶段 A（#250）与阶段 B 接线（#294），状态为「main 上已合入，尚未发布」；`ferrolapd` 多节点启动装配与 `[cluster]` 配置尚未完成 | 弹性能力留在本阶段，不从阶段 3 前移（项目经理 2026-11-13 确认） |
 | 阶段 4 | 物化视图与湖仓增强：SPJG 改写、Dynamic Table、湖格式与 Unified Catalog、Arrow Flight SQL、Time Travel / Clone | 同上 |
 
 架构决策文档注明「阶段划分和顺序可随团队规模调整」，因此阶段 1–4 中除已决策项外的范围在本文中都是**规划**，不是承诺。HSAP 正式排期见第 4.8 节与 D2。
@@ -379,16 +379,16 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | R1-01 | openraft 元数据服务，替换 `MetaStore` 实现 | P0 | **进行中 / 部分交付** | 架构决策 路线图；已合入 `ferrolap-meta-raft` 脚手架（#193）、openraft + tonic gRPC 集群（#225）、动态成员变更与集群状态导出（#238）；`ferrolapd` 多节点 Raft 装配暂缓至下一批（`phase1-batch9-slices.md` §9） |
 | R1-02 | 元数据节点 / 计算节点按角色启动（同一二进制） | P0 | **进行中 / 部分交付** | 架构决策 §1；已合入 `NodeRegistry`（#193）、跨进程多计算节点注册/租约摘除与控制面分发（#247）；`ferrolapd` 多节点 `[cluster]` 配置装配暂缓至下一批 |
 | R1-03 | 分区分桶（`PARTITION BY`、bucket）。**数据多副本不在范围内**，数据可靠性交给对象存储。元数据多副本属于元数据服务（R1-01），不是数据副本 | P0（分桶）；数据多副本不做 | **部分交付** | 架构决策路线图阶段 1；`BUCKET_SCHEME_V1` 分桶已用于列存（#65/#67）与行存写入/Compaction（#223）及分桶裁剪（#237）；`PARTITION BY` 仍计划中 |
-| R1-04 | 跨节点 Exchange（Arrow Flight） | P0 | **进行中 / 部分交付** | 架构决策 路线图；已合入 `FragmentSpec` 版本化编解码（#210）与 S1-E4 阶段 A 跨节点 Arrow Flight 数据面 Exchange（#250）；阶段 B 完整打通进行中 |
+| R1-04 | 跨节点 Exchange（Arrow Flight） | P0 | **main 上已合入，尚未发布** | 架构决策 路线图；已合入 `FragmentSpec` 版本化编解码（#210）、S1-E4 阶段 A（#250）与阶段 B `do_put` / `do_get` 接线及多节点验收（#294） |
 | R1-05 | 自研 Processor 图调度器 + 时间片 + 调度组（Scheduling Group）；可与 DataFusion 执行 A/B 切换 | P0 | **计划中** | MVP §3.5（当前已完成进程内分布式规划调度 #205/#216/#229/#239；自研 Processor 图调度器尚未合入） |
 | R1-06 | 聚合模型（Aggregate） | P1 | **计划中** | 架构决策 路线图 |
 | R1-07 | Compaction 与服务端攒批写入 | P0（建议：对象存储上小文件问题直接影响可用性） | **部分交付**（服务端攒批 **暂缓**） | MVP Q12；架构决策 §7；列存默认关闭 Compaction（#142/#148/#149）与行存 Compaction/墓碑回收/GC 联调（#204）已合入；服务端攒批暂缓至后续批次（`phase1-batch9-slices.md` §9） |
-| R1-08 | Routine Load（Kafka） | P1 | **计划中** | 架构决策 路线图；`rdkafka =0.39.0` 已获批准 pin 并写入工作区 `Cargo.toml`，`ferrolap-load` 的 `kafka` 特性尚为空（`project-conventions.md` §6.1） |
+| R1-08 | Routine Load（Kafka） | P1 | **main 上已合入，尚未发布** | 架构决策 路线图；S1-L7 已合入（#288），默认构建不含 Kafka 后端，启用 `ferrolap-load/kafka` 特性时链接 `rdkafka =0.39.0` 与内置 `librdkafka`（仅明文连接，Kafka 凭据尚未接入 Secret） |
 | R1-09 | TLS 与 `caching_sha2_password` 完整支持 | P1 | **计划中** | MVP §6.2（M9 外部目录客户端已接入 HTTPS/TLS #249；MySQL 服务端 TLS 与 `caching_sha2_password` 尚未合入） |
 | R1-10 | 阶段 0 → 阶段 1 的数据与元数据升级路径（redb → openraft） | P0（建议） | **计划中 / 待确认** | 本文推断；设计文档未覆盖，见 Q4 |
-| R1-11 | Iceberg 只读为可选 M9，已以自研只读路径落地（原因见 `docs/design/m9-iceberg-slice-1.md`），不自动进入本阶段 | 不在本阶段排期 | **已独立推进（见 R0-31）** | M9-1A 至 M9-8A 已在 `main` 渐进合入（实现 #197、#199、#202、#207、#208、#212、#213、#214、#218、#224、#227、#230、#232、#234、#235、#240、#249；回归与后续修复 #203、#206、#211、#228），不阻塞阶段 1 主线 |
+| R1-11 | Iceberg 只读为可选 M9，已以自研只读路径落地（原因见 `docs/design/m9-iceberg-slice-1.md`），不自动进入本阶段 | 不在本阶段排期 | **main 上已合入，尚未发布（见 R0-31）** | M9-1A 至 M9-9A 已在 `main` 渐进合入（含 #279 M9-9A、#283 pyiceberg 互通测试、#293 decimal 分区值修复），不阻塞阶段 1 主线 |
 | R1-12 | HSAP v1：Unique/主键表、单点等值与批量 IN 点查、按主键的全行 UPSERT/DELETE。其中 `UNIQUE KEY` 映射到 Primary Key（D7）：两种建表语法都接受，catalog 保留 `keys_type` 供 `SHOW CREATE TABLE` 还原；共用行存、主键索引、点查和按键全行 UPSERT/DELETE；默认 `orientation = row`；二级 UNIQUE / 多 UNIQUE 索引明确报错；不做 `REPLACE_IF_NOT_NULL` 聚合列语义 | P0（已决策） | **已交付（核心路径；正式 SLO 与部分列 UPDATE 待决定）** | 已决策 D2、D7；已合入行存引擎 #196、主键表 DML 与点查路由 #198、持久化行存接入 `ferrolapd` 与并发唯一键复检 #200、行存 Compaction/GC #204、serving 缓存 #220、Stream Load 写行表 #222、行存分桶 #223、主键/分桶裁剪 #237、行表分布式查询 #239、冷段页填充与缓存指标 #244、`REPLACE INTO` 真 UPSERT #248、热缓存点查基准与回归套件 #253。正式点查 SLO 测试机验收为 **W-2 待决定**，部分列 `UPDATE` 为 **W-5 待决定** |
-| R1-13 | 多节点必须配对象存储；计算节点无状态；可部署多个计算节点 | P0（已决策） | **进行中 / 部分交付** | 项目经理 2026-11-13 确认（第 4.9 节）；已合入 S3 后端 #91/#94/#95、一致性哈希 `ScanAssigner` 与分布式规划 #205/#216/#229/#239、跨进程多计算节点注册与控制面分发 #247、Arrow Flight Exchange 阶段 A #250；`ferrolapd` 多节点装配暂缓至下一批 |
+| R1-13 | 多节点必须配对象存储；计算节点无状态；可部署多个计算节点 | P0（已决策） | **部分合入（main 上已合入，尚未发布）** | 项目经理 2026-11-13 确认（第 4.9 节）；已合入 S3 后端 #91/#94/#95、一致性哈希 `ScanAssigner` 与分布式规划 #205/#216/#229/#239、跨进程多计算节点注册与控制面分发 #247、Arrow Flight Exchange 阶段 A #250 与阶段 B #294、集群状态接口 #269 与 Raft 指标/watch 续订 #275；`ferrolapd` 多节点 CLI 装配尚未完成 |
 
 架构决策文档原称本阶段为「分布式 MPP」；正式名称为「存算分离」。本阶段只覆盖多节点必须配对象存储、计算节点无状态、可多计算节点；弹性伸缩等仍留在第 4.6 节 / 阶段 3，不前移。
 
