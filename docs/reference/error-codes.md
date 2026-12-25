@@ -140,7 +140,7 @@ label 已被占用不返回 1062，而是 1105 / HY000，见 1105 一节。
 | 整数超出范围、`DECIMAL` 超出精度、非法日历日期 | 同上 | [类型参考](sql/types.md)第 3 节、第 5 节、第 8 节 |
 | 不带 `FORCE` 删除非空库 | `database '<库名>' is not empty; drop the tables first or use FORCE` | [DDL 参考](sql/ddl.md)第 1 节、第 2 节、[兼容性差异清单](compatibility-differences.md) |
 | 查询内存超限 | `resource exhausted: query memory limit exceeded` | [兼容性差异清单](compatibility-differences.md) |
-| label 已被占用，经查询协议暴露时 | `label '<label>' already used by txn <id> (<state>)` | [Stream Load](../user-guide/stream-load.md) |
+| label 已被占用，经查询协议暴露时（Stream Load，或 `INSERT INTO ... WITH LABEL` 的 `label` 被状态为 `PREPARE`、`PREPARED`、`VISIBLE` 的事务占用） | `label '<label>' already used by txn <id> (<state>)` | [Stream Load](../user-guide/stream-load.md)、[DML 参考](sql/dml.md)第 8.4 节 |
 | `SELECT @@invalid.autocommit` | `Execution error: variable ["@@invalid", "autocommit"] has no type information` | [会话变量与 SET 参考](sql/variables.md)第 3.1 节 |
 
 ### 1146 / 42S02：表或视图不存在

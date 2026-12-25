@@ -192,7 +192,7 @@ REPLACE INTO [库名.]表名 [(列名 [, ...])] VALUES (值 [, ...]) [, (值 [, 
 
 - 只支持主键 / 唯一键的行存表（`PRIMARY KEY` 或 `UNIQUE KEY`，`orientation=row`）。对其它表执行时返回 1235 / 42000，消息为 `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`，或 `UPDATE/DELETE/REPLACE by primary key requires orientation=row`。
 - 必须写 `INTO`，并且只支持 `VALUES`。`REPLACE INTO ... SELECT` 返回 1235 / 42000，消息为 `REPLACE INTO ... SELECT is unsupported in this slice`。不写 `INTO` 的 `REPLACE 表名 ...` 无法解析，返回 1064 / 42000。
-- `VALUES` 中只支持字面量（包括整数、小数、字符串、十六进制 `X'...'`、布尔值和 NULL），支持表的全部列类型（#280，修复 #268），类型转换与范围校验规则与 `INSERT` 一致。超出范围或类型不兼容的字面量返回 1210 / HY000。
+- `VALUES` 中只支持字面量（包括整数、小数、字符串、十六进制 `X'...'`、布尔值和 NULL），支持表的全部列类型（#280，修复 #268），类型转换与范围校验规则与 `INSERT` 一致。超出范围或类型不兼容的字面量返回 1210 / HY000。错误码与 `INSERT` 不同：同样的非法字面量用于 `INSERT` 时返回 1105 / HY000，消息中常含 `Cast error`（例如 `Cannot cast string 'abc' to value of Int64 type`）；用于 `REPLACE INTO`、`UPDATE`、`DELETE` 时返回 1210 / HY000，消息形如 `cannot convert literal to column type Int32: Cast error: Cannot cast string 'abc' to value of Int32 type`，整数超出 `INT` 范围时为 `integer literal 2147483648 does not fit INT`。
 - 非数值字面量前加一元负号（如 `-'1'`、`-TRUE`）返回 1210 / HY000，消息为 `Unary operator '-' only supports signed numeric, interval and timestamp types`（#292，修复 #286）。
 - 省略列清单时，每一行按列定义顺序给出全部列。写了列清单时，必须列出全部主键列；没有列出的其它可空列写入 NULL。
 - 同一条语句中出现重复主键时，保留最后一行。
@@ -231,7 +231,7 @@ DELETE FROM [库名.]表名 WHERE 主键谓词;
 - 没有 `WHERE` 时返回 1235 / 42000，消息为 `UPDATE requires a WHERE primary-key predicate` 或 `DELETE requires a WHERE primary-key predicate`。
 - 带 `JOIN`、子查询、`LIMIT`、`ORDER BY` 或 `RETURNING` 的形式返回 1235 / 42000。
 - 主键谓词中出现 NULL（如 `id = NULL`、`id IN (NULL)`）时不匹配任何行，语句成功，影响 0 行。
-- `UPDATE` 和 `DELETE` 支持全部列类型的字面量（包括整数、小数、字符串、十六进制 `X'...'`、布尔值和 NULL，#280，修复 #268），类型转换与范围校验规则与 `INSERT` 一致。超出范围或类型不兼容的字面量返回 1210 / HY000；非数值字面量前加一元负号（如 `-'1'`、`-TRUE`）同样返回 1210 / HY000，消息为 `Unary operator '-' only supports signed numeric, interval and timestamp types`（#292，修复 #286）。
+- `UPDATE` 和 `DELETE` 支持全部列类型的字面量（包括整数、小数、字符串、十六进制 `X'...'`、布尔值和 NULL，#280，修复 #268），类型转换与范围校验规则与 `INSERT` 一致。超出范围或类型不兼容的字面量返回 1210 / HY000，与 `INSERT` 的 1105 / HY000 不同（见第 6 节）；非数值字面量前加一元负号（如 `-'1'`、`-TRUE`）同样返回 1210 / HY000，消息为 `Unary operator '-' only supports signed numeric, interval and timestamp types`（#292，修复 #286）。
 - 主键不存在或已被删除时，语句成功，影响 0 行。由于 `SET` 字面量的校验发生在按主键查找之前，`SET` 中存在无法转换或超出范围的字面量时，即使主键不存在也返回 1210 / HY000。主键谓词不匹配任何键（如 `id = NULL`）时直接返回，影响 0 行。
 - 成功时返回影响的行数。
 
@@ -293,7 +293,8 @@ INSERT INTO [库名.]表名 WITH LABEL 标签名 [(列名 [, ...])] SELECT ...;
 SHOW LOAD [FROM 库名] [WHERE LABEL = '标签名'];
 ```
 
-- `WITH LABEL` 提供按数据库作用域去重的幂等写入：同一数据库内已提交的 `label` 重复提交时返回冲突错误，不重复写入；此前已中止（`ABORTED`）的 `label` 可以重试。标签名可以是标识符或单引号字符串（如 `'batch-002.v1'`）。
+- `WITH LABEL` 提供按数据库作用域去重的幂等写入：`label` 的作用域是数据库，同一 `label` 可以在不同数据库中分别使用。同一数据库内，已有事务占用该 `label` 且其状态为 `PREPARE`、`PREPARED` 或 `VISIBLE` 时，再次使用会返回 1105 / HY000，消息形如 `label 'batch_001' already used by txn 12 (VISIBLE)`，不重复写入；占用该 `label` 的事务已中止（`ABORTED`）时，该 `label` 可以再次使用。标签名可以是标识符或单引号字符串（如 `'batch-002.v1'`）。
+- `label` 规则：不能为空，最长 128 字节，只能包含 ASCII 字母、数字、`_`、`-` 和 `.`。不满足时返回 1210 / HY000，消息分别为 `INSERT label must not be empty`、`INSERT label exceeds maximum length of 128 bytes`、`INSERT label may contain only ASCII letters, digits, '_', '-', and '.'`。
 - `SHOW LOAD` 返回当前库（或指定库）最近的导入事务记录（最多 200 行，涵盖 `INSERT`、`StreamLoad` 与 `FILES()`），固定 7 列：`TxnId`、`Label`、`State`、`Kind`、`TableId`、`Message`、`CreatedAtMs`。
 
 `INSERT INTO TABLE orders VALUES (...)` 与 `INSERT INTO orders VALUES (...)` 相同，实测成功。

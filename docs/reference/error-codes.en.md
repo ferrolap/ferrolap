@@ -141,7 +141,7 @@ A label that is already used does not return 1062; it returns 1105 / HY000, see 
 | Integer out of range, `DECIMAL` out of precision, invalid calendar date | As above | [Data Types Reference](sql/types.en.md), sections 3, 5, and 8 |
 | Dropping a non-empty database without `FORCE` | `database '<database_name>' is not empty; drop the tables first or use FORCE` | [DDL Reference](sql/ddl.en.md), sections 1 and 2; [Compatibility Differences](compatibility-differences.en.md) |
 | Query memory limit exceeded | `resource exhausted: query memory limit exceeded` | [Compatibility Differences](compatibility-differences.en.md) |
-| A label that is already used, when exposed through the query protocol | `label '<label>' already used by txn <id> (<state>)` | [Loading Data with Stream Load](../user-guide/stream-load.en.md) |
+| A label that is already used, when exposed through the query protocol (Stream Load, or an `INSERT INTO ... WITH LABEL` label held by a transaction in `PREPARE`, `PREPARED`, or `VISIBLE`) | `label '<label>' already used by txn <id> (<state>)` | [Loading Data with Stream Load](../user-guide/stream-load.en.md); [DML Reference](sql/dml.en.md), section 8.4 |
 | `SELECT @@invalid.autocommit` | `Execution error: variable ["@@invalid", "autocommit"] has no type information` | [Session Variables and SET Reference](sql/variables.en.md), section 3.1 |
 
 ### 1146 / 42S02: table or view does not exist
