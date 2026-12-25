@@ -128,6 +128,12 @@ External Catalogs are read-only; external tables cannot be modified through Ferr
 | `DROP TABLE ice.ns.t`, `TRUNCATE TABLE ice.ns.t`, `ALTER TABLE ice.ns.t ...` | 1210 / HY000, `expected a table name with at most one database qualifier` |
 | `SHOW CREATE TABLE ice.ns.t` | 1235 / 42000, `SHOW CREATE TABLE for an external table is unsupported` |
 
+### 3.1 Read limits
+
+- Only Iceberg v2 tables are supported. If the `format-version` of a table is not 2, querying or running `DESC` on the table returns 1235 / 42000 with a message like `Iceberg format-version 1 is unsupported; only v2 is supported in M9-1A`, where the number is the `format-version` of the table.
+- Iceberg v2 delete files (position deletes and equality deletes) are merged at read time, so query results do not include deleted rows.
+- Only Parquet is supported for data files and delete files. If a non-Parquet data file or delete file exists, querying or running `DESC` on the table returns 1235 / 42000 with the message `only Parquet Iceberg data files are supported in M9`.
+
 ## 4. Related metrics
 
 `GET /metrics` exposes the following Iceberg metrics; see section 4.4 of the [HTTP API Reference](../reference/api/http.en.md):

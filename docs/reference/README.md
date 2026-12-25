@@ -4,7 +4,7 @@ lang: zh
 status: draft
 owner: 技术文档工程师
 product_version: unreleased
-last_updated: 2026-12-25
+last_updated: 2026-12-26
 ---
 
 # 参考索引
@@ -31,7 +31,7 @@ last_updated: 2026-12-25
 ## 兼容性
 
 - [兼容性与已知限制](compatibility.md)（英文：[Compatibility and Known Limitations](compatibility.en.md)）
-- [兼容性差异清单](compatibility-differences.md)
+- [兼容性差异清单](compatibility-differences.md)（英文：[Compatibility Differences](compatibility-differences.en.md)）
 
 ## 发布说明与术语
 

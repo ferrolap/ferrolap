@@ -127,6 +127,12 @@ SELECT * FROM ice.ns.t$files;
 | `DROP TABLE ice.ns.t`、`TRUNCATE TABLE ice.ns.t`、`ALTER TABLE ice.ns.t ...` | 1210 / HY000，`expected a table name with at most one database qualifier` |
 | `SHOW CREATE TABLE ice.ns.t` | 1235 / 42000，`SHOW CREATE TABLE for an external table is unsupported` |
 
+### 3.1 读取限制
+
+- 只支持 Iceberg v2 表。表的 `format-version` 不是 2 时，查询或 `DESC` 该表返回 1235 / 42000，消息形如 `Iceberg format-version 1 is unsupported; only v2 is supported in M9-1A`，其中的数字是该表的 `format-version`。
+- Iceberg v2 的 delete 文件（position delete 和 equality delete）在读取时合并，查询结果不包含被删除的行。
+- 数据文件和 delete 文件只支持 Parquet。存在非 Parquet 的数据文件或 delete 文件时，查询或 `DESC` 该表返回 1235 / 42000，消息为 `only Parquet Iceberg data files are supported in M9`。
+
 ## 4. 相关指标
 
 `GET /metrics` 输出以下 Iceberg 指标，详见 [HTTP API 参考](../reference/api/http.md)第 4.4 节：
