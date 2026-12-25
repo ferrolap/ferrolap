@@ -438,7 +438,7 @@ load → 关闭结果缓存 / query cache
 | M6 导入 | 可导入 TPC-H 派生 SF10（MVP 文档），行数 100% 一致 | ① 记录 Stream Load 导入速度与存储总量，建立基线；② 10 GB CSV 导入时 RSS 不随文件大小线性增长（MVP 文档），峰值 ≤ 4 GiB；SSB 转换脚本就绪 | mysql/http | — |
 | M7 兼容性补齐 | 无新增 | 相对 M6 基线，SF1 热几何平均回退 ≤ 5% | mysql | — |
 | M8 基准与发布 | TPC-H 派生 SF10、SSB SF10、ClickBench 43 条全部正确并产出基线（MVP 文档） | ① 相对性能门槛在 M4 复评时另定；② 性能回归任务连续 7 天稳定（MVP 文档），A/A 测试下 CV ≤ 5% | mysql | **SF100 探索性运行一次**：通过率 ≥ 20/22，数字仅记录 |
-| M9（可选）Iceberg 只读 | 若启用：SF1 Iceberg 表 22/22 | 仅记录 | mysql | 前提见 MVP 文档 §9 |
+| M9（可选）Iceberg 只读 | 若启用：SF1 Iceberg 表 22/22 | 仅记录 | mysql | 已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md` |
 
 ### 6.2 阶段 1~4（方向性，初始值，M4 复评）
 
