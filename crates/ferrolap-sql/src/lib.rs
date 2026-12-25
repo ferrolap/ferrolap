@@ -27,7 +27,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, TokenizerError};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, TokenizerError};
 
 /// A SQL identifier with its original spelling and quoting information.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,7 +151,8 @@ impl IdentifierPolicy for PgPolicy {
 #[derive(Debug, Default)]
 pub struct FerrolapDialect {
     // sqlparser's hook can return only its own AST and error types.
-    ddl: RefCell<Option<(usize, Result<Ddl>)>>,
+    // #274: the source location of the DDL's first token, not a parser index.
+    ddl: RefCell<Option<(Location, Result<Ddl>)>>,
     show_table_status: RefCell<Option<(usize, ShowTableStatus)>>,
     show_load: RefCell<Option<(usize, Result<ShowLoad>)>>,
     show_external_catalogs: Cell<Option<usize>>,
@@ -224,19 +225,24 @@ impl Dialect for FerrolapDialect {
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::GLOBAL, Keyword::VARIABLES]) {
             return Some(parse_show_variables(parser, false, true));
         }
+        // #274: get_current_index() names the previously consumed token, so a
+        // DDL right after EXPLAIN reports the same index as the statement
+        // start. The location of the DDL keyword itself tells top-level DDL
+        // apart from DDL nested behind EXPLAIN, DESC or DESCRIBE.
+        let ddl_location = parser.peek_token_ref().span.start;
         // Reuse MySQL column and constraint parsing inside the intercepted DDL.
         let was_parsing_ddl = self.parsing_ddl.replace(true);
         let parsed = ddl::parse(parser);
         self.parsing_ddl.set(was_parsing_ddl);
         Some(match parsed? {
             Ok((ast, ddl)) => {
-                self.ddl.replace(Some((start, Ok(ddl))));
+                self.ddl.replace(Some((ddl_location, Ok(ddl))));
                 Ok(ast)
             }
             Err(ddl::DdlError::Syntax(error)) => Err(error),
             Err(ddl::DdlError::Validation(error)) => {
                 let parser_error = ParserError::ParserError(error.message().to_owned());
-                self.ddl.replace(Some((start, Err(error))));
+                self.ddl.replace(Some((ddl_location, Err(error))));
                 Err(parser_error)
             }
         })
@@ -788,6 +794,17 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
             None
         };
         let start = parser.get_current_index();
+        let start_location = parser.peek_token_ref().span.start;
+        // #274 defense in depth: EXPLAIN, DESC and DESCRIBE never run DDL.
+        let explain_prefix = matches!(
+            &parser.peek_token_ref().token,
+            Token::Word(word)
+                if word.quote_style.is_none()
+                    && matches!(
+                        word.keyword,
+                        Keyword::EXPLAIN | Keyword::DESC | Keyword::DESCRIBE
+                    )
+        );
         if let Some(rl) = routine_load::try_parse_routine_load(&mut parser)? {
             statements.push(ParsedStatement::RoutineLoad(rl));
             if !matches!(parser.peek_token_ref().token, Token::SemiColon | Token::EOF) {
@@ -811,7 +828,9 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
             show_secrets,
             show_compute,
         ) {
-            (Some((at, ddl)), _, _, _, _, _) if at == start => ParsedStatement::Ddl(ddl?),
+            (Some((at, ddl)), _, _, _, _, _) if at == start_location && !explain_prefix => {
+                ParsedStatement::Ddl(ddl?)
+            }
             (Some((_, Err(error))), _, _, _, _, _) => return Err(error),
             (Some((_, Ok(_))), _, _, _, _, _) => {
                 return Err(Error::unsupported(
