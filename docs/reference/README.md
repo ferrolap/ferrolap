@@ -17,10 +17,15 @@ last_updated: 2026-12-25
 - [DML 参考](sql/dml.md)（英文：[DML Reference](sql/dml.en.md)）
 - [M2 MySQL 兼容函数](sql/functions.md)（英文：[MySQL-Compatible Functions](sql/functions.en.md)）
 - [类型参考](sql/types.md)（英文：[Data Types Reference](sql/types.en.md)）
+- [会话变量与 SET 参考](sql/variables.md)（英文：[Session Variables and SET Reference](sql/variables.en.md)）
 
 ## HTTP API
 
 - [HTTP API 参考](api/http.md)（英文：[HTTP API Reference](api/http.en.md)）
+
+## 错误码
+
+- [错误码汇总](error-codes.md)（英文：[Error Code Summary](error-codes.en.md)）
 
 ## 兼容性
 
