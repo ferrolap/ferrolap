@@ -4,10 +4,10 @@ lang: zh
 status: review
 owner: 测试经理
 module: testing
-doc_version: "5.7"
+doc_version: "5.8"
 product_version: unreleased
 milestone: phase-0
-last_updated: 2026-12-25
+last_updated: 2026-12-26
 ---
 
 # 阶段 0 测试策略与测试计划
@@ -22,6 +22,7 @@ last_updated: 2026-12-25
 > **修订（2026-12-25，doc_version 5.5）**：按 issue #100 的有条件接受裁定（见 [issue #100 评论](https://github.com/ferrolap/ferrolap/issues/100#issuecomment-7385032533)，zhangweiwhim 于 2026-12-04 00:33:08 北京时间发布），回写 §2.7「redb 事务提交中」：不 fork redb、不向 `txn.commit()` 内部插桩；替代覆盖为 MetaStore 边界注入与提交第 1–6 步（含 `txn.commit()` 调用前钩子）的进程级 kill，内部窗口委托所钉 redb 在 `Durability::Immediate` 下的文档保证。不把「进程杀在 redb 自行 commit/fsync 之中」写成已由上述用例直接覆盖。
 > **修订（2026-12-25，doc_version 5.6）**：按 main（`ab8bca7`）上已合入的能力，在 §1.3、§1.5、§2.10.2、§2.10.3、§2.10.7、§2.11 与 §4.4 的前瞻性状态描述后追加合入状态，统一写为「main 上已合入，尚未发布」或「规划中」。阶段 0 的验收条文、各里程碑准出条件与既有修订记录原文不改。本次修订不表示任何里程碑签收，也不表示软件已发布。
 > **修订（2026-12-26，doc_version 5.7）**：按评审意见消除 5.6 追加状态后同一行内的矛盾。对已标为「main 上已合入，尚未发布」的项，把行首的 ⛔、◐ 等原标记与原状态写法改为删除线保留，并在其后写明当前合入状态；同一行内既有已合入部分又有未合入部分的，分别写明。§4.4 的用例设计思路与里程碑准出条件原文不改，合入状态只放在其后追加的说明里。按 #225、#238、#247 的 PR 说明、所改文件与对应设计文档，并核对 #205、#216、#250，重写 §1.3 中「分布式」「多节点」的合入状态，逐部分列出已合入与未合入。本次修订不表示任何里程碑签收，也不表示软件已发布。
+> **修订（2026-12-26，doc_version 5.8）**：按评审意见修正四处。§4.4 M6 错误路径中「`columns` 含表达式（期望拒绝）」的原期望改为删除线保留，并写明 #254 合入后 `columns` 含表达式现应成功、原期望已作废（§2.10.7 的 `columns` header 行已在 5.7 处理）。§2.10.3 的 `CREATE EXTERNAL CATALOG` 由 #197 合入，写明「main 上已合入，尚未发布」及其只读、仅 Iceberg 的限制，同行其余语句仍为 ⛔。§1.3 写明「副本」指数据副本，「规划中」，元数据多副本已由 #225 合入。§2.10.3 的 `UPDATE` / `DELETE` 补充 #198 的条件限制与部分列 `UPDATE` 待决定 W-5。按后续评审意见补充：在 §2.10 图例后写明，本计划中追加的合入状态所用的 ✅ 仅表示已合入 main，不代表已通过验收，也不代表已发布；§2.10.3 的 `ALTER TABLE ADD/DROP COLUMN` 行与 F45 的里程碑列恢复为原文「M7（若做）」，两行的 ✅ 合入状态保留；§2.10.3 `CREATE EXTERNAL CATALOG` 所在行的「其余语句」中，`ALTER TABLE` 限定为「除 ADD/DROP COLUMN 以外的形式」（#161 已支持 ADD/DROP COLUMN）。按 #259 评审意见再修正三处：§2.10.3 的 `UPDATE` / `DELETE` 改为 `UPDATE` 要求单个完整主键等值条件、`DELETE` 另外接受完整主键的 `IN` 条件（`crates/ferrolap-session/src/dml.rs`）；§2.10.3 `CREATE EXTERNAL CATALOG` 的限制改为 Iceberg v2 的 position delete 与 equality delete 自 M9-3A（#213）起在读取时合并，只有非 Parquet 的数据文件或 delete 文件仍返回 `Unsupported`，v1 元数据仍被拒绝；§4.4 M6 的 `columns` 表达式改为合法的表达式现应成功，子查询、聚合函数、窗口函数与非法表达式仍失败（#254）。本次修订不表示任何里程碑签收，也不表示软件已发布。
 > **修订（2026-11-27，doc_version 5.1）**：以仓库 main `#57` / `a8cad511d0ceab2c5c2fc2d866fd206276734cf4` 的 doc_version 5 为基底，仅叠加探测清单修订相关的克制补丁，不改写第 5 版已回写的 M5 协议定案正文。探测清单与版本草案分别为 `tests/clients/probe_queries.md`、`tests/clients/versions.md`（协议与工程基础工程师 2026-11-27 确认可按现口径落地；YAML 保持 draft）。此处「P9」在与真实客户端探测、版本冻结连用时，指 M5 工作包 P9，不是 MVP §10.2 的 Compaction 待决策项。
 >
 > **上游依据**（2026-11-13 读取，Asia/Shanghai）：
@@ -92,7 +93,7 @@ last_updated: 2026-12-25
     - S1-E4 阶段 B：把 Flight 数据面接入 `grpc_dispatcher.rs` 与 `cluster.rs`，用于跨节点 Shuffle（`docs/design/phase1-batch8-slices.md` §2）。main 上 `flight_exchange` 仍是未导出的内部模块，`cluster.rs` 注册的 `flight` 地址为空。
     - `ferrolapd` 进程级多节点启动装配与 `[cluster]` 配置（`docs/design/phase1-batch9-slices.md`）。main 上 `ferrolapd` 的启动入口没有集群装配。
     - 数据副本：main 上未见数据副本实现。
-- 副本、Processor 图调度器、调度组间公平调度、Aggregate 模型、`INSERT OVERWRITE`、服务端攒批写入、自研 Segment v1、删除向量（DelVector）实现：本次未在 main 上确认，「规划中」。
+- 副本、Processor 图调度器、调度组间公平调度、Aggregate 模型、`INSERT OVERWRITE`、服务端攒批写入、自研 Segment v1、删除向量（DelVector）实现：本次未在 main 上确认，「规划中」。此处「副本」指数据副本，「规划中」；元数据多副本（openraft 元数据集群）已由 #225 合入，「main 上已合入，尚未发布」。
 - 行列混存：「规划中」。main 上 `orientation=hybrid` 的写入仍返回 `Unsupported`。
 - 自研 Segment v1、granule 稀疏索引、自研 ZoneMap/Bloom、倒排/Bitmap 索引、删除向量（DelVector）实现。阶段 0 只测 Manifest 中 `deletion_vector` 字段预留且当前实现恒为空（与阶段 1 主键实现的关系以架构师修订为准）。
 - 行列混存的**实现**是 **阶段 2** 既定范围，不纳入阶段 0 准出（§1.5）。阶段 0 对 HSAP 验收接口、「未实现 PK/UNIQUE 表写入必须报错」，以及 catalog 字段按 §1.5 映射（内存读写在 M1、耐久持久化在 M3、列存路径回归在 M4），不再把「仅预留接口 / 恒为 Unsupported」当作 HSAP 的出口标准。
@@ -250,7 +251,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 ### 2.10 兼容性覆盖矩阵
 
-图例：✅ 必测且计入验收；◐ 测试但只记录 / 可选；⛔ 只测“明确拒绝”（`Unsupported` / 1047 / 报错退出）；— 不适用。“里程碑”列为首次计入验收的里程碑。
+图例：✅ 必测且计入验收；◐ 测试但只记录 / 可选；⛔ 只测“明确拒绝”（`Unsupported` / 1047 / 报错退出）；— 不适用。“里程碑”列为首次计入验收的里程碑。本计划中追加的合入状态所用的 ✅ 仅表示已合入 main，不代表已通过验收，也不代表已发布。
 
 #### 2.10.1 MySQL 协议：客户端与驱动
 
@@ -311,9 +312,9 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | `INSERT INTO t [(cols)] VALUES / SELECT` | ✅ | M2 | 独立参考引擎 |
 | `INSERT INTO t SELECT * FROM FILES('path'=..., 'format'='parquet\|csv')` | ✅ | M6 | — |
 | DataFusion `SELECT` 全集（JOIN、聚合、窗口、子查询、CTE）、`EXPLAIN [ANALYZE]` | ✅ | M2 | 独立参考引擎 |
-| `AGGREGATE KEY`、`PARTITION BY`、`ALTER TABLE`、`CREATE INDEX`、`CREATE MATERIALIZED VIEW`、`CREATE DYNAMIC TABLE`、`CREATE EXTERNAL CATALOG` | ⛔ `Unsupported`（1235 / 42000），错误信息注明计划阶段。`UNIQUE KEY` / `PRIMARY KEY` **不在本行**：未实现写入按本节 Q-T18 写入门禁验收，不把「建表语法本身一律 Unsupported」当作阶段 0 出口 | M2 | — |
-| `ALTER TABLE ADD/DROP COLUMN` | ~~◐ 可选~~ ✅（只改元数据，读旧文件补 NULL）。「main 上已合入，尚未发布」（#161） | ~~M7（若做）~~ M7 | — |
-| `UPDATE`、`DELETE`、`INSERT OVERWRITE` | ~~⛔~~ 主键 / 唯一键行表上按 PK 的 `UPDATE` / `DELETE`：✅「main 上已合入，尚未发布」（#198）；`INSERT OVERWRITE`：⛔ 仍被拒绝，「规划中」 | M2 | — |
+| `AGGREGATE KEY`、`PARTITION BY`、`ALTER TABLE`、`CREATE INDEX`、`CREATE MATERIALIZED VIEW`、`CREATE DYNAMIC TABLE`、`CREATE EXTERNAL CATALOG` | ~~⛔~~ `CREATE EXTERNAL CATALOG`：✅「main 上已合入，尚未发布」（M9-1A，#197）。限制：只支持 Iceberg 外部目录（`type` 为 `iceberg_filesystem` 或 `iceberg_rest`），且只读，向外部目录表 `INSERT` 返回 `Unsupported`；拒绝 Iceberg v1 元数据；Iceberg v2 的 position delete 与 equality delete 自 M9-3A（#213）起在读取时合并，只有非 Parquet 的数据文件或 delete 文件仍返回 `Unsupported`。其余语句（`AGGREGATE KEY`、`PARTITION BY`、`ALTER TABLE`（除 ADD/DROP COLUMN 以外的形式）、`CREATE INDEX`、`CREATE MATERIALIZED VIEW`、`CREATE DYNAMIC TABLE`）：⛔ `Unsupported`（1235 / 42000），错误信息注明计划阶段。`UNIQUE KEY` / `PRIMARY KEY` **不在本行**：未实现写入按本节 Q-T18 写入门禁验收，不把「建表语法本身一律 Unsupported」当作阶段 0 出口 | M2 | — |
+| `ALTER TABLE ADD/DROP COLUMN` | ~~◐ 可选~~ ✅（只改元数据，读旧文件补 NULL）。「main 上已合入，尚未发布」（#161） | M7（若做） | — |
+| `UPDATE`、`DELETE`、`INSERT OVERWRITE` | ~~⛔~~ 主键 / 唯一键行表上按 PK 的 `UPDATE` / `DELETE`：✅「main 上已合入，尚未发布」（#198）。`UPDATE` 要求单个完整主键等值条件，`DELETE` 另外接受完整主键的 `IN` 条件；部分列 `UPDATE` 仍不支持，`SET` 未列出全部非主键列时返回 `Unsupported`，是否纳入阶段 1 待决定 W-5（`docs/design/phase1-batch9-slices.md` §10，原文状态「待 Wei 决定」）；`INSERT OVERWRITE`：⛔ 仍被拒绝，「规划中」 | M2 | — |
 | `KILL QUERY` | ✅ 取消运行中查询 | M2 会话层 + M5 协议层（G-13 / Q-T11，已请架构师写入 v3） | MySQL |
 | 标识符：库表名大小写敏感、列名/别名不敏感且输出保留定义写法、反引号引用、建表列名大小写不敏感查重 | ✅ | M2 | MySQL `lower_case_table_names=0` |
 
@@ -433,7 +434,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | F42 | 数据 Compaction（默认关闭，M6 交付；可用 `ADMIN COMPACT TABLE` / `POST /api/{db}/{table}/_compact` 手动触发，G-01） | M6 | M7 | SC、F、L | 测开 | PR 功能 + 每日 |
 | F43 | `COM_STMT_*` 与二进制协议 | M7 | M8 | C、U | 测开 | 每日 |
 | F44 | `information_schema`（M7 验收，M2 起可先做部分）、BI 探测 | M7（M2 起 ◐） | M8 | S、C、D | 测开 | PR |
-| F45 | `ALTER TABLE ADD/DROP COLUMN`（~~可选~~「main 上已合入，尚未发布」，#161） | ~~M7（若做）~~ M7 | — | S、SC | 测开 | PR |
+| F45 | `ALTER TABLE ADD/DROP COLUMN`（~~可选~~「main 上已合入，尚未发布」，#161） | M7（若做） | — | S、SC | 测开 | PR |
 | F46 | 基准脚本、ClickBench 运行时下载、许可证守卫 | M8 | — | B、G | 基准 / 测开 | 每日 |
 | F47 | SF10 / SSB SF10 / ClickBench 43 条正确性与基线 | M8 | — | B | 基准 | 每周 / 发版 |
 | F48 | 每日性能回归连续 7 天稳定 | M8 | — | R | 基准 | 每日 |
@@ -675,7 +676,7 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 - **用例设计思路**：
   - 等价类：CSV / JSON（对象数组 + `strip_outer_array`、逐行 JSON）；分隔符为多字符 / 特殊字符 / 与数据冲突；`skip_header` 0/1/大于行数。
   - 边界：空请求体；只有表头；单行；最后一行无换行；`max_filter_ratio` = 0、恰好等于、略超（精度 1 ppm：多于 6 位小数向下截断，小于 0、大于 1 或科学计数法为 1210 / HY000，见接入 §8.3）；请求体等于 / 超过 `stream_load_max_bytes`；`timeout` 极小值。
-  - 错误路径：库 / 表不存在；HTTP Basic 认证失败；类型不可转换的行（计入 `NumberFilteredRows`）；列数不匹配；非 UTF-8 字节；`columns` 含表达式（期望拒绝）；未知 header。
+  - 错误路径：库 / 表不存在；HTTP Basic 认证失败；类型不可转换的行（计入 `NumberFilteredRows`）；列数不匹配；非 UTF-8 字节；`columns` 含表达式（~~期望拒绝~~：#254 合入后，`columns` 中合法的表达式现应成功，原期望对合法表达式已作废；子查询、聚合函数、窗口函数与非法表达式仍失败）；未知 header。
   - 协议细节：`Expect: 100-continue` 有 / 无；chunked 传输；客户端中途断开（不可见、不占 label）。
   - 并发与 GC：长导入超过 `orphan_grace_period` 时文件不被 GC 误删。两道保护并存（G-07）：超时与启动检查，以及 GC 不删除晚于进行中事务最早开始时间的文件。导入与查询、TRUNCATE、手动 Compaction 并发。
   - label：保存 3 天后过期可复用（用可注入时钟验证，I-07）；跨重启去重仍有效。
