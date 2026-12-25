@@ -9,7 +9,9 @@ use ferrolap_common::Result;
 use serde_json::Value;
 
 use super::meta::{IcebergPartitionSpec, IcebergTableMetadata};
-use super::types::{DataFileEntry, ManifestContent, ManifestFileEntry, PruneMetrics};
+use super::types::{
+    DataFileEntry, ManifestContent, ManifestFileEntry, PruneMetrics, RAW_PARTITION_PREFIX,
+};
 
 /// Decode one Iceberg single-value binary bound into a comparable scalar.
 ///
@@ -86,7 +88,16 @@ pub fn decode_bound(bytes: &[u8], iceberg_type: &Value) -> Option<ScalarValue> {
                 Some(ScalarValue::Utf8(Some(s.to_owned())))
             }
             "binary" | "fixed" => Some(ScalarValue::Binary(Some(bytes.to_vec()))),
-            _ => None,
+            // #284: string form "decimal(P, S)" / "decimal(P,S)" (M9-9A).
+            other => match decimal_type_params(&Value::String(other.to_owned())) {
+                Some((precision, scale)) => {
+                    let precision = u8::try_from(precision).ok()?;
+                    let scale = i8::try_from(scale).ok()?;
+                    let unscaled = big_endian_i128(bytes)?;
+                    Some(ScalarValue::Decimal128(Some(unscaled), precision, scale))
+                }
+                None => None,
+            },
         },
         Value::Object(map) => {
             let type_name = map.get("type").and_then(Value::as_str)?;
@@ -1128,13 +1139,23 @@ fn partition_value_contradicts(
     let Some(raw) = partition.get(&field.name) else {
         return false;
     };
+    if raw.starts_with(RAW_PARTITION_PREFIX) {
+        // #284: undecoded binary partition value; unknown, never prune.
+        return false;
+    }
     let source_type = field_types.get(&field.source_id);
 
     match conjunct {
         FilterConjunct::IsNull { is_null: true, .. } => !raw.is_empty() && raw != "null",
         FilterConjunct::IsNull { is_null: false, .. } => raw.is_empty() || raw == "null",
         FilterConjunct::Compare { op, literal, .. } => match &transform {
-            ParsedTransform::Identity => identity_partition_compare(raw, *op, literal),
+            ParsedTransform::Identity => {
+                if let Some((precision, scale)) = source_type.and_then(decimal_type_params) {
+                    decimal_identity_compare(raw, *op, literal, precision, scale)
+                } else {
+                    identity_partition_compare(raw, *op, literal)
+                }
+            }
             ParsedTransform::Bucket(_) => {
                 if !matches!(*op, Operator::Eq) {
                     return false; // ranges / != keep
@@ -1185,6 +1206,11 @@ fn partition_value_contradicts(
             }
             match &transform {
                 ParsedTransform::Identity => {
+                    if let Some((precision, scale)) = source_type.and_then(decimal_type_params) {
+                        return literals.iter().all(|lit| {
+                            decimal_identity_compare(raw, Operator::Eq, lit, precision, scale)
+                        });
+                    }
                     let set: Vec<String> = literals
                         .iter()
                         .filter_map(|l| BoundLiteral::Scalar(l.clone()).as_display_string())
@@ -1234,6 +1260,10 @@ fn partition_value_contradicts(
             }
             match &transform {
                 ParsedTransform::Identity => {
+                    if let Some((precision, scale)) = source_type.and_then(decimal_type_params) {
+                        return decimal_identity_compare(raw, Operator::Lt, low, precision, scale)
+                            || decimal_identity_compare(raw, Operator::Gt, high, precision, scale);
+                    }
                     let Some(lo) = BoundLiteral::Scalar(low.clone()).as_display_string() else {
                         return false;
                     };
@@ -1272,6 +1302,305 @@ fn partition_value_contradicts(
             }
         }
         FilterConjunct::Unknown => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #284: decimal partition values
+// ---------------------------------------------------------------------------
+
+/// A decimal number as an unscaled integer with its scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecimalNum {
+    unscaled: i128,
+    scale: u32,
+}
+
+/// Decode Iceberg decimal bytes: big-endian two's complement, minimal length.
+pub(crate) fn decode_decimal_be(bytes: &[u8]) -> Option<i128> {
+    big_endian_i128(bytes)
+}
+
+/// Format an unscaled decimal as plain decimal text with exactly the given
+/// number of fractional digits, e.g. 1234 at scale 2 -> "12.34".
+pub(crate) fn format_decimal_unscaled(unscaled: i128, scale: u32) -> String {
+    let negative = unscaled < 0;
+    let digits = unscaled.unsigned_abs().to_string();
+    let scale = scale as usize;
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if scale == 0 {
+        out.push_str(&digits);
+        return out;
+    }
+    if digits.len() <= scale {
+        out.push('0');
+        out.push('.');
+        for _ in 0..(scale - digits.len()) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        let split = digits.len() - scale;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    }
+    out
+}
+
+/// Decode decimal partition bytes and render them as decimal text.
+pub(crate) fn format_decimal_partition_bytes(bytes: &[u8], scale: u32) -> Option<String> {
+    let unscaled = decode_decimal_be(bytes)?;
+    Some(format_decimal_unscaled(unscaled, scale))
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Display form used before #284 for bytes / fixed partition values.
+fn legacy_bytes_display(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if text.chars().all(|c| !c.is_control()) => text.to_owned(),
+        _ => {
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                out.push_str(&format!("{byte:02x}"));
+            }
+            out
+        }
+    }
+}
+
+/// Parse plain decimal text ("-12.34", "50", "+0.5") into an unscaled value.
+fn parse_decimal_text(text: &str) -> Option<DecimalNum> {
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let scale = u32::try_from(frac_part.len()).ok()?;
+    if scale > 38 {
+        return None;
+    }
+    let digits = format!("{int_part}{frac_part}");
+    let magnitude: i128 = digits.parse().ok()?;
+    let unscaled = if negative { -magnitude } else { magnitude };
+    Some(DecimalNum { unscaled, scale })
+}
+
+fn decimal_digit_count(unscaled: i128) -> u32 {
+    unscaled.unsigned_abs().to_string().len() as u32
+}
+
+/// Compare two decimals numerically, aligning scales. None on overflow.
+fn cmp_decimal_nums(a: DecimalNum, b: DecimalNum) -> Option<std::cmp::Ordering> {
+    let scale = a.scale.max(b.scale);
+    let rescale = |d: DecimalNum| -> Option<i128> {
+        let diff = scale - d.scale;
+        let factor = 10i128.checked_pow(diff)?;
+        d.unscaled.checked_mul(factor)
+    };
+    Some(rescale(a)?.cmp(&rescale(b)?))
+}
+
+/// Decimal type (precision, scale) from an Iceberg schema type, accepting both
+/// the object form and the string form "decimal(P, S)".
+fn decimal_type_params(ty: &Value) -> Option<(u32, u32)> {
+    match ty {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) != Some("decimal") {
+                return None;
+            }
+            let precision = map.get("precision").and_then(Value::as_u64)? as u32;
+            let scale = map.get("scale").and_then(Value::as_u64)? as u32;
+            Some((precision, scale))
+        }
+        Value::String(name) => {
+            let inner = name.strip_prefix("decimal(")?.strip_suffix(')')?;
+            let (p, s) = inner.split_once(',')?;
+            let p = p.trim_matches(' ').parse::<u32>().ok()?;
+            let s = s.trim_matches(' ').parse::<u32>().ok()?;
+            Some((p, s))
+        }
+        _ => None,
+    }
+}
+
+/// Numeric value of a filter literal, when it is a decimal or an integer.
+fn literal_decimal(literal: &ScalarValue) -> Option<DecimalNum> {
+    match literal {
+        ScalarValue::Decimal128(Some(v), _, scale) => {
+            let scale = u32::try_from(*scale).ok()?;
+            Some(DecimalNum {
+                unscaled: *v,
+                scale,
+            })
+        }
+        ScalarValue::Decimal64(Some(v), _, scale) => {
+            let scale = u32::try_from(*scale).ok()?;
+            Some(DecimalNum {
+                unscaled: i128::from(*v),
+                scale,
+            })
+        }
+        ScalarValue::Int8(Some(v)) => Some(DecimalNum {
+            unscaled: i128::from(*v),
+            scale: 0,
+        }),
+        ScalarValue::Int16(Some(v)) => Some(DecimalNum {
+            unscaled: i128::from(*v),
+            scale: 0,
+        }),
+        ScalarValue::Int32(Some(v)) => Some(DecimalNum {
+            unscaled: i128::from(*v),
+            scale: 0,
+        }),
+        ScalarValue::Int64(Some(v)) => Some(DecimalNum {
+            unscaled: i128::from(*v),
+            scale: 0,
+        }),
+        ScalarValue::UInt8(Some(v)) => Some(DecimalNum {
+            unscaled: i128::from(*v),
+            scale: 0,
+        }),
+        ScalarValue::UInt16(Some(v)) => Some(DecimalNum {
+            unscaled: i128::from(*v),
+            scale: 0,
+        }),
+        ScalarValue::UInt32(Some(v)) => Some(DecimalNum {
+            unscaled: i128::from(*v),
+            scale: 0,
+        }),
+        ScalarValue::UInt64(Some(v)) => Some(DecimalNum {
+            unscaled: i128::from(*v),
+            scale: 0,
+        }),
+        _ => None,
+    }
+}
+
+/// Decode a stored identity decimal partition value. Returns None when the
+/// value cannot be decoded or does not fit the source precision / scale; the
+/// caller must then keep the file.
+fn decimal_partition_num(raw: &str, precision: u32, scale: u32) -> Option<DecimalNum> {
+    if raw.starts_with(RAW_PARTITION_PREFIX) {
+        return None;
+    }
+    let num = parse_decimal_text(raw)?;
+    // The stored text is rendered with the source scale; anything else is suspect.
+    if num.scale != scale {
+        return None;
+    }
+    if decimal_digit_count(num.unscaled) > precision {
+        return None;
+    }
+    Some(num)
+}
+
+/// Whether "partition <op> literal" cannot hold for an identity decimal
+/// partition. Returns false (keep) whenever either side cannot be interpreted.
+fn decimal_identity_compare(
+    raw: &str,
+    op: Operator,
+    literal: &ScalarValue,
+    precision: u32,
+    scale: u32,
+) -> bool {
+    let Some(part) = decimal_partition_num(raw, precision, scale) else {
+        return false;
+    };
+    let Some(lit) = literal_decimal(literal) else {
+        return false;
+    };
+    let Some(ord) = cmp_decimal_nums(part, lit) else {
+        return false;
+    };
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    match op {
+        Operator::Eq => ord != Equal,
+        Operator::NotEq => ord == Equal,
+        Operator::Lt => ord != Less,
+        Operator::LtEq => ord == Greater,
+        Operator::Gt => ord != Greater,
+        Operator::GtEq => ord == Less,
+        _ => false,
+    }
+}
+
+fn source_decimal_params(
+    field: &super::meta::IcebergPartitionField,
+    field_types: &BTreeMap<i32, Value>,
+) -> Option<(u32, u32)> {
+    if !matches!(parse_transform(&field.transform), ParsedTransform::Identity) {
+        return None;
+    }
+    decimal_type_params(field_types.get(&field.source_id)?)
+}
+
+/// Replace raw binary partition markers with display text, rendering decimal
+/// identity partition values as decimal text (#284).
+///
+/// Values without the marker (string, numeric, boolean partitions, JSON
+/// manifests, in-memory test entries) are left unchanged.
+pub fn normalize_partition_values(
+    metadata: &IcebergTableMetadata,
+    spec_id: i32,
+    files: &mut [DataFileEntry],
+) {
+    if !files.iter().any(|f| {
+        f.partition
+            .values()
+            .any(|v| v.starts_with(RAW_PARTITION_PREFIX))
+    }) {
+        return;
+    }
+    let spec = metadata.partition_specs.get(&spec_id);
+    let field_types = metadata.field_types_by_id().unwrap_or_default();
+    for file in files {
+        for (name, value) in file.partition.iter_mut() {
+            let Some(hex) = value.strip_prefix(RAW_PARTITION_PREFIX) else {
+                continue;
+            };
+            let Some(bytes) = hex_decode(hex) else {
+                // Malformed marker: the value is unknown. Keep the marker so
+                // pruning never treats it as NULL or as a comparable value.
+                continue;
+            };
+            let decimal = spec.and_then(|spec| {
+                let field = spec.fields.iter().find(|f| &f.name == name)?;
+                source_decimal_params(field, &field_types)
+            });
+            *value = match decimal {
+                Some((_, scale)) => match format_decimal_partition_bytes(&bytes, scale) {
+                    Some(text) => text,
+                    // Undecodable decimal bytes: keep the marker (unknown).
+                    None => continue,
+                },
+                None => legacy_bytes_display(&bytes),
+            };
+        }
     }
 }
 
@@ -1644,5 +1973,255 @@ mod tests {
             ParsedTransform::Unsupported
         );
         assert_eq!(parse_transform("bucket[0]"), ParsedTransform::Unsupported);
+    }
+
+    #[test]
+    fn fix_284_decodes_twos_complement_decimal_bytes() {
+        // 正数，最小长度编码：1234 = 0x04D2
+        assert_eq!(decode_decimal_be(&[0x04, 0xd2]), Some(1234));
+        // 负数：-1234 = 0xFB2E
+        assert_eq!(decode_decimal_be(&[0xfb, 0x2e]), Some(-1234));
+        // 单字节最小长度
+        assert_eq!(decode_decimal_be(&[0x7f]), Some(127));
+        assert_eq!(decode_decimal_be(&[0x80]), Some(-128));
+        assert_eq!(decode_decimal_be(&[0x00]), Some(0));
+        assert_eq!(decode_decimal_be(&[0xff]), Some(-1));
+        // 符号扩展：0x00 前缀保持正数，0xFF 前缀保持负数
+        assert_eq!(decode_decimal_be(&[0x00, 0x80]), Some(128));
+        assert_eq!(decode_decimal_be(&[0xff, 0x7f]), Some(-129));
+        assert_eq!(decode_decimal_be(&[0xff, 0xff, 0xfb, 0x2e]), Some(-1234));
+        // 16 字节
+        let mut max = [0xffu8; 16];
+        max[0] = 0x7f;
+        assert_eq!(decode_decimal_be(&max), Some(i128::MAX));
+        let mut min = [0x00u8; 16];
+        min[0] = 0x80;
+        assert_eq!(decode_decimal_be(&min), Some(i128::MIN));
+        let mut neg = [0xffu8; 16];
+        neg[14] = 0xfb;
+        neg[15] = 0x2e;
+        assert_eq!(decode_decimal_be(&neg), Some(-1234));
+        // 非法长度
+        assert_eq!(decode_decimal_be(&[]), None);
+        assert_eq!(decode_decimal_be(&[0u8; 17]), None);
+    }
+
+    #[test]
+    fn fix_284_formats_decimal_partition_text() {
+        assert_eq!(
+            format_decimal_partition_bytes(&[0x04, 0xd2], 2).as_deref(),
+            Some("12.34")
+        );
+        assert_eq!(
+            format_decimal_partition_bytes(&[0xfb, 0x2e], 2).as_deref(),
+            Some("-12.34")
+        );
+        assert_eq!(
+            format_decimal_partition_bytes(&[0x00], 2).as_deref(),
+            Some("0.00")
+        );
+        assert_eq!(
+            format_decimal_partition_bytes(&[0x05], 2).as_deref(),
+            Some("0.05")
+        );
+        assert_eq!(
+            format_decimal_partition_bytes(&[0xfb], 2).as_deref(),
+            Some("-0.05")
+        );
+        assert_eq!(
+            format_decimal_partition_bytes(&[0x7b], 0).as_deref(),
+            Some("123")
+        );
+    }
+
+    #[test]
+    fn fix_284_decimal_identity_compare_is_numeric_and_conservative() {
+        let lit = |s: &str, scale: i8| {
+            ScalarValue::Decimal128(Some(s.parse::<i128>().unwrap()), 10, scale)
+        };
+        // 分区值 12.34
+        assert!(!decimal_identity_compare(
+            "12.34",
+            Operator::Eq,
+            &lit("1234", 2),
+            10,
+            2
+        ));
+        assert!(decimal_identity_compare(
+            "-12.34",
+            Operator::Eq,
+            &lit("1234", 2),
+            10,
+            2
+        ));
+        // 字面量 scale 不同：12.340
+        assert!(!decimal_identity_compare(
+            "12.34",
+            Operator::Eq,
+            &lit("12340", 3),
+            10,
+            2
+        ));
+        // 负分区值 -12.34 < 0
+        assert!(!decimal_identity_compare(
+            "-12.34",
+            Operator::Lt,
+            &lit("0", 2),
+            10,
+            2
+        ));
+        assert!(decimal_identity_compare(
+            "12.34",
+            Operator::Lt,
+            &lit("0", 2),
+            10,
+            2
+        ));
+        assert!(!decimal_identity_compare(
+            "50.00",
+            Operator::Gt,
+            &lit("0", 2),
+            10,
+            2
+        ));
+        // 整数字面量
+        assert!(decimal_identity_compare(
+            "-12.34",
+            Operator::Gt,
+            &ScalarValue::Int64(Some(0)),
+            10,
+            2
+        ));
+        // 未解码的原始标记、非十进制文本、scale 不符、超出 precision：保守保留
+        assert!(!decimal_identity_compare(
+            "\u{1e}raw:04d2",
+            Operator::Eq,
+            &lit("9999", 2),
+            10,
+            2
+        ));
+        assert!(!decimal_identity_compare(
+            "04d2",
+            Operator::Eq,
+            &lit("9999", 2),
+            10,
+            2
+        ));
+        assert!(!decimal_identity_compare(
+            "12.3",
+            Operator::Eq,
+            &lit("9999", 2),
+            10,
+            2
+        ));
+        assert!(!decimal_identity_compare(
+            "123456789.01",
+            Operator::Eq,
+            &lit("9999", 2),
+            10,
+            2
+        ));
+        // 字符串形态 decimal 类型的 bound 解码
+        assert_eq!(decimal_type_params(&json!("decimal(10, 2)")), Some((10, 2)));
+        assert_eq!(
+            decode_bound(&[0xfb, 0x2e], &json!("decimal(10,2)")),
+            Some(ScalarValue::Decimal128(Some(-1234), 10, 2))
+        );
+    }
+
+    #[test]
+    fn fix_284_undecodable_marked_partition_value_is_never_pruned() {
+        use datafusion::logical_expr::{col, lit};
+        let metadata = super::super::parse_metadata_json(
+            br#"{
+              "format-version": 2,
+              "location": "file:///tmp/t",
+              "current-schema-id": 0,
+              "schemas": [{"schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": false, "type": "long"},
+                {"id": 2, "name": "amount", "required": false, "type": "decimal(10, 2)"}
+              ]}],
+              "default-spec-id": 0,
+              "partition-specs": [{"spec-id": 0, "fields": [
+                {"source-id": 2, "field-id": 1000, "name": "amount", "transform": "identity"}
+              ]}],
+              "current-snapshot-id": 10,
+              "snapshots": [{"snapshot-id": 10, "manifest-list": "x", "schema-id": 0}]
+            }"#,
+        )
+        .unwrap();
+        let file = |path: &str, value: &str| super::super::types::DataFileEntry {
+            content: super::super::types::DataFileContent::Data,
+            file_path: path.to_owned(),
+            file_format: super::super::types::IcebergFileFormat::Parquet,
+            record_count: 1,
+            file_size_in_bytes: 1,
+            sequence_number: 1,
+            equality_ids: Vec::new(),
+            partition: BTreeMap::from([("amount".to_owned(), value.to_owned())]),
+            lower_bounds: BTreeMap::new(),
+            upper_bounds: BTreeMap::new(),
+            value_counts: BTreeMap::new(),
+            null_value_counts: BTreeMap::new(),
+        };
+        let manifest = super::super::types::ManifestFileEntry {
+            manifest_path: "m".to_owned(),
+            manifest_length: 1,
+            partition_spec_id: 0,
+            content: super::super::types::ManifestContent::Data,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: None,
+            added_files_count: Some(3),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(0),
+            partitions: Vec::new(),
+        };
+        // 标记后的十六进制非法；17 字节超出 decimal 解码上限。
+        let too_long = format!("{RAW_PARTITION_PREFIX}{}", "01".repeat(17));
+        let bad_hex = format!("{RAW_PARTITION_PREFIX}zz");
+        let mut files = vec![
+            file("bad-hex.parquet", &bad_hex),
+            file("too-long.parquet", &too_long),
+            file("ok.parquet", &format!("{RAW_PARTITION_PREFIX}04d2")),
+        ];
+        normalize_partition_values(&metadata, 0, &mut files);
+        assert_eq!(files[0].partition["amount"], bad_hex);
+        assert_eq!(files[1].partition["amount"], too_long);
+        assert_eq!(files[2].partition["amount"], "12.34");
+
+        let map = BTreeMap::from([("m".to_owned(), files)]);
+        let kept = |filters: &[Expr]| -> Vec<String> {
+            let mut paths: Vec<String> =
+                prune_files(&metadata, std::slice::from_ref(&manifest), &map, filters)
+                    .unwrap()
+                    .data_files
+                    .iter()
+                    .map(|f| f.file_path.clone())
+                    .collect();
+            paths.sort();
+            paths
+        };
+        let all = vec![
+            "bad-hex.parquet".to_owned(),
+            "ok.parquet".to_owned(),
+            "too-long.parquet".to_owned(),
+        ];
+        // IS NOT NULL：未知值不能被当作 NULL 裁掉；已解码的非 NULL 值保留。
+        assert_eq!(kept(&[col("amount").is_not_null()]), all);
+        // IS NULL：未知值必须保留；已解码的非 NULL 值 12.34 可以裁掉。
+        assert_eq!(
+            kept(&[col("amount").is_null()]),
+            vec!["bad-hex.parquet".to_owned(), "too-long.parquet".to_owned()]
+        );
+        // 等值：正常值 12.34 的文件保留，未知值文件也保留。
+        let eq = ScalarValue::Decimal128(Some(1234), 10, 2);
+        assert_eq!(kept(&[col("amount").eq(lit(eq.clone()))]), all);
+        // 等值 99.99 不匹配已解码的 12.34：该文件被裁掉，未知值文件仍保留。
+        let other = ScalarValue::Decimal128(Some(9999), 10, 2);
+        assert_eq!(
+            kept(&[col("amount").eq(lit(other))]),
+            vec!["bad-hex.parquet".to_owned(), "too-long.parquet".to_owned()]
+        );
     }
 }
