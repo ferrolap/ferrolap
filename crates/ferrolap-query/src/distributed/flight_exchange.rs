@@ -1024,7 +1024,7 @@ impl FlightExchangeClient {
             msg = rx.recv() => msg,
         };
 
-        let outbound = build_push_stream(
+        let (outbound, encode_error) = build_push_stream(
             first_msg,
             rx,
             descriptor,
@@ -1044,12 +1044,20 @@ impl FlightExchangeClient {
         let mut ack_stream = match resp_res {
             Ok(Ok(resp)) => resp.into_inner(),
             Ok(Err(status)) => {
+                // A local encoding failure aborts the request stream, which the
+                // server may report back as an RPC error; surface the root cause.
+                if let Some(err) = take_encode_error(&encode_error) {
+                    return Err(err);
+                }
                 if should_evict_channel(&status) {
                     self.evict_channel(addr).await;
                 }
                 return Err(status_to_error(status));
             }
             Err(_) => {
+                if let Some(err) = take_encode_error(&encode_error) {
+                    return Err(err);
+                }
                 return Err(Error::new(
                     ErrorKind::Timeout,
                     format!("flight do_put timed out waiting for response from {addr}"),
@@ -1070,8 +1078,18 @@ impl FlightExchangeClient {
             };
             match next {
                 Ok(Some(_put_result)) => {}
-                Ok(None) => return Ok(()),
+                Ok(None) => {
+                    // The server acknowledged the (possibly truncated) stream; an
+                    // encoding failure must still be reported to the caller.
+                    if let Some(err) = take_encode_error(&encode_error) {
+                        return Err(err);
+                    }
+                    return Ok(());
+                }
                 Err(status) => {
+                    if let Some(err) = take_encode_error(&encode_error) {
+                        return Err(err);
+                    }
                     if should_evict_channel(&status) {
                         self.evict_channel(addr).await;
                     }
@@ -1327,14 +1345,18 @@ fn build_push_stream(
     descriptor: FlightDescriptor,
     target_batch_bytes: usize,
     cancel: CancellationToken,
-) -> OutboundFlightStream {
+) -> (OutboundFlightStream, EncodeErrorSlot) {
+    let encode_error: EncodeErrorSlot = Arc::new(std::sync::Mutex::new(None));
     match first_msg {
         None | Some(RecordBatchMessage::Eos) => {
             let marker = FlightData {
                 flight_descriptor: Some(descriptor),
                 ..Default::default()
             };
-            OutboundFlightStream(Box::pin(stream::once(std::future::ready(marker))))
+            (
+                OutboundFlightStream(Box::pin(stream::once(std::future::ready(marker)))),
+                encode_error,
+            )
         }
         Some(RecordBatchMessage::Batch(first_batch)) => {
             let batch_stream = stream::unfold(
@@ -1358,14 +1380,40 @@ fn build_push_stream(
                     }
                 },
             );
+            let encode_error_slot = encode_error.clone();
             let encoded = FlightDataEncoderBuilder::new()
                 .with_max_flight_data_size(target_batch_bytes)
                 .with_flight_descriptor(Some(descriptor))
                 .build(batch_stream)
-                .filter_map(|item| std::future::ready(item.ok()));
-            OutboundFlightStream(Box::pin(encoded))
+                .filter_map(move |item| {
+                    std::future::ready(match item {
+                        Ok(data) => Some(data),
+                        Err(err) => {
+                            // Record the encoding failure so `push` reports it, and stop the
+                            // outbound stream instead of silently dropping the failed batch.
+                            // The encoder yields nothing after an error, so the stream ends here.
+                            let mut slot = encode_error_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if slot.is_none() {
+                                *slot = Some(map_flight_error(&err));
+                            }
+                            None
+                        }
+                    })
+                });
+            (OutboundFlightStream(Box::pin(encoded)), encode_error)
         }
     }
+}
+
+/// Shared slot recording the first outbound IPC/Flight encoding failure of a `push`.
+type EncodeErrorSlot = Arc<std::sync::Mutex<Option<Error>>>;
+
+fn take_encode_error(slot: &EncodeErrorSlot) -> Option<Error> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 struct OutboundFlightStream(BoxStream<'static, FlightData>);

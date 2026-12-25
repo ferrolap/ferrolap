@@ -922,3 +922,113 @@ async fn sender_bridge_cancels_local_handle_on_remote_error() {
 
     server.shutdown().await.unwrap();
 }
+
+/// Builds a batch whose column is a dictionary of dictionaries, which Arrow IPC
+/// (and therefore the Flight encoder) refuses to encode.
+fn make_unencodable_batch() -> RecordBatch {
+    use datafusion::arrow::array::{Array, DictionaryArray, Int8Array};
+    use datafusion::arrow::datatypes::Int8Type;
+
+    let inner: DictionaryArray<Int8Type> = DictionaryArray::try_new(
+        Int8Array::from(vec![0, 1]),
+        Arc::new(StringArray::from(vec!["a", "b"])),
+    )
+    .unwrap();
+    let outer: DictionaryArray<Int8Type> =
+        DictionaryArray::try_new(Int8Array::from(vec![0, 1]), Arc::new(inner)).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "nested_dict",
+        outer.data_type().clone(),
+        true,
+    )]));
+    RecordBatch::try_new(schema, vec![Arc::new(outer)]).unwrap()
+}
+
+#[tokio::test]
+async fn push_encoding_failure_is_reported_and_not_treated_as_success() {
+    use datafusion::arrow::array::Array;
+
+    let server = FlightExchangeServerHandle::bind(loopback_addr())
+        .await
+        .unwrap();
+    let client = FlightExchangeClient::new();
+    let query_id = QueryId(701);
+    let fragment_id = FragmentId(3);
+    let cancel = CancellationToken::new();
+    server
+        .service()
+        .register_channel_default(query_id, fragment_id, 0, cancel.clone())
+        .await
+        .unwrap();
+    let ticket = ExchangeTicket::new(query_id, fragment_id, 0, NodeId(1), 1);
+
+    let bad = make_unencodable_batch();
+    assert!(matches!(
+        bad.column(0).data_type(),
+        DataType::Dictionary(_, _)
+    ));
+
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(RecordBatchMessage::Batch(make_batch(0, 2)))
+        .await
+        .unwrap();
+    tx.send(RecordBatchMessage::Batch(bad)).await.unwrap();
+    tx.send(RecordBatchMessage::Batch(make_batch(10, 2)))
+        .await
+        .unwrap();
+    tx.send(RecordBatchMessage::Eos).await.unwrap();
+    drop(tx);
+
+    let result = client.push(&server.endpoint(), &ticket, rx, cancel).await;
+    let err = result.expect_err("encoding failure must not be reported as push success");
+    assert_ne!(err.kind(), &ErrorKind::Cancelled);
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sender_bridge_cancels_local_handle_on_encoding_failure() {
+    let server = FlightExchangeServerHandle::bind(loopback_addr())
+        .await
+        .unwrap();
+    let bridge = FlightExchangeBridge::new(FlightExchangeClient::new());
+    let query_id = QueryId(702);
+    let fragment_id = FragmentId(3);
+    let cancel = CancellationToken::new();
+    server
+        .service()
+        .register_channel_default(query_id, fragment_id, 1, cancel.clone())
+        .await
+        .unwrap();
+    let ticket = ExchangeTicket::new(query_id, fragment_id, 1, NodeId(1), 1);
+
+    let sender_bridge = bridge.open_remote_sender(query_id, server.endpoint(), ticket, 4, cancel);
+    sender_bridge
+        .handle
+        .send_batch(make_batch(0, 2))
+        .await
+        .unwrap();
+    sender_bridge
+        .handle
+        .send_batch(make_unencodable_batch())
+        .await
+        .unwrap();
+    let _ = sender_bridge.handle.send_eos().await;
+
+    let task_err = tokio::time::timeout(Duration::from_secs(10), sender_bridge.task)
+        .await
+        .expect("sender bridge task must finish")
+        .unwrap()
+        .expect_err("encoding failure must fail the sender bridge task");
+    assert_ne!(task_err.kind(), &ErrorKind::Cancelled);
+    assert!(sender_bridge.handle.cancel.is_cancelled());
+
+    let local_err = sender_bridge
+        .handle
+        .send_batch(make_batch(20, 1))
+        .await
+        .unwrap_err();
+    assert_eq!(local_err.kind(), &ErrorKind::Cancelled);
+
+    server.shutdown().await.unwrap();
+}
