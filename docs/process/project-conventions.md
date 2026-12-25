@@ -75,10 +75,10 @@ cargo-deny（默认检查及全特性 cargo-deny / DENYALL 均适用）只因 `s
 
 ### 6.1 已批准的依赖 pin
 
-| 依赖 | 已批准的 pin | `main` 上当前情况（`ed20160`） |
+| 依赖 | 已批准的 pin | `main` 上当前情况（`ab8bca7`） |
 | --- | --- | --- |
 | `arrow-flight` | `=59.3.3` | `main`（`3e3cdaa`，#250）上已有；`main` 上当前为 `=59.3.3` |
-| `datafusion`（由 `ferrolap-load` 引入） | `=55.3.0` | 工作区 `Cargo.toml` 当前为 `=55.3.0`；`ferrolap-load` 当前未直接依赖 `datafusion` |
+| `datafusion`（由 `ferrolap-load` 引入） | `=55.3.0` | 工作区 `Cargo.toml` 当前为 `=55.3.0`；#254 之后 `ferrolap-load` 已直接依赖 `datafusion =55.3.0`（`crates/ferrolap-load/Cargo.toml` 使用 `datafusion = { workspace = true }`） |
 | `aes-gcm` | `=0.11.1` | 工作区 `Cargo.toml` 当前为 `=0.11.1` |
 | `rdkafka`（可选的 `kafka` 特性） | `=0.39.0` | 工作区 `Cargo.toml` 当前为 `=0.39.0`；`ferrolap-load` 的 `kafka` 特性当前为空，`Cargo.lock` 中尚无 `rdkafka` |
 | `hyper-rustls`、`rustls`（与 `hyper =1.13.1` 兼容） | 与 `hyper =1.13.1` 兼容的版本 | `main` 上当前为 `hyper-rustls =0.27.11`、`rustls =0.23.49` |
