@@ -20,8 +20,10 @@ ferrolap-storage-api = { workspace = true }
 apache-avro = { workspace = true }
 bytes = { workspace = true }
 http-body-util = { workspace = true }
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-rustls = { workspace = true }
+rustls = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 ferrolap-types = { workspace = true }
@@ -29,6 +31,9 @@ futures = { workspace = true }
 object_store = { workspace = true }
 sqlparser = { workspace = true }
 tokio-util = { workspace = true }
+prost = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
 tracing = { workspace = true }
 
 [lints]
@@ -39,3 +44,4 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # REST 客户端单测用的进程内 HTTP 服务端（复用 workspace 已有 pin）。
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "server", "tokio"] }
+tokio-rustls = { workspace = true }

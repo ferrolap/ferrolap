@@ -2,7 +2,7 @@
 //!
 //! Fixed constants only — no new configuration keys.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -255,16 +255,25 @@ impl IcebergMetadataCache {
     pub fn rest_client_for(
         &self,
         catalog_name: &str,
-        uri: &str,
-        token: Option<&str>,
+        properties: &BTreeMap<String, String>,
     ) -> ferrolap_common::Result<Arc<IcebergRestClient>> {
+        #[cfg(test)]
+        let extra_ca = super::current_test_ca_pem();
+        #[cfg(not(test))]
+        let extra_ca: Option<Vec<u8>> = None;
+        let uri = properties.get("uri").map(String::as_str).unwrap_or("");
+        let fp = super::rest::compute_auth_fingerprint(properties, extra_ca.as_deref());
         let mut guard = self.inner.lock().unwrap();
         if let Some(existing) = guard.rest_clients.get(catalog_name)
-            && existing.base_uri() == uri.trim_end_matches('/')
+            && existing.base_uri() == uri.trim().trim_end_matches('/')
+            && existing.auth_fingerprint() == fp
         {
             return Ok(Arc::clone(existing));
         }
-        let client = Arc::new(IcebergRestClient::new_with_token(uri, token)?);
+        let client = Arc::new(IcebergRestClient::from_properties_with_extra_ca_pem(
+            properties,
+            extra_ca.as_deref(),
+        )?);
         guard
             .rest_clients
             .insert(catalog_name.to_owned(), Arc::clone(&client));

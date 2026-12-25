@@ -27,10 +27,16 @@ pub fn is_credential_only_rest(meta: &ExternalCatalogMeta) -> bool {
         && !meta.properties.contains_key("token")
 }
 
-/// 访问 REST 目录前的认证检查：只含 `credential` 时返回 `Unsupported`。
+/// 访问 REST 目录前的认证检查（M9-8A 已支持 `credential` OAuth2；
+/// 仅校验 `token` 与 `credential` 互斥及基本格式）。
 pub fn check_rest_auth(meta: &ExternalCatalogMeta) -> Result<()> {
-    if is_credential_only_rest(meta) {
-        return Err(Error::unsupported(CREDENTIAL_ONLY_MESSAGE));
+    if meta.kind != ExternalCatalogKind::IcebergRest {
+        return Ok(());
+    }
+    if meta.properties.contains_key("token") && meta.properties.contains_key("credential") {
+        return Err(Error::invalid_argument(
+            "iceberg_rest external catalog must not set both token and credential",
+        ));
     }
     Ok(())
 }
@@ -62,11 +68,12 @@ fn rest_client_for(
     meta: &ExternalCatalogMeta,
 ) -> Result<Arc<rest::IcebergRestClient>> {
     check_rest_auth(meta)?;
-    let uri = meta.properties.get("uri").ok_or_else(|| {
-        Error::invalid_argument(format!("external catalog '{catalog_name}' is missing uri"))
-    })?;
-    let token = meta.properties.get("token").map(String::as_str);
-    super::rest_client(catalog_name, uri, token)
+    if !meta.properties.contains_key("uri") {
+        return Err(Error::invalid_argument(format!(
+            "external catalog '{catalog_name}' is missing uri"
+        )));
+    }
+    super::rest_client(catalog_name, &meta.properties)
 }
 
 fn warehouse_reader(
