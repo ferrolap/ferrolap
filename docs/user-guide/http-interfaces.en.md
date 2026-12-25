@@ -127,7 +127,7 @@ This path calls the same start entry as SQL `ADMIN COMPACT TABLE`. Authenticatio
 - Nothing to merge: `Status` is `OK`, `TxnId` is `null`, `Message` is `no compaction needed`, and no transaction is registered.
 - The start entry returns an error (for example a table with `orientation=hybrid`): `Status` is `Fail`, `TxnId` is `null`, `Message` is the error reason. Manual compaction of row-store primary-key / unique-key tables is merged on `main` and not yet released (#204).
 
-A missing database or table also returns `Fail`, before the start entry is called. Authentication failure returns **401**. See [数据 Compaction](./compaction.md) (Chinese only).
+A missing database or table also returns `Fail`, before the start entry is called. Authentication failure returns **401**. See [Data Compaction (Off by Default; Manual Trigger)](./compaction.en.md).
 
 ```bash
 curl -u "$FERROLAP_USER:$FERROLAP_PASSWORD" \
@@ -144,7 +144,7 @@ Two-phase-commit paths under `/api/transaction/*` are **deferred** (#110). A Str
 - [Loading Data](./data-loading.en.md)
 - [Loading Data with Stream Load](./stream-load.en.md)
 - [Loading Data with FILES()](./files-table-function.en.md)
-- [数据 Compaction](./compaction.md) (Chinese only)
+- [Data Compaction (Off by Default; Manual Trigger)](./compaction.en.md)
 - [HTTP API Reference](../reference/api/http.en.md)
 - [Connecting to Ferrolap](./connect.en.md)
 - [Quick Start](./quick-start.en.md)

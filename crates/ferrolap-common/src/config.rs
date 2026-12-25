@@ -49,6 +49,8 @@ pub struct ServerConfig {
     pub queue_timeout: String,
     /// Maximum number of concurrent synchronous loads.
     pub max_concurrent_loads: usize,
+    /// Maximum number of concurrent background loads (Routine Load).
+    pub max_concurrent_background_loads: usize,
 }
 
 /// Query execution limits.
@@ -561,6 +563,7 @@ impl Default for ServerConfig {
             max_concurrent_queries: 64,
             queue_timeout: "30s".to_owned(),
             max_concurrent_loads: 16,
+            max_concurrent_background_loads: 4,
         }
     }
 }
@@ -777,7 +780,10 @@ impl Config {
                 "storage.cache.snapshot_cache_entries must be positive",
             ));
         }
-        if self.server.max_concurrent_queries == 0 || self.server.max_concurrent_loads == 0 {
+        if self.server.max_concurrent_queries == 0
+            || self.server.max_concurrent_loads == 0
+            || self.server.max_concurrent_background_loads == 0
+        {
             return Err(Error::invalid_argument(
                 "server concurrency limits must be positive",
             ));
@@ -1333,6 +1339,7 @@ mod tests {
             cfg.validate().unwrap();
             assert_eq!(cfg.server.max_concurrent_queries, 64);
             assert_eq!(cfg.server.max_concurrent_loads, 16);
+            assert_eq!(cfg.server.max_concurrent_background_loads, 4);
             assert_eq!(cfg.server.queue_timeout, "30s");
             assert_eq!(cfg.query.query_timeout, "300s");
             assert_eq!(cfg.query.memory_limit, "70%");
@@ -1345,6 +1352,7 @@ mod tests {
         for toml in [
             "[server]\nmax_concurrent_queries = 0",
             "[server]\nmax_concurrent_loads = 0",
+            "[server]\nmax_concurrent_background_loads = 0",
             "[server]\nqueue_timeout = '0s'",
             "[server]\nqueue_timeout = '30ms'",
             "[query]\nquery_timeout = 'soon'",

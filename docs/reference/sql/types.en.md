@@ -227,5 +227,5 @@ CREATE TABLE t (a INT, b INT, c INT, d FLOAT);
 - [DML Reference](./dml.en.md)
 - [Tables and Table Models](../../user-guide/tables.en.md)
 - [Compatibility and Known Limitations](../compatibility.en.md)
-- [兼容性差异清单](../compatibility-differences.md) (Chinese only)
+- [Compatibility Differences](../compatibility-differences.en.md)
 - [术语表](../../glossary.md) (Chinese only)

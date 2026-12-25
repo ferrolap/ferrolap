@@ -57,7 +57,7 @@ Other PyMySQL versions and connections with TLS enabled were not measured in tha
 
 | Item | Current behavior | Records |
 | --- | --- | --- |
-| `SELECT @@max_allowed_packet` | An exact-match query is intercepted by the protocol layer and always returns 67108864. Measured Connector/J batch variable queries also returned 67108864; batch queries take the session-variable read path. | [兼容性差异清单](../reference/compatibility-differences.md) (Chinese only) |
+| `SELECT @@max_allowed_packet` | An exact-match query is intercepted by the protocol layer and always returns 67108864. Measured Connector/J batch variable queries also returned 67108864; batch queries take the session-variable read path. | [Compatibility Differences](../reference/compatibility-differences.en.md) |
 | FLOAT / DOUBLE text display | Uses the shortest decimal representation; for example, `2.0` is printed as `2`. | [#50](https://github.com/ferrolap/ferrolap/pull/50) |
 | Transaction statements | Accepts `BEGIN`, `COMMIT`, and `ROLLBACK`. Each statement commits independently; writes that were executed remain visible after a rollback. | [#53](https://github.com/ferrolap/ferrolap/pull/53) |
 | `SHOW WARNINGS` | Implemented in the current code. A MySQL-style `SET` of an unknown system variable still succeeds, and the OK packet reports warning count 1; the following `SHOW WARNINGS` returns three columns, `Level`, `Code`, and `Message`—for example one row `Warning`, `1193`, `Unknown system variable 'unknown_setting'`. `SHOW WARNINGS` itself does not clear the diagnostics area, so it can be repeated with the same result; afterwards, another statement that is successfully parsed and handed to the session (whether it succeeds or fails) clears the diagnostics area first and then records that statement's own warnings. Protocol tests cover a following successful statement that has no warnings. When parsing fails, or when one request contains multiple statements and is rejected, the diagnostics area is not cleared. During M5 acceptance this statement still returned 1235 / 42000. | [M7 record item PQ-M7-01](../../tests/clients/probe_queries.md); local protocol test `bi_protocol.rs`; BI replay `tests/clients/bi_probe_replay_rerun/RESULTS.zh.md` |
@@ -108,7 +108,7 @@ The current code also supports `ALTER TABLE ADD [COLUMN]`, `ADD [COLUMN] IF NOT 
 - [Data Types Reference](../reference/sql/types.en.md)
 - [MySQL-Compatible Functions](../reference/sql/functions.en.md)
 - [HTTP API Reference](../reference/api/http.en.md)
-- [兼容性差异清单](../reference/compatibility-differences.md) (Chinese only)
+- [Compatibility Differences](../reference/compatibility-differences.en.md)
 - [单机部署](../ops/deployment.md) (Chinese only)
 - [M5 验收记录](../test/m5-acceptance.md) (Chinese only)
 - [M7 验收记录](../test/m7-acceptance.md) (Chinese only)

@@ -17,7 +17,7 @@ docs/
 │
 ├── architecture/                      # 【保留】架构决策与总览
 │   ├── architecture-decisions.md
-│   └── overview.md                    # 【待写】短架构概览
+│   └── overview.md                    # 架构概览（已完成，含 overview.en.md）
 │
 ├── archive/                           # 已取代文档（站点不展示）
 │
@@ -131,7 +131,7 @@ replaces_url:            # status=superseded 时必填
 
 - **中文是所有文档的主语言**。专有术语首次出现用「中文（English）」，规范名以 [glossary.md](../glossary.md) 为准。
 - **必须提供英文**的（对外用户文档）：快速开始、用户手册（`user-guide/`）、SQL 等参考（`reference/`）、迁移指南（`migration/`），以及项目 README 中已有的短双语。术语表本身已是中英对照。
-- **不必双语**的：**设计与架构文档保持仅中文**（`architecture/`、`design/`、ADR、PRD、测试计划、内部 runbook）。
+- **不必双语**的：**设计与架构文档保持仅中文**（`architecture/`、`design/`、ADR、PRD、测试计划、内部 runbook）。例外：`architecture/` 下的文档**可以**提供英文版（`*.en.md`），例如面向外部贡献者的[架构概览](../architecture/overview.md)；有英文版时须与中文版同步更新。
 - **配对方式**：同目录 `foo.md`（中文源）+ `foo.en.md`（英文）。站点构建时把 `*.en.md` 拷到 Docusaurus 的 `i18n/en/...`。
 - 不要把已有的 `docs/design`、`docs/architecture` 拆进 `docs/zh/` 与 `docs/en/` 大树。
 - 英文稿的术语必须与 glossary 的英文规范名一致。代码标识符、SQL 关键字、HTTP 路径、配置键保持原文，不翻译。

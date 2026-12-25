@@ -17,9 +17,9 @@ last_updated: 2026-12-26
 
 This document lists the HTTP paths the process exposes: `GET /api/health`, `GET /metrics`, Stream Load (including the filtered-row error log download), and manual Compaction.
 
-When `http.enabled = true` (the default), `ferrolapd --config` listens on `http.port` (default **8030**). Examples below use `127.0.0.1:8030`. The MySQL protocol port (default **9030**) is separate; see [Compatibility and Known Limitations](../compatibility.en.md) and [连接与客户端](../../user-guide/connect.md) (Chinese only).
+When `http.enabled = true` (the default), `ferrolapd --config` listens on `http.port` (default **8030**). Examples below use `127.0.0.1:8030`. The MySQL protocol port (default **9030**) is separate; see [Compatibility and Known Limitations](../compatibility.en.md) and [Connecting to Ferrolap](../../user-guide/connect.en.md).
 
-For operational Stream Load guidance, see [用 Stream Load 导入数据](../../user-guide/stream-load.md) (Chinese only). For table DDL examples, see the [DDL Reference](../sql/ddl.en.md).
+For operational Stream Load guidance, see [Loading Data with Stream Load](../../user-guide/stream-load.en.md). For table DDL examples, see the [DDL Reference](../sql/ddl.en.md).
 
 Feature state labels: **Merged to main, not yet released**, **Planned**; a deferred capability is marked **Deferred**.
 
