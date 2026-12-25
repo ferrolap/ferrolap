@@ -242,6 +242,28 @@ impl MetaNode {
         }
     }
 
+    /// 把本节点的 Raft 状态发布到 `metrics`（S1-C4）。
+    ///
+    /// 读取 [`Self::cluster_status`]，写入 `ferrolap_meta_raft_*` 指标。
+    /// 由调用方按需调用，不启动后台线程，也不引入配置键。
+    pub fn publish_metrics(&self, metrics: &ferrolap_common::OpsMetrics) {
+        let status = self.cluster_status();
+        let role = match status.role {
+            RaftRole::Leader => "leader",
+            RaftRole::Follower => "follower",
+            RaftRole::Learner => "learner",
+            RaftRole::Candidate => "candidate",
+            RaftRole::Shutdown => "shutdown",
+        };
+        metrics.set_meta_raft_status(
+            role,
+            status.current_term,
+            status.last_applied_index,
+            status.voters.len() as u64,
+            status.learners.len() as u64,
+        );
+    }
+
     /// Add a non-voting learner node to the cluster.
     ///
     /// Records `(id, addr)` in `self.addrs` before invoking OpenRaft so replication

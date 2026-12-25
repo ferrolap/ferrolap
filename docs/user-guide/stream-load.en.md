@@ -178,7 +178,7 @@ NDJSON empty lines and whitespace-only lines (including whitespace-only lines lo
 - Failure responses attach up to 10 error samples in `Message`. Success responses do not attach error samples.
 - When there are filtered rows, the server writes details under the table storage path `load_error_log/<txn_id>.log` before entering a terminal state. On successful write, the response includes `ErrorURL` and the transaction record stores `error_log_ref`. On write failure or when writing exceeds `min(remaining transaction time, 30 seconds)`, `ErrorURL` is omitted and `Warnings` / `Message` append `error log not saved: ...` (timeout reason `timeout`); the original success or failure of the load is unchanged. If the transaction deadline has already passed when row processing ends, details are not written and that warning is not added.
 - Details keep at most the first 1000 rows and at most 64 MiB. When truncated, the file ends with a truncation note and `Warnings` is `error log truncated: saved <saved> of <filtered> filtered rows`. The cap and the 3-day retention are constants, not config-file settings.
-- Download is described in [与导入相关的 HTTP 入口](./http-interfaces.md) (Chinese only) and the [HTTP API Reference](../reference/api/http.en.md) under `GET /api/_load_error_log`.
+- Download is described in [HTTP Endpoints for Loading and Compaction](./http-interfaces.en.md) and the [HTTP API Reference](../reference/api/http.en.md) under `GET /api/_load_error_log`.
 
 ## curl examples
 
@@ -223,9 +223,9 @@ SQL `INSERT` remains available; see [Loading Data](./data-loading.en.md).
 ## Related references
 
 - [Loading Data](./data-loading.en.md)
-- [用 FILES() 从表函数导入](./files-table-function.md) (Chinese only)
-- [与导入相关的 HTTP 入口](./http-interfaces.md) (Chinese only)
-- [数据 Compaction](./compaction.md) (Chinese only)
+- [Loading Data with FILES()](./files-table-function.en.md)
+- [HTTP Endpoints for Loading and Compaction](./http-interfaces.en.md)
+- [Data Compaction (Off by Default; Manual Trigger)](./compaction.en.md)
 - [HTTP API Reference](../reference/api/http.en.md)
 - [Connecting to Ferrolap](./connect.en.md)
 - [Quick Start](./quick-start.en.md)

@@ -211,8 +211,7 @@ REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- 覆盖 id = 1 的整行
 | 列清单中同一列出现多次 | 1210 / HY000 | `duplicate REPLACE INTO column 'id'` |
 | 列清单没有列出主键列 | 1210 / HY000 | `REPLACE INTO requires primary-key column 'id'` |
 | `NOT NULL` 列没有值 | 1210 / HY000 | `REPLACE INTO requires a value for NOT NULL column '...'` |
-| 值不是字面量 | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
-| 值是小数字面量（如 `1.5`）或日期字面量等其它形式 | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| 值不是字面量，或是小数字面量（如 `1.5`）、日期字面量等其它形式 | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
 
 ## 7. UPDATE 与 DELETE
 
@@ -230,13 +229,14 @@ DELETE FROM [库名.]表名 WHERE 主键谓词;
 - 没有 `WHERE` 时返回 1235 / 42000，消息为 `UPDATE requires a WHERE primary-key predicate` 或 `DELETE requires a WHERE primary-key predicate`。
 - 带 `JOIN`、子查询、`LIMIT`、`ORDER BY` 或 `RETURNING` 的形式返回 1235 / 42000。
 - 主键谓词中出现 NULL（如 `id = NULL`、`id IN (NULL)`）时不匹配任何行，语句成功，影响 0 行。
-- 主键不存在或已被删除时，语句成功，影响 0 行。
+- 主键不存在或已被删除时，语句成功，影响 0 行。例外：列类型检查发生在按主键查找之前，所以 `UPDATE` 的 `SET` 涉及下面所列的受限列类型、值不是 NULL 且不是小数字面量，或 `UPDATE` / `DELETE` 的主键列是受限类型且条件值不是 NULL 时，即使主键不存在，也返回 1210 / HY000（见下一条）。`UPDATE` 的 `SET` 写小数字面量时不适用这个例外：小数字面量的检查在列类型检查之前，返回 1235 / 42000，消息为 `UPDATE SET currently supports literals only`（见第 7.1 节）。
 - 列类型限制：`UPDATE` 会按主键列和 `SET` 涉及的全部非主键列（即表的全部列）构造新行，`DELETE` 只按主键列构造要删除的键。涉及的列必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`；涉及的列是其它类型（`TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME`、`VARBINARY`）时，返回 1210 / HY000，消息为 `literal type mismatch for UPDATE/DELETE key or SET value`。例外：写入该列的值或主键条件中的值为 NULL 时不报这个错误；主键谓词不匹配任何键（如 `id = NULL`）时，`UPDATE` 在处理 `SET` 之前就返回，影响 0 行。因此，`DELETE` 只受主键列类型的限制，非主键列的类型不影响 `DELETE`。
 - 成功时返回影响的行数。
 
 ### 7.1 UPDATE
 
 - `SET` 必须列出全部非主键列，每个值必须是字面量。
+- `SET` 的值是小数字面量（如 `1.5`）或非字面量表达式时，返回 1235 / 42000，消息为 `UPDATE SET currently supports literals only`。这一检查在列类型检查之前，与列类型无关。这与 `REPLACE INTO` 不同：`REPLACE INTO` 写小数字面量返回 1210 / HY000（见第 6 节）。
 - `SET` 不能修改主键列，否则返回 1235 / 42000，消息形如 `UPDATE SET on primary-key column 'id' is unsupported`。
 - `UPDATE` 只修改当前可见的行，不会插入新行。
 - `UPDATE` 目前只支持单个等值主键，单列主键写成 `WHERE 主键列 IN (...)` 时，`IN` 列表去重并去掉 NULL 后如果多于一个键，返回 1235 / 42000，消息为 `UPDATE by primary key currently supports a single equality key`。去重并去掉 NULL 后只剩一个键时（如 `IN (1, 1)`、`IN (1, NULL)`）按这一个键执行；一个键也不剩时（如 `IN (NULL)`）语句成功，影响 0 行。

@@ -212,8 +212,7 @@ REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- overwrites the whole row with 
 | The same column appears more than once in the column list | 1210 / HY000 | `duplicate REPLACE INTO column 'id'` |
 | The column list does not list a primary-key column | 1210 / HY000 | `REPLACE INTO requires primary-key column 'id'` |
 | A `NOT NULL` column has no value | 1210 / HY000 | `REPLACE INTO requires a value for NOT NULL column '...'` |
-| A value is not a literal | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
-| A value is a decimal literal (such as `1.5`), a date literal, or another form | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| A value is not a literal, or is a decimal literal (such as `1.5`), a date literal, or another form | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
 
 ## 7. UPDATE and DELETE
 
@@ -231,13 +230,14 @@ DELETE FROM [database_name.]table_name WHERE primary_key_predicate;
 - Without `WHERE`, the statement returns 1235 / 42000 with the message `UPDATE requires a WHERE primary-key predicate` or `DELETE requires a WHERE primary-key predicate`.
 - Forms with `JOIN`, a subquery, `LIMIT`, `ORDER BY`, or `RETURNING` return 1235 / 42000.
 - When the primary-key predicate contains NULL (such as `id = NULL` or `id IN (NULL)`), no row matches; the statement succeeds and affects 0 rows.
-- When the primary key does not exist or has been deleted, the statement succeeds and affects 0 rows.
+- When the primary key does not exist or has been deleted, the statement succeeds and affects 0 rows. Exception: column type checks happen before the primary-key lookup, so when a `SET` value of `UPDATE` targets one of the restricted column types listed below, is not NULL, and is not a decimal literal, or when the primary-key column of `UPDATE` / `DELETE` has a restricted type and the predicate value is not NULL, the statement returns 1210 / HY000 even if the key does not exist (see the next item). This exception does not apply when a `SET` value of `UPDATE` is a decimal literal: the decimal-literal check happens before the column type check, and the statement returns 1235 / 42000 with the message `UPDATE SET currently supports literals only` (see section 7.1).
 - Column type restriction: `UPDATE` builds the new row from the primary-key columns and all non-primary-key columns covered by `SET` (that is, all columns of the table), while `DELETE` builds the keys to delete only from the primary-key columns. The columns involved must be `INT`, `BIGINT`, `CHAR`, `VARCHAR`, `STRING`, `JSON`, or `BOOLEAN`; if a column involved has another type (`TINYINT`, `SMALLINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME`, `VARBINARY`), the statement returns 1210 / HY000 with the message `literal type mismatch for UPDATE/DELETE key or SET value`. Exceptions: this error is not raised when the value written to that column, or the value in the primary-key condition, is NULL; and when the primary-key predicate matches no key (such as `id = NULL`), `UPDATE` returns before processing `SET` and affects 0 rows. `DELETE` is therefore restricted only by the types of the primary-key columns; the types of non-primary-key columns do not affect `DELETE`.
 - On success, the statement returns the number of affected rows.
 
 ### 7.1 UPDATE
 
 - `SET` must list every non-primary-key column, and every value must be a literal.
+- When a `SET` value is a decimal literal (such as `1.5`) or a non-literal expression, the statement returns 1235 / 42000 with the message `UPDATE SET currently supports literals only`. This check happens before the column type check and does not depend on the column type. This differs from `REPLACE INTO`, which returns 1210 / HY000 for a decimal literal (see section 6).
 - `SET` cannot change a primary-key column; otherwise the statement returns 1235 / 42000 with a message like `UPDATE SET on primary-key column 'id' is unsupported`.
 - `UPDATE` changes only rows that are currently visible; it does not insert new rows.
 - `UPDATE` currently supports a single equality key; when a single-column primary key is written as `WHERE primary_key_column IN (...)` and the `IN` list, after removing duplicates and NULLs, contains more than one key, the statement returns 1235 / 42000 with the message `UPDATE by primary key currently supports a single equality key`. If exactly one key remains after removing duplicates and NULLs (such as `IN (1, 1)` or `IN (1, NULL)`), the statement uses that one key; if no key remains (such as `IN (NULL)`), the statement succeeds and affects 0 rows.
@@ -326,5 +326,5 @@ Use `SELECT CONNECTION_ID()` to see the connection ID of the current connection,
 - [Tables and Table Models](../../user-guide/tables.en.md)
 - [Loading Data](../../user-guide/data-loading.en.md)
 - [Compatibility and Known Limitations](../compatibility.en.md)
-- [兼容性差异清单](../compatibility-differences.md) (Chinese only)
+- [Compatibility Differences](../compatibility-differences.en.md)
 - [术语表](../../glossary.md) (Chinese only)

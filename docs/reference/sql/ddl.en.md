@@ -226,6 +226,8 @@ DROP VIEW [IF EXISTS] [database_name.]view_name;
 
 `SHOW DATABASES`, `SHOW TABLES [FROM database_name]`, `SHOW CREATE TABLE`, `SHOW [FULL] COLUMNS`, `DESC` / `DESCRIBE`, `SHOW VARIABLES`, `SHOW PROCESSLIST`, `SHOW TABLE STATUS`, and `SHOW WARNINGS` are supported. `SHOW FULL TABLES` also lists the object type.
 
+`SHOW COMPUTE NODES` lists the nodes registered in the cluster; the status is "Merged to main, not yet released" (#269). It returns the fixed columns `NodeId`, `State`, `Roles`, `RpcAddr`, `FlightAddr`, `MysqlAddr`, `HttpAddr`, `CpuCores`, and `MemoryBytes`, ordered by `NodeId` ascending. `State` is `Joining`, `Active`, `Draining`, or `Decommissioned`; `Roles` is `metadata,compute`, `metadata`, or `compute`; when both roles of a node are false, `Roles` is an empty string. `SHOW COMPUTE NODES` does not support `LIKE` / `WHERE`; anything trailing returns 1064 / 42000 (syntax error) with a message like `sql parser error: Expected: end of statement, found: LIKE at Line: 1, Column: 20` (`found: WHERE` when `WHERE` follows). On a single node with no registered nodes it returns 0 rows with the same columns. For the HTTP equivalent, see section 8 of the [HTTP API Reference](../api/http.en.md).
+
 For `SHOW`, `DESC`, and `USE` related to external Catalogs, see section 9.
 
 ## 8. Other unsupported DDL
@@ -319,6 +321,12 @@ SELECT * FROM ice.ns.t$snapshots;
 - `VERSION AS OF` or `FOR SYSTEM_TIME AS OF` on a metadata table returns 1235 / 42000.
 - On internal tables, suffixes such as `$snapshots` have no special meaning. An internal table can be named `` `t$snapshots` `` with backticks and is read and written as an ordinary table.
 
+### 9.6 Read limits of external tables
+
+- Only Iceberg v2 tables are supported. If the `format-version` of a table is not 2, querying or running `DESC` on the table returns 1235 / 42000 with a message like `Iceberg format-version 1 is unsupported; only v2 is supported in M9-1A`, where the number is the `format-version` of the table.
+- Iceberg v2 delete files (position deletes and equality deletes) are merged at read time, so query results do not include deleted rows.
+- Only Parquet is supported for data files and delete files. If a non-Parquet data file or delete file exists, querying or running `DESC` on the table returns 1235 / 42000 with the message `only Parquet Iceberg data files are supported in M9`.
+
 ## 10. ADMIN COMPACT TABLE
 
 ```sql
@@ -338,6 +346,6 @@ If the table does not exist, the statement returns 1146 / 42S02.
 ## Related references
 
 - [Creating Tables and Table Models](../../user-guide/tables.en.md)
-- [兼容性与已知限制](../compatibility.md)
-- [兼容性差异清单](../compatibility-differences.md) (Chinese only)
+- [Compatibility and Known Limitations](../compatibility.en.md)
+- [Compatibility Differences](../compatibility-differences.en.md)
 - [术语表](../../glossary.md)

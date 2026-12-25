@@ -8,7 +8,7 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-25
+last_updated: 2026-12-26
 ---
 
 # Creating Tables and Table Models
