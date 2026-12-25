@@ -1,8 +1,8 @@
-//! M9-5B / M9-7A：外部表只读元数据表（`<table>$snapshots` / `<table>$refs` /
-//! `<table>$history` / `<table>$manifests` / `<table>$files`）。
+//! M9-5B / M9-7A / M9-9A：外部表只读元数据表（`<table>$snapshots` / `<table>$refs` /
+//! `<table>$history` / `<table>$manifests` / `<table>$files` / `<table>$partitions`）。
 //!
 //! `$snapshots` / `$refs` / `$history` 只读当前 metadata.json；
-//! `$manifests` / `$files` 只读 manifest list / manifest 清单，绝不读取数据或 delete Parquet 文件。
+//! `$manifests` / `$files` / `$partitions` 只读 manifest list / manifest 清单，绝不读取数据或 delete Parquet 文件。
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     BooleanArray, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
 use datafusion::datasource::MemTable;
@@ -21,7 +21,7 @@ use super::types::{
     DataFileContent, DataFileEntry, IcebergFileFormat, ManifestContent, ManifestFileEntry,
 };
 
-/// 支持的元数据表种类（`$entries` / `$partitions` 等暂缓）。
+/// 支持的元数据表种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MetadataTableKind {
     /// `<table>$snapshots`
@@ -34,6 +34,8 @@ pub enum MetadataTableKind {
     Manifests,
     /// `<table>$files`
     Files,
+    /// `<table>$partitions`（M9-9A）
+    Partitions,
 }
 
 impl MetadataTableKind {
@@ -45,6 +47,7 @@ impl MetadataTableKind {
             Self::History => "history",
             Self::Manifests => "manifests",
             Self::Files => "files",
+            Self::Partitions => "partitions",
         }
     }
 }
@@ -52,7 +55,7 @@ impl MetadataTableKind {
 /// 拆分表名末尾的元数据表后缀。后缀大小写不敏感（`$SNAPSHOTS`、`$Refs`、`$History` 等）。
 ///
 /// 返回 `(基础表名, 种类)`。没有可识别后缀、或 `$` 之前没有表名时返回 `None`，
-/// 调用方按普通表名处理。`$entries`、`$partitions` 等其他后缀不识别。
+/// 调用方按普通表名处理。`$entries` 等其他后缀不识别。
 pub fn split_metadata_table_suffix(table: &str) -> Option<(&str, MetadataTableKind)> {
     let (base, suffix) = table.rsplit_once('$')?;
     if base.is_empty() {
@@ -68,6 +71,8 @@ pub fn split_metadata_table_suffix(table: &str) -> Option<(&str, MetadataTableKi
         Some((base, MetadataTableKind::Manifests))
     } else if suffix.eq_ignore_ascii_case("files") {
         Some((base, MetadataTableKind::Files))
+    } else if suffix.eq_ignore_ascii_case("partitions") {
+        Some((base, MetadataTableKind::Partitions))
     } else {
         None
     }
@@ -96,14 +101,7 @@ pub fn snapshots_table(
     table_label: &str,
     metadata: &IcebergTableMetadata,
 ) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("committed_at", utc_microsecond_type(), true),
-        Field::new("snapshot_id", DataType::Int64, false),
-        Field::new("parent_id", DataType::Int64, true),
-        Field::new("operation", DataType::Utf8, true),
-        Field::new("manifest_list", DataType::Utf8, true),
-        Field::new("summary", DataType::Utf8, true),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::Snapshots);
     // snapshots 以 BTreeMap 按 snapshot-id 升序存放。
     let mut committed_at = Vec::with_capacity(metadata.snapshots.len());
     let mut snapshot_ids = Vec::with_capacity(metadata.snapshots.len());
@@ -150,11 +148,7 @@ pub fn snapshots_table(
 /// 列：`name`、`type`、`snapshot_id`；按 `name` 升序。只输出这一只读子集，
 /// 不输出引用的保留策略等其他属性。
 pub fn refs_table(metadata: &IcebergTableMetadata) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("name", DataType::Utf8, false),
-        Field::new("type", DataType::Utf8, true),
-        Field::new("snapshot_id", DataType::Int64, false),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::Refs);
     // refs 以 BTreeMap 按名称升序存放。
     let names: Vec<String> = metadata.refs.keys().cloned().collect();
     let types: Vec<Option<String>> = metadata.refs.values().map(|r| r.ref_type.clone()).collect();
@@ -181,12 +175,7 @@ pub fn history_table(
     table_label: &str,
     metadata: &IcebergTableMetadata,
 ) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("made_current_at", utc_microsecond_type(), false),
-        Field::new("snapshot_id", DataType::Int64, false),
-        Field::new("parent_id", DataType::Int64, true),
-        Field::new("is_current_ancestor", DataType::Boolean, false),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::History);
 
     let mut ancestors = HashSet::new();
     let mut cursor = metadata.current_snapshot_id;
@@ -242,18 +231,7 @@ pub fn history_table(
 ///
 /// 保持 manifest list 条目原始顺序；空列表返回 0 行且列 schema 完整。
 pub fn manifests_table(manifests: &[ManifestFileEntry]) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("content", DataType::Int32, false),
-        Field::new("path", DataType::Utf8, false),
-        Field::new("length", DataType::Int64, false),
-        Field::new("partition_spec_id", DataType::Int32, false),
-        Field::new("added_snapshot_id", DataType::Int64, true),
-        Field::new("added_data_files_count", DataType::Int32, true),
-        Field::new("existing_data_files_count", DataType::Int32, true),
-        Field::new("deleted_data_files_count", DataType::Int32, true),
-        Field::new("sequence_number", DataType::Int64, false),
-        Field::new("min_sequence_number", DataType::Int64, false),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::Manifests);
 
     let mut contents = Vec::with_capacity(manifests.len());
     let mut paths = Vec::with_capacity(manifests.len());
@@ -308,17 +286,7 @@ pub fn manifests_table(manifests: &[ManifestFileEntry]) -> Result<Arc<dyn TableP
 /// 输入为 `(所属 manifest 的 partition_spec_id, 存活文件条目)`；按输入顺序输出，
 /// 空列表返回 0 行且列 schema 完整。
 pub fn files_table(files: &[(i32, DataFileEntry)]) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("content", DataType::Int32, false),
-        Field::new("file_path", DataType::Utf8, false),
-        Field::new("file_format", DataType::Utf8, false),
-        Field::new("spec_id", DataType::Int32, false),
-        Field::new("partition", DataType::Utf8, false),
-        Field::new("record_count", DataType::Int64, false),
-        Field::new("file_size_in_bytes", DataType::Int64, false),
-        Field::new("sequence_number", DataType::Int64, false),
-        Field::new("equality_ids", DataType::Utf8, true),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::Files);
 
     let mut contents = Vec::with_capacity(files.len());
     let mut file_paths = Vec::with_capacity(files.len());
@@ -380,6 +348,155 @@ pub fn files_table(files: &[(i32, DataFileEntry)]) -> Result<Arc<dyn TableProvid
     Ok(Arc::new(table))
 }
 
+/// 返回元数据表的静态 Arrow Schema（M9-9A：`DESC` / `SHOW COLUMNS` 复用，不读数据）。
+pub fn metadata_table_schema(kind: MetadataTableKind) -> SchemaRef {
+    match kind {
+        MetadataTableKind::Snapshots => Arc::new(Schema::new(vec![
+            Field::new("committed_at", utc_microsecond_type(), true),
+            Field::new("snapshot_id", DataType::Int64, false),
+            Field::new("parent_id", DataType::Int64, true),
+            Field::new("operation", DataType::Utf8, true),
+            Field::new("manifest_list", DataType::Utf8, true),
+            Field::new("summary", DataType::Utf8, true),
+        ])),
+        MetadataTableKind::Refs => Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("type", DataType::Utf8, true),
+            Field::new("snapshot_id", DataType::Int64, false),
+        ])),
+        MetadataTableKind::History => Arc::new(Schema::new(vec![
+            Field::new("made_current_at", utc_microsecond_type(), false),
+            Field::new("snapshot_id", DataType::Int64, false),
+            Field::new("parent_id", DataType::Int64, true),
+            Field::new("is_current_ancestor", DataType::Boolean, false),
+        ])),
+        MetadataTableKind::Manifests => Arc::new(Schema::new(vec![
+            Field::new("content", DataType::Int32, false),
+            Field::new("path", DataType::Utf8, false),
+            Field::new("length", DataType::Int64, false),
+            Field::new("partition_spec_id", DataType::Int32, false),
+            Field::new("added_snapshot_id", DataType::Int64, true),
+            Field::new("added_data_files_count", DataType::Int32, true),
+            Field::new("existing_data_files_count", DataType::Int32, true),
+            Field::new("deleted_data_files_count", DataType::Int32, true),
+            Field::new("sequence_number", DataType::Int64, false),
+            Field::new("min_sequence_number", DataType::Int64, false),
+        ])),
+        MetadataTableKind::Files => Arc::new(Schema::new(vec![
+            Field::new("content", DataType::Int32, false),
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("file_format", DataType::Utf8, false),
+            Field::new("spec_id", DataType::Int32, false),
+            Field::new("partition", DataType::Utf8, false),
+            Field::new("record_count", DataType::Int64, false),
+            Field::new("file_size_in_bytes", DataType::Int64, false),
+            Field::new("sequence_number", DataType::Int64, false),
+            Field::new("equality_ids", DataType::Utf8, true),
+        ])),
+        MetadataTableKind::Partitions => partitions_schema(),
+    }
+}
+
+fn partitions_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("partition", DataType::Utf8, false),
+        Field::new("spec_id", DataType::Int32, false),
+        Field::new("record_count", DataType::Int64, false),
+        Field::new("file_count", DataType::Int32, false),
+        Field::new("total_data_file_size_in_bytes", DataType::Int64, false),
+        Field::new("position_delete_record_count", DataType::Int64, false),
+        Field::new("position_delete_file_count", DataType::Int32, false),
+        Field::new("equality_delete_record_count", DataType::Int64, false),
+        Field::new("equality_delete_file_count", DataType::Int32, false),
+    ]))
+}
+
+#[derive(Default)]
+struct PartitionAgg {
+    record_count: i64,
+    file_count: i32,
+    total_data_file_size_in_bytes: i64,
+    position_delete_record_count: i64,
+    position_delete_file_count: i32,
+    equality_delete_record_count: i64,
+    equality_delete_file_count: i32,
+}
+
+/// 构造 `$partitions` 内存表（M9-9A）。
+///
+/// 输入为 `(所属 manifest 的 partition_spec_id, 存活文件条目)`（`DELETED` 已在
+/// manifest 读取时丢弃）。按 `(spec_id, partition)` 字典序升序聚合输出；空列表
+/// 返回 0 行且列 schema 完整。无分区文件的 `partition` 为 `"{}"`。
+pub fn partitions_table(files: &[(i32, DataFileEntry)]) -> Result<Arc<dyn TableProvider>> {
+    let schema = partitions_schema();
+    let mut aggs: BTreeMap<(i32, String), PartitionAgg> = BTreeMap::new();
+    for (spec_id, file) in files {
+        let partition = sorted_string_map_json(&file.partition);
+        let agg = aggs.entry((*spec_id, partition)).or_default();
+        match file.content {
+            DataFileContent::Data => {
+                agg.record_count = agg.record_count.saturating_add(file.record_count);
+                agg.file_count = agg.file_count.saturating_add(1);
+                agg.total_data_file_size_in_bytes = agg
+                    .total_data_file_size_in_bytes
+                    .saturating_add(file.file_size_in_bytes);
+            }
+            DataFileContent::PositionDeletes => {
+                agg.position_delete_record_count = agg
+                    .position_delete_record_count
+                    .saturating_add(file.record_count);
+                agg.position_delete_file_count = agg.position_delete_file_count.saturating_add(1);
+            }
+            DataFileContent::EqualityDeletes => {
+                agg.equality_delete_record_count = agg
+                    .equality_delete_record_count
+                    .saturating_add(file.record_count);
+                agg.equality_delete_file_count = agg.equality_delete_file_count.saturating_add(1);
+            }
+        }
+    }
+
+    let mut partitions = Vec::with_capacity(aggs.len());
+    let mut spec_ids = Vec::with_capacity(aggs.len());
+    let mut record_counts = Vec::with_capacity(aggs.len());
+    let mut file_counts = Vec::with_capacity(aggs.len());
+    let mut total_sizes = Vec::with_capacity(aggs.len());
+    let mut pos_rec = Vec::with_capacity(aggs.len());
+    let mut pos_files = Vec::with_capacity(aggs.len());
+    let mut eq_rec = Vec::with_capacity(aggs.len());
+    let mut eq_files = Vec::with_capacity(aggs.len());
+    for ((spec_id, partition), agg) in aggs {
+        partitions.push(partition);
+        spec_ids.push(spec_id);
+        record_counts.push(agg.record_count);
+        file_counts.push(agg.file_count);
+        total_sizes.push(agg.total_data_file_size_in_bytes);
+        pos_rec.push(agg.position_delete_record_count);
+        pos_files.push(agg.position_delete_file_count);
+        eq_rec.push(agg.equality_delete_record_count);
+        eq_files.push(agg.equality_delete_file_count);
+    }
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(partitions)),
+            Arc::new(Int32Array::from(spec_ids)),
+            Arc::new(Int64Array::from(record_counts)),
+            Arc::new(Int32Array::from(file_counts)),
+            Arc::new(Int64Array::from(total_sizes)),
+            Arc::new(Int64Array::from(pos_rec)),
+            Arc::new(Int32Array::from(pos_files)),
+            Arc::new(Int64Array::from(eq_rec)),
+            Arc::new(Int32Array::from(eq_files)),
+        ],
+    )
+    .map_err(|error| Error::internal(format!("cannot build $partitions batch: {error}")))?;
+    let table = MemTable::try_new(schema, vec![vec![batch]])
+        .map_err(|error| Error::internal(format!("cannot build $partitions table: {error}")))?;
+    Ok(Arc::new(table))
+}
+
 /// 按种类构造仅依赖 `metadata.json` 的元数据表（`$snapshots` / `$refs` / `$history`）。
 pub fn metadata_table(
     kind: MetadataTableKind,
@@ -390,10 +507,12 @@ pub fn metadata_table(
         MetadataTableKind::Snapshots => snapshots_table(table_label, metadata),
         MetadataTableKind::Refs => refs_table(metadata),
         MetadataTableKind::History => history_table(table_label, metadata),
-        MetadataTableKind::Manifests | MetadataTableKind::Files => Err(Error::internal(format!(
-            "metadata table '${}' requires manifest loading via load_external_metadata_table",
-            kind.suffix()
-        ))),
+        MetadataTableKind::Manifests | MetadataTableKind::Files | MetadataTableKind::Partitions => {
+            Err(Error::internal(format!(
+                "metadata table '${}' requires manifest loading via load_external_metadata_table",
+                kind.suffix()
+            )))
+        }
     }
 }
 
@@ -405,7 +524,7 @@ mod tests {
     use ferrolap_common::ErrorKind;
 
     #[test]
-    fn split_suffix_is_case_insensitive_for_five_supported_tables() {
+    fn split_suffix_is_case_insensitive_for_six_supported_tables() {
         assert_eq!(
             split_metadata_table_suffix("t$snapshots"),
             Some(("t", MetadataTableKind::Snapshots))
@@ -435,7 +554,14 @@ mod tests {
             Some(("t", MetadataTableKind::Files))
         );
         assert_eq!(split_metadata_table_suffix("t$entries"), None);
-        assert_eq!(split_metadata_table_suffix("t$partitions"), None);
+        assert_eq!(
+            split_metadata_table_suffix("t$partitions"),
+            Some(("t", MetadataTableKind::Partitions))
+        );
+        assert_eq!(
+            split_metadata_table_suffix("t$PARTITIONS"),
+            Some(("t", MetadataTableKind::Partitions))
+        );
         assert_eq!(split_metadata_table_suffix("t$all_data_files"), None);
         assert_eq!(split_metadata_table_suffix("t"), None);
         assert_eq!(split_metadata_table_suffix("$snapshots"), None);

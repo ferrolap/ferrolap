@@ -93,6 +93,16 @@ impl Engine {
                 (catalog.to_owned(), namespace.to_owned(), internal.table)
             }
         };
+        if let Some(schema) = ferrolap_query::iceberg::external_metadata_table_schema(
+            &self.catalog,
+            &catalog,
+            &namespace,
+            &table,
+        )
+        .await?
+        {
+            return Ok(Some(schema));
+        }
         ferrolap_query::iceberg::external_table_schema(&self.catalog, &catalog, &namespace, &table)
             .await
             .map(Some)

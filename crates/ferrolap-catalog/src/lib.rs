@@ -80,6 +80,8 @@ pub use external::{
 pub use keys::{
     database_key, database_name_key, drop_table_key, external_catalog_key,
     external_catalog_name_key, node_key, node_prefix, orphan_database_key, orphan_table_key,
+    routine_load_job_key, routine_load_job_name_key, routine_load_job_name_prefix,
+    routine_load_job_prefix, routine_load_progress_key, routine_load_progress_prefix,
     schema_history_key, table_key, table_name_key,
 };
 pub use node::{

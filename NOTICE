@@ -15,3 +15,11 @@ third-party component, only for in-site search, and does not modify it:
   Version 1.1 text; Exhibit A in that file does not name a copyright
   holder. Copyright notices in the component's source headers include
   "Copyright 2014, Mihai Valentin" and "Copyright 2010, Oleg Mazko".
+
+This product optionally links the following third-party component when built
+with the `ferrolap-load/kafka` feature:
+
+  rust-rdkafka 0.39.0 (MIT License)
+  https://github.com/fede1024/rust-rdkafka
+  with bundled librdkafka 2.16.0 (BSD 2-Clause License, via rdkafka-sys)
+  https://github.com/confluentinc/librdkafka

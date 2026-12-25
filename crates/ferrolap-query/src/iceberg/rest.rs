@@ -1,4 +1,4 @@
-//! Iceberg REST Catalog HTTP/HTTPS client with Bearer token and OAuth2 `client_credentials` support (M9-1A / M9-8A).
+//! Iceberg REST Catalog HTTP/HTTPS client with Bearer token, OAuth2 `client_credentials`, and /v1/config prefix discovery (M9-1A / M9-8A / M9-9A).
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
@@ -17,7 +17,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 /// Total deadline for one REST Catalog request, including reading the body.
 pub const REST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -321,6 +321,12 @@ impl std::fmt::Debug for RestAuth {
 pub struct IcebergRestClient {
     http: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     base: String,
+    /// REST API root (`base` if it already ends with `/v1`, else `{base}/v1`).
+    api_root: String,
+    /// Optional warehouse query parameter for `/v1/config`.
+    warehouse: Option<String>,
+    /// Lazily discovered prefix from `/v1/config` (`None` = no prefix).
+    prefix: OnceCell<Option<String>>,
     auth: RestAuth,
     auth_fingerprint: u64,
     timeout: Duration,
@@ -396,6 +402,11 @@ impl IcebergRestClient {
         }
 
         let base = base_uri.trim().trim_end_matches('/').to_owned();
+        let api_root = rest_api_root(&base);
+        let warehouse = properties
+            .get("warehouse")
+            .cloned()
+            .filter(|v| !v.is_empty());
         let mut http_connector = HttpConnector::new();
         http_connector.set_nodelay(true);
         http_connector.set_connect_timeout(Some(Duration::from_secs(5)));
@@ -434,6 +445,9 @@ impl IcebergRestClient {
         Ok(Self {
             http,
             base,
+            api_root,
+            warehouse,
+            prefix: OnceCell::new(),
             auth,
             auth_fingerprint,
             timeout: REST_REQUEST_TIMEOUT,
@@ -444,6 +458,10 @@ impl IcebergRestClient {
     /// Configured base URI without a trailing slash.
     pub fn base_uri(&self) -> &str {
         &self.base
+    }
+
+    pub(crate) fn warehouse(&self) -> Option<&str> {
+        self.warehouse.as_deref()
     }
 
     /// Fingerprint of auth + TLS properties for cache reuse checks.
@@ -549,7 +567,147 @@ impl IcebergRestClient {
         Ok(RestTableMetadata::Location { location })
     }
 
+    /// Resolve a catalog-relative path (`/namespaces...`) under `{api_root}` with the
+    /// lazily discovered prefix (M9-9A).
+    async fn resolve_catalog_url(&self, path: &str) -> Result<String> {
+        let prefix = self.ensure_prefix().await?;
+        match prefix {
+            Some(p) => Ok(format!("{}/{p}{path}", self.api_root)),
+            None => Ok(format!("{}{path}", self.api_root)),
+        }
+    }
+
+    async fn ensure_prefix(&self) -> Result<Option<&str>> {
+        let cached = self
+            .prefix
+            .get_or_try_init(|| async { self.discover_prefix().await })
+            .await?;
+        Ok(cached.as_deref())
+    }
+
+    async fn discover_prefix(&self) -> Result<Option<String>> {
+        let mut url = format!("{}/config", self.api_root);
+        if let Some(warehouse) = &self.warehouse {
+            url.push_str(&format!("?warehouse={}", percent_encode(warehouse)));
+        }
+        match &self.auth {
+            RestAuth::None => self.fetch_config_once(&url, None).await,
+            RestAuth::StaticToken(token) => {
+                self.fetch_config_once(&url, Some(token.as_str())).await
+            }
+            RestAuth::OAuth2(mgr) => {
+                let token = mgr.get_token().await?;
+                match self.fetch_config_once_status(&url, Some(&token)).await? {
+                    ConfigOutcome::Ok(prefix) => Ok(prefix),
+                    ConfigOutcome::NotFound => Ok(None),
+                    ConfigOutcome::Unauthorized => {
+                        let refreshed = mgr.force_refresh(&token).await?;
+                        match self
+                            .fetch_config_once_status(&url, Some(&refreshed))
+                            .await?
+                        {
+                            ConfigOutcome::Ok(prefix) => Ok(prefix),
+                            ConfigOutcome::NotFound => Ok(None),
+                            ConfigOutcome::Unauthorized => Err(Error::new(
+                                ErrorKind::AccessDenied,
+                                "REST Catalog /v1/config HTTP 401 Unauthorized after OAuth2 token refresh",
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn fetch_config_once(&self, url: &str, bearer: Option<&str>) -> Result<Option<String>> {
+        match self.fetch_config_once_status(url, bearer).await? {
+            ConfigOutcome::Ok(prefix) => Ok(prefix),
+            ConfigOutcome::NotFound => Ok(None),
+            ConfigOutcome::Unauthorized => Err(Error::new(
+                ErrorKind::AccessDenied,
+                "REST Catalog /v1/config HTTP 401 Unauthorized",
+            )),
+        }
+    }
+
+    async fn fetch_config_once_status(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+    ) -> Result<ConfigOutcome> {
+        match tokio::time::timeout(self.timeout, self.fetch_config_inner(url, bearer)).await {
+            Ok(result) => result,
+            Err(_) => Err(Error::new(
+                ErrorKind::Timeout,
+                format!(
+                    "REST Catalog /v1/config timed out after {} ms",
+                    self.timeout.as_millis()
+                ),
+            )),
+        }
+    }
+
+    async fn fetch_config_inner(&self, url: &str, bearer: Option<&str>) -> Result<ConfigOutcome> {
+        let uri: Uri = url
+            .parse()
+            .map_err(|error| Error::invalid_argument(format!("invalid REST URI: {error}")))?;
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(hyper::header::ACCEPT, "application/json");
+        if let Some(token) = bearer {
+            builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = builder
+            .body(Full::new(Bytes::new()))
+            .map_err(|error| Error::internal(format!("build REST request: {error}")))?;
+        let response = self.http.request(request).await.map_err(|error| {
+            Error::internal(format!(
+                "REST Catalog /v1/config request failed (TLS/transport): {}",
+                format_error_chain(&error)
+            ))
+        })?;
+        let status = response.status();
+        let body = Limited::new(response.into_body(), self.max_body_bytes)
+            .collect()
+            .await
+            .map_err(|error| {
+                if error.downcast_ref::<LengthLimitError>().is_some() {
+                    Error::invalid_argument(format!(
+                        "REST Catalog /v1/config response body exceeds {} bytes",
+                        self.max_body_bytes
+                    ))
+                } else {
+                    Error::internal(format!("REST Catalog /v1/config body: {error}"))
+                }
+            })?
+            .to_bytes();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(ConfigOutcome::NotFound);
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return Ok(ConfigOutcome::Unauthorized);
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(Error::new(
+                ErrorKind::AccessDenied,
+                "REST Catalog /v1/config HTTP 403 Forbidden",
+            ));
+        }
+        if !status.is_success() {
+            return Err(Error::internal(format!(
+                "REST Catalog HTTP {status} (/v1/config): {}",
+                truncate_error_body(&body)
+            )));
+        }
+        let value: Value = serde_json::from_slice(&body).map_err(|error| {
+            Error::invalid_argument(format!("invalid REST Catalog /v1/config JSON: {error}"))
+        })?;
+        Ok(ConfigOutcome::Ok(extract_config_prefix(&value)?))
+    }
+
     async fn get_json(&self, path: &str) -> Result<Value> {
+        let _ = self.ensure_prefix().await?;
         match &self.auth {
             RestAuth::None => self.get_json_once(path, None).await,
             RestAuth::StaticToken(token) => self.get_json_once(path, Some(token.as_str())).await,
@@ -597,7 +755,8 @@ impl IcebergRestClient {
     }
 
     async fn get_json_inner(&self, path: &str, bearer: Option<&str>) -> Result<GetOutcome> {
-        let uri: Uri = format!("{}{path}", self.base)
+        let url = self.resolve_catalog_url(path).await?;
+        let uri: Uri = url
             .parse()
             .map_err(|error| Error::invalid_argument(format!("invalid REST URI: {error}")))?;
         let mut builder = Request::builder()
@@ -653,6 +812,12 @@ impl IcebergRestClient {
         })?;
         Ok(GetOutcome::Ok(value))
     }
+}
+
+enum ConfigOutcome {
+    Ok(Option<String>),
+    NotFound,
+    Unauthorized,
 }
 
 enum GetOutcome {
@@ -749,6 +914,73 @@ fn truncate_error_body(body: &[u8]) -> String {
     )
 }
 
+/// Compute Iceberg REST API root from a trailing-slash-stripped base URI (M9-9A).
+///
+/// Design rule: if the last path segment is exactly `v1`, `root = base`; otherwise
+/// `root = {base}/v1`. This avoids `/v1/v1/...` when `base_uri` already ends with `/v1`.
+fn rest_api_root(base: &str) -> String {
+    let path = base
+        .parse::<Uri>()
+        .ok()
+        .map(|uri| uri.path().to_owned())
+        .unwrap_or_default();
+    let trimmed_path = path.trim_end_matches('/');
+    if !trimmed_path.is_empty() && trimmed_path.rsplit('/').next() == Some("v1") {
+        base.to_owned()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+/// Normalize and percent-encode a REST Catalog prefix from `/v1/config`.
+fn normalize_rest_prefix(raw: &str) -> Result<Option<String>> {
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::invalid_argument(format!(
+            "Iceberg REST Catalog prefix {raw:?} is invalid"
+        )));
+    }
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains("..") {
+        return Err(Error::invalid_argument(format!(
+            "Iceberg REST Catalog prefix {raw:?} is invalid"
+        )));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return Err(Error::invalid_argument(format!(
+            "Iceberg REST Catalog prefix {raw:?} contains an illegal path segment"
+        )));
+    }
+    Ok(Some(
+        segments
+            .iter()
+            .map(|s| percent_encode(s))
+            .collect::<Vec<_>>()
+            .join("/"),
+    ))
+}
+
+fn extract_config_prefix(config: &Value) -> Result<Option<String>> {
+    let overrides = config
+        .get("overrides")
+        .and_then(|v| v.get("prefix"))
+        .and_then(Value::as_str);
+    let defaults = config
+        .get("defaults")
+        .and_then(|v| v.get("prefix"))
+        .and_then(Value::as_str);
+    match overrides.or(defaults) {
+        Some(raw) => normalize_rest_prefix(raw),
+        None => Ok(None),
+    }
+}
+
 fn percent_encode(value: &str) -> String {
     let mut out = String::new();
     for b in value.bytes() {
@@ -765,6 +997,7 @@ fn percent_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrolap_common::ErrorKind;
     use std::convert::Infallible;
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -830,6 +1063,49 @@ mod tests {
         );
         let loaded = client.load_table(&["ns".to_owned()], "t").await.unwrap();
         assert_eq!(loaded["metadata-location"], "file:///tmp/t/metadata.json");
+    }
+
+    #[test]
+    fn m9_9a_rest_api_root_joining_rules() {
+        assert_eq!(
+            rest_api_root("http://127.0.0.1:8181/v1"),
+            "http://127.0.0.1:8181/v1"
+        );
+        assert_eq!(
+            rest_api_root("http://127.0.0.1:8181/api/v1"),
+            "http://127.0.0.1:8181/api/v1"
+        );
+        assert_eq!(
+            rest_api_root("http://127.0.0.1:8181"),
+            "http://127.0.0.1:8181/v1"
+        );
+        assert_eq!(rest_api_root("http://v1"), "http://v1/v1");
+        assert_eq!(
+            rest_api_root("http://127.0.0.1:8181/v10"),
+            "http://127.0.0.1:8181/v10/v1"
+        );
+        assert_eq!(
+            normalize_rest_prefix("/tenant_a/catalog_1/").unwrap(),
+            Some("tenant_a/catalog_1".to_owned())
+        );
+        for bad in ["../escape", "a/../b", " tenant_a", "a\nb", "a//b", "a/./b"] {
+            assert_eq!(
+                normalize_rest_prefix(bad).unwrap_err().kind(),
+                &ErrorKind::InvalidArgument,
+                "{bad:?}"
+            );
+        }
+        let both: Value =
+            serde_json::json!({"overrides":{"prefix":"over"},"defaults":{"prefix":"def"}});
+        assert_eq!(
+            extract_config_prefix(&both).unwrap(),
+            Some("over".to_owned())
+        );
+        let def_only: Value = serde_json::json!({"defaults":{"prefix":"def"}});
+        assert_eq!(
+            extract_config_prefix(&def_only).unwrap(),
+            Some("def".to_owned())
+        );
     }
 
     #[test]

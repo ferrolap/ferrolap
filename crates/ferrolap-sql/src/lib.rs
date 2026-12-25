@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 mod ddl;
+mod routine_load;
 
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
@@ -16,6 +17,9 @@ pub use ferrolap_catalog::{AddColumnDefinition, ColumnPosition, Ddl, TableDefini
 use ferrolap_catalog::{KeysType, Orientation};
 use ferrolap_common::{Error, Result, StmtKind};
 use ferrolap_types::{VarcharCheck, check_varchar_chars};
+pub use routine_load::{
+    CreateRoutineLoadStmt, RoutineLoadName, RoutineLoadStmt, ShowRoutineLoadStmt,
+};
 use sqlparser::ast::{
     BinaryOperator, DateTimeField, Expr, Ident as SqlIdent, Insert, KillType, ObjectName,
     ShowStatementFilter, Statement, Value,
@@ -732,6 +736,8 @@ pub enum ParsedStatement {
         /// Validated transaction label.
         label: String,
     },
+    /// Routine Load DDL or SHOW statement.
+    RoutineLoad(RoutineLoadStmt),
     /// `SHOW COMPUTE NODES`.
     ShowComputeNodes,
     /// A statement using sqlparser's standard AST.
@@ -759,6 +765,16 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
             None
         };
         let start = parser.get_current_index();
+        if let Some(rl) = routine_load::try_parse_routine_load(&mut parser)? {
+            statements.push(ParsedStatement::RoutineLoad(rl));
+            if !matches!(parser.peek_token_ref().token, Token::SemiColon | Token::EOF) {
+                let error = parser
+                    .expected::<()>("end of statement", parser.peek_token())
+                    .unwrap_err();
+                return Err(Error::parse(error.to_string()));
+            }
+            continue;
+        }
         let ast = parser.parse_statement();
         let show_external = dialect.show_external_catalogs.take();
         let show_load = dialect.show_load.take();
@@ -823,6 +839,8 @@ pub fn statement_kind(sql: &str) -> StmtKind {
     };
     match statement {
         ParsedStatement::Ddl(_) => StmtKind::Ddl,
+        ParsedStatement::RoutineLoad(RoutineLoadStmt::Show(_)) => StmtKind::Other,
+        ParsedStatement::RoutineLoad(_) => StmtKind::Ddl,
         ParsedStatement::ShowTableStatus(_)
         | ParsedStatement::ShowExternalCatalogs
         | ParsedStatement::ShowLoad(_)
