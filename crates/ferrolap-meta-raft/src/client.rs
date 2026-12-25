@@ -1,5 +1,6 @@
 //! MetaClient: MetaStore over KvApi with leader cache and redirect retry.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +26,7 @@ use ferrolap_catalog::WatchEvent;
 use ferrolap_catalog::WatchStart;
 use ferrolap_catalog::WatchStream;
 use ferrolap_catalog::watch_stream_from_fn;
+use ferrolap_common::OpsMetrics;
 use futures::StreamExt;
 use tokio::sync::Mutex;
 
@@ -45,10 +47,23 @@ use crate::grpc::messages::BytesMsg;
 
 const MAX_REDIRECTS: usize = 8;
 
-/// MetaStore client with leader endpoint cache.
-pub struct MetaClient {
+/// First backoff before re-subscribing a dropped watch stream.
+const WATCH_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+/// Upper bound of the watch re-subscribe backoff.
+const WATCH_BACKOFF_MAX: Duration = Duration::from_millis(500);
+/// Maximum re-subscribe attempts for a single watch disconnect.
+const WATCH_MAX_RETRIES: usize = 16;
+
+/// Shared client state; watch streams outlive the `&self` borrow of `watch`.
+struct ClientInner {
     endpoints: Mutex<Vec<String>>,
     leader: Mutex<Option<String>>,
+    metrics: Option<Arc<OpsMetrics>>,
+}
+
+/// MetaStore client with leader endpoint cache.
+pub struct MetaClient {
+    inner: Arc<ClientInner>,
     limits: MetaLimits,
 }
 
@@ -56,10 +71,22 @@ impl MetaClient {
     /// Create a client that may contact any of `endpoints` (`host:port`).
     pub fn new(endpoints: Vec<String>) -> Self {
         Self {
-            endpoints: Mutex::new(endpoints),
-            leader: Mutex::new(None),
+            inner: Arc::new(ClientInner {
+                endpoints: Mutex::new(endpoints),
+                leader: Mutex::new(None),
+                metrics: None,
+            }),
             limits: MetaLimits::phase0(),
         }
+    }
+
+    /// Attach optional metrics; successful watch re-subscriptions increment
+    /// `ferrolap_meta_raft_watch_reconnects_total`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<OpsMetrics>) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("fresh meta client is uniquely owned");
+        inner.metrics = Some(metrics);
+        self
     }
 
     /// Shared handle.
@@ -69,7 +96,7 @@ impl MetaClient {
 
     /// Snapshot of currently known endpoints.
     pub async fn endpoints(&self) -> Vec<String> {
-        self.endpoints.lock().await.clone()
+        self.inner.endpoints.lock().await.clone()
     }
 
     /// Replace the known endpoint list.
@@ -89,23 +116,23 @@ impl MetaClient {
             }
         }
         {
-            let mut leader = self.leader.lock().await;
+            let mut leader = self.inner.leader.lock().await;
             if let Some(cur) = leader.as_ref()
                 && !deduped.iter().any(|ep| ep == cur)
             {
                 *leader = None;
             }
         }
-        *self.endpoints.lock().await = deduped;
+        *self.inner.endpoints.lock().await = deduped;
         Ok(())
     }
 
     async fn preferred_addrs(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if let Some(leader) = self.leader.lock().await.clone() {
+        if let Some(leader) = self.inner.leader.lock().await.clone() {
             out.push(leader);
         }
-        let eps = self.endpoints.lock().await.clone();
+        let eps = self.inner.endpoints.lock().await.clone();
         for ep in eps {
             if !out.iter().any(|a| a == &ep) {
                 out.push(ep);
@@ -120,9 +147,9 @@ impl MetaClient {
                 return;
             }
             {
-                *self.leader.lock().await = Some(addr.clone());
+                *self.inner.leader.lock().await = Some(addr.clone());
             }
-            let mut eps = self.endpoints.lock().await;
+            let mut eps = self.inner.endpoints.lock().await;
             if !eps.iter().any(|ep| ep == addr) {
                 eps.push(addr.clone());
             }
@@ -134,7 +161,7 @@ impl MetaClient {
         let mut addrs = self.preferred_addrs().await;
         for _ in 0..MAX_REDIRECTS {
             if addrs.is_empty() {
-                addrs = self.endpoints.lock().await.clone();
+                addrs = self.inner.endpoints.lock().await.clone();
             }
             let Some(addr) = addrs.first().cloned() else {
                 return Err(MetaError::Unavailable);
@@ -162,7 +189,7 @@ impl MetaClient {
                 }
                 Ok(other) => {
                     // Successful contact — remember this addr as leader-ish for writes/linearizable.
-                    *self.leader.lock().await = Some(addr);
+                    *self.inner.leader.lock().await = Some(addr);
                     return Ok(other);
                 }
                 Err(status) => {
@@ -306,49 +333,249 @@ impl MetaStore for MetaClient {
     }
 
     async fn watch(&self, range: KeyRange, start: WatchStart) -> MetaResult<WatchStream> {
-        // Watch is local-replica safe; pick any reachable endpoint (prefer non-leader first later).
-        let mode = match start {
-            WatchStart::Now => WireWatchStart::Now,
-            WatchStart::FromRevision(r) => WireWatchStart::FromRevision(r.0),
-            WatchStart::InitialSnapshot => WireWatchStart::InitialSnapshot,
+        // Watch is local-replica safe; pick any reachable endpoint.
+        let inner = Arc::clone(&self.inner);
+        let (stream, addr) = open_watch(&inner, &range, start, None).await?;
+        let session = WatchSession {
+            inner,
+            range,
+            initial_start: start,
+            stream: Some(stream),
+            current_addr: Some(addr),
+            last_delivered_revision: None,
+            delivered_any: false,
+            synced: false,
+            delivered_snapshot: HashSet::new(),
+            dedup_snapshot: false,
+            pending: None,
+            done: false,
         };
-        let req = KvRequest::Watch {
-            start: range.start.as_slice().to_vec(),
-            end: range.end.as_slice().to_vec(),
-            mode,
+        Ok(watch_stream_from_fn(session, |session| async move {
+            step_watch(session).await
+        }))
+    }
+}
+
+type RawWatchStream = tonic::Streaming<BytesMsg>;
+
+fn wire_watch_start(start: WatchStart) -> WireWatchStart {
+    match start {
+        WatchStart::Now => WireWatchStart::Now,
+        WatchStart::FromRevision(r) => WireWatchStart::FromRevision(r.0),
+        WatchStart::InitialSnapshot => WireWatchStart::InitialSnapshot,
+    }
+}
+
+/// Try to open a watch stream, preferring endpoints other than `avoid`.
+async fn open_watch(
+    inner: &ClientInner,
+    range: &KeyRange,
+    start: WatchStart,
+    avoid: Option<&str>,
+) -> MetaResult<(RawWatchStream, String)> {
+    let req = KvRequest::Watch {
+        start: range.start.as_slice().to_vec(),
+        end: range.end.as_slice().to_vec(),
+        mode: wire_watch_start(start),
+    };
+    let mut addrs = preferred_addrs(inner).await;
+    if let Some(avoid) = avoid
+        && addrs.len() > 1
+        && let Some(pos) = addrs.iter().position(|a| a == avoid)
+    {
+        let dropped = addrs.remove(pos);
+        addrs.push(dropped);
+    }
+    let mut last_err = MetaError::Unavailable;
+    for addr in addrs {
+        let mut client = match KvApiClient::connect(&addr).await {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = MetaError::Internal(format!("watch connect {addr}: {e}"));
+                continue;
+            }
         };
-        let mut last_err = MetaError::Unavailable;
-        for addr in self.preferred_addrs().await {
-            let mut client = match KvApiClient::connect(&addr).await {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = MetaError::Internal(format!("watch connect {addr}: {e}"));
-                    continue;
-                }
-            };
-            match client.watch(req.clone()).await {
-                Ok(stream) => {
-                    let mapped = watch_stream_from_fn(stream, |mut stream| async move {
-                        match stream.next().await {
-                            None => None,
-                            Some(Ok(msg)) => match decode_watch_msg(&msg) {
-                                Ok(ev) => Some((Ok(ev), stream)),
-                                Err(e) => Some((Err(e), stream)),
-                            },
-                            Some(Err(status)) => Some((
-                                Err(MetaError::Internal(format!("watch stream: {status}"))),
-                                stream,
-                            )),
-                        }
-                    });
-                    return Ok(mapped);
-                }
-                Err(e) => {
-                    last_err = MetaError::Internal(format!("watch rpc {addr}: {e}"));
-                }
+        match client.watch(req.clone()).await {
+            Ok(stream) => return Ok((stream, addr)),
+            Err(e) => {
+                last_err = MetaError::Internal(format!("watch rpc {addr}: {e}"));
             }
         }
-        Err(last_err)
+    }
+    Err(last_err)
+}
+
+async fn preferred_addrs(inner: &ClientInner) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(leader) = inner.leader.lock().await.clone() {
+        out.push(leader);
+    }
+    let eps = inner.endpoints.lock().await.clone();
+    for ep in eps {
+        if !out.iter().any(|a| a == &ep) {
+            out.push(ep);
+        }
+    }
+    out
+}
+
+/// State of one caller-facing watch stream across re-subscriptions.
+struct WatchSession {
+    inner: Arc<ClientInner>,
+    range: KeyRange,
+    initial_start: WatchStart,
+    stream: Option<RawWatchStream>,
+    current_addr: Option<String>,
+    last_delivered_revision: Option<u64>,
+    delivered_any: bool,
+    /// `Synced` of an `InitialSnapshot` start has been delivered.
+    synced: bool,
+    /// Snapshot `(key, revision)` pairs already delivered before `Synced`.
+    delivered_snapshot: HashSet<(Vec<u8>, u64)>,
+    /// Drop replayed snapshot items until `Synced` on the current stream.
+    dedup_snapshot: bool,
+    /// Item to yield before reading the stream again.
+    pending: Option<MetaResult<WatchEvent>>,
+    done: bool,
+}
+
+async fn step_watch(mut session: WatchSession) -> Option<(MetaResult<WatchEvent>, WatchSession)> {
+    let this = &mut session;
+    loop_step(this).await;
+    if let Some(item) = session.pending.take() {
+        return Some((item, session));
+    }
+    None
+}
+
+async fn loop_step(session: &mut WatchSession) {
+    loop {
+        if session.pending.is_some() || session.done {
+            return;
+        }
+        let Some(stream) = session.stream.as_mut() else {
+            session.done = true;
+            continue;
+        };
+        let next = stream.next().await;
+        let item = match next {
+            None => {
+                // Abnormal EOF: the watch is long-lived.
+                session.resubscribe(MetaError::Unavailable).await;
+                continue;
+            }
+            Some(Err(status)) => {
+                session
+                    .resubscribe(MetaError::Internal(format!("watch stream: {status}")))
+                    .await;
+                continue;
+            }
+            Some(Ok(msg)) => decode_watch_msg(&msg),
+        };
+        match item {
+            Err(err) => {
+                // In-stream errors (Unavailable / Internal) are treated as a
+                // transport-level drop and retried with backoff.
+                session.resubscribe(err).await;
+            }
+            Ok(WatchEvent::Compacted { oldest_available }) => {
+                // Compaction is delivered in-stream; hand it to the caller and end.
+                session.stream = None;
+                session.done = true;
+                session.pending = Some(Ok(WatchEvent::Compacted { oldest_available }));
+            }
+            Ok(event) => {
+                if session.dedup_snapshot {
+                    match &event {
+                        WatchEvent::Synced { .. } => {
+                            session.dedup_snapshot = false;
+                        }
+                        WatchEvent::Put { key, revision, .. }
+                        | WatchEvent::Delete { key, revision } => {
+                            if session
+                                .delivered_snapshot
+                                .contains(&(key.as_slice().to_vec(), revision.0))
+                            {
+                                continue;
+                            }
+                        }
+                        WatchEvent::Compacted { .. } => unreachable!(),
+                    }
+                }
+                session.record_delivery(&event);
+                session.pending = Some(Ok(event));
+            }
+        }
+    }
+}
+
+impl WatchSession {
+    fn record_delivery(&mut self, event: &WatchEvent) {
+        self.delivered_any = true;
+        let revision = match event {
+            WatchEvent::Put { key, revision, .. } => {
+                if self.initial_start == WatchStart::InitialSnapshot && !self.synced {
+                    self.delivered_snapshot
+                        .insert((key.as_slice().to_vec(), revision.0));
+                }
+                revision.0
+            }
+            WatchEvent::Delete { revision, .. } => revision.0,
+            WatchEvent::Synced { revision } => {
+                self.synced = true;
+                revision.0
+            }
+            WatchEvent::Compacted { .. } => return,
+        };
+        self.last_delivered_revision = Some(
+            self.last_delivered_revision
+                .map_or(revision, |prev| prev.max(revision)),
+        );
+    }
+
+    /// Choose the `WatchStart` for the next re-subscription.
+    fn resume_start(&mut self) -> WatchStart {
+        let snapshot_incomplete = self.initial_start == WatchStart::InitialSnapshot
+            && !self.synced
+            && !self.delivered_snapshot.is_empty();
+        if snapshot_incomplete {
+            self.dedup_snapshot = true;
+            return WatchStart::InitialSnapshot;
+        }
+        self.dedup_snapshot = false;
+        match self.last_delivered_revision {
+            Some(last) if self.delivered_any => {
+                WatchStart::FromRevision(ferrolap_catalog::Revision(last.saturating_add(1)))
+            }
+            _ => self.initial_start,
+        }
+    }
+
+    /// Re-subscribe after a drop with bounded exponential backoff.
+    async fn resubscribe(&mut self, err: MetaError) {
+        self.stream = None;
+        let start = self.resume_start();
+        let mut last_err = err;
+        let mut backoff = WATCH_BACKOFF_INITIAL;
+        let avoid = self.current_addr.clone();
+        for _ in 0..WATCH_MAX_RETRIES {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(WATCH_BACKOFF_MAX);
+            match open_watch(&self.inner, &self.range, start, avoid.as_deref()).await {
+                Ok((stream, addr)) => {
+                    self.stream = Some(stream);
+                    self.current_addr = Some(addr);
+                    if let Some(metrics) = &self.inner.metrics {
+                        metrics.record_meta_raft_watch_reconnect();
+                    }
+                    return;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        self.dedup_snapshot = false;
+        self.done = true;
+        self.pending = Some(Err(last_err));
     }
 }
 

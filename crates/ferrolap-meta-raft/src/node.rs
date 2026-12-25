@@ -242,6 +242,28 @@ impl MetaNode {
         }
     }
 
+    /// Publish this node's Raft status into `metrics` (S1-C4).
+    ///
+    /// Reads [`Self::cluster_status`] and writes the `ferrolap_meta_raft_*` gauges.
+    /// Call on demand; no background thread or configuration key is involved.
+    pub fn publish_metrics(&self, metrics: &ferrolap_common::OpsMetrics) {
+        let status = self.cluster_status();
+        let role = match status.role {
+            RaftRole::Leader => "leader",
+            RaftRole::Follower => "follower",
+            RaftRole::Learner => "learner",
+            RaftRole::Candidate => "candidate",
+            RaftRole::Shutdown => "shutdown",
+        };
+        metrics.set_meta_raft_status(
+            role,
+            status.current_term,
+            status.last_applied_index,
+            status.voters.len() as u64,
+            status.learners.len() as u64,
+        );
+    }
+
     /// Add a non-voting learner node to the cluster.
     ///
     /// Records `(id, addr)` in `self.addrs` before invoking OpenRaft so replication

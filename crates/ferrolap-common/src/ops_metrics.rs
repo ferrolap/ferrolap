@@ -264,7 +264,18 @@ pub struct OpsMetrics {
     row_page_cache: [AtomicU64; 2],
     /// S1-F4：行存缓存 gauge（pk_entries, pk_capacity, page_entries, page_capacity）。
     row_cache_gauges: [AtomicU64; 4],
+    /// S1-C4：Raft 元数据节点角色（[`META_RAFT_ROLES`] 下标；`META_RAFT_ROLE_UNSET` 表示尚未发布）。
+    meta_raft_role: AtomicU64,
+    /// S1-C4：Raft 元数据 gauge（current_term, last_applied_index, voters, learners）。
+    meta_raft_gauges: [AtomicU64; 4],
+    /// S1-C4：`MetaClient::watch` 成功重连次数。
+    meta_raft_watch_reconnects: AtomicU64,
 }
+
+/// S1-C4：`ferrolap_meta_raft_role` 的 `role` 标签取值，顺序固定。
+pub const META_RAFT_ROLES: [&str; 5] = ["leader", "follower", "learner", "candidate", "shutdown"];
+
+const META_RAFT_ROLE_UNSET: u64 = u64::MAX;
 
 impl OpsMetrics {
     /// 全部为零。
@@ -291,6 +302,9 @@ impl OpsMetrics {
             row_pk_index_cache: zeros(),
             row_page_cache: zeros(),
             row_cache_gauges: zeros(),
+            meta_raft_role: AtomicU64::new(META_RAFT_ROLE_UNSET),
+            meta_raft_gauges: zeros(),
+            meta_raft_watch_reconnects: AtomicU64::new(0),
         }
     }
 
@@ -483,6 +497,44 @@ impl OpsMetrics {
         ]
     }
 
+    /// S1-C4：发布 Raft 元数据节点状态。
+    ///
+    /// `role` 取 [`META_RAFT_ROLES`] 之一；未知取值时所有 `role` 标签输出 0。
+    /// `last_applied_index` 为 `None` 时输出 0。不改动重连计数。
+    pub fn set_meta_raft_status(
+        &self,
+        role: &str,
+        current_term: u64,
+        last_applied_index: Option<u64>,
+        voters: u64,
+        learners: u64,
+    ) {
+        let role_index = META_RAFT_ROLES
+            .iter()
+            .position(|known| *known == role)
+            .map_or(META_RAFT_ROLE_UNSET, |index| index as u64);
+        self.meta_raft_role.store(role_index, Ordering::Relaxed);
+        for (slot, value) in self.meta_raft_gauges.iter().zip([
+            current_term,
+            last_applied_index.unwrap_or(0),
+            voters,
+            learners,
+        ]) {
+            slot.store(value, Ordering::Relaxed);
+        }
+    }
+
+    /// S1-C4：记录一次 `MetaClient::watch` 成功重连。
+    pub fn record_meta_raft_watch_reconnect(&self) {
+        self.meta_raft_watch_reconnects
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S1-C4：Raft 元数据 watch 成功重连计数。
+    pub fn meta_raft_watch_reconnects(&self) -> u64 {
+        self.meta_raft_watch_reconnects.load(Ordering::Relaxed)
+    }
+
     /// Prometheus 文本。不改存储系列。
     pub fn render(&self) -> String {
         let mut text = String::new();
@@ -656,6 +708,38 @@ impl OpsMetrics {
             push_type(&mut text, name, ty);
             push_sample(&mut text, name, value);
         }
+        let role_index = self.meta_raft_role.load(Ordering::Relaxed);
+        push_type(&mut text, "ferrolap_meta_raft_role", "gauge");
+        for (index, role) in META_RAFT_ROLES.iter().enumerate() {
+            push_labeled(
+                &mut text,
+                "ferrolap_meta_raft_role",
+                &format!("role=\"{role}\""),
+                u64::from(role_index == index as u64),
+            );
+        }
+        for (name, slot) in [
+            "ferrolap_meta_raft_current_term",
+            "ferrolap_meta_raft_last_applied_index",
+            "ferrolap_meta_raft_voters",
+            "ferrolap_meta_raft_learners",
+        ]
+        .into_iter()
+        .zip(self.meta_raft_gauges.iter())
+        {
+            push_type(&mut text, name, "gauge");
+            push_sample(&mut text, name, slot.load(Ordering::Relaxed));
+        }
+        push_type(
+            &mut text,
+            "ferrolap_meta_raft_watch_reconnects_total",
+            "counter",
+        );
+        push_sample(
+            &mut text,
+            "ferrolap_meta_raft_watch_reconnects_total",
+            self.meta_raft_watch_reconnects.load(Ordering::Relaxed),
+        );
         text
     }
 }
