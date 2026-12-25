@@ -1765,6 +1765,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "bytes",
+ "datafusion",
  "ferrolap-catalog",
  "ferrolap-common",
  "ferrolap-sql",

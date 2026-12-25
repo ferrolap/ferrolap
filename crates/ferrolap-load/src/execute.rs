@@ -187,7 +187,7 @@ pub struct LoadResponse {
     pub number_loaded_rows: u64,
     /// Rows rejected.
     pub number_filtered_rows: u64,
-    /// Rows rejected by `where`. Always 0 in this version.
+    /// Rows rejected by `where`.
     pub number_unselected_rows: u64,
     /// Body bytes read.
     pub load_bytes: u64,
@@ -339,13 +339,16 @@ pub fn existing_job_status(state: TxnState) -> &'static str {
 struct Stats {
     loaded: u64,
     filtered: u64,
+    unselected: u64,
     bytes: u64,
     errors: Vec<RowError>,
 }
 
 impl Stats {
     fn total(&self) -> u64 {
-        self.loaded.saturating_add(self.filtered)
+        self.loaded
+            .saturating_add(self.filtered)
+            .saturating_add(self.unselected)
     }
 }
 
@@ -405,6 +408,7 @@ where
             &Stats {
                 loaded: 0,
                 filtered: 0,
+                unselected: 0,
                 bytes: 0,
                 errors: Vec::new(),
             },
@@ -444,6 +448,7 @@ where
                     &Stats {
                         loaded: 0,
                         filtered: 0,
+                        unselected: 0,
                         bytes: 0,
                         errors: Vec::new(),
                     },
@@ -462,6 +467,7 @@ where
                 &Stats {
                     loaded: 0,
                     filtered: 0,
+                    unselected: 0,
                     bytes: 0,
                     errors: Vec::new(),
                 },
@@ -528,6 +534,7 @@ where
                 &Stats {
                     loaded: 0,
                     filtered: 0,
+                    unselected: 0,
                     bytes: 0,
                     errors: Vec::new(),
                 },
@@ -543,6 +550,7 @@ where
     let mut stats = Stats {
         loaded: 0,
         filtered: 0,
+        unselected: 0,
         bytes: 0,
         errors: Vec::new(),
     };
@@ -804,7 +812,12 @@ where
         }
         LoadFormat::Json(mode) => {
             let parse_started = Instant::now();
-            let mut parser = JsonParser::new(*mode, &job.table, &job.options.binding);
+            let mut parser = match &job.options.transform {
+                Some(transform) => {
+                    JsonParser::with_input_columns(*mode, transform.json_input_keys())
+                }
+                None => JsonParser::new(*mode, &job.table, &job.options.binding),
+            };
             clock.read += parse_started.elapsed();
             let mut body = std::pin::pin!(body);
             let mut batch = Vec::new();
@@ -948,21 +961,33 @@ async fn write_rows(
 ) -> Result<(), String> {
     let mut chunk = std::mem::take(rows);
     let convert_started = Instant::now();
-    let converted = convert_chunk(
-        &mut chunk,
-        &job.table,
-        &job.options.binding,
-        job.options.strict_mode,
-        job.options.max_filter_ratio_ppm,
-        stats.filtered,
-        stats.loaded,
-        10usize.saturating_sub(stats.errors.len()),
-    )
+    let converted = match &job.options.transform {
+        Some(transform) => transform.convert_chunk(
+            &mut chunk,
+            &job.table,
+            job.options.strict_mode,
+            job.options.max_filter_ratio_ppm,
+            stats.filtered,
+            stats.loaded,
+            10usize.saturating_sub(stats.errors.len()),
+        ),
+        None => convert_chunk(
+            &mut chunk,
+            &job.table,
+            &job.options.binding,
+            job.options.strict_mode,
+            job.options.max_filter_ratio_ppm,
+            stats.filtered,
+            stats.loaded,
+            10usize.saturating_sub(stats.errors.len()),
+        ),
+    }
     .map_err(|error| error.to_string());
     clock.read += convert_started.elapsed();
     let outcome = converted?;
     stats.filtered = stats.filtered.saturating_add(outcome.filtered);
     stats.loaded = stats.loaded.saturating_add(outcome.loaded);
+    stats.unselected = stats.unselected.saturating_add(outcome.unselected);
     let room = 10usize.saturating_sub(stats.errors.len());
     stats.errors.extend(outcome.errors.into_iter().take(room));
     for detail in outcome.details {
@@ -1006,7 +1031,7 @@ fn fill_ext(ext: &mut LoadTxnExt, stats: &Stats, warnings: &[String], error_log_
     ext.number_total_rows = stats.total();
     ext.number_loaded_rows = stats.loaded;
     ext.number_filtered_rows = stats.filtered;
-    ext.number_unselected_rows = 0;
+    ext.number_unselected_rows = stats.unselected;
     ext.load_bytes = stats.bytes;
     ext.error_summary = truncate_error_summary(
         &stats
@@ -1100,7 +1125,7 @@ fn finish(
         number_total_rows: stats.total(),
         number_loaded_rows: stats.loaded,
         number_filtered_rows: stats.filtered,
-        number_unselected_rows: 0,
+        number_unselected_rows: stats.unselected,
         load_bytes: stats.bytes,
         load_time_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         two_phase_commit: "false".to_owned(),
@@ -1267,6 +1292,7 @@ mod tests {
         let stats = Stats {
             loaded: 0,
             filtered: 1,
+            unselected: 0,
             bytes: 8,
             errors: vec![RowError {
                 line: 1,

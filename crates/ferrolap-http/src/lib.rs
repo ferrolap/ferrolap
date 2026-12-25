@@ -630,3 +630,5 @@ mod tests {
 
 #[cfg(test)]
 mod s1l1_mem_tests;
+#[cfg(test)]
+mod s1l5_expr_where_tests;
