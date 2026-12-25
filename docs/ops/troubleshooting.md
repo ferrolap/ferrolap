@@ -101,7 +101,7 @@ last_updated: 2026-12-26
 
 成功时 `Status` 为 `Success`，`Message` 多为 `OK`。
 
-主键 / 唯一键行存表的 Stream Load 写入在 main 上已合入，尚未发布（#222）。这类表按只插入方式写入：与已有键或同一导入内的重复键冲突时整个导入失败，不做覆盖写。本机实测：向主键行存表 Stream Load 成功；重复导入已有键时失败，HTTP 状态码为 200，`Status` 为 `Fail`，`Message` 为 `Duplicate entry for key`。`columns` 表达式映射与 `where` 行过滤在 main 上已合入，尚未发布（#254）。
+主键 / 唯一键行存表的 Stream Load 写入在 main 上已合入，尚未发布（#222）。这类表按只插入方式写入：与已有键或同一导入内的重复键冲突时整个导入失败，不做覆盖写。本机实测：向主键行存表 Stream Load 成功；重复导入已有键时失败。失败时响应的 HTTP 状态码为 200，`Status` 为 `Fail`，`Message` 为 `Duplicate entry for key`。`columns` 表达式映射与 `where` 行过滤在 main 上已合入，尚未发布（#254）。
 
 ### 3.3 `FILES()`
 
@@ -124,9 +124,10 @@ last_updated: 2026-12-26
 | **1210** | `REPLACE INTO unsupported column type ...` | `REPLACE INTO` 的表中有不支持的列类型 | 见下面的列类型限制。 |
 | **1210** | `literal type mismatch for UPDATE/DELETE key or SET value` | `UPDATE` 涉及的列或 `DELETE` 的主键列是不支持的列类型 | 见下面的列类型限制。 |
 | **1210** | `REPLACE INTO VALUES supports literals only` | `REPLACE INTO` 的值不是整数、字符串、布尔值或 NULL，例如小数字面量 `1.5` | 只写支持的字面量。 |
+| **1235** | `UPDATE SET currently supports literals only` | `UPDATE` 的 `SET` 写入小数字面量，例如 `1.5` | 只写整数、字符串、布尔值或 NULL。 |
 | **1235** | `UPDATE is unsupported in M2 (UPDATE requires a WHERE primary-key predicate)` / `DELETE is unsupported in M2 (DELETE requires a WHERE primary-key predicate)` | `UPDATE` / `DELETE` 没有 `WHERE` 主键条件 | `UPDATE` 加上单个完整主键的等值条件；`DELETE` 加上完整主键的等值条件，单列主键时也可以用 `IN`。复合主键用 `IN`，或 `UPDATE` 用多个键，都返回 1235 / 42000。 |
 
-列类型限制：`REPLACE INTO` 检查表的每一列，`UPDATE` 检查表的全部列，`DELETE` 只检查主键列。涉及的列必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`；是 `TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME` 或 `VARBINARY` 时返回 1210 / HY000。`REPLACE INTO` 的这一限制与该列是否出现在列清单中、写入的值是否为 NULL 无关。例外：`UPDATE` 写入该列的值为 NULL，或主键条件中的值为 NULL 时，不报这个错误；主键谓词不匹配任何键（如 `id = NULL`）时，`UPDATE` 在处理 `SET` 之前返回，影响 0 行。`REPLACE INTO` 的小数字面量（如 `1.5`）返回 1210 / HY000，消息为 `REPLACE INTO VALUES supports literals only`。本机实测：含 `DECIMAL` 列的主键表上，`REPLACE INTO ... VALUES (1, NULL)` 返回 1210，`UPDATE ... SET v = 2 WHERE id = 1` 返回 1210，`UPDATE ... SET v = NULL WHERE id = 1` 成功，`DELETE` 成功；主键为 `TINYINT` 的表上 `DELETE` 返回 1210；主键为 `DATE` 的表上 `DELETE` 返回 1210。
+列类型限制（实测见 [#268](https://github.com/ferrolap/ferrolap/issues/268)）：`REPLACE INTO` 检查表的每一列，`UPDATE` 检查表的全部列，`DELETE` 只检查主键列。涉及的列必须是 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON` 或 `BOOLEAN`；是 `TINYINT`、`SMALLINT`、`FLOAT`、`DOUBLE`、`DECIMAL`、`DATE`、`DATETIME` 或 `VARBINARY` 时返回 1210 / HY000。`REPLACE INTO` 的这一限制与该列是否出现在列清单中、写入的值是否为 NULL 无关。例外：`UPDATE` 写入该列的值为 NULL 时不报这个错误；主键条件为 `pk = NULL` 或 `IN (NULL)` 时，`UPDATE` / `DELETE` 不检查列类型，语句成功，影响 0 行。主键不存在时仍会检查列类型：例如 `UPDATE t_dec SET c = 9 WHERE id = 999` 返回 1210，而 `UPDATE t_dec SET c = NULL WHERE id = 999` 成功，影响 0 行。小数字面量：`REPLACE INTO` 写入小数字面量（如 `1.5`）返回 1210 / HY000，消息为 `REPLACE INTO VALUES supports literals only`；`UPDATE` 的 `SET` 写入小数字面量返回 1235 / 42000，消息为 `UPDATE SET currently supports literals only`。本机实测与 #268 的实测一致：含 `DECIMAL` 列的主键表上，`REPLACE INTO ... VALUES (1, NULL)` 返回 1210，`UPDATE ... SET v = 2 WHERE id = 1` 返回 1210，`UPDATE ... SET v = NULL WHERE id = 1` 成功，`DELETE` 成功；主键为 `TINYINT` 的表上 `DELETE` 返回 1210；主键为 `DATE` 的表上 `DELETE` 返回 1210。
 
 部分列 `UPDATE` 仍不支持：`SET` 未列全非主键列时失败，本机实测消息为 `UPDATE must assign column 'b'; phase 1 literal SET only covers assigned columns and primary key`。`REPLACE INTO ... SELECT` 不支持，本机实测消息为 `REPLACE INTO ... SELECT is unsupported in this slice`。
 
