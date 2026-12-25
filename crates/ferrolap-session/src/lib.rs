@@ -1870,6 +1870,7 @@ impl EmbeddedSession<'_> {
             ParsedStatement::RoutineLoad(stmt) => {
                 routine_load::execute_routine_load(engine, current.as_deref(), stmt).await
             }
+            ParsedStatement::ShowComputeNodes => show::show_compute_nodes(engine).await,
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
                     // USE database, or USE catalog.namespace for an external catalog.
@@ -2155,7 +2156,8 @@ impl EmbeddedSession<'_> {
             ParsedStatement::Ddl(_)
             | ParsedStatement::ShowTableStatus(_)
             | ParsedStatement::ShowExternalCatalogs
-            | ParsedStatement::RoutineLoad(_) => {
+            | ParsedStatement::RoutineLoad(_)
+            | ParsedStatement::ShowComputeNodes => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
                 ));

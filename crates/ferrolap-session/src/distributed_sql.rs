@@ -223,6 +223,12 @@ impl Engine {
         Arc::clone(&self.objects)
     }
 
+    /// 进程内分布式 SQL 是否已启用。只读观测，不改变执行路径。
+    #[doc(hidden)]
+    pub fn distributed_sql_enabled(&self) -> bool {
+        self.distributed_sql_runtime().is_some()
+    }
+
     pub(crate) fn distributed_sql_runtime(&self) -> Option<Arc<DistributedSqlRuntime>> {
         self.distributed_sql
             .lock()

@@ -457,6 +457,70 @@ impl<S: MetaStore> NodeRegistry<S> {
     }
 }
 
+/// 让共享的 `Arc<dyn MetaStore>` 可以作为 [`NodeRegistry`] 的存储。
+///
+/// 引擎持有的是 trait object，而 [`NodeRegistry::new`] 要求具体的 `MetaStore`。
+#[async_trait::async_trait]
+impl MetaStore for Arc<dyn MetaStore> {
+    async fn get(&self, key: &[u8], opt: ReadOptions) -> crate::MetaResult<Option<Bytes>> {
+        (**self).get(key, opt).await
+    }
+
+    async fn list(
+        &self,
+        range: KeyRange,
+        limit: usize,
+        cursor: Option<crate::ListCursor>,
+        opt: ReadOptions,
+    ) -> crate::MetaResult<crate::ListPage> {
+        (**self).list(range, limit, cursor, opt).await
+    }
+
+    async fn write_batch(&self, ops: Vec<MetaOp>) -> crate::MetaResult<BatchOutcome> {
+        (**self).write_batch(ops).await
+    }
+
+    async fn next_id(
+        &self,
+        seq: crate::IdSequence,
+        n: u64,
+    ) -> crate::MetaResult<std::ops::Range<u64>> {
+        (**self).next_id(seq, n).await
+    }
+
+    fn limits(&self) -> crate::MetaLimits {
+        (**self).limits()
+    }
+
+    async fn get_many(
+        &self,
+        keys: &[crate::MetaKey],
+        opt: ReadOptions,
+    ) -> crate::MetaResult<(crate::Revision, Vec<Option<Bytes>>)> {
+        (**self).get_many(keys, opt).await
+    }
+
+    async fn lease_grant(&self, ttl: Duration) -> crate::MetaResult<LeaseInfo> {
+        (**self).lease_grant(ttl).await
+    }
+
+    async fn lease_keep_alive(&self, id: LeaseId) -> crate::MetaResult<LeaseInfo> {
+        (**self).lease_keep_alive(id).await
+    }
+
+    async fn lease_revoke(&self, id: LeaseId) -> crate::MetaResult<()> {
+        (**self).lease_revoke(id).await
+    }
+
+    async fn watch(
+        &self,
+        range: KeyRange,
+        start: crate::WatchStart,
+    ) -> crate::MetaResult<crate::WatchStream> {
+        (**self).watch(range, start).await
+    }
+}
+
 #[cfg(test)]
 mod encode_tests {
     use super::*;
