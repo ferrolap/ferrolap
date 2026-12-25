@@ -4,8 +4,8 @@
 //! 仍由 `ferrolap-http` 按原样渲染。本模块新增的系列名在 M6 冻结：
 //! counter 以 `_total` 结尾，时间用 `_seconds`，并写 `# TYPE`。
 //!
-//! 导入系列沿用接入设计 §14.1 的 `ferrolap_load_*` 与 `job_kind`，支持
-//! `stream_load` / `insert` / `files` / `routine`。Compaction 用 `ferrolap_compaction_*`，
+//! 导入系列沿用接入设计 §14.1 的 `ferrolap_load_*` 与 `job_kind`，只冻结
+//! `stream_load` / `insert` / `files`。Compaction 用 `ferrolap_compaction_*`，
 //! 标签 `kind` 为 `data` 或 `manifest_merge`。
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,16 +94,9 @@ pub enum LoadJob {
     Insert,
     /// `FILES()`。
     Files,
-    /// Kafka Routine Load。
-    Routine,
 }
 
-const LOAD_JOBS: [LoadJob; 4] = [
-    LoadJob::StreamLoad,
-    LoadJob::Insert,
-    LoadJob::Files,
-    LoadJob::Routine,
-];
+const LOAD_JOBS: [LoadJob; 3] = [LoadJob::StreamLoad, LoadJob::Insert, LoadJob::Files];
 
 /// `ferrolap_load_requests_total` 的 `status`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -784,7 +777,6 @@ impl LoadJob {
             Self::StreamLoad => 0,
             Self::Insert => 1,
             Self::Files => 2,
-            Self::Routine => 3,
         }
     }
 
@@ -793,7 +785,6 @@ impl LoadJob {
             Self::StreamLoad => "stream_load",
             Self::Insert => "insert",
             Self::Files => "files",
-            Self::Routine => "routine",
         }
     }
 }
@@ -975,8 +966,6 @@ mod tests {
             "ferrolap_load_requests_total{job_kind=\"insert\",status=\"fail\"} 0",
             "ferrolap_load_requests_total{job_kind=\"files\",status=\"label_exists\"} 0",
             "ferrolap_load_rows_total{job_kind=\"files\"} 0",
-            "ferrolap_load_requests_total{job_kind=\"routine\",status=\"success\"} 0",
-            "ferrolap_load_rows_total{job_kind=\"routine\"} 0",
             "ferrolap_compaction_requests_total{kind=\"data\",status=\"started\"} 0",
             "ferrolap_compaction_requests_total{kind=\"manifest_merge\",status=\"success\"} 0",
             "ferrolap_compaction_in_flight{kind=\"manifest_merge\"} 0",
@@ -989,6 +978,7 @@ mod tests {
         assert!(!text.contains("ferrolap_snapshot_cache"), "{text}");
         assert!(!text.contains("process_"), "{text}");
         assert!(!text.contains("ferrolap_build_info"), "{text}");
+        assert!(!text.contains("job_kind=\"routine\""), "{text}");
         assert!(!text.contains("le=\"1800\""), "{text}");
 
         metrics.connection_accepted(WireProtocol::Http);

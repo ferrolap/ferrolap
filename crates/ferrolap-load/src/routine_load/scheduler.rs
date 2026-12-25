@@ -10,7 +10,7 @@ use ferrolap_catalog::{
     AbortReason, BeginTxn, CommittedVersion, MetaExpect, MetaStore, MetaWrite, TableMeta, TxnKind,
     TxnManager, routine_load_job_key, routine_load_progress_key,
 };
-use ferrolap_common::{Error, ErrorKind, LoadJob, LoadPhase, LoadStatus, OpsMetrics, Result};
+use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_storage_api::{CommitOutcome, Committer, TableHandle, WriteOptions, WriteSource};
 use futures::future::BoxFuture;
 use tokio::sync::Semaphore;
@@ -83,8 +83,6 @@ pub struct RoutineLoadTaskEnv<'a> {
     pub committer: &'a dyn Committer,
     /// Kafka consumer source (`MockKafkaConsumer` or `RdkafkaConsumerSource`).
     pub consumer: &'a dyn KafkaConsumerSource,
-    /// Optional operational metrics sink (`job_kind="routine"`).
-    pub ops: Option<&'a OpsMetrics>,
     /// Transaction timeout.
     pub txn_timeout: Duration,
     /// Optional fault-injection hooks (tests).
@@ -141,9 +139,6 @@ impl RoutineLoadScheduler {
         env: &RoutineLoadTaskEnv<'_>,
     ) -> Result<TaskOutcome> {
         let Ok(_permit) = Arc::clone(&self.slots).try_acquire_owned() else {
-            if let Some(ops) = env.ops {
-                ops.record_load_request(LoadJob::Routine, LoadStatus::ResourceExhausted);
-            }
             return Err(Error::new(
                 ErrorKind::ResourceExhausted,
                 "server.max_concurrent_background_loads is full",
@@ -151,14 +146,7 @@ impl RoutineLoadScheduler {
         };
 
         let seq = self.task_seq.fetch_add(1, Ordering::Relaxed);
-        if let Some(ops) = env.ops {
-            ops.load_started(LoadJob::Routine);
-        }
-        let result = run_task_inner(job_id, seq, env).await;
-        if let Some(ops) = env.ops {
-            ops.load_finished(LoadJob::Routine);
-        }
-        result
+        run_task_inner(job_id, seq, env).await
     }
 }
 
@@ -176,13 +164,9 @@ async fn run_task_inner(
         return Ok(TaskOutcome::SkippedNotRunning);
     }
 
-    let read_started = Instant::now();
     let watermarks = match env.consumer.fetch_metadata(&job.topic).await {
         Ok(w) => w,
         Err(err) => {
-            if let Some(ops) = env.ops {
-                ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-            }
             return Err(err);
         }
     };
@@ -227,9 +211,6 @@ async fn run_task_inner(
                 reason.clone(),
             )
             .await;
-            if let Some(ops) = env.ops {
-                ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-            }
             return Ok(TaskOutcome::Paused { reason });
         }
         assignments.push((wm.partition, start_offset));
@@ -246,16 +227,9 @@ async fn run_task_inner(
     {
         Ok(r) => r,
         Err(err) => {
-            if let Some(ops) = env.ops {
-                ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-            }
             return Err(err);
         }
     };
-    let read_elapsed = read_started.elapsed();
-    if let Some(ops) = env.ops {
-        ops.record_load_phase(LoadJob::Routine, LoadPhase::Read, read_elapsed);
-    }
 
     if records.is_empty() {
         return Ok(TaskOutcome::Idle);
@@ -293,7 +267,6 @@ async fn run_task_inner(
         })
         .await?;
 
-    let write_started = Instant::now();
     let (decoded_rows, parse_errors) = decode_kafka_records(&job, env.table, &binding, &records)?;
     let mut rows = decoded_rows;
     let chunk = convert_chunk(
@@ -335,11 +308,6 @@ async fn run_task_inner(
             reason.clone(),
         )
         .await;
-        if let Some(ops) = env.ops {
-            ops.record_load_phase(LoadJob::Routine, LoadPhase::Write, write_started.elapsed());
-            ops.add_load_volume(LoadJob::Routine, total_rows, filtered_rows, 0, raw_bytes);
-            ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-        }
         return Ok(TaskOutcome::Paused { reason });
     }
 
@@ -367,9 +335,6 @@ async fn run_task_inner(
                     },
                 )
                 .await;
-            if let Some(ops) = env.ops {
-                ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-            }
             return Err(err);
         }
     };
@@ -386,9 +351,6 @@ async fn run_task_inner(
                 },
             )
             .await;
-        if let Some(ops) = env.ops {
-            ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-        }
         return Err(err);
     }
 
@@ -404,9 +366,6 @@ async fn run_task_inner(
                 },
             )
             .await;
-        if let Some(ops) = env.ops {
-            ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-        }
         return Err(err);
     }
 
@@ -422,16 +381,9 @@ async fn run_task_inner(
                     },
                 )
                 .await;
-            if let Some(ops) = env.ops {
-                ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-            }
             return Err(err);
         }
     };
-    let write_elapsed = write_started.elapsed();
-    if let Some(ops) = env.ops {
-        ops.record_load_phase(LoadJob::Routine, LoadPhase::Write, write_elapsed);
-    }
 
     if let Some(hook) = &env.hooks.before_commit
         && let Err(err) = hook().await
@@ -445,9 +397,6 @@ async fn run_task_inner(
                 },
             )
             .await;
-        if let Some(ops) = env.ops {
-            ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-        }
         return Err(err);
     }
 
@@ -456,7 +405,6 @@ async fn run_task_inner(
     ext.number_filtered_rows = filtered_rows;
     ext.load_bytes = raw_bytes;
 
-    let commit_started = Instant::now();
     let mut extras = match env
         .transactions
         .commit_extras_with_ext(&handle, ext.encode())
@@ -472,9 +420,6 @@ async fn run_task_inner(
                     },
                 )
                 .await;
-            if let Some(ops) = env.ops {
-                ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-            }
             return Err(err);
         }
     };
@@ -503,20 +448,12 @@ async fn run_task_inner(
     }
 
     let outcome = env.committer.commit(env.table.id, pending, extras).await;
-    let commit_elapsed = commit_started.elapsed();
-    if let Some(ops) = env.ops {
-        ops.record_load_phase(LoadJob::Routine, LoadPhase::Commit, commit_elapsed);
-    }
 
     match outcome {
         Ok(CommitOutcome::Committed(result)) => {
             let txn_id = handle.txn().0;
             env.transactions
                 .on_committed(handle, &CommittedVersion::from(&result));
-            if let Some(ops) = env.ops {
-                ops.add_load_volume(LoadJob::Routine, total_rows, filtered_rows, 0, raw_bytes);
-                ops.record_load_request(LoadJob::Routine, LoadStatus::Success);
-            }
             Ok(TaskOutcome::Committed {
                 txn_id,
                 loaded_rows,
@@ -535,9 +472,6 @@ async fn run_task_inner(
                     },
                 )
                 .await;
-            if let Some(ops) = env.ops {
-                ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-            }
             Ok(TaskOutcome::ConflictAborted)
         }
         Err(err) => {
@@ -550,9 +484,6 @@ async fn run_task_inner(
                     },
                 )
                 .await;
-            if let Some(ops) = env.ops {
-                ops.record_load_request(LoadJob::Routine, LoadStatus::Fail);
-            }
             Err(err)
         }
     }

@@ -8,7 +8,7 @@ use ferrolap_catalog::{
     CatalogStore, ColumnMeta, MemMetaStore, MetaCatalogStore, MetaStore, MetaTxnManager, TableMeta,
     TxnOwner, table_head_key,
 };
-use ferrolap_common::{ColumnId, DbId, Error, ErrorKind, OpsMetrics};
+use ferrolap_common::{ColumnId, DbId, Error, ErrorKind};
 use ferrolap_sql::{ParsedStatement, RoutineLoadStmt, parse_statements};
 use ferrolap_storage_api::{
     MemCommitter, MemEngine, ScanRequest, TableFormat, TableHandle, decode_table_head,
@@ -176,7 +176,6 @@ impl TestLab {
     fn env<'a>(
         &'a self,
         consumer: &'a MockKafkaConsumer,
-        ops: Option<&'a OpsMetrics>,
         hooks: TaskHooks,
     ) -> RoutineLoadTaskEnv<'a> {
         RoutineLoadTaskEnv {
@@ -186,7 +185,6 @@ impl TestLab {
             table_handle: self.handle.clone(),
             committer: self.committer.as_ref(),
             consumer,
-            ops,
             txn_timeout: Duration::from_secs(60),
             hooks,
         }
@@ -213,7 +211,7 @@ async fn exactly_once_fault_injection_after_write_before_commit_and_restart() {
         before_commit: None,
     };
     let err = scheduler
-        .run_task_once(job.job_id, &lab.env(&consumer, None, hooks1))
+        .run_task_once(job.job_id, &lab.env(&consumer, hooks1))
         .await
         .unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::Internal);
@@ -233,7 +231,7 @@ async fn exactly_once_fault_injection_after_write_before_commit_and_restart() {
         })),
     };
     let err = scheduler
-        .run_task_once(job.job_id, &lab.env(&consumer, None, hooks2))
+        .run_task_once(job.job_id, &lab.env(&consumer, hooks2))
         .await
         .unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::Internal);
@@ -247,7 +245,7 @@ async fn exactly_once_fault_injection_after_write_before_commit_and_restart() {
 
     // Clean commit: both rows visible and offset == 2
     let outcome = scheduler
-        .run_task_once(job.job_id, &lab.env(&consumer, None, TaskHooks::default()))
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap();
     match outcome {
@@ -270,7 +268,7 @@ async fn exactly_once_fault_injection_after_write_before_commit_and_restart() {
     let restarted = RoutineLoadScheduler::new(4);
     consumer.append(0, b"3,gamma".to_vec());
     let outcome2 = restarted
-        .run_task_once(job.job_id, &lab.env(&consumer, None, TaskHooks::default()))
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap();
     match outcome2 {
@@ -314,7 +312,7 @@ async fn transactional_aborted_messages_and_offset_gaps() {
 
     let scheduler = RoutineLoadScheduler::new(4);
     let outcome = scheduler
-        .run_task_once(job.job_id, &lab.env(&consumer, None, TaskHooks::default()))
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap();
     match outcome {
@@ -381,7 +379,7 @@ async fn zombie_task_fencing_prevents_duplicate_rows() {
     let job_id = job.job_id;
     let handle_a = tokio::spawn(async move {
         sched_a
-            .run_task_once(job_id, &lab_a.env(&consumer_a, None, hooks_a))
+            .run_task_once(job_id, &lab_a.env(&consumer_a, hooks_a))
             .await
     });
 
@@ -389,7 +387,7 @@ async fn zombie_task_fencing_prevents_duplicate_rows() {
 
     // Task B runs with the exact same start_offset = 0 and commits first.
     let outcome_b = scheduler
-        .run_task_once(job_id, &lab.env(&consumer, None, TaskHooks::default()))
+        .run_task_once(job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap();
     assert!(matches!(
@@ -424,7 +422,7 @@ async fn offset_out_of_range_pauses_job_and_lifecycle_transitions_work() {
 
     let scheduler = RoutineLoadScheduler::new(4);
     let first = scheduler
-        .run_task_once(job.job_id, &lab.env(&consumer, None, TaskHooks::default()))
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap();
     assert!(matches!(
@@ -437,7 +435,7 @@ async fn offset_out_of_range_pauses_job_and_lifecycle_transitions_work() {
     consumer.append_at(0, 10, b"10,after_retention".to_vec());
 
     let oor = scheduler
-        .run_task_once(job.job_id, &lab.env(&consumer, None, TaskHooks::default()))
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap();
     match oor {
@@ -505,7 +503,7 @@ async fn data_quality_exceeded_pauses_job_without_auto_recovery() {
 
     let scheduler = RoutineLoadScheduler::new(4);
     let outcome = scheduler
-        .run_task_once(job.job_id, &lab.env(&consumer, None, TaskHooks::default()))
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap();
     assert!(matches!(outcome, TaskOutcome::Paused { .. }));
@@ -513,7 +511,7 @@ async fn data_quality_exceeded_pauses_job_without_auto_recovery() {
 
     // Job stays paused and does not auto-recover on next schedule tick.
     let next = scheduler
-        .run_task_once(job.job_id, &lab.env(&consumer, None, TaskHooks::default()))
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap();
     assert_eq!(next, TaskOutcome::SkippedNotRunning);
@@ -531,24 +529,16 @@ async fn background_concurrency_limit_returns_resource_exhausted() {
     let sem = Arc::new(Semaphore::new(1));
     let _held = sem.clone().acquire_owned().await.unwrap();
     let scheduler = RoutineLoadScheduler::with_semaphore(sem, 1);
-    let ops = OpsMetrics::new();
 
     let err = scheduler
-        .run_task_once(
-            job.job_id,
-            &lab.env(&consumer, Some(&ops), TaskHooks::default()),
-        )
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap_err();
     assert_eq!(err.kind(), &ErrorKind::ResourceExhausted);
-    let text = ops.render();
-    assert!(text.contains(
-        "ferrolap_load_requests_total{job_kind=\"routine\",status=\"resource_exhausted\"} 1"
-    ));
 }
 
 #[tokio::test]
-async fn json_format_and_ops_metrics_recorded() {
+async fn json_format_messages_are_loaded() {
     let lab = TestLab::open().await;
     let job = lab
         .create_job("rl_json", "json_tp", RoutineLoadFormat::Json)
@@ -557,13 +547,9 @@ async fn json_format_and_ops_metrics_recorded() {
     consumer.append(0, br#"{"id": 101, "val": "hello"}"#.to_vec());
     consumer.append(0, br#"{"id": 102, "val": "world"}"#.to_vec());
 
-    let ops = OpsMetrics::new();
     let scheduler = RoutineLoadScheduler::new(4);
     let outcome = scheduler
-        .run_task_once(
-            job.job_id,
-            &lab.env(&consumer, Some(&ops), TaskHooks::default()),
-        )
+        .run_task_once(job.job_id, &lab.env(&consumer, TaskHooks::default()))
         .await
         .unwrap();
     assert!(matches!(
@@ -576,17 +562,6 @@ async fn json_format_and_ops_metrics_recorded() {
             (101, Some("hello".to_owned())),
             (102, Some("world".to_owned()))
         ]
-    );
-    let text = ops.render();
-    assert!(
-        text.contains("ferrolap_load_requests_total{job_kind=\"routine\",status=\"success\"} 1")
-    );
-    assert!(text.contains("ferrolap_load_rows_total{job_kind=\"routine\"} 2"));
-    assert!(text.contains("ferrolap_load_in_flight{job_kind=\"routine\"} 0"));
-    assert!(
-        text.contains(
-            "ferrolap_load_duration_seconds_count{job_kind=\"routine\",phase=\"commit\"} 1"
-        )
     );
 }
 
