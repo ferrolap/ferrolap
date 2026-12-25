@@ -28,8 +28,12 @@ impl EmbeddedSession<'_> {
     pub(super) async fn insert(
         &self,
         insert: Insert,
+        label: Option<String>,
         mut ctx: QueryContext,
     ) -> Result<QueryOutput> {
+        if let Some(label) = label.as_deref() {
+            ferrolap_sql::validate_insert_label(label)?;
+        }
         let engine = self.engine;
         let current = self.state.database.lock().unwrap().clone();
         let variables = self.state.variables.lock().unwrap().clone();
@@ -103,7 +107,7 @@ impl EmbeddedSession<'_> {
                 db: database.id,
                 tables: vec![table.id],
                 kind: TxnKind::Insert,
-                label: None,
+                label,
                 timeout,
                 ext: Default::default(),
             };

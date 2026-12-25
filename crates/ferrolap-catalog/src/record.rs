@@ -129,19 +129,7 @@ struct LabelWire {
 }
 
 fn kind_name(kind: TxnKind) -> &'static str {
-    match kind {
-        TxnKind::Insert => "insert",
-        TxnKind::StreamLoad => "stream_load",
-        TxnKind::Files => "files",
-        TxnKind::Copy => "copy",
-        TxnKind::RoutineLoad => "routine_load",
-        TxnKind::Compaction => "compaction",
-        TxnKind::ManifestMerge => "manifest_merge",
-        TxnKind::Upsert => "upsert",
-        TxnKind::Delete => "delete",
-        TxnKind::RowCompaction => "row_compaction",
-        TxnKind::Internal => "internal",
-    }
+    kind.as_str()
 }
 
 fn parse_kind(name: &str) -> Result<TxnKind> {

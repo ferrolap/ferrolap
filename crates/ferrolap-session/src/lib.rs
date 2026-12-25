@@ -1717,24 +1717,25 @@ impl EmbeddedSession<'_> {
                             })
                             .await;
                     }
-                    let admission = if insert.source.as_ref().is_some_and(|query| {
-                        let mut body = query.body.as_ref();
-                        while let SetExpr::Query(query) = body {
-                            body = query.body.as_ref();
-                        }
-                        matches!(body, SetExpr::Values(_))
-                    }) {
-                        Admission::Values
-                    } else {
-                        Admission::InsertSelect
-                    };
+                    let admission = insert_admission(&insert);
                     return self
                         .engine
-                        .run_admitted(self, admission, |ctx| Box::pin(self.insert(insert, ctx)))
+                        .run_admitted(self, admission, |ctx| {
+                            Box::pin(self.insert(insert, None, ctx))
+                        })
                         .await;
                 }
                 _ => ParsedStatement::Sql(ast),
             },
+            ParsedStatement::InsertWithLabel { insert, label } => {
+                let admission = insert_admission(&insert);
+                return self
+                    .engine
+                    .run_admitted(self, admission, |ctx| {
+                        Box::pin(self.insert(*insert, Some(label), ctx))
+                    })
+                    .await;
+            }
             ddl => ddl,
         };
         // Box 避免把 dispatch 的大 future 再嵌入收集器的 future，导致测试线程栈溢出。
@@ -1839,6 +1840,12 @@ impl EmbeddedSession<'_> {
                 rows.sort_by(|a, b| a.name.cmp(&b.name));
                 let names_list = rows.into_iter().map(|meta| meta.name).collect();
                 names("Catalog", names_list)
+            }
+            ParsedStatement::ShowLoad(show) => {
+                show::show_load(engine, current.as_deref(), show).await
+            }
+            ParsedStatement::InsertWithLabel { .. } => {
+                unreachable!("INSERT WITH LABEL is dispatched before run_query")
             }
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
@@ -2124,7 +2131,9 @@ impl EmbeddedSession<'_> {
             },
             ParsedStatement::Ddl(_)
             | ParsedStatement::ShowTableStatus(_)
-            | ParsedStatement::ShowExternalCatalogs => {
+            | ParsedStatement::ShowExternalCatalogs
+            | ParsedStatement::ShowLoad(_)
+            | ParsedStatement::InsertWithLabel { .. } => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
                 ));
@@ -2283,6 +2292,20 @@ impl EmbeddedSession<'_> {
                 Arc::new(arrow::array::StringArray::from(vec![message.as_str()])) as _,
             ),
         ]))
+    }
+}
+
+fn insert_admission(insert: &sqlparser::ast::Insert) -> Admission {
+    if insert.source.as_ref().is_some_and(|query| {
+        let mut body = query.body.as_ref();
+        while let SetExpr::Query(query) = body {
+            body = query.body.as_ref();
+        }
+        matches!(body, SetExpr::Values(_))
+    }) {
+        Admission::Values
+    } else {
+        Admission::InsertSelect
     }
 }
 

@@ -1,16 +1,19 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, RecordBatch, StringArray};
-use ferrolap_catalog::{BucketScheme, CatalogStore, KeysType, Orientation, TableMeta};
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use ferrolap_catalog::{
+    BucketScheme, CatalogStore, KeysType, Orientation, TableMeta, TxnInfo, TxnKind, TxnManager,
+};
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_protocol::QueryOutput;
 use ferrolap_query::{
     INFORMATION_SCHEMA_NAME, VirtualViewColumn, matches_schema_name, virtual_view_columns,
 };
+use ferrolap_sql::ShowLoad;
 use sqlparser::ast::{Ident, ObjectName};
 
-use crate::{Engine, rows};
+use crate::{Engine, database_name, rows};
 
 impl Engine {
     pub(super) async fn show_table(
@@ -328,4 +331,76 @@ fn column_names(table: &TableMeta, ids: &[ColumnId]) -> Result<String> {
         })
         .collect::<Result<Vec<_>>>()
         .map(|names| names.join(", "))
+}
+
+const SHOW_LOAD_MAX_ROWS: usize = 200;
+
+const LOAD_TXN_KINDS: [TxnKind; 3] = [TxnKind::Insert, TxnKind::StreamLoad, TxnKind::Files];
+
+pub(super) async fn show_load(
+    engine: &Engine,
+    current: Option<&str>,
+    show: ShowLoad,
+) -> Result<QueryOutput> {
+    let db_name = match show.database {
+        Some(name) => database_name(&name)?.to_owned(),
+        None => current
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new(ErrorKind::DatabaseNotFound, "no database selected"))?,
+    };
+    let db = engine.database(&db_name).await?;
+    let txns: Vec<TxnInfo> = match show.label.as_deref() {
+        Some(label) => engine
+            .transactions
+            .by_label(db.id, label)
+            .await?
+            .into_iter()
+            .collect(),
+        None => {
+            engine
+                .transactions
+                .list_db_txns(db.id, &LOAD_TXN_KINDS, SHOW_LOAD_MAX_ROWS)
+                .await?
+        }
+    };
+    show_load_rows(&txns)
+}
+
+fn show_load_rows(txns: &[TxnInfo]) -> Result<QueryOutput> {
+    let txn_ids = Arc::new(Int64Array::from(
+        txns.iter().map(|t| t.txn_id.0 as i64).collect::<Vec<_>>(),
+    )) as ArrayRef;
+    let labels = Arc::new(StringArray::from(
+        txns.iter()
+            .map(|t| t.label.as_deref().unwrap_or(""))
+            .collect::<Vec<_>>(),
+    )) as ArrayRef;
+    let states = Arc::new(StringArray::from(
+        txns.iter().map(|t| t.state.to_string()).collect::<Vec<_>>(),
+    )) as ArrayRef;
+    let kinds = Arc::new(StringArray::from(
+        txns.iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(),
+    )) as ArrayRef;
+    let table_ids = Arc::new(Int64Array::from(
+        txns.iter()
+            .map(|t| t.tables.first().map_or(0, |id| id.0 as i64))
+            .collect::<Vec<_>>(),
+    )) as ArrayRef;
+    let messages = Arc::new(StringArray::from(
+        txns.iter()
+            .map(|t| t.reason.as_deref().unwrap_or(""))
+            .collect::<Vec<_>>(),
+    )) as ArrayRef;
+    let created_at_ms = Arc::new(Int64Array::from(
+        txns.iter().map(|t| t.start_ms as i64).collect::<Vec<_>>(),
+    )) as ArrayRef;
+    rows(RecordBatch::try_from_iter_with_nullable([
+        ("TxnId", txn_ids, false),
+        ("Label", labels, false),
+        ("State", states, false),
+        ("Kind", kinds, false),
+        ("TableId", table_ids, false),
+        ("Message", messages, false),
+        ("CreatedAtMs", created_at_ms, false),
+    ]))
 }
