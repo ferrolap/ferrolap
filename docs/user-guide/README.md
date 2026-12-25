@@ -19,3 +19,4 @@ last_updated: 2026-12-25
 - [用 FILES() 从表函数导入](files-table-function.md)（英文：[Loading Data with FILES()](files-table-function.en.md)）
 - [与导入相关的 HTTP 入口](http-interfaces.md)（英文：[HTTP Endpoints for Loading and Compaction](http-interfaces.en.md)）
 - [数据 Compaction（默认关闭与手动触发）](compaction.md)（英文：[Data Compaction (Off by Default; Manual Trigger)](compaction.en.md)）
+- [只读访问 Iceberg 外部 Catalog](iceberg-catalog.md)（英文：[Read-only Access to Iceberg External Catalogs](iceberg-catalog.en.md)）

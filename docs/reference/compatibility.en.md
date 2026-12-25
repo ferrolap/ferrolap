@@ -15,7 +15,7 @@ last_updated: 2026-12-26
 
 > The capabilities described in this document have the status "Merged to main, not yet released", unless stated otherwise. This is a draft and does not mean that any milestone has been signed off.
 
-This document summarizes the compatibility scope on main: the clients and versions supported by existing test records, ports and client configuration, and unsupported features with alternatives. For more detailed semantic differences, see [兼容性差异清单](./compatibility-differences.md) (Chinese only).
+This document summarizes the compatibility scope on main: the clients and versions supported by existing test records, ports and client configuration, and unsupported features with alternatives. For more detailed semantic differences, see [Compatibility Differences](./compatibility-differences.en.md).
 
 ## 1. Protocol and ports
 
@@ -115,7 +115,7 @@ Unsupported statements usually return 1235 / 42000, and the error message names 
 
 ## 7. Known semantic differences
 
-The following are differences that users encounter more often. For the full list, see [兼容性差异清单](./compatibility-differences.md) (Chinese only).
+The following are differences that users encounter more often. For the full list, see [Compatibility Differences](./compatibility-differences.en.md).
 
 | Item | Current behavior |
 | --- | --- |
@@ -127,7 +127,7 @@ The following are differences that users encounter more often. For the full list
 
 ## Related references
 
-- [兼容性差异清单](./compatibility-differences.md) (Chinese only)
+- [Compatibility Differences](./compatibility-differences.en.md)
 - [Connecting to Ferrolap](../user-guide/connect.en.md)
 - [Creating Tables and Table Models](../user-guide/tables.en.md)
 - [单机部署](../ops/deployment.md) (Chinese only)
