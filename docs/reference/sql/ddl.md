@@ -375,8 +375,11 @@ STOP ROUTINE LOAD FOR [库名.]任务名;
 SHOW ROUTINE LOAD [FOR [库名.]任务名];
 ```
 
-- **默认构建不含 Kafka 消费后端**：在未启用 `ferrolap-load/kafka` 特性时，`CREATE ROUTINE LOAD` 在写入元数据前即返回 1235 / 42000，消息为 `Kafka Routine Load consumer is not enabled in the default build; rebuild with --features ferrolap-load/kafka`。
-- 启用 `ferrolap-load/kafka` 特性构建后，链接 `rdkafka 0.39.0` 与内置 `librdkafka`，当前仅支持明文连接（`security.protocol = plaintext`）。设置非明文 `property.security.protocol`、任意 `property.sasl.*` / `property.ssl.*`，或在 Routine Load 中使用 `secret` 属性，均返回 1235 / 42000（Routine Load 的 Kafka 凭据尚未接入 Secret）。
+- **默认构建不含 Kafka 消费后端**：在未启用 `ferrolap-load/kafka` 特性时，`CREATE ROUTINE LOAD` 在写入元数据前即返回 1235 / 42000，消息为 ``Kafka Routine Load consumer is not enabled in the default build; rebuild with `--features ferrolap-load/kafka` ``。
+- 启用 `ferrolap-load/kafka` 特性构建后，链接 `rdkafka 0.39.0` 与内置 `librdkafka`，当前仅支持明文连接（`security.protocol = plaintext`）。以下校验在默认构建与 `kafka` 构建中都会先于创建消费者执行，均返回 1235 / 42000：
+  - 非明文 `property.security.protocol`：消息形如 `Kafka TLS / SASL is not enabled in this build: property.security.protocol = '...' is unsupported (only 'plaintext' is supported)`。
+  - 任意 `property.sasl.*` / `property.ssl.*`：消息形如 `Kafka TLS / SASL is not enabled in this build: property '...' is unsupported`。
+  - `secret` 属性：消息为 `Routine Load 'secret' property is not available yet: Secret management (S1-L6) is not enabled in this build`（Routine Load 的 Kafka 凭据尚未接入 Secret）。
 
 ## 相关参考
 

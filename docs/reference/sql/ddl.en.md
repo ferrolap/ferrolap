@@ -376,8 +376,11 @@ STOP ROUTINE LOAD FOR [database_name.]job_name;
 SHOW ROUTINE LOAD [FOR [database_name.]job_name];
 ```
 
-- **Default builds do not include the Kafka consumer backend**: without the `ferrolap-load/kafka` feature, `CREATE ROUTINE LOAD` returns 1235 / 42000 before writing metadata, with the message `Kafka Routine Load consumer is not enabled in the default build; rebuild with --features ferrolap-load/kafka`.
-- Building with `--features ferrolap-load/kafka` links `rdkafka 0.39.0` and bundled `librdkafka`. Only plaintext connections (`security.protocol = plaintext`) are currently supported; non-plaintext `property.security.protocol`, any `property.sasl.*` / `property.ssl.*`, or the `secret` property return 1235 / 42000 (Routine Load Kafka credentials are not yet wired to Secret).
+- **Default builds do not include the Kafka consumer backend**: without the `ferrolap-load/kafka` feature, `CREATE ROUTINE LOAD` returns 1235 / 42000 before writing metadata, with the message ``Kafka Routine Load consumer is not enabled in the default build; rebuild with `--features ferrolap-load/kafka` ``.
+- Building with `--features ferrolap-load/kafka` links `rdkafka 0.39.0` and bundled `librdkafka`. Only plaintext connections (`security.protocol = plaintext`) are currently supported. The following checks run before the consumer is created in both default and `kafka` builds, and all return 1235 / 42000:
+  - A non-plaintext `property.security.protocol`: a message like `Kafka TLS / SASL is not enabled in this build: property.security.protocol = '...' is unsupported (only 'plaintext' is supported)`.
+  - Any `property.sasl.*` / `property.ssl.*`: a message like `Kafka TLS / SASL is not enabled in this build: property '...' is unsupported`.
+  - The `secret` property: the message `Routine Load 'secret' property is not available yet: Secret management (S1-L6) is not enabled in this build` (Routine Load Kafka credentials are not yet wired to Secret).
 
 ## Related references
 

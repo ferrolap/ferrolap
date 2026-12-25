@@ -39,7 +39,7 @@
 11. [决策记录与对齐清单](#11-决策记录与对齐清单)
 12. [参考资料](#12-参考资料)
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**： 阶段 0 的 DataFusion 规划与执行已落地（M2）。阶段 1 点查算子 `PointLookupExec` 已落地（S1-B #198），并由 S1-E9 #248 补齐残余谓词与复合主键 `=` + `IN` 点查。分布式规划与调度已落地：S1-E1 / S1-E2 #205、S1-E5 #210、S1-E6 #216、S1-E7 #229、S1-E8 #239、S1-E3 #247；跨节点 Arrow Flight 数据面阶段 A 已合入 #250，阶段 B 接线尚未开始。自研 Processor 图调度器 `ferrolap-exec` 尚未创建。`DphypJoinReorder` 暂缓（`docs/process/project-conventions.md` §10.1）。下文正文保留本文各版的原有表述。
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**： 阶段 0 的 DataFusion 规划与执行已落地（M2）。阶段 1 点查算子 `PointLookupExec` 已落地（S1-B #198），并由 S1-E9 #248 补齐残余谓词与复合主键 `=` + `IN` 点查。分布式规划与调度已落地：S1-E1 / S1-E2 #205、S1-E5 #210、S1-E6 #216、S1-E7 #229、S1-E8 #239、S1-E3 #247；跨节点 Arrow Flight 数据面阶段 A 已合入 #250，阶段 B `do_put` / `do_get` 接线与多节点验收已合入 #294（`c059368`），main 上已合入，尚未发布。自研 Processor 图调度器 `ferrolap-exec` 尚未创建。`DphypJoinReorder` 暂缓（`docs/process/project-conventions.md` §10.1）。下文正文保留本文各版的原有表述。
 
 ---
 

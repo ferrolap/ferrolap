@@ -15,16 +15,16 @@
 >
 > 文中依赖版本均于 2026-11-13 在 crates.io 核实。标“建议”的内容为判断，已决策事项见 [§10.1](#101-已决策)。
 
-## 实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）
+## 实现状态核对（截至 `origin/main` `c059368`，2026-12-26）
 
-本节按 `origin/main` `ab8bca7` 的代码与合入记录核对本文所述能力的当前状态。下文正文保留各版草案的原有表述与决策，不因本节改变。暂缓项以 `docs/process/project-conventions.md` §10.1 为准。
+本节按 `origin/main` `c059368` 的代码与合入记录核对本文所述能力的当前状态。下文正文保留各版草案的原有表述与决策，不因本节改变。暂缓项以 `docs/process/project-conventions.md` §10.1 为准。
 
 ### 阶段 0 里程碑
 
 | 里程碑 | 当前状态 |
 | --- | --- |
 | M0–M8 | 已完成并有验收记录（`docs/test/` 下的各里程碑验收记录）。M4-01 已按 #100 裁定改为通过（#126，`a20424a`）。#101、#121 所需的正式机型复测暂缓 |
-| M9（可选）Iceberg 只读 | 已以自研读取路径落地，未直接依赖 `iceberg` / `iceberg-datafusion` crate：M9-1A #197、M9-1B #199（引入 `apache-avro =0.23.0`），其后 M9-2A 至 M9-8A 陆续合入，最近一项为 M9-8A #249（`c975e3c`）。M9-9A 在途未合入。详见 `docs/design/m9-iceberg-slice-1.md` 至 `m9-iceberg-slice-9.md` |
+| M9（可选）Iceberg 只读 | 已以自研读取路径落地，未直接依赖 `iceberg` / `iceberg-datafusion` crate：M9-1A #197、M9-1B #199（引入 `apache-avro =0.23.0`），其后 M9-2A 至 M9-8A 陆续合入，再往后 M9-9A #279（`6ad7fac`：REST `/v1/config` 前缀发现、`decimal` / `fixed` 映射、`$partitions` 与元数据表 `DESC`） main 上已合入，尚未发布；pyiceberg 互通测试 #283、`decimal` 分区值修复 #293 也已合入。详见 `docs/design/m9-iceberg-slice-1.md` 至 `m9-iceberg-slice-9.md` |
 
 **M9 依赖方式**：M9 采用自研读取路径（`crates/ferrolap-query/src/iceberg/`），Iceberg 读取本身只新增了 `apache-avro =0.23.0`（M9-1B #199），M9-8A（#249）另为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`；正文 §4.2 依赖表与 §9 里程碑表已按此改写，自研原因与后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md`。
 
@@ -42,9 +42,9 @@
 | 热缓存点查本地回归套件 | 已完成：S1-F5 #253（`4d1d2c6`） |
 | 正式机型上的热缓存点查 SLO 验收 | 待 Wei 决定（第九批 §10 W-2）；#101、#121 暂缓 |
 | openraft 元数据服务与节点目录 | 已完成：S1-C1 #193、S1-C2 #225、S1-C3 #238 |
-| Raft 元数据指标与 `watch` 切主自动续订 | 在途，未合入：S1-C4（`phase1/s1-c4-raft-metrics-watch`） |
+| Raft 元数据指标与 `watch` 切主自动续订 | main 上已合入，尚未发布：S1-C4 #275（`a030d86`）；后续跟进见 #277 |
 | 分布式规划与调度 | 已完成：S1-E1 / S1-E2 #205、S1-E5 #210、S1-E6 #216、S1-E7 #229、S1-E8 #239、S1-E3 #247 |
-| 跨节点 Arrow Flight 数据面 Exchange | 部分完成：阶段 A 已合入 #250（`3e3cdaa`）；阶段 B 接线尚未开始 |
+| 跨节点 Arrow Flight 数据面 Exchange | main 上已合入，尚未发布：阶段 A #250（`3e3cdaa`）、阶段 B `do_put` / `do_get` 接线与多节点验收 #294（`c059368`） |
 | `ferrolapd` 多节点装配 | 部分落地：#247 新增 `ferrolap-server` 内部 `cluster` 模块；用户可见的 `cluster` 配置段尚未新增 |
 | Stream Load 写入主键 / 唯一键行表 | 已完成：S1-L1 #222 |
 | Stream Load 编码校验与导入指标 | 已完成：S1-L4 #242 |
@@ -52,11 +52,11 @@
 | Stream Load 两阶段提交 | 待 Wei 决定（第九批 §10 W-1）；所依赖的 #110（2PC）暂缓 |
 | Stream Load gzip / zstd 解压 | 待 Wei 决定（第九批 §10 W-3） |
 | `FILES()` JSON / NDJSON 与 CSV 方言选项 | 已完成：S1-L2 #233、S1-L3 #246 |
-| `FILES()` 读 S3 与 Secret 信封加密 | 在途，未合入：S1-L6（`feat/s1-l6-secret-s3`） |
-| Routine Load（Kafka） | 在途，未合入：S1-L7（`feat/s1-l7-routine-load-kafka`）；`main` 上 `ferrolap-load` 的 `kafka` 特性仍为空 |
-| `INSERT ... WITH LABEL` 与 `SHOW LOAD` | 未开始：S1-L8 |
+| `FILES()` 读 S3 与 Secret 信封加密 | main 上已合入，尚未发布：S1-L6 #289（`e3d9901`）；Routine Load 的 Kafka 凭据尚未接入 Secret |
+| Routine Load（Kafka） | main 上已合入，尚未发布：S1-L7 #288（`050c0c1`）；默认构建不含 Kafka 后端，启用 `ferrolap-load/kafka` 特性时链接 `rdkafka 0.39.0` 与内置 librdkafka |
+| `INSERT ... WITH LABEL` 与 `SHOW LOAD` | main 上已合入，尚未发布：S1-L8 #290（`75e98c0`） |
 | `information_schema.views` | 已完成：S1-P1 #241 |
-| `SHOW COMPUTE NODES` 与集群状态接口 | 在途，未合入：S1-P2（`feat/s1-p2-show-compute-nodes`） |
+| `SHOW COMPUTE NODES` 与集群状态接口 | main 上已合入，尚未发布：S1-P2 #269（`4ec76ee`） |
 | 自研 Processor 图调度器（`ferrolap-exec`） | 未开始：`main` 上尚无 `ferrolap-exec` crate |
 | Aggregate 模型、服务端攒批、`INSERT OVERWRITE` | 未交付：`AGGREGATE KEY` 解析后仍报错；后两项在第九批 §9 列为暂缓（后续批次） |
 | `COM_STMT_RESET`、`DphypJoinReorder` | 暂缓（`docs/process/project-conventions.md` §10.1） |
