@@ -212,8 +212,7 @@ REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- overwrites the whole row with 
 | The same column appears more than once in the column list | 1210 / HY000 | `duplicate REPLACE INTO column 'id'` |
 | The column list does not list a primary-key column | 1210 / HY000 | `REPLACE INTO requires primary-key column 'id'` |
 | A `NOT NULL` column has no value | 1210 / HY000 | `REPLACE INTO requires a value for NOT NULL column '...'` |
-| A value is not a literal | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
-| A value is a decimal literal (such as `1.5`), a date literal, or another form | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| A value is not a literal, or is a decimal literal (such as `1.5`), a date literal, or another form | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
 
 ## 7. UPDATE and DELETE
 
@@ -231,7 +230,7 @@ DELETE FROM [database_name.]table_name WHERE primary_key_predicate;
 - Without `WHERE`, the statement returns 1235 / 42000 with the message `UPDATE requires a WHERE primary-key predicate` or `DELETE requires a WHERE primary-key predicate`.
 - Forms with `JOIN`, a subquery, `LIMIT`, `ORDER BY`, or `RETURNING` return 1235 / 42000.
 - When the primary-key predicate contains NULL (such as `id = NULL` or `id IN (NULL)`), no row matches; the statement succeeds and affects 0 rows.
-- When the primary key does not exist or has been deleted, the statement succeeds and affects 0 rows.
+- When the primary key does not exist or has been deleted, the statement succeeds and affects 0 rows. Exception: column type checks happen before the primary-key lookup, so when a `SET` value of `UPDATE` targets one of the restricted column types listed below and is not NULL, or when the primary-key column of `UPDATE` / `DELETE` has a restricted type and the predicate value is not NULL, the statement returns 1210 / HY000 even if the key does not exist (see the next item).
 - Column type restriction: `UPDATE` builds the new row from the primary-key columns and all non-primary-key columns covered by `SET` (that is, all columns of the table), while `DELETE` builds the keys to delete only from the primary-key columns. The columns involved must be `INT`, `BIGINT`, `CHAR`, `VARCHAR`, `STRING`, `JSON`, or `BOOLEAN`; if a column involved has another type (`TINYINT`, `SMALLINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME`, `VARBINARY`), the statement returns 1210 / HY000 with the message `literal type mismatch for UPDATE/DELETE key or SET value`. Exceptions: this error is not raised when the value written to that column, or the value in the primary-key condition, is NULL; and when the primary-key predicate matches no key (such as `id = NULL`), `UPDATE` returns before processing `SET` and affects 0 rows. `DELETE` is therefore restricted only by the types of the primary-key columns; the types of non-primary-key columns do not affect `DELETE`.
 - On success, the statement returns the number of affected rows.
 
