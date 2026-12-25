@@ -116,8 +116,8 @@ pub(super) async fn bind_tables(
                 }
                 continue;
             }
-            // M9-5B：外部表上的 `$snapshots` / `$refs` 后缀（大小写不敏感）表示元数据表。
-            // 内部表不识别该后缀（上面的分支不会走到这里）。
+            // M9-5B / M9-7A：外部表上的 `$snapshots` / `$refs` / `$history` / `$manifests` / `$files`
+            // 后缀（大小写不敏感）表示只读元数据表。内部表不识别该后缀（上面的分支不会走到这里）。
             let provider = if let Some((base_table, kind)) =
                 crate::iceberg::split_metadata_table_suffix(&table_name)
             {
@@ -127,18 +127,14 @@ pub(super) async fn bind_tables(
                         kind.suffix()
                     )));
                 }
-                let metadata = crate::iceberg::load_external_table_metadata(
+                crate::iceberg::load_external_metadata_table(
                     source.catalog,
                     catalog_name,
                     namespace,
                     base_table,
-                )
-                .await?;
-                crate::iceberg::metadata_tables::metadata_table(
                     kind,
-                    &format!("{catalog_name}.{namespace}.{base_table}"),
-                    &metadata,
-                )?
+                )
+                .await?
             } else {
                 crate::iceberg::load_external_table_at(
                     source.catalog,

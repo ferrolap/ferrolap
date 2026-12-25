@@ -129,6 +129,7 @@ fn manifest_file(path: &str, content: ManifestContent, seq: i64) -> ManifestFile
         content,
         sequence_number: seq,
         min_sequence_number: seq,
+        added_snapshot_id: None,
         added_files_count: Some(1),
         existing_files_count: Some(0),
         deleted_files_count: Some(0),

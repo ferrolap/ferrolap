@@ -30,6 +30,8 @@ pub struct ManifestFileEntry {
     pub sequence_number: i64,
     /// Minimum data sequence number of live data files in this manifest (v2).
     pub min_sequence_number: i64,
+    /// Snapshot id in which this manifest was added, when present.
+    pub added_snapshot_id: Option<i64>,
     /// Added files count when known.
     pub added_files_count: Option<i32>,
     /// Existing files count when known.

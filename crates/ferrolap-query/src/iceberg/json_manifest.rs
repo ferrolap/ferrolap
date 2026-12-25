@@ -1,5 +1,7 @@
 //! JSON manifest stubs for M9 tests (Avro is preferred; JSON remains for fixtures).
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use ferrolap_common::{Error, Result};
@@ -10,6 +12,37 @@ use super::types::{
 
 fn string_or<'a>(obj: &'a Value, key: &str, default: &'a str) -> &'a str {
     obj.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn optional_i32_json(obj: &Value, key: &str) -> Option<i32> {
+    obj.get(key)
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+}
+
+fn parse_partition_json(value: Option<&Value>) -> BTreeMap<String, String> {
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        match v {
+            Value::Null => {}
+            Value::String(s) => {
+                out.insert(k.clone(), s.clone());
+            }
+            Value::Bool(b) => {
+                out.insert(k.clone(), b.to_string());
+            }
+            Value::Number(n) => {
+                out.insert(k.clone(), n.to_string());
+            }
+            other => {
+                out.insert(k.clone(), other.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Parse a JSON manifest-list stub.
@@ -32,12 +65,17 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
             })?;
         manifests.push(ManifestFileEntry {
             manifest_path: manifest_path.to_owned(),
-            manifest_length: 0,
-            partition_spec_id: 0,
-            content: if string_or(entry, "content", "").eq_ignore_ascii_case("deletes") {
-                ManifestContent::Deletes
-            } else {
-                ManifestContent::Data
+            manifest_length: entry
+                .get("manifest_length")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            partition_spec_id: optional_i32_json(entry, "partition_spec_id").unwrap_or(0),
+            content: match entry.get("content") {
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("deletes") => {
+                    ManifestContent::Deletes
+                }
+                Some(Value::Number(n)) if n.as_i64() == Some(1) => ManifestContent::Deletes,
+                _ => ManifestContent::Data,
             },
             sequence_number: entry
                 .get("sequence_number")
@@ -47,9 +85,10 @@ pub fn parse_manifest_list_json(bytes: &[u8]) -> Result<Vec<ManifestFileEntry>> 
                 .get("min_sequence_number")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
-            added_files_count: None,
-            existing_files_count: None,
-            deleted_files_count: None,
+            added_snapshot_id: entry.get("added_snapshot_id").and_then(Value::as_i64),
+            added_files_count: optional_i32_json(entry, "added_files_count"),
+            existing_files_count: optional_i32_json(entry, "existing_files_count"),
+            deleted_files_count: optional_i32_json(entry, "deleted_files_count"),
             partitions: Vec::new(),
         });
     }
@@ -109,7 +148,7 @@ pub fn parse_manifest_json(bytes: &[u8]) -> Result<Vec<DataFileEntry>> {
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
             equality_ids,
-            partition: Default::default(),
+            partition: parse_partition_json(file.get("partition")),
             lower_bounds: Default::default(),
             upper_bounds: Default::default(),
             value_counts: Default::default(),
