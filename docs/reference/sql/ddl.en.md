@@ -226,6 +226,8 @@ DROP VIEW [IF EXISTS] [database_name.]view_name;
 
 `SHOW DATABASES`, `SHOW TABLES [FROM database_name]`, `SHOW CREATE TABLE`, `SHOW [FULL] COLUMNS`, `DESC` / `DESCRIBE`, `SHOW VARIABLES`, `SHOW PROCESSLIST`, `SHOW TABLE STATUS`, and `SHOW WARNINGS` are supported. `SHOW FULL TABLES` also lists the object type.
 
+`SHOW COMPUTE NODES` lists the nodes registered in the cluster; the status is "Merged to main, not yet released" (#269). It returns the fixed columns `NodeId`, `State`, `Roles`, `RpcAddr`, `FlightAddr`, `MysqlAddr`, `HttpAddr`, `CpuCores`, and `MemoryBytes`, ordered by `NodeId` ascending. `State` is `Joining`, `Active`, `Draining`, or `Decommissioned`; `Roles` is `metadata,compute`, `metadata`, or `compute`. On a single node with no registered nodes it returns 0 rows with the same columns. For the HTTP equivalent, see section 8 of the [HTTP API Reference](../api/http.en.md).
+
 For `SHOW`, `DESC`, and `USE` related to external Catalogs, see section 9.
 
 ## 8. Other unsupported DDL
