@@ -8,6 +8,7 @@
 //!   2. [`ComputeNodeHandle`]：以 `RoleSet::compute_only()` 启动独立计算节点，先自检共享
 //!      `ObjectStore` 可读写，通过后启动 [`FragmentControlServerHandle`]（20 MiB 编解码上限），
 //!      向 `NodeRegistry` 注册（`Joining -> Active`）并按 `TTL / 3` 周期续期租约；
+//!      S1-E4 阶段 B：同时启动 [`FlightExchangeServerHandle`]，把实际监听地址写入 `NodeAddrs::flight`；
 //!      正常退出主动 `lease_revoke`，异常终止则等待租约到期由 `NodeRegistry` 自动摘除；
 //!   3. [`ClusterQueryCoordinator`]：读取 `NodeRegistry` 活跃计算节点集合，经
 //!      [`GrpcFragmentDispatcher`] 下发分布式查询；无活跃计算节点或算子不支持时静默回退单机
@@ -29,8 +30,9 @@ use ferrolap_meta_raft::{
 };
 use ferrolap_protocol::QueryOutput;
 use ferrolap_session::distributed::{
-    CancellationToken, ComputeExecutor, FragmentControlServerHandle, GrpcFragmentDispatcher,
-    RemoteSqlResult, SegmentBatchReader, SharedObjectStore, execute_distributed_sql_on_nodes,
+    CancellationToken, ComputeExecutor, FlightExchangeServerHandle, FragmentControlServerHandle,
+    GrpcFragmentDispatcher, RemoteJoinResult, RemoteSqlResult, SegmentBatchReader,
+    SharedObjectStore, execute_distributed_hash_join_on_nodes, execute_distributed_sql_on_nodes,
     is_select_sql,
 };
 use ferrolap_session::{DistributedPathStats, Engine};
@@ -144,6 +146,8 @@ pub struct ComputeNodeConfig {
     pub lease_ttl: Duration,
     /// 控制面 gRPC 绑定地址（为空时使用 `127.0.0.1:0`）。
     pub bind_addr: Option<SocketAddr>,
+    /// Flight 数据面绑定地址（为空时使用 `127.0.0.1:0`）。内部编排参数，不对应配置键。
+    pub flight_bind_addr: Option<SocketAddr>,
     /// 计算组名称（阶段 1 默认 `"default"`）。
     pub compute_group: String,
 }
@@ -157,6 +161,7 @@ impl ComputeNodeConfig {
             reader: None,
             lease_ttl: DEFAULT_NODE_LEASE_TTL,
             bind_addr: None,
+            flight_bind_addr: None,
             compute_group: "default".into(),
         }
     }
@@ -169,6 +174,8 @@ pub struct ComputeNodeHandle {
     lease_id: LeaseId,
     registry: NodeRegistry<MetaClient>,
     control_server: Option<FragmentControlServerHandle>,
+    flight_server: Option<FlightExchangeServerHandle>,
+    flight_addr: String,
     heartbeat_cancel: CancellationToken,
     heartbeat_join: Option<JoinHandle<()>>,
 }
@@ -192,8 +199,17 @@ impl ComputeNodeHandle {
             Some(reader) => ComputeExecutor::with_reader(label, config.shared_store, reader),
             None => ComputeExecutor::new(label, config.shared_store),
         };
-        let control_server =
-            FragmentControlServerHandle::start_on(Arc::new(executor), config.bind_addr).await?;
+        let flight_bind = config
+            .flight_bind_addr
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+        let flight_server = FlightExchangeServerHandle::bind(flight_bind).await?;
+        let flight_addr = flight_server.endpoint();
+        let control_server = FragmentControlServerHandle::start_on_with_flight(
+            Arc::new(executor),
+            config.bind_addr,
+            Some((flight_server.service().clone(), flight_addr.clone())),
+        )
+        .await?;
         let rpc_addr = control_server.addr().to_string();
 
         let info = NodeInfo::joining(
@@ -203,7 +219,7 @@ impl ComputeNodeHandle {
             config.compute_group,
             NodeAddrs {
                 rpc: rpc_addr,
-                flight: String::new(),
+                flight: flight_addr.clone(),
                 mysql: String::new(),
                 http: String::new(),
             },
@@ -240,6 +256,8 @@ impl ComputeNodeHandle {
             lease_id: lease.id,
             registry,
             control_server: Some(control_server),
+            flight_server: Some(flight_server),
+            flight_addr,
             heartbeat_cancel,
             heartbeat_join: Some(heartbeat_join),
         })
@@ -265,6 +283,18 @@ impl ComputeNodeHandle {
         self.lease_id
     }
 
+    /// Flight 数据面监听地址（`host:port`），与注册到 `NodeAddrs::flight` 的值一致。
+    pub fn flight_addr(&self) -> &str {
+        &self.flight_addr
+    }
+
+    /// 本节点 Flight 数据面服务（用于诊断注册表状态）。
+    pub fn flight_service(
+        &self,
+    ) -> Option<&ferrolap_session::distributed::FlightExchangeService> {
+        self.flight_server.as_ref().map(FlightExchangeServerHandle::service)
+    }
+
     /// 控制面 gRPC 监听地址（`host:port`）。
     pub fn rpc_addr(&self) -> &str {
         self.control_server
@@ -282,6 +312,9 @@ impl ComputeNodeHandle {
         if let Some(server) = self.control_server.take() {
             server.shutdown().await;
         }
+        if let Some(server) = self.flight_server.take() {
+            let _ = server.shutdown().await;
+        }
         revoke_res
     }
 
@@ -295,6 +328,9 @@ impl ComputeNodeHandle {
         }
         if let Some(server) = self.control_server.take() {
             server.shutdown().await;
+        }
+        if let Some(server) = self.flight_server.take() {
+            let _ = server.shutdown().await;
         }
     }
 }
@@ -395,6 +431,34 @@ impl ClusterQueryCoordinator {
     /// 分布式路径与回退计数器。
     pub fn path_stats(&self) -> &Arc<DistributedPathStats> {
         &self.path_stats
+    }
+
+    /// 在活跃计算节点上执行两表 Int64 等值 Hash Join，数据面经 `NodeAddrs::flight` 传输
+    /// （S1-E4 阶段 B）。SQL 文本中的 JOIN 仍按既有规则回退单机。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_distributed_hash_join(
+        &self,
+        left_table: &str,
+        right_table: &str,
+        left_key: &str,
+        right_key: &str,
+    ) -> Result<RemoteJoinResult> {
+        let active_nodes = self.registry.list_active_compute_nodes().await?;
+        let dispatcher = GrpcFragmentDispatcher::from_node_infos(&active_nodes);
+        let qid = QueryId(self.next_query_id.fetch_add(1, Ordering::SeqCst));
+        execute_distributed_hash_join_on_nodes(
+            left_table,
+            right_table,
+            left_key,
+            right_key,
+            &self.default_db,
+            &self.meta_client,
+            &self.shared_store,
+            &active_nodes,
+            &dispatcher,
+            qid,
+        )
+        .await
     }
 
     /// 强制走单机路径执行 SQL（供验收测试与分布式结果对比）。

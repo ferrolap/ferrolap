@@ -4,11 +4,8 @@
 //! active-node Flight address resolution, and `LocalExchangeHandle` bridge for
 //! streaming `RecordBatch` partitions across compute nodes.
 //!
-//! Stage A keeps this module decoupled from S1-E3's `grpc_dispatcher.rs` and
-//! `ferrolap-server/src/cluster.rs`; stage B will re-export these types from
-//! `distributed/mod.rs` and wire them into distributed query execution.
-
-#![allow(dead_code)]
+//! Stage B re-exports these types from `distributed/mod.rs` and wires them into
+//! `grpc_dispatcher.rs` and `ferrolap-server/src/cluster.rs`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -479,6 +476,29 @@ impl FlightExchangeService {
     pub async fn cancel_query(&self, query_id: QueryId) {
         let mut reg = self.registry.lock().await;
         reg.cancel_query(query_id);
+    }
+
+    /// Takes the sending half of a registered channel for in-process publication.
+    ///
+    /// Stage B: a compute node that produced batches locally (scan / partial
+    /// aggregate) writes them straight into its own `FlightExchangeService`
+    /// channel, and the coordinator (or a downstream node) pulls them with
+    /// `do_get`. Returns `ErrorKind::InvalidArgument` when the channel is
+    /// unknown, `ErrorKind::Cancelled` when it was cancelled, and
+    /// `ErrorKind::Conflict` when a sender is already attached.
+    pub async fn take_local_sender(
+        &self,
+        query_id: QueryId,
+        fragment_id: FragmentId,
+        partition_id: u32,
+    ) -> Result<(mpsc::Sender<Result<RecordBatch>>, CancellationToken)> {
+        let key = ExchangeChannelKey {
+            query_id,
+            fragment_id,
+            partition_id,
+        };
+        let mut reg = self.registry.lock().await;
+        reg.take_sender(key).map_err(status_to_error)
     }
 
     /// Returns the number of currently pending channel entries in the registry.
