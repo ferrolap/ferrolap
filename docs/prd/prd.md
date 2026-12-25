@@ -7,7 +7,7 @@ module: prd
 doc_version: "7"
 product_version: unreleased
 milestone: phase-0
-last_updated: 2026-11-27
+last_updated: 2026-12-25
 ---
 
 # Ferrolap 产品需求文档（PRD）
@@ -72,7 +72,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 
 1. 单二进制、零外部依赖（阶段 0 为单进程 `ferrolapd` + 一个 TOML 配置）。
 2. OLAP 风格的 DDL（`DUPLICATE KEY`、`DISTRIBUTED BY HASH ... BUCKETS`、`PROPERTIES`）与 Stream Load，现有导入脚本与客户端可低成本接入（兼容范围见第 3 节）。
-3. 存储从第一天按对象存储语义设计，Snapshot → Manifest → 数据文件（Segment）的快照模型天然提供快照隔离，后续支撑 Time Travel 与 Dynamic Table 增量刷新。
+3. 存储从第一天按对象存储语义设计，Snapshot → Manifest → Segment（数据文件）的快照模型天然提供快照隔离，后续支撑 Time Travel 与 Dynamic Table 增量刷新。
 4. Rust 实现，可内嵌（`Engine::open(config).execute(sql)`，MVP §7.4）。
 
 ### 1.3 目标
@@ -272,7 +272,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | 主键模型（Primary Key） | 不支持：明确报错，不能静默当 Duplicate，不定生产行存 | 必须（HSAP v1）：行存墓碑，或同一 Snapshot 内主键最新一行 | ← | ← | ← | 已决策 D2；存储 r3.15。列存 DelVector 在阶段 2 |
 | Merge-on-Read Unique 模型 | 不计划 | — | — | — | — | 已决策 D7（此前架构决策 §6 为建议，现已拍板） |
 | 快照隔离读 | 必须（每次查询钉在一个 Snapshot） | ← | ← | ← | ← | MVP §5.1 |
-| 数据文件（Segment）格式 | v0 = Parquet | ← | v1 自研（granule 稀疏索引、ZoneMap、Bloom、DelVector；倒排评估 tantivy） | ← | ← | 格式版本写入文件与 Manifest，供按版本分派读取 |
+| Segment 格式 | v0 = Parquet | ← | v1 自研（granule 稀疏索引、ZoneMap、Bloom、DelVector；倒排评估 tantivy） | ← | ← | 格式版本写入文件与 Manifest，供按版本分派读取 |
 | Compaction | 不支持 | 计划 | ← | ← | ← | MVP Q12 |
 | 存储后端 | 本地文件系统（生产）、内存（测试）；S3 仅每日 CI 兼容验证 | 多节点必须配对象存储；单机仍可用本地文件系统 | ← | S3 等对象存储成为默认后端（含单机）；OpenDAL 可选后端 | ← | 已决策：阶段 1 多节点必须配对象存储；默认后端仍在阶段 3（D3、第 4.9 节） |
 | 缓存（块缓存、结果缓存） | 不支持 | — | — | 计划 | ← | |

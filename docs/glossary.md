@@ -1,11 +1,11 @@
 # Ferrolap 术语表（中英对照）
 
-> **日期**：2026-11-13，Asia/Shanghai（UTC+8）
+> **日期**：2026-11-13，Asia/Shanghai（UTC+8）；2026-12-26 修订状态与补充术语
 > **状态**：**已确认（术语冻结）**。规范名已由项目经理拍板，并由架构师冻结。
 > **来源**：
 > - 架构决策：`docs/architecture/architecture-decisions.md`（下称「架构决策」）。
 > - 单机 MVP：`docs/design/phase1-standalone-mvp.md`（草案 v5，下称「MVP v5」）。术语以本表冻结表述为准。
-> - 存储层：`docs/design/storage-layer.md`（r3.15）。PRD：`docs/prd/prd.md`。接入：`docs/design/data-ingestion.md`（r6.4）。测试计划：`docs/test/test-plan.md`。
+> - 存储层：`docs/design/storage-layer.md`（r3.30）。PRD：`docs/prd/prd.md`。接入：`docs/design/data-ingestion.md`（r6.9）。测试计划：`docs/test/test-plan.md`。
 > **用法**：新文档与用户文档一律使用「推荐规范名」。
 
 ---
@@ -51,7 +51,7 @@
 | 删除向量 / **DelVector** | `deletion_vector` | 标记某 Segment 中已删行号的压缩位图（roaring 0.12.x，阶段 2） | **文档显示名**为「删除向量（DelVector）」；**代码字段**保持 `deletion_vector`，不要改名 |
 | 元数据存储 / **MetaStore** | `MetaStore`、`write_batch`、`Expect` | 元数据 trait：`get` / `list` / `next_id`，以及**一次带 `Expect` 前置条件的批量写**。CAS 比较发生在这次写入内部，不是「先 batch、再单独 CAS」 | 产品名用 MetaStore。原来单独的 `compare_and_swap` 在 v3 中变成 `write_batch` 里的一个 `Expect` 项；提交时同一批次内同时比较并更新表头、写 txn 与 label |
 | 内部目录 / **internal catalog** | catalog 对象 | `catalog → Database → Table`，单调数字 ID | 与外部 Catalog 区分 |
-| 外部 Catalog / **external Catalog** | — | 湖仓外表与多源联邦 | 阶段 0 不做（Iceberg 只读为可选 M9） |
+| 外部 Catalog / **external Catalog** | — | 湖仓外表与多源联邦 | Iceberg 只读外部目录在 main 上已合入，尚未发布（M9） |
 
 ### 2.2 架构与节点（已冻结）
 
@@ -85,11 +85,16 @@
 
 | 推荐规范名（中 / 英） | identifier | 含义 | 说明 |
 | --- | --- | --- | --- |
-| 明细模型 / **Duplicate** | `DUP_KEYS`、`DUPLICATE KEY` | 阶段 0 唯一表模型 | |
+| 明细模型 / **Duplicate** | `DUP_KEYS`、`DUPLICATE KEY` | 保留写入的每一行，相同的行不合并、不去重。明细列存表可以读写 | |
 | 聚合模型 / **Aggregate** | `AGGREGATE KEY` | 阶段 1 | MVP 中为 Unsupported |
-| 主键模型 / **Primary Key** | `PRIMARY KEY` | 阶段 1 作为 HSAP v1 交付主键表、点查与按 PK 的 UPSERT / DELETE。阶段 0 必须明确报错，不能静默当 Duplicate。列存 DelVector 在阶段 2 | 不提供 Merge-on-Read Unique。阶段 1 用行存墓碑，或同一 Snapshot 内主键最新一行（存储 r3.15） |
+| 主键模型 / **Primary Key** | `PRIMARY KEY` | 按主键标识一行。行存主键表（`orientation=row`，默认方向）的写入、查询、按主键的 `UPDATE` / `DELETE` 在 main 上已合入，尚未发布（#198、#200）。列存主键表的读写仍拒绝。列存 DelVector 在阶段 2 | 不提供 Merge-on-Read Unique。行存用墓碑标记删除（存储 r3.30） |
+| 唯一键模型 / **Unique Key** | `UNIQUE KEY` | 与主键模型映射到同一套主键实现。行存唯一键表默认 `orientation=row`，读写在 main 上已合入，尚未发布（#198、#200） | 用户文档写「唯一键」 |
+| 行存 / **row store** | `orientation=row`、`ferrolap-storage-row` | 按行组织的存储方向。主键 / 唯一键表默认使用行存 | 用户文档写「行存」 |
+| `REPLACE INTO` | `REPLACE INTO` | 在主键 / 唯一键行表上按主键插入或整行覆盖。`REPLACE INTO ... VALUES` 在 main 上已合入，尚未发布（#248）；`REPLACE INTO ... SELECT` 不支持 | |
 | Stream Load | `PUT /api/{db}/{table}/_stream_load` | HTTP 导入，默认端口 8030 | 一次 Load = 一次快照提交 |
-| `FILES()` 表函数 | `FILES()` | 阶段 0 只读本地白名单路径 | |
+| `columns` 请求头 | `columns` | Stream Load 的列名映射，以及 `目标列 = 表达式` 的表达式映射。表达式映射在 main 上已合入，尚未发布（#254） | |
+| `where` 请求头 | `where` | Stream Load 按表达式过滤行。不满足条件的行计入 `NumberUnselectedRows`。在 main 上已合入，尚未发布（#254） | |
+| `FILES()` 表函数 | `FILES()` | 读取 `storage.files_allowed_dirs` 白名单内的一个本地文件。支持 CSV、Parquet、JSON、NDJSON；JSON / NDJSON 在 main 上已合入，尚未发布（#233） | |
 | `COPY INTO` / **Stage** | — | 先入 Stage 再装载 | **阶段 2**，不要写进阶段 0 快速开始 |
 | 服务端攒批 / **server-side batching** | — | 高频小写入在服务端合并 | 阶段 1；不用 Group Commit 作产品名 |
 | MySQL 协议 | 端口 `mysql.port`，默认 9030 | 阶段 0 接入 | `server_version` 默认 `8.0.33-ferrolap` |
@@ -98,7 +103,7 @@
 | Dynamic Table / SPJG | 阶段 4 | 刷新用 Dynamic Table，改写以 SPJG 能力清单为规格 | 二者不要互相替代 |
 | `ferrolapd` | 二进制名 | 单机及之后按角色启动的服务进程 | |
 | 对象存储优先 | `object_store` 0.13.x（阶段 0） | 整对象写、按范围读；本地盘只是一种后端 | **P1 已关闭**。opendal 为后续选项 |
-| HSAP | `EngineKind::Row` / `Hybrid`、`point_lookup` | **必做。** 阶段 0 把 `point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 定为可测试的正式接口；未实现的 PK/UNIQUE 写入必须报错，不交付生产行存。阶段 1 交付 HSAP v1（行存 + Unique/PK + 点查 + 按 PK 的 UPSERT/DELETE）。阶段 2 交付行列混存 | 已冻结。对照架构决策 2、MVP v5 Q2、PRD D2 / §4.8、存储 r3.15 D2、接入 D5、测试计划 §1.5。此前草案的 `FormatKind` 已更名为 `EngineKind`（存储 r3.15 §3.7），不保留两套枚举 |
+| HSAP | `EngineKind::Row` / `Hybrid`、`point_lookup` | **必做。** 阶段 0 把 `point_lookup` / `EngineKind::Row \| Hybrid` / `orientation` 定为可测试的正式接口；阶段 0 不交付生产行存。阶段 1 的 HSAP v1 中，行存主键 / 唯一键表的写入、点查与按主键的 `UPDATE` / `DELETE` 在 main 上已合入，尚未发布。阶段 2 交付行列混存 | 已冻结。对照架构决策 2、MVP v5 Q2、PRD D2 / §4.8、存储 r3.15 D2、接入 D5、测试计划 §1.5。此前草案的 `FormatKind` 已更名为 `EngineKind`（存储 r3.15 §3.7），不保留两套枚举 |
 
 ---
 
