@@ -19,6 +19,18 @@ last_updated: 2026-12-17
 > **范围**：基于 `docs/design/storage-layer.md`、`docs/design/query-engine.md`、`docs/design/metadata.md` 与 `docs/design/phase1-standalone-mvp.md` 既有阶段 1 规划，拆分出 3 个互不冲突、可直接分派给存储 / 查询 / 分布式元数据工程师并行开工的第一批 MVP 切片。
 > **明确排除**：**Issue #110（多表 / 目录 2PC）暂不启动，不排入本批。**
 
+> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+>
+> 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
+>
+> | 切片 / 事项 | 当前状态 |
+> | --- | --- |
+> | S1-A 主键表行存引擎第一刀 | 已完成：#196（`374b95f`） |
+> | S1-B 主键表 DML 与点查执行路由 | 已完成：#198（`6e11d40`）；S1-A 与 S1-B 的持久化联调见 #200（S1-AB，`24e8dfa`） |
+> | S1-C1 `NodeRegistry` 与 `ferrolap-meta-raft` 脚手架 | 已完成：#193（`b2447df`） |
+> | S1-C2 openraft 与 tonic gRPC 元数据集群 | 已完成：#225（`f11b417`）。§5 所列依赖当时待 Wei 批准，现已在 `main` 上以 `openraft =0.10.2`、`tonic =0.14.11`、`prost =0.14.6` 接入 |
+> | Issue #110（2PC） | 暂缓（`docs/process/project-conventions.md` §10.1） |
+
 ---
 
 ## 1. 并行拆分总览与边界隔离
