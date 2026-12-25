@@ -58,7 +58,7 @@ The result has two columns, both strings:
 +---------------+-------------------------------------------------------------------------------------------------------+
 ```
 
-In the physical plan, `StorageScanExec` shows how many manifests and data files are scanned, plus `pushdown` information. For some differences in plan output, see the "执行计划（EXPLAIN）" section of [兼容性差异清单](../compatibility-differences.md) (Chinese only).
+In the physical plan, `StorageScanExec` shows how many manifests and data files are scanned, plus `pushdown` information. For some differences in plan output, see the "Execution plans (EXPLAIN)" section of [Compatibility Differences](../compatibility-differences.en.md).
 
 ## 3. Unsupported forms and errors
 
@@ -87,4 +87,4 @@ Therefore, do not use `EXPLAIN` to inspect DDL, to avoid changing data or schema
 - [DML Reference](dml.en.md), section 8.3
 - [DDL Reference](ddl.en.md)
 - [Error Code Summary](../error-codes.en.md)
-- [兼容性差异清单](../compatibility-differences.md) (Chinese only)
+- [Compatibility Differences](../compatibility-differences.en.md)

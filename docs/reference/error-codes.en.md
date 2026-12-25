@@ -15,7 +15,7 @@ last_updated: 2026-12-26
 
 中文：[错误码汇总](error-codes.md)
 
-This page collects the MySQL protocol error codes, SQLSTATEs, and typical messages that appear in the [reference](README.md) and [user guide](../user-guide/README.md) pages, grouped by error code, with the source of each entry. The mapping between error codes and SQLSTATEs follows `map_error_kind` in `crates/ferrolap-protocol-mysql/src/errors.rs`. HTTP status codes are out of scope here; see the [HTTP API Reference](api/http.en.md).
+This page collects the MySQL protocol error codes, SQLSTATEs, and typical messages that appear in the [reference](README.en.md) and [user guide](../user-guide/README.en.md) pages, grouped by error code, with the source of each entry. The mapping between error codes and SQLSTATEs follows `map_error_kind` in `crates/ferrolap-protocol-mysql/src/errors.rs`. HTTP status codes are out of scope here; see the [HTTP API Reference](api/http.en.md).
 
 `...` in a message stands for a part that varies with the statement. The full message shown by the client is authoritative.
 
@@ -58,19 +58,19 @@ This page collects the MySQL protocol error codes, SQLSTATEs, and typical messag
 
 | Case | Typical message | Source |
 | --- | --- | --- |
-| The number of connections reaches `[mysql] max_connections` (default 1024); new connections are rejected before the handshake | `Too many connections` | [兼容性差异清单](compatibility-differences.md) (Chinese only) |
+| The number of connections reaches `[mysql] max_connections` (default 1024); new connections are rejected before the handshake | `Too many connections` | [Compatibility Differences](compatibility-differences.en.md) |
 
 ### 1045 / 28000: authentication failed
 
 | Case | Typical message | Source |
 | --- | --- | --- |
-| Wrong password or unknown user; the message does not reveal whether the user exists | `Access denied for user '<user>' (using password: YES/NO)` | [兼容性差异清单](compatibility-differences.md) (Chinese only), [Connecting to Ferrolap](../user-guide/connect.en.md) |
+| Wrong password or unknown user; the message does not reveal whether the user exists | `Access denied for user '<user>' (using password: YES/NO)` | [Compatibility Differences](compatibility-differences.en.md), [Connecting to Ferrolap](../user-guide/connect.en.md) |
 
 ### 1046 / 3D000: no database selected
 
 | Case | Typical message | Source |
 | --- | --- | --- |
-| `COM_FIELD_LIST` when no database is selected | `no database selected` | [兼容性差异清单](compatibility-differences.md) (Chinese only) |
+| `COM_FIELD_LIST` when no database is selected | `no database selected` | [Compatibility Differences](compatibility-differences.en.md) |
 
 SQL statements that need a current database return 1049 / 42000 when no database is selected; see the next section.
 
@@ -78,7 +78,7 @@ SQL statements that need a current database return 1049 / 42000 when no database
 
 | Case | Typical message | Source |
 | --- | --- | --- |
-| `COM_STMT_RESET`, `COM_STMT_SEND_LONG_DATA`, `COM_CHANGE_USER`, `COM_RESET_CONNECTION`; `COM_STMT_EXECUTE` with an unknown or closed statement ID. The connection remains usable afterwards | `Unknown command` | [Compatibility and Known Limitations](compatibility.en.md), section 4; [Connecting to Ferrolap](../user-guide/connect.en.md#server-side-prepared-statements); [兼容性差异清单](compatibility-differences.md) (Chinese only) |
+| `COM_STMT_RESET`, `COM_STMT_SEND_LONG_DATA`, `COM_CHANGE_USER`, `COM_RESET_CONNECTION`; `COM_STMT_EXECUTE` with an unknown or closed statement ID. The connection remains usable afterwards | `Unknown command` | [Compatibility and Known Limitations](compatibility.en.md), section 4; [Connecting to Ferrolap](../user-guide/connect.en.md#server-side-prepared-statements); [Compatibility Differences](compatibility-differences.en.md) |
 
 ### 1049 / 42000: database does not exist, or no database selected
 
@@ -132,7 +132,7 @@ A label that is already used does not return 1062; it returns 1105 / HY000, see 
 
 | Case | Typical message | Source |
 | --- | --- | --- |
-| The connection named by `KILL` does not exist | `Unknown thread id: 99999` | [DML Reference](sql/dml.en.md), sections 1 and 10; [兼容性差异清单](compatibility-differences.md) (Chinese only) |
+| The connection named by `KILL` does not exist | `Unknown thread id: 99999` | [DML Reference](sql/dml.en.md), sections 1 and 10; [Compatibility Differences](compatibility-differences.en.md) |
 
 ### 1105 / HY000: internal error, conflict, and resource exhausted
 
@@ -140,8 +140,8 @@ A label that is already used does not return 1062; it returns 1105 / HY000, see 
 | --- | --- | --- |
 | A value cannot be converted to the target type on write or in `CAST` | The message often contains `Cast error`, for example `Cast error: Can't cast value 128 to type Int8` or `Cannot cast string 'abc' to value of Int64 type` | [Data Types Reference](sql/types.en.md), sections 1, 3, and 12; [DML Reference](sql/dml.en.md), sections 1, 2.2, and 3 |
 | Integer out of range, `DECIMAL` out of precision, invalid calendar date | As above | [Data Types Reference](sql/types.en.md), sections 3, 5, and 8 |
-| Dropping a non-empty database without `FORCE` | `database '<database_name>' is not empty; drop the tables first or use FORCE` | [DDL Reference](sql/ddl.en.md), sections 1 and 2; [兼容性差异清单](compatibility-differences.md) (Chinese only) |
-| Query memory limit exceeded | `resource exhausted: query memory limit exceeded` | [兼容性差异清单](compatibility-differences.md) (Chinese only) |
+| Dropping a non-empty database without `FORCE` | `database '<database_name>' is not empty; drop the tables first or use FORCE` | [DDL Reference](sql/ddl.en.md), sections 1 and 2; [Compatibility Differences](compatibility-differences.en.md) |
+| Query memory limit exceeded | `resource exhausted: query memory limit exceeded` | [Compatibility Differences](compatibility-differences.en.md) |
 | A label that is already used, when exposed through the query protocol | `label '<label>' already used by txn <id> (<state>)` | [Loading Data with Stream Load](../user-guide/stream-load.en.md) |
 | `SELECT @@invalid.autocommit` | `Execution error: variable ["@@invalid", "autocommit"] has no type information` | [Session Variables and SET Reference](sql/variables.en.md), section 3.1 |
 
@@ -153,7 +153,7 @@ A label that is already used does not return 1062; it returns 1105 / HY000, see 
 | The target of `INSERT` is a view | `table 'demo.v1' not found` | [DML Reference](sql/dml.en.md), section 2.1 |
 | The target of `DROP TABLE`, `TRUNCATE TABLE`, or `ALTER TABLE` does not exist and `IF EXISTS` is not used; `DROP TABLE` on a view | — | [DDL Reference](sql/ddl.en.md), sections 1 and 5 |
 | The target of `DROP VIEW` does not exist and `IF EXISTS` is not used; `DESC` and `SHOW CREATE TABLE` on a view | — | [DDL Reference](sql/ddl.en.md), section 6 |
-| `COM_FIELD_LIST` on a view | — | [兼容性差异清单](compatibility-differences.md) (Chinese only) |
+| `COM_FIELD_LIST` on a view | — | [Compatibility Differences](compatibility-differences.en.md) |
 | Other `information_schema` views (for example `ROUTINES`, `PARAMETERS`) | — | [Connecting to Ferrolap](../user-guide/connect.en.md#information_schema) |
 
 ### 1193: unknown system variable (warning)
@@ -176,7 +176,7 @@ A label that is already used does not return 1062; it returns 1105 / HY000, see 
 | `REPLACE INTO` value count mismatch, duplicate column, missing primary-key column, `NOT NULL` column without a value | `REPLACE INTO expected 3 value(s) per row, got 2`, `duplicate REPLACE INTO column 'id'`, `REPLACE INTO requires primary-key column 'id'`, `REPLACE INTO requires a value for NOT NULL column '...'` | [DML Reference](sql/dml.en.md), section 6 |
 | `UPDATE` / `DELETE` involves a column of a restricted type, and the value written to that column or the value in the primary-key condition is not NULL. The statement returns 1210 even if the primary key does not exist, except when a `SET` value of `UPDATE` is a decimal literal, which returns 1235 (see the 1235 section). Only `pk = NULL` / `IN (NULL)` succeeds and affects 0 rows | `literal type mismatch for UPDATE/DELETE key or SET value` | [DML Reference](sql/dml.en.md), section 7; [Compatibility and Known Limitations](compatibility.en.md), section 5 |
 | Unsupported or invalid column type, invalid `DECIMAL` precision / scale, `VARCHAR` without a length, `CHAR(0)` | `column 'a' has unsupported or invalid type LARGEINT`, `column 'x' has unsupported or invalid type DECIMAL(39,0)` | [Data Types Reference](sql/types.en.md), sections 1, 5, 7, and 10; [DDL Reference](sql/ddl.en.md), section 3.1; [Compatibility and Known Limitations](compatibility.en.md), section 6 |
-| A sort key type is not allowed; `DUPLICATE KEY` is not the first K columns in definition order | `column 'amount' of type DECIMAL(18,2) cannot be used in DUPLICATE KEY`; `DUPLICATE KEY must match the first K columns in definition order` | [Data Types Reference](sql/types.en.md), section 11; [DDL Reference](sql/ddl.en.md), section 3.2; [Creating Tables and Table Models](../user-guide/tables.en.md), section 3; [兼容性差异清单](compatibility-differences.md) (Chinese only) |
+| A sort key type is not allowed; `DUPLICATE KEY` is not the first K columns in definition order | `column 'amount' of type DECIMAL(18,2) cannot be used in DUPLICATE KEY`; `DUPLICATE KEY must match the first K columns in definition order` | [Data Types Reference](sql/types.en.md), section 11; [DDL Reference](sql/ddl.en.md), section 3.2; [Creating Tables and Table Models](../user-guide/tables.en.md), section 3; [Compatibility Differences](compatibility-differences.en.md) |
 | Duplicate column names in one table; the column of `ADD COLUMN` already exists and `IF NOT EXISTS` is not used; the table would have no columns after the drop | `duplicate column 'c1'` | [DDL Reference](sql/ddl.en.md), sections 3, 4.1, and 4.2 |
 | A `PRIMARY KEY` column is not declared `NOT NULL` | `PRIMARY KEY column 'id' of type INT must be NOT NULL` | [DDL Reference](sql/ddl.en.md), section 3.3 |
 | Invalid `BUCKETS`; a column named by `HASH` does not exist or is repeated; unknown property name or invalid value | — | [DDL Reference](sql/ddl.en.md), sections 1, 3.4, and 3.5 |
@@ -207,7 +207,7 @@ A label that is already used does not return 1062; it returns 1105 / HY000, see 
 | A `DATE` year outside `1000`–`9999` in a result set; `CAST(... AS DATETIME)` | `DATE year 999 is outside the MySQL DATE range 1000-01-01 through 9999-12-31`, `This feature is not implemented: Unsupported SQL type DATETIME` | [Data Types Reference](sql/types.en.md), sections 1 and 8 |
 | Over the MySQL text protocol, `now()` or a time-only `str_to_date` as a result column | `result column type Time64(µs) has no MySQL text encoding in phase 0` | [MySQL-Compatible Functions](sql/functions.en.md) |
 | `COM_STMT_PREPARE` for a statement other than `SELECT` | — | [Compatibility and Known Limitations](compatibility.en.md), section 4; [Connecting to Ferrolap](../user-guide/connect.en.md#server-side-prepared-statements) |
-| `KILL MUTATION` | — | [兼容性差异清单](compatibility-differences.md) (Chinese only) |
+| `KILL MUTATION` | — | [Compatibility Differences](compatibility-differences.en.md) |
 | `SET GLOBAL`, `SET LOCAL`, unsupported `SET NAMES` forms, `SET datafusion.*` | `SET GLOBAL is unsupported in M2`, `SET supports session variable assignments and SET NAMES utf8mb4 in M2`, `SET of DataFusion configuration variables (datafusion.*) is unsupported` | [Session Variables and SET Reference](sql/variables.en.md), section 4.3 |
 | `SHOW VARIABLES WHERE ...` | `SHOW VARIABLES supports only a LIKE filter in M2` | [Session Variables and SET Reference](sql/variables.en.md), section 3.2 |
 
@@ -215,7 +215,7 @@ A label that is already used does not return 1062; it returns 1105 / HY000, see 
 
 | Case | Typical message | Source |
 | --- | --- | --- |
-| A running statement is interrupted by `KILL QUERY` or `KILL`; the connection can continue afterwards | `Query execution was interrupted` | [DML Reference](sql/dml.en.md), sections 1 and 10; [兼容性差异清单](compatibility-differences.md) (Chinese only) |
+| A running statement is interrupted by `KILL QUERY` or `KILL`; the connection can continue afterwards | `Query execution was interrupted` | [DML Reference](sql/dml.en.md), sections 1 and 10; [Compatibility Differences](compatibility-differences.en.md) |
 
 ### 3024 / HY000: statement execution timed out
 
@@ -223,7 +223,7 @@ A label that is already used does not return 1062; it returns 1105 / HY000, see 
 
 ## Related references
 
-- [Reference index](README.md)
+- [Reference index](README.en.md)
 - [DDL Reference](sql/ddl.en.md)
 - [DML Reference](sql/dml.en.md)
 - [Data Types Reference](sql/types.en.md)

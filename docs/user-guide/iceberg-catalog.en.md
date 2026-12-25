@@ -163,4 +163,4 @@ When an external catalog is unreachable, `information_schema` skips that catalog
 - [DDL Reference](../reference/sql/ddl.en.md), section 9
 - [HTTP API Reference](../reference/api/http.en.md)
 - [Error Code Summary](../reference/error-codes.en.md)
-- [User Guide Index](README.md)
+- [User Guide Index](README.en.md)

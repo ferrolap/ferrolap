@@ -326,5 +326,5 @@ Use `SELECT CONNECTION_ID()` to see the connection ID of the current connection,
 - [Tables and Table Models](../../user-guide/tables.en.md)
 - [Loading Data](../../user-guide/data-loading.en.md)
 - [Compatibility and Known Limitations](../compatibility.en.md)
-- [兼容性差异清单](../compatibility-differences.md) (Chinese only)
+- [Compatibility Differences](../compatibility-differences.en.md)
 - [术语表](../../glossary.md) (Chinese only)

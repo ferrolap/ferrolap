@@ -341,5 +341,5 @@ If the table does not exist, the statement returns 1146 / 42S02.
 
 - [Creating Tables and Table Models](../../user-guide/tables.en.md)
 - [兼容性与已知限制](../compatibility.md)
-- [兼容性差异清单](../compatibility-differences.md) (Chinese only)
+- [Compatibility Differences](../compatibility-differences.en.md)
 - [术语表](../../glossary.md)
