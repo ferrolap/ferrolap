@@ -102,7 +102,7 @@ TLS is not provided now. If your client tries TLS by default and the connection 
 mysql --protocol=TCP -h127.0.0.1 -P9030 -uroot --ssl-mode=DISABLED
 ```
 
-Some 9.x versions of the `mysql` client also need the `mysql_native_password` authentication plugin to be available. See [连接 Ferrolap](./connect.md) (Chinese only).
+Some 9.x versions of the `mysql` client also need the `mysql_native_password` authentication plugin to be available. See [Connecting to Ferrolap](./connect.en.md).
 
 After connecting, list the existing databases:
 
@@ -193,9 +193,9 @@ On success, the response is JSON with `Status` set to `Success`:
 {"TxnId":2,"Label":"orders_qs_001","Status":"Success","Message":"OK","NumberTotalRows":2,"NumberLoadedRows":2,"NumberFilteredRows":0,"NumberUnselectedRows":0,"LoadBytes":33,"LoadTimeMs":5,"TwoPhaseCommit":"false"}
 ```
 
-`TxnId` and `LoadTimeMs` vary between runs. The default CSV column separator is a tab; for a comma-separated file, add the header `column_separator: ,`. A `label` is an idempotency key that is unique within a database. If the same `label` is used again, `Status` is `Label Already Exists` and the data is not written again. See [用 Stream Load 导入数据](./stream-load.md) (Chinese only).
+`TxnId` and `LoadTimeMs` vary between runs. The default CSV column separator is a tab; for a comma-separated file, add the header `column_separator: ,`. A `label` is an idempotency key that is unique within a database. If the same `label` is used again, `Status` is `Label Already Exists` and the data is not written again. See [Loading Data with Stream Load](./stream-load.en.md).
 
-You can also read a local file with the `FILES()` table function, but `storage.files_allowed_dirs` must be set in the configuration first. See [用 FILES() 从表函数导入](./files-table-function.md) (Chinese only).
+You can also read a local file with the `FILES()` table function, but `storage.files_allowed_dirs` must be set in the configuration first. See [Loading Data with FILES()](./files-table-function.en.md).
 
 ## 6. Query
 
@@ -270,8 +270,8 @@ With the in-memory backend, which is used when `storage.backend` is omitted, the
 ## Related references
 
 - [单机部署](../ops/deployment.md) (Chinese only)
-- [连接 Ferrolap](./connect.md) (Chinese only)
-- [导入数据](./data-loading.md) (Chinese only)
-- [用 Stream Load 导入数据](./stream-load.md) (Chinese only)
-- [用 FILES() 从表函数导入](./files-table-function.md) (Chinese only)
+- [Connecting to Ferrolap](./connect.en.md)
+- [Loading Data](./data-loading.en.md)
+- [Loading Data with Stream Load](./stream-load.en.md)
+- [Loading Data with FILES()](./files-table-function.en.md)
 - [术语表](../glossary.md)

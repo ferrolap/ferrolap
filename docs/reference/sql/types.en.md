@@ -8,14 +8,14 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # Data Types Reference
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code.
+> The capabilities described in this document have the status "Merged to main, not yet released". It describes only behavior that exists in the code on main.
 
-This document lists the column types that phase 0 supports and does not support, their ranges and aliases, sort-key restrictions, conversion behavior on write, and the error codes returned over the MySQL protocol when they fail. Error codes are written as "error code / SQLSTATE".
+This document lists the column types that are supported and unsupported on main, their ranges and aliases, sort-key restrictions, conversion behavior on write, and the error codes returned over the MySQL protocol when they fail. Error codes are written as "error code / SQLSTATE".
 
 For `CREATE TABLE` syntax, see the [DDL Reference](./ddl.en.md). For writes and type conversion, see the [DML Reference](./dml.en.md). For sort keys and the Duplicate model, see [Tables and Table Models](../../user-guide/tables.en.md).
 
@@ -190,7 +190,7 @@ The sort key of a Duplicate table is set by `DUPLICATE KEY`, or by the default r
 
 When a type is not allowed, the statement returns 1210 / HY000 with a message such as `column 'amount' of type DECIMAL(18,2) cannot be used in DUPLICATE KEY`.
 
-`DECIMAL` is not allowed in a `PRIMARY KEY` even when `p = 38`; primary key columns must also be `NOT NULL`. Phase 0 cannot write to or query primary key tables; see the [DDL Reference](./ddl.en.md).
+`DECIMAL` is not allowed in a `PRIMARY KEY` even when `p = 38`; primary key columns must also be `NOT NULL`. Primary Key / Unique Key row-store tables can be written and queried; the status is "Merged to main, not yet released" (#198, #200); see section 3.3 of the [DDL Reference](./ddl.en.md).
 
 ```sql
 -- The default sort key includes amount; DECIMAL(18,2) is not allowed → 1210
@@ -227,5 +227,5 @@ CREATE TABLE t (a INT, b INT, c INT, d FLOAT);
 - [DML Reference](./dml.en.md)
 - [Tables and Table Models](../../user-guide/tables.en.md)
 - [Compatibility and Known Limitations](../compatibility.en.md)
-- [兼容性差异清单](../compatibility-differences.md) (Chinese only)
+- [Compatibility Differences](../compatibility-differences.en.md)
 - [术语表](../../glossary.md) (Chinese only)

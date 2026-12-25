@@ -404,3 +404,103 @@ fn show_load_rows(txns: &[TxnInfo]) -> Result<QueryOutput> {
         ("CreatedAtMs", created_at_ms, false),
     ]))
 }
+
+/// `SHOW COMPUTE NODES` 的固定列，按 `node_id` 升序。
+///
+/// 单机未注册节点时返回 0 行，列结构不变。状态取 `NodeState` 的实际变体名。
+pub(super) async fn show_compute_nodes(engine: &Engine) -> Result<QueryOutput> {
+    let nodes = engine.list_registered_nodes().await?;
+    let ids = nodes
+        .iter()
+        .map(|node| i64::try_from(node.node_id.0))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::internal("node id does not fit Int64"))?;
+    let states = nodes
+        .iter()
+        .map(|node| node_state_name(node.state))
+        .collect::<Vec<_>>();
+    let roles = nodes
+        .iter()
+        .map(|node| roles_text(node.roles))
+        .collect::<Vec<_>>();
+    let rpc = nodes
+        .iter()
+        .map(|node| node.addrs.rpc.clone())
+        .collect::<Vec<_>>();
+    let flight = nodes
+        .iter()
+        .map(|node| node.addrs.flight.clone())
+        .collect::<Vec<_>>();
+    let mysql = nodes
+        .iter()
+        .map(|node| node.addrs.mysql.clone())
+        .collect::<Vec<_>>();
+    let http = nodes
+        .iter()
+        .map(|node| node.addrs.http.clone())
+        .collect::<Vec<_>>();
+    let cpu = nodes
+        .iter()
+        .map(|node| i32::try_from(node.resources.cpu_cores))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::internal("cpu_cores does not fit Int32"))?;
+    let memory = nodes
+        .iter()
+        .map(|node| i64::try_from(node.resources.memory_bytes))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::internal("memory_bytes does not fit Int64"))?;
+    rows(RecordBatch::try_from_iter([
+        (
+            "NodeId",
+            Arc::new(arrow::array::Int64Array::from(ids)) as ArrayRef,
+        ),
+        ("State", Arc::new(StringArray::from(states)) as ArrayRef),
+        ("Roles", Arc::new(StringArray::from(roles)) as ArrayRef),
+        ("RpcAddr", Arc::new(StringArray::from(rpc)) as ArrayRef),
+        (
+            "FlightAddr",
+            Arc::new(StringArray::from(flight)) as ArrayRef,
+        ),
+        ("MysqlAddr", Arc::new(StringArray::from(mysql)) as ArrayRef),
+        ("HttpAddr", Arc::new(StringArray::from(http)) as ArrayRef),
+        (
+            "CpuCores",
+            Arc::new(arrow::array::Int32Array::from(cpu)) as ArrayRef,
+        ),
+        (
+            "MemoryBytes",
+            Arc::new(arrow::array::Int64Array::from(memory)) as ArrayRef,
+        ),
+    ]))
+}
+
+/// `NodeState` 的实际变体名，不合并、不改名。
+pub fn node_state_name(state: ferrolap_catalog::NodeState) -> &'static str {
+    match state {
+        ferrolap_catalog::NodeState::Joining => "Joining",
+        ferrolap_catalog::NodeState::Active => "Active",
+        ferrolap_catalog::NodeState::Draining => "Draining",
+        ferrolap_catalog::NodeState::Decommissioned => "Decommissioned",
+    }
+}
+
+fn roles_text(roles: ferrolap_catalog::RoleSet) -> String {
+    match (roles.metadata, roles.compute) {
+        (true, true) => "metadata,compute".to_owned(),
+        (true, false) => "metadata".to_owned(),
+        (false, true) => "compute".to_owned(),
+        (false, false) => String::new(),
+    }
+}
+
+impl Engine {
+    /// 读取 `NodeRegistry` 中的全部节点，按 `node_id` 升序。只读。
+    #[doc(hidden)]
+    pub async fn list_registered_nodes(&self) -> Result<Vec<ferrolap_catalog::NodeInfo>> {
+        let store: Arc<dyn ferrolap_catalog::MetaStore> = self.metadata_store();
+        let registry = ferrolap_catalog::NodeRegistry::new(Arc::new(store));
+        let mut nodes = registry.list_nodes().await?;
+        nodes.sort_by_key(|node| node.node_id);
+        Ok(nodes)
+    }
+}

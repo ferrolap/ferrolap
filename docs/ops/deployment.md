@@ -7,18 +7,18 @@ module: ops
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # 单机部署
 
-> 本文面向阶段 0，软件尚未发布。适用于里程碑 M8，只描述当前代码与示例配置中确实存在的行为。
+> 本文描述当前 `main` 上已合入、尚未发布的行为。软件尚未发布。适用于里程碑 M8 及之后已合入 `main` 的部署与配置，只描述当前代码与示例配置中确实存在的行为。尚未实现、计划提供的能力标为「规划中」。本文不表示 M8 通过，也不表示软件已发布。
 
 本文说明如何在一台机器上以单个 `ferrolapd` 进程部署 Ferrolap：构建与启动、配置项、环境变量、数据目录，以及安全注意事项。
 
 ## 1. 安全警告
 
-> **警告：阶段 0 不提供 TLS。不要把 Ferrolap 直接暴露到不可信网络。**
+> **警告：MySQL 协议端口和 HTTP 端口不提供 TLS。不要把 Ferrolap 直接暴露到不可信网络。**
 
 - **没有 TLS。** MySQL 协议端口和 HTTP 端口都只接受明文连接。MySQL 客户端请关闭 TLS（例如 `mysql` 客户端使用 `--ssl-mode=DISABLED`），见[连接 Ferrolap](../user-guide/connect.md)。
 - **默认只监听回环地址。** `server.listen_host` 默认为 `127.0.0.1`。MySQL 协议端口（`mysql.port`，默认 9030）和 HTTP 端口（`http.port`，默认 8030）都绑定在这一个地址上，没有单独的监听地址配置。
@@ -33,7 +33,7 @@ last_updated: 2026-12-15
 - **`listen_host` 必须是 IP 字面量。** 主机名（例如 `localhost`）不会被解析，启动时报 `listen_host "localhost" is not an IP address`。
 - **HTTP 接口没有独立的访问控制开关。** `GET /api/health` 与 `GET /metrics` 不需要认证；Stream Load、导入错误日志与 Compaction 入口按 HTTP Basic 认证校验同一组账户。HTTP 与 MySQL 协议共用 `listen_host`，因此改为非回环监听时，健康检查和指标也会对能访问该地址的客户端开放。
 
-如确需从其他机器访问，请先为**所有**账户设置非空密码，只把 `listen_host` 改到受信任的内网地址，并用防火墙或安全组限制来源。阶段 0 不建议生产使用。
+如确需从其他机器访问，请先为**所有**账户设置非空密码，只把 `listen_host` 改到受信任的内网地址，并用防火墙或安全组限制来源。当前不建议生产使用。
 
 ## 2. 构建与启动
 
@@ -168,15 +168,15 @@ mysql --protocol=TCP --host=127.0.0.1 --port=9030 --user=root --ssl-mode=DISABLE
 | `min_merge_count` | `4` | 一层最少合并文件数 |
 | `max_merge_count` | `16` | 单次最多合并文件数 |
 
-`[storage.s3]`：仅在 `backend = "s3"` 时使用，此时该段必填。阶段 0 中该后端只支持 `http` 端点，主要用于测试环境，不建议用于单机生产部署。
+`[storage.s3]`：仅在 `backend = "s3"` 时使用，此时该段必填。该后端接受 `http` 与 `https` 端点，主要用于测试环境，不建议用于单机生产部署。`https` 端点在 main 上已合入，尚未发布（#249）。
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `endpoint` | 无 | `http://host[:port]`，不带路径；`https` 端点拒绝启动 |
+| `endpoint` | 无 | `http://host[:port]` 或 `https://host[:port]`，不带路径；其他协议拒绝启动，报 `storage.s3.endpoint must start with http:// or https://`。`https` 端点会校验服务端证书，信任的根证书为内置的公开根证书集合，没有配置自定义 CA 证书的配置键，也没有跳过证书校验的开关 |
 | `bucket` | 无 | 桶名 |
 | `prefix` | `""` | 对象键前缀 |
 | `region` | `"us-east-1"` | 签名区域 |
-| `allow_http` | `false` | 非回环端点使用明文 `http` 时必须显式设为 `true` |
+| `allow_http` | `false` | 非回环端点使用明文 `http` 时必须显式设为 `true`；`https` 端点不受此项限制 |
 
 ### 3.5 `[query]`
 
@@ -202,7 +202,15 @@ mysql --protocol=TCP --host=127.0.0.1 --port=9030 --user=root --ssl-mode=DISABLE
 printf '%s' 'your-password' | openssl dgst -sha1 -binary | openssl dgst -sha1 | awk '{print toupper($NF)}'
 ```
 
-### 3.7 示例配置中当前不生效的键
+### 3.7 `[postgres]`
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 预留的配置键。设为 `true` 时服务拒绝启动，错误消息为 `refusing to start: [postgres] enabled=true is not implemented in phase 0` |
+
+示例配置 `conf/ferrolap.toml` 中该段的注释为 `reserved, phase 3`。保持默认值 `false` 或不写该段时，不影响启动。
+
+### 3.8 示例配置中当前不生效的键
 
 `conf/ferrolap.toml` 中还写有以下键和段。当前版本不读取它们，修改这些值不会改变服务行为：
 

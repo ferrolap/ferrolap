@@ -1847,6 +1847,7 @@ impl EmbeddedSession<'_> {
             ParsedStatement::InsertWithLabel { .. } => {
                 unreachable!("INSERT WITH LABEL is dispatched before run_query")
             }
+            ParsedStatement::ShowComputeNodes => show::show_compute_nodes(engine).await,
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
                     // USE database, or USE catalog.namespace for an external catalog.
@@ -2133,7 +2134,8 @@ impl EmbeddedSession<'_> {
             | ParsedStatement::ShowTableStatus(_)
             | ParsedStatement::ShowExternalCatalogs
             | ParsedStatement::ShowLoad(_)
-            | ParsedStatement::InsertWithLabel { .. } => {
+            | ParsedStatement::InsertWithLabel { .. }
+            | ParsedStatement::ShowComputeNodes => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
                 ));
@@ -2814,6 +2816,8 @@ mod float_cmp_tests;
 mod gui_compat_tests;
 #[cfg(test)]
 mod information_schema_tests;
+#[cfg(test)]
+mod issue268_row_dml_literal_tests;
 #[cfg(test)]
 mod jdbc_metadata_coverage_tests;
 #[cfg(test)]

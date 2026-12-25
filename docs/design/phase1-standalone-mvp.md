@@ -26,7 +26,7 @@
 | M0–M8 | 已完成并有验收记录（`docs/test/` 下的各里程碑验收记录）。M4-01 已按 #100 裁定改为通过（#126，`a20424a`）。#101、#121 所需的正式机型复测暂缓 |
 | M9（可选）Iceberg 只读 | 已以自研读取路径落地，未直接依赖 `iceberg` / `iceberg-datafusion` crate：M9-1A #197、M9-1B #199（引入 `apache-avro =0.23.0`），其后 M9-2A 至 M9-8A 陆续合入，最近一项为 M9-8A #249（`c975e3c`）。M9-9A 在途未合入。详见 `docs/design/m9-iceberg-slice-1.md` 至 `m9-iceberg-slice-9.md` |
 
-**M9 依赖方式与正文的差异**：正文 §4.2 依赖表与 §9 里程碑表把 M9 写作“基于 iceberg-rust 的只读外部 Catalog”，并以 iceberg-rust 与 arrow/parquet、DataFusion 版本对齐为前提。实际落地与此不同：M9 采用自研读取路径（`crates/ferrolap-query/src/iceberg/`），自行解析表元数据、manifest list 与 manifest，再复用既有 Parquet 读取；为读取 Avro 格式的 manifest，只新增了 `apache-avro =0.23.0`（M9-1B #199，由 `ferrolap-query` 依赖）。根 `Cargo.toml` 的 `[workspace.dependencies]` 中虽仍声明 `iceberg =0.11.0` 与 `iceberg-datafusion =0.11.0`，但没有任何成员 crate 引用，构建时不会引入。正文的原有表述保留不改，当前状态以本节为准。
+**M9 依赖方式**：M9 采用自研读取路径（`crates/ferrolap-query/src/iceberg/`），Iceberg 读取本身只新增了 `apache-avro =0.23.0`（M9-1B #199），M9-8A（#249）另为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`；正文 §4.2 依赖表与 §9 里程碑表已按此改写，自研原因与后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md`。
 
 ### 阶段 1 能力
 
@@ -116,7 +116,7 @@ Ferrolap 用 Rust 写一个 MPP OLAP 数据库，每个模块采用参考系统�
 - 自研 Cascades CBO（阶段 2 切默认；框架可在阶段 1 后半以影子模式起步，D4）。MVP 用 DataFusion 规则优化器，后期增加 DPhyp join 重排规则（D3）。写入期统计（含 NDV 草图）在 M4 写入，ANALYZE / 直方图在阶段 2。
 - 远端对象存储后端（S3 等）的生产化随阶段 1 的共享数据路线落地（多节点部署的前提）；数据块缓存（内存 / 磁盘）、资源组（Resource Group）、计算组（Compute Group）在阶段 3。MVP 的接口已按对象存储设计，S3 后端只在每日 CI 中做兼容性验证。
 - 物化视图：Dynamic Table 增量刷新和 SPJG 改写都在阶段 4。MVP 只提供快照差异接口（§5.3）。
-- 外部 Catalog：Iceberg 只读是可选的 M9，前提见 §9。
+- 外部 Catalog：Iceberg 只读是可选的 M9，已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`，落地情况见 §9。
 - 导入：`FILES()` 读 S3（含外部凭证 Secret，§10.1 A3）、Stream Load 两阶段提交（MVP 只预留接口）、**Routine Load**（Kafka，rdkafka 放在可选 feature 后面）在阶段 1；COPY INTO 与 Stage、多表原子导入（可选，§10.1 A4）以及 Broker Load 在阶段 2。阶段 0 先留下 Routine Load 的内存与调度规则和接口。
 - RBAC、TLS、审计日志；`ALTER TABLE ADD PARTITION`、动态分区；Time Travel SQL 语法。
 
@@ -322,7 +322,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | `openraft`（原列为预留） | 0.10.0（2026-11-10）；S1-C2（#225）起当前 `main` 为 `=0.10.2`，并接入 `openraft-rt-tokio =0.10.2` | 阶段 1 元数据服务 | MIT OR Apache-2.0（已核实）；1.0 之前 API 可能不兼容，版本策略见分布式元数据设计 MD3 |
 | 预留 `aes-gcm` | 0.11.1（RustCrypto，MSRV 1.85） | 阶段 1 外部凭证（Secret）的 AES-256-GCM 信封加密（§10.1 A3） | Apache-2.0 OR MIT（已核实） |
 | 可选 `rdkafka` | 0.39.0 | 阶段 1 Routine Load（Kafka），只在 `ferrolap-load` 的 feature `kafka` 下编译；阶段 0 预留 | MIT；默认链接内置的 librdkafka（BSD-2-Clause），开启 SASL/SSL 等 feature 时会引入系统库，启用前需按 §4.4 复核 |
-| 可选 `iceberg` / `iceberg-datafusion` | 0.11.0 | M9 Iceberg 只读 | **与当前选型冲突**：`iceberg` 0.11.0 要求 arrow/parquet `^58.4`，DataFusion 55.2 要求 `^59.2`；`iceberg-datafusion` 0.11.0 要求 datafusion `^54`；`iceberg` 0.11.0 的 MSRV 为 1.95，高于本项目的 1.94 |
+| 可选 `iceberg` / `iceberg-datafusion` | 0.11.0 | M9 Iceberg 只读 | **未采用，M9 改为自研只读路径**，原因见 `docs/design/m9-iceberg-slice-1.md`。未采用是因为与当前选型冲突：`iceberg` 0.11.0 要求 arrow/parquet `^58.4`，DataFusion 55.2 要求 `^59.2`；`iceberg-datafusion` 0.11.0 要求 datafusion `^54`；`iceberg` 0.11.0 的 MSRV 为 1.95，高于本项目的 1.94。根 `Cargo.toml` 的 `[workspace.dependencies]` 仍保留这两项 `=0.11.0` 声明，为后续评估换库预留，目前没有任何成员 crate 引用 |
 
 **直接依赖范围**（已决策，架构决策 决策 4，Wei，2026-11-13）：其他数据库项目自带的元数据服务和自维护的 iceberg-rust 分支不直接依赖。`opensrv` 与 `openraft` 可以直接依赖；阶段 0 允许 `opensrv-mysql` 的 git 依赖。Elastic-2.0 许可的代码一律不参考、不复制。
 
@@ -1039,7 +1039,7 @@ dir = "./log"
 | **M6 导入与数据 Compaction** | `ferrolap-load`（解码、列映射与 `where`、`strict_mode`、最小错误日志、导入准入与三层内存上限；调用 catalog 的 `TxnManager`；2PC 只预留接口）；`ferrolap-optimizer` 的 `DphypJoinReorder`（D3）；hash join 内存不足改 SMJ 重试（D9）；`ferrolap-http`（health、metrics、Stream Load、`_compact`）；`FILES()` 表函数（本地文件）；**size-tiered 数据 Compaction（默认关闭）**、`ADMIN COMPACT TABLE` 手动触发、`[storage.compaction]` 配置 | curl 示例可用；label 重复时返回 `Label Already Exists`；`timeout` 超过上限时被截断并返回 `Warnings`；导入 10GB CSV 时 RSS 不随文件大小线性增长；可导入 TPC-H 派生 SF10；进行中导入遇 `TRUNCATE` 时提交返回 `Conflict` 且表仍为空；开启 Compaction 后，连续多轮单行 Stream Load（每轮不超过文件数上限）不触发 `max_files_per_table`；关闭时行为与 M4 相同；手动触发与导入、查询并发时结果正确 |
 | **M7 兼容性补齐** | `COM_STMT_*` 和二进制协议；`information_schema`、BI 探测语句；可选 `ALTER TABLE ADD/DROP COLUMN`（只改元数据，读旧文件时补 NULL） | Go 驱动（默认配置）和 DBeaver 可用；JDBC 在 `useServerPrepStmts=true` 下测试通过 |
 | **M8 基准与发布** | benchmarks/ 脚本、自写的 TPC-H/SSB 建表语句与 SSB 转换脚本；TPC-H、SSB、ClickBench 的查询文本，以及 ClickBench hits 建表语句和数据集，都在运行时获取或生成，不入库；每日性能回归、部署文档、v0.1.0 发布说明 | TPC-H 派生 SF10、SSB SF10、ClickBench 43 条查询结果正确并产出基线；性能回归任务连续 7 天稳定 |
-| **M9（可选）Iceberg 只读** | 基于 iceberg-rust 的只读外部 Catalog | **前提**：iceberg-rust 发布支持 arrow/parquet 59.x 且 `iceberg-datafusion` 支持 DataFusion 55.x 的版本（0.11.0 仍为 arrow `^58.4`、datafusion `^54`），同时 MSRV 从 1.94 提高到至少 1.95（0.11.0 要求 1.95）；依赖未对齐则继续作为可选 M9 推迟，不自动纳入阶段 1（阶段 1 已含 HSAP v1）。只依赖上游 apache/iceberg-rust，不依赖自维护分支 |
+| **M9（可选）Iceberg 只读** | 自研只读路径的外部 Catalog | 已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`。原定**前提**是 iceberg-rust 发布支持 arrow/parquet 59.x 且 `iceberg-datafusion` 支持 DataFusion 55.x 的版本（0.11.0 仍为 arrow `^58.4`、datafusion `^54`），同时 MSRV 从 1.94 提高到至少 1.95（0.11.0 要求 1.95）；实际未采用 `iceberg` / `iceberg-datafusion`，Iceberg 读取本身只新增 `apache-avro =0.23.0`，M9-8A（#249）另为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`。M9 仍为可选项，不自动纳入阶段 1（阶段 1 已含 HSAP v1）。不依赖自维护的 iceberg-rust 分支。后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md` |
 
 依赖关系：M0 → M1 → M2 → {M3 → M4} 与 {M5} 并行 → M6（依赖 M4）→ M7（依赖 M5）→ M8。按 2~3 名全职 Rust 工程师估算，约需 12~16 周。
 
@@ -1081,7 +1081,7 @@ dir = "./log"
 | Q5 | opensrv-mysql 引入方式 | 阶段 0 允许直接 git 依赖，固定到提交 `de6178b2`（决策 4）；确实需要改动时再 fork 到项目组织。2026-11-27 授权在 `ferrolap-protocol-mysql` 激活该 pin，且必须 `default-features = false`；必要 fork 建议 `ferrolap/opensrv`，落地时把仓库与提交单独报一次授权。见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md) |
 | Q6 | 握手版本号 | 可配置，默认 `8.0.33-ferrolap`，不要拼产品版本号。产品版本放在 `@@version_comment`（或等同 Ferrolap 变量） |
 | Q7 | DataFusion 版本策略 | 跟随最新大版本，新版发布后 4 周内升级。允许直接依赖 DataFusion 的 crate：`ferrolap-query`、`ferrolap-storage-columnar`、`ferrolap-load`、`ferrolap-optimizer`，以及阶段 1 的 `ferrolap-exec`。`ferrolap-stats`、`types`、`catalog`、`storage-api`、`protocol`、`sql` 不得依赖 DataFusion（D13） |
-| Q8 | Iceberg | 作为可选里程碑 M9，前提见 §9 |
+| Q8 | Iceberg | 作为可选里程碑 M9，已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`，落地情况见 §9 |
 | Q9 | 默认端口 | 沿用 9030 / 8030，可配置 |
 | Q10 | 标识符大小写 | 先按 MySQL 兼容（库表名敏感、列名不敏感），通过按会话/协议选择的 `IdentifierPolicy` 为 PG 预留（§6.8） |
 | Q11 | 扩展数值类型 | 阶段 0 不支持 LARGEINT、无符号整数列、Decimal256 |

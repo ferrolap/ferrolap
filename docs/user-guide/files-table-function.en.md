@@ -173,6 +173,6 @@ SELECT * FROM FILES('path'='/var/lib/ferrolap/inbox/*.csv', 'format'='csv');
 
 - [Loading Data](./data-loading.en.md)
 - [Loading Data with Stream Load](./stream-load.en.md)
-- [与导入相关的 HTTP 入口](./http-interfaces.md) (Chinese only)
+- [HTTP Endpoints for Loading and Compaction](./http-interfaces.en.md)
 - [HTTP API Reference](../reference/api/http.en.md)
 - [Tables and Table Models](./tables.en.md)

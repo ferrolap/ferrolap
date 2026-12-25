@@ -49,10 +49,10 @@ The table below lists the load-related entry points and their status on the curr
 
 | Method | Intended use | Current status |
 | --- | --- | --- |
-| [用 Stream Load 导入数据](./stream-load.md) (Chinese only) | `PUT /api/{db}/{table}/_stream_load`, load CSV or JSON | `ferrolapd` listens on HTTP (default 8030). After Basic authentication it runs the load and returns a JSON `LoadResponse`. When `timeout` is omitted, `http.stream_load_default_timeout` is used. Concurrency is limited by `max_concurrent_loads`. Omitting `format` is treated as CSV. When there are filtered rows and the error detail file is written successfully, the response includes a relative `ErrorURL` |
+| [Loading Data with Stream Load](./stream-load.en.md) | `PUT /api/{db}/{table}/_stream_load`, load CSV or JSON | `ferrolapd` listens on HTTP (default 8030). After Basic authentication it runs the load and returns a JSON `LoadResponse`. When `timeout` is omitted, `http.stream_load_default_timeout` is used. Concurrency is limited by `max_concurrent_loads`. Omitting `format` is treated as CSV. When there are filtered rows and the error detail file is written successfully, the response includes a relative `ErrorURL` |
 | [Loading Data with FILES()](./files-table-function.en.md) | Local single-file CSV / Parquet / JSON / NDJSON via `INSERT ... SELECT` or a plain `SELECT` | `storage.files_allowed_dirs` must be configured. That list defaults to empty, and an empty list rejects `FILES()`. `column_separator` defaults to a tab. JSON / NDJSON are merged on `main` and not yet released (#233). The CSV options `skip_header` / `enclose` / `escape` are merged on `main` and not yet released (#246). Globs and URL / object-storage paths are **planned** |
-| [与导入相关的 HTTP 入口](./http-interfaces.md) (Chinese only); see also [HTTP API Reference](../reference/api/http.en.md) | `GET /api/health`, `GET /metrics` (default port 8030) | Exposed by the process. Health is a three-state JSON response; metrics include connection, query, and `stream_load` counters |
-| [数据 Compaction](./compaction.md) (Chinese only) | Off by default; can be triggered manually with SQL or HTTP | The config switch is wired and defaults to off; `enabled = true` starts background automatic compaction. SQL `ADMIN COMPACT TABLE` and HTTP `POST /api/{db}/{table}/_compact` are available, return immediately, and do not wait for the merge to finish |
+| [HTTP Endpoints for Loading and Compaction](./http-interfaces.en.md); see also [HTTP API Reference](../reference/api/http.en.md) | `GET /api/health`, `GET /metrics` (default port 8030) | Exposed by the process. Health is a three-state JSON response; metrics include connection, query, and `stream_load` counters |
+| [Data Compaction (Off by Default; Manual Trigger)](./compaction.en.md) | Off by default; can be triggered manually with SQL or HTTP | The config switch is wired and defaults to off; `enabled = true` starts background automatic compaction. SQL `ADMIN COMPACT TABLE` and HTTP `POST /api/{db}/{table}/_compact` are available, return immediately, and do not wait for the merge to finish |
 
 ## Planned and deferred
 
@@ -67,10 +67,10 @@ Automatic data compaction is implemented, but it is **off by default**. Set `ena
 
 ## Related references
 
-- [用 Stream Load 导入数据](./stream-load.md) (Chinese only)
-- [用 FILES() 从表函数导入](./files-table-function.md) (Chinese only)
-- [与导入相关的 HTTP 入口](./http-interfaces.md) (Chinese only)
-- [数据 Compaction](./compaction.md) (Chinese only)
+- [Loading Data with Stream Load](./stream-load.en.md)
+- [Loading Data with FILES()](./files-table-function.en.md)
+- [HTTP Endpoints for Loading and Compaction](./http-interfaces.en.md)
+- [Data Compaction (Off by Default; Manual Trigger)](./compaction.en.md)
 - [Connecting to Ferrolap](./connect.en.md)
 - [Quick Start](./quick-start.en.md)
 - [Creating Tables and Table Models](./tables.en.md)
