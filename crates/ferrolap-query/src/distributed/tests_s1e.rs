@@ -646,6 +646,7 @@ async fn compute_executor_uses_bound_snapshot_without_metastore() {
             }],
             bucket_scheme_version: BUCKET_SCHEME_V1,
             pushdown: ScanPushDown::default(),
+            row_visibility: None,
             cancel: CancellationToken::new(),
         })
         .await
@@ -694,6 +695,7 @@ async fn parquet_and_mem_ipc_scan_on_shared_store() {
             ],
             bucket_scheme_version: BUCKET_SCHEME_V1,
             pushdown: ScanPushDown::default(),
+            row_visibility: None,
             cancel: CancellationToken::new(),
         })
         .await
@@ -791,6 +793,7 @@ async fn multi_compute_gather_matches_single_node_rows() {
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: None,
         })
         .collect();
     let dist = dispatcher
@@ -809,6 +812,7 @@ async fn multi_compute_gather_matches_single_node_rows() {
             files: scan_files,
             bucket_scheme_version: BUCKET_SCHEME_V1,
             pushdown: ScanPushDown::default(),
+            row_visibility: None,
             cancel: CancellationToken::new(),
         })
         .await
@@ -902,6 +906,7 @@ async fn hash_partition_routes_same_key_to_same_partition() {
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: None,
         })
         .collect();
     let result = dispatcher
@@ -1032,6 +1037,7 @@ async fn distributed_group_sum_matches_single_node() {
             },
             node: a.node_id,
             files: a.files.clone(),
+            row_visibility: None,
         })
         .collect();
     let dist = dispatcher
@@ -1070,6 +1076,7 @@ async fn distributed_group_sum_matches_single_node() {
             ],
             bucket_scheme_version: BUCKET_SCHEME_V1,
             pushdown: ScanPushDown::default(),
+            row_visibility: None,
             cancel: CancellationToken::new(),
         })
         .await
@@ -1251,6 +1258,7 @@ async fn real_leaf_failure_cancels_sibling_tasks() {
             },
             node: *node,
             files: vec![file.clone()],
+            row_visibility: None,
         })
         .collect();
     let dispatcher = InProcessDispatcher::new(executors, Arc::new(LocalChannelExchange::new(4)));
@@ -1297,4 +1305,211 @@ async fn dispatcher_cancel_is_query_scoped() {
     h.send_batch(batch_from_rows(&[Some(1)], &[Some(1)], &[Some("x")]))
         .await
         .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// S1-E8: SegmentBatchReader row-visibility capability & ComputeExecutor path
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn s1e8_default_reader_does_not_support_row_visibility_and_refuses_read_file_fallback() {
+    use crate::distributed::compute::SegmentBatchReader;
+    use crate::distributed::plan::RowVisibilityContext;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use std::sync::atomic::AtomicUsize;
+
+    struct ReadFileOnlyReader {
+        read_file_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SegmentBatchReader for ReadFileOnlyReader {
+        async fn read_file(
+            &self,
+            _file: &ScanFileRef,
+        ) -> ferrolap_common::Result<Vec<datafusion::arrow::array::RecordBatch>> {
+            self.read_file_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let seg_path = "db_1/tbl_1/data/seg.row";
+    store
+        .put(
+            &object_store::path::Path::from(seg_path),
+            object_store::PutPayload::from(bytes::Bytes::from_static(b"dummy")),
+        )
+        .await
+        .unwrap();
+
+    let reader = Arc::new(ReadFileOnlyReader {
+        read_file_calls: AtomicUsize::new(0),
+    });
+    assert!(!reader.supports_row_visibility());
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let visibility = RowVisibilityContext {
+        schema: Arc::clone(&schema),
+        pk_index_files: vec![ScanFileRef {
+            path: "db_1/tbl_1/data/idx.pkidx".into(),
+            size: 10,
+            bucket_id: 0,
+            format: ferrolap_storage_api::SegmentFormatId::PkIndexV0,
+        }],
+    };
+    let err = reader
+        .read_visible_files(&[ScanFileRef::row_segment(seg_path, 5, 1)], &visibility)
+        .await
+        .unwrap_err();
+    assert_eq!(*err.kind(), ferrolap_common::ErrorKind::Unsupported);
+
+    let exec = ComputeExecutor::with_reader("c1", Arc::clone(&store), Arc::clone(&reader) as _);
+    assert!(!exec.supports_row_visibility());
+    let err = exec
+        .execute_scan(ComputeExecRequest {
+            query_id: QueryId(801),
+            fragment_id: FragmentId(0),
+            snapshot: TableSnapshotRef {
+                table_id: TableId(1),
+                version: Version(1),
+                snapshot_path: "snap/1".into(),
+                schema_version: 1,
+            },
+            files: vec![ScanFileRef::row_segment(seg_path, 5, 1)],
+            bucket_scheme_version: BUCKET_SCHEME_V1,
+            pushdown: ScanPushDown::default(),
+            row_visibility: Some(visibility),
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(*err.kind(), ferrolap_common::ErrorKind::Unsupported);
+    assert_eq!(
+        reader.read_file_calls.load(Ordering::SeqCst),
+        0,
+        "must never fall back to bare read_file when row_visibility is Some"
+    );
+}
+
+#[tokio::test]
+async fn s1e8_compute_executor_visibility_path_applies_pushdown_and_dedups_files() {
+    use crate::distributed::compute::SegmentBatchReader;
+    use crate::distributed::plan::RowVisibilityContext;
+    use datafusion::arrow::array::{Int64Array, RecordBatch};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use std::sync::Mutex;
+
+    struct VisibilityStubReader {
+        seen_files: Mutex<Vec<Vec<String>>>,
+        batch: RecordBatch,
+    }
+
+    #[async_trait::async_trait]
+    impl SegmentBatchReader for VisibilityStubReader {
+        async fn read_file(
+            &self,
+            _file: &ScanFileRef,
+        ) -> ferrolap_common::Result<Vec<RecordBatch>> {
+            panic!("read_file must not be called on visibility scan");
+        }
+
+        fn supports_row_visibility(&self) -> bool {
+            true
+        }
+
+        async fn read_visible_files(
+            &self,
+            files: &[ScanFileRef],
+            _visibility: &RowVisibilityContext,
+        ) -> ferrolap_common::Result<Vec<RecordBatch>> {
+            self.seen_files
+                .lock()
+                .unwrap()
+                .push(files.iter().map(|f| f.path.clone()).collect());
+            Ok(vec![self.batch.clone()])
+        }
+    }
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let seg_path = "db_1/tbl_1/data/seg1.row";
+    store
+        .put(
+            &object_store::path::Path::from(seg_path),
+            object_store::PutPayload::from(bytes::Bytes::from_static(b"row")),
+        )
+        .await
+        .unwrap();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("grp", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int64Array::from(vec![10, 20, 10])),
+            Arc::new(Int64Array::from(vec![100, 200, 300])),
+        ],
+    )
+    .unwrap();
+    let reader = Arc::new(VisibilityStubReader {
+        seen_files: Mutex::new(Vec::new()),
+        batch,
+    });
+    let exec = ComputeExecutor::with_reader("c1", Arc::clone(&store), Arc::clone(&reader) as _);
+    assert!(exec.supports_row_visibility());
+
+    let res = exec
+        .execute_scan(ComputeExecRequest {
+            query_id: QueryId(802),
+            fragment_id: FragmentId(0),
+            snapshot: TableSnapshotRef {
+                table_id: TableId(1),
+                version: Version(1),
+                snapshot_path: "snap/1".into(),
+                schema_version: 1,
+            },
+            files: vec![
+                ScanFileRef::row_segment(seg_path, 3, 1),
+                ScanFileRef::row_segment(seg_path, 3, 1), // duplicate path
+                ScanFileRef::row_segment("db_1/tbl_1/data/missing.row", 3, 2),
+            ],
+            bucket_scheme_version: BUCKET_SCHEME_V1,
+            pushdown: ScanPushDown {
+                projection: Some(vec![0, 2]),
+                filter_i64_eq: Some((1, 10)),
+            },
+            row_visibility: Some(RowVisibilityContext {
+                schema: Arc::clone(&schema),
+                pk_index_files: vec![ScanFileRef {
+                    path: "db_1/tbl_1/data/idx.pkidx".into(),
+                    size: 10,
+                    bucket_id: 0,
+                    format: ferrolap_storage_api::SegmentFormatId::PkIndexV0,
+                }],
+            }),
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(res.present_paths, vec![seg_path.to_owned()]);
+    assert_eq!(
+        res.missing_paths,
+        vec!["db_1/tbl_1/data/missing.row".to_owned()]
+    );
+    let seen = reader.seen_files.lock().unwrap();
+    assert_eq!(seen.as_slice(), &[vec![seg_path.to_owned()]]);
+    assert_eq!(res.batches.len(), 1);
+    assert_eq!(res.batches[0].num_columns(), 2);
+    assert_eq!(res.batches[0].num_rows(), 2);
+    let vals = res.batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(vals.values(), &[100, 300]);
 }

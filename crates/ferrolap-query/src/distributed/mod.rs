@@ -40,8 +40,8 @@ pub use ops::{
     partial_group_sum_i64, partition_batches,
 };
 pub use plan::{
-    BoundScanPlan, ScanAssignment, ScanFileRef, TableSnapshotRef, bind_scan_plan,
-    group_planned_files_by_bucket,
+    BoundScanPlan, RowVisibilityContext, ScanAssignment, ScanFileRef, TableSnapshotRef,
+    bind_scan_plan, group_planned_files_by_bucket,
 };
 pub use shuffle::{
     batch_row_fingerprints, concat_batches, filter_i64_eq, hash_partition_batch, project_batch,
