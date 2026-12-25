@@ -21,6 +21,8 @@
 
 #![deny(missing_docs)]
 
+pub mod cluster;
+
 use std::cell::Cell;
 use std::error::Error as _;
 use std::fmt;
@@ -671,6 +673,7 @@ fn open_columnar_engine_with_ops(
     objects: Arc<dyn ObjectStore>,
     ops: Arc<ferrolap_common::OpsMetrics>,
 ) -> Result<Engine> {
+    let row_ops = Arc::clone(&ops);
     Engine::open_with_ops(
         config,
         metadata.clone(),
@@ -684,7 +687,10 @@ fn open_columnar_engine_with_ops(
                 .with_max_retries(config.storage.commit_max_retries);
             // S1-F1：行存接入同一进程快照缓存，并与行存 INSERT 唯一键复检
             // 共用 serving 缓存（仅复用已解码的不可变 PkIndex 文件）。
-            let row = RowFormat::with_snapshot_cache(metadata.clone(), Arc::clone(&cache));
+            // S1-F4：行存 serving 缓存接入进程运维计数，指标随 /metrics 输出。
+            let row_cache = ferrolap_storage_row::RowServingCache::new(Arc::clone(&cache))
+                .with_ops_metrics(row_ops);
+            let row = RowFormat::with_serving_cache(metadata.clone(), Arc::new(row_cache));
             let committer = RowInsertUniqueCommitter::with_serving_cache(
                 Arc::new(columnar_committer),
                 metadata,

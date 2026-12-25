@@ -455,13 +455,17 @@ async fn csv_default_is_tab_and_keeps_the_first_row() {
     assert_eq!(err.kind(), &ErrorKind::InvalidArgument);
     assert_eq!(err.message(), msg::COLUMN_SEPARATOR_ONE_BYTE);
 
-    let err = expect_err(
-        session
-            .execute_sql(
-                "SELECT * FROM FILES('path'='/tmp/a.csv', 'format'='csv', 'skip_header'='1')",
-            )
-            .await,
-    );
-    assert_eq!(err.kind(), &ErrorKind::Unsupported);
-    assert_eq!(err.message(), msg::unsupported_argument("skip_header"));
+    // S1-L3 起 skip_header 是受支持的 CSV 参数。
+    let headed = allowed.join("headed.csv");
+    write_text(&headed, "id\tnote\n8\tcomma\n");
+    let batch = rows(
+        &session,
+        &format!(
+            "SELECT column_1, column_2 FROM FILES('path'='{}', 'format'='csv', 'skip_header'='1')",
+            headed.display()
+        ),
+    )
+    .await;
+    assert_eq!(texts(&batch, 0), vec!["8"]);
+    assert_eq!(texts(&batch, 1), vec!["comma"]);
 }
