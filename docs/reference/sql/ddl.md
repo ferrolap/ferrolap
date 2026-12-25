@@ -112,7 +112,7 @@ CREATE TABLE orders (id BIGINT, name VARCHAR(64), amount DECIMAL(18, 2)) DUPLICA
 
 `PRIMARY KEY` 和 `UNIQUE KEY` 表可以建表，`SHOW CREATE TABLE` 也会还原写下的键子句。
 
-- 省略 `orientation` 时，`PRIMARY KEY` 和 `UNIQUE KEY` 表默认为 `row`。这类主键模型 / 唯一键模型行存表可以写入和查询，按主键的 `UPDATE`、`DELETE` 和 `REPLACE INTO` 见 [DML 参考](./dml.md)。
+- 省略 `orientation` 时，`PRIMARY KEY` 和 `UNIQUE KEY` 表默认为 `row`。这类主键 / 唯一键行存表可以写入和查询，按主键的 `UPDATE`、`DELETE` 和 `REPLACE INTO` 见 [DML 参考](./dml.md)。
 - 显式写 `PROPERTIES ("orientation"="column")` 的 `PRIMARY KEY` 或 `UNIQUE KEY` 表可以建表，但查询返回 1235 / 42000，消息为 `column orientation with primary key / unique key tables is not implemented`；写入也返回 1235 / 42000，消息为 `column orientation with primary key / unique key table writes is not implemented`。
 - `PRIMARY KEY` 列必须写 `NOT NULL`，否则返回 1210 / HY000，消息形如 `PRIMARY KEY column 'id' of type INT must be NOT NULL`。
 - 主键列的类型限制见[类型参考](./types.md)第 11 节。

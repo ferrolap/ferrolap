@@ -77,8 +77,8 @@ BI 探测语句回放是经 Connector/J 的 `Statement` 执行的，不是由 DB
 
 | 能力 | 当前行为 | 详见 |
 | --- | --- | --- |
-| 主键模型 / 唯一键模型的行存表 | 可以建表、写入和查询；`INSERT` 重复键返回 1062 / 23000 | [DDL 参考](./sql/ddl.md)第 3.3 节、[DML 参考](./sql/dml.md)第 5 节 |
-| 按主键的 `UPDATE`、`DELETE` | 在主键模型 / 唯一键模型的行存表上，按完整的主键等值谓词修改或删除；`DELETE` 在单列主键上还可以用 `IN`，`UPDATE` 目前只支持单个等值主键 | [DML 参考](./sql/dml.md)第 7 节 |
+| 主键 / 唯一键的行存表 | 可以建表、写入和查询；`INSERT` 重复键返回 1062 / 23000 | [DDL 参考](./sql/ddl.md)第 3.3 节、[DML 参考](./sql/dml.md)第 5 节 |
+| 按主键的 `UPDATE`、`DELETE` | 在主键 / 唯一键的行存表上，按完整的主键等值谓词修改或删除；`DELETE` 在单列主键上还可以用 `IN`，`UPDATE` 目前只支持单个等值主键 | [DML 参考](./sql/dml.md)第 7 节 |
 | `REPLACE INTO` | 按主键的真 UPSERT，只支持 `VALUES` | [DML 参考](./sql/dml.md)第 6 节 |
 | `FILES()` 的 JSON / NDJSON | `format='json'` 或 `format='ndjson'` | [DML 参考](./sql/dml.md)第 4 节 |
 | `FILES()` CSV 的 `skip_header`、`enclose`、`escape` | 可用于 `format='csv'` | [DML 参考](./sql/dml.md)第 4 节 |
@@ -93,7 +93,7 @@ BI 探测语句回放是经 Connector/J 的 `Statement` 执行的，不是由 DB
 | --- | --- | --- |
 | TLS | 不提供 | 客户端关闭 TLS，只在可信网络中使用，见[单机部署](../ops/deployment.md) |
 | 用户与权限语句（`CREATE USER`、`GRANT` 等）、基于角色的权限控制 | 返回 1235 | 在配置文件的 `[[auth.users]]` 中配置账户 |
-| 明细表上的 `UPDATE`、`DELETE`，以及不按完整主键谓词定位的 `UPDATE`、`DELETE` | 返回 1235 | 在主键模型 / 唯一键模型的行存表上按主键 `UPDATE` 或 `DELETE`，见 [DML 参考](./sql/dml.md)第 7 节 |
+| 明细表上的 `UPDATE`、`DELETE`，以及不按完整主键谓词定位的 `UPDATE`、`DELETE` | 返回 1235 | 在主键 / 唯一键的行存表上按主键 `UPDATE` 或 `DELETE`，见 [DML 参考](./sql/dml.md)第 7 节 |
 | `INSERT OVERWRITE` | 返回 1235 | 先 `TRUNCATE TABLE`，再 `INSERT` 或导入 |
 | `INSERT ... WITH LABEL` | 解析失败 | 需要 label 幂等时使用 Stream Load 的 `label` 请求头 |
 | `LOAD DATA LOCAL INFILE` | 解析失败 | 使用 [Stream Load](../user-guide/stream-load.md)，或 [`INSERT ... SELECT ... FROM FILES()`](../user-guide/files-table-function.md) |

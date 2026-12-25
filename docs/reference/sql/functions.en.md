@@ -8,7 +8,7 @@ module: query
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-25
+last_updated: 2026-12-26
 ---
 
 # MySQL-Compatible Functions

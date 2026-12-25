@@ -16,7 +16,7 @@ last_updated: 2026-12-26
 
 本文列出 main 上支持和不支持的数据操作语句（DML），以及事务语句和 `KILL`，并给出出错时经 MySQL 协议返回的错误码。错误码写成「错误码 / SQLSTATE」。
 
-可以写入**明细（Duplicate）且列存（`orientation=column`）**的表，以及**主键模型 / 唯一键模型的行存表**（`PRIMARY KEY` 或 `UNIQUE KEY`，`orientation=row`）。主键模型 / 唯一键模型的行存表还支持按主键的 `UPDATE`、`DELETE` 和 `REPLACE INTO`，见第 6、7 节。`INSERT OVERWRITE` 不支持。
+可以写入**明细模型（Duplicate）且列存（`orientation=column`）**的表，以及**主键 / 唯一键的行存表**（`PRIMARY KEY` 或 `UNIQUE KEY`，`orientation=row`）。主键 / 唯一键的行存表还支持按主键的 `UPDATE`、`DELETE` 和 `REPLACE INTO`，见第 6、7 节。`INSERT OVERWRITE` 不支持。
 
 本文示例使用下面的库和表：
 
@@ -39,7 +39,7 @@ CREATE TABLE orders (id BIGINT, name VARCHAR(64), amount DECIMAL(18, 2)) DUPLICA
 | 1054 / 42S22 | 列不存在 | 列清单中的列不存在 |
 | 1105 / HY000 | 内部错误 | 值无法转换为列的类型 |
 | 1235 / 42000 | 不支持 | `INSERT OVERWRITE`、不满足条件的 `UPDATE` / `DELETE` / `REPLACE INTO`、写入不支持的表模型等 |
-| 1062 / 23000 | 主键或唯一键重复 | 向主键模型 / 唯一键模型的行存表 `INSERT` 已存在的键 |
+| 1062 / 23000 | 主键或唯一键重复 | 向主键 / 唯一键的行存表 `INSERT` 已存在的键 |
 | 1094 / HY000 | 连接不存在 | `KILL` 指定的连接不存在 |
 | 1317 / 70100 | 查询被中断 | 正在执行的语句被 `KILL QUERY` 或 `KILL` 中断 |
 
@@ -190,7 +190,7 @@ REPLACE INTO [库名.]表名 [(列名 [, ...])] VALUES (值 [, ...]) [, (值 [, 
 
 `REPLACE INTO` 是按主键的真 UPSERT：主键已存在时整行覆盖，不存在时插入。
 
-- 只支持主键模型 / 唯一键模型的行存表（`PRIMARY KEY` 或 `UNIQUE KEY`，`orientation=row`）。对其它表执行时返回 1235 / 42000，消息为 `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`，或 `UPDATE/DELETE/REPLACE by primary key requires orientation=row`。
+- 只支持主键 / 唯一键的行存表（`PRIMARY KEY` 或 `UNIQUE KEY`，`orientation=row`）。对其它表执行时返回 1235 / 42000，消息为 `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`，或 `UPDATE/DELETE/REPLACE by primary key requires orientation=row`。
 - 必须写 `INTO`，并且只支持 `VALUES`。`REPLACE INTO ... SELECT` 返回 1235 / 42000，消息为 `REPLACE INTO ... SELECT is unsupported in this slice`。不写 `INTO` 的 `REPLACE 表名 ...` 无法解析，返回 1064 / 42000。
 - `VALUES` 中只支持字面量：整数、字符串、布尔值和 NULL。
 - 省略列清单时，每一行按列定义顺序给出全部列。写了列清单时，必须列出全部主键列；没有列出的其它可空列写入 NULL。
@@ -221,7 +221,7 @@ UPDATE [库名.]表名 SET 列名 = 字面量 [, ...] WHERE 主键谓词;
 DELETE FROM [库名.]表名 WHERE 主键谓词;
 ```
 
-`UPDATE` 和 `DELETE` 只支持主键模型 / 唯一键模型的行存表，并且只能按主键定位行。
+`UPDATE` 和 `DELETE` 只支持主键 / 唯一键的行存表，并且只能按主键定位行。
 
 - 目标表不是 `orientation=row` 的 `PRIMARY KEY` 或 `UNIQUE KEY` 表时返回 1235 / 42000，消息为 `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`，或 `UPDATE/DELETE/REPLACE by primary key requires orientation=row`。明细表上的 `UPDATE` 和 `DELETE` 因此返回 1235 / 42000。
 - `WHERE` 必须是完整的主键谓词：每个主键列都有一个与字面量的等值比较，各条件用 `AND` 连接；单列主键还可以写 `主键列 IN (字面量 [, ...])`。其它谓词返回 1235 / 42000，消息为 `UPDATE/DELETE requires a complete primary-key equality or IN predicate`。
