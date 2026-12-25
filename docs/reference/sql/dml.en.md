@@ -165,7 +165,7 @@ The statement above succeeded and wrote 2 rows after `/tmp/ferrolap-dml` was add
 | `skip_header` is not a non-negative integer | 1210 / HY000 | `FILES() skip_header must be a non-negative integer` |
 | `enclose` or `escape` is not exactly one byte | 1210 / HY000 | `FILES() enclose must be exactly one byte` |
 
-For other loading methods, see [导入数据](../../user-guide/data-loading.md) (Chinese only).
+For other loading methods, see [Loading Data](../../user-guide/data-loading.en.md).
 
 ## 5. Primary key tables, unique key tables, and tables that cannot be written
 
@@ -321,7 +321,7 @@ Use `SELECT CONNECTION_ID()` to see the connection ID of the current connection,
 
 - [DDL Reference](./ddl.en.md)
 - [Tables and Table Models](../../user-guide/tables.en.md)
-- [导入数据](../../user-guide/data-loading.md) (Chinese only)
+- [Loading Data](../../user-guide/data-loading.en.md)
 - [Compatibility and Known Limitations](../compatibility.en.md)
 - [兼容性差异清单](../compatibility-differences.md) (Chinese only)
 - [术语表](../../glossary.md) (Chinese only)

@@ -36,14 +36,14 @@ The table lists only clients and versions that have test or probe records in the
 
 | Client | Version in records | Recorded result | Connection requirements | Records |
 | --- | --- | --- | --- | --- |
-| `mysql` command-line client | 8.4.13.1 | Can connect and run `SELECT 1` | `--protocol=TCP`, `--ssl-mode=DISABLED` | [连接 Ferrolap](../user-guide/connect.md); [M5 验收记录](../test/m5-acceptance.md) §2 |
-| `mysql` command-line client | 9.7.4.1 | With default settings, the client reports 2059 after receiving AuthSwitch and cannot connect. It can connect once a `mysql_native_password` plugin directory is provided; on top of that, when the first login packet is forced to `caching_sha2_password`, it can also connect through AuthSwitch alone | Add `--plugin-dir=<directory containing mysql_native_password.so>`, and disable TLS | [M5 验收记录](../test/m5-acceptance.md) §1 (M5-03), §3; [连接 Ferrolap](../user-guide/connect.md) |
-| Connector/J | 8.4.0, 9.7.0 | Text protocol probes passed; the BI probe statement replay ran 9 statements successfully on each version; prepared statement lifecycle cases with `useServerPrepStmts=true` were 4 passed / 0 failed on each version; the prepared statement type matrix retest and gap test raised no errors | `sslMode=DISABLED`; the tested connection string also included `readOnlyPropagatesToServer=false` | [连接 Ferrolap](../user-guide/connect.md); `tests/clients/bi_probe_replay_rerun/RESULTS.zh.md`; `tests/clients/jdbc_prepared_probe_rerun/RESULTS.zh.md`; `tests/clients/prepared_type_probe_impl_retest/`, `tests/clients/prepared_type_probe_gaps/` |
-| Connector/J | 26.10.0 | Non-gating comparison version; the recorded scope is text protocol probes, and it does not replace 9.7.0 | `sslMode=DISABLED` | [连接 Ferrolap](../user-guide/connect.md); [M5 验收记录](../test/m5-acceptance.md) §2 |
+| `mysql` command-line client | 8.4.13.1 | Can connect and run `SELECT 1` | `--protocol=TCP`, `--ssl-mode=DISABLED` | [Connecting to Ferrolap](../user-guide/connect.en.md); [M5 验收记录](../test/m5-acceptance.md) §2 |
+| `mysql` command-line client | 9.7.4.1 | With default settings, the client reports 2059 after receiving AuthSwitch and cannot connect. It can connect once a `mysql_native_password` plugin directory is provided; on top of that, when the first login packet is forced to `caching_sha2_password`, it can also connect through AuthSwitch alone | Add `--plugin-dir=<directory containing mysql_native_password.so>`, and disable TLS | [M5 验收记录](../test/m5-acceptance.md) §1 (M5-03), §3; [Connecting to Ferrolap](../user-guide/connect.en.md) |
+| Connector/J | 8.4.0, 9.7.0 | Text protocol probes passed; the BI probe statement replay ran 9 statements successfully on each version; prepared statement lifecycle cases with `useServerPrepStmts=true` were 4 passed / 0 failed on each version; the prepared statement type matrix retest and gap test raised no errors | `sslMode=DISABLED`; the tested connection string also included `readOnlyPropagatesToServer=false` | [Connecting to Ferrolap](../user-guide/connect.en.md); `tests/clients/bi_probe_replay_rerun/RESULTS.zh.md`; `tests/clients/jdbc_prepared_probe_rerun/RESULTS.zh.md`; `tests/clients/prepared_type_probe_impl_retest/`, `tests/clients/prepared_type_probe_gaps/` |
+| Connector/J | 26.10.0 | Non-gating comparison version; the recorded scope is text protocol probes, and it does not replace 9.7.0 | `sslMode=DISABLED` | [Connecting to Ferrolap](../user-guide/connect.en.md); [M5 验收记录](../test/m5-acceptance.md) §2 |
 | Connector/J | 8.2.0 | Appears in records only as the driver used by the DBeaver GUI smoke test; there is no separate probe record | — | `tests/clients/gui_smoke_status_rerun/RESULTS.zh.md` |
-| PyMySQL | 1.2.4 | Can connect, and the character set initialization probe passed; connection through the AuthSwitch path is recorded | `ssl_disabled=True` | [连接 Ferrolap](../user-guide/connect.md); [M5 验收记录](../test/m5-acceptance.md) §2, §3 |
-| mysqlclient | 2.3.2, linked against the 8.4.13.1 client library | Connection probe passed | `ssl_mode="DISABLED"` | [连接 Ferrolap](../user-guide/connect.md); [M5 验收记录](../test/m5-acceptance.md) §2 |
-| mysqlclient | 2.3.2, linked against the 9.7.4.1 client library | Same as the 9.7.4.1 command-line client: reports 2059 with default settings; can connect after `LIBMYSQL_PLUGIN_DIR` points to the plugin directory | `LIBMYSQL_PLUGIN_DIR=<plugin directory>`, `ssl_mode="DISABLED"` | [M5 验收记录](../test/m5-acceptance.md) §3; [连接 Ferrolap](../user-guide/connect.md) |
+| PyMySQL | 1.2.4 | Can connect, and the character set initialization probe passed; connection through the AuthSwitch path is recorded | `ssl_disabled=True` | [Connecting to Ferrolap](../user-guide/connect.en.md); [M5 验收记录](../test/m5-acceptance.md) §2, §3 |
+| mysqlclient | 2.3.2, linked against the 8.4.13.1 client library | Connection probe passed | `ssl_mode="DISABLED"` | [Connecting to Ferrolap](../user-guide/connect.en.md); [M5 验收记录](../test/m5-acceptance.md) §2 |
+| mysqlclient | 2.3.2, linked against the 9.7.4.1 client library | Same as the 9.7.4.1 command-line client: reports 2059 with default settings; can connect after `LIBMYSQL_PLUGIN_DIR` points to the plugin directory | `LIBMYSQL_PLUGIN_DIR=<plugin directory>`, `ssl_mode="DISABLED"` | [M5 验收记录](../test/m5-acceptance.md) §3; [Connecting to Ferrolap](../user-guide/connect.en.md) |
 | Go `go-sql-driver/mysql` | v1.9.2, default configuration (`interpolateParams=true` not set) | Server-side prepared statement cases: 7 passed / 0 failed; parameter binding and result decoding raised no errors in the type matrix retest and gap test | — | `tests/clients/go_prepared_probe/RESULTS.zh.md`; `tests/clients/prepared_type_probe_impl_retest/`; [M7 验收记录](../test/m7-acceptance.md) §3 |
 | DBeaver Community | 26.3.0, driver Connector/J 8.2.0 | In the latest GUI manual smoke test, connecting, browsing databases and tables, viewing columns, and running a query all succeeded. The connection initialization log still records failures to read `information_schema.KEYWORDS` and plugin information, which did not prevent these four steps | — | `tests/clients/gui_smoke_status_rerun/RESULTS.zh.md`; [M7 验收记录](../test/m7-acceptance.md) §3 |
 
@@ -70,7 +70,7 @@ The BI probe statement replay was executed through Connector/J `Statement`, not 
 - `COM_STMT_PREPARE`, `COM_STMT_EXECUTE`, and `COM_STMT_CLOSE` are implemented. `COM_STMT_PREPARE` currently accepts only `SELECT`; other statement types return 1235 / 42000. `EXECUTE` returns results as binary rows.
 - `COM_STMT_RESET` and `COM_STMT_SEND_LONG_DATA` return 1047 / 08S01, and the connection can still be used afterwards. `COM_STMT_EXECUTE` also returns 1047 / 08S01 when the statement ID is unknown or already closed.
 - `COM_CHANGE_USER` and `COM_RESET_CONNECTION` return 1047 / 08S01.
-- For parameter type limitations, see [连接 Ferrolap](../user-guide/connect.md#服务端预处理语句) (Chinese only).
+- For parameter type limitations, see [Server-side prepared statements](../user-guide/connect.en.md#server-side-prepared-statements) in Connecting to Ferrolap.
 
 ## 5. Merged capabilities
 
@@ -97,7 +97,7 @@ Unsupported statements usually return 1235 / 42000, and the error message names 
 | `UPDATE`, `DELETE` on a Duplicate table, and `UPDATE`, `DELETE` that do not locate rows by a complete primary-key predicate | Returns 1235 | Use primary-key `UPDATE` or `DELETE` on a Primary Key / Unique Key row-store table; see section 7 of the [DML Reference](./sql/dml.en.md) |
 | `INSERT OVERWRITE` | Returns 1235 | Run `TRUNCATE TABLE` first, then `INSERT` or load |
 | `INSERT ... WITH LABEL` | Parse failure | When label idempotency is needed, use the `label` header of Stream Load |
-| `LOAD DATA LOCAL INFILE` | Parse failure | Use [Stream Load](../user-guide/stream-load.md) or [`INSERT ... SELECT ... FROM FILES()`](../user-guide/files-table-function.md) (both Chinese only) |
+| `LOAD DATA LOCAL INFILE` | Parse failure | Use [Stream Load](../user-guide/stream-load.en.md) or [`INSERT ... SELECT ... FROM FILES()`](../user-guide/files-table-function.en.md) |
 | Wildcards and URL / object storage paths in `FILES()` | Fails | Read one local CSV, Parquet, JSON, or NDJSON file at a time |
 | Stream Load two-phase commit (status: "Deferred", #110) | The `two_phase_commit: true` header returns unsupported | Use the normal single commit |
 | `PARTITION BY`, `TRUNCATE ... PARTITION` | Returns 1235 | Create tables without partitions |
@@ -123,12 +123,12 @@ The following are differences that users encounter more often. For the full list
 | FLOAT / DOUBLE text display | Uses the shortest decimal representation |
 | `SELECT @@max_allowed_packet` | Always returns 67108864 |
 | `SHOW WARNINGS` | Returns three columns, `Level`, `Code`, and `Message`. For example, after a `SET` of an unknown system variable succeeds, `SHOW WARNINGS` returns one row: `Warning`, `1193`, `Unknown system variable '...'` |
-| `STRING` and similar types as sort keys | Cannot be used in `DUPLICATE KEY`; see [建表与表模型](../user-guide/tables.md) |
+| `STRING` and similar types as sort keys | Cannot be used in `DUPLICATE KEY`; see [Creating Tables and Table Models](../user-guide/tables.en.md) |
 
 ## Related references
 
 - [兼容性差异清单](./compatibility-differences.md) (Chinese only)
-- [连接 Ferrolap](../user-guide/connect.md) (Chinese only)
-- [建表与表模型](../user-guide/tables.md)
+- [Connecting to Ferrolap](../user-guide/connect.en.md)
+- [Creating Tables and Table Models](../user-guide/tables.en.md)
 - [单机部署](../ops/deployment.md) (Chinese only)
 - [术语表](../glossary.md)

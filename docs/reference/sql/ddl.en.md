@@ -107,7 +107,7 @@ CREATE TABLE orders (id BIGINT, name VARCHAR(64), amount DECIMAL(18, 2));
 CREATE TABLE orders (id BIGINT, name VARCHAR(64), amount DECIMAL(18, 2)) DUPLICATE KEY (id);
 ```
 
-For details, see [建表与表模型](../../user-guide/tables.md).
+For details, see [Creating Tables and Table Models](../../user-guide/tables.en.md).
 
 ### 3.3 PRIMARY KEY and UNIQUE KEY
 
@@ -337,7 +337,7 @@ If the table does not exist, the statement returns 1146 / 42S02.
 
 ## Related references
 
-- [建表与表模型](../../user-guide/tables.md)
+- [Creating Tables and Table Models](../../user-guide/tables.en.md)
 - [兼容性与已知限制](../compatibility.md)
 - [兼容性差异清单](../compatibility-differences.md) (Chinese only)
 - [术语表](../../glossary.md)
