@@ -983,6 +983,28 @@ async fn push_encoding_failure_is_reported_and_not_treated_as_success() {
     let err = result.expect_err("encoding failure must not be reported as push success");
     assert_ne!(err.kind(), &ErrorKind::Cancelled);
 
+    // 失败标记携带原始编码错误信息，do_get 应把它透出给协调端。
+    let bridge = FlightExchangeBridge::new(FlightExchangeClient::new());
+    let (_, outcome) = tokio::time::timeout(
+        Duration::from_secs(10),
+        drain_remote_receiver(
+            &bridge,
+            &server.endpoint(),
+            query_id,
+            ticket,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("do_get must not hang");
+    let get_err = outcome.expect_err("encoding failure must make do_get fail");
+    assert!(
+        get_err.message().contains(err.message()),
+        "do_get error {:?} should carry original encoding error {:?}",
+        get_err.message(),
+        err.message()
+    );
+
     server.shutdown().await.unwrap();
 }
 
@@ -1030,5 +1052,237 @@ async fn sender_bridge_cancels_local_handle_on_encoding_failure() {
         .unwrap_err();
     assert_eq!(local_err.kind(), &ErrorKind::Cancelled);
 
+    server.shutdown().await.unwrap();
+}
+
+/// 通过桥接收端拉取，直到 Eos 或出错；返回 (收到的批次, 结束结果)。
+async fn drain_remote_receiver(
+    bridge: &FlightExchangeBridge,
+    addr: &str,
+    query_id: QueryId,
+    ticket: ExchangeTicket,
+    cancel: CancellationToken,
+) -> (Vec<RecordBatch>, ferrolap_common::Result<()>) {
+    let receiver = bridge.open_remote_receiver(query_id, addr.to_string(), ticket, 4, cancel);
+    let mut local_rx = receiver.handle.take_receiver().await.unwrap();
+    let mut batches = Vec::new();
+    loop {
+        match receiver.handle.recv_message(&mut local_rx).await {
+            Ok(Some(RecordBatchMessage::Batch(b))) => batches.push(b),
+            Ok(Some(RecordBatchMessage::Eos)) | Ok(None) => break,
+            Err(err) => {
+                // 拉取失败时桥接任务会取消本地句柄，recv_message 可能先看到取消；
+                // 以拉取任务本身的结果为准，保留服务端返回的原始错误。
+                let task = receiver.task.await.unwrap();
+                return (batches, task.and(Err(err)));
+            }
+        }
+    }
+    let task = receiver.task.await.unwrap();
+    (batches, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_sender_without_any_message_makes_do_get_fail() {
+    // B1：取得发送句柄后不发送任何批次和 Eos，直接丢弃。do_get 必须以错误结束，
+    // 不能把该分区当作正常的空分区。
+    for i in 0..20u64 {
+        let server = FlightExchangeServerHandle::bind(loopback_addr())
+            .await
+            .unwrap();
+        let bridge = FlightExchangeBridge::new(FlightExchangeClient::new());
+        let query_id = QueryId(800 + i);
+        let fragment_id = FragmentId(1);
+        let cancel = CancellationToken::new();
+        server
+            .service()
+            .register_channel_default(query_id, fragment_id, 0, CancellationToken::new())
+            .await
+            .unwrap();
+        let ticket = ExchangeTicket::new(query_id, fragment_id, 0, NodeId(1), 1);
+        let sender =
+            bridge.open_remote_sender(query_id, server.endpoint(), ticket, 4, cancel.clone());
+        drop(sender.handle);
+        let _ = tokio::time::timeout(Duration::from_secs(10), sender.task)
+            .await
+            .expect("push task must finish");
+
+        let (batches, outcome) = tokio::time::timeout(
+            Duration::from_secs(10),
+            drain_remote_receiver(
+                &bridge,
+                &server.endpoint(),
+                query_id,
+                ticket,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("do_get must not hang");
+        let err = outcome.expect_err(&format!(
+            "iteration {i}: dropped sender without Eos must make do_get fail, got {} batches",
+            batches.len()
+        ));
+        assert_eq!(err.kind(), &ErrorKind::Internal, "iteration {i}: {err:?}");
+        assert!(
+            err.message()
+                .contains("sender dropped before sending any batch or Eos"),
+            "iteration {i}: {}",
+            err.message()
+        );
+        assert!(batches.is_empty());
+        server.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_sender_after_batches_without_eos_makes_do_get_fail() {
+    // 发送若干批次后不发 Eos 就丢弃句柄：do_get 必须以错误结束。
+    let server = FlightExchangeServerHandle::bind(loopback_addr())
+        .await
+        .unwrap();
+    let bridge = FlightExchangeBridge::new(FlightExchangeClient::new());
+    let query_id = QueryId(830);
+    let fragment_id = FragmentId(1);
+    let cancel = CancellationToken::new();
+    server
+        .service()
+        .register_channel_default(query_id, fragment_id, 0, CancellationToken::new())
+        .await
+        .unwrap();
+    let ticket = ExchangeTicket::new(query_id, fragment_id, 0, NodeId(1), 1);
+    let sender = bridge.open_remote_sender(query_id, server.endpoint(), ticket, 4, cancel.clone());
+    sender.handle.send_batch(make_batch(0, 3)).await.unwrap();
+    drop(sender.handle);
+    let _ = tokio::time::timeout(Duration::from_secs(10), sender.task)
+        .await
+        .expect("push task must finish");
+    let (_, outcome) = tokio::time::timeout(
+        Duration::from_secs(10),
+        drain_remote_receiver(
+            &bridge,
+            &server.endpoint(),
+            query_id,
+            ticket,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("do_get must not hang");
+    let err = outcome.expect_err("sender dropped without Eos must make do_get fail");
+    assert_eq!(err.kind(), &ErrorKind::Internal, "{err:?}");
+    assert!(
+        err.message().contains("sender ended without sending Eos"),
+        "{}",
+        err.message()
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_do_put_without_end_marker_makes_do_get_fail() {
+    // 原始 do_put 客户端发送描述符和数据后直接关闭请求流，不附加任何结束标记：
+    // do_get 必须以错误结束。
+    use arrow_flight::encode::FlightDataEncoderBuilder;
+    use futures::TryStreamExt;
+
+    for with_data in [false, true] {
+        let server = FlightExchangeServerHandle::bind(loopback_addr())
+            .await
+            .unwrap();
+        let bridge = FlightExchangeBridge::new(FlightExchangeClient::new());
+        let query_id = QueryId(if with_data { 841 } else { 840 });
+        let fragment_id = FragmentId(1);
+        server
+            .service()
+            .register_channel_default(query_id, fragment_id, 0, CancellationToken::new())
+            .await
+            .unwrap();
+        let ticket = ExchangeTicket::new(query_id, fragment_id, 0, NodeId(1), 1);
+
+        let channel = Endpoint::from_shared(format!("http://{}", server.endpoint()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut raw = FlightServiceClient::new(channel);
+        let descriptor = ticket.to_descriptor().unwrap();
+        let outbound: Vec<arrow_flight::FlightData> = if with_data {
+            FlightDataEncoderBuilder::new()
+                .with_flight_descriptor(Some(descriptor))
+                .build(futures::stream::iter(vec![Ok(make_batch(0, 3))]))
+                .try_collect()
+                .await
+                .unwrap()
+        } else {
+            vec![arrow_flight::FlightData {
+                flight_descriptor: Some(descriptor),
+                ..Default::default()
+            }]
+        };
+        let resp = raw.do_put(futures::stream::iter(outbound)).await;
+        if let Ok(resp) = resp {
+            let mut acks = resp.into_inner();
+            while let Ok(Some(_)) = acks.message().await {}
+        }
+
+        let (_, outcome) = tokio::time::timeout(
+            Duration::from_secs(10),
+            drain_remote_receiver(
+                &bridge,
+                &server.endpoint(),
+                query_id,
+                ticket,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("do_get must not hang");
+        let err = outcome.expect_err(&format!(
+            "with_data={with_data}: do_put stream without end marker must make do_get fail"
+        ));
+        assert_eq!(err.kind(), &ErrorKind::Internal, "{err:?}");
+        assert!(
+            err.message().contains("ended before its completion marker"),
+            "with_data={with_data}: {}",
+            err.message()
+        );
+        server.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_eos_without_batches_is_a_normal_empty_stream() {
+    // 正常空分区：显式发送 Eos，do_get 正常结束。
+    let server = FlightExchangeServerHandle::bind(loopback_addr())
+        .await
+        .unwrap();
+    let bridge = FlightExchangeBridge::new(FlightExchangeClient::new());
+    let query_id = QueryId(850);
+    let fragment_id = FragmentId(1);
+    let cancel = CancellationToken::new();
+    server
+        .service()
+        .register_channel_default(query_id, fragment_id, 0, CancellationToken::new())
+        .await
+        .unwrap();
+    let ticket = ExchangeTicket::new(query_id, fragment_id, 0, NodeId(1), 1);
+    let sender = bridge.open_remote_sender(query_id, server.endpoint(), ticket, 4, cancel.clone());
+    sender.handle.send_eos().await.unwrap();
+    sender.task.await.unwrap().unwrap();
+    let (batches, outcome) = tokio::time::timeout(
+        Duration::from_secs(10),
+        drain_remote_receiver(
+            &bridge,
+            &server.endpoint(),
+            query_id,
+            ticket,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("do_get must not hang");
+    outcome.expect("explicit Eos must end do_get normally");
+    assert!(batches.iter().all(|b| b.num_rows() == 0));
     server.shutdown().await.unwrap();
 }

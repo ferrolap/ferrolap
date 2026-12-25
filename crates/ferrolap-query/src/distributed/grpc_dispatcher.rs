@@ -994,7 +994,7 @@ impl FragmentControlService {
                 }) {
                     // 推送失败：取消该查询在本节点的 Flight 通道，使协调端 `do_get` 以错误结束而不是悬挂。
                     if *err.kind() != ErrorKind::Cancelled {
-                        flight_for_task.cancel_query(query_id).await;
+                        flight_for_task.fail_query(query_id, &err).await;
                     }
                 }
             }));
@@ -3094,7 +3094,18 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("iteration {i}: query hung"));
             match outcome {
-                Err(_) => {}
+                Err(err) => {
+                    assert_eq!(
+                        err.kind(),
+                        &ErrorKind::Internal,
+                        "iteration {i}: unexpected error kind: {err:?}"
+                    );
+                    assert!(
+                        err.message().contains("flight exchange schema mismatch"),
+                        "iteration {i}: error should carry schema mismatch cause: {}",
+                        err.message()
+                    );
+                }
                 Ok(res) => {
                     let rows: usize = res.gathered.iter().map(|b| b.num_rows()).sum();
                     panic!("iteration {i}: encoding failure returned Ok with {rows} rows");
@@ -3113,6 +3124,114 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(flight.service().pending_channel_count().await, 0);
+
+        handle.shutdown().await;
+        let _ = flight.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flight_publish_schema_mismatch_with_odd_batch_first_returns_internal_error() {
+        // 非阻塞项：schema 不同的批次在第一位，后面是正常批次。
+        // 以前 Flight 路径按第一个批次的 schema 解码，可能丢列且不报错。
+        // 现在编码前检查 schema 一致性，重复 25 次都必须返回 Internal 且带 schema mismatch。
+        let store: SharedObjectStore = Arc::new(InMemory::new());
+        let normal = i64_batch(&[1, 2, 3], &[1, 1, 2], &[10, 20, 30]);
+        let other_schema = Arc::new(Schema::new(vec![Field::new(
+            "other",
+            DataType::Int64,
+            false,
+        )]));
+        let odd = RecordBatch::try_new(
+            other_schema,
+            vec![Arc::new(Int64Array::from(vec![7i64, 8]))],
+        )
+        .unwrap();
+        let payload = vec![0xABu8; 64 * 1024];
+        let rows = 24usize;
+        let big_schema = Arc::new(Schema::new(vec![Field::new(
+            "blob",
+            DataType::Binary,
+            false,
+        )]));
+        let big = RecordBatch::try_new(
+            big_schema,
+            vec![Arc::new(BinaryArray::from_vec(vec![
+                payload.as_slice();
+                rows
+            ]))],
+        )
+        .unwrap();
+        let file = put_mem_ipc(&store, "data/mismatch-first.ipc", &big).await;
+        assert!(file.size > CONTROL_INLINE_THRESHOLD_BYTES);
+
+        let reader = Arc::new(MismatchedSchemaReader {
+            first: odd,
+            second: normal,
+        });
+        let executor = Arc::new(ComputeExecutor::with_reader(
+            "c1",
+            Arc::clone(&store),
+            reader,
+        ));
+        let flight = crate::distributed::flight_exchange::FlightExchangeServerHandle::bind(
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let handle = FragmentControlServerHandle::start_on_with_flight(
+            executor,
+            None,
+            Some((flight.service().clone(), flight.endpoint())),
+        )
+        .await
+        .unwrap();
+        let dispatcher =
+            GrpcFragmentDispatcher::new(HashMap::from([(NodeId(1), handle.addr().to_string())]));
+        dispatcher.set_flight_addr(NodeId(1), flight.endpoint());
+
+        let snapshot = TableSnapshotRef {
+            table_id: TableId(1),
+            version: Version(1),
+            snapshot_path: "snap/1".into(),
+            schema_version: 1,
+        };
+        let repeats = 25u64;
+        for i in 0..repeats {
+            let qid = QueryId(20_000 + i);
+            let (dag, assignments) = build_gather(
+                qid,
+                snapshot.clone(),
+                vec![(NodeId(1), vec![file.clone()])],
+                ScanPushDown::default(),
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+                match dispatcher.exec(qid, &dag, &assignments).await {
+                    Ok(h) => h.join().await,
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("iteration {i}: query hung"));
+            match outcome {
+                Err(err) => {
+                    assert_eq!(
+                        err.kind(),
+                        &ErrorKind::Internal,
+                        "iteration {i}: unexpected error kind: {err:?}"
+                    );
+                    assert!(
+                        err.message().contains("flight exchange schema mismatch"),
+                        "iteration {i}: error should carry schema mismatch cause: {}",
+                        err.message()
+                    );
+                }
+                Ok(res) => {
+                    let rows: usize = res.gathered.iter().map(|b| b.num_rows()).sum();
+                    panic!("iteration {i}: schema mismatch returned Ok with {rows} rows");
+                }
+            }
+        }
+        assert!(flight.service().do_put_stream_count() >= repeats);
 
         handle.shutdown().await;
         let _ = flight.shutdown().await;
