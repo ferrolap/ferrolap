@@ -403,7 +403,10 @@ impl IcebergRestClient {
 
         let base = base_uri.trim().trim_end_matches('/').to_owned();
         let api_root = rest_api_root(&base);
-        let warehouse = properties.get("warehouse").cloned().filter(|v| !v.is_empty());
+        let warehouse = properties
+            .get("warehouse")
+            .cloned()
+            .filter(|v| !v.is_empty());
         let mut http_connector = HttpConnector::new();
         http_connector.set_nodelay(true);
         http_connector.set_connect_timeout(Some(Duration::from_secs(5)));
@@ -455,6 +458,10 @@ impl IcebergRestClient {
     /// Configured base URI without a trailing slash.
     pub fn base_uri(&self) -> &str {
         &self.base
+    }
+
+    pub(crate) fn warehouse(&self) -> Option<&str> {
+        self.warehouse.as_deref()
     }
 
     /// Fingerprint of auth + TLS properties for cache reuse checks.
@@ -585,7 +592,9 @@ impl IcebergRestClient {
         }
         match &self.auth {
             RestAuth::None => self.fetch_config_once(&url, None).await,
-            RestAuth::StaticToken(token) => self.fetch_config_once(&url, Some(token.as_str())).await,
+            RestAuth::StaticToken(token) => {
+                self.fetch_config_once(&url, Some(token.as_str())).await
+            }
             RestAuth::OAuth2(mgr) => {
                 let token = mgr.get_token().await?;
                 match self.fetch_config_once_status(&url, Some(&token)).await? {
@@ -593,7 +602,10 @@ impl IcebergRestClient {
                     ConfigOutcome::NotFound => Ok(None),
                     ConfigOutcome::Unauthorized => {
                         let refreshed = mgr.force_refresh(&token).await?;
-                        match self.fetch_config_once_status(&url, Some(&refreshed)).await? {
+                        match self
+                            .fetch_config_once_status(&url, Some(&refreshed))
+                            .await?
+                        {
                             ConfigOutcome::Ok(prefix) => Ok(prefix),
                             ConfigOutcome::NotFound => Ok(None),
                             ConfigOutcome::Unauthorized => Err(Error::new(
@@ -684,7 +696,7 @@ impl IcebergRestClient {
         }
         if !status.is_success() {
             return Err(Error::internal(format!(
-                "REST Catalog /v1/config HTTP {status}: {}",
+                "REST Catalog HTTP {status} (/v1/config): {}",
                 truncate_error_body(&body)
             )));
         }
@@ -695,6 +707,7 @@ impl IcebergRestClient {
     }
 
     async fn get_json(&self, path: &str) -> Result<Value> {
+        let _ = self.ensure_prefix().await?;
         match &self.auth {
             RestAuth::None => self.get_json_once(path, None).await,
             RestAuth::StaticToken(token) => self.get_json_once(path, Some(token.as_str())).await,
@@ -906,7 +919,13 @@ fn truncate_error_body(body: &[u8]) -> String {
 /// Design rule: if the last path segment is exactly `v1`, `root = base`; otherwise
 /// `root = {base}/v1`. This avoids `/v1/v1/...` when `base_uri` already ends with `/v1`.
 fn rest_api_root(base: &str) -> String {
-    if base.rsplit('/').next() == Some("v1") {
+    let path = base
+        .parse::<Uri>()
+        .ok()
+        .map(|uri| uri.path().to_owned())
+        .unwrap_or_default();
+    let trimmed_path = path.trim_end_matches('/');
+    if !trimmed_path.is_empty() && trimmed_path.rsplit('/').next() == Some("v1") {
         base.to_owned()
     } else {
         format!("{base}/v1")
@@ -915,19 +934,25 @@ fn rest_api_root(base: &str) -> String {
 
 /// Normalize and percent-encode a REST Catalog prefix from `/v1/config`.
 fn normalize_rest_prefix(raw: &str) -> Result<Option<String>> {
-    let trimmed = raw.trim().trim_matches('/');
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::invalid_argument(format!(
+            "Iceberg REST Catalog prefix {raw:?} is invalid"
+        )));
+    }
+    let trimmed = raw.trim_matches('/');
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.contains("..")
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+    if trimmed.contains("..") {
         return Err(Error::invalid_argument(format!(
             "Iceberg REST Catalog prefix {raw:?} is invalid"
         )));
     }
     let segments: Vec<&str> = trimmed.split('/').collect();
-    if segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
         return Err(Error::invalid_argument(format!(
             "Iceberg REST Catalog prefix {raw:?} contains an illegal path segment"
         )));
@@ -937,7 +962,7 @@ fn normalize_rest_prefix(raw: &str) -> Result<Option<String>> {
             .iter()
             .map(|s| percent_encode(s))
             .collect::<Vec<_>>()
-            .join("/")
+            .join("/"),
     ))
 }
 
@@ -1042,20 +1067,44 @@ mod tests {
 
     #[test]
     fn m9_9a_rest_api_root_joining_rules() {
-        assert_eq!(rest_api_root("http://127.0.0.1:8181/v1"), "http://127.0.0.1:8181/v1");
-        assert_eq!(rest_api_root("http://127.0.0.1:8181"), "http://127.0.0.1:8181/v1");
-        assert_eq!(rest_api_root("http://127.0.0.1:8181/v10"), "http://127.0.0.1:8181/v10/v1");
         assert_eq!(
-            normalize_rest_prefix("tenant_a/catalog_1").unwrap(),
+            rest_api_root("http://127.0.0.1:8181/v1"),
+            "http://127.0.0.1:8181/v1"
+        );
+        assert_eq!(
+            rest_api_root("http://127.0.0.1:8181/api/v1"),
+            "http://127.0.0.1:8181/api/v1"
+        );
+        assert_eq!(
+            rest_api_root("http://127.0.0.1:8181"),
+            "http://127.0.0.1:8181/v1"
+        );
+        assert_eq!(rest_api_root("http://v1"), "http://v1/v1");
+        assert_eq!(
+            rest_api_root("http://127.0.0.1:8181/v10"),
+            "http://127.0.0.1:8181/v10/v1"
+        );
+        assert_eq!(
+            normalize_rest_prefix("/tenant_a/catalog_1/").unwrap(),
             Some("tenant_a/catalog_1".to_owned())
         );
+        for bad in ["../escape", "a/../b", " tenant_a", "a\nb", "a//b", "a/./b"] {
+            assert_eq!(
+                normalize_rest_prefix(bad).unwrap_err().kind(),
+                &ErrorKind::InvalidArgument,
+                "{bad:?}"
+            );
+        }
+        let both: Value =
+            serde_json::json!({"overrides":{"prefix":"over"},"defaults":{"prefix":"def"}});
         assert_eq!(
-            normalize_rest_prefix("../escape").unwrap_err().kind(),
-            &ErrorKind::InvalidArgument
+            extract_config_prefix(&both).unwrap(),
+            Some("over".to_owned())
         );
+        let def_only: Value = serde_json::json!({"defaults":{"prefix":"def"}});
         assert_eq!(
-            normalize_rest_prefix("a/../b").unwrap_err().kind(),
-            &ErrorKind::InvalidArgument
+            extract_config_prefix(&def_only).unwrap(),
+            Some("def".to_owned())
         );
     }
 

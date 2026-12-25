@@ -4,7 +4,6 @@
 //! `$snapshots` / `$refs` / `$history` 只读当前 metadata.json；
 //! `$manifests` / `$files` / `$partitions` 只读 manifest list / manifest 清单，绝不读取数据或 delete Parquet 文件。
 
-
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -102,14 +101,7 @@ pub fn snapshots_table(
     table_label: &str,
     metadata: &IcebergTableMetadata,
 ) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("committed_at", utc_microsecond_type(), true),
-        Field::new("snapshot_id", DataType::Int64, false),
-        Field::new("parent_id", DataType::Int64, true),
-        Field::new("operation", DataType::Utf8, true),
-        Field::new("manifest_list", DataType::Utf8, true),
-        Field::new("summary", DataType::Utf8, true),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::Snapshots);
     // snapshots 以 BTreeMap 按 snapshot-id 升序存放。
     let mut committed_at = Vec::with_capacity(metadata.snapshots.len());
     let mut snapshot_ids = Vec::with_capacity(metadata.snapshots.len());
@@ -156,11 +148,7 @@ pub fn snapshots_table(
 /// 列：`name`、`type`、`snapshot_id`；按 `name` 升序。只输出这一只读子集，
 /// 不输出引用的保留策略等其他属性。
 pub fn refs_table(metadata: &IcebergTableMetadata) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("name", DataType::Utf8, false),
-        Field::new("type", DataType::Utf8, true),
-        Field::new("snapshot_id", DataType::Int64, false),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::Refs);
     // refs 以 BTreeMap 按名称升序存放。
     let names: Vec<String> = metadata.refs.keys().cloned().collect();
     let types: Vec<Option<String>> = metadata.refs.values().map(|r| r.ref_type.clone()).collect();
@@ -187,12 +175,7 @@ pub fn history_table(
     table_label: &str,
     metadata: &IcebergTableMetadata,
 ) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("made_current_at", utc_microsecond_type(), false),
-        Field::new("snapshot_id", DataType::Int64, false),
-        Field::new("parent_id", DataType::Int64, true),
-        Field::new("is_current_ancestor", DataType::Boolean, false),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::History);
 
     let mut ancestors = HashSet::new();
     let mut cursor = metadata.current_snapshot_id;
@@ -248,18 +231,7 @@ pub fn history_table(
 ///
 /// 保持 manifest list 条目原始顺序；空列表返回 0 行且列 schema 完整。
 pub fn manifests_table(manifests: &[ManifestFileEntry]) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("content", DataType::Int32, false),
-        Field::new("path", DataType::Utf8, false),
-        Field::new("length", DataType::Int64, false),
-        Field::new("partition_spec_id", DataType::Int32, false),
-        Field::new("added_snapshot_id", DataType::Int64, true),
-        Field::new("added_data_files_count", DataType::Int32, true),
-        Field::new("existing_data_files_count", DataType::Int32, true),
-        Field::new("deleted_data_files_count", DataType::Int32, true),
-        Field::new("sequence_number", DataType::Int64, false),
-        Field::new("min_sequence_number", DataType::Int64, false),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::Manifests);
 
     let mut contents = Vec::with_capacity(manifests.len());
     let mut paths = Vec::with_capacity(manifests.len());
@@ -314,17 +286,7 @@ pub fn manifests_table(manifests: &[ManifestFileEntry]) -> Result<Arc<dyn TableP
 /// 输入为 `(所属 manifest 的 partition_spec_id, 存活文件条目)`；按输入顺序输出，
 /// 空列表返回 0 行且列 schema 完整。
 pub fn files_table(files: &[(i32, DataFileEntry)]) -> Result<Arc<dyn TableProvider>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("content", DataType::Int32, false),
-        Field::new("file_path", DataType::Utf8, false),
-        Field::new("file_format", DataType::Utf8, false),
-        Field::new("spec_id", DataType::Int32, false),
-        Field::new("partition", DataType::Utf8, false),
-        Field::new("record_count", DataType::Int64, false),
-        Field::new("file_size_in_bytes", DataType::Int64, false),
-        Field::new("sequence_number", DataType::Int64, false),
-        Field::new("equality_ids", DataType::Utf8, true),
-    ]));
+    let schema = metadata_table_schema(MetadataTableKind::Files);
 
     let mut contents = Vec::with_capacity(files.len());
     let mut file_paths = Vec::with_capacity(files.len());
@@ -535,7 +497,6 @@ pub fn partitions_table(files: &[(i32, DataFileEntry)]) -> Result<Arc<dyn TableP
     Ok(Arc::new(table))
 }
 
-
 /// 按种类构造仅依赖 `metadata.json` 的元数据表（`$snapshots` / `$refs` / `$history`）。
 pub fn metadata_table(
     kind: MetadataTableKind,
@@ -546,12 +507,12 @@ pub fn metadata_table(
         MetadataTableKind::Snapshots => snapshots_table(table_label, metadata),
         MetadataTableKind::Refs => refs_table(metadata),
         MetadataTableKind::History => history_table(table_label, metadata),
-        MetadataTableKind::Manifests
-        | MetadataTableKind::Files
-        | MetadataTableKind::Partitions => Err(Error::internal(format!(
-            "metadata table '${}' requires manifest loading via load_external_metadata_table",
-            kind.suffix()
-        ))),
+        MetadataTableKind::Manifests | MetadataTableKind::Files | MetadataTableKind::Partitions => {
+            Err(Error::internal(format!(
+                "metadata table '${}' requires manifest loading via load_external_metadata_table",
+                kind.suffix()
+            )))
+        }
     }
 }
 

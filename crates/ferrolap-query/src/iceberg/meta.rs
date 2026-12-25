@@ -688,14 +688,29 @@ fn iceberg_type_to_arrow(value: &Value) -> Result<DataType> {
 /// `1 <= P <= 38` and `0 <= S <= P`. `fixed[L]` requires `L >= 1` and
 /// `L <= i32::MAX`; bare `"fixed"` stays mapped to `Binary` by the caller.
 fn parse_iceberg_literal_type(name: &str) -> Result<DataType> {
-    if let Some(inner) = name.strip_prefix("decimal(").and_then(|s| s.strip_suffix(')')) {
+    if let Some(inner) = name
+        .strip_prefix("decimal(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
         let (p_raw, s_raw) = inner.split_once(',').ok_or_else(|| {
             Error::invalid_argument(format!("invalid Iceberg decimal type '{name}'"))
         })?;
-        let precision: u8 = p_raw.trim().parse().map_err(|_| {
+        let p_str = p_raw.trim_matches(' ');
+        let s_str = s_raw.trim_matches(' ');
+        if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::invalid_argument(format!(
+                "invalid Iceberg decimal precision in '{name}'"
+            )));
+        }
+        if s_str.is_empty() || !s_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::invalid_argument(format!(
+                "invalid Iceberg decimal scale in '{name}'"
+            )));
+        }
+        let precision: u8 = p_str.parse().map_err(|_| {
             Error::invalid_argument(format!("invalid Iceberg decimal precision in '{name}'"))
         })?;
-        let scale: i8 = s_raw.trim().parse().map_err(|_| {
+        let scale: i8 = s_str.parse().map_err(|_| {
             Error::invalid_argument(format!("invalid Iceberg decimal scale in '{name}'"))
         })?;
         if !(1..=38).contains(&precision) || scale < 0 || scale as u8 > precision {
@@ -705,8 +720,17 @@ fn parse_iceberg_literal_type(name: &str) -> Result<DataType> {
         }
         return Ok(DataType::Decimal128(precision, scale));
     }
-    if let Some(inner) = name.strip_prefix("fixed[").and_then(|s| s.strip_suffix(']')) {
-        let length: u64 = inner.trim().parse().map_err(|_| {
+    if let Some(inner) = name
+        .strip_prefix("fixed[")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        let l_str = inner.trim_matches(' ');
+        if l_str.is_empty() || !l_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::invalid_argument(format!(
+                "invalid Iceberg fixed length in '{name}'"
+            )));
+        }
+        let length: u64 = l_str.parse().map_err(|_| {
             Error::invalid_argument(format!("invalid Iceberg fixed length in '{name}'"))
         })?;
         if length == 0 || length > i32::MAX as u64 {
@@ -744,7 +768,12 @@ mod tests {
             iceberg_type_to_arrow(&Value::String("fixed".into())).unwrap(),
             DataType::Binary
         );
-        for bad in ["decimal(39, 2)", "decimal(5, 6)", "fixed[0]", "decimal(abc, 1)"] {
+        for bad in [
+            "decimal(39, 2)",
+            "decimal(5, 6)",
+            "fixed[0]",
+            "decimal(abc, 1)",
+        ] {
             let err = iceberg_type_to_arrow(&Value::String(bad.into())).unwrap_err();
             assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{bad}");
         }

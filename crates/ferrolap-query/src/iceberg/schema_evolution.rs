@@ -342,6 +342,16 @@ fn default_scalar(
                 decode_hex(hex).ok_or_else(|| bad("must be a hex string".into()))?,
             ))
         }
+        DataType::FixedSizeBinary(n) => {
+            let hex = value
+                .as_str()
+                .ok_or_else(|| bad("must be a hex string".into()))?;
+            let bytes = decode_hex(hex).ok_or_else(|| bad("must be a hex string".into()))?;
+            if bytes.len() != (*n).max(0) as usize {
+                return Err(bad(format!("must have exactly {n} bytes")));
+            }
+            ScalarValue::FixedSizeBinary(*n, Some(bytes))
+        }
         DataType::Decimal128(p, s) => {
             let text = value
                 .as_str()
@@ -526,6 +536,13 @@ fn text_scalar(
         DataType::Binary => ScalarValue::Binary(Some(
             decode_hex(raw).ok_or_else(|| bad("must be hex".into()))?,
         )),
+        DataType::FixedSizeBinary(n) => {
+            let bytes = decode_hex(raw).ok_or_else(|| bad("must be hex".into()))?;
+            if bytes.len() != (*n).max(0) as usize {
+                return Err(bad(format!("must have exactly {n} bytes")));
+            }
+            ScalarValue::FixedSizeBinary(*n, Some(bytes))
+        }
         dt @ (DataType::Decimal128(_, _)
         | DataType::Date32
         | DataType::Time64(_)
