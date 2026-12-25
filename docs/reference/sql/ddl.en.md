@@ -8,14 +8,14 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # DDL Reference
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code.
+> The capabilities described in this document have the status "Merged to main, not yet released". It describes only behavior that exists in the code on main.
 
-This document lists the data definition (DDL) statements that are supported and unsupported in phase 0, and the error codes returned over the MySQL protocol when they fail. Error codes are written as "error code / SQLSTATE".
+This document lists the data definition (DDL) statements that are supported and unsupported on main, and the error codes returned over the MySQL protocol when they fail. Error codes are written as "error code / SQLSTATE".
 
 ## 1. Error codes
 
@@ -25,6 +25,7 @@ This document lists the data definition (DDL) statements that are supported and 
 | 1210 / HY000 | Invalid argument | A sort key type that is not allowed, a `DUPLICATE KEY` that is not a prefix, duplicate columns, an invalid `BUCKETS`, an unknown property |
 | 1007 / HY000 | Database exists | `CREATE DATABASE` when the database exists and `IF NOT EXISTS` is not used |
 | 1050 / 42S01 | Table exists | `CREATE TABLE` when a table or view with the same name exists and `IF NOT EXISTS` is not used |
+| 1007 / HY000 | External Catalog exists | `CREATE EXTERNAL CATALOG` when an external Catalog with the same name exists and `IF NOT EXISTS` is not used (same error code as an existing database) |
 | 1049 / 42000 | Unknown database, or no database selected | `USE` with a database that does not exist; creating a table when no database is selected |
 | 1146 / 42S02 | Table or view does not exist | The target of `DROP TABLE`, `TRUNCATE TABLE`, or `ALTER TABLE` does not exist and `IF EXISTS` is not used |
 | 1054 / 42S22 | Column does not exist | The column of `DROP COLUMN` does not exist and `IF EXISTS` is not used; the column named in `AFTER` does not exist |
@@ -87,7 +88,7 @@ Other types, such as `LARGEINT`, unsigned integers, and `ARRAY`, return 1210 / H
 
 ### 3.2 The Duplicate model and DUPLICATE KEY
 
-In phase 0, only Duplicate tables with column storage can be read and written.
+Duplicate tables with column storage can be read and written. `PRIMARY KEY` and `UNIQUE KEY` row-store tables can also be read and written; see section 3.3.
 
 When `DUPLICATE KEY` is omitted (and neither `PRIMARY KEY` nor `UNIQUE KEY` is written):
 
@@ -106,11 +107,16 @@ CREATE TABLE orders (id BIGINT, name VARCHAR(64), amount DECIMAL(18, 2));
 CREATE TABLE orders (id BIGINT, name VARCHAR(64), amount DECIMAL(18, 2)) DUPLICATE KEY (id);
 ```
 
-For details, see [建表与表模型](../../user-guide/tables.md).
+For details, see [Creating Tables and Table Models](../../user-guide/tables.en.md).
 
 ### 3.3 PRIMARY KEY and UNIQUE KEY
 
-`PRIMARY KEY` and `UNIQUE KEY` tables can be created, and `SHOW CREATE TABLE` reproduces the key clause that was written, but in phase 0 such tables cannot be written or queried; this returns 1235 / 42000.
+`PRIMARY KEY` and `UNIQUE KEY` tables can be created, and `SHOW CREATE TABLE` reproduces the key clause that was written.
+
+- When `orientation` is omitted, `PRIMARY KEY` and `UNIQUE KEY` tables default to `row`. Such Primary Key / Unique Key row-store tables can be written and queried; the status is "Merged to main, not yet released" (#198, #200). For primary-key `UPDATE`, `DELETE`, and `REPLACE INTO`, see the [DML Reference](./dml.en.md).
+- A `PRIMARY KEY` or `UNIQUE KEY` table created with an explicit `PROPERTIES ("orientation"="column")` can be created, but queries return 1235 / 42000 with the message `column orientation with primary key / unique key tables is not implemented`, and writes also return 1235 / 42000 with the message `column orientation with primary key / unique key table writes is not implemented`.
+- `PRIMARY KEY` columns must be declared `NOT NULL`; otherwise the statement returns 1210 / HY000 with a message like `PRIMARY KEY column 'id' of type INT must be NOT NULL`.
+- For type restrictions on key columns, see section 11 of the [Data Types Reference](./types.en.md).
 
 Secondary `UNIQUE` constraints, and multiple key clauses on one table, return 1235 / 42000.
 
@@ -126,7 +132,9 @@ Secondary `UNIQUE` constraints, and multiple key clauses on one table, return 12
 - Only `orientation` is recognized, with the value `column`, `row`, or `hybrid`, case-insensitive.
 - When omitted, a Duplicate table defaults to `column`, and `PRIMARY KEY` and `UNIQUE KEY` tables default to `row`.
 - An unknown property name or an invalid value returns 1210 / HY000. `PROPERTIES ()` cannot be parsed and returns 1064 / 42000.
-- Tables with `orientation=row` or `orientation=hybrid` can be created but cannot be read or written.
+- Duplicate tables with `orientation=row` can be created but cannot be read or written: writes return 1235 / 42000 with the message `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1`, and queries return 1235 / 42000 with the message `this table model is not implemented for queries`.
+- Tables with `orientation=hybrid` can be created but cannot be read or written; this returns 1235 / 42000 with the message `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly`.
+- For the `orientation` of `PRIMARY KEY` and `UNIQUE KEY` tables, see section 3.3.
 
 ### 3.6 Unsupported CREATE TABLE clauses
 
@@ -212,10 +220,13 @@ DROP VIEW [IF EXISTS] [database_name.]view_name;
 - If the target of `DROP VIEW` does not exist and `IF EXISTS` is not used, the statement returns 1146 / 42S02; if the target is a table, it returns 1210 / HY000.
 - `SHOW TABLES` does not list views. `DESC` and `SHOW CREATE TABLE` on a view return 1146 / 42S02. `SHOW CREATE VIEW` returns 1235 / 42000.
 - `OR REPLACE` and `IF NOT EXISTS` cannot be used together; otherwise the statement returns 1210 / HY000. Other view options are not accepted and return 1235 / 42000 or a parse error 1064 / 42000.
+- User views appear in `information_schema.views`: one row per user view, ordered by (`TABLE_SCHEMA`, `TABLE_NAME`). `information_schema.views` has the status "Merged to main, not yet released" (#241). `information_schema.tables` lists user views with `TABLE_TYPE = 'VIEW'`. For other notes on `information_schema`, see [Connecting to Ferrolap](../../user-guide/connect.en.md#information_schema).
 
 ## 7. SHOW and DESC
 
 `SHOW DATABASES`, `SHOW TABLES [FROM database_name]`, `SHOW CREATE TABLE`, `SHOW [FULL] COLUMNS`, `DESC` / `DESCRIBE`, `SHOW VARIABLES`, `SHOW PROCESSLIST`, `SHOW TABLE STATUS`, and `SHOW WARNINGS` are supported. `SHOW FULL TABLES` also lists the object type.
+
+For `SHOW`, `DESC`, and `USE` related to external Catalogs, see section 9.
 
 ## 8. Other unsupported DDL
 
@@ -225,12 +236,108 @@ DROP VIEW [IF EXISTS] [database_name.]view_name;
 | `CREATE UNIQUE INDEX` | 1235 / 42000 |
 | `CREATE MATERIALIZED VIEW` | 1235 / 42000 |
 | `CREATE DYNAMIC TABLE` | 1235 / 42000 |
-| `CREATE EXTERNAL CATALOG` | 1235 / 42000 |
 | User and privilege statements such as `CREATE USER` and `GRANT` | 1235 / 42000 |
+
+## 9. External Catalogs
+
+An external Catalog is used for read-only access to Iceberg tables. The capabilities in this section have the status "Merged to main, not yet released".
+
+### 9.1 CREATE EXTERNAL CATALOG and DROP EXTERNAL CATALOG
+
+```sql
+CREATE EXTERNAL CATALOG [IF NOT EXISTS] catalog_name PROPERTIES ("property" = "value" [, ...]);
+DROP EXTERNAL CATALOG [IF EXISTS] catalog_name;
+```
+
+- `PROPERTIES` is required. `type` is `iceberg_filesystem` or `iceberg_rest`; a missing `type` or an unsupported value returns 1210 / HY000.
+- Allowed property names: `type`, `warehouse`, `uri`, `storage.backend`, `storage.endpoint`, `storage.bucket`, `storage.access_key`, `storage.secret_key`, `credential`, `token`, `oauth2-server-uri`, `scope`. Any other property name returns 1210 / HY000 with a message like `unsupported external catalog property '...'`. A property that appears more than once returns 1210 / HY000.
+- `iceberg_filesystem` requires `warehouse`. `iceberg_rest` requires `uri` and `warehouse`.
+- `warehouse` can be a local absolute path, a `file://` URI, or an `s3://` URI.
+- When `warehouse` is `s3://` or `storage.backend` is `s3`, `storage.endpoint` and `storage.bucket` are required.
+- `uri`, `storage.endpoint`, and `oauth2-server-uri` can use `http://` or `https://`. `https://` connections verify the server certificate.
+- `storage.endpoint` is written as `http(s)://host[:port]` only, without user information, a path, or query parameters.
+- REST catalog authentication: `token` is a static Bearer token; `credential` is used for OAuth2 `client_credentials` and is usually written as `client_id:client_secret`. The two cannot be set together; otherwise the statement returns 1210 / HY000. `oauth2-server-uri` sets the address used to obtain tokens, and `scope` sets the OAuth2 scope. When neither is set, requests are sent without authentication.
+- The catalog names `ferrolap` and `information_schema` are built-in catalog names and cannot be used as an external Catalog name (case-insensitive); this returns 1210 / HY000 with a message like `external catalog name '...' conflicts with a built-in catalog`.
+- If an external Catalog with the same name exists and `IF NOT EXISTS` is not used, the statement returns 1007 / HY000 with a message like `external catalog '...' already exists`. With `IF NOT EXISTS`, the statement succeeds and the existing catalog is unchanged.
+- If the target of `DROP EXTERNAL CATALOG` does not exist and `IF EXISTS` is not used, the statement returns 1049 / 42000 with a message like `external catalog '...' not found`.
+
+```sql
+CREATE EXTERNAL CATALOG ice PROPERTIES ("type" = "iceberg_filesystem", "warehouse" = "/data/iceberg");
+CREATE EXTERNAL CATALOG icer PROPERTIES ("type" = "iceberg_rest", "uri" = "https://catalog.example:8181", "warehouse" = "wh", "credential" = "client_id:client_secret");
+DROP EXTERNAL CATALOG IF EXISTS ice;
+```
+
+### 9.2 Browsing external Catalogs
+
+```sql
+SHOW EXTERNAL CATALOGS;
+SHOW {DATABASES | SCHEMAS} {FROM | IN} catalog_name;
+SHOW [FULL] TABLES FROM catalog_name.namespace;
+USE catalog_name.namespace;
+SELECT ... FROM catalog_name.namespace.table_name;
+```
+
+- `SHOW EXTERNAL CATALOGS` returns one column, `Catalog`, sorted by name.
+- `SHOW DATABASES FROM catalog_name` and `SHOW SCHEMAS FROM catalog_name` list the single-level namespaces of an external Catalog. Using `SHOW DATABASES FROM` on an internal database or `information_schema` returns 1235 / 42000.
+- `SHOW TABLES FROM catalog_name.namespace` lists the external tables in that namespace.
+- `USE catalog_name.namespace` selects an external namespace; afterwards, tables in it can be referenced without the catalog name.
+- External tables are queried with the three-part name `catalog_name.namespace.table_name`.
+- External Catalogs are read-only. `INSERT` into an external table returns 1235 / 42000 with the message `INSERT INTO an external catalog table is unsupported in M9`.
+
+### 9.3 DESC and SHOW COLUMNS on external tables
+
+`DESC` / `DESCRIBE` and `SHOW [FULL] COLUMNS` support external tables. The table name can be the three-part name `catalog_name.namespace.table_name`; when the namespace has been selected with `USE catalog_name.namespace`, the table name alone can be used.
+
+`SHOW CREATE TABLE` on an external table returns 1235 / 42000 with the message `SHOW CREATE TABLE for an external table is unsupported`.
+
+### 9.4 Time travel on external tables
+
+```sql
+SELECT ... FROM catalog_name.namespace.table_name VERSION AS OF snapshot_id;
+SELECT ... FROM catalog_name.namespace.table_name FOR SYSTEM_TIME AS OF timestamp;
+SELECT ... FROM catalog_name.namespace.table_name TIMESTAMP AS OF timestamp;
+```
+
+### 9.5 Metadata tables of external tables
+
+Appending a suffix to an external table name allows read-only queries of that table's metadata:
+
+| Metadata table | Columns |
+| --- | --- |
+| `table_name$snapshots` | `committed_at`, `snapshot_id`, `parent_id`, `operation`, `manifest_list`, `summary` |
+| `table_name$refs` | `name`, `type`, `snapshot_id` |
+| `table_name$history` | `made_current_at`, `snapshot_id`, `parent_id`, `is_current_ancestor` |
+| `table_name$manifests` | `content`, `path`, `length`, `partition_spec_id`, `added_snapshot_id`, `added_data_files_count`, `existing_data_files_count`, `deleted_data_files_count`, `sequence_number`, `min_sequence_number` |
+| `table_name$files` | `content`, `file_path`, `file_format`, `spec_id`, `partition`, `record_count`, `file_size_in_bytes`, `sequence_number`, `equality_ids` |
+
+```sql
+SELECT * FROM ice.ns.t$snapshots;
+```
+
+- The suffix is case-insensitive.
+- Other suffixes such as `$partitions` are not recognized as metadata tables and are treated as ordinary table names.
+- `VERSION AS OF` or `FOR SYSTEM_TIME AS OF` on a metadata table returns 1235 / 42000.
+- On internal tables, suffixes such as `$snapshots` have no special meaning. An internal table can be named `` `t$snapshots` `` with backticks and is read and written as an ordinary table.
+
+## 10. ADMIN COMPACT TABLE
+
+```sql
+ADMIN COMPACT TABLE [database_name.]table_name;
+```
+
+Manually triggers Compaction of the table. The statement returns immediately and does not wait for the merge to finish. It returns one row with three columns: `Status`, `TxnId`, and `Message`.
+
+| `Status` | `Message` | Meaning |
+| --- | --- | --- |
+| `STARTED` | `compaction started` | Compaction has started |
+| `RUNNING` | `compaction already running on this table` | Compaction is already running on this table; no new one was started |
+| `OK` | `no compaction needed` | The current Snapshot has no file group that can be merged |
+
+If the table does not exist, the statement returns 1146 / 42S02.
 
 ## Related references
 
-- [建表与表模型](../../user-guide/tables.md)
+- [Creating Tables and Table Models](../../user-guide/tables.en.md)
 - [兼容性与已知限制](../compatibility.md)
 - [兼容性差异清单](../compatibility-differences.md) (Chinese only)
 - [术语表](../../glossary.md)

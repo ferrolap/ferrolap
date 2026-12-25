@@ -7,10 +7,12 @@ module: query
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-25
+last_updated: 2026-12-26
 ---
 
 # MySQL 兼容函数
+
+> 本文描述的能力状态为「main 上已合入，尚未发布」。
 
 本页按测试计划 §2.10.4 维护首批函数清单（MVP §7.1 与查询引擎设计均指向本页，取代早先写的 `docs/compat/functions.md`）。清单之外的 MySQL 函数没有兼容性承诺。查询使用未知函数时，错误会包含函数名。
 
@@ -19,7 +21,7 @@ last_updated: 2026-12-25
 | `ifnull(value, fallback)` | 返回第一个非 NULL 值。允许日期等类型参与推导，字符串分支优先统一成字符串。其余共同类型由 DataFusion 推导。 |
 | `if(condition, yes, no)` | 条件为真时返回 `yes`，零或 NULL 时返回 `no`。支持布尔、数值条件及字符串的数值前缀。分支短路，返回类型与 `ifnull` 使用同样的规则。 |
 | `date_format(date, format)` | 字符串。按下方 MySQL 格式解释参数。 |
-| `str_to_date(text, format)` | 常量格式仅含日期字段时返回 DATE，仅含时间字段时返回 TIME，两者都有时返回 DATETIME。列提供的动态格式统一返回 DATETIME，纯时间以 1970-01-01 为基准。按 DataFusion 的解析规则匹配，支持英文月份和星期名。格式不匹配返回 NULL。格式匹配后忽略尾部字符。格式不匹配或截断时 MySQL 会产生警告；本行记录 M2 当时的函数行为，当时没有 `SHOW WARNINGS`。M7 已实现 `SHOW WARNINGS`，相关实现已随 #161 合入 `main`，但目前只记录未知系统变量 `SET` 产生的警告，见[连接 Ferrolap](../../user-guide/connect.md#已知差异)。经 MySQL 文本协议，常量格式只含时间字段且直接作为结果列时，例如 `SELECT str_to_date('23:59:59','%T')`，返回 1235 / 42000，消息为 `result column type Time64(µs) has no MySQL text encoding in phase 0`。`CAST(str_to_date('23:59:59','%T') AS CHAR)` 得到 `23:59:59`。日期格式和日期加时间格式的直接查询成功。 |
+| `str_to_date(text, format)` | 常量格式仅含日期字段时返回 DATE，仅含时间字段时返回 TIME，两者都有时返回 DATETIME。列提供的动态格式统一返回 DATETIME，纯时间以 1970-01-01 为基准。按 DataFusion 的解析规则匹配，支持英文月份和星期名。格式不匹配返回 NULL。格式匹配后忽略尾部字符。格式不匹配或截断时 MySQL 会产生警告；这里的格式不匹配或截断不会写入 `SHOW WARNINGS`。`SHOW WARNINGS` 在 main 上已合入，尚未发布（#161），会记录未知系统变量 `SET` 产生的警告，以及 `information_schema` 跳过不可达外部目录等查询期间产生的警告，见[连接 Ferrolap](../../user-guide/connect.md#已知差异)。经 MySQL 文本协议，常量格式只含时间字段且直接作为结果列时，例如 `SELECT str_to_date('23:59:59','%T')`，返回 1235 / 42000，消息为 `result column type Time64(µs) has no MySQL text encoding in phase 0`。`CAST(str_to_date('23:59:59','%T') AS CHAR)` 得到 `23:59:59`。日期格式和日期加时间格式的直接查询成功。 |
 | `unix_timestamp([date])` | 有符号 64 位整数，单位为秒。无参时取语句开始时间；接受日期、时间戳和 DataFusion 可转换的日期字符串。小数秒返回类型待 Q-T13。 |
 | `from_unixtime(seconds [, format])` | 给定秒数时返回 DATETIME，负值返回 NULL。传入格式时返回字符串。第二个参数解释为 MySQL 格式。 |
 | `curdate()` | DATE，复用 DataFusion 的 `current_date()`。 |
@@ -29,6 +31,9 @@ last_updated: 2026-12-25
 | `date_sub(date, INTERVAL n unit)` | 从日期减去间隔，返回类型规则同 `date_add`。 |
 | `concat_ws(separator, value, ...)` | 复用 DataFusion。跳过 NULL 值，保留空字符串；分隔符为 NULL 时返回 NULL。 |
 | `substring_index(text, delimiter, count)` | 字符串。正数取左侧，负数取右侧，零或空分隔符返回空字符串。分隔符区分大小写。重叠分隔符使用从左开始的非重叠匹配。 |
+| `locate(substr, str)` | 32 位整数。返回 `substr` 在 `str` 中第一次出现的位置，从 1 起算，按字符（非字节）计位；未找到时返回 0。`substr` 为空字符串时返回 1。任一参数为 NULL 时返回 NULL。只支持两个参数的形式。 |
+| `upper(text)` | 字符串。先把参数转换为字符串，再转换为大写。NULL 返回 NULL。 |
+| `lcase(text)` | 字符串。先把参数转换为字符串，再转换为小写。NULL 返回 NULL。 |
 | `extract(field FROM value)` | 复用 DataFusion 的 `date_part`。`YEAR` / `MONTH` / `DAY` / `SECOND` 等字段返回 32 位整数，`EPOCH` 返回 64 位浮点。NULL 列值返回 NULL；无类型的 `EXTRACT(YEAR FROM NULL)` 在 DataFusion 55.3.0 下报错。M2 为让 TPC-H 派生查询能执行而提供，不列入首批 15 组兼容承诺。 |
 | `substring(text FROM start FOR length)` | 复用 DataFusion 的 `substr`。`FROM` / `FOR` 按字符（非字节）计位，从 1 起算。零或负起点、负长度沿用 DataFusion 55.3.0 行为（如 `FROM 0 FOR 3` 取前 2 个字符，`FROM -2` 返回整串，负长度报错），与 MySQL 是否一致未作结论。M2 为让 TPC-H 派生查询能执行而提供，不列入首批 15 组兼容承诺。 |
 | `length(text)` | 32 位整数。按 UTF-8 字节计数，多字节字符按它占用的字节数计算，例如 `length('é')` 为 2，`length('日本語')` 为 9。参数是二进制时返回字节数。其他类型的参数先转换为字符串再计数。NULL 返回 NULL，空字符串返回 0。对字符串的结果与 `octet_length` 相同。M8 按[计数单位裁定](../../design/decisions/2026-12-15-m8-length-counting-unit.md)补入。 |
