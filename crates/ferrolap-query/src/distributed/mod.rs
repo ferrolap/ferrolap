@@ -34,6 +34,13 @@ pub use dispatcher::{
 pub use exchange::{
     ExchangeTransport, LocalChannelExchange, LocalExchangeHandle, RecordBatchMessage,
 };
+pub use flight_exchange::{
+    BridgedExchange, DEFAULT_EXCHANGE_CHANNEL_CAPACITY, DEFAULT_TARGET_BATCH_BYTES,
+    ExchangeChannelKey, ExchangeTicket, FlightExchangeBridge, FlightExchangeClient,
+    FlightExchangeServer, FlightExchangeServerHandle, FlightExchangeService,
+    MAX_FLIGHT_MESSAGE_BYTES, build_flight_addr_map, resolve_assignment_flight_addr_from_registry,
+    resolve_instance_flight_addr, resolve_node_flight_addr,
+};
 pub use fragment::{
     ExchangeEdge, FragmentId, FragmentKind, FragmentSpec, FragmentSpecDag, InstanceId,
     OutputPartitioning, split_scan_gather_dag, split_scan_hash_gather_dag,
@@ -51,7 +58,10 @@ pub use plan::{
     BoundScanPlan, RowVisibilityContext, ScanAssignment, ScanFileRef, TableSnapshotRef,
     bind_scan_plan, group_planned_files_by_bucket,
 };
-pub use remote_sql::{RemoteSqlResult, execute_distributed_sql_on_nodes, is_select_sql};
+pub use remote_sql::{
+    RemoteJoinResult, RemoteSqlResult, execute_distributed_hash_join_on_nodes,
+    execute_distributed_sql_on_nodes, is_select_sql,
+};
 pub use shuffle::{
     batch_row_fingerprints, concat_batches, filter_i64_eq, hash_partition_batch, project_batch,
 };

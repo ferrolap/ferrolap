@@ -808,6 +808,117 @@ fn projected_schema(table: &TableMeta, cols: &[(usize, String)]) -> SchemaRef {
     ))
 }
 
+/// 跨节点 Hash Join 的执行结果（S1-E4 阶段 B）。
+///
+/// 仅供 S1-E4 阶段 B 验收测试使用，不属于对外稳定接口，生产查询路径不会调用。
+#[derive(Clone, Debug)]
+pub struct RemoteJoinResult {
+    /// Join 输出批次（左表全部列 + 右表去掉 Join 键后的列）。
+    pub batches: Vec<RecordBatch>,
+    /// 参与执行的左右两侧扫描分配数之和。
+    pub assignments_count: usize,
+}
+
+async fn resolve_table_by_name<S: MetaStore>(
+    name: &str,
+    default_db: &str,
+    catalog: &MetaCatalogStore<S>,
+) -> Result<TableMeta> {
+    let (db_name, tbl_name) = match name.split_once('.') {
+        Some((db, tbl)) => (db.to_string(), tbl.to_string()),
+        None => (default_db.to_string(), name.to_string()),
+    };
+    let db = catalog
+        .database_by_name(&db_name)
+        .await?
+        .ok_or_else(|| Error::internal(format!("database {db_name} not found")))?;
+    catalog
+        .table_by_name(db.id, &tbl_name)
+        .await?
+        .ok_or_else(|| Error::internal(format!("table {name} not found")))
+}
+
+/// 经 [`GrpcFragmentDispatcher::exec_hash_join`] 在活跃计算节点上执行两表 Int64 等值 Hash Join。
+///
+/// 两侧扫描 leaf 在计算节点上按 Join 键 Hash 分区，并经各自 `NodeAddrs::flight` 发布；
+/// 协调端按分区经 `do_get` 拉取后执行分区内 Join。仅支持列存 DUPLICATE KEY 表与 BIGINT 键列，
+/// 其它情况返回 `ErrorKind::Unsupported`。本函数不改变远程 SQL 子集判定：SQL 文本中的 JOIN
+/// 仍由调用方回退单机执行。
+///
+/// 仅供 S1-E4 阶段 B 验收测试使用，不属于对外稳定接口，生产查询路径不会调用。
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_distributed_hash_join_on_nodes<S: MetaStore + 'static>(
+    left_table: &str,
+    right_table: &str,
+    left_key: &str,
+    right_key: &str,
+    default_db: &str,
+    meta: &Arc<S>,
+    store: &SharedObjectStore,
+    active_nodes: &[NodeInfo],
+    dispatcher: &GrpcFragmentDispatcher,
+    query_id: QueryId,
+) -> Result<RemoteJoinResult> {
+    if active_nodes.is_empty() {
+        return Err(Error::unsupported(
+            "no active compute nodes for distributed hash join",
+        ));
+    }
+    let catalog = MetaCatalogStore::new(Arc::clone(meta));
+    let left = resolve_table_by_name(left_table, default_db, &catalog).await?;
+    let right = resolve_table_by_name(right_table, default_db, &catalog).await?;
+    for table in [&left, &right] {
+        if table.orientation != Orientation::Column || table.keys_type != KeysType::DupKeys {
+            return Err(Error::unsupported(format!(
+                "distributed hash join supports columnar DUPLICATE KEY tables only: {}",
+                table.name
+            )));
+        }
+    }
+    let (lk, _) = find_i64_column(&left, left_key).ok_or_else(|| {
+        Error::unsupported(format!("left join key {left_key} must be a BIGINT column"))
+    })?;
+    let (rk, _) = find_i64_column(&right, right_key).ok_or_else(|| {
+        Error::unsupported(format!(
+            "right join key {right_key} must be a BIGINT column"
+        ))
+    })?;
+
+    let assigner = ConsistentHashScanAssigner;
+    let mut sides = Vec::new();
+    for table in [&left, &right] {
+        let (bound, formats) = load_bound_scan_plan(table, meta, store).await?;
+        let mut assignments =
+            bound.assign_to_nodes(query_id, &assigner, active_nodes, AssignPolicy::default())?;
+        patch_assignment_formats(&mut assignments, &formats);
+        let dag = split_scan_gather_dag(query_id, &bound, &assignments, ScanPushDown::default());
+        let instances = to_instance_assignments(query_id, &assignments);
+        sides.push((dag, instances));
+    }
+    let (right_dag, right_instances) = sides.pop().expect("right side planned");
+    let (left_dag, left_instances) = sides.pop().expect("left side planned");
+    let assignments_count = left_instances.len() + right_instances.len();
+    let result = dispatcher
+        .exec_hash_join(
+            query_id,
+            &left_dag,
+            &left_instances,
+            &right_dag,
+            &right_instances,
+            lk,
+            rk,
+            4,
+            ferrolap_types::BUCKET_SCHEME_V1,
+        )
+        .await?
+        .join()
+        .await?;
+    Ok(RemoteJoinResult {
+        batches: result.gathered,
+        assignments_count,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

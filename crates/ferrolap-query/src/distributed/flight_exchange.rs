@@ -4,11 +4,8 @@
 //! active-node Flight address resolution, and `LocalExchangeHandle` bridge for
 //! streaming `RecordBatch` partitions across compute nodes.
 //!
-//! Stage A keeps this module decoupled from S1-E3's `grpc_dispatcher.rs` and
-//! `ferrolap-server/src/cluster.rs`; stage B will re-export these types from
-//! `distributed/mod.rs` and wire them into distributed query execution.
-
-#![allow(dead_code)]
+//! Stage B re-exports these types from `distributed/mod.rs` and wires them into
+//! `grpc_dispatcher.rs` and `ferrolap-server/src/cluster.rs`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -28,6 +25,7 @@ use arrow_flight::{
 };
 use bytes::Bytes;
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use ferrolap_catalog::{MetaStore, NodeInfo, NodeRegistry, NodeState};
 use ferrolap_common::{Error, ErrorKind, NodeId, QueryId, Result};
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
@@ -254,10 +252,38 @@ pub async fn resolve_assignment_flight_addr_from_registry<S: MetaStore>(
     resolve_instance_flight_addr(assignment, &active_nodes)
 }
 
+/// 发送侧（`do_put`）结束状态。只有收到发送侧的正常结束标记才记为 [`PutOutcome::Complete`]；
+/// 发送侧编码失败、请求流提前结束或出错都记为失败，`do_get` 读到通道关闭时据此区分
+/// “正常发完”与“发布失败”，不依赖取消信号的到达时序。
+#[derive(Clone, Debug)]
+enum PutOutcome {
+    Complete,
+    Failed(Error),
+}
+
+type SharedPutOutcome = Arc<std::sync::Mutex<Option<PutOutcome>>>;
+
+fn set_put_outcome(outcome: &SharedPutOutcome, value: PutOutcome) {
+    let mut slot = outcome
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = Some(value);
+    }
+}
+
+fn get_put_outcome(outcome: &SharedPutOutcome) -> Option<PutOutcome> {
+    outcome
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 struct ChannelEntry {
     tx: Option<mpsc::Sender<Result<RecordBatch>>>,
     rx: Option<mpsc::Receiver<Result<RecordBatch>>>,
     cancel: CancellationToken,
+    outcome: SharedPutOutcome,
 }
 
 #[derive(Default)]
@@ -292,6 +318,7 @@ impl ChannelRegistry {
                 tx: Some(tx),
                 rx: Some(rx),
                 cancel,
+                outcome: Arc::new(std::sync::Mutex::new(None)),
             },
         );
         Ok(())
@@ -300,7 +327,14 @@ impl ChannelRegistry {
     fn take_sender(
         &mut self,
         key: ExchangeChannelKey,
-    ) -> std::result::Result<(mpsc::Sender<Result<RecordBatch>>, CancellationToken), Status> {
+    ) -> std::result::Result<
+        (
+            mpsc::Sender<Result<RecordBatch>>,
+            CancellationToken,
+            SharedPutOutcome,
+        ),
+        Status,
+    > {
         let Some(entry) = self.channels.get_mut(&key) else {
             return Err(Status::not_found(format!(
                 "unknown flight exchange channel: query={} fragment={} partition={}",
@@ -322,18 +356,26 @@ impl ChannelRegistry {
             )));
         };
         let cancel = entry.cancel.clone();
+        let outcome = Arc::clone(&entry.outcome);
         if entry.rx.is_none() {
             self.channels.remove(&key);
         }
         self.active_streams += 1;
         *self.active_by_query.entry(key.query_id).or_insert(0) += 1;
-        Ok((tx, cancel))
+        Ok((tx, cancel, outcome))
     }
 
     fn take_receiver(
         &mut self,
         key: ExchangeChannelKey,
-    ) -> std::result::Result<(mpsc::Receiver<Result<RecordBatch>>, CancellationToken), Status> {
+    ) -> std::result::Result<
+        (
+            mpsc::Receiver<Result<RecordBatch>>,
+            CancellationToken,
+            SharedPutOutcome,
+        ),
+        Status,
+    > {
         let Some(entry) = self.channels.get_mut(&key) else {
             return Err(Status::not_found(format!(
                 "unknown flight exchange channel: query={} fragment={} partition={}",
@@ -355,12 +397,13 @@ impl ChannelRegistry {
             )));
         };
         let cancel = entry.cancel.clone();
+        let outcome = Arc::clone(&entry.outcome);
         if entry.tx.is_none() {
             self.channels.remove(&key);
         }
         self.active_streams += 1;
         *self.active_by_query.entry(key.query_id).or_insert(0) += 1;
-        Ok((rx, cancel))
+        Ok((rx, cancel, outcome))
     }
 
     fn finish_stream(&mut self, key: ExchangeChannelKey, cancelled: bool) {
@@ -393,6 +436,25 @@ impl ChannelRegistry {
         });
     }
 
+    /// 发布失败：把该查询尚未正常结束的通道记为失败，并释放仍留在注册表中的发送端，
+    /// 使协调端 do_get 被唤醒后以该失败结束。不取消通道令牌、不移除通道，
+    /// 因此即使 do_get 之后才开始，也能取到通道并看到失败结果。
+    fn fail_query(&mut self, query_id: QueryId, err: &Error) {
+        for (key, entry) in self.channels.iter_mut() {
+            if key.query_id != query_id {
+                continue;
+            }
+            let complete = matches!(get_put_outcome(&entry.outcome), Some(PutOutcome::Complete));
+            if complete {
+                continue;
+            }
+            set_put_outcome(&entry.outcome, PutOutcome::Failed(err.clone()));
+            // 发送端尚未被 do_put 取走时，在这里释放，关闭通道。
+            // 已被取走时，由 do_put 结束时释放。
+            entry.tx.take();
+        }
+    }
+
     fn prune_query_if_idle(&mut self, query_id: QueryId) {
         let has_pending = self.channels.keys().any(|k| k.query_id == query_id);
         let has_active = self.active_by_query.get(&query_id).copied().unwrap_or(0) > 0;
@@ -408,6 +470,10 @@ pub struct FlightExchangeService {
     registry: Arc<Mutex<ChannelRegistry>>,
     target_batch_bytes: usize,
     default_capacity: usize,
+    /// 已接受（ticket 有效且通道已注册）的 `do_put` 次数。
+    do_put_streams: Arc<std::sync::atomic::AtomicU64>,
+    /// 已接受（ticket 有效且通道已注册）的 `do_get` 次数。
+    do_get_streams: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for FlightExchangeService {
@@ -424,6 +490,8 @@ impl FlightExchangeService {
             registry: Arc::new(Mutex::new(ChannelRegistry::default())),
             target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
             default_capacity: DEFAULT_EXCHANGE_CHANNEL_CAPACITY,
+            do_put_streams: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            do_get_streams: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -475,10 +543,29 @@ impl FlightExchangeService {
         .await
     }
 
+    /// 发布侧推送失败时调用：让该查询在本节点上尚未正常结束的 Flight 通道以 err 失败，
+    /// 协调端 do_get 无论先后都能得到这个错误，而不是悬挂或被当作取消。
+    pub async fn fail_query(&self, query_id: QueryId, err: &Error) {
+        let mut reg = self.registry.lock().await;
+        reg.fail_query(query_id, err);
+    }
+
     /// Cancels all channels associated with `query_id` and removes their registry entries.
     pub async fn cancel_query(&self, query_id: QueryId) {
         let mut reg = self.registry.lock().await;
         reg.cancel_query(query_id);
+    }
+
+    /// Number of `do_put` streams accepted by this service (diagnostics / acceptance tests).
+    pub fn do_put_stream_count(&self) -> u64 {
+        self.do_put_streams
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Number of `do_get` streams accepted by this service (diagnostics / acceptance tests).
+    pub fn do_get_stream_count(&self) -> u64 {
+        self.do_get_streams
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Returns the number of currently pending channel entries in the registry.
@@ -609,14 +696,16 @@ impl FlightService for FlightExchangeService {
         let ticket = ExchangeTicket::from_ticket(request.get_ref())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let key = ticket.channel_key();
-        let (rx, cancel) = {
+        let (rx, cancel, outcome) = {
             let mut reg = self.registry.lock().await;
             reg.take_receiver(key)?
         };
+        self.do_get_streams
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = StreamFinishGuard::new(self.registry.clone(), key, cancel.clone());
         let batch_stream = stream::unfold(
-            (rx, cancel, Some(guard)),
-            |(mut rx, cancel, mut guard)| async move {
+            (rx, cancel, Some(guard), outcome),
+            |(mut rx, cancel, mut guard, outcome)| async move {
                 if cancel.is_cancelled() {
                     if let Some(g) = guard.take() {
                         g.finish(true).await;
@@ -625,7 +714,7 @@ impl FlightService for FlightExchangeService {
                         Err(FlightError::Tonic(Box::new(Status::cancelled(
                             "flight exchange do_get cancelled",
                         )))),
-                        (rx, cancel, None),
+                        (rx, cancel, None, outcome),
                     ));
                 }
                 tokio::select! {
@@ -638,23 +727,44 @@ impl FlightService for FlightExchangeService {
                             Err(FlightError::Tonic(Box::new(Status::cancelled(
                                 "flight exchange do_get cancelled",
                             )))),
-                            (rx, cancel, None),
+                            (rx, cancel, None, outcome)
                         ))
                     }
                     next = rx.recv() => match next {
-                        Some(Ok(batch)) => Some((Ok(batch), (rx, cancel, guard))),
+                        Some(Ok(batch)) => Some((Ok(batch), (rx, cancel, guard, outcome))),
                         Some(Err(err)) => {
                             let status = error_to_status(&err);
                             if let Some(g) = guard.take() {
                                 g.finish(err.kind() == &ErrorKind::Cancelled).await;
                             }
-                            Some((Err(FlightError::Tonic(Box::new(status))), (rx, cancel, None)))
+                            Some((Err(FlightError::Tonic(Box::new(status))), (rx, cancel, None, outcome)))
                         }
                         None => {
-                            if let Some(g) = guard.take() {
-                                g.finish(false).await;
+                            // 通道关闭：只有发送侧记录了正常结束，才算正常结束；
+                            // 否则（发布失败、发送流提前结束、发送侧消失）以错误结束。
+                            match get_put_outcome(&outcome) {
+                                Some(PutOutcome::Complete) => {
+                                    if let Some(g) = guard.take() {
+                                        g.finish(false).await;
+                                    }
+                                    None
+                                }
+                                other => {
+                                    let status = match other {
+                                        Some(PutOutcome::Failed(err)) => error_to_status(&err),
+                                        _ => Status::internal(
+                                            "flight exchange sender ended without completing the stream",
+                                        ),
+                                    };
+                                    if let Some(g) = guard.take() {
+                                        g.finish(true).await;
+                                    }
+                                    Some((
+                                        Err(FlightError::Tonic(Box::new(status))),
+                                        (rx, cancel, None, outcome),
+                                    ))
+                                }
                             }
-                            None
                         }
                     }
                 }
@@ -688,14 +798,24 @@ impl FlightService for FlightExchangeService {
         let ticket = ExchangeTicket::from_descriptor(descriptor)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let key = ticket.channel_key();
-        let (tx, cancel) = {
+        let (tx, cancel, outcome) = {
             let mut reg = self.registry.lock().await;
             reg.take_sender(key)?
         };
+        self.do_put_streams
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = StreamFinishGuard::new(self.registry.clone(), key, cancel.clone());
 
         let result_stream = stream::once(async move {
-            let res = drive_do_put_stream(first, incoming, tx, cancel.clone()).await;
+            let res = drive_do_put_stream(first, incoming, tx, cancel.clone(), &outcome).await;
+            // 兜底：未记录正常结束的发送流一律记为失败，使接收侧 do_get
+            // 不会把通道关闭当成正常结束。已记录的状态不会被覆盖。
+            set_put_outcome(
+                &outcome,
+                PutOutcome::Failed(Error::internal(
+                    "flight exchange sender ended without completing the stream",
+                )),
+            );
             let cancelled = matches!(&res, Err(s) if s.code() == Code::Cancelled);
             guard.finish(cancelled).await;
             res.map(|()| PutResult::default())
@@ -732,15 +852,152 @@ impl FlightService for FlightExchangeService {
     }
 }
 
+/// 判断同一条 Flight 流内后续批次的 schema 是否与首个批次兼容，规则与控制面内联 IPC 写入一致：
+/// - 忽略 schema 与字段的 metadata、字段 nullable；
+/// - 按位置比较字段名与数据类型，字段顺序不同视为不兼容；
+/// - 首个批次某列为字典类型、后续批次同位置为该字典的值类型时兼容
+///   （内联 IPC 会把后续普通数组按字典编码）；反过来首个为普通类型、后续为字典类型时不兼容。
+fn flight_schema_compatible(stream: &Schema, batch: &Schema) -> bool {
+    if stream.fields().len() != batch.fields().len() {
+        return false;
+    }
+    stream
+        .fields()
+        .iter()
+        .zip(batch.fields().iter())
+        .all(|(a, b)| a.name() == b.name() && flight_type_compatible(a.data_type(), b.data_type()))
+}
+
+fn flight_type_compatible(stream: &DataType, batch: &DataType) -> bool {
+    if stream == batch {
+        return true;
+    }
+    match stream {
+        DataType::Dictionary(_, value) => value.as_ref() == batch,
+        _ => false,
+    }
+}
+
+/// 发送侧在出站流末尾附加的结束标记：app_metadata 取下列常量、不带 IPC 负载。
+/// 只有收到 FLIGHT_PUT_EOS_OK 的流才算正常结束；收到 FLIGHT_PUT_EOS_ERR
+/// 表示发送侧编码失败；两者都没有就结束的流视为提前结束。
+const FLIGHT_PUT_EOS_OK: &[u8] = b"ferrolap-flight-put-eos-ok";
+const FLIGHT_PUT_EOS_ERR: &[u8] = b"ferrolap-flight-put-eos-err";
+
+fn put_eos_marker(kind: &'static [u8], descriptor: Option<FlightDescriptor>) -> FlightData {
+    FlightData {
+        flight_descriptor: descriptor,
+        app_metadata: Bytes::from_static(kind),
+        ..Default::default()
+    }
+}
+
+/// 错误结束标记：前缀为 FLIGHT_PUT_EOS_ERR，其后可附带原始错误信息（UTF-8）。
+fn put_eos_err_marker(message: &str, descriptor: Option<FlightDescriptor>) -> FlightData {
+    let mut meta = Vec::with_capacity(FLIGHT_PUT_EOS_ERR.len() + message.len());
+    meta.extend_from_slice(FLIGHT_PUT_EOS_ERR);
+    meta.extend_from_slice(message.as_bytes());
+    FlightData {
+        flight_descriptor: descriptor,
+        app_metadata: Bytes::from(meta),
+        ..Default::default()
+    }
+}
+
+fn put_eos_kind(data: &FlightData) -> Option<&'static [u8]> {
+    if data.app_metadata.as_ref() == FLIGHT_PUT_EOS_OK {
+        Some(FLIGHT_PUT_EOS_OK)
+    } else if data.app_metadata.starts_with(FLIGHT_PUT_EOS_ERR) {
+        Some(FLIGHT_PUT_EOS_ERR)
+    } else {
+        None
+    }
+}
+
+/// 取出错误结束标记携带的原始错误信息。
+fn put_eos_err_message(data: &FlightData) -> String {
+    String::from_utf8_lossy(
+        &data.app_metadata[FLIGHT_PUT_EOS_ERR.len().min(data.app_metadata.len())..],
+    )
+    .into_owned()
+}
+
+fn sender_failed_error(message: &str) -> Error {
+    if message.is_empty() {
+        Error::internal("flight exchange sender failed before completing its stream")
+    } else {
+        // 直接透出原始错误信息，使协调端看到的错误形态与 fail_query 记录的一致。
+        Error::internal(message.to_string())
+    }
+}
+
+/// 发送侧结束标记的观察结果：0 未收到，1 正常结束，2 发送侧失败（附带原始错误信息）。
+#[derive(Default)]
+struct EosState {
+    kind: u8,
+    message: String,
+}
+
+type EosFlag = Arc<std::sync::Mutex<EosState>>;
+
+fn set_eos_state(eos: &EosFlag, kind: u8, message: String) {
+    let mut st = eos
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.kind = kind;
+    st.message = message;
+}
+
+fn get_eos_state(eos: &EosFlag) -> (u8, String) {
+    let st = eos
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (st.kind, st.message.clone())
+}
+
 async fn drive_do_put_stream(
     first: FlightData,
     incoming: Streaming<FlightData>,
     tx: mpsc::Sender<Result<RecordBatch>>,
     cancel: CancellationToken,
+    outcome: &SharedPutOutcome,
 ) -> std::result::Result<(), Status> {
+    let eos: EosFlag = Arc::new(std::sync::Mutex::new(EosState::default()));
+    let fail = |err: Error| -> Status {
+        set_put_outcome(outcome, PutOutcome::Failed(err.clone()));
+        let _ = tx.try_send(Err(err.clone()));
+        error_to_status(&err)
+    };
+    if put_eos_kind(&first) == Some(FLIGHT_PUT_EOS_ERR) {
+        return Err(fail(sender_failed_error(&put_eos_err_message(&first))));
+    }
+    let first_is_marker = put_eos_kind(&first) == Some(FLIGHT_PUT_EOS_OK);
+    if first_is_marker {
+        set_eos_state(&eos, 1, String::new());
+    }
     // Descriptor-only marker sent when producer finished with zero batches (immediate Eos).
-    let has_first_payload = !first.data_header.is_empty() || !first.data_body.is_empty();
-    let rest = incoming.map_err(|status| FlightError::Tonic(Box::new(status)));
+    let has_first_payload =
+        !first_is_marker && (!first.data_header.is_empty() || !first.data_body.is_empty());
+    let eos_filter = Arc::clone(&eos);
+    let rest = incoming
+        .map_err(|status| FlightError::Tonic(Box::new(status)))
+        .filter_map(move |item| {
+            std::future::ready(match item {
+                Ok(data) => match put_eos_kind(&data) {
+                    Some(kind) if kind == FLIGHT_PUT_EOS_OK => {
+                        set_eos_state(&eos_filter, 1, String::new());
+                        None
+                    }
+                    Some(_) => {
+                        let message = put_eos_err_message(&data);
+                        set_eos_state(&eos_filter, 2, message);
+                        None
+                    }
+                    None => Some(Ok(data)),
+                },
+                Err(err) => Some(Err(err)),
+            })
+        });
     let data_stream: BoxStream<'static, std::result::Result<FlightData, FlightError>> =
         if has_first_payload {
             Box::pin(stream::once(async move { Ok(first) }).chain(rest))
@@ -769,10 +1026,24 @@ async fn drive_do_put_stream(
             }
             Some(Err(err)) => {
                 let mapped = map_flight_error(&err);
+                set_put_outcome(outcome, PutOutcome::Failed(mapped.clone()));
                 let _ = tx.try_send(Err(mapped));
                 return Err(flight_error_to_status(err));
             }
             None => break,
+        }
+    }
+
+    // 发送侧没有正常结束：编码失败或请求流提前结束，不能记为完成。
+    match get_eos_state(&eos) {
+        (1, _) => {}
+        (2, message) => {
+            return Err(fail(sender_failed_error(&message)));
+        }
+        _ => {
+            return Err(fail(Error::internal(
+                "flight exchange sender stream ended before its completion marker",
+            )));
         }
     }
 
@@ -782,6 +1053,7 @@ async fn drive_do_put_stream(
         send_batch_with_cancel(&tx, empty, &cancel).await?;
     }
 
+    set_put_outcome(outcome, PutOutcome::Complete);
     Ok(())
 }
 
@@ -1348,34 +1620,82 @@ fn build_push_stream(
 ) -> (OutboundFlightStream, EncodeErrorSlot) {
     let encode_error: EncodeErrorSlot = Arc::new(std::sync::Mutex::new(None));
     match first_msg {
-        None | Some(RecordBatchMessage::Eos) => {
+        // 本地发送端被丢弃，且一条消息（批次或 Eos）都没有发出：生产者未正常结束
+        // （例如发布任务被中止或 panic）。附加错误标记，不能当作正常的空流。
+        None => {
             let marker = FlightData {
                 flight_descriptor: Some(descriptor),
                 ..Default::default()
             };
+            let eos = put_eos_err_marker(
+                "flight exchange sender dropped before sending any batch or Eos",
+                None,
+            );
             (
-                OutboundFlightStream(Box::pin(stream::once(std::future::ready(marker)))),
+                OutboundFlightStream(Box::pin(stream::iter([marker, eos]))),
+                encode_error,
+            )
+        }
+        // 零批次但显式收到 Eos：正常的空流。
+        Some(RecordBatchMessage::Eos) => {
+            let marker = FlightData {
+                flight_descriptor: Some(descriptor.clone()),
+                ..Default::default()
+            };
+            let eos = put_eos_marker(FLIGHT_PUT_EOS_OK, Some(descriptor));
+            (
+                OutboundFlightStream(Box::pin(stream::iter([marker, eos]))),
                 encode_error,
             )
         }
         Some(RecordBatchMessage::Batch(first_batch)) => {
+            let eos_received = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let eos_flag_in = Arc::clone(&eos_received);
+            let stream_schema = first_batch.schema();
+            let schema_slot = encode_error.clone();
             let batch_stream = stream::unfold(
-                (Some(first_batch), rx, cancel),
-                |(mut first, mut rx, cancel)| async move {
-                    if cancel.is_cancelled() {
-                        return None;
-                    }
-                    if let Some(batch) = first.take() {
-                        return Some((Ok(batch), (None, rx, cancel)));
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => None,
-                        msg = rx.recv() => match msg {
-                            Some(RecordBatchMessage::Batch(batch)) => {
-                                Some((Ok(batch), (None, rx, cancel)))
+                (Some(first_batch), rx, cancel.clone()),
+                move |(mut first, mut rx, cancel)| {
+                    let eos_flag_in = Arc::clone(&eos_flag_in);
+                    let stream_schema = Arc::clone(&stream_schema);
+                    let schema_slot = schema_slot.clone();
+                    async move {
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        if let Some(batch) = first.take() {
+                            return Some((Ok(batch), (None, rx, cancel)));
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => None,
+                            msg = rx.recv() => match msg {
+                                Some(RecordBatchMessage::Batch(batch)) => {
+                                    // 同一条流内 schema 必须一致。编码器会沿用第一个批次的 schema，
+                                    // 不一致的后续批次可能被静默改写或丢列，因此在编码前显式报错。
+                                    if !flight_schema_compatible(&stream_schema, &batch.schema()) {
+                                        let err = Error::internal(format!(
+                                            "flight exchange schema mismatch: batch schema {:?} differs from stream schema {:?}",
+                                            batch.schema(),
+                                            stream_schema
+                                        ));
+                                        let mut slot = schema_slot
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        if slot.is_none() {
+                                            *slot = Some(err.clone());
+                                        }
+                                        return Some((Err(FlightError::ExternalError(Box::new(err))), (None, rx, cancel)));
+                                    }
+                                    Some((Ok(batch), (None, rx, cancel)))
+                                }
+                                Some(RecordBatchMessage::Eos) => {
+                                    eos_flag_in.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    None
+                                }
+                                // 本地发送端被丢弃而没有 Eos：生产者未正常结束。
+                                None => None,
                             }
-                            Some(RecordBatchMessage::Eos) | None => None,
                         }
                     }
                 },
@@ -1402,7 +1722,42 @@ fn build_push_stream(
                         }
                     })
                 });
-            (OutboundFlightStream(Box::pin(encoded)), encode_error)
+            // 出站流末尾附加结束标记：编码失败时附加错误标记，否则附加正常结束标记。
+            // 接收侧 do_put 据此区分“正常发完”与“发布失败/提前结束”。
+            let tail_slot = encode_error.clone();
+            let tail_cancel = cancel;
+            let tail = stream::once(async move {
+                let failed = tail_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some();
+                if failed {
+                    let message = tail_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map(|err| err.message().to_string())
+                        .unwrap_or_default();
+                    Some(put_eos_err_marker(&message, None))
+                } else if !eos_received.load(std::sync::atomic::Ordering::SeqCst) {
+                    // 生产者没有发送 Eos 就结束（失败、被中止或被丢弃）：附加错误标记，
+                    // 接收侧不得把该流记为正常完成。
+                    Some(put_eos_err_marker(
+                        "flight exchange sender ended without sending Eos",
+                        None,
+                    ))
+                } else if tail_cancel.is_cancelled() {
+                    // 取消：不附加正常结束标记，接收侧按提前结束处理。
+                    None
+                } else {
+                    Some(put_eos_marker(FLIGHT_PUT_EOS_OK, None))
+                }
+            })
+            .filter_map(std::future::ready);
+            (
+                OutboundFlightStream(Box::pin(encoded.chain(tail))),
+                encode_error,
+            )
         }
     }
 }
