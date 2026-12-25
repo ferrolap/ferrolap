@@ -242,10 +242,10 @@ impl MetaNode {
         }
     }
 
-    /// Publish this node's Raft status into `metrics` (S1-C4).
+    /// 把本节点的 Raft 状态发布到 `metrics`（S1-C4）。
     ///
-    /// Reads [`Self::cluster_status`] and writes the `ferrolap_meta_raft_*` gauges.
-    /// Call on demand; no background thread or configuration key is involved.
+    /// 读取 [`Self::cluster_status`]，写入 `ferrolap_meta_raft_*` 指标。
+    /// 由调用方按需调用，不启动后台线程，也不引入配置键。
     pub fn publish_metrics(&self, metrics: &ferrolap_common::OpsMetrics) {
         let status = self.cluster_status();
         let role = match status.role {

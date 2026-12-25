@@ -98,14 +98,15 @@ impl MetaClient {
     #[doc(hidden)]
     #[must_use]
     pub fn with_watch_test_fault(mut self, fault: Arc<WatchTestFault>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.fault = Some(fault);
-        }
+        // 注入失败时直接失败，避免测试在客户端已被共享后悄悄失去故障注入。
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("with_watch_test_fault 必须在 MetaClient 被共享之前调用");
+        inner.fault = Some(fault);
         self
     }
 
     /// `Now` 起点的线性一致读，属于首次注册的一部分，失败时绝不退回直接用 `Now` 注册。
-    /// `Unavailable` / `Timeout` 按续订相同的退避重试，最多 16 次，轮换端点由 `call_with_redirect` 完成；
+    /// `Unavailable` / `Timeout` 按续订相同的退避重试：首次调用失败后最多再重试 16 次，即最多 17 次调用；轮换端点由 `call_with_redirect` 完成；
     /// 耗尽后返回末次错误。其他错误不重试，直接返回。失败时不注册 watch，也不递增重连计数。
     async fn linearizable_revision_with_retry(&self, range: &KeyRange) -> MetaResult<Revision> {
         let mut backoff = WATCH_BACKOFF_INITIAL;
@@ -446,9 +447,12 @@ pub struct WatchTestFault {
 #[derive(Default)]
 struct WatchTestFaultState {
     read: usize,
-    cut_after: Option<usize>,
+    cut_after: Vec<usize>,
     corrupt_next: bool,
+    stream_error_next: bool,
+    rewrite_next_put_key: bool,
     watch_opened: usize,
+    watch_addrs: Vec<String>,
     list_calls: usize,
     list_error: Option<MetaError>,
 }
@@ -469,14 +473,29 @@ impl WatchTestFault {
         self.lock().watch_opened
     }
 
-    /// 当已读取消息数达到 `n` 时，下一次读取注入一次传输错误。
+    /// 当已读取消息数达到 `n` 时，下一次读取注入一次传输错误。可登记多个断点。
     pub fn cut_after(&self, n: usize) {
-        self.lock().cut_after = Some(n);
+        self.lock().cut_after.push(n);
     }
 
     /// 把下一条读到的 watch 消息改成无法解码的内容。
     pub fn corrupt_next(&self) {
         self.lock().corrupt_next = true;
+    }
+
+    /// 把下一条读到的 watch 消息换成服务端流内 `Internal` 错误。
+    pub fn stream_error_next(&self) {
+        self.lock().stream_error_next = true;
+    }
+
+    /// 把下一条读到的快照或增量 `Put` 的键改掉，用来制造续订比对不一致。
+    pub fn rewrite_next_put_key(&self) {
+        self.lock().rewrite_next_put_key = true;
+    }
+
+    /// 每次成功打开 watch 流时记录的端点，按打开顺序。
+    pub fn watch_addrs(&self) -> Vec<String> {
+        self.lock().watch_addrs.clone()
     }
 
     /// `Now` 起点首次注册前的线性一致 list 被调用的次数。
@@ -536,7 +555,9 @@ async fn open_watch(
         match client.watch(req.clone()).await {
             Ok(stream) => {
                 if let Some(fault) = &inner.fault {
-                    fault.lock().watch_opened += 1;
+                    let mut state = fault.lock();
+                    state.watch_opened += 1;
+                    state.watch_addrs.push(addr.clone());
                 }
                 return Ok((Box::pin(stream), addr));
             }
@@ -633,9 +654,9 @@ async fn loop_step(session: &mut WatchSession) {
         };
         let cut_now = session.inner.fault.as_ref().is_some_and(|fault| {
             let mut state = fault.lock();
-            if state.cut_after.is_some_and(|n| state.read >= n) {
+            if let Some(pos) = state.cut_after.iter().position(|n| state.read >= *n) {
                 // 测试注入：在已读取 n 条消息后精确断流一次。
-                state.cut_after = None;
+                state.cut_after.remove(pos);
                 true
             } else {
                 false
@@ -667,12 +688,23 @@ async fn loop_step(session: &mut WatchSession) {
                     if state.corrupt_next {
                         state.corrupt_next = false;
                         msg = BytesMsg::new(b"not a watch message".to_vec());
+                    } else if state.stream_error_next {
+                        state.stream_error_next = false;
+                        msg = injected_stream_error();
+                    } else if state.rewrite_next_put_key {
+                        state.rewrite_next_put_key = false;
+                        msg = rewrite_put_key(&msg);
                     }
                 }
                 match decode_watch_msg(&msg) {
-                    Ok(event) => event,
-                    Err(err) => {
-                        // 解码失败或流内错误都不是传输错误或异常 EOF，直接交付错误并结束流。
+                    DecodedWatch::Event(event) => event,
+                    DecodedWatch::StreamError(err) => {
+                        // 服务端流内 Err 或 Redirect 按传输层断流处理，依游标退避续订。
+                        session.on_disconnect(err).await;
+                        continue;
+                    }
+                    DecodedWatch::DecodeFailure(err) => {
+                        // 只有真正的解码失败不重连，交付错误后结束流。
                         session.stream = None;
                         session.done = true;
                         session.outbox.push_back(Err(err));
@@ -849,21 +881,63 @@ impl WatchSession {
     }
 }
 
-fn decode_watch_msg(msg: &BytesMsg) -> MetaResult<WatchEvent> {
-    let resp: KvResponse = msg
-        .decode_json()
-        .map_err(|e| MetaError::Internal(format!("watch decode failure: {e}")))?;
+/// watch 消息的解码结果：事件、服务端流内错误、或真正的解码失败。
+enum DecodedWatch {
+    Event(WatchEvent),
+    StreamError(MetaError),
+    DecodeFailure(MetaError),
+}
+
+fn decode_watch_msg(msg: &BytesMsg) -> DecodedWatch {
+    let resp: KvResponse = match msg.decode_json() {
+        Ok(resp) => resp,
+        Err(e) => {
+            return DecodedWatch::DecodeFailure(MetaError::Internal(format!(
+                "watch decode failure: {e}"
+            )));
+        }
+    };
     match resp {
-        KvResponse::Ok { body } => {
-            let wire: WireWatchEvent = serde_json::from_slice(&body)
-                .map_err(|e| MetaError::Internal(format!("watch decode failure: {e}")))?;
-            Ok(WatchEvent::from(wire))
-        }
-        KvResponse::Err { body } => {
-            let w: WireMetaError = serde_json::from_slice(&body)
-                .map_err(|e| MetaError::Internal(format!("watch decode failure: {e}")))?;
-            Err(MetaError::from(w))
-        }
-        KvResponse::Redirect(_) => Err(MetaError::Unavailable),
+        KvResponse::Ok { body } => match serde_json::from_slice::<WireWatchEvent>(&body) {
+            Ok(wire) => DecodedWatch::Event(WatchEvent::from(wire)),
+            Err(e) => DecodedWatch::DecodeFailure(MetaError::Internal(format!(
+                "watch decode failure: {e}"
+            ))),
+        },
+        KvResponse::Err { body } => match serde_json::from_slice::<WireMetaError>(&body) {
+            Ok(w) => DecodedWatch::StreamError(MetaError::from(w)),
+            Err(e) => DecodedWatch::DecodeFailure(MetaError::Internal(format!(
+                "watch decode failure: {e}"
+            ))),
+        },
+        KvResponse::Redirect(_) => DecodedWatch::StreamError(MetaError::Unavailable),
     }
+}
+
+/// 测试注入：构造一条服务端流内 `Internal` 错误消息。
+fn injected_stream_error() -> BytesMsg {
+    let resp = KvResponse::Err {
+        body: serde_json::to_vec(&WireMetaError::from(&MetaError::Internal(
+            "injected stream error".into(),
+        )))
+        .unwrap_or_default(),
+    };
+    BytesMsg::encode_json(&resp).unwrap_or_else(|_| BytesMsg::new(Vec::new()))
+}
+
+/// 测试注入：把一条 `Put` 的键改成另一个键，修订号保持不变。
+fn rewrite_put_key(msg: &BytesMsg) -> BytesMsg {
+    let Ok(KvResponse::Ok { body }) = msg.decode_json::<KvResponse>() else {
+        return msg.clone();
+    };
+    let Ok(mut wire) = serde_json::from_slice::<WireWatchEvent>(&body) else {
+        return msg.clone();
+    };
+    if let WireWatchEvent::Put { key, .. } = &mut wire {
+        *key = b"s1c4/mismatch/rewritten".to_vec();
+    }
+    let resp = KvResponse::Ok {
+        body: serde_json::to_vec(&wire).unwrap_or_default(),
+    };
+    BytesMsg::encode_json(&resp).unwrap_or_else(|_| msg.clone())
 }

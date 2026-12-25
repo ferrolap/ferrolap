@@ -270,6 +270,8 @@ pub struct OpsMetrics {
     meta_raft_gauges: [AtomicU64; 4],
     /// S1-C4：`MetaClient::watch` 成功重连次数。
     meta_raft_watch_reconnects: AtomicU64,
+    /// S1-C4：保护角色与 gauge 作为一组写入和读取，避免 render 看到新旧混合的状态。
+    meta_raft_status_lock: Mutex<()>,
 }
 
 /// S1-C4：`ferrolap_meta_raft_role` 的 `role` 标签取值，顺序固定。
@@ -305,6 +307,7 @@ impl OpsMetrics {
             meta_raft_role: AtomicU64::new(META_RAFT_ROLE_UNSET),
             meta_raft_gauges: zeros(),
             meta_raft_watch_reconnects: AtomicU64::new(0),
+            meta_raft_status_lock: Mutex::new(()),
         }
     }
 
@@ -513,6 +516,10 @@ impl OpsMetrics {
             .iter()
             .position(|known| *known == role)
             .map_or(META_RAFT_ROLE_UNSET, |index| index as u64);
+        let _guard = self
+            .meta_raft_status_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.meta_raft_role.store(role_index, Ordering::Relaxed);
         for (slot, value) in self.meta_raft_gauges.iter().zip([
             current_term,
@@ -708,6 +715,10 @@ impl OpsMetrics {
             push_type(&mut text, name, ty);
             push_sample(&mut text, name, value);
         }
+        let _raft_guard = self
+            .meta_raft_status_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let role_index = self.meta_raft_role.load(Ordering::Relaxed);
         push_type(&mut text, "ferrolap_meta_raft_role", "gauge");
         for (index, role) in META_RAFT_ROLES.iter().enumerate() {

@@ -1,4 +1,4 @@
-//! S1-C4: Raft metadata metrics and `MetaClient::watch` re-subscription.
+//! S1-C4：Raft 元数据指标，以及 `MetaClient::watch` 的切主自动续订。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,9 +71,8 @@ async fn find_leader_idx(nodes: &[MetaNode], timeout: Duration) -> usize {
     }
 }
 
-/// TCP forwarder in front of one node. `MetaNode::shutdown` is graceful and waits
-/// for open watch streams, so the test cuts client connections through the proxy
-/// to model a forcibly closed node.
+/// 节点前的 TCP 转发代理。`MetaNode::shutdown` 是优雅关闭，会等待仍打开的 watch 流，
+/// 因此测试通过代理切断客户端连接，模拟节点被强制关闭。
 struct Proxy {
     addr: String,
     accept: tokio::task::AbortHandle,
@@ -111,7 +110,7 @@ impl Proxy {
         }
     }
 
-    /// Stop accepting and drop every forwarded connection.
+    /// 停止接受新连接，并断开所有已转发的连接。
     fn cut(&self) {
         self.accept.abort();
         let _ = self.cut.send(true);
@@ -137,8 +136,7 @@ fn role_label(role: RaftRole) -> &'static str {
     }
 }
 
-/// Acceptance 1: stopping the watched leader forces a leader change; the watch
-/// re-subscribes elsewhere and delivers every later write exactly once in order.
+/// 验收 1：停止当前 watch 所连的 Leader 会触发切主；watch 改到其他端点续订，并按顺序恰好一次地收到之后的写入。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watch_resubscribes_after_leader_stops_without_loss_or_duplicates() {
     let dir = temp_dir("reconnect");
@@ -164,7 +162,7 @@ async fn watch_resubscribes_after_leader_stops_without_loss_or_duplicates() {
     for n in &nodes {
         proxies.push(Proxy::start(n.as_ref().unwrap().addr.clone()).await);
     }
-    // Put the leader first so a fresh client's watch is served by the leader.
+    // 把 Leader 放在端点列表首位，使新客户端的 watch 由 Leader 提供。
     let mut order: Vec<String> = vec![proxies[leader].addr.clone()];
     for (idx, proxy) in proxies.iter().enumerate() {
         if idx != leader {
@@ -172,11 +170,15 @@ async fn watch_resubscribes_after_leader_stops_without_loss_or_duplicates() {
         }
     }
     let metrics = Arc::new(OpsMetrics::new());
-    let client = MetaClient::new(order).with_metrics(Arc::clone(&metrics));
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let client = MetaClient::new(order)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+    let old_leader_id = nodes[leader].as_ref().unwrap().id;
 
     let first = apply(&client, "s1c4/seed").await;
-    // The seed write may cache the leader's real address from a redirect hint;
-    // reset endpoints so the watch itself is served through the proxy.
+    // 种子写入可能根据重定向提示缓存 Leader 的真实地址；
+    // 重置端点，使 watch 本身经过代理。
     client
         .set_endpoints(
             client
@@ -199,15 +201,15 @@ async fn watch_resubscribes_after_leader_stops_without_loss_or_duplicates() {
     }
     assert_eq!(metrics.meta_raft_watch_reconnects(), 0);
 
-    // Forcibly cut the watched leader's client connections, then stop the leader
-    // so the remaining voters elect a new one.
+    // 强制切断 watch 所连 Leader 的客户端连接，再停止该 Leader，
+    // 让其余投票节点选出新 Leader。
     proxies[leader].cut();
     let stopped = nodes[leader].take().unwrap();
     tokio::spawn(async move {
         let _ = stopped.shutdown().await;
     });
 
-    // Writes go straight to the surviving nodes' real addresses.
+    // 写入直接发往存活节点的真实地址。
     let alive: Vec<String> = nodes.iter().flatten().map(|n| n.addr.clone()).collect();
     let writer = MetaClient::new(alive);
     let mut expected = Vec::new();
@@ -232,25 +234,53 @@ async fn watch_resubscribes_after_leader_stops_without_loss_or_duplicates() {
         }
     }
 
+    let marker = apply(&writer, "s1c4/marker").await;
     let mut got = Vec::new();
-    while got.len() < 20 {
+    loop {
         match next_event(&mut stream, Duration::from_secs(30)).await {
-            Some(Ok(WatchEvent::Put { revision, .. })) => got.push(revision),
+            Some(Ok(WatchEvent::Put { revision, key, .. })) => {
+                let done = key.as_slice() == b"s1c4/marker";
+                got.push(revision);
+                if done {
+                    break;
+                }
+            }
             other => panic!("expected put event, got {other:?}"),
         }
     }
-    assert_eq!(got, expected, "all 20 writes delivered in revision order");
+    let mut want = expected.clone();
+    want.push(marker);
+    assert_eq!(
+        got, want,
+        "20 writes delivered in order, then the marker, without duplicates"
+    );
     assert!(got.windows(2).all(|w| w[0] < w[1]), "strictly increasing");
     assert!(
         metrics.meta_raft_watch_reconnects() >= 1,
         "reconnect counter must increase"
     );
-    // No duplicate or extra event is queued right after the 20 writes.
+    let new_leader_id = nodes
+        .iter()
+        .flatten()
+        .find(|n| n.cluster_status().role == RaftRole::Leader)
+        .map(|n| n.id);
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), stream.next())
-            .await
-            .is_err(),
-        "no extra event expected"
+        new_leader_id.is_some() && new_leader_id != Some(old_leader_id),
+        "leader must change after the watched leader stops, old={old_leader_id} new={new_leader_id:?}"
+    );
+    let addrs = fault.watch_addrs();
+    assert!(
+        addrs.len() >= 2,
+        "watch must reopen on another endpoint: {addrs:?}"
+    );
+    assert_eq!(
+        addrs[0], proxies[leader].addr,
+        "initial watch is served by the leader proxy"
+    );
+    assert_ne!(
+        addrs[0],
+        *addrs.last().unwrap(),
+        "resubscribe must move to another endpoint: {addrs:?}"
     );
 
     drop(stream);
@@ -263,8 +293,7 @@ async fn watch_resubscribes_after_leader_stops_without_loss_or_duplicates() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Acceptance 2: a compacted cursor yields the in-stream Compacted event, then
-/// the stream ends without reconnecting.
+/// 验收 2：游标已被压缩时，调用方收到流内 Compacted 事件，随后流结束且不重连。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compacted_watch_delivers_event_and_ends_without_reconnect() {
     let dir = temp_dir("compacted");
@@ -274,7 +303,7 @@ async fn compacted_watch_delivers_event_and_ends_without_reconnect() {
     let client = MetaClient::new(endpoints).with_metrics(Arc::clone(&metrics));
     apply(&client, "s1c4/compacted").await;
 
-    // A fresh store treats revision 0 as already compacted.
+    // 以已被压缩的修订号订阅。
     let mut stream = client
         .watch(KeyRange::all(), WatchStart::FromRevision(Revision(0)))
         .await
@@ -303,8 +332,7 @@ async fn compacted_watch_delivers_event_and_ends_without_reconnect() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Acceptance 3: with every node stopped, the watch ends with an error after
-/// bounded retries instead of hanging.
+/// 验收 3：全部节点停止后，watch 在有界重试内以错误结束，不会一直挂起。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watch_ends_with_error_after_all_nodes_stop() {
     let dir = temp_dir("all-stop");
@@ -318,8 +346,8 @@ async fn watch_ends_with_error_after_all_nodes_stop() {
     let client = MetaClient::new(endpoints.clone()).with_metrics(Arc::clone(&metrics));
 
     let first = apply(&client, "s1c4/seed").await;
-    // The seed write may cache the leader's real address from a redirect hint;
-    // reset endpoints so the watch itself is served through the proxy.
+    // 种子写入可能根据重定向提示缓存 Leader 的真实地址；
+    // 重置端点，使 watch 本身经过代理。
     client
         .set_endpoints(
             client
@@ -370,7 +398,7 @@ async fn watch_ends_with_error_after_all_nodes_stop() {
     assert!(started.elapsed() < Duration::from_secs(60));
     assert_eq!(metrics.meta_raft_watch_reconnects(), 0);
 
-    // A new watch against the stopped cluster also fails instead of hanging.
+    // 对已停止的集群新建 watch 也应失败，而不是挂起。
     let fresh = MetaClient::new(endpoints);
     let result = tokio::time::timeout(
         Duration::from_secs(30),
@@ -382,13 +410,13 @@ async fn watch_ends_with_error_after_all_nodes_stop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Acceptance 4: publish_metrics renders all six series and matches cluster_status.
+/// 验收 4：publish_metrics 输出全部 6 项系列，并与 cluster_status 一致。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn publish_metrics_matches_cluster_status_for_leader_and_follower() {
     let dir = temp_dir("metrics");
     let nodes = start_three_node_cluster(&dir).await.expect("cluster");
     let leader = find_leader_idx(&nodes, Duration::from_secs(10)).await;
-    // Followers report Learner with an empty membership until they apply it.
+    // 跟随者在应用成员关系之前会报告 Learner 且投票者为空。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !nodes.iter().enumerate().all(|(idx, n)| {
         let st = n.cluster_status();
@@ -576,12 +604,13 @@ async fn same_revision_batch_resumes_after_partial_delivery() {
         }
         other => panic!("expected later event, got {other:?}"),
     }
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), stream.next())
-            .await
-            .is_err(),
-        "no duplicate event expected"
-    );
+    apply(&writer, "s1c4/batch/marker").await;
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { .. })) => {
+            assert_eq!(key_of(&event), b"s1c4/batch/marker");
+        }
+        other => panic!("expected marker event, got {other:?}"),
+    }
 
     drop(stream);
     stop_nodes(nodes, &dir).await;
@@ -683,12 +712,13 @@ async fn synced_disconnect_resumes_from_next_revision() {
     assert_eq!(got, vec![w1, w2]);
     assert!(fault.watch_opened() >= 2);
     assert!(metrics.meta_raft_watch_reconnects() >= 1);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), stream.next())
-            .await
-            .is_err(),
-        "exactly the two writes"
-    );
+    apply(&writer, "s1c4/synced/marker").await;
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { .. })) => {
+            assert_eq!(key_of(&event), b"s1c4/synced/marker");
+        }
+        other => panic!("expected marker event, got {other:?}"),
+    }
 
     drop(stream);
     stop_nodes(nodes, &dir).await;
@@ -725,12 +755,13 @@ async fn now_disconnect_before_delivery_loses_nothing() {
         fault.watch_opened() >= 2,
         "must resubscribe from rewritten revision"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), stream.next())
-            .await
-            .is_err(),
-        "no extra event expected"
-    );
+    apply(&writer, "s1c4/now/marker").await;
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { .. })) => {
+            assert_eq!(key_of(&event), b"s1c4/now/marker");
+        }
+        other => panic!("expected marker event, got {other:?}"),
+    }
 
     drop(stream);
     stop_nodes(nodes, &dir).await;
@@ -856,5 +887,203 @@ async fn now_watch_returns_internal_list_error_without_retry() {
         "internal error must return without backoff"
     );
 
+    stop_nodes(nodes, &dir).await;
+}
+
+/// 增量阶段服务端发出流内 Internal 后，客户端按游标续订，不丢事件也不重复。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_stream_internal_error_resubscribes_without_loss_or_duplicates() {
+    let (dir, nodes) = start_cluster("stream-err").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(endpoints)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+    let writer = MetaClient::new(nodes.iter().map(|n| n.addr.clone()).collect());
+
+    let seed = apply(&writer, "s1c4/stream/seed").await;
+    let mut stream = client
+        .watch(
+            KeyRange::prefix(b"s1c4/stream/"),
+            WatchStart::FromRevision(Revision(seed.0 + 1)),
+        )
+        .await
+        .expect("watch");
+    let first = apply(&writer, "s1c4/stream/a").await;
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+            assert_eq!(revision, first);
+            assert_eq!(key_of(&event), b"s1c4/stream/a");
+        }
+        other => panic!("expected first incremental put, got {other:?}"),
+    }
+
+    // 下一条服务端消息被替换成流内 Internal，随后的写入应在续订后送达。
+    fault.stream_error_next();
+    let second = apply(&writer, "s1c4/stream/b").await;
+    let third = apply(&writer, "s1c4/stream/c").await;
+    apply(&writer, "s1c4/stream/marker").await;
+
+    let mut got = Vec::new();
+    loop {
+        match next_event(&mut stream, Duration::from_secs(20)).await {
+            Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+                let done = key_of(&event) == b"s1c4/stream/marker";
+                got.push((key_of(&event), revision));
+                if done {
+                    break;
+                }
+            }
+            other => panic!("expected put after in-stream error, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        got.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        vec![
+            b"s1c4/stream/b".to_vec(),
+            b"s1c4/stream/c".to_vec(),
+            b"s1c4/stream/marker".to_vec(),
+        ]
+    );
+    assert_eq!(got[0].1, second);
+    assert_eq!(got[1].1, third);
+    assert!(
+        fault.watch_opened() >= 2,
+        "in-stream error must resubscribe"
+    );
+    assert!(metrics.meta_raft_watch_reconnects() >= 1);
+
+    drop(stream);
+    stop_nodes(nodes, &dir).await;
+}
+
+/// 增量续订时，同一修订号的重放事件与已交付事件不一致，则合成 Compacted { R + 1 } 并结束。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_replay_mismatch_delivers_synthesized_compacted() {
+    let (dir, nodes) = start_cluster("mismatch").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(endpoints)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+    let writer = MetaClient::new(nodes.iter().map(|n| n.addr.clone()).collect());
+
+    let seed = apply(&writer, "s1c4/mismatch/seed").await;
+    let mut stream = client
+        .watch(
+            KeyRange::prefix(b"s1c4/mismatch/"),
+            WatchStart::FromRevision(Revision(seed.0 + 1)),
+        )
+        .await
+        .expect("watch");
+    let batch = writer
+        .write_batch(vec![
+            put("s1c4/mismatch/a", "a"),
+            put("s1c4/mismatch/b", "b"),
+            put("s1c4/mismatch/c", "c"),
+        ])
+        .await
+        .expect("batch");
+    let BatchOutcome::Applied { revision: r, .. } = batch else {
+        panic!("batch not applied: {batch:?}");
+    };
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+            assert_eq!(revision, r);
+            assert_eq!(key_of(&event), b"s1c4/mismatch/a");
+        }
+        other => panic!("expected first batch event, got {other:?}"),
+    }
+    fault.cut_after(fault.messages_read());
+    // 续订后的第一条重放事件会被改键，从而与已交付的 a 不一致。
+    fault.rewrite_next_put_key();
+
+    match next_event(&mut stream, Duration::from_secs(20)).await {
+        Some(Ok(WatchEvent::Compacted { oldest_available })) => {
+            assert_eq!(oldest_available, Revision(r.0 + 1));
+        }
+        other => panic!("expected synthesized compacted, got {other:?}"),
+    }
+    assert_eq!(stream.next().await, None, "stream ends after compacted");
+    assert_eq!(fault.watch_opened(), 2);
+    assert!(metrics.meta_raft_watch_reconnects() >= 1);
+
+    stop_nodes(nodes, &dir).await;
+}
+
+/// 同一修订号的丢弃过程中再次断流，续订后仍不丢、不重复。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_disconnect_during_same_revision_skip_loses_nothing() {
+    let (dir, nodes) = start_cluster("repeat-cut").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(endpoints)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+    let writer = MetaClient::new(nodes.iter().map(|n| n.addr.clone()).collect());
+
+    let seed = apply(&writer, "s1c4/repeat/seed").await;
+    let mut stream = client
+        .watch(
+            KeyRange::prefix(b"s1c4/repeat/"),
+            WatchStart::FromRevision(Revision(seed.0 + 1)),
+        )
+        .await
+        .expect("watch");
+    let batch = writer
+        .write_batch(vec![
+            put("s1c4/repeat/a", "a"),
+            put("s1c4/repeat/b", "b"),
+            put("s1c4/repeat/c", "c"),
+        ])
+        .await
+        .expect("batch");
+    let BatchOutcome::Applied { revision: r, .. } = batch else {
+        panic!("batch not applied: {batch:?}");
+    };
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+            assert_eq!(revision, r);
+            assert_eq!(key_of(&event), b"s1c4/repeat/a");
+        }
+        other => panic!("expected first batch event, got {other:?}"),
+    }
+    let read = fault.messages_read();
+    // 第一次断流发生在交付 a 之后；续订读到重放的 a 之后再断一次。
+    fault.cut_after(read);
+    fault.cut_after(read + 1);
+
+    let mut rest = Vec::new();
+    for _ in 0..2 {
+        match next_event(&mut stream, Duration::from_secs(20)).await {
+            Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+                assert_eq!(revision, r);
+                rest.push(key_of(&event));
+            }
+            other => panic!("expected remaining batch event, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        rest,
+        vec![b"s1c4/repeat/b".to_vec(), b"s1c4/repeat/c".to_vec()]
+    );
+    assert!(
+        fault.watch_opened() >= 3,
+        "two disconnects must resubscribe twice"
+    );
+    assert!(metrics.meta_raft_watch_reconnects() >= 2);
+
+    apply(&writer, "s1c4/repeat/marker").await;
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { .. })) => {
+            assert_eq!(key_of(&event), b"s1c4/repeat/marker");
+        }
+        other => panic!("expected marker event, got {other:?}"),
+    }
+
+    drop(stream);
     stop_nodes(nodes, &dir).await;
 }
