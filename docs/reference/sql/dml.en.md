@@ -148,7 +148,7 @@ INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'f
 SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.ndjson', 'format'='ndjson');
 ```
 
-The statement above succeeded and wrote 2 rows after `/tmp/ferrolap-dml` was added to `storage.files_allowed_dirs`.
+After `/tmp/ferrolap-dml` was added to `storage.files_allowed_dirs`, the `INSERT` above succeeded and wrote 2 rows; the second statement, the `SELECT`, only reads the file and writes nothing.
 
 | Case | Error code | Message |
 | --- | --- | --- |
@@ -213,6 +213,7 @@ REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- overwrites the whole row with 
 | The column list does not list a primary-key column | 1210 / HY000 | `REPLACE INTO requires primary-key column 'id'` |
 | A `NOT NULL` column has no value | 1210 / HY000 | `REPLACE INTO requires a value for NOT NULL column '...'` |
 | A value is not a literal | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| A value is a decimal literal (such as `1.5`), a date literal, or another form | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
 
 ## 7. UPDATE and DELETE
 
@@ -226,7 +227,7 @@ DELETE FROM [database_name.]table_name WHERE primary_key_predicate;
 `UPDATE` and `DELETE` support only Primary Key / Unique Key row-store tables, and can locate rows only by primary key.
 
 - If the target table is not a `PRIMARY KEY` or `UNIQUE KEY` table with `orientation=row`, the statement returns 1235 / 42000 with the message `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table` or `UPDATE/DELETE/REPLACE by primary key requires orientation=row`. `UPDATE` and `DELETE` on a Duplicate table therefore return 1235 / 42000.
-- `WHERE` must be a complete primary-key predicate: every primary-key column has an equality comparison with a literal, and the conditions are joined with `AND`; a single-column primary key can also be written as `primary_key_column IN (literal [, ...])`. Any other predicate returns 1235 / 42000 with the message `UPDATE/DELETE requires a complete primary-key equality or IN predicate`.
+- `WHERE` must be a complete primary-key predicate: every primary-key column has an equality comparison with a literal, and the conditions are joined with `AND`; a single-column primary key can also be written as `primary_key_column IN (literal [, ...])`, but `IN` applies only to `DELETE`; `UPDATE` supports only a single complete primary-key equality condition, see section 7.1. Any other predicate returns 1235 / 42000 with the message `UPDATE/DELETE requires a complete primary-key equality or IN predicate`.
 - Without `WHERE`, the statement returns 1235 / 42000 with the message `UPDATE requires a WHERE primary-key predicate` or `DELETE requires a WHERE primary-key predicate`.
 - Forms with `JOIN`, a subquery, `LIMIT`, `ORDER BY`, or `RETURNING` return 1235 / 42000.
 - When the primary-key predicate contains NULL (such as `id = NULL` or `id IN (NULL)`), no row matches; the statement succeeds and affects 0 rows.
@@ -239,7 +240,7 @@ DELETE FROM [database_name.]table_name WHERE primary_key_predicate;
 - `SET` must list every non-primary-key column, and every value must be a literal.
 - `SET` cannot change a primary-key column; otherwise the statement returns 1235 / 42000 with a message like `UPDATE SET on primary-key column 'id' is unsupported`.
 - `UPDATE` changes only rows that are currently visible; it does not insert new rows.
-- `UPDATE` currently supports a single equality key; when `WHERE primary_key_column IN (...)` matches more than one key, the statement returns 1235 / 42000 with the message `UPDATE by primary key currently supports a single equality key`.
+- `UPDATE` currently supports a single equality key; when a single-column primary key is written as `WHERE primary_key_column IN (...)` and the `IN` list, after removing duplicates and NULLs, contains more than one key, the statement returns 1235 / 42000 with the message `UPDATE by primary key currently supports a single equality key`. If exactly one key remains after removing duplicates and NULLs (such as `IN (1, 1)` or `IN (1, NULL)`), the statement uses that one key; if no key remains (such as `IN (NULL)`), the statement succeeds and affects 0 rows.
 - **Partial-column `UPDATE`: status "Pending decision" (W-5, whether partial-column `UPDATE` is included in phase 1).** A `SET` that lists every non-primary-key column is merged; a `SET` that does not list every non-primary-key column returns 1235 / 42000 with a message like `UPDATE must assign column 'amount'; phase 1 literal SET only covers assigned columns and primary key`.
 
 ```sql

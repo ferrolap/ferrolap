@@ -147,7 +147,7 @@ INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'f
 SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.ndjson', 'format'='ndjson');
 ```
 
-上面的语句在把 `/tmp/ferrolap-dml` 写入 `storage.files_allowed_dirs` 后成功，写入 2 行。
+把 `/tmp/ferrolap-dml` 写入 `storage.files_allowed_dirs` 后，上面的 `INSERT` 成功，写入 2 行；第二条 `SELECT` 只读取文件，不写入。
 
 | 情形 | 错误码 | 消息 |
 | --- | --- | --- |
@@ -212,6 +212,7 @@ REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- 覆盖 id = 1 的整行
 | 列清单没有列出主键列 | 1210 / HY000 | `REPLACE INTO requires primary-key column 'id'` |
 | `NOT NULL` 列没有值 | 1210 / HY000 | `REPLACE INTO requires a value for NOT NULL column '...'` |
 | 值不是字面量 | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| 值是小数字面量（如 `1.5`）或日期字面量等其它形式 | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
 
 ## 7. UPDATE 与 DELETE
 
@@ -225,7 +226,7 @@ DELETE FROM [库名.]表名 WHERE 主键谓词;
 `UPDATE` 和 `DELETE` 只支持主键 / 唯一键的行存表，并且只能按主键定位行。
 
 - 目标表不是 `orientation=row` 的 `PRIMARY KEY` 或 `UNIQUE KEY` 表时返回 1235 / 42000，消息为 `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table`，或 `UPDATE/DELETE/REPLACE by primary key requires orientation=row`。明细表上的 `UPDATE` 和 `DELETE` 因此返回 1235 / 42000。
-- `WHERE` 必须是完整的主键谓词：每个主键列都有一个与字面量的等值比较，各条件用 `AND` 连接；单列主键还可以写 `主键列 IN (字面量 [, ...])`。其它谓词返回 1235 / 42000，消息为 `UPDATE/DELETE requires a complete primary-key equality or IN predicate`。
+- `WHERE` 必须是完整的主键谓词：每个主键列都有一个与字面量的等值比较，各条件用 `AND` 连接；单列主键还可以写 `主键列 IN (字面量 [, ...])`，但 `IN` 只适用于 `DELETE`；`UPDATE` 只支持单个完整主键的等值条件，见第 7.1 节。其它谓词返回 1235 / 42000，消息为 `UPDATE/DELETE requires a complete primary-key equality or IN predicate`。
 - 没有 `WHERE` 时返回 1235 / 42000，消息为 `UPDATE requires a WHERE primary-key predicate` 或 `DELETE requires a WHERE primary-key predicate`。
 - 带 `JOIN`、子查询、`LIMIT`、`ORDER BY` 或 `RETURNING` 的形式返回 1235 / 42000。
 - 主键谓词中出现 NULL（如 `id = NULL`、`id IN (NULL)`）时不匹配任何行，语句成功，影响 0 行。
@@ -238,7 +239,7 @@ DELETE FROM [库名.]表名 WHERE 主键谓词;
 - `SET` 必须列出全部非主键列，每个值必须是字面量。
 - `SET` 不能修改主键列，否则返回 1235 / 42000，消息形如 `UPDATE SET on primary-key column 'id' is unsupported`。
 - `UPDATE` 只修改当前可见的行，不会插入新行。
-- `UPDATE` 目前只支持单个等值主键，`WHERE 主键列 IN (...)` 匹配多个键时返回 1235 / 42000，消息为 `UPDATE by primary key currently supports a single equality key`。
+- `UPDATE` 目前只支持单个等值主键，单列主键写成 `WHERE 主键列 IN (...)` 时，`IN` 列表去重并去掉 NULL 后如果多于一个键，返回 1235 / 42000，消息为 `UPDATE by primary key currently supports a single equality key`。去重并去掉 NULL 后只剩一个键时（如 `IN (1, 1)`、`IN (1, NULL)`）按这一个键执行；一个键也不剩时（如 `IN (NULL)`）语句成功，影响 0 行。
 - **部分列 `UPDATE`：状态「待决定」（W-5，部分列 `UPDATE` 是否纳入阶段 1）。** 列全非主键列的 `SET` 已合入；`SET` 未列全非主键列时返回 1235 / 42000，消息形如 `UPDATE must assign column 'amount'; phase 1 literal SET only covers assigned columns and primary key`。
 
 ```sql
