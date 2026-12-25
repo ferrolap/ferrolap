@@ -7,7 +7,7 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # 建表与表模型
