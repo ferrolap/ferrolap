@@ -1,5 +1,5 @@
 //! S1-L3：`FILES()` CSV 方言与 Stream Load 相同方言逐行一致；
-//! `enclose` 与 `column_separator` 相同的校验只作用于 `FILES()`。
+//! `enclose` 与 `column_separator` 相同时，`FILES()` 与 Stream Load 都拒绝。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,7 +145,7 @@ async fn s1l3_files_csv_matches_stream_load_same_dialect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s1l3_stream_load_enclose_equal_to_separator_is_unchanged() {
+async fn s1l3_stream_load_enclose_equal_to_separator_is_rejected() {
     let engine = Engine::open();
     let session = engine.open_embedded_session();
     for sql in [
@@ -156,7 +156,9 @@ async fn s1l3_stream_load_enclose_equal_to_separator_is_unchanged() {
         session.execute_sql(sql).await.unwrap();
     }
     let meta = engine.load_target("d", "t").await.unwrap();
-    ferrolap_load::parse_load_headers(
+    // S1-L4 之后，Stream Load 在 enclose 与单字节 column_separator 相同时
+    // 返回 InvalidArgument，与 FILES() 侧的 enclose 冲突校验一致。
+    let err = ferrolap_load::parse_load_headers(
         &[("column_separator", ","), ("enclose", ",")],
         &meta,
         TimeoutLimits {
@@ -164,20 +166,16 @@ async fn s1l3_stream_load_enclose_equal_to_separator_is_unchanged() {
             txn_timeout: std::time::Duration::from_secs(600),
         },
     )
-    .expect("Stream Load 仍接受 enclose 与 column_separator 相同");
-    let response = load(
-        &engine,
-        "t",
-        &[("column_separator", ","), ("enclose", ",")],
-        "1,,a,\n",
-    )
-    .await;
-    // Stream Load 仍接受 enclose 与 column_separator 相同的 header：作业能建立，
-    // 结果只取决于数据本身（这里该行字段数为 4，按列数不匹配过滤）。
+    .expect_err("Stream Load 拒绝 enclose 与 column_separator 相同");
+    assert_eq!(err.kind(), &ferrolap_common::ErrorKind::InvalidArgument);
+    assert!(err.message().contains("enclose"), "{}", err.message());
     assert!(
-        !response.message.contains("enclose"),
+        err.message().contains("column_separator"),
         "{}",
-        response.message
+        err.message()
     );
-    let _ = response.status;
+    assert_eq!(
+        err.message(),
+        "header 'enclose' must not be the same as 'column_separator'"
+    );
 }

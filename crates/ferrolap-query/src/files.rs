@@ -759,8 +759,9 @@ fn parse_format(raw: &RawArgs) -> Result<FilesFormat> {
                 .as_deref()
                 .map(|value| ferrolap_load::parse_files_csv_byte(value, "escape"))
                 .transpose()?;
-            // 只在 FILES() 路径校验：enclose 与字段分隔符相同会使字段边界有歧义。
-            // Stream Load 的 enclose header 不做这项检查，行为保持不变。
+            // enclose 与字段分隔符相同会使字段边界有歧义，FILES() 在此返回
+            // InvalidArgument。Stream Load 在 S1-L4 之后对单字节 column_separator
+            // 也做同样的校验，两边都会拒绝这种组合。
             if enclose == Some(delimiter) {
                 return Err(Error::invalid_argument(ENCLOSE_EQUALS_SEPARATOR));
             }
