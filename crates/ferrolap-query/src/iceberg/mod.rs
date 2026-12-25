@@ -44,9 +44,9 @@ pub use avro_manifest::{
     write_manifest_avro_partitioned, write_manifest_list_avro,
 };
 pub use browse::{
-    CREDENTIAL_ONLY_MESSAGE, check_rest_auth, external_metadata_table_schema, external_table_schema,
-    is_credential_only_rest, list_external_catalog_tables, list_external_namespaces,
-    list_external_tables,
+    CREDENTIAL_ONLY_MESSAGE, check_rest_auth, external_metadata_table_schema,
+    external_table_schema, is_credential_only_rest, list_external_catalog_tables,
+    list_external_namespaces, list_external_tables,
 };
 pub use cache::{
     IcebergMetadataCache, TABLE_LOCATION_MAX_ENTRIES, TABLE_LOCATION_TTL, global_cache,
@@ -577,7 +577,9 @@ pub async fn load_external_metadata_table(
             MetadataTableKind::Snapshots | MetadataTableKind::Refs | MetadataTableKind::History => {
                 metadata_tables::metadata_table(kind, &table_label, &metadata)
             }
-            MetadataTableKind::Manifests | MetadataTableKind::Files | MetadataTableKind::Partitions => {
+            MetadataTableKind::Manifests
+            | MetadataTableKind::Files
+            | MetadataTableKind::Partitions => {
                 let Some(snapshot_id) = metadata.current_snapshot_id else {
                     return empty_manifest_metadata_table(kind);
                 };
@@ -648,7 +650,9 @@ pub async fn load_external_metadata_table(
             MetadataTableKind::Snapshots | MetadataTableKind::Refs | MetadataTableKind::History => {
                 metadata_tables::metadata_table(kind, &table_label, &metadata)
             }
-            MetadataTableKind::Manifests | MetadataTableKind::Files | MetadataTableKind::Partitions => {
+            MetadataTableKind::Manifests
+            | MetadataTableKind::Files
+            | MetadataTableKind::Partitions => {
                 let Some(snapshot_id) = metadata.current_snapshot_id else {
                     return empty_manifest_metadata_table(kind);
                 };
