@@ -485,3 +485,376 @@ async fn publish_metrics_matches_cluster_status_for_leader_and_follower() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn key_of(event: &WatchEvent) -> Vec<u8> {
+    match event {
+        WatchEvent::Put { key, .. } | WatchEvent::Delete { key, .. } => key.as_slice().to_vec(),
+        other => panic!("expected put or delete, got {other:?}"),
+    }
+}
+
+async fn start_cluster(label: &str) -> (std::path::PathBuf, Vec<MetaNode>) {
+    let dir = temp_dir(label);
+    let nodes = start_three_node_cluster(&dir).await.expect("cluster");
+    let _ = find_leader_idx(&nodes, Duration::from_secs(10)).await;
+    (dir, nodes.into())
+}
+
+async fn stop_nodes(nodes: Vec<MetaNode>, dir: &std::path::Path) {
+    for node in nodes {
+        let _ = tokio::time::timeout(Duration::from_secs(10), node.shutdown()).await;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 验收 5：同一修订号的 3 个事件断在第 1 个之后，续订后恰好补齐其余 2 个。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_revision_batch_resumes_after_partial_delivery() {
+    let (dir, nodes) = start_cluster("same-rev").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(endpoints)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+    let writer = MetaClient::new(nodes.iter().map(|n| n.addr.clone()).collect());
+
+    let seed = apply(&writer, "s1c4/batch/seed").await;
+    let mut stream = client
+        .watch(
+            KeyRange::prefix(b"s1c4/batch/"),
+            WatchStart::FromRevision(Revision(seed.0 + 1)),
+        )
+        .await
+        .expect("watch");
+
+    let batch = writer
+        .write_batch(vec![
+            put("s1c4/batch/a", "a"),
+            put("s1c4/batch/b", "b"),
+            put("s1c4/batch/c", "c"),
+        ])
+        .await
+        .expect("batch");
+    let BatchOutcome::Applied { revision: r, .. } = batch else {
+        panic!("batch not applied: {batch:?}");
+    };
+
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+            assert_eq!(revision, r);
+            assert_eq!(key_of(&event), b"s1c4/batch/a");
+        }
+        other => panic!("expected first batch event, got {other:?}"),
+    }
+    // 已交付第 1 个事件后，在读取下一条消息前注入一次断流。
+    fault.cut_after(fault.messages_read());
+
+    let mut rest = Vec::new();
+    for _ in 0..2 {
+        match next_event(&mut stream, Duration::from_secs(20)).await {
+            Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+                assert_eq!(revision, r);
+                rest.push(key_of(&event));
+            }
+            other => panic!("expected remaining batch event, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        rest,
+        vec![b"s1c4/batch/b".to_vec(), b"s1c4/batch/c".to_vec()]
+    );
+    assert!(fault.watch_opened() >= 2, "watch must have resubscribed");
+    assert!(metrics.meta_raft_watch_reconnects() >= 1);
+
+    let later = apply(&writer, "s1c4/batch/d").await;
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+            assert_eq!(revision, later);
+            assert!(revision > r);
+            assert_eq!(key_of(&event), b"s1c4/batch/d");
+        }
+        other => panic!("expected later event, got {other:?}"),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), stream.next())
+            .await
+            .is_err(),
+        "no duplicate event expected"
+    );
+
+    drop(stream);
+    stop_nodes(nodes, &dir).await;
+}
+
+/// 验收 6：快照中途断流时合成 Compacted { S + 1 } 并结束，不续订。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_disconnect_delivers_synthesized_compacted_and_ends() {
+    let (dir, nodes) = start_cluster("snapshot").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(endpoints)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+    let writer = MetaClient::new(nodes.iter().map(|n| n.addr.clone()).collect());
+    for key in ["s1c4/snap/a", "s1c4/snap/b", "s1c4/snap/c"] {
+        apply(&writer, key).await;
+    }
+
+    let mut stream = client
+        .watch(KeyRange::prefix(b"s1c4/snap/"), WatchStart::InitialSnapshot)
+        .await
+        .expect("watch");
+    let s = match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Ok(event @ WatchEvent::Put { revision, .. })) => {
+            assert_eq!(key_of(&event), b"s1c4/snap/a");
+            revision
+        }
+        other => panic!("expected first snapshot put, got {other:?}"),
+    };
+    fault.cut_after(fault.messages_read());
+    apply(&writer, "s1c4/snap/d").await;
+    writer
+        .write_batch(vec![MetaOp::Delete {
+            key: MetaKey::new(b"s1c4/snap/a".to_vec()),
+        }])
+        .await
+        .expect("delete");
+
+    match next_event(&mut stream, Duration::from_secs(20)).await {
+        Some(Ok(WatchEvent::Compacted { oldest_available })) => {
+            assert_eq!(oldest_available, Revision(s.0 + 1));
+        }
+        other => panic!("expected synthesized compacted, got {other:?}"),
+    }
+    assert_eq!(stream.next().await, None, "stream ends after compacted");
+    assert_eq!(metrics.meta_raft_watch_reconnects(), 0);
+    assert_eq!(
+        fault.watch_opened(),
+        1,
+        "snapshot disconnect must not resubscribe"
+    );
+
+    stop_nodes(nodes, &dir).await;
+}
+
+/// 验收 7：Synced 之后断流，以 FromRevision(S + 1) 续订，恰好收到断流期间的 2 条。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synced_disconnect_resumes_from_next_revision() {
+    let (dir, nodes) = start_cluster("synced").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(endpoints)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+    let writer = MetaClient::new(nodes.iter().map(|n| n.addr.clone()).collect());
+    apply(&writer, "s1c4/synced/a").await;
+
+    let mut stream = client
+        .watch(
+            KeyRange::prefix(b"s1c4/synced/"),
+            WatchStart::InitialSnapshot,
+        )
+        .await
+        .expect("watch");
+    let s = loop {
+        match next_event(&mut stream, Duration::from_secs(10)).await {
+            Some(Ok(WatchEvent::Put { .. })) => {}
+            Some(Ok(WatchEvent::Synced { revision })) => break revision,
+            other => panic!("expected snapshot then synced, got {other:?}"),
+        }
+    };
+    fault.cut_after(fault.messages_read());
+    let w1 = apply(&writer, "s1c4/synced/b").await;
+    let w2 = apply(&writer, "s1c4/synced/c").await;
+
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        match next_event(&mut stream, Duration::from_secs(20)).await {
+            Some(Ok(WatchEvent::Put { revision, .. })) => {
+                assert!(revision > s);
+                got.push(revision);
+            }
+            other => panic!("expected post-sync put, got {other:?}"),
+        }
+    }
+    assert_eq!(got, vec![w1, w2]);
+    assert!(fault.watch_opened() >= 2);
+    assert!(metrics.meta_raft_watch_reconnects() >= 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), stream.next())
+            .await
+            .is_err(),
+        "exactly the two writes"
+    );
+
+    drop(stream);
+    stop_nodes(nodes, &dir).await;
+}
+
+/// 验收 8：Now 起点尚未交付任何事件就断流，续订后不遗漏断流期间的 2 条写入。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn now_disconnect_before_delivery_loses_nothing() {
+    let (dir, nodes) = start_cluster("now").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let client = MetaClient::new(endpoints).with_watch_test_fault(Arc::clone(&fault));
+    let writer = MetaClient::new(nodes.iter().map(|n| n.addr.clone()).collect());
+    apply(&writer, "s1c4/now/seed").await;
+
+    // 首次读取前注入断流，此时调用方尚未收到任何事件。
+    fault.cut_after(0);
+    let mut stream = client
+        .watch(KeyRange::prefix(b"s1c4/now/"), WatchStart::Now)
+        .await
+        .expect("watch");
+    let w1 = apply(&writer, "s1c4/now/a").await;
+    let w2 = apply(&writer, "s1c4/now/b").await;
+
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        match next_event(&mut stream, Duration::from_secs(20)).await {
+            Some(Ok(WatchEvent::Put { revision, .. })) => got.push(revision),
+            other => panic!("expected write after now, got {other:?}"),
+        }
+    }
+    assert_eq!(got, vec![w1, w2]);
+    assert!(
+        fault.watch_opened() >= 2,
+        "must resubscribe from rewritten revision"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), stream.next())
+            .await
+            .is_err(),
+        "no extra event expected"
+    );
+
+    drop(stream);
+    stop_nodes(nodes, &dir).await;
+}
+
+/// 验收 9：无法解码的消息交付带解码失败标记的 Internal，结束流且不重连。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decode_failure_ends_stream_without_reconnect() {
+    let (dir, nodes) = start_cluster("decode").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(endpoints)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+
+    let mut stream = client
+        .watch(KeyRange::all(), WatchStart::Now)
+        .await
+        .expect("watch");
+    fault.corrupt_next();
+    apply(&client, "s1c4/decode/a").await;
+
+    match next_event(&mut stream, Duration::from_secs(10)).await {
+        Some(Err(MetaError::Internal(msg))) => {
+            assert!(
+                msg.contains("watch decode failure"),
+                "decode failure must be distinguishable, got {msg}"
+            );
+        }
+        other => panic!("expected decode failure, got {other:?}"),
+    }
+    assert_eq!(
+        stream.next().await,
+        None,
+        "stream ends after decode failure"
+    );
+    assert_eq!(metrics.meta_raft_watch_reconnects(), 0);
+    assert_eq!(fault.watch_opened(), 1);
+
+    stop_nodes(nodes, &dir).await;
+}
+
+/// 验收 10：全部端点不可达时，Now 起点的 watch 在有界重试后返回错误，不返回流。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn now_watch_returns_error_when_all_endpoints_unreachable() {
+    // 绑定后立刻释放端口，得到确定不可达的本地地址。
+    let mut dead = Vec::new();
+    for _ in 0..3 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        dead.push(listener.local_addr().unwrap().to_string());
+        drop(listener);
+    }
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(dead)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.watch(KeyRange::all(), WatchStart::Now),
+    )
+    .await
+    .expect("now watch must return after bounded retries");
+    match result {
+        Err(MetaError::Unavailable | MetaError::Timeout) => {}
+        Err(other) => panic!("expected unavailable or timeout, got {other:?}"),
+        Ok(_) => panic!("watch must not return a stream or fall back to Now registration"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(
+        fault.watch_opened(),
+        0,
+        "list failure must not register watch"
+    );
+    assert_eq!(metrics.meta_raft_watch_reconnects(), 0);
+    // 首次 list 失败后按退避重试 16 次，共 17 次调用。
+    assert_eq!(
+        fault.list_calls(),
+        17,
+        "unavailable list must retry 16 times"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(6_000),
+        "retries must back off instead of returning immediately"
+    );
+}
+
+/// 验收 10（b）：Now 起点的 list 返回 Internal 时直接返回，不重试，也不注册 watch。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn now_watch_returns_internal_list_error_without_retry() {
+    let (dir, nodes) = start_cluster("now-internal").await;
+    let endpoints: Vec<String> = nodes.iter().map(|n| n.addr.clone()).collect();
+    let fault = Arc::new(ferrolap_meta_raft::WatchTestFault::new());
+    let metrics = Arc::new(OpsMetrics::new());
+    let client = MetaClient::new(endpoints)
+        .with_metrics(Arc::clone(&metrics))
+        .with_watch_test_fault(Arc::clone(&fault));
+    fault.fail_list_with(MetaError::Internal("injected list failure".into()));
+
+    let started = tokio::time::Instant::now();
+    let result = client.watch(KeyRange::all(), WatchStart::Now).await;
+    match result {
+        Err(MetaError::Internal(msg)) => assert!(msg.contains("injected list failure")),
+        Err(other) => panic!("expected injected internal error, got {other:?}"),
+        Ok(_) => panic!("watch must not return a stream when list fails"),
+    }
+    assert_eq!(
+        fault.list_calls(),
+        1,
+        "internal list error must not be retried"
+    );
+    assert_eq!(
+        fault.watch_opened(),
+        0,
+        "list failure must not register watch"
+    );
+    assert_eq!(metrics.meta_raft_watch_reconnects(), 0);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "internal error must return without backoff"
+    );
+
+    stop_nodes(nodes, &dir).await;
+}
