@@ -81,6 +81,16 @@ pub fn node_prefix() -> &'static [u8] {
     b"n/node/"
 }
 
+/// Secret 元数据键 `c/sec/{name}`。
+pub fn secret_key(name: &str) -> MetaKey {
+    catalog_key(b"c/sec/", name.as_bytes())
+}
+
+/// 全部 Secret 元数据键前缀（`c/sec/`）。
+pub fn secret_prefix() -> &'static [u8] {
+    b"c/sec/"
+}
+
 fn catalog_key(prefix: &[u8], suffix: &[u8]) -> MetaKey {
     MetaKey::new([prefix, suffix].concat())
 }
@@ -138,6 +148,8 @@ mod tests {
             ),
         ] {
             assert_eq!(node_prefix(), b"n/node/");
+            assert_eq!(secret_prefix(), b"c/sec/");
+            assert_eq!(secret_key("s3_prod").as_slice(), b"c/sec/s3_prod");
             assert_eq!(key.as_slice(), expected);
         }
     }

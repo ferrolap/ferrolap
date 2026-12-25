@@ -205,7 +205,6 @@ def check_metadata(meta, label):
     banned = {
         "rdkafka",
         "roaring",
-        "aes-gcm",
         "iceberg",
         "iceberg-datafusion",
         "opendal",
@@ -219,6 +218,30 @@ def check_metadata(meta, label):
     present = sorted(banned & {packages[pkg_id]["name"] for pkg_id in nodes})
     if present:
         errors.append(f"{label}: reserved or banned crates are in the resolve: {', '.join(present)}")
+
+    # aes-gcm may appear only as a normal dependency of ferrolap-catalog (S1-L6).
+    aes_users = []
+    aes_normal = False
+    for node in meta["resolve"]["nodes"]:
+        user = packages[node["id"]]
+        if user.get("source") is not None:
+            continue
+        for dep in node.get("deps", []):
+            dep_pkg = packages[dep["pkg"]]
+            if dep_pkg["name"] != "aes-gcm":
+                continue
+            if user["name"] != "ferrolap-catalog":
+                aes_users.append(user["name"])
+            elif "normal" in kinds_of(dep):
+                aes_normal = True
+    if aes_users:
+        errors.append(
+            f"{label}: aes-gcm is only allowed in ferrolap-catalog, found via {', '.join(sorted(set(aes_users)))}"
+        )
+    if not aes_normal:
+        errors.append(f"{label}: ferrolap-catalog must depend on aes-gcm normally")
+    else:
+        print(f"{label}: aes-gcm allowed only in ferrolap-catalog")
 
     # openraft / openraft-rt-tokio may appear only as normal deps of ferrolap-meta-raft
     # (docs/design/phase1-batch1-slices.md:150).

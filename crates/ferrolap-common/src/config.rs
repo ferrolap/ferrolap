@@ -32,6 +32,9 @@ pub struct Config {
     /// Authentication configuration.
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Security and Secret encryption configuration.
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 /// Process listener settings.
@@ -417,6 +420,16 @@ pub enum StorageBackend {
     Memory,
     /// S3 backend (`[storage.s3]`), self-contained client in `ferrolap-storage-api::s3`.
     S3,
+}
+
+/// 安全与凭据加密配置（`[security]`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// 可选主密钥文件路径（UTF-8，内容为 64 位十六进制或 Base64 编码的 32 字节密钥）。
+    /// 优先级低于环境变量 `FERROLAP_MASTER_KEY`；两者均未配置时服务可正常启动，
+    /// 仅在操作 Secret 时报错提示配置。
+    pub master_key_file: Option<String>,
 }
 
 /// Configured authentication accounts.

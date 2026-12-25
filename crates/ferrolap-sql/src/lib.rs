@@ -149,6 +149,7 @@ pub struct FerrolapDialect {
     ddl: RefCell<Option<(usize, Result<Ddl>)>>,
     show_table_status: RefCell<Option<(usize, ShowTableStatus)>>,
     show_external_catalogs: Cell<Option<usize>>,
+    show_secrets: Cell<Option<usize>>,
     parsing_ddl: Cell<bool>,
     tokenizing_show_like_pattern: Cell<bool>,
 }
@@ -176,6 +177,12 @@ impl Dialect for FerrolapDialect {
             self.show_external_catalogs.set(Some(start));
             return Some(Ok(Statement::ShowVariable {
                 variable: vec![SqlIdent::new("EXTERNAL"), SqlIdent::new("CATALOGS")],
+            }));
+        }
+        if words_match_show_secrets(parser) {
+            self.show_secrets.set(Some(start));
+            return Some(Ok(Statement::ShowVariable {
+                variable: vec![SqlIdent::new("SECRETS")],
             }));
         }
         if parser.parse_keywords(&[Keyword::SHOW, Keyword::VARIABLES]) {
@@ -296,6 +303,20 @@ fn parse_show_variables(
     })
 }
 
+fn words_match_show_secrets(parser: &mut Parser<'_>) -> bool {
+    let is_show = matches!(&parser.peek_nth_token_ref(0).token,
+        Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("SHOW"));
+    let is_secrets = matches!(&parser.peek_nth_token_ref(1).token,
+        Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("SECRETS"));
+    if is_show && is_secrets {
+        parser.next_token();
+        parser.next_token();
+        true
+    } else {
+        false
+    }
+}
+
 fn words_match_show_external_catalogs(_parser: &mut Parser<'_>) -> bool {
     // Fallback if Keyword::CATALOGS is unavailable in this sqlparser version.
     false
@@ -406,6 +427,8 @@ pub enum ParsedStatement {
     ShowTableStatus(ShowTableStatus),
     /// `SHOW EXTERNAL CATALOGS`.
     ShowExternalCatalogs,
+    /// `SHOW SECRETS`.
+    ShowSecrets,
     /// A statement using sqlparser's standard AST.
     Sql(Box<Statement>),
 }
@@ -425,20 +448,23 @@ pub fn parse_statements(sql: &str) -> Result<Vec<ParsedStatement>> {
         let start = parser.get_current_index();
         let ast = parser.parse_statement();
         let show_external = dialect.show_external_catalogs.take();
+        let show_secrets = dialect.show_secrets.take();
         let statement = match (
             dialect.ddl.take(),
             dialect.show_table_status.take(),
             show_external,
+            show_secrets,
         ) {
-            (Some((at, ddl)), _, _) if at == start => ParsedStatement::Ddl(ddl?),
-            (Some((_, Err(error))), _, _) => return Err(error),
-            (Some((_, Ok(_))), _, _) => {
+            (Some((at, ddl)), _, _, _) if at == start => ParsedStatement::Ddl(ddl?),
+            (Some((_, Err(error))), _, _, _) => return Err(error),
+            (Some((_, Ok(_))), _, _, _) => {
                 return Err(Error::unsupported(
                     "nested Ferrolap DDL is unsupported in M2",
                 ));
             }
-            (_, Some((at, show)), _) if at == start => ParsedStatement::ShowTableStatus(show),
-            (_, _, Some(at)) if at == start => ParsedStatement::ShowExternalCatalogs,
+            (_, Some((at, show)), _, _) if at == start => ParsedStatement::ShowTableStatus(show),
+            (_, _, Some(at), _) if at == start => ParsedStatement::ShowExternalCatalogs,
+            (_, _, _, Some(at)) if at == start => ParsedStatement::ShowSecrets,
             _ => {
                 let ast = ast.map_err(|error| Error::parse(error.to_string()))?;
                 ddl::validate_sql(&ast)?;
@@ -468,9 +494,9 @@ pub fn statement_kind(sql: &str) -> StmtKind {
     };
     match statement {
         ParsedStatement::Ddl(_) => StmtKind::Ddl,
-        ParsedStatement::ShowTableStatus(_) | ParsedStatement::ShowExternalCatalogs => {
-            StmtKind::Other
-        }
+        ParsedStatement::ShowTableStatus(_)
+        | ParsedStatement::ShowExternalCatalogs
+        | ParsedStatement::ShowSecrets => StmtKind::Other,
         ParsedStatement::Sql(ast) => match ast.as_ref() {
             Statement::Insert(_) => StmtKind::Insert,
             Statement::Query(_) | Statement::Explain { .. } => StmtKind::Select,

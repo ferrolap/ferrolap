@@ -3,8 +3,9 @@ use std::ops::ControlFlow;
 
 use ferrolap_catalog::{
     AddColumnDefinition, BucketScheme, ColumnMeta, ColumnPosition, Ddl,
-    EXTERNAL_CATALOG_PROPERTY_KEYS, ExternalCatalogKind, KeysType, Orientation, TableDefinition,
-    TableName, ViewDefinition, validate_external_catalog_properties,
+    EXTERNAL_CATALOG_PROPERTY_KEYS, ExternalCatalogKind, KeysType, Orientation, SecretPayload,
+    TableDefinition, TableName, ViewDefinition, validate_external_catalog_properties,
+    validate_secret_name,
 };
 use ferrolap_common::{ColumnId, Error, ErrorKind, Result};
 use ferrolap_types::LogicalType;
@@ -242,6 +243,10 @@ pub(super) fn parse(parser: &mut Parser<'_>) -> Option<ParsedDdl> {
         Some(create_external_catalog(parser))
     } else if consume_words(parser, &["DROP", "EXTERNAL", "CATALOG"]) {
         Some(drop_external_catalog(parser))
+    } else if consume_words(parser, &["CREATE", "SECRET"]) {
+        Some(create_secret(parser))
+    } else if consume_words(parser, &["DROP", "SECRET"]) {
+        Some(drop_secret(parser))
     } else if consume_words(parser, &["CREATE", "DATABASE"]) {
         Some(create_database(parser))
     } else if consume_words(parser, &["DROP", "DATABASE"]) {
@@ -1034,6 +1039,68 @@ fn create_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
     ))
 }
 
+fn create_secret(parser: &mut Parser<'_>) -> ParsedDdl {
+    let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+    let raw_name = parser.parse_object_name(false)?;
+    let name = database_name(&raw_name)?;
+    validate_secret_name(&name)?;
+    let properties = parse_secret_properties(parser)?;
+    let payload = SecretPayload::from_properties(&properties)?;
+    let ddl = Ddl::CreateSecret {
+        name,
+        if_not_exists,
+        payload,
+    };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
+}
+
+fn drop_secret(parser: &mut Parser<'_>) -> ParsedDdl {
+    let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let raw_name = parser.parse_object_name(false)?;
+    let name = database_name(&raw_name)?;
+    validate_secret_name(&name)?;
+    let ddl = Ddl::DropSecret { name, if_exists };
+    Ok((
+        Statement::Commit {
+            chain: false,
+            end: false,
+            modifier: None,
+        },
+        ddl,
+    ))
+}
+
+fn parse_secret_properties(
+    parser: &mut Parser<'_>,
+) -> std::result::Result<BTreeMap<String, String>, DdlError> {
+    parser.expect_token(&Token::LParen)?;
+    let mut properties = BTreeMap::new();
+    if parser.consume_token(&Token::RParen) {
+        return Err(invalid("CREATE SECRET requires at least one property").into());
+    }
+    loop {
+        let key = parse_property_string(parser)?;
+        parser.expect_token(&Token::Eq)?;
+        let value = parse_property_string(parser)?;
+        let normalized_key = key.trim().to_ascii_lowercase();
+        if properties.insert(normalized_key.clone(), value).is_some() {
+            return Err(invalid(format!("duplicate secret property '{normalized_key}'")).into());
+        }
+        if parser.consume_token(&Token::RParen) {
+            break;
+        }
+        parser.expect_token(&Token::Comma)?;
+    }
+    Ok(properties)
+}
+
 fn drop_external_catalog(parser: &mut Parser<'_>) -> ParsedDdl {
     let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
     let name = parser.parse_object_name(false)?;
@@ -1696,5 +1763,70 @@ mod tests {
             "CREATE EXTERNAL CATALOG ice PROPERTIES ('type'='iceberg_filesystem', 'warehouse'='s3://bkt/wh')",
             &["storage.endpoint"],
         );
+    }
+
+    #[test]
+    fn parses_create_drop_show_secret_ddl_and_redacts_debug() {
+        let stmts = crate::parse_statements(
+            "CREATE SECRET IF NOT EXISTS s3_prod (                'type' = 's3',                 'access_key' = 'AKIA_EXAMPLE',                 'secret_key' = 'TOP_SECRET_VALUE',                 'region' = 'us-west-2',                 'endpoint' = 'http://127.0.0.1:9000',                 'allow_http' = 'true'            );             CREATE SECRET kafka_prod (                'type' = 'kafka',                 'sasl_mechanism' = 'SCRAM-SHA-256',                 'sasl_username' = 'kafka_u',                 'sasl_password' = 'kafka_secret_pw'            );             SHOW SECRETS;             DROP SECRET IF EXISTS s3_prod;             DROP SECRET kafka_prod;",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 5);
+        match &stmts[0] {
+            crate::ParsedStatement::Ddl(Ddl::CreateSecret {
+                name,
+                if_not_exists,
+                payload,
+            }) => {
+                assert_eq!(name, "s3_prod");
+                assert!(*if_not_exists);
+                assert_eq!(payload.kind(), ferrolap_catalog::SecretKind::S3);
+                let dbg = format!("{:?}", stmts[0]);
+                assert!(!dbg.contains("TOP_SECRET_VALUE"));
+                assert!(!dbg.contains("AKIA_EXAMPLE"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match &stmts[1] {
+            crate::ParsedStatement::Ddl(Ddl::CreateSecret {
+                name,
+                if_not_exists,
+                payload,
+            }) => {
+                assert_eq!(name, "kafka_prod");
+                assert!(!if_not_exists);
+                assert_eq!(payload.kind(), ferrolap_catalog::SecretKind::Kafka);
+                let dbg = format!("{:?}", stmts[1]);
+                assert!(!dbg.contains("kafka_secret_pw"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(stmts[2], crate::ParsedStatement::ShowSecrets);
+        assert_eq!(
+            stmts[3],
+            crate::ParsedStatement::Ddl(Ddl::DropSecret {
+                name: "s3_prod".to_owned(),
+                if_exists: true,
+            })
+        );
+        assert_eq!(
+            stmts[4],
+            crate::ParsedStatement::Ddl(Ddl::DropSecret {
+                name: "kafka_prod".to_owned(),
+                if_exists: false,
+            })
+        );
+
+        // 非法类型、缺字段、多余字段、重复字段均报错
+        for bad in [
+            "CREATE SECRET s1 ('type' = 'gcs', 'access_key' = 'a', 'secret_key' = 'b')",
+            "CREATE SECRET s1 ('type' = 's3', 'access_key' = 'a')",
+            "CREATE SECRET s1 ('type' = 's3', 'access_key' = 'a', 'secret_key' = 'b', 'extra' = '1')",
+            "CREATE SECRET s1 ('type' = 's3', 'access_key' = 'a', 'access_key' = 'b', 'secret_key' = 'c')",
+            "CREATE SECRET s1 ('type' = 'kafka', 'sasl_mechanism' = 'PLAIN', 'sasl_username' = 'u')",
+        ] {
+            let err = crate::parse_statements(bad).unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{bad}");
+        }
     }
 }

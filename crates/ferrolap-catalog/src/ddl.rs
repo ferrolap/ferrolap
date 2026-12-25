@@ -165,6 +165,22 @@ pub enum Ddl {
         /// Whether an absent catalog makes this statement a no-op.
         if_exists: bool,
     },
+    /// 创建加密 Secret（S1-L6）。
+    CreateSecret {
+        /// Secret 名称。
+        name: String,
+        /// 同名已存在时是否按无操作成功返回。
+        if_not_exists: bool,
+        /// 已校验的凭据载荷（`Debug` 输出已脱敏）。
+        payload: crate::SecretPayload,
+    },
+    /// 删除 Secret（S1-L6）。
+    DropSecret {
+        /// Secret 名称。
+        name: String,
+        /// 不存在时是否按无操作成功返回。
+        if_exists: bool,
+    },
 }
 
 /// Validated schema and options for CREATE VIEW.
