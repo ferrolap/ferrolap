@@ -258,6 +258,12 @@ pub struct OpsMetrics {
     iceberg_files: [AtomicU64; 2],
     /// M9-6B：Iceberg 元数据缓存计数（hits, misses, evictions）。
     iceberg_cache: [AtomicU64; 3],
+    /// S1-F4：行存 PkIndex 解码缓存命中 / 未命中计数。
+    row_pk_index_cache: [AtomicU64; 2],
+    /// S1-F4：行存 RowSegment 页缓存命中 / 未命中计数。
+    row_page_cache: [AtomicU64; 2],
+    /// S1-F4：行存缓存 gauge（pk_entries, pk_capacity, page_entries, page_capacity）。
+    row_cache_gauges: [AtomicU64; 4],
 }
 
 impl OpsMetrics {
@@ -282,6 +288,9 @@ impl OpsMetrics {
             iceberg_manifests: zeros(),
             iceberg_files: zeros(),
             iceberg_cache: zeros(),
+            row_pk_index_cache: zeros(),
+            row_page_cache: zeros(),
+            row_cache_gauges: zeros(),
         }
     }
 
@@ -419,6 +428,58 @@ impl OpsMetrics {
             self.iceberg_cache[0].load(Ordering::Relaxed),
             self.iceberg_cache[1].load(Ordering::Relaxed),
             self.iceberg_cache[2].load(Ordering::Relaxed),
+        ]
+    }
+
+    /// S1-F4：记一次行存 PkIndex 解码缓存命中。
+    pub fn record_row_pk_index_cache_hit(&self) {
+        self.row_pk_index_cache[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S1-F4：记一次行存 PkIndex 解码缓存未命中。
+    pub fn record_row_pk_index_cache_miss(&self) {
+        self.row_pk_index_cache[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S1-F4：记一次行存 RowSegment 页缓存命中。
+    pub fn record_row_page_cache_hit(&self) {
+        self.row_page_cache[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S1-F4：记一次行存 RowSegment 页缓存未命中。
+    pub fn record_row_page_cache_miss(&self) {
+        self.row_page_cache[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// S1-F4：设置行存缓存条目数与容量 gauge。
+    pub fn set_row_cache_gauges(
+        &self,
+        pk_entries: u64,
+        pk_capacity: u64,
+        page_entries: u64,
+        page_capacity: u64,
+    ) {
+        for (slot, value) in
+            self.row_cache_gauges
+                .iter()
+                .zip([pk_entries, pk_capacity, page_entries, page_capacity])
+        {
+            slot.store(value, Ordering::Relaxed);
+        }
+    }
+
+    /// S1-F4：行存缓存指标快照，依次为 PkIndex 命中、未命中、条目数、容量，
+    /// 页命中、未命中、条目数、容量。
+    pub fn row_cache_snapshot(&self) -> [u64; 8] {
+        [
+            self.row_pk_index_cache[0].load(Ordering::Relaxed),
+            self.row_pk_index_cache[1].load(Ordering::Relaxed),
+            self.row_cache_gauges[0].load(Ordering::Relaxed),
+            self.row_cache_gauges[1].load(Ordering::Relaxed),
+            self.row_page_cache[0].load(Ordering::Relaxed),
+            self.row_page_cache[1].load(Ordering::Relaxed),
+            self.row_cache_gauges[2].load(Ordering::Relaxed),
+            self.row_cache_gauges[3].load(Ordering::Relaxed),
         ]
     }
 
@@ -576,6 +637,23 @@ impl OpsMetrics {
         .zip(iceberg)
         {
             push_type(&mut text, name, "counter");
+            push_sample(&mut text, name, value);
+        }
+        let row = self.row_cache_snapshot();
+        for ((name, ty), value) in [
+            ("ferrolap_row_pk_index_cache_hits_total", "counter"),
+            ("ferrolap_row_pk_index_cache_misses_total", "counter"),
+            ("ferrolap_row_pk_index_cache_entries", "gauge"),
+            ("ferrolap_row_pk_index_cache_capacity", "gauge"),
+            ("ferrolap_row_page_cache_hits_total", "counter"),
+            ("ferrolap_row_page_cache_misses_total", "counter"),
+            ("ferrolap_row_page_cache_entries", "gauge"),
+            ("ferrolap_row_page_cache_capacity", "gauge"),
+        ]
+        .into_iter()
+        .zip(row)
+        {
+            push_type(&mut text, name, ty);
             push_sample(&mut text, name, value);
         }
         text

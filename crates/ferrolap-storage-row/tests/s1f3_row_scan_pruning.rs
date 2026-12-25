@@ -395,10 +395,15 @@ impl Env {
         let plan = reader.plan(&req).unwrap();
         self.store.reset();
         let batches: Vec<RecordBatch> = reader.scan(req).unwrap().try_collect().await.unwrap();
-        let cached_pages = format.serving_cache().page_len_for_test();
+        // 预填页不算扫描读取：S1-F3 的语义是“扫描只请求命中页”，S1-F4 在页
+        // 未命中时会把同段其他页顺带预填进页缓存，因此页缓存条目数会包含被
+        // 裁剪或 LIMIT 早停跳过的同段页。这里改用按请求计数的
+        // page_requests_for_test，保持“扫描实际请求的页数”这一原有含义，
+        // 断言阈值不变。每次扫描使用全新的 serving 缓存，计数从 0 开始。
+        let requested_pages = format.serving_cache().page_requests_for_test();
         let row_gets = self.store.row_gets();
         let read_segs = self.store.read_row_segments();
-        (plan, batches, cached_pages, row_gets, read_segs)
+        (plan, batches, requested_pages, row_gets, read_segs)
     }
 }
 

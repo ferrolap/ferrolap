@@ -7,17 +7,26 @@
 //! plan and, for `INSERT ... SELECT`, the existing insert sink.
 //!
 //! Decoding seam: [`open_listing`]. Both formats open the canonical path with
-//! `File::open` and read that file only. CSV is decoded with arrow-csv. The
-//! delimiter defaults to a tab; `column_separator` may override it with one
-//! byte. The first row is data, not a header. The path is not passed to
+//! `File::open` and read that file only. CSV has two decoding paths, chosen
+//! by the statement's arguments:
+//!
+//! - When none of `skip_header`, `enclose`, and `escape` is given, CSV is
+//!   decoded with arrow-csv exactly as before these options existed: the
+//!   default double quote, CRLF handling, inferred column types, empty fields
+//!   as NULL, skipped blank lines, and BOM removal all stay unchanged.
+//! - When any of `skip_header`, `enclose`, or `escape` is given, CSV is
+//!   decoded with `ferrolap_load::decode_files_csv`, which reuses the Stream
+//!   Load CSV decoder and dialect; every column is nullable Utf8 text.
+//!
+//! The delimiter defaults to a tab; `column_separator` may override it with
+//! one byte on both paths. The first row is data unless `skip_header` skips
+//! it. The path is not passed to
 //! `ListingTableUrl`, which treats `*`, `?`, and `[` as a glob and would list
 //! the parent directory. Parquet uses the `parquet` crate's Arrow batch reader
 //! (`ArrayReader` is `Send`). `ferrolap-query` does not enable DataFusion's
 //! Parquet feature: `scripts/check-deps.sh` allows `datafusion-datasource-parquet`
-//! only in `ferrolap-storage-columnar`. `ferrolap-load` does not decode CSV or
-//! Parquet yet (`execute_stream_load` is still the phase-0 scaffold), so this
-//! reader is not shared with Stream Load. When that crate grows a decoder,
-//! `open_listing` should call it. JSON and NDJSON are decoded by
+//! only in `ferrolap-storage-columnar`. Parquet is read with the `parquet`
+//! crate directly. JSON and NDJSON are decoded by
 //! `ferrolap_load::decode_files_json`, which reuses the Stream Load JSON
 //! decoder; every column is nullable Utf8 text. The binder rewrites `FILES()` into a registered table
 //! before planning, because named `'path' = '...'` arguments are folded before
@@ -63,9 +72,12 @@ use super::query_error;
 /// Format selected by the `format` argument. CSV and Parquet are this slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilesFormat {
-    /// Tab by default. `delimiter` is one byte from `column_separator`.
+    /// Tab by default. `dialect` is `None` when none of `skip_header`,
+    /// `enclose`, and `escape` was given; then the arrow-csv default path is
+    /// used. `Some` selects the Stream Load dialect decoder.
     Csv {
         delimiter: u8,
+        dialect: Option<ferrolap_load::FilesCsvDialect>,
     },
     Parquet,
     /// JSON document or NDJSON. All columns are nullable Utf8.
@@ -192,33 +204,81 @@ pub(crate) fn check_files(query: &Query, allowed: &[PathBuf]) -> Result<()> {
 /// The path is opened with `File::open`. CSV is not parsed as a listing URL.
 fn open_listing(path: &Path, format: FilesFormat) -> Result<Arc<dyn TableProvider>> {
     match format {
-        FilesFormat::Csv { delimiter } => open_csv(path, delimiter),
+        FilesFormat::Csv { delimiter, dialect } => open_csv(path, delimiter, dialect),
         FilesFormat::Parquet => open_parquet(path),
         FilesFormat::Json(_) => open_json(path, format),
     }
 }
 
+/// `FILES()` 中 `enclose` 与 `column_separator` 为同一字节。
+const ENCLOSE_EQUALS_SEPARATOR: &str = "FILES() enclose must differ from column_separator";
+
+fn csv_error(path: &Path, message: &str) -> Error {
+    Error::invalid_argument(format!(
+        "FILES() cannot read CSV file '{}': {message}",
+        path.display()
+    ))
+}
+
+fn decode_csv_file(
+    path: &Path,
+    dialect: ferrolap_load::FilesCsvDialect,
+) -> Result<ferrolap_load::FilesCsvTable> {
+    let bytes = std::fs::read(path).map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+    ferrolap_load::decode_files_csv(&bytes, &dialect)
+        .map_err(|error| csv_error(path, error.message()))
+}
+
 /// CSV with no header row. `delimiter` defaults to tab when the statement
-/// omits `column_separator`.
+/// omits `column_separator`. Used only by the default arrow-csv path.
 fn csv_format(delimiter: u8) -> datafusion::arrow::csv::reader::Format {
     datafusion::arrow::csv::reader::Format::default()
         .with_header(false)
         .with_delimiter(delimiter)
 }
 
-fn open_csv(path: &Path, delimiter: u8) -> Result<Arc<dyn TableProvider>> {
-    let file = std::fs::File::open(path).map_err(|_| Error::invalid_argument(CANNOT_READ))?;
-    let (schema, _) = csv_format(delimiter)
-        .infer_schema(file, Some(1024))
-        .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
-    let schema = Arc::new(schema);
+/// CSV schema. Without any dialect option the schema is inferred by
+/// arrow-csv, as before. With a dialect option the columns are named
+/// `column_1`, `column_2`, ... by the field count of the first physical row,
+/// and every column is nullable Utf8.
+fn open_csv(
+    path: &Path,
+    delimiter: u8,
+    dialect: Option<ferrolap_load::FilesCsvDialect>,
+) -> Result<Arc<dyn TableProvider>> {
+    let schema = match dialect {
+        None => {
+            let file =
+                std::fs::File::open(path).map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+            let (schema, _) = csv_format(delimiter)
+                .infer_schema(file, Some(1024))
+                .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+            Arc::new(schema)
+        }
+        Some(dialect) => {
+            let table = decode_csv_file(path, dialect)?;
+            if table.columns == 0 {
+                return Err(Error::invalid_argument(CANNOT_READ));
+            }
+            let fields = (0..table.columns)
+                .map(|index| {
+                    datafusion::arrow::datatypes::Field::new(
+                        format!("column_{}", index + 1),
+                        datafusion::arrow::datatypes::DataType::Utf8,
+                        true,
+                    )
+                })
+                .collect::<Vec<_>>();
+            Arc::new(datafusion::arrow::datatypes::Schema::new(fields))
+        }
+    };
     if schema.fields().is_empty() {
         return Err(Error::invalid_argument(CANNOT_READ));
     }
     Ok(Arc::new(LocalFile {
         path: path.to_owned(),
         schema,
-        kind: FilesFormat::Csv { delimiter },
+        kind: FilesFormat::Csv { delimiter, dialect },
     }))
 }
 
@@ -318,8 +378,8 @@ impl PartitionStream for LocalPartition {
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
         let batches = match self.kind {
-            FilesFormat::Csv { delimiter } => {
-                read_csv(&self.path, Arc::clone(&self.schema), delimiter)
+            FilesFormat::Csv { delimiter, dialect } => {
+                read_csv(&self.path, Arc::clone(&self.schema), delimiter, dialect)
             }
             FilesFormat::Parquet => read_parquet(&self.path),
             FilesFormat::Json(_) => read_json(&self.path, Arc::clone(&self.schema), self.kind),
@@ -335,6 +395,43 @@ fn read_failed() -> DataFusionError {
 /// Open `path` itself. Do not list its parent: a canonical name may contain
 /// `*`, `?`, or `[`.
 fn read_csv(
+    path: &Path,
+    schema: SchemaRef,
+    delimiter: u8,
+    dialect: Option<ferrolap_load::FilesCsvDialect>,
+) -> Vec<datafusion::common::Result<RecordBatch>> {
+    let Some(dialect) = dialect else {
+        return read_csv_default(path, schema, delimiter);
+    };
+    let table = match decode_csv_file(path, dialect) {
+        Ok(table) => table,
+        Err(error) => return vec![Err(DataFusionError::External(Box::new(error)))],
+    };
+    let width = schema.fields().len();
+    let mut batches = Vec::new();
+    for chunk in table.rows.chunks(8192) {
+        let arrays = (0..width)
+            .map(|column| {
+                let values = chunk
+                    .iter()
+                    .map(|row| row.get(column).and_then(|value| value.as_deref()));
+                Arc::new(datafusion::arrow::array::StringArray::from_iter(values))
+                    as datafusion::arrow::array::ArrayRef
+            })
+            .collect::<Vec<_>>();
+        let options =
+            datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(chunk.len()));
+        match RecordBatch::try_new_with_options(Arc::clone(&schema), arrays, &options) {
+            Ok(batch) => batches.push(Ok(batch)),
+            Err(error) => batches.push(Err(DataFusionError::ArrowError(Box::new(error), None))),
+        }
+    }
+    batches
+}
+
+/// Default CSV path (no `skip_header`, `enclose`, or `escape`): the original
+/// arrow-csv reader with its original defaults.
+fn read_csv_default(
     path: &Path,
     schema: SchemaRef,
     delimiter: u8,
@@ -554,52 +651,59 @@ fn fresh_name(next: &mut u32, database: &str, schemas: &Schemas) -> String {
     }
 }
 
-struct ParsedFilesArgs {
+fn prepare(args: &TableFunctionArgs, allowed: &[PathBuf]) -> Result<ResolvedFile> {
+    let raw = path_and_format(args)?;
+    let format = parse_format(&raw)?;
+    if raw.path.starts_with("s3://") {
+        let (bucket, pattern) = parse_s3_location(&raw.path)?;
+        return Ok(ResolvedFile::S3(S3FilesSpec {
+            bucket,
+            pattern,
+            format,
+            credential: raw.credential,
+            endpoint: raw.endpoint,
+            region: raw.region,
+            allow_http: raw.allow_http,
+        }));
+    }
+    for (present, name) in [
+        (raw.credential.is_some(), "credential"),
+        (raw.endpoint.is_some(), "endpoint"),
+        (raw.region.is_some(), "region"),
+        (raw.allow_http.is_some(), "allow_http"),
+    ] {
+        if present {
+            return Err(Error::unsupported(unsupported_argument(name)));
+        }
+    }
+    let path = resolve_local_file(&raw.path, allowed)?;
+    Ok(ResolvedFile::Local { path, format })
+}
+
+/// Raw named arguments of one `FILES()` call.
+struct RawArgs {
     path: String,
     format: String,
     separator: Option<String>,
+    skip_header: Option<String>,
+    enclose: Option<String>,
+    escape: Option<String>,
     credential: Option<String>,
     endpoint: Option<String>,
     region: Option<String>,
     allow_http: Option<bool>,
 }
 
-fn prepare(args: &TableFunctionArgs, allowed: &[PathBuf]) -> Result<ResolvedFile> {
-    let parsed = parse_files_args(args)?;
-    let format = parse_format(&parsed.format, parsed.separator.as_deref())?;
-    if parsed.path.starts_with("s3://") {
-        let (bucket, pattern) = parse_s3_location(&parsed.path)?;
-        return Ok(ResolvedFile::S3(S3FilesSpec {
-            bucket,
-            pattern,
-            format,
-            credential: parsed.credential,
-            endpoint: parsed.endpoint,
-            region: parsed.region,
-            allow_http: parsed.allow_http,
-        }));
-    }
-    for (present, name) in [
-        (parsed.credential.is_some(), "credential"),
-        (parsed.endpoint.is_some(), "endpoint"),
-        (parsed.region.is_some(), "region"),
-        (parsed.allow_http.is_some(), "allow_http"),
-    ] {
-        if present {
-            return Err(Error::unsupported(unsupported_argument(name)));
-        }
-    }
-    let path = resolve_local_file(&parsed.path, allowed)?;
-    Ok(ResolvedFile::Local { path, format })
-}
-
-fn parse_files_args(args: &TableFunctionArgs) -> Result<ParsedFilesArgs> {
+fn path_and_format(args: &TableFunctionArgs) -> Result<RawArgs> {
     if args.settings.is_some() {
         return Err(Error::unsupported(SETTINGS));
     }
     let mut path = None;
     let mut format = None;
     let mut separator = None;
+    let mut skip_header = None;
+    let mut enclose = None;
+    let mut escape = None;
     let mut credential = None;
     let mut endpoint = None;
     let mut region = None;
@@ -611,6 +715,9 @@ fn parse_files_args(args: &TableFunctionArgs) -> Result<ParsedFilesArgs> {
             "path" => assign(&mut path, "path", value)?,
             "format" => assign(&mut format, "format", value)?,
             "column_separator" => assign(&mut separator, "column_separator", value)?,
+            "skip_header" => assign(&mut skip_header, "skip_header", value)?,
+            "enclose" => assign(&mut enclose, "enclose", value)?,
+            "escape" => assign(&mut escape, "escape", value)?,
             "credential" => assign(&mut credential, "credential", value)?,
             "endpoint" => assign(&mut endpoint, "endpoint", value)?,
             "region" => assign(&mut region, "region", value)?,
@@ -632,10 +739,13 @@ fn parse_files_args(args: &TableFunctionArgs) -> Result<ParsedFilesArgs> {
             }
         },
     };
-    Ok(ParsedFilesArgs {
+    Ok(RawArgs {
         path,
         format,
         separator,
+        skip_header,
+        enclose,
+        escape,
         credential,
         endpoint,
         region,
@@ -839,7 +949,63 @@ fn decode_s3_objects(
     format: FilesFormat,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     match format {
-        FilesFormat::Csv { delimiter } => {
+        FilesFormat::Csv { delimiter, dialect } => {
+            if let Some(dialect) = dialect {
+                let mut tables = Vec::with_capacity(objects.len());
+                for obj in objects {
+                    let table =
+                        ferrolap_load::decode_files_csv(obj, &dialect).map_err(|error| {
+                            Error::invalid_argument(format!(
+                                "FILES() cannot read S3 CSV: {}",
+                                error.message()
+                            ))
+                        })?;
+                    tables.push(table);
+                }
+                let columns = tables[0].columns;
+                if columns == 0 {
+                    return Err(Error::invalid_argument(CANNOT_READ));
+                }
+                if tables.iter().any(|table| table.columns != columns) {
+                    return Err(Error::invalid_argument(
+                        "FILES() S3 CSV objects have incompatible schemas",
+                    ));
+                }
+                let fields = (0..columns)
+                    .map(|index| {
+                        datafusion::arrow::datatypes::Field::new(
+                            format!("column_{}", index + 1),
+                            datafusion::arrow::datatypes::DataType::Utf8,
+                            true,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let schema: SchemaRef = Arc::new(datafusion::arrow::datatypes::Schema::new(fields));
+                let mut batches = Vec::new();
+                for table in &tables {
+                    for chunk in table.rows.chunks(8192) {
+                        let arrays = (0..columns)
+                            .map(|column| {
+                                let values = chunk
+                                    .iter()
+                                    .map(|row| row.get(column).and_then(|value| value.as_deref()));
+                                Arc::new(datafusion::arrow::array::StringArray::from_iter(values))
+                                    as datafusion::arrow::array::ArrayRef
+                            })
+                            .collect::<Vec<_>>();
+                        let options = datafusion::arrow::array::RecordBatchOptions::new()
+                            .with_row_count(Some(chunk.len()));
+                        let batch = RecordBatch::try_new_with_options(
+                            Arc::clone(&schema),
+                            arrays,
+                            &options,
+                        )
+                        .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
+                        batches.push(batch);
+                    }
+                }
+                return Ok((schema, batches));
+            }
             let (schema, _) = csv_format(delimiter)
                 .infer_schema(std::io::Cursor::new(&objects[0]), None)
                 .map_err(|_| Error::invalid_argument(CANNOT_READ))?;
@@ -1109,25 +1275,66 @@ fn expr_string(expr: &Expr) -> Result<String> {
     }
 }
 
-fn parse_format(format: &str, separator: Option<&str>) -> Result<FilesFormat> {
-    let shown = format.trim();
+fn parse_format(raw: &RawArgs) -> Result<FilesFormat> {
+    let shown = raw.format.trim();
+    let separator = raw.separator.as_deref();
+    let csv_only = [
+        ("column_separator", separator),
+        ("skip_header", raw.skip_header.as_deref()),
+        ("enclose", raw.enclose.as_deref()),
+        ("escape", raw.escape.as_deref()),
+    ];
     match shown.to_ascii_lowercase().as_str() {
         "csv" => {
             let delimiter = match separator {
                 None => b'\t',
-                Some(raw) => ferrolap_load::parse_column_separator(raw)?,
+                Some(value) => ferrolap_load::parse_column_separator(value)?,
             };
-            Ok(FilesFormat::Csv { delimiter })
+            let skip_header = match raw.skip_header.as_deref() {
+                None => 0,
+                Some(value) => ferrolap_load::parse_files_skip_header(value)?,
+            };
+            let enclose = raw
+                .enclose
+                .as_deref()
+                .map(|value| ferrolap_load::parse_files_csv_byte(value, "enclose"))
+                .transpose()?;
+            let escape = raw
+                .escape
+                .as_deref()
+                .map(|value| ferrolap_load::parse_files_csv_byte(value, "escape"))
+                .transpose()?;
+            // enclose 与字段分隔符相同会使字段边界有歧义，FILES() 在此返回
+            // InvalidArgument。Stream Load 在 S1-L4 之后对单字节 column_separator
+            // 也做同样的校验，两边都会拒绝这种组合。
+            if enclose == Some(delimiter) {
+                return Err(Error::invalid_argument(ENCLOSE_EQUALS_SEPARATOR));
+            }
+            // 路径选择：三个新参数一个都没传时走原 arrow-csv 默认路径；
+            // 传了任意一个（包括 skip_header='0'）才走 Stream Load 方言解码。
+            let dialect =
+                if raw.skip_header.is_none() && raw.enclose.is_none() && raw.escape.is_none() {
+                    None
+                } else {
+                    Some(ferrolap_load::FilesCsvDialect {
+                        separator: delimiter,
+                        enclose,
+                        escape,
+                        skip_header,
+                    })
+                };
+            Ok(FilesFormat::Csv { delimiter, dialect })
         }
-        "parquet" if separator.is_some() => {
-            Err(Error::unsupported(unsupported_argument("column_separator")))
+        other @ ("parquet" | "json" | "ndjson") => {
+            if let Some((name, _)) = csv_only.iter().find(|(_, value)| value.is_some()) {
+                return Err(Error::unsupported(unsupported_argument(name)));
+            }
+            match other {
+                "parquet" => Ok(FilesFormat::Parquet),
+                "json" => Ok(FilesFormat::Json(ferrolap_load::FilesJsonFormat::Document)),
+                _ => Ok(FilesFormat::Json(ferrolap_load::FilesJsonFormat::Lines)),
+            }
         }
-        "parquet" => Ok(FilesFormat::Parquet),
-        "json" | "ndjson" if separator.is_some() => {
-            Err(Error::unsupported(unsupported_argument("column_separator")))
-        }
-        "json" => Ok(FilesFormat::Json(ferrolap_load::FilesJsonFormat::Document)),
-        "ndjson" => Ok(FilesFormat::Json(ferrolap_load::FilesJsonFormat::Lines)),
         _ => Err(Error::unsupported(unsupported_format(shown))),
     }
 }
@@ -1241,33 +1448,121 @@ mod tests {
         else {
             panic!("expected FILES() table arguments, got {factor:?}");
         };
-        let parsed = parse_files_args(args).unwrap();
-        let (path, format, separator) = (parsed.path, parsed.format, parsed.separator);
-        assert_eq!(path, "/tmp/a.csv");
-        assert_eq!(separator, None);
+        let raw = path_and_format(args).unwrap();
+        assert_eq!(raw.path, "/tmp/a.csv");
+        assert_eq!(raw.separator, None);
         assert_eq!(
-            parse_format(&format, None).unwrap(),
-            FilesFormat::Csv { delimiter: b'\t' }
+            parse_format(&raw).unwrap(),
+            FilesFormat::Csv {
+                delimiter: b'\t',
+                dialect: None,
+            }
         );
+    }
+
+    fn raw(format: &str) -> RawArgs {
+        RawArgs {
+            path: "/tmp/a".to_owned(),
+            format: format.to_owned(),
+            separator: None,
+            skip_header: None,
+            enclose: None,
+            escape: None,
+            credential: None,
+            endpoint: None,
+            region: None,
+            allow_http: None,
+        }
     }
 
     #[test]
     fn json_and_ndjson_formats_are_accepted_case_insensitively() {
         assert_eq!(
-            parse_format("json", None).unwrap(),
+            parse_format(&raw("json")).unwrap(),
             FilesFormat::Json(ferrolap_load::FilesJsonFormat::Document)
         );
         assert_eq!(
-            parse_format("NDJSON", None).unwrap(),
+            parse_format(&raw("NDJSON")).unwrap(),
             FilesFormat::Json(ferrolap_load::FilesJsonFormat::Lines)
         );
-        let err = parse_format("jsonl", None).unwrap_err();
+        let err = parse_format(&raw("jsonl")).unwrap_err();
         assert_eq!(err.kind(), &ErrorKind::Unsupported);
         assert_eq!(err.message(), msg::unsupported_format("jsonl"));
         for format in ["json", "ndjson"] {
-            let err = parse_format(format, Some(",")).unwrap_err();
+            let err = parse_format(&RawArgs {
+                separator: Some(",".to_owned()),
+                ..raw(format)
+            })
+            .unwrap_err();
             assert_eq!(err.kind(), &ErrorKind::Unsupported);
             assert_eq!(err.message(), msg::unsupported_argument("column_separator"));
+        }
+    }
+
+    #[test]
+    fn csv_dialect_options_are_parsed_and_checked() {
+        assert_eq!(
+            parse_format(&RawArgs {
+                separator: Some(",".to_owned()),
+                skip_header: Some("1".to_owned()),
+                enclose: Some("\"".to_owned()),
+                escape: Some("\\\\".to_owned()),
+                ..raw("csv")
+            })
+            .unwrap(),
+            FilesFormat::Csv {
+                delimiter: b',',
+                dialect: Some(ferrolap_load::FilesCsvDialect {
+                    separator: b',',
+                    enclose: Some(b'"'),
+                    escape: Some(b'\\'),
+                    skip_header: 1,
+                }),
+            }
+        );
+        for bad in ["-1", "abc"] {
+            let err = parse_format(&RawArgs {
+                skip_header: Some(bad.to_owned()),
+                ..raw("csv")
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{bad}");
+        }
+        for bad in ["ab", "", r"\q"] {
+            for name in ["enclose", "escape"] {
+                let mut args = raw("csv");
+                if name == "enclose" {
+                    args.enclose = Some(bad.to_owned());
+                } else {
+                    args.escape = Some(bad.to_owned());
+                }
+                let err = parse_format(&args).unwrap_err();
+                assert_eq!(err.kind(), &ErrorKind::InvalidArgument, "{name} {bad:?}");
+            }
+        }
+        // enclose 等于显式分隔符，或等于默认的制表符。
+        for (separator, enclose) in [(Some(","), ","), (None, "\t"), (Some("\x2c"), "\x2c")] {
+            let err = parse_format(&RawArgs {
+                separator: separator.map(str::to_owned),
+                enclose: Some(enclose.to_owned()),
+                ..raw("csv")
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), &ErrorKind::InvalidArgument);
+            assert_eq!(err.message(), ENCLOSE_EQUALS_SEPARATOR);
+        }
+        for format in ["parquet", "json", "ndjson"] {
+            for name in ["skip_header", "enclose", "escape"] {
+                let mut args = raw(format);
+                match name {
+                    "skip_header" => args.skip_header = Some("1".to_owned()),
+                    "enclose" => args.enclose = Some("\"".to_owned()),
+                    _ => args.escape = Some("\\\\".to_owned()),
+                }
+                let err = parse_format(&args).unwrap_err();
+                assert_eq!(err.kind(), &ErrorKind::Unsupported, "{format} {name}");
+                assert_eq!(err.message(), msg::unsupported_argument(name));
+            }
         }
     }
 
