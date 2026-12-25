@@ -1897,6 +1897,7 @@ impl EmbeddedSession<'_> {
                     ("key_id", Arc::new(StringArray::from(key_ids_col)) as _),
                 ]))
             }
+            ParsedStatement::ShowComputeNodes => show::show_compute_nodes(engine).await,
             ParsedStatement::Sql(ast) => match *ast {
                 Statement::Use(Use::Object(name)) => {
                     // USE database, or USE catalog.namespace for an external catalog.
@@ -2182,7 +2183,8 @@ impl EmbeddedSession<'_> {
             ParsedStatement::Ddl(_)
             | ParsedStatement::ShowTableStatus(_)
             | ParsedStatement::ShowExternalCatalogs
-            | ParsedStatement::ShowSecrets => {
+            | ParsedStatement::ShowSecrets
+            | ParsedStatement::ShowComputeNodes => {
                 return Err(Error::unsupported(
                     "prepared statements currently accept SELECT only",
                 ));

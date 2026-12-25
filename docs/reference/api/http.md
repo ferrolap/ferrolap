@@ -4,47 +4,52 @@ lang: zh
 status: draft
 owner: 技术文档工程师
 module: ingestion
-doc_version: "1"
+doc_version: "2"
 product_version: unreleased
-milestone: M8
-last_updated: 2026-12-15
+milestone: phase-1
+last_updated: 2026-12-26
 ---
 
 # HTTP API 参考
 
-> 本文面向阶段 0，软件尚未发布。适用于里程碑 M8，只描述当前代码中确实存在的行为。
+> 软件尚未发布。本文按 `main` 上当前代码核对路径、方法、请求头、响应字段、状态码与鉴权行为，只描述代码中确实存在的行为。
 
-本文列出阶段 0 进程对外提供的 HTTP 路径：`GET /api/health`、`GET /metrics`，以及 Stream Load（含错误明细下载）。路径、方法、状态码、响应字段与鉴权行为均以本地 `ferrolapd` 实测为准。
+本文列出进程对外提供的 HTTP 路径：`GET /api/health`、`GET /metrics`、Stream Load（含错误明细下载）和手动 Compaction。
 
 `ferrolapd --config` 在 `http.enabled = true`（默认）时监听 `http.port`（默认 **8030**）。本文示例使用 `127.0.0.1:8030`。MySQL 协议端口（默认 **9030**）与 HTTP 分开；客户端兼容说明见[兼容性与已知限制](../compatibility.md)和[连接与客户端](../../user-guide/connect.md)。
 
 导入操作说明见[用 Stream Load 导入数据](../../user-guide/stream-load.md)。建表示例见 [DDL 参考](../sql/ddl.md)。
 
+功能状态标注：**main 上已合入，尚未发布**、**规划中**；暂缓的能力标为 **暂缓**。
+
 ## 1. 路径一览
 
-| 方法 | 路径 | 鉴权 | 说明 |
-| --- | --- | --- | --- |
-| `GET` | `/api/health` | 无 | 存活与就绪；JSON |
-| `GET` | `/metrics` | 无 | Prometheus 文本 |
-| `PUT` | `/api/{db}/{table}/_stream_load` | HTTP Basic | Stream Load；成功或失败时 HTTP 多为 200，结果在 JSON `Status` |
-| `GET` | `/api/_load_error_log?file={txn_id}` | HTTP Basic | 下载某次 Stream Load 的过滤行明细（`ErrorURL` 指向此处） |
+| 方法 | 路径 | 鉴权 | 状态 | 说明 |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/health` | 无 | main 上已合入，尚未发布 | 存活与就绪；JSON |
+| `GET` | `/metrics` | 无 | main 上已合入，尚未发布 | Prometheus 文本 |
+| `PUT` | `/api/{db}/{table}/_stream_load` | HTTP Basic | main 上已合入，尚未发布 | Stream Load；成功或失败时 HTTP 多为 200，结果在 JSON `Status` |
+| `GET` | `/api/_load_error_log?file={txn_id}` | HTTP Basic | main 上已合入，尚未发布 | 下载某次 Stream Load 的过滤行明细（`ErrorURL` 指向此处） |
+| `POST` | `/api/{db}/{table}/_compact` | HTTP Basic | main 上已合入，尚未发布 | 手动触发数据 Compaction；立即返回 JSON，不等待合并结束 |
+| `GET` | `/api/cluster/status` | 无 | main 上已合入，尚未发布 | 只读集群节点状态；JSON，不含凭据或 Secret（#269） |
 
 错误方法返回 **405 Method Not Allowed**，并带 `Allow` 头：
 
-| 路径 | 实测 `Allow` |
+| 路径 | `Allow` |
 | --- | --- |
-| `/api/health`、`/metrics` | `GET,HEAD` |
+| `/api/health`、`/metrics`、`/api/_load_error_log`、`/api/cluster/status` | `GET,HEAD` |
 | `/api/{db}/{table}/_stream_load` | `PUT` |
+| `/api/{db}/{table}/_compact` | `POST` |
 
-本文不展开 `POST /api/{db}/{table}/_compact`。两阶段提交相关的 `/api/transaction/*` **不在阶段 0 提供**。
+两阶段提交相关的 `/api/transaction/*`：**暂缓**，`main` 上尚未注册该路由。
 
 ## 2. 鉴权
 
-`/api/health` 与 `/metrics` **不要求**鉴权。
+`/api/health`、`/metrics` 与 `/api/cluster/status` **不要求**鉴权。
 
-Stream Load 与错误明细下载使用 **HTTP Basic**，账户与 MySQL 协议共用 `[[auth.users]]`。
+Stream Load、错误明细下载与手动 Compaction 使用 **HTTP Basic**，账户与 MySQL 协议共用 `[[auth.users]]`。`Authorization` 的方案名只接受 `Basic ` 与 `basic `（后面带一个空格）；其他写法（例如 `BASIC`）按认证失败处理，返回 401。
 
-实测行为：
+行为：
 
 | 情形 | HTTP | 正文（`text/plain; charset=utf-8`） |
 | --- | --- | --- |
@@ -52,12 +57,14 @@ Stream Load 与错误明细下载使用 **HTTP Basic**，账户与 MySQL 协议�
 | 用户名或口令错误 | 401 | `Access denied for user '<user>' (using password: YES)` |
 | 用户名为空但带了口令 | 401 | `Access denied for user '' (using password: YES)` |
 
-认证失败发生在读取 Stream Load 请求体之前。实测响应**没有** `WWW-Authenticate` 头。
+Stream Load 的认证失败发生在读取请求体之前。认证失败响应**没有** `WWW-Authenticate` 头。
+
+引擎尚未挂接（启动早期）时，Stream Load 与手动 Compaction 不校验鉴权，直接返回 HTTP 200 与 JSON `Status` 为 `Fail`、`Message` 为 `server is not ready`；错误明细下载返回 HTTP 500 与纯文本 `server is not ready`。
 
 `root` 且 `password_sha1 = ""` 时，Basic 用户名为 `root`、口令为空即可，例如：
 
 ```bash
-curl -sS -u root: "http://127.0.0.1:8030/api/health"
+curl -sS -u root: "http://127.0.0.1:8030/api/demo/orders/_stream_load"
 ```
 
 ## 3. `GET /api/health`
@@ -88,7 +95,7 @@ HTTP 在 MetaStore 打开之前即可回答，因此启动过程中可能先看�
 curl -i "http://127.0.0.1:8030/api/health"
 ```
 
-就绪时实测正文：
+就绪时正文：
 
 ```json
 {"status":"ok","live":true,"ready":true,"checks":{"metastore":"open","listeners":{"http":"listening","mysql":"listening"},"shutting_down":false}}
@@ -128,12 +135,27 @@ QPS 用 `rate(ferrolap_queries_total[...])` 计算，没有单独的 QPS gauge�
 
 | 系列 | 含义 |
 | --- | --- |
-| `ferrolap_load_requests_total{job_kind,status}` | 导入请求；`job_kind` 含 `stream_load`、`insert`、`files`；`status` 含 `success`、`fail`、`label_exists`、`resource_exhausted` |
+| `ferrolap_load_requests_total{job_kind,status}` | 导入请求；`job_kind` 为 `stream_load`、`insert`、`files`；`status` 为 `success`、`fail`、`label_exists`、`resource_exhausted` |
 | `ferrolap_load_timeout_clamped_total` | Stream Load 的 `timeout` 被截断的次数 |
-| `ferrolap_load_rows_total` / `_filtered_rows_total` / `_null_converted_rows_total` / `_bytes_total` / `_in_flight` / `_duration_seconds` | 已输出；行数、字节与阶段耗时在当前实现中仍多为 0 |
-| `ferrolap_compaction_requests_total{kind,status}` / `ferrolap_compaction_in_flight{kind}` | Compaction；`kind` 为 `data` 或 `manifest_merge` |
+| `ferrolap_load_rows_total{job_kind}` / `ferrolap_load_filtered_rows_total{job_kind}` / `ferrolap_load_bytes_total{job_kind}` | 成功的 HTTP Stream Load 累加已写入行数、过滤行数与读取字节数 |
+| `ferrolap_load_null_converted_rows_total{job_kind}` | 已输出；当前没有路径写入非 0 值 |
+| `ferrolap_load_in_flight{job_kind}` | 已输出；当前没有路径调用开始/结束计数，保持 0 |
+| `ferrolap_load_duration_seconds{job_kind,phase}` | 导入阶段耗时直方图；`phase` 为 `read`、`write`、`commit`。只有已开始事务的 HTTP Stream Load 记录阶段耗时 |
+| `ferrolap_compaction_requests_total{kind,status}` / `ferrolap_compaction_in_flight{kind}` | Compaction；`kind` 为 `data` 或 `manifest_merge`；`status` 为 `started`、`already_running`、`success`、`fail` |
 
-HTTP Stream Load 计入 `job_kind="stream_load"`。本地实测：成功导入后 `ferrolap_load_requests_total{job_kind="stream_load",status="success"}` 增加；`timeout` 截断后 `ferrolap_load_timeout_clamped_total` 增加。
+HTTP Stream Load 计入 `job_kind="stream_load"`。成功导入后 `ferrolap_load_requests_total{job_kind="stream_load",status="success"}` 增加；`timeout` 截断后 `ferrolap_load_timeout_clamped_total` 增加。
+
+### 4.4 Iceberg 与行存缓存系列
+
+| 系列 | 类型 | 含义 |
+| --- | --- | --- |
+| `ferrolap_iceberg_manifests_total` / `ferrolap_iceberg_manifests_pruned_total` | counter | Iceberg Manifest 总数与被裁剪数 |
+| `ferrolap_iceberg_files_total` / `ferrolap_iceberg_files_pruned_total` | counter | Iceberg 数据文件总数与被裁剪数 |
+| `ferrolap_iceberg_cache_hits_total` / `ferrolap_iceberg_cache_misses_total` / `ferrolap_iceberg_cache_evictions_total` | counter | Iceberg 元数据缓存命中、未命中与淘汰 |
+| `ferrolap_row_pk_index_cache_hits_total` / `_misses_total` | counter | 行存主键索引缓存命中与未命中 |
+| `ferrolap_row_pk_index_cache_entries` / `_capacity` | gauge | 行存主键索引缓存条目数与容量 |
+| `ferrolap_row_page_cache_hits_total` / `_misses_total` | counter | 行存页缓存命中与未命中 |
+| `ferrolap_row_page_cache_entries` / `_capacity` | gauge | 行存页缓存条目数与容量 |
 
 ```bash
 curl -i "http://127.0.0.1:8030/metrics"
@@ -149,11 +171,11 @@ PUT /api/{db}/{table}/_stream_load
 
 只注册 **PUT**。`POST` / `GET` 返回 405，`Allow: PUT`。
 
-一次 Stream Load 对应一次快照提交。目标表须为**明细（Duplicate）且列存**；唯一键 / 主键表会失败，不得按明细表静默追加。
+一次 Stream Load 对应一次快照提交。目标表可以是**明细（Duplicate）列存表**，也可以是 **`PRIMARY KEY` / `UNIQUE KEY` 行存表**（#222，main 上已合入，尚未发布）。主键 / 唯一键行存表按只插入写入：出现重复键时整次导入失败，不做覆盖写。`orientation=hybrid`、列存主键 / 唯一键表等其余组合返回失败，不会按明细表静默追加。
 
 ### 5.1 认证与 Expect
 
-使用 HTTP Basic（见第 2 节）。认证失败返回 **401**，且发生在读取请求体之前；带 `Expect: 100-continue` 时，失败路径不会先发 100。实测成功路径在 `Expect: 100-continue` 下先收到 `100 Continue`，再收到 `200` 与 JSON 正文。
+使用 HTTP Basic（见第 2 节）。认证失败返回 **401**，且发生在读取请求体之前；带 `Expect: 100-continue` 时，失败路径不会先发 100。成功路径在 `Expect: 100-continue` 下先收到 `100 Continue`，再收到 `200` 与 JSON 正文。
 
 库或表不存在、请求头无法接受、请求体超限等，返回 **200** 且 JSON `Status` 为 `Fail`（此时可能尚未预占 label）。
 
@@ -161,41 +183,44 @@ PUT /api/{db}/{table}/_stream_load
 
 可带 `Content-Length`，也可用 `Transfer-Encoding: chunked`。请求体按流读取，不落盘。大小上限为 `http.stream_load_max_bytes`（默认 **10GB**）。
 
-实测：声明的 `Content-Length` 超过上限时，在读取请求体之前返回 200 与：
+声明的 `Content-Length` 超过上限时，在读取请求体之前返回 200 与：
 
 ```json
 {"TxnId":0,"Label":"oversize1","Status":"Fail","Message":"request body exceeds the stream load byte limit (10737418240)",...,"TwoPhaseCommit":"false"}
 ```
 
-空请求体（CSV）实测为 0 行成功提交，`Status` 为 `Success`。
+空请求体（CSV）为 0 行成功提交，`Status` 为 `Success`。
 
 支持 CSV 与 JSON。省略 `format` 与 `format=csv` 相同。其他 `format` 值失败。
 
+请求体不解码压缩。`Content-Encoding` 缺失、为空，或逗号分隔的编码全部为 `identity`（不区分大小写）时接受；其他编码（如 `gzip`）在预占 label、事务或并发名额之前返回 200，`Status` 为 `Fail`，`Message` 形如 `Content-Encoding 'gzip' is not supported`。
+
 ### 5.3 支持的请求头
 
-名称不区分大小写。阶段 0 常用项：
+名称不区分大小写。
 
 | 请求头 | 行为 |
 | --- | --- |
-| `label` | 库内唯一的幂等键，保留 3 天；省略时服务端生成 |
-| `format` | 省略或 `csv`；`json`；其他值失败（实测 `format=parquet` → `Message`: `format=parquet is not supported`） |
+| `label` | 库内唯一的幂等键，保留 3 天；省略时服务端生成；空值失败 |
+| `format` | 省略或 `csv`；`json`；其他值失败（`format=parquet` → `Message`：`format=parquet is not supported`） |
 | `column_separator` | CSV 列分隔符，默认制表符 `\t` |
 | `row_delimiter` / `line_delimiter` | CSV 行分隔符，默认 `\n`；两者都写且值不同则失败 |
-| `columns` | 列名映射；含 `=` 的表达式不支持 |
+| `columns` | 列名映射，CSV 与 JSON 共用。可以包含 `目标列 = 表达式` 形式的赋值；表达式在预占 label 之前校验。`columns` 表达式：main 上已合入，尚未发布（#254） |
+| `where` | 行过滤谓词。不满足条件的行不写入，计入 `NumberUnselectedRows`。子查询、聚合、窗口函数等不支持的写法在预占 label 之前失败。`where`：main 上已合入，尚未发布（#254） |
 | `skip_header` / `skip_lines` | 跳过 CSV 表头行数 |
-| `enclose` / `escape` | CSV 包围符与转义符（单字节） |
+| `enclose` / `escape` | CSV 包围符与转义符（单字节）。单字节 `column_separator` 与 `enclose` 相同时失败 |
 | `strip_outer_array` | JSON 数组开关 |
 | `read_json_by_line` | NDJSON 开关 |
 | `max_filter_ratio` | 过滤行比例上限，默认 0 |
 | `strict_mode` | 默认 `false` |
 | `timeout` | 秒；省略时用 `http.stream_load_default_timeout`（默认 10 分钟）；超过 `http.stream_load_max_timeout` 与 `storage.txn_timeout` 中较小者时截断并写入 `Warnings` |
-| `two_phase_commit` | `true` 时失败（实测 `Message`: `two_phase_commit is not supported in this version`） |
+| `two_phase_commit` | `true` 时失败（`Message`：`two_phase_commit is not supported in this version`） |
 
-语义性不支持头（如 `merge_type`、`partial_columns`、`partitions`、`delete`、`sequence_col`、`hidden_columns`）返回失败，不静默忽略。实测 `merge_type: APPEND` → `Message`: `stream load header 'merge_type' is not supported`。
+`format=json` 时带 CSV 专用头（`column_separator`、`row_delimiter` / `line_delimiter`、`enclose`、`escape`、`skip_header` / `skip_lines`）会失败。CSV 下 `strip_outer_array` 或 `read_json_by_line` 为 true 会失败；为 false 时按未知头忽略并写入 `Warnings`。
 
-其余未知头被忽略，并出现在 `Warnings` / `Message` 中（实测 `foo_bar: 1` → `Warnings`: `["unknown header 'foo_bar' ignored"]`，`Status` 仍可为 `Success`）。
+语义性不支持头（`merge_type`、`partial_columns`、`partitions`、`delete`、`sequence_col`、`hidden_columns`）返回失败，不静默忽略。`merge_type: APPEND` → `Message`：`stream load header 'merge_type' is not supported`。
 
-`where`、`columns` 表达式、`jsonpaths` / `json_root` 等能力以用户指南为准；本参考只保证上表与实测项。
+其余未知头被忽略，并出现在 `Warnings` / `Message` 中（`foo_bar: 1` → `Warnings`：`["unknown header 'foo_bar' ignored"]`，`Status` 仍可为 `Success`）。`jsonpaths` 与 `json_root` 目前按未知头处理。
 
 ### 5.4 响应
 
@@ -209,14 +234,15 @@ PUT /api/{db}/{table}/_stream_load
 | `Label` | 本次 label；部分失败路径可能为空串 |
 | `Status` | `Success`、`Fail` 或 `Label Already Exists` |
 | `Message` | 说明；可含警告与错误样本 |
-| `NumberTotalRows` / `NumberLoadedRows` / `NumberFilteredRows` / `NumberUnselectedRows` | 行计数；本版本 `NumberUnselectedRows` 为 0 |
+| `NumberTotalRows` / `NumberLoadedRows` / `NumberFilteredRows` | 读到的数据行数、写入行数与被拒绝行数 |
+| `NumberUnselectedRows` | 被 `where` 排除的行数；未使用 `where` 时为 0 |
 | `LoadBytes` / `LoadTimeMs` | 读取字节与耗时 |
 | `TwoPhaseCommit` | 恒为 `"false"` |
-| `ExistingJobStatus` | 仅 begin 路径 label 冲突时出现（如 `FINISHED`、`RUNNING`） |
+| `ExistingJobStatus` | 仅 begin 路径 label 冲突时出现（`RUNNING`、`FINISHED`、`PREPARED`、`ABORTED`） |
 | `Warnings` | 非致命警告数组；有则出现 |
-| `ErrorURL` | 有过滤行且明细写入成功时出现，相对路径 `/api/_load_error_log?file=<txn_id>` |
+| `ErrorURL` | 有过滤行且明细写入成功时出现，相对路径 `/api/_load_error_log?file=<txn_id>`；begin 时 label 冲突不出现 |
 
-### 5.5 示例（本地实测）
+### 5.5 示例
 
 建表示例：
 
@@ -235,7 +261,7 @@ curl -sS -u root: -H "Expect: 100-continue" -H "label: orders_csv_ok" -H "format
   "http://127.0.0.1:8030/api/demo/orders/_stream_load"
 ```
 
-实测成功响应形如：
+成功响应形如：
 
 ```json
 {"TxnId":1,"Label":"orders_csv_ok","Status":"Success","Message":"OK","NumberTotalRows":2,"NumberLoadedRows":2,"NumberFilteredRows":0,"NumberUnselectedRows":0,"LoadBytes":26,"LoadTimeMs":5,"TwoPhaseCommit":"false"}
@@ -251,7 +277,7 @@ curl -sS -u root: -X PUT -H "label: orders_json_obj" -H "format: json" \
 
 JSON 数组需 `strip_outer_array: true`。NDJSON 需 `read_json_by_line: true`。
 
-### 5.6 label 冲突（实测）
+### 5.6 label 冲突
 
 同一 `label` 再次导入：
 
@@ -259,22 +285,25 @@ JSON 数组需 `strip_outer_array: true`。NDJSON 需 `read_json_by_line: true`�
 {"TxnId":1,"Label":"orders_csv_ok","Status":"Label Already Exists","Message":"label 'orders_csv_ok' already used by txn 1 (VISIBLE)","NumberTotalRows":0,"NumberLoadedRows":0,"NumberFilteredRows":0,"NumberUnselectedRows":0,"LoadBytes":0,"LoadTimeMs":0,"TwoPhaseCommit":"false","ExistingJobStatus":"FINISHED"}
 ```
 
-### 5.7 常见失败（实测）
+### 5.7 常见失败
 
 | 情形 | HTTP | `Status` | `Message`（摘要） |
 | --- | --- | --- | --- |
 | 未鉴权 / 口令错误 | 401 | （非 JSON） | `Access denied for user ...` |
+| 引擎尚未就绪 | 200 | `Fail` | `server is not ready` |
 | 库不存在 | 200 | `Fail` | `database 'nodb' not found` |
 | 表不存在 | 200 | `Fail` | `table 'demo.missing' not found` |
 | 不支持的 `format` | 200 | `Fail` | `format=parquet is not supported` |
+| 不支持的 `Content-Encoding` | 200 | `Fail` | `Content-Encoding 'gzip' is not supported` |
 | 不支持的语义头 | 200 | `Fail` | `stream load header 'merge_type' is not supported` |
 | `two_phase_commit: true` | 200 | `Fail` | `two_phase_commit is not supported in this version` |
 | `Content-Length` 超限 | 200 | `Fail` | `request body exceeds the stream load byte limit (10737418240)` |
-| 并发达到 `server.max_concurrent_loads` | 200 | `Fail` | `server.max_concurrent_loads is full`（代码路径；本文未压满实测） |
+| 并发达到 `server.max_concurrent_loads` | 200 | `Fail` | `server.max_concurrent_loads is full` |
+| 主键 / 唯一键行存表出现重复键 | 200 | `Fail` | 含 `Duplicate entry` |
 
 `timeout: 7200` 超过上限时仍可 `Success`，并带 `Warnings`，例如：`timeout 7200s exceeds stream_load_max_timeout 1800s, clamped to 1800s`。
 
-有过滤行且 `max_filter_ratio` 允许时，`Status` 可为 `Success`，并带 `ErrorURL`（实测 `"/api/_load_error_log?file=8"`）。
+有过滤行且 `max_filter_ratio` 允许时，`Status` 可为 `Success`，并带 `ErrorURL`（例如 `"/api/_load_error_log?file=8"`）。
 
 ## 6. 错误明细：`GET /api/_load_error_log`
 
@@ -288,22 +317,74 @@ GET /api/_load_error_log?file=<txn_id>
 
 | 情形 | HTTP | 正文 |
 | --- | --- | --- |
+| 引擎尚未就绪 | 500 | `server is not ready` |
 | 缺少或错误的 Basic | 401 | Access denied ... |
 | `file` 缺失、`file=01`、多余参数等 | 400 | `invalid file query parameter` |
 | 事务不存在、不是 Stream Load、明细不存在或已满 3 天 | 404 | `error log not found` |
+| 查询事务或读取明细失败 | 500 | `failed to read error log` |
 | 成功 | 200 | 明细文本 |
 
-成功时实测头：`Content-Type: text/plain; charset=utf-8`，`Content-Disposition: attachment; filename="load_error_log_<txn_id>.log"`，`X-Content-Type-Options: nosniff`。
+成功时响应头：`Content-Type: text/plain; charset=utf-8`，`Content-Disposition: attachment; filename="load_error_log_<txn_id>.log"`，`X-Content-Type-Options: nosniff`，并带 `Content-Length`。错误响应为纯文本。
 
 ```bash
 curl -sS -u root: -D - -o /tmp/err.log \
   "http://127.0.0.1:8030/api/_load_error_log?file=8"
 ```
 
-## 7. 本参考未覆盖的路径
+## 7. 手动 Compaction：`POST /api/{db}/{table}/_compact`
 
-- `POST /api/{db}/{table}/_compact`：已实现，说明见用户文档中的 Compaction 与 HTTP 入口文，不在 PRD 对本文件的必写范围内展开。
-- `/api/transaction/*`：阶段 0 **不提供**。
+```text
+POST /api/{db}/{table}/_compact
+```
+
+只注册 **POST**。该路径与 SQL `ADMIN COMPACT TABLE` 共用同一启动入口，不读取 `storage.compaction.enabled`。请求体不使用。鉴权同 Stream Load（见第 2 节），认证失败返回 401。
+
+接口立即返回 JSON，不等待合并结束。除认证失败外，HTTP 状态码为 **200**，`Content-Type` 为 `application/json`。响应字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `Status` | `Success`、`OK` 或 `Fail` |
+| `TxnId` | 维护事务编号；没有事务时为 `null` |
+| `Message` | 说明 |
+
+| 情形 | `Status` | `TxnId` | `Message` |
+| --- | --- | --- | --- |
+| 已启动 | `Success` | 新的维护事务编号 | `compaction started` |
+| 同一表已有任务 | `Success` | 该表当前进行中的维护事务编号 | `compaction already running` |
+| 没有需要合并的文件 | `OK` | `null` | `no compaction needed` |
+| 库或表不存在，或启动失败 | `Fail` | `null` | 错误原因 |
+| 引擎尚未就绪 | `Fail` | `null` | `server is not ready` |
+
+```bash
+curl -sS -u root: -X POST "http://127.0.0.1:8030/api/demo/orders/_compact"
+```
+
+## 8. 集群状态：`GET /api/cluster/status`
+
+状态：main 上已合入，尚未发布（#269）。
+
+只读返回集群中已注册节点的状态，不含凭据或 Secret，不要求鉴权。只支持 `GET`（以及 `HEAD`），其它方法返回 405，`Allow` 为 `GET,HEAD`。
+
+| 情形 | HTTP 状态 | 响应体 |
+| --- | --- | --- |
+| 成功 | 200 | `status` 为 `ok`，并含 `active_compute_nodes`、`total_nodes`、`distributed_sql_enabled`、`nodes` |
+| 引擎尚未挂上 | 503 | `{"status":"error","message":"server is not ready"}` |
+| 读取元数据失败且可重试 | 503 | `status` 为 `error`，`message` 为错误原因 |
+| 读取元数据失败且不可重试 | 500 | `status` 为 `error`，`message` 为错误原因 |
+
+- `active_compute_nodes`：状态为 `Active` 且带 compute 角色的节点数。
+- `total_nodes`：已注册节点总数。单机未注册节点时为 0，`nodes` 为空数组。
+- `nodes` 中每个节点含 `node_id`、`state`（`Joining`、`Active`、`Draining` 或 `Decommissioned`）、`roles`（`metadata`、`compute` 两个布尔值）、`addrs`（`rpc`、`flight`、`mysql`、`http`）和 `resources`（`cpu_cores`、`memory_bytes`、`cache_bytes`）。
+
+```bash
+curl -sS "http://127.0.0.1:8030/api/cluster/status"
+```
+
+SQL 侧的等价查询见 [DDL 参考](../sql/ddl.md)第 7 节的 `SHOW COMPUTE NODES`。
+
+## 9. 暂缓的路径
+
+- `/api/transaction/*`：**暂缓**，`main` 上尚未注册。
 
 ## 相关参考
 
@@ -315,5 +396,6 @@ curl -sS -u root: -D - -o /tmp/err.log \
 - [DDL 参考](../sql/ddl.md)
 - [DML 参考](../sql/dml.md)
 - [类型参考](../sql/types.md)
+- [建表与表模型](../../user-guide/tables.md)
 - [兼容性与已知限制](../compatibility.md)
 - [术语表](../../glossary.md)

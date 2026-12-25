@@ -17,6 +17,7 @@ kafka = []
 [dependencies]
 arrow = { workspace = true }
 bytes = { workspace = true }
+datafusion = { workspace = true }
 ferrolap-catalog = { workspace = true }
 ferrolap-common = { workspace = true }
 ferrolap-sql = { workspace = true }

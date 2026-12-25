@@ -15,6 +15,53 @@
 >
 > 文中依赖版本均于 2026-11-13 在 crates.io 核实。标“建议”的内容为判断，已决策事项见 [§10.1](#101-已决策)。
 
+## 实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）
+
+本节按 `origin/main` `ab8bca7` 的代码与合入记录核对本文所述能力的当前状态。下文正文保留各版草案的原有表述与决策，不因本节改变。暂缓项以 `docs/process/project-conventions.md` §10.1 为准。
+
+### 阶段 0 里程碑
+
+| 里程碑 | 当前状态 |
+| --- | --- |
+| M0–M8 | 已完成并有验收记录（`docs/test/` 下的各里程碑验收记录）。M4-01 已按 #100 裁定改为通过（#126，`a20424a`）。#101、#121 所需的正式机型复测暂缓 |
+| M9（可选）Iceberg 只读 | 已以自研读取路径落地，未直接依赖 `iceberg` / `iceberg-datafusion` crate：M9-1A #197、M9-1B #199（引入 `apache-avro =0.23.0`），其后 M9-2A 至 M9-8A 陆续合入，最近一项为 M9-8A #249（`c975e3c`）。M9-9A 在途未合入。详见 `docs/design/m9-iceberg-slice-1.md` 至 `m9-iceberg-slice-9.md` |
+
+**M9 依赖方式**：M9 采用自研读取路径（`crates/ferrolap-query/src/iceberg/`），Iceberg 读取本身只新增了 `apache-avro =0.23.0`（M9-1B #199），M9-8A（#249）另为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`；正文 §4.2 依赖表与 §9 里程碑表已按此改写，自研原因与后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md`。
+
+### 阶段 1 能力
+
+| 能力 | 当前状态 |
+| --- | --- |
+| HSAP v1 行存：`ferrolap-storage-row`、主键 / 唯一键表、点查 | 已完成：S1-A #196、S1-B #198、S1-AB #200 |
+| 按 PK 的 `UPDATE` / `DELETE` | 已完成：#198。`UPDATE` 要求 `SET` 列出全部非主键列 |
+| 按 PK 的真 UPSERT（`REPLACE INTO`） | 已完成：S1-E9 #248（`0f03680`），同时补齐残余谓词、复合主键 `=` + `IN` 点查与分布式点查短路 |
+| 部分列 `UPDATE` | 待 Wei 决定（第九批 §10 W-5） |
+| 行存 Compaction 与 GC | 已完成：S1-D1 / S1-D2 #204 |
+| 行存 serving 缓存与缓存指标 | 已完成：S1-F1 #220、S1-F4 #244 |
+| 行存按 `BUCKET_SCHEME_V1` 分桶与扫描裁剪 | 已完成：S1-F2 #223、S1-F3 #237 |
+| 热缓存点查本地回归套件 | 已完成：S1-F5 #253（`4d1d2c6`） |
+| 正式机型上的热缓存点查 SLO 验收 | 待 Wei 决定（第九批 §10 W-2）；#101、#121 暂缓 |
+| openraft 元数据服务与节点目录 | 已完成：S1-C1 #193、S1-C2 #225、S1-C3 #238 |
+| Raft 元数据指标与 `watch` 切主自动续订 | 在途，未合入：S1-C4（`phase1/s1-c4-raft-metrics-watch`） |
+| 分布式规划与调度 | 已完成：S1-E1 / S1-E2 #205、S1-E5 #210、S1-E6 #216、S1-E7 #229、S1-E8 #239、S1-E3 #247 |
+| 跨节点 Arrow Flight 数据面 Exchange | 部分完成：阶段 A 已合入 #250（`3e3cdaa`）；阶段 B 接线尚未开始 |
+| `ferrolapd` 多节点装配 | 部分落地：#247 新增 `ferrolap-server` 内部 `cluster` 模块；用户可见的 `cluster` 配置段尚未新增 |
+| Stream Load 写入主键 / 唯一键行表 | 已完成：S1-L1 #222 |
+| Stream Load 编码校验与导入指标 | 已完成：S1-L4 #242 |
+| Stream Load `columns` 表达式与 `where` 过滤 | 已完成：S1-L5 #254（`ab8bca7`） |
+| Stream Load 两阶段提交 | 待 Wei 决定（第九批 §10 W-1）；所依赖的 #110（2PC）暂缓 |
+| Stream Load gzip / zstd 解压 | 待 Wei 决定（第九批 §10 W-3） |
+| `FILES()` JSON / NDJSON 与 CSV 方言选项 | 已完成：S1-L2 #233、S1-L3 #246 |
+| `FILES()` 读 S3 与 Secret 信封加密 | 在途，未合入：S1-L6（`feat/s1-l6-secret-s3`） |
+| Routine Load（Kafka） | 在途，未合入：S1-L7（`feat/s1-l7-routine-load-kafka`）；`main` 上 `ferrolap-load` 的 `kafka` 特性仍为空 |
+| `INSERT ... WITH LABEL` 与 `SHOW LOAD` | 未开始：S1-L8 |
+| `information_schema.views` | 已完成：S1-P1 #241 |
+| `SHOW COMPUTE NODES` 与集群状态接口 | 在途，未合入：S1-P2（`feat/s1-p2-show-compute-nodes`） |
+| 自研 Processor 图调度器（`ferrolap-exec`） | 未开始：`main` 上尚无 `ferrolap-exec` crate |
+| Aggregate 模型、服务端攒批、`INSERT OVERWRITE` | 未交付：`AGGREGATE KEY` 解析后仍报错；后两项在第九批 §9 列为暂缓（后续批次） |
+| `COM_STMT_RESET`、`DphypJoinReorder` | 暂缓（`docs/process/project-conventions.md` §10.1） |
+| `serde_json` 升级 | 待 Wei 决定（第九批 §10 W-4）；当前维持 `=1.0.154` |
+
 ---
 
 ## 目录
@@ -69,7 +116,7 @@ Ferrolap 用 Rust 写一个 MPP OLAP 数据库，每个模块采用参考系统�
 - 自研 Cascades CBO（阶段 2 切默认；框架可在阶段 1 后半以影子模式起步，D4）。MVP 用 DataFusion 规则优化器，后期增加 DPhyp join 重排规则（D3）。写入期统计（含 NDV 草图）在 M4 写入，ANALYZE / 直方图在阶段 2。
 - 远端对象存储后端（S3 等）的生产化随阶段 1 的共享数据路线落地（多节点部署的前提）；数据块缓存（内存 / 磁盘）、资源组（Resource Group）、计算组（Compute Group）在阶段 3。MVP 的接口已按对象存储设计，S3 后端只在每日 CI 中做兼容性验证。
 - 物化视图：Dynamic Table 增量刷新和 SPJG 改写都在阶段 4。MVP 只提供快照差异接口（§5.3）。
-- 外部 Catalog：Iceberg 只读是可选的 M9，前提见 §9。
+- 外部 Catalog：Iceberg 只读是可选的 M9，已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`，落地情况见 §9。
 - 导入：`FILES()` 读 S3（含外部凭证 Secret，§10.1 A3）、Stream Load 两阶段提交（MVP 只预留接口）、**Routine Load**（Kafka，rdkafka 放在可选 feature 后面）在阶段 1；COPY INTO 与 Stage、多表原子导入（可选，§10.1 A4）以及 Broker Load 在阶段 2。阶段 0 先留下 Routine Load 的内存与调度规则和接口。
 - RBAC、TLS、审计日志；`ALTER TABLE ADD PARTITION`、动态分区；Time Travel SQL 语法。
 
@@ -130,6 +177,8 @@ ferrolap/
     ├── architecture/
     └── design/
 ```
+
+当前 `main` 上，`ferrolap-storage-row`（S1-A，#196）与 `ferrolap-meta-raft`（S1-C1，#193；S1-C2，#225）均已创建并加入 workspace；`ferrolap-exec`、`ferrolap-protocol-pg` 与 `ferrolap-storage-opendal` 尚未创建。
 
 ### 3.2 各 crate 职责与依赖
 
@@ -214,6 +263,7 @@ pub trait ProtocolFrontend: Send + Sync {
 }
 ```
 
+- **当前接口（截至 `ab8bca7`）**：`QueryBackend` 在上文代码块之外还包含带默认实现的 `on_connection_event`、`on_statement_finished`、`open_protocol_session`、`table_schema`、`close_prepared`、`session_warning_count`，以及必须实现的 `select_database`；`QueryOutput::Rows.stream` 的类型为 `QueryBatchStream`。定义见 `crates/ferrolap-protocol/src/lib.rs`。
 - 结果集统一以 Arrow `RecordBatch` 流交付，由各协议自行编码。`Credential` / `Principal` 与认证职责见 §6.2（2026-11-27 裁定）：协议路径走 `plugin` / `scramble` / `auth_data`；`Principal` 只保留用户名；`open_session` 须保存用户名，不得丢弃 `Principal`。
 - 错误按 `ErrorKind` 分类：`Parse`、**`InvalidArgument`**、`DatabaseNotFound`、`TableNotFound`、`ColumnNotFound`、`AlreadyExists`、`AccessDenied`、`Unsupported`、**`Conflict`**（并发提交冲突且重试用尽，或 TRUNCATE 与进行中导入冲突）、**`ResourceExhausted`**（如数据文件数超过 `max_files_per_table`、导入并发或内存合计超限）、**`Timeout`**（查询 / 导入 / 事务超过截止时间）、**`Cancelled`**（`KILL QUERY` 等）、`Internal`。由各协议映射成 MySQL errno/SQLSTATE（§6.6）或 PG SQLSTATE。
 - 会话变量在核心中是通用键值表。MySQL 握手期变量和客户端探测语句放在 `protocol-mysql` 的 compat 模块里，不进核心。
@@ -256,7 +306,7 @@ pub trait ProtocolFrontend: Send + Sync {
 | `arrow` / `parquet` | **59.3.3**（workspace 直依赖；2026-11-26 由 59.3.2 升补丁版，修复 RUSTSEC-2026-0595） | 内存列格式、Parquet 读写 | crates.io 已有 60.x，但必须与 DataFusion 一致，用 59.x |
 | `sqlparser` | **0.62.0** | SQL 解析 | 最新为 0.64.0，同上原因用 0.62 |
 | `object_store` | **0.13.2** | 存储后端抽象（§4.3） | 最新 0.14.2，但 DataFusion 55.3 要求 `^0.13.2` |
-| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `beb6c0045b3eed0874cf0d5b5850da72f042b616`（基于 `de6178b2` / `a09f66c0`，问候默认 collation 45，`Column` 带 charset / decimals 并写入 ColumnDefinition41，提供 `AsyncMysqlShim::on_list_fields` 和 `ListFieldsWriter` 处理 `COM_FIELD_LIST`，并支持满长逻辑消息的空续包收尾、预处理命令的 1047 响应和进程命令回调，改动见 fork 内 `FERROLAP_FORK.md`） | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
+| `opensrv-mysql` | git `databendlabs/opensrv` 固定提交 `de6178b2`（2026-10-19，mysql_common 升至 0.37）；M5 P5 起改 pin 到项目 fork `ferrolap/opensrv` 提交 `beb6c0045b3eed0874cf0d5b5850da72f042b616`（基于 `de6178b2` / `a09f66c0`，问候默认 collation 45，`Column` 带 charset / decimals 并写入 ColumnDefinition41，提供 `AsyncMysqlShim::on_list_fields` 和 `ListFieldsWriter` 处理 `COM_FIELD_LIST`，并支持满长逻辑消息的空续包收尾、预处理命令的 1047 响应和进程命令回调，改动见 fork 内 `FERROLAP_FORK.md`）；#125 起当前 `main` 固定为 `ferrolap/opensrv` 提交 `bcff92008b098d06714ae6331ced64fc9ce16fa5` | MySQL 服务端协议 | crates.io 上的 0.7.0 发布于 2024-02-21，较旧 |
 | `tokio` | 1.54.1 | 异步运行时 | |
 | `axum` | 0.8.9 | HTTP | MIT |
 | `redb` | 4.6.0（2026-11-30 由 4.5.0 升级，修复损坏库可能被误开为空库的问题） | 单机 MetaStore | 纯 Rust，MIT/Apache-2.0 |
@@ -269,10 +319,10 @@ pub trait ProtocolFrontend: Send + Sync {
 | 预留 `object_store_opendal` + `opendal` | **0.58.0 + 0.58.x** | 后续选项：在单独的 `ferrolap-storage-opendal` crate 中接 HDFS/OSS/COS 等 object_store 不支持的后端，挂在 `ObjectStore` trait 后面 | 0.58.0 是最后一个支持 object_store 0.13 的版本；最新 0.60.5 要求 object_store `^0.14.1`，要等 DataFusion 升级到 object_store 0.14 后才能用 |
 | 预留 `roaring` | **0.12.0**（2026-10-28，MSRV 1.90） | 阶段 2 删除向量（DelVector） | Ferrolap 直接用最新版 |
 | 预留 `pgwire` | 0.42.2 | 阶段 3 PG 协议（视需求） | MIT/Apache-2.0 |
-| 预留 `openraft` | 0.10.0（2026-11-10） | 阶段 1 元数据服务 | MIT OR Apache-2.0（已核实）；1.0 之前 API 可能不兼容，版本策略见分布式元数据设计 MD3 |
+| `openraft`（原列为预留） | 0.10.0（2026-11-10）；S1-C2（#225）起当前 `main` 为 `=0.10.2`，并接入 `openraft-rt-tokio =0.10.2` | 阶段 1 元数据服务 | MIT OR Apache-2.0（已核实）；1.0 之前 API 可能不兼容，版本策略见分布式元数据设计 MD3 |
 | 预留 `aes-gcm` | 0.11.1（RustCrypto，MSRV 1.85） | 阶段 1 外部凭证（Secret）的 AES-256-GCM 信封加密（§10.1 A3） | Apache-2.0 OR MIT（已核实） |
 | 可选 `rdkafka` | 0.39.0 | 阶段 1 Routine Load（Kafka），只在 `ferrolap-load` 的 feature `kafka` 下编译；阶段 0 预留 | MIT；默认链接内置的 librdkafka（BSD-2-Clause），开启 SASL/SSL 等 feature 时会引入系统库，启用前需按 §4.4 复核 |
-| 可选 `iceberg` / `iceberg-datafusion` | 0.11.0 | M9 Iceberg 只读 | **与当前选型冲突**：`iceberg` 0.11.0 要求 arrow/parquet `^58.4`，DataFusion 55.2 要求 `^59.2`；`iceberg-datafusion` 0.11.0 要求 datafusion `^54`；`iceberg` 0.11.0 的 MSRV 为 1.95，高于本项目的 1.94 |
+| 可选 `iceberg` / `iceberg-datafusion` | 0.11.0 | M9 Iceberg 只读 | **未采用，M9 改为自研只读路径**，原因见 `docs/design/m9-iceberg-slice-1.md`。未采用是因为与当前选型冲突：`iceberg` 0.11.0 要求 arrow/parquet `^58.4`，DataFusion 55.2 要求 `^59.2`；`iceberg-datafusion` 0.11.0 要求 datafusion `^54`；`iceberg` 0.11.0 的 MSRV 为 1.95，高于本项目的 1.94。根 `Cargo.toml` 的 `[workspace.dependencies]` 仍保留这两项 `=0.11.0` 声明，为后续评估换库预留，目前没有任何成员 crate 引用 |
 
 **直接依赖范围**（已决策，架构决策 决策 4，Wei，2026-11-13）：其他数据库项目自带的元数据服务和自维护的 iceberg-rust 分支不直接依赖。`opensrv` 与 `openraft` 可以直接依赖；阶段 0 允许 `opensrv-mysql` 的 git 依赖。Elastic-2.0 许可的代码一律不参考、不复制。
 
@@ -464,7 +514,7 @@ pub struct WriteOptions {
     pub memory_quota: Option<u64>,
     pub deadline: Option<Instant>,
 }
-pub enum WriteSource { Insert, StreamLoad, Files, Copy, RoutineLoad, Compaction, ManifestMerge }
+pub enum WriteSource { Insert, StreamLoad, Files, Copy, RoutineLoad, Compaction, ManifestMerge, Upsert, Delete, RowCompaction }
 
 /// 与表格式无关的提交器，流程见 §5.4
 #[async_trait]
@@ -489,6 +539,8 @@ pub struct FileChanges {
     pub truncated: bool,
 }
 ```
+
+- **当前接口（截至 `ab8bca7`）**：`TableFormat` 另有 `async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead>`，用于写入初始 Snapshot；`TableHandle` 另有 `fn row_store(&self) -> Option<&dyn RowStore>`（非行存返回 `None`），主键写入经 `RowStore::apply`；另有带发布前检查的 `CheckedCommitter`（`commit_with_check`）。`WriteSource` 在阶段 1 增加 `Upsert`、`Delete`、`RowCompaction`（与存储设计一致）。
 
 要点：加载 Manifest 需要 IO，所以拆成 `load_snapshot`（async）和 `reader`（同步，接收已解析的 `ResolvedSnapshot`）。一条语句中同一张表的所有扫描固定使用同一个 `ResolvedSnapshot`，这就是快照隔离读。`TableReader::plan` 负责 bucket / Manifest / 文件三级裁剪，row group、页和 Bloom 的裁剪交给 DataFusion。与查询引擎的分工及开放问题见存储设计 r3.15 §9。
 
@@ -827,6 +879,7 @@ Stream Load / `FILES()` 仍在 M6，同样使用 `ensure_phase0_write`。`FILES(
 | `GET /api/health` | 存活 / 就绪检查 |
 | `GET /metrics` | Prometheus 指标：连接数、QPS、查询耗时、导入量、各表文件数和 Manifest 数、GC 与 Compaction 统计、快照缓存和 Parquet 元数据缓存命中率。已落地部分与本片边界见存储设计 r3.19 §7.4。 |
 | `PUT /api/{db}/{table}/_stream_load` | Stream Load |
+| `GET /api/_load_error_log?file=<txn_id>` | 下载 Stream Load 错误明细（#143，ErrorURL）；存放位置、格式、保留与返回条件以数据接入设计 §8.5 为准 |
 | `POST /api/{db}/{table}/_compact` | 手动触发数据 Compaction，与 `ADMIN COMPACT TABLE` 等价；鉴权同 Stream Load；同一表已有 Compaction 在运行时不重复启动；立即返回 JSON（`Status`、`TxnId`、`Message`），不等待完成（存储 r3.15 §6.5） |
 
 Stream Load 兼容范围（导入逻辑在 `ferrolap-load`，`ferrolap-http` 只做 HTTP 适配）：
@@ -986,7 +1039,7 @@ dir = "./log"
 | **M6 导入与数据 Compaction** | `ferrolap-load`（解码、列映射与 `where`、`strict_mode`、最小错误日志、导入准入与三层内存上限；调用 catalog 的 `TxnManager`；2PC 只预留接口）；`ferrolap-optimizer` 的 `DphypJoinReorder`（D3）；hash join 内存不足改 SMJ 重试（D9）；`ferrolap-http`（health、metrics、Stream Load、`_compact`）；`FILES()` 表函数（本地文件）；**size-tiered 数据 Compaction（默认关闭）**、`ADMIN COMPACT TABLE` 手动触发、`[storage.compaction]` 配置 | curl 示例可用；label 重复时返回 `Label Already Exists`；`timeout` 超过上限时被截断并返回 `Warnings`；导入 10GB CSV 时 RSS 不随文件大小线性增长；可导入 TPC-H 派生 SF10；进行中导入遇 `TRUNCATE` 时提交返回 `Conflict` 且表仍为空；开启 Compaction 后，连续多轮单行 Stream Load（每轮不超过文件数上限）不触发 `max_files_per_table`；关闭时行为与 M4 相同；手动触发与导入、查询并发时结果正确 |
 | **M7 兼容性补齐** | `COM_STMT_*` 和二进制协议；`information_schema`、BI 探测语句；可选 `ALTER TABLE ADD/DROP COLUMN`（只改元数据，读旧文件时补 NULL） | Go 驱动（默认配置）和 DBeaver 可用；JDBC 在 `useServerPrepStmts=true` 下测试通过 |
 | **M8 基准与发布** | benchmarks/ 脚本、自写的 TPC-H/SSB 建表语句与 SSB 转换脚本；TPC-H、SSB、ClickBench 的查询文本，以及 ClickBench hits 建表语句和数据集，都在运行时获取或生成，不入库；每日性能回归、部署文档、v0.1.0 发布说明 | TPC-H 派生 SF10、SSB SF10、ClickBench 43 条查询结果正确并产出基线；性能回归任务连续 7 天稳定 |
-| **M9（可选）Iceberg 只读** | 基于 iceberg-rust 的只读外部 Catalog | **前提**：iceberg-rust 发布支持 arrow/parquet 59.x 且 `iceberg-datafusion` 支持 DataFusion 55.x 的版本（0.11.0 仍为 arrow `^58.4`、datafusion `^54`），同时 MSRV 从 1.94 提高到至少 1.95（0.11.0 要求 1.95）；依赖未对齐则继续作为可选 M9 推迟，不自动纳入阶段 1（阶段 1 已含 HSAP v1）。只依赖上游 apache/iceberg-rust，不依赖自维护分支 |
+| **M9（可选）Iceberg 只读** | 自研只读路径的外部 Catalog | 已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`。原定**前提**是 iceberg-rust 发布支持 arrow/parquet 59.x 且 `iceberg-datafusion` 支持 DataFusion 55.x 的版本（0.11.0 仍为 arrow `^58.4`、datafusion `^54`），同时 MSRV 从 1.94 提高到至少 1.95（0.11.0 要求 1.95）；实际未采用 `iceberg` / `iceberg-datafusion`，Iceberg 读取本身只新增 `apache-avro =0.23.0`，M9-8A（#249）另为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`。M9 仍为可选项，不自动纳入阶段 1（阶段 1 已含 HSAP v1）。不依赖自维护的 iceberg-rust 分支。后续是否换用官方库见 `docs/design/m9-iceberg-slice-1.md` |
 
 依赖关系：M0 → M1 → M2 → {M3 → M4} 与 {M5} 并行 → M6（依赖 M4）→ M7（依赖 M5）→ M8。按 2~3 名全职 Rust 工程师估算，约需 12~16 周。
 
@@ -1028,7 +1081,7 @@ dir = "./log"
 | Q5 | opensrv-mysql 引入方式 | 阶段 0 允许直接 git 依赖，固定到提交 `de6178b2`（决策 4）；确实需要改动时再 fork 到项目组织。2026-11-27 授权在 `ferrolap-protocol-mysql` 激活该 pin，且必须 `default-features = false`；必要 fork 建议 `ferrolap/opensrv`，落地时把仓库与提交单独报一次授权。见 [M5 协议定案](decisions/2026-11-27-m5-protocol.md) |
 | Q6 | 握手版本号 | 可配置，默认 `8.0.33-ferrolap`，不要拼产品版本号。产品版本放在 `@@version_comment`（或等同 Ferrolap 变量） |
 | Q7 | DataFusion 版本策略 | 跟随最新大版本，新版发布后 4 周内升级。允许直接依赖 DataFusion 的 crate：`ferrolap-query`、`ferrolap-storage-columnar`、`ferrolap-load`、`ferrolap-optimizer`，以及阶段 1 的 `ferrolap-exec`。`ferrolap-stats`、`types`、`catalog`、`storage-api`、`protocol`、`sql` 不得依赖 DataFusion（D13） |
-| Q8 | Iceberg | 作为可选里程碑 M9，前提见 §9 |
+| Q8 | Iceberg | 作为可选里程碑 M9，已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`，落地情况见 §9 |
 | Q9 | 默认端口 | 沿用 9030 / 8030，可配置 |
 | Q10 | 标识符大小写 | 先按 MySQL 兼容（库表名敏感、列名不敏感），通过按会话/协议选择的 `IdentifierPolicy` 为 PG 预留（§6.8） |
 | Q11 | 扩展数值类型 | 阶段 0 不支持 LARGEINT、无符号整数列、Decimal256 |

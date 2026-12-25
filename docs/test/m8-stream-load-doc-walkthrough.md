@@ -68,6 +68,8 @@
 | SL21 | `format=json` 带 CSV 专用头（如 `column_separator`）解析即失败 | `Message`：`header 'column_separator' is not valid for format=json` | 一致 |
 | SL22 | `jsonpaths`、`json_root` 按未知头忽略并写 `Warnings` | 二者分别成功，`Warnings` 含对应未知头提示 | 一致 |
 
+状态更新（2026-12-26）：SL13 所记的 `columns` 表达式与 `where` 过滤，由 #254 合入，当前状态为「main 上已合入，尚未发布」。
+
 ### 2.5 响应字段
 
 | ID | 文档原文（摘要） | 实测结果 | 判定 |

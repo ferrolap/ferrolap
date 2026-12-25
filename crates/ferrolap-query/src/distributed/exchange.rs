@@ -55,6 +55,21 @@ pub struct LocalExchangeHandle {
 }
 
 impl LocalExchangeHandle {
+    /// Constructs a handle from externally wired bounded channel halves.
+    pub(crate) fn from_parts(
+        query_id: QueryId,
+        tx: mpsc::Sender<RecordBatchMessage>,
+        rx: Option<mpsc::Receiver<RecordBatchMessage>>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            tx,
+            receiver: Arc::new(Mutex::new(rx)),
+            cancel,
+            query_id,
+        }
+    }
+
     /// Takes the receiver exactly once.
     pub async fn take_receiver(&self) -> Result<mpsc::Receiver<RecordBatchMessage>> {
         self.receiver

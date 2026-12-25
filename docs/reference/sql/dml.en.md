@@ -8,16 +8,16 @@ module: storage
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-15
+last_updated: 2026-12-26
 ---
 
 # DML Reference
 
-> This document is for phase 0. The software has not been released. It applies to milestone M8 and describes only behavior that exists in the current code.
+> The capabilities described in this document have the status "Merged to main, not yet released", unless stated otherwise. It describes only behavior that exists in the code on main.
 
-This document lists the data manipulation statements (DML) that phase 0 supports and does not support, together with transaction statements and `KILL`, and gives the error codes returned over the MySQL protocol when they fail. Error codes are written as "error code / SQLSTATE".
+This document lists the data manipulation statements (DML) that are supported and unsupported on main, together with transaction statements and `KILL`, and gives the error codes returned over the MySQL protocol when they fail. Error codes are written as "error code / SQLSTATE".
 
-Phase 0 can only append data to **Duplicate, column-oriented (`orientation=column`)** tables. `UPDATE`, `DELETE`, and overwrite writes are not supported. To correct data, recreate the table and load the data again. To replace all data in a table, run `TRUNCATE TABLE` first, then `INSERT` or load the data.
+Data can be written to **Duplicate, column-oriented (`orientation=column`)** tables and to **Primary Key / Unique Key row-store tables** (`PRIMARY KEY` or `UNIQUE KEY`, `orientation=row`). Primary Key / Unique Key row-store tables also support primary-key `UPDATE`, `DELETE`, and `REPLACE INTO`; see sections 6 and 7. `INSERT OVERWRITE` is not supported.
 
 The examples in this document use the following database and table:
 
@@ -33,13 +33,14 @@ For table creation and the rules of `DUPLICATE KEY`, see the [DDL Reference](./d
 
 | Error code / SQLSTATE | Meaning | Common cases |
 | --- | --- | --- |
-| 1064 / 42000 | Syntax error | The statement cannot be parsed, for example `REPLACE INTO`, `INSERT IGNORE`, `INSERT INTO t SET ...`, `LOAD DATA LOCAL INFILE` |
+| 1064 / 42000 | Syntax error | The statement cannot be parsed, for example `INSERT IGNORE`, `INSERT INTO t SET ...`, `LOAD DATA LOCAL INFILE` |
 | 1210 / HY000 | Invalid argument | The number of values does not match the number of columns, the same column is listed twice, a `NOT NULL` column has no value, some unsupported `INSERT` clauses, `FILES()` path or argument problems |
 | 1049 / 42000 | Database does not exist, or no database selected | Writing to a table without a database name when no database is selected; the database named in the write does not exist |
 | 1146 / 42S02 | Table does not exist | The target table does not exist; the target is a view |
 | 1054 / 42S22 | Column does not exist | A column in the column list does not exist |
 | 1105 / HY000 | Internal error | A value cannot be converted to the column type |
-| 1235 / 42000 | Unsupported | `UPDATE`, `DELETE`, `INSERT OVERWRITE`, writing to a primary key table, and so on |
+| 1235 / 42000 | Unsupported | `INSERT OVERWRITE`, `UPDATE` / `DELETE` / `REPLACE INTO` that do not meet the requirements, writing to an unsupported table model, and so on |
+| 1062 / 23000 | Duplicate primary or unique key | `INSERT` of an existing key into a Primary Key / Unique Key row-store table |
 | 1094 / HY000 | Connection does not exist | The connection named by `KILL` does not exist |
 | 1317 / 70100 | Query interrupted | A running statement was interrupted by `KILL QUERY` or `KILL` |
 
@@ -131,11 +132,23 @@ INSERT INTO orders SELECT * FROM orders;
 INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'format'='csv');
 ```
 
-- `FILES()` reads only local files, in `csv` or `parquet` format. The directory that contains the file must be listed in the configuration option `storage.files_allowed_dirs`. This list is empty by default, and `FILES()` is rejected while it is empty.
+- `FILES()` reads only local files, in `csv`, `parquet`, `json`, or `ndjson` format (case-insensitive). `jsonl` is not supported. The directory that contains the file must be listed in the configuration option `storage.files_allowed_dirs`. This list is empty by default, and `FILES()` is rejected while it is empty.
 - With `format='csv'`, the default separator is a tab, and the first line is data.
-- The result columns of `FILES()` are named `column_1`, `column_2`, and so on.
+- The result columns of CSV are named `column_1`, `column_2`, and so on.
+- `format='json'` reads one JSON object or an array of JSON objects; `format='ndjson'` reads one JSON object per line. The result column names are the keys of the JSON objects, in order of first appearance; a key missing from a row is read as NULL. JSON / NDJSON have the status "Merged to main, not yet released" (#233).
+- CSV can additionally specify `skip_header`, `enclose`, and `escape` (status: "Merged to main, not yet released", #246):
+  - `skip_header` skips that many lines at the start of the file. It must be a non-negative integer and defaults to 0.
+  - `enclose` sets the field enclosing character, and `escape` sets the escape character. Each must be exactly one byte; the escapes `\t`, `\n`, `\r`, `\\`, and `\xNN` are supported.
+  - When none of these three arguments is given, the original default CSV reading is used, which treats the double quote as the quote character by default. When any one of them is given (including `skip_header='0'`), the file is parsed with the CSV dialect instead; in that case, if `enclose` is not specified, a double quote is an ordinary character.
+  - If `enclose` is the same as the field separator, the statement returns 1210 / HY000 with the message `FILES() enclose must differ from column_separator`.
+  - `skip_header`, `enclose`, `escape`, and `column_separator` can be used only with `format='csv'`; with any other format they return 1235 / 42000.
 
-The statement above succeeded and wrote 2 rows after `/tmp/ferrolap-dml` was added to `storage.files_allowed_dirs`.
+```sql
+INSERT INTO orders SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.csv', 'format'='csv', 'skip_header'='1', 'enclose'='"');
+SELECT * FROM FILES('path'='/tmp/ferrolap-dml/orders.ndjson', 'format'='ndjson');
+```
+
+After `/tmp/ferrolap-dml` was added to `storage.files_allowed_dirs`, the `INSERT` above succeeded and wrote 2 rows; the second statement, the `SELECT`, only reads the file and writes nothing.
 
 | Case | Error code | Message |
 | --- | --- | --- |
@@ -147,35 +160,110 @@ The statement above succeeded and wrote 2 rows after `/tmp/ferrolap-dml` was add
 | `column_separator` is not exactly one byte | 1210 / HY000 | `FILES() column_separator must be exactly one byte` |
 | URL or object storage path | 1235 / 42000 | `FILES() does not support URL schemes` |
 | Glob pattern | 1235 / 42000 | `FILES() does not support glob patterns` |
-| `format='json'` | 1235 / 42000 | `FILES() format 'json' is not supported` |
-| Arguments such as `skip_header` | 1235 / 42000 | `FILES() argument 'skip_header' is not supported` |
+| An unsupported format, such as `format='jsonl'` | 1235 / 42000 | `FILES() format 'jsonl' is not supported` |
+| An unsupported argument, such as `skip_lines` | 1235 / 42000 | `FILES() argument 'skip_lines' is not supported` |
+| `skip_header` is not a non-negative integer | 1210 / HY000 | `FILES() skip_header must be a non-negative integer` |
+| `enclose` or `escape` is not exactly one byte | 1210 / HY000 | `FILES() enclose must be exactly one byte` |
 
-For other loading methods, see [导入数据](../../user-guide/data-loading.md) (Chinese only).
+For other loading methods, see [Loading Data](../../user-guide/data-loading.en.md).
 
-## 5. Tables that cannot be written
+## 5. Primary key tables, unique key tables, and tables that cannot be written
+
+`PRIMARY KEY` and `UNIQUE KEY` row-store tables (`orientation` omitted or set to `orientation=row`) can be written; the status is "Merged to main, not yet released" (#198, #200). An `INSERT` of an existing primary or unique key into such a table fails and returns 1062 / 23000 with the message `Duplicate entry for key`; when the same statement contains a duplicate key, the message is `Duplicate entry for key within the same statement`. To overwrite an existing key, use `REPLACE INTO`; see section 6.
+
+The following tables can be created but cannot be written:
 
 | Target table | Error code | Message |
 | --- | --- | --- |
-| `PRIMARY KEY` table | 1235 / 42000 | `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1` |
-| `UNIQUE KEY` table | 1235 / 42000 | Same as above |
-| Table with `PROPERTIES ("orientation"="row")` | 1235 / 42000 | Same as above |
+| `PRIMARY KEY` or `UNIQUE KEY` table with an explicit `PROPERTIES ("orientation"="column")` | 1235 / 42000 | `column orientation with primary key / unique key table writes is not implemented` |
+| Duplicate table with `PROPERTIES ("orientation"="row")` | 1235 / 42000 | `phase 0 has not implemented primary key / unique key table writes; they take effect in phase 1` |
 | Table with `PROPERTIES ("orientation"="hybrid")` | 1235 / 42000 | `orientation=hybrid is not implemented; hybrid is phase 2 and must be declared explicitly` |
 
-`INSERT ... VALUES`, `INSERT ... SELECT`, and writes through `FILES()` are all subject to this restriction. Such tables can be created, but they cannot be written.
+`INSERT ... VALUES`, `INSERT ... SELECT`, and writes through `FILES()` are all subject to this restriction. Tables in an external Catalog are read-only; `INSERT` into an external table returns 1235 / 42000; see section 9 of the [DDL Reference](./ddl.en.md).
 
-## 6. Unsupported write statements
+## 6. REPLACE INTO
 
-### 6.1 UPDATE, DELETE, and INSERT OVERWRITE
+Status: "Merged to main, not yet released" (#248).
+
+```sql
+REPLACE INTO [database_name.]table_name [(column_name [, ...])] VALUES (value [, ...]) [, (value [, ...]) ...];
+```
+
+`REPLACE INTO` is a true primary-key UPSERT: if the primary key already exists, the whole row is overwritten; if it does not exist, the row is inserted.
+
+- Only Primary Key / Unique Key row-store tables (`PRIMARY KEY` or `UNIQUE KEY`, `orientation=row`) are supported. On any other table, the statement returns 1235 / 42000 with the message `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table` or `UPDATE/DELETE/REPLACE by primary key requires orientation=row`.
+- `INTO` is required, and only `VALUES` is supported. `REPLACE INTO ... SELECT` returns 1235 / 42000 with the message `REPLACE INTO ... SELECT is unsupported in this slice`. `REPLACE table_name ...` without `INTO` cannot be parsed and returns 1064 / 42000.
+- `VALUES` accepts literals only: integers, strings, booleans, and NULL.
+- Column type restriction: every column of the table must be `INT`, `BIGINT`, `CHAR`, `VARCHAR`, `STRING`, `JSON`, or `BOOLEAN`. `REPLACE INTO` builds the rows to write from all columns of the table, so if any column has another type (`TINYINT`, `SMALLINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME`, `VARBINARY`), the statement returns 1210 / HY000 with a message like `REPLACE INTO unsupported column type Decimal128(10, 2)`. This restriction does not depend on whether the column appears in the column list or whether the value written is NULL.
+- When the column list is omitted, each row gives every column in column definition order. When a column list is given, it must list every primary-key column; other nullable columns that are not listed are written as NULL.
+- When the same primary key appears more than once in one statement, the last row is kept.
+- On success, the statement returns the number of rows written. A primary key repeated within the same statement is counted once.
+
+```sql
+CREATE TABLE pk_orders (id INT NOT NULL, label VARCHAR(20), amount BIGINT) PRIMARY KEY (id) PROPERTIES ('orientation'='row');
+REPLACE INTO pk_orders VALUES (1, 'a', 10), (2, 'b', 20);
+REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- overwrites the whole row with id = 1
+```
+
+| Case | Error code | Message |
+| --- | --- | --- |
+| The number of values in a row does not match the number of columns | 1210 / HY000 | `REPLACE INTO expected 3 value(s) per row, got 2` |
+| A column in the column list does not exist | 1054 / 42S22 | `REPLACE INTO column 'nope' not found` |
+| The same column appears more than once in the column list | 1210 / HY000 | `duplicate REPLACE INTO column 'id'` |
+| The column list does not list a primary-key column | 1210 / HY000 | `REPLACE INTO requires primary-key column 'id'` |
+| A `NOT NULL` column has no value | 1210 / HY000 | `REPLACE INTO requires a value for NOT NULL column '...'` |
+| A value is not a literal, or is a decimal literal (such as `1.5`), a date literal, or another form | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+
+## 7. UPDATE and DELETE
+
+Status: "Merged to main, not yet released" (#198).
+
+```sql
+UPDATE [database_name.]table_name SET column_name = literal [, ...] WHERE primary_key_predicate;
+DELETE FROM [database_name.]table_name WHERE primary_key_predicate;
+```
+
+`UPDATE` and `DELETE` support only Primary Key / Unique Key row-store tables, and can locate rows only by primary key.
+
+- If the target table is not a `PRIMARY KEY` or `UNIQUE KEY` table with `orientation=row`, the statement returns 1235 / 42000 with the message `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table` or `UPDATE/DELETE/REPLACE by primary key requires orientation=row`. `UPDATE` and `DELETE` on a Duplicate table therefore return 1235 / 42000.
+- `WHERE` must be a complete primary-key predicate: every primary-key column has an equality comparison with a literal, and the conditions are joined with `AND`; a single-column primary key can also be written as `primary_key_column IN (literal [, ...])`, but `IN` applies only to `DELETE`; `UPDATE` supports only a single complete primary-key equality condition, see section 7.1. Any other predicate returns 1235 / 42000 with the message `UPDATE/DELETE requires a complete primary-key equality or IN predicate`.
+- Without `WHERE`, the statement returns 1235 / 42000 with the message `UPDATE requires a WHERE primary-key predicate` or `DELETE requires a WHERE primary-key predicate`.
+- Forms with `JOIN`, a subquery, `LIMIT`, `ORDER BY`, or `RETURNING` return 1235 / 42000.
+- When the primary-key predicate contains NULL (such as `id = NULL` or `id IN (NULL)`), no row matches; the statement succeeds and affects 0 rows.
+- When the primary key does not exist or has been deleted, the statement succeeds and affects 0 rows. Exception: column type checks happen before the primary-key lookup, so when a `SET` value of `UPDATE` targets one of the restricted column types listed below and is not NULL, or when the primary-key column of `UPDATE` / `DELETE` has a restricted type and the predicate value is not NULL, the statement returns 1210 / HY000 even if the key does not exist (see the next item).
+- Column type restriction: `UPDATE` builds the new row from the primary-key columns and all non-primary-key columns covered by `SET` (that is, all columns of the table), while `DELETE` builds the keys to delete only from the primary-key columns. The columns involved must be `INT`, `BIGINT`, `CHAR`, `VARCHAR`, `STRING`, `JSON`, or `BOOLEAN`; if a column involved has another type (`TINYINT`, `SMALLINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME`, `VARBINARY`), the statement returns 1210 / HY000 with the message `literal type mismatch for UPDATE/DELETE key or SET value`. Exceptions: this error is not raised when the value written to that column, or the value in the primary-key condition, is NULL; and when the primary-key predicate matches no key (such as `id = NULL`), `UPDATE` returns before processing `SET` and affects 0 rows. `DELETE` is therefore restricted only by the types of the primary-key columns; the types of non-primary-key columns do not affect `DELETE`.
+- On success, the statement returns the number of affected rows.
+
+### 7.1 UPDATE
+
+- `SET` must list every non-primary-key column, and every value must be a literal.
+- When a `SET` value is a decimal literal (such as `1.5`) or a non-literal expression, the statement returns 1235 / 42000 with the message `UPDATE SET currently supports literals only`. This check happens before the column type check and does not depend on the column type. This differs from `REPLACE INTO`, which returns 1210 / HY000 for a decimal literal (see section 6).
+- `SET` cannot change a primary-key column; otherwise the statement returns 1235 / 42000 with a message like `UPDATE SET on primary-key column 'id' is unsupported`.
+- `UPDATE` changes only rows that are currently visible; it does not insert new rows.
+- `UPDATE` currently supports a single equality key; when a single-column primary key is written as `WHERE primary_key_column IN (...)` and the `IN` list, after removing duplicates and NULLs, contains more than one key, the statement returns 1235 / 42000 with the message `UPDATE by primary key currently supports a single equality key`. If exactly one key remains after removing duplicates and NULLs (such as `IN (1, 1)` or `IN (1, NULL)`), the statement uses that one key; if no key remains (such as `IN (NULL)`), the statement succeeds and affects 0 rows.
+- **Partial-column `UPDATE`: status "Pending decision" (W-5, whether partial-column `UPDATE` is included in phase 1).** A `SET` that lists every non-primary-key column is merged; a `SET` that does not list every non-primary-key column returns 1235 / 42000 with a message like `UPDATE must assign column 'amount'; phase 1 literal SET only covers assigned columns and primary key`.
+
+```sql
+UPDATE pk_orders SET label = 'ax', amount = 325 WHERE id = 1;
+DELETE FROM pk_orders WHERE id = 2;
+DELETE FROM pk_orders WHERE id IN (3, 4);
+```
+
+## 8. Unsupported write statements
+
+### 8.1 INSERT OVERWRITE
 
 | Statement | Error code | Message | Alternative |
 | --- | --- | --- | --- |
-| `UPDATE orders SET amount = 0` | 1235 / 42000 | `UPDATE is unsupported in M2 (phase 1–2)` | Recreate the table and load the data again |
-| `DELETE FROM orders` | 1235 / 42000 | `DELETE is unsupported in M2 (phase 1 for primary-key DELETE)` | Recreate the table and load the data again; to clear the whole table, use `TRUNCATE TABLE` |
 | `INSERT OVERWRITE orders SELECT ...` | 1235 / 42000 | `INSERT OVERWRITE is unsupported in M2 (late phase 1)` | Run `TRUNCATE TABLE` first, then `INSERT` or load the data |
 
-`DELETE t2 FROM t2` and `INSERT OVERWRITE TABLE t3 SELECT ...` also return 1235 / 42000.
+`INSERT OVERWRITE TABLE t3 SELECT ...` also returns 1235 / 42000.
 
-### 6.2 Other INSERT forms
+### 8.2 Unsupported UPDATE and DELETE forms
+
+See section 7. `DELETE t2 FROM t2` returns 1235 / 42000.
+
+### 8.3 Other INSERT forms
 
 | Statement | Error code | Message |
 | --- | --- | --- |
@@ -183,7 +271,7 @@ For other loading methods, see [导入数据](../../user-guide/data-loading.md) 
 | `INSERT INTO orders VALUES (...) ON CONFLICT DO NOTHING` | 1210 / HY000 | `Error during planning: Insert-on clause not supported` |
 | `INSERT INTO orders VALUES (...) RETURNING id` | 1210 / HY000 | `Error during planning: Insert-returning clause not supported` |
 | `INSERT INTO orders PARTITION (p1) VALUES (...)` | 1210 / HY000 | `Error during planning: Partitioned inserts not yet supported` |
-| `REPLACE INTO orders VALUES (...)` | 1064 / 42000 | `sql parser error: Unsupported statement REPLACE ...` |
+| `REPLACE orders VALUES (...)` (without `INTO`) | 1064 / 42000 | Syntax error |
 | `INSERT IGNORE INTO orders VALUES (...)` | 1064 / 42000 | Syntax error |
 | `INSERT INTO orders SET id = 1, name = 's'` | 1064 / 42000 | Syntax error |
 | `INSERT INTO orders WITH LABEL l1 VALUES (...)` | 1064 / 42000 | `sql parser error: Expected: AS, found: l1 ...` |
@@ -197,7 +285,7 @@ If you need label-based idempotency, use the `label` request header of Stream Lo
 
 `INSERT INTO TABLE orders VALUES (...)` is the same as `INSERT INTO orders VALUES (...)` and succeeded in local runs.
 
-## 7. Transaction statements
+## 9. Transaction statements
 
 `BEGIN`, `START TRANSACTION`, `COMMIT`, and `ROLLBACK` are accepted and return success, but **each statement commits independently**. `ROLLBACK` does not undo writes that were already executed.
 
@@ -218,7 +306,7 @@ The following forms return 1235 / 42000 with the message `only plain BEGIN / STA
 
 `SET TRANSACTION READ ONLY` returns 1235 / 42000.
 
-## 8. KILL
+## 10. KILL
 
 ```text
 KILL [CONNECTION | QUERY] connection_id
@@ -236,7 +324,7 @@ Use `SELECT CONNECTION_ID()` to see the connection ID of the current connection,
 
 - [DDL Reference](./ddl.en.md)
 - [Tables and Table Models](../../user-guide/tables.en.md)
-- [导入数据](../../user-guide/data-loading.md) (Chinese only)
+- [Loading Data](../../user-guide/data-loading.en.md)
 - [Compatibility and Known Limitations](../compatibility.en.md)
 - [兼容性差异清单](../compatibility-differences.md) (Chinese only)
 - [术语表](../../glossary.md) (Chinese only)
