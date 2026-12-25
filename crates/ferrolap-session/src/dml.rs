@@ -13,7 +13,7 @@ use ferrolap_catalog::{
 use ferrolap_common::{Error, ErrorKind, Result};
 use ferrolap_protocol::QueryOutput;
 use ferrolap_query::QueryContext;
-use ferrolap_storage_api::{CommitOutcome, WriteSource, decode_table_head, ensure_table_write};
+use ferrolap_storage_api::{CommitOutcome, decode_table_head, ensure_table_write};
 use sqlparser::ast::{
     Assignment, Delete, Expr as SqlExpr, FromTable, Insert, ObjectName, ObjectNamePart, SetExpr,
     TableFactor, TableObject, Update, Value, ValueWithSpan,
@@ -34,7 +34,6 @@ impl EmbeddedSession<'_> {
             db,
             name,
             TxnKind::Upsert,
-            WriteSource::Upsert,
             true,
             &mut ctx,
             |table, schema| build_update_batches(table, schema, &update),
@@ -54,7 +53,6 @@ impl EmbeddedSession<'_> {
             db,
             name,
             TxnKind::Upsert,
-            WriteSource::Upsert,
             false,
             &mut ctx,
             |table, schema| build_replace_batches(table, schema, &insert),
@@ -73,7 +71,6 @@ impl EmbeddedSession<'_> {
             db,
             name,
             TxnKind::Delete,
-            WriteSource::Delete,
             false,
             &mut ctx,
             |table, schema| build_delete_batches(table, schema, &delete),
@@ -86,7 +83,6 @@ impl EmbeddedSession<'_> {
         db: String,
         name: String,
         kind: TxnKind,
-        source: WriteSource,
         existing_only: bool,
         ctx: &mut QueryContext,
         build: impl FnOnce(&TableMeta, &SchemaRef) -> Result<(RecordBatch, RecordBatch)>,
@@ -137,7 +133,6 @@ impl EmbeddedSession<'_> {
         let result = run_cancellable(cancel.clone(), deadline, async {
             let schema = ferrolap_query::table_schema(&table);
             let (upserts, deletes) = build(&table, &schema)?;
-            let _ = source;
             // `WHERE pk = NULL` never matches: no keys were built, nothing changes.
             if upserts.num_rows() == 0 && deletes.num_rows() == 0 {
                 return Ok(affected_output(0));
