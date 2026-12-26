@@ -8,7 +8,7 @@ module: ingestion
 doc_version: "1"
 product_version: unreleased
 milestone: M8
-last_updated: 2026-12-25
+last_updated: 2026-12-26
 ---
 
 # Loading Data with FILES()
@@ -37,7 +37,7 @@ FROM FILES('path'='/var/lib/ferrolap/inbox/orders.csv', 'format'='csv');
 
 One `INSERT ... SELECT ... FROM FILES(...)` is one load and one commit. It uses the existing `INSERT ... SELECT` path. `INSERT ... VALUES` and `INSERT ... SELECT` that do not go through `FILES()` remain available; see [Loading Data](./data-loading.en.md).
 
-`INSERT ... WITH LABEL` is **planned**.
+`INSERT INTO ... WITH LABEL` and `SHOW LOAD` have the status "Merged to main, not yet released" (#290; see section 8.4 of the [DML Reference](../reference/sql/dml.en.md)).
 
 ## Current parameters
 
@@ -45,12 +45,14 @@ One `INSERT ... SELECT ... FROM FILES(...)` is one load and one commit. It uses 
 
 | Parameter | Current behavior |
 | --- | --- |
-| `path` | One local file. The path is checked first, then normalized (resolving `..` and symbolic links), then compared against the allowlist. |
+| `path` | One local file or one `s3://bucket/key` object path (#289). Local paths are checked and normalized against the `storage.files_allowed_dirs` allowlist. |
 | `format` | `csv`, `parquet`, `json`, or `ndjson`. Other values fail with `FILES() format '<format>' is not supported`. JSON / NDJSON are merged on `main` and not yet released (#233). |
 | `skip_header` | CSV only. Number of leading rows to skip, with the same rule as the Stream Load header of the same name: after trimming, it must be a non-negative integer. Merged on `main` and not yet released (#246). |
 | `enclose` | CSV only. Enclosing character, one byte. If it equals `column_separator`, the call fails with `FILES() enclose must differ from column_separator`. Merged on `main` and not yet released (#246). |
 | `escape` | CSV only. Escape character, one byte. Merged on `main` and not yet released (#246). |
 | `column_separator` | Only for `format='csv'`. When omitted, the separator is a tab `\t`. When set explicitly, a single literal byte, `\t`, or `\xNN` (two hex digits) each denote one byte. If the result is not exactly one byte, the call fails with the message `FILES() column_separator must be exactly one byte`. |
+| `credential` | `s3://` paths only. References an S3 secret created with `CREATE SECRET` (status: "Merged to main, not yet released", #289). See section 11 of the [DDL Reference](../reference/sql/ddl.en.md). |
+| `endpoint`, `region`, `allow_http` | `s3://` paths only. Optional overrides for the S3 endpoint, region, and plaintext HTTP allowance (#289). |
 
 For `format='csv'` without `skip_header`, the first line is data and is not skipped as a header. When there is no header, column names are `column_1`, `column_2`, and so on. When any of `skip_header`, `enclose`, or `escape` is given, CSV is decoded with the Stream Load dialect, and every column is nullable text.
 
@@ -59,8 +61,8 @@ JSON / NDJSON column names are the union of object keys, in first-seen order, an
 The capabilities below are **planned**. Putting them in the statement does not ignore them: an unknown parameter returns `FILES() argument '<name>' is not supported`.
 
 - Globs: `*`, `?`, or `[` in the SQL path return `FILES() does not support glob patterns`. A directory is not expanded by glob today.
-- URL and object-storage paths (for example `s3://` or `http://`) return `FILES() does not support URL schemes`.
-- `read_json_by_line` and `INSERT ... WITH LABEL`.
+- URL schemes other than `s3://` (for example `http://`) return `FILES() does not support URL schemes` (`s3://` is "Merged to main, not yet released", #289).
+- `read_json_by_line` (`INSERT INTO ... WITH LABEL` is "Merged to main, not yet released", #290).
 
 ## Paths and allowlist
 
@@ -78,7 +80,7 @@ storage.files_allowed_dirs entries must be local directories
 
 A path in the statement is handled in this order:
 
-1. Reject URLs and glob metacharacters in the SQL path text.
+1. Reject URL schemes other than `s3://` and glob metacharacters in the SQL path text.
 2. Normalize the path, resolving `..` and symbolic links.
 3. The normalized file must fall inside one of the normalized allowlist directories, compared by directory boundary. `/allowed-evil` is not considered inside `/allowed`. A symbolic link that points outside the allowlist is rejected.
 
@@ -86,7 +88,7 @@ When the file does not exist, the message is `FILES() path not found`. When the 
 
 After normalization, that single file is opened. If the file name itself contains `*`, `?`, or `[`, only that file is read; other files in the parent directory are not listed. A symbolic link with a safe name that points to such a file likewise reads only that target file.
 
-**Reading object-storage paths, and external credentials / secrets, are planned.**
+Reading `s3://` object-storage paths with S3 Secret credentials (`CREATE SECRET` + `credential` argument) has the status "Merged to main, not yet released" (#289); `s3://` paths are not restricted by the local `storage.files_allowed_dirs` allowlist.
 
 When writing the result of `FILES()` into a table, permissions are the same as for other `INSERT` statements.
 

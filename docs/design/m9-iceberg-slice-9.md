@@ -6,14 +6,14 @@
 - **依赖审批状态**：**零新增第三方 crate**，不修改 `Cargo.toml`、`Cargo.lock`、`deny.toml` 与 `.github/`，不新增全局配置键。
 - **硬约束**：严格排除 Iceberg v1、嵌套类型（`list` / `map` / `struct`）与外部表写入；所有自动化测试在进程内或本地 mock 完成，零成本、零外部网络依赖。
 
-**实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+**实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 
 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 
 | 切片 / 事项 | 当前状态 |
 | --- | --- |
-| M9-9A REST `/v1/config` 前缀发现、规范字面量类型、`$partitions` 与元数据表 `DESC` | 在途，未合入：本地分支 `feat/m9-9a-rest-config`（`67a0857`）为暂停的未完成改动；`main` 上 `MetadataTableKind` 仍无 `Partitions` |
-| 前置 M9-8A | 已完成：#249（`c975e3c`） |
+| M9-9A REST `/v1/config` 前缀发现、规范字面量类型、`$partitions` 与元数据表 `DESC` | main 上已合入，尚未发布：#279（`6ad7fac`）；decimal 分区值修复 #293（`1ec1c41`）、pyiceberg 互通测试 #283（`c320f8f`） |
+| 前置 M9-8A | main 上已合入，尚未发布：#249（`c975e3c`） |
 | Iceberg v1、嵌套类型、外部表写入 | 严格排除（既有 M9 裁定） |
 
 ---

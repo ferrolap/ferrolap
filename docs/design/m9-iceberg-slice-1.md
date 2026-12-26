@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: M9
-last_updated: 2026-12-17
+last_updated: 2026-12-26
 ---
 
 # M9（Iceberg）只读查询第一刀设计
@@ -18,7 +18,7 @@ last_updated: 2026-12-17
 > **基线**：`origin/main` 提交 `5e96246f94a51bb4847b9e020015c8c673b77801`
 > **范围**：定义 M9 外部表 / Iceberg 只读查询的第一刀范围、模块边界、核心接口、待批依赖 pin 清单，以及在不改依赖 pin 前提下可立即开工的脚手架与接口切片。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >
@@ -162,7 +162,7 @@ ferrolap-query         ExternalCatalogProvider → IcebergSchemaProvider → Ice
 ## 6. 已知风险
 
 - 现有 M9 测试使用的 Iceberg 表，其 `metadata.json`、manifest list 与 manifest 都由仓库内的测试辅助代码生成（例如 `crates/ferrolap-query/src/iceberg/avro_manifest.rs` 中的 `write_manifest_list_avro` / `write_manifest_avro`，以及各测试文件中的 `write_*table*` 辅助函数）；`crates/ferrolap-testkit/tests/fixtures/` 下的 Iceberg 夹具只有 Parquet 数据文件（`m9_iceberg/` 2 个、`m9_2bc/` 15 个，共 17 个），均由本仓库使用的 parquet-rs 写出。目前还没有用其他工具写出的真实 Iceberg 表做过互通验证。
-- 计划用 pyiceberg 生成 Iceberg 表，与本项目读取结果做逐行对比。该项零成本，目前待排期，尚未批准或排入具体批次。
+- pyiceberg 互通测试（TC-M9-CAT-001）已实现并合入 `main`（状态：「main 上已合入，尚未发布」，#283；decimal identity 分区值解码与裁剪修复 #293），相关夹具与脚本见 `crates/ferrolap-testkit/tests/m9_iceberg_interop_e2e.rs` 与 `scripts/iceberg-interop/`。仍开放的 Iceberg 已知问题见 #281、#282、#285。
 
 ## 7. 后续计划
 

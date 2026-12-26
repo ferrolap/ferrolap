@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: M9
-last_updated: 2026-12-18
+last_updated: 2026-12-26
 ---
 
 # M9（Iceberg）只读查询第四切片设计
@@ -19,7 +19,7 @@ last_updated: 2026-12-18
 > **范围**：在第三切片落地后核对真实缺口，定义第四切片中可独立开发、独立评审、独立合入的子切片；对前三切片遗留 / 排除项给出是否纳入本批的裁定与依据。全部**立即开工**子切片零新外部依赖，不改动 `.github/`、`Cargo.toml`、`Cargo.lock`、`deny.toml`。
 > **硬约束**：严格排除 Issue #110（多表 / 目录 2PC）；不新增配置键；外部目录与外部表继续只读。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >

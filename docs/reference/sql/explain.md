@@ -4,7 +4,7 @@ lang: zh
 status: draft
 owner: 技术文档工程师
 module: query
-doc_version: "1"
+doc_version: "2"
 product_version: unreleased
 milestone: M8
 last_updated: 2026-12-26
@@ -70,20 +70,9 @@ EXPLAIN ANALYZE VERBOSE SELECT ...;
 | `EXPLAIN EXPLAIN SELECT ...` | 1064 / 42000 | `sql parser error: Explain must be root of the plan` |
 | `EXPLAIN SELECT` 的表不存在 | 1146 / 42S02 | `table 'd.nope' not found` |
 
-## 4. 已知缺陷：EXPLAIN 后接 DDL 会被执行
+## 4. EXPLAIN 后接 DDL
 
-`EXPLAIN` 后面直接跟 DDL 时，`EXPLAIN` 不起作用，后面的 DDL 会被实际执行，并返回与普通 DDL 相同的成功结果，不返回计划，也不报错。这是已知缺陷，见 [#274](https://github.com/ferrolap/ferrolap/issues/274)。`EXPLAIN` 不应产生任何副作用。
-
-- `EXPLAIN CREATE TABLE u (a INT)` 会创建表 `u`。
-- `EXPLAIN DROP TABLE t` 会删除表 `t`，表中数据随之丢失。
-- `EXPLAIN TRUNCATE TABLE t` 会清空表 `t` 的数据。
-- `EXPLAIN ALTER TABLE ...`、`EXPLAIN CREATE DATABASE ...`、`EXPLAIN DROP DATABASE ...`、`EXPLAIN CREATE VIEW ...`、`EXPLAIN DROP VIEW ...`、`EXPLAIN CREATE EXTERNAL CATALOG ...`、`EXPLAIN DROP EXTERNAL CATALOG ...`、`EXPLAIN ADMIN COMPACT TABLE ...` 同样会执行后面的 DDL。
-- 小写的 `explain drop table t`，以及 `EXPLAIN` 与 DDL 之间有注释（如 `EXPLAIN /* c */ DROP TABLE t`）时，也会执行。
-- 带 `ANALYZE` 或 `VERBOSE` 时不执行，返回 1235 / 42000，消息为 `nested Ferrolap DDL is unsupported in M2`，例如 `EXPLAIN ANALYZE CREATE TABLE v (a INT)`。
-
-因此，在缺陷修复前，不要用 `EXPLAIN` 来查看 DDL，以免误改数据或结构。
-
-缺陷修复后，`EXPLAIN` 后接 DDL 将返回 1235 / 42000，不执行后面的 DDL。
+`EXPLAIN`（包括小写 `explain`、带前置或中间注释、以及 `EXPLAIN ANALYZE` / `EXPLAIN VERBOSE`）以及 `DESC` / `DESCRIBE` 后面直接跟 DDL 时，均返回 1235 / 42000，**不执行**后面的 DDL，不产生任何副作用（#291，修复 #274）。
 
 ## 相关参考
 

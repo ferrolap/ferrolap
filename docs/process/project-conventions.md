@@ -4,16 +4,16 @@ lang: zh
 status: draft
 owner: 技术文档工程师
 module: protocol
-doc_version: "1"
+doc_version: "2"
 product_version: unreleased
 milestone: phase-1
-last_updated: 2026-12-25
+last_updated: 2026-12-26
 ---
 
 # Ferrolap 项目约定
 
 > **性质**：本文整理的是与 Wei 的约定。后续如有变更，以 Wei 的书面确认为准。
-> **日期**：2026-12-25（北京时间，Asia/Shanghai）
+> **日期**：2026-12-26（北京时间，Asia/Shanghai）
 > **范围**：提交与评审、合入前检查、依赖、支出与 CI、文档规则、文档站点，以及暂缓与待决定事项。本文只记录约定，不改变任何代码、依赖清单或工作流配置。
 > **相关文档**：[文档目录与写作约定](../contributing/doc-conventions.md)、[ADR 0002：文档站点用 Docusaurus](../adr/0002-docs-site-docusaurus.md)、[阶段 1 第九批并行切片设计](../design/phase1-batch9-slices.md)。
 
@@ -28,9 +28,11 @@ last_updated: 2026-12-25
 - 修复只追加新提交，不 amend、不 rebase、不 force-push。
 - 分支与 `main` 冲突时，通过把 `main` 合并进分支来解决，同样只追加新提交。
 - PR 用 squash 合入 `main`。
-- 每个 PR 都要先通过只读评审。评审结论只有「通过」和「需修改」两种，结论须附问题清单。
+- 每个 PR 都要先通过两位只读评审并行评审（代码评审工程师与缺陷管理工程师）。评审结论只有「通过」和「需修改」两种，结论须附问题清单。
 
 ## 3. 合入前检查
+
+本地并行执行合入前检查时，最多同时运行两个检查任务，其余排队等待。
 
 ### 3.1 完整检查
 
@@ -65,7 +67,8 @@ cargo-deny（默认检查及全特性 cargo-deny / DENYALL 均适用）只因 `s
 
 ## 5. 构建环境
 
-全特性构建需要 C++ 编译器（g++）和 make，因为 Kafka 特性会编译 librdkafka。
+- **默认构建**（`cargo build`、`cargo check --workspace`）：只需 C 编译器（`cc` / `gcc` 或 `clang`），供依赖图中的 `libz-sys`、`ring`、`zstd-sys` 编译 C 代码及链接；不需要 `g++`、`make` 或 `cmake`。
+- **全特性或 `ferrolap-load/kafka` 构建**（`--all-features`、`--features ferrolap-load/kafka`）：除 C 编译器外，还需要 C++ 编译器（`g++` 或 `clang++`/`c++`，内置 `librdkafka` 的 `./configure` 脚本会检查 C++ 编译器）和 `make`，通过 `./configure` 与 `make -C src librdkafka.a` 静态构建内置 `librdkafka`；不需要 `cmake` 或 `pkg-config`（未启用 `cmake-build` 特性）。
 
 ## 6. 依赖
 
@@ -75,12 +78,12 @@ cargo-deny（默认检查及全特性 cargo-deny / DENYALL 均适用）只因 `s
 
 ### 6.1 已批准的依赖 pin
 
-| 依赖 | 已批准的 pin | `main` 上当前情况（`ab8bca7`） |
+| 依赖 | 已批准的 pin | `main` 上当前情况（`c059368`） |
 | --- | --- | --- |
 | `arrow-flight` | `=59.3.3` | `main`（`3e3cdaa`，#250）上已有；`main` 上当前为 `=59.3.3` |
 | `datafusion`（由 `ferrolap-load` 引入） | `=55.3.0` | 工作区 `Cargo.toml` 当前为 `=55.3.0`；#254 之后 `ferrolap-load` 已直接依赖 `datafusion =55.3.0`（`crates/ferrolap-load/Cargo.toml` 使用 `datafusion = { workspace = true }`） |
-| `aes-gcm` | `=0.11.1` | 工作区 `Cargo.toml` 当前为 `=0.11.1` |
-| `rdkafka`（可选的 `kafka` 特性） | `=0.39.0` | 工作区 `Cargo.toml` 当前为 `=0.39.0`；`ferrolap-load` 的 `kafka` 特性当前为空，`Cargo.lock` 中尚无 `rdkafka` |
+| `aes-gcm` | `=0.11.1` | 工作区 `Cargo.toml` 当前为 `=0.11.1`；#289 之后 `ferrolap-catalog` 已直接用于 Secret 信封加密 |
+| `rdkafka`（可选的 `kafka` 特性） | `=0.39.0` | 工作区 `Cargo.toml` 当前为 `=0.39.0`；#288 之后 `ferrolap-load` 的 `kafka` 特性已接入可选依赖 `rdkafka =0.39.0`（`default-features = false, features = ["tokio"]`），`Cargo.lock` 已包含 `rdkafka 0.39.0` 与 `rdkafka-sys 4.11.1+2.16.0`（静态构建内置 `librdkafka`，不启用 `ssl` / `sasl` / `libz` / `zstd` / `cmake-build`） |
 | `hyper-rustls`、`rustls`（与 `hyper =1.13.1` 兼容） | 与 `hyper =1.13.1` 兼容的版本 | `main` 上当前为 `hyper-rustls =0.27.11`、`rustls =0.23.49` |
 | `apache-avro` | `=0.23.0` | 工作区 `Cargo.toml` 当前为 `=0.23.0` |
 | openraft / tonic / prost 一组 | 一组 | `main` 上当前为 `openraft =0.10.2`、`openraft-rt-tokio =0.10.2`、`tonic =0.14.11`、`tonic-prost =0.14.11`、`prost =0.14.6` |

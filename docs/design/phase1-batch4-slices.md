@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: phase-1
-last_updated: 2026-12-18
+last_updated: 2026-12-26
 ---
 
 # 阶段 1 第四批并行开发切片设计
@@ -23,7 +23,7 @@ last_updated: 2026-12-18
 > - 不新增配置键；容量等参数使用内部常量。
 > - 未来如需新增依赖 pin，仅在文末待审批表单独列出，不写死为已批准。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >

@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: M9
-last_updated: 2026-12-18
+last_updated: 2026-12-26
 ---
 
 # M9（Iceberg）只读查询第五切片设计
@@ -19,7 +19,7 @@ last_updated: 2026-12-18
 > **范围**：在第四切片设计（`docs/design/m9-iceberg-slice-4.md`）的 §1.1、§5 所列遗留 / 延后项中，挑出前置条件在 `544d504` 上已满足、零新依赖、且不必等第四批实现合入即可开工的子切片，并对其余项给出暂缓原因与前置条件。
 > **硬约束**：严格排除 Issue #110（多表 / 目录 2PC）；不涉及 DphypJoinReorder；不涉及 S1-C2 中等待 `hyper` 版本决定的部分；不新增配置键；外部目录与外部表继续只读；Iceberg v1 继续不支持；嵌套类型继续暂缓；HTTPS/TLS 依赖继续未批准；只提供 `credential` 的 `iceberg_rest` 目录继续按第四切片裁定报错。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >

@@ -4,7 +4,7 @@ lang: zh
 status: draft
 owner: 产品经理
 module: prd
-doc_version: "8.1"
+doc_version: "8.2"
 product_version: unreleased
 milestone: phase-0
 last_updated: 2026-12-26
@@ -82,9 +82,9 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | 层级 | 目标 | 状态 |
 | --- | --- | --- |
 | 阶段 0（v0.1.0） | 单机单进程可用：MySQL 客户端可连、OLAP 方言 DDL 子集、完整 `SELECT`、INSERT / Stream Load / `FILES()` 导入、重启不丢数据；TPC-H 派生测试、SSB、ClickBench 正确并产出性能基线 | 来自 MVP §2.1、§9；截至 2026-12-25 核心能力与文档草稿已合入 `main`，但 M8 未签收、SF10 正式基线尚未产出、v0.1.0 未发布 |
-| 阶段 1（存算分离） | **已决策**：HSAP v1（Unique/主键表、单点等值与批量 IN 点查、按主键的 UPSERT/DELETE）；多节点必须配对象存储、计算节点无状态、可多计算节点。规划（建议）：openraft 元数据服务（元数据可多副本）、分区分桶（**不做数据多副本**）、自研 Processor 图调度、Aggregate 模型、Routine Load、服务端攒批 | HSAP 见第 4.8 节；存算分离基本形态见第 4.9 节。截至 2026-12-25，HSAP v1 核心路径、openraft 集群、多计算节点控制面与 Arrow Flight 数据面阶段 A 等已合入 `main`（详见第 4.4 节）。弹性伸缩不在本阶段，见阶段 3 |
+| 阶段 1（存算分离） | **已决策**：HSAP v1（Unique/主键表、单点等值与批量 IN 点查、按主键的 UPSERT/DELETE）；多节点必须配对象存储、计算节点无状态、可多计算节点。规划（建议）：openraft 元数据服务（元数据可多副本）、分区分桶（**不做数据多副本**）、自研 Processor 图调度、Aggregate 模型、Routine Load、服务端攒批 | HSAP 见第 4.8 节；存算分离基本形态见第 4.9 节。截至 2026-12-26（`c059368`），HSAP v1 核心路径、openraft 集群、多计算节点控制面、Arrow Flight 数据面阶段 A 与阶段 B（#294）、Routine Load（#288）等已合入 `main`，状态为「main 上已合入，尚未发布」（详见第 4.4 节）。弹性伸缩不在本阶段，见阶段 3 |
 | 阶段 2 | **已决策**：HSAP v2 行列混存（同一 Snapshot 下，行存服务点查、列存服务分析）。规划（建议）：Segment v1 与索引、自研 Cascades CBO + DPhyp、`COPY INTO` / Stage | HSAP v2 来自正式排期（第 4.8 节）；其余来自架构决策路线图（建议性） |
-| 阶段 3 | 弹性与默认对象存储：S3 等成为默认后端、缓存、Resource Group、计算组（Compute Group）与弹性伸缩、第二种线协议（阶段 3 计划）。无状态计算与多计算节点属于阶段 1 范围（R1-13），当前为进行中 / 部分交付：已合入多计算节点控制面（#247）与 Arrow Flight 数据面阶段 A（#250）；S1-E4 阶段 B 接线，以及 `ferrolapd` 多节点启动装配与 `[cluster]` 配置尚未完成，后者暂缓至下一批。没有阶段 1 多节点验收记录 | 弹性能力留在本阶段，不从阶段 3 前移（项目经理 2026-11-13 确认） |
+| 阶段 3 | 弹性与默认对象存储：S3 等成为默认后端、缓存、Resource Group、计算组（Compute Group）与弹性伸缩、第二种线协议（阶段 3 计划）。无状态计算与多计算节点属于阶段 1 范围（R1-13），已合入多计算节点控制面（#247）、Arrow Flight 数据面阶段 A（#250）与阶段 B 接线（#294），状态为「main 上已合入，尚未发布」；`ferrolapd` 多节点启动装配与 `[cluster]` 配置尚未完成 | 弹性能力留在本阶段，不从阶段 3 前移（项目经理 2026-11-13 确认） |
 | 阶段 4 | 物化视图与湖仓增强：SPJG 改写、Dynamic Table、湖格式与 Unified Catalog、Arrow Flight SQL、Time Travel / Clone | 同上 |
 
 架构决策文档注明「阶段划分和顺序可随团队规模调整」，因此阶段 1–4 中除已决策项外的范围在本文中都是**规划**，不是承诺。HSAP 正式排期见第 4.8 节与 D2。
@@ -201,7 +201,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | `ALTER TABLE ADD/DROP COLUMN` | 部分兼容（M7 可选，已实现：只改元数据，读旧文件补 NULL，跨 Compaction 正确） | ← | ← | ← | ← | 其他 `ALTER TABLE` 形式阶段 0 不支持；见 #161、`docs/test/m7-acceptance.md` |
 | `CREATE INDEX` | 计划（`Unsupported`） | — | 计划（建议：随 Segment v1 索引、tantivy 倒排） | ← | ← | |
 | `CREATE MATERIALIZED VIEW` / `CREATE DYNAMIC TABLE` | 计划（`Unsupported`） | — | — | — | 计划 | Dynamic Table 刷新 + SPJG 改写 |
-| `CREATE EXTERNAL CATALOG` | 计划（`Unsupported`）；Iceberg 只读为可选 M9（多切片已合入 `main`，不含在 v0.1.0 草稿范围） | 不因 M9 未满足而自动纳入本阶段 | — | — | 计划（Paimon/Hudi/Delta、Unified Catalog、Iceberg 回写） | M9-1A 至 M9-8A 已在 `main` 合入（实现 #197、#199、#202、#207、#208、#212、#213、#214、#218、#224、#227、#230、#232、#234、#235、#240、#249；回归与后续修复 #203、#206、#211、#228） |
+| `CREATE EXTERNAL CATALOG` | 计划（`Unsupported`）；Iceberg 只读为可选 M9（多切片已合入 `main`，不含在 v0.1.0 草稿范围） | 不因 M9 未满足而自动纳入本阶段 | — | — | 计划（Paimon/Hudi/Delta、Unified Catalog、Iceberg 回写） | M9-1A 至 M9-9A 已在 `main` 合入（实现 #197、#199、#202、#207、#208、#212、#213、#214、#218、#224、#227、#230、#232、#234、#235、#240、#249、#279；回归与后续修复 #203、#206、#211、#228、#293；pyiceberg 互通测试 #283），M9-9A 及之后的合入状态为「main 上已合入，尚未发布」 |
 | `TRUNCATE TABLE`、`DROP TABLE [IF EXISTS]` | 必须兼容（M4，已实现） | ← | ← | ← | ← | |
 | `ADMIN COMPACT TABLE` | 部分兼容（M6，已实现：手动触发数据 Compaction，不受默认关闭开关限制） | ← | ← | ← | ← | #148、`docs/user-guide/compaction.md` |
 | `SHOW DATABASES/TABLES/CREATE TABLE/FULL COLUMNS/VARIABLES/PROCESSLIST/WARNINGS/TABLE STATUS`、`DESC` | 必须兼容（M2/M7，已实现） | `SHOW CREATE TABLE` 按 catalog 中保存的 `keys_type` 还原用户写下的 `PRIMARY KEY` 或 `UNIQUE KEY`（已在 `main` 实现） | ← | ← | ← | 已决策 D7 |
@@ -258,9 +258,9 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | --- | --- | --- | --- | --- | --- |
 | `INSERT` | 必须兼容（M2，已实现） | ← | ← | ← | |
 | Stream Load（`PUT /api/{db}/{table}/_stream_load`，端口 8030） | 部分兼容（M6，已实现）：HTTP Basic；header `label`（幂等，保存约 3 天）、`format`（csv/json）、`column_separator`、`row_delimiter`/`line_delimiter`、`columns`（M6 为列名映射）、`skip_header`/`skip_lines`、`enclose`/`escape`、`strip_outer_array`、`read_json_by_line`、`max_filter_ratio`、`strict_mode`、`timeout`；`Expect: 100-continue`；响应字段沿用通行的 Stream Load 格式（含 `ErrorURL` #156）；请求体默认上限 10GB | 已在 `main` 合入：主键/唯一键行表写入（#222）、`Content-Encoding` 编码校验与导入指标（#242）、`columns` 表达式与 `where` 过滤（#254）。**2PC（#110）暂缓（W-1 待决定）**；**gzip/zstd 解压库待决定（W-3）** | ← | ← | 语义性不支持头（如 `merge_type`、`partial_columns` 等）返回失败，其余未知头忽略并记入 `Warnings`（见 `docs/reference/api/http.md`） |
-| `FILES()` 表函数 | 部分兼容（M6，已实现：本地白名单路径，parquet/csv） | 已在 `main` 合入：JSON/NDJSON（#233）、CSV `skip_header`/`enclose`/`escape`（#246） | ← | 建议支持对象存储路径（待确认） | |
+| `FILES()` 表函数 | 部分兼容（M6，已实现：本地白名单路径，parquet/csv） | 已在 `main` 合入：JSON/NDJSON（#233）、CSV `skip_header`/`enclose`/`escape`（#246）、`s3://` 对象读取与 Secret 凭据（S1-L6，#289），状态为「main 上已合入，尚未发布」 | ← | `s3://` 已支持（#289）；其他对象存储路径待确认 | |
 | 服务端攒批 | 不支持（以 `max_files_per_table` 文件数上限保护） | 暂缓至后续批次 | ← | ← | 取决于 MVP 待决策 P9；`phase1-batch9-slices.md` §9 |
-| Routine Load（Kafka） | 不支持 | 计划（`rdkafka =0.39.0` 已获批准 pin，特性尚未实现） | ← | ← | 见 [项目约定](../process/project-conventions.md) §6.1 |
+| Routine Load（Kafka） | 不支持 | main 上已合入，尚未发布（S1-L7，#288）：默认构建不含 Kafka 后端，`CREATE ROUTINE LOAD` 返回 1235 / 42000；启用 `ferrolap-load/kafka` 特性时链接 `rdkafka =0.39.0` 与内置 librdkafka（仅明文连接，Kafka 凭据尚未接入 Secret） | ← | ← | 见 [项目约定](../process/project-conventions.md) §6.1、R1-08 |
 | `COPY INTO` / Stage | 不支持 | — | 计划 | ← | 不写进快速开始 |
 | Broker Load | 不支持 | 待确认 | 待确认 | 待确认 | MVP §2.2 未给阶段 |
 | `LOAD DATA LOCAL INFILE` | 不支持 | 待确认 | ← | ← | 替代：Stream Load |
@@ -309,7 +309,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 
 **阶段 0 的工程里程碑**（名称与编号均取自 MVP §9，不另设）：
 
-| 里程碑 | 名称 | 依赖 | 对用户可见的产出 | 当前状态（截至 2026-12-25，`main` `ab8bca7`） |
+| 里程碑 | 名称 | 依赖 | 对用户可见的产出 | 当前状态（截至 2026-12-26，`main` `c059368`） |
 | --- | --- | --- | --- | --- |
 | M0 | 工程骨架 | — | 无（`ferrolapd --config` 可启动退出） | 已合入（#6）；无独立签收记录，后续里程碑均在此基础上通过完整检查 |
 | M1 | 核心抽象 | M0 | 无 | 本地验收通过（[m1-acceptance.md](../test/m1-acceptance.md)，#27） |
@@ -320,7 +320,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | M6 | 导入 | M4 | Stream Load、`FILES()`、health / metrics、默认关闭的数据 Compaction 与手动触发 | 核心代码与用户文档已合入（#127、#128、#133、#134、#135、#136、#137、#141、#142、#146、#148、#149、#153、#156、#160）；仓库内**无正式签收记录** |
 | M7 | 兼容性补齐 | M5 | Go 驱动、DBeaver、服务端预处理、`information_schema` | 已实现并完成本地验收记录（M7-01 至 M7-04 通过，M7-05 性能未跑，`COM_STMT_RESET` 暂缓）；**签收待 Wei 与测试经理确认，未关闭**（[m7-acceptance.md](../test/m7-acceptance.md)，#161） |
 | M8 | 基准与发布 | M6、M7 | **v0.1.0** 发布、部署文档、发布说明、性能基线 | 文档草稿与本机核对（#163–#191）、TPC-H/SSB SF1 及 ClickBench 43 条小规模正确性验证（#174/#180/#181）已合入；**无正式签收记录**，无 SF10 正式性能基线，每日性能回归未启用（#101 暂缓，CI 未启用）；**v0.1.0 尚未发布** |
-| M9（可选） | Iceberg 只读 | 已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`（以渐进切片推进） | 只读外部 Catalog | M9-1A 至 M9-8A 已合入 `main`（实现 #197、#199、#202、#207、#208、#212、#213、#214、#218、#224、#227、#230、#232、#234、#235、#240、#249；回归与后续修复 #203、#206、#211、#228）；无正式签收记录；不包含在 v0.1.0 发布说明草稿范围内 |
+| M9（可选） | Iceberg 只读 | 已以自研只读路径落地，原因见 `docs/design/m9-iceberg-slice-1.md`（以渐进切片推进） | 只读外部 Catalog | M9-1A 至 M9-9A 已合入 `main`（实现 #197、#199、#202、#207、#208、#212、#213、#214、#218、#224、#227、#230、#232、#234、#235、#240、#249；回归与后续修复 #203、#206、#211、#228）；M9-9A 为 #279（REST `/v1/config` 前缀发现、`decimal` / `fixed` 映射、`$partitions` 与元数据表 `DESC`），另有 pyiceberg 互通测试 #283 与 `decimal` 分区值修复 #293，状态为「main 上已合入，尚未发布」；无正式签收记录；不包含在 v0.1.0 发布说明草稿范围内 |
 
 依赖关系（MVP §9）：M0 → M1 → M2 → {M3 → M4} 与 {M5} 并行 → M6（依赖 M4）→ M7（依赖 M5）→ M8。MVP 估算：2~3 名全职 Rust 工程师约 12~16 周。本文不给出日历日期（待项目经理排期）。
 
@@ -368,7 +368,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | R0-28 | 内嵌 API `Engine::open(config).execute(sql)` 对外可用（作为 Rust 库的产品形态） | P1（对外 API 稳定性待确认） | M2 | **已交付（内部接口；稳定性待确认）** | MVP §7.4；#31、#109；对外稳定性承诺见 Q12 |
 | R0-29 | `SnapshotDiff::changes_between`（为阶段 4 Dynamic Table 预留的增量变更源） | P1（对用户不可见，但 M4 验收需要） | M4 | **已交付** | MVP §5.6；#26、`m1-acceptance.md`、`m4-acceptance.md` |
 | R0-30 | HSAP 正式接口（`EngineKind::Row` / `Hybrid`、`point_lookup`、`orientation`）与阶段 0 错误行为；预留第二种线协议配置节 | P0（接口与报错；阶段 0 无用户可见 HSAP 功能） | M1（接口）/ M2（DDL 与写入报错） | **已交付** | 已决策 D2；MVP §5.3、§7.3；#20、#26、#33、#39、`m1-acceptance.md`、`m2-acceptance.md`（阶段 1 行存与主键表实现后续已合入，见 R1-12） |
-| R0-31 | Iceberg 只读外部 Catalog | P2（可选；不自动纳入阶段 1） | M9 | **部分交付**（多切片已合入，无正式签收） | MVP §9；已合入 M9-1A 至 M9-8A（#197、#199、#202、#207、#208、#212–#214、#218、#224、#227、#230、#232、#234、#235、#240、#249）；不含在 v0.1.0 草稿范围 |
+| R0-31 | Iceberg 只读外部 Catalog | P2（可选；不自动纳入阶段 1） | M9 | **部分交付**（多切片已合入，无正式签收） | MVP §9；已合入 M9-1A 至 M9-9A（#197、#199、#202、#207、#208、#212–#214、#218、#224、#227、#230、#232、#234、#235、#240、#249、#279；另有 pyiceberg 互通测试 #283 与 `decimal` 分区值修复 #293，状态为「main 上已合入，尚未发布」）；不含在 v0.1.0 草稿范围 |
 
 **阶段 0 P0 摘要**：单二进制部署；协议可插拔 + MySQL 协议 v1（含服务端预处理、BI 探测；`COM_STMT_RESET` 暂缓）；OLAP 方言 DDL 子集与明细模型；INSERT / Stream Load / `FILES()`；完整 `SELECT`；持久化与快照隔离、GC、默认关闭的数据 Compaction 与手动触发、小文件保护；对象存储语义（本地 MinIO 功能验证通过，每日 CI 暂缓）；基准正确性（SF1 / ClickBench 4 分区通过；SF10 正式基线尚未产出）；许可证合规；文档与发布说明草稿。
 
@@ -379,16 +379,16 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | R1-01 | openraft 元数据服务，替换 `MetaStore` 实现 | P0 | **进行中 / 部分交付** | 架构决策 路线图；已合入 `ferrolap-meta-raft` 脚手架（#193）、openraft + tonic gRPC 集群（#225）、动态成员变更与集群状态导出（#238）；`ferrolapd` 多节点 Raft 装配暂缓至下一批（`phase1-batch9-slices.md` §9） |
 | R1-02 | 元数据节点 / 计算节点按角色启动（同一二进制） | P0 | **进行中 / 部分交付** | 架构决策 §1；已合入 `NodeRegistry`（#193）、跨进程多计算节点注册/租约摘除与控制面分发（#247）；`ferrolapd` 多节点 `[cluster]` 配置装配暂缓至下一批 |
 | R1-03 | 分区分桶（`PARTITION BY`、bucket）。**数据多副本不在范围内**，数据可靠性交给对象存储。元数据多副本属于元数据服务（R1-01），不是数据副本 | P0（分桶）；数据多副本不做 | **部分交付** | 架构决策路线图阶段 1；`BUCKET_SCHEME_V1` 分桶已用于列存（#65/#67）与行存写入/Compaction（#223）及分桶裁剪（#237）；`PARTITION BY` 仍计划中 |
-| R1-04 | 跨节点 Exchange（Arrow Flight） | P0 | **进行中 / 部分交付** | 架构决策 路线图；已合入 `FragmentSpec` 版本化编解码（#210）与 S1-E4 阶段 A 跨节点 Arrow Flight 数据面 Exchange（#250）；阶段 B 完整打通进行中 |
+| R1-04 | 跨节点 Exchange（Arrow Flight） | P0 | **main 上已合入，尚未发布** | 架构决策 路线图；已合入 `FragmentSpec` 版本化编解码（#210）、S1-E4 阶段 A（#250）与阶段 B `do_put` / `do_get` 接线及多节点验收（#294） |
 | R1-05 | 自研 Processor 图调度器 + 时间片 + 调度组（Scheduling Group）；可与 DataFusion 执行 A/B 切换 | P0 | **计划中** | MVP §3.5（当前已完成进程内分布式规划调度 #205/#216/#229/#239；自研 Processor 图调度器尚未合入） |
 | R1-06 | 聚合模型（Aggregate） | P1 | **计划中** | 架构决策 路线图 |
 | R1-07 | Compaction 与服务端攒批写入 | P0（建议：对象存储上小文件问题直接影响可用性） | **部分交付**（服务端攒批 **暂缓**） | MVP Q12；架构决策 §7；列存默认关闭 Compaction（#142/#148/#149）与行存 Compaction/墓碑回收/GC 联调（#204）已合入；服务端攒批暂缓至后续批次（`phase1-batch9-slices.md` §9） |
-| R1-08 | Routine Load（Kafka） | P1 | **计划中** | 架构决策 路线图；`rdkafka =0.39.0` 已获批准 pin 并写入工作区 `Cargo.toml`，`ferrolap-load` 的 `kafka` 特性尚为空（`project-conventions.md` §6.1） |
+| R1-08 | Routine Load（Kafka） | P1 | **main 上已合入，尚未发布** | 架构决策 路线图；S1-L7 已合入（#288），默认构建不含 Kafka 后端，启用 `ferrolap-load/kafka` 特性时链接 `rdkafka =0.39.0` 与内置 `librdkafka`（仅明文连接，Kafka 凭据尚未接入 Secret） |
 | R1-09 | TLS 与 `caching_sha2_password` 完整支持 | P1 | **计划中** | MVP §6.2（M9 外部目录客户端已接入 HTTPS/TLS #249；MySQL 服务端 TLS 与 `caching_sha2_password` 尚未合入） |
 | R1-10 | 阶段 0 → 阶段 1 的数据与元数据升级路径（redb → openraft） | P0（建议） | **计划中 / 待确认** | 本文推断；设计文档未覆盖，见 Q4 |
-| R1-11 | Iceberg 只读为可选 M9，已以自研只读路径落地（原因见 `docs/design/m9-iceberg-slice-1.md`），不自动进入本阶段 | 不在本阶段排期 | **已独立推进（见 R0-31）** | M9-1A 至 M9-8A 已在 `main` 渐进合入（实现 #197、#199、#202、#207、#208、#212、#213、#214、#218、#224、#227、#230、#232、#234、#235、#240、#249；回归与后续修复 #203、#206、#211、#228），不阻塞阶段 1 主线 |
+| R1-11 | Iceberg 只读为可选 M9，已以自研只读路径落地（原因见 `docs/design/m9-iceberg-slice-1.md`），不自动进入本阶段 | 不在本阶段排期 | **main 上已合入，尚未发布（见 R0-31）** | M9-1A 至 M9-9A 已在 `main` 渐进合入（含 #279 M9-9A、#283 pyiceberg 互通测试、#293 decimal 分区值修复），不阻塞阶段 1 主线 |
 | R1-12 | HSAP v1：Unique/主键表、单点等值与批量 IN 点查、按主键的全行 UPSERT/DELETE。其中 `UNIQUE KEY` 映射到 Primary Key（D7）：两种建表语法都接受，catalog 保留 `keys_type` 供 `SHOW CREATE TABLE` 还原；共用行存、主键索引、点查和按键全行 UPSERT/DELETE；默认 `orientation = row`；二级 UNIQUE / 多 UNIQUE 索引明确报错；不做 `REPLACE_IF_NOT_NULL` 聚合列语义 | P0（已决策） | **已交付（核心路径；正式 SLO 与部分列 UPDATE 待决定）** | 已决策 D2、D7；已合入行存引擎 #196、主键表 DML 与点查路由 #198、持久化行存接入 `ferrolapd` 与并发唯一键复检 #200、行存 Compaction/GC #204、serving 缓存 #220、Stream Load 写行表 #222、行存分桶 #223、主键/分桶裁剪 #237、行表分布式查询 #239、冷段页填充与缓存指标 #244、`REPLACE INTO` 真 UPSERT #248、热缓存点查基准与回归套件 #253。正式点查 SLO 测试机验收为 **W-2 待决定**，部分列 `UPDATE` 为 **W-5 待决定** |
-| R1-13 | 多节点必须配对象存储；计算节点无状态；可部署多个计算节点 | P0（已决策） | **进行中 / 部分交付** | 项目经理 2026-11-13 确认（第 4.9 节）；已合入 S3 后端 #91/#94/#95、一致性哈希 `ScanAssigner` 与分布式规划 #205/#216/#229/#239、跨进程多计算节点注册与控制面分发 #247、Arrow Flight Exchange 阶段 A #250；`ferrolapd` 多节点装配暂缓至下一批 |
+| R1-13 | 多节点必须配对象存储；计算节点无状态；可部署多个计算节点 | P0（已决策） | **部分合入（main 上已合入，尚未发布）** | 项目经理 2026-11-13 确认（第 4.9 节）；已合入 S3 后端 #91/#94/#95、一致性哈希 `ScanAssigner` 与分布式规划 #205/#216/#229/#239、跨进程多计算节点注册与控制面分发 #247、Arrow Flight Exchange 阶段 A #250 与阶段 B #294、集群状态接口 #269 与 Raft 指标/watch 续订 #275；`ferrolapd` 多节点 CLI 装配尚未完成 |
 
 架构决策文档原称本阶段为「分布式 MPP」；正式名称为「存算分离」。本阶段只覆盖多节点必须配对象存储、计算节点无状态、可多计算节点；弹性伸缩等仍留在第 4.6 节 / 阶段 3，不前移。
 
@@ -475,7 +475,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | M6 导入 | curl 示例可用；label 重复时返回 `Label Already Exists`；可导入 TPC-H 派生 SF10 | **导入 10GB CSV 时 RSS 不随文件大小线性增长**（MVP）；导入吞吐、峰值内存、存储占用门槛待性能基准工程师确定；无正式签收记录 |
 | M7 兼容性补齐 | Go 驱动（默认配置）和 DBeaver 可用；JDBC 在 `useServerPrepStmts=true` 下测试通过 | M7-01 至 M7-04 通过；M7-05 性能未跑（缺正式机器与 M6 基线）；`COM_STMT_RESET` 暂缓；签收待 Wei 与测试经理确认（`m7-acceptance.md`） |
 | M8 基准与发布 | TPC-H 派生 SF10、SSB SF10、ClickBench 43 条结果正确并产出基线；部署文档、v0.1.0 发布说明完成 | 已完成 TPC-H SF1 22/22、SSB SF1 13/13、ClickBench 43/43 小规模（4 分区）正确性验证与文档本机核对；**SF10 正式基线尚未产出，性能回归任务未启用（#101 暂缓），M8 未签收** |
-| M9（可选） | Iceberg 只读可用 | M9-1A 至 M9-8A 已合入 `main`，性能指标待性能基准工程师确定，无正式签收记录 |
+| M9（可选） | Iceberg 只读可用 | M9-1A 至 M9-9A 已合入 `main`（M9-9A 为 #279，另有 pyiceberg 互通测试 #283 与 `decimal` 分区值修复 #293；M9-9A 及之后的合入状态为「main 上已合入，尚未发布」），性能指标待性能基准工程师确定，无正式签收记录 |
 
 ### 5.2 v0.1.0 发布准入（阶段 0 整体）
 
@@ -519,13 +519,13 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 
 ### 6.2 依赖
 
-| 依赖 | 影响的需求 | 状态（截至 2026-12-25，`main` `ab8bca7`） |
+| 依赖 | 影响的需求 | 状态（截至 2026-12-26，`main` `c059368`） |
 | --- | --- | --- |
 | DataFusion `=55.3.0` / arrow 与 arrow-flight `=59.3.3` / sqlparser `=0.62.0` / object_store `=0.13.2`（MSRV `1.94`） | 全部阶段 0 SQL 与存储能力、阶段 1 Arrow Flight Exchange | 已入库（`Cargo.toml`；#36、#93、#250） |
 | opensrv-mysql（`ferrolap/opensrv` 固定提交 `bcff9200`，`default-features = false`） | R0-15、R0-19 | 已入库（#68、#118、#125）；该版本不识别 `COM_STMT_RESET`（已暂缓） |
 | redb `=4.6.0` | R0-11 | 已入库（#42、#93） |
 | openraft `=0.10.2` / tonic `=0.14.11` / prost `=0.14.6` / hyper `=1.13.1` / hyper-rustls `=0.27.11` / apache-avro `=0.23.0` | R1-01、R1-04、R0-31（M9） | 已批准并入库（`project-conventions.md` §6.1；#91、#199、#225、#249） |
-| `rdkafka =0.39.0`（可选 `kafka` 特性） | R1-08 | 已批准 pin 并写入工作区 `Cargo.toml`，`ferrolap-load` 的 `kafka` 特性尚为空（`project-conventions.md` §6.1） |
+| `rdkafka =0.39.0`（可选 `kafka` 特性） | R1-08 | 已批准 pin 并写入工作区 `Cargo.toml`；S1-L7（#288）已接入可选 `kafka` 特性，main 上已合入，尚未发布（`project-conventions.md` §6.1） |
 | `serde_json =1.0.154`、Stream Load gzip/zstd 解压库 | R0-23、Stream Load 压缩 | 尚未批准变更：`serde_json` 升级为 **W-4 待决定**，gzip/zstd 解压库为 **W-3 待决定**（`project-conventions.md` §4、§6.2） |
 | 固定机型的性能回归 runner 与对比机（#101、#121） | R0-22、R1-12 正式 SLO、第 5 节性能指标 | **暂缓 / W-2 待决定**；涉及付费机器，当前不启用 CI（`project-conventions.md` §7、§10） |
 | MinIO 容器（本地验收 / 每日 CI） | R0-04 | 本地 MinIO 验收已通过（#95、#97）；每日 CI 暂缓 |

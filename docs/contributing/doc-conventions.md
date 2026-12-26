@@ -97,7 +97,7 @@ module: storage          # architecture | query-engine | storage | metadata
 doc_version: "2"         # 文档自身版本，不是产品版本
 product_version: unreleased   # unreleased | v0.1.0 | ...
 milestone: M4            # M0–M9 或 phase-0 | phase-1 | ...
-last_updated: 2026-11-13
+last_updated: 2026-12-26
 supersedes:
   - design/storage-layer-r1.md
 replaces_url:            # status=superseded 时必填
@@ -272,11 +272,11 @@ last_updated: YYYY-MM-DD
 - 提交、注释和 PR 中不出现生成工具的名称、署名或共同作者行（例如 `Co-authored-by`）。
 - 修复只追加新提交，不 amend、不 rebase、不 force-push。
 - 分支与 `main` 冲突时，把 `main` 合并进分支，同样只追加新提交。
-- PR 用 squash 合入 `main`，合入前先通过只读评审。评审结论只有「通过」和「需修改」两种，结论须附问题清单。
+- PR 用 squash 合入 `main`，合入前先通过两位只读评审并行评审（代码评审工程师与缺陷管理工程师）。评审结论只有「通过」和「需修改」两种，结论须附问题清单。
 
 ### 8.2 构建环境
 
-全特性构建需要 C++ 编译器（g++）和 make，因为 Kafka 特性会编译 librdkafka。
+默认构建只需 C 编译器（`cc` / `gcc` 或 `clang`），不需要 `g++`、`make` 或 `cmake`。启用 `ferrolap-load/kafka` 特性或 `--all-features` 构建时，还需要 C++ 编译器（`g++` 或 `clang++`/`c++`）与 `make` 以静态编译内置 `librdkafka`，仍不需要 `cmake` 或 `pkg-config`。详见[项目约定 §5](../process/project-conventions.md#5-构建环境)。
 
 Rust 工具链版本以仓库根目录的 `rust-toolchain.toml` 为准。从源码构建 `ferrolapd` 的命令见[快速开始](../user-guide/quick-start.md)：
 
@@ -286,7 +286,7 @@ cargo build --release --bin ferrolapd
 
 ### 8.3 合入前检查
 
-完整检查的项目与仓库内可查到的命令见项目约定 §3.1。本地常用命令如下：
+本地并行执行合入前检查时，最多同时运行两个检查任务，其余排队等待。完整检查的项目与仓库内可查到的命令见项目约定 §3.1。本地常用命令如下：
 
 ```bash
 cargo fmt --check

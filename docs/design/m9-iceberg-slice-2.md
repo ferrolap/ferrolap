@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: M9
-last_updated: 2026-12-17
+last_updated: 2026-12-26
 ---
 
 # M9（Iceberg）只读查询第二切片设计
@@ -18,7 +18,7 @@ last_updated: 2026-12-17
 > **基线**：`origin/main` 提交 `24e8dfa8bbef882724f0020ef4fa9695b1957f4d`（已合入 #197 M9-1A 与 #199 M9-1B）
 > **范围**：在 M9-1A / M9-1B 已打通本地 Iceberg v2 Avro Manifest 读取与只读扫描的基础上，定义第二切片的对象存储（S3/MinIO）warehouse 接入、分区裁剪与统计信息谓词下推，以及 `iceberg_rest` 远程目录加固。全部核心子切片**零新外部依赖**，不改动 `.github/`、`Cargo.toml`、`Cargo.lock`、`deny.toml`。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >

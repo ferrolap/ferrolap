@@ -11,18 +11,18 @@
   - 遵循零成本与零外部服务依赖原则：所有自动化测试均在进程内或本地 mock 完成。
   - 并行冲突统一规则：任意两分支触及同一文件时，**后合入的一方把 `main` merge 进自己的分支解决冲突，只追加新提交**。
 
-**实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+**实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 
 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 
 | 切片 / 事项 | 当前状态 |
 | --- | --- |
-| S1-E4 跨节点 Arrow Flight 数据面 Exchange | 部分完成：阶段 A 已合入 #250（`3e3cdaa`），`arrow-flight =59.3.3` 已进入 `main`；阶段 B 接线尚未开始 |
-| S1-L5 Stream Load `columns` 表达式与 `where` 过滤 | 已完成：#254（`ab8bca7`） |
-| S1-L6 Secret 信封加密与 `FILES()` 读 S3 | 在途，未合入：本地分支 `feat/s1-l6-secret-s3`（`41ff72a`），`main` 上尚无 `ferrolap-catalog/src/secret.rs` |
-| S1-L7 Kafka Routine Load | 在途，未合入：本地分支 `feat/s1-l7-routine-load-kafka`（`8eaf888`），`main` 上 `ferrolap-load` 的 `kafka` 特性仍为空 |
-| M9-8A Iceberg 外部目录 HTTPS/TLS 与 REST OAuth2 | 已完成：#249（`c975e3c`） |
-| S1-E3（本批在途前置） | 已完成：#247（`09d28a8`） |
+| S1-E4 跨节点 Arrow Flight 数据面 Exchange | main 上已合入，尚未发布：阶段 A #250（`3e3cdaa`）、阶段 B `do_put` / `do_get` 接线与多节点验收 #294（`c059368`） |
+| S1-L5 Stream Load `columns` 表达式与 `where` 过滤 | main 上已合入，尚未发布：#254（`ab8bca7`） |
+| S1-L6 Secret 信封加密与 `FILES()` 读 S3 | main 上已合入，尚未发布：#289（`e3d9901`）；Routine Load 的 Kafka 凭据尚未接入 Secret |
+| S1-L7 Kafka Routine Load | main 上已合入，尚未发布：#288（`050c0c1`）；默认构建不含 Kafka 后端，启用 `ferrolap-load/kafka` 特性时链接 `rdkafka 0.39.0` 与内置 `librdkafka` |
+| M9-8A Iceberg 外部目录 HTTPS/TLS 与 REST OAuth2 | main 上已合入，尚未发布：#249（`c975e3c`） |
+| S1-E3（本批在途前置） | main 上已合入，尚未发布：#247（`09d28a8`） |
 
 ---
 

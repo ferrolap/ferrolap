@@ -12,7 +12,7 @@ last_updated: 2026-12-26
 
 # Ferrolap 架构概览
 
-> **基准**：本文按 `origin/main` `4ec76ee`（#269，S1-P2 已合入）的代码核对，并补记其后合入的 S1-C4（#275，`a030d86`）。只描述 `main` 上已有的实现；尚未交付的能力标为**规划中**，在途或暂缓的能力另行注明。
+> **基准**：本文按 `origin/main` `c059368`（阶段 1 第九批全部合入，含 #279、#288、#289、#290、#294 等）的代码核对。只描述 `main` 上已有的实现（状态为「main 上已合入，尚未发布」）；尚未交付的能力标为**规划中**，暂缓的能力另行注明。
 > **读者**：需要了解 Ferrolap 整体结构的开发者与评审者。各模块的接口细节见链接的详细设计。
 > **相关文档**：[架构决策与路线图](architecture-decisions.md)、[第一阶段技术方案：单机 MVP](../design/phase1-standalone-mvp.md)、[术语表](../glossary.md)。
 
@@ -20,7 +20,7 @@ last_updated: 2026-12-26
 
 Ferrolap 是用 Rust 编写的分析型数据库。`main` 上可以运行的形态是单进程 `ferrolapd`：对外提供 MySQL 协议端口（默认 9030）和 HTTP 端口（默认 8030），元数据保存在本地 redb 文件中，表数据以不可变文件的形式写入对象存储抽象之下的后端（内存、本地文件系统或 S3）。
 
-集群形态所需的部件已经部分合入：基于 openraft 的元数据服务、计算节点注册与租约、分布式规划与调度、跨进程控制面分发，以及跨节点 Arrow Flight 数据面的阶段 A。但 `ferrolapd` 的命令行入口仍只装配单机路径，用户可见的集群配置尚未新增（见 §4）。
+集群形态所需的部件已合入：基于 openraft 的元数据服务、计算节点注册与租约、分布式规划与调度、跨进程控制面分发，以及跨节点 Arrow Flight 数据面（阶段 A #250 与阶段 B `do_put` / `do_get` 接线 #294）。但 `ferrolapd` 的命令行入口仍只装配单机路径，用户可见的集群配置尚未新增（见 §4）。
 
 ```text
                  MySQL 客户端                         HTTP 客户端
@@ -129,7 +129,7 @@ Stream Load 两阶段提交**待 Wei 决定**，其所依赖的 #110 暂缓；St
 | 节点注册 | 已合入：`ferrolap-catalog` 的 `NodeRegistry` 维护节点信息与租约，节点状态为 `Joining`、`Active`、`Draining`、`Decommissioned`（S1-C1、S1-E3 #247） |
 | 分布式规划与调度 | 已合入：`ferrolap-query` 的 `distributed` 模块负责扫描分配、绑定 Snapshot 的计划、进程内 Exchange 与 Hash 分区 / Gather（S1-E1 / S1-E2 #205 及后续切片）；会话 SQL 经内部开关接入分布式路径（S1-E6 #216），支持的子集之外静默回退单机 |
 | 跨进程控制面 | 已合入：gRPC `FragmentControl` 服务（`SubmitFragment`、`CancelFragment`、`ReportStatus`），跨进程小结果经控制面响应携带 Arrow IPC 批次（S1-E3 #247） |
-| Arrow Flight 数据面 | 部分完成：`distributed/flight_exchange.rs` 提供内部 Flight 服务端、客户端与票据编解码（阶段 A，#250）；该模块尚未从 `distributed/mod.rs` 导出，也未接入分布式查询执行，阶段 B 接线尚未开始 |
+| Arrow Flight 数据面 | main 上已合入，尚未发布：`distributed/flight_exchange.rs` 提供内部 Flight 服务端、客户端与票据编解码（阶段 A，#250），阶段 B 已完成 `do_put` / `do_get` 接线与多节点验收（#294） |
 | `ferrolapd` 多节点装配 | 部分落地：`ferrolap-server` 新增内部 `cluster` 模块，提供元数据节点、3 节点回环元数据集群、计算节点与集群查询协调器的编排入口，目前只被 `ferrolap-server` 的测试使用。`ferrolapd` 命令行仍只接受 `--config`，配置中没有 `[cluster]` 段，默认启动路径仍使用 redb 单机元数据 |
 | 集群状态观测 | 已合入：`SHOW COMPUTE NODES` 与 `GET /api/cluster/status`（S1-P2 #269），读取 `NodeRegistry` 中的节点 |
 
@@ -172,10 +172,9 @@ Iceberg 写入为**规划中**。自研原因、已知风险与后续是否换�
 | Iceberg 写入 | 规划中 |
 | 列存数据块缓存 | 规划中（阶段 3） |
 | Arrow Flight SQL | 规划中（阶段 4） |
-| Arrow Flight 数据面阶段 B 接线 | 尚未开始 |
 | `ferrolapd` 多节点装配与 `[cluster]` 配置 | 部分落地，见 §4.2 |
 | `DphypJoinReorder`、`COM_STMT_RESET` | 暂缓 |
-| Routine Load（Kafka） | 在途，未合入；`ferrolap-load` 的 `kafka` 特性当前为空 |
+| Routine Load（Kafka） | main 上已合入，尚未发布（#288）：默认构建不含 Kafka 消费后端（`CREATE ROUTINE LOAD` 返回 1235 / 42000）；启用 `ferrolap-load/kafka` 特性时链接 `rdkafka 0.39.0` 与内置 `librdkafka`（仅明文连接，Kafka 凭据尚未接入 Secret） |
 
 暂缓与待决定事项以[项目约定 §10](../process/project-conventions.md)为准。
 

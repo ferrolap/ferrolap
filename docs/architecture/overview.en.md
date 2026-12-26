@@ -13,7 +13,7 @@ last_updated: 2026-12-26
 
 # Ferrolap Architecture Overview
 
-> **Baseline**: checked against the code on `origin/main` `4ec76ee` (#269, S1-P2 merged), plus S1-C4 (#275, `a030d86`), which was merged afterwards. This page describes only what is implemented on `main`. Capabilities not yet delivered are marked **Planned**; in-progress or deferred ones are noted separately.
+> **Baseline**: checked against the code on `origin/main` `c059368` (Phase 1 Batch 9 fully merged, including #279, #288, #289, #290, #294). This page describes only what is implemented on `main` ("Merged to main, not yet released"). Capabilities not yet delivered are marked **Planned**; deferred ones are noted separately.
 > **Readers**: developers and reviewers who need the overall structure of Ferrolap. Interface details are in the linked design documents (Chinese only).
 > **Related documents**: [Architecture decisions and roadmap](architecture-decisions.md), [Phase 1 technical plan: standalone MVP](../design/phase1-standalone-mvp.md), [Glossary](../glossary.md).
 
@@ -21,7 +21,7 @@ last_updated: 2026-12-26
 
 Ferrolap is an analytical database written in Rust. The form that runs on `main` is a single `ferrolapd` process. It serves a MySQL protocol port (default 9030) and an HTTP port (default 8030). Metadata is kept in a local redb file, and table data is written as immutable files to a backend behind the object store abstraction (memory, local file system, or S3).
 
-Parts of the cluster form have been merged: the openraft-based metadata service, compute node registration and leases, distributed planning and scheduling, cross-process control-plane dispatch, and stage A of the cross-node Arrow Flight data plane. The `ferrolapd` command-line entry point still assembles only the standalone path, and no user-visible cluster configuration has been added (see §4).
+Cluster building blocks have been merged: the openraft-based metadata service, compute node registration and leases, distributed planning and scheduling, cross-process control-plane dispatch, and the cross-node Arrow Flight data plane (stage A #250 and stage B `do_put` / `do_get` wiring #294). The `ferrolapd` command-line entry point still assembles only the standalone path, and no user-visible cluster configuration has been added (see §4).
 
 ```text
                  MySQL client                          HTTP client
@@ -130,7 +130,7 @@ Without `--config`, the process only prints its version and exits.
 | Node registration | Merged: `NodeRegistry` in `ferrolap-catalog` keeps node information and leases. Node states are `Joining`, `Active`, `Draining`, and `Decommissioned` (S1-C1, S1-E3 #247) |
 | Distributed planning and scheduling | Merged: the `distributed` module of `ferrolap-query` handles scan assignment, Snapshot-bound plans, in-process Exchange, and Hash partition / Gather (S1-E1 / S1-E2 #205 and later slices). Session SQL reaches the distributed path through an internal switch (S1-E6 #216); statements outside the supported subset silently fall back to standalone execution |
 | Cross-process control plane | Merged: the gRPC `FragmentControl` service (`SubmitFragment`, `CancelFragment`, `ReportStatus`). Small cross-process results are carried as Arrow IPC batches in control-plane responses (S1-E3 #247) |
-| Arrow Flight data plane | Partly done: `distributed/flight_exchange.rs` provides the internal Flight server, client, and ticket codec (stage A, #250). The module is not yet exported from `distributed/mod.rs` and is not wired into distributed query execution; stage B wiring has not started |
+| Arrow Flight data plane | Merged to main, not yet released: `distributed/flight_exchange.rs` provides the internal Flight server, client, and ticket codec (stage A, #250), and stage B wired `do_put` / `do_get` with multi-node acceptance (#294) |
 | `ferrolapd` multi-node assembly | Partly landed: `ferrolap-server` has an internal `cluster` module with orchestration entry points for a metadata node, a 3-node loopback metadata cluster, a compute node, and a cluster query coordinator. It is currently used only by tests of `ferrolap-server`. The `ferrolapd` command line still accepts only `--config`, the configuration has no `[cluster]` section, and the default startup path still uses standalone redb metadata |
 | Cluster status observation | Merged: `SHOW COMPUTE NODES` and `GET /api/cluster/status` (S1-P2 #269), which read the nodes in `NodeRegistry` |
 
@@ -173,10 +173,9 @@ Iceberg writes are **Planned**. For why the reader is in-house, known risks, and
 | Iceberg writes | Planned |
 | Column-store data block cache | Planned (phase 3) |
 | Arrow Flight SQL | Planned (phase 4) |
-| Arrow Flight data plane stage B wiring | Not started |
 | `ferrolapd` multi-node assembly and `[cluster]` configuration | Partly landed, see §4.2 |
 | `DphypJoinReorder`, `COM_STMT_RESET` | Deferred |
-| Routine Load (Kafka) | In progress, not merged; the `kafka` feature of `ferrolap-load` is currently empty |
+| Routine Load (Kafka) | Merged to main, not yet released (#288): default builds omit the Kafka backend (`CREATE ROUTINE LOAD` returns 1235 / 42000); enabling `ferrolap-load/kafka` links `rdkafka 0.39.0` and bundled `librdkafka` (plaintext only; Kafka credentials are not yet wired to Secret) |
 
 Deferred and pending items follow [project conventions §10](../process/project-conventions.md).
 

@@ -103,7 +103,7 @@ mysql --protocol=TCP --host=127.0.0.1 --port=9030 --user=root --ssl-mode=DISABLE
 
 配置文件为 TOML。除特别说明外，省略的键使用下表中的默认值。顶层各段和 `[server]`、`[mysql]`、`[http]`、`[storage]`、`[query]` 中未识别的键会被忽略；`[storage.s3]`、`[storage.cache]`、`[storage.compaction]` 中的未知键会导致加载失败。
 
-当前版本**不支持用环境变量覆盖任何配置键**，所有配置只能写在配置文件中。
+当前版本**不支持用环境变量覆盖任何配置键**，所有配置只能写在配置文件中。环境变量 `FERROLAP_MASTER_KEY` 不是配置键的覆盖，而是 Secret 主密钥的来源之一，见第 3.8 节和第 4 节。
 
 时长写成整数加单位 `s`、`m`、`h` 或 `d`，例如 `"30s"`、`"24h"`。大小写成整数加单位 `B`、`KB`/`K`、`MB`/`M`、`GB`/`G`（不区分大小写，按 1024 进制），例如 `"512MB"`。
 
@@ -210,15 +210,23 @@ printf '%s' 'your-password' | openssl dgst -sha1 -binary | openssl dgst -sha1 | 
 
 示例配置 `conf/ferrolap.toml` 中该段的注释为 `reserved, phase 3`。保持默认值 `false` 或不写该段时，不影响启动。
 
-### 3.8 示例配置中当前不生效的键
+### 3.8 示例配置中其余的键：不生效的与会被读取的
 
 `conf/ferrolap.toml` 中还写有以下键和段。当前版本不读取它们，修改这些值不会改变服务行为：
 
-- `server.io_threads`、`server.cpu_threads`、`server.max_concurrent_background_loads`
+- `server.io_threads`、`server.cpu_threads`
 - `storage.format`、`storage.load_memory_quota`、`storage.load_memory_limit`、`storage.load_memory_global_limit`、`storage.maintenance_memory_limit`、`storage.non_query_memory_limit`、`storage.meta_batch_max_ops`
 - `query.target_partitions`
-- `[security]`（含 `master_key_file`）
 - `[log]`（`level`、`dir`）。当前日志写到标准输出和标准错误，不会在 `./log` 下生成日志文件。
+
+以下键和段会被读取（S1-L6 #289、S1-L7 #288，main 上已合入，尚未发布）：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `server.max_concurrent_background_loads` | `4` | Routine Load 后台导入任务的并发上限，与同步导入的 `server.max_concurrent_loads` 相互独立。引擎启动时按该值建立后台导入并发信号量，必须为正整数，为 `0` 时拒绝启动 |
+| `[security] master_key_file` | 未设置 | Secret 信封加密所用主密钥文件的路径。文件内容（去除首尾空白后）为 64 位十六进制，或 32 字节密钥的标准 Base64 编码。未配置主密钥时服务仍可启动，只在操作 Secret 时返回 1210 / HY000 |
+
+主密钥的优先级：环境变量 `FERROLAP_MASTER_KEY` 非空时优先使用它；否则读取 `[security] master_key_file`；两者都未配置时视为未配置主密钥。`FERROLAP_MASTER_KEY` 的取值格式与密钥文件内容相同。不要把主密钥写进配置文件或提交到仓库。
 
 ## 4. 环境变量
 
@@ -226,8 +234,11 @@ printf '%s' 'your-password' | openssl dgst -sha1 -binary | openssl dgst -sha1 | 
 | --- | --- |
 | `AWS_ACCESS_KEY_ID` | `storage.backend = "s3"` 时的访问密钥 ID |
 | `AWS_SECRET_ACCESS_KEY` | `storage.backend = "s3"` 时的访问密钥 |
+| `FERROLAP_MASTER_KEY` | Secret 信封加密的主密钥，非空时优先于 `[security] master_key_file`，见第 3.8 节 |
 
-这两个变量只在 `backend = "s3"` 时读取；任一缺失或为空都会拒绝启动。凭据不要写进配置文件。除此之外，服务端不读取用于覆盖配置的环境变量。
+`AWS_ACCESS_KEY_ID` 和 `AWS_SECRET_ACCESS_KEY` 只在 `backend = "s3"` 时读取；任一缺失或为空都会拒绝启动。凭据和主密钥都不要写进配置文件。
+
+除此之外，服务端不读取用于覆盖配置的环境变量。
 
 ## 5. 数据目录
 

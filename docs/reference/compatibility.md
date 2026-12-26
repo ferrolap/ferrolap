@@ -78,12 +78,15 @@ BI 探测语句回放是经 Connector/J 的 `Statement` 执行的，不是由 DB
 | 能力 | 当前行为 | 详见 |
 | --- | --- | --- |
 | 主键 / 唯一键的行存表（#198、#200） | 可以建表、写入和查询；`INSERT` 重复键返回 1062 / 23000 | [DDL 参考](./sql/ddl.md)第 3.3 节、[DML 参考](./sql/dml.md)第 5 节 |
-| 按主键的 `UPDATE`、`DELETE`（#198） | 在主键 / 唯一键的行存表上，按完整的主键等值谓词修改或删除；`DELETE` 在单列主键上还可以用 `IN`，`UPDATE` 目前只支持单个等值主键。涉及的列只支持 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON`、`BOOLEAN`：`UPDATE` 涉及表的全部列，`DELETE` 只涉及主键列，其它类型返回 1210 / HY000（值为 NULL 等例外见 DML 参考） | [DML 参考](./sql/dml.md)第 7 节 |
-| `REPLACE INTO`（#248） | 按主键的真 UPSERT，只支持 `VALUES`。表的全部列都只支持 `INT`、`BIGINT`、`CHAR`、`VARCHAR`、`STRING`、`JSON`、`BOOLEAN`，有其它类型的列时返回 1210 / HY000 | [DML 参考](./sql/dml.md)第 6 节 |
+| 按主键的 `UPDATE`、`DELETE`（#198、#280） | 在主键 / 唯一键的行存表上，按完整的主键等值谓词修改或删除；`DELETE` 在单列主键上还可以用 `IN`，`UPDATE` 目前只支持单个等值主键。支持表的全部列类型字面量（#280） | [DML 参考](./sql/dml.md)第 7 节 |
+| `REPLACE INTO`（#248、#280） | 按主键的真 UPSERT，只支持 `VALUES`，支持表的全部列类型字面量（#280） | [DML 参考](./sql/dml.md)第 6 节 |
 | `FILES()` 的 JSON / NDJSON（#233） | `format='json'` 或 `format='ndjson'` | [DML 参考](./sql/dml.md)第 4 节 |
 | `FILES()` CSV 的 `skip_header`、`enclose`、`escape`（#246） | 可用于 `format='csv'` | [DML 参考](./sql/dml.md)第 4 节 |
-| 外部 Catalog | `CREATE EXTERNAL CATALOG` / `DROP EXTERNAL CATALOG`、`SHOW EXTERNAL CATALOGS`、外部表只读查询、时间旅行和元数据表；REST 目录支持 HTTPS 与 OAuth2 `client_credentials` | [DDL 参考](./sql/ddl.md)第 9 节 |
+| 外部 Catalog（#279、#293） | `CREATE EXTERNAL CATALOG` / `DROP EXTERNAL CATALOG`、`SHOW EXTERNAL CATALOGS`、外部表只读查询、时间旅行、元数据表（含 `$partitions` 与元数据表 `DESC`）、REST `/v1/config` 前缀发现、`decimal` / `fixed` 映射及 `decimal` 分区值十进制显示 | [DDL 参考](./sql/ddl.md)第 9 节 |
 | `information_schema.views`（#241） | 每个用户视图一行，按（`TABLE_SCHEMA`、`TABLE_NAME`）排序；`information_schema.tables` 以 `TABLE_TYPE = 'VIEW'` 列出用户视图 | [DDL 参考](./sql/ddl.md)第 6 节 |
+| `INSERT INTO ... WITH LABEL` 与 `SHOW LOAD`（#290） | 支持按数据库作用域去重的幂等写入与导入事务查询 | [DML 参考](./sql/dml.md)第 8.4 节 |
+| Secret 管理与 `FILES()` 读 S3（#289） | 支持 `CREATE / DROP / SHOW SECRETS`（AES-GCM 信封加密）及 `FILES()` 通过 `s3://` 与 `credential` 读取 S3 对象；Routine Load 的 Kafka 凭据尚未接入 Secret | [DDL 参考](./sql/ddl.md)第 11 节、[用 FILES() 读取文件](../user-guide/files-table-function.md) |
+| Kafka Routine Load（#288） | 默认构建不含 Kafka 后端，`CREATE ROUTINE LOAD` 返回 1235 / 42000；启用 `ferrolap-load/kafka` 特性时链接 `rdkafka 0.39.0` 与内置 `librdkafka`（仅支持 plaintext） | [DDL 参考](./sql/ddl.md)第 12 节、[导入数据](../user-guide/data-loading.md) |
 
 ## 6. 不支持的功能与替代做法
 
@@ -95,9 +98,8 @@ BI 探测语句回放是经 Connector/J 的 `Statement` 执行的，不是由 DB
 | 用户与权限语句（`CREATE USER`、`GRANT` 等）、基于角色的权限控制 | 返回 1235 | 在配置文件的 `[[auth.users]]` 中配置账户 |
 | 明细表上的 `UPDATE`、`DELETE`，以及不按完整主键谓词定位的 `UPDATE`、`DELETE` | 返回 1235 | 在主键 / 唯一键的行存表上按主键 `UPDATE` 或 `DELETE`，见 [DML 参考](./sql/dml.md)第 7 节 |
 | `INSERT OVERWRITE` | 返回 1235 | 先 `TRUNCATE TABLE`，再 `INSERT` 或导入 |
-| `INSERT ... WITH LABEL` | 解析失败 | 需要 label 幂等时使用 Stream Load 的 `label` 请求头 |
 | `LOAD DATA LOCAL INFILE` | 解析失败 | 使用 [Stream Load](../user-guide/stream-load.md)，或 [`INSERT ... SELECT ... FROM FILES()`](../user-guide/files-table-function.md) |
-| `FILES()` 的通配、URL / 对象存储路径 | 失败 | 每次读取一个本地 CSV、Parquet、JSON 或 NDJSON 文件 |
+| `FILES()` 的通配与非 `s3://` URL 路径 | 失败 | 每次读取一个本地文件或单个 `s3://` 对象（CSV、Parquet、JSON 或 NDJSON，#289） |
 | Stream Load 两阶段提交（状态：「暂缓」，#110） | 请求头 `two_phase_commit: true` 返回不支持 | 使用普通的一次提交 |
 | `PARTITION BY`、`TRUNCATE ... PARTITION` | 返回 1235 | 不分区建表 |
 | `AGGREGATE KEY` | 返回 1235 | 使用明细表，在查询时用 `GROUP BY` 聚合 |

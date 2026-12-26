@@ -17,21 +17,21 @@
   - **严格排除**：`serde_json` 升级、gzip/zstd 解压库、Issue #101、Issue #110（`TxnManager::prepare` 2PC）、Issue #121、Issue #126（已于 2026-12-25 合入，当前 `origin/main` 为 `a20424a`，本批不重复安排）、`COM_STMT_RESET`、`DphypJoinReorder`、Iceberg v1、嵌套类型、外部表写入。
   - **冲突解决统一规则**：任意两分支触及同一文件时，**后合入的一方把 `main` merge 进自己的分支解决冲突，只追加新提交**。
 
-**实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+**实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 
 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 
 | 切片 / 事项 | 当前状态 |
 | --- | --- |
-| S1-F5 HSAP v1 热缓存点查本地基准与回归套件 | 已完成：#253（`4d1d2c6`） |
-| S1-E9 `REPLACE INTO` 真 UPSERT 与点查补齐 | 已完成：#248（`0f03680`）；部分列 `UPDATE` 不在其中 |
-| S1-C4 `ferrolap-meta-raft` 指标接入与 `MetaClient::watch` 切主自动续订 | 在途，未合入：本地分支 `phase1/s1-c4-raft-metrics-watch`（`441ff9e`） |
-| S1-P2 `SHOW COMPUTE NODES` 与 `GET /api/cluster/status` | 在途，未合入：本地分支 `feat/s1-p2-show-compute-nodes`（`442ff1f`） |
-| S1-L8 `INSERT ... WITH LABEL` 与 `SHOW LOAD` | 未开始：`main` 上 `ferrolap-session/src/insert.rs` 仍为 `label: None`，无 `SHOW LOAD` |
-| M9-9A（配套文档 `m9-iceberg-slice-9.md`） | 在途，未合入：本地分支 `feat/m9-9a-rest-config` 为暂停的未完成改动 |
-| 前置：S1-E3、S1-L3、S1-L5、M9-8A、S1-E4 阶段 A | 均已合入：#247、#246、#254、#249、#250 |
-| 前置：S1-L6、S1-L7 | 在途，未合入 |
-| S1-E4 阶段 B | 尚未开始；两个前置（S1-E3、S1-E4 阶段 A）现已合入 |
+| S1-F5 HSAP v1 热缓存点查本地基准与回归套件 | main 上已合入，尚未发布：#253（`4d1d2c6`） |
+| S1-E9 `REPLACE INTO` 真 UPSERT 与点查补齐 | main 上已合入，尚未发布：#248（`0f03680`）；行存 DML 全列类型字面量修复 #280、一元负号修复 #292；部分列 `UPDATE` 为待决定（W-5） |
+| S1-C4 `ferrolap-meta-raft` 指标接入与 `MetaClient::watch` 切主自动续订 | main 上已合入，尚未发布：#275（`a030d86`）；后续优化跟踪 #277 |
+| S1-P2 `SHOW COMPUTE NODES` 与 `GET /api/cluster/status` | main 上已合入，尚未发布：#269（`4ec76ee`） |
+| S1-L8 `INSERT ... WITH LABEL` 与 `SHOW LOAD` | main 上已合入，尚未发布：#290（`75e98c0`） |
+| M9-9A（配套文档 `m9-iceberg-slice-9.md`） | main 上已合入，尚未发布：#279（`6ad7fac`）；decimal 分区值修复 #293、pyiceberg 互通测试 #283 |
+| 前置：S1-E3、S1-L3、S1-L5、M9-8A、S1-E4 阶段 A | main 上已合入，尚未发布：#247、#246、#254、#249、#250 |
+| 前置：S1-L6、S1-L7 | main 上已合入，尚未发布：#289（`e3d9901`）、#288（`050c0c1`） |
+| S1-E4 阶段 B | main 上已合入，尚未发布：#294（`c059368`） |
 | `ferrolapd` 多节点 Raft 装配 | 部分落地：#247 已让 `ferrolap-server` 依赖 `ferrolap-meta-raft` 并新增内部 `cluster` 模块；用户可见的 `[cluster]` 配置键仍未新增 |
 | 暂缓项 | #101、#121、#110（2PC）、`COM_STMT_RESET`、`DphypJoinReorder`，以 `docs/process/project-conventions.md` §10.1 为准 |
 | 待决定项 | W-1 至 W-5 均为待 Wei 决定（§10） |

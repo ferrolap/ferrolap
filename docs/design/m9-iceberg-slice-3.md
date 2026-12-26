@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: M9
-last_updated: 2026-12-17
+last_updated: 2026-12-26
 ---
 
 # M9（Iceberg）只读查询第三切片设计
@@ -18,7 +18,7 @@ last_updated: 2026-12-17
 > **基线**：`origin/main` 提交 `bfc6684ad6198dc5f28e0b25fc3d4b79943e6cd0`（已合入 #202 M9-2A、#207 M9-2B、#208 M9-2C 及 #206 端到端回归）
 > **范围**：在第二切片落地后核对真实缺口，定义第三切片中可独立开发、独立评审、独立合入的子切片；对第二切片 §1.1 排除项给出是否纳入本批的裁定与依据。全部**立即开工**子切片零新外部依赖，不改动 `.github/`、`Cargo.toml`、`Cargo.lock`、`deny.toml`。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >

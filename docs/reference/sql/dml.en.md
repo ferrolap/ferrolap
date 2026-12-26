@@ -193,8 +193,8 @@ REPLACE INTO [database_name.]table_name [(column_name [, ...])] VALUES (value [,
 
 - Only Primary Key / Unique Key row-store tables (`PRIMARY KEY` or `UNIQUE KEY`, `orientation=row`) are supported. On any other table, the statement returns 1235 / 42000 with the message `UPDATE/DELETE/REPLACE requires a PRIMARY KEY or UNIQUE KEY table` or `UPDATE/DELETE/REPLACE by primary key requires orientation=row`.
 - `INTO` is required, and only `VALUES` is supported. `REPLACE INTO ... SELECT` returns 1235 / 42000 with the message `REPLACE INTO ... SELECT is unsupported in this slice`. `REPLACE table_name ...` without `INTO` cannot be parsed and returns 1064 / 42000.
-- `VALUES` accepts literals only: integers, strings, booleans, and NULL.
-- Column type restriction: every column of the table must be `INT`, `BIGINT`, `CHAR`, `VARCHAR`, `STRING`, `JSON`, or `BOOLEAN`. `REPLACE INTO` builds the rows to write from all columns of the table, so if any column has another type (`TINYINT`, `SMALLINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME`, `VARBINARY`), the statement returns 1210 / HY000 with a message like `REPLACE INTO unsupported column type Decimal128(10, 2)`. This restriction does not depend on whether the column appears in the column list or whether the value written is NULL.
+- `VALUES` accepts literals only (integers, decimals, strings, hex `X'...'`, booleans, and NULL) across all table column types (#280, fixing #268), following the same cast and range rules as `INSERT`. Out-of-range or incompatible literals return 1210 / HY000. The error code differs from `INSERT`: the same invalid literal returns 1105 / HY000 in `INSERT`, with a message that often contains `Cast error` (for example `Cannot cast string 'abc' to value of Int64 type`); in `REPLACE INTO`, `UPDATE`, and `DELETE` it returns 1210 / HY000 with a message like `cannot convert literal to column type Int32: Cast error: Cannot cast string 'abc' to value of Int32 type`, or `integer literal 2147483648 does not fit INT` when an integer is out of the `INT` range.
+- A unary minus before a non-numeric literal (such as `-'1'` or `-TRUE`) returns 1210 / HY000 with the message `Unary operator '-' only supports signed numeric, interval and timestamp types` (#292, fixing #286).
 - When the column list is omitted, each row gives every column in column definition order. When a column list is given, it must list every primary-key column; other nullable columns that are not listed are written as NULL.
 - When the same primary key appears more than once in one statement, the last row is kept.
 - On success, the statement returns the number of rows written. A primary key repeated within the same statement is counted once.
@@ -212,7 +212,9 @@ REPLACE INTO pk_orders VALUES (1, 'a2', 11);   -- overwrites the whole row with 
 | The same column appears more than once in the column list | 1210 / HY000 | `duplicate REPLACE INTO column 'id'` |
 | The column list does not list a primary-key column | 1210 / HY000 | `REPLACE INTO requires primary-key column 'id'` |
 | A `NOT NULL` column has no value | 1210 / HY000 | `REPLACE INTO requires a value for NOT NULL column '...'` |
-| A value is not a literal, or is a decimal literal (such as `1.5`), a date literal, or another form | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| A value is not a literal | 1210 / HY000 | `REPLACE INTO VALUES supports literals only` |
+| A unary minus appears before a non-numeric literal (such as `-'1'` or `-TRUE`) | 1210 / HY000 | `Unary operator '-' only supports signed numeric, interval and timestamp types` |
+| A literal is out of range or cannot be converted to the column type | 1210 / HY000 | `cannot convert literal to column type ...` or `integer literal ... does not fit INT` |
 
 ## 7. UPDATE and DELETE
 
@@ -230,14 +232,14 @@ DELETE FROM [database_name.]table_name WHERE primary_key_predicate;
 - Without `WHERE`, the statement returns 1235 / 42000 with the message `UPDATE requires a WHERE primary-key predicate` or `DELETE requires a WHERE primary-key predicate`.
 - Forms with `JOIN`, a subquery, `LIMIT`, `ORDER BY`, or `RETURNING` return 1235 / 42000.
 - When the primary-key predicate contains NULL (such as `id = NULL` or `id IN (NULL)`), no row matches; the statement succeeds and affects 0 rows.
-- When the primary key does not exist or has been deleted, the statement succeeds and affects 0 rows. Exception: column type checks happen before the primary-key lookup, so when a `SET` value of `UPDATE` targets one of the restricted column types listed below, is not NULL, and is not a decimal literal, or when the primary-key column of `UPDATE` / `DELETE` has a restricted type and the predicate value is not NULL, the statement returns 1210 / HY000 even if the key does not exist (see the next item). This exception does not apply when a `SET` value of `UPDATE` is a decimal literal: the decimal-literal check happens before the column type check, and the statement returns 1235 / 42000 with the message `UPDATE SET currently supports literals only` (see section 7.1).
-- Column type restriction: `UPDATE` builds the new row from the primary-key columns and all non-primary-key columns covered by `SET` (that is, all columns of the table), while `DELETE` builds the keys to delete only from the primary-key columns. The columns involved must be `INT`, `BIGINT`, `CHAR`, `VARCHAR`, `STRING`, `JSON`, or `BOOLEAN`; if a column involved has another type (`TINYINT`, `SMALLINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME`, `VARBINARY`), the statement returns 1210 / HY000 with the message `literal type mismatch for UPDATE/DELETE key or SET value`. Exceptions: this error is not raised when the value written to that column, or the value in the primary-key condition, is NULL; and when the primary-key predicate matches no key (such as `id = NULL`), `UPDATE` returns before processing `SET` and affects 0 rows. `DELETE` is therefore restricted only by the types of the primary-key columns; the types of non-primary-key columns do not affect `DELETE`.
+- `UPDATE` and `DELETE` support literals for all column types (integers, decimals, strings, hex `X'...'`, booleans, and NULL; #280, fixing #268), following the same cast and range rules as `INSERT`. Out-of-range or incompatible literals return 1210 / HY000, unlike the 1105 / HY000 of `INSERT` (see section 6); a unary minus before a non-numeric literal (such as `-'1'` or `-TRUE`) also returns 1210 / HY000 with the message `Unary operator '-' only supports signed numeric, interval and timestamp types` (#292, fixing #286).
+- When the primary key does not exist or has been deleted, the statement succeeds and affects 0 rows. Because `SET` literal validation runs before primary-key lookup, an invalid or out-of-range literal in `SET` still returns 1210 / HY000 even when the primary key does not exist. When the primary-key predicate matches no key (such as `id = NULL`), the statement returns immediately with 0 rows affected.
 - On success, the statement returns the number of affected rows.
 
 ### 7.1 UPDATE
 
 - `SET` must list every non-primary-key column, and every value must be a literal.
-- When a `SET` value is a decimal literal (such as `1.5`) or a non-literal expression, the statement returns 1235 / 42000 with the message `UPDATE SET currently supports literals only`. This check happens before the column type check and does not depend on the column type. This differs from `REPLACE INTO`, which returns 1210 / HY000 for a decimal literal (see section 6).
+- When a `SET` value is not a literal (such as a column reference or arithmetic expression), the statement returns 1235 / 42000 with the message `UPDATE SET currently supports literals only`. Decimal literals (such as `1.5`) are supported (#280).
 - `SET` cannot change a primary-key column; otherwise the statement returns 1235 / 42000 with a message like `UPDATE SET on primary-key column 'id' is unsupported`.
 - `UPDATE` changes only rows that are currently visible; it does not insert new rows.
 - `UPDATE` currently supports a single equality key; when a single-column primary key is written as `WHERE primary_key_column IN (...)` and the `IN` list, after removing duplicates and NULLs, contains more than one key, the statement returns 1235 / 42000 with the message `UPDATE by primary key currently supports a single equality key`. If exactly one key remains after removing duplicates and NULLs (such as `IN (1, 1)` or `IN (1, NULL)`), the statement uses that one key; if no key remains (such as `IN (NULL)`), the statement succeeds and affects 0 rows.
@@ -274,14 +276,27 @@ See section 7. `DELETE t2 FROM t2` returns 1235 / 42000.
 | `REPLACE orders VALUES (...)` (without `INTO`) | 1064 / 42000 | Syntax error |
 | `INSERT IGNORE INTO orders VALUES (...)` | 1064 / 42000 | Syntax error |
 | `INSERT INTO orders SET id = 1, name = 's'` | 1064 / 42000 | Syntax error |
-| `INSERT INTO orders WITH LABEL l1 VALUES (...)` | 1064 / 42000 | `sql parser error: Expected: AS, found: l1 ...` |
 | `INSERT LOW_PRIORITY INTO`, `INSERT DELAYED INTO` | 1064 / 42000 | Syntax error |
 | `INSERT INTO orders (id) VALUES (DEFAULT)` | 1054 / 42S22 | `Schema error: No field named "DEFAULT".` |
 | `INSERT INTO orders VALUES ()` | 1064 / 42000 | Syntax error |
 | `LOAD DATA LOCAL INFILE '/tmp/x.csv' INTO TABLE orders` | 1064 / 42000 | Syntax error |
 | `EXPLAIN INSERT INTO ...` | 1235 / 42000 | `EXPLAIN supports SELECT in M2` |
 
-If you need label-based idempotency, use the `label` request header of Stream Load. To load from a file, use Stream Load or `INSERT ... SELECT ... FROM FILES()`.
+If you need label-based idempotency, use `INSERT INTO ... WITH LABEL` (see section 8.4) or the `label` request header of Stream Load. To load from a file, use Stream Load or `INSERT ... SELECT ... FROM FILES()`.
+
+### 8.4 INSERT INTO ... WITH LABEL and SHOW LOAD
+
+Status: "Merged to main, not yet released" (#290).
+
+```sql
+INSERT INTO [database_name.]table_name WITH LABEL label_name [(column_name [, ...])] VALUES (...);
+INSERT INTO [database_name.]table_name WITH LABEL label_name [(column_name [, ...])] SELECT ...;
+SHOW LOAD [FROM database_name] [WHERE LABEL = 'label_name'];
+```
+
+- `WITH LABEL` provides idempotent writes scoped per database: the same label can be used independently in different databases. Within the same database, if an existing transaction holds the label and its state is `PREPARE`, `PREPARED`, or `VISIBLE`, reusing it returns 1105 / HY000 with a message like `label 'batch_001' already used by txn 12 (VISIBLE)`, without writing duplicate data; if the transaction holding the label was aborted (`ABORTED`), the label can be used again. The label may be an identifier or a single-quoted string (for example, `'batch-002.v1'`).
+- Label rules: a label must not be empty, is at most 128 bytes long, and may contain only ASCII letters, digits, `_`, `-`, and `.`. Otherwise the statement returns 1210 / HY000 with the message `INSERT label must not be empty`, `INSERT label exceeds maximum length of 128 bytes`, or `INSERT label may contain only ASCII letters, digits, '_', '-', and '.'`, respectively.
+- `SHOW LOAD` returns recent load transactions for the current or specified database (up to 200 rows across `INSERT`, `StreamLoad`, and `FILES()`) with 7 fixed columns: `TxnId`, `Label`, `State`, `Kind`, `TableId`, `Message`, and `CreatedAtMs`.
 
 `INSERT INTO TABLE orders VALUES (...)` is the same as `INSERT INTO orders VALUES (...)` and succeeded in local runs.
 

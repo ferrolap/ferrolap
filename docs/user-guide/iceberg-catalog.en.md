@@ -92,7 +92,7 @@ DESC ice.ns.t;
 - `SHOW DATABASES FROM catalog_name` and `SHOW SCHEMAS FROM catalog_name` list the single-level namespaces of an external Catalog.
 - `SHOW TABLES FROM catalog_name.namespace` lists the tables in that namespace.
 - External tables are queried with the three-part name `catalog_name.namespace.table_name`. After `USE catalog_name.namespace` selects an external namespace, the table name alone can be used.
-- `DESC` / `DESCRIBE` and `SHOW [FULL] COLUMNS` support external tables.
+- `DESC` / `DESCRIBE` and `SHOW [FULL] COLUMNS` support external tables and external metadata tables (such as `DESC ice.ns.t$partitions`, #279). REST catalogs automatically query `GET /v1/config` for prefix discovery, and Iceberg `decimal(p, s)` and `fixed[L]` types are mapped and queryable (#279).
 
 ### 2.1 Time travel
 
@@ -104,15 +104,18 @@ SELECT * FROM ice.ns.t TIMESTAMP AS OF '2026-01-01 00:00:00';
 
 ### 2.2 Metadata tables
 
-Appending a suffix to an external table name allows read-only queries of that table's metadata: `$snapshots`, `$refs`, `$history`, `$manifests`, and `$files`. The suffix is case-insensitive.
+Appending a suffix to an external table name allows read-only queries of that table's metadata: `$snapshots`, `$refs`, `$history`, `$manifests`, `$files`, and `$partitions` (#279). The suffix is case-insensitive.
 
 ```sql
 SELECT * FROM ice.ns.t$snapshots;
 SELECT * FROM ice.ns.t$files;
+SELECT * FROM ice.ns.t$partitions;
+DESC ice.ns.t$partitions;
 ```
 
-- Other suffixes such as `$partitions` are not recognized as metadata tables and are treated as ordinary table names.
-- When `DESC` or `SHOW COLUMNS` is used on a metadata table, the suffix is treated as part of an ordinary table name, and the statement usually fails because no such table exists.
+- Metadata tables support `DESC` / `DESCRIBE` and `SHOW [FULL] COLUMNS` (#279).
+- In the `partition` column of `$partitions` and `$files`, `decimal` identity partition values are displayed in decimal notation (#293, fixing #284).
+- Other unknown suffixes are not recognized as metadata tables and are treated as ordinary table names.
 - `VERSION AS OF` or `FOR SYSTEM_TIME AS OF` on a metadata table returns 1235 / 42000 with a message like `table version clause on metadata table 'ice.ns.t$snapshots' ($snapshots) is unsupported`.
 
 For the columns of each metadata table, see section 9.5 of the [DDL Reference](../reference/sql/ddl.en.md).

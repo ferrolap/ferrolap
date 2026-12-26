@@ -4,7 +4,7 @@ lang: zh
 status: review
 owner: 测试经理
 module: testing
-doc_version: "5.9"
+doc_version: "5.10"
 product_version: unreleased
 milestone: phase-0
 last_updated: 2026-12-26
@@ -23,7 +23,7 @@ last_updated: 2026-12-26
 > **修订（2026-12-25，doc_version 5.6）**：按 main（`ab8bca7`）上已合入的能力，在 §1.3、§1.5、§2.10.2、§2.10.3、§2.10.7、§2.11 与 §4.4 的前瞻性状态描述后追加合入状态，统一写为「main 上已合入，尚未发布」或「规划中」。阶段 0 的验收条文、各里程碑准出条件与既有修订记录原文不改。本次修订不表示任何里程碑签收，也不表示软件已发布。
 > **修订（2026-12-26，doc_version 5.7）**：按评审意见消除 5.6 追加状态后同一行内的矛盾。对已标为「main 上已合入，尚未发布」的项，把行首的 ⛔、◐ 等原标记与原状态写法改为删除线保留，并在其后写明当前合入状态；同一行内既有已合入部分又有未合入部分的，分别写明。§4.4 的用例设计思路与里程碑准出条件原文不改，合入状态只放在其后追加的说明里。按 #225、#238、#247 的 PR 说明、所改文件与对应设计文档，并核对 #205、#216、#250，重写 §1.3 中「分布式」「多节点」的合入状态，逐部分列出已合入与未合入。本次修订不表示任何里程碑签收，也不表示软件已发布。
 > **修订（2026-12-26，doc_version 5.8）**：按评审意见修正四处。§4.4 M6 错误路径中「`columns` 含表达式（期望拒绝）」的原期望改为删除线保留，并写明 #254 合入后 `columns` 含表达式现应成功、原期望已作废（§2.10.7 的 `columns` header 行已在 5.7 处理）。§2.10.3 的 `CREATE EXTERNAL CATALOG` 由 #197 合入，写明「main 上已合入，尚未发布」及其只读、仅 Iceberg 的限制，同行其余语句仍为 ⛔。§1.3 写明「副本」指数据副本，「规划中」，元数据多副本已由 #225 合入。§2.10.3 的 `UPDATE` / `DELETE` 补充 #198 的条件限制与部分列 `UPDATE` 待决定 W-5。按后续评审意见补充：在 §2.10 图例后写明，本计划中追加的合入状态所用的 ✅ 仅表示已合入 main，不代表已通过验收，也不代表已发布；§2.10.3 的 `ALTER TABLE ADD/DROP COLUMN` 行与 F45 的里程碑列恢复为原文「M7（若做）」，两行的 ✅ 合入状态保留；§2.10.3 `CREATE EXTERNAL CATALOG` 所在行的「其余语句」中，`ALTER TABLE` 限定为「除 ADD/DROP COLUMN 以外的形式」（#161 已支持 ADD/DROP COLUMN）。按 #259 评审意见再修正三处：§2.10.3 的 `UPDATE` / `DELETE` 改为 `UPDATE` 要求单个完整主键等值条件、`DELETE` 另外接受完整主键的 `IN` 条件（`crates/ferrolap-session/src/dml.rs`）；§2.10.3 `CREATE EXTERNAL CATALOG` 的限制改为 Iceberg v2 的 position delete 与 equality delete 自 M9-3A（#213）起在读取时合并，只有非 Parquet 的数据文件或 delete 文件仍返回 `Unsupported`，v1 元数据仍被拒绝；§4.4 M6 的 `columns` 表达式改为合法的表达式现应成功，子查询、聚合函数、窗口函数与非法表达式仍失败（#254）。本次修订不表示任何里程碑签收，也不表示软件已发布。
-> **修订（2026-12-26，doc_version 5.9）**：按 main（`d5e6c32`）上的代码对齐 Iceberg 状态。§1.2 可选范围表中 Iceberg 只读外部 Catalog 的里程碑「M9（有前提）」改为删除线保留，并写明自研只读读取路径「main 上已合入，尚未发布」（#197–#249）。§4.4 M9 的「范围」原文（基于 iceberg-rust，及其上游版本前提）改为删除线保留，其后写明实际实现：自研读取路径 `crates/ferrolap-query/src/iceberg/`，不使用 iceberg-rust，Iceberg 读取只新增 `apache-avro = "=0.23.0"`，M9-8A（#249）为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`（按评审意见更正），并列出 M9 各切片 PR 与支持、拒绝的范围。§4.4 M9 新增「已知风险」（现有测试表均由自有代码生成，仓库内 Parquet 测试夹具共 17 个，尚未用其他工具写出的真实 Iceberg v2 表验证）与待补用例 `TC-M9-CAT-001`（「规划中」，用 pyiceberg 生成真实表并逐行比较）。Q-T05 仍开放。本次修订不表示 M9 已验收或签收，也不表示软件已发布。
+> **修订（2026-12-26，doc_version 5.10）**：按 main（`d5e6c32`）上的代码对齐 Iceberg 状态。§1.2 可选范围表中 Iceberg 只读外部 Catalog 的里程碑「M9（有前提）」改为删除线保留，并写明自研只读读取路径「main 上已合入，尚未发布」（#197–#249）。§4.4 M9 的「范围」原文（基于 iceberg-rust，及其上游版本前提）改为删除线保留，其后写明实际实现：自研读取路径 `crates/ferrolap-query/src/iceberg/`，不使用 iceberg-rust，Iceberg 读取只新增 `apache-avro = "=0.23.0"`，M9-8A（#249）为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`（按评审意见更正），并列出 M9 各切片 PR 与支持、拒绝的范围。§4.4 M9 新增「已知风险」（现有测试表均由自有代码生成，仓库内 Parquet 测试夹具共 17 个，尚未用其他工具写出的真实 Iceberg v2 表验证）与待补用例 `TC-M9-CAT-001`（「规划中」，用 pyiceberg 生成真实表并逐行比较）。Q-T05 仍开放。本次修订不表示 M9 已验收或签收，也不表示软件已发布。
 > **修订（2026-11-27，doc_version 5.1）**：以仓库 main `#57` / `a8cad511d0ceab2c5c2fc2d866fd206276734cf4` 的 doc_version 5 为基底，仅叠加探测清单修订相关的克制补丁，不改写第 5 版已回写的 M5 协议定案正文。探测清单与版本草案分别为 `tests/clients/probe_queries.md`、`tests/clients/versions.md`（协议与工程基础工程师 2026-11-27 确认可按现口径落地；YAML 保持 draft）。此处「P9」在与真实客户端探测、版本冻结连用时，指 M5 工作包 P9，不是 MVP §10.2 的 Compaction 待决策项。
 >
 > **上游依据**（2026-11-13 读取，Asia/Shanghai）：
@@ -89,9 +89,10 @@ last_updated: 2026-12-26
     - 进程内分布式规划与调度：一致性哈希 `ScanAssigner`、`FragmentSpec` DAG、进程内 `LocalChannelExchange`（S1-E1/E2，#205）；`FragmentSpec` 版本化二进制编解码（S1-E5，#210）。
     - 会话 SQL 接入进程内分布式规划：只在内部开关启用时走分布式路径，默认会话仍走单机（S1-E6，#216）；显式列投影与别名（S1-E7，#229）；主键 / 唯一键行表接入分布式查询路径（S1-E8，#239）。
     - 跨进程多计算节点：独立元数据节点与计算节点的内部编排入口、计算节点注册与租约摘除、控制面 gRPC `SubmitFragment` / `CancelFragment` / `ReportStatus`（S1-E3，#247；设计见 `docs/design/phase1-batch6-slices.md` §3）。跨进程小结果经控制面响应携带 Arrow IPC 批次，单次上限 16 MiB。单机默认 `ferrolapd --config` 路径不变。
-    - 跨节点 Arrow Flight 数据面 Exchange 的阶段 A：独立的 Flight 服务端、客户端与测试（#250）。该模块尚未接入分布式执行。
+    - 跨节点 Arrow Flight 数据面 Exchange：阶段 A 独立的 Flight 服务端、客户端与测试（#250），以及阶段 B `do_put` / `do_get` 接线与多节点验收（S1-E4 阶段 B，#294）。
+    - Raft 元数据指标与 `MetaClient::watch` 切主自动续订（S1-C4，#275）；集群状态接口 `GET /api/cluster/status` 与 `SHOW COMPUTE NODES`（S1-P2，#269）。
+    - Secret 信封加密与 `FILES()` 读 S3（S1-L6，#289）、Kafka Routine Load 与可选 `ferrolap-load/kafka` 后端（S1-L7，#288）、`INSERT INTO ... WITH LABEL` 与 `SHOW LOAD`（S1-L8，#290）。
   - 未合入，「规划中」：
-    - S1-E4 阶段 B：把 Flight 数据面接入 `grpc_dispatcher.rs` 与 `cluster.rs`，用于跨节点 Shuffle（`docs/design/phase1-batch8-slices.md` §2）。main 上 `flight_exchange` 仍是未导出的内部模块，`cluster.rs` 注册的 `flight` 地址为空。
     - `ferrolapd` 进程级多节点启动装配与 `[cluster]` 配置（`docs/design/phase1-batch9-slices.md`）。main 上 `ferrolapd` 的启动入口没有集群装配。
     - 数据副本：main 上未见数据副本实现。
 - 副本、Processor 图调度器、调度组间公平调度、Aggregate 模型、`INSERT OVERWRITE`、服务端攒批写入、自研 Segment v1、删除向量（DelVector）实现：本次未在 main 上确认，「规划中」。此处「副本」指数据副本，「规划中」；元数据多副本（openraft 元数据集群）已由 #225 合入，「main 上已合入，尚未发布」。
@@ -724,17 +725,17 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 
 - **范围**：~~基于 iceberg-rust 的只读外部 Catalog。**前提**：iceberg-rust 发布支持 arrow/parquet 59.x 且 `iceberg-datafusion` 支持 DataFusion 55.x 的版本，同时 MSRV 提高到至少 1.95；依赖未对齐则继续可选推迟，不自动纳入阶段 1（阶段 1 已含 HSAP v1；MVP v5 §9、P7）。~~
   - **实际实现**：「main 上已合入，尚未发布」。main 上的 M9 是自研的 Iceberg 只读读取路径，位于 `crates/ferrolap-query/src/iceberg/`，不使用 iceberg-rust：工作区 `Cargo.toml` 虽声明了 `iceberg` 与 `iceberg-datafusion`（均为 `=0.11.0`），但没有任何 crate 引用它们，`Cargo.lock` 中也没有这两个包。Iceberg 读取只新增 `apache-avro = "=0.23.0"`（M9-1B，#199，用于读取 Avro Manifest List 与 Manifest）；M9-8A（#249）为外部目录 REST 与 S3 的 HTTPS 新增 `hyper-rustls =0.27.11`、`rustls =0.23.49`、`webpki-roots =1.0.12` 三个 TLS 依赖，以及仅用于测试的 `tokio-rustls =0.26.6`。
-  - **切片**：M9-1A #197（外部目录与只读扫描，v2 元数据解析）；M9-1B #199（Avro Manifest 读取、异步 REST 只读扫描）；M9-2A #202（S3 warehouse）；M9-2B #207（分区裁剪与统计谓词下推）；M9-2C #208（`iceberg_rest` 加固与元数据缓存）；M9-3C #212（非 identity 分区 transform 保守裁剪）；M9-3A #213（position delete 与 equality delete 读时合并）；M9-3B #214（只读时间旅行）；M9-4B #218（外部表目录浏览）；M9-4A #224（按 field id 处理 schema 演化）；M9-5C #227（命名空间列举）；M9-5A #230（schema 演化与缺失分区规范下的保守裁剪）；M9-5B #232（`$snapshots`、`$refs`）；M9-6B #234（演化表目录浏览一致性与指标）；M9-6A #235（惰性流式读取、列投影与行组统计下推）；M9-7A #240（`$history`、`$manifests`、`$files`）；M9-8A #249（HTTPS/TLS 与 REST OAuth2 client_credentials）。另有测试补充 #203、#206、#211 与修复 #228。
+  - **切片**：M9-1A #197（外部目录与只读扫描，v2 元数据解析）；M9-1B #199（Avro Manifest 读取、异步 REST 只读扫描）；M9-2A #202（S3 warehouse）；M9-2B #207（分区裁剪与统计谓词下推）；M9-2C #208（`iceberg_rest` 加固与元数据缓存）；M9-3C #212（非 identity 分区 transform 保守裁剪）；M9-3A #213（position delete 与 equality delete 读时合并）；M9-3B #214（只读时间旅行）；M9-4B #218（外部表目录浏览）；M9-4A #224（按 field id 处理 schema 演化）；M9-5C #227（命名空间列举）；M9-5A #230（schema 演化与缺失分区规范下的保守裁剪）；M9-5B #232（`$snapshots`、`$refs`）；M9-6B #234（演化表目录浏览一致性与指标）；M9-6A #235（惰性流式读取、列投影与行组统计下推）；M9-7A #240（`$history`、`$manifests`、`$files`）；M9-8A #249（HTTPS/TLS 与 REST OAuth2 client_credentials）；M9-9A #279（REST `/v1/config` 前缀发现、`decimal`/`fixed` 映射、`$partitions` 与元数据表 `DESC`）。另有测试补充 #203、#206、#211、pyiceberg 互通测试 #283，以及修复 #228、#293（decimal identity 分区值解码与裁剪）。
   - **支持**：`iceberg_filesystem` 与 `iceberg_rest` 两类外部目录；只接受 Iceberg v2 元数据；只读取 Parquet 数据文件与 Parquet delete 文件；position delete 与 equality delete 在读取时合并；identity 及 `bucket`、`truncate`、`year`、`month`、`day`、`hour` 分区 transform 的保守裁剪；按 field id 对齐的 schema 演化，不带 field id 的文件经 `schema.name-mapping.default` 解析。
   - **拒绝**：v1 及 v2 以外的元数据版本；非 Parquet 的数据文件或 delete 文件；向外部目录表 `INSERT`（`INSERT INTO an external catalog table is unsupported in M9`）；其他 `type` 的外部目录；嵌套类型（list、map、struct）。
-- **合入状态**：Iceberg 只读外部 Catalog 与只读扫描「main 上已合入，尚未发布」（M9-1A #197 起，至 M9-8A #249）。Q-T05 仍开放，本节不判定 M9 验收。
+- **合入状态**：Iceberg 只读外部 Catalog 与只读扫描「main 上已合入，尚未发布」（M9-1A #197 起，至 M9-9A #279，含 #283、#293）。Q-T05 仍开放，本节不判定 M9 验收。
 - **专项验收标准**：
   1. 启动前置检查：前提是否满足由项目经理确认；不满足则 M9 标记“顺延”，本节不执行。
   2. 若启用：SF1 Iceberg 表 22/22 正确（基准方案 §6.1 M9），性能仅记录。
   3. 其余验收标准（支持的 Catalog 类型、Iceberg 规范版本、schema 演进、分区裁剪、对象存储凭据等）：**靠近 M9 再补**（Q-T05）。见 §6.3。
 - **用例设计思路（待定，前提满足后细化）**：只读语义（任何写入被拒）、快照选择、schema 演进后的读取、删除文件（position/equality delete）是否支持、与内部 catalog 同名对象的解析优先级。
-- **已知风险**：现有测试表全部由本项目自有代码生成。仓库内的 Parquet 测试夹具共 17 个：`crates/ferrolap-testkit/tests/fixtures/m9_iceberg/` 下 2 个，`crates/ferrolap-testkit/tests/fixtures/m9_2bc/` 下 15 个，文件元数据均记录为 `parquet-rs version 59.3.3` 写出；其余测试表的元数据与 Avro Manifest 由测试代码在运行时写出。尚未用其他工具写出的真实 Iceberg v2 表验证过读取结果。
-- **待补用例** `TC-M9-CAT-001`（「规划中」）：用 pyiceberg 生成真实 Iceberg v2 表，覆盖分区、schema 演化、position delete 与 equality delete，再把 Ferrolap 的读取结果与 pyiceberg 的读取结果逐行比较。本用例不改变 Q-T05 仍开放的状态，也不表示 M9 已验收或签收。
+- **已知风险**：早期 M9 测试夹具由项目自有代码生成；现已补齐 pyiceberg 生成的真实 Iceberg v2 互通测试夹具（#283、#293），覆盖分区、schema 演化、position delete、equality delete 与 decimal 分区值。互通验证暴露并仍开放的问题见 #281（文件系统目录识别 `0000N-<uuid>.metadata.json`）、#282（时间旅行查询旧快照按当前 schema 解析列名）与 #285（表不存在时 `DESC` 元数据表与普通表错误类别不一致）。
+- **互通测试** `TC-M9-CAT-001`（「main 上已合入，尚未发布」，#283、#293）：已通过 `crates/ferrolap-testkit/tests/m9_iceberg_interop_e2e.rs` 与 `scripts/iceberg-interop/` 落地，用 pyiceberg 生成真实 Iceberg v2 表并与 Ferrolap 读取结果逐行比对。本用例不改变 Q-T05 仍开放的状态，也不表示 M9 已验收或签收。
 
 #### 后续阶段的 HSAP 既定范围（不纳入本阶段 0 准出）
 
@@ -901,3 +902,33 @@ Wei 2026-11-13 决定（项目经理转达）：HSAP（含行存点查）必须�
 | DEP-04（G-11） | 函数清单路径尚未给出 | 已分工，路径待技术文档工程师指定 | 不影响探测清单由测试经理起草 |
 | DEP-05 | 全部可能产生费用的 GitHub Actions（**包括每个 PR 的 Linux 托管 runner**）、macOS / Windows 托管 runner、每日大规模任务、对照容器、10GB 导入、`cargo fuzz`，以及云资源采购或开通 | 先走完全不花钱的方案（E0）。估算已报；在 Wei 另行提供机器或明确批准之前一项都不开；不得打开会超额计费的预算 | 估算见 `ci-cost-estimate.md`；启用口径已改为全部待批 |
 | DEP-06 | 阶段 0 HSAP 验收的正式里程碑映射 | **已关闭：已落地的映射记录。** 架构师已给出正式映射（项目经理 2026-11-13 转达），见 §1.5：接口可测 **M1**（storage-api + MemEngine 替身契约测试）；用户可见「未实现 PK/UNIQUE 表写入必须报错」**M2**（SQL / 写入开始处）；catalog 字段耐久持久化 **M3**（redb，重启后仍在；内存字段 M1 可读写）；**M4** 在列存生产路径回归 M2 报错与 M3 持久化。阶段 0 最迟在收口前必须同时满足这几条。**D2 是 HSAP 产品决策编号，不是里程碑**；本条不挂在 D2 上，也不再把 D2 当作里程碑编号 | 映射已写入 §1.5、§2.10、§2.11、§4.3、§4.4 M1–M4 与 I-17；不再作为开放依赖 |
+
+---
+
+## 7. 已知问题与暂缓事项（截至 `origin/main` `c059368`）
+
+### 7.1 仍开放的已知问题
+
+以下为截至 2026-12-26 在仓库中仍处于开放状态的已知缺陷与后续事项：
+
+| Issue | 标题 | 说明 |
+| --- | --- | --- |
+| [#271](https://github.com/ferrolap/ferrolap/issues/271) | 测试缺陷：`s1e3_multi_node_cluster` 的 `three_meta_two_compute_end_to_end_and_lease_eviction_reassignment` 在高负载下偶发失败（第 119 行活跃计算节点数为 1，期望 2） | 高负载下偶发活跃计算节点数为 1 而期望 2 的竞态测试失败。 |
+| [#272](https://github.com/ferrolap/ferrolap/issues/272) | 计算节点租约续期失败被忽略，租约过期后节点永久掉出集群 | 计算节点心跳续期出错未触发恢复，租约过期后节点不会自动重连注册。 |
+| [#276](https://github.com/ferrolap/ferrolap/issues/276) | 测试缺陷：`s1_c3_membership` 的 `membership_error_variants_and_client_set_endpoints` 偶发失败（`leader_id` 为 `None`） | 集群选主时序导致成员变更测试偶发读到空 `leader_id`。 |
+| [#277](https://github.com/ferrolap/ferrolap/issues/277) | S1-C4 后续：`watch` 跨续订总上限、测试断言精确化与补充测试 | S1-C4 合入后的非阻塞跟进项，补齐 `watch` 续订上限与测试断言。 |
+| [#281](https://github.com/ferrolap/ferrolap/issues/281) | Iceberg 文件系统目录无法识别 pyiceberg 写出的 `0000N-<uuid>.metadata.json` | 文件系统目录扫描元数据文件命名时未兼容 pyiceberg 的带 UUID 文件名格式。 |
+| [#282](https://github.com/ferrolap/ferrolap/issues/282) | Iceberg 时间旅行查询旧快照时按当前 schema 解析列名 | `VERSION AS OF` / `TIMESTAMP AS OF` 查询历史快照时仍使用最新 schema 绑定列名。 |
+| [#285](https://github.com/ferrolap/ferrolap/issues/285) | Iceberg 表不存在时 `DESC` 元数据表、`DESC` 普通表与 `SELECT` 的错误类别不一致 | 外部表不存在时，不同查询入口返回的错误码 / 错误类别尚不统一。 |
+| [#287](https://github.com/ferrolap/ferrolap/issues/287) | 数字字面量写入 `DATE` / `DATETIME` 列时被当作自 1970-01-01 起的天数或微秒数，静默存成错误日期 | 行存 DML 与 `INSERT` 将裸数字字面量按 epoch 偏移转换写入日期时间列。 |
+| [#295](https://github.com/ferrolap/ferrolap/issues/295) | 分布式内联结果路径在流内 schema 不一致时静默改写数据 | 分布式查询内联结果路径遇到批次间 schema 不一致时未报错而静默改写。 |
+
+### 7.2 暂缓项（保持不变）
+
+以下暂缓项与[项目约定 §10.1](../process/project-conventions.md#101-暂缓)一致，本次交接保持不变：
+
+- [#101](https://github.com/ferrolap/ferrolap/issues/101)（M4-08 性能环境与待批准的每日任务，涉及付费机器）
+- [#121](https://github.com/ferrolap/ferrolap/issues/121)（M5 PQ-RES-01 正式机型 RSS 复测，涉及付费机器）
+- [#110](https://github.com/ferrolap/ferrolap/issues/110)（2PC 的 `prepare` / `commit_prepared` / `rollback` 与 pending 编码）
+- `COM_STMT_RESET`
+- `DphypJoinReorder`
