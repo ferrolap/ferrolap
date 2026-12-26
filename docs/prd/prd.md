@@ -201,7 +201,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | `ALTER TABLE ADD/DROP COLUMN` | 部分兼容（M7 可选，已实现：只改元数据，读旧文件补 NULL，跨 Compaction 正确） | ← | ← | ← | ← | 其他 `ALTER TABLE` 形式阶段 0 不支持；见 #161、`docs/test/m7-acceptance.md` |
 | `CREATE INDEX` | 计划（`Unsupported`） | — | 计划（建议：随 Segment v1 索引、tantivy 倒排） | ← | ← | |
 | `CREATE MATERIALIZED VIEW` / `CREATE DYNAMIC TABLE` | 计划（`Unsupported`） | — | — | — | 计划 | Dynamic Table 刷新 + SPJG 改写 |
-| `CREATE EXTERNAL CATALOG` | 计划（`Unsupported`）；Iceberg 只读为可选 M9（多切片已合入 `main`，不含在 v0.1.0 草稿范围） | 不因 M9 未满足而自动纳入本阶段 | — | — | 计划（Paimon/Hudi/Delta、Unified Catalog、Iceberg 回写） | M9-1A 至 M9-8A 已在 `main` 合入（实现 #197、#199、#202、#207、#208、#212、#213、#214、#218、#224、#227、#230、#232、#234、#235、#240、#249；回归与后续修复 #203、#206、#211、#228） |
+| `CREATE EXTERNAL CATALOG` | 计划（`Unsupported`）；Iceberg 只读为可选 M9（多切片已合入 `main`，不含在 v0.1.0 草稿范围） | 不因 M9 未满足而自动纳入本阶段 | — | — | 计划（Paimon/Hudi/Delta、Unified Catalog、Iceberg 回写） | M9-1A 至 M9-9A 已在 `main` 合入（实现 #197、#199、#202、#207、#208、#212、#213、#214、#218、#224、#227、#230、#232、#234、#235、#240、#249、#279；回归与后续修复 #203、#206、#211、#228、#293；pyiceberg 互通测试 #283），M9-9A 及之后的合入状态为「main 上已合入，尚未发布」 |
 | `TRUNCATE TABLE`、`DROP TABLE [IF EXISTS]` | 必须兼容（M4，已实现） | ← | ← | ← | ← | |
 | `ADMIN COMPACT TABLE` | 部分兼容（M6，已实现：手动触发数据 Compaction，不受默认关闭开关限制） | ← | ← | ← | ← | #148、`docs/user-guide/compaction.md` |
 | `SHOW DATABASES/TABLES/CREATE TABLE/FULL COLUMNS/VARIABLES/PROCESSLIST/WARNINGS/TABLE STATUS`、`DESC` | 必须兼容（M2/M7，已实现） | `SHOW CREATE TABLE` 按 catalog 中保存的 `keys_type` 还原用户写下的 `PRIMARY KEY` 或 `UNIQUE KEY`（已在 `main` 实现） | ← | ← | ← | 已决策 D7 |
@@ -368,7 +368,7 @@ Ferrolap 是用 Rust 编写的开源 MPP OLAP 数据库，许可证 **Apache-2.0
 | R0-28 | 内嵌 API `Engine::open(config).execute(sql)` 对外可用（作为 Rust 库的产品形态） | P1（对外 API 稳定性待确认） | M2 | **已交付（内部接口；稳定性待确认）** | MVP §7.4；#31、#109；对外稳定性承诺见 Q12 |
 | R0-29 | `SnapshotDiff::changes_between`（为阶段 4 Dynamic Table 预留的增量变更源） | P1（对用户不可见，但 M4 验收需要） | M4 | **已交付** | MVP §5.6；#26、`m1-acceptance.md`、`m4-acceptance.md` |
 | R0-30 | HSAP 正式接口（`EngineKind::Row` / `Hybrid`、`point_lookup`、`orientation`）与阶段 0 错误行为；预留第二种线协议配置节 | P0（接口与报错；阶段 0 无用户可见 HSAP 功能） | M1（接口）/ M2（DDL 与写入报错） | **已交付** | 已决策 D2；MVP §5.3、§7.3；#20、#26、#33、#39、`m1-acceptance.md`、`m2-acceptance.md`（阶段 1 行存与主键表实现后续已合入，见 R1-12） |
-| R0-31 | Iceberg 只读外部 Catalog | P2（可选；不自动纳入阶段 1） | M9 | **部分交付**（多切片已合入，无正式签收） | MVP §9；已合入 M9-1A 至 M9-8A（#197、#199、#202、#207、#208、#212–#214、#218、#224、#227、#230、#232、#234、#235、#240、#249）；不含在 v0.1.0 草稿范围 |
+| R0-31 | Iceberg 只读外部 Catalog | P2（可选；不自动纳入阶段 1） | M9 | **部分交付**（多切片已合入，无正式签收） | MVP §9；已合入 M9-1A 至 M9-9A（#197、#199、#202、#207、#208、#212–#214、#218、#224、#227、#230、#232、#234、#235、#240、#249、#279；另有 pyiceberg 互通测试 #283 与 `decimal` 分区值修复 #293，状态为「main 上已合入，尚未发布」）；不含在 v0.1.0 草稿范围 |
 
 **阶段 0 P0 摘要**：单二进制部署；协议可插拔 + MySQL 协议 v1（含服务端预处理、BI 探测；`COM_STMT_RESET` 暂缓）；OLAP 方言 DDL 子集与明细模型；INSERT / Stream Load / `FILES()`；完整 `SELECT`；持久化与快照隔离、GC、默认关闭的数据 Compaction 与手动触发、小文件保护；对象存储语义（本地 MinIO 功能验证通过，每日 CI 暂缓）；基准正确性（SF1 / ClickBench 4 分区通过；SF10 正式基线尚未产出）；许可证合规；文档与发布说明草稿。
 
