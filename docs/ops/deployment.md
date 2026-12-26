@@ -210,7 +210,7 @@ printf '%s' 'your-password' | openssl dgst -sha1 -binary | openssl dgst -sha1 | 
 
 示例配置 `conf/ferrolap.toml` 中该段的注释为 `reserved, phase 3`。保持默认值 `false` 或不写该段时，不影响启动。
 
-### 3.8 示例配置中当前不生效的键
+### 3.8 示例配置中其余的键：不生效的与会被读取的
 
 `conf/ferrolap.toml` 中还写有以下键和段。当前版本不读取它们，修改这些值不会改变服务行为：
 
@@ -234,12 +234,9 @@ printf '%s' 'your-password' | openssl dgst -sha1 -binary | openssl dgst -sha1 | 
 | --- | --- |
 | `AWS_ACCESS_KEY_ID` | `storage.backend = "s3"` 时的访问密钥 ID |
 | `AWS_SECRET_ACCESS_KEY` | `storage.backend = "s3"` 时的访问密钥 |
-
-这两个变量只在 `backend = "s3"` 时读取；任一缺失或为空都会拒绝启动。凭据不要写进配置文件。
-
-| 环境变量 | 作用 |
-| --- | --- |
 | `FERROLAP_MASTER_KEY` | Secret 信封加密的主密钥，非空时优先于 `[security] master_key_file`，见第 3.8 节 |
+
+`AWS_ACCESS_KEY_ID` 和 `AWS_SECRET_ACCESS_KEY` 只在 `backend = "s3"` 时读取；任一缺失或为空都会拒绝启动。凭据和主密钥都不要写进配置文件。
 
 除此之外，服务端不读取用于覆盖配置的环境变量。
 
