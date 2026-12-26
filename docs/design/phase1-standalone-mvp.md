@@ -263,7 +263,7 @@ pub trait ProtocolFrontend: Send + Sync {
 }
 ```
 
-- **当前接口（截至 `ab8bca7`）**：`QueryBackend` 在上文代码块之外还包含带默认实现的 `on_connection_event`、`on_statement_finished`、`open_protocol_session`、`table_schema`、`close_prepared`、`session_warning_count`，以及必须实现的 `select_database`；`QueryOutput::Rows.stream` 的类型为 `QueryBatchStream`。定义见 `crates/ferrolap-protocol/src/lib.rs`。
+- **当前接口（截至 `c059368`）**：`QueryBackend` 在上文代码块之外还包含带默认实现的 `on_connection_event`、`on_statement_finished`、`open_protocol_session`、`table_schema`、`close_prepared`、`session_warning_count`，以及必须实现的 `select_database`；`QueryOutput::Rows.stream` 的类型为 `QueryBatchStream`。定义见 `crates/ferrolap-protocol/src/lib.rs`。
 - 结果集统一以 Arrow `RecordBatch` 流交付，由各协议自行编码。`Credential` / `Principal` 与认证职责见 §6.2（2026-11-27 裁定）：协议路径走 `plugin` / `scramble` / `auth_data`；`Principal` 只保留用户名；`open_session` 须保存用户名，不得丢弃 `Principal`。
 - 错误按 `ErrorKind` 分类：`Parse`、**`InvalidArgument`**、`DatabaseNotFound`、`TableNotFound`、`ColumnNotFound`、`AlreadyExists`、`AccessDenied`、`Unsupported`、**`Conflict`**（并发提交冲突且重试用尽，或 TRUNCATE 与进行中导入冲突）、**`ResourceExhausted`**（如数据文件数超过 `max_files_per_table`、导入并发或内存合计超限）、**`Timeout`**（查询 / 导入 / 事务超过截止时间）、**`Cancelled`**（`KILL QUERY` 等）、`Internal`。由各协议映射成 MySQL errno/SQLSTATE（§6.6）或 PG SQLSTATE。
 - 会话变量在核心中是通用键值表。MySQL 握手期变量和客户端探测语句放在 `protocol-mysql` 的 compat 模块里，不进核心。
@@ -540,7 +540,7 @@ pub struct FileChanges {
 }
 ```
 
-- **当前接口（截至 `ab8bca7`）**：`TableFormat` 另有 `async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead>`，用于写入初始 Snapshot；`TableHandle` 另有 `fn row_store(&self) -> Option<&dyn RowStore>`（非行存返回 `None`），主键写入经 `RowStore::apply`；另有带发布前检查的 `CheckedCommitter`（`commit_with_check`）。`WriteSource` 在阶段 1 增加 `Upsert`、`Delete`、`RowCompaction`（与存储设计一致）。
+- **当前接口（截至 `c059368`）**：`TableFormat` 另有 `async fn create(&self, table: &TableMeta, store: Arc<dyn ObjectStore>) -> Result<TableHead>`，用于写入初始 Snapshot；`TableHandle` 另有 `fn row_store(&self) -> Option<&dyn RowStore>`（非行存返回 `None`），主键写入经 `RowStore::apply`；另有带发布前检查的 `CheckedCommitter`（`commit_with_check`）。`WriteSource` 在阶段 1 增加 `Upsert`、`Delete`、`RowCompaction`（与存储设计一致）。
 
 要点：加载 Manifest 需要 IO，所以拆成 `load_snapshot`（async）和 `reader`（同步，接收已解析的 `ResolvedSnapshot`）。一条语句中同一张表的所有扫描固定使用同一个 `ResolvedSnapshot`，这就是快照隔离读。`TableReader::plan` 负责 bucket / Manifest / 文件三级裁剪，row group、页和 Bloom 的裁剪交给 DataFusion。与查询引擎的分工及开放问题见存储设计 r3.15 §9。
 

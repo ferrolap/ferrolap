@@ -14,7 +14,7 @@
 >
 > 依赖与 API 均于 2026-11-13 在 crates.io 下载的源码中核实：object_store 0.13.2、datafusion 55.2.0（含 `datafusion-datasource-parquet`、`datafusion-execution`、`datafusion-common` 55.2.0）、parquet ≥59.2.0（API 于 59.2.0 核实；workspace 钉 59.3.3，与 MVP §4.2 一致，同一 59.x 系列，本文用到的 API 未变）、roaring 0.12.0。标“建议”的是判断。本文没有任何自测的性能数字，需要实测的参数一律标为“初始值，待基准验证”。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**：阶段 0 列存表格式、提交、GC 与存储后端已落地（M4）。阶段 1 行存 `ferrolap-storage-row` 已落地：S1-A #196、S1-AB #200、行存 Compaction 与 GC #204、serving 缓存 #220 与 #244、按 `BUCKET_SCHEME_V1` 分桶 #223、扫描裁剪 #237、热缓存点查本地回归套件 S1-F5 #253。按 PK 的 `UPDATE` / `DELETE` 见 #198，`REPLACE INTO` 真 UPSERT 见 S1-E9 #248。部分列 `UPDATE` 待 Wei 决定（第九批 §10 W-5）。列存删除向量（DelVector）与 HSAP v2 行列混存仍属阶段 2。下文正文保留本文各版的原有表述。
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**：阶段 0 列存表格式、提交、GC 与存储后端已落地（M4）。阶段 1 行存 `ferrolap-storage-row` 已落地：S1-A #196、S1-AB #200、行存 Compaction 与 GC #204、serving 缓存 #220 与 #244、按 `BUCKET_SCHEME_V1` 分桶 #223、扫描裁剪 #237、热缓存点查本地回归套件 S1-F5 #253。按 PK 的 `UPDATE` / `DELETE` 见 #198，`REPLACE INTO` 真 UPSERT 见 S1-E9 #248。部分列 `UPDATE` 待 Wei 决定（第九批 §10 W-5）。列存删除向量（DelVector）与 HSAP v2 行列混存仍属阶段 2。下文正文保留本文各版的原有表述。
 
 ---
 

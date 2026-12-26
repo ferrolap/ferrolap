@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: M9
-last_updated: 2026-12-17
+last_updated: 2026-12-26
 ---
 
 # M9（Iceberg）只读查询第一刀设计
@@ -18,7 +18,7 @@ last_updated: 2026-12-17
 > **基线**：`origin/main` 提交 `5e96246f94a51bb4847b9e020015c8c673b77801`
 > **范围**：定义 M9 外部表 / Iceberg 只读查询的第一刀范围、模块边界、核心接口、待批依赖 pin 清单，以及在不改依赖 pin 前提下可立即开工的脚手架与接口切片。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >

@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: phase1
-last_updated: 2026-12-19
+last_updated: 2026-12-26
 ---
 
 # 阶段 1 第六批并行开发切片设计
@@ -19,7 +19,7 @@ last_updated: 2026-12-19
 > **范围**：对照 `docs/design/phase1-batch5-slices.md` §5 暂缓项与真实代码（设计基线 `35b8d6b`，评审修订时复核到 `12a5ff7`），为当前空闲的**存储引擎工程师、分布式元数据工程师、数据接入工程师**以及收尾后的**查询引擎工程师**，切出前置条件已满足、零新增第三方 crate 的第六批并行切片。
 > **硬约束**：严格排除 Issue #110（多表 / 目录 2PC，`TxnManager::prepare` 保持 `Unsupported`）；不涉及 DphypJoinReorder；不新增配置键（优先内部常量）；严禁引入未批准的外部 crate；严格遵守 `scripts/check-deps.sh` 的 crate 依赖方向约束（`ferrolap-query`、`ferrolap-session`、`ferrolap-storage-api` 不得依赖具体存储或元数据实现 crate）。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >

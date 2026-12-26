@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: phase1
-last_updated: 2026-12-19
+last_updated: 2026-12-26
 ---
 
 # 阶段 1 第七批并行开发切片设计
@@ -19,7 +19,7 @@ last_updated: 2026-12-19
 > **范围**：在第六批收尾前，按**存储引擎、分布式元数据、查询引擎、数据接入、协议与工程基础**五个角色职责，切出 **5 个**（本文 4 个 + `docs/design/m9-iceberg-slice-7.md` 中的 M9-7A）零新增第三方 crate、边界清晰、与第六批在途切片低冲突或零冲突的并行切片。
 > **硬约束**：严格排除 Issue #101、#110（2PC，`TxnManager::prepare` 保持 `Unsupported`）、#121、#126、`COM_STMT_RESET` 与 `DphypJoinReorder`；不新增第三方 crate；不改根 `Cargo.toml`、`Cargo.lock`、`deny.toml` 与 `.github/`；不新增配置键（优先内部常量）；严格遵守 `scripts/check-deps.sh` 依赖方向约束。
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >

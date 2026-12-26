@@ -7,7 +7,7 @@ module: architecture
 doc_version: "1"
 product_version: unreleased
 milestone: phase-1
-last_updated: 2026-12-17
+last_updated: 2026-12-26
 ---
 
 # 阶段 1 第一批并行开发切片设计
@@ -19,7 +19,7 @@ last_updated: 2026-12-17
 > **范围**：基于 `docs/design/storage-layer.md`、`docs/design/query-engine.md`、`docs/design/metadata.md` 与 `docs/design/phase1-standalone-mvp.md` 既有阶段 1 规划，拆分出 3 个互不冲突、可直接分派给存储 / 查询 / 分布式元数据工程师并行开工的第一批 MVP 切片。
 > **明确排除**：**Issue #110（多表 / 目录 2PC）暂不启动，不排入本批。**
 
-> **实现状态核对（截至 `origin/main` `ab8bca7`，2026-12-25）**
+> **实现状态核对（截至 `origin/main` `c059368`，2026-12-26）**
 >
 > 下文正文保留本设计撰写与评审时的基线描述（含当时的“在途”“未合入”等说法）；当前实现状态以本节为准。
 >
